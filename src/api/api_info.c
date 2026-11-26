@@ -384,6 +384,17 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "attention");
     jb_str(&jb, !gpu || enc_gpu ? NULL : ctx->gpu_ops->attention(ctx->gpu_part) == DV_ATTN_GQA ? "gqa" : "head");
     jb_raw(&jb, ","); jb_key(&jb, "gpu_layers"); jb_int(&jb, gpu ? ctx->gpu_layers : 0);
+    /* --device openvino: the prefill device beside the CPU (null: none). */
+    jb_raw(&jb, ","); jb_key(&jb, "prefill");
+    if (ctx && ctx->prefill_part) {
+        jb_raw(&jb, "{"); jb_key(&jb, "kind"); jb_str(&jb, ctx->prefill_ops->name);
+        jb_raw(&jb, ","); jb_key(&jb, "name"); jb_str(&jb, ctx->prefill_name);
+        jb_raw(&jb, ","); jb_key(&jb, "min_rows"); jb_int(&jb, ctx->prefill_min_rows);
+        jb_raw(&jb, ","); jb_key(&jb, "max_rows"); jb_int(&jb, ctx->prefill_max_rows);
+        jb_raw(&jb, "}");
+    } else {
+        jb_raw(&jb, "null");
+    }
     jb_raw(&jb, "}");
     /* --placement (ROADMAP 5.4): how the devices share the model. mode
      * single (one device, or a split run one part after the other), layers

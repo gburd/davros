@@ -234,8 +234,9 @@ void args_fill_update_options(const CliArgs *args, UpdateOptions *o);
 // Print usage help
 void print_usage(const char *prog_name);
 
-/* A --device value: one entry (cpu, vulkan, vulkan:N, cuda, cuda:N) or a
- * comma list of 2 to 16 (ROADMAP 5.6), cpu only first. 1 when valid. */
+/* A --device value: one entry (cpu, vulkan, vulkan:N, cuda, cuda:N, hip,
+ * hip:N), a comma list of 2 to 16 (ROADMAP 5.6), cpu only first, or
+ * openvino[:NAME|N] alone (a prefill device). 1 when valid. */
 int device_spec_ok(const char *s);
 
 /* A comma list of layer counts (--gpu-layers n1,n2,...) into

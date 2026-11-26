@@ -525,6 +525,7 @@ set(API_SOURCES
     src/engine/model_registry.c
     src/engine/placement.c
     src/engine/placement_cache.c
+    src/engine/prefill_dev.c
     src/engine/spec_ngram.c
     src/engine/spec_policy.c
     src/engine/device_worker.c

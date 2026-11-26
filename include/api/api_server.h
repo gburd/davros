@@ -168,6 +168,15 @@ typedef struct {
     int              auto_reprobe;   /* --placement-reprobe: the cache was not read */
     double           auto_probe_ms;  /* the probe's wall time at this start (0 when cached) */
     PlacementChoice  auto_choice;
+    /* --device openvino (ROADMAP 5.7): a prefill device beside the CPU
+     * (engine/prefill_dev.h). The model runs on the CPU (n_parts 0); prompt
+     * chunks of prefill_min_rows or more rows go to prefill_part. NULL:
+     * none. */
+    const DvBackendOps *prefill_ops;
+    DvDevice        *prefill_dev;
+    DvPart          *prefill_part;
+    const char      *prefill_name;
+    int              prefill_min_rows, prefill_max_rows;
     const DvBackendOps *gpu_ops;
     DvDevice        *gpu_dev;
     DvPart          *gpu_part;

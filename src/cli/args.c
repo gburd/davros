@@ -136,15 +136,20 @@ void print_usage(const char *prog_name) {
     printf("                      --list-devices), cuda or cuda:N (an NVIDIA GPU), hip\n");
     printf("                      or hip:N (an AMD GPU, ROCm), or a comma list of them\n");
     printf("                      (vulkan:0,vulkan:1; cpu first if listed; backends may\n");
-    printf("                      mix): the layers over the devices in list order. With\n");
+    printf("                      mix): the layers over the devices in list order; or\n");
+    printf("                      openvino[:NPU|GPU|CPU|N] alone (prompt chunks on an Intel\n");
+    printf("                      NPU through OpenVINO; the CPU decodes; greedy text can\n");
+    printf("                      differ from a CPU-only server's: the CPU rounds\n");
+    printf("                      activations to 8 bits, the NPU computes in f16). With\n");
     printf("                      --server. Vulkan: dense and routed-MoE models of F32,\n");
     printf("                      F16, legacy (Q4_0..Q8_0) and K-quant (Q2_K..Q6_K)\n");
-    printf("                      weights; CUDA and HIP: dense Llama-family models of the\n");
-    printf("                      same weights; on any of them, an encoder's layers\n");
-    printf("                      (embeddings, rerank, systemone; one device). Needs a\n");
-    printf("                      build with VULKAN=1, CUDA=1 or HIP=1 and\n");
-    printf("                      davros-vulkan.so, davros-cuda.so or davros-hip.so next\n");
-    printf("                      to the binary.\n");
+    printf("                      weights; CUDA, HIP and OpenVINO: dense Llama-family\n");
+    printf("                      models of the same weights; on Vulkan, CUDA and HIP, an\n");
+    printf("                      encoder's layers (embeddings, rerank, systemone; one\n");
+    printf("                      device). Needs davros-vulkan, davros-cuda, davros-hip or\n");
+    printf("                      davros-openvino (.so, .dll) next to the binary (VULKAN=1,\n");
+    printf("                      CUDA=1, HIP=1 builds; CMake -DDAVROS_OPENVINO_DIR= for\n");
+    printf("                      OpenVINO).\n");
     printf("  --gpu-layers <n>    With a GPU --device: put the last n layers (and the output\n");
     printf("                      layer) on the GPU and the rest on the CPU; all puts the\n");
     printf("                      whole model on the GPU, 0 none (llama.cpp's -ngl). Not\n");
@@ -167,7 +172,7 @@ void print_usage(const char *prog_name) {
     printf("                      from the request count the probe says it pays at).\n");
     printf("  --placement-reprobe With --placement auto: measure the devices again instead\n");
     printf("                      of using the cached choice, and cache the new one.\n");
-    printf("  --list-devices      List the Vulkan, CUDA and HIP devices and exit.\n");
+    printf("  --list-devices      List the Vulkan, CUDA, HIP and OpenVINO devices and exit.\n");
     printf("  --gpu-attention <k> GPU attention kernel: head (default; one workgroup per\n");
     printf("                      query head) | gqa (one per KV head: K/V read once per\n");
     printf("                      group; slower today, see docs/ROADMAP.md Stage 5).\n");
@@ -419,6 +424,10 @@ static int device_item_ok(const char *s, size_t len) {
 }
 
 int device_spec_ok(const char *s) {
+    /* A prefill device (openvino, openvino:NPU, openvino:1) stands alone:
+     * it runs prompt chunks beside the CPU, not a range of layers. */
+    if (s && strncmp(s, "openvino", 8) == 0 && (!s[8] || (s[8] == ':' && s[9] && !strchr(s, ','))))
+        return 1;
     int n = 0;
     while (s && *s) {
         const char *c = strchr(s, ',');
@@ -747,7 +756,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->device = argv[++i];
             if (!device_spec_ok(args->device)) {
                 fprintf(stderr, "Error: --device must be cpu, vulkan, vulkan:N, cuda, cuda:N, hip or "
-                        "hip:N, or a comma list of 2 to 16 of them (cpu first, if listed)\n");
+                        "hip:N, or a comma list of 2 to 16 of them (cpu first, if listed), or "
+                        "openvino[:NPU|GPU|CPU|N] alone\n");
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--gpu-layers") == 0 && i + 1 < argc) {

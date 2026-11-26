@@ -65,7 +65,7 @@ static void test_config_reflects_defaults_and_limits(void) {
     TEST_ASSERT_EQ(api_max_tokens_limit(&ctx), 1000, "explicit limit");
     TEST_ASSERT(strstr(j, "\"parallel\":{\"slots\":1,\"requested\":1,\"batch_tokens\":128") != NULL,
                 "parallel: sequential by default, batch size published");
-    TEST_ASSERT(strstr(j, "\"device\":{\"kind\":\"cpu\",\"name\":null,\"attention\":null,\"gpu_layers\":0}") != NULL, "device: cpu by default");
+    TEST_ASSERT(strstr(j, "\"device\":{\"kind\":\"cpu\",\"name\":null,\"attention\":null,\"gpu_layers\":0,\"prefill\":null}") != NULL, "device: cpu by default");
     TEST_ASSERT(strstr(j, "\"placement\":{\"mode\":\"single\",\"gpu_layers\":0,\"devices\":[\"cpu0\"]}") != NULL,
                 "placement: single on cpu0 by default");
     TEST_ASSERT(strstr(j, "\"accel\":[") != NULL, "accel: libxtc's accelerator nodes listed");

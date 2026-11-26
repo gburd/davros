@@ -125,6 +125,16 @@ typedef struct {
     const Config             *draft_cfg;
     const TransformerWeights *draft_w;
     const MoEConfig          *draft_mc;
+    /* A prefill device (ROADMAP 5.7, engine/prefill_dev.h): with no device
+     * parts (the CPU forward pass), a step's prompt chunk of at least
+     * prefill_min_rows rows (one sequence, at most prefill_max_rows) runs
+     * on prefill_part instead, its KV written into the slot's RunState,
+     * while the step's other rows run on the CPU. One chunk a step, the
+     * oldest job's. A chunk the part declines (its graph not compiled yet)
+     * runs on the CPU. NULL: none. */
+    const DvBackendOps *prefill_ops;
+    DvPart             *prefill_part;
+    int                 prefill_min_rows, prefill_max_rows;
 } BatchCoreOptions;
 
 /* 2026-11-17: 16 positions per block, as vLLM's CPU default; measured
@@ -166,6 +176,11 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
                              PromptStore *pstore, const MoEConfig *mc,
                              Tokenizer *tok, ThreadPool *tp, const BatchCoreOptions *opt);
 void batch_core_destroy(BatchCore *bc);
+
+/* Prompt rows the prefill device ran, and the rows it declined (the CPU
+ * ran them), since the core was made (/metrics). */
+long long batch_core_prefill_rows(const BatchCore *bc);
+long long batch_core_prefill_declined(const BatchCore *bc);
 
 /* Queues a job (FIFO). Engine side, any time. */
 void batch_core_add(BatchCore *bc, BatchCoreJob *job);

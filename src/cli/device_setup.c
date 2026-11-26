@@ -8,6 +8,7 @@
 
 #include "backend/cpu_backend.h"
 #include "distributed/dist_plan.h"
+#include "engine/prefill_dev.h"
 #include "kv_cache/kv_strategy.h"
 #include "core/bw_cache.h"
 #include "core/hardware_profile.h"
@@ -30,6 +31,28 @@ static void parse_device(const char *device, char *name, size_t cap, int *index)
     memcpy(name, device, n);
     name[n] = '\0';
     *index = colon ? atoi(colon + 1) : -1;
+}
+
+/* The device index of --device name:X: X itself when it is a number, else
+ * the first of ops' devices (its list, "i: NAME ...") whose name starts
+ * with X (openvino:NPU, openvino:GPU); index (-1, the default device) when
+ * there is no suffix or no device matches (open then says why). */
+static int device_index(const DvBackendOps *ops, const char *device, int index) {
+    const char *colon = strchr(device, ':');
+    if (!colon || (colon[1] >= '0' && colon[1] <= '9')) return index;
+    char buf[4096] = "";
+    if (ops->list(buf, sizeof(buf)) < 0) return index;
+    size_t want = strlen(colon + 1);
+    for (char *line = buf; *line; ) {
+        char *nl = strchr(line, '\n'), *sp = strchr(line, ' ');
+        if (nl) *nl = '\0';
+        if (sp && strncmp(sp + 1, colon + 1, want) == 0) return atoi(line);
+        if (!nl) break;
+        line = nl + 1;
+    }
+    fprintf(stderr, "Warning: --device %s: no %s device named %s; using its default\n", device, ops->name,
+            colon + 1);
+    return index;
 }
 
 /* The model's bytes: a .gguf's size, or a Hugging Face directory's shards. */
@@ -103,6 +126,13 @@ void device_teardown(ApiContext *ctx) {
         ctx->gpu_ops->close(ctx->gpu_dev);
         ctx->enc_dev.enc = NULL;
         ctx->enc_dev.ops = NULL;
+    }
+    if (ctx->prefill_part) {
+        ctx->prefill_ops->part_free(ctx->prefill_part);
+        ctx->prefill_ops->close(ctx->prefill_dev);
+        ctx->prefill_part = NULL;
+        ctx->prefill_dev = NULL;
+        ctx->prefill_ops = NULL;
     }
     for (int i = ctx->n_parts - 1; i >= 0; i--) {
         ctx->part_ops[i]->part_free(ctx->parts[i]);
@@ -895,6 +925,56 @@ static int encoder_setup(ApiContext *ctx, const DvBackendOps *ops, int index, co
     return 0;
 }
 
+/* The prompt rows a step sends to the prefill device, at least (a chunk
+ * of fewer runs on the CPU with the step's other rows): below this the
+ * device's fixed-shape graph does mostly padding, and a CPU step of that
+ * many rows is short. */
+#define PREFILL_MIN_ROWS_DEFAULT 32
+
+/* A prefill backend (DvBackendOps.prefill_begin, --device openvino): the
+ * device takes prompt chunks of up to `rows` rows; the model stays on the
+ * CPU, which decodes. Returns 0, or -1 with the reason printed. */
+static int prefill_setup(ApiContext *ctx, const DvBackendOps *ops, int index, const Config *cfg,
+                         const TransformerWeights *w, const MoEConfig *mc, int max_seq,
+                         const DeviceSetupOptions *o) {
+    char err[512] = "";
+    if (o->gpu_layers != GPU_LAYERS_UNSET && o->gpu_layers != GPU_LAYERS_ALL) {
+        fprintf(stderr, "Error: --device %s runs prompt chunks of the whole model; drop --gpu-layers\n",
+                o->device);
+        return -1;
+    }
+    if (o->placement && strcmp(o->placement, "auto") != 0) {
+        fprintf(stderr, "Error: --device %s: --placement %s is for GPU devices; the %s device runs "
+                "prompt chunks beside the CPU\n", o->device, o->placement, ops->name);
+        return -1;
+    }
+    const char *why = prefill_dev_supported(ctx->run_state);
+    if (why) {
+        fprintf(stderr, "Error: --device %s: %s\n", o->device, why);
+        return -1;
+    }
+    DvDevice *d = open_checked(ops, index, cfg, w, mc, o->device);
+    if (!d) return -1;
+    DvPartSpec spec = { 0, cfg->n_layers, 1, max_seq, o->rows, mc };
+    DvPart *p = ops->part_create(d, cfg, w, &spec, err, sizeof(err));
+    if (!p) {
+        fprintf(stderr, "Error: --device %s (%s): %s\n", o->device, ops->device_name(d), err);
+        ops->close(d);
+        return -1;
+    }
+    ctx->prefill_ops = ops;
+    ctx->prefill_dev = d;
+    ctx->prefill_part = p;
+    ctx->prefill_name = ops->device_name(d);
+    ctx->prefill_max_rows = o->rows;
+    ctx->prefill_min_rows = o->rows < PREFILL_MIN_ROWS_DEFAULT ? o->rows : PREFILL_MIN_ROWS_DEFAULT;
+    printf("[%s] %s: prompt chunks of %d to %d rows; the CPU decodes and runs the rest\n", ops->name,
+           ctx->prefill_name, ctx->prefill_min_rows, ctx->prefill_max_rows);
+    lora_registry_refuse(&ctx->loras, "LoRA adapters are not on the prefill device; this server "
+                         "runs prompt chunks with --device");
+    return 0;
+}
+
 int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                  ThreadPool *tp, int max_seq, const DeviceSetupOptions *o) {
     /* The batch core the parts run in has no remote ranges; the server
@@ -927,6 +1007,8 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
         return -1;
     }
     if (cfg->is_encoder) return encoder_setup(ctx, ops, index, w, o);
+    if (dv_op_has(ops, prefill_begin) && dv_op_has(ops, prefill_end))
+        return prefill_setup(ctx, ops, device_index(ops, o->device, index), cfg, w, mc, max_seq, o);
     int n_layers = cfg->n_layers;
     int gl = o->gpu_layers < 0 || o->gpu_layers > n_layers ? n_layers : o->gpu_layers;
     if (o->placement && strcmp(o->placement, "data") == 0 && gl < n_layers) {
@@ -1050,10 +1132,12 @@ int device_list(void) {
     for (int i = 0; i < na && i < 16; i++)
         printf("  %s %s %s%s%s\n", ad[i].kind == XTC_ACCEL_KIND_NPU ? "npu" : "gpu", ad[i].name, ad[i].node,
                ad[i].driver[0] ? " driver " : "", ad[i].driver);
-    /* Then each GPU module's own view: --device vulkan:N, cuda:N and hip:N index these. */
-    static const char *const mods[3][2] = { { "vulkan", "Vulkan" }, { "cuda", "CUDA" }, { "hip", "HIP" } };
+    /* Then each module's own view: --device vulkan:N, cuda:N, hip:N and
+     * openvino:N index these. */
+    static const char *const mods[4][2] = { { "vulkan", "Vulkan" }, { "cuda", "CUDA" }, { "hip", "HIP" },
+                                            { "openvino", "OpenVINO" } };
     int found = 0;
-    for (int m = 0; m < 3; m++) {
+    for (int m = 0; m < 4; m++) {
         char err[512] = "", buf[4096] = "";
         const DvBackendOps *ops = dv_backend_load(mods[m][0], err, sizeof(err));
         int n = ops ? ops->list(buf, sizeof(buf)) : -1;

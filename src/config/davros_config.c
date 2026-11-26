@@ -52,7 +52,7 @@ static const DavrosCfgKey g_schema[] = {
     { "threads",         DAVROS_CFG_INT,    "hardware", "Worker threads (0 = auto)", NULL, 0, 1024, 0 },
     { "simd",            DAVROS_CFG_STRING, "hardware", "SIMD backend", "auto|avx2|avx512f|vnni|scalar", 0, 0, 0 },
     { "classifier",      DAVROS_CFG_STRING, "hardware", "LM-head precision", "auto|bf16|int8|int4|auto-fast", 0, 0, 0 },
-    { "device",          DAVROS_CFG_STRING, "hardware", "Where the model runs: cpu, vulkan, vulkan:N, cuda, cuda:N, hip or hip:N, or a comma list of them (layers over the devices in list order)", NULL, 0, 0, 0 },
+    { "device",          DAVROS_CFG_STRING, "hardware", "Where the model runs: cpu, vulkan, vulkan:N, cuda, cuda:N, hip or hip:N, or a comma list of them (layers over the devices in list order), or openvino[:NPU|GPU|CPU|N] (prompt chunks on an NPU)", NULL, 0, 0, 0 },
     { "gpu-layers",      DAVROS_CFG_STRING, "hardware", "Layers on the GPU with a GPU --device (a number, or all; with a --device list, one count per device: n1,n2,...)", NULL, 0, 0, 0 },
     { "gpu-attention",   DAVROS_CFG_STRING, "hardware", "GPU attention kernel", "head|gqa", 0, 0, 0 },
     { "placement",       DAVROS_CFG_STRING, "hardware", "How the devices share the model with a GPU --device or a device list", "auto|single|data|layers", 0, 0, 0 },

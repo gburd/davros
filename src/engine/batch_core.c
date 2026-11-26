@@ -6,6 +6,7 @@
 #include "core/log.h"
 #include "engine/batch_core.h"
 #include "engine/placement.h"
+#include "engine/prefill_dev.h"
 #include "engine/spec_ngram.h"
 #include "engine/spec_policy.h"
 #include "transformer/forward.h"
@@ -161,6 +162,11 @@ struct BatchCore {
     unsigned char *d_want;
     SpecBatchScratch dsb;
     float     *d_logits;
+    /* The prefill device (opt.prefill_ops): rows it ran and rows it
+     * declined, and the logits row of the chunk it ran this step. */
+    atomic_llong prefill_rows, prefill_declined;
+    float     *pf_logits;
+    int       *pf_tok, *pf_pos;                /* [prefill_max_rows] the chunk's rows */
 };
 
 int batch_core_supported(const TransformerWeights *w, const MoEConfig *mc) {
@@ -237,6 +243,12 @@ long long batch_core_spec_proposed(const BatchCore *bc) { return bc ? atomic_loa
 long long batch_core_spec_accepted(const BatchCore *bc) { return bc ? atomic_load(&bc->spec_accepted) : 0; }
 
 int batch_core_kv_block(const BatchCore *bc) { return bc && bc->paged ? bc->pool.block_size : 0; }
+
+long long batch_core_prefill_rows(const BatchCore *bc) { return bc ? atomic_load(&bc->prefill_rows) : 0; }
+
+long long batch_core_prefill_declined(const BatchCore *bc) {
+    return bc ? atomic_load(&bc->prefill_declined) : 0;
+}
 
 /* Gives slot sl's KV memory back; returns the positions released. */
 static long long slot_free_kv(BatchCore *bc, Slot *sl) {
@@ -1113,34 +1125,137 @@ static int part_device(const BatchCore *bc, int p) {
     return bc->opt.device ? bc->opt.device[p] : 0;
 }
 
+/* Slot idx's next device chunk (prefill_begin_step's rule): its row
+ * count, or 0 when the job's next rows are not a chunk the device takes
+ * (not prompt rows, too few, or something the device does not run: a LoRA
+ * adapter, steering, prompt logprobs, a preempted job's recompute, which
+ * replays generated tokens). take: the chunk's rows into bc->pf_tok /
+ * pf_pos and, paged, blocks for all of them (plan took blocks only for the
+ * rows it planned); else only the count, nothing taken. */
+static int device_chunk(BatchCore *bc, int idx, int take) {
+    Slot *sl = &bc->slots[idx];
+    const GenSession *g = &sl->job->g;
+    const RunState *st = sl->s;
+    if (g->kv_pos != g->step || g->step >= g->n_prompt - 1 || st->active_lora ||
+        (st->steer.v && st->steer.scale != 0.0f) || gen_session_needs_logits(g))
+        return 0;
+    int left = g->n_prompt - g->step, n = left < bc->opt.prefill_max_rows ? left : bc->opt.prefill_max_rows;
+    if (n < bc->opt.prefill_min_rows) return 0;
+    if (!take) return n;
+    n = gen_session_input_rows(g, bc->pf_tok, bc->pf_pos, n);
+    if (n > 0 && bc->paged) {
+        int covered = slot_grow(bc, sl, bc->pf_pos[0] + n) - bc->pf_pos[0];
+        if (covered < n) n = covered;
+    }
+    return n >= bc->opt.prefill_min_rows ? n : 0;
+}
+
+/* The prefill device (opt.prefill_ops): the step's first job whose next
+ * rows are a device chunk (device_chunk; decode rows are planned first,
+ * so it is the oldest prompt's) runs that chunk there and leaves the step,
+ * so the CPU runs the rest while the device runs the chunk. The chunk is
+ * read from the session, not from the step's rows: the next
+ * prefill_max_rows prompt rows, or the rest of the prompt, so where a
+ * prompt's chunks fall depends on the request (and what the prefix cache
+ * held) alone. A chunk shorter than prefill_min_rows stays with the CPU.
+ * Returns the slot index of the chunk begun, or -1 when none was (no
+ * candidate, or the device declined: the CPU runs the planned rows).
+ * *n_out gets its rows, *want_out whether its last row wants logits. */
+
+static int prefill_begin_step(BatchCore *bc, Group *gr, PrefillDevRun *run, int *n_out, int *want_out) {
+    const BatchCoreOptions *o = &bc->opt;
+    if (!o->prefill_ops || !o->prefill_part) return -1;
+    int pick = -1, n = 0;
+    for (int k = 0; k < gr->n_order && pick < 0; k++)
+        if ((n = device_chunk(bc, gr->order[k], 1)) > 0) pick = gr->order[k];
+    if (pick < 0) return -1;
+    Slot *sl = &bc->slots[pick];
+    int rc = prefill_dev_begin(run, o->prefill_ops, o->prefill_part, sl->s, bc->pf_tok, n, bc->pf_pos[0],
+                               bc->cfg, bc->w);
+    if (rc == 1) {
+        atomic_fetch_add(&bc->prefill_declined, n);
+        return -1;
+    }
+    *n_out = n;
+    *want_out = gen_session_row_wants(&sl->job->g, n - 1);
+    /* The chunk leaves the CPU's step, and so does every other job's
+     * device chunk: it waits for the device (a later step) instead of
+     * running on the CPU, so which device computes a prompt's KV depends
+     * on the request alone. */
+    int rows = gr->rows, n_order = gr->n_order;
+    for (int k = n_order - 1; k >= 0; k--) {
+        int idx = gr->order[k];
+        if (idx == pick || device_chunk(bc, idx, 0) > 0) unplan(gr, idx, gr->count, &rows, &n_order);
+    }
+    gr->rows = rows;
+    gr->n_order = n_order;
+    if (rc != 0) {
+        /* Failed to start: the job ends with an error at its next boundary. */
+        sl->job->g.finish = GEN_FINISH_ERROR;
+        sl->job->g.done = 1;
+        DLOG_ERROR("[parallel] the prefill device failed to start a prompt chunk");
+        return -1;
+    }
+    return pick;
+}
+
+/* The chunk prefill_begin_step began on slot idx (n rows): waits for it,
+ * and the session takes its rows as the CPU's step would have given them
+ * (no logits but the last row's, when it wants them). */
+static void prefill_end_step(BatchCore *bc, PrefillDevRun *run, int idx, int n, int want) {
+    Slot *sl = &bc->slots[idx];
+    GenSession *g = &sl->job->g;
+    int rc = prefill_dev_end(run, bc->cfg, bc->w, &bc->sb, bc->tp, want ? bc->pf_logits : NULL);
+    if (rc != 0) {
+        DLOG_ERROR("[parallel] the prefill device's chunk failed");
+        g->finish = GEN_FINISH_ERROR;
+        g->done = 1;
+        return;
+    }
+    atomic_fetch_add(&bc->prefill_rows, n);
+    for (int k = 0; k < n && !g->done; k++) gen_session_consume(g, k == n - 1 && want ? bc->pf_logits : NULL);
+    if (bc->paged) {
+        slot_register_blocks(bc, sl);
+        spec_trim(bc, sl);
+    }
+}
+
 /* The CPU forward pass over every active job (no parts): one row (a lone
  * job decoding) runs the single-sequence forward, ~5% faster than a
- * one-row batch and exactly what generate_ex runs. */
+ * one-row batch and exactly what generate_ex runs. A prompt chunk may run
+ * on the prefill device meanwhile (prefill_begin_step). */
 static void step_cpu(BatchCore *bc) {
     Group *gr = &bc->grp[0];
     double t0 = now_s();   /* from planning: a draft model's passes run in plan */
     if (plan(bc, 0) == 0) return;
     (void)xtc_tail_app(TAIL_STEP, (uint64_t)gr->rows);
+    PrefillDevRun run;
+    int pf_n = 0, pf_want = 0, pf = prefill_begin_step(bc, gr, &run, &pf_n, &pf_want);
     TernaryError err = TN_OK;
     float *single = NULL;
-    if (gr->rows == 1)
+    /* A row left alone by the device's chunk keeps the batched kernels it
+     * would have had beside the chunk: the device changes no row's bits. */
+    if (gr->rows == 1 && pf < 0)
         single = transformer_forward(gr->row_tok[0], gr->row_pos[0], bc->cfg, bc->w,
                                      gr->row_state[0], bc->mc, bc->tp);
-    else
+    else if (gr->rows > 0)
         err = transformer_forward_multi_ex(gr->row_tok, gr->row_pos, gr->row_state, gr->rows,
                                            gr->row_want, bc->cfg, bc->w, &bc->sb, bc->mc,
                                            bc->tp, bc->logits);
     if (err != TN_OK)
         DLOG_ERROR("[parallel] batched forward failed: {}", tn_error_str(err));
-    consume(bc, gr, err, single, bc->logits);
+    /* The CPU's rows first: the device chunk's head reuses the scratch. */
+    if (gr->rows) consume(bc, gr, err, single, bc->logits);
     for (int o = 0; bc->paged && err == TN_OK && o < gr->n_order; o++) {
         slot_register_blocks(bc, &bc->slots[gr->order[o]]);
         spec_trim(bc, &bc->slots[gr->order[o]]);
     }
+    if (pf >= 0) prefill_end_step(bc, &run, pf, pf_n, pf_want);
     gr->steps++;
     gr->last_rows = gr->rows;
     gr->last_secs = now_s() - t0;
-    if (err == TN_OK) spec_learn(bc, gr);
+    /* A step the device took part in says nothing about drafting on the CPU. */
+    if (err == TN_OK && pf < 0) spec_learn(bc, gr);
 }
 
 /* A part failed for group gi: the step stops, and the group's boundary
@@ -1614,6 +1729,7 @@ static void free_all(BatchCore *bc) {
     spec_batch_scratch_free(&bc->dsb);
     free(bc->d_tok); free(bc->d_pos); free(bc->d_slot); free(bc->d_who); free(bc->d_state);
     free(bc->d_want); free(bc->d_logits);
+    free(bc->pf_logits); free(bc->pf_tok); free(bc->pf_pos);
     for (int g = 0; g < BATCH_CORE_MAX_GROUPS; g++) {
         Group *gr = &bc->grp[g];
         free(gr->row_tok); free(gr->row_pos); free(gr->row_state); free(gr->row_slot);
@@ -1805,6 +1921,16 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
         sl->pc = &sl->own_pc;
     }
     if (ok && opt->draft_cfg) ok = draft_alloc(bc, slot0->max_seq_len) == TN_OK;
+    if (ok && opt->prefill_ops) {
+        if (opt->n_parts || opt->prefill_min_rows < 1 || opt->prefill_max_rows < opt->prefill_min_rows)
+            ok = 0;
+        else {
+            bc->pf_logits = (float *)malloc((size_t)cfg->vocab_size * sizeof(float));
+            bc->pf_tok = (int *)malloc((size_t)opt->prefill_max_rows * sizeof(int));
+            bc->pf_pos = (int *)malloc((size_t)opt->prefill_max_rows * sizeof(int));
+            ok = bc->pf_logits && bc->pf_tok && bc->pf_pos;
+        }
+    }
     /* With parts the KV lives in the parts: mark the host KV resident so
      * gen_session_start never commits pages nothing reads. */
     for (int i = 0; ok && opt->n_parts && i < n; i++) bc->slots[i].s->kv_committed = bc->slots[i].s->max_seq_len;

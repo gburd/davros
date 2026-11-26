@@ -1013,6 +1013,27 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             }
         }
         len = strlen(buf);
+        /* --device openvino: the prefill device's chunks (ROADMAP 5.7). */
+        if (ctx->prefill_part && len < METRICS_CAP) {
+            unsigned long long pf_ns = 0, pf_chunks = 0;
+            ctx->prefill_ops->busy(ctx->prefill_dev, &pf_ns, &pf_chunks);
+            snprintf(buf + len, METRICS_CAP - len,
+                "# HELP davros_prefill_device_seconds_total Time the prefill device ran prompt chunks (start to finish).\n"
+                "# TYPE davros_prefill_device_seconds_total counter\n"
+                "davros_prefill_device_seconds_total{name=\"%s\"} %.6f\n"
+                "# HELP davros_prefill_device_chunks_total Prompt chunks the prefill device ran.\n"
+                "# TYPE davros_prefill_device_chunks_total counter\n"
+                "davros_prefill_device_chunks_total %llu\n"
+                "# HELP davros_prefill_device_rows_total Prompt rows the prefill device ran.\n"
+                "# TYPE davros_prefill_device_rows_total counter\n"
+                "davros_prefill_device_rows_total %lld\n"
+                "# HELP davros_prefill_device_declined_rows_total Prompt rows the CPU ran because the device had no graph ready for them.\n"
+                "# TYPE davros_prefill_device_declined_rows_total counter\n"
+                "davros_prefill_device_declined_rows_total %lld\n",
+                ctx->prefill_name ? ctx->prefill_name : "", (double)pf_ns / 1e9, pf_chunks,
+                batch_core_prefill_rows(ctx->engine.core), batch_core_prefill_declined(ctx->engine.core));
+            len = strlen(buf);
+        }
         /* A split model: each part's own time, so the CPU/GPU balance of
          * --gpu-layers shows (the device thread's busy time above is both). */
         if (ctx->n_parts > 1 && len < METRICS_CAP) {
@@ -4544,13 +4565,13 @@ static void start_parallel(ApiContext *ctx) {
     ctx->parallel_slots = 1;
     ctx->parallel_note = NULL;
     /* With device parts every request goes through the batch core (the
-     * parts' forward pass), even one at a time. */
-    if (ctx->n_parts && want < 1) want = 1;
+     * parts' forward pass), even one at a time; so with a prefill device. */
+    if ((ctx->n_parts || ctx->prefill_part) && want < 1) want = 1;
     if (want > 1 && !batch_core_supported(ctx->weights, ctx->moe_cfg)) {
         ctx->parallel_note = "this model architecture runs one request at a time "
                              "(batched serving covers dense, Qwen3, MLA, Mamba and routed-expert "
                              "models; not Qwen3.5 or Nemotron-H)";
-    } else if (want > 1 || ctx->n_parts) {
+    } else if (want > 1 || ctx->n_parts || ctx->prefill_part) {
         /* The batch core drafts at most SPEC_POLICY_MAX_DEPTH rows per job
          * and step; the CLI's --draft-model loop takes up to 64. */
         if (ctx->server_config.spec_tokens > SPEC_POLICY_MAX_DEPTH) {
@@ -4578,6 +4599,12 @@ static void start_parallel(ApiContext *ctx) {
             o.draft_mc = ctx->draft_mc;
         }
         static int route_part[3], route_slot[3];
+        if (ctx->prefill_part) {
+            o.prefill_ops = ctx->prefill_ops;
+            o.prefill_part = ctx->prefill_part;
+            o.prefill_min_rows = ctx->prefill_min_rows;
+            o.prefill_max_rows = ctx->prefill_max_rows;
+        }
         if (ctx->n_parts) {
             o.ops = ctx->part_ops;
             o.part = ctx->parts;
