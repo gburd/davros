@@ -13,11 +13,13 @@
  * P: 0 (a chunk at position 0) and the powers of two from C up to the
  * context. A chunk at pos0 runs on the smallest P >= pos0, its unused past
  * masked. The NPU compiles a graph in seconds to minutes (SmolLM2-1.7B:
- * 15 minutes the first time; the blob cache serves it in under a second
- * later), so the graphs compile on a thread of their own, smallest P
- * first, and prefill_begin answers 1 (run the chunk elsewhere) for a P
- * that is not ready yet: the server starts at once and serves from the
- * CPU until the NPU is ready.
+ * 15 minutes and more the first time), so the graphs are made on a thread
+ * of their own and prefill_begin answers 1 (run the chunk elsewhere) for a
+ * P that is not ready yet: the server starts at once and serves from the
+ * CPU until the NPU is ready. Compiled graphs are kept in the davros cache
+ * (blob_path): the thread first loads every graph the cache holds, at
+ * normal priority, then compiles the rest at idle priority, smallest P
+ * first.
  *
  * Completion: prefill_begin starts the request (ov_infer_request_start_async)
  * and prefill_end waits for it (ov_infer_request_wait_for) on the device
@@ -38,7 +40,9 @@
 #include <direct.h>
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -90,10 +94,13 @@ static void make_dir(const char *p) {
 #endif
 }
 
-/* The blob cache: $DAVROS_CACHE_DIR/openvino, else
+/* The compiled graphs' cache: $DAVROS_CACHE_DIR/openvino, else
  * $XDG_CACHE_HOME/davros/openvino, else ~/.cache/davros/openvino
  * (%LOCALAPPDATA%\davros\openvino on Windows), as the rest of davros
- * places its caches. Creates the directories. "" when none applies. */
+ * places its caches. Creates the directories. "" when none applies.
+ * shortcut: nothing bounds it (one SmolLM2-1.7B model and context is about
+ * 16 GB on the NPU); add a size cap with eviction, as --fit-cache-mb has,
+ * once graphs per past length give way to one shared graph. */
 static void cache_dir(char *out, size_t cap) {
     const char *d;
     out[0] = '\0';
@@ -120,6 +127,108 @@ static void cache_dir(char *out, size_t cap) {
     if (out[0]) make_dir(out);
 }
 
+/* A read-only mapping of a whole file. */
+typedef struct {
+    void  *p;
+    size_t n;
+#if defined(_WIN32)
+    HANDLE file, map;
+#endif
+} FileMap;
+
+/* Maps path; 0, or -1 when it is absent or cannot be mapped. */
+static int map_file(const char *path, FileMap *m) {
+    memset(m, 0, sizeof(*m));
+#if defined(_WIN32)
+    m->file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                          FILE_ATTRIBUTE_NORMAL, NULL);
+    if (m->file == INVALID_HANDLE_VALUE) return -1;
+    LARGE_INTEGER sz;
+    if (!GetFileSizeEx(m->file, &sz) || sz.QuadPart <= 0 ||
+        !(m->map = CreateFileMappingA(m->file, NULL, PAGE_READONLY, 0, 0, NULL)) ||
+        !(m->p = MapViewOfFile(m->map, FILE_MAP_READ, 0, 0, 0))) {
+        if (m->map) CloseHandle(m->map);
+        CloseHandle(m->file);
+        memset(m, 0, sizeof(*m));
+        return -1;
+    }
+    m->n = (size_t)sz.QuadPart;
+#else
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st;
+    void *p = fstat(fd, &st) == 0 && st.st_size > 0
+            ? mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    close(fd);
+    if (p == MAP_FAILED) return -1;
+    m->p = p;
+    m->n = (size_t)st.st_size;
+#endif
+    return 0;
+}
+
+static void unmap_file(FileMap *m) {
+    if (!m->p) return;
+#if defined(_WIN32)
+    UnmapViewOfFile(m->p);
+    CloseHandle(m->map);
+    CloseHandle(m->file);
+#else
+    munmap(m->p, m->n);
+#endif
+    memset(m, 0, sizeof(*m));
+}
+
+/* Renames tmp over dst. 0, or -1. */
+static int replace_file(const char *tmp, const char *dst) {
+#if defined(_WIN32)
+    return MoveFileExA(tmp, dst, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
+#else
+    return rename(tmp, dst);
+#endif
+}
+
+static int self_pid(void) {
+#if defined(_WIN32)
+    return (int)GetCurrentProcessId();
+#else
+    return (int)getpid();
+#endif
+}
+
+/* 1 when a file can be created in dir. */
+static int dir_writable(const char *dir) {
+    char probe[1100];
+    snprintf(probe, sizeof(probe), "%s/.probe-%d", dir, self_pid());
+    FILE *f = fopen(probe, "wb");
+    if (!f) return 0;
+    int ok = fputc(1, f) != EOF;
+    ok &= fclose(f) == 0;
+    remove(probe);
+    return ok;
+}
+
+/* Two 64-bit lanes over n bytes, 8 at a time: the blob key (blob_path).
+ * Not a cryptographic hash: it names a cache file, it does not defend one. */
+static void hash2(uint64_t h[2], const void *data, size_t n) {
+    const unsigned char *b = (const unsigned char *)data;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        memcpy(&w, b + i, 8);
+        h[0] = (h[0] ^ w) * 0x9E3779B97F4A7C15ull;
+        h[0] ^= h[0] >> 29;
+        h[1] = (h[1] + w) * 0xC2B2AE3D27D4EB4Full;
+        h[1] ^= h[1] >> 31;
+    }
+    for (; i < n; i++) {
+        h[0] = (h[0] ^ b[i]) * 0x100000001B3ull;
+        h[1] = (h[1] + b[i]) * 0x9E3779B97F4A7C15ull;
+    }
+    h[0] ^= (uint64_t)n;
+    h[1] += (uint64_t)n;
+}
+
 /* ── Device ──────────────────────────────────────────────────────────── */
 
 struct DvDevice {
@@ -127,9 +236,13 @@ struct DvDevice {
     char               name[64];      /* the OpenVINO device: "NPU", "GPU.0", "CPU" */
     char               full[160];     /* its full name */
     char               cache[1024];
+    char               driver[256];       /* ovb_device_driver: part of every blob's key */
+    int                cache_ok;          /* cache[] can be written */
     int                compile_threads;   /* the device takes COMPILATION_NUM_THREADS (the NPU) */
     atomic_ullong      busy_ns, steps;
 };
+
+static void ovb_device_driver(const DvDevice *d, char *buf, size_t cap);
 
 /* The OpenVINO devices, in OpenVINO's order; -1 with the reason in buf. */
 static int ovb_list(char *buf, size_t cap) {
@@ -201,6 +314,8 @@ static DvDevice *ovb_open(int index, char *err, size_t err_cap) {
         snprintf(d->full, sizeof(d->full), "%s", d->name);
     }
     cache_dir(d->cache, sizeof(d->cache));
+    d->cache_ok = d->cache[0] && dir_writable(d->cache);
+    ovb_device_driver(d, d->driver, sizeof(d->driver));
     char *sup = NULL;
     if (ov_core_get_property(d->core, d->name, ov_property_key_supported_properties, &sup) == OK && sup) {
         d->compile_threads = strstr(sup, "COMPILATION_NUM_THREADS") != NULL;
@@ -252,8 +367,14 @@ typedef struct {
     /* The IR's weights buffer. The graph's constants are views of it
      * (ov_tensor_create_from_host_ptr), and a device may keep reading
      * them after compiling (OpenVINO's CPU plugin does): it lives as long
-     * as the graph, unless the graph came from the blob cache. */
+     * as a compiled graph; a graph loaded from the cache holds none. */
     OvIr                 ir;
+    /* A graph loaded from the cache: its file, mapped. ov_core_import_model
+     * wraps the bytes in an ov::Tensor without copying them, and a plugin
+     * may keep reading them (OpenVINO's CPU plugin does: unmapped after the
+     * import, every chunk's output was wrong), so the mapping lives as long
+     * as the graph. */
+    FileMap              blob;
     atomic_int           ready;      /* 1 once compiled; 2 when its compile failed */
     double               compile_s;
 } Graph;
@@ -279,59 +400,44 @@ struct DvPart {
     int                       have_thr;
 };
 
-/* 1 when OpenVINO read compiled model cm from its blob cache (it then
- * holds no reference to the IR's buffers). */
-static int from_cache(const ov_compiled_model_t *cm) {
-    char *v = NULL;
-    int yes = ov_compiled_model_get_property(cm, "LOADED_FROM_CACHE", &v) == OK && v &&
-              (strcmp(v, "YES") == 0 || strcmp(v, "true") == 0 || strcmp(v, "1") == 0);
-    if (v) ov_free(v);
-    return yes;
+/* Builds graph g's IR into g->ir: its XML into *xml (caller frees). 0, or
+ * -1 with the reason in err. */
+static int build_ir(DvPart *p, Graph *g, char **xml, size_t *xml_len, char *err, size_t cap) {
+    memset(&g->ir, 0, sizeof(g->ir));
+    if (ov_graph_build(&g->ir, p->cfg, p->w, p->C, g->P, g_host->dequant, err, cap) != 0) return -1;
+    if (!(*xml = ovir_finish(&g->ir, xml_len))) {
+        set_err(err, cap, "out of memory");
+        return -1;
+    }
+    return 0;
 }
 
-/* Builds and compiles graph g of part p. 0, or -1 (g->ready 2). */
-static int compile_one(DvPart *p, Graph *g) {
-    OvIr *ir = &g->ir;
-    memset(ir, 0, sizeof(*ir));
-    char err[256] = "";
-    unsigned long long t0 = now_ns();
-    ov_model_t *model = NULL;
-    ov_tensor_t *wt = NULL;
-    char *xml = NULL;
-    size_t xml_len = 0;
-    int rc = -1;
-    if (ov_graph_build(ir, p->cfg, p->w, p->C, g->P, g_host->dequant, err, sizeof(err)) != 0) goto out;
-    if (!(xml = ovir_finish(ir, &xml_len))) { set_err(err, sizeof(err), "out of memory"); goto out; }
-    int64_t wd = (int64_t)ir->w_n;
-    ov_shape_t ws;
-    if (ov_shape_create(1, &wd, &ws) != OK) { ov_err(err, sizeof(err), "shape"); goto out; }
-    ov_status_e st = ov_tensor_create_from_host_ptr(U8, ws, ir->w, &wt);
-    ov_shape_free(&ws);
-    if (st != OK) { ov_err(err, sizeof(err), "weights tensor"); goto out; }
-    if (ov_core_read_model_from_memory_buffer(p->d->core, xml, xml_len, wt, &model) != OK) {
-        ov_err(err, sizeof(err), "read the graph");
-        goto out;
-    }
-    /* The cache directory, and at most COMPILATION_NUM_THREADS threads for
-     * the compiler (DAVROS_OV_COMPILE_THREADS, default 1): the NPU's
-     * compiler runs on the CPU's cores, and the CPU serves meanwhile. Only
-     * the cache directory enters the blob's key, so tools/ov_prefill (which
-     * sets no thread count) fills the same cache. */
-    const char *ct = getenv("DAVROS_OV_COMPILE_THREADS");
-    ov_property_t props[2];
-    size_t np = 0;
-    if (p->d->cache[0]) { props[np].key = ov_property_key_cache_dir; props[np++].value = p->d->cache; }
-    if (p->d->compile_threads) { props[np].key = "COMPILATION_NUM_THREADS"; props[np++].value = ct && *ct ? ct : "1"; }
-    if (ov_core_compile_model_props(p->d->core, model, p->d->name, np, props, &g->cm) != OK) {
-        ov_err(err, sizeof(err), "compile");
-        goto out;
-    }
+/* Graph g's file in the cache: <cache>/<16 hex>-<16 hex>.ovblob, the key a
+ * hash of what decides the compiled graph: the IR (XML and weights), the
+ * device and its plugin and driver versions (ovb_device_driver) and the
+ * compile properties that change the result (none today; the thread count
+ * does not). "" with no cache directory. */
+static void blob_path(const DvPart *p, const char *xml, size_t xml_len, const OvIr *ir, char *out,
+                      size_t cap) {
+    uint64_t h[2] = { 0x243F6A8885A308D3ull, 0x13198A2E03707344ull };
+    hash2(h, xml, xml_len);
+    hash2(h, ir->w, ir->w_n);
+    hash2(h, p->d->name, strlen(p->d->name));
+    hash2(h, p->d->driver, strlen(p->d->driver));
+    out[0] = '\0';
+    if (p->d->cache[0])
+        snprintf(out, cap, "%s/%016llx-%016llx.ovblob", p->d->cache, (unsigned long long)h[0],
+                 (unsigned long long)h[1]);
+}
+
+/* The parts of making graph g after its compiled model g->cm exists: the
+ * infer request, and zeros in its past inputs (a masked position still
+ * enters the attention; a NaN there would spread). 0, or -1. */
+static int graph_finish(DvPart *p, Graph *g, char *err, size_t cap) {
     if (ov_compiled_model_create_infer_request(g->cm, &g->rq) != OK) {
-        ov_err(err, sizeof(err), "infer request");
-        goto out;
+        ov_err(err, cap, "infer request");
+        return -1;
     }
-    /* The past inputs hold zeros until a chunk writes its past: a masked
-     * position still enters the attention (a NaN there would spread). */
     for (int i = 0; g->P && i < 2 * p->cfg->n_layers; i++) {
         ov_tensor_t *t = NULL;
         void *dst = NULL;
@@ -339,47 +445,142 @@ static int compile_one(DvPart *p, Graph *g) {
         if (ov_infer_request_get_input_tensor_by_index(g->rq, OV_GRAPH_IN_PAST + (size_t)i, &t) != OK ||
             ov_tensor_data(t, &dst) != OK || ov_tensor_get_byte_size(t, &bytes) != OK || !dst) {
             ov_tensor_free(t);
-            ov_err(err, sizeof(err), "past input");
-            goto out;
+            ov_err(err, cap, "past input");
+            return -1;
         }
         memset(dst, 0, bytes);
         ov_tensor_free(t);
     }
+    return 0;
+}
+
+/* Prints how graph g became ready (how: "from the cache", "compiled") or
+ * why it failed, and publishes it. */
+static void graph_done(DvPart *p, Graph *g, int rc, const char *how, const char *err) {
+    if (rc == 0)
+        fprintf(stderr, "[openvino] %s: prompt-chunk graph (%d rows, past %d) ready in %.1f s (%s)\n",
+                p->d->name, p->C, g->P, g->compile_s, how);
+    else
+        fprintf(stderr, "[openvino] %s: prompt-chunk graph (%d rows, past %d) failed: %s\n",
+                p->d->name, p->C, g->P, err);
+    atomic_store(&g->ready, rc == 0 ? 1 : 2);
+}
+
+/* Graph g from its cache file, if the cache has it: 1 when loaded (ready),
+ * 0 when not there (or unreadable: compile it then), with g->ir built
+ * either way only while it is needed. */
+static int load_blob(DvPart *p, Graph *g) {
+    char err[256] = "", *xml = NULL, path[1200] = "";
+    size_t xml_len = 0;
+    unsigned long long t0 = now_ns();
+    if (build_ir(p, g, &xml, &xml_len, err, sizeof(err)) != 0) {
+        free(xml);
+        ovir_free(&g->ir);
+        return 0;   /* the compile reports it */
+    }
+    blob_path(p, xml, xml_len, &g->ir, path, sizeof(path));
+    free(xml);
+    /* The key is computed; the IR is rebuilt if the graph must compile. */
+    ovir_free(&g->ir);
+    if (!path[0] || map_file(path, &g->blob) != 0) return 0;
+    int ok = ov_core_import_model(p->d->core, (const char *)g->blob.p, g->blob.n, p->d->name, &g->cm) == OK;
+    if (ok && graph_finish(p, g, err, sizeof(err)) != 0) ok = 0;
+    if (!ok) {
+        fprintf(stderr, "[openvino] %s: cached graph %s did not load (%s); compiling it\n", p->d->name, path,
+                err[0] ? err : ov_get_last_err_msg());
+        if (g->rq) ov_infer_request_free(g->rq);
+        if (g->cm) ov_compiled_model_free(g->cm);
+        g->rq = NULL;
+        g->cm = NULL;
+        unmap_file(&g->blob);
+        return 0;
+    }
+    g->compile_s = (double)(now_ns() - t0) * 1e-9;
+    graph_done(p, g, 0, "loaded from the cache", NULL);
+    return 1;
+}
+
+/* Builds and compiles graph g of part p, then writes it to the cache.
+ * 0, or -1 (g->ready 2). */
+static int compile_graph(DvPart *p, Graph *g) {
+    char err[256] = "", *xml = NULL, path[1200] = "";
+    size_t xml_len = 0;
+    unsigned long long t0 = now_ns();
+    ov_model_t *model = NULL;
+    ov_tensor_t *wt = NULL;
+    int rc = -1;
+    if (build_ir(p, g, &xml, &xml_len, err, sizeof(err)) != 0) goto out;
+    blob_path(p, xml, xml_len, &g->ir, path, sizeof(path));
+    int64_t wd = (int64_t)g->ir.w_n;
+    ov_shape_t ws;
+    if (ov_shape_create(1, &wd, &ws) != OK) { ov_err(err, sizeof(err), "shape"); goto out; }
+    ov_status_e st = ov_tensor_create_from_host_ptr(U8, ws, g->ir.w, &wt);
+    ov_shape_free(&ws);
+    if (st != OK) { ov_err(err, sizeof(err), "weights tensor"); goto out; }
+    if (ov_core_read_model_from_memory_buffer(p->d->core, xml, xml_len, wt, &model) != OK) {
+        ov_err(err, sizeof(err), "read the graph");
+        goto out;
+    }
+    /* At most COMPILATION_NUM_THREADS threads for the compiler
+     * (DAVROS_OV_COMPILE_THREADS, default 1) where the device takes it:
+     * the NPU's compiler runs on the CPU's cores, and the CPU serves
+     * meanwhile. */
+    const char *ct = getenv("DAVROS_OV_COMPILE_THREADS");
+    ov_property_t props[1];
+    size_t np = 0;
+    if (p->d->compile_threads) { props[np].key = "COMPILATION_NUM_THREADS"; props[np++].value = ct && *ct ? ct : "1"; }
+    if (ov_core_compile_model_props(p->d->core, model, p->d->name, np, props, &g->cm) != OK) {
+        ov_err(err, sizeof(err), "compile");
+        goto out;
+    }
+    if (graph_finish(p, g, err, sizeof(err)) != 0) goto out;
     rc = 0;
+    /* Into the cache, through a temporary file renamed over the name, so
+     * a reader never maps half a blob. */
+    if (path[0] && p->d->cache_ok) {
+        char tmp[1300];
+        snprintf(tmp, sizeof(tmp), "%s.%d.tmp", path, self_pid());
+        if (ov_compiled_model_export_model(g->cm, tmp) != OK || replace_file(tmp, path) != 0) {
+            fprintf(stderr, "[openvino] %s: could not write graph %s to the cache (%s); the next start "
+                    "compiles it again\n", p->d->name, path, ov_get_last_err_msg());
+            remove(tmp);
+        }
+    }
 out:
     ov_model_free(model);
     ov_tensor_free(wt);
     free(xml);
-    if (rc != 0 || from_cache(g->cm)) ovir_free(ir);
+    if (rc != 0) ovir_free(&g->ir);
     g->compile_s = (double)(now_ns() - t0) * 1e-9;
-    if (rc == 0) {
-        fprintf(stderr, "[openvino] %s: prompt-chunk graph (%d rows, past %d) ready in %.1f s\n",
-                p->d->name, p->C, g->P, g->compile_s);
-    } else {
-        fprintf(stderr, "[openvino] %s: prompt-chunk graph (%d rows, past %d) failed: %s\n",
-                p->d->name, p->C, g->P, err);
-    }
-    atomic_store(&g->ready, rc == 0 ? 1 : 2);
+    graph_done(p, g, rc, "compiled", err);
     return rc;
 }
 
-/* The compile thread: every graph in order (smallest past first), at the
- * lowest priority, so the CPU's serving threads win the cores (a 15 minute
- * SmolLM2-1.7B compile at normal priority slowed CPU decode from 8 to 0.12
- * tok/s on a Core Ultra 7 258V). */
+/* The compile thread. Loading a cached graph is light work, compiling one
+ * is heavy (the NPU's compiler runs on the CPU), so the thread first loads
+ * every graph the cache holds at normal priority, then drops to the
+ * lowest priority and compiles the rest, smallest past first, so the
+ * CPU's serving threads win the cores (a 15 minute SmolLM2-1.7B compile
+ * at normal priority slowed CPU decode from 8 to 0.12 tok/s on a Core
+ * Ultra 7 258V; cached graphs loaded at idle priority took 106-261 s each
+ * instead of 0.4 s). */
 #if defined(_WIN32)
 static DWORD WINAPI compile_main(LPVOID arg) {
-    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
 #else
 static void *compile_main(void *arg) {
-#if defined(__linux__)
+#endif
+    DvPart *p = (DvPart *)arg;
+    for (int i = 0; i < p->n_graphs && !atomic_load(&p->stop); i++) (void)load_blob(p, &p->g[i]);
+#if defined(_WIN32)
+    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+#elif defined(__linux__)
     /* Linux nice values are per thread. */
     (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 19);
 #endif
-#endif
-    DvPart *p = (DvPart *)arg;
-    for (int i = 0; i < p->n_graphs && !atomic_load(&p->stop); i++)
-        if (compile_one(p, &p->g[i]) != 0 && i == 0) break;   /* the first failed: the rest will */
+    for (int i = 0; i < p->n_graphs && !atomic_load(&p->stop); i++) {
+        if (atomic_load(&p->g[i].ready)) continue;
+        if (compile_graph(p, &p->g[i]) != 0 && i == 0) break;   /* the first failed: the rest will */
+    }
 #if defined(_WIN32)
     return 0;
 #else
@@ -402,6 +603,7 @@ static void ovb_part_free(DvPart *p) {
         if (p->g[i].rq) ov_infer_request_free(p->g[i].rq);
         if (p->g[i].cm) ov_compiled_model_free(p->g[i].cm);
         ovir_free(&p->g[i].ir);
+        unmap_file(&p->g[i].blob);
     }
     free(p->freq); free(p->cq); free(p->sq); free(p->ck); free(p->sk); free(p->mask);
     free(p->out);
@@ -464,6 +666,10 @@ static DvPart *ovb_part_create(DvDevice *d, const Config *cfg, const Transformer
     fprintf(stderr, "[openvino] %s: compiling %d prompt-chunk graph%s (%d rows; past up to %d) in the "
             "background; cache %s\n", d->name, p->n_graphs, p->n_graphs == 1 ? "" : "s", p->C, P_max,
             d->cache[0] ? d->cache : "(none)");
+    if (!d->cache[0] || !d->cache_ok)
+        fprintf(stderr, "[openvino] %s: warning: the cache %s%s cannot be written: every start compiles "
+                "the graphs again (set DAVROS_CACHE_DIR to a writable directory)\n", d->name,
+                d->cache[0] ? d->cache : "directory", d->cache[0] ? "" : " (none found)");
     return p;
 }
 

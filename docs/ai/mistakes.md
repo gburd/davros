@@ -161,6 +161,17 @@
   in its longest loop) applies to the routes that existed before it too: when a fix adds a
   guard to some routes of one kind, list every route of that kind and check each.
 
+### 2026-11-26 — the OpenVINO module unmapped a cached graph's file after importing it (wip/w5-ov)
+
+- `ov_core_import_model` wraps the bytes it is given in an `ov::Tensor` without copying them, and
+  OpenVINO's CPU plugin keeps reading that memory: with the file unmapped right after the import,
+  every chunk ran without a crash and every reply came back empty (8 of 8 prompts), under ASan
+  too, since the address was an unmapped file view, not freed heap memory.
+- Fix: a graph loaded from the cache keeps its file mapped until the part is freed.
+- Prevention: the same rule as the IR's weights below, a second time: memory handed to OpenVINO
+  is borrowed for the life of what was made from it. Compare a warm start's text with a cold
+  start's; a start that only checks the graph loaded would not have caught it.
+
 ### 2026-11-25 — the OpenVINO module freed the IR's weights after compiling (wip/w5-ov)
 
 - `davros-openvino` built a graph's IR, compiled it and freed the IR's weights buffer, as

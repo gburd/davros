@@ -104,9 +104,16 @@ what the code does.
   first (`dv_q4k_unpack_x8`).
 - **One graph per past length.** P = 0 (a chunk at position 0), then C, 2C, 4C, ... below the
   context, and the context itself: a chunk at `pos0` runs on the smallest P >= `pos0` with the
-  rest of the past masked. The graphs compile on a thread of the module, smallest first, into the
+  rest of the past masked. The graphs are made on a thread of the module and kept in the
   davros cache (`$DAVROS_CACHE_DIR/openvino`, else `$XDG_CACHE_HOME/davros/openvino`,
-  `%LOCALAPPDATA%\davros\openvino`, `~/.cache/davros/openvino`); `prefill_begin` answers 1
+  `%LOCALAPPDATA%\davros\openvino`, `~/.cache/davros/openvino`) as `<key>.ovblob` files the
+  module writes itself (`ov_compiled_model_export_model`, then a rename) and reads with
+  `ov_core_import_model`. The key hashes the graph's IR, its weights, the device and the line
+  `device_driver` gives (the plugin's build and the NPU's `NPU_DRIVER_VERSION`), so a new driver
+  or OpenVINO compiles afresh. The thread first loads every cached graph at normal priority,
+  then compiles the rest at idle priority (below); the start-up log says which graph came from
+  where, and warns when the cache cannot be written. Nothing bounds the cache yet: one
+  SmolLM2-1.7B model and context takes about 16 GB on the NPU. `prefill_begin` answers 1
   ("not now") for a P whose graph is not ready and the batch core runs that chunk on the CPU,
   so the server answers at once and the NPU joins when ready (`/metrics`
   `davros_prefill_device_declined_rows_total`).
@@ -141,12 +148,14 @@ what the code does.
   `docs/reports/npu-openvino-wini-2026-11-25.md`.
 - **Completion.** `prefill_end` blocks the device thread in `ov_infer_request_wait_for`, as the
   plan below says for Windows; no fence fd.
-- **Compiling beside serving.** The NPU's compiler runs on the CPU. The compile thread runs at
-  idle priority (nice 19 on Linux) and the compiler gets `COMPILATION_NUM_THREADS` 1
+- **Compiling beside serving.** The NPU's compiler runs on the CPU. A compile runs at idle
+  priority (nice 19 on Linux) and the compiler gets `COMPILATION_NUM_THREADS` 1
   (`DAVROS_OV_COMPILE_THREADS` overrides) where the device lists the property: at normal
   priority a SmolLM2-1.7B compile slowed the CPU's decode from about 8 to 0.12 tok/s and a
   request ran past `--step-timeout`. At one compiler thread a 1.7B graph takes 23-35 minutes
-  (15 at full speed); a 135M graph about 90 s.
+  (15 at full speed); a 135M graph about 90 s. Loading a cached graph is not throttled: at idle
+  priority, through OpenVINO's own `CACHE_DIR`, a cached 1.7B graph took 106-261 s against
+  0.4 s at normal priority.
 
 ## The module (plan, 2026-11-24)
 
