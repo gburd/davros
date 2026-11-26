@@ -5,6 +5,20 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-26.
 
+### 2026-11-26 — one CUDA out of memory failed every later encoder request
+
+- Review of wip/w5-gpuenc (F1): `cu_enc_run`'s scratch allocation failed once (bge-m3 F32 on a
+  T4 another process filled), returned -1 and left the CUDA runtime's last error set; every
+  later launch checks `cudaPeekAtLastError()` (cu_kernels.cu `LAUNCHED`), so every later
+  request, small ones included and after the memory was free, answered 500 until a restart.
+  Nothing logged why. The decoder (cu_model.c) already cleared the error in the same spots.
+- Fix: `cudaGetLastError()` on each failure path of `cu_enc_run` and in `cu_enc_create`, one
+  stderr line per failed run (CUDA and Vulkan); test_enc_device forces a scratch failure and
+  needs the next run to equal the CPU.
+- Prevention: in CUDA code, any path that returns on a failed runtime call clears the last
+  error (or the caller must); a test of a device path includes one failure followed by one
+  success.
+
 ### 2026-11-26 — a device list's earlier GPU part was read after a 60 s fence timeout
 
 - Review of wip/w5-mgpu (F3): with several GPU parts, batch_core_run waited for an earlier

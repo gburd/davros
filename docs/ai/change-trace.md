@@ -198,6 +198,21 @@
   systemone 2.6e-5; a tanh GELU planted on the device fails both); before the rebase 2x HD 7970
   (23/23 each, F32/F16) and Vega M (43/43, 7 models); HIP compiles for gfx90a, gfx942, gfx1100
   with no warnings and no spills, not run; A/B on nuc and the t4 in the commit messages and notes.
+- Review fixes (2026-11-26, rebased on 74dcfea0, w5-place's ABI 8): the encoder ops follow
+  `device_free` as ABI 9 and use `dv_op_has` (the branch's own `DV_HAS_OP` and loader change are
+  gone); the encoder sizes left `DvBuild` for `DvHost`'s end. `embed_ids_batch` takes the
+  `EncDevice`, so `/v1/embeddings` keeps master's 64-input batches on the device, and
+  e2e_embeddings requires `davros_gpu_submits_total` to grow across a request under
+  `E2E_DEVICE` (a NULL device there fails only that check). A failed CUDA allocation or launch
+  no longer poisons later runs (`cudaGetLastError` on every failure path of `cu_enc_run` and in
+  `cu_enc_create`), and each failed run logs one line, on Vulkan too; test_enc_device forces a
+  scratch failure (`DAVROS_TEST_ENC_OOM`) and needs the next 9-row run to equal the CPU. The
+  CUDA rows go up and down with `cudaMemcpyAsync` on the device's stream. The docs give the
+  quantized-file gaps (Q8_0 rerank scores up to 5e-2 between GPU and CPU) and the UHD 630 Q8_0
+  case. Verified: arnold UHD 630 test_enc_device 82/82 over 10 models, e2e_encoders 28/28,
+  e2e_embeddings 19/19; meh 2x HD 7970 (F32/F16) 41/41, 15/15, 19/19 on each; CUDA (pip nvcc
+  13.5, sm_75 + sm_89) and HIP (gfx90a, gfx942, gfx1100) modules build with 0 warnings, not
+  run: the CUDA runs and the real out-of-memory reproduction are owed.
 
 ### 2026-11-25 — SentencePiece Unigram tokenizer and XLM-RoBERTa encoders (wip/w5-xlmr, ROADMAP 5.13, 3.21)
 
