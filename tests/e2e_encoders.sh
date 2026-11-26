@@ -34,7 +34,10 @@
 #     is an encoder whose tokenizer does not load (--embed and --server).
 # E2E_DEVICE (e.g. vulkan or vulkan:1): every server runs with --device
 # $E2E_DEVICE and must say the encoder is on the device; the same checks
-# and tolerances then hold for the GPU's layers.
+# and tolerances then hold for the GPU's layers, and at the end each set
+# model answers the reference requests once on the device and once on
+# the CPU, and the two must agree within those tolerances (embeddings
+# 1e-4, rerank scores 1e-3, systemone log probabilities 1e-3).
 # Usage: tests/e2e_encoders.sh
 set -u
 BIN="./davros"
@@ -54,19 +57,20 @@ if [ -z "${DAVROS_MODERNBERT_EMBED:-}${DAVROS_MODERNBERT_RERANK:-}${DAVROS_DECIS
     exit 1
 fi
 
-# start <model> [flags...]
+# start <model> [flags...]: with --device $E2E_DEVICE when set (CPU_ONLY=1: never).
 start() {
     PORT=${E2E_PORT:-$((24000 + RANDOM % 10000))}
-    local m=$1
+    local m=$1 dev=${E2E_DEVICE:-}
     shift
+    [ "${CPU_ONLY:-0}" = 1 ] && dev=
     $BIN --model "$m" --port "$PORT" --server --web-ui off --no-update-check \
-        ${E2E_DEVICE:+--device "$E2E_DEVICE"} "$@" > "$TMP/server.log" 2>&1 &
+        ${dev:+--device "$dev"} "$@" > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
         if curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null; then
-            [ -z "${E2E_DEVICE:-}" ] && return 0
+            [ -z "$dev" ] && return 0
             grep -q "encoder on the device" "$TMP/server.log" && return 0
-            echo "  (the server did not put the encoder on $E2E_DEVICE)"
+            echo "  (the server did not put the encoder on $dev)"
             return 1
         fi
         sleep 0.5
@@ -491,6 +495,85 @@ PY
         && pass "an encoder whose tokenizer does not load: --server exits 1" \
         || fail "bad unknown_token_id, --server (exit $rc: $(echo "$out" | grep -v '^\[API\]' | tail -2))"
     find "$TMP" -name bad-tok.gguf -delete
+fi
+
+# ── The device against the CPU ─────────────────────────────────────────────
+# record <kind> <out> [inputs]: the reference requests' answers of the
+# running server (kind embed, rerank or systemone) into out, as JSON;
+# inputs names the request file in $REF (default: the ModernBERT one).
+record() {
+    "$PY" - "$PORT" "$REF" "$1" "$2" "${3:-}" <<'PY'
+import json, sys, urllib.request, urllib.error
+port, ref, kind, out, inputs = sys.argv[1:6]
+def post(path, body):
+    r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(),
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=300) as f: return json.loads(f.read())
+    except urllib.error.HTTPError as e: return json.loads(e.read() or b"{}")
+name = inputs or {"embed": "embed_inputs.txt", "rerank": "rerank_requests.json",
+                  "systemone": "systemone_requests.json"}[kind]
+if kind == "embed":
+    texts = [l for l in open(f"{ref}/{name}").read().split("\n") if l]
+    got = [e["embedding"] for e in post("/v1/embeddings", {"input": texts})["data"]]
+elif kind == "rerank":
+    got = [post("/v1/rerank", b) for b in json.load(open(f"{ref}/{name}"))]
+else:
+    got = [post("/v1/systemone", b) for b in json.load(open(f"{ref}/{name}"))]
+json.dump(got, open(out, "w"))
+PY
+}
+# same <kind> <gpu.json> <cpu.json>: "ok <worst>" when they agree within the tolerances.
+same() {
+    "$PY" - "$@" <<'PY'
+import json, math, sys
+kind, a, b = sys.argv[1], json.load(open(sys.argv[2])), json.load(open(sys.argv[3]))
+worst, ok = 0.0, len(a) == len(b)
+if kind == "embed":
+    for u, v in zip(a, b): worst = max([worst] + [abs(x - y) for x, y in zip(u, v)])
+    tol = 1e-4
+elif kind == "rerank":
+    for g, c in zip(a, b):
+        gl, cl = (g, c) if isinstance(c, list) else (g.get("results", []), c.get("results", []))
+        k = "score" if isinstance(c, list) else "relevance_score"
+        ok = ok and [x["index"] for x in gl] == [x["index"] for x in cl]
+        worst = max([worst] + [abs(x[k] - y[k]) for x, y in zip(gl, cl)])
+    tol = 1e-3
+else:
+    for g, c in zip(a, b):
+        if "answers" not in c: ok = ok and g == c; continue
+        for qid, ca in c["answers"].items():
+            ga = g.get("answers", {}).get(qid, {})
+            ok = ok and ga.get("choice") == ca.get("choice") and ga.get("legend") == ca.get("legend")
+            cp, gp = ca.get("probabilities", {}), ga.get("probabilities", {})
+            ok = ok and list(cp) == list(gp)
+            if cp and ok:
+                dl = [math.log(gp[k]) - math.log(v) for k, v in cp.items()]
+                m = sum(dl) / len(dl)
+                worst = max([worst] + [abs(x - m) for x in dl])
+            if "noul" in ca: worst = max(worst, abs(ga.get("noul", 9) - ca["noul"]))
+    tol = 1e-3
+print(("ok" if ok and worst < tol else "bad") + " %.3g" % worst)
+PY
+}
+if [ -n "${E2E_DEVICE:-}" ]; then
+    # kind:inputs:model (inputs empty: the ModernBERT requests).
+    for kv in "embed::${DAVROS_MODERNBERT_EMBED:-}" "rerank::${DAVROS_MODERNBERT_RERANK:-}" \
+              "systemone::${DAVROS_DECISION_MODEL:-}" "embed:xlmr_embed_inputs.txt:${DAVROS_XLMR_EMBED:-}" \
+              "rerank:xlmr_rerank_requests.json:${DAVROS_XLMR_RERANK:-}"; do
+        kind=${kv%%:*}; rest=${kv#*:}; inputs=${rest%%:*}; m=${rest#*:}
+        have "$m" || continue
+        [ -z "$inputs" ] || [ -f "$REF/$inputs" ] || continue
+        start "$m" || fail "$kind: device server starts"
+        record "$kind" "$TMP/gpu-$kind.json" "$inputs"
+        stop
+        CPU_ONLY=1 start "$m" || fail "$kind: CPU server starts"
+        record "$kind" "$TMP/cpu-$kind.json" "$inputs"
+        stop
+        r=$(same "$kind" "$TMP/gpu-$kind.json" "$TMP/cpu-$kind.json")
+        case "$r" in ok*) pass "$kind ${m##*/}: $E2E_DEVICE equals the CPU (max diff ${r#ok })" ;;
+                     *) fail "$kind ${m##*/}: $E2E_DEVICE against the CPU ($r)" ;; esac
+    done
 fi
 echo "=== $n_pass passed, $n_fail failed ==="
 [ "$n_fail" -eq 0 ]

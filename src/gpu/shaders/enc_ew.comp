@@ -3,7 +3,7 @@
 // elements of x (the host caps the workgroups).
 //   op 0: x += y                       (residual)
 //   op 1: x[i] += y[i % m]             (bias of width m)
-//   op 2: x = gelu_tanh(x)             (bert's FFN)
+//   op 2: x = gelu_erf_bert(x)         (bert's FFN: HF "gelu", the exact erf form)
 //   op 3: x = max(x, 0)                (the decision head's FFN)
 //   op 4: x *= silu(y)                 (nomic-bert: up * SiLU(gate))
 //   op 5: x [rows][m] = act(y[r][i]) * y[r][m + i] from y [rows][2m] (the
@@ -29,6 +29,37 @@ float one_plus_erf(float v) {
 }
 float gelu_erf(float v) { return 0.5 * v * one_plus_erf(v); }
 float silu(float v) { return v / (1.0 + exp(-v)); }
+// GELU with erf as the CPU's bert FFN computes it (transformer/encoder.c
+// enc_gelu_erf_vec and enc_exp_neg): Abramowitz and Stegun 7.1.26 for
+// erf(|z|), exp(-z^2) by the same Cephes polynomial with n rounded by
+// truncating y - 0.5, the same operations in the same order, so the
+// device and the CPU differ only where their float units do. Within
+// 4.7e-7 of the exact GELU.
+float exp_neg_cephes(float x) {
+    x = max(x, -87.0);
+    int ni = int(x * 1.44269504088896341 - 0.5);
+    float n = float(ni);
+    float f = x - n * 0.693359375 + n * 2.12194440e-4;
+    float p = 1.9875691500e-4;
+    p = p * f + 1.3981999507e-3;
+    p = p * f + 8.3334519073e-3;
+    p = p * f + 4.1665795894e-2;
+    p = p * f + 1.6666665459e-1;
+    p = p * f + 5.0000001201e-1;
+    p = p * f * f + f + 1.0;
+    return p * intBitsToFloat((ni + 127) << 23);
+}
+float gelu_erf_bert(float v) {
+    float z = abs(v) * 0.70710678118654752440;
+    float t = 1.0 / (1.0 + 0.3275911 * z);
+    float p = 1.061405429;
+    p = p * t - 1.453152027;
+    p = p * t + 1.421413741;
+    p = p * t - 0.284496736;
+    p = p * t + 0.254829592;
+    float erfc = p * t * exp_neg_cephes(-z * z);
+    return 0.5 * (v + abs(v) * (1.0 - erfc));
+}
 
 void main() {
     F32Buf X = F32Buf(p.x), Y = F32Buf(p.y);
@@ -36,7 +67,7 @@ void main() {
     for (uint i = gl_GlobalInvocationID.x; i < p.n; i += stride) {
         if (p.op == 0u) X.v[i] += Y.v[i];
         else if (p.op == 1u) X.v[i] += Y.v[i % p.m];
-        else if (p.op == 2u) X.v[i] = gelu_tanh(X.v[i]);
+        else if (p.op == 2u) X.v[i] = gelu_erf_bert(X.v[i]);
         else if (p.op == 3u) X.v[i] = max(X.v[i], 0.0);
         else if (p.op == 4u) X.v[i] *= silu(Y.v[i]);
         else {

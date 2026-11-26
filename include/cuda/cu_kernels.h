@@ -129,7 +129,7 @@ int cu_gather_rows(void *st, const float *src, float *dst, const int *idx, int c
 int cu_enc_layernorm(void *st, const float *x, const float *w, const float *b, float *out, int n, int rows,
                      float eps);
 /* Element-wise over n elements of x: ADD x += y; BIAS x[i] += y[i % m];
- * GELU (tanh) and RELU of x; MUL_SILU x *= silu(y); GLU x [rows][m] =
+ * GELU (erf, bert's FFN) and RELU of x; MUL_SILU x *= silu(y); GLU x [rows][m] =
  * act(y[r][i]) * y[r][m + i] from y [rows][2m] (sub 0 GELU tanh, 1 GELU
  * erf, 2 SiLU), n = rows * m. */
 enum { CU_ENC_EW_ADD = 0, CU_ENC_EW_BIAS, CU_ENC_EW_GELU, CU_ENC_EW_RELU, CU_ENC_EW_MUL_SILU, CU_ENC_EW_GLU };

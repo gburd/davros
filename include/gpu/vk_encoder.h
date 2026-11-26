@@ -13,7 +13,7 @@
  * weights in their device layout), NEOX RoPE from a table of the host's
  * cosf and sinf, bidirectional attention in tiles with each row's own
  * sequence bounds and ModernBERT's symmetric window, and the FFN
- * activations (GELU tanh, GeGLU with exact erf, SwiGLU, ReLU).
+ * activations (bert's GELU with erf, GeGLU, SwiGLU, ReLU).
  *
  * A run (vk_enc_run) uploads its rows, records the layers into command
  * buffers of about ENC_SUBMIT_FLOPS of work each, submits and waits for

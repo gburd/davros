@@ -16,7 +16,9 @@
 #     llama.cpp's, whose CPU GELU goes through F16 (2026-11-25;
 #     tests/assets/encoder_ref/embed_bge_small.json).
 # E2E_DEVICE (e.g. vulkan): the embedding model's servers run with
-# --device $E2E_DEVICE and must say the encoder is on the device.
+# --device $E2E_DEVICE and must say the encoder is on the device; the
+# vectors check against `davros --embed`, which runs on the CPU, so it
+# compares the device with the CPU (within 1e-4 per value).
 # Usage: tests/e2e_embeddings.sh <chat-model.gguf>
 set -u
 MODEL="${1:?usage: e2e_embeddings.sh <model.gguf>}"
@@ -80,6 +82,8 @@ ref = [[float(x) for x in l.split()] for l in open(d + '/cli.txt')]
 cos = lambda u, v: sum(x * y for x, y in zip(u, v)) / math.sqrt(sum(x * x for x in u) * sum(y * y for y in v))
 ok = a['object'] == 'list' and [e['index'] for e in a['data']] == [0, 1, 2] and a['usage']['prompt_tokens'] > 0
 ok = ok and len(ref) == 3 and all(cos(e['embedding'], r) > 0.99999 for e, r in zip(a['data'], ref))
+# --embed prints 6 decimals: 1e-4 is the e2e_encoders tolerance, well above that rounding.
+ok = ok and all(max(abs(x - y) for x, y in zip(e['embedding'], r)) < 1e-4 for e, r in zip(a['data'], ref))
 ok = ok and all(abs(sum(x * x for x in e['embedding']) - 1) < 1e-4 for e in a['data'])
 raw = base64.b64decode(json.load(open(d + '/b64.out'))['data'][0]['embedding'])
 v = struct.unpack('<%df' % (len(raw) // 4), raw)

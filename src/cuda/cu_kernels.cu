@@ -1353,6 +1353,39 @@ static __device__ __forceinline__ float enc_gelu_tanh(float v) {
 
 static __device__ __forceinline__ float enc_gelu_erf(float v) { return 0.5f * v * (1.0f + erff(v * 0.70710678118654752440f)); }
 
+/* GELU with erf as the CPU's bert FFN computes it (transformer/encoder.c
+ * enc_gelu_erf_vec and enc_exp_neg; the Vulkan module's gelu_erf_bert):
+ * Abramowitz and Stegun 7.1.26 for erf(|z|), exp(-z^2) by the same Cephes
+ * polynomial with n rounded by truncating y - 0.5, in the same order, so
+ * the device and the CPU differ only where their float units do. Within
+ * 4.7e-7 of the exact GELU. */
+static __device__ __forceinline__ float enc_exp_neg_cephes(float x) {
+    x = fmaxf(x, -87.0f);
+    const int ni = (int)(x * 1.44269504088896341f - 0.5f);
+    const float n = (float)ni;
+    const float f = x - n * 0.693359375f + n * 2.12194440e-4f;
+    float p = 1.9875691500e-4f;
+    p = p * f + 1.3981999507e-3f;
+    p = p * f + 8.3334519073e-3f;
+    p = p * f + 4.1665795894e-2f;
+    p = p * f + 1.6666665459e-1f;
+    p = p * f + 5.0000001201e-1f;
+    p = p * f * f + f + 1.0f;
+    return p * __int_as_float((ni + 127) << 23);
+}
+
+static __device__ __forceinline__ float enc_gelu_erf_bert(float v) {
+    const float z = fabsf(v) * 0.70710678118654752440f;
+    const float t = 1.0f / (1.0f + 0.3275911f * z);
+    float p = 1.061405429f;
+    p = p * t - 1.453152027f;
+    p = p * t + 1.421413741f;
+    p = p * t - 0.284496736f;
+    p = p * t + 0.254829592f;
+    const float erfc = p * t * enc_exp_neg_cephes(-z * z);
+    return 0.5f * (v + fabsf(v) * (1.0f - erfc));
+}
+
 /* op as CU_ENC_EW_*: element i of n. */
 __global__ void enc_ew_kernel(float *x, const float *y, size_t n, int m, int op, int sub) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1360,7 +1393,7 @@ __global__ void enc_ew_kernel(float *x, const float *y, size_t n, int m, int op,
     switch (op) {
     case CU_ENC_EW_ADD: x[i] += y[i]; break;
     case CU_ENC_EW_BIAS: x[i] += y[i % (size_t)m]; break;
-    case CU_ENC_EW_GELU: x[i] = enc_gelu_tanh(x[i]); break;
+    case CU_ENC_EW_GELU: x[i] = enc_gelu_erf_bert(x[i]); break;
     case CU_ENC_EW_RELU: x[i] = fmaxf(x[i], 0.0f); break;
     case CU_ENC_EW_MUL_SILU: { float g = y[i]; x[i] *= g / (1.0f + expf(-g)); break; }
     default: {   /* CU_ENC_EW_GLU: value half first */
