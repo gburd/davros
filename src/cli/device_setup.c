@@ -947,6 +947,37 @@ static int encoder_setup(ApiContext *ctx, const DvBackendOps *ops, int index, co
  * many rows is short. */
 #define PREFILL_MIN_ROWS_DEFAULT 32
 
+/* What a prefill device's graphs reaching past `past` take, as the
+ * OpenVINO module makes them: one graph for past 0, then rows, 2 rows,
+ * 4 rows, ... below past, then past itself; each holds a copy of the
+ * weights (weight_bytes, the model file: about what the NPU's compiled
+ * graph holds) and, past P, its past K and V inputs (2 L n_kv P hd
+ * floats). An estimate: the plugin does not report what it allocates. */
+static double prefill_graph_bytes(const Config *cfg, double weight_bytes, int rows, int past) {
+    const double kv = 2.0 * cfg->n_layers * cfg->n_kv_heads * (cfg->dim / cfg->n_heads) * sizeof(float);
+    double b = weight_bytes;
+    int P = rows;
+    for (; P < past; P *= 2) b += weight_bytes + kv * P;
+    if (past > rows) b += weight_bytes + kv * past;
+    return b;
+}
+
+/* The longest past whose graphs (prefill_graph_bytes) take at most half
+ * the RAM the process may still take, the rest left to the KV cache and
+ * the CPU's copy of the model; max_seq when they all fit, and at least
+ * rows (one graph after the first). Chunks past it run on the CPU. */
+static int prefill_graph_past(const Config *cfg, double weight_bytes, int rows, int max_seq) {
+    long long ram = free_ram();
+    if (ram <= 0) return max_seq;
+    int past = max_seq;
+    while (past > rows && prefill_graph_bytes(cfg, weight_bytes, rows, past) > 0.5 * (double)ram) {
+        int smaller = rows;
+        while (smaller * 2 < past) smaller *= 2;
+        past = smaller;
+    }
+    return past;
+}
+
 /* A prefill backend (DvBackendOps.prefill_begin, --device openvino): the
  * device takes prompt chunks of up to `rows` rows; the model stays on the
  * CPU, which decodes. Returns 0, or -1 with the reason printed. */
@@ -974,13 +1005,20 @@ static int prefill_setup(ApiContext *ctx, const DvBackendOps *ops, int index, co
         ops->close(d);
         return -1;
     }
-    DvPartSpec spec = { 0, cfg->n_layers, 1, max_seq, o->rows, mc };
+    /* The graphs' memory bounds how far into a context the device runs
+     * (review F4): past the cap, a prompt's later chunks run on the CPU. */
+    const double wb = (double)file_bytes(o->model_path);
+    int past = prefill_graph_past(cfg, wb, o->rows, max_seq);
+    DvPartSpec spec = { 0, cfg->n_layers, 1, past, o->rows, mc };
     DvPart *p = ops->part_create(d, cfg, w, &spec, err, sizeof(err));
     if (!p) {
         fprintf(stderr, "Error: --device %s (%s): %s\n", o->device, ops->device_name(d), err);
         ops->close(d);
         return -1;
     }
+    printf("[%s] graphs for prompts up to %d of the %d-token context take about %.1f GB of host RAM "
+           "once ready%s\n", ops->name, past, max_seq, prefill_graph_bytes(cfg, wb, o->rows, past) / 1e9,
+           past < max_seq ? " (half the free RAM: later chunks run on the CPU)" : "");
     ctx->prefill_ops = ops;
     ctx->prefill_dev = d;
     ctx->prefill_part = p;

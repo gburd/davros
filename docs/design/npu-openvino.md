@@ -104,7 +104,13 @@ what the code does.
   first (`dv_q4k_unpack_x8`).
 - **One graph per past length.** P = 0 (a chunk at position 0), then C, 2C, 4C, ... below the
   context, and the context itself: a chunk at `pos0` runs on the smallest P >= `pos0` with the
-  rest of the past masked. The graphs are made on a thread of the module and kept in the
+  rest of the past masked. Each compiled graph holds its own copy of the weights (on the NPU a
+  graph's blob is about the model file's size) and P positions of past K and V inputs, so the
+  host caps the last P at what takes at most half the free RAM (`prefill_graph_past`, printed at
+  start) and a chunk past it runs on the CPU. `part_memory` reports what the module holds (the
+  CPU plugin's IR weights, the mapped cache files, the past inputs); the plugin's own copy is not
+  reported by OpenVINO. The IR's weights are freed after the compile except on the CPU plugin,
+  which reads them as constants from then on. The graphs are made on a thread of the module and kept in the
   davros cache (`$DAVROS_CACHE_DIR/openvino`, else `$XDG_CACHE_HOME/davros/openvino`,
   `%LOCALAPPDATA%\davros\openvino`, `~/.cache/davros/openvino`) as `<key>.ovblob` files the
   module writes itself (`ov_compiled_model_export_model`, then a rename) and reads with

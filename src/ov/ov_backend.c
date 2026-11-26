@@ -383,9 +383,11 @@ typedef struct {
     ov_compiled_model_t *cm;
     ov_infer_request_t  *rq;
     /* The IR's weights buffer. The graph's constants are views of it
-     * (ov_tensor_create_from_host_ptr), and a device may keep reading
-     * them after compiling (OpenVINO's CPU plugin does): it lives as long
-     * as a compiled graph; a graph loaded from the cache holds none. */
+     * (ov_tensor_create_from_host_ptr), and OpenVINO's CPU plugin keeps
+     * reading them after compiling: on the CPU plugin it lives as long as
+     * the graph. Other plugins copy the constants into the compiled model
+     * (the NPU's does), so there it is freed once the compile returns; a
+     * graph loaded from the cache never holds one. */
     OvIr                 ir;
     /* A graph loaded from the cache: its file, mapped. ov_core_import_model
      * wraps the bytes in an ov::Tensor without copying them, and a plugin
@@ -557,6 +559,7 @@ static int compile_graph(DvPart *p, Graph *g) {
     }
     if (graph_finish(p, g, err, sizeof(err)) != 0) goto out;
     rc = 0;
+    if (strncmp(p->d->name, "CPU", 3) != 0) ovir_free(&g->ir);   /* the plugin made its own copy */
     /* Into the cache, through a temporary file renamed over the name, so
      * a reader never maps half a blob. */
     if (path[0] && p->d->cache_ok) {
@@ -736,12 +739,24 @@ static DvPart *ovb_part_create(DvDevice *d, const Config *cfg, const Transformer
     return p;
 }
 
-/* The weights live in the compiled graphs (repacked); OpenVINO does not
- * say how much the device holds. shortcut: the staging buffers only. */
+/* Host bytes the part holds now, as far as the module knows them: its
+ * staging, the IR weights it keeps (CPU plugin), the mapped cache files of
+ * loaded graphs, and each ready graph's past K and V inputs (2 L n_kv P hd
+ * floats). What a plugin allocates inside a compiled model (its own copy
+ * of the weights: about one cache file per graph on the NPU) OpenVINO does
+ * not report; the start-up line names that part (graph_mem_line). */
 static size_t ovb_part_memory(const DvPart *p) {
     if (!p) return 0;
-    const size_t C = (size_t)p->C;
-    return C * (size_t)p->cfg->dim * sizeof(float) * 4;
+    const Config *c = p->cfg;
+    const size_t C = (size_t)p->C, hd = (size_t)(c->dim / c->n_heads);
+    size_t b = C * (size_t)c->dim * sizeof(float) * 4;
+    for (int i = 0; i < p->n_graphs; i++) {
+        const Graph *g = &p->g[i];
+        if (atomic_load(&g->ready) != 1) continue;
+        b += g->ir.w_n + g->blob.n;
+        b += 2 * (size_t)c->n_layers * (size_t)c->n_kv_heads * (size_t)g->P * hd * sizeof(float);
+    }
+    return b;
 }
 
 /* Prefill parts keep no KV. */
@@ -804,7 +819,8 @@ static int ovb_prefill_begin(DvPart *p, const DvPrefill *s) {
         g = &p->g[i];
         break;
     }
-    if (s->pos0 + s->n > p->max_seq) return -1;
+    /* Past the part's graphs (the host caps them by memory): the CPU's. */
+    if (s->pos0 + s->n > p->max_seq) return 1;
     if (!g || atomic_load(&g->ready) != 1) return 1;   /* none, compiling or failed: run it elsewhere */
     /* Step 2: the inputs. Rows past n are padding: zeros, masked. */
     const Config *cfg = p->cfg;
