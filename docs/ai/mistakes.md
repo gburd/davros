@@ -27,6 +27,11 @@
 - Trap met on the way: a tree built before the change kept its `-mavx2` kernel objects (no
   source changed, so make did not rebuild them) and still died, in `matmul_f16_task`. The build
   stamp now records `kcopies=`, which forces one clean rebuild.
+- Found on the way: below FMA, `fmaf()` is glibc's software routine (42.5 ns against 1.5 ns for
+  a multiply and an add on meh), and the Q8_0 dot called it once per 32-element block, which
+  made scalar Q8_0 decode 5x slower than it needed to be. `q8a_fmaf()` forms the fused result
+  exactly (double product, TwoSum, round to odd). Any `fmaf` in a kernel's non-FMA path is a
+  library call: check the object for `call fmaf` when a scalar path is slow.
 - Prevention: a TU built with ISA flags beyond the build's own is reached only through a
   run-time CPU check (simd_dispatch, the target-attribute VNNI/AMX kernels, the dist kernel
   copies); a new direct-call kernel TU goes into `KERNEL_TUS` and `kernel_copies.h`.

@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-26 — GGUF models on x86 CPUs without AVX2 (wip/w5-avx)
+
+- What: `core/isa_check.c` (built for plain x86-64) refuses before main when the build's global
+  flags use a feature the CPU lacks (`core/isa_need.c`), naming it; `TN_CPU_DISABLE=a,b` hides
+  features for tests and masks `tn_cpu_features_detect()`. The direct-call kernel TUs
+  (`KERNEL_TUS`) follow `-march` in release and debug (no forced `-mavx2`); `make dist` and
+  `cmake -DDAVROS_DIST=ON` compile them three times (baseline, AVX2, AVX-512; renamed by
+  `include/math/kernel_copies.h`) and `src/math/kernel_dispatch.c` calls the copy the CPU runs,
+  fixed before main (`davros --version`: `Model kernels: ...`). Below AVX2: the Q8_0 dot's block
+  fmaf is formed inline (glibc's software `fmaf` cost 42 ns a call), SSSE3 Q8_0 dots and
+  activation quantizer, a `target("avx,f16c")` F16 GEMV.
+- Why: on meh (Xeon E5-2697 v2) every GGUF model died with SIGILL; the release binary could not
+  run below AVX2 at all.
+- Verified: release kernel objects identical to master on AVX2 and AVX-512 hosts (objdump, all 19
+  TUs); meh golden_regression 29/29 (release) and 32/32 (dist) on Q8_0 and F16, e2e_completions,
+  the `--placement auto` probe with a Tahiti GPU; t4 gcc/clang matrix; t4 dist golden with each
+  copy. meh decode, SmolLM2-1.7B Q8_0 12 threads: 2.1 to 10.8 tok/s; SmolLM2-135M F16: 12.7 to
+  65 tok/s.
+
 ### 2026-11-26 — w5-mgpu review fixes (F1-F5, F7, F8, F10)
 
 - What: rebased on master d1b84ae0 (the HIP backend): `device_item_ok` takes `hip` and `hip:N`,
