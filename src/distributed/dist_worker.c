@@ -248,7 +248,13 @@ static void listener_main(void *arg) {
          * connection in about WORKER_PEER_DEAD_S, so the slot frees for the
          * next one well inside its default --remote-retry-s, whatever
          * --client-timeout says. A coordinator that hangs on a live host
-         * still answers keepalive; --client-timeout drops that one. */
+         * still answers keepalive; --client-timeout drops that one. Note
+         * that the user timeout (Linux only) also drops a live coordinator
+         * that stops reading its reply for WORKER_PEER_DEAD_S, once the
+         * reply fills its receive window (a zero window). A reply frame
+         * (16 + 4 * dim bytes) fits a default socket buffer, so a busy but
+         * healthy coordinator's kernel ACKs it in full; this needs revisiting
+         * if FORWARD ever carries more than one frame. */
         co.keepalive = 1;
         co.keepidle_s = WORKER_KEEPIDLE_S;
         co.keepintvl_s = WORKER_KEEPINTVL_S;

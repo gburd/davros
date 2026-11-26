@@ -255,7 +255,9 @@ void print_usage(const char *prog_name) {
     printf("\nDistributed layers (pipeline across processes/machines):\n");
     printf("  --rpc-worker <port> Serve a layer range for one coordinator at a time, until\n");
     printf("                      SIGINT/SIGTERM. --client-timeout drops a silent one, and\n");
-    printf("                      TCP keepalive one whose host is gone (about 10 s).\n");
+    printf("                      TCP keepalive one whose host is gone (about 10 s). On\n");
+    printf("                      Linux one that stops reading its reply for 10 s is\n");
+    printf("                      dropped too, whatever --client-timeout says.\n");
     printf("  --layers <A-B>      Layers [A, B) this worker runs (with --rpc-worker).\n");
     printf("  --rpc-bind-all      Worker listens on all interfaces (default: 127.0.0.1 only;\n");
     printf("                      the protocol has no authentication -- trusted LANs only).\n");
