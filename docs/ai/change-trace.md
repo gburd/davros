@@ -100,22 +100,35 @@
 - What: `src/math/gemm_tiled.c` (`tn_gemm_tiled_f32` / `_f16`): 4 weight rows x 3 tokens of
   register accumulators, row blocks of about 64 KiB (F16 converted once per block into per-thread
   scratch), token blocks of about 96 KiB, called by `tn_matmul_f32_batch` / `tn_matmul_f16_batch`
-  from 8 rows when `tn_vec_dot` is `vec_dot_avx2` or the NEON `vec_dot` (each pair summed in that
-  function's order: same bits as before at any row count). `embed_ids_batch()` and
+  from 8 rows when `tn_vec_dot` is `vec_dot_avx2`, `vec_dot_avx512` or the NEON `vec_dot` (each
+  pair summed in that function's order: same bits as before at any row count). The tiles are
+  per ISA (`gemm_tiled_avx2.c` in AVX2_TUS, `gemm_tiled_avx512.c` in AVX512_TUS,
+  `gemm_tiled_neon.c`); `gemm_tiled.c` stays at the baseline ISA with TN_FORCE_DISPATCH_ALL in
+  `make dist`, so the released binary runs the AVX-512 tile too. `embed_ids_batch()` and
   `encoder_embed_seqs()`: `/v1/embeddings` gives an encoder up to 64 inputs / 4096 rows per pass.
   The encoder's FFN activation and LayerNorms, and the decoder's batched SwiGLU activation (8+
   rows), run on the pool by rows.
 - Why: the w4-enc review traced F16/F32 rerank at 2.5-3x llama.cpp to the row-at-a-time batched
   kernels (two loads per FMA); after the GEMM, a profile put the remaining gap in single-threaded
   activations (bge GELU 703 of 1030 ms) and LayerNorm.
-  An AVX-512 tile (`gt_tile512`) follows `vec_dot_avx512`'s order (16-lane chain, one 8-lane
-  step, tail), tested on the t4's Xeon 8259CL.
-- Not covered: `--simd scalar` keeps the row kernel; fewer than 8 rows keep it too (measured
-  mixed on wixa, 0.56-1.55x); decoder embedding models still run one input per pass.
-- Verified: test_batched_matmul (bits against `tn_vec_dot` per pair, plus a double-sum
-  tolerance), test_gguf_loader_checks 169/169 (batched embeddings equal one at a time within
-  1e-5); e2e_encoders 9/9 with the same max diffs from llama.cpp; nuc A/B 6 rounds against
-  master and llama.cpp 7d7f028 (see the commit messages; summary in the CHANGELOG line).
+  The AVX-512 tile follows `vec_dot_avx512`'s order (16-lane chain, one 8-lane step, tail),
+  tested on the t4's Xeon 8259CL. The decoder's batched activation runs one row per call, so
+  silu_avx512's scalar tail does not make a row's bits depend on the row count.
+- Not covered: `--simd scalar` on x86 keeps the row kernel (on ARM `tn_vec_dot` is always the
+  NEON `vec_dot`, so the tile runs there too, with the same bits); fewer than 8 rows keep it
+  (measured mixed on wixa, 0.56-1.55x); decoder embedding models still run one input per pass.
+  Rows wider than 8192 lose half the rate: from n = 4096 a row block is 4 rows and every block
+  streams all of x (t4, 16 threads, F16, 512 tokens: 600-650 GFLOP/s up to n = 8192, 286 at
+  n = 28672, master 88); blocking over n with the vector accumulators carried between blocks
+  would keep the bits. A batched `/v1/embeddings` input differs from the same input alone by
+  up to 2.1e-7 (attention key tiles start at multiples of 64 from the batch's first row).
+  `/v1/embeddings` batches keep the encoder scratch they grow (up to 4096 rows, about 145 MB at
+  dim 384 and ff 1536) for the device thread's life.
+- Verified: test_batched_matmul (bits against `tn_vec_dot` per pair, two token blocks, plus a
+  double-sum tolerance), test_gguf_loader_checks (batched embeddings equal one at a time within
+  1e-5); e2e_encoders with the same max diffs from llama.cpp; a 9600-shape bit sweep on the
+  dist objects (AVX-512 and AVX2 tiers) and on NEON; nuc and wixa A/B 6 rounds against master
+  and llama.cpp 7d7f028 (see the commit messages; summary in the CHANGELOG line).
 
 ### 2026-11-25 — HIP/ROCm module from the CUDA sources (wip/w5-hip, ROADMAP 5.5, 5.14)
 

@@ -81,7 +81,11 @@ static TernaryError embed_decoder(const Config *cfg, const TransformerWeights *w
     return e;
 }
 
-/* Rows and sequences of one encoder pass, at most (the rerank batch's). */
+/* Rows and sequences of one encoder pass, at most (the rerank batch's).
+ * The encoder scratch is grow-only and lives as long as the device
+ * thread, so a full pass keeps it at 4096 rows: about 145 MB for
+ * bge-small (dim 384, ff 1536), against about 18 MB for one 512-token
+ * input. */
 #define EMBED_BATCH_ROWS 4096
 #define EMBED_BATCH_SEQS 64
 
