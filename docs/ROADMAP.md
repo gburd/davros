@@ -81,7 +81,7 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 | Tools, reasoning parsers | Y | Y | Y | Y | Y | Y (tools: Qwen, Llama 3, Mistral formats; `<think>` as `reasoning_content`) | 3.4, 3.10 |
 | `logprobs`, `n` > 1, `logit_bias` | Y | Y | Y | Y | N | Y | |
 | `/v1/responses`, `/v1/messages` (Anthropic) | Y | Y | Y | Y | Y | Y (no exact tool-call replay) | 3.12 |
-| Embeddings, rerank | Y | Y | Y | Y | N | Y (CPU; no XLM-R rerankers yet) | 5.9 |
+| Embeddings, rerank | Y | Y | Y | Y | N | Y (CPU, including XLM-R) | 5.9 |
 | Speculative decoding in the server | Y | Y | Y | Y | Y (DSpark, MTP) | Y (prompt lookup, draft model on the CPU) | 3.7 |
 | Multi-LoRA per request | Y | Y | Y | P | N | one adapter | 3.8 |
 | Multi-model serving | N | N | N | Y (router) | N | N | 3.14 |
@@ -127,7 +127,7 @@ report §2.1) or plan item that adds it.
 | Mamba-2 alone, Falcon-H1, Granite-4 hybrid, Zamba2, Jamba, RWKV, LFM2 | refused | their own layer schedules on the Mamba-2 mixer (B17 done for Nemotron-H), B18, short-conv |
 | BERT, bge, nomic-bert, Qwen3-Embedding | run on the CPU for `/v1/embeddings` (2026-11-21; cosine >= 0.9996 against llama-embedding) | |
 | ModernBERT (embeddings, rerankers, laya decision models) | runs on the CPU (2026-11-25; within 6e-7 / 3e-6 / 1.3e-5 of llama.cpp `-fa off`) | GPU path |
-| XLM-R rerankers (bge-reranker-v2-m3), Jina, NeoBERT, EuroBERT | refused | 5.13 (XLM-R needs a SentencePiece-unigram tokenizer) |
+| Jina, NeoBERT, EuroBERT encoders | refused | 5.13 (XLM-R done 2026-11-26) |
 | Vision-language (Qwen2.5/3-VL, Gemma 3, Pixtral, LLaVA via `mmproj`) | only the old vision path, which has to be rewritten | B21 |
 | Whisper and audio models | no | B22 |
 | Safetensors and Hugging Face checkpoints, FP8, AWQ, GPTQ, NVFP4 | no; GGUF only | 5.10 |
@@ -153,7 +153,7 @@ it. "Not planned" is a decision, not a gap in this list.
 | CUDA on Windows; the Windows e2e and POSIX-only tests (Vulkan on the Arc and FreeBSD's Radeon done) | Stage 4 items 3, 6 |
 | DeepSeek-V3/R1, Kimi-K2, GLM, Llama 4, Qwen3-Next, Gemma 1/3n/4, PhiMoE, Command-R, OLMo, Granite, Falcon, StarCoder2 | 5.9 (the cannot-run table above names each block) |
 | Mamba hybrids other than Nemotron-H (Falcon-H1, Granite-4, Zamba2, Jamba, RWKV, LFM2) | 5.9 (B17, B18) |
-| XLM-R and other encoders (ModernBERT, rerankers and laya's decision head done 2026-11-25) | 5.13 |
+| Jina, NeoBERT and EuroBERT encoders (ModernBERT, laya's decision head and XLM-R done) | 5.13 |
 | Vision on `mmproj`; Whisper and audio | 5.16, 3.24 |
 | FP8, NVFP4, AWQ, GPTQ checkpoints; native IQ kernels; quantized KV on the GPU | 5.15 |
 | LoRA, steering, MLA, Qwen3.5, Mamba, encoders on the GPU; MoE on CUDA | 5.14 |
@@ -634,7 +634,8 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     Qwen3-Reranker) and sequence-classification heads on the encoder path, with llama.cpp's and
     Cohere's request shapes; batched with other encoder work. Needs 5.13 for ModernBERT ones. (M) (**done 2026-11-25 for ModernBERT
     rerankers**: `/v1/rerank` (also `/rerank`, `/v1/reranking`) in the Jina/Cohere and TEI shapes,
-    gte-reranker-modernbert-base within 2e-6 of llama.cpp. Open: XLM-R rerankers.)
+    gte-reranker-modernbert-base within 2e-6 of llama.cpp. XLM-R rerankers (bge-reranker-v2-m3)
+    done 2026-11-26.)
 22. **Decision models and `/v1/systemone`** (laya, the owner's typed-decisions fine-tune; llama.cpp
     `tools/server/server-decision.cpp`, TypeSafe API): the decision head on the encoder (5.13),
     the `systemone` chat template, the typed-question request (choice, score, noul), refusal of
@@ -911,9 +912,18 @@ and a placement planner decides which device runs which layers and which rows.
     rerankers (3.21); also XLM-R (bge-m3), Jina, NeoBERT, EuroBERT. Today the encoder runs
     post-norm BERT and nomic-bert only; ModernBERT is refused. (M) (**2026-11-25: ModernBERT done** on the CPU with
     tiled attention: a 7000-token rerank 159 to 32 s on 6 threads of an i7-8850H, llama.cpp 30 s.
-    Open: XLM-R, Jina, NeoBERT, EuroBERT, a GPU encoder path, a tiled F16/F32 GEMM for 8+ rows
+    Open: Jina, NeoBERT, EuroBERT, a GPU encoder path, a tiled F16/F32 GEMM for 8+ rows
     (F16/F32 rerank is 2.5-3x slower than llama.cpp in the existing batched kernels), and
     `/v1/embeddings` batching several inputs in one pass.)
+    (**2026-11-26: XLM-R done**: the SentencePiece Unigram tokenizer (GGUF `t5`, token ids equal
+    to llama.cpp's on 97 texts) and XLM-RoBERTa on the bert path, for bge-m3 embeddings and
+    bge-reranker-v2-m3 rerank; bert-family GELU is now exact erf, so values follow transformers
+    float32 (bge-m3 1.5e-7, bge-reranker-v2-m3 8.1e-6; llama.cpp's F16 tanh table is 7e-4 and
+    2.4e-2 away), and the erf form is faster than the old tanh one (bge-small -51% on the T4).
+    An encoder's `/v1/embeddings` now counts every input against `--encoder-max-tokens` and stops
+    at half `--step-timeout`, so one request can no longer kill the server. Unknown tokenizer
+    models are refused at load. Jina rerankers: llama.cpp's converter refuses v1, and v2 is
+    CC-BY-NC.)
 14. **More GPU backends:** HIP/ROCm (from the CUDA sources), SYCL or Level Zero for Intel, and
     Apple Metal (5.3). On every backend: LoRA, activation steering, quantized KV, MLA, Qwen3.5,
     Mamba and the encoder path, which run on the CPU only today; MoE on CUDA. (L)

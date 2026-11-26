@@ -92,7 +92,8 @@ Tested end to end:
 | Gemma 2 2B, Gemma 3 1B | Q8_0 GGUF |
 | Phi-3.5-mini, Phi-4-mini | Q4_K_M GGUF (pass `--ctx-size 4096` or less for LongRoPE's short factors) |
 | GPT-OSS 20B | MXFP4 GGUF |
-| bge-small-en-v1.5, nomic-embed-text-v1.5, Qwen3-Embedding-0.6B | F16 / Q8_0 GGUF, for `/v1/embeddings` and `--embed` |
+| bge-small-en-v1.5, nomic-embed-text-v1.5, Qwen3-Embedding-0.6B, bge-m3 | F16 / Q8_0 GGUF, for `/v1/embeddings` and `--embed` |
+| gte-reranker-modernbert-base, bge-reranker-v2-m3 | F32 / F16 / Q8_0 GGUF, for `/v1/rerank` |
 | NVIDIA Nemotron-3.5-Bolt-74B-A9B-24GB (Nemotron-H: Mamba-2, attention and latent MoE) | NVIDIA's GGUF (NVFP4, IQ2_XXS, Q8_0); CPU, one request at a time |
 
 Other models with these architectures load the same way; Qwen3-30B-A3B (Qwen3-MoE) was checked
@@ -150,8 +151,9 @@ against master's greedy text and with 4 concurrent requests, nothing more. The o
   tensor by sensitivity (the LookAtMyQuant method), cached after the first start:
   [docs/QUANTIZE.md](docs/QUANTIZE.md), [measurements](docs/reports/fit-2026-11-23.md)
 - `POST /v1/rerank` for cross-encoder rerankers and `POST /v1/systemone` for decision models
-  (laya's typed questions), both on ModernBERT and matching llama.cpp run with `-fa off` (stock
-  llama-server differs in the third decimal); `--encoder-max-tokens` bounds a request
+  (laya's typed questions); ModernBERT matches llama.cpp run with `-fa off` (stock llama-server
+  differs in the third decimal), and BERT-family models (bge, XLM-R) follow transformers'
+  float32 values; `--encoder-max-tokens` bounds a request on all three encoder routes
 - `POST /v1/embeddings` for embedding models (bge, nomic-embed, Qwen3-Embedding), at most 2048
   inputs and 65536 tokens per request; `--embed` prints a text's vector
 - OpenAI `/v1/responses` (with `previous_response_id`) and Anthropic `/v1/messages`; a stored
