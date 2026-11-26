@@ -162,6 +162,25 @@ int placement_more_rounds(const PlacementCmp *c);
 /* The most probe rounds a cold start takes (placement_more_rounds). */
 #define PLACEMENT_PROBE_MAX 7
 
+/* A device's memory for placement (2026-11-25): its heap's size and what
+ * is free on it now (other processes' buffers, a desktop). free 0: not
+ * known (the module cannot say), and the size stands in for it. */
+typedef struct {
+    double total, free;
+} PlacementHeap;
+
+/* The bytes parts may take on h: 85% of the free bytes, or of the total
+ * when the free bytes are not known. A part sized by the total of a heap
+ * that is half in use allocates past it, and a driver that oversubscribes
+ * VRAM can stall or hang the device instead of failing the allocation. */
+double placement_heap_room(PlacementHeap h);
+
+/* The positions per request a part may hold: want, halved until weights
+ * plus the KV of slots requests (kv_per_pos bytes a position each) fit
+ * room, but not below min(least, want); 0 when not even that fits, and the
+ * mode that needs the part is refused. */
+int placement_fit_positions(double room, double weights, double kv_per_pos, int slots, int want, int least);
+
 /* Probe rounds auto takes at a cold start (device_setup's plan_fit). */
 #define PLACEMENT_PROBE_ROUNDS 3
 

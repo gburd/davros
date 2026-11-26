@@ -195,6 +195,10 @@ typedef struct {
      * software device), so what a part holds there comes out of the RAM
      * the host has free; 0 for a device with memory of its own. ABI 8. */
     int         (*device_host_memory)(const DvDevice *d);
+    /* Bytes free on the device's memory now (Vulkan VK_EXT_memory_budget,
+     * cudaMemGetInfo; host RAM for the CPU), 0 when it cannot say: what a
+     * caller sizes a part by before it creates it. ABI 8. */
+    size_t      (*device_free)(const DvDevice *d);
 } DvBackendOps;
 
 /* 1 when ops' table (a module of an older ABI may have a shorter one)
@@ -210,6 +214,12 @@ typedef struct {
  * when the module predates the op. */
 static inline int dv_device_host_memory(const DvBackendOps *ops, const DvDevice *d) {
     return dv_op_has(ops, device_host_memory) ? ops->device_host_memory(d) : 0;
+}
+
+/* Bytes free on d now (DvBackendOps.device_free); 0 (not known) when the
+ * module predates the op. */
+static inline size_t dv_device_free(const DvBackendOps *ops, const DvDevice *d) {
+    return dv_op_has(ops, device_free) ? ops->device_free(d) : 0;
 }
 
 /* d's driver line (DvBackendOps.device_driver) into buf, or "unknown" when

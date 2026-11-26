@@ -202,12 +202,18 @@ static int cpu_device_host_memory(const DvDevice *d) {
     return 1;
 }
 
+static size_t cpu_device_free(const DvDevice *d) {
+    (void)d;
+    tn_i64 r = tn_get_free_ram();
+    return r > 0 ? (size_t)r : 0;
+}
+
 static const DvBackendOps g_cpu_ops = {
     sizeof(DvBackendOps), DV_BACKEND_ABI, "cpu",
     cpu_list, cpu_open, cpu_close, cpu_device_name, cpu_device_memory,
     cpu_supported, cpu_part_create, cpu_part_free, cpu_part_memory, cpu_kv_bytes_per_pos,
     cpu_begin, cpu_end, cpu_set_attention, cpu_attention, cpu_busy, cpu_same_kernel_rows,
-    cpu_device_driver, cpu_device_host_memory,
+    cpu_device_driver, cpu_device_host_memory, cpu_device_free,
 };
 
 const DvBackendOps *dv_backend_cpu(void) { return &g_cpu_ops; }

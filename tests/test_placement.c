@@ -512,7 +512,35 @@ static void test_cache(void) {
     unsetenv("DAVROS_CACHE_DIR");
 }
 
+/* A mode's parts on a device's free memory (2026-11-25): nuc's RX Vega M
+ * (4.3 GB heap) went down under SmolLM2-1.7B Q8_0 with 16 requests; the
+ * device heap's free size bounds weights plus every request's KV, and a
+ * mode that does not fit is refused, not allocated past the heap. */
+static void test_heap_room(void) {
+    PlacementHeap known = { 4.3e9, 2.0e9 }, unknown = { 4.3e9, 0 };
+    TEST_ASSERT(fabs(placement_heap_room(known) - 1.7e9) < 1, "85% of the free bytes");
+    TEST_ASSERT(fabs(placement_heap_room(unknown) - 3.655e9) < 1, "free not known: 85% of the size");
+    /* 1.7B Q8_0: 1.82 GB of weights, 24 layers x 2 x 2048 x 4 bytes of F32
+     * K and V a position (393 KB). On the whole heap (3.66 GB) 16 requests
+     * get 256 positions each (2048 is 13.9 GB); on a heap 2 GB free none
+     * fit, and 4 requests get 256 positions. */
+    double w = 1.82e9, kv = 24.0 * 2 * 2048 * 4;
+    TEST_ASSERT_EQ(placement_fit_positions(placement_heap_room(unknown), w, kv, 16, 8192, 256), 256,
+                   "whole heap, 16 requests: 256 positions");
+    TEST_ASSERT_EQ(placement_fit_positions(placement_heap_room(known), w, kv, 16, 8192, 256), 0,
+                   "2 GB free, 16 requests: refused");
+    TEST_ASSERT_EQ(placement_fit_positions(placement_heap_room(known), w, kv, 4, 8192, 256), 0,
+                   "2 GB free, 4 requests: still refused (the weights take 1.82 of 1.7 GB)");
+    PlacementHeap roomy = { 8.0e9, 6.0e9 };
+    TEST_ASSERT_EQ(placement_fit_positions(placement_heap_room(roomy), w, kv, 4, 8192, 256), 2048,
+                   "6 GB free, 4 requests: 2048 positions");
+    TEST_ASSERT_EQ(placement_fit_positions(placement_heap_room(roomy), w, kv, 4, 100, 256), 100,
+                   "a context shorter than the least: kept whole");
+    TEST_ASSERT_EQ(placement_fit_positions(1e9, 2e9, kv, 1, 4096, 256), 0, "weights alone over the room: 0");
+}
+
 int main(void) {
+    RUN_TEST(test_heap_room);
     RUN_TEST(test_cache);
     RUN_TEST(test_pick_stable);
     RUN_TEST(test_pick_stable_noise);

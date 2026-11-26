@@ -28,6 +28,7 @@ static const char *cb_device_name(const DvDevice *d) { return cu_dev_name(dev(d)
 static size_t cb_device_memory(const DvDevice *d) { return cu_dev_memory(dev(d)); }
 static void cb_device_driver(const DvDevice *d, char *buf, size_t cap) { cu_dev_driver(dev(d), buf, cap); }
 static int cb_device_host_memory(const DvDevice *d) { return cu_dev_integrated(dev(d)); }
+static size_t cb_device_free(const DvDevice *d) { return cu_dev_free(dev(d)); }
 
 static const char *cb_supported(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
                                 const MoEConfig *mc) {
@@ -80,7 +81,7 @@ static const DvBackendOps g_ops = {
     cb_list, cb_open, cb_close, cb_device_name, cb_device_memory,
     cb_supported, cb_part_create, cb_part_free, cb_part_memory, cb_kv_bytes_per_pos,
     cb_begin, cb_end, cb_set_attention, cb_attention, cb_busy, cb_same_kernel_rows,
-    cb_device_driver, cb_device_host_memory,
+    cb_device_driver, cb_device_host_memory, cb_device_free,
 };
 
 __attribute__((visibility("default")))

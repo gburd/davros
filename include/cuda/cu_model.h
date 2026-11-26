@@ -51,6 +51,8 @@ const char *cu_dev_name(const CuDev *d);
 void cu_dev_driver(const CuDev *d, char *buf, size_t cap);
 /* 1 for a GPU that shares the host's memory (Jetson: cudaDevAttrIntegrated). */
 int cu_dev_integrated(const CuDev *d);
+/* Bytes free on the device now (cudaMemGetInfo), 0 when it cannot say. */
+size_t cu_dev_free(const CuDev *d);
 size_t cu_dev_memory(const CuDev *d);
 /* Device time inside steps and the number of steps since the last model
  * was created. */

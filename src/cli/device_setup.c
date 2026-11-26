@@ -35,20 +35,24 @@ static void parse_device(const char *device, char *name, size_t cap, int *index)
 /* The model's bytes: a .gguf's size, or a Hugging Face directory's shards. */
 static size_t file_bytes(const char *path) { return src_path_bytes(path); }
 
-/* The memory a part on (ops, d) may take: the device's own, or, for a
- * device whose memory is the host's RAM (an integrated GPU, a software
- * device: device_host_memory), the RAM the process may still take, cgroup
- * limits included (tn_get_free_ram). Such a device's device_memory is its
- * heap size, which can be most of the host's RAM however much of it is in
- * use (2026-11-25: the UHD 630's heap reads 27.8 GB on a host with 62 GB,
- * and auto sized 16 slots of KV into it and was killed in a 16 GB cgroup).
- * the free RAM (free_ram). */
+/* The memory a part on (ops, d) may take, before the 85% placement keeps
+ * spare: the device's free bytes now (device_free) when it can say, else
+ * its size; and for a device whose memory is the host's RAM (an integrated
+ * GPU, a software device: device_host_memory) no more than the RAM the
+ * process may still take, cgroup limits included (free_ram). Such a
+ * device's device_memory is its heap size, which can be most of the host's
+ * RAM however much of it is in use (2026-11-25: the UHD 630's heap reads
+ * 27.8 GB on a host with 62 GB, and auto sized 16 slots of KV into it and
+ * was killed in a 16 GB cgroup); a discrete GPU's heap may be half used by
+ * another process. */
 static long long free_ram(void);
 static size_t device_room(const DvBackendOps *ops, DvDevice *d) {
-    size_t dev = ops->device_memory(d);
-    if (!dv_device_host_memory(ops, d)) return dev;
-    long long ram = free_ram();
-    return ram > 0 && (dev == 0 || (size_t)ram < dev) ? (size_t)ram : dev;
+    PlacementHeap h = { (double)ops->device_memory(d), (double)dv_device_free(ops, d) };
+    if (dv_device_host_memory(ops, d)) {
+        long long ram = free_ram();
+        if (ram > 0 && (h.free <= 0 || (double)ram < h.free)) h.free = (double)ram;
+    }
+    return (size_t)(placement_heap_room(h) / 0.85);
 }
 
 /* The RAM the process may still take (tn_get_free_ram: MemAvailable, or
@@ -61,15 +65,14 @@ static long long free_ram(void) {
 
 /* Halves the context until the accelerator part's KV (per_pos bytes per
  * position per slot, as the backend reports it) and its share of the
- * weights fit in 85% of device memory. shortcut: the weights are estimated
- * by the model file's size times the part's share of the layers (the GPU keeps
- * Q8_0/F16 as stored), plus the whole classifier when the part does not
- * hold every layer; a part whose weights alone exceed the device fails in
- * part_create with a clear error. */
+ * weights fit in 85% of the device's room (device_room); 0 when not even
+ * 256 positions a request fit (placement_fit_positions), so the mode is
+ * refused before part_create allocates past the heap. shortcut: the
+ * weights are estimated by the model file's size times the part's share of
+ * the layers (the GPU keeps Q8_0/F16 as stored), plus the whole classifier
+ * when the part does not hold every layer. */
 static int fit_context(size_t dev, size_t weights, size_t per_pos, int slots, int ctx_len) {
-    size_t room = dev * 85 / 100 > weights ? dev * 85 / 100 - weights : 0;
-    while (ctx_len > 256 && (size_t)slots * (size_t)ctx_len * per_pos > room) ctx_len /= 2;
-    return ctx_len;
+    return placement_fit_positions((double)dev * 0.85, (double)weights, (double)per_pos, slots, ctx_len, 256);
 }
 
 /* The context per slot that keeps the CPU part's KV (layers [0, cpu_layers)
@@ -688,8 +691,9 @@ static const char *choose_mode(const DeviceSetupOptions *o, const Config *cfg, i
     }
     int ctx_need = max_seq < 1024 ? max_seq : 1024;
     pp->gl = gpu_layers_fit(pp->ops, pp->gd, cfg, pp->mc, file, o->slots, ctx_need);
-    printf("[placement] auto: the model and %d x 256 positions of KV do not fit %s (%.1f GB): split by "
-           "layers\n", o->slots, pp->ops->device_name(pp->gd), (double)pp->ops->device_memory(pp->gd) / 1e9);
+    printf("[placement] auto: the model and %d x 256 positions of KV do not fit %s (%.1f GB free): split "
+           "by layers\n", o->slots, pp->ops->device_name(pp->gd),
+           (double)device_room(pp->ops, pp->gd) / 1e9);
     return "layers";
 }
 
@@ -718,8 +722,17 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
         if (gl < n_layers) weights += (size_t)cfg->vocab_size * (size_t)cfg->dim * 2;
         size_t per_pos = ops->kv_bytes_per_pos(gd, cfg, mc, n_layers - gl, n_layers);
         ctx_len = fit_context(dev, weights, per_pos, o->slots, max_seq);
+        if (ctx_len == 0) {
+            fprintf(stderr, "Error: --device %s (%s): %d layer%s and the KV of %d request%s of 256 "
+                    "positions need more than the %.2f GB the device has free; use a smaller "
+                    "--gpu-layers or --parallel\n", o->device, ops->device_name(gd), gl, gl == 1 ? "" : "s",
+                    o->slots, o->slots == 1 ? "" : "s", (double)dev * 0.85 / 1e9);
+            if (cd) cpu->close(cd);
+            ops->close(gd);
+            return -1;
+        }
         if (ctx_len < max_seq)
-            printf("[GPU] context per request %d tokens (device memory %.1f GB for %d request%s)\n",
+            printf("[GPU] context per request %d tokens (device memory free %.1f GB for %d request%s)\n",
                    ctx_len, (double)dev / 1e9, o->slots, o->slots == 1 ? "" : "s");
     }
     int cpu_layers = data ? n_layers : n_layers - gl;

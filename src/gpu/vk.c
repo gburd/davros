@@ -634,6 +634,24 @@ void vk_device_driver(const VkCtx *c, char *buf, size_t cap) {
 }
 
 int vk_is_cpu_device(const VkCtx *c) { return c && c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU; }
+size_t vk_device_free_bytes(const VkCtx *c) {
+    if (!c || !has_device_ext(c->phys, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) return 0;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT b;
+    memset(&b, 0, sizeof(b));
+    b.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+    VkPhysicalDeviceMemoryProperties2 mp;
+    memset(&mp, 0, sizeof(mp));
+    mp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+    mp.pNext = &b;
+    vkGetPhysicalDeviceMemoryProperties2(c->phys, &mp);
+    size_t free_bytes = 0;
+    for (uint32_t i = 0; i < mp.memoryProperties.memoryHeapCount; i++)
+        if ((mp.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+            b.heapBudget[i] > b.heapUsage[i])
+            free_bytes += (size_t)(b.heapBudget[i] - b.heapUsage[i]);
+    return free_bytes;
+}
+
 int vk_device_is_host_memory(const VkCtx *c) {
     return c && (c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
                  c->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);

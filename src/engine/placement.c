@@ -134,6 +134,18 @@ static PlacementCmp compare(const double tps[3], double t[3][64], int n, int a, 
     return c;
 }
 
+double placement_heap_room(PlacementHeap h) {
+    double base = h.free > 0 ? h.free : h.total;
+    return base > 0 ? base * 0.85 : 0;
+}
+
+int placement_fit_positions(double room, double weights, double kv_per_pos, int slots, int want, int least) {
+    int floor = want < least ? want : least, pos = want;
+    while (pos > floor && weights + (double)slots * pos * kv_per_pos > room) pos /= 2;
+    if (pos < floor) pos = floor;
+    return weights + (double)slots * pos * kv_per_pos <= room ? pos : 0;
+}
+
 int placement_more_rounds(const PlacementCmp *c) {
     return c->a >= 0 && fabs(c->gain - c->need) < PLACEMENT_MORE_MADS * c->spread + PLACEMENT_MORE_SLACK;
 }
