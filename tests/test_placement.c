@@ -670,6 +670,13 @@ static void test_split_n(void) {
     TEST_ASSERT(l[0] == 23 && l[1] == 1 && fabs(step - 0.550) < 1e-9, "the minimum kept, the rest by speed");
     l[0] = 25; l[1] = 0;
     TEST_ASSERT_EQ(placement_split_n(24, 2, slow, cap, l, &step), -1, "a minimum above the cap: -1");
+    /* Identical cards: every other layer is a tie, and the earlier device
+     * takes the odd one. */
+    PlacementCost same[2] = { { 0.005, 0.002 }, { 0.005, 0.002 } };
+    int cap25[2] = { 25, 25 };
+    l[0] = 0; l[1] = 1;
+    TEST_ASSERT_EQ(placement_split_n(25, 2, same, cap25, l, &step), 0, "two identical devices, 25 layers");
+    TEST_ASSERT(l[0] == 13 && l[1] == 12, "ties go to the earlier device: 13 and 12");
 }
 
 static void test_pick_pipeline_n(void) {
