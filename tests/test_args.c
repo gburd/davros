@@ -214,6 +214,12 @@ static void test_device_list(void) {
                 "--device hip:0,hip:1");
     TEST_ASSERT(parse_args(&args, 6, a8) == TN_OK, "--device hip");
     TEST_ASSERT(parse_args(&args, 6, a9) != TN_OK, "hipx:0 is refused");
+    /* A prefill device stands alone. */
+    TEST_ASSERT(device_spec_ok("openvino") && device_spec_ok("openvino:NPU") && device_spec_ok("openvino:1"),
+                "openvino, openvino:NPU, openvino:1");
+    TEST_ASSERT(!device_spec_ok("openvino:") && !device_spec_ok("openvino:NPU,cuda:0") &&
+                !device_spec_ok("cuda:0,openvino") && !device_spec_ok("openvinox"),
+                "openvino in a list, an empty name or another word is refused");
     int l[16];
     TEST_ASSERT(layer_list_parse("1,2,3", l, 16) == 3 && l[2] == 3, "layer_list_parse");
     TEST_ASSERT(layer_list_parse("1,2,", l, 16) == -1 && layer_list_parse("1,2", l, 1) == -1,
