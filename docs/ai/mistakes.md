@@ -119,12 +119,14 @@
   probed and chosen without checking that its KV fit what the GPU part left. On nuc (FreeBSD,
   Radeon Vega M) a master restart loop at `--parallel 16` with 1.7B Q8_0 was killed twice and the
   host dropped off the network: the same class of overcommit is the likely cause (not
-  confirmed: nuc stayed down).
+  confirmed: nuc stayed down). On FreeBSD `tn_get_free_ram` reported all physical RAM (no
+  /proc/meminfo, no `_SC_AVPHYS_PAGES`): 34 GB free on nuc whatever was in use.
 - Fix: `DvBackendOps.device_host_memory`; for such a device the placement code sizes parts by
   free RAM (`device_room`); `tn_get_free_ram` takes the least room the process's cgroup v2
   ancestry leaves (`tn_cgroup_mem_room`); plan_fit leaves data out when its CPU copy's KV for
   `--parallel` requests of 256 positions does not fit (`data_room`), also for a cached data
-  decision. The branch survives every case above.
+  decision; on FreeBSD free RAM sums the vm.stats free, inactive and laundry pages. The branch
+  survives every Linux case above (the FreeBSD change is not yet built there).
 - Lesson: a device's memory size and the host's RAM are one budget when the device is
   integrated; and free memory means the process's limit, not the host's.
 
