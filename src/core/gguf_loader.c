@@ -1463,7 +1463,6 @@ static TernaryError weights_from_gguf_deepseek2(
         return TN_ERR_INVALID_WEIGHTS;                                      \
     }                                                                       \
     if (!tensor_elems_ok(_t, (n_elems))) return TN_ERR_INVALID_WEIGHTS;      \
-    (type_arr)[l] = (int)_t->type;                                         \
     if (_t->type == GGUF_TYPE_Q4_K) {                                      \
         size_t _q4k_bytes = ((size_t)(n_elems) / 256) * 144;               \
         uint8_t *_heap = (uint8_t *)malloc(_q4k_bytes);                    \
@@ -1471,10 +1470,14 @@ static TernaryError weights_from_gguf_deepseek2(
         memcpy(_heap, (const uint8_t *)_t->data, _q4k_bytes);              \
         if (store_add(store, _heap) != 0) { free(_heap); return TN_ERR_OOM; } \
         (field)[l] = (tn_i8 *)_heap;                                       \
+        (type_arr)[l] = GGUF_TYPE_Q4_K;                                    \
     } else {                                                                \
+        /* The type of what the field holds, F32, not the file's: the     \
+         * fused executor reads a Q5_K or Q6_K type as those blocks. */     \
         float *_f = tensor_to_f32(_t, (n_elems), store);                   \
         if (!_f) return TN_ERR_INVALID_WEIGHTS;                             \
         (field)[l] = (tn_i8 *)_f;                                          \
+        (type_arr)[l] = GGUF_TYPE_F32;                                     \
     }                                                                       \
 } while(0)
 

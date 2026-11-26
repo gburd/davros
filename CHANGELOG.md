@@ -219,6 +219,7 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Fixed
 
+- DeepSeek-V2 GGUF files whose shared-expert tensors are not all Q4_K (DeepSeek-V2-Lite-Chat Q4_K_M has Q6_K `ffn_down_shexp`) gave garbage on the CPU ("!!!!!!!!" for "What is the capital of France?"): the fused expert kernels read the shared expert's F32 copy as Q6_K blocks. They now answer as with `DAVROS_MOE_FUSED=0`.
 - On CPUs with AVX-512 (Xeon Skylake-SP and later, Ice Lake and later, Zen 4), a SiLU input of 88.38 or more came out as -0 instead of itself, which corrupted the hidden state of models whose gate projections reach that range: Qwen3-0.6B Q8_0 picked a different first token than on AVX2 (logits off by 37% of their range at position 0). AVX2, ARM and the GPU backends were not affected.
 - `--kv-offload` works on ZFS (the default root file system of FreeBSD and illumos): ZFS refuses to preallocate the file, which made the offloaded KV pool fail to start; the file is now sized without preallocation there.
 

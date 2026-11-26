@@ -2,7 +2,8 @@
  * test_gguf_loader_checks.c — loader refusals and warnings on synthetic,
  * in-memory GGUF headers (no file, no mmap): tensor shape checks, the
  * unused-tensor report, the architecture allow-list, head width from
- * attention.key_length, and Q8_0/Q5 zero-copy projections.
+ * attention.key_length, and Q8_0/Q5 zero-copy projections; a DeepSeek-V2
+ * shared expert widened to F32 at load runs as F32.
  */
 #include "core/gguf_reader.h"
 #include "core/gguf_loader.h"
@@ -20,6 +21,8 @@
 #include "transformer/nemotron_h.h"
 #include "kv_cache/kv_strategy.h"
 #include "eval/perplexity.h"
+#include "core/gguf_quant.h"
+#include "quant/kquant.h"
 #include <math.h>
 #include "test_harness.h"
 
@@ -801,6 +804,129 @@ static void test_mixtral_ffn_applies_each_expert(void) {
     ok = scale > 0.0f && worst <= 1e-4f * scale + 1e-6f;
     printf("  routed FFN vs reference over 6 picks: max |diff| %.3g of %.3g\n", (double)worst, (double)scale);
     TEST_ASSERT(ok, "each pick applies that expert's weights (all four experts, both orders)");
+    run_state_free(&s);
+    unload(&L, h);
+}
+
+/* ── DeepSeek-V2 shared experts widened at load ──────────────────────── */
+
+/* A one-layer deepseek2 (MLA + MoE) header of width 256: two zero routed
+ * experts (F32), one shared expert whose gate and up are Q4_K (kept as
+ * they are) and whose down is Q6_K (widened to F32 by the loader). */
+static GGUFHeader *build_ds2_shexp(float **wg, float **wu, float **wd) {
+    enum { SD = 256, SH = 256, NE = 2 };
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "deepseek2");
+    meta_arch_u32(h, "embedding_length", SD);
+    meta_arch_u32(h, "block_count", 1);
+    meta_arch_u32(h, "attention.head_count", 2);
+    meta_arch_u32(h, "attention.head_count_kv", 2);
+    meta_arch_u32(h, "feed_forward_length", 2 * SH);   /* covers the MLA widths */
+    meta_arch_u32(h, "expert_count", NE);
+    meta_arch_u32(h, "expert_used_count", 1);
+    meta_arch_u32(h, "expert_feed_forward_length", SH);
+    meta_arch_u32(h, "expert_shared_count", 1);
+    meta_arch_u32(h, "leading_dense_block_count", 0);
+    meta_arch_u32(h, "attention.kv_lora_rank", 64);
+    meta_arch_u32(h, "attention.key_length", 128);
+    meta_arch_u32(h, "attention.value_length", 128);
+    meta_arch_u32(h, "rope.dimension_count", 32);
+    tensor_f32(h, "token_embd.weight", SD, V);
+    tensor_f32(h, "output_norm.weight", SD, 0);
+    tensor_f32(h, "blk.0.attn_norm.weight", SD, 0);
+    tensor_f32(h, "blk.0.ffn_norm.weight", SD, 0);
+    tensor_f32(h, "blk.0.attn_kv_a_norm.weight", 64, 0);
+    tensor_f32(h, "blk.0.attn_q.weight", SD, 2 * 128);
+    tensor_f32(h, "blk.0.attn_kv_a_mqa.weight", SD, 64 + 32);
+    tensor_f32(h, "blk.0.attn_kv_b.weight", 64, 2 * (96 + 128));
+    tensor_f32(h, "blk.0.attn_output.weight", 2 * 128, SD);
+    tensor_f32(h, "blk.0.ffn_gate_inp.weight", SD, NE);
+    static const char *const exps[3] = { "blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight",
+                                         "blk.0.ffn_down_exps.weight" };
+    for (int i = 0; i < 3; i++) {
+        tensor_f32(h, exps[i], SD, SH);
+        GGUFTensor *t = find_mut(h, exps[i]);
+        float *buf = (float *)calloc((size_t)SD * SH * NE, sizeof(float));
+        g_bufs[g_nbufs++] = buf;
+        t->data = buf;
+        t->size_bytes = (size_t)SD * SH * NE * sizeof(float);
+        t->n_dims = 3;
+        t->dims[2] = NE;
+    }
+    /* The shared expert: values in [-0.2, 0.2), quantized, and their
+     * dequantized F32 copies (what the forward pass should multiply by). */
+    static const char *const sh[3] = { "blk.0.ffn_gate_shexp.weight", "blk.0.ffn_up_shexp.weight",
+                                       "blk.0.ffn_down_shexp.weight" };
+    float **ref[3] = { wg, wu, wd };
+    for (int i = 0; i < 3; i++) {
+        const int ty = i < 2 ? GGUF_TYPE_Q4_K : GGUF_TYPE_Q6_K;
+        const size_t n = (size_t)SD * SH, bytes = kq_row_size(ty, SD) * SH;
+        float *f = (float *)malloc(n * sizeof(float));
+        uint8_t *q = (uint8_t *)malloc(bytes);
+        for (size_t j = 0; j < n; j++) f[j] = 0.4f * (float)((j * 37 + (size_t)i * 11) % 101) / 101.0f - 0.2f;
+        kq_quantize_rows(ty, f, q, SH, SD, NULL);
+        gguf_dequant(f, q, ty, n);
+        g_bufs[g_nbufs++] = f;
+        g_bufs[g_nbufs++] = q;
+        *ref[i] = f;
+        GGUFTensor *t = &h->tensors[h->n_tensors++];
+        memset(t, 0, sizeof(*t));
+        snprintf(t->name, sizeof(t->name), "%s", sh[i]);
+        t->type = (GGUFType)ty;
+        t->data = q;
+        t->size_bytes = bytes;
+        t->n_dims = 2;
+        t->dims[0] = SD;
+        t->dims[1] = SH;
+    }
+    return h;
+}
+
+/* The shared expert's Q6_K down projection is widened to F32 at load; the
+ * MoE FFN must run it as F32.  With its file type recorded instead
+ * (before 2026-11-25), the fused executor read the F32 copy as Q6_K blocks
+ * and DeepSeek-V2-Lite Q4_K_M answered "!!!!". */
+static void test_deepseek2_widened_shared_expert(void) {
+    enum { SD = 256, SH = 256 };
+    float *wg = NULL, *wu = NULL, *wd = NULL;
+    GGUFHeader *h = build_ds2_shexp(&wg, &wu, &wd);
+    Loaded L;
+    const int loaded = load(h, &L) == TN_OK;
+    TEST_ASSERT(loaded, "deepseek2 fixture with a Q6_K shared down loads");
+    if (!loaded) {
+        unload(&L, h);
+        return;
+    }
+    TEST_ASSERT(L.w.shared_w2_type_per_layer && L.w.shared_w2_type_per_layer[0] == GGUF_TYPE_F32 &&
+                    L.w.shared_w1_type_per_layer[0] == GGUF_TYPE_Q4_K,
+                "the widened shared down is recorded as F32, the kept Q4_K gate as Q4_K");
+    RunState s;
+    L.cfg.seq_len = 8;
+    TEST_ASSERT(run_state_alloc(&s, &L.cfg, L.cfg.seq_len) == TN_OK, "run state");
+    /* x of RMS 1 and ffn_norm 1: the FFN sees x itself. */
+    static float x0[SD], hg[SH], hu[SH], ref[SD];
+    for (int i = 0; i < SD; i++) x0[i] = (float)((i * 29) % 23) / 11.0f - 1.0f;
+    float ss = 0.0f;
+    for (int i = 0; i < SD; i++) { L.w.rms_ffn_weight[0][i] = 1.0f; ss += x0[i] * x0[i]; }
+    for (int i = 0; i < SD; i++) x0[i] /= sqrtf(ss / SD);
+    memcpy(s.x, x0, sizeof(x0));
+    moe_ffn_forward(&s, &L.w, &L.cfg, &L.mc, 0, NULL);
+    float xb[SD];
+    ref_rmsnorm(xb, x0, L.w.rms_ffn_weight[0], SD);
+    ref_matvec(hg, xb, wg, SD, SH);
+    ref_matvec(hu, xb, wu, SD, SH);
+    for (int o = 0; o < SH; o++) hg[o] = hg[o] / (1.0f + expf(-hg[o])) * hu[o];
+    ref_matvec(ref, hg, wd, SH, SD);
+    float worst = 0.0f, scale = 0.0f;
+    for (int i = 0; i < SD; i++) {
+        float d = fabsf((s.x[i] - x0[i]) - ref[i]);
+        if (!(d <= worst)) worst = d;   /* NaN counts as worst */
+        if (fabsf(ref[i]) > scale) scale = fabsf(ref[i]);
+    }
+    printf("  shared expert vs F32 reference: max |diff| %.3g of %.3g\n", (double)worst, (double)scale);
+    TEST_ASSERT(scale > 0.0f && worst <= 0.03f * scale,
+                "the shared expert (Q4_K gate/up, Q6_K down widened to F32) matches the reference");
     run_state_free(&s);
     unload(&L, h);
 }
@@ -2079,6 +2205,7 @@ int main(void) {
     RUN_TEST(test_default_head_matches_reference);
     RUN_TEST(test_mixtral_matches_reference);
     RUN_TEST(test_mixtral_ffn_applies_each_expert);
+    RUN_TEST(test_deepseek2_widened_shared_expert);
     RUN_TEST(test_key_length_head_matches_reference);
     RUN_TEST(test_head_mismatches_refused);
     RUN_TEST(test_bad_kv_head_count_refused);
