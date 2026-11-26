@@ -233,6 +233,10 @@ static void hash2(uint64_t h[2], const void *data, size_t n) {
 
 struct DvDevice {
     ov_core_t         *core;
+    /* 1 while a part's compile thread uses the core past part_free (its
+     * compile could not be stopped): close leaves the device to it. */
+    atomic_int         orphans;
+    atomic_int         closed;
     char               name[64];      /* the OpenVINO device: "NPU", "GPU.0", "CPU" */
     char               full[160];     /* its full name */
     char               cache[1024];
@@ -326,6 +330,8 @@ static DvDevice *ovb_open(int index, char *err, size_t err_cap) {
 
 static void ovb_close(DvDevice *d) {
     if (!d) return;
+    atomic_store(&d->closed, 1);
+    if (atomic_load(&d->orphans) > 0) return;   /* the last orphaned compile thread frees it */
     ov_core_free(d->core);
     free(d);
 }
@@ -392,6 +398,10 @@ struct DvPart {
     DvPrefill                 cur;
     unsigned long long        t_begin;
     atomic_int                stop;           /* part_free: the compile thread ends */
+    /* The compile thread is inside a graph's compile, which OpenVINO's C
+     * API cannot stop; part_free then hands the part to the thread
+     * (orphan) instead of waiting, and the thread frees it. */
+    atomic_int                compiling;      /* 1 inside a compile; 2 once part_free gave up on it */
 #if defined(_WIN32)
     HANDLE                    thr;
 #else
@@ -556,6 +566,8 @@ out:
     return rc;
 }
 
+static void part_release(DvPart *p);
+
 /* The compile thread. Loading a cached graph is light work, compiling one
  * is heavy (the NPU's compiler runs on the CPU), so the thread first loads
  * every graph the cache holds at normal priority, then drops to the
@@ -579,7 +591,16 @@ static void *compile_main(void *arg) {
 #endif
     for (int i = 0; i < p->n_graphs && !atomic_load(&p->stop); i++) {
         if (atomic_load(&p->g[i].ready)) continue;
-        if (compile_graph(p, &p->g[i]) != 0 && i == 0) break;   /* the first failed: the rest will */
+        atomic_store(&p->compiling, 1);
+        int rc = atomic_load(&p->stop) ? 0 : compile_graph(p, &p->g[i]);
+        /* part_free may have given up on this thread meanwhile (orphan):
+         * the part is then this thread's to free. */
+        int expect = 1;
+        if (!atomic_compare_exchange_strong(&p->compiling, &expect, 0)) {
+            part_release(p);
+            break;
+        }
+        if (rc != 0 && i == 0) break;   /* the first failed: the rest will */
     }
 #if defined(_WIN32)
     return 0;
@@ -588,10 +609,28 @@ static void *compile_main(void *arg) {
 #endif
 }
 
+/* Shutdown (and a server reset) must not wait for a compile: one NPU
+ * graph of SmolLM2-1.7B takes 15-35 minutes, and OpenVINO's C API cannot
+ * stop it. So a part whose compile thread is inside a compile is handed to
+ * that thread, which frees it (and, if the device was closed meanwhile,
+ * the device) when the compile returns; the process usually exits first.
+ * A thread between graphs, or done, is joined. */
 static void ovb_part_free(DvPart *p) {
     if (!p) return;
     atomic_store(&p->stop, 1);
     if (p->have_thr) {
+        int expect = 1;
+        if (atomic_compare_exchange_strong(&p->compiling, &expect, 2)) {
+            atomic_fetch_add(&p->d->orphans, 1);
+            fprintf(stderr, "[openvino] %s: not waiting for the graph being compiled; it is dropped\n",
+                    p->d->name);
+#if defined(_WIN32)
+            CloseHandle(p->thr);
+#else
+            pthread_detach(p->thr);
+#endif
+            return;
+        }
 #if defined(_WIN32)
         WaitForSingleObject(p->thr, INFINITE);
         CloseHandle(p->thr);
@@ -599,6 +638,11 @@ static void ovb_part_free(DvPart *p) {
         pthread_join(p->thr, NULL);
 #endif
     }
+    part_release(p);
+}
+
+/* Frees part p's graphs and buffers (its thread is done or is the caller). */
+static void part_release(DvPart *p) {
     for (int i = 0; i < p->n_graphs; i++) {
         if (p->g[i].rq) ov_infer_request_free(p->g[i].rq);
         if (p->g[i].cm) ov_compiled_model_free(p->g[i].cm);
@@ -607,7 +651,14 @@ static void ovb_part_free(DvPart *p) {
     }
     free(p->freq); free(p->cq); free(p->sq); free(p->ck); free(p->sk); free(p->mask);
     free(p->out);
+    DvDevice *d = p->d;
+    int orphaned = atomic_load(&p->compiling) == 2;
     free(p);
+    /* The last orphaned thread of a closed device frees it (ovb_close). */
+    if (orphaned && atomic_fetch_sub(&d->orphans, 1) == 1 && atomic_load(&d->closed)) {
+        ov_core_free(d->core);
+        free(d);
+    }
 }
 
 /* A prefill part of every layer: C = spec->max_rows rows a chunk, graphs
