@@ -22,6 +22,7 @@
 - Lesson: a minimum over rounds is safe for a quantity another process can only raise (a step
   time), not for a ratio of two such quantities; take the minimum of each measured time, then
   form the ratio.
+
 ### 2026-11-26 — a row's bits depended on its batch; a dist build without the AVX-512 tile
 
 - Review of wip/w5-gemm. Two places on master gave a row other bits in a batch than alone,
