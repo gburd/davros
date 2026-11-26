@@ -27,7 +27,9 @@
 #     a greedy generation and --perplexity give what an uninterrupted run
 #     gives; a worker that never comes back fails the run after the window.
 #     The failure checks above run with --remote-retry-s 0. A hung worker
-#     (SIGSTOP) is caught by the FORWARD deadline (--client-timeout).
+#     (SIGSTOP) is caught by the FORWARD deadline (--client-timeout), and at
+#     start-up by --remote-retry-s, which bounds the first attempt too
+#     (2026-11-26: it waited for good).
 # Usage: tests/e2e_remote_layers.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_remote_layers.sh <model.gguf>}"
@@ -388,6 +390,23 @@ else
     fail "worker never back: rc=$rc after $ms ms $(tail -c 300 "$TMP/gone.err")"
 fi
 kill_worker
+
+# A worker that hangs before the coordinator starts (SIGSTOP: the kernel
+# still accepts the connection, nothing answers the handshake): the start-up
+# gives up when --remote-retry-s runs out, and says so.
+start_worker || { echo "worker did not restart"; exit 1; }
+kill -STOP "$WORKER_PID"
+t0=$(date +%s%N)
+timeout 20 $BIN "${COMMON[@]}" "${REMOTE[@]}" --remote-retry-s 2 --prompt "Hi" --max-tokens 4 \
+    > "$TMP/hung_start.out" 2>&1
+rc=$?
+ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+kill_worker
+if [ "$rc" = 1 ] && [ "$ms" -lt 6000 ] && grep -q 'failed; gave up after' "$TMP/hung_start.out"; then
+    pass "a hung worker at start-up: exit 1 after the 2 s window ($ms ms, $(grep -o 'gave up after [0-9.]* s' "$TMP/hung_start.out"))"
+else
+    fail "hung worker at start-up: rc=$rc after $ms ms (124 = still waiting at 20 s) $(grep -h '\[dist\]' "$TMP/hung_start.out" | tail -2)"
+fi
 
 # Server: the worker dies before the request.
 start_worker || { echo "worker did not restart"; exit 1; }

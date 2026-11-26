@@ -143,16 +143,35 @@ TernaryError dist_plan_connect(DistPlan *dp, const Config *cfg, const Transforme
         nd->scratch = (float *)malloc(((size_t)cfg->dim + 1) * sizeof(float));
         if (!nd->scratch) return TN_ERR_OOM;
         char why[256];
-        TernaryError e = connect_node(dp, nd, 0, why, sizeof(why));
+        /* One deadline bounds the node's whole start-up, the first attempt
+         * included: without one, a host that drops SYNs held it for the
+         * kernel's SYN retries (about 130 s), and a hung worker or another
+         * service for good (review F2/F3, 2026-11-26). With no wait, one
+         * attempt has --client-timeout. */
+        int window_s = dp->startup_s > 0 ? dp->startup_s : dp->step_timeout_s;
+        int64_t t0 = xtc_clock_mono();
+        int64_t deadline = window_s > 0 ? t0 + (int64_t)window_s * NS_PER_S : 0;
+        TernaryError e = connect_node(dp, nd, deadline, why, sizeof(why));
         /* A worker not up yet, or still holding a coordinator that died
          * without closing its connection (it frees the slot once TCP
          * keepalive or its --client-timeout gives up on that one), is
          * waited for as a lost one is: libcmc finding F1, 2026-11-25. */
         int final = e == TN_ERR_DIMENSION_MISMATCH || e == TN_ERR_INVALID_CONFIG;
         if (e != TN_OK && !final && dp->startup_s > 0) {
-            fprintf(stderr, "[dist] %s; retrying for up to %d s\n", why, dp->startup_s);
-            int64_t deadline = xtc_clock_mono() + (int64_t)dp->startup_s * NS_PER_S;
-            e = reconnect(dp, nd, deadline, why, sizeof(why));
+            /* A first attempt that took the whole window (a hung peer) is
+             * not retried. */
+            int64_t left = deadline - xtc_clock_mono();
+            if (left > 0) {
+                fprintf(stderr, "[dist] %s; retrying for up to %lld s\n", why,
+                        (long long)((left + NS_PER_S - 1) / NS_PER_S));
+                e = reconnect(dp, nd, deadline, why, sizeof(why));
+            }
+            final = e == TN_ERR_DIMENSION_MISMATCH || e == TN_ERR_INVALID_CONFIG;
+            if (e != TN_OK && !final) {
+                fprintf(stderr, "[dist] %s; gave up after %.1f s\n", why,
+                        (double)(xtc_clock_mono() - t0) / 1e9);
+                return e;
+            }
         }
         if (e != TN_OK) {
             fprintf(stderr, "[dist] %s\n", why);
