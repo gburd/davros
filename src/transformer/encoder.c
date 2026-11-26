@@ -44,12 +44,20 @@ static float enc_gelu(float v) {
  * in f, then n into the exponent bits). Within 2 ulp of expf and inline,
  * so a loop over it vectorizes: libm's expf per score was a large part of
  * the attention time at 7000 tokens. Values below -87 give exp(-87).
+ * The clamp compares the float's bits as an unsigned integer: a negative
+ * float's bits grow with |x| and a positive one's lie below -87's, so it
+ * equals x < -87 ? -87 : x for every float but a NaN with the sign bit set
+ * (which becomes -87). gcc 13 keeps the float compare as a branch (it
+ * could trap), and the branch stops the loops over it vectorizing.
  * n is x log2(e) rounded by truncating y - 0.5 (y <= 0): gcc does not
  * vectorize floorf without -ffast-math, and over every float in [-87, 0]
  * the two roundings give a different result for 10 of 1.1e9 inputs, with
  * the same 8.3e-8 worst relative error. */
 static inline float enc_exp_neg(float x) {
-    x = x < -87.0f ? -87.0f : x;
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    u = u > 0xC2AE0000u ? 0xC2AE0000u : u;   /* -87.0f */
+    memcpy(&x, &u, sizeof(x));
     const int32_t ni = (int32_t)(x * 1.44269504088896341f - 0.5f);
     const float n = (float)ni;
     const float f = x - n * 0.693359375f + n * 2.12194440e-4f;
