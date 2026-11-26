@@ -245,8 +245,8 @@ static TernaryError send_forward(DistPlan *dp, RemoteNode *node, float *x, int p
 /* Reconnects to `node` with backoff (100 ms doubling to 1 s) until it
  * answers the handshake or deadline_ns passes. A peer that is not a davros
  * worker, or serves another model or range, is final; one that is busy is
- * retried (it may not have
- * seen the old connection close yet). Returns TN_OK or the last error. */
+ * retried (it may not have seen the old connection close yet). Returns
+ * TN_OK or the last error. */
 static TernaryError reconnect(DistPlan *dp, RemoteNode *node, int64_t deadline_ns,
                               char *why, size_t why_n) {
     /* A 1 s cap reaches a worker within a second of its slot freeing. */
