@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-26 — --fit-measure, MoE sources in --fit, per-expert imatrix, --fit-calib (wip/w5-fit, ROADMAP 5.12, 5.17)
+
+- What: `quant/fit_measure.c` (`--fit-measure`): LookAtMyQuant's per-tensor KL protocol on the
+  CPU, a layer-major reference pass storing each layer's input rows, reruns from the tensor's
+  layer through `transformer_forward_layers` (new: a layer range on absolute layer indices),
+  the tensor swapped into the loaded weights and run by its own kernel; records in
+  LookAtMyQuant's shape next to the source, `.partial` after every tensor (resumable); `--fit`
+  uses it (cache key covers it). MoE in `--fit`: `FitItem.also` folds ffn_up_exps into
+  ffn_gate_exps (one type), the proxy samples every expert with its own imatrix weights and
+  weighs it by routed rows, shared-expert floor Q6_K. `--imatrix-collect` measures each routed
+  expert (moe_experts.c calls `tn_imatrix_hook` per use) and shared experts. The fused expert
+  executor takes Q5_K/Q3_K/Q2_K and F32/F16/BF16 experts. `--fit-calib` passes a TrhSource to
+  `fit_write` (block LDLQ). `--fit-sens` reads davros's own files. FIT_QUANT_VERSION 7.
+- Why: brief w5-fit (5.17 own measurement; MoE sources; LDLQ for trellis).
+- Verified: docs/reports/fit-moe-measure-2026-11-26.md (rho 0.909 against LookAtMyQuant; KL
+  below the proxy at 3 budgets on SmolLM2-360M; MoE results); e2e_fit 25/25, e2e_quantize 22/22
+  with a MoE source; test_fit_measure, test_fit, test_moe_experts; t4 matrix.
 ### 2026-11-25 — --placement auto: a stable rule, a cached decision, memory per mode (wip/w5-place, ROADMAP 3.18)
 
 - What: `placement_pick_stable`: 3 probe rounds, up to 7 while a deciding gain is within 2 median

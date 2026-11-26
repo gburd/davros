@@ -227,4 +227,5 @@ so in its log; the file's content is part of the cache key, so a new
 measurement makes a new plan. A file can also be given to `--fit-sens`.
 
 Measured quality against llama.cpp's stock mixes at the same file size:
-`docs/reports/fit-2026-11-23.md`.
+`docs/reports/fit-2026-11-23.md`; `--fit-measure`, MoE sources and `--fit-calib`:
+`docs/reports/fit-moe-measure-2026-11-26.md`.
