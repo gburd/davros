@@ -99,6 +99,13 @@ SmolLM2-135M Q8_0, 400-word prompts (408 tokens), 64 tokens out, 3 rounds:
 |---|---|---|---|---|---|---|
 | CPU | 19.2 (18.8, 19.2, 19.4) | 22.8 (22.6, 22.9, 22.8) | 2 067 ms | 3 548 ms | 20.0 ms | 116-124 ms |
 | NPU | 49.1 (46.7, 47.3, 53.2) | 77.7 (74.8, 70.8, 87.5) | 94 ms | 143 ms | 17.1-20.1 ms | 43-54 ms |
+| CPU, rerun with no compile running | 20.0 (20.1, 19.7, 20.3) | 24.1 (23.8, 24.4, 24.0) | 1 902 ms | 3 057 ms | | 115-122 ms |
+| NPU, rerun with no compile running | 45.6 (44.5, 45.4, 46.9) | 72.1 (71.7, 70.6, 74.1) | 93 ms | 157 ms | | 51-54 ms |
+
+The rerun (the review's, the same arguments, graphs from the cache) is the steadier pair: 2.3x
+at one request and 3.0x at four. The first pair ran beside a 1.7B Q4_0 compile; its NPU rounds
+spread more (70.8-87.5 tok/s at four requests), and the 7% gap between the two NPU rows is not
+explained by one rerun.
 
 SmolLM2-1.7B Q8_0, 200-word prompts (208 tokens), 32 tokens out, 2 rounds (3 do not fit the 20
 minute measurement window at this model's CPU prompt speed):
