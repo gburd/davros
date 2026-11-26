@@ -6,15 +6,24 @@
 
 ### 2026-11-25 — --placement auto: a stable rule, a cached decision, memory per mode (wip/w5-place, ROADMAP 3.18)
 
-- What: `placement_pick_stable` (several probe rounds; a challenger wins on the median of its
-  per-round gains above margin + half their range; the simplest choice is one device);
-  `engine/placement_cache` (decision per model content id, CPU, device and driver line, threads,
-  `--parallel`, rows, `--gpu-layers`; `--placement-reprobe`); `/v1/config`
-  `features.placement.auto`; `DvBackendOps.device_driver` and `device_host_memory` (ABI + 1),
-  older-ABI modules load (`DV_BACKEND_ABI_MIN`, `dv_op_has`); memory: `device_room`,
-  `tn_cgroup_mem_room`, `data_room`.
+- What: `placement_pick_stable`: 3 probe rounds, up to 7 while a deciding gain is within 2 median
+  absolute deviations + 1% of its bar (`placement_more_rounds`); each mode rated on the best round
+  (every step time and drag at its least over the rounds); a challenger wins above a fixed bar,
+  margin + `PLACEMENT_NOISE_FLOOR` (13%); the simplest choice is one device.
+  `engine/placement_cache` (decision per model content id, CPU model, SIMD backend and classifier,
+  device name, backend and driver line, threads, `--parallel`, rows, `--gpu-layers` and the
+  rule's constants; `--placement-reprobe`); `/v1/config` `features.placement.auto`.
+  `DvBackendOps.device_driver`, `device_host_memory`, `device_free` (ABI + 1); modules of
+  `DV_BACKEND_ABI_MIN` .. the current ABI load (`dv_op_has`). Memory: `device_room` (the
+  device's free bytes; free RAM for a host-memory device), `placement_heap_room`,
+  `placement_fit_positions` (a mode whose weights and 256 positions a request do not fit is
+  refused), `tn_cgroup_mem_room`, `data_room`; FreeBSD free RAM from vm.stats (own commit).
 - Why: two starts of one server could pick data or one device from one noisy probe and serve
-  different text; auto could choose parts the host's RAM (or a cgroup limit) could not hold.
+  different text; auto could choose parts the host's RAM, a cgroup limit or the GPU's heap could
+  not hold (arnold's UHD 630 OOM-killed; nuc's Vega M went down twice).
+- Tried and replaced: a bar of margin + half the rounds' range (flipped 8/2 on a quiet T4, where
+  the range moved more than the gain, and on arnold where one burst-hit round raised the bar to
+  240%); the median gain (a burst in two of three rounds moves it).
 - Not cached: the layer split and its pipeline probe (plan_split, plan_pipeline).
 
 ### 2026-11-25 — nouveau runtime-PM warning; the NVK "trellis trap" explained (wip/w5-misc, ROADMAP 5.12)
