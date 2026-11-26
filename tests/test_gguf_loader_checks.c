@@ -2100,27 +2100,30 @@ static void test_modern_bert_matches_reference(void) {
         TEST_ASSERT(encoder_rank(L.w.enc, &one, 1, &rs, NULL) == TN_OK, "rank runs");
         snprintf(msg, sizeof(msg), "rank score matches (%.6g vs %.6g)", (double)rs, (double)score);
         TEST_ASSERT(fabsf(rs - score) < 1e-5f, msg);
-        /* Three sequences in one batch, the middle one the fixture's: each
-         * attends only to itself, so its score is the same. */
+        /* Four sequences in one batch, one the fixture's: each attends
+         * only to itself and gets the same bits as alone. The 70-token one
+         * starts at row 3 and crosses a 64-key tile of the batch, so a key
+         * tile grid laid from the batch's row 0 would group its keys
+         * otherwise than alone. */
         const int ids2[3] = { 5, 4, 3 };
-        const EncSeq three[3] = { { ids2, 3 }, { ids, MB_N }, { ids2, 2 } };
-        float r3[3], r1[3];
-        int same = encoder_rank(L.w.enc, three, 3, r3, NULL) == TN_OK;
-        for (int q = 0; same && q < 3; q++)
-            same = encoder_rank(L.w.enc, &three[q], 1, &r1[q], NULL) == TN_OK && fabsf(r1[q] - r3[q]) < 1e-5f;
-        TEST_ASSERT(same, "batched rank scores equal one sequence at a time");
-        /* /v1/embeddings runs its inputs the same way. Key tiles start at
-         * the batch's row 0, so a sequence's online softmax may group its
-         * keys differently: a tolerance, not bits. */
-        const int *in3[3] = { ids2, ids, ids2 };
-        const int len3[3] = { 3, MB_N, 2 };
-        float e3[3][D], e1[D];
-        same = embed_ids_batch(&L.cfg, &L.w, &L.mc, NULL, in3, len3, 3, &e3[0][0], NULL, NULL, NULL) == TN_OK;
-        for (int q = 0; same && q < 3; q++) {
-            same = embed_ids(&L.cfg, &L.w, &L.mc, NULL, in3[q], len3[q], e1, NULL, NULL, NULL) == TN_OK;
-            for (int i = 0; same && i < D; i++) same = fabsf(e1[i] - e3[q][i]) < 1e-5f;
-        }
-        TEST_ASSERT(same, "batched embeddings equal one input at a time");
+        int ids70[70];
+        for (int k = 0; k < 70; k++) ids70[k] = (k * 5 + 1) % V;
+        const EncSeq four[4] = { { ids2, 3 }, { ids70, 70 }, { ids, MB_N }, { ids2, 2 } };
+        float r4[4], r1[4];
+        int same = encoder_rank(L.w.enc, four, 4, r4, NULL) == TN_OK;
+        for (int q = 0; same && q < 4; q++)
+            same = encoder_rank(L.w.enc, &four[q], 1, &r1[q], NULL) == TN_OK &&
+                   memcmp(&r1[q], &r4[q], sizeof(float)) == 0;
+        TEST_ASSERT(same, "batched rank scores equal one sequence at a time, bit for bit");
+        /* /v1/embeddings runs its inputs the same way. */
+        const int *in4[4] = { ids2, ids70, ids, ids2 };
+        const int len4[4] = { 3, 70, MB_N, 2 };
+        float e4[4][D], e1[D];
+        same = embed_ids_batch(&L.cfg, &L.w, &L.mc, NULL, in4, len4, 4, &e4[0][0], NULL, NULL, NULL) == TN_OK;
+        for (int q = 0; same && q < 4; q++)
+            same = embed_ids(&L.cfg, &L.w, &L.mc, NULL, in4[q], len4[q], e1, NULL, NULL, NULL) == TN_OK &&
+                   memcmp(e1, e4[q], sizeof(e1)) == 0;
+        TEST_ASSERT(same, "batched embeddings equal one input at a time, bit for bit");
     }
     unload(&L, h);
 

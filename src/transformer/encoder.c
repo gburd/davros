@@ -15,6 +15,7 @@
 #include "math/rope.h"
 #include "math/simd_dispatch.h"
 #include "memory/thread_buf.h"
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -129,10 +130,13 @@ static void enc_add_rows(float *x, const float *y, int n, int dim) {
 
 typedef struct {
     const float *q, *k, *v;
-    float *kt;           /* K by head and key tile: [n_heads][tiles][hd][ENC_ATT_KB], zero past n */
+    float *kt;           /* K by head and key tile: [n_heads][n_tiles][hd][ENC_ATT_KB] */
     float *out, *att;
     const int *lo, *hi;  /* row i attends to rows [lo[i], hi[i]): its own sequence */
-    int n, dim, hd, n_heads;
+    const int *tile_r0, *tile_nk;          /* key tile t: rows [tile_r0, + tile_nk) */
+    const int *blk_i0, *blk_nq, *blk_t0;   /* query block b: rows [blk_i0, + blk_nq) of one
+                                              sequence, whose first key tile is blk_t0 */
+    int n_tiles, n_blocks, dim, hd, n_heads;
     int half_window;     /* > 0: key j is seen from query i only when |i - j| <= half_window */
     const EncRun *run;   /* polled per block: a stopped pass leaves the rest undone */
 } EncAttnArgs;
@@ -170,7 +174,10 @@ static void enc_linear(float *out, const float *x, const EncLinear *L, int cols,
  * and V tile is read once from memory for the whole block and stays in L1
  * while it is used. K is transposed once per layer into tiles (EncAttnArgs.kt)
  * so the scores of a query are plain loops over contiguous keys the
- * compiler vectorizes; tiles start at multiples of ENC_ATT_KB. One (head,
+ * compiler vectorizes. Each sequence's key tiles and query blocks start at
+ * its own first row, so a sequence of a batch runs exactly the tiles it
+ * runs alone and gets the same bits (the rest of a pass is per row or per
+ * sequence too). One (head,
  * query row) at a time with a dot product per key instead streams the
  * whole K and V per row: a 7000-token rerank took 159 s on arnold that
  * way, against 38 s for llama.cpp. */
@@ -183,18 +190,17 @@ static size_t enc_att_floats(int hd) {
     return (size_t)ENC_ATT_QB * ENC_ATT_KB + (size_t)(ENC_ATT_QB + 1) * hd + 2 * ENC_ATT_QB;
 }
 
-/* Key tiles of n rows. */
+/* Key tiles of a sequence of n rows. */
 static int enc_att_tiles(int n) { return (n + ENC_ATT_KB - 1) / ENC_ATT_KB; }
 
 /* Items are (head, key tile): K's rows of that tile, transposed into
- * a->kt, zero past the last row. */
+ * a->kt, zero past the tile's rows (its sequence's end). */
 static void enc_kt_task(void *arg, int thread_id, int start, int end) {
     const EncAttnArgs *a = (const EncAttnArgs *)arg;
-    const int hd = a->hd, tiles = enc_att_tiles(a->n);
+    const int hd = a->hd, tiles = a->n_tiles;
     (void)thread_id;
     for (int it = start; it < end; it++) {
-        const int h = it / tiles, t = it % tiles, t0 = t * ENC_ATT_KB;
-        const int nk = a->n - t0 < ENC_ATT_KB ? a->n - t0 : ENC_ATT_KB;
+        const int h = it / tiles, t = it % tiles, t0 = a->tile_r0[t], nk = a->tile_nk[t];
         float *kt = a->kt + ((size_t)h * tiles + t) * (size_t)hd * ENC_ATT_KB;
         for (int j = 0; j < nk; j++) {
             const float *kj = a->k + (size_t)(t0 + j) * a->dim + (size_t)h * hd;
@@ -259,17 +265,16 @@ static void enc_att_pv2(float *o0, float *o1, const float *p0, const float *p1, 
     for (int d = 0; d < ENC_ATT_NR; d++) { o0[d] = c0[d]; o1[d] = c1[d]; }
 }
 
-/* One key tile [t0, t0 + nk) (t0 a multiple of ENC_ATT_KB) for the rows of
- * block b, as two small matrix products in register tiles: S = Q K^T over
- * the whole tile (from a->kt), the online softmax update of each row, then
- * O += P V. Keys outside a row's own range get probability 0.
+/* Key tile `tile`, rows [t0, t0 + nk), for the rows of block b, as two
+ * small matrix products in register tiles: S = Q K^T over the whole tile
+ * (from a->kt), the online softmax update of each row, then O += P V.
+ * Keys outside a row's own range get probability 0.
  * Head widths that are not a multiple of ENC_ATT_NR finish P V in a plain
  * loop. */
-static void enc_att_tile(const EncAttnArgs *a, EncAttBlock *b, int t0, int nk) {
+static void enc_att_tile(const EncAttnArgs *a, EncAttBlock *b, int tile, int t0, int nk) {
     const int hd = a->hd, nq = b->nq;
     const size_t col = (size_t)b->h * hd;
-    const float *kt = a->kt + ((size_t)b->h * enc_att_tiles(a->n) + (size_t)(t0 / ENC_ATT_KB)) *
-                                  (size_t)hd * ENC_ATT_KB;
+    const float *kt = a->kt + ((size_t)b->h * a->n_tiles + (size_t)tile) * (size_t)hd * ENC_ATT_KB;
     /* Step 1: S = Q K^T * scale. */
     const float scale = 1.0f / sqrtf((float)hd);
     for (int r = 0; r < nq; r++)
@@ -323,9 +328,10 @@ static void enc_att_tile(const EncAttnArgs *a, EncAttBlock *b, int t0, int nk) {
         }
 }
 
-/* Items are (head, block of ENC_ATT_QB query rows). Rows of a block may
- * see different key ranges (windows, sequence starts): the block walks
- * their union and each row skips the keys outside its own range. */
+/* Items are (head, block of up to ENC_ATT_QB query rows of one sequence).
+ * Rows of a block may see different key ranges (windows): the block walks
+ * the tiles of their union, from its sequence's first row, and each row
+ * skips the keys outside its own range. */
 static void enc_attn_task(void *arg, int thread_id, int start, int end) {
     const EncAttnArgs *a = (const EncAttnArgs *)arg;
     const int hd = a->hd;
@@ -337,10 +343,12 @@ static void enc_attn_task(void *arg, int thread_id, int start, int end) {
     b.spare = b.sum + ENC_ATT_QB;
     for (int it = start; it < end; it++) {
         if (enc_aborted(a->run)) return;
+        const int blk = it / a->n_heads;
         b.h = it % a->n_heads;
-        b.i0 = (it / a->n_heads) * ENC_ATT_QB;
-        b.nq = a->n - b.i0 < ENC_ATT_QB ? a->n - b.i0 : ENC_ATT_QB;
-        int u0 = a->n, u1 = 0;
+        b.i0 = a->blk_i0[blk];
+        b.nq = a->blk_nq[blk];
+        const int s0 = a->lo[b.i0];   /* the sequence's first row: its tile 0 */
+        int u0 = INT_MAX, u1 = 0;
         for (int r = 0; r < b.nq; r++) {
             enc_att_range(a, b.i0 + r, &b.r0[r], &b.r1[r]);
             if (b.r0[r] < u0) u0 = b.r0[r];
@@ -349,8 +357,9 @@ static void enc_attn_task(void *arg, int thread_id, int start, int end) {
             b.sum[r] = 0.0f;
         }
         memset(b.acc, 0, (size_t)b.nq * hd * sizeof(float));
-        for (int t0 = u0 - u0 % ENC_ATT_KB; t0 < u1; t0 += ENC_ATT_KB)
-            enc_att_tile(a, &b, t0, u1 - t0 < ENC_ATT_KB ? u1 - t0 : ENC_ATT_KB);
+        for (int t0 = s0 + (u0 - s0) / ENC_ATT_KB * ENC_ATT_KB; t0 < u1; t0 += ENC_ATT_KB)
+            enc_att_tile(a, &b, a->blk_t0[blk] + (t0 - s0) / ENC_ATT_KB, t0,
+                         u1 - t0 < ENC_ATT_KB ? u1 - t0 : ENC_ATT_KB);
         for (int r = 0; r < b.nq; r++) {
             float *o = a->out + (size_t)(b.i0 + r) * a->dim + (size_t)b.h * hd;
             const float inv = b.sum[r] > 0.0f ? 1.0f / b.sum[r] : 0.0f;
@@ -360,39 +369,58 @@ static void enc_attn_task(void *arg, int thread_id, int start, int end) {
 }
 
 /* Scratch of one forward pass over n rows (several sequences one after
- * the other): x (the hidden rows), the buffers every layer reuses, and
- * each row's sequence bounds and position. ff is the widest FFN half of
- * any layer. */
+ * the other): x (the hidden rows), the buffers every layer reuses, each
+ * row's sequence bounds and position, and the attention's key tiles and
+ * query blocks (EncAttnArgs). ff is the widest FFN half of any layer. */
 typedef struct {
     float *x, *t, *q, *k, *v, *ao, *hu, *hg, *att;
     float *kt;                   /* K in key tiles (EncAttnArgs.kt) */
     float *freq, *freq_swa;      /* RoPE frequencies, NULL when unused */
     int   *lo, *hi, *pos;        /* [n] */
-    int    n;
+    int   *tile_r0, *tile_nk;    /* [n_tiles] */
+    int   *blk_i0, *blk_nq, *blk_t0;   /* [n_blocks] */
+    int    n, n_tiles, n_blocks;
 } EncScratch;
 
 static TN_THREAD_LOCAL TnThreadBuf s_enc_rows;
 
 static TernaryError enc_scratch(EncScratch *s, const EncoderWeights *ew, const EncSeq *seqs, int n_seq,
                                 int ff, ThreadPool *tp) {
-    /* Step 1: the rows of every sequence. */
-    int n = 0;
+    /* Step 1: the rows of every sequence, its key tiles and query blocks
+     * (each at most one per row). */
+    int n = 0, tiles = 0, blocks = 0;
     for (int q = 0; q < n_seq; q++) {
         if (seqs[q].n <= 0 || seqs[q].n > INT32_MAX / 4 - n) return TN_ERR_INVALID_ARGS;
         n += seqs[q].n;
+        tiles += enc_att_tiles(seqs[q].n);
+        blocks += (seqs[q].n + ENC_ATT_QB - 1) / ENC_ATT_QB;
     }
-    int *ri = (int *)tn_thread_buf(&s_enc_rows, (size_t)n * 3 * sizeof(int));
+    int *ri = (int *)tn_thread_buf(&s_enc_rows, ((size_t)n * 3 + (size_t)tiles * 2 + (size_t)blocks * 3) *
+                                                    sizeof(int));
     if (!ri) return TN_ERR_OOM;
     s->lo = ri; s->hi = ri + n; s->pos = ri + 2 * (size_t)n;
-    s->n = n;
-    for (int q = 0, r = 0; q < n_seq; q++)
-        for (int k = 0; k < seqs[q].n; k++, r++) { s->lo[r] = r - k; s->hi[r] = r - k + seqs[q].n; s->pos[r] = k; }
+    s->tile_r0 = ri + 3 * (size_t)n; s->tile_nk = s->tile_r0 + tiles;
+    s->blk_i0 = s->tile_nk + tiles; s->blk_nq = s->blk_i0 + blocks; s->blk_t0 = s->blk_nq + blocks;
+    s->n = n; s->n_tiles = tiles; s->n_blocks = blocks;
+    for (int q = 0, r = 0, t = 0, b = 0; q < n_seq; r += seqs[q].n, q++) {
+        const int m = seqs[q].n, t_first = t;
+        for (int k = 0; k < m; k++) { s->lo[r + k] = r; s->hi[r + k] = r + m; s->pos[r + k] = k; }
+        for (int k = 0; k < m; k += ENC_ATT_KB, t++) {
+            s->tile_r0[t] = r + k;
+            s->tile_nk[t] = m - k < ENC_ATT_KB ? m - k : ENC_ATT_KB;
+        }
+        for (int k = 0; k < m; k += ENC_ATT_QB, b++) {
+            s->blk_i0[b] = r + k;
+            s->blk_nq[b] = m - k < ENC_ATT_QB ? m - k : ENC_ATT_QB;
+            s->blk_t0[b] = t_first;
+        }
+    }
 
     /* Step 2: the float buffers. */
     const int threads = tp ? tp->num_threads : 1;
     const size_t nd = (size_t)n * ew->dim;
     const size_t natt = (size_t)threads * enc_att_floats(ew->dim / ew->n_heads);
-    const size_t nkt = (size_t)enc_att_tiles(n) * ENC_ATT_KB * ew->dim;
+    const size_t nkt = (size_t)tiles * ENC_ATT_KB * ew->dim;
     /* The GLU's fused up projection writes 2 * ff per row into hu. */
     const size_t nf = (size_t)n * ff * 2;
     const size_t hd2 = (size_t)(ew->dim / ew->n_heads / 2);
@@ -426,11 +454,11 @@ static void enc_attention(const EncoderWeights *ew, const EncLayer *L, const flo
     for (int k = 0; freq && k < n; k++)
         apply_rope_ex(s->q + (size_t)k * dim, s->k + (size_t)k * dim, freq, hd, s->pos[k], ew->n_heads,
                       ew->n_heads, 1.0f, 0.0f, 1.0f, corr, ROPE_LAYOUT_NEOX);
-    EncAttnArgs aa = { s->q, s->k, s->v, s->kt, s->ao, s->att, s->lo, s->hi, n, dim, hd, ew->n_heads,
+    EncAttnArgs aa = { s->q, s->k, s->v, s->kt, s->ao, s->att, s->lo, s->hi, s->tile_r0, s->tile_nk,
+                       s->blk_i0, s->blk_nq, s->blk_t0, s->n_tiles, s->n_blocks, dim, hd, ew->n_heads,
                        half_window, run };
-    threadpool_dispatch_chunked(tp, enc_kt_task, &aa, ew->n_heads * enc_att_tiles(n), 1);
-    const int blocks = (n + ENC_ATT_QB - 1) / ENC_ATT_QB;
-    threadpool_dispatch_chunked(tp, enc_attn_task, &aa, blocks * ew->n_heads, 1);
+    threadpool_dispatch_chunked(tp, enc_kt_task, &aa, ew->n_heads * s->n_tiles, 1);
+    threadpool_dispatch_chunked(tp, enc_attn_task, &aa, s->n_blocks * ew->n_heads, 1);
 }
 
 /* The FFN activation of one layer, rows [start, end): the GLU form writes
