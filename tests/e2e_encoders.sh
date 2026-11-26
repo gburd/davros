@@ -86,8 +86,10 @@ have() { [ -n "${1:-}" ] && [ -f "$1" ]; }
 # flags: /v1/embeddings over --encoder-max-tokens answers 400 naming it;
 # with no budget, a request past half of --step-timeout stops with 503 and
 # the server stays up (it exited 70 at the watchdog before, 2026-11-26).
+# 16 inputs (64032 tokens, under the 65536 cap): enough work to pass the
+# 3 s deadline on a GPU too (E2E_DEVICE), which polls it between pieces.
 emb_limit() {
-    "$PY" -c 'import json; print(json.dumps({"input": ["word " * 4000] * 8}))' > "$TMP/emb-big.json"
+    "$PY" -c 'import json; print(json.dumps({"input": ["word " * 4000] * 16}))' > "$TMP/emb-big.json"
     code=$(curl -s -o "$TMP/bad.out" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/embeddings" \
            -H "Content-Type: application/json" --data-binary @"$TMP/emb-big.json")
     [ "$code" = 400 ] && grep -qE -- 'the inputs hold [0-9]{5} tokens, more than one request may run \(--encoder-max-tokens 8192\); send fewer inputs per request or raise --encoder-max-tokens' \
