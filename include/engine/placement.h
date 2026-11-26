@@ -146,7 +146,15 @@ typedef struct {
  * bar by less than its tie band (placement_tie_band) is a tie and is not
  * taken (placement_tie): on the T4, SmolLM2-135M Q8_0 at --parallel 16 read
  * data 12.2-13.8% over the GPU against the 13% bar over ten starts, so a
- * fresh probe landed on either side. Fills *out; returns out->pick. */
+ * fresh probe landed on either side. Fills *out; returns out->pick.
+ * NB: the least step assumes noise only slows a step. A device that runs
+ * faster in one round than it can hold (a GPU at a boost clock) is rated
+ * at that round's speed: a GPU 15% fast in one of three rounds turns a
+ * data gain of 16% into 12%, and data loses a clear win. The median step
+ * would not, but it loses the case of another process on the GPU in most
+ * rounds. And since the least step is the device's speed on a quiet host,
+ * the rule chooses for the unloaded host: on a shared one the CPU serves
+ * slower than it was rated. */
 int placement_pick_stable(const PlacementFit *rounds, int n, double margin, PlacementChoice *out);
 
 /* The noise the stable rule's bar allows for above margin (2026-11-25): on
