@@ -130,12 +130,13 @@ EmbedJob *api_embeddings_parse(const ApiContext *ctx, const char *body, size_t l
     json_value_free(root);
     /* An encoder's inputs, all together, against --encoder-max-tokens (as
      * /v1/rerank's pairs): its attention grows with the square of a length. */
-    static TN_THREAD_LOCAL char msg[192];
+    static TN_THREAD_LOCAL char msg[256];
     const int cap = ctx->server_config.encoder_max_tokens;
     if (!bad && ctx->cfg->is_encoder && cap > 0 && ej->total_tokens > cap) {
         snprintf(msg, sizeof(msg),
                  "the inputs hold %d tokens, more than one request may run "
-                 "(--encoder-max-tokens %d); send fewer or shorter inputs",
+                 "(--encoder-max-tokens %d); send fewer inputs per request or raise "
+                 "--encoder-max-tokens",
                  ej->total_tokens, cap);
         bad = msg;
     }

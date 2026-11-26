@@ -65,7 +65,8 @@ emb_limit() {
     "$PY" -c 'import json; print(json.dumps({"input": ["word " * 4000] * 8}))' > "$TMP/emb-big.json"
     code=$(curl -s -o "$TMP/bad.out" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/embeddings" \
            -H "Content-Type: application/json" --data-binary @"$TMP/emb-big.json")
-    [ "$code" = 400 ] && grep -q -- '--encoder-max-tokens' "$TMP/bad.out" && pass "$2: embeddings over the token budget 400" \
+    [ "$code" = 400 ] && grep -qE -- 'the inputs hold [0-9]{5} tokens, more than one request may run \(--encoder-max-tokens 8192\); send fewer inputs per request or raise --encoder-max-tokens' \
+        "$TMP/bad.out" && pass "$2: embeddings over the token budget 400 naming the total, the cap and the remedies" \
         || fail "$2: embeddings budget ($code $(head -c 200 "$TMP/bad.out"))"
     stop
     start "$1" --encoder-max-tokens 0 --step-timeout 6 || fail "$2: embedding server starts"

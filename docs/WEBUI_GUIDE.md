@@ -177,7 +177,8 @@ or more of these, depending on what the file holds:
   as Qwen3-Embedding): `{"input": "text" | ["text", ...] | [ids] | [[ids], ...],
   "encoding_format": "float" | "base64", "dimensions": N}` returns L2-normalized vectors in
   OpenAI's shape. One request takes at most 2048 inputs and 65536 tokens in all (or the context,
-  if longer); on an encoder, `--encoder-max-tokens` (below) also bounds it.
+  if longer); on an encoder, `--encoder-max-tokens` (below) also bounds it, all inputs
+  together, so a large batch of short inputs may need it raised.
 - `POST /v1/systemone` on a laya decision model (convaiinnovations/laya, or a fine-tune
   converted with llama.cpp's `convert_hf_to_gguf.py`; `/v1/models` lists
   `architecture.output_modalities` `["decisions"]`). It answers TypeSafe's System One request
