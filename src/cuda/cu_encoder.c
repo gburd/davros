@@ -336,6 +336,9 @@ CuEnc *cu_enc_create(CuDev *d, const EncoderWeights *ew, char *err, size_t err_c
         cu_host()->rope_freqs(e->freq_swa, e->hd, ew->rope_theta_swa > 0.0f ? ew->rope_theta_swa : ew->rope_theta,
                               NULL, 0);
     }
+    /* The F32 uploads are pageable copies on the legacy stream, which the
+     * runs' non-blocking stream does not wait for. */
+    if (cudaDeviceSynchronize() != cudaSuccess) FAIL("a " CU_API " error while uploading the encoder");
     printf("[GPU] %s: encoder weights %.2f GB (F16 copies of the quantized ones for cuBLAS)\n", cu_dev_name(d),
            (double)e->weight_bytes / 1e9);
     return e;
@@ -398,7 +401,10 @@ static int ensure_rope(CuEnc *e, int n_pos) {
                 t[((size_t)p * h + i) * 2] = cosf(th);
                 t[((size_t)p * h + i) * 2 + 1] = sinf(th);
             }
-        if (dmalloc(dst[k], bytes) != 0 || cudaMemcpy(*dst[k], t, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        /* On the run's stream, which does not wait for the legacy one; a
+         * pageable source is staged before the call returns, so t can go. */
+        if (dmalloc(dst[k], bytes) != 0 ||
+            cudaMemcpyAsync(*dst[k], t, bytes, cudaMemcpyHostToDevice, (cudaStream_t)stream(e)) != cudaSuccess) {
             free(t);
             return -1;
         }
@@ -443,16 +449,19 @@ int cu_enc_run(CuEnc *e, const DvEncStep *s) {
     for (int i = 0; i < n; i++) if (s->pos[i] + 1 > max_pos) max_pos = s->pos[i] + 1;
     if (ensure_scratch(e, n) != 0 || (e->ew->rope && !head && ensure_rope(e, max_pos) != 0))
         return run_failed(e, n, "the scratch (out of device memory)");
+    /* The copies go on the stream the layers run on, so the kernels see
+     * them: a non-blocking stream does not wait for the legacy stream's
+     * copies. */
+    cudaStream_t st = (cudaStream_t)stream(e);
     const size_t nd = (size_t)n * e->dim * 4;
-    if (cudaMemcpy(e->x, s->x, nd, cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(e->meta, s->lo, (size_t)n * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(e->meta + e->cap, s->hi, (size_t)n * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(e->meta + 2 * e->cap, s->pos, (size_t)n * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+    if (cudaMemcpyAsync(e->x, s->x, nd, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+        cudaMemcpyAsync(e->meta, s->lo, (size_t)n * 4, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+        cudaMemcpyAsync(e->meta + e->cap, s->hi, (size_t)n * 4, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+        cudaMemcpyAsync(e->meta + 2 * e->cap, s->pos, (size_t)n * 4, cudaMemcpyHostToDevice, st) != cudaSuccess)
         return run_failed(e, n, "the rows' upload");
     double keys, keys_swa;
     count_keys(e, s, &keys, &keys_swa);
     /* Step 2: the layers, waited for in pieces. */
-    cudaStream_t st = (cudaStream_t)stream(e);
     cudaEventRecord(e->ev0, st);
     Rec r = { e, s, 0.0, 0 };
     for (int l = s->l0; l < s->l1 && r.rc == 0; l++) {
@@ -468,6 +477,8 @@ int cu_enc_run(CuEnc *e, const DvEncStep *s) {
     if (cudaEventElapsedTime(&ms, e->ev0, e->ev1) == cudaSuccess && ms >= 0.0f)
         cu_dev_add_busy(e->dev, (unsigned long long)((double)ms * 1e6));
     /* Step 3: the rows back. */
-    if (cudaMemcpy(s->x, e->x, nd, cudaMemcpyDeviceToHost) != cudaSuccess) return run_failed(e, n, "the rows' download");
+    if (cudaMemcpyAsync(s->x, e->x, nd, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess)
+        return run_failed(e, n, "the rows' download");
     return 0;
 }
