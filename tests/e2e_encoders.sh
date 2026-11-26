@@ -365,7 +365,7 @@ PY
 )
     case "$r" in ok*) pass "xlm-r: Unigram ids equal llama.cpp's on 97 texts, bge-m3 embeddings (${r#ok })" ;;
                  *) fail "xlm-r embeddings ($r)" ;; esac
-    stop
+    emb_limit "$DAVROS_XLMR_EMBED" "xlm-r"
 fi
 if ! have "${DAVROS_XLMR_RERANK:-}"; then
     echo "  (DAVROS_XLMR_RERANK not set: XLM-R rerank checks skipped)"
