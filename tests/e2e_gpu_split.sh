@@ -35,6 +35,7 @@ MODEL="${1:?usage: e2e_gpu_split.sh <model.gguf> [gpu-layers]}"
 GL="${2:-12}"
 BIN="./davros"
 DEV="${E2E_DEVICE:-vulkan}"
+KIND=${DEV%%:*}   # vulkan, cuda or hip: what /v1/config names, without the index
 PORT=$((23000 + $$ % 10000))
 TMP=$(mktemp -d)
 n_pass=0; n_fail=0
@@ -49,7 +50,7 @@ trap 'stop_server; rm -rf "$TMP"' EXIT
 
 [ -x "$BIN" ] || { echo "FAIL: $BIN not found (run 'make release VULKAN=1' first)" >&2; exit 1; }
 "$BIN" --list-devices > "$TMP/devices.txt" 2>&1
-want=$(case $DEV in cuda) echo CUDA;; hip) echo HIP;; *) echo Vulkan;; esac)
+want=$(case $KIND in cuda) echo CUDA;; hip) echo HIP;; *) echo Vulkan;; esac)
 if ! grep -q "^[0-9]* $want device" "$TMP/devices.txt"; then
     echo "  (skipped: $(grep -m1 "^No $want" "$TMP/devices.txt" || echo "no $want device"))"
     exit 0
@@ -97,7 +98,7 @@ else
     echo "    cpu:   $ref"
     echo "    split: $got"
 fi
-if [ "$(device)" = "$DEV $GL" ]; then pass "/v1/config device: $DEV, gpu_layers $GL"
+if [ "$(device)" = "$KIND $GL" ]; then pass "/v1/config device: $KIND, gpu_layers $GL"
 else fail "/v1/config device: $(device)"; fi
 curl -s "http://127.0.0.1:$PORT/metrics" > "$TMP/metrics.txt"
 if grep -q '^davros_gpu_busy_seconds_total{' "$TMP/metrics.txt"; then
@@ -169,7 +170,7 @@ ROWS16="--max-batched-tokens 16"
 # for those weights, so CUDA steps hold at most 7 rows: the production
 # kernels, inside their invariant rows. The engine promises invariance
 # only for draft rows (ROADMAP 3.18), not across groupings.
-[ "$DEV" = cuda ] || [ "$DEV" = hip ] && ROWS16="--max-batched-tokens 7"
+[ "$KIND" = cuda ] || [ "$KIND" = hip ] && ROWS16="--max-batched-tokens 7"
 ask8() {   # -> 8 replies, one per line, in request order (sent at once)
     python3 - "$PORT" <<'PY'
 import json, sys, threading, urllib.request
@@ -245,7 +246,7 @@ fi
 # software device, is far slower than davros's CPU path on any host, so
 # auto serves on the CPU alone; with --gpu-layers all the model stays on
 # it (beside the CPU's own copy or alone). Skipped without llvmpipe.
-LVP=$([ "$DEV" = vulkan ] && sed -n 's/^\([0-9]*\): llvmpipe.*/\1/p' "$TMP/devices.txt" | head -1)
+LVP=$([ "$KIND" = vulkan ] && sed -n 's/^\([0-9]*\): llvmpipe.*/\1/p' "$TMP/devices.txt" | head -1)
 if [ -n "$LVP" ]; then
     start_server --device "vulkan:$LVP" --parallel 4 || exit 1
     mode=$(curl -s "http://127.0.0.1:$PORT/v1/config" |
