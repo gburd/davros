@@ -45,4 +45,17 @@ void davros_rt_thread_sigmask(sigset_t *set);
  * creates it plainly. Returns 0 or an errno value, as pthread_create. */
 int davros_rt_thread_create(pthread_t *th, void *(*fn)(void *), void *arg);
 
+/* Opts the whole process, every thread it starts included, out of Windows
+ * power throttling (EcoQoS).  Windows applies it to a process that is not in
+ * the foreground (a server started from a service, a script or ssh), and on
+ * a hybrid CPU such a process runs on the efficiency cores at a low clock:
+ * SmolLM2-1.7B Q8_0 decoded at 14-17 tok/s instead of 37-40 on a Core Ultra
+ * 7 258V (2026-11-27).  Call it first in main(), before any thread starts;
+ * davros and the tools that time the CPU (ov_probe, ov_prefill) do.
+ * Windows before 10 1709 has no such policy and fails the call, which
+ * changes nothing. */
+#if defined(_WIN32)
+void davros_rt_power_throttling_off(void);
+#endif
+
 #endif /* DAVROS_RUNTIME_XTC_RT_H */

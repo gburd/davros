@@ -24,6 +24,7 @@
 #include "core/gguf_reader.h"
 #include "math/q8_0_act.h"
 #include "math/simd_dispatch.h"
+#include "runtime/xtc_rt.h"
 #include "threading/thread_pool.h"
 
 #include "ov/ov_ir.h"
@@ -191,6 +192,9 @@ static uint8_t *random_q4_0(int K, int N, uint32_t seed) {
 }
 
 int main(int argc, char **argv) {
+#if defined(_WIN32)
+    davros_rt_power_throttling_off();   /* time the CPU at full clock, as davros runs */
+#endif
     int M = argc > 1 ? atoi(argv[1]) : 256;
     int K = argc > 2 ? atoi(argv[2]) : 2048;
     int N = argc > 3 ? atoi(argv[3]) : 8192;

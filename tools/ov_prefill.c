@@ -37,6 +37,7 @@
 #include "core/gguf_quant.h"
 #include "math/simd_dispatch.h"
 #include "ov/ov_graph.h"
+#include "runtime/xtc_rt.h"
 #include "speculative/spec_scratch.h"
 #include "threading/thread_pool.h"
 #include "tokenizer/tokenizer.h"
@@ -397,6 +398,9 @@ static double chunk_run(Graph *g, const LoadedModel *M, const int *tok, int C, i
 }
 
 int main(int argc, char **argv) {
+#if defined(_WIN32)
+    davros_rt_power_throttling_off();   /* time the CPU at full clock, as davros runs */
+#endif
     if (argc < 2) {
         fprintf(stderr, "usage: ov_prefill <model.gguf> [chunks 1|2] [chunk] [threads] [device] [prompt]\n");
         return 1;
