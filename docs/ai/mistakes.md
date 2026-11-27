@@ -382,16 +382,37 @@
   still failed the next one, 3 of 3 runs. A retry window equal to the other side's release
   timeout ties: give each attempt its own time, and make the default window outlast the release.
 
+### 2026-11-27 — every Windows x64 CPU number measured power throttling, not davros
+
+- Two waves measured davros's CPU path on wini (Core Ultra 7 258V) at half llama.cpp's
+  decode (14.3 vs 27.0 tok/s, SmolLM2-1.7B Q8_0), with 8 threads slower than 4. The first
+  explanation was the LP E-cores (the OpenVINO report), the second the MSVC build's missing
+  VNNI kernels. Both were wrong. Windows applies power throttling (EcoQoS) to a process
+  outside the foreground, which every server started over ssh or from a script is, and on
+  this CPU it runs on the efficiency cores at a low clock. llama.cpp's CPU backend opts each
+  of its threads out (it imports SetThreadInformation); davros did not. Prototyped VNNI
+  kernels changed nothing; an external launcher that opted the child out gave 37-40 tok/s.
+- Fix: main() calls SetProcessInformation(ProcessPowerThrottling, EXECUTION_SPEED controlled
+  and off) before any thread starts. Decode 34.3 against llama.cpp's 30.6 and 14.4 without
+  it; the OpenVINO report's NPU speed-ups (17-28x on a long prompt) were against the
+  throttled CPU and are 4-7x.
+- Prevention: before explaining a Windows CPU number by the code, compare it with a
+  reference engine at 4 and 8 threads in the same window; an engine that loses speed from 4
+  to 8 threads while the reference gains is throttled, not slow. Read the reference's
+  imports (dumpbin /imports) for scheduling and power calls the build lacks.
+
 ### 2026-11-27 — MSVC builds silently lost SIMD paths gated on GCC macros
 
 - On Windows ARM64 the whole build ran scalar kernels ("SIMD backend: Scalar", 10 tok/s on
   SmolLM2-135M): TN_HAS_NEON keyed only off __ARM_NEON, which MSVC does not define (it
   defines _M_ARM64). On x64, q8_0_act.c's VNNI kernels are compiled only under GCC/clang
   target attributes, so the MSVC build runs the AVX2 Q8_0 path on a VNNI CPU while the banner
-  says AVX-VNNI (not fixed). And /arch:AVX2 defines no __FMA__/__F16C__, so the start-up ISA
-  check did not know an MSVC build needs FMA (test_isa_check on wini).
-- Fix: TN_HAS_NEON also from _M_ARM64; tn_isa_needed counts FMA and F16C under MSVC
-  /arch:AVX2; the banner says NEON+dotprod only when the dotprod kernels are compiled in.
+  said AVX-VNNI. And /arch:AVX2 defines no __FMA__, __F16C__, __BMI__ or __BMI2__, so the
+  start-up ISA check did not know an MSVC build needs them (test_isa_check on wini; cl emits
+  andn, blsi, shlx and shrx from plain C).
+- Fix: TN_HAS_NEON also from _M_ARM64; tn_isa_needed counts FMA, F16C, BMI1 and BMI2 under
+  MSVC /arch:AVX2; the banner names NEON+dotprod and the x64 VNNI tiers only when their
+  kernels are compiled in. The MSVC VNNI kernels stay out: a prototype gained nothing.
 - Prevention: a new `#if defined(__GCC_MACRO__)` gate on a kernel needs its MSVC spelling
   in the same change, and a Windows build check reads the banner's backend, not only Paris.
 
