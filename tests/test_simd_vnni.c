@@ -438,7 +438,11 @@ static void test_simd_init_vnni_selected_when_available(void) {
      * tier when the build was not compiled with the corresponding -m flag, so
      * we compare against the compile-time best rather than the runtime ideal. */
     const char *expected = tn_cpu_best_backend_name(f);
-    (void)expected; /* used in assertions below */
+    /* The banner names a VNNI tier only when dispatch runs one: an MSVC
+     * build has no VNNI kernels and said "AVX-VNNI" on a VNNI CPU. */
+    if (strstr(expected, "VNNI") && !getenv("TN_FORCE_BACKEND"))
+        TEST_ASSERT(strstr(backend, "VNNI") != NULL,
+                    "best backend: a VNNI name only when a VNNI tier is dispatched");
 
     if (f->avx512vnni) {
 #if TN_HAS_AVX512VNNI

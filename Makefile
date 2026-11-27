@@ -589,6 +589,11 @@ build/core/calibration.o: src/core/calibration.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DISPATCH_DEFS) -c -o $@ $<
 
+# The banner's backend name reports the tier simd_dispatch picks.
+build/math/cpu_features.o: src/math/cpu_features.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(DISPATCH_DEFS) -c -o $@ $<
+
 # The tiled GEMM picks its AVX2 or AVX-512 tile (their own TUs, above) by
 # which tn_vec_dot simd_dispatch chose, from the same macros.
 build/math/gemm_tiled.o: src/math/gemm_tiled.c

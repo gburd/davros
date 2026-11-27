@@ -860,7 +860,8 @@ if(DAVROS_DIST AND NOT MSVC)
         COMPILE_OPTIONS "-mavx512vnni;-mavx512vl;-mf16c")
     set_source_files_properties(src/math/ternary_matmul_packed_avx_vnni.c PROPERTIES
         COMPILE_OPTIONS "-mavxvnni")
-    set_source_files_properties(src/math/simd_dispatch.c src/core/calibration.c src/math/gemm_tiled.c PROPERTIES
+    set_source_files_properties(src/math/simd_dispatch.c src/core/calibration.c src/math/gemm_tiled.c
+        src/math/cpu_features.c PROPERTIES
         COMPILE_DEFINITIONS "TN_FORCE_DISPATCH_ALL")
     target_link_options(davros PRIVATE -static-libstdc++ -static-libgcc)
 endif()

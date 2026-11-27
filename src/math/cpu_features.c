@@ -326,10 +326,22 @@ const TnCpuFeatures *tn_cpu_features_detect(void) {
     return &g_features;
 }
 
+/* A VNNI tier is named only when the build has its kernels, as for dotprod
+ * below: an MSVC build has none on any CPU.  The portable build compiles
+ * them per file and says so with TN_FORCE_DISPATCH_ALL, as it does for
+ * simd_dispatch.c, which picks the tier this name reports. */
+#if defined(TN_FORCE_DISPATCH_ALL)
+#  define CPUF_AVX512VNNI_BUILT 1
+#  define CPUF_AVXVNNI_BUILT 1
+#else
+#  define CPUF_AVX512VNNI_BUILT TN_HAS_AVX512VNNI
+#  define CPUF_AVXVNNI_BUILT TN_HAS_AVXVNNI
+#endif
+
 const char *tn_cpu_best_backend_name(const TnCpuFeatures *f) {
     /* x86 priority: AVX-512 VNNI > AVX-VNNI > AVX-512F > AVX2 > Scalar */
-    if (f->avx512vnni) return "AVX-512 VNNI";
-    if (f->avx_vnni)   return "AVX-VNNI";
+    if (f->avx512vnni && CPUF_AVX512VNNI_BUILT) return "AVX-512 VNNI";
+    if (f->avx_vnni && CPUF_AVXVNNI_BUILT)      return "AVX-VNNI";
     if (f->avx512f)    return "AVX-512F";
     if (f->avx2)       return "AVX2";
 
