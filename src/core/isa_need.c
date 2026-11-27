@@ -27,18 +27,19 @@ uint32_t tn_isa_needed(void) {
 #if defined(__AVX__)
     m |= TN_ISA_AVX;
 #endif
-/* MSVC's /arch:AVX2 defines only __AVX2__, and emits FMA and F16C
- * instructions with it. */
+/* MSVC's /arch:AVX2 defines only __AVX__ and __AVX2__, and the build uses
+ * FMA, F16C, BMI1 and BMI2 with it: the AVX2 kernels call the FMA and F16C
+ * intrinsics, and cl emits andn, blsi, shlx and shrx from plain C. */
 #if defined(__F16C__) || (defined(_MSC_VER) && defined(__AVX2__))
     m |= TN_ISA_F16C;
 #endif
 #if defined(__FMA__) || (defined(_MSC_VER) && defined(__AVX2__))
     m |= TN_ISA_FMA;
 #endif
-#if defined(__BMI__)
+#if defined(__BMI__) || (defined(_MSC_VER) && defined(__AVX2__))
     m |= TN_ISA_BMI1;
 #endif
-#if defined(__BMI2__)
+#if defined(__BMI2__) || (defined(_MSC_VER) && defined(__AVX2__))
     m |= TN_ISA_BMI2;
 #endif
 #if defined(__AVX2__)
