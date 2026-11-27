@@ -1572,6 +1572,7 @@ int main(int argc, char **argv) {
         else api_err = api_server_start(args.server_port, &api_ctx);
         if (!batch && api_err == TN_OK) {
             printf("Press Ctrl+C to stop.\n");
+            fflush(stdout);   /* a redirected stdout holds the start-up lines until exit */
             /* Block the main thread; the listener runs on its own thread. */
             wait_for_shutdown();
             printf("\nShutting down...\n");
