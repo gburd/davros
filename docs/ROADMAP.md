@@ -151,7 +151,7 @@ it. "Not planned" is a decision, not a gap in this list.
 | Several GPUs per model (layers over devices, tensor parallel); multi-host tensor parallel | 5.6 |
 | macOS on x86-64 and the M4 serving gap (arm64 builds and passes, 2026-11-27); macOS CI | Stage 4 items 1, 5 |
 | An AVX-512 run of the released binary's AVX-512 kernel copy (x86 without AVX2 done 2026-11-26: the release binary carries baseline, AVX2 and AVX-512 copies and a start-up CPU check) | Stage 4 item 1 |
-| CUDA on Windows; the Windows e2e and POSIX-only tests (Vulkan on the Arc and FreeBSD's Radeon done) | Stage 4 items 3, 6 |
+| CUDA on Windows (Vulkan on the Arc and FreeBSD's Radeon done) | Stage 4 items 3, 6 |
 | DeepSeek-V3/R1, Kimi-K2, GLM, Llama 4, Qwen3-Next, Gemma 1/3n/4, PhiMoE, Command-R, OLMo, Granite, Falcon, StarCoder2 | 5.9 (the cannot-run table above names each block) |
 | Mamba hybrids other than Nemotron-H (Falcon-H1, Granite-4, Zamba2, Jamba, RWKV, LFM2) | 5.9 (B17, B18) |
 | Jina, NeoBERT and EuroBERT encoders (ModernBERT, laya's decision head and XLM-R done) | 5.13 |
@@ -719,8 +719,16 @@ to follow.
    on Windows, the NPU on wixi (5.7). (M) (**2026-11-24, Windows**: MSVC builds master with 0
    warnings and `--quantize` writes the same bytes as on Linux; on wini's Arc 140V `test_vk_ops`
    148/148 and `test_vk_model` pass, the server answers on the GPU, and SmolLM2-1.7B Q8_0 serves
-   154-157 tok/s at c16 against llama.cpp's Vulkan build 138-155. Open: the CPU A/B against
-   llama.cpp, the e2e scripts under Git Bash, 28 tests that do not compile on Windows, ARM64.)
+   154-157 tok/s at c16 against llama.cpp's Vulkan build 138-155.)
+   (**2026-11-27**: every test builds and passes with MSVC on x64 and ARM64 (ctest 148/148 on
+   wini and wina); the e2e scripts run under Git Bash; NEON on Windows ARM64 (SmolLM2-1.7B Q8_0
+   15.2 tok/s on a Snapdragon 8cx Gen 3 against master's scalar 5.1, 12.4-12.7 without the
+   opt-out below). davros opts out of Windows power throttling (EcoQoS), which had halved every
+   Windows CPU number: on the 258V at 8 threads SmolLM2-1.7B Q8_0 decodes at 34.3 tok/s against
+   llama.cpp's 30.6, prefill 119 against 98, c16 serving 30.0 against 27.1; Q4_K_M decode 46.8
+   against 44.9, prefill 147 against 202, c16 36.9 against 49.4. Open: Q4_K_M prefill and
+   serving against llama.cpp on wini, the SIGTERM e2e checks under Git Bash (TerminateProcess),
+   CUDA on Windows.)
    (**2026-11-25, FreeBSD**: Vulkan on the nuc's Radeon Vega M (Mesa RADV) builds with plain
    `gmake VULKAN=1`; test_vk_ops, test_vk_model, the server and e2e_gpu_split pass; 1.7B decode
    GPU 34.4 / CPU 14.3 tok/s on Q8_0 and 40.1 / 24.2 on Q4_K_M. The engine waits for the GPU on
@@ -867,21 +875,25 @@ and a placement planner decides which device runs which layers and which rows.
    models first. Then AMD XDNA (it has a pollable fence) and Apple's Neural Engine for
    encoders. (M–L, experimental) (**2026-11-24**: on wini's Lunar Lake NPU through
    OpenVINO 2026.4.1, `tools/ov_probe` runs a Q4_0 matmul (256 x 2048 -> 8192) in 3.27 ms against
-   davros's CPU 92.8 ms on 8 threads, relative error 2.6e-4; `tools/ov_prefill` runs SmolLM2-135M's
+   davros's CPU 40-52 ms on 8 threads (about 12-16x; 92.8 ms when Windows power throttling still
+   applied), relative error 2.6e-4; `tools/ov_prefill` runs SmolLM2-135M's
    whole prefill as one static 256-row NPU graph with the CPU's top token (logits cosine
    0.999995), 275 ms a chunk, first compile 673 s then cached;
    [design](design/npu-openvino.md). Next: profile the graph, a graph taking the KV cache as input,
    the `davros-openvino` module, prefill-only placement.)
    (**2026-11-27, `--device openvino[:NPU|GPU|CPU]`**: the `davros-openvino` module runs each
    request's prompt chunks (256 rows) on the Intel NPU while the CPU decodes; 710-token prompt
-   17-43x faster than the CPU on a Core Ultra 7 258V, SmolLM2-135M Q8_0 serving 3.0x at 4
-   requests and 2.3x at one ([report](reports/npu-openvino-wini-2026-11-25.md)). The module
+   4-7x faster than the CPU on a Core Ultra 7 258V (SmolLM2-135M Q8_0 0.14 s against 0.59 s,
+   SmolLM2-1.7B Q8_0 1.1 s against 6.8 s), serving 2.4x at 4 requests and 1.8x at one (135M;
+   1.7B 3.8x and 2.3x); a 70-token prompt is faster on the CPU. The first figures (17-43x)
+   compared against a CPU under Windows power throttling
+   ([report](reports/npu-openvino-wini-2026-11-25.md)). The module
    writes its own graph cache keyed by graph, device and driver (a warm 1.7B start is ready in
-   17-23 s); prefix reuse is chunk-aligned on a device server, so a cache hit never changes
+   9-11 s); prefix reuse is chunk-aligned on a device server, so a cache hit never changes
    greedy text, and device-computed KV never reaches a CPU-only server. Greedy text can differ
    from a CPU-only server's: mostly the CPU's 8-bit activation rounding, with the NPU's f16
    flipping some near ties on 1.7B. Open: NPU decode, splitting a step's rows between NPU and CPU,
-   the planner choosing the NPU, Qwen3 (QK-norm), attention biases and YaRN in the graph, a cache
+   a device floor above 32 rows, the planner choosing the NPU, Qwen3 (QK-norm), attention biases and YaRN in the graph, a cache
    size cap, the NPU on Linux.)
 8. **SSD expert streaming** (ds4 §4.1). Bounded cache of routed experts in RAM or VRAM;
    misses read from the GGUF while the shared expert computes; layer N+1 prefetched while N
