@@ -160,7 +160,8 @@ what the code does.
   priority (nice 19 on Linux) and the compiler gets `COMPILATION_NUM_THREADS` 1
   (`DAVROS_OV_COMPILE_THREADS` overrides) where the device lists the property: at normal
   priority a SmolLM2-1.7B compile slowed the CPU's decode from about 8 to 0.12 tok/s and a
-  request ran past `--step-timeout`. At one compiler thread a 1.7B graph takes 23-35 minutes
+  request ran past `--step-timeout` (both under Windows power throttling, before davros opted
+  out of it; the opted-out CPU decodes that model at 30-40 tok/s). At one compiler thread a 1.7B graph takes 23-35 minutes
   (15 at full speed); a 135M graph about 90 s. Loading a cached graph is not throttled: at idle
   priority, through OpenVINO's own `CACHE_DIR`, a cached 1.7B graph took 106-261 s against
   0.4 s at normal priority.

@@ -1,0 +1,84 @@
+{
+ "start_s": 0.5383837223052979,
+ "graphs_s": 0.5383951663970947,
+ "results": [
+  {
+   "text": " Paris. Paris is the largest city in France and the second most populous city in the European Union. Paris is known for",
+   "prompt_tokens": 5,
+   "secs": 0.15134811401367188,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 5,
+    "prompt_ms": 41.1768,
+    "prompt_per_second": 121.428,
+    "predicted_n": 24,
+    "predicted_ms": 78.8938,
+    "predicted_per_second": 304.206
+   }
+  },
+  {
+   "text": " The ship is a small, fast, and fast ship that is very fast. The ship is a small, fast,",
+   "prompt_tokens": 70,
+   "secs": 0.15238356590270996,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 70,
+    "prompt_ms": 43.8918,
+    "prompt_per_second": 1594.83,
+    "predicted_n": 24,
+    "predicted_ms": 71.7671,
+    "predicted_per_second": 334.415
+   }
+  },
+  {
+   "text": " The ship is a small, small-sized vessel that is a cargo ship that is carrying a cargo of goods. The",
+   "prompt_tokens": 210,
+   "secs": 0.2544698715209961,
+   "timings": {
+    "cache_n": 2,
+    "prompt_n": 208,
+    "prompt_ms": 134.464,
+    "prompt_per_second": 1546.88,
+    "predicted_n": 24,
+    "predicted_ms": 77.9801,
+    "predicted_per_second": 307.771
+   }
+  },
+  {
+   "text": " The story is about a young woman who is a lighthouse keeper. She is a skilled lighthouse keeper and she is very brave",
+   "prompt_tokens": 410,
+   "secs": 0.4185314178466797,
+   "timings": {
+    "cache_n": 2,
+    "prompt_n": 408,
+    "prompt_ms": 290.69,
+    "prompt_per_second": 1403.56,
+    "predicted_n": 24,
+    "predicted_ms": 86.4595,
+    "predicted_per_second": 277.587
+   }
+  },
+  {
+   "text": " The story is about a man who is a fisherman who goes to sea to find a shipwreck. He is a man",
+   "prompt_tokens": 710,
+   "secs": 0.7193078994750977,
+   "timings": {
+    "cache_n": 2,
+    "prompt_n": 708,
+    "prompt_ms": 595.739,
+    "prompt_per_second": 1188.44,
+    "predicted_n": 24,
+    "predicted_ms": 105.589,
+    "predicted_per_second": 227.296
+   }
+  }
+ ],
+ "metrics": [],
+ "device": {
+  "kind": "cpu",
+  "name": null,
+  "attention": null,
+  "gpu_layers": 0,
+  "prefill": null
+ }
+}

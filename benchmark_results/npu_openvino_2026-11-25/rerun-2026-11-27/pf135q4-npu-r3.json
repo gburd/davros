@@ -1,0 +1,94 @@
+{
+ "start_s": 0.5419259071350098,
+ "graphs_s": 2.543656587600708,
+ "results": [
+  {
+   "text": " the capital of the country.\n\nThe country is divided into 26 regions, each with its own capital and",
+   "prompt_tokens": 5,
+   "secs": 0.08492803573608398,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 5,
+    "prompt_ms": 7.7432,
+    "prompt_per_second": 645.728,
+    "predicted_n": 24,
+    "predicted_ms": 65.3642,
+    "predicted_per_second": 367.173
+   }
+  },
+  {
+   "text": " The storm was a massive storm that was a huge wave wave wave wave wave wave wave wave wave wave wave wave wave wave",
+   "prompt_tokens": 70,
+   "secs": 0.17602276802062988,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 70,
+    "prompt_ms": 70.3692,
+    "prompt_per_second": 994.753,
+    "predicted_n": 24,
+    "predicted_ms": 69.4458,
+    "predicted_per_second": 345.593
+   }
+  },
+  {
+   "text": " The fog is a very dark and dampening atmosphere that is very damp and dark. The fog is a very dark and",
+   "prompt_tokens": 210,
+   "secs": 0.12774300575256348,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 210,
+    "prompt_ms": 31.0022,
+    "prompt_per_second": 6773.71,
+    "predicted_n": 24,
+    "predicted_ms": 78.9943,
+    "predicted_per_second": 303.819
+   }
+  },
+  {
+   "text": " The story is about a man who is a lighthouse keeper. He is a man who has been in the water for a",
+   "prompt_tokens": 410,
+   "secs": 0.20655369758605957,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 410,
+    "prompt_ms": 99.1043,
+    "prompt_per_second": 4137.06,
+    "predicted_n": 24,
+    "predicted_ms": 90.2714,
+    "predicted_per_second": 265.865
+   }
+  },
+  {
+   "text": " The author is a writer and a poet.\n\nWhat is the author's name?",
+   "prompt_tokens": 710,
+   "secs": 0.23718047142028809,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 710,
+    "prompt_ms": 138.277,
+    "prompt_per_second": 5134.63,
+    "predicted_n": 18,
+    "predicted_ms": 79.3239,
+    "predicted_per_second": 226.918
+   }
+  }
+ ],
+ "metrics": [
+  "davros_prefill_device_seconds_total{name=\"Intel(R) AI Boost\"} 0.320221",
+  "davros_prefill_device_chunks_total 7",
+  "davros_prefill_device_rows_total 1400",
+  "davros_prefill_device_declined_rows_total 0"
+ ],
+ "device": {
+  "kind": "cpu",
+  "name": null,
+  "attention": null,
+  "gpu_layers": 0,
+  "prefill": {
+   "kind": "openvino",
+   "name": "Intel(R) AI Boost",
+   "min_rows": 32,
+   "max_rows": 256
+  }
+ }
+}

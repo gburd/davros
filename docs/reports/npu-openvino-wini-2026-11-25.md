@@ -7,50 +7,80 @@ the greedy text stays the same. The design and the profile that made the NPU chu
 in [`docs/design/npu-openvino.md`](../design/npu-openvino.md). The raw data and the two client
 scripts are in [`benchmark_results/npu_openvino_2026-11-25/`](../../benchmark_results/npu_openvino_2026-11-25/).
 
+**Corrected 2026-11-27.** The first version of this report compared the NPU against a throttled
+CPU. Windows ran every davros server here under power throttling (EcoQoS), which it applies to
+a process outside the foreground, and on this CPU that process runs on the efficiency cores at a
+low clock. davros now opts out at start-up (`wip/w5-win`), and the prompt-time and serving tables
+below are a rerun with that build on the same host: the CPU path is about 5 times faster than
+before, so the NPU's lead on a 710-token prompt is 4-7x where the first run said 17-28x, and in
+serving 1.8-3.8x where it said 2.3-4.9x. The text columns did not change: every reply is the
+same as in the first run. The rerun's data is in
+[`rerun-2026-11-27/`](../../benchmark_results/npu_openvino_2026-11-25/rerun-2026-11-27/).
+
 | | |
 |---|---|
 | Host | wini: Windows 11 Home 10.0.26300, Intel Core Ultra 7 258V (4 P-cores and 4 LP E-cores, no SMT), 31.5 GB, Intel AI Boost NPU (driver 1005540 as OpenVINO reports it), Arc 140V |
-| davros | `wip/w5-ov`, MSVC 2026 Release (`/fp:precise`), CMake `-DDAVROS_OPENVINO_DIR=` OpenVINO 2026.4.1 (`openvino_toolkit_windows_2026.4.1.22982.07f9c262b05_x86_64`, the 2026-11-24 archive) |
+| davros | `wip/w5-ov` (the rerun: `wip/w5-win`, master 1ac168f9 plus the power-throttling opt-out), MSVC 2026 Release (`/fp:precise`), CMake `-DDAVROS_OPENVINO_DIR=` OpenVINO 2026.4.1 (`openvino_toolkit_windows_2026.4.1.22982.07f9c262b05_x86_64`, the 2026-11-24 archive) |
 | Models | SmolLM2-135M-Instruct and SmolLM2-1.7B-Instruct, Q8_0 (the published GGUFs) and Q4_0 (`davros --quantize --type Q4_0`, from the F16 GGUF and the Hugging Face checkpoint); checksums in `models.sha256` |
-| Server | `--server --threads 4 --ctx-size 2048`; `--device openvino` adds the NPU. Greedy (temperature 0) |
-| Load | Every measurement held the host's benchmark lock. Another worker's five idle davros servers ran on the host (CPU load 6-28% before each run). During the serving runs a 1.7B Q4_0 NPU compile of this branch ran at idle priority on one thread (marked below) |
+| Server | `--server --threads 8 --ctx-size 2048` (the first run: `--threads 4`); `--device openvino` adds the NPU. Greedy (temperature 0) |
+| Load | Every measurement held the host's benchmark lock. The rerun: High performance power plan, on AC, no other davros server running, CPU load 6-21% before each run. The first run: another worker's five idle davros servers ran on the host (CPU load 6-28%), and during its serving runs a 1.7B Q4_0 NPU compile ran at idle priority on one thread |
 
 ## Threads
 
-The CPU numbers use 4 threads, not 8. At 8 threads the CPU path decodes SmolLM2-135M at 4-5
-tok/s; at 4 it decodes at 45-72 tok/s. With 8 threads the thread pool puts workers on the LP
-E-cores and every step waits for them. That is a davros CPU finding, not an NPU one, and every
-number below is at 4 threads.
+The first run used 4 threads because at 8 the CPU path decoded SmolLM2-135M at 4-5 tok/s
+against 45-72 at 4, and this report blamed the LP E-cores for it. That was wrong: the slowdown
+was Windows power throttling (EcoQoS). With davros opted out, 8 threads are faster than 4 on
+this CPU (SmolLM2-135M Q8_0 CLI decode 247-321 tok/s at 8 threads and 272-278 at 4, against
+59-61 and 156-175 without the opt-out; SmolLM2-1.7B Q8_0 36-38 and 29-33 against 13.5-14.4
+and 17-21). The rerun uses 8 threads; a 4-thread rerun of the SmolLM2-135M Q8_0 prompt table is
+in the rerun's files (`pf135t4-*`): its CPU prefill is 11-17% slower than at 8 threads and its
+NPU column within 6%.
 
 ## Prompt time, one request at a time
 
 Five prompts (5, 70, 210, 410 and 710 tokens), 24 tokens generated each, one after the other on
 a fresh server (`srvcmp.py`). Prefill is the server's own `timings.prompt_ms`; decode its
 `predicted_per_second`. "word N" is the first word of the reply that differs. A prompt under
-32 tokens stays on the CPU and is left out (its text matched everywhere).
+32 tokens stays on the CPU and is left out (its text matched everywhere). Three rounds, the
+CPU-only and the NPU server alternating which goes first; the table gives the median and the
+range of the three.
 
 | model | prompt tokens | prefill CPU | prefill NPU | speed-up | decode CPU / NPU tok/s | same text |
 |---|---|---|---|---|---|---|
-| SmolLM2-135M Q8_0 | 70 | 320 ms | 70 ms | 4.6x | 66.2 / 71.7 | no (word 5) |
-| | 210 | 860 ms | 34 ms | 25x | 71.2 / 77.8 | no (word 7) |
-| | 410 | 1 807 ms | 123 ms | 15x | 59.1 / 61.1 | no (word 19) |
-| | 710 | 3 369 ms | 197 ms | 17x | 53.9 / 56.8 | yes |
-| SmolLM2-135M Q4_0 | 70 | 407 ms | 90 ms | 4.5x | 86.4 / 69.7 | no (word 13) |
-| | 210 | 1 222 ms | 30 ms | 41x | 59.8 / 76.9 | no (word 8) |
-| | 410 | 2 534 ms | 113 ms | 22x | 64.9 / 67.9 | no (word 19) |
-| | 710 | 4 541 ms | 166 ms | 27x | 51.9 / 46.5 | no (word 5) |
-| SmolLM2-1.7B Q8_0 | 70 | 3 247 ms | 815 ms | 4.0x | 8.8 / 8.3 | no (word 22) |
-| | 410 | 19 011 ms | 947 ms | 20x | 8.4 / 7.3 | yes |
-| | 710 | 33 577 ms | 1 196 ms | 28x | 7.9 / 7.2 | yes |
+| SmolLM2-135M Q8_0 | 70 | 43 ms (43-44) | 68 ms (67-92) | 0.6x | 313 / 318 | no (word 5) |
+| | 210 | 134 ms (132-134) | 29 ms (29-29) | 4.6x | 297 / 293 | no (word 6) |
+| | 410 | 294 ms (291-296) | 99 ms (98-101) | 3.0x | 270 / 258 | no (word 19) |
+| | 710 | 588 ms (583-596) | 143 ms (141-143) | 4.1x | 224 / 219 | yes |
+| SmolLM2-135M Q4_0 | 70 | 79 ms (78-80) | 70 ms (69-72) | 1.1x | 335 / 346 | no (word 13) |
+| | 210 | 238 ms (234-241) | 31 ms (30-32) | 7.7x | 301 / 302 | no (word 8) |
+| | 410 | 497 ms (494-513) | 99 ms (99-102) | 5.0x | 267 / 267 | no (word 19) |
+| | 710 | 943 ms (927-1177) | 138 ms (138-140) | 6.8x | 230 / 227 | no (word 5) |
+| SmolLM2-1.7B Q8_0 | 70 | 524 ms (514-669) | 733 ms (726-742) | 0.7x | 39 / 39 | no (word 22) |
+| | 410 | 3 805 ms (3 516-3 824) | 882 ms (879-907) | 4.3x | 33 / 37 | yes |
+| | 710 | 6 816 ms (6 637-6 878) | 1 124 ms (1 115-1 134) | 6.1x | 32 / 34 | yes |
 
-| SmolLM2-1.7B Q4_0 | 70 | 5 301 ms | 739 ms | 7.2x | 10.8 / 9.9 | no (word 1) |
-| | 210 | 15 566 ms | 288 ms | 54x | 10.1 / 9.3 | no (word 1) |
-| | 410 | 31 570 ms | 1 045 ms | 30x | 8.9 / 9.3 | no (word 6) |
-| | 710 | 55 261 ms | 1 296 ms | 43x | 9.1 / 7.7 | no (word 9) |
+The first run's figures, against the throttled CPU at 4 threads, for comparison: a 710-token
+prompt took 3 369 ms on the CPU and 197 ms on the NPU (SmolLM2-135M Q8_0, 17x), 4 541 and
+166 ms (135M Q4_0, 27x) and 33 577 and 1 196 ms (1.7B Q8_0, 28x), and the CPU decoded at 52-71
+tok/s (135M) and 8-9 (1.7B). The NPU column barely moved; the CPU column is what was wrong.
+
+At 70 tokens the CPU is now faster than the NPU: a 256-row graph runs 70 real rows, plus the
+host's embedding, head and KV copies. On 1.7B, 70 tokens take 524 ms on the CPU and 733 ms on
+the NPU. The device's 32-row floor (`min_rows`) lets such prompts through; a higher floor would
+keep them on the CPU, which this report does not test.
+
+SmolLM2-1.7B Q4_0 has no rerun: the rerun's build does not load the first run's cached Q4_0
+graphs (the 135M Q4_0 ones compiled again, 35-54 s each), and a 1.7B Q4_0 graph takes 23-35
+minutes to compile. Its first-run rows, against the throttled CPU at 4 threads: 70 tokens
+5 301 ms on the CPU against 739 ms on the NPU, 210 tokens 15 566 against 288, 410 tokens 31 570
+against 1 045, 710 tokens 55 261 against 1 296; the text differed on all four (words 1, 1, 6
+and 9).
 
 The 210-token 1.7B Q8_0 prompt ended at once on both paths (an empty reply: the model's first
-token is end of text there) and is left out. The 1.7B Q4_0 rows were taken last, after its
-graphs had compiled (23-35 minutes each at idle priority).
+token is end of text there) and is left out. The 1.7B server's NPU holds 4 graphs (past lengths
+up to 1024), not 5: since the review fixes the graphs stop where they would take more than half
+the free RAM. These prompts need none past 512: every chunk of the five prompts ran on the NPU
+(7 chunks, 1 400 rows, none declined) on both models.
 
 The prefill numbers are the NPU's own speed: chunks of 256 rows at 26-31 ms for the 135M
 model and about 140 ms for the 1.7B (`ov_prefill`), plus the host's embedding, head and KV
@@ -97,9 +127,12 @@ wini under the lock (`text/f1b*.json`):
 | CPU-only prefill time, 710 tokens: 135M / 1.7B | 3.4 s / 35.1 s | 10.2 s / 128.5 s |
 
 One more prompt in eight agrees, at 3-3.7 times the CPU-only server's prompt time; decode speed
-is unchanged (it stays on 8-bit activations). The 5-token prompt, which never reaches the NPU,
-changes text on the 135M under F32 prefill, so the change would also move every CPU-only answer.
-That is not a clear gain, so the CPU path keeps its 8-bit prefill and the difference is
+is unchanged (it stays on 8-bit activations). Those times were taken under the power
+throttling the correction above describes, both columns alike, so the ratio holds and the
+seconds do not (the 8-bit 710-token prefill now takes 0.6 s and 6.8 s at 8 threads); the
+experiment was not rerun. The 5-token prompt, which never reaches the NPU, changes text on
+the 135M under F32 prefill, so the change would also move every CPU-only answer. That is not a
+clear gain, so the CPU path keeps its 8-bit prefill and the difference is
 documented instead (`--help`, the start-up line, the CHANGELOG).
 
 ## Serving
@@ -108,37 +141,34 @@ documented instead (`--help`, the start-up line, the CHANGELOG).
 count): `--parallel 4`, random-word prompts (no prompt-cache hits), `ignore_eos`, streamed.
 Each level ran 8 requests (135M) or 4 (1.7B); rounds alternate the order of the two servers.
 Output tok/s is completion tokens over the level's wall time; TTFT and TPOT are medians over
-requests.
+requests. The rerun's servers ran at 8 threads with nothing else on the host (load 3-21%
+before each run); the graphs came from the cache.
 
 SmolLM2-135M Q8_0, 400-word prompts (408 tokens), 64 tokens out, 3 rounds:
 
 | | output tok/s, c1 | c4 | TTFT p50, c1 | c4 | TPOT p50, c1 | c4 |
 |---|---|---|---|---|---|---|
-| CPU | 19.2 (18.8, 19.2, 19.4) | 22.8 (22.6, 22.9, 22.8) | 2 067 ms | 3 548 ms | 20.0 ms | 116-124 ms |
-| NPU | 49.1 (46.7, 47.3, 53.2) | 77.7 (74.8, 70.8, 87.5) | 94 ms | 143 ms | 17.1-20.1 ms | 43-54 ms |
-| CPU, rerun with no compile running | 20.0 (20.1, 19.7, 20.3) | 24.1 (23.8, 24.4, 24.0) | 1 902 ms | 3 057 ms | | 115-122 ms |
-| NPU, rerun with no compile running | 45.6 (44.5, 45.4, 46.9) | 72.1 (71.7, 70.6, 74.1) | 93 ms | 157 ms | | 51-54 ms |
+| CPU | 98.1 (108.0, 94.8, 91.5) | 114.5 (117.4, 113.2, 113.0) | 319-393 ms | 619-735 ms | 4.2-4.8 ms | 24.0-25.0 ms |
+| NPU | 175.5 (177.5, 174.3, 174.7) | 280.4 (283.5, 279.9, 277.8) | 81-94 ms | 116-148 ms | 4.2 ms | 11.8-12.4 ms |
 
-The rerun (the review's, the same arguments, graphs from the cache) is the steadier pair: 2.3x
-at one request and 3.0x at four. The first pair ran beside a 1.7B Q4_0 compile; its NPU rounds
-spread more (70.8-87.5 tok/s at four requests), and the 7% gap between the two NPU rows is not
-explained by one rerun.
+1.8x at one request and 2.4x at four. The first run measured 20.0 and 24.1 tok/s on the CPU
+(19.2 and 22.8 beside a compile) and 45.6 and 72.1 on the NPU, so 2.3x and 3.0x, against the
+throttled CPU at 4 threads.
 
-SmolLM2-1.7B Q8_0, 200-word prompts (208 tokens), 32 tokens out, 2 rounds (3 do not fit the 20
-minute measurement window at this model's CPU prompt speed):
+SmolLM2-1.7B Q8_0, 200-word prompts (208 tokens), 32 tokens out, 3 rounds:
 
 | | output tok/s, c1 | c4 | TTFT p50, c1 | c4 | TPOT p50, c1 | c4 |
 |---|---|---|---|---|---|---|
-| CPU | 2.1 (2.0, 2.2) | 2.5 (2.4, 2.6) | 10 451 ms | 28 772 ms | 141-152 ms | 696-744 ms |
-| NPU | 6.7 (6.6, 6.8) | 12.3 (12.3, 12.2) | 267 ms | 617 ms | 133-138 ms | 302-309 ms |
+| CPU | 11.4 (12.2, 11.1, 11.0) | 13.1 (13.4, 13.2, 12.8) | 1 774-1 964 ms | 5 266-5 474 ms | 29-30 ms | 136-143 ms |
+| NPU | 25.7 (26.1, 25.8, 25.1) | 49.7 (50.8, 50.3, 48.2) | 235-252 ms | 468-489 ms | 28-29 ms | 64-69 ms |
 
-Both serving runs had the 1.7B Q4_0 NPU compile running at idle priority on one thread. It
-costs the CPU path some speed in both columns; the CPU rows above may be a few percent low.
+2.3x at one request and 3.8x at four. The first run (2 rounds, beside a compile, the throttled
+CPU at 4 threads) measured 2.1 and 2.5 tok/s on the CPU and 6.7 and 12.3 on the NPU.
 
 At four requests the NPU frees the CPU from prompts, so the CPU spends its steps on decode
-rows: time per output token falls from 116-124 ms to 43-54 ms (135M) and from 696-744 to
-302-309 ms (1.7B). At one request the decode speed is the CPU's either way (TPOT 20 ms and
-about 140 ms); the gain there is the prompt.
+rows: time per output token falls from 24-25 ms to 12 ms (135M) and from 136-143 to 64-69 ms
+(1.7B). At one request the decode speed is the CPU's either way (TPOT 4.2 ms and 28-30 ms);
+the gain there is the prompt.
 
 ## Prefix cache
 
@@ -188,7 +218,8 @@ Since the review fixes the module keeps the compiled graphs in its own cache fil
 them at normal priority before it compiles anything at idle priority (design doc, "One graph per
 past length"). The cache below was filled once on wini by a server of the fixed build
 (`DAVROS_OV_COMPILE_THREADS=6`, idle priority, not a measurement); the warm starts ran under the
-benchmark lock, ctx 2048, four threads, `--parallel 4`. Files in
+benchmark lock, ctx 2048, four threads, `--parallel 4` (the first run's build, under the power
+throttling: load times are I/O and the NPU's, not the CPU's arithmetic). Files in
 [`cache/`](../../benchmark_results/npu_openvino_2026-11-25/cache/) (`warm17.json`,
 `warm135.json`, `fill17.log`, `fill135.log`).
 

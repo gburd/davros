@@ -1,0 +1,84 @@
+{
+ "start_s": 0.5455887317657471,
+ "graphs_s": 0.5456089973449707,
+ "results": [
+  {
+   "text": " the capital of the country.\n\nThe country is divided into 26 regions, each with its own capital and",
+   "prompt_tokens": 5,
+   "secs": 0.10710573196411133,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 5,
+    "prompt_ms": 24.3144,
+    "prompt_per_second": 205.639,
+    "predicted_n": 24,
+    "predicted_ms": 66.3844,
+    "predicted_per_second": 361.531
+   }
+  },
+  {
+   "text": " The storm was a massive storm that was a huge wave wave storm. The storm was a massive wave wave storm. The",
+   "prompt_tokens": 70,
+   "secs": 0.17128658294677734,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 70,
+    "prompt_ms": 80.1606,
+    "prompt_per_second": 873.247,
+    "predicted_n": 24,
+    "predicted_ms": 71.6825,
+    "predicted_per_second": 334.81
+   }
+  },
+  {
+   "text": " The fog is a very dark and mysterious storm that has been raging for a long time. It is a very dark and",
+   "prompt_tokens": 210,
+   "secs": 0.3412363529205322,
+   "timings": {
+    "cache_n": 2,
+    "prompt_n": 208,
+    "prompt_ms": 240.857,
+    "prompt_per_second": 863.585,
+    "predicted_n": 24,
+    "predicted_ms": 78.1281,
+    "predicted_per_second": 307.188
+   }
+  },
+  {
+   "text": " The story is about a man who is a lighthouse keeper. He is a man who has been on the job for a",
+   "prompt_tokens": 410,
+   "secs": 0.6138746738433838,
+   "timings": {
+    "cache_n": 2,
+    "prompt_n": 408,
+    "prompt_ms": 496.585,
+    "prompt_per_second": 821.612,
+    "predicted_n": 24,
+    "predicted_ms": 89.9454,
+    "predicted_per_second": 266.829
+   }
+  },
+  {
+   "text": " The author is a writer, and he is a writer. He is a writer. He is a writer. He is",
+   "prompt_tokens": 710,
+   "secs": 1.349487066268921,
+   "timings": {
+    "cache_n": 2,
+    "prompt_n": 708,
+    "prompt_ms": 1177.24,
+    "prompt_per_second": 601.406,
+    "predicted_n": 24,
+    "predicted_ms": 121.898,
+    "predicted_per_second": 196.885
+   }
+  }
+ ],
+ "metrics": [],
+ "device": {
+  "kind": "cpu",
+  "name": null,
+  "attention": null,
+  "gpu_layers": 0,
+  "prefill": null
+ }
+}

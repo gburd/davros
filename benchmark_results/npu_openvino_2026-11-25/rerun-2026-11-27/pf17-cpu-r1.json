@@ -1,0 +1,76 @@
+{
+ "start_s": 0.543405294418335,
+ "graphs_s": 0.5434234142303467,
+ "results": [
+  {
+   "text": " Paris.\nThe capital of France is Paris.\nThe capital of France is Paris.\nThe capital of France is",
+   "prompt_tokens": 5,
+   "secs": 1.0144879817962646,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 5,
+    "prompt_ms": 412.247,
+    "prompt_per_second": 12.1287,
+    "predicted_n": 24,
+    "predicted_ms": 585.784,
+    "predicted_per_second": 40.9707
+   }
+  },
+  {
+   "text": " The story is about a ship that is caught in a storm. The ship is rocked by the waves and the crew",
+   "prompt_tokens": 70,
+   "secs": 1.1200854778289795,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 70,
+    "prompt_ms": 523.562,
+    "prompt_per_second": 133.7,
+    "predicted_n": 24,
+    "predicted_ms": 574.008,
+    "predicted_per_second": 41.8112
+   }
+  },
+  {
+   "text": "",
+   "prompt_tokens": 210,
+   "secs": 1.5098257064819336,
+   "timings": null
+  },
+  {
+   "text": " The story is about a lighthouse keeper who is lonely and has no friends. One day, a ship comes to the harbor",
+   "prompt_tokens": 410,
+   "secs": 4.2916834354400635,
+   "timings": {
+    "cache_n": 2,
+    "prompt_n": 408,
+    "prompt_ms": 3515.57,
+    "prompt_per_second": 116.055,
+    "predicted_n": 24,
+    "predicted_ms": 716.858,
+    "predicted_per_second": 33.4794
+   }
+  },
+  {
+   "text": " The story is about a lighthouse keeper who is lonely and has no friends. One day, a storm comes and the lighthouse",
+   "prompt_tokens": 710,
+   "secs": 7.416013717651367,
+   "timings": {
+    "cache_n": 2,
+    "prompt_n": 708,
+    "prompt_ms": 6636.93,
+    "prompt_per_second": 106.676,
+    "predicted_n": 24,
+    "predicted_ms": 745.823,
+    "predicted_per_second": 32.1792
+   }
+  }
+ ],
+ "metrics": [],
+ "device": {
+  "kind": "cpu",
+  "name": null,
+  "attention": null,
+  "gpu_layers": 0,
+  "prefill": null
+ }
+}
