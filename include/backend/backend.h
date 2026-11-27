@@ -46,7 +46,7 @@
  * structs the ops read (Config, TransformerWeights, MoEConfig, and the
  * encoder's) change far more often than anyone would bump this: DvBuild
  * and DvHost's encoder sizes cover them. */
-#define DV_BACKEND_ABI 9
+#define DV_BACKEND_ABI 10
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -138,6 +138,23 @@ typedef struct {
 } DvStep;
 
 typedef enum { DV_ATTN_HEAD = 0, DV_ATTN_GQA = 1 } DvAttention;
+
+/* One prompt chunk for a prefill device (ABI 10, docs/design/npu-openvino.md):
+ * n rows of one sequence at positions pos0 .. pos0 + n - 1 through every
+ * layer. The sequence's KV stays where it is (the host's): the device reads
+ * the past through kv_get and hands the rows' K and V back through kv_put,
+ * both on the caller's thread, inside prefill_begin and prefill_end. */
+typedef struct {
+    int          n, pos0;
+    const float *x;      /* [n][dim] the rows' embeddings */
+    /* Layer l's K (v 0) or V (v 1) at positions [0, pos0) into out, laid out
+     * [n_kv_heads][stride][head_dim] (stride >= pos0; the rest untouched). */
+    void (*kv_get)(void *ud, int l, int v, float *out, int stride);
+    /* Layer l's K or V of the chunk's n rows from src, laid out
+     * [n_kv_heads][stride][head_dim], position pos0 + r at row r. */
+    void (*kv_put)(void *ud, int l, int v, const float *src, int stride);
+    void        *ud;
+} DvPrefill;
 
 /* One run of an encoder's layers (enc_run, ABI 9): rows x [n][dim] of
  * several sequences one after the other, run through layers [l0, l1) of
@@ -237,6 +254,19 @@ typedef struct DvBackendOps {
      * result), 1 when s->aborted stopped it, or -1 on a device error or
      * out of device memory; s->x is unchanged unless it returns 0. */
     int         (*enc_run)(DvEnc *e, const DvEncStep *s);
+
+    /* Prefill devices (ABI 10): a part that runs prompt chunks of one
+     * sequence and keeps no KV (an NPU: docs/design/npu-openvino.md); NULL
+     * in every other backend, whose parts run DvSteps. Created with l0 0,
+     * l1 the layer count and max_rows the largest chunk. prefill_begin
+     * returns 0 when the chunk started, 1 when the part cannot take it now
+     * (no graph compiled yet for its rows or past: run it elsewhere), -1 on
+     * failure. prefill_end waits for it, hands its K and V over (kv_put)
+     * and returns the rows' hidden states after the last layer, before the
+     * final norm, [n][dim], valid until the next begin; NULL on failure.
+     * One chunk in flight per part. */
+    int         (*prefill_begin)(DvPart *p, const DvPrefill *s);
+    const float *(*prefill_end)(DvPart *p);
 } DvBackendOps;
 
 /* 1 when ops' table (a module of an older ABI may have a shorter one)

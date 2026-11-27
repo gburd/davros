@@ -93,6 +93,7 @@ static const DvBackendOps g_ops = {
     cb_begin, cb_end, cb_set_attention, cb_attention, cb_busy, cb_same_kernel_rows,
     cb_device_driver, cb_device_host_memory, cb_device_free,
     cb_enc_create, cb_enc_free, cb_enc_memory, cb_enc_run,
+    NULL, NULL,   /* no prefill ops */
 };
 
 __attribute__((visibility("default")))

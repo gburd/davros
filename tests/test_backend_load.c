@@ -114,6 +114,8 @@ static void test_loader(void) {
                 "the message names the other build");
     TEST_ASSERT(ok && dv_op_has(cpu, device_driver), "this ABI's tables have the op");
     TEST_ASSERT(old && !dv_op_has(old, enc_create) && !dv_op_has(old, enc_run), "its missing encoder ops: absent");
+    TEST_ASSERT(old && !dv_op_has(old, prefill_begin), "its missing prefill op is absent");
+    TEST_ASSERT(!dv_op_has(dv_backend_cpu(), prefill_begin), "the CPU has no prefill op");
 }
 
 /* Copies src to dst (or writes `bytes` there when src is NULL). Returns 0. */
