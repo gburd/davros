@@ -274,7 +274,8 @@ start_server "$MODEL" --parallel "$N" --queue-size 8 --kv-offload "$TMP/kv" || e
 blk=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["parallel"]["kv_block_tokens"])')
 # The mapping is visible in Linux's /proc/<pid>/maps; elsewhere only the
 # block size and the replies are checked.
-if [ -r "/proc/$SERVER_PID/maps" ]; then
+# (Git Bash on Windows has a /proc/<pid>/maps without the native mappings.)
+if [ -r "/proc/$SERVER_PID/maps" ] && [ ! -e "/proc/$SERVER_PID/winpid" ]; then
     mapped=$(grep -c "$TMP/kv/davros-kv-" "/proc/$SERVER_PID/maps" 2>/dev/null)
 else
     mapped="n/a"
@@ -426,8 +427,8 @@ KH = kv.get(a + '.attention.head_count_kv', H); D = kv[a + '.embedding_length'] 
 print(L * KH * D * 4 * 2)
 PY
 )
-# MemAvailable is Linux's: elsewhere this check is skipped.
-if [ -r /proc/meminfo ]; then
+# MemAvailable is Linux's: elsewhere (Git Bash's /proc/meminfo lacks it) this check is skipped.
+if grep -q '^MemAvailable:' /proc/meminfo 2>/dev/null; then
 avail=$(awk '/MemAvailable/{print $2 * 1024}' /proc/meminfo)
 frac=$(python3 -c "print('%.6f' % (1.5 * 1024 * $kvb / $avail))")
 timeout 120 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --parallel 2 --engines 2 \
