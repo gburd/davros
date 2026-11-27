@@ -1,0 +1,84 @@
+{
+ "start_s": 0.5425903797149658,
+ "graphs_s": 0.5425994396209717,
+ "results": [
+  {
+   "text": " Paris. Paris is the largest city in France and the capital of the French department of department FRANCE.\n\n",
+   "prompt_tokens": 5,
+   "secs": 0.46677279472351074,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 5,
+    "prompt_ms": 137.115,
+    "prompt_per_second": 36.4657,
+    "predicted_n": 24,
+    "predicted_ms": 313.187,
+    "predicted_per_second": 76.6315
+   }
+  },
+  {
+   "text": " The ship is a 19th century sailing ship that was built in the 1850s. The",
+   "prompt_tokens": 70,
+   "secs": 1.386296033859253,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 70,
+    "prompt_ms": 1055.77,
+    "prompt_per_second": 66.3026,
+    "predicted_n": 24,
+    "predicted_ms": 315.29,
+    "predicted_per_second": 76.1205
+   }
+  },
+  {
+   "text": " The fog is a thick layer of fog that forms over the ocean. The fog is a thick layer of fog that forms",
+   "prompt_tokens": 210,
+   "secs": 3.1709394454956055,
+   "timings": {
+    "cache_n": 2,
+    "prompt_n": 208,
+    "prompt_ms": 2777.84,
+    "prompt_per_second": 74.8784,
+    "predicted_n": 24,
+    "predicted_ms": 369.542,
+    "predicted_per_second": 64.9452
+   }
+  },
+  {
+   "text": " The story is about a young woman who is a lighthouse keeper. She is a skilled lighthouse keeper and she is very skilled",
+   "prompt_tokens": 410,
+   "secs": 6.15713357925415,
+   "timings": {
+    "cache_n": 2,
+    "prompt_n": 408,
+    "prompt_ms": 5653.01,
+    "prompt_per_second": 72.1739,
+    "predicted_n": 24,
+    "predicted_ms": 484.384,
+    "predicted_per_second": 49.5475
+   }
+  },
+  {
+   "text": " The story is about a man who is a fisherman who goes to sea to find a shipwreck. He is a man",
+   "prompt_tokens": 710,
+   "secs": 10.724663257598877,
+   "timings": {
+    "cache_n": 2,
+    "prompt_n": 708,
+    "prompt_ms": 10195.3,
+    "prompt_per_second": 69.4438,
+    "predicted_n": 24,
+    "predicted_ms": 512.664,
+    "predicted_per_second": 46.8143
+   }
+  }
+ ],
+ "metrics": [],
+ "device": {
+  "kind": "cpu",
+  "name": null,
+  "attention": null,
+  "gpu_layers": 0,
+  "prefill": null
+ }
+}

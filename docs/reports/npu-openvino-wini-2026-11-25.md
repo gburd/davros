@@ -85,6 +85,23 @@ f32 precision hint ("Supported values: f16, i8"), so that part cannot be removed
 Q4_0 has no unrounded-activation kernel on the CPU; the same comparison through `ov_prefill`
 gives a hidden-state cosine of 0.9994 there (arnold), so the story is likely the same.
 
+Could the CPU-only server agree with the NPU server more often if its own prompt rows ran on
+unrounded activations, decode staying on 8-bit ones? Measured with an experiment build (not in
+the branch: `DAVROS_EXP_PREFILL_F32ACT`, steps of prompt rows only), the five `srvcmp.py` prompts,
+wini under the lock (`text/f1b*.json`):
+
+| CPU-only server's text equal to the NPU server's, of the prompts that reach the NPU | 8-bit prefill (as shipped) | F32-activation prefill |
+|---|---|---|
+| SmolLM2-135M Q8_0 (70, 210, 410, 710 tokens) | 1 of 4 | 2 of 4 |
+| SmolLM2-1.7B Q8_0 (70, 210, 410, 710 tokens) | 3 of 4 | 3 of 4 (a different one) |
+| CPU-only prefill time, 710 tokens: 135M / 1.7B | 3.4 s / 35.1 s | 10.2 s / 128.5 s |
+
+One more prompt in eight agrees, at 3-3.7 times the CPU-only server's prompt time; decode speed
+is unchanged (it stays on 8-bit activations). The 5-token prompt, which never reaches the NPU,
+changes text on the 135M under F32 prefill, so the change would also move every CPU-only answer.
+That is not a clear gain, so the CPU path keeps its 8-bit prefill and the difference is
+documented instead (`--help`, the start-up line, the CHANGELOG).
+
 ## Serving
 
 `bench_ov.py` (the stdlib client of the 2026-11-24 Windows run, extended with a prompt-token

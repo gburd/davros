@@ -151,8 +151,9 @@ what the code does.
   prompts (2 of 5 as shipped), and on 5 of 5 for Llama-3.2-1B Q8_0 with OpenVINO's CPU plugin.
   The smaller one is the NPU's f16 (its plugin refuses an f32 precision hint): on SmolLM2-1.7B
   Q8_0 3 of 4 prompts match either way, a different one differing, so there the f16 decides some
-  near ties too. Short prompts (under 32 tokens) never reach the device. Measurements:
-  `docs/reports/npu-openvino-wini-2026-11-25.md`.
+  near ties too. Short prompts (under 32 tokens) never reach the device. Running the CPU-only
+  server's prompt rows on unrounded activations was measured and not kept: one more prompt in
+  eight agrees, at 3-3.7x its prompt time. Measurements: `docs/reports/npu-openvino-wini-2026-11-25.md`.
 - **Completion.** `prefill_end` blocks the device thread in `ov_infer_request_wait_for`, as the
   plan below says for Windows; no fence fd.
 - **Compiling beside serving.** The NPU's compiler runs on the CPU. A compile runs at idle
