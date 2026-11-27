@@ -333,8 +333,9 @@ const char *tn_cpu_best_backend_name(const TnCpuFeatures *f) {
     if (f->avx512f)    return "AVX-512F";
     if (f->avx2)       return "AVX2";
 
-    /* ARM priority: DOTPROD > NEON > Scalar */
-    if (f->arm_dotprod) return "NEON+dotprod";
+    /* ARM priority: DOTPROD > NEON > Scalar. The dotprod kernels exist only
+     * when the compiler targets it (MSVC has no flag for it). */
+    if (f->arm_dotprod && TN_HAS_ARM_DOTPROD) return "NEON+dotprod";
     if (f->neon)        return "NEON";
 
     if (f->rvv)         return "RVV";
