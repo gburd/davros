@@ -15,6 +15,9 @@
 #include <sys/types.h>
 #include <sys/sysctl.h>
 #endif
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 
 #if TN_WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -199,14 +202,27 @@ tn_i64 tn_get_host_free_ram(void) {
     if (got > 0 && page_size > 0) return pages_avail * (tn_i64)page_size;
   }
 #endif
-  /* Fallback: use page count * page size.
-   * _SC_AVPHYS_PAGES (free pages) is Linux/glibc; on macOS use _SC_PHYS_PAGES
-   * (total) as a conservative over-estimate — the vm_stat path above is the
-   * accurate macOS path, so reaching here means vm_stat also failed. */
+#if defined(__APPLE__)
+  /* macOS has neither /proc/meminfo nor _SC_AVPHYS_PAGES, so the fallback
+   * below reported all of RAM as free (2026-11-27, M4: 24576 MiB of 24).
+   * Free, inactive and purgeable pages are what vm_stat and Activity
+   * Monitor count as available; speculative pages are inside free. */
+  {
+    vm_statistics64_data_t vs;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vs, &n) == KERN_SUCCESS) {
+      tn_i64 pages_avail = (tn_i64)vs.free_count + (tn_i64)vs.inactive_count + (tn_i64)vs.purgeable_count;
+      long page_size = sysconf(_SC_PAGESIZE);
+      if (page_size > 0) return pages_avail * (tn_i64)page_size;
+    }
+  }
+#endif
+  /* Fallback: page count * page size. _SC_AVPHYS_PAGES (free pages) is
+   * Linux/glibc; elsewhere _SC_PHYS_PAGES is total, not free. */
 #if defined(_SC_AVPHYS_PAGES)
   long pages = sysconf(_SC_AVPHYS_PAGES);
 #else
-  long pages = sysconf(_SC_PHYS_PAGES);  /* macOS fallback — total, not free */
+  long pages = sysconf(_SC_PHYS_PAGES);
 #endif
   long page_size = sysconf(_SC_PAGESIZE);
   if (pages > 0 && page_size > 0) {

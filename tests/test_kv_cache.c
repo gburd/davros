@@ -29,6 +29,9 @@
 #if defined(__linux__)
 #include <sys/stat.h>
 #endif
+#if defined(__APPLE__)
+#include <unistd.h>
+#endif
 
 #include <math.h>
 #include <stdlib.h>
@@ -450,6 +453,14 @@ static void test_get_free_ram(void) {
    * so allow 5%; test_cgroup_mem_room checks the min() on fixtures. */
   tn_i64 host = tn_get_host_free_ram();
   TEST_ASSERT(host > 0 && ram <= host + host / 20, "free RAM does not exceed the host's");
+#if defined(__APPLE__)
+  /* macOS (2026-11-27): free RAM comes from the Mach VM counters; before
+   * the fix it was _SC_PHYS_PAGES * page size, all of physical memory. */
+  {
+    long long phys_mac = (long long)sysconf(_SC_PHYS_PAGES) * (long long)sysconf(_SC_PAGESIZE);
+    TEST_ASSERT(ram < phys_mac, "macOS: free RAM is less than physical RAM");
+  }
+#endif
 #if defined(__FreeBSD__)
   /* FreeBSD (2026-11-25): free RAM comes from the vm.stats free, inactive
    * and laundry page counts, and is never all of physical memory, which a
