@@ -150,6 +150,7 @@ it. "Not planned" is a decision, not a gap in this list.
 | NPUs (Intel OpenVINO, AMD XDNA, Apple ANE) | 5.7 |
 | Several GPUs per model (layers over devices, tensor parallel); multi-host tensor parallel | 5.6 |
 | macOS builds (FreeBSD, illumos and riscv64 done 2026-11-25) | Stage 4 items 1, 5 |
+| An AVX-512 run of the released binary's AVX-512 kernel copy (x86 without AVX2 done 2026-11-26: the release binary carries baseline, AVX2 and AVX-512 copies and a start-up CPU check) | Stage 4 item 1 |
 | CUDA on Windows; the Windows e2e and POSIX-only tests (Vulkan on the Arc and FreeBSD's Radeon done) | Stage 4 items 3, 6 |
 | DeepSeek-V3/R1, Kimi-K2, GLM, Llama 4, Qwen3-Next, Gemma 1/3n/4, PhiMoE, Command-R, OLMo, Granite, Falcon, StarCoder2 | 5.9 (the cannot-run table above names each block) |
 | Mamba hybrids other than Nemotron-H (Falcon-H1, Granite-4, Zamba2, Jamba, RWKV, LFM2) | 5.9 (B17, B18) |

@@ -37,8 +37,12 @@ make demo   # builds, downloads SmolLM2-135M, prints "The capital of France is P
 ```
 
 You need GCC or Clang (with its C++ compiler, for the chat-template parser), make, pthreads and
-libm. GGUF models need a CPU with at least AVX2 on x86; BitNet runs on any x86-64-v2 CPU. Installer options, manual install and
-`davros config` (saved settings): [docs/INSTALL.md](docs/INSTALL.md).
+libm. Every model runs on any x86-64-v2 CPU (2009 and later). The released binary carries its model
+kernels for AVX-512, AVX2 and the x86-64-v2 baseline and runs the one the CPU supports
+(`davros --version` names it); below AVX2 they run several times slower. A binary built with
+`make release` uses the build host's instructions and refuses to start on a CPU without them.
+Installer options, manual install and `davros config` (saved settings):
+[docs/INSTALL.md](docs/INSTALL.md).
 
 From source, davros builds and passes its tests on Linux (x86-64, aarch64, and riscv64 with
 vector kernels), FreeBSD 15 (clang, `gmake`; Vulkan through Mesa), illumos (gcc, `gmake`), and
