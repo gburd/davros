@@ -1069,7 +1069,7 @@ static void three_part_phase(PrefixCache *pc) {
     }
     for (int i = 2; i >= 0; i--) {
         if (part[i]) cpu->part_free(part[i]);
-        if (dev[i]) cpu->close(dev[i]);
+        if (dev[i]) (cpu->close)(dev[i]);
     }
     cpu_backend_set_pool(NULL);
     threadpool_destroy(pools[1]);

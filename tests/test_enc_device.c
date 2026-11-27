@@ -284,6 +284,6 @@ int main(void) {
     }
     free(paths);
     threadpool_destroy(tp);
-    ops->close(dv);
+    (ops->close)(dv);
     TEST_SUMMARY();
 }

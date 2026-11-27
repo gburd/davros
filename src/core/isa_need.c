@@ -27,10 +27,12 @@ uint32_t tn_isa_needed(void) {
 #if defined(__AVX__)
     m |= TN_ISA_AVX;
 #endif
-#if defined(__F16C__)
+/* MSVC's /arch:AVX2 defines only __AVX2__, and emits FMA and F16C
+ * instructions with it. */
+#if defined(__F16C__) || (defined(_MSC_VER) && defined(__AVX2__))
     m |= TN_ISA_F16C;
 #endif
-#if defined(__FMA__)
+#if defined(__FMA__) || (defined(_MSC_VER) && defined(__AVX2__))
     m |= TN_ISA_FMA;
 #endif
 #if defined(__BMI__)
