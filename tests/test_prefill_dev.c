@@ -39,11 +39,17 @@
  *   6. a device that declines every chunk (its graphs compiling), then the
  *      same prompts once it is ready;
  *   7. a CPU-only core reuses as much as before (its cached-token counts
- *      are not cut to chunk boundaries).
+ *      are not cut to chunk boundaries);
+ *   8. a pool of one context for the four requests, so some are preempted
+ *      and recompute their KV (their prompt rows on the device again):
+ *      the text equals a cold device run's;
+ *   9. a request cancelled while its chunk is the step's device chunk
+ *      ends cancelled, and the others' text is unchanged.
  */
 #include "test_harness.h"
 #include "cli/model_load.h"
 #include "engine/batch_core.h"
+#include "kv_cache/kv_strategy.h"
 #include "math/simd_dispatch.h"
 #include "speculative/spec_scratch.h"
 #include "threading/thread_pool.h"
@@ -153,12 +159,18 @@ static void fake_free(DvPart *p) {
 
 /* A batch core of N slots, paged (KV blocks of 16, the block cache on) or
  * contiguous, with part as its prefill device (NULL: none). */
+static long long g_budget;   /* the next core()'s kv_budget_tokens (0: no limit) */
+static int g_cancel = -1;    /* run(): abort this job once its first device chunk began */
+static int g_reason[N];      /* run(): each job's finish reason */
+static int g_max_tok = MAX_TOK;   /* run(): tokens each job generates */
+
 static BatchCore *core(int paged, DvPart *part, PrefixCache *pc, int min_rows) {
     prefix_cache_init(pc, M.state->max_seq_len);
     BatchCoreOptions o;
     memset(&o, 0, sizeof(o));
     o.n_slots = N; o.max_batch_rows = 128; o.groups = 1;
     o.kv_block_size = paged ? 16 : -1;
+    o.kv_budget_tokens = g_budget;
     if (part) {
         o.prefill_ops = &g_fake;
         o.prefill_part = part;
@@ -180,7 +192,8 @@ static void run(BatchCore *bc, int n, char prompts[][2048], char text[N][1024], 
     for (int i = 0; i < n; i++) {
         memset(&jobs[i], 0, sizeof(jobs[i]));
         gen_params_default(&gp[i]);
-        gp[i].max_tokens = MAX_TOK;
+        gp[i].max_tokens = g_max_tok;
+        gp[i].ignore_eos = g_max_tok > MAX_TOK;   /* case 8: every job runs its full length */
         gp[i].sampler.temperature = 0.0f;
         memset(&st[i], 0, sizeof(st[i]));
         gp[i].stats = &st[i];
@@ -193,8 +206,13 @@ static void run(BatchCore *bc, int n, char prompts[][2048], char text[N][1024], 
         batch_core_add(bc, &jobs[i]);
     }
     int finished = 0;
+    long long rows0 = batch_core_prefill_rows(bc);
     for (int it = 0; finished < n && it < 10000; it++) {
         batch_core_iterate(bc);
+        if (g_cancel >= 0 && g_cancel < n && batch_core_prefill_rows(bc) > rows0) {
+            atomic_store(&ab[g_cancel], 1);   /* the first device chunk ran: stop that job */
+            g_cancel = -1;
+        }
         for (int i = 0; i < n; i++) {
             BatchCoreJob *j = &jobs[i];
             size_t used = strlen(text[i]);
@@ -211,6 +229,7 @@ static void run(BatchCore *bc, int n, char prompts[][2048], char text[N][1024], 
     for (int i = 0; i < n; i++) {
         if (cached) cached[i] = st[i].cached_tokens;
         if (n_prompt) n_prompt[i] = st[i].prompt_tokens;
+        g_reason[i] = st[i].finish_reason;
         free(jobs[i].out);
         jobs[i].out = NULL;
     }
@@ -326,6 +345,44 @@ static void test_reuse(char prompts[N][2048]) {
         batch_core_destroy(bc);
         prefix_cache_free(&pc);
     }
+
+    /* 8. Preemption: a pool of one context (512 positions, the smallest a
+     * core takes) for four prompts of about 150 tokens that generate 160
+     * each (end of text ignored): the running jobs outgrow it, the newest
+     * is preempted and recomputes. The reference is the same prompts on a
+     * core with room for all four. */
+    static char big[N][1024], tight[N][1024];
+    g_max_tok = 160;
+    bc = core(1, p, &pc, 32);
+    run(bc, N, prompts, big, NULL, NULL);
+    batch_core_destroy(bc);
+    prefix_cache_free(&pc);
+    g_budget = 1;
+    bc = core(1, p, &pc, 32);
+    run(bc, N, prompts, tight, NULL, NULL);
+    long long pre = batch_core_preemptions(bc);
+    printf("  one context (%d positions) for %d requests: %lld preemptions\n", M.state->max_seq_len, N,
+           pre);
+    TEST_ASSERT(pre > 0, "the tight pool preempts");
+    TEST_ASSERT(same(big, tight), "preempted jobs: text == the unbounded core's");
+    batch_core_destroy(bc);
+    prefix_cache_free(&pc);
+    g_budget = 0;
+    g_max_tok = MAX_TOK;
+
+    /* 9. Cancel job 1 once the first device chunk ran: it ends cancelled
+     * (or, if its prompt was the chunk, at the next boundary), the others
+     * keep the cold text. */
+    g_cancel = 1;
+    bc = core(1, p, &pc, 32);
+    run(bc, N, prompts, warm, NULL, NULL);
+    int others = 1;
+    for (int i = 0; i < N; i++) others &= i == 1 || strcmp(warm[i], cold[i]) == 0;
+    TEST_ASSERT(g_reason[1] == GEN_FINISH_CANCELLED, "the cancelled job ends cancelled");
+    TEST_ASSERT(others, "the other jobs' text is unchanged");
+    batch_core_destroy(bc);
+    prefix_cache_free(&pc);
+    g_cancel = -1;
     fake_free(p);
 }
 
@@ -336,6 +393,12 @@ int main(void) {
     FILE *f = fopen(path, "rb");
     if (!f) { printf("  (no model at %s; set DAVROS_TEST_MODEL) skipped\n", path); TEST_SUMMARY(); }
     fclose(f);
+    /* A 512-position context: case 8's pool of one context is then smaller
+     * than four requests of about 320 positions. */
+    KVStrategyOptions ko;
+    memset(&ko, 0, sizeof(ko));
+    ko.ctx_size = 512;
+    kv_strategy_set_options(&ko);
     TP = threadpool_create(4);
     memset(&M, 0, sizeof(M));
     if (load_gguf_model(&M, path, true, 512, TP, false) != TN_OK ||
