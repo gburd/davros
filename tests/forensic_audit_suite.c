@@ -176,6 +176,7 @@ void test_security_weight_oob_read(void) {
     fflush(stdout);
     
     Config cfg;
+    memset(&cfg, 0, sizeof(cfg));
     cfg.dim = 64;
     cfg.hidden_dim = 128;
     cfg.n_layers = 1;
@@ -190,6 +191,7 @@ void test_security_weight_oob_read(void) {
     if (!mal_data) return;
     
     TransformerWeights w;
+    memset(&w, 0, sizeof(w));
     weights_alloc_pointers(&w, &cfg);
     
     // This SHOULD ideally return TN_ERR_INVALID_WEIGHTS *safeley*

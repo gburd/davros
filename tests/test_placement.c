@@ -12,6 +12,18 @@
 
 #include <math.h>
 
+/* Field by field: a struct copy need not keep padding, so memcmp is not
+ * a test of what the cache stores. */
+static int cmp_eq(const PlacementCmp *x, const PlacementCmp *y) {
+    return x->a == y->a && x->b == y->b && x->gain == y->gain && x->spread == y->spread && x->need == y->need &&
+           x->won == y->won;
+}
+
+static int choice_eq(const PlacementChoice *x, const PlacementChoice *y) {
+    return x->pick == y->pick && cmp_eq(&x->cpu, &y->cpu) && cmp_eq(&x->data, &y->data) && x->tps[0] == y->tps[0] &&
+           x->tps[1] == y->tps[1] && x->tps[2] == y->tps[2] && x->cpu_rows == y->cpu_rows && x->rounds == y->rounds;
+}
+
 static void test_cost_fit(void) {
     /* 4 layers 10 ms, 12 layers 26 ms: 2 ms a layer, 2 ms fixed. */
     PlacementCost c = placement_cost_fit(4, 0.010, 12, 0.026);
@@ -577,7 +589,7 @@ static void test_cache(void) {
     TEST_ASSERT(placement_cache_save(got_dir, key, &e) == 0, "saved");
     memset(&back, 0, sizeof(back));
     TEST_ASSERT(placement_cache_load(got_dir, key, 4, &back) == 1, "a hit");
-    TEST_ASSERT(memcmp(&back.choice, &e.choice, sizeof(e.choice)) == 0 && back.t1[1] == e.t1[1] &&
+    TEST_ASSERT(choice_eq(&back.choice, &e.choice) && back.t1[1] == e.t1[1] &&
                 back.tn[0] == e.tn[0] && back.drag[1] == e.drag[1] && back.probe_rows == 4,
                 "the entry comes back exactly");
     TEST_ASSERT(placement_cache_load(got_dir, key ^ 1, 4, &back) == 0, "another key: a miss");

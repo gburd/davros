@@ -44,6 +44,7 @@
 #include "tokenizer/tokenizer_gguf.h"
 
 #include <xtc.h>
+#include <xtc_accel.h>
 #include <xtc_app.h>
 #include <xtc_proc.h>
 
@@ -1053,7 +1054,11 @@ static void three_part_phase(PrefixCache *pc) {
         int64_t ns, jobs[3];
         for (int d = 0; d < 3; d++) device_worker_busy(SH.device[d], &ns, &jobs[d]);
         TEST_ASSERT(jobs[0] > 0 && jobs[1] > 0 && jobs[2] > 0, "three parts: every device thread ran steps");
-        TEST_ASSERT(atomic_load(&SH.fence_waits) > 0, "three parts: the last part's stages went through the engine's fence waiter");
+        /* Without libxtc's accel support (davros builds it on Linux only)
+         * the device thread waits for the fence itself. */
+        if (xtc_accel_wait_fence(-1, 0) != XTC_E_NOSYS)
+            TEST_ASSERT(atomic_load(&SH.fence_waits) > 0,
+                        "three parts: the last part's stages went through the engine's fence waiter");
         for (int d = 0; d < 3; d++) device_worker_stop_join(SH.device[d]);
         engine_shared_fini(&SH);
         batch_core_destroy(SH.core);
