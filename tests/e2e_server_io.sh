@@ -239,8 +239,11 @@ seg=$(ls -t "$TMP/state/traces"/xtc-tail-*.d9 2>/dev/null | head -1)
 n_seg=$(ls "$TMP/state/traces"/xtc-tail-*.d9 | wc -l | tr -d " ")
 modes=$(python3 -c 'import os, sys; print(" ".join(sorted({"%o" % (os.stat(f).st_mode & 0o777) for f in sys.argv[1:]})) + " ")' \
         "$TMP/state/traces"/xtc-tail-*.d9)
-[ "$n_seg" = 8 ] && [ "$modes" = "600 " ] && [ -e "$seg" ] \
-    && pass "trace segments: newest 8 kept, mode 0600" || fail "trace segments: $n_seg kept, modes $modes"
+want_modes="600 "
+# Windows has no 0600 mode: there the modes are not checked.
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) want_modes=$modes;; esac
+[ "$n_seg" = 8 ] && [ "$modes" = "$want_modes" ] && [ -e "$seg" ] \
+    && pass "trace segments: newest 8 kept, modes ${modes% }" || fail "trace segments: $n_seg kept, modes $modes"
 # The hang watchdog spills it too: one request is one device job without
 # --parallel, so a long one passes --step-timeout 1; the server exits 70.
 export DAVROS_STATE_DIR="$TMP/state-hang"
