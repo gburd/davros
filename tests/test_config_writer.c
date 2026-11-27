@@ -40,7 +40,7 @@
 #include <unistd.h>
 
 static char g_dir[512];
-static char g_path[300];
+static char g_path[sizeof(g_dir) + 16];   /* g_dir + "/config.toml" */
 static ApiContext *CTX;
 static xtc_app_t *APP;
 static atomic_int g_done, g_ok, g_stop_reader, g_torn, g_reads, g_long_seen, g_driver_done;
