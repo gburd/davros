@@ -397,11 +397,14 @@
 
 ### 2026-11-27 — a 30-hour hang on one ssh to wini
 
-- A `timeout 60 ssh ... | tr | tail` on werk: `timeout` wrapped the remote command's
-  string, but the local pipe never ended when wini dropped mid-session, so the worker sat
-  for 30 hours until the lead killed the processes.
-- Prevention: on wini and wina, `timeout` goes on the ssh itself (`timeout 60 ssh -T ...`),
-  long jobs run detached (wbg.sh) and are polled with a bounded wpoll.sh.
+- A `timeout 60 ssh -T gregb@wini '...' | tr -d '\r' | tail -25` on werk: `timeout`
+  wrapped only ssh. When ssh's child hung on the Windows side, the pipe never reached
+  EOF, so `tr` and `tail` waited for good, and the worker sat for 30 hours until the lead
+  killed the processes.
+- Prevention: `timeout` around the whole pipeline
+  (`timeout 60 bash -c 'ssh ... | tr | tail'`), and ssh with
+  `-o ServerAliveInterval=15 -o ServerAliveCountMax=2`. Long jobs on wini and wina run
+  detached (wbg.sh) and are polled with a bounded wpoll.sh.
 
 ### 2026-11-25 — config and cache saves were POSIX-only, so Windows could not save a config
 
