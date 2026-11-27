@@ -26,10 +26,9 @@
 #include <stddef.h>
 
 typedef struct TnThreadBuf {
-    void               *p;      /* TN_SIMD_ALIGN-aligned, or NULL */
-    size_t              cap;    /* bytes at p */
-    struct TnThreadBuf *next;   /* this thread's registered buffers */
-    int                 registered;
+    void                   *p;      /* TN_SIMD_ALIGN-aligned, or NULL */
+    size_t                  cap;    /* bytes at p */
+    struct TnThreadBufNode *node;   /* the thread-exit hook's record, or NULL */
 } TnThreadBuf;
 
 /* At least `bytes` of scratch from `b`, which must be a TN_THREAD_LOCAL
