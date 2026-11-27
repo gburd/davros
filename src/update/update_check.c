@@ -9,6 +9,12 @@
 #include <string.h>
 #include <time.h>
 
+#if TN_WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #if TN_POSIX
 #include <errno.h>
 #include <fcntl.h>
@@ -309,6 +315,104 @@ static int curl_fetch(const char *url, int timeout_s, const char *ua, char **bod
     int st = 0;
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     if (!buf || over || !WIFEXITED(st) || WEXITSTATUS(st) != 0 || len == 0) {
+        free(buf);
+        return -1;
+    }
+    buf[len] = '\0';
+    *body = buf;
+    return 0;
+}
+#elif TN_WIN32
+/* One argument, quoted for CreateProcess's command-line parser (the CRT's
+ * rules: backslashes before a quote double, the quote is escaped). Returns
+ * 0, or -1 when it does not fit. */
+static int append_arg(char *cmd, size_t cap, size_t *len, const char *arg) {
+    size_t n = *len;
+    if (n && n + 1 < cap) cmd[n++] = ' ';
+    if (n + 1 >= cap) return -1;
+    cmd[n++] = '"';
+    for (const char *p = arg; *p; p++) {
+        size_t bs = 0;
+        while (p[bs] == '\\') bs++;
+        size_t reps = (p[bs] == '"' || p[bs] == '\0') ? 2 * bs : bs;
+        if (n + reps + 3 >= cap) return -1;
+        for (size_t i = 0; i < reps; i++) cmd[n++] = '\\';
+        p += bs;
+        if (*p == '\0') break;
+        if (*p == '"') cmd[n++] = '\\';
+        cmd[n++] = *p;
+    }
+    if (n + 2 >= cap) return -1;
+    cmd[n++] = '"';
+    cmd[n] = '\0';
+    *len = n;
+    return 0;
+}
+
+/* Windows 10 and later ship curl.exe in System32: the same arguments as the
+ * POSIX path, run with CreateProcess (no shell), its stdout on a pipe. */
+static int curl_fetch(const char *url, int timeout_s, const char *ua, char **body) {
+    *body = NULL;
+    char tmo[16], maxsz[24], sys32[MAX_PATH], exe[MAX_PATH + 16];
+    snprintf(tmo, sizeof(tmo), "%d", timeout_s > 0 ? timeout_s : UPDATE_DEFAULT_TIMEOUT_S);
+    snprintf(maxsz, sizeof(maxsz), "%u", UPDATE_MAX_BODY);
+    UINT sl = GetSystemDirectoryA(sys32, sizeof(sys32));
+    if (sl == 0 || sl >= sizeof(sys32)) return -1;
+    snprintf(exe, sizeof(exe), "%s\\curl.exe", sys32);
+    const char *argv[] = {
+        "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+        "--max-time", tmo, "--max-filesize", maxsz,
+        "-H", "Accept: application/vnd.github+json",
+        "-H", "X-GitHub-Api-Version: 2022-11-28",
+        "-A", ua, url, NULL
+    };
+    char cmd[4096];
+    size_t clen = 0;
+    cmd[0] = '\0';
+    for (int i = 0; argv[i]; i++)
+        if (append_arg(cmd, sizeof(cmd), &clen, argv[i]) != 0) return -1;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE rd = NULL, wr = NULL;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return -1;
+    (void)SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileA("NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                             OPEN_EXISTING, 0, NULL);
+    STARTUPINFOA si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nul;
+    si.hStdOutput = wr;
+    si.hStdError = nul;
+    PROCESS_INFORMATION pi;
+    BOOL ok = CreateProcessA(exe, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    CloseHandle(wr);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!ok) { CloseHandle(rd); return -1; }
+    size_t cap = 65536, len = 0;
+    char *buf = (char *)malloc(cap + 1);
+    int over = 0;
+    for (;;) {
+        if (!buf) break;
+        if (len == cap) {
+            if (cap >= UPDATE_MAX_BODY) { over = 1; break; }
+            size_t nc = cap * 2 > UPDATE_MAX_BODY ? UPDATE_MAX_BODY : cap * 2;
+            char *nb = (char *)realloc(buf, nc + 1);
+            if (!nb) { free(buf); buf = NULL; break; }
+            buf = nb;
+            cap = nc;
+        }
+        DWORD got = 0;
+        if (!ReadFile(rd, buf + len, (DWORD)(cap - len), &got, NULL) || got == 0) break;
+        len += got;
+    }
+    CloseHandle(rd);
+    DWORD code = 1;
+    (void)WaitForSingleObject(pi.hProcess, INFINITE);
+    (void)GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    if (!buf || over || code != 0 || len == 0) {
         free(buf);
         return -1;
     }

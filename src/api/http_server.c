@@ -2482,9 +2482,19 @@ static void chat_out_finish(ChatOut *o) {
 static ApiContext *g_fault_ctx;
 static atomic_int g_fault_armed;
 
+/* Page 1, which no process maps (Linux mmap_min_addr, the reserved low
+ * 64 KiB on Windows, __PAGEZERO on macOS): the store is a real SIGSEGV,
+ * and not null, so UBSan's null check does not end the process first.
+ * Read through a volatile, so the compiler sees no constant address to
+ * warn about. */
+static volatile int *volatile g_bad_ptr = (volatile int *)(uintptr_t)4096;
+
+/* A store through g_bad_ptr, not raise(SIGSEGV): on Windows raise() runs
+ * only a CRT signal handler, and the fault guard there is a vectored
+ * exception handler that sees hardware faults. */
 static void test_fault_cb(const char *name, void *user) {
     (void)name; (void)user;
-    if (atomic_exchange(&g_fault_armed, 0)) raise(SIGSEGV);
+    if (atomic_exchange(&g_fault_armed, 0)) *g_bad_ptr = 1;
 }
 
 /* DAVROS_TEST_FAULT=abort or segv: a marked request makes the device
@@ -2496,13 +2506,6 @@ static void test_abort_cb(const char *name, void *user) {
     if (atomic_exchange(&g_fault_armed, 0)) abort();
 }
 
-/* Page 1, which no process maps (Linux mmap_min_addr, the reserved low
- * 64 KiB on Windows, __PAGEZERO on macOS): the store is a real SIGSEGV,
- * and not null, so UBSan's null check does not end the process first.
- * Read through a volatile, so the compiler sees no constant address to
- * warn about. */
-static volatile int *volatile g_bad_ptr = (volatile int *)(uintptr_t)4096;
-
 static void test_segv_cb(const char *name, void *user) {
     (void)name; (void)user;
     if (atomic_exchange(&g_fault_armed, 0)) *g_bad_ptr = 1;
@@ -2513,7 +2516,7 @@ static void test_segv_cb(const char *name, void *user) {
  * For tests/e2e_engine_restart.sh only. */
 static void test_crash_cb(const char *name, void *user) {
     (void)name; (void)user;
-    raise(SIGSEGV);
+    *g_bad_ptr = 1;
 }
 
 static void api_test_fault_arm_if_marked(const char *body) {
