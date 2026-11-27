@@ -256,18 +256,25 @@ DPU 80% of device time, logits cosine 0.999998.
 
 ## Measured (wini, 2026-11-24)
 
-OpenVINO lists `CPU GPU NPU`. All runs at 8 CPU threads; while the first probe ran an MSVC
-build shared the host, so only the second probe row is a fair CPU number.
+OpenVINO lists `CPU GPU NPU`. All runs at 8 CPU threads. These runs were measured under
+Windows power throttling, which `ov_probe` and `ov_prefill` did not opt out of then (they do
+now, as davros does): Windows ran them throttled when started over ssh. While the first probe
+ran an MSVC build shared the host. The re-review of 2026-11-27 timed the same CPU matmul
+through a launcher that opts the process out (`ecooff.exe`, three rounds against three
+throttled ones, wini under the benchmark lock, load 51-53% with Defender scanning): 39.7, 48.4
+and 52.3 ms opted out against 86.8, 90.6 and 99.2 ms throttled, so the quiet-host row's 92.8 ms
+was a throttled number. Its NPU figure was not remeasured.
 
 | What | NPU | davros CPU | Other |
 |---|---|---|---|
-| Q4_0 matmul 256 x 2048 -> 8192 (`ov_probe`), quiet host | 3.27 ms median (2628 GOP/s), rel L2 2.6e-4 | 92.8 ms (93 GOP/s) | |
+| Q4_0 matmul 256 x 2048 -> 8192 (`ov_probe`), quiet host | 3.27 ms median (2628 GOP/s), rel L2 2.6e-4 | 92.8 ms (93 GOP/s) throttled; 40-52 ms opted out (the re-review, 2026-11-27) | |
 | Same, during a build | 7.27 ms | 254 ms | Arc via OpenVINO 19.2 ms, OpenVINO CPU 23.9 ms |
 | SmolLM2-135M Q8_0, 1 layer, 256-row graph (`ov_prefill`) | compile 16 s; 17.2 ms per chunk; worst row cosine 1.000000 | | |
 | SmolLM2-135M Q8_0, 30 layers, 256-row graph | compile 673 s (first time; the blob cache serves later runs); 275 ms per chunk (930 rows/s); last-row argmax ' Paris' as the CPU, logits cosine 0.999995 | 5-row prompt 136 ms | OpenVINO CPU 85 ms per chunk |
 
-The go/no-go below passes on the matmul by 28x. The whole-model graph is slower per row than
-the projections alone suggest (930 rows/s against 78 000 for one matmul's rows): 4394 nodes,
+The go/no-go below passes on the matmul by about 12-16x against the opted-out CPU (28x
+against the throttled one). The whole-model graph is slower per row than the projections
+alone suggest (930 rows/s against 78 000 for one matmul's rows): 4394 nodes,
 the f32 activations between ops and the attention's [heads][C][C] scores are the suspects, not
 measured yet. A 256-row SmolLM2-135M chunk on davros's CPU path has not been timed on the same
 build; that comparison decides whether the module is worth building for small models.
@@ -276,7 +283,8 @@ build; that comparison decides whether the module is worth building for small mo
 
 1. Done: `tools/ov_probe.c` compiles one Q4_0 matmul `[256, 2048] x [2048, 8192]`
    (SmolLM2-1.7B's FFN gate) for the NPU from in-memory IR and times it against davros's CPU
-   Q4_0 matmul on 256 rows, 8 threads. The bar was 2x; it is 28x.
+   Q4_0 matmul on 256 rows, 8 threads. The bar was 2x; it is about 12-16x (3.27 ms against
+   the re-review's opted-out 40-52 ms; 28x against the throttled 92.8 ms).
 2. Done: one layer of SmolLM2-135M Q8_0 against the CPU forward of the same layer.
 3. Done: the whole model's first chunk on the NPU, last-token logits against the CPU.
 4. Done (2026-11-25): the profile (RoPE on the DSP, fixed); the chunk is 9x faster.
