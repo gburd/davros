@@ -45,6 +45,7 @@
 - Prevention: every TU built with ISA flags beyond the baseline is either reached only through a
   run-time CPU check or counted by the start-up check; a new kernel TU goes into `AVX2_TUS`
   (which isa_need.c is part of) or checks the CPU itself.
+
 ### 2026-11-26 — one CUDA out of memory failed every later encoder request
 
 - Review of wip/w5-gpuenc (F1): `cu_enc_run`'s scratch allocation failed once (bge-m3 F32 on a
