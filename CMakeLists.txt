@@ -901,8 +901,16 @@ if(ENABLE_TESTS)
     foreach(FAKE abi size id ok old oldid)
         add_library(davros-fake${FAKE} MODULE tests/modules/backend_fake_module.c)
         target_compile_definitions(davros-fake${FAKE} PRIVATE FAKE_KIND=FAKE_${FAKE})
-        set_target_properties(davros-fake${FAKE} PROPERTIES PREFIX "" SUFFIX ".so"
+        set_target_properties(davros-fake${FAKE} PROPERTIES PREFIX ""
                               LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/test-modules)
+        if(MSVC)
+            # backend.h reaches <pthread.h> (encoder.h, thread_pool.h): libxtc's shims.
+            target_include_directories(davros-fake${FAKE} SYSTEM PRIVATE ${XTC_SRC}/src/inc
+                                       ${XTC_SRC}/src/inc/compat)
+        endif()
+        if(NOT WIN32)
+            set_target_properties(davros-fake${FAKE} PROPERTIES SUFFIX ".so")
+        endif()
         add_dependencies(test_backend_load davros-fake${FAKE})
     endforeach()
     set_tests_properties(test_backend_load PROPERTIES

@@ -49,8 +49,14 @@ struct GrownWeights {
     int                added;
 };
 
+#if defined(_WIN32)
+__declspec(dllexport)
+#endif
 const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi, char *err, size_t err_cap);
 
+#if defined(_WIN32)
+__declspec(dllexport)
+#endif
 const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi, char *err, size_t err_cap) {
     DvBuild mine = DV_BUILD_THIS;
 #if FAKE_KIND == FAKE_abi

@@ -31,9 +31,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
-#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <xtc.h>
+#include <xtc_fs.h>
+
+/* The module file suffix and the DAVROS_BACKEND_PATH separator. */
+#if defined(_WIN32)
+#define MOD_EXT ".dll"
+#define SEP ";"
+#include <direct.h>
+#define getcwd _getcwd
+#define chdir _chdir
+#else
+#define MOD_EXT ".so"
+#define SEP ":"
+#endif
 
 static void test_loader(void) {
     char err[512] = "";
@@ -45,7 +58,7 @@ static void test_loader(void) {
     err[0] = '\0';
     TEST_ASSERT(dv_backend_load("nosuch", err, sizeof(err)) == NULL, "unknown backend fails");
     printf("  unknown: %s\n", err);
-    TEST_ASSERT(strstr(err, "davros-nosuch.so") && strstr(err, "DAVROS_BACKEND_PATH"),
+    TEST_ASSERT(strstr(err, "davros-nosuch" MOD_EXT) && strstr(err, "DAVROS_BACKEND_PATH"),
                 "the message names the module and where it was looked for");
 
     err[0] = '\0';
@@ -132,12 +145,13 @@ static int put_file(const char *dst, const char *src, const char *bytes) {
  *   - with no good module, the error is the first candidate's reason.
  * mods is the directory holding davros-fake*.so. */
 static void test_search(const char *mods) {
-    char root[] = "/tmp/davros_backend_XXXXXX", cwd[4096], p[4096], q[4096];
+    char root[512], cwd[4096], p[4096], q[4096];
+    snprintf(root, sizeof(root), "%s", tn_test_tmp("davros_backend_XXXXXX"));
     if (!mkdtemp(root) || !getcwd(cwd, sizeof(cwd))) { TEST_ASSERT(0, "temp dir"); return; }
     static const char *const sub[4] = { "rel", "a", "b", "c" };
     for (int i = 0; i < 4; i++) {
         snprintf(p, sizeof(p), "%s/%s", root, sub[i]);
-        mkdir(p, 0700);
+        (void)xtc_fs_mkdir(p);
     }
     struct { const char *dir, *name, *from; } files[] = {
         { "rel", "fakerel",   "fakeok" },
@@ -149,8 +163,8 @@ static void test_search(const char *mods) {
     };
     int nf = (int)(sizeof(files) / sizeof(files[0])), ok = 1;
     for (int i = 0; i < nf; i++) {
-        snprintf(p, sizeof(p), "%s/%s/davros-%s.so", root, files[i].dir, files[i].name);
-        snprintf(q, sizeof(q), "%s/davros-%s.so", mods, files[i].from ? files[i].from : "");
+        snprintf(p, sizeof(p), "%s/%s/davros-%s" MOD_EXT, root, files[i].dir, files[i].name);
+        snprintf(q, sizeof(q), "%s/davros-%s" MOD_EXT, mods, files[i].from ? files[i].from : "");
         ok &= put_file(p, files[i].from ? q : NULL, "not a module\n") == 0;
     }
     TEST_ASSERT(ok, "copies of the fake modules");
@@ -165,7 +179,7 @@ static void test_search(const char *mods) {
                 "a relative DAVROS_BACKEND_PATH entry is skipped");
     TEST_ASSERT(chdir(cwd) == 0, "back to the working directory");
 
-    snprintf(p, sizeof(p), "%s/a:%s/b:%s/c", root, root, root);
+    snprintf(p, sizeof(p), "%s/a" SEP "%s/b" SEP "%s/c", root, root, root);
     setenv("DAVROS_BACKEND_PATH", p, 1);
     err[0] = '\0';
     const DvBackendOps *ops = dv_backend_load("fakechain", err, sizeof(err));
@@ -173,10 +187,10 @@ static void test_search(const char *mods) {
                 "a broken and a refused module earlier in the path do not stop the search");
     if (!ops) printf("  chain: %s\n", err);
 
-    snprintf(p, sizeof(p), "%s/a:%s/b", root, root);
+    snprintf(p, sizeof(p), "%s/a" SEP "%s/b", root, root);
     setenv("DAVROS_BACKEND_PATH", p, 1);
     err[0] = '\0';
-    snprintf(q, sizeof(q), "%s/a/davros-fakebad.so", root);
+    snprintf(q, sizeof(q), "%s/a/davros-fakebad" MOD_EXT, root);
     TEST_ASSERT(dv_backend_load("fakebad", err, sizeof(err)) == NULL && strstr(err, q),
                 "nothing loads: the first candidate's reason is reported");
     printf("  none loads: %s\n", err);
@@ -184,7 +198,7 @@ static void test_search(const char *mods) {
     if (saved) setenv("DAVROS_BACKEND_PATH", saved_copy, 1);
     else unsetenv("DAVROS_BACKEND_PATH");
     for (int i = 0; i < nf; i++) {
-        snprintf(p, sizeof(p), "%s/%s/davros-%s.so", root, files[i].dir, files[i].name);
+        snprintf(p, sizeof(p), "%s/%s/davros-%s" MOD_EXT, root, files[i].dir, files[i].name);
         unlink(p);
     }
     for (int i = 0; i < 4; i++) {
@@ -217,7 +231,7 @@ static void test_cpu_whole_model(void) {
     const char *why = d ? ops->supported(d, &M.config, &M.weights, &M.moe_config) : "no device";
     if (why) {
         printf("  (model not batchable: %s) CPU part skipped\n", why);
-        ops->close(d); loaded_model_free(&M); threadpool_destroy(tp);
+        (ops->close)(d); loaded_model_free(&M); threadpool_destroy(tp);
         return;
     }
     enum { ROWS = 6, SEQ = 64 };
@@ -264,7 +278,7 @@ static void test_cpu_whole_model(void) {
     run_state_free(&ref[1]);
     free(want_l);
     ops->part_free(p);
-    ops->close(d);
+    (ops->close)(d);
     cpu_backend_set_pool(NULL);
     loaded_model_free(&M);
     threadpool_destroy(tp);
