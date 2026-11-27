@@ -349,6 +349,41 @@ static int append_arg(char *cmd, size_t cap, size_t *len, const char *arg) {
     return 0;
 }
 
+/* Starts exe with stdin and stderr on nul and stdout on out, and no other
+ * handle.  bInheritHandles alone hands the child every inheritable handle;
+ * the server's sockets are inheritable on Windows, so curl.exe would hold the
+ * listen socket open (and accept on it) after the server died.  The handle
+ * list limits inheritance to the two it names.  Returns TRUE with *pi set. */
+static BOOL spawn_with_handles(const char *exe, char *cmd, HANDLE nul, HANDLE out,
+                               PROCESS_INFORMATION *pi) {
+    HANDLE inherit[2] = { nul, out };
+    SIZE_T asz = 0;
+    (void)InitializeProcThreadAttributeList(NULL, 1, 0, &asz);
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(asz);
+    if (!attrs) return FALSE;
+    if (!InitializeProcThreadAttributeList(attrs, 1, 0, &asz)) {
+        free(attrs);
+        return FALSE;
+    }
+    BOOL ok = UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit,
+                                        sizeof(inherit), NULL, NULL);
+    if (ok) {
+        STARTUPINFOEXA si;
+        memset(&si, 0, sizeof(si));
+        si.StartupInfo.cb = sizeof(si);
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = nul;
+        si.StartupInfo.hStdOutput = out;
+        si.StartupInfo.hStdError = nul;
+        si.lpAttributeList = attrs;
+        ok = CreateProcessA(exe, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                            NULL, NULL, &si.StartupInfo, pi);
+    }
+    DeleteProcThreadAttributeList(attrs);
+    free(attrs);
+    return ok;
+}
+
 /* Windows 10 and later ship curl.exe in System32: the same arguments as the
  * POSIX path, run with CreateProcess (no shell), its stdout on a pipe. */
 static int curl_fetch(const char *url, int timeout_s, const char *ua, char **body) {
@@ -377,15 +412,8 @@ static int curl_fetch(const char *url, int timeout_s, const char *ua, char **bod
     (void)SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     HANDLE nul = CreateFileA("NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                              OPEN_EXISTING, 0, NULL);
-    STARTUPINFOA si;
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = nul;
-    si.hStdOutput = wr;
-    si.hStdError = nul;
     PROCESS_INFORMATION pi;
-    BOOL ok = CreateProcessA(exe, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    BOOL ok = nul != INVALID_HANDLE_VALUE && spawn_with_handles(exe, cmd, nul, wr, &pi);
     CloseHandle(wr);
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
     if (!ok) { CloseHandle(rd); return -1; }
