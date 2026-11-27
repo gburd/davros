@@ -17,9 +17,20 @@
   core/bw_cache.c, update/update_check.c, memory/file_backed.c, kv_cache/kv_disk.c,
   core/platform.h, math/cpu_features.c, threading/cache_probe.c, core/hardware_profile.c,
   core/isa_need.c, api/http_server.c (test faults), tests/*.
-- Measured: wina ARM64 decode SmolLM2-1.7B Q8_0 13.4 tok/s (NEON, was 3-10 scalar); wini x64
-  CPU vs llama.cpp b12211 cpu-x64: davros about half (decode 14.3 vs 27.0); the MSVC build
-  lacks the VNNI Q8_0 kernels (GCC/clang target attributes only).
+- Review fixes: the process opts out of Windows power throttling (EcoQoS) at start-up; the
+  update check's curl.exe inherits only its pipe and NUL; stdout flushed on the Windows
+  --server path; the ISA check counts BMI1/BMI2 for MSVC /arch:AVX2; the banner names a VNNI
+  tier only when the build has its kernels; the Git Bash kill/wait wrappers are gone.
+- Measured (wini, Core Ultra 7 258V, 8 threads, High performance plan on AC, benchlock, 3
+  rounds alternated): SmolLM2-1.7B Q8_0 decode 34.3 tok/s against llama.cpp b12211 cpu-x64
+  30.6 and 14.4 without the opt-out, prefill 119 against 98 and 44; Q4_K_M decode 46.8 against
+  44.9 and 16.8, prefill 147 against 202 and 64. Serving --parallel 16: Q8_0 c1/c4/c16 19.3/
+  28.0/30.0 against 17.4/24.9/27.1, Q4_K_M 25.0/33.4/36.9 against 28.7/42.4/49.4. Every
+  earlier Windows x64 CPU number (the 14.3 vs 27.0 A/B, its serving rows, the 68 tok/s
+  one-thread figure, the OpenVINO report's CPU columns) measured the throttling, not the
+  kernels: the MSVC VNNI Q8_0 kernels gained nothing when prototyped. wina (Snapdragon 8cx Gen
+  3) 1.7B Q8_0 decode 15.2-15.4 tok/s against master's scalar 5.1; EcoQoS applies there too
+  (14.7 with the opt-out against 12.6 without).
 
 ### 2026-11-26 — GGUF models on x86 CPUs without AVX2 (wip/w5-avx)
 
