@@ -943,7 +943,17 @@ and a placement planner decides which device runs which layers and which rows.
     rerankers (3.21); also XLM-R (bge-m3), Jina, NeoBERT, EuroBERT. Today the encoder runs
     post-norm BERT and nomic-bert only; ModernBERT is refused. (M) (**2026-11-25: ModernBERT done** on the CPU with
     tiled attention: a 7000-token rerank 159 to 32 s on 6 threads of an i7-8850H, llama.cpp 30 s.
-    Open: Jina, NeoBERT, EuroBERT, a GPU encoder path.)
+    Open: Jina, NeoBERT, EuroBERT.)
+    (**2026-11-26: encoders on the GPU**: BERT, XLM-RoBERTa, nomic-bert and ModernBERT layers with
+    the rerank and decision heads run on `--device vulkan|cuda|hip` (HIP built, not run), in pieces
+    with the request's deadline and hang-up checks between them, and `/v1/embeddings` keeps its
+    64-input batching on the device. F32 files match the CPU within 3e-7 per embedding value and
+    3e-5 per rerank score; Q8_0 reranker scores differ by up to 5e-2 between GPU and CPU (the GPU
+    is the closer to F32). On a T4 the encoder is 6-32x faster than its 48-vCPU host; on a UHD 630
+    F32 is 2.8x faster than the CPU and Q8_0 1.6x slower. Owed on CUDA: the final tree's
+    test_enc_device and e2e runs and a real out-of-memory. Open: the scratch stays at its peak, no
+    CPU fallback on a GPU out-of-memory, `--placement auto` ignores encoders, and on the CPU a Q8_0
+    document's score depends on its position in a rerank batch (up to 2.2e-2).)
     (**2026-11-26: tiled F16/F32 GEMM** from 8 rows on AVX2, AVX-512 and NEON, in the released
     (dist) binary too, each output bit-identical to `tn_vec_dot`'s order; `/v1/embeddings` runs an
     encoder's inputs in one pass, and a batched input is bit-identical to the same input alone
