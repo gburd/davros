@@ -60,7 +60,8 @@ static TnQ8KActBlock *q8k_buf_ensure(int n_blocks) {
     return (TnQ8KActBlock *)tn_thread_buf(&s_q8k, (size_t)n_blocks * sizeof(TnQ8KActBlock));
 }
 
-/* ── Scalar F16→F32 helper ────────────────────────────────────────────────── */
+/* ── Scalar F16→F32 helper (the NEON path converts with tn_neon_f16_to_f32) ── */
+#if TN_HAS_AVX2 || !TN_HAS_NEON
 static inline float q4k_f16_to_f32(uint16_t h) {
     uint32_t sign = (uint32_t)(h >> 15) << 31;
     uint32_t exp  = (h >> 10) & 0x1f;
@@ -78,6 +79,7 @@ static inline float q4k_f16_to_f32(uint16_t h) {
     }
     float f; memcpy(&f, &bits, 4); return f;
 }
+#endif
 
 /* ── Decode 8 raw integer (scale, min) pairs from sc12[12] ──────────────────── *
  * Only used by dot_q4k_row_q8k's scalar (no-SIMD) fallback below — the AVX2

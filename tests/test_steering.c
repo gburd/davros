@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>   /* mkdtemp on macOS */
 
 #define DIM 4
 #define LAYERS 3
