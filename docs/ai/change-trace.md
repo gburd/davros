@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-27 — Windows beyond the build: every test, e2e under Git Bash, ARM64 NEON (wip/w5-win)
+
+- What: the MSVC test build compiles the library once (an object library: 28,526 steps became
+  under 1,000); all 147 tests build and pass with MSVC on x64 (wini) and ARM64 (wina), with
+  POSIX-only parts skipped by name; config/cache saves, --kv-offload and the update check work
+  on Windows; MSVC ARM64 runs the NEON kernels (TN_HAS_NEON from _M_ARM64) and the hardware
+  profile reads cores, caches and free RAM there; tests/windows/e2e_env.sh runs the e2e
+  scripts under Git Bash.
+- Why: ROADMAP Stage 4 items 3 and 6 (Windows tests, e2e, CPU A/B).
+- Affected: CMakeLists.txt, runtime/file_io (davros_mkdir_parents), config/davros_config.c,
+  core/bw_cache.c, update/update_check.c, memory/file_backed.c, kv_cache/kv_disk.c,
+  core/platform.h, math/cpu_features.c, threading/cache_probe.c, core/hardware_profile.c,
+  core/isa_need.c, api/http_server.c (test faults), tests/*.
+- Measured: wina ARM64 decode SmolLM2-1.7B Q8_0 13.4 tok/s (NEON, was 3-10 scalar); wini x64
+  CPU vs llama.cpp b12211 cpu-x64: davros about half (decode 14.3 vs 27.0); the MSVC build
+  lacks the VNNI Q8_0 kernels (GCC/clang target attributes only).
+
 ### 2026-11-26 — GGUF models on x86 CPUs without AVX2 (wip/w5-avx)
 
 - What: `core/isa_check.c` (built for plain x86-64) refuses before main when the build's global

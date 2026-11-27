@@ -382,6 +382,27 @@
   still failed the next one, 3 of 3 runs. A retry window equal to the other side's release
   timeout ties: give each attempt its own time, and make the default window outlast the release.
 
+### 2026-11-27 — MSVC builds silently lost SIMD paths gated on GCC macros
+
+- On Windows ARM64 the whole build ran scalar kernels ("SIMD backend: Scalar", 10 tok/s on
+  SmolLM2-135M): TN_HAS_NEON keyed only off __ARM_NEON, which MSVC does not define (it
+  defines _M_ARM64). On x64, q8_0_act.c's VNNI kernels are compiled only under GCC/clang
+  target attributes, so the MSVC build runs the AVX2 Q8_0 path on a VNNI CPU while the banner
+  says AVX-VNNI (not fixed). And /arch:AVX2 defines no __FMA__/__F16C__, so the start-up ISA
+  check did not know an MSVC build needs FMA (test_isa_check on wini).
+- Fix: TN_HAS_NEON also from _M_ARM64; tn_isa_needed counts FMA and F16C under MSVC
+  /arch:AVX2; the banner says NEON+dotprod only when the dotprod kernels are compiled in.
+- Prevention: a new `#if defined(__GCC_MACRO__)` gate on a kernel needs its MSVC spelling
+  in the same change, and a Windows build check reads the banner's backend, not only Paris.
+
+### 2026-11-27 — a 30-hour hang on one ssh to wini
+
+- A `timeout 60 ssh ... | tr | tail` on werk: `timeout` wrapped the remote command's
+  string, but the local pipe never ended when wini dropped mid-session, so the worker sat
+  for 30 hours until the lead killed the processes.
+- Prevention: on wini and wina, `timeout` goes on the ssh itself (`timeout 60 ssh -T ...`),
+  long jobs run detached (wbg.sh) and are polled with a bounded wpoll.sh.
+
 ### 2026-11-25 — config and cache saves were POSIX-only, so Windows could not save a config
 
 - `davros_config_save`, `tn_bw_cache_save` and `update_cache_save` each had their own
