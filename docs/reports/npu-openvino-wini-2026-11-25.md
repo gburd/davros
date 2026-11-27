@@ -29,8 +29,8 @@ same as in the first run. The rerun's data is in
 
 The first run used 4 threads because at 8 the CPU path decoded SmolLM2-135M at 4-5 tok/s
 against 45-72 at 4, and this report blamed the LP E-cores for it. That was wrong: the slowdown
-was Windows power throttling (EcoQoS). With davros opted out, 8 threads are faster than 4 on
-this CPU (SmolLM2-135M Q8_0 CLI decode 247-321 tok/s at 8 threads and 272-278 at 4, against
+was Windows power throttling (EcoQoS). With davros opted out, 8 threads are at least as fast
+as 4 on this CPU (SmolLM2-135M Q8_0 CLI decode 247-321 tok/s at 8 threads and 272-278 at 4, against
 59-61 and 156-175 without the opt-out; SmolLM2-1.7B Q8_0 36-38 and 29-33 against 13.5-14.4
 and 17-21). The rerun uses 8 threads; a 4-thread rerun of the SmolLM2-135M Q8_0 prompt table is
 in the rerun's files (`pf135t4-*`): its CPU prefill is 11-17% slower than at 8 threads and its
