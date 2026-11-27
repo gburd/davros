@@ -865,6 +865,17 @@ and a placement planner decides which device runs which layers and which rows.
    0.999995), 275 ms a chunk, first compile 673 s then cached;
    [design](design/npu-openvino.md). Next: profile the graph, a graph taking the KV cache as input,
    the `davros-openvino` module, prefill-only placement.)
+   (**2026-11-27, `--device openvino[:NPU|GPU|CPU]`**: the `davros-openvino` module runs each
+   request's prompt chunks (256 rows) on the Intel NPU while the CPU decodes; 710-token prompt
+   17-43x faster than the CPU on a Core Ultra 7 258V, SmolLM2-135M Q8_0 serving 3.0x at 4
+   requests and 2.3x at one ([report](reports/npu-openvino-wini-2026-11-25.md)). The module
+   writes its own graph cache keyed by graph, device and driver (a warm 1.7B start is ready in
+   17-23 s); prefix reuse is chunk-aligned on a device server, so a cache hit never changes
+   greedy text, and device-computed KV never reaches a CPU-only server. Greedy text can differ
+   from a CPU-only server's: mostly the CPU's 8-bit activation rounding, with the NPU's f16
+   flipping some near ties on 1.7B. Open: NPU decode, splitting a step's rows between NPU and CPU,
+   the planner choosing the NPU, Qwen3 (QK-norm), attention biases and YaRN in the graph, a cache
+   size cap, the NPU on Linux.)
 8. **SSD expert streaming** (ds4 §4.1). Bounded cache of routed experts in RAM or VRAM;
    misses read from the GGUF while the shared expert computes; layer N+1 prefetched while N
    runs during prefill; a hotlist profile preloads the cache at start. Whole-layer prefetch is

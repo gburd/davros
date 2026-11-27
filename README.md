@@ -161,6 +161,8 @@ against master's greedy text and with 4 concurrent requests, nothing more. The o
   (laya's typed questions); ModernBERT matches llama.cpp run with `-fa off` (stock llama-server
   differs in the third decimal), and BERT-family models (bge, XLM-R) follow transformers'
   float32 values; `--encoder-max-tokens` bounds a request on all three encoder routes
+- An Intel NPU backend for prompts (`--device openvino`, built with CMake `-DDAVROS_OPENVINO_DIR=`):
+  the NPU runs each request's prompt, the CPU generates
 - Encoders run on the GPU too: `--device vulkan|cuda` with an embedding, rerank or decision model
 - `POST /v1/embeddings` for embedding models (bge, nomic-embed, Qwen3-Embedding), at most 2048
   inputs and 65536 tokens per request; `--embed` prints a text's vector
