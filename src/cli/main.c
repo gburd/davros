@@ -124,6 +124,22 @@ static void wait_for_shutdown(void) {
     signal(SIGTERM, handle_sigterm);
     while (!g_shutdown_requested) WaitForSingleObject(g_shutdown_event, INFINITE);
 }
+
+/* Opts the whole process, every thread it starts included, out of Windows
+ * power throttling (EcoQoS).  Windows applies it to a process that is not in
+ * the foreground (a server started from a service, a script or ssh), and on
+ * a hybrid CPU such a process runs on the efficiency cores at a low clock:
+ * SmolLM2-1.7B Q8_0 decoded at 14-17 tok/s instead of 37-40 on a Core Ultra
+ * 7 258V (2026-11-27).  Windows before 10 1709 has no such policy and fails
+ * the call, which changes nothing. */
+static void power_throttling_off(void) {
+    PROCESS_POWER_THROTTLING_STATE st;
+    memset(&st, 0, sizeof(st));
+    st.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    st.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    st.StateMask = 0;   /* controlled, and off */
+    (void)SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof(st));
+}
 #endif
 
 /* --perplexity: tokenize the file (BOS-prefixed, no chat template), score it
@@ -507,6 +523,9 @@ static int repl_mode(CliApp *app, void *arg) {
 
 int main(int argc, char **argv) {
     tn_isa_require();   /* also a constructor where the compiler has them */
+#if defined(_WIN32)
+    power_throttling_off();   /* before any thread starts */
+#endif
     {   /* GGUF tensor data is used in host byte order. */
         const char *be = tn_big_endian_host_error();
         if (be) { fprintf(stderr, "%s\n", be); return 1; }
