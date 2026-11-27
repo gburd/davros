@@ -791,7 +791,13 @@ if(DAVROS_OPENVINO_DIR)
     if(NOT WIN32)
         set_target_properties(davros-openvino PROPERTIES SUFFIX ".so")
     endif()
+    # backend.h includes transformer/encoder.h, which includes thread_pool.h:
+    # on Windows its <pthread.h> is libxtc's compat header (include path
+    # only; the module links nothing of davros or libxtc).
     target_include_directories(davros-openvino PRIVATE ${DAVROS_OPENVINO_DIR}/include)
+    if(WIN32)
+        target_include_directories(davros-openvino PRIVATE ${XTC_SRC}/src/inc ${XTC_SRC}/src/inc/compat)
+    endif()
     target_link_libraries(davros-openvino PRIVATE ${OPENVINO_C_LIB} Threads::Threads ${DAVROS_LIBM})
     set(OV_PROBE_LIB_SOURCES ${SOURCES})
     list(FILTER OV_PROBE_LIB_SOURCES EXCLUDE REGEX ".*cli/main\\.c$")
