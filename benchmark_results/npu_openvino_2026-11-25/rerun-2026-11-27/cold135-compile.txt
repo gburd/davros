@@ -1,0 +1,15 @@
+load before: 73 %
+{"start_s": 1.0, "graphs_s": 221.5, "device": {"kind": "cpu", "name": null, "attention": null, "gpu_layers": 0, "prefill": {"kind": "openvino", "name": "Intel(R) AI Boost", "min_rows": 32, "max_rows": 256}}, "metrics": ["davros_prefill_device_seconds_total{name=\"Intel(R) AI Boost\"} 0.260278", "davros_prefill_device_chunks_total 7", "davros_prefill_device_rows_total 1400", "davros_prefill_device_declined_rows_total 0"]}
+5 0.1 ' Paris. Paris is the largest city in France and the second most populous city in the European Union. Paris is known for'
+70 0.16 ' The ship is a 19th century sailing ship that was built in the 1850s. The'
+210 0.13 ' The ship is a small, small-sized, small-sized, small-sized, small-sized, small-'
+410 0.19 ' The story is about a young woman who is a lighthouse keeper. She is a skilled lighthouse keeper who has been tasked to'
+710 0.26 ' The story is about a man who is a fisherman who goes to sea to find a shipwreck. He is a man'
+[openvino] NPU: compiling 5 prompt-chunk graphs (256 rows; past up to 2048) in the background; cache C:\Users\gregb\dvrr\ovcold-20261127160742/openvino
+[openvino] NPU: prompt-chunk graph (256 rows, past 0) ready in 87.9 s (compiled)
+[openvino] NPU: prompt-chunk graph (256 rows, past 256) ready in 27.1 s (compiled)
+[openvino] NPU: prompt-chunk graph (256 rows, past 512) ready in 28.5 s (compiled)
+[openvino] NPU: prompt-chunk graph (256 rows, past 1024) ready in 29.7 s (compiled)
+[openvino] NPU: prompt-chunk graph (256 rows, past 2048) ready in 44.7 s (compiled)
+load after: 9 %
+DONE rc=0 

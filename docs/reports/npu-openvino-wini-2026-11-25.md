@@ -198,7 +198,9 @@ compare its output bits.
 
 Cost, a three-turn chat (a system prompt, a 230-word story, then two short follow-ups, each turn
 the whole history, 32 tokens out), both servers up at once, one request at a time, 3 rounds of 3
-conversations each, rounds alternating which server goes first, wini under the benchmark lock:
+conversations each, rounds alternating which server goes first, wini under the benchmark lock.
+These times were measured under Windows power throttling (the first run's builds, 4 threads)
+and were not rerun with the opt-out:
 
 | turn (prompt tokens) | before: reused, TTFT median (min-max) | after: reused, TTFT median (min-max) |
 |---|---|---|
@@ -206,10 +208,12 @@ conversations each, rounds alternating which server goes first, wini under the b
 | 2 (359-388) | 336-368, 144 ms (118-211) | 256, 62 ms (57-86) |
 | 3 (385-441) | 352-416, 162 ms (69-196) | 256, 67 ms (56-83) |
 
-Turns 2 and 3 reuse less and still start sooner: the rows after the reused part are a device
-chunk now (about 130-185 rows on the NPU, under 30 ms), where before the 20-50 rows past the
-cached part ran on the CPU, which takes longer for them beside its decode. Turn 1 loses the 96
-template tokens it reused before (25 ms). The texts of the two servers agree on 7 of 27 turns:
+Turns 2 and 3 reused less and still started sooner: the rows after the reused part are a
+device chunk now (about 130-185 rows on the NPU, under 30 ms), where before the 20-50 rows past
+the cached part ran on the throttled CPU beside its decode. The opted-out CPU runs those rows
+several times faster, so with the opt-out the "before" column would shrink and turns 2 and 3 may
+no longer start sooner; that was not measured. Turn 1 loses the 96 template tokens it reused
+before (25 ms). The texts of the two servers agree on 7 of 27 turns:
 before the fix a turn's text depended on what the cache held.
 
 ## Startup
@@ -218,10 +222,22 @@ Since the review fixes the module keeps the compiled graphs in its own cache fil
 them at normal priority before it compiles anything at idle priority (design doc, "One graph per
 past length"). The cache below was filled once on wini by a server of the fixed build
 (`DAVROS_OV_COMPILE_THREADS=6`, idle priority, not a measurement); the warm starts ran under the
-benchmark lock, ctx 2048, four threads, `--parallel 4` (the first run's build, under the power
-throttling: load times are I/O and the NPU's, not the CPU's arithmetic). Files in
+benchmark lock, ctx 2048, four threads, `--parallel 4` (the first run's build, measured under
+Windows power throttling). Files in
 [`cache/`](../../benchmark_results/npu_openvino_2026-11-25/cache/) (`warm17.json`,
-`warm135.json`, `fill17.log`, `fill135.log`).
+`warm135.json`).
+
+The compiler runs on the CPU, so the throttling slowed the first compiles. A cold compile with
+the opt-out (the rerun's build, a fresh cache, the default single compiler thread, the benchmark
+lock, load 73% falling to 9%) took 87.9, 27.1, 28.5, 29.7 and 44.7 s for SmolLM2-135M Q8_0's
+five graphs, and its texts equal the rerun's on all five `srvcmp.py` prompts
+([`rerun-2026-11-27/cold135-compile.txt`](../../benchmark_results/npu_openvino_2026-11-25/rerun-2026-11-27/cold135-compile.txt)).
+The 1.7B compile was not rerun. In the rerun the warm graphs were ready 2.5-3.1 s after start on
+SmolLM2-135M Q8_0 (five graphs) and 9.0-11.1 s on SmolLM2-1.7B Q8_0 (four graphs, 2.0-2.5 s
+each; the fifth would take more than half the free RAM), `graphs_s` in `pf135-npu-r*.json` and
+`pf17-npu-r*.json`.
+
+The first run's figures, measured under Windows power throttling:
 
 | | first compile, a graph | warm start: all five graphs ready | before the fix, warm |
 |---|---|---|---|
