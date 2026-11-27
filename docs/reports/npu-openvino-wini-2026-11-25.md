@@ -167,19 +167,34 @@ before the fix a turn's text depended on what the cache held.
 
 ## Startup
 
-| | first compile, a graph | five graphs from the blob cache |
-|---|---|---|
-| SmolLM2-135M Q8_0 | 81-143 s | 4.6-5.1 s |
-| SmolLM2-1.7B Q8_0 | 815-986 s (full speed) | 15.7-21.5 s |
-| SmolLM2-1.7B Q4_0 | 1 372-2 084 s (idle priority, one thread) | 61-111 s each |
+Since the review fixes the module keeps the compiled graphs in its own cache files and loads
+them at normal priority before it compiles anything at idle priority (design doc, "One graph per
+past length"). The cache below was filled once on wini by a server of the fixed build
+(`DAVROS_OV_COMPILE_THREADS=6`, idle priority, not a measurement); the warm starts ran under the
+benchmark lock, ctx 2048, four threads, `--parallel 4`. Files in
+[`cache/`](../../benchmark_results/npu_openvino_2026-11-25/cache/) (`warm17.json`,
+`warm135.json`, `fill17.log`, `fill135.log`).
 
-Loading from the cache is not steady: later starts of the same cached graphs took 12-44 s a
-graph (135M) and 107-194 s (1.7B Q8_0). Each 1.7B blob is 2.7-3.1 GB (20 blobs, 30.4 GB in
-the cache after these runs), and Windows Defender's scanner used about 1.5 cores while they
-loaded; I suspect it scans each blob as it is read, but did not prove it.
+| | first compile, a graph | warm start: all five graphs ready | before the fix, warm |
+|---|---|---|---|
+| SmolLM2-135M Q8_0 | 90-152 s | 2.6 s (0.2-0.7 s a graph) | 33-47 s a graph, 213 s in all |
+| SmolLM2-1.7B Q8_0 | 1 010-1 497 s | 17.4 s and 22.8 s, two starts (2.7-5.6 s a graph) | 106-261 s a graph, 805 s in all |
+| SmolLM2-1.7B Q4_0 (before the fix) | 1 372-2 084 s (idle priority, one thread) | | 61-111 s a graph |
+
+Before the fix the compile thread ran at idle priority for loads as well, and a cached graph that
+`ov_prefill` loads in 0.41 s took 106-261 s inside the server; Defender was not the cause. The
+warm 1.7B start's text equals the earlier NPU runs' on all five `srvcmp.py` prompts.
 
 The server answers at once; until a chunk's graph is ready its prompt runs on the CPU
 (`davros_prefill_device_declined_rows_total`).
+
+Memory on the warm 1.7B start, all graphs ready: working set 7.96 GB, private 4.61 GB; after
+the five prompts, working set 18.1 GB, private 4.61 GB. The working set counts the five mapped
+cache files (about 3.3 GB each), which OpenVINO's NPU plugin keeps reading after the import: an
+experiment that unmapped them after the import lost the device on the first chunk
+(`ZE_RESULT_ERROR_DEVICE_LOST`). Those pages are file-backed and the OS can drop them; the
+private bytes are what the process owns. The review measured 5.66 GB working set and 2.30 GB
+private before the fix, with OpenVINO's own cache.
 
 ## What this does not show
 

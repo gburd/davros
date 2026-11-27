@@ -1,0 +1,90 @@
+{
+ "tag": "warm135",
+ "health_s": 1.0579254627227783,
+ "ready_s": 2.5630760192871094,
+ "mem_ready": {
+  "working_set_mb": 1107,
+  "private_mb": 766,
+  "peak_mb": 1120
+ },
+ "results": [
+  {
+   "text": " Paris. Paris is the largest city in France and the second most populous city in the European Union. Paris is known for",
+   "prompt_tokens": 5,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 5,
+    "prompt_ms": 55.6521,
+    "prompt_per_second": 89.8439,
+    "predicted_n": 24,
+    "predicted_ms": 337.793,
+    "predicted_per_second": 71.0493
+   }
+  },
+  {
+   "text": " The ship is a 19th century sailing ship that was built in the 1850s. The",
+   "prompt_tokens": 70,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 70,
+    "prompt_ms": 101.833,
+    "prompt_per_second": 687.403,
+    "predicted_n": 24,
+    "predicted_ms": 304.793,
+    "predicted_per_second": 78.742
+   }
+  },
+  {
+   "text": " The ship is a small, small-sized, small-sized, small-sized, small-sized, small-",
+   "prompt_tokens": 210,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 210,
+    "prompt_ms": 31.6518,
+    "prompt_per_second": 6634.69,
+    "predicted_n": 24,
+    "predicted_ms": 368.099,
+    "predicted_per_second": 65.1998
+   }
+  },
+  {
+   "text": " The story is about a young woman who is a lighthouse keeper. She is a skilled lighthouse keeper who has been tasked to",
+   "prompt_tokens": 410,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 410,
+    "prompt_ms": 144.211,
+    "prompt_per_second": 2843.05,
+    "predicted_n": 24,
+    "predicted_ms": 383.278,
+    "predicted_per_second": 62.6178
+   }
+  },
+  {
+   "text": " The story is about a man who is a fisherman who goes to sea to find a shipwreck. He is a man",
+   "prompt_tokens": 710,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 710,
+    "prompt_ms": 183.327,
+    "prompt_per_second": 3872.87,
+    "predicted_n": 24,
+    "predicted_ms": 473.661,
+    "predicted_per_second": 50.6691
+   }
+  }
+ ],
+ "mem_after": {
+  "working_set_mb": 1876,
+  "private_mb": 768,
+  "peak_mb": 1876
+ },
+ "log": [
+  "[openvino] NPU: compiling 5 prompt-chunk graphs (256 rows; past up to 2048) in the background; cache C:\\Users\\gregb\\dv5-ov\\cache2/openvino",
+  "[openvino] NPU: prompt-chunk graph (256 rows, past 0) ready in 0.7 s (loaded from the cache)",
+  "[openvino] NPU: prompt-chunk graph (256 rows, past 256) ready in 0.2 s (loaded from the cache)",
+  "[openvino] NPU: prompt-chunk graph (256 rows, past 512) ready in 0.2 s (loaded from the cache)",
+  "[openvino] NPU: prompt-chunk graph (256 rows, past 1024) ready in 0.2 s (loaded from the cache)",
+  "[openvino] NPU: prompt-chunk graph (256 rows, past 2048) ready in 0.2 s (loaded from the cache)"
+ ]
+}

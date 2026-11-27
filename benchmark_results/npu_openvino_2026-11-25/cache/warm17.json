@@ -1,0 +1,82 @@
+{
+ "tag": "warm17",
+ "health_s": 2.8277580738067627,
+ "ready_s": 17.395399808883667,
+ "mem_ready": {
+  "working_set_mb": 7957,
+  "private_mb": 4606,
+  "peak_mb": 9145
+ },
+ "results": [
+  {
+   "text": " Paris.\nThe capital of France is Paris.\nThe capital of France is Paris.\nThe capital of France is",
+   "prompt_tokens": 5,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 5,
+    "prompt_ms": 315.393,
+    "prompt_per_second": 15.8532,
+    "predicted_n": 24,
+    "predicted_ms": 3039.84,
+    "predicted_per_second": 7.89515
+   }
+  },
+  {
+   "text": " The story is about a ship that is caught in a storm. The ship is rocked by the waves and the lantern",
+   "prompt_tokens": 70,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 70,
+    "prompt_ms": 1268.45,
+    "prompt_per_second": 55.1853,
+    "predicted_n": 24,
+    "predicted_ms": 2668.52,
+    "predicted_per_second": 8.99374
+   }
+  },
+  {
+   "text": "",
+   "prompt_tokens": 210,
+   "timings": null
+  },
+  {
+   "text": " The story is about a lighthouse keeper who is lonely and has no friends. One day, a ship comes to the harbor",
+   "prompt_tokens": 410,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 410,
+    "prompt_ms": 1373.76,
+    "prompt_per_second": 298.452,
+    "predicted_n": 24,
+    "predicted_ms": 3182.97,
+    "predicted_per_second": 7.54014
+   }
+  },
+  {
+   "text": " The story is about a lighthouse keeper who is lonely and has no friends. One day, a storm comes and the lighthouse",
+   "prompt_tokens": 710,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 710,
+    "prompt_ms": 1705.42,
+    "prompt_per_second": 416.32,
+    "predicted_n": 24,
+    "predicted_ms": 3292.31,
+    "predicted_per_second": 7.28971
+   }
+  }
+ ],
+ "mem_after": {
+  "working_set_mb": 18064,
+  "private_mb": 4608,
+  "peak_mb": 18064
+ },
+ "log": [
+  "[openvino] NPU: compiling 5 prompt-chunk graphs (256 rows; past up to 2048) in the background; cache C:\\Users\\gregb\\dv5-ov\\cache2/openvino",
+  "[openvino] NPU: prompt-chunk graph (256 rows, past 0) ready in 3.8 s (loaded from the cache)",
+  "[openvino] NPU: prompt-chunk graph (256 rows, past 256) ready in 2.7 s (loaded from the cache)",
+  "[openvino] NPU: prompt-chunk graph (256 rows, past 512) ready in 2.8 s (loaded from the cache)",
+  "[openvino] NPU: prompt-chunk graph (256 rows, past 1024) ready in 2.9 s (loaded from the cache)",
+  "[openvino] NPU: prompt-chunk graph (256 rows, past 2048) ready in 3.2 s (loaded from the cache)"
+ ]
+}
