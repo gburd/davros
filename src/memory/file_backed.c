@@ -82,7 +82,74 @@ void file_backed_prefetch(const void *p, size_t len) {
     posix_madvise((void *)a, (size_t)(e - a), POSIX_MADV_WILLNEED);
 }
 
-#else /* !TN_POSIX */
+#elif TN_WIN32
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <stdint.h>
+
+/* The Windows form: a temp file opened FILE_FLAG_DELETE_ON_CLOSE (the
+ * unlink of the POSIX form), sized with SetFileInformationByHandle's
+ * allocation info so the disk blocks are reserved now (a write past a full
+ * disk would fault the mapping later), then mapped read-write. The file
+ * goes when the mapping and the section are released, or the process
+ * exits. */
+TernaryError file_backed_alloc(FileBacked *fb, const char *dir, size_t bytes) {
+    if (!fb || !dir || !*dir || bytes == 0) return TN_ERR_INVALID_ARGS;
+    memset(fb, 0, sizeof(*fb));
+    char path[MAX_PATH];
+    if (GetTempFileNameA(dir, "dkv", 0, path) == 0) return TN_ERR_FILE_OPEN;
+    HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE | DELETE, 0, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    if (f == INVALID_HANDLE_VALUE) { (void)DeleteFileA(path); return TN_ERR_FILE_OPEN; }
+    FILE_ALLOCATION_INFO ai;
+    ai.AllocationSize.QuadPart = (LONGLONG)bytes;
+    LARGE_INTEGER end;
+    end.QuadPart = (LONGLONG)bytes;
+    int ok = SetFileInformationByHandle(f, FileAllocationInfo, &ai, sizeof(ai)) &&
+             SetFilePointerEx(f, end, NULL, FILE_BEGIN) && SetEndOfFile(f);
+    if (!ok) {
+        DWORD e = GetLastError();
+        CloseHandle(f);
+        return e == ERROR_DISK_FULL ? TN_ERR_OOM : TN_ERR_FILE_STAT;
+    }
+    HANDLE m = CreateFileMappingA(f, NULL, PAGE_READWRITE, (DWORD)((uint64_t)bytes >> 32),
+                                  (DWORD)((uint64_t)bytes & 0xFFFFFFFFu), NULL);
+    void *p = m ? MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, bytes) : NULL;
+    /* The view keeps the section and the file open; closing these handles
+     * now leaves UnmapViewOfFile as the last reference. */
+    if (m) CloseHandle(m);
+    CloseHandle(f);
+    if (!p) return TN_ERR_MMAP_FAILED;
+    fb->base = p;
+    fb->bytes = bytes;
+    return TN_OK;
+}
+
+void file_backed_free(FileBacked *fb) {
+    if (!fb) return;
+    if (fb->base) (void)UnmapViewOfFile(fb->base);
+    fb->base = NULL;
+    fb->bytes = 0;
+}
+
+tn_i64 file_backed_free_space(const char *dir) {
+    ULARGE_INTEGER avail;
+    if (!dir || !GetDiskFreeSpaceExA(dir, &avail, NULL, NULL)) return -1;
+    return (tn_i64)avail.QuadPart;
+}
+
+void file_backed_prefetch(const void *p, size_t len) {
+    if (!p || len == 0) return;
+    WIN32_MEMORY_RANGE_ENTRY r;
+    r.VirtualAddress = (PVOID)p;
+    r.NumberOfBytes = len;
+    (void)PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0);
+}
+
+#else
 
 TernaryError file_backed_alloc(FileBacked *fb, const char *dir, size_t bytes) {
     (void)dir; (void)bytes;

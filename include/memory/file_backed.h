@@ -9,7 +9,8 @@
  * hot tier: recently used pages stay in RAM, cold ones are written back to
  * the file and dropped under memory pressure, so the buffer may exceed RAM.
  * Contents start zeroed. The file disappears when the mapping is released or
- * the process exits. POSIX only; returns TN_ERR_UNSUPPORTED elsewhere.
+ * the process exits. POSIX and Windows (a delete-on-close file mapped with
+ * CreateFileMapping); returns TN_ERR_UNSUPPORTED elsewhere.
  */
 
 #include <stddef.h>
