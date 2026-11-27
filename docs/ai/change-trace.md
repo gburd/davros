@@ -105,6 +105,31 @@
 - Verified: docs/reports/fit-moe-measure-2026-11-26.md (rho 0.909 against LookAtMyQuant; KL
   below the proxy at 3 budgets on SmolLM2-360M; MoE results); e2e_fit 25/25, e2e_quantize 22/22
   with a MoE source; test_fit_measure, test_fit, test_moe_experts; t4 matrix.
+
+### 2026-11-26 — w5-ov review fixes (wip/w5-ov, ROADMAP 5.7)
+
+- What: rebased on master ea30dbfc (prefill ops ABI 10, after w5-place's 8 and w5-gpuenc's 9).
+  Text: the CHANGELOG, design doc and report say the gap is mostly the CPU's 8-bit activations
+  (the review's KV cosines and 5-of-5 runs), with a caveat in `--help` and the start-up line.
+  Prefix cache with a prefill device (`batch_core.c`): reuse only up to a multiple of the chunk
+  (`dev_align`), only blocks a cold run fills alike go to the block cache (`Slot.canon`,
+  `Slot.chain`), a preempted job's prompt recompute runs on the device, `KvKey.dev` (module,
+  device, driver line, chunk) in every cache key and the disk store's. Q4_K x8 read back to rows
+  (`dv_q4k_unpack_x8`). Own graph cache (`<cache>/openvino/<key>.ovblob`, export/import; loads
+  at normal priority, compiles at idle; logs cache hits; warns on an unwritable directory).
+  Shutdown hands a compiling thread its part. Device names refused when unknown, any case;
+  the model's refusal before the KV's; `bk`/`bv` refused. A stuck chunk retires its graph; a
+  failed begin runs on the CPU; the declined counter counts the CPU's rows. `--engines` above 1
+  runs one engine. The IR is freed after compiling except on the CPU plugin; `part_memory`
+  reports what the module holds; graphs capped at half the free RAM.
+- Why: the review of wip/w5-ov (`/scratch/davros/reviews/w5-ov.md`, items 1-12, 16).
+- Verified: test_prefill_dev 60/60 (arnold clang ASan, wixa gcc, wini MSVC), a fake device with
+  skewed KV catching each reuse rule; wini NPU: repeat 4/8 -> 8/8, warm 1.7B start 17.4 s for 5
+  graphs (was 805 s); arnold CPU plugin: SIGTERM mid-compile exits in 0.25 s.
+- Not done: a cache size cap; `prefill.ready` in `/v1/config` (needs an op); the preemption and
+  cancel cases in test_prefill_dev (review 15); F32-activation prefill on the CPU (measured, not
+  kept: 2 of 4 against 1 of 4 at 3-3.6x the CPU's prefill time).
+
 ### 2026-11-25 — the NPU through OpenVINO: davros-openvino, prefill-only placement (wip/w5-ov, ROADMAP 5.7)
 
 - `tools/ov_prefill` profiles a graph per op; RoPE as a rotation matmul and attention as one
@@ -112,8 +137,9 @@
 - `src/ov/ov_graph.c`: a dense decoder's prompt chunk as one OpenVINO graph with the KV cache as
   input and output, positions as inputs (RoPE tables, mask), from `TransformerWeights`.
 - `src/ov/ov_backend.c` (`davros-openvino.dll`/`.so`): prefill parts, graphs per past length
-  compiled on a thread into the davros cache; ABI 8 appends `prefill_begin`/`prefill_end` to
-  `DvBackendOps` (`DV_BACKEND_ABI_MIN` 7: older modules still load).
+  compiled on a thread into the davros cache; ABI 10 appends `prefill_begin`/`prefill_end` to
+  `DvBackendOps` after placement's (8) and the encoder ops (9) (`DV_BACKEND_ABI_MIN` 7: older
+  modules of the same build still load).
 - `src/engine/prefill_dev.c` + `batch_core.c`: a step's oldest prompt chunk runs on the device
   while the CPU runs the step's other rows; the KV goes through `kv_get`/`kv_put` into the
   slot's `RunState` (contiguous or paged). `tests/test_prefill_dev.c` (a fake device with the

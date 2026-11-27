@@ -84,8 +84,9 @@ its own copy for decode.
 The plan below this section was written before the module; where they differ, this section is
 what the code does.
 
-- **A prefill part, not a layer range.** `DvBackendOps` gained two ops (ABI 9, appended after
-  placement's ABI 8 ops; a module of ABI 7 or 8 from the same build loads with them absent):
+- **A prefill part, not a layer range.** `DvBackendOps` gained two ops (ABI 10, appended after
+  placement's ABI 8 ops and the encoder ops of ABI 9; a module of ABI 7 to 9 from the same
+  build loads with them absent):
   `prefill_begin(part, DvPrefill)` and `prefill_end(part)`. A prefill part holds every layer and keeps no KV. `DvPrefill` carries one
   sequence's chunk (its embeddings, its start position) and two callbacks, `kv_get` (layer l's K
   or V of positions `[0, pos0)`, laid out `[n_kv][stride][head_dim]`) and `kv_put` (the chunk's
