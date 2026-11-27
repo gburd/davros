@@ -20,6 +20,22 @@ is_valid_json() {
     python3 -c "import sys,json; json.loads(sys.stdin.read())" 2>/dev/null
 }
 
+# A markdown fence outside every JSON string (the wrapper --json forbids).
+# Three backticks inside a string value are legal JSON text: a sampled run
+# (temperature 1.5) writes them on some kernels' rounding.
+fence_outside_strings() {
+    python3 -c '
+import sys
+s, out, i, q = sys.stdin.read(), [], 0, False
+while i < len(s):
+    c = s[i]
+    if q and c == "\\": i += 2; continue
+    if c == "\"": q = not q
+    elif not q: out.append(c)
+    i += 1
+sys.exit(0 if "```" in "".join(out) else 1)'
+}
+
 # ── TS-2.3: CLI --json matrix ────────────────────────────────────────────
 # Full grid (temp x max_tokens x prompt) would be 3x2x3=18; a representative
 # subset covering every plan dimension at least once, kept tractable for a
@@ -71,7 +87,7 @@ for case in "${CLI_CASES[@]}"; do
         # max_tokens genuinely cut generation off ($n_generated == $mtok) --
         # the plan explicitly allows this: accept if it still looks like a
         # legal (if incomplete) JSON prefix, no markdown fence.
-        if [[ "$out" == \{* || "$out" == \[* ]] && [[ "$out" != *'```'* ]]; then
+        if [[ "$out" == \{* || "$out" == \[* ]] && ! echo -n "$out" | fence_outside_strings; then
             pass "$label -> truncated by max_tokens ($n_generated/$mtok), still a plausible JSON prefix"
         else
             fail "$label -> truncated by max_tokens but NOT a plausible JSON prefix: $out"
@@ -79,8 +95,8 @@ for case in "${CLI_CASES[@]}"; do
     else
         fail "$label -> not valid JSON and generation stopped on its own ($n_generated/$mtok tokens, not truncated): $out"
     fi
-    if [[ "$out" == *'```'* ]]; then
-        fail "$label -> contains a markdown fence (--json must never emit one)"
+    if echo -n "$out" | fence_outside_strings; then
+        fail "$label -> contains a markdown fence outside a string (--json must never emit one)"
     else
         pass "$label -> no markdown fence"
     fi
