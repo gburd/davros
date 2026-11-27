@@ -438,11 +438,25 @@ static void test_simd_init_vnni_selected_when_available(void) {
      * tier when the build was not compiled with the corresponding -m flag, so
      * we compare against the compile-time best rather than the runtime ideal. */
     const char *expected = tn_cpu_best_backend_name(f);
-    /* The banner names a VNNI tier only when dispatch runs one: an MSVC
-     * build has no VNNI kernels and said "AVX-VNNI" on a VNNI CPU. */
-    if (strstr(expected, "VNNI") && !getenv("TN_FORCE_BACKEND"))
-        TEST_ASSERT(strstr(backend, "VNNI") != NULL,
-                    "best backend: a VNNI name only when a VNNI tier is dispatched");
+    /* The banner names the x86 tier dispatch runs: an MSVC /arch:AVX2 build
+     * has no kernels above AVX2 and said "AVX-VNNI" on a VNNI CPU. */
+    if (strstr(expected, "AVX") && !getenv("TN_FORCE_BACKEND"))
+        TEST_ASSERT(strcmp(backend, expected) == 0,
+                    "best backend: names the x86 tier that is dispatched");
+
+    /* The same for an AVX-512 CPU, whatever CPU this host has.  The
+     * portable CMake build compiles this file at the baseline but
+     * cpu_features.c with every tier, so it checks only where both files
+     * see the same ISA macros. */
+#if TN_HAS_AVX2 || TN_HAS_AVX512
+    TnCpuFeatures avx512;
+    memset(&avx512, 0, sizeof(avx512));
+    avx512.avx2 = true;
+    avx512.avx512f = true;
+    TEST_ASSERT(strcmp(tn_cpu_best_backend_name(&avx512),
+                       TN_HAS_AVX512 ? "AVX-512F" : "AVX2") == 0,
+                "best backend: AVX-512F only when the build has its kernels");
+#endif
 
     if (f->avx512vnni) {
 #if TN_HAS_AVX512VNNI
