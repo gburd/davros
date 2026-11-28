@@ -879,7 +879,7 @@ and a placement planner decides which device runs which layers and which rows.
    models first. Then AMD XDNA (it has a pollable fence) and Apple's Neural Engine for
    encoders. (M–L, experimental) (**2026-11-24**: on wini's Lunar Lake NPU through
    OpenVINO 2026.4.1, `tools/ov_probe` runs a Q4_0 matmul (256 x 2048 -> 8192) in 3.27 ms against
-   davros's CPU 40-52 ms on 8 threads (about 12-16x; 92.8 ms when Windows power throttling still
+   davros's CPU 37-38 ms on 8 threads (about 11-15x; 92.8 ms when Windows power throttling still
    applied), relative error 2.6e-4; `tools/ov_prefill` runs SmolLM2-135M's
    whole prefill as one static 256-row NPU graph with the CPU's top token (logits cosine
    0.999995), 275 ms a chunk, first compile 673 s then cached;

@@ -1,0 +1,14 @@
+# ov_probe 256 x 2048 -> 8192 Q4_0, 8 threads, wini (Core Ultra 7 258V), master d9f64009 x64 MSVC Release with
+# OpenVINO 2026.4.1. "new" opts out of power throttling itself; "old" is the w5-ov build without it.
+# ovp2.bat, 3 rounds, order alternated, 2026-11-28.
+load before: 5 %
+round 1 new: NPU: compile 2.26 s, run median 2.490 ms (min 2.404, max 7.765), 102815 rows/s, 3450 GOP/s, rel L2 2.59e-04
+round 1 new: cpu (davros, 8 threads): run median 37.975 ms (min 37.355, max 39.575), 6741 rows/s, 226 GOP/s, rel L2 3.76e-03
+round 1 old: cpu (davros, 8 threads): run median 87.071 ms (min 85.544, max 99.978), 2940 rows/s, 99 GOP/s, rel L2 3.76e-03
+round 2 old: cpu (davros, 8 threads): run median 84.646 ms (min 83.304, max 87.898), 3024 rows/s, 101 GOP/s, rel L2 3.76e-03
+round 2 new: NPU: compile 0.02 s, run median 3.276 ms (min 2.876, max 12.694), 78149 rows/s, 2622 GOP/s, rel L2 2.59e-04
+round 2 new: cpu (davros, 8 threads): run median 37.548 ms (min 36.497, max 40.045), 6818 rows/s, 229 GOP/s, rel L2 3.76e-03
+round 3 new: NPU: compile 0.02 s, run median 3.286 ms (min 2.920, max 10.957), 77897 rows/s, 2614 GOP/s, rel L2 2.59e-04
+round 3 new: cpu (davros, 8 threads): run median 37.340 ms (min 36.620, max 39.170), 6856 rows/s, 230 GOP/s, rel L2 3.76e-03
+round 3 old: cpu (davros, 8 threads): run median 92.065 ms (min 90.072, max 115.451), 2781 rows/s, 93 GOP/s, rel L2 3.76e-03
+load after: 9 %
