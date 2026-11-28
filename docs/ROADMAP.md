@@ -26,7 +26,7 @@ davros depends on libxtc. It has no other third-party runtime library. Vulkan an
 GPU and NPU runtimes are optional and are loaded only when the hardware is present.
 
 The comparison set is vLLM, SGLang, TensorRT-LLM, LMDeploy, Ollama/llama.cpp, nano-vllm and
-ds4 (DwarfStar). Section [Where davros stands](#where-davros-stands-2026-11-15) holds the
+ds4 (DwarfStar). Section [Where davros stands](#where-davros-stands-2026-11-27) holds the
 feature matrix, the measured numbers and the models davros cannot run yet.
 
 The detail is in six reports:
@@ -40,30 +40,34 @@ The detail is in six reports:
 | [docs/research/models-and-accelerators.md](research/models-and-accelerators.md) | model support verified from code and against llama.cpp; building blocks B1–B23 per model family; GPU/NPU APIs and how their completions reach an event loop; backend vtable; placement policy (§4.3) |
 | [docs/research/portability-audit.md](research/portability-audit.md) | every non-portable construct, per platform; libxtc coverage; SIMD matrix; build and CI plan; porting phases (§5) |
 
-## Where davros stands (2026-11-19)
+## Where davros stands (2026-11-27)
 
 ### Measured
 
-[docs/reports/serve-l4-c7i-2026-11-19.md](reports/serve-l4-c7i-2026-11-19.md) (earlier:
-[2026-11-16](reports/serve-l4-2026-11-16.md), [2026-11-15](reports/serve-l4-2026-11-15.md)).
-The model is SmolLM2-1.7B, served to the same client (vLLM's request functions,
-`tools/bench_serve.py`) with 512-token prompts and 128 tokens out. Output tokens per second at
-concurrency 1 / 4 / 16.
+The serving numbers below use one client for every engine: streamed `/v1/completions`, a fresh
+prompt per request, `ignore_eos`. Output tokens per second at concurrency 1 / 4 / 16.
 
-| Host | davros | llama.cpp | vLLM | SGLang | TensorRT-LLM |
+| Host, model | davros | llama.cpp | vLLM | SGLang | Report |
 |---|---|---|---|---|---|
-| NVIDIA L4 (davros and llama.cpp Q8_0 on Vulkan; the CUDA engines BF16), 2026-11-19 | 97 / 259 / 429 | 99 / 214 / 281 | 67 / 229 / 592 | 67 / 228 / 583 | 66 / 230 / 604 |
-| Xeon 8488C, 16 threads (Q8_0), 2026-11-19 | 40.8 / 83.0 / 111.5 | 47.7 / 73.9 / 89.8 | | | |
+| NVIDIA L4, SmolLM2-1.7B (davros Q8_0 on CUDA; vLLM BF16), 2026-11-24 | 111 / 316 / 617 | | 67 / 229 / 592 | | [serve-l4-cuda-2026-11-24](reports/serve-l4-cuda-2026-11-24.md) |
+| NVIDIA L4, Llama-3.2-1B, 2026-11-24 | 193 / 538 / 1102 | | 94 / 342 / 1059 | | same |
+| NVIDIA L4, Qwen2.5-7B, 8 slots, 2026-11-24 | 41.0 / 110 / 156 | | 17.3 / 63.9 / 118 | | same |
+| 4 x Tesla T4, Qwen2.5-72B (davros Q4_K_M as a 4-stage layer pipeline; vLLM and SGLang AWQ, TP 4), 90-token prompts, 2026-11-27 | 2.5 / 6.1 / 10.8 | | 17.6 / 63.7 / 156 | 2.7 / 9.8 / 37.8 (no CUDA graphs) | [serve-72b-4xt4-2026-11-27](reports/serve-72b-4xt4-2026-11-27.md) |
+| Xeon 8488C, 16 threads, SmolLM2-1.7B Q8_0, 2026-11-19 | 40.8 / 83.0 / 112 | 47.7 / 73.9 / 89.8 | | | [serve-l4-c7i-2026-11-19](reports/serve-l4-c7i-2026-11-19.md) |
+| Core Ultra 7 258V, 8 threads, SmolLM2-1.7B Q8_0, 2026-11-27 | 19.3 / 28.0 / 30.0 | 17.4 / 24.9 / 27.1 | | | [npu-openvino-wini](reports/npu-openvino-wini-2026-11-25.md), Stage 4 item 6 |
+| Apple M4, 4 threads, SmolLM2-1.7B Q8_0, 64-token replies, 2026-11-27 | 27.7 / 55.4 / 62.5 | 30.2 / 70.9 / 88.4 | | | Stage 4 item 5 |
+| SpacemiT X1 (riscv64 RVV), 8 cores, SmolLM2-1.7B decode, 2026-11-26 | 1.6x to 2.6x llama.cpp by quant | | | | [rvv-2026-11-25](reports/rvv-2026-11-25.md) |
 
-Other gaps measured on the CPU: prompt processing 553 tok/s against llama.cpp's 884 (561
-tokens), and single-stream decode 60.1 tok/s against 73.8. On the GPU, the time to first
-token is 160 ms against 43-45 ms for the CUDA engines. davros leads llama.cpp on time to first
-token under load (p50 448 ms against 1551 on the L4, 1902 against 4671 on the CPU, 2026-11-19),
-but its c16 p99 is 2.9 s on the L4 against 0.6 s for the CUDA engines, and it completed every
-request in every run. On the CPU it serves more than llama.cpp at c4 and c16, in a fifth to a third
-of the memory (2.6-6.2 GB against 14-18 GB). Every current comparison uses one 1.7B model. The 7B numbers are
-older and behind llama.cpp. No comparison has run against ds4, which serves only models with
-42 GiB or more of resident weights.
+On a GPU, davros at 16 requests matches or passes vLLM on models up to 7B, but its time to first
+token at one request is higher (65 ms against 43 on the L4 for 1.7B) and its p99 at 16 is about
+twice vLLM's. On a model that needs several GPUs it is far behind: the 72B row is a layer
+pipeline against tensor parallel, and davros caps a request's context at 256 tokens on that host
+(an estimate not yet explained). On a CPU it serves more than llama.cpp at 4 and 16 requests on
+x86 (with Windows' power throttling turned off on Windows), behind on Apple M4 at every level,
+and well ahead on RISC-V. On the CPU it trails llama.cpp in prompt processing (553 tok/s against
+884 on the Xeon; Q4_K_M 147 against 202 on the 258V) and single-stream decode on the Xeon (60.1
+against 73.8). No comparison has run against ds4: its smallest model holds 42 GiB resident
+(Qwen3.8 Q2), and none of the hosts used so far had both that memory and a backend ds4 runs on.
 
 ### Feature matrix
 
@@ -74,26 +78,26 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 |---|---|---|---|---|---|---|---|
 | Paged KV shared across requests | Y | Y | Y | P | N | Y (CPU, dense/GQA; not QK-norm, MLA, device parts) | 3.3a |
 | Block prefix cache, preemption | Y | Y | Y | P | N | Y (same scope as paged KV) | 3.3b, 3.3c |
-| Disk KV checkpoints that survive restarts | P (connectors) | Y (HiCache) | P | P (`--slot-save-path`) | Y | N | 3.15 |
+| Disk KV checkpoints that survive restarts | P (connectors) | Y (HiCache) | P | P (`--slot-save-path`) | Y | Y (`--kv-disk-dir`; CPU KV only) | 3.15 |
 | Continuous batching, chunked prefill | Y | Y | Y | Y | P (fixed slots) | Y (dense, Qwen3, Mixtral, Qwen3-MoE) | 3.1 for the rest |
 | Batched forward for MoE, MLA, SSM, hybrids | Y | Y | Y | Y | Y (its models) | P (MoE, QK-norm, MLA, Mamba; not Qwen3.5 or Nemotron-H) | 3.1 |
 | Structured output (JSON schema, grammar) | Y | Y | Y | Y | N | Y (`json_schema`, GBNF inside; no regex/choice) | 3.5 |
 | Tools, reasoning parsers | Y | Y | Y | Y | Y | Y (tools: Qwen, Llama 3, Mistral formats; `<think>` as `reasoning_content`) | 3.4, 3.10 |
 | `logprobs`, `n` > 1, `logit_bias` | Y | Y | Y | Y | N | Y | |
 | `/v1/responses`, `/v1/messages` (Anthropic) | Y | Y | Y | Y | Y | Y (no exact tool-call replay) | 3.12 |
-| Embeddings, rerank | Y | Y | Y | Y | N | Y (CPU, including XLM-R) | 5.9 |
+| Embeddings, rerank | Y | Y | Y | Y | N | Y (CPU, Vulkan, CUDA; including XLM-R and ModernBERT) | 5.9 |
 | Speculative decoding in the server | Y | Y | Y | Y | Y (DSpark, MTP) | Y (prompt lookup, draft model on the CPU) | 3.7 |
-| Multi-LoRA per request | Y | Y | Y | P | N | one adapter | 3.8 |
-| Multi-model serving | N | N | N | Y (router) | N | N | 3.14 |
-| Tensor parallel, multi-GPU | Y | Y | Y | P | Y (CUDA, RDMA) | N | 5.6 |
+| Multi-LoRA per request | Y | Y | Y | P | N | Y (CPU; mixed adapters in one batch) | 3.8 |
+| Multi-model serving | N | N | N | Y (router) | N | Y (`--serve-model`, `--models-dir`, load and unload at run time; CPU) | 3.14 |
+| Tensor parallel, multi-GPU | Y | Y | Y | P | Y (CUDA, RDMA) | P (layers over up to 16 GPUs as a pipeline; no tensor parallel) | 5.6 |
 | Pipeline parallel across hosts, with recovery | Y | Y | Y | P (RPC) | Y (replays the prompt) | Y (reconnects and replays) | |
 | Layers split across CPU and GPU, both busy | N | N | N | P (run in turn) | N | P (`--placement`: pipeline or in turn, by a startup probe; the CPU part is the bottleneck on floki) | 5.4 |
 | MoE experts streamed from SSD | N | N | N | N (mmap) | Y | N | 5.8 |
-| NPU backends | P | Y (Ascend) | N | Y (CANN, OpenVINO, Hexagon) | N | N | 5.7 |
-| GPU backends | CUDA, ROCm, XPU, TPU | CUDA, ROCm, XPU, TPU, MPS | CUDA | CUDA, HIP, Metal, Vulkan, SYCL, … | Metal, CUDA, ROCm | Vulkan, CUDA | 5.2, 5.5 |
+| NPU backends | P | Y (Ascend) | N | Y (CANN, OpenVINO, Hexagon) | N | P (Intel NPU through OpenVINO, prefill only) | 5.7 |
+| GPU backends | CUDA, ROCm, XPU, TPU | CUDA, ROCm, XPU, TPU, MPS | CUDA | CUDA, HIP, Metal, Vulkan, SYCL, … | Metal, CUDA, ROCm | Vulkan, CUDA, HIP (built, untested on AMD) | 5.2, 5.5 |
 | Real CPU inference | P | P (AMX) | N | Y | N (reference only) | Y | 3.2, 4 |
 | Ternary / BitNet | N | N | N | Y (TQ1_0/TQ2_0) | N | Y | |
-| OS | Linux; macOS (CPU, experimental) | Linux; macOS (MLX) | Linux (Windows deprecated since 0.18) | Linux, macOS, Windows, BSD | macOS, Linux | Linux | 4 |
+| OS | Linux; macOS (CPU, experimental) | Linux; macOS (MLX) | Linux (Windows deprecated since 0.18) | Linux, macOS, Windows, BSD | macOS, Linux | Linux, Windows, macOS (CPU), FreeBSD, illumos | 4 |
 | Engine restart with HTTP up | N | N | N | N | N | Y | |
 | Deterministic simulation, fault injection | N | N | N | N | N | Y | |
 | Bounded queue, connection cap, slow-client isolation | P | P | P | P | N | Y | |
