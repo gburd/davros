@@ -1,0 +1,14 @@
+benchlock: floki load average: 1.71, 3.76, 7.22
+load before: 1.71 3.76 7.22
+MEAN base SmolLM2-1.7B-Instruct-Q4_K_M.gguf pp 138.6 tg 38.50  [pp 149.1 100.9 162.2 152.3 162.7 104.4] [tg 41.6 33.3 42.0 40.8 40.1 33.2]
+MEAN base SmolLM2-1.7B-Instruct-Q8_0.gguf pp 122.3 tg 24.53  [pp 134.9 130.1 139.9 84.1 108.3 136.6] [tg 26.6 26.8 27.0 23.7 16.3 26.8]
+MEAN llama SmolLM2-1.7B-Instruct-Q4_K_M.gguf pp 144.7 tg 33.40  [pp 177.107867 127.059009 182.447558 93.213678 187.741749 100.623859] [tg 32.746718 36.549589 27.128409 30.815496 36.913752 36.235156]
+MEAN llama SmolLM2-1.7B-Instruct-Q8_0.gguf pp 113.3 tg 24.64  [pp 95.530038 127.988169 135.814955 129.796662 76.173663 114.795651] [tg 20.923269 20.324960 27.155515 26.627439 25.875832 26.938939]
+MEAN new SmolLM2-1.7B-Instruct-Q4_K_M.gguf pp 135.2 tg 38.52  [pp 162.4 102.4 161.6 149.5 153.2 82.0] [tg 41.4 34.1 42.0 40.2 42.0 31.4]
+MEAN new SmolLM2-1.7B-Instruct-Q8_0.gguf pp 119.4 tg 27.18  [pp 131.3 129.5 138.3 115.7 70.5 131.0] [tg 28.0 28.0 28.0 28.1 23.3 27.7]
+load after: 6.35 5.98 6.99
+      6 base SmolLM2-1.7B-Instruct-Q4_K_M.gguf 216:2ff35b91
+      6 base SmolLM2-1.7B-Instruct-Q8_0.gguf 216:f6f1d553
+      6 new SmolLM2-1.7B-Instruct-Q4_K_M.gguf 216:2ff35b91
+      6 new SmolLM2-1.7B-Instruct-Q8_0.gguf 216:f6f1d553
+benchlock: done, floki load average: 6.35, 5.98, 6.99

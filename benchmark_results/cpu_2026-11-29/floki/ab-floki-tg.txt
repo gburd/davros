@@ -1,0 +1,8 @@
+benchlock: floki load average: 1.02, 3.17, 8.81
+load before: 0.95 3.01 8.64
+MEAN base SmolLM2-1.7B-Instruct-Q4_K_M.gguf tg 47.13 [ 48.0 46.5 47.0 46.9 47.8 46.6] hash 75939213
+MEAN base SmolLM2-1.7B-Instruct-Q8_0.gguf tg 29.20 [ 29.1 29.2 29.1 29.2 29.4 29.2] hash 9269ca75
+MEAN new SmolLM2-1.7B-Instruct-Q4_K_M.gguf tg 47.30 [ 47.9 47.9 47.6 47.1 47.4 45.9] hash 75939213
+MEAN new SmolLM2-1.7B-Instruct-Q8_0.gguf tg 30.33 [ 30.3 30.3 30.4 30.3 30.4 30.3] hash 9269ca75
+load after: 5.10 3.92 8.39
+benchlock: done, floki load average: 5.10, 3.92, 8.39

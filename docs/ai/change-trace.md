@@ -76,6 +76,29 @@
   api/api_info.c (/v1/config keep_alive_timeout_s, keep_alive_requests),
   tests/test_server_procs.c (cases 11).
 - Open: static assets keep-alive; TLS session resumption across connections.
+
+### 2026-11-29 — CPU prompt GEMMs: NEON sdot lanes, AMX Q4_K and Q6_K, decode prefetch (wip/w7-cpu)
+
+- What: aarch64 prompt GEMMs for Q8_0 (q8_0_act.c `q8_0_lane_tile`), Q4_K (matmul_q4k.c
+  `q4k_lane_tile`) and Q6_K (matmul_q6k.c `q6k_lane_tile`) interleave four tokens' activations in
+  4-byte groups per call (llama.cpp's q8_0_4x4 / q4_K_8x4 layouts applied to the activations, the
+  GGUF rows left in place), so one `vdotq_laneq_s32` gives four tokens' exact sums; NEON forms of
+  `quantize_to_q8k` and `tn_quantize_q8_0_act`. AMX tiles for Q4_K (q4k_amx.c: B from the x8
+  repack, A the Q8K blocks in place) and Q6_K (q6k_amx.c: A the Q8K 16-byte groups, B the codes
+  as q - 32), both from 16 tokens. Plain F32 KV stores (attention.c). 512-row prefill passes in
+  generate_ex where AMX runs. A 384-byte prefetch of the four rows in the Q8_0 decode GEMV.
+  tools/bench_pp (pp/tg in process, `--batch`, logits hash, TN_STEP_TIMING report).
+- Why: ROADMAP 3.2 and priority 7; the CPU trailed llama.cpp in prompt processing on every host.
+- Bits: every new kernel gives each result the bits of the kernel it replaces (integer sums are
+  exact; the float steps are the old C expression in the old order, in the Q4_K/Q6_K NEON tiles
+  deferred per 16-block run because a vector accumulation rounds differently under FMA
+  contraction). Tests compare batched with per-token by memcmp, each with a planted bug shown to
+  fail it.
+- Measured: wixa (Cortex-X1C, 4 threads) pp512 Q8_0 95.2 -> 121.2 tok/s (llama.cpp 143),
+  Qwen2.5-1.5B Q4_K_M 52.3 -> 107.2 (109.0). Xeon 8488C (16 threads) pp512 Q8_0 669 -> 734
+  (860 in 512-row passes; llama.cpp 874), Q4_K_M 367 -> 691 (781; 887); decode Q8_0 58.3 ->
+  61.2 (llama.cpp 73.5). Report: docs/reports/cpu-prefill-2026-11-29.md.
+
 ### 2026-11-29: libxtc submodule to v2026.11.29 (wip/w7-xtc)
 
 - What: third_party/libxtc moves from d51d9c8a (main, 2026-11-19, ABI 2.3-era) to f51a282c

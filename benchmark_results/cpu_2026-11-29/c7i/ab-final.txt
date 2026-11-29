@@ -1,0 +1,20 @@
+ 21:44:17 up  2:57,  1 user,  load average: 0.61, 1.15, 2.12
+load before: 0.61 1.15 2.12
+MEAN base smollm2-1.7b-q4_k_m.gguf pp 367.1 tg 71.87  [pp 368.7 366.1 367.4 366.6 366.9 366.7] [tg 71.9 71.6 71.9 72.2 72.3 71.3]
+MEAN base smollm2-1.7b-q8_0.gguf pp 669.0 tg 55.33  [pp 676.7 663.5 670.8 670.8 655.6 676.5] [tg 55.4 55.6 55.5 54.8 55.0 55.7]
+MEAN llama smollm2-1.7b-q4_k_m.gguf pp 887.3 tg 60.30  [pp 876.840947 894.385242 888.604579 878.875619 889.030851 895.826957] [tg 59.667908 60.327199 60.809179 59.902263 60.536749 60.578265]
+MEAN llama smollm2-1.7b-q8_0.gguf pp 874.4 tg 54.90  [pp 872.465782 874.725069 880.583885 895.119730 857.812891 865.408015] [tg 55.775918 54.035091 53.747008 55.915156 55.153099 54.749645]
+MEAN new smollm2-1.7b-q4_k_m.gguf pp 690.9 tg 72.22  [pp 693.5 679.1 697.9 687.6 707.9 679.5] [tg 72.5 72.0 72.8 71.7 72.5 71.8]
+MEAN new smollm2-1.7b-q8_0.gguf pp 734.0 tg 57.87  [pp 736.6 759.5 758.1 653.3 735.8 760.5] [tg 57.6 58.2 58.4 57.2 57.7 58.1]
+load after: 9.62 4.62 3.29
+      6 base smollm2-1.7b-q4_k_m.gguf 216:96fbdecc
+      6 base smollm2-1.7b-q8_0.gguf 216:46a655b8
+      6 new smollm2-1.7b-q4_k_m.gguf 216:96fbdecc
+      6 new smollm2-1.7b-q8_0.gguf 216:46a655b8
+MEAN base smollm2-1.7b-q4_k_m.gguf pp 338.5 tg 0.00  [pp 337.2 338.4 340.0] [tg round round round]
+MEAN base smollm2-1.7b-q8_0.gguf pp 748.4 tg 0.00  [pp 747.3 746.8 751.0] [tg round round round]
+MEAN new smollm2-1.7b-q4_k_m.gguf pp 781.2 tg 0.00  [pp 794.0 760.5 789.0] [tg round round round]
+MEAN new smollm2-1.7b-q8_0.gguf pp 860.3 tg 0.00  [pp 855.9 862.9 862.2] [tg round round round]
+| llama ?B Q8_0                  |   1.69 GiB |     1.71 B | CPU        |      16 |           tg128 |         73.51 ± 0.20 |
+w7-cpu-base tg128 best 58.5 tok/s  median 58.4 tok/s  (3 rounds)
+w7-cpu tg128 best 61.1 tok/s  median 60.7 tok/s  (3 rounds)

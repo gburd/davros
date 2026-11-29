@@ -54,6 +54,23 @@
 - Prevention: after a plant, rebuild from a deleted object; a set-inclusion check also asserts
   the set is not empty.
 
+### 2026-11-29 — Non-temporal KV stores cost 7% of prefill on AVX-512; a decode gap that was a benchmark mismatch
+
+- Found by profiling prefill on a Xeon 8488C (wip/w7-cpu). Since 2026-06 ("K-3 R-3"), AVX-512
+  builds wrote each F32 K and V row with `_mm512_stream_ps` and an `sfence` per row, to keep KV
+  writes from evicting weights from L3 during decode. The attention that follows reads those rows
+  at once, and a prompt chunk reads every row it just wrote, so the stores only made the reads
+  miss: 1.0 ms of a 128-row chunk's layer (7% of SmolLM2-1.7B's prefill) against 0.23 ms with
+  plain stores, decode unchanged. The choice had never been measured on a prompt path, which did
+  not exist in June.
+- Second: wixa's decode looked 17% behind llama.cpp (Q4_K_M 24.3 against 29.3 tok/s), but
+  `bench_pp` decodes after its 512-token prompt and `llama-bench -n 32` decodes at depth 0. With
+  `llama-bench -d 512` llama.cpp ran 25.6: the engines were level.
+- Fix: plain stores (memcpy); `bench_pp` comparisons use `llama-bench -d <pp>` for decode.
+- Prevention: a cache-bypass or prefetch choice is re-measured when a new path (batched prefill)
+  starts reading what it writes; a comparison of decode speed states the context depth of both
+  engines.
+
 ### 2026-11-26 — Any GGUF model died with SIGILL on an x86 CPU without AVX2
 
 - On meh (Xeon E5-2697 v2: AVX and F16C, no AVX2 or FMA) `davros --model smollm2-q8_0.gguf

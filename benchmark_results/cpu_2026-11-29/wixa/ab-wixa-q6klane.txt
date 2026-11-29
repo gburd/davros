@@ -1,0 +1,9 @@
+benchlock: wixa load average: 0.16, 0.90, 0.77
+load before: 0.16 0.90 0.77
+MEAN base Qwen2.5-1.5B-Instruct-Q4_K_M.gguf pp 52.3 tg 24.22  [pp 52.9 51.9 50.7 53.1 52.4 52.7] [tg 24.3 24.3 24.2 24.3 24.2 24.0]
+MEAN llama Qwen2.5-1.5B-Instruct-Q4_K_M.gguf pp 109.0 tg 29.04  [pp 109.214236 109.670367 109.263010 107.732201 109.452339 108.534964] [tg 29.005989 29.259131 28.940217 29.144578 28.724069 29.141733]
+MEAN new Qwen2.5-1.5B-Instruct-Q4_K_M.gguf pp 107.2 tg 25.38  [pp 109.5 108.8 109.4 100.0 109.4 105.9] [tg 25.5 25.4 25.4 25.3 25.2 25.5]
+load after: 3.57 2.24 1.33
+      6 base 220:895914c2
+      6 new 220:895914c2
+benchlock: done, wixa load average: 3.29, 2.20, 1.32
