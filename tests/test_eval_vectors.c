@@ -1,0 +1,203 @@
+/*
+ * tests/test_eval_vectors.c — the logprob-vector checker (ROADMAP 1.8).
+ *
+ * Without a model: the row score (KL over the reference's top-k plus the
+ * rest, top-1 agreement and margin), the limits, and the fixture loader's
+ * refusals. With models/smollm2-q8_0.gguf (or DAVROS_TEST_MODEL): a
+ * fixture built from davros's own logits passes with KL ~0 on both paths,
+ * and one with a single row's top-1 swapped is reported as a disagreement.
+ */
+#include "test_harness.h"
+#include "cli/model_load.h"
+#include "eval/logprob_vectors.h"
+#include "math/simd_dispatch.h"
+#include "sampling/logprob.h"
+#include "threading/thread_pool.h"
+#include "transformer/forward.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Reference rows as log-softmax of logits, the top k by value. */
+static void ref_from_logits(const float *logits, int n, int k, EvalTop *ref) {
+    double lse = logprob_logsumexp(logits, n);
+    int ids[LOGPROB_TOP_MAX];
+    int got = logprob_top_k(logits, n, k, ids);
+    for (int j = 0; j < k; j++) {
+        ref[j].id = j < got ? ids[j] : -1;
+        ref[j].lp = j < got ? (float)((double)logits[ids[j]] - lse) : 0.0f;
+    }
+}
+
+static void test_row_score(void) {
+    float lg[8] = { 2.0f, 1.0f, 0.5f, -1.0f, -2.0f, -3.0f, 0.0f, 1.5f };
+    EvalTop ref[4];
+    ref_from_logits(lg, 8, 4, ref);
+    EvalRowScore r;
+    TEST_ASSERT(eval_row_score(lg, 8, ref, 4, &r) == 0, "scores");
+    TEST_ASSERT(r.kl < 1e-6 && r.top1 == 0 && r.gap == 0.0, "same distribution: KL 0, top-1 agrees");
+
+    /* davros prefers id 7 (the reference's second): KL > 0, margin = lp0 - lp1. */
+    float lg2[8];
+    memcpy(lg2, lg, sizeof(lg));
+    lg2[7] = 3.0f;
+    TEST_ASSERT(eval_row_score(lg2, 8, ref, 4, &r) == 0, "scores the shifted row");
+    TEST_ASSERT(r.top1 == 7 && r.kl > 0.01, "a different top-1 and a positive KL");
+    TEST_ASSERT_FLOAT_EQ(r.gap, (double)ref[0].lp - (double)ref[1].lp, 1e-6, "margin to davros's pick");
+
+    /* The KL over top-k + rest equals the full KL when k covers the vocabulary. */
+    EvalTop full[8];
+    ref_from_logits(lg, 8, 8, full);
+    double lse1 = logprob_logsumexp(lg, 8), lse2 = logprob_logsumexp(lg2, 8), kl = 0.0;
+    for (int i = 0; i < 8; i++) {
+        double p = exp(lg[i] - lse1), q = exp(lg2[i] - lse2);
+        kl += p * log(p / q);
+    }
+    TEST_ASSERT(eval_row_score(lg2, 8, full, 8, &r) == 0, "scores with k = vocabulary");
+    TEST_ASSERT_FLOAT_EQ(r.kl, kl, 1e-6, "top-k KL == full KL when k covers the vocabulary");
+    EvalRowScore r4;
+    TEST_ASSERT(eval_row_score(lg2, 8, ref, 4, &r4) == 0 && r4.kl <= r.kl + 1e-12,
+                "top-4 + rest is a lower bound of the full KL");
+
+    /* davros's top-1 outside the reference's top-k: an infinite margin. */
+    float lg3[8];
+    memcpy(lg3, lg, sizeof(lg));
+    lg3[5] = 9.0f;
+    TEST_ASSERT(eval_row_score(lg3, 8, ref, 4, &r) == 0 && r.top1 == 5 && isinf(r.gap),
+                "a pick outside the reference's top-k");
+
+    float bad[8];
+    memcpy(bad, lg, sizeof(lg));
+    bad[2] = NAN;
+    TEST_ASSERT(eval_row_score(bad, 8, ref, 4, &r) != 0, "a NaN logit is refused");
+}
+
+static void test_stats(void) {
+    EvalVectors ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.lim_mean_kl = 0.01;
+    ev.lim_max_kl = 0.05;
+    ev.lim_top1 = 0.9;
+    EvalStats st;
+    memset(&st, 0, sizeof(st));
+    TEST_ASSERT(!eval_stats_pass(&st, &ev), "no rows does not pass");
+    EvalRowScore ok = { 0.001, 3, 0.0 }, off = { 0.04, 4, 0.2 };
+    for (int i = 0; i < 9; i++) eval_stats_add(&st, &ok, i);
+    eval_stats_add(&st, &off, 9);
+    TEST_ASSERT(st.rows == 10 && st.agree == 9 && st.n_diff == 1 && st.diff_pos[0] == 9, "counted");
+    TEST_ASSERT(st.max_kl_pos == 9 && eval_stats_pass(&st, &ev), "9/10 within the limits");
+    eval_stats_add(&st, &off, 10);
+    TEST_ASSERT(!eval_stats_pass(&st, &ev), "9/11 top-1 is below 90%");
+}
+
+static const char *write_tmp(const char *name, const char *body) {
+    const char *p = tn_test_tmp(name);
+    FILE *f = fopen(p, "wb");
+    if (f) { fputs(body, f); fclose(f); }
+    return p;
+}
+
+#define HDR "{\"format\":\"davros-logprob-vectors/1\",\"family\":\"t\",\"model\":\"m\"," \
+            "\"reference\":\"r\",\"vocab\":10,\"top_k\":2," \
+            "\"limits\":{\"mean_kl\":0.01,\"max_kl\":0.1,\"top1\":0.9},\"cases\":"
+
+static void test_loader(void) {
+    EvalVectors ev;
+    char err[256];
+    const char *p = write_tmp("ev_ok.json", HDR "[{\"name\":\"a\",\"text\":\"hi\",\"prompt_tokens\":2,"
+                                            "\"tokens\":[1,2,3],\"rows\":[[1,3,-0.1,4,-2.5],[2,5,-0.3]]}]}");
+    TEST_ASSERT(eval_vectors_load(p, &ev, err, sizeof(err)) == 0, err);
+    TEST_ASSERT(ev.n_cases == 1 && ev.cases[0].n_rows == 2 && ev.cases[0].row_pos[1] == 2 &&
+                ev.cases[0].top[2].id == 5 && ev.cases[0].top[3].id == -1, "rows padded to top_k");
+    eval_vectors_free(&ev);
+
+    static const struct { const char *body, *why; } bad[] = {
+        { HDR "[{\"name\":\"a\",\"text\":\"hi\",\"prompt_tokens\":2,\"tokens\":[1,2,12],"
+          "\"rows\":[[1,3,-0.1]]}]}", "a token id past the vocabulary" },
+        { HDR "[{\"name\":\"a\",\"text\":\"hi\",\"prompt_tokens\":2,\"tokens\":[1,2,3],"
+          "\"rows\":[[2,3,-0.1],[1,3,-0.1]]}]}", "rows out of order" },
+        { HDR "[{\"name\":\"a\",\"text\":\"hi\",\"prompt_tokens\":2,\"tokens\":[1,2,3],"
+          "\"rows\":[[1,3,0.5]]}]}", "a positive log-probability" },
+        { HDR "[{\"name\":\"a\",\"text\":\"hi\",\"messages\":[],\"prompt_tokens\":2,\"tokens\":[1,2,3],"
+          "\"rows\":[[1,3,-0.1]]}]}", "both text and messages" },
+        { HDR "[{\"name\":\"a\",\"text\":\"hi\",\"prompt_tokens\":2,\"tokens\":[1,2,3],"
+          "\"rows\":[[1,3,-0.1,4,-1,5,-2]]}]}", "more alternatives than top_k" },
+        { "{\"format\":\"other\"}", "another format" },
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        p = write_tmp("ev_bad.json", bad[i].body);
+        TEST_ASSERT(eval_vectors_load(p, &ev, err, sizeof(err)) != 0, bad[i].why);
+    }
+}
+
+/* A fixture from davros's own decode logits: both paths agree with it,
+ * and swapping one row's top two makes that row a disagreement. */
+static void test_self_reference(const char *path) {
+    ThreadPool *tp = threadpool_create(4);
+    LoadedModel M;
+    memset(&M, 0, sizeof(M));
+    if (load_gguf_model(&M, path, true, 0, tp, false) != TN_OK) {
+        printf("  (could not load %s) skipped\n", path);
+        threadpool_destroy(tp);
+        return;
+    }
+    enum { N = 40, K = 8 };
+    const int vocab = M.config.vocab_size;
+    static int toks[N];
+    for (int i = 0; i < N; i++) toks[i] = 100 + (i * 37) % 900;
+    EvalCase c;
+    memset(&c, 0, sizeof(c));
+    c.name = (char *)"self";
+    c.tokens = toks;
+    c.n_tokens = N;
+    c.n_prompt = N / 2;
+    c.n_rows = N - 1;
+    c.row_pos = (int *)malloc((size_t)c.n_rows * sizeof(int));
+    c.top = (EvalTop *)malloc((size_t)c.n_rows * K * sizeof(EvalTop));
+    M.state->current_pos = 0;
+    for (int p = 0; p < c.n_rows; p++) {
+        const float *lg = transformer_forward(toks[p], p, &M.config, &M.weights, M.state, &M.moe_config, tp);
+        c.row_pos[p] = p;
+        ref_from_logits(lg, vocab, K, c.top + (size_t)p * K);
+    }
+    EvalStats st;
+    TEST_ASSERT(eval_vectors_run_case(&c, K, EVAL_PATH_DECODE, &M.config, &M.weights, M.state,
+                                      &M.moe_config, tp, NULL, &st) == TN_OK, "decode path runs");
+    TEST_ASSERT(st.rows == N - 1 && st.agree == N - 1 && st.max_kl < 1e-6, "decode: its own vectors");
+    TEST_ASSERT(eval_vectors_run_case(&c, K, EVAL_PATH_PREFILL, &M.config, &M.weights, M.state,
+                                      &M.moe_config, tp, NULL, &st) == TN_OK, "prefill path runs");
+    if (st.max_kl >= 1e-4) printf("  prefill max KL %.3g at %d\n", st.max_kl, st.max_kl_pos);
+    TEST_ASSERT(st.rows == N - 1 && st.max_kl < 1e-4, "prefill: within 1e-4 of decode");
+
+    EvalTop *row = c.top + (size_t)7 * K;
+    EvalTop t = row[0];
+    row[0] = row[1];
+    row[1] = t;
+    TEST_ASSERT(eval_vectors_run_case(&c, K, EVAL_PATH_DECODE, &M.config, &M.weights, M.state,
+                                      &M.moe_config, tp, NULL, &st) == TN_OK, "decode path runs again");
+    TEST_ASSERT(st.agree == N - 2 && st.n_diff == 1 && st.diff_pos[0] == 7, "the swapped row disagrees");
+    free(c.row_pos);
+    free(c.top);
+    loaded_model_free(&M);
+    threadpool_destroy(tp);
+}
+
+int main(void) {
+    printf("=== eval: logprob vectors ===\n");
+    RUN_TEST(test_row_score);
+    RUN_TEST(test_stats);
+    RUN_TEST(test_loader);
+    const char *path = getenv("DAVROS_TEST_MODEL");
+    if (!path || !*path) path = "models/smollm2-q8_0.gguf";
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        fclose(f);
+        tn_simd_init();
+        test_self_reference(path);
+    } else {
+        printf("  (no model at %s; set DAVROS_TEST_MODEL) model part skipped\n", path);
+    }
+    TEST_SUMMARY();
+}

@@ -1,0 +1,178 @@
+/*
+ * cli/eval_cmd.c — see cli/eval_cmd.h.
+ */
+#include "cli/eval_cmd.h"
+#include "eval/logprob_vectors.h"
+#include "transformer/gen_session.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* One line of output, through the job to the mode's proc. */
+static void emitf(EngineJob *job, const char *fmt, ...) {
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    (void)cli_job_emit(line, job);
+}
+
+/* The case's prompt as davros renders and tokenizes it for its server:
+ * a text case as /v1/completions feeds a string prompt (BOS by the GGUF's
+ * add_bos_token, no template), a chat case through the model's chat
+ * template as /v1/chat/completions does. Returns 1 when the ids equal the
+ * reference's prompt ids, 0 when they differ (*at = first differing index,
+ * *n_out = davros's count), -1 when nothing could be rendered. */
+static int tokens_match(const EvalVectorsRun *r, const EvalCase *c, int *at, int *mine, int *n_out) {
+    GenerationParams gp;
+    gen_params_default(&gp);
+    gp.max_tokens = 1;
+    const char *prompt = c->text;
+    if (c->text) {
+        gp.raw_prompt = true;
+    } else {
+        gp.roles = (const char *const *)c->roles;
+        gp.contents = (const char *const *)c->contents;
+        gp.n_messages = c->n_messages;
+        prompt = c->contents[c->n_messages - 1];
+    }
+    GenSession g;
+    int rc = -1;
+    if (gen_session_prepare(&g, r->cfg, r->w, r->mc, r->t, r->tp, prompt, &gp, NULL, NULL) == 0) {
+        int n = g.n_prompt, k = 0;
+        while (k < n && k < c->n_prompt && g.prompt_tokens[k] == c->tokens[k]) k++;
+        rc = k == n && n == c->n_prompt;
+        *at = k;
+        *mine = k < n ? g.prompt_tokens[k] : -1;
+        *n_out = n;
+    }
+    gen_session_end(&g);
+    return rc;
+}
+
+/* "mean max agree/rows" of one path, or a dash when it did not run. */
+static void stats_cell(char *out, size_t cap, const EvalStats *st, int ran) {
+    if (!ran || st->rows == 0) { snprintf(out, cap, "%-27s", "-"); return; }
+    snprintf(out, cap, "%.5f %.5f %3d/%-3d", st->sum_kl / st->rows, st->max_kl, st->agree, st->rows);
+}
+
+static void emit_row(EngineJob *job, const char *name, const char *tok, const EvalStats *dec,
+                     const EvalStats *pre, int pre_ran, int pass) {
+    char a[64], b[64];
+    stats_cell(a, sizeof(a), dec, 1);
+    stats_cell(b, sizeof(b), pre, pre_ran);
+    emitf(job, "%-12s %-8s %s   %s %s\n", name, tok, a, b, pass ? "" : " OUT OF LIMITS");
+}
+
+/* The first disagreements of a case's decode path, one line. */
+static void emit_diffs(EngineJob *job, const char *name, const EvalStats *st) {
+    if (st->n_diff == 0) return;
+    char line[256];
+    size_t at = (size_t)snprintf(line, sizeof(line), "  %s: top-1 differs at", name);
+    for (int i = 0; i < st->n_diff && i < EVAL_MAX_DIFFS && at < sizeof(line); i++)
+        at += (size_t)snprintf(line + at, sizeof(line) - at, "%s pos %d (reference margin %.3f)",
+                               i ? "," : "", st->diff_pos[i], st->diff_gap[i]);
+    if (st->n_diff > EVAL_MAX_DIFFS && at < sizeof(line))
+        snprintf(line + at, sizeof(line) - at, " and %d more", st->n_diff - EVAL_MAX_DIFFS);
+    emitf(job, "%s\n", line);
+}
+
+/* The case's prompt ids against the reference's: "ok", or "DIFF@i". */
+static int check_tokens(const EvalVectorsRun *r, const EvalCase *c, char *cell, size_t cap) {
+    int at = 0, mine = -1, n = 0;
+    int m = tokens_match(r, c, &at, &mine, &n);
+    if (m == 1) { snprintf(cell, cap, "ok"); return 0; }
+    if (m < 0) snprintf(cell, cap, "ERROR");
+    else snprintf(cell, cap, "DIFF@%d", at);
+    return 1;
+}
+
+/* Both paths over case c. Returns 0, 1 when a path failed or fell outside
+ * the limits, 130 when cancelled; *pre_ran is 0 when the model has no
+ * batched prompt path. */
+static int run_case(EngineJob *job, const EvalVectorsRun *r, const EvalVectors *ev, const EvalCase *c,
+                    EvalStats *dec, EvalStats *pre, int *pre_ran) {
+    TernaryError e = eval_vectors_run_case(c, ev->top_k, EVAL_PATH_DECODE, r->cfg, r->w, r->s, r->mc,
+                                           r->tp, &job->cancel, dec);
+    TernaryError ep = e != TN_OK ? e : eval_vectors_run_case(c, ev->top_k, EVAL_PATH_PREFILL, r->cfg,
+                                                             r->w, r->s, r->mc, r->tp, &job->cancel, pre);
+    if (engine_job_cancelled(job)) return 130;
+    *pre_ran = ep != TN_ERR_UNSUPPORTED;
+    if (e != TN_OK || (ep != TN_OK && *pre_ran)) {
+        emitf(job, "  %s: %s\n", c->name, tn_error_str(e != TN_OK ? e : ep));
+        return 1;
+    }
+    return !eval_stats_pass(dec, ev) || (*pre_ran && !eval_stats_pass(pre, ev));
+}
+
+static void eval_job(EngineJob *job, void *arg) {
+    EvalVectorsRun *r = (EvalVectorsRun *)arg;
+    EvalVectors ev;
+    char err[256];
+    r->rc = 1;
+    job->stats.finish_reason = GEN_FINISH_ERROR;
+    if (eval_vectors_load(r->args->eval_vectors, &ev, err, sizeof(err)) != 0) {
+        emitf(job, "Error: %s: %s\n", r->args->eval_vectors, err);
+        return;
+    }
+    if (ev.vocab != r->cfg->vocab_size) {
+        emitf(job, "Error: the fixture is for %s (vocabulary %d); this model's vocabulary is %d\n",
+              ev.model, ev.vocab, r->cfg->vocab_size);
+        eval_vectors_free(&ev);
+        return;
+    }
+    emitf(job, "eval-vectors: %s (%s), top %d, %d case(s)\nreference: %s\n", ev.model, ev.family,
+          ev.top_k, ev.n_cases, ev.reference);
+    emitf(job, "limits: mean KL <= %g, max KL <= %g, top-1 >= %.0f%% (each case and all)\n",
+          ev.lim_mean_kl, ev.lim_max_kl, ev.lim_top1 * 100.0);
+    emitf(job, "%-12s %-8s %-27s   %-27s\n%-12s %-8s %-27s   %-27s\n", "case", "tokens", "decode",
+          "prefill", "", "", "KL mean KL max  top-1", "KL mean KL max  top-1");
+    EvalStats dec_all, pre_all;
+    memset(&dec_all, 0, sizeof(dec_all));
+    memset(&pre_all, 0, sizeof(pre_all));
+    int bad = 0, pre_any = 0;
+    for (int i = 0; i < ev.n_cases && r->rc != 130; i++) {
+        const EvalCase *c = &ev.cases[i];
+        char tok[16];
+        int tbad = check_tokens(r, c, tok, sizeof(tok));
+        EvalStats dec, pre;
+        memset(&dec, 0, sizeof(dec));
+        memset(&pre, 0, sizeof(pre));
+        int pre_ran = 0, rc = run_case(job, r, &ev, c, &dec, &pre, &pre_ran);
+        if (rc == 130) { r->rc = 130; break; }
+        emit_row(job, c->name, tok, &dec, &pre, pre_ran, rc == 0 && !tbad);
+        emit_diffs(job, c->name, &dec);
+        bad |= rc | tbad;
+        pre_any |= pre_ran;
+        eval_stats_merge(&dec_all, &dec);
+        eval_stats_merge(&pre_all, &pre);
+    }
+    if (r->rc != 130) {
+        bad |= !eval_stats_pass(&dec_all, &ev) || (pre_any && !eval_stats_pass(&pre_all, &ev));
+        emit_row(job, "all", "", &dec_all, &pre_all, pre_any, !bad);
+        if (!pre_any) emitf(job, "prefill: not run (this model has no batched prompt path)\n");
+        emitf(job, "RESULT: %s\n", bad ? "FAIL" : "PASS");
+        r->rc = bad ? 1 : 0;
+        job->stats.finish_reason = GEN_FINISH_STOP;
+    }
+    eval_vectors_free(&ev);
+}
+
+static int print_piece(const char *piece, void *ud) {
+    (void)ud;
+    fputs(piece, stdout);
+    fflush(stdout);
+    return 0;
+}
+
+int eval_vectors_mode(CliApp *app, void *arg) {
+    EvalVectorsRun *r = (EvalVectorsRun *)arg;
+    if (cli_job_run(app, eval_job, r, NULL, print_piece, NULL, NULL) != 0) {
+        fprintf(stderr, "Error: the engine did not run the eval job\n");
+        return 1;
+    }
+    return r->rc;
+}

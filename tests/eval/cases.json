@@ -1,0 +1,19 @@
+{
+  "comment": "Cases for tools/eval_vectors.py: every fixture in tests/eval/ is built from these. The texts were written for davros (no third-party text). A text case is fed as /v1/completions feeds a string prompt; a chat case goes through the model's chat template. every: store the reference row at every n-th prompt position (1 = all); generate: greedy tokens the reference continues with, each one a stored row.",
+  "cases": [
+    {"name": "capital", "text": "The capital of France is", "every": 1, "generate": 12},
+    {"name": "code", "text": "def fibonacci(n):\n    if n < 2:\n        return n\n", "every": 1, "generate": 16},
+    {"name": "unicode", "text": "Zürich, Kraków and São Paulo are cities. In Japanese, Tokyo is written 東京, and Moscow in Russian is", "every": 1, "generate": 8},
+    {"name": "numbers", "text": "Counting by sevens: 7, 14, 21, 28,", "every": 1, "generate": 12},
+    {"name": "chat", "messages": [
+      {"role": "system", "content": "You are a concise assistant."},
+      {"role": "user", "content": "What is 12 times 13? Answer with the number only."}
+    ], "every": 4, "generate": 8},
+    {"name": "chat-turns", "messages": [
+      {"role": "user", "content": "Name a primary colour."},
+      {"role": "assistant", "content": "Red."},
+      {"role": "user", "content": "Name another one."}
+    ], "every": 4, "generate": 8},
+    {"name": "long", "text": "The lighthouse stood on a ledge of black rock a mile from the harbour, and for forty years the same family had kept its lamp. Every evening the keeper climbed the one hundred and twelve steps, trimmed the wick, wound the clockwork that turned the lens, and wrote the weather in a ledger: wind, sea, visibility, and the ships that passed. In winter the storms came from the west and the spray reached the gallery; in summer fog rolled in from the open sea and the keeper rang the bell every half minute until it cleared. The ledgers filled a shelf in the kitchen. Ships changed from sail to steam, and then to diesel, and the lamp changed from oil to paraffin and then to electricity, but the routine stayed the same. When the last keeper left, the light was made automatic and the ledgers were sent to the county archive, where a clerk counted them: there were thirty-eight, one for every year but two. The missing years were 1916 and 1943, and nobody could say what had happened to them. The clerk wrote a note on the box and put it on the shelf with the others. Years later a historian opened the box and read the ledgers from the first page to the last, because she wanted to know how often the fog had come and whether the storms had grown worse. She found that the keepers had written more than the weather. Beside the wind and the sea they had noted births and deaths, a wedding in the harbour church, the price of coal, and once a whale that swam past the rock at dawn. The ledgers, she decided, were the history of the town as much as the history of the sea. The answer to her question, which she gave at the end of her book, was that", "every": 24, "generate": 8}
+  ]
+}

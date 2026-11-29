@@ -855,7 +855,7 @@ $(DST_BUILD)/engine_bug%: tests/dst/engine.c $(DST_XTC_SRCS) $(XTC_SIM_LIB) FORC
 	    $(foreach src,tests/dst/engine.c $(DST_XTC_SRCS),$@.o.d/$(subst /,_,$(src)).o) $(DST_OBJS) \
 	    $$($(XTC_SIM_PC) --libs xtc-sim) -pthread -lm $(LDL) $(SAN)
 
-.PHONY: FORCE_DST_OBJS check-dst check-dst-bugs
+.PHONY: FORCE_DST_OBJS check-dst check-dst-bugs check-eval
 FORCE_DST_OBJS:
 	@$(MAKE) --no-print-directory test-objs >/dev/null
 
@@ -865,6 +865,12 @@ test-objs:
 
 check-dst: $(DST_BUILD)/engine_bug0
 	$(DST_BUILD)/engine_bug0 $(DST_SEEDS)
+
+# `make check-eval [EVAL="tests/eval/x.json ..."]` (ROADMAP 1.8): the
+# release binary against llama.cpp's top-logprob vectors for every fixture
+# whose model is on this host (tests/check_eval.sh, docs/EVAL.md).
+check-eval: release
+	bash tests/check_eval.sh $(EVAL)
 
 DST_BUGS := 1 2 3 4 5 6 7 8 9 10 11 12
 check-dst-bugs: $(XTC_SIM_LIB)

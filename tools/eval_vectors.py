@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Reference top-logprob vectors from llama.cpp for `davros --eval-vectors`.
+
+Starts llama-server on the model (CPU only), and for every case of
+tests/eval/cases.json records what llama.cpp makes of it:
+
+  - the prompt's token ids: a text case through /tokenize as a string prompt
+    of /v1/completions is tokenized (add_special, parse_special); a chat
+    case rendered by /apply-template (the model's own template) and then
+    tokenized the same way, cross-checked against the prompt_tokens that
+    /v1/chat/completions reports for the same messages;
+  - its greedy continuation (`generate` tokens, temperature 0);
+  - the top-k log-probabilities of the next token after chosen positions:
+    every `every`-th prompt position (one /completion request with
+    n_predict 1 per prefix; the prompt cache makes each a one-token
+    forward) and every generated position. llama.cpp's n_probs are the
+    softmax of the raw logits over the whole vocabulary, before sampling.
+
+The fixture goes to --out (tests/eval/<name>.json); its format is
+docs/EVAL.md's. Only the standard library is needed.
+
+Usage:
+  eval_vectors.py --llama-server /path/llama-server --model M.gguf --family llama \
+      --out tests/eval/smollm2-135m-instruct-q8_0.json [--threads 4] [--top-k 10]
+      [--mean-kl 0.01 --max-kl 0.1 --top1 0.9] [--server-arg=--device --server-arg=none]
+"""
+import argparse
+import hashlib
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+
+FORMAT = "davros-logprob-vectors/1"
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def post(base, path, body, timeout=600):
+    req = urllib.request.Request(base + path, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def get(base, path):
+    with urllib.request.urlopen(base + path, timeout=30) as r:
+        return json.loads(r.read())
+
+
+def wait_health(base, proc, timeout=900):
+    end = time.time() + timeout
+    while time.time() < end:
+        if proc.poll() is not None:
+            raise SystemExit(f"llama-server exited with {proc.returncode}")
+        try:
+            with urllib.request.urlopen(base + "/health", timeout=2) as r:
+                if r.status == 200:
+                    return
+        except Exception:
+            pass
+        time.sleep(0.5)
+    raise SystemExit("llama-server did not become healthy")
+
+
+def sha256_head(path, n=1 << 24):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        h.update(f.read(n))
+    return h.hexdigest()
+
+
+def tokenize(base, text):
+    r = post(base, "/tokenize", {"content": text, "add_special": True, "parse_special": True})
+    return [t if isinstance(t, int) else t["id"] for t in r["tokens"]]
+
+
+def prompt_ids(base, case):
+    """The case's prompt ids as llama-server tokenizes them for its endpoint."""
+    if "text" in case:
+        return tokenize(base, case["text"])
+    rendered = post(base, "/apply-template", {"messages": case["messages"]})["prompt"]
+    ids = tokenize(base, rendered)
+    usage = post(base, "/v1/chat/completions", {"messages": case["messages"], "max_tokens": 1,
+                                                "temperature": 0})["usage"]
+    if usage["prompt_tokens"] != len(ids):
+        raise SystemExit(f"case {case['name']}: /apply-template + /tokenize gave {len(ids)} ids, "
+                         f"/v1/chat/completions counted {usage['prompt_tokens']}")
+    return ids
+
+
+def top_row(entry, k):
+    """[id, lp, ...] of one completion_probabilities entry, most likely first."""
+    out = []
+    for t in entry["top_logprobs"][:k]:
+        out += [t["id"], round(t["logprob"], 5)]
+    return out
+
+
+def completion(base, ids, n_predict, k):
+    return post(base, "/completion", {"prompt": ids, "n_predict": n_predict, "n_probs": k,
+                                      "temperature": 0, "cache_prompt": True, "return_tokens": True})
+
+
+def build_case(base, case, k):
+    ids = prompt_ids(base, case)
+    n = len(ids)
+    rows = []
+    # llama-server sends no probabilities for a token whose text ends inside
+    # a UTF-8 character (a CJK character's first byte token); such a row is
+    # left out, here and in the continuation below.
+    for p in range(0, n - 1, case.get("every", 1)):
+        probs = completion(base, ids[:p + 1], 1, k).get("completion_probabilities") or []
+        if probs:
+            rows.append([p] + top_row(probs[0], k))
+    gen = completion(base, ids, case["generate"], k)
+    out_ids = gen["tokens"]
+    # Each probability row names its token: align them in order.
+    i = 0
+    for entry in gen.get("completion_probabilities") or []:
+        while i < len(out_ids) and out_ids[i] != entry["id"]:
+            i += 1
+        if i == len(out_ids):
+            raise SystemExit(f"case {case['name']}: a probability row matches no generated token")
+        rows.append([n - 1 + i] + top_row(entry, k))
+        i += 1
+    rec = {"name": case["name"]}
+    rec.update({key: case[key] for key in ("text", "messages") if key in case})
+    # Row r follows tokens[0..pos]: the sequence ends at the last row's token.
+    rec.update({"prompt_tokens": n, "tokens": (ids + out_ids)[:rows[-1][0] + 1], "rows": rows})
+    return rec
+
+
+def server_version(binary):
+    try:
+        r = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=60)
+        lines = [ln for ln in (r.stdout + r.stderr).splitlines() if ln.startswith("version")]
+        return lines[0] if lines else "unknown"
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--llama-server", required=True)
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--family", required=True, help="GGUF architecture (llama, qwen2, gemma3, ...)")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--cases", default=os.path.join(os.path.dirname(__file__), "..", "tests", "eval",
+                                                    "cases.json"))
+    ap.add_argument("--only", default="", help="comma-separated case names (default: all)")
+    ap.add_argument("--top-k", type=int, default=10)
+    ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--ctx", type=int, default=2048)
+    ap.add_argument("--mean-kl", type=float, default=0.01)
+    ap.add_argument("--max-kl", type=float, default=0.1)
+    ap.add_argument("--top1", type=float, default=0.9)
+    ap.add_argument("--server-arg", action="append", default=[], help="extra llama-server argument")
+    a = ap.parse_args()
+
+    cases = json.load(open(a.cases))["cases"]
+    if a.only:
+        keep = set(a.only.split(","))
+        cases = [c for c in cases if c["name"] in keep]
+    port = free_port()
+    base = f"http://127.0.0.1:{port}"
+    cmd = [a.llama_server, "-m", a.model, "--port", str(port), "--host", "127.0.0.1", "-t", str(a.threads),
+           "-c", str(a.ctx), "-np", "1", "--no-webui"] + a.server_arg
+    log = open(a.out + ".server.log", "w")
+    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        wait_health(base, proc)
+        props = get(base, "/props")
+        vocab = None
+        try:
+            vocab = get(base, "/v1/models")["data"][0]["meta"]["n_vocab"]
+        except (KeyError, IndexError, TypeError):
+            pass
+        recs = []
+        for c in cases:
+            t0 = time.time()
+            recs.append(build_case(base, c, a.top_k))
+            print(f"  {c['name']}: {recs[-1]['prompt_tokens']} prompt tokens, {len(recs[-1]['rows'])} rows, "
+                  f"{time.time() - t0:.1f} s", flush=True)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        log.close()
+    if not vocab:
+        raise SystemExit("llama-server's /v1/models did not report n_vocab")
+    fix = {
+        "format": FORMAT,
+        "family": a.family,
+        "model": os.path.basename(os.path.realpath(a.model)),
+        "model_sha256_16MiB": sha256_head(a.model),
+        "reference": f"llama.cpp llama-server ({server_version(a.llama_server)}, "
+                     f"build {props.get('build_info', '?')}, CPU, {a.threads} threads)",
+        "vocab": vocab,
+        "top_k": a.top_k,
+        "limits": {"mean_kl": a.mean_kl, "max_kl": a.max_kl, "top1": a.top1},
+        "cases": recs,
+    }
+    with open(a.out, "w") as f:
+        # One row per line keeps diffs of a regenerated fixture readable.
+        f.write(json.dumps({k: v for k, v in fix.items() if k != "cases"}, ensure_ascii=False)[:-1])
+        f.write(',"cases":[\n')
+        for i, r in enumerate(recs):
+            head = {k: v for k, v in r.items() if k != "rows"}
+            f.write(json.dumps(head, ensure_ascii=False)[:-1] + ',"rows":[\n')
+            f.write(",\n".join(json.dumps(row) for row in r["rows"]))
+            f.write("]}" + (",\n" if i + 1 < len(recs) else "\n"))
+        f.write("]}\n")
+    os.remove(a.out + ".server.log")
+    print(f"wrote {a.out}: {sum(len(r['rows']) for r in recs)} rows, {os.path.getsize(a.out)} bytes")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

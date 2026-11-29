@@ -43,6 +43,7 @@ typedef struct {
     int  rope_layout;         /* --rope-layout auto|norm|neox: -1 = from GGUF arch */
     char *perplexity_file;    /* --perplexity <file>: evaluate PPL, then exit */
     char *embed_text;         /* --embed <text>: print each line's embedding, then exit */
+    char *eval_vectors;       /* --eval-vectors <fixture.json>: check logprob vectors, then exit */
     int  ppl_ctx;             /* --ppl-ctx <n>: tokens per chunk (512) */
     int  ppl_chunks;          /* --ppl-chunks <n>: 0 = all */
     char *imatrix_collect;    /* --imatrix-collect <file>: measure an importance matrix, then exit */

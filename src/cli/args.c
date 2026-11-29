@@ -79,6 +79,10 @@ void print_usage(const char *prog_name) {
     printf("                      llama-perplexity method: chunks of --ppl-ctx tokens\n");
     printf("                      (default 512), second half of each chunk scored;\n");
     printf("                      --ppl-chunks N limits the chunk count).\n");
+    printf("  --eval-vectors <json> Check the model against a reference engine's top-logprob\n");
+    printf("                      vectors (tests/eval/*.json): prompt token ids, then KL and\n");
+    printf("                      top-1 agreement of the decode and prefill paths; exit 0\n");
+    printf("                      when within the file's limits (docs/EVAL.md)\n");
     printf("  --imatrix-collect <file> Measure an importance matrix on a text file, as\n");
     printf("                      llama-imatrix does (chunks of --ppl-ctx tokens, --ppl-chunks\n");
     printf("                      N of them), write it to --imatrix-out <file> (default\n");
@@ -585,6 +589,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->ignore_eos = false;
     args->rope_layout = -1;
     args->perplexity_file = NULL;
+    args->eval_vectors = NULL;
     args->embed_text = NULL;
     args->ppl_ctx = 512;
     args->ppl_chunks = 0;
@@ -765,6 +770,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->watermark_delta = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--perplexity") == 0 && i + 1 < argc) {
             args->perplexity_file = argv[++i];
+        } else if (strcmp(argv[i], "--eval-vectors") == 0 && i + 1 < argc) {
+            args->eval_vectors = argv[++i];
         } else if (strcmp(argv[i], "--imatrix-collect") == 0 && i + 1 < argc) {
             args->imatrix_collect = argv[++i];
         } else if (strcmp(argv[i], "--imatrix-out") == 0 && i + 1 < argc) {

@@ -474,6 +474,7 @@ set(CLI_SOURCES
     src/cli/args.c
     src/cli/cli_app.c
     src/cli/batch_cmd.c
+    src/cli/eval_cmd.c
     src/cli/quantize_cmd.c
     src/cli/fit_cmd.c
     src/cli/config_cmd.c
@@ -576,6 +577,7 @@ set(DISTRIBUTED_SOURCES
 
 set(EVAL_SOURCES
     src/eval/perplexity.c
+    src/eval/logprob_vectors.c
 )
 
 set(BRAND_SOURCES
