@@ -308,6 +308,20 @@
   of the free memory is a margin for an estimate, so remove the estimate before the margin.
   Check a report's configuration against its logs before reasoning from it.
 
+### 2026-11-29 — A systemone request tokenized up to 64 long prompts on the request loop
+
+- `api_systemone_parse` renders and tokenizes the whole state once per question, and
+  handle_systemone ran it on the request proc. One state of about 700 tokens asked 64 questions
+  held the loop 46 ms on meh ("loop stall: a proc ran 46.1 ms (budget 20.0 ms)"); the w4-enc
+  review had seen 302 ms with 64 questions of 255 options and filed it under F2, but only the
+  engine-side budget was fixed then. The new /v1/systemone/batch route multiplies the prompts by
+  the states (64 x 64), so the stall would have grown with it: 73 ms for 64 states and one
+  question.
+- Fix: both routes parse through run_on_pool, as large chat bodies do; the parse's
+  thread-local error text is copied into the call struct before the pool thread returns.
+- Lesson: a parse whose cost grows with a count the request chooses (questions, states, inputs)
+  runs on the blocking pool, whatever its size today.
+
 ### 2026-11-26 — Any GGUF model died with SIGILL on an x86 CPU without AVX2
 
 - On meh (Xeon E5-2697 v2: AVX and F16C, no AVX2 or FMA) `davros --model smollm2-q8_0.gguf

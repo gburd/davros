@@ -198,6 +198,23 @@
 - Left: the `deepseek-v3` and `kimi-k2` pre-tokenizers, FP8 (B15), MTP as a draft (B14c),
   GPU paths, batched Qwen3.5.
 
+### 2026-11-29 — laya for pg.ddx.io: /v1/systemone/batch, davros batch, convert_laya.sh (wip/w7-laya)
+
+- What: `POST /v1/systemone/batch` (laya-serve's route: `states` up to 64, one job, `{results,
+  total_usage}`, each result bit-identical to the single route's); `davros batch` accepts
+  `/v1/rerank`, `/v1/systemone` and `/v1/systemone/batch` lines; `tools/convert_laya.sh` wraps
+  llama.cpp's converter and `davros --quantize` into F32/F16/Q8_0 files with sums; the systemone
+  parse runs on the blocking pool.
+- Why: pg.ddx.io's request (a laya-serve client posts several states a request to
+  `/v1/systemone/batch` for a laya fine-tune; items 2-4: converter, JSON lines, batching).
+- Affected: api/systemone.c/.h, api/http_server.c (route, api_batch_route, pool parse),
+  api/openapi.c, cli/batch_cmd.c/.h, tools/convert_laya.sh, tests/e2e_encoders.sh,
+  tests/test_openapi.c, docs/WEBUI_GUIDE.md, CHANGELOG.md.
+- Measured: laya 0.4.15 fp32 CPU against the F32 GGUF on 300 synthetic states (30-702 tokens):
+  every probability within 2.5e-6 and every decision equal, for a laya fine-tune and for
+  typed-decisions (60 states, 34 questions); F16 gives the same bits as F32 (laya ships F16
+  weights); Q8_0 misses the 1e-3 bar (max 0.016-0.019). Throughput: the report.
+
 ### 2026-11-29: libxtc submodule to v2026.11.29 (wip/w7-xtc)
 
 - What: third_party/libxtc moves from d51d9c8a (main, 2026-11-19, ABI 2.3-era) to f51a282c
