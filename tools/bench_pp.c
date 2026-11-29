@@ -14,8 +14,13 @@
  * tg in tokens per second. The prompt ids do not depend on the tokenizer, so two builds or
  * two engines given the same --pp see the same work.
  *
+ * With --batch B (2..64), the tg phase instead decodes B sequences at once,
+ * one row each per step through transformer_forward_multi_ex (the batched
+ * decode a server runs at concurrency B), and reports B * M tokens per
+ * second; each sequence first prefills the same prompt.
+ *
  * Usage: build/tools/bench_pp <model.gguf> [--pp N] [--tg M] [--reps R]
- *        [--threads T] [--chunk C]
+ *        [--threads T] [--chunk C] [--batch B]
  *        (make build/tools/bench_pp)
  */
 #include "cli/model_load.h"
@@ -97,6 +102,26 @@ static double run_tg(int first, int n_prompt, int n, LoadedModel *m, ThreadPool 
     return now_s() - t0;
 }
 
+/* Seconds to decode n steps of `batch` sequences at once, one row each per
+ * step through the batched forward (a server's decode step). Each sequence
+ * starts after its own copy of a prompt of n_prompt rows (states[k] must
+ * have them) and feeds back its greedy pick. */
+static double run_batch(RunState **states, int batch, int first, int n_prompt, int n,
+                        LoadedModel *m, SpecBatchScratch *sb, ThreadPool *tp, float *logits) {
+    int tok[64], pos[64];
+    for (int k = 0; k < batch; k++) tok[k] = first;
+    double t0 = now_s();
+    for (int i = 0; i < n; i++) {
+        for (int k = 0; k < batch; k++) pos[k] = n_prompt + i;
+        if (transformer_forward_multi_ex(tok, pos, states, batch, NULL, &m->config, &m->weights,
+                                         sb, &m->moe_config, tp, logits) != TN_OK)
+            return -1.0;
+        for (int k = 0; k < batch; k++)
+            tok[k] = argmax(logits + (size_t)k * m->config.vocab_size, m->config.vocab_size);
+    }
+    return now_s() - t0;
+}
+
 static void report(const char *what, int n, double *t, int reps) {
     qsort(t, (size_t)reps, sizeof(double), cmp_double);
     printf("%s%d best %.1f tok/s  median %.1f tok/s  (%d rounds)\n", what, n, n / t[0],
@@ -109,16 +134,18 @@ int main(int argc, char **argv) {
                         " [--chunk C]\n", argv[0]);
         return 2;
     }
-    int n_pp = 512, n_tg = 64, reps = 5, threads = 4, chunk = 128;
+    int n_pp = 512, n_tg = 64, reps = 5, threads = 4, chunk = 128, batch = 1;
     for (int i = 2; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--pp")) n_pp = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--tg")) n_tg = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--reps")) reps = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--threads")) threads = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--chunk")) chunk = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--batch")) batch = atoi(argv[i + 1]);
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
-    if (n_pp < 2 || n_tg < 0 || reps < 1 || reps > 64 || threads < 1 || chunk < 1) {
+    if (n_pp < 2 || n_tg < 0 || reps < 1 || reps > 64 || threads < 1 || chunk < 1 ||
+        batch < 1 || batch > 64) {
         fprintf(stderr, "bad option value\n");
         return 2;
     }
@@ -140,7 +167,19 @@ int main(int argc, char **argv) {
     float *logits = (float *)malloc((size_t)vocab * sizeof(float));
     SpecBatchScratch sb;
     memset(&sb, 0, sizeof(sb));
-    if (!ids || !logits || spec_batch_scratch_alloc(&sb, &m.config, chunk) != TN_OK) {
+    float *blogits = (float *)malloc((size_t)batch * (size_t)vocab * sizeof(float));
+    RunState *states[64];
+    states[0] = m.state;
+    for (int k = 1; k < batch; k++) {
+        states[k] = (RunState *)calloc(1, sizeof(RunState));
+        if (!states[k] || run_state_alloc(states[k], &m.config, n_pp + n_tg + 1) != TN_OK) {
+            fprintf(stderr, "out of memory\n");
+            return 1;
+        }
+        run_state_kv_reserve(states[k], &m.config, n_pp + n_tg + 1);
+    }
+    if (!ids || !logits || !blogits ||
+        spec_batch_scratch_alloc(&sb, &m.config, chunk > batch ? chunk : batch) != TN_OK) {
         fprintf(stderr, "out of memory\n");
         return 1;
     }
@@ -162,14 +201,33 @@ int main(int argc, char **argv) {
     for (int r = 0; r < reps; r++) {
         tpp[r] = run_pp(ids, n_pp, chunk, &m, &sb, tp, logits, &last);
         if (tpp[r] < 0) { fprintf(stderr, "forward failed\n"); return 1; }
-        ttg[r] = n_tg > 0 ? run_tg(last, n_pp, n_tg, &m, tp) : 0.0;
+        const unsigned lh = hash_floats(logits, vocab);
+        if (batch > 1 && n_tg > 0) {
+            /* The other sequences get the same prompt (its KV copied). */
+            for (int k = 1; k < batch; k++) {
+                m.state = states[k];
+                int lk;
+                if (run_pp(ids, n_pp, chunk, &m, &sb, tp, logits, &lk) < 0) return 1;
+            }
+            m.state = states[0];
+            ttg[r] = run_batch(states, batch, last, n_pp, n_tg, &m, &sb, tp, blogits) / batch;
+            if (ttg[r] < 0) { fprintf(stderr, "forward failed\n"); return 1; }
+        } else {
+            ttg[r] = n_tg > 0 ? run_tg(last, n_pp, n_tg, &m, tp) : 0.0;
+        }
         printf("round %d: pp%d %.3f s (%.1f tok/s)", r, n_pp, tpp[r], n_pp / tpp[r]);
-        if (n_tg > 0) printf("  tg%d %.3f s (%.1f tok/s)", n_tg, ttg[r], n_tg / ttg[r]);
-        printf("  next %d logits %08x\n", last, hash_floats(logits, vocab));
+        if (n_tg > 0) printf("  tg%d%s %.3f s (%.1f tok/s)", n_tg, batch > 1 ? "xB" : "",
+                             ttg[r], n_tg / ttg[r]);
+        printf("  next %d logits %08x\n", last, lh);
     }
     report("pp", n_pp, tpp, reps);
     if (n_tg > 0) report("tg", n_tg, ttg, reps);
     spec_batch_scratch_free(&sb);
+    for (int k = 1; k < batch; k++) {
+        run_state_free(states[k]);
+        free(states[k]);
+    }
+    free(blogits);
     free(ids);
     free(logits);
     loaded_model_free(&m);
