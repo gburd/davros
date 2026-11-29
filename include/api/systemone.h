@@ -27,6 +27,14 @@
  * questions run as one exclusive engine job on the device thread; the
  * reply is built back on the request proc. Images (files, images) are not
  * supported by laya and are refused with 501.
+ *
+ * POST /v1/systemone/batch (2026-11-29, laya-serve's route of that name)
+ * takes "states": [state, ...] (at most 64) in place of "state", asks
+ * every state the same questions in one job (the questions of several
+ * states share encoder passes), and answers
+ *   {"results": [{"model", "answers", "usage"}, ...] (one per state, in
+ *    order), "total_usage": {"input_tokens": n, "output_tokens": 0}}.
+ * --encoder-max-tokens bounds all the states' questions together.
  */
 
 #include "api/api_server.h"
@@ -36,16 +44,18 @@
 #define SYSTEMONE_MAX_QUESTIONS 64
 /* Options of one choice question, at most (llama.cpp's laya limit). */
 #define SYSTEMONE_MAX_OPTIONS 255
+/* States of one /v1/systemone/batch request, at most (laya-serve's limit). */
+#define SYSTEMONE_MAX_STATES 64
 
 typedef struct SystemOneJob SystemOneJob;
 
 /* 1 when the model serves /v1/systemone (a decision model). */
 int api_systemone_supported(const ApiContext *ctx);
 
-/* Parses body into a job for the engine. NULL with *status / *why set
- * (400 for a bad request, 501 when the model is not a decision model or
- * the request has images, 500). */
-SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_t len,
+/* Parses body into a job for the engine; batch: a /v1/systemone/batch
+ * body. NULL with *status / *why set (400 for a bad request, 501 when the
+ * model is not a decision model or the request has images, 500). */
+SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_t len, int batch,
                                   int *status, const char **why);
 
 EngineJob *api_systemone_job(SystemOneJob *sj);

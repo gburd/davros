@@ -40,7 +40,9 @@ typedef struct {
 
 struct SystemOneJob {
     EngineJob    job;    /* first: the engine hands back &job */
-    int          n;
+    int          n;      /* questions in q: n_states x nq, state by state */
+    int          nq;     /* questions of one state */
+    int          n_states;   /* states of /v1/systemone/batch, 0 for /v1/systemone */
     SoQuestion  *q;
     int          step_timeout_s;   /* the server's, for engine_job_limit_run */
     TernaryError err;
@@ -332,20 +334,55 @@ static const char *so_question(const ApiContext *ctx, SystemOneJob *sj, SoQuesti
 }
 
 /* The tokens every question runs, against --encoder-max-tokens. Returns
- * NULL or why (in sj->why). */
+ * NULL or why (in sj->why). A batch counts all its states' questions. */
 static const char *so_budget(const ApiContext *ctx, SystemOneJob *sj) {
     const int cap = ctx->server_config.encoder_max_tokens;
     long long tokens = 0;
     for (int i = 0; i < sj->n; i++) tokens += sj->q[i].n_ids;
     if (cap <= 0 || tokens <= cap) return NULL;
-    snprintf(sj->why, sizeof(sj->why),
-             "\"questions\": the questions hold %lld tokens, more than one request may run "
-             "(--encoder-max-tokens %d); send fewer or shorter questions",
-             tokens, cap);
+    if (sj->n_states)
+        snprintf(sj->why, sizeof(sj->why),
+                 "\"states\": the states and their questions hold %lld tokens, more than one "
+                 "request may run (--encoder-max-tokens %d); send fewer states per request",
+                 tokens, cap);
+    else
+        snprintf(sj->why, sizeof(sj->why),
+                 "\"questions\": the questions hold %lld tokens, more than one request may run "
+                 "(--encoder-max-tokens %d); send fewer or shorter questions",
+                 tokens, cap);
     return sj->why;
 }
 
-SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_t len,
+/* The states of the request: one ("state") or, for a batch, the array
+ * "states". Returns NULL with *n set, or why. */
+static const char *so_states(const JsonValue *root, int batch, const JsonValue **one,
+                             const JsonValue **arr, int *n) {
+    *one = NULL;
+    *arr = NULL;
+    *n = 1;
+    if (!batch) {
+        *one = json_value_get(root, "state");
+        return !*one || (*one)->type == JV_NULL ? "\"state\" must be provided" : NULL;
+    }
+    *arr = json_value_get(root, "states");
+    if (!*arr || (*arr)->type != JV_ARR || (*arr)->n == 0) return "\"states\" must be a non-empty array";
+    if ((*arr)->n > SYSTEMONE_MAX_STATES) return "too many states (at most 64)";
+    for (int i = 0; i < (*arr)->n; i++)
+        if ((*arr)->v[i].type == JV_NULL) return "\"states\" must not hold null";
+    *n = (*arr)->n;
+    return NULL;
+}
+
+/* A batch's error from state s's prompt ("the prompt is longer than the
+ * model's context") as "states[<s>]: <msg>". A question's own error
+ * (q_err, in sj->why) is the same for every state and stays as it is. */
+static const char *so_state_err(SystemOneJob *sj, int s, const char *msg) {
+    if (!msg || !sj->n_states || msg == sj->why || strcmp(msg, "out of memory") == 0) return msg;
+    snprintf(sj->why, sizeof(sj->why), "states[%d]: %s", s, msg);
+    return sj->why;
+}
+
+SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_t len, int batch,
                                   int *status, const char **why) {
     *status = 501;
     if (!api_systemone_supported(ctx)) { *why = "This model is not a decision model"; return NULL; }
@@ -358,14 +395,15 @@ SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_
     json_value_keep_last(root);
     SystemOneJob *sj = (SystemOneJob *)calloc(1, sizeof(*sj));
     const char *bad = !sj ? "out of memory" : NULL;
-    const JsonValue *state = json_value_get(root, "state");
+    const JsonValue *state = NULL, *states = NULL;
+    int n_states = 1;
     const JsonValue *qs = json_value_get(root, "questions");
     const JsonValue *files[2] = { json_value_get(root, "files"), json_value_get(root, "images") };
     static const char *const files_key[2] = { "\"files\" must be an array", "\"images\" must be an array" };
-    if (!bad && (!state || state->type == JV_NULL)) bad = "\"state\" must be provided";
+    if (!bad) bad = so_states(root, batch, &state, &states, &n_states);
     /* shortcut: the rendered prompt is a C string, so a U+0000 in the
      * request is refused; llama.cpp keeps it as a character. */
-    if (!bad && (has_nul(state) || (qs && has_nul(qs)))) bad = "strings must not contain U+0000";
+    if (!bad && (has_nul(state ? state : states) || (qs && has_nul(qs)))) bad = "strings must not contain U+0000";
     if (!bad && (!qs || qs->type != JV_OBJ || qs->n == 0)) bad = "\"questions\" must be a non-empty object";
     if (!bad && qs->n > SYSTEMONE_MAX_QUESTIONS) bad = "too many questions (at most 64)";
     for (int i = 0; !bad && i < 2; i++)
@@ -376,11 +414,18 @@ SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_
             bad = "This server does not support image input for decisions";
         }
     if (!bad) {
-        sj->q = (SoQuestion *)calloc((size_t)qs->n, sizeof(SoQuestion));
+        sj->n_states = batch ? n_states : 0;
+        sj->nq = qs->n;
+        sj->q = (SoQuestion *)calloc((size_t)n_states * (size_t)qs->n, sizeof(SoQuestion));
         if (!sj->q) bad = "out of memory";
-        sj->n = sj->q ? qs->n : 0;
+        sj->n = sj->q ? n_states * qs->n : 0;
     }
-    for (int i = 0; !bad && i < sj->n; i++) bad = so_question(ctx, sj, &sj->q[i], qs->keys[i], &qs->v[i], state);
+    /* Each state renders every question: state s's are q[s * nq ...]. */
+    for (int i = 0; !bad && i < sj->n; i++) {
+        const int s = i / sj->nq, k = i % sj->nq;
+        bad = so_question(ctx, sj, &sj->q[i], qs->keys[k], &qs->v[k], states ? &states->v[s] : state);
+        bad = so_state_err(sj, s, bad);
+    }
     if (!bad) bad = so_budget(ctx, sj);
     json_value_free(root);
     if (bad) {
@@ -409,7 +454,7 @@ static int so_aborted(void *job) { return engine_job_should_stop((EngineJob *)jo
 
 void api_systemone_run(EngineJob *job, ApiContext *ctx) {
     SystemOneJob *sj = (SystemOneJob *)job;
-    EncDecideSeq seqs[SYSTEMONE_MAX_QUESTIONS];
+    EncDecideSeq seqs[ENC_MAX_SEQS];
     const EncRun run = { ctx->tp, so_aborted, job, &ctx->enc_dev };
     engine_job_limit_run(job, sj->step_timeout_s);
     sj->err = TN_OK;
@@ -417,7 +462,7 @@ void api_systemone_run(EngineJob *job, ApiContext *ctx) {
         if (engine_job_should_stop(job)) { sj->err = TN_ERR_INVALID_ARGS; break; }
         /* The questions from i whose rows fit one batch (always one). */
         int k = 0, rows = 0;
-        while (i + k < sj->n && (k == 0 || rows + sj->q[i + k].n_ids <= SO_BATCH_ROWS)) {
+        while (i + k < sj->n && k < ENC_MAX_SEQS && (k == 0 || rows + sj->q[i + k].n_ids <= SO_BATCH_ROWS)) {
             const SoQuestion *q = &sj->q[i + k];
             seqs[k] = (EncDecideSeq){ { q->ids, q->n_ids }, q->type, q->markers, q->n_opt, q->scores };
             rows += q->n_ids;
@@ -495,6 +540,25 @@ static void so_answer(JsonBuf *jb, const EncDecisionHead *d, const SoQuestion *q
     jb_raw(jb, num);
 }
 
+/* One state's {model, answers, usage} object from its nq questions q.
+ * Returns the tokens they ran. */
+static long long so_result(JsonBuf *jb, const ApiContext *ctx, const SoQuestion *q, int nq) {
+    const EncDecisionHead *d = ctx->weights->enc->decision;
+    jb_raw(jb, "{\"model\":"); jb_str(jb, api_model_id(ctx));
+    jb_raw(jb, ",\"answers\":{");
+    long long tokens = 0;
+    for (int i = 0; i < nq; i++) {
+        if (i) jb_raw(jb, ",");
+        jb_key(jb, q[i].id);
+        so_answer(jb, d, &q[i]);
+        tokens += q[i].n_ids;
+    }
+    jb_raw(jb, "},\"usage\":{\"input_tokens\":");
+    jb_int(jb, tokens);
+    jb_raw(jb, ",\"output_tokens\":0}}");
+    return tokens;
+}
+
 char *api_systemone_reply(const ApiContext *ctx, SystemOneJob *sj, int *status) {
     if (sj->err != TN_OK) {
         *status = sj->stopped == ENGINE_STOP_DEADLINE ? 503 : 500;
@@ -507,21 +571,22 @@ char *api_systemone_reply(const ApiContext *ctx, SystemOneJob *sj, int *status) 
                       "\"type\":\"server_error\"}}");
         return jb_finish(&eb);
     }
-    const EncDecisionHead *d = ctx->weights->enc->decision;
     JsonBuf jb;
     jb_init(&jb);
-    jb_raw(&jb, "{\"model\":"); jb_str(&jb, api_model_id(ctx));
-    jb_raw(&jb, ",\"answers\":{");
-    long long tokens = 0;
-    for (int i = 0; i < sj->n; i++) {
-        if (i) jb_raw(&jb, ",");
-        jb_key(&jb, sj->q[i].id);
-        so_answer(&jb, d, &sj->q[i]);
-        tokens += sj->q[i].n_ids;
+    if (!sj->n_states) {
+        so_result(&jb, ctx, sj->q, sj->nq);
+    } else {
+        /* laya-serve's /v1/systemone/batch: one result per state, in order. */
+        long long total = 0;
+        jb_raw(&jb, "{\"results\":[");
+        for (int s = 0; s < sj->n_states; s++) {
+            if (s) jb_raw(&jb, ",");
+            total += so_result(&jb, ctx, sj->q + (size_t)s * sj->nq, sj->nq);
+        }
+        jb_raw(&jb, "],\"total_usage\":{\"input_tokens\":");
+        jb_int(&jb, total);
+        jb_raw(&jb, ",\"output_tokens\":0}}");
     }
-    jb_raw(&jb, "},\"usage\":{\"input_tokens\":");
-    jb_int(&jb, tokens);
-    jb_raw(&jb, ",\"output_tokens\":0}}");
     char *out = jb_finish(&jb);
     *status = out ? 200 : 500;
     return out;

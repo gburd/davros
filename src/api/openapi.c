@@ -101,7 +101,7 @@ static const char OPENAPI_DOCS_HTML[] =
 "</script>"
 "</body></html>";
 
-/* More paths, between parts 1 and 2 (each part stays under C99's limit). */
+/* More paths, between parts 1 and 2 (each part stays under C99's limit of 4095). */
 static const char OPENAPI_JSON_3[] =
     "\"/v1/lora\":{\"get\":{\"summary\":\"Loaded LoRA adapters: {object: list, data: [{id, default, sha256}]}; a request picks one by model <model>:<id>, <id>, or field lora\","
       "\"responses\":{\"200\":{\"description\":\"OK\"}}}},"
@@ -119,6 +119,12 @@ static const char OPENAPI_JSON_3[] =
       "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Bad query, documents or top_n\"},\"501\":{\"description\":\"The model has no classifier head\"}}}},"
     "\"/v1/systemone\":{\"post\":{\"summary\":\"TypeSafe System One on a decision model (laya): {state, questions {id: {type choice|score|noul, instructions, criteria}}} -> {model, answers {id: {type, choice|score|noul, probabilities, legend, confidence}}, usage {input_tokens, output_tokens 0}}\","
       "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Invalid request (llama.cpp's messages)\"},\"501\":{\"description\":\"Not a decision model, or images\"}}}},"
+    "\"/v1/systemone/batch\":{\"post\":{\"summary\":\"System One over several states (laya-serve's shape): {states [state, ...] (at most 64), questions} -> {results [{model, answers, usage}, ...] in order, total_usage}; one job, --encoder-max-tokens counts every state's questions\","
+      "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Invalid request; a state's own error names it (states[i])\"},\"501\":{\"description\":\"Not a decision model, or images\"}}}},"
+"";
+
+/* The paths after part 3, also between parts 1 and 2. */
+static const char OPENAPI_JSON_4[] =
     "\"/v1/responses\":{\"post\":{\"summary\":\"OpenAI Responses: input (string or items), instructions, tools, tool_choice, "
       "max_output_tokens, text.format, previous_response_id (the last 256 stored responses), stream (response.* events)\","
       "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Invalid request (error.param)\"}}}},"
@@ -133,12 +139,14 @@ static char *g_openapi;
 static pthread_once_t g_openapi_once = PTHREAD_ONCE_INIT;
 
 static void openapi_join(void) {
-    size_t a = strlen(OPENAPI_JSON_1), b = strlen(OPENAPI_JSON_3), c = strlen(OPENAPI_JSON_2);
-    g_openapi = (char *)malloc(a + b + c + 1);
+    size_t a = strlen(OPENAPI_JSON_1), b = strlen(OPENAPI_JSON_3), d = strlen(OPENAPI_JSON_4);
+    size_t c = strlen(OPENAPI_JSON_2);
+    g_openapi = (char *)malloc(a + b + d + c + 1);
     if (!g_openapi) return;
     memcpy(g_openapi, OPENAPI_JSON_1, a);
     memcpy(g_openapi + a, OPENAPI_JSON_3, b);
-    memcpy(g_openapi + a + b, OPENAPI_JSON_2, c + 1);
+    memcpy(g_openapi + a + b, OPENAPI_JSON_4, d);
+    memcpy(g_openapi + a + b + d, OPENAPI_JSON_2, c + 1);
 }
 
 /* Built once, kept for the process lifetime. NULL only if out of memory. */

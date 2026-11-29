@@ -2475,7 +2475,7 @@ static int handle_kv_blocks(Conn *c, ApiContext *ctx, const char *extra_headers)
 static int handle_embeddings(Conn *c, const char *body, size_t body_len, ApiContext *ctx,
                              const char *extra_headers);
 static int handle_systemone(Conn *c, const char *body, size_t body_len, ApiContext *ctx,
-                            const char *extra_headers);
+                            int batch, const char *extra_headers);
 static int handle_rerank(Conn *c, const char *body, size_t body_len, ApiContext *ctx,
                          const char *extra_headers);
 static void send_invalid_status(Conn *c, int status, const char *param, const char *why,
@@ -3646,7 +3646,9 @@ static void handle_connection(Conn *c) {
     } else if (post && strcmp(req.path, "/v1/embeddings") == 0) {
         status = handle_embeddings(c, req.body, req.body_len, ctx, extra_headers);
     } else if (post && strcmp(req.path, "/v1/systemone") == 0) {
-        status = handle_systemone(c, req.body, req.body_len, ctx, extra_headers);
+        status = handle_systemone(c, req.body, req.body_len, ctx, 0, extra_headers);
+    } else if (post && strcmp(req.path, "/v1/systemone/batch") == 0) {
+        status = handle_systemone(c, req.body, req.body_len, ctx, 1, extra_headers);
     } else if (post && (strcmp(req.path, "/v1/rerank") == 0 || strcmp(req.path, "/rerank") == 0 ||
                         strcmp(req.path, "/v1/reranking") == 0 || strcmp(req.path, "/reranking") == 0)) {
         status = handle_rerank(c, req.body, req.body_len, ctx, extra_headers);
@@ -3781,13 +3783,14 @@ static int handle_embeddings(Conn *c, const char *body, size_t body_len, ApiCont
     return status;
 }
 
-/* POST /v1/systemone (api/systemone.h), as /v1/embeddings: parse, render
- * and tokenize here, every question in one exclusive engine job. */
+/* POST /v1/systemone and (batch) /v1/systemone/batch (api/systemone.h),
+ * as /v1/embeddings: parse, render and tokenize here, every question of
+ * every state in one exclusive engine job. */
 static int handle_systemone(Conn *c, const char *body, size_t body_len, ApiContext *ctx,
-                            const char *extra_headers) {
+                            int batch, const char *extra_headers) {
     int status = 400;
     const char *why = NULL;
-    SystemOneJob *sj = api_systemone_parse(ctx, body, body_len, &status, &why);
+    SystemOneJob *sj = api_systemone_parse(ctx, body, body_len, batch, &status, &why);
     if (!sj) {
         send_error_ex(c, status, why, extra_headers);
         return status;

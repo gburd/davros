@@ -144,6 +144,7 @@ the CLI.
 | `POST /v1/messages` | Anthropic Messages, run as a chat completion: `system`, `messages` with text, `tool_use` and `tool_result` blocks, `tools`, `tool_choice`, `max_tokens`, `stop_sequences`, `thinking` (`budget_tokens` is the reasoning budget, `disabled` a budget of 0); streamed as `message_start` .. `message_stop` events |
 | `POST /v1/embeddings` | OpenAI embeddings on an encoder or a decoder with a pooling type (see below) |
 | `POST /v1/systemone` | Decisions on a laya decision model: choices, scores and yes/no with probabilities (see below) |
+| `POST /v1/systemone/batch` | The same questions over several states in one request (laya-serve's shape) |
 | `POST /v1/rerank` | Scores documents against a query on a reranker; also `/rerank`, `/v1/reranking`, `/reranking` (see below) |
 | `GET /v1/models` | Model metadata (file name, context length, layers, dims, vision/MoE flags) |
 | `GET /v1/config` | Server generation defaults, valid ranges, feature flags, UI title; `config` = where each default comes from (`sources`: default/file/env/cli), the config file `path` and whether the UI may save (`writable`) |
@@ -214,6 +215,12 @@ or more of these, depending on what the file holds:
   `confidence`; `choice` adds the best option, `score` the expected level and the `legend`,
   `noul` the probability of yes. A repeated key counts once, the last one sent. Images
   (`files`, `images`) get `501`, as laya does not take them.
+- `POST /v1/systemone/batch` asks several states the same questions, as laya-serve's route of
+  that name does: `{"states": [state, ...], "questions": {...}}` (at most 64 states) returns
+  `{"results": [...], "total_usage": {"input_tokens": n, "output_tokens": 0}}`, one result per
+  state in order, each what `/v1/systemone` returns for that state. The states run as one job,
+  so their questions share encoder passes; an error in one state's prompt names it
+  (`states[3]: ...`).
 - `POST /v1/rerank` on a reranker (an encoder with a classifier head, such as
   gte-reranker-modernbert-base or bge-reranker-v2-m3): `{"query": "...", "documents": ["...", ...], "top_n": k}`
   returns `results` of `index` and `relevance_score`, highest first (Jina and Cohere's shape);

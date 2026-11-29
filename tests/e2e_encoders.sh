@@ -354,6 +354,45 @@ PY
 )
     [ "$r" = ok ] && pass "systemone: over the token budget 400, repeated keys count once, files not an array 400, a 1 MB instruction" \
         || fail "systemone limits ($r)"
+    # /v1/systemone/batch (laya-serve's shape): each state's result is the
+    # single route's answer for it, bit for bit, in order; total_usage sums
+    # them; a state's error names it; more than 64 states, or the states over
+    # --encoder-max-tokens together, get 400.
+    r=$("$PY" - "$PORT" "$REF" <<'PY'
+import json, sys, urllib.request, urllib.error
+port, ref = sys.argv[1], sys.argv[2]
+def post(path, body):
+    r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(),
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=300) as f: return f.status, json.loads(f.read())
+    except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b"{}")
+bad = []
+req = json.load(open(f"{ref}/systemone_requests.json"))[0]
+states = [req["state"], "short", {"k": [1, 2]}, req["state"] + " Second copy, longer."]
+single = [post("/v1/systemone", {"state": s, "questions": req["questions"]})[1] for s in states]
+st, got = post("/v1/systemone/batch", {"states": states, "questions": req["questions"]})
+if st != 200 or got.get("results") != single: bad.append(f"results {st}")
+elif got["total_usage"] != {"input_tokens": sum(x["usage"]["input_tokens"] for x in single), "output_tokens": 0}:
+    bad.append(f"total_usage {got['total_usage']}")
+q = {"a": {"type": "noul", "instructions": "p"}}
+for body, want in (({"state": "x", "questions": q}, '"states" must be a non-empty array'),
+                   ({"states": [], "questions": q}, '"states" must be a non-empty array'),
+                   ({"states": ["x", None], "questions": q}, '"states" must not hold null'),
+                   ({"states": ["x"] * 65, "questions": q}, "too many states (at most 64)"),
+                   ({"states": ["x", "word " * 9000], "questions": q},
+                    "states[1]: the prompt is longer than the model's context"),
+                   ({"states": ["x"], "questions": {"a": {"type": "bad", "instructions": "p"}}},
+                    'questions.a: "type" must be one of: choice, score, noul')):
+    st, got = post("/v1/systemone/batch", body)
+    if st != 400 or got["error"]["message"] != want: bad.append(f"{want[:20]}: {st} {got}")
+st, got = post("/v1/systemone/batch", {"states": ["word " * 3000] * 4, "questions": q})
+if st != 400 or "send fewer states per request" not in got["error"]["message"]: bad.append(f"budget {st}")
+print("ok" if not bad else "bad " + "; ".join(bad))
+PY
+)
+    [ "$r" = ok ] && pass "systemone/batch: each state's answers equal the single request's, total_usage, errors name the state, 64 states, token budget" \
+        || fail "systemone/batch ($r)"
     stop
 fi
 # ── XLM-RoBERTa: bge-m3, bge-reranker-v2-m3 ─────────────────────────────────
