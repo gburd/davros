@@ -26,6 +26,8 @@ void server_config_init(ServerConfig *sc) {
     sc->queue_timeout_s = 120;
     sc->client_timeout_s = DAVROS_CLIENT_TIMEOUT_DEFAULT;
     sc->max_connections = DAVROS_MAX_CONNECTIONS_DEFAULT;
+    sc->keepalive_timeout_s = DAVROS_KEEPALIVE_TIMEOUT_DEFAULT;
+    sc->keepalive_requests = DAVROS_KEEPALIVE_REQUESTS_DEFAULT;
     sc->step_timeout_s = DAVROS_STEP_TIMEOUT_DEFAULT;
     sc->encoder_max_tokens = DAVROS_ENCODER_MAX_TOKENS_DEFAULT;
     sc->parallel = 1;

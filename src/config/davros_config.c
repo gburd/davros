@@ -93,6 +93,8 @@ static const DavrosCfgKey g_schema[] = {
     { "queue-timeout",   DAVROS_CFG_INT,    "server", "Seconds a queued request waits", NULL, 0, 86400, 0 },
     { "client-timeout",  DAVROS_CFG_INT,    "server", "Seconds a client may send or accept nothing", NULL, 1, DAVROS_CLIENT_TIMEOUT_MAX, 0 },
     { "max-connections", DAVROS_CFG_INT,    "server", "Client connections served at once", NULL, 1, DAVROS_MAX_CONNECTIONS_MAX, 0 },
+    { "timeout-keep-alive", DAVROS_CFG_INT, "server", "Seconds a connection stays open for the next request (0 = close after each reply)", NULL, 0, DAVROS_CLIENT_TIMEOUT_MAX, 0 },
+    { "keep-alive-requests", DAVROS_CFG_INT, "server", "Requests one connection may carry", NULL, 1, DAVROS_KEEPALIVE_REQUESTS_MAX, 0 },
     { "step-timeout",    DAVROS_CFG_INT,    "server", "Seconds one generation step may run before the server exits (0 = never)", NULL, 0, DAVROS_STEP_TIMEOUT_MAX, 0 },
     { "parallel",        DAVROS_CFG_INT,    "server", "Chat requests served at once (1 = one at a time)", NULL, 1, DAVROS_PARALLEL_MAX, 0 },
     { "parallel-batch",  DAVROS_CFG_INT,    "server", "Tokens per batched forward pass with --parallel", NULL, 1, DAVROS_PARALLEL_BATCH_MAX, 0 },

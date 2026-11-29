@@ -33,6 +33,13 @@
 #define DAVROS_CLIENT_TIMEOUT_DEFAULT  30
 #define DAVROS_CLIENT_TIMEOUT_MAX      86400
 #define DAVROS_MAX_CONNECTIONS_DEFAULT 256
+/* --timeout-keep-alive: seconds a kept-alive connection may sit idle between
+ * requests (uvicorn's default, which vLLM and SGLang serve with; llama.cpp's
+ * cpp-httplib uses the same 5). --keep-alive-requests: requests one
+ * connection may carry (cpp-httplib's 100). */
+#define DAVROS_KEEPALIVE_TIMEOUT_DEFAULT  5
+#define DAVROS_KEEPALIVE_REQUESTS_DEFAULT 100
+#define DAVROS_KEEPALIVE_REQUESTS_MAX     (1 << 30)
 /* --grammar-memory-mb: the run-time memory of every request's grammar
  * together (sampling/gbnf.h; one state may take about 60 MB). 0 = no limit. */
 #define DAVROS_GRAMMAR_MEMORY_MB_DEFAULT 1024
@@ -118,6 +125,8 @@ typedef struct {
     int              queue_timeout_s; /* --queue-timeout: seconds a queued request waits */
     int              client_timeout_s; /* --client-timeout: seconds a client may stall a read or write */
     int              max_connections;  /* --max-connections: open client connections at once */
+    int              keepalive_timeout_s;  /* --timeout-keep-alive: idle seconds between requests, 0 = one request each */
+    int              keepalive_requests;   /* --keep-alive-requests: requests one connection may carry */
     int              step_timeout_s;   /* --step-timeout: hung-device limit, 0 = off */
     int              encoder_max_tokens; /* --encoder-max-tokens: systemone / rerank / encoder embeddings request budget, 0 = none */
     int              parallel;        /* --parallel: chat requests served at once (1 = sequential) */

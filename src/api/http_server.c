@@ -180,6 +180,14 @@
  * once (nothing in flight); the rest are killed if the drain runs out. */
 #define REQ_GROUP            "davros.requests"
 #define REQ_GROUP_READING    "davros.requests.reading"
+/* Request procs kept alive between two requests. At --max-connections the
+ * listener sends one of them REQ_MSG_IDLE_CLOSE, so new clients are not held
+ * in the backlog behind connections that only wait. */
+#define REQ_GROUP_IDLE       "davros.requests.idle"
+#define REQ_MSG_IDLE_CLOSE   0x30   /* listener -> idle request proc (engine kinds are 0x10..0x26) */
+/* Bytes of a pipelined next request a connection keeps while its current
+ * reply is made; past this the connection closes after the reply. */
+#define HTTP_PIPELINE_MAX    (64 * 1024)
 /* GET /v1/update waits this long for the "update" server (it answers from
  * memory; the wait covers a restart). */
 #define UPDATE_CALL_NS       (2LL * 1000 * 1000 * 1000)
@@ -201,6 +209,20 @@ typedef struct {
     int64_t     dl;
     int         finished;       /* handle_connection returned (not unwound) */
     int         tls;            /* a TLS session is attached to fd (conn_io) */
+    /* HTTP/1.1 keep-alive: 1 while this connection may take another request
+     * after the current one (the request asked for it, the response was
+     * delimited, and --keep-alive-requests is not used up); each response's
+     * Connection header says which. `served` counts requests answered;
+     * `extra` holds the bytes read past the current request (the start of a
+     * pipelined next one), carried to its read. */
+    int         keep;
+    int         served;
+    char       *extra;
+    size_t      extra_len;
+    /* The reply in progress is a stream with Transfer-Encoding: chunked
+     * (an HTTP/1.1 request on a connection kept alive): every body write is
+     * a chunk (body_write), and request_main ends it with the last chunk. */
+    int         chunked;
     /* The request's public id ("chatcmpl-...", "cmpl-...") once known, ""
      * before. xtc_proc_userdata() of the request proc points here, so any
      * code on the proc can name the request (req_log). */
@@ -242,6 +264,45 @@ static int64_t io_deadline(const ApiContext *ctx) {
     return conn_deadline(ctx->server_config.client_timeout_s);
 }
 
+/* The Connection header of a delimited response: keep-alive while the
+ * connection takes another request (Conn.keep), else close. */
+static const char *conn_header(const Conn *c) {
+    return c->keep ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
+}
+
+/* conn_write_all for the response helpers: a reply that did not go out
+ * whole ends the connection after it. */
+static void conn_write(Conn *c, const void *buf, size_t len) {
+    if (conn_write_all(c->fd, buf, len, c->dl) != 0) c->keep = 0;
+}
+
+/* Writes len bytes of a stream's body: as one chunk when the stream is
+ * chunked (Conn.chunked), else as they are. Returns 0, or -1 when the
+ * client is gone (the connection then closes after the reply). */
+static int body_write(Conn *c, const void *buf, size_t len, int64_t dl) {
+    if (len == 0) return 0;
+    char size[24];
+    int n = c->chunked ? snprintf(size, sizeof(size), "%zx\r\n", len) : 0;
+    int rc = (n > 0 ? conn_write_all(c->fd, size, (size_t)n, dl) : 0) == 0 &&
+             conn_write_all(c->fd, buf, len, dl) == 0 &&
+             (!c->chunked || conn_write_all(c->fd, "\r\n", 2, dl) == 0) ? 0 : -1;
+    if (rc != 0) c->keep = 0;
+    return rc;
+}
+
+/* Keeps the bytes past the current request (the start of a pipelined next
+ * one) for the next read. More than HTTP_PIPELINE_MAX ends the connection
+ * after this reply instead. */
+static void keep_extra(Conn *c, const char *p, size_t n) {
+    if (n == 0) return;
+    if (c->extra_len + n > HTTP_PIPELINE_MAX) { c->keep = 0; return; }
+    char *nb = (char *)realloc(c->extra, c->extra_len + n);
+    if (!nb) { c->keep = 0; return; }
+    memcpy(nb + c->extra_len, p, n);
+    c->extra = nb;
+    c->extra_len += n;
+}
+
 /* ── Request ids ─────────────────────────────────────────────────────────── */
 
 /* A request's id: 128 bits from the OS random source as 32 hex digits
@@ -268,28 +329,32 @@ static void send_response_ex(Conn *c, int status, const char *content_type,
     const char *extra = extra_headers ? extra_headers : "";
     int n;
     if (streaming) {
-        /* 2026-07-15: no Transfer-Encoding: the SSE writers send raw bytes
-         * and the connection closes when done, so EOF delimits the body
-         * (RFC 7230 §3.3.3 case 7). */
+        /* A stream's length is not known up front: on a connection kept
+         * alive its body is chunked (RFC 9112 §7.1), so the client finds
+         * its end and may send the next request; otherwise the connection
+         * closes when done and EOF delimits the body (RFC 7230 §3.3.3 case
+         * 7; an HTTP/1.0 client cannot read chunks). */
+        c->chunked = c->keep;
         n = snprintf(hdr, sizeof(hdr),
             "HTTP/1.1 %d OK\r\n"
             "Content-Type: %s\r\n"
             "Cache-Control: no-cache\r\n"
-            "Connection: close\r\n"
+            "%s%s"
             "%s"
-            "\r\n", status, content_type, extra);
+            "\r\n", status, content_type, c->chunked ? "Transfer-Encoding: chunked\r\n" : "",
+            conn_header(c), extra);
     } else {
         n = snprintf(hdr, sizeof(hdr),
             "HTTP/1.1 %d OK\r\n"
             "Content-Type: %s\r\n"
             "Content-Length: %zu\r\n"
-            "Connection: close\r\n"
             "%s"
-            "\r\n", status, content_type, body_len, extra);
+            "%s"
+            "\r\n", status, content_type, body_len, conn_header(c), extra);
     }
     c->dl = io_deadline(c->ctx);
-    if (n > 0) (void)conn_write_all(c->fd, hdr, (size_t)n, c->dl);
-    if (body && !streaming) (void)conn_write_all(c->fd, body, body_len, c->dl);
+    if (n > 0) conn_write(c, hdr, (size_t)n);
+    if (body && !streaming) conn_write(c, body, body_len);
 }
 
 /* Error type for a message: a restart of the engine is retryable, and says
@@ -321,15 +386,14 @@ static void send_error_ex(Conn *c, int status, const char *msg, const char *extr
         "HTTP/1.1 %d Error\r\n"
         "Content-Type: application/json\r\n"
         "Content-Length: %zu\r\n"
-        "Connection: close\r\n"
-        "%s%s"
-        "\r\n", status, strlen(body),
+        "%s%s%s"
+        "\r\n", status, strlen(body), conn_header(c),
         status == 503 ? "Retry-After: 1\r\n" : "",   /* restart / shutdown: retryable */
         extra);
     c->dl = io_deadline(c->ctx);
     if (n > 0) {
-        (void)conn_write_all(c->fd, hdr, (size_t)n, c->dl);
-        (void)conn_write_all(c->fd, body, strlen(body), c->dl);
+        conn_write(c, hdr, (size_t)n);
+        conn_write(c, body, strlen(body));
     }
 }
 
@@ -345,11 +409,11 @@ static void send_json_heap(Conn *c, int status, char *body, const char *extra_he
         char hdr[1024];
         int n = snprintf(hdr, sizeof(hdr),
             "HTTP/1.1 %d Error\r\nContent-Type: application/json\r\n"
-            "Content-Length: %zu\r\nConnection: close\r\n%s\r\n",
-            status, strlen(body), extra_headers ? extra_headers : "");
+            "Content-Length: %zu\r\n%s%s\r\n",
+            status, strlen(body), conn_header(c), extra_headers ? extra_headers : "");
         c->dl = io_deadline(c->ctx);
-        if (n > 0) (void)conn_write_all(c->fd, hdr, (size_t)n, c->dl);
-        (void)conn_write_all(c->fd, body, strlen(body), c->dl);
+        if (n > 0) conn_write(c, hdr, (size_t)n);
+        conn_write(c, body, strlen(body));
     }
     c->out = NULL;
     free(body);
@@ -365,7 +429,7 @@ static void send_sse_error(Conn *c, const char *why) {
     jb_raw(&jb, ",\"type\":"); jb_str(&jb, type);
     jb_raw(&jb, retryable ? ",\"retryable\":true}}\n\n" : "}}\n\n");
     char *ev = jb_finish(&jb);
-    if (ev) (void)conn_write_all(c->fd, ev, strlen(ev), io_deadline(c->ctx));
+    if (ev) (void)body_write(c, ev, strlen(ev), io_deadline(c->ctx));
     free(ev);
 }
 
@@ -1173,12 +1237,14 @@ static int handle_debug(Conn *c, ApiContext *ctx, const char *what, const char *
     if (d.rc != 0) { send_error_ex(c, 500, "Could not capture the runtime state", extra_headers); return 500; }
     char hdr[512];
     int n = snprintf(hdr, sizeof(hdr),
-        "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %zu\r\n%sConnection: close\r\n%s\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %zu\r\n%s%s%s\r\n",
         dial9 ? "application/octet-stream" : "text/plain; charset=utf-8", d.len,
-        dial9 ? "Content-Disposition: attachment; filename=\"davros.d9\"\r\n" : "", extra_headers);
+        dial9 ? "Content-Disposition: attachment; filename=\"davros.d9\"\r\n" : "", conn_header(c),
+        extra_headers);
     c->dl = io_deadline(ctx);
-    if (n > 0 && (size_t)n < sizeof(hdr)) (void)conn_write_all(c->fd, hdr, (size_t)n, c->dl);
-    (void)conn_write_all(c->fd, d.buf, d.len, c->dl);
+    if (n > 0 && (size_t)n < sizeof(hdr)) conn_write(c, hdr, (size_t)n);
+    else c->keep = 0;
+    conn_write(c, d.buf, d.len);
     c->out = NULL;
     free(d.buf);
     return 200;
@@ -1933,6 +1999,7 @@ typedef struct ChatOut {
     ApiContext  *ctx;
     EngineShared *esh;             /* the engine its jobs go to (engine_for_job) */
     int          eng_k, eng_units, eng_prio; /* its index, the load charged and its priority (engine_unroute) */
+    uint64_t     eref;             /* the request's monitor of the engine, 0 = none */
     ChatChoice  *ch;               /* prompts x n choices */
     int          n;
     int          n_prompts;        /* /v1/completions prompts (1 for chat) */
@@ -2069,7 +2136,7 @@ static char *chat_out_json_reason(ChatOut *o, int only, const char *reason) {
 static int sse_event(Conn *c, char *ev, int64_t dl) {
     if (!ev) return -1;
     c->out = ev;
-    int rc = conn_write_all(c->fd, ev, strlen(ev), dl);
+    int rc = body_write(c, ev, strlen(ev), dl);
     c->out = NULL;
     free(ev);
     return rc;
@@ -2141,7 +2208,7 @@ static int dialect_write(ChatOut *o, char *ev) {
     if (!o->stream || o->client_gone) { free(ev); return 0; }
     chat_out_headers(o);
     o->c->out = ev;
-    int rc = conn_write_all(o->c->fd, ev, strlen(ev), io_deadline(o->ctx));
+    int rc = body_write(o->c, ev, strlen(ev), io_deadline(o->ctx));
     o->c->out = NULL;
     free(ev);
     if (rc < 0) { o->client_gone = 1; cancel_own_jobs(o); }
@@ -2369,7 +2436,7 @@ static int chat_out_grammar_failed(ChatOut *o) {
     if (busy) {
         if (dialect_stream_error(o, msg, NULL, NULL)) return 1;
         send_sse_error(o->c, msg);
-        (void)conn_write_all(o->c->fd, "data: [DONE]\n\n", 14, io_deadline(o->ctx));
+        (void)body_write(o->c, "data: [DONE]\n\n", 14, io_deadline(o->ctx));
         return 1;
     }
     if (!o->headers_sent) {
@@ -2384,7 +2451,7 @@ static int chat_out_grammar_failed(ChatOut *o) {
     jb_raw(&jb, "}}\n\n");
     int64_t dl = io_deadline(o->ctx);
     if (sse_event(o->c, jb_finish(&jb), dl) == 0)
-        (void)conn_write_all(o->c->fd, "data: [DONE]\n\n", 14, dl);
+        (void)body_write(o->c, "data: [DONE]\n\n", 14, dl);
     return 1;
 }
 
@@ -2463,7 +2530,7 @@ static void chat_out_finish(ChatOut *o) {
         const char *fr = last >= 0 ? choice_finish(&o->ch[last]) : NULL;
         if (sse_event(o->c, chat_out_json(o, last, head->completions && last >= 0 ? "" : NULL, fr, 1, 1),
                       dl) == 0)
-            (void)conn_write_all(o->c->fd, "data: [DONE]\n\n", 14, dl);
+            (void)body_write(o->c, "data: [DONE]\n\n", 14, dl);
     } else {
         /* 2026-07-15: build the JSON body first so Content-Length is right. */
         char *json = chat_out_json(o, -1, NULL, NULL, 1, 0);
@@ -2959,6 +3026,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
         eng = engine_wait_restart(o->esh, XTC_PID_NONE, ENGINE_RESTART_WAIT_NS);
     else if (!xtc_pid_is_none(eng) && xtc_monitor(eng, &eref) != XTC_OK)
         eng = XTC_PID_NONE;
+    o->eref = eref;
     /* Monitored first: a DOWN of this engine then reaches us even if it dies
      * right after taking a job (its successor answers; see the DOWN case).
      * The jobs are admitted at the top of the loop below. */
@@ -3017,6 +3085,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
         if (rc == XTC_OK && (rev & (XTC_IO_READABLE | XTC_IO_HUP | XTC_IO_ERR))) {
             char tmp[256];
             long nr = conn_probe(c->fd, tmp, sizeof(tmp));
+            if (nr > 0) keep_extra(c, tmp, (size_t)nr);   /* a pipelined next request */
             if ((nr != CONN_NO_DATA && nr <= 0) || (rev & (XTC_IO_HUP | XTC_IO_ERR))) {   /* gone */
                 o->client_gone = 1;
                 cancel_own_jobs(o);
@@ -3044,6 +3113,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
                          * device may still hold one; the process is about to
                          * exit. */
                         req_log("the engine went down and none came back; answering 503");
+                        c->keep = 0;   /* the engine may still send pieces of the leaked jobs */
                         if (!o->client_gone) {
                             if (!o->headers_sent) send_error_ex(c, 503, "Engine unavailable", extra_headers);
                             else if (!dialect_stream_error(o, "Engine unavailable", NULL, NULL))
@@ -3067,7 +3137,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
                     char line[64];
                     int ln = snprintf(line, sizeof(line), ": queued %d\n\n",
                                       ((EngineQueuedMsg *)msg)->position);
-                    if (conn_write_all(c->fd, line, (size_t)ln, io_deadline(ctx)) != 0) {
+                    if (body_write(c, line, (size_t)ln, io_deadline(ctx)) != 0) {
                         o->client_gone = 1;
                         cancel_own_jobs(o);
                     }
@@ -3140,6 +3210,9 @@ typedef struct {
     char host[256];
     int  has_origin;
     int  has_authorization;
+    int  http11;         /* the request line says HTTP/1.1 (or later) */
+    int  conn_close;     /* Connection: close */
+    int  conn_keep;      /* Connection: keep-alive (an HTTP/1.0 client's opt-in) */
 } HttpRequest;
 
 /* Copies a header value starting at *p up to (not including) \r or \n into
@@ -3172,6 +3245,7 @@ static int http_parse(const char *buf, size_t buf_len, HttpRequest *req) {
     while (*p && *p != ' ' && *p != '\r' && i < sizeof(req->path) - 1) req->path[i++] = *p++;
     req->path[i] = '\0';
     if (*p != ' ') return 0;
+    req->http11 = strncmp(p + 1, "HTTP/1.", 7) == 0 && p[8] >= '1' && p[8] <= '9';
 
     /* Skip to end of request line */
     while (*p && *p != '\n') p++;
@@ -3196,6 +3270,13 @@ static int http_parse(const char *buf, size_t buf_len, HttpRequest *req) {
             copy_header_value(p + 13, req->content_type, sizeof(req->content_type));
         } else if (strncasecmp(p, "host:", 5) == 0) {
             copy_header_value(p + 5, req->host, sizeof(req->host));
+        } else if (strncasecmp(p, "connection:", 11) == 0) {
+            char v[64];
+            copy_header_value(p + 11, v, sizeof(v));
+            req->conn_close |= strcasestr(v, "close") != NULL;
+            req->conn_keep |= strcasestr(v, "keep-alive") != NULL;
+        } else if (strncasecmp(p, "transfer-encoding:", 18) == 0) {
+            req->is_chunked = 1;   /* a body this server does not read */
         }
         /* Skip to next line */
         while (*p && *p != '\n') p++;
@@ -3210,61 +3291,70 @@ static int http_parse(const char *buf, size_t buf_len, HttpRequest *req) {
     return 1;
 }
 
-/* Reads the whole request (headers + body). Returns the buffer (NUL-terminated,
- * *total bytes) or NULL after answering 413 or giving up (EOF, deadline). */
+/* Whether buf[0..total) (NUL-terminated) holds a whole request: its headers
+ * and the Content-Length bytes of body after them (none without the
+ * header). Returns 1 with *end the request's length, 0 when more must be
+ * read, or -1 when the body is larger than HTTP_MAX_BODY_BYTES. */
+static int request_complete(const char *buf, size_t total, size_t *end) {
+    const char *hdrs_end = strstr(buf, "\r\n\r\n");
+    size_t sep = 4;
+    if (!hdrs_end) { hdrs_end = strstr(buf, "\n\n"); sep = 2; }
+    if (!hdrs_end) return 0;
+    size_t header_end = (size_t)(hdrs_end - buf) + sep;
+    const char *cl = strcasestr(buf, "content-length:");
+    long content_length = cl && cl < hdrs_end ? atol(cl + 15) : 0;
+    if (content_length > HTTP_MAX_BODY_BYTES) return -1;
+    /* No Content-Length: no body expected (GET/HEAD/OPTIONS and bodyless
+     * POST); the request ends with its headers (2026-07-15: reading on
+     * blocked forever). */
+    if (content_length < 0) content_length = 0;
+    if (total < header_end + (size_t)content_length) return 0;
+    *end = header_end + (size_t)content_length;
+    return 1;
+}
+
+/* Reads the whole request (headers + body), after any bytes a previous
+ * request read past its end. Returns the buffer (NUL-terminated at the
+ * request's end, *total its length; bytes after it go to Conn.extra) or
+ * NULL after answering 413 or giving up (EOF, deadline). */
 static char *read_request(Conn *c, size_t *total_out) {
-    size_t cap = HTTP_RECV_BUF, total = 0;
+    size_t cap = HTTP_RECV_BUF, total = 0, end = 0;
+    while (cap < c->extra_len + 1024) cap *= 2;
     char *buf = (char *)req_alloc(c, cap);
     c->recv_buf = buf;                   /* the Conn owns it from here */
+    c->keep = 0;                         /* until the request says otherwise */
     if (!buf) return NULL;
-    int headers_done = 0;
-    long content_length = -1;
-    size_t header_end = 0;
+    if (c->extra_len) memcpy(buf, c->extra, c->extra_len);
+    total = c->extra_len;
+    buf[total] = '\0';
+    free(c->extra);
+    c->extra = NULL;
+    c->extra_len = 0;
     int64_t dl = io_deadline(c->ctx);
-    while (total < HTTP_MAX_BODY_BYTES + 4096) {
-        long n = conn_read_some(c->fd, buf + total, cap - total - 1, dl);
-        if (n <= 0) break;
-        total += (size_t)n;
-        buf[total] = '\0';
-        if (!headers_done) {
-            char *hdrs_end = strstr(buf, "\r\n\r\n");
-            size_t sep = 4;
-            if (!hdrs_end) { hdrs_end = strstr(buf, "\n\n"); sep = 2; }
-            if (hdrs_end) {
-                headers_done = 1;
-                header_end = (size_t)(hdrs_end - buf) + sep;
-                char *cl = strcasestr(buf, "content-length:");
-                if (cl && cl < hdrs_end) content_length = atol(cl + 15);
-                /* No Content-Length: no body expected (GET/HEAD/OPTIONS and
-                 * bodyless POST) — stop at the end of the headers.
-                 * (2026-07-15: reading on blocked forever.) */
-                if (content_length < 0) break;
-                if (content_length > HTTP_MAX_BODY_BYTES) {
-                    send_error(c, 413, "Request body too large");
-                    return NULL;
-                }
-                if (total >= header_end + (size_t)content_length) break;
-            }
-        } else if (content_length >= 0 && total >= header_end + (size_t)content_length) {
-            break;
-        }
+    int done = 0;
+    while ((done = request_complete(buf, total, &end)) == 0) {
         if (cap - total < 1024) {
             size_t new_cap = cap * 2;
-            if (new_cap > HTTP_MAX_BODY_BYTES + 8192) {
-                send_error(c, 413, "Request body too large");
-                return NULL;
-            }
+            if (new_cap > HTTP_MAX_BODY_BYTES + 8192) { done = -1; break; }
             char *nb = (char *)req_alloc(c, new_cap);   /* an mctx has no realloc */
-            if (!nb) break;
+            if (!nb) return NULL;
             memcpy(nb, buf, total + 1);
             req_free(c, buf);
             buf = c->recv_buf = nb;
             cap = new_cap;
         }
+        long n = conn_read_some(c->fd, buf + total, cap - total - 1, dl);
+        if (n <= 0) return NULL;
+        total += (size_t)n;
+        buf[total] = '\0';
     }
-    if (total == 0 || !headers_done) return NULL;
-    buf[total] = '\0';
-    *total_out = total;
+    if (done < 0) {
+        send_error(c, 413, "Request body too large");
+        return NULL;
+    }
+    keep_extra(c, buf + end, total - end);
+    buf[end] = '\0';
+    *total_out = end;
     return buf;
 }
 
@@ -3281,6 +3371,14 @@ static void handle_connection(Conn *c) {
         send_error(c, 400, "Malformed HTTP request");
         return;
     }
+    /* Keep-alive (HTTP/1.1's default, an HTTP/1.0 client's opt-in) while
+     * the connection has requests left and the server is not stopping. A
+     * request with a Transfer-Encoding body is answered and closed: its
+     * body was not read, so the next request's start is not known. */
+    const ServerConfig *scfg = &ctx->server_config;
+    c->keep = (req.http11 ? !req.conn_close : req.conn_keep) && !req.is_chunked &&
+              scfg->keepalive_timeout_s > 0 && c->served + 1 < scfg->keepalive_requests &&
+              atomic_load(&ctx->running) && !atomic_load(&ctx->engine.shutdown);
 
     /* ── CORS + auth gate (applied ahead of dispatch; /health always open) ── */
     char extra_headers[512];
@@ -3389,7 +3487,11 @@ static void handle_connection(Conn *c) {
         /* Web UI (Phase 22.2): "/" and files under "/assets/", after every
          * API route so nothing above is shadowed. Other unmatched GETs fall
          * through here for client-side SPA routing. Files from --static-dir
-         * are read with xtc_aio, which parks this proc, not a pool thread. */
+         * are read with xtc_aio, which parks this proc, not a pool thread.
+         * shortcut: these replies say Connection: close (static_assets.c
+         * writes its own headers); keep them alive if the web UI's page
+         * loads show up in a profile. */
+        c->keep = 0;
         status = static_assets_serve_dl(c->fd, req.path, &ctx->server_config, extra_headers,
                                         io_deadline(ctx));
     } else {
@@ -3434,6 +3536,7 @@ static int exclusive_wait(Conn *c, ApiContext *ctx, EngineJob *job, const char *
         if (rc == XTC_OK && (rev & (XTC_IO_READABLE | XTC_IO_HUP | XTC_IO_ERR))) {
             char tmp[256];
             long nr = conn_probe(c->fd, tmp, sizeof(tmp));
+            if (nr > 0) keep_extra(c, tmp, (size_t)nr);   /* a pipelined next request */
             if ((nr != CONN_NO_DATA && nr <= 0) || (rev & (XTC_IO_HUP | XTC_IO_ERR))) {   /* gone */
                 gone = 1;
                 atomic_store(&job->cancel, 1);
@@ -3466,6 +3569,7 @@ static int exclusive_wait(Conn *c, ApiContext *ctx, EngineJob *job, const char *
     }
     if (eref) (void)xtc_demonitor(eref, XTC_DEMONITOR_FLUSH);
     if (got <= 0) {   /* shortcut: no engine came back; its job is leaked, the process is stopping */
+        c->keep = 0;
         send_error_ex(c, 503, "Engine unavailable", extra_headers);
         return -503;
     }
@@ -3622,10 +3726,12 @@ static void request_exited(void *arg) {
         req_log("ended before its reply was complete (a contained fault or a kill); "
                 "its buffers were released");
     (void)xtc_pg_unsubscribe(reg, REQ_GROUP_READING, xtc_self());
+    (void)xtc_pg_unsubscribe(reg, REQ_GROUP_IDLE, xtc_self());
     (void)xtc_pg_unsubscribe(reg, REQ_GROUP, xtc_self());
     (void)xtc_proc_set_userdata(NULL);   /* c->id is freed below */
     metrics_connection_closed(&ctx->metrics);
     (void)xtc_gate_leave(ctx->req_gate);   /* the listener entered it for this proc */
+    free(c->extra);
     free(c);
 }
 
@@ -3636,6 +3742,63 @@ static void request_tls_release(void *arg) {
     Conn *c = (Conn *)arg;
     if (c->tls) conn_tls_close(c->fd);
     c->tls = 0;
+}
+
+/* 1 when every choice's job is the request's again (none is the engine's,
+ * which would still send it pieces) and the client is still there. */
+static int chat_jobs_back(const ChatOut *o) {
+    for (int i = 0; o->ch && i < o->n; i++)
+        if (o->ch[i].job_state == CJ_ENGINE) return 0;
+    return !o->client_gone;
+}
+
+/* Between two requests on a kept-alive connection: frees what the last one
+ * held (as request_release does at the end), drops its engine monitor, and
+ * gives the proc back its request label and scheduling class. */
+static void request_reset(Conn *c) {
+    if (c->chat && c->chat->eref) (void)xtc_demonitor(c->chat->eref, XTC_DEMONITOR_FLUSH);
+    request_release(c);
+    c->id[0] = '\0';
+    (void)xtc_proc_set_label(NULL);
+    (void)xtc_proc_set_class(c->ctx->cls_request);
+}
+
+/* A kept-alive connection between requests: waits up to
+ * --timeout-keep-alive for the next request's first bytes, in the readers'
+ * group (a shutdown kills it at once, as a connection that never sent
+ * anything) and the idle group (at --max-connections the listener tells one
+ * idle connection to close, so it does not hold a place a new client
+ * needs). A non-blocking read comes first: TLS may already hold the bytes.
+ * Messages that arrive meanwhile are dropped (an engine's DOWN, a stale
+ * close request). Returns 1 when the next request has begun (its bytes are
+ * in Conn.extra), 0 when the connection is to close. */
+static int await_next_request(Conn *c) {
+    ApiContext *ctx = c->ctx;
+    xtc_reg_t *reg = xtc_app_registry(ctx->app);
+    (void)xtc_pg_subscribe(reg, REQ_GROUP_READING, xtc_self());
+    if (c->extra_len) return 1;   /* pipelined: read while the last reply was made */
+    (void)xtc_pg_subscribe(reg, REQ_GROUP_IDLE, xtc_self());
+    int64_t end = xtc_clock_mono() + (int64_t)ctx->server_config.keepalive_timeout_s * 1000000000LL;
+    for (;;) {
+        char tmp[4096];
+        long n = conn_probe(c->fd, tmp, sizeof(tmp));
+        if (n > 0) keep_extra(c, tmp, (size_t)n);
+        if (n != CONN_NO_DATA) break;   /* data, the client's close, or an error */
+        int close_now = 0;
+        void *msg = NULL;
+        size_t sz = 0;
+        while (xtc_recv(&msg, &sz, 0) == XTC_OK) {
+            close_now |= sz == 1 && ((const uint8_t *)msg)[0] == REQ_MSG_IDLE_CLOSE;
+            xtc_free(msg);
+        }
+        int64_t left = end - xtc_clock_mono();
+        uint32_t rev = 0;
+        if (close_now || left <= 0 ||
+            xtc_proc_wait_fd(c->fd, XTC_IO_READABLE | XTC_IO_HUP | XTC_IO_ERR, left, &rev) != XTC_OK)
+            break;
+    }
+    (void)xtc_pg_unsubscribe(reg, REQ_GROUP_IDLE, xtc_self());
+    return c->extra_len > 0;
 }
 
 static void request_main(void *arg) {
@@ -3666,7 +3829,20 @@ static void request_main(void *arg) {
         c->tls = 1;   /* the session is attached while the handshake parks */
         c->tls = conn_tls_accept(ctx->tls, c->fd, io_deadline(ctx)) == 0;
     }
-    if (!ctx->tls || c->tls) handle_connection(c);
+    if (!ctx->tls || c->tls) {
+        for (;;) {
+            handle_connection(c);
+            c->served++;
+            /* A chunked stream ends with the last chunk, whichever path
+             * ended the reply. */
+            if (c->chunked && conn_write_all(c->fd, "0\r\n\r\n", 5, io_deadline(ctx)) != 0) c->keep = 0;
+            c->chunked = 0;
+            if (c->chat && !chat_jobs_back(c->chat)) c->keep = 0;
+            if (!c->keep) break;
+            request_reset(c);
+            if (!await_next_request(c)) break;
+        }
+    }
     c->finished = 1;
     if (sc) xtc_scope_leave(sc);
     else request_release(c);    /* no scope (registry full): the normal path still frees */
@@ -3730,6 +3906,22 @@ static void listener_stop(ApiContext *ctx) {
     drain_requests(ctx);
 }
 
+static int first_member(xtc_pid_t pid, void *user) {
+    *(xtc_pid_t *)user = pid;
+    return 1;   /* stop the walk */
+}
+
+/* At --max-connections: asks one kept-alive connection that waits between
+ * requests to close (await_next_request), so the connection in the backlog
+ * gets its place. Sent outside the registry walk (xtc_pg_members holds the
+ * registry lock). */
+static void close_one_idle(ApiContext *ctx) {
+    xtc_pid_t pid = XTC_PID_NONE;
+    (void)xtc_pg_members(xtc_app_registry(ctx->app), REQ_GROUP_IDLE, first_member, &pid);
+    uint8_t m = REQ_MSG_IDLE_CLOSE;
+    if (!xtc_pid_is_none(pid)) (void)xtc_send(pid, &m, 1);
+}
+
 /* Accepts connections and spawns one monitored request proc each. The
  * connection cap is libxtc's: the listen socket and every accepted socket
  * are charged to ctx->net_res (XTC_RES_FDS, xtc_res_attach_net), capped at
@@ -3760,6 +3952,7 @@ static void listener_main(void *arg) {
             continue;
         }
         if (rc == XTC_E_RESOURCE) {      /* at --max-connections */
+            close_one_idle(ctx);
             if (xtc_recv(&msg, &sz, 50LL * 1000 * 1000) == XTC_OK) {
                 int stop = xtc_app_is_shutdown_msg(msg, sz);
                 xtc_free(msg);

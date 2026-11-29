@@ -44,6 +44,11 @@
  *  10. /v1/responses ids are 128 random bits (review F1): two ids are 32 hex
  *      digits each and differ in most of them; previous_response_id finds
  *      the stored response, and an id one digit off gets 404.
+ *  11. HTTP/1.1 keep-alive: two pipelined requests on one connection are
+ *      answered in order with the connection kept open, a stream on it is
+ *      chunked and leaves it open; Connection: close ends it. At --max-connections a kept-alive connection waiting for
+ *      its next request is closed so a new client is served at once.
+ * The clients of cases 1-10 send Connection: close and read to EOF.
  */
 #include "test_harness.h"
 #include "api/api_server.h"
@@ -144,14 +149,18 @@ static void fake_exclusive(EngineJob *job, void *ud) {
     }
 }
 
-/* --no-request-template for the next server_up when 1. */
+/* --no-request-template for the next server_up when 1; --max-connections
+ * and --timeout-keep-alive when > 0. */
 static int g_no_request_template;
+static int g_max_conn, g_keepalive_s;
 
 static void server_up(int64_t drain_ns, int queue) {
     api_context_init(&CTX, g_cfg, NULL, NULL, NULL, g_tok, NULL);
     CTX.server_config.allow_request_template = !g_no_request_template;
     CTX.server_config.web_ui = WEBUI_MODE_OFF;
     CTX.server_config.queue_size = queue;
+    if (g_max_conn > 0) CTX.server_config.max_connections = g_max_conn;
+    if (g_keepalive_s > 0) CTX.server_config.keepalive_timeout_s = g_keepalive_s;
     CTX.engine.run_exclusive = fake_exclusive;
     CTX.request_drain_ns = drain_ns;
     /* xtc_net_listen refuses port 0 (no kernel-chosen port): try a few. */
@@ -182,7 +191,7 @@ static int post_completion_ex(const char *prompt, int stream) {
                       stream ? "true" : "false");
     int rl = snprintf(req, sizeof(req),
                       "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
-                      "Content-Length: %d\r\n\r\n%s", bl, body);
+                      "Connection: close\r\nContent-Length: %d\r\n\r\n%s", bl, body);
     if (cli_write(fd, req, (size_t)rl) != rl) { cli_close(fd); return -1; }
     return fd;
 }
@@ -436,7 +445,7 @@ static int post_read(const char *path, const char *body, char *buf, size_t cap) 
     char req[4096];
     int rl = snprintf(req, sizeof(req),
                       "POST %s HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
-                      "Content-Length: %zu\r\n\r\n%s", path, strlen(body), body);
+                      "Connection: close\r\nContent-Length: %zu\r\n\r\n%s", path, strlen(body), body);
     size_t len = 0;
     int eof = cli_write(fd, req, (size_t)rl) == rl && read_until(fd, buf, cap, &len, NULL, 5000);
     cli_close(fd);
@@ -678,6 +687,100 @@ static int fault_cases_run(void) {
 #endif
 }
 
+/* Counts non-overlapping occurrences of `needle` in `hay`. */
+static int count_of(const char *hay, const char *needle) {
+    int n = 0;
+    for (const char *p = strstr(hay, needle); p; p = strstr(p + strlen(needle), needle)) n++;
+    return n;
+}
+
+/* HTTP/1.1 keep-alive (ROADMAP 3.20): two pipelined requests on one
+ * connection are answered in order and the connection stays open; a third
+ * with Connection: close is answered and closed. */
+static void keep_alive_pipelined(void) {
+    server_up(5LL * 1000 * 1000 * 1000, 2);
+    static char buf[1 << 16];
+    size_t len = 0;
+    int fd = dial();
+    TEST_ASSERT(fd >= 0, "connected");
+    char body[128], req[1024];
+    int bl = snprintf(body, sizeof(body), "{\"prompt\":\"short\",\"max_tokens\":3}");
+    int one = snprintf(req, sizeof(req),
+                       "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                       "Content-Length: %d\r\n\r\n%s", bl, body);
+    memcpy(req + one, req, (size_t)one);   /* the same request twice, in one write */
+    TEST_ASSERT(cli_write(fd, req, (size_t)(2 * one)) == 2 * one, "two pipelined requests sent");
+    for (int i = 0; i < 100 && count_of(buf, "\"text\":\" x x x\"") < 2; i++)
+        (void)read_until(fd, buf, sizeof(buf), &len, NULL, 50);
+    TEST_ASSERT_EQ(count_of(buf, "HTTP/1.1 200"), 2, "both answered");
+    TEST_ASSERT_EQ(count_of(buf, "Connection: keep-alive"), 2, "both say keep-alive");
+    TEST_ASSERT_EQ(connections(), 1, "the connection is still open");
+    /* A stream on the kept-alive connection is chunked and ends with the
+     * last chunk; the connection stays open for the next request. */
+    len = 0;
+    buf[0] = '\0';
+    bl = snprintf(body, sizeof(body), "{\"prompt\":\"short\",\"max_tokens\":3,\"stream\":true}");
+    int st = snprintf(req, sizeof(req),
+                      "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                      "Content-Length: %d\r\n\r\n%s", bl, body);
+    TEST_ASSERT(cli_write(fd, req, (size_t)st) == st, "a streamed request sent");
+    (void)read_until(fd, buf, sizeof(buf), &len, "[DONE]\n\n\r\n0\r\n\r\n", 5000);
+    TEST_ASSERT(strstr(buf, "Transfer-Encoding: chunked") && strstr(buf, "Connection: keep-alive"),
+                "the stream is chunked and kept alive");
+    TEST_ASSERT(strstr(buf, "data: [DONE]\n\n\r\n0\r\n\r\n") != NULL, "it ends with [DONE] and the last chunk");
+    TEST_ASSERT_EQ(connections(), 1, "the connection is still open after the stream");
+    bl = snprintf(body, sizeof(body), "{\"prompt\":\"short\",\"max_tokens\":3}");
+    len = 0;
+    buf[0] = '\0';
+    int three = snprintf(req, sizeof(req),
+                         "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                         "Connection: close\r\nContent-Length: %d\r\n\r\n%s", bl, body);
+    TEST_ASSERT(cli_write(fd, req, (size_t)three) == three, "a third request sent");
+    int eof = read_until(fd, buf, sizeof(buf), &len, NULL, 5000);
+    TEST_ASSERT(eof && strstr(buf, "HTTP/1.1 200") && strstr(buf, "Connection: close"),
+                "Connection: close is answered and closed");
+    cli_close(fd);
+    wait_connections(0);
+    TEST_ASSERT_EQ(req_bytes(), 0, "request buffers given back between requests");
+    api_server_stop(&CTX);
+}
+
+/* At --max-connections (2), a kept-alive connection waiting for its next
+ * request is closed for a new client, which is answered at once instead of
+ * after --timeout-keep-alive (30 s here); a connection that has not sent its
+ * first request yet is not touched. */
+static void keep_alive_idle_gives_way(void) {
+    g_max_conn = 2;
+    g_keepalive_s = 30;
+    server_up(5LL * 1000 * 1000 * 1000, 2);
+    static char buf[1 << 16];
+    size_t len = 0;
+    int idle = dial();
+    const char *get = "GET /health HTTP/1.1\r\nHost: x\r\n\r\n";
+    TEST_ASSERT(idle >= 0 && cli_write(idle, get, strlen(get)) == (long)strlen(get), "request on A");
+    (void)read_until(idle, buf, sizeof(buf), &len, "\"ok\"}", 5000);
+    TEST_ASSERT(strstr(buf, "Connection: keep-alive") != NULL, "A is kept alive");
+    int silent = dial();                     /* B: connected, sends nothing */
+    wait_connections(2);
+    int64_t t0 = xtc_clock_mono();
+    int c = dial();
+    const char *getc = "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    TEST_ASSERT(c >= 0 && cli_write(c, getc, strlen(getc)) == (long)strlen(getc), "request on C");
+    len = 0;
+    buf[0] = '\0';
+    int eof = read_until(c, buf, sizeof(buf), &len, NULL, 10000);
+    double secs = (double)(xtc_clock_mono() - t0) / 1e9;
+    TEST_ASSERT(eof && strstr(buf, "HTTP/1.1 200"), "C is answered");
+    TEST_ASSERT(secs < 2.0, "C did not wait for A's keep-alive to run out");
+    len = 0;
+    TEST_ASSERT(read_until(idle, buf, sizeof(buf), &len, NULL, 1000) && len == 0, "A was closed for it");
+    cli_close(c);
+    cli_close(idle);
+    cli_close(silent);
+    api_server_stop(&CTX);
+    g_max_conn = g_keepalive_s = 0;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== server request procs (xtc_gate, xtc_scope) ===\n");
@@ -698,6 +801,8 @@ int main(void) {
     RUN_TEST(dialect_stream_errors);
     RUN_TEST(tools_400s_name_their_param);
     RUN_TEST(responses_ids_unguessable);
+    RUN_TEST(keep_alive_pipelined);
+    RUN_TEST(keep_alive_idle_gives_way);
     davros_rt_shutdown();
     TEST_SUMMARY();
 }

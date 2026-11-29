@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-29 — HTTP/1.1 keep-alive (wip/w7-api, ROADMAP 3.20)
+
+- What: a request proc serves several requests on its connection: `handle_connection` answers
+  one, `await_next_request` waits up to `--timeout-keep-alive` for the next one's bytes, and
+  `read_request` reads exactly one request (bytes past it are kept for the next, so pipelined
+  requests are answered in order). Replies say `Connection: keep-alive` while the connection takes
+  another request; a stream on such a connection is chunked (`body_write`, the last chunk in
+  `request_main`), an HTTP/1.0 one is EOF-delimited as before. Static assets, a request with a
+  Transfer-Encoding body, a failed write and a request whose engine job is still out close it.
+  A connection waiting between requests is in the readers' group (a shutdown kills it at once)
+  and in `davros.requests.idle`; at `--max-connections` the listener sends one member
+  `REQ_MSG_IDLE_CLOSE`, so a kept-alive idle connection never holds a place a new client needs.
+- Why: every response said `Connection: close`, so clients reconnected (and with `--tls-cert`
+  handshook) for every request.
+- Affected: api/http_server.c, api/server_config.h, cli/args.c, config/davros_config.c,
+  api/api_info.c (/v1/config keep_alive_timeout_s, keep_alive_requests),
+  tests/test_server_procs.c (cases 11).
+- Open: static assets keep-alive; TLS session resumption across connections.
 ### 2026-11-29: libxtc submodule to v2026.11.29 (wip/w7-xtc)
 
 - What: third_party/libxtc moves from d51d9c8a (main, 2026-11-19, ABI 2.3-era) to f51a282c

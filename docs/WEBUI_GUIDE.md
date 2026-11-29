@@ -374,7 +374,12 @@ engine mailbox depth and loop stalls; the most connections open at once
 both from libxtc's socket accountant. Each connection is served on its own; up to
 `--max-connections` (default 256) are open at once and more wait until one closes. A connection
 whose client sends nothing, or reads nothing of a reply, for `--client-timeout` seconds (default
-30) is closed. With `--tls-cert cert.pem --tls-key key.pem` the server answers HTTPS
+30) is closed. After a reply, an HTTP/1.1 connection stays open for the
+client's next request (keep-alive) for `--timeout-keep-alive` seconds (default 5; 0 closes after
+every reply), up to `--keep-alive-requests` requests (default 100); pipelined requests are
+answered in order, and a request that says `Connection: close` is answered and closed. A streamed
+reply on such a connection is sent with `Transfer-Encoding: chunked`. When `--max-connections` are open, a connection that
+is only waiting for its next request is closed to make room for a new client. With `--tls-cert cert.pem --tls-key key.pem` the server answers HTTPS
 (TLS 1.2+) on the same port instead of HTTP; the handshake has the same `--client-timeout`, and
 a plain-HTTP client on that port is closed without an answer. The server listens on 127.0.0.1
 only, with or without TLS (there is no bind-address option), so HTTPS protects local traffic,
