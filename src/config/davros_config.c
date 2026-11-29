@@ -103,6 +103,7 @@ static const DavrosCfgKey g_schema[] = {
     { "kv-events",       DAVROS_CFG_BOOL,   "server",
       "Publish KV block events (/v1/kv_events, /v1/kv_blocks) for a KV-cache router", NULL,
       0, 0, 0 },
+    { "isolate-engine",  DAVROS_CFG_BOOL,   "server", "Run the GPU device module in a child process the server restarts after a crash or hang", NULL, 0, 0, 0 },
     { "step-timeout",    DAVROS_CFG_INT,    "server", "Seconds one generation step may run before the server exits (0 = never)", NULL, 0, DAVROS_STEP_TIMEOUT_MAX, 0 },
     { "parallel",        DAVROS_CFG_INT,    "server", "Chat requests served at once (1 = one at a time)", NULL, 1, DAVROS_PARALLEL_MAX, 0 },
     { "parallel-batch",  DAVROS_CFG_INT,    "server", "Tokens per batched forward pass with --parallel", NULL, 1, DAVROS_PARALLEL_BATCH_MAX, 0 },

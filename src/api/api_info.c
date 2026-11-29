@@ -13,6 +13,7 @@
 #include "sampling/watermark_text.h"
 #include "sampling/gbnf.h"
 #include "threading/cache_probe.h"
+#include "backend/isolate.h"
 #include "transformer/attn_tiled.h"
 #include <xtc_accel.h>
 #include "kv_cache/kv_quant_ops.h"
@@ -343,6 +344,16 @@ char *api_config_json(const ApiContext *ctx) {
     }
     jb_raw(&jb, ","); jb_key(&jb, "step_timeout_s");
     jb_int(&jb, ctx ? ctx->server_config.step_timeout_s : DAVROS_STEP_TIMEOUT_DEFAULT);
+    {
+        int restarts = 0, down = 0;
+        int on = ctx && ctx->server_config.isolate_engine;
+        if (on) dv_isolate_stats(&restarts, &down);
+        jb_raw(&jb, ","); jb_key(&jb, "isolate_engine"); jb_raw(&jb, "{");
+        jb_key(&jb, "on"); jb_bool(&jb, on);
+        jb_raw(&jb, ","); jb_key(&jb, "restarts"); jb_int(&jb, restarts);
+        jb_raw(&jb, ","); jb_key(&jb, "device_down"); jb_bool(&jb, down);
+        jb_raw(&jb, "}");
+    }
     /* Phase 23 stage 2b: requests served at once, what was asked for, and
      * why fewer when the model or memory cannot do it. */
     jb_raw(&jb, ","); jb_key(&jb, "parallel"); jb_raw(&jb, "{");

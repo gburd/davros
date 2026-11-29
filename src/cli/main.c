@@ -36,6 +36,8 @@
 #include "runtime/xtc_rt.h"
 #include "core/log.h"
 #include "cli/device_setup.h"
+#include "backend/isolate.h"
+#include <xtc_xproc.h>
 #include "sampling/watermark_text.h"
 #include "sampling/gbnf.h"
 #include "reasoning/best_of.h"
@@ -508,6 +510,11 @@ static int repl_mode(CliApp *app, void *arg) {
 
 int main(int argc, char **argv) {
     tn_isa_require();   /* also a constructor where the compiler has them */
+    /* --isolate-engine's device process is this binary re-exec'd by
+     * libxtc: register its entry and let libxtc take the run when this is
+     * that process (it never returns then). */
+    dv_isolate_register();
+    (void)xtc_xproc_win_child_maybe(argc, argv);
 #if defined(_WIN32)
     davros_rt_power_throttling_off();   /* before any thread starts */
 #endif
@@ -530,6 +537,19 @@ int main(int argc, char **argv) {
     argc = davros_config_prepare_argv(argc, argv, &argv);
     CliArgs args;
     if (parse_args(&args, argc, argv) != TN_OK) {
+        return 1;
+    }
+    if (args.isolate_engine) {
+        const char *why = NULL;
+        if (!dv_isolate_supported(&why) ||
+            (why = (!args.server_mode && !batch) ? "--isolate-engine needs --server"
+                 : (!args.device || strcmp(args.device, "cpu") == 0)
+                     ? "--isolate-engine needs a GPU --device (vulkan, cuda or hip)" : NULL)) {
+            fprintf(stderr, "Error: %s\n", why);
+            return 1;
+        }
+    } else if (args.device && strcmp(args.device, "cpu-isolated") == 0) {
+        fprintf(stderr, "Error: --device cpu-isolated (a test device) needs --isolate-engine\n");
         return 1;
     }
     if (batch) {
@@ -642,8 +662,10 @@ int main(int argc, char **argv) {
     /* ── SIMD backend selection ─────────────────────────────────────────── */
     /* CLI --simd override takes precedence over calibration and auto-detect.
      * Order: --simd flag > TN_FORCE_BACKEND env > calibration cache > auto */
+    const char *simd_forced = getenv("TN_FORCE_BACKEND");   /* what the device process repeats */
     if (args.simd_override) {
         setenv("TN_FORCE_BACKEND", args.simd_override, 1);
+        simd_forced = args.simd_override;
         printf("SIMD override: %s (user-selected)\n", args.simd_override);
     }
 
@@ -694,6 +716,7 @@ int main(int argc, char **argv) {
             setenv("TN_FORCE_BACKEND", best, 1);
             tn_simd_init();
             unsetenv("TN_FORCE_BACKEND");
+            simd_forced = best;
             printf("SIMD: %s (calibrated optimal)\n", best);
         }
     }
@@ -767,6 +790,8 @@ int main(int argc, char **argv) {
     tn_progress_stage(2, 4, "Loading weights...", stdout_is_tty);
 
     Config p;
+    Config loaded_cfg;          /* p as the GGUF loader returned it */
+    memset(&loaded_cfg, 0, sizeof(loaded_cfg));
     TransformerWeights w;
     memset(&w, 0, sizeof(w));   /* required before weights_alloc_pointers */
     MoEConfig mc;
@@ -795,6 +820,7 @@ int main(int argc, char **argv) {
         p = lm.config;
         w = lm.weights;
         mc = lm.moe_config;
+        loaded_cfg = lm.config;   /* what --isolate-engine's device process checks its load against */
         s = lm.state;
         src = lm.src;
         src_kind = lm.src_kind;
@@ -1511,6 +1537,7 @@ int main(int argc, char **argv) {
         api_ctx.server_config.keepalive_requests = args.keepalive_requests;
         api_ctx.server_config.kv_events = args.kv_events;
         api_ctx.server_config.step_timeout_s = args.step_timeout_s;
+        api_ctx.server_config.isolate_engine = args.isolate_engine;
         api_ctx.server_config.encoder_max_tokens = args.encoder_max_tokens;
         api_ctx.server_config.best_of_max = args.best_of_max;
         api_ctx.server_config.max_n = args.max_n;
@@ -1552,7 +1579,8 @@ int main(int argc, char **argv) {
             DeviceSetupOptions dso = { args.device, args.gpu_layers, args.gpu_attention, args.model_path, slots,
                                        args.parallel_batch > slots ? args.parallel_batch : slots,
                                        args.placement, args.placement_reprobe, model_id, tp->num_threads,
-                                       args.gpu_layer_list, args.gpu_layer_n, args.gpu_layers_str };
+                                       args.gpu_layer_list, args.gpu_layer_n, args.gpu_layers_str,
+                                       args.isolate_engine, &loaded_cfg, simd_forced };
             if (device_setup(&api_ctx, &p, &w, &mc, tp, s->max_seq_len, &dso) != 0) return 1;
         }
 

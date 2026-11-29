@@ -99,6 +99,7 @@ typedef struct EngineState {
     unsigned      kick_first;      /* kick_device: the group tried first (after the last submitted) */
     unsigned      grp_steps[2];    /* the group's steps already observed (metrics) */
     int           hang_reported;
+    int64_t       hang_next;       /* --isolate-engine: the watchdog's next check, after it acted */
     unsigned      bug_flip[4];     /* decision_site alternation (simulation only) */
     int           grant_skipped;   /* a decision site deferred grant(): retry at once */
     EngineJob    *admitting;       /* taken from sh->inbox, not yet admitted (drain_inbox) */
@@ -1054,12 +1055,22 @@ static int64_t oldest_device_work(const Engine *e) {
 static int64_t hang_deadline(const Engine *e) {
     int64_t first = oldest_device_work(e);
     if (!first || e->hang_reported || e->sh->step_timeout_s <= 0) return 0;
-    return first + (int64_t)e->sh->step_timeout_s * 1000000000LL;
+    int64_t d = first + (int64_t)e->sh->step_timeout_s * 1000000000LL;
+    return e->hang_next > d ? e->hang_next : d;
 }
 
 static void check_hang(Engine *e) {
     int64_t d = hang_deadline(e), now = xtc_clock_mono();
     if (!d || now < d) return;
+    if (e->sh->isolated) {
+        /* --isolate-engine: on_hang kills the device process, or finds it
+         * restarting (a step waits for the next one); the device process's
+         * supervisor gives up, not this watchdog. Check again a timeout
+         * later. */
+        e->hang_next = now + (int64_t)e->sh->step_timeout_s * 1000000000LL;
+        if (e->sh->on_hang) e->sh->on_hang(e->sh, now - oldest_device_work(e));
+        return;
+    }
     e->hang_reported = 1;
     atomic_store(&e->sh->hung, 1);
     int64_t ran = now - oldest_device_work(e);
@@ -1147,6 +1158,7 @@ static void begin_recovery(Engine *e) {
 /* The device is idle: nothing runs on the shared state any more. */
 static void finish_recovery(Engine *e) {
     EngineShared *sh = e->sh;
+    e->hang_next = 0;
     /* A core job whose DONE went to the dead engine may have left a GPU
      * stage in flight that nobody adopted: wait it out before the reset
      * frees its rows. */

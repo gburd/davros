@@ -255,7 +255,17 @@ void print_usage(const char *prog_name) {
     printf("                      read every request's prompt.\n");
     printf("  --step-timeout <s>  Exit with an error when one generation step runs longer\n");
     printf("                      than this (a hung kernel); a supervisor restarts the\n");
-    printf("                      process (default: %d; 0 = never)\n", DAVROS_STEP_TIMEOUT_DEFAULT);
+    printf("                      process (default: %d; 0 = never). With\n", DAVROS_STEP_TIMEOUT_DEFAULT);
+    printf("                      --isolate-engine the device process is killed and\n");
+    printf("                      restarted instead, and the server keeps serving.\n");
+    printf("  --isolate-engine    With a GPU --device and --server: run the device module\n");
+    printf("                      (Vulkan, CUDA, HIP) in a child process, so a driver\n");
+    printf("                      crash or a hung step restarts that process, not the\n");
+    printf("                      server; running requests get a retryable 503, queued\n");
+    printf("                      ones are kept. Each step waits for the device in the\n");
+    printf("                      child, so the CPU does not prepare the next step while\n");
+    printf("                      the GPU runs (see CHANGELOG for the cost). One device,\n");
+    printf("                      decoder models; Linux, macOS and the BSDs.\n");
     printf("  --parallel <N>      Serve up to N chat requests at once, batched into one\n");
     printf("                      forward pass per token (default: 1 = one at a time;\n");
     printf("                      max %d). Dense models only; others stay sequential.\n", DAVROS_PARALLEL_MAX);
@@ -442,6 +452,9 @@ static int device_item_ok(const char *s, size_t len) {
 }
 
 int device_spec_ok(const char *s) {
+    /* cpu-isolated: the CPU backend behind --isolate-engine's child
+     * process, for tests of that path on hosts with no GPU. */
+    if (s && strcmp(s, "cpu-isolated") == 0) return 1;
     /* A prefill device (openvino, openvino:NPU, openvino:1) stands alone:
      * it runs prompt chunks beside the CPU, not a range of layers. */
     if (s && strncmp(s, "openvino", 8) == 0 && (!s[8] || (s[8] == ':' && s[9] && !strchr(s, ','))))
@@ -612,6 +625,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->keepalive_timeout_s = DAVROS_KEEPALIVE_TIMEOUT_DEFAULT;
     args->keepalive_requests = DAVROS_KEEPALIVE_REQUESTS_DEFAULT;
     args->step_timeout_s = DAVROS_STEP_TIMEOUT_DEFAULT;
+    args->isolate_engine = false;
     args->encoder_max_tokens = DAVROS_ENCODER_MAX_TOKENS_DEFAULT;
     args->parallel = 1;
     args->parallel_batch = 0;   /* unset: 128, or 256 with a GPU device (main.c) */
@@ -921,6 +935,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                         DAVROS_KEEPALIVE_REQUESTS_MAX);
                 return TN_ERR_INVALID_CONFIG;
             }
+        } else if (strcmp(argv[i], "--isolate-engine") == 0) {
+            args->isolate_engine = true;
         } else if (strcmp(argv[i], "--step-timeout") == 0 && i + 1 < argc) {
             args->step_timeout_s = atoi(argv[++i]);
             if (args->step_timeout_s < 0 || args->step_timeout_s > DAVROS_STEP_TIMEOUT_MAX) {

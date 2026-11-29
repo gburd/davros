@@ -133,6 +133,7 @@ typedef struct {
     /* --kv-events: KV block events and /v1/kv_blocks (ROADMAP 3.25). */
     int              kv_events;
     int              step_timeout_s;   /* --step-timeout: hung-device limit, 0 = off */
+    int              isolate_engine;   /* --isolate-engine: the GPU module in a child process */
     int              encoder_max_tokens; /* --encoder-max-tokens: systemone / rerank / encoder embeddings request budget, 0 = none */
     int              parallel;        /* --parallel: chat requests served at once (1 = sequential) */
     int              parallel_batch;  /* --max-batched-tokens (--parallel-batch): rows per batched pass */

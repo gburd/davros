@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# tests/e2e_isolate_engine.sh: --isolate-engine survives a real crash and a
+# hang of its device process (ROADMAP 2.14, 2026-11-29). The device module
+# runs in a child process; DAVROS_TEST_FAULT makes that child's next step
+# after a marked request ("@@davros-crash-engine@@") abort() (child-abort),
+# fault on a bad store (child-segv), or sleep forever (child-hang, ended by
+# --step-timeout). For each:
+#   - the marked request gets 503 with Retry-After and type engine_restarted;
+#   - a request queued behind it is served (200, Paris);
+#   - the server keeps serving new requests, with the right answer;
+#   - /v1/config counts the device process's restarts;
+#   - /health and /ready answer 200 afterwards;
+#   - the log names how the device process died;
+#   - SIGTERM drains and the process exits 0.
+# Then a device process that dies at every step: after its restart budget
+# (5 a minute) the server exits 70 on its own, as without the flag.
+# Usage: tests/e2e_isolate_engine.sh <model.gguf>
+# E2E_DEVICE: the device (default cpu-isolated: the CPU backend in the child
+# process, so the script needs no GPU). E2E_SERVER_ARGS: extra server flags.
+set -u
+MODEL="${1:?usage: e2e_isolate_engine.sh <model.gguf>}"
+BIN="./davros"
+PORT=$((23000 + $$ % 10000))
+TMP=$(mktemp -d)
+DEV=${E2E_DEVICE:-cpu-isolated}
+n_pass=0; n_fail=0
+pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
+fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
+SERVER_PID=
+cleanup() { [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; pkill -9 -P $$ 2>/dev/null; rm -rf "$TMP"; }
+trap cleanup EXIT
+# Each fault leaves a dead device process; its core (the model's pages)
+# is not what this test looks at.
+ulimit -c 0
+
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) echo "  (skipped: --isolate-engine is POSIX only)"; exit 0;; esac
+if [ "$DEV" != cpu-isolated ]; then
+    want=$(case $DEV in cuda*) echo CUDA;; hip*) echo HIP;; *) echo Vulkan;; esac)
+    "$BIN" --list-devices > "$TMP/devices.txt" 2>&1
+    grep -q "^[0-9]* $want device" "$TMP/devices.txt" || { echo "  (skipped: no $want device)"; exit 0; }
+fi
+
+start_server() {  # start_server <fault> [extra flags]
+    local fault=$1; shift
+    # shellcheck disable=SC2086  # E2E_SERVER_ARGS is a flag list
+    DAVROS_TEST_FAULT=$fault "$BIN" --model "$MODEL" --port "$PORT" --server --web-ui off --metrics \
+        --no-update-check --threads 2 --queue-size 4 --device "$DEV" --isolate-engine \
+        ${E2E_SERVER_ARGS:-} "$@" > "$TMP/server.log" 2>&1 &
+    SERVER_PID=$!
+    for _ in $(seq 1 480); do
+        curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
+        kill -0 "$SERVER_PID" 2>/dev/null || return 1
+        sleep 0.25
+    done
+    return 1
+}
+
+chat() {  # chat <content> <max_tokens> <out-prefix> [extra json]
+    curl -s -m 180 -D "$3.hdr" -o "$3.json" -w '%{http_code}' -X POST \
+        "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
+        -d "{\"messages\":[{\"role\":\"user\",\"content\":\"$1\"}],\"max_tokens\":$2,\"temperature\":0${4:-}}" \
+        > "$3.code"
+}
+
+stop_server() {  # stop_server <what>: SIGTERM, expect exit 0
+    kill -TERM "$SERVER_PID"
+    for _ in $(seq 1 160); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.25; done
+    if kill -0 "$SERVER_PID" 2>/dev/null; then fail "$1: still running 40 s after SIGTERM"; return; fi
+    wait "$SERVER_PID"; local rc=$?; SERVER_PID=
+    [ "$rc" = 0 ] && pass "$1: SIGTERM drains, exit 0" || fail "$1: SIGTERM exit code $rc"
+}
+
+restarts() { curl -s "http://127.0.0.1:$PORT/v1/config" | sed -n 's/.*"isolate_engine":{"on":true,"restarts":\([0-9]*\).*/\1/p'; }
+
+one_fault() {  # one_fault <fault> <log pattern> [extra flags]
+    local f=$1 pat=$2; shift 2
+    start_server "$f" "$@" || { fail "$f: server did not start"; tail -20 "$TMP/server.log"; return; }
+    grep -q 'runs in process' "$TMP/server.log" && pass "$f: the device module runs in a child process" \
+        || fail "$f: no device process line"
+    chat 'Tell a long story. @@davros-crash-engine@@' 64 "$TMP/a" ',"ignore_eos":true' &
+    local A=$!
+    sleep 0.3
+    chat 'What is the capital of France?' 16 "$TMP/b" &
+    local B=$!
+    wait $A $B
+    if [ "$(cat "$TMP/a.code")" = 503 ] && grep -qi '^Retry-After:' "$TMP/a.hdr" &&
+       grep -q '"type":"engine_restarted","retryable":true' "$TMP/a.json"; then
+        pass "$f: the request whose step crashed got a retryable 503"
+    else
+        fail "$f: crashed request: code '$(cat "$TMP/a.code")' $(head -c 200 "$TMP/a.json")"
+    fi
+    [ "$(cat "$TMP/b.code")" = 200 ] && grep -q Paris "$TMP/b.json" \
+        && pass "$f: the queued request was served after the restart" \
+        || fail "$f: queued request: code '$(cat "$TMP/b.code")' $(head -c 200 "$TMP/b.json")"
+    chat 'What is the capital of France?' 16 "$TMP/c"
+    [ "$(cat "$TMP/c.code")" = 200 ] && grep -q Paris "$TMP/c.json" \
+        && pass "$f: a new request is answered (Paris)" || fail "$f: new request: $(cat "$TMP/c.code")"
+    local r; r=$(restarts)
+    [ "$r" = 1 ] && pass "$f: /v1/config counts one device process restart" || fail "$f: restarts '$r'"
+    local h rd
+    h=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health")
+    rd=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/ready")
+    [ "$h" = 200 ] && [ "$rd" = 200 ] && pass "$f: /health and /ready are 200" || fail "$f: health $h ready $rd"
+    grep -q "$pat" "$TMP/server.log" && pass "$f: the log says how the device process ended" \
+        || { fail "$f: no '$pat' in the log"; grep isolate "$TMP/server.log" | head -5; }
+    stop_server "$f"
+}
+
+one_fault child-abort 'device process died of signal 6'
+one_fault child-segv 'device process died of signal 11'
+one_fault child-hang 'killing the device process' --step-timeout 3
+
+# A device process that crashes at every step: each restart re-arms the
+# fault by a new marked request until the budget (5 a minute) is spent,
+# then the server exits 70 on its own.
+start_server child-abort || fail "give-up: server did not start"
+for i in 1 2 3 4 5 6; do
+    chat 'Say hi. @@davros-crash-engine@@' 8 "$TMP/g$i" > /dev/null 2>&1
+    kill -0 "$SERVER_PID" 2>/dev/null || break
+    sleep 0.5
+done
+for _ in $(seq 1 120); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.25; done
+if kill -0 "$SERVER_PID" 2>/dev/null; then
+    fail "give-up: the server is still running after 6 device process crashes"
+else
+    wait "$SERVER_PID"; rc=$?; SERVER_PID=
+    [ "$rc" = 70 ] && pass "give-up: the server exits 70 once the device process's budget is spent" \
+        || fail "give-up: exit code $rc"
+    grep -q 'no device is left' "$TMP/server.log" && pass "give-up: the log says why" \
+        || fail "give-up: no reason in the log"
+fi
+if grep -q 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|runtime error:' "$TMP/server.log"; then
+    fail "sanitizer report in the server log"
+fi
+
+echo
+echo "=== $n_pass passed, $n_fail failed ==="
+[ "$n_fail" = 0 ]

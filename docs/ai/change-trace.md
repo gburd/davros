@@ -104,6 +104,26 @@
   exclusive jobs; the batch core keeps 128. AMX tests: DAVROS_REQUIRE_AMX=1 fails them when the
   tiles are off.
 
+### 2026-11-29: --isolate-engine, the GPU module in a child process (wip/w7-xtc)
+
+- What: backend/isolate.c, a proxy DvBackendOps in the parent whose ops are requests over
+  libxtc's xproc channel to a child process (this binary re-exec'd by xtc_xproc_spawn_entry),
+  which loads the model again and runs the real module. Steps cross through one POSIX shared
+  mapping per part. A relay proc (TRANSIENT child of an xtc_sup on a loop thread of its own,
+  libxtc 2.4's restart backoff) owns the child; on its DOWN it fails the request in flight,
+  kills the engine (the restart answers running requests 503 and keeps queued ones), and the
+  next relay spawns a fresh child and re-creates the devices and parts. The hang watchdog kills
+  the child under the flag instead of exiting 70; 5 child deaths a minute make the server exit 70.
+- Why: ROADMAP 2.14, unblocked by libxtc 2.4's xtc_xproc_parent_send / recv_from (report 21.5).
+- Caveats: the child waits for each step's fence itself (no fd passing over xproc, libxtc gap
+  G2), so no CPU/GPU overlap under the flag; davros writes its own relay body because
+  xtc_xproc_child_body forwards only the drain message (G1); the child polls getppid because an
+  xproc child whose root waits on a plain thread outlives its parent (G3). POSIX only; one device,
+  decoder models.
+- Affected: src/backend/isolate.c, include/backend/isolate.h, src/cli/{main,args,device_setup}.c,
+  src/api/{http_server,api_info}.c, src/engine/engine.c, src/config/davros_config.c,
+  tests/e2e_isolate_engine.sh, CMakeLists.txt, CHANGELOG.md.
+
 ### 2026-11-29: libxtc submodule to v2026.11.29 (wip/w7-xtc)
 
 - What: third_party/libxtc moves from d51d9c8a (main, 2026-11-19, ABI 2.3-era) to f51a282c

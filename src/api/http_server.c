@@ -132,6 +132,7 @@
 #include "api/rerank.h"
 #include "api/bind_addr.h"
 #include "api/kv_events.h"
+#include "backend/isolate.h"
 
 #include <xtc.h>
 #include <xtc_app.h>
@@ -2625,6 +2626,11 @@ static void test_crash_cb(const char *name, void *user) {
 static void api_test_fault_arm_if_marked(const char *body) {
     if (g_fault_ctx && body && strstr(body, "@@davros-crash-engine@@"))
         atomic_store(&g_fault_armed, 1);
+    /* child-abort, child-segv, child-hang: the fault runs in the
+     * --isolate-engine device process, at the marked request's next step. */
+    const char *tf = getenv("DAVROS_TEST_FAULT");
+    if (tf && strncmp(tf, "child-", 6) == 0 && body && strstr(body, "@@davros-crash-engine@@"))
+        dv_isolate_test_fault_arm();
 }
 
 /* Returns 0, or -1 with *why set (400 naming "prompt"). Token-id prompts'
@@ -4114,6 +4120,18 @@ static void on_mem_pressure(int level, void *user) {
  * (log, xtc_dump, _exit 70). On the engine proc; the process ends. */
 static void on_engine_hang(EngineShared *sh, int64_t ran_ns) {
     (void)debug_tail_spill("hung device job");
+    /* --isolate-engine: the hung step is in the device process. Killing it
+     * ends the step; the relay then restarts the engine and the process,
+     * and the server keeps serving. */
+    if (sh->isolated) {
+        if (dv_isolate_kill_child())
+            DLOG_ERROR("[engine] a device job has run {:.0} s (--step-timeout {}): killing the device "
+                       "process (--isolate-engine)", (double)ran_ns / 1e9, sh->step_timeout_s);
+        else
+            DLOG_WARN("[engine] a device job has waited {:.0} s for the device process to restart",
+                      (double)ran_ns / 1e9);
+        return;
+    }
     davros_log_flush();   /* the default ends in _exit, which runs no atexit drain */
     engine_default_on_hang(sh, ran_ns);
 }
@@ -4915,6 +4933,8 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
     sh->max_waiting = ctx->server_config.queue_size;
     sh->queue_timeout_s = ctx->server_config.queue_timeout_s;
     sh->step_timeout_s = ctx->server_config.step_timeout_s;
+    sh->isolated = ctx->server_config.isolate_engine;
+    if (sh->isolated) dv_isolate_set_engine(&sh->pid);
     if (!sh->run_exclusive) { sh->run_exclusive = run_exclusive; sh->run_exclusive_ud = ctx; }
     if (!sh->on_hang) sh->on_hang = on_engine_hang;
     if (kvstore_enabled(&ctx->kv_store)) sh->on_drained = on_engine_drained;

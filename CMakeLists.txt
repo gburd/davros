@@ -552,6 +552,7 @@ set(GPU_SOURCES
 set(BACKEND_SOURCES
     src/backend/backend.c
     src/backend/cpu_backend.c
+    src/backend/isolate.c
 )
 
 set(RAG_SOURCES

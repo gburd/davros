@@ -1,0 +1,1283 @@
+/*
+ * backend/isolate.c: --isolate-engine. See backend/isolate.h.
+ *
+ * Protocol. Every request is one xproc frame from the parent to the child
+ * (xtc_xproc_send, from the calling thread: it polls off a fiber), and
+ * every reply one frame back (xtc_xproc_parent_send) to the relay proc,
+ * which hands it to the caller waiting on an xtc_notify. One request is in
+ * flight at a time (a mutex), so the reply needs no id beyond a sequence
+ * number that tells a stale reply (from a child that died) from the
+ * current one. A frame starts with IsoHdr; strings and small arrays follow
+ * it. A step's rows and outputs go through the part's shared mapping:
+ *
+ *   [in]  tokens [max_rows] int, x [max_rows][dim] float, pos, slot
+ *         [max_rows] int, want [max_rows] byte
+ *   [out] the larger of [max_rows][vocab] and [max_rows][dim] floats, and
+ *         same_kernel_rows for 0 .. max_rows (written once, at create)
+ *
+ * Only the ops that set up or run a step cross: the device's name, memory
+ * and driver, a part's memory and attention, and the busy time are kept
+ * in the parent (cached at open and create, measured around each step),
+ * because /metrics reads them on a server fiber, which must not wait for
+ * a step in the child.
+ *
+ * Parts and devices are handles the parent picks (small integers). After
+ * the child dies, a handle names nothing: the relay that starts the next
+ * child re-opens every device and re-creates every part from the requests
+ * it recorded (DvDevice, DvPart here), so the engine's pointers stay valid and
+ * the next step runs on the new child with empty KV. The engine restarts
+ * (the relay kills it), which empties its slots to match.
+ */
+#include "backend/isolate.h"
+
+#include "core/gguf_loader.h"
+#include "core/hardware_profile.h"
+#include "core/config.h"
+#include "math/simd_dispatch.h"
+#include "transformer/attn_tiled.h"
+#include "core/log.h"
+#include "core/moe_weights.h"
+#include "core/src_tensor.h"
+#include "backend/cpu_backend.h"
+#include "threading/thread_pool.h"
+#include "runtime/xtc_rt.h"
+
+#include <xtc.h>
+#include <xtc_app.h>
+#include <xtc_loop.h>
+#include <xtc_orc.h>
+#include <xtc_proc.h>
+#include <xtc_sync.h>
+#include <xtc_xproc.h>
+
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+#define ISO_ENTRY      "davros-isolate"
+#define ISO_STOP_MSG   'S'   /* dv_isolate_stop -> the relay: destroy the child and return */
+#define ISO_MAX_DEVS   4
+#define ISO_MAX_PARTS  8
+#define ISO_NAME_MAX   64
+#define ISO_ERR_MAX    256
+#define ISO_LIST_MAX   4096
+/* A reply this late means the child is wedged outside a step (a step has
+ * --step-timeout and the hang watchdog): the caller fails the request. */
+#define ISO_SETUP_WAIT_NS (600LL * 1000 * 1000 * 1000)
+/* The start-up wait: the child loads the model (seconds for gigabytes). */
+#define ISO_START_WAIT_NS (600LL * 1000 * 1000 * 1000)
+/* How often the child checks that its parent is alive while it waits. */
+#define ISO_PARENT_CHECK_NS (1000LL * 1000 * 1000)
+
+enum {
+    ISO_HELLO = 1,   /* child -> parent: model loaded (or why not) */
+    ISO_LIST, ISO_OPEN, ISO_CLOSE, ISO_SUPPORTED, ISO_PART_CREATE, ISO_PART_FREE,
+    ISO_KV_BYTES, ISO_BEGIN, ISO_SET_ATTN,
+};
+
+/* One frame's header. Requests and replies share it: a reply echoes op
+ * and seq and carries the result in rc and val. */
+typedef struct {
+    uint32_t op;
+    uint32_t seq;
+    int32_t  handle;   /* device or part */
+    int32_t  rc;       /* reply: 0, or -1 with the reason in the trailing text */
+    int64_t  val[8];   /* arguments and results, by op */
+} IsoHdr;
+
+#if !defined(_WIN32)
+
+/* ── The model (child) ───────────────────────────────────────────────── */
+
+/* What the parent sends at spawn: the model, the module, and the Config
+ * fields the parent set after loading. */
+typedef struct {
+    char    model_path[1024];
+    char    module[ISO_NAME_MAX];
+    int32_t threads;              /* the CPU backend's pool (tests) */
+    /* The process-wide kernel choices the parent's main() made, which the
+     * CPU forward pass and the modules' host-side code read: */
+    char    simd[32];             /* the TN_FORCE_BACKEND value main() used (dv_isolate_start's caller) */
+    int32_t attn_kernel, attn_tile, attn_par_min, head_dim;
+    int32_t classifier_fmt;       /* the parent's TnHardwareProfile choice: */
+    int32_t classifier_explicit;  /* the loader keeps or widens the head by it */
+    /* The parent's Config as loaded, to check the child's load gives the
+     * same model (a different file at the path between the two loads). */
+    int32_t dim, n_layers, vocab_size;
+} IsoSpawn;
+
+/* The model as the child holds it: the parts' weights point into it. */
+typedef struct {
+    SrcModel          *src;
+    GGUFHeader         hdr;
+    GGUFWeightStore   *store;
+    Config             cfg;
+    MoEConfig          mc;
+    TransformerWeights w;
+} IsoModel;
+
+/* Loads the GGUF (or Hugging Face directory) the way load_gguf_model
+ * does, without its run state: the child needs only the weights. */
+/* The child's process-wide set-up, as the parent's main() did it: the
+ * SIMD backend the parent runs (by name, as TN_FORCE_BACKEND), the
+ * hardware profile and its classifier choice, the attention kernel. */
+static void iso_process_init(const IsoSpawn *sp) {
+    if (sp->simd[0]) setenv("TN_FORCE_BACKEND", sp->simd, 1);
+    (void)tn_simd_init();
+    unsetenv("TN_FORCE_BACKEND");
+    (void)tn_hardware_profile_init();
+    if (sp->classifier_explicit) tn_hardware_profile_set_classifier((TnClassifierFormat)sp->classifier_fmt);
+    attn_kernel_configure((AttnKernel)sp->attn_kernel, sp->attn_tile, sp->head_dim);
+    attn_parallel_min_ctx_set(sp->attn_par_min);
+}
+
+static int iso_model_load(IsoModel *m, const IsoSpawn *sp, char *err, size_t cap) {
+    memset(m, 0, sizeof(*m));
+    moe_config_init_dense(&m->mc);
+    if (src_model_open(&m->src, sp->model_path) != TN_OK) {
+        snprintf(err, cap, "cannot open the model file the server loaded");
+        return -1;
+    }
+    src_model_take_header(m->src, &m->hdr);
+    if (config_from_gguf(&m->cfg, &m->hdr) != TN_OK || moe_config_from_gguf(&m->mc, &m->hdr) != TN_OK) {
+        snprintf(err, cap, "cannot read the model's configuration");
+        return -1;
+    }
+    if (weights_alloc_pointers(&m->w, &m->cfg) != TN_OK ||
+        (m->mc.is_moe && moe_weights_alloc(&m->w, &m->cfg, &m->mc) != TN_OK) ||
+        weights_from_gguf(&m->w, &m->cfg, &m->hdr, &m->store) != TN_OK) {
+        snprintf(err, cap, "cannot load the model's weights");
+        return -1;
+    }
+    if (m->cfg.dim != sp->dim || m->cfg.n_layers != sp->n_layers || m->cfg.vocab_size != sp->vocab_size) {
+        snprintf(err, cap, "the model file changed since the server loaded it");
+        return -1;
+    }
+    return 0;
+}
+
+/* ── Shared step buffers ─────────────────────────────────────────────── */
+
+typedef struct {
+    int     fd;
+    void   *base;
+    size_t  bytes;
+    /* views into base */
+    int           *tokens, *pos, *slot;
+    int           *same_rows;   /* [max_rows + 1]: same_kernel_rows(rows), by the child at create */
+    float         *x, *out;
+    unsigned char *want;
+} IsoShm;
+
+/* Lays out a part's step buffers in shm->base (see the header comment). */
+static size_t iso_shm_layout(IsoShm *s, int max_rows, int dim, int vocab) {
+    size_t rows = (size_t)max_rows, off = 0;
+    size_t out_floats = rows * (size_t)(vocab > dim ? vocab : dim);
+    char *b = (char *)s->base;
+#define ISO_TAKE(field, type, n) do { \
+        off = (off + 63) & ~(size_t)63; \
+        if (b) s->field = (type *)(void *)(b + off); \
+        off += (size_t)(n) * sizeof(type); \
+    } while (0)
+    ISO_TAKE(tokens, int, rows);
+    ISO_TAKE(pos, int, rows);
+    ISO_TAKE(slot, int, rows);
+    ISO_TAKE(want, unsigned char, rows);
+    ISO_TAKE(same_rows, int, rows + 1);
+    ISO_TAKE(x, float, rows * (size_t)dim);
+    ISO_TAKE(out, float, out_floats);
+#undef ISO_TAKE
+    return off;
+}
+
+/* A POSIX shared-memory object both processes map. The child is already
+ * running when a part is created, and the xproc channel passes no fds
+ * (libxtc gap G2), so the child opens it by name; the parent unlinks the
+ * name once the child has it mapped, and the mapping lives on. */
+static int iso_shm_create(IsoShm *s, size_t bytes, char *name, size_t name_cap) {
+    static atomic_int seq;
+    snprintf(name, name_cap, "/davros-iso-%ld-%d", (long)getpid(), atomic_fetch_add(&seq, 1));
+    int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return -1;
+    if (ftruncate(fd, (off_t)bytes) != 0) {
+        close(fd);
+        shm_unlink(name);
+        return -1;
+    }
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) {
+        close(fd);
+        shm_unlink(name);
+        return -1;
+    }
+    s->fd = fd;
+    s->base = p;
+    s->bytes = bytes;
+    return 0;
+}
+
+static int iso_shm_attach(IsoShm *s, const char *name, size_t bytes) {
+    int fd = shm_open(name, O_RDWR, 0600);
+    if (fd < 0) return -1;
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) return -1;
+    s->fd = -1;
+    s->base = p;
+    s->bytes = bytes;
+    return 0;
+}
+
+static void iso_shm_free(IsoShm *s) {
+    if (s->base) munmap(s->base, s->bytes);
+    if (s->fd >= 0) close(s->fd);
+    memset(s, 0, sizeof(*s));
+    s->fd = -1;
+}
+
+/* ── Frames ──────────────────────────────────────────────────────────── */
+
+/* A frame: the header, then `n` bytes of payload (a string, or a small
+ * struct). Into buf, which holds cap bytes. Returns the frame's length. */
+static size_t iso_frame(char *buf, size_t cap, const IsoHdr *h, const void *payload, size_t n) {
+    if (sizeof(*h) + n > cap) n = cap - sizeof(*h);
+    memcpy(buf, h, sizeof(*h));
+    if (n) memcpy(buf + sizeof(*h), payload, n);
+    return sizeof(*h) + n;
+}
+
+/* The NUL-terminated text after a reply's header, or "". */
+static const char *iso_text(const void *msg, size_t n, char *out, size_t cap) {
+    size_t t = n > sizeof(IsoHdr) ? n - sizeof(IsoHdr) : 0;
+    if (t >= cap) t = cap - 1;
+    if (t) memcpy(out, (const char *)msg + sizeof(IsoHdr), t);
+    out[t] = '\0';
+    return out;
+}
+
+/* A part's create request: the spec (minus the MoEConfig pointer, which
+ * the child has from its own load), and the shared mapping's name. */
+typedef struct {
+    int32_t l0, l1, n_slots, max_seq, max_rows, has_mc;
+    int32_t seq_len, rope_layout;   /* the parent's Config at create: device_setup may change them */
+    char    shm_name[64];
+    int64_t shm_bytes;
+} IsoPartReq;
+
+/* ── The child ───────────────────────────────────────────────────────── */
+
+/* The child runs every model and device call on one plain OS thread with
+ * an OS stack (the drivers' and the forward pass's code expects one, and
+ * a fiber's stack is small), and its root fiber only moves frames: it
+ * hands each request to the thread, parks until the thread has written the
+ * reply, and sends it. */
+typedef struct {
+    const DvBackendOps *ops;
+    IsoModel            model;
+    IsoSpawn            spawn;
+    ThreadPool         *pool;              /* the CPU backend's (tests), else NULL */
+    DvDevice           *dev[ISO_MAX_DEVS];
+    DvPart             *part[ISO_MAX_PARTS];
+    IsoShm              shm[ISO_MAX_PARTS];
+    int                 max_rows[ISO_MAX_PARTS];
+    xtc_notify_t       *go, *done;         /* root -> thread: a request; thread -> root: its reply */
+    const void         *req;               /* the request, while the thread has it */
+    size_t              req_n;
+    char                reply[sizeof(IsoHdr) + ISO_LIST_MAX];
+    size_t              reply_n;
+} IsoChild;
+
+/* Writes a reply (the request's op and seq, rc, vals, optional text) for
+ * the root to send. */
+static void child_reply(IsoChild *c, const IsoHdr *req, int rc, const int64_t *val, int n_val,
+                        const char *text) {
+    IsoHdr h;
+    memset(&h, 0, sizeof(h));
+    h.op = req->op;
+    h.seq = req->seq;
+    h.handle = req->handle;
+    h.rc = rc;
+    for (int i = 0; i < n_val && i < 8; i++) h.val[i] = val[i];
+    c->reply_n = iso_frame(c->reply, sizeof(c->reply), &h, text, text ? strlen(text) : 0);
+}
+
+/* DAVROS_TEST_FAULT=child-abort | child-segv | child-hang: the step of a
+ * marked request (the parent sets val[7] = 1 on it) aborts, faults on a
+ * bad store, or sleeps forever, in the child, right before the module's
+ * begin. For tests/e2e_isolate_engine.sh. */
+static void child_test_fault(int marked) {
+    const char *tf = getenv("DAVROS_TEST_FAULT");
+    if (!marked || !tf) return;
+    if (strcmp(tf, "child-abort") == 0) abort();
+    if (strcmp(tf, "child-segv") == 0) {
+        volatile int *volatile bad = (volatile int *)(uintptr_t)4096;
+        *bad = 1;
+    }
+    if (strcmp(tf, "child-hang") == 0)
+        for (;;) (void)xtc_thrd_sleep_ns(1000LL * 1000 * 1000);
+}
+
+/* One step on part h: the rows are in the part's mapping; the child waits
+ * for its fence itself (no fd crosses the channel: libxtc gap G2) and
+ * copies the output into the mapping. Returns 0 with the output's rows in
+ * *out_rows, or -1. */
+static int child_step(IsoChild *c, const IsoHdr *req, int64_t *out_rows) {
+    int h = req->handle;
+    if (h < 0 || h >= ISO_MAX_PARTS || !c->part[h]) return -1;
+    IsoShm *s = &c->shm[h];
+    int n = (int)req->val[0], first = (int)req->val[1], last = (int)req->val[2];
+    if (n < 1 || n > c->max_rows[h]) return -1;
+    DvStep st = { n, first ? s->tokens : NULL, first ? NULL : s->x, s->pos, s->slot,
+                  req->val[3] ? s->want : NULL };
+    child_test_fault((int)req->val[7]);
+    int fd = -1;
+    if (c->ops->begin(c->part[h], &st, &fd) != 0) return -1;
+    if (fd >= 0 && dv_fence_wait_ms(fd, -1) != 0) return -1;
+    const float *o = c->ops->end(c->part[h]);
+    int rows = n;
+    if (last) {
+        rows = 0;
+        for (int r = 0; r < n; r++) rows += !req->val[3] || s->want[r];
+    }
+    if (!o) {
+        *out_rows = 0;
+        return rows > 0 ? -1 : 0;   /* the last part returns NULL when no row wants logits */
+    }
+    size_t per_row = (size_t)(last ? c->model.cfg.vocab_size : c->model.cfg.dim);
+    memcpy(s->out, o, (size_t)rows * per_row * sizeof(float));
+    *out_rows = rows;
+    return 0;
+}
+static void child_part_create(IsoChild *c, const IsoHdr *req, const IsoPartReq *pr) {
+    char err[ISO_ERR_MAX] = "";
+    int h = req->handle, d = (int)req->val[0];
+    if (h < 0 || h >= ISO_MAX_PARTS || c->part[h] || d < 0 || d >= ISO_MAX_DEVS || !c->dev[d] ||
+        pr->max_rows < 1) {
+        child_reply(c, req, -1, NULL, 0, "bad part or device handle");
+        return;
+    }
+    IsoShm *s = &c->shm[h];
+    if (iso_shm_attach(s, pr->shm_name, (size_t)pr->shm_bytes) != 0) {
+        child_reply(c, req, -1, NULL, 0, "cannot map the step buffers");
+        return;
+    }
+    if (iso_shm_layout(s, pr->max_rows, c->model.cfg.dim, c->model.cfg.vocab_size) > s->bytes) {
+        iso_shm_free(s);
+        child_reply(c, req, -1, NULL, 0, "the step buffers are too small");
+        return;
+    }
+    DvPartSpec spec = { pr->l0, pr->l1, pr->n_slots, pr->max_seq, pr->max_rows,
+                        pr->has_mc ? &c->model.mc : NULL };
+    Config cfg = c->model.cfg;
+    cfg.seq_len = pr->seq_len;
+    cfg.rope_layout = pr->rope_layout;
+    c->part[h] = c->ops->part_create(c->dev[d], &cfg, &c->model.w, &spec, err, sizeof(err));
+    if (!c->part[h]) {
+        iso_shm_free(s);
+        child_reply(c, req, -1, NULL, 0, err);
+        return;
+    }
+    c->max_rows[h] = pr->max_rows;
+    for (int r = 0; r <= pr->max_rows; r++)
+        s->same_rows[r] = r > 0 ? c->ops->same_kernel_rows(c->part[h], r) : 0;
+    int64_t v[2] = { (int64_t)c->ops->part_memory(c->part[h]), c->ops->attention(c->part[h]) };
+    child_reply(c, req, 0, v, 2, NULL);
+}
+
+/* A device's name and driver (as text) and its memory figures. */
+static void child_device_info(IsoChild *c, const IsoHdr *req) {
+    DvDevice *d = req->handle >= 0 && req->handle < ISO_MAX_DEVS ? c->dev[req->handle] : NULL;
+    if (!d) { child_reply(c, req, -1, NULL, 0, "bad device handle"); return; }
+    char drv[256] = "", text[ISO_LIST_MAX];
+    dv_device_driver(c->ops, d, drv, sizeof(drv));
+    snprintf(text, sizeof(text), "%s\n%s", c->ops->device_name(d), drv);
+    int64_t v[3] = { (int64_t)c->ops->device_memory(d), (int64_t)dv_device_free(c->ops, d),
+                     dv_device_host_memory(c->ops, d) };
+    child_reply(c, req, 0, v, 3, text);
+}
+
+/* Handles one request from the parent, on the child's device thread. */
+static void child_handle(IsoChild *c, const void *msg, size_t n) {
+    IsoHdr req;
+    memset(&req, 0, sizeof(req));
+    if (n < sizeof(req)) { child_reply(c, &req, -1, NULL, 0, "short request"); return; }
+    memcpy(&req, msg, sizeof(req));
+    char err[ISO_ERR_MAX] = "", text[ISO_LIST_MAX] = "";
+    int h = req.handle;
+    DvDevice *dev = h >= 0 && h < ISO_MAX_DEVS ? c->dev[h] : NULL;
+    DvPart *part = h >= 0 && h < ISO_MAX_PARTS ? c->part[h] : NULL;
+    switch (req.op) {
+    case ISO_LIST: {
+        int64_t v = c->ops->list(text, sizeof(text));
+        child_reply(c, &req, 0, &v, 1, text);
+        break;
+    }
+    case ISO_OPEN:
+        if (h < 0 || h >= ISO_MAX_DEVS || c->dev[h]) { child_reply(c, &req, -1, NULL, 0, "bad device handle"); break; }
+        if (strcmp(c->ops->name, "cpu") == 0) cpu_backend_set_pool(c->pool);
+        c->dev[h] = c->ops->open((int)req.val[0], err, sizeof(err));
+        if (!c->dev[h]) { child_reply(c, &req, -1, NULL, 0, err); break; }
+        child_device_info(c, &req);
+        break;
+    case ISO_CLOSE:
+        if (dev) c->ops->close(dev);
+        if (h >= 0 && h < ISO_MAX_DEVS) c->dev[h] = NULL;
+        child_reply(c, &req, 0, NULL, 0, NULL);
+        break;
+    case ISO_SUPPORTED: {
+        const char *why = dev ? c->ops->supported(dev, &c->model.cfg, &c->model.w, &c->model.mc)
+                              : "bad device handle";
+        child_reply(c, &req, why ? -1 : 0, NULL, 0, why);
+        break;
+    }
+    case ISO_KV_BYTES: {
+        int64_t v = dev ? (int64_t)c->ops->kv_bytes_per_pos(dev, &c->model.cfg, &c->model.mc,
+                                                             (int)req.val[0], (int)req.val[1]) : 0;
+        child_reply(c, &req, dev ? 0 : -1, &v, 1, NULL);
+        break;
+    }
+    case ISO_PART_CREATE:
+        if (n < sizeof(req) + sizeof(IsoPartReq)) { child_reply(c, &req, -1, NULL, 0, "short request"); break; }
+        {
+            IsoPartReq pr;
+            memcpy(&pr, (const char *)msg + sizeof(req), sizeof(pr));
+            pr.shm_name[sizeof(pr.shm_name) - 1] = '\0';
+            child_part_create(c, &req, &pr);
+        }
+        break;
+    case ISO_PART_FREE:
+        if (part) c->ops->part_free(part);
+        if (h >= 0 && h < ISO_MAX_PARTS) { c->part[h] = NULL; iso_shm_free(&c->shm[h]); }
+        child_reply(c, &req, 0, NULL, 0, NULL);
+        break;
+    case ISO_BEGIN: {
+        int64_t rows = 0;
+        int rc = child_step(c, &req, &rows);
+        child_reply(c, &req, rc, &rows, 1, NULL);
+        break;
+    }
+    case ISO_SET_ATTN: {
+        int rc = part ? c->ops->set_attention(part, (DvAttention)req.val[0]) : -1;
+        int64_t v = part ? c->ops->attention(part) : 0;
+        child_reply(c, &req, rc, &v, 1, NULL);
+        break;
+    }
+    default:
+        child_reply(c, &req, -1, NULL, 0, "unknown request");
+    }
+}
+
+/* The child's device thread: loads the model and the module, then runs
+ * each request the root hands it. Every model and device call runs here. */
+static void *child_device_main(void *arg) {
+    IsoChild *c = (IsoChild *)arg;
+    char err[ISO_ERR_MAX] = "";
+    IsoHdr hello;
+    memset(&hello, 0, sizeof(hello));
+    hello.op = ISO_HELLO;
+    iso_process_init(&c->spawn);
+    if (iso_model_load(&c->model, &c->spawn, err, sizeof(err)) == 0 &&
+        (strcmp(c->spawn.module, "cpu") != 0 || (c->pool = threadpool_create(c->spawn.threads)) != NULL) &&
+        (c->ops = dv_backend_load(c->spawn.module, err, sizeof(err))) != NULL) {
+        int64_t pid = (int64_t)getpid();
+        child_reply(c, &hello, 0, &pid, 1, c->ops->name);
+    } else {
+        child_reply(c, &hello, -1, NULL, 0, err[0] ? err : "cannot start the device");
+        c->ops = NULL;
+    }
+    (void)xtc_notify_signal(c->done);
+    for (;;) {
+        (void)xtc_notify_wait(c->go, -1);
+        if (!c->req) break;
+        child_handle(c, c->req, c->req_n);
+        c->req = NULL;
+        (void)xtc_notify_signal(c->done);
+    }
+    return NULL;
+}
+
+/* Waits for the device thread's reply. Every ISO_PARENT_CHECK_NS it
+ * checks that the parent is still there: libxtc's pump stops when the
+ * channel closes, but the child process ends only when this root returns,
+ * and a step that hangs in a driver never lets the device thread answer
+ * (libxtc gap G3). A dead parent ends the child at once. */
+static void child_wait_done(IsoChild *c, pid_t parent) {
+    while (xtc_notify_wait(c->done, ISO_PARENT_CHECK_NS) != XTC_OK)
+        if (getppid() != parent) _exit(0);
+}
+
+/* The child's root proc: starts the device thread, sends its HELLO, then
+ * hands each request to it and sends the reply, until the parent goes
+ * away (the pump then ends the child). A failed start ends the child
+ * after the HELLO, which carries the reason. */
+static void child_root(void *arg) {
+    static IsoChild c;
+    pid_t parent = getppid();
+    if (!arg) return;
+    memcpy(&c.spawn, arg, sizeof(c.spawn));
+    c.spawn.model_path[sizeof(c.spawn.model_path) - 1] = '\0';
+    c.spawn.module[sizeof(c.spawn.module) - 1] = '\0';
+    (void)davros_rt_init();
+    pthread_t th;
+    if (xtc_notify_create(&c.go) != XTC_OK || xtc_notify_create(&c.done) != XTC_OK ||
+        davros_rt_thread_create(&th, child_device_main, &c) != 0)
+        return;
+    child_wait_done(&c, parent);
+    (void)xtc_xproc_parent_send(c.reply, c.reply_n);
+    if (!c.ops) return;
+    for (;;) {
+        void *m = NULL;
+        size_t n = 0;
+        if (xtc_recv(&m, &n, ISO_PARENT_CHECK_NS) != XTC_OK) {
+            if (getppid() != parent) break;
+            continue;
+        }
+        if (xtc_app_is_shutdown_msg(m, n)) { xtc_free(m); break; }
+        c.req = m;
+        c.req_n = n;
+        (void)xtc_notify_signal(c.go);
+        child_wait_done(&c, parent);
+        xtc_free(m);
+        if (xtc_xproc_parent_send(c.reply, c.reply_n) != XTC_OK) break;   /* the parent is gone */
+    }
+    _exit(0);   /* the device thread may be inside a driver: no joins, no atexit */
+}
+
+void dv_isolate_register(void) {
+    (void)xtc_xproc_register_entry(ISO_ENTRY, child_root);
+}
+
+/* ── The parent ──────────────────────────────────────────────────────── */
+
+/* A device the parent opened: its index, so a new child opens it again,
+ * and what the parent answers without asking the child. */
+struct DvDevice {
+    int                used, handle, index;
+    char               name[ISO_NAME_MAX];
+    char               driver[256];
+    size_t             memory, free_bytes;
+    int                host_memory;
+    atomic_ullong      busy_ns, steps;   /* measured around each step, in the parent */
+};
+
+/* A part the parent created: its request, so a new child creates it again,
+ * and its mapping, which outlives the child. */
+struct DvPart {
+    int          used, handle, dev;
+    IsoPartReq   req;
+    IsoShm       shm;
+    size_t       memory;
+    DvAttention  attn;
+    int          last, n_rows;   /* the step begun last: whether it was the last part, its rows */
+    int          out_rows;
+    int          gen;            /* the child it lives on (g_iso.gen) */
+    int          failed;         /* the begun step failed */
+};
+
+/* A reply as the relay hands it over: the frame and its length. */
+typedef struct IsoReply {
+    size_t n;
+    char   data[];
+} IsoReply;
+
+/* The one request in flight and its reply. */
+typedef struct {
+    pthread_mutex_t mu;           /* one request at a time */
+    xtc_notify_t   *done;         /* the relay signals it with the reply */
+    atomic_uint     seq;          /* the request's seq; the reply must match */
+    atomic_uintptr_t reply;       /* IsoReply *: the latest reply, taken by the caller */
+    atomic_int      dead;         /* the child died with the request out */
+} IsoCall;
+
+static atomic_int g_iso_fault_armed;   /* a marked request's step runs the test fault */
+
+static struct {
+    int                 started;
+    IsoSpawn            spawn;
+    char                module[ISO_NAME_MAX];
+    xtc_loop_t         *loop;     /* the relay's loop, on its own thread */
+    pthread_t           thread;
+    xtc_supervisor_t   *sup;
+    xtc_notify_t       *hello;    /* the first child is up, or failed */
+    atomic_int          hello_rc; /* 1 up, -1 failed */
+    char                hello_err[ISO_ERR_MAX];   /* the first child's HELLO text: its module's name, or why not */
+    atomic_uintptr_t    child;    /* xtc_xproc_t *: the running child, 0 while none */
+    xtc_notify_t       *up;       /* a child came up, or the relay gave up */
+    atomic_int          stopping;
+    xtc_atomic_pid_t    relay;    /* the current relay proc */
+    atomic_int          gen;      /* child incarnations */
+    atomic_int          restarts;
+    atomic_int          down;     /* the supervisor gave up */
+    xtc_atomic_pid_t   *engine;   /* killed on a child death */
+    IsoCall             call;
+    DvDevice            dev[ISO_MAX_DEVS];
+    DvPart              part[ISO_MAX_PARTS];
+    pthread_mutex_t     table_mu; /* dev[] and part[] */
+    DvBackendOps        ops;
+} g_iso = { .call = { .mu = PTHREAD_MUTEX_INITIALIZER }, .table_mu = PTHREAD_MUTEX_INITIALIZER };
+
+/* Sends a request and waits for its reply (wait_ns; < 0: until the reply
+ * or the child's death), from any thread but the relay's loop. Returns
+ * the reply (the caller frees it with free(); its frame is ->data), or
+ * NULL when there is no child, the child died, or it did not answer. */
+static void *iso_call(IsoHdr *h, const void *payload, size_t n, int64_t wait_ns, size_t *reply_n) {
+    IsoCall *c = &g_iso.call;
+    pthread_mutex_lock(&c->mu);
+    /* Between a death and the next child's set-up (a fraction of a second
+     * for the model load and the replay, plus the restart backoff) the
+     * engine has already restarted and plans its next step: wait for the
+     * child rather than fail a request the new process will run. */
+    int64_t up_end = xtc_clock_mono() + ISO_START_WAIT_NS;
+    while (!atomic_load(&g_iso.child) && !atomic_load(&g_iso.down) && !atomic_load(&g_iso.stopping) &&
+           xtc_clock_mono() < up_end)
+        (void)xtc_notify_wait(g_iso.up, 100LL * 1000 * 1000);
+    xtc_xproc_t *child = (xtc_xproc_t *)atomic_load(&g_iso.child);
+    void *r = NULL;
+    if (child) {
+        h->seq = atomic_fetch_add(&c->seq, 1) + 1;
+        atomic_store(&c->dead, 0);
+        char buf[sizeof(IsoHdr) + sizeof(IsoPartReq) + 64];
+        size_t len = iso_frame(buf, sizeof(buf), h, payload, n);
+        /* The wait is for this seq: a late reply to an earlier one, or a
+         * leftover signal, is skipped below. */
+        while (xtc_notify_wait(c->done, 0) == XTC_OK) {}
+        free((void *)atomic_exchange(&c->reply, (uintptr_t)0));
+        if (xtc_xproc_send(child, buf, len) == XTC_OK) {
+            int64_t end = wait_ns < 0 ? 0 : xtc_clock_mono() + wait_ns;
+            for (;;) {
+                int64_t left = wait_ns < 0 ? -1 : end - xtc_clock_mono();
+                if (wait_ns >= 0 && left <= 0) break;
+                if (xtc_notify_wait(c->done, left) != XTC_OK) break;
+                if (atomic_load(&c->dead)) break;
+                IsoReply *m = (IsoReply *)atomic_exchange(&c->reply, (uintptr_t)0);
+                if (!m) continue;
+                IsoHdr rh;
+                memcpy(&rh, m->data, sizeof(rh));
+                if (rh.seq == h->seq && rh.op == h->op) { r = m; *reply_n = m->n; break; }
+                free(m);   /* a stale reply */
+            }
+        }
+    }
+    pthread_mutex_unlock(&c->mu);
+    return r;
+}
+
+/* The reply's header into h; returns its rc, with the text in err. -1
+ * (and err "the device process ...") when there was none. */
+static int iso_result(void *r, size_t n, IsoHdr *h, char *err, size_t cap) {
+    if (!r) {
+        if (err && cap) snprintf(err, cap, "the device process (--isolate-engine) is not running");
+        return -1;
+    }
+    IsoReply *m = (IsoReply *)r;
+    memcpy(h, m->data, sizeof(*h));
+    if (err && cap) (void)iso_text(m->data, n, err, cap);
+    free(m);
+    return h->rc;
+}
+
+/* A request with no payload and a short wait: rc, results in h. */
+static int iso_simple(uint32_t op, int handle, const int64_t *val, int n_val, IsoHdr *h, char *err,
+                      size_t cap) {
+    memset(h, 0, sizeof(*h));
+    h->op = op;
+    h->handle = handle;
+    for (int i = 0; i < n_val; i++) h->val[i] = val[i];
+    size_t rn = 0;
+    void *r = iso_call(h, NULL, 0, ISO_SETUP_WAIT_NS, &rn);
+    return iso_result(r, rn, h, err, cap);
+}
+
+/* ── The relay ───────────────────────────────────────────────────────── */
+
+/* Hands a reply to the caller waiting in iso_call. */
+static void relay_deliver(const void *m, size_t n) {
+    IsoReply *r = (IsoReply *)malloc(sizeof(IsoReply) + n);
+    if (!r) return;
+    r->n = n;
+    memcpy(r->data, m, n);
+    free((void *)atomic_exchange(&g_iso.call.reply, (uintptr_t)r));
+    (void)xtc_notify_signal(g_iso.call.done);
+}
+
+/* The child's first frame: HELLO, up or failed. Returns 0 when up. */
+static int relay_wait_hello(char *err, size_t cap) {
+    for (;;) {
+        void *m = NULL;
+        size_t n = 0;
+        if (xtc_recv(&m, &n, ISO_START_WAIT_NS) != XTC_OK) {
+            snprintf(err, cap, "the device process did not load the model in %lld s",
+                     (long long)(ISO_START_WAIT_NS / 1000000000LL));
+            return -1;
+        }
+        xtc_down_info_t di = XTC_DOWN_INFO_INIT;
+        if (xtc_down_decode_ex(m, n, &di) == XTC_OK) {
+            snprintf(err, cap, "the device process exited before it was ready (%s %d)",
+                     di.kind == XTC_DOWN_KIND_SIGNAL ? "signal" : "status",
+                     di.kind == XTC_DOWN_KIND_SIGNAL ? di.signal : di.exit_code);
+            xtc_free(m);
+            return -2;
+        }
+        IsoHdr h;
+        int ok = n >= sizeof(h);
+        if (ok) memcpy(&h, m, sizeof(h));
+        if (ok && h.op == ISO_HELLO) {
+            (void)iso_text(m, n, err, cap);
+            xtc_free(m);
+            return h.rc == 0 ? 0 : -1;
+        }
+        xtc_free(m);
+    }
+}
+
+/* A request from the relay itself, on its fiber (the replay after a
+ * restart): send, then take the reply from the mailbox. */
+static int relay_request(xtc_xproc_t *child, IsoHdr *h, const void *payload, size_t n, char *err,
+                         size_t cap) {
+    char buf[sizeof(IsoHdr) + sizeof(IsoPartReq) + 64];
+    h->seq = atomic_fetch_add(&g_iso.call.seq, 1) + 1;
+    size_t len = iso_frame(buf, sizeof(buf), h, payload, n);
+    if (xtc_xproc_send(child, buf, len) != XTC_OK) return -1;
+    for (;;) {
+        void *m = NULL;
+        size_t mn = 0;
+        if (xtc_recv(&m, &mn, ISO_SETUP_WAIT_NS) != XTC_OK) return -1;
+        xtc_down_info_t di = XTC_DOWN_INFO_INIT;
+        if (xtc_down_decode_ex(m, mn, &di) == XTC_OK) { xtc_free(m); return -2; }
+        IsoHdr rh;
+        if (mn >= sizeof(rh)) memcpy(&rh, m, sizeof(rh));
+        if (mn >= sizeof(rh) && rh.seq == h->seq) {
+            (void)iso_text(m, mn, err, cap);
+            memcpy(h, &rh, sizeof(rh));
+            xtc_free(m);
+            return rh.rc;
+        }
+        xtc_free(m);
+    }
+}
+
+/* After a restart: open every device and create every part the parent
+ * had, on the new child. Returns 0, -1 when the child refused (the device
+ * is gone: give up), -2 when it died. */
+static int relay_replay(xtc_xproc_t *child) {
+    char err[ISO_ERR_MAX] = "";
+    pthread_mutex_lock(&g_iso.table_mu);
+    int rc = 0;
+    for (int d = 0; rc == 0 && d < ISO_MAX_DEVS; d++) {
+        if (!g_iso.dev[d].used) continue;
+        IsoHdr h;
+        memset(&h, 0, sizeof(h));
+        h.op = ISO_OPEN;
+        h.handle = d;
+        h.val[0] = g_iso.dev[d].index;
+        rc = relay_request(child, &h, NULL, 0, err, sizeof(err));
+    }
+    for (int p = 0; rc == 0 && p < ISO_MAX_PARTS; p++) {
+        DvPart *pt = &g_iso.part[p];
+        if (!pt->used) continue;
+        IsoHdr h;
+        memset(&h, 0, sizeof(h));
+        h.op = ISO_PART_CREATE;
+        h.handle = p;
+        h.val[0] = pt->dev;
+        rc = relay_request(child, &h, &pt->req, sizeof(pt->req), err, sizeof(err));
+        if (rc == 0 && pt->attn != DV_ATTN_HEAD) {
+            memset(&h, 0, sizeof(h));
+            h.op = ISO_SET_ATTN;
+            h.handle = p;
+            h.val[0] = pt->attn;
+            rc = relay_request(child, &h, NULL, 0, err, sizeof(err));
+        }
+    }
+    pthread_mutex_unlock(&g_iso.table_mu);
+    if (rc != 0) DLOG_ERROR("[isolate] the new device process could not set the model up again: {}",
+                            err[0] ? err : "it died");
+    return rc;
+}
+
+/* One incarnation: a fresh child process, its devices and parts set up
+ * again (after the first), then the child's replies relayed to the caller
+ * until it dies. A death fails the request in flight, kills the engine so
+ * its restart forgets the dead child's KV, and exits nonzero: the
+ * supervisor starts the next incarnation (TRANSIENT, with backoff). */
+static void relay_main(void *arg) {
+    (void)arg;
+    xtc_atomic_pid_store(&g_iso.relay, xtc_self());
+    xtc_xproc_t *child = NULL;
+    char err[ISO_ERR_MAX] = "";
+    int first = atomic_load(&g_iso.gen) == 0;
+    if (xtc_xproc_spawn_entry(g_iso.loop, "davros-device", ISO_ENTRY, &g_iso.spawn, sizeof(g_iso.spawn),
+                              &child) != XTC_OK) {
+        snprintf(err, sizeof(err), "cannot start the device process");
+        goto failed;
+    }
+    uint64_t ref;
+    if (xtc_xproc_recv_from(child, XTC_PID_NONE, NULL) != XTC_OK || xtc_xproc_monitor(child, &ref) != XTC_OK) {
+        snprintf(err, sizeof(err), "cannot watch the device process");
+        xtc_xproc_destroy(child);
+        goto failed;
+    }
+    int hr = relay_wait_hello(err, sizeof(err));
+    if (hr == 0 && !first && relay_replay(child) != 0) hr = -1;
+    if (hr != 0) {
+        xtc_xproc_destroy(child);
+        goto failed;
+    }
+    atomic_fetch_add(&g_iso.gen, 1);
+    atomic_store(&g_iso.child, (uintptr_t)child);
+    (void)xtc_notify_signal(g_iso.up);
+    if (first) {
+        snprintf(g_iso.hello_err, sizeof(g_iso.hello_err), "%s", err);
+        atomic_store(&g_iso.hello_rc, 1);
+        (void)xtc_notify_signal(g_iso.hello);
+    } else {
+        DLOG_WARN("[isolate] device process {} is up (pid {})", atomic_load(&g_iso.gen) - 1,
+                  (long long)xtc_xproc_os_pid(child));
+    }
+    for (;;) {
+        void *m = NULL;
+        size_t n = 0;
+        if (xtc_recv(&m, &n, -1) != XTC_OK) continue;
+        if (n == 1 && *(const char *)m == ISO_STOP_MSG) {
+            xtc_free(m);
+            atomic_store(&g_iso.child, (uintptr_t)0);
+            pthread_mutex_lock(&g_iso.call.mu);   /* no request still writes to it */
+            pthread_mutex_unlock(&g_iso.call.mu);
+            xtc_xproc_destroy(child);
+            return;
+        }
+        xtc_down_info_t di = XTC_DOWN_INFO_INIT;
+        if (xtc_down_decode_ex(m, n, &di) != XTC_OK) {
+            relay_deliver(m, n);
+            xtc_free(m);
+            continue;
+        }
+        xtc_free(m);
+        /* The DOWN comes after every reply the child sent (libxtc 2.4). */
+        atomic_store(&g_iso.child, (uintptr_t)0);
+        atomic_store(&g_iso.call.dead, 1);
+        (void)xtc_notify_signal(g_iso.call.done);
+        if (di.kind == XTC_DOWN_KIND_SIGNAL)
+            DLOG_ERROR("[isolate] the device process died of signal {}; restarting it and the engine",
+                       di.signal);
+        else
+            DLOG_ERROR("[isolate] the device process exited with status {}; restarting it and the engine",
+                       di.exit_code);
+        atomic_fetch_add(&g_iso.restarts, 1);
+        xtc_pid_t eng = g_iso.engine ? xtc_atomic_pid_load(g_iso.engine) : XTC_PID_NONE;
+        if (!xtc_pid_is_none(eng)) (void)xtc_exit_pid(eng, 1);
+    (void)xtc_notify_signal(g_iso.up);
+        pthread_mutex_lock(&g_iso.call.mu);   /* the request in flight has seen `dead` */
+        pthread_mutex_unlock(&g_iso.call.mu);
+        xtc_xproc_destroy(child);
+        (void)xtc_exit_self(1);
+        return;
+    }
+failed:
+    DLOG_ERROR("[isolate] {}", err);
+    if (first) {
+        snprintf(g_iso.hello_err, sizeof(g_iso.hello_err), "%s", err);
+        atomic_store(&g_iso.hello_rc, -1);
+        (void)xtc_notify_signal(g_iso.hello);
+        return;   /* a clean exit: TRANSIENT does not retry a start that never worked */
+    }
+    (void)xtc_exit_self(1);
+}
+
+/* The relay's loop. It returns when the supervisor stops (dv_isolate_stop)
+ * or gives up: the device process crashed or failed to start more often
+ * than its restart budget allows. The second is the hang watchdog's case
+ * without isolation: no device is left, so the server exits 70 for the
+ * service manager to restart it. */
+static void *relay_thread(void *arg) {
+    (void)arg;
+    (void)xtc_loop_run(g_iso.loop);
+    atomic_store(&g_iso.down, 1);
+    (void)xtc_notify_signal(g_iso.up);
+    if (!atomic_load(&g_iso.stopping) && atomic_load(&g_iso.gen) > 0) {
+        DLOG_ERROR("[isolate] the device process failed {} times; no device is left: exiting",
+                   atomic_load(&g_iso.restarts));
+        davros_log_flush();
+        _exit(70);
+    }
+    return NULL;
+}
+
+/* ── The proxy ops (parent) ──────────────────────────────────────────── */
+
+static void set_err(char *err, size_t cap, const char *msg) {
+    if (err && cap) snprintf(err, cap, "%s", msg);
+}
+
+static int px_list(char *buf, size_t cap) {
+    IsoHdr h;
+    char text[ISO_LIST_MAX] = "";
+    if (iso_simple(ISO_LIST, 0, NULL, 0, &h, text, sizeof(text)) != 0) {
+        set_err(buf, cap, text);
+        return -1;
+    }
+    set_err(buf, cap, text);
+    return (int)h.val[0];
+}
+
+static DvDevice *px_open(int index, char *err, size_t err_cap) {
+    pthread_mutex_lock(&g_iso.table_mu);
+    int d = 0;
+    while (d < ISO_MAX_DEVS && g_iso.dev[d].used) d++;
+    if (d == ISO_MAX_DEVS) {
+        pthread_mutex_unlock(&g_iso.table_mu);
+        set_err(err, err_cap, "too many devices for --isolate-engine");
+        return NULL;
+    }
+    DvDevice *dv = &g_iso.dev[d];
+    memset(dv, 0, sizeof(*dv));
+    dv->used = 1;   /* reserved; the child's open below fills it */
+    dv->handle = d;
+    dv->index = index;
+    pthread_mutex_unlock(&g_iso.table_mu);
+    IsoHdr h;
+    int64_t v = index;
+    char text[ISO_LIST_MAX] = "";
+    if (iso_simple(ISO_OPEN, d, &v, 1, &h, text, sizeof(text)) != 0) {
+        set_err(err, err_cap, text);
+        dv->used = 0;
+        return NULL;
+    }
+    char *nl = strchr(text, '\n');
+    if (nl) *nl = '\0';
+    snprintf(dv->name, sizeof(dv->name), "%s", text);
+    snprintf(dv->driver, sizeof(dv->driver), "%s", nl ? nl + 1 : "");
+    dv->memory = (size_t)h.val[0];
+    dv->free_bytes = (size_t)h.val[1];
+    dv->host_memory = (int)h.val[2];
+    return dv;
+}
+
+static void px_close(DvDevice *d) {
+    if (!d) return;
+    IsoHdr h;
+    (void)iso_simple(ISO_CLOSE, d->handle, NULL, 0, &h, NULL, 0);
+    pthread_mutex_lock(&g_iso.table_mu);
+    d->used = 0;
+    pthread_mutex_unlock(&g_iso.table_mu);
+}
+
+static const char *px_device_name(const DvDevice *d) { return d->name; }
+static size_t px_device_memory(const DvDevice *d) { return d->memory; }
+
+static const char *px_supported(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
+                                const MoEConfig *mc) {
+    (void)cfg; (void)w; (void)mc;   /* the child checks its own load of the same model */
+    static char why[ISO_ERR_MAX];
+    IsoHdr h;
+    return iso_simple(ISO_SUPPORTED, d->handle, NULL, 0, &h, why, sizeof(why)) == 0 ? NULL : why;
+}
+
+static size_t px_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, const MoEConfig *mc, int l0, int l1) {
+    (void)cfg; (void)mc;
+    IsoHdr h;
+    int64_t v[2] = { l0, l1 };
+    return iso_simple(ISO_KV_BYTES, d->handle, v, 2, &h, NULL, 0) == 0 ? (size_t)h.val[0] : 0;
+}
+
+/* Creates the part on the current child; the part's request and mapping
+ * stay in the parent, for the next child. */
+static int px_part_send(DvPart *p, char *err, size_t err_cap) {
+    IsoHdr h;
+    memset(&h, 0, sizeof(h));
+    h.op = ISO_PART_CREATE;
+    h.handle = p->handle;
+    h.val[0] = p->dev;
+    size_t rn = 0;
+    void *r = iso_call(&h, &p->req, sizeof(p->req), ISO_SETUP_WAIT_NS, &rn);
+    char text[ISO_ERR_MAX] = "";
+    if (iso_result(r, rn, &h, text, sizeof(text)) != 0) {
+        set_err(err, err_cap, text);
+        return -1;
+    }
+    p->memory = (size_t)h.val[0];
+    p->attn = (DvAttention)h.val[1];
+    p->gen = atomic_load(&g_iso.gen);
+    return 0;
+}
+
+static DvPart *px_part_create(DvDevice *d, const Config *cfg, const TransformerWeights *w,
+                              const DvPartSpec *spec, char *err, size_t err_cap) {
+    (void)w;
+    if (!d || !cfg || !spec || spec->max_rows < 1) { set_err(err, err_cap, "bad part spec"); return NULL; }
+    pthread_mutex_lock(&g_iso.table_mu);
+    int i = 0;
+    while (i < ISO_MAX_PARTS && g_iso.part[i].used) i++;
+    if (i == ISO_MAX_PARTS) {
+        pthread_mutex_unlock(&g_iso.table_mu);
+        set_err(err, err_cap, "too many parts for --isolate-engine");
+        return NULL;
+    }
+    DvPart *p = &g_iso.part[i];
+    memset(p, 0, sizeof(*p));
+    p->used = 1;
+    pthread_mutex_unlock(&g_iso.table_mu);
+    p->handle = i;
+    p->dev = d->handle;
+    p->shm.fd = -1;
+    IsoPartReq *pr = &p->req;
+    *pr = (IsoPartReq){ spec->l0, spec->l1, spec->n_slots, spec->max_seq, spec->max_rows, spec->mc != NULL,
+                        cfg->seq_len, cfg->rope_layout, "", 0 };
+    size_t bytes = iso_shm_layout(&p->shm, spec->max_rows, cfg->dim, cfg->vocab_size);
+    if (iso_shm_create(&p->shm, bytes, pr->shm_name, sizeof(pr->shm_name)) != 0) {
+        p->used = 0;
+        set_err(err, err_cap, "cannot create the step buffers (shm_open)");
+        return NULL;
+    }
+    (void)iso_shm_layout(&p->shm, spec->max_rows, cfg->dim, cfg->vocab_size);
+    pr->shm_bytes = (int64_t)bytes;
+    p->last = spec->l1 == cfg->n_layers;
+    p->n_rows = 0;
+    if (px_part_send(p, err, err_cap) != 0) {
+        iso_shm_free(&p->shm);
+        shm_unlink(pr->shm_name);
+        p->used = 0;
+        return NULL;
+    }
+    /* The name stays for the next child to open: shm_unlink at free. */
+    return p;
+}
+
+static void px_part_free(DvPart *p) {
+    if (!p) return;
+    IsoHdr h;
+    (void)iso_simple(ISO_PART_FREE, p->handle, NULL, 0, &h, NULL, 0);
+    iso_shm_free(&p->shm);
+    shm_unlink(p->req.shm_name);
+    pthread_mutex_lock(&g_iso.table_mu);
+    p->used = 0;
+    pthread_mutex_unlock(&g_iso.table_mu);
+}
+
+static size_t px_part_memory(const DvPart *p) { return p->memory; }
+
+/* Starts a step: the rows go into the part's mapping, the child runs the
+ * step to its end (it waits for the device), and the output is in the
+ * mapping when this returns. So begin returns with *fence_fd -1 ("already
+ * finished"), and end only points at the output. */
+static int px_begin(DvPart *p, const DvStep *s, int *fence_fd) {
+    *fence_fd = -1;
+    p->failed = 1;
+    if (!s || s->n < 1 || s->n > p->req.max_rows) return -1;
+    int n = s->n;
+    IsoShm *m = &p->shm;
+    if (s->tokens) memcpy(m->tokens, s->tokens, (size_t)n * sizeof(int));
+    else if (s->x) memcpy(m->x, s->x, (size_t)n * (size_t)g_iso.spawn.dim * sizeof(float));
+    else return -1;
+    memcpy(m->pos, s->pos, (size_t)n * sizeof(int));
+    memcpy(m->slot, s->slot, (size_t)n * sizeof(int));
+    if (s->want) memcpy(m->want, s->want, (size_t)n);
+    IsoHdr h;
+    memset(&h, 0, sizeof(h));
+    h.op = ISO_BEGIN;
+    h.handle = p->handle;
+    h.val[0] = n;
+    h.val[1] = s->tokens != NULL;
+    h.val[2] = p->last;
+    h.val[3] = s->want != NULL;
+    h.val[7] = atomic_exchange(&g_iso_fault_armed, 0);
+    int64_t t0 = xtc_clock_mono();
+    size_t rn = 0;
+    /* No bound: a step that never returns is the hang watchdog's
+     * (--step-timeout), which kills the child, and the wait then ends. */
+    void *r = iso_call(&h, NULL, 0, -1, &rn);
+    int rc = iso_result(r, rn, &h, NULL, 0);
+    DvDevice *d = &g_iso.dev[p->dev];
+    atomic_fetch_add(&d->busy_ns, (unsigned long long)(xtc_clock_mono() - t0));
+    atomic_fetch_add(&d->steps, 1);
+    if (rc != 0) return -1;
+    p->out_rows = (int)h.val[0];
+    p->failed = 0;
+    return 0;
+}
+
+static float *px_end(DvPart *p) {
+    if (p->failed || (p->last && p->out_rows == 0)) return NULL;
+    return p->shm.out;
+}
+
+static int px_set_attention(DvPart *p, DvAttention kind) {
+    IsoHdr h;
+    int64_t v = kind;
+    if (iso_simple(ISO_SET_ATTN, p->handle, &v, 1, &h, NULL, 0) != 0) return -1;
+    p->attn = (DvAttention)h.val[0];
+    return 0;
+}
+
+static DvAttention px_attention(const DvPart *p) { return p->attn; }
+
+static void px_busy(const DvDevice *d, unsigned long long *busy_ns, unsigned long long *steps) {
+    *busy_ns = atomic_load(&d->busy_ns);
+    *steps = atomic_load(&d->steps);
+}
+
+static int px_same_kernel_rows(const DvPart *p, int rows) {
+    if (rows < 1 || rows > p->req.max_rows) return rows;
+    return p->shm.same_rows[rows];
+}
+
+static void px_device_driver(const DvDevice *d, char *buf, size_t cap) {
+    snprintf(buf, cap, "%s (isolated)", d->driver);
+}
+
+static int px_device_host_memory(const DvDevice *d) { return d->host_memory; }
+
+/* The device's free memory when it was opened: placement reads it during
+ * set-up, before the parts exist, and nothing reads it later. */
+static size_t px_device_free(const DvDevice *d) { return d->free_bytes; }
+
+/* ── Start and stop ──────────────────────────────────────────────────── */
+
+int dv_isolate_supported(const char **why) {
+    *why = NULL;
+    return 1;
+}
+
+void dv_isolate_test_fault_arm(void) { atomic_store(&g_iso_fault_armed, 1); }
+
+void dv_isolate_set_engine(xtc_atomic_pid_t *engine_pid) { g_iso.engine = engine_pid; }
+
+int dv_isolate_kill_child(void) {
+    xtc_xproc_t *child = (xtc_xproc_t *)atomic_load(&g_iso.child);
+    long pid = child ? xtc_xproc_os_pid(child) : -1;
+    if (pid <= 0) return 0;
+    /* SIGKILL at once: a hung driver call ignores SIGTERM. The relay sees
+     * the DOWN and does the rest. */
+    (void)kill((pid_t)pid, SIGKILL);
+    return 1;
+}
+
+void dv_isolate_stats(int *restarts, int *down) {
+    *restarts = atomic_load(&g_iso.restarts);
+    *down = atomic_load(&g_iso.down);
+}
+
+static const DvBackendOps g_px_ops = {
+    sizeof(DvBackendOps), DV_BACKEND_ABI, NULL,
+    px_list, px_open, px_close, px_device_name, px_device_memory,
+    px_supported, px_part_create, px_part_free, px_part_memory, px_kv_bytes_per_pos,
+    px_begin, px_end, px_set_attention, px_attention, px_busy, px_same_kernel_rows,
+    px_device_driver, px_device_host_memory, px_device_free,
+    NULL, NULL, NULL, NULL, NULL, NULL,
+};
+
+const DvBackendOps *dv_isolate_start(const char *name, const DvIsolateModel *m, char *err, size_t err_cap) {
+    const char *why;
+    if (!dv_isolate_supported(&why)) { set_err(err, err_cap, why); return NULL; }
+    if (g_iso.started) { set_err(err, err_cap, "--isolate-engine: one isolated device per server"); return NULL; }
+    if (!m || !m->model_path || !m->cfg || strlen(m->model_path) >= sizeof(g_iso.spawn.model_path) ||
+        strlen(name) >= sizeof(g_iso.spawn.module)) {
+        set_err(err, err_cap, "--isolate-engine: bad model or module name");
+        return NULL;
+    }
+    g_iso.started = 1;
+    IsoSpawn *sp = &g_iso.spawn;
+    memset(sp, 0, sizeof(*sp));
+    snprintf(sp->model_path, sizeof(sp->model_path), "%s", m->model_path);
+    snprintf(sp->module, sizeof(sp->module), "%s", name);
+    sp->threads = m->threads > 0 ? m->threads : 1;
+    const TnHardwareProfile *hp = tn_hardware_profile_get();
+    sp->classifier_fmt = hp ? (int32_t)hp->classifier_fmt : 0;
+    sp->classifier_explicit = hp && hp->classifier_explicit;
+    snprintf(sp->simd, sizeof(sp->simd), "%s", m->simd_force ? m->simd_force : "");
+    sp->attn_kernel = attn_kernel_get();
+    sp->attn_tile = attn_tile_get();
+    sp->attn_par_min = attn_parallel_min_ctx_get();
+    sp->head_dim = config_head_dim(m->cfg);
+    sp->dim = m->cfg->dim;
+    sp->n_layers = m->cfg->n_layers;
+    sp->vocab_size = m->cfg->vocab_size;
+    if (xtc_notify_create(&g_iso.call.done) != XTC_OK || xtc_notify_create(&g_iso.hello) != XTC_OK ||
+        xtc_notify_create(&g_iso.up) != XTC_OK || xtc_loop_create(&g_iso.loop) != XTC_OK) {
+        set_err(err, err_cap, "--isolate-engine: out of memory");
+        return NULL;
+    }
+    /* TRANSIENT: a relay that ends cleanly (stop, or a first start that
+     * failed) stays down; one whose child died is restarted, after
+     * 100 ms doubling to 5 s, up to 5 times a minute. */
+    static xtc_child_spec_t spec = XTC_CHILD_SPEC_INIT;
+    spec.name = "device-process";
+    spec.fn = relay_main;
+    spec.policy = XTC_RESTART_TRANSIENT;
+    spec.restart_delay_ns = 100LL * 1000 * 1000;
+    spec.restart_delay_max_ns = 5LL * 1000 * 1000 * 1000;
+    xtc_sup_opts_t so = { .size = sizeof(xtc_sup_opts_t) };
+    so.strategy = XTC_SUP_ONE_FOR_ONE;
+    so.max_restarts = 5;
+    so.period_ns = 60LL * 1000 * 1000 * 1000;
+    if (xtc_sup_start(g_iso.loop, &so, &spec, 1, &g_iso.sup) != XTC_OK ||
+        davros_rt_thread_create(&g_iso.thread, relay_thread, NULL) != 0) {
+        set_err(err, err_cap, "--isolate-engine: cannot start the device process's supervisor");
+        return NULL;
+    }
+    if (xtc_notify_wait(g_iso.hello, ISO_START_WAIT_NS + 5LL * 1000 * 1000 * 1000) != XTC_OK ||
+        atomic_load(&g_iso.hello_rc) != 1) {
+        snprintf(err, err_cap, "--isolate-engine: %s",
+                 atomic_load(&g_iso.hello_rc) == -1 ? g_iso.hello_err : "the device process did not start");
+        return NULL;
+    }
+    g_iso.ops = g_px_ops;
+    size_t mn = strlen(g_iso.hello_err);
+    if (mn == 0 || mn >= sizeof(g_iso.module)) {
+        set_err(err, err_cap, "--isolate-engine: the device process named no module");
+        return NULL;
+    }
+    memcpy(g_iso.module, g_iso.hello_err, mn + 1);
+    /* The real module's name, which keys --placement auto's cache and
+     * /v1/config's device kind; the CPU backend in a child (tests) is not
+     * "cpu" to the batch core, whose CPU parts share the parent's SIMD
+     * pool. */
+    if (strcmp(g_iso.module, "cpu") == 0) snprintf(g_iso.module, sizeof(g_iso.module), "cpu-isolated");
+    g_iso.ops.name = g_iso.module;
+    xtc_xproc_t *child = (xtc_xproc_t *)atomic_load(&g_iso.child);
+    printf("[isolate] the %s device runs in process %ld (--isolate-engine)\n", g_iso.ops.name,
+           child ? xtc_xproc_os_pid(child) : -1L);
+    return &g_iso.ops;
+}
+
+void dv_isolate_stop(void) {
+    if (!g_iso.started || !g_iso.sup) return;
+    atomic_store(&g_iso.stopping, 1);
+    char stop = ISO_STOP_MSG;
+    xtc_pid_t relay = xtc_atomic_pid_load(&g_iso.relay);
+    if (!xtc_pid_is_none(relay)) (void)xtc_send(relay, &stop, 1);
+    (void)xtc_sup_stop(g_iso.sup);
+    pthread_join(g_iso.thread, NULL);
+    (void)xtc_sup_join(g_iso.sup, 5LL * 1000 * 1000 * 1000);
+    xtc_loop_destroy(g_iso.loop);
+    g_iso.sup = NULL;
+}
+
+#else /* _WIN32: POSIX shared memory and parent-death polling are not ported. */
+
+int dv_isolate_supported(const char **why) {
+    *why = "--isolate-engine runs on Linux, macOS and the BSDs; not on Windows yet";
+    return 0;
+}
+void dv_isolate_register(void) {}
+const DvBackendOps *dv_isolate_start(const char *name, const DvIsolateModel *m, char *err, size_t err_cap) {
+    (void)name; (void)m;
+    if (err && err_cap) snprintf(err, err_cap, "--isolate-engine is not available on Windows yet");
+    return NULL;
+}
+void dv_isolate_set_engine(xtc_atomic_pid_t *engine_pid) { (void)engine_pid; }
+int dv_isolate_kill_child(void) { return 0; }
+void dv_isolate_stats(int *restarts, int *down) { *restarts = 0; *down = 0; }
+void dv_isolate_test_fault_arm(void) {}
+void dv_isolate_stop(void) {}
+
+#endif

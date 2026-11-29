@@ -29,6 +29,12 @@ typedef struct {
     const int  *layer_list;
     int         layer_list_n;
     const char *layer_list_str; /* as written, for messages */
+    /* --isolate-engine: the device module runs in a child process
+     * (backend/isolate.h); the parent's Config and the model file name
+     * the model the child loads again. */
+    int           isolate;
+    const Config *loaded_cfg;   /* the Config as the loader returned it */
+    const char   *simd_force;   /* TN_FORCE_BACKEND as main() set it (NULL: auto) */
 } DeviceSetupOptions;
 
 /* The most devices of one --device list (ROADMAP 5.6). */
