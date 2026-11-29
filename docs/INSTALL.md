@@ -42,7 +42,13 @@ GGUF, with no conversion step:
 ./davros --model ~/models/SmolLM2-1.7B-Instruct --server      # /v1/models reports "source": "safetensors"
 ```
 
-Weights may be BF16, F16 or F32 (GPT-OSS: its MXFP4 experts). The architectures read so far are
+Weights may be BF16, F16 or F32 (GPT-OSS: its MXFP4 experts), or AWQ and GPTQ int4/int8
+linears (a `quantization_config` with `quant_method` `awq` or `gptq`), which are repacked into
+GGUF blocks when the directory opens. AWQ ("gemm" packing, groups and zero points) becomes Q5_0,
+GPTQ 4-bit Q4_0 (symmetric) or Q5_0, GPTQ 8-bit Q8_0, all holding the checkpoint's values
+exactly. A GPTQ act-order checkpoint (`desc_act`, a `g_idx` that mixes groups inside 32 inputs)
+and an asymmetric 8-bit one are requantized to Q8_0 instead, within half a Q8_0 step of the
+checkpoint. Quantized MoE experts and Marlin-packed GPTQ files are refused. The architectures read so far are
 llama (SmolLM2, Llama 3.x), mistral, mixtral, qwen2, qwen3, qwen3_moe, gemma2, gemma3, phi3,
 gpt_oss and the bert and nomic_bert embedding models; any other is refused with a message, and can
 still be converted to GGUF with llama.cpp. A BF16 directory holds two bytes a weight: quantize it to

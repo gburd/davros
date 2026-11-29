@@ -1,0 +1,339 @@
+/*
+ * core/hf_quant.c: AWQ and GPTQ linears repacked into GGUF blocks
+ * (core/hf_quant.h).
+ *
+ * Both formats hold, per linear, integer codes q, per-group zero points z
+ * and F16 scales s, and dequantize as W[out j][in k] = (q - z) * s, with
+ * (z, s) those of the group of input k:
+ *
+ *   AWQ (AutoAWQ "gemm", awq/modules/linear/gemm.py WQLinear_GEMM.from_linear):
+ *     qweight [in, out/8]  I32, 8 outputs a word; output 8c+o is nibble
+ *                          k_awq_nibble[o] (the pack order 0,2,4,6,1,3,5,7)
+ *     qzeros  [in/g, out/8] I32, packed as qweight
+ *     scales  [in/g, out]   F16; group of k: k / g
+ *   GPTQ (AutoGPTQ qlinear_cuda_old / exllama, the "gptq" checkpoint format):
+ *     qweight [in*bits/32, out] I32, 32/bits inputs a word, input k in
+ *                          bits (k % (32/bits)) * bits of word k / (32/bits)
+ *     qzeros  [groups, out*bits/32] I32, outputs packed the same way; the
+ *                          zero is the stored value + 1 (+0 for "gptq_v2")
+ *     scales  [groups, out] F16; group of k: g_idx[k], else k / g
+ *
+ * GGUF blocks hold 32 inputs of one output with one F16 scale, so a block
+ * is exact when its 32 inputs share one group:
+ *   - 4-bit, every zero 8 (GPTQ sym): Q4_0, nibble q, scale s;
+ *   - 4-bit otherwise (AWQ, GPTQ asym): Q5_0, code q - z + 16 (q - z lies
+ *     in [-16, 14] for GPTQ's z = stored + 1 <= 16, [-15, 15] for AWQ);
+ *   - 8-bit, every zero 128 (GPTQ sym): Q8_0, int8 q - 128, scale s.
+ * Any other linear (act-order g_idx that mixes groups inside a block,
+ * 8-bit asymmetric zeros) is dequantized to F32 and requantized to Q8_0
+ * as llama.cpp's quantize_row_q8_0 does: within half a Q8_0 step of the
+ * checkpoint's values, not equal to them.
+ */
+#include "core/hf_quant.h"
+#include "core/f16.h"
+#include "core/gguf_reader.h"
+#include "quant/kquant.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ── quantization_config ─────────────────────────────────────────────────── */
+
+/* 1 when v is a string equal to s ignoring ASCII case ("GEMM" vs "gemm"). */
+static int str_eq_nocase(const JsonValue *v, const char *s) {
+    if (!v || v->type != JV_STR || v->len != strlen(s)) return 0;
+    for (size_t i = 0; i < v->len; i++) {
+        char a = v->s[i], b = s[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+static long qc_int(const JsonValue *qc, const char *key, long def) {
+    const JsonValue *v = json_value_get(qc, key);
+    return v && v->type == JV_NUM ? strtol(v->s, NULL, 10) : def;
+}
+
+static int qc_false(const JsonValue *qc, const char *key) {
+    const JsonValue *v = json_value_get(qc, key);
+    return v && v->type == JV_BOOL && !v->b;
+}
+
+TernaryError hf_quant_config(HfQuant *q, const JsonValue *cfg) {
+    memset(q, 0, sizeof(*q));
+    const JsonValue *qc = json_value_get(cfg, "quantization_config");
+    if (!qc || qc->type != JV_OBJ) return TN_OK;
+    const JsonValue *m = json_value_get(qc, "quant_method");
+    const int awq = str_eq_nocase(m, "awq"), gptq = str_eq_nocase(m, "gptq");
+    /* Other methods (GPT-OSS's mxfp4) are read from their tensors' dtypes. */
+    if (!awq && !gptq) return TN_OK;
+    q->method = awq ? HF_QUANT_AWQ : HF_QUANT_GPTQ;
+    q->bits = (int)qc_int(qc, "bits", 0);
+    q->group_size = (int)qc_int(qc, "group_size", -1);
+    if (awq) {
+        const JsonValue *ver = json_value_get(qc, "version");
+        if ((ver && !str_eq_nocase(ver, "gemm")) || q->bits != 4 || q->group_size <= 0 ||
+            qc_false(qc, "zero_point")) {
+            fprintf(stderr, "[hf] quantization_config: davros reads AWQ \"gemm\" checkpoints of 4 "
+                            "bits with groups and zero points\n");
+            return TN_ERR_UNSUPPORTED;
+        }
+        return TN_OK;
+    }
+    const JsonValue *fmt = json_value_get(qc, "checkpoint_format");
+    const JsonValue *marlin = json_value_get(qc, "is_marlin_format");
+    if (fmt && !str_eq_nocase(fmt, "gptq") && !str_eq_nocase(fmt, "gptq_v2")) {
+        fprintf(stderr, "[hf] quantization_config: GPTQ checkpoint_format '%s' is not read "
+                        "(gptq and gptq_v2 are)\n", fmt->type == JV_STR ? fmt->s : "?");
+        return TN_ERR_UNSUPPORTED;
+    }
+    if ((q->bits != 4 && q->bits != 8) || (marlin && marlin->type == JV_BOOL && marlin->b)) {
+        fprintf(stderr, "[hf] quantization_config: davros reads 4- and 8-bit GPTQ checkpoints "
+                        "(not Marlin-packed ones); this one has bits %d\n", q->bits);
+        return TN_ERR_UNSUPPORTED;
+    }
+    q->zero_offset = str_eq_nocase(fmt, "gptq_v2") ? 0 : 1;
+    return TN_OK;
+}
+
+/* ── Reading the parts ───────────────────────────────────────────────────── */
+
+/* Word i of an I32 tensor (safetensors data may be misaligned). */
+static uint32_t word(const StEntry *e, size_t i) {
+    uint32_t v;
+    memcpy(&v, (const uint8_t *)e->data + 4 * i, 4);
+    return v;
+}
+
+static uint16_t scale_bits(const StEntry *s, size_t i) {
+    uint16_t h;
+    memcpy(&h, (const uint8_t *)s->data + 2 * i, 2);
+    return h;
+}
+
+/* AWQ: output o of a word of 8 is nibble k_awq_nibble[o] (AWQ_REVERSE_ORDER). */
+static const int k_awq_nibble[8] = { 0, 4, 1, 5, 2, 6, 3, 7 };
+
+/* The linear being read: shape, group map and the code and zero of an
+ * (input, output) pair. */
+typedef struct {
+    const HfQuant      *q;
+    const HfQuantParts *p;
+    uint64_t rows, cols, groups;
+    int32_t *gidx;               /* [cols]: the group of each input */
+    int16_t *zero;               /* [groups][rows]: zero points, unpacked */
+} Lin;
+
+/* The codes of inputs [32b, 32b + 32) of every output into c, c[j * 32 + i]
+ * for output j, input 32b + i. Both layouts keep these inputs' words
+ * together (AWQ: 32 rows of qweight; GPTQ: 32 / (32 / bits) rows), so the
+ * file is read in order. */
+static void codes_block(const Lin *L, uint64_t b, uint8_t *c) {
+    const StEntry *qw = L->p->qweight;
+    if (L->q->method == HF_QUANT_AWQ) {
+        const uint64_t wpr = L->rows / 8;   /* words per qweight row (one input) */
+        for (int i = 0; i < 32; i++) {
+            const uint64_t k = b * 32 + (uint64_t)i;
+            for (uint64_t w8 = 0; w8 < wpr; w8++) {
+                const uint32_t w = word(qw, (size_t)(k * wpr + w8));
+                for (int o = 0; o < 8; o++)
+                    c[(w8 * 8 + (uint64_t)o) * 32 + (uint64_t)i] =
+                        (uint8_t)((w >> (4 * k_awq_nibble[o])) & 15u);
+            }
+        }
+        return;
+    }
+    const int bits = L->q->bits, per = 32 / bits;
+    const uint32_t mask = (1u << bits) - 1u;
+    for (int r = 0; r < 32 / per; r++) {
+        const uint64_t kw = b * 32 / (uint64_t)per + (uint64_t)r;
+        for (uint64_t j = 0; j < L->rows; j++) {
+            const uint32_t w = word(qw, (size_t)(kw * L->rows + j));
+            for (int i = 0; i < per; i++)
+                c[j * 32 + (uint64_t)(r * per + i)] = (uint8_t)((w >> (bits * i)) & mask);
+        }
+    }
+}
+
+static int zero_unpack(const Lin *L, uint64_t g, uint64_t j) {
+    if (L->q->method == HF_QUANT_AWQ) {
+        const uint32_t w = word(L->p->qzeros, (size_t)(g * (L->rows / 8) + j / 8));
+        return (int)((w >> (4 * k_awq_nibble[j % 8])) & 15u);
+    }
+    const int bits = L->q->bits, per = 32 / bits;
+    const uint32_t w = word(L->p->qzeros, (size_t)(g * (L->rows / (uint64_t)per) + j / (uint64_t)per));
+    return (int)((w >> (bits * (int)(j % (uint64_t)per))) & ((1u << bits) - 1u)) + L->q->zero_offset;
+}
+
+/* Shapes and dtypes of the parts, rows/cols/groups, and the group map. */
+static TernaryError lin_open(Lin *L, const HfQuant *q, const HfQuantParts *p, const char *label) {
+    memset(L, 0, sizeof(*L));
+    L->q = q;
+    L->p = p;
+    const StEntry *w = p->qweight, *z = p->qzeros, *s = p->scales;
+    if (!w || !z || !s || w->dtype != GGUF_TYPE_I32 || z->dtype != GGUF_TYPE_I32 ||
+        s->dtype != GGUF_TYPE_F16 || w->n_dims != 2 || z->n_dims != 2 || s->n_dims != 2 ||
+        (p->g_idx && (p->g_idx->dtype != GGUF_TYPE_I32 || p->g_idx->n_dims != 1))) {
+        fprintf(stderr, "[hf] %s: needs I32 qweight and qzeros and F16 scales (2-D), and an I32 "
+                        "g_idx if any\n", label);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    const uint64_t per = (uint64_t)(32 / q->bits);
+    if (q->method == HF_QUANT_AWQ) {
+        L->cols = w->shape[0];
+        L->rows = w->shape[1] * 8;
+    } else {
+        L->cols = w->shape[0] * per;
+        L->rows = w->shape[1];
+    }
+    L->groups = s->shape[0];
+    const uint64_t g = q->group_size > 0 ? (uint64_t)q->group_size : L->cols;
+    const uint64_t zcols = q->method == HF_QUANT_AWQ ? L->rows / 8 : L->rows / per;
+    if (L->cols == 0 || L->rows == 0 || L->cols % 32 != 0 || L->rows % per != 0 ||
+        s->shape[1] != L->rows || z->shape[0] != L->groups || z->shape[1] != zcols ||
+        L->groups == 0 || (!p->g_idx && L->groups != (L->cols + g - 1) / g) ||
+        (p->g_idx && p->g_idx->shape[0] != L->cols) || L->cols > (1u << 30)) {
+        fprintf(stderr, "[hf] %s: qweight, qzeros, scales%s shapes do not agree (inputs a "
+                        "multiple of 32, group size %d)\n",
+                label, p->g_idx ? ", g_idx" : "", q->group_size);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    L->gidx = (int32_t *)malloc((size_t)L->cols * sizeof(int32_t));
+    if (!L->gidx) return TN_ERR_OOM;
+    for (uint64_t k = 0; k < L->cols; k++) {
+        const int64_t gi = p->g_idx ? (int64_t)(int32_t)word(p->g_idx, (size_t)k) : (int64_t)(k / g);
+        if (gi < 0 || (uint64_t)gi >= L->groups) {
+            fprintf(stderr, "[hf] %s: g_idx[%llu] = %lld is outside the %llu groups\n", label,
+                    (unsigned long long)k, (long long)gi, (unsigned long long)L->groups);
+            free(L->gidx);
+            L->gidx = NULL;
+            return TN_ERR_INVALID_WEIGHTS;
+        }
+        L->gidx[k] = (int32_t)gi;
+    }
+    L->zero = (int16_t *)malloc((size_t)(L->groups * L->rows) * sizeof(int16_t));
+    if (!L->zero) {
+        free(L->gidx);
+        L->gidx = NULL;
+        return TN_ERR_OOM;
+    }
+    for (uint64_t gi = 0; gi < L->groups; gi++)
+        for (uint64_t j = 0; j < L->rows; j++)
+            L->zero[gi * L->rows + j] = (int16_t)zero_unpack(L, gi, j);
+    return TN_OK;
+}
+
+static int zero_at(const Lin *L, uint64_t g, uint64_t j) { return L->zero[g * L->rows + j]; }
+
+/* ── Writing blocks ──────────────────────────────────────────────────────── */
+
+/* 1 when every block of 32 inputs lies in one group. */
+static int blocks_uniform(const Lin *L) {
+    for (uint64_t k = 0; k < L->cols; k += 32)
+        for (int i = 1; i < 32; i++)
+            if (L->gidx[k + (uint64_t)i] != L->gidx[k]) return 0;
+    return 1;
+}
+
+/* 1 when every zero point equals want. */
+static int zeros_all(const Lin *L, int want) {
+    for (uint64_t g = 0; g < L->groups; g++)
+        for (uint64_t j = 0; j < L->rows; j++)
+            if (zero_at(L, g, j) != want) return 0;
+    return 1;
+}
+
+/* Block (j, b) of an exact type from its 32 codes q: the inputs of output
+ * j in one group. */
+static void put_exact(const Lin *L, int type, uint64_t j, uint64_t b, const uint8_t *q,
+                      uint8_t *o) {
+    const uint64_t g = (uint64_t)L->gidx[b * 32];
+    const uint16_t d = scale_bits(L->p->scales, (size_t)(g * L->rows + j));
+    const int z = zero_at(L, g, j);
+    memcpy(o, &d, 2);
+    if (type == GGUF_TYPE_Q8_0) {
+        for (int i = 0; i < 32; i++) o[2 + i] = (uint8_t)(int8_t)(q[i] - z);
+        return;
+    }
+    if (type == GGUF_TYPE_Q4_0) {
+        for (int i = 0; i < 16; i++) o[2 + i] = (uint8_t)(q[i] | (q[16 + i] << 4));
+        return;
+    }
+    /* Q5_0: [d][qh u32][qs 16]; code c = q - z + 16, low nibble in qs (input
+     * i in the low half of byte i, input i + 16 in its high half), bit 4 in
+     * qh bit i. */
+    uint32_t qh = 0;
+    uint8_t *qs = o + 6;
+    for (int i = 0; i < 32; i++) {
+        const int c = q[i] - z + 16;
+        if (i < 16) qs[i] = (uint8_t)(c & 15);
+        else qs[i - 16] = (uint8_t)(qs[i - 16] | ((c & 15) << 4));
+        qh |= (uint32_t)((c >> 4) & 1) << i;
+    }
+    memcpy(o + 2, &qh, 4);
+}
+
+/* Block (j, b) requantized to Q8_0 from the dequantized values of its 32
+ * codes q; sc is the scales as F32, [groups][rows]. */
+static void put_requant(const Lin *L, uint64_t j, uint64_t b, const uint8_t *q, const float *sc,
+                        uint8_t *o) {
+    float x[32];
+    for (int i = 0; i < 32; i++) {
+        const uint64_t g = (uint64_t)L->gidx[b * 32 + (uint64_t)i];
+        x[i] = (float)(q[i] - zero_at(L, g, j)) * sc[g * L->rows + j];
+    }
+    kq_quantize_rows(GGUF_TYPE_Q8_0, x, o, 1, 32, NULL);
+}
+
+TernaryError hf_quant_repack(const HfQuant *q, const HfQuantParts *p, const char *label,
+                             HfQuantOut *out) {
+    memset(out, 0, sizeof(*out));
+    Lin L;
+    TernaryError e = lin_open(&L, q, p, label);
+    if (e != TN_OK) return e;
+    int type = GGUF_TYPE_Q8_0, exact = 0;
+    if (blocks_uniform(&L)) {
+        exact = 1;
+        if (q->bits == 4) type = zeros_all(&L, 8) ? GGUF_TYPE_Q4_0 : GGUF_TYPE_Q5_0;
+        else if (!zeros_all(&L, 128)) exact = 0;
+    }
+    const size_t bb = type == GGUF_TYPE_Q4_0 ? 18 : type == GGUF_TYPE_Q5_0 ? 22 : 34;
+    const uint64_t nb = L.cols / 32;
+    const size_t bytes = (size_t)(L.rows * nb) * bb;
+    uint8_t *d = (uint8_t *)calloc(1, bytes);
+    uint8_t *codes = (uint8_t *)malloc((size_t)L.rows * 32);
+    float *sc = exact ? NULL : (float *)malloc((size_t)(L.groups * L.rows) * sizeof(float));
+    if (!d || !codes || (!exact && !sc)) {
+        free(d);
+        free(codes);
+        free(sc);
+        free(L.gidx);
+        free(L.zero);
+        return TN_ERR_OOM;
+    }
+    for (size_t i = 0; sc && i < (size_t)(L.groups * L.rows); i++)
+        sc[i] = tn_f16_to_f32(scale_bits(p->scales, i));
+    /* Block column by block column: the 32 inputs' codes for every output
+     * are unpacked once, then written out row by row. */
+    for (uint64_t b = 0; b < nb; b++) {
+        codes_block(&L, b, codes);
+        for (uint64_t j = 0; j < L.rows; j++) {
+            uint8_t *o = d + (size_t)(j * nb + b) * bb;
+            if (exact) put_exact(&L, type, j, b, codes + j * 32, o);
+            else put_requant(&L, j, b, codes + j * 32, sc, o);
+        }
+    }
+    free(codes);
+    free(sc);
+    free(L.gidx);
+    free(L.zero);
+    out->type = type;
+    out->rows = L.rows;
+    out->cols = L.cols;
+    out->data = d;
+    out->bytes = bytes;
+    out->exact = exact;
+    return TN_OK;
+}

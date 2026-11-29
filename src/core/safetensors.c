@@ -37,6 +37,12 @@ static int st_dtype(const char *s, size_t *esz) {
         *esz = 8;
         return GGUF_TYPE_I64;
     }
+    /* AWQ and GPTQ packed int4/int8 weights, zero points and g_idx;
+     * core/hf_config.c reads them only with a quantization_config. */
+    if (strcmp(s, "I32") == 0) {
+        *esz = 4;
+        return GGUF_TYPE_I32;
+    }
     return -1;
 }
 
@@ -78,7 +84,8 @@ static int st_entry(StEntry *e, const char *name, const JsonValue *v, const uint
     if (e->dtype < 0) {
         fprintf(stderr,
                 "[safetensors] %s: tensor '%s' has dtype %s; davros reads F32, F16 and "
-                "BF16 safetensors (U8 only as MXFP4 blocks, I64 only as BERT's position ids)\n",
+                "BF16 safetensors (U8 only as MXFP4 blocks, I32 only as AWQ/GPTQ packed "
+                "weights, I64 only as BERT's position ids)\n",
                 label, name, dt->s);
         return 0;
     }

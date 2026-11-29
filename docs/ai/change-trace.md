@@ -23,6 +23,18 @@
 - Left as is: model_registry_reclaim's rmu and double synchronize (the report-22 workaround)
   stay correct under 2.4 and can go in a follow-up.
 
+### 2026-11-29 — AWQ and GPTQ checkpoints repacked at load (wip/w7-formats)
+
+- What: core/hf_quant.c reads `quantization_config` (awq gemm, gptq / gptq_v2, 4 and 8 bits) and
+  repacks each linear's `qweight`/`qzeros`/`scales`/`g_idx` into GGUF blocks: AWQ and asymmetric
+  GPTQ 4-bit to Q5_0 (code q - z + 16), symmetric GPTQ 4-bit to Q4_0, symmetric 8-bit to Q8_0, all
+  exact; act-order (a `g_idx` that mixes groups inside 32 inputs) and asymmetric 8-bit are
+  requantized to Q8_0. hf_config.c names the result `<base>.weight` and runs it through the llama
+  row permutation; AutoGPTQ's all-zero biases are dropped; the packed parts' pages are released.
+  safetensors.c accepts I32.
+- Why: ROADMAP 5.10/5.15 "AWQ, GPTQ": vLLM and SGLang serve these checkpoints directly.
+- Affected: core/hf_quant.{c,h}, core/hf_config.c, core/safetensors.{c,h}, CMakeLists.txt.
+
 ### 2026-11-29 — BF16 projections kept as BF16 (wip/w7-formats)
 
 - What: `WEIGHT_TYPE_BF16`: the dense loader and `load_proj_typed` keep BF16 projections in the

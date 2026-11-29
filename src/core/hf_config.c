@@ -21,6 +21,7 @@
  */
 #include "core/src_model_build.h"
 #include "core/f16.h"
+#include "core/hf_quant.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -403,6 +404,7 @@ typedef struct {
     int n_expert, n_expert_used; /* 0 for a dense model */
     long vocab; /* GGUF vocab rows: config.json vocab_size, or Gemma 3's
                                       tokenizer.json count when that is smaller */
+    HfQuant quant; /* quantization_config: AWQ or GPTQ linears (core/hf_quant.h) */
 } HfShape;
 
 /* rope_scaling (or rope_parameters): linear and yarn as rope.scaling.*,
@@ -963,6 +965,85 @@ static int gpt_oss_expert(SrcModel *m, const StEntry *e, TernaryError *err) {
     return 1;
 }
 
+/* ── AWQ and GPTQ linears ────────────────────────────────────────────────── */
+
+/* The part of e->name before suffix into base (cap bytes); 0 when e->name
+ * does not end in suffix. */
+static int quant_base(const StEntry *e, const char *suffix, char *base, size_t cap) {
+    if (!ends_with(e->name, suffix)) return 0;
+    snprintf(base, cap, "%.*s", (int)(strlen(e->name) - strlen(suffix)), e->name);
+    return 1;
+}
+
+/* The shard entry base + suffix, or NULL. */
+static const StEntry *quant_part(const SrcModel *m, const char *base, const char *suffix) {
+    char n[ST_MAX_NAME + 16];
+    snprintf(n, sizeof(n), "%s%s", base, suffix);
+    return shard_find(m, n);
+}
+
+/* 1 when every element of an F16/BF16/F32 tensor is zero. */
+static int all_zero(const StEntry *e) {
+    const size_t n = e->size_bytes / dtype_size(e->dtype);
+    for (size_t i = 0; i < n; i++)
+        if (elem_f32(e->data, e->dtype, i) != 0.0f) return 0;
+    return 1;
+}
+
+/* A tensor of a quantized linear (AWQ, GPTQ): 1 when e is one, with the
+ * repacked "<base>.weight" added at its qweight and the other parts
+ * consumed; 0 otherwise. AutoGPTQ writes a zero bias for every linear that
+ * had none, which is dropped (davros has no slot for an FFN bias). *err is
+ * set on failure. */
+static int quant_tensor(SrcModel *m, const StEntry *e, const HfShape *s, TernaryError *err) {
+    char base[ST_MAX_NAME], gname[GGUF_MAX_KEY_LEN], hname[ST_MAX_NAME + 16];
+    *err = TN_OK;
+    if (s->quant.method == HF_QUANT_NONE) return 0;
+    if (quant_base(e, ".qzeros", base, sizeof(base)) || quant_base(e, ".scales", base, sizeof(base)) ||
+        quant_base(e, ".g_idx", base, sizeof(base)))
+        return quant_part(m, base, ".qweight") != NULL;
+    if (quant_base(e, ".bias", base, sizeof(base)))
+        return e->dtype != GGUF_TYPE_I32 && quant_part(m, base, ".qweight") && all_zero(e);
+    if (!quant_base(e, ".qweight", base, sizeof(base))) return 0;
+    snprintf(hname, sizeof(hname), "%s.weight", base);
+    if (hf_tensor_name(hname, s->arch->family, gname, sizeof(gname)) != 1) {
+        fprintf(stderr, "[hf] quantized linear '%s' has no GGUF mapping for %s\n", base,
+                s->arch->model_type);
+        *err = TN_ERR_UNSUPPORTED;
+        return 1;
+    }
+    HfQuantParts p = { e, quant_part(m, base, ".qzeros"), quant_part(m, base, ".scales"),
+                       quant_part(m, base, ".g_idx") };
+    HfQuantOut q;
+    *err = hf_quant_repack(&s->quant, &p, base, &q);
+    if (*err != TN_OK) return 1;
+    void *data = q.data;
+    const size_t row_bytes = q.bytes / (size_t)q.rows;
+    if (s->arch->permute_qk &&
+        (ends_with(gname, ".attn_q.weight") || ends_with(gname, ".attn_k.weight"))) {
+        int heads = ends_with(gname, ".attn_q.weight") ? s->n_head : s->n_head_kv;
+        data = permute_rows(m, q.data, q.rows, row_bytes, heads);
+        free(q.data);
+    } else {
+        data = src_own(m, q.data);
+    }
+    uint64_t dims[2] = { q.cols, q.rows };
+    if (!data || gguf_find_tensor(m->hdr, gname) ||
+        src_tensor_add(m, gname, q.type, 2, dims, data, q.bytes)) {
+        fprintf(stderr, "[hf] quantized linear '%s': out of memory, rows not split into heads, "
+                        "or a second copy\n", base);
+        *err = TN_ERR_INVALID_WEIGHTS;
+        return 1;
+    }
+    /* The packed parts are read only here: drop their pages (the shards are
+     * mapped with MAP_POPULATE), or the checkpoint stays resident beside the
+     * repacked copy. */
+    const StEntry *parts[4] = { p.qweight, p.qzeros, p.scales, p.g_idx };
+    for (int i = 0; i < 4; i++)
+        if (parts[i]) mapped_file_release(parts[i]->data, parts[i]->size_bytes);
+    return 1;
+}
+
 /* One shard entry as a GGUF tensor (experts go to x). */
 static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, Experts *x) {
     char name[GGUF_MAX_KEY_LEN];
@@ -970,12 +1051,13 @@ static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, 
     int ew;
     TernaryError ge;
     if (s->arch->family == FAM_GPT_OSS && gpt_oss_expert(m, e, &ge)) return ge;
-    if (e->dtype == GGUF_TYPE_I8 || e->dtype == GGUF_TYPE_I64) {
+    if (quant_tensor(m, e, s, &ge)) return ge;
+    if (e->dtype == GGUF_TYPE_I8 || e->dtype == GGUF_TYPE_I32 || e->dtype == GGUF_TYPE_I64) {
         /* Integer tensors: only names the converter drops pass. */
         if (hf_tensor_name(e->name, s->arch->family, name, sizeof(name)) == 0) return TN_OK;
         fprintf(stderr,
                 "[hf] tensor '%s' is an integer tensor, which davros reads only as GPT-OSS "
-                "MXFP4 expert blocks\n",
+                "MXFP4 expert blocks and AWQ/GPTQ linears (with a quantization_config)\n",
                 e->name);
         return TN_ERR_UNSUPPORTED;
     }
@@ -1062,11 +1144,18 @@ static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, 
                : TN_OK;
 }
 
-/* general.file_type of the matrices: 38 MXFP4 experts, 32 BF16, 1 F16,
- * 0 F32 (llama_ftype; GPT-OSS's converter writes MOSTLY_MXFP4). */
+/* general.file_type of the matrices: 38 MXFP4 experts, 2 Q4_0, 8 Q5_0 and
+ * 7 Q8_0 (AWQ/GPTQ linears), 32 BF16, 1 F16, 0 F32 (llama_ftype; GPT-OSS's
+ * converter writes MOSTLY_MXFP4). */
 static uint32_t file_type(const SrcModel *m) {
     for (uint64_t i = 0; i < m->hdr->n_tensors; i++)
         if (m->hdr->tensors[i].type == GGUF_TYPE_MXFP4) return 38;
+    for (uint64_t i = 0; i < m->hdr->n_tensors; i++) {
+        const int t = m->hdr->tensors[i].type;
+        if (t == GGUF_TYPE_Q4_0) return 2;
+        if (t == GGUF_TYPE_Q5_0) return 8;
+        if (t == GGUF_TYPE_Q8_0) return 7;
+    }
     for (uint64_t i = 0; i < m->hdr->n_tensors; i++) {
         const GGUFTensor *t = &m->hdr->tensors[i];
         if (t->n_dims < 2) continue;
@@ -1144,6 +1233,7 @@ TernaryError hf_config_build(SrcModel *m, const char *dir, const JsonValue *cfg)
     Experts x;
     memset(&x, 0, sizeof(x));
     TernaryError e = read_shape(&s, cfg);
+    if (e == TN_OK) e = hf_quant_config(&s.quant, cfg);
     if (e == TN_OK && s.n_expert > 0) {
         x.n_layer = s.n_layer;
         x.n_expert = s.n_expert;

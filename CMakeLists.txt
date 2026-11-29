@@ -288,6 +288,7 @@ set(CORE_SOURCES
     src/core/safetensors.c
     src/core/src_model.c
     src/core/hf_config.c
+    src/core/hf_quant.c
     src/core/lora_load.c
     src/core/isa_check.c
     src/core/isa_need.c

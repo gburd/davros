@@ -9,9 +9,11 @@
 #include "core/safetensors.h"
 #include "core/src_tensor.h"
 #include "core/gguf_reader.h"
+#include "core/gguf_quant.h"
 #include "test_harness.h"
 #include <xtc_fs.h>
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -86,7 +88,7 @@ static void test_hostile_headers(void) {
     TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]", 8) !=
                     TN_OK,
                 "truncated JSON refused");
-    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"I32\",\"shape\":[1],\"data_offsets\":[0,4]}}", 4) !=
+    TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"I16\",\"shape\":[1],\"data_offsets\":[0,2]}}", 2) !=
                     TN_OK,
                 "unsupported dtype refused");
     TEST_ASSERT(parse_json("{\"a\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,8]}}", 8) !=
@@ -454,6 +456,229 @@ static void test_gpt_oss_mxfp4(void) {
     src_model_close(m);
 }
 
+/* ── AWQ and GPTQ linears (2026-11-29) ───────────────────────────────────── */
+
+/* A safetensors file of n tensors (name, dtype, shape, bytes) into
+ * dir/model.safetensors. */
+typedef struct {
+    const char *name, *dtype;
+    int n_dims;
+    int shape[2];
+    const void *data;
+    size_t bytes;
+} StT;
+
+static void write_tensors(const char *dir, const StT *t, int n) {
+    char json[4096] = "{";
+    uint8_t *data = (uint8_t *)malloc(65536);
+    size_t off = 0;
+    for (int i = 0; i < n; i++) {
+        char e[320];
+        if (t[i].n_dims == 2)
+            snprintf(e, sizeof(e), "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[%d,%d],\"data_offsets\":[%zu,%zu]}",
+                     i ? "," : "", t[i].name, t[i].dtype, t[i].shape[0], t[i].shape[1], off,
+                     off + t[i].bytes);
+        else
+            snprintf(e, sizeof(e), "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[%d],\"data_offsets\":[%zu,%zu]}",
+                     i ? "," : "", t[i].name, t[i].dtype, t[i].shape[0], off, off + t[i].bytes);
+        strcat(json, e);
+        memcpy(data + off, t[i].data, t[i].bytes);
+        off += t[i].bytes;
+    }
+    strcat(json, "}");
+    size_t sz;
+    uint8_t *b = st_bytes(json, data, off, &sz);
+    write_file(dir, "model.safetensors", b, sz);
+    free(b);
+    free(data);
+}
+
+/* The fixture linear: 64 outputs x 64 inputs, 2 groups of 32 inputs; code
+ * q(j, k), zero z(g, j) and an f16-exact scale s(g, j) with
+ * W[j][k] = (q - z) * s, as AutoAWQ and AutoGPTQ define it. */
+enum { QL_N = 64 };
+static int ql_code(int j, int k, int bits) { return (j * 13 + k * 7 + 3) % (1 << bits); }
+static float ql_scale(int g, int j) { return (float)(1 + (g * 7 + j) % 5) * 0.0625f; }
+
+/* f16 bits of the small multiples of 1/16 ql_scale makes. */
+static uint16_t f16_of(float f) {
+    static const uint16_t tab[6] = { 0, 0x2c00, 0x3000, 0x3200, 0x3400, 0x3500 };
+    return tab[(int)(f * 16.0f + 0.5f)];
+}
+
+/* A llama config of hidden 64 (2 heads of 32) with quantization_config qc. */
+static void write_quant_config(const char *dir, const char *qc) {
+    char cfg[1024];
+    snprintf(cfg, sizeof(cfg),
+             "{\"model_type\":\"llama\",\"hidden_size\":64,\"intermediate_size\":64,"
+             "\"num_hidden_layers\":1,\"num_attention_heads\":2,\"num_key_value_heads\":2,"
+             "\"vocab_size\":8,\"rms_norm_eps\":1e-05,\"quantization_config\":%s}", qc);
+    write_text(dir, "config.json", cfg);
+}
+
+/* The repacked tensor gguf as [64][64] floats against want(j, k): max |diff|. */
+static float ql_diff(const GGUFTensor *t, float (*want)[QL_N]) {
+    static float got[QL_N * QL_N];
+    if (!t || gguf_dequant(got, t->data, (int)t->type, QL_N * QL_N) != 0) return INFINITY;
+    float d = 0.0f;
+    for (int j = 0; j < QL_N; j++)
+        for (int k = 0; k < QL_N; k++) d = fmaxf(d, fabsf(got[j * QL_N + k] - want[j][k]));
+    return d;
+}
+
+/* AutoAWQ WQLinear_GEMM.from_linear: qweight [in, out/8], output
+ * 8c + order[i] in nibble i; qzeros [groups, out/8] the same way. */
+static void test_awq(void) {
+    const char *dir = make_dir("davros_st_awq");
+    write_quant_config(dir, "{\"quant_method\":\"awq\",\"bits\":4,\"group_size\":32,"
+                            "\"version\":\"gemm\",\"zero_point\":true}");
+    static const int order[8] = { 0, 2, 4, 6, 1, 3, 5, 7 };
+    static uint32_t qw[QL_N][QL_N / 8], qz[2][QL_N / 8];
+    static uint16_t sc[2][QL_N];
+    static float want[QL_N][QL_N];
+    memset(qw, 0, sizeof(qw));
+    memset(qz, 0, sizeof(qz));
+    for (int k = 0; k < QL_N; k++)
+        for (int c = 0; c < QL_N / 8; c++)
+            for (int i = 0; i < 8; i++) qw[k][c] |= (uint32_t)ql_code(c * 8 + order[i], k, 4) << (4 * i);
+    for (int g = 0; g < 2; g++)
+        for (int c = 0; c < QL_N / 8; c++)
+            for (int i = 0; i < 8; i++) qz[g][c] |= (uint32_t)((g * 5 + (c * 8 + order[i]) * 3) % 16) << (4 * i);
+    for (int g = 0; g < 2; g++)
+        for (int j = 0; j < QL_N; j++) sc[g][j] = f16_of(ql_scale(g, j));
+    for (int j = 0; j < QL_N; j++)
+        for (int k = 0; k < QL_N; k++)
+            want[j][k] = (float)(ql_code(j, k, 4) - (k / 32 * 5 + j * 3) % 16) * ql_scale(k / 32, j);
+    const StT t[3] = {
+        { "model.layers.0.mlp.down_proj.qweight", "I32", 2, { QL_N, QL_N / 8 }, qw, sizeof(qw) },
+        { "model.layers.0.mlp.down_proj.qzeros", "I32", 2, { 2, QL_N / 8 }, qz, sizeof(qz) },
+        { "model.layers.0.mlp.down_proj.scales", "F16", 2, { 2, QL_N }, sc, sizeof(sc) },
+    };
+    write_tensors(dir, t, 3);
+    SrcModel *m = NULL;
+    TEST_ASSERT_EQ(src_model_open(&m, dir), TN_OK, "AWQ directory opens");
+    if (!m) return;
+    const GGUFTensor *d = gguf_find_tensor(src_model_header(m), "blk.0.ffn_down.weight");
+    TEST_ASSERT(d && d->type == GGUF_TYPE_Q5_0 && d->dims[0] == QL_N && d->dims[1] == QL_N,
+                "AWQ down_proj: Q5_0 [64 in, 64 out]");
+    TEST_ASSERT(ql_diff(d, want) == 0.0f, "AWQ: the Q5_0 blocks hold (q - z) * s exactly");
+    TEST_ASSERT_EQ(src_model_n_tensors(m), (size_t)1, "qzeros and scales consumed");
+    src_model_close(m);
+}
+
+/* AutoGPTQ QuantLinear.pack: qweight [in*bits/32, out], 32/bits inputs a
+ * word; qzeros [groups, out*bits/32] of zero - 1. */
+static void gptq_pack(uint32_t *qw, uint32_t *qz, int bits, const int *zero) {
+    const int per = 32 / bits;
+    memset(qw, 0, sizeof(uint32_t) * QL_N / (size_t)per * QL_N);
+    memset(qz, 0, sizeof(uint32_t) * 2 * QL_N / (size_t)per);
+    for (int r = 0; r < QL_N / per; r++)
+        for (int j = 0; j < QL_N; j++)
+            for (int i = 0; i < per; i++)
+                qw[r * QL_N + j] |= (uint32_t)ql_code(j, r * per + i, bits) << (bits * i);
+    for (int g = 0; g < 2; g++)
+        for (int c = 0; c < QL_N / per; c++)
+            for (int i = 0; i < per; i++)
+                qz[g * (QL_N / per) + c] |= (uint32_t)(zero[g * QL_N + c * per + i] - 1) << (bits * i);
+}
+
+/* GPTQ, 4 and 8 bits, symmetric, groups in order: Q4_0 and Q8_0 exact. */
+static void test_gptq(void) {
+    const char *dir = make_dir("davros_st_gptq");
+    static uint32_t qw[QL_N / 4 * QL_N], qz[2 * QL_N / 4];
+    static uint16_t sc[2][QL_N];
+    static int32_t gi[QL_N];
+    static int zero[2 * QL_N];
+    static float want[QL_N][QL_N];
+    for (int g = 0; g < 2; g++)
+        for (int j = 0; j < QL_N; j++) sc[g][j] = f16_of(ql_scale(g, j));
+    for (int k = 0; k < QL_N; k++) gi[k] = k / 32;
+    for (int bits = 4; bits <= 8; bits += 4) {
+        const int per = 32 / bits, z = 1 << (bits - 1);
+        for (int i = 0; i < 2 * QL_N; i++) zero[i] = z;
+        gptq_pack(qw, qz, bits, zero);
+        for (int j = 0; j < QL_N; j++)
+            for (int k = 0; k < QL_N; k++)
+                want[j][k] = (float)(ql_code(j, k, bits) - z) * ql_scale(k / 32, j);
+        char qc[160];
+        snprintf(qc, sizeof(qc), "{\"quant_method\":\"gptq\",\"bits\":%d,\"group_size\":32,"
+                                 "\"desc_act\":false,\"sym\":true}", bits);
+        write_quant_config(dir, qc);
+        const StT t[4] = {
+            { "model.layers.0.mlp.down_proj.qweight", "I32", 2, { QL_N / per, QL_N }, qw,
+              sizeof(uint32_t) * QL_N / (size_t)per * QL_N },
+            { "model.layers.0.mlp.down_proj.qzeros", "I32", 2, { 2, QL_N / per }, qz,
+              sizeof(uint32_t) * 2 * QL_N / (size_t)per },
+            { "model.layers.0.mlp.down_proj.scales", "F16", 2, { 2, QL_N }, sc, sizeof(sc) },
+            { "model.layers.0.mlp.down_proj.g_idx", "I32", 1, { QL_N, 0 }, gi, sizeof(gi) },
+        };
+        write_tensors(dir, t, 4);
+        SrcModel *m = NULL;
+        TEST_ASSERT_EQ(src_model_open(&m, dir), TN_OK, "GPTQ directory opens");
+        if (!m) return;
+        const GGUFTensor *d = gguf_find_tensor(src_model_header(m), "blk.0.ffn_down.weight");
+        TEST_ASSERT(d && d->type == (bits == 4 ? GGUF_TYPE_Q4_0 : GGUF_TYPE_Q8_0),
+                    bits == 4 ? "GPTQ 4-bit sym: Q4_0" : "GPTQ 8-bit sym: Q8_0");
+        TEST_ASSERT(ql_diff(d, want) == 0.0f, "GPTQ: blocks hold (q - z) * s exactly");
+        src_model_close(m);
+    }
+}
+
+/* GPTQ act-order (desc_act; TinyLlama's GPTQ): g_idx mixes groups inside a
+ * 32-input block, so the linear is requantized to Q8_0 (within one Q8_0
+ * step); attn_q's rows get the llama permutation; the zero bias AutoGPTQ
+ * writes is dropped; a g_idx past the groups is refused. */
+static void test_gptq_act_order(void) {
+    const char *dir = make_dir("davros_st_gptq_ao");
+    write_quant_config(dir, "{\"quant_method\":\"gptq\",\"bits\":4,\"group_size\":32,"
+                            "\"desc_act\":true,\"sym\":false}");
+    static uint32_t qw[QL_N / 8 * QL_N], qz[2 * QL_N / 8];
+    static uint16_t sc[2][QL_N], bias[QL_N];
+    static int32_t gi[QL_N];
+    static int zero[2 * QL_N];
+    static float want[QL_N][QL_N], perm[QL_N][QL_N];
+    for (int g = 0; g < 2; g++)
+        for (int j = 0; j < QL_N; j++) {
+            sc[g][j] = f16_of(ql_scale(g, j));
+            zero[g * QL_N + j] = 1 + (g * 3 + j) % 16;
+        }
+    for (int k = 0; k < QL_N; k++) gi[k] = (k * 5 / 3) % 2;
+    gptq_pack(qw, qz, 4, zero);
+    for (int j = 0; j < QL_N; j++)
+        for (int k = 0; k < QL_N; k++)
+            want[j][k] = (float)(ql_code(j, k, 4) - zero[gi[k] * QL_N + j]) * ql_scale(gi[k], j);
+    /* GGUF row h*32 + 2i + p is HF row h*32 + p*16 + i (LlamaModel.permute). */
+    for (int h = 0; h < 2; h++)
+        for (int i = 0; i < 16; i++)
+            for (int p = 0; p < 2; p++) memcpy(perm[h * 32 + 2 * i + p], want[h * 32 + p * 16 + i], sizeof(want[0]));
+    memset(bias, 0, sizeof(bias));
+    StT t[5] = {
+        { "model.layers.0.self_attn.q_proj.qweight", "I32", 2, { QL_N / 8, QL_N }, qw, sizeof(qw) },
+        { "model.layers.0.self_attn.q_proj.qzeros", "I32", 2, { 2, QL_N / 8 }, qz, sizeof(qz) },
+        { "model.layers.0.self_attn.q_proj.scales", "F16", 2, { 2, QL_N }, sc, sizeof(sc) },
+        { "model.layers.0.self_attn.q_proj.g_idx", "I32", 1, { QL_N, 0 }, gi, sizeof(gi) },
+        { "model.layers.0.self_attn.q_proj.bias", "F16", 1, { QL_N, 0 }, bias, sizeof(bias) },
+    };
+    write_tensors(dir, t, 5);
+    SrcModel *m = NULL;
+    TEST_ASSERT_EQ(src_model_open(&m, dir), TN_OK, "GPTQ act-order directory opens");
+    if (!m) return;
+    const GGUFHeader *h = src_model_header(m);
+    const GGUFTensor *q = gguf_find_tensor(h, "blk.0.attn_q.weight");
+    float step = 0.0f;   /* one Q8_0 step: the largest |W| over 127 */
+    for (int j = 0; j < QL_N; j++)
+        for (int k = 0; k < QL_N; k++) step = fmaxf(step, fabsf(want[j][k]) / 127.0f);
+    TEST_ASSERT(q && q->type == GGUF_TYPE_Q8_0, "act-order: requantized to Q8_0");
+    TEST_ASSERT(ql_diff(q, perm) <= step, "act-order: values within one Q8_0 step, rows permuted");
+    TEST_ASSERT(!gguf_find_tensor(h, "blk.0.attn_q.bias"), "zero bias dropped");
+    src_model_close(m);
+    gi[5] = 2;
+    write_tensors(dir, t, 5);
+    m = NULL;
+    TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "g_idx past the groups refused");
+    src_model_close(m);
+}
+
 /* src_model_id: the same directory twice gives one id; another model, a
  * changed shard byte, a changed config.json or tokenizer.json each give
  * another (the disk KV store keys checkpoints on it). */
@@ -675,6 +900,9 @@ int main(void) {
     RUN_TEST(test_shards);
     RUN_TEST(test_sentencepiece);
     RUN_TEST(test_gpt_oss_mxfp4);
+    RUN_TEST(test_awq);
+    RUN_TEST(test_gptq);
+    RUN_TEST(test_gptq_act_order);
     RUN_TEST(test_model_id);
     RUN_TEST(test_pretokenizer_pipeline);
     RUN_TEST(test_refusals);
