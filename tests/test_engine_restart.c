@@ -547,7 +547,7 @@ int main(void) {
     int64_t t0 = xtc_clock_mono();
     (void)run_app(3);
     int64_t ms = (xtc_clock_mono() - t0) / 1000000LL;
-    TEST_ASSERT(g_restarts == 4, "max_restarts restarts, then the one that gave up");
+    TEST_ASSERT(g_restarts == 3, "max_restarts restarts; the refused one is not counted");
     TEST_ASSERT(ms < 10000, "the app ended on its own once the limit was passed");
     teardown();
 

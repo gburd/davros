@@ -1,8 +1,27 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-11-26. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-11-29. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-11-29: libxtc submodule to v2026.11.29 (wip/w7-xtc)
+
+- What: third_party/libxtc moves from d51d9c8a (main, 2026-11-19, ABI 2.3-era) to f51a282c
+  (tag v2026.11.29, ABI level 2.4.0, 303 commits past 5329e2e0). No davros call changed: 2.4
+  only appends (54 symbols, 5 size-first structs grown). Three adjustments: illumos links
+  -lkstat -llgrp (xtc_topology); the MSVC xtc target links advapi32 (xtc_fs_mkdir_mode);
+  test_engine_restart expects 3 restarts for max_restarts 3 (a358da69 stopped counting the
+  refused restart, report 19/21.10), and test_rt_stats compares the libxtc version with
+  xtc_version_string() (the release name is CalVer since 2026.11.23).
+- Why: 2.4 carries what davros reported: child-to-parent xproc messages and a supervised
+  xproc child (21.5, for --isolate-engine), xtc_par (21.1), xtc_topology and
+  xtc_thread_set_cpus (21.2), restart backoff (21.3), xtc_thrd_wait (21.7), RCU domains and
+  the report-22/23 RCU fixes, xtc_mem_avail, xtc_net_dial_deadline, the macOS thread-exit TLS
+  fix, and the blocking pool's fork reset.
+- Affected: third_party/libxtc, Makefile (SunOS LDFLAGS), CMakeLists.txt (MSVC xtc link),
+  tests/test_engine_restart.c, tests/test_rt_stats.c, CHANGELOG.md.
+- Left as is: model_registry_reclaim's rmu and double synchronize (the report-22 workaround)
+  stay correct under 2.4 and can go in a follow-up.
 
 ### 2026-11-27 — Windows beyond the build: every test, e2e under Git Bash, ARM64 NEON (wip/w5-win)
 

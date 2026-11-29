@@ -27,7 +27,8 @@ int davros_rt_init(void);
 /* Joins the blocking pool's threads; for orderly exit and leak-checked tests. */
 void davros_rt_shutdown(void);
 
-/* libxtc's version string, e.g. "2.2.0". */
+/* libxtc's release name, e.g. "2026.11.29" (CalVer since 2026.11.23; the ABI level is
+ * XTC_VERSION_MAJOR/_MINOR). */
 const char *davros_rt_version(void);
 
 /* The mask a davros-owned thread (device, app loop, update loop) is

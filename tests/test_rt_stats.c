@@ -133,7 +133,9 @@ static void test_debug_runtime(void) {
     char *a = debug_runtime_json();
     char *b = debug_runtime_json();
     TEST_ASSERT(a && strncmp(a, "{\"tuning\":[", 11) == 0, "tuning array first");
-    TEST_ASSERT(a && strstr(a, "\"checked\":true") && strstr(a, "\"libxtc\":\"2."), "fields");
+    /* The release name, which is CalVer since 2026.11.23 (not the ABI level). */
+    TEST_ASSERT(a && strstr(a, "\"checked\":true") && strstr(a, "\"libxtc\":\"") &&
+                    strstr(a, xtc_version_string()), "fields");
     TEST_ASSERT(a && strstr(a, "\"findings\":["), "structured findings");
     TEST_ASSERT(a && (strstr(a, "\"count\":0") || strstr(a, "\"probe\":\"")), "a finding names its probe");
     /* The same host answers the same twice; findings, when present, are

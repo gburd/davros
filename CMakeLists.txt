@@ -186,7 +186,8 @@ if(MSVC)
     target_compile_definitions(xtc PRIVATE XTC_BUILDING_DLL XTC_TLS_BACKEND_NONE
                                PUBLIC WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
     target_compile_options(xtc PRIVATE $<$<COMPILE_LANGUAGE:C>:/W3>)
-    target_link_libraries(xtc PUBLIC ws2_32 ntdll dbghelp)
+    # advapi32 for the security descriptor xtc_fs_mkdir_mode builds (libxtc 2.4).
+    target_link_libraries(xtc PUBLIC ws2_32 ntdll dbghelp advapi32)
 elseif(DAVROS_DIST)
     davros_add_libxtc(xtc "-O2 -march=x86-64-v2 -mtune=generic")
 else()

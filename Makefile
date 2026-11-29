@@ -88,11 +88,12 @@ LDL = -ldl
 endif
 LDFLAGS += $(LDL)
 # POSIX timers (timer_create) live in librt on FreeBSD; illumos puts the
-# socket API in libsocket and libnsl.
+# socket API in libsocket and libnsl, and libxtc's xtc_topology needs
+# libkstat and liblgrp there.
 ifeq ($(UNAME_S),FreeBSD)
 LDFLAGS += -lrt
 else ifeq ($(UNAME_S),SunOS)
-LDFLAGS += -lrt -lsocket -lnsl
+LDFLAGS += -lrt -lsocket -lnsl -lkstat -llgrp
 endif
 
 # ── Portable distribution build (`make dist`) ──────────────────────────────
