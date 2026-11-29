@@ -220,7 +220,10 @@ or more of these, depending on what the file holds:
   `{"results": [...], "total_usage": {"input_tokens": n, "output_tokens": 0}}`, one result per
   state in order, each what `/v1/systemone` returns for that state. The states run as one job,
   so their questions share encoder passes; an error in one state's prompt names it
-  (`states[3]: ...`).
+  (`states[3]: ...`). For offline scoring, `davros batch <in.jsonl> <out.jsonl> --model
+  <decision.gguf>` reads lines of `{"custom_id", "method": "POST", "url":
+  "/v1/systemone/batch", "body": {...}}` and writes one JSON line per input with its
+  `response.body`, in input order.
 - `POST /v1/rerank` on a reranker (an encoder with a classifier head, such as
   gte-reranker-modernbert-base or bge-reranker-v2-m3): `{"query": "...", "documents": ["...", ...], "top_n": k}`
   returns `results` of `index` and `relevance_score`, highest first (Jina and Cohere's shape);

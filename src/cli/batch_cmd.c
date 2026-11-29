@@ -79,7 +79,7 @@ static void parse_line(BatchLine *b) {
     if (!m || !json_value_is_str(m, "POST")) b->error = "method must be \"POST\"";
     else if (!u || u->type != JV_STR || !api_batch_route(u->s))
         b->error = "url must be /v1/chat/completions, /v1/completions, /v1/embeddings, "
-                   "/v1/responses or /v1/messages";
+                   "/v1/responses, /v1/messages, /v1/rerank, /v1/systemone or /v1/systemone/batch";
     else if (!body || body->type != JV_OBJ) b->error = "body must be an object";
     else {
         b->url = strdup(u->s);

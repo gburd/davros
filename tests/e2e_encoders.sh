@@ -394,6 +394,31 @@ PY
     [ "$r" = ok ] && pass "systemone/batch: each state's answers equal the single request's, total_usage, errors name the state, 64 states, token budget" \
         || fail "systemone/batch ($r)"
     stop
+    # davros batch (the JSON-lines command) takes /v1/systemone and
+    # /v1/systemone/batch lines and answers them as the server does.
+    "$PY" - "$REF" "$TMP/so-in.jsonl" <<'PY'
+import json, sys
+req = json.load(open(f"{sys.argv[1]}/systemone_requests.json"))[0]
+with open(sys.argv[2], "w") as f:
+    f.write(json.dumps({"custom_id": "b", "method": "POST", "url": "/v1/systemone/batch",
+                        "body": {"states": [req["state"], "short"], "questions": req["questions"]}}) + "\n")
+    f.write(json.dumps({"custom_id": "s", "method": "POST", "url": "/v1/systemone",
+                        "body": {"state": "short", "questions": req["questions"]}}) + "\n")
+PY
+    timeout 600 $BIN batch "$TMP/so-in.jsonl" "$TMP/so-out.jsonl" --model "$DAVROS_DECISION_MODEL" \
+        --no-update-check > "$TMP/so-batch.log" 2>&1
+    rc=$?
+    r=$("$PY" - "$TMP/so-out.jsonl" <<'PY'
+import json, sys
+L = [json.loads(l) for l in open(sys.argv[1])]
+b, s = L[0]["response"], L[1]["response"]
+ok = (len(L) == 2 and b["status_code"] == 200 and s["status_code"] == 200 and
+      len(b["body"]["results"]) == 2 and b["body"]["results"][1]["answers"] == s["body"]["answers"])
+print("ok" if ok else "bad")
+PY
+)
+    [ "$rc" = 0 ] && [ "$r" = ok ] && pass "davros batch: /v1/systemone/batch and /v1/systemone lines answered as the server does" \
+        || { fail "davros batch systemone: rc $rc, $r"; tail -3 "$TMP/so-batch.log"; }
 fi
 # ── XLM-RoBERTa: bge-m3, bge-reranker-v2-m3 ─────────────────────────────────
 if ! have "${DAVROS_XLMR_EMBED:-}"; then

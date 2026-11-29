@@ -7,9 +7,10 @@
  * through the server's engine and writes OpenAI's output format.
  *
  * Each input line is {"custom_id", "method": "POST", "url", "body"} with url
- * /v1/chat/completions, /v1/completions, /v1/embeddings, /v1/responses or
- * /v1/messages. The server runs in this process on a loopback port (port 0,
- * the kernel's choice) that answers only those five routes, and only with
+ * /v1/chat/completions, /v1/completions, /v1/embeddings, /v1/responses,
+ * /v1/messages, or on an encoder /v1/rerank, /v1/systemone and
+ * /v1/systemone/batch. The server runs in this process on a loopback port
+ * (port 0, the kernel's choice) that answers only those routes, and only with
  * a random API key made for the run (other local users can reach the port
  * but get 401; config writes are off). Every line goes to it as an
  * ordinary request, --parallel lines at a time, so a batch line is answered
