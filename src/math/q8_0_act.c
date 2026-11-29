@@ -750,6 +750,7 @@ typedef struct {
     int n_blocks, type, vnni, n_tokens, d;
     const uint8_t *amx;           /* AMX-packed token groups (q8_0_amx.h), or NULL */
     size_t amx_group_bytes;
+    const void *lane;             /* Q8aLanePack groups of 4 tokens (NEON dotprod), or NULL */
 } Q8ATokensArgs;
 
 /* Tokens from which a Q8_0 multi-token GEMM runs on AMX. At 4 tokens the
@@ -965,6 +966,94 @@ static void q45_tile(const Q8ATokensArgs *a, int r0, int k0) {
 }
 #endif
 
+#if TN_HAS_NEON && TN_HAS_ARM_DOTPROD && !TN_HAS_AVX2
+#define Q8A_LANE 1
+/* Four tokens' quantized block b, interleaved for the lane tile below:
+ * q[g] holds bytes 4g..4g+3 of tokens 0..3 in turn, d their scales. */
+typedef struct {
+    int8_t q[8][16];
+    float  d[4];
+} Q8aLanePack;
+
+/* Rows per lane tile: 8 rows x 4 tokens measured 144 GOP/s on a Cortex-X1C
+ * core, 4 x 4 137, 12 x 4 135, the q8_0_tile above 108 (2026-11-29). */
+#define Q8L_R 8
+
+/* Tokens act0[0..3] (each nb blocks) into nb Q8aLanePack blocks. */
+static void q8a_lane_pack(Q8aLanePack *p, const TnQ8_0ActBlock *act0, int nb) {
+    for (int b = 0; b < nb; b++)
+        for (int t = 0; t < 4; t++) {
+            const TnQ8_0ActBlock *a = act0 + (size_t)t * (size_t)nb + b;
+            for (int g = 0; g < 8; g++) memcpy(p[b].q[g] + 4 * t, a->qs + 4 * g, 4);
+            p[b].d[t] = a->d;
+        }
+}
+
+/* Q8L_R weight rows x 4 tokens of tn_dot_q8_0_q8_0 (2026-11-29). With the
+ * tokens interleaved (Q8aLanePack), one sdot by lane multiplies 4 bytes of
+ * a weight row with the same 4 positions of all four tokens, so the int32
+ * lanes are the four tokens' exact block sums with no pairwise reduction
+ * (llama.cpp's q8_0_4x4 layout, applied to the activations so the GGUF rows
+ * stay in place). Each lane's float update is fma(da * dw, isum, acc) per
+ * block, in tn_dot_q8_0_q8_0's order, so every result keeps its bits. */
+static void q8_0_lane_tile(const uint8_t *row0, size_t row_bytes, const Q8aLanePack *pk,
+                           int nb, float *out, size_t out_stride) {
+    float32x4_t acc[Q8L_R];   /* acc[r] lane t: row r, token t */
+    for (int r = 0; r < Q8L_R; r++) acc[r] = vdupq_n_f32(0.0f);
+    for (int b = 0; b < nb; b++) {
+        int8x16_t a[8];
+        for (int g = 0; g < 8; g++) a[g] = vld1q_s8(pk[b].q[g]);
+        const float32x4_t dav = vld1q_f32(pk[b].d);
+        for (int r = 0; r < Q8L_R; r++) {
+            const uint8_t *blk = row0 + (size_t)r * row_bytes + (size_t)b * Q8_0_BYTES;
+            const int8x16_t w0 = vld1q_s8((const int8_t *)(blk + 2));
+            const int8x16_t w1 = vld1q_s8((const int8_t *)(blk + 18));
+            int32x4_t s = vdupq_n_s32(0);
+            s = vdotq_laneq_s32(s, a[0], w0, 0);
+            s = vdotq_laneq_s32(s, a[1], w0, 1);
+            s = vdotq_laneq_s32(s, a[2], w0, 2);
+            s = vdotq_laneq_s32(s, a[3], w0, 3);
+            s = vdotq_laneq_s32(s, a[4], w1, 0);
+            s = vdotq_laneq_s32(s, a[5], w1, 1);
+            s = vdotq_laneq_s32(s, a[6], w1, 2);
+            s = vdotq_laneq_s32(s, a[7], w1, 3);
+            acc[r] = vfmaq_f32(acc[r], vmulq_n_f32(dav, q8a_f16(blk)), vcvtq_f32_s32(s));
+        }
+    }
+    for (int r = 0; r < Q8L_R; r++) {
+        float o[4];
+        vst1q_f32(o, acc[r]);
+        for (int t = 0; t < 4; t++) out[(size_t)t * out_stride + r] = o[t];
+    }
+}
+
+/* Units of Q8L_R rows x every token: whole groups of 4 tokens on the lane
+ * tile, the tokens past the last group and a last unit of fewer rows on
+ * the row dot. */
+static void q8a_lane_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const Q8ATokensArgs *a = (const Q8ATokensArgs *)arg;
+    const Q8aLanePack *pk = (const Q8aLanePack *)a->lane;
+    const int r_end = end * Q8L_R < a->d ? end * Q8L_R : a->d;
+    for (int r0 = start * Q8L_R; r0 < r_end; r0 += Q8L_R) {
+        int k0 = 0;
+        if (r0 + Q8L_R <= a->d)
+            for (; k0 + 4 <= a->n_tokens; k0 += 4)
+                q8_0_lane_tile(a->w + (size_t)r0 * a->row_bytes, a->row_bytes,
+                               pk + (size_t)(k0 / 4) * a->n_blocks, a->n_blocks,
+                               a->out + (size_t)k0 * a->d + r0, (size_t)a->d);
+        const int r1 = r0 + Q8L_R < a->d ? r0 + Q8L_R : a->d;
+        for (int r = r0; r < r1; r++)
+            for (int k = k0; k < a->n_tokens; k++)
+                a->out[(size_t)k * a->d + r] =
+                    tn_dot_q8_0_q8_0(a->w + (size_t)r * a->row_bytes,
+                                     a->acts + (size_t)k * a->n_blocks, a->n_blocks, a->vnni);
+    }
+}
+#else
+#define Q8A_LANE 0
+#endif
+
 /* Work units are tiles of Q8T_R rows (Q8_0), of Q4T_R rows (Q4_0 and Q5_0
  * on AVX2) or single rows (the rest). */
 static void q8a_tokens_task(void *arg, int thread_id, int start, int end) {
@@ -1032,6 +1121,22 @@ static void q8a_tokens_task(void *arg, int thread_id, int start, int end) {
  * the tile loads), per dispatching thread. */
 static TN_THREAD_LOCAL TnThreadBuf s_q8a_tok;
 static TN_THREAD_LOCAL TnThreadBuf s_q8a_amx;
+#if Q8A_LANE
+static TN_THREAD_LOCAL TnThreadBuf s_q8a_lane;
+
+/* The whole groups of 4 tokens in lane form, or NULL (fewer than 4 tokens,
+ * OOM: the q8_0_tile runs). */
+static const void *lane_pack_tokens(const TnQ8_0ActBlock *acts, int nb, int n_tokens) {
+    const int groups = n_tokens / 4;
+    if (groups == 0) return NULL;
+    Q8aLanePack *pk = (Q8aLanePack *)tn_thread_buf(
+        &s_q8a_lane, (size_t)groups * (size_t)nb * sizeof(Q8aLanePack));
+    if (!pk) return NULL;
+    for (int g = 0; g < groups; g++)
+        q8a_lane_pack(pk + (size_t)g * nb, acts + (size_t)g * 4 * nb, nb);
+    return pk;
+}
+#endif
 
 /* The AMX-packed copy of the quantized tokens, or NULL (no AMX, too few
  * tokens, OOM: the VNNI tile runs). */
@@ -1071,7 +1176,7 @@ int parallel_matmul_q8a_tokens(float *out, const float *x, const uint8_t *w,
     for (int k = 0; k < n_tokens; k++)
         tn_quantize_q8_0_act(acts + (size_t)k * nb, x + (size_t)k * n, nb);
     Q8ATokensArgs a = { out, w, acts, (size_t)nb * blk, nb, gguf_type,
-                        tn_q8_0_act_vnni_ok(), n_tokens, d, NULL, 0 };
+                        tn_q8_0_act_vnni_ok(), n_tokens, d, NULL, 0, NULL };
     if (gguf_type == GGUF_TYPE_Q8_0)
         a.amx = amx_pack_tokens(acts, nb, n_tokens, &a.amx_group_bytes);
     if (a.amx) {
@@ -1082,6 +1187,14 @@ int parallel_matmul_q8a_tokens(float *out, const float *x, const uint8_t *w,
         else    q8a_amx_task(&a, 0, 0, units);
         return 0;
     }
+#if Q8A_LANE
+    if (gguf_type == GGUF_TYPE_Q8_0 && (a.lane = lane_pack_tokens(acts, nb, n_tokens)) != NULL) {
+        const int units = (d + Q8L_R - 1) / Q8L_R;
+        if (tp) threadpool_dispatch_chunked(tp, q8a_lane_task, &a, units, 0);
+        else    q8a_lane_task(&a, 0, 0, units);
+        return 0;
+    }
+#endif
     int units = gguf_type == GGUF_TYPE_Q8_0 ? (d + Q8T_R - 1) / Q8T_R : d;
 #if TN_HAS_AVX2
     if (gguf_type == GGUF_TYPE_Q4_0 || gguf_type == GGUF_TYPE_Q5_0) units = (d + Q4T_R - 1) / Q4T_R;
