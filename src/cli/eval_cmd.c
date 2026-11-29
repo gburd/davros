@@ -42,10 +42,12 @@ static int tokens_match(const EvalVectorsRun *r, const EvalCase *c, int *at, int
     GenSession g;
     int rc = -1;
     if (gen_session_prepare(&g, r->cfg, r->w, r->mc, r->t, r->tp, prompt, &gp, NULL, NULL) == 0) {
+        const int skip = c->reference_bos;   /* the reference's extra BOS */
+        const int *ref = c->tokens + skip, n_ref = c->n_prompt - skip;
         int n = g.n_prompt, k = 0;
-        while (k < n && k < c->n_prompt && g.prompt_tokens[k] == c->tokens[k]) k++;
-        rc = k == n && n == c->n_prompt;
-        *at = k;
+        while (k < n && k < n_ref && g.prompt_tokens[k] == ref[k]) k++;
+        rc = k == n && n == n_ref;
+        *at = k + skip;
         *mine = k < n ? g.prompt_tokens[k] : -1;
         *n_out = n;
     }
@@ -84,7 +86,7 @@ static void emit_diffs(EngineJob *job, const char *name, const EvalStats *st) {
 static int check_tokens(const EvalVectorsRun *r, const EvalCase *c, char *cell, size_t cap) {
     int at = 0, mine = -1, n = 0;
     int m = tokens_match(r, c, &at, &mine, &n);
-    if (m == 1) { snprintf(cell, cap, "ok"); return 0; }
+    if (m == 1) { snprintf(cell, cap, c->reference_bos ? "ok-bos" : "ok"); return 0; }
     if (m < 0) snprintf(cell, cap, "ERROR");
     else snprintf(cell, cap, "DIFF@%d", at);
     return 1;
@@ -151,8 +153,9 @@ static void eval_job(EngineJob *job, void *arg) {
         eval_stats_merge(&pre_all, &pre);
     }
     if (r->rc != 130) {
-        bad |= !eval_stats_pass(&dec_all, &ev) || (pre_any && !eval_stats_pass(&pre_all, &ev));
-        emit_row(job, "all", "", &dec_all, &pre_all, pre_any, !bad);
+        int all_ok = eval_stats_pass(&dec_all, &ev) && (!pre_any || eval_stats_pass(&pre_all, &ev));
+        bad |= !all_ok;
+        emit_row(job, "all", "", &dec_all, &pre_all, pre_any, all_ok);
         if (!pre_any) emitf(job, "prefill: not run (this model has no batched prompt path)\n");
         emitf(job, "RESULT: %s\n", bad ? "FAIL" : "PASS");
         r->rc = bad ? 1 : 0;

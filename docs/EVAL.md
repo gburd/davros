@@ -39,6 +39,10 @@ RESULT: PASS
   `/v1/completions` feeds a string prompt: BOS when the GGUF's `add_bos_token` says so, no
   template; a `messages` case through the model's chat template, as `/v1/chat/completions`) and
   must produce the prompt ids llama.cpp produced. `DIFF@i` names the first differing index.
+  `ok-bos`: the ids match after llama.cpp's first one, a BOS that `llama-server` puts before a
+  chat prompt whose template writes none (it tokenizes the rendered text with `add_special`;
+  davros, vLLM and transformers do not). The fixture marks such a case `"reference_bos": 1`, and
+  the logits are still compared on llama.cpp's ids, BOS included.
 - **decode / prefill**: llama.cpp's own ids (prompt and its greedy continuation) go through
   davros's decode path (one token a forward pass, as generation's steps) and its prompt path
   (32 rows a batched pass, as prefill; the Nemotron-H stack through its rows path). A model with
@@ -65,6 +69,13 @@ two correct engines show. Drift in a kernel, a RoPE variant, a template or a tok
 as a mean KL an order of magnitude higher, a top-1 flip at a wide margin, or `DIFF` in the
 tokens column. Set the limits a fixture carries from what a known-good build measures, with room
 for the rounding above (the defaults are mean 0.01, max 0.1, top-1 90%).
+
+A mixture-of-experts model whose router sits on near ties shows a few rows with a large KL in
+both engines' orders: TinyMixtral-4x248M's top-2 expert choice has margins of 7e-4 in
+probability at its worst rows, and one expert flip moves that row's KL to about 0.44, whichever
+of davros's two expert paths (`DAVROS_MOE_FUSED=0` or not) runs, at different rows. Its fixture
+carries wider limits (mean 0.03, max 0.6, top-1 80%: its `unicode` case agrees on 30 of 36
+rows, 34 with the unfused expert path).
 
 ### Fixtures
 

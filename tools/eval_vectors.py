@@ -20,8 +20,8 @@ The fixture goes to --out (tests/eval/<name>.json); its format is
 docs/EVAL.md's. Only the standard library is needed.
 
 Usage:
-  eval_vectors.py --llama-server /path/llama-server --model M.gguf --family llama \
-      --out tests/eval/smollm2-135m-instruct-q8_0.json [--threads 4] [--top-k 10]
+  eval_vectors.py --llama-server /path/llama-server --model M.gguf
+      [--out tests/eval/<m>.json] [--family F] [--threads 4] [--top-k 10]
       [--mean-kl 0.01 --max-kl 0.1 --top1 0.9] [--server-arg=--device --server-arg=none]
 """
 import argparse
@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -79,15 +80,18 @@ def sha256_head(path, n=1 << 24):
     return h.hexdigest()
 
 
-def tokenize(base, text):
-    r = post(base, "/tokenize", {"content": text, "add_special": True, "parse_special": True})
+def tokenize(base, text, add_special=True):
+    r = post(base, "/tokenize", {"content": text, "add_special": add_special, "parse_special": True})
     return [t if isinstance(t, int) else t["id"] for t in r["tokens"]]
 
 
 def prompt_ids(base, case):
-    """The case's prompt ids as llama-server tokenizes them for its endpoint."""
+    """The case's prompt ids as llama-server tokenizes them for its endpoint,
+    and 1 when llama-server put a BOS before a chat prompt whose template
+    did not write one (it tokenizes the rendered text with add_special;
+    vLLM and transformers do not, and neither does davros)."""
     if "text" in case:
-        return tokenize(base, case["text"])
+        return tokenize(base, case["text"]), 0
     rendered = post(base, "/apply-template", {"messages": case["messages"]})["prompt"]
     ids = tokenize(base, rendered)
     usage = post(base, "/v1/chat/completions", {"messages": case["messages"], "max_tokens": 1,
@@ -95,7 +99,12 @@ def prompt_ids(base, case):
     if usage["prompt_tokens"] != len(ids):
         raise SystemExit(f"case {case['name']}: /apply-template + /tokenize gave {len(ids)} ids, "
                          f"/v1/chat/completions counted {usage['prompt_tokens']}")
-    return ids
+    # The rendered text comes without the template's leading BOS (llama.cpp
+    # strips it and the tokenizer adds it back); a BOS the template never
+    # wrote is the one to flag.
+    tmpl = get(base, "/props").get("chat_template", "")
+    added = len(ids) == len(tokenize(base, rendered, add_special=False)) + 1
+    return ids, int(added and "bos_token" not in tmpl)
 
 
 def top_row(entry, k):
@@ -112,7 +121,7 @@ def completion(base, ids, n_predict, k):
 
 
 def build_case(base, case, k):
-    ids = prompt_ids(base, case)
+    ids, ref_bos = prompt_ids(base, case)
     n = len(ids)
     rows = []
     # llama-server sends no probabilities for a token whose text ends inside
@@ -135,13 +144,24 @@ def build_case(base, case, k):
         i += 1
     rec = {"name": case["name"]}
     rec.update({key: case[key] for key in ("text", "messages") if key in case})
+    if ref_bos:
+        rec["reference_bos"] = 1
     # Row r follows tokens[0..pos]: the sequence ends at the last row's token.
     rec.update({"prompt_tokens": n, "tokens": (ids + out_ids)[:rows[-1][0] + 1], "rows": rows})
     return rec
 
 
-def server_version(binary):
+def server_version(binary, commit):
+    """--reference-commit, else llama.cpp's commit (the checkout the binary
+    was built in), else its --version line."""
+    if commit:
+        return "commit " + commit
+    d = os.path.dirname(os.path.realpath(binary))
     try:
+        r = subprocess.run(["git", "-C", d, "rev-parse", "--short=9", "HEAD"], capture_output=True,
+                           text=True, timeout=30)
+        if r.returncode == 0 and r.stdout.strip():
+            return "commit " + r.stdout.strip()
         r = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=60)
         lines = [ln for ln in (r.stdout + r.stderr).splitlines() if ln.startswith("version")]
         return lines[0] if lines else "unknown"
@@ -149,12 +169,50 @@ def server_version(binary):
         return "unknown"
 
 
+def gguf_architecture(path):
+    """general.architecture of a GGUF file (v2/v3, little-endian), read from
+    its key-value section; None when it is not there."""
+    with open(path, "rb") as f:
+        if f.read(4) != b"GGUF":
+            return None
+        version = struct.unpack("<I", f.read(4))[0]
+        if version < 2:
+            return None
+        _n_tensors, n_kv = struct.unpack("<QQ", f.read(16))
+        sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+        def read_str():
+            n = struct.unpack("<Q", f.read(8))[0]
+            return f.read(n).decode("utf-8", "replace")
+
+        def skip(t):
+            if t == 8:
+                read_str()
+            elif t == 9:
+                et, n = struct.unpack("<IQ", f.read(12))
+                if et == 8:
+                    for _ in range(n):
+                        read_str()
+                else:
+                    f.seek(sizes[et] * n, 1)
+            else:
+                f.seek(sizes[t], 1)
+
+        for _ in range(n_kv):
+            key = read_str()
+            t = struct.unpack("<I", f.read(4))[0]
+            if key == "general.architecture" and t == 8:
+                return read_str()
+            skip(t)
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--llama-server", required=True)
     ap.add_argument("--model", required=True)
-    ap.add_argument("--family", required=True, help="GGUF architecture (llama, qwen2, gemma3, ...)")
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--family", help="family name (default: the GGUF's general.architecture)")
+    ap.add_argument("--out", help="fixture path (default: tests/eval/<model file name, lower case>.json)")
     ap.add_argument("--cases", default=os.path.join(os.path.dirname(__file__), "..", "tests", "eval",
                                                     "cases.json"))
     ap.add_argument("--only", default="", help="comma-separated case names (default: all)")
@@ -164,9 +222,17 @@ def main():
     ap.add_argument("--mean-kl", type=float, default=0.01)
     ap.add_argument("--max-kl", type=float, default=0.1)
     ap.add_argument("--top1", type=float, default=0.9)
+    ap.add_argument("--reference-commit", default="",
+                    help="llama.cpp commit to record when the build tree is not a git checkout")
     ap.add_argument("--server-arg", action="append", default=[], help="extra llama-server argument")
     a = ap.parse_args()
 
+    family = a.family or gguf_architecture(a.model)
+    if not family:
+        raise SystemExit(f"{a.model}: no general.architecture; give --family")
+    if not a.out:
+        name = os.path.basename(os.path.realpath(a.model))
+        a.out = os.path.join(os.path.dirname(a.cases), name[:-5].lower() + ".json")
     cases = json.load(open(a.cases))["cases"]
     if a.only:
         keep = set(a.only.split(","))
@@ -179,7 +245,6 @@ def main():
     proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
     try:
         wait_health(base, proc)
-        props = get(base, "/props")
         vocab = None
         try:
             vocab = get(base, "/v1/models")["data"][0]["meta"]["n_vocab"]
@@ -202,11 +267,11 @@ def main():
         raise SystemExit("llama-server's /v1/models did not report n_vocab")
     fix = {
         "format": FORMAT,
-        "family": a.family,
+        "family": family,
         "model": os.path.basename(os.path.realpath(a.model)),
         "model_sha256_16MiB": sha256_head(a.model),
-        "reference": f"llama.cpp llama-server ({server_version(a.llama_server)}, "
-                     f"build {props.get('build_info', '?')}, CPU, {a.threads} threads)",
+        "reference": f"llama.cpp llama-server ({server_version(a.llama_server, a.reference_commit)}, CPU, "
+                     f"{a.threads} threads)",
         "vocab": vocab,
         "top_k": a.top_k,
         "limits": {"mean_kl": a.mean_kl, "max_kl": a.max_kl, "top1": a.top1},

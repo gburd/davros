@@ -46,6 +46,8 @@ typedef struct {
     int     n_messages;        /* chat case: its messages (0 for a text case) */
     char  **roles, **contents;
     int     n_prompt;          /* tokens[0..n_prompt) are the prompt's ids */
+    int     reference_bos;     /* the reference put a BOS before a chat prompt whose
+                                  template wrote none; davros's ids match tokens[1..) */
     int    *tokens;
     int     n_tokens;
     int     n_rows;            /* stored rows: row r follows tokens[0..row_pos[r]] */

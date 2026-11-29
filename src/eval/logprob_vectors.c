@@ -3,6 +3,7 @@
  */
 #include "eval/logprob_vectors.h"
 #include "api/json_value.h"
+#include "core/log.h"
 #include "core/text_file.h"
 #include "distributed/dist_plan.h"
 #include "kv_cache/sliding_window.h"
@@ -85,6 +86,12 @@ static int load_case(const JsonValue *jc, const EvalVectors *ev, EvalCase *c, ch
         int_of(json_value_get(jc, "prompt_tokens"), &c->n_prompt) != 0 ||
         c->n_prompt < 1 || c->n_prompt > toks->n) {
         snprintf(err, es, "case %s: tokens and prompt_tokens", c->name);
+        return -1;
+    }
+    const JsonValue *rb = json_value_get(jc, "reference_bos");
+    if (rb && (int_of(rb, &c->reference_bos) != 0 || c->reference_bos < 0 || c->reference_bos > 1 ||
+               (c->reference_bos && (!msgs || c->n_prompt < 2)))) {
+        snprintf(err, es, "case %s: reference_bos is 1 only on a chat case", c->name);
         return -1;
     }
     c->n_tokens = toks->n;
@@ -265,7 +272,9 @@ static int score_if_row(const EvalCase *c, int top_k, const float *logits, int v
                         int *next, EvalStats *st) {
     if (*next >= c->n_rows || c->row_pos[*next] != pos) return 0;
     EvalRowScore r;
-    if (eval_row_score(logits, vocab, c->top + (size_t)*next * top_k, top_k, &r) != 0) return -1;
+    const EvalTop *ref = c->top + (size_t)*next * top_k;
+    if (eval_row_score(logits, vocab, ref, top_k, &r) != 0) return -1;
+    DLOG_DEBUG("[eval] {} pos {}: KL {:.5} top-1 {} (reference {})", c->name, pos, r.kl, r.top1, ref[0].id);
     eval_stats_add(st, &r, pos);
     (*next)++;
     return 0;

@@ -124,6 +124,8 @@ static void test_loader(void) {
           "\"rows\":[[1,3,-0.1]]}]}", "both text and messages" },
         { HDR "[{\"name\":\"a\",\"text\":\"hi\",\"prompt_tokens\":2,\"tokens\":[1,2,3],"
           "\"rows\":[[1,3,-0.1,4,-1,5,-2]]}]}", "more alternatives than top_k" },
+        { HDR "[{\"name\":\"a\",\"text\":\"hi\",\"reference_bos\":1,\"prompt_tokens\":2,"
+          "\"tokens\":[1,2,3],\"rows\":[[1,3,-0.1]]}]}", "reference_bos on a text case" },
         { "{\"format\":\"other\"}", "another format" },
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
