@@ -26,12 +26,21 @@
  *
  * Parts 1 and 2 also check that a part's output is right when its rows'
  * slots and positions differ (two sequences in one step).
+ *
+ * With a MoE model (DAVROS_TEST_MODEL=TinyMixtral-4x248M-MoE.Q4_K_M.gguf),
+ * which the CPU parts do not take, part 5 replaces 1-4: the MoE split
+ * (DvPartSpec.host_ffn, engine/host_ffn) on the Vulkan device, the FFN of
+ * every routed-expert layer on the host (--cpu-moe) and of the first half
+ * (--n-cpu-moe n/2), against the whole model on the GPU: the median row's
+ * logits within 2e-2 (trace_match), the same greedy 32 tokens, less device
+ * memory, and the host ran each of its layers once per step.
  */
 #include "test_harness.h"
 #include <xtc.h>
 #include "backend/backend.h"
 #include "backend/cpu_backend.h"
 #include "cli/model_load.h"
+#include "engine/host_ffn.h"
 #include "kv_cache/kv_quant_ops.h"
 #include "kv_cache/kv_strategy.h"
 #include "math/simd_dispatch.h"
@@ -232,6 +241,94 @@ static void test_gpu_split(const DvBackendOps *vk, int k) {
     placement_free(&split);
 }
 
+static int cmp_double(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* The MoE split's logits against the whole model on the GPU: the median
+ * row's relative L2 within 2e-2 and the same greedy tokens. Not every row:
+ * the host's experts run on 8-bit activations (Q8_K) and the GPU's on f32,
+ * so a near-tied router pick flips now and then and moves that row's
+ * logits by 1e-1 (TinyMixtral: 1 to 6 of the 34 rows above 1e-2, the
+ * median 7e-3). A segment wired wrong moves every row. */
+static void trace_match(const Trace *a, const Trace *b, const char *what) {
+    TEST_ASSERT(a->ok && b->ok, "both placements ran");
+    if (!a->ok || !b->ok) return;
+    double e[2 + DECODE];
+    for (int r = 0; r < 2; r++) e[r] = rel_l2(b->prefill + (size_t)r * V, a->prefill + (size_t)r * V, V);
+    for (int i = 0; i < DECODE; i++) e[2 + i] = rel_l2(b->decode + (size_t)i * V, a->decode + (size_t)i * V, V);
+    qsort(e, 2 + DECODE, sizeof(e[0]), cmp_double);
+    double median = e[(2 + DECODE) / 2];
+    printf("  %s: relative L2 median %.2e, worst %.2e\n", what, median, e[1 + DECODE]);
+    TEST_ASSERT(median < 2e-2, "the median row's logits within 2e-2 of the whole model on the GPU");
+    for (int i = 0; i < DECODE; i++)
+        if (a->tokens[i] != b->tokens[i]) {
+            printf("  diverged at decode step %d: %d against %d\n", i, b->tokens[i], a->tokens[i]);
+            break;
+        }
+    TEST_ASSERT(memcmp(a->tokens, b->tokens, sizeof(a->tokens)) == 0, "the same greedy 32 tokens");
+}
+
+/* Part 5, the MoE split: the model on vk with the FFN of the routed-expert
+ * layers among the first n_first run by the host, against the whole model
+ * on vk (a). */
+static void moe_split_case(const DvBackendOps *vk, const Trace *a, size_t whole_b, int n_first) {
+    HostFfn h;
+    int n = M.config.n_layers;
+    TEST_ASSERT(host_ffn_init(&h, &M.config, &M.weights, &M.moe_config, TP, ROWS, n_first) == 0,
+                "the host FFN of the split");
+    char err[256] = "";
+    DvDevice *d = vk->open(dev_index(vk), err, sizeof(err));
+    DvPartSpec spec = { 0, n, 2, SEQ, ROWS, &M.moe_config, &h.ffn };
+    Placement split = { 0 };
+    split.part[0] = d ? vk->part_create(d, &M.config, &M.weights, &spec, err, sizeof(err)) : NULL;
+    TEST_ASSERT(split.part[0] != NULL, "a GPU part with its experts on the host");
+    if (!split.part[0]) {
+        printf("  (%s)\n", err);
+        if (d) (vk->close)(d);
+        host_ffn_free(&h);
+        return;
+    }
+    split.ops[0] = vk;
+    split.dev[0] = d;
+    split.n = 1;
+    size_t split_b = vk->part_memory(split.part[0]);
+    int nh = host_ffn_count(&h);
+    printf("  MoE split, the experts of %d of %d layers on the host: GPU %.1f MB (whole model %.1f MB)\n",
+           nh, n, split_b / 1e6, whole_b / 1e6);
+    TEST_ASSERT(nh > 0 && split_b < whole_b, "the split's GPU part holds less than the whole model");
+    Trace b = trace(&split);
+    char what[64];
+    snprintf(what, sizeof(what), "MoE split (%d host layers) vs GPU", nh);
+    trace_match(a, &b, what);
+    /* One host run per host layer per step: the prefill and DECODE steps. */
+    TEST_ASSERT(h.calls == (unsigned long long)(1 + DECODE) * (unsigned long long)nh,
+                "the host ran each of its layers' FFN once per step");
+    trace_free(&b);
+    placement_free(&split);
+    host_ffn_free(&h);
+}
+
+static void test_moe_split(const DvBackendOps *vk) {
+    int n = M.config.n_layers;
+    Placement whole = { 0 };
+    char err[256] = "";
+    DvDevice *d = vk->open(dev_index(vk), err, sizeof(err));
+    const char *why = !d ? err : !dv_op_has(vk, host_ffn_supported) ? "the module has no host_ffn_supported"
+                                                                  : vk->host_ffn_supported(d, &M.config, &M.weights, &M.moe_config);
+    if (d) (vk->close)(d);
+    if (why) { printf("  (%s) MoE split skipped\n", why); return; }
+    if (place(&whole, vk, 0, n) != 0) { printf("  (the whole model does not run on the GPU) MoE split skipped\n"); return; }
+    printf("  GPU: %s\n", vk->device_name(whole.dev[0]));
+    size_t whole_b = vk->part_memory(whole.part[0]);
+    Trace a = trace(&whole);
+    placement_free(&whole);
+    moe_split_case(vk, &a, whole_b, n);
+    moe_split_case(vk, &a, whole_b, n / 2);
+    trace_free(&a);
+}
+
 /* kv_bytes_per_pos is what the CLI sizes the context by: it must match
  * what part_create allocates. Layers [l0, l1) are placed with SEQ and then
  * 2 x SEQ positions for 2 slots; the part's memory must grow by exactly
@@ -329,7 +426,12 @@ int main(void) {
     cpu_backend_set_pool(TP);
     int k = getenv("DAVROS_SPLIT_K") ? atoi(getenv("DAVROS_SPLIT_K")) : M.config.n_layers / 2;
     printf("  split at layer %d of %d\n", k, M.config.n_layers);
-    if (dv_backend_cpu()->supported(NULL, &M.config, &M.weights, &M.moe_config)) {
+    if (M.moe_config.is_moe) {
+        char err[512] = "";
+        const DvBackendOps *vk = dv_backend_load("vulkan", err, sizeof(err));
+        if (!vk) printf("  (%s) MoE split skipped\n", err);
+        else test_moe_split(vk);
+    } else if (dv_backend_cpu()->supported(NULL, &M.config, &M.weights, &M.moe_config)) {
         printf("  (model not batchable) skipped\n");
     } else {
         test_cpu_split(k);
