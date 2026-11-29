@@ -77,6 +77,21 @@ On this host llama.cpp measured 3-15% below the 2026-11-19 c7i
 `--max-batched-tokens` gave 43.1 / 76.3 / 110.9 tok/s but took c4's TTFT p50 from 1.07 to 1.82 s,
 so the default stays.
 
+## Serving on wixa (bench_serve, SmolLM2-1.7B Q8_0, 256 in / 64 out, 16 slots, 4 threads, 2 rounds)
+
+| engine | c1 | c4 | c16 | TPOT c4 | TTFT c4 |
+|---|---|---|---|---|---|
+| davros master | 9.2 | 15.6 | 17.3 | 182 ms | 4.98 s |
+| davros branch | 10.1 | 19.0 | 22.5 | 155 ms | 3.70 s |
+| llama.cpp | 9.9 | 20.3 | 21.3 | 81 ms | 7.47 s |
+
+This stands in for the Apple M4 row of the ROADMAP (62.5 against 88.4 tok/s at c16), which this
+round did not rerun. On aarch64 davros now serves as much as llama.cpp at 4 and 16 requests. Its
+time per token at c4 is twice llama.cpp's because it starts prompts sooner: a waiting prompt's
+chunk shares the step with the decoding rows, where llama.cpp holds it back (its TTFT at c4 is
+2x davros's). `bench_pp --batch` decodes 4 and 16 sequences at 47.7 and 84.2 tok/s on the same
+cores, so the batched NEON decode itself is not the limit.
+
 ## What changed
 
 - **NEON prompt GEMMs** (Q8_0, Q4_K, Q6_K). The old tiles reduced each token's `sdot` sums across
