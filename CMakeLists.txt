@@ -499,6 +499,7 @@ set(API_SOURCES
     src/api/cors.c
     src/api/auth.c
     src/api/metrics.c
+    src/api/otlp.c
     src/api/openapi.c
     src/api/conn_io.c
     src/api/static_assets.c
