@@ -220,6 +220,7 @@ static const DvBackendOps g_cpu_ops = {
     cpu_device_driver, cpu_device_host_memory, cpu_device_free,
     NULL, NULL, NULL, NULL,   /* encoders: the CPU pass (transformer/encoder.c) */
     NULL, NULL,   /* no prefill ops: the CPU runs DvSteps */
+    NULL,         /* part_fixed_bytes: the CPU sizes its KV by the host budget */
 };
 
 const DvBackendOps *dv_backend_cpu(void) { return &g_cpu_ops; }

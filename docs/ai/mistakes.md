@@ -232,6 +232,27 @@
   loss in a shared stage (embedding, head, norms), not a layer bug: compare per-layer l_out
   against llama-eval-callback before touching attention.
 
+### 2026-11-29 — A 72B model over four T4s got 256 tokens a request
+
+- `device_multi.c` `fit_ctx()` sized a device list's context from the file's share of each
+  part's layers plus an F16 classifier, kept 15% of free memory spare, and halved from 1024.
+  On four 15 GB T4s with Qwen2.5-72B Q4_K_M at `--parallel 16` it settled at 256 tokens and
+  512-token prompts got 400. The w6 report blamed the estimate without naming a cause and gave
+  the split as 20/20/20/20; the run used 22/22/21/15.
+- First reading wrong: the file share undercounts (ffn_down's 29568 columns are not a multiple
+  of 256, so Q5_0 there converts to Q8_0; the 0.48 GB dequant scratch and the logits were not
+  counted), so the estimate was too low, not too high. The cap came from the 15% margin (2.3 GB a
+  T4), the classifier counted at 2.5 GB where its Q6_K takes 1.02 GB, and the halving. At 22
+  layers device 0 really was nearly full (14.58 of 15 GB).
+- Fix: backend op `part_fixed_bytes` (ABI 11) returns a CUDA part's bytes from the same size
+  functions the upload uses (test_cu_model part 12: equal to the allocation, bit for bit, on
+  Q8_0, Q4_K_M and Qwen2.5); the room is free memory less 512 MiB; the context is the largest
+  multiple of 256 that fits every device (`placement_fit_ctx`); a split that cannot hold 256 is
+  refused at start.
+- Prevention: size device memory from the backend's own count of what it allocates; a share
+  of the free memory is a margin for an estimate, so remove the estimate before the margin.
+  Check a report's configuration against its logs before reasoning from it.
+
 ### 2026-11-26 — Any GGUF model died with SIGILL on an x86 CPU without AVX2
 
 - On meh (Xeon E5-2697 v2: AVX and F16C, no AVX2 or FMA) `davros --model smollm2-q8_0.gguf

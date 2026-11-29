@@ -87,6 +87,14 @@ size_t cu_model_device_bytes(const CuModel *m);
  * every quantized weight would take. */
 void cu_model_memory(const CuModel *m, size_t *weights, size_t *copies, size_t *copies_want);
 size_t cu_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1);
+/* The device bytes cu_model_create(l0, l1, ..., max_seq, max_rows) takes
+ * besides the KV and the F16 copies (DvBackendOps.part_fixed_bytes): the
+ * weights as stored, norms, biases, RoPE table, the classifier on the last
+ * part, scratch, and the dequant scratch for a weight without a copy (the
+ * largest quantized projection: what is left when no copy fits). 0 for a
+ * bad range. */
+size_t cu_model_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int l0, int l1,
+                            int max_seq, int max_rows);
 
 /* One step, as DvBackendOps begin/end (backend/backend.h): begin queues it
  * and returns its completion as a pollable fd in *fence_fd (-1: it already

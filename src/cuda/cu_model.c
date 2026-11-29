@@ -545,19 +545,14 @@ static void *dev_alloc(CuModel *m, size_t bytes) {
 /* A trellis matrix (the loader's TrMatrix) into o: one allocation, each
  * part 16-byte aligned. rot: the id of an earlier matrix of the layer
  * (prev[0..n_prev)) with the same width and signs, else a new one. 0 or -1. */
-static int upload_tr(CuModel *m, CuW *o, const TrMatrix *tm, CuW *const *prev, int n_prev) {
-    CuTr *t = (CuTr *)calloc(1, sizeof(*t));
-    if (!t) return -1;
-    o->tr = t;
+/* The device layout of trellis matrix tm into t: its factorization and
+ * each part's byte offset. Returns the allocation's bytes, 0 when n has no
+ * factorization. */
+static size_t tr_layout(CuTr *t, const TrMatrix *tm) {
     t->n_groups = tm->n_groups;
     t->norm = (float)(1.0 / sqrt((double)tm->n));
-    if (tr_rht_factor(tm->n, &t->a, &t->p) != 0) return -1;
+    if (tr_rht_factor(tm->n, &t->a, &t->p) != 0) return 0;
     const size_t sw = (size_t)(tm->n + 31) / 32;
-    t->rot = ++m->tr_rot_next;
-    for (int i = 0; i < n_prev; i++)
-        if (prev[i]->tr && prev[i]->n == tm->n && memcmp(prev[i]->tr->host_signs, tm->sign_bits, sw * 4) == 0)
-            t->rot = prev[i]->tr->rot;
-    t->host_signs = tm->sign_bits;
     size_t at = 0;
 #define TR_PART(field, bytes) do { t->field = at; at += ((bytes) + 15) & ~(size_t)15; } while (0)
     TR_PART(signs, sw * 4);
@@ -573,6 +568,20 @@ static int upload_tr(CuModel *m, CuW *o, const TrMatrix *tm, CuW *const *prev, i
         TR_PART(g[g].table, (size_t)TR_STATES * 4);
     }
 #undef TR_PART
+    return at;
+}
+
+static int upload_tr(CuModel *m, CuW *o, const TrMatrix *tm, CuW *const *prev, int n_prev) {
+    CuTr *t = (CuTr *)calloc(1, sizeof(*t));
+    if (!t) return -1;
+    o->tr = t;
+    const size_t at = tr_layout(t, tm), sw = (size_t)(tm->n + 31) / 32;
+    if (at == 0) return -1;
+    t->rot = ++m->tr_rot_next;
+    for (int i = 0; i < n_prev; i++)
+        if (prev[i]->tr && prev[i]->n == tm->n && memcmp(prev[i]->tr->host_signs, tm->sign_bits, sw * 4) == 0)
+            t->rot = prev[i]->tr->rot;
+    t->host_signs = tm->sign_bits;
     unsigned char *h = (unsigned char *)calloc(1, at);
     if (!h) return -1;
     memcpy(h + t->signs, tm->sign_bits, sw * 4);
@@ -599,15 +608,25 @@ static int upload_weight(CuModel *m, CuW *o, const void *src, int t, int n, int 
     return upload_weight_tr(m, o, src, t, n, d, NULL, 0);
 }
 
+/* The device bytes of a plain weight in the layout of type wt (cu_kernels.h). */
+static size_t plain_bytes(int wt, int n, int d) {
+    size_t e = (size_t)n * (size_t)d;
+    switch (wt) {
+    case CU_WT_F16: return e * 2;
+    case CU_WT_Q8_0: return e + (size_t)d * ((size_t)n / 32) * 2;
+    case CU_WT_Q4K: return e / 256 * 144;
+    default: return e / 256 * 212;   /* CU_WT_Q6K */
+    }
+}
+
 /* A weight of loader type t (not trellis), d rows of n, in the device
  * layout of shader type wt, its bytes added to *total. NULL on failure. */
 static void *upload_plain(const void *src, int t, int wt, int n, int d, size_t *total) {
     size_t e = (size_t)n * (size_t)d;
     unsigned char *h = NULL;
-    size_t bytes = 0;
+    size_t bytes = plain_bytes(wt, n, d);
     const void *from = src;
     if (wt == CU_WT_F16) {
-        bytes = e * 2;
         if (t == WEIGHT_TYPE_BF16) {
             h = (unsigned char *)malloc(bytes);
             if (!h) return NULL;
@@ -615,7 +634,6 @@ static void *upload_plain(const void *src, int t, int wt, int n, int d, size_t *
         }
     } else if (wt == CU_WT_Q8_0) {
         size_t nb = (size_t)n / 32;
-        bytes = e + (size_t)d * nb * 2;
         unsigned char *conv = NULL;
         const int st = dv_q8_0_source_type(t);
         if (st >= 0) {   /* another 32-element or K-quant type: Q8_0 blocks first */
@@ -633,15 +651,13 @@ static void *upload_plain(const void *src, int t, int wt, int n, int d, size_t *
             }
         free(conv);
     } else if (wt == CU_WT_Q4K) {
-        bytes = e / 256 * 144;
         if (t == WEIGHT_TYPE_Q4K_X8) {
             h = (unsigned char *)malloc(bytes);
             if (!h) return NULL;
             dv_q4k_unpack_x8(h, (const unsigned char *)src, n, d);
         }
-    } else {
+    } else if (wt == CU_WT_Q6K) {
         size_t nb = e / 256;
-        bytes = nb * 212;
         h = (unsigned char *)malloc(bytes);
         if (!h) return NULL;
         for (size_t i = 0; i < nb; i++) {
@@ -977,6 +993,70 @@ void cu_model_memory(const CuModel *m, size_t *weights, size_t *copies, size_t *
 size_t cu_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1) {
     if (!cfg || l0 < 0 || l1 <= l0) return 0;
     return (size_t)2 * (size_t)(l1 - l0) * (size_t)(head_width(cfg, mc) * cfg->n_kv_heads) * 2;
+}
+
+/* A projection's device bytes as upload_weight_tr stores it (0 for a type
+ * this module does not take, or a trellis matrix it cannot factor). */
+static size_t weight_bytes(const void *src, int t, int n, int d) {
+    const int wt = map_type(t);
+    if (wt < 0) return 0;
+    if (wt != CU_WT_TR) return plain_bytes(wt, n, d);
+    CuTr tr;
+    memset(&tr, 0, sizeof(tr));
+    return tr_layout(&tr, (const TrMatrix *)src);
+}
+
+/* The classifier's bytes as upload_cls stores it. */
+static size_t cls_bytes(const TransformerWeights *w, int dim, int vocab) {
+    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q8_0) return plain_bytes(CU_WT_Q8_0, dim, vocab);
+    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q6_K) return plain_bytes(CU_WT_Q6K, dim, vocab);
+    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q4_K) return plain_bytes(CU_WT_Q4K, dim, vocab);
+    return plain_bytes(CU_WT_F16, dim, vocab);
+}
+
+/* Mirrors cu_model_create: upload_layer, the head, the RoPE table and
+ * alloc_buffers less the KV; make_f16_copies' wtmp at its largest (no
+ * copy at all, which is what a part sized to the last byte gets). */
+size_t cu_model_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int l0, int l1,
+                            int max_seq, int max_rows) {
+    if (!cfg || !w || l0 < 0 || l1 <= l0 || l1 > cfg->n_layers || max_seq < 1 || max_rows < 1) return 0;
+    const size_t dim = (size_t)cfg->dim, hid = (size_t)cfg->hidden_dim, hd = (size_t)head_width(cfg, mc);
+    const size_t kvd = hd * (size_t)cfg->n_kv_heads, qd = hd * (size_t)cfg->n_heads, R = (size_t)max_rows;
+    const int last = l1 == cfg->n_layers;
+    size_t total = 0, tmp = 0, tr_wide = 0;
+    /* Step 1: the layers, as upload_layer. */
+    for (int l = l0; l < l1; l++) {
+        const void *src[7] = { w->wq[l], w->wk[l], w->wv[l], w->wo[l], w->w1[l], w->w2[l], w->w3[l] };
+        const int ty[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l], w->w1_type[l],
+                            w->w2_type[l], w->w3_type[l] };
+        const int nn[7] = { (int)dim, (int)dim, (int)dim, (int)qd, (int)dim, (int)hid, (int)dim };
+        const int dd[7] = { (int)qd, (int)kvd, (int)kvd, (int)dim, (int)hid, (int)dim, (int)hid };
+        for (int i = 0; i < 7; i++) {
+            total += weight_bytes(src[i], ty[i], nn[i], dd[i]);
+            const int wt = map_type(ty[i]);
+            size_t h = (size_t)nn[i] * (size_t)dd[i] * 2;
+            if (wt != CU_WT_F16 && h > tmp) tmp = h;
+            if (wt == CU_WT_TR && (size_t)nn[i] > tr_wide) tr_wide = (size_t)nn[i];
+        }
+        total += 2 * dim * 4;
+        if (w->bq && w->bq[l]) total += (qd + 2 * kvd) * 4;
+        if (qk_norm_w(w, mc, l, 0) && qk_norm_w(w, mc, l, 1)) total += 2 * hd * 4;
+    }
+    /* Step 2: the head and the RoPE table. */
+    if (last) total += dim * 4 + cls_bytes(w, (int)dim, cfg->vocab_size);
+    total += hd / 2 * 4;
+    /* Step 3: alloc_buffers without kc and vc, then wtmp. */
+    size_t wide = hid > dim ? hid : dim;
+    if (qd > wide) wide = qd;
+    total += R * (2 * dim + 2 * qd + 2 * kvd + 2 * hid) * 4 + R * wide * 2 + R * wide + R * (wide / 32) * 4;
+    if (last) total += R * (size_t)cfg->vocab_size * 4;
+    total += R * tr_wide * 4;
+    size_t chunk = ((size_t)max_seq + CU_ATTN_MAX_SPLIT - 1) / CU_ATTN_MAX_SPLIT;
+    if (chunk < CU_ATTN_MIN_CHUNK) chunk = CU_ATTN_MIN_CHUNK;
+    size_t split = ((size_t)max_seq + chunk - 1) / chunk;
+    if (split > 1) total += (R < CU_GEMV_MAX_ROWS ? R : CU_GEMV_MAX_ROWS) * (size_t)cfg->n_heads * split * (hd + 2) * 4;
+    total += R * dim * 4 + 6 * R * 4;
+    return total + tmp;
 }
 
 void cu_model_set_graphs(CuModel *m, int on) { if (m) m->graphs_on = on; }

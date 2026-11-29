@@ -204,6 +204,23 @@ double placement_heap_room(PlacementHeap h);
  * mode that needs the part is refused. */
 int placement_fit_positions(double room, double weights, double kv_per_pos, int slots, int want, int least);
 
+/* One device of a layer split, for placement_fit_ctx (2026-11-29): the
+ * bytes its part may take (room), what the part takes besides its KV
+ * (fixed), and its KV bytes a position a request (kv_per_pos); max_pos > 0
+ * bounds the positions of every request together instead (the CPU's KV
+ * budget, whose room the host's RAM sizes). */
+typedef struct {
+    double    room, fixed, kv_per_pos;
+    long long max_pos;
+} PlacementDevFit;
+
+/* The positions per request every device of a split holds for `slots`
+ * requests: the largest multiple of step up to want (want itself when it
+ * fits) such that fixed + slots x positions x kv_per_pos <= room on each
+ * device and slots x positions <= max_pos where max_pos > 0. 0 when not
+ * even min(step, want) fits. */
+int placement_fit_ctx(const PlacementDevFit *d, int n, int slots, int want, int step);
+
 /* Probe rounds auto takes at a cold start (device_setup's plan_fit). */
 #define PLACEMENT_PROBE_ROUNDS 3
 

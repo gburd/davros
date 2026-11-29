@@ -277,6 +277,19 @@
   math/batched_matmul_f16.c, math/gemm_tiled*.{c,h,inc}, transformer/dense_matmul_dispatch.h,
   gpu/vk_model.c, cuda/cu_model.c, backend/to_q8_0.h, ov/ov_graph.c, quant/fit_measure.c.
 
+### 2026-11-29 — Device-list context from exact part bytes (wip/w7-tp)
+
+- What: backend op `part_fixed_bytes` (ABI 11, appended last), implemented by the CUDA module
+  from the upload's own size functions (`plain_bytes`, `tr_layout`); `device_multi.c` rooms are
+  free memory less 512 MiB for such a backend (85% otherwise), `layers_cap` and `fit_ctx` count
+  part bytes, the measured split lowers its probe context until the caps hold the model, and
+  `placement_fit_ctx` takes the largest multiple of 256 that fits.
+- Why: the 72B over four T4s got 256 tokens a request (mistakes 2026-11-29).
+- Affected: backend.h (ABI 11, `dv_part_fixed_bytes`), every ops table, cu_model.c, device_multi.c,
+  placement.c; tests test_placement (test_context_72b), test_cu_model (part 12).
+- Merge note: w7-place also appends an op as ABI 11; whichever merges second renumbers to 12
+  (the number is only `DV_BACKEND_ABI` in backend.h).
+
 ### 2026-11-27 — Windows beyond the build: every test, e2e under Git Bash, ARM64 NEON (wip/w5-win)
 
 - What: the MSVC test build compiles the library once (an object library: 28,526 steps became

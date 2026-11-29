@@ -55,6 +55,12 @@ static size_t cb_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, const Mo
     return cu_model_kv_bytes_per_pos(cfg, mc, l0, l1);
 }
 
+static size_t cb_part_fixed_bytes(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
+                                  const DvPartSpec *spec) {
+    (void)d;
+    return spec ? cu_model_fixed_bytes(cfg, w, spec->mc, spec->l0, spec->l1, spec->max_seq, spec->max_rows) : 0;
+}
+
 static int cb_begin(DvPart *p, const DvStep *s, int *fence_fd) { return cu_model_begin(model(p), s, fence_fd); }
 static float *cb_end(DvPart *p) { return cu_model_end(model(p)); }
 
@@ -94,6 +100,7 @@ static const DvBackendOps g_ops = {
     cb_device_driver, cb_device_host_memory, cb_device_free,
     cb_enc_create, cb_enc_free, cb_enc_memory, cb_enc_run,
     NULL, NULL,   /* no prefill ops */
+    cb_part_fixed_bytes,
 };
 
 __attribute__((visibility("default")))

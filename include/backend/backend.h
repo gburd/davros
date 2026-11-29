@@ -46,7 +46,7 @@
  * structs the ops read (Config, TransformerWeights, MoEConfig, and the
  * encoder's) change far more often than anyone would bump this: DvBuild
  * and DvHost's encoder sizes cover them. */
-#define DV_BACKEND_ABI 11
+#define DV_BACKEND_ABI 12
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -273,6 +273,16 @@ typedef struct DvBackendOps {
      * One chunk in flight per part. */
     int         (*prefill_begin)(DvPart *p, const DvPrefill *s);
     const float *(*prefill_end)(DvPart *p);
+
+    /* The device bytes part_create would take for spec, all but its KV
+     * (kv_bytes_per_pos x n_slots x max_seq) and the copies a part makes
+     * only from memory left over (CUDA's F16 copies for cuBLAS): weights
+     * as the device stores them, norms, scratch for max_rows rows, the
+     * classifier on the last part. 0 when the backend cannot say; the
+     * caller then estimates from the file. What a caller sizes the
+     * context by (cli/device_multi.c). NULL in backends without it. */
+    size_t      (*part_fixed_bytes)(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
+                                    const DvPartSpec *spec);
 } DvBackendOps;
 
 /* 1 when ops' table (a module of an older ABI may have a shorter one)
@@ -301,6 +311,13 @@ static inline size_t dv_device_free(const DvBackendOps *ops, const DvDevice *d) 
 static inline void dv_device_driver(const DvBackendOps *ops, const DvDevice *d, char *buf, size_t cap) {
     if (dv_op_has(ops, device_driver)) ops->device_driver(d, buf, cap);
     else snprintf(buf, cap, "unknown");
+}
+
+/* DvBackendOps.part_fixed_bytes for spec on d; 0 (not known) when the
+ * module predates the op or has none. */
+static inline size_t dv_part_fixed_bytes(const DvBackendOps *ops, const DvDevice *d, const Config *cfg,
+                                         const TransformerWeights *w, const DvPartSpec *spec) {
+    return dv_op_has(ops, part_fixed_bytes) ? ops->part_fixed_bytes(d, cfg, w, spec) : 0;
 }
 
 /* The function a module exports under DV_BACKEND_ENTRY_SYMBOL. Returns its

@@ -691,6 +691,48 @@ static void test_split_n(void) {
     TEST_ASSERT(l[0] == 13 && l[1] == 12, "ties go to the earlier device: 13 and 12");
 }
 
+/* The 72B context cap (2026-11-29, w6 report): Qwen2.5-72B Q4_K_M over
+ * four T4s at --parallel 16. A layer as cu_model stores it is 614.9 MB
+ * (Q4_K projections and ffn_down converted to Q8_0: 29568 columns are not
+ * a multiple of 256), every part adds 621.2 MB (256-row scratch, the RoPE
+ * table, split attention's partials, the dequant scratch for the 29568 x
+ * 8192 down projection), the last part 1187.3 MB (its Q6_K head and 256
+ * rows of logits), and a layer's F16 K and V take 4096 bytes a position.
+ * Each T4 is taken as 15.3 GB free less the 512 MiB reserve. */
+static void dev72(PlacementDevFit *f, const int *layers, int n) {
+    for (int i = 0; i < n; i++) {
+        f[i].room = 15.3e9 - 512.0 * 1048576.0;
+        f[i].fixed = 614899712.0 * layers[i] + 621218048.0 + (i == n - 1 ? 1187348480.0 : 0);
+        f[i].kv_per_pos = 4096.0 * layers[i];
+        f[i].max_pos = 0;
+    }
+}
+
+static void test_context_72b(void) {
+    PlacementDevFit f[4];
+    static const int w6[4] = { 22, 22, 21, 15 }, even[4] = { 21, 21, 21, 17 };
+    dev72(f, even, 4);
+    TEST_ASSERT_EQ(placement_fit_ctx(f, 4, 16, 2048, 256), 768, "21/21/21/17, 16 requests: 768 positions");
+    /* Halving from 2048 (the rule before) gets 512 here, and from the
+     * w6 run's 1024 too: the largest multiple is what gives 768. */
+    int halved = 2048;
+    for (int ok = 0; !ok && halved > 256; ) {
+        ok = 1;
+        for (int i = 0; i < 4; i++) ok &= f[i].fixed + 16.0 * halved * f[i].kv_per_pos <= f[i].room;
+        if (!ok) halved /= 2;
+    }
+    TEST_ASSERT_EQ(halved, 512, "halving stops at 512 where 768 fits");
+    TEST_ASSERT_EQ(placement_fit_ctx(f, 4, 4, 2048, 256), 2048, "4 requests: the whole 2048");
+    dev72(f, w6, 4);
+    TEST_ASSERT_EQ(placement_fit_ctx(f, 4, 16, 2048, 256), 256, "the w6 split 22/22/21/15: device 0 is full at 256");
+    TEST_ASSERT_EQ(placement_fit_ctx(f, 4, 16, 200, 256), 200, "a context below the step: kept whole when it fits");
+    f[0].room = 1e9;
+    TEST_ASSERT_EQ(placement_fit_ctx(f, 4, 16, 2048, 256), 0, "a part over its room: 0 (refused)");
+    /* A CPU part: its KV budget bounds every request's positions together. */
+    PlacementDevFit cpu[2] = { { 1, 0, 0, 16 * 600 }, { 1e12, 0, 1, 0 } };
+    TEST_ASSERT_EQ(placement_fit_ctx(cpu, 2, 16, 2048, 256), 512, "a CPU budget of 9600 positions: 512 each");
+}
+
 static void test_pick_pipeline_n(void) {
     /* k = 2 agrees with placement_pick_pipeline. */
     const double h2[2] = { 0.020, 0.018 }, f2[2] = { 0.022, 0.020 };
@@ -712,6 +754,7 @@ static void test_pick_pipeline_n(void) {
 
 int main(void) {
     RUN_TEST(test_split_n);
+    RUN_TEST(test_context_72b);
     RUN_TEST(test_pick_pipeline_n);
     RUN_TEST(test_heap_room);
     RUN_TEST(test_cache);

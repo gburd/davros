@@ -36,8 +36,18 @@ typedef struct {
     DvDevice           *dev;
     char                spec[40];   /* as written: "vulkan:1", "cpu" */
     int                 is_cpu;
+    int                 exact;      /* the backend counts a part's bytes (part_fixed_bytes) */
     size_t              room;       /* bytes its weights and KV may take */
 } MultiDev;
+
+/* What a device keeps free beside a part whose bytes the backend counts
+ * (2026-11-29): the runtime's own allocations after open (CUDA graphs,
+ * allocation granularity) and other processes' growth. A fixed amount, not
+ * a share: on a 15 GB T4 the old 15% was 2.3 GB, the KV of 1.7 requests of
+ * 1024 positions of a 72B model. */
+#define MULTI_RESERVE ((size_t)512 << 20)
+/* Contexts are whole multiples of this, down to one. */
+#define MULTI_CTX_STEP 256
 
 /* Splits a comma list into at most cap items (each into item[i], at most
  * item_cap bytes). Returns the count, or -1 for an empty item or too many. */
@@ -135,29 +145,48 @@ static int open_all(const char *list, const Config *cfg, const TransformerWeight
     return 0;
 }
 
-/* The bytes each device may give the model: 85% of its room (device_room:
- * free memory, and free RAM for an integrated GPU; the CPU: unbounded
- * here, its KV is checked against the host's budget when the part is
- * made). */
+/* The bytes each device may give the model (device_room: its free memory,
+ * and free RAM for an integrated GPU): less MULTI_RESERVE when its backend
+ * counts a part's bytes, else 85%, the margin the file-share estimate
+ * needs. The CPU: unbounded here; its KV is held to the host's budget
+ * (fit_ctx). */
 static void size_rooms(MultiDev *d, int n) {
     for (int i = 0; i < n; i++) {
         if (d[i].is_cpu) { d[i].room = (size_t)-1; continue; }
-        d[i].room = device_room(d[i].ops, d[i].dev) / 100 * 85;
+        size_t free_b = device_room(d[i].ops, d[i].dev);
+        d[i].exact = dv_op_has(d[i].ops, part_fixed_bytes);
+        if (d[i].exact) d[i].room = free_b > MULTI_RESERVE ? free_b - MULTI_RESERVE : 0;
+        else d[i].room = free_b / 100 * 85;
     }
 }
 
-/* The most layers device i holds with every request's KV of ctx positions
- * (the weights estimated by the file's share, plus the classifier on the
- * last device, as device_setup estimates). */
-static int layers_cap(const MultiDev *di, int last, const Config *cfg, const MoEConfig *mc,
-                      size_t file, int slots, int ctx) {
+/* What a part of layers [l0, l1) takes on device di besides its KV: the
+ * backend's count (part_fixed_bytes), else the file's share of the layers
+ * plus an F16 classifier on the last part. 0 when the backend's count
+ * fails (a type it does not take: supported() refused it already). */
+static size_t part_fixed(const MultiDev *di, const Config *cfg, const TransformerWeights *w,
+                         const MoEConfig *mc, size_t file, int l0, int l1, int max_seq, int rows) {
+    if (di->exact) {
+        DvPartSpec s = { l0, l1, 1, max_seq, rows, mc };
+        return di->ops->part_fixed_bytes(di->dev, cfg, w, &s);
+    }
+    size_t n = (size_t)cfg->n_layers;
+    size_t cls = l1 == cfg->n_layers ? (size_t)cfg->vocab_size * (size_t)cfg->dim * 2 : 0;
+    return file / n * (size_t)(l1 - l0) + cls;
+}
+
+/* The most layers device i holds with every request's KV of ctx positions:
+ * layers [n - g, n) on the last device (with the classifier), [0, g) on
+ * the others, which keep at least one layer for the last. */
+static int layers_cap(const MultiDev *di, int last, const Config *cfg, const TransformerWeights *w,
+                      const MoEConfig *mc, size_t file, const DeviceSetupOptions *o, int ctx) {
     int n = cfg->n_layers;
     if (di->is_cpu) return n;
-    size_t cls = last ? (size_t)cfg->vocab_size * (size_t)cfg->dim * 2 : 0;
-    for (int g = n; g > 0; g--) {
-        size_t weights = file / (size_t)n * (size_t)g + cls;
-        size_t kv = (size_t)slots * (size_t)ctx * di->ops->kv_bytes_per_pos(di->dev, cfg, mc, n - g, n);
-        if (weights + kv <= di->room) return g;
+    for (int g = last ? n : n - 1; g > 0; g--) {
+        int l0 = last ? n - g : 0, l1 = last ? n : g;
+        size_t fixed = part_fixed(di, cfg, w, mc, file, l0, l1, ctx, o->rows);
+        size_t kv = (size_t)o->slots * (size_t)ctx * di->ops->kv_bytes_per_pos(di->dev, cfg, mc, l0, l1);
+        if (fixed > 0 && fixed + kv <= di->room) return g;
     }
     return 0;
 }
@@ -226,10 +255,25 @@ static int probe_cost(const MultiDev *di, int first, int last, const Config *cfg
     return 0;
 }
 
+/* Every device's layer cap with the KV of ctx positions a request; the
+ * layers they hold together. */
+static int caps_at(const MultiDev *d, int nd, const Config *cfg, const TransformerWeights *w,
+                   const MoEConfig *mc, size_t file, const DeviceSetupOptions *o, int ctx, int *cap) {
+    int total = 0;
+    for (int i = 0; i < nd; i++) {
+        cap[i] = layers_cap(&d[i], i == nd - 1, cfg, w, mc, file, o, ctx);
+        total += cap[i];
+    }
+    return total;
+}
+
 /* The layer counts from measurement: each device's cost line at `rows`
- * rows, its layer cap from free memory, then placement_split_n (the last
- * device keeps at least one layer: it runs the output layer). Returns 0
- * with layers[] set, or -1 with the reason printed. */
+ * rows, its layer cap from free memory with the KV of ctx positions a
+ * request (lowered in MULTI_CTX_STEP steps, down to one, while the caps
+ * hold fewer than the model's layers: fit_ctx then gives the context the
+ * split holds), then placement_split_n (the last device keeps at least
+ * one layer: it runs the output layer). Returns 0 with layers[] set, or
+ * -1 with the reason printed. */
 static int plan_counts(const MultiDev *d, int nd, const Config *cfg, const TransformerWeights *w,
                        const MoEConfig *mc, const DeviceSetupOptions *o, int ctx, int *layers) {
     int n = cfg->n_layers, rows = o->rows < 16 ? o->rows : 16;
@@ -240,18 +284,19 @@ static int plan_counts(const MultiDev *d, int nd, const Config *cfg, const Trans
     PlacementCost cost[DEVICE_MULTI_MAX];
     int cap[DEVICE_MULTI_MAX];
     size_t file = src_path_bytes(o->model_path);
+    while (caps_at(d, nd, cfg, w, mc, file, o, ctx, cap) < n && ctx > MULTI_CTX_STEP)
+        ctx = (ctx - 1) / MULTI_CTX_STEP * MULTI_CTX_STEP;
     for (int i = 0; i < nd; i++) {
         char err[256] = "";
-        cap[i] = layers_cap(&d[i], i == nd - 1, cfg, mc, file, o->slots, ctx);
         if (a == b || probe_cost(&d[i], i == 0, i == nd - 1, cfg, w, mc, rows, a, b, &cost[i], err,
                                  sizeof(err)) != 0) {
             fprintf(stderr, "Error: --device %s: could not probe %s (%s); give the split with "
                     "--gpu-layers n1,n2,...\n", o->device, d[i].spec, err[0] ? err : "too few layers");
             return -1;
         }
-        printf("[placement] %s (%s): %.2f ms a layer + %.2f ms at %d row%s a step; holds %d of %d layers\n",
-               d[i].spec, d[i].ops->device_name(d[i].dev), cost[i].per_layer * 1e3, cost[i].fixed * 1e3,
-               rows, rows == 1 ? "" : "s", cap[i], n);
+        printf("[placement] %s (%s): %.2f ms a layer + %.2f ms at %d row%s a step; holds %d of %d layers "
+               "at %d positions a request\n", d[i].spec, d[i].ops->device_name(d[i].dev), cost[i].per_layer * 1e3,
+               cost[i].fixed * 1e3, rows, rows == 1 ? "" : "s", cap[i], n, ctx);
         layers[i] = i == nd - 1 ? 1 : 0;
     }
     double step = 0;
@@ -267,27 +312,33 @@ static int plan_counts(const MultiDev *d, int nd, const Config *cfg, const Trans
     return 0;
 }
 
-/* The context per request: halved until every device's KV for its layers
- * and its weights fit its room, and the CPU's within the host's KV budget. */
-static int fit_ctx(const MultiDev *d, int nd, const int *layers, const Config *cfg, const MoEConfig *mc,
-                   size_t file, int slots, int ctx) {
-    int n = cfg->n_layers;
+/* The context per request (placement_fit_ctx): the largest multiple of
+ * MULTI_CTX_STEP up to ctx (ctx itself when it fits) at which every
+ * device's part and its KV fit its room, and the CPU's KV the host's KV
+ * budget. 0 when not even MULTI_CTX_STEP positions fit. */
+static int fit_ctx(const MultiDev *d, int nd, const int *layers, const Config *cfg, const TransformerWeights *w,
+                   const MoEConfig *mc, const DeviceSetupOptions *o, int ctx) {
+    PlacementDevFit f[DEVICE_MULTI_MAX];
+    size_t file = src_path_bytes(o->model_path);
+    int k = 0;
     for (int i = 0, l0 = 0; i < nd; l0 += layers[i], i++) {
         if (!layers[i]) continue;
         int l1 = l0 + layers[i];
+        memset(&f[k], 0, sizeof(f[k]));
         if (d[i].is_cpu) {
             Config c = *cfg;
             c.n_layers = layers[i];
             long long budget = kv_strategy_budget_tokens(&c, mc, tn_get_free_ram());
-            while (ctx > 256 && budget > 0 && (long long)slots * ctx > budget) ctx /= 2;
-            continue;
+            f[k].room = 1;
+            f[k].max_pos = budget > 0 ? budget : 0;
+        } else {
+            f[k].room = (double)d[i].room;
+            f[k].fixed = (double)part_fixed(&d[i], cfg, w, mc, file, l0, l1, ctx, o->rows);
+            f[k].kv_per_pos = (double)d[i].ops->kv_bytes_per_pos(d[i].dev, cfg, mc, l0, l1);
         }
-        size_t weights = file / (size_t)n * (size_t)layers[i] +
-                         (l1 == n ? (size_t)cfg->vocab_size * (size_t)cfg->dim * 2 : 0);
-        size_t room = d[i].room > weights ? d[i].room - weights : 0, per = d[i].ops->kv_bytes_per_pos(d[i].dev, cfg, mc, l0, l1);
-        while (ctx > 256 && (size_t)slots * (size_t)ctx * per > room) ctx /= 2;
+        k++;
     }
-    return ctx;
+    return placement_fit_ctx(f, k, o->slots, ctx, MULTI_CTX_STEP);
 }
 
 /* Step seconds of the parts at `rows` rows, one stage each (the layer
@@ -391,7 +442,6 @@ int device_setup_multi(ApiContext *ctx, Config *cfg, const TransformerWeights *w
      * measured. */
     if (open_all(o->device, cfg, w, mc, tp, d, &nd) != 0) return -1;
     size_rooms(d, nd);
-    size_t file = src_path_bytes(o->model_path);
     int ctx_len = max_seq;
     if (o->layer_list_n > 0) {
         int sum = 0;
@@ -411,7 +461,14 @@ int device_setup_multi(ApiContext *ctx, Config *cfg, const TransformerWeights *w
         }
     }
     /* Step 2: the context every device's KV allows, then the parts. */
-    ctx_len = fit_ctx(d, nd, layers, cfg, mc, file, o->slots, max_seq);
+    ctx_len = fit_ctx(d, nd, layers, cfg, w, mc, o, max_seq);
+    if (ctx_len == 0) {
+        fprintf(stderr, "Error: --device %s: the split's parts and the KV of %d request%s of %d positions do "
+                "not fit the devices' free memory; use a smaller --parallel, or another split\n", o->device,
+                o->slots, o->slots == 1 ? "" : "s", max_seq < MULTI_CTX_STEP ? max_seq : MULTI_CTX_STEP);
+        close_all(d, nd);
+        return -1;
+    }
     if (ctx_len < max_seq)
         printf("[placement] context per request %d tokens (the devices' memory for %d request%s)\n", ctx_len,
                o->slots, o->slots == 1 ? "" : "s");

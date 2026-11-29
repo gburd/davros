@@ -901,6 +901,7 @@ static const DvBackendOps g_ops = {
     ovb_device_driver, NULL, NULL,   /* device_host_memory, device_free: placement's, not used */
     NULL, NULL, NULL, NULL,          /* no encoder models */
     ovb_prefill_begin, ovb_prefill_end,
+    NULL,                            /* part_fixed_bytes: a prefill device keeps no KV */
 };
 
 #if defined(_WIN32)

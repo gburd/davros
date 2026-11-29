@@ -110,6 +110,7 @@ static const DvBackendOps g_ops = {
     vb_device_driver, vb_device_host_memory, vb_device_free,
     vb_enc_create, vb_enc_free, vb_enc_memory, vb_enc_run,
     NULL, NULL,   /* no prefill ops */
+    NULL,         /* part_fixed_bytes: not counted yet, the caller estimates */
 };
 
 #if defined(_WIN32)

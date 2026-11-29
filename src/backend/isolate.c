@@ -1468,6 +1468,7 @@ static const DvBackendOps g_px_ops = {
     px_begin, px_end, px_set_attention, px_attention, px_busy, px_same_kernel_rows,
     px_device_driver, px_device_host_memory, px_device_free,
     NULL, NULL, NULL, NULL, NULL, NULL,
+    NULL,         /* part_fixed_bytes: one isolated GPU is sized as before */
 };
 
 const DvBackendOps *dv_isolate_start(const char *name, const DvIsolateModel *m, char *err,

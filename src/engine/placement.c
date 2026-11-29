@@ -146,6 +146,25 @@ int placement_fit_positions(double room, double weights, double kv_per_pos, int 
     return weights + (double)slots * pos * kv_per_pos <= room ? pos : 0;
 }
 
+/* Whether pos positions for each of slots requests fit device d. */
+static int dev_fits(const PlacementDevFit *d, int slots, int pos) {
+    if (d->max_pos > 0 && (long long)slots * pos > d->max_pos) return 0;
+    return d->fixed + (double)slots * pos * d->kv_per_pos <= d->room;
+}
+
+int placement_fit_ctx(const PlacementDevFit *d, int n, int slots, int want, int step) {
+    if (n < 1 || slots < 1 || want < 1 || step < 1) return 0;
+    int pos = want;
+    for (;;) {
+        int fits = 1;
+        for (int i = 0; i < n && fits; i++) fits = dev_fits(&d[i], slots, pos);
+        if (fits) return pos;
+        if (pos <= step) return 0;
+        /* The next multiple of step below pos. */
+        pos = (pos - 1) / step * step;
+    }
+}
+
 int placement_more_rounds(const PlacementCmp *c) {
     return c->a >= 0 && fabs(c->gain - c->need) < PLACEMENT_MORE_MADS * c->spread + PLACEMENT_MORE_SLACK;
 }

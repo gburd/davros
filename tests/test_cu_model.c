@@ -31,7 +31,11 @@
  *  10. a device limited to 16 KiB of shared memory per block, which the
  *      tensor-core prompt attention does not fit: prompts fall back to
  *      the one-row attention kernel;
- *  11. the F16 rounding of cuBLAS inputs saturates at +-65504.
+ *  11. the F16 rounding of cuBLAS inputs saturates at +-65504;
+ *  12. cu_model_fixed_bytes (DvBackendOps.part_fixed_bytes, the context
+ *      sizing of a device list) plus the KV is what a part allocates
+ *      without its F16 copies (DAVROS_CU_F16_COPIES_MB=0), for the whole
+ *      model and for each half.
  * Parts 1-6 run F32 activations (cu_model_set_q8_activations(0)), so they
  * compare kernels at the CPU reference's precision.
  */
@@ -263,6 +267,32 @@ static void two_parts(CuDev *d, LoadedModel *M, CuModel *gm, const int *seq) {
     free(hid); free(l1); free(l2);
     cu_model_free(b);
     cu_model_free(a);
+}
+
+/* Part 12: a part's device bytes without copies against the count the
+ * CLI sizes the context by. */
+static void fixed_bytes(CuDev *d, const LoadedModel *M) {
+    const char *old = getenv("DAVROS_CU_F16_COPIES_MB");
+    char keep[32] = "";
+    if (old) snprintf(keep, sizeof(keep), "%s", old);
+    setenv("DAVROS_CU_F16_COPIES_MB", "0", 1);
+    int L = M->config.n_layers, h = L / 2;
+    const int r0[3] = { 0, 0, h }, r1[3] = { L, h, L };
+    for (int k = 0; k < 3; k++) {
+        char err[256] = "";
+        CuModel *p = cu_model_create(d, &M->config, &M->weights, &M->moe_config, r0[k], r1[k], 2, 320, 24, err,
+                                     sizeof(err));
+        TEST_ASSERT(p != NULL, "a part without F16 copies");
+        if (!p) { printf("  %s\n", err); continue; }
+        size_t want = cu_model_fixed_bytes(&M->config, &M->weights, &M->moe_config, r0[k], r1[k], 320, 24) +
+                      (size_t)2 * 320 * cu_model_kv_bytes_per_pos(&M->config, &M->moe_config, r0[k], r1[k]);
+        printf("  layers %d-%d: part %zu bytes, counted %zu\n", r0[k], r1[k] - 1, cu_model_device_bytes(p), want);
+        TEST_ASSERT_EQ((long long)cu_model_device_bytes(p), (long long)want,
+                       "part_fixed_bytes + KV is the part's device bytes");
+        cu_model_free(p);
+    }
+    if (old) setenv("DAVROS_CU_F16_COPIES_MB", keep, 1);
+    else unsetenv("DAVROS_CU_F16_COPIES_MB");
 }
 
 /* Parts 1 and 7: single rows against the CPU; one step's fd polled. */
@@ -594,6 +624,7 @@ int main(void) {
         TEST_SUMMARY();
     }
     printf("  device memory: %.1f MB\n", (double)cu_model_device_bytes(gm) / 1e6);
+    if (room_for_copy(gm, "part bytes")) fixed_bytes(d, &M);
     cu_model_set_q8_activations(gm, 0);
     static const int toks[8] = { 1, 504, 3458, 314, 260, 3575, 282, 4649 };
     float *gl = (float *)malloc((size_t)24 * V * sizeof(float));
