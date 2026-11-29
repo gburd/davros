@@ -63,6 +63,13 @@
 #define Q8A_VNNI_VEX  2
 #define Q8A_RVV       3   /* RISC-V vectors (matmul_rvv.c) */
 
+/* Bytes ahead of each row that the four-row GEMV (q8_0_rows4) prefetches:
+ * a decode step streams four rows at once, and the hardware prefetcher
+ * follows fewer streams per core. On a Xeon 8488C (16 threads) 384 took
+ * SmolLM2-1.7B Q8_0 decode from 58.9 to 61.3 tok/s, 768 to 60.2
+ * (2026-11-29). */
+#define Q8A_ROW_PREFETCH 384
+
 /* Rows x tokens of Q8_0 dots per register tile (Q8T_R x Q8T_T accumulators). */
 #define Q8T_R 4
 #define Q8T_T 4
@@ -621,6 +628,7 @@ static void q8_0_rows4(const uint8_t *row0, size_t row_bytes, const TnQ8_0ActBlo
     __m128 acc = _mm_setzero_ps();
     for (int b = 0; b < nb; b++) {
         const uint8_t *bk = row0 + (size_t)b * Q8_0_BYTES;
+        for (int r = 0; r < 4; r++) TN_PREFETCH_T0(bk + (size_t)r * row_bytes + Q8A_ROW_PREFETCH);
         const __m256i qa = _mm256_loadu_si256((const __m256i *)a[b].qs);
         __m256i p[4];
         for (int r = 0; r < 4; r++) {

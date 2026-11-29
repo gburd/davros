@@ -73,6 +73,7 @@ static void Q8A_VNNI_FN(rows4)(const uint8_t *row0, size_t row_bytes, const TnQ8
     __m128 acc = _mm_setzero_ps();
     for (int b = 0; b < nb; b++) {
         const uint8_t *bk = row0 + (size_t)b * Q8_0_BYTES;
+        for (int r = 0; r < 4; r++) TN_PREFETCH_T0(bk + (size_t)r * row_bytes + Q8A_ROW_PREFETCH);
         const __m256i qa = _mm256_loadu_si256((const __m256i *)a[b].qs);
         const __m256i nc = _mm256_sub_epi32(_mm256_setzero_si256(),
                                             Q8A_DPBUSD(_mm256_setzero_si256(), off, qa));

@@ -175,18 +175,22 @@ typedef uint64_t tn_u64;
  * any other target without dragging in x86 intrinsic headers outside AVX guards.
  *   __builtin_prefetch(addr, rw=0, locality=2)  ≈  _mm_prefetch(addr, _MM_HINT_T1) */
 #if defined(__GNUC__) || defined(__clang__)
+#define TN_PREFETCH_T0(addr) __builtin_prefetch((const void *)(addr), 0, 3)
 #define TN_PREFETCH_T1(addr) __builtin_prefetch((const void *)(addr), 0, 2)
 /* locality=1  ≈  _MM_HINT_T2 (the ARM ternary kernels' row prefetch). */
 #define TN_PREFETCH_T2(addr) __builtin_prefetch((const void *)(addr), 0, 1)
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <xmmintrin.h>
+#define TN_PREFETCH_T0(addr) _mm_prefetch((const char *)(addr), _MM_HINT_T0)
 #define TN_PREFETCH_T1(addr) _mm_prefetch((const char *)(addr), _MM_HINT_T1)
 #define TN_PREFETCH_T2(addr) _mm_prefetch((const char *)(addr), _MM_HINT_T2)
 #elif defined(_MSC_VER) && defined(_M_ARM64)
 #include <intrin.h>
+#define TN_PREFETCH_T0(addr) __prefetch((const void *)(addr))
 #define TN_PREFETCH_T1(addr) __prefetch((const void *)(addr))
 #define TN_PREFETCH_T2(addr) __prefetch((const void *)(addr))
 #else  /* a hint only: compilers without the builtin skip it */
+#define TN_PREFETCH_T0(addr) ((void)(addr))
 #define TN_PREFETCH_T1(addr) ((void)(addr))
 #define TN_PREFETCH_T2(addr) ((void)(addr))
 #endif
