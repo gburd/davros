@@ -279,6 +279,13 @@ Tools reach the model only through its chat template: a GGUF whose template neve
 none, `/v1/config` lists `features.tools` false, and the server log says so. Run it with
 `--chat-template-file` and a template that renders them (e.g., llama.cpp's
 `models/templates/mistralai-Mistral-Nemo-Instruct-2407.jinja`).
+vLLM's structured outputs work too: `"structured_outputs": {"regex": ...}`, `{"choice":
+[...]}`, `{"grammar": "<GBNF>"}` or `{"json": <schema>}`, and the older top-level
+`guided_regex`, `guided_choice`, `guided_grammar` and `guided_json`. A regex is matched against
+the whole reply, as vLLM matches it; lookaround, backreferences, lazy quantifiers, word
+boundaries, anchors inside the pattern and Unicode properties are answered `400` naming the
+feature. One request carries one constraint: two (say `guided_regex` and `response_format`
+`json_object`) are a `400`.
 `response_format: {"type": "json_schema", ...}` and `tools` with `tool_choice` `required` or
 a named function constrain the reply with a grammar (see `CHANGELOG.md` for the schema
 subset). The grammar's token mask runs on the device thread, between the batch's forward

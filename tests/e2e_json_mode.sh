@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # e2e_json_mode.sh — TS-2.3/2.4: end-to-end JSON-mode validation (CLI --json
 # and API response_format=json_object, streaming + non-streaming) plus a
-# non-JSON regression check (json_mode=false path untouched).
+# non-JSON regression check (json_mode=false path untouched), and vLLM's
+# structured outputs: regex, choice, GBNF and guided_json (ROADMAP 3.23).
 #
 # Usage: tests/e2e_json_mode.sh <model.gguf>
 # Requires a real downloaded model; not part of `make test`.
@@ -177,6 +178,69 @@ print(buf)
     else
         fail "API non-JSON request regressed: \"$content2\""
     fi
+
+    # ── ROADMAP 3.23: regex, choice and GBNF (vLLM structured_outputs and
+    #    guided_*). Each answer must match its constraint whole; an
+    #    unsupported regex feature is 400 naming it.
+    echo "=== structured outputs: regex, choice, grammar ==="
+    python3 - "$PORT" > "$SERVER_LOG.so" 2>&1 <<'PY'
+import json, re, sys, urllib.request, urllib.error
+port = sys.argv[1]
+def post(extra, path="/v1/chat/completions", stream=False):
+    body = {"messages": [{"role": "user", "content": "Write a phone number and a word."}], "max_tokens": 40,
+            "temperature": 0.8, "seed": 7, "stream": stream}
+    if path == "/v1/completions":
+        body = {"prompt": "Answer:", "max_tokens": 40, "temperature": 0.8, "seed": 7, "stream": stream}
+    body.update(extra)
+    req = urllib.request.Request("http://127.0.0.1:%s%s" % (port, path), json.dumps(body).encode(),
+                                 {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r: raw = r.read().decode()
+        code = 200
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+    if stream:
+        text = ""
+        for line in raw.splitlines():
+            if line.startswith("data: {"):
+                ch = json.loads(line[6:])["choices"]
+                if ch: text += ch[0].get("delta", {}).get("content") or ch[0].get("text") or ""
+        return code, text
+    d = json.loads(raw)["choices"][0]
+    return code, d.get("message", {}).get("content", d.get("text"))
+res = []
+def check(name, ok, got): res.append(("PASS" if ok else "FAIL", name, got))
+rx = r"\(\d{3}\) \d{3}-\d{4}"
+c, t = post({"structured_outputs": {"regex": rx}})
+check("structured_outputs.regex: a whole match of %s" % rx, c == 200 and re.fullmatch(rx, t or ""), t)
+c, t = post({"guided_regex": "(yes|no)"}, path="/v1/completions")
+check("guided_regex on /v1/completions: yes or no", c == 200 and t in ("yes", "no"), t)
+c, t = post({"guided_regex": "[a-z]{3,8}"}, stream=True)
+check("guided_regex streamed: [a-z]{3,8}", c == 200 and re.fullmatch("[a-z]{3,8}", t), t)
+ch = ["positive", "negative", "neutral"]
+c, t = post({"guided_choice": ch})
+check("guided_choice: one of %s" % ch, c == 200 and t in ch, t)
+c, t = post({"structured_outputs": {"choice": ["caf\u00e9", "th\u00e9"]}})
+check("structured_outputs.choice with non-ASCII choices", c == 200 and t in ("caf\u00e9", "th\u00e9"), t)
+c, t = post({"guided_grammar": 'root ::= "id-" [0-9]+'})
+check("guided_grammar: id-<digits>", c == 200 and re.fullmatch(r"id-[0-9]+", t or ""), t)
+c, t = post({"guided_json": {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}})
+ok = False
+try: ok = c == 200 and isinstance(json.loads(t)["n"], int)
+except Exception: pass
+check("guided_json: an object with integer n", ok, t)
+c, e = post({"guided_regex": "a(?=b)"})
+check("an unsupported regex feature: 400 naming it", c == 400 and "lookahead" in e["error"]["message"]
+      and e["error"].get("param") == "guided_regex", e)
+c, e = post({"guided_regex": "a", "guided_choice": ["b"]})
+check("two constraints: 400", c == 400, e)
+for st, name, got in res: print("%s\t%s\t%s" % (st, name, json.dumps(got, ensure_ascii=False)))
+PY
+    while IFS=$'\t' read -r st name got; do
+        if [ "$st" = PASS ]; then pass "$name: $got"; else fail "$name: $got"; fi
+    done < "$SERVER_LOG.so"
+    [ -s "$SERVER_LOG.so" ] || fail "structured outputs: the check did not run"
+    rm -f "$SERVER_LOG.so"
 fi
 
 kill -TERM "$SERVER_PID" 2>/dev/null

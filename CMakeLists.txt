@@ -427,6 +427,7 @@ set(SAMPLING_SOURCES
     src/sampling/fsm.c
     src/sampling/gbnf.c
     src/sampling/gbnf_parse.c
+    src/sampling/regex_gbnf.c
     src/sampling/constrained_sample.c
     src/sampling/sampler_chain.c
     src/sampling/watermark.c

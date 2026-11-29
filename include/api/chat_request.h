@@ -62,6 +62,8 @@ typedef struct {
     char *image_data_url;
 } ChatMessage;
 
+enum { GUIDED_NONE = 0, GUIDED_REGEX, GUIDED_CHOICE, GUIDED_GRAMMAR };
+
 /* ── Parsed request from POST /v1/chat/completions ──────────────────────── */
 typedef struct {
     char          model[CHAT_MAX_MODEL_LEN];
@@ -157,6 +159,16 @@ typedef struct {
      * "schema", "strict"}}: the schema as sent (heap JSON text), or NULL.
      * The server compiles it to a grammar before admission. */
     char         *json_schema;
+    /* vLLM's structured outputs besides a schema: "structured_outputs":
+     * {"regex" | "choice" | "grammar" | "json": ...}, or the older
+     * top-level "guided_regex", "guided_choice", "guided_grammar",
+     * "guided_json". guided_kind GUIDED_*; guided_text the regex, the
+     * GBNF, or the choice list as JSON text (heap). A "json" value goes
+     * to json_schema. Two constraints in one request are invalid. */
+    int           guided_kind;
+    char         *guided_text;
+    int           n_constraints;    /* response_format / structured_outputs / guided_* kinds seen */
+    const char   *constraint_param; /* the field that gave the constraint ("param" in a 400), static */
     /* "tools" (or the legacy "functions", tools_legacy 1): the array as
      * sent (heap JSON text), NULL when absent or empty. */
     char         *tools_json;

@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-29 — regex, choice and GBNF structured outputs (wip/w7-api, ROADMAP 3.23)
+
+- What: sampling/regex_gbnf converts a regex (matched whole, as vLLM) or a choice list to GBNF,
+  which the grammar engine compiles and masks as it does json_schema (grammar_ref_from_regex,
+  grammar_ref_from_choices; compiled on the blocking pool before admission). The parser reads
+  vLLM's `structured_outputs` {regex, choice, grammar, json, json_object} and the older
+  `guided_*` fields; one constraint per request; a refusal's `param` is the field that gave it.
+- Why: vLLM and SGLang clients send these; OpenAI's response_format has no regex.
+- Refused regex features and why: lookaround and backreferences need state the token masks do
+  not keep; lazy and possessive quantifiers change which match a search finds, which a whole
+  match does not use, so they would be silently the same as greedy; \b, inner anchors and \p
+  name sets the grammar cannot spell (\w and \d are ASCII, as Python's re.ASCII).
+- Affected: sampling/regex_gbnf.{h,c} (new), api/grammar_ref.c, api/json_parse.c,
+  api/chat_request.h, api/http_server.c (pool_grammar, chat_job_grammar), api/api_dialect.c
+  (the fields reach /v1/responses and /v1/messages), api/api_info.c, api/openapi.c,
+  tests/test_regex_gbnf.c, tests/test_api_server.c, tests/e2e_json_mode.sh.
+- Open: XGrammar-style precompiled masks (3.23's second half); not started.
+
 ### 2026-11-29 — --host and IPv6 (wip/w7-api, ROADMAP 3.20)
 
 - What: `--host ADDR` (api/bind_addr: the socket family from the address's form, a loopback

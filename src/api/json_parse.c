@@ -468,6 +468,8 @@ void chat_request_free(ChatRequest *req) {
     req->chat_template = NULL;
     free(req->json_schema);
     req->json_schema = NULL;
+    free(req->guided_text);
+    req->guided_text = NULL;
     free(req->tools_json);
     req->tools_json = NULL;
     free(req->messages_json);
@@ -823,6 +825,84 @@ static TernaryError parse_stream_options(const char **p, ChatRequest *req) {
     return TN_OK;
 }
 
+/* One structured-output constraint (vLLM): kind "regex" / "grammar" (a
+ * string), "choice" (an array of strings, kept as JSON text), or "json" (a
+ * schema object or its JSON text, to json_schema). `field` names it in an
+ * error. A second constraint of any kind makes the request invalid. */
+static TernaryError parse_guided(const char **p, ChatRequest *req, const char *kind, const char *field) {
+    skip_ws(p);
+    if (**p == 'n') { skip_value(p); return TN_OK; }   /* null: none */
+    if (++req->n_constraints > 1) {
+        invalid(req, field, "only one structured output constraint (response_format, structured_outputs "
+                            "or a guided_* field) may be given");
+        skip_value(p);
+        return TN_OK;
+    }
+    req->constraint_param = field;
+    if (strcmp(kind, "json") == 0) {
+        free(req->json_schema);
+        req->json_schema = **p == '"' ? parse_string_heap(p) : **p == '{' ? value_text_heap(p) : NULL;
+        if (!req->json_schema) {
+            invalid(req, field, "a json constraint must be a JSON schema object or its text");
+            skip_value(p);
+        }
+        return TN_OK;
+    }
+    int choice = strcmp(kind, "choice") == 0;
+    if (choice ? **p != '[' : **p != '"') {
+        invalid(req, field, choice ? "choice must be an array of strings" : "regex and grammar must be strings");
+        skip_value(p);
+        return TN_OK;
+    }
+    free(req->guided_text);
+    req->guided_text = choice ? value_text_heap(p) : parse_string_heap(p);
+    if (!req->guided_text) return TN_ERR_JSON_PARSE;
+    req->guided_kind = choice ? GUIDED_CHOICE : strcmp(kind, "regex") == 0 ? GUIDED_REGEX : GUIDED_GRAMMAR;
+    return TN_OK;
+}
+
+/* "structured_outputs": {"regex" | "choice" | "grammar" | "json" |
+ * "json_object": ...}, plus options davros does not need
+ * (disable_any_whitespace, ...), which are ignored; "structural_tag" is
+ * refused. */
+static TernaryError parse_structured_outputs(const char **p, ChatRequest *req) {
+    skip_ws(p);
+    if (**p != '{') {
+        if (**p != 'n') invalid(req, "structured_outputs", "structured_outputs must be an object");
+        skip_value(p);
+        return TN_OK;
+    }
+    (*p)++;
+    while (**p && **p != '}') {
+        skip_ws(p);
+        if (**p == '}') break;
+        char k[64];
+        if (!parse_string(p, k, sizeof(k))) return TN_ERR_JSON_PARSE;
+        if (!expect_char(p, ':')) return TN_ERR_JSON_PARSE;
+        skip_ws(p);
+        if (strcmp(k, "regex") == 0 || strcmp(k, "choice") == 0 || strcmp(k, "grammar") == 0 ||
+            strcmp(k, "json") == 0) {
+            TernaryError e = parse_guided(p, req, k, "structured_outputs");
+            if (e != TN_OK) return e;
+        } else if (strcmp(k, "json_object") == 0) {
+            int b = parse_bool(p);
+            if (b == 1 && ++req->n_constraints > 1)
+                invalid(req, "structured_outputs", "only one structured output constraint may be given");
+            if (b == 1) { req->json_mode = true; req->set_mask |= CHAT_SET_JSON_MODE; }
+            if (b < 0) skip_value(p);
+        } else if (strcmp(k, "structural_tag") == 0) {
+            unsupported(req, "structured_outputs", "structured_outputs.structural_tag is not supported");
+            skip_value(p);
+        } else {
+            skip_value(p);
+        }
+        skip_ws(p);
+        if (**p == ',') (*p)++;
+    }
+    if (!expect_char(p, '}')) return TN_ERR_JSON_PARSE;
+    return TN_OK;
+}
+
 /*
  * Parse a raw JSON request body into *req.
  * req must have been initialised with chat_request_init() first.
@@ -1040,11 +1120,25 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
         } else if (strcmp(key, "stream_options") == 0) {
             TernaryError err = parse_stream_options(&p, req);
             if (err != TN_OK) return err;
+        } else if (strcmp(key, "structured_outputs") == 0) {
+            TernaryError err = parse_structured_outputs(&p, req);
+            if (err != TN_OK) return err;
+        } else if (strcmp(key, "guided_regex") == 0 || strcmp(key, "guided_choice") == 0 ||
+                   strcmp(key, "guided_grammar") == 0 || strcmp(key, "guided_json") == 0) {
+            static const char *const names[] = { "guided_regex", "guided_choice", "guided_grammar", "guided_json" };
+            const char *field = NULL;
+            for (int k = 0; k < 4; k++) if (strcmp(key, names[k]) == 0) field = names[k];
+            TernaryError err = parse_guided(&p, req, key + 7, field);
+            if (err != TN_OK) return err;
         } else if (strcmp(key, "response_format") == 0) {
             /* {"type": "json_object"}, {"type": "json_schema", "json_schema":
              * {...}}, or "text" (the default). */
             skip_ws(&p);
             int rf_schema = 0, rf_has_schema = 0;
+            /* A schema given before (guided_json, structured_outputs) is set
+             * aside, so a json_schema member here never replaces it. */
+            char *before = req->json_schema;
+            req->json_schema = NULL;
             if (*p == '{') {
                 p++;
                 while (*p && *p != '}') {
@@ -1057,7 +1151,8 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
                     if (strcmp(rf_key, "type") == 0) {
                         char type_val[32];
                         if (!parse_string(&p, type_val, sizeof(type_val))) return TN_ERR_JSON_PARSE;
-                        req->json_mode = (strcmp(type_val, "json_object") == 0);
+                        int jo = strcmp(type_val, "json_object") == 0;
+                        if (jo || req->n_constraints == 0) req->json_mode = jo;
                         req->set_mask |= CHAT_SET_JSON_MODE;
                         rf_schema = strcmp(type_val, "json_schema") == 0;
                         if (!req->json_mode && !rf_schema && strcmp(type_val, "text") != 0)
@@ -1081,8 +1176,19 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
              * round: the schema is only honoured with its type. */
             if (rf_schema && !rf_has_schema)
                 invalid(req, "response_format", "response_format json_schema needs a json_schema object");
-            if (!rf_schema) { free(req->json_schema); req->json_schema = NULL; }
-            else if (!req->json_schema) req->json_schema = strdup("{}");
+            if ((rf_schema || req->json_mode) && ++req->n_constraints > 1)
+                invalid(req, "response_format", "only one structured output constraint (response_format, "
+                                                "structured_outputs or a guided_* field) may be given");
+            /* The schema is honoured only with its type; otherwise the one
+             * set aside stays. */
+            if (rf_schema) {
+                if (!req->json_schema) req->json_schema = strdup("{}");
+                free(before);
+                req->constraint_param = "response_format";
+            } else {
+                free(req->json_schema);
+                req->json_schema = before;
+            }
         } else {
             skip_value(&p);
         }

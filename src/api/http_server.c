@@ -1537,6 +1537,12 @@ static void run_exclusive(EngineJob *job, void *ud) {
  * calls and results), and the reply is parsed in the template's format.
  * tool_choice "none" offers no tools (OpenAI: the model will not call one).
  * Returns 0, or 400 with *why. */
+/* The request's own constraint (json_schema, regex, choice, GBNF), as
+ * opposed to the grammar its tool calls make. */
+static int has_constraint(const ChatRequest *req) {
+    return req->json_schema || req->guided_kind != GUIDED_NONE;
+}
+
 static int chat_job_tools(ChatJob *cj, const char **why) {
     char *err = cj->why;
     size_t err_cap = sizeof(cj->why);
@@ -1564,8 +1570,9 @@ static int chat_job_tools(ChatJob *cj, const char **why) {
         cj->why_param = "tools";
         return 400;
     }
-    if (offer && (req->json_mode || req->json_schema)) {
-        *why = "tools cannot be combined with response_format json_object or json_schema";
+    if (offer && (req->json_mode || req->json_schema || req->guided_kind != GUIDED_NONE)) {
+        *why = "tools cannot be combined with a structured output constraint (response_format, "
+               "structured_outputs, guided_*)";
         cj->why_param = "tools";
         return 400;
     }
@@ -2428,7 +2435,9 @@ static int chat_out_grammar_failed(ChatOut *o) {
         if (o->ch[i].failed && o->ch[i].cj->job.stats.grammar_error[0])
             why = o->ch[i].cj->job.stats.grammar_error;
     if (!why) return 0;
-    const char *param = chat_head(o)->req.json_schema ? "response_format" : "tools";
+    const ChatRequest *hr = &chat_head(o)->req;
+    const char *param = has_constraint(hr) ? (hr->constraint_param ? hr->constraint_param : "response_format")
+                                           : "tools";
     char msg[256];
     snprintf(msg, sizeof(msg), "%s: %s during generation", param, why);
     int busy = strstr(why, "--grammar-memory-mb") != NULL;
@@ -2775,8 +2784,14 @@ typedef struct {
 
 static int pool_grammar(void *arg) {
     GrammarCall *gc = (GrammarCall *)arg;
-    if (gc->cj->req.json_schema) {
-        GrammarRef *r = grammar_ref_from_schema(gc->cj->req.json_schema, gc->err, sizeof(gc->err));
+    const ChatRequest *req = &gc->cj->req;
+    if (has_constraint(req)) {
+        char *err = gc->err;
+        size_t es = sizeof(gc->err);
+        GrammarRef *r = req->json_schema ? grammar_ref_from_schema(req->json_schema, err, es)
+                      : req->guided_kind == GUIDED_REGEX ? grammar_ref_from_regex(req->guided_text, err, es)
+                      : req->guided_kind == GUIDED_CHOICE ? grammar_ref_from_choices(req->guided_text, err, es)
+                      : grammar_ref_from_gbnf(strdup(req->guided_text), err, es);
         if (r) {
             gc->cj->grammar = r;
             gc->cj->job.gp.grammar = r->grammar;
@@ -2793,8 +2808,14 @@ static int pool_grammar(void *arg) {
  * tool_choice required / named) into cj->grammar, before admission.
  * Returns 0, 1 when refused (400 sent), or -1 when the pool is full (503
  * sent). */
+static const char *constraint_name(const ChatRequest *req) {
+    return req->json_schema ? "json schema" : req->guided_kind == GUIDED_REGEX ? "regex"
+         : req->guided_kind == GUIDED_CHOICE ? "choice" : "grammar";
+}
+
 static int chat_job_grammar(Conn *c, ChatJob *cj, const char *extra_headers) {
-    if (!cj->req.json_schema && !cj->tool_fmt) return 0;
+    int own = has_constraint(&cj->req);
+    if (!own && !cj->tool_fmt) return 0;
     GrammarCall gc;
     memset(&gc, 0, sizeof(gc));
     gc.cj = cj;
@@ -2802,11 +2823,14 @@ static int chat_job_grammar(Conn *c, ChatJob *cj, const char *extra_headers) {
      * builds its vocabulary trie (tens of ms), which then is not done on
      * the device thread. */
     if (run_on_pool(pool_grammar, &gc) != 0) { (void)pool_busy(c, extra_headers); return -1; }
-    if (cj->req.json_schema ? !cj->grammar : gc.failed_tools) {
+    if (own ? !cj->grammar : gc.failed_tools) {
         char why[320];
-        snprintf(why, sizeof(why), "%s: %s", cj->req.json_schema ? "response_format json_schema" : "tools", gc.err);
+        const char *param = own ? cj->req.constraint_param : "tools";
+        if (!param) param = "response_format";
+        snprintf(why, sizeof(why), "%s %s: %s", param, own ? constraint_name(&cj->req) : "", gc.err);
+        if (!own) snprintf(why, sizeof(why), "tools: %s", gc.err);
         if (strstr(gc.err, "--grammar-memory-mb")) send_error_ex(c, 429, why, extra_headers);   /* the server's, not the request's */
-        else send_invalid(c, cj->req.json_schema ? "response_format" : "tools", why, extra_headers);
+        else send_invalid(c, param, why, extra_headers);
         return 1;
     }
     return 0;

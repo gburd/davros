@@ -27,6 +27,12 @@ GrammarRef *grammar_ref_from_gbnf(char *text, char *err, size_t err_size);
  * limit). */
 GrammarRef *grammar_ref_from_schema(const char *schema_json, char *err, size_t err_size);
 
+/* A vLLM regex (sampling/regex_gbnf.h, matched whole) or a choice list
+ * (choices_json: a JSON array of strings) as a compiled grammar. NULL with
+ * the reason in err (the unsupported regex feature, a non-string choice). */
+GrammarRef *grammar_ref_from_regex(const char *pattern, char *err, size_t err_size);
+GrammarRef *grammar_ref_from_choices(const char *choices_json, char *err, size_t err_size);
+
 GrammarRef *grammar_ref_retain(GrammarRef *r);
 void grammar_ref_release(GrammarRef *r);   /* NULL is fine */
 

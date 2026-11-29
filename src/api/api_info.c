@@ -258,6 +258,9 @@ char *api_config_json(const ApiContext *ctx) {
     jb_key(&jb, "features"); jb_raw(&jb, "{");
     jb_key(&jb, "json_mode"); jb_bool(&jb, 1);
     jb_raw(&jb, ","); jb_key(&jb, "json_schema"); jb_bool(&jb, 1);
+    /* vLLM's structured_outputs kinds (and the guided_* fields) the grammar engine runs. */
+    jb_raw(&jb, ","); jb_key(&jb, "structured_outputs");
+    jb_raw(&jb, "[\"json\",\"json_object\",\"regex\",\"choice\",\"grammar\"]");
     jb_raw(&jb, ","); jb_key(&jb, "tools");
     jb_bool(&jb, ctx && ctx->tok && tool_template_reads_tools(ctx->tok->chat_template));
     jb_raw(&jb, ","); jb_key(&jb, "watermark"); jb_bool(&jb, 1);

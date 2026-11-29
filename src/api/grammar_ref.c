@@ -4,6 +4,7 @@
 #include "api/grammar_ref.h"
 #include "api/json_schema.h"
 #include "api/json_value.h"
+#include "sampling/regex_gbnf.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +41,29 @@ GrammarRef *grammar_ref_from_schema(const char *schema_json, char *err, size_t e
     json_value_free(schema);
     if (!text) return NULL;
     return grammar_ref_from_gbnf(text, err, err_size);
+}
+
+GrammarRef *grammar_ref_from_regex(const char *pattern, char *err, size_t err_size) {
+    char *text = regex_to_gbnf(pattern, err, err_size);
+    return text ? grammar_ref_from_gbnf(text, err, err_size) : NULL;
+}
+
+GrammarRef *grammar_ref_from_choices(const char *choices_json, char *err, size_t err_size) {
+    char jerr[128];
+    JsonValue *v = json_value_parse(choices_json, strlen(choices_json), NULL, jerr, sizeof(jerr));
+    const char **list = v && v->type == JV_ARR && v->n > 0 ? (const char **)calloc((size_t)v->n, sizeof(char *)) : NULL;
+    int ok = list != NULL;
+    for (int i = 0; ok && i < v->n; i++) {
+        ok = v->v[i].type == JV_STR;
+        list[i] = ok ? v->v[i].s : NULL;
+    }
+    char *text = ok ? choice_to_gbnf(list, v->n, err, err_size) : NULL;
+    if (!ok && err && err_size)
+        snprintf(err, err_size, v && v->type == JV_ARR && v->n == 0 ? "choice is an empty list"
+                                                                   : "choice must be an array of strings");
+    free(list);
+    json_value_free(v);
+    return text ? grammar_ref_from_gbnf(text, err, err_size) : NULL;
 }
 
 GrammarRef *grammar_ref_retain(GrammarRef *r) {
