@@ -21,6 +21,8 @@
  * layers), or all (the whole model on the GPU, which auto must keep). */
 #define GPU_LAYERS_UNSET (-1)
 #define GPU_LAYERS_ALL   (-2)
+#define CPU_MOE_UNSET    (-1)
+#define CPU_MOE_ALL      (1 << 30)
 
 // CLI Arguments Structure
 typedef struct {
@@ -216,6 +218,11 @@ typedef struct {
     const char *placement;     /* --placement auto|single|data|layers (NULL = auto) */
     int         tensor_parallel; /* --tensor-parallel <N>: GPUs a tensor-parallel group (1: none) */
     bool  placement_reprobe;   /* --placement-reprobe: measure again, not the cached decision */
+    /* --cpu-moe / --n-cpu-moe N (llama.cpp's names): the routed experts of
+     * the first N layers (all: CPU_MOE_ALL) run on the CPU, the rest of the
+     * model on the GPU --device (the MoE split, ROADMAP 5.4). CPU_MOE_UNSET:
+     * not given (auto may choose the split). */
+    int   cpu_moe;
     char  *kv_offload_dir;     /* --kv-offload <dir>: disk-backed KV (Phase 31) */
     float  kv_ram_fraction;    /* --kv-ram-fraction <f>: KV RAM budget (0=0.60) */
     int    prompt_cache_mb;    /* --prompt-cache-mb <N>: Phase 26 store (256)   */

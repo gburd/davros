@@ -222,6 +222,8 @@ struct VkModel {
     int trh_used;                         /* a matmul of this step read trh */
     int tr_rot_next;
     uint32_t tr_rpw;                      /* trellis_mv's weight rows per block */
+    const DvHostFfn *host;                /* the MoE split: layers whose FFN the host runs (NULL: none) */
+    int gpu_moe;                          /* some layer's experts run on the GPU (moe_* pipelines exist) */
     size_t device_bytes;
 };
 
@@ -262,13 +264,21 @@ static int expert_type(int gguf) {
     }
 }
 
+/* Whether layer l's FFN is the host's (the MoE split, DvHostFfn). */
+static int host_layer(const unsigned char *host, int l) { return host && host[l]; }
+
 /* Why a MoE model cannot run on the GPU, or NULL: routed experts in every
- * layer (Mixtral, Qwen3-MoE), no shared experts or leading dense layers
- * (DeepSeek), at most MOE_MAXK picks of MOE_MAXE experts, expert types the
- * shaders read. */
-static const char *moe_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc) {
-    if (mc->n_shared_experts > 0 || mc->first_k_dense_replace > 0)
-        return "shared experts and leading dense layers are not on the GPU path yet";
+ * layer (Mixtral, Qwen3-MoE), no leading dense layers (DeepSeek), and for
+ * the layers whose experts stay on the GPU (host: the layers the host runs
+ * the FFN of, NULL: none) no shared experts, at most MOE_MAXK picks of
+ * MOE_MAXE experts, expert types the shaders read. */
+static const char *moe_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                                 const unsigned char *host) {
+    if (mc->first_k_dense_replace > 0) return "leading dense layers are not on the GPU path yet";
+    int gpu_moe = 0;
+    for (int l = 0; l < cfg->n_layers; l++) gpu_moe += !host_layer(host, l);
+    if (!gpu_moe) return NULL;
+    if (mc->n_shared_experts > 0) return "shared experts are not on the GPU path yet";
     if (mc->num_experts_per_tok > MOE_MAXK || mc->num_experts > MOE_MAXE || mc->num_experts_per_tok < 1)
         return "more experts per token than the GPU router takes";
     /* Routing moe_route.comp does not do (GPT-OSS, Llama 4, DeepSeek-V3),
@@ -288,6 +298,7 @@ static const char *moe_supported(const Config *cfg, const TransformerWeights *w,
         return "experts not in the GGUF stacked layout";
     if (mc->expert_hidden_dim % 32) return "expert width not a multiple of 32";
     for (int l = 0; l < cfg->n_layers; l++) {
+        if (host_layer(host, l)) continue;
         int a = w->expert_w13_quant_per_layer[l], b = w->expert_w2_quant_per_layer[l];
         if (expert_type(a) < 0 || expert_type(b) < 0)
             return "only F32, F16, Q8_0, Q4_K and Q6_K expert weights run on the GPU so far";
@@ -298,15 +309,21 @@ static const char *moe_supported(const Config *cfg, const TransformerWeights *w,
 }
 
 const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc) {
+    return vk_model_supported_split(cfg, w, mc, NULL);
+}
+
+const char *vk_model_supported_split(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                                     const unsigned char *host) {
     if (!cfg || !w) return "no model";
     if (!g_host) return "the Vulkan module was not given the host's helpers";
     if (w->q35_is_q2_0_model || (mc && (moe_is_recurrent(mc) || mc->has_mla || mc->has_linear_attn ||
                                          mc->is_ssm)))
         return "only attention models with dense or routed-expert FFNs run on the GPU";
     if (mc && mc->is_moe) {
-        const char *why = moe_supported(cfg, w, mc);
+        const char *why = moe_supported(cfg, w, mc, host);
         if (why) return why;
     }
+    if (host && !(mc && mc->is_moe)) return "the host runs only routed-expert FFNs";
     if (w->layers_are_ternary || w->wcls_is_ternary) return "ternary weights run on the CPU only";
     if (cfg->is_encoder) return "encoder models run through vk_enc_create, not as parts";
     /* An independent head width comes with the QK-norm attention (Qwen3:
@@ -819,6 +836,14 @@ static size_t kv_sixteenths(int kvt) {
     return kvt == VK_KV_F32 ? 64 : kvt == VK_KV_F16 ? 32 : 17;
 }
 
+/* Whether any MoE layer of [l0, l1) keeps its experts on the GPU (the
+ * MoE pipelines and scratch are made only then). */
+static int gpu_experts(const VkModel *m, int l0, int l1) {
+    for (int l = l0; m->ne > 0 && l < l1; l++)
+        if (!host_layer(m->host ? m->host->layers : NULL, l)) return 1;
+    return 0;
+}
+
 VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                          int n_slots, int max_seq, int max_rows, char *err, size_t err_cap) {
     return vk_model_create_range(vk, cfg, w, mc, 0, cfg ? cfg->n_layers : 0, n_slots, max_seq, max_rows,
@@ -828,7 +853,14 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
 VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                                int l0, int l1, int n_slots, int max_seq, int max_rows, int kv,
                                char *err, size_t err_cap) {
-    if (!vk || !cfg || !w || l0 < 0 || l0 >= l1 || l1 > cfg->n_layers) {
+    return vk_model_create_split(vk, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, kv, NULL, err,
+                                 err_cap);
+}
+
+VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                               int l0, int l1, int n_slots, int max_seq, int max_rows, int kv,
+                               const DvHostFfn *host, char *err, size_t err_cap) {
+    if (!vk || !cfg || !w || l0 < 0 || l0 >= l1 || l1 > cfg->n_layers || (host && (!host->layers || !host->run))) {
         if (err && err_cap) snprintf(err, err_cap, "bad layer range %d-%d", l0, l1 - 1);
         return NULL;
     }
@@ -838,9 +870,14 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
         if (err && err_cap) snprintf(err, err_cap, "this model needs its MoEConfig (DvPartSpec.mc)");
         return NULL;
     }
+    const char *why = host ? vk_model_supported_split(cfg, w, mc, host->layers) : NULL;
+    if (why) {
+        if (err && err_cap) snprintf(err, err_cap, "%s", why);
+        return NULL;
+    }
     VkModel *m = (VkModel *)calloc(1, sizeof(*m));
     if (!m) return NULL;
-    m->vk = vk; m->cfg = cfg; m->w = w;
+    m->vk = vk; m->cfg = cfg; m->w = w; m->host = host;
     m->n_slots = n_slots; m->max_seq = max_seq; m->max_rows = max_rows;
     m->dim = cfg->dim; m->hidden = cfg->hidden_dim; m->nq = cfg->n_heads; m->nk = cfg->n_kv_heads;
     m->hd = head_width(cfg, mc); m->kv_dim = m->hd * m->nk; m->vocab = cfg->vocab_size;
@@ -1047,7 +1084,8 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
     m->p_silu   = vk_pipe_new(vk, VKS_SILU_MUL, VKS_SILU_MUL_LEN, 24, local, 1);
     m->p_qk_norm = vk_pipe_new(vk, VKS_QK_NORM, VKS_QK_NORM_LEN, (uint32_t)sizeof(PQkNorm), local, 1);
     vk_pipe_set_name(m->p_qk_norm, "qk_norm");
-    if (m->ne > 0) {
+    m->gpu_moe = gpu_experts(m, l0, l1);
+    if (m->gpu_moe) {
         m->p_moe_route = vk_pipe_new(vk, VKS_MOE_ROUTE, VKS_MOE_ROUTE_LEN, (uint32_t)sizeof(PMoeRoute), local, 1);
         m->p_moe_sort = vk_pipe_new(vk, VKS_MOE_SORT, VKS_MOE_SORT_LEN, (uint32_t)sizeof(PMoeSort), local, 1);
         m->p_moe_mm = vk_pipe_new(vk, VKS_MOE_MM, VKS_MOE_MM_LEN, (uint32_t)sizeof(PMoeMm), NULL, 0);
@@ -1109,7 +1147,9 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
         y->wk = upload_proj(m, y, 1, w->wk[l], w->wk_type[l], y->tk, dim, kvd);
         y->wv = upload_proj(m, y, 2, w->wv[l], w->wv_type[l], y->tv, dim, kvd);
         y->wo = upload_proj(m, y, 3, w->wo[l], w->wo_type[l], y->to, qd, dim);
-        if (m->ne > 0) {
+        if (m->ne > 0 && host_layer(m->host ? m->host->layers : NULL, l)) {
+            /* The MoE split: the host runs this layer's FFN from the mmap. */
+        } else if (m->ne > 0) {
             int g13 = w->expert_w13_quant_per_layer[l], g2 = w->expert_w2_quant_per_layer[l];
             y->te13 = expert_type(g13);
             y->te2 = expert_type(g2);
@@ -1194,7 +1234,7 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
             if (!m->trh) FAIL("out of device memory (trellis scratch)");
         }
     }
-    if (m->ne > 0) {
+    if (m->gpu_moe) {
         /* Per (row, pick) entry: the expert's hidden pair and its output. */
         size_t E = R * (size_t)m->top_k;
         m->rlog = scratch(m, R * (size_t)m->ne * 4);
@@ -1222,15 +1262,15 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
     if (m->last) {
         m->logits = scratch(m, (R < LOGIT_ROWS ? R : LOGIT_ROWS) * (size_t)m->vocab * 4);
         m->logits_host = vk_buf_new(vk, R * (size_t)m->vocab * 4, VK_BUF_READBACK);
-    } else {
-        m->hidden_host = vk_buf_new(vk, R * (size_t)dim * 4, VK_BUF_READBACK);
     }
+    /* The MoE split reads each host layer's rows back here too. */
+    if (!m->last || m->host) m->hidden_host = vk_buf_new(vk, R * (size_t)dim * 4, VK_BUF_READBACK);
     /* x rows, then pos, slot, attn_rows blocks (2 per row at most) and
      * attn's row map, R ints each but blocks. */
     m->meta = vk_buf_new(vk, R * (size_t)dim * 4 + 5 * R * 4, VK_BUF_UPLOAD);
     if (!m->freq || !m->kc || !m->vc || !m->x || !m->xb || !m->q || !m->k || !m->v || !m->att ||
         !m->hb || !m->hb2 || (m->last && (!m->logits || !m->logits_host)) ||
-        (!m->last && !m->hidden_host) || !m->meta)
+        ((!m->last || m->host) && !m->hidden_host) || !m->meta)
         FAIL("out of device memory (KV cache or scratch)");
     if (m->attn_kind == VK_ATTN_GQA && vk_model_set_attention(m, VK_ATTN_GQA) != 0)
         FAIL("out of device memory (attention scratch)");
@@ -1366,11 +1406,12 @@ static void mm(VkModel *m, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d,
 
 /* Whether every matmul of the part runs the same kernel at a and at b
  * rows: the weight types it holds (wt_mask), and the MoE router's f32
- * matvec up to 16 rows. */
+ * matvec up to 16 rows when the GPU routes. The host's experts give a row
+ * the same bits at any row count. */
 static int same_kernels(const VkModel *m, int a, int b) {
     for (int wt = WT_F32; wt <= WT_TR; wt++)
         if ((m->wt_mask >> wt & 1u) && mm_kernel(m, wt, a) != mm_kernel(m, wt, b)) return 0;
-    return m->ne == 0 || (a <= 16) == (b <= 16);
+    return !m->gpu_moe || (a <= 16) == (b <= 16);
 }
 
 int vk_model_same_kernel_rows(const VkModel *m, int rows) {
@@ -1541,22 +1582,28 @@ static void record_moe(VkModel *m, const Layer *y, int n) {
     vk_barrier(m->vk);
 }
 
-/* Records one step: the part's layers for n rows, then (last part) the
- * final norm and the classifier for the rows that want logits (gathered to
- * the front of xb), copied to logits_host, or (any other part) x copied to
- * hidden_host. Returns the number of logits or hidden rows. Everything it
+/* Records one step, or with the MoE split one segment of it: the part's
+ * layers from part layer `from` for n rows (x from meta's rows: the step's
+ * input, or the host's FFN output), then (last part) the final norm and
+ * the classifier for the rows that want logits (gathered to the front of
+ * xb), copied to logits_host, or (any other part) x copied to
+ * hidden_host. A layer whose FFN is the host's (m->host) ends the segment
+ * after its attention: x goes to hidden_host and *stop gets the layer
+ * (else -1). Returns the number of logits or hidden rows. Everything it
  * records besides buffer contents is a function of (n, want, split, chunk,
- * attn_kind): step_key names that set for the command-buffer cache. */
+ * attn_kind, from): step_key names that set for the command-buffer cache
+ * when from is 0 and the part has no host layers. */
 static int record_step(VkModel *m, int n, const unsigned char *want, int split, int chunk,
-                       uint64_t pos_addr, uint64_t slot_addr) {
+                       uint64_t pos_addr, uint64_t slot_addr, int from, int *stop) {
     const Config *cfg = m->cfg;
     int dim = m->dim, kvd = m->kv_dim, hid = m->hidden, qd = m->qd;
     float scale = 1.0f / sqrtf((float)m->hd);
+    *stop = -1;
     vk_copy(m->vk, m->meta, 0, m->x, 0, (size_t)n * dim * 4);
     vk_barrier(m->vk);
     m->trh_used = 0;
     static const int QKV[3] = { 0, 1, 2 }, O[1] = { 3 }, GU[2] = { 4, 6 }, DOWN[1] = { 5 };
-    for (int l = 0; l < m->n_layers; l++) {
+    for (int l = from; l < m->n_layers; l++) {
         Layer *y = &m->L[l];
         PRms pr = { vk_buf_addr(m->x), vk_buf_addr(y->rms_att), vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)n, cfg->rms_norm_eps };
         vk_dispatch(m->vk, m->p_rms, &pr, (uint32_t)n, 1, 1);
@@ -1618,6 +1665,11 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         tr_rotate(m, y, O, 1, m->att, qd, n);
         mmw(m, y, 3, y->wo, y->to, m->att, m->x, qd, dim, n, 1);    /* x += wo . att */
         vk_barrier(m->vk);
+        if (host_layer(m->host ? m->host->layers : NULL, m->l0 + l)) {
+            vk_copy(m->vk, m->x, 0, m->hidden_host, 0, (size_t)n * dim * 4);
+            *stop = l;
+            return n;
+        }
         PRms pf = { vk_buf_addr(m->x), vk_buf_addr(y->rms_ffn), vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)n, cfg->rms_norm_eps };
         vk_dispatch(m->vk, m->p_rms, &pf, (uint32_t)n, 1, 1);
         vk_barrier(m->vk);
@@ -1730,6 +1782,33 @@ int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const 
     return vk_model_forward_begin_x(m, tokens, NULL, pos, slot, want, n, fence_fd);
 }
 
+/* A step of a MoE split part (m->host): one segment per host layer, each
+ * submitted and waited for on this thread, then the host's FFN of that
+ * layer on the rows read back (DvHostFfn.run, in place) and written to
+ * meta for the next segment; the last segment (the layers after the last
+ * host layer, and the head) is submitted as any step and its fence
+ * returned. Segments are recorded every time (they are short).
+ * shortcut: the GPU idles while the host runs the experts and the host
+ * while the GPU runs attention; two groups interleaved would overlap them
+ * (docs/design/moe-split.md), worth it when attention is a larger share. */
+static int forward_split(VkModel *m, int n, const unsigned char *want, int split, int chunk,
+                         uint64_t pos_addr, uint64_t slot_addr, int *fence_fd) {
+    float *xh = (float *)vk_buf_map(m->hidden_host), *xin = (float *)vk_buf_map(m->meta);
+    int from = 0, stop = -1, nw = n;
+    for (;;) {
+        if (vk_begin(m->vk) != 0) return -1;
+        nw = record_step(m, n, want, split, chunk, pos_addr, slot_addr, from, &stop);
+        if (stop < 0) break;
+        if (vk_submit_wait(m->vk) != 0 || m->host->run(m->host->ud, m->l0 + stop, xh, n) != 0) return -1;
+        memcpy(xin, xh, (size_t)n * m->dim * 4);
+        from = stop + 1;
+    }
+    if (vk_submit_async(m->vk, fence_fd) != 0) return -1;
+    m->pending_nw = nw;
+    m->pending_fd = *fence_fd >= 0;
+    return 0;
+}
+
 int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, const int *pos,
                              const int *slot, const unsigned char *want, int n, int *fence_fd) {
     *fence_fd = -1;
@@ -1777,11 +1856,12 @@ int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, cons
     }
     /* Steps where every row wants logits (decode) recur with the same
      * recording: replay it instead of recording 400 dispatches again. */
+    if (m->host) return forward_split(m, n, want, split, chunk, pos_addr, slot_addr, fence_fd);
     uint64_t key = m->n_blocks > 0 ? 0 : step_key(m, n, want, split, chunk);
     int rep = vk_begin_cached(m->vk, key);
     if (rep < 0) return -1;
-    int nw = n;
-    if (rep == 0) nw = record_step(m, n, want, split, chunk, pos_addr, slot_addr);
+    int nw = n, stop;
+    if (rep == 0) nw = record_step(m, n, want, split, chunk, pos_addr, slot_addr, 0, &stop);
     if (vk_submit_async(m->vk, fence_fd) != 0) return -1;
     m->pending_nw = nw;
     m->pending_fd = *fence_fd >= 0;

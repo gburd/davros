@@ -80,7 +80,7 @@ static int place_n(Placement *pl, const DvBackendOps *ops, int l0, int l1, int s
     DvDevice *d = ops->open(dev_index(ops), err, sizeof(err));
     if (!d) { printf("  (%s: %s)\n", ops->name, err); return -1; }
     const char *why = ops->supported(d, &M.config, &M.weights, &M.moe_config);
-    DvPartSpec spec = { l0, l1, slots, SEQ, ROWS, &M.moe_config };
+    DvPartSpec spec = { l0, l1, slots, SEQ, ROWS, &M.moe_config, NULL };
     DvPart *p = why ? NULL : ops->part_create(d, &M.config, &M.weights, &spec, err, sizeof(err));
     if (!p) {
         printf("  (%s layers %d-%d: %s)\n", ops->name, l0, l1 - 1, why ? why : err);
@@ -242,7 +242,7 @@ static void test_kv_bytes(const DvBackendOps *ops, int l0, int l1, const char *w
     if (!d) { printf("  (%s: %s) KV size check skipped\n", ops->name, err); return; }
     size_t mem[2] = { 0, 0 };
     for (int i = 0; i < 2; i++) {
-        DvPartSpec spec = { l0, l1, 2, SEQ << i, ROWS, &M.moe_config };
+        DvPartSpec spec = { l0, l1, 2, SEQ << i, ROWS, &M.moe_config, NULL };
         DvPart *p = ops->part_create(d, &M.config, &M.weights, &spec, err, sizeof(err));
         if (p) mem[i] = ops->part_memory(p);
         ops->part_free(p);

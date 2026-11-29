@@ -1,0 +1,64 @@
+#ifndef DAVROS_ENGINE_HOST_FFN_H
+#define DAVROS_ENGINE_HOST_FFN_H
+
+/*
+ * engine/host_ffn: the host's half of the MoE split (ROADMAP 5.4,
+ * docs/design/moe-split.md). A GPU part runs attention and the dense parts
+ * of every layer it holds, and hands the hidden states of each
+ * routed-expert layer it was told to leave on the host to HostFfn's run
+ * callback (DvHostFfn, backend/backend.h), which adds that layer's FFN
+ * (RMSNorm, router, the picked experts, a shared expert, the residual)
+ * with the CPU's own batched kernels (ffn_forward_batch). Those experts'
+ * weights stay in the model's mmap: they never take device memory.
+ *
+ * The callback runs on the GPU part's device thread, inside its begin, and
+ * dispatches on the SIMD pool it was made with. That thread must be the
+ * pool's only dispatcher while it runs: no CPU part may run beside the GPU
+ * part on another thread (the CLI makes the split a single GPU part).
+ *
+ * Each row gets the bits the CPU's batched FFN gives it whatever the
+ * step's other rows (moe_ffn_forward_rows), so the split's text depends on
+ * the GPU's attention kernels only.
+ */
+
+#include "backend/backend.h"
+#include "core/config.h"
+#include "core/moe_config.h"
+#include "core/run_state.h"
+#include "core/weights.h"
+#include "speculative/spec_scratch.h"
+#include "threading/thread_pool.h"
+
+typedef struct {
+    DvHostFfn                 ffn;      /* what DvPartSpec.host_ffn points at */
+    unsigned char            *layers;   /* [n_layers] ffn.layers */
+    const Config             *cfg;
+    const TransformerWeights *w;
+    const MoEConfig          *mc;
+    ThreadPool               *tp;
+    SpecBatchScratch          sb;       /* max_rows rows of scratch */
+    RunState                  rs;       /* one-row scratch for a layer without fused kernels */
+    int                       max_rows;
+    /* Layer runs and the seconds inside them, since init: the device
+     * thread writes them, others read them as a rough figure (logs). */
+    unsigned long long        calls;
+    double                    secs;
+} HostFfn;
+
+/* Sets up h to run the FFN of the routed-expert layers among the model's
+ * first n_first layers (llama.cpp's --n-cpu-moe N; n_first >= n_layers:
+ * every MoE layer, --cpu-moe). max_rows: the most rows a step holds.
+ * Returns 0, or -1 on bad arguments or out of memory (h is then empty and
+ * host_ffn_free is safe). The model and tp must outlive h. */
+int  host_ffn_init(HostFfn *h, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                   ThreadPool *tp, int max_rows, int n_first);
+void host_ffn_free(HostFfn *h);
+
+/* The layers whose FFN h runs. */
+int  host_ffn_count(const HostFfn *h);
+
+/* NULL when the host can run the FFN of this model's routed-expert layers
+ * for a device part (a MoE model the batch core serves), else why not. */
+const char *host_ffn_model_ok(const TransformerWeights *w, const MoEConfig *mc);
+
+#endif /* DAVROS_ENGINE_HOST_FFN_H */

@@ -186,6 +186,12 @@ void print_usage(const char *prog_name) {
     printf("                      as the pipeline). Default 1 (layers only).\n");
     printf("  --placement-reprobe With --placement auto: measure the devices again instead\n");
     printf("                      of using the cached choice, and cache the new one.\n");
+    printf("  --cpu-moe           With a GPU --device and a MoE model: the routed experts of\n");
+    printf("                      every layer run on the CPU from the mapped file, attention\n");
+    printf("                      and everything else on the GPU (the MoE split; auto picks\n");
+    printf("                      it for a MoE model that does not fit the GPU).\n");
+    printf("  --n-cpu-moe <n>     The same for the experts of the first n layers only; the\n");
+    printf("                      other layers' experts go on the GPU (Vulkan only).\n");
     printf("  --list-devices      List the Vulkan, CUDA, HIP and OpenVINO devices and exit.\n");
     printf("  --gpu-attention <k> GPU attention kernel: head (default; one workgroup per\n");
     printf("                      query head) | gqa (one per KV head: K/V read once per\n");
@@ -704,6 +710,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->kv_ram_fraction = 0.0f;
     args->gpu_layers = GPU_LAYERS_UNSET;
     args->tensor_parallel = 1;
+    args->cpu_moe = CPU_MOE_UNSET;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
@@ -872,6 +879,17 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->tensor_parallel = (int)n;
         } else if (strcmp(argv[i], "--placement-reprobe") == 0) {
             args->placement_reprobe = true;
+        } else if (strcmp(argv[i], "--cpu-moe") == 0) {
+            args->cpu_moe = CPU_MOE_ALL;
+        } else if (strcmp(argv[i], "--n-cpu-moe") == 0 && i + 1 < argc) {
+            const char *v = argv[++i];
+            char *end = NULL;
+            long n = strtol(v, &end, 10);
+            if (end == v || *end != '\0' || n < 0 || n > 1000000) {
+                fprintf(stderr, "Error: --n-cpu-moe must be a number of layers (0 or more)\n");
+                return TN_ERR_INVALID_CONFIG;
+            }
+            args->cpu_moe = (int)n;
         } else if (strcmp(argv[i], "--placement") == 0 && i + 1 < argc) {
             args->placement = argv[++i];
             if (strcmp(args->placement, "auto") != 0 && strcmp(args->placement, "single") != 0 &&
@@ -1444,6 +1462,17 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     if (args->tensor_parallel > 1 && (!args->device || !strchr(args->device, ','))) {
         fprintf(stderr, "Error: --tensor-parallel %d needs a --device list of that many GPUs or "
                 "more (cuda:0,cuda:1,...)\n", args->tensor_parallel);
+        return TN_ERR_INVALID_CONFIG;
+    }
+    if (args->cpu_moe != CPU_MOE_UNSET && (!args->device || strcmp(args->device, "cpu") == 0 ||
+                                           strchr(args->device, ','))) {
+        fprintf(stderr, "Error: --cpu-moe and --n-cpu-moe split a MoE model between the CPU and one GPU "
+                "--device; give --device vulkan or cuda\n");
+        return TN_ERR_INVALID_CONFIG;
+    }
+    if (args->cpu_moe != CPU_MOE_UNSET && args->gpu_layers != GPU_LAYERS_UNSET && args->gpu_layers != GPU_LAYERS_ALL) {
+        fprintf(stderr, "Error: --cpu-moe and --n-cpu-moe keep every layer's attention on the GPU; drop "
+                "--gpu-layers\n");
         return TN_ERR_INVALID_CONFIG;
     }
 

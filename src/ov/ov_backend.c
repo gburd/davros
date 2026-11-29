@@ -903,6 +903,7 @@ static const DvBackendOps g_ops = {
     ovb_prefill_begin, ovb_prefill_end,
     NULL,                            /* part_fixed_bytes: a prefill device keeps no KV */
     NULL, NULL, NULL, NULL,          /* no tensor parallel */
+    NULL,                            /* no MoE split */
 };
 
 #if defined(_WIN32)

@@ -80,6 +80,17 @@ const char *cu_model_supported(const Config *cfg, const TransformerWeights *w, c
  * err. cfg, w, mc and d must outlive the model. */
 CuModel *cu_model_create(CuDev *d, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                          int l0, int l1, int n_slots, int max_seq, int max_rows, char *err, size_t err_cap);
+/* The MoE split (DvHostFfn): routed experts never run on the
+ * device, so a MoE model needs every MoE layer marked in host (NULL:
+ * none). */
+const char *cu_model_supported_split(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                                     const unsigned char *host);
+/* cu_model_create with the FFN of each layer marked in host->layers run on
+ * the host, inside cu_model_begin (host->run on the calling thread); those
+ * FFN weights are not uploaded. host (NULL: none) must outlive the model. */
+CuModel *cu_model_create_split(CuDev *d, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                               int l0, int l1, int n_slots, int max_seq, int max_rows, const DvHostFfn *host,
+                               char *err, size_t err_cap);
 void cu_model_free(CuModel *m);
 /* The device memory the part holds: each of its allocations (one arena,
  * the K and V caches, the dequant scratch, each F16 copy) in whole 2 MiB

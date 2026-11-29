@@ -38,6 +38,7 @@ typedef struct {
     /* --tensor-parallel: devices per tensor-parallel group (1 or 0: none);
      * a --device list is taken in runs of this many, one part each. */
     int         tp;
+    int         cpu_moe;        /* --cpu-moe / --n-cpu-moe (CPU_MOE_*, cli/args.h) */
 } DeviceSetupOptions;
 
 /* The most devices of one --device list (ROADMAP 5.6). */

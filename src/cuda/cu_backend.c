@@ -54,13 +54,26 @@ static DvPart *cb_part_create(DvDevice *d, const Config *cfg, const TransformerW
     }
     CbPart *p = (CbPart *)calloc(1, sizeof(*p));
     if (!p) return NULL;
-    p->m = cu_model_create(dev(d), cfg, w, spec->mc, spec->l0, spec->l1, spec->n_slots,
-                           spec->max_seq, spec->max_rows, err, err_cap);
+    p->m = cu_model_create_split(dev(d), cfg, w, spec->mc, spec->l0, spec->l1, spec->n_slots,
+                                 spec->max_seq, spec->max_rows, spec->host_ffn, err, err_cap);
     if (!p->m) {
         free(p);
         return NULL;
     }
     return (DvPart *)(void *)p;
+}
+
+/* Every routed-expert layer's FFN on the host (the MoE split). */
+static const char *cb_host_ffn_supported(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
+                                         const MoEConfig *mc) {
+    (void)d;
+    if (!cfg || !mc || !mc->is_moe) return "not a routed-expert (MoE) model";
+    unsigned char *host = (unsigned char *)calloc((size_t)cfg->n_layers, 1);
+    if (!host) return "out of memory";
+    for (int l = 0; l < cfg->n_layers; l++) host[l] = moe_layer_is_moe(mc, l);
+    const char *why = cu_model_supported_split(cfg, w, mc, host);
+    free(host);
+    return why;
 }
 
 static DvPart *cb_part_create_tp(DvDevice *const *d, int n, const Config *cfg,
@@ -188,6 +201,7 @@ static const DvBackendOps g_ops = {
     NULL, NULL,   /* no prefill ops */
     cb_part_fixed_bytes,
     cb_tp_supported, cb_part_create_tp, cb_tp_fixed_bytes, cb_tp_kv_bytes_per_pos,
+    cb_host_ffn_supported,
 };
 
 __attribute__((visibility("default")))

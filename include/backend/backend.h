@@ -46,7 +46,7 @@
  * structs the ops read (Config, TransformerWeights, MoEConfig, and the
  * encoder's) change far more often than anyone would bump this: DvBuild
  * and DvHost's encoder sizes cover them. */
-#define DV_BACKEND_ABI 12
+#define DV_BACKEND_ABI 13
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -123,6 +123,20 @@ typedef struct {
     int (*kv_type)(void);
 } DvHost;
 
+/* The MoE split (docs/design/moe-split.md): the host runs the
+ * FFN of some layers, the device the rest of the part. For each layer l
+ * of the part with layers[l] set, the device runs l's attention (its
+ * residual add included), then hands the step's hidden states x [n][dim]
+ * to run(ud, l, x, n), which adds the layer's FFN (norm, router, experts)
+ * into x in place, and goes on from that x. run is called on the thread
+ * that called begin, inside begin, once per such layer in layer order;
+ * it returns 0, or -1 to fail the step (begin then returns -1). */
+typedef struct {
+    const unsigned char *layers;   /* [the model's n_layers] 1: the host runs layer l's FFN */
+    int  (*run)(void *ud, int layer, float *x, int n);
+    void  *ud;
+} DvHostFfn;
+
 /* The layer range a DvPart holds and the batch shape it serves. */
 typedef struct {
     int l0, l1;          /* layers [l0, l1); 0 <= l0 < l1 <= cfg->n_layers */
@@ -133,6 +147,11 @@ typedef struct {
      * reads of it: the head width when it differs from dim/n_heads (Qwen3),
      * whether attention has a per-head QK-norm, the experts. ABI 5. */
     const MoEConfig *mc;
+    /* NULL: the device runs every layer whole. Else the layers whose FFN
+     * the host runs (DvHostFfn); set only when the backend's
+     * host_ffn_supported accepted the model. Must outlive the part.
+     * Same ABI as host_ffn_supported. */
+    const DvHostFfn *host_ffn;
 } DvPartSpec;
 
 /* One step's rows. Exactly one of tokens (l0 == 0) and x (l0 > 0) is set. */
@@ -310,6 +329,14 @@ typedef struct DvBackendOps {
                              int rank, int n);
     size_t (*tp_kv_bytes_per_pos)(const Config *cfg, const MoEConfig *mc, int l0, int l1, int rank,
                                   int n);
+
+    /* The MoE split (ABI 13; NULL where the backend has none): NULL when
+     * the device can run this model with the FFN of every routed-expert
+     * layer on the host (DvPartSpec.host_ffn), else why not. When the
+     * device also runs experts itself (supported() accepts the model), a
+     * part may leave some MoE layers' FFN on the device. */
+    const char *(*host_ffn_supported)(const DvDevice *d, const Config *cfg,
+                                      const TransformerWeights *w, const MoEConfig *mc);
 } DvBackendOps;
 
 /* 1 when ops' table (a module of an older ABI may have a shorter one)

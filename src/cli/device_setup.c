@@ -9,6 +9,7 @@
 
 #include "backend/cpu_backend.h"
 #include "distributed/dist_plan.h"
+#include "engine/host_ffn.h"
 #include "engine/prefill_dev.h"
 #include "kv_cache/kv_strategy.h"
 #include "core/bw_cache.h"
@@ -162,6 +163,8 @@ void device_teardown(ApiContext *ctx) {
     }
     ctx->n_parts = 0;
     if (ctx->server_config.isolate_engine) dv_isolate_stop();
+    host_ffn_free(&ctx->moe_split);
+    ctx->moe_split_n = 0;
     ctx->multi_device = 0;
     ctx->gpu_ops = NULL;
     ctx->gpu_dev = NULL;
@@ -172,6 +175,8 @@ void device_teardown(ApiContext *ctx) {
 /* Places layers [spec->l0, spec->l1) on the opened device d as the next
  * part; the part list owns d from here on (closed with it). On failure d is
  * closed. */
+static void register_part(ApiContext *ctx, const DvBackendOps *ops, DvDevice *d, const DvPartSpec *spec,
+                          DvPart *p);
 static int add_part(ApiContext *ctx, const DvBackendOps *ops, DvDevice *d, const Config *cfg,
                     const TransformerWeights *w, const DvPartSpec *spec, const char *device) {
     char err[256] = "";
@@ -182,13 +187,19 @@ static int add_part(ApiContext *ctx, const DvBackendOps *ops, DvDevice *d, const
         ops->close(d);
         return -1;
     }
+    register_part(ctx, ops, d, spec, p);
+    return 0;
+}
+
+/* p (layers spec->l0 .. on d) as the next part; the part list owns d. */
+static void register_part(ApiContext *ctx, const DvBackendOps *ops, DvDevice *d, const DvPartSpec *spec,
+                          DvPart *p) {
     int i = ctx->n_parts++;
     ctx->parts_slots = spec->n_slots;
     ctx->part_l0[i] = spec->l0;
     ctx->part_ops[i] = ops;
     ctx->part_dev[i] = d;
     ctx->parts[i] = p;
-    return 0;
 }
 
 /* Opens ops' device index and checks it can run the model. NULL with the
@@ -448,7 +459,7 @@ static int probe_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const Tra
                      PlacementEntry *e) {
     const DvBackendOps *cpu = dv_backend_cpu(), *ops = ctx->part_ops[0];
     char err[256] = "";
-    DvPartSpec spec = { 0, cfg->n_layers, 1, 64, rows, mc };
+    DvPartSpec spec = { 0, cfg->n_layers, 1, 64, rows, mc, NULL };
     DvPart *cp = cpu->part_create(cd, cfg, w, &spec, err, sizeof(err));
     PlacementFit f[PLACEMENT_PROBE_MAX];
     double g[PLACEMENT_PROBE_MAX][2], c[PLACEMENT_PROBE_MAX][2];
@@ -607,7 +618,7 @@ static int add_cpu_route(ApiContext *ctx, DvDevice *cd, Config *cfg, const Trans
         cpu->close(cd);
         return -1;
     }
-    DvPartSpec cs = { 0, cfg->n_layers, o->slots, fit, o->rows, mc };
+    DvPartSpec cs = { 0, cfg->n_layers, o->slots, fit, o->rows, mc, NULL };
     if (add_part(ctx, cpu, cd, cfg, w, &cs, o->device) != 0) return -1;
     if (fit < ctx_len) {
         cfg->seq_len = fit;
@@ -671,7 +682,7 @@ static int probe_split(const PartPlan *pp, const DvBackendOps *cpu, const Config
     double tg[2][1] = { { 0 } }, tc[2][1] = { { 0 } };
     sizes[np++] = target;
     for (int i = 0; i < 2; i++) {
-        DvPartSpec gs = { n - len[i], n, 1, 64, rows, pp->mc }, cs = { 0, len[i], 1, 64, rows, pp->mc };
+        DvPartSpec gs = { n - len[i], n, 1, 64, rows, pp->mc, NULL }, cs = { 0, len[i], 1, 64, rows, pp->mc, NULL };
         DvPart *gp = ops->part_create(pp->gd, cfg, w, &gs, err, err_cap);
         DvPart *cp = cpu->part_create(pp->cd, cfg, w, &cs, err, err_cap);
         /* Largest first: an idle GPU clocks up on it (probe_parts). */
@@ -846,13 +857,13 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
 
     /* Step 2: the parts, in layer order. */
     if (cd && !pp.auto_fit) {
-        DvPartSpec cs = { 0, cpu_layers, o->slots, ctx_len, o->rows, mc };
+        DvPartSpec cs = { 0, cpu_layers, o->slots, ctx_len, o->rows, mc, NULL };
         if (add_part(ctx, cpu, cd, cfg, w, &cs, o->device) != 0) {
             ops->close(gd);
             return -1;
         }
     }
-    DvPartSpec gs = { n_layers - gl, n_layers, o->slots, ctx_len, o->rows, mc };
+    DvPartSpec gs = { n_layers - gl, n_layers, o->slots, ctx_len, o->rows, mc, NULL };
     if (add_part(ctx, ops, gd, cfg, w, &gs, o->device) != 0) {
         device_teardown(ctx);
         return -1;
@@ -1016,7 +1027,7 @@ static int prefill_setup(ApiContext *ctx, const DvBackendOps *ops, int index, co
      * (review F4): past the cap, a prompt's later chunks run on the CPU. */
     const double wb = (double)file_bytes(o->model_path);
     int past = prefill_graph_past(cfg, wb, o->rows, max_seq);
-    DvPartSpec spec = { 0, cfg->n_layers, 1, past, o->rows, mc };
+    DvPartSpec spec = { 0, cfg->n_layers, 1, past, o->rows, mc, NULL };
     DvPart *p = ops->part_create(d, cfg, w, &spec, err, sizeof(err));
     if (!p) {
         fprintf(stderr, "Error: --device %s (%s): %s\n", o->device, ops->device_name(d), err);
@@ -1063,6 +1074,159 @@ static const DvBackendOps *isolate_load(const char *name, const DeviceSetupOptio
     }
     DvIsolateModel m = { o->model_path, o->loaded_cfg, tp ? tp->num_threads : 1, o->simd_force };
     return dv_isolate_start(mod, &m, err, cap);
+}
+
+/* The device bytes of layer l's routed experts (gate, up and down of
+ * every expert), as the GGUF stores them. */
+static double expert_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int l) {
+    int t13 = w->expert_w13_quant_per_layer ? w->expert_w13_quant_per_layer[l] : w->expert_w13_quant_type;
+    int t2 = w->expert_w2_quant_per_layer ? w->expert_w2_quant_per_layer[l] : w->expert_w2_quant_type;
+    double per = (double)cfg->dim * (double)mc->expert_hidden_dim * (double)mc->num_experts;
+    return per * (2.0 * gguf_type_bpe((GGUFType)t13) + gguf_type_bpe((GGUFType)t2));
+}
+
+/* The MoE split's CPU layer count for a model whose routed experts the
+ * GPU can also run (Vulkan): the fewest leading layers whose experts stay
+ * on the host so that the rest of the file (every layer's attention, the
+ * other layers' experts, the head: file bytes estimate what the GPU holds)
+ * and the KV of `slots` x ctx_len positions fit in 85% of the device's
+ * room; the layer count when no layer's experts fit. */
+static int moe_split_fit(const DvBackendOps *ops, DvDevice *gd, const Config *cfg, const TransformerWeights *w,
+                         const MoEConfig *mc, int slots, int ctx_len, double file) {
+    int n = cfg->n_layers, cpu = 0;
+    double room = (double)device_room(ops, gd) * 0.85 -
+                  (double)slots * ctx_len * (double)ops->kv_bytes_per_pos(gd, cfg, mc, 0, n);
+    for (int l = 0; l < n && file > room; l++) {
+        if (!moe_layer_is_moe(mc, l)) continue;
+        file -= expert_bytes(cfg, w, mc, l);
+        cpu = l + 1;
+    }
+    return file > room ? n : cpu;
+}
+
+/* The MoE split (ROADMAP 5.4, docs/design/moe-split.md): one GPU part
+ * holding every layer, the routed experts of the first `cpu` layers left
+ * to the host (ctx->moe_split runs them on the SIMD pool from the GPU
+ * part's thread). The context shrinks until the KV of every request fits
+ * beside what the GPU holds. With `grow` (auto chose cpu from an estimate
+ * of the device's bytes) a part that does not fit moves the experts of
+ * n_layers / 8 more layers to the host and tries again. Returns 0, or -1
+ * with the reason printed and nothing left open (gd closed). */
+static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *gd, Config *cfg,
+                           const TransformerWeights *w, const MoEConfig *mc, ThreadPool *tp, int max_seq,
+                           const DeviceSetupOptions *o, int cpu, int grow) {
+    int n = cfg->n_layers, ctx_len = 0;
+    size_t dev = device_room(ops, gd), per_pos = ops->kv_bytes_per_pos(gd, cfg, mc, 0, n);
+    double host = 0;
+    DvPart *p = NULL;
+    char err[256] = "";
+    for (;;) {
+        if (host_ffn_init(&ctx->moe_split, cfg, w, mc, tp, o->rows, cpu) != 0) {
+            snprintf(err, sizeof(err), "out of memory for the MoE split's scratch");
+            break;
+        }
+        ctx->moe_split_n = host_ffn_count(&ctx->moe_split);
+        host = 0;
+        for (int l = 0; l < n; l++)
+            if (ctx->moe_split.layers[l]) host += expert_bytes(cfg, w, mc, l);
+        size_t weights = (size_t)((double)file_bytes(o->model_path) - host);
+        ctx_len = fit_context(dev, weights, per_pos, o->slots, max_seq);
+        if (ctx_len > 0) {
+            DvPartSpec gs = { 0, n, o->slots, ctx_len, o->rows, mc, &ctx->moe_split.ffn };
+            p = ops->part_create(gd, cfg, w, &gs, err, sizeof(err));
+        } else {
+            snprintf(err, sizeof(err), "the model less the experts of %d layer%s (%.2f GB) and the KV of %d "
+                     "request%s of 256 positions need more than the %.2f GB the device has free",
+                     ctx->moe_split_n, ctx->moe_split_n == 1 ? "" : "s", (double)weights / 1e9, o->slots,
+                     o->slots == 1 ? "" : "s", (double)dev * 0.85 / 1e9);
+        }
+        if (p) break;
+        host_ffn_free(&ctx->moe_split);
+        ctx->moe_split_n = 0;
+        if (!grow || cpu >= n) break;
+        cpu += n / 8 > 0 ? n / 8 : 1;
+        printf("[placement] auto: the MoE split did not fit (%s); the experts of the first %d layers on the "
+               "CPU\n", err, cpu < n ? cpu : n);
+    }
+    if (!p) {
+        fprintf(stderr, "Error: --device %s (%s): %s; use a larger --n-cpu-moe (or --cpu-moe) or a smaller "
+                "--parallel\n", o->device, ops->device_name(gd), err);
+        ops->close(gd);
+        return -1;
+    }
+    DvPartSpec gs = { 0, n, o->slots, ctx_len, o->rows, mc, &ctx->moe_split.ffn };
+    register_part(ctx, ops, gd, &gs, p);
+    if (ctx_len < cfg->seq_len) cfg->seq_len = ctx_len;
+    if (ctx->server_config.max_tokens_limit > ctx_len) ctx->server_config.max_tokens_limit = ctx_len;
+    ctx->placement = "single";
+    ctx->gpu_ops = ops;
+    ctx->gpu_dev = gd;
+    ctx->gpu_part = p;
+    ctx->gpu_name = ops->device_name(gd);
+    ctx->gpu_layers = n;
+    if (o->gpu_attention && strcmp(o->gpu_attention, "gqa") == 0 && ops->set_attention(p, DV_ATTN_GQA) != 0)
+        fprintf(stderr, "Warning: --gpu-attention gqa needs at most 8 query heads per KV head; using head\n");
+    printf("[GPU] %s: the model on the device (%.2f GB) but the routed experts of %d of %d layers, which run "
+           "on the CPU from the mapped file (%.2f GB; the MoE split)\n", ctx->gpu_name,
+           (double)ops->part_memory(p) / 1e9, ctx->moe_split_n, n, host / 1e9);
+    if (ctx_len < max_seq)
+        printf("[GPU] context per request %d tokens (device memory free %.1f GB for %d request%s)\n", ctx_len,
+               (double)dev / 1e9, o->slots, o->slots == 1 ? "" : "s");
+    return 0;
+}
+
+/* Whether this start takes the MoE split, and with how many leading MoE
+ * layers' experts on the CPU (*cpu; CPU_MOE_ALL: every one): --cpu-moe or
+ * --n-cpu-moe asks for it; auto (no --gpu-layers, --placement auto) takes
+ * it for a MoE model the GPU does not hold whole when the backend runs a
+ * MoE layer's FFN on the host. 1: split, 0: not, -1: refused (printed). */
+static int moe_split_wanted(const DvBackendOps *ops, DvDevice *gd, const Config *cfg, const TransformerWeights *w,
+                            const MoEConfig *mc, int max_seq, const DeviceSetupOptions *o, int *cpu) {
+    const char *why = host_ffn_model_ok(w, mc);
+    if (!why) why = dv_op_has(ops, host_ffn_supported) ? ops->host_ffn_supported(gd, cfg, w, mc)
+                                                          : "the module predates the MoE split (no host_ffn_supported op)";
+    int is_auto = !o->placement || strcmp(o->placement, "auto") == 0;
+    if (o->cpu_moe != CPU_MOE_UNSET) {
+        if (why) {
+            fprintf(stderr, "Error: --device %s (%s): --cpu-moe: %s\n", o->device, ops->device_name(gd), why);
+            return -1;
+        }
+        if (o->placement && strcmp(o->placement, "auto") != 0 && strcmp(o->placement, "single") != 0) {
+            fprintf(stderr, "Error: --cpu-moe runs the model as one GPU part; --placement %s does not apply\n",
+                    o->placement);
+            return -1;
+        }
+        *cpu = o->cpu_moe;
+        /* --n-cpu-moe N short of every layer keeps the other experts on the
+         * GPU: the device must run them (Vulkan; CUDA has no expert kernels). */
+        int all = 1;
+        for (int l = o->cpu_moe; l < cfg->n_layers && all; l++) all = !moe_layer_is_moe(mc, l);
+        if (!all && ops->supported(gd, cfg, w, mc)) {
+            fprintf(stderr, "Error: --device %s (%s): --n-cpu-moe %d leaves experts on the device, which "
+                    "cannot run them (%s); use --cpu-moe\n", o->device, ops->device_name(gd), o->cpu_moe,
+                    ops->supported(gd, cfg, w, mc));
+            return -1;
+        }
+        return 1;
+    }
+    if (why || !is_auto || o->gpu_layers != GPU_LAYERS_UNSET) return 0;
+    /* auto: the split when the model with 256 positions per request of KV
+     * does not fit whole (as choose_mode's test), or when the device runs
+     * no experts at all. */
+    double file = (double)file_bytes(o->model_path);
+    int ctx256 = max_seq < 256 ? max_seq : 256;
+    if (!ops->supported(gd, cfg, w, mc) &&
+        gpu_layers_fit(ops, gd, cfg, mc, (size_t)file, o->slots, ctx256) >= cfg->n_layers)
+        return 0;
+    *cpu = ops->supported(gd, cfg, w, mc) ? CPU_MOE_ALL
+                                          : moe_split_fit(ops, gd, cfg, w, mc, o->slots, max_seq < 1024 ? max_seq : 1024, file);
+    if (*cpu >= cfg->n_layers)
+        printf("[placement] auto: %s does not hold the MoE model whole: the MoE split, every layer's routed "
+               "experts on the CPU\n", ops->device_name(gd));
+    else
+        printf("[placement] auto: %s does not hold the MoE model whole: the MoE split, the routed experts of "
+               "the first %d layers on the CPU\n", ops->device_name(gd), *cpu);
+    return 1;
 }
 
 int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
@@ -1116,6 +1280,25 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
         /* Nothing on the accelerator: the server's own CPU path, no parts. */
         printf("[GPU] --gpu-layers 0: the model runs on the CPU\n");
         return 0;
+    }
+
+    /* Step 0: a MoE model may take the MoE split (its experts on the CPU),
+     * which one GPU part runs; a backend that runs no experts (CUDA)
+     * refuses the model whole but takes the split. */
+    if (mc && mc->is_moe) {
+        DvDevice *gd = ops->open(index, err, sizeof(err));
+        if (!gd) {
+            fprintf(stderr, "Error: --device %s: %s\n", o->device, err);
+            return -1;
+        }
+        int cpu_moe = 0, split = moe_split_wanted(ops, gd, cfg, w, mc, max_seq, o, &cpu_moe);
+        if (split < 0) {
+            ops->close(gd);
+            return -1;
+        }
+        if (split)
+            return moe_split_setup(ctx, ops, gd, cfg, w, mc, tp, max_seq, o, cpu_moe, o->cpu_moe == CPU_MOE_UNSET);
+        ops->close(gd);
     }
 
     /* Step 1: open the GPU and check it can run the model; choose the mode

@@ -69,6 +69,11 @@ VkBuf *vk_weight_upload(VkCtx *vk, const void *src, int weight_type, int n, int 
 
 /* NULL when the model can be run on the device, else the reason. */
 const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc);
+/* The same with the FFN of the layers marked in host ([n_layers], NULL:
+ * none) run by the host (the MoE split, DvHostFfn): those layers' experts
+ * need no GPU kernel. */
+const char *vk_model_supported_split(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                                     const unsigned char *host);
 
 /* Uploads the weights and allocates KV for n_slots sequences of max_seq
  * positions and scratch for max_rows rows per step. mc (NULL: none) gives
@@ -90,6 +95,14 @@ enum { VK_KV_DEFAULT = -1, VK_KV_F32 = 0, VK_KV_F16 = 1, VK_KV_Q8 = 2 };
 VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                                int l0, int l1, int n_slots, int max_seq, int max_rows, int kv,
                                char *err, size_t err_cap);
+/* vk_model_create_range for the MoE split (DvHostFfn): the FFN of
+ * each layer marked in host->layers runs on the host, inside
+ * vk_model_forward_begin_x (host->run on the calling thread), and its
+ * router and experts are not uploaded. host (NULL: none) must outlive the
+ * model. */
+VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                               int l0, int l1, int n_slots, int max_seq, int max_rows, int kv,
+                               const DvHostFfn *host, char *err, size_t err_cap);
 void vk_model_free(VkModel *m);
 
 /* One step. tokens/pos/slot have n entries; want[i] != 0 for rows whose

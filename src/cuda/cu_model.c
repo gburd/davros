@@ -424,6 +424,8 @@ struct CuModel {
     unsigned long long graph_replays, graph_captures;
     unsigned long long run_blocks;   /* run blocks sent to cu_attention_rows since create */
     int pending, pending_n;   /* a step in flight; its output rows */
+    const DvHostFfn *host;    /* the MoE split: layers whose FFN the host runs (NULL: none) */
+    float *hx_h;              /* pinned: a host layer's rows, read back and written again */
     int failed;               /* a launch failed while queueing the step */
     /* Device memory the part holds: each allocation (the arena, kc, vc,
      * wtmp, each F16 copy) at its cost in whole granules (alloc_cost). */
@@ -486,15 +488,18 @@ static int map_type(int t) {
     }
 }
 
-/* Why a model's layer l cannot run here, or NULL. */
-static const char *layer_unsupported(const TransformerWeights *w, int l) {
+/* Why a model's layer l cannot run here, or NULL. host_ffn: the host runs
+ * the layer's FFN (the MoE split), so only its attention projections are
+ * the device's. */
+static const char *layer_unsupported(const TransformerWeights *w, int l, int host_ffn) {
     const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                        w->w1_type[l], w->w2_type[l], w->w3_type[l] };
-    for (int i = 0; i < 7; i++)
+    const int np = host_ffn ? 4 : 7;
+    for (int i = 0; i < np; i++)
         if (map_type(t[i]) < 0)
             return "only F16, BF16, Q8_0, Q4_0/1, Q5_0/1, Q2_K-Q6_K and trellis projection weights run on " CU_API " so far";
     const void *ws[7] = { w->wq[l], w->wk[l], w->wv[l], w->wo[l], w->w1[l], w->w2[l], w->w3[l] };
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < np; i++) {
         int a, p;
         /* cu_tr_rht: the row in 48 KiB of shared memory, a thread per Paley output. */
         if (t[i] == WEIGHT_TYPE_TRELLIS &&
@@ -512,11 +517,21 @@ static const char *layer_unsupported(const TransformerWeights *w, int l) {
 }
 
 const char *cu_model_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc) {
+    return cu_model_supported_split(cfg, w, mc, NULL);
+}
+
+const char *cu_model_supported_split(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                                     const unsigned char *host) {
     if (!cfg || !w) return "no model";
     if (!g_host || !g_host->dequant) return "the " CU_API " module was not given the host's helpers";
     if (w->q35_is_q2_0_model || (mc && (moe_is_recurrent(mc) || mc->has_mla || mc->has_linear_attn || mc->is_ssm)))
         return "only dense attention models run on " CU_API " so far";
-    if (mc && mc->is_moe) return "routed-expert (MoE) models are not on the " CU_API " path yet";
+    /* The device runs no experts: a MoE model runs here only with the FFN
+     * of every routed-expert layer on the host (the MoE split). */
+    for (int l = 0; mc && mc->is_moe && l < cfg->n_layers; l++)
+        if (moe_layer_is_moe(mc, l) && !(host && host[l]))
+            return "routed experts run on the host only (--cpu-moe); " CU_API " has no expert kernels yet";
+    if (host && !(mc && mc->is_moe)) return "the host runs only routed-expert FFNs";
     if (w->layers_are_ternary || w->wcls_is_ternary) return "ternary weights run on the CPU only";
     if (cfg->is_encoder) return "encoder models run through enc_create (cuda/cu_encoder.h), not as parts";
     int hd = head_width(cfg, mc);
@@ -533,7 +548,7 @@ const char *cu_model_supported(const Config *cfg, const TransformerWeights *w, c
         return CU_API " attention takes head widths 64, 128 and 256 with at most 8 query heads per KV head";
     if (cfg->dim % 32 || cfg->hidden_dim % 32) return "model width not a multiple of 32";
     for (int l = 0; l < cfg->n_layers; l++) {
-        const char *why = layer_unsupported(w, l);
+        const char *why = layer_unsupported(w, l, host && host[l]);
         if (why) return why;
     }
     if (!w->embd_f32 && !w->token_embedding_table) return "no embedding table";
@@ -988,7 +1003,7 @@ static void make_f16_copies(CuModel *m) {
         }
         for (int j = 0; j < k; j++) {
             CuW *o = ws[j];
-            if (o->h) continue;
+            if (o->h || (!o->q && !o->tr)) continue;   /* a copy already, or not on the device (MoE split) */
             size_t bytes = (size_t)o->n * (size_t)o->d * 2;
             m->copies_want += bytes;
             void *p = NULL;
@@ -1034,6 +1049,7 @@ void cu_model_free(CuModel *m) {
     void *ps[] = { m->arena, m->kc, m->vc, m->wtmp };
     for (size_t j = 0; j < sizeof(ps) / sizeof(*ps); j++) cudaFree(ps[j]);
     cudaFreeHost(m->tp_err_h);
+    cudaFreeHost(m->hx_h);
     cudaFreeHost(m->meta_h);
     cudaFreeHost(m->out_h);
     for (int i = 0; i < CU_GRAPH_CACHE; i++)
@@ -1083,9 +1099,11 @@ static int upload_layer(CuModel *m, CuLayer *y, const MoEConfig *mc, int l) {
     const void *src[7] = { w->wq[l], w->wk[l], w->wv[l], w->wo[l], w->w1[l], w->w2[l], w->w3[l] };
     const int ty[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l], w->w1_type[l],
                         w->w2_type[l], w->w3_type[l] };
-    /* The model's shapes; a rank takes its share (upload_proj). */
+    /* The model's shapes; a rank takes its share (upload_proj). The MoE
+     * split: a host layer's FFN stays in the host's mmap. */
     const int nn[7] = { dim, dim, dim, fq, dim, fh, dim }, dd[7] = { fq, fk, fk, dim, fh, dim, fh };
-    for (int i = 0; i < 7; i++)
+    const int np = m->host && m->host->layers[l] ? 4 : 7;
+    for (int i = 0; i < np; i++)
         if (upload_proj(m, ws, i, src[i], ty[i], nn[i], dd[i]) != 0) return -1;
     y->rms_att = (float *)dev_upload(m, w->rms_att_weight[l], (size_t)dim * 4);
     y->rms_ffn = (float *)dev_upload(m, w->rms_ffn_weight[l], (size_t)dim * 4);
@@ -1152,6 +1170,8 @@ static int alloc_buffers(CuModel *m) {
             cudaMemset(m->tp_err, 0, 16) != cudaSuccess)
             return -1;
     }
+    if (m->host && cudaMallocHost((void **)&m->hx_h, R * dim * 4) != cudaSuccess) m->hx_h = NULL;
+    if (m->host && !m->hx_h) return -1;
     return m->kc && m->vc && m->x && m->xb && m->q && m->k && m->v && m->att && m->hb && m->hb2 && m->xh && m->xq &&
            (m->tr_wide == 0 || m->xr) &&
            (!m->last || m->logits) && (m->attn_split == 1 || m->attn_part) && m->meta_d && m->meta_h &&
@@ -1190,20 +1210,28 @@ typedef struct {
 
 static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeights *w,
                              const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
-                             int max_rows, const TpRank *tp, char *err, size_t err_cap);
+                             int max_rows, const TpRank *tp, const DvHostFfn *host, char *err,
+                             size_t err_cap);
 static size_t part_layout(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                           int l0, int l1, int max_seq, int max_rows, int rank, int n, size_t *tmp);
 
 CuModel *cu_model_create(CuDev *d, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                          int l0, int l1, int n_slots, int max_seq, int max_rows, char *err, size_t err_cap) {
-    return model_create(d, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, NULL, err, err_cap);
+    return model_create(d, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, NULL, NULL, err, err_cap);
+}
+
+CuModel *cu_model_create_split(CuDev *d, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                               int l0, int l1, int n_slots, int max_seq, int max_rows, const DvHostFfn *host,
+                               char *err, size_t err_cap) {
+    return model_create(d, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, NULL, host, err, err_cap);
 }
 
 static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeights *w,
                              const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
-                             int max_rows, const TpRank *tp, char *err, size_t err_cap) {
+                             int max_rows, const TpRank *tp, const DvHostFfn *host, char *err,
+                             size_t err_cap) {
     if (!d || !cfg || !w || l0 < 0 || l0 >= l1 || l1 > cfg->n_layers || n_slots < 1 ||
-        max_seq < 1 || max_rows < 1) {
+        max_seq < 1 || max_rows < 1 || (host && (!host->layers || !host->run || tp))) {
         if (err && err_cap) snprintf(err, err_cap, "bad part: layers %d-%d", l0, l1 - 1);
         return NULL;
     }
@@ -1211,14 +1239,14 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
         if (err && err_cap) snprintf(err, err_cap, "this model needs its MoEConfig (DvPartSpec.mc)");
         return NULL;
     }
-    const char *why = cu_model_supported(cfg, w, mc);
+    const char *why = cu_model_supported_split(cfg, w, mc, host ? host->layers : NULL);
     if (why) {
         if (err && err_cap) snprintf(err, err_cap, "%s", why);
         return NULL;
     }
     CuModel *m = (CuModel *)calloc(1, sizeof(*m));
     if (!m) return NULL;
-    m->dev = d; m->cfg = cfg; m->w = w;
+    m->dev = d; m->cfg = cfg; m->w = w; m->host = host;
     m->n_slots = n_slots; m->max_seq = max_seq; m->max_rows = max_rows;
     m->dim = cfg->dim; m->hidden = cfg->hidden_dim; m->nq = cfg->n_heads; m->nk = cfg->n_kv_heads;
     m->hd = head_width(cfg, mc); m->vocab = cfg->vocab_size;
@@ -1567,10 +1595,13 @@ static void record_in(CuModel *m, int n) {
         m->failed = 1;
 }
 
-static void record_layer(CuModel *m, int l, int n) {
+/* Layer l's attention, its residual add included (record_attn), and its
+ * FFN (record_ffn); record_layer queues both. The MoE split queues a host
+ * layer's attention only and hands its rows to the host (record_seg). */
+static void record_attn(CuModel *m, int l, int n) {
     void *st = (void *)m->dev->stream;
     const Config *cfg = m->cfg;
-    int dim = m->dim, hid = m->hidden, R = m->max_rows;
+    int dim = m->dim, R = m->max_rows;
     float scale = 1.0f / sqrtf((float)m->hd), eps = cfg->rms_norm_eps;
     float fs = cfg->rope_freq_scale > 0.0f ? cfg->rope_freq_scale : 1.0f;
     const int *pos = (const int *)(m->meta_d + (size_t)R * dim * 4), *slot = pos + R, *idx = slot + R;
@@ -1597,12 +1628,22 @@ static void record_layer(CuModel *m, int l, int n) {
     CHK(cu_attention(st, m->q, m->kc, m->vc, pos, slot, m->att, m->attn_part, m->n_rest, m->nq,
                      m->nk, m->hd, m->max_seq, l, m->n_layers, scale, split, m->attn_chunk, rmap));
     tp_out(m, &y->wo, m->att, n);
-    CHK(cu_rmsnorm(st, m->x, y->rms_ffn, m->xb, dim, n, eps));
+}
+
+static void record_ffn(CuModel *m, int l, int n) {
+    void *st = (void *)m->dev->stream;
+    const CuLayer *y = &m->L[l];
+    CHK(cu_rmsnorm(st, m->x, y->rms_ffn, m->xb, m->dim, n, m->cfg->rms_norm_eps));
     m->xh_of = m->xq_of = m->xr_of = NULL;
     mm(m, &y->w1, m->xb, m->hb, n, 0);
     mm(m, &y->w3, m->xb, m->hb2, n, 0);
-    CHK(cu_act_mul(st, m->hb, m->hb2, (size_t)n * hid, cfg->act_type));
+    CHK(cu_act_mul(st, m->hb, m->hb2, (size_t)n * m->hidden, m->cfg->act_type));
     tp_out(m, &y->w2, m->hb, n);
+}
+
+static void record_layer(CuModel *m, int l, int n) {
+    record_attn(m, l, n);
+    record_ffn(m, l, n);
 }
 
 static void record_out(CuModel *m, int n, int nw) {
@@ -1636,10 +1677,34 @@ static void record_step(CuModel *m, int n, int nw) {
     record_out(m, n, nw);
 }
 
+/* The MoE split (m->host): one segment of a step, the layers from part
+ * layer `from` up to the attention of the next host layer, whose rows go
+ * to hx_h (*stop gets that layer; -1 when the segment ran to the end and
+ * queued the head or the hidden rows out). A segment after the first
+ * takes its rows from hx_h, which the host's FFN wrote. */
+static void record_seg(CuModel *m, int n, int nw, int from, int *stop) {
+    cudaStream_t s = m->dev->stream;
+    *stop = -1;
+    if (from == 0) record_in(m, n);
+    else if (cudaMemcpyAsync(m->x, m->hx_h, (size_t)n * m->dim * 4, cudaMemcpyHostToDevice, s) != cudaSuccess)
+        m->failed = 1;
+    for (int l = from; l < m->n_layers; l++) {
+        record_attn(m, l, n);
+        if (m->host->layers[m->l0 + l]) {
+            if (cudaMemcpyAsync(m->hx_h, m->x, (size_t)n * m->dim * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess)
+                m->failed = 1;
+            *stop = l;
+            return;
+        }
+        record_ffn(m, l, n);
+    }
+    record_out(m, n, nw);
+}
+
 /* The graph for (n, nw) and the step's attention plan, captured on first use; NULL when the step should
  * launch directly (graphs off, a large step, or a capture failure). */
 static cudaGraphExec_t graph_for(CuModel *m, int n, int nw) {
-    if (!m->graphs_on || n > CU_GRAPH_MAX_ROWS) return NULL;
+    if (!m->graphs_on || n > CU_GRAPH_MAX_ROWS || m->host) return NULL;
     /* The recording's grids depend on (n, nw, run blocks, rest rows). */
     uint64_t key = ((uint64_t)n << 48) | ((uint64_t)(unsigned)nw << 32) | ((uint64_t)(unsigned)m->n_blocks << 16) |
                    (uint64_t)(unsigned)m->n_rest;
@@ -1718,6 +1783,7 @@ int cu_model_same_kernel_rows(const CuModel *m, int rows) {
         const CuLayer *y = &m->L[l];
         const CuW *ws[7] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3 };
         for (int j = 0; j < 7; j++) {
+            if (!ws[j]->q && !ws[j]->tr) continue;   /* the host's FFN (MoE split) */
             int f = gemm_from(m, ws[j]);
             if (f < g) g = f;
         }
@@ -1771,6 +1837,26 @@ static void queue_step(CuModel *m, int n, int nw) {
     cudaGraphExec_t g = graph_for(m, n, nw);
     if (g) {
         if (cudaGraphLaunch(g, d->stream) != cudaSuccess) m->failed = 1;
+    } else if (m->host) {
+        /* The MoE split: each host layer's rows come back, the host adds
+         * its FFN, and the next segment takes them (on this thread). */
+        d->chained = 0;   /* the gap after the previous step is not one GPU step's */
+        for (int from = 0, stop = -1;; from = stop + 1) {
+            record_seg(m, n, nw, from, &stop);
+            if (stop < 0) break;
+            /* Each segment's own device time into the busy total (collect
+             * adds the last one's); the host's experts are not GPU time. */
+            float ms = 0.0f;
+            if (m->failed || cudaEventRecord(d->ev_end[d->cur], d->stream) != cudaSuccess ||
+                cudaEventSynchronize(d->ev_end[d->cur]) != cudaSuccess ||
+                m->host->run(m->host->ud, m->l0 + stop, m->hx_h, n) != 0) {
+                m->failed = 1;
+                break;
+            }
+            if (cudaEventElapsedTime(&ms, d->ev_start[d->cur], d->ev_end[d->cur]) == cudaSuccess && ms >= 0.0f)
+                atomic_fetch_add(&d->busy_ns, (unsigned long long)((double)ms * 1e6));
+            if (cudaEventRecord(d->ev_start[d->cur], d->stream) != cudaSuccess) m->failed = 1;
+        }
     } else {
         record_step(m, n, nw);
     }
@@ -1928,7 +2014,7 @@ CuTp *cu_tp_create(CuDev *const *d, int n, const Config *cfg, const TransformerW
             cu_tp_free(g);
             return NULL;
         }
-        g->rank[r] = model_create(d[r], cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, &tr, err,
+        g->rank[r] = model_create(d[r], cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, &tr, NULL, err,
                                   err_cap);
         if (!g->rank[r]) {
             cu_tp_free(g);

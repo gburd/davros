@@ -55,9 +55,22 @@ static DvPart *vb_part_create(DvDevice *d, const Config *cfg, const TransformerW
         if (err && err_cap) snprintf(err, err_cap, "no part spec");
         return NULL;
     }
-    return (DvPart *)(void *)vk_model_create_range(ctx(d), cfg, w, spec->mc, spec->l0, spec->l1,
+    return (DvPart *)(void *)vk_model_create_split(ctx(d), cfg, w, spec->mc, spec->l0, spec->l1,
                                                    spec->n_slots, spec->max_seq, spec->max_rows,
-                                                   kv_request(), err, err_cap);
+                                                   kv_request(), spec->host_ffn, err, err_cap);
+}
+
+/* Every routed-expert layer's FFN on the host (the MoE split). */
+static const char *vb_host_ffn_supported(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
+                                         const MoEConfig *mc) {
+    (void)d;
+    if (!cfg || !mc || !mc->is_moe) return "not a routed-expert (MoE) model";
+    unsigned char *host = (unsigned char *)calloc((size_t)cfg->n_layers, 1);
+    if (!host) return "out of memory";
+    for (int l = 0; l < cfg->n_layers; l++) host[l] = moe_layer_is_moe(mc, l);
+    const char *why = vk_model_supported_split(cfg, w, mc, host);
+    free(host);
+    return why;
 }
 
 static void vb_part_free(DvPart *p) { vk_model_free(model(p)); }
@@ -112,6 +125,7 @@ static const DvBackendOps g_ops = {
     NULL, NULL,   /* no prefill ops */
     NULL,         /* part_fixed_bytes: not counted yet, the caller estimates */
     NULL, NULL, NULL, NULL,   /* no tensor parallel yet */
+    vb_host_ffn_supported,
 };
 
 #if defined(_WIN32)

@@ -35,6 +35,7 @@
 #include "api/metrics.h"
 #include "api/engine_route.h"
 #include "engine/engine.h"
+#include "engine/host_ffn.h"
 #include "engine/placement.h"
 #include "engine/lora_registry.h"
 #include "engine/model_registry.h"
@@ -178,6 +179,12 @@ typedef struct {
     int              pipe_min_jobs;  /* layers: active requests from which the pipeline runs (0: from 2) */
     /* layers: the pipeline's groups (0: two; a device list: up to n_parts). */
     int              pipe_groups;
+    /* The MoE split (--cpu-moe, --n-cpu-moe, or auto for a MoE model larger
+     * than the GPU; ROADMAP 5.4): the GPU part (the only part) leaves the
+     * routed experts of moe_split.layers to the host, which runs them on
+     * the SIMD pool from the GPU's device thread. moe_split_n 0: no split. */
+    HostFfn          moe_split;
+    int              moe_split_n;    /* layers whose experts run on the CPU */
     /* --placement auto with a model that fits the GPU (ROADMAP 3.18): the
      * stable rule's decision, for /v1/config. auto_decided 0: auto made no
      * such decision (a fixed --placement, a split, or no GPU). */

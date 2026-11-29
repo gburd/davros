@@ -489,7 +489,7 @@ static void child_part_create(IsoChild *c, const IsoHdr *req, const IsoPartReq *
         return;
     }
     DvPartSpec spec = { pr->l0, pr->l1, pr->n_slots, pr->max_seq, pr->max_rows,
-                        pr->has_mc ? &c->model.mc : NULL };
+                        pr->has_mc ? &c->model.mc : NULL, NULL };
     Config *cfg = &c->part_cfg[h];
     *cfg = c->model.cfg;
     cfg->seq_len = pr->seq_len;
@@ -1475,6 +1475,7 @@ static const DvBackendOps g_px_ops = {
     NULL, NULL, NULL, NULL, NULL, NULL,
     NULL,         /* part_fixed_bytes: one isolated GPU is sized as before */
     NULL, NULL, NULL, NULL,   /* no tensor parallel: --isolate-engine takes one GPU */
+    NULL,   /* no MoE split across the process boundary */
 };
 
 const DvBackendOps *dv_isolate_start(const char *name, const DvIsolateModel *m, char *err,

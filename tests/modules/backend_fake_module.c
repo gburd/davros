@@ -20,8 +20,8 @@
  *         (ABI 10 against 11) has; its entry accepts the newer host;
  *   abi11: an ABI 11 module (DvHost.kv_type, a table that ends at
  *         prefill_end): its entry refuses a host without kv_type, and its
- *         part_fixed_bytes and tensor-parallel slots hold ops past the
- *         table's size, which the host must not see.
+ *         part_fixed_bytes, tensor-parallel and host_ffn_supported slots
+ *         hold ops past the table's size, which the host must not see.
  * The size, id and ok modules check the host the way a real module does
  * (dv_host_refused).
  */
@@ -68,9 +68,15 @@ static DvPart *past_tp_create(DvDevice *const *d, int n, const Config *c,
     (void)d; (void)n; (void)c; (void)w; (void)s; (void)err; (void)cap;
     return NULL;
 }
+static const char *past_host_ffn(const DvDevice *d, const Config *c, const TransformerWeights *w,
+                                 const MoEConfig *mc) {
+    (void)d; (void)c; (void)w; (void)mc;
+    return NULL;
+}
 static const DvBackendOps g_ops = {
     .size = (uint32_t)offsetof(DvBackendOps, part_fixed_bytes), .abi = 11, .name = "fakeabi11",
     .part_fixed_bytes = past_fixed, .tp_supported = past_tp, .part_create_tp = past_tp_create,
+    .host_ffn_supported = past_host_ffn,
 };
 #else
 static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI, .name = "fake" };

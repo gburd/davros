@@ -126,8 +126,8 @@ static void test_loader(void) {
     if (!a11) printf("  ABI 11: %s\n", err);
     TEST_ASSERT(a11 && !dv_op_has(a11, part_fixed_bytes) && !dv_op_has(a11, tp_supported) &&
                     !dv_op_has(a11, part_create_tp) && !dv_op_has(a11, tp_fixed_bytes) &&
-                    !dv_op_has(a11, tp_kv_bytes_per_pos),
-                "its part_fixed_bytes and tensor-parallel ops past its table are absent");
+                    !dv_op_has(a11, tp_kv_bytes_per_pos) && !dv_op_has(a11, host_ffn_supported),
+                "its part_fixed_bytes, tensor-parallel and MoE split ops past its table are absent");
     /* One of that ABI from another build refuses both offers; the reason
      * reported is the build, not "built for backend ABI <min>". */
     err[0] = '\0';
@@ -263,7 +263,7 @@ static void test_cpu_whole_model(void) {
         return;
     }
     enum { ROWS = 6, SEQ = 64 };
-    DvPartSpec spec = { 0, M.config.n_layers, 2, SEQ, ROWS, &M.moe_config };
+    DvPartSpec spec = { 0, M.config.n_layers, 2, SEQ, ROWS, &M.moe_config, NULL };
     DvPart *p = ops->part_create(d, &M.config, &M.weights, &spec, err, sizeof(err));
     TEST_ASSERT(p != NULL, "whole-model CPU part");
     RunState ref[2];
