@@ -16,26 +16,11 @@
 #include "core/step_timing.h"
 #include <math.h>
 #include <string.h>
-#if TN_HAS_AVX512
-#include <immintrin.h>
-#endif
 
 /* Maximum input dimension supported for layer-level preq stack buffer.
  * BitNet-b1.58-2B-4T: dim=2048. Guard against future larger models. */
 #define ATTN_PREQ_BUF_SIZE 16384
 
-/*
- * K-3 R-3: Non-temporal store helper for KV cache writes.
- *
- * KV cache arrays are allocated with TN_SIMD_ALIGN=64 byte alignment.
- * head_dim is always a multiple of 16 floats (64 bytes) for this model
- * (head_dim=128 → 512 bytes).  Both conditions make _mm512_stream_ps safe.
- *
- * Non-temporal stores bypass the L3 cache write-back buffer, preventing
- * KV cache data from evicting weight rows that are needed for the next
- * layer.  This is critical when the model (1.1 GB) dwarfs L3 (12 MB).
- * An _mm_sfence() after the loop ensures the stores reach DRAM ordering.
- */
 /* Quantized KV rows (plan 8.5, i8/i4): row r = KV_SCALE_IDX(...) -> its data
  * bytes and its F32 scales (see RunState.kv_row_bytes/kv_row_scales). */
 static inline tn_i8 *kvq_k(const RunState *s, size_t r) { return s->key_cache_q + r * (size_t)s->kv_row_bytes; }
@@ -50,16 +35,13 @@ static inline void attn_add_bias(float *y, const float *b, int n) {
   for (int i = 0; i < n; i++) y[i] += b[i];
 }
 
-static void kv_nt_store(float *dst, const float *src, int n) {
-#if TN_HAS_AVX512
-    int i = 0;
-    for (; i + 15 < n; i += 16)
-        _mm512_stream_ps(dst + i, _mm512_loadu_ps(src + i));
-    _mm_sfence();
-    for (; i < n; i++) dst[i] = src[i];
-#else
+/* A K or V row into the F32 cache. Plain stores: the attention that
+ * follows reads the row back at once (in a prompt chunk, every row it just
+ * wrote). The AVX-512 non-temporal stores with an sfence per row that this
+ * replaced took 1.0 ms of a 128-row chunk's layer on a Xeon 8488C, plain
+ * stores 0.23 ms (2026-11-29). */
+static void kv_store_row(float *dst, const float *src, int n) {
     memcpy(dst, src, (size_t)n * sizeof(float));
-#endif
 }
 
 /* ── Per-head attention (Step 5 of attention_forward) ───────────────────── */
@@ -324,8 +306,7 @@ void attention_forward(RunState *s, const TransformerWeights *w,
   }
 
   /* Step 4: Store K and V into the transposed KV cache at
-   * [layer][kv_head][mapped_pos][:] using non-temporal stores (K-3 R-3).
-   * NT stores prevent KV writes from evicting weight data from L3 cache. */
+   * [layer][kv_head][mapped_pos][:]. */
   t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
   for (int kv_h = 0; kv_h < n_kv_heads; kv_h++) {
     size_t row = kv_row(s, layer, kv_h, mapped_pos, n_kv_heads);
@@ -333,8 +314,8 @@ void attention_forward(RunState *s, const TransformerWeights *w,
       kvq_store((KVCacheType)s->kv_type, kvq_k(s, row), kvq_ks(s, row), &k_buf[kv_h * head_dim], head_dim);
       kvq_store((KVCacheType)s->kv_type, kvq_v(s, row), kvq_vs(s, row), &v_buf[kv_h * head_dim], head_dim);
     } else {
-      kv_nt_store(&s->key_cache[row * head_dim],   &k_buf[kv_h * head_dim], head_dim);
-      kv_nt_store(&s->value_cache[row * head_dim], &v_buf[kv_h * head_dim], head_dim);
+      kv_store_row(&s->key_cache[row * head_dim],   &k_buf[kv_h * head_dim], head_dim);
+      kv_store_row(&s->value_cache[row * head_dim], &v_buf[kv_h * head_dim], head_dim);
     }
   }
 
@@ -602,8 +583,8 @@ static TernaryError attention_forward_rows(RunState *const *states, const int *p
         kvq_store((KVCacheType)s->kv_type, kvq_k(s, row), kvq_ks(s, row), &kbuf_k[kv_h * head_dim], head_dim);
         kvq_store((KVCacheType)s->kv_type, kvq_v(s, row), kvq_vs(s, row), &v_k[kv_h * head_dim], head_dim);
       } else {
-        kv_nt_store(&s->key_cache[row * head_dim],   &kbuf_k[kv_h * head_dim], head_dim);
-        kv_nt_store(&s->value_cache[row * head_dim], &v_k[kv_h * head_dim], head_dim);
+        kv_store_row(&s->key_cache[row * head_dim],   &kbuf_k[kv_h * head_dim], head_dim);
+        kv_store_row(&s->value_cache[row * head_dim], &v_k[kv_h * head_dim], head_dim);
       }
     }
     sw_advance(&s->sw); /* kept for parity with the single-token path; see
