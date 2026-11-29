@@ -9,8 +9,9 @@
  *       generate_ex's prefill does; only the last row's logits are computed;
  *   tg: --tg tokens decoded one at a time with transformer_forward from the
  *       end of that prompt, each fed back as the greedy pick.
- * Prints each round, then the best and the median of pp and tg in tokens per
- * second. The prompt ids do not depend on the tokenizer, so two builds or
+ * Prints each round (with the greedy next token and a hash of the prompt's
+ * last logits, to compare builds), then the best and the median of pp and
+ * tg in tokens per second. The prompt ids do not depend on the tokenizer, so two builds or
  * two engines given the same --pp see the same work.
  *
  * Usage: build/tools/bench_pp <model.gguf> [--pp N] [--tg M] [--reps R]
@@ -36,6 +37,15 @@ static double now_s(void) {
 static int cmp_double(const void *a, const void *b) {
     double x = *(const double *)a, y = *(const double *)b;
     return x < y ? -1 : x > y;
+}
+
+/* FNV-1a over the bytes of n floats: two builds with equal hashes gave the
+ * same logits bit for bit. */
+static unsigned hash_floats(const float *v, int n) {
+    unsigned h = 2166136261u;
+    const unsigned char *p = (const unsigned char *)v;
+    for (size_t i = 0; i < (size_t)n * sizeof(float); i++) h = (h ^ p[i]) * 16777619u;
+    return h;
 }
 
 static int argmax(const float *v, int n) {
@@ -155,7 +165,7 @@ int main(int argc, char **argv) {
         ttg[r] = n_tg > 0 ? run_tg(last, n_pp, n_tg, &m, tp) : 0.0;
         printf("round %d: pp%d %.3f s (%.1f tok/s)", r, n_pp, tpp[r], n_pp / tpp[r]);
         if (n_tg > 0) printf("  tg%d %.3f s (%.1f tok/s)", n_tg, ttg[r], n_tg / ttg[r]);
-        printf("  next %d\n", last);
+        printf("  next %d logits %08x\n", last, hash_floats(logits, vocab));
     }
     report("pp", n_pp, tpp, reps);
     if (n_tg > 0) report("tg", n_tg, ttg, reps);
