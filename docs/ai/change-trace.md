@@ -4,6 +4,28 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-29 — KV block events and session_id (wip/w7-api, ROADMAP 3.17, 3.25)
+
+- What: the paged pool records a stored event at each kv_pool_register (hash, parent hash,
+  tokens, KvKey, the job's session), a removed event when kv_pool_alloc hands a cached block
+  out again, and one cleared event per kv_pool_forget_all, in a ring of 4096 per pool
+  (overflow counted). The engine drains it with the device idle (collect_core, clear caches,
+  recovery: EngineShared.on_kv_events) into api/kv_events, which numbers the batches across
+  engines, keeps the newest 4096 as SSE text and mirrors each engine's held blocks.
+  `GET /v1/kv_events` streams them (since / Last-Event-ID, a gap event when behind, pings every
+  15 s, woken by xtc_pg_send to `davros.kv_events`, in the readers' group so a shutdown ends it);
+  `GET /v1/kv_blocks` is the snapshot. `session_id` (body, else X-Session-ID) goes on stored
+  blocks and routes `--engines N` before the first-message hash.
+- Why: an external router (llm-d, Dynamo, SGLang router) needs to know which server holds a
+  prefix. vLLM publishes the same events over ZMQ PUB; davros has no ZMQ, and SSE on the HTTP
+  port reuses the server's TLS, API key and connection limits, so a router needs no second port.
+- Affected: kv_cache/kv_pool.{h,c}, engine/batch_core.{h,c}, engine/engine.{h,c},
+  api/kv_events.{h,c} (new), api/http_server.c, api/json_parse.c, api/chat_request.h,
+  transformer/gen_params.h, cli/args.c, config/davros_config.c, api/api_info.c,
+  tests/test_kv_pool.c, tests/test_kv_events.c, tests/e2e_server_io.sh (7b).
+- Open: contiguous-KV paths (MLA, Qwen3.5, Mamba, device parts) publish nothing; the
+  blocks the disk store (--kv-disk-dir) holds are not reported; `medium` is always "CPU".
+
 ### 2026-11-29 — regex, choice and GBNF structured outputs (wip/w7-api, ROADMAP 3.23)
 
 - What: sampling/regex_gbnf converts a regex (matched whole, as vLLM) or a choice list to GBNF,

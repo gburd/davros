@@ -1,0 +1,112 @@
+/*
+ * tests/test_kv_events.c — the KV block event hub (api/kv_events.h,
+ * ROADMAP 3.25): batches in vLLM's KVEventBatch shape with one sequence
+ * across engines, a subscriber resuming from a sequence, a gap event when
+ * it fell behind the kept ring, the "lost" flag when an engine's pool ring
+ * wrapped, and the snapshot of held blocks following stored, removed and
+ * cleared events.
+ */
+#include "test_harness.h"
+#include "api/kv_events.h"
+
+static KvPoolEvent stored(uint64_t h, uint64_t parent, const char *session) {
+    KvPoolEvent e;
+    memset(&e, 0, sizeof(e));
+    e.kind = KV_EVENT_STORED;
+    e.hash = h;
+    e.parent_hash = parent;
+    e.key.lora = 0;
+    if (session) snprintf(e.session, sizeof(e.session), "%s", session);
+    return e;
+}
+
+static KvPoolEvent removed(uint64_t h) {
+    KvPoolEvent e;
+    memset(&e, 0, sizeof(e));
+    e.kind = KV_EVENT_REMOVED;
+    e.hash = h;
+    return e;
+}
+
+static void batches_and_resume(void) {
+    KvEvents *h = kv_events_new(2, 4);
+    TEST_ASSERT(h != NULL, "a hub for 2 engines");
+    int tok[4] = { 11, 12, 13, 14 };
+    KvPoolEvent a = stored(1000, 0, "conv-1"), b = stored(2000, 1000, NULL);
+    kv_events_add(h, 0, &a, tok);
+    kv_events_add(h, 0, &b, tok);
+    kv_events_commit(h, 0, 0);
+    KvPoolEvent r = removed(1000);
+    kv_events_add(h, 1, &r, NULL);
+    kv_events_commit(h, 1, 0);
+    kv_events_commit(h, 1, 0);                 /* nothing new: no batch */
+    TEST_ASSERT_EQ((int)kv_events_seq(h), 2, "two batches, one sequence across engines");
+    TEST_ASSERT_EQ((int)kv_events_total(h), 3, "three events");
+    long long next = 0;
+    char *all = kv_events_since(h, 0, 0, &next);
+    TEST_ASSERT(all && strstr(all, "id: 1\ndata: {\"seq\":1,") && strstr(all, "\"data_parallel_rank\":0"),
+                "batch 1 is an SSE event with its id and engine");
+    TEST_ASSERT(all && strstr(all, "{\"type\":\"BlockStored\",\"block_hashes\":[1000],\"parent_block_hash\":null,"
+                                   "\"token_ids\":[11,12,13,14],\"block_size\":4,\"lora_id\":null,\"medium\":\"CPU\","
+                                   "\"lora_name\":null,\"session_id\":\"conv-1\"}"),
+                "BlockStored in vLLM's fields, the session named");
+    TEST_ASSERT(all && strstr(all, "\"parent_block_hash\":1000") && strstr(all, "\"session_id\":null"),
+                "the second block names its parent; no session is null");
+    TEST_ASSERT(all && strstr(all, "id: 2\n") && strstr(all, "{\"type\":\"BlockRemoved\",\"block_hashes\":[1000]"),
+                "batch 2: engine 1's removal");
+    TEST_ASSERT_EQ((int)next, 2, "read up to 2");
+    free(all);
+    char *rest = kv_events_since(h, 1, 0, &next);
+    TEST_ASSERT(rest && !strstr(rest, "id: 1\n") && strstr(rest, "id: 2\n"), "resuming from 1 gives only 2");
+    free(rest);
+    char *none = kv_events_since(h, 2, 0, &next);
+    TEST_ASSERT(none && none[0] == '\0' && next == 2, "nothing after the newest");
+    free(none);
+    char *snap = kv_events_snapshot(h);
+    TEST_ASSERT(snap && strstr(snap, "{\"seq\":2,\"block_size\":4,\"engines\":[{\"engine\":0,\"blocks\":[") &&
+                strstr(snap, "[1000,null,null]") && strstr(snap, "[2000,1000,null]") &&
+                strstr(snap, "{\"engine\":1,\"blocks\":[]}"),
+                "the snapshot: engine 0 holds both blocks (1's removal was engine 1's), as of seq 2");
+    free(snap);
+    KvPoolEvent cl;
+    memset(&cl, 0, sizeof(cl));
+    cl.kind = KV_EVENT_CLEARED;
+    kv_events_add(h, 0, &cl, NULL);
+    kv_events_commit(h, 0, 0);
+    snap = kv_events_snapshot(h);
+    TEST_ASSERT(snap && strstr(snap, "{\"engine\":0,\"blocks\":[]}"), "AllBlocksCleared empties engine 0");
+    free(snap);
+    kv_events_free(h);
+}
+
+static void gap_and_lost(void) {
+    KvEvents *h = kv_events_new(1, 4);
+    int tok[4] = { 1, 2, 3, 4 };
+    for (int i = 0; i < KV_EVENTS_KEEP + 5; i++) {
+        KvPoolEvent e = stored((uint64_t)(100 + i), 0, NULL);
+        kv_events_add(h, 0, &e, tok);
+        kv_events_commit(h, 0, 0);
+    }
+    long long next = 0;
+    char *s = kv_events_since(h, 1, 0, &next);
+    TEST_ASSERT(s && strncmp(s, "event: gap\ndata: {\"since\":1,\"oldest\":6}", 39) == 0,
+                "a subscriber behind the kept ring gets a gap event first");
+    TEST_ASSERT_EQ((int)next, KV_EVENTS_KEEP + 5, "then everything kept");
+    free(s);
+    s = kv_events_since(h, 0, 300, &next);
+    TEST_ASSERT(s && next < KV_EVENTS_KEEP + 5 && next >= 6, "max_bytes stops early; the rest comes next time");
+    free(s);
+    kv_events_commit(h, 0, 7);                  /* the pool's ring dropped 7 events */
+    s = kv_events_since(h, KV_EVENTS_KEEP + 5, 0, &next);
+    TEST_ASSERT(s && strstr(s, "\"lost\":true") && strstr(s, "\"events\":[]"),
+                "a wrapped pool ring is a batch that says lost");
+    free(s);
+    kv_events_free(h);
+}
+
+int main(void) {
+    printf("=== KV block events (api/kv_events) ===\n");
+    RUN_TEST(batches_and_resume);
+    RUN_TEST(gap_and_lost);
+    TEST_SUMMARY();
+}

@@ -82,6 +82,17 @@ typedef struct {
     int   *hnext, *bucket;   /* hash chains: bucket[hash & mask] -> block -> hnext */
     unsigned mask;
     long long evictions;     /* cached blocks handed out again */
+    /* KV block events (ROADMAP 3.25), when events is set: each block
+     * registered, each registered block handed out again or forgotten, and
+     * kv_pool_forget_all, in order, for an external KV router (vLLM's
+     * BlockStored / BlockRemoved / AllBlocksCleared). The owner drains them
+     * (kv_pool_take_events) before the ring wraps; one that is not drained
+     * in time is counted in events_lost. */
+    struct KvPoolEvent *events;
+    int   *ev_tokens;        /* [ev_cap][block_size]: a stored event's tokens */
+    const char *ev_session;  /* the session the owner registers blocks for (borrowed, NULL: none) */
+    int    ev_cap, ev_head, ev_n;
+    long long events_lost;
     FileBacked file;         /* the storage's mapping with --kv-offload, else unused */
     int    on_disk;          /* storage in `file`: blocks are not committed up front */
 } KvPool;
@@ -148,6 +159,35 @@ int  kv_pool_each_chain(const KvPool *p, KvPoolChainFn fn, void *ud);
  * [0, n * block_size) once table holds n ids; owned by the caller). s must
  * have no KV of its own (run_state_alloc_ex with skip_kv_cache). */
 void kv_pool_attach(const KvPool *p, RunState *s, const int *table);
+
+/* A KV block event. Stored: block `hash` (kv_pool_hash) holds `tokens`
+ * after `parent_hash` (0: the first block of a sequence) under `key`.
+ * Removed: block `hash` is no longer cached. Cleared: every block was
+ * dropped. */
+typedef enum { KV_EVENT_STORED = 1, KV_EVENT_REMOVED, KV_EVENT_CLEARED } KvEventKind;
+#define KV_EVENT_SESSION_MAX 128   /* a session_id's bytes kept, NUL included (the API's limit) */
+typedef struct KvPoolEvent {
+    int      kind;          /* KvEventKind */
+    uint64_t hash, parent_hash;
+    KvKey    key;
+    char     session[KV_EVENT_SESSION_MAX];   /* stored: KvPool.ev_session then, "" for none */
+    int      first_token;   /* index into the ring's token store, -1 for none */
+} KvPoolEvent;
+
+/* Turns block events on with room for cap of them (and their tokens), or
+ * off with cap 0. Returns 0, or -1 out of memory (events stay off). */
+int  kv_pool_events_enable(KvPool *p, int cap);
+
+/* Calls fn for each event since the last call, oldest first (tokens:
+ * block_size ids for a stored one, else NULL), and empties the ring.
+ * Returns the events taken. */
+typedef void (*KvPoolEventFn)(void *ud, const KvPoolEvent *e, const int *tokens);
+int  kv_pool_take_events(KvPool *p, KvPoolEventFn fn, void *ud);
+
+/* Calls fn for every registered block (held or free) with its hash, its
+ * parent's hash (0 for a first block) and its key. Returns the blocks. */
+typedef void (*KvPoolBlockFn)(void *ud, uint64_t hash, uint64_t parent_hash, KvKey key);
+int  kv_pool_each_block(const KvPool *p, KvPoolBlockFn fn, void *ud);
 
 /* Bytes one position costs in the pool (K + V, all layers). */
 size_t kv_pool_bytes_per_pos(const KvPool *p);

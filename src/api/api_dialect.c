@@ -60,7 +60,7 @@ static void copy_extensions(JsonBuf *jb, const JsonValue *req) {
         "min_p", "repetition_penalty", "repeat_penalty", "presence_penalty", "frequency_penalty",
         "repeat_last_n", "penalty_last_n", "logit_bias", "stop_token_ids", "min_tokens", "ignore_eos",
         "speculative", "watermark", "best_of", "mcts", "cache_prompt",
-        "priority", "cache_salt", "steering",
+        "priority", "cache_salt", "steering", "session_id",
         "structured_outputs", "guided_regex", "guided_choice", "guided_grammar", "guided_json",
     };
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) copy_member(jb, req, keys[i], keys[i]);

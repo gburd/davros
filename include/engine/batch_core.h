@@ -47,6 +47,7 @@
 #include "transformer/gen_session.h"
 #include "kv_cache/prefix_cache.h"
 #include "kv_cache/prompt_store.h"
+#include "kv_cache/kv_pool.h"
 #include <stdatomic.h>
 
 typedef struct {
@@ -223,6 +224,23 @@ int batch_core_slot_kv(BatchCore *bc, int i, RunState **s, PrefixCache **pc);
  * core that is not paged. Only while no device job runs. */
 typedef void (*BatchCoreKvFn)(void *ud, const RunState *s, const int *tokens, int n, KvKey key);
 int batch_core_each_cached(BatchCore *bc, BatchCoreKvFn fn, void *ud);
+
+/* KV block events (ROADMAP 3.25, kv_cache/kv_pool.h): a paged core's pool
+ * records the blocks it caches and drops, up to cap at a time. Returns 0,
+ * or -1 for a core that is not paged or out of memory. Before the first
+ * step. */
+int batch_core_kv_events_enable(BatchCore *bc, int cap);
+
+/* Hands the events since the last call to fn, oldest first, and sets
+ * *lost to the events the pool's ring dropped since create (it wrapped
+ * before a drain). Returns the events taken. Only while no device job
+ * runs (the engine, between steps). */
+int batch_core_take_kv_events(BatchCore *bc, KvPoolEventFn fn, void *ud, long long *lost);
+
+/* Calls fn for every block the pool's cache holds now (kv_pool_each_block),
+ * for a router's snapshot. Returns the blocks visited, or -1 when not
+ * paged. Only while no device job runs. */
+int batch_core_kv_blocks_each(const BatchCore *bc, KvPoolBlockFn fn, void *ud);
 
 /* Forget every slot's cached prefix. Only while the core is empty. */
 void batch_core_reset_caches(BatchCore *bc);

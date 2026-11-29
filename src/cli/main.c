@@ -1509,6 +1509,7 @@ int main(int argc, char **argv) {
         api_ctx.server_config.max_connections = args.max_connections;
         api_ctx.server_config.keepalive_timeout_s = args.keepalive_timeout_s;
         api_ctx.server_config.keepalive_requests = args.keepalive_requests;
+        api_ctx.server_config.kv_events = args.kv_events;
         api_ctx.server_config.step_timeout_s = args.step_timeout_s;
         api_ctx.server_config.encoder_max_tokens = args.encoder_max_tokens;
         api_ctx.server_config.best_of_max = args.best_of_max;

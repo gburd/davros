@@ -1093,6 +1093,19 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
             if (!salt) return TN_ERR_JSON_PARSE;
             req->cache_salt = salt[0] ? cache_salt_hash(salt) : 0;
             free(salt);
+        } else if (strcmp(key, "session_id") == 0) {
+            skip_ws(&p);
+            if (*p == 'n') skip_value(&p);
+            else if (*p != '"') { invalid(req, "session_id", "session_id must be a string"); skip_value(&p); }
+            else {
+                char *sid = parse_string_heap(&p);
+                if (!sid) return TN_ERR_JSON_PARSE;
+                if (strlen(sid) >= sizeof(req->session_id))
+                    invalid(req, "session_id", "session_id is longer than 127 bytes");
+                else
+                    snprintf(req->session_id, sizeof(req->session_id), "%s", sid);
+                free(sid);
+            }
         } else if (strcmp(key, "chat_template_kwargs") == 0) {
             if (*p != '{') {
                 invalid(req, "chat_template_kwargs", "chat_template_kwargs must be an object");

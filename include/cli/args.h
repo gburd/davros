@@ -173,6 +173,7 @@ typedef struct {
     int    max_connections;    /* --max-connections <N>: open connections (256) */
     int    keepalive_timeout_s; /* --timeout-keep-alive <s>: idle seconds between requests (5) */
     int    keepalive_requests; /* --keep-alive-requests <N>: requests per connection (100) */
+    bool   kv_events;          /* --kv-events: GET /v1/kv_events and /v1/kv_blocks */
     int    step_timeout_s;     /* --step-timeout <s>: hung device job limit (300; 0 = off) */
     int    encoder_max_tokens; /* --encoder-max-tokens <N>: systemone / rerank / encoder embeddings request budget (8192; 0 = none) */
     int    parallel;           /* --parallel <N>: chat requests served at once (1) */

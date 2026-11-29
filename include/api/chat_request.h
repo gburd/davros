@@ -145,6 +145,10 @@ typedef struct {
     /* "cache_salt" (vLLM): a hash of it joins the prefix-cache key, so only
      * requests with the same salt share cached KV; 0 = no salt. */
     unsigned long long cache_salt;
+    /* "session_id" (vLLM): the conversation or agent session the request
+     * belongs to, "" when absent (the X-Session-ID header may set it; the
+     * body wins). KV block events name it; --engines routes by it. */
+    char          session_id[128];
     /* "steering": {"vector", "scale", "mode", "layers": [a, b]} (ROADMAP
      * 3.16): one of the server's --control-vector files by name, in place of
      * the default; "vector": null or absent = no steering. has_steering 0:

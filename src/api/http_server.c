@@ -131,6 +131,7 @@
 #include "api/systemone.h"
 #include "api/rerank.h"
 #include "api/bind_addr.h"
+#include "api/kv_events.h"
 
 #include <xtc.h>
 #include <xtc_app.h>
@@ -188,6 +189,14 @@
  * in the backlog behind connections that only wait. */
 #define REQ_GROUP_IDLE       "davros.requests.idle"
 #define REQ_MSG_IDLE_CLOSE   0x30   /* listener -> idle request proc (engine kinds are 0x10..0x26) */
+/* Request procs streaming GET /v1/kv_events; an engine that published a
+ * batch sends the group REQ_MSG_KV_EVENTS (a wake-up, no payload). */
+#define REQ_GROUP_KV_EVENTS  "davros.kv_events"
+#define REQ_MSG_KV_EVENTS    0x31
+/* A /v1/kv_events stream sends at most this much per write, and a comment
+ * line after this much silence, so a proxy does not time it out. */
+#define KV_EVENTS_WRITE_MAX  (256 * 1024)
+#define KV_EVENTS_PING_NS    (15LL * 1000 * 1000 * 1000)
 /* Bytes of a pipelined next request a connection keeps while its current
  * reply is made; past this the connection closes after the reply. */
 #define HTTP_PIPELINE_MAX    (64 * 1024)
@@ -231,6 +240,7 @@ typedef struct {
      * code on the proc can name the request (req_log). */
     char        id[48];
     char        owner[65];      /* auth_request_owner: whose stored responses it may read */
+    char        session_hdr[128];   /* X-Session-ID of the current request, "" when absent */
     struct xtc_mctx *mem;       /* xtc_proc_mctx: the request buffers below (req_alloc) */
     char       *recv_buf;       /* the request as read (mem) */
     char       *body;           /* a NUL-terminated copy of its body (copy_body, mem) */
@@ -527,6 +537,10 @@ static EngineShared *engine_at(ApiContext *ctx, int k) {
  * when there are no messages), so every turn of a conversation lands on
  * one engine. */
 static int engine_by_prefix(const EngineJob *job, int n) {
+    /* A session_id names the conversation outright: every turn of it goes
+     * to one engine, even when its first message changes (a summarized
+     * history). */
+    if (job->gp.session_id) return (int)(rng_seed_from_string(job->gp.session_id) % (unsigned long long)n);
     for (int i = 0; i < job->gp.n_messages && job->gp.contents; i++)
         if (job->gp.roles && strcmp(job->gp.roles[i], "user") == 0)
             return (int)(rng_seed_from_string(job->gp.contents[i]) % (unsigned long long)n);
@@ -1373,6 +1387,7 @@ typedef struct {
     char         why[256];          /* a 400's message built for this request */
     const char  *why_param;         /* the field a 400 from chat_job_build names, or NULL */
     const char  *owner;             /* Conn.owner: whose replayed tool turns it may use */
+    const char  *session_hdr;       /* Conn.session_hdr: the X-Session-ID header */
     int          tool_replayed;     /* assistant tool-call turns rendered from their sampled text */
     const LoRAWeights *lora;        /* the adapter's reference (job.gp.lora), or NULL */
     /* The model the request runs: the primary, or a served model whose
@@ -1899,6 +1914,9 @@ static int chat_job_build(ChatJob *cj, const char **why) {
                                                              : ctx->server_config.prompt_cache;
     if (job->gp.echo && job->gp.token_logprobs) job->use_cache = 0;
     job->gp.cache_salt = req->cache_salt;
+    /* session_id: the body's, else the X-Session-ID header's (vLLM's order). */
+    if (!req->session_id[0] && cj->session_hdr) snprintf(req->session_id, sizeof(req->session_id), "%s", cj->session_hdr);
+    job->gp.session_id = req->session_id[0] ? req->session_id : NULL;
     /* Prompts on the prefill device: the primary model's batched jobs only
      * (an exclusive job runs on the CPU and keeps the CPU's key). */
     job->gp.kv_dev = ctx->prefill_part && !cj->mref && job->kind == ENGINE_JOB_BATCHED
@@ -2415,6 +2433,9 @@ static int dialect_stream_error(ChatOut *o, const char *why, const char *type, c
 }
 
 static void send_invalid(Conn *c, const char *param, const char *why, const char *extra_headers);
+static int handle_kv_events(Conn *c, ApiContext *ctx, const char *query, const char *last_id,
+                            const char *extra_headers);
+static int handle_kv_blocks(Conn *c, ApiContext *ctx, const char *extra_headers);
 static int handle_embeddings(Conn *c, const char *body, size_t body_len, ApiContext *ctx,
                              const char *extra_headers);
 static int handle_systemone(Conn *c, const char *body, size_t body_len, ApiContext *ctx,
@@ -2910,6 +2931,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
         return;
     ChatJob *cj = o && o->ch ? chat_job_new(ctx, completions, c->owner) : NULL;
     if (!cj) { send_error_ex(c, 500, "OOM", extra_headers); return; }
+    cj->session_hdr = c->session_hdr;
     cj->dialect = dialect;
     o->c = c; o->ctx = ctx; o->extra_headers = extra_headers;
     o->ch[0].cj = cj;
@@ -3005,6 +3027,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     for (int i = 1; i < total; i++) {
         ChatJob *ci = chat_job_new(ctx, completions, c->owner);
         if (!ci) { send_error_ex(c, 500, "OOM", extra_headers); return; }
+        ci->session_hdr = c->session_hdr;
         ci->dialect = dialect;
         o->ch[i].cj = ci;
         o->ch[i].job_state = CJ_OURS;
@@ -3240,6 +3263,8 @@ typedef struct {
     int  http11;         /* the request line says HTTP/1.1 (or later) */
     int  conn_close;     /* Connection: close */
     int  conn_keep;      /* Connection: keep-alive (an HTTP/1.0 client's opt-in) */
+    char session_id[128];   /* X-Session-ID (vLLM's header for session_id) */
+    char last_event_id[24]; /* Last-Event-ID: an SSE client resuming /v1/kv_events */
 } HttpRequest;
 
 /* Copies a header value starting at *p up to (not including) \r or \n into
@@ -3302,6 +3327,10 @@ static int http_parse(const char *buf, size_t buf_len, HttpRequest *req) {
             copy_header_value(p + 11, v, sizeof(v));
             req->conn_close |= strcasestr(v, "close") != NULL;
             req->conn_keep |= strcasestr(v, "keep-alive") != NULL;
+        } else if (strncasecmp(p, "x-session-id:", 13) == 0) {
+            copy_header_value(p + 13, req->session_id, sizeof(req->session_id));
+        } else if (strncasecmp(p, "last-event-id:", 14) == 0) {
+            copy_header_value(p + 14, req->last_event_id, sizeof(req->last_event_id));
         } else if (strncasecmp(p, "transfer-encoding:", 18) == 0) {
             req->is_chunked = 1;   /* a body this server does not read */
         }
@@ -3431,6 +3460,7 @@ static void handle_connection(Conn *c) {
         return;
     }
     auth_request_owner(&ctx->server_config.auth, req.has_authorization ? req.authorization : NULL, c->owner);
+    snprintf(c->session_hdr, sizeof(c->session_hdr), "%s", req.session_id);
 
     /* ── Route dispatch ──────────────────────────────────────────────────── */
     int status = 200;
@@ -3481,6 +3511,10 @@ static void handle_connection(Conn *c) {
             status = 404;
             send_error_ex(c, 404, "Metrics disabled (start with --metrics)", extra_headers);
         }
+    } else if (get && strncmp(req.path, "/v1/kv_events", 13) == 0 && (req.path[13] == '\0' || req.path[13] == '?')) {
+        status = handle_kv_events(c, ctx, req.path + 13, req.last_event_id, extra_headers);
+    } else if (get && strcmp(req.path, "/v1/kv_blocks") == 0) {
+        status = handle_kv_blocks(c, ctx, extra_headers);
     } else if (get && strncmp(req.path, "/debug/", 7) == 0) {
         status = handle_debug(c, ctx, req.path + 7, extra_headers);
     } else if (get && strcmp(req.path, "/docs") == 0) {
@@ -3754,6 +3788,7 @@ static void request_exited(void *arg) {
                 "its buffers were released");
     (void)xtc_pg_unsubscribe(reg, REQ_GROUP_READING, xtc_self());
     (void)xtc_pg_unsubscribe(reg, REQ_GROUP_IDLE, xtc_self());
+    (void)xtc_pg_unsubscribe(reg, REQ_GROUP_KV_EVENTS, xtc_self());
     (void)xtc_pg_unsubscribe(reg, REQ_GROUP, xtc_self());
     (void)xtc_proc_set_userdata(NULL);   /* c->id is freed below */
     metrics_connection_closed(&ctx->metrics);
@@ -4526,6 +4561,130 @@ static void put_cached(void *ud, const RunState *s, const int *tokens, int n, Kv
     (void)kvstore_put_state((KvStore *)ud, key, s, tokens, n, KV_DISK_SHUTDOWN);
 }
 
+/* The index of engine sh (0 = ctx->engine), -1 when it is none of them
+ * (a served model's engine). */
+static int engine_index(ApiContext *ctx, const EngineShared *sh) {
+    for (int k = 0; k < engines_n(ctx); k++)
+        if (engine_at(ctx, k) == sh) return k;
+    return -1;
+}
+
+typedef struct { KvEvents *hub; int engine; } KvEventsFwd;
+
+static void kv_event_fwd(void *ud, const KvPoolEvent *e, const int *tokens) {
+    const KvEventsFwd *f = (const KvEventsFwd *)ud;
+    kv_events_add(f->hub, f->engine, e, tokens);
+}
+
+/* --kv-events: on the engine proc, between steps (EngineShared.on_kv_events):
+ * the pool's new block events go to the hub as one batch. */
+static void on_engine_kv_events(EngineShared *sh) {
+    ApiContext *ctx = (ApiContext *)sh->run_exclusive_ud;
+    KvEventsFwd f = { ctx->kv_events, engine_index(ctx, sh) };
+    if (!f.hub || f.engine < 0) return;
+    long long lost = 0;
+    if (batch_core_take_kv_events(sh->core, kv_event_fwd, &f, &lost) > 0 || lost) {
+        long long before = kv_events_seq(f.hub);
+        kv_events_commit(f.hub, f.engine, lost);
+        uint8_t m = REQ_MSG_KV_EVENTS;
+        if (kv_events_seq(f.hub) != before && ctx->app)
+            (void)xtc_pg_send(xtc_app_registry(ctx->app), REQ_GROUP_KV_EVENTS, &m, 1);
+    }
+}
+
+/* GET /v1/kv_events[?since=N] (--kv-events): the block events as SSE, from
+ * sequence `since` (or the Last-Event-ID header; default: from now) for as
+ * long as the client listens. The stream is chunked on a kept-alive
+ * connection; it ends when the client hangs up or the server stops. The
+ * proc waits in the readers' group so a shutdown kills it at once, as a
+ * connection with nothing in flight. Returns the status. */
+static int handle_kv_events(Conn *c, ApiContext *ctx, const char *query, const char *last_id,
+                            const char *extra_headers) {
+    if (!ctx->kv_events) {
+        send_error_ex(c, 404, "KV events are off (start with --kv-events and --parallel >= 2)", extra_headers);
+        return 404;
+    }
+    long long since = kv_events_seq(ctx->kv_events);
+    const char *q = query && *query == '?' ? strstr(query, "since=") : NULL;
+    if (q) since = atoll(q + 6);
+    else if (last_id && *last_id) since = atoll(last_id);
+    if (since < 0) since = 0;
+    xtc_reg_t *reg = xtc_app_registry(ctx->app);
+    (void)xtc_pg_subscribe(reg, REQ_GROUP_KV_EVENTS, xtc_self());
+    (void)xtc_pg_subscribe(reg, REQ_GROUP_READING, xtc_self());
+    send_response_ex(c, 200, "text/event-stream", NULL, 1, extra_headers);
+    int64_t quiet_since = xtc_clock_mono();
+    int ok = body_write(c, ": davros kv events\n\n", 20, io_deadline(ctx)) == 0;
+    while (ok && atomic_load(&ctx->running)) {
+        long long next = since;
+        char *batch = kv_events_since(ctx->kv_events, since, KV_EVENTS_WRITE_MAX, &next);
+        if (!batch) break;
+        if (batch[0]) {
+            c->out = batch;
+            ok = body_write(c, batch, strlen(batch), io_deadline(ctx)) == 0;
+            c->out = NULL;
+            since = next;
+            quiet_since = xtc_clock_mono();
+        }
+        free(batch);
+        if (!ok || kv_events_seq(ctx->kv_events) > since) continue;   /* more than one write's worth */
+        int64_t left = quiet_since + KV_EVENTS_PING_NS - xtc_clock_mono();
+        if (left <= 0) {
+            ok = body_write(c, ": ping\n\n", 8, io_deadline(ctx)) == 0;
+            quiet_since = xtc_clock_mono();
+            continue;
+        }
+        uint32_t rev = 0;
+        int rc = xtc_proc_wait_fd(c->fd, XTC_IO_READABLE | XTC_IO_HUP | XTC_IO_ERR, left, &rev);
+        if (rc == XTC_OK && (rev & (XTC_IO_READABLE | XTC_IO_HUP | XTC_IO_ERR))) {
+            char tmp[256];
+            long nr = conn_probe(c->fd, tmp, sizeof(tmp));
+            if ((nr != CONN_NO_DATA && nr <= 0) || (rev & (XTC_IO_HUP | XTC_IO_ERR))) ok = 0;
+        }
+        void *msg = NULL;
+        size_t sz = 0;
+        while (xtc_recv(&msg, &sz, 0) == XTC_OK) xtc_free(msg);   /* wake-ups */
+    }
+    (void)xtc_pg_unsubscribe(reg, REQ_GROUP_KV_EVENTS, xtc_self());
+    (void)xtc_pg_unsubscribe(reg, REQ_GROUP_READING, xtc_self());
+    c->keep = 0;   /* the client hung up, or the server is stopping */
+    return 200;
+}
+
+/* GET /v1/kv_blocks (--kv-events): the blocks every engine caches now and
+ * the event sequence they are as of. */
+static int handle_kv_blocks(Conn *c, ApiContext *ctx, const char *extra_headers) {
+    if (!ctx->kv_events) {
+        send_error_ex(c, 404, "KV events are off (start with --kv-events and --parallel >= 2)", extra_headers);
+        return 404;
+    }
+    send_json_heap(c, 200, kv_events_snapshot(ctx->kv_events), extra_headers);
+    return 200;
+}
+
+/* --kv-events: one hub for every paged engine, each pool with its event
+ * ring. Off, with a note, when a core is not paged (--parallel 1, device
+ * parts, MLA, recurrent models): there are no blocks to report. */
+static void kv_events_setup(ApiContext *ctx) {
+    if (!ctx->server_config.kv_events || !ctx->engine.core) {
+        if (ctx->server_config.kv_events)
+            DLOG_WARN("[API] --kv-events: off (needs --parallel >= 2: the paged KV)");
+        return;
+    }
+    int n = engines_n(ctx);
+    ctx->kv_events = kv_events_new(n, batch_core_kv_block(ctx->engine.core));
+    for (int k = 0; ctx->kv_events && k < n; k++) {
+        EngineShared *sh = engine_at(ctx, k);
+        if (batch_core_kv_events_enable(sh->core, KV_EVENTS_POOL) != 0) {
+            DLOG_WARN("[API] --kv-events: off (the KV is not paged for this model or device)");
+            kv_events_free(ctx->kv_events);
+            ctx->kv_events = NULL;
+            break;
+        }
+        sh->on_kv_events = on_engine_kv_events;
+    }
+}
+
 static void on_engine_drained(EngineShared *sh) {
     ApiContext *ctx = (ApiContext *)sh->run_exclusive_ud;
     KvStore *k = &ctx->kv_store;
@@ -4669,6 +4828,7 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
         start_parallel(ctx);
         sh->capacity = ctx->parallel_slots > 0 ? ctx->parallel_slots : 1;
         pe = start_devices(ctx) != 0 ? TN_ERR_THREAD_CREATE : start_engines(ctx);
+        if (pe == TN_OK) kv_events_setup(ctx);
     }
     if (pe != TN_OK) {
         stop_devices(ctx);
@@ -4695,6 +4855,8 @@ static void server_teardown(ApiContext *ctx);
 static void setup_undo(ApiContext *ctx) {
     atomic_store(&ctx->running, 0);
     stop_devices(ctx);
+    kv_events_free(ctx->kv_events);
+    ctx->kv_events = NULL;
     xtc_gate_destroy(ctx->req_gate);
     ctx->req_gate = NULL;
     tls_ctx_free(ctx);
@@ -5114,6 +5276,8 @@ static void server_teardown(ApiContext *ctx) {
         ctx->prompt_store_ready = 0;
     }
     kvstore_fini(&ctx->kv_store);
+    kv_events_free(ctx->kv_events);   /* the engines that published to it are gone */
+    ctx->kv_events = NULL;
     server_config_free(&ctx->server_config);
     metrics_fini(&ctx->metrics);
     lora_registry_fini(&ctx->loras);   /* no job holds an adapter any more */

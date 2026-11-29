@@ -24,6 +24,7 @@ void kv_pool_free(KvPool *p) {
     free(p->cached); free(p->hash); free(p->key);
     free(p->parent); free(p->parent_gen); free(p->gen);
     free(p->tokens); free(p->hnext); free(p->bucket);
+    free(p->events); free(p->ev_tokens);
     memset(p, 0, sizeof(*p));
 }
 
@@ -195,8 +196,36 @@ static void block_commit(KvPool *p, int b) {
     tn_mem_commit((char *)p->vs + (size_t)b * sc, sc);
 }
 
+/* Appends an event (when events are on). A full ring drops its oldest
+ * event, counted in events_lost; the stored event's tokens live in the
+ * same ring slot. */
+static void event_add(KvPool *p, int kind, int b) {
+    if (!p->events) return;
+    if (p->ev_n == p->ev_cap) {
+        p->ev_head = (p->ev_head + 1) % p->ev_cap;
+        p->ev_n--;
+        p->events_lost++;
+    }
+    int i = (p->ev_head + p->ev_n++) % p->ev_cap;
+    KvPoolEvent *e = &p->events[i];
+    memset(e, 0, sizeof(*e));
+    e->kind = kind;
+    e->first_token = -1;
+    if (kind == KV_EVENT_CLEARED) return;
+    e->hash = p->hash[b];
+    if (kind != KV_EVENT_STORED) return;
+    int up = p->parent[b];
+    e->parent_hash = up >= 0 ? p->hash[up] : 0;
+    e->key = p->key[b];
+    if (p->ev_session) snprintf(e->session, sizeof(e->session), "%s", p->ev_session);
+    e->first_token = i * p->block_size;
+    memcpy(p->ev_tokens + (size_t)e->first_token, p->tokens + (size_t)b * (size_t)p->block_size,
+           (size_t)p->block_size * sizeof(int));
+}
+
 /* Takes block b out of its hash chain. */
 static void unregister(KvPool *p, int b) {
+    event_add(p, KV_EVENT_REMOVED, b);
     int *link = &p->bucket[p->hash[b] & p->mask];
     while (*link != b) link = &p->hnext[*link];
     *link = p->hnext[b];
@@ -272,9 +301,13 @@ void kv_pool_register(KvPool *p, int b, int parent, uint64_t h, const int *token
     unsigned i = (unsigned)(h & p->mask);
     p->hnext[b] = p->bucket[i];
     p->bucket[i] = b;
+    event_add(p, KV_EVENT_STORED, b);
 }
 
 void kv_pool_forget_all(KvPool *p) {
+    int any = 0;
+    for (int b = 0; b < p->n_blocks && !any; b++) any = p->cached[b];
+    if (any) event_add(p, KV_EVENT_CLEARED, -1);
     for (int b = 0; b < p->n_blocks; b++) {
         if (!p->cached[b]) continue;
         if (p->ref[b] == 0) list_remove(p, 1, b);
@@ -348,6 +381,47 @@ void kv_pool_attach(const KvPool *p, RunState *s, const int *table) {
     s->kv_table = table;
     s->kv_block_shift = p->block_shift;
     s->kv_rows_per_block = p->rows_per_block;
+}
+
+int kv_pool_each_block(const KvPool *p, KvPoolBlockFn fn, void *ud) {
+    int n = 0;
+    for (int b = 0; b < p->n_blocks; b++) {
+        if (!p->cached[b]) continue;
+        int up = p->parent[b];
+        fn(ud, p->hash[b], up >= 0 && parent_live(p, b) ? p->hash[up] : 0, p->key[b]);
+        n++;
+    }
+    return n;
+}
+
+int kv_pool_events_enable(KvPool *p, int cap) {
+    free(p->events);
+    free(p->ev_tokens);
+    p->events = NULL;
+    p->ev_tokens = NULL;
+    p->ev_cap = p->ev_head = p->ev_n = 0;
+    if (cap <= 0) return 0;
+    p->events = (KvPoolEvent *)calloc((size_t)cap, sizeof(KvPoolEvent));
+    p->ev_tokens = (int *)calloc((size_t)cap * (size_t)p->block_size, sizeof(int));
+    if (!p->events || !p->ev_tokens) {
+        free(p->events);
+        free(p->ev_tokens);
+        p->events = NULL;
+        p->ev_tokens = NULL;
+        return -1;
+    }
+    p->ev_cap = cap;
+    return 0;
+}
+
+int kv_pool_take_events(KvPool *p, KvPoolEventFn fn, void *ud) {
+    int n = p->ev_n;
+    for (int k = 0; k < n; k++) {
+        const KvPoolEvent *e = &p->events[(p->ev_head + k) % p->ev_cap];
+        fn(ud, e, e->first_token >= 0 ? p->ev_tokens + e->first_token : NULL);
+    }
+    p->ev_head = p->ev_n = 0;
+    return n;
 }
 
 size_t kv_pool_bytes_per_pos(const KvPool *p) {

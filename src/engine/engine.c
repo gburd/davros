@@ -732,6 +732,7 @@ static void collect_core(Engine *e, int g) {
         if (rows > 0) xtc_hist_record_value(davros_stats.step_rows, rows);
     }
     flush_core_pieces(e);
+    if (sh->on_kv_events && device_quiet(e)) sh->on_kv_events(sh);   /* the pool is not stepping */
     for (;;) {
         CRIT_BEGIN();
         BatchCoreJob *cj = batch_core_take_done(sh->core);
@@ -1008,6 +1009,7 @@ static void handle(Engine *e, void *msg, size_t sz) {
             prompt_store_clear(e->sh->pstore);
             prefix_cache_reset(e->sh->slot0_cache);
             batch_core_reset_caches(e->sh->core);
+            if (e->sh->on_kv_events) e->sh->on_kv_events(e->sh);
         }
         EngineReplyMsg r = { ENGINE_REPLY, ok };
         (void)xtc_send(m->reply_to, &r, sizeof(r));
@@ -1168,6 +1170,7 @@ static void finish_recovery(Engine *e) {
     e->core_pending = NULL;
     e->core_jobs = 0;
     batch_core_reset(sh->core);    /* ends every session, empties the slots */
+    if (sh->on_kv_events) sh->on_kv_events(sh);
     CRIT_END();
     /* Caches may hold a half-written prefix or snapshot. */
     prefix_cache_reset(sh->slot0_cache);

@@ -125,6 +125,9 @@ typedef struct {
      * before it returns, so the app's loop runs the requests in flight to
      * their end (http_server.c drain_requests). */
     xtc_gate_t *req_gate;
+    /* --kv-events (ROADMAP 3.25): the KV block event hub every paged
+     * engine publishes to (api/kv_events.h); NULL when off or not paged. */
+    struct KvEvents *kv_events;
     long long   request_drain_ns;  /* drain budget; 0 = 28 s (tests set less) */
     atomic_int  requests_drained;  /* in the gate when it closed (log, tests) */
     atomic_int  requests_killed;   /* still running at the budget, so killed */

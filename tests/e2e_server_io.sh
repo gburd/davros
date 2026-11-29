@@ -8,7 +8,8 @@
 #   - --debug-endpoints shows libxtc's procs, loops, dial9 tail and dump;
 #   - /metrics passes `promtool check metrics` (when promtool is found);
 #   - keep-alive: many requests on one connection, none with --timeout-keep-alive 0;
-#   - --host: refused off loopback without --api-key, IPv6 ::1, a LAN address.
+#   - --host: refused off loopback without --api-key, IPv6 ::1, a LAN address;
+#   - --kv-events: the block event stream, the snapshot, resume, clear, session_id.
 # Usage: tests/e2e_server_io.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_server_io.sh <model.gguf>}"
@@ -293,6 +294,92 @@ start_server --timeout-keep-alive 0 || exit 1
 read -r n hdr shdr < <(keepalive_run)
 [ "$n" -gt 1 ] && [ "$hdr" = close ] && pass "--timeout-keep-alive 0: every reply closes ($n sockets)" \
     || fail "--timeout-keep-alive 0: $n connections, $hdr"
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+
+# 7b. KV block events (ROADMAP 3.17, 3.25): with --kv-events and --parallel 2
+#     a subscriber on GET /v1/kv_events sees BlockStored events in vLLM's
+#     shape for a request's prompt blocks, chained by parent hash and
+#     naming the request's session_id (from the body, or X-Session-ID);
+#     GET /v1/kv_blocks lists the same blocks as of the stream's sequence;
+#     resuming from a sequence (?since=) replays only what came after it;
+#     clearing the prompt cache is an AllBlocksCleared event; without
+#     --kv-events both routes are 404.
+start_server --parallel 2 --kv-events || exit 1
+python3 - "$PORT" > "$TMP/kv.out" 2>&1 <<'PY'
+import http.client, json, sys, threading, time
+port = int(sys.argv[1])
+got, lines = [], []
+def listen():
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    c.request("GET", "/v1/kv_events")
+    r = c.getresponse()
+    while True:
+        line = r.fp.readline()
+        if not line: break
+        lines.append(line)
+        if line.startswith(b"data: {"): got.append(json.loads(line[6:]))
+        if any(e["type"] == "AllBlocksCleared" for b in got for e in b["events"]): break
+t = threading.Thread(target=listen, daemon=True); t.start()
+time.sleep(0.5)
+def chat(content, sid=None, hdr=None):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+    body = {"messages": [{"role": "user", "content": content}], "max_tokens": 4, "temperature": 0}
+    if sid: body["session_id"] = sid
+    h = {"Content-Type": "application/json"}
+    if hdr: h["X-Session-ID"] = hdr
+    c.request("POST", "/v1/chat/completions", json.dumps(body), h)
+    r = c.getresponse(); r.read(); return r.status
+long = "Tell me about lighthouses. " * 12
+s1 = chat(long, sid="conv-A")
+s2 = chat("A different question about the sea and ships. " * 6, hdr="conv-B")
+time.sleep(1.0)
+c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+c.request("GET", "/v1/kv_blocks"); r = c.getresponse(); snap = json.loads(r.read())
+stored = [e for b in got for e in b["events"] if e["type"] == "BlockStored"]
+sessions = {e["session_id"] for e in stored}
+hashes = {e["block_hashes"][0] for e in stored}
+chained = all(e["parent_block_hash"] is None or e["parent_block_hash"] in hashes for e in stored)
+shape = all(set(e) >= {"block_hashes", "parent_block_hash", "token_ids", "block_size", "lora_id", "medium"}
+            and len(e["token_ids"]) == e["block_size"] for e in stored)
+held = {b[0] for eng in snap["engines"] for b in eng["blocks"]}
+last = got[-1]["seq"] if got else 0
+c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+c.request("GET", "/v1/kv_events?since=%d" % (last - 1), headers={"Connection": "close"})
+r = c.getresponse(); r.fp.readline()
+first = b""
+for _ in range(6):
+    l = r.fp.readline()
+    if l.startswith(b"id: "): first = l; break
+c.close()
+c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+c.request("POST", "/v1/prompt_cache/clear", "{}", {"Content-Type": "application/json"}); cr = c.getresponse(); cr.read()
+t.join(15)
+cleared = any(e["type"] == "AllBlocksCleared" for b in got for e in b["events"])
+ok = {
+    "stored": s1 == 200 and s2 == 200 and len(stored) >= 4 and sessions >= {"conv-A", "conv-B"} and chained and shape,
+    "snapshot": len(held) > 0 and hashes <= held and snap["seq"] >= last,
+    "resume": last > 0 and first.strip().decode() == "id: %d" % last,
+    "cleared": cleared,
+}
+for k, v in ok.items(): print(k, "ok" if v else "bad")
+print("detail", s1, s2, len(stored), sorted(x for x in sessions if x), chained, shape, len(hashes - held), snap["seq"], last,
+      first.strip().decode())
+PY
+kv() { awk -v k="$1" '$1 == k {print $2}' "$TMP/kv.out"; }
+[ "$(kv stored)" = ok ] \
+    && pass "/v1/kv_events: BlockStored events chained by parent, vLLM fields, session_id from body and X-Session-ID" \
+    || fail "/v1/kv_events: $(tail -3 "$TMP/kv.out")"
+[ "$(kv snapshot)" = ok ] && pass "/v1/kv_blocks holds every stored block as of the stream's sequence" \
+    || fail "/v1/kv_blocks: $(tail -3 "$TMP/kv.out")"
+[ "$(kv resume)" = ok ] && pass "?since=N-1 resumes with batch N" || fail "resume: $(grep detail "$TMP/kv.out")"
+[ "$(kv cleared)" = ok ] && pass "POST /v1/prompt_cache/clear is an AllBlocksCleared event" \
+    || fail "no AllBlocksCleared: $(tail -3 "$TMP/kv.out")"
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID"; rc=$?; SERVER_PID=
+[ "$rc" = 0 ] && pass "SIGTERM with a /v1/kv_events subscriber: exits 0" || fail "SIGTERM with a subscriber: exit $rc"
+start_server || exit 1
+[ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/v1/kv_events")" = 404 ] \
+    && [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/v1/kv_blocks")" = 404 ] \
+    && pass "without --kv-events both routes are 404" || fail "KV event routes answer without --kv-events"
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 
 # 8. --host: off loopback without --api-key the start is refused; IPv6

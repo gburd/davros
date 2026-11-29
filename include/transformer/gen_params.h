@@ -125,6 +125,10 @@ typedef struct {
     /* "cache_salt" key (0 = none): cached KV written under another salt is
      * not reused (KvKey.salt, gen_params_kv_key). */
     unsigned long long cache_salt;
+    /* "session_id" (vLLM; or the X-Session-ID header): the conversation the
+     * request belongs to, for KV block events (a stored block names it) and
+     * for routing between engines. Borrowed (the request's), "" = none. */
+    const char *session_id;
     /* The server's prefill device (--device openvino; 0 = none): prompt K/V
      * it computed is cached under this key (KvKey.dev), so a CPU-only server
      * never reads it from the disk store and the reverse. */

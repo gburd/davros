@@ -244,6 +244,10 @@ void print_usage(const char *prog_name) {
     printf("                      the client's next request (HTTP/1.1 keep-alive; default:\n");
     printf("                      %d, uvicorn's; 0 = close after every reply).\n", DAVROS_KEEPALIVE_TIMEOUT_DEFAULT);
     printf("  --keep-alive-requests <N> Requests one connection may carry (default: %d)\n", DAVROS_KEEPALIVE_REQUESTS_DEFAULT);
+    printf("  --kv-events         Publish KV block events for an external KV-cache router:\n");
+    printf("                      GET /v1/kv_events (SSE, vLLM's BlockStored / BlockRemoved /\n");
+    printf("                      AllBlocksCleared as JSON) and GET /v1/kv_blocks (a snapshot).\n");
+    printf("                      Needs --parallel >= 2 (the paged KV); behind --api-key.\n");
     printf("  --step-timeout <s>  Exit with an error when one generation step runs longer\n");
     printf("                      than this (a hung kernel); a supervisor restarts the\n");
     printf("                      process (default: %d; 0 = never)\n", DAVROS_STEP_TIMEOUT_DEFAULT);
@@ -900,6 +904,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                 fprintf(stderr, "Error: --timeout-keep-alive must be 0..%d seconds\n", DAVROS_CLIENT_TIMEOUT_MAX);
                 return TN_ERR_INVALID_CONFIG;
             }
+        } else if (strcmp(argv[i], "--kv-events") == 0) {
+            args->kv_events = true;
         } else if (strcmp(argv[i], "--keep-alive-requests") == 0 && i + 1 < argc) {
             args->keepalive_requests = atoi(argv[++i]);
             if (args->keepalive_requests < 1 || args->keepalive_requests > DAVROS_KEEPALIVE_REQUESTS_MAX) {

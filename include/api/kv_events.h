@@ -1,0 +1,78 @@
+#ifndef DAVROS_API_KV_EVENTS_H
+#define DAVROS_API_KV_EVENTS_H
+
+/*
+ * api/kv_events — KV block events for an external KV-cache router
+ * (2026-11-29, ROADMAP 3.17 and 3.25).
+ *
+ * The paged KV pools (one per engine) record the blocks they cache and
+ * drop (kv_cache/kv_pool.h). Each engine hands its events to this hub
+ * between steps (kv_events_publish, on the engine proc). The hub numbers
+ * them in one sequence, keeps the newest KV_EVENTS_KEEP of them for
+ * subscribers that reconnect, and keeps the set of blocks every engine
+ * holds, so a router that starts late reads a snapshot first and then
+ * follows the stream from that snapshot's sequence.
+ *
+ * Events are vLLM's KVEventBatch shapes (vllm/distributed/kv_events.py), as
+ * JSON, so llm-d's and Dynamo's indexers can read them with a JSON decoder
+ * in place of msgspec:
+ *   {"seq": N, "ts": seconds, "data_parallel_rank": engine,
+ *    "events": [{"type": "BlockStored", "block_hashes": [h],
+ *                "parent_block_hash": p | null, "token_ids": [...],
+ *                "block_size": 16, "lora_id": id | null, "medium": "CPU",
+ *                "lora_name": null, "session_id": s | null}
+ *             | {"type": "BlockRemoved", "block_hashes": [h], "medium": "CPU"}
+ *             | {"type": "AllBlocksCleared"}]}
+ * Hashes are kv_pool_hash values, unsigned 64-bit; they chain through the
+ * parent and cover the tokens, the LoRA adapter, cache_salt and steering.
+ * vLLM sends over ZMQ PUB; davros has no ZMQ, so the stream is SSE on the
+ * HTTP server (GET /v1/kv_events), behind --api-key and --tls-cert like
+ * every other route.
+ *
+ * Thread-safe: engines publish and request procs read under one mutex.
+ */
+
+#include "kv_cache/kv_pool.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define KV_EVENTS_KEEP   4096   /* event batches kept for reconnecting subscribers */
+#define KV_EVENTS_POOL   4096   /* each engine pool's own ring between drains */
+
+typedef struct KvEvents KvEvents;
+
+/* A hub for n_engines engines; NULL out of memory. */
+KvEvents *kv_events_new(int n_engines, int block_size);
+void      kv_events_free(KvEvents *h);
+
+/* Engine `engine` hands over its pool's new events (call with the
+ * events batch_core_take_kv_events gives, from inside its callback:
+ * kv_events_add for each, then kv_events_commit once). lost: the pool's
+ * events_lost so far; when it grew, the batch says so ("lost" field) and
+ * a subscriber must take a new snapshot. */
+void kv_events_add(KvEvents *h, int engine, const KvPoolEvent *e, const int *tokens);
+void kv_events_commit(KvEvents *h, int engine, long long lost);
+
+/* The newest sequence number (0: none yet). */
+long long kv_events_seq(KvEvents *h);
+
+/* The batches after `since`, as SSE events ("id: <seq>\ndata: <json>\n\n"
+ * each), into a heap string, at most max_bytes of them (0: no limit).
+ * *next is the last sequence written (since when none). When `since` is
+ * older than the oldest batch kept, the first event is a gap event
+ * ("event: gap"), so the subscriber knows to take a snapshot. NULL out of
+ * memory; "" when there is nothing new. */
+char *kv_events_since(KvEvents *h, long long since, size_t max_bytes, long long *next);
+
+/* Every block the engines hold now, as JSON: {"seq": N, "block_size": B,
+ * "engines": [{"engine": k, "blocks": [[hash, parent | null, lora | null],
+ * ...]}]}. A subscriber that reads this, then the stream from "seq",
+ * misses nothing. Heap; NULL out of memory. */
+char *kv_events_snapshot(KvEvents *h);
+
+/* Events published since start, and the batches a slow subscriber missed
+ * (the stream had moved past them). /metrics. */
+long long kv_events_total(KvEvents *h);
+
+#endif /* DAVROS_API_KV_EVENTS_H */

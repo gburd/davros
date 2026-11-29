@@ -399,6 +399,21 @@ rotate them. A build without OpenSSL refuses `--tls-cert` (see
 [INSTALL.md](INSTALL.md#build-from-source)). On SIGINT/SIGTERM the server stops generating: running requests end with
 `finish_reason: cancelled` and the text so far, and queued ones get `503`.
 
+**KV block events (`--kv-events`).** A router in front of several servers can send each
+request to the one whose cache holds its prefix. `GET /v1/kv_events` is a server-sent event
+stream of the blocks the paged KV cache stores and drops, in vLLM's `KVEventBatch` shape as JSON:
+each event is `id: <seq>` and `data: {"seq", "ts", "data_parallel_rank": <engine>, "events":
+[...]}` with `BlockStored` (`block_hashes`, `parent_block_hash`, `token_ids`, `block_size`,
+`lora_id`, `medium`, `session_id`), `BlockRemoved` and `AllBlocksCleared` events. A block's hash
+chains through its parent and covers its tokens, the LoRA adapter, `cache_salt` and steering.
+`GET /v1/kv_blocks` returns every block each engine holds and the sequence it is current to: read
+it, then `GET /v1/kv_events?since=<seq>` (or reconnect with `Last-Event-ID`) to miss nothing. The
+server keeps the last 4096 batches; a client further behind gets an `event: gap` first, and a
+batch with `"lost": true` means the server dropped events, so the client should read
+`/v1/kv_blocks` again. A request's `session_id` (or `X-Session-ID` header) is named on the blocks it
+stores and keeps its session on one engine with `--engines N`. Needs `--parallel` 2 or more; behind
+`--api-key` like the other routes.
+
 If the scheduler crashes, the server restarts it without dropping connections: requests that
 were generating get `503` with `Retry-After: 1` and an error of type `engine_restarted`
 (`"retryable": true`; streams get it as an SSE error event), queued requests keep their place,

@@ -128,6 +128,7 @@ typedef struct {
     int              max_connections;  /* --max-connections: open client connections at once */
     int              keepalive_timeout_s;  /* --timeout-keep-alive: idle seconds between requests, 0 = one request each */
     int              keepalive_requests;   /* --keep-alive-requests: requests one connection may carry */
+    int              kv_events;            /* --kv-events: KV block events and /v1/kv_blocks (ROADMAP 3.25) */
     int              step_timeout_s;   /* --step-timeout: hung-device limit, 0 = off */
     int              encoder_max_tokens; /* --encoder-max-tokens: systemone / rerank / encoder embeddings request budget, 0 = none */
     int              parallel;        /* --parallel: chat requests served at once (1 = sequential) */

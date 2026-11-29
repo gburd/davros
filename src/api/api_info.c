@@ -299,6 +299,7 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, "]");
     jb_raw(&jb, ","); jb_key(&jb, "max_connections");
     jb_int(&jb, ctx ? ctx->server_config.max_connections : DAVROS_MAX_CONNECTIONS_DEFAULT);
+    jb_raw(&jb, ","); jb_key(&jb, "kv_events"); jb_bool(&jb, ctx && ctx->kv_events);
     jb_raw(&jb, ","); jb_key(&jb, "keep_alive_timeout_s");
     jb_int(&jb, ctx ? ctx->server_config.keepalive_timeout_s : DAVROS_KEEPALIVE_TIMEOUT_DEFAULT);
     jb_raw(&jb, ","); jb_key(&jb, "keep_alive_requests");

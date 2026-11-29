@@ -1,8 +1,8 @@
 /*
  * tests/test_kv_pool.c — the paged KV pool (kv_cache/kv_pool.h, ROADMAP
  * 3.3a): block alloc/free, reference counts, free-list order, out of
- * blocks, kv_row()'s walk through a block table, and the walk over the
- * block cache's sequences (kv_pool_each_chain).
+ * blocks, kv_row()'s walk through a block table, the walk over the
+ * block cache's sequences (kv_pool_each_chain), and the block events.
  */
 #include "test_harness.h"
 #include "kv_cache/kv_pool.h"
@@ -210,11 +210,68 @@ static void test_each_chain(void) {
     kv_pool_free(&p);
 }
 
+/* KV block events (ROADMAP 3.25): a registration is a stored event with the
+ * parent's hash, the tokens and the session; handing a cached block out
+ * again is a removed event; forget_all is one cleared event; a full ring
+ * drops its oldest and counts it. */
+typedef struct { int n; KvPoolEvent e[16]; int tok0[16]; } Seen;
+static void seen_fn(void *ud, const KvPoolEvent *e, const int *tokens) {
+    Seen *s = (Seen *)ud;
+    if (s->n < 16) { s->e[s->n] = *e; s->tok0[s->n] = tokens ? tokens[0] : -1; s->n++; }
+}
+
+static void test_events(void) {
+    Config c = small_cfg();
+    KvPool p;
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 2, 4, KV_TYPE_F32, NULL }) == TN_OK, "pool of 2 blocks");
+    static const int t0[4] = { 1, 2, 3, 4 }, t1[4] = { 5, 6, 7, 8 };
+    uint64_t h0 = kv_pool_hash(0, t0, 4, K0), h1 = kv_pool_hash(h0, t1, 4, K0);
+    int a = kv_pool_alloc(&p), b = kv_pool_alloc(&p);
+    kv_pool_register(&p, a, -1, h0, t0, K0);
+    TEST_ASSERT_EQ(p.ev_n, 0, "events are off until enabled");
+    TEST_ASSERT(kv_pool_events_enable(&p, 3) == 0, "enable a ring of 3");
+    p.ev_session = "conv-7";
+    kv_pool_register(&p, b, a, h1, t1, K0);
+    Seen s;
+    memset(&s, 0, sizeof(s));
+    TEST_ASSERT_EQ(kv_pool_take_events(&p, seen_fn, &s), 1, "one stored event");
+    TEST_ASSERT(s.e[0].kind == KV_EVENT_STORED && s.e[0].hash == h1 && s.e[0].parent_hash == h0 &&
+                s.tok0[0] == 5 && strcmp(s.e[0].session, "conv-7") == 0,
+                "stored: its hash, the parent's, its tokens and the session");
+    TEST_ASSERT_EQ(kv_pool_take_events(&p, seen_fn, &s), 0, "taken once");
+    kv_pool_unref(&p, b);
+    kv_pool_unref(&p, a);
+    TEST_ASSERT_EQ(p.ev_n, 0, "a freed block stays cached: no event");
+    (void)kv_pool_alloc(&p);                    /* evicts the LRU cached block (b, freed first) */
+    memset(&s, 0, sizeof(s));
+    (void)kv_pool_take_events(&p, seen_fn, &s);
+    TEST_ASSERT(s.n == 1 && s.e[0].kind == KV_EVENT_REMOVED && s.e[0].hash == h1, "eviction: removed h1");
+    kv_pool_forget_all(&p);
+    kv_pool_forget_all(&p);                     /* nothing cached: no second event */
+    memset(&s, 0, sizeof(s));
+    (void)kv_pool_take_events(&p, seen_fn, &s);
+    TEST_ASSERT(s.n == 1 && s.e[0].kind == KV_EVENT_CLEARED, "forget_all: one cleared event");
+    /* Four events into a ring of 3: the oldest is dropped and counted. */
+    int x = kv_pool_alloc(&p);
+    for (int i = 0; i < 4; i++) {
+        int ti[4] = { 10 + i, 0, 0, 0 };
+        kv_pool_register(&p, x, -1, kv_pool_hash(0, ti, 4, K0), ti, K0);
+        kv_pool_forget_all(&p);                 /* stored + cleared each time: 8 events */
+    }
+    memset(&s, 0, sizeof(s));
+    TEST_ASSERT_EQ(kv_pool_take_events(&p, seen_fn, &s), 3, "the ring keeps 3");
+    TEST_ASSERT_EQ(p.events_lost, 5, "5 dropped and counted");
+    TEST_ASSERT(s.e[2].kind == KV_EVENT_CLEARED && s.e[1].kind == KV_EVENT_STORED && s.tok0[1] == 13,
+                "the newest are kept, in order");
+    kv_pool_free(&p);
+}
+
 int main(void) {
     RUN_TEST(test_alloc_free_refcount);
     RUN_TEST(test_table_walk);
     RUN_TEST(test_prefix_cache);
     RUN_TEST(test_prefix_cache_kv_key);
     RUN_TEST(test_each_chain);
+    RUN_TEST(test_events);
     TEST_SUMMARY();
 }

@@ -365,6 +365,7 @@ static long long blocks_to_start(const BatchCore *bc, const BatchCoreJob *job) {
 static void slot_register_blocks(BatchCore *bc, Slot *sl) {
     if (!sl->job || !sl->job->use_cache || !sl->job->g.pcache) return;
     const int bs = bc->pool.block_size;
+    bc->pool.ev_session = sl->job->gp ? sl->job->gp->session_id : NULL;   /* stored events name it */
     int full = sl->pc->n / bs;
     /* With a prefill device, the blocks a cold run fills alike only
      * (canon): not a decode row's (the CPU's, where a later prompt's chunk
@@ -391,6 +392,7 @@ static void slot_register_blocks(BatchCore *bc, Slot *sl) {
         if (i == 0 || bc->pool.cached[sl->table[i - 1]])
             kv_pool_register(&bc->pool, sl->table[i], i ? sl->table[i - 1] : -1, h, tok, key);
     }
+    bc->pool.ev_session = NULL;   /* the job's string; it may be freed before the next call */
 }
 
 /* A slot's job has ended: paged, its blocks go back to the pool (its full
@@ -1710,6 +1712,22 @@ BatchCoreJob *batch_core_take_done(BatchCore *bc) {
 static void slot_forget(BatchCore *bc, Slot *sl) {
     if (bc->paged) slot_release_kv(bc, sl);
     else prefix_cache_reset(sl->pc);
+}
+
+int batch_core_kv_events_enable(BatchCore *bc, int cap) {
+    if (!bc || !bc->paged) return -1;
+    return kv_pool_events_enable(&bc->pool, cap);
+}
+
+int batch_core_take_kv_events(BatchCore *bc, KvPoolEventFn fn, void *ud, long long *lost) {
+    if (!bc || !bc->paged || !bc->pool.events) return 0;
+    if (lost) *lost = bc->pool.events_lost;
+    return kv_pool_take_events(&bc->pool, fn, ud);
+}
+
+int batch_core_kv_blocks_each(const BatchCore *bc, KvPoolBlockFn fn, void *ud) {
+    if (!bc || !bc->paged) return -1;
+    return kv_pool_each_block(&bc->pool, fn, ud);
 }
 
 int batch_core_slot_kv(BatchCore *bc, int i, RunState **s, PrefixCache **pc) {
