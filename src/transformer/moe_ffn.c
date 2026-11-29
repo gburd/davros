@@ -305,6 +305,19 @@ static int rows_expert_table(TnMoEExpertJob *experts, const TransformerWeights *
     return ne + 1;
 }
 
+/* The router options of one layer: the model's gating, norm and scale,
+ * the layer's selection bias (DeepSeek-V3 exp_probs_b) and router bias
+ * (GPT-OSS), and the expert groups. */
+static MoERouterOpts layer_router_opts(const TransformerWeights *w, const MoEConfig *mc,
+                                       int layer) {
+    MoERouterOpts o = { mc->expert_gating_func, mc->expert_weights_norm,
+                        mc->expert_weights_scale,
+                        w->moe_probs_b ? w->moe_probs_b[layer] : NULL,
+                        w->moe_gate_b ? w->moe_gate_b[layer] : NULL,
+                        mc->n_expert_groups, mc->n_group_used };
+    return o;
+}
+
 int moe_ffn_forward_rows(SpecBatchScratch *sb, int n_rows, const TransformerWeights *w,
                          const Config *cfg, const MoEConfig *mc, int layer, ThreadPool *tp) {
     const int dim = cfg->dim, ne = mc->num_experts, top_k = mc->num_experts_per_tok;
@@ -336,9 +349,7 @@ int moe_ffn_forward_rows(SpecBatchScratch *sb, int n_rows, const TransformerWeig
     if (t_step) tn_step_timing_add(TN_STEP_13_PRE_FFN_RMSNORM, tn_step_timing_now_ns() - t_step);
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     tn_matmul_f32_batch(logits, sb->xb, (const float *)w->moe_gate_w[layer], dim, ne, n_rows, tp);
-    const MoERouterOpts ropts = { mc->expert_gating_func, mc->expert_weights_norm,
-                                  mc->expert_weights_scale, NULL,
-                                  w->moe_gate_b ? w->moe_gate_b[layer] : NULL };
+    const MoERouterOpts ropts = layer_router_opts(w, mc, layer);
     memset(used, 0, (size_t)ne);
     for (int k = 0; k < n_rows; k++) {
         int *pk = pick + (size_t)k * n_pick;
@@ -426,9 +437,7 @@ void moe_ffn_forward(RunState              *s,
     }
 
     /* Router computes gate matmul, gating, top-k (+ norm/scale) in one call */
-    const MoERouterOpts ropts = { mc->expert_gating_func, mc->expert_weights_norm,
-                                  mc->expert_weights_scale, NULL,
-                                  w->moe_gate_b ? w->moe_gate_b[layer] : NULL };
+    const MoERouterOpts ropts = layer_router_opts(w, mc, layer);
     moe_router_forward_opts(expert_scores,
                             selected_experts,
                             selected_scores,

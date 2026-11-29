@@ -38,6 +38,11 @@ typedef struct {
     /* Router bias added to the logits before gating (GPT-OSS
      * ffn_gate_inp.bias). NULL = none. */
     const float *logit_bias;
+    /* Group-limited routing (DeepSeek-V3 n_group / topk_group): the experts
+     * form n_groups equal groups, each scored by the sum of its two best
+     * (biased) probabilities; only the n_group_used best groups take part
+     * in the top-k. n_groups <= 1 = no groups. */
+    int n_groups, n_group_used;
 } MoERouterOpts;
 
 void moe_router_forward_opts(float       *expert_scores,

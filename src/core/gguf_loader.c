@@ -272,6 +272,18 @@ static float *norm_to_f32(const GGUFHeader *hdr, const char *name,
     return tensor_to_f32(t, n_elems, store);
 }
 
+/* An F32 tensor of exactly n values, zero-copy (NULL with a message when
+ * missing or not that). */
+static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
+    const GGUFTensor *t = gguf_find_tensor(hdr, name);
+    if (!t) { fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name); return NULL; }
+    if (t->type != GGUF_TYPE_F32 || !tensor_elems_ok(t, n)) {
+        fprintf(stderr, "[gguf_loader] '%s' must be %zu F32 values\n", name, n);
+        return NULL;
+    }
+    return (float *)t->data;
+}
+
 /* ── Architecture allow-list (2026-11-10) ─────────────────────────────────
  * Only architectures with a loader and a forward path that match the model
  * are accepted; anything else used to run the generic dense path whenever
@@ -1135,6 +1147,24 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
      * (V2 / V2.5 GGUFs carry no gating key); norm defaults to false. */
     moe_config_read_gating(mc, hdr, MOE_GATING_SOFTMAX, 0);
 
+    /* DeepSeek-V3 group-limited routing (llama-model.cpp: expert_count must
+     * divide into the groups, and fewer groups are used than exist). */
+    {
+        char gk[128];
+        snprintf(gk, sizeof(gk), "%s.expert_group_count", hdr->arch);
+        mc->n_expert_groups = (int)gguf_meta_u32(hdr, gk, 0);
+        snprintf(gk, sizeof(gk), "%s.expert_group_used_count", hdr->arch);
+        mc->n_group_used = (int)gguf_meta_u32(hdr, gk, 0);
+        if (mc->n_expert_groups > 1 &&
+            (mc->num_experts % mc->n_expert_groups != 0 || mc->n_group_used <= 0 ||
+             mc->n_group_used >= mc->n_expert_groups)) {
+            fprintf(stderr, "[gguf_loader] %s: expert_group_count %d must divide expert_count %d "
+                            "and expert_group_used_count %d must be between 1 and it\n",
+                    hdr->arch, mc->n_expert_groups, mc->num_experts, mc->n_group_used);
+            return TN_ERR_INVALID_CONFIG;
+        }
+    }
+
     mc->is_moe  = true;
     mc->has_mla = 1;
     return moe_shape_check(hdr, mc);
@@ -1600,9 +1630,15 @@ static TernaryError weights_from_gguf_deepseek2(
             if (pe != TN_OK) return pe;
             w->s1[l] = w->s2[l] = w->s3[l] = 1.0f;
         } else {
-            /* MoE FFN layer: router and routed experts */
+            /* MoE FFN layer: router and routed experts, and the DeepSeek-V3
+             * selection bias when the file has one. */
             TernaryError re = load_routed_experts(w, hdr, l, dim, num_experts, exp_hid);
             if (re != TN_OK) return re;
+            snprintf(name_buf, sizeof(name_buf), "blk.%d.exp_probs_b.bias", l);
+            if (gguf_find_tensor(hdr, name_buf)) {
+                w->moe_probs_b[l] = f32_exact(hdr, name_buf, (size_t)num_experts);
+                if (!w->moe_probs_b[l]) return TN_ERR_INVALID_WEIGHTS;
+            }
 
             /* Shared expert weights — heap-copy as Q4_K when available.
              * Uses DS_LOAD_SHEXP_HEAP which records per-layer type for correct dispatch.
@@ -2258,19 +2294,8 @@ static TernaryError weights_from_gguf_nemotron_h(TransformerWeights *w, const Co
     return TN_OK;
 }
 
-/* ── weights_from_gguf() ── */
-/* An F32 tensor of exactly n values, zero-copy (NULL with a message when
- * missing or not that). */
-static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
-    const GGUFTensor *t = gguf_find_tensor(hdr, name);
-    if (!t) { fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name); return NULL; }
-    if (t->type != GGUF_TYPE_F32 || !tensor_elems_ok(t, n)) {
-        fprintf(stderr, "[gguf_loader] '%s' must be %zu F32 values\n", name, n);
-        return NULL;
-    }
-    return (float *)t->data;
-}
 
+/* ── weights_from_gguf() ── */
 /* GPT-OSS's per-layer extras (llama.cpp openai-moe.cpp load_arch_tensors):
  * attention output bias, attention sinks, router bias and the gate / up /
  * down expert biases, all F32. */

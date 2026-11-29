@@ -493,7 +493,7 @@ static void test_mixtral_loads_and_routes(void) {
         int sel[2];
         for (int i = 0; i < D; i++) x[i] = 1.0f;
         const MoERouterOpts o = { L.mc.expert_gating_func, L.mc.expert_weights_norm,
-                                  L.mc.expert_weights_scale, NULL, NULL };
+                                  L.mc.expert_weights_scale, NULL, NULL, 0, 0 };
         moe_router_forward_opts(scores, sel, sel_sc, x, (const float *)L.w.moe_gate_w[0], D, 4, 2,
                                 &o, NULL);
         float w1 = 1.0f / (1.0f + expf(-0.8f));
@@ -632,6 +632,29 @@ static void test_deepseek2_legacy_accepted(void) {
     TEST_ASSERT(moe_config_from_gguf(&mc, h) == TN_OK && mc.has_mla && mc.is_moe &&
                 mc.qk_nope_head_dim == 128 && mc.num_experts == 64,
                 "V2-Lite header reads as MLA + MoE");
+    free(h);
+}
+
+/* DeepSeek-V3 expert groups (expert_group_count / expert_group_used_count)
+ * reach the MoE config; groups that do not divide the experts, or that use
+ * every group, are refused. */
+static void test_deepseek2_expert_groups(void) {
+    GGUFHeader *h = build_v2_lite();
+    MoEConfig mc;
+    set_meta(h, "expert_group_count", 8);
+    set_meta(h, "expert_group_used_count", 3);
+    TEST_ASSERT(moe_config_from_gguf(&mc, h) == TN_OK && mc.n_expert_groups == 8 &&
+                mc.n_group_used == 3, "deepseek2 expert groups are read");
+    set_meta(h, "expert_group_count", 7);
+    TEST_ASSERT(moe_config_from_gguf(&mc, h) == TN_ERR_INVALID_CONFIG,
+                "7 groups of 64 experts refused");
+    set_meta(h, "expert_group_count", 8);
+    set_meta(h, "expert_group_used_count", 8);
+    TEST_ASSERT(moe_config_from_gguf(&mc, h) == TN_ERR_INVALID_CONFIG,
+                "using all 8 of 8 groups refused");
+    set_meta(h, "expert_group_count", 1);
+    set_meta(h, "expert_group_used_count", 1);
+    TEST_ASSERT(moe_config_from_gguf(&mc, h) == TN_OK, "one group (GigaChat3, Moonlight) loads");
     free(h);
 }
 
@@ -917,6 +940,7 @@ static GGUFHeader *build_ds2_shexp(float **wg, float **wu, float **wd) {
     tensor_f32(h, "blk.0.attn_kv_b.weight", 64, 2 * (96 + 128));
     tensor_f32(h, "blk.0.attn_output.weight", 2 * 128, SD);
     tensor_f32(h, "blk.0.ffn_gate_inp.weight", SD, NE);
+    tensor_f32(h, "blk.0.exp_probs_b.bias", NE, 0);
     static const char *const exps[3] = { "blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight",
                                          "blk.0.ffn_down_exps.weight" };
     for (int i = 0; i < 3; i++) {
@@ -973,6 +997,8 @@ static void test_deepseek2_widened_shared_expert(void) {
         unload(&L, h);
         return;
     }
+    TEST_ASSERT(L.w.moe_probs_b[0] == (const float *)find_mut(h, "blk.0.exp_probs_b.bias")->data,
+                "the expert selection bias (exp_probs_b) is wired zero-copy");
     TEST_ASSERT(L.w.shared_w2_type_per_layer && L.w.shared_w2_type_per_layer[0] == GGUF_TYPE_F32 &&
                     L.w.shared_w1_type_per_layer[0] == GGUF_TYPE_Q4_K,
                 "the widened shared down is recorded as F32, the kept Q4_K gate as Q4_K");
@@ -2349,6 +2375,7 @@ int main(void) {
     RUN_TEST(test_mixtral_late_refusal_unwinds);
     RUN_TEST(test_deepseek2_split_layout_refused);
     RUN_TEST(test_deepseek2_legacy_accepted);
+    RUN_TEST(test_deepseek2_expert_groups);
     RUN_TEST(test_moe_shape_limits);
     RUN_TEST(test_default_head_matches_reference);
     RUN_TEST(test_mixtral_matches_reference);

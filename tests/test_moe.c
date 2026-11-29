@@ -155,6 +155,72 @@ static void test_moe_router_scores_sum_1(void) {
 }
 
 /* ================================================================
+ * TEST 3b: DeepSeek-V3 routing: selection bias and expert groups
+ * ================================================================ */
+
+/* Eight experts in four groups of two, sigmoid gating, top-2 within the
+ * best two groups, a selection bias, renormalized weights scaled by 2.5
+ * (DeepSeek-V3's noaux_tc router). The values are chosen so that the
+ * router without the groups and the router without the bias each pick a
+ * different pair. */
+static void test_moe_router_groups_and_bias(void) {
+    enum { NE = 8, K = 2 };
+    float logits[NE] = { -0.7f, 0.9f, -1.5f, 1.6f, 2.4f, -3.0f, 3.1f, 0.2f };
+    const float bias[NE] = { 0.0f, 0.0f, 0.57f, 0.57f, 0.31f, 0.57f, -0.21f, 0.57f };
+    float p[NE];
+    for (int e = 0; e < NE; e++) p[e] = 1.0f / (1.0f + expf(-logits[e]));
+    /* Reference: biased scores, group score = sum of a group's two, keep
+     * the best two groups, top-2 of the biased scores inside them, weights
+     * are the unbiased p renormalized and scaled. */
+    float b[NE], gs[4];
+    for (int e = 0; e < NE; e++) b[e] = p[e] + bias[e];
+    for (int g = 0; g < 4; g++) gs[g] = b[2 * g] + b[2 * g + 1];
+    int g1 = 0;
+    for (int g = 1; g < 4; g++) if (gs[g] > gs[g1]) g1 = g;
+    int g2 = g1 == 0 ? 1 : 0;
+    for (int g = 0; g < 4; g++) if (g != g1 && gs[g] > gs[g2]) g2 = g;
+    int r0 = -1, r1 = -1;
+    for (int e = 0; e < NE; e++) {
+        if (e / 2 != g1 && e / 2 != g2) continue;
+        if (r0 < 0 || b[e] > b[r0]) { r1 = r0; r0 = e; }
+        else if (r1 < 0 || b[e] > b[r1]) r1 = e;
+    }
+    const float sum = p[r0] + p[r1];
+
+    MoERouterOpts o;
+    memset(&o, 0, sizeof(o));
+    o.gating_func = MOE_GATING_SIGMOID;
+    o.norm_weights = 1;
+    o.weights_scale = 2.5f;
+    o.sel_bias = bias;
+    o.n_groups = 4;
+    o.n_group_used = 2;
+    int pick[K];
+    float wgt[K];
+    float sc[NE];
+    memcpy(sc, logits, sizeof(sc));
+    moe_router_select(sc, pick, wgt, NE, K, &o);
+    TEST_ASSERT(pick[0] == r0 && pick[1] == r1, "grouped, biased top-2 matches the reference");
+    TEST_ASSERT(fabsf(wgt[0] - 2.5f * p[r0] / sum) < 1e-6f &&
+                fabsf(wgt[1] - 2.5f * p[r1] / sum) < 1e-6f,
+                "weights are the unbiased probabilities, renormalized and scaled");
+    printf("  groups %d,%d picks %d,%d\n", g1, g2, r0, r1);
+
+    /* The same router without groups or without the bias picks otherwise:
+     * the test can tell each part is applied. */
+    int pick_ng[K], pick_nb[K];
+    MoERouterOpts no_groups = o, no_bias = o;
+    no_groups.n_groups = 0;
+    no_bias.sel_bias = NULL;
+    memcpy(sc, logits, sizeof(sc));
+    moe_router_select(sc, pick_ng, wgt, NE, K, &no_groups);
+    memcpy(sc, logits, sizeof(sc));
+    moe_router_select(sc, pick_nb, wgt, NE, K, &no_bias);
+    TEST_ASSERT(pick_ng[0] != r0 || pick_ng[1] != r1, "without groups the picks differ");
+    TEST_ASSERT(pick_nb[0] != r0 || pick_nb[1] != r1, "without the bias the picks differ");
+}
+
+/* ================================================================
  * TEST 4: FFN output finite + Leak-free cleanup
  * ================================================================ */
 
@@ -270,6 +336,7 @@ int main(void) {
     RUN_TEST(test_moe_config_dense);
     RUN_TEST(test_moe_router_topk);
     RUN_TEST(test_moe_router_scores_sum_1);
+    RUN_TEST(test_moe_router_groups_and_bias);
     RUN_TEST(test_moe_ffn_output_finite);
     RUN_TEST(test_moe_dense_unchanged);
     TEST_SUMMARY();

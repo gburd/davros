@@ -104,6 +104,10 @@ typedef struct {
     float **attn_sinks;
     float **moe_gate_b;
     float **moe_b1, **moe_b3, **moe_b2;
+    /* DeepSeek-V3 expert selection bias (blk.N.exp_probs_b.bias,
+     * [n_experts] F32 in the mmap): steers the top-k only. NULL entries
+     * for the layers and models without one. */
+    float **moe_probs_b;
 
     /* Output classifier: dim * vocab_size.
      * Weight-tied to token_embedding_table when wcls_is_ternary is false. */

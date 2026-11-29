@@ -93,6 +93,11 @@ typedef struct {
     int   expert_gating_func;
     int   expert_weights_norm;
     float expert_weights_scale;
+    /* Group-limited routing (2026-11-29), "<arch>.expert_group_count" and
+     * "<arch>.expert_group_used_count" (DeepSeek-V3 n_group / topk_group;
+     * see MoERouterOpts). 0 or 1 = no groups. */
+    int   n_expert_groups;
+    int   n_group_used;
 } MoEConfig;
 
 #define MOE_GATING_SOFTMAX 1

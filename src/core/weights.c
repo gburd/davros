@@ -72,6 +72,7 @@ TernaryError weights_alloc_pointers(TransformerWeights *w, const Config *cfg) {
     w->moe_b1 = (float **)calloc(nl, sizeof(float *));
     w->moe_b3 = (float **)calloc(nl, sizeof(float *));
     w->moe_b2 = (float **)calloc(nl, sizeof(float *));
+    w->moe_probs_b = (float **)calloc(nl, sizeof(float *));
     w->rms_post_att_weight = (float **)calloc(nl, sizeof(float *));
     w->rms_post_ffn_weight = (float **)calloc(nl, sizeof(float *));
     w->bq = (float **)calloc(nl, sizeof(float *));
@@ -92,7 +93,7 @@ TernaryError weights_alloc_pointers(TransformerWeights *w, const Config *cfg) {
         !w->q35_ssm_beta || !w->q35_ssm_norm || !w->q35_ssm_out ||
         !w->qwen3moe_attn_q_norm || !w->qwen3moe_attn_k_norm ||
         !w->rms_post_att_weight || !w->rms_post_ffn_weight || !w->bo || !w->attn_sinks ||
-        !w->moe_gate_b || !w->moe_b1 || !w->moe_b3 || !w->moe_b2 ||
+        !w->moe_gate_b || !w->moe_b1 || !w->moe_b3 || !w->moe_b2 || !w->moe_probs_b ||
         !w->bq || !w->bk || !w->bv) {
         weights_free_pointers(w);
         return TN_ERR_OOM;
@@ -146,6 +147,7 @@ void weights_free_pointers(TransformerWeights *w) {
     free(w->rms_post_att_weight); free(w->rms_post_ffn_weight);
     free(w->bo); free(w->attn_sinks);
     free(w->moe_gate_b); free(w->moe_b1); free(w->moe_b3); free(w->moe_b2);
+    free(w->moe_probs_b);
     if (w->wcls_i8) free(w->wcls_i8);
     if (w->wcls_i8_scales) free(w->wcls_i8_scales);
     if (w->wcls_i4) free(w->wcls_i4);

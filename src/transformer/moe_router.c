@@ -64,6 +64,34 @@ static void top_k_select(const float *scores, int n, int k,
     }
 }
 
+/* Group-limited routing (llama.cpp build_moe_ffn, after DeepSeek-V3's
+ * modeling_deepseek.py): the n_expert experts form n_groups groups of
+ * consecutive experts; a group scores the sum of its two best entries of
+ * sel; every expert outside the n_used best groups gets -inf, so the top-k
+ * that follows picks only from those groups. A group of one expert scores
+ * that expert alone. Ties keep the lower group, as the top-k does. */
+static void mask_expert_groups(float *sel, int n_expert, int n_groups, int n_used) {
+    if (n_groups <= 1 || n_used <= 0 || n_used >= n_groups || n_expert % n_groups != 0) return;
+    const int per = n_expert / n_groups;
+    float score[MOE_MAX_EXPERTS];
+    int keep[MOE_MAX_EXPERTS];
+    for (int g = 0; g < n_groups; g++) {
+        float a = -FLT_MAX, b = -FLT_MAX;
+        for (int i = 0; i < per; i++) {
+            float v = sel[g * per + i];
+            if (v > a) { b = a; a = v; }
+            else if (v > b) b = v;
+        }
+        score[g] = per > 1 ? a + b : a;
+    }
+    top_k_select(score, n_groups, n_used, keep);
+    unsigned char on[MOE_MAX_EXPERTS] = { 0 };
+    for (int i = 0; i < n_used; i++) if (keep[i] >= 0) on[keep[i]] = 1;
+    for (int g = 0; g < n_groups; g++)
+        if (!on[g])
+            for (int i = 0; i < per; i++) sel[g * per + i] = -INFINITY;
+}
+
 /* --------------------------------------------------------------------------
  * Public API
  * -------------------------------------------------------------------------- */
@@ -121,10 +149,14 @@ void moe_router_select(float *expert_scores, int *selected_experts, float *selec
     }
 
     /* Step 3: Top-k selection, on the biased probabilities when there is a
-     * selection bias (llama.cpp build_moe_ffn's selection_probs). */
-    if (opts && opts->sel_bias) {
+     * selection bias (llama.cpp build_moe_ffn's selection_probs), within
+     * the best expert groups when the model has groups. */
+    const int grouped = opts && opts->n_groups > 1;
+    if ((opts && opts->sel_bias) || grouped) {
         float biased[MOE_MAX_EXPERTS];
-        for (int e = 0; e < num_experts; e++) biased[e] = expert_scores[e] + opts->sel_bias[e];
+        for (int e = 0; e < num_experts; e++)
+            biased[e] = expert_scores[e] + (opts->sel_bias ? opts->sel_bias[e] : 0.0f);
+        if (grouped) mask_expert_groups(biased, num_experts, opts->n_groups, opts->n_group_used);
         top_k_select(biased, num_experts, top_k, selected_experts);
     } else {
         top_k_select(expert_scores, num_experts, top_k, selected_experts);
