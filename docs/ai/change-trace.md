@@ -23,6 +23,19 @@
 - Left as is: model_registry_reclaim's rmu and double synchronize (the report-22 workaround)
   stay correct under 2.4 and can go in a follow-up.
 
+### 2026-11-29 — BF16 projections kept as BF16 (wip/w7-formats)
+
+- What: `WEIGHT_TYPE_BF16`: the dense loader and `load_proj_typed` keep BF16 projections in the
+  mapped file; one row runs `parallel_matmul_bf16` (AVX-512/AVX2/NEON/scalar), several rows
+  `tn_matmul_bf16w_batch` (the F16 batch path with BF16 rows: `tn_vec_dot`'s bits at any row
+  count, the tiled GEMM from 8 rows); the Vulkan and CUDA uploads convert to F16; OpenVINO
+  reads it through `gguf_dequant`.
+- Why: ROADMAP 5.10/5.15 "BF16 kept as BF16 instead of F32": every Hugging Face BF16
+  checkpoint was 2x its size in RAM and decoded at half speed.
+- Affected: core/gguf_loader.c, core/weights.h, math/parallel_matmul.c,
+  math/batched_matmul_f16.c, math/gemm_tiled*.{c,h,inc}, transformer/dense_matmul_dispatch.h,
+  gpu/vk_model.c, cuda/cu_model.c, backend/to_q8_0.h, ov/ov_graph.c, quant/fit_measure.c.
+
 ### 2026-11-27 — Windows beyond the build: every test, e2e under Git Bash, ARM64 NEON (wip/w5-win)
 
 - What: the MSVC test build compiles the library once (an object library: 28,526 steps became

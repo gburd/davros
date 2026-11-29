@@ -145,6 +145,7 @@ static int gguf_of(int t) {
     switch (t) {
     case WEIGHT_TYPE_F32:  return GGUF_TYPE_F32;
     case WEIGHT_TYPE_F16:  return GGUF_TYPE_F16;
+    case WEIGHT_TYPE_BF16: return GGUF_TYPE_BF16;
     case WEIGHT_TYPE_Q4K:
     case WEIGHT_TYPE_Q4K_X8: return GGUF_TYPE_Q4_K;   /* x8: read back to rows first */
     case WEIGHT_TYPE_Q6K:  return GGUF_TYPE_Q6_K;
@@ -156,7 +157,7 @@ static int gguf_of(int t) {
 static size_t row_bytes(int q, int64_t K) {
     switch (q) {
     case GGUF_TYPE_F32:  return (size_t)K * 4;
-    case GGUF_TYPE_F16:  return (size_t)K * 2;
+    case GGUF_TYPE_F16:  case GGUF_TYPE_BF16: return (size_t)K * 2;
     case GGUF_TYPE_Q4_0: return (size_t)K / 32 * 18;
     case GGUF_TYPE_Q4_1: return (size_t)K / 32 * 20;
     case GGUF_TYPE_Q5_0: return (size_t)K / 32 * 22;

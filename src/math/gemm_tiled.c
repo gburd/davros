@@ -107,12 +107,18 @@ static int gt_run(GemmArgs *a, ThreadPool *tp) {
 
 int tn_gemm_tiled_f32(float *out, const float *x, const float *w,
                       int n, int d, int n_tokens, ThreadPool *tp) {
-    GemmArgs a = { out, x, w, NULL, NULL, n, d, n_tokens, 0, 0 };
+    GemmArgs a = { out, x, w, NULL, NULL, 0, n, d, n_tokens, 0, 0 };
     return gt_run(&a, tp);
 }
 
 int tn_gemm_tiled_f16(float *out, const float *x, const tn_u16 *w,
                       int n, int d, int n_tokens, ThreadPool *tp) {
-    GemmArgs a = { out, x, NULL, w, NULL, n, d, n_tokens, 0, 0 };
+    GemmArgs a = { out, x, NULL, w, NULL, 0, n, d, n_tokens, 0, 0 };
+    return gt_run(&a, tp);
+}
+
+int tn_gemm_tiled_bf16(float *out, const float *x, const tn_u16 *w,
+                       int n, int d, int n_tokens, ThreadPool *tp) {
+    GemmArgs a = { out, x, NULL, w, NULL, 1, n, d, n_tokens, 0, 0 };
     return gt_run(&a, tp);
 }

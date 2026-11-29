@@ -1351,7 +1351,7 @@ static TernaryError trellis_proj(const GGUFTensor *t, int d_rows, int n_inner,
 }
 
 /* ── Typed zero-copy projection loader (shared) ──────────────────────────
- * F16/F32 zero-copy; Q4_K / Q6_K zero-copy when n_inner % 256 == 0;
+ * F16/BF16/F32 zero-copy; Q4_K / Q6_K zero-copy when n_inner % 256 == 0;
  * Q5_0 / Q5_1 / Q8_0 zero-copy when n_inner % 32 == 0 (2026-10-21: run by
  * the Q8_0-activation integer kernels, math/q8_0_act.c); anything else is
  * dequantized to F32 once. `d_rows` x `n_inner` (output x input). Used by
@@ -1373,6 +1373,7 @@ static TernaryError load_proj_typed(const GGUFHeader *hdr, GGUFWeightStore *stor
         return trellis_proj(t, d_rows, n_inner, store, out, type_out);
     if (t->type == GGUF_TYPE_F16) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_F16; }
     else if (t->type == GGUF_TYPE_F32) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_F32; }
+    else if (t->type == GGUF_TYPE_BF16 && (uintptr_t)t->data % 2 == 0) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_BF16; }
     else if (t->type == GGUF_TYPE_Q4_K && k_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q4K; }
     else if (t->type == GGUF_TYPE_Q6_K && k_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q6K; }
     else if (t->type == GGUF_TYPE_Q5_0 && l_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q5_0; }
@@ -3040,6 +3041,10 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         /* Zero-copy: F32 data lives in mmap for model lifetime */          \
         (field)[l] = (tn_i8 *)_t->data;                                    \
         (type_out)[l] = WEIGHT_TYPE_F32;                                    \
+    } else if (_t->type == GGUF_TYPE_BF16 && (uintptr_t)_t->data % 2 == 0) { \
+        /* Zero-copy BF16 (2026-11-29): was an F32 heap copy, 2x the RAM. */ \
+        (field)[l] = (tn_i8 *)_t->data;                                    \
+        (type_out)[l] = WEIGHT_TYPE_BF16;                                   \
     } else if (_t->type == GGUF_TYPE_Q4_K && tn_q4k_x8_has_simd() &&        \
                _n_elems % 256 == 0 && (size_t)(n_inner) % 256 == 0 &&      \
                (size_t)(d_rows) % 8 == 0) {                                 \

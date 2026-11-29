@@ -42,6 +42,10 @@
  * const TrMatrix * (quant/trellis.h) into the mapped file, run by
  * math/matmul_trellis.c. */
 #define WEIGHT_TYPE_TRELLIS 16
+/* 2026-11-29: BF16 mmap zero-copy (Hugging Face checkpoints are BF16); it
+ * was dequantized to an F32 heap copy (2x the bytes). Rows widen to F32 in
+ * the kernels; the GPU modules upload it as F16. */
+#define WEIGHT_TYPE_BF16 17
 
 /* Block size for the classifier INT8/INT4 quantization scale granularity
  * (weights_build_classifier_quant in weights.c, consumed by

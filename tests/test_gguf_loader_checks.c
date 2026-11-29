@@ -1228,6 +1228,61 @@ static void test_q8_0_projections_zero_copy(void) {
     D = 8;
 }
 
+/* Re-encode an F32 tensor as BF16 (truncated, as the reference reads it:
+ * the decoded values are written back into its F32 buffer). */
+static void to_bf16(GGUFHeader *h, const char *name) {
+    GGUFTensor *t = find_mut(h, name);
+    float *f = (float *)t->data;
+    size_t n = t->dims[0] * t->dims[1];
+    uint16_t *b = (uint16_t *)malloc(n * 2);
+    g_bufs[g_nbufs++] = b;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t u;
+        f[i] = bf16_trunc(f[i] * 3.0f + 0.0123f);   /* low bits set before truncation */
+        memcpy(&u, &f[i], 4);
+        b[i] = (uint16_t)(u >> 16);
+    }
+    t->type = GGUF_TYPE_BF16;
+    t->data = b;
+    t->size_bytes = n * 2;
+}
+
+/* BF16 projections (2026-11-29): kept as BF16 in the file, not an F32 heap
+ * copy, and the forward pass equals the scalar reference on the same
+ * values. */
+static void test_bf16_projections_zero_copy(void) {
+    GGUFHeader *h = build_llama("llama", 0);
+    static const char *const proj[] = { "blk.0.attn_q.weight", "blk.0.attn_k.weight",
+                                         "blk.0.attn_v.weight", "blk.0.attn_output.weight",
+                                         "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight",
+                                         "blk.0.ffn_down.weight" };
+    float *f32[7];
+    for (int i = 0; i < 7; i++) { f32[i] = (float *)find_mut(h, proj[i])->data; to_bf16(h, proj[i]); }
+    Loaded L;
+    TEST_ASSERT(load(h, &L) == TN_OK, "BF16 fixture loads");
+    TEST_ASSERT(L.w.wq_type[0] == WEIGHT_TYPE_BF16 && L.w.w2_type[0] == WEIGHT_TYPE_BF16 &&
+                L.w.wo_type[0] == WEIGHT_TYPE_BF16, "BF16 projections are kept as BF16");
+    TEST_ASSERT(L.w.w1[0] == (const tn_i8 *)find_mut(h, proj[4])->data,
+                "ffn_gate points into the file (zero-copy)");
+    RunState s;
+    float ref[V], *lg = NULL;
+    L.cfg.seq_len = 8;
+    if (run_state_alloc_ex(&s, &L.cfg, L.cfg.seq_len, 0) == TN_OK) {
+        for (int pos = 0; pos < 3; pos++)
+            lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+        for (int i = 0; i < 7; i++) find_mut(h, proj[i])->data = f32[i];
+        ref_forward(h, D / H, 3, ref);
+        float maxd = 0.0f;
+        for (int v = 0; lg && v < V; v++) {
+            float d = fabsf(lg[v] - ref[v]);
+            if (!(d <= maxd)) maxd = isfinite(d) ? d : INFINITY;
+        }
+        TEST_ASSERT(lg && maxd < 1e-4f, "BF16 forward matches the reference on the BF16 values");
+        run_state_free(&s);
+    }
+    unload(&L, h);
+}
+
 /* ── nemotron_h_moe (2026-11-17) ──────────────────────────────────────── */
 
 /* An int32 array metadata entry; data in g_bufs. */
@@ -2280,6 +2335,7 @@ int main(void) {
     RUN_TEST(test_qwen3moe_head_limits);
     RUN_TEST(test_qwen35_shape_limits);
     RUN_TEST(test_q8_0_projections_zero_copy);
+    RUN_TEST(test_bf16_projections_zero_copy);
     RUN_TEST(test_nemotron_h_layer_kinds);
     RUN_TEST(test_gemma_matches_reference);
     RUN_TEST(test_attention_sinks_per_head);

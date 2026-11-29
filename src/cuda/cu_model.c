@@ -446,7 +446,7 @@ static int map_type(int t) {
     if (dv_q8_0_source_type(t) >= 0) return CU_WT_Q8_0;   /* converted at upload (dv_to_q8_0) */
     switch (t) {
     case WEIGHT_TYPE_TRELLIS: return CU_WT_TR;
-    case WEIGHT_TYPE_F16: return CU_WT_F16;
+    case WEIGHT_TYPE_F16: case WEIGHT_TYPE_BF16: return CU_WT_F16;   /* BF16 converted at upload */
     case WEIGHT_TYPE_Q8_0: return CU_WT_Q8_0;
     case WEIGHT_TYPE_Q4K: case WEIGHT_TYPE_Q4K_X8: return CU_WT_Q4K;
     case WEIGHT_TYPE_Q6K: return CU_WT_Q6K;
@@ -460,7 +460,7 @@ static const char *layer_unsupported(const TransformerWeights *w, int l) {
                        w->w1_type[l], w->w2_type[l], w->w3_type[l] };
     for (int i = 0; i < 7; i++)
         if (map_type(t[i]) < 0)
-            return "only F16, Q8_0, Q4_0/1, Q5_0/1, Q2_K-Q6_K and trellis projection weights run on " CU_API " so far";
+            return "only F16, BF16, Q8_0, Q4_0/1, Q5_0/1, Q2_K-Q6_K and trellis projection weights run on " CU_API " so far";
     const void *ws[7] = { w->wq[l], w->wk[l], w->wv[l], w->wo[l], w->w1[l], w->w2[l], w->w3[l] };
     for (int i = 0; i < 7; i++) {
         int a, p;
@@ -608,6 +608,11 @@ static void *upload_plain(const void *src, int t, int wt, int n, int d, size_t *
     const void *from = src;
     if (wt == CU_WT_F16) {
         bytes = e * 2;
+        if (t == WEIGHT_TYPE_BF16) {
+            h = (unsigned char *)malloc(bytes);
+            if (!h) return NULL;
+            dv_bf16_to_f16((uint16_t *)(void *)h, (const uint16_t *)src, e);
+        }
     } else if (wt == CU_WT_Q8_0) {
         size_t nb = (size_t)n / 32;
         bytes = e + (size_t)d * nb * 2;

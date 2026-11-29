@@ -65,11 +65,20 @@ static void f16_row_to_f32(float *out, const tn_u16 *row, int count) {
     for (; j < count; j++) out[j] = f16_to_f32_scalar(row[j]);
 }
 
+/* count BF16 values to F32 (exact: each is the high half of its F32). */
+static void bf16_row_to_f32(float *out, const tn_u16 *row, int count) {
+    for (int j = 0; j < count; j++) {
+        const uint32_t u = (uint32_t)row[j] << 16;
+        memcpy(&out[j], &u, sizeof(u));
+    }
+}
+
 typedef struct {
     float        *out;
     const float  *x;
     const tn_u16 *w;
     int n, d, n_tokens;
+    int bf16;               /* w holds BF16, not F16 */
 } F16BatchArgs;
 
 static void matmul_f16_batch_task(void *arg, int thread_id, int start, int end) {
@@ -85,7 +94,10 @@ static void matmul_f16_batch_task(void *arg, int thread_id, int start, int end) 
                 const float *xk = a->x + (size_t)k * a->n;
                 float val = 0.0f;
                 for (int j = 0; j < a->n; j++) {
-                    val += f16_to_f32_scalar(row[j]) * xk[j];
+                    float wv;
+                    if (a->bf16) bf16_row_to_f32(&wv, &row[j], 1);
+                    else wv = f16_to_f32_scalar(row[j]);
+                    val += wv * xk[j];
                 }
                 a->out[(size_t)k * a->d + i] = val;
             }
@@ -98,7 +110,8 @@ static void matmul_f16_batch_task(void *arg, int thread_id, int start, int end) 
         /* `row` (2 bytes/element) is read from RAM and decoded to F32 ONCE
          * here, then reused across the n_tokens loop below -- both the RAM
          * read and the decode cost are amortized, not paid n_tokens times. */
-        f16_row_to_f32(row_f32, row, a->n);
+        if (a->bf16) bf16_row_to_f32(row_f32, row, a->n);
+        else f16_row_to_f32(row_f32, row, a->n);
         for (int k = 0; k < a->n_tokens; k++) {
             const float *xk = a->x + (size_t)k * a->n;
             a->out[(size_t)k * a->d + i] = tn_vec_dot(row_f32, xk, a->n);
@@ -111,6 +124,20 @@ void tn_matmul_f16_batch(float *out, const float *x, const tn_u16 *w,
                           int n, int d, int n_tokens, ThreadPool *tp) {
     if (tn_gemm_tiled_f16(out, x, w, n, d, n_tokens, tp)) return;
     F16BatchArgs args = { .out = out, .x = x, .w = w, .n = n, .d = d, .n_tokens = n_tokens };
+    if (!tp) {
+        matmul_f16_batch_task(&args, 0, 0, d);
+        return;
+    }
+    threadpool_dispatch(tp, matmul_f16_batch_task, &args, d);
+}
+
+/* BF16 projections (2026-11-29): the F16 path with BF16 rows, so a row gets
+ * tn_vec_dot()'s bits at any token count (the tiled GEMM from 8 tokens). */
+void tn_matmul_bf16w_batch(float *out, const float *x, const tn_u16 *w,
+                           int n, int d, int n_tokens, ThreadPool *tp) {
+    if (tn_gemm_tiled_bf16(out, x, w, n, d, n_tokens, tp)) return;
+    F16BatchArgs args = { .out = out, .x = x, .w = w, .n = n, .d = d, .n_tokens = n_tokens,
+                          .bf16 = 1 };
     if (!tp) {
         matmul_f16_batch_task(&args, 0, 0, d);
         return;

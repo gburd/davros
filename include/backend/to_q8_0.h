@@ -54,6 +54,18 @@ static inline uint16_t dv_float_to_half(float f) {
     return v;
 }
 
+/* n BF16 values as f16 into dst, for the GPU modules' F16 copy of a BF16
+ * projection (2026-11-29). A value past f16's range becomes +-inf, as
+ * torch's bfloat16 -> float16 does. */
+static inline void dv_bf16_to_f16(uint16_t *dst, const uint16_t *src, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t u = (uint32_t)src[i] << 16;
+        float f;
+        memcpy(&f, &u, 4);
+        dst[i] = dv_float_to_half(f);
+    }
+}
+
 typedef int (*DvDequantFn)(float *out, const void *data, int gguf_type, size_t n_elems);
 
 /* d rows of n elements of GGUF type gguf_type (dv_q8_0_source_type's

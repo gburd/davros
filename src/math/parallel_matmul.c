@@ -9,6 +9,8 @@
 
 #if TN_HAS_AVX2
 #include <immintrin.h>
+#elif TN_HAS_NEON
+#include <arm_neon.h>
 #endif
 
 #include "math/kernel_copies.h"
@@ -399,6 +401,32 @@ static void matmul_bf16_task(void *arg, int thread_id, int start, int end) {
         __m128 shuf = _mm_movehdup_ps(sum4);
         __m128 sum2 = _mm_add_ps(sum4, shuf);
         float  val  = _mm_cvtss_f32(_mm_add_ss(sum2, _mm_movehl_ps(sum2, sum2)));
+        for (; j < a->n; j++) {
+            tn_u32 bits = (tn_u32)row[j] << 16;
+            float wval; memcpy(&wval, &bits, sizeof(wval));
+            val += wval * a->x[j];
+        }
+        a->out[i] = val;
+    }
+#elif TN_HAS_NEON
+    /* NEON (2026-11-29, BF16 projections): widen 8 BF16 values a step with
+     * a shift into the high half, four independent 4-lane FMA chains. */
+    for (int i = start; i < end; i++) {
+        const tn_u16 *row = a->w + (size_t)i * a->n;
+        float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
+        int j = 0;
+        for (; j + 16 <= a->n; j += 16) {
+            const uint16x8_t h0 = vld1q_u16(&row[j]), h1 = vld1q_u16(&row[j + 8]);
+            s0 = vfmaq_f32(s0, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(h0), 16)),
+                           vld1q_f32(&a->x[j]));
+            s1 = vfmaq_f32(s1, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(h0), 16)),
+                           vld1q_f32(&a->x[j + 4]));
+            s2 = vfmaq_f32(s2, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(h1), 16)),
+                           vld1q_f32(&a->x[j + 8]));
+            s3 = vfmaq_f32(s3, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(h1), 16)),
+                           vld1q_f32(&a->x[j + 12]));
+        }
+        float val = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
         for (; j < a->n; j++) {
             tn_u32 bits = (tn_u32)row[j] << 16;
             float wval; memcpy(&wval, &bits, sizeof(wval));

@@ -478,6 +478,7 @@ static int weight_type_of(int type) {
     switch (type) {
     case GGUF_TYPE_F32: return WEIGHT_TYPE_F32;
     case GGUF_TYPE_F16: return WEIGHT_TYPE_F16;
+    case GGUF_TYPE_BF16: return WEIGHT_TYPE_BF16;
     case GGUF_TYPE_Q4_K: return WEIGHT_TYPE_Q4K;
     case GGUF_TYPE_Q6_K: return WEIGHT_TYPE_Q6K;
     case GGUF_TYPE_Q5_K: return WEIGHT_TYPE_Q5K;

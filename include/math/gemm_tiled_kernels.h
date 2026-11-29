@@ -22,8 +22,9 @@ typedef struct {
     float          *out;
     const float    *x;
     const float    *w32;    /* F32 weights, or NULL */
-    const tn_u16   *w16;    /* F16 weights, or NULL */
-    float          *scratch;   /* [threads][rb][n] F32 rows (F16 only) */
+    const tn_u16   *w16;    /* F16 (or, with bf16, BF16) weights, or NULL */
+    float          *scratch;   /* [threads][rb][n] F32 rows (w16 only) */
+    int             bf16;   /* w16 holds BF16, not F16 */
     int n, d, n_tokens, rb, tb;
 } GemmArgs;
 

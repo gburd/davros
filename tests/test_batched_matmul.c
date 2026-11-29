@@ -282,16 +282,29 @@ extern float vec_dot_avx2(const float *a, const float *b, int n);
 extern float vec_dot_avx512(const float *a, const float *b, int n);
 #endif
 
+/* f16: 0 F32 weights, 1 F16, 2 BF16 (WEIGHT_TYPE_BF16 projections). */
 static int tiled_case(int n, int d, int n_tokens, ThreadPool *tp, int f16) {
     tn_u16 *w16 = (tn_u16 *)malloc((size_t)n * d * sizeof(tn_u16));
     float *w32 = (float *)malloc((size_t)n * d * sizeof(float));
     float *x = (float *)malloc((size_t)n_tokens * n * sizeof(float));
     float *got = (float *)malloc((size_t)n_tokens * d * sizeof(float));
     float *want = (float *)malloc((size_t)n_tokens * d * sizeof(float));
+    /* BF16: the F16 values' range, truncated (fill_bf16_safe's 2^-7..2^8
+     * cancels past the double-sum tolerance below). */
     fill_f16_safe(w16, n * d, 4242);
-    for (int i = 0; i < n * d; i++) w32[i] = tn_f16_to_f32(w16[i]);
+    for (int i = 0; i < n * d; i++) {
+        w32[i] = tn_f16_to_f32(w16[i]);
+        if (f16 == 2) {
+            uint32_t u;
+            memcpy(&u, &w32[i], 4);
+            w16[i] = (tn_u16)(u >> 16);
+            u &= 0xFFFF0000u;
+            memcpy(&w32[i], &u, 4);
+        }
+    }
     fill_floats(x, n_tokens * n, 4343);
-    if (f16) tn_matmul_f16_batch(got, x, w16, n, d, n_tokens, tp);
+    if (f16 == 2) tn_matmul_bf16w_batch(got, x, w16, n, d, n_tokens, tp);
+    else if (f16) tn_matmul_f16_batch(got, x, w16, n, d, n_tokens, tp);
     else     tn_matmul_f32_batch(got, x, w32, n, d, n_tokens, tp);
     for (int t = 0; t < n_tokens; t++)
         for (int i = 0; i < d; i++)
@@ -312,7 +325,8 @@ static int tiled_case(int n, int d, int n_tokens, ThreadPool *tp, int f16) {
 static void test_tiled_gemm_same_bits(void) {
     ThreadPool *tp = threadpool_create(3);
     int ok = 1;
-    for (int f16 = 0; f16 < 2; f16++) {
+    for (int f16 = 0; f16 < 3; f16++) {
+        ok &= tiled_case(83, 13, 3, NULL, f16);   /* below the tiled path: the row kernel */
         ok &= tiled_case(83, 13, 11, NULL, f16);
         ok &= tiled_case(83, 70, 8, tp, f16);
         ok &= tiled_case(64, 70, 37, tp, f16);
@@ -321,7 +335,7 @@ static void test_tiled_gemm_same_bits(void) {
         ok &= tiled_case(40, 12, 9, tp, f16);
         ok &= tiled_case(700, 13, 37, tp, f16);   /* 33 tokens a block: two token blocks */
     }
-    TEST_ASSERT(ok, "F16/F32 batched matmul, 8+ tokens: same bits as tn_vec_dot per pair");
+    TEST_ASSERT(ok, "F16/BF16/F32 batched matmul, any token count: same bits as tn_vec_dot per pair");
     /* The tiled kernel must have run, or the comparison proved nothing. */
     int tiled_form = 0;
 #if TN_HAS_AVX512

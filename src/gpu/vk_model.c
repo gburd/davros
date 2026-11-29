@@ -263,11 +263,12 @@ const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, c
         const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                            w->w1_type[l], w->w2_type[l], w->w3_type[l] };
         for (int i = 0; i < (mc && mc->is_moe ? 4 : 7); i++)
-            if (t[i] != WEIGHT_TYPE_F32 && t[i] != WEIGHT_TYPE_F16 && t[i] != WEIGHT_TYPE_Q8_0 &&
+            if (t[i] != WEIGHT_TYPE_F32 && t[i] != WEIGHT_TYPE_F16 && t[i] != WEIGHT_TYPE_BF16 &&
+                t[i] != WEIGHT_TYPE_Q8_0 &&
                 t[i] != WEIGHT_TYPE_Q4K && t[i] != WEIGHT_TYPE_Q4K_X8 && t[i] != WEIGHT_TYPE_Q6K &&
                 t[i] != WEIGHT_TYPE_TRELLIS && vk_q8_0_source_type(t[i]) < 0)
-                return "only F32, F16, Q8_0, Q4_0/1, Q5_0/1, Q2_K-Q6_K and trellis projection "
-                       "weights run on the GPU so far";
+                return "only F32, F16, BF16, Q8_0, Q4_0/1, Q5_0/1, Q2_K-Q6_K and trellis "
+                       "projection weights run on the GPU so far";
         const void *ws[7] = { w->wq[l], w->wk[l], w->wv[l], w->wo[l], w->w1[l], w->w2[l], w->w3[l] };
         for (int i = 0; i < (mc && mc->is_moe ? 4 : 7); i++) {
             int a, pp;
@@ -297,7 +298,7 @@ int vk_q8_0_source_type(int weight_type) {
 static int map_type(int t) {
     if (vk_q8_0_source_type(t) >= 0) return WT_Q8_0;   /* converted at upload (vk_to_q8_0) */
     switch (t) {
-    case WEIGHT_TYPE_F16: return WT_F16;
+    case WEIGHT_TYPE_F16: case WEIGHT_TYPE_BF16: return WT_F16;   /* BF16 converted at upload */
     case WEIGHT_TYPE_Q8_0: return WT_Q8_0;
     case WEIGHT_TYPE_Q4K: case WEIGHT_TYPE_Q4K_X8: return WT_Q4K;
     case WEIGHT_TYPE_Q6K: return WT_Q6K;
@@ -562,6 +563,21 @@ static VkBuf *upload_w_to(VkCtx *vk, size_t *total, const void *src, int t, int 
         return b;
     }
     if (wt == WT_Q8_0) return upload_q8_0_to(vk, total, src, n, d);
+    if (t == WEIGHT_TYPE_BF16) {
+        const size_t e = (size_t)n * (size_t)d;
+        uint16_t *h = (uint16_t *)malloc(e * sizeof(uint16_t));
+        if (!h) return NULL;
+        const uint16_t *bf = (const uint16_t *)src;
+        for (size_t i = 0; i < e; i++) {
+            const uint32_t u = (uint32_t)bf[i] << 16;
+            float f;
+            memcpy(&f, &u, 4);
+            h[i] = float_to_half(f);
+        }
+        VkBuf *b = upload_to(vk, total, h, e * sizeof(uint16_t));
+        free(h);
+        return b;
+    }
     if (t == WEIGHT_TYPE_Q4K) return upload_to(vk, total, src, (size_t)d * (size_t)(n / 256) * 144);
     if (t == WEIGHT_TYPE_Q4K_X8) {
         size_t bytes = (size_t)d * (size_t)(n / 256) * 144;

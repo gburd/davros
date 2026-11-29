@@ -32,5 +32,9 @@ int tn_gemm_tiled_f32(float *out, const float *x, const float *w,
                       int n, int d, int n_tokens, ThreadPool *tp);
 int tn_gemm_tiled_f16(float *out, const float *x, const tn_u16 *w,
                       int n, int d, int n_tokens, ThreadPool *tp);
+/* BF16 weights (2026-11-29), widened to F32 once per block of rows as the
+ * F16 ones are. */
+int tn_gemm_tiled_bf16(float *out, const float *x, const tn_u16 *w,
+                       int n, int d, int n_tokens, ThreadPool *tp);
 
 #endif /* TN_GEMM_TILED_H */

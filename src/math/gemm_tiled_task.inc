@@ -21,6 +21,14 @@ static void gt_f16_rows(float *dst, const tn_u16 *src, size_t count) {
     for (; j < count; j++) dst[j] = tn_f16_to_f32(src[j]);
 }
 
+/* count BF16 weights as F32 into dst (exact: the high half of the F32). */
+static void gt_bf16_rows(float *dst, const tn_u16 *src, size_t count) {
+    for (size_t j = 0; j < count; j++) {
+        const uint32_t u = (uint32_t)src[j] << 16;
+        memcpy(dst + j, &u, sizeof(u));
+    }
+}
+
 /* Pool task over row blocks [start, end) of a->rb rows each. */
 void GT_TASK(void *arg, int thread_id, int start, int end) {
     const GemmArgs *a = (const GemmArgs *)arg;
@@ -33,7 +41,8 @@ void GT_TASK(void *arg, int thread_id, int start, int end) {
             rows = a->w32 + (size_t)r0 * n;
         } else {
             float *buf = a->scratch + (size_t)thread_id * a->rb * n;
-            gt_f16_rows(buf, a->w16 + (size_t)r0 * n, (size_t)(r1 - r0) * n);
+            if (a->bf16) gt_bf16_rows(buf, a->w16 + (size_t)r0 * n, (size_t)(r1 - r0) * n);
+            else gt_f16_rows(buf, a->w16 + (size_t)r0 * n, (size_t)(r1 - r0) * n);
             rows = buf;
         }
         for (int t0 = 0; t0 < a->n_tokens; t0 += a->tb) {

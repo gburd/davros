@@ -49,6 +49,9 @@ static inline void tn_dense_matmul_dispatch(float *out, const float *x,
     case WEIGHT_TYPE_F16:
         parallel_matmul_f16(out, x, (const tn_u16 *)w, n, d, tp);
         break;
+    case WEIGHT_TYPE_BF16:
+        parallel_matmul_bf16(out, x, (const tn_u16 *)w, n, d, tp);
+        break;
     case WEIGHT_TYPE_Q4K:
         parallel_matmul_q4k(out, x, (const uint8_t *)w, n, d, tp);
         break;
@@ -147,6 +150,10 @@ static inline void tn_dense_matmul_dispatch_batch(float *out, const float *x,
     if (tn_imatrix_hook) tn_imatrix_hook(w, x, n, n_tokens);
     if (wtype == WEIGHT_TYPE_F16) {
         tn_matmul_f16_batch(out, x, (const tn_u16 *)w, n, d, n_tokens, tp);
+        return;
+    }
+    if (wtype == WEIGHT_TYPE_BF16) {
+        tn_matmul_bf16w_batch(out, x, (const tn_u16 *)w, n, d, n_tokens, tp);
         return;
     }
     if (wtype == WEIGHT_TYPE_TRELLIS &&
