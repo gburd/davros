@@ -7,6 +7,7 @@
 #include "math/matmul_q6k.h"
 #include "core/gguf_quant.h"
 #include "math/simd_dispatch.h"
+#include "math/q8_0_amx.h"
 #include "threading/thread_pool.h"
 #include "sampling/rng.h"
 #include <stdint.h>
@@ -77,6 +78,12 @@ static void check_batched(int nb, int d, int nt, unsigned long long seed) {
 static void test_batched_tokens(void) {
     check_batched(3, 11, 4, 707);
     check_batched(18, 10, 9, 808);
+    /* On an AMX CPU from 16 tokens the GEMM runs 16-row units on the tile
+     * unit (q6k_amx.h): 40 rows are two units and 8 rows past them, 37
+     * tokens two tile groups and a tail of 5. */
+    printf("    AMX tiles: %s\n", tn_q8_0_amx_ok() ? "yes" : "no");
+    check_batched(3, 40, 37, 909);
+    check_batched(2, 32, 16, 1010);
 }
 
 int main(void) {

@@ -9,6 +9,8 @@
 #include "math/cpu_features.h"
 #include "math/matmul_rvv.h"
 #include "memory/thread_buf.h"
+#include "math/q6k_amx.h"
+#include "math/q8_0_amx.h"
 
 /* Block layout (ggml block_q6_K): ql[128] low nibbles, qh[64] high 2-bit
  * pairs, scales[16] int8, d fp16. Element e of half h (0..127):
@@ -482,6 +484,65 @@ static const void *q6k_lane_pack_tokens(const TnQ8KActBlock *acts, int nb, int n
 }
 #endif
 
+#if TN_HAS_AVX2
+/* Tokens from which the multi-token GEMM runs on AMX (q6k_amx.h): one tile
+ * group is 16 tokens. */
+#define Q6K_AMX_MIN_TOKENS 16
+
+typedef struct {
+    MatmulQ6KArgs m;
+    uint8_t *scratch;        /* one tn_q6k_amx_scratch_bytes slice per participant */
+    size_t   scratch_bytes;
+} Q6kAmxArgs;
+
+/* Units of 16 rows x every token: whole groups of 16 tokens on the tile
+ * unit; the tokens past them and a last unit of fewer rows on the multi
+ * dot (the same bits, q6k_amx.h). */
+static void matmul_q6k_amx_task(void *arg, int thread_id, int start, int end) {
+    const Q6kAmxArgs *a = (const Q6kAmxArgs *)arg;
+    const MatmulQ6KArgs *m = &a->m;
+    const size_t row_bytes = (size_t)m->n_blocks * TN_Q6K_BYTES;
+    const int tg = m->n_tokens / 16;
+    void *scratch = a->scratch + (size_t)thread_id * a->scratch_bytes;
+    const TnQ8KActBlock *ap[16];
+    float o[16];
+    tn_q6k_amx_begin();
+    for (int u = start; u < end; u++) {
+        const int r0 = 16 * u, r1 = r0 + 16 < m->d ? r0 + 16 : m->d;
+        int k0 = 0;
+        if (r1 - r0 == 16) {
+            tn_q6k_amx_unit(m->w + (size_t)r0 * row_bytes, row_bytes, m->n_blocks, m->acts, tg,
+                            m->out + r0, (size_t)m->d, scratch);
+            k0 = 16 * tg;
+        }
+        for (int r = r0; r < r1; r++)
+            for (int t0 = k0; t0 < m->n_tokens; t0 += 16) {
+                const int nt = m->n_tokens - t0 < 16 ? m->n_tokens - t0 : 16;
+                for (int t = 0; t < nt; t++) ap[t] = m->acts + (size_t)(t0 + t) * m->n_blocks;
+                tn_dot_q6k_row_q8k_multi(m->w + (size_t)r * row_bytes, ap, nt, m->n_blocks, o);
+                for (int t = 0; t < nt; t++) m->out[(size_t)(t0 + t) * m->d + r] = o[t];
+            }
+    }
+    tn_q6k_amx_end();
+}
+
+/* The AMX run of a multi-token GEMM, or 0 when it does not apply (no AMX,
+ * fewer than Q6K_AMX_MIN_TOKENS tokens, no scratch). */
+static int q6k_amx_run(const MatmulQ6KArgs *m, ThreadPool *tp) {
+    static TN_THREAD_LOCAL TnThreadBuf s_scratch;
+    if (m->n_tokens < Q6K_AMX_MIN_TOKENS || !tn_q8_0_amx_ok()) return 0;
+    const int threads = tp && tp->num_threads > 1 ? tp->num_threads : 1;
+    const size_t per = (tn_q6k_amx_scratch_bytes(m->n_blocks) + 63) / 64 * 64;
+    uint8_t *scratch = (uint8_t *)tn_thread_buf(&s_scratch, per * (size_t)threads);
+    if (!scratch) return 0;
+    Q6kAmxArgs a = { *m, scratch, per };
+    const int units = (m->d + 15) / 16;
+    if (!tp) matmul_q6k_amx_task(&a, 0, 0, units);
+    else threadpool_dispatch_chunked(tp, matmul_q6k_amx_task, &a, units, 1);
+    return 1;
+}
+#endif
+
 void parallel_matmul_q6k_tokens(float *out, const float *x, const uint8_t *w_q6k,
                                 int n, int d, int n_tokens, ThreadPool *tp) {
     int n_blocks = n / 256;
@@ -494,6 +555,12 @@ void parallel_matmul_q6k_tokens(float *out, const float *x, const uint8_t *w_q6k
     for (int t = 0; t < n_tokens; t++)
         tn_quantize_q8k(acts + (size_t)t * n_blocks, x + (size_t)t * n, n_blocks);
     MatmulQ6KArgs args = { out, w_q6k, acts, n_blocks, d, n_tokens, NULL };
+#if TN_HAS_AVX2
+    if (q6k_amx_run(&args, tp)) {
+        if (acts != stack_acts) free(acts);
+        return;
+    }
+#endif
 #if Q6K_LANE
     if ((args.lane = q6k_lane_pack_tokens(acts, n_blocks, n_tokens)) != NULL) {
         const int units = (d + Q6KL_R - 1) / Q6KL_R;
