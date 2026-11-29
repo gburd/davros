@@ -132,7 +132,7 @@ static void report(const char *what, int n, double *t, int reps) {
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <model.gguf> [--pp N] [--tg M] [--reps R] [--threads T]"
-                        " [--chunk C]\n", argv[0]);
+                        " [--chunk C] [--batch B]\n", argv[0]);
         return 2;
     }
     int n_pp = 512, n_tg = 64, reps = 5, threads = 4, chunk = 128, batch = 1;
