@@ -2160,38 +2160,6 @@ static TernaryError weights_from_gguf_qwen35(
  * qwen3moe_attention.c's dedicated forward function, not attention.c's
  * generic GQA branch (see that file's header comment for why). */
 
-/* Generic projection loader: F16/F32 zero-copy from mmap, other quantized
- * types dequantized to a heap F32 buffer — same 3-way dispatch as the
- * generic dense loader's LOAD_PROJ macro below (this arch is not Q2_0-
- * locked like qwen35, nor Q4_K-heap-copied like deepseek2's MLA path).
- * Sets type_out[l], a per-layer, per-projection array (e.g. w->wq_type) —
- * see weights.h's incident note on why a single shared flag is wrong: the
- * same class of bug (mixed quant types across projections/layers silently
- * misdispatching to the wrong kernel) applies here too if this arch is ever
- * loaded from a mixed-precision GGUF, even though today's F16/F32-only
- * dispatch below doesn't yet have a Q4_K zero-copy branch to trigger it. */
-#define Q3MOE_LOAD_PROJ(field, tname, n_elems, type_out) do {              \
-    snprintf(name_buf, sizeof(name_buf), "blk.%d." tname, l);              \
-    const GGUFTensor *_t = gguf_find_tensor(hdr, name_buf);                \
-    if (!_t) {                                                              \
-        fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name_buf);  \
-        return TN_ERR_INVALID_WEIGHTS;                                      \
-    }                                                                       \
-    if (!tensor_elems_ok(_t, (n_elems))) return TN_ERR_INVALID_WEIGHTS;      \
-    if (_t->type == GGUF_TYPE_F16) {                                       \
-        (field)[l] = (tn_i8 *)_t->data;                                    \
-        (type_out)[l] = WEIGHT_TYPE_F16;                                   \
-    } else if (_t->type == GGUF_TYPE_F32) {                                \
-        (field)[l] = (tn_i8 *)_t->data;                                    \
-        (type_out)[l] = WEIGHT_TYPE_F32;                                   \
-    } else {                                                                \
-        float *_f = tensor_to_f32(_t, (n_elems), store);                   \
-        if (!_f) return TN_ERR_INVALID_WEIGHTS;                             \
-        (field)[l] = (tn_i8 *)_f;                                          \
-        (type_out)[l] = WEIGHT_TYPE_F32;                                   \
-    }                                                                       \
-} while(0)
-
 static TernaryError weights_from_gguf_qwen3moe(
         TransformerWeights *w, const Config *cfg, const GGUFHeader *hdr,
         const MoEConfig *mc, GGUFWeightStore *store) {
@@ -2230,12 +2198,20 @@ static TernaryError weights_from_gguf_qwen3moe(
         w->qwen3moe_attn_k_norm[l] = norm_to_f32(hdr, name_buf, (size_t)head_dim, store);
         if (!w->qwen3moe_attn_k_norm[l]) return TN_ERR_INVALID_WEIGHTS;
 
-        /* GQA attention projections — q_rows/kv_rows widths (NOT dim*dim;
-         * head_dim is independent of dim/n_heads for this arch). */
-        Q3MOE_LOAD_PROJ(w->wq, "attn_q.weight",      (size_t)q_rows  * (size_t)dim, w->wq_type);
-        Q3MOE_LOAD_PROJ(w->wk, "attn_k.weight",      (size_t)kv_rows * (size_t)dim, w->wk_type);
-        Q3MOE_LOAD_PROJ(w->wv, "attn_v.weight",      (size_t)kv_rows * (size_t)dim, w->wv_type);
-        Q3MOE_LOAD_PROJ(w->wo, "attn_output.weight", (size_t)dim * (size_t)q_rows,  w->wo_type);
+        /* GQA attention projections, q_rows/kv_rows wide (head_dim is
+         * independent of dim/n_heads for this arch), kept in their file
+         * types for the quantized kernels (load_proj_typed). */
+        static const char *const proj[4] = { "attn_q.weight", "attn_k.weight", "attn_v.weight",
+                                             "attn_output.weight" };
+        tn_i8 **field[4] = { w->wq, w->wk, w->wv, w->wo };
+        int *type[4] = { w->wq_type, w->wk_type, w->wv_type, w->wo_type };
+        const int rows[4] = { q_rows, kv_rows, kv_rows, dim }, cols[4] = { dim, dim, dim, q_rows };
+        for (int i = 0; i < 4; i++) {
+            snprintf(name_buf, sizeof(name_buf), "blk.%d.%s", l, proj[i]);
+            TernaryError pe = load_proj_typed(hdr, store, name_buf, rows[i], cols[i], &field[i][l],
+                                              &type[i][l]);
+            if (pe != TN_OK) return pe;
+        }
         w->sq[l] = w->sk[l] = w->sv[l] = w->so[l] = 1.0f;
 
         /* Router and routed experts (no shared experts for this arch) */
@@ -2260,7 +2236,7 @@ static TernaryError weights_from_gguf_qwen3moe(
     w->layers_are_ternary = false;
     w->wcls_is_ternary    = false;
     w->wcls_scale         = 1.0f;
-    /* wq_type/wk_type/wv_type/wo_type were set per-layer by Q3MOE_LOAD_PROJ
+    /* wq_type/wk_type/wv_type/wo_type were set per-layer by load_proj_typed
      * above; w1_type/w2_type/w3_type stay at their zero-init default
      * (WEIGHT_TYPE_F32) since this arch has no dense FFN layers to read
      * them — every layer routes through moe_ffn_forward instead. */
@@ -2269,8 +2245,6 @@ static TernaryError weights_from_gguf_qwen3moe(
            "head_dim=%d)\n", nl, num_experts, mc->num_experts_per_tok, head_dim);
     return TN_OK;
 }
-
-#undef Q3MOE_LOAD_PROJ
 
 /* ── weights_from_gguf() ──────────────────────────────────────────────────── */
 

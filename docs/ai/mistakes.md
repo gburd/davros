@@ -345,6 +345,22 @@
   on a sanitizer build (a release build plus `-fsanitize=undefined` is fast enough; an -O0 ASan
   build is too slow for the script's timeouts under load).
 
+### 2026-11-29 — Qwen3-MoE attention ran on F32 copies of its Q4_K projections
+
+- `weights_from_gguf_qwen3moe` loaded the attention projections with its own macro
+  (`Q3MOE_LOAD_PROJ`), which kept only F16 and F32 zero-copy and dequantized every other type to
+  a heap F32 buffer. Qwen3-30B-A3B Q4_K_M's 48 layers of Q/K/V/O (0.52 GB in the file) became
+  3.62 GB of F32: 3.6 GB read per decode token on the CPU, and the same F32 copies uploaded
+  to a GPU part, so the MoE split's GPU held about 3.1 GB more than the file-size estimate of
+  `moe_split_fit` said (auto then ran out of device memory). The macro's comment called itself
+  "the same 3-way dispatch as the generic dense loader", which had long since gained
+  zero-copy K-quant and Q8_0-family branches.
+- Fix: the loader calls `load_proj_typed` (F16/F32, Q4_K/Q6_K/Q5_K/Q3_K/Q2_K, Q8_0 and the
+  32-element types zero-copy, trellis, F32 only for the rest), as the DeepSeek-V2 dense layers
+  and Mamba do. test_gguf_loader_qwen3moe checks a Q4_K `attn_q` stays zero-copy as Q4_K.
+- Lesson: an architecture-specific loader that copies a generic one drifts; call the shared
+  helper instead of restating its branches.
+
 ### 2026-11-26 — Any GGUF model died with SIGILL on an x86 CPU without AVX2
 
 - On meh (Xeon E5-2697 v2: AVX and F16C, no AVX2 or FMA) `davros --model smollm2-q8_0.gguf

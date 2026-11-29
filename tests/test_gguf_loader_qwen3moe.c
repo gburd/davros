@@ -284,18 +284,22 @@ static void build_synthetic_header_q4k_experts(GGUFHeader *hdr, uint8_t **out_bu
     tracked_tensor(hdr, "blk.0.attn_q_norm.weight", TQ_HEAD_DIM, 1.0f, TQ_HEAD_DIM, 0);
     tracked_tensor(hdr, "blk.0.attn_k_norm.weight", TQ_HEAD_DIM, 1.0f, TQ_HEAD_DIM, 0);
 
-    tracked_tensor(hdr, "blk.0.attn_q.weight", (uint64_t)TQ_Q_ROWS  * TQ_DIM, 0.05f, TQ_DIM, TQ_Q_ROWS);
     tracked_tensor(hdr, "blk.0.attn_k.weight", (uint64_t)TQ_KV_ROWS * TQ_DIM, 0.05f, TQ_DIM, TQ_KV_ROWS);
     tracked_tensor(hdr, "blk.0.attn_v.weight", (uint64_t)TQ_KV_ROWS * TQ_DIM, 0.05f, TQ_DIM, TQ_KV_ROWS);
     tracked_tensor(hdr, "blk.0.attn_output.weight", (uint64_t)TQ_DIM * TQ_Q_ROWS, 0.05f, TQ_Q_ROWS, TQ_DIM);
 
     tracked_tensor(hdr, "blk.0.ffn_gate_inp.weight", (uint64_t)TQ_DIM * TQ_EXPERTS, 0.1f, TQ_DIM, TQ_EXPERTS);
 
+    int n = 0;
+    /* A Q4_K attention projection (Qwen3-30B-A3B's Q4_K_M has Q4_K Q/K/O
+     * and Q6_K V), as one "expert" of q_rows rows: the loader keeps it
+     * zero-copy in its file type. out_bufs[0]. */
+    out_bufs[n++] = tq4k_add_expert_tensor(hdr, "blk.0.attn_q.weight", 1, TQ_Q_ROWS, TQ_DIM / TQ4K_SUPER);
+
     /* Real Q4_K expert tensors — the untested path. gate/up: expert_hdim
      * rows x (dim/256) blocks/row. down: dim rows x (expert_hdim/256)
      * blocks/row. Both total exp_hid*dim/256 blocks per expert, matching
      * quant_bytes_for_elems()'s stride formula in gguf_loader.c. */
-    int n = 0;
     out_bufs[n++] = tq4k_add_expert_tensor(hdr, "blk.0.ffn_gate_exps.weight",
                                             TQ_EXPERTS, TQ_EXP_HID, TQ_DIM / TQ4K_SUPER);
     out_bufs[n++] = tq4k_add_expert_tensor(hdr, "blk.0.ffn_up_exps.weight",
@@ -334,6 +338,11 @@ static void test_moe_ffn_q4k_batched_path(void) {
 
     if (w.expert_w13_quant_type != GGUF_TYPE_Q4_K) {
         FAIL("moe_ffn_q4k_batched", "expert_w13_quant_type != Q4_K -- fixture didn't hit the batched path"); goto cleanup;
+    }
+    /* 2026-11-29: the attention projections were dequantized to F32 (8x
+     * the bytes read per token for Q4_K). */
+    if (w.wq_type[0] != WEIGHT_TYPE_Q4K || w.wq[0] != (tn_i8 *)q4k_bufs[0]) {
+        FAIL("moe_ffn_q4k_batched", "the Q4_K attn_q was not kept zero-copy as Q4_K"); goto cleanup;
     }
 
     cfg.seq_len = 16;
