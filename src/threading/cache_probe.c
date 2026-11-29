@@ -1,5 +1,9 @@
 #include "threading/cache_probe.h"
 #include "core/platform.h"
+#include <xtc.h>
+#include <xtc_fs.h>
+#include <xtc_thread.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,34 +37,75 @@ static int read_line(const char *path, char *buf, size_t cap) {
     return ok;
 }
 
-static int probe_sysfs(CacheInfo *ci) {
+void tn_cache_merge_max(CacheInfo *acc, const CacheInfo *one) {
+    if (one->l1d_bytes > acc->l1d_bytes) acc->l1d_bytes = one->l1d_bytes;
+    if (one->l2_bytes > acc->l2_bytes) acc->l2_bytes = one->l2_bytes;
+    if (one->l3_bytes > acc->l3_bytes) acc->l3_bytes = one->l3_bytes;
+    if (one->line_bytes > 0) acc->line_bytes = one->line_bytes;
+}
+
+/* The data and unified caches of one CPU's sysfs directory, cpu_dir
+ * (".../cpu<N>"), into one. Returns 1 when any was found. */
+static int sysfs_one_cpu(const char *cpu_dir, CacheInfo *one) {
     int found = 0;
     for (int idx = 0; idx < 8; idx++) {
-        char path[128], level[16], type[32], size[32], line[16];
-        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu0/cache/index%d/level", idx);
+        char path[640], level[16], type[32], size[32], line[16];
+        snprintf(path, sizeof(path), "%s/cache/index%d/level", cpu_dir, idx);
         if (!read_line(path, level, sizeof(level))) break;
-        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu0/cache/index%d/type", idx);
+        snprintf(path, sizeof(path), "%s/cache/index%d/type", cpu_dir, idx);
         if (!read_line(path, type, sizeof(type))) continue;
-        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu0/cache/index%d/size", idx);
+        snprintf(path, sizeof(path), "%s/cache/index%d/size", cpu_dir, idx);
         if (!read_line(path, size, sizeof(size))) continue;
         long long bytes = tn_cache_parse_size(size);
         if (bytes <= 0) continue;
         int lv = atoi(level);
         if (strcmp(type, "Instruction") == 0) continue;
-        if (lv == 1) ci->l1d_bytes = (int)bytes;
-        else if (lv == 2) ci->l2_bytes = (int)bytes;
-        else if (lv == 3) ci->l3_bytes = bytes;
-        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu0/cache/index%d/coherency_line_size", idx);
-        if (read_line(path, line, sizeof(line)) && atoi(line) > 0) ci->line_bytes = atoi(line);
+        if (lv == 1) one->l1d_bytes = (int)bytes;
+        else if (lv == 2) one->l2_bytes = (int)bytes;
+        else if (lv == 3) one->l3_bytes = bytes;
+        snprintf(path, sizeof(path), "%s/cache/index%d/coherency_line_size", cpu_dir, idx);
+        if (read_line(path, line, sizeof(line)) && atoi(line) > 0) one->line_bytes = atoi(line);
         found = 1;
     }
+    return found;
+}
+
+/* 1 when name is "cpu" and digits only ("cpu12", not "cpufreq"). */
+static int is_cpu_dir(const char *name) {
+    if (strncmp(name, "cpu", 3) != 0 || !name[3]) return 0;
+    for (const char *p = name + 3; *p; p++)
+        if (!isdigit((unsigned char)*p)) return 0;
+    return 1;
+}
+
+int tn_cache_probe_sysfs(const char *cpu_root, CacheInfo *ci) {
+    xtc_fs_dir_t *d = NULL;
+    if (xtc_fs_dir_open(cpu_root, &d) != XTC_OK) return 0;
+    int found = 0;
+    const char *name = NULL;
+    while (xtc_fs_dir_next(d, &name) == XTC_OK && name) {
+        if (!is_cpu_dir(name)) continue;
+        char dir[512];
+        snprintf(dir, sizeof(dir), "%s/%s", cpu_root, name);
+        CacheInfo one;
+        memset(&one, 0, sizeof(one));
+        if (!sysfs_one_cpu(dir, &one)) continue;
+        tn_cache_merge_max(ci, &one);
+        found = 1;
+    }
+    xtc_fs_dir_close(d);
     return found && ci->l1d_bytes > 0;
 }
 
-static int probe_cpuid(CacheInfo *ci) {
 #if TN_ARCH_X86
+/* CPUID leaf 4 (deterministic cache parameters) of the CPU the calling
+ * thread runs on, merged into ci level by level as the larger size.
+ * Returns 1 when it reported any data or unified cache. */
+static int cpuid_this_cpu(CacheInfo *ci) {
     unsigned eax, ebx, ecx, edx;
     int found = 0;
+    CacheInfo one;
+    memset(&one, 0, sizeof(one));
     for (unsigned sub = 0; sub < 8; sub++) {
         if (!__get_cpuid_count(4, sub, &eax, &ebx, &ecx, &edx)) break;
         unsigned type = eax & 0x1f;          /* 0 = no more caches, 2 = instruction */
@@ -70,13 +115,50 @@ static int probe_cpuid(CacheInfo *ci) {
         long long ways = ((ebx >> 22) & 0x3ff) + 1, parts = ((ebx >> 12) & 0x3ff) + 1;
         long long line = (ebx & 0xfff) + 1, sets = (long long)ecx + 1;
         long long bytes = ways * parts * line * sets;
-        if (level == 1) ci->l1d_bytes = (int)bytes;
-        else if (level == 2) ci->l2_bytes = (int)bytes;
-        else if (level == 3) ci->l3_bytes = bytes;
-        ci->line_bytes = (int)line;
+        if (level == 1) one.l1d_bytes = (int)bytes;
+        else if (level == 2) one.l2_bytes = (int)bytes;
+        else if (level == 3) one.l3_bytes = bytes;
+        one.line_bytes = (int)line;
         found = 1;
     }
-    return found && ci->l1d_bytes > 0;
+    tn_cache_merge_max(ci, &one);
+    return found;
+}
+
+/* Runs on a thread of its own, so pinning it leaves the caller's affinity
+ * alone: leaf 4 on every usable CPU in turn (xtc_topology lists them,
+ * xtc_thread_set_cpus pins), because a hybrid CPU's cores answer with
+ * their own caches (an i9-12900H's P-cores 1280 KiB of L2, its E-cores
+ * 2048 KiB) and the largest per level is the same whichever core the
+ * process started on. Where the platform cannot list or pin (macOS has no
+ * hard affinity), one read on whatever CPU this thread is on. */
+static void *cpuid_all_main(void *arg) {
+    CacheInfo *ci = (CacheInfo *)arg;
+    xtc_topo_cpu_t first = XTC_TOPO_CPU_INIT;
+    int n = xtc_topology(&first, 1);
+    xtc_topo_cpu_t *cpus = n > 0 ? (xtc_topo_cpu_t *)calloc((size_t)n, sizeof(*cpus)) : NULL;
+    if (cpus) {
+        cpus[0].size = sizeof(cpus[0]);
+        int got = xtc_topology(cpus, n);   /* a CPU that came online since counts, unlisted */
+        n = got < n ? got : n;
+    }
+    int read = 0;
+    for (int i = 0; cpus && i < n; i++) {
+        if (xtc_thread_set_cpus(&cpus[i].cpu, 1) != XTC_OK) break;
+        read |= cpuid_this_cpu(ci);
+    }
+    free(cpus);
+    if (!read) (void)cpuid_this_cpu(ci);
+    return NULL;
+}
+#endif
+
+static int probe_cpuid(CacheInfo *ci) {
+#if TN_ARCH_X86
+    pthread_t th;
+    if (pthread_create(&th, NULL, cpuid_all_main, ci) == 0) pthread_join(th, NULL);
+    else (void)cpuid_this_cpu(ci);
+    return ci->l1d_bytes > 0;
 #else
     (void)ci;
     return 0;
@@ -126,7 +208,7 @@ const CacheInfo *tn_cache_info(void) {
     CacheInfo ci;
     memset(&ci, 0, sizeof(ci));
     ci.line_bytes = CACHE_PROBE_FALLBACK_LINE;
-    if (probe_sysfs(&ci)) ci.source = 1;
+    if (tn_cache_probe_sysfs("/sys/devices/system/cpu", &ci)) ci.source = 1;
 #if TN_WIN32
     else if (probe_windows(&ci)) ci.source = 3;
 #endif

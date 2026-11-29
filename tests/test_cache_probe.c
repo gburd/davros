@@ -28,6 +28,59 @@ static void test_probe_sane(void) {
     TEST_ASSERT(tn_cache_rows_fitting_l1(512, 0.5) == ci->l1d_bytes / 2 / 512, "rows = fraction * L1d / row");
 }
 
+/* Writes one sysfs cache entry: <root>/cpu<cpu>/cache/index<idx>/{level,type,size}. */
+static void put_cache(const char *root, int cpu, int idx, int level, const char *type, const char *size) {
+    char p[600];
+    snprintf(p, sizeof(p), "%s/cpu%d", root, cpu);
+    (void)xtc_fs_mkdir(p);
+    snprintf(p, sizeof(p), "%s/cpu%d/cache", root, cpu);
+    (void)xtc_fs_mkdir(p);
+    snprintf(p, sizeof(p), "%s/cpu%d/cache/index%d", root, cpu, idx);
+    (void)xtc_fs_mkdir(p);
+    const char *name[3] = { "level", "type", "size" };
+    char lv[8];
+    snprintf(lv, sizeof(lv), "%d", level);
+    const char *val[3] = { lv, type, size };
+    for (int i = 0; i < 3; i++) {
+        char f[700];
+        snprintf(f, sizeof(f), "%s/%s", p, name[i]);
+        FILE *fp = fopen(f, "w");
+        if (fp) { fprintf(fp, "%s\n", val[i]); fclose(fp); }
+    }
+}
+
+/* A hybrid CPU (lixi's i9-12900H, floki's i7-12800H): the P-core cpu0 has
+ * a 48K L1d and a 1280K L2, the E-core cpu12 a 32K L1d and a 2048K L2.
+ * The probe must report the largest per level, whichever directory it
+ * reads first, and ignore cpufreq and the like. */
+static void test_hybrid_takes_max(void) {
+    char root[512];
+    snprintf(root, sizeof(root), "%s", tn_test_tmp("cache_probe_XXXXXX"));
+    TEST_ASSERT(mkdtemp(root) != NULL, "scratch sysfs");
+    put_cache(root, 0, 0, 1, "Data", "48K");
+    put_cache(root, 0, 1, 1, "Instruction", "32K");
+    put_cache(root, 0, 2, 2, "Unified", "1280K");
+    put_cache(root, 0, 3, 3, "Unified", "24576K");
+    put_cache(root, 12, 0, 1, "Data", "32K");
+    put_cache(root, 12, 1, 1, "Instruction", "64K");
+    put_cache(root, 12, 2, 2, "Unified", "2048K");
+    put_cache(root, 12, 3, 3, "Unified", "24576K");
+    char other[600];
+    snprintf(other, sizeof(other), "%s/cpufreq", root);
+    (void)xtc_fs_mkdir(other);
+    CacheInfo ci;
+    memset(&ci, 0, sizeof(ci));
+    TEST_ASSERT(tn_cache_probe_sysfs(root, &ci) == 1, "found");
+    TEST_ASSERT_EQ(ci.l1d_bytes, 48 * 1024, "L1d: the larger (P-core)");
+    TEST_ASSERT_EQ(ci.l2_bytes, 2048 * 1024, "L2: the larger (E-core cluster)");
+    TEST_ASSERT_EQ(ci.l3_bytes, 24576LL * 1024, "L3");
+    CacheInfo a = { 32768, 1310720, 0, 64, 0 }, b = { 49152, 2097152, 25165824LL, 0, 0 };
+    tn_cache_merge_max(&a, &b);
+    TEST_ASSERT(a.l1d_bytes == 49152 && a.l2_bytes == 2097152 && a.l3_bytes == 25165824LL &&
+                a.line_bytes == 64, "merge keeps the larger, and a line size of 0 changes nothing");
+    TEST_ASSERT(tn_test_rmtree(root) == 0, "scratch removed");
+}
+
 static void standard(float *out, const float *q, const float *K, const float *V, int hd,
                      const SlidingWindow *sw, int pos, int n, float sc) {
     float *att = (float *)malloc((size_t)n * sizeof(float));
@@ -93,6 +146,7 @@ int main(void) {
     printf("=== Cache Probe + Tiled Attention (Phase 27) Tests ===\n");
     RUN_TEST(test_parse_size);
     RUN_TEST(test_probe_sane);
+    RUN_TEST(test_hybrid_takes_max);
     RUN_TEST(test_tiled_matches_standard);
     RUN_TEST(test_kernel_config);
     TEST_SUMMARY();
