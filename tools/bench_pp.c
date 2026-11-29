@@ -1,0 +1,168 @@
+/*
+ * bench_pp.c: prompt-processing and decode speed of one model, in process,
+ * the way llama-bench measures pp<N> and tg<M>.
+ *
+ * Loads the model through load_gguf_model, then for each of --reps rounds:
+ *   pp: a fresh sequence of --pp token ids (fixed pseudo-random ids below the
+ *       vocabulary size, the first one BOS when the model has one) through
+ *       transformer_forward_multi_ex in chunks of --chunk rows, as
+ *       generate_ex's prefill does; only the last row's logits are computed;
+ *   tg: --tg tokens decoded one at a time with transformer_forward from the
+ *       end of that prompt, each fed back as the greedy pick.
+ * Prints each round, then the best and the median of pp and tg in tokens per
+ * second. The prompt ids do not depend on the tokenizer, so two builds or
+ * two engines given the same --pp see the same work.
+ *
+ * Usage: build/tools/bench_pp <model.gguf> [--pp N] [--tg M] [--reps R]
+ *        [--threads T] [--chunk C]
+ *        (make build/tools/bench_pp)
+ */
+#include "cli/model_load.h"
+#include "math/simd_dispatch.h"
+#include "runtime/xtc_rt.h"
+#include "speculative/spec_scratch.h"
+#include "threading/thread_pool.h"
+#include "transformer/forward.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <xtc.h>
+
+static double now_s(void) {
+    return (double)xtc_clock_mono() * 1e-9;
+}
+
+static int cmp_double(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+
+static int argmax(const float *v, int n) {
+    int best = 0;
+    for (int i = 1; i < n; i++)
+        if (v[i] > v[best]) best = i;
+    return best;
+}
+
+/* Seconds to prefill ids[0..n) into s from position 0, chunk rows a pass;
+ * the last row's logits in *last. Negative on a forward error. */
+static double run_pp(const int *ids, int n, int chunk, LoadedModel *m, SpecBatchScratch *sb,
+                     ThreadPool *tp, float *logits, int *last) {
+    RunState *s = m->state;
+    RunState **st = (RunState **)malloc((size_t)chunk * sizeof(*st));
+    int *pos = (int *)malloc((size_t)chunk * sizeof(int));
+    unsigned char *want = (unsigned char *)malloc((size_t)chunk);
+    if (!st || !pos || !want) { free(st); free(pos); free(want); return -1.0; }
+    for (int k = 0; k < chunk; k++) st[k] = s;
+    sw_init(&s->sw, s->max_seq_len, 0);
+    double t0 = now_s();
+    for (int p = 0; p < n; p += chunk) {
+        int rows = n - p < chunk ? n - p : chunk;
+        for (int k = 0; k < rows; k++) {
+            pos[k] = p + k;
+            want[k] = p + k == n - 1;
+        }
+        if (transformer_forward_multi_ex(ids + p, pos, st, rows, want, &m->config, &m->weights,
+                                         sb, &m->moe_config, tp, logits) != TN_OK) {
+            free(st); free(pos); free(want);
+            return -1.0;
+        }
+    }
+    double t = now_s() - t0;
+    *last = argmax(logits, m->config.vocab_size);
+    free(st); free(pos); free(want);
+    return t;
+}
+
+/* Seconds to decode n tokens greedily after a prompt of n_prompt rows. */
+static double run_tg(int first, int n_prompt, int n, LoadedModel *m, ThreadPool *tp) {
+    int tok = first;
+    double t0 = now_s();
+    for (int i = 0; i < n; i++) {
+        const float *lg = transformer_forward(tok, n_prompt + i, &m->config, &m->weights,
+                                              m->state, &m->moe_config, tp);
+        tok = argmax(lg, m->config.vocab_size);
+    }
+    return now_s() - t0;
+}
+
+static void report(const char *what, int n, double *t, int reps) {
+    qsort(t, (size_t)reps, sizeof(double), cmp_double);
+    printf("%s%d best %.1f tok/s  median %.1f tok/s  (%d rounds)\n", what, n, n / t[0],
+           n / t[reps / 2], reps);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: %s <model.gguf> [--pp N] [--tg M] [--reps R] [--threads T]"
+                        " [--chunk C]\n", argv[0]);
+        return 2;
+    }
+    int n_pp = 512, n_tg = 64, reps = 5, threads = 4, chunk = 128;
+    for (int i = 2; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--pp")) n_pp = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--tg")) n_tg = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--reps")) reps = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--threads")) threads = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--chunk")) chunk = atoi(argv[i + 1]);
+        else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
+    }
+    if (n_pp < 2 || n_tg < 0 || reps < 1 || reps > 64 || threads < 1 || chunk < 1) {
+        fprintf(stderr, "bad option value\n");
+        return 2;
+    }
+    printf("SIMD: %s\n", tn_simd_init());
+    if (davros_rt_init() != 0) return 1;
+    ThreadPool *tp = threadpool_create(threads);
+    LoadedModel m;
+    memset(&m, 0, sizeof(m));
+    if (!tp || load_gguf_model(&m, argv[1], false, n_pp + n_tg + 1, tp, false) != TN_OK) {
+        fprintf(stderr, "cannot load %s\n", argv[1]);
+        return 1;
+    }
+    if (!transformer_forward_multi_supported(&m.weights, &m.moe_config)) {
+        fprintf(stderr, "the batched forward does not run this model\n");
+        return 1;
+    }
+    const int vocab = m.config.vocab_size;
+    int *ids = (int *)malloc((size_t)n_pp * sizeof(int));
+    float *logits = (float *)malloc((size_t)vocab * sizeof(float));
+    SpecBatchScratch sb;
+    memset(&sb, 0, sizeof(sb));
+    if (!ids || !logits || spec_batch_scratch_alloc(&sb, &m.config, chunk) != TN_OK) {
+        fprintf(stderr, "out of memory\n");
+        return 1;
+    }
+    /* Fixed ids: a linear congruential walk over the vocabulary. */
+    unsigned x = 12345u;
+    for (int i = 0; i < n_pp; i++) {
+        x = x * 1103515245u + 12345u;
+        ids[i] = (int)((x >> 8) % (unsigned)vocab);
+    }
+    if (m.config.bos_token_id >= 0 && m.config.bos_token_id < vocab) ids[0] = m.config.bos_token_id;
+    run_state_kv_reserve(m.state, &m.config, n_pp + n_tg + 1);
+
+    double tpp[64], ttg[64];
+    int last = 0;
+    if (run_pp(ids, n_pp < chunk ? n_pp : chunk, chunk, &m, &sb, tp, logits, &last) < 0) {
+        fprintf(stderr, "forward failed\n");   /* the warm-up pass: page in the weights */
+        return 1;
+    }
+    for (int r = 0; r < reps; r++) {
+        tpp[r] = run_pp(ids, n_pp, chunk, &m, &sb, tp, logits, &last);
+        if (tpp[r] < 0) { fprintf(stderr, "forward failed\n"); return 1; }
+        ttg[r] = n_tg > 0 ? run_tg(last, n_pp, n_tg, &m, tp) : 0.0;
+        printf("round %d: pp%d %.3f s (%.1f tok/s)", r, n_pp, tpp[r], n_pp / tpp[r]);
+        if (n_tg > 0) printf("  tg%d %.3f s (%.1f tok/s)", n_tg, ttg[r], n_tg / ttg[r]);
+        printf("  next %d\n", last);
+    }
+    report("pp", n_pp, tpp, reps);
+    if (n_tg > 0) report("tg", n_tg, ttg, reps);
+    spec_batch_scratch_free(&sb);
+    free(ids);
+    free(logits);
+    loaded_model_free(&m);
+    threadpool_destroy(tp);
+    return 0;
+}

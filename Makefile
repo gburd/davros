@@ -918,6 +918,13 @@ build/tools/src_compare: $(LIB_OBJS) $(XTC_LIB) tools/src_compare.c
 src-compare: build/tools/src_compare
 	build/tools/src_compare $(SRC_A) $(SRC_B)
 
+# Prompt processing and decode speed in process (llama-bench's pp/tg):
+#   build/tools/bench_pp <model.gguf> --pp 512 --tg 64 --threads 8
+build/tools/bench_pp: $(LIB_OBJS) $(XTC_LIB) tools/bench_pp.c
+	@mkdir -p build/tools
+	$(CC) $(CFLAGS_RELEASE) -o build/tools/bench_pp.o -c tools/bench_pp.c
+	$(CXX) -o $@ build/tools/bench_pp.o $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS)
+
 # The fit mode's proxy per tensor and type (docs/reports/fit-*.md):
 #   make fit-proxy-dump FIT_MODEL=<model> [FIT_IMATRIX=<imatrix.gguf>]
 build/tools/fit_proxy_dump: $(LIB_OBJS) $(XTC_LIB) tools/fit_proxy_dump.c
