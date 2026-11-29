@@ -87,6 +87,7 @@ typedef struct {
     int           debug_endpoints;
     WebUiMode     web_ui;
     char         *static_dir;  /* --static-dir: serve UI from disk instead of the embedded bundle */
+    char         *host;        /* --host: bind address (NULL: 127.0.0.1; api/bind_addr.h) */
     char         *tls_cert;    /* --tls-cert: PEM certificate chain; set = HTTPS only */
     char         *tls_key;     /* --tls-key: PEM private key of tls_cert */
     char         *lora_dir;    /* --lora-dir: POST /v1/lora/load reads adapters from here (NULL: refused) */

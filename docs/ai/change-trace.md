@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-29 — --host and IPv6 (wip/w7-api, ROADMAP 3.20)
+
+- What: `--host ADDR` (api/bind_addr: the socket family from the address's form, a loopback
+  test for 127/8, ::1 and "localhost"); xtc_net_listen with XTC_NET_INET6 for IPv6 (libxtc sets
+  IPV6_V6ONLY, so `[::]` is IPv6 only). Off loopback without `--api-key` the start is refused;
+  off loopback without `--tls-cert` a warning. Banner URLs and `/v1/config features.host`.
+- Why: TLS (3.19) was only useful behind `ssh -L` while the server listened on 127.0.0.1.
+- Decision: refuse rather than warn (llama.cpp only warns for CORS "*" without a key): a
+  warning in a service's log is read after the port has been reached; the refusal costs one
+  flag. A name that resolves off loopback ("myhost") is treated as off loopback.
+- Affected: api/bind_addr.{h,c} (new), api/http_server.c (server_setup, print_endpoints),
+  cli/args.c, config/davros_config.c, api/api_info.c, tests/test_bind_addr.c,
+  tests/e2e_server_io.sh (7, 8), tests/e2e_tls.sh (2b).
+
 ### 2026-11-29 — HTTP/1.1 keep-alive (wip/w7-api, ROADMAP 3.20)
 
 - What: a request proc serves several requests on its connection: `handle_connection` answers

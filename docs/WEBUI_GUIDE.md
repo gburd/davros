@@ -382,8 +382,11 @@ reply on such a connection is sent with `Transfer-Encoding: chunked`. When `--ma
 is only waiting for its next request is closed to make room for a new client. With `--tls-cert cert.pem --tls-key key.pem` the server answers HTTPS
 (TLS 1.2+) on the same port instead of HTTP; the handshake has the same `--client-timeout`, and
 a plain-HTTP client on that port is closed without an answer. The server listens on 127.0.0.1
-only, with or without TLS (there is no bind-address option), so HTTPS protects local traffic,
-e.g., behind `ssh -L`. The key must be an unencrypted PEM file (there is no passphrase prompt);
+by default. `--host ADDR` binds another address: an IPv4 or IPv6 address (`::1`, `[::]`,
+`0.0.0.0`, a LAN address) or a name. An address other machines can reach needs `--api-key`:
+without one the server refuses to start, because every route but `/health`, `/ready` and `/load`
+would be open to the network. Off loopback, run it with `--tls-cert` as well, or the key and every
+request cross the network in clear text (the server warns). The key must be an unencrypted PEM file (there is no passphrase prompt);
 keep it mode 0600. The certificate and key are read once at start: restart the server to
 rotate them. A build without OpenSSL refuses `--tls-cert` (see
 [INSTALL.md](INSTALL.md#build-from-source)). On SIGINT/SIGTERM the server stops generating: running requests end with

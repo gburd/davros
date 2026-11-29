@@ -78,6 +78,7 @@ typedef struct {
     /* Phase 21: API server */
     int   server_mode;        /* --server: run as OpenAI-compatible HTTP server        */
     int   server_port;        /* --port <N>: listen port (default: 8080)              */
+    char *server_host;        /* --host <addr>: bind address (NULL: 127.0.0.1)         */
     /* Phase 22: API hardening */
     bool  cors_enabled;        /* --cors: enable CORS response headers                 */
     char *cors_origins[CLI_MAX_CORS_ORIGINS]; /* --cors-origin <origin> (repeatable)    */

@@ -6,6 +6,7 @@
 #   - a streamed chat over TLS: SSE chunks and [DONE];
 #   - a client that sends part of a TLS record mid-stream (the rest 3 s
 #     later) still gets the whole stream;
+#   - keep-alive: several requests on one TLS connection;
 #   - curl without the CA refuses the certificate;
 #   - a plain-HTTP client on the TLS port gets no answer and is closed
 #     within --client-timeout; /health still answers over TLS meanwhile;
@@ -126,6 +127,22 @@ read -r sent n done < "$TMP/split.out"
 [ "$sent" = True ] && [ "$done" = True ] && [ "$n" -ge 60 ] \
     && pass "a TLS record split over 3 s mid-stream: $n chunks and [DONE]" \
     || fail "split record: $(tail -2 "$TMP/split.out")"
+
+# 2b. Keep-alive over TLS: 10 requests on one TLS connection, one handshake.
+python3 - "$PORT" "$TMP/a.crt" > "$TMP/ka.out" 2>&1 <<'PY'
+import http.client, ssl, sys
+ctx = ssl.create_default_context(cafile=sys.argv[2])
+c = http.client.HTTPSConnection("127.0.0.1", int(sys.argv[1]), context=ctx, timeout=30)
+socks = set()
+for i in range(10):
+    c.request("GET", "/health")
+    r = c.getresponse(); r.read()
+    if r.status != 200: print("bad", r.status); sys.exit(1)
+    socks.add(id(c.sock))
+print(len(socks))
+PY
+[ "$(cat "$TMP/ka.out")" = 1 ] && pass "10 requests on one kept-alive TLS connection" \
+    || fail "TLS keep-alive: $(tail -2 "$TMP/ka.out")"
 
 # 3. The certificate is checked: curl without the CA refuses it.
 curl -s -o /dev/null "$H/health" && fail "curl accepted an unknown CA" \

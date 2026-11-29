@@ -536,6 +536,7 @@ int main(int argc, char **argv) {
         args.server_mode = 1;
         args.web_ui_mode = WEBUI_MODE_OFF;
         args.tls_cert = args.tls_key = NULL;   /* its own loopback client speaks plain HTTP */
+        args.server_host = NULL;               /* and connects to 127.0.0.1 */
         args.api_key = NULL;                   /* batch_cmd_run makes a key for the run */
         args.no_update_check = true;
     }
@@ -1525,6 +1526,7 @@ int main(int argc, char **argv) {
             (args.max_tokens_limit > 0 && args.max_tokens_limit < p.seq_len)
                 ? args.max_tokens_limit : p.seq_len;
         if (args.static_dir) api_ctx.server_config.static_dir = strdup(args.static_dir);
+        if (args.server_host) api_ctx.server_config.host = strdup(args.server_host);
         if (args.tls_cert) {
             api_ctx.server_config.tls_cert = strdup(args.tls_cert);
             api_ctx.server_config.tls_key = strdup(args.tls_key);

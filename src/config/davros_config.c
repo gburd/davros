@@ -80,6 +80,7 @@ static const DavrosCfgKey g_schema[] = {
     { "log-level",       DAVROS_CFG_STRING, "generation", "Diagnostics on stderr at this level and above", "error|warn|info|debug", 0, 0, 0 },
     /* server */
     { "port",            DAVROS_CFG_INT,    "server", "HTTP port for --server", NULL, 1, 65535, 0 },
+    { "host",            DAVROS_CFG_STRING, "server", "Address the server listens on (off loopback needs api-key)", NULL, 0, 0, 0 },
     { "web-ui",          DAVROS_CFG_STRING, "server", "Web chat UI", "auto|on|off", 0, 0, 0 },
     { "ui-title",        DAVROS_CFG_STRING, "server", "Web UI title (also renders the wordmark)", NULL, 0, 0, 0 },
     { "cors",            DAVROS_CFG_BOOL,   "server", "Allow cross-origin requests", NULL, 0, 0, 0 },

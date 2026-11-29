@@ -50,7 +50,9 @@
  *
  * Security notes
  * ──────────────
- *   • Listens only on 127.0.0.1 (loopback) by default — not exposed to LAN.
+ *   • Listens on 127.0.0.1 (loopback) by default; --host binds another
+ *     address, and off loopback the server refuses to start without
+ *     --api-key (api/bind_addr.h).
  *   • Request body size is capped at HTTP_MAX_BODY_BYTES.
  *   • Reads and writes give up after --client-timeout seconds of silence.
  *   • CORS and API-key auth are both OFF by default (opt-in via --cors /
@@ -128,6 +130,7 @@
 #include "api/embeddings.h"
 #include "api/systemone.h"
 #include "api/rerank.h"
+#include "api/bind_addr.h"
 
 #include <xtc.h>
 #include <xtc_app.h>
@@ -4568,11 +4571,31 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
         }
     }
 
-    /* Bind to loopback only — not exposed to the network. Bound here, on the
-     * caller's thread, so a busy port is reported synchronously. */
+    /* --host (127.0.0.1 by default). Off loopback every route but /health,
+     * /ready and /load is open to the network, so an API key is required
+     * there (a refusal, not a warning: a warning in a service log is not
+     * read before the port is reached). Bound here, on the caller's
+     * thread, so a busy port or a bad address is reported synchronously. */
+    BindAddr ba;
+    if (bind_addr_parse(ctx->server_config.host, &ba) != 0) {
+        fprintf(stderr, "Error: --host %s is not an address\n", ctx->server_config.host);
+        tls_ctx_free(ctx);
+        (void)xtc_res_attach_net(NULL);
+        return TN_ERR_INVALID_ARGS;
+    }
+    if (!ba.loopback && !ctx->server_config.auth.api_key) {
+        fprintf(stderr, "Error: --host %s is reachable from other hosts; start with --api-key <key> "
+                        "(clients send Authorization: Bearer <key>), or use --host 127.0.0.1\n", ba.host);
+        tls_ctx_free(ctx);
+        (void)xtc_res_attach_net(NULL);
+        return TN_ERR_INVALID_CONFIG;
+    }
+    if (!ba.loopback && !ctx->tls)
+        DLOG_WARN("[API] listening on {} without --tls-cert: the API key and every request cross the "
+                  "network in clear text", ba.host);
     xtc_tcp_opts_t to = XTC_TCP_OPTS_INIT;
     int fd = -1;
-    int rc = xtc_net_listen(XTC_NET_INET, "127.0.0.1", port, &to, &fd);
+    int rc = xtc_net_listen(ba.ipv6 ? XTC_NET_INET6 : XTC_NET_INET, ba.host, port, &to, &fd);
     if (rc != XTC_OK) {
         tls_ctx_free(ctx);
         (void)xtc_res_attach_net(NULL);
@@ -4738,18 +4761,22 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
 
 static void print_endpoints(int port, const ApiContext *ctx) {
     const char *sch = ctx->tls ? "https" : "http";
-    printf("[API] Server listening on %s://127.0.0.1:%d\n", sch, port);
+    BindAddr ba;
+    char h[300];
+    if (bind_addr_parse(ctx->server_config.host, &ba) != 0) (void)bind_addr_parse(NULL, &ba);
+    bind_addr_url_host(&ba, h, sizeof(h));
+    printf("[API] Server listening on %s://%s:%d\n", sch, h, port);
     printf("[API] Endpoints:\n");
-    printf("[API]   GET  %s://127.0.0.1:%d/v1/models\n", sch, port);
-    printf("[API]   POST %s://127.0.0.1:%d/v1/chat/completions\n", sch, port);
-    printf("[API]   POST %s://127.0.0.1:%d/v1/chat/completions/cancel\n", sch, port);
-    printf("[API]   GET  %s://127.0.0.1:%d/health\n", sch, port);
-    printf("[API]   GET  %s://127.0.0.1:%d/docs\n", sch, port);
+    printf("[API]   GET  %s://%s:%d/v1/models\n", sch, h, port);
+    printf("[API]   POST %s://%s:%d/v1/chat/completions\n", sch, h, port);
+    printf("[API]   POST %s://%s:%d/v1/chat/completions/cancel\n", sch, h, port);
+    printf("[API]   GET  %s://%s:%d/health\n", sch, h, port);
+    printf("[API]   GET  %s://%s:%d/docs\n", sch, h, port);
     if (ctx->server_config.web_ui != WEBUI_MODE_OFF)
-        printf("[API]   GET  %s://127.0.0.1:%d/  (web chat UI%s)\n", sch, port,
+        printf("[API]   GET  %s://%s:%d/  (web chat UI%s)\n", sch, h, port,
                ctx->server_config.static_dir ? ", served from disk" : "");
     if (ctx->server_config.metrics.enabled)
-        printf("[API]   GET  %s://127.0.0.1:%d/metrics\n", sch, port);
+        printf("[API]   GET  %s://%s:%d/metrics\n", sch, h, port);
     if (ctx->server_config.cors.enabled)
         printf("[API]   CORS enabled (%d allowed origin%s)\n", ctx->server_config.cors.num_origins,
                ctx->server_config.cors.num_origins == 1 ? "" : "s");

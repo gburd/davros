@@ -6,7 +6,9 @@
 #   - a streaming client that disconnects while queued leaves the queue;
 #   - SIGTERM drains: an in-flight request finishes, the process exits 0;
 #   - --debug-endpoints shows libxtc's procs, loops, dial9 tail and dump;
-#   - /metrics passes `promtool check metrics` (when promtool is found).
+#   - /metrics passes `promtool check metrics` (when promtool is found);
+#   - keep-alive: many requests on one connection, none with --timeout-keep-alive 0;
+#   - --host: refused off loopback without --api-key, IPv6 ::1, a LAN address.
 # Usage: tests/e2e_server_io.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_server_io.sh <model.gguf>}"
@@ -259,6 +261,75 @@ start_server || exit 1
 [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/debug/procs")" = "404" ] \
     && pass "debug endpoints are off by default (404)" || fail "debug endpoints answer without --debug-endpoints"
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+
+# 7. HTTP/1.1 keep-alive (ROADMAP 3.20): 20 requests on one connection
+#    (http.client reuses it while the server says keep-alive), a stream
+#    among them; with --timeout-keep-alive 0 every reply closes.
+keepalive_run() {
+    python3 - "$PORT" <<'PY'
+import http.client, json, sys
+c = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=30)
+conns, conn = 1, []   # connections opened: http.client reconnects after a close
+for i in range(20):
+    if i == 10:
+        body = json.dumps({"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 4, "stream": True})
+        c.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
+    else:
+        c.request("GET", "/health")
+    r = c.getresponse()
+    data = r.read()
+    if r.status != 200 or (i == 10 and b"[DONE]" not in data): print("bad", i, r.status); sys.exit(1)
+    conn.append(r.getheader("Connection"))
+    if c.sock is None and i < 19: conns += 1
+print(conns, conn[0], conn[10])
+PY
+}
+start_server || exit 1
+read -r n hdr shdr < <(keepalive_run)
+[ "$n" = 1 ] && [ "$hdr" = keep-alive ] && [ "$shdr" = keep-alive ] \
+    && pass "20 requests (one streamed) on one kept-alive connection" || fail "keep-alive: $n connections, $hdr/$shdr"
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+start_server --timeout-keep-alive 0 || exit 1
+read -r n hdr shdr < <(keepalive_run)
+[ "$n" -gt 1 ] && [ "$hdr" = close ] && pass "--timeout-keep-alive 0: every reply closes ($n sockets)" \
+    || fail "--timeout-keep-alive 0: $n connections, $hdr"
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+
+# 8. --host: off loopback without --api-key the start is refused; IPv6
+#    loopback serves; a LAN address with a key serves it and wants the key.
+timeout 60 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check --host 0.0.0.0 \
+    > "$TMP/host.log" 2>&1
+rc=$?   # 124 when it started and served instead
+[ "$rc" != 0 ] && grep -q -- "--api-key" "$TMP/host.log" && pass "--host 0.0.0.0 without --api-key is refused (exit $rc)" \
+    || fail "--host 0.0.0.0 without a key: exit $rc"
+$BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check --host ::1 > "$TMP/server.log" 2>&1 &
+SERVER_PID=$!
+code=000
+for _ in $(seq 1 240); do
+    code=$(curl -s -o /dev/null -w '%{http_code}' "http://[::1]:$PORT/health" 2>/dev/null) && [ "$code" = 200 ] && break
+    sleep 0.5
+done
+v4=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health" 2>/dev/null)
+[ "$code" = 200 ] && [ "$v4" != 200 ] && grep -q "http://\[::1\]:$PORT" "$TMP/server.log" \
+    && pass "--host ::1: IPv6 loopback serves, IPv4 does not, the banner says [::1]" \
+    || fail "--host ::1: v6 $code, v4 $v4"
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+LAN=$(ip -4 -o addr show scope global 2>/dev/null | awk '{sub("/.*", "", $4); print $4; exit}')
+if [ -n "$LAN" ]; then
+    $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check --host "$LAN" --api-key k1 \
+        > "$TMP/server.log" 2>&1 &
+    SERVER_PID=$!
+    for _ in $(seq 1 240); do curl -s -o /dev/null "http://$LAN:$PORT/health" 2>/dev/null && break; sleep 0.5; done
+    no=$(curl -s -o /dev/null -w '%{http_code}' "http://$LAN:$PORT/v1/models")
+    yes=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer k1" "http://$LAN:$PORT/v1/models")
+    host=$(curl -s -H "Authorization: Bearer k1" "http://$LAN:$PORT/v1/config" | python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["host"])')
+    [ "$no" = 401 ] && [ "$yes" = 200 ] && [ "$host" = "$LAN" ] && grep -q "without --tls-cert" "$TMP/server.log" \
+        && pass "--host $LAN --api-key: 401 without the key, 200 with it, /v1/config host, a clear-text warning" \
+        || fail "--host $LAN: $no/$yes host '$host'"
+    kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+else
+    echo "  [SKIP] no global IPv4 address for --host"
+fi
 
 echo
 echo "=== $n_pass passed, $n_fail failed ==="

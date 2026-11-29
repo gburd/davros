@@ -61,6 +61,8 @@ void server_config_free(ServerConfig *sc) {
     sc->static_dir = NULL;
     free(sc->tls_cert);
     sc->tls_cert = NULL;
+    free(sc->host);
+    sc->host = NULL;
     free(sc->tls_key);
     sc->tls_key = NULL;
     free(sc->lora_dir);

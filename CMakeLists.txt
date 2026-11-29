@@ -492,6 +492,7 @@ set(API_SOURCES
     src/api/json_parse.c
     src/api/sse_stream.c
     src/api/server_config.c
+    src/api/bind_addr.c
     src/api/cors.c
     src/api/auth.c
     src/api/metrics.c

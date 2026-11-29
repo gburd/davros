@@ -214,6 +214,9 @@ void print_usage(const char *prog_name) {
     printf("\nServer (OpenAI-compatible HTTP API):\n");
     printf("  --server            Run as an HTTP API server (--prompt is ignored).\n");
     printf("  --port <int>        Listen port when --server is used (default: 8080).\n");
+    printf("  --host <addr>       Address to listen on (default: 127.0.0.1): an IPv4 or IPv6\n");
+    printf("                      address (::1, [::], 0.0.0.0) or a name. Off loopback the\n");
+    printf("                      server refuses to start without --api-key.\n");
     printf("  --cors              Enable CORS response headers (off by default).\n");
     printf("  --cors-origin <o>   Allowed origin for CORS; repeatable, or \"*\" for any.\n");
     printf("                      Requires --cors.\n");
@@ -281,7 +284,7 @@ void print_usage(const char *prog_name) {
     printf("  --tls-cert <pem>    Serve HTTPS (TLS 1.2+) on --port with this PEM certificate\n");
     printf("                      chain instead of plain HTTP; needs --tls-key.\n");
     printf("  --tls-key <pem>     PEM private key of --tls-cert (unencrypted). Read at start;\n");
-    printf("                      restart to rotate. The server listens on 127.0.0.1 only.\n");
+    printf("                      restart to rotate. --host makes HTTPS reachable off-host.\n");
     printf("  --kv-disk-dir <dir> Keep prompt KV checkpoints in DIR, one file each, so a\n");
     printf("                      restarted server (or another one on the same DIR)\n");
     printf("                      skips re-reading prompts it has seen (default: off)\n");
@@ -1125,6 +1128,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                 fprintf(stderr, "Error: --port must be 1–65535\n");
                 return TN_ERR_INVALID_CONFIG;
             }
+        } else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) {
+            args->server_host = argv[++i];
         } else if (strcmp(argv[i], "--cors") == 0) {
             args->cors_enabled = true;
         } else if (strcmp(argv[i], "--cors-origin") == 0 && i + 1 < argc) {
