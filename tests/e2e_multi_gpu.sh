@@ -2,8 +2,11 @@
 # tests/e2e_multi_gpu.sh: a server with the model's layers over several
 # GPUs (--device a,b[,...], ROADMAP 5.6, 2026-11-25). Checks:
 #   - the golden prompt's reply names Paris and equals the first device's
-#     alone, token for token (greedy; the same kernels on every device of
-#     one kind, so the split moves only where hidden states are stored);
+#     alone, token for token (greedy; devices of one model run the same
+#     kernels, so the split moves only where hidden states are stored).
+#     Devices of different models (floki's Iris Xe and RTX) pick other
+#     kernels (subgroup size, cooperative matrices) and round differently,
+#     so with them the replies are checked for Paris only;
 #   - an explicit split (--gpu-layers n1,n2,...) lands as given in /v1/config
 #     features.placement.parts, devices gpu0, gpu1, ..., gpu_layers all of
 #     them;
@@ -54,6 +57,27 @@ if [ -z "${E2E_DEVICES:-}" ]; then
 fi
 FIRST=${E2E_DEVICES%%,*}
 echo "  devices: $E2E_DEVICES"
+# SAME=1 when every listed device has the first one's name in --list-devices.
+dev_name() {   # kind:index -> the device's name
+    awk -v k="$want" -v i="${1#*:}" '$2 == k && $3 ~ /^device/ { on = 1; next }
+        on && /^[0-9]+: / { if ($1 == i ":") { sub(/^[0-9]+: /, ""); print; exit } next } on { on = 0 }' \
+        "$TMP/devices.txt"
+}
+SAME=1
+for d in $(echo "$E2E_DEVICES" | tr ',' ' '); do
+    [ "$(dev_name "$d")" = "$(dev_name "$FIRST")" ] || SAME=0
+done
+[ "$SAME" = 1 ] || echo "  (mixed devices: replies are checked for Paris, not against $FIRST alone)"
+# same_as <name> <want> <got>: pass when got equals want, or, on mixed
+# devices, when got names Paris (one prompt) or every reply came (eight).
+same_as() {
+    if [ "$2" = "$3" ] && ! grep -q '<no reply>' <<< "$3"; then pass "$1"; return; fi
+    if [ "$SAME" = 0 ] && ! grep -q '<no reply>' <<< "$3" &&
+       { [ "$(echo "$3" | grep -c .)" = 8 ] || grep -q Paris <<< "$3"; }; then
+        pass "$1 (mixed devices: not compared)"; return
+    fi
+    fail "$1"; diff <(echo "$2") <(echo "$3") | head -8
+}
 
 start_server() {   # extra args...
     timeout 900 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --metrics --no-update-check "$@" \
@@ -142,8 +166,7 @@ case "$got" in
     *Paris*) pass "layers over $E2E_DEVICES: the golden prompt names Paris" ;;
     *) fail "layers over $E2E_DEVICES: reply $got" ;;
 esac
-if [ "$got" = "$ref" ]; then pass "the reply equals $FIRST alone"
-else fail "the reply differs from $FIRST alone"; echo "    one:  $ref"; echo "    list: $got"; fi
+same_as "the reply equals $FIRST alone" "$ref" "$got"
 if [ "$pl" = "$GPUS $SPLIT $N_LAYERS" ]; then
     pass "/v1/config placement: devices $GPUS, parts $SPLIT layers, gpu_layers $N_LAYERS"
 else fail "/v1/config placement: $pl (want $GPUS $SPLIT $N_LAYERS)"; fi
@@ -174,20 +197,12 @@ got=$(ask)
 [ "$DEV" = vulkan ] && def8=$(ask8)
 stop_server
 mode=$(grep -E '^\[placement\] (single|layers) over' "$TMP/server.log" | tail -1)
-if [ "$got" = "$ref" ] && grep -q '^\[placement\] layers over the devices:' "$TMP/server.log"; then
-    pass "measured split, defaults: the reply equals $FIRST alone ($(grep '^\[placement\] layers over the devices:' "$TMP/server.log"); $mode)"
+if grep -q '^\[placement\] layers over the devices:' "$TMP/server.log"; then
+    same_as "measured split, defaults: the reply equals $FIRST alone ($(grep '^\[placement\] layers over the devices:' "$TMP/server.log"); $mode)" "$ref" "$got"
 else
     fail "measured split, defaults: $(grep '^\[placement\]' "$TMP/server.log" | tail -3)"
-    echo "    one:  $ref"; echo "    list: $got"
 fi
-if [ "$DEV" = vulkan ]; then
-    if [ "$def8" = "$one8" ] && ! grep -q '<no reply>' <<< "$def8"; then
-        pass "measured split, defaults: 8 concurrent replies equal $FIRST alone ($mode)"
-    else
-        fail "measured split, defaults: concurrent replies differ from $FIRST alone"
-        diff <(echo "$one8") <(echo "$def8") | head -8
-    fi
-fi
+[ "$DEV" = vulkan ] && same_as "measured split, defaults: 8 concurrent replies equal $FIRST alone ($mode)" "$one8" "$def8"
 
 # The kernel-controlled check: the pipeline against the parts in turn,
 # with every step inside the rows the kernels give the same bits for. 16
@@ -199,10 +214,13 @@ fi
 # half groups cut prompts into other runs than the serial steps do, so a
 # near tie flips; that holds on one GPU split with the CPU as well (master,
 # T4, 2026-11-25). DAVROS_CU_ATTN_ROWS=0 keeps every row on the one-row
-# kernel for this comparison.
+# kernel for this comparison. Vulkan's attn_rows.comp does the same: on
+# floki's Iris Xe + RTX 1-4 of 8 replies differed (and 1-2 of 8 between two
+# serial runs), none with DAVROS_VK_ATTN_ROWS=0 (2026-11-29).
 ROWS="--max-batched-tokens 16"
 [ "$DEV" = cuda ] || [ "$DEV" = hip ] && ROWS="--max-batched-tokens 7"
 [ "$DEV" = cuda ] || [ "$DEV" = hip ] && export DAVROS_CU_ATTN_ROWS=0
+[ "$DEV" = vulkan ] && export DAVROS_VK_ATTN_ROWS=0
 start_server --device "$E2E_DEVICES" --gpu-layers "$SPLIT" --parallel 8 $ROWS --placement single || exit 1
 serial=$(ask8)
 stop_server
@@ -210,7 +228,7 @@ start_server --device "$E2E_DEVICES" --gpu-layers "$SPLIT" --parallel 8 $ROWS --
 piped=$(ask8)
 curl -s "http://127.0.0.1:$PORT/metrics" > "$TMP/metrics8.txt"
 stop_server
-unset DAVROS_CU_ATTN_ROWS
+unset DAVROS_CU_ATTN_ROWS DAVROS_VK_ATTN_ROWS
 if [ "$piped" = "$serial" ] && ! grep -q '<no reply>' <<< "$piped"; then
     pass "pipeline over the GPUs: 8 concurrent replies equal the parts in turn"
 else

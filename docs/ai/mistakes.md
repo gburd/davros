@@ -37,6 +37,25 @@
   requests' spans and could take 2 s per batch, and the plants for a dropped reply and for
   unescaped JSON passed every test. Each now has a test that fails without its fix.
 
+### 2026-11-29 — e2e_multi_gpu compared a mixed Iris Xe + RTX split with one device's text
+
+- On floki (Iris Xe + RTX 3070 Ti) e2e_multi_gpu failed 2-4 of 12 checks, on master too. Two
+  causes, neither a kernel bug. (1) The test expected the split's greedy replies to equal the
+  first device's alone, which holds for devices of one model only: the Iris runs matvec_q8 at
+  subgroup size 8 and the tiled matmul, the RTX subgroups of 32 and cooperative matrices, so
+  each rounds differently. Eight concurrent replies on the Iris alone and on the RTX alone
+  differed in 4 of 8; a split differs from both. (2) The pipeline-against-serial compare kept
+  attn_rows.comp, which rounds differently from attn.comp, and arrival decides how prompts are
+  cut into runs: 1-4 of 8 replies differed over 5 rounds, and two serial runs differed from
+  each other in 1-2 of 8. With `DAVROS_VK_ATTN_ROWS=0` both agreed in 3 of 3 rounds: the
+  CUDA entry of 2026-11-25 below, on Vulkan.
+- Why missed: the test was written on meh's two HD 7970s and the T4 pair (one model each).
+- Fix: the test compares replies only when every device has the first one's name (on mixed
+  devices it checks Paris and that every reply came), and runs the pipeline compare with
+  `DAVROS_VK_ATTN_ROWS=0`, as it does `DAVROS_CU_ATTN_ROWS=0` on CUDA. 12/12 on floki.
+- Prevention: a bit-exactness claim names what makes the bits equal (the same kernels and
+  the same row grouping); a test that changes the device or the grouping must hold those.
+
 ### 2026-11-30 — quantization_config values accepted outside the formats' own ranges (wip/w7-formats review)
 
 - `hf_quant_config` cast `bits` and `group_size` from `long` to `int` before checking them, so
