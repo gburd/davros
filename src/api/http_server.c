@@ -3783,14 +3783,36 @@ static int handle_embeddings(Conn *c, const char *body, size_t body_len, ApiCont
     return status;
 }
 
+typedef struct {
+    ApiContext   *ctx;
+    const char   *body;
+    size_t        len;
+    int           batch, status;
+    SystemOneJob *sj;
+    char          why[256];   /* the parse's message is thread-local to the thread that ran it */
+} SystemOneParse;
+
+static int pool_systemone_parse(void *arg) {
+    SystemOneParse *p = (SystemOneParse *)arg;
+    const char *why = NULL;
+    p->sj = api_systemone_parse(p->ctx, p->body, p->len, p->batch, &p->status, &why);
+    snprintf(p->why, sizeof(p->why), "%s", why ? why : "");
+    return 0;
+}
+
 /* POST /v1/systemone and (batch) /v1/systemone/batch (api/systemone.h),
- * as /v1/embeddings: parse, render and tokenize here, every question of
- * every state in one exclusive engine job. */
+ * as /v1/embeddings: parse, render and tokenize, every question of every
+ * state in one exclusive engine job. Each question renders and tokenizes
+ * the whole state, so one request may tokenize 64 (or, batched, 64 x 64)
+ * long prompts: 64 states of 700 tokens took 73 ms, so the parse runs on
+ * the blocking pool, off the request loop. */
 static int handle_systemone(Conn *c, const char *body, size_t body_len, ApiContext *ctx,
                             int batch, const char *extra_headers) {
-    int status = 400;
-    const char *why = NULL;
-    SystemOneJob *sj = api_systemone_parse(ctx, body, body_len, batch, &status, &why);
+    SystemOneParse sp = { ctx, body, body_len, batch, 400, NULL, "" };
+    if (run_on_pool(pool_systemone_parse, &sp) != 0) return pool_busy(c, extra_headers);
+    int status = sp.status;
+    const char *why = sp.why;
+    SystemOneJob *sj = sp.sj;
     if (!sj) {
         send_error_ex(c, status, why, extra_headers);
         return status;
