@@ -104,6 +104,23 @@
   exclusive jobs; the batch core keeps 128. AMX tests: DAVROS_REQUIRE_AMX=1 fails them when the
   tiles are off.
 
+### 2026-11-29: --otlp-endpoint, a span per generation request (wip/w7-xtc)
+
+- What: src/api/otlp.c. A generation request gets an OtlpSpan in its Conn when its route is known
+  (ids from the OS random source; a W3C traceparent header joins the caller's trace), its status
+  from the first status line the server writes for it, and its timings and tokens at
+  request_release, which runs on every exit (faults and kills too); then a bounded queue (1024).
+  An exporter proc, a TRANSIENT app child with restart backoff, POSTs OTLP/HTTP JSON batches
+  (64 spans or 1 s) with xtc_net_dial_deadline and conn_write_all, one 2 s attempt per batch;
+  /metrics counts spans exported and dropped and the batches that failed.
+- Why: ROADMAP 2.15 / 3.26.
+- Not done: exporting libxtc's xtc_trace message ring as spans. It records only while tracing is
+  on, which libxtc documents as a tax on every message; the request span covers the use.
+- Affected: src/api/otlp.c, include/api/otlp.h, src/api/http_server.c (Conn status and span, the
+  traceparent header, the exporter child, /metrics), src/api/api_info.c, src/cli/{args,main}.c,
+  src/config/davros_config.c, include/api/server_config.h, docs/WEBUI_GUIDE.md,
+  tests/test_otlp.c, tests/e2e_otlp.sh, CHANGELOG.md.
+
 ### 2026-11-29: --isolate-engine, the GPU module in a child process (wip/w7-xtc)
 
 - What: backend/isolate.c, a proxy DvBackendOps in the parent whose ops are requests over

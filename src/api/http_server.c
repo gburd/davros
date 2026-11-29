@@ -133,6 +133,7 @@
 #include "api/bind_addr.h"
 #include "api/kv_events.h"
 #include "backend/isolate.h"
+#include "api/otlp.h"
 
 #include <xtc.h>
 #include <xtc_app.h>
@@ -248,6 +249,11 @@ typedef struct {
     char       *body;           /* a NUL-terminated copy of its body (copy_body, mem) */
     char       *out;            /* a response being written (send_owned) */
     struct ChatOut *chat;       /* a chat request's output state and job */
+    /* --otlp-endpoint: a generation request's span, filled as it runs and
+     * submitted by request_release (every exit, faults and kills too). */
+    int         status;         /* the response's HTTP status (send_response_ex) */
+    int         span_on;        /* a generation request: export its span */
+    OtlpSpan    span;
 } Conn;
 
 /* Request buffers (the request as read, its body copy) live in the request
@@ -340,6 +346,7 @@ static void send_response_ex(Conn *c, int status, const char *content_type,
                              const char *body, int streaming,
                              const char *extra_headers) {
     char hdr[1024];
+    if (!c->status) c->status = status;
     size_t body_len = body ? strlen(body) : 0;
     const char *extra = extra_headers ? extra_headers : "";
     int n;
@@ -382,6 +389,7 @@ static const char *error_type(const char *msg, int *retryable) {
 
 static void send_error_ex(Conn *c, int status, const char *msg, const char *extra_headers) {
     char body[640];
+    if (!c->status) c->status = status;
     int retryable;
     const char *type = error_type(msg, &retryable);
     /* OpenAI's and vLLM's type for a request the client must change. */
@@ -422,6 +430,7 @@ static void send_json_heap(Conn *c, int status, char *body, const char *extra_he
     if (status == 200) send_response_ex(c, 200, "application/json", body, 0, extra_headers);
     else {
         char hdr[1024];
+        if (!c->status) c->status = status;
         int n = snprintf(hdr, sizeof(hdr),
             "HTTP/1.1 %d Error\r\nContent-Type: application/json\r\n"
             "Content-Length: %zu\r\n%s%s\r\n",
@@ -989,6 +998,20 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             davros_log_dropped(),
             (unsigned long long)atomic_load(&ctx->engine.fence_waits));
     size_t len = strlen(buf);
+    if (otlp_enabled() && len < METRICS_CAP) {
+        long long ex = 0, dr = 0, fb = 0;
+        otlp_stats(&ex, &dr, &fb);
+        snprintf(buf + len, METRICS_CAP - len,
+                 "# HELP davros_otlp_spans_exported_total Request spans the OTLP collector (--otlp-endpoint) took.\n"
+                 "# TYPE davros_otlp_spans_exported_total counter\n"
+                 "davros_otlp_spans_exported_total %lld\n"
+                 "# HELP davros_otlp_spans_dropped_total Request spans dropped: the export queue was full, or the collector refused or did not answer their batch.\n"
+                 "# TYPE davros_otlp_spans_dropped_total counter\n"
+                 "davros_otlp_spans_dropped_total %lld\n"
+                 "# HELP davros_otlp_batches_failed_total Span batches the collector refused or did not answer within 2 s.\n"
+                 "# TYPE davros_otlp_batches_failed_total counter\n"
+                 "davros_otlp_batches_failed_total %lld\n", ex, dr, fb);
+    }
     if (engines_n(ctx) > 1) metrics_engines(ctx, buf, METRICS_CAP);
     /* Each device thread's busy time (device_worker_busy): divided by wall
      * time, the share of time the device ran a job. cpu0 runs exclusive
@@ -3254,6 +3277,39 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     chat_out_finish(o);
 }
 
+/* --otlp-endpoint: a generation request's span starts when its route is
+ * known, in the trace its traceparent names (or a new one). */
+static void otlp_span_begin(Conn *c, const char *path, const char *traceparent) {
+    if (!otlp_enabled()) return;
+    memset(&c->span, 0, sizeof(c->span));
+    (void)otlp_traceparent_parse(traceparent, c->span.trace_id, c->span.parent_id);
+    if (otlp_span_ids(&c->span) != 0) return;
+    c->span.start_unix_ns = xtc_clock_real();
+    snprintf(c->span.name, sizeof(c->span.name), "POST %.40s", path);   /* the routes are short */
+    c->span.ttft_s = c->span.queue_s = -1;
+    c->span_on = 1;
+}
+
+/* A choice's tokens, while the request proc owns its job (request_release
+ * calls it for each choice it has taken back from the engine). */
+static void otlp_span_count(Conn *c, const ChatJob *cj) {
+    const GenerationStats *gs = &cj->job.stats;
+    if (gs->prompt_tokens > c->span.prompt_tokens) c->span.prompt_tokens = gs->prompt_tokens;
+    c->span.completion_tokens += gs->completion_tokens;
+}
+
+/* The span's end and its timings, then the export queue. */
+static void otlp_span_end(Conn *c, const ChatOut *o) {
+    OtlpSpan *s = &c->span;
+    c->span_on = 0;
+    s->end_unix_ns = xtc_clock_real();
+    s->status = c->status ? c->status : 500;   /* none sent: the proc faulted or was killed */
+    snprintf(s->request_id, sizeof(s->request_id), "%s", c->id);
+    if (o && o->t_first && o->t_arrival) s->ttft_s = (double)(o->t_first - o->t_arrival) / 1e9;
+    if (o && o->t_started && o->t_arrival) s->queue_s = (double)(o->t_started - o->t_arrival) / 1e9;
+    otlp_submit(s);
+}
+
 /* ── Per-connection request proc ─────────────────────────────────────────── */
 
 /* ── HTTP request parser ─────────────────────────────────────────────────── */
@@ -3268,6 +3324,7 @@ typedef struct {
     char authorization[512];
     char content_type[128];
     char host[256];
+    char traceparent[64];   /* W3C trace context (--otlp-endpoint) */
     int  has_origin;
     int  has_authorization;
     int  http11;         /* the request line says HTTP/1.1 (or later) */
@@ -3388,6 +3445,8 @@ static int http_parse(const char *buf, HttpRequest *req) {
             copy_header_value(p + 14, req->last_event_id, sizeof(req->last_event_id));
         } else if (strncasecmp(p, "transfer-encoding:", 18) == 0) {
             return 501;
+        } else if (strncasecmp(p, "traceparent:", 12) == 0) {
+            copy_header_value(p + 12, req->traceparent, sizeof(req->traceparent));
         }
         /* Skip to next line */
         while (*p && *p != '\n') p++;
@@ -3562,14 +3621,18 @@ static void handle_connection(Conn *c) {
     } else if (get && strcmp(req.path, "/openapi.json") == 0) {
         handle_get_openapi(c, extra_headers);
     } else if (post && strcmp(req.path, "/v1/chat/completions") == 0) {
+        otlp_span_begin(c, req.path, req.traceparent);
         handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 0, DIALECT_CHAT);
     } else if (post && strcmp(req.path, "/v1/completions") == 0) {
+        otlp_span_begin(c, req.path, req.traceparent);
         handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 1, DIALECT_CHAT);
     } else if (get && strncmp(req.path, "/v1/responses/", 14) == 0) {
         status = handle_get_response(c, req.path + 14, extra_headers);
     } else if (post && strcmp(req.path, "/v1/responses") == 0) {
+        otlp_span_begin(c, req.path, req.traceparent);
         handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 0, DIALECT_RESPONSES);
     } else if (post && strcmp(req.path, "/v1/messages") == 0) {
+        otlp_span_begin(c, req.path, req.traceparent);
         handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 0, DIALECT_MESSAGES);
     } else if (post && strcmp(req.path, "/v1/embeddings") == 0) {
         status = handle_embeddings(c, req.body, req.body_len, ctx, extra_headers);
@@ -3787,6 +3850,7 @@ static void request_release(void *arg) {
                 xtc_free(m);
                 ch->job_state = CJ_OURS;
             }
+            if (c->span_on && ch->job_state == CJ_OURS) otlp_span_count(c, ch->cj);
             if (ch->job_state == CJ_OURS) chat_job_free(&ch->cj->job);
             free(ch->accum);
             lp_list_free(&ch->lp);
@@ -3803,9 +3867,11 @@ static void request_release(void *arg) {
         free(o->store_messages);
         if (o->prompts) prompt_list_free(o->prompts);
         free(o->prompts);
+        if (c->span_on) otlp_span_end(c, o);
         free(o);
         c->chat = NULL;
     }
+    if (c->span_on) otlp_span_end(c, NULL);   /* refused before a job existed */
     free(c->out);
     c->out = NULL;
     free_body(c);
@@ -4441,7 +4507,8 @@ static int app_prepare(ApiContext *ctx) {
      * supervisor names every incarnation of the engine and the listener in
      * the app registry (reg_name) and drops the name when it dies; the
      * app's own reaper drops the names procs put with XTC_REG_MONITOR. */
-    xtc_child_spec_t kids[5 + DAVROS_ENGINES_MAX];
+    /* engine, listener, models keeper, services, kvstore, otlp exporter */
+    xtc_child_spec_t kids[6 + DAVROS_ENGINES_MAX];
     for (int i = 0; i < (int)(sizeof(kids) / sizeof(kids[0])); i++) kids[i] = (xtc_child_spec_t)XTC_CHILD_SPEC_INIT;
     int n_kids = 2;
     kids[KID_ENGINE].name = kids[KID_ENGINE].reg_name = "engine";
@@ -4506,6 +4573,17 @@ static int app_prepare(ApiContext *ctx) {
             kids[n_kids].arg = &ctx->kv_store.child;
             kids[n_kids].policy = XTC_RESTART_TRANSIENT;
             kids[n_kids].sched_class = ctx->cls_background;
+            n_kids++;
+        }
+        if (otlp_enabled()) {
+            /* --otlp-endpoint: the span exporter. A crash restarts it (the
+             * queue lives outside it); the drain flushes what is queued. */
+            kids[n_kids].name = "otlp";
+            kids[n_kids].fn = otlp_exporter_main;
+            kids[n_kids].policy = XTC_RESTART_TRANSIENT;
+            kids[n_kids].sched_class = ctx->cls_background;
+            kids[n_kids].restart_delay_ns = 100LL * 1000 * 1000;
+            kids[n_kids].restart_delay_max_ns = 10LL * 1000 * 1000 * 1000;
             n_kids++;
         }
     }

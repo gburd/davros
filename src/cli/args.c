@@ -223,6 +223,11 @@ void print_usage(const char *prog_name) {
     printf("  --api-key <key>     Require 'Authorization: Bearer <key>' on API requests\n");
     printf("                      (off by default — loopback experimentation is open).\n");
     printf("  --metrics           Enable GET /metrics (Prometheus text exposition).\n");
+    printf("  --otlp-endpoint <url> Send a span per generation request to an OpenTelemetry\n");
+    printf("                      collector, OTLP/HTTP JSON to <url>/v1/traces (http://\n");
+    printf("                      host:4318). Honours a request's W3C traceparent header.\n");
+    printf("                      Off by default; a slow or down collector costs requests\n");
+    printf("                      nothing (davros_otlp_spans_dropped_total counts losses).\n");
     printf("  --debug-endpoints   Enable GET /debug/procs, /debug/loops, /debug/trace,\n");
     printf("                      /debug/runtime (host tuning advice), /debug/tail (a dial9\n");
     printf("                      trace of the scheduler) and /debug/dump: the server's\n");
@@ -575,6 +580,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->num_cors_origins = 0;
     args->api_key = NULL;
     args->metrics_enabled = false;
+    args->otlp_endpoint = NULL;
     args->debug_endpoints = false;
     args->static_dir = NULL;
     args->tls_cert = NULL;
@@ -1173,6 +1179,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->api_key = argv[++i];
         } else if (strcmp(argv[i], "--metrics") == 0) {
             args->metrics_enabled = true;
+        } else if (strcmp(argv[i], "--otlp-endpoint") == 0 && i + 1 < argc) {
+            args->otlp_endpoint = argv[++i];
         } else if (strcmp(argv[i], "--debug-endpoints") == 0) {
             args->debug_endpoints = true;
         } else if (strcmp(argv[i], "--tls-cert") == 0 && i + 1 < argc) {

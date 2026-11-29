@@ -156,6 +156,17 @@ the CLI.
 | `GET /docs`, `GET /openapi.json` | Interactive API docs / OpenAPI 3.0 spec |
 | `GET /`, `GET /assets/*` | The web UI (see `--web-ui` above) |
 
+With `--otlp-endpoint http://<collector>:4318`, each generation request (`/v1/chat/completions`,
+`/v1/completions`, `/v1/responses`, `/v1/messages`) is sent to an OpenTelemetry collector as one
+span (OTLP/HTTP JSON to `<url>/v1/traces`), kind SERVER, named `POST <path>`, with the HTTP status,
+the request id (`gen_ai.response.id`), the prompt and completion tokens
+(`gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`), and the time to first token and the
+queue time (`davros.time_to_first_token_s`, `davros.queue_time_s`). A request with a W3C
+`traceparent` header becomes a child of the caller's span. Spans leave in batches (at least once a
+second, or at 64) from a process of their own: a collector that is down or slow loses spans
+(`davros_otlp_spans_dropped_total` in `/metrics`), never time from requests. Plain HTTP only; run
+the collector on the host or a trusted network.
+
 `POST /v1/completions` takes a `prompt` (a string, an array of strings, an array of token ids,
 or an array of token-id arrays; each is a prompt of its own, at most 64 choices with `n`) and
 feeds it to the model as it is, without the chat template (token ids exactly as given, no BOS

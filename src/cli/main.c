@@ -37,6 +37,7 @@
 #include "core/log.h"
 #include "cli/device_setup.h"
 #include "backend/isolate.h"
+#include "api/otlp.h"
 #include <xtc_xproc.h>
 #include "sampling/watermark_text.h"
 #include "sampling/gbnf.h"
@@ -1464,6 +1465,15 @@ int main(int argc, char **argv) {
         }
         if (args.api_key) api_ctx.server_config.auth.api_key = strdup(args.api_key);
         api_ctx.server_config.metrics.enabled = args.metrics_enabled;
+        api_ctx.server_config.otlp_endpoint = args.otlp_endpoint;
+        if (args.otlp_endpoint) {
+            const char *why = NULL;
+            if (otlp_start(args.otlp_endpoint, &why) != 0) {
+                fprintf(stderr, "Error: %s\n", why);
+                return 1;
+            }
+            printf("[otlp] request spans go to %s\n", args.otlp_endpoint);
+        }
         api_ctx.server_config.debug_endpoints = args.debug_endpoints;
         api_ctx.server_config.web_ui = args.web_ui_mode;
         /* Generation flags become the server-side defaults every request
