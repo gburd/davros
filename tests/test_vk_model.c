@@ -422,19 +422,28 @@ static void part8_kv16(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *tok
 /* Part 9's comparison on a model with KV of kind kv (VK_KV_*), with the
  * caller's DAVROS_VK_IDOT=1. */
 static void part9_run(VkCtx *vk, const LoadedModel *M, int kv) {
-    enum { S = 16, P = 12 };
+    enum { S = 16, P = 12, C = 16, R = S + C };
     char err[256] = "";
     int V = M->config.vocab_size;
-    VkModel *g = vk_model_create_range(vk, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers, S, P, S,
-                                       kv, err, sizeof(err));
+    /* A 17th slot takes a C-row prompt chunk in every step after the
+     * first, as the server mixes a prompt into the decode rows: steps of
+     * R rows, past 16. */
+    VkModel *g = vk_model_create_range(vk, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers, S + 1,
+                                       P * C, R, kv, err, sizeof(err));
     TEST_ASSERT(g != NULL, "upload the model (16 slots)");
     float *all = (float *)malloc((size_t)S * P * V * sizeof(float)), *one = (float *)malloc((size_t)V * sizeof(float));
-    if (!g || !all || !one) { free(all); free(one); vk_model_free(g); return; }
-    int tk[S], ps[S], sl[S];
-    unsigned char wt[S];
+    float *step = (float *)malloc((size_t)(S + 1) * V * sizeof(float));
+    if (!g || !all || !one || !step) { free(all); free(one); free(step); vk_model_free(g); return; }
+    int tk[R], ps[R], sl[R];
+    unsigned char wt[R];
     for (int p = 0; p < P; p++) {
         for (int s = 0; s < S; s++) { tk[s] = 1 + (37 * s + 11 * p) % 1000; ps[s] = p; sl[s] = s; wt[s] = 1; }
-        TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, S, all + (size_t)p * S * V) == 0, "gpu 16-row step");
+        int n = S;
+        for (int i = 0; p > 0 && i < C; i++, n++) {
+            tk[n] = 2 + (13 * i + 5 * p) % 900; ps[n] = (p - 1) * C + i; sl[n] = S; wt[n] = i == C - 1;
+        }
+        TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, n, step) == 0, "gpu 16-row and 32-row steps");
+        memcpy(all + (size_t)p * S * V, step, (size_t)S * V * sizeof(float));
     }
     double worst = 0;
     int exact = 0;
@@ -448,19 +457,21 @@ static void part9_run(VkCtx *vk, const LoadedModel *M, int kv) {
             if (e > worst) worst = e;
             exact += memcmp(one, ref, (size_t)V * sizeof(float)) == 0;
         }
-    printf("  batch invariance (8-bit activations, %s KV): 16-row vs 1-row steps, max |logit diff| %.2e of the range, %d/%d steps bit-identical\n",
+    printf("  batch invariance (8-bit activations, %s KV): 16- and 32-row vs 1-row steps, max |logit diff| %.2e of the range, %d/%d steps bit-identical\n",
            vk_model_kv_kind(g) == VK_KV_Q8 ? "8-bit" : "F16", worst, exact, S * P);
-    TEST_ASSERT(exact == S * P, "batch invariance: a row's logits in a 16-row step have the bits of its 1-row logits");
-    free(all); free(one);
+    TEST_ASSERT(exact == S * P, "batch invariance: a row's logits in a 16- or 32-row step have the bits of its 1-row logits");
+    free(all); free(one); free(step);
     vk_model_free(g);
 }
 
 /* Part 9: batch invariance on the default decode path of a Q8_0 model
  * (8-bit activations, F16 KV). 16 slots each take P tokens of their own,
- * first in 16-row steps (one row per slot), then each slot alone in 1-row
- * steps: a row's logits must have the same bits whatever the other rows
- * (every kernel on the path works per row, and matvec_q8 sums in the same
- * order for every pass width). NB: F16 and F32 weights are not batch
+ * first in steps of one row per slot, all but the first with a 16-row
+ * prompt chunk of a 17th slot (32 rows: steps past 16 rows stay on
+ * matvec_q8, 2026-11-29), then each slot alone in 1-row steps: a row's
+ * logits must have the same bits whatever the other rows (every kernel on
+ * the path works per row, and matvec_q8 sums in the same order for every
+ * pass width). NB: F16 and F32 weights are not batch
  * invariant where the device has cooperative matrices: steps of more than
  * 4 rows take matmul_cm, which rounds activations to f16, and fewer take
  * matvec. Trellis projections run trellis_mv up to 16 rows, which works

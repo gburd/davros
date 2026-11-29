@@ -54,14 +54,18 @@ typedef struct { uint64_t codes, out, scales, rowmap, table; uint32_t n, k, grow
  * for tuning). */
 static int MV_ROWS_CM = 4, CM_SMALL_ROWS = 64;
 /* With integer dot products: Q8_0 weights take matvec_q8 (8-bit
- * activations) up to MV_ROWS_Q8 rows (DAVROS_VK_MV_Q8_ROWS overrides). On
- * an RTX 3070 Ti and an Iris Xe it beats the f32 matvec and the matmuls up
- * to 16 rows (2.4x at 16 rows on the Iris Xe, 1.5x at 8 on the RTX) and
- * loses from 32 (2026-11-12). So steps of more rows round activations
- * differently and are not batch invariant: running the 16-row pass at any
- * row count would make them so, at 27% of the RTX's prefill throughput at
- * 512 rows (1590 -> 1160 tok/s, SmolLM2-1.7B, 2026-11-16). */
-static int MV_ROWS_Q8 = 16;
+ * activations) up to a bound (DAVROS_VK_MV_Q8_ROWS overrides),
+ * steps past 16 rows in 16-row passes. A step of SmolLM2-1.7B Q8_0 (GPU
+ * ms, 2026-11-29): RTX 3070 Ti at 17 / 32 / 64 / 96 rows 13.2 / 15.1 /
+ * 29.8 / 45.3 on matvec_q8 against 27.4 / 28.9 / 43.2 / 42.0 on the
+ * cooperative-matrix matmul; Iris Xe (no cooperative matrices) at 17 / 64
+ * / 256 rows 66 / 172 / 686 against 282 / 292 / 1105 on the tiled matmul,
+ * and equal at 512 (Qwen2.5-1.5B). So the bound (VkModel.mv_rows_q8) is
+ * MVQ_ROWS_CM with cooperative matrices and MVQ_ROWS_TILED without. A step
+ * past it rounds activations differently and is not batch invariant with
+ * a smaller one. */
+#define MVQ_ROWS_CM 64
+#define MVQ_ROWS_TILED 256
 /* matvec_q8 pipelines, one per input-row pass width NC = 1, 2, 4, 8, 16
  * (a step of n rows takes the smallest NC >= n), with WR weight rows per
  * subgroup. WR by an RTX 3070 Ti sweep (2026-11-15, SmolLM2-1.7B shapes);
@@ -153,6 +157,7 @@ struct VkModel {
     int n_blocks, n_rest;                 /* this step: attn_rows blocks, rows left to attn (meta) */
     uint32_t mvq_wr[MVQ_N];               /* weight rows per subgroup of each */
     uint32_t mvq_sg;                      /* their (required) subgroup size */
+    int mv_rows_q8;                       /* Q8_0 steps of up to this many rows take them */
     VkBuf *xq;                            /* 8-bit activations [rows][n] int8, then [rows][n/32] f32 scales */
     const VkBuf *xq_of;                   /* the buffer xq holds, quantized in this step; NULL: none */
     VkBuf *attn_part;                     /* split-K partials [max_rows][nq][ATTN_MAX_SPLIT][hd + 2] */
@@ -790,8 +795,9 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
     const uint32_t mv[2] = { LOCAL, m->rpw };
     m->p_matvec = vk_pipe_new(vk, VKS_MATVEC, VKS_MATVEC_LEN, 48, mv, 2);
     m->p_matmul = vk_pipe_new(vk, VKS_MATMUL, VKS_MATMUL_LEN, 48, NULL, 0);
-    if (getenv("DAVROS_VK_MV_Q8_ROWS")) MV_ROWS_Q8 = atoi(getenv("DAVROS_VK_MV_Q8_ROWS"));
-    if (MV_ROWS_Q8 > 16) MV_ROWS_Q8 = 16;   /* the widest matvec_q8 pass */
+    m->mv_rows_q8 = vk_has_coopmat(vk) ? MVQ_ROWS_CM : MVQ_ROWS_TILED;
+    if (getenv("DAVROS_VK_MV_Q8_ROWS")) m->mv_rows_q8 = atoi(getenv("DAVROS_VK_MV_Q8_ROWS"));
+    if (m->mv_rows_q8 > MVQ_ROWS_TILED) m->mv_rows_q8 = MVQ_ROWS_TILED;
     /* matvec_q8 splits k by lane, so it needs full subgroups of a known
      * size: the smallest the device can require (DAVROS_VK_MVQ_SG
      * overrides). Intel's Iris Xe offers 8 to 32; at 32 lanes the 16-row
@@ -802,7 +808,7 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
     vk_subgroup_range(vk, &sg_lo, &sg_hi);
     m->mvq_sg = sg_lo;
     if (getenv("DAVROS_VK_MVQ_SG")) m->mvq_sg = (uint32_t)atoi(getenv("DAVROS_VK_MVQ_SG"));
-    if (vk_has_idot(vk) && MV_ROWS_Q8 > 0 && m->mvq_sg > 0 && MVQ_LOCAL % m->mvq_sg == 0) {
+    if (vk_has_idot(vk) && m->mv_rows_q8 > 0 && m->mvq_sg > 0 && MVQ_LOCAL % m->mvq_sg == 0) {
         const char *ew = getenv("DAVROS_VK_MVQ_WR");
         for (int i = 0; i < MVQ_N; i++) {
             m->mvq_wr[i] = MVQ_WR[i];
@@ -1042,7 +1048,7 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
             FAIL("out of device memory (MoE scratch)");
     }
     if (m->p_quant) {
-        size_t wide = (size_t)(hid > dim ? hid : dim), rq = R < (size_t)MV_ROWS_Q8 ? R : (size_t)MV_ROWS_Q8;
+        size_t wide = (size_t)(hid > dim ? hid : dim), rq = R < (size_t)m->mv_rows_q8 ? R : (size_t)m->mv_rows_q8;
         if ((size_t)qd > wide) wide = (size_t)qd;   /* att, Qwen3's wide heads */
         m->xq = scratch(m, rq * wide + rq * (wide / 32) * 4);
         if (!m->xq) FAIL("out of device memory (KV cache or scratch)");
@@ -1106,7 +1112,7 @@ void vk_model_profile_report(VkModel *m, FILE *f) {
  * (m->xq_of). */
 static void quant_x(VkModel *m, const VkBuf *x, int n, int rows, int q8) {
     m->xq_of = NULL;
-    if (!m->p_quant || !q8 || rows > MV_ROWS_Q8) return;
+    if (!m->p_quant || !q8 || rows > m->mv_rows_q8) return;
     PQuant p = { vk_buf_addr(x), vk_buf_addr(m->xq), (uint32_t)n, (uint32_t)rows };
     uint32_t blocks = (uint32_t)rows * (uint32_t)(n / 32);
     vk_dispatch(m->vk, m->p_quant, &p, (blocks + LOCAL - 1) / LOCAL, 1, 1);
@@ -1122,7 +1128,7 @@ enum { MM_Q8, MM_VEC, MM_CM_S, MM_CM, MM_TILED, MM_TR };
 static int mm_kernel(const VkModel *m, int wt, int rows) {
     /* Trellis: its own kernel on the codes, else F16 tiles (mm_tr). */
     if (wt == WT_TR) return rows <= TR_MV_ROWS ? MM_TR : mm_kernel(m, m->p_matmul_cm ? WT_F16 : WT_F32, rows);
-    if (wt == WT_Q8_0 && m->p_quant && rows <= MV_ROWS_Q8) return MM_Q8;
+    if (wt == WT_Q8_0 && m->p_quant && rows <= m->mv_rows_q8) return MM_Q8;
     if (rows <= (m->p_matmul_cm ? MV_ROWS_CM : 16)) return MM_VEC;
     if (m->p_matmul_cm && rows <= CM_SMALL_ROWS) return MM_CM_S;
     return m->p_matmul_cm ? MM_CM : MM_TILED;
@@ -1134,7 +1140,7 @@ static void mm(VkModel *m, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d,
     switch (mm_kernel(m, wt == WT_Q8_0 && m->xq_of == x ? WT_Q8_0 : WT_F32, rows)) {
     case MM_Q8: {
         int i = 0;
-        while ((1 << i) < rows) i++;
+        while ((1 << i) < rows && i < MVQ_N - 1) i++;
         uint32_t per_wg = m->mvq_wr[i] * (MVQ_LOCAL / m->mvq_sg);
         p.x = vk_buf_addr(m->xq);
         vk_dispatch(m->vk, m->p_matvec_q8[i], &p, ((uint32_t)d + per_wg - 1) / per_wg, 1, 1);

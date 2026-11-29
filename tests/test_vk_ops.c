@@ -12,9 +12,10 @@
  * Where the device has integer dot products (forced on with DAVROS_VK_IDOT=1
  * so llvmpipe runs it too): quant_q8 + matvec_q8 for Q8_0 weights against a
  * reference that quantizes the activations the same way, for each of the
- * pipelines vk_model.c makes (1, 2, 4, 8 and 16 input rows per pass), and
- * batch invariance: a row's output is the same bits whichever of them ran
- * it, alone or with 15 other rows (2026-11-15).
+ * pipelines vk_model.c makes (1, 2, 4, 8 and 16 input rows per pass; steps
+ * past 16 rows on the 16-row pass, 2026-11-29), and batch invariance: a
+ * row's output is the same bits whichever of them ran it, alone or with
+ * 15 or 63 other rows (2026-11-15).
  * Trellis codes (2026-11-23): trellis_rht against tr_rht (same bits),
  * trellis_mv against tr_matmul (float tolerance, and the same bits for a
  * row alone or with 15 others), trellis_dq against tr_decode_row (within
@@ -181,8 +182,10 @@ static double run(VkCtx *vk, VkPipe *pipe, int kind, int wt, int n, int d, int r
 
 typedef struct { uint64_t x, xq; uint32_t n, rows; } PQuant;
 
-/* quant_q8 then matvec_q8 on Q8_0 weights; the reference quantizes x per
- * 32-block as tn_quantize_q8_0_act does. Returns relative L2 error. The
+/* quant_q8 then matvec_q8 on Q8_0 weights. The reference quantizes x per
+ * 32-block as tn_quantize_q8_0_act does, then sums over quant_q8's own
+ * codes and scales where every code is within one of its own (else it
+ * returns 1 + the count of codes further off). Returns relative L2 error. The
  * data comes from seed: the first rows of x, and w, are the same for any
  * row count. keep (rows x d floats, may be NULL) gets the output. */
 static double run_q8(VkCtx *vk, VkPipe *pq, VkPipe *pv, uint32_t per_wg, int n, int d, int rows, int acc,
@@ -193,11 +196,11 @@ static double run_q8(VkCtx *vk, VkPipe *pq, VkPipe *pv, uint32_t per_wg, int n, 
     float *o0 = (float *)malloc((size_t)rows * d * 4), *xr = (float *)malloc((size_t)rows * n * 4);
     for (int i = 0; i < rows * n; i++) x[i] = frand() * (i % 7 == 0 ? 4.0f : 1.0f);
     for (int i = 0; i < rows * d; i++) o0[i] = frand();
-    for (int b = 0; b < rows * n / 32; b++) {        /* x as the kernel sees it after quantization */
+    for (int b = 0; b < rows * n / 32; b++) {        /* the codes as tn_quantize_q8_0_act makes them */
         float amax = 0;
         for (int i = 0; i < 32; i++) amax = fmaxf(amax, fabsf(x[b * 32 + i]));
-        float id = amax > 0 ? 127.0f / amax : 0.0f, sc = amax / 127.0f;
-        for (int i = 0; i < 32; i++) xr[b * 32 + i] = sc * nearbyintf(x[b * 32 + i] * id);
+        float id = amax > 0 ? 127.0f / amax : 0.0f;
+        for (int i = 0; i < 32; i++) xr[b * 32 + i] = nearbyintf(x[b * 32 + i] * id);
     }
     size_t xq_bytes = (size_t)rows * n + (size_t)rows * (n / 32) * 4;
     VkBuf *bw = vk_buf_new(vk, wbytes(2, n, d), 0), *bx = vk_buf_new(vk, (size_t)rows * n * 4, 0);
@@ -215,6 +218,25 @@ static double run_q8(VkCtx *vk, VkPipe *pq, VkPipe *pv, uint32_t per_wg, int n, 
     vk_submit_wait(vk);
     vk_download(vk, bo, 0, o, (size_t)rows * d * 4);
     if (keep) memcpy(keep, o, (size_t)rows * d * 4);
+    /* The reference reads quant_q8's own codes: the GPU's 127 / amax may
+     * be an ulp off the CPU's (Vulkan allows 2.5 ulp for a division), which
+     * moves an element on a rounding tie by one code. Codes more than one
+     * apart are a quantizer bug. */
+    int8_t *xq = (int8_t *)malloc(xq_bytes);
+    vk_download(vk, bq, 0, xq, xq_bytes);
+    const float *xs = (const float *)(const void *)(xq + (size_t)rows * n);
+    int far = 0;
+    for (int b = 0; b < rows * n / 32; b++)
+        for (int i = 0; i < 32; i++) {
+            far += fabsf(xr[b * 32 + i] - (float)xq[b * 32 + i]) > 1.0f;
+            xr[b * 32 + i] = xs[b] * (float)xq[b * 32 + i];   /* x as matvec_q8 sees it */
+        }
+    free(xq);
+    if (far) {
+        vk_buf_free(vk, bw); vk_buf_free(vk, bx); vk_buf_free(vk, bq); vk_buf_free(vk, bo);
+        free(w); free(x); free(o); free(o0); free(xr);
+        return 1.0 + far;
+    }
     double num = 0, den = 0;
     for (int r = 0; r < rows; r++)
         for (int j = 0; j < d; j++) {
@@ -249,7 +271,7 @@ static void test_matvec_q8(VkCtx *vk, VkPipe *pq, uint32_t sg) {
      * and 16 rows on two 8-row passes. */
     static const int q8s[][2] = { { 96, 70 }, { 1056, 33 }, { 2048, 130 } };
     static const int runs[][2] = { { 0, 1 }, { 1, 2 }, { 2, 3 }, { 2, 4 }, { 3, 5 }, { 3, 8 }, { 3, 16 },
-                                   { 4, 11 }, { 4, 16 } };   /* { pipeline, rows } */
+                                   { 4, 11 }, { 4, 16 }, { 4, 17 }, { 4, 33 }, { 4, 64 } };   /* { pipeline, rows } */
     for (size_t s = 0; ok && s < sizeof(q8s) / sizeof(q8s[0]); s++)
         for (size_t k = 0; k < sizeof(runs) / sizeof(runs[0]); k++) {
             int i = runs[k][0], rows = runs[k][1], acc = (int)(k & 1);
@@ -259,10 +281,12 @@ static void test_matvec_q8(VkCtx *vk, VkPipe *pq, uint32_t sg) {
             TEST_ASSERT(e < 1e-4, what);
         }
     /* Batch invariance: the first rows of a 16-row pass, bit for bit, from
-     * each narrower pass (same seed: same weights and rows). */
+     * each narrower pass (same seed: same weights and rows), and a 64-row
+     * step's (four 16-row passes, as vk_model.c runs steps past 16 rows)
+     * from the 16-row pass. */
     if (ok) {
         int n = 2048, d = 130;
-        float *o16 = (float *)malloc((size_t)16 * d * 4), *oi = (float *)malloc((size_t)16 * d * 4);
+        float *o16 = (float *)malloc((size_t)16 * d * 4), *oi = (float *)malloc((size_t)64 * d * 4);
         run_q8(vk, pq, pv8[4], per_wg[4], n, d, 16, 0, 4242u, o16);
         for (int i = 0; i < 4; i++) {
             int rows = 1 << i;
@@ -270,6 +294,9 @@ static void test_matvec_q8(VkCtx *vk, VkPipe *pq, uint32_t sg) {
             snprintf(what, sizeof(what), "matvec_q8 (sg %u): %d-row pass gives the 16-row pass's bits", sg, rows);
             TEST_ASSERT(memcmp(oi, o16, (size_t)rows * d * 4) == 0, what);
         }
+        run_q8(vk, pq, pv8[4], per_wg[4], n, d, 64, 0, 4242u, oi);
+        snprintf(what, sizeof(what), "matvec_q8 (sg %u): a 64-row step gives the 16-row pass's bits", sg);
+        TEST_ASSERT(memcmp(oi, o16, (size_t)16 * d * 4) == 0, what);
         free(o16); free(oi);
     }
     for (int i = 0; i < 5; i++) vk_pipe_free(vk, pv8[i]);
