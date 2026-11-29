@@ -8,6 +8,7 @@
 #include "math/neon_dot.h"
 #include "math/cpu_features.h"
 #include "math/matmul_rvv.h"
+#include "memory/thread_buf.h"
 
 /* Block layout (ggml block_q6_K): ql[128] low nibbles, qh[64] high 2-bit
  * pairs, scales[16] int8, d fp16. Element e of half h (0..127):
@@ -290,6 +291,107 @@ void tn_dot_q6k_row_q8k_multi(const uint8_t *row, const TnQ8KActBlock *const *ac
         dot_q6k_row_q8k_multi4(row, acts + t, nt, n_blocks, out + t);
     }
 }
+
+#if TN_HAS_ARM_DOTPROD
+#define Q6K_LANE 1
+/* Four tokens' Q8K block, interleaved for the lane tile below: q[i] holds
+ * bytes 4i..4i+3 of tokens 0..3 in turn; bs[j] the four tokens' bsums[j]. */
+typedef struct {
+    int8_t  q[64][16];
+    float   d[4];
+    int16_t bs[16][4];
+} Q6kLanePack;
+
+static void q6k_lane_pack(Q6kLanePack *p, const TnQ8KActBlock *act0, int nb) {
+    for (int b = 0; b < nb; b++)
+        for (int t = 0; t < 4; t++) {
+            const TnQ8KActBlock *a = act0 + (size_t)t * (size_t)nb + b;
+            for (int i = 0; i < 64; i++) memcpy(p[b].q[i] + 4 * t, a->qs + 4 * i, 4);
+            p[b].d[t] = a->d;
+            for (int j = 0; j < 16; j++) p[b].bs[j][t] = a->bsums[j];
+        }
+}
+
+/* Rows and blocks per lane tile (rows as the Q4_K tile, matmul_q4k.c); the
+ * blocks bound the stack the deferred sums take. */
+#define Q6KL_R 4
+#define Q6KL_B 16
+
+/* Q6KL_R Q6_K rows x 4 tokens of tn_dot_q6k_row_q8k (2026-11-29). The
+ * 6-bit codes of a 16-element group are built once per row and block, and
+ * one sdot by lane multiplies 4 of them with the same 4 positions of the
+ * four interleaved tokens, so each int32 lane is one token's exact group
+ * sum; the -32 bias is 32 * sum(scale * bsum) per token, as in the row dot.
+ * The float step is the row dot's C expression dw * d_a * (float)isum, per
+ * token in block order, run per Q6KL_B blocks after their integer sums, so
+ * every result keeps the row dot's bits. */
+static void q6k_lane_tile(const uint8_t *row0, size_t row_bytes, const Q6kLanePack *pk,
+                          int nb, float *out, size_t out_stride) {
+    const uint8x16_t m4 = vdupq_n_u8(0x0F), m3 = vdupq_n_u8(0x03);
+    float dot[Q6KL_R][4];
+    int32_t isum[Q6KL_B][Q6KL_R][4];
+    float dw[Q6KL_B][Q6KL_R];
+    for (int r = 0; r < Q6KL_R; r++)
+        for (int t = 0; t < 4; t++) dot[r][t] = 0.0f;
+    for (int b0 = 0; b0 < nb; b0 += Q6KL_B) {
+        const int nbc = nb - b0 < Q6KL_B ? nb - b0 : Q6KL_B;
+        for (int bb = 0; bb < nbc; bb++) {
+            const int b = b0 + bb;
+            const Q6kLanePack *p = pk + b;
+            int32x4_t acc[Q6KL_R];
+            for (int r = 0; r < Q6KL_R; r++) {
+                const uint8_t *blk = row0 + (size_t)r * row_bytes + (size_t)b * TN_Q6K_BYTES;
+                const int8_t *sc = (const int8_t *)(blk + 192);
+                uint16_t dh; memcpy(&dh, blk + 208, 2);
+                dw[bb][r] = tn_neon_f16_to_f32(dh);
+                int32x4_t bias = vdupq_n_s32(0);
+                for (int j = 0; j < 16; j++) bias = vmlal_n_s16(bias, vld1_s16(p->bs[j]), sc[j]);
+                acc[r] = vnegq_s32(vshlq_n_s32(bias, 5));
+            }
+            /* Group (h, k, part): elements 128h + 32part + 16k .. + 15. */
+            for (int h = 0; h < 2; h++)
+                for (int k = 0; k < 2; k++) {
+                    int8x16_t a[16];   /* [part][4]: the four tokens' bytes of the group */
+                    for (int part = 0; part < 4; part++)
+                        for (int i = 0; i < 4; i++)
+                            a[4 * part + i] = vld1q_s8(p->q[32 * h + 8 * part + 4 * k + i]);
+                    for (int r = 0; r < Q6KL_R; r++) {
+                        const uint8_t *blk = row0 + (size_t)r * row_bytes + (size_t)b * TN_Q6K_BYTES;
+                        const int8_t *sc = (const int8_t *)(blk + 192) + 8 * h;
+                        const uint8_t *ql = blk + 64 * h, *qh = blk + 128 + 32 * h;
+                        const uint8x16_t l0 = vld1q_u8(ql + 16 * k), l1 = vld1q_u8(ql + 32 + 16 * k);
+                        const uint8x16_t hh = vld1q_u8(qh + 16 * k);
+                        int8x16_t q[4];
+                        q[0] = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(l0, m4), vshlq_n_u8(vandq_u8(hh, m3), 4)));
+                        q[1] = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(l1, m4),
+                                                            vshlq_n_u8(vandq_u8(vshrq_n_u8(hh, 2), m3), 4)));
+                        q[2] = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l0, 4),
+                                                            vshlq_n_u8(vandq_u8(vshrq_n_u8(hh, 4), m3), 4)));
+                        q[3] = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l1, 4), vshlq_n_u8(vshrq_n_u8(hh, 6), 4)));
+                        for (int part = 0; part < 4; part++) {
+                            int32x4_t s = vdupq_n_s32(0);
+                            s = vdotq_laneq_s32(s, a[4 * part + 0], q[part], 0);
+                            s = vdotq_laneq_s32(s, a[4 * part + 1], q[part], 1);
+                            s = vdotq_laneq_s32(s, a[4 * part + 2], q[part], 2);
+                            s = vdotq_laneq_s32(s, a[4 * part + 3], q[part], 3);
+                            acc[r] = vmlaq_n_s32(acc[r], s, sc[2 * part + k]);
+                        }
+                    }
+                }
+            for (int r = 0; r < Q6KL_R; r++) vst1q_s32(isum[bb][r], acc[r]);
+        }
+        for (int r = 0; r < Q6KL_R; r++)
+            for (int t = 0; t < 4; t++) {
+                float v = dot[r][t];
+                for (int bb = 0; bb < nbc; bb++)
+                    v += dw[bb][r] * pk[b0 + bb].d[t] * (float)isum[bb][r][t];
+                dot[r][t] = v;
+            }
+    }
+    for (int r = 0; r < Q6KL_R; r++)
+        for (int t = 0; t < 4; t++) out[(size_t)t * out_stride + r] = dot[r][t];
+}
+#endif /* TN_HAS_ARM_DOTPROD */
 #else
 float tn_dot_q6k_row_q8k(const uint8_t *row, const TnQ8KActBlock *acts, int n_blocks) {
 #if TN_ARCH_RISCV
@@ -309,6 +411,7 @@ typedef struct {
     const uint8_t *w;
     const TnQ8KActBlock *acts;   /* [n_tokens][n_blocks] */
     int n_blocks, d, n_tokens;
+    const void *lane;            /* Q6kLanePack groups of 4 tokens (NEON dotprod), or NULL */
 } MatmulQ6KArgs;
 
 static void matmul_q6k_task(void *arg, int thread_id, int start, int end) {
@@ -331,6 +434,54 @@ static void matmul_q6k_task(void *arg, int thread_id, int start, int end) {
     }
 }
 
+#ifndef Q6K_LANE
+#define Q6K_LANE 0
+#endif
+#if Q6K_LANE
+/* Units of Q6KL_R rows x every token: whole groups of 4 tokens on the lane
+ * tile; the tokens past the last group, and a last unit of fewer rows, on
+ * the multi dot (the same bits). */
+static void matmul_q6k_lane_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const MatmulQ6KArgs *a = (const MatmulQ6KArgs *)arg;
+    const Q6kLanePack *pk = (const Q6kLanePack *)a->lane;
+    const size_t row_bytes = (size_t)a->n_blocks * TN_Q6K_BYTES;
+    const int groups = a->n_tokens / 4;
+    const TnQ8KActBlock *ap[4];
+    float o[4];
+    for (int u = start; u < end; u++) {
+        const int r0 = u * Q6KL_R, r1 = r0 + Q6KL_R < a->d ? r0 + Q6KL_R : a->d;
+        int k0 = 0;
+        if (r1 - r0 == Q6KL_R)
+            for (; k0 < 4 * groups; k0 += 4)
+                q6k_lane_tile(a->w + (size_t)r0 * row_bytes, row_bytes,
+                              pk + (size_t)(k0 / 4) * a->n_blocks, a->n_blocks,
+                              a->out + (size_t)k0 * a->d + r0, (size_t)a->d);
+        for (int r = r0; r < r1; r++)
+            for (int t0 = k0; t0 < a->n_tokens; t0 += 4) {
+                const int nt = a->n_tokens - t0 < 4 ? a->n_tokens - t0 : 4;
+                for (int t = 0; t < nt; t++) ap[t] = a->acts + (size_t)(t0 + t) * a->n_blocks;
+                tn_dot_q6k_row_q8k_multi(a->w + (size_t)r * row_bytes, ap, nt, a->n_blocks, o);
+                for (int t = 0; t < nt; t++) a->out[(size_t)(t0 + t) * a->d + r] = o[t];
+            }
+    }
+}
+
+/* The whole groups of 4 tokens in lane form, or NULL (fewer than 4 tokens,
+ * OOM: the multi dot runs). */
+static TN_THREAD_LOCAL TnThreadBuf s_q6k_lane;
+static const void *q6k_lane_pack_tokens(const TnQ8KActBlock *acts, int nb, int n_tokens) {
+    const int groups = n_tokens / 4;
+    if (groups == 0) return NULL;
+    Q6kLanePack *pk = (Q6kLanePack *)tn_thread_buf(
+        &s_q6k_lane, (size_t)groups * (size_t)nb * sizeof(Q6kLanePack));
+    if (!pk) return NULL;
+    for (int g = 0; g < groups; g++)
+        q6k_lane_pack(pk + (size_t)g * nb, acts + (size_t)g * 4 * nb, nb);
+    return pk;
+}
+#endif
+
 void parallel_matmul_q6k_tokens(float *out, const float *x, const uint8_t *w_q6k,
                                 int n, int d, int n_tokens, ThreadPool *tp) {
     int n_blocks = n / 256;
@@ -342,7 +493,16 @@ void parallel_matmul_q6k_tokens(float *out, const float *x, const uint8_t *w_q6k
     if (!acts) return;   /* OOM: leave out untouched (caller-visible zeros/garbage) */
     for (int t = 0; t < n_tokens; t++)
         tn_quantize_q8k(acts + (size_t)t * n_blocks, x + (size_t)t * n, n_blocks);
-    MatmulQ6KArgs args = { out, w_q6k, acts, n_blocks, d, n_tokens };
+    MatmulQ6KArgs args = { out, w_q6k, acts, n_blocks, d, n_tokens, NULL };
+#if Q6K_LANE
+    if ((args.lane = q6k_lane_pack_tokens(acts, n_blocks, n_tokens)) != NULL) {
+        const int units = (d + Q6KL_R - 1) / Q6KL_R;
+        if (!tp) matmul_q6k_lane_task(&args, 0, 0, units);
+        else threadpool_dispatch_chunked(tp, matmul_q6k_lane_task, &args, units, 0);
+        if (acts != stack_acts) free(acts);
+        return;
+    }
+#endif
     if (!tp) matmul_q6k_task(&args, 0, 0, d);
     else threadpool_dispatch(tp, matmul_q6k_task, &args, d);
     if (acts != stack_acts) free(acts);

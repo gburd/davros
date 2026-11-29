@@ -54,9 +54,12 @@ static void test_row_dot(void) {
     }
 }
 
-static void test_batched_tokens(void) {
-    unsigned long long r; rng_seed(&r, 707);
-    int nb = 3, n = nb * 256, d = 11, nt = 4;
+/* Batched == per-token, bit for bit. The second shape has 18 blocks (past
+ * one 16-block run of the NEON lane tile), 9 tokens (a tail past the
+ * 4-token lane groups) and rows that are not a multiple of the tile. */
+static void check_batched(int nb, int d, int nt, unsigned long long seed) {
+    unsigned long long r; rng_seed(&r, seed);
+    int n = nb * 256;
     uint8_t *w = (uint8_t *)malloc((size_t)d * nb * TN_Q6K_BYTES);
     for (int i = 0; i < d * nb; i++) make_block(w + (size_t)i * TN_Q6K_BYTES, &r);
     float *x = (float *)malloc((size_t)nt * n * sizeof(float));
@@ -69,6 +72,11 @@ static void test_batched_tokens(void) {
     TEST_ASSERT(memcmp(seq, bat, (size_t)nt * d * sizeof(float)) == 0, "batched == per-token");
     threadpool_destroy(tp);
     free(w); free(x); free(seq); free(bat);
+}
+
+static void test_batched_tokens(void) {
+    check_batched(3, 11, 4, 707);
+    check_batched(18, 10, 9, 808);
 }
 
 int main(void) {
