@@ -206,6 +206,33 @@ void tn_quantize_q8_0_act(TnQ8_0ActBlock *out, const float *x, int n_blocks) {
         }
         o->d = d;
         o->s = d * (float)q8a_ssse3_hsum(isum);
+#elif TN_HAS_NEON
+        /* The scalar path below, four lanes at a time (2026-11-29): the same
+         * amax (maxnm skips a NaN as the scalar compare does), d and id;
+         * vcvtnq rounds to nearest even as nearbyintf does, and the clamp
+         * runs on the integers, so every byte and s is the scalar path's. */
+        float32x4_t v[8], m = vdupq_n_f32(0.0f);
+        for (int k = 0; k < 8; k++) {
+            v[k] = vld1q_f32(xb + 4 * k);
+            m = vmaxnmq_f32(m, vabsq_f32(v[k]));
+        }
+        const float amax = vmaxnmvq_f32(m);
+        const float d  = amax / 127.0f;
+        const float id = amax > 0.0f ? 127.0f / amax : 0.0f;
+        const int32x4_t lim = vdupq_n_s32(127);
+        int32x4_t q[8], isum = vdupq_n_s32(0);
+        for (int k = 0; k < 8; k++) {
+            q[k] = vcvtnq_s32_f32(vmulq_n_f32(v[k], id));
+            q[k] = vmaxq_s32(vminq_s32(q[k], lim), vnegq_s32(lim));
+            isum = vaddq_s32(isum, q[k]);
+        }
+        for (int h = 0; h < 2; h++) {
+            const int16x8_t lo = vcombine_s16(vmovn_s32(q[4 * h]), vmovn_s32(q[4 * h + 1]));
+            const int16x8_t hi = vcombine_s16(vmovn_s32(q[4 * h + 2]), vmovn_s32(q[4 * h + 3]));
+            vst1q_s8(o->qs + 16 * h, vcombine_s8(vmovn_s16(lo), vmovn_s16(hi)));
+        }
+        o->d = d;
+        o->s = d * (float)vaddvq_s32(isum);
 #else
         float amax = 0.0f;
         for (int i = 0; i < TN_Q8_0_BLOCK; i++) {
