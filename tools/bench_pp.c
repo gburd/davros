@@ -24,6 +24,7 @@
  *        (make build/tools/bench_pp)
  */
 #include "cli/model_load.h"
+#include "core/step_timing.h"
 #include "math/simd_dispatch.h"
 #include "runtime/xtc_rt.h"
 #include "speculative/spec_scratch.h"
@@ -220,6 +221,7 @@ int main(int argc, char **argv) {
                              ttg[r], n_tg / ttg[r]);
         printf("  next %d logits %08x\n", last, lh);
     }
+    tn_step_timing_report(stdout);   /* TN_STEP_TIMING=1: where the forward passes went */
     report("pp", n_pp, tpp, reps);
     if (n_tg > 0) report("tg", n_tg, ttg, reps);
     spec_batch_scratch_free(&sb);
