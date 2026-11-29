@@ -175,6 +175,38 @@ static void quantize_to_q8k(TnQ8KActBlock *out, const float *x, int n_blocks) {
             ob->bsums[j] = (int16_t)_mm_extract_epi16(sum16, 0);
         }
     }
+#elif TN_HAS_NEON
+    /* The scalar path below, four lanes at a time (2026-11-29): the same
+     * abs max, d and inv, and vcvtnq rounds to nearest even as nearbyintf
+     * does in the default rounding mode, so every byte and bsum is the
+     * scalar path's. It was a quarter of a Q4_K prompt GEMM on aarch64. */
+    for (int b = 0; b < n_blocks; b++) {
+        const float *xb = x + (size_t)b * Q8K_BLOCK;
+        TnQ8KActBlock *ob = out + b;
+        float32x4_t vmax = vdupq_n_f32(0.0f);
+        for (int i = 0; i < 256; i += 4) vmax = vmaxnmq_f32(vmax, vabsq_f32(vld1q_f32(xb + i)));
+        const float abs_max = vmaxnmvq_f32(vmax);   /* maxnm skips a NaN, as the scalar compare does */
+        if (abs_max == 0.0f) {
+            ob->d = 0.0f;
+            memset(ob->qs, 0, 256);
+            memset(ob->bsums, 0, 32);
+            continue;
+        }
+        ob->d = abs_max / 127.0f;
+        const float32x4_t inv = vdupq_n_f32(127.0f / abs_max);
+        const float32x4_t hi = vdupq_n_f32(127.0f), lo = vdupq_n_f32(-127.0f);
+        for (int j = 0; j < 16; j++) {
+            int32x4_t q[4];
+            for (int k = 0; k < 4; k++) {
+                float32x4_t v = vmulq_f32(vld1q_f32(xb + j * 16 + 4 * k), inv);
+                q[k] = vcvtnq_s32_f32(vminq_f32(vmaxq_f32(v, lo), hi));
+            }
+            const int16x8_t h0 = vcombine_s16(vmovn_s32(q[0]), vmovn_s32(q[1]));
+            const int16x8_t h1 = vcombine_s16(vmovn_s32(q[2]), vmovn_s32(q[3]));
+            vst1q_s8(ob->qs + j * 16, vcombine_s8(vmovn_s16(h0), vmovn_s16(h1)));
+            ob->bsums[j] = (int16_t)vaddvq_s16(vaddq_s16(h0, h1));
+        }
+    }
 #else
     /* Scalar fallback */
     for (int b = 0; b < n_blocks; b++) {
@@ -697,6 +729,121 @@ static void dot_q4k_row_q8k_multi4(const uint8_t *row_q4k, const TnQ8KActBlock *
     }
     for (int t = 0; t < nt; t++) out[t] = dot[t];
 }
+
+#if TN_HAS_ARM_DOTPROD
+#define Q4K_LANE 1
+/* Four tokens' Q8K block, interleaved for the lane tile below: q[i] holds
+ * bytes 4i..4i+3 of tokens 0..3 in turn; bs[j] the four tokens' sums of
+ * sub-block j (bsums[2j] + bsums[2j + 1]). */
+typedef struct {
+    int8_t  q[64][16];
+    float   d[4];
+    int16_t bs[8][4];
+} Q4kLanePack;
+
+/* Tokens act0[0..3] (each nb blocks) into nb Q4kLanePack blocks. */
+static void q4k_lane_pack(Q4kLanePack *p, const TnQ8KActBlock *act0, int nb) {
+    for (int b = 0; b < nb; b++)
+        for (int t = 0; t < 4; t++) {
+            const TnQ8KActBlock *a = act0 + (size_t)t * (size_t)nb + b;
+            for (int i = 0; i < 64; i++) memcpy(p[b].q[i] + 4 * t, a->qs + 4 * i, 4);
+            p[b].d[t] = a->d;
+            for (int j = 0; j < 8; j++)
+                p[b].bs[j][t] = (int16_t)(a->bsums[2 * j] + a->bsums[2 * j + 1]);
+        }
+}
+
+/* Rows and blocks per lane tile.  4 rows measured 113 GOP/s on a Cortex-X1C
+ * core at 128 tokens, 2 rows 101, 8 rows 96, the multi4 path 45
+ * (2026-11-29); the blocks bound the stack the deferred sums take. */
+#define Q4KL_R 4
+#define Q4KL_B 16
+
+/* Q4KL_R Q4_K rows x 4 tokens of dot_q4k_row_q8k (2026-11-29).  One sdot by
+ * lane multiplies 4 nibbles of a weight row with the same 4 positions of
+ * the four interleaved tokens (llama.cpp's q4_K_8x4 idea, the GGUF rows
+ * left in place), so each int32 lane is one token's exact sub-block sum.
+ * The integer sums are those of the row dot; the float steps are its own C
+ * expression d_a * (d_w * int_dot - dmin_w * int_min), added per token in
+ * block order with a block of activation scale 0 skipped, so every result
+ * keeps dot_q4k_row_q8k's bits. The block loop goes in runs of Q4KL_B: the
+ * integer sums of a run first, then its float steps. */
+static void q4k_lane_tile(const uint8_t *row0, size_t row_bytes, const Q4kLanePack *pk,
+                          int nb, float *out, size_t out_stride) {
+    const uint8x16_t m4 = vdupq_n_u8(0x0F);
+    float dot[Q4KL_R][4];
+    int32_t idot[Q4KL_B][Q4KL_R][4], imin[Q4KL_B][Q4KL_R][4];
+    float dw[Q4KL_B][Q4KL_R], dmw[Q4KL_B][Q4KL_R];
+    for (int r = 0; r < Q4KL_R; r++)
+        for (int t = 0; t < 4; t++) dot[r][t] = 0.0f;
+    for (int b0 = 0; b0 < nb; b0 += Q4KL_B) {
+        const int nbc = nb - b0 < Q4KL_B ? nb - b0 : Q4KL_B;
+        /* The integer sums of nbc blocks, every row and token. */
+        for (int bb = 0; bb < nbc; bb++) {
+            const int b = b0 + bb;
+            const Q4kLanePack *p = pk + b;
+            uint8_t sc[Q4KL_R][8];
+            int32x4_t acc[Q4KL_R];
+            for (int r = 0; r < Q4KL_R; r++) {
+                const uint8_t *blk = row0 + (size_t)r * row_bytes + (size_t)b * Q4K_BYTES;
+                uint16_t d_bits, dmin_bits;
+                memcpy(&d_bits, blk, 2);
+                memcpy(&dmin_bits, blk + 2, 2);
+                dw[bb][r] = tn_neon_f16_to_f32(d_bits);
+                dmw[bb][r] = tn_neon_f16_to_f32(dmin_bits);
+                uint8_t mn[8];
+                q4k_decode_scales_raw(blk + 4, sc[r], mn);
+                int32x4_t m = vdupq_n_s32(0);
+                for (int j = 0; j < 8; j++) m = vmlal_n_s16(m, vld1_s16(p->bs[j]), mn[j]);
+                vst1q_s32(imin[bb][r], m);
+                acc[r] = vdupq_n_s32(0);
+            }
+            for (int g = 0; g < 4; g++)
+                for (int h = 0; h < 2; h++) {
+                    int8x16_t a[8];
+                    for (int k = 0; k < 8; k++) a[k] = vld1q_s8(p->q[16 * g + 8 * h + k]);
+                    for (int r = 0; r < Q4KL_R; r++) {
+                        const uint8_t *qs = row0 + (size_t)r * row_bytes + (size_t)b * Q4K_BYTES +
+                                            16 + g * 32;
+                        const uint8x16_t q0 = vld1q_u8(qs), q1 = vld1q_u8(qs + 16);
+                        const int8x16_t w0 = vreinterpretq_s8_u8(h ? vshrq_n_u8(q0, 4)
+                                                                   : vandq_u8(q0, m4));
+                        const int8x16_t w1 = vreinterpretq_s8_u8(h ? vshrq_n_u8(q1, 4)
+                                                                   : vandq_u8(q1, m4));
+                        int32x4_t s = vdupq_n_s32(0);
+                        s = vdotq_laneq_s32(s, a[0], w0, 0);
+                        s = vdotq_laneq_s32(s, a[1], w0, 1);
+                        s = vdotq_laneq_s32(s, a[2], w0, 2);
+                        s = vdotq_laneq_s32(s, a[3], w0, 3);
+                        s = vdotq_laneq_s32(s, a[4], w1, 0);
+                        s = vdotq_laneq_s32(s, a[5], w1, 1);
+                        s = vdotq_laneq_s32(s, a[6], w1, 2);
+                        s = vdotq_laneq_s32(s, a[7], w1, 3);
+                        acc[r] = vmlaq_n_s32(acc[r], s, sc[r][2 * g + h]);
+                    }
+                }
+            for (int r = 0; r < Q4KL_R; r++) vst1q_s32(idot[bb][r], acc[r]);
+        }
+        /* The row dot's float steps, per row and token, in block order. */
+        for (int r = 0; r < Q4KL_R; r++)
+            for (int t = 0; t < 4; t++) {
+                float v = dot[r][t];
+                for (int bb = 0; bb < nbc; bb++) {
+                    const float d_a = pk[b0 + bb].d[t];
+                    if (d_a == 0.0f) continue;
+                    v += d_a * (dw[bb][r] * (float)idot[bb][r][t] -
+                                dmw[bb][r] * (float)imin[bb][r][t]);
+                }
+                dot[r][t] = v;
+            }
+    }
+    for (int r = 0; r < Q4KL_R; r++)
+        for (int t = 0; t < 4; t++) out[(size_t)t * out_stride + r] = dot[r][t];
+}
+#endif /* TN_HAS_ARM_DOTPROD */
+#endif
+#ifndef Q4K_LANE
+#define Q4K_LANE 0
 #endif
 
 void tn_dot_q4k_row_q8k_multi(const uint8_t *row_q4k, const TnQ8KActBlock *const *acts,
@@ -896,6 +1043,7 @@ typedef struct {
     int n_blocks, d, n_tokens;
     size_t row_bytes;
     int vnni;
+    const void *lane;            /* Q4kLanePack groups of 4 tokens (NEON dotprod), or NULL */
 } MatmulQ4KTokensArgs;
 
 static void matmul_q4k_tokens_task(void *arg, int thread_id, int start, int end) {
@@ -917,6 +1065,51 @@ static void matmul_q4k_tokens_task(void *arg, int thread_id, int start, int end)
     }
 }
 
+#if Q4K_LANE
+/* Units of Q4KL_R rows x every token: whole groups of 4 tokens on the lane
+ * tile; the tokens past the last group, and a last unit of fewer rows, on
+ * the multi dot (the same bits). */
+static void matmul_q4k_lane_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const MatmulQ4KTokensArgs *a = (const MatmulQ4KTokensArgs *)arg;
+    const Q4kLanePack *pk = (const Q4kLanePack *)a->lane;
+    const int groups = a->n_tokens / 4;
+    const TnQ8KActBlock *ap[4];
+    float o[4];
+    for (int u = start; u < end; u++) {
+        const int r0 = u * Q4KL_R, r1 = r0 + Q4KL_R < a->d ? r0 + Q4KL_R : a->d;
+        int k0 = 0;
+        if (r1 - r0 == Q4KL_R)
+            for (; k0 < 4 * groups; k0 += 4)
+                q4k_lane_tile(a->w + (size_t)r0 * a->row_bytes, a->row_bytes,
+                              pk + (size_t)(k0 / 4) * a->n_blocks, a->n_blocks,
+                              a->out + (size_t)k0 * a->d + r0, (size_t)a->d);
+        for (int r = r0; r < r1; r++)
+            for (int t0 = k0; t0 < a->n_tokens; t0 += 4) {
+                const int nt = a->n_tokens - t0 < 4 ? a->n_tokens - t0 : 4;
+                for (int t = 0; t < nt; t++) ap[t] = a->acts + (size_t)(t0 + t) * a->n_blocks;
+                tn_dot_q4k_row_q8k_multi(a->w + (size_t)r * a->row_bytes, ap, nt, a->n_blocks,
+                                         a->vnni, o);
+                for (int t = 0; t < nt; t++) a->out[(size_t)(t0 + t) * a->d + r] = o[t];
+            }
+    }
+}
+
+/* The whole groups of 4 tokens in lane form, or NULL (fewer than 4 tokens,
+ * OOM: the multi dot runs). */
+static TN_THREAD_LOCAL TnThreadBuf s_q4k_lane;
+static const void *q4k_lane_pack_tokens(const TnQ8KActBlock *acts, int nb, int n_tokens) {
+    const int groups = n_tokens / 4;
+    if (groups == 0) return NULL;
+    Q4kLanePack *pk = (Q4kLanePack *)tn_thread_buf(
+        &s_q4k_lane, (size_t)groups * (size_t)nb * sizeof(Q4kLanePack));
+    if (!pk) return NULL;
+    for (int g = 0; g < groups; g++)
+        q4k_lane_pack(pk + (size_t)g * nb, acts + (size_t)g * 4 * nb, nb);
+    return pk;
+}
+#endif
+
 void parallel_matmul_q4k_tokens(float *out, const float *x, const uint8_t *w_q4k,
                                 int n, int d, int n_tokens, ThreadPool *tp) {
     int n_blocks = n / Q4K_SUPER;
@@ -930,7 +1123,16 @@ void parallel_matmul_q4k_tokens(float *out, const float *x, const uint8_t *w_q4k
     for (int t = 0; t < n_tokens; t++)
         quantize_to_q8k(acts + (size_t)t * n_blocks, x + (size_t)t * n, n_blocks);
     MatmulQ4KTokensArgs args = { out, w_q4k, acts, n_blocks, d, n_tokens,
-                                 (size_t)n_blocks * Q4K_BYTES, tn_q4k_vnni_ok() };
+                                 (size_t)n_blocks * Q4K_BYTES, tn_q4k_vnni_ok(), NULL };
+#if Q4K_LANE
+    if ((args.lane = q4k_lane_pack_tokens(acts, n_blocks, n_tokens)) != NULL) {
+        const int units = (d + Q4KL_R - 1) / Q4KL_R;
+        if (!tp) matmul_q4k_lane_task(&args, 0, 0, units);
+        else threadpool_dispatch_chunked(tp, matmul_q4k_lane_task, &args, units, 0);
+        free(acts);
+        return;
+    }
+#endif
     if (!tp) matmul_q4k_tokens_task(&args, 0, 0, d);
     else threadpool_dispatch(tp, matmul_q4k_tokens_task, &args, d);
     free(acts);

@@ -38,6 +38,8 @@ static void check(int n_blocks, int d, int n_tokens, ThreadPool *tp) {
     for (int i = 0; i < d * n_blocks; i++) make_block(w + (size_t)i * Q4K_BYTES, &r);
     float *x = (float *)malloc((size_t)n_tokens * n * sizeof(float));
     for (int i = 0; i < n_tokens * n; i++) x[i] = rng_float(&r) * 2.0f - 1.0f;
+    /* An all-zero block (activation scale 0, which the dots skip). */
+    if (n_tokens > 1 && n_blocks > 1) memset(x + (size_t)n + 256, 0, 256 * sizeof(float));
     float *seq = (float *)malloc((size_t)n_tokens * d * sizeof(float));
     float *bat = (float *)malloc((size_t)n_tokens * d * sizeof(float));
 
@@ -90,6 +92,7 @@ static void test_shapes(void) {
     check(2, 16, 5, NULL);
     check(3, 24, 4, tp);
     check(4, 13, 6, tp);   /* d not a multiple of 8: plain Q4_K only */
+    check(18, 12, 9, tp);  /* blocks past one run of the NEON lane tile */
     threadpool_destroy(tp);
 }
 

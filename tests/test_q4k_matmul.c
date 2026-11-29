@@ -184,10 +184,48 @@ static void test_few_blocks(void)        { run_case(4, 16, "n=1024 (4 blocks)");
 static void test_real_attn_dim(void)     { run_case(16, 4, "n=4096 (16 blocks, real attn dim)"); }
 static void test_real_ffn_hidden_dim(void) { run_case(48, 4, "n=12288 (48 blocks, real ffn hidden_dim)"); }
 
+/* tn_quantize_q8k against its definition: d = amax / 127, q = nearbyint(x *
+ * 127 / amax) clamped to +-127, bsums[j] the sum of q[16j .. 16j + 15]. Every
+ * SIMD form (AVX2, NEON since 2026-11-29) must give the scalar bytes, values
+ * halfway between two integers and an all-zero block included. */
+static void test_quantize_q8k_matches_scalar(void) {
+    enum { NB = 4 };
+    static float x[NB * 256];
+    for (int i = 0; i < NB * 256; i++) x[i] = (float)((i * 7919) % 20001 - 10000) / 77.0f;
+    for (int i = 0; i < 256; i++) x[i] = (i == 0) ? 127.0f : (float)(i % 64) + 0.5f;  /* halves */
+    for (int i = 0; i < 256; i++) x[256 + i] = 0.0f;                                  /* amax 0 */
+    TnQ8KActBlock got[NB];
+    tn_quantize_q8k(got, x, NB);
+    int bad = 0;
+    for (int b = 0; b < NB && !bad; b++) {
+        const float *xb = x + 256 * b;
+        float amax = 0.0f;
+        for (int i = 0; i < 256; i++) amax = fabsf(xb[i]) > amax ? fabsf(xb[i]) : amax;
+        const float d = amax / 127.0f, inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        if (memcmp(&got[b].d, &d, sizeof(d)) != 0) bad = 1;
+        for (int j = 0; j < 16; j++) {
+            int sum = 0;
+            for (int k = 0; k < 16; k++) {
+                float v = xb[16 * j + k] * inv;
+                v = v > 127.0f ? 127.0f : v < -127.0f ? -127.0f : v;
+                const int q = (int)nearbyintf(v);
+                sum += q;
+                if (got[b].qs[16 * j + k] != q) {
+                    printf("    block %d [%d]: %d, want %d\n", b, 16 * j + k, got[b].qs[16 * j + k], q);
+                    bad = 1;
+                }
+            }
+            if (got[b].bsums[j] != sum) bad = 1;
+        }
+    }
+    TEST_ASSERT(!bad, "tn_quantize_q8k == its scalar definition, bit for bit");
+}
+
 int main(void) {
     RUN_TEST(test_single_block);
     RUN_TEST(test_few_blocks);
     RUN_TEST(test_real_attn_dim);
     RUN_TEST(test_real_ffn_hidden_dim);
+    RUN_TEST(test_quantize_q8k_matches_scalar);
     TEST_SUMMARY();
 }
