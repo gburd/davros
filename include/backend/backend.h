@@ -46,7 +46,7 @@
  * structs the ops read (Config, TransformerWeights, MoEConfig, and the
  * encoder's) change far more often than anyone would bump this: DvBuild
  * and DvHost's encoder sizes cover them. */
-#define DV_BACKEND_ABI 10
+#define DV_BACKEND_ABI 11
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -111,6 +111,11 @@ typedef struct {
      * ABI 9. */
     uint32_t encoder_size;          /* sizeof(EncoderWeights) */
     uint32_t enc_layer_size;        /* sizeof(EncLayer) */
+    /* --kv-type as a KVCacheType (kv_cache/kv_quant_ops.h): KV_TYPE_F32,
+     * the default, leaves a device's KV at the backend's own default (F16
+     * on Vulkan); I8 or I4 asks for 8-bit KV where the backend has it
+     * (Vulkan). part_create and kv_bytes_per_pos read it alike. ABI 11. */
+    int (*kv_type)(void);
 } DvHost;
 
 /* The layer range a DvPart holds and the batch shape it serves. */

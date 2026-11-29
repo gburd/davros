@@ -9,10 +9,10 @@
 // positions; scores and the weighted V sum in f32. GQA: head h reads KV
 // head h / (nq / nk). HD is 64 or 128 (the host's check). out [rows x
 // nq*hd]. KV layouts as kv_store.comp writes them: K [hd / 4][pos][4],
-// V [pos][hd], F16 or F32 elements (KV16).
+// V [pos][hd], F32, F16 or Q8 elements (KVT, common.glsl).
 #include "common.glsl"
 layout(local_size_x_id = 0) in;                      // LOCAL = 256
-layout(constant_id = 1) const bool KV16 = false;
+layout(constant_id = 1) const uint KVT = KV_F32;
 layout(constant_id = 2) const uint HD = 64;
 layout(push_constant, scalar) uniform P {
     uint64_t q, kc, vc, pos, slot, out_;
@@ -21,6 +21,7 @@ layout(push_constant, scalar) uniform P {
     uint chunk_, n_split_;  // attn_gqa.comp's (unused here)
     uint64_t part_;
     uint64_t blocks;        // [2 x blocks]: first row, row count
+    uint64_t kcs, vcs;      // Q8: the KV scales
 } p;
 #define QB 16u
 #define TK 32u
@@ -44,8 +45,8 @@ void main() {
     uint kvh = h / (p.nq / p.nk);
     uint64_t slot_elems = uint64_t(p.n_layers) * p.nk * p.max_seq * HD;
     uint64_t base = uint64_t(sl) * slot_elems + (uint64_t(p.layer) * p.nk + kvh) * p.max_seq * HD;
-    uint64_t esz = KV16 ? 2ul : 4ul;
-    uint64_t kb = p.kc + base * esz, vb = p.vc + base * esz;
+    uint64_t esz = kv_esz(KVT);
+    uint64_t kb = p.kc + base * esz, vb = p.vc + base * esz, ksb = p.kcs + base / 16u, vsb = p.vcs + base / 16u;
     for (uint e = lid; e < QB * H4; e += LOCAL) {
         uint i = e / H4, d = e % H4;
         vec4 v = vec4(0.0);
@@ -62,9 +63,9 @@ void main() {
         uint nt = min(TK, n_ctx - t0);
         for (uint e = lid; e < H4 * TK; e += LOCAL) {
             uint d = e / TK, t = e % TK;
-            Ks[e] = t < nt ? kv_load4(kb, d * p.max_seq + t0 + t, KV16) : vec4(0.0);
+            Ks[e] = t < nt ? kv_k4(kb, ksb, d, t0 + t, p.max_seq, KVT) : vec4(0.0);
             uint t2 = e / H4, d2 = e % H4;
-            Vs[e] = t2 < nt ? kv_load4(vb, (t0 + t2) * H4 + d2, KV16) : vec4(0.0);
+            Vs[e] = t2 < nt ? kv_v4(vb, vsb, d2, t0 + t2, H4, KVT) : vec4(0.0);
         }
         barrier();
         [[unroll]] for (uint k = 0; k < SPT; k++) {

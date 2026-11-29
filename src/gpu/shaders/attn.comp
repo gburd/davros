@@ -9,10 +9,10 @@
 // so the threads of the score loop read consecutive positions. The head
 // width is a specialization constant (HD == p.hd), so the per-position
 // loop unrolls and a thread's K loads are all in flight at once; the
-// cache holds F16 or F32 elements (KV16).
+// cache holds F32, F16 or Q8 elements (KVT, common.glsl).
 #include "common.glsl"
 layout(local_size_x_id = 0) in;
-layout(constant_id = 1) const bool KV16 = false;
+layout(constant_id = 1) const uint KVT = KV_F32;
 layout(constant_id = 2) const uint HD = 64;
 layout(push_constant, scalar) uniform P {
     uint64_t q, kc, vc, pos, slot, out_;
@@ -21,6 +21,7 @@ layout(push_constant, scalar) uniform P {
     uint chunk_, n_split_;  // attn_gqa.comp's (unused here)
     uint64_t part_;
     uint64_t rowmap;        // non-zero: workgroup x does row rowmap[x] (attn_rows.comp took the others)
+    uint64_t kcs, vcs;      // Q8: the KV scales
 } p;
 #define TILE 256
 #define MAXHD 256
@@ -42,8 +43,8 @@ void main() {
     uint team = lid / h4, dl = lid % h4;
     uint64_t slot_elems = uint64_t(p.n_layers) * p.nk * p.max_seq * p.hd;
     uint64_t base = uint64_t(sl) * slot_elems + (uint64_t(p.layer) * p.nk + kvh) * p.max_seq * p.hd;
-    uint64_t esz = KV16 ? 2ul : 4ul;
-    uint64_t kb = p.kc + base * esz, vb = p.vc + base * esz;
+    uint64_t esz = kv_esz(KVT);
+    uint64_t kb = p.kc + base * esz, vb = p.vc + base * esz, ksb = p.kcs + base / 16u, vsb = p.vcs + base / 16u;
     uint qo = r * p.nq * p.hd + h * p.hd;
     V4Buf Q = V4Buf(p.q + uint64_t(qo) * 4ul);
     if (lid < h4) qv[lid] = Q.v[lid];
@@ -54,7 +55,7 @@ void main() {
         uint nt = min(TILE, n_ctx - t0);
         for (uint t = lid; t < nt; t += LOCAL) {
             float s = 0.0;
-            [[unroll]] for (uint d = 0; d < h4; d++) s += dot(qv[d], kv_load4(kb, d * p.max_seq + t0 + t, KV16));
+            [[unroll]] for (uint d = 0; d < h4; d++) s += dot(qv[d], kv_k4(kb, ksb, d, t0 + t, p.max_seq, KVT));
             sc[t] = s * p.scale;
         }
         barrier();
@@ -71,7 +72,7 @@ void main() {
         l += ls;
         m = mn;
         if (team < nteam)
-            for (uint t = team; t < nt; t += nteam) acc += sc[t] * kv_load4(vb, (t0 + t) * h4 + dl, KV16);
+            for (uint t = team; t < nt; t += nteam) acc += sc[t] * kv_v4(vb, vsb, dl, t0 + t, h4, KVT);
         barrier();
     }
     part[lid] = acc;

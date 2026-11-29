@@ -22,11 +22,14 @@
  * compare kernels at the CPU's precision. Part 8 runs the default F16 KV
  * cache: 32 greedy tokens and every step's argmax as the CPU's, and every
  * logit within KV16_MAX_DIFF of the CPU's. Part 9 checks batch invariance
- * on the default decode path (8-bit activations, F16 KV): a row's logits
- * in 16-row steps have the bits of its logits in 1-row steps. Part 10
+ * on the default decode path (8-bit activations, F16 KV, then 8-bit KV): a
+ * row's logits in 16-row steps have the bits of its logits in 1-row steps.
+ * Part 10
  * runs a step mixing prompt runs (attn_rows) with a lone row (attn). Part
  * 11 runs steps through the fence waiter (DAVROS_VK_FENCE_WAITER=1). Part
  * 12: a decode row's logits keep their bits when draft rows join its step.
+ * Part 13 (2026-11-29): the 8-bit KV cache against the CPU's (--kv-type i8),
+ * each scored against the F32 cache.
  * First, without a device: the Q4_K x8 unpack against the loader's repack.
  * Long CPU references run after their GPU steps, not between them: on a
  * GPU whose driver powers it down when idle (nouveau's runtime PM, 5 s), a
@@ -35,6 +38,9 @@
 #include "test_harness.h"
 #include "backend/backend.h"
 #include "cli/model_load.h"
+#include "core/run_state.h"
+#include "kv_cache/kv_quant_ops.h"
+#include "kv_cache/kv_strategy.h"
 #include "core/gguf_quant.h"
 #include "core/gguf_reader.h"
 #include "gpu/vk.h"
@@ -309,6 +315,92 @@ static void part8_run(VkModel *g, LoadedModel *M, ThreadPool *tp, const int *tok
     free(gl);
 }
 
+/* Part 13: the 8-bit KV cache (VK_KV_Q8, --kv-type i8 on the GPU) with f32
+ * activations. An 8-bit cache moves logits by more than accumulation
+ * order, so the reference is the CPU's own 8-bit cache (--kv-type i8: one
+ * scale per head row, where the GPU has one per 32 elements): both read
+ * every position quantized, the newest included, and both are scored
+ * against the CPU's F32 cache on the same 40 tokens (the 8 prompt tokens,
+ * then the F32 reference's greedy tokens). The GPU must be no further off
+ * than the CPU's 8-bit path (mean KL divergence, 2x and 1e-4 of slack as
+ * part 7), with each attention kernel, and agree with the F32 argmax as
+ * often less 2. Then the prompt as one 8-row step (attn_rows.comp) on a
+ * second slot: its last logits as slot 0's at position 7, as part 2. */
+/* Relative L2 between part 13's prompt step and its one-row steps. A K or
+ * V element near a rounding boundary of its 8-bit code flips by a whole
+ * code (1/127 of its block's largest) when the summation order differs,
+ * so the bound is wider than part 2's. Measured 2026-11-29 on SmolLM2-135M
+ * and 1.7B Q8_0: 1.4e-3 / 3.2e-3 on an Iris Xe, 1.5e-2 / 8.0e-3 on an RTX
+ * 3070 Ti (cooperative matrices: f16 activations at 8 rows). */
+#define KV8_STEP_L2 5e-2
+
+static void part13_kv8(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *toks) {
+    enum { P = 40 };
+    char err[256] = "";
+    int V = M->config.vocab_size;
+    if ((M->config.dim / M->config.n_heads) % 32) {
+        printf("  (head width not a multiple of 32: no 8-bit KV) 8-bit KV comparison skipped\n");
+        return;
+    }
+    float *ref = (float *)malloc((size_t)P * V * sizeof(float)), *gl = (float *)malloc((size_t)8 * V * sizeof(float));
+    int seq[P];
+    RunState s8;
+    memset(&s8, 0, sizeof(s8));
+    KVStrategyOptions o = { 0, 0.0f, KV_TYPE_I8, NULL };
+    kv_strategy_set_options(&o);
+    TernaryError se = run_state_alloc(&s8, &M->config, 64);
+    kv_strategy_set_options(NULL);
+    TEST_ASSERT(ref && gl && se == TN_OK && s8.kv_type == KV_TYPE_I8, "the CPU's 8-bit KV reference state");
+    if (!ref || !gl || se != TN_OK) { free(ref); free(gl); run_state_free(&s8); return; }
+    double kl_cpu = 0;
+    int agree_cpu = 0;
+    M->state->current_pos = 0;
+    for (int p = 0; p < P; p++) {
+        seq[p] = p < 8 ? toks[p] : argmax(ref + (size_t)(p - 1) * V, V);
+        memcpy(ref + (size_t)p * V, transformer_forward(seq[p], p, &M->config, cpu_weights(M), M->state, &M->moe_config, tp),
+               (size_t)V * sizeof(float));
+        const float *c8 = transformer_forward(seq[p], p, &M->config, cpu_weights(M), &s8, &M->moe_config, tp);
+        kl_cpu += kl_div(ref + (size_t)p * V, c8, V) / P;
+        agree_cpu += argmax(c8, V) == argmax(ref + (size_t)p * V, V);
+    }
+    run_state_free(&s8);
+    unsetenv("DAVROS_VK_KV");
+    VkModel *g = vk_model_create_range(vk, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers, 2, 64,
+                                       8, VK_KV_Q8, err, sizeof(err));
+    setenv("DAVROS_VK_KV", "f32", 1);
+    TEST_ASSERT(g != NULL && vk_model_kv_kind(g) == VK_KV_Q8, "upload the model (8-bit KV)");
+    for (int kind = 0; g && kind < 2; kind++) {
+        if (vk_model_set_attention(g, kind == 0 ? VK_ATTN_HEAD : VK_ATTN_GQA) != 0) continue;
+        double kl_gpu = 0;
+        int agree_gpu = 0;
+        for (int p = 0; p < P; p++) {
+            int slot = 0;
+            unsigned char want = 1;
+            TEST_ASSERT(vk_model_forward(g, &seq[p], &p, &slot, &want, 1, gl) == 0, "gpu step (8-bit KV)");
+            kl_gpu += kl_div(ref + (size_t)p * V, gl, V) / P;
+            agree_gpu += argmax(gl, V) == argmax(ref + (size_t)p * V, V);
+            if (p == 7 && kind == 0) memcpy(gl + (size_t)7 * V, gl, (size_t)V * sizeof(float));
+        }
+        printf("  8-bit KV cache, %s attention, %d steps vs F32 KV: GPU mean KL %.2e nats, argmax %d/%d; "
+               "CPU i8 KV %.2e, %d/%d\n", kind ? "GQA-grouped" : "per-head", P, kl_gpu, agree_gpu, P, kl_cpu,
+               agree_cpu, P);
+        TEST_ASSERT(kl_gpu <= 2 * kl_cpu + 1e-4, "8-bit KV: GPU within 2x the CPU i8 cache's KL divergence");
+        TEST_ASSERT(agree_gpu >= agree_cpu - 2, "8-bit KV: GPU argmax agrees with F32 about as often as the CPU's");
+    }
+    if (g) {
+        int ps[8], sl[8];
+        unsigned char wt[8];
+        for (int i = 0; i < 8; i++) { ps[i] = i; sl[i] = 1; wt[i] = i == 7; }
+        vk_model_set_attention(g, VK_ATTN_HEAD);
+        TEST_ASSERT(vk_model_forward(g, toks, ps, sl, wt, 8, gl) == 0, "gpu 8-row prompt step (8-bit KV)");
+        double e = rel_l2(gl, gl + (size_t)7 * V, V);
+        printf("  8-bit KV cache, 8-row prompt step: relative L2 %.2e vs one-row steps (bound %.0e)\n", e, KV8_STEP_L2);
+        TEST_ASSERT(e < KV8_STEP_L2 && argmax(gl, V) == argmax(gl + (size_t)7 * V, V),
+                    "8-bit KV: a prompt step matches one-row steps");
+    }
+    free(ref); free(gl);
+    vk_model_free(g);
+}
 static void part8_kv16(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *toks) {
     char err[256] = "";
     if (!M->state->key_cache || !M->state->value_cache) {
@@ -320,63 +412,24 @@ static void part8_kv16(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *tok
     setenv("DAVROS_VK_KV", "f32", 1);
     TEST_ASSERT(g != NULL, "upload the model (F16 KV)");
     if (!g) return;
+    TEST_ASSERT(vk_model_kv_kind(g) == VK_KV_F16, "the default KV cache is F16");
     part8_run(g, M, tp, toks, VK_ATTN_HEAD);
     if (vk_model_set_attention(g, VK_ATTN_GQA) == 0)   /* no kernel for groups above 8 */
         part8_run(g, M, tp, toks, VK_ATTN_GQA);
     vk_model_free(g);
 }
 
-/* Part 9: batch invariance on the default decode path of a Q8_0 model
- * (8-bit activations, F16 KV). 16 slots each take P tokens of their own,
- * first in 16-row steps (one row per slot), then each slot alone in 1-row
- * steps: a row's logits must have the same bits whatever the other rows
- * (every kernel on the path works per row, and matvec_q8 sums in the same
- * order for every pass width). NB: F16 and F32 weights are not batch
- * invariant where the device has cooperative matrices: steps of more than
- * 4 rows take matmul_cm, which rounds activations to f16, and fewer take
- * matvec. Trellis projections run trellis_mv up to 16 rows, which works
- * per row too (2026-11-23). Skipped for models whose projections are not
- * all Q8_0 or trellis, and on
- * devices without the 8-bit path (no integer dots or no subgroup size
- * control). */
-static void part9_batch_invariance(const LoadedModel *M) {
+/* Part 9's comparison on a model with KV of kind kv (VK_KV_*), with the
+ * caller's DAVROS_VK_IDOT=1. */
+static void part9_run(VkCtx *vk, const LoadedModel *M, int kv) {
     enum { S = 16, P = 12 };
     char err[256] = "";
-    for (int l = 0; l < M->config.n_layers; l++) {
-        const TransformerWeights *w = &M->weights;
-        const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
-                           w->w1_type[l], w->w2_type[l], w->w3_type[l] };
-        for (int i = 0; i < 7; i++)
-            if (t[i] != WEIGHT_TYPE_Q8_0 && t[i] != WEIGHT_TYPE_TRELLIS) {
-                printf("  (projections not all Q8_0 or trellis) batch invariance skipped\n");
-                return;
-            }
-    }
-    const char *dv = getenv("DAVROS_VK_DEVICE");
     int V = M->config.vocab_size;
-    setenv("DAVROS_VK_IDOT", "1", 1);
-    unsetenv("DAVROS_VK_KV");
-    VkCtx *vk = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
-    /* The 8-bit path needs a required subgroup size too (vk_model.c), as
-     * test_vk_ops checks it. Without it Q8_0 takes the f32-activation
-     * kernels, which are not batch invariant with cooperative matrices
-     * (matvec up to 4 rows, matmul_cm_s at 16). */
-    uint32_t sg_lo = 0, sg_hi = 0;
-    if (vk) vk_subgroup_range(vk, &sg_lo, &sg_hi);
-    if (vk && !(vk_has_idot(vk) && sg_lo > 0)) {
-        printf("  (no integer dots or no subgroup size control: Q8_0 runs on f32 activations) "
-               "batch invariance skipped\n");
-        setenv("DAVROS_VK_IDOT", "0", 1);
-        setenv("DAVROS_VK_KV", "f32", 1);
-        vk_close(vk);
-        return;
-    }
-    VkModel *g = vk ? vk_model_create(vk, &M->config, &M->weights, &M->moe_config, S, P, S, err, sizeof(err)) : NULL;
-    setenv("DAVROS_VK_IDOT", "0", 1);
-    setenv("DAVROS_VK_KV", "f32", 1);
+    VkModel *g = vk_model_create_range(vk, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers, S, P, S,
+                                       kv, err, sizeof(err));
     TEST_ASSERT(g != NULL, "upload the model (16 slots)");
     float *all = (float *)malloc((size_t)S * P * V * sizeof(float)), *one = (float *)malloc((size_t)V * sizeof(float));
-    if (!g || !all || !one) { free(all); free(one); vk_model_free(g); vk_close(vk); return; }
+    if (!g || !all || !one) { free(all); free(one); vk_model_free(g); return; }
     int tk[S], ps[S], sl[S];
     unsigned char wt[S];
     for (int p = 0; p < P; p++) {
@@ -395,11 +448,61 @@ static void part9_batch_invariance(const LoadedModel *M) {
             if (e > worst) worst = e;
             exact += memcmp(one, ref, (size_t)V * sizeof(float)) == 0;
         }
-    printf("  batch invariance (8-bit activations, F16 KV): 16-row vs 1-row steps, max |logit diff| %.2e of the range, %d/%d steps bit-identical\n",
-           worst, exact, S * P);
+    printf("  batch invariance (8-bit activations, %s KV): 16-row vs 1-row steps, max |logit diff| %.2e of the range, %d/%d steps bit-identical\n",
+           vk_model_kv_kind(g) == VK_KV_Q8 ? "8-bit" : "F16", worst, exact, S * P);
     TEST_ASSERT(exact == S * P, "batch invariance: a row's logits in a 16-row step have the bits of its 1-row logits");
     free(all); free(one);
     vk_model_free(g);
+}
+
+/* Part 9: batch invariance on the default decode path of a Q8_0 model
+ * (8-bit activations, F16 KV). 16 slots each take P tokens of their own,
+ * first in 16-row steps (one row per slot), then each slot alone in 1-row
+ * steps: a row's logits must have the same bits whatever the other rows
+ * (every kernel on the path works per row, and matvec_q8 sums in the same
+ * order for every pass width). NB: F16 and F32 weights are not batch
+ * invariant where the device has cooperative matrices: steps of more than
+ * 4 rows take matmul_cm, which rounds activations to f16, and fewer take
+ * matvec. Trellis projections run trellis_mv up to 16 rows, which works
+ * per row too (2026-11-23). Skipped for models whose projections are not
+ * all Q8_0 or trellis, and on
+ * devices without the 8-bit path (no integer dots or no subgroup size
+ * control). */
+static void part9_batch_invariance(const LoadedModel *M) {
+    char err[256] = "";
+    for (int l = 0; l < M->config.n_layers; l++) {
+        const TransformerWeights *w = &M->weights;
+        const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
+                           w->w1_type[l], w->w2_type[l], w->w3_type[l] };
+        for (int i = 0; i < 7; i++)
+            if (t[i] != WEIGHT_TYPE_Q8_0 && t[i] != WEIGHT_TYPE_TRELLIS) {
+                printf("  (projections not all Q8_0 or trellis) batch invariance skipped\n");
+                return;
+            }
+    }
+    const char *dv = getenv("DAVROS_VK_DEVICE");
+    setenv("DAVROS_VK_IDOT", "1", 1);
+    unsetenv("DAVROS_VK_KV");
+    VkCtx *vk = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
+    /* The 8-bit path needs a required subgroup size too (vk_model.c), as
+     * test_vk_ops checks it. Without it Q8_0 takes the f32-activation
+     * kernels, which are not batch invariant with cooperative matrices
+     * (matvec up to 4 rows, matmul_cm_s at 16). */
+    uint32_t sg_lo = 0, sg_hi = 0;
+    if (vk) vk_subgroup_range(vk, &sg_lo, &sg_hi);
+    if (vk && !(vk_has_idot(vk) && sg_lo > 0)) {
+        printf("  (no integer dots or no subgroup size control: Q8_0 runs on f32 activations) "
+               "batch invariance skipped\n");
+        setenv("DAVROS_VK_IDOT", "0", 1);
+        setenv("DAVROS_VK_KV", "f32", 1);
+        vk_close(vk);
+        return;
+    }
+    /* The default F16 cache, then the 8-bit one (head widths of 32s). */
+    part9_run(vk, M, VK_KV_DEFAULT);
+    if ((M->config.dim / M->config.n_heads) % 32 == 0) part9_run(vk, M, VK_KV_Q8);
+    setenv("DAVROS_VK_IDOT", "0", 1);
+    setenv("DAVROS_VK_KV", "f32", 1);
     vk_close(vk);
 }
 /* Part 10: a step mixing prompt runs and a lone row (2026-11-19): slot 0
@@ -903,6 +1006,7 @@ int main(void) {
     if (same) {
         part10_mixed_runs(vk, &M, tp, toks, seq);
         part8_kv16(vk, &M, tp, toks);
+        part13_kv8(vk, &M, tp, toks);
         part9_batch_invariance(&M);
         part12_drafts(&M);
     }

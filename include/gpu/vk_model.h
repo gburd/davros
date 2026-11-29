@@ -14,8 +14,10 @@
  * says why).
  *
  * Weights are uploaded once. Each slot (a concurrent sequence, the batch
- * core's slots) owns an F16 KV cache on the device (F32 with DAVROS_VK_KV=f32):
- * per (slot, layer, kv head), V is [pos][hd] and K is [hd / 4][pos][4].
+ * core's slots) owns a KV cache on the device, F16 by default, 8-bit on
+ * request (VK_KV_Q8: int8 codes and an f16 scale per 32 elements), F32 for
+ * the tests (DAVROS_VK_KV=f32): per (slot, layer, kv head), V is [pos][hd]
+ * and K is [hd / 4][pos][4].
  * vk_model_forward runs one batched step: n rows (token, position, slot),
  * every layer, and returns logits for the rows that want them. Embedding
  * rows are gathered on the host (the table stays in host memory).
@@ -74,13 +76,19 @@ const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, c
  * on failure. The context and mc must outlive the model. */
 VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                          int n_slots, int max_seq, int max_rows, char *err, size_t err_cap);
+/* The KV cache's elements (vk_model_create_range's kv): the default
+ * (F16), F32, F16, or 8-bit (2026-11-29; head widths that are multiples of
+ * 32, else F16). DAVROS_VK_KV=f32|f16|q8 overrides the request. */
+enum { VK_KV_DEFAULT = -1, VK_KV_F32 = 0, VK_KV_F16 = 1, VK_KV_Q8 = 2 };
+
 /* The same for layers [l0, l1) of the model (2026-11-15): only those
- * layers' weights are uploaded and only their KV allocated. l0 > 0: steps
- * take hidden-state rows (vk_model_forward_begin_x) instead of embedding
- * tokens. l1 < n_layers: no final norm or classifier; a step's output is
- * its rows' hidden states, [n][dim]. */
+ * layers' weights are uploaded and only their KV allocated, of kind kv
+ * (VK_KV_*). l0 > 0: steps take hidden-state rows
+ * (vk_model_forward_begin_x) instead of embedding tokens. l1 < n_layers:
+ * no final norm or classifier; a step's output is its rows' hidden
+ * states, [n][dim]. */
 VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                               int l0, int l1, int n_slots, int max_seq, int max_rows, char *err,
+                               int l0, int l1, int n_slots, int max_seq, int max_rows, int kv, char *err,
                                size_t err_cap);
 void vk_model_free(VkModel *m);
 
@@ -124,8 +132,11 @@ int vk_model_same_kernel_rows(const VkModel *m, int rows);
 /* Bytes of device memory the model holds (weights + KV + scratch). */
 size_t vk_model_device_bytes(const VkModel *m);
 /* Bytes the KV cache of layers [l0, l1) takes per position per slot, at the
- * element size vk_model_create_range picks (DAVROS_VK_KV). */
-size_t vk_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1);
+ * elements vk_model_create_range picks for kv (VK_KV_*, DAVROS_VK_KV), scales
+ * included. */
+size_t vk_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1, int kv);
+/* The KV elements the model holds (VK_KV_F32, VK_KV_F16 or VK_KV_Q8). */
+int vk_model_kv_kind(const VkModel *m);
 /* The context the model runs on (for vk_busy and the device name). */
 VkCtx *vk_model_ctx(const VkModel *m);
 

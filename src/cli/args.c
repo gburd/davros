@@ -178,7 +178,9 @@ void print_usage(const char *prog_name) {
     printf("                      group; slower today, see docs/ROADMAP.md Stage 5).\n");
     printf("  --kv-type <t>       KV cache storage: f32 (default) | i8 (4x smaller, per-row\n");
     printf("                      absmax scale) | i4 (~7x smaller, 32-value groups; needs\n");
-    printf("                      head_dim %% 32 == 0, else i8). Dense/GQA attention path\n");
+    printf("                      head_dim %% 32 == 0, else i8). Dense/GQA attention path.\n");
+    printf("                      On a Vulkan GPU, i8 and i4 keep its KV in 8 bits (32-value\n");
+    printf("                      blocks; head_dim %% 32 == 0, else F16), about half of F16.\n");
     printf("  --kv-offload <dir>  Keep the KV cache in a disk-backed file in <dir> (NVMe/SSD):\n");
     printf("                      the OS keeps hot pages in RAM, so context is bounded by\n");
     printf("                      free disk (x --kv-ram-fraction), not RAM.\n");

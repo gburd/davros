@@ -31,9 +31,9 @@
 typedef struct { uint64_t w, x, out; uint32_t n, d, rows, wtype, accumulate; uint32_t pad; } PMatmul;
 typedef struct { uint64_t x, w, out; uint32_t n, rows; float eps; } PRms;
 typedef struct { uint64_t q, k, pos, freq; uint32_t rows, nq, nk, hd, layout; float freq_scale; } PRope;
-typedef struct { uint64_t k, v, kc, vc, pos, slot; uint32_t rows, nk, hd, max_seq, layer, n_layers; } PKv;
+typedef struct { uint64_t k, v, kc, vc, pos, slot; uint32_t rows, nk, hd, max_seq, layer, n_layers; uint64_t kcs, vcs; } PKv;
 typedef struct { uint64_t q, kc, vc, pos, slot, out; uint32_t rows, nq, nk, hd, max_seq, layer, n_layers; float scale;
-                 uint32_t chunk, n_split; uint64_t part, map; } PAttn;   /* map: attn's rowmap, attn_rows' blocks */
+                 uint32_t chunk, n_split; uint64_t part, map; uint64_t kcs, vcs; } PAttn;   /* map: attn's rowmap, attn_rows' blocks */
 typedef struct { uint64_t part, out; uint32_t rows, nq, hd, n_split; } PAttnReduce;
 typedef struct { uint64_t g, u; uint32_t n, act; } PSilu;
 typedef struct { uint64_t q, k, qn, kn; uint32_t rows, nq, nk, hd; float eps; } PQkNorm;
@@ -135,7 +135,8 @@ struct VkModel {
     VkBuf *rms_final, *wcls, *freq;
     int tcls;
     VkBuf *kc, *vc;                       /* [slot][layer][kv_head]: V [pos][hd], K [hd / 4][pos][4] */
-    int kv16;                             /* their elements are F16 (else F32) */
+    VkBuf *kcs, *vcs;                     /* VK_KV_Q8: their scales, one f16 per 32 elements */
+    int kvt;                              /* their elements: VK_KV_F32, VK_KV_F16 or VK_KV_Q8 */
     VkBuf *x, *xb, *q, *k, *v, *att, *hb, *hb2, *logits;   /* scratch [max_rows x ...] */
     VkBuf *logits_host;                   /* host-visible copy target for logits (last part) */
     VkBuf *hidden_host;                   /* host-visible copy of x [rows][dim] (other parts) */
@@ -700,7 +701,7 @@ void vk_model_free(VkModel *m) {
     VkBuf *bs[] = { m->rms_final, m->wcls, m->freq, m->kc, m->vc, m->x, m->xb, m->q, m->k, m->v,
                     m->att, m->attn_part, m->hb, m->hb2, m->logits, m->logits_host, m->hidden_host,
                     m->meta, m->xq, m->rlog, m->pick, m->wgt, m->eid, m->exr, m->eer, m->eofs,
-                    m->eh, m->eh2, m->ey, m->xr, m->trh };
+                    m->eh, m->eh2, m->ey, m->xr, m->trh, m->kcs, m->vcs };
     for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm,
                      m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine,
@@ -712,22 +713,34 @@ void vk_model_free(VkModel *m) {
 
 #define FAIL(msg) do { if (err && err_cap) snprintf(err, err_cap, "%s", msg); vk_model_free(m); return NULL; } while (0)
 
-/* The KV cache's element size: F16 (2026-11-15), since attention at 16
- * rows reads all of it every step and F32 doubles those bytes;
- * DAVROS_VK_KV=f32 keeps F32 (the CPU's precision). */
-static size_t kv_elem_bytes(void) {
+/* The KV cache's elements for a request of kind (VK_KV_DEFAULT: F16,
+ * 2026-11-15, since attention at 16 rows reads all of it every step and
+ * F32 doubles those bytes). DAVROS_VK_KV=f32|f16|q8 overrides either, for
+ * the tests. Q8 needs head widths that are multiples of 32 (one scale per
+ * 32 elements) and keeps F16 otherwise. */
+static int kv_kind(int kind, int hd) {
     const char *kt = getenv("DAVROS_VK_KV");
-    return kt && strcmp(kt, "f32") == 0 ? 4 : 2;
+    if (kt && strcmp(kt, "f32") == 0) kind = VK_KV_F32;
+    else if (kt && strcmp(kt, "f16") == 0) kind = VK_KV_F16;
+    else if (kt && strcmp(kt, "q8") == 0) kind = VK_KV_Q8;
+    if (kind == VK_KV_DEFAULT || (kind == VK_KV_Q8 && hd % 32)) kind = VK_KV_F16;
+    return kind;
+}
+
+/* Bytes of KV one element costs, its scale's share included, in units of
+ * 1/16 byte: F32 64, F16 32, Q8 17 (a byte, and 2 bytes per 32). */
+static size_t kv_sixteenths(int kvt) {
+    return kvt == VK_KV_F32 ? 64 : kvt == VK_KV_F16 ? 32 : 17;
 }
 
 VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                          int n_slots, int max_seq, int max_rows, char *err, size_t err_cap) {
     return vk_model_create_range(vk, cfg, w, mc, 0, cfg ? cfg->n_layers : 0, n_slots, max_seq, max_rows,
-                                 err, err_cap);
+                                 VK_KV_DEFAULT, err, err_cap);
 }
 
 VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                               int l0, int l1, int n_slots, int max_seq, int max_rows, char *err,
+                               int l0, int l1, int n_slots, int max_seq, int max_rows, int kv, char *err,
                                size_t err_cap) {
     if (!vk || !cfg || !w || l0 < 0 || l0 >= l1 || l1 > cfg->n_layers) {
         if (err && err_cap) snprintf(err, err_cap, "bad layer range %d-%d", l0, l1 - 1);
@@ -828,21 +841,24 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
     }
     m->p_rms    = vk_pipe_new(vk, VKS_RMSNORM, VKS_RMSNORM_LEN, 36, local, 1);
     m->p_rope   = vk_pipe_new(vk, VKS_ROPE, VKS_ROPE_LEN, 56, local, 1);
-    m->kv16 = kv_elem_bytes() == 2;
-    const uint32_t kv_spec[3] = { LOCAL, (uint32_t)m->kv16, (uint32_t)m->hd };
-    m->p_kv     = vk_pipe_new(vk, VKS_KV_STORE, VKS_KV_STORE_LEN, 72, kv_spec, 2);
+    m->kvt = kv_kind(kv, m->hd);
+    if (kv == VK_KV_Q8 && m->kvt != VK_KV_Q8)
+        fprintf(stderr, "[GPU] 8-bit KV needs a head width that is a multiple of 32 (this model: %d): "
+                "F16 KV\n", m->hd);
+    const uint32_t kv_spec[3] = { LOCAL, (uint32_t)m->kvt, (uint32_t)m->hd };
+    m->p_kv     = vk_pipe_new(vk, VKS_KV_STORE, VKS_KV_STORE_LEN, (uint32_t)sizeof(PKv), kv_spec, 2);
     m->p_attn   = vk_pipe_new(vk, VKS_ATTN, VKS_ATTN_LEN, (uint32_t)sizeof(PAttn), kv_spec, 3);
     /* G as a spec constant sizes shared arrays: groups above 8 get no GQA
      * pipeline (vk_model_set_attention refuses them). */
     const uint32_t gqa_g = m->nq / m->nk <= ATTN_GQA_MAXG ? (uint32_t)(m->nq / m->nk) : 1u;
-    const uint32_t gqa_spec[4] = { LOCAL, gqa_g, (uint32_t)m->kv16, (uint32_t)m->hd };
+    const uint32_t gqa_spec[4] = { LOCAL, gqa_g, (uint32_t)m->kvt, (uint32_t)m->hd };
     m->p_attn_gqa = vk_pipe_new(vk, VKS_ATTN_GQA, VKS_ATTN_GQA_LEN, (uint32_t)sizeof(PAttn), gqa_spec, 4);
     m->p_attn_reduce = vk_pipe_new(vk, VKS_ATTN_REDUCE, VKS_ATTN_REDUCE_LEN, (uint32_t)sizeof(PAttnReduce), local, 1);
     vk_pipe_set_name(m->p_attn_reduce, "attn_reduce");
     const char *arows = getenv("DAVROS_VK_ATTN_ROWS");
     m->attn_rows_min = arows ? atoi(arows) : ATTN_ROWS_MIN;
     if (m->hd == 64 || m->hd == 128) {
-        const uint32_t rows_spec[3] = { LOCAL, (uint32_t)m->kv16, (uint32_t)m->hd };
+        const uint32_t rows_spec[3] = { LOCAL, (uint32_t)m->kvt, (uint32_t)m->hd };
         m->p_attn_rows = vk_pipe_new(vk, VKS_ATTN_ROWS, VKS_ATTN_ROWS_LEN, (uint32_t)sizeof(PAttn), rows_spec, 3);
         vk_pipe_set_name(m->p_attn_rows, "attn_rows");
         if (!m->p_attn_rows) FAIL("could not create the compute pipelines");
@@ -981,9 +997,15 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
     g_host->rope_freqs(fr, m->hd, cfg->rope_theta, cfg->rope_freq_factors, cfg->rope_n_freq_factors);
     m->freq = upload(m, fr, (size_t)(m->hd / 2) * 4);
     free(fr);
-    size_t kv = (size_t)n_slots * (size_t)m->n_layers * (size_t)m->nk * (size_t)max_seq * (size_t)m->hd * kv_elem_bytes();
-    m->kc = scratch(m, kv);
-    m->vc = scratch(m, kv);
+    size_t kv_elems = (size_t)n_slots * (size_t)m->n_layers * (size_t)m->nk * (size_t)max_seq * (size_t)m->hd;
+    size_t kv_bytes = kv_elems * (m->kvt == VK_KV_F32 ? 4 : m->kvt == VK_KV_F16 ? 2 : 1);
+    m->kc = scratch(m, kv_bytes);
+    m->vc = scratch(m, kv_bytes);
+    if (m->kvt == VK_KV_Q8) {
+        m->kcs = scratch(m, kv_elems / 16);
+        m->vcs = scratch(m, kv_elems / 16);
+        if (!m->kcs || !m->vcs) FAIL("out of device memory (KV cache or scratch)");
+    }
     size_t R = (size_t)max_rows;
     m->x = scratch(m, R * dim * 4); m->xb = scratch(m, R * dim * 4); m->q = scratch(m, R * (size_t)m->qd * 4);
     m->k = scratch(m, R * kvd * 4); m->v = scratch(m, R * kvd * 4); m->att = scratch(m, R * (size_t)m->qd * 4);
@@ -1050,10 +1072,13 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
 
 size_t vk_model_device_bytes(const VkModel *m) { return m ? m->device_bytes : 0; }
 
-size_t vk_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1) {
+size_t vk_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1, int kv) {
     if (!cfg || l0 < 0 || l1 <= l0) return 0;
-    return (size_t)2 * (size_t)(l1 - l0) * (size_t)(head_width(cfg, mc) * cfg->n_kv_heads) * kv_elem_bytes();
+    int hd = head_width(cfg, mc);
+    return (size_t)2 * (size_t)(l1 - l0) * (size_t)(hd * cfg->n_kv_heads) * kv_sixteenths(kv_kind(kv, hd)) / 16;
 }
+
+int vk_model_kv_kind(const VkModel *m) { return m ? m->kvt : VK_KV_F16; }
 VkCtx *vk_model_ctx(const VkModel *m) { return m ? m->vk : NULL; }
 
 int vk_model_set_attention(VkModel *m, int kind) {
@@ -1229,6 +1254,9 @@ static void mmw(VkModel *m, const Layer *y, int i, VkBuf *w, int wt, VkBuf *x, V
     else mm(m, w, wt, x, out, n, d, rows, acc);
 }
 
+/* A KV scale buffer's address, 0 without one (F16 and F32 KV). */
+static uint64_t kv_addr(const VkBuf *b) { return b ? vk_buf_addr(b) : 0; }
+
 static void add_bias(VkModel *m, VkBuf *x, VkBuf *b, int rows, int width) {
     PAdd p = { vk_buf_addr(x), vk_buf_addr(b), (uint32_t)(rows * width), (uint32_t)width };
     vk_dispatch(m->vk, m->p_add, &p, (uint32_t)((rows * width + LOCAL - 1) / LOCAL), 1, 1);
@@ -1343,12 +1371,14 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         vk_dispatch(m->vk, m->p_rope, &ro, (uint32_t)n, 1, 1);
         vk_barrier(m->vk);
         PKv pk = { vk_buf_addr(m->k), vk_buf_addr(m->v), vk_buf_addr(m->kc), vk_buf_addr(m->vc), pos_addr, slot_addr,
-                   (uint32_t)n, (uint32_t)m->nk, (uint32_t)m->hd, (uint32_t)m->max_seq, (uint32_t)l, (uint32_t)m->n_layers };
+                   (uint32_t)n, (uint32_t)m->nk, (uint32_t)m->hd, (uint32_t)m->max_seq, (uint32_t)l, (uint32_t)m->n_layers,
+                   kv_addr(m->kcs), kv_addr(m->vcs) };
         vk_dispatch(m->vk, m->p_kv, &pk, (uint32_t)n, 1, 1);
         vk_barrier(m->vk);
         PAttn pa = { vk_buf_addr(m->q), vk_buf_addr(m->kc), vk_buf_addr(m->vc), pos_addr, slot_addr, vk_buf_addr(m->att),
                      (uint32_t)n, (uint32_t)m->nq, (uint32_t)m->nk, (uint32_t)m->hd, (uint32_t)m->max_seq, (uint32_t)l,
-                     (uint32_t)m->n_layers, scale, 0, 0, vk_buf_addr(m->attn_part), 0 };
+                     (uint32_t)m->n_layers, scale, 0, 0, vk_buf_addr(m->attn_part), 0, kv_addr(m->kcs),
+                     kv_addr(m->vcs) };
         if (m->attn_kind == VK_ATTN_GQA && split > 1) {
             /* split-K: (row, KV head, chunk) workgroups, then combine */
             pa.n_split = (uint32_t)split;

@@ -1,16 +1,35 @@
 #version 450
 // Writes each row's k and v [nk*hd] into its slot's cache at its position.
-// Cache layout per slot: [layer][kv_head][...], F16 or F32 elements (KV16),
-// slot stride given. V per head is [pos][hd]; K per head is [hd / 4][pos][4]
-// (2026-11-15), so attention threads that each take one position read
-// consecutive addresses.
+// Cache layout per slot: [layer][kv_head][...], elements of kind KVT
+// (common.glsl: F32, F16 or Q8), slot stride given. V per head is
+// [pos][hd]; K per head is [hd / 4][pos][4] (2026-11-15), so attention
+// threads that each take one position read consecutive addresses. Q8
+// (2026-11-29): each 32 elements of a head's row get an f16 scale
+// amax / 127 and int8 codes round-to-even(x / scale), as quant_q8.comp
+// does for activations; one thread per block of 32.
 #include "common.glsl"
 layout(local_size_x_id = 0) in;
-layout(constant_id = 1) const bool KV16 = false;
+layout(constant_id = 1) const uint KVT = KV_F32;
 layout(push_constant, scalar) uniform P {
     uint64_t k, v, kc, vc, pos, slot;
     uint rows, nk, hd, max_seq, layer, n_layers;
+    uint64_t kcs, vcs;        // Q8: the scale buffers
 } p;
+
+// Block blk (32 elements) of src as codes and scale: words w[8] of four
+// codes each, scale returned.
+float quant32(F32Buf src, uint at, out uint w[8]) {
+    float amax = 0.0;
+    for (uint i = 0; i < 32u; i++) amax = max(amax, abs(src.v[at + i]));
+    float id = amax > 0.0 ? 127.0 / amax : 0.0;
+    for (uint g = 0; g < 8u; g++) {
+        ivec4 q = clamp(ivec4(roundEven(vec4(src.v[at + 4u * g], src.v[at + 4u * g + 1u], src.v[at + 4u * g + 2u],
+                                             src.v[at + 4u * g + 3u]) * id)), ivec4(-127), ivec4(127));
+        w[g] = uint(q.x & 0xff) | (uint(q.y & 0xff) << 8) | (uint(q.z & 0xff) << 16) | (uint(q.w & 0xff) << 24);
+    }
+    return amax / 127.0;
+}
+
 void main() {
     uint r = gl_WorkGroupID.x;
     if (r >= p.rows) return;
@@ -19,14 +38,33 @@ void main() {
     uint pos = uint(POS.v[r]), sl = uint(SL.v[r]);
     uint64_t slot_elems = uint64_t(p.n_layers) * p.nk * p.max_seq * p.hd;
     uint64_t base = uint64_t(sl) * slot_elems + uint64_t(p.layer) * p.nk * p.max_seq * p.hd;
-    uint64_t esz = KV16 ? 2ul : 4ul;
+    uint64_t esz = kv_esz(KVT);
     uint total = p.nk * p.hd;
+    if (KVT == KV_Q8) {
+        // Per head h, block b of 32 dims: K words at (h, 8b + g) x max_seq +
+        // pos, scale at (h, b) x max_seq + pos; V words at (h, pos) x hd / 4 +
+        // 8b + g, scale at (h, pos) x hd / 32 + b.
+        uint nb = p.hd / 32u, h4 = p.hd / 4u;
+        U32Buf KC = U32Buf(p.kc + base), VC = U32Buf(p.vc + base);
+        F16Buf KS = F16Buf(p.kcs + base / 16u), VS = F16Buf(p.vcs + base / 16u);
+        for (uint t = gl_LocalInvocationID.x; t < p.nk * nb; t += LOCAL) {
+            uint h = t / nb, b = t % nb;
+            uint w[8];
+            float sk = quant32(K, r * total + h * p.hd + 32u * b, w);
+            for (uint g = 0; g < 8u; g++) KC.v[(h * h4 + 8u * b + g) * p.max_seq + pos] = w[g];
+            KS.v[(h * nb + b) * p.max_seq + pos] = float16_t(min(sk, 65504.0));
+            float sv = quant32(V, r * total + h * p.hd + 32u * b, w);
+            for (uint g = 0; g < 8u; g++) VC.v[(h * p.max_seq + pos) * h4 + 8u * b + g] = w[g];
+            VS.v[(h * p.max_seq + pos) * nb + b] = float16_t(min(sv, 65504.0));
+        }
+        return;
+    }
     for (uint t = gl_LocalInvocationID.x; t < total; t += LOCAL) {
         uint h = t / p.hd, d = t % p.hd;
         uint ov = (h * p.max_seq + pos) * p.hd + d;
         uint ok = ((h * (p.hd / 4u) + d / 4u) * p.max_seq + pos) * 4u + d % 4u;
         float kv = K.v[r * total + t], vv = V.v[r * total + t];
-        if (KV16) {
+        if (KVT == KV_F16) {
             // Saturate: an element past the F16 range would store inf and
             // turn the row's softmax into NaN for every later step.
             F16Buf(p.kc + base * esz).v[ok] = float16_t(clamp(kv, -65504.0, 65504.0));

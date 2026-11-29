@@ -21,19 +21,44 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U2Buf  { uve
 layout(buffer_reference, scalar, buffer_reference_align = 16) buffer U4Buf { uvec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 16) buffer V4Buf { vec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 8) buffer H4Buf { f16vec4 v[]; };
-
-// The KV cache holds F16 or F32 elements (2026-11-15; f16 is a
-// specialization constant of the caller). base: byte address of element
-// 0; i: index of a group of four consecutive elements.
-vec4 kv_load4(uint64_t base, uint i, bool f16) {
-    if (f16) return vec4(H4Buf(base).v[i]);
-    return V4Buf(base).v[i];
-}
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32Buf { uint v[]; };
 
 // Four signed bytes of u as floats.
 vec4 i8x4(uint u) {
     int i = int(u);
     return vec4(bitfieldExtract(i, 0, 8), bitfieldExtract(i, 8, 8), bitfieldExtract(i, 16, 8), bitfieldExtract(i, 24, 8));
+}
+
+// The KV cache's element kind, a specialization constant of the caller
+// (KVT): F32, F16 (2026-11-15), or Q8 (2026-11-29): int8 codes with one f16
+// scale per 32 elements along the head width, the scales in a buffer of
+// their own (kcs, vcs) at element index / 32. Per (slot, layer, KV head),
+// K codes are [hd / 4][pos] groups of four and K scales [hd / 32][pos]; V
+// codes [pos][hd / 4] groups of four and V scales [pos][hd / 32].
+const uint KV_F32 = 0u, KV_F16 = 1u, KV_Q8 = 2u;
+
+// Bytes per element of the code (or value) buffers.
+uint64_t kv_esz(uint kvt) { return kvt == KV_F32 ? 4ul : kvt == KV_F16 ? 2ul : 1ul; }
+
+// Group of four elements i at base (F16 or F32): the KV layouts' unit.
+vec4 kv_load4(uint64_t base, uint i, bool f16) {
+    if (f16) return vec4(H4Buf(base).v[i]);
+    return V4Buf(base).v[i];
+}
+
+// K of one head: dims 4 d4 .. 4 d4 + 3 at position pos. kb and ksb: the
+// head's code and scale addresses (ksb unused unless Q8).
+vec4 kv_k4(uint64_t kb, uint64_t ksb, uint d4, uint pos, uint max_seq, uint kvt) {
+    if (kvt == KV_Q8)
+        return i8x4(U32Buf(kb).v[d4 * max_seq + pos]) * float(F16Buf(ksb).v[(d4 / 8u) * max_seq + pos]);
+    return kv_load4(kb, d4 * max_seq + pos, kvt == KV_F16);
+}
+
+// V of one head, the same four dims at position pos (h4 = hd / 4).
+vec4 kv_v4(uint64_t vb, uint64_t vsb, uint d4, uint pos, uint h4, uint kvt) {
+    if (kvt == KV_Q8)
+        return i8x4(U32Buf(vb).v[pos * h4 + d4]) * float(F16Buf(vsb).v[pos * (h4 / 8u) + d4 / 8u]);
+    return kv_load4(vb, pos * h4 + d4, kvt == KV_F16);
 }
 
 layout(constant_id = 0) const uint LOCAL = 256;

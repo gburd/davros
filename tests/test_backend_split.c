@@ -18,7 +18,8 @@
  *      each of the split's steps. DAVROS_VK_DEVICE=n picks the device.
  *   3. Each backend's kv_bytes_per_pos (the CLI's context sizing) matches
  *      the KV its part_create allocates: the CPU at --kv-type, the GPU with
- *      F16 and with F32 (DAVROS_VK_KV=f32) elements.
+ *      F16, with F32 (DAVROS_VK_KV=f32) and with 8-bit (--kv-type i8)
+ *      elements.
  *   4. DAVROS_SPLIT_BENCH=1: decode tok/s at 1 and 16 rows for the whole
  *      model on the CPU, on the GPU, and split (printed, not checked);
  *      DAVROS_SPLIT_THREADS sets the CPU pool (default 4).
@@ -31,6 +32,8 @@
 #include "backend/backend.h"
 #include "backend/cpu_backend.h"
 #include "cli/model_load.h"
+#include "kv_cache/kv_quant_ops.h"
+#include "kv_cache/kv_strategy.h"
 #include "math/simd_dispatch.h"
 #include "threading/thread_pool.h"
 #include "transformer/dense_matmul_dispatch.h"
@@ -345,6 +348,12 @@ int main(void) {
             test_kv_bytes(vk, k, M.config.n_layers, "F16 KV");
             setenv("DAVROS_VK_KV", "f32", 1);
             test_kv_bytes(vk, k, M.config.n_layers, "F32 KV");
+            unsetenv("DAVROS_VK_KV");
+            /* --kv-type i8 reaches the module through DvHost.kv_type. */
+            KVStrategyOptions ko = { 0, 0.0f, KV_TYPE_I8, NULL };
+            kv_strategy_set_options(&ko);
+            test_kv_bytes(vk, k, M.config.n_layers, "8-bit KV (--kv-type i8)");
+            kv_strategy_set_options(NULL);
             if (kv_env[0]) setenv("DAVROS_VK_KV", kv_env, 1);
             else unsetenv("DAVROS_VK_KV");
         }

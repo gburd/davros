@@ -21,6 +21,7 @@
 #include "backend/backend.h"
 #include "core/gguf_quant.h"
 
+#include "kv_cache/kv_strategy.h"
 #include "math/rope.h"
 #include "runtime/rt_stats.h"
 #include "transformer/embedding.h"
@@ -81,7 +82,7 @@ static void step_gap(double seconds) { xtc_hist_record_value(davros_stats.gpu_ga
 
 static const DvHost g_host = {
     sizeof(DvHost), DV_BACKEND_ABI, DV_BUILD_THIS, embed_token, rope_precompute_freqs_ff, step_gap,
-    gguf_dequant, (uint32_t)sizeof(EncoderWeights), (uint32_t)sizeof(EncLayer),
+    gguf_dequant, (uint32_t)sizeof(EncoderWeights), (uint32_t)sizeof(EncLayer), kv_strategy_kv_type,
 };
 
 const DvHost *dv_backend_host(void) { return &g_host; }

@@ -10,6 +10,7 @@
 #include "gpu/vk.h"
 #include "gpu/vk_encoder.h"
 #include "gpu/vk_model.h"
+#include "kv_cache/kv_quant_ops.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,6 +42,13 @@ static const char *vb_supported(const DvDevice *d, const Config *cfg, const Tran
     return vk_model_supported(cfg, w, mc);
 }
 
+/* The KV elements --kv-type asks for (DvHost.kv_type): 8-bit for i8 and
+ * i4 (the GPU has no 4-bit KV), else the module's default. */
+static int kv_request(void) {
+    const DvHost *h = vk_model_host();
+    return h && h->kv_type && h->kv_type() != KV_TYPE_F32 ? VK_KV_Q8 : VK_KV_DEFAULT;
+}
+
 static DvPart *vb_part_create(DvDevice *d, const Config *cfg, const TransformerWeights *w,
                               const DvPartSpec *spec, char *err, size_t err_cap) {
     if (!spec) {
@@ -48,8 +56,8 @@ static DvPart *vb_part_create(DvDevice *d, const Config *cfg, const TransformerW
         return NULL;
     }
     return (DvPart *)(void *)vk_model_create_range(ctx(d), cfg, w, spec->mc, spec->l0, spec->l1,
-                                                   spec->n_slots, spec->max_seq, spec->max_rows, err,
-                                                   err_cap);
+                                                   spec->n_slots, spec->max_seq, spec->max_rows,
+                                                   kv_request(), err, err_cap);
 }
 
 static void vb_part_free(DvPart *p) { vk_model_free(model(p)); }
@@ -58,7 +66,7 @@ static size_t vb_part_memory(const DvPart *p) { return vk_model_device_bytes(mod
 static size_t vb_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, const MoEConfig *mc,
                                   int l0, int l1) {
     (void)d;
-    return vk_model_kv_bytes_per_pos(cfg, mc, l0, l1);
+    return vk_model_kv_bytes_per_pos(cfg, mc, l0, l1, kv_request());
 }
 
 static int vb_begin(DvPart *p, const DvStep *s, int *fence_fd) {
