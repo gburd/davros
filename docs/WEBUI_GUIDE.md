@@ -194,7 +194,8 @@ or more of these, depending on what the file holds:
   if longer); on an encoder, `--encoder-max-tokens` (below) also bounds it, all inputs
   together, so a large batch of short inputs may need it raised.
 - `POST /v1/systemone` on a laya decision model (convaiinnovations/laya, or a fine-tune
-  converted with llama.cpp's `convert_hf_to_gguf.py`; `/v1/models` lists
+  converted with llama.cpp's `convert_hf_to_gguf.py`: `tools/convert_laya.sh <checkpoint dir>
+  <out prefix>` writes the F32, F16 and Q8_0 files and their sums; `/v1/models` lists
   `architecture.output_modalities` `["decisions"]`). It answers TypeSafe's System One request
   as llama.cpp's server does:
 
