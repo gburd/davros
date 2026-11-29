@@ -4,6 +4,7 @@
 #include "transformer/nemotron_h.h"
 #include "core/run_state.h"
 #include "speculative/spec_scratch.h"
+#include "math/q8_0_amx.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,8 +13,15 @@
 /* 2026-10-22: the per-request state and logic live in transformer/gen_session
  * so the API server's parallel scheduler runs the same code; this is the
  * single-sequence driver. */
-/* Rows per prefill pass: the batch core's default chunk (--parallel-batch). */
+/* Rows per prefill pass: the batch core's default chunk (--parallel-batch),
+ * or PREFILL_CHUNK_AMX where the AMX tiles run. On a Xeon 8488C (16
+ * threads) 512-row passes took SmolLM2-1.7B's pp512 from 760 to 865 tok/s
+ * on Q8_0 and from 700 to 805 on Q4_K_M (2026-11-29); on aarch64 (wixa) and
+ * AVX2 the size made no difference. One sequence has no decode rows for a
+ * larger pass to delay; the scratch grows by 38 MB on SmolLM2-1.7B
+ * (98 KB a row). */
 #define PREFILL_CHUNK 128
+#define PREFILL_CHUNK_AMX 512
 /* Rows per pass when every row's logits are kept (echo with logprobs): a
  * pass holds rows x vocabulary floats (32 x 152k = 19 MB). */
 #define PREFILL_CHUNK_ALL_ROWS 32
@@ -28,7 +36,7 @@ static int aborted(GenSession *g) {
     return 1;
 }
 
-/* Feeds the prompt rows still to compute, PREFILL_CHUNK at a time, through
+/* Feeds the prompt rows still to compute, a chunk at a time, through
  * the batched forward (one weight read per chunk instead of per token).
  * Only the last prompt row's logits are computed, unless the session wants
  * every row's (echo with logprobs): then all of them, in smaller chunks. Returns 0, or -1 when the
@@ -42,16 +50,17 @@ static int prefill_chunked(GenSession *g, const Config *cfg, const TransformerWe
     SpecBatchScratch sb;
     memset(&sb, 0, sizeof(sb));
     int all = gen_session_needs_logits(g);   /* every prompt row's logits */
-    int chunk = all ? PREFILL_CHUNK_ALL_ROWS : PREFILL_CHUNK;
-    int *tok = (int *)malloc(PREFILL_CHUNK * sizeof(int));
-    int *pos = (int *)malloc(PREFILL_CHUNK * sizeof(int));
-    RunState **st = (RunState **)malloc(PREFILL_CHUNK * sizeof(RunState *));
-    unsigned char *want = (unsigned char *)malloc(PREFILL_CHUNK);
+    const int rows = tn_q8_0_amx_ok() ? PREFILL_CHUNK_AMX : PREFILL_CHUNK;
+    int chunk = all ? PREFILL_CHUNK_ALL_ROWS : rows;
+    int *tok = (int *)malloc((size_t)rows * sizeof(int));
+    int *pos = (int *)malloc((size_t)rows * sizeof(int));
+    RunState **st = (RunState **)malloc((size_t)rows * sizeof(RunState *));
+    unsigned char *want = (unsigned char *)malloc((size_t)rows);
     float *logits = (float *)malloc((size_t)(all ? chunk : 1) * (size_t)cfg->vocab_size * sizeof(float));
     int rc = -1;
-    if (!tok || !pos || !st || !want || !logits || spec_batch_scratch_alloc(&sb, cfg, PREFILL_CHUNK) != TN_OK)
+    if (!tok || !pos || !st || !want || !logits || spec_batch_scratch_alloc(&sb, cfg, chunk) != TN_OK)
         goto out;
-    for (int k = 0; k < PREFILL_CHUNK; k++) st[k] = s;
+    for (int k = 0; k < rows; k++) st[k] = s;
     rc = 0;
     while (!g->done && g->step < g->n_prompt && !aborted(g)) {
         int n = gen_session_input_rows(g, tok, pos, chunk);
