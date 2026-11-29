@@ -6,6 +6,7 @@
 #include "math/matmul_q4k.h"
 #include "math/matmul_q4k_x8.h"
 #include "math/batched_matmul.h"
+#include "math/q8_0_amx.h"
 #include "math/parallel_matmul.h"
 #include "math/simd_dispatch.h"
 #include "threading/thread_pool.h"
@@ -93,6 +94,12 @@ static void test_shapes(void) {
     check(3, 24, 4, tp);
     check(4, 13, 6, tp);   /* d not a multiple of 8: plain Q4_K only */
     check(18, 12, 9, tp);  /* blocks past one run of the NEON lane tile */
+    /* On an AMX CPU the x8 kernel runs 16-token groups on the tile unit
+     * from 16 tokens (q4k_amx.h): 40 rows are two 16-row units and one
+     * group of 8, 37 tokens two tile groups and a tail of 5. */
+    printf("    AMX tiles: %s\n", tn_q8_0_amx_ok() ? "yes" : "no");
+    check(3, 40, 37, tp);
+    check(2, 32, 16, NULL);
     threadpool_destroy(tp);
 }
 
