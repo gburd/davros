@@ -41,6 +41,19 @@
 - Prevention: every divisor taken from a file's shape is checked before the first division, in
   each loader path, not only in the one written first.
 
+### 2026-11-29 — a planted bug outlived its restore, and a check passed on nothing
+
+- Planting a bug on a remote copy (sed on the source, rebuild, run, then `cp` the saved source
+  back) left the planted object in place: the restored source was older than the object, so
+  `make` did not rebuild it, and the next "clean" e2e run failed 3 checks. `touch` on the
+  source was not enough either after an `rsync -a` from werk, which carries werk's older
+  mtimes. Fix: delete the object (`rm build/<dir>/<file>.o`) after a restore.
+- The same plant (the engine never drains the KV events) showed `/v1/kv_blocks holds every
+  stored block` passing with no blocks stored at all (an empty set is a subset of anything).
+  The check now needs blocks held.
+- Prevention: after a plant, rebuild from a deleted object; a set-inclusion check also asserts
+  the set is not empty.
+
 ### 2026-11-26 — Any GGUF model died with SIGILL on an x86 CPU without AVX2
 
 - On meh (Xeon E5-2697 v2: AVX and F16C, no AVX2 or FMA) `davros --model smollm2-q8_0.gguf
