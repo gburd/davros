@@ -415,7 +415,7 @@
 - Adopted under this rule: `xtc_stack_reclaim_enable` (no measurable RSS change: parked request
   procs touch about 8 kB of stack; kept on), libxtc's self-sizing blocking pool instead of a
   fixed 4 threads, `xtc_crash_handler_install` (installed before the fault guard, so it keeps
-  SIGABRT; report 02 still stands for SIGSEGV outside procs).
+  SIGABRT; report 02 was answered in libxtc 2.2.0, so each installer chains to the one it displaced).
 
 ### 2026-11-11 — Vulkan backend: device addresses, no descriptor sets, one submit per step
 
