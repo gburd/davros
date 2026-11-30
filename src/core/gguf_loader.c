@@ -906,6 +906,11 @@ static TernaryError qwen35_shape_check(const GGUFHeader *hdr, const MoEConfig *m
  * RunState's hidden_dim-wide hb/hb2; the MLA value concat into the
  * dim-wide xb2; K-nope and V into a KV cache with dim/n_heads per head. */
 #define MLA_MAX_WIDTH 4096
+/* The absorbed path's head count and its products with the per-head widths
+ * (q rows, the value concat, a k_b/v_b stack's rows) reach int arithmetic in
+ * the loader and mla_attention.c: DeepSeek-V3 has 128 heads. */
+#define MLA_MAX_HEADS 1024
+#define MLA_MAX_HEADS_WIDTH (1u << 24)
 
 static TernaryError moe_shape_check(const GGUFHeader *hdr, const MoEConfig *mc) {
     char k[128];
@@ -941,6 +946,13 @@ static TernaryError moe_shape_check(const GGUFHeader *hdr, const MoEConfig *mc) 
                  mc->v_head_dim > MLA_MAX_WIDTH || mc->kv_lora_rank > MLA_MAX_WIDTH ||
                  mc->q_lora_rank > 4 * MLA_MAX_WIDTH)
             bad = "MLA widths past 4096 (query LoRA past 16384)";
+        else if (heads == 0 || heads > MLA_MAX_HEADS ||
+                 heads * (uint64_t)(mc->qk_nope_head_dim + mc->qk_rope_head_dim) >
+                     MLA_MAX_HEADS_WIDTH ||
+                 heads * (uint64_t)mc->v_head_dim > MLA_MAX_HEADS_WIDTH ||
+                 heads * (uint64_t)mc->kv_lora_rank > MLA_MAX_HEADS_WIDTH)
+            bad = "MLA head_count must be between 1 and 1024, and heads x (key, value or "
+                  "kv_lora_rank) width at most 2^24";
     }
     else if (mc->has_mla) {
         const uint64_t nope = (uint64_t)mc->qk_nope_head_dim, rope = (uint64_t)mc->qk_rope_head_dim;

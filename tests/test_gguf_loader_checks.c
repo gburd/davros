@@ -684,6 +684,20 @@ static void test_moe_shape_limits(void) {
         free(h);
     }
 
+    /* The split (absorbed) layout: DeepSeek-V3's 128 heads pass; a head
+     * count whose products with the widths overflow int is refused. */
+    for (int i = 0; i < 2; i++) {
+        GGUFHeader *h = build_v2_lite();
+        set_meta(h, "attention.key_length_mla", 4112);
+        set_meta(h, "attention.value_length_mla", 128);
+        set_meta(h, "attention.head_count", i == 0 ? 128 : 1048576);
+        MoEConfig mc;
+        TernaryError e = moe_config_from_gguf(&mc, h);
+        if (i == 0) TEST_ASSERT(e == TN_OK && mc.mla_absorbed, "split MLA, 128 heads accepted");
+        if (i == 1) TEST_ASSERT(e == TN_ERR_UNSUPPORTED, "split MLA, 1048576 heads refused");
+        free(h);
+    }
+
     /* Qwen3-30B-A3B: hidden 2048, intermediate 6144, 32 heads, 4 KV heads,
      * head_dim 128, 128 experts of 768, top-8. */
     for (int i = 0; i < 3; i++) {
