@@ -306,7 +306,7 @@ void kv_pool_register(KvPool *p, int b, int parent, uint64_t h, const int *token
 
 void kv_pool_forget_all(KvPool *p) {
     int any = 0;
-    for (int b = 0; b < p->n_blocks && !any; b++) any = p->cached[b];
+    for (int b = 0; p->events && b < p->n_blocks && !any; b++) any = p->cached[b];
     if (any) event_add(p, KV_EVENT_CLEARED, -1);
     for (int b = 0; b < p->n_blocks; b++) {
         if (!p->cached[b]) continue;
