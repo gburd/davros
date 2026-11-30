@@ -272,11 +272,26 @@ static int wide_kv_release(RunState *s, const Config *cfg) {
   return ok;
 }
 
+/* Bytes of one row and of one layer of the absorbed MLA latent cache
+ * (mla_kv_cache: per layer, max_seq_len rows of mla_kv_row floats). */
+static size_t latent_row_bytes(const RunState *s) { return (size_t)s->mla_kv_row * sizeof(float); }
+static size_t latent_layer_bytes(const RunState *s) {
+  return (size_t)s->max_seq_len * latent_row_bytes(s);
+}
+
 void run_state_kv_reserve(RunState *s, const Config *cfg, int n_pos) {
   if (!s || !cfg || s->kv_offload_base || s->kv_table) return;
   if (n_pos > s->max_seq_len) n_pos = s->max_seq_len;
   int from = s->kv_committed;
   if (n_pos <= from) return;
+  if (s->mla_kv_cache) {
+    const size_t row = latent_row_bytes(s);
+    for (int l = 0; l < cfg->n_layers; l++)
+      tn_mem_commit((unsigned char *)s->mla_kv_cache + (size_t)l * latent_layer_bytes(s) +
+                    (size_t)from * row, (size_t)(n_pos - from) * row);
+    s->kv_committed = n_pos;
+    return;
+  }
   if (s->qwen3moe_key_cache) {
     wide_kv_commit(s, cfg, from, n_pos);
     s->kv_committed = n_pos;
@@ -309,7 +324,9 @@ int run_state_kv_release(RunState *s, const Config *cfg) {
   int n = s->kv_committed;
   size_t rows = (size_t)s->max_seq_len * (size_t)cfg->n_layers * (size_t)cfg->n_kv_heads;
   int ok;
-  if (s->qwen3moe_key_cache) {
+  if (s->mla_kv_cache) {
+    ok = tn_mem_release(s->mla_kv_cache, (size_t)cfg->n_layers * latent_layer_bytes(s));
+  } else if (s->qwen3moe_key_cache) {
     ok = wide_kv_release(s, cfg);
   } else if (s->kv_type != KV_TYPE_F32) {
     if (!s->key_cache_q || !s->value_cache_q || !s->key_scale || !s->value_scale) return 0;

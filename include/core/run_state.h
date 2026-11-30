@@ -68,6 +68,7 @@ typedef struct {
    * Replaces k_rope_cache and the generic key/value cache for those models;
    * NULL otherwise. Allocated by mla_run_state_alloc(). */
   float *mla_kv_cache;
+  int    mla_kv_row;   /* floats per mla_kv_cache row: kv_lora_rank + qk_rope_head_dim */
 
   /* Precomputed RoPE frequency table: freq[i] = 1/pow(10000, 2i/head_dim) */
   float *rope_freq;
@@ -237,7 +238,8 @@ void run_state_free(RunState *s);
 void *run_state_scratch(RunStateBuf *b, size_t bytes);
 
 /* Commit the generic KV cache rows (or the Qwen3 wide-head cache rows,
- * qwen3moe_key_cache) for positions [0, n_pos) of every layer and KV head
+ * qwen3moe_key_cache, or the absorbed MLA latent rows, mla_kv_cache) for
+ * positions [0, n_pos) of every layer and KV head
  * (no-op for rows already committed, disk-backed KV, or NULL caches). Contents are preserved. generate_ex() calls it with prompt +
  * max_tokens so decode never takes first-touch page faults (2026-10-19:
  * otherwise ~100 faults per token on SmolLM2-1.7B land in the decode loop;
@@ -245,9 +247,10 @@ void *run_state_scratch(RunStateBuf *b, size_t bytes);
  * stays flat). RSS still only grows with the positions actually used. */
 void run_state_kv_reserve(RunState *s, const Config *cfg, int n_pos);
 
-/* Phase 23 (2026-10-22): give the generic (or Qwen3 wide-head) KV cache's
- * committed rows back to the OS (they read back as zero) and reset kv_committed to 0 — an idle
- * parallel-serving slot's KV memory is reclaimed this way. Returns the
+/* Phase 23 (2026-10-22): give the generic (or Qwen3 wide-head, or absorbed
+ * MLA latent) KV cache's committed rows back to the OS (they read back as
+ * zero) and reset kv_committed to 0 — an idle parallel-serving slot's KV
+ * memory is reclaimed this way. Returns the
  * number of positions released (0 for disk-backed or NULL caches, or where
  * the platform cannot release memory). Contents are lost: callers must
  * invalidate whatever indexes them (the slot's prefix cache) first. */

@@ -156,6 +156,34 @@ static void test_kv_reserve(void) {
     TEST_ASSERT_EQ(s.kv_committed, 4096, "capped at max_seq_len");
     TEST_ASSERT(s.key_cache[last + 1] == 0.0f, "fresh rows read as zero");
     run_state_free(&s);
+
+    /* Absorbed MLA (no generic K/V cache): the latent rows are committed,
+     * counted and released like the generic ones, so the batch core's
+     * budget sees them. */
+    MoEConfig mc;
+    memset(&mc, 0, sizeof(mc));
+    mc.is_moe = true;
+    mc.has_mla = 1;
+    mc.mla_absorbed = 1;
+    mc.kv_lora_rank = 32;
+    mc.qk_rope_head_dim = 8;
+    memset(&s, 0, sizeof(s));
+    TEST_ASSERT_EQ(mla_run_state_alloc(&s, &c, &mc, 4096), TN_OK, "MLA latent alloc");
+    if (!s.mla_kv_cache) return;
+    s.max_seq_len = 4096;
+    size_t lat = ((size_t)2 * 4096 + 10) * (32 + 8);   /* layer 2, pos 10 */
+    s.mla_kv_cache[lat] = 0.75f;
+    run_state_kv_reserve(&s, &c, 100);
+    TEST_ASSERT_EQ(s.kv_committed, 100, "latent rows [0,100) committed");
+    TEST_ASSERT(s.mla_kv_cache[lat] == 0.75f, "existing latent rows untouched");
+    int released = run_state_kv_release(&s, &c);
+#if defined(__linux__)
+    TEST_ASSERT(released == 100 && s.kv_committed == 0, "latent rows released");
+    TEST_ASSERT(s.mla_kv_cache[lat] == 0.0f, "released latent rows read as zero");
+#else
+    (void)released;
+#endif
+    mla_run_state_free(&s, c.n_layers);
 }
 
 static char **g_vocab;

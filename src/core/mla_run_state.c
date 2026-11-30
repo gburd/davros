@@ -48,7 +48,9 @@ static TernaryError latent_cache_alloc(RunState *s, const MoEConfig *mc, int n_l
         tn_alloc_too_large(elems, sizeof(float)))
         return TN_ERR_OOM;
     s->mla_kv_cache = (float *)tn_aligned_calloc(elems, sizeof(float), 64);
-    return s->mla_kv_cache ? TN_OK : TN_ERR_OOM;
+    if (!s->mla_kv_cache) return TN_ERR_OOM;
+    s->mla_kv_row = mc->kv_lora_rank + mc->qk_rope_head_dim;
+    return TN_OK;
 }
 
 TernaryError mla_run_state_alloc(RunState *s, const Config *cfg,
@@ -95,4 +97,5 @@ void mla_run_state_free(RunState *s, int n_layers) {
     }
     tn_aligned_free(s->mla_kv_cache);
     s->mla_kv_cache = NULL;
+    s->mla_kv_row = 0;
 }
