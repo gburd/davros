@@ -273,10 +273,10 @@ static TernaryError reconnect(DistPlan *dp, RemoteNode *node, int64_t deadline_n
 
 /* Why positions 0..pos cannot be replayed, or NULL. */
 static const char *replay_blocker(const DistPlan *dp, const RunState *s, int pos) {
-    /* Linear-attention state (Qwen3.5) is never reset at position 0, on
-     * either side: recomputing local layers would advance it a second time,
-     * and a worker that is still running keeps its old state. Mamba layers
-     * reset at position 0 and replay exactly. */
+    /* Linear-attention state (Qwen3.5) resets at position 0 as Mamba's
+     * does, so a replay from position 0 may rebuild it; that has not been
+     * tested through a remote range, so it stays refused. Mamba layers
+     * replay exactly. */
     if (dp->mc && dp->mc->has_linear_attn)
         return "linear-attention state cannot be rebuilt by a replay";
     /* Once the window wraps, later positions overwrite KV slots that earlier
