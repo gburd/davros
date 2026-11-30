@@ -482,6 +482,30 @@ static void test_gpt_oss_mxfp4(void) {
 
 /* ── AWQ and GPTQ linears (2026-11-29) ───────────────────────────────────── */
 
+/* src_model_open with stderr captured into msg (POSIX; elsewhere msg stays
+ * empty). */
+static TernaryError open_capture(SrcModel **m, const char *dir, char *msg, size_t cap) {
+    msg[0] = '\0';
+#if !defined(_WIN32)
+    int fds[2];
+    if (pipe(fds) != 0) return src_model_open(m, dir);
+    fflush(stderr);
+    int saved = dup(2);
+    dup2(fds[1], 2);
+    TernaryError e = src_model_open(m, dir);
+    fflush(stderr);
+    dup2(saved, 2);
+    close(saved);
+    close(fds[1]);
+    ssize_t r = read(fds[0], msg, cap - 1);
+    msg[r > 0 ? r : 0] = '\0';
+    close(fds[0]);
+    return e;
+#else
+    return src_model_open(m, dir);
+#endif
+}
+
 /* A safetensors file of n tensors (name, dtype, shape, bytes) into
  * dir/model.safetensors. */
 typedef struct {
@@ -587,6 +611,30 @@ static void test_awq(void) {
                 "AWQ down_proj: Q5_0 [64 in, 64 out]");
     TEST_ASSERT(ql_diff(d, want) == 0.0f, "AWQ: the Q5_0 blocks hold (q - z) * s exactly");
     TEST_ASSERT_EQ(src_model_n_tensors(m), (size_t)1, "qzeros and scales consumed");
+    src_model_close(m);
+
+    /* The same linear as a qwen3_moe expert is refused, and the message says why. */
+    write_text(dir, "config.json",
+               "{\"model_type\":\"qwen3_moe\",\"hidden_size\":64,\"intermediate_size\":64,"
+               "\"moe_intermediate_size\":64,\"num_hidden_layers\":1,\"num_attention_heads\":2,"
+               "\"num_key_value_heads\":2,\"vocab_size\":8,\"rms_norm_eps\":1e-05,"
+               "\"num_experts\":2,\"num_experts_per_tok\":1,\"quantization_config\":"
+               "{\"quant_method\":\"awq\",\"bits\":4,\"group_size\":32,\"version\":\"gemm\"}}");
+    const StT x[3] = {
+        { "model.layers.0.mlp.experts.0.gate_proj.qweight", "I32", 2, { QL_N, QL_N / 8 }, qw,
+          sizeof(qw) },
+        { "model.layers.0.mlp.experts.0.gate_proj.qzeros", "I32", 2, { 2, QL_N / 8 }, qz,
+          sizeof(qz) },
+        { "model.layers.0.mlp.experts.0.gate_proj.scales", "F16", 2, { 2, QL_N }, sc, sizeof(sc) },
+    };
+    write_tensors(dir, x, 3);
+    char msg[2048];
+    m = NULL;
+    TEST_ASSERT(open_capture(&m, dir, msg, sizeof(msg)) != TN_OK && !m, "AWQ MoE expert refused");
+#if !defined(_WIN32)
+    TEST_ASSERT(strstr(msg, "AWQ/GPTQ MoE experts are not read yet") != NULL,
+                "the refusal names quantized MoE experts");
+#endif
     src_model_close(m);
 }
 

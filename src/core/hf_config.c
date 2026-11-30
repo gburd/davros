@@ -1020,6 +1020,13 @@ static int quant_tensor(SrcModel *m, const StEntry *e, const HfShape *s, Ternary
         return quant_part(m, base, ".qweight") && all_zero(e);
     if (!quant_base(e, ".qweight", base, sizeof(base))) return 0;
     snprintf(hname, sizeof(hname), "%s.weight", base);
+    long el, ee;
+    int ew;
+    if (hf_expert_name(hname, &el, &ee, &ew)) {
+        fprintf(stderr, "[hf] %s: AWQ/GPTQ MoE experts are not read yet\n", base);
+        *err = TN_ERR_UNSUPPORTED;
+        return 1;
+    }
     if (hf_tensor_name(hname, s->arch->family, gname, sizeof(gname)) != 1) {
         fprintf(stderr, "[hf] quantized linear '%s' has no GGUF mapping for %s\n", base,
                 s->arch->model_type);
