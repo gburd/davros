@@ -77,65 +77,12 @@ static int wait_ready(int fd, int want_write, int64_t deadline_ns) {
 }
 
 #if defined(XTC_TLS_ENABLED)
-#include <pthread.h>
-#include <stdatomic.h>
-#include <stdlib.h>
-
 /* ── TLS sessions by fd ───────────────────────────────────────────────────
- * The sessions of the TLS connections, indexed by fd. Every writer of a
- * connection passes only its fd (the SSE streams, the static assets on the
- * blocking pool), so the lookup is here, not in each caller. The table
- * grows under the mutex; n_sessions lets a server without TLS skip the
- * lock on every read and write (a session is attached before its fd's
- * first read and detached after its last write, on the same proc). */
-static pthread_mutex_t tls_mu = PTHREAD_MUTEX_INITIALIZER;
-static xtc_tls_t     **tls_by_fd;
-static int             tls_cap;
-static atomic_int      n_sessions;   /* attached sessions; changed under tls_mu */
-
-static xtc_tls_t *tls_of(int fd) {
-    xtc_tls_t *t = NULL;
-    if (atomic_load(&n_sessions) == 0) return NULL;
-    pthread_mutex_lock(&tls_mu);
-    if (fd >= 0 && fd < tls_cap) t = tls_by_fd[fd];
-    pthread_mutex_unlock(&tls_mu);
-    return t;
-}
-
-/* Attaches t to fd. Returns 0, or -1 when the table cannot grow. */
-static int tls_attach(int fd, xtc_tls_t *t) {
-    int rc = 0;
-    pthread_mutex_lock(&tls_mu);
-    if (fd >= tls_cap) {
-        int cap = tls_cap ? tls_cap : 256;
-        while (cap <= fd) cap *= 2;
-        xtc_tls_t **nt = (xtc_tls_t **)realloc(tls_by_fd, (size_t)cap * sizeof(*nt));
-        if (!nt) rc = -1;
-        else {
-            for (int i = tls_cap; i < cap; i++) nt[i] = NULL;
-            tls_by_fd = nt;
-            tls_cap = cap;
-        }
-    }
-    if (rc == 0) {
-        tls_by_fd[fd] = t;
-        atomic_fetch_add(&n_sessions, 1);
-    }
-    pthread_mutex_unlock(&tls_mu);
-    return rc;
-}
-
-static xtc_tls_t *tls_detach(int fd) {
-    xtc_tls_t *t = NULL;
-    pthread_mutex_lock(&tls_mu);
-    if (fd >= 0 && fd < tls_cap && tls_by_fd[fd]) {
-        t = tls_by_fd[fd];
-        tls_by_fd[fd] = NULL;
-        atomic_fetch_sub(&n_sessions, 1);
-    }
-    pthread_mutex_unlock(&tls_mu);
-    return t;
-}
+ * Every writer of a connection passes only its fd (the SSE streams, the
+ * static assets on the blocking pool), so the session is found from the
+ * fd: libxtc keeps that table (xtc_tls_by_fd, 2.4). A session exists from
+ * conn_tls_accept to conn_tls_close, both on the connection's own proc. */
+static xtc_tls_t *tls_of(int fd) { return xtc_tls_by_fd(fd); }
 
 /* Drives one TLS operation until it is done: XTC_E_AGAIN parks on the
  * direction the session stalled in, until the deadline. Returns the
@@ -152,11 +99,6 @@ static int tls_drive(xtc_tls_t *t, int fd, tls_op_fn op, void *buf, size_t len, 
     }
 }
 
-static int op_handshake(xtc_tls_t *t, void *buf, size_t len, size_t *out_n) {
-    (void)buf; (void)len; (void)out_n;
-    return xtc_tls_handshake(t);
-}
-
 static int op_read(xtc_tls_t *t, void *buf, size_t len, size_t *out_n) {
     return xtc_tls_read(t, buf, len, out_n);
 }
@@ -167,23 +109,19 @@ static int op_write(xtc_tls_t *t, void *buf, size_t len, size_t *out_n) {
 
 int conn_tls_accept(struct xtc_tls_ctx *ctx, int fd, int64_t deadline_ns) {
     xtc_tls_t *t = NULL;
+    /* Findable by fd from here (xtc_tls_by_fd), so a kill while the
+     * handshake parks frees it through conn_tls_close (the request proc's
+     * recovery hook). */
     if (xtc_tls_create(ctx, fd, &t) != XTC_OK) return -1;
-    /* Attached before the handshake parks, so a kill meanwhile frees it
-     * through conn_tls_close (the request proc's recovery hook). */
-    if (tls_attach(fd, t) != 0) {
+    if (xtc_tls_handshake_deadline(t, deadline_ns > 0 ? deadline_ns : -1) != XTC_OK) {
         xtc_tls_destroy(t);
-        return -1;
-    }
-    size_t n = 0;
-    if (tls_drive(t, fd, op_handshake, NULL, 0, &n, deadline_ns) != XTC_OK) {
-        xtc_tls_destroy(tls_detach(fd));
         return -1;
     }
     return 0;
 }
 
 void conn_tls_close(int fd) {
-    xtc_tls_t *t = tls_detach(fd);
+    xtc_tls_t *t = xtc_tls_by_fd(fd);
     if (!t) return;
     /* One close_notify attempt: the socket closes next, so a full shutdown
      * (waiting for the peer's close_notify) would only add a round trip. */

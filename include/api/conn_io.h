@@ -41,12 +41,12 @@ int conn_write_all(int fd, const void *buf, size_t len, int64_t deadline_ns);
  * TLS (--tls-cert/--tls-key, 2026-11-21): a socket with a TLS session
  * attached is read and written through libxtc's xtc_tls by the same two calls
  * above, so every writer (the SSE streams, static assets on the blocking
- * pool) works unchanged. The sessions are kept in a table by fd.
+ * pool) works unchanged. libxtc finds a socket's session (xtc_tls_by_fd).
  */
 struct xtc_tls_ctx;
 
 /* Attaches a new session to fd, then runs the server side of the handshake
- * (a fiber parks while the socket is not ready). Returns 0, or -1 when the
+ * (xtc_tls_handshake_deadline: a fiber parks while the socket is not ready). Returns 0, or -1 when the
  * handshake fails (not TLS, a bad peer) or the deadline passes; the session
  * is then freed and detached. NB: a proc killed while this parks must call
  * conn_tls_close(fd) from its recovery hook, or the session leaks. */
