@@ -397,7 +397,8 @@ static void child_reply(IsoChild *c, const IsoHdr *req, int rc, const int64_t *v
  * begin. child-drop: the child runs the step and never sends its reply.
  * child-stuck: the step hangs, and the kill the hang watchdog asks for is
  * not sent, as if the process were in a driver's uninterruptible sleep,
- * which SIGKILL does not end. For tests/e2e_isolate_engine.sh. */
+ * which SIGKILL does not end. child-bad-rows: the step's reply claims one
+ * output row more than the step has. For tests/e2e_isolate_engine.sh. */
 static int child_test_fault_is(int marked, const char *name) {
     const char *tf = getenv("DAVROS_TEST_FAULT");
     return marked && tf && strcmp(tf, name) == 0;
@@ -444,7 +445,7 @@ static int child_step(IsoChild *c, const IsoHdr *req, int64_t *out_rows) {
     }
     size_t per_row = (size_t)(last ? c->model.cfg.vocab_size : c->model.cfg.dim);
     memcpy(s->out, o, (size_t)rows * per_row * sizeof(float));
-    *out_rows = rows;
+    *out_rows = rows + child_test_fault_is((int)req->val[7], "child-bad-rows");
     return 0;
 }
 static void child_part_create(IsoChild *c, const IsoHdr *req, const IsoPartReq *pr) {
@@ -677,6 +678,7 @@ struct DvPart {
     DvAttention  attn;
     int          last, n_rows;   /* the step begun last: whether it was the last part, its rows */
     int          out_rows;
+    int         *same_rows;      /* [max_rows + 1]: the child's same_kernel_rows, clamped */
     int          gen;            /* the child it lives on (g_iso.gen) */
     int          failed;         /* the begun step failed */
 };
@@ -764,9 +766,11 @@ static void *iso_call(IsoHdr *h, const void *payload, size_t n, int64_t wait_ns,
                 IsoReply *m = (IsoReply *)atomic_exchange(&c->reply, (uintptr_t)0);
                 if (!m) continue;
                 IsoHdr rh;
-                memcpy(&rh, m->data, sizeof(rh));
-                if (rh.seq == h->seq && rh.op == h->op) { r = m; *reply_n = m->n; break; }
-                free(m);   /* a stale reply */
+                if (m->n >= sizeof(rh)) {
+                    memcpy(&rh, m->data, sizeof(rh));
+                    if (rh.seq == h->seq && rh.op == h->op) { r = m; *reply_n = m->n; break; }
+                }
+                free(m);   /* a stale reply, or a frame too short to be one */
             }
         }
     }
@@ -782,6 +786,11 @@ static int iso_result(void *r, size_t n, IsoHdr *h, char *err, size_t cap) {
         return -1;
     }
     IsoReply *m = (IsoReply *)r;
+    if (m->n < sizeof(*h)) {
+        free(m);
+        if (err && cap) snprintf(err, cap, "the device process sent a malformed reply");
+        return -1;
+    }
     memcpy(h, m->data, sizeof(*h));
     if (err && cap) (void)iso_text(m->data, n, err, cap);
     free(m);
@@ -1070,9 +1079,10 @@ static DvDevice *px_open(int index, char *err, size_t err_cap) {
     if (nl) *nl = '\0';
     snprintf(dv->name, sizeof(dv->name), "%.*s", (int)sizeof(dv->name) - 1, text);
     snprintf(dv->driver, sizeof(dv->driver), "%s", nl ? nl + 1 : "");
-    dv->memory = (size_t)h.val[0];
-    dv->free_bytes = (size_t)h.val[1];
-    dv->host_memory = (int)h.val[2];
+    /* The child is the crash domain: a negative size would read as 16 EiB. */
+    dv->memory = h.val[0] > 0 ? (size_t)h.val[0] : 0;
+    dv->free_bytes = h.val[1] > 0 ? (size_t)h.val[1] : 0;
+    dv->host_memory = h.val[2] != 0;
     return dv;
 }
 
@@ -1118,9 +1128,28 @@ static int px_part_send(DvPart *p, char *err, size_t err_cap) {
         set_err(err, err_cap, text);
         return -1;
     }
-    p->memory = (size_t)h.val[0];
+    if (h.val[1] != DV_ATTN_HEAD && h.val[1] != DV_ATTN_GQA) {
+        set_err(err, err_cap, "the device process named an unknown attention kernel");
+        return -1;
+    }
+    p->memory = h.val[0] > 0 ? (size_t)h.val[0] : 0;
     p->attn = (DvAttention)h.val[1];
     p->gen = atomic_load(&g_iso.gen);
+    return 0;
+}
+
+/* The part's same_kernel_rows table, copied out of the mapping the child
+ * wrote it into, so a live child cannot change the parent's decisions
+ * later; each entry within rows .. max_rows, as the op promises. */
+static int px_same_rows_copy(DvPart *p) {
+    int max = p->req.max_rows;
+    p->same_rows = (int *)malloc((size_t)(max + 1) * sizeof(int));
+    if (!p->same_rows) return -1;
+    p->same_rows[0] = 0;
+    for (int r = 1; r <= max; r++) {
+        int v = p->shm.same_rows[r];
+        p->same_rows[r] = v < r ? r : v > max ? max : v;
+    }
     return 0;
 }
 
@@ -1158,6 +1187,12 @@ static DvPart *px_part_create(DvDevice *d, const Config *cfg, const TransformerW
     int rc = px_part_send(p, err, err_cap);
     (void)shm_unlink(pr->shm_name);   /* the child has it mapped, or never will */
     pr->shm_name[0] = '\0';
+    if (rc == 0 && px_same_rows_copy(p) != 0) {
+        set_err(err, err_cap, "--isolate-engine: out of memory");
+        IsoHdr fh;
+        (void)iso_simple(ISO_PART_FREE, p->handle, NULL, 0, &fh, NULL, 0);
+        rc = -1;
+    }
     if (rc != 0) {
         iso_shm_free(&p->shm);
         p->used = 0;
@@ -1177,6 +1212,8 @@ static void px_part_free(DvPart *p) {
     pthread_mutex_unlock(&g_iso.table_mu);
     (void)iso_simple(ISO_PART_FREE, p->handle, NULL, 0, &h, NULL, 0);
     iso_shm_free(&p->shm);
+    free(p->same_rows);
+    p->same_rows = NULL;
     pthread_mutex_lock(&g_iso.table_mu);
     p->used = 0;
     pthread_mutex_unlock(&g_iso.table_mu);
@@ -1222,6 +1259,13 @@ static int px_begin(DvPart *p, const DvStep *s, int *fence_fd) {
     memcpy(m->slot, s->slot, (size_t)n * sizeof(int));
     if (s->want) memcpy(m->want, s->want, (size_t)n);
     pthread_mutex_unlock(&g_iso.shm_mu);
+    /* The output the step must return: every row's hidden state, or after
+     * the last part the logits of the rows that want them. */
+    int want_rows = n;
+    if (p->last && s->want) {
+        want_rows = 0;
+        for (int r = 0; r < n; r++) want_rows += s->want[r] != 0;
+    }
     IsoHdr h;
     memset(&h, 0, sizeof(h));
     h.op = ISO_BEGIN;
@@ -1243,7 +1287,13 @@ static int px_begin(DvPart *p, const DvStep *s, int *fence_fd) {
     atomic_fetch_add(&d->busy_ns, (unsigned long long)(xtc_clock_mono() - t0));
     atomic_fetch_add(&d->steps, 1);
     if (rc != 0) return -1;
-    p->out_rows = (int)h.val[0];
+    if (h.val[0] != want_rows) {
+        DLOG_ERROR("[isolate] the device process returned {} output rows for a step that wants {}",
+                   (long long)h.val[0], want_rows);
+        px_kill_failed_child("a malformed step reply");
+        return -1;
+    }
+    p->out_rows = want_rows;
     p->failed = 0;
     return 0;
 }
@@ -1257,6 +1307,7 @@ static int px_set_attention(DvPart *p, DvAttention kind) {
     IsoHdr h;
     int64_t v = kind;
     if (iso_simple(ISO_SET_ATTN, p->handle, &v, 1, &h, NULL, 0) != 0) return -1;
+    if (h.val[0] != DV_ATTN_HEAD && h.val[0] != DV_ATTN_GQA) return -1;
     p->attn = (DvAttention)h.val[0];
     return 0;
 }
@@ -1270,7 +1321,7 @@ static void px_busy(const DvDevice *d, unsigned long long *busy_ns, unsigned lon
 
 static int px_same_kernel_rows(const DvPart *p, int rows) {
     if (rows < 1 || rows > p->req.max_rows) return rows;
-    return p->shm.same_rows[rows];
+    return p->same_rows[rows];
 }
 
 static void px_device_driver(const DvDevice *d, char *buf, size_t cap) {

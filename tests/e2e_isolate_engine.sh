@@ -19,6 +19,9 @@
 #   - child-drop: it runs the step and never sends the reply. The hang
 #     watchdog kills it at --step-timeout, the step fails, the device
 #     process is restarted exactly once, and new requests are answered;
+#   - child-bad-rows: it claims one output row more than the step has. The
+#     step fails at once (the parent never samples stale logits) and the
+#     process is restarted once;
 #   - child-stuck: a hung step's device process survives the SIGKILL (as
 #     one in a driver's uninterruptible sleep does). The server exits 70
 #     10 s after the first kill instead of re-arming the watchdog for ever,
@@ -173,6 +176,7 @@ wrong_reply() {  # wrong_reply <fault> <log pattern> <max seconds>: one bad step
     stop_server "$f"
 }
 wrong_reply child-drop 'killing the device process' 12
+wrong_reply child-bad-rows 'output rows for a step that wants' 5
 
 # A hung step whose device process outlives SIGKILL: the server exits 70
 # once a watchdog check finds the same process 10 s after the first kill,
