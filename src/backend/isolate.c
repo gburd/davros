@@ -722,6 +722,7 @@ static struct {
     int64_t             step_wait_ns;   /* a step's reply: --step-timeout + slack; -1 without a timeout */
     atomic_long         killed;   /* the OS pid dv_isolate_kill_child sent SIGKILL first, 0 none */
     atomic_llong        killed_at;   /* when (xtc_clock_mono) */
+    pthread_mutex_t     kill_mu;  /* dv_isolate_kill_child's use of the handle against its clearing */
     IsoCall             call;
     DvDevice            dev[ISO_MAX_DEVS];
     DvPart              part[ISO_MAX_PARTS];
@@ -729,7 +730,18 @@ static struct {
     pthread_mutex_t     shm_mu;   /* a step's input writes against a replay's copy of the mapping */
     DvBackendOps        ops;
 } g_iso = { .call = { .mu = PTHREAD_MUTEX_INITIALIZER }, .table_mu = PTHREAD_MUTEX_INITIALIZER,
-            .shm_mu = PTHREAD_MUTEX_INITIALIZER };
+            .shm_mu = PTHREAD_MUTEX_INITIALIZER, .kill_mu = PTHREAD_MUTEX_INITIALIZER };
+
+/* The relay's end of a child: no caller uses its handle after this.
+ * dv_isolate_kill_child holds kill_mu while it does; callers of iso_call
+ * hold call.mu. Then the relay may destroy it. */
+static void relay_unpublish(void) {
+    pthread_mutex_lock(&g_iso.kill_mu);
+    atomic_store(&g_iso.child, (uintptr_t)0);
+    pthread_mutex_unlock(&g_iso.kill_mu);
+    pthread_mutex_lock(&g_iso.call.mu);
+    pthread_mutex_unlock(&g_iso.call.mu);
+}
 
 /* Sends a request and waits for its reply (wait_ns; < 0: until the reply
  * or the child's death), from any thread but the relay's loop. Returns
@@ -737,31 +749,38 @@ static struct {
  * NULL when there is no child, the child died, or it did not answer. */
 static void *iso_call(IsoHdr *h, const void *payload, size_t n, int64_t wait_ns, size_t *reply_n) {
     IsoCall *c = &g_iso.call;
-    pthread_mutex_lock(&c->mu);
     /* Between a death and the next child's set-up (a fraction of a second
      * for the model load and the replay, plus the restart backoff) the
      * engine has already restarted and plans its next step: wait for the
-     * child rather than fail a request the new process will run. */
+     * child rather than fail a request the new process will run. NB: the
+     * wait is outside call.mu: the dead child's relay takes the mutex
+     * before it exits, and the next child comes only after that. */
     int64_t up_end = xtc_clock_mono() + ISO_START_WAIT_NS;
-    while (!atomic_load(&g_iso.child) && !atomic_load(&g_iso.down) && !atomic_load(&g_iso.stopping) &&
-           xtc_clock_mono() < up_end)
-        (void)xtc_notify_wait(g_iso.up, 100LL * 1000 * 1000);
-    xtc_xproc_t *child = (xtc_xproc_t *)atomic_load(&g_iso.child);
-    void *r = NULL;
-    if (child) {
-        h->seq = atomic_fetch_add(&c->seq, 1) + 1;
-        /* NB: safe only because the relay takes call.mu before it destroys a
-         * dead child and exits: a DOWN of the child read above can arrive
-         * only while this holds the mutex, after this reset, so `dead`
-         * cannot be the previous child's. A change to the relay must keep
-         * that order. */
-        atomic_store(&c->dead, 0);
-        char buf[sizeof(IsoHdr) + sizeof(IsoPartReq) + 64];
-        size_t len = iso_frame(buf, sizeof(buf), h, payload, n);
-        /* The wait is for this seq: a late reply to an earlier one, or a
-         * leftover signal, is skipped below. */
+    xtc_xproc_t *child;
+    for (;;) {
+        while (!atomic_load(&g_iso.child) && !atomic_load(&g_iso.down) && !atomic_load(&g_iso.stopping) &&
+               xtc_clock_mono() < up_end)
+            (void)xtc_notify_wait(g_iso.up, 100LL * 1000 * 1000);
+        pthread_mutex_lock(&c->mu);
+        /* Leftovers first (a late reply, a stale signal), then `dead`, then
+         * the child: the relay clears the child before it sets `dead`, so
+         * a child read here that dies later always leaves `dead` set for
+         * the wait below to see. */
         while (xtc_notify_wait(c->done, 0) == XTC_OK) {}
         free((void *)atomic_exchange(&c->reply, (uintptr_t)0));
+        atomic_store(&c->dead, 0);
+        child = (xtc_xproc_t *)atomic_load(&g_iso.child);
+        if (child || atomic_load(&g_iso.down) || atomic_load(&g_iso.stopping) || xtc_clock_mono() >= up_end)
+            break;
+        pthread_mutex_unlock(&c->mu);   /* it died between the wait and the lock */
+    }
+    void *r = NULL;
+    if (child) {
+        /* The relay takes call.mu before it destroys the child, so the
+         * handle stays valid while this holds the mutex. */
+        h->seq = atomic_fetch_add(&c->seq, 1) + 1;
+        char buf[sizeof(IsoHdr) + sizeof(IsoPartReq) + 64];
+        size_t len = iso_frame(buf, sizeof(buf), h, payload, n);
         if (xtc_xproc_send(child, buf, len) == XTC_OK) {
             int64_t end = wait_ns < 0 ? 0 : xtc_clock_mono() + wait_ns;
             for (;;) {
@@ -978,9 +997,7 @@ static void relay_main(void *arg) {
         if (xtc_recv(&m, &n, -1) != XTC_OK) continue;
         if (n == 1 && *(const char *)m == ISO_STOP_MSG) {
             xtc_free(m);
-            atomic_store(&g_iso.child, (uintptr_t)0);
-            pthread_mutex_lock(&g_iso.call.mu);   /* no request still writes to it */
-            pthread_mutex_unlock(&g_iso.call.mu);
+            relay_unpublish();
             xtc_xproc_destroy(child);
             return;
         }
@@ -991,11 +1008,10 @@ static void relay_main(void *arg) {
             continue;
         }
         xtc_free(m);
-        /* The child-death decision: a test may hold or fault the relay
-         * here, before anyone learns of the death. */
-        XTC_INJECTION_POINT("davros.isolate.child_down");
         /* The DOWN comes after every reply the child sent (libxtc 2.4). */
+        pthread_mutex_lock(&g_iso.kill_mu);
         atomic_store(&g_iso.child, (uintptr_t)0);
+        pthread_mutex_unlock(&g_iso.kill_mu);
         atomic_store(&g_iso.call.dead, 1);
         (void)xtc_notify_signal(g_iso.call.done);
         if (di.kind == XTC_DOWN_KIND_SIGNAL)
@@ -1008,8 +1024,12 @@ static void relay_main(void *arg) {
         xtc_pid_t eng = g_iso.engine ? xtc_atomic_pid_load(g_iso.engine) : XTC_PID_NONE;
         if (!xtc_pid_is_none(eng)) (void)xtc_exit_pid(eng, 1);
         (void)xtc_notify_signal(g_iso.up);
-        pthread_mutex_lock(&g_iso.call.mu);   /* the request in flight has seen `dead` */
-        pthread_mutex_unlock(&g_iso.call.mu);
+        /* The death is announced (the step failed, the engine restarts) and
+         * the relay has not let go of the child yet: the window in which
+         * the restarted engine's next step arrives. A test may hold or
+         * fault the relay here. */
+        XTC_INJECTION_POINT("davros.isolate.child_down");
+        relay_unpublish();   /* the request in flight has seen `dead` and let go of the handle */
         xtc_xproc_destroy(child);
         (void)xtc_exit_self(1);
         return;
@@ -1236,15 +1256,22 @@ static size_t px_part_memory(const DvPart *p) { return p->memory; }
  * restart's retryable 503 as after a crash. A child that outlives SIGKILL
  * leaves no device: the server exits 70, as a hung step does without the
  * flag. On the engine's device thread. */
+/* Whether the child of generation gen is still the one published (the
+ * relay bumps gen before it publishes the next; a handle's address may
+ * repeat). */
+static int child_still(int gen) {
+    return atomic_load(&g_iso.child) && atomic_load(&g_iso.gen) == gen;
+}
+
 static void px_kill_failed_child(const char *why) {
-    uintptr_t was = atomic_load(&g_iso.child);
-    if (!was) return;
+    int gen = atomic_load(&g_iso.gen);
+    if (!atomic_load(&g_iso.child)) return;
     DLOG_ERROR("[isolate] {}: killing the device process", why);
     int k = dv_isolate_kill_child();
     int64_t end = xtc_clock_mono() + ISO_KILL_WAIT_NS;
-    while (k >= 0 && atomic_load(&g_iso.child) == was && xtc_clock_mono() < end)
+    while (k >= 0 && child_still(gen) && xtc_clock_mono() < end)
         (void)xtc_thrd_sleep_ns(10LL * 1000 * 1000);
-    if (atomic_load(&g_iso.child) != was) return;
+    if (!child_still(gen)) return;
     DLOG_ERROR("[isolate] the device process did not end after SIGKILL: the device is lost; exiting");
     davros_log_flush();
     _exit(70);
@@ -1352,12 +1379,20 @@ int dv_isolate_supported(const char **why) {
 
 void dv_isolate_test_fault_arm(void) { atomic_store(&g_iso_fault_armed, 1); }
 
+/* DAVROS_TEST_ISOLATE_DOWN_HOLD_MS: the relay waits this long at
+ * davros.isolate.child_down, so the restarted engine's next step always
+ * reaches iso_call before the relay lets go (tests/e2e_isolate_engine.sh). */
+static void test_down_hold(const char *name, void *user) {
+    (void)name;
+    (void)xtc_thrd_sleep_ns(*(const int64_t *)user);
+}
+
 void dv_isolate_set_engine(xtc_atomic_pid_t *engine_pid, int step_timeout_s) {
     g_iso.step_wait_ns = step_timeout_s > 0 ? step_timeout_s * 1000000000LL + ISO_STEP_SLACK_NS : -1;
     g_iso.engine = engine_pid;
 }
 
-int dv_isolate_kill_child(void) {
+static int isolate_kill_locked(void) {
     xtc_xproc_t *child = (xtc_xproc_t *)atomic_load(&g_iso.child);
     long pid = child ? xtc_xproc_os_pid(child) : -1;
     if (pid <= 0) return 0;
@@ -1377,6 +1412,13 @@ int dv_isolate_kill_child(void) {
     const char *tf = getenv("DAVROS_TEST_FAULT");
     if (!tf || strcmp(tf, "child-stuck") != 0) (void)kill((pid_t)pid, SIGKILL);
     return 1;
+}
+
+int dv_isolate_kill_child(void) {
+    pthread_mutex_lock(&g_iso.kill_mu);   /* the handle (and the unreaped pid) stay valid */
+    int rc = isolate_kill_locked();
+    pthread_mutex_unlock(&g_iso.kill_mu);
+    return rc;
 }
 
 void dv_isolate_stats(int *restarts, int *down) {
@@ -1404,6 +1446,10 @@ const DvBackendOps *dv_isolate_start(const char *name, const DvIsolateModel *m, 
     }
     g_iso.started = 1;
     iso_shm_sweep();
+    static int64_t hold_ns;
+    const char *hold = getenv("DAVROS_TEST_ISOLATE_DOWN_HOLD_MS");
+    if (hold && (hold_ns = atoll(hold) * 1000000LL) > 0)
+        (void)xtc_inject_attach("davros.isolate.child_down", test_down_hold, &hold_ns);
     IsoSpawn *sp = &g_iso.spawn;
     memset(sp, 0, sizeof(*sp));
     snprintf(sp->model_path, sizeof(sp->model_path), "%s", m->model_path);

@@ -11,6 +11,8 @@
 #   - /v1/config counts the device process's restarts;
 #   - /health and /ready answer 200 afterwards;
 #   - the log names how the device process died;
+#   - (once, with the relay held 0.5 s after the death) the queued request
+#     still runs on the next device process;
 #   - SIGTERM drains and the process exits 0;
 #   - no shared step buffer is left in /dev/shm under the server's pid, while
 #     it serves (so a SIGKILL leaves none either), after SIGTERM and after
@@ -145,6 +147,13 @@ if [ -n "${dead:-}" ]; then
         && pass "start-up removes a step buffer a dead server left in /dev/shm" \
         || { fail "start-up left /dev/shm/davros-iso-$dead-7"; rm -f "/dev/shm/davros-iso-$dead-7"; }
 fi
+# The relay held at davros.isolate.child_down: the restarted engine's step
+# for the queued request reaches the proxy while the dead child's relay
+# still runs. The step must wait for the next child without holding what
+# that relay needs to exit (a deadlock: the queued request never came back).
+export DAVROS_TEST_ISOLATE_DOWN_HOLD_MS=500
+one_fault child-abort 'device process died of signal 6'
+unset DAVROS_TEST_ISOLATE_DOWN_HOLD_MS
 one_fault child-segv 'device process died of signal 11'
 one_fault child-hang 'killing the device process' --step-timeout 3
 
