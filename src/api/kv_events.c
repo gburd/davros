@@ -217,15 +217,21 @@ char *kv_events_since(KvEvents *h, long long since, size_t max_bytes, long long 
     jb_raw(&jb, "");
     pthread_mutex_lock(&h->mu);
     long long oldest = h->n ? h->ring[h->head].seq : h->seq + 1;
+    size_t gap_len = 0;
     if (since < h->seq && since + 1 < oldest) {
+        /* The gap moves the subscriber up to the ring, so the next call
+         * resumes there even when no batch fits after it in this one; its
+         * bytes do not count against max_bytes, so one batch always does. */
         char gap[160];
         snprintf(gap, sizeof(gap), "event: gap\ndata: {\"since\":%lld,\"oldest\":%lld}\n\n", since, oldest);
         jb_raw(&jb, gap);
+        gap_len = jb.len;
+        *next = oldest - 1;
     }
     for (int i = 0; i < h->n; i++) {
         const Kept *k = &h->ring[(h->head + i) % KV_EVENTS_KEEP];
         if (k->seq <= since) continue;
-        if (max_bytes && jb.len > 0 && jb.len + strlen(k->sse) > max_bytes) break;
+        if (max_bytes && jb.len > gap_len && jb.len - gap_len + strlen(k->sse) > max_bytes) break;
         jb_raw(&jb, k->sse);
         *next = k->seq;
     }

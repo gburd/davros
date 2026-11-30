@@ -108,6 +108,33 @@ static void gap_and_lost(void) {
     kv_events_free(h);
 }
 
+/* A subscriber behind the ring whose oldest kept batch is bigger than one
+ * write still moves: after the gap event the next call returns that batch
+ * (review C6: it got the gap again and again with next unchanged). Batch 1
+ * is pushed out of the ring; batch 2, the oldest kept, holds 8 blocks
+ * (about 1.2 KB) and the write limit is 200 bytes. */
+static void behind_ring_big_batch_advances(void) {
+    KvEvents *h = kv_events_new(1, 4);
+    int tok[4] = { 1, 2, 3, 4 };
+    for (int i = 0; i < KV_EVENTS_KEEP + 1; i++) {
+        for (int b = 0; b < (i == 1 ? 8 : 1); b++) {
+            KvPoolEvent e = stored((uint64_t)(100 + i * 10 + b), 0, NULL);
+            kv_events_add(h, 0, &e, tok);
+        }
+        kv_events_commit(h, 0, 0);
+    }
+    long long next = 0;
+    char *s = kv_events_since(h, 0, 200, &next);
+    TEST_ASSERT(s && strncmp(s, "event: gap\n", 11) == 0, "the gap comes first");
+    TEST_ASSERT(s && strstr(s, "id: 2\n") && !strstr(s, "id: 3\n") && next == 2,
+                "then the big oldest batch, alone, and next moves to it");
+    free(s);
+    s = kv_events_since(h, next, 200, &next);
+    TEST_ASSERT(s && strncmp(s, "id: 3\n", 6) == 0 && next == 3, "the next call goes on from there");
+    free(s);
+    kv_events_free(h);
+}
+
 /* The snapshot's block set stays a set: a hash stored again after another
  * hash in its probe chain was removed is still one entry (review C8).
  * 2 and 1026 share a slot in a 1024-slot table. */
@@ -160,6 +187,7 @@ int main(void) {
     RUN_TEST(batches_and_resume);
     RUN_TEST(gap_and_lost);
     RUN_TEST(held_set_stays_a_set);
+    RUN_TEST(behind_ring_big_batch_advances);
     RUN_TEST(held_table_under_churn);
     TEST_SUMMARY();
 }

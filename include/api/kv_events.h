@@ -61,8 +61,10 @@ long long kv_events_seq(KvEvents *h);
  * each), into a heap string, at most max_bytes of them (0: no limit).
  * *next is the last sequence written (since when none). When `since` is
  * older than the oldest batch kept, the first event is a gap event
- * ("event: gap"), so the subscriber knows to take a snapshot. NULL out of
- * memory; "" when there is nothing new. */
+ * ("event: gap"), so the subscriber knows to take a snapshot, *next is at
+ * least the sequence before the oldest kept, and the oldest kept batch
+ * follows the gap whatever its size. NULL out of memory; "" when there is
+ * nothing new. */
 char *kv_events_since(KvEvents *h, long long since, size_t max_bytes, long long *next);
 
 /* Every block the engines hold now, as JSON: {"seq": N, "block_size": B,
