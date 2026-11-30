@@ -808,9 +808,11 @@ XTC_SIM_PC  := PKG_CONFIG_PATH=$(XTC_SIM_PREFIX)/lib/pkgconfig pkg-config --stat
 DST_CFLAGS  := -std=c99 -Wall -Wextra -Wpedantic -Iinclude -D_POSIX_C_SOURCE=200809L -g -O1 \
                $(SAN)
 # The objects that include libxtc headers are rebuilt against the sim build
-# (engine) or left out (server, runtime): the rest never see xtc_config.h.
+# (engine) or left out (server, runtime, the --isolate-engine child, whose
+# callers link tests/dst/isolate_stub.c): the rest never see xtc_config.h.
 DST_OBJS    := $(filter-out build/engine/engine.o build/engine/device_worker.o build/api/http_server.o \
-               build/api/conn_io.o build/runtime/xtc_rt.o build/engine/batch_core.o build/cli/batch_cmd.o,$(LIB_OBJS))
+               build/api/conn_io.o build/runtime/xtc_rt.o build/engine/batch_core.o build/cli/batch_cmd.o \
+               build/backend/isolate.o,$(LIB_OBJS))
 
 # Accel support as in the real build (Linux), so the engine's GPU fence
 # waiter parks in xtc_accel_wait_fence on the fake core's fences. A change
@@ -831,7 +833,8 @@ $(XTC_SIM_LIB): $(XTC_SRC)/dist/configure $(XTC_SIM_BUILD)/conf.stamp
 
 # tests/dst/fake_core.c stands in for the batch core: two parts on two
 # devices, two groups, no model.
-DST_XTC_SRCS := src/engine/engine.c src/engine/device_worker.c src/api/conn_io.c tests/dst/fake_core.c
+DST_XTC_SRCS := src/engine/engine.c src/engine/device_worker.c src/api/conn_io.c tests/dst/fake_core.c \
+                tests/dst/isolate_stub.c
 
 $(DST_BUILD)/engine_bug%: tests/dst/engine.c $(DST_XTC_SRCS) $(XTC_SIM_LIB) FORCE_DST_OBJS
 	$(CC) $(DST_CFLAGS) $$($(XTC_SIM_PC) --cflags xtc-sim) $(if $(filter-out 0,$*),-DDAVROS_DST_INJECT_BUG=$*) \
