@@ -3252,8 +3252,7 @@ typedef struct {
     char path[256];
     char *body;          /* pointer into recv_buf or separately allocated */
     size_t body_len;
-    int  content_length; /* from Content-Length header, -1 if not present */
-    int  is_chunked;
+    long long content_length; /* from Content-Length header, -1 if not present */
     char origin[256];
     char authorization[512];
     char content_type[128];
@@ -3276,11 +3275,51 @@ static void copy_header_value(const char *p, char *dst, size_t dst_cap) {
     dst[i] = '\0';
 }
 
+/* A Content-Length value (RFC 9110 8.6): one decimal number, no sign and
+ * no list, with optional blanks around it. Returns the length, -1 when it
+ * is not such a number, or -2 when it is above HTTP_MAX_BODY_BYTES. */
+static long long parse_content_length(const char *v) {
+    while (*v == ' ' || *v == '\t') v++;
+    if (*v < '0' || *v > '9') return -1;
+    long long n = 0;
+    for (; *v >= '0' && *v <= '9'; v++)
+        if (n <= HTTP_MAX_BODY_BYTES) n = n * 10 + (*v - '0');   /* stops growing past the cap */
+    while (*v == ' ' || *v == '\t') v++;
+    if (*v != '\r' && *v != '\n') return -1;
+    return n > HTTP_MAX_BODY_BYTES ? -2 : n;
+}
+
+/* Where the head (request line and headers) of buf[0..total) ends: one
+ * past the empty line after the last header. A line ends in \n, with or
+ * without a \r before it, here and in http_parse alike. Returns the head's
+ * length, 0 while it is not all in, or -1 when it holds a NUL byte or a \r
+ * that does not end a line (RFC 9112 2.2). *scan is where the next call on
+ * the same buffer starts (0 the first time), so a head that arrives in many
+ * reads is looked at once. */
+static long head_length(const char *buf, size_t total, size_t *scan) {
+    size_t i = *scan;
+    for (; i < total; i++) {
+        if (buf[i] == '\0' || (buf[i] == '\r' && i + 1 < total && buf[i + 1] != '\n')) return -1;
+        if (buf[i] != '\n') continue;
+        if (i + 1 < total && buf[i + 1] == '\n') return (long)(i + 2);
+        if (i + 2 < total && buf[i + 1] == '\r' && buf[i + 2] == '\n') return (long)(i + 3);
+    }
+    *scan = i > 2 ? i - 2 : 0;   /* a line end split across reads is looked at again */
+    return 0;
+}
+
 /*
- * Parse a minimal HTTP/1.1 request from a NUL-terminated buffer.
- * Returns 1 on success, 0 on parse failure.
+ * Parses the head of a request (head_length bytes of a NUL-terminated
+ * buffer), the one parse that both frames the request and feeds its
+ * handler. Returns 0, or the status to refuse it with: 400 for a malformed
+ * request line or header line (no colon, blanks in or before the name, an
+ * obs-fold continuation), a Content-Length that is not a number or two
+ * that differ (RFC 9112 6.3); 413 for a Content-Length above
+ * HTTP_MAX_BODY_BYTES; 501 for any Transfer-Encoding, since request bodies
+ * other than Content-Length ones are not read. The body itself is not
+ * looked at (req->body is set by the caller).
  */
-static int http_parse(const char *buf, size_t buf_len, HttpRequest *req) {
+static int http_parse(const char *buf, HttpRequest *req) {
     memset(req, 0, sizeof(*req));
     req->content_length = -1;
 
@@ -3289,14 +3328,14 @@ static int http_parse(const char *buf, size_t buf_len, HttpRequest *req) {
     size_t i = 0;
     while (*p && *p != ' ' && i < sizeof(req->method) - 1) req->method[i++] = *p++;
     req->method[i] = '\0';
-    if (*p != ' ') return 0;
+    if (*p != ' ') return 400;
     p++;
 
     /* Path */
     i = 0;
-    while (*p && *p != ' ' && *p != '\r' && i < sizeof(req->path) - 1) req->path[i++] = *p++;
+    while (*p && *p != ' ' && *p != '\r' && *p != '\n' && i < sizeof(req->path) - 1) req->path[i++] = *p++;
     req->path[i] = '\0';
-    if (*p != ' ') return 0;
+    if (*p != ' ') return 400;
     req->http11 = strncmp(p + 1, "HTTP/1.", 7) == 0 && p[8] >= '1' && p[8] <= '9';
 
     /* Skip to end of request line */
@@ -3305,13 +3344,17 @@ static int http_parse(const char *buf, size_t buf_len, HttpRequest *req) {
 
     /* Parse headers until blank line */
     while (*p) {
-        if (*p == '\r' && *(p+1) == '\n') { p += 2; break; }
-        if (*p == '\n') { p++; break; }
+        if (*p == '\r' && *(p+1) == '\n') break;
+        if (*p == '\n') break;
+        /* name ":" value, the name a run of non-blank characters. */
+        size_t name = strcspn(p, ": \t\r\n");
+        if (name == 0 || p[name] != ':') return 400;
 
         if (strncasecmp(p, "content-length:", 15) == 0) {
-            const char *v = p + 15;
-            while (*v == ' ') v++;
-            req->content_length = atoi(v);
+            long long n = parse_content_length(p + 15);
+            if (n == -2) return 413;
+            if (n < 0 || (req->content_length >= 0 && n != req->content_length)) return 400;
+            req->content_length = n;
         } else if (strncasecmp(p, "origin:", 7) == 0) {
             copy_header_value(p + 7, req->origin, sizeof(req->origin));
             req->has_origin = 1;
@@ -3332,48 +3375,23 @@ static int http_parse(const char *buf, size_t buf_len, HttpRequest *req) {
         } else if (strncasecmp(p, "last-event-id:", 14) == 0) {
             copy_header_value(p + 14, req->last_event_id, sizeof(req->last_event_id));
         } else if (strncasecmp(p, "transfer-encoding:", 18) == 0) {
-            req->is_chunked = 1;   /* a body this server does not read */
+            return 501;
         }
         /* Skip to next line */
         while (*p && *p != '\n') p++;
         if (*p) p++;
     }
-
-    /* Body starts at p */
-    req->body = (char *)p;
-    req->body_len = (buf_len > (size_t)(p - buf))
-                    ? buf_len - (size_t)(p - buf) : 0;
-
-    return 1;
+    return 0;
 }
 
-/* Whether buf[0..total) (NUL-terminated) holds a whole request: its headers
- * and the Content-Length bytes of body after them (none without the
- * header). Returns 1 with *end the request's length, 0 when more must be
- * read, or -1 when the body is larger than HTTP_MAX_BODY_BYTES. */
-static int request_complete(const char *buf, size_t total, size_t *end) {
-    const char *hdrs_end = strstr(buf, "\r\n\r\n");
-    size_t sep = 4;
-    if (!hdrs_end) { hdrs_end = strstr(buf, "\n\n"); sep = 2; }
-    if (!hdrs_end) return 0;
-    size_t header_end = (size_t)(hdrs_end - buf) + sep;
-    const char *cl = strcasestr(buf, "content-length:");
-    long content_length = cl && cl < hdrs_end ? atol(cl + 15) : 0;
-    if (content_length > HTTP_MAX_BODY_BYTES) return -1;
-    /* No Content-Length: no body expected (GET/HEAD/OPTIONS and bodyless
-     * POST); the request ends with its headers (2026-07-15: reading on
-     * blocked forever). */
-    if (content_length < 0) content_length = 0;
-    if (total < header_end + (size_t)content_length) return 0;
-    *end = header_end + (size_t)content_length;
-    return 1;
-}
-
-/* Reads the whole request (headers + body), after any bytes a previous
- * request read past its end. Returns the buffer (NUL-terminated at the
- * request's end, *total its length; bytes after it go to Conn.extra) or
- * NULL after answering 413 or giving up (EOF, deadline). */
-static char *read_request(Conn *c, size_t *total_out) {
+/* Reads one request, after any bytes a previous request read past its
+ * end: the head, parsed once by http_parse into *req, then the
+ * Content-Length bytes of body it names (none without the header). Returns
+ * the buffer (NUL-terminated at the request's end, req->body into it; bytes
+ * after it go to Conn.extra), or NULL after answering 400, 413 or 501
+ * (the connection then closes: what follows cannot be framed) or giving up
+ * (EOF, deadline). */
+static char *read_request(Conn *c, HttpRequest *req) {
     size_t cap = HTTP_RECV_BUF, total = 0, end = 0;
     while (cap < c->extra_len + 1024) cap *= 2;
     char *buf = (char *)req_alloc(c, cap);
@@ -3387,11 +3405,23 @@ static char *read_request(Conn *c, size_t *total_out) {
     c->extra = NULL;
     c->extra_len = 0;
     int64_t dl = io_deadline(c->ctx);
-    int done = 0;
-    while ((done = request_complete(buf, total, &end)) == 0) {
+    long head = 0;
+    size_t scan = 0;
+    int status = 0;
+    for (;;) {
+        if (!head) {
+            head = head_length(buf, total, &scan);
+            if (head < 0) { status = 400; break; }
+            if (head > 0) {
+                status = http_parse(buf, req);
+                if (status) break;
+                end = (size_t)head + (size_t)(req->content_length > 0 ? req->content_length : 0);
+            }
+        }
+        if (head && total >= end) break;
         if (cap - total < 1024) {
             size_t new_cap = cap * 2;
-            if (new_cap > HTTP_MAX_BODY_BYTES + 8192) { done = -1; break; }
+            if (new_cap > HTTP_MAX_BODY_BYTES + 8192) { status = 413; break; }
             char *nb = (char *)req_alloc(c, new_cap);   /* an mctx has no realloc */
             if (!nb) return NULL;
             memcpy(nb, buf, total + 1);
@@ -3404,37 +3434,32 @@ static char *read_request(Conn *c, size_t *total_out) {
         total += (size_t)n;
         buf[total] = '\0';
     }
-    if (done < 0) {
-        send_error(c, 413, "Request body too large");
+    if (status) {
+        send_error(c, status, status == 413 ? "Request body too large"
+                              : status == 501 ? "Transfer-Encoding request bodies are not supported; "
+                                                "send Content-Length"
+                                              : "Malformed HTTP request");
         return NULL;
     }
     keep_extra(c, buf + end, total - end);
     buf[end] = '\0';
-    *total_out = end;
+    req->body = buf + head;
+    req->body_len = end - (size_t)head;
     return buf;
 }
 
 static void handle_connection(Conn *c) {
     ApiContext *ctx = c->ctx;
-    size_t total = 0;
-    char *recv_buf = read_request(c, &total);   /* owned by c (freed when the proc exits) */
-    if (!recv_buf) return;
+    HttpRequest req;
+    if (!read_request(c, &req)) return;   /* the buffer is c's (freed when the proc exits) */
     /* The request is in: from here the shutdown drain waits for this proc. */
     (void)xtc_pg_unsubscribe(xtc_app_registry(ctx->app), REQ_GROUP_READING, xtc_self());
 
-    HttpRequest req;
-    if (!http_parse(recv_buf, total, &req)) {
-        send_error(c, 400, "Malformed HTTP request");
-        return;
-    }
     /* Keep-alive (HTTP/1.1's default, an HTTP/1.0 client's opt-in) while
-     * the connection has requests left and the server is not stopping. A
-     * request with a Transfer-Encoding body is answered and closed: its
-     * body was not read, so the next request's start is not known. */
+     * the connection has requests left and the server is not stopping. */
     const ServerConfig *scfg = &ctx->server_config;
-    c->keep = (req.http11 ? !req.conn_close : req.conn_keep) && !req.is_chunked &&
-              scfg->keepalive_timeout_s > 0 && c->served + 1 < scfg->keepalive_requests &&
-              atomic_load(&ctx->running) && !atomic_load(&ctx->engine.shutdown);
+    c->keep = (req.http11 ? !req.conn_close : req.conn_keep) && scfg->keepalive_timeout_s > 0 &&
+              c->served + 1 < scfg->keepalive_requests && atomic_load(&ctx->running) && !atomic_load(&ctx->engine.shutdown);
 
     /* ── CORS + auth gate (applied ahead of dispatch; /health always open) ── */
     char extra_headers[512];

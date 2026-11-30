@@ -745,6 +745,75 @@ static void keep_alive_pipelined(void) {
     api_server_stop(&CTX);
 }
 
+/* Writes req on a new connection and reads to EOF (3 s at most) into buf.
+ * Returns 1 when the server closed the connection. */
+static int raw_exchange(const char *req, char *buf, size_t cap) {
+    size_t len = 0;
+    buf[0] = '\0';
+    int fd = dial();
+    if (fd < 0) return 0;
+    int eof = cli_write(fd, req, strlen(req)) == (long)strlen(req) && read_until(fd, buf, cap, &len, NULL, 3000);
+    cli_close(fd);
+    return eof;
+}
+
+/* Request framing (RFC 9112 6.3): one parser decides where a request ends
+ * and what its headers say, so a pipelined next request starts where the
+ * handler's body ends. A Content-Length that is not digits, two that
+ * differ, or a Transfer-Encoding is refused and the connection closed, and
+ * the request after it is never served; a bare \n ends a line wherever
+ * \r\n does. */
+static void request_framing(void) {
+    server_up(5LL * 1000 * 1000 * 1000, 2);
+    static char buf[1 << 16];
+    const char *next = "GET /health HTTP/1.1\r\nHost: x\r\n\r\n";
+    static const struct { const char *cl; const char *status; } bad[] = {
+        { "Content-Length: 0\r\nContent-Length: 33", "400" },
+        { "Content-Length: +33", "400" },
+        { "Content-Length: 33abc", "400" },
+        { "Content-Length: -1", "400" },
+        { "Content-Length: 33, 34", "400" },
+        { "Content-Length : 34", "400" },
+        { "Content-Length: 2147483648", "413" },
+        { "Transfer-Encoding: chunked\r\nContent-Length: 33", "501" },
+        { "Transfer-Encoding: chunked", "501" },
+    };
+    char req[1024], what[160];
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        /* The body is the next request's bytes, so a server that framed
+         * this one by another length would answer /health too. */
+        snprintf(req, sizeof(req), "POST /v1/completions HTTP/1.1\r\nHost: x\r\n%s\r\n\r\n%s%s", bad[i].cl,
+                 next, next);
+        char want[32];
+        snprintf(want, sizeof(want), "HTTP/1.1 %s", bad[i].status);
+        int eof = raw_exchange(req, buf, sizeof(buf));
+        snprintf(what, sizeof(what), "\"%s\": %s, closed, nothing else served", bad[i].cl, bad[i].status);
+        TEST_ASSERT(eof && strncmp(buf, want, strlen(want)) == 0 && count_of(buf, "HTTP/1.1 ") == 1, what);
+        if (!(eof && strncmp(buf, want, strlen(want)) == 0)) printf("    got %.200s\n", buf);
+    }
+    const char *body = "{\"prompt\":\"short\",\"max_tokens\":3}";
+    static const char *good[] = {
+        "Content-Length: 33\r\nContent-Length: 33",         /* equal duplicates: one value */
+        "X-Note: content-length: 0\r\nContent-Length: 33",  /* the name, not a value's text */
+        "Content-Length: 033",
+    };
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        snprintf(req, sizeof(req), "POST /v1/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\n%s\r\n\r\n%s",
+                 good[i], body);
+        int eof = raw_exchange(req, buf, sizeof(buf));
+        snprintf(what, sizeof(what), "\"%s\": one 200 with the body's completion", good[i]);
+        TEST_ASSERT(eof && strncmp(buf, "HTTP/1.1 200", 12) == 0 && strstr(buf, "\"text\":\" x x x\"") &&
+                    count_of(buf, "HTTP/1.1 ") == 1, what);
+    }
+    /* Line ends: a request whose headers end in \n\n, pipelined before one
+     * that ends in \r\n\r\n, is two requests. */
+    snprintf(req, sizeof(req), "GET /health HTTP/1.1\nHost: x\n\nGET /health HTTP/1.1\r\nHost: x\r\n"
+             "Connection: close\r\n\r\n");
+    int eof = raw_exchange(req, buf, sizeof(buf));
+    TEST_ASSERT(eof && count_of(buf, "HTTP/1.1 200") == 2, "\\n\\n then \\r\\n\\r\\n: two requests, both answered");
+    api_server_stop(&CTX);
+}
+
 /* At --max-connections (2), a kept-alive connection waiting for its next
  * request is closed for a new client, which is answered at once instead of
  * after --timeout-keep-alive (30 s here); a connection that has not sent its
@@ -803,6 +872,7 @@ int main(void) {
     RUN_TEST(responses_ids_unguessable);
     RUN_TEST(keep_alive_pipelined);
     RUN_TEST(keep_alive_idle_gives_way);
+    RUN_TEST(request_framing);
     davros_rt_shutdown();
     TEST_SUMMARY();
 }
