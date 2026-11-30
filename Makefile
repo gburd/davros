@@ -796,7 +796,8 @@ run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS) $(if $(filter 1,$(VULKAN)),$(VK_M
 # group per call, which starves a group in the runs without fences, with two groups only
 # (three or more rotate through every group), so it runs with DST_SHAPE=2x2; bug 11: the queue
 # ignores "priority"; bug 12: kick_device tries the first two groups only, so a third group's
-# jobs never finish); bug 7 is in
+# jobs never finish; bug 13: the hang watchdog times an exclusive job
+# from its submit and ignores its progress); bug 7 is in
 # tests/dst/fake_core.c (a preempted job is dropped).
 DST_SEEDS   ?= 200
 # Outside build/: ensure_variant wipes build/ on a variant switch, and the
@@ -872,7 +873,7 @@ check-dst: $(DST_BUILD)/engine_bug0
 check-eval: release
 	bash tests/check_eval.sh $(EVAL)
 
-DST_BUGS := 1 2 3 4 5 6 7 8 9 10 11 12
+DST_BUGS := 1 2 3 4 5 6 7 8 9 10 11 12 13
 check-dst-bugs: $(XTC_SIM_LIB)
 	@for b in $(DST_BUGS); do \
 	    $(MAKE) --no-print-directory $(DST_BUILD)/engine_bug$$b >/dev/null || exit 1; \

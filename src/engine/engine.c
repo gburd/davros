@@ -48,6 +48,7 @@
 #define DST_BUG_KICK_PER_CALL     10   /* kick_device rotates its first group per call, not per submit */
 #define DST_BUG_PRIORITY_IGNORED  11   /* queue_push appends at the tail whatever the priority */
 #define DST_BUG_TWO_GROUPS        12   /* kick_device tries groups 0 and 1 only (N groups, 5.6) */
+#define DST_BUG_PROGRESS_IGNORED  13   /* the hang watchdog times an exclusive job from its submit */
 
 /* Decision sites (ROADMAP Stage 2.6, 2026-11-11). Each is an xtc_inject
  * point (tests attach a callback: a fault, a delay, a kill of this proc) and
@@ -445,11 +446,14 @@ static void ft_report(void) {
 static int dev_submit(Engine *e, int d, int kind, int g, void (*fn)(void *), void *arg) {
     EngineShared *sh = e->sh;
     uint64_t tag = ENGINE_TAG(e->tag_seq + 1, d);
+    /* The submit time (the hang watchdog's start), read before the
+     * hand-off: the device thread may run the job before the call returns
+     * (tests/dst runs it there, at the davros.device.submitted point). */
+    int64_t now = xtc_clock_mono();
     if (device_worker_submit(sh->device[d], fn, arg, xtc_self(), tag) != 0) {
         e->submit_failed = 1;
         return -1;
     }
-    int64_t now = xtc_clock_mono();
     e->tag_seq++;
     e->dev[d].busy = 1;
     e->dev[d].kind = kind;
@@ -1063,7 +1067,7 @@ void engine_default_on_hang(EngineShared *sh, int64_t ran_ns) {
  * when that is later, so the watchdog times a forward pass, not a request. */
 static int64_t device_work_since(const Engine *e, int d) {
     int64_t since = e->dev[d].since;
-    if (since && e->dev[d].kind == DJ_EXCLUSIVE && e->running_exclusive) {
+    if (since && e->dev[d].kind == DJ_EXCLUSIVE && e->running_exclusive && !DAVROS_DST_BUG(DST_BUG_PROGRESS_IGNORED)) {
         int64_t p = (int64_t)atomic_load(&e->running_exclusive->progress_ns);
         if (p > since) since = p;
     }

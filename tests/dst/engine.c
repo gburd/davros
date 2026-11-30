@@ -52,7 +52,15 @@
  *   I8 a batched request answered DONE that ran to its length got all its
  *      pieces (a REJECTED one, after a restart, may lose the last ones);
  *   I9 no GPU stage was collected, or reset away, before its fence was due
- *      (the GPU fence path, below).
+ *      (the GPU fence path, below);
+ *   I10 in the watchdog runs (watchdog_run: about a quarter of the
+ *      one-engine seeds; with two engines one engine's 300 ms pieces would
+ *      age the other's in-flight step on the shared virtual clock) no hang
+ *      was reported: the engines have step_timeout_s 1, and every
+ *      piece of an exclusive job takes 300 ms of virtual time and reports
+ *      progress (engine_job_progress, as generate_ex does after a forward
+ *      pass), so a 30-piece job runs 9 s while each step stays under the
+ *      limit. Planted bug 13 (the watchdog times the whole job) breaks it.
  *
  * The GPU fence path (2026-11-19, libxtc 2.2.0): the engine runs as in the
  * server with a loop for its fence waiter (EngineShared.loop), so in about
@@ -239,6 +247,31 @@ static void req_free(EngineJob *job) {
  * (device threads; read after the workers are joined). */
 static long long g_excl_runs, g_excl_mid_stops;
 
+/* Watchdog runs: virtual time each exclusive piece takes, and the hangs the
+ * engines reported (their on_hang). */
+#define WATCHDOG_PIECE_NS (300LL * 1000 * 1000)
+static int g_watchdog;
+static atomic_int g_hangs;
+static int g_watchdog_runs;
+static long long g_hang_ran_ns;
+
+static void count_hang(EngineShared *sh, int64_t ran_ns) {
+    (void)sh;
+    atomic_fetch_add(&g_hangs, 1);
+    g_hang_ran_ns = (long long)ran_ns;
+}
+
+/* About a quarter of the seeds, from a hash of the seed (not an APP draw,
+ * so the other runs' draws stay where they were; the salt picks none of
+ * the seeds docs/ai/mistakes.md names). */
+static int watchdog_run(uint64_t seed) {
+    uint64_t h = (seed ^ 0x57E9ULL) * 0x9E3779B97F4A7C15ULL;
+    h ^= h >> 31;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 29;
+    return (h & 3) == 0;
+}
+
 /* Device work for one exclusive job (a device thread): its pieces,
  * stopping when the engine cancels it. At piece cancel_at the request's
  * cancel lands: job->cancel is set as cancel_job() sets it for a running
@@ -257,6 +290,10 @@ static void run_exclusive(EngineJob *job, void *ud) {
             break;
         }
         job->stats.completion_tokens++;
+        if (g_watchdog) {
+            xtc_sim_clock_advance(WATCHDOG_PIECE_NS);   /* the forward pass this piece stands for */
+            engine_job_progress(job);
+        }
     }
 }
 
@@ -489,6 +526,12 @@ static RunResult run_one(uint64_t seed) {
     E[0].max_waiting = (int)draw(6);                  /* 0 = 429 when busy */
     E[0].queue_timeout_s = 1 + (int)draw(3);
     E[0].run_exclusive = run_exclusive;
+    g_watchdog = g_n_eng == 1 && watchdog_run(seed);
+    atomic_store(&g_hangs, 0);
+    if (g_watchdog) {
+        E[0].step_timeout_s = 1;
+        E[0].on_hang = count_hang;
+    }
     for (int k = 1; k < g_n_eng; k++) {
         E[k] = E[0];
         E[k].reg_name = ENG_NAME[k];
@@ -652,6 +695,13 @@ static RunResult run_one(uint64_t seed) {
                  atomic_load(&fake_core_early_fences));
         goto out;
     }
+    if (g_watchdog && atomic_load(&g_hangs)) {
+        snprintf(res.why, sizeof(res.why), "I10: %d hangs reported for exclusive jobs that progressed "
+                 "(the last after %.3f s; %d engine%s, kills %d, fenced %d)", atomic_load(&g_hangs),
+                 (double)g_hang_ran_ns / 1e9, g_n_eng, g_n_eng > 1 ? "s" : "", atomic_load(&g_kills_hit),
+                 fake_core_fence_on);
+        goto out;
+    }
     if (atomic_load(&fake_core_violations)) {
         snprintf(res.why, sizeof(res.why), "I7: the fake core saw %d contract breaches",
                  atomic_load(&fake_core_violations));
@@ -696,6 +746,7 @@ static RunResult run_one(uint64_t seed) {
 out:
     g_two_engine_runs += g_n_eng > 1;
     g_shape_runs[g_n_dev][g_n_grp]++;
+    g_watchdog_runs += g_watchdog;
     for (int k = 0; k < g_n_eng; k++) g_preemptions += batch_core_preemptions(E[k].core);
     g_paged_runs += bo.kv_budget_tokens > 0;
     g_fenced_runs += fake_core_fence_on;
@@ -734,7 +785,7 @@ int main(int argc, char **argv) {
         if (a.fp != last) distinct++;
         last = a.fp;
     }
-    printf("=== %d seeds passed (I1-I9 hold, replays identical), %d distinct schedules ===\n", n, distinct);
+    printf("=== %d seeds passed (I1-I10 hold, replays identical), %d distinct schedules ===\n", n, distinct);
     printf("  device workers (cpu0, gpu0 threads): %lld jobs\n", g_device_jobs);
     printf("  GPU fence path: %d of %d runs fenced, %lld stages in flight, %lld fence waiters killed\n",
            g_fenced_runs, n, fake_core_fences, g_waiter_kills);
@@ -744,6 +795,8 @@ int main(int argc, char **argv) {
     for (int p = 2; p <= MAX_DEV; p++)
         for (int g = 2; g <= p; g++) printf(" %dx%d %d", p, g, g_shape_runs[p][g]);
     printf("\n");
+    printf("  hang watchdog: %d of %d runs with step_timeout_s 1 and 300 ms exclusive pieces\n",
+           g_watchdog_runs, n);
     printf("  paged KV: %d runs with a pool for 3 of 8 requests, %lld preemptions\n", g_paged_runs, g_preemptions);
     for (int k = 0; k < N_SITES; k++)
         printf("  buggify %-24s reached %d times, taken %d\n", SITES[k], g_site_reached[k], g_site_taken[k]);
