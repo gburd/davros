@@ -41,8 +41,15 @@ struct KvEvents {
 
 static size_t slot_of(uint64_t h, size_t cap) { return (size_t)(h ^ (h >> 29)) & (cap - 1); }
 
-static int held_grow(Engine *e) {
-    size_t cap = e->cap ? e->cap * 2 : 1024;
+/* Rebuilds the table, dropping the removed slots, at a size taken from
+ * the live count: at least four slots per block held, 1024 at least. So
+ * under churn (blocks stored and evicted while the count held stays put)
+ * the table stays proportional to the blocks held, not to the removals
+ * ever seen, and so does the snapshot's walk under the mutex the engine
+ * takes. */
+static int held_rehash(Engine *e) {
+    size_t cap = 1024;
+    while (cap < 4 * (e->n + 1)) cap *= 2;
     Held *t = (Held *)calloc(cap, sizeof(Held));
     if (!t) return -1;
     for (size_t i = 0; i < e->cap; i++) {
@@ -63,7 +70,7 @@ static int held_grow(Engine *e) {
  * the first removed slot on the way is reused only when h is absent. */
 static void held_put(Engine *e, uint64_t h, uint64_t parent, uint64_t lora) {
     if (h < 2) return;
-    if ((e->n + e->dead + 1) * 2 > e->cap && held_grow(e) != 0) return;
+    if ((e->n + e->dead + 1) * 2 > e->cap && held_rehash(e) != 0) return;
     size_t j = slot_of(h, e->cap), reuse = e->cap;
     for (; e->t[j].hash && e->t[j].hash != h; j = (j + 1) & (e->cap - 1))
         if (e->t[j].hash == 1 && reuse == e->cap) reuse = j;
@@ -220,6 +227,14 @@ char *kv_events_since(KvEvents *h, long long since, size_t max_bytes, long long 
     }
     pthread_mutex_unlock(&h->mu);
     return jb_finish(&jb);
+}
+
+size_t kv_events_table_slots(KvEvents *h, int engine) {
+    if (!h || engine < 0 || engine >= h->n_engines) return 0;
+    pthread_mutex_lock(&h->mu);
+    size_t n = h->eng[engine].cap;
+    pthread_mutex_unlock(&h->mu);
+    return n;
 }
 
 char *kv_events_snapshot(KvEvents *h) {

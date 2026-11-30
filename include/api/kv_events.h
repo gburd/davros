@@ -71,4 +71,8 @@ char *kv_events_since(KvEvents *h, long long since, size_t max_bytes, long long 
  * misses nothing. Heap; NULL out of memory. */
 char *kv_events_snapshot(KvEvents *h);
 
+/* Slots in engine's table of held blocks (what the snapshot walks): about
+ * four per block held, never fewer than 1024. */
+size_t kv_events_table_slots(KvEvents *h, int engine);
+
 #endif /* DAVROS_API_KV_EVENTS_H */

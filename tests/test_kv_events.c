@@ -127,10 +127,34 @@ static void held_set_stays_a_set(void) {
     kv_events_free(h);
 }
 
+/* Churn: 100 blocks held while 200000 are stored and removed. The table
+ * the snapshot walks stays sized to the 100, not to the removals (review
+ * C4: it doubled with every table's worth of tombstones). */
+static void held_table_under_churn(void) {
+    KvEvents *h = kv_events_new(1, 4);
+    for (int i = 0; i < 200100; i++) {
+        KvPoolEvent e = stored((uint64_t)(1000 + i), 0, NULL);
+        kv_events_add(h, 0, &e, NULL);
+        if (i < 100) continue;
+        KvPoolEvent r = removed((uint64_t)(1000 + i - 100));
+        kv_events_add(h, 0, &r, NULL);
+        if (i % 4096 == 0) kv_events_commit(h, 0, 0);
+    }
+    kv_events_commit(h, 0, 0);
+    TEST_ASSERT(kv_events_table_slots(h, 0) <= 1024, "the table holds 1024 slots for 100 blocks");
+    char *snap = kv_events_snapshot(h);
+    int n = 0;
+    for (const char *p = snap ? strstr(snap, "[[") : NULL; p; p = strstr(p + 1, "],[")) n++;
+    TEST_ASSERT_EQ(n, 100, "and the snapshot lists the 100");
+    free(snap);
+    kv_events_free(h);
+}
+
 int main(void) {
     printf("=== KV block events (api/kv_events) ===\n");
     RUN_TEST(batches_and_resume);
     RUN_TEST(gap_and_lost);
     RUN_TEST(held_set_stays_a_set);
+    RUN_TEST(held_table_under_churn);
     TEST_SUMMARY();
 }
