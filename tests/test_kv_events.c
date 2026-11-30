@@ -166,6 +166,43 @@ static void behind_ring_big_batch_advances(void) {
     kv_events_free(h);
 }
 
+/* A pool of two blocks stands in for the engine's (each_fake lists them). */
+static int each_fake(void *src, KvPoolBlockFn fn, void *ud) {
+    const uint64_t *held = (const uint64_t *)src;
+    KvKey k;
+    memset(&k, 0, sizeof(k));
+    for (int i = 0; i < 2; i++) fn(ud, held[i], i ? held[0] : 0, k);
+    return 2;
+}
+
+/* After the pool's ring wrapped, the hub's set is the pool's again (review
+ * C1: it kept the blocks whose removal was dropped, and missed the ones
+ * whose store was, for good). Here the hub saw 7 stored; the pool holds 8
+ * and 9; a resync with lost unchanged does nothing. */
+static void lost_resyncs_from_pool(void) {
+    KvEvents *h = kv_events_new(1, 4, 0);
+    int tok[4] = { 1, 2, 3, 4 };
+    static const uint64_t pool[2] = { 8, 9 };
+    KvPoolEvent e = stored(7, 0, NULL);
+    kv_events_add(h, 0, &e, tok);
+    kv_events_resync(h, 0, 0, each_fake, (void *)pool);
+    kv_events_commit(h, 0, 0);
+    char *snap = kv_events_snapshot(h);
+    TEST_ASSERT(snap && strstr(snap, "\"blocks\":[[7,null,null]]}"), "nothing lost: the hub's own set");
+    free(snap);
+    kv_events_resync(h, 0, 3, each_fake, (void *)pool);
+    kv_events_commit(h, 0, 3);
+    snap = kv_events_snapshot(h);
+    TEST_ASSERT(snap && !strstr(snap, "[7,") && strstr(snap, "[8,null,null]") && strstr(snap, "[9,8,null]"),
+                "events lost: the pool's blocks, with their parents");
+    free(snap);
+    long long next = 0;
+    char *s = kv_events_since(h, 1, 0, &next);
+    TEST_ASSERT(s && strstr(s, "\"lost\":true"), "and the batch says lost");
+    free(s);
+    kv_events_free(h);
+}
+
 /* The snapshot's block set stays a set: a hash stored again after another
  * hash in its probe chain was removed is still one entry (review C8).
  * 2 and 1026 share a slot in a 1024-slot table. */
@@ -220,6 +257,7 @@ int main(void) {
     RUN_TEST(held_set_stays_a_set);
     RUN_TEST(behind_ring_big_batch_advances);
     RUN_TEST(foreign_ids_get_a_gap);
+    RUN_TEST(lost_resyncs_from_pool);
     RUN_TEST(held_table_under_churn);
     TEST_SUMMARY();
 }

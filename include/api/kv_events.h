@@ -57,6 +57,16 @@ void      kv_events_free(KvEvents *h);
 void kv_events_add(KvEvents *h, int engine, const KvPoolEvent *e, const int *tokens);
 void kv_events_commit(KvEvents *h, int engine, long long lost);
 
+/* When lost (the pool's events_lost) grew since the last commit, so the
+ * hub missed events: replaces engine's set of held blocks with the pool's
+ * own, which each(src, fn, ud) lists by calling fn for every block it holds
+ * (as batch_core_kv_blocks_each does); otherwise does nothing. Call it on
+ * the engine proc, where the pool is quiet, after the events are added and
+ * before kv_events_commit sends the lost batch, so a subscriber that reads
+ * the snapshot after that batch gets the pool's state. */
+void kv_events_resync(KvEvents *h, int engine, long long lost,
+                      int (*each)(void *src, KvPoolBlockFn fn, void *ud), void *src);
+
 /* The newest sequence number (seq_base: none yet). */
 long long kv_events_seq(KvEvents *h);
 

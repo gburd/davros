@@ -243,6 +243,24 @@ char *kv_events_since(KvEvents *h, long long since, size_t max_bytes, long long 
     return jb_finish(&jb);
 }
 
+typedef struct { Engine *g; } Resync;
+
+static void resync_block(void *ud, uint64_t hash, uint64_t parent_hash, KvKey key) {
+    held_put(((Resync *)ud)->g, hash, parent_hash, key.lora);
+}
+
+void kv_events_resync(KvEvents *h, int engine, long long lost,
+                      int (*each)(void *src, KvPoolBlockFn fn, void *ud), void *src) {
+    if (!h || engine < 0 || engine >= h->n_engines || !each) return;
+    pthread_mutex_lock(&h->mu);
+    Engine *g = &h->eng[engine];
+    if (lost <= g->lost) { pthread_mutex_unlock(&h->mu); return; }
+    held_clear(g);
+    Resync r = { g };
+    (void)each(src, resync_block, &r);
+    pthread_mutex_unlock(&h->mu);
+}
+
 size_t kv_events_table_slots(KvEvents *h, int engine) {
     if (!h || engine < 0 || engine >= h->n_engines) return 0;
     pthread_mutex_lock(&h->mu);

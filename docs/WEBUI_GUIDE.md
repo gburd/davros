@@ -413,7 +413,8 @@ one that resumes with a sequence this process never issued (sequences start at t
 time in microseconds, so an id from before a restart is one of them). `since` must be a whole
 number (400 otherwise). A
 batch with `"lost": true` means the server dropped events, so the client should read
-`/v1/kv_blocks` again. A request's `session_id` (or `X-Session-ID` header) is named on the blocks it
+`/v1/kv_blocks` again (the server rebuilds that list from the cache itself before it sends the
+batch). A request's `session_id` (or `X-Session-ID` header) is named on the blocks it
 stores and keeps its session on one engine with `--engines N`. Needs `--parallel` 2 or more; behind
 `--api-key` like the other routes.
 

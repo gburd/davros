@@ -4601,14 +4601,22 @@ static void kv_event_fwd(void *ud, const KvPoolEvent *e, const int *tokens) {
     kv_events_add(f->hub, f->engine, e, tokens);
 }
 
+static int core_blocks_each(void *core, KvPoolBlockFn fn, void *ud) {
+    return batch_core_kv_blocks_each((const BatchCore *)core, fn, ud);
+}
+
 /* --kv-events: on the engine proc, between steps (EngineShared.on_kv_events):
- * the pool's new block events go to the hub as one batch. */
+ * the pool's new block events go to the hub as one batch. When the pool's
+ * ring dropped events since the last batch, the hub's view of this
+ * engine's blocks is rebuilt from the pool first, so the snapshot a
+ * subscriber reads after the "lost" batch is right. */
 static void on_engine_kv_events(EngineShared *sh) {
     ApiContext *ctx = (ApiContext *)sh->run_exclusive_ud;
     KvEventsFwd f = { ctx->kv_events, engine_index(ctx, sh) };
     if (!f.hub || f.engine < 0) return;
     long long lost = 0;
     if (batch_core_take_kv_events(sh->core, kv_event_fwd, &f, &lost) > 0 || lost) {
+        kv_events_resync(f.hub, f.engine, lost, core_blocks_each, sh->core);
         long long before = kv_events_seq(f.hub);
         kv_events_commit(f.hub, f.engine, lost);
         uint8_t m = REQ_MSG_KV_EVENTS;
