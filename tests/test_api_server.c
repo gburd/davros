@@ -142,6 +142,13 @@ static void test_json_parse_malformed(void) {
     if (err == TN_OK) { FAIL("json_parse_malformed", "expected error"); }
     else PASS("json_parse_malformed");
     chat_request_free(&req);
+    /* A schema from guided_json, then a response_format that fails to
+     * parse: the schema is still the request's to free (LeakSanitizer). */
+    chat_request_init(&req);
+    err = chat_request_parse("{\"guided_json\":{\"type\":\"integer\"},\"response_format\":{\"type\":5}}", &req);
+    if (err == TN_OK) FAIL("json_parse_malformed_response_format", "expected error");
+    else PASS("json_parse_malformed_response_format");
+    chat_request_free(&req);
 }
 
 /* ── 6b. JSON parse: OpenAI "content parts" array (image upload, Phase 22.2) */

@@ -1148,8 +1148,10 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
              * {...}}, or "text" (the default). */
             skip_ws(&p);
             int rf_schema = 0, rf_has_schema = 0;
+            TernaryError rf_err = TN_OK;
             /* A schema given before (guided_json, structured_outputs) is set
-             * aside, so a json_schema member here never replaces it. */
+             * aside, so a json_schema member here never replaces it. Every
+             * exit puts it back where chat_request_free finds it. */
             char *before = req->json_schema;
             req->json_schema = NULL;
             if (*p == '{') {
@@ -1158,12 +1160,14 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
                     skip_ws(&p);
                     if (*p == '}') break;
                     char rf_key[64];
-                    if (!parse_string(&p, rf_key, sizeof(rf_key))) return TN_ERR_JSON_PARSE;
-                    if (!expect_char(&p, ':')) return TN_ERR_JSON_PARSE;
+                    if (!parse_string(&p, rf_key, sizeof(rf_key)) || !expect_char(&p, ':')) {
+                        rf_err = TN_ERR_JSON_PARSE;
+                        break;
+                    }
                     skip_ws(&p);
                     if (strcmp(rf_key, "type") == 0) {
                         char type_val[32];
-                        if (!parse_string(&p, type_val, sizeof(type_val))) return TN_ERR_JSON_PARSE;
+                        if (!parse_string(&p, type_val, sizeof(type_val))) { rf_err = TN_ERR_JSON_PARSE; break; }
                         int jo = strcmp(type_val, "json_object") == 0;
                         if (jo || req->n_constraints == 0) req->json_mode = jo;
                         req->set_mask |= CHAT_SET_JSON_MODE;
@@ -1172,8 +1176,8 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
                             unsupported(req, "response_format",
                                         "Unknown response_format type; use text, json_object or json_schema");
                     } else if (strcmp(rf_key, "json_schema") == 0) {
-                        TernaryError err = parse_json_schema_field(&p, req);
-                        if (err != TN_OK) return err;
+                        rf_err = parse_json_schema_field(&p, req);
+                        if (rf_err != TN_OK) break;
                         rf_has_schema = 1;
                     } else {
                         skip_value(&p);
@@ -1184,6 +1188,11 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
                 if (*p == '}') p++;
             } else {
                 skip_value(&p);
+            }
+            if (rf_err != TN_OK) {
+                free(req->json_schema);
+                req->json_schema = before;
+                return rf_err;
             }
             /* type json_schema with no json_schema object, or the other way
              * round: the schema is only honoured with its type. */
