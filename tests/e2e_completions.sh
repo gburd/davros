@@ -15,7 +15,12 @@
 #   - without a seed, each request samples with its own seed (X-Davros-Seed),
 #     and sending that seed back reproduces the text;
 #   - a prompt longer than the context gets 400 invalid_request_error, streamed
-#     or not (2026-11-13: a streamed one got a 200 with no tokens).
+#     or not (2026-11-13: a streamed one got a 200 with no tokens);
+#   - with a Qwen3.5 model (DAVROS_QWEN35_MODEL, default the PrismML Bonsai
+#     file where it exists; skipped otherwise), a prompt answered after an
+#     unrelated request gets the text it got before it (2026-11-30: the
+#     linear-attention layers' recurrent state carried over between
+#     requests).
 # Usage: tests/e2e_completions.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_completions.sh <model.gguf>}"
@@ -132,6 +137,30 @@ for s in false true; do
     fi
 done
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+
+Q35="${DAVROS_QWEN35_MODEL:-/scratch/davros/models/w7-rev/Ternary-Bonsai-27B-Q2_0.gguf}"
+if [ -f "$Q35" ]; then
+    $BIN --model "$Q35" --port "$PORT" --server --web-ui off --ctx-size 2048 --no-update-check > "$TMP/server3.log" 2>&1 &
+    SERVER_PID=$!
+    for _ in $(seq 1 1200); do
+        curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
+        sleep 0.5
+    done
+    a='{"prompt":"The capital of France is","max_tokens":12,"temperature":0}'
+    post q35a "$a" > /dev/null
+    post q35b '{"prompt":"Once upon a time, in a small village by the sea, there lived","max_tokens":12,"temperature":0}' > /dev/null
+    post q35c "$a" > /dev/null
+    t1=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["choices"][0]["text"])' "$TMP/q35a.out" 2>/dev/null)
+    t2=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["choices"][0]["text"])' "$TMP/q35c.out" 2>/dev/null)
+    if [ -n "$t1" ] && [ "$t1" = "$t2" ]; then
+        pass "Qwen3.5: the same prompt after another request gets the same text (\"$t1\")"
+    else
+        fail "Qwen3.5: the recurrent state carried over: \"$t1\" then \"$t2\""
+    fi
+    kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+else
+    echo "  [SKIP] no Qwen3.5 model (DAVROS_QWEN35_MODEL)"
+fi
 echo
 echo "=== $n_pass passed, $n_fail failed ==="
 [ "$n_fail" = 0 ]
