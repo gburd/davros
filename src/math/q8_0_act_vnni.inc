@@ -126,3 +126,43 @@ static void Q8A_VNNI_FN(tile)(const uint8_t *row0, size_t row_bytes, const TnQ8_
     for (int r = 0; r < Q8T_R; r++)
         for (int t = 0; t < Q8T_T; t++) out[(size_t)t * out_stride + r] = o[r * Q8T_T + t];
 }
+
+/* tn_dot_q5_0_q8_0's vpdpbusd form, Q4T_R rows x Q8T_T tokens (2026-11-30):
+ * each weight block decoded once, each activation block loaded once; every
+ * pair keeps the single dot's accumulator, correction sum and per-block
+ * expressions, so each result has its bits. */
+Q8A_VNNI_TARGET
+static void Q8A_VNNI_FN(tile_q5_0)(const uint8_t *row0, size_t row_bytes,
+                                   const TnQ8_0ActBlock *act0, int nb, float *out,
+                                   size_t out_stride) {
+    const __m256i hb = _mm256_set1_epi8(0x10);
+    __m256 acc[Q4T_R][Q8T_T];
+    float corr[Q4T_R][Q8T_T];
+    for (int r = 0; r < Q4T_R; r++)
+        for (int t = 0; t < Q8T_T; t++) {
+            acc[r][t] = _mm256_setzero_ps();
+            corr[r][t] = 0.0f;
+        }
+    for (int b = 0; b < nb; b++) {
+        __m256i u[Q4T_R];
+        float dw[Q4T_R];
+        for (int r = 0; r < Q4T_R; r++) {
+            const uint8_t *blk = row0 + (size_t)r * row_bytes + (size_t)b * Q5_0_BYTES;
+            dw[r] = q8a_f16(blk);
+            u[r] = _mm256_or_si256(q8a_nibbles32(blk + 6), _mm256_and_si256(q8a_bits32(blk + 2), hb));
+        }
+        for (int t = 0; t < Q8T_T; t++) {
+            const TnQ8_0ActBlock *ab = act0 + (size_t)t * (size_t)nb + b;
+            const __m256i qa = _mm256_loadu_si256((const __m256i *)ab->qs);
+            for (int r = 0; r < Q4T_R; r++) {
+                const __m256i p = Q8A_DPBUSD(_mm256_setzero_si256(), u[r], qa);
+                acc[r][t] = _mm256_fmadd_ps(_mm256_set1_ps(dw[r] * ab->d), _mm256_cvtepi32_ps(p),
+                                            acc[r][t]);
+                corr[r][t] += dw[r] * ab->s;
+            }
+        }
+    }
+    for (int r = 0; r < Q4T_R; r++)
+        for (int t = 0; t < Q8T_T; t++)
+            out[(size_t)t * out_stride + r] = q8a_hsum8(acc[r][t]) - 16.0f * corr[r][t];
+}

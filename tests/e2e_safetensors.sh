@@ -9,7 +9,10 @@
 #     exits non-zero with a message, and the server does not start;
 #   - with DAVROS_EMBED_HF (a BERT/nomic-bert Hugging Face directory) and
 #     DAVROS_EMBED_GGUF (its GGUF): `davros --embed` prints the same vectors
-#     from both.
+#     from both;
+#   - with DAVROS_QUANT_HF (space-separated AWQ, GPTQ or FP8 directories,
+#     2026-11-30): each loads, its greedy text names Paris, and the server's
+#     /v1/completions at temperature 0 prints the CLI's text.
 # Usage: tests/e2e_safetensors.sh <hf-dir> <same-model.gguf>
 #   (for example SmolLM2-135M-Instruct and its convert_hf_to_gguf.py BF16
 #   GGUF). Skips (exit 0) when the directory is not there.
@@ -104,6 +107,24 @@ if [ -n "${DAVROS_EMBED_HF:-}" ] && [ -f "${DAVROS_EMBED_HF}/config.json" ] && [
 else
     echo "  (DAVROS_EMBED_HF / DAVROS_EMBED_GGUF not set: embedding check skipped)"
 fi
+
+# 5. Quantized checkpoints (AWQ, GPTQ, FP8), repacked at load.
+for q in ${DAVROS_QUANT_HF:-}; do
+    [ -f "$q/config.json" ] || { fail "DAVROS_QUANT_HF: no config.json in $q"; continue; }
+    name=$(basename "$q")
+    qa=$(cli "$q" | tr -d '\n' | sed 's/^The capital of France is//')
+    case "$qa" in *Paris*) pass "$name: greedy text names Paris";; *) fail "$name: '$qa'";; esac
+    if start_server "$q"; then
+        qb=$(curl -s -X POST "$URL/v1/completions" -H "Content-Type: application/json" \
+            -d '{"prompt":"The capital of France is","max_tokens":24,"temperature":0}' \
+            | "$PY" -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["text"], end="")' | tr -d '\n')
+        [ "$qa" = "$qb" ] && pass "$name: server completion equals the CLI's" \
+            || fail "$name: server '$qb' vs CLI '$qa'"
+    else
+        fail "$name: server did not start: $(tail -3 "$TMP/server.log")"
+    fi
+    stop_server
+done
 
 echo "=== $n_pass passed, $n_fail failed ==="
 [ "$n_fail" -eq 0 ]

@@ -66,6 +66,9 @@
 /* Rows x tokens of Q8_0 dots per register tile (Q8T_R x Q8T_T accumulators). */
 #define Q8T_R 4
 #define Q8T_T 4
+/* Rows of a Q4_0 / Q5_0 tile (with Q8T_T tokens): each pair keeps an 8-lane
+ * float accumulator, so 2 rows x 4 tokens fill 8 of the 16 ymm registers. */
+#define Q4T_R 2
 
 static inline float q8a_f16(const uint8_t *p) {
     uint16_t h;
@@ -832,6 +835,71 @@ static void q8_0_tile(const uint8_t *row0, size_t row_bytes, const TnQ8_0ActBloc
 }
 #endif
 
+#if TN_HAS_AVX2
+/* Q4T_R rows x Q8T_T tokens of tn_dot_q4_0_q8_0 (2026-11-30): each weight
+ * block is decoded once for Q8T_T tokens and each activation block loaded
+ * once for Q4T_R rows. Every pair keeps its own accumulator and the single
+ * dot's per-block expression, so each result has that function's bits. */
+static void q4_0_tile(const uint8_t *row0, size_t row_bytes, const TnQ8_0ActBlock *act0, int nb,
+                      float *out, size_t out_stride) {
+    __m256 acc[Q4T_R][Q8T_T];
+    for (int r = 0; r < Q4T_R; r++)
+        for (int t = 0; t < Q8T_T; t++) acc[r][t] = _mm256_setzero_ps();
+    for (int b = 0; b < nb; b++) {
+        __m256i qx[Q4T_R], ax[Q4T_R];
+        float dw[Q4T_R];
+        for (int r = 0; r < Q4T_R; r++) {
+            const uint8_t *blk = row0 + (size_t)r * row_bytes + (size_t)b * Q4_0_BYTES;
+            qx[r] = _mm256_sub_epi8(q8a_nibbles32(blk + 2), _mm256_set1_epi8(8));
+            ax[r] = _mm256_sign_epi8(qx[r], qx[r]);
+            dw[r] = q8a_f16(blk);
+        }
+        for (int t = 0; t < Q8T_T; t++) {
+            const TnQ8_0ActBlock *ab = act0 + (size_t)t * (size_t)nb + b;
+            const __m256i qa = _mm256_loadu_si256((const __m256i *)ab->qs);
+            for (int r = 0; r < Q4T_R; r++) {
+                const __m256i p = q8a_dot_us(ax[r], _mm256_sign_epi8(qa, qx[r]));
+                acc[r][t] = _mm256_fmadd_ps(_mm256_set1_ps(dw[r] * ab->d), _mm256_cvtepi32_ps(p),
+                                            acc[r][t]);
+            }
+        }
+    }
+    for (int r = 0; r < Q4T_R; r++)
+        for (int t = 0; t < Q8T_T; t++) out[(size_t)t * out_stride + r] = q8a_hsum8(acc[r][t]);
+}
+
+/* tn_dot_q5_0_q8_0's AVX2 form, Q4T_R rows x Q8T_T tokens, as q4_0_tile. */
+static void q5_0_tile(const uint8_t *row0, size_t row_bytes, const TnQ8_0ActBlock *act0, int nb,
+                      float *out, size_t out_stride) {
+    const __m256i hf = _mm256_set1_epi8((char)0xF0);
+    __m256 acc[Q4T_R][Q8T_T];
+    for (int r = 0; r < Q4T_R; r++)
+        for (int t = 0; t < Q8T_T; t++) acc[r][t] = _mm256_setzero_ps();
+    for (int b = 0; b < nb; b++) {
+        __m256i qx[Q4T_R], ax[Q4T_R];
+        float dw[Q4T_R];
+        for (int r = 0; r < Q4T_R; r++) {
+            const uint8_t *blk = row0 + (size_t)r * row_bytes + (size_t)b * Q5_0_BYTES;
+            dw[r] = q8a_f16(blk);
+            qx[r] = _mm256_or_si256(q8a_nibbles32(blk + 6),
+                                    _mm256_andnot_si256(q8a_bits32(blk + 2), hf));
+            ax[r] = _mm256_sign_epi8(qx[r], qx[r]);
+        }
+        for (int t = 0; t < Q8T_T; t++) {
+            const TnQ8_0ActBlock *ab = act0 + (size_t)t * (size_t)nb + b;
+            const __m256i qa = _mm256_loadu_si256((const __m256i *)ab->qs);
+            for (int r = 0; r < Q4T_R; r++) {
+                const __m256i p = q8a_dot_us(ax[r], _mm256_sign_epi8(qa, qx[r]));
+                acc[r][t] = _mm256_fmadd_ps(_mm256_set1_ps(dw[r] * ab->d), _mm256_cvtepi32_ps(p),
+                                            acc[r][t]);
+            }
+        }
+    }
+    for (int r = 0; r < Q4T_R; r++)
+        for (int t = 0; t < Q8T_T; t++) out[(size_t)t * out_stride + r] = q8a_hsum8(acc[r][t]);
+}
+#endif
+
 #if TN_HAS_NEON && !TN_HAS_AVX2
 /* NEON twin of the AVX2 q8_0_tile (2026-11-20): Q8T_R rows x Q8T_T tokens
  * per block, each weight and activation block loaded once.  The 16 exact
@@ -872,7 +940,33 @@ static void q8_0_tile(const uint8_t *row0, size_t row_bytes, const TnQ8_0ActBloc
 }
 #endif
 
-/* Work units are tiles of Q8T_R rows (Q8_0) or single rows (Q5_0/Q5_1). */
+#if TN_HAS_AVX2
+/* The Q4_0 / Q5_0 tile of rows r0.. and tokens k0.., in the form the single
+ * dots of a->vnni use. */
+static void q45_tile(const Q8ATokensArgs *a, int r0, int k0) {
+    const uint8_t *row0 = a->w + (size_t)r0 * a->row_bytes;
+    const TnQ8_0ActBlock *act = a->acts + (size_t)k0 * a->n_blocks;
+    float *out = a->out + (size_t)k0 * a->d + r0;
+    if (a->type == GGUF_TYPE_Q4_0) {
+        q4_0_tile(row0, a->row_bytes, act, a->n_blocks, out, (size_t)a->d);
+        return;
+    }
+#  if Q8A_HAS_VNNI
+    if (a->vnni == Q8A_VNNI_EVEX) {
+        q8a_tile_q5_0_evex(row0, a->row_bytes, act, a->n_blocks, out, (size_t)a->d);
+        return;
+    }
+    if (a->vnni == Q8A_VNNI_VEX) {
+        q8a_tile_q5_0_vex(row0, a->row_bytes, act, a->n_blocks, out, (size_t)a->d);
+        return;
+    }
+#  endif
+    q5_0_tile(row0, a->row_bytes, act, a->n_blocks, out, (size_t)a->d);
+}
+#endif
+
+/* Work units are tiles of Q8T_R rows (Q8_0), of Q4T_R rows (Q4_0 and Q5_0
+ * on AVX2) or single rows (the rest). */
 static void q8a_tokens_task(void *arg, int thread_id, int start, int end) {
     (void)thread_id;
     const Q8ATokensArgs *a = (const Q8ATokensArgs *)arg;
@@ -892,6 +986,26 @@ static void q8a_tokens_task(void *arg, int thread_id, int start, int end) {
                     a->out[(size_t)k * a->d + r] =
                         tn_dot_q8_0_q8_0(a->w + (size_t)r * a->row_bytes,
                                          a->acts + (size_t)k * a->n_blocks, a->n_blocks, a->vnni);
+        }
+        return;
+    }
+#endif
+#if TN_HAS_AVX2
+    if (a->type == GGUF_TYPE_Q4_0 || a->type == GGUF_TYPE_Q5_0) {
+        const int r_end = end * Q4T_R < a->d ? end * Q4T_R : a->d;
+        for (int r0 = start * Q4T_R; r0 < r_end; r0 += Q4T_R) {
+            int k0 = 0;
+            if (r0 + Q4T_R <= a->d)
+                for (; k0 + Q8T_T <= a->n_tokens; k0 += Q8T_T) q45_tile(a, r0, k0);
+            const int r1 = r0 + Q4T_R < a->d ? r0 + Q4T_R : a->d;
+            for (int r = r0; r < r1; r++)     /* rows and tokens past the last full tile */
+                for (int k = k0; k < a->n_tokens; k++) {
+                    const uint8_t *row = a->w + (size_t)r * a->row_bytes;
+                    const TnQ8_0ActBlock *ak = a->acts + (size_t)k * a->n_blocks;
+                    a->out[(size_t)k * a->d + r] = a->type == GGUF_TYPE_Q4_0
+                        ? tn_dot_q4_0_q8_0(row, ak, a->n_blocks, a->vnni)
+                        : tn_dot_q5_0_q8_0(row, ak, a->n_blocks, a->vnni);
+                }
         }
         return;
     }
@@ -969,6 +1083,9 @@ int parallel_matmul_q8a_tokens(float *out, const float *x, const uint8_t *w,
         return 0;
     }
     int units = gguf_type == GGUF_TYPE_Q8_0 ? (d + Q8T_R - 1) / Q8T_R : d;
+#if TN_HAS_AVX2
+    if (gguf_type == GGUF_TYPE_Q4_0 || gguf_type == GGUF_TYPE_Q5_0) units = (d + Q4T_R - 1) / Q4T_R;
+#endif
     /* Claimed in chunks: a prompt's GEMM runs long enough that one slice
      * the OS delays would otherwise hold the whole dispatch (each unit's
      * result is independent of who computes it). */

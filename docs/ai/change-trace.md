@@ -23,6 +23,16 @@
 - Left as is: model_registry_reclaim's rmu and double synchronize (the report-22 workaround)
   stay correct under 2.4 and can go in a follow-up.
 
+### 2026-11-30 — Q4_0 / Q5_0 prompt tiles (wip/w7-formats)
+
+- What: parallel_matmul_q8a_tokens runs Q4_0 and Q5_0 weights as 2-row x 4-token tiles on
+  AVX2 (`q4_0_tile`, `q5_0_tile`) and on VNNI for Q5_0 (`tile_q5_0` in q8_0_act_vnni.inc): each
+  weight block is decoded once per 4 tokens instead of once per token. Each pair keeps the
+  single-token dot's own accumulator and expressions, so results keep its bits.
+- Why: AWQ and GPTQ checkpoints load as Q5_0 and Q4_0; their prompts ran 2.3-2.5x slower than
+  Q8_0's (which had a 4x4 tile) on floki.
+- Affected: math/q8_0_act.c, math/q8_0_act_vnni.inc.
+
 ### 2026-11-30 — FP8 checkpoints read as F16 (wip/w7-formats)
 
 - What: safetensors.c accepts F8_E4M3 (as `ST_DTYPE_F8_E4M3`, not a GGUF type); hf_quant.c reads
