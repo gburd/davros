@@ -248,12 +248,27 @@ want_modes="600 "
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) want_modes=$modes;; esac
 [ "$n_seg" = 8 ] && [ "$modes" = "$want_modes" ] && [ -e "$seg" ] \
     && pass "trace segments: newest 8 kept, modes ${modes% }" || fail "trace segments: $n_seg kept, modes $modes"
-# The hang watchdog spills it too: one request is one device job without
-# --parallel, so a long one passes --step-timeout 1; the server exits 70.
+# --step-timeout is per forward pass: without --parallel one request is one
+# device job, and a generation that runs past the limit while each step
+# finishes is not a hang (2026-11-29: the server exited 70 on any request
+# longer than --step-timeout).
+start_server --step-timeout 3 || exit 1
+code=$(curl -s -m 120 -o "$TMP/long.out" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/completions" \
+    -H "Content-Type: application/json" -d '{"prompt":"Once upon a time","max_tokens":600,"ignore_eos":true,"temperature":0}')
+secs=$(grep -o '"predicted_ms":[0-9.]*' "$TMP/long.out" | head -1 | cut -d: -f2)
+if [ "$code" = 200 ] && kill -0 "$SERVER_PID" 2>/dev/null && grep -q '"completion_tokens":600' "$TMP/long.out"; then
+    pass "a 600-token request (${secs:-?} ms) under --step-timeout 3 answers 200 and the server stays up"
+else
+    fail "long request under --step-timeout 3: HTTP $code, $(tail -2 "$TMP/server.log")"
+fi
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+# The hang watchdog spills the trace too: a forward pass that never ends
+# (DAVROS_TEST_STALL_MS: a marked request's device step sleeps that long)
+# passes --step-timeout 1; the server exits 70.
 export DAVROS_STATE_DIR="$TMP/state-hang"
-start_server --debug-endpoints --step-timeout 1 || exit 1
+DAVROS_TEST_STALL_MS=6000 start_server --debug-endpoints --step-timeout 1 || exit 1
 curl -s -m 30 -o /dev/null -X POST "http://127.0.0.1:$PORT/v1/completions" -H "Content-Type: application/json" \
-    -d '{"prompt":"Once upon a time","max_tokens":1500,"ignore_eos":true}'
+    -d '{"prompt":"Once upon a time @@davros-stall@@","max_tokens":8}'
 wait "$SERVER_PID"; rc=$?; SERVER_PID=
 seg=$(ls "$TMP/state-hang/traces"/xtc-tail-*.d9 2>/dev/null | head -1)
 [ "$rc" = 70 ] && [ -n "$seg" ] && grep -q "hung device job: scheduler trace" "$TMP/server.log" \

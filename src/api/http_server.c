@@ -2714,6 +2714,17 @@ static void test_crash_cb(const char *name, void *user) {
     *g_bad_ptr = 1;
 }
 
+/* DAVROS_TEST_STALL_MS=N: the device thread's next step after a request
+ * containing "@@davros-stall@@" sleeps N ms before it runs, as a hung
+ * kernel would (no forward pass ends). For tests/e2e_server_io.sh only. */
+static int g_stall_ms;
+static atomic_int g_stall_armed;
+
+static void test_stall_cb(const char *name, void *user) {
+    (void)name; (void)user;
+    if (atomic_exchange(&g_stall_armed, 0)) (void)xtc_thrd_sleep_ns((int64_t)g_stall_ms * 1000000LL);
+}
+
 static void api_test_fault_arm_if_marked(const char *body) {
     if (g_fault_ctx && body && strstr(body, "@@davros-crash-engine@@"))
         atomic_store(&g_fault_armed, 1);
@@ -2722,6 +2733,7 @@ static void api_test_fault_arm_if_marked(const char *body) {
     const char *tf = getenv("DAVROS_TEST_FAULT");
     if (tf && strncmp(tf, "child-", 6) == 0 && body && strstr(body, "@@davros-crash-engine@@"))
         dv_isolate_test_fault_arm();
+    if (g_stall_ms > 0 && body && strstr(body, "@@davros-stall@@")) atomic_store(&g_stall_armed, 1);
 }
 
 /* Returns 0, or -1 with *why set (400 naming "prompt"). Token-id prompts'
@@ -4443,6 +4455,10 @@ static void guard_main(void *arg) {
                           test_fault_cb, NULL) == XTC_OK) {
         g_fault_ctx = ctx;
         DLOG_INFO("[API] DAVROS_TEST_FAULT={}: test fault armed by marked requests", tf);
+    } else if (getenv("DAVROS_TEST_STALL_MS") && atoi(getenv("DAVROS_TEST_STALL_MS")) > 0 &&
+               xtc_inject_attach("davros.device.before_run", test_stall_cb, NULL) == XTC_OK) {
+        g_stall_ms = atoi(getenv("DAVROS_TEST_STALL_MS"));
+        DLOG_INFO("[API] DAVROS_TEST_STALL_MS={}: a marked request's device step stalls", g_stall_ms);
     } else if (tf && strcmp(tf, "update") == 0 &&
                xtc_inject_attach("davros.update.init", test_crash_cb, NULL) == XTC_OK) {
         DLOG_INFO("[API] DAVROS_TEST_FAULT=update: the update server crashes on every start");

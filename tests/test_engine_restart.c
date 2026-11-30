@@ -19,6 +19,10 @@
  *     once (the server's default exits the process), and /ready's flag is set;
  *     under --isolate-engine (sh->isolated) it calls on_hang once per
  *     step_timeout_s instead and never sets the flag;
+ *     an exclusive job that reports progress (engine_job_progress, as
+ *     generate_ex does after each forward pass) runs past step_timeout_s
+ *     untouched, and one that stops reporting trips it about
+ *     step_timeout_s after its last report;
  *   - 100 engine_calls from one long-lived proc, then the engine dies: no
  *     stale DOWN is left in that proc's mailbox (engine_call demonitors).
  */
@@ -62,6 +66,9 @@ typedef struct {
     EngineJob job;          /* first: EngineJob* == TestJob* */
     int       pieces;
     int       stop_after;
+    int       report;       /* engine_job_progress after each piece */
+    int       stall_at;     /* > 0: at this piece, sleep stall_ms without reporting */
+    int       stall_ms;
     int       done;         /* 1 DONE, 2 REJECTED */
     int       started;
 } TestJob;
@@ -78,8 +85,13 @@ static void fake_exclusive(EngineJob *job, void *ud) {
     int64_t t0 = xtc_clock_mono();
     for (int i = 0; i < t->stop_after; i++) {
         while (xtc_clock_mono() < t0 + (int64_t)i * 2000000LL) (void)xtc_thrd_sleep_ns(1000000LL);
+        if (t->stall_at && i == t->stall_at) {
+            (void)xtc_thrd_sleep_ns((int64_t)t->stall_ms * 1000000LL);
+            t0 += (int64_t)t->stall_ms * 1000000LL;
+        }
         if (engine_job_piece(job, "x ")) { job->stats.finish_reason = GEN_FINISH_CANCELLED; break; }
         job->stats.completion_tokens++;
+        if (t->report) engine_job_progress(job);
     }
 }
 
@@ -263,6 +275,39 @@ static void hang_isolated_test(void) {
     SH.isolated = 0;
     SH.step_timeout_s = 0;
     SH.on_hang = NULL;
+}
+
+/* The watchdog's clock is the exclusive job's last progress report: a job
+ * that reports after each piece runs 2.2 s against a 1 s limit untouched;
+ * one that reports for 0.4 s and then sleeps 1.6 s without a report is
+ * hung about 1 s after that report. */
+static void hang_progress_test(void) {
+    TestJob t;
+    SH.step_timeout_s = 1;
+    SH.on_hang = count_hang;
+    atomic_store(&g_hangs, 0);
+    tj_init(&t, "long", 1100);           /* about 2.2 s, a report every 2 ms */
+    t.report = 1;
+    xtc_pid_t eng = admit(&t);
+    TestJob *one[1] = { &t };
+    wait_all(&eng, one, 1, 10000);
+    TEST_ASSERT(t.done == 1 && t.job.stats.completion_tokens == 1100, "the progressing job finishes");
+    TEST_ASSERT_EQ(atomic_load(&g_hangs), 0, "a job that reports progress is not hung");
+    TEST_ASSERT(atomic_load(&SH.hung) == 0, "and /ready stays up");
+
+    tj_init(&t, "stalls", 300);           /* 0.4 s of reports, a 1.6 s stall, 0.2 s more */
+    t.report = 1;
+    t.stall_at = 200;
+    t.stall_ms = 1600;
+    eng = admit(&t);
+    wait_all(&eng, one, 1, 10000);
+    TEST_ASSERT(t.done == 1, "the stalled job still finishes (the test hook does not exit)");
+    TEST_ASSERT_EQ(atomic_load(&g_hangs), 1, "a job that stops reporting trips the watchdog");
+    long long ns = (long long)atomic_load(&g_hang_ns);
+    TEST_ASSERT(ns >= 1000000000LL && ns < 1600000000LL, "about step_timeout_s after its last report");
+    SH.step_timeout_s = 0;
+    SH.on_hang = NULL;
+    atomic_store(&SH.hung, 0);
 }
 
 static void kill_test(void) { restart_case(CRASH_KILL); }
@@ -490,6 +535,7 @@ static void driver(void *arg) {
         RUN_TEST(request_fault_test);
         RUN_TEST(hang_isolated_test);   /* first: hang_test leaves this engine's watchdog spent */
         RUN_TEST(hang_test);
+        RUN_TEST(hang_progress_test);
         RUN_TEST(call_dies_test);
         RUN_TEST(forged_down_test);
         RUN_TEST(call_demonitor_test);

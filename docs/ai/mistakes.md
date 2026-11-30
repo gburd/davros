@@ -219,6 +219,30 @@
 - Prevention: a bit-exactness claim names what makes the bits equal (the same kernels and
   the same row grouping); a test that changes the device or the grouping must hold those.
 
+### 2026-11-30 — the hang watchdog timed a whole request, not a step, without --parallel
+
+- Found by the context-frontier sweep (w7-eval): `davros --server` on Qwen2.5-7B Q8_0 with 6
+  threads, an 8192-token prompt (prefill about 18 tok/s, 450 s) exited 70 "the device is hung"
+  at 300 s. Without `--parallel` a request is one exclusive device job (generate_ex: the whole
+  prefill and decode), and the engine's watchdog counted `--step-timeout` from that job's
+  submit (`dev[].since`), so any request longer than 300 s ended the server, while `--help`
+  and the web UI guide promise "one generation step". With `--parallel 2` the batch core
+  submits a device job per step and the same request answered. Repro on SmolLM2-135M:
+  `--step-timeout 3`, a 600-token completion, exit 70 at 3 s.
+- Fix: generate_ex stores `xtc_clock_mono()` in `GenerationParams.progress` after every
+  forward pass (a prompt chunk or a token); the engine points it at `EngineJob.progress_ns`
+  when it starts an exclusive job, and the watchdog counts from the later of the submit and
+  the last report (`device_work_since`). A pass that never ends still trips it.
+  `engine_job_progress()` is there for other long exclusive work. A hang that an `on_hang`
+  hook survives (tests) is reported again after the device's next DONE.
+- The existing e2e test relied on the bug: e2e_server_io sent a 1500-token request with
+  `--step-timeout 1` to make the server "hang". It now marks a request (`@@davros-stall@@`
+  with `DAVROS_TEST_STALL_MS`) whose device step sleeps before it runs, and a 600-token request
+  under `--step-timeout 3` must answer 200.
+- Prevention: a watchdog's clock is the unit its limit names. When a job can hold the device
+  for a whole request, it reports progress at that unit, and a test runs a long job that
+  progresses under a short limit as well as one that stalls.
+
 ### 2026-11-30 — the w7-models branch's refusals, budgets and memory (wip/w7-models review)
 
 - **A Llama 4 layer the expert kernels refused added nothing, with exit 0.** Llama 4's experts

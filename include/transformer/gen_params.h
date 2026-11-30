@@ -198,6 +198,12 @@ typedef struct {
      * non-zero, checked before every forward pass, prefill chunks included,
      * where no token callback runs. Borrowed (an engine job's cancel flag). */
     const atomic_int *abort;
+
+    /* Non-NULL: generate_ex() stores xtc_clock_mono() here after every
+     * forward pass (a prompt chunk or one token), so the engine's hang
+     * watchdog can tell a long generation from a hung one (EngineJob
+     * progress_ns). Borrowed. */
+    atomic_llong *progress;
 } GenerationParams;
 
 /* max_tokens 256, neutral sampler (sampler_settings_default), random seed,

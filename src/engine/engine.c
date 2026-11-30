@@ -201,6 +201,10 @@ int engine_job_piece(EngineJob *job, const char *piece) {
 
 int engine_job_cancelled(EngineJob *job) { return atomic_load(&job->cancel) != 0; }
 
+void engine_job_progress(EngineJob *job) {
+    atomic_store(&job->progress_ns, (long long)xtc_clock_mono());
+}
+
 void engine_job_limit_run(EngineJob *job, int step_timeout_s) {
     job->run_deadline_ns = step_timeout_s > 0 ? xtc_clock_mono() + (int64_t)step_timeout_s * 500000000LL : 0;
 }
@@ -648,9 +652,14 @@ static void kick_device(Engine *e) {
     if (e->exclusive) {
         /* It takes every unit: it starts once no device touches the model
          * state (the batch core shares slot 0 with it). */
-        if (!e->running_exclusive && device_quiet(e) &&
-            dev_submit(e, 0, DJ_EXCLUSIVE, -1, device_run_exclusive, e->exclusive) == 0)
-            e->running_exclusive = e->exclusive;
+        if (!e->running_exclusive && device_quiet(e)) {
+            /* Before the device thread can report: generate_ex stamps each
+             * forward pass there (the hang watchdog's clock). */
+            atomic_store(&e->exclusive->progress_ns, 0);
+            e->exclusive->gp.progress = &e->exclusive->progress_ns;
+            if (dev_submit(e, 0, DJ_EXCLUSIVE, -1, device_run_exclusive, e->exclusive) == 0)
+                e->running_exclusive = e->exclusive;
+        }
         return;
     }
     if (!sh->core) return;
@@ -751,6 +760,7 @@ static void collect_core(Engine *e, int g) {
 static void finish_recovery(Engine *e);
 
 static void on_fence_done(Engine *e, int rc);
+static int64_t oldest_device_work(const Engine *e);
 
 static void on_device_done(Engine *e, int d) {
     int kind = e->dev[d].kind, g = e->dev[d].group;
@@ -760,6 +770,9 @@ static void on_device_done(Engine *e, int d) {
     e->dev[d].kind = DJ_NONE;
     e->dev[d].since = 0;
     if (kind == DJ_CORE) e->grp_busy[g] = 0;
+    /* The hung work is over (an on_hang that returns: tests): a later hang
+     * is reported again. */
+    if (e->hang_reported && !oldest_device_work(e)) e->hang_reported = 0;
     if (g_ft.on < 0) { const char *v = getenv("DAVROS_FENCE_TRACE"); g_ft.on = v && v[0] == '1'; }
     if (g_ft.on > 0 && in_flight && g_ft.t_next_sub) {
         g_ft.t_engine_got_done = done_at;
@@ -1037,7 +1050,7 @@ static void handle(Engine *e, void *msg, size_t sz) {
  * driver call), so the only recovery is a new process: say why, dump the
  * procs for the post-mortem, and exit so the service manager restarts us. */
 void engine_default_on_hang(EngineShared *sh, int64_t ran_ns) {
-    DLOG_ERROR("[engine] a device job has run {:.0} s (--step-timeout {}): the device is hung; "
+    DLOG_ERROR("[engine] a device job has made no progress for {:.0} s (--step-timeout {}): the device is hung; "
                "exiting so the service manager can restart the server",
                (double)ran_ns / 1e9, sh->step_timeout_s);
     davros_log_flush();   /* _exit runs no atexit drain: the line must be out first */
@@ -1045,11 +1058,25 @@ void engine_default_on_hang(EngineShared *sh, int64_t ran_ns) {
     _exit(70);   /* EX_SOFTWARE; atexit handlers could block on the hung device */
 }
 
-/* The oldest device job (or GPU stage in flight) start, or 0. */
+/* When device d's job last moved on: its submit, or for the running
+ * exclusive job (one request's whole generation) its last progress report
+ * when that is later, so the watchdog times a forward pass, not a request. */
+static int64_t device_work_since(const Engine *e, int d) {
+    int64_t since = e->dev[d].since;
+    if (since && e->dev[d].kind == DJ_EXCLUSIVE && e->running_exclusive) {
+        int64_t p = (int64_t)atomic_load(&e->running_exclusive->progress_ns);
+        if (p > since) since = p;
+    }
+    return since;
+}
+
+/* The oldest device work's start (a GPU stage in flight included), or 0. */
 static int64_t oldest_device_work(const Engine *e) {
     int64_t first = 0;
-    for (int d = 0; d < ENGINE_MAX_DEVICES; d++)
-        if (e->dev[d].busy && e->dev[d].since && (!first || e->dev[d].since < first)) first = e->dev[d].since;
+    for (int d = 0; d < ENGINE_MAX_DEVICES; d++) {
+        int64_t s = e->dev[d].busy ? device_work_since(e, d) : 0;
+        if (s && (!first || s < first)) first = s;
+    }
     if (e->fence_pending && e->fence_since && (!first || e->fence_since < first)) first = e->fence_since;
     return first;
 }

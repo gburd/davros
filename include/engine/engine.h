@@ -112,6 +112,10 @@ struct EngineJob {
     const char       *reject_why;
     int64_t           deadline_ns;       /* queue timeout (xtc_clock_mono), 0 = none */
     int64_t           run_deadline_ns;   /* exclusive work stops past this (xtc_clock_mono), 0 = none */
+    /* Running exclusive: xtc_clock_mono when the job's work last moved on
+     * (a forward pass ended; gp.progress points here), 0 = not since it
+     * started. The hang watchdog counts from it (engine_job_progress). */
+    atomic_llong      progress_ns;
     int               last_position;
     BatchCoreJob      core;              /* batched jobs: the core's view */
     /* Exclusive pieces not yet delivered (device thread while running). */
@@ -181,7 +185,11 @@ typedef struct EngineShared {
     int                       capacity;      /* units: --parallel slots, >= 1 */
     int                       max_waiting;   /* --queue-size (0 = 429 when busy) */
     int                       queue_timeout_s;
-    int                       step_timeout_s;  /* hung device job limit; 0 = off */
+    /* Hung device job limit; 0 = off. A device job that runs this long
+     * without progress is hung: a batched step from its submit, an
+     * exclusive job from its last engine_job_progress (its submit when it
+     * reported none), so a long request that keeps running is not. */
+    int                       step_timeout_s;
     /* Called on the engine proc when a device job exceeds step_timeout_s;
      * NULL = engine_default_on_hang. The server spills its xtc_tail ring
      * first; tests substitute their own. */
@@ -293,6 +301,12 @@ int engine_job_cancelled(EngineJob *job);
  * engine_job_should_stop: 0 to go on, ENGINE_STOP_CANCELLED, or
  * ENGINE_STOP_DEADLINE once that time has passed. The poll is safe from
  * any thread (the thread pool's too). */
+/* Device thread, inside an exclusive job: its work moved on (a forward
+ * pass ended), so the hang watchdog counts --step-timeout from now.
+ * generate_ex reports through job->gp.progress, which the engine points at
+ * job->progress_ns; other long exclusive work calls this. */
+void engine_job_progress(EngineJob *job);
+
 #define ENGINE_STOP_CANCELLED 1
 #define ENGINE_STOP_DEADLINE  2
 void engine_job_limit_run(EngineJob *job, int step_timeout_s);

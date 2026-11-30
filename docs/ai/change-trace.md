@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-02. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-30: the hang watchdog counts an exclusive request's forward passes (wip/w7-eval)
+
+- What: `GenerationParams.progress` (generate_ex stamps it after each prompt chunk and each
+  token), `EngineJob.progress_ns` and `engine_job_progress()`; the engine's hang deadline for
+  an exclusive device job runs from its last progress report. `DAVROS_TEST_STALL_MS` (test
+  only) makes a marked request's device step stall.
+- Why: without `--parallel`, one request is one device job, and a long request on a slow host
+  ended the server with exit 70 at `--step-timeout` (mistakes.md 2026-11-30).
+- Affected: include/engine/engine.h, src/engine/engine.c, include/transformer/gen_params.h,
+  src/transformer/generate.c, src/api/http_server.c (test hook), tests/test_engine_restart.c,
+  tests/e2e_server_io.sh, CHANGELOG.md.
+
 ### 2026-12-02: davros's labelled metric families in libxtc's registry (wip/w8-xtc8)
 
 - What: `davros_requests_total{status}`, `davros_admission_rejections_total{code}` and the

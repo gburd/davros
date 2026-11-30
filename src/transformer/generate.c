@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <xtc.h>
 
 /* ── Core implementation: all output goes through callback ──────────────── */
 /* 2026-10-22: the per-request state and logic live in transformer/gen_session
@@ -44,6 +45,11 @@ static int aborted(GenSession *g) {
     g->finish = GEN_FINISH_CANCELLED;
     g->done = 1;
     return 1;
+}
+
+/* A forward pass ended: tell the caller's watchdog (gp->progress). */
+static void note_progress(const GenSession *g) {
+    if (g->gp && g->gp->progress) atomic_store(g->gp->progress, (long long)xtc_clock_mono());
 }
 
 /* Feeds the prompt rows still to compute, a chunk at a time, through
@@ -85,6 +91,7 @@ static int prefill_chunked(GenSession *g, const Config *cfg, const TransformerWe
             rc = -1;   /* nothing consumed for this chunk: the caller resumes token by token */
             break;
         }
+        note_progress(g);
         for (int k = 0; k < n; k++)
             gen_session_consume(g, !want[k] ? NULL : all ? logits + (size_t)k * cfg->vocab_size : logits);
         if (has_last) break;
@@ -113,6 +120,7 @@ static int prefill_nemotron(GenSession *g, const Config *cfg, const TransformerW
         if (has_last) n--;                                  /* keep it for the normal loop */
         if (n <= 0) break;
         if (transformer_forward_nemotron_rows(tok, pos[0], n, cfg, w, s, tp, NULL) != TN_OK) return -1;
+        note_progress(g);
         for (int k = 0; k < n; k++) gen_session_consume(g, NULL);
     }
     return 0;
@@ -130,6 +138,7 @@ void generate_ex(const Config *cfg, const TransformerWeights *w,
         int token, pos;
         while (!aborted(&g) && gen_session_input(&g, &token, &pos)) {
             float *logits = transformer_forward(token, pos, cfg, w, s, mc, tp);
+            note_progress(&g);
             /* NULL is a layer that could not run (logged). consume() takes a
              * NULL on a prompt row before the last for "no logits wanted". */
             if (!logits) {
