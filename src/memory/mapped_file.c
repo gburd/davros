@@ -273,6 +273,10 @@ int mapped_file_make_resident(const void *p, size_t n) {
      * and refault (only swap them). */
     void *a = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (a == MAP_FAILED) return 0;
+    /* The copy reads the file through the mapping: start the whole range's
+     * reads first, or a lazily mapped file under MADV_RANDOM is read 4 KiB
+     * per fault. */
+    (void)posix_madvise((void *)lo, len, POSIX_MADV_WILLNEED);
     memcpy(a, (const void *)lo, len);
     if (mprotect(a, len, PROT_READ) != 0 ||
         mremap(a, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, (void *)lo) == MAP_FAILED) {
