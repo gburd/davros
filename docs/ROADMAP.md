@@ -604,6 +604,8 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     `priority`, `cache_salt` and `session_id`. (S each) (**2026-11-22**: `timings`, `GET /load`,
     `priority` (strict, no aging, any client may set it), `cache_salt` in all three caches and
     `davros batch` done. Open: KV block events, `session_id`.)
+    (**2026-11-30**: KV block events (`--kv-events`, 3.25) and `session_id` (body or
+    `X-Session-ID`; named on stored blocks, routes `--engines`) done.)
 18. **Batch invariance as a contract:** output identical whatever else is in the batch, on
     every kernel and device (the Q8_0 kernels are block-exact since 2026-11-14; Q5_0/Q5_1 and
     the GPU are not yet). A test runs each request alone and mixed. (M)
@@ -653,6 +655,12 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     an idle deadline; a TLS session reused across requests) and a bind address (`--host`, with
     `--api-key` required off loopback), so a client pays one handshake and HTTPS works off-host.
     (S)
+    (**2026-11-30**: keep-alive (`--timeout-keep-alive` 5, `--keep-alive-requests` 100, pipelining,
+    chunked streams, idle connections give way at `--max-connections`; `/health` 12.4k to 21.0k
+    req/s on one client) and `--host` (IPv6; off loopback needs `--api-key`, judged by the address
+    the host resolves to) done. Request framing follows RFC 9112 6.3: one parser, a bad or
+    conflicting Content-Length is a 400, a Transfer-Encoding body a 501, and the connection closes
+    after either. Open: TLS session resumption across connections (libxtc).)
 21. **`/v1/rerank` and classifier heads.** Cross-encoder rerankers (bge-reranker, jina, gte,
     Qwen3-Reranker) and sequence-classification heads on the encoder path, with llama.cpp's and
     Cohere's request shapes; batched with other encoder work. Needs 5.13 for ModernBERT ones. (M) (**done 2026-11-25 for ModernBERT
@@ -669,11 +677,20 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     stops at its deadline or on hang-up. Other decision types (openjev, lev, kev, clef) refused.)
 23. **More structured output:** regex and choice constraints, and grammar compilation at the
     speed of XGrammar's adaptive token masks for large vocabularies. (M)
+    (**2026-11-30**: regex, choice and GBNF under vLLM's `structured_outputs` and `guided_*`
+    names; unsupported regex features are a 400 by name; compile 50 to 257 µs. Open:
+    XGrammar-style precompiled masks; nullable repeats like `(a*)*` are refused with a
+    GBNF-internal message; `(.?){1000}` costs about 0.5 s of mask per token.)
 24. **Audio endpoints:** `/v1/audio/transcriptions` on Whisper (5.9, B22), then speech output if
     a model family is added. (M, after B22)
 25. **An external KV-cache router interface:** KV block events (3.17 open) and a prefix-hash
     API, so a router in front of several davros servers sends a request where its prefix is
     cached (llm-d, SGLang router, Dynamo). (S–M)
+    (**2026-11-30**: `GET /v1/kv_events` (SSE, vLLM's KVEventBatch JSON, resume by id with a
+    gap event) and `GET /v1/kv_blocks` (a snapshot). Ids start at the process start time in µs,
+    so a resume id from another run gets a gap; after a `lost` batch the snapshot is rebuilt from
+    the pool; at most 8 subscribers and 16 MiB kept. The stream carries prompt token ids to every
+    API key holder. Open: contiguous-KV paths, disk checkpoints, `medium` beyond CPU.)
 26. **OTLP export** of `xtc_trace` spans and request traces (2.15 open). (S)
 
 Not planned: prefill/decode disaggregation across machines (vLLM documents that it does not
