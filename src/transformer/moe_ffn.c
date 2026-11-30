@@ -270,7 +270,8 @@ static TN_THREAD_LOCAL TnThreadBuf s_rows_buf;
 static int rows_expert_table(TnMoEExpertJob *experts, const TransformerWeights *w,
                              const Config *cfg, const MoEConfig *mc, int layer) {
     const int dim = cfg->dim, ne = mc->num_experts;
-    if (!moe_fused_enabled() || !w->has_expert_quant) return 0;
+    /* Llama 4 has no other path (weight_before_ffn): DAVROS_MOE_FUSED=0 does not apply. */
+    if ((!moe_fused_enabled() && !mc->weight_before_ffn) || !w->has_expert_quant) return 0;
     int w13 = (w->expert_w13_quant_per_layer && w->expert_w13_quant_per_layer[layer])
               ? w->expert_w13_quant_per_layer[layer] : w->expert_w13_quant_type;
     int w2  = (w->expert_w2_quant_per_layer && w->expert_w2_quant_per_layer[layer])
@@ -316,6 +317,41 @@ static MoERouterOpts layer_router_opts(const TransformerWeights *w, const MoECon
                         w->moe_gate_b ? w->moe_gate_b[layer] : NULL,
                         mc->n_expert_groups, mc->n_group_used };
     return o;
+}
+
+/* Llama 4's experts (MoEConfig.weight_before_ffn; llama.cpp build_moe_ffn):
+ * a routed pick runs its expert on weight * x and its output is added at
+ * weight 1; the shared expert (the last pick) runs on x. Each (row, pick)
+ * becomes a row of its own scaled input with that one pick, so the
+ * executor still runs each expert once over all its uses; the outputs are
+ * then summed per row in pick order. Into out ([n_rows][dim], zeroed by
+ * the caller). */
+static TN_THREAD_LOCAL TnThreadBuf s_wbf_buf;
+
+static int rows_weight_before_ffn(float *out, const float *x, int n_rows,
+                                  const TnMoEExpertJob *experts, int n_experts, const int *pick,
+                                  const float *wgt, int n_pick, int dim, int act_type,
+                                  ThreadPool *tp) {
+    const size_t n_uses = (size_t)n_rows * (size_t)n_pick, d = (size_t)dim;
+    float *xs = (float *)tn_thread_buf(&s_wbf_buf, n_uses * (2 * d + 1) * sizeof(float));
+    if (!xs) return -1;
+    float *ys = xs + n_uses * d;
+    float *one = ys + n_uses * d;
+    for (size_t u = 0; u < n_uses; u++) {
+        const int routed = (int)(u % (size_t)n_pick) < n_pick - 1;
+        const float sc = routed ? wgt[u] : 1.0f;
+        const float *xr = x + (u / (size_t)n_pick) * d;
+        for (size_t i = 0; i < d; i++) xs[u * d + i] = sc * xr[i];
+        one[u] = 1.0f;
+    }
+    memset(ys, 0, n_uses * d * sizeof(float));
+    TnMoERows r = { ys, xs, d, d, (int)n_uses, experts, n_experts, pick, one, 1 };
+    if (moe_experts_forward_rows(&r, dim, act_type, tp) != 0) return -1;
+    for (size_t u = 0; u < n_uses; u++) {
+        float *o = out + (u / (size_t)n_pick) * d;
+        tn_vec_add(o, o, ys + u * d, dim);
+    }
+    return 0;
 }
 
 int moe_ffn_forward_rows(SpecBatchScratch *sb, int n_rows, const TransformerWeights *w,
@@ -371,9 +407,15 @@ int moe_ffn_forward_rows(SpecBatchScratch *sb, int n_rows, const TransformerWeig
             if (used[e]) prefetch_expert_weights(w, layer, &e, 1, w13_bytes, w2_bytes);
     }
     memset(sb->xb2, 0, nr * (size_t)dim * sizeof(float));
-    TnMoERows r = { sb->xb2, sb->xb, (size_t)dim, (size_t)dim, n_rows, experts, n_experts,
-                    pick, wgt, n_pick };
-    if (moe_experts_forward_rows(&r, dim, cfg->act_type, tp) != 0) return -1;
+    if (mc->weight_before_ffn) {
+        if (rows_weight_before_ffn(sb->xb2, sb->xb, n_rows, experts, n_experts, pick, wgt,
+                                   n_pick, dim, cfg->act_type, tp) != 0)
+            return -1;
+    } else {
+        TnMoERows r = { sb->xb2, sb->xb, (size_t)dim, (size_t)dim, n_rows, experts, n_experts,
+                        pick, wgt, n_pick };
+        if (moe_experts_forward_rows(&r, dim, cfg->act_type, tp) != 0) return -1;
+    }
     for (int k = 0; k < n_rows; k++)
         for (int i = 0; i < top_k; i++) {
             int e = pick[(size_t)k * n_pick + i];
@@ -401,6 +443,20 @@ void moe_ffn_forward(RunState              *s,
                      const MoEConfig       *mc,
                      int                    layer,
                      ThreadPool            *tp) {
+    /* Llama 4 runs only on the fused executor's rows path: this token is a
+     * one-row step over the state's own buffers. */
+    if (mc->weight_before_ffn) {
+        SpecBatchScratch one;
+        memset(&one, 0, sizeof(one));
+        one.n_tokens = 1;
+        one.dim = cfg->dim;
+        one.x = s->x;
+        one.xb = s->xb;
+        one.xb2 = s->xb2;
+        if (moe_ffn_forward_rows(&one, 1, w, cfg, mc, layer, tp) != 0)
+            DLOG_ERROR("[moe] layer {}: the expert kernels refused this layer", layer);
+        return;
+    }
     int dim            = cfg->dim;
     int expert_hdim    = mc->expert_hidden_dim;
     int num_experts    = mc->num_experts;

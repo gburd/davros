@@ -17,6 +17,7 @@
 #include "quant/rht.h"
 #include "quant/trellis.h"
 #include "transformer/dense_matmul_dispatch.h"
+#include "transformer/moe_experts.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -293,7 +294,7 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
  * Qwen2 biases and Qwen3 QK-norm, the BitNet ReLU² branch, and the README
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
-    "llama", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba", "nemotron_h_moe",
+    "llama", "llama4", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba", "nemotron_h_moe",
     "gemma2", "gemma3", "phi3", "gpt-oss", "bert", "nomic-bert", "modern-bert", "bitnet*", NULL
 };
 
@@ -317,7 +318,8 @@ static int arch_is_gemma(const char *arch) {
  * rarely dim/n_heads; soft-caps, windows) and Phi-3 (partial rotary,
  * LongRoPE). */
 static int arch_wide_attention(const char *arch) {
-    return arch_is_gemma(arch) || strcmp(arch, "phi3") == 0 || strcmp(arch, "gpt-oss") == 0;
+    return arch_is_gemma(arch) || strcmp(arch, "phi3") == 0 || strcmp(arch, "gpt-oss") == 0 ||
+           strcmp(arch, "llama4") == 0;
 }
 
 /* Bidirectional encoders (embedding models only, transformer/encoder.h). */
@@ -369,13 +371,13 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
      * archs. */
     if (strcmp(arch, "deepseek2") != 0 && strcmp(arch, "qwen3moe") != 0 &&
         strcmp(arch, "llama") != 0 && strcmp(arch, "nemotron_h_moe") != 0 &&
-        strcmp(arch, "gpt-oss") != 0) {
+        strcmp(arch, "gpt-oss") != 0 && strcmp(arch, "llama4") != 0) {
         char k[128];
         snprintf(k, sizeof(k), "%s.expert_count", arch);
         if (gguf_meta_u32(hdr, k, 0) > 0 || gguf_find_tensor(hdr, "blk.0.ffn_gate_inp.weight") ||
             gguf_find_tensor(hdr, "blk.0.ffn_up_exps.weight"))
             return arch_refuse(arch, "mixture-of-experts layers are only supported for llama "
-                                     "(Mixtral), deepseek2, qwen3moe and nemotron_h_moe");
+                                     "(Mixtral), llama4, deepseek2, qwen3moe and nemotron_h_moe");
     }
     /* DeepSeek: the split layout of current conversions (key_length_mla,
      * attn_k_b / attn_v_b, optional query LoRA) runs the absorbed MLA; the
@@ -505,6 +507,35 @@ static TernaryError phi3_config(Config *cfg, const GGUFHeader *hdr) {
         cfg->rope_freq_factors = sf;
         cfg->rope_n_freq_factors = rd / 2;
         cfg->rope_factors_long = lf;
+    }
+    return TN_OK;
+}
+
+/* Llama 4 (2026-11-29), as llama.cpp's llama4.cpp load_arch_hparams: with
+ * no attention.sliding_window key (or a nonzero one), three of every four
+ * layers rotate and attend within 8192-position chunks and the fourth has
+ * no RoPE, full attention and temperature-tuned queries (floor 8192, scale
+ * 0.1); attention.sliding_window = 0 (MobileLLM) means RoPE and full
+ * attention everywhere. The QK RMS norm after RoPE is on unless the model
+ * has 128 experts (Maverick). attention.sliding_window_pattern and an
+ * attention scale are not read by llama.cpp either. */
+static TernaryError llama4_config(Config *cfg, const GGUFHeader *hdr) {
+    char k[128];
+    snprintf(k, sizeof(k), "%s.attention.sliding_window", hdr->arch);
+    const GGUFMeta *sw = gguf_meta_find(hdr, k);
+    if (!(sw && gguf_meta_u32(hdr, k, 0) == 0)) {
+        cfg->nope_step = 4;
+        cfg->attn_chunk = 8192;
+        cfg->attn_temp_floor = 8192;
+        cfg->attn_temp_scale = 0.1f;
+    }
+    snprintf(k, sizeof(k), "%s.expert_count", hdr->arch);
+    cfg->qk_l2_norm = gguf_meta_u32(hdr, k, 0) != 128;
+    snprintf(k, sizeof(k), "%s.attention.sliding_window_pattern", hdr->arch);
+    if (gguf_meta_find(hdr, k)) {
+        fprintf(stderr, "[gguf_loader] llama4: attention.sliding_window_pattern is not "
+                        "supported\n");
+        return TN_ERR_UNSUPPORTED;
     }
     return TN_OK;
 }
@@ -678,6 +709,10 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         /* NEOX pairs (llama.cpp llama_model_rope_type: OPENAI_MOE);
          * rope_layout_for_arch (math/rope.c) does not list gpt-oss. */
         cfg->rope_layout = ROPE_LAYOUT_NEOX;
+    }
+    if (strcmp(hdr->arch, "llama4") == 0) {
+        TernaryError le = llama4_config(cfg, hdr);
+        if (le != TN_OK) return le;
     }
     cfg->bos_token_id  = (int)gguf_meta_u32(hdr, "tokenizer.ggml.bos_token_id", (uint32_t)-1);
     cfg->eos_token_id  = (int)gguf_meta_u32(hdr, "tokenizer.ggml.eos_token_id", (uint32_t)-1);
@@ -934,6 +969,35 @@ static TernaryError moe_shape_check(const GGUFHeader *hdr, const MoEConfig *mc) 
  * carry no expert_feed_forward_length). Parts of other MoE designs that
  * could appear in such a file are refused, not ignored. Reads the header
  * only. */
+/* Llama 4's experts (llama.cpp llama4.cpp, build_moe_ffn for LLM_ARCH_LLAMA4):
+ * every interleave_moe_layer_step-th layer routes; top-k on the raw router
+ * logits, each pick weighted by the sigmoid of its logit, not renormalized,
+ * and that weight scales the expert's input; one shared expert of the
+ * expert width in every MoE layer. The other layers are dense SwiGLU of
+ * feed_forward_length. */
+static TernaryError llama4_moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
+    char k[128];
+#define MK(suffix) (snprintf(k, sizeof(k), "%s." suffix, hdr->arch), k)
+    mc->num_experts         = (int)gguf_meta_u32(hdr, MK("expert_count"), 0);
+    mc->num_experts_per_tok = (int)gguf_meta_u32(hdr, MK("expert_used_count"), 0);
+    mc->expert_hidden_dim   = (int)gguf_meta_u32(hdr, MK("expert_feed_forward_length"), 0);
+    mc->moe_layer_step      = (int)gguf_meta_u32(hdr, MK("interleave_moe_layer_step"), 0);
+#undef MK
+    if (mc->moe_layer_step <= 0) {
+        fprintf(stderr, "[gguf_loader] llama4: missing interleave_moe_layer_step\n");
+        return TN_ERR_INVALID_CONFIG;
+    }
+    mc->expert_gating_func  = MOE_GATING_LLAMA4;
+    mc->expert_weights_norm = 0;
+    mc->expert_weights_scale = 0.0f;
+    mc->weight_before_ffn   = 1;
+    mc->n_shared_experts    = 1;
+    mc->shared_expert_hidden_dim = mc->expert_hidden_dim;
+    mc->first_k_dense_replace = 0;
+    mc->is_moe = true;
+    return moe_shape_check(hdr, mc);
+}
+
 static TernaryError generic_moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
     char k[128];
     const char *why = NULL;
@@ -1104,6 +1168,7 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
         }
         /* gguf_arch_check let experts through for llama only */
         snprintf(k, sizeof(k), "%s.expert_count", hdr->arch);
+        if (strcmp(hdr->arch, "llama4") == 0) return llama4_moe_config(mc, hdr);
         if (gguf_meta_u32(hdr, k, 0) > 0 || gguf_find_tensor(hdr, "blk.0.ffn_gate_inp.weight"))
             return generic_moe_config(mc, hdr);
         return TN_OK;
@@ -1346,6 +1411,40 @@ static TernaryError load_routed_experts(TransformerWeights *w, const GGUFHeader 
     }
     w->expert_w2_quant_per_layer[l]  = (int)td_exps->type;
     w->expert_w13_quant_per_layer[l] = (int)tg_exps->type;
+    return TN_OK;
+}
+
+/* A shared expert of hdim kept in the file's own type (Llama 4): zero-copy
+ * gate, up and down in w->moe_shared_w{1,3,2}[l], their GGUF types in the
+ * shared_w*_type_per_layer arrays, for the fused expert executor, which
+ * refuses (and the layer falls back) a type it has no dot for. */
+static TernaryError load_shared_expert_raw(TransformerWeights *w, const GGUFHeader *hdr, int l,
+                                           int dim, int hdim) {
+    static const char *const names[3] = { "ffn_gate_shexp.weight", "ffn_up_shexp.weight",
+                                          "ffn_down_shexp.weight" };
+    tn_i8 **dst[3] = { w->moe_shared_w1, w->moe_shared_w3, w->moe_shared_w2 };
+    int *types[3] = { w->shared_w1_type_per_layer, w->shared_w3_type_per_layer,
+                      w->shared_w2_type_per_layer };
+    char nb[128];
+    for (int i = 0; i < 3; i++) {
+        snprintf(nb, sizeof(nb), "blk.%d.%s", l, names[i]);
+        const GGUFTensor *t = gguf_find_tensor(hdr, nb);
+        if (!t) {
+            fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", nb);
+            return TN_ERR_INVALID_WEIGHTS;
+        }
+        const int down = i == 2;
+        if (!tensor_shape_ok(t, (uint64_t)(down ? hdim : dim), (uint64_t)(down ? dim : hdim)))
+            return TN_ERR_INVALID_WEIGHTS;
+        if (!moe_experts_type_ok((int)t->type, down ? hdim : dim)) {
+            fprintf(stderr, "[gguf_loader] shared expert '%s' has type %s, which the expert "
+                            "kernels do not run\n", nb, gguf_type_name(t->type));
+            return TN_ERR_UNSUPPORTED;
+        }
+        dst[i][l] = (tn_i8 *)t->data;
+        types[i][l] = (int)t->type;
+    }
+    w->moe_shared_s1[l] = w->moe_shared_s2[l] = w->moe_shared_s3[l] = 1.0f;
     return TN_OK;
 }
 
@@ -3011,6 +3110,14 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             if (!w->expert_w2_quant_per_layer || !w->expert_w13_quant_per_layer)
                 return TN_ERR_OOM;
         }
+        if (gmc.n_shared_experts > 0) {
+            w->shared_w1_type_per_layer = (int *)calloc((size_t)nl, sizeof(int));
+            w->shared_w2_type_per_layer = (int *)calloc((size_t)nl, sizeof(int));
+            w->shared_w3_type_per_layer = (int *)calloc((size_t)nl, sizeof(int));
+            if (!w->shared_w1_type_per_layer || !w->shared_w2_type_per_layer ||
+                !w->shared_w3_type_per_layer)
+                return TN_ERR_OOM;
+        }
     }
 
     /* 1. Token embedding table (vocab_size × dim).
@@ -3057,7 +3164,9 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             }
             if (store_add(store, buf) != 0) { free(buf); return TN_ERR_OOM; }
             w->token_embedding_table = buf;
-            release_converted(t);
+            /* The lookup reads the file's F32 rows in the mapping (llama.cpp
+             * get_rows); the BF16 copy is the tied head. */
+            w->embd_f32 = (float *)src;
         } else if (t->type == GGUF_TYPE_F16) {
             /* Dequant F16 → F32 → BF16 */
             tn_u16 *buf = (tn_u16 *)malloc(n * sizeof(tn_u16));
@@ -3307,12 +3416,14 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         LOAD_PROJ(w->wo, "attn_output.weight", dim,    q_rows, w->wo_type, w->so);
 
         /* FFN projections, or the router and routed experts */
-        if (gmc.is_moe) {
+        if (moe_layer_is_moe(&gmc, l)) {
             TernaryError re = load_routed_experts(w, hdr, l, dim, gmc.num_experts,
                                                   gmc.expert_hidden_dim);
             if (re == TN_OK && strcmp(hdr->arch, "gpt-oss") == 0)
                 re = gpt_oss_layer_extras(w, hdr, store, l, dim, cfg->n_heads, gmc.num_experts,
                                           gmc.expert_hidden_dim);
+            if (re == TN_OK && gmc.n_shared_experts > 0)
+                re = load_shared_expert_raw(w, hdr, l, dim, gmc.shared_expert_hidden_dim);
             if (re != TN_OK) return re;
         } else if (!gguf_find_tensor(hdr, name_with(name_buf, l, "ffn_gate.weight"))) {
             /* Phi-3: no ffn_gate; ffn_up holds the gate rows, then the up rows. */
@@ -3462,9 +3573,12 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         w->layers_are_ternary = (n_tern == n_proj && n_proj > 0);
     }
     if (gmc.is_moe) {
-        /* moe_ffn.c dispatches on the per-layer types; these are layer 0's. */
-        w->expert_w13_quant_type = w->expert_w13_quant_per_layer[0];
-        w->expert_w2_quant_type  = w->expert_w2_quant_per_layer[0];
+        /* moe_ffn.c dispatches on the per-layer types; these are the first
+         * MoE layer's. */
+        int l0 = 0;
+        while (l0 < nl - 1 && !moe_layer_is_moe(&gmc, l0)) l0++;
+        w->expert_w13_quant_type = w->expert_w13_quant_per_layer[l0];
+        w->expert_w2_quant_type  = w->expert_w2_quant_per_layer[l0];
         w->has_expert_quant      = true;
     }
     w->wcls_is_ternary    = false;

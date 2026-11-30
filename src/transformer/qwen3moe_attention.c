@@ -53,6 +53,7 @@ typedef struct {
     float softcap;       /* scores -> softcap * tanh(score / softcap); 0 = none (Gemma 2) */
     const float *sinks;  /* [n_heads] sink logits in each head's softmax; NULL = none (GPT-OSS) */
     int window;          /* attend to the last `window` positions only; 0 = all (Gemma SWA) */
+    int chunk;           /* attend within the row's chunk of `chunk` positions; 0 = all (Llama 4) */
     int group;           /* query heads per item: 1, or kv_mul (a whole KV group) */
     int n_units;         /* n_heads / group */
     int att_stride;      /* floats per head in att (>= every row's valid context) */
@@ -89,6 +90,14 @@ static void q3_softmax_sink(float *x, int n, float sink) {
     for (int i = 0; i < n; i++) x[i] *= inv;
 }
 
+/* x <- x / rms(x) (ggml_rms_norm without a weight). */
+static void rms_norm_unit(float *x, int n, float eps) {
+    float ss = 0.0f;
+    for (int i = 0; i < n; i++) ss += x[i] * x[i];
+    const float inv = 1.0f / sqrtf(ss / (float)n + eps);
+    for (int i = 0; i < n; i++) x[i] *= inv;
+}
+
 static void q3_rows_one_item(const Q3RowsHeadArgs *a, int thread_id, int item) {
     const int head_dim = a->head_dim, layer = a->layer, g = a->group;
     const int h0 = (item % a->n_units) * g, k = item / a->n_units;
@@ -99,8 +108,13 @@ static void q3_rows_one_item(const Q3RowsHeadArgs *a, int thread_id, int item) {
     float *out0 = a->out_all + (size_t)k * a->q_width + (size_t)h0 * head_dim;
     float *att = a->att + (size_t)thread_id * (size_t)g * (size_t)a->att_stride;
     const int valid_ctx = sw_valid_count(&s->sw, tok_pos);
-    /* A sliding-window layer reads only the last a->window of them. */
-    const int t0 = a->window > 0 && valid_ctx > a->window ? valid_ctx - a->window : 0;
+    /* A sliding-window layer reads only the last a->window of them; a
+     * chunked one (Llama 4) the positions of its own chunk. */
+    int t0 = a->window > 0 && valid_ctx > a->window ? valid_ctx - a->window : 0;
+    if (a->chunk > 0) {
+        const int c0 = valid_ctx - 1 - tok_pos % a->chunk;
+        if (c0 > t0) t0 = c0;
+    }
     /* Without a sliding-window wrap the t-th attended position is t, and
      * rows follow one another to the end of t's block (paged) or of the
      * context: one row lookup per run, as attention.c's head_rows. */
@@ -198,6 +212,7 @@ static void q3_layer_args(Q3RowsHeadArgs *ra, const Config *cfg, const Transform
     ra->softcap = cfg->attn_softcap;
     ra->sinks = w->attn_sinks ? w->attn_sinks[layer] : NULL;
     ra->window = config_layer_is_swa(cfg, layer) ? cfg->swa_window : 0;
+    ra->chunk = cfg->attn_chunk > 0 && !config_layer_is_nope(cfg, layer) ? cfg->attn_chunk : 0;
 }
 
 /* y += b (n floats); no-op without a bias. */
@@ -231,8 +246,8 @@ static void q3_rope_partial(float *q, float *k, const float *freq, const Config 
 /* RoPE of one row's Q and K: full rotary with YaRN, from the layer's table
  * (a sliding-window layer of Gemma 3 has its own base and no scaling;
  * Phi-3 rotates only the first Config.rope_dim dims). */
-static void q3_rope(float *q, float *k, const float *freq, const Config *cfg,
-                    const TransformerWeights *w, int layer, int head_dim, int pos) {
+static void q3_rope_rotate(float *q, float *k, const float *freq, const Config *cfg,
+                           const TransformerWeights *w, int layer, int head_dim, int pos) {
     float corr[2] = {0.0f, 0.0f};
     float freq_scale  = cfg->rope_freq_scale;
     float ext_factor  = cfg->rope_yarn_ext_factor;
@@ -259,6 +274,27 @@ static void q3_rope(float *q, float *k, const float *freq, const Config *cfg,
     }
     apply_rope_ex(q, k, freq, head_dim, pos, cfg->n_heads, cfg->n_kv_heads,
                   freq_scale, ext_factor, attn_factor, corr, cfg->rope_layout);
+}
+
+/* The positions of one row's Q and K: q3_rope_rotate, except for Llama 4
+ * (llama.cpp llama4.cpp). A Llama 4 NoPE layer leaves K as it is and scales
+ * Q by the temperature log(floor((pos + 1) / attn_temp_floor) + 1) *
+ * attn_temp_scale + 1; its other layers rotate, then RMS-normalize every
+ * head of Q and K without a weight (qk_l2_norm). */
+static void q3_rope(float *q, float *k, const float *freq, const Config *cfg,
+                    const TransformerWeights *w, int layer, int head_dim, int pos) {
+    if (config_layer_is_nope(cfg, layer)) {
+        const float t = logf(floorf((float)(pos + 1) / (float)cfg->attn_temp_floor) + 1.0f) *
+                        cfg->attn_temp_scale + 1.0f;
+        tn_vec_scale(q, t, cfg->n_heads * head_dim);
+        return;
+    }
+    q3_rope_rotate(q, k, freq, cfg, w, layer, head_dim, pos);
+    if (!cfg->qk_l2_norm) return;
+    for (int h = 0; h < cfg->n_heads; h++)
+        rms_norm_unit(q + (size_t)h * head_dim, head_dim, cfg->rms_norm_eps);
+    for (int h = 0; h < cfg->n_kv_heads; h++)
+        rms_norm_unit(k + (size_t)h * head_dim, head_dim, cfg->rms_norm_eps);
 }
 
 void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
@@ -367,7 +403,7 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
     {
         RunState *const one[1] = { s };
         Q3RowsHeadArgs ra = { one, &pos, q_buf, attn_concat, layer, 1, head_dim, kv_mul,
-                              q_width, n_kv_h, 0.0f, 0.0f, NULL, 0, 0, 0, 0, NULL };
+                              q_width, n_kv_h, 0.0f, 0.0f, NULL, 0, 0, 0, 0, 0, NULL };
         q3_layer_args(&ra, cfg, w, layer, head_dim);
         /* shortcut: an OOM for the score scratch leaves this layer's attention
          * output stale (this function returns void; the row path reports
@@ -536,7 +572,7 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     {
         Q3RowsHeadArgs ra = { states, pos_arr, q_buf_all, attn_concat_all, layer, n_tokens,
-                              head_dim, kv_mul, q_width, n_kv_h, 0.0f, 0.0f, NULL, 0, 0, 0, 0, NULL };
+                              head_dim, kv_mul, q_width, n_kv_h, 0.0f, 0.0f, NULL, 0, 0, 0, 0, 0, NULL };
         q3_layer_args(&ra, cfg, w, layer, head_dim);
         if (q3_read_phase(&ra, n_heads, tp) != TN_OK) {
             free(q_buf_all); free(k_buf_all); free(v_buf_all); free(attn_concat_all);

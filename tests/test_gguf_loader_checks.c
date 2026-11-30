@@ -762,8 +762,8 @@ static void ref_moe_ffn(GGUFHeader *h, const float *xb, float *out) {
 }
 
 /* Scalar llama forward (NORM rope, theta 10000, no output.weight -> tied
- * BF16 head) for a 1-layer model with head width hd, dense or Mixtral FFN;
- * returns logits of the last of n_pos tokens 1, 2, ... */
+ * BF16 head, F32 embedding lookup) for a 1-layer model with head width hd,
+ * dense or Mixtral FFN; returns logits of the last of n_pos tokens 1, 2, ... */
 static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
     enum { MAXP = 4 };
     const int qw = H * hd, kw = KVH * hd;
@@ -771,7 +771,7 @@ static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
     float x[DMAX], xb[DMAX], q[H * 16], o[H * 16], ffa[FF], ffb[FF], tmp[DMAX];
     for (int pos = 0; pos < n_pos; pos++) {
         int tok = pos + 1;
-        for (int i = 0; i < D; i++) x[i] = bf16_trunc(tdata(h, "token_embd.weight")[tok * D + i]);
+        for (int i = 0; i < D; i++) x[i] = tdata(h, "token_embd.weight")[tok * D + i];
         ref_rmsnorm(xb, x, tdata(h, "blk.0.attn_norm.weight"), D);
         ref_matvec(q, xb, tdata(h, "blk.0.attn_q.weight"), D, qw);
         ref_matvec(kc[pos], xb, tdata(h, "blk.0.attn_k.weight"), D, kw);
@@ -1893,7 +1893,7 @@ static void ref_gemma(GGUFHeader *h, int g3, int n_pos, const float *sinks, floa
     for (int pos = 0; pos < n_pos; pos++) {
         int tok = pos + 1;
         for (int i = 0; i < D; i++)
-            x[i] = bf16_trunc(tdata(h, "token_embd.weight")[tok * D + i]) * sqrtf((float)D);
+            x[i] = tdata(h, "token_embd.weight")[tok * D + i] * sqrtf((float)D);
         for (int l = 0; l < GL; l++) {
             const int swa = l == 0;
             ref_rmsnorm(xb, x, TD("attn_norm.weight"), D);
@@ -2075,7 +2075,7 @@ static void ref_phi3(GGUFHeader *h, int n_pos, int long_ctx, float *logits) {
     const float *qkv = tdata(h, "blk.0.attn_qkv.weight"), *up = tdata(h, "blk.0.ffn_up.weight");
     const float *ff = tdata(h, long_ctx ? "rope_factors_long.weight" : "rope_factors_short.weight");
     for (int pos = 0; pos < n_pos; pos++) {
-        for (int i = 0; i < D; i++) x[i] = bf16_trunc(tdata(h, "token_embd.weight")[(pos + 1) * D + i]);
+        for (int i = 0; i < D; i++) x[i] = tdata(h, "token_embd.weight")[(pos + 1) * D + i];
         ref_rmsnorm(xb, x, tdata(h, "blk.0.attn_norm.weight"), D);
         ref_matvec(q, xb, qkv, D, PHD);
         ref_matvec(kc[pos], xb, qkv + PHD * D, D, PHD);

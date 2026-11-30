@@ -61,7 +61,23 @@ typedef struct {
     int   sep_token_id;    /* tokenizer.ggml.seperator_token_id (WordPiece [SEP]), -1 = none */
     int   add_eos_token;   /* tokenizer.ggml.add_eos_token (Qwen3-Embedding: EOS ends the text) */
     int   add_sep_token;   /* tokenizer.ggml.add_sep_token: [SEP] between a rerank query and document */
+    /* Llama 4 (2026-11-29, llama.cpp llama4.cpp). All 0 for every other
+     * model. Every nope_step-th layer ((l + 1) % nope_step == 0) has no RoPE
+     * and attends over the whole context with its queries scaled by
+     * log(floor((pos + 1) / attn_temp_floor) + 1) * attn_temp_scale + 1;
+     * the other layers rotate, RMS-normalize Q and K after RoPE (no weight,
+     * when qk_l2_norm) and attend within their attn_chunk-position chunk. */
+    int   nope_step;
+    int   attn_chunk;
+    int   attn_temp_floor;
+    float attn_temp_scale;
+    int   qk_l2_norm;
 } Config;
+
+/* True for a Llama 4 layer without RoPE (and with full attention). */
+static inline int config_layer_is_nope(const Config *cfg, int l) {
+    return cfg->nope_step > 0 && (l + 1) % cfg->nope_step == 0;
+}
 
 /* True when layer l attends over a sliding window (cfg->swa_window > 0). */
 static inline int config_layer_is_swa(const Config *cfg, int l) {

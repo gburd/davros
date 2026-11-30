@@ -142,8 +142,8 @@ void moe_router_select(float *expert_scores, int *selected_experts, float *selec
     if (gating == MOE_GATING_SIGMOID) {
         for (int e = 0; e < num_experts; e++)
             expert_scores[e] = 1.0f / (1.0f + expf(-expert_scores[e]));
-    } else if (gating == MOE_GATING_SOFTMAX_WEIGHT) {
-        /* raw logits: the softmax is over the selected ones, below */
+    } else if (gating == MOE_GATING_SOFTMAX_WEIGHT || gating == MOE_GATING_LLAMA4) {
+        /* raw logits: the softmax (sigmoid for Llama 4) is over the selected ones, below */
     } else {
         softmax_inplace(expert_scores, num_experts);
     }
@@ -170,6 +170,8 @@ void moe_router_select(float *expert_scores, int *selected_experts, float *selec
     }
 
     if (gating == MOE_GATING_SOFTMAX_WEIGHT) softmax_inplace(selected_scores, top_k);
+    if (gating == MOE_GATING_LLAMA4)
+        for (int i = 0; i < top_k; i++) selected_scores[i] = 1.0f / (1.0f + expf(-selected_scores[i]));
 
     /* Step 5: optional renormalization (Qwen3-MoE norm_topk_prob) — the
      * sum is clamped like llama.cpp (smallest normal fp16) — then scale. */
