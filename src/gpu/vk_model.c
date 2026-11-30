@@ -1839,6 +1839,11 @@ int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const 
  * it blocks (vk_submit_wait_spin): a decode segment (one layer's attention)
  * takes about 0.3 ms on an RTX 3070 Ti, a 256-row prompt segment a few. */
 #define SPLIT_SPIN_NS 20000000LL
+/* The same for a streamed step's segments, which copy a layer's experts
+ * (393 MB for Qwen3-30B-A3B, tens of ms over PCIe): past SPLIT_SPIN_NS the
+ * blocking wait added about 10 ms to each on the RTX 3070 Ti. The thread
+ * has nothing else to do meanwhile (the pool's fill ran before the wait). */
+#define STREAM_SPIN_NS 1000000000LL
 
 /* A step of a MoE split part (m->host): one segment per host layer, each
  * submitted and waited for on this thread (polling its fence), then the
@@ -1957,7 +1962,7 @@ static int forward_streamed(VkModel *m, int n, const unsigned char *want, int sp
         if (stop < 0) break;
         if (vk_submit_nowait(m->vk) != 0) break;
         stream_fill(m, stop, b);
-        if (vk_wait_spin(m->vk, SPLIT_SPIN_NS) != 0) break;
+        if (vk_wait_spin(m->vk, STREAM_SPIN_NS) != 0) break;
         m->st_buf = b;
         b = 1 - b;
         from = stop;
@@ -1981,6 +1986,21 @@ static void probe_rows_fill(float *x, int n, int dim) {
         st = st * 1664525u + 1013904223u;
         x[i] = (float)(st >> 8) / (float)(1u << 23) - 1.0f;
     }
+}
+
+/* The copy of part layer i's set from st_host[0] to the device alone, the
+ * best of 3: the PCIe rate the streamed steps get. Seconds, 0 on failure. */
+static double probe_copy(VkModel *m, int i) {
+    double best = 0;
+    for (int k = 0; k < 3; k++) {
+        if (vk_begin(m->vk) != 0) return 0;
+        double t0 = vk_now_ns();
+        vk_copy(m->vk, m->st_host[0], 0, m->st_dev, 0, m->st_lay[i].bytes);
+        if (vk_submit_wait_spin(m->vk, STREAM_SPIN_NS) != 0) return 0;
+        double t = (vk_now_ns() - t0) * 1e-9;
+        if (best == 0 || t < best) best = t;
+    }
+    return best;
 }
 
 /* One host layer i's FFN for n rows of x, the best of `rounds` after a
@@ -2007,7 +2027,7 @@ static void probe_layer(VkModel *m, int i, const float *x, float *xc, int n, int
             m->st_buf = 0;
             record_stream_ffn(m, &m->L[i], i, n);
             m->st_buf = -1;
-            if (vk_submit_wait_spin(m->vk, SPLIT_SPIN_NS) == 0) g = (vk_now_ns() - t0) * 1e-9;
+            if (vk_submit_wait_spin(m->vk, STREAM_SPIN_NS) == 0) g = (vk_now_ns() - t0) * 1e-9;
         }
         if (k == 0) continue;   /* the warm-up: pipelines, clocks, page cache */
         if (c > 0 && (*tc == 0 || c < *tc)) *tc = c;
@@ -2039,12 +2059,15 @@ static int stream_probe(VkModel *m) {
             probe_layer(m, i, x, xc, r, 2, &tc, &tf, &tg);
             double ts = tf > tg ? tf : tg;
             if (len > 0 && (size_t)len < sizeof(line))
-                len += snprintf(line + len, sizeof(line) - (size_t)len, " %d rows %.1f/%.1f", r, tc * 1e3, ts * 1e3);
+                len += snprintf(line + len, sizeof(line) - (size_t)len, " %d rows %.1f/%.1f (fill %.1f, GPU %.1f)", r,
+                                tc * 1e3, ts * 1e3, tf * 1e3, tg * 1e3);
             if (tc > 0 && ts > 0 && ts < tc) { if (!from) from = r; }
             else from = 0;
             if (r == m->max_rows) break;
         }
-        printf("%s; streaming from %d rows%s\n", line, from, from ? "" : " (never)");
+        double tcp = probe_copy(m, i);
+        printf("%s; the copy alone %.1f ms (%.1f GB/s); streaming from %d rows%s\n", line, tcp * 1e3,
+               tcp > 0 ? (double)m->st_lay[i].bytes / tcp / 1e9 : 0.0, from, from ? "" : " (never)");
     }
     free(x);
     free(xc);
