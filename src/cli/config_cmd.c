@@ -118,7 +118,8 @@ static const SetupStep STEPS[] = {
       "While it answers, davros keeps the conversation in memory. This choice trades\n"
       "  memory for precision; it matters most for long chats.",
       "f32 = most precise, uses the most memory (the default).\n"
-      "  i8  = half the memory, practically the same answers.\n"
+      "  i8  = half the memory, practically the same answers; on a Vulkan GPU\n"
+      "        (--device vulkan) it also about halves the conversation memory.\n"
       "  i4  = a quarter of the memory, for very long chats or small computers; answers may\n"
       "        differ slightly.",
       "Yes, from the next start: `davros config set kv-type <f32|i8|i4>`." },
