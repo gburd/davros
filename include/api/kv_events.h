@@ -38,6 +38,8 @@
 #include <stdint.h>
 
 #define KV_EVENTS_KEEP   4096   /* event batches kept for reconnecting subscribers */
+#define KV_EVENTS_KEEP_BYTES (16u << 20)   /* and at most this much of their text (the newest always) */
+#define KV_EVENTS_MAX_SUBSCRIBERS 8      /* GET /v1/kv_events streams at once (a router needs one or two) */
 #define KV_EVENTS_POOL   4096   /* each engine pool's own ring between drains */
 
 typedef struct KvEvents KvEvents;

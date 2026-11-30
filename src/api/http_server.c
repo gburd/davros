@@ -4625,6 +4625,12 @@ static void on_engine_kv_events(EngineShared *sh) {
     }
 }
 
+static int count_member(xtc_pid_t pid, void *user) {
+    (void)pid;
+    (void)user;
+    return 0;
+}
+
 /* GET /v1/kv_events[?since=N] (--kv-events): the block events as SSE, from
  * sequence `since` (or the Last-Event-ID header; default: from now) for as
  * long as the client listens. The stream is chunked on a kept-alive
@@ -4659,7 +4665,17 @@ static int handle_kv_events(Conn *c, ApiContext *ctx, const char *query, const c
             return 400;
         }
     }
+    /* At most KV_EVENTS_MAX_SUBSCRIBERS streams: each wake-up from the
+     * engine costs every subscriber a copy under the hub mutex the engine
+     * takes next. The group is the count: its members leave it on every
+     * exit, a fault or a kill included (request_exited). */
     xtc_reg_t *reg = xtc_app_registry(ctx->app);
+    if (xtc_pg_members(reg, REQ_GROUP_KV_EVENTS, count_member, NULL) >= KV_EVENTS_MAX_SUBSCRIBERS) {
+        char why[96];
+        snprintf(why, sizeof(why), "%d KV event subscribers already (the most at once)", KV_EVENTS_MAX_SUBSCRIBERS);
+        send_error_ex(c, 503, why, extra_headers);
+        return 503;
+    }
     (void)xtc_pg_subscribe(reg, REQ_GROUP_KV_EVENTS, xtc_self());
     (void)xtc_pg_subscribe(reg, REQ_GROUP_READING, xtc_self());
     send_response_ex(c, 200, "text/event-stream", NULL, 1, extra_headers);

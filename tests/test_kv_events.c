@@ -203,6 +203,30 @@ static void lost_resyncs_from_pool(void) {
     kv_events_free(h);
 }
 
+/* The kept ring is bounded by its text as well as its count (review C7):
+ * 1000 batches of about 40 KB each (10 blocks of 1024 token ids) keep
+ * about 16 MiB, and a subscriber from the start gets the gap first. */
+static void ring_bounded_by_bytes(void) {
+    KvEvents *h = kv_events_new(1, 1024, 0);
+    static int tok[1024];
+    for (int i = 0; i < 1024; i++) tok[i] = 1000;
+    for (int i = 0; i < 1000; i++) {
+        for (int b = 0; b < 10; b++) {
+            KvPoolEvent e = stored((uint64_t)(100 + i * 10 + b), 0, NULL);
+            kv_events_add(h, 0, &e, tok);
+        }
+        kv_events_commit(h, 0, 0);
+    }
+    long long next = 0;
+    char *s = kv_events_since(h, 0, 0, &next);
+    size_t len = s ? strlen(s) : 0;
+    TEST_ASSERT(s && strncmp(s, "event: gap\n", 11) == 0 && next == 1000, "the oldest went: a gap, then the rest");
+    TEST_ASSERT(len <= KV_EVENTS_KEEP_BYTES + 200 && len > KV_EVENTS_KEEP_BYTES / 2,
+                "what is kept is about KV_EVENTS_KEEP_BYTES");
+    free(s);
+    kv_events_free(h);
+}
+
 /* The snapshot's block set stays a set: a hash stored again after another
  * hash in its probe chain was removed is still one entry (review C8).
  * 2 and 1026 share a slot in a 1024-slot table. */
@@ -258,6 +282,7 @@ int main(void) {
     RUN_TEST(behind_ring_big_batch_advances);
     RUN_TEST(foreign_ids_get_a_gap);
     RUN_TEST(lost_resyncs_from_pool);
+    RUN_TEST(ring_bounded_by_bytes);
     RUN_TEST(held_table_under_churn);
     TEST_SUMMARY();
 }

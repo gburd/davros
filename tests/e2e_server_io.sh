@@ -371,6 +371,16 @@ for _ in range(6):
     l = r.fp.readline()
     if l.startswith(b"id: "): lid = l; break
 c.close()
+# At most 8 streams at once: a 9th gets 503 (one listener is running).
+subs = []
+for _ in range(7):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    c.request("GET", "/v1/kv_events"); r = c.getresponse(); r.fp.readline(); subs.append((c, r.status))
+c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+c.request("GET", "/v1/kv_events", headers={"Connection": "close"}); ninth = c.getresponse().status; c.close()
+for c, _ in subs: c.close()
+cap = [st for _, st in subs] == [200] * 7 and ninth == 503
+time.sleep(0.5)
 # since must be a whole number, found by its own name.
 codes = []
 for q in ("since=-1", "since=abc", "nosince=5", "x=1&since=%d" % (last - 1)):
@@ -393,11 +403,12 @@ ok = {
     "resume": last > 0 and first.strip().decode() == "id: %d" % last and lid.strip().decode() == "id: %d" % last,
     "ahead": len(ahead) >= 2 and ahead[0] == "event: gap" and ahead[-1].startswith("id: "),
     "since": codes[:3] == [400, 400, 200] and codes[3:] == [200, "id: %d" % last],
+    "cap": cap,
     "cleared": cleared,
 }
 for k, v in ok.items(): print(k, "ok" if v else "bad")
 print("detail", s1, s2, len(stored), sorted(x for x in sessions if x), chained, shape, len(hashes - held), snap["seq"], last,
-      first.strip().decode(), lid.strip().decode(), ahead, codes)
+      first.strip().decode(), lid.strip().decode(), ahead, codes, cap)
 PY
 kv() { awk -v k="$1" '$1 == k {print $2}' "$TMP/kv.out"; }
 [ "$(kv stored)" = ok ] \
@@ -409,6 +420,8 @@ kv() { awk -v k="$1" '$1 == k {print $2}' "$TMP/kv.out"; }
     || fail "resume: $(grep detail "$TMP/kv.out")"
 [ "$(kv ahead)" = ok ] && pass "a Last-Event-ID this process never issued gets a gap event, then the batches" \
     || fail "an id ahead of the stream: $(grep detail "$TMP/kv.out")"
+[ "$(kv cap)" = ok ] && pass "eight /v1/kv_events streams at once; the ninth gets 503" \
+    || fail "subscriber cap: $(grep detail "$TMP/kv.out")"
 [ "$(kv since)" = ok ] && pass "since=-1 and since=abc are 400; nosince=5 is not since; x=1&since=N-1 is" \
     || fail "since parsing: $(grep detail "$TMP/kv.out")"
 [ "$(kv cleared)" = ok ] && pass "POST /v1/prompt_cache/clear is an AllBlocksCleared event" \

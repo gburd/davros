@@ -28,7 +28,7 @@ typedef struct {
     long long lost;       /* the pool's events_lost at the last commit */
 } Engine;
 
-typedef struct { long long seq; char *sse; } Kept;
+typedef struct { long long seq; char *sse; size_t len; } Kept;
 
 struct KvEvents {
     pthread_mutex_t mu;
@@ -36,6 +36,7 @@ struct KvEvents {
     Engine    *eng;
     Kept       ring[KV_EVENTS_KEEP];
     int        head, n;          /* ring: oldest at head */
+    size_t     kept_bytes;       /* sum of the ring's len */
     long long  base, seq;        /* the sequence before the first batch; the newest */
 };
 
@@ -192,13 +193,19 @@ void kv_events_commit(KvEvents *h, int engine, long long lost) {
     free(events);
     char *sse = jb_finish(&jb);
     if (sse) {
-        if (h->n == KV_EVENTS_KEEP) {
+        /* Kept: the newest KV_EVENTS_KEEP batches, fewer when their text
+         * passes KV_EVENTS_KEEP_BYTES (big batches: long prompts, a large
+         * --max-batched-tokens); a subscriber behind them gets the gap. */
+        size_t len = strlen(sse);
+        while (h->n > 0 && (h->n == KV_EVENTS_KEEP || h->kept_bytes + len > KV_EVENTS_KEEP_BYTES)) {
+            h->kept_bytes -= h->ring[h->head].len;
             free(h->ring[h->head].sse);
             h->head = (h->head + 1) % KV_EVENTS_KEEP;
             h->n--;
         }
-        h->ring[(h->head + h->n) % KV_EVENTS_KEEP] = (Kept){ seq, sse };
+        h->ring[(h->head + h->n) % KV_EVENTS_KEEP] = (Kept){ seq, sse, len };
         h->n++;
+        h->kept_bytes += len;
     }
     pthread_mutex_unlock(&h->mu);
 }
@@ -235,7 +242,7 @@ char *kv_events_since(KvEvents *h, long long since, size_t max_bytes, long long 
     for (int i = 0; i < h->n; i++) {
         const Kept *k = &h->ring[(h->head + i) % KV_EVENTS_KEEP];
         if (k->seq <= since) continue;
-        if (max_bytes && jb.len > gap_len && jb.len - gap_len + strlen(k->sse) > max_bytes) break;
+        if (max_bytes && jb.len > gap_len && jb.len - gap_len + k->len > max_bytes) break;
         jb_raw(&jb, k->sse);
         *next = k->seq;
     }
