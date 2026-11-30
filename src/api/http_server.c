@@ -2830,7 +2830,7 @@ static int pool_grammar(void *arg) {
  * Returns 0, 1 when refused (400 sent), or -1 when the pool is full (503
  * sent). */
 static const char *constraint_name(const ChatRequest *req) {
-    return req->json_schema ? "json schema" : req->guided_kind == GUIDED_REGEX ? "regex"
+    return req->json_schema ? "json_schema" : req->guided_kind == GUIDED_REGEX ? "regex"
          : req->guided_kind == GUIDED_CHOICE ? "choice" : "grammar";
 }
 
