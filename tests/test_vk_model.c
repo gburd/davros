@@ -1009,7 +1009,12 @@ int main(void) {
      * moves logits by a few percent, so the reference is the CPU's own
      * 8-bit path (its default for Q8_0): both are scored against the CPU's
      * f32-activation logits, and the GPU must be no further off (mean KL
-     * divergence of the next-token distributions, and argmax agreement). */
+     * divergence of the next-token distributions, and argmax agreement).
+     * The CPU's 8-bit run takes the model's own weights: for a K-quant
+     * model (2026-11-30: Q4_K and Q6_K on matvec_kq) the reference
+     * (cpu_weights) holds F32 copies, which no 8-bit path rounds, while
+     * the CPU's own Q4_K and Q6_K kernels round activations to 8 bits
+     * (Q8_K). For the others the two are the same weights. */
     if (same) {
         setenv("DAVROS_VK_IDOT", "1", 1);
         VkCtx *vk8 = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
@@ -1026,7 +1031,7 @@ int main(void) {
             tn_q8_0_f32_activations = 0;
             M.state->current_pos = 0;
             for (int p = 0; p < 24; p++) {
-                const float *c7 = transformer_forward(seq[p], p, &M.config, cpu_weights(&M), M.state, &M.moe_config, tp);
+                const float *c7 = transformer_forward(seq[p], p, &M.config, &M.weights, M.state, &M.moe_config, tp);
                 kl_cpu += kl_div(ref + (size_t)p * V, c7, V) / 24;
                 agree_cpu += argmax(c7, V) == argmax(ref + (size_t)p * V, V);
             }
@@ -1040,7 +1045,19 @@ int main(void) {
             }
             printf("  8-bit activations vs f32: GPU mean KL %.2e nats, argmax %d/24; CPU 8-bit %.2e, %d/24\n",
                    kl_gpu, agree_gpu, kl_cpu, agree_cpu);
-            TEST_ASSERT(kl_gpu <= 2 * kl_cpu + 1e-4, "8-bit activations: GPU within 2x the CPU 8-bit path's KL divergence");
+            /* The CPU's Q4_K and Q6_K kernels round activations in 256-element
+             * blocks (Q8_K), far coarser than quant_q8's 32 (SmolLM2-1.7B
+             * Q4_K_M: mean KL 1.28 nats on the CPU, 3.1e-3 on the GPU), so
+             * for a K-quant model the bound is the GPU's own 8-bit error on
+             * Q8_0 models (2.6e-3 to 2.9e-3) with room: 1e-2. */
+            int kq_model = 0;
+            for (int l = 0; l < M.config.n_layers; l++)
+                kq_model |= M.weights.wq_type[l] == WEIGHT_TYPE_Q4K || M.weights.wq_type[l] == WEIGHT_TYPE_Q4K_X8 ||
+                            M.weights.w2_type[l] == WEIGHT_TYPE_Q6K || M.weights.wv_type[l] == WEIGHT_TYPE_Q6K;
+            if (kq_model)
+                TEST_ASSERT(kl_gpu < 1e-2, "8-bit activations (K-quants): GPU mean KL divergence under 1e-2 nats");
+            else
+                TEST_ASSERT(kl_gpu <= 2 * kl_cpu + 1e-4, "8-bit activations: GPU within 2x the CPU 8-bit path's KL divergence");
             /* Near-tie positions flip either way (SmolLM2-1.7B: 21/24 on an RTX, 22 on an Iris Xe, 23
              * on the CPU); a wrong scale or layout flips most of them. */
             TEST_ASSERT(agree_gpu >= 18, "8-bit activations: GPU argmax matches f32 at 18 of 24 positions or more");

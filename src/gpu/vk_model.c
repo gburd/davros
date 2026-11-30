@@ -180,6 +180,7 @@ struct VkModel {
     VkBuf *meta;                          /* host-visible: pos, slot, x rows */
     VkPipe *p_matvec, *p_matmul, *p_matmul_cm, *p_matmul_cm_s, *p_rms, *p_rope, *p_kv, *p_attn, *p_attn_gqa, *p_attn_reduce, *p_silu, *p_add;
     VkPipe *p_matvec_q8[MVQ_N], *p_quant; /* NULL without integer dot products */
+    VkPipe *p_matvec_kq[MVQ_N];           /* Q4_K and Q6_K on 8-bit activations, as matvec_q8 */
     VkPipe *p_matmul_q8;                  /* Q8_0 steps past mv_rows_q8 (matmul_q8 or matmul_q8_cm); NULL: the f16/f32 matmuls */
     uint32_t q8mm_bm, q8mm_bn;            /* its tile: weight rows x input rows */
     VkPipe *p_attn_rows;                  /* NULL for head widths other than 64 and 128 */
@@ -748,6 +749,7 @@ void vk_model_free(VkModel *m) {
                      m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8 };
     for (size_t i = 0; i < sizeof(ps) / sizeof(*ps); i++) vk_pipe_free(c, ps[i]);
     for (int i = 0; i < MVQ_N; i++) vk_pipe_free(c, m->p_matvec_q8[i]);
+    for (int i = 0; i < MVQ_N; i++) vk_pipe_free(c, m->p_matvec_kq[i]);
     free(m);
 }
 
@@ -856,7 +858,9 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
             const uint32_t spec[4] = { MVQ_LOCAL, m->mvq_wr[i], 1u << i, MVQ_KC };
             m->p_matvec_q8[i] = vk_pipe_new_sg(vk, VKS_MATVEC_Q8, VKS_MATVEC_Q8_LEN, 48, spec, 4, m->mvq_sg);
             vk_pipe_set_name(m->p_matvec_q8[i], "matvec_q8");
-            if (!m->p_matvec_q8[i]) FAIL("could not create the integer-dot pipelines");
+            m->p_matvec_kq[i] = vk_pipe_new_sg(vk, VKS_MATVEC_KQ, VKS_MATVEC_KQ_LEN, 48, spec, 4, m->mvq_sg);
+            vk_pipe_set_name(m->p_matvec_kq[i], "matvec_kq");
+            if (!m->p_matvec_q8[i] || !m->p_matvec_kq[i]) FAIL("could not create the integer-dot pipelines");
         }
         m->p_quant = vk_pipe_new(vk, VKS_QUANT_Q8, VKS_QUANT_Q8_LEN, (uint32_t)sizeof(PQuant), local, 1);
         vk_pipe_set_name(m->p_quant, "quant_q8");
@@ -1196,19 +1200,18 @@ void vk_model_profile_report(VkModel *m, FILE *f) {
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm,
                      m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine,
                      m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8,
-                     m->p_matvec_q8[0], m->p_matvec_q8[1], m->p_matvec_q8[2], m->p_matvec_q8[3], m->p_matvec_q8[4] };
+                     m->p_matvec_q8[0], m->p_matvec_q8[1], m->p_matvec_q8[2], m->p_matvec_q8[3], m->p_matvec_q8[4],
+                     m->p_matvec_kq[0], m->p_matvec_kq[1], m->p_matvec_kq[2], m->p_matvec_kq[3], m->p_matvec_kq[4] };
     vk_profile_report(m->vk, ps, (int)(sizeof(ps) / sizeof(ps[0])), f);
 }
 
 /* Quantizes rows x n of x into xq for the matmuls that read x next, when
- * one of them has Q8_0 weights (q8) and they will run on integer dots
- * (matvec_q8, or matmul_q8 past mv_rows_q8), then a barrier. Call it after x is written and before
- * those matmuls; mm() uses xq only for the buffer quantized last
- * (m->xq_of). krows: the row count the matmuls pick their kernel by (mm's
- * krows), rows or more. */
-static void quant_x(VkModel *m, const VkBuf *x, int n, int rows, int krows, int q8) {
+ * one of them runs on 8-bit activations (need: reads_xq of their weight
+ * types), then a barrier. Call it after x is written and before those
+ * matmuls; mm() uses xq only for the buffer quantized last (m->xq_of). */
+static void quant_x(VkModel *m, const VkBuf *x, int n, int rows, int need) {
     m->xq_of = NULL;
-    if (!m->p_quant || !q8 || (krows > m->mv_rows_q8 && !m->p_matmul_q8)) return;
+    if (!need) return;
     PQuant p = { vk_buf_addr(x), vk_buf_addr(m->xq), (uint32_t)n, (uint32_t)rows };
     uint32_t blocks = (uint32_t)rows * (uint32_t)(n / 32);
     vk_dispatch(m->vk, m->p_quant, &p, (blocks + LOCAL - 1) / LOCAL, 1, 1);
@@ -1220,15 +1223,24 @@ static void quant_x(VkModel *m, const VkBuf *x, int n, int rows, int krows, int 
  * (Q8_0 meaning: activations quantized by quant_x). Each kernel gives a
  * row the same bits whatever the step's other rows; a step that crosses
  * from one kernel to the next does not (vk_model_same_kernel_rows). */
-enum { MM_Q8, MM_Q8MM, MM_VEC, MM_CM_S, MM_CM, MM_TILED, MM_TR };
+enum { MM_Q8, MM_Q8MM, MM_KQ, MM_VEC, MM_CM_S, MM_CM, MM_TILED, MM_TR };
 static int mm_kernel(const VkModel *m, int wt, int rows) {
     /* Trellis: its own kernel on the codes, else F16 tiles (mm_tr). */
     if (wt == WT_TR) return rows <= TR_MV_ROWS ? MM_TR : mm_kernel(m, m->p_matmul_cm ? WT_F16 : WT_F32, rows);
     if (wt == WT_Q8_0 && m->p_quant && rows <= m->mv_rows_q8) return MM_Q8;
     if (wt == WT_Q8_0 && m->p_matmul_q8) return MM_Q8MM;
+    /* K-quants on 8-bit activations up to the same bound (2026-11-30). */
+    if ((wt == WT_Q4K || wt == WT_Q6K) && m->p_matvec_kq[0] && rows <= m->mv_rows_q8) return MM_KQ;
     if (rows <= (m->p_matmul_cm ? MV_ROWS_CM : 16)) return MM_VEC;
     if (m->p_matmul_cm && rows <= CM_SMALL_ROWS) return MM_CM_S;
     return m->p_matmul_cm ? MM_CM : MM_TILED;
+}
+
+/* Whether a matmul of weight type wt over a step of rows rows reads 8-bit
+ * activations (quant_x's xq). */
+static int reads_xq(const VkModel *m, int wt, int rows) {
+    int k = mm_kernel(m, wt, rows);
+    return k == MM_Q8 || k == MM_Q8MM || k == MM_KQ;
 }
 
 /* out (+)= W x for rows rows of x, on the kernel mm_kernel picks for
@@ -1238,13 +1250,18 @@ static int mm_kernel(const VkModel *m, int wt, int rows) {
 static void mm(VkModel *m, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d, int rows, int krows, int acc) {
     PMatmul p = { vk_buf_addr(w), vk_buf_addr(x), vk_buf_addr(out), (uint32_t)n, (uint32_t)d,
                   (uint32_t)rows, (uint32_t)wt, (uint32_t)acc, 0 };
-    switch (mm_kernel(m, wt == WT_Q8_0 && m->xq_of == x ? WT_Q8_0 : WT_F32, krows)) {
-    case MM_Q8: {
+    /* Without x in xq (no quant_x for it) every type takes the f32/f16
+     * kernels, as F32 weights would. */
+    int k = mm_kernel(m, m->xq_of == x ? wt : WT_F32, krows);
+    switch (k) {
+    case MM_Q8:
+    case MM_KQ: {
         int i = 0;
         while ((1 << i) < rows && i < MVQ_N - 1) i++;
         uint32_t per_wg = m->mvq_wr[i] * (MVQ_LOCAL / m->mvq_sg);
         p.x = vk_buf_addr(m->xq);
-        vk_dispatch(m->vk, m->p_matvec_q8[i], &p, ((uint32_t)d + per_wg - 1) / per_wg, 1, 1);
+        vk_dispatch(m->vk, k == MM_Q8 ? m->p_matvec_q8[i] : m->p_matvec_kq[i], &p,
+                    ((uint32_t)d + per_wg - 1) / per_wg, 1, 1);
         break;
     }
     case MM_Q8MM:
@@ -1464,7 +1481,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         PRms pr = { vk_buf_addr(m->x), vk_buf_addr(y->rms_att), vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)n, cfg->rms_norm_eps };
         vk_dispatch(m->vk, m->p_rms, &pr, (uint32_t)n, 1, 1);
         vk_barrier(m->vk);
-        quant_x(m, m->xb, dim, n, n, y->tq == WT_Q8_0 || y->tk == WT_Q8_0 || y->tv == WT_Q8_0);
+        quant_x(m, m->xb, dim, n, reads_xq(m, y->tq, n) || reads_xq(m, y->tk, n) || reads_xq(m, y->tv, n));
         tr_rotate(m, y, QKV, 3, m->xb, dim, n);
         mmw(m, y, 0, y->wq, y->tq, m->xb, m->q, dim, qd, n, 0);
         mmw(m, y, 1, y->wk, y->tk, m->xb, m->k, dim, kvd, n, 0);
@@ -1516,7 +1533,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
             vk_dispatch(m->vk, m->p_attn, &pa, (uint32_t)n, (uint32_t)m->nq, 1);
         }
         vk_barrier(m->vk);
-        quant_x(m, m->att, qd, n, n, y->to == WT_Q8_0);
+        quant_x(m, m->att, qd, n, reads_xq(m, y->to, n));
         tr_rotate(m, y, O, 1, m->att, qd, n);
         mmw(m, y, 3, y->wo, y->to, m->att, m->x, qd, dim, n, 1);    /* x += wo . att */
         vk_barrier(m->vk);
@@ -1527,7 +1544,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
             record_moe(m, y, n);
             continue;
         }
-        quant_x(m, m->xb, dim, n, n, y->t1 == WT_Q8_0 || y->t3 == WT_Q8_0);
+        quant_x(m, m->xb, dim, n, reads_xq(m, y->t1, n) || reads_xq(m, y->t3, n));
         tr_rotate(m, y, GU, 2, m->xb, dim, n);
         mmw(m, y, 4, y->w1, y->t1, m->xb, m->hb, dim, hid, n, 0);
         mmw(m, y, 6, y->w3, y->t3, m->xb, m->hb2, dim, hid, n, 0);
@@ -1535,7 +1552,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         PSilu ps = { vk_buf_addr(m->hb), vk_buf_addr(m->hb2), (uint32_t)(n * hid), (uint32_t)cfg->act_type };
         vk_dispatch(m->vk, m->p_silu, &ps, (uint32_t)((n * hid + LOCAL - 1) / LOCAL), 1, 1);
         vk_barrier(m->vk);
-        quant_x(m, m->hb, hid, n, n, y->t2 == WT_Q8_0);
+        quant_x(m, m->hb, hid, n, reads_xq(m, y->t2, n));
         tr_rotate(m, y, DOWN, 1, m->hb, hid, n);
         mmw(m, y, 5, y->w2, y->t2, m->hb, m->x, hid, dim, n, 1);     /* x += w2 . h */
         vk_barrier(m->vk);
@@ -1568,7 +1585,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         vk_barrier(m->vk);
         /* xb was rewritten since its quantization; a Q8_0 classifier reads
          * 8-bit activations like the projections (and the CPU's head). */
-        quant_x(m, m->xb, dim, pn, wanted, m->tcls == WT_Q8_0);
+        quant_x(m, m->xb, dim, pn, reads_xq(m, m->tcls, wanted));
         mm(m, m->wcls, m->tcls, m->xb, m->logits, dim, m->vocab, pn, wanted, 0);
         vk_barrier(m->vk);
         vk_copy(m->vk, m->logits, 0, m->logits_host, (size_t)nw * m->vocab * 4, (size_t)pn * m->vocab * 4);

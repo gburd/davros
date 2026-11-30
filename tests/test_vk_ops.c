@@ -193,10 +193,10 @@ typedef struct { uint64_t x, xq; uint32_t n, rows; } PQuant;
  * returns 1 + the count of codes further off). Returns relative L2 error. The
  * data comes from seed: the first rows of x, and w, are the same for any
  * row count. keep (rows x d floats, may be NULL) gets the output. */
-static double run_q8(VkCtx *vk, VkPipe *pq, VkPipe *pv, uint32_t per_wg, uint32_t bn, int n, int d, int rows,
-                     int acc, uint32_t seed, float *keep) {
+static double run_q8_wt(VkCtx *vk, VkPipe *pq, VkPipe *pv, int wt, uint32_t per_wg, uint32_t bn, int n, int d,
+                        int rows, int acc, uint32_t seed, float *keep) {
     rng = seed;
-    void *w = make_w(2, n, d);
+    void *w = make_w(wt, n, d);
     float *x = (float *)malloc((size_t)rows * n * 4), *o = (float *)malloc((size_t)rows * d * 4);
     float *o0 = (float *)malloc((size_t)rows * d * 4), *xr = (float *)malloc((size_t)rows * n * 4);
     for (int i = 0; i < rows * n; i++) x[i] = frand() * (i % 7 == 0 ? 4.0f : 1.0f);
@@ -208,14 +208,17 @@ static double run_q8(VkCtx *vk, VkPipe *pq, VkPipe *pv, uint32_t per_wg, uint32_
         for (int i = 0; i < 32; i++) xr[b * 32 + i] = nearbyintf(x[b * 32 + i] * id);
     }
     size_t xq_bytes = (size_t)rows * n + (size_t)rows * (n / 32) * 4;
-    VkBuf *bw = vk_buf_new(vk, wbytes(2, n, d), 0), *bx = vk_buf_new(vk, (size_t)rows * n * 4, 0);
+    size_t wb = wt == WT_Q6K ? (size_t)n * d / 256 * 212 : wbytes(wt, n, d);
+    void *wdev = wt == WT_Q6K ? q6k_planes(w, n, d) : w;
+    VkBuf *bw = vk_buf_new(vk, wb, 0), *bx = vk_buf_new(vk, (size_t)rows * n * 4, 0);
     VkBuf *bq = vk_buf_new(vk, xq_bytes, 0), *bo = vk_buf_new(vk, (size_t)rows * d * 4, 0);
-    vk_upload(vk, bw, 0, w, wbytes(2, n, d));
+    vk_upload(vk, bw, 0, wdev, wb);
+    if (wdev != w) free(wdev);
     vk_upload(vk, bx, 0, x, (size_t)rows * n * 4);
     vk_upload(vk, bo, 0, o0, (size_t)rows * d * 4);
     PQuant pqc = { vk_buf_addr(bx), vk_buf_addr(bq), (uint32_t)n, (uint32_t)rows };
     PMatmul p = { vk_buf_addr(bw), vk_buf_addr(bq), vk_buf_addr(bo), (uint32_t)n, (uint32_t)d,
-                  (uint32_t)rows, 2, (uint32_t)acc, 0 };
+                  (uint32_t)rows, (uint32_t)wt, (uint32_t)acc, 0 };
     vk_begin(vk);
     vk_dispatch(vk, pq, &pqc, ((uint32_t)(rows * n / 32) + 255) / 256, 1, 1);
     vk_barrier(vk);
@@ -246,13 +249,70 @@ static double run_q8(VkCtx *vk, VkPipe *pq, VkPipe *pv, uint32_t per_wg, uint32_
     for (int r = 0; r < rows; r++)
         for (int j = 0; j < d; j++) {
             double s = acc ? o0[(size_t)r * d + j] : 0;
-            for (int k = 0; k < n; k++) s += (double)xr[(size_t)r * n + k] * wval(2, w, n, d, j, k);
+            for (int k = 0; k < n; k++) s += (double)xr[(size_t)r * n + k] * wval(wt, w, n, d, j, k);
             double e = o[(size_t)r * d + j] - s;
             num += e * e; den += s * s;
         }
     vk_buf_free(vk, bw); vk_buf_free(vk, bx); vk_buf_free(vk, bq); vk_buf_free(vk, bo);
     free(w); free(x); free(o); free(o0); free(xr);
     return sqrt(num / (den > 0 ? den : 1));
+}
+
+static double run_q8(VkCtx *vk, VkPipe *pq, VkPipe *pv, uint32_t per_wg, uint32_t bn, int n, int d, int rows,
+                     int acc, uint32_t seed, float *keep) {
+    return run_q8_wt(vk, pq, pv, 2, per_wg, bn, n, d, rows, acc, seed, keep);
+}
+
+/* matvec_kq (2026-11-30): Q4_K and Q6_K weights on quant_q8's 8-bit
+ * activations, in the pipelines vk_model.c makes at subgroup size sg
+ * (matvec_q8's shapes): against the reference over the same codes, and
+ * batch invariance across the pass widths and a 64-row step, as for
+ * matvec_q8. */
+static void test_matvec_kq(VkCtx *vk, VkPipe *pq, uint32_t sg) {
+    static const uint32_t wr[5] = { 2, 1, 1, 4, 4 };   /* MVQ_WR */
+    VkPipe *pk[5];
+    uint32_t per_wg[5];
+    int ok = 1;
+    char what[128];
+    for (int i = 0; i < 5; i++) {
+        const uint32_t spec[4] = { 128, wr[i], 1u << i, 32 };
+        pk[i] = vk_pipe_new_sg(vk, VKS_MATVEC_KQ, VKS_MATVEC_KQ_LEN, sizeof(PMatmul), spec, 4, sg);
+        per_wg[i] = wr[i] * (128 / sg);
+        ok = ok && pk[i];
+    }
+    snprintf(what, sizeof(what), "matvec_kq pipelines, subgroups of %u", sg);
+    TEST_ASSERT(ok, what);
+    /* n: one super-block, a chunk and a half (48 blocks), two chunks; d:
+     * partial row groups. */
+    static const int kqs[][2] = { { 256, 70 }, { 1536, 33 }, { 2048, 130 } };
+    static const int runs[][2] = { { 0, 1 }, { 1, 2 }, { 2, 3 }, { 3, 8 }, { 4, 11 }, { 4, 16 }, { 4, 33 } };
+    for (int wt = WT_Q4K; ok && wt <= WT_Q6K; wt++)
+        for (size_t s = 0; s < sizeof(kqs) / sizeof(kqs[0]); s++)
+            for (size_t k = 0; k < sizeof(runs) / sizeof(runs[0]); k++) {
+                int i = runs[k][0], rows = runs[k][1], acc = (int)(k & 1);
+                double e = run_q8_wt(vk, pq, pk[i], wt, per_wg[i], 0, kqs[s][0], kqs[s][1], rows, acc,
+                                     888u + (uint32_t)s, NULL);
+                snprintf(what, sizeof(what), "matvec_kq %s (sg %u, %d-row passes) n=%d d=%d rows=%d%s: rel L2 %.1e",
+                         wt == WT_Q4K ? "q4_k" : "q6_k", sg, 1 << i, kqs[s][0], kqs[s][1], rows, acc ? " acc" : "", e);
+                TEST_ASSERT(e < 1e-4, what);
+            }
+    for (int wt = WT_Q4K; ok && wt <= WT_Q6K; wt++) {
+        int n = 2048, d = 130;
+        float *o16 = (float *)malloc((size_t)16 * d * 4), *oi = (float *)malloc((size_t)64 * d * 4);
+        run_q8_wt(vk, pq, pk[4], wt, per_wg[4], 0, n, d, 16, 0, 4343u, o16);
+        int same = 1;
+        for (int i = 0; i < 4; i++) {
+            run_q8_wt(vk, pq, pk[i], wt, per_wg[i], 0, n, d, 1 << i, 0, 4343u, oi);
+            same &= memcmp(oi, o16, (size_t)(1 << i) * d * 4) == 0;
+        }
+        run_q8_wt(vk, pq, pk[4], wt, per_wg[4], 0, n, d, 64, 0, 4343u, oi);
+        same &= memcmp(oi, o16, (size_t)16 * d * 4) == 0;
+        snprintf(what, sizeof(what), "matvec_kq %s (sg %u): 1-, 2-, 4-, 8- and 64-row steps give the 16-row "
+                 "pass's bits", wt == WT_Q4K ? "q4_k" : "q6_k", sg);
+        TEST_ASSERT(same, what);
+        free(o16); free(oi);
+    }
+    for (int i = 0; i < 5; i++) vk_pipe_free(vk, pk[i]);
 }
 
 /* The matvec_q8 pipelines vk_model.c makes, at subgroup size sg: each
@@ -685,8 +745,10 @@ int main(void) {
         /* Every subgroup size the device can require (vk_model.c picks
          * one), each with vk_model.c's pipelines: pass widths 1 << i,
          * MVQ_WR, MVQ_LOCAL, MVQ_KC. */
-        for (uint32_t sg = sg_lo; pq && sg <= sg_hi && sg <= 128; sg *= 2)
+        for (uint32_t sg = sg_lo; pq && sg <= sg_hi && sg <= 128; sg *= 2) {
             test_matvec_q8(vk, pq, sg);
+            test_matvec_kq(vk, pq, sg);
+        }
         if (pq) test_matmul_q8(vk, pq);
         if (pq && vk_has_coopmat_s8(vk)) test_matmul_q8_cm(vk, pq);
         else printf("  (no int8 cooperative matrices on this device) matmul_q8_cm skipped\n");
