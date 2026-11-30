@@ -50,7 +50,7 @@ static int D = 8;   /* 32 for the Q8_0 test (32-element blocks) */
 #define FF  16
 #define V   6
 
-#define MAX_BUFS 128
+#define MAX_BUFS 160
 static void *g_bufs[MAX_BUFS];
 static int   g_nbufs;
 
@@ -1109,7 +1109,8 @@ static GGUFHeader *build_ds3_split(void) {
  * mathematically equal MHA form): per head k_nope = k_b^T c and v = v_b c
  * from each position's normed latent c, q from the LoRA, NORM RoPE on the
  * rope parts, scores (q_nope . k_nope + q_pe . k_pe) / sqrt(nope + rope);
- * then the dense SwiGLU FFN and the tied BF16 head. Logits of the last of
+ * then the dense SwiGLU FFN and the tied BF16 head. The embedding lookup
+ * reads the F32 rows, as llama.cpp's get_rows does. Logits of the last of
  * n_pos tokens 1, 2, ... */
 static void ref_ds3_forward(GGUFHeader *h, int n_pos, float *logits) {
     enum { MAXP = 4 };
@@ -1117,7 +1118,7 @@ static void ref_ds3_forward(GGUFHeader *h, int n_pos, float *logits) {
     float x[MD], xb[MD], qa[MQL], q[MH * (MNO + MRO)], o[MH * MVD], tmp[MD], ffa[MFF], ffb[MFF];
     const float *k_b = tdata(h, "blk.0.attn_k_b.weight"), *v_b = tdata(h, "blk.0.attn_v_b.weight");
     for (int pos = 0; pos < n_pos; pos++) {
-        for (int i = 0; i < MD; i++) x[i] = bf16_trunc(tdata(h, "token_embd.weight")[(pos + 1) * MD + i]);
+        for (int i = 0; i < MD; i++) x[i] = tdata(h, "token_embd.weight")[(pos + 1) * MD + i];
         ref_rmsnorm(xb, x, tdata(h, "blk.0.attn_norm.weight"), MD);
         ref_matvec(qa, xb, tdata(h, "blk.0.attn_q_a.weight"), MD, MQL);
         ref_rmsnorm(qa, qa, tdata(h, "blk.0.attn_q_a_norm.weight"), MQL);
@@ -1392,6 +1393,90 @@ static void test_qwen35_shape_limits(void) {
         free_bufs();
         free(h);
     }
+}
+
+/* Qwen3.5 in a type other than PrismML Q2_0 (2026-11-29, B19): a tiny
+ * hybrid (layers 0-2 Gated DeltaNet, layer 3 full attention) in F32 loads
+ * with every tensor used and runs through the dense dispatch. A second
+ * sequence started at position 0 gives the first one's logits: the
+ * conv history and the recurrent state start empty for each sequence
+ * (they carried over before, so a second prompt or PPL chunk began from
+ * the previous one's state). */
+static void test_qwen35_any_type_and_state_reset(void) {
+    enum { QD = 64, QH = 2, QKV = 1, QHD = 32, QFF = 64, QG = 2, QS = 16, QT = 2, QL = 4 };
+    const int key_dim = QG * QS, value_dim = QT * QS, conv_dim = 2 * key_dim + value_dim;
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "qwen35");
+    meta_arch_u32(h, "embedding_length", QD);
+    meta_arch_u32(h, "block_count", QL);
+    meta_arch_u32(h, "attention.head_count", QH);
+    meta_arch_u32(h, "attention.head_count_kv", QKV);
+    meta_arch_u32(h, "feed_forward_length", QFF);
+    meta_arch_u32(h, "vocab_size", V);
+    meta_arch_u32(h, "attention.key_length", QHD);
+    meta_arch_u32(h, "attention.value_length", QHD);
+    meta_arch_u32(h, "rope.dimension_count", 16);
+    meta_arch_u32(h, "ssm.conv_kernel", 4);
+    meta_arch_u32(h, "ssm.state_size", QS);
+    meta_arch_u32(h, "ssm.group_count", QG);
+    meta_arch_u32(h, "ssm.time_step_rank", QT);
+    meta_arch_u32(h, "ssm.inner_size", value_dim);
+    meta_arch_u32(h, "full_attention_interval", 4);
+    tensor_f32(h, "token_embd.weight", QD, V);
+    tensor_f32(h, "output_norm.weight", QD, 0);
+    char n[96];
+#define QT2(suffix, a, b) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tensor_f32(h, n, (a), (b)))
+    for (int l = 0; l < QL; l++) {
+        QT2("attn_norm.weight", QD, 0);
+        QT2("post_attention_norm.weight", QD, 0);
+        QT2("ffn_gate.weight", QD, QFF);
+        QT2("ffn_up.weight", QD, QFF);
+        QT2("ffn_down.weight", QFF, QD);
+        if (l == 3) {
+            QT2("attn_q.weight", QD, 2 * QH * QHD);
+            QT2("attn_k.weight", QD, QKV * QHD);
+            QT2("attn_v.weight", QD, QKV * QHD);
+            QT2("attn_output.weight", QH * QHD, QD);
+            QT2("attn_q_norm.weight", QHD, 0);
+            QT2("attn_k_norm.weight", QHD, 0);
+        } else {
+            QT2("attn_qkv.weight", QD, conv_dim);
+            QT2("attn_gate.weight", QD, value_dim);
+            QT2("ssm_conv1d.weight", 4, conv_dim);
+            QT2("ssm_dt.bias", QT, 0);
+            QT2("ssm_a", QT, 0);
+            QT2("ssm_alpha.weight", QD, QT);
+            QT2("ssm_beta.weight", QD, QT);
+            QT2("ssm_norm.weight", QS, 0);
+            QT2("ssm_out.weight", value_dim, QD);
+        }
+    }
+#undef QT2
+    Loaded L;
+    const int loaded = load(h, &L) == TN_OK;
+    TEST_ASSERT(loaded && !L.w.q35_is_q2_0_model && L.w.q35_ssm_type[4][0] == WEIGHT_TYPE_F32,
+                "an F32 qwen35 file loads (not only PrismML Q2_0)");
+    TEST_ASSERT(weights_gguf_last_unused_count() == 0, "every qwen35 tensor is used");
+    if (!loaded) { unload(&L, h); return; }
+    RunState s;
+    L.cfg.seq_len = 8;
+    TEST_ASSERT(run_state_alloc_ex(&s, &L.cfg, 8, true) == TN_OK &&
+                    q35_run_state_alloc(&s, &L.cfg, &L.mc, 8) == TN_OK, "qwen35 state");
+    float first[V], second[V];
+    for (int pass = 0; pass < 2; pass++) {
+        sw_init(&s.sw, 8, 0);
+        const float *lg = NULL;
+        for (int pos = 0; pos < 3; pos++) lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+        memcpy(pass ? second : first, lg, sizeof(first));
+    }
+    int finite = 1;
+    for (int v = 0; v < V; v++) finite &= isfinite(first[v]);
+    TEST_ASSERT(finite && memcmp(first, second, sizeof(first)) == 0,
+                "a second sequence from position 0 gives the first one's logits");
+    q35_run_state_free(&s, &L.cfg, &L.mc);
+    run_state_free(&s);
+    unload(&L, h);
 }
 
 /* ── Q8_0 projections stay zero-copy ──────────────────────────────────── */
@@ -2577,6 +2662,7 @@ int main(void) {
     RUN_TEST(test_wide_head_limits);
     RUN_TEST(test_qwen3moe_head_limits);
     RUN_TEST(test_qwen35_shape_limits);
+    RUN_TEST(test_qwen35_any_type_and_state_reset);
     RUN_TEST(test_q8_0_projections_zero_copy);
     RUN_TEST(test_bf16_projections_zero_copy);
     RUN_TEST(test_nemotron_h_layer_kinds);

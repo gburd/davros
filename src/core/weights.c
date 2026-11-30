@@ -60,6 +60,7 @@ TernaryError weights_alloc_pointers(TransformerWeights *w, const Config *cfg) {
     w->q35_ssm_beta    = (tn_i8 **)calloc(nl, sizeof(tn_i8 *));
     w->q35_ssm_norm    = (float **)calloc(nl, sizeof(float *));
     w->q35_ssm_out     = (tn_i8 **)calloc(nl, sizeof(tn_i8 *));
+    for (int i = 0; i < 5; i++) w->q35_ssm_type[i] = (int *)calloc(nl, sizeof(int));
 
     /* Qwen3-MoE QK-norm — cheap per-layer pointer arrays, always allocated
      * (NULL contents) like q35_attn_q_norm above; populated only when
@@ -90,7 +91,8 @@ TernaryError weights_alloc_pointers(TransformerWeights *w, const Config *cfg) {
         !w->q35_attn_q_norm || !w->q35_attn_k_norm ||
         !w->q35_ssm_qkv || !w->q35_ssm_gate || !w->q35_ssm_conv1d ||
         !w->q35_ssm_dt_bias || !w->q35_ssm_a || !w->q35_ssm_alpha ||
-        !w->q35_ssm_beta || !w->q35_ssm_norm || !w->q35_ssm_out ||
+        !w->q35_ssm_beta || !w->q35_ssm_norm || !w->q35_ssm_out || !w->q35_ssm_type[0] ||
+        !w->q35_ssm_type[1] || !w->q35_ssm_type[2] || !w->q35_ssm_type[3] || !w->q35_ssm_type[4] ||
         !w->qwen3moe_attn_q_norm || !w->qwen3moe_attn_k_norm ||
         !w->rms_post_att_weight || !w->rms_post_ffn_weight || !w->bo || !w->attn_sinks ||
         !w->moe_gate_b || !w->moe_b1 || !w->moe_b3 || !w->moe_b2 || !w->moe_probs_b ||
@@ -141,6 +143,7 @@ void weights_free_pointers(TransformerWeights *w) {
     if (w->q35_ssm_beta) free(w->q35_ssm_beta);
     if (w->q35_ssm_norm) free(w->q35_ssm_norm);
     if (w->q35_ssm_out) free(w->q35_ssm_out);
+    for (int i = 0; i < 5; i++) { free(w->q35_ssm_type[i]); w->q35_ssm_type[i] = NULL; }
     if (w->qwen3moe_attn_q_norm) free(w->qwen3moe_attn_q_norm);
     if (w->qwen3moe_attn_k_norm) free(w->qwen3moe_attn_k_norm);
     free(w->bq); free(w->bk); free(w->bv);

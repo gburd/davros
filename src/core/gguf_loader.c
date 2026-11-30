@@ -1401,6 +1401,9 @@ static TernaryError load_bf16_embedding_and_output(
     }
     if (store_add(store, ebuf) != 0) { free(ebuf); return TN_ERR_OOM; }
     w->token_embedding_table = ebuf;
+    /* The lookup reads the decoded F32 rows, as llama.cpp's get_rows does
+     * (ftmp is in the store either way); the BF16 copy is the tied head. */
+    w->embd_f32 = ftmp;
 
     const GGUFTensor *toutw = gguf_find_tensor(hdr, "output.weight");
     if (toutw && !tensor_table_ok(toutw, (uint64_t)cfg->dim, (uint64_t)cfg->vocab_size))
@@ -1418,6 +1421,10 @@ static TernaryError load_bf16_embedding_and_output(
         }
         if (store_add(store, obuf) != 0) { free(obuf); return TN_ERR_OOM; }
         w->wcls = obuf;
+    } else if (classifier_keep_raw(w, cfg, temb)) {
+        /* A tied head in a type with a kernel (Qwen3.5's Q6_K and Q8_0
+         * tables) runs as it is, as llama.cpp runs it, not as BF16. */
+        w->wcls = NULL;
     } else {
         w->wcls = w->token_embedding_table;
     }
@@ -1829,31 +1836,35 @@ static TernaryError weights_from_gguf_deepseek2(
 
 /* ── weights_from_gguf_qwen35() — Qwen3.5/3.6 hybrid attention loader ───── */
 
-/* Zero-copy loader for a Q2_0 projection weight: the whole model is Q2_0
- * (per README: "true 1.71 bits/weight ... no high-precision escape hatches"),
- * so unlike LOAD_PROJ above this does not fall back to F32 dequant — a 27B
- * model fully dequantized to F32 would need ~109 GB, impossible on a normal
- * host. Errors loudly if a tensor turns out not to be Q2_0. */
-#define Q35_LOAD_Q2_0(field, tname) do {                                   \
+/* One Qwen3.5 projection of d_rows x n_inner, in whatever type the file
+ * gives it (2026-11-29, B19): PrismML's 128-element Q2_0 zero-copy for the
+ * Bonsai models, every other type through tensor_typed (Q4_K, Q5_K, Q6_K
+ * and Q8_0 zero-copy). Mainline ggml's 64-element Q2_0 has no kernel and
+ * is refused. */
+static TernaryError q35_proj(const GGUFHeader *hdr, GGUFWeightStore *store, const char *name,
+                             int d_rows, int n_inner, tn_i8 **out, int *type_out) {
+    const GGUFTensor *t = gguf_find_tensor(hdr, name);
+    if (!t) {
+        fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    if (!tensor_shape_ok(t, (uint64_t)n_inner, (uint64_t)d_rows)) return TN_ERR_INVALID_WEIGHTS;
+    if (t->type != GGUF_TYPE_Q2_0) return tensor_typed(t, d_rows, n_inner, store, out, type_out);
+    if (t->q2_0_group != 128) {
+        fprintf(stderr, "[gguf_loader] qwen35: '%s' uses mainline ggml's 64-element Q2_0 "
+                        "blocks; only PrismML's 128-element Q2_0 is supported\n", name);
+        return TN_ERR_UNSUPPORTED;
+    }
+    *out = (tn_i8 *)t->data;
+    *type_out = WEIGHT_TYPE_Q2_0;
+    return TN_OK;
+}
+
+#define Q35_PROJ(field, types, tname, d_rows, n_inner) do {                \
     snprintf(name_buf, sizeof(name_buf), "blk.%d." tname, l);             \
-    const GGUFTensor *_t = gguf_find_tensor(hdr, name_buf);               \
-    if (!_t) {                                                             \
-        fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name_buf); \
-        return TN_ERR_INVALID_WEIGHTS;                                     \
-    }                                                                      \
-    if (_t->type != GGUF_TYPE_Q2_0) {                                     \
-        fprintf(stderr, "[gguf_loader] qwen35: '%s' must be Q2_0 (got %d '%s')\n", \
-                name_buf, (int)_t->type, gguf_type_name(_t->type));       \
-        return TN_ERR_INVALID_WEIGHTS;                                     \
-    }                                                                      \
-    if (_t->q2_0_group != 128) {                                           \
-        fprintf(stderr, "[gguf_loader] qwen35: '%s' uses mainline ggml's 64-element Q2_0 " \
-                "blocks; only PrismML's 128-element Q2_0 is supported for this architecture\n", \
-                name_buf);                                                 \
-        return TN_ERR_UNSUPPORTED;                                         \
-    }                                                                      \
-    if (!tensor_has_data(_t)) return TN_ERR_INVALID_WEIGHTS;               \
-    (field)[l] = (tn_i8 *)_t->data; /* zero-copy raw Q2_0 bytes */        \
+    TernaryError _e = q35_proj(hdr, store, name_buf, (d_rows), (n_inner), \
+                               &(field)[l], &(types)[l]);                 \
+    if (_e != TN_OK) return _e;                                            \
 } while(0)
 
 #define Q35_LOAD_NORM(field, tname, n_elems) do {                          \
@@ -1861,6 +1872,42 @@ static TernaryError weights_from_gguf_deepseek2(
     (field)[l] = norm_to_f32(hdr, name_buf, (size_t)(n_elems), store);    \
     if (!(field)[l]) return TN_ERR_INVALID_WEIGHTS;                        \
 } while(0)
+
+/* The Bonsai models' PrismML Q2_0 embedding and head, zero-copy (the
+ * forward pass's q35_is_q2_0_model branches); a BF16 head only when the
+ * user asked for a --classifier format. */
+static TernaryError q35_q2_0_tables(TransformerWeights *w, const Config *cfg,
+                                    const GGUFHeader *hdr, GGUFWeightStore *store) {
+    const GGUFTensor *temb = gguf_find_tensor(hdr, "token_embd.weight");
+    const GGUFTensor *tout = gguf_find_tensor(hdr, "output.weight");
+    if (!tout || tout->type != GGUF_TYPE_Q2_0 || tout->q2_0_group != 128) {
+        fprintf(stderr, "[gguf_loader] qwen35: a PrismML Q2_0 token_embd.weight needs a "
+                        "PrismML Q2_0 output.weight\n");
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    w->q35_token_embd_raw = temb->data;
+    w->q35_output_raw = tout->data;
+    w->q35_is_q2_0_model = true;
+    const TnHardwareProfile *hw_cls = tn_hardware_profile_get();
+    if (!hw_cls || !hw_cls->classifier_explicit) return TN_OK;
+    const size_t n = (size_t)cfg->vocab_size * (size_t)cfg->dim;
+    float *tmp_f32 = (float *)malloc(n * sizeof(float));
+    tn_u16 *bf16_buf = (tn_u16 *)malloc(n * sizeof(tn_u16));
+    if (tmp_f32 && bf16_buf) {
+        gguf_dequant_q2_0(tmp_f32, tout->data, n);
+        for (size_t i = 0; i < n; i++) bf16_buf[i] = f32_to_bf16_round(tmp_f32[i]);
+        if (store_add(store, bf16_buf) == 0) {
+            w->wcls = bf16_buf;
+            weights_build_classifier_quant(w, cfg);
+        } else {
+            free(bf16_buf);
+        }
+    } else {
+        free(bf16_buf);
+    }
+    free(tmp_f32);
+    return TN_OK;
+}
 
 static TernaryError weights_from_gguf_qwen35(
         TransformerWeights *w, const Config *cfg, const GGUFHeader *hdr,
@@ -1870,6 +1917,7 @@ static TernaryError weights_from_gguf_qwen35(
     int hidden_dim = cfg->hidden_dim;
     int nl         = cfg->n_layers;
     int n_head     = cfg->n_heads;
+    int n_kv       = cfg->n_kv_heads;
     int head_dim   = mc->attn_head_dim;             /* NOT dim/n_heads for this arch */
     int key_dim    = mc->ssm_group_count * mc->ssm_state_size;
     int value_dim  = mc->ssm_inner_size;
@@ -1882,110 +1930,68 @@ static TernaryError weights_from_gguf_qwen35(
         Q35_LOAD_NORM(w->rms_ffn_weight, "post_attention_norm.weight", dim);
 
         /* Dense SwiGLU FFN — shared by both layer types, same as generic path */
-        Q35_LOAD_Q2_0(w->w1, "ffn_gate.weight");
-        Q35_LOAD_Q2_0(w->w3, "ffn_up.weight");
-        Q35_LOAD_Q2_0(w->w2, "ffn_down.weight");
+        Q35_PROJ(w->w1, w->w1_type, "ffn_gate.weight", hidden_dim, dim);
+        Q35_PROJ(w->w3, w->w3_type, "ffn_up.weight", hidden_dim, dim);
+        Q35_PROJ(w->w2, w->w2_type, "ffn_down.weight", dim, hidden_dim);
         w->s1[l] = w->s2[l] = w->s3[l] = 1.0f;
 
         if (q35_layer_is_full_attn(mc, l)) {
             /* Full attention: GQA + QK-norm + partial rotary + gated output.
              * wq holds the combined [Q | gate] projection (width 2*n_head*head_dim). */
-            Q35_LOAD_Q2_0(w->wq, "attn_q.weight");
-            Q35_LOAD_Q2_0(w->wk, "attn_k.weight");
-            Q35_LOAD_Q2_0(w->wv, "attn_v.weight");
-            Q35_LOAD_Q2_0(w->wo, "attn_output.weight");
+            Q35_PROJ(w->wq, w->wq_type, "attn_q.weight", 2 * n_head * head_dim, dim);
+            Q35_PROJ(w->wk, w->wk_type, "attn_k.weight", n_kv * head_dim, dim);
+            Q35_PROJ(w->wv, w->wv_type, "attn_v.weight", n_kv * head_dim, dim);
+            Q35_PROJ(w->wo, w->wo_type, "attn_output.weight", dim, n_head * head_dim);
             Q35_LOAD_NORM(w->q35_attn_q_norm, "attn_q_norm.weight", head_dim);
             Q35_LOAD_NORM(w->q35_attn_k_norm, "attn_k_norm.weight", head_dim);
             w->sq[l] = w->sk[l] = w->sv[l] = w->so[l] = 1.0f;
         } else {
             /* Linear attention (Gated DeltaNet) */
-            Q35_LOAD_Q2_0(w->q35_ssm_qkv,   "attn_qkv.weight");
-            Q35_LOAD_Q2_0(w->q35_ssm_gate,  "attn_gate.weight");
+            Q35_PROJ(w->q35_ssm_qkv,   w->q35_ssm_type[0], "attn_qkv.weight", conv_dim, dim);
+            Q35_PROJ(w->q35_ssm_gate,  w->q35_ssm_type[1], "attn_gate.weight", value_dim, dim);
             Q35_LOAD_NORM(w->q35_ssm_conv1d, "ssm_conv1d.weight", (size_t)mc->ssm_conv_kernel * conv_dim);
             Q35_LOAD_NORM(w->q35_ssm_dt_bias, "ssm_dt.bias", n_v_heads);
             Q35_LOAD_NORM(w->q35_ssm_a,      "ssm_a", n_v_heads);
-            Q35_LOAD_Q2_0(w->q35_ssm_alpha, "ssm_alpha.weight");
-            Q35_LOAD_Q2_0(w->q35_ssm_beta,  "ssm_beta.weight");
+            Q35_PROJ(w->q35_ssm_alpha, w->q35_ssm_type[2], "ssm_alpha.weight", n_v_heads, dim);
+            Q35_PROJ(w->q35_ssm_beta,  w->q35_ssm_type[3], "ssm_beta.weight", n_v_heads, dim);
             Q35_LOAD_NORM(w->q35_ssm_norm,   "ssm_norm.weight", mc->ssm_state_size);
-            Q35_LOAD_Q2_0(w->q35_ssm_out,   "ssm_out.weight");
+            Q35_PROJ(w->q35_ssm_out,   w->q35_ssm_type[4], "ssm_out.weight", dim, value_dim);
         }
     }
 
     w->rms_final_weight = norm_to_f32(hdr, "output_norm.weight", (size_t)dim, store);
     if (!w->rms_final_weight) return TN_ERR_INVALID_WEIGHTS;
 
-    /* Token embedding: always kept as zero-copy raw Q2_0 — embedding lookup
-     * only ever touches one row per token, so there's no bandwidth reason to
-     * materialize the whole table regardless of classifier format. */
-    {
-        const GGUFTensor *temb = gguf_find_tensor(hdr, "token_embd.weight");
-        if (!temb || temb->type != GGUF_TYPE_Q2_0 || temb->q2_0_group != 128) {
-            fprintf(stderr, "[gguf_loader] qwen35: 'token_embd.weight' must be PrismML Q2_0 "
-                            "(128-element blocks)\n");
-            return TN_ERR_INVALID_WEIGHTS;
-        }
-        w->q35_token_embd_raw = temb->data;
-
-        const GGUFTensor *tout = gguf_find_tensor(hdr, "output.weight");
-        if (!tout || tout->type != GGUF_TYPE_Q2_0 || tout->q2_0_group != 128) {
-            fprintf(stderr, "[gguf_loader] qwen35: 'output.weight' must be PrismML Q2_0 "
-                            "(128-element blocks)\n");
-            return TN_ERR_INVALID_WEIGHTS;
-        }
-        w->q35_output_raw = tout->data;
-        w->q35_is_q2_0_model = true;
-
-        /* LM head: kept as zero-copy raw Q2_0 by default (materializing a
-         * dense copy of the 248320x5120 vocab would cost ~2.5 GB for BF16,
-         * ~1.3 GB for INT8, ~0.6 GB for INT4). Only pay that cost when the
-         * user explicitly asked for a specific --classifier format —
-         * forward.c's dispatch then uses the materialized copy instead of
-         * always falling back to raw Q2_0 regardless of the flag (the bug
-         * this replaces — see docs/ai/mistakes.md). */
-        const TnHardwareProfile *hw_cls = tn_hardware_profile_get();
-        if (hw_cls && hw_cls->classifier_explicit) {
-            size_t vocab = (size_t)cfg->vocab_size;
-            size_t d     = (size_t)dim;
-            float *tmp_f32 = (float *)malloc(vocab * d * sizeof(float));
-            tn_u16 *bf16_buf = (tn_u16 *)malloc(vocab * d * sizeof(tn_u16));
-            if (tmp_f32 && bf16_buf) {
-                gguf_dequant_q2_0(tmp_f32, tout->data, vocab * d);
-                for (size_t i = 0; i < vocab * d; i++) {
-                    bf16_buf[i] = f32_to_bf16_round(tmp_f32[i]);
-                }
-                if (store_add(store, bf16_buf) == 0) {
-                    w->wcls = bf16_buf;
-                    weights_build_classifier_quant(w, cfg);
-                } else {
-                    free(bf16_buf);
-                    bf16_buf = NULL;
-                }
-            } else {
-                free(bf16_buf);
-            }
-            free(tmp_f32);
-        }
+    /* Token embedding and head: the Bonsai models' PrismML Q2_0 pair stays
+     * zero-copy; any other file decodes the embedding to F32 for the lookup
+     * and keeps its head (or the tied embedding) as load_bf16_embedding_and_output
+     * does for the other MoE-family loaders. */
+    const GGUFTensor *temb = gguf_find_tensor(hdr, "token_embd.weight");
+    if (!temb) {
+        fprintf(stderr, "[gguf_loader] missing 'token_embd.weight'\n");
+        return TN_ERR_INVALID_WEIGHTS;
     }
+    if (!tensor_table_ok(temb, (uint64_t)dim, (uint64_t)cfg->vocab_size))
+        return TN_ERR_INVALID_WEIGHTS;
+    TernaryError te;
+    if (temb->type == GGUF_TYPE_Q2_0 && temb->q2_0_group == 128) {
+        te = q35_q2_0_tables(w, cfg, hdr, store);
+    } else {
+        te = load_bf16_embedding_and_output(w, cfg, hdr, store);
+        if (te == TN_OK) weights_build_classifier_quant(w, cfg);
+    }
+    if (te != TN_OK) return te;
 
     w->layers_are_ternary = false;
     w->wcls_is_ternary    = false;
     w->wcls_scale         = 1.0f;
-    /* Uniform Q2_0 for every layer/projection — unlike Q4_K_M, this
-     * architecture's quantizer applies one type to all tensors, all layers.
-     * (attention routes to qwen35_attention_forward and never reads these;
-     * ffn_forward's dense SwiGLU path does, for the shared-FFN portion.) */
-    for (int l = 0; l < nl; l++) {
-        w->wq_type[l] = w->wk_type[l] = w->wv_type[l] = w->wo_type[l] = WEIGHT_TYPE_Q2_0;
-        w->w1_type[l] = w->w2_type[l] = w->w3_type[l] = WEIGHT_TYPE_Q2_0;
-    }
-    (void)hidden_dim; (void)n_head;
 
-    printf("[GGUF-Q35] Weights loaded (%d layers, full_attention_interval=%d, "
-           "%d Q2_0 quantized)\n", nl, mc->full_attention_interval, nl);
+    printf("[GGUF-Q35] Weights loaded (%d layers, full_attention_interval=%d%s)\n", nl,
+           mc->full_attention_interval, w->q35_is_q2_0_model ? ", PrismML Q2_0" : "");
     return TN_OK;
 }
 
-#undef Q35_LOAD_Q2_0
+#undef Q35_PROJ
 #undef Q35_LOAD_NORM
 
 /* ── weights_from_gguf_qwen3moe() — Qwen3-MoE (e.g. Qwen3-30B-A3B) loader ─

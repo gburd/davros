@@ -292,6 +292,11 @@ typedef struct {
     float **q35_ssm_norm;      /* [n_layers] linear-attn: gated RMSNorm weight, F32,
                                    [ssm_state_size] (== head_v_dim) */
     tn_i8 **q35_ssm_out;       /* [n_layers] linear-attn: output proj, ssm_inner_size -> dim */
+    /* WEIGHT_TYPE_* of the linear-attention projections above, [n_layers]
+     * each, in this order: qkv, gate, alpha, beta, out (2026-11-29, B19:
+     * any type a dense kernel runs, not only PrismML Q2_0). The
+     * full-attention layers' are wq_type..wo_type. */
+    int   *q35_ssm_type[5];
 
     /*
      * Qwen3-MoE per-head QK-norm weights (see MoEConfig.has_qk_norm). All
