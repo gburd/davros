@@ -248,6 +248,8 @@ void print_usage(const char *prog_name) {
     printf("                      GET /v1/kv_events (SSE, vLLM's BlockStored / BlockRemoved /\n");
     printf("                      AllBlocksCleared as JSON) and GET /v1/kv_blocks (a snapshot).\n");
     printf("                      Needs --parallel >= 2 (the paged KV); behind --api-key.\n");
+    printf("                      The events carry prompt token ids: every key holder can\n");
+    printf("                      read every request's prompt.\n");
     printf("  --step-timeout <s>  Exit with an error when one generation step runs longer\n");
     printf("                      than this (a hung kernel); a supervisor restarts the\n");
     printf("                      process (default: %d; 0 = never)\n", DAVROS_STEP_TIMEOUT_DEFAULT);

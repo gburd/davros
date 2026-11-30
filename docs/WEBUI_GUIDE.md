@@ -418,7 +418,12 @@ batch with `"lost": true` means the server dropped events, so the client should 
 batch). A request's `session_id` (or `X-Session-ID` header) is named on the blocks it
 stores and keeps its session on one engine with `--engines N`. Needs `--parallel` 2 or more; behind
 `--api-key` like the other routes. At most 8 streams run at once (a router needs one or two); the
-next gets `503`.
+next gets `503`. Hashes and `lora_id` are unsigned 64-bit integers: decode them as such (not as
+JavaScript numbers or doubles, which round them above 2^53 so a `BlockRemoved` no longer matches its
+`BlockStored`). `token_ids` decode to the prompt text, and the stream is open to every holder of the
+API key, `cache_salt` requests included: give `--kv-events` only to a server whose clients may see
+each other's prompts, or keep the router the only key holder. Models served with `--serve-model` or
+`--models-dir` publish no events; only `--model`'s engines do.
 
 If the scheduler crashes, the server restarts it without dropping connections: requests that
 were generating get `503` with `Retry-After: 1` and an error of type `engine_restarted`
