@@ -795,7 +795,21 @@ void vk_copy(VkCtx *c, const VkBuf *src, size_t src_off, VkBuf *dst, size_t dst_
     vkCmdCopyBuffer(c->cur, src->buf, dst->buf, 1, &rg);
 }
 
+/* Makes every write of the recording available to the host: a fence
+ * signal's access scope holds device accesses only, so without it the
+ * host's reads of logits_host, hidden_host or the staging buffer after the
+ * fence wait are not guaranteed to see the copies into them (Vulkan spec,
+ * "Fences", the note on host visibility). Host-coherent memory (every
+ * mapped buffer here) then needs no vkInvalidateMappedMemoryRanges. */
+static void host_read_barrier(VkCtx *c) {
+    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+                           VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
+    vkCmdPipelineBarrier(c->cur, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+}
+
 static int submit(VkCtx *c) {
+    if (!c->cur_replay) host_read_barrier(c);   /* a replay has it from its recording */
     if (c->busy_open) {
         if (!c->cur_replay) vkCmdWriteTimestamp(c->cur, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->busy_qp, 1);
         c->busy_open = 0;

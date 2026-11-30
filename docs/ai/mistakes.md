@@ -37,6 +37,23 @@
   requests' spans and could take 2 s per batch, and the plants for a dropped reply and for
   unescaped JSON passed every test. Each now has a test that fails without its fix.
 
+### 2026-11-30 — Host reads of GPU results relied on implicit host visibility
+
+- Every Vulkan step ends by copying its logits (or hidden rows) into a mapped buffer, and the
+  host reads that buffer once the fence signals. No command buffer had a barrier into the host
+  domain (`VK_PIPELINE_STAGE_HOST_BIT`, `VK_ACCESS_HOST_READ_BIT`): the last barrier's
+  destination was compute and transfer. The spec says a fence wait alone does not make device
+  writes visible to the host (its access scope is device accesses only), so on a device whose
+  caches the driver does not flush at the fence, the host could read stale logits. The
+  staging downloads (vk_download, the encoder's rows) had the same gap. NVIDIA, Intel and
+  llvmpipe flush at the fence anyway, which is why nothing showed; meh's HD 7970s (RADV, GCN 1)
+  fail intermittently with wrong logits, which this could explain, unproven.
+- Fix: `submit()` records a compute/transfer-write to host-read barrier at the end of every
+  recording (replays carry it). The mapped buffers are host-coherent, so no
+  `vkInvalidateMappedMemoryRanges` is needed after it.
+- Prevention: a host read of device output needs a dependency that names the host; a fence
+  orders, it does not make visible.
+
 ### 2026-11-30 — The GPU classifier picked its kernel per 64-row pass, not per step
 
 - 4c2d1519 split the Vulkan classifier into passes of 64 wanted rows (so Qwen2.5-7B's logits
