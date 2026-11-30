@@ -47,8 +47,8 @@ linears (a `quantization_config` with `quant_method` `awq` or `gptq`), which are
 GGUF blocks when the directory opens. AWQ ("gemm" packing, groups and zero points) becomes Q5_0,
 GPTQ 4-bit Q4_0 (symmetric) or Q5_0, GPTQ 8-bit Q8_0, all holding the checkpoint's values
 exactly. A GPTQ act-order checkpoint (`desc_act`, a `g_idx` that mixes groups inside 32 inputs)
-and an asymmetric 8-bit one are requantized to Q8_0 instead, within half a Q8_0 step of the
-checkpoint. FP8 checkpoints (E4M3 weights: `quant_method` `fp8` with a `weight_block_size`, as
+and an asymmetric 8-bit one are requantized to Q8_0 instead, within about 0.56 of a Q8_0 step
+of the checkpoint (half a step, plus the F16 rounding of the block scale). FP8 checkpoints (E4M3 weights: `quant_method` `fp8` with a `weight_block_size`, as
 Qwen3 and DeepSeek-V3 ship them, or compressed-tensors `float-quantized` with a per-tensor,
 per-channel or per-block scale, as RedHat's and Neural Magic's do) are read as F16: each weight
 times its scale, rounded to F16, which keeps the FP8 values (E4M3 has 3 mantissa bits, F16 10) at

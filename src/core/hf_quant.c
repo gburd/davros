@@ -26,8 +26,10 @@
  *   - 8-bit, every zero 128 (GPTQ sym): Q8_0, int8 q - 128, scale s.
  * Any other linear (act-order g_idx that mixes groups inside a block,
  * 8-bit asymmetric zeros) is dequantized to F32 and requantized to Q8_0
- * as llama.cpp's quantize_row_q8_0 does: within half a Q8_0 step of the
- * checkpoint's values, not equal to them.
+ * as llama.cpp's quantize_row_q8_0 does: within about 0.56 of a Q8_0 step
+ * of the checkpoint's values (half a step, plus the F16 rounding of the
+ * block scale d = amax / 127: 127 |d - fp16(d)| at most), not equal to
+ * them.
  *
  * FP8 (DeepSeek-V3 / Qwen3 "fp8" with weight_scale_inv per 128x128 block;
  * compressed-tensors "float-quantized" with weight_scale per tensor or per
