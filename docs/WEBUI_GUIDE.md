@@ -240,7 +240,12 @@ A request that still runs past half of `--step-timeout` stops with `503`, and a 
 hangs up stops its request. On an i7-8850H, a 3-question laya Q8_0 request takes about 1.2 s
 on 4 threads; on 6 threads a 255-option question takes about 8 s and a 7000-token rerank
 document about 32 s. A long input costs more than its length suggests, because attention grows
-with its square.
+with its square. On an i7-12800H's four P-cores (8 threads), a gcc build (the default) of laya
+typed-decisions F32 or F16 answers one yes/no question for 16 states of 300 tokens in about 13 s
+(1.2 states/s) and for 16 of 720 tokens in about 34 s (0.48 states/s) through
+`/v1/systemone/batch`, as fast as laya 0.4.15 under PyTorch fp32 on the same cores; clang builds
+ran at that speed before too. F16 answers with the same bits as F32 there, since laya ships F16
+weights; Q8_0 is no faster on such batches and moves probabilities by up to 0.02.
 
 XLM-RoBERTa models (bge-m3, bge-reranker-v2-m3, converted with llama.cpp's
 `convert_hf_to_gguf.py`) carry a SentencePiece Unigram tokenizer, which davros runs as
