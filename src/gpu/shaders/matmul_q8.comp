@@ -1,0 +1,122 @@
+#version 450
+// The batched matmul for Q8_0 weights on 8-bit activations (2026-11-29):
+// out[r * d + j] (+)= sum over 32-element blocks b of
+// float(W[j] . x[r] in block b) * sw[j][b] * sx[r][b], the integer dot of
+// each block as eight packed 4 x int8 dot products (OpSDot), as
+// matvec_q8.comp does for a few rows and the CPU's tn_dot_q8_0_q8_0.
+// matvec_q8 reads the whole weight matrix once per 16 input rows; this
+// kernel stages tiles of both in shared memory, so a prompt step reads it
+// once per BN input rows.
+//
+// A workgroup of 256 threads computes a BM x BN tile (weight rows x input
+// rows), staging KB blocks of each at a time. Thread (tx, ty) owns weight
+// rows j0 + tx + 16 i and input rows r0 + ty + 16 c (i < BM / 16, c <
+// BN / 16): the 16 threads of a row of the workgroup read 16 consecutive
+// weight rows from shared memory and write 16 consecutive outputs.
+//
+// Each output sums its blocks in order, one fma per block, whatever the
+// tile: a row's result does not depend on the step's other rows. It is not
+// matvec_q8's sum (that one splits blocks across lanes), so the host keeps
+// one of the two for every row count it batches (vk_model.c mv_rows_q8).
+//
+// Weights as vk_model.c uploads Q8_0: [d][n] int8 quants, then [d][n / 32]
+// f16 scales. Activations at p.x as quant_q8.comp writes them: [rows][n]
+// int8, then [rows][n / 32] f32 scales. n % 32 == 0. Dispatch:
+// (ceil(d / BM), ceil(rows / BN)).
+#extension GL_EXT_spirv_intrinsics : require
+#include "common.glsl"
+layout(local_size_x_id = 0) in;               // LOCAL = 256 (the thread layout below)
+layout(constant_id = 1) const uint BM = 64;   // weight rows per tile, a multiple of 16
+layout(constant_id = 2) const uint BN = 64;   // input rows per tile, a multiple of 16
+layout(constant_id = 3) const uint KB = 4;    // blocks staged per stage
+
+// OpSDot (4450) with PackedVectorFormat4x8Bit, as matvec_q8.comp.
+spirv_instruction(extensions = ["SPV_KHR_integer_dot_product"], capabilities = [6019, 6018], id = 4450)
+int sdot4x8(int a, int b, spirv_literal int packed_format);
+
+layout(push_constant, scalar) uniform P {
+    uint64_t w, x, out_;
+    uint n, d, rows, wtype;
+    uint accumulate;
+} p;
+
+const uint TI = BM / 16u, TC = BN / 16u;   // weight rows and input rows per thread
+// Quants [block][half][row] (16 bytes each), scales [block][row]. The quant
+// rows' pitch is one more than the tile's, so the staging stores of
+// consecutive threads (one row apart) fall in different banks.
+const uint BMP = BM + 1u, BNP = BN + 1u;
+shared uvec4 Wq[KB * 2u * BMP];
+shared uvec4 Xq[KB * 2u * BNP];
+shared float Ws[KB * BM];
+shared float Xs[KB * BN];
+
+int dot32(uvec4 a0, uvec4 a1, uvec4 b0, uvec4 b1) {
+    return sdot4x8(int(a0.x), int(b0.x), 0) + sdot4x8(int(a0.y), int(b0.y), 0) +
+           sdot4x8(int(a0.z), int(b0.z), 0) + sdot4x8(int(a0.w), int(b0.w), 0) +
+           sdot4x8(int(a1.x), int(b1.x), 0) + sdot4x8(int(a1.y), int(b1.y), 0) +
+           sdot4x8(int(a1.z), int(b1.z), 0) + sdot4x8(int(a1.w), int(b1.w), 0);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x, tx = lid % 16u, ty = lid / 16u;
+    uint j0 = gl_WorkGroupID.x * BM, r0 = gl_WorkGroupID.y * BN;
+    uint nb = p.n / 32u;
+    uint64_t wsc = p.w + uint64_t(p.d) * p.n, xsc = p.x + uint64_t(p.rows) * p.n;
+    precise float acc[TC][TI];
+    [[unroll]] for (uint c = 0; c < TC; c++)
+        [[unroll]] for (uint i = 0; i < TI; i++) acc[c][i] = 0.0;
+    for (uint kb0 = 0; kb0 < nb; kb0 += KB) {
+        // Stage KB blocks of the tile's weight and input rows (zeros past
+        // the matrix: their dots are 0 and add nothing). Consecutive
+        // threads read consecutive 16 bytes of one row.
+        for (uint e = lid; e < BM * KB * 2u; e += LOCAL) {
+            uint hf = e % 2u, kb = (e / 2u) % KB, j = e / (2u * KB);
+            uvec4 q = uvec4(0);
+            if (j0 + j < p.d && kb0 + kb < nb) q = U4Buf(p.w + uint64_t(j0 + j) * p.n + (kb0 + kb) * 32u + hf * 16u).v[0];
+            Wq[(kb * 2u + hf) * BMP + j] = q;
+        }
+        for (uint e = lid; e < BN * KB * 2u; e += LOCAL) {
+            uint hf = e % 2u, kb = (e / 2u) % KB, r = e / (2u * KB);
+            uvec4 q = uvec4(0);
+            if (r0 + r < p.rows && kb0 + kb < nb) q = U4Buf(p.x + uint64_t(r0 + r) * p.n + (kb0 + kb) * 32u + hf * 16u).v[0];
+            Xq[(kb * 2u + hf) * BNP + r] = q;
+        }
+        for (uint e = lid; e < BM * KB; e += LOCAL) {
+            uint kb = e % KB, j = e / KB;
+            Ws[kb * BM + j] = j0 + j < p.d && kb0 + kb < nb ? float(F16Buf(wsc + (uint64_t(j0 + j) * nb + kb0 + kb) * 2u).v[0]) : 0.0;
+        }
+        for (uint e = lid; e < BN * KB; e += LOCAL) {
+            uint kb = e % KB, r = e / KB;
+            Xs[kb * BN + r] = r0 + r < p.rows && kb0 + kb < nb ? F32Buf(xsc + (uint64_t(r0 + r) * nb + kb0 + kb) * 4u).v[0] : 0.0;
+        }
+        barrier();
+        [[unroll]] for (uint kb = 0; kb < KB; kb++) {
+            uvec4 w0[TI], w1[TI];
+            float sw[TI];
+            [[unroll]] for (uint i = 0; i < TI; i++) {
+                uint j = tx + 16u * i;
+                w0[i] = Wq[(kb * 2u) * BMP + j]; w1[i] = Wq[(kb * 2u + 1u) * BMP + j];
+                sw[i] = Ws[kb * BM + j];
+            }
+            [[unroll]] for (uint c = 0; c < TC; c++) {
+                uint r = ty + 16u * c;
+                uvec4 x0 = Xq[(kb * 2u) * BNP + r], x1 = Xq[(kb * 2u + 1u) * BNP + r];
+                float sx = Xs[kb * BN + r];
+                [[unroll]] for (uint i = 0; i < TI; i++)
+                    acc[c][i] = fma(float(dot32(w0[i], w1[i], x0, x1)), sw[i] * sx, acc[c][i]);
+            }
+        }
+        barrier();
+    }
+    F32Buf O = F32Buf(p.out_);
+    [[unroll]] for (uint c = 0; c < TC; c++) {
+        uint r = r0 + ty + 16u * c;
+        [[unroll]] for (uint i = 0; i < TI; i++) {
+            uint j = j0 + tx + 16u * i;
+            if (r < p.rows && j < p.d) {
+                uint o = r * p.d + j;
+                O.v[o] = p.accumulate != 0 ? O.v[o] + acc[c][i] : acc[c][i];
+            }
+        }
+    }
+}

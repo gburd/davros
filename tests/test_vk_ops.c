@@ -15,7 +15,9 @@
  * pipelines vk_model.c makes (1, 2, 4, 8 and 16 input rows per pass; steps
  * past 16 rows on the 16-row pass, 2026-11-29), and batch invariance: a
  * row's output is the same bits whichever of them ran it, alone or with
- * 15 or 63 other rows (2026-11-15).
+ * 15 or 63 other rows (2026-11-15). matmul_q8, the tiled integer-dot
+ * matmul for longer Q8_0 steps (2026-11-29), against the same reference
+ * and for batch invariance across step sizes.
  * Trellis codes (2026-11-23): trellis_rht against tr_rht (same bits),
  * trellis_mv against tr_matmul (float tolerance, and the same bits for a
  * row alone or with 15 others), trellis_dq against tr_decode_row (within
@@ -182,14 +184,16 @@ static double run(VkCtx *vk, VkPipe *pipe, int kind, int wt, int n, int d, int r
 
 typedef struct { uint64_t x, xq; uint32_t n, rows; } PQuant;
 
-/* quant_q8 then matvec_q8 on Q8_0 weights. The reference quantizes x per
+/* quant_q8 then matvec_q8 (bn 0: workgroups of per_wg weight rows) or
+ * matmul_q8 (bn > 0: tiles of per_wg weight rows by bn input rows) on Q8_0
+ * weights. The reference quantizes x per
  * 32-block as tn_quantize_q8_0_act does, then sums over quant_q8's own
  * codes and scales where every code is within one of its own (else it
  * returns 1 + the count of codes further off). Returns relative L2 error. The
  * data comes from seed: the first rows of x, and w, are the same for any
  * row count. keep (rows x d floats, may be NULL) gets the output. */
-static double run_q8(VkCtx *vk, VkPipe *pq, VkPipe *pv, uint32_t per_wg, int n, int d, int rows, int acc,
-                     uint32_t seed, float *keep) {
+static double run_q8(VkCtx *vk, VkPipe *pq, VkPipe *pv, uint32_t per_wg, uint32_t bn, int n, int d, int rows,
+                     int acc, uint32_t seed, float *keep) {
     rng = seed;
     void *w = make_w(2, n, d);
     float *x = (float *)malloc((size_t)rows * n * 4), *o = (float *)malloc((size_t)rows * d * 4);
@@ -214,7 +218,7 @@ static double run_q8(VkCtx *vk, VkPipe *pq, VkPipe *pv, uint32_t per_wg, int n, 
     vk_begin(vk);
     vk_dispatch(vk, pq, &pqc, ((uint32_t)(rows * n / 32) + 255) / 256, 1, 1);
     vk_barrier(vk);
-    vk_dispatch(vk, pv, &p, ((uint32_t)d + per_wg - 1) / per_wg, 1, 1);
+    vk_dispatch(vk, pv, &p, ((uint32_t)d + per_wg - 1) / per_wg, bn ? ((uint32_t)rows + bn - 1) / bn : 1, 1);
     vk_submit_wait(vk);
     vk_download(vk, bo, 0, o, (size_t)rows * d * 4);
     if (keep) memcpy(keep, o, (size_t)rows * d * 4);
@@ -275,7 +279,7 @@ static void test_matvec_q8(VkCtx *vk, VkPipe *pq, uint32_t sg) {
     for (size_t s = 0; ok && s < sizeof(q8s) / sizeof(q8s[0]); s++)
         for (size_t k = 0; k < sizeof(runs) / sizeof(runs[0]); k++) {
             int i = runs[k][0], rows = runs[k][1], acc = (int)(k & 1);
-            double e = run_q8(vk, pq, pv8[i], per_wg[i], q8s[s][0], q8s[s][1], rows, acc, 777u + (uint32_t)s, NULL);
+            double e = run_q8(vk, pq, pv8[i], per_wg[i], 0, q8s[s][0], q8s[s][1], rows, acc, 777u + (uint32_t)s, NULL);
             snprintf(what, sizeof(what), "matvec_q8 (sg %u, %d-row passes) n=%d d=%d rows=%d%s: rel L2 %.1e", sg,
                      1 << i, q8s[s][0], q8s[s][1], rows, acc ? " acc" : "", e);
             TEST_ASSERT(e < 1e-4, what);
@@ -287,19 +291,46 @@ static void test_matvec_q8(VkCtx *vk, VkPipe *pq, uint32_t sg) {
     if (ok) {
         int n = 2048, d = 130;
         float *o16 = (float *)malloc((size_t)16 * d * 4), *oi = (float *)malloc((size_t)64 * d * 4);
-        run_q8(vk, pq, pv8[4], per_wg[4], n, d, 16, 0, 4242u, o16);
+        run_q8(vk, pq, pv8[4], per_wg[4], 0, n, d, 16, 0, 4242u, o16);
         for (int i = 0; i < 4; i++) {
             int rows = 1 << i;
-            run_q8(vk, pq, pv8[i], per_wg[i], n, d, rows, 0, 4242u, oi);
+            run_q8(vk, pq, pv8[i], per_wg[i], 0, n, d, rows, 0, 4242u, oi);
             snprintf(what, sizeof(what), "matvec_q8 (sg %u): %d-row pass gives the 16-row pass's bits", sg, rows);
             TEST_ASSERT(memcmp(oi, o16, (size_t)rows * d * 4) == 0, what);
         }
-        run_q8(vk, pq, pv8[4], per_wg[4], n, d, 64, 0, 4242u, oi);
+        run_q8(vk, pq, pv8[4], per_wg[4], 0, n, d, 64, 0, 4242u, oi);
         snprintf(what, sizeof(what), "matvec_q8 (sg %u): a 64-row step gives the 16-row pass's bits", sg);
         TEST_ASSERT(memcmp(oi, o16, (size_t)16 * d * 4) == 0, what);
         free(o16); free(oi);
     }
     for (int i = 0; i < 5; i++) vk_pipe_free(vk, pv8[i]);
+}
+
+/* matmul_q8 (2026-11-29), with vk_model.c's tile (64 x 64, 4 blocks a
+ * stage): against the reference at shapes with partial tiles and stages,
+ * and batch invariance: a row's output has the same bits in a 70-row and
+ * a 200-row step (other tiles, other rows beside it). */
+static void test_matmul_q8(VkCtx *vk, VkPipe *pq) {
+    const uint32_t spec[4] = { 256, 64, 64, 4 };
+    VkPipe *pm = vk_pipe_new(vk, VKS_MATMUL_Q8, VKS_MATMUL_Q8_LEN, sizeof(PMatmul), spec, 4);
+    TEST_ASSERT(pm != NULL, "matmul_q8 pipeline");
+    if (!pm) return;
+    static const int sh[][3] = { { 96, 70, 17 }, { 1056, 33, 65 }, { 2048, 130, 200 }, { 160, 257, 64 } };
+    char what[128];
+    for (size_t s = 0; s < sizeof(sh) / sizeof(sh[0]); s++)
+        for (int acc = 0; acc < 2; acc++) {
+            double e = run_q8(vk, pq, pm, 64, 64, sh[s][0], sh[s][1], sh[s][2], acc, 99u + (uint32_t)s, NULL);
+            snprintf(what, sizeof(what), "matmul_q8 n=%d d=%d rows=%d%s: rel L2 %.1e", sh[s][0], sh[s][1], sh[s][2],
+                     acc ? " acc" : "", e);
+            TEST_ASSERT(e < 1e-4, what);
+        }
+    int n = 1056, d = 130;
+    float *o70 = (float *)malloc((size_t)70 * d * 4), *o200 = (float *)malloc((size_t)200 * d * 4);
+    run_q8(vk, pq, pm, 64, 64, n, d, 70, 0, 5151u, o70);
+    run_q8(vk, pq, pm, 64, 64, n, d, 200, 0, 5151u, o200);
+    TEST_ASSERT(memcmp(o70, o200, (size_t)70 * d * 4) == 0, "matmul_q8: a 70-row step gives the 200-row step's bits");
+    free(o70); free(o200);
+    vk_pipe_free(vk, pm);
 }
 typedef struct { uint64_t x, out, signs, bt; uint32_t n, a, p, pad; float norm; } PTrRht;
 typedef struct { uint64_t codes, x, out, scales, rowmap, table; uint32_t n, d, rows, k, grows, accumulate; } PTrMv;
@@ -621,6 +652,7 @@ int main(void) {
          * MVQ_WR, MVQ_LOCAL, MVQ_KC. */
         for (uint32_t sg = sg_lo; pq && sg <= sg_hi && sg <= 128; sg *= 2)
             test_matvec_q8(vk, pq, sg);
+        if (pq) test_matmul_q8(vk, pq);
         vk_pipe_free(vk, pq);
     } else {
         printf("  (no integer dot products or subgroup size control on this device) matvec_q8 skipped\n");

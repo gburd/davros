@@ -12,7 +12,8 @@
  * Parts 1-6 run the f32-activation kernels (DAVROS_VK_IDOT=0). Part 7 runs
  * Q8_0 decode on 8-bit activations (matvec_q8, forced on with
  * DAVROS_VK_IDOT=1 so llvmpipe runs it too) and bounds how far its next-token
- * distributions move from the CPU's f32-activation ones (KL divergence).
+ * distributions move from the CPU's f32-activation ones (KL divergence),
+ * one row at a time and as one prompt step on matmul_q8.
  * The test links the Vulkan module's objects (make VULKAN=1) rather than
  * loading davros-vulkan.so, so it can drive vk_model directly.
  * Part 3 also checks the command-buffer cache (2026-11-15): decode steps
@@ -914,6 +915,7 @@ int main(void) {
         VkCtx *vk8 = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
         VkModel *g8 = vk8 && vk_has_idot(vk8) ? vk_model_create(vk8, &M.config, &M.weights, &M.moe_config, 1, max_seq, 32, err, sizeof(err)) : NULL;
         float *ref = (float *)malloc((size_t)24 * V * sizeof(float));
+        double kl_cpu7 = 0;
         if (g8 && ref) {
             M.state->current_pos = 0;
             for (int p = 0; p < 24; p++)
@@ -942,8 +944,40 @@ int main(void) {
             /* Near-tie positions flip either way (SmolLM2-1.7B: 21/24 on an RTX, 22 on an Iris Xe, 23
              * on the CPU); a wrong scale or layout flips most of them. */
             TEST_ASSERT(agree_gpu >= 18, "8-bit activations: GPU argmax matches f32 at 18 of 24 positions or more");
+            kl_cpu7 = kl_cpu;
         } else {
             printf("  (%s) 8-bit activations skipped\n", vk8 && !vk_has_idot(vk8) ? "no integer dot products on this device" : err);
+        }
+        /* 7b. The same 24 tokens as one prompt step on matmul_q8 (2026-11-29:
+         * the tiled integer-dot matmul past the matvec_q8 bound, forced on
+         * with a bound of 8 rows so every device runs it): each row's
+         * distribution as close to the f32 one as the CPU's 8-bit path. */
+        if (g8 && ref) {
+            setenv("DAVROS_VK_Q8MM", "1", 1);
+            setenv("DAVROS_VK_MV_Q8_ROWS", "8", 1);
+            VkModel *gq = vk_model_create(vk8, &M.config, &M.weights, &M.moe_config, 1, max_seq, 32, err, sizeof(err));
+            unsetenv("DAVROS_VK_Q8MM");
+            unsetenv("DAVROS_VK_MV_Q8_ROWS");
+            float *all = (float *)malloc((size_t)24 * V * sizeof(float));
+            TEST_ASSERT(gq && all, "upload the model (matmul_q8)");
+            if (gq && all) {
+                int ps[24], sl[24];
+                unsigned char wt[24];
+                for (int p = 0; p < 24; p++) { ps[p] = p; sl[p] = 0; wt[p] = 1; }
+                TEST_ASSERT(vk_model_forward(gq, seq, ps, sl, wt, 24, all) == 0, "gpu 24-row step on matmul_q8");
+                double kl = 0;
+                int agree = 0;
+                for (int p = 0; p < 24; p++) {
+                    kl += kl_div(ref + (size_t)p * V, all + (size_t)p * V, V) / 24;
+                    agree += argmax(all + (size_t)p * V, V) == argmax(ref + (size_t)p * V, V);
+                }
+                printf("  matmul_q8 24-row prompt step vs f32: GPU mean KL %.2e nats, argmax %d/24 (CPU 8-bit %.2e)\n",
+                       kl, agree, kl_cpu7);
+                TEST_ASSERT(kl <= 2 * kl_cpu7 + 1e-4, "matmul_q8: a prompt step within 2x the CPU 8-bit path's KL divergence");
+                TEST_ASSERT(agree >= 18, "matmul_q8: argmax matches f32 at 18 of 24 positions or more");
+            }
+            free(all);
+            vk_model_free(gq);
         }
         free(ref);
         vk_model_free(g8);
