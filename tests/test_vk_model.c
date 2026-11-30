@@ -424,12 +424,14 @@ static void part8_kv16(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *tok
 /* Part 9's comparison on a model with KV of kind kv (VK_KV_*), with the
  * caller's DAVROS_VK_IDOT=1. */
 static void part9_run(VkCtx *vk, const LoadedModel *M, int kv) {
-    enum { S = 16, P = 12, C = 16, R = S + C };
+    enum { S = 16, P = 12, C = 9, R = S + C };
     char err[256] = "";
     int V = M->config.vocab_size;
     /* A 17th slot takes a C-row prompt chunk in every step after the
      * first, as the server mixes a prompt into the decode rows: steps of
-     * R rows, past 16. */
+     * R rows, past 16, ending in a partial 16-row pass (25 rows: one full
+     * pass and a 9-row one; under the 32-row bound of a device with
+     * matmul_q8, where a longer step changes kernels). */
     VkModel *g = vk_model_create_range(vk, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers, S + 1,
                                        P * C, R, kv, err, sizeof(err));
     TEST_ASSERT(g != NULL, "upload the model (16 slots)");
@@ -444,7 +446,7 @@ static void part9_run(VkCtx *vk, const LoadedModel *M, int kv) {
         for (int i = 0; p > 0 && i < C; i++, n++) {
             tk[n] = 2 + (13 * i + 5 * p) % 900; ps[n] = (p - 1) * C + i; sl[n] = S; wt[n] = i == C - 1;
         }
-        TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, n, step) == 0, "gpu 16-row and 32-row steps");
+        TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, n, step) == 0, "gpu 16-row and 25-row steps");
         memcpy(all + (size_t)p * S * V, step, (size_t)S * V * sizeof(float));
     }
     double worst = 0;
@@ -459,18 +461,19 @@ static void part9_run(VkCtx *vk, const LoadedModel *M, int kv) {
             if (e > worst) worst = e;
             exact += memcmp(one, ref, (size_t)V * sizeof(float)) == 0;
         }
-    printf("  batch invariance (8-bit activations, %s KV): 16- and 32-row vs 1-row steps, max |logit diff| %.2e of the range, %d/%d steps bit-identical\n",
-           vk_model_kv_kind(g) == VK_KV_Q8 ? "8-bit" : "F16", worst, exact, S * P);
-    TEST_ASSERT(exact == S * P, "batch invariance: a row's logits in a 16- or 32-row step have the bits of its 1-row logits");
+    printf("  batch invariance (8-bit activations, %s KV): 16- and %d-row vs 1-row steps, max |logit diff| %.2e of the range, %d/%d steps bit-identical\n",
+           vk_model_kv_kind(g) == VK_KV_Q8 ? "8-bit" : "F16", R, worst, exact, S * P);
+    TEST_ASSERT(exact == S * P, "batch invariance: a row's logits in a 16- or 25-row step have the bits of its 1-row logits");
     free(all); free(one); free(step);
     vk_model_free(g);
 }
 
 /* Part 9: batch invariance on the default decode path of a Q8_0 model
  * (8-bit activations, F16 KV). 16 slots each take P tokens of their own,
- * first in steps of one row per slot, all but the first with a 16-row
- * prompt chunk of a 17th slot (32 rows: steps past 16 rows stay on
- * matvec_q8, 2026-11-29), then each slot alone in 1-row steps: a row's
+ * first in steps of one row per slot, all but the first with a 9-row
+ * prompt chunk of a 17th slot (25 rows: steps past 16 rows stay on
+ * matvec_q8, 2026-11-29, a full pass and a partial one), then each slot
+ * alone in 1-row steps: a row's
  * logits must have the same bits whatever the other rows (every kernel on
  * the path works per row, and matvec_q8 sums in the same order for every
  * pass width). NB: F16 and F32 weights are not batch
@@ -1047,8 +1050,9 @@ int main(void) {
         }
         /* 7b. The same 24 tokens as one prompt step on matmul_q8 (2026-11-29:
          * the tiled integer-dot matmul past the matvec_q8 bound, forced on
-         * with a bound of 8 rows so every device runs it): each row's
-         * distribution as close to the f32 one as the CPU's 8-bit path. */
+         * with a bound of 8 rows so every device with the 8-bit path runs
+         * it): each row's distribution as close to the f32 one as the CPU's
+         * 8-bit path. */
         if (g8 && ref) {
             setenv("DAVROS_VK_Q8MM", "1", 1);
             setenv("DAVROS_VK_MV_Q8_ROWS", "8", 1);
@@ -1057,7 +1061,15 @@ int main(void) {
             unsetenv("DAVROS_VK_MV_Q8_ROWS");
             float *all = (float *)malloc((size_t)24 * V * sizeof(float));
             TEST_ASSERT(gq && all, "upload the model (matmul_q8)");
-            if (gq && all) {
+            /* matmul_q8 exists only beside matvec_q8, which needs a required
+             * subgroup size: on a device without one (RADV on GCN: the HD
+             * 7970s, the Vega M) the step runs the f32 kernels, and the
+             * comparison would test nothing. */
+            uint32_t sg7_lo = 0, sg7_hi = 0;
+            vk_subgroup_range(vk8, &sg7_lo, &sg7_hi);
+            if (gq && all && sg7_lo == 0) {
+                printf("  (no subgroup size control: no matmul_q8 on this device) matmul_q8 prompt step skipped\n");
+            } else if (gq && all) {
                 int ps[24], sl[24];
                 unsigned char wt[24];
                 for (int p = 0; p < 24; p++) { ps[p] = p; sl[p] = 0; wt[p] = 1; }
