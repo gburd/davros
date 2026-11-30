@@ -159,7 +159,10 @@ void kv_events_add(KvEvents *h, int engine, const KvPoolEvent *e, const int *tok
         jb_raw(jb, "],\"parent_block_hash\":");
         if (e->parent_hash) jb_u64(jb, e->parent_hash); else jb_raw(jb, "null");
         jb_raw(jb, ",\"token_ids\":[");
-        for (int i = 0; tokens && i < h->block_size; i++) { if (i) jb_raw(jb, ","); jb_int(jb, tokens[i]); }
+        for (int i = 0; tokens && i < h->block_size; i++) {
+            if (i) jb_raw(jb, ",");
+            jb_int(jb, tokens[i]);
+        }
         jb_raw(jb, "],\"block_size\":"); jb_int(jb, h->block_size);
         jb_raw(jb, ",\"lora_id\":");
         if (e->key.lora) jb_u64(jb, e->key.lora); else jb_raw(jb, "null");
@@ -250,7 +253,8 @@ char *kv_events_since(KvEvents *h, long long since, size_t max_bytes, long long 
          * resumes there even when no batch fits after it in this one; its
          * bytes do not count against max_bytes, so one batch always does. */
         char gap[160];
-        snprintf(gap, sizeof(gap), "event: gap\ndata: {\"since\":%lld,\"oldest\":%lld}\n\n", since, oldest);
+        snprintf(gap, sizeof(gap), "event: gap\ndata: {\"since\":%lld,\"oldest\":%lld}\n\n",
+                 since, oldest);
         jb_raw(&jb, gap);
         gap_len = jb.len;
         *next = since = oldest - 1;

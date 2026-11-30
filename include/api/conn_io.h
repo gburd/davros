@@ -46,10 +46,11 @@ int conn_write_all(int fd, const void *buf, size_t len, int64_t deadline_ns);
 struct xtc_tls_ctx;
 
 /* Attaches a new session to fd, then runs the server side of the handshake
- * (xtc_tls_handshake_deadline: a fiber parks while the socket is not ready). Returns 0, or -1 when the
- * handshake fails (not TLS, a bad peer) or the deadline passes; the session
- * is then freed and detached. NB: a proc killed while this parks must call
- * conn_tls_close(fd) from its recovery hook, or the session leaks. */
+ * (xtc_tls_handshake_deadline: a fiber parks while the socket is not
+ * ready). Returns 0, or -1 when the handshake fails (not TLS, a bad peer)
+ * or the deadline passes; the session is then freed and detached. NB: a
+ * proc killed while this parks must call conn_tls_close(fd) from its
+ * recovery hook, or the session leaks. */
 int conn_tls_accept(struct xtc_tls_ctx *ctx, int fd, int64_t deadline_ns);
 
 /* Sends close_notify without waiting for the peer's, frees fd's session and

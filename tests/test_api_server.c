@@ -145,7 +145,8 @@ static void test_json_parse_malformed(void) {
     /* A schema from guided_json, then a response_format that fails to
      * parse: the schema is still the request's to free (LeakSanitizer). */
     chat_request_init(&req);
-    err = chat_request_parse("{\"guided_json\":{\"type\":\"integer\"},\"response_format\":{\"type\":5}}", &req);
+    err = chat_request_parse("{\"guided_json\":{\"type\":\"integer\"},"
+                             "\"response_format\":{\"type\":5}}", &req);
     if (err == TN_OK) FAIL("json_parse_malformed_response_format", "expected error");
     else PASS("json_parse_malformed_response_format");
     chat_request_free(&req);
@@ -484,49 +485,63 @@ static void test_json_parse_unsupported_fields(void) {
  * constraints in one request are invalid; response_format text leaves a
  * guided constraint alone; structural_tag is refused. */
 static void test_json_parse_structured_outputs(void) {
-    static const struct { const char *extra; int kind; const char *text; const char *param; int schema; } ok[] = {
+    static const struct {
+        const char *extra;
+        int kind;
+        const char *text;
+        const char *param;
+        int schema;
+    } ok[] = {
         { "\"guided_regex\":\"\\\\d+\"", GUIDED_REGEX, "\\d+", "guided_regex", 0 },
         { "\"guided_choice\":[\"a\",\"b\"]", GUIDED_CHOICE, "[\"a\",\"b\"]", "guided_choice", 0 },
-        { "\"guided_grammar\":\"root ::= \\\"x\\\"\"", GUIDED_GRAMMAR, "root ::= \"x\"", "guided_grammar", 0 },
+        { "\"guided_grammar\":\"root ::= \\\"x\\\"\"", GUIDED_GRAMMAR, "root ::= \"x\"",
+          "guided_grammar", 0 },
         { "\"guided_json\":{\"type\":\"integer\"}", GUIDED_NONE, NULL, "guided_json", 1 },
-        { "\"structured_outputs\":{\"regex\":\"[ab]\"}", GUIDED_REGEX, "[ab]", "structured_outputs", 0 },
-        { "\"structured_outputs\":{\"choice\":[\"x\"],\"disable_any_whitespace\":true}", GUIDED_CHOICE, "[\"x\"]",
+        { "\"structured_outputs\":{\"regex\":\"[ab]\"}", GUIDED_REGEX, "[ab]",
           "structured_outputs", 0 },
+        { "\"structured_outputs\":{\"choice\":[\"x\"],\"disable_any_whitespace\":true}",
+          GUIDED_CHOICE, "[\"x\"]", "structured_outputs", 0 },
         { "\"structured_outputs\":{\"json\":\"{\\\"type\\\":\\\"string\\\"}\"}", GUIDED_NONE, NULL,
           "structured_outputs", 1 },
-        { "\"guided_regex\":\"a\",\"response_format\":{\"type\":\"text\"}", GUIDED_REGEX, "a", "guided_regex", 0 },
+        { "\"guided_regex\":\"a\",\"response_format\":{\"type\":\"text\"}", GUIDED_REGEX, "a",
+          "guided_regex", 0 },
         { "\"guided_regex\":null", GUIDED_NONE, NULL, NULL, 0 },
-        { "\"structured_outputs\":{\"json_object\":true},\"response_format\":{\"type\":\"text\"}", GUIDED_NONE,
-          NULL, NULL, 0 },
+        { "\"structured_outputs\":{\"json_object\":true},\"response_format\":{\"type\":\"text\"}",
+          GUIDED_NONE, NULL, NULL, 0 },
     };
     static const char *two[] = {
         "\"guided_regex\":\"a\",\"guided_choice\":[\"b\"]",
         "\"structured_outputs\":{\"regex\":\"a\"},\"response_format\":{\"type\":\"json_object\"}",
-        "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"schema\":{}}},\"guided_regex\":\"a\"",
+        ("\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"schema\":{}}},"
+         "\"guided_regex\":\"a\""),
         "\"guided_choice\":\"a\"",
         "\"guided_regex\":\"a\\u0000|b\"",
     };
     char json[512];
     int bad = 0;
     for (size_t i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) {
-        snprintf(json, sizeof(json), "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],%s}", ok[i].extra);
+        snprintf(json, sizeof(json), "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],%s}",
+                 ok[i].extra);
         ChatRequest req;
         chat_request_init(&req);
         TernaryError err = chat_request_parse(json, &req);
         int good = err == TN_OK && !req.invalid && req.guided_kind == ok[i].kind &&
                    (!ok[i].text || (req.guided_text && strcmp(req.guided_text, ok[i].text) == 0)) &&
-                   (!ok[i].param || (req.constraint_param && strcmp(req.constraint_param, ok[i].param) == 0)) &&
+                   (!ok[i].param ||
+                    (req.constraint_param && strcmp(req.constraint_param, ok[i].param) == 0)) &&
                    (req.json_schema != NULL) == ok[i].schema;
         if (!good) {
-            printf("    case %s: err=%d kind=%d text=%s param=%s invalid=%s\n", ok[i].extra, (int)err,
-                   req.guided_kind, req.guided_text ? req.guided_text : "-",
-                   req.constraint_param ? req.constraint_param : "-", req.invalid ? req.invalid_why : "-");
+            printf("    case %s: err=%d kind=%d text=%s param=%s invalid=%s\n", ok[i].extra,
+                   (int)err, req.guided_kind, req.guided_text ? req.guided_text : "-",
+                   req.constraint_param ? req.constraint_param : "-",
+                   req.invalid ? req.invalid_why : "-");
             bad++;
         }
         chat_request_free(&req);
     }
     for (size_t i = 0; i < sizeof(two) / sizeof(two[0]); i++) {
-        snprintf(json, sizeof(json), "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],%s}", two[i]);
+        snprintf(json, sizeof(json), "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],%s}",
+                 two[i]);
         ChatRequest req;
         chat_request_init(&req);
         TernaryError err = chat_request_parse(json, &req);
@@ -536,7 +551,10 @@ static void test_json_parse_structured_outputs(void) {
     ChatRequest req;
     chat_request_init(&req);
     (void)chat_request_parse("{\"structured_outputs\":{\"structural_tag\":\"x\"}}", &req);
-    if (!req.unsupported || strcmp(req.unsupported, "structured_outputs") != 0) { printf("    structural_tag\n"); bad++; }
+    if (!req.unsupported || strcmp(req.unsupported, "structured_outputs") != 0) {
+        printf("    structural_tag\n");
+        bad++;
+    }
     chat_request_free(&req);
     if (bad) FAIL("json_parse_structured_outputs", "see cases above");
     else PASS("json_parse_structured_outputs");

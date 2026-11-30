@@ -238,12 +238,15 @@ void print_usage(const char *prog_name) {
     printf("                      for this many seconds (default: %d); with --remote-layers,\n", DAVROS_CLIENT_TIMEOUT_DEFAULT);
     printf("                      also the wait for a worker's reply before it counts as lost\n");
     printf("  --max-connections <N> Client connections served at once; more wait to be\n");
-    printf("                      accepted (default: %d). A kept-alive connection waiting\n", DAVROS_MAX_CONNECTIONS_DEFAULT);
+    printf("                      accepted (default: %d). A kept-alive connection waiting\n",
+           DAVROS_MAX_CONNECTIONS_DEFAULT);
     printf("                      for its next request is closed to make room for a new one.\n");
     printf("  --timeout-keep-alive <s> Keep a connection open this long after a reply for\n");
     printf("                      the client's next request (HTTP/1.1 keep-alive; default:\n");
-    printf("                      %d, uvicorn's; 0 = close after every reply).\n", DAVROS_KEEPALIVE_TIMEOUT_DEFAULT);
-    printf("  --keep-alive-requests <N> Requests one connection may carry (default: %d)\n", DAVROS_KEEPALIVE_REQUESTS_DEFAULT);
+    printf("                      %d, uvicorn's; 0 = close after every reply).\n",
+           DAVROS_KEEPALIVE_TIMEOUT_DEFAULT);
+    printf("  --keep-alive-requests <N> Requests one connection may carry (default: %d)\n",
+           DAVROS_KEEPALIVE_REQUESTS_DEFAULT);
     printf("  --kv-events         Publish KV block events for an external KV-cache router:\n");
     printf("                      GET /v1/kv_events (SSE, vLLM's BlockStored / BlockRemoved /\n");
     printf("                      AllBlocksCleared as JSON) and GET /v1/kv_blocks (a snapshot).\n");
@@ -902,16 +905,20 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--timeout-keep-alive") == 0 && i + 1 < argc) {
             args->keepalive_timeout_s = atoi(argv[++i]);
-            if (args->keepalive_timeout_s < 0 || args->keepalive_timeout_s > DAVROS_CLIENT_TIMEOUT_MAX) {
-                fprintf(stderr, "Error: --timeout-keep-alive must be 0..%d seconds\n", DAVROS_CLIENT_TIMEOUT_MAX);
+            if (args->keepalive_timeout_s < 0 ||
+                args->keepalive_timeout_s > DAVROS_CLIENT_TIMEOUT_MAX) {
+                fprintf(stderr, "Error: --timeout-keep-alive must be 0..%d seconds\n",
+                        DAVROS_CLIENT_TIMEOUT_MAX);
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--kv-events") == 0) {
             args->kv_events = true;
         } else if (strcmp(argv[i], "--keep-alive-requests") == 0 && i + 1 < argc) {
             args->keepalive_requests = atoi(argv[++i]);
-            if (args->keepalive_requests < 1 || args->keepalive_requests > DAVROS_KEEPALIVE_REQUESTS_MAX) {
-                fprintf(stderr, "Error: --keep-alive-requests must be 1..%d\n", DAVROS_KEEPALIVE_REQUESTS_MAX);
+            if (args->keepalive_requests < 1 ||
+                args->keepalive_requests > DAVROS_KEEPALIVE_REQUESTS_MAX) {
+                fprintf(stderr, "Error: --keep-alive-requests must be 1..%d\n",
+                        DAVROS_KEEPALIVE_REQUESTS_MAX);
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--step-timeout") == 0 && i + 1 < argc) {

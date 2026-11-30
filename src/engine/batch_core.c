@@ -365,7 +365,8 @@ static long long blocks_to_start(const BatchCore *bc, const BatchCoreJob *job) {
 static void slot_register_blocks(BatchCore *bc, Slot *sl) {
     if (!sl->job || !sl->job->use_cache || !sl->job->g.pcache) return;
     const int bs = bc->pool.block_size;
-    bc->pool.ev_session = sl->job->gp ? sl->job->gp->session_id : NULL;   /* stored events name it */
+    /* Stored events name the session. */
+    bc->pool.ev_session = sl->job->gp ? sl->job->gp->session_id : NULL;
     int full = sl->pc->n / bs;
     /* With a prefill device, the blocks a cold run fills alike only
      * (canon): not a decode row's (the CPU's, where a later prompt's chunk

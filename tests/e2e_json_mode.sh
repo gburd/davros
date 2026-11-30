@@ -187,10 +187,11 @@ print(buf)
 import json, re, sys, urllib.request, urllib.error
 port = sys.argv[1]
 def post(extra, path="/v1/chat/completions", stream=False):
-    body = {"messages": [{"role": "user", "content": "Write a phone number and a word."}], "max_tokens": 40,
-            "temperature": 0.8, "seed": 7, "stream": stream}
+    body = {"messages": [{"role": "user", "content": "Write a phone number and a word."}],
+            "max_tokens": 40, "temperature": 0.8, "seed": 7, "stream": stream}
     if path == "/v1/completions":
-        body = {"prompt": "Answer:", "max_tokens": 40, "temperature": 0.8, "seed": 7, "stream": stream}
+        body = {"prompt": "Answer:", "max_tokens": 40, "temperature": 0.8, "seed": 7,
+                "stream": stream}
     body.update(extra)
     req = urllib.request.Request("http://127.0.0.1:%s%s" % (port, path), json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
@@ -212,7 +213,8 @@ res = []
 def check(name, ok, got): res.append(("PASS" if ok else "FAIL", name, got))
 rx = r"\(\d{3}\) \d{3}-\d{4}"
 c, t = post({"structured_outputs": {"regex": rx}})
-check("structured_outputs.regex: a whole match of %s" % rx, c == 200 and re.fullmatch(rx, t or ""), t)
+check("structured_outputs.regex: a whole match of %s" % rx,
+      c == 200 and re.fullmatch(rx, t or ""), t)
 c, t = post({"guided_regex": "(yes|no)"}, path="/v1/completions")
 check("guided_regex on /v1/completions: yes or no", c == 200 and t in ("yes", "no"), t)
 c, t = post({"guided_regex": "[a-z]{3,8}"}, stream=True)
@@ -221,16 +223,19 @@ ch = ["positive", "negative", "neutral"]
 c, t = post({"guided_choice": ch})
 check("guided_choice: one of %s" % ch, c == 200 and t in ch, t)
 c, t = post({"structured_outputs": {"choice": ["caf\u00e9", "th\u00e9"]}})
-check("structured_outputs.choice with non-ASCII choices", c == 200 and t in ("caf\u00e9", "th\u00e9"), t)
+check("structured_outputs.choice with non-ASCII choices",
+      c == 200 and t in ("caf\u00e9", "th\u00e9"), t)
 c, t = post({"guided_grammar": 'root ::= "id-" [0-9]+'})
 check("guided_grammar: id-<digits>", c == 200 and re.fullmatch(r"id-[0-9]+", t or ""), t)
-c, t = post({"guided_json": {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}})
+c, t = post({"guided_json": {"type": "object", "properties": {"n": {"type": "integer"}},
+                             "required": ["n"]}})
 ok = False
 try: ok = c == 200 and isinstance(json.loads(t)["n"], int)
 except Exception: pass
 check("guided_json: an object with integer n", ok, t)
 c, e = post({"guided_regex": "a(?=b)"})
-check("an unsupported regex feature: 400 naming it", c == 400 and "lookahead" in e["error"]["message"]
+check("an unsupported regex feature: 400 naming it",
+      c == 400 and "lookahead" in e["error"]["message"]
       and e["error"].get("param") == "guided_regex", e)
 c, e = post({"guided_regex": "a", "guided_choice": ["b"]})
 check("two constraints: 400", c == 400, e)

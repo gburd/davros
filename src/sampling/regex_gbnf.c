@@ -161,8 +161,8 @@ static int rx_escape_char(Rx *r, unsigned *cp) {
     }
     /* Three octal digits are a character, as in Python; anything shorter
      * after 1-9 is a group reference. */
-    if (c >= '1' && c <= '7' && r->p + 1 < r->end && r->p[0] >= '0' && r->p[0] <= '7' && r->p[1] >= '0' &&
-        r->p[1] <= '7')
+    if (c >= '1' && c <= '7' && r->p + 1 < r->end && r->p[0] >= '0' && r->p[0] <= '7' &&
+        r->p[1] >= '0' && r->p[1] <= '7')
         return octal_digits(r, (unsigned)(c - '0'), 2, cp);
     if (c >= '1' && c <= '9') { r->p--; return rx_fail(r, "unsupported: backreference \\%c", c); }
     if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
@@ -267,8 +267,8 @@ static int rx_quantifiers(Rx *r) {
         }
         if (n++ > 0) return rx_fail(r, "unsupported: a quantifier on a quantifier");
         if (r->p < r->end && (*r->p == '?' || *r->p == '+'))
-            return rx_fail(r, "unsupported: %s quantifier %c%c", *r->p == '?' ? "lazy" : "possessive",
-                           r->p[-1], *r->p);
+            return rx_fail(r, "unsupported: %s quantifier %c%c",
+                           *r->p == '?' ? "lazy" : "possessive", r->p[-1], *r->p);
     }
     return 1;
 }
@@ -283,16 +283,17 @@ static int rx_item(Rx *r, int depth) {
             if (r->p + 1 < r->end && r->p[1] == ':') {
                 r->p += 2;
             } else {
-                const char *what = r->p + 1 < r->end && (r->p[1] == '=' || r->p[1] == '!') ? "lookahead"
-                                 : r->p + 1 < r->end && r->p[1] == '<' &&
-                                           r->p + 2 < r->end && (r->p[2] == '=' || r->p[2] == '!')
-                                       ? "lookbehind"
-                                 : r->p + 1 < r->end && (r->p[1] == 'P' || r->p[1] == '<') ? "named group"
-                                                                                           : "inline flags";
+                char c1 = r->p + 1 < r->end ? r->p[1] : '\0';
+                char c2 = r->p + 2 < r->end ? r->p[2] : '\0';
+                const char *what = "inline flags";
+                if (c1 == '=' || c1 == '!') what = "lookahead";
+                else if (c1 == '<' && (c2 == '=' || c2 == '!')) what = "lookbehind";
+                else if (c1 == 'P' || c1 == '<') what = "named group";
                 return rx_fail(r, "unsupported: %s (?...)", what);
             }
         }
-        if (depth >= REGEX_MAX_DEPTH) return rx_fail(r, "groups nested more than %d deep", REGEX_MAX_DEPTH);
+        if (depth >= REGEX_MAX_DEPTH)
+            return rx_fail(r, "groups nested more than %d deep", REGEX_MAX_DEPTH);
         out_cat(o, "(");
         if (!rx_alternation(r, depth + 1)) return 0;
         if (r->p >= r->end || *r->p != ')') return rx_fail(r, "unbalanced parentheses");
@@ -367,7 +368,8 @@ char *regex_to_gbnf(const char *pattern, char *err, size_t err_size) {
         return NULL;
     }
     if (n > REGEX_MAX_LEN) {
-        if (err && err_size) snprintf(err, err_size, "the pattern is longer than %d bytes", REGEX_MAX_LEN);
+        if (err && err_size)
+            snprintf(err, err_size, "the pattern is longer than %d bytes", REGEX_MAX_LEN);
         return NULL;
     }
     Out o = { NULL, 0, 0, 0 };

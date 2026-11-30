@@ -172,7 +172,8 @@ typedef struct {
     int           guided_kind;
     char         *guided_text;
     int           n_constraints;    /* response_format / structured_outputs / guided_* kinds seen */
-    const char   *constraint_param; /* the field that gave the constraint ("param" in a 400), static */
+    /* The field that gave the constraint ("param" in a 400), static. */
+    const char   *constraint_param;
     /* "tools" (or the legacy "functions", tools_legacy 1): the array as
      * sent (heap JSON text), NULL when absent or empty. */
     char         *tools_json;

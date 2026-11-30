@@ -46,8 +46,9 @@
  *      the stored response, and an id one digit off gets 404.
  *  11. HTTP/1.1 keep-alive: two pipelined requests on one connection are
  *      answered in order with the connection kept open, a stream on it is
- *      chunked and leaves it open; Connection: close ends it. At --max-connections a kept-alive connection waiting for
- *      its next request is closed so a new client is served at once.
+ *      chunked and leaves it open; Connection: close ends it. At
+ *      --max-connections a kept-alive connection waiting for its next
+ *      request is closed so a new client is served at once.
  * The clients of cases 1-10 send Connection: close and read to EOF.
  */
 #include "test_harness.h"
@@ -138,7 +139,8 @@ static void fake_exclusive(EngineJob *job, void *ud) {
     if (job->prompt && strstr(job->prompt, "state")) {
         int k = atomic_fetch_add(&g_n_state, 1);
         if (k < 4) {
-            snprintf(g_state_session[k], sizeof(g_state_session[k]), "%s", job->gp.session_id ? job->gp.session_id : "");
+            snprintf(g_state_session[k], sizeof(g_state_session[k]), "%s",
+                     job->gp.session_id ? job->gp.session_id : "");
             g_state_grammar[k] = job->gp.grammar != NULL;
         }
     }
@@ -465,7 +467,8 @@ static int post_read(const char *path, const char *body, char *buf, size_t cap) 
     char req[4096];
     int rl = snprintf(req, sizeof(req),
                       "POST %s HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
-                      "Connection: close\r\nContent-Length: %zu\r\n\r\n%s", path, strlen(body), body);
+                      "Connection: close\r\nContent-Length: %zu\r\n\r\n%s", path, strlen(body),
+                      body);
     size_t len = 0;
     int eof = cli_write(fd, req, (size_t)rl) == rl && read_until(fd, buf, cap, &len, NULL, 5000);
     cli_close(fd);
@@ -726,7 +729,8 @@ static void keep_alive_pipelined(void) {
     char body[128], req[1024];
     int bl = snprintf(body, sizeof(body), "{\"prompt\":\"short\",\"max_tokens\":3}");
     int one = snprintf(req, sizeof(req),
-                       "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                       "POST /v1/completions HTTP/1.1\r\nHost: x\r\n"
+                       "Content-Type: application/json\r\n"
                        "Content-Length: %d\r\n\r\n%s", bl, body);
     memcpy(req + one, req, (size_t)one);   /* the same request twice, in one write */
     TEST_ASSERT(cli_write(fd, req, (size_t)(2 * one)) == 2 * one, "two pipelined requests sent");
@@ -741,19 +745,22 @@ static void keep_alive_pipelined(void) {
     buf[0] = '\0';
     bl = snprintf(body, sizeof(body), "{\"prompt\":\"short\",\"max_tokens\":3,\"stream\":true}");
     int st = snprintf(req, sizeof(req),
-                      "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                      "POST /v1/completions HTTP/1.1\r\nHost: x\r\n"
+                      "Content-Type: application/json\r\n"
                       "Content-Length: %d\r\n\r\n%s", bl, body);
     TEST_ASSERT(cli_write(fd, req, (size_t)st) == st, "a streamed request sent");
     (void)read_until(fd, buf, sizeof(buf), &len, "[DONE]\n\n\r\n0\r\n\r\n", 5000);
     TEST_ASSERT(strstr(buf, "Transfer-Encoding: chunked") && strstr(buf, "Connection: keep-alive"),
                 "the stream is chunked and kept alive");
-    TEST_ASSERT(strstr(buf, "data: [DONE]\n\n\r\n0\r\n\r\n") != NULL, "it ends with [DONE] and the last chunk");
+    TEST_ASSERT(strstr(buf, "data: [DONE]\n\n\r\n0\r\n\r\n") != NULL,
+                "it ends with [DONE] and the last chunk");
     TEST_ASSERT_EQ(connections(), 1, "the connection is still open after the stream");
     bl = snprintf(body, sizeof(body), "{\"prompt\":\"short\",\"max_tokens\":3}");
     len = 0;
     buf[0] = '\0';
     int three = snprintf(req, sizeof(req),
-                         "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                         "POST /v1/completions HTTP/1.1\r\nHost: x\r\n"
+                         "Content-Type: application/json\r\n"
                          "Connection: close\r\nContent-Length: %d\r\n\r\n%s", bl, body);
     TEST_ASSERT(cli_write(fd, req, (size_t)three) == three, "a third request sent");
     int eof = read_until(fd, buf, sizeof(buf), &len, NULL, 5000);
@@ -772,7 +779,8 @@ static int raw_exchange(const char *req, char *buf, size_t cap) {
     buf[0] = '\0';
     int fd = dial();
     if (fd < 0) return 0;
-    int eof = cli_write(fd, req, strlen(req)) == (long)strlen(req) && read_until(fd, buf, cap, &len, NULL, 3000);
+    int eof = cli_write(fd, req, strlen(req)) == (long)strlen(req) &&
+              read_until(fd, buf, cap, &len, NULL, 3000);
     cli_close(fd);
     return eof;
 }
@@ -802,13 +810,15 @@ static void request_framing(void) {
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         /* The body is the next request's bytes, so a server that framed
          * this one by another length would answer /health too. */
-        snprintf(req, sizeof(req), "POST /v1/completions HTTP/1.1\r\nHost: x\r\n%s\r\n\r\n%s%s", bad[i].cl,
-                 next, next);
+        snprintf(req, sizeof(req), "POST /v1/completions HTTP/1.1\r\nHost: x\r\n%s\r\n\r\n%s%s",
+                 bad[i].cl, next, next);
         char want[32];
         snprintf(want, sizeof(want), "HTTP/1.1 %s", bad[i].status);
         int eof = raw_exchange(req, buf, sizeof(buf));
-        snprintf(what, sizeof(what), "\"%s\": %s, closed, nothing else served", bad[i].cl, bad[i].status);
-        TEST_ASSERT(eof && strncmp(buf, want, strlen(want)) == 0 && count_of(buf, "HTTP/1.1 ") == 1, what);
+        snprintf(what, sizeof(what), "\"%s\": %s, closed, nothing else served", bad[i].cl,
+                 bad[i].status);
+        TEST_ASSERT(eof && strncmp(buf, want, strlen(want)) == 0 && count_of(buf, "HTTP/1.1 ") == 1,
+                    what);
         if (!(eof && strncmp(buf, want, strlen(want)) == 0)) printf("    got %.200s\n", buf);
     }
     const char *body = "{\"prompt\":\"short\",\"max_tokens\":3}";
@@ -818,19 +828,22 @@ static void request_framing(void) {
         "Content-Length: 033",
     };
     for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
-        snprintf(req, sizeof(req), "POST /v1/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\n%s\r\n\r\n%s",
+        snprintf(req, sizeof(req),
+                 "POST /v1/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\n%s\r\n\r\n%s",
                  good[i], body);
         int eof = raw_exchange(req, buf, sizeof(buf));
         snprintf(what, sizeof(what), "\"%s\": one 200 with the body's completion", good[i]);
-        TEST_ASSERT(eof && strncmp(buf, "HTTP/1.1 200", 12) == 0 && strstr(buf, "\"text\":\" x x x\"") &&
-                    count_of(buf, "HTTP/1.1 ") == 1, what);
+        TEST_ASSERT(eof && strncmp(buf, "HTTP/1.1 200", 12) == 0 &&
+                    strstr(buf, "\"text\":\" x x x\"") && count_of(buf, "HTTP/1.1 ") == 1, what);
     }
     /* Line ends: a request whose headers end in \n\n, pipelined before one
      * that ends in \r\n\r\n, is two requests. */
-    snprintf(req, sizeof(req), "GET /health HTTP/1.1\nHost: x\n\nGET /health HTTP/1.1\r\nHost: x\r\n"
+    snprintf(req, sizeof(req),
+             "GET /health HTTP/1.1\nHost: x\n\nGET /health HTTP/1.1\r\nHost: x\r\n"
              "Connection: close\r\n\r\n");
     int eof = raw_exchange(req, buf, sizeof(buf));
-    TEST_ASSERT(eof && count_of(buf, "HTTP/1.1 200") == 2, "\\n\\n then \\r\\n\\r\\n: two requests, both answered");
+    TEST_ASSERT(eof && count_of(buf, "HTTP/1.1 200") == 2,
+                "\\n\\n then \\r\\n\\r\\n: two requests, both answered");
     api_server_stop(&CTX);
 }
 
@@ -847,22 +860,29 @@ static void keep_alive_state_reset(void) {
     atomic_store(&g_n_state, 0);
     static char buf[1 << 16];
     char req[2048], body[256];
-    int bl = snprintf(body, sizeof(body), "{\"prompt\":\"short state\",\"max_tokens\":3,\"response_format\":"
-                      "{\"type\":\"json_schema\",\"json_schema\":{\"schema\":{\"type\":\"string\"}}}}");
+    int bl = snprintf(body, sizeof(body),
+                      "{\"prompt\":\"short state\",\"max_tokens\":3,\"response_format\":"
+                      "{\"type\":\"json_schema\","
+                      "\"json_schema\":{\"schema\":{\"type\":\"string\"}}}}");
     const char *plain = "{\"prompt\":\"short state\",\"max_tokens\":3}";
     snprintf(req, sizeof(req),
-             "POST /v1/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer k\r\nOrigin: http://a\r\n"
-             "X-Session-ID: s1\r\nContent-Length: %d\r\n\r\n%s"
-             "POST /v1/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer k\r\nContent-Length: %zu\r\n\r\n%s"
-             "POST /v1/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: %zu\r\n\r\n%s",
+             "POST /v1/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer k\r\n"
+             "Origin: http://a\r\nX-Session-ID: s1\r\nContent-Length: %d\r\n\r\n%s"
+             "POST /v1/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer k\r\n"
+             "Content-Length: %zu\r\n\r\n%s"
+             "POST /v1/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+             "Content-Length: %zu\r\n\r\n%s",
              bl, body, strlen(plain), plain, strlen(plain), plain);
     int eof = raw_exchange(req, buf, sizeof(buf));
     const char *second = strstr(buf + 1, "HTTP/1.1 ");
     const char *third = second ? strstr(second + 1, "HTTP/1.1 ") : NULL;
-    TEST_ASSERT(eof && strncmp(buf, "HTTP/1.1 200", 12) == 0 && second && strncmp(second, "HTTP/1.1 200", 12) == 0 &&
-                third && strncmp(third, "HTTP/1.1 401", 12) == 0, "200, 200, then 401 for the request without the key");
+    TEST_ASSERT(eof && strncmp(buf, "HTTP/1.1 200", 12) == 0 && second &&
+                strncmp(second, "HTTP/1.1 200", 12) == 0 && third &&
+                strncmp(third, "HTTP/1.1 401", 12) == 0,
+                "200, 200, then 401 for the request without the key");
     TEST_ASSERT(second && strstr(buf, "Access-Control-Allow-Origin: http://a") < second &&
-                !strstr(second, "Access-Control-Allow-Origin"), "only the first reply has the CORS header");
+                !strstr(second, "Access-Control-Allow-Origin"),
+                "only the first reply has the CORS header");
     TEST_ASSERT_EQ(atomic_load(&g_n_state), 2, "two requests reached the engine");
     TEST_ASSERT(strcmp(g_state_session[0], "s1") == 0 && g_state_session[1][0] == '\0',
                 "the session id was the first request's only");
@@ -883,7 +903,8 @@ static void keep_alive_idle_gives_way(void) {
     size_t len = 0;
     int idle = dial();
     const char *get = "GET /health HTTP/1.1\r\nHost: x\r\n\r\n";
-    TEST_ASSERT(idle >= 0 && cli_write(idle, get, strlen(get)) == (long)strlen(get), "request on A");
+    TEST_ASSERT(idle >= 0 && cli_write(idle, get, strlen(get)) == (long)strlen(get),
+                "request on A");
     (void)read_until(idle, buf, sizeof(buf), &len, "\"ok\"}", 5000);
     TEST_ASSERT(strstr(buf, "Connection: keep-alive") != NULL, "A is kept alive");
     int silent = dial();                     /* B: connected, sends nothing */
@@ -899,7 +920,8 @@ static void keep_alive_idle_gives_way(void) {
     TEST_ASSERT(eof && strstr(buf, "HTTP/1.1 200"), "C is answered");
     TEST_ASSERT(secs < 2.0, "C did not wait for A's keep-alive to run out");
     len = 0;
-    TEST_ASSERT(read_until(idle, buf, sizeof(buf), &len, NULL, 1000) && len == 0, "A was closed for it");
+    TEST_ASSERT(read_until(idle, buf, sizeof(buf), &len, NULL, 1000) && len == 0,
+                "A was closed for it");
     cli_close(c);
     cli_close(idle);
     cli_close(silent);

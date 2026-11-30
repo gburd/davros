@@ -10,8 +10,8 @@
 static int ipv4_loopback(const char *s) {
     unsigned a, b, c, d;
     char tail;
-    return sscanf(s, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) == 4 && a == 127 && b < 256 && c < 256 &&
-           d < 256;
+    return sscanf(s, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) == 4 && a == 127 && b < 256 &&
+           c < 256 && d < 256;
 }
 
 /* 1 when s is ::1 in any of its spellings (::1, 0:0:0:0:0:0:0:1, ...):

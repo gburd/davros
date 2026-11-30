@@ -273,13 +273,16 @@ c = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=30)
 conns, conn = 1, []   # connections opened: http.client reconnects after a close
 for i in range(20):
     if i == 10:
-        body = json.dumps({"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 4, "stream": True})
+        body = json.dumps({"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 4,
+                           "stream": True})
         c.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
     else:
         c.request("GET", "/health")
     r = c.getresponse()
     data = r.read()
-    if r.status != 200 or (i == 10 and b"[DONE]" not in data): print("bad", i, r.status); sys.exit(1)
+    if r.status != 200 or (i == 10 and b"[DONE]" not in data):
+        print("bad", i, r.status)
+        sys.exit(1)
     conn.append(r.getheader("Connection"))
     if c.sock is None and i < 19: conns += 1
 print(conns, conn[0], conn[10])
@@ -288,11 +291,13 @@ PY
 start_server || exit 1
 read -r n hdr shdr < <(keepalive_run)
 [ "$n" = 1 ] && [ "$hdr" = keep-alive ] && [ "$shdr" = keep-alive ] \
-    && pass "20 requests (one streamed) on one kept-alive connection" || fail "keep-alive: $n connections, $hdr/$shdr"
+    && pass "20 requests (one streamed) on one kept-alive connection" \
+    || fail "keep-alive: $n connections, $hdr/$shdr"
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 start_server --timeout-keep-alive 0 || exit 1
 read -r n hdr shdr < <(keepalive_run)
-[ "$n" -gt 1 ] && [ "$hdr" = close ] && pass "--timeout-keep-alive 0: every reply closes ($n sockets)" \
+[ "$n" -gt 1 ] && [ "$hdr" = close ] \
+    && pass "--timeout-keep-alive 0: every reply closes ($n sockets)" \
     || fail "--timeout-keep-alive 0: $n connections, $hdr"
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 
@@ -339,8 +344,8 @@ stored = [e for b in got for e in b["events"] if e["type"] == "BlockStored"]
 sessions = {e["session_id"] for e in stored}
 hashes = {e["block_hashes"][0] for e in stored}
 chained = all(e["parent_block_hash"] is None or e["parent_block_hash"] in hashes for e in stored)
-shape = all(set(e) >= {"block_hashes", "parent_block_hash", "token_ids", "block_size", "lora_id", "medium"}
-            and len(e["token_ids"]) == e["block_size"] for e in stored)
+fields = {"block_hashes", "parent_block_hash", "token_ids", "block_size", "lora_id", "medium"}
+shape = all(set(e) >= fields and len(e["token_ids"]) == e["block_size"] for e in stored)
 held = {b[0] for eng in snap["engines"] for b in eng["blocks"]}
 last = got[-1]["seq"] if got else 0
 c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
@@ -354,7 +359,8 @@ c.close()
 # A Last-Event-ID this process never issued (ahead of the stream, as an id
 # from before a restart can be) gets a gap event, then the batches kept.
 c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
-c.request("GET", "/v1/kv_events", headers={"Last-Event-ID": str(last + 1000), "Connection": "close"})
+c.request("GET", "/v1/kv_events",
+          headers={"Last-Event-ID": str(last + 1000), "Connection": "close"})
 r = c.getresponse(); r.fp.readline()
 ahead = []
 for _ in range(8):
@@ -375,9 +381,11 @@ c.close()
 subs = []
 for _ in range(7):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
-    c.request("GET", "/v1/kv_events"); r = c.getresponse(); r.fp.readline(); subs.append((c, r.status))
+    c.request("GET", "/v1/kv_events")
+    r = c.getresponse(); r.fp.readline(); subs.append((c, r.status))
 c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
-c.request("GET", "/v1/kv_events", headers={"Connection": "close"}); ninth = c.getresponse().status; c.close()
+c.request("GET", "/v1/kv_events", headers={"Connection": "close"})
+ninth = c.getresponse().status; c.close()
 for c, _ in subs: c.close()
 cap = [st for _, st in subs] == [200] * 7 and ninth == 503
 time.sleep(0.5)
@@ -394,44 +402,54 @@ for q in ("since=-1", "since=abc", "nosince=5", "x=1&since=%d" % (last - 1)):
             if l.startswith(b"id: "): codes.append(l.strip().decode()); break
     c.close()
 c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
-c.request("POST", "/v1/prompt_cache/clear", "{}", {"Content-Type": "application/json"}); cr = c.getresponse(); cr.read()
+c.request("POST", "/v1/prompt_cache/clear", "{}", {"Content-Type": "application/json"})
+cr = c.getresponse(); cr.read()
 t.join(15)
 cleared = any(e["type"] == "AllBlocksCleared" for b in got for e in b["events"])
 ok = {
-    "stored": s1 == 200 and s2 == 200 and len(stored) >= 4 and sessions >= {"conv-A", "conv-B"} and chained and shape,
+    "stored": s1 == 200 and s2 == 200 and len(stored) >= 4 and sessions >= {"conv-A", "conv-B"}
+              and chained and shape,
     "snapshot": len(held) > 0 and hashes <= held and snap["seq"] >= last,
-    "resume": last > 0 and first.strip().decode() == "id: %d" % last and lid.strip().decode() == "id: %d" % last,
+    "resume": last > 0 and first.strip().decode() == "id: %d" % last
+              and lid.strip().decode() == "id: %d" % last,
     "ahead": len(ahead) >= 2 and ahead[0] == "event: gap" and ahead[-1].startswith("id: "),
     "since": codes[:3] == [400, 400, 200] and codes[3:] == [200, "id: %d" % last],
     "cap": cap,
     "cleared": cleared,
 }
 for k, v in ok.items(): print(k, "ok" if v else "bad")
-print("detail", s1, s2, len(stored), sorted(x for x in sessions if x), chained, shape, len(hashes - held), snap["seq"], last,
-      first.strip().decode(), lid.strip().decode(), ahead, codes, cap)
+print("detail", s1, s2, len(stored), sorted(x for x in sessions if x), chained, shape,
+      len(hashes - held), snap["seq"], last, first.strip().decode(), lid.strip().decode(), ahead,
+      codes, cap)
 PY
 kv() { awk -v k="$1" '$1 == k {print $2}' "$TMP/kv.out"; }
 [ "$(kv stored)" = ok ] \
-    && pass "/v1/kv_events: BlockStored events chained by parent, vLLM fields, session_id from body and X-Session-ID" \
+    && pass "/v1/kv_events: BlockStored events chained by parent, vLLM fields,"\
+" session_id from body and X-Session-ID" \
     || fail "/v1/kv_events: $(tail -3 "$TMP/kv.out")"
-[ "$(kv snapshot)" = ok ] && pass "/v1/kv_blocks holds every stored block as of the stream's sequence" \
+[ "$(kv snapshot)" = ok ] \
+    && pass "/v1/kv_blocks holds every stored block as of the stream's sequence" \
     || fail "/v1/kv_blocks: $(tail -3 "$TMP/kv.out")"
 [ "$(kv resume)" = ok ] && pass "?since=N-1 and Last-Event-ID N-1 resume with batch N" \
     || fail "resume: $(grep detail "$TMP/kv.out")"
-[ "$(kv ahead)" = ok ] && pass "a Last-Event-ID this process never issued gets a gap event, then the batches" \
+[ "$(kv ahead)" = ok ] \
+    && pass "a Last-Event-ID this process never issued gets a gap event, then the batches" \
     || fail "an id ahead of the stream: $(grep detail "$TMP/kv.out")"
 [ "$(kv cap)" = ok ] && pass "eight /v1/kv_events streams at once; the ninth gets 503" \
     || fail "subscriber cap: $(grep detail "$TMP/kv.out")"
-[ "$(kv since)" = ok ] && pass "since=-1 and since=abc are 400; nosince=5 is not since; x=1&since=N-1 is" \
+[ "$(kv since)" = ok ] \
+    && pass "since=-1 and since=abc are 400; nosince=5 is not since; x=1&since=N-1 is" \
     || fail "since parsing: $(grep detail "$TMP/kv.out")"
 [ "$(kv cleared)" = ok ] && pass "POST /v1/prompt_cache/clear is an AllBlocksCleared event" \
     || fail "no AllBlocksCleared: $(tail -3 "$TMP/kv.out")"
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID"; rc=$?; SERVER_PID=
-[ "$rc" = 0 ] && pass "SIGTERM with a /v1/kv_events subscriber: exits 0" || fail "SIGTERM with a subscriber: exit $rc"
+[ "$rc" = 0 ] && pass "SIGTERM with a /v1/kv_events subscriber: exits 0" \
+    || fail "SIGTERM with a subscriber: exit $rc"
 start_server || exit 1
 [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/v1/kv_events")" = 404 ] \
     && [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/v1/kv_blocks")" = 404 ] \
-    && pass "without --kv-events both routes are 404" || fail "KV event routes answer without --kv-events"
+    && pass "without --kv-events both routes are 404" \
+    || fail "KV event routes answer without --kv-events"
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 
 # 8. --host: off loopback without --api-key the start is refused; IPv6
@@ -440,24 +458,27 @@ kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 #    addresses, and "0127.0.0.1", which the resolver reads as octal
 #    (87.0.0.1); and a host from the config file goes the same way.
 for h in 0.0.0.0 :: '[::]' 0127.0.0.1; do
-    timeout 60 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check --host "$h" \
-        > "$TMP/host.log" 2>&1
+    timeout 60 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check \
+        --host "$h" > "$TMP/host.log" 2>&1
     rc=$?   # 124 when it started and served instead
     [ "$rc" != 0 ] && [ "$rc" != 124 ] && grep -q -- "--api-key" "$TMP/host.log" \
-        && pass "--host $h without --api-key is refused (exit $rc)" || fail "--host $h without a key: exit $rc"
+        && pass "--host $h without --api-key is refused (exit $rc)" \
+        || fail "--host $h without a key: exit $rc"
 done
 printf 'host = "0.0.0.0"\n' > "$TMP/host.toml"
-DAVROS_CONFIG="$TMP/host.toml" timeout 60 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off \
-    --no-update-check > "$TMP/host.log" 2>&1
+DAVROS_CONFIG="$TMP/host.toml" timeout 60 $BIN --model "$MODEL" --port "$PORT" --server \
+    --web-ui off --no-update-check > "$TMP/host.log" 2>&1
 rc=$?
 [ "$rc" != 0 ] && [ "$rc" != 124 ] && grep -q -- "--api-key" "$TMP/host.log" \
     && pass "host = 0.0.0.0 in the config file without a key is refused (exit $rc)" \
     || fail "config-file host without a key: exit $rc"
-$BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check --host ::1 > "$TMP/server.log" 2>&1 &
+$BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check --host ::1 \
+    > "$TMP/server.log" 2>&1 &
 SERVER_PID=$!
 code=000
 for _ in $(seq 1 240); do
-    code=$(curl -s -o /dev/null -w '%{http_code}' "http://[::1]:$PORT/health" 2>/dev/null) && [ "$code" = 200 ] && break
+    code=$(curl -s -o /dev/null -w '%{http_code}' "http://[::1]:$PORT/health" 2>/dev/null) \
+        && [ "$code" = 200 ] && break
     sleep 0.5
 done
 v4=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health" 2>/dev/null)
@@ -467,15 +488,22 @@ v4=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health" 2>/d
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 LAN=$(ip -4 -o addr show scope global 2>/dev/null | awk '{sub("/.*", "", $4); print $4; exit}')
 if [ -n "$LAN" ]; then
-    $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check --host "$LAN" --api-key k1 \
-        > "$TMP/server.log" 2>&1 &
+    $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check --host "$LAN" \
+        --api-key k1 > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
-    for _ in $(seq 1 240); do curl -s -o /dev/null "http://$LAN:$PORT/health" 2>/dev/null && break; sleep 0.5; done
+    for _ in $(seq 1 240); do
+        curl -s -o /dev/null "http://$LAN:$PORT/health" 2>/dev/null && break
+        sleep 0.5
+    done
     no=$(curl -s -o /dev/null -w '%{http_code}' "http://$LAN:$PORT/v1/models")
-    yes=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer k1" "http://$LAN:$PORT/v1/models")
-    host=$(curl -s -H "Authorization: Bearer k1" "http://$LAN:$PORT/v1/config" | python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["host"])')
-    [ "$no" = 401 ] && [ "$yes" = 200 ] && [ "$host" = "$LAN" ] && grep -q "without --tls-cert" "$TMP/server.log" \
-        && pass "--host $LAN --api-key: 401 without the key, 200 with it, /v1/config host, a clear-text warning" \
+    yes=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer k1" \
+        "http://$LAN:$PORT/v1/models")
+    host=$(curl -s -H "Authorization: Bearer k1" "http://$LAN:$PORT/v1/config" \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["host"])')
+    [ "$no" = 401 ] && [ "$yes" = 200 ] && [ "$host" = "$LAN" ] \
+        && grep -q "without --tls-cert" "$TMP/server.log" \
+        && pass "--host $LAN --api-key: 401 without the key, 200 with it, /v1/config host,"\
+" a clear-text warning" \
         || fail "--host $LAN: $no/$yes host '$host'"
     kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 else

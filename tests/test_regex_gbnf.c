@@ -74,7 +74,8 @@ static void regex_matches(void) {
 static void refused(const char *pattern, const char *want) {
     char err[256], what[300];
     char *text = regex_to_gbnf(pattern, err, sizeof(err));
-    snprintf(what, sizeof(what), "/%s/ refused naming \"%s\" (got \"%s\")", pattern, want, text ? "accepted" : err);
+    snprintf(what, sizeof(what), "/%s/ refused naming \"%s\" (got \"%s\")", pattern, want,
+             text ? "accepted" : err);
     TEST_ASSERT(!text && strstr(err, want) != NULL, what);
     free(text);
 }
@@ -115,7 +116,8 @@ static void choices(void) {
     TEST_ASSERT(text != NULL, "six choices convert");
     GbnfGrammar *g = text ? gbnf_compile(text, err, sizeof(err)) : NULL;
     TEST_ASSERT(g != NULL, "and compile");
-    for (int i = 0; g && i < 6; i++) TEST_ASSERT_EQ(whole(g, list[i]), 1, "each choice is accepted");
+    for (int i = 0; g && i < 6; i++)
+        TEST_ASSERT_EQ(whole(g, list[i]), 1, "each choice is accepted");
     TEST_ASSERT(g && whole(g, "pos") == 0 && whole(g, "positive!") == 0 && whole(g, "neutral") == 0,
                 "a prefix, a longer string and another word are not");
     gbnf_free(g);

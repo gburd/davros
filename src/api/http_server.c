@@ -188,7 +188,8 @@
  * listener sends one of them REQ_MSG_IDLE_CLOSE, so new clients are not held
  * in the backlog behind connections that only wait. */
 #define REQ_GROUP_IDLE       "davros.requests.idle"
-#define REQ_MSG_IDLE_CLOSE   0x30   /* listener -> idle request proc (engine kinds are 0x10..0x26) */
+/* Listener -> idle request proc (engine kinds are 0x10..0x26). */
+#define REQ_MSG_IDLE_CLOSE   0x30
 /* Request procs streaming GET /v1/kv_events; an engine that published a
  * batch sends the group REQ_MSG_KV_EVENTS (a wake-up, no payload). */
 #define REQ_GROUP_KV_EVENTS  "davros.kv_events"
@@ -540,7 +541,8 @@ static int engine_by_prefix(const EngineJob *job, int n) {
     /* A session_id names the conversation outright: every turn of it goes
      * to one engine, even when its first message changes (a summarized
      * history). */
-    if (job->gp.session_id) return (int)(rng_seed_from_string(job->gp.session_id) % (unsigned long long)n);
+    if (job->gp.session_id)
+        return (int)(rng_seed_from_string(job->gp.session_id) % (unsigned long long)n);
     for (int i = 0; i < job->gp.n_messages && job->gp.contents; i++)
         if (job->gp.roles && strcmp(job->gp.roles[i], "user") == 0)
             return (int)(rng_seed_from_string(job->gp.contents[i]) % (unsigned long long)n);
@@ -1915,7 +1917,8 @@ static int chat_job_build(ChatJob *cj, const char **why) {
     if (job->gp.echo && job->gp.token_logprobs) job->use_cache = 0;
     job->gp.cache_salt = req->cache_salt;
     /* session_id: the body's, else the X-Session-ID header's (vLLM's order). */
-    if (!req->session_id[0] && cj->session_hdr) snprintf(req->session_id, sizeof(req->session_id), "%s", cj->session_hdr);
+    if (!req->session_id[0] && cj->session_hdr)
+        snprintf(req->session_id, sizeof(req->session_id), "%s", cj->session_hdr);
     job->gp.session_id = req->session_id[0] ? req->session_id : NULL;
     /* Prompts on the prefill device: the primary model's batched jobs only
      * (an exclusive job runs on the CPU and keeps the CPU's key). */
@@ -2457,8 +2460,8 @@ static int chat_out_grammar_failed(ChatOut *o) {
             why = o->ch[i].cj->job.stats.grammar_error;
     if (!why) return 0;
     const ChatRequest *hr = &chat_head(o)->req;
-    const char *param = has_constraint(hr) ? (hr->constraint_param ? hr->constraint_param : "response_format")
-                                           : "tools";
+    const char *param = "tools";
+    if (has_constraint(hr)) param = hr->constraint_param ? hr->constraint_param : "response_format";
     char msg[256];
     snprintf(msg, sizeof(msg), "%s: %s during generation", param, why);
     int busy = strstr(why, "--grammar-memory-mb") != NULL;
@@ -2809,10 +2812,11 @@ static int pool_grammar(void *arg) {
     if (has_constraint(req)) {
         char *err = gc->err;
         size_t es = sizeof(gc->err);
+        const char *gt = req->guided_text;
         GrammarRef *r = req->json_schema ? grammar_ref_from_schema(req->json_schema, err, es)
-                      : req->guided_kind == GUIDED_REGEX ? grammar_ref_from_regex(req->guided_text, err, es)
-                      : req->guided_kind == GUIDED_CHOICE ? grammar_ref_from_choices(req->guided_text, err, es)
-                      : grammar_ref_from_gbnf(strdup(req->guided_text), err, es);
+                      : req->guided_kind == GUIDED_REGEX ? grammar_ref_from_regex(gt, err, es)
+                      : req->guided_kind == GUIDED_CHOICE ? grammar_ref_from_choices(gt, err, es)
+                      : grammar_ref_from_gbnf(strdup(gt), err, es);
         if (r) {
             gc->cj->grammar = r;
             gc->cj->job.gp.grammar = r->grammar;
@@ -2848,7 +2852,8 @@ static int chat_job_grammar(Conn *c, ChatJob *cj, const char *extra_headers) {
         char why[320];
         const char *param = own ? cj->req.constraint_param : "tools";
         if (!param) param = "response_format";
-        snprintf(why, sizeof(why), "%s %s: %s", param, own ? constraint_name(&cj->req) : "", gc.err);
+        snprintf(why, sizeof(why), "%s %s: %s", param, own ? constraint_name(&cj->req) : "",
+                 gc.err);
         if (!own) snprintf(why, sizeof(why), "tools: %s", gc.err);
         if (strstr(gc.err, "--grammar-memory-mb")) send_error_ex(c, 429, why, extra_headers);   /* the server's, not the request's */
         else send_invalid(c, param, why, extra_headers);
@@ -3333,7 +3338,8 @@ static int http_parse(const char *buf, HttpRequest *req) {
 
     /* Path */
     i = 0;
-    while (*p && *p != ' ' && *p != '\r' && *p != '\n' && i < sizeof(req->path) - 1) req->path[i++] = *p++;
+    while (*p && *p != ' ' && *p != '\r' && *p != '\n' && i < sizeof(req->path) - 1)
+        req->path[i++] = *p++;
     req->path[i] = '\0';
     if (*p != ' ') return 400;
     req->http11 = strncmp(p + 1, "HTTP/1.", 7) == 0 && p[8] >= '1' && p[8] <= '9';
@@ -3435,10 +3441,11 @@ static char *read_request(Conn *c, HttpRequest *req) {
         buf[total] = '\0';
     }
     if (status) {
-        send_error(c, status, status == 413 ? "Request body too large"
-                              : status == 501 ? "Transfer-Encoding request bodies are not supported; "
-                                                "send Content-Length"
-                                              : "Malformed HTTP request");
+        const char *msg = "Malformed HTTP request";
+        if (status == 413) msg = "Request body too large";
+        if (status == 501)
+            msg = "Transfer-Encoding request bodies are not supported; send Content-Length";
+        send_error(c, status, msg);
         return NULL;
     }
     keep_extra(c, buf + end, total - end);
@@ -3459,7 +3466,8 @@ static void handle_connection(Conn *c) {
      * the connection has requests left and the server is not stopping. */
     const ServerConfig *scfg = &ctx->server_config;
     c->keep = (req.http11 ? !req.conn_close : req.conn_keep) && scfg->keepalive_timeout_s > 0 &&
-              c->served + 1 < scfg->keepalive_requests && atomic_load(&ctx->running) && !atomic_load(&ctx->engine.shutdown);
+              c->served + 1 < scfg->keepalive_requests && atomic_load(&ctx->running) &&
+              !atomic_load(&ctx->engine.shutdown);
 
     /* ── CORS + auth gate (applied ahead of dispatch; /health always open) ── */
     char extra_headers[512];
@@ -3536,7 +3544,8 @@ static void handle_connection(Conn *c) {
             status = 404;
             send_error_ex(c, 404, "Metrics disabled (start with --metrics)", extra_headers);
         }
-    } else if (get && strncmp(req.path, "/v1/kv_events", 13) == 0 && (req.path[13] == '\0' || req.path[13] == '?')) {
+    } else if (get && strncmp(req.path, "/v1/kv_events", 13) == 0 &&
+               (req.path[13] == '\0' || req.path[13] == '?')) {
         status = handle_kv_events(c, ctx, req.path + 13, req.last_event_id, extra_headers);
     } else if (get && strcmp(req.path, "/v1/kv_blocks") == 0) {
         status = handle_kv_blocks(c, ctx, extra_headers);
@@ -3881,7 +3890,8 @@ static int await_next_request(Conn *c) {
         int64_t left = end - xtc_clock_mono();
         uint32_t rev = 0;
         if (close_now || left <= 0 ||
-            xtc_proc_wait_fd(c->fd, XTC_IO_READABLE | XTC_IO_HUP | XTC_IO_ERR, left, &rev) != XTC_OK)
+            xtc_proc_wait_fd(c->fd, XTC_IO_READABLE | XTC_IO_HUP | XTC_IO_ERR, left, &rev) !=
+                XTC_OK)
             break;
     }
     (void)xtc_pg_unsubscribe(reg, REQ_GROUP_IDLE, xtc_self());
@@ -3922,7 +3932,8 @@ static void request_main(void *arg) {
             c->served++;
             /* A chunked stream ends with the last chunk, whichever path
              * ended the reply. */
-            if (c->chunked && conn_write_all(c->fd, "0\r\n\r\n", 5, io_deadline(ctx)) != 0) c->keep = 0;
+            if (c->chunked && conn_write_all(c->fd, "0\r\n\r\n", 5, io_deadline(ctx)) != 0)
+                c->keep = 0;
             c->chunked = 0;
             if (c->chat && !chat_jobs_back(c->chat)) c->keep = 0;
             if (!c->keep) break;
@@ -4640,7 +4651,8 @@ static int count_member(xtc_pid_t pid, void *user) {
 static int handle_kv_events(Conn *c, ApiContext *ctx, const char *query, const char *last_id,
                             const char *extra_headers) {
     if (!ctx->kv_events) {
-        send_error_ex(c, 404, "KV events are off (start with --kv-events and --parallel >= 2)", extra_headers);
+        send_error_ex(c, 404, "KV events are off (start with --kv-events and --parallel >= 2)",
+                      extra_headers);
         return 404;
     }
     /* ?since=N, else Last-Event-ID, else from now. A value that is not a
@@ -4660,8 +4672,8 @@ static int handle_kv_events(Conn *c, ApiContext *ctx, const char *query, const c
         errno = 0;
         since = *text >= '0' && *text <= '9' ? strtoll(text, &end, 10) : -1;
         if (since < 0 || errno || (*end != '\0' && *end != '&')) {
-            send_invalid(c, q ? "since" : "Last-Event-ID", "a KV event sequence is a whole number, 0 or more",
-                         extra_headers);
+            send_invalid(c, q ? "since" : "Last-Event-ID",
+                         "a KV event sequence is a whole number, 0 or more", extra_headers);
             return 400;
         }
     }
@@ -4672,7 +4684,8 @@ static int handle_kv_events(Conn *c, ApiContext *ctx, const char *query, const c
     xtc_reg_t *reg = xtc_app_registry(ctx->app);
     if (xtc_pg_members(reg, REQ_GROUP_KV_EVENTS, count_member, NULL) >= KV_EVENTS_MAX_SUBSCRIBERS) {
         char why[96];
-        snprintf(why, sizeof(why), "%d KV event subscribers already (the most at once)", KV_EVENTS_MAX_SUBSCRIBERS);
+        snprintf(why, sizeof(why), "%d KV event subscribers already (the most at once)",
+                 KV_EVENTS_MAX_SUBSCRIBERS);
         send_error_ex(c, 503, why, extra_headers);
         return 503;
     }
@@ -4693,7 +4706,8 @@ static int handle_kv_events(Conn *c, ApiContext *ctx, const char *query, const c
             quiet_since = xtc_clock_mono();
         }
         free(batch);
-        if (!ok || kv_events_seq(ctx->kv_events) > since) continue;   /* more than one write's worth */
+        /* More than one write's worth. */
+        if (!ok || kv_events_seq(ctx->kv_events) > since) continue;
         int64_t left = quiet_since + KV_EVENTS_PING_NS - xtc_clock_mono();
         if (left <= 0) {
             ok = body_write(c, ": ping\n\n", 8, io_deadline(ctx)) == 0;
@@ -4721,7 +4735,8 @@ static int handle_kv_events(Conn *c, ApiContext *ctx, const char *query, const c
  * the event sequence they are as of. */
 static int handle_kv_blocks(Conn *c, ApiContext *ctx, const char *extra_headers) {
     if (!ctx->kv_events) {
-        send_error_ex(c, 404, "KV events are off (start with --kv-events and --parallel >= 2)", extra_headers);
+        send_error_ex(c, 404, "KV events are off (start with --kv-events and --parallel >= 2)",
+                      extra_headers);
         return 404;
     }
     send_json_heap(c, 200, kv_events_snapshot(ctx->kv_events), extra_headers);
@@ -4738,7 +4753,8 @@ static void kv_events_setup(ApiContext *ctx) {
         return;
     }
     int n = engines_n(ctx);
-    ctx->kv_events = kv_events_new(n, batch_core_kv_block(ctx->engine.core), xtc_clock_real() / 1000);
+    ctx->kv_events = kv_events_new(n, batch_core_kv_block(ctx->engine.core),
+                                   xtc_clock_real() / 1000);
     for (int k = 0; ctx->kv_events && k < n; k++) {
         EngineShared *sh = engine_at(ctx, k);
         if (batch_core_kv_events_enable(sh->core, KV_EVENTS_POOL) != 0) {
@@ -4838,21 +4854,23 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
         return TN_ERR_INVALID_ARGS;
     }
     char addr[64];
-    if (xtc_dns_resolve(ba.host, port, ba.ipv6 ? XTC_NET_INET6 : XTC_NET_INET, addr, sizeof(addr)) != XTC_OK ||
+    xtc_net_family_t family = ba.ipv6 ? XTC_NET_INET6 : XTC_NET_INET;
+    if (xtc_dns_resolve(ba.host, port, family, addr, sizeof(addr)) != XTC_OK ||
         bind_addr_parse(addr, &bound) != 0)
         bound = ba;
     if (!bound.loopback && !ctx->server_config.auth.api_key) {
         int differs = strcmp(ba.host, bound.host) != 0;
-        fprintf(stderr, "Error: --host %s%s%s%s is reachable from other hosts; start with --api-key <key> "
-                        "(clients send Authorization: Bearer <key>), or use --host 127.0.0.1\n",
+        fprintf(stderr, "Error: --host %s%s%s%s is reachable from other hosts; start with "
+                        "--api-key <key> (clients send Authorization: Bearer <key>), or use "
+                        "--host 127.0.0.1\n",
                 ba.host, differs ? " (" : "", differs ? bound.host : "", differs ? ")" : "");
         tls_ctx_free(ctx);
         (void)xtc_res_attach_net(NULL);
         return TN_ERR_INVALID_CONFIG;
     }
     if (!bound.loopback && !ctx->tls)
-        DLOG_WARN("[API] listening on {} without --tls-cert: the API key and every request cross the "
-                  "network in clear text", ba.host);
+        DLOG_WARN("[API] listening on {} without --tls-cert: the API key and every request "
+                  "cross the network in clear text", ba.host);
     xtc_tcp_opts_t to = XTC_TCP_OPTS_INIT;
     int fd = -1;
     int rc = xtc_net_listen(ba.ipv6 ? XTC_NET_INET6 : XTC_NET_INET, ba.host, port, &to, &fd);

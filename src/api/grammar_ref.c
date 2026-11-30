@@ -51,17 +51,21 @@ GrammarRef *grammar_ref_from_regex(const char *pattern, char *err, size_t err_si
 GrammarRef *grammar_ref_from_choices(const char *choices_json, char *err, size_t err_size) {
     char jerr[128];
     JsonValue *v = json_value_parse(choices_json, strlen(choices_json), NULL, jerr, sizeof(jerr));
-    const char **list = v && v->type == JV_ARR && v->n > 0 ? (const char **)calloc((size_t)v->n, sizeof(char *)) : NULL;
+    const char **list = NULL;
+    if (v && v->type == JV_ARR && v->n > 0)
+        list = (const char **)calloc((size_t)v->n, sizeof(char *));
     int ok = list != NULL, nul = 0;
     for (int i = 0; ok && i < v->n; i++) {
         ok = v->v[i].type == JV_STR && !(nul = strlen(v->v[i].s) != v->v[i].len);
         list[i] = ok ? v->v[i].s : NULL;
     }
     char *text = ok ? choice_to_gbnf(list, v->n, err, err_size) : NULL;
-    if (!ok && err && err_size)
-        snprintf(err, err_size, nul ? "choice strings cannot contain NUL"
-                                : v && v->type == JV_ARR && v->n == 0 ? "choice is an empty list"
-                                                                      : "choice must be an array of strings");
+    if (!ok && err && err_size) {
+        const char *why = "choice must be an array of strings";
+        if (nul) why = "choice strings cannot contain NUL";
+        else if (v && v->type == JV_ARR && v->n == 0) why = "choice is an empty list";
+        snprintf(err, err_size, "%s", why);
+    }
     free(list);
     json_value_free(v);
     return text ? grammar_ref_from_gbnf(text, err, err_size) : NULL;

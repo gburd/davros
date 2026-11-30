@@ -45,32 +45,41 @@ static void batches_and_resume(void) {
     TEST_ASSERT_EQ((int)kv_events_seq(h), 2, "two batches, one sequence across engines");
     long long next = 0;
     char *all = kv_events_since(h, 0, 0, &next);
-    TEST_ASSERT(all && strstr(all, "id: 1\ndata: {\"seq\":1,") && strstr(all, "\"data_parallel_rank\":0"),
+    TEST_ASSERT(all && strstr(all, "id: 1\ndata: {\"seq\":1,") &&
+                strstr(all, "\"data_parallel_rank\":0"),
                 "batch 1 is an SSE event with its id and engine");
-    TEST_ASSERT(all && strstr(all, "{\"type\":\"BlockStored\",\"block_hashes\":[1000],\"parent_block_hash\":null,"
-                                   "\"token_ids\":[11,12,13,14],\"block_size\":4,\"lora_id\":null,\"medium\":\"CPU\","
+    TEST_ASSERT(all && strstr(all, "{\"type\":\"BlockStored\",\"block_hashes\":[1000],"
+                                   "\"parent_block_hash\":null,\"token_ids\":[11,12,13,14],"
+                                   "\"block_size\":4,\"lora_id\":null,\"medium\":\"CPU\","
                                    "\"lora_name\":null,\"session_id\":\"conv-1\"}"),
                 "BlockStored in vLLM's fields, the session named");
-    TEST_ASSERT(all && strstr(all, "\"parent_block_hash\":1000") && strstr(all, "\"session_id\":null"),
+    TEST_ASSERT(all && strstr(all, "\"parent_block_hash\":1000") &&
+                strstr(all, "\"session_id\":null"),
                 "the second block names its parent; no session is null");
-    TEST_ASSERT(all && strstr(all, "id: 2\n") && strstr(all, "{\"type\":\"BlockRemoved\",\"block_hashes\":[1000]"),
+    TEST_ASSERT(all && strstr(all, "id: 2\n") &&
+                strstr(all, "{\"type\":\"BlockRemoved\",\"block_hashes\":[1000]"),
                 "batch 2: engine 1's removal");
     TEST_ASSERT_EQ((int)next, 2, "read up to 2");
     const char *ts = all ? strstr(all, "\"ts\":") : NULL;
     double t = ts ? strtod(ts + 5, NULL) : 0;
-    TEST_ASSERT(t > (double)time(NULL) - 2 && t < (double)time(NULL) + 2, "ts is the time in seconds, to the second");
+    TEST_ASSERT(t > (double)time(NULL) - 2 && t < (double)time(NULL) + 2,
+                "ts is the time in seconds, to the second");
     free(all);
     char *rest = kv_events_since(h, 1, 0, &next);
-    TEST_ASSERT(rest && !strstr(rest, "id: 1\n") && strstr(rest, "id: 2\n"), "resuming from 1 gives only 2");
+    TEST_ASSERT(rest && !strstr(rest, "id: 1\n") && strstr(rest, "id: 2\n"),
+                "resuming from 1 gives only 2");
     free(rest);
     char *none = kv_events_since(h, 2, 0, &next);
     TEST_ASSERT(none && none[0] == '\0' && next == 2, "nothing after the newest");
     free(none);
     char *snap = kv_events_snapshot(h);
-    TEST_ASSERT(snap && strstr(snap, "{\"seq\":2,\"block_size\":4,\"engines\":[{\"engine\":0,\"blocks\":[") &&
+    TEST_ASSERT(snap &&
+                strstr(snap, "{\"seq\":2,\"block_size\":4,\"engines\":"
+                             "[{\"engine\":0,\"blocks\":[") &&
                 strstr(snap, "[1000,null,null]") && strstr(snap, "[2000,1000,null]") &&
                 strstr(snap, "{\"engine\":1,\"blocks\":[]}"),
-                "the snapshot: engine 0 holds both blocks (1's removal was engine 1's), as of seq 2");
+                "the snapshot: engine 0 holds both blocks (1's removal was engine 1's), "
+                "as of seq 2");
     free(snap);
     KvPoolEvent cl;
     memset(&cl, 0, sizeof(cl));
@@ -78,7 +87,8 @@ static void batches_and_resume(void) {
     kv_events_add(h, 0, &cl, NULL);
     kv_events_commit(h, 0, 0);
     snap = kv_events_snapshot(h);
-    TEST_ASSERT(snap && strstr(snap, "{\"engine\":0,\"blocks\":[]}"), "AllBlocksCleared empties engine 0");
+    TEST_ASSERT(snap && strstr(snap, "{\"engine\":0,\"blocks\":[]}"),
+                "AllBlocksCleared empties engine 0");
     free(snap);
     kv_events_free(h);
 }
@@ -98,7 +108,8 @@ static void gap_and_lost(void) {
     TEST_ASSERT_EQ((int)next, KV_EVENTS_KEEP + 5, "then everything kept");
     free(s);
     s = kv_events_since(h, 0, 300, &next);
-    TEST_ASSERT(s && next < KV_EVENTS_KEEP + 5 && next >= 6, "max_bytes stops early; the rest comes next time");
+    TEST_ASSERT(s && next < KV_EVENTS_KEEP + 5 && next >= 6,
+                "max_bytes stops early; the rest comes next time");
     free(s);
     kv_events_commit(h, 0, 7);                  /* the pool's ring dropped 7 events */
     s = kv_events_since(h, KV_EVENTS_KEEP + 5, 0, &next);
@@ -122,7 +133,8 @@ static void foreign_ids_get_a_gap(void) {
         kv_events_add(b, 0, &e, tok);
         kv_events_commit(b, 0, 0);
     }
-    TEST_ASSERT(kv_events_seq(a) == 1003 && kv_events_seq(b) == 5003, "each hub numbers from its own base");
+    TEST_ASSERT(kv_events_seq(a) == 1003 && kv_events_seq(b) == 5003,
+                "each hub numbers from its own base");
     long long next = 0;
     char *s = kv_events_since(b, kv_events_seq(a), 0, &next);
     TEST_ASSERT(s && strncmp(s, "event: gap\n", 11) == 0 && strstr(s, "id: 5001\n") && next == 5003,
@@ -133,7 +145,8 @@ static void foreign_ids_get_a_gap(void) {
                 "an id ahead of the stream: the same");
     free(s);
     s = kv_events_since(b, 0, 0, &next);
-    TEST_ASSERT(s && strncmp(s, "id: 5001\n", 9) == 0 && next == 5003, "since 0: everything kept, no gap");
+    TEST_ASSERT(s && strncmp(s, "id: 5001\n", 9) == 0 && next == 5003,
+                "since 0: everything kept, no gap");
     free(s);
     kv_events_free(a);
     kv_events_free(b);
@@ -161,7 +174,8 @@ static void behind_ring_big_batch_advances(void) {
                 "then the big oldest batch, alone, and next moves to it");
     free(s);
     s = kv_events_since(h, next, 200, &next);
-    TEST_ASSERT(s && strncmp(s, "id: 3\n", 6) == 0 && next == 3, "the next call goes on from there");
+    TEST_ASSERT(s && strncmp(s, "id: 3\n", 6) == 0 && next == 3,
+                "the next call goes on from there");
     free(s);
     kv_events_free(h);
 }
@@ -188,12 +202,14 @@ static void lost_resyncs_from_pool(void) {
     kv_events_resync(h, 0, 0, each_fake, (void *)pool);
     kv_events_commit(h, 0, 0);
     char *snap = kv_events_snapshot(h);
-    TEST_ASSERT(snap && strstr(snap, "\"blocks\":[[7,null,null]]}"), "nothing lost: the hub's own set");
+    TEST_ASSERT(snap && strstr(snap, "\"blocks\":[[7,null,null]]}"),
+                "nothing lost: the hub's own set");
     free(snap);
     kv_events_resync(h, 0, 3, each_fake, (void *)pool);
     kv_events_commit(h, 0, 3);
     snap = kv_events_snapshot(h);
-    TEST_ASSERT(snap && !strstr(snap, "[7,") && strstr(snap, "[8,null,null]") && strstr(snap, "[9,8,null]"),
+    TEST_ASSERT(snap && !strstr(snap, "[7,") && strstr(snap, "[8,null,null]") &&
+                strstr(snap, "[9,8,null]"),
                 "events lost: the pool's blocks, with their parents");
     free(snap);
     long long next = 0;
@@ -220,7 +236,8 @@ static void ring_bounded_by_bytes(void) {
     long long next = 0;
     char *s = kv_events_since(h, 0, 0, &next);
     size_t len = s ? strlen(s) : 0;
-    TEST_ASSERT(s && strncmp(s, "event: gap\n", 11) == 0 && next == 1000, "the oldest went: a gap, then the rest");
+    TEST_ASSERT(s && strncmp(s, "event: gap\n", 11) == 0 && next == 1000,
+                "the oldest went: a gap, then the rest");
     TEST_ASSERT(len <= KV_EVENTS_KEEP_BYTES + 200 && len > KV_EVENTS_KEEP_BYTES / 2,
                 "what is kept is about KV_EVENTS_KEEP_BYTES");
     free(s);

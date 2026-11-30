@@ -223,7 +223,8 @@ static void seen_fn(void *ud, const KvPoolEvent *e, const int *tokens) {
 static void test_events(void) {
     Config c = small_cfg();
     KvPool p;
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 2, 4, KV_TYPE_F32, NULL }) == TN_OK, "pool of 2 blocks");
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 2, 4, KV_TYPE_F32, NULL }) == TN_OK,
+                "pool of 2 blocks");
     static const int t0[4] = { 1, 2, 3, 4 }, t1[4] = { 5, 6, 7, 8 };
     uint64_t h0 = kv_pool_hash(0, t0, 4, K0), h1 = kv_pool_hash(h0, t1, 4, K0);
     int a = kv_pool_alloc(&p), b = kv_pool_alloc(&p);
@@ -245,7 +246,8 @@ static void test_events(void) {
     (void)kv_pool_alloc(&p);                    /* evicts the LRU cached block (b, freed first) */
     memset(&s, 0, sizeof(s));
     (void)kv_pool_take_events(&p, seen_fn, &s);
-    TEST_ASSERT(s.n == 1 && s.e[0].kind == KV_EVENT_REMOVED && s.e[0].hash == h1, "eviction: removed h1");
+    TEST_ASSERT(s.n == 1 && s.e[0].kind == KV_EVENT_REMOVED && s.e[0].hash == h1,
+                "eviction: removed h1");
     kv_pool_forget_all(&p);
     kv_pool_forget_all(&p);                     /* nothing cached: no second event */
     memset(&s, 0, sizeof(s));
@@ -261,8 +263,8 @@ static void test_events(void) {
     memset(&s, 0, sizeof(s));
     TEST_ASSERT_EQ(kv_pool_take_events(&p, seen_fn, &s), 3, "the ring keeps 3");
     TEST_ASSERT_EQ(p.events_lost, 5, "5 dropped and counted");
-    TEST_ASSERT(s.e[2].kind == KV_EVENT_CLEARED && s.e[1].kind == KV_EVENT_STORED && s.tok0[1] == 13,
-                "the newest are kept, in order");
+    TEST_ASSERT(s.e[2].kind == KV_EVENT_CLEARED && s.e[1].kind == KV_EVENT_STORED &&
+                s.tok0[1] == 13, "the newest are kept, in order");
     kv_pool_free(&p);
 }
 
