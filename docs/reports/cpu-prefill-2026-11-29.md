@@ -36,9 +36,11 @@ every round.
 | floki, SmolLM2-1.7B Q8_0 (median) | 132.5 | 130.2 | 121.4 |
 | floki, SmolLM2-1.7B Q4_K_M (median) | 150.7 | 151.3 | 152.1 |
 
-The CLI takes 512-row passes where AMX runs (on wixa and floki the pass size made no difference),
-so the c7i numbers in parentheses are what `davros --prompt` and `--perplexity` see; the batch
-core keeps `--max-batched-tokens 128`. floki's rows are medians of 6 rounds whose load rose from
+Where AMX runs, the CLI and the server's single-sequence paths take 512-row passes (on wixa and
+floki the pass size made no difference), so the c7i numbers in parentheses are what
+`davros --prompt`, the REPL, `--agent`, a server without `--parallel` and the server's exclusive
+jobs (best_of, mcts, images, `/v1/completions` echo with logprobs) see. The batch core
+(`--parallel N`) keeps `--max-batched-tokens 128`, and `--perplexity` its own 64-row passes. floki's rows are medians of 6 rounds whose load rose from
 1.7 to 6.3 (other agents' jobs; single rounds swung by 2x for all three engines). The branch does
 not change the AVX2 prompt kernels.
 
@@ -106,7 +108,8 @@ cores, so the batched NEON decode itself is not the limit.
   from the GGUF rows (codes as q - 32), and both read the Q8K activations in place as the A tile.
   Per core: Q4_K 130 to 404, Q6_K 97 to 236 GOP/s.
 - **Plain KV stores** on AVX-512 (the non-temporal stores took 1.0 ms of a 128-row pass's layer).
-- **512-row prefill passes** in the CLI where AMX runs.
+- **512-row prefill passes** where AMX runs, in `generate_ex`: the CLI and the server's
+  single-sequence paths.
 - **Prefetch** of the four rows of the Q8_0 decode GEMV, 384 bytes ahead.
 
 ## Where the time goes now

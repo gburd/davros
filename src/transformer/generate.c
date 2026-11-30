@@ -17,9 +17,11 @@
  * or PREFILL_CHUNK_AMX where the AMX tiles run. On a Xeon 8488C (16
  * threads) 512-row passes took SmolLM2-1.7B's pp512 from 760 to 865 tok/s
  * on Q8_0 and from 700 to 805 on Q4_K_M (2026-11-29); on aarch64 (wixa) and
- * AVX2 the size made no difference. One sequence has no decode rows for a
- * larger pass to delay; the scratch grows by 38 MB on SmolLM2-1.7B
- * (98 KB a row). */
+ * AVX2 the size made no difference. generate_ex serves the CLI, the REPL,
+ * --agent, and the server's sequential path (no --parallel) and exclusive
+ * jobs (best_of, mcts, images, echo with logprobs): one sequence, so no
+ * decode rows wait for a larger pass. The scratch grows by 38 MB on
+ * SmolLM2-1.7B (98 KB a row). */
 #define PREFILL_CHUNK 128
 #define PREFILL_CHUNK_AMX 512
 /* Rows per pass when every row's logits are kept (echo with logprobs): a
