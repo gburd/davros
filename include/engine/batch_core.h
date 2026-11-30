@@ -24,11 +24,13 @@
  * new job, a staged one included, and when it starts again its KV is
  * recomputed (cached blocks first) and it goes on with the same tokens.
  *
- * Groups and devices (2026-11-16, ROADMAP 5.4). With device parts, the
- * active jobs form one group, or two (opt.groups 2, the layer pipeline):
- * each group has its own rows and hidden states, so while the GPU runs
- * group 0's last layers the CPU runs group 1's first ones. A job joins the
- * group with fewer jobs when it starts and stays there. Each part belongs
+ * Groups and devices (2026-11-16, ROADMAP 5.4; N groups 2026-11-29, 5.6).
+ * With device parts, the active jobs form one group, or up to one per part
+ * (opt.groups, the layer pipeline): each group has its own rows and hidden
+ * states, so while the GPU runs group 0's last layers the CPU runs group
+ * 1's first ones, and over four GPUs four groups keep all four busy. A job
+ * joins the group with the fewest jobs when it starts; a boundary moves
+ * jobs to keep the groups within one of each other. Each part belongs
  * to a device (opt.device[]); batch_core_run(g, d) runs group g's stages
  * on device d's thread, and batch_core_next tells the engine which device
  * group g needs next.
@@ -65,17 +67,19 @@ typedef struct {
     DvPart *const *part;
     int       n_parts;
     /* The engine device (0 cpu0, 1 + k gpu<k>) each part runs on (NULL:
-     * all on device 0), and the groups: 1, or 2 for the layer pipeline
-     * (parts on two or more devices: two groups run two stages at once).
-     * Only the last part's stage is left in flight for the engine's fence
-     * waiter (batch_core_run's may_fence); an earlier GPU part's fence is
-     * waited for on its own device thread. */
+     * all on device 0), and the groups: 1, or 2 up to n_parts (and
+     * BATCH_CORE_MAX_GROUPS) for the layer pipeline (parts on two or more
+     * devices: G groups run up to G stages at once). Only the last part's
+     * stage is left in flight for the engine's fence waiter
+     * (batch_core_run's may_fence); an earlier GPU part's fence is waited
+     * for on its own device thread. */
     const int *device;
     int       groups;
-    /* groups 2: a new job joins group 1 only once this many jobs are
-     * active (0: from the first); below it the pipeline does not pay, and
-     * a group whose partner has no jobs runs every stage on the last
-     * part's device thread, one part after the other. */
+    /* groups > 1: jobs spread over the groups (each new one to the group
+     * with the fewest) only once this many are active (0: from the first);
+     * below it the pipeline does not pay and every job runs in group 0,
+     * and a group alone with jobs runs every stage on the last part's
+     * device thread, one part after the other. */
     int       pipe_min_jobs;
     /* Rows by speed (2026-11-16, ROADMAP 5.4 data mode): routes > 1 splits
      * the parts into `routes` independent copies of the model, route r
@@ -137,6 +141,10 @@ typedef struct {
     DvPart             *prefill_part;
     int                 prefill_min_rows, prefill_max_rows;
 } BatchCoreOptions;
+
+/* The most groups a core runs (BatchCoreOptions.groups, routes): one per
+ * part of a model (api_server.h API_MAX_PARTS). */
+#define BATCH_CORE_MAX_GROUPS 16
 
 /* 2026-11-17: 16 positions per block, as vLLM's CPU default; measured
  * against 32 on decode tok/s (docs/ai/change-trace.md, same entry). */

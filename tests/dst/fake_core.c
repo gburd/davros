@@ -3,14 +3,16 @@
  * under deterministic simulation (tests/dst/engine.c, 2026-11-16, ROADMAP
  * 5.4). Linked in place of src/engine/batch_core.c by `make check-dst`.
  *
- * It keeps batch_core.h's contract as the engine sees it: two parts, part
- * p on engine device p, and two groups (the layer pipeline). A group's step
- * runs part 0 on device 0, then part 1 on device 1, and after the last part
- * every job of the group gets one piece; a job is done after
- * gp->max_tokens pieces, or at the next boundary after its abort is set.
- * The boundary (finish, admit, plan) runs on device 1, as the real core's
- * runs on the last part's device. Jobs enter and leave through lock-free
- * stacks, so the engine may add and take at any time.
+ * It keeps batch_core.h's contract as the engine sees it: P parts (2 to
+ * FAKE_MAX_PARTS, opt->n_parts; 0 means 2), part p on engine device p,
+ * and G groups (opt->groups, 2 to P: the layer pipeline, ROADMAP 5.6). A
+ * group's step runs part 0 on device 0, then part 1 on device 1, and so on,
+ * and after the last part every job of the group gets one piece; a job is
+ * done after gp->max_tokens pieces, or at the next boundary after its
+ * abort is set. The boundary (finish, admit, plan) runs on the last
+ * part's device, as the real core's does. Each part holds one group's
+ * stage at a time. Jobs enter and leave through lock-free stacks, so the
+ * engine may add and take at any time.
  *
  * It runs on the real device threads (src/engine/device_worker.c), in step
  * with the simulation: tests/dst/engine.c holds the simulator at each
@@ -34,19 +36,19 @@
  *
  * The GPU fence path (2026-11-19, libxtc 2.2.0): in the runs that fence
  * (fake_core_fence_on, drawn per run by tests/dst/engine.c) and when the
- * engine allows it (may_fence), part 1's stage on device 1 is left in
- * flight, as a real GPU step is. The run returns a pipe's read end as the
+ * engine allows it (may_fence), the last part's stage is left in flight,
+ * as a real GPU step is. The run returns a pipe's read end as the
  * stage's fence, and xtc_sim_fd_ready_at makes it readable a seeded 1-3 ms
  * of virtual time later; the engine's fence waiter parks on it in
- * xtc_accel_wait_fence. The group's next run on device 1 collects the
- * stage (its pieces), and part 1 is the group's until then (no other group
- * begins it). In the other runs every stage finishes inside its run (fence
+ * xtc_accel_wait_fence. The group's next run on the last device collects
+ * the stage (its pieces), and the last part is the group's until then (no
+ * other group begins it). In the other runs every stage finishes inside its run (fence
  * -1), as on a device that exports no fence (llvmpipe) or a build without
  * accel support: the engine's layer pipeline without fences.
  *
  * It also checks what the real core relies on the engine for, and counts
  * each breach in fake_core_violations (tests/dst/engine.c I7):
- *   - a group run while the other device's job for it is not done;
+ *   - a group run while another device's job for it is not done;
  *   - a held group's pieces taken by the engine (out_len shrank between
  *     the run and the worker going idle);
  *   - batch_core_reset while a device job runs;
@@ -66,6 +68,7 @@
 #include <unistd.h>
 
 #define FAKE_SLOTS 16
+#define FAKE_MAX_PARTS 4
 #define MS (1000LL * 1000LL)
 
 atomic_int fake_core_violations, fake_core_early_fences;
@@ -81,8 +84,8 @@ typedef struct { BatchCoreJob *job; int emitted, held; unsigned long long admit_
 #define FAKE_BUG_PREEMPT_DROPS 7   /* a preempted job is never queued again */
 
 typedef struct {
-    int        stage;         /* next part to begin; 2 = at the boundary */
-    int        in_flight;     /* part 1's stage is on the "GPU": fence_wr, fence_due valid */
+    int        stage;         /* next part to begin; n_parts = at the boundary */
+    int        in_flight;     /* the last part's stage is on the "GPU": fence_wr, fence_due valid */
     int        fence_rd, fence_wr;   /* the fence pipe (rd: the engine's once returned) */
     int64_t    fence_due;     /* virtual time the fence becomes readable */
     size_t     out_after;     /* the jobs' out_len total when the last run returned */
@@ -94,24 +97,26 @@ typedef struct {
 
 struct BatchCore {
     int              n_slots;
+    int              n_parts, n_groups;   /* P parts on devices 0 .. P - 1; G groups */
     FakeSlot         slot[FAKE_SLOTS];
-    FakeGroup        grp[2];
-    int              dev_group[2];   /* the group of device d's last run, -1 none */
-    int              part1_holder;   /* the group whose part 1 stage is in flight, -1 none */
+    FakeGroup        grp[FAKE_MAX_PARTS];
+    int              dev_group[FAKE_MAX_PARTS];   /* the group of device d's last run, -1 none */
+    /* The group whose stage holds part p: begun, not yet collected (the
+     * last part's stage while its fence is out), -1 none. */
+    int              holder[FAKE_MAX_PARTS];
     atomic_uintptr_t inbox, done;
     BatchCoreJob    *pend_head, *pend_tail, *done_head;
     atomic_int       n_waiting, n_active;
     int              pool, pool_free;  /* blocks; pool 0: no paged KV */
     unsigned long long seq;
     long long        preemptions;
-    DeviceWorker    *dev[2];         /* its engine's devices (fake_core_bind) */
+    DeviceWorker    *dev[FAKE_MAX_PARTS];   /* its engine's devices (fake_core_bind) */
 };
 
-/* The device workers of the engine that runs bc: with --engines N each
- * engine has its own (tests/dst/engine.c). */
-void fake_core_bind(BatchCore *bc, DeviceWorker *const dev[2]) {
-    bc->dev[0] = dev[0];
-    bc->dev[1] = dev[1];
+/* The device workers of the engine that runs bc, one per part: with
+ * --engines N each engine has its own (tests/dst/engine.c). */
+void fake_core_bind(BatchCore *bc, DeviceWorker *const *dev) {
+    for (int d = 0; d < bc->n_parts; d++) bc->dev[d] = dev[d];
 }
 
 static void violation(void) { atomic_fetch_add(&fake_core_violations, 1); }
@@ -126,9 +131,13 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w, Run
     if (!bc) return NULL;
     bc->n_slots = opt && opt->n_slots > 0 && opt->n_slots <= FAKE_SLOTS ? opt->n_slots : FAKE_SLOTS;
     bc->pool = bc->pool_free = opt && opt->kv_budget_tokens > 0 ? (int)opt->kv_budget_tokens : 0;
-    bc->grp[0].stage = bc->grp[1].stage = 2;
-    bc->dev_group[0] = bc->dev_group[1] = -1;
-    bc->part1_holder = -1;
+    bc->n_parts = opt && opt->n_parts >= 2 && opt->n_parts <= FAKE_MAX_PARTS ? opt->n_parts : 2;
+    bc->n_groups = opt && opt->groups >= 2 && opt->groups <= bc->n_parts ? opt->groups : 2;
+    for (int p = 0; p < bc->n_parts; p++) {
+        bc->grp[p].stage = bc->n_parts;
+        bc->dev_group[p] = -1;
+        bc->holder[p] = -1;
+    }
     return bc;
 }
 
@@ -155,10 +164,10 @@ static void end_fence(BatchCore *bc, int g) {
     fence_withdraw(bc, gr->fence_rd);
     close(gr->fence_wr);
     gr->in_flight = 0;
-    bc->part1_holder = -1;
+    bc->holder[bc->n_parts - 1] = -1;
 }
 
-/* Leaves group g's part 1 stage in flight: *fd is its fence, readable a
+/* Leaves group g's last-part stage in flight: *fd is its fence, readable a
  * seeded while from now. Returns 0, or -1 when this run does not fence or
  * no pipe could be made (the stage then finishes on this thread). */
 static int begin_fence(BatchCore *bc, int g, int *fd) {
@@ -180,14 +189,14 @@ static int begin_fence(BatchCore *bc, int g, int *fd) {
     gr->fence_rd = *fd = p[0];
     gr->fence_wr = p[1];
     gr->in_flight = 1;
-    bc->part1_holder = g;
+    bc->holder[bc->n_parts - 1] = g;
     fake_core_fences++;
     return 0;
 }
 
 void batch_core_destroy(BatchCore *bc) {
     if (!bc) return;
-    for (int g = 0; g < 2; g++)
+    for (int g = 0; g < bc->n_groups; g++)
         if (bc->grp[g].in_flight) { fence_withdraw(bc, bc->grp[g].fence_rd); close(bc->grp[g].fence_wr); }
     free(bc);
 }
@@ -223,8 +232,17 @@ static void emit(BatchCoreJob *j) {
     j->out_pieces++;
 }
 
+/* The group with the fewest jobs (ties: the lowest), as the real core's
+ * start_job picks. */
+static int fewest(const BatchCore *bc) {
+    int to = 0;
+    for (int k = 1; k < bc->n_groups; k++)
+        if (bc->grp[k].n_jobs < bc->grp[to].n_jobs) to = k;
+    return to;
+}
+
 /* The boundary of group g: finish its done jobs, then admit waiting ones
- * (each into the group with fewer jobs). Returns g's job count. */
+ * (each into the group with the fewest jobs). Returns g's job count. */
 static int boundary(BatchCore *bc, int g) {
     for (int i = 0; i < bc->n_slots; i++) {
         FakeSlot *s = &bc->slot[i];
@@ -260,7 +278,7 @@ static int boundary(BatchCore *bc, int g) {
             break;   /* wait for blocks */
         bc->pend_head = j->next;
         if (!bc->pend_head) bc->pend_tail = NULL;
-        int to = bc->grp[1].n_jobs < bc->grp[0].n_jobs ? 1 : 0;
+        int to = fewest(bc);
         bc->slot[i].job = j;
         bc->slot[i].emitted = emitted;
         bc->slot[i].held = bc->pool ? need : 0;
@@ -347,34 +365,40 @@ static int held(const BatchCore *bc, int g, int d) {
 
 /* The engine took a held group's pieces. */
 static void check_pieces(const BatchCore *bc) {
-    for (int g = 0; g < 2; g++)
-        if ((held(bc, g, 0) || held(bc, g, 1)) && out_total(bc, g) < bc->grp[g].out_after) violation();
+    for (int g = 0; g < bc->n_groups; g++)
+        for (int d = 0; d < bc->n_parts; d++)
+            if (held(bc, g, d) && out_total(bc, g) < bc->grp[g].out_after) { violation(); break; }
 }
 
 int batch_core_run(BatchCore *bc, int g, int d, int may_fence, int *fence_fd) {
     *fence_fd = -1;
+    int last = bc->n_parts - 1;
     /* Device d's worker runs this job now: its previous one is done. */
     bc->dev_group[d] = -1;
     check_pieces(bc);
-    if (held(bc, g, 1 - d)) violation();
+    for (int o = 0; o < bc->n_parts; o++)
+        if (o != d && held(bc, g, o)) violation();
     bc->dev_group[d] = g;
     FakeGroup *gr = &bc->grp[g];
     int completed = 0, fenced = 0;
     if (gr->in_flight) {                                 /* collect the GPU stage */
-        if (d != 1) violation();
+        if (d != last) violation();
         end_fence(bc, g);
         consume(bc, g);
         completed = 1;
     }
     for (;;) {
-        if (gr->stage == 2) {
-            if (d != 1) break;
+        if (gr->stage == bc->n_parts) {
+            if (d != last) break;
             int jobs = boundary(bc, g);
             if (completed || jobs == 0) break;
             gr->stage = 0;
         }
         if (gr->stage != d) break;                       /* part p runs on device p */
-        if (d == 1 && bc->part1_holder >= 0) break;       /* another group's stage holds part 1 */
+        if (bc->holder[d] >= 0 && bc->holder[d] != g) {  /* another group's stage holds the part */
+            violation();
+            break;
+        }
         /* As the real core: the stage moves on when the part's begin
          * returns, and the collect (copy or sampling) follows on this
          * device's thread, so batch_core_next already names the next
@@ -382,8 +406,8 @@ int batch_core_run(BatchCore *bc, int g, int d, int may_fence, int *fence_fd) {
          * pieces sit in the jobs' buffers until the engine has its DONE.
          * A GPU stage the engine lets fly is collected by a later run. */
         gr->stage++;
-        if (gr->stage == 2 && may_fence && begin_fence(bc, g, fence_fd) == 0) { fenced = 1; break; }
-        if (gr->stage == 2) {
+        if (gr->stage == bc->n_parts && may_fence && begin_fence(bc, g, fence_fd) == 0) { fenced = 1; break; }
+        if (gr->stage == bc->n_parts) {
             consume(bc, g);
             completed = 1;
         }
@@ -394,15 +418,18 @@ int batch_core_run(BatchCore *bc, int g, int d, int may_fence, int *fence_fd) {
 
 int batch_core_next(const BatchCore *bc, int g, int *collect) {
     const FakeGroup *gr = &bc->grp[g];
+    int last = bc->n_parts - 1;
     *collect = gr->in_flight;
-    if (gr->in_flight) return 1;
-    if (gr->stage == 1 && bc->part1_holder >= 0) return -1;
-    if (gr->stage < 2) return gr->stage;
+    if (gr->in_flight) return last;
+    if (gr->stage < bc->n_parts) {
+        int h = bc->holder[gr->stage];
+        return h >= 0 && h != g ? -1 : gr->stage;
+    }
     int admit = g == 0 && atomic_load(&bc->n_waiting) > 0 && atomic_load(&bc->n_active) < bc->n_slots;
-    return gr->n_jobs > 0 || admit ? 1 : -1;
+    return gr->n_jobs > 0 || admit ? last : -1;
 }
 
-int batch_core_groups(const BatchCore *bc) { (void)bc; return 2; }
+int batch_core_groups(const BatchCore *bc) { return bc ? bc->n_groups : 0; }
 int batch_core_gpu(const BatchCore *bc) { (void)bc; return 1; }
 
 void batch_core_iterate(BatchCore *bc) { (void)bc; violation(); }   /* the engine never calls it */
@@ -428,12 +455,17 @@ void batch_core_reset_caches(BatchCore *bc) { (void)bc; }
 
 void batch_core_reset(BatchCore *bc) {
     if (!bc) return;
-    if (!device_worker_idle(bc->dev[0]) || !device_worker_idle(bc->dev[1])) violation();
-    for (int g = 0; g < 2; g++) end_fence(bc, g);
+    for (int d = 0; d < bc->n_parts; d++)
+        if (!device_worker_idle(bc->dev[d])) violation();
+    for (int g = 0; g < bc->n_groups; g++) end_fence(bc, g);
     memset(bc->slot, 0, sizeof(bc->slot));
-    bc->dev_group[0] = bc->dev_group[1] = -1;
+    for (int d = 0; d < bc->n_parts; d++) bc->dev_group[d] = bc->holder[d] = -1;
     bc->pool_free = bc->pool;
-    for (int g = 0; g < 2; g++) { bc->grp[g].stage = 2; bc->grp[g].n_jobs = 0; bc->grp[g].out_after = 0; }
+    for (int g = 0; g < bc->n_groups; g++) {
+        bc->grp[g].stage = bc->n_parts;
+        bc->grp[g].n_jobs = 0;
+        bc->grp[g].out_after = 0;
+    }
     atomic_store(&bc->inbox, (uintptr_t)0);
     atomic_store(&bc->done, (uintptr_t)0);
     bc->pend_head = bc->pend_tail = bc->done_head = NULL;

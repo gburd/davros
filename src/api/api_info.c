@@ -484,6 +484,9 @@ char *api_config_json(const ApiContext *ctx) {
             jb_raw(&jb, "}");
         }
         jb_raw(&jb, "]");
+        /* The pipeline's groups (layers mode; 1: the parts in turn). */
+        int groups = ctx->engine.core ? batch_core_groups(ctx->engine.core) : 0;
+        jb_raw(&jb, ","); jb_key(&jb, "groups"); jb_int(&jb, groups);
     }
     jb_raw(&jb, "}");
     /* Recurrent linear-attention state cannot resume from a partial prefix. */

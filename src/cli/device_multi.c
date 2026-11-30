@@ -8,7 +8,7 @@
  * step's rows travel as hidden states in host memory (the backend ABI's
  * DvStep.x), and each device keeps the KV of its own layers. The engine
  * runs each part on its own device thread (cpu0, gpu0 .. gpuK) and the
- * layer pipeline's two groups keep two of them busy at once.
+ * layer pipeline's groups, one per part, keep them all busy at once.
  *
  * The split comes from --gpu-layers when it lists one count per device,
  * else from each device's free memory (DvBackendOps.device_free) and a
@@ -351,10 +351,15 @@ static int probe_stages(ApiContext *ctx, const Config *cfg, int rows, double *t)
     return 0;
 }
 
-/* From how many requests the two-group pipeline pays over the parts one
- * after the other (placement_pipe_min_n at 1, 2, 4, ... rows): ctx's
- * pipe_min_jobs and placement ("layers", or "single" when it never pays).
- * --placement layers keeps the pipeline from 2 requests regardless. */
+/* From how many requests the pipeline pays over the parts one after the
+ * other (placement_pipe_min_n at 1, 2, 4, ... rows, with two groups):
+ * ctx's pipe_min_jobs and placement ("layers", or "single" when it never
+ * pays). --placement layers keeps the pipeline from 2 requests regardless.
+ * The pipeline runs a group per part, at most one per request
+ * (ctx->pipe_groups): a round of g steps over k stages of fixed + per-row
+ * x rows seconds takes k x fixed + k x per-row x rows / g, which falls as
+ * g grows to k (2026-11-29; by the w6 probe on four T4s, 16 rows a round
+ * take 1147 ms with 4 groups of 4 rows, 1418 ms with 2 of 8). */
 static void plan_pipeline_n(ApiContext *ctx, const Config *cfg, const DeviceSetupOptions *o) {
     int rows = o->rows < 16 ? o->rows : 16, r[8], n = 0, k = ctx->n_parts;
     if (rows > o->slots) rows = o->slots;
@@ -372,14 +377,15 @@ static void plan_pipeline_n(ApiContext *ctx, const Config *cfg, const DeviceSetu
         for (int p = 0; p < k; p++) printf("%s%.1f", p ? "/" : " ", t[(size_t)i * (size_t)k + (size_t)p] * 1e3);
     }
     if (failed) printf(" (a probe step failed)");
+    ctx->pipe_groups = k < o->slots ? k : o->slots;
     if (is_layers) {
         ctx->pipe_min_jobs = 0;
         ctx->placement = "layers";
-        printf("; --placement layers: the pipeline from 2 requests\n");
+        printf("; --placement layers: the pipeline from 2 requests, %d groups\n", ctx->pipe_groups);
     } else if (min > 0) {
         ctx->pipe_min_jobs = min;
         ctx->placement = "layers";
-        printf("; the pipeline from %d request%s\n", min, min == 1 ? "" : "s");
+        printf("; the pipeline from %d request%s, %d groups\n", min, min == 1 ? "" : "s", ctx->pipe_groups);
     } else {
         ctx->pipe_min_jobs = 0;
         ctx->placement = "single";

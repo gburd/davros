@@ -47,6 +47,7 @@
 #define DST_BUG_FENCE_SKIPPED      9   /* a GPU stage in flight is collected without its fence */
 #define DST_BUG_KICK_PER_CALL     10   /* kick_device rotates its first group per call, not per submit */
 #define DST_BUG_PRIORITY_IGNORED  11   /* queue_push appends at the tail whatever the priority */
+#define DST_BUG_TWO_GROUPS        12   /* kick_device tries groups 0 and 1 only (N groups, 5.6) */
 
 /* Decision sites (ROADMAP Stage 2.6, 2026-11-11). Each is an xtc_inject
  * point (tests attach a callback: a fault, a delay, a kill of this proc) and
@@ -95,9 +96,9 @@ typedef struct EngineState {
         int64_t   since;           /* xtc_clock_mono at submit (hang watchdog) */
         uint64_t  tag;             /* ENGINE_TAG(seq, device) */
     } dev[ENGINE_MAX_DEVICES];
-    int           grp_busy[2];     /* a device job runs the batch core group */
+    int           grp_busy[BATCH_CORE_MAX_GROUPS];   /* a device job runs the batch core group */
     unsigned      kick_first;      /* kick_device: the group tried first (after the last submitted) */
-    unsigned      grp_steps[2];    /* the group's steps already observed (metrics) */
+    unsigned      grp_steps[BATCH_CORE_MAX_GROUPS];  /* the group's steps already observed (metrics) */
     int           hang_reported;
     int64_t       hang_next;       /* --isolate-engine: the watchdog's next check, after it acted */
     unsigned      bug_flip[4];     /* decision_site alternation (simulation only) */
@@ -655,6 +656,7 @@ static void kick_device(Engine *e) {
     if (!sh->core) return;
     add_pending_to_core(e);
     int ng = batch_core_groups(sh->core);
+    if (DAVROS_DST_BUG(DST_BUG_TWO_GROUPS) && ng > 2) ng = 2;
     /* The group tried first is the one after the last group submitted:
      * two groups that want the same idle device take turns. Always trying
      * group 0 first let a group whose run did nothing (its boundary
@@ -1176,7 +1178,7 @@ static void finish_recovery(Engine *e) {
         e->dev[d].kind = DJ_NONE;
         e->dev[d].since = 0;
     }
-    e->grp_busy[0] = e->grp_busy[1] = 0;
+    memset(e->grp_busy, 0, sizeof(e->grp_busy));
     e->exclusive = e->running_exclusive = NULL;
     CRIT_BEGIN();
     e->core_pending = NULL;

@@ -6,7 +6,7 @@
  * Everything that schedules generations runs as in the server: the real
  * engine.c under a supervisor (TRANSIENT, as in http_server.c), the real
  * admission queue, cancellation, delivery retries and restart recovery,
- * and the real device workers (src/engine/device_worker.c, cpu0 and gpu0:
+ * and the real device workers (src/engine/device_worker.c, cpu0, gpu0 and more:
  * OS threads, 2026-11-19). Each device job runs in step with the
  * simulation: the engine fiber waits at the submit until the device thread
  * has run the job (device_submitted), so the job takes no virtual time, and
@@ -15,8 +15,10 @@
  * device's job to finish. What is simulated:
  *   - the device work (tests/dst/fake_core.c, 2026-11-16): a batch core
  *     with two parts on the two devices and two groups, the layer pipeline
- *     (ROADMAP 5.4); about half the requests are batched; an exclusive
- *     job emits its pieces (run_exclusive);
+ *     (ROADMAP 5.4), or in half the runs 3 or 4 parts on as many devices
+ *     with 2 up to that many groups (5.6, 2026-11-29: pipe_shape); about
+ *     half the requests are batched; an exclusive job emits its pieces
+ *     (run_exclusive);
  *   - the requests: N procs on other loops, each with a seeded script:
  *     wait for the answer; cancel itself by id after a delay; exit early
  *     (the engine must free its job); read its mailbox late. Since device
@@ -62,7 +64,10 @@
  * instead of the engine, so the engine starts a new one on the same fence.
  * The other runs take the pipeline without fences (llvmpipe, a build
  * without accel support). Planted bug 10 (kick_device's rotation per call)
- * starves a group only there: 3000 runs that all fenced passed with it.
+ * starves a group only there: 3000 runs that all fenced passed with it. It
+ * also needs two groups: with three or more the rotation still reaches
+ * every group (400 runs each of 3x2, 3x3 and 4x4 passed with it), so
+ * check-dst-bugs runs it with DST_SHAPE=2x2.
  *
  * Paged KV (2026-11-17, ROADMAP 3.3c): in about half the runs the fake core
  * has 8 slots and a block pool sized for 3 of 8 batched requests at their
@@ -140,7 +145,7 @@ static void fp_add(uint64_t a, uint64_t b) {
 extern atomic_int fake_core_violations, fake_core_early_fences;   /* tests/dst/fake_core.c */
 extern long long fake_core_fences;
 extern int fake_core_fence_on;
-void fake_core_bind(BatchCore *bc, DeviceWorker *const dev[2]);   /* tests/dst/fake_core.c */
+void fake_core_bind(BatchCore *bc, DeviceWorker *const *dev);   /* tests/dst/fake_core.c */
 
 /* Device jobs submitted (engine fiber) and run with their completion
  * handed to libxtc (device threads). */
@@ -218,7 +223,9 @@ static atomic_int g_kills_hit;
  * each with its own devices, fake core and supervisor child ("engine",
  * "engine1"), as http_server.c runs them. */
 #define MAX_ENG 2
+#define MAX_DEV 4   /* parts, each on its own device (tests/dst/fake_core.c FAKE_MAX_PARTS) */
 static EngineShared E[MAX_ENG];
+static int g_n_dev, g_n_grp;   /* this run's pipeline: parts (devices) and groups */
 static int g_n_eng;
 static const char *const ENG_NAME[MAX_ENG] = { "engine", "engine1" };
 static xtc_app_t *g_app;
@@ -418,6 +425,7 @@ typedef struct { int ok; uint64_t fp; char why[160]; } RunResult;
 
 static long long g_preemptions, g_device_jobs;
 static int g_paged_runs, g_fenced_runs, g_two_engine_runs;
+static int g_shape_runs[MAX_DEV + 1][MAX_DEV + 1];   /* runs per (parts, groups) */
 
 /* --engines 2 in half the runs (2026-11-21, ROADMAP 3.9): the requests go
  * to the two engines in turn, each engine with its own devices and fake
@@ -428,6 +436,27 @@ static int engine_count(uint64_t seed) {
     uint64_t h = (seed ^ 0xE9C1EULL) * 0xBF58476D1CE4E5B9ULL;
     h ^= h >> 31;
     return (h >> 7) & 1 ? 2 : 1;
+}
+
+/* The layer pipeline's shape (2026-11-29, ROADMAP 5.6: as many groups as
+ * stages): half the runs keep two parts and two groups, as before; the
+ * others take 3 or 4 parts (devices cpu0, gpu0, gpu1, ...) and 2 up to
+ * that many groups. A hash of the seed like engine_count, so the APP
+ * draws, and the replays named in docs/ai/mistakes.md, stay where they
+ * were (those seeds keep 2 x 2 when the hash says so: replay them with
+ * DST_SHAPE=2x2). DST_SHAPE=PxG forces a shape. */
+static void pipe_shape(uint64_t seed, int *parts, int *groups) {
+    const char *f = getenv("DST_SHAPE");
+    if (f && sscanf(f, "%dx%d", parts, groups) == 2 && *parts >= 2 && *parts <= MAX_DEV &&
+        *groups >= 2 && *groups <= *parts)
+        return;
+    uint64_t h = (seed ^ 0x5A1E5ULL) * 0x94D049BB133111EBULL;
+    h ^= h >> 29;
+    *parts = 2;
+    *groups = 2;
+    if ((h & 1) == 0) return;
+    *parts = 3 + (int)((h >> 3) & 1);
+    *groups = 2 + (int)((h >> 5) % (uint64_t)(*parts - 1));
 }
 
 static RunResult run_one(uint64_t seed) {
@@ -464,8 +493,10 @@ static RunResult run_one(uint64_t seed) {
         E[k] = E[0];
         E[k].reg_name = ENG_NAME[k];
     }
+    pipe_shape(seed, &g_n_dev, &g_n_grp);
+    static const char *const DEV_NAME[MAX_DEV] = { "cpu0", "gpu0", "gpu1", "gpu2" };
     for (int k = 0; k < g_n_eng; k++)
-        for (int d = 0; d < 2; d++) E[k].device[d] = device_worker_start(d ? "gpu0" : "cpu0");
+        for (int d = 0; d < g_n_dev; d++) E[k].device[d] = device_worker_start(DEV_NAME[d]);
     g_n_req = 6 + (int)draw(MAX_REQ - 6);
     g_kills = (int)draw(3);
     /* Paged runs (half): 8 slots, mostly batched requests of 16-30 pieces,
@@ -489,14 +520,15 @@ static RunResult run_one(uint64_t seed) {
         r->job.priority = request_priority(seed, i);
     }
     fake_core_fence_on = (int)draw(2);
-    /* The fake batch core (tests/dst/fake_core.c): two parts, part p on
-     * device p, two groups. The engine's capacity is its slots. Paged:
-     * 8 slots, blocks for 3 requests of 30 pieces (31 blocks each). */
+    /* The fake batch core (tests/dst/fake_core.c): g_n_dev parts, part p
+     * on device p, g_n_grp groups. The engine's capacity is its slots.
+     * Paged: 8 slots, blocks for 3 requests of 30 pieces (31 blocks each). */
     BatchCoreOptions bo;
     memset(&bo, 0, sizeof(bo));
     if (paged) { E[0].capacity = 8; bo.kv_budget_tokens = 3 * 31; }
     bo.n_slots = E[0].capacity;
-    bo.groups = 2;
+    bo.n_parts = g_n_dev;
+    bo.groups = g_n_grp;
     for (int k = 0; k < g_n_eng; k++) {
         E[k].capacity = E[0].capacity;
         E[k].core = batch_core_create(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &bo);
@@ -515,7 +547,8 @@ static RunResult run_one(uint64_t seed) {
     for (int k = 0; k < g_n_eng; k++) {
         kids[k].name = kids[k].reg_name = ENG_NAME[k]; kids[k].fn = engine_main; kids[k].arg = &E[k];
         kids[k].policy = XTC_RESTART_TRANSIENT; kids[k].mailbox_cap = 65536; kids[k].loop = 0;
-        devs_ok &= E[k].device[0] && E[k].device[1] && E[k].core;
+        for (int d = 0; d < g_n_dev; d++) devs_ok &= E[k].device[d] != NULL;
+        devs_ok &= E[k].core != NULL;
     }
     if (!devs_ok || xtc_app_create(&ao, &g_app) != XTC_OK) {
         snprintf(res.why, sizeof(res.why), "app or device workers failed to start");
@@ -524,7 +557,7 @@ static RunResult run_one(uint64_t seed) {
     /* As the server: the workers' completion fibers and the GPU fence
      * waiter run on the engine's loop. */
     for (int k = 0; k < g_n_eng; k++) {
-        for (int d = 0; d < 2; d++) device_worker_set_loop(E[k].device[d], xtc_app_loop(g_app));
+        for (int d = 0; d < g_n_dev; d++) device_worker_set_loop(E[k].device[d], xtc_app_loop(g_app));
         E[k].loop = xtc_app_loop(g_app);
     }
     if (xtc_app_start(g_app, kids, g_n_eng) != XTC_OK) {
@@ -551,7 +584,7 @@ static RunResult run_one(uint64_t seed) {
     }
     fp_add(11, xtc_sim_state_hash(xtc_app_exec(g_app)));   /* the runtime's own state */
     for (int k = 0; k < g_n_eng; k++)
-        for (int d = 0; d < 2; d++) device_worker_set_loop(E[k].device[d], NULL);
+        for (int d = 0; d < g_n_dev; d++) device_worker_set_loop(E[k].device[d], NULL);
     xtc_app_destroy(g_app);
     g_app = NULL;
     for (int k = 0; k < g_n_eng; k++) E[k].reg = NULL;
@@ -567,14 +600,14 @@ static RunResult run_one(uint64_t seed) {
     (void)xtc_inject_detach("davros.device.submitted");
     (void)xtc_inject_detach("davros.device.completed");
     xtc_sim_deactivate();
-    int dev_idle0 = 1, dev_idle1 = 1;
+    int dev_idle0 = 1, dev_idle1 = 1;   /* cpu0, and every GPU device */
     for (int k = 0; k < g_n_eng; k++) {
         dev_idle0 &= device_worker_idle(E[k].device[0]);
-        dev_idle1 &= device_worker_idle(E[k].device[1]);
+        for (int d = 1; d < g_n_dev; d++) dev_idle1 &= device_worker_idle(E[k].device[d]);
     }
     int dev_idle = dev_idle0 && dev_idle1;
     for (int k = 0; k < g_n_eng; k++)
-        for (int d = 0; d < 2; d++) {
+        for (int d = 0; d < g_n_dev; d++) {
             device_worker_stop_join(E[k].device[d]);
             E[k].device[d] = NULL;
         }
@@ -583,7 +616,7 @@ static RunResult run_one(uint64_t seed) {
     res.fp = g_fp;
     if (rc != XTC_OK) { snprintf(res.why, sizeof(res.why), "run did not quiesce (rc %d)", rc); goto out; }
     if (!dev_idle) {
-        snprintf(res.why, sizeof(res.why), "a device job's DONE was never delivered (cpu0 %s, gpu0 %s, "
+        snprintf(res.why, sizeof(res.why), "a device job's DONE was never delivered (cpu0 %s, gpus %s, "
                  "%d jobs, kills %d, restarts %d, shutdown %d, engine pid %s)",
                  dev_idle0 ? "idle" : "busy", dev_idle1 ? "idle" : "busy", g_dev_submitted,
                  atomic_load(&g_kills_hit), restarts, atomic_load(&E[0].shutdown),
@@ -660,6 +693,7 @@ static RunResult run_one(uint64_t seed) {
     res.ok = 1;
 out:
     g_two_engine_runs += g_n_eng > 1;
+    g_shape_runs[g_n_dev][g_n_grp]++;
     for (int k = 0; k < g_n_eng; k++) g_preemptions += batch_core_preemptions(E[k].core);
     g_paged_runs += bo.kv_budget_tokens > 0;
     g_fenced_runs += fake_core_fence_on;
@@ -704,6 +738,10 @@ int main(int argc, char **argv) {
            g_fenced_runs, n, fake_core_fences, g_waiter_kills);
     printf("  exclusive jobs: %lld run, %lld stopped by a cancel mid-run\n", g_excl_runs, g_excl_mid_stops);
     printf("  --engines 2: %d of %d runs\n", g_two_engine_runs, n);
+    printf("  pipeline shapes (parts x groups):");
+    for (int p = 2; p <= MAX_DEV; p++)
+        for (int g = 2; g <= p; g++) printf(" %dx%d %d", p, g, g_shape_runs[p][g]);
+    printf("\n");
     printf("  paged KV: %d runs with a pool for 3 of 8 requests, %lld preemptions\n", g_paged_runs, g_preemptions);
     for (int k = 0; k < N_SITES; k++)
         printf("  buggify %-24s reached %d times, taken %d\n", SITES[k], g_site_reached[k], g_site_taken[k]);

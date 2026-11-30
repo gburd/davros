@@ -16,11 +16,11 @@
 #     default batch, no kernel switch) at --parallel 8: the split is logged,
 #     one request's reply equals the first device's alone, and on Vulkan so
 #     do 8 concurrent replies;
-#   - the layer pipeline (--placement layers, two groups) gives 8
+#   - the layer pipeline (--placement layers, a group per device) gives 8
 #     concurrent greedy replies equal to --placement single's (the parts in
 #     turn) with the step rows and, on CUDA, the attention kernel held
 #     where the kernels give the same bits; every GPU's device thread ran
-#     jobs;
+#     jobs; /v1/config features.placement.groups is the device count;
 #   - a split that does not sum to the model's layers is refused, and so
 #     are a list of counts without a device list, one count with one, and
 #     a device listed twice (vulkan:0,vulkan:00).
@@ -231,7 +231,14 @@ stop_server
 start_server --device "$E2E_DEVICES" --gpu-layers "$SPLIT" --parallel 8 $ROWS --placement layers || exit 1
 piped=$(ask8)
 curl -s "http://127.0.0.1:$PORT/metrics" > "$TMP/metrics8.txt"
+groups=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c \
+    'import json,sys; print(json.load(sys.stdin)["features"]["placement"].get("groups", 0))')
 stop_server
+if [ "$groups" = "$ND" ]; then
+    pass "pipeline: a group per device ($groups)"
+else
+    fail "pipeline groups: $groups for $ND devices"
+fi
 unset DAVROS_CU_ATTN_ROWS DAVROS_VK_ATTN_ROWS
 if [ "$piped" = "$serial" ] && ! grep -q '<no reply>' <<< "$piped"; then
     pass "pipeline over the GPUs: 8 concurrent replies equal the parts in turn"

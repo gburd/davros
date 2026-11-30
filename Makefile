@@ -793,8 +793,10 @@ run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS) $(if $(filter 1,$(VULKAN)),$(VK_M
 # (DAVROS_DST_INJECT_BUG=n) and requires the sweep to catch it (bug 8: a
 # ROOM message resends nothing, so a hand-back to a full mailbox waits forever; bug 9: a GPU
 # stage is collected without waiting for its fence; bug 10: kick_device rotates its first
-# group per call, which starves a group in the runs without fences; bug 11: the queue
-# ignores "priority"); bug 7 is in
+# group per call, which starves a group in the runs without fences, with two groups only
+# (three or more rotate through every group), so it runs with DST_SHAPE=2x2; bug 11: the queue
+# ignores "priority"; bug 12: kick_device tries the first two groups only, so a third group's
+# jobs never finish); bug 7 is in
 # tests/dst/fake_core.c (a preempted job is dropped).
 DST_SEEDS   ?= 200
 # Outside build/: ensure_variant wipes build/ on a variant switch, and the
@@ -834,8 +836,8 @@ $(XTC_SIM_LIB): $(XTC_SRC)/dist/configure $(XTC_SIM_BUILD)/conf.stamp
 	    > configure.log 2>&1 || { tail -20 configure.log >&2; exit 1; }
 	$(MAKE) -C $(XTC_SIM_BUILD) install > $(XTC_SIM_BUILD)/make.log 2>&1 || { tail -20 $(XTC_SIM_BUILD)/make.log >&2; exit 1; }
 
-# tests/dst/fake_core.c stands in for the batch core: two parts on two
-# devices, two groups, no model.
+# tests/dst/fake_core.c stands in for the batch core: 2 to 4 parts on as
+# many devices, 2 groups up to one per part, no model.
 DST_XTC_SRCS := src/engine/engine.c src/engine/device_worker.c src/api/conn_io.c tests/dst/fake_core.c \
                 tests/dst/isolate_stub.c
 
@@ -855,11 +857,12 @@ test-objs:
 check-dst: $(DST_BUILD)/engine_bug0
 	$(DST_BUILD)/engine_bug0 $(DST_SEEDS)
 
-DST_BUGS := 1 2 3 4 5 6 7 8 9 10 11
+DST_BUGS := 1 2 3 4 5 6 7 8 9 10 11 12
 check-dst-bugs: $(XTC_SIM_LIB)
 	@for b in $(DST_BUGS); do \
 	    $(MAKE) --no-print-directory $(DST_BUILD)/engine_bug$$b >/dev/null || exit 1; \
-	    if $(DST_BUILD)/engine_bug$$b $(DST_SEEDS) > $(DST_BUILD)/bug$$b.log 2>&1; then \
+	    shape=; [ $$b = 10 ] && shape=2x2; \
+	    if DST_SHAPE=$$shape $(DST_BUILD)/engine_bug$$b $(DST_SEEDS) > $(DST_BUILD)/bug$$b.log 2>&1; then \
 	        echo "planted bug $$b: NOT caught in $(DST_SEEDS) seeds"; exit 1; \
 	    else echo "planted bug $$b: caught -- $$(grep -m1 FAIL $(DST_BUILD)/bug$$b.log)"; fi; \
 	done

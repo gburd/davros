@@ -163,6 +163,7 @@ typedef struct {
     int              probe_rows;
     int              parts_slots;  /* KV slots each part was created with (--parallel) */
     int              pipe_min_jobs;  /* layers: active requests from which the pipeline runs (0: from 2) */
+    int              pipe_groups;    /* layers: the pipeline's groups (0: two; a device list: up to n_parts) */
     /* --placement auto with a model that fits the GPU (ROADMAP 3.18): the
      * stable rule's decision, for /v1/config. auto_decided 0: auto made no
      * such decision (a fixed --placement, a split, or no GPU). */

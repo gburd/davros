@@ -5242,7 +5242,7 @@ static void start_parallel(ApiContext *ctx) {
                 else ctx->part_device[i] = (pipeline || data) && cpu ? 0 : 1;
             }
             o.device = ctx->part_device;
-            o.groups = pipeline ? 2 : 1;
+            o.groups = !pipeline ? 1 : ctx->pipe_groups > 2 && ctx->pipe_groups <= ctx->n_parts ? ctx->pipe_groups : 2;
             o.pipe_min_jobs = ctx->pipe_min_jobs;
             if (data) {
                 route_part[0] = 0; route_part[1] = 1; route_part[2] = 2;

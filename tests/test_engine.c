@@ -1005,9 +1005,60 @@ static int late_begin(DvPart *p, const DvStep *s, int *fence_fd) {
     return 0;
 }
 
+/* Three parts with 2 or 3 groups (ROADMAP 5.6, 2026-11-29: as many
+ * groups as stages): every device thread runs steps, the last part's
+ * stages go through the engine's fence waiter, every group steps, and the
+ * greedy text is one group's. */
+static void three_part_run(PrefixCache *pc, const DvBackendOps *const *ops, DvPart *const *part, int groups) {
+    const int device[3] = { 0, 1, 2 };
+    prefix_cache_init(pc, M.state->max_seq_len);
+    BatchCoreOptions o;
+    memset(&o, 0, sizeof(o));
+    o.n_slots = N_PIPE; o.max_batch_rows = N_PIPE * 8; o.ops = ops; o.part = part; o.n_parts = 3;
+    o.device = device; o.groups = groups;
+    memset(&SH, 0, sizeof(SH));
+    SH.cfg = &M.config; SH.w = &M.weights; SH.mc = &M.moe_config; SH.tok = &T; SH.tp = TP;
+    SH.slot0 = M.state; SH.slot0_cache = pc;
+    SH.core = batch_core_create(&M.config, &M.weights, M.state, pc, NULL, &M.moe_config, &T, TP, &o);
+    SH.capacity = N_PIPE;
+    SH.max_waiting = 16;
+    SH.queue_timeout_s = 120;
+    SH.run_exclusive = fake_exclusive;
+    for (int d = 0; d < 3; d++) SH.device[d] = device_worker_start(d ? (d == 1 ? "gpu0" : "gpu1") : "cpu0");
+    TEST_ASSERT(SH.core != NULL && batch_core_groups(SH.core) == groups, "three parts: a pipeline core");
+    g_pipe_run = 1;
+    g_run_loop = 1;   /* the fence path: the engine's waiter parks on the last part's fences */
+    if (SH.core) { g_phase_rc = 2; run_app(); }
+    g_run_loop = 0;
+    int64_t ns, jobs[3];
+    for (int d = 0; d < 3; d++) device_worker_busy(SH.device[d], &ns, &jobs[d]);
+    TEST_ASSERT(jobs[0] > 0 && jobs[1] > 0 && jobs[2] > 0, "three parts: every device thread ran steps");
+    /* Without libxtc's accel support (davros builds it on Linux only)
+     * the device thread waits for the fence itself. */
+    if (xtc_accel_wait_fence(-1, 0) != XTC_E_NOSYS)
+        TEST_ASSERT(atomic_load(&SH.fence_waits) > 0,
+                    "three parts: the last part's stages went through the engine's fence waiter");
+    int stepped = 0;
+    for (int g = 0; SH.core && g < groups; g++) {
+        double secs;
+        unsigned st = batch_core_steps(SH.core, g, &secs);
+        printf("  three parts, %d groups: group %d %u steps, %lld requests started\n", groups, g, st,
+               batch_core_started(SH.core, g));
+        stepped += st > 0;
+    }
+    TEST_ASSERT_EQ(stepped, groups, "three parts: every group stepped");
+    for (int d = 0; d < 3; d++) device_worker_stop_join(SH.device[d]);
+    engine_shared_fini(&SH);
+    batch_core_destroy(SH.core);
+    prefix_cache_free(pc);
+    int same_text = 1;
+    for (int i = 0; i < N_PIPE; i++) same_text &= strcmp(g_pipe_text[0][i], g_pipe_text[1][i]) == 0;
+    TEST_ASSERT(same_text, "three parts: greedy text == one group's, every request");
+}
+
 /* Several GPUs in a row (ROADMAP 5.6, 2026-11-25): three parts, the last
  * two fenced (as two GPUs are) with fences that signal late, each on its
- * own device thread, run as the two-group pipeline with the engine's fence
+ * own device thread, run as the pipeline (2 and 3 groups) with the engine's fence
  * path. The engine holds one fence at a time, and with two fenced parts
  * one group's middle stage and the other's last would both be in flight:
  * batch_core_run must leave only the last part's stage for the engine (an
@@ -1022,7 +1073,7 @@ static void three_part_phase(PrefixCache *pc) {
     DvDevice *dev[3] = { NULL, NULL, NULL };
     DvPart *part[3] = { NULL, NULL, NULL };
     ThreadPool *pools[3] = { TP, threadpool_create(2), threadpool_create(2) };
-    int device[3] = { 0, 1, 2 }, n = M.config.n_layers, b[4] = { 0, n / 3, 2 * n / 3, n };
+    int n = M.config.n_layers, b[4] = { 0, n / 3, 2 * n / 3, n };
     char err[256] = "";
     for (int i = 0; i < 3; i++) {
         DvPartSpec spec = { b[i], b[i + 1], N_PIPE, 256, N_PIPE * 8, NULL };
@@ -1031,42 +1082,7 @@ static void three_part_phase(PrefixCache *pc) {
         part[i] = dev[i] ? cpu->part_create(dev[i], &M.config, &M.weights, &spec, err, sizeof(err)) : NULL;
     }
     TEST_ASSERT(part[0] && part[1] && part[2], "the model as three parts, the last two fenced");
-    if (part[0] && part[1] && part[2]) {
-        prefix_cache_init(pc, M.state->max_seq_len);
-        BatchCoreOptions o;
-        memset(&o, 0, sizeof(o));
-        o.n_slots = N_PIPE; o.max_batch_rows = N_PIPE * 8; o.ops = ops; o.part = part; o.n_parts = 3;
-        o.device = device; o.groups = 2;
-        memset(&SH, 0, sizeof(SH));
-        SH.cfg = &M.config; SH.w = &M.weights; SH.mc = &M.moe_config; SH.tok = &T; SH.tp = TP;
-        SH.slot0 = M.state; SH.slot0_cache = pc;
-        SH.core = batch_core_create(&M.config, &M.weights, M.state, pc, NULL, &M.moe_config, &T, TP, &o);
-        SH.capacity = N_PIPE;
-        SH.max_waiting = 16;
-        SH.queue_timeout_s = 120;
-        SH.run_exclusive = fake_exclusive;
-        for (int d = 0; d < 3; d++) SH.device[d] = device_worker_start(d ? (d == 1 ? "gpu0" : "gpu1") : "cpu0");
-        TEST_ASSERT(SH.core != NULL, "three parts: a pipeline core");
-        g_pipe_run = 1;
-        g_run_loop = 1;   /* the fence path: the engine's waiter parks on the last part's fences */
-        if (SH.core) { g_phase_rc = 2; run_app(); }
-        g_run_loop = 0;
-        int64_t ns, jobs[3];
-        for (int d = 0; d < 3; d++) device_worker_busy(SH.device[d], &ns, &jobs[d]);
-        TEST_ASSERT(jobs[0] > 0 && jobs[1] > 0 && jobs[2] > 0, "three parts: every device thread ran steps");
-        /* Without libxtc's accel support (davros builds it on Linux only)
-         * the device thread waits for the fence itself. */
-        if (xtc_accel_wait_fence(-1, 0) != XTC_E_NOSYS)
-            TEST_ASSERT(atomic_load(&SH.fence_waits) > 0,
-                        "three parts: the last part's stages went through the engine's fence waiter");
-        for (int d = 0; d < 3; d++) device_worker_stop_join(SH.device[d]);
-        engine_shared_fini(&SH);
-        batch_core_destroy(SH.core);
-        prefix_cache_free(pc);
-        int same_text = 1;
-        for (int i = 0; i < N_PIPE; i++) same_text &= strcmp(g_pipe_text[0][i], g_pipe_text[1][i]) == 0;
-        TEST_ASSERT(same_text, "three parts: greedy text == one group's, every request");
-    }
+    for (int groups = 2; part[0] && part[1] && part[2] && groups <= 3; groups++) three_part_run(pc, ops, part, groups);
     for (int i = 2; i >= 0; i--) {
         if (part[i]) cpu->part_free(part[i]);
         if (dev[i]) (cpu->close)(dev[i]);

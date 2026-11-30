@@ -165,7 +165,8 @@ void print_usage(const char *prog_name) {
     printf("                      measured speed when it does not fit), single (the GPU\n");
     printf("                      alone, or the --gpu-layers split's parts in turn), data\n");
     printf("                      (each device holds the whole model and serves its own\n");
-    printf("                      requests), layers (the split as a two-group pipeline).\n");
+    printf("                      requests), layers (the split as a pipeline: two groups\n");
+    printf("                      of requests, one per device with a --device list).\n");
     printf("                      auto's choice for a model that fits is cached per model,\n");
     printf("                      host and --parallel ($XDG_CACHE_HOME/davros/placement).\n");
     printf("                      A --device list: single, layers or auto (the pipeline\n");

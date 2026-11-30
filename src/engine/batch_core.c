@@ -28,7 +28,6 @@
 #include <xtc.h>
 
 #define API_MAX_PARTS_CORE 16  /* parts per model (api_server.h API_MAX_PARTS) */
-#define BATCH_CORE_MAX_GROUPS 2
 
 typedef struct {
     RunState    *s;
@@ -63,7 +62,7 @@ typedef struct {
     int          sp_draft;     /* this step: the job may draft (the policy counts it) */
 } Slot;
 
-/* One group of active jobs (groups 2: the layer pipeline). Its step moves
+/* One group of active jobs (groups 2 or more: the layer pipeline). Its step moves
  * through the parts in order: `stage` is the next part to begin, or
  * n_parts when the step is done (or none is planned) and the next
  * iteration boundary comes. */
@@ -536,6 +535,24 @@ static int slot_group(const BatchCore *bc, int idx) {
     return -1;
 }
 
+/* The pipeline (groups > 1, one route): whether n active jobs spread
+ * over the groups (pipe_min_jobs or more), or all run in group 0. */
+static int pipe_pays(const BatchCore *bc, int n) {
+    return bc->n_groups > 1 && bc->routes == 1 && n >= bc->opt.pipe_min_jobs;
+}
+
+/* The pipeline group with the fewest jobs other than `except` (-1: none
+ * excepted); ties go to the lowest index. */
+static int fewest_jobs(const BatchCore *bc, int except) {
+    int best = -1, best_n = 0;
+    for (int g = 0; g < bc->n_groups; g++) {
+        if (g == except) continue;
+        int n = atomic_load(&bc->grp[g].n_jobs);
+        if (best < 0 || n < best_n) { best = g; best_n = n; }
+    }
+    return best;
+}
+
 static void start_job(BatchCore *bc, int idx, BatchCoreJob *job) {
     Slot *sl = &bc->slots[idx];
     sl->s->current_pos = 0;       /* every request is a fresh conversation */
@@ -556,9 +573,7 @@ static void start_job(BatchCore *bc, int idx, BatchCoreJob *job) {
      * group plans its rows at its own boundary, so a job that joins a
      * group mid-step waits for the next. */
     int g = slot_group(bc, idx);
-    if (g < 0)
-        g = bc->n_groups > 1 && atomic_load(&bc->n_active) + 1 >= bc->opt.pipe_min_jobs &&
-            atomic_load(&bc->grp[1].n_jobs) < atomic_load(&bc->grp[0].n_jobs) ? 1 : 0;
+    if (g < 0) g = pipe_pays(bc, atomic_load(&bc->n_active) + 1) ? fewest_jobs(bc, -1) : 0;
     atomic_fetch_add(&bc->grp[g].n_jobs, 1);
     atomic_fetch_add(&bc->grp[g].started, 1);
     atomic_store(&job->group, g);
@@ -1429,13 +1444,16 @@ static int stage_begin(BatchCore *bc, int gi, int *fd) {
     return 1;
 }
 
-/* The pipeline's lone group (its partner has no jobs, so no step of the
- * partner is anywhere) runs every stage on the last part's device: one
- * thread, no hand-off between stages. Only boundaries on that device add
- * jobs to the partner, so the answer holds until this thread's run
- * returns, and no other thread dispatches on the CPU's pool meanwhile. */
+/* The pipeline's lone group (no other group has jobs, so no other step is
+ * anywhere) runs every stage on the last part's device: one thread, no
+ * hand-off between stages. Only boundaries on that device add jobs to the
+ * other groups, so the answer holds until this thread's run returns, and
+ * no other thread dispatches on the CPU's pool meanwhile. */
 static int lone_group(const BatchCore *bc, int gi) {
-    return bc->n_groups == 2 && bc->routes == 1 && atomic_load(&bc->grp[1 - gi].n_jobs) == 0;
+    if (bc->n_groups < 2 || bc->routes > 1) return 0;
+    for (int g = 0; g < bc->n_groups; g++)
+        if (g != gi && atomic_load(&bc->grp[g].n_jobs) > 0) return 0;
+    return 1;
 }
 
 static int stage_device(const BatchCore *bc, int gi, int p) {
@@ -1471,29 +1489,31 @@ unsigned batch_core_steps(const BatchCore *bc, int g, double *last_secs) {
     return bc ? bc->grp[g].steps : 0;
 }
 
-/* The pipeline (two groups, one route) at group gi's boundary, where its
+/* The pipeline (groups > 1, one route) at group gi's boundary, where its
  * jobs are between steps (review F8, 2026-11-17): moves jobs from gi to
- * the other group until the split is what start_job aims for now,
- * balanced (gi at most one more) while pipe_min_jobs or more are active,
- * else every job in group 0 (below that the pipeline does not pay: the
- * parts run one after the other). Without it the split start_job made
- * stayed until the jobs ended: as the load fell, 7 jobs in one group and
- * 1 in the other made a round of two unequal steps, and a group that ran
- * empty left the other running lone. A moved job joins the other group's
- * next step; the other group cannot be at its own boundary (both run on
- * the last part's thread), so its plan never sees the job half-moved. */
+ * the group with the fewest until gi has at most one more than it, while
+ * pipe_min_jobs or more are active, else every job to group 0 (below that
+ * the pipeline does not pay: the parts run one after the other). Without
+ * it the split start_job made stayed until the jobs ended: as the load
+ * fell, 7 jobs in one group and 1 in the other made a round of two
+ * unequal steps, and a group that ran empty left the others running. A
+ * moved job joins its new group's next step; no other group can be at its
+ * own boundary (every boundary runs on the last part's thread), so its
+ * plan never sees the job half-moved. */
 static void rebalance(BatchCore *bc, int gi) {
-    if (bc->n_groups != 2 || bc->routes > 1) return;
-    int o = 1 - gi, n_gi = atomic_load(&bc->grp[gi].n_jobs), n_o = atomic_load(&bc->grp[o].n_jobs);
-    int pays = n_gi + n_o >= bc->opt.pipe_min_jobs;
-    int move = pays ? (n_gi - n_o) / 2 : gi == 1 ? n_gi : 0;
-    for (int i = bc->grp[gi].s0; move > 0 && i < bc->grp[gi].s1; i++) {
+    if (bc->n_groups < 2 || bc->routes > 1) return;
+    int total = 0;
+    for (int g = 0; g < bc->n_groups; g++) total += atomic_load(&bc->grp[g].n_jobs);
+    int pays = pipe_pays(bc, total);
+    if (!pays && gi == 0) return;
+    for (int i = bc->grp[gi].s0; i < bc->grp[gi].s1; i++) {
         BatchCoreJob *j = bc->slots[i].job;
         if (!j || atomic_load(&j->group) != gi) continue;
+        int o = pays ? fewest_jobs(bc, gi) : 0;
+        if (pays && atomic_load(&bc->grp[gi].n_jobs) - atomic_load(&bc->grp[o].n_jobs) < 2) break;
         atomic_store(&j->group, o);
         atomic_fetch_sub(&bc->grp[gi].n_jobs, 1);
         atomic_fetch_add(&bc->grp[o].n_jobs, 1);
-        move--;
     }
 }
 
@@ -1948,8 +1968,8 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
         opt->max_batch_rows < (opt->routes > 1 ? opt->n_slots / opt->routes : opt->n_slots) ||
         !batch_core_supported(w, mc) ||
         opt->n_parts < 0 || opt->n_parts > API_MAX_PARTS_CORE || (opt->n_parts > 0 && (!opt->ops || !opt->part)) ||
-        opt->groups < 0 || opt->groups > 2 || (opt->groups == 2 && opt->n_parts < 2) ||
-        opt->routes < 0 || opt->routes > BATCH_CORE_MAX_GROUPS ||
+        opt->groups < 0 || opt->groups > BATCH_CORE_MAX_GROUPS || (opt->groups > 1 && opt->groups > opt->n_parts) ||
+        opt->routes < 0 || opt->routes > 2 ||   /* data mode's admission weighs two routes */
         (opt->routes > 1 && (!opt->route_part || !opt->route_slot || !opt->route_t1 || !opt->route_tn)))
         return NULL;
     BatchCore *bc = (BatchCore *)calloc(1, sizeof(*bc));
@@ -1960,7 +1980,7 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     bc->cfg = cfg; bc->w = w; bc->mc = mc; bc->tok = tok; bc->tp = tp; bc->pstore = pstore;
     bc->opt = *opt;
     bc->routes = opt->routes > 1 ? opt->routes : 1;
-    bc->n_groups = bc->routes > 1 ? bc->routes : opt->groups == 2 ? 2 : 1;
+    bc->n_groups = bc->routes > 1 ? bc->routes : opt->groups > 1 ? opt->groups : 1;
     trace = getenv("DAVROS_STEP_TRACE");
     g_st.on = trace && trace[0] == '1' && bc->n_groups == 1;
     /* One group whose parts all run on one device thread (or the CPU
