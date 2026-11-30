@@ -22,6 +22,12 @@
 #define LOCAL 256
 #define ATTN_GQA_MAXG 8   /* MAXG in attn_gqa.comp */
 #define ATTN_MAX_SPLIT 32 /* split-K chunks per row (partials buffer size) */
+/* The classifier runs on at most this many rows at a time, so the device
+ * logits buffer holds LOGIT_ROWS rows rather than a step's: 512 rows of
+ * Qwen2.5's 152k vocabulary are 297 MiB, which kept Qwen2.5-7B Q8_0 (7.2
+ * GiB of weights) off an 8 GB GPU. Decode steps want at most --parallel
+ * rows (plus drafts) and prompt chunks one, so most steps take one pass. */
+#define LOGIT_ROWS 64
 #define ROWS_QB 16        /* QB in attn_rows.comp: rows per block */
 /* Runs of at least this many rows (consecutive positions of one slot) take
  * attn_rows.comp; DAVROS_VK_ATTN_ROWS overrides (0: never), per model. */
@@ -174,7 +180,7 @@ struct VkModel {
     int mv_rows_q8;                       /* Q8_0 steps of up to this many rows take them */
     VkBuf *xq;                            /* 8-bit activations [rows][n] int8, then [rows][n/32] f32 scales */
     const VkBuf *xq_of;                   /* the buffer xq holds, quantized in this step; NULL: none */
-    VkBuf *attn_part;                     /* split-K partials [max_rows][nq][ATTN_MAX_SPLIT][hd + 2] */
+    VkBuf *attn_part;                     /* split-K partials [max_rows][nq][ATTN_MAX_SPLIT][hd + 2]; GQA only */
     int attn_split;                       /* chunks per row for the GQA kernel (0 = no split, -1 auto) */
     int attn_chunk;                       /* auto split-K: positions per chunk, fixed per model */
     unsigned wt_mask;                     /* 1 << the shader weight types the part's matmuls use */
@@ -1043,7 +1049,6 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
     size_t R = (size_t)max_rows;
     m->x = scratch(m, R * dim * 4); m->xb = scratch(m, R * dim * 4); m->q = scratch(m, R * (size_t)m->qd * 4);
     m->k = scratch(m, R * kvd * 4); m->v = scratch(m, R * kvd * 4); m->att = scratch(m, R * (size_t)m->qd * 4);
-    m->attn_part = scratch(m, R * (size_t)m->nq * ATTN_MAX_SPLIT * (size_t)(m->hd + 2) * 4);
     m->hb = scratch(m, R * hid * 4); m->hb2 = scratch(m, R * hid * 4);
     if (m->tr_wide > 0) {
         m->xr = scratch(m, TR_REGIONS * R * (size_t)m->tr_wide * 4);
@@ -1088,7 +1093,7 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
      * an A10G). A part that does not end the model hands on its hidden
      * states the same way. */
     if (m->last) {
-        m->logits = scratch(m, R * (size_t)m->vocab * 4);
+        m->logits = scratch(m, (R < LOGIT_ROWS ? R : LOGIT_ROWS) * (size_t)m->vocab * 4);
         m->logits_host = vk_buf_new(vk, R * (size_t)m->vocab * 4, VK_BUF_READBACK);
     } else {
         m->hidden_host = vk_buf_new(vk, R * (size_t)dim * 4, VK_BUF_READBACK);
@@ -1097,9 +1102,11 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
      * attn's row map, R ints each but blocks. */
     m->meta = vk_buf_new(vk, R * (size_t)dim * 4 + 5 * R * 4, VK_BUF_UPLOAD);
     if (!m->freq || !m->kc || !m->vc || !m->x || !m->xb || !m->q || !m->k || !m->v || !m->att ||
-        !m->attn_part || !m->hb || !m->hb2 || (m->last && (!m->logits || !m->logits_host)) ||
+        !m->hb || !m->hb2 || (m->last && (!m->logits || !m->logits_host)) ||
         (!m->last && !m->hidden_host) || !m->meta)
         FAIL("out of device memory (KV cache or scratch)");
+    if (m->attn_kind == VK_ATTN_GQA && vk_model_set_attention(m, VK_ATTN_GQA) != 0)
+        FAIL("out of device memory (attention scratch)");
     m->device_bytes += vk_buf_size(m->logits_host) + vk_buf_size(m->hidden_host) + vk_buf_size(m->meta);
     vk_busy_reset(vk);   /* /metrics counts steps, not the weight upload */
     return m;
@@ -1116,9 +1123,16 @@ size_t vk_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0,
 int vk_model_kv_kind(const VkModel *m) { return m ? m->kvt : VK_KV_F16; }
 VkCtx *vk_model_ctx(const VkModel *m) { return m ? m->vk : NULL; }
 
+/* GQA's split-K partials (228 MiB for 512 rows of Qwen2.5-7B) exist only
+ * once the part takes the GQA kernel: the first switch to it allocates
+ * them, and fails, leaving the kind as it was, when they do not fit. */
 int vk_model_set_attention(VkModel *m, int kind) {
     if (!m || (kind != VK_ATTN_HEAD && kind != VK_ATTN_GQA)) return -1;
     if (kind == VK_ATTN_GQA && m->nq / m->nk > ATTN_GQA_MAXG) return -1;
+    if (kind == VK_ATTN_GQA && !m->attn_part) {
+        m->attn_part = scratch(m, (size_t)m->max_rows * (size_t)m->nq * ATTN_MAX_SPLIT * (size_t)(m->hd + 2) * 4);
+        if (!m->attn_part) return -1;
+    }
     m->attn_kind = kind;
     return 0;
 }
@@ -1474,25 +1488,32 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         vk_copy(m->vk, m->x, 0, m->hidden_host, 0, (size_t)n * dim * 4);
         return n;
     }
-    /* Final norm and classifier for the rows that want logits: gather them
-     * to the front of xb (row copies), then one matmul. */
-    int nw = 0;
-    for (int r = 0; r < n; r++) {
-        if (want && !want[r]) continue;
-        vk_copy(m->vk, m->x, (size_t)r * dim * 4, m->xb, (size_t)nw * dim * 4, (size_t)dim * 4);
-        nw++;
-    }
-    if (nw > 0) {
+    /* Final norm and classifier for the rows that want logits, LOGIT_ROWS
+     * at a time: gather a pass's rows to the front of xb (row copies), one
+     * matmul into logits, and its copy out to its place in logits_host. The
+     * barrier after each pass orders the next one's writes of xb and
+     * logits after this one's reads. */
+    int nw = 0, r = 0;
+    while (r < n) {
+        int pn = 0;
+        for (; r < n && pn < LOGIT_ROWS; r++) {
+            if (want && !want[r]) continue;
+            vk_copy(m->vk, m->x, (size_t)r * dim * 4, m->xb, (size_t)pn * dim * 4, (size_t)dim * 4);
+            pn++;
+        }
+        if (pn == 0) break;
         vk_barrier(m->vk);
-        PRms pz = { vk_buf_addr(m->xb), vk_buf_addr(m->rms_final), vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)nw, cfg->rms_norm_eps };
-        vk_dispatch(m->vk, m->p_rms, &pz, (uint32_t)nw, 1, 1);
+        PRms pz = { vk_buf_addr(m->xb), vk_buf_addr(m->rms_final), vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)pn, cfg->rms_norm_eps };
+        vk_dispatch(m->vk, m->p_rms, &pz, (uint32_t)pn, 1, 1);
         vk_barrier(m->vk);
         /* xb was rewritten since its quantization; a Q8_0 classifier reads
          * 8-bit activations like the projections (and the CPU's head). */
-        quant_x(m, m->xb, dim, nw, m->tcls == WT_Q8_0);
-        mm(m, m->wcls, m->tcls, m->xb, m->logits, dim, m->vocab, nw, 0);
+        quant_x(m, m->xb, dim, pn, m->tcls == WT_Q8_0);
+        mm(m, m->wcls, m->tcls, m->xb, m->logits, dim, m->vocab, pn, 0);
         vk_barrier(m->vk);
-        vk_copy(m->vk, m->logits, 0, m->logits_host, 0, (size_t)nw * m->vocab * 4);
+        vk_copy(m->vk, m->logits, 0, m->logits_host, (size_t)nw * m->vocab * 4, (size_t)pn * m->vocab * 4);
+        vk_barrier(m->vk);
+        nw += pn;
     }
     return nw;
 }

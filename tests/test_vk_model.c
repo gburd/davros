@@ -856,6 +856,40 @@ int main(void) {
                     "24-row step (tiled matmul) matches the CPU");
     }
 
+    /* 4b. More rows wanting logits than one classifier pass takes (64,
+     * 2026-11-29): 70 rows, the 24 tokens of part 4 at positions 0-23 in
+     * slots 0, 1 and 2 (22 rows in slot 2). Each slot's rows are its own
+     * prompt run, so their logits are the 24-row step's run for run: rows
+     * 64-69 (slot 2's last six, from the second pass) must equal rows
+     * 16-21 of part 4's step on the same kernels (8-bit or f32
+     * activations at 70 rows and 24 alike only on the f32 kernels:
+     * DAVROS_VK_IDOT=0 here). */
+    if (same) {
+        VkModel *g70 = vk_model_create(vk, &M.config, &M.weights, &M.moe_config, 3, 32, 70, err, sizeof(err));
+        TEST_ASSERT(g70 != NULL, "upload the model (70 rows)");
+        float *l70 = (float *)malloc((size_t)70 * V * sizeof(float)), *l24 = (float *)malloc((size_t)24 * V * sizeof(float));
+        if (g70 && l70 && l24) {
+            int t70[70], p70[70], s70[70];
+            unsigned char w70[70];
+            for (int i = 0; i < 70; i++) { t70[i] = seq[i % 24]; p70[i] = i % 24; s70[i] = i / 24; w70[i] = 1; }
+            TEST_ASSERT(vk_model_forward(g70, t70, p70, s70, w70, 70, l70) == 0, "gpu 70-row step");
+            int ps24[24], sl24[24];
+            unsigned char w24[24];
+            for (int i = 0; i < 24; i++) { ps24[i] = i; sl24[i] = 0; w24[i] = 1; }
+            TEST_ASSERT(vk_model_forward(g70, seq, ps24, sl24, w24, 24, l24) == 0, "gpu 24-row step (same part)");
+            double e = 0;
+            for (int i = 64; i < 70; i++) {
+                double ei = rel_l2(l70 + (size_t)i * V, l24 + (size_t)(i % 24) * V, V);
+                if (ei > e) e = ei;
+            }
+            printf("  70 rows wanting logits (two classifier passes): rows 64-69 vs a 24-row step, worst "
+                   "relative L2 %.2e\n", e);
+            TEST_ASSERT(e < 1e-5, "the second classifier pass's logits match a 24-row step's");
+        }
+        free(l70); free(l24);
+        vk_model_free(g70);
+    }
+
     /* 5. A long context: slot 0 continues from position 24 to 299 in
      * 32-row steps (attention over three 128-position tiles); its last
      * logits against the CPU fed the same tokens one at a time.
