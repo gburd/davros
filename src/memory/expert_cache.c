@@ -12,6 +12,7 @@
 #include "memory/expert_cache.h"
 #include "core/platform.h"
 #include "memory/aligned_alloc.h"
+#include "memory/mapped_file.h"
 
 #include <xtc.h>
 #include <xtc_aio.h>
@@ -405,7 +406,12 @@ int expert_cache_acquire(ExpertCache *c, int layer, const int *experts, int n, E
 static void mapped_ptrs(ExpertCache *c, int layer, int e, ExpertRef *r) {
     ExpertSrc src;
     if (c->opts.src(c->opts.src_user, layer, e, &src) != 0) return;
-    for (int m = 0; m < 3; m++) r->p[m] = src.mapped[m];
+    /* The model maps lazily under MADV_RANDOM in this mode: without the hint
+     * the kernels would fault the expert in 4 KiB at a time. */
+    for (int m = 0; m < 3; m++) {
+        r->p[m] = src.mapped[m];
+        mapped_file_willneed(src.mapped[m], src.bytes[m]);
+    }
 }
 
 void expert_cache_wait(ExpertCache *c, int layer, const int *experts, int n, ExpertRef *refs) {
