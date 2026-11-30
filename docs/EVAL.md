@@ -23,6 +23,11 @@ make check-eval EVAL=tests/eval/smollm2-135m-instruct-q8_0.json
 ./davros --model models/smollm2-q8_0.gguf --eval-vectors tests/eval/smollm2-135m-instruct-q8_0.json
 ```
 
+The DoD matrix (`/scratch/davros/matrix.sh`) runs the fixtures of the models in `models/`
+(SmolLM2-135M, and SmolLM2-1.7B where it is linked): `EVAL_MODELS_DIRS= bash tests/check_eval.sh
+tests/eval/smollm2-135m-instruct-q8_0.json tests/eval/smollm2-1.7b-instruct-q8_0.json`, 80 s
+on arnold (4 threads; the 1.7B model is 65 s of it).
+
 `tests/check_eval.sh` finds each fixture's model by its file name (the fixture's `model`) under
 `models/` (symlinks resolved) or in `EVAL_MODELS_DIRS` (default `/scratch/davros/models`), and
 skips a fixture whose model is not there. `EVAL_THREADS` sets `--threads` (4).
@@ -80,27 +85,21 @@ next to its limits: llama.cpp against itself, the same build run with and withou
 with `--no-repack` and their limits are three times that floor, with the defaults above as the
 lowest, rounded up to two digits:
 
-| Model | noise floor mean / max KL | limits mean / max | davros mean / max KL, top-1 |
-|---|---|---|---|
-| SmolLM2-135M-Instruct Q8_0 | - | 0.01 / 0.1 | 0.0023 / 0.056, 167/172 |
-| SmolLM2-1.7B-Instruct Q8_0 | - | 0.01 / 0.1 | 0.0010 / 0.012, 165/168 |
-| Llama-3.2-1B-Instruct Q8_0 | - | 0.01 / 0.1 | 0.0012 / 0.041, 163/168 |
-| Mistral-7B-Instruct-v0.3 Q4_K_M | - | 0.01 / 0.1 | 0.0009 / 0.013, 165/167 |
-| Qwen2.5-0.5B-Instruct Q4_0 | 0.0018 / 0.146 | 0.01 / 0.44 | 0.0021 / 0.125, 168/169 |
-| Qwen2.5-1.5B-Instruct Q8_0 | - | 0.01 / 0.1 | 0.0018 / 0.060, 161/165 |
-| Qwen3-0.6B Q8_0 | - | 0.01 / 0.1 | 0.0008 / 0.008, 165/168 |
-| Gemma-2-2B-it Q8_0 | - | 0.01 / 0.1 | 0.0005 / 0.011, 161/164 |
-| Gemma-3-1B-it Q8_0 | 0 / 0 | 0.01 / 0.1 | 0.0041 / 0.094, 165/167 |
-| Phi-3.5-mini-instruct Q4_K_M | 0.0021 / 0.044 | 0.01 / 0.14 | 0.0030 / 0.105, 164/165 |
-| Phi-4-mini-instruct Q4_K_M | 0.0039 / 0.092 | 0.012 / 0.28 | 0.0038 / 0.095, 143/146 |
-| TinyMixtral-4x248M Q4_K_M | - | 0.03 / 0.6 (top-1 80%) | 0.0107 / 0.442, 188/198 |
-| DeepSeek-V2-Lite-Chat Q4_K_S | 0.0132 / 1.015 | 0.04 / 3.1 | 0.0082 / 0.135, 165/171 |
-| GPT-OSS-20B MXFP4 | 0.0066 / 0.166 | 0.02 / 0.5 | 0.0107 / 0.284, 183/192 |
-| Qwen3-30B-A3B Q4_K_M | 0.0093 / 0.469 | 0.028 / 1.41 | 0.0275 / **1.498**, 162/168: fails |
+| Model | noise floor mean / max KL | limits mean / max |
+|---|---|---|
+| SmolLM2-135M/1.7B, Llama-3.2-1B, Mistral-7B Q4_K_M, Qwen2.5-1.5B, Qwen3-0.6B, Gemma-2-2B | - | 0.01 / 0.1 |
+| Qwen2.5-0.5B-Instruct Q4_0 | 0.0018 / 0.146 | 0.01 / 0.44 |
+| Gemma-3-1B-it Q8_0 | 0 / 0 | 0.01 / 0.1 |
+| Phi-3.5-mini-instruct Q4_K_M | 0.0021 / 0.044 | 0.01 / 0.14 |
+| Phi-4-mini-instruct Q4_K_M | 0.0039 / 0.092 | 0.012 / 0.28 |
+| TinyMixtral-4x248M Q4_K_M | - | 0.03 / 0.6 (top-1 80%) |
+| DeepSeek-V2-Lite-Chat Q4_K_S | 0.0132 / 1.015 | 0.04 / 3.1 |
+| GPT-OSS-20B MXFP4 | 0.0066 / 0.166 | 0.02 / 0.5 |
+| Qwen3-30B-A3B Q4_K_M | 0.0093 / 0.469 | 0.028 / 1.41 |
 
-(`-`: the fixture predates the noise-floor field; its model's Q8_0 or K-quant rows sum in one
-order in both of llama.cpp's builds.) The first four rows were measured on arnold, the rest on
-floki; the same build on the two hosts differs by about 0.0003 in the mean.
+(`-`: the fixture predates the noise-floor field.) What davros measures against each, and the
+one that fails (Qwen3-30B-A3B on the fused expert path), is in
+`docs/reports/eval-2026-11-29.md`.
 
 Mixture-of-experts models show the widest floors: their routers sit on near ties, and an expert
 flip moves a row's KL by tenths. TinyMixtral-4x248M's top-2 choice has margins of 7e-4 in
@@ -110,7 +109,7 @@ davros picks token 137639, which both llama.cpp builds rank second). Such a row 
 about one engine against another; what the check catches is a mean or a top-1 share that moves.
 davros's unfused expert path (`DAVROS_MOE_FUSED=0`) is within the Qwen3-30B-A3B limits (mean
 0.019, max 0.70, top-1 160/168): the fused path's sums differ from the unfused one's at those
-ties. The fused-path difference is open (see the report, docs/reports/eval-2026-11-29.md).
+ties. The fused-path difference is open (the report).
 
 Each case passes when its largest KL is within `max_kl`; the run passes when, over all cases, the
 mean KL, the largest KL and the top-1 share are within the limits. A case's own mean and top-1

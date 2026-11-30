@@ -5,13 +5,13 @@
 # tests/eval/*.json but cases.json) whose model is on this host: the
 # fixture's "model" is the GGUF file name, found under models/ (symlinks
 # resolved) or a directory in EVAL_MODELS_DIRS (colon-separated; default
-# /scratch/davros/models). One line per fixture: PASS, FAIL (with the
+# /scratch/davros/models; set and empty, models/ only). One line per fixture: PASS, FAIL (with the
 # summary rows) or SKIP; the last line counts them. Exit 1 when any
 # fixture fails. EVAL_THREADS sets --threads (4).
 set -u
 BIN=./davros
 THREADS=${EVAL_THREADS:-4}
-DIRS=${EVAL_MODELS_DIRS:-/scratch/davros/models}
+DIRS=${EVAL_MODELS_DIRS-/scratch/davros/models}   # set and empty: models/ only
 if [ ! -x "$BIN" ]; then
     echo "FAIL: $BIN not found (run 'make release' first)"
     exit 1

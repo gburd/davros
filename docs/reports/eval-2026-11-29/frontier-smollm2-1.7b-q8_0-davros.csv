@@ -1,0 +1,37 @@
+round,engine,frontier,added_tokens,cached_tokens,prefill_ms,prefill_tok_s,decode_tokens,decode_ms,decode_tok_s,probe_answer,probe_ok
+1,davros,1024,1024,0,7673.5,133.4,33,1269.7,25.2,"MAGNOLIA-7341.
+
+Explanation: The code",1
+1,davros,2048,1024,1024,9883.8,103.6,33,1472.5,21.73,"MAGNOLIA-7341.
+
+Question: What is",1
+1,davros,4096,2048,2048,27613.1,74.2,33,1888.9,16.94,"MAGNOLIA-7341.
+
+What is the name",1
+1,davros,8143,4047,4096,101463,39.9,33,3160.8,10.12,"MAGNOLIA-7341.
+
+Question: What is",1
+2,davros,1024,1024,0,8315.0,123.2,33,1259.3,25.41,"MAGNOLIA-7341.
+
+Explanation: The code",1
+2,davros,2048,1024,1024,12236.4,83.7,33,1901.3,16.83,"MAGNOLIA-7341.
+
+Question: What is",1
+2,davros,4096,2048,2048,30870.8,66.3,33,1904.5,16.8,"MAGNOLIA-7341.
+
+What is the name",1
+2,davros,8143,4047,4096,103882,39.0,33,2788.7,11.47,"MAGNOLIA-7341.
+
+Question: What is",1
+3,davros,1024,1024,0,8080.1,126.7,33,1331.8,24.03,"MAGNOLIA-7341.
+
+Explanation: The code",1
+3,davros,2048,1024,1024,10095,101.4,33,1472.2,21.74,"MAGNOLIA-7341.
+
+Question: What is",1
+3,davros,4096,2048,2048,36761.4,55.7,33,2308.9,13.86,"MAGNOLIA-7341.
+
+What is the name",1
+3,davros,8143,4047,4096,103601,39.1,33,2715.3,11.78,"MAGNOLIA-7341.
+
+Question: What is",1
