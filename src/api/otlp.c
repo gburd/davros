@@ -9,10 +9,11 @@
 #include "core/log.h"
 #include "core/os_random.h"
 
+#include "runtime/xtc_rt.h"
+
 #include <xtc.h>
-#include <xtc_app.h>
 #include <xtc_net.h>
-#include <xtc_proc.h>
+#include <xtc_sync.h>
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -23,10 +24,17 @@
 #define OTLP_QUEUE_CAP   1024   /* spans waiting for the exporter; more are dropped */
 #define OTLP_BATCH_MAX   64     /* spans per POST */
 #define OTLP_FLUSH_NS    (1000LL * 1000 * 1000)   /* a batch at least this often */
-/* One attempt per batch: connect, send and read the status line within
- * this. A collector slower than that loses the batch, not requests. */
+/* One attempt per batch: resolve, connect, send and read the status line
+ * within this (the lookup is bounded only by the resolver; it blocks the
+ * exporter's thread, nothing else). A collector slower than that loses
+ * the batch, not requests. */
 #define OTLP_POST_NS     (2LL * 1000 * 1000 * 1000)
-#define OTLP_WAKE        'w'   /* a batch is full */
+/* The whole last flush at shutdown: what is still queued after it (a
+ * collector that drops connects) is dropped and counted. The stop waits
+ * this long, plus the grace, for the exporter; one still inside a host
+ * name's lookup (which no deadline bounds) is left to the process exit. */
+#define OTLP_STOP_NS     (2LL * 1000 * 1000 * 1000)
+#define OTLP_STOP_GRACE_NS (500LL * 1000 * 1000)
 
 static struct {
     int             on;
@@ -35,7 +43,13 @@ static struct {
     pthread_mutex_t mu;
     OtlpSpan        q[OTLP_QUEUE_CAP];   /* ring */
     int             head, n;
-    xtc_atomic_pid_t exporter;           /* woken with a byte when a batch is full */
+    xtc_notify_t   *wake;                /* a batch is full, or the exporter is to stop */
+    xtc_notify_t   *done;                /* the exporter's last flush is over */
+    pthread_t       thread;
+    int             started;
+    atomic_int      stopping;
+    atomic_llong    stop_until;          /* the last flush's deadline (xtc_clock_mono) */
+    int64_t         test_delay_ns;       /* DAVROS_TEST_OTLP_RESOLVE_DELAY */
     atomic_llong    exported, dropped, failed;
 } g = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
@@ -204,7 +218,14 @@ char *otlp_json(const OtlpSpan *spans, int n, const char *service) {
 
 int otlp_start(const char *url, const char **why) {
     if (otlp_endpoint_parse(url, g.host, sizeof(g.host), &g.port, g.path, sizeof(g.path), why) != 0) return -1;
-    xtc_atomic_pid_store(&g.exporter, XTC_PID_NONE);
+    if (xtc_notify_create(&g.wake) != XTC_OK || xtc_notify_create(&g.done) != XTC_OK) {
+        *why = "--otlp-endpoint: out of memory";
+        return -1;
+    }
+    /* Test only: each batch's connect first sleeps this many ms, as a slow
+     * resolver would (tests/e2e_otlp.sh). */
+    const char *delay = getenv("DAVROS_TEST_OTLP_RESOLVE_DELAY");
+    g.test_delay_ns = delay ? atoll(delay) * 1000000LL : 0;
     g.on = 1;
     return 0;
 }
@@ -221,9 +242,7 @@ void otlp_submit(const OtlpSpan *s) {
     }
     pthread_mutex_unlock(&g.mu);
     if (full) atomic_fetch_add(&g.dropped, 1);
-    xtc_pid_t ex = xtc_atomic_pid_load(&g.exporter);
-    uint8_t b = OTLP_WAKE;
-    if (wake && !xtc_pid_is_none(ex)) (void)xtc_send(ex, &b, 1);   /* full mailbox: the timer flushes */
+    if (wake) (void)xtc_notify_signal(g.wake);   /* never blocks */
 }
 
 /* Takes up to max spans off the queue into out. */
@@ -237,11 +256,13 @@ static int take(OtlpSpan *out, int max) {
     return k;
 }
 
-/* ── Export ──────────────────────────────────────────────────────────── */
+/* ── Export (its own thread) ─────────────────────────────────────────── */
 
-/* One POST of body; 0 when the collector answered 2xx within the bound. */
-static int post(const char *body) {
-    int64_t dl = xtc_clock_mono() + OTLP_POST_NS;
+/* One POST of body, by the deadline dl; 0 when the collector answered
+ * 2xx. On the exporter's thread: the host name's lookup (getaddrinfo in
+ * xtc_net_dial_deadline) and every wait block only this thread. */
+static int post(const char *body, int64_t dl) {
+    if (g.test_delay_ns > 0) (void)xtc_thrd_sleep_ns(g.test_delay_ns);
     xtc_tcp_opts_t to = XTC_TCP_OPTS_INIT;
     int fd = -1;
     if (xtc_net_dial_deadline(XTC_NET_INET, g.host, g.port, &to, dl, &fd) != XTC_OK) return -1;
@@ -264,47 +285,81 @@ static int post(const char *body) {
     return ok && got >= 12 && strncmp(st, "HTTP/1.", 7) == 0 && st[9] == '2' ? 0 : -1;
 }
 
-/* Sends what is queued, a batch at a time. */
+static void batch_failed(int k) {
+    long long f = atomic_fetch_add(&g.failed, 1) + 1;
+    atomic_fetch_add(&g.dropped, k);
+    if (f <= 3 || (f & (f - 1)) == 0)   /* the first three, then powers of two */
+        DLOG_WARN("[otlp] the collector at {}:{} did not take a batch of {} span{} ({} failed so far)",
+                  g.host, g.port, k, k == 1 ? "" : "s", f);
+}
+
+/* Sends what is queued, a batch at a time, each within OTLP_POST_NS; once
+ * the stop has begun, all of it by the stop's deadline, and what is left
+ * then is dropped and counted. */
 static void flush(void) {
-    static OtlpSpan batch[OTLP_BATCH_MAX];   /* one exporter proc */
+    static OtlpSpan batch[OTLP_BATCH_MAX];   /* one exporter thread */
     int k;
     while ((k = take(batch, OTLP_BATCH_MAX)) > 0) {
-        char *body = otlp_json(batch, k, "davros");
-        int rc = body ? post(body) : -1;
-        free(body);
-        if (rc == 0) {
-            atomic_fetch_add(&g.exported, k);
+        int64_t until = atomic_load(&g.stop_until);   /* 0 until the stop */
+        int64_t now = xtc_clock_mono(), dl = now + OTLP_POST_NS;
+        if (until && dl > until) dl = until;
+        if (until && now >= until) {
+            batch_failed(k);
             continue;
         }
-        long long f = atomic_fetch_add(&g.failed, 1) + 1;
-        atomic_fetch_add(&g.dropped, k);
-        if (f <= 3 || (f & (f - 1)) == 0)   /* the first three, then powers of two */
-            DLOG_WARN("[otlp] the collector at {}:{} did not take a batch of {} span{} ({} failed so far)",
-                      g.host, g.port, k, k == 1 ? "" : "s", f);
+        char *body = otlp_json(batch, k, "davros");
+        int rc = body ? post(body, dl) : -1;
+        free(body);
+        if (rc == 0) atomic_fetch_add(&g.exported, k);
+        else batch_failed(k);
     }
 }
 
-void otlp_exporter_main(void *arg) {
+/* The exporter thread: a batch a flush interval, or sooner when one
+ * fills; at the stop, what is queued then, by the stop's deadline. */
+static void *exporter_main(void *arg) {
     (void)arg;
-    xtc_atomic_pid_store(&g.exporter, xtc_self());
-    for (;;) {
-        /* A batch a flush interval, or sooner when one fills (a wake
-         * byte), or at the app's drain message, after the last flush. */
+    while (!atomic_load(&g.stopping)) {
         int64_t end = xtc_clock_mono() + OTLP_FLUSH_NS;
-        int stop = 0;
         for (;;) {
             int64_t left = end - xtc_clock_mono();
-            void *m = NULL;
-            size_t n = 0;
-            if (left <= 0 || xtc_recv(&m, &n, left) != XTC_OK) break;
-            stop = xtc_app_is_shutdown_msg(m, n);
-            int woken = n == 1 && *(const uint8_t *)m == OTLP_WAKE;
-            xtc_free(m);
-            if (stop || woken) break;
+            if (left <= 0 || atomic_load(&g.stopping)) break;
+            if (xtc_notify_wait(g.wake, left) == XTC_OK) break;   /* a full batch, or the stop */
         }
+        if (atomic_load(&g.stopping)) break;
         flush();
-        if (stop) return;
     }
+    flush();
+    (void)xtc_notify_signal(g.done);
+    return NULL;
+}
+
+int otlp_exporter_start(void) {
+    if (!g.on || g.started) return 0;
+    if (davros_rt_thread_create(&g.thread, exporter_main, NULL) != 0) return -1;
+    g.started = 1;
+    return 0;
+}
+
+void otlp_exporter_stop(void) {
+    if (!g.started) return;
+    g.started = 0;
+    atomic_store(&g.stop_until, xtc_clock_mono() + OTLP_STOP_NS);
+    atomic_store(&g.stopping, 1);
+    (void)xtc_notify_signal(g.wake);
+    if (xtc_notify_wait(g.done, OTLP_STOP_NS + OTLP_STOP_GRACE_NS) == XTC_OK) {
+        pthread_join(g.thread, NULL);
+        return;
+    }
+    /* Still in a lookup or a write past its deadline: the spans it has not
+     * taken are lost, and the thread ends with the process. */
+    pthread_detach(g.thread);
+    OtlpSpan rest[OTLP_BATCH_MAX];
+    int k;
+    while ((k = take(rest, OTLP_BATCH_MAX)) > 0) atomic_fetch_add(&g.dropped, k);
+    DLOG_WARN("[otlp] the collector at {}:{} did not answer within {:.1} s of the shutdown; "
+              "the spans still queued are dropped", g.host, g.port,
+              (double)(OTLP_STOP_NS + OTLP_STOP_GRACE_NS) / 1e9);
 }
 
 void otlp_stats(long long *exported, long long *dropped, long long *failed_batches) {

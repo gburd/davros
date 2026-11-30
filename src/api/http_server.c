@@ -4507,8 +4507,8 @@ static int app_prepare(ApiContext *ctx) {
      * supervisor names every incarnation of the engine and the listener in
      * the app registry (reg_name) and drops the name when it dies; the
      * app's own reaper drops the names procs put with XTC_REG_MONITOR. */
-    /* engine, listener, models keeper, services, kvstore, otlp exporter */
-    xtc_child_spec_t kids[6 + DAVROS_ENGINES_MAX];
+    /* engine, listener, models keeper, services, kvstore */
+    xtc_child_spec_t kids[5 + DAVROS_ENGINES_MAX];
     for (int i = 0; i < (int)(sizeof(kids) / sizeof(kids[0])); i++) kids[i] = (xtc_child_spec_t)XTC_CHILD_SPEC_INIT;
     int n_kids = 2;
     kids[KID_ENGINE].name = kids[KID_ENGINE].reg_name = "engine";
@@ -4575,16 +4575,12 @@ static int app_prepare(ApiContext *ctx) {
             kids[n_kids].sched_class = ctx->cls_background;
             n_kids++;
         }
-        if (otlp_enabled()) {
-            /* --otlp-endpoint: the span exporter. A crash restarts it (the
-             * queue lives outside it); the drain flushes what is queued. */
-            kids[n_kids].name = "otlp";
-            kids[n_kids].fn = otlp_exporter_main;
-            kids[n_kids].policy = XTC_RESTART_TRANSIENT;
-            kids[n_kids].sched_class = ctx->cls_background;
-            kids[n_kids].restart_delay_ns = 100LL * 1000 * 1000;
-            kids[n_kids].restart_delay_max_ns = 10LL * 1000 * 1000 * 1000;
-            n_kids++;
+        /* --otlp-endpoint: the span exporter, on a thread of its own (a
+         * host name's lookup blocks); server_teardown stops it, after the
+         * drain's requests have queued their spans. */
+        if (otlp_exporter_start() != 0) {
+            DLOG_ERROR("[API] cannot start the OTLP exporter thread (--otlp-endpoint)");
+            ok = 0;
         }
     }
     if (ok) ok = xtc_app_start(app, kids, n_kids) == XTC_OK;
@@ -5427,6 +5423,7 @@ void api_server_stop(ApiContext *ctx) {
  * made. */
 static void server_teardown(ApiContext *ctx) {
     (void)debug_tail_spill("shutdown");   /* the scheduler trace up to the drain */
+    otlp_exporter_stop();   /* every request has queued its span: send them, within 2 s */
     /* The loop is stopped: a device job finishing from here reports on its
      * own thread (and nobody takes it), not through a fiber on a loop
      * about to be freed. */

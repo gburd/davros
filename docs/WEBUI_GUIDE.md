@@ -163,9 +163,11 @@ the request id (`gen_ai.response.id`), the prompt and completion tokens
 (`gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`), and the time to first token and the
 queue time (`davros.time_to_first_token_s`, `davros.queue_time_s`). A request with a W3C
 `traceparent` header becomes a child of the caller's span. Spans leave in batches (at least once a
-second, or at 64) from a process of their own: a collector that is down or slow loses spans
-(`davros_otlp_spans_dropped_total` in `/metrics`), never time from requests. Plain HTTP only; run
-the collector on the host or a trusted network.
+second, or at 64) from a thread of their own, which resolves the collector's name for each batch, so
+it follows a collector that moves: a collector that is down, slow or slow to resolve loses spans
+(`davros_otlp_spans_dropped_total` in `/metrics`), never time from requests. At shutdown the spans
+of every request, the ones the drain lets finish included, are sent in one last flush of at most
+2 s. Plain HTTP only; run the collector on the host or a trusted network.
 
 `POST /v1/completions` takes a `prompt` (a string, an array of strings, an array of token ids,
 or an array of token-id arrays; each is a prompt of its own, at most 64 choices with `n`) and

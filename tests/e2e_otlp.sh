@@ -8,9 +8,14 @@
 #     caller's span;
 #   - a refused request (400) is a span too, with its status;
 #   - /v1/config names the endpoint; /metrics counts the exported spans;
-#   - with the collector gone, requests are still served at once and
-#     davros_otlp_spans_dropped_total counts the lost spans;
-#   - SIGTERM flushes the queue and exits 0.
+#   - SIGTERM with a request running: the request finishes, the process
+#     exits 0, and that request's span reaches the collector;
+#   - with the collector gone and its name taking 3 s to resolve
+#     (DAVROS_TEST_OTLP_RESOLVE_DELAY), requests are still served at once,
+#     /health answers within 0.5 s throughout, the server's loop never
+#     stalls, davros_otlp_spans_dropped_total counts the lost spans, and
+#     with three batches of spans queued SIGTERM still exits 0 within 5 s
+#     (the last flush is bounded as a whole, not per batch).
 # Usage: tests/e2e_otlp.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_otlp.sh <model.gguf>}"
@@ -53,13 +58,16 @@ python3 "$TMP/sink.py" "$SINK_PORT" "$TMP/spans.jsonl" &
 SINK_PID=$!
 touch "$TMP/spans.jsonl"
 
-"$BIN" --model "$MODEL" --port "$PORT" --server --web-ui off --metrics --no-update-check --threads 2 \
-    --otlp-endpoint "http://127.0.0.1:$SINK_PORT" > "$TMP/server.log" 2>&1 &
-SERVER_PID=$!
-for _ in $(seq 1 240); do
-    curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
-    sleep 0.25
-done
+start_server() {  # start_server <log> [env assignment]
+    env ${2:+"$2"} "$BIN" --model "$MODEL" --port "$PORT" --server --web-ui off --metrics --no-update-check \
+        --threads 2 --otlp-endpoint "http://127.0.0.1:$SINK_PORT" > "$1" 2>&1 &
+    SERVER_PID=$!
+    for _ in $(seq 1 240); do
+        curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
+        sleep 0.25
+    done
+}
+start_server "$TMP/server.log"
 
 chat() {  # chat <out> [header]: a short chat request
     curl -s -m 60 -o "$1.json" -w '%{http_code}' ${2:+-H "$2"} -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
@@ -107,33 +115,76 @@ curl -s "http://127.0.0.1:$PORT/v1/config" | grep -q "\"otlp_endpoint\":\"http:/
 ex=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_otlp_spans_exported_total/{print $2}')
 [ "${ex:-0}" -ge 3 ] && pass "/metrics counts the exported spans ($ex)" || fail "exported metric '$ex'"
 
-# The collector goes away: requests are served as before, spans are dropped.
+stop_server() {  # stop_server <what> <max seconds>: SIGTERM, expect exit 0 in time
+    local t0 t1 rc
+    t0=$(date +%s%N)
+    kill -TERM "$SERVER_PID"
+    for _ in $(seq 1 $(( $2 * 10 ))); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.1; done
+    t1=$(date +%s%N)
+    if kill -0 "$SERVER_PID" 2>/dev/null; then fail "$1: still running $2 s after SIGTERM"; return; fi
+    wait "$SERVER_PID"; rc=$?; SERVER_PID=
+    [ "$rc" = 0 ] && pass "$1: SIGTERM exits 0 in $(( (t1 - t0) / 1000000 )) ms" || fail "$1: SIGTERM exit code $rc"
+}
+
+# SIGTERM while a request runs: the drain lets it finish, and its span
+# still reaches the collector before the process exits.
+curl -s -m 60 -o "$TMP/d.json" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
+    -H "Content-Type: application/json" \
+    -d '{"messages":[{"role":"user","content":"Tell a long story."}],"max_tokens":400,"temperature":0,"ignore_eos":true}' \
+    > "$TMP/d.code" &
+D=$!
+sleep 0.5
+stop_server "drain" 40
+wait "$D"
+id=$(sed -n 's/.*"id":"\(chatcmpl-[0-9a-f]*\)".*/\1/p' "$TMP/d.json")
+if [ "$(cat "$TMP/d.code")" = 200 ] && [ -n "$id" ] && grep -q "\"stringValue\": \"$id\"" "$TMP/spans.jsonl"; then
+    pass "a request that ends in the shutdown drain is exported too"
+else
+    fail "drained request: code '$(cat "$TMP/d.code")' id '$id', $(wc -l < "$TMP/spans.jsonl") spans at the sink"
+fi
+grep -q 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|runtime error:' "$TMP/server.log" &&
+    fail "sanitizer report in the server log"
+
+# The collector goes away and its name takes 3 s to resolve: requests are
+# served as before, the server's loop does not wait for the lookup, and
+# spans are dropped and counted.
 kill "$SINK_PID"; wait "$SINK_PID" 2>/dev/null; SINK_PID=
+start_server "$TMP/server2.log" DAVROS_TEST_OTLP_RESOLVE_DELAY=3000
+stalls() { curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_loop_stalls_total/{print $2}'; }
+st0=$(stalls)
 t0=$(date +%s%N)
 chat "$TMP/c"
 t1=$(date +%s%N)
 ms=$(( (t1 - t0) / 1000000 ))
 [ "$(cat "$TMP/c.code")" = 200 ] && grep -q Paris "$TMP/c.json" \
     && pass "with the collector down a request is served ($ms ms)" || fail "collector down: $(cat "$TMP/c.code")"
+for _ in $(seq 1 50); do
+    curl -s -o /dev/null -w '%{time_total}\n' -m 10 "http://127.0.0.1:$PORT/health"
+    sleep 0.1
+done > "$TMP/health.txt"
+slow=$(awk '$1 > 0.5' "$TMP/health.txt" | wc -l)
+max=$(sort -g "$TMP/health.txt" | tail -1)
+st=$(( $(stalls) - ${st0:-0} ))
+[ "$slow" = 0 ] && [ "$st" = 0 ] \
+    && pass "a slow collector lookup never holds the server's loop (/health max ${max}s over 5 s)" \
+    || fail "slow lookup: $slow /health answers over 0.5 s (max ${max}s), $st loop stalls"
 dr=0
-for _ in $(seq 1 40); do
+for _ in $(seq 1 80); do
     dr=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_otlp_spans_dropped_total/{print $2}')
     [ "${dr:-0}" -ge 1 ] && break
     sleep 0.1
 done
 [ "${dr:-0}" -ge 1 ] && pass "the lost span is counted (davros_otlp_spans_dropped_total $dr)" \
     || fail "dropped metric '$dr'"
-
-kill -TERM "$SERVER_PID"
-for _ in $(seq 1 80); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.25; done
-if kill -0 "$SERVER_PID" 2>/dev/null; then fail "still running 20 s after SIGTERM"
-else
-    wait "$SERVER_PID"; rc=$?; SERVER_PID=
-    [ "$rc" = 0 ] && pass "SIGTERM: exit 0" || fail "SIGTERM: exit code $rc"
-fi
-if grep -q 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|runtime error:' "$TMP/server.log"; then
+# Three batches' worth of spans (refused requests are spans too): a flush
+# of 3 s per batch would hold the shutdown for 9 s or more.
+for _ in $(seq 1 150); do
+    curl -s -o /dev/null -m 5 -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
+        -H "Content-Type: application/json" -d '{"messages":"not a list"}'
+done
+stop_server "slow collector, 150 spans queued" 5
+grep -q 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|runtime error:' "$TMP/server2.log" &&
     fail "sanitizer report in the server log"
-fi
 
 echo
 echo "=== $n_pass passed, $n_fail failed ==="

@@ -110,9 +110,12 @@
   (ids from the OS random source; a W3C traceparent header joins the caller's trace), its status
   from the first status line the server writes for it, and its timings and tokens at
   request_release, which runs on every exit (faults and kills too); then a bounded queue (1024).
-  An exporter proc, a TRANSIENT app child with restart backoff, POSTs OTLP/HTTP JSON batches
-  (64 spans or 1 s) with xtc_net_dial_deadline and conn_write_all, one 2 s attempt per batch;
-  /metrics counts spans exported and dropped and the batches that failed.
+  An exporter thread POSTs OTLP/HTTP JSON batches (64 spans or 1 s) with xtc_net_dial_deadline
+  and conn_write_all, one 2 s attempt per batch; /metrics counts spans exported and dropped and
+  the batches that failed. It is a thread, not a proc on the app's loop, because the dial
+  resolves the host name with a synchronous getaddrinfo (review F1: 3.4-3.7 s loop stalls per
+  batch with a name that resolved slowly). server_teardown stops it after the app's loop ended,
+  so the spans of requests the drain let finish go out too, in one flush bounded to 2 s.
 - Why: ROADMAP 2.15 / 3.26.
 - Not done: exporting libxtc's xtc_trace message ring as spans. It records only while tracing is
   on, which libxtc documents as a tax on every message; the request span covers the use.

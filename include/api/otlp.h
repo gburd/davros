@@ -15,11 +15,15 @@
  * source.
  *
  * Spans are exported as OTLP/HTTP JSON (POST <endpoint>/v1/traces) in
- * batches, by one exporter proc the server supervises: the request proc
- * only appends to a bounded queue, and when the queue is full the span is
- * dropped and counted (davros_otlp_spans_dropped_total). A collector that
- * is down or slow costs requests nothing; its spans are dropped after one
- * bounded attempt per batch.
+ * batches, by one exporter thread: the request proc only appends to a
+ * bounded queue, and when the queue is full the span is dropped and
+ * counted (davros_otlp_spans_dropped_total). The exporter resolves the
+ * collector's name for each batch (so it follows a collector that moves),
+ * connects and posts on its own thread, so a slow resolver or a collector
+ * that is down or slow costs requests and the server's loop nothing; its
+ * spans are dropped after one bounded attempt per batch. At shutdown the
+ * spans of every request, the drained ones included, get one last flush
+ * of at most 2 s.
  *
  * Not exported: libxtc's xtc_trace message ring. It records only while
  * tracing is on, which libxtc documents as a debugging tax on every
@@ -62,18 +66,24 @@ int otlp_span_ids(OtlpSpan *s);
 char *otlp_json(const OtlpSpan *spans, int n, const char *service);
 
 /* Starts the export queue for --otlp-endpoint url. Returns 0, or -1 with
- * the reason in why. The exporter proc runs once otlp_exporter_main is a
- * supervised child of the app. */
+ * the reason in why. Spans queue from then on; otlp_exporter_start sends
+ * them. */
 int otlp_start(const char *url, const char **why);
 int otlp_enabled(void);
 
 /* Queues one span (any proc or thread); a full queue drops it. */
 void otlp_submit(const OtlpSpan *s);
 
-/* The exporter: a proc body, TRANSIENT child of the app. Sends a batch at
- * least once a second (or at 64 spans), and returns on the app's drain
- * message after sending what is queued. */
-void otlp_exporter_main(void *arg);
+/* Starts the exporter thread (a no-op without --otlp-endpoint): a batch
+ * at least once a second, or at 64 spans. Returns 0, or -1 when the thread
+ * could not start. */
+int otlp_exporter_start(void);
+
+/* Stops the exporter after one last flush of what is queued, bounded to
+ * 2 s as a whole (what is left then is dropped and counted); returns within
+ * 2.5 s even when the collector's lookup hangs. From a plain thread, once
+ * no request queues spans. */
+void otlp_exporter_stop(void);
 
 /* Spans exported, dropped (queue full or the collector refused or did
  * not answer), and the batches that failed; for /metrics. */
