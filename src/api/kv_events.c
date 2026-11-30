@@ -10,6 +10,7 @@
 #include "api/json_write.h"
 
 #include <xtc.h>
+#include <xtc_proc.h>
 
 #include <pthread.h>
 #include <stdio.h>
@@ -39,6 +40,21 @@ struct KvEvents {
     size_t     kept_bytes;       /* sum of the ring's len */
     long long  base, seq;        /* the sequence before the first batch; the newest */
 };
+
+/* The hub mutex is shared by the engine proc and request procs. A fault
+ * contained in a proc does not release a lock it held (xtc_proc.h), and a
+ * mutex left locked would block the engine's loop thread for good; inside
+ * a critical section libxtc's fault guard aborts the process instead, so
+ * the server fails loudly rather than hangs. */
+static void hub_lock(KvEvents *h) {
+    xtc_proc_critical_enter();
+    pthread_mutex_lock(&h->mu);
+}
+
+static void hub_unlock(KvEvents *h) {
+    pthread_mutex_unlock(&h->mu);
+    xtc_proc_critical_leave();
+}
 
 static size_t slot_of(uint64_t h, size_t cap) { return (size_t)(h ^ (h >> 29)) & (cap - 1); }
 
@@ -134,7 +150,7 @@ static void jb_u64(JsonBuf *jb, uint64_t v) {
 
 void kv_events_add(KvEvents *h, int engine, const KvPoolEvent *e, const int *tokens) {
     if (!h || engine < 0 || engine >= h->n_engines) return;
-    pthread_mutex_lock(&h->mu);
+    hub_lock(h);
     Engine *g = &h->eng[engine];
     JsonBuf *jb = &g->batch;
     if (g->n_batch++) jb_raw(jb, ",");
@@ -159,16 +175,16 @@ void kv_events_add(KvEvents *h, int engine, const KvPoolEvent *e, const int *tok
         jb_raw(jb, "{\"type\":\"AllBlocksCleared\"}");
         held_clear(g);
     }
-    pthread_mutex_unlock(&h->mu);
+    hub_unlock(h);
 }
 
 void kv_events_commit(KvEvents *h, int engine, long long lost) {
     if (!h || engine < 0 || engine >= h->n_engines) return;
-    pthread_mutex_lock(&h->mu);
+    hub_lock(h);
     Engine *g = &h->eng[engine];
     int dropped = lost > g->lost;
     g->lost = lost;
-    if (g->n_batch == 0 && !dropped) { pthread_mutex_unlock(&h->mu); return; }
+    if (g->n_batch == 0 && !dropped) { hub_unlock(h); return; }
     char *events = jb_finish(&g->batch);
     jb_init(&g->batch);
     long long seq = ++h->seq;
@@ -207,14 +223,14 @@ void kv_events_commit(KvEvents *h, int engine, long long lost) {
         h->n++;
         h->kept_bytes += len;
     }
-    pthread_mutex_unlock(&h->mu);
+    hub_unlock(h);
 }
 
 long long kv_events_seq(KvEvents *h) {
     if (!h) return 0;
-    pthread_mutex_lock(&h->mu);
+    hub_lock(h);
     long long s = h->seq;
-    pthread_mutex_unlock(&h->mu);
+    hub_unlock(h);
     return s;
 }
 
@@ -223,7 +239,7 @@ char *kv_events_since(KvEvents *h, long long since, size_t max_bytes, long long 
     JsonBuf jb;
     jb_init(&jb);
     jb_raw(&jb, "");
-    pthread_mutex_lock(&h->mu);
+    hub_lock(h);
     if (since == 0) since = h->base;   /* from this process's first batch */
     long long oldest = h->n ? h->ring[h->head].seq : h->seq + 1;
     size_t gap_len = 0;
@@ -246,7 +262,7 @@ char *kv_events_since(KvEvents *h, long long since, size_t max_bytes, long long 
         jb_raw(&jb, k->sse);
         *next = k->seq;
     }
-    pthread_mutex_unlock(&h->mu);
+    hub_unlock(h);
     return jb_finish(&jb);
 }
 
@@ -259,27 +275,27 @@ static void resync_block(void *ud, uint64_t hash, uint64_t parent_hash, KvKey ke
 void kv_events_resync(KvEvents *h, int engine, long long lost,
                       int (*each)(void *src, KvPoolBlockFn fn, void *ud), void *src) {
     if (!h || engine < 0 || engine >= h->n_engines || !each) return;
-    pthread_mutex_lock(&h->mu);
+    hub_lock(h);
     Engine *g = &h->eng[engine];
-    if (lost <= g->lost) { pthread_mutex_unlock(&h->mu); return; }
+    if (lost <= g->lost) { hub_unlock(h); return; }
     held_clear(g);
     Resync r = { g };
     (void)each(src, resync_block, &r);
-    pthread_mutex_unlock(&h->mu);
+    hub_unlock(h);
 }
 
 size_t kv_events_table_slots(KvEvents *h, int engine) {
     if (!h || engine < 0 || engine >= h->n_engines) return 0;
-    pthread_mutex_lock(&h->mu);
+    hub_lock(h);
     size_t n = h->eng[engine].cap;
-    pthread_mutex_unlock(&h->mu);
+    hub_unlock(h);
     return n;
 }
 
 char *kv_events_snapshot(KvEvents *h) {
     JsonBuf jb;
     jb_init(&jb);
-    pthread_mutex_lock(&h->mu);
+    hub_lock(h);
     jb_raw(&jb, "{\"seq\":"); jb_int(&jb, h->seq);
     jb_raw(&jb, ",\"block_size\":"); jb_int(&jb, h->block_size);
     jb_raw(&jb, ",\"engines\":[");
@@ -302,6 +318,6 @@ char *kv_events_snapshot(KvEvents *h) {
         jb_raw(&jb, "]}");
     }
     jb_raw(&jb, "]}");
-    pthread_mutex_unlock(&h->mu);
+    hub_unlock(h);
     return jb_finish(&jb);
 }
