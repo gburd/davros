@@ -1432,6 +1432,23 @@ static void test_llama4_matches_reference(void) {
     unload(&L, h);
 }
 
+/* Llama 4's experts run only on the fused expert executor: a Q4_0 expert
+ * stack (what llama-quantize Q4_0 writes), which it has no dot for, is
+ * refused at load with the tensor and the type, not run as a layer that
+ * adds nothing. The data is not read: only the type and size change. */
+static void test_llama4_unfused_expert_type_refused(void) {
+    GGUFHeader *h = build_llama4();
+    GGUFTensor *t = find_mut(h, "blk.1.ffn_down_exps.weight");
+    t->type = GGUF_TYPE_Q4_0;
+    t->size_bytes = (size_t)L4EF * L4D * L4E / 32 * 18;
+    Loaded L;
+    char out[512];
+    TEST_ASSERT(load_capture(h, &L, out, sizeof(out)) == TN_ERR_UNSUPPORTED &&
+                    strstr(out, "'blk.1.ffn_down_exps.weight' has type Q4_0"),
+                "a llama4 Q4_0 expert stack is refused at load, named");
+    unload(&L, h);
+}
+
 static void test_mixtral_matches_reference(void) {
     int ran, ran0;
     float lg[V], maxr = 0.0f;
@@ -2892,6 +2909,7 @@ int main(void) {
     RUN_TEST(test_deepseek2_widened_shared_expert);
     RUN_TEST(test_deepseek3_split_mla_matches_reference);
     RUN_TEST(test_llama4_matches_reference);
+    RUN_TEST(test_llama4_unfused_expert_type_refused);
     RUN_TEST(test_key_length_head_matches_reference);
     RUN_TEST(test_head_mismatches_refused);
     RUN_TEST(test_bad_kv_head_count_refused);

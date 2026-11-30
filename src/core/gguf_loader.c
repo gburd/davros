@@ -1414,6 +1414,21 @@ static TernaryError load_routed_experts(TransformerWeights *w, const GGUFHeader 
     return TN_OK;
 }
 
+/* Llama 4's routed experts (MoEConfig.weight_before_ffn) run only on the
+ * fused expert executor, which has no dot for some types load_routed_experts()
+ * accepts (Q4_0, Q4_1, the IQ types): such a layer is refused here, by
+ * tensor and type, instead of contributing nothing at every token. */
+static TernaryError fused_expert_types_ok(const TransformerWeights *w, int l, int dim,
+                                          int hdim) {
+    const int w13 = w->expert_w13_quant_per_layer[l], w2 = w->expert_w2_quant_per_layer[l];
+    const int gate_ok = moe_experts_type_ok(w13, dim);
+    if (gate_ok && moe_experts_type_ok(w2, hdim)) return TN_OK;
+    fprintf(stderr, "[gguf_loader] expert tensor 'blk.%d.ffn_%s_exps.weight' has type %s, "
+                    "which the expert kernels do not run\n", l, gate_ok ? "down" : "gate",
+            gguf_type_name((GGUFType)(gate_ok ? w2 : w13)));
+    return TN_ERR_UNSUPPORTED;
+}
+
 /* A shared expert of hdim kept in the file's own type (Llama 4): zero-copy
  * gate, up and down in w->moe_shared_w{1,3,2}[l], their GGUF types in the
  * shared_w*_type_per_layer arrays, for the fused expert executor, which
@@ -3419,6 +3434,8 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         if (moe_layer_is_moe(&gmc, l)) {
             TernaryError re = load_routed_experts(w, hdr, l, dim, gmc.num_experts,
                                                   gmc.expert_hidden_dim);
+            if (re == TN_OK && gmc.weight_before_ffn)
+                re = fused_expert_types_ok(w, l, dim, gmc.expert_hidden_dim);
             if (re == TN_OK && strcmp(hdr->arch, "gpt-oss") == 0)
                 re = gpt_oss_layer_extras(w, hdr, store, l, dim, cfg->n_heads, gmc.num_experts,
                                           gmc.expert_hidden_dim);
