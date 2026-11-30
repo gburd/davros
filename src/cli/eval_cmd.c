@@ -107,7 +107,7 @@ static int run_case(EngineJob *job, const EvalVectorsRun *r, const EvalVectors *
         emitf(job, "  %s: %s\n", c->name, tn_error_str(e != TN_OK ? e : ep));
         return 1;
     }
-    return !eval_stats_pass(dec, ev) || (*pre_ran && !eval_stats_pass(pre, ev));
+    return !eval_stats_pass(dec, ev, 0) || (*pre_ran && !eval_stats_pass(pre, ev, 0));
 }
 
 static void eval_job(EngineJob *job, void *arg) {
@@ -128,7 +128,10 @@ static void eval_job(EngineJob *job, void *arg) {
     }
     emitf(job, "eval-vectors: %s (%s), top %d, %d case(s)\nreference: %s\n", ev.model, ev.family,
           ev.top_k, ev.n_cases, ev.reference);
-    emitf(job, "limits: mean KL <= %g, max KL <= %g, top-1 >= %.0f%% (each case and all)\n",
+    if (ev.ctx > 0 && ev.ctx != r->s->max_seq_len)
+        emitf(job, "warning: the reference ran with a context of %d, this run %d (pass --ctx-size "
+              "%d: LongRoPE models pick their factors by it)\n", ev.ctx, r->s->max_seq_len, ev.ctx);
+    emitf(job, "limits: mean KL <= %g, max KL <= %g (each case), top-1 >= %.0f%% (over all cases)\n",
           ev.lim_mean_kl, ev.lim_max_kl, ev.lim_top1 * 100.0);
     emitf(job, "%-12s %-8s %-27s   %-27s\n%-12s %-8s %-27s   %-27s\n", "case", "tokens", "decode",
           "prefill", "", "", "KL mean KL max  top-1", "KL mean KL max  top-1");
@@ -153,7 +156,7 @@ static void eval_job(EngineJob *job, void *arg) {
         eval_stats_merge(&pre_all, &pre);
     }
     if (r->rc != 130) {
-        int all_ok = eval_stats_pass(&dec_all, &ev) && (!pre_any || eval_stats_pass(&pre_all, &ev));
+        int all_ok = eval_stats_pass(&dec_all, &ev, 1) && (!pre_any || eval_stats_pass(&pre_all, &ev, 1));
         bad |= !all_ok;
         emit_row(job, "all", "", &dec_all, &pre_all, pre_any, all_ok);
         if (!pre_any) emitf(job, "prefill: not run (this model has no batched prompt path)\n");

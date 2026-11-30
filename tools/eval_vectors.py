@@ -273,6 +273,7 @@ def main():
         "reference": f"llama.cpp llama-server ({server_version(a.llama_server, a.reference_commit)}, CPU, "
                      f"{a.threads} threads)",
         "vocab": vocab,
+        "ctx": a.ctx,
         "top_k": a.top_k,
         "limits": {"mean_kl": a.mean_kl, "max_kl": a.max_kl, "top1": a.top1},
         "cases": recs,

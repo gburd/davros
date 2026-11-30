@@ -45,7 +45,10 @@ for fx in "${fixtures[@]}"; do
         n_skip=$((n_skip + 1))
         continue
     fi
-    out=$($BIN --model "$path" --eval-vectors "$fx" --threads "$THREADS" --no-update-check 2>&1)
+    # The reference's context (LongRoPE models pick their factors by it).
+    ctx=$(head -c 4096 "$fx" | sed -n 's/.*"ctx": *\([0-9]*\).*/\1/p' | head -1)
+    out=$($BIN --model "$path" --eval-vectors "$fx" --threads "$THREADS" ${ctx:+--ctx-size "$ctx"} \
+          --no-update-check 2>&1)
     rc=$?
     if [ $rc = 0 ]; then
         echo "PASS $(basename "$fx") $(echo "$out" | sed -n 's/^all  *//p')"

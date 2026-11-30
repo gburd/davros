@@ -138,6 +138,11 @@ static int load_header(const JsonValue *root, EvalVectors *ev, char *err, size_t
                  "{mean_kl, max_kl, top1} are required", LOGPROB_TOP_MAX);
         return -1;
     }
+    const JsonValue *ctx = json_value_get(root, "ctx");
+    if (ctx && (int_of(ctx, &ev->ctx) != 0 || ev->ctx < 1)) {
+        snprintf(err, es, "ctx must be a positive integer");
+        return -1;
+    }
     return 0;
 }
 
@@ -254,10 +259,10 @@ void eval_stats_merge(EvalStats *into, const EvalStats *from) {
     into->n_diff += from->n_diff;
 }
 
-int eval_stats_pass(const EvalStats *st, const EvalVectors *ev) {
+int eval_stats_pass(const EvalStats *st, const EvalVectors *ev, int whole) {
     if (st->rows == 0) return 0;
-    return st->sum_kl / st->rows <= ev->lim_mean_kl && st->max_kl <= ev->lim_max_kl &&
-           (double)st->agree / st->rows >= ev->lim_top1;
+    if (st->max_kl > ev->lim_max_kl) return 0;
+    return !whole || (st->sum_kl / st->rows <= ev->lim_mean_kl && (double)st->agree / st->rows >= ev->lim_top1);
 }
 
 /* ── Running a case ───────────────────────────────────────────────────── */

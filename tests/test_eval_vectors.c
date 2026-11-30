@@ -82,14 +82,17 @@ static void test_stats(void) {
     ev.lim_top1 = 0.9;
     EvalStats st;
     memset(&st, 0, sizeof(st));
-    TEST_ASSERT(!eval_stats_pass(&st, &ev), "no rows does not pass");
-    EvalRowScore ok = { 0.001, 3, 0.0 }, off = { 0.04, 4, 0.2 };
+    TEST_ASSERT(!eval_stats_pass(&st, &ev, 1) && !eval_stats_pass(&st, &ev, 0), "no rows does not pass");
+    EvalRowScore ok = { 0.001, 3, 0.0 }, off = { 0.04, 4, 0.2 }, far = { 0.06, 4, 0.2 };
     for (int i = 0; i < 9; i++) eval_stats_add(&st, &ok, i);
     eval_stats_add(&st, &off, 9);
     TEST_ASSERT(st.rows == 10 && st.agree == 9 && st.n_diff == 1 && st.diff_pos[0] == 9, "counted");
-    TEST_ASSERT(st.max_kl_pos == 9 && eval_stats_pass(&st, &ev), "9/10 within the limits");
+    TEST_ASSERT(st.max_kl_pos == 9 && eval_stats_pass(&st, &ev, 1), "9/10 within the limits");
     eval_stats_add(&st, &off, 10);
-    TEST_ASSERT(!eval_stats_pass(&st, &ev), "9/11 top-1 is below 90%");
+    TEST_ASSERT(!eval_stats_pass(&st, &ev, 1), "9/11 top-1 is below 90%");
+    TEST_ASSERT(eval_stats_pass(&st, &ev, 0), "a case checks only the largest KL");
+    eval_stats_add(&st, &far, 11);
+    TEST_ASSERT(!eval_stats_pass(&st, &ev, 0), "a case over max_kl fails");
 }
 
 static const char *write_tmp(const char *name, const char *body) {

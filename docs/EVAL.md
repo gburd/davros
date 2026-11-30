@@ -56,8 +56,8 @@ RESULT: PASS
   margin is a near tie that rounding flips; `inf` means davros picked a token outside llama.cpp's
   top k.
 
-A case and the whole run pass when the mean KL, the largest KL and the top-1 share are within the
-fixture's `limits`; the exit status is 0 then, 1 otherwise, 130 after Ctrl-C.
+The exit status is 0 when the run is within the fixture's `limits` (below), 1 otherwise, 130
+after Ctrl-C.
 
 ### What the numbers mean
 
@@ -70,12 +70,58 @@ as a mean KL an order of magnitude higher, a top-1 flip at a wide margin, or `DI
 tokens column. Set the limits a fixture carries from what a known-good build measures, with room
 for the rounding above (the defaults are mean 0.01, max 0.1, top-1 90%).
 
-A mixture-of-experts model whose router sits on near ties shows a few rows with a large KL in
-both engines' orders: TinyMixtral-4x248M's top-2 expert choice has margins of 7e-4 in
-probability at its worst rows, and one expert flip moves that row's KL to about 0.44, whichever
-of davros's two expert paths (`DAVROS_MOE_FUSED=0` or not) runs, at different rows. Its fixture
-carries wider limits (mean 0.03, max 0.6, top-1 80%: its `unicode` case agrees on 30 of 36
-rows, 34 with the unfused expert path).
+How far apart two correct builds are depends on the model, so each fixture records a noise floor
+next to its limits: llama.cpp against itself, the same build run with and without `--no-repack`
+(which changes how its CPU kernels lay out and sum the weights). The fixtures here were written
+with `--no-repack` and their limits are three times that floor, with the defaults above as the
+lowest, rounded up to two digits:
+
+| Model | noise floor mean / max KL | limits mean / max | davros mean / max KL, top-1 |
+|---|---|---|---|
+| SmolLM2-135M-Instruct Q8_0 | - | 0.01 / 0.1 | 0.0023 / 0.056, 167/172 |
+| SmolLM2-1.7B-Instruct Q8_0 | - | 0.01 / 0.1 | 0.0010 / 0.012, 165/168 |
+| Llama-3.2-1B-Instruct Q8_0 | - | 0.01 / 0.1 | 0.0012 / 0.041, 163/168 |
+| Mistral-7B-Instruct-v0.3 Q4_K_M | - | 0.01 / 0.1 | 0.0009 / 0.013, 165/167 |
+| Qwen2.5-0.5B-Instruct Q4_0 | 0.0018 / 0.146 | 0.01 / 0.44 | 0.0021 / 0.125, 168/169 |
+| Qwen2.5-1.5B-Instruct Q8_0 | - | 0.01 / 0.1 | 0.0018 / 0.060, 161/165 |
+| Qwen3-0.6B Q8_0 | - | 0.01 / 0.1 | 0.0008 / 0.008, 165/168 |
+| Gemma-2-2B-it Q8_0 | - | 0.01 / 0.1 | 0.0005 / 0.011, 161/164 |
+| Gemma-3-1B-it Q8_0 | 0 / 0 | 0.01 / 0.1 | 0.0041 / 0.094, 165/167 |
+| Phi-3.5-mini-instruct Q4_K_M | 0.0021 / 0.044 | 0.01 / 0.14 | 0.0030 / 0.105, 164/165 |
+| Phi-4-mini-instruct Q4_K_M | 0.0039 / 0.092 | 0.012 / 0.28 | 0.0038 / 0.095, 143/146 |
+| TinyMixtral-4x248M Q4_K_M | - | 0.03 / 0.6 (top-1 80%) | 0.0107 / 0.442, 188/198 |
+| DeepSeek-V2-Lite-Chat Q4_K_S | 0.0132 / 1.015 | 0.04 / 3.1 | 0.0082 / 0.135, 165/171 |
+| GPT-OSS-20B MXFP4 | 0.0066 / 0.166 | 0.02 / 0.5 | 0.0107 / 0.284, 183/192 |
+| Qwen3-30B-A3B Q4_K_M | 0.0093 / 0.469 | 0.028 / 1.41 | 0.0275 / **1.498**, 162/168: fails |
+
+(`-`: the fixture predates the noise-floor field; its model's Q8_0 or K-quant rows sum in one
+order in both of llama.cpp's builds.) The first four rows were measured on arnold, the rest on
+floki; the same build on the two hosts differs by about 0.0003 in the mean.
+
+Mixture-of-experts models show the widest floors: their routers sit on near ties, and an expert
+flip moves a row's KL by tenths. TinyMixtral-4x248M's top-2 choice has margins of 7e-4 in
+probability at its worst rows (2e-3 to 1.5e-2 elsewhere); Qwen3-30B-A3B's top-8 of 128 has
+margins of 2e-6 in some layer at the row where davros is furthest away (`unicode`, position 26:
+davros picks token 137639, which both llama.cpp builds rank second). Such a row says little
+about one engine against another; what the check catches is a mean or a top-1 share that moves.
+davros's unfused expert path (`DAVROS_MOE_FUSED=0`) is within the Qwen3-30B-A3B limits (mean
+0.019, max 0.70, top-1 160/168): the fused path's sums differ from the unfused one's at those
+ties. The fused-path difference is open (see the report, docs/reports/eval-2026-11-29.md).
+
+Each case passes when its largest KL is within `max_kl`; the run passes when, over all cases, the
+mean KL, the largest KL and the top-1 share are within the limits. A case's own mean and top-1
+share over a few dozen rows move with a single near tie, so they are printed but not checked.
+
+Run the reference and davros with the same context size: Phi-3 and Phi-4 (LongRoPE) switch to
+their long RoPE factors once the context passes `rope.scaling.original_context_length` (4096),
+and llama.cpp picks them by its `-c`. A fixture records the reference's (`ctx`, 2048 here);
+`tests/check_eval.sh` passes it as `--ctx-size`, and `--eval-vectors` warns when they differ. Run
+at its default context (37877 tokens on floki), Phi-3.5's mean KL is 0.056 instead of 0.0030.
+
+The reference runs on llama.cpp's CPU backend with `--no-repack`. Its default (repacked Q4_0 and
+Q4_K weights in interleaved blocks) sums in another order, and on Qwen2.5-0.5B Q4_0 that alone
+moves the `chat` case's position 32 from 872 to 198: the Vulkan build and the `--no-repack` CPU
+build both say 872, as davros does.
 
 ### Fixtures
 
@@ -87,8 +133,8 @@ position and after each generated token; a fixture is about 30 KB.
 
 ```sh
 python3 tools/eval_vectors.py --llama-server /path/to/llama-server \
-    --model models/smollm2-q8_0.gguf --family llama \
-    --out tests/eval/smollm2-135m-instruct-q8_0.json --threads 4
+    --model models/smollm2-q8_0.gguf --threads 6 --server-arg=--device --server-arg=none \
+    --server-arg=--no-repack        # writes tests/eval/smollm2-135m-instruct-q8_0.json
 ```
 
 The script starts `llama-server` (CPU), tokenizes each case with `/tokenize` (chat cases are
@@ -104,8 +150,9 @@ The format (`"format": "davros-logprob-vectors/1"`):
 |---|---|
 | `family`, `model`, `model_sha256_16MiB` | GGUF architecture, the model file's name, SHA-256 of its first 16 MiB |
 | `reference` | the engine and build the vectors came from |
-| `vocab`, `top_k` | the vocabulary size (a model with another is refused) and the alternatives per row |
+| `vocab`, `ctx`, `top_k` | the vocabulary size (a model with another is refused), the reference's context size, the alternatives per row |
 | `limits` | `mean_kl`, `max_kl`, `top1` (share of rows) |
+| `noise_floor` | optional: `mean_kl`, `max_kl`, `top1` between two reference builds, and which (`between`) |
 | `cases[]` | `name`; `text` or `messages`; `prompt_tokens` (how many of `tokens` are the prompt); `tokens`; `rows` |
 | `rows[]` | `[pos, id0, lp0, id1, lp1, ...]`: the distribution of the token after `tokens[0..pos]`, most likely first |
 

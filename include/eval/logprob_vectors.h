@@ -58,6 +58,8 @@ typedef struct {
 typedef struct {
     char    *family, *model, *reference;
     int      vocab, top_k;
+    int      ctx;              /* the reference's context size (0: not recorded); LongRoPE
+                                  models pick their factors by it */
     double   lim_mean_kl, lim_max_kl, lim_top1;   /* the fixture's pass limits */
     EvalCase *cases;
     int      n_cases;
@@ -92,8 +94,10 @@ typedef struct {
 
 void eval_stats_add(EvalStats *st, const EvalRowScore *r, int pos);
 void eval_stats_merge(EvalStats *into, const EvalStats *from);
-/* 1 when st is within ev's limits. */
-int  eval_stats_pass(const EvalStats *st, const EvalVectors *ev);
+/* 1 when st is within ev's limits: every limit for a whole run (whole != 0),
+ * only max_kl for one case (a case's mean and top-1 share over a few dozen
+ * rows move with a single near tie). */
+int  eval_stats_pass(const EvalStats *st, const EvalVectors *ev, int whole);
 
 typedef enum { EVAL_PATH_DECODE = 0, EVAL_PATH_PREFILL = 1 } EvalPath;
 
