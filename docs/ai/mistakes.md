@@ -112,6 +112,34 @@
 - Prevention: a bit-exactness claim names what makes the bits equal (the same kernels and
   the same row grouping); a test that changes the device or the grouping must hold those.
 
+### 2026-11-30 — the w7-models branch's refusals, budgets and memory (wip/w7-models review)
+
+- **A Llama 4 layer the expert kernels refused added nothing, with exit 0.** Llama 4's experts
+  run only on the fused executor; `load_routed_experts()` accepted Q4_0, Q4_1 and the IQ types
+  it has no dot for, and `moe_ffn_forward()` (void) logged the refusal and returned. The report
+  said such files were refused at load; nothing did that. Fix: the loader checks each Llama 4
+  layer's expert types with `moe_experts_type_ok()`, and `moe_ffn_forward()`, `ffn_forward()`
+  and `transformer_layer_forward()` return the error (a forward pass returns NULL, a batched step
+  TN_ERR_UNSUPPORTED). Prevention: a layer with one execution path refuses at load what that path
+  cannot run, and a refusal at run time is a return value, never only a log line.
+- **The absorbed MLA head count was never bounded.** Its own branch of `moe_shape_check()` bounded
+  each width but dropped the legacy branch's heads x width checks: 1048576 heads overflowed `int`
+  (UBSan). Fix: heads <= 1024 and every heads x width product <= 2^24, in `uint64_t`.
+- **The batch core counted an absorbed-MLA slot as holding no KV.** `run_state_kv_reserve()` /
+  `_release()` knew only the generic and Qwen3 caches, so `kv_committed` stayed 0 and admission
+  never checked the budget. Fix: both handle `mla_kv_cache`. Prevention: a new per-sequence cache
+  goes through reserve, release and `kv_bytes_per_token()` together.
+- **Two copies of every embedding table.** The MoE-family loaders kept the decoded F32 table and a
+  BF16 copy read only as the tied head; Qwen3.5-2B Q4_K_M peaked at 4187 MiB for a 1221 MiB file.
+  The report called the F32 lookup free. Fix: the table stays in the file (`embd_raw`) where no GPU
+  module reads the F32 one, and the BF16 copy is built only when it is the head: 1277 MiB.
+  Prevention: measure max RSS against the file size when a loader change keeps a table.
+- **A refused file leaked the weight store** (master): `load_gguf_model()`'s error path after
+  `weights_from_gguf()` did not free `gguf_store`. Fixed; the malformed-file run is LSan-clean.
+- **A BF16 `attn_k_b`/`attn_v_b` was refused** once BF16 stayed BF16 on master:
+  `tn_dense_row_bytes()` had no BF16 case. Lesson: a rebase onto a change that adds a weight type
+  means reading every switch over the type that the branch added.
+
 ### 2026-11-30 — quantization_config values accepted outside the formats' own ranges (wip/w7-formats review)
 
 - `hf_quant_config` cast `bits` and `group_size` from `long` to `int` before checking them, so

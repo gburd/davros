@@ -157,6 +157,24 @@
 - 512-row passes: generate_ex, so the CLI, the REPL, --agent and the server's sequential and
   exclusive jobs; the batch core keeps 128. AMX tests: DAVROS_REQUIRE_AMX=1 fails them when the
   tiles are off.
+### 2026-11-30: w7-models review fixes (wip/w7-models)
+
+- What: Llama 4 expert types the fused executor cannot run are refused at load, and a
+  refused MoE layer fails the step (`moe_ffn_forward()`, `ffn_forward()`,
+  `transformer_layer_forward()` return TernaryError; `transformer_forward()` NULL). The
+  absorbed MLA head count and heads x width products are bounded. `run_state_kv_reserve()`
+  and `_release()` handle `mla_kv_cache` (`RunState.mla_kv_row`). The MoE-family loaders keep
+  the token table in the file (`embd_raw`, `gguf_row_bytes()`) except qwen3moe, and build the
+  BF16 copy only as the head. `tn_dense_row_bytes()` sizes BF16. `load_gguf_model()` frees the
+  store on a refusal. CFLAGS_DEBUG carries the version define.
+- Why: the review of the branch (findings 1 to 7).
+- Affected: gguf_loader.c, gguf_reader.c/.h, embedding.c/.h, moe_ffn.c/.h, ffn.c/.h,
+  forward.c/.h, batch_core.c, spec_decode.c, dist_worker.c, dist_plan.c, run_state.c/.h,
+  mla_run_state.c, model_load.c, dense_matmul_dispatch.h, tools/src_compare.c, Makefile,
+  tests/test_gguf_loader_checks.c, test_gguf_loader_qwen3moe.c, test_startup_paths.c.
+- Checked: each fix's test fails without it; malformed-file run LSan-clean; Qwen3.5-2B Q4_K_M
+  max RSS 1277 MiB (was 4187); 4-chunk PPL unchanged.
+
 ### 2026-11-29: DeepSeek split layout, Qwen3.5 quants, Llama 4 (wip/w7-models)
 
 - What: `deepseek2` in the current llama.cpp layout (split `attn_k_b`/`attn_v_b`,
