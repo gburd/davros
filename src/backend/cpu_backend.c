@@ -187,7 +187,11 @@ static void cpu_busy(const DvDevice *d, unsigned long long *busy_ns, unsigned lo
     *steps = d ? atomic_load_explicit(&d->steps, memory_order_relaxed) : 0;
 }
 
-/* The batched CPU forward pass gives a row the same bits at any row count. */
+/* The batched CPU forward pass gives a row the same bits at any row count
+ * of 2 or more. NB: not between 1 row and more for F16 and BF16 projections:
+ * a 1-row step runs parallel_matmul_f16/bf16 (four accumulator chains), a
+ * larger one tn_vec_dot's order, so a draft row can change a lone decode
+ * row's last bits there (ROADMAP 3.18). */
 static int cpu_same_kernel_rows(const DvPart *p, int rows) {
     return p && rows < p->spec.max_rows ? p->spec.max_rows : rows;
 }

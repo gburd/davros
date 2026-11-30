@@ -69,6 +69,9 @@ void tn_matmul_f32_batch(float *out, const float *x, const float *w,
 /**
  * BF16 projection weights (WEIGHT_TYPE_BF16): each output has the bits of
  * tn_vec_dot(widened row, x row) at any n_tokens, as tn_matmul_f16_batch's.
+ * NB: not the bits of parallel_matmul_bf16, the one-row kernel
+ * tn_dense_matmul_dispatch runs, which sums in four chains; so, as for F16,
+ * a row's last bits differ between a 1-row and an n-row CPU step.
  */
 void tn_matmul_bf16w_batch(float *out, const float *x, const tn_u16 *w,
                            int n, int d, int n_tokens, ThreadPool *tp);
