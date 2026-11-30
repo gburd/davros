@@ -496,6 +496,8 @@ static void test_json_parse_structured_outputs(void) {
           "structured_outputs", 1 },
         { "\"guided_regex\":\"a\",\"response_format\":{\"type\":\"text\"}", GUIDED_REGEX, "a", "guided_regex", 0 },
         { "\"guided_regex\":null", GUIDED_NONE, NULL, NULL, 0 },
+        { "\"structured_outputs\":{\"json_object\":true},\"response_format\":{\"type\":\"text\"}", GUIDED_NONE,
+          NULL, NULL, 0 },
     };
     static const char *two[] = {
         "\"guided_regex\":\"a\",\"guided_choice\":[\"b\"]",

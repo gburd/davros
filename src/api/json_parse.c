@@ -1147,7 +1147,7 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
             /* {"type": "json_object"}, {"type": "json_schema", "json_schema":
              * {...}}, or "text" (the default). */
             skip_ws(&p);
-            int rf_schema = 0, rf_has_schema = 0;
+            int rf_schema = 0, rf_has_schema = 0, jo = 0;
             TernaryError rf_err = TN_OK;
             /* A schema given before (guided_json, structured_outputs) is set
              * aside, so a json_schema member here never replaces it. Every
@@ -1168,11 +1168,11 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
                     if (strcmp(rf_key, "type") == 0) {
                         char type_val[32];
                         if (!parse_string(&p, type_val, sizeof(type_val))) { rf_err = TN_ERR_JSON_PARSE; break; }
-                        int jo = strcmp(type_val, "json_object") == 0;
+                        jo = strcmp(type_val, "json_object") == 0;
                         if (jo || req->n_constraints == 0) req->json_mode = jo;
                         req->set_mask |= CHAT_SET_JSON_MODE;
                         rf_schema = strcmp(type_val, "json_schema") == 0;
-                        if (!req->json_mode && !rf_schema && strcmp(type_val, "text") != 0)
+                        if (!jo && !rf_schema && strcmp(type_val, "text") != 0)
                             unsupported(req, "response_format",
                                         "Unknown response_format type; use text, json_object or json_schema");
                     } else if (strcmp(rf_key, "json_schema") == 0) {
@@ -1198,7 +1198,7 @@ TernaryError chat_request_parse(const char *json_body, ChatRequest *req) {
              * round: the schema is only honoured with its type. */
             if (rf_schema && !rf_has_schema)
                 invalid(req, "response_format", "response_format json_schema needs a json_schema object");
-            if ((rf_schema || req->json_mode) && ++req->n_constraints > 1)
+            if ((rf_schema || jo) && ++req->n_constraints > 1)
                 invalid(req, "response_format", "only one structured output constraint (response_format, "
                                                 "structured_outputs or a guided_* field) may be given");
             /* The schema is honoured only with its type; otherwise the one
