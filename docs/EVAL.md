@@ -6,7 +6,9 @@ davros has three checks of what a model computes, beyond the golden "Paris" answ
 - **Top-logprob vectors** (`--eval-vectors`, `make check-eval`): the next-token distribution at
   fixed positions of fixed prompts, against llama.cpp's on the same file. It catches tokenizer,
   chat template and kernel drift that the golden answer and a perplexity number average away.
-- **Question sets**: not yet in this tree.
+- **Question sets** (`tools/eval_sets.py`): fixed 100-question subsets of MMLU and GSM8K, asked
+  through `/v1/chat/completions` of davros and of llama-server, graded automatically, with a
+  trace per question.
 - **Context-frontier sweep**: not yet in this tree.
 
 ## Top-logprob vectors
@@ -157,3 +159,49 @@ The format (`"format": "davros-logprob-vectors/1"`):
 | `rows[]` | `[pos, id0, lp0, id1, lp1, ...]`: the distribution of the token after `tokens[0..pos]`, most likely first |
 
 Each new model family gets a fixture when it lands (ROADMAP 1.8).
+
+## Question sets
+
+### Running
+
+```sh
+python3 tools/eval_sets.py --set mmlu-100 --set gsm8k-100 --model models/smollm2-1.7b-q8_0.gguf \
+    --davros ./davros --llama /path/to/llama-server --llama-arg=--device --llama-arg=none \
+    --out /scratch/eval-sets --threads 8 --cpus 0-7 --parallel 4
+python3 tools/eval_sets.py --set mmlu-100 --server http://127.0.0.1:8080 --out /scratch/eval-sets
+python3 tools/eval_sets.py --regrade /scratch/eval-sets/davros-gsm8k-100.jsonl
+```
+
+With `--davros` and `--llama` the script starts each server in turn on the model (pinned with
+`taskset` to `--cpus`, `--parallel` slots of `--ctx` tokens, the same for both) and stops it
+afterwards; with `--server` it asks one that is already running. Every question goes to
+`/v1/chat/completions` with the model's chat template, temperature 0 and seed 0, `--parallel`
+at a time. `<out>/<engine>-<set>.jsonl` holds one line per question (the answer, what the grader
+took from it, the reference, right or wrong, the finish reason, tokens and seconds) and a
+summary line; `<out>/summary.md` tabulates every trace in the directory, so runs of one engine
+at a time add up to one table. `--regrade` scores a trace again with the current grader.
+
+### Sets
+
+`tests/eval/sets/` (sources, licences and how each subset was drawn: its `README.md`;
+`tools/make_eval_sets.py` draws them again from the public files):
+
+| Set | Questions | Prompt | Graded by | Answer budget |
+|---|---|---|---|---|
+| `mmlu-100` | MMLU test, one from each of the 57 subjects and 43 more | the question and its four choices, "reply with the letter ... as `Answer: X`" | the letter opening the first line (`Answer: X`, `(X)`, `X.`), else the first "answer is X"; anything else is wrong and counted as unparsed | 16 tokens |
+| `gsm8k-100` | GSM8K test | the problem, "work it out step by step, then ... `#### <number>`" | the number after the last `####`, else the last number in the answer | 384 tokens |
+
+Both sources are MIT-licensed, so the subsets and their notices are in the repository.
+
+### Reading a result
+
+A score on 100 questions moves by several points between two correct engines: greedy decoding
+picks the top token, and two engines that round differently pick differently at near ties (the
+logprob vectors above count them), after which the rest of a long answer differs. On
+SmolLM2-1.7B-Instruct Q8_0 davros and llama.cpp wrote the same MMLU answer text for 95 of 100
+questions and the same letter for 99, but the same GSM8K text for only 33, where the answers run
+to a few hundred tokens; their GSM8K scores differ by 4 (51 against 47), with 9 questions only
+davros got right and 5 only llama.cpp did (exact McNemar test p = 0.42: no difference). Compare
+two engines by the questions they disagree on, not by the scores alone. The report
+`docs/reports/eval-2026-11-29.md` has the measured tables.
+
