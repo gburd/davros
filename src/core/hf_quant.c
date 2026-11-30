@@ -16,6 +16,13 @@
  *                          bits (k % (32/bits)) * bits of word k / (32/bits)
  *     qzeros  [groups, out*bits/32] I32, outputs packed the same way; the
  *                          zero is the stored value + 1 (+0 for "gptq_v2")
+ *     The "gptq" (v1) + 1 has no wrap, as vLLM's q_gemm.cu reads it
+ *     (zeros[i] + zero_offset); AutoGPTQ's torch dequant wraps it
+ *     ((stored + 1) & maxq), and GPTQModel's v1 -> v2 converter reads a
+ *     stored maxq as zero 0. The two differ only in an asymmetric v1 group
+ *     whose true zero is 0 (no negative weight); every checkpoint measured
+ *     here is symmetric. davros follows vLLM, the server these checkpoints
+ *     are served by and compared against, and either reading fits Q5_0.
  *     scales  [groups, out] F16; group of k: g_idx[k], else k / g
  *
  * GGUF blocks hold 32 inputs of one output with one F16 scale, so a block
