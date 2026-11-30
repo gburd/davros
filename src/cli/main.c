@@ -762,19 +762,6 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* --fit-measure: a mode of its own on the high-precision source. */
-    if (args.fit_measure) {
-        int mrc = fit_measure_mode(&args, tp);
-        threadpool_destroy(tp);
-        return mrc;
-    }
-    /* --fit: the high-precision source becomes a cached GGUF that fits
-     * (cli/fit_cmd.h); from here on args.model_path names that file. */
-    if (fit_cmd_prepare(&args, tp) != 0) {
-        threadpool_destroy(tp);
-        return 1;
-    }
-
     /* --expert-stream: what it cannot run beside, refused before the load;
      * then the model maps lazily (its routed experts are read into the
      * expert cache, never all at once through the mapping). */
@@ -792,6 +779,19 @@ int main(int argc, char **argv) {
             return 1;
         }
         if (args.expert_stream) mapped_file_set_populate(0);
+    }
+
+    /* --fit-measure: a mode of its own on the high-precision source. */
+    if (args.fit_measure) {
+        int mrc = fit_measure_mode(&args, tp);
+        threadpool_destroy(tp);
+        return mrc;
+    }
+    /* --fit: the high-precision source becomes a cached GGUF that fits
+     * (cli/fit_cmd.h); from here on args.model_path names that file. */
+    if (fit_cmd_prepare(&args, tp) != 0) {
+        threadpool_destroy(tp);
+        return 1;
     }
 
     /* Phase 22.3: coarse model-load progress (TTY-only in-place updates;

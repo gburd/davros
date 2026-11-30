@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2015  # pass() always returns 0, so A && pass || fail is if-then-else
+# tests/e2e_expert_stream.sh: --expert-stream (ROADMAP 5.8) end to end.
+#   - CLI: greedy text with the routed experts streamed through a cache of a
+#     few experts (every layer evicts) equals the text from the mapping, with
+#     and without --expert-prefetch, and the run reports its reads;
+#   - server: a chat request gets the same text with --expert-stream as
+#     without it, 4 requests at once (--parallel 4) each get their text, and
+#     GET /v1/config reports runtime.expert_stream and the cache's slots;
+#   - refusals: a dense model, --device and --fit.
+# Usage: tests/e2e_expert_stream.sh <moe-model.gguf>   (e.g. TinyMixtral-4x248M Q4_K_M)
+set -u
+MODEL="${1:?usage: e2e_expert_stream.sh <moe-model.gguf>}"
+DENSE="${E2E_DENSE_MODEL:-models/smollm2-q8_0.gguf}"
+BIN="./davros"
+PORT="${E2E_PORT:-8711}"
+URL="http://127.0.0.1:$PORT"
+PY="${PYTHON:-python3}"
+TMP=$(mktemp -d)
+n_pass=0
+n_fail=0
+pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
+fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
+SPID=""
+cleanup() {
+    [ -n "$SPID" ] && kill -9 "$SPID" 2>/dev/null
+    find "$TMP" -mindepth 1 -delete 2>/dev/null
+    rmdir "$TMP" 2>/dev/null
+}
+trap cleanup EXIT
+
+[ -x "$BIN" ] || { echo "FAIL: $BIN not found (run 'make release' first)"; exit 1; }
+[ -f "$MODEL" ] || { echo "  (no model at $MODEL) skipped"; echo "0 passed, 0 failed"; exit 0; }
+
+ARGS=(--model "$MODEL" --prompt "The capital of France is" --max-tokens 32 --temperature 0
+      --threads 4 --no-update-check)
+text() { grep "capital of France" "$1" | head -1; }
+
+echo "=== 1. CLI: the same text through a small cache ==="
+"$BIN" "${ARGS[@]}" > "$TMP/ref.txt" 2>&1
+# The cache's size in MiB for 4 experts: one expert's matrices, from the
+# plan line of an auto run.
+"$BIN" "${ARGS[@]}" --expert-stream > "$TMP/auto.txt" 2>&1
+one=$(grep -o 'experts of [0-9.]* MiB' "$TMP/auto.txt" | awk '{ print $3 }')
+mb=$(echo "$one" | awk '{ printf "%d", $1 * 4 + 1 }')
+"$BIN" "${ARGS[@]}" --expert-stream --expert-cache-mb "$mb" > "$TMP/small.txt" 2>&1
+"$BIN" "${ARGS[@]}" --expert-stream --expert-cache-mb "$mb" --expert-prefetch on \
+    > "$TMP/ahead.txt" 2>&1
+[ -n "$(text "$TMP/ref.txt")" ] && pass "mapped run answers" || fail "mapped run answers"
+for f in auto small ahead; do
+    if [ "$(text "$TMP/ref.txt")" = "$(text "$TMP/$f.txt")" ]; then pass "$f: same text"
+    else fail "$f: same text"; fi
+done
+reads=$(grep -o '\] run: [0-9]* experts asked, [0-9.]*% hits, [0-9]* read' "$TMP/small.txt" |
+        awk '{ print $8 }')
+[ "${reads:-0}" -gt 32 ] && pass "small cache reads experts ($reads)" || fail "small cache reads ($reads)"
+grep -q "read ahead (" "$TMP/ahead.txt" && pass "read-ahead reported" || fail "read-ahead reported"
+
+echo "=== 2. server: the same text, 4 at once, /v1/config ==="
+serve() {
+    timeout 600 "$BIN" --model "$MODEL" --server --port "$PORT" --threads 4 --parallel 4 \
+        --no-update-check --web-ui off "$@" > "$TMP/server.log" 2>&1 < /dev/null &
+    SPID=$!
+    for _ in $(seq 1 300); do
+        curl -sf "$URL/health" > /dev/null 2>&1 && return 0
+        sleep 0.2
+    done
+    return 1
+}
+stop() { kill "$SPID" 2>/dev/null; wait "$SPID" 2>/dev/null; SPID=""; }
+ask() {
+    curl -sf "$URL/v1/chat/completions" -H 'Content-Type: application/json' \
+        -d "{\"messages\":[{\"role\":\"user\",\"content\":\"$1\"}],\"max_tokens\":24,\"temperature\":0}" |
+        "$PY" -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])'
+}
+Q=("Name a colour." "Count to five." "Say hello." "What is two plus two?")
+serve || fail "server starts"
+for i in 0 1 2 3; do ask "${Q[$i]}" > "$TMP/ref$i.txt" || true; done
+stop
+serve --expert-stream --expert-cache-mb "$mb" || fail "streaming server starts"
+cfg=$(curl -sf "$URL/v1/config")
+echo "$cfg" | "$PY" -c 'import json,sys; r=json.load(sys.stdin)["runtime"]; sys.exit(0 if r["expert_stream"] and r["expert_cache_slots"] >= 3 else 1)' \
+    && pass "/v1/config: expert_stream, slots" || fail "/v1/config: expert_stream, slots"
+for i in 0 1 2 3; do ask "${Q[$i]}" > "$TMP/one$i.txt" || true; done
+pids=()
+for i in 0 1 2 3; do
+    (ask "${Q[$i]}" > "$TMP/par$i.txt" || true) &
+    pids+=($!)
+done
+wait "${pids[@]}"   # not a bare wait: that would wait for the server too
+same=1
+kill -0 "$SPID" 2>/dev/null || { fail "streaming server alive"; tail -20 "$TMP/server.log"; }
+for i in 0 1 2 3; do
+    cmp -s "$TMP/ref$i.txt" "$TMP/one$i.txt" || same=0
+    [ -s "$TMP/ref$i.txt" ] || same=0
+done
+[ $same = 1 ] && pass "one at a time: the mapped server's text" || fail "one at a time: same text"
+same=1
+for i in 0 1 2 3; do cmp -s "$TMP/one$i.txt" "$TMP/par$i.txt" || same=0; done
+[ $same = 1 ] && pass "4 at once: each its own text" || fail "4 at once: each its own text"
+stop
+
+echo "=== 3. refusals ==="
+if [ -f "$DENSE" ]; then
+    "$BIN" --model "$DENSE" --prompt hi --max-tokens 2 --expert-stream --no-update-check \
+        > "$TMP/dense.txt" 2>&1
+    rc=$?
+    [ $rc -ne 0 ] && grep -q "mixture-of-experts" "$TMP/dense.txt" && pass "dense model refused" \
+        || fail "dense model refused (rc $rc)"
+fi
+timeout 60 "$BIN" --model "$MODEL" --server --port "$PORT" --no-update-check --expert-stream \
+    --device vulkan > "$TMP/dev.txt" 2>&1 < /dev/null
+rc=$?
+[ $rc -ne 0 ] && grep -q "does not run with --device" "$TMP/dev.txt" && pass "--device refused" \
+    || fail "--device refused (rc $rc)"
+timeout 60 "$BIN" "${ARGS[@]}" --expert-stream --fit auto > "$TMP/fit.txt" 2>&1 < /dev/null
+rc=$?
+[ $rc -ne 0 ] && grep -q "does not run with --fit" "$TMP/fit.txt" && pass "--fit refused" \
+    || fail "--fit refused (rc $rc)"
+
+echo "$n_pass passed, $n_fail failed"
+[ $n_fail -eq 0 ]
