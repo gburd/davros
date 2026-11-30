@@ -37,6 +37,22 @@
   requests' spans and could take 2 s per batch, and the plants for a dropped reply and for
   unescaped JSON passed every test. Each now has a test that fails without its fix.
 
+### 2026-11-30 — The GPU classifier picked its kernel per 64-row pass, not per step
+
+- 4c2d1519 split the Vulkan classifier into passes of 64 wanted rows (so Qwen2.5-7B's logits
+  fit), and each pass chose its matmul by its own row count. A 40-row decode step that drafts
+  grew to 70 rows (`vk_model_same_kernel_rows(40)` allows it where no cooperative matrices end
+  a kernel at 64) ran rows 64-69 on another kernel than rows 0-63: those requests' logits
+  changed bits when drafts joined the step (ROADMAP 3.18). Reviewer's reproduction on a UHD
+  630: 34/34 rows of the first pass bit-identical, 0/6 of the second, on both kernel paths.
+- Why missed: part 4b compared the second pass within 1e-5 on purpose (it ran another kernel
+  than its 24-row reference), and no test built a step past 64 wanted rows out of a smaller one.
+- Fix: `mm()` and `quant_x()` take the row count to choose by (`krows`); the classifier passes
+  all choose by the step's wanted rows. test_vk_model part 12b (a 40-row step drafted to 70,
+  both kernel paths) and part 4b's bit check where 24 and 70 rows share kernels.
+- Prevention: when one logical matmul is cut into passes, choose its kernel once for the
+  whole of it.
+
 ### 2026-11-30 — The backend loader refused a module of the previous ABI with a full-length table
 
 - `check_module` accepted an older module only when its ops table was shorter than the

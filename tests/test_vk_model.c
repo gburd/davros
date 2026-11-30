@@ -28,7 +28,8 @@
  * Part 10
  * runs a step mixing prompt runs (attn_rows) with a lone row (attn). Part
  * 11 runs steps through the fence waiter (DAVROS_VK_FENCE_WAITER=1). Part
- * 12: a decode row's logits keep their bits when draft rows join its step.
+ * 12: a decode row's logits keep their bits when draft rows join its step,
+ * and (12b) when drafts take the step past one classifier pass.
  * Part 13 (2026-11-29): the 8-bit KV cache against the CPU's (--kv-type i8),
  * each scored against the F32 cache.
  * First, without a device: the Q4_K x8 unpack against the loader's repack.
@@ -622,6 +623,60 @@ static void part12_drafts(LoadedModel *M) {
     vk_model_free(g);
     vk_close(vk);
 }
+/* Part 12b (2026-11-30): a decode step of 40 rows that drafts grow past
+ * one classifier pass (64 rows), to vk_model_same_kernel_rows(40) rows at
+ * most: 30 draft rows of other slots first, then the 40 decode rows, so
+ * decode rows 34-39 land in the second pass. Their logits must keep the
+ * bits of the 40-row step alone. Run on the device's default kernels
+ * (q8mm 0) and with integer dots and matmul_q8 forced on (q8mm 1: past 32
+ * rows, where the integer-dot pipelines exist). Skipped when the 40-row step's kernels
+ * stop short of 65 rows (cooperative matrices: matmul_cm_s ends at 64). */
+static void part12b_wide_drafts(LoadedModel *M, int q8mm) {
+    enum { D = 40, X = 30, R = D + X };
+    char err[256] = "";
+    const char *dv = getenv("DAVROS_VK_DEVICE");
+    int V = M->config.vocab_size;
+    if (q8mm) { setenv("DAVROS_VK_IDOT", "1", 1); setenv("DAVROS_VK_Q8MM", "1", 1); }
+    else unsetenv("DAVROS_VK_IDOT");
+    unsetenv("DAVROS_VK_KV");
+    VkCtx *vk = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
+    VkModel *g = vk ? vk_model_create(vk, &M->config, &M->weights, &M->moe_config, R, 8, R, err, sizeof(err)) : NULL;
+    unsetenv("DAVROS_VK_Q8MM");
+    setenv("DAVROS_VK_IDOT", "0", 1);
+    setenv("DAVROS_VK_KV", "f32", 1);
+    const char *what = q8mm ? "matmul_q8 forced" : "default kernels";
+    TEST_ASSERT(g != NULL, "upload the model (70 slots)");
+    int lim = g ? vk_model_same_kernel_rows(g, D) : 0;
+    if (g && lim < R) {
+        printf("  (%s: a %d-row step's kernels end at %d rows) wide drafts skipped\n", what, D, lim);
+        vk_model_free(g);
+        vk_close(vk);
+        return;
+    }
+    float *a = (float *)malloc((size_t)R * V * sizeof(float)), *b = (float *)malloc((size_t)R * V * sizeof(float));
+    int tk[R], ps[R], sl[R];
+    unsigned char wt[R];
+    if (g && a && b) {
+        for (int i = 0; i < D; i++) { tk[i] = 1 + (37 * i) % 1000; ps[i] = 0; sl[i] = i; wt[i] = 1; }
+        TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, D, a) == 0, "wide drafts: 40-row step");
+        for (int i = 0; i < X; i++) { tk[i] = 3 + (11 * i) % 900; ps[i] = 0; sl[i] = D + i; wt[i] = 1; }
+        for (int i = 0; i < D; i++) { tk[X + i] = 1 + (37 * i) % 1000; ps[X + i] = 0; sl[X + i] = i; wt[X + i] = 1; }
+        TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, R, b) == 0, "wide drafts: 70-row step");
+        int first = 0, second = 0;
+        for (int i = 0; i < D; i++) {
+            int eq = memcmp(a + (size_t)i * V, b + (size_t)(X + i) * V, (size_t)V * sizeof(float)) == 0;
+            if (X + i < 64) first += eq; else second += eq;
+        }
+        printf("  wide drafts (%s, limit %d): decode rows in the first classifier pass %d/%d, in the second "
+               "%d/%d bit-identical\n", what, lim, first, 64 - X, second, R - 64);
+        TEST_ASSERT(first == 64 - X && second == R - 64,
+                    "a decode row's logits keep their bits whichever classifier pass it lands in");
+    }
+    free(a); free(b);
+    vk_model_free(g);
+    vk_close(vk);
+}
+
 /* vk_q4k_unpack_x8 inverts the loader's tn_q4k_repack_x8 byte for byte on
  * random data (24 rows of 512): the model parts compare the GPU against a
  * CPU reference that unpacks through the same function, so they cannot see
@@ -882,9 +937,17 @@ int main(void) {
                 double ei = rel_l2(l70 + (size_t)i * V, l24 + (size_t)(i % 24) * V, V);
                 if (ei > e) e = ei;
             }
+            /* Every pass runs the kernels of all 70 rows (2026-11-30), so
+             * where 24 and 70 rows take the same kernels the rows match
+             * bit for bit. */
+            int same_k = vk_model_same_kernel_rows(g70, 24) >= 70, exact = 1;
+            for (int i = 64; i < 70; i++)
+                exact &= memcmp(l70 + (size_t)i * V, l24 + (size_t)(i % 24) * V, (size_t)V * sizeof(float)) == 0;
             printf("  70 rows wanting logits (two classifier passes): rows 64-69 vs a 24-row step, worst "
-                   "relative L2 %.2e\n", e);
+                   "relative L2 %.2e, %s (%s kernels)\n", e, exact ? "same bits" : "not the same bits",
+                   same_k ? "same" : "other");
             TEST_ASSERT(e < 1e-5, "the second classifier pass's logits match a 24-row step's");
+            if (same_k) TEST_ASSERT(exact, "on the same kernels, the second pass's rows have the 24-row step's bits");
         }
         free(l70); free(l24);
         vk_model_free(g70);
@@ -1088,6 +1151,8 @@ int main(void) {
         part13_kv8(vk, &M, tp, toks);
         part9_batch_invariance(&M);
         part12_drafts(&M);
+        part12b_wide_drafts(&M, 0);
+        part12b_wide_drafts(&M, 1);
     }
 
     free(gl);

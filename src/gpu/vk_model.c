@@ -1152,10 +1152,11 @@ void vk_model_profile_report(VkModel *m, FILE *f) {
  * one of them has Q8_0 weights (q8) and they will run on integer dots
  * (matvec_q8, or matmul_q8 past mv_rows_q8), then a barrier. Call it after x is written and before
  * those matmuls; mm() uses xq only for the buffer quantized last
- * (m->xq_of). */
-static void quant_x(VkModel *m, const VkBuf *x, int n, int rows, int q8) {
+ * (m->xq_of). krows: the row count the matmuls pick their kernel by (mm's
+ * krows), rows or more. */
+static void quant_x(VkModel *m, const VkBuf *x, int n, int rows, int krows, int q8) {
     m->xq_of = NULL;
-    if (!m->p_quant || !q8 || (rows > m->mv_rows_q8 && !m->p_matmul_q8)) return;
+    if (!m->p_quant || !q8 || (krows > m->mv_rows_q8 && !m->p_matmul_q8)) return;
     PQuant p = { vk_buf_addr(x), vk_buf_addr(m->xq), (uint32_t)n, (uint32_t)rows };
     uint32_t blocks = (uint32_t)rows * (uint32_t)(n / 32);
     vk_dispatch(m->vk, m->p_quant, &p, (blocks + LOCAL - 1) / LOCAL, 1, 1);
@@ -1178,10 +1179,14 @@ static int mm_kernel(const VkModel *m, int wt, int rows) {
     return m->p_matmul_cm ? MM_CM : MM_TILED;
 }
 
-static void mm(VkModel *m, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d, int rows, int acc) {
+/* out (+)= W x for rows rows of x, on the kernel mm_kernel picks for
+ * krows rows (rows, or more for one pass of a longer run: the classifier's
+ * passes run the kernel of the step's whole run of wanted rows, so a
+ * row's bits do not depend on which pass it lands in). */
+static void mm(VkModel *m, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d, int rows, int krows, int acc) {
     PMatmul p = { vk_buf_addr(w), vk_buf_addr(x), vk_buf_addr(out), (uint32_t)n, (uint32_t)d,
                   (uint32_t)rows, (uint32_t)wt, (uint32_t)acc, 0 };
-    switch (mm_kernel(m, wt == WT_Q8_0 && m->xq_of == x ? WT_Q8_0 : WT_F32, rows)) {
+    switch (mm_kernel(m, wt == WT_Q8_0 && m->xq_of == x ? WT_Q8_0 : WT_F32, krows)) {
     case MM_Q8: {
         int i = 0;
         while ((1 << i) < rows && i < MVQ_N - 1) i++;
@@ -1306,7 +1311,7 @@ static void mm_tr(VkModel *m, const VkTr *t, int reg, VkBuf *out, int rows, int 
 static void mmw(VkModel *m, const Layer *y, int i, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d, int rows,
                 int acc) {
     if (y->tr[i]) mm_tr(m, y->tr[i], m->tr_region[i], out, rows, acc);
-    else mm(m, w, wt, x, out, n, d, rows, acc);
+    else mm(m, w, wt, x, out, n, d, rows, rows, acc);
 }
 
 /* A KV scale buffer's address, 0 without one (F16 and F32 KV). */
@@ -1407,7 +1412,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         PRms pr = { vk_buf_addr(m->x), vk_buf_addr(y->rms_att), vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)n, cfg->rms_norm_eps };
         vk_dispatch(m->vk, m->p_rms, &pr, (uint32_t)n, 1, 1);
         vk_barrier(m->vk);
-        quant_x(m, m->xb, dim, n, y->tq == WT_Q8_0 || y->tk == WT_Q8_0 || y->tv == WT_Q8_0);
+        quant_x(m, m->xb, dim, n, n, y->tq == WT_Q8_0 || y->tk == WT_Q8_0 || y->tv == WT_Q8_0);
         tr_rotate(m, y, QKV, 3, m->xb, dim, n);
         mmw(m, y, 0, y->wq, y->tq, m->xb, m->q, dim, qd, n, 0);
         mmw(m, y, 1, y->wk, y->tk, m->xb, m->k, dim, kvd, n, 0);
@@ -1459,7 +1464,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
             vk_dispatch(m->vk, m->p_attn, &pa, (uint32_t)n, (uint32_t)m->nq, 1);
         }
         vk_barrier(m->vk);
-        quant_x(m, m->att, qd, n, y->to == WT_Q8_0);
+        quant_x(m, m->att, qd, n, n, y->to == WT_Q8_0);
         tr_rotate(m, y, O, 1, m->att, qd, n);
         mmw(m, y, 3, y->wo, y->to, m->att, m->x, qd, dim, n, 1);    /* x += wo . att */
         vk_barrier(m->vk);
@@ -1470,7 +1475,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
             record_moe(m, y, n);
             continue;
         }
-        quant_x(m, m->xb, dim, n, y->t1 == WT_Q8_0 || y->t3 == WT_Q8_0);
+        quant_x(m, m->xb, dim, n, n, y->t1 == WT_Q8_0 || y->t3 == WT_Q8_0);
         tr_rotate(m, y, GU, 2, m->xb, dim, n);
         mmw(m, y, 4, y->w1, y->t1, m->xb, m->hb, dim, hid, n, 0);
         mmw(m, y, 6, y->w3, y->t3, m->xb, m->hb2, dim, hid, n, 0);
@@ -1478,7 +1483,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         PSilu ps = { vk_buf_addr(m->hb), vk_buf_addr(m->hb2), (uint32_t)(n * hid), (uint32_t)cfg->act_type };
         vk_dispatch(m->vk, m->p_silu, &ps, (uint32_t)((n * hid + LOCAL - 1) / LOCAL), 1, 1);
         vk_barrier(m->vk);
-        quant_x(m, m->hb, hid, n, y->t2 == WT_Q8_0);
+        quant_x(m, m->hb, hid, n, n, y->t2 == WT_Q8_0);
         tr_rotate(m, y, DOWN, 1, m->hb, hid, n);
         mmw(m, y, 5, y->w2, y->t2, m->hb, m->x, hid, dim, n, 1);     /* x += w2 . h */
         vk_barrier(m->vk);
@@ -1492,7 +1497,10 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
      * at a time: gather a pass's rows to the front of xb (row copies), one
      * matmul into logits, and its copy out to its place in logits_host. The
      * barrier after each pass orders the next one's writes of xb and
-     * logits after this one's reads. */
+     * logits after this one's reads. Every pass runs the kernel of all
+     * `wanted` rows, as one pass of them would. */
+    int wanted = 0;
+    for (int i = 0; i < n; i++) wanted += !want || want[i];
     int nw = 0, r = 0;
     while (r < n) {
         int pn = 0;
@@ -1508,8 +1516,8 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         vk_barrier(m->vk);
         /* xb was rewritten since its quantization; a Q8_0 classifier reads
          * 8-bit activations like the projections (and the CPU's head). */
-        quant_x(m, m->xb, dim, pn, m->tcls == WT_Q8_0);
-        mm(m, m->wcls, m->tcls, m->xb, m->logits, dim, m->vocab, pn, 0);
+        quant_x(m, m->xb, dim, pn, wanted, m->tcls == WT_Q8_0);
+        mm(m, m->wcls, m->tcls, m->xb, m->logits, dim, m->vocab, pn, wanted, 0);
         vk_barrier(m->vk);
         vk_copy(m->vk, m->logits, 0, m->logits_host, (size_t)nw * m->vocab * 4, (size_t)pn * m->vocab * 4);
         vk_barrier(m->vk);
