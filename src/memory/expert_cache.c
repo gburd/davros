@@ -20,6 +20,7 @@
 #include <xtc_inject.h>
 #include <xtc_loop.h>
 #include <xtc_proc.h>
+#include <xtc_runtime.h>
 #include <xtc_sync.h>
 
 #include <pthread.h>
@@ -262,8 +263,21 @@ static int open_file(ExpertCache *c) {
     return xtc_fs_open(c->opts.path, XTC_FS_READ, &c->fd) == XTC_OK ? 0 : -1;
 }
 
+/* io_uring workers for the read loop's ring. libxtc caps each ring's
+ * bounded io-wq pool at 4 by default (for carrier rings that mostly poll
+ * sockets); a direct read the kernel cannot run inline (btrfs over dm-crypt
+ * punts them all) waits for one of those 4, while a layer has top-k x 3
+ * reads to start at once. The cap is read when a ring is created, so it is
+ * raised for this loop's ring only and put back. Other backends ignore it. */
+#define EC_IOWQ_WORKERS 32u
+
 static int start_loop(ExpertCache *c) {
-    if (xtc_loop_create(&c->loop) != XTC_OK) return -1;
+    unsigned bound = 0, unbound = 0;
+    xtc_runtime_get_iowq_workers(&bound, &unbound);
+    xtc_runtime_set_iowq_workers(EC_IOWQ_WORKERS, unbound);
+    const int lrc = xtc_loop_create(&c->loop);
+    xtc_runtime_set_iowq_workers(bound, unbound);
+    if (lrc != XTC_OK) return -1;
     if (xtc_notify_create(&c->stop) != XTC_OK) return -1;
     xtc_proc_opts_t po = XTC_PROC_OPTS_INIT;
     po.name = "expert-io";
