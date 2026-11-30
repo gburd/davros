@@ -954,7 +954,7 @@ static DvDevice *px_open(int index, char *err, size_t err_cap) {
     }
     char *nl = strchr(text, '\n');
     if (nl) *nl = '\0';
-    snprintf(dv->name, sizeof(dv->name), "%s", text);
+    snprintf(dv->name, sizeof(dv->name), "%.*s", (int)sizeof(dv->name) - 1, text);
     snprintf(dv->driver, sizeof(dv->driver), "%s", nl ? nl + 1 : "");
     dv->memory = (size_t)h.val[0];
     dv->free_bytes = (size_t)h.val[1];
