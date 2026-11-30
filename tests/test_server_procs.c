@@ -127,8 +127,21 @@ static void sleep_ms(int ms) {
 static long long g_seeds[8];
 static atomic_int g_n_seeds;
 
+/* What the jobs whose prompt holds "state" carried, in the order they ran:
+ * the session id ("" for none) and whether a grammar constrained them. */
+static char g_state_session[4][32];
+static int g_state_grammar[4];
+static atomic_int g_n_state;
+
 static void fake_exclusive(EngineJob *job, void *ud) {
     (void)ud;
+    if (job->prompt && strstr(job->prompt, "state")) {
+        int k = atomic_fetch_add(&g_n_state, 1);
+        if (k < 4) {
+            snprintf(g_state_session[k], sizeof(g_state_session[k]), "%s", job->gp.session_id ? job->gp.session_id : "");
+            g_state_grammar[k] = job->gp.grammar != NULL;
+        }
+    }
     if (job->prompt && strstr(job->prompt, "seeds")) {
         int k = atomic_fetch_add(&g_n_seeds, 1);
         if (k < 8) g_seeds[k] = job->gp.seed;
@@ -150,9 +163,11 @@ static void fake_exclusive(EngineJob *job, void *ud) {
 }
 
 /* --no-request-template for the next server_up when 1; --max-connections
- * and --timeout-keep-alive when > 0. */
+ * and --timeout-keep-alive when > 0; --api-key k and --cors-origin
+ * http://a when g_auth_cors. */
 static int g_no_request_template;
 static int g_max_conn, g_keepalive_s;
+static int g_auth_cors;
 
 static void server_up(int64_t drain_ns, int queue) {
     api_context_init(&CTX, g_cfg, NULL, NULL, NULL, g_tok, NULL);
@@ -161,6 +176,11 @@ static void server_up(int64_t drain_ns, int queue) {
     CTX.server_config.queue_size = queue;
     if (g_max_conn > 0) CTX.server_config.max_connections = g_max_conn;
     if (g_keepalive_s > 0) CTX.server_config.keepalive_timeout_s = g_keepalive_s;
+    if (g_auth_cors) {
+        CTX.server_config.auth.api_key = strdup("k");
+        CTX.server_config.cors.enabled = 1;
+        (void)server_config_add_cors_origin(&CTX.server_config, "http://a");
+    }
     CTX.engine.run_exclusive = fake_exclusive;
     CTX.request_drain_ns = drain_ns;
     /* xtc_net_listen refuses port 0 (no kernel-chosen port): try a few. */
@@ -814,6 +834,43 @@ static void request_framing(void) {
     api_server_stop(&CTX);
 }
 
+/* Review A4: nothing one request sets carries into the next on a kept-alive
+ * connection. Every HttpRequest field is reset by http_parse's memset; of
+ * Conn's, id, the buffers and the chat state go in request_reset, keep in
+ * read_request, chunked after each reply, and owner and session_hdr are
+ * set again before each dispatch. Three pipelined requests: the first
+ * with an Origin, X-Session-ID and a json_schema; the second with only the
+ * key; the third with nothing. */
+static void keep_alive_state_reset(void) {
+    g_auth_cors = 1;
+    server_up(5LL * 1000 * 1000 * 1000, 2);
+    atomic_store(&g_n_state, 0);
+    static char buf[1 << 16];
+    char req[2048], body[256];
+    int bl = snprintf(body, sizeof(body), "{\"prompt\":\"short state\",\"max_tokens\":3,\"response_format\":"
+                      "{\"type\":\"json_schema\",\"json_schema\":{\"schema\":{\"type\":\"string\"}}}}");
+    const char *plain = "{\"prompt\":\"short state\",\"max_tokens\":3}";
+    snprintf(req, sizeof(req),
+             "POST /v1/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer k\r\nOrigin: http://a\r\n"
+             "X-Session-ID: s1\r\nContent-Length: %d\r\n\r\n%s"
+             "POST /v1/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer k\r\nContent-Length: %zu\r\n\r\n%s"
+             "POST /v1/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: %zu\r\n\r\n%s",
+             bl, body, strlen(plain), plain, strlen(plain), plain);
+    int eof = raw_exchange(req, buf, sizeof(buf));
+    const char *second = strstr(buf + 1, "HTTP/1.1 ");
+    const char *third = second ? strstr(second + 1, "HTTP/1.1 ") : NULL;
+    TEST_ASSERT(eof && strncmp(buf, "HTTP/1.1 200", 12) == 0 && second && strncmp(second, "HTTP/1.1 200", 12) == 0 &&
+                third && strncmp(third, "HTTP/1.1 401", 12) == 0, "200, 200, then 401 for the request without the key");
+    TEST_ASSERT(second && strstr(buf, "Access-Control-Allow-Origin: http://a") < second &&
+                !strstr(second, "Access-Control-Allow-Origin"), "only the first reply has the CORS header");
+    TEST_ASSERT_EQ(atomic_load(&g_n_state), 2, "two requests reached the engine");
+    TEST_ASSERT(strcmp(g_state_session[0], "s1") == 0 && g_state_session[1][0] == '\0',
+                "the session id was the first request's only");
+    TEST_ASSERT(g_state_grammar[0] == 1 && g_state_grammar[1] == 0, "and so was the grammar");
+    api_server_stop(&CTX);
+    g_auth_cors = 0;
+}
+
 /* At --max-connections (2), a kept-alive connection waiting for its next
  * request is closed for a new client, which is answered at once instead of
  * after --timeout-keep-alive (30 s here); a connection that has not sent its
@@ -873,6 +930,7 @@ int main(void) {
     RUN_TEST(keep_alive_pipelined);
     RUN_TEST(keep_alive_idle_gives_way);
     RUN_TEST(request_framing);
+    RUN_TEST(keep_alive_state_reset);
     davros_rt_shutdown();
     TEST_SUMMARY();
 }
