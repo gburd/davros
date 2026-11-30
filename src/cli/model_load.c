@@ -96,6 +96,8 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
         fprintf(stderr, "Failed to load GGUF weights.\n");
         if (out->moe_config.is_moe) moe_weights_free(&out->weights, &out->moe_config);
         weights_free_pointers(&out->weights);
+        if (out->gguf_store) weights_free_gguf(out->gguf_store);
+        out->gguf_store = NULL;
         gguf_header_free(&out->gguf_hdr);
         src_model_close(out->src);
         out->src = NULL;
