@@ -134,7 +134,7 @@ float *transformer_forward(int token, int pos, const Config *cfg,
       }
       attention_forward(s, w, cfg, mc, l, pos, tp);
       if (g_profile_enabled) lb = prof_now();
-      ffn_forward(s, w, cfg, mc, l, tp);
+      if (ffn_forward(s, w, cfg, mc, l, tp) != TN_OK) return NULL;
       }
       steer_apply(&s->steer, l, s->x, 1);
       if (g_profile_enabled) { int64_t lc = prof_now(); g_prof_attn_only_ns += (lb - la); g_prof_ffn_only_ns += (lc - lb); }
@@ -520,14 +520,15 @@ TernaryError transformer_forward_layers(const int *tokens, const float *x_in,
 
 /* One layer (attention + FFN, or a Mamba block) — the unit both the local
  * layer loop and a distributed worker (Phase 28) execute. */
-void transformer_layer_forward(RunState *s, const TransformerWeights *w, const Config *cfg,
-                               const MoEConfig *mc, int layer, int pos, ThreadPool *tp) {
+TernaryError transformer_layer_forward(RunState *s, const TransformerWeights *w,
+                                       const Config *cfg, const MoEConfig *mc, int layer,
+                                       int pos, ThreadPool *tp) {
   if (mc && mc->is_ssm) {
     mamba_block_forward(s->x, s->xb, s->xb2, s->mamba, w->mamba, cfg, mc, layer, pos, tp);
-    return;
+    return TN_OK;
   }
   attention_forward(s, w, cfg, mc, layer, pos, tp);
-  ffn_forward(s, w, cfg, mc, layer, tp);
+  return ffn_forward(s, w, cfg, mc, layer, tp);
 }
 
 /* Nemotron-H prompt rows (2026-11-17): positions pos..pos+n_tokens-1 of

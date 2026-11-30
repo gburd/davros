@@ -271,6 +271,10 @@ int main(int argc, char **argv) {
                                         &ma.moe_config, tp);
         float *lb = transformer_forward(ids[pos], pos, &mb.config, &mb.weights, mb.state,
                                         &mb.moe_config, tp);
+        if (!la || !lb) {
+            printf("forward pass failed at position %d\n", pos);
+            return 1;
+        }
         for (int v = 0; v < vocab; v++) {
             double d = fabs((double)la[v] - (double)lb[v]);
             if (d > max_abs) max_abs = d;

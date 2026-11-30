@@ -72,11 +72,16 @@ static void run_layers(void *arg) {
         wk->sw_pinned = pinned;
     }
     memcpy(o->s->x, m->x, (size_t)o->cfg->dim * sizeof(float));
-    for (int l = o->start; l < o->end; l++)
-        transformer_layer_forward(o->s, o->w, o->cfg, o->mc, l, m->pos, o->tp);
-    /* Off a fiber, conn_io waits with poll(2): the socket is non-blocking. */
-    m->status = rpc_send_by(m->fd, RPC_FORWARD, m->pos, o->s->x, (uint32_t)o->cfg->dim,
-                            conn_deadline(m->timeout_s));
+    TernaryError e = TN_OK;
+    for (int l = o->start; l < o->end && e == TN_OK; l++)
+        e = transformer_layer_forward(o->s, o->w, o->cfg, o->mc, l, m->pos, o->tp);
+    /* Off a fiber, conn_io waits with poll(2): the socket is non-blocking.
+     * A layer that could not run answers with its error, not its output. */
+    if (e != TN_OK)
+        m->status = rpc_send_by(m->fd, RPC_ERROR, e, NULL, 0, conn_deadline(m->timeout_s));
+    else
+        m->status = rpc_send_by(m->fd, RPC_FORWARD, m->pos, o->s->x, (uint32_t)o->cfg->dim,
+                                conn_deadline(m->timeout_s));
 }
 
 /* Owns the RunState. Takes one FORWARD at a time (a coordinator sends one

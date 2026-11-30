@@ -54,16 +54,13 @@ static void ffn_act_rows_task(void *arg, int thread_id, int start, int end) {
     }
 }
 
-void ffn_forward(RunState *s, const TransformerWeights *w,
-                 const Config *cfg, const MoEConfig *mc,
-                 int layer, ThreadPool *tp) {
+TernaryError ffn_forward(RunState *s, const TransformerWeights *w,
+                         const Config *cfg, const MoEConfig *mc,
+                         int layer, ThreadPool *tp) {
     /* Phase 17: Route MoE layers to their specialist handler.
      * Dense layers (and all BitNet/Llama models) fall through to the
      * standard SwiGLU path below — zero overhead for dense models. */
-    if (moe_layer_is_moe(mc, layer)) {
-        moe_ffn_forward(s, w, cfg, mc, layer, tp);
-        return;
-    }
+    if (moe_layer_is_moe(mc, layer)) return moe_ffn_forward(s, w, cfg, mc, layer, tp);
 
     int dim        = cfg->dim;
     int hidden_dim = cfg->hidden_dim;
@@ -159,6 +156,7 @@ void ffn_forward(RunState *s, const TransformerWeights *w,
         tn_step_timing_add(TN_STEP_14_DENSE_FFN,
                            tn_step_timing_now_ns() - t_step);
     }
+    return TN_OK;
 }
 
 /* ── Phase 18 (speculative decoding): batched multi-token FFN ──────────────
@@ -173,7 +171,8 @@ TernaryError ffn_forward_batch(RunState *s, SpecBatchScratch *sb,
         if (moe_ffn_forward_rows(sb, n_tokens, w, cfg, mc, layer, tp) == 0) return TN_OK;
         for (int k = 0; k < n_tokens; k++) {
             memcpy(s->x, sb->x + (size_t)k * dim, (size_t)dim * sizeof(float));
-            moe_ffn_forward(s, w, cfg, mc, layer, tp);
+            TernaryError e = moe_ffn_forward(s, w, cfg, mc, layer, tp);
+            if (e != TN_OK) return e;
             memcpy(sb->x + (size_t)k * dim, s->x, (size_t)dim * sizeof(float));
         }
         return TN_OK;

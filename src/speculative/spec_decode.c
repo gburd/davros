@@ -184,15 +184,20 @@ void speculative_generate_with_callback(const Config *cfg, const TransformerWeig
         v_logits = transformer_forward(prompt_tokens[i], i, cfg, w, s, mc, tp);
         d_logits = transformer_forward(prompt_tokens[i], i, &draft->config, &draft->weights,
                                         draft->state, &draft->moe_config, tp);
+        if (!v_logits || !d_logits) break;
     }
-    memcpy(last_verifier_logits, v_logits, (size_t)vocab_size * sizeof(float));
-    memcpy(last_draft_logits, d_logits, (size_t)vocab_size * sizeof(float));
+    int stop = !v_logits || !d_logits;
+    if (stop) {
+        fprintf(stderr, "[spec] a forward pass failed in the prompt -- stopping.\n");
+    } else {
+        memcpy(last_verifier_logits, v_logits, (size_t)vocab_size * sizeof(float));
+        memcpy(last_draft_logits, d_logits, (size_t)vocab_size * sizeof(float));
+    }
 
     int pos = n_prompt;
     int prev_token = prompt_tokens[n_prompt - 1];
     int tokens_generated = 0;
     int64_t gen_start_us = 0;
-    int stop = 0;
     TnUtf8Hold utf8;   /* whole characters only reach the callback */
     memset(&utf8, 0, sizeof(utf8));
 
@@ -207,12 +212,17 @@ void speculative_generate_with_callback(const Config *cfg, const TransformerWeig
         for (int i = 1; i < spec_length; i++) {
             float *lg = transformer_forward(draft_tokens[i - 1], pos + i - 1, &draft->config,
                                              &draft->weights, draft->state, &draft->moe_config, tp);
+            if (!lg) { stop = 1; break; }
             memcpy(draft_logits_buf + (size_t)i * vocab_size, lg, (size_t)vocab_size * sizeof(float));
             draft_tokens[i] = sample_next(draft_logits_buf + (size_t)i * vocab_size, vocab_size,
                                            temperature, top_p, &rng_state);
         }
         if (t_step) {
             tn_step_timing_add(TN_STEP_24_SPEC_DRAFT_PHASE, tn_step_timing_now_ns() - t_step);
+        }
+        if (stop) {
+            fprintf(stderr, "[spec] a draft forward pass failed -- stopping.\n");
+            break;
         }
 
         /* ── Verify phase: one batched forward pass on the verifier ─────── */
@@ -267,6 +277,10 @@ void speculative_generate_with_callback(const Config *cfg, const TransformerWeig
         float *v_next = transformer_forward(emit_token, commit_pos, cfg, w, s, mc, tp);
         float *d_next = transformer_forward(emit_token, commit_pos, &draft->config, &draft->weights,
                                              draft->state, &draft->moe_config, tp);
+        if (!v_next || !d_next) {
+            fprintf(stderr, "[spec] a forward pass failed -- stopping.\n");
+            break;
+        }
         memcpy(last_verifier_logits, v_next, (size_t)vocab_size * sizeof(float));
         memcpy(last_draft_logits, d_next, (size_t)vocab_size * sizeof(float));
         pos = commit_pos + 1;

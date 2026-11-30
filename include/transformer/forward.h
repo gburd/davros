@@ -33,7 +33,8 @@ void transformer_embed_token(float *out, int token, const Config *cfg,
  * @param s      Run state (modified in-place)
  * @param mc     MoE configuration (NULL for dense models — BitNet, Llama)
  * @param tp     Thread pool (NULL for single-threaded)
- * @return       Pointer to s->logits (vocab_size floats)
+ * @return       Pointer to s->logits (vocab_size floats), or NULL when a
+ *               layer could not run (ffn_forward()'s error, logged)
  */
 float *transformer_forward(int token, int pos, const Config *cfg,
                            const TransformerWeights *w, RunState *s,
@@ -141,9 +142,11 @@ TernaryError transformer_forward_nemotron_rows_ex(const int *tokens, int pos, in
                                                   const Config *cfg, const TransformerWeights *w,
                                                   RunState *s, ThreadPool *tp, float *logits_out);
 
-/* One decoder layer in place on s->x (attention + FFN, or Mamba block). */
-void transformer_layer_forward(RunState *s, const TransformerWeights *w, const Config *cfg,
-                               const MoEConfig *mc, int layer, int pos, ThreadPool *tp);
+/* One decoder layer in place on s->x (attention + FFN, or Mamba block).
+ * Returns TN_OK, or ffn_forward()'s error. */
+TernaryError transformer_layer_forward(RunState *s, const TransformerWeights *w,
+                                       const Config *cfg, const MoEConfig *mc, int layer,
+                                       int pos, ThreadPool *tp);
 
 #endif /* TN_FORWARD_H */
 

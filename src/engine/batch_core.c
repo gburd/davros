@@ -1327,10 +1327,11 @@ static void step_cpu(BatchCore *bc) {
     float *single = NULL;
     /* A row left alone by the device's chunk keeps the batched kernels it
      * would have had beside the chunk: the device changes no row's bits. */
-    if (gr->rows == 1 && pf < 0)
+    if (gr->rows == 1 && pf < 0) {
         single = transformer_forward(gr->row_tok[0], gr->row_pos[0], bc->cfg, bc->w,
                                      gr->row_state[0], bc->mc, bc->tp);
-    else if (gr->rows > 0)
+        if (!single) err = TN_ERR_UNSUPPORTED;
+    } else if (gr->rows > 0)
         err = transformer_forward_multi_ex(gr->row_tok, gr->row_pos, gr->row_state, gr->rows,
                                            gr->row_want, bc->cfg, bc->w, &bc->sb, bc->mc,
                                            bc->tp, bc->logits);

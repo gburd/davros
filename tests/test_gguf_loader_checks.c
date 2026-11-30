@@ -1449,6 +1449,35 @@ static void test_llama4_unfused_expert_type_refused(void) {
     unload(&L, h);
 }
 
+/* A Llama 4 layer the fused executor refuses at run time (here an expert
+ * type the loader no longer lets through, set after loading) fails the
+ * step: transformer_forward() returns NULL and a batched step returns
+ * TN_ERR_UNSUPPORTED, instead of logits from a layer that added nothing. */
+static void test_llama4_refused_layer_fails_the_step(void) {
+    GGUFHeader *h = build_llama4();
+    Loaded L;
+    const int loaded = load(h, &L) == TN_OK;
+    TEST_ASSERT(loaded, "llama4 fixture loads");
+    if (!loaded) { unload(&L, h); return; }
+    L.w.expert_w2_quant_per_layer[1] = GGUF_TYPE_Q4_0;
+    RunState s;
+    SpecBatchScratch sb;
+    TEST_ASSERT(run_state_alloc_model(&s, &L.cfg, &L.mc, 8) == TN_OK &&
+                    spec_batch_scratch_alloc(&sb, &L.cfg, 2) == TN_OK, "llama4 state");
+    sw_init(&s.sw, 8, 0);
+    TEST_ASSERT(transformer_forward(1, 0, &L.cfg, &L.w, &s, &L.mc, NULL) == NULL,
+                "one token: the refused MoE layer fails the forward pass");
+    float got[2][L4V];
+    const int toks[2] = { 1, 2 }, pos2[2] = { 0, 1 };
+    RunState *st[2] = { &s, &s };
+    TEST_ASSERT(transformer_forward_multi(toks, pos2, st, 2, &L.cfg, &L.w, &sb, &L.mc, NULL,
+                                          (float *)got) == TN_ERR_UNSUPPORTED,
+                "two rows: the batched step returns TN_ERR_UNSUPPORTED");
+    spec_batch_scratch_free(&sb);
+    run_state_free_model(&s, &L.cfg, &L.mc);
+    unload(&L, h);
+}
+
 static void test_mixtral_matches_reference(void) {
     int ran, ran0;
     float lg[V], maxr = 0.0f;
@@ -2910,6 +2939,7 @@ int main(void) {
     RUN_TEST(test_deepseek3_split_mla_matches_reference);
     RUN_TEST(test_llama4_matches_reference);
     RUN_TEST(test_llama4_unfused_expert_type_refused);
+    RUN_TEST(test_llama4_refused_layer_fails_the_step);
     RUN_TEST(test_key_length_head_matches_reference);
     RUN_TEST(test_head_mismatches_refused);
     RUN_TEST(test_bad_kv_head_count_refused);

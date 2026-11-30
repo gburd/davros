@@ -437,12 +437,12 @@ static int expert_w13_type(const TransformerWeights *w, int layer) {
 }
 /* -------------------------------------------------------------------------- */
 
-void moe_ffn_forward(RunState              *s,
-                     const TransformerWeights *w,
-                     const Config          *cfg,
-                     const MoEConfig       *mc,
-                     int                    layer,
-                     ThreadPool            *tp) {
+TernaryError moe_ffn_forward(RunState              *s,
+                             const TransformerWeights *w,
+                             const Config          *cfg,
+                             const MoEConfig       *mc,
+                             int                    layer,
+                             ThreadPool            *tp) {
     /* Llama 4 runs only on the fused executor's rows path: this token is a
      * one-row step over the state's own buffers. */
     if (mc->weight_before_ffn) {
@@ -453,9 +453,9 @@ void moe_ffn_forward(RunState              *s,
         one.x = s->x;
         one.xb = s->xb;
         one.xb2 = s->xb2;
-        if (moe_ffn_forward_rows(&one, 1, w, cfg, mc, layer, tp) != 0)
-            DLOG_ERROR("[moe] layer {}: the expert kernels refused this layer", layer);
-        return;
+        if (moe_ffn_forward_rows(&one, 1, w, cfg, mc, layer, tp) == 0) return TN_OK;
+        DLOG_ERROR("[moe] layer {}: the expert kernels refused this layer", layer);
+        return TN_ERR_UNSUPPORTED;
     }
     int dim            = cfg->dim;
     int expert_hdim    = mc->expert_hidden_dim;
@@ -885,4 +885,5 @@ void moe_ffn_forward(RunState              *s,
      * ---------------------------------------------------------------- */
     tn_vec_add(s->x, s->x, s->xb2, dim);
     DBG_DUMP(layer, "ffn_out", s->x, dim);
+    return TN_OK;
 }

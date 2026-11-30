@@ -369,8 +369,9 @@ TernaryError dist_forward_remote(DistPlan *dp, RemoteNode *node, RunState *s, in
     DLOG_ERROR("[dist] layers {}-{} on {}:{} failed at position {}: {}",
                node->start, node->end, node->host, node->port, pos, tn_error_str(e));
     /* An ERROR frame refusing the frame itself (send_forward maps it to
-     * INVALID_ARGS): a reconnect would get the same answer. */
-    int refused = e == TN_ERR_INVALID_ARGS;
+     * INVALID_ARGS), or a layer the worker cannot run: a reconnect would get
+     * the same answer. */
+    int refused = e == TN_ERR_INVALID_ARGS || e == TN_ERR_UNSUPPORTED;
     if (dp->retry_s > 0 && !refused) e = recover(dp, node, s, pos);
     if (e != TN_OK) dp->failed = 1;
     return e;

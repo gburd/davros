@@ -24,10 +24,11 @@
  * @param mc     MoE configuration (NULL or mc->is_moe=false for dense models)
  * @param layer  Layer index [0, n_layers)
  * @param tp     Thread pool for parallel matmul (NULL for single-threaded)
+ * @return       TN_OK, or moe_ffn_forward()'s error for an MoE layer
  */
-void ffn_forward(RunState *s, const TransformerWeights *w,
-                 const Config *cfg, const MoEConfig *mc,
-                 int layer, ThreadPool *tp);
+TernaryError ffn_forward(RunState *s, const TransformerWeights *w,
+                         const Config *cfg, const MoEConfig *mc,
+                         int layer, ThreadPool *tp);
 
 /**
  * Phase 18 (speculative decoding): batched multi-token FFN forward pass.
@@ -43,6 +44,7 @@ void ffn_forward(RunState *s, const TransformerWeights *w,
  *                 layers only) reused as temporary single-token scratch.
  * @param sb       N-token-wide scratch (spec_batch_scratch_alloc()).
  * @param n_tokens Batch width; must match sb->n_tokens.
+ * @return         TN_OK, or the first error of a row's moe_ffn_forward().
  */
 TernaryError ffn_forward_batch(RunState *s, SpecBatchScratch *sb,
                                 const TransformerWeights *w, const Config *cfg,

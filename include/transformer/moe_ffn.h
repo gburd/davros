@@ -11,14 +11,15 @@
 
 /**
  * moe_ffn_forward — Execute the MoE FFN for one token in one layer.
- * (full description unchanged)
+ * Returns TN_OK, or TN_ERR_UNSUPPORTED with s->x unchanged when a layer that
+ * has only the fused executor's path (Llama 4) cannot run on it.
  */
-void moe_ffn_forward(RunState              *s,
-                     const TransformerWeights *w,
-                     const Config          *cfg,
-                     const MoEConfig       *mc,
-                     int                    layer,
-                     ThreadPool            *tp);
+TernaryError moe_ffn_forward(RunState              *s,
+                             const TransformerWeights *w,
+                             const Config          *cfg,
+                             const MoEConfig       *mc,
+                             int                    layer,
+                             ThreadPool            *tp);
 
 /*
  * The MoE FFN of one layer for n_rows rows at once (sb->x [n_rows][dim], in
