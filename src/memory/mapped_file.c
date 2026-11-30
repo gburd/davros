@@ -1,3 +1,8 @@
+/* mremap (mapped_file_make_resident) is a GNU extension, declared only
+ * under _GNU_SOURCE, which must come before the first system header. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "memory/mapped_file.h"
 #include "core/log.h"
 #include "core/platform.h"
@@ -252,6 +257,32 @@ void mapped_file_willneed(const void *p, size_t n) {
     if (pg <= 0) return;
     uintptr_t a = (uintptr_t)p & ~((uintptr_t)pg - 1);
     (void)posix_madvise((void *)a, n + ((uintptr_t)p - a), POSIX_MADV_WILLNEED);
+#endif
+}
+
+int mapped_file_make_resident(const void *p, size_t n) {
+#if defined(__linux__) && defined(MREMAP_FIXED)
+    long pg = sysconf(_SC_PAGESIZE);
+    if (!p || n == 0 || pg <= 0) return 0;
+    uintptr_t lo = (uintptr_t)p & ~((uintptr_t)pg - 1);
+    uintptr_t hi = ((uintptr_t)p + n + (uintptr_t)pg - 1) & ~((uintptr_t)pg - 1);
+    size_t len = hi - lo;
+    /* Copy the pages into fresh anonymous memory, then move that over the
+     * file's pages at the same address: every pointer into the range stays
+     * valid and reads the same bytes, which the kernel can no longer drop
+     * and refault (only swap them). */
+    void *a = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (a == MAP_FAILED) return 0;
+    memcpy(a, (const void *)lo, len);
+    if (mprotect(a, len, PROT_READ) != 0 ||
+        mremap(a, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, (void *)lo) == MAP_FAILED) {
+        (void)munmap(a, len);
+        return 0;
+    }
+    return 1;
+#else
+    (void)p; (void)n;
+    return 0;
 #endif
 }
 

@@ -65,6 +65,18 @@ int mapped_file_hints_wanted(void);
 void mapped_file_fault_check(void);
 
 /**
+ * Keeps the bytes of [p, p + n) of a read-only mapping in RAM for good: the
+ * whole pages around the range are copied into anonymous memory moved over
+ * the mapping at the same address (Linux mremap), so the kernel can no
+ * longer drop them under memory pressure and fault them back from the file.
+ * Pointers into the range stay valid. NB: mapped_file_release must not be
+ * called on the range afterwards (it would zero the pages). Returns 1 when
+ * the pages were moved, 0 when the platform cannot or it failed (the range
+ * stays mapped from the file, with the same bytes).
+ */
+int mapped_file_make_resident(const void *p, size_t n);
+
+/**
  * Whether later mapped_file_open calls read the whole file in at open
  * (MAP_POPULATE and WILLNEED; the default) or leave each page to its first
  * touch. A mapping opened with it off keeps mapped_file_willneed asking for

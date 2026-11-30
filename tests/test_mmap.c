@@ -225,10 +225,40 @@ static void test_mmap_hints(void) {
 }
 #endif
 
+/* mapped_file_make_resident: the range reads the same bytes at the same
+ * address, and no longer follows the file (a MAP_PRIVATE mapping shows a
+ * rewrite of a page it has not copied; the moved pages are anonymous). */
+static void test_mmap_make_resident(void) {
+#if defined(__linux__)
+    const char *path = tn_test_tmp("tn_test_mmap_resident.bin");
+    const size_t n = 3 * 4096 + 100;
+    tn_u8 *buf = (tn_u8 *)malloc(n);
+    for (size_t i = 0; i < n; i++) buf[i] = (tn_u8)(i * 7);
+    FILE *f = fopen(path, "wb");
+    TEST_ASSERT(f && fwrite(buf, 1, n, f) == n, "write the file");
+    if (f) fclose(f);
+    MappedFile mf;
+    TEST_ASSERT_EQ(mapped_file_open(&mf, path), TN_OK, "map it");
+    const tn_u8 *p = (const tn_u8 *)mf.data + 4096 + 10;
+    TEST_ASSERT_EQ(mapped_file_make_resident(p, 4096), 1, "pages moved");
+    TEST_ASSERT(memcmp(p, buf + 4096 + 10, 4096) == 0, "same bytes, same address");
+    /* Rewrite the file: the moved pages keep the old bytes. */
+    f = fopen(path, "r+b");
+    memset(buf, 0xAB, n);
+    TEST_ASSERT(f && fwrite(buf, 1, n, f) == n, "rewrite the file");
+    if (f) fclose(f);
+    TEST_ASSERT(p[0] == (tn_u8)((4096 + 10) * 7), "resident pages do not follow the file");
+    mapped_file_close(&mf);
+    remove(path);
+    free(buf);
+#endif
+}
+
 int main(void) {
 #if TN_POSIX
     RUN_TEST(test_mmap_hints);   /* first: its children start from a process that mapped nothing */
 #endif
+    RUN_TEST(test_mmap_make_resident);
     RUN_TEST(test_mmap_roundtrip);
     RUN_TEST(test_mmap_nonexistent);
     RUN_TEST(test_mmap_close_on_zeroed_struct_does_not_close_stdin);

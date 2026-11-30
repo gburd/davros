@@ -117,14 +117,20 @@ static size_t other_bytes(const GGUFHeader *hdr, size_t routed) {
     return all > routed ? all - routed : 0;
 }
 
-/* Asks the kernel to read in every tensor but the routed experts (the
- * model maps lazily in this mode, and touching them first at 4 KiB a fault
- * under MADV_RANDOM takes minutes on a large model). */
-static void willneed_others(const GGUFHeader *hdr) {
+/* Every tensor but the routed experts, read in and kept in RAM: they are
+ * used by every token, and left as file pages the kernel drops them under
+ * the memory the expert cache takes and faults them back 4 KiB at a time
+ * (Qwen3-30B-A3B in 5 GiB: 53 GB read for 23 GB of experts). Returns the
+ * bytes made resident. */
+static size_t pin_others(const GGUFHeader *hdr) {
+    size_t pinned = 0;
     for (uint64_t i = 0; i < hdr->n_tensors; i++) {
         const GGUFTensor *t = &hdr->tensors[i];
-        if (t->data && !strstr(t->name, "_exps.")) mapped_file_willneed(t->data, t->size_bytes);
+        if (!t->data || strstr(t->name, "_exps.")) continue;
+        if (mapped_file_make_resident(t->data, t->size_bytes)) pinned += t->size_bytes;
+        else mapped_file_willneed(t->data, t->size_bytes);
     }
+    return pinned;
 }
 
 /* The budget the user gave, or the auto one: what is free less a margin,
@@ -176,15 +182,16 @@ int moe_stream_attach(TransformerWeights *w, const Config *cfg, const MoEConfig 
         free(ms);
         return -1;
     }
-    willneed_others(hdr);
+    const size_t resident = pin_others(hdr);
     ExpertCacheStats st;
     expert_cache_stats(ms->cache, &st);
     printf("[expert-stream] routed experts %.1f GiB; cache %d experts of %.1f MiB (%.1f GiB, "
-           "%.0f%% of them), %s reads%s\n",
+           "%.0f%% of them), %s reads%s; %.2f GiB of other tensors kept in RAM\n",
            (double)routed / (1u << 30), st.n_slots, (double)max_expert / (1u << 20),
            (double)st.n_slots * (double)max_expert / (1u << 30),
            100.0 * (double)st.n_slots * (double)max_expert / (double)routed,
-           st.direct ? "direct" : "buffered", ms->prefetch ? ", next layer read ahead" : "");
+           st.direct ? "direct" : "buffered", ms->prefetch ? ", next layer read ahead" : "",
+           (double)resident / (1u << 30));
     w->expert_stream = ms;
     return 0;
 }
