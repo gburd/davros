@@ -1,14 +1,13 @@
 # Design: the MoE split (ROADMAP 5.4 "MoE split"), 2026-11-17
 
-Status: design only. The GPU module cannot run any part of a MoE model today, so the split
-cannot be built inside the placement code:
-
-- `vk_model_supported` (`src/gpu/vk_model.c:109`) refuses `mc->is_moe` (and QK-norm, which
-  Qwen3-MoE has);
-- the GPU's projections are F32, F16 or Q8_0 only (`vk_model.c:122`); the MoE models davros
-  runs are Q4_K_M (Mixtral-8x7B, Qwen3-30B-A3B) or Q4_K_M/Q8_0 (TinyMixtral);
-- the CPU backend's layer-range parts refuse `is_moe` too (`cpu_backend.c:79`: a part gets no
-  MoEConfig), so even the CPU half of a split is missing.
+Status (2026-11-30): built as one GPU part with host layers (`DvPartSpec.host_ffn`,
+`engine/host_ffn`, the Vulkan and CUDA modules); `--cpu-moe`, `--n-cpu-moe N` and auto. Measured
+in [reports/placement-moe-2026-11-30.md](../reports/placement-moe-2026-11-30.md). What was
+built differs from the design below in three ways: the host computes the router too (it has
+the hidden rows, and its own f32 router keeps routing as the CPU's), the hand-off is a callback
+on the GPU part's device thread rather than two ops (one pool, one dispatcher: the GPU part is
+the only part), and there is one group, so the GPU and the CPU take turns (the two-group overlap
+is the next step). The rest of this file is the 2026-11-17 design.
 
 What follows is what the split needs, where each piece goes, and what it should buy.
 

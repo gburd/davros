@@ -150,6 +150,27 @@
   F9 explicit budget refused past the room, F10 a note when a step can pin more than the
   cache, F11 decoded embedding and output tables not kept.
 
+### 2026-11-30 — The MoE split: routed experts on the CPU beside a GPU (wip/w7-place)
+
+- What: `DvPartSpec.host_ffn` and the backend op `host_ffn_supported` (ABI bump, appended
+  last); the Vulkan and CUDA parts run each marked layer's attention, read the rows back, and
+  call the host (`engine/host_ffn`: `ffn_forward_batch` on the SIMD pool, the CPU's own router
+  and experts from the mmap), then upload the rows for the next segment. `--cpu-moe`,
+  `--n-cpu-moe N`, auto for a MoE model the GPU cannot hold whole (fewest leading layers'
+  experts on the CPU, retrying with more on a failed upload), `features.placement.moe_cpu_layers`
+  in `/v1/config`. The Qwen3-MoE loader keeps quantized attention projections as stored
+  (`load_proj_typed`; it expanded them to F32). The split's segment waits poll the fence before
+  blocking (`vk_submit_wait_spin`).
+- Why: ROADMAP 5.4 (placement across CPU and GPU; MoE models larger than VRAM).
+- Affected: backend/backend.h, engine/host_ffn.{h,c}, gpu/vk_model.c, gpu/vk.c, gpu/vk_backend.c,
+  cuda/cu_model.c, cuda/cu_backend.c, cli/device_setup.c, cli/args.c, config/davros_config.c,
+  api/api_info.c, core/gguf_loader.c, tools/bench_serve.py (`--llama-args`), tests
+  (test_backend_split MoE part, test_gguf_loader_qwen3moe, e2e_moe_split.sh).
+- Measured: [reports/placement-moe-2026-11-30.md](../reports/placement-moe-2026-11-30.md).
+  Qwen3-30B-A3B Q4_K_M on floki's RTX 3070 Ti: CUDA `--cpu-moe` 9.4/12.2/15.1 tok/s c1/c4/c16
+  against the CPU's 7.9/9.6/10.8 and llama.cpp Vulkan `--n-cpu-moe 36` 16.7/26.8/32.3. Loader
+  fix: CPU decode 9.67 to 20.42 tok/s (6 rounds), PPL 10.3639 to 10.3371.
+
 ### 2026-11-30: --isolate-engine review fixes (wip/w7-xtc)
 
 - What: the shared step buffers get a fresh name per child, unlinked once the child has mapped

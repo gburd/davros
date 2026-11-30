@@ -1,0 +1,153 @@
+# The MoE split on floki: routed experts on the CPU beside an RTX 3070 Ti (2026-11-30)
+
+What this measures: davros serving Qwen3-30B-A3B Q4_K_M (18.6 GB, 48 layers, 128 experts, top 8)
+on a laptop with an 8 GB GPU, the model's attention on the GPU and its routed experts on the CPU
+(`--cpu-moe`, `--n-cpu-moe N`, and `--placement auto`), against the same binary on the CPU alone
+and against llama.cpp's Vulkan build with its own `--n-cpu-moe` on the same host. Design:
+[docs/design/moe-split.md](../design/moe-split.md). Branch wip/w7-place.
+
+## Setup
+
+- floki: i7-12800H (6 P-cores with 2 threads each, 8 E-cores, 20 threads), 62 GB, RTX 3070 Ti
+  Laptop 8 GB (NVIDIA 595.112.07, Vulkan device 1 and CUDA), NixOS.
+- davros at 7ff94744 (gcc, `-march=native`, VULKAN=1 CUDA=1 sm_75/86/89), 12 threads. Private
+  calibration cache (`HOME=/scratch/davros/w7-place/home`, calibrated before the first measured
+  run; no measured run printed a calibration line).
+- llama.cpp 7d7f028 (build 12211), Vulkan build, `-ngl 99 -dev Vulkan1 --n-cpu-moe N` or
+  `--cpu-moe`, or `-ngl 0 -dev none` for its CPU row; 12 threads.
+- Serving: `tools/bench_serve.py` (vLLM's request functions), both servers pinned to CPUs 0-11
+  (the P-cores' 12 threads), `--parallel 16`, 1024 positions per slot, 16 requests per level of
+  256 prompt words and 64 output tokens (`ignore_eos`), fresh prompts per level and round.
+- Every run under floki's benchmark lock (`benchlock.sh floki`, held from werk). Load during
+  the rounds was 4 to 12, which is each server's own 12 threads plus the client; no other job
+  ran on floki inside the holds.
+- Two rounds per server, the second in reverse order (llama.cpp first). Tables show the mean
+  of the two rounds, with both values where they spread.
+
+## Throughput
+
+Output tok/s at 1, 4 and 16 concurrent requests (TPOT and TTFT p50 in ms):
+
+| server | c1 | c4 | c16 | TPOT c1 | TTFT c1 |
+|---|---|---|---|---|---|
+| davros all-CPU | 7.9 (7.3/8.5) | 9.6 | 10.8 | 48 | 4293 |
+| davros Vulkan `--cpu-moe` | 9.0 (10.0/8.0) | 10.7 | 13.2 (14.6/11.7) | 51 | 3451 |
+| davros Vulkan `--n-cpu-moe 42` | 9.4 | 11.8 | 14.2 | 51 | 3234 |
+| davros CUDA `--cpu-moe` | 9.4 | 12.2 | 15.1 (13.5/16.7) | 49 | 3747 |
+| llama.cpp CPU | 7.2 (7.8/6.6) | 9.1 | 10.8 | 62 | 4152 |
+| llama.cpp Vulkan `--cpu-moe` | 11.3 (14.3/8.3) | 17.1 | 22.3 | 72 (39/104) | 2024 |
+| llama.cpp Vulkan `--n-cpu-moe 40` | 16.7 | 22.7 | 26.5 | 30 | 1667 |
+| llama.cpp Vulkan `--n-cpu-moe 36` | 16.1 (19.7/12.5) | 26.8 | 32.3 | 35 | 1563 |
+
+The split beats the CPU alone by 14-19% at c1 and 22-40% at c16, the CUDA module most at c16.
+llama.cpp with its best split (`--n-cpu-moe 36`, the fewest layers' experts on the CPU that its
+Vulkan build fits at 16 slots) serves 1.8-2.2x davros's best split. Both engines' CPU rows are
+within each other's noise. llama.cpp's `--cpu-moe` second round was slow at every level (TPOT
+104 against 39 ms, 2.1 cores busy against its usual 3.5). I did not find out why, so its mean
+carries that round.
+
+Which N fits: davros refuses `--n-cpu-moe` 24, 28 and 32 at start with the message that the
+model less those experts and the KV of 16 requests needs more than the 6.86 GB free. 36 serves
+with the context cut to 512 per request, and 38 and up with 1024. llama.cpp at `-ngl 99` fails
+to allocate on the device at 20 to 32 (`ErrorOutOfDeviceMemory` at load) and serves from 36.
+
+## Where davros's decode time goes
+
+One request, 100 greedy tokens, `--cpu-moe` on Vulkan: 5.3 s, 53 ms a token. 48 layers a token
+means 48 GPU segments (one layer's attention each) and 48 host FFN runs. Measured per segment
+(a timing build, not committed):
+
+| part | per token |
+|---|---|
+| GPU segments, submit to fence | about 19 ms (0.4 ms each; the GPU's own busy time 16 ms) |
+| host experts (router, 8 of 128 experts, residual) | about 34 ms (0.71 ms a layer) |
+| recording, copies | under 1 ms |
+
+The two never overlap: the GPU idles while the host runs a layer's experts, and the host waits
+while the GPU runs the next layer's attention. The all-CPU decode is 48 ms a token, of which I
+estimate about 10 ms for attention (0.52 GB of weights a token since the loader fix below, plus
+the KV). So the split trades about 10 ms of CPU attention for 19 ms of GPU segments. A layer's
+attention at one row takes the GPU 0.34 ms, about 14 times what its 11 MB of weights need at
+the RTX's bandwidth. That is per-dispatch cost (about 20 dispatches and barriers a layer), and
+the whole-model path pays it too: SmolLM2-1.7B runs its 24 layers in 7.2 ms a token on the
+same GPU. llama.cpp's `--cpu-moe`, with the same experts on the CPU, decoded at 39 ms a token
+in its good round.
+
+Two changes would close most of the gap, and neither is built:
+
+- the two-group overlap from the design (one group's experts on the CPU while the other
+  group's attention runs on the GPU), which hides the shorter of the two at c2 and up;
+- a cheaper GPU layer at small row counts (fewer dispatches: fused norm, QKV, QK-norm and
+  RoPE), which pays on the whole-model GPU path as well.
+
+`--n-cpu-moe 42` puts 6 layers' experts on the GPU: 6 fewer segments a token, and it helps at
+c4 and c16 more than at c1.
+
+### NVIDIA's fence wait
+
+Before 7ff94744 the split decoded at 2.3 tok/s. `vkWaitForFences` on the 595 driver took about
+10 ms to return for a 0.3 ms segment (4800 segments: 49.0 s waiting, 6.6 s of GPU time). The
+split now polls the fence (`vk_submit_wait_spin`) for up to 20 ms before it blocks, as long as
+a prompt segment takes. Over a 1521-token prompt plus 64 tokens, the device thread used
+16.3 s of CPU with polling and 17.2 s without (the pool's own poll between dispatches dominates
+both), and the request took 19.1 s instead of 34.8 s. The plain Vulkan path does not call it:
+SmolLM2-1.7B Q8_0 whole on the RTX, two interleaved rounds, c1 119.7 against 119.9 tok/s, c16
+503 against 510.
+
+## The loader fix the baseline includes
+
+The Qwen3-MoE loader expanded every quantized attention projection to F32 at load: 3.62 GB
+instead of 0.52 GB for Qwen3-30B-A3B Q4_K_M. That was 3.6 GB read per decode token on the CPU,
+and 3.1 GB more on a GPU part than the auto split sized for. Interleaved CLI decode A/B on floki
+(128 tokens, 8 threads on CPUs 0-11, 6 rounds each, private HOME): 9.67 ± 1.05 tok/s before,
+20.42 ± 2.64 after (2.11x). wikitext-2 test PPL, 16 chunks of 512: 10.3639 ± 0.500 before,
+10.3371 ± 0.498 after. Every all-CPU number in this report is after the fix.
+
+## Correctness: greedy text against the CPU
+
+Fixed set of 24 prompts (`/scratch/davros/w7-place/agree.py`), one request at a time, 32 greedy
+tokens, the all-CPU server as reference:
+
+| run | same 32 tokens | first divergence (prompt@token) |
+|---|---|---|
+| `--cpu-moe`, Vulkan default kernels | 6 of 24 | p0@5 p1@7 p2@3 p3@4 p4@16 p5@2 p6@1 p7@16 p8@0 p9@21 p10@10 p13@1 p14@29 p17@18 p19@0 p21@3 p22@4 p23@1 |
+| `--cpu-moe`, the GPU's f32 kernels and F32 KV (`DAVROS_VK_MV_ROWS=100000 DAVROS_VK_IDOT=0 DAVROS_VK_KV=f32`) | 8 of 24 | p0@19 p1@7 p2@3 p3@4 p5@2 p7@16 p8@0 p9@19 p10@22 p11@5 p12@21 p13@1 p14@18 p19@0 p21@18 p22@4 |
+
+The median prompt agrees for 10 tokens. Every divergence is at a pick the model is unsure of:
+the chosen token's log-probability is -0.3 to -1.9 on both sides, and the two picks are within
+0.2 of each other. The router is not the cause: the host already computes each host layer's
+router logits in f32 from the hidden state it receives (`moe_ffn_forward_rows`). The cause is
+that the attention arithmetic differs. The CPU runs Q4_K attention on 8-bit activations (Q8_K),
+the GPU on f32 activations with F16 tiles for prompt steps of 5 and more rows, and in a model
+with 48 routing decisions per token a small difference in a layer's output flips a near-tied
+expert pick. The f32 GPU kernels move the first divergence later on 6 prompts, but on others it
+stays at the same token. So, as for the CPU and GPU in ROADMAP 3.18: one request at a time,
+the split gives the GPU's attention text with the CPU's routing. Requests do not get the
+all-CPU server's text, and greedy output from a split server and a CPU server differs on most
+prompts within 32 tokens.
+
+The tests compare the split with the whole model on the same GPU (TinyMixtral-4x248M, which
+fits): the same 32 greedy tokens, the median row's logits within 2e-2
+(`test_backend_split`), and the same greedy reply from the server (`tests/e2e_moe_split.sh`).
+
+## Auto
+
+With no flag, a MoE model that the GPU cannot hold whole takes the split, and the experts of
+the fewest leading layers needed go to the CPU. Qwen3-30B-A3B on the RTX: `--parallel 4` puts
+34 layers' experts on the CPU (7.04 GB on the GPU, 1280 positions per request), `--parallel 16`
+puts 37 (6.47 GB, 640 positions). Both serve on the first try. Before the loader fix the
+estimate was 3.1 GB short and the upload ran out of device memory.
+
+The estimate uses the file's bytes. It now matches what the GPU holds for Qwen3-MoE, but it
+would break again for the next loader that expands a tensor at load. The fix is to size the
+part from the backend's own count (w7-tp's `part_fixed_bytes`, made to honour
+`DvPartSpec.host_ffn`). That waits for w7-tp to reach master.
+
+## What does not run
+
+- gpt-oss-20b: `--cpu-moe` is refused at start on Vulkan ("YaRN RoPE is not on the GPU path
+  yet"). Its attention sinks, output bias and sliding window are not on the Vulkan path either,
+  and CUDA refuses them by name.
+- Mixtral-8x7B is not on floki (only TinyMixtral), so it was not measured.
+- CUDA has no expert kernels: `--n-cpu-moe N` short of every layer is refused there, and so
+  CUDA runs `--cpu-moe` only.

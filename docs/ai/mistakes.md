@@ -346,6 +346,22 @@
 - Prevention: after a plant, rebuild from a deleted object; a set-inclusion check also asserts
   the set is not empty.
 
+### 2026-11-30 — The MoE split decoded at a seventh of the CPU's speed: NVIDIA's fence wait
+
+- `--cpu-moe` on floki's RTX 3070 Ti (Vulkan) served Qwen3-30B-A3B at 2.3 tok/s against the
+  CPU's 7.9. The split submits one layer's attention at a time and waits for it on the device
+  thread (`vk_submit_wait`): `vkWaitForFences` on NVIDIA 595 took about 10 ms to return for a
+  0.3 ms segment (4800 segments: 49 s waiting, 6.6 s of GPU time). Every whole-model step had
+  hidden this because it waits once a step, on a pollable fence fd.
+- Fix: `vk_submit_wait_spin` polls `vkGetFenceStatus` up to 20 ms, then blocks. 100 tokens took
+  5.3 s instead of 55.6 s; the device thread used no more CPU than the blocking wait did.
+- Lesson: a loop of short submits needs its waits timed per submit; a driver's blocking wait
+  can cost far more than the work it waits for.
+- Also found: a worker reported another worker's correctly locked benchmark as running outside
+  floki's lock, from `ps` on floki 30 s after its own hold ended. The lock file lives on werk:
+  check holders with `fuser -v /scratch/davros/aws/.bench-floki.lock` on werk, and check your
+  own run's `benchlock:` lines before blaming anyone. Builds on floki go through the lock too.
+
 ### 2026-11-29 — Non-temporal KV stores cost 7% of prefill on AVX-512; a decode gap that was a benchmark mismatch
 
 - Found by profiling prefill on a Xeon 8488C (wip/w7-cpu). Since 2026-03 ("K-3 R-3"), AVX-512
