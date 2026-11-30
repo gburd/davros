@@ -749,6 +749,26 @@ static void test_fp8(void) {
     write_text(dir, "config.json", k_config);
     m = NULL;
     TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "F8_E4M3 without quantization_config refused");
+
+    /* A linear of 4 outputs and no inputs, with one scale per output (fp8's
+     * [4] and compressed-tensors' channel [4, 1]), is refused. */
+    static const float four[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    write_quant_config(dir, "{\"quant_method\":\"fp8\",\"weight_block_size\":[32,32]}");
+    t[0] = (StT){ "model.layers.0.mlp.down_proj.weight", "F8_E4M3", 2, { 4, 0 }, w, 0 };
+    t[1] = (StT){ "model.layers.0.mlp.down_proj.weight_scale_inv", "F32", 1, { 4, 0 }, four,
+                  sizeof(four) };
+    write_tensors(dir, t, 2);
+    m = NULL;
+    TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "fp8 linear of 0 inputs refused");
+    write_quant_config(dir, "{\"quant_method\":\"compressed-tensors\",\"format\":"
+                            "\"float-quantized\",\"config_groups\":{\"group_0\":{\"weights\":"
+                            "{\"num_bits\":8,\"type\":\"float\",\"strategy\":\"channel\"}}}}");
+    t[1] = (StT){ "model.layers.0.mlp.down_proj.weight_scale", "F32", 2, { 4, 1 }, four,
+                  sizeof(four) };
+    write_tensors(dir, t, 2);
+    m = NULL;
+    TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m,
+                "compressed-tensors channel linear of 0 inputs refused");
 }
 
 /* src_model_id: the same directory twice gives one id; another model, a

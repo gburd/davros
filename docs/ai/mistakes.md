@@ -3,7 +3,19 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-11-26.
+> Last updated: 2026-11-30.
+
+### 2026-11-30 — an FP8 linear with no inputs divided by zero at load (wip/w7-formats review)
+
+- A Hugging Face directory whose FP8 weight had shape `[4, 0]` with one scale per output (fp8's
+  `weight_scale_inv` `[4]`, compressed-tensors' `channel` `[4, 1]`) killed davros with SIGFPE in
+  `hf_fp8_to_f16`: the per-output run is `bc = cols`, and the block-column count divides by it.
+  `POST /v1/models/load` runs the same loader, so a file in `--models-dir` could take the server
+  down. `lin_open` already refused empty AWQ/GPTQ linears; the FP8 path had no such check.
+- Fix: `hf_fp8_to_f16` refuses `rows == 0 || cols == 0` with a message; `test_fp8` loads both
+  directories.
+- Prevention: every divisor taken from a file's shape is checked before the first division, in
+  each loader path, not only in the one written first.
 
 ### 2026-11-26 — Any GGUF model died with SIGILL on an x86 CPU without AVX2
 

@@ -429,6 +429,11 @@ TernaryError hf_fp8_to_f16(const HfQuant *q, const StEntry *w, const StEntry *sc
         return TN_ERR_INVALID_WEIGHTS;
     }
     const uint64_t rows = w->shape[0], cols = w->shape[1];
+    if (rows == 0 || cols == 0) {
+        fprintf(stderr, "[hf] %s: an FP8 linear of %llu x %llu has no weights\n", label,
+                (unsigned long long)rows, (unsigned long long)cols);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
     uint64_t sn = 1;
     for (int i = 0; i < scale->n_dims; i++) sn *= scale->shape[i];
     /* Which scale a weight takes: one, one per output, or one per block. */
