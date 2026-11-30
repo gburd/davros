@@ -247,6 +247,9 @@ static void test_hf_directory(void) {
      * 4-row heads. */
     const uint16_t *qd = q ? (const uint16_t *)q->data : NULL;
     TEST_ASSERT(qd && qd[5] == bf16(5.0f), "attn_q data");
+    const GGUFTensor *up = gguf_find_tensor(h, "blk.0.ffn_up.weight");
+    TEST_ASSERT(up && !up->owned && q && q->owned,
+                "ffn_up read in place is not marked owned; the permuted attn_q copy is");
     const GGUFTensor *n = gguf_find_tensor(h, "blk.0.attn_norm.weight");
     TEST_ASSERT(n && n->type == GGUF_TYPE_F32 && n->n_dims == 1 &&
                     ((const float *)n->data)[3] == 3.0f,
@@ -821,6 +824,7 @@ static void test_fp8(void) {
     const GGUFTensor *d = gguf_find_tensor(src_model_header(m), "blk.0.ffn_down.weight");
     TEST_ASSERT(d && d->type == GGUF_TYPE_F16 && d->dims[0] == QL_N && d->dims[1] == QL_N,
                 "fp8: F16 [64 in, 64 out]");
+    TEST_ASSERT(d && d->owned, "the F16 copy is marked owned (the loader keeps its pages)");
     /* Every product is a short binary fraction: F16 holds it exactly. */
     TEST_ASSERT(ql_diff(d, want) == 0.0f, "fp8 blocks: e4m3 * block scale exactly");
     src_model_close(m);

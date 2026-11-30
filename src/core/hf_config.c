@@ -1193,13 +1193,6 @@ static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, 
             return TN_ERR_INVALID_WEIGHTS;
         }
     } else if ((uintptr_t)data % esz != 0) {
-        /* The loader releases the pages of the embedding and the head after
-         * converting them (mapped_file_release), which an owned copy must
-         * never see (core/src_model.c). */
-        if (strcmp(name, "token_embd.weight") == 0 || strcmp(name, "output.weight") == 0) {
-            fprintf(stderr, "[hf] tensor '%s' data is not aligned to its element size\n", e->name);
-            return TN_ERR_INVALID_WEIGHTS;
-        }
         void *c = src_own(m, malloc(e->size_bytes));
         if (!c) return TN_ERR_OOM;
         memcpy(c, e->data, e->size_bytes);

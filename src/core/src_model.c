@@ -10,10 +10,14 @@
  * GGUF holds in another layout: permuted attn_q/attn_k, rope_freqs) into
  * buffers this SrcModel owns.
  *
- * NB: the loader calls mapped_file_release() (MADV_DONTNEED) on some tensors
- * it has converted (token_embd, output). That is only safe on a file
- * mapping, so those tensors must always point into a shard, never into an
- * owned buffer; hf_config.c never converts them.
+ * NB: the loader calls mapped_file_release() (MADV_DONTNEED) on token_embd
+ * and output once it has converted them. On a file mapping the pages refault
+ * from the file; on a heap buffer they would read back as zeros. Some of
+ * these tensors are buffers this SrcModel owns (an FP8 embed_tokens or
+ * lm_head as F16, a GPTQModel lm_head=True head as Q4_0/Q5_0/Q8_0, a
+ * misaligned shard tensor's copy), so src_tensor_add marks every tensor whose
+ * data lies outside the shards GGUFTensor.owned, and the loader releases no
+ * pages of those.
  */
 #include "core/src_model_build.h"
 #include "core/platform.h"
@@ -126,6 +130,16 @@ int src_strarr_push(SrcStrArray *a, const char *s, size_t len) {
     return 0;
 }
 
+/* 1 when data points into one of m's mapped shards. */
+static int in_shard(const SrcModel *m, const void *data) {
+    const uintptr_t p = (uintptr_t)data;
+    for (int i = 0; i < m->n_shards; i++) {
+        const uintptr_t b = (uintptr_t)m->shards[i].mf.data;
+        if (p >= b && p - b < m->shards[i].mf.size) return 1;
+    }
+    return 0;
+}
+
 int src_tensor_add(SrcModel *m, const char *name, int dtype, int n_dims, const uint64_t *dims,
                    const void *data, size_t size_bytes) {
     GGUFHeader *h = m->hdr;
@@ -143,6 +157,7 @@ int src_tensor_add(SrcModel *m, const char *name, int dtype, int n_dims, const u
     t->type = (GGUFType)dtype;
     t->data = data;
     t->size_bytes = size_bytes;
+    t->owned = !in_shard(m, data);
     return 0;
 }
 

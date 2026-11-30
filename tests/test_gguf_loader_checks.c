@@ -318,6 +318,31 @@ static void test_k_quant_embedding_loads(void) {
     D = 8;
 }
 
+/* A token embedding in a buffer a Hugging Face SrcModel owns (an FP8 or
+ * GPTQ embed_tokens converted at open, GGUFTensor.owned) keeps its bytes
+ * through the load: the loader converts it, and dropping its pages
+ * (MADV_DONTNEED) would leave zeros where a file mapping refaults. */
+static void test_owned_embedding_kept(void) {
+    D = 256;
+    GGUFHeader *h = build_llama("llama", 0);
+    GGUFTensor *t = find_mut(h, "token_embd.weight");
+    /* Page-aligned, so the F32 table (6 KiB) covers one whole page. */
+    uint8_t *raw = (uint8_t *)malloc(t->size_bytes + 8192);
+    float *own = (float *)(((uintptr_t)raw + 4095) & ~(uintptr_t)4095);
+    float *want = (float *)malloc(t->size_bytes);
+    g_bufs[g_nbufs++] = raw;
+    g_bufs[g_nbufs++] = want;
+    memcpy(own, t->data, t->size_bytes);
+    memcpy(want, t->data, t->size_bytes);
+    t->data = own;
+    t->owned = 1;
+    Loaded L;
+    TEST_ASSERT(load(h, &L) == TN_OK, "llama with an owned F32 embedding loads");
+    TEST_ASSERT(memcmp(own, want, t->size_bytes) == 0, "the owned embedding keeps its bytes");
+    unload(&L, h);
+    D = 8;
+}
+
 /* ── unused tensors ───────────────────────────────────────────────────── */
 
 static void test_unused_tensors_counted(void) {
@@ -2312,6 +2337,7 @@ int main(void) {
     RUN_TEST(test_embedding_rows_past_vocab_load);
     RUN_TEST(test_missing_data_fails);
     RUN_TEST(test_k_quant_embedding_loads);
+    RUN_TEST(test_owned_embedding_kept);
     RUN_TEST(test_unused_tensors_counted);
     RUN_TEST(test_rope_freqs_applied);
     RUN_TEST(test_rope_freqs_wrong_size_refused);

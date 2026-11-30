@@ -23,6 +23,19 @@
 - Left as is: model_registry_reclaim's rmu and double synchronize (the report-22 workaround)
   stay correct under 2.4 and can go in a follow-up.
 
+### 2026-11-30 — owned embedding and head buffers keep their pages (wip/w7-formats review)
+
+- What: `GGUFTensor.owned` is 1 when a Hugging Face SrcModel's tensor points into a buffer the
+  SrcModel owns (src_tensor_add tests the address against the shard mappings); the loader's
+  `release_converted()` leaves those pages alone where it used to call `mapped_file_release()`
+  on token_embd and output unconditionally. hf_config.c no longer refuses a misaligned
+  embed_tokens or lm_head (it is copied, as other misaligned tensors are).
+- Why: FP8 embed_tokens/lm_head (F16 copies) and GPTQModel lm_head=True heads made those two
+  tensors owned buffers, against src_model.c's NB that they always point into a shard. The
+  release then ran MADV_DONTNEED on heap memory: harmless only because nothing read the buffer
+  again (review finding 8).
+- Affected: core/gguf_reader.h, core/src_model.c, core/gguf_loader.c, core/hf_config.c.
+
 ### 2026-11-30 — Q4_0 / Q5_0 prompt tiles (wip/w7-formats)
 
 - What: parallel_matmul_q8a_tokens runs Q4_0 and Q5_0 weights as 2-row x 4-token tiles on

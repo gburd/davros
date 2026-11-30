@@ -128,6 +128,14 @@ static int store_add(GGUFWeightStore *s, void *ptr) {
     return 0;
 }
 
+/* Drops the resident pages of t's data once the loader has converted it
+ * into a buffer of its own (memory/mapped_file.h). A buffer a Hugging Face
+ * SrcModel owns (t->owned) is left as it is: its pages would read back as
+ * zeros, not refault from a file. */
+static void release_converted(const GGUFTensor *t) {
+    if (!t->owned) mapped_file_release(t->data, t->size_bytes);
+}
+
 void weights_free_gguf(GGUFWeightStore *s) {
     if (!s) return;
     for (size_t i = 0; i < s->count; i++) free(s->bufs[i]);
@@ -2875,7 +2883,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             }
             if (store_add(store, buf) != 0) { free(buf); return TN_ERR_OOM; }
             w->token_embedding_table = buf;
-            mapped_file_release(t->data, t->size_bytes);
+            release_converted(t);
         } else if (t->type == GGUF_TYPE_F16) {
             /* Dequant F16 → F32 → BF16 */
             tn_u16 *buf = (tn_u16 *)malloc(n * sizeof(tn_u16));
@@ -2888,7 +2896,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             }
             if (store_add(store, buf) != 0) { free(buf); return TN_ERR_OOM; }
             w->token_embedding_table = buf;
-            mapped_file_release(t->data, t->size_bytes);
+            release_converted(t);
         } else if (t->type == GGUF_TYPE_Q4_K || t->type == GGUF_TYPE_Q8_0 ||
                    t->type == GGUF_TYPE_Q4_0 || t->type == GGUF_TYPE_Q5_0 ||
                    t->type == GGUF_TYPE_Q5_1 || t->type == GGUF_TYPE_Q2_K ||
@@ -2926,7 +2934,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
                 }
                 if (store_add(store, buf) != 0) { free(buf); return TN_ERR_OOM; }
                 w->token_embedding_table = buf;
-                mapped_file_release(t->data, t->size_bytes);
+                release_converted(t);
             }
         } else {
             fprintf(stderr,
@@ -3223,7 +3231,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
                 }
                 if (store_add(store, buf) != 0) { free(buf); return TN_ERR_OOM; }
                 w->wcls = buf;
-                mapped_file_release(t->data, t->size_bytes);
+                release_converted(t);
             } else if (t->type == GGUF_TYPE_F16) {
                 tn_u16 *buf = (tn_u16 *)malloc(n * sizeof(tn_u16));
                 if (!buf) return TN_ERR_OOM;
@@ -3235,7 +3243,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
                 }
                 if (store_add(store, buf) != 0) { free(buf); return TN_ERR_OOM; }
                 w->wcls = buf;
-                mapped_file_release(t->data, t->size_bytes);
+                release_converted(t);
             } else {
                 /* Quantized types → F32 → BF16 */
                 float *ftmp = tensor_decode_f32(t, n, store);
@@ -3248,7 +3256,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
                 }
                 if (store_add(store, buf) != 0) { free(buf); return TN_ERR_OOM; }
                 w->wcls = buf;
-                mapped_file_release(t->data, t->size_bytes);
+                release_converted(t);
             }
             wcls_done:;
         } else if (!w->wcls_raw) {

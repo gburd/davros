@@ -99,6 +99,9 @@ typedef struct {
     size_t   size_bytes;       /* total bytes including padding */
     int      q2_0_group;       /* Q2_0 only: 128 (PrismML) or 64 (mainline ggml), detected
                                   from the bytes the tensor spans in the file; 0 otherwise */
+    int      owned;            /* 1: data is a heap buffer of a Hugging Face SrcModel (a
+                                  converted tensor), not file bytes; the loader leaves its
+                                  pages alone (mapped_file_release would zero them) */
 } GGUFTensor;
 
 /* ── Metadata key-value entry ───────────────────────────────────────────── */
