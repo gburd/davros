@@ -207,13 +207,19 @@
   parse runs on the blocking pool.
 - Why: pg.ddx.io's request (a laya-serve client posts several states a request to
   `/v1/systemone/batch` for a laya fine-tune; items 2-4: converter, JSON lines, batching).
-- Affected: api/systemone.c/.h, api/http_server.c (route, api_batch_route, pool parse),
-  api/openapi.c, cli/batch_cmd.c/.h, tools/convert_laya.sh, tests/e2e_encoders.sh,
-  tests/test_openapi.c, docs/WEBUI_GUIDE.md, CHANGELOG.md.
+- Affected: transformer/encoder.c (attention), api/systemone.c/.h, api/http_server.c (route,
+  api_batch_route, pool parse), api/openapi.c, cli/batch_cmd.c/.h, tools/convert_laya.sh,
+  tests/e2e_encoders.sh, tests/test_openapi.c, docs/WEBUI_GUIDE.md, CHANGELOG.md.
 - Measured: laya 0.4.15 fp32 CPU against the F32 GGUF on 300 synthetic states (30-702 tokens):
   every probability within 2.5e-6 and every decision equal, for a laya fine-tune and for
   typed-decisions (60 states, 34 questions); F16 gives the same bits as F32 (laya ships F16
-  weights); Q8_0 misses the 1e-3 bar (max 0.016-0.019). Throughput: the report.
+  weights); Q8_0 misses the 1e-3 bar (max 0.016-0.019).
+- Encoder attention: P V read V through 64 row pointers 4 KiB apart and gcc kept the
+  accumulators in memory (4.6 GFLOP/s a thread); each head's V tile is now packed once per layer.
+  Same sums in the same order: 40 encoder replies byte-identical to master. gcc builds, floki 4
+  P-cores, 16 states: 300 tokens 0.97 -> 1.22 states/s, 720 tokens 0.31 -> 0.48 (laya fp32
+  1.15 / 0.47). clang already kept the sums in registers: flat (0.0-0.7%) on an i7-8809G. A
+  four-row Q K^T kernel was dropped in review: no gain under gcc, 30% slower under clang.
 
 ### 2026-11-29: libxtc submodule to v2026.11.29 (wip/w7-xtc)
 
