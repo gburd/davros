@@ -61,8 +61,9 @@
   writes from evicting weights from L3 during decode. The attention that follows reads those rows
   at once, and a prompt chunk reads every row it just wrote, so the stores only made the reads
   miss: 1.0 ms of a 128-row chunk's layer (7% of SmolLM2-1.7B's prefill) against 0.23 ms with
-  plain stores, decode unchanged. The choice had never been measured on a prompt path, which did
-  not exist in March.
+  plain stores, decode unchanged (SmolLM2-1.7B Q8_0 55.5 against 56.0 tok/s; BitNet b1.58 2B,
+  the model the stores were made for, 83.3 against 83.2 over 6 rounds). The choice had never been
+  measured on a prompt path, which did not exist in March.
 - Second: wixa's decode looked 17% behind llama.cpp (Q4_K_M 24.3 against 29.3 tok/s), but
   `bench_pp` decodes after its 512-token prompt and `llama-bench -n 32` decodes at depth 0. With
   `llama-bench -d 512` llama.cpp ran 25.6: the engines were level.

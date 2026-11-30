@@ -96,8 +96,13 @@
   fail it.
 - Measured: wixa (Cortex-X1C, 4 threads) pp512 Q8_0 95.2 -> 121.2 tok/s (llama.cpp 143),
   Qwen2.5-1.5B Q4_K_M 52.3 -> 107.2 (109.0). Xeon 8488C (16 threads) pp512 Q8_0 669 -> 734
-  (860 in 512-row passes; llama.cpp 874), Q4_K_M 367 -> 691 (781; 887); decode Q8_0 58.3 ->
-  61.2 (llama.cpp 73.5). Report: docs/reports/cpu-prefill-2026-11-29.md.
+  (860 in 512-row passes; llama.cpp 874), Q4_K_M 367 -> 691 (781; 887); short-context decode
+  Q8_0 55.3 -> 60.7 (llama.cpp 73.5), the prefetch's (plain AVX2 GEMV on floki 26.9 -> 28.3).
+  The plain KV stores leave BitNet b1.58 decode unchanged (83.3 vs 83.2 tok/s, 6 rounds).
+  Report: docs/reports/cpu-prefill-2026-11-29.md.
+- 512-row passes: generate_ex, so the CLI, the REPL, --agent and the server's sequential and
+  exclusive jobs; the batch core keeps 128. AMX tests: DAVROS_REQUIRE_AMX=1 fails them when the
+  tiles are off.
 
 ### 2026-11-29: libxtc submodule to v2026.11.29 (wip/w7-xtc)
 

@@ -1,0 +1,27 @@
+# floki (i7-12800H), 2026-11-30: SmolLM2-1.7B Q8_0 decode with the plain AVX2 Q8_0 GEMV forced
+# (DAVROS_Q8A_VNNI=0), master 8fea55fe + bench_pp (base) vs wip/w7-cpu after the review fixes
+# (new). bench_pp pp16/tg128, 6 threads on P-cores 0,2,..,10, HOME=/scratch/davros/w7-cpu/home,
+# gcc release, 6 rounds interleaved (order alternates), under floki's bench lock. The build lines
+# are the two release builds (rc, warning count) inside the same hold.
+benchlock: floki load average: 1.90, 2.21, 4.28
+ 10:22:18 up 2 days 13:49,  1 user,  load average: 1.19, 1.36, 3.01
+w7-cpu-revbase build rc=0
+0
+ 10:27:11 up 2 days 13:54,  1 user,  load average: 1.02, 1.20, 2.51
+w7-cpu-rev build rc=0
+0
+load before: 2.16 1.45 2.57
+r1 base load 2.55 SIMD: AVX-VNNI round 0: pp16 0.117 s (136.3 tok/s)  tg128 5.034 s (25.4 tok/s)  next 260 logits 9269ca75 
+r1 new load 2.83 SIMD: AVX-VNNI round 0: pp16 0.126 s (127.1 tok/s)  tg128 4.544 s (28.2 tok/s)  next 260 logits 9269ca75 
+r2 new load 3.08 SIMD: AVX-VNNI round 0: pp16 0.126 s (127.4 tok/s)  tg128 4.738 s (27.0 tok/s)  next 260 logits 9269ca75 
+r2 base load 3.29 SIMD: AVX-VNNI round 0: pp16 0.129 s (124.3 tok/s)  tg128 4.746 s (27.0 tok/s)  next 260 logits 9269ca75 
+r3 base load 3.59 SIMD: AVX-VNNI round 0: pp16 0.135 s (118.9 tok/s)  tg128 4.813 s (26.6 tok/s)  next 260 logits 9269ca75 
+r3 new load 3.78 SIMD: AVX-VNNI round 0: pp16 0.134 s (119.6 tok/s)  tg128 4.424 s (28.9 tok/s)  next 260 logits 9269ca75 
+r4 new load 4.04 SIMD: AVX-VNNI round 0: pp16 0.132 s (121.0 tok/s)  tg128 4.552 s (28.1 tok/s)  next 260 logits 9269ca75 
+r4 base load 4.28 SIMD: AVX-VNNI round 0: pp16 0.141 s (113.5 tok/s)  tg128 4.699 s (27.2 tok/s)  next 260 logits 9269ca75 
+r5 base load 4.41 SIMD: AVX-VNNI round 0: pp16 0.137 s (116.7 tok/s)  tg128 4.640 s (27.6 tok/s)  next 260 logits 9269ca75 
+r5 new load 4.62 SIMD: AVX-VNNI round 0: pp16 0.145 s (110.1 tok/s)  tg128 4.431 s (28.9 tok/s)  next 260 logits 9269ca75 
+r6 new load 4.81 SIMD: AVX-VNNI round 0: pp16 0.137 s (116.6 tok/s)  tg128 4.465 s (28.7 tok/s)  next 260 logits 9269ca75 
+r6 base load 4.99 SIMD: AVX-VNNI round 0: pp16 0.136 s (118.0 tok/s)  tg128 4.598 s (27.8 tok/s)  next 260 logits 9269ca75 
+load after: 4.99 2.41 2.82
+benchlock: done, floki load average: 4.59, 2.37, 2.81

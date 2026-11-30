@@ -33,6 +33,8 @@ every round.
 | wixa, Qwen2.5-1.5B Q4_K_M | 52.3 | 107.2 | 109.0 |
 | c7i, SmolLM2-1.7B Q8_0 | 669.0 | 734.0 (860.3 in 512-row passes) | 874.4 |
 | c7i, SmolLM2-1.7B Q4_K_M | 367.1 | 690.9 (781.2 in 512-row passes) | 887.3 |
+| c7i 2026-11-30, SmolLM2-1.7B Q8_0 | 819.7 (877.6) | 930.4 (1007.6) | |
+| c7i 2026-11-30, SmolLM2-1.7B Q4_K_M | 408.7 (370.6) | 836.6 (945.9) | |
 | floki, SmolLM2-1.7B Q8_0 (median) | 132.5 | 130.2 | 121.4 |
 | floki, SmolLM2-1.7B Q4_K_M (median) | 150.7 | 151.3 | 152.1 |
 
@@ -44,6 +46,13 @@ jobs (best_of, mcts, images, `/v1/completions` echo with logprobs) see. The batc
 floki's rows are medians of 6 rounds whose load rose from 1.7 to 6.3 (other agents' jobs; single
 rounds swung by 2x for all three engines). The branch does not change the AVX2 prompt kernels.
 
+The two `c7i 2026-11-30` rows are a second c7i.8xlarge, after the review fixes: 6 interleaved
+rounds, 128-row passes and in parentheses 512-row passes, llama.cpp not rerun
+(`c7i-2026-11-30/pp-ab.txt`). This host measured every cell 9-27% above the first one, so
+compare within a host. The branch's 128-row Q4_K_M rounds spread from 749 to 856 tok/s (one low
+round) and master's 128-row Q8_0 from 788 to 834; the other cells' rounds are within 2%. The
+logits hash is equal for master and the branch in every round.
+
 ## Decode (tokens/s, mean of 6 rounds)
 
 | Host, model | master | branch | llama.cpp | depth |
@@ -52,17 +61,27 @@ rounds swung by 2x for all three engines). The branch does not change the AVX2 p
 | wixa, Qwen2.5-1.5B Q4_K_M | 24.2 | 25.4 | 25.6 | 512 |
 | c7i, SmolLM2-1.7B Q8_0 | 55.3 | 57.9 | 54.9 | 512 |
 | c7i, SmolLM2-1.7B Q4_K_M | 71.9 | 72.2 | 60.3 | 512 |
-| c7i, SmolLM2-1.7B Q8_0 | 58.3 | 61.2 | 73.5 | 4-16 |
+| c7i, SmolLM2-1.7B Q8_0 (2026-11-30) | 55.3 | 60.7 | 73.5 (first host, depth 0) | 16 |
 | floki, SmolLM2-1.7B Q8_0 | 29.2 | 30.3 | | 16 |
 | floki, SmolLM2-1.7B Q4_K_M | 47.1 | 47.3 | | 16 |
 
 wixa's llama.cpp decode column comes from a separate 3-round `llama-bench -d 512` run under
 the same lock (the A/B loop's llama-bench then ran at depth 0). At depth 512 davros decodes at or
-above llama.cpp on both hosts but Qwen2.5 Q4_K_M on wixa (25.4 against 25.6). At a short context llama.cpp is
-still 20% ahead on the Xeon's Q8_0: it reads Q8_0 weights repacked for AMX/VNNI (`--repack 0`
-takes it to 55.8), while davros streams the GGUF rows. The branch's 2.9 tok/s there is the
-four-row prefetch in the Q8_0 GEMV; on floki (AVX-VNNI, 6 rounds at load 1-5) the same change
-gave 29.2 to 30.3, Q4_K_M (which does not use it) 47.1 to 47.3.
+above llama.cpp on both hosts but Qwen2.5 Q4_K_M on wixa (25.4 against 25.6). At a short
+context llama.cpp is still 20% ahead on the Xeon's Q8_0: it reads Q8_0 weights repacked for
+AMX/VNNI (`--repack 0` takes it to 55.8), while davros streams the GGUF rows.
+
+The branch's short-context Q8_0 gain is the four-row prefetch in the Q8_0 GEMV. The c7i
+short-context row is a second c7i.8xlarge on 2026-11-30 (llama.cpp not rerun there), 6
+interleaved rounds: master 55.2 to 55.3 in every round, the branch 60.6 to 60.8
+(`c7i-2026-11-30/tg-ab.txt`). The first host's final A/B measured 58.4 to 60.7 in 3 rounds
+(`c7i/ab-final.txt`): master's figure differs between the two hosts, the branch's does not. On
+floki (AVX-VNNI, 6 rounds at load 1-5) the prefetch gave 29.2 to 30.3, Q4_K_M (which does not
+use it) 47.1 to 47.3. With the plain AVX2 form of the GEMV forced (`DAVROS_Q8A_VNNI=0`, the
+kernel of an AVX2 CPU without VNNI), floki on 2026-11-30 (6 P-core threads, 6 interleaved
+rounds, load 2.2 to 5.0) gave 26.9 to 28.3 (+5.1%; the branch ahead in 5 rounds by 0.9 to 2.8,
+level in one; `floki/ab-floki-avx2.txt`). The plain KV stores do not change decode: 55.5 to
+56.0 on the c7i in 3 rounds, and BitNet below.
 
 ## Serving on the c7i (bench_serve, Q8_0, 512 in / 128 out, 16 slots, 2 rounds)
 
@@ -111,6 +130,12 @@ cores, so the batched NEON decode itself is not the limit.
   from the GGUF rows (codes as q - 32), and both read the Q8K activations in place as the A tile.
   Per core: Q4_K 130 to 404, Q6_K 97 to 236 GOP/s.
 - **Plain KV stores** on AVX-512 (the non-temporal stores took 1.0 ms of a 128-row pass's layer).
+  The stores were made in 2026-03 for BitNet decode (keep KV writes from evicting weights from
+  L3). Re-measured on the c7i on 2026-11-30, BitNet b1.58 2B (I2_S), 16 threads, 6 interleaved
+  rounds, the branch against itself with master's `attention.c`: decode 83.3 (non-temporal)
+  against 83.2 tok/s (plain) at depth 16 and 67.6 against 67.5 at depth 512, sd 0.5 to 1.1 tok/s
+  and the per-round differences of both signs; prompt 95.8 against 97.0 tok/s. Within noise, so
+  plain stores everywhere (`c7i-2026-11-30/bitnet-ab.txt`).
 - **512-row prefill passes** where AMX runs, in `generate_ex`: the CLI and the server's
   single-sequence paths.
 - **Prefetch** of the four rows of the Q8_0 decode GEMV, 384 bytes ahead.
@@ -137,6 +162,12 @@ cores, so the batched NEON decode itself is not the limit.
   and `test_q6k_matmul` test the AVX2, VNNI or NEON paths with the same shapes. For any change to
   `q8_0_amx.c`, `q4k_amx.c` or `q6k_amx.c`, run the three on an AMX host (a c7i) with
   `DAVROS_REQUIRE_AMX=1`, which fails them when the tiles are not in use.
+- c7i, 2026-11-30, after the review fixes, `DAVROS_REQUIRE_AMX=1`, gcc 13 and clang 18, each with
+  `-O3 -march=native` objects and with the ASan/UBSan debug build: `test_q8a_tokens` 11/11,
+  `test_q4k_batch_tokens` 14/14, `test_q6k_matmul` 19/19 (all "AMX tiles: yes"),
+  `test_q4k_x8_matmul` 89/89, `test_q4k_matmul` 33/33, `test_forward_batch` 93/93,
+  `test_moe_experts` 134/134, and `test_prefill_chunked` 8/8 on SmolLM2-1.7B Q8_0 (its
+  600-token prompt crosses a 512-row pass).
 - c7i, gcc 13 and clang 18: release, test (146 binaries), debug, `make dist` (0 warnings),
   golden Paris, golden_regression 29/0, every e2e script 0 failures (e2e_gpu_split skipped: no
   Vulkan), `make check-dst` 50 seeds. clang's first `make test` lost 2 of 78 in

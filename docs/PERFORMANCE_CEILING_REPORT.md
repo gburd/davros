@@ -4184,6 +4184,14 @@ of 64). All stores are correctly aligned for `_mm512_stream_ps`. ✓
 **Expected impact:** Frees +12–20% L3 capacity per token; reduces LLC-miss penalty on
 next-layer weight loads. Estimated gain: +0.5–1.5 tok/s at T=4/T=6.
 
+**Removed 2026-11-29** (`docs/ai/mistakes.md`, `docs/reports/cpu-prefill-2026-11-29.md`): F32
+KV rows are written with plain stores again. A prompt chunk reads back every row it just wrote,
+so the stores made those reads miss: on a Xeon 8488C a 128-row chunk's KV write took 1.0 ms per
+layer, 0.23 ms with plain stores. Measured on the case this was made for, BitNet b1.58 2B
+(I2_S) decode on the same Xeon (16 threads, 6 interleaved rounds): 83.3 tok/s with the
+non-temporal stores and 83.2 without at depth 16, 67.6 and 67.5 at depth 512, within the
+rounds' spread (sd 0.5 to 1.1).
+
 ---
 
 ### M.3 K-3 R-4: Vectorised SiLU with Polynomial exp() (Implementation)
@@ -4587,7 +4595,7 @@ All measurements taken with system load < 1.0 and >96% idle CPU.
 | IPC at optimum | 1.12 (Addendum E) | **1.28** | **+14.3%** |
 | IPC at T=6 | ~1.03 | **0.92** | — |
 | SiLU vectorised | No (scalar expf) | **Yes (AVX-512 poly)** | Implemented |
-| KV cache NT stores | No | **Yes (K-3 R-3)** | Implemented |
+| KV cache NT stores | No | **Yes (K-3 R-3)** | Implemented (removed 2026-11-29, see M.2) |
 | LTO+PGO | Not attempted | **Failed (LTO symbol conflict)** | Blocked |
 | SIMD backend | AVX-512F | **VNNI (int8 dotprod)** | From Addendum L |
 
@@ -4622,7 +4630,7 @@ from DRAM on nearly every token. Techniques to address this:
 
 ✅ **K-3 R-3** (NT stores): KV cache writes now bypass L3, protecting the 300 MB/token
    weight stream from eviction. Estimated gain realised in the IPC improvement (+14.3% vs
-   Addendum E baseline).
+   Addendum E baseline). (Removed 2026-11-29, see M.2.)
 
 ✅ **K-3 R-4** (vectorised SiLU): 157,696 scalar expf() calls/token replaced with
    16-wide AVX-512 polynomial. Pipeline stall between VNNI matmul and FFN second projection

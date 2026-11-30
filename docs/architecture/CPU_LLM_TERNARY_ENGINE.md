@@ -1539,6 +1539,10 @@ In `src/transformer/attention.c`, replace `memcpy` for KV cache writes with NT s
 /* Use _mm512_stream_ps instead of memcpy for KV cache slots far from current position */
 ```
 
+Done in 2026-03 and removed on 2026-11-29: the prompt path reads back each row it writes, and
+BitNet decode measured the same with and without them (`docs/PERFORMANCE_CEILING_REPORT.md`
+M.2). `attention.c` writes KV rows with `memcpy`.
+
 #### 16.4.4 Vectorized SiLU exp (libmvec)
 
 In `Makefile`, add to math kernel sources only (not the whole project):
