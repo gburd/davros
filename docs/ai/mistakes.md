@@ -178,6 +178,31 @@
 - Prevention: a cache-bypass or prefetch choice is re-measured when a new path (batched prefill)
   starts reading what it writes; a comparison of decode speed states the context depth of both
   engines.
+### 2026-11-29 — Qwen3.5's linear attention carried state from one sequence to the next
+
+- `qwen35_attention.c` never cleared a Gated DeltaNet layer's conv history or recurrent state;
+  `q35_run_state_alloc()` zeroed them once. Every sequence after the first (the next request
+  on a slot, a REPL turn, each `--perplexity` chunk after the first) started from the previous
+  sequence's state. With Q2_0-only support the one tested path was a single fresh prompt, so
+  it never showed.
+- Fix: each linear-attention layer clears its own state at position 0, as the Mamba layers do
+  (`mamba_block_forward`). Test: `test_qwen35_any_type_and_state_reset` runs one 3-token
+  sequence twice and wants equal logits; it fails without the reset.
+- Prevention: a recurrent layer (Mamba, DeltaNet, any SSM) owns a reset at position 0; a test
+  of one runs two sequences, not one.
+
+### 2026-11-29 — The MoE-family loaders looked tokens up in a BF16 embedding
+
+- `load_bf16_embedding_and_output()` (deepseek2, qwen3moe, mamba) decoded the token embedding
+  to F32, then kept only a BF16 copy for the lookup. llama.cpp's `get_rows` reads the decoded
+  values. On DeepSeek-V2-Lite-Chat Q4_K_M this alone made wikitext-2 PPL 9.806 against
+  llama.cpp's 9.742 (+0.66%), and GigaChat3.1 +0.64%; with the F32 rows they are 9.729 and
+  10.012 (-0.13% and +0.15%). The generic loader had done the F32 lookup since 2026-07.
+- Fix: the lookup reads the F32 rows (`embd_f32`, already in the store); a tied head in a type
+  with a kernel runs as it is (`classifier_keep_raw`), not as BF16.
+- Prevention: a PPL gap of a few tenths of a percent that every prompt shares is a precision
+  loss in a shared stage (embedding, head, norms), not a layer bug: compare per-layer l_out
+  against llama-eval-callback before touching attention.
 
 ### 2026-11-26 — Any GGUF model died with SIGILL on an x86 CPU without AVX2
 
