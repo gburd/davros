@@ -109,11 +109,36 @@ static void test_json(void) {
     free(j);
 }
 
+/* Strings a span carries (a name, a request id) are JSON-escaped: a
+ * quote, a backslash, a newline and a control character as escapes, and
+ * invalid UTF-8 as U+FFFD, so the body stays valid JSON whatever a later
+ * attribute (a model name, an error string, a client's header) holds. */
+static void test_escaping(void) {
+    OtlpSpan s;
+    memset(&s, 0, sizeof(s));
+    s.trace_id[0] = 1;
+    s.span_id[0] = 1;
+    s.status = 200;
+    s.ttft_s = s.queue_s = -1;
+    snprintf(s.name, sizeof(s.name), "P \"q\" \\b\nn\x01\xffx");
+    snprintf(s.request_id, sizeof(s.request_id), "id\"\\\n\x02\xfe");
+    char *j = otlp_json(&s, 1, "davros");
+    TEST_ASSERT(j && strstr(j, "\"name\":\"P \\\"q\\\" \\\\b\\nn\\u0001\xEF\xBF\xBDx\""),
+                "the name's quote, backslash, newline, control byte and bad UTF-8 are escaped");
+    TEST_ASSERT(j && strstr(j, "{\"stringValue\":\"id\\\"\\\\\\n\\u0002\xEF\xBF\xBD\"}"),
+                "so are an attribute's");
+    int raw = 0;
+    for (const unsigned char *p = (const unsigned char *)j; j && *p; p++) raw |= *p < 0x20 || *p >= 0xf8;
+    TEST_ASSERT(j && !raw, "no raw control byte or invalid UTF-8 lead byte in the body");
+    free(j);
+}
+
 int main(void) {
     printf("=== OTLP export ===\n");
     RUN_TEST(test_endpoint);
     RUN_TEST(test_traceparent);
     RUN_TEST(test_ids);
     RUN_TEST(test_json);
+    RUN_TEST(test_escaping);
     TEST_SUMMARY();
 }
