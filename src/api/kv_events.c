@@ -177,7 +177,11 @@ void kv_events_commit(KvEvents *h, int engine, long long lost) {
     snprintf(head, sizeof(head), "id: %lld\ndata: ", seq);
     jb_raw(&jb, head);
     jb_raw(&jb, "{\"seq\":"); jb_int(&jb, seq);
-    jb_raw(&jb, ",\"ts\":"); jb_num(&jb, (double)xtc_clock_real() / 1e9);
+    /* Seconds with microseconds, as vLLM's time.time(): jb_num's %.6g
+     * would round a Unix time to 10,000 s. */
+    char ts[32];
+    snprintf(ts, sizeof(ts), "%.6f", (double)xtc_clock_real() / 1e9);
+    jb_raw(&jb, ",\"ts\":"); jb_raw(&jb, ts);
     jb_raw(&jb, ",\"data_parallel_rank\":"); jb_int(&jb, engine);
     /* The pool's own ring wrapped before the engine drained it: the
      * events in between are gone, and a router must re-read the snapshot. */

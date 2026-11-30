@@ -9,6 +9,8 @@
 #include "test_harness.h"
 #include "api/kv_events.h"
 
+#include <time.h>
+
 static KvPoolEvent stored(uint64_t h, uint64_t parent, const char *session) {
     KvPoolEvent e;
     memset(&e, 0, sizeof(e));
@@ -54,6 +56,9 @@ static void batches_and_resume(void) {
     TEST_ASSERT(all && strstr(all, "id: 2\n") && strstr(all, "{\"type\":\"BlockRemoved\",\"block_hashes\":[1000]"),
                 "batch 2: engine 1's removal");
     TEST_ASSERT_EQ((int)next, 2, "read up to 2");
+    const char *ts = all ? strstr(all, "\"ts\":") : NULL;
+    double t = ts ? strtod(ts + 5, NULL) : 0;
+    TEST_ASSERT(t > (double)time(NULL) - 2 && t < (double)time(NULL) + 2, "ts is the time in seconds, to the second");
     free(all);
     char *rest = kv_events_since(h, 1, 0, &next);
     TEST_ASSERT(rest && !strstr(rest, "id: 1\n") && strstr(rest, "id: 2\n"), "resuming from 1 gives only 2");
