@@ -20,6 +20,9 @@
 #include "transformer/moe_router.h"
 #include "transformer/nemotron_h.h"
 #include "kv_cache/kv_strategy.h"
+#include "kv_cache/sliding_window.h"
+#include "speculative/spec_scratch.h"
+#include "threading/thread_pool.h"
 #include "eval/perplexity.h"
 #include "core/gguf_quant.h"
 #include "quant/kquant.h"
@@ -47,7 +50,7 @@ static int D = 8;   /* 32 for the Q8_0 test (32-element blocks) */
 #define FF  16
 #define V   6
 
-#define MAX_BUFS 96
+#define MAX_BUFS 128
 static void *g_bufs[MAX_BUFS];
 static int   g_nbufs;
 
@@ -553,17 +556,21 @@ static void test_mixtral_unsupported_refused(void) {
     unload(&L, h);
 }
 
+/* Split tensors or a query LoRA without the key_length_mla metadata of the
+ * split layout are refused (the absorbed path needs its widths). */
 static void test_deepseek2_split_layout_refused(void) {
     GGUFHeader *h = build_llama("deepseek2", 0);
     tensor_f32(h, "blk.0.attn_k_b.weight", D, 0);
     Config cfg;
-    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED, "deepseek2 with attn_k_b refused");
+    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED,
+                "deepseek2 attn_k_b without key_length_mla refused");
     free_bufs();
     free(h);
 
     h = build_llama("deepseek2", 0);
     tensor_f32(h, "blk.0.attn_q_a.weight", D, 0);
-    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED, "deepseek2 with attn_q_a refused");
+    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED,
+                "deepseek2 attn_q_a in the legacy layout refused");
     free_bufs();
     free(h);
 }
@@ -1032,6 +1039,196 @@ static void test_deepseek2_widened_shared_expert(void) {
     unload(&L, h);
 }
 
+/* ── DeepSeek-V3 split MLA layout (2026-11-29, B14b) ─────────────────────
+ * One layer of a current llama.cpp deepseek2 conversion in miniature: dim
+ * 32, 2 heads, query LoRA 16, KV latent 16, nope 8, rope 4 (YaRN off),
+ * value 8, attn_k_b [nope, lora, heads] and attn_v_b [lora, v, heads],
+ * one dense FFN layer (leading_dense_block_count 1), F32 everywhere. */
+enum { MD = 32, MH = 2, MQL = 16, MLR = 16, MNO = 8, MRO = 4, MVD = 8, MFF = 64, MV = 8 };
+
+static void tensor_f32_3d(GGUFHeader *h, const char *name, uint64_t a, uint64_t b, uint64_t c) {
+    tensor_f32(h, name, a, b * c);
+    GGUFTensor *t = find_mut(h, name);
+    t->n_dims = 3;
+    t->dims[1] = b;
+    t->dims[2] = c;
+}
+
+static GGUFHeader *build_ds3_split(void) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "deepseek2");
+    meta_arch_u32(h, "embedding_length", MD);
+    meta_arch_u32(h, "block_count", 1);
+    meta_arch_u32(h, "attention.head_count", MH);
+    meta_arch_u32(h, "attention.head_count_kv", 1);
+    meta_arch_u32(h, "feed_forward_length", MFF);
+    meta_arch_u32(h, "vocab_size", MV);
+    meta_arch_u32(h, "expert_count", 2);
+    meta_arch_u32(h, "expert_used_count", 1);
+    meta_arch_u32(h, "expert_feed_forward_length", 16);
+    meta_arch_u32(h, "expert_shared_count", 1);
+    meta_arch_u32(h, "leading_dense_block_count", 1);
+    meta_arch_u32(h, "attention.q_lora_rank", MQL);
+    meta_arch_u32(h, "attention.kv_lora_rank", MLR);
+    meta_arch_u32(h, "attention.key_length", MLR + MRO);
+    meta_arch_u32(h, "attention.value_length", MLR);
+    meta_arch_u32(h, "attention.key_length_mla", MNO + MRO);
+    meta_arch_u32(h, "attention.value_length_mla", MVD);
+    meta_arch_u32(h, "rope.dimension_count", MRO);
+    tensor_f32(h, "token_embd.weight", MD, MV);
+    tensor_f32(h, "output_norm.weight", MD, 0);
+    tensor_f32(h, "blk.0.attn_norm.weight", MD, 0);
+    tensor_f32(h, "blk.0.ffn_norm.weight", MD, 0);
+    tensor_f32(h, "blk.0.attn_q_a.weight", MD, MQL);
+    tensor_f32(h, "blk.0.attn_q_a_norm.weight", MQL, 0);
+    tensor_f32(h, "blk.0.attn_q_b.weight", MQL, MH * (MNO + MRO));
+    tensor_f32(h, "blk.0.attn_kv_a_mqa.weight", MD, MLR + MRO);
+    tensor_f32(h, "blk.0.attn_kv_a_norm.weight", MLR, 0);
+    tensor_f32_3d(h, "blk.0.attn_k_b.weight", MNO, MLR, MH);
+    tensor_f32_3d(h, "blk.0.attn_v_b.weight", MLR, MVD, MH);
+    tensor_f32(h, "blk.0.attn_output.weight", MH * MVD, MD);
+    tensor_f32(h, "blk.0.ffn_gate.weight", MD, MFF);
+    tensor_f32(h, "blk.0.ffn_up.weight", MD, MFF);
+    tensor_f32(h, "blk.0.ffn_down.weight", MFF, MD);
+    /* Distinct values per tensor (tensor_f32's fill repeats every 11), so a
+     * head or a row read from the wrong place changes the logits. */
+    for (uint64_t i = 0; i < h->n_tensors; i++) {
+        GGUFTensor *t = &h->tensors[i];
+        float *d = (float *)t->data;
+        const size_t n = t->size_bytes / sizeof(float);
+        const int norm = strstr(t->name, "norm") != NULL;
+        for (size_t j = 0; j < n; j++)
+            d[j] = norm ? 1.0f + 0.05f * (float)((j * 5 + i) % 7)
+                        : 0.3f * sinf(0.37f * (float)j + 1.3f * (float)i);
+    }
+    return h;
+}
+
+/* llama.cpp deepseek2.cpp's attention without the absorption (the
+ * mathematically equal MHA form): per head k_nope = k_b^T c and v = v_b c
+ * from each position's normed latent c, q from the LoRA, NORM RoPE on the
+ * rope parts, scores (q_nope . k_nope + q_pe . k_pe) / sqrt(nope + rope);
+ * then the dense SwiGLU FFN and the tied BF16 head. Logits of the last of
+ * n_pos tokens 1, 2, ... */
+static void ref_ds3_forward(GGUFHeader *h, int n_pos, float *logits) {
+    enum { MAXP = 4 };
+    static float cache[MAXP][MLR + MRO];
+    float x[MD], xb[MD], qa[MQL], q[MH * (MNO + MRO)], o[MH * MVD], tmp[MD], ffa[MFF], ffb[MFF];
+    const float *k_b = tdata(h, "blk.0.attn_k_b.weight"), *v_b = tdata(h, "blk.0.attn_v_b.weight");
+    for (int pos = 0; pos < n_pos; pos++) {
+        for (int i = 0; i < MD; i++) x[i] = bf16_trunc(tdata(h, "token_embd.weight")[(pos + 1) * MD + i]);
+        ref_rmsnorm(xb, x, tdata(h, "blk.0.attn_norm.weight"), MD);
+        ref_matvec(qa, xb, tdata(h, "blk.0.attn_q_a.weight"), MD, MQL);
+        ref_rmsnorm(qa, qa, tdata(h, "blk.0.attn_q_a_norm.weight"), MQL);
+        ref_matvec(q, qa, tdata(h, "blk.0.attn_q_b.weight"), MQL, MH * (MNO + MRO));
+        ref_matvec(cache[pos], xb, tdata(h, "blk.0.attn_kv_a_mqa.weight"), MD, MLR + MRO);
+        ref_rmsnorm(cache[pos], cache[pos], tdata(h, "blk.0.attn_kv_a_norm.weight"), MLR);
+        for (int r = 0; r <= MH; r++) {      /* the heads' q_pe, then the shared k_pe */
+            float *v = r < MH ? q + r * (MNO + MRO) + MNO : cache[pos] + MLR;
+            for (int i = 0; i < MRO / 2; i++) {
+                float th = (float)pos / powf(10000.0f, (float)(2 * i) / (float)MRO);
+                float c = cosf(th), sn = sinf(th), a = v[2 * i], b = v[2 * i + 1];
+                v[2 * i] = a * c - b * sn;
+                v[2 * i + 1] = a * sn + b * c;
+            }
+        }
+        for (int hh = 0; hh < MH; hh++) {
+            const float *qh = q + hh * (MNO + MRO);
+            const float *kb = k_b + (size_t)hh * MLR * MNO, *vb = v_b + (size_t)hh * MVD * MLR;
+            float att[MAXP], mx = -1e30f, sum = 0.0f;
+            for (int t = 0; t <= pos; t++) {
+                float sc = 0.0f;
+                for (int d = 0; d < MNO; d++) {     /* k_nope[d] = sum_r k_b[r][d] c[r] */
+                    float kn = 0.0f;
+                    for (int r = 0; r < MLR; r++) kn += kb[r * MNO + d] * cache[t][r];
+                    sc += qh[d] * kn;
+                }
+                for (int d = 0; d < MRO; d++) sc += qh[MNO + d] * cache[t][MLR + d];
+                att[t] = sc / sqrtf((float)(MNO + MRO));
+                if (att[t] > mx) mx = att[t];
+            }
+            for (int t = 0; t <= pos; t++) { att[t] = expf(att[t] - mx); sum += att[t]; }
+            for (int d = 0; d < MVD; d++) {
+                float acc = 0.0f;
+                for (int t = 0; t <= pos; t++) {
+                    float vv = 0.0f;
+                    for (int r = 0; r < MLR; r++) vv += vb[d * MLR + r] * cache[t][r];
+                    acc += att[t] / sum * vv;
+                }
+                o[hh * MVD + d] = acc;
+            }
+        }
+        ref_matvec(tmp, o, tdata(h, "blk.0.attn_output.weight"), MH * MVD, MD);
+        for (int i = 0; i < MD; i++) x[i] += tmp[i];
+        ref_rmsnorm(xb, x, tdata(h, "blk.0.ffn_norm.weight"), MD);
+        ref_matvec(ffa, xb, tdata(h, "blk.0.ffn_gate.weight"), MD, MFF);
+        ref_matvec(ffb, xb, tdata(h, "blk.0.ffn_up.weight"), MD, MFF);
+        for (int i = 0; i < MFF; i++) ffa[i] = ffa[i] / (1.0f + expf(-ffa[i])) * ffb[i];
+        ref_matvec(tmp, ffa, tdata(h, "blk.0.ffn_down.weight"), MFF, MD);
+        for (int i = 0; i < MD; i++) x[i] += tmp[i];
+    }
+    ref_rmsnorm(xb, x, tdata(h, "output_norm.weight"), MD);
+    for (int v = 0; v < MV; v++) {
+        float acc = 0.0f;
+        for (int i = 0; i < MD; i++) acc += bf16_trunc(tdata(h, "token_embd.weight")[v * MD + i]) * xb[i];
+        logits[v] = acc;
+    }
+}
+
+/* The split layout with a query LoRA loads, runs absorbed over a latent
+ * cache (no generic K/V cache), and gives the unabsorbed reference's
+ * logits: token by token, and as one 3-row step on a 2-thread pool (each
+ * (head, row) item's own matmuls inline). A head reading another head's
+ * k_b or v_b slice, the latent written before its norm, or a row reading a
+ * position of its step not yet written all change the logits. */
+static void test_deepseek3_split_mla_matches_reference(void) {
+    GGUFHeader *h = build_ds3_split();
+    float ref[MV];
+    ref_ds3_forward(h, 3, ref);
+    float maxr = 0.0f;
+    for (int v = 0; v < MV; v++) if (fabsf(ref[v]) > maxr) maxr = fabsf(ref[v]);
+    Loaded L;
+    int loaded = load(h, &L) == TN_OK;
+    TEST_ASSERT(loaded && L.mc.mla_absorbed && L.mc.q_lora_rank == MQL && L.mc.v_head_dim == MVD &&
+                    L.mc.qk_nope_head_dim == MNO,
+                "split MLA layout with a query LoRA loads (key/value_length_mla read)");
+    TEST_ASSERT(weights_gguf_last_unused_count() == 0, "every split-layout tensor is used");
+    if (!loaded) { unload(&L, h); return; }
+    RunState s, sm;
+    TEST_ASSERT(run_state_alloc_model(&s, &L.cfg, &L.mc, 8) == TN_OK &&
+                    run_state_alloc_model(&sm, &L.cfg, &L.mc, 8) == TN_OK,
+                "absorbed MLA state");
+    TEST_ASSERT(s.mla_kv_cache && !s.key_cache && !s.k_rope_cache,
+                "the absorbed state holds the latent cache only");
+    sw_init(&s.sw, 8, 0);
+    sw_init(&sm.sw, 8, 0);
+    float *lg = NULL;
+    for (int pos = 0; pos < 3; pos++) lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+    float d1 = 0.0f;
+    for (int v = 0; v < MV; v++) if (!(fabsf(lg[v] - ref[v]) <= d1)) d1 = fabsf(lg[v] - ref[v]);
+    ThreadPool *tp = threadpool_create(2);
+    SpecBatchScratch sb;
+    float got[3][MV];
+    const int toks[3] = { 1, 2, 3 }, pos3[3] = { 0, 1, 2 };
+    RunState *st[3] = { &sm, &sm, &sm };
+    TEST_ASSERT(spec_batch_scratch_alloc(&sb, &L.cfg, 3) == TN_OK &&
+                    transformer_forward_multi(toks, pos3, st, 3, &L.cfg, &L.w, &sb, &L.mc, tp,
+                                              (float *)got) == TN_OK,
+                "3-row absorbed MLA step");
+    float d3 = 0.0f;
+    for (int v = 0; v < MV; v++) if (!(fabsf(got[2][v] - ref[v]) <= d3)) d3 = fabsf(got[2][v] - ref[v]);
+    printf("  absorbed MLA vs reference: one row %.3g, 3 rows %.3g, of %.3g\n", (double)d1,
+           (double)d3, (double)maxr);
+    TEST_ASSERT(maxr > 0.0f && d1 < 1e-4f * maxr + 1e-6f, "token by token matches the reference");
+    TEST_ASSERT(d3 < 1e-4f * maxr + 1e-6f, "a 3-row step on a pool matches the reference");
+    spec_batch_scratch_free(&sb);
+    threadpool_destroy(tp);
+    run_state_free_model(&s, &L.cfg, &L.mc);
+    run_state_free_model(&sm, &L.cfg, &L.mc);
+    unload(&L, h);
+}
+
 static void test_mixtral_matches_reference(void) {
     int ran, ran0;
     float lg[V], maxr = 0.0f;
@@ -1348,14 +1545,6 @@ static void meta_arch_i32_array(GGUFHeader *h, const char *suffix, const int32_t
     m->val.array.elem_type = GGUF_VAL_INT32;
     m->val.array.count = (uint64_t)n;
     m->val.array.data = buf;
-}
-
-static void tensor_f32_3d(GGUFHeader *h, const char *name, uint64_t a, uint64_t b, uint64_t c) {
-    tensor_f32(h, name, a, b * c);
-    GGUFTensor *t = find_mut(h, name);
-    t->n_dims = 3;
-    t->dims[1] = b;
-    t->dims[2] = c;
 }
 
 /* Three layers: attention, Mamba-2, latent MoE (attention first, so a wrong
@@ -2381,6 +2570,7 @@ int main(void) {
     RUN_TEST(test_mixtral_matches_reference);
     RUN_TEST(test_mixtral_ffn_applies_each_expert);
     RUN_TEST(test_deepseek2_widened_shared_expert);
+    RUN_TEST(test_deepseek3_split_mla_matches_reference);
     RUN_TEST(test_key_length_head_matches_reference);
     RUN_TEST(test_head_mismatches_refused);
     RUN_TEST(test_bad_kv_head_count_refused);
