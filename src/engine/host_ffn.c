@@ -29,6 +29,22 @@ static int host_ffn_run(void *ud, int layer, float *x, int n) {
     return 0;
 }
 
+/* DvHostFfn.par: fn over [0, n) on the SIMD pool, one chunk per item
+ * (the device's copies are a layer's experts, a few MB each). */
+typedef struct { void (*fn)(void *, int, int); void *arg; } ParJob;
+
+static void par_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const ParJob *j = (const ParJob *)arg;
+    j->fn(j->arg, start, end);
+}
+
+static void host_ffn_par(void *ud, void (*fn)(void *arg, int i0, int i1), void *arg, int n) {
+    HostFfn *h = (HostFfn *)ud;
+    ParJob j = { fn, arg };
+    threadpool_dispatch_chunked(h->tp, par_task, &j, n, 1);
+}
+
 const char *host_ffn_model_ok(const TransformerWeights *w, const MoEConfig *mc) {
     if (!mc || !mc->is_moe) return "not a routed-expert (MoE) model";
     if (!transformer_forward_multi_supported(w, mc) || moe_is_recurrent(mc))
@@ -58,6 +74,11 @@ int host_ffn_init(HostFfn *h, const Config *cfg, const TransformerWeights *w, co
     h->ffn.layers = h->layers;
     h->ffn.run = host_ffn_run;
     h->ffn.ud = h;
+    h->ffn.par = host_ffn_par;
+    const char *sr = getenv("DAVROS_MOE_STREAM_ROWS");
+    h->stream_rows = sr && *sr ? atoi(sr) : -1;
+    if (h->stream_rows < -1) h->stream_rows = -1;
+    h->ffn.stream_rows = &h->stream_rows;
     return 0;
 }
 

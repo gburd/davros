@@ -1247,6 +1247,8 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     CuModel *m = (CuModel *)calloc(1, sizeof(*m));
     if (!m) return NULL;
     m->dev = d; m->cfg = cfg; m->w = w; m->host = host;
+    /* No expert kernels here: the split's prompt steps run the experts on the host. */
+    if (host && host->stream_rows) *host->stream_rows = 0;
     m->n_slots = n_slots; m->max_seq = max_seq; m->max_rows = max_rows;
     m->dim = cfg->dim; m->hidden = cfg->hidden_dim; m->nq = cfg->n_heads; m->nk = cfg->n_kv_heads;
     m->hd = head_width(cfg, mc); m->vocab = cfg->vocab_size;

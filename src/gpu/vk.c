@@ -700,6 +700,13 @@ VkBuf *vk_buf_new(VkCtx *c, size_t bytes, int host_visible) {
      * took 56 ms on an A10G. */
     if (host_visible == VK_BUF_READBACK)
         mt = find_mem(c, req.memoryTypeBits, want | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    /* Host RAM: a host-visible type that is not the device's own memory
+     * (a ReBAR window would put it in VRAM). */
+    for (uint32_t i = 0; host_visible == VK_BUF_HOST && mt < 0 && i < c->mem.memoryTypeCount; i++) {
+        VkMemoryPropertyFlags f = c->mem.memoryTypes[i].propertyFlags;
+        if ((req.memoryTypeBits & (1u << i)) && (f & want) == want && !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            mt = (int)i;
+    }
     if (mt < 0) mt = find_mem(c, req.memoryTypeBits, want);
     if (mt < 0 && !host_visible) mt = find_mem(c, req.memoryTypeBits, 0);
     if (mt < 0) { vkDestroyBuffer(c->dev, b->buf, NULL); free(b); return NULL; }
@@ -911,7 +918,15 @@ int vk_submit_wait(VkCtx *c) {
 }
 
 int vk_submit_wait_spin(VkCtx *c, long long spin_ns) {
-    if (submit(c) != 0) return -1;
+    if (vk_submit_nowait(c) != 0) return -1;
+    return vk_wait_spin(c, spin_ns);
+}
+
+int vk_submit_nowait(VkCtx *c) { return submit(c); }
+
+double vk_now_ns(void) { return now_ns(); }
+
+int vk_wait_spin(VkCtx *c, long long spin_ns) {
     VkResult r = VK_NOT_READY;
     for (double t0 = now_ns(); r == VK_NOT_READY && now_ns() - t0 < (double)spin_ns;)
         r = vkGetFenceStatus(c->dev, c->fence);

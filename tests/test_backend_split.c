@@ -33,7 +33,11 @@
  * every routed-expert layer on the host (--cpu-moe) and of the first half
  * (--n-cpu-moe n/2), against the whole model on the GPU: the median row's
  * logits within 2e-2 (trace_match), the same greedy 32 tokens, less device
- * memory, and the host ran each of its layers once per step.
+ * memory, and the host ran each of its layers once per step. Then the
+ * split with every step streamed (DvHostFfn.stream_rows 1: the host layers'
+ * experts copied to the GPU each step and run there): the GPU's own
+ * kernels on the same weights, so the logits equal the whole model's bit
+ * for bit and the host runs no layer.
  */
 #include "test_harness.h"
 #include <xtc.h>
@@ -273,11 +277,12 @@ static void trace_match(const Trace *a, const Trace *b, const char *what) {
 /* Part 5, the MoE split: the model on vk with the FFN of the routed-expert
  * layers among the first n_first run by the host, against the whole model
  * on vk (a). */
-static void moe_split_case(const DvBackendOps *vk, const Trace *a, size_t whole_b, int n_first) {
+static void moe_split_case(const DvBackendOps *vk, const Trace *a, size_t whole_b, int n_first, int stream) {
     HostFfn h;
     int n = M.config.n_layers;
     TEST_ASSERT(host_ffn_init(&h, &M.config, &M.weights, &M.moe_config, TP, ROWS, n_first) == 0,
                 "the host FFN of the split");
+    h.stream_rows = stream;
     char err[256] = "";
     DvDevice *d = vk->open(dev_index(vk), err, sizeof(err));
     DvPartSpec spec = { 0, n, 2, SEQ, ROWS, &M.moe_config, &h.ffn };
@@ -300,11 +305,23 @@ static void moe_split_case(const DvBackendOps *vk, const Trace *a, size_t whole_
     TEST_ASSERT(nh > 0 && split_b < whole_b, "the split's GPU part holds less than the whole model");
     Trace b = trace(&split);
     char what[64];
-    snprintf(what, sizeof(what), "MoE split (%d host layers) vs GPU", nh);
-    trace_match(a, &b, what);
-    /* One host run per host layer per step: the prefill and DECODE steps. */
-    TEST_ASSERT(h.calls == (unsigned long long)(1 + DECODE) * (unsigned long long)nh,
-                "the host ran each of its layers' FFN once per step");
+    if (stream) {
+        TEST_ASSERT(h.stream_rows == stream, "the part streams the steps it was asked to");
+        TEST_ASSERT(a->ok && b.ok, "both placements ran");
+        if (a->ok && b.ok) {
+            TEST_ASSERT(memcmp(a->prefill, b.prefill, (size_t)2 * V * sizeof(float)) == 0 &&
+                        memcmp(a->decode, b.decode, (size_t)DECODE * V * sizeof(float)) == 0,
+                        "streamed MoE split: logits bit-identical to the whole model on the GPU");
+            TEST_ASSERT(memcmp(a->tokens, b.tokens, sizeof(a->tokens)) == 0, "streamed MoE split: same 32 tokens");
+        }
+        TEST_ASSERT(h.calls == 0, "streamed: the host ran no layer's FFN");
+    } else {
+        snprintf(what, sizeof(what), "MoE split (%d host layers) vs GPU", nh);
+        trace_match(a, &b, what);
+        /* One host run per host layer per step: the prefill and DECODE steps. */
+        TEST_ASSERT(h.calls == (unsigned long long)(1 + DECODE) * (unsigned long long)nh,
+                    "the host ran each of its layers' FFN once per step");
+    }
     trace_free(&b);
     placement_free(&split);
     host_ffn_free(&h);
@@ -324,8 +341,9 @@ static void test_moe_split(const DvBackendOps *vk) {
     size_t whole_b = vk->part_memory(whole.part[0]);
     Trace a = trace(&whole);
     placement_free(&whole);
-    moe_split_case(vk, &a, whole_b, n);
-    moe_split_case(vk, &a, whole_b, n / 2);
+    moe_split_case(vk, &a, whole_b, n, 0);
+    moe_split_case(vk, &a, whole_b, n / 2, 0);
+    moe_split_case(vk, &a, whole_b, n, 1);
     trace_free(&a);
 }
 

@@ -78,6 +78,9 @@ int    vk_list_devices(char *buf, size_t cap);
  * and host-cached where the device offers it, for results the host reads. */
 #define VK_BUF_UPLOAD   1
 #define VK_BUF_READBACK 2
+/* VK_BUF_HOST (3): as VK_BUF_UPLOAD, in host RAM where the device offers
+ * a host-visible type outside its own memory (large staging). */
+#define VK_BUF_HOST     3
 VkBuf *vk_buf_new(VkCtx *c, size_t bytes, int host_visible);
 void   vk_buf_free(VkCtx *c, VkBuf *b);
 uint64_t vk_buf_addr(const VkBuf *b);
@@ -129,6 +132,12 @@ int  vk_submit_wait(VkCtx *c);              /* returns 0, or -1 on device loss /
  * MoE split's per-layer segments): NVIDIA's blocking wait took about 10 ms
  * to return for a 0.3 ms segment (floki, RTX 3070 Ti, driver 595). */
 int  vk_submit_wait_spin(VkCtx *c, long long spin_ns);
+/* vk_submit_wait_spin in two halves, so the thread can work while the
+ * device runs: submit, then (before the next vk_begin) wait. */
+int  vk_submit_nowait(VkCtx *c);
+int  vk_wait_spin(VkCtx *c, long long spin_ns);
+/* The monotonic clock in ns (the module links nothing of libxtc). */
+double vk_now_ns(void);
 
 /* Submit without waiting (2026-11-12). With SYNC_FD fence export
  * (vk_has_fence_fd) *fence_fd is a sync_file that becomes readable when the

@@ -130,11 +130,23 @@ typedef struct {
  * to run(ud, l, x, n), which adds the layer's FFN (norm, router, experts)
  * into x in place, and goes on from that x. run is called on the thread
  * that called begin, inside begin, once per such layer in layer order;
- * it returns 0, or -1 to fail the step (begin then returns -1). */
+ * it returns 0, or -1 to fail the step (begin then returns -1).
+ *
+ * A step of many rows (a prompt chunk) may instead run those layers' FFN
+ * on the device, their router and experts copied from the host's memory
+ * for the step (streamed: what llama.cpp's op offload does for batches of
+ * 32 and more): stream_rows says from how many rows. par(ud, fn, arg, n)
+ * runs fn(arg, i0, i1) over disjoint ranges covering [0, n) on the host's
+ * threads, from the thread that called begin (the copies). */
 typedef struct {
     const unsigned char *layers;   /* [the model's n_layers] 1: the host runs layer l's FFN */
     int  (*run)(void *ud, int layer, float *x, int n);
     void  *ud;
+    void (*par)(void *ud, void (*fn)(void *arg, int i0, int i1), void *arg, int n);
+    /* NULL: never stream. In: 0 never, N >= 1 from N rows, -1 the device
+     * measures where streaming starts to pay; part_create writes what the
+     * part uses (0: never, also for a device that cannot). */
+    int   *stream_rows;
 } DvHostFfn;
 
 /* The layer range a DvPart holds and the batch shape it serves. */
