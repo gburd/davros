@@ -40,9 +40,9 @@ Where AMX runs, the CLI and the server's single-sequence paths take 512-row pass
 floki the pass size made no difference), so the c7i numbers in parentheses are what
 `davros --prompt`, the REPL, `--agent`, a server without `--parallel` and the server's exclusive
 jobs (best_of, mcts, images, `/v1/completions` echo with logprobs) see. The batch core
-(`--parallel N`) keeps `--max-batched-tokens 128`, and `--perplexity` its own 64-row passes. floki's rows are medians of 6 rounds whose load rose from
-1.7 to 6.3 (other agents' jobs; single rounds swung by 2x for all three engines). The branch does
-not change the AVX2 prompt kernels.
+(`--parallel N`) keeps `--max-batched-tokens 128`, and `--perplexity` its own 64-row passes.
+floki's rows are medians of 6 rounds whose load rose from 1.7 to 6.3 (other agents' jobs; single
+rounds swung by 2x for all three engines). The branch does not change the AVX2 prompt kernels.
 
 ## Decode (tokens/s, mean of 6 rounds)
 
