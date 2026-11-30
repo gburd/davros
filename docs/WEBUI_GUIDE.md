@@ -392,7 +392,7 @@ a plain-HTTP client on that port is closed without an answer. The server listens
 by default. `--host ADDR` binds another address: an IPv4 or IPv6 address (`::1`, `[::]`,
 `0.0.0.0`, a LAN address) or a name. An address other machines can reach needs `--api-key`:
 without one the server refuses to start, because every route but `/health`, `/ready` and `/load`
-would be open to the network. Off loopback, run it with `--tls-cert` as well, or the key and every
+would be open to the network. The test is on the address the host resolves to (`0127.0.0.1` is octal for 87.0.0.1, so it needs the key too), and a `host` in the config file counts the same. Off loopback, run it with `--tls-cert` as well, or the key and every
 request cross the network in clear text (the server warns). The key must be an unencrypted PEM file (there is no passphrase prompt);
 keep it mode 0600. The certificate and key are read once at start: restart the server to
 rotate them. A build without OpenSSL refuses `--tls-cert` (see

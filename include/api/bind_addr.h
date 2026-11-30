@@ -8,7 +8,9 @@
  * IPv6 one, bare or in brackets ("::1", "[::]", "fe80::1%eth0"), or a name
  * the resolver knows ("localhost"). bind_addr_parse picks the socket family
  * from the address's form (a name: IPv4, as llama.cpp's default) and says
- * whether only this host can reach the socket. Off loopback the server
+ * whether only this host can reach the socket. The server resolves the
+ * host and parses the numeric address it got again, so its loopback test
+ * is on the address it binds, not on the text. Off loopback the server
  * refuses to start without --api-key: every route but /health, /ready and
  * /load would be open to the network, generation and stored /v1/responses
  * conversations included. Standalone: libc only.

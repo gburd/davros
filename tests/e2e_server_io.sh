@@ -384,11 +384,23 @@ kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 
 # 8. --host: off loopback without --api-key the start is refused; IPv6
 #    loopback serves; a LAN address with a key serves it and wants the key.
-timeout 60 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check --host 0.0.0.0 \
-    > "$TMP/host.log" 2>&1
-rc=$?   # 124 when it started and served instead
-[ "$rc" != 0 ] && grep -q -- "--api-key" "$TMP/host.log" && pass "--host 0.0.0.0 without --api-key is refused (exit $rc)" \
-    || fail "--host 0.0.0.0 without a key: exit $rc"
+#    Each spelling of an address reachable from elsewhere counts: the any
+#    addresses, and "0127.0.0.1", which the resolver reads as octal
+#    (87.0.0.1); and a host from the config file goes the same way.
+for h in 0.0.0.0 :: '[::]' 0127.0.0.1; do
+    timeout 60 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check --host "$h" \
+        > "$TMP/host.log" 2>&1
+    rc=$?   # 124 when it started and served instead
+    [ "$rc" != 0 ] && [ "$rc" != 124 ] && grep -q -- "--api-key" "$TMP/host.log" \
+        && pass "--host $h without --api-key is refused (exit $rc)" || fail "--host $h without a key: exit $rc"
+done
+printf 'host = "0.0.0.0"\n' > "$TMP/host.toml"
+DAVROS_CONFIG="$TMP/host.toml" timeout 60 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off \
+    --no-update-check > "$TMP/host.log" 2>&1
+rc=$?
+[ "$rc" != 0 ] && [ "$rc" != 124 ] && grep -q -- "--api-key" "$TMP/host.log" \
+    && pass "host = 0.0.0.0 in the config file without a key is refused (exit $rc)" \
+    || fail "config-file host without a key: exit $rc"
 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check --host ::1 > "$TMP/server.log" 2>&1 &
 SERVER_PID=$!
 code=000

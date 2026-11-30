@@ -4782,23 +4782,34 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
     /* --host (127.0.0.1 by default). Off loopback every route but /health,
      * /ready and /load is open to the network, so an API key is required
      * there (a refusal, not a warning: a warning in a service log is not
-     * read before the port is reached). Bound here, on the caller's
-     * thread, so a busy port or a bad address is reported synchronously. */
-    BindAddr ba;
+     * read before the port is reached). The test is on the address the
+     * resolver gives, the one the socket binds, not on the text: a name, or
+     * a spelling the resolver reads its own way ("0127.0.0.1" is octal for
+     * 87.0.0.1), is judged by where it binds. When the lookup fails (on
+     * Windows before Winsock is set up) the text decides, and the listen
+     * reports the bad address. Bound here, on the caller's thread, so a
+     * busy port or a bad address is reported synchronously. */
+    BindAddr ba, bound;
     if (bind_addr_parse(ctx->server_config.host, &ba) != 0) {
         fprintf(stderr, "Error: --host %s is not an address\n", ctx->server_config.host);
         tls_ctx_free(ctx);
         (void)xtc_res_attach_net(NULL);
         return TN_ERR_INVALID_ARGS;
     }
-    if (!ba.loopback && !ctx->server_config.auth.api_key) {
-        fprintf(stderr, "Error: --host %s is reachable from other hosts; start with --api-key <key> "
-                        "(clients send Authorization: Bearer <key>), or use --host 127.0.0.1\n", ba.host);
+    char addr[64];
+    if (xtc_dns_resolve(ba.host, port, ba.ipv6 ? XTC_NET_INET6 : XTC_NET_INET, addr, sizeof(addr)) != XTC_OK ||
+        bind_addr_parse(addr, &bound) != 0)
+        bound = ba;
+    if (!bound.loopback && !ctx->server_config.auth.api_key) {
+        int differs = strcmp(ba.host, bound.host) != 0;
+        fprintf(stderr, "Error: --host %s%s%s%s is reachable from other hosts; start with --api-key <key> "
+                        "(clients send Authorization: Bearer <key>), or use --host 127.0.0.1\n",
+                ba.host, differs ? " (" : "", differs ? bound.host : "", differs ? ")" : "");
         tls_ctx_free(ctx);
         (void)xtc_res_attach_net(NULL);
         return TN_ERR_INVALID_CONFIG;
     }
-    if (!ba.loopback && !ctx->tls)
+    if (!bound.loopback && !ctx->tls)
         DLOG_WARN("[API] listening on {} without --tls-cert: the API key and every request cross the "
                   "network in clear text", ba.host);
     xtc_tcp_opts_t to = XTC_TCP_OPTS_INIT;
