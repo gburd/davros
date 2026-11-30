@@ -27,7 +27,8 @@
 #     10 s after the first kill instead of re-arming the watchdog for ever,
 #     and the orphaned device process then exits by itself.
 # Then a device process that dies at every step: after its restart budget
-# (5 a minute) the server exits 70 on its own, as without the flag.
+# (5 restarts a minute; the 6th death) the server exits 70 on its own, as
+# without the flag.
 # Usage: tests/e2e_isolate_engine.sh <model.gguf>
 # E2E_DEVICE: the device (default cpu-isolated: the CPU backend in the child
 # process, so the script needs no GPU). E2E_SERVER_ARGS: extra server flags.
@@ -231,6 +232,9 @@ else
         || fail "give-up: exit code $rc"
     grep -q 'no device is left' "$TMP/server.log" && pass "give-up: the log says why" \
         || fail "give-up: no reason in the log"
+    deaths=$(grep -c 'device process died of signal 6' "$TMP/server.log")
+    [ "$deaths" = 6 ] && pass "give-up: five restarts, exit at the 6th death" \
+        || fail "give-up: exit after $deaths device process deaths, not 6"
     n=$(shm_left "$gpid")
     [ "$n" = 0 ] && pass "give-up: no step buffer left in /dev/shm after exit 70" \
         || fail "give-up: $n step buffers left in /dev/shm after exit 70"

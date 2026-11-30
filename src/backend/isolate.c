@@ -44,6 +44,7 @@
 
 #include <xtc.h>
 #include <xtc_app.h>
+#include <xtc_inject.h>
 #include <xtc_loop.h>
 #include <xtc_orc.h>
 #include <xtc_proc.h>
@@ -749,6 +750,11 @@ static void *iso_call(IsoHdr *h, const void *payload, size_t n, int64_t wait_ns,
     void *r = NULL;
     if (child) {
         h->seq = atomic_fetch_add(&c->seq, 1) + 1;
+        /* NB: safe only because the relay takes call.mu before it destroys a
+         * dead child and exits: a DOWN of the child read above can arrive
+         * only while this holds the mutex, after this reset, so `dead`
+         * cannot be the previous child's. A change to the relay must keep
+         * that order. */
         atomic_store(&c->dead, 0);
         char buf[sizeof(IsoHdr) + sizeof(IsoPartReq) + 64];
         size_t len = iso_frame(buf, sizeof(buf), h, payload, n);
@@ -985,6 +991,9 @@ static void relay_main(void *arg) {
             continue;
         }
         xtc_free(m);
+        /* The child-death decision: a test may hold or fault the relay
+         * here, before anyone learns of the death. */
+        XTC_INJECTION_POINT("davros.isolate.child_down");
         /* The DOWN comes after every reply the child sent (libxtc 2.4). */
         atomic_store(&g_iso.child, (uintptr_t)0);
         atomic_store(&g_iso.call.dead, 1);
@@ -998,7 +1007,7 @@ static void relay_main(void *arg) {
         atomic_fetch_add(&g_iso.restarts, 1);
         xtc_pid_t eng = g_iso.engine ? xtc_atomic_pid_load(g_iso.engine) : XTC_PID_NONE;
         if (!xtc_pid_is_none(eng)) (void)xtc_exit_pid(eng, 1);
-    (void)xtc_notify_signal(g_iso.up);
+        (void)xtc_notify_signal(g_iso.up);
         pthread_mutex_lock(&g_iso.call.mu);   /* the request in flight has seen `dead` */
         pthread_mutex_unlock(&g_iso.call.mu);
         xtc_xproc_destroy(child);
@@ -1027,8 +1036,8 @@ static void *relay_thread(void *arg) {
     atomic_store(&g_iso.down, 1);
     (void)xtc_notify_signal(g_iso.up);
     if (!atomic_load(&g_iso.stopping) && atomic_load(&g_iso.gen) > 0) {
-        DLOG_ERROR("[isolate] the device process failed {} times; no device is left: exiting",
-                   atomic_load(&g_iso.restarts));
+        DLOG_ERROR("[isolate] the device process failed {} times, more than the 5 restarts a minute "
+                   "allows; no device is left: exiting", atomic_load(&g_iso.restarts));
         davros_log_flush();
         _exit(70);
     }

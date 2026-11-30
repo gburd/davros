@@ -269,7 +269,8 @@ void print_usage(const char *prog_name) {
     printf("                      server; running requests get a retryable 503, queued\n");
     printf("                      ones are kept. Each step waits for the device in the\n");
     printf("                      child, so the CPU does not prepare the next step while\n");
-    printf("                      the GPU runs (see CHANGELOG for the cost). One device,\n");
+    printf("                      the GPU runs (see CHANGELOG for the cost). Up to 5\n");
+    printf("                      restarts a minute; a 6th failure exits 70. One device,\n");
     printf("                      decoder models; Linux, macOS and the BSDs.\n");
     printf("  --parallel <N>      Serve up to N chat requests at once, batched into one\n");
     printf("                      forward pass per token (default: 1 = one at a time;\n");
@@ -458,7 +459,8 @@ static int device_item_ok(const char *s, size_t len) {
 
 int device_spec_ok(const char *s) {
     /* cpu-isolated: the CPU backend behind --isolate-engine's child
-     * process, for tests of that path on hosts with no GPU. */
+     * process, for tests of that path on hosts with no GPU. Not
+     * documented: tests only. */
     if (s && strcmp(s, "cpu-isolated") == 0) return 1;
     /* A prefill device (openvino, openvino:NPU, openvino:1) stands alone:
      * it runs prompt chunks beside the CPU, not a range of layers. */
