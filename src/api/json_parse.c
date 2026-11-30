@@ -825,6 +825,17 @@ static TernaryError parse_stream_options(const char **p, ChatRequest *req) {
     return TN_OK;
 }
 
+/* Whether the JSON string at p (its opening quote) has a \u0000 escape,
+ * which parse_string decodes into a NUL that would end the C string early. */
+static int json_string_has_nul(const char *p) {
+    for (p++; *p && *p != '"'; p++) {
+        if (*p != '\\') continue;
+        if (!*++p) return 0;
+        if (*p == 'u' && strncmp(p + 1, "0000", 4) == 0) return 1;
+    }
+    return 0;
+}
+
 /* One structured-output constraint (vLLM): kind "regex" / "grammar" (a
  * string), "choice" (an array of strings, kept as JSON text), or "json" (a
  * schema object or its JSON text, to json_schema). `field` names it in an
@@ -851,6 +862,11 @@ static TernaryError parse_guided(const char **p, ChatRequest *req, const char *k
     int choice = strcmp(kind, "choice") == 0;
     if (choice ? **p != '[' : **p != '"') {
         invalid(req, field, choice ? "choice must be an array of strings" : "regex and grammar must be strings");
+        skip_value(p);
+        return TN_OK;
+    }
+    if (!choice && json_string_has_nul(*p)) {
+        invalid(req, field, "regex and grammar strings cannot contain NUL (write \\x00 in a regex)");
         skip_value(p);
         return TN_OK;
     }

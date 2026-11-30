@@ -504,6 +504,7 @@ static void test_json_parse_structured_outputs(void) {
         "\"structured_outputs\":{\"regex\":\"a\"},\"response_format\":{\"type\":\"json_object\"}",
         "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"schema\":{}}},\"guided_regex\":\"a\"",
         "\"guided_choice\":\"a\"",
+        "\"guided_regex\":\"a\\u0000|b\"",
     };
     char json[512];
     int bad = 0;

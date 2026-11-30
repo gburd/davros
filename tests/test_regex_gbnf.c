@@ -9,6 +9,7 @@
 #include "test_harness.h"
 #include "sampling/gbnf.h"
 #include "sampling/regex_gbnf.h"
+#include "api/grammar_ref.h"
 
 /* 1 when grammar g accepts the whole of s. */
 static int whole(const GbnfGrammar *g, const char *s) {
@@ -61,6 +62,9 @@ static void regex_matches(void) {
     check("[]a]", L("]", "a"), L("b"));
     check("\\s?\\S", L(" x", "x"), L("  ", " "));
     check("\\x41\\u00e9", L("A\xc3\xa9"), L("Ae"));
+    /* Python's octal escapes and its {,n}. */
+    check("\\012|\\01x|[\\101]", L("\n", "\x01x", "A"), L("12", "\n12"));
+    check("a{,2}b{,}", L("", "aa", "abbb"), L("aaa", "a{,2}"));
 }
 
 static void refused(const char *pattern, const char *want) {
@@ -91,6 +95,7 @@ static void regex_refusals(void) {
     refused("x{5000}", "above 2000");
     refused("\\q", "escape \\q");
     refused("a{1}{2}", "quantifier on a quantifier");
+    refused("\\400", "above \\377");
 }
 
 static void choices(void) {
@@ -107,6 +112,10 @@ static void choices(void) {
     free(text);
     TEST_ASSERT(choice_to_gbnf(list, 0, err, sizeof(err)) == NULL && strstr(err, "1 to"),
                 "an empty list is refused");
+    /* A NUL inside a choice would cut it short as a C string. */
+    GrammarRef *nul = grammar_ref_from_choices("[\"a\\u0000b\"]", err, sizeof(err));
+    TEST_ASSERT(nul == NULL && strstr(err, "NUL"), "a choice holding NUL is refused");
+    grammar_ref_release(nul);
 }
 
 int main(void) {

@@ -11,9 +11,10 @@
  * is (an optional leading ^ and trailing $ say the same). Supported: a
  * literal character (UTF-8), ".", character classes [...] and [^...] with
  * ranges, the escapes \d \D \w \W \s \S (ASCII, as Python's re.ASCII), \t
- * \n \r \f \v \0 \xHH \uHHHH and an escaped punctuation character,
- * groups (...) and (?:...), alternation |, and the greedy quantifiers *
- * + ? {m} {m,} {m,n}. "." matches any character but a newline.
+ * \n \r \f \v \xHH \uHHHH, octal \0, \0N, \0NN and \NNN, and an escaped
+ * punctuation character, groups (...) and (?:...), alternation |, and the
+ * greedy quantifiers * + ? {m} {m,} {m,n} {,n}. "." matches any character
+ * but a newline.
  *
  * Refused with an error naming the feature (the server answers 400): lazy
  * and possessive quantifiers (*? +?), lookahead and lookbehind, named

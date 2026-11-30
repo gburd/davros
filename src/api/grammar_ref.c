@@ -52,15 +52,16 @@ GrammarRef *grammar_ref_from_choices(const char *choices_json, char *err, size_t
     char jerr[128];
     JsonValue *v = json_value_parse(choices_json, strlen(choices_json), NULL, jerr, sizeof(jerr));
     const char **list = v && v->type == JV_ARR && v->n > 0 ? (const char **)calloc((size_t)v->n, sizeof(char *)) : NULL;
-    int ok = list != NULL;
+    int ok = list != NULL, nul = 0;
     for (int i = 0; ok && i < v->n; i++) {
-        ok = v->v[i].type == JV_STR;
+        ok = v->v[i].type == JV_STR && !(nul = strlen(v->v[i].s) != v->v[i].len);
         list[i] = ok ? v->v[i].s : NULL;
     }
     char *text = ok ? choice_to_gbnf(list, v->n, err, err_size) : NULL;
     if (!ok && err && err_size)
-        snprintf(err, err_size, v && v->type == JV_ARR && v->n == 0 ? "choice is an empty list"
-                                                                   : "choice must be an array of strings");
+        snprintf(err, err_size, nul ? "choice strings cannot contain NUL"
+                                : v && v->type == JV_ARR && v->n == 0 ? "choice is an empty list"
+                                                                      : "choice must be an array of strings");
     free(list);
     json_value_free(v);
     return text ? grammar_ref_from_gbnf(text, err, err_size) : NULL;

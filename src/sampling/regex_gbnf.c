@@ -96,6 +96,17 @@ static int rx_utf8(Rx *r, unsigned *cp) {
     return 1;
 }
 
+/* Up to n more octal digits after the first one, d0 (Python's \0, \01 and
+ * \012; a three-digit \NNN). Fails above \377, as Python does. */
+static int octal_digits(Rx *r, unsigned d0, int n, unsigned *cp) {
+    unsigned v = d0;
+    for (int i = 0; i < n && r->p < r->end && *r->p >= '0' && *r->p <= '7'; i++)
+        v = v * 8 + (unsigned)(*r->p++ - '0');
+    if (v > 0377) return rx_fail(r, "an octal escape above \\377");
+    *cp = v;
+    return 1;
+}
+
 static int hex_digits(Rx *r, int n, unsigned *cp) {
     unsigned v = 0;
     for (int i = 0; i < n; i++) {
@@ -138,7 +149,7 @@ static int rx_escape_char(Rx *r, unsigned *cp) {
     case 'r': *cp = '\r'; return 1;
     case 'f': *cp = '\f'; return 1;
     case 'v': *cp = '\v'; return 1;
-    case '0': *cp = 0; return 1;
+    case '0': return octal_digits(r, 0, 2, cp);
     case 'x': return hex_digits(r, 2, cp);
     case 'u': return hex_digits(r, 4, cp);
     case 'b': case 'B': r->p--; return rx_fail(r, "unsupported: word boundary \\%c", c);
@@ -148,6 +159,11 @@ static int rx_escape_char(Rx *r, unsigned *cp) {
     case 'p': case 'P': r->p--; return rx_fail(r, "unsupported: Unicode property \\%c", c);
     default: break;
     }
+    /* Three octal digits are a character, as in Python; anything shorter
+     * after 1-9 is a group reference. */
+    if (c >= '1' && c <= '7' && r->p + 1 < r->end && r->p[0] >= '0' && r->p[0] <= '7' && r->p[1] >= '0' &&
+        r->p[1] <= '7')
+        return octal_digits(r, (unsigned)(c - '0'), 2, cp);
     if (c >= '1' && c <= '9') { r->p--; return rx_fail(r, "unsupported: backreference \\%c", c); }
     if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
         r->p--;
@@ -205,9 +221,9 @@ static int rx_class(Rx *r) {
     return 1;
 }
 
-/* {m}, {m,}, {m,n}: r->p at '{'. Returns 1 after writing it, 0 on a
- * failure, -1 when the braces are not a count (then they are literal, as
- * in Python's re). */
+/* {m}, {m,}, {m,n}, and {,n} and {,} with m 0: r->p at '{'. Returns 1
+ * after writing it, 0 on a failure, -1 when the braces are not a count
+ * (then they are literal, as in Python's re: {}, {x}, {1, 3}). */
 static int rx_braces(Rx *r) {
     const char *q = r->p + 1;
     long m = -1, n = -1;
@@ -219,7 +235,8 @@ static int rx_braces(Rx *r) {
         q++;
         if (q < r->end && *q >= '0' && *q <= '9') { n = strtol(q, &e, 10); q = e; }
     }
-    if (q >= r->end || *q != '}' || m < 0) return -1;
+    if (q >= r->end || *q != '}' || (m < 0 && !comma)) return -1;
+    if (m < 0) m = 0;
     if (!comma) n = m;
     if (m > 2000 || n > 2000) return rx_fail(r, "a count above 2000");
     if (comma && n >= 0 && n < m) return rx_fail(r, "{m,n} with n < m");
