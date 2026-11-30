@@ -215,12 +215,14 @@ void moe_stream_report(const TransformerWeights *w, const char *what) {
     expert_cache_stats(c, &st);
     const uint64_t asks = st.hits + st.misses + st.waits + st.fallbacks;
     const double mib = (double)st.read_bytes / (1u << 20);
+    const uint64_t reads = st.misses + st.prefetched;
     fprintf(stderr, "[expert-stream] %s: %llu experts asked, %.1f%% hits, %llu read and %llu "
-                    "read ahead (%.0f MiB, %.0f MiB/s per read), %llu from the mapping, %llu "
-                    "evicted, %.2f s waiting\n",
+                    "read ahead (%.0f MiB; %.1f ms per expert read, %.0f MiB/s while waiting), "
+                    "%llu from the mapping, %llu evicted, %.2f s waiting\n",
             what, (unsigned long long)asks, asks ? 100.0 * (double)st.hits / (double)asks : 0.0,
             (unsigned long long)st.misses, (unsigned long long)st.prefetched, mib,
-            st.read_ns > 0 ? mib / ((double)st.read_ns / 1e9) : 0.0,
+            reads ? (double)st.read_ns / 1e6 / (double)reads : 0.0,
+            st.wait_ns > 0 ? mib / ((double)st.wait_ns / 1e9) : 0.0,
             (unsigned long long)st.fallbacks, (unsigned long long)st.evictions,
             (double)st.wait_ns / 1e9);
 }
