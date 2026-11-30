@@ -14,8 +14,10 @@
 #     (DAVROS_TEST_OTLP_RESOLVE_DELAY), requests are still served at once,
 #     /health answers within 0.5 s throughout, the server's loop never
 #     stalls, davros_otlp_spans_dropped_total counts the lost spans, and
-#     with three batches of spans queued SIGTERM still exits 0 within 5 s
-#     (the last flush is bounded as a whole, not per batch).
+#     SIGTERM still exits 0 within 5 s;
+#   - with a collector that accepts and never answers (each batch waits out
+#     its 2 s) and 400 spans queued behind it, SIGTERM exits 0 within 5 s:
+#     the last flush is bounded as a whole, not 2 s per batch.
 # Usage: tests/e2e_otlp.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_otlp.sh <model.gguf>}"
@@ -176,14 +178,26 @@ for _ in $(seq 1 80); do
 done
 [ "${dr:-0}" -ge 1 ] && pass "the lost span is counted (davros_otlp_spans_dropped_total $dr)" \
     || fail "dropped metric '$dr'"
-# Three batches' worth of spans (refused requests are spans too): a flush
-# of 3 s per batch would hold the shutdown for 9 s or more.
-for _ in $(seq 1 150); do
+stop_server "slow collector lookup" 5
+grep -q 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|runtime error:' "$TMP/server2.log" &&
+    fail "sanitizer report in the server log"
+
+# A collector that takes connections and never answers: every batch waits
+# out its 2 s, and spans queue up behind it (refused requests are spans
+# too). A last flush of 2 s per batch would hold SIGTERM for 8 s or more.
+python3 -c 'import socket, sys, time
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(1024); time.sleep(600)' "$SINK_PORT" &
+SINK_PID=$!
+sleep 0.5
+start_server "$TMP/server3.log"
+for _ in $(seq 1 400); do
     curl -s -o /dev/null -m 5 -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
         -H "Content-Type: application/json" -d '{"messages":"not a list"}'
 done
-stop_server "slow collector, 150 spans queued" 5
-grep -q 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|runtime error:' "$TMP/server2.log" &&
+stop_server "silent collector, 400 spans queued" 5
+kill "$SINK_PID"; wait "$SINK_PID" 2>/dev/null; SINK_PID=
+grep -q 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|runtime error:' "$TMP/server3.log" &&
     fail "sanitizer report in the server log"
 
 echo
