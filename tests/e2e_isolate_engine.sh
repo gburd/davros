@@ -11,7 +11,10 @@
 #   - /v1/config counts the device process's restarts;
 #   - /health and /ready answer 200 afterwards;
 #   - the log names how the device process died;
-#   - SIGTERM drains and the process exits 0.
+#   - SIGTERM drains and the process exits 0;
+#   - no shared step buffer is left in /dev/shm under the server's pid, while
+#     it serves (so a SIGKILL leaves none either), after SIGTERM and after
+#     the give-up below; one a dead server left is removed at start-up.
 # Then a device process that dies at every step: after its restart budget
 # (5 a minute) the server exits 70 on its own, as without the flag.
 # Usage: tests/e2e_isolate_engine.sh <model.gguf>
@@ -72,11 +75,16 @@ stop_server() {  # stop_server <what>: SIGTERM, expect exit 0
 
 restarts() { curl -s "http://127.0.0.1:$PORT/v1/config" | sed -n 's/.*"isolate_engine":{"on":true,"restarts":\([0-9]*\).*/\1/p'; }
 
+# The shared step buffers of server pid $1 still named in /dev/shm (Linux
+# lists POSIX shared memory there; elsewhere the check is skipped).
+shm_left() { [ -d /dev/shm ] && find /dev/shm -maxdepth 1 -name "davros-iso-$1-*" | wc -l || echo 0; }
+
 one_fault() {  # one_fault <fault> <log pattern> [extra flags]
     local f=$1 pat=$2; shift 2
     start_server "$f" "$@" || { fail "$f: server did not start"; tail -20 "$TMP/server.log"; return; }
     grep -q 'runs in process' "$TMP/server.log" && pass "$f: the device module runs in a child process" \
         || fail "$f: no device process line"
+    local spid=$SERVER_PID
     chat 'Tell a long story. @@davros-crash-engine@@' 64 "$TMP/a" ',"ignore_eos":true' &
     local A=$!
     sleep 0.3
@@ -103,10 +111,28 @@ one_fault() {  # one_fault <fault> <log pattern> [extra flags]
     [ "$h" = 200 ] && [ "$rd" = 200 ] && pass "$f: /health and /ready are 200" || fail "$f: health $h ready $rd"
     grep -q "$pat" "$TMP/server.log" && pass "$f: the log says how the device process ended" \
         || { fail "$f: no '$pat' in the log"; grep isolate "$TMP/server.log" | head -5; }
+    local n; n=$(shm_left "$spid")
+    [ "$n" = 0 ] && pass "$f: no step buffer named in /dev/shm while serving, after the restart" \
+        || fail "$f: $n step buffers named in /dev/shm while serving"
     stop_server "$f"
+    n=$(shm_left "$spid")
+    [ "$n" = 0 ] && pass "$f: no step buffer left in /dev/shm after SIGTERM" \
+        || fail "$f: $n step buffers left in /dev/shm after SIGTERM"
 }
 
+# A step buffer a dead server left (pid of a finished process) is removed
+# when the next server starts its device process.
+if [ -d /dev/shm ]; then
+    sleep 0 & dead=$!; wait $dead
+    : > "/dev/shm/davros-iso-$dead-7"
+fi
+
 one_fault child-abort 'device process died of signal 6'
+if [ -n "${dead:-}" ]; then
+    [ ! -e "/dev/shm/davros-iso-$dead-7" ] && grep -q 'removed [0-9]* shared step buffer' "$TMP/server.log" \
+        && pass "start-up removes a step buffer a dead server left in /dev/shm" \
+        || { fail "start-up left /dev/shm/davros-iso-$dead-7"; rm -f "/dev/shm/davros-iso-$dead-7"; }
+fi
 one_fault child-segv 'device process died of signal 11'
 one_fault child-hang 'killing the device process' --step-timeout 3
 
@@ -123,11 +149,15 @@ for _ in $(seq 1 120); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.25
 if kill -0 "$SERVER_PID" 2>/dev/null; then
     fail "give-up: the server is still running after 6 device process crashes"
 else
+    gpid=$SERVER_PID
     wait "$SERVER_PID"; rc=$?; SERVER_PID=
     [ "$rc" = 70 ] && pass "give-up: the server exits 70 once the device process's budget is spent" \
         || fail "give-up: exit code $rc"
     grep -q 'no device is left' "$TMP/server.log" && pass "give-up: the log says why" \
         || fail "give-up: no reason in the log"
+    n=$(shm_left "$gpid")
+    [ "$n" = 0 ] && pass "give-up: no step buffer left in /dev/shm after exit 70" \
+        || fail "give-up: $n step buffers left in /dev/shm after exit 70"
 fi
 if grep -q 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|runtime error:' "$TMP/server.log"; then
     fail "sanitizer report in the server log"

@@ -57,6 +57,8 @@
 #include <string.h>
 
 #if !defined(_WIN32)
+#include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -168,7 +170,6 @@ static int iso_model_load(IsoModel *m, const IsoSpawn *sp, char *err, size_t cap
 /* ── Shared step buffers ─────────────────────────────────────────────── */
 
 typedef struct {
-    int     fd;
     void   *base;
     size_t  bytes;
     /* views into base */
@@ -201,37 +202,85 @@ static size_t iso_shm_layout(IsoShm *s, int max_rows, int dim, int vocab) {
 
 /* A POSIX shared-memory object both processes map. The child is already
  * running when a part is created, and the xproc channel passes no fds
- * (libxtc gap G2), so the child opens it by name; the parent unlinks the
- * name once the child has it mapped, and the mapping lives on. */
-static int iso_shm_create(IsoShm *s, size_t bytes, char *name, size_t name_cap) {
+ * (libxtc gap G2), so the child opens it by name. A name lives only until
+ * that child has the object mapped: the child unlinks it right after it
+ * opens it, and the parent once the child's create has answered (the
+ * child may have died before it opened it). The next child gets a new
+ * object under a new name (iso_shm_renew). So nothing stays in /dev/shm
+ * when the server dies, whichever way. */
+
+/* A new object of `bytes` under a fresh name (into name); its fd, or -1. */
+static int iso_shm_open_new(size_t bytes, char *name, size_t name_cap) {
     static atomic_int seq;
     snprintf(name, name_cap, "/davros-iso-%ld-%d", (long)getpid(), atomic_fetch_add(&seq, 1));
     int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
-    if (fd < 0) return -1;
+    if (fd < 0) {
+        name[0] = '\0';
+        return -1;
+    }
     if (ftruncate(fd, (off_t)bytes) != 0) {
         close(fd);
         shm_unlink(name);
+        name[0] = '\0';
         return -1;
     }
+    return fd;
+}
+
+static int iso_shm_create(IsoShm *s, size_t bytes, char *name, size_t name_cap) {
+    int fd = iso_shm_open_new(bytes, name, name_cap);
+    if (fd < 0) return -1;
     void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
     if (p == MAP_FAILED) {
-        close(fd);
         shm_unlink(name);
+        name[0] = '\0';
         return -1;
     }
-    s->fd = fd;
     s->base = p;
     s->bytes = bytes;
     return 0;
 }
 
+/* For the next child: a new object under a new name, holding what s's
+ * old one held, mapped where the old one was (MAP_FIXED swaps the pages in
+ * one step), so every view into s->base stays valid and reads the same.
+ * The copy matters for the output: the batch core may still be reading
+ * the last step's logits when a restart gets here; and for the inputs a
+ * step wrote just before the death, which the new child then runs. NB:
+ * hold g_iso.shm_mu, which px_begin holds while it writes the inputs. */
+static int iso_shm_renew(IsoShm *s, char *name, size_t name_cap) {
+    int fd = iso_shm_open_new(s->bytes, name, name_cap);
+    if (fd < 0) return -1;
+    void *tmp = mmap(NULL, s->bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (tmp == MAP_FAILED) {
+        close(fd);
+        shm_unlink(name);
+        name[0] = '\0';
+        return -1;
+    }
+    memcpy(tmp, s->base, s->bytes);
+    munmap(tmp, s->bytes);
+    void *p = mmap(s->base, s->bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) {
+        /* The same fd mapped a moment ago; if it fails now, what is left
+         * at s->base is unknown, and the batch core reads it. */
+        DLOG_ERROR("[isolate] cannot map the step buffers again: exiting");
+        davros_log_flush();
+        _exit(70);
+    }
+    return 0;
+}
+
+/* The child's side: maps the object and unlinks its name. */
 static int iso_shm_attach(IsoShm *s, const char *name, size_t bytes) {
     int fd = shm_open(name, O_RDWR, 0600);
     if (fd < 0) return -1;
+    (void)shm_unlink(name);
     void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (p == MAP_FAILED) return -1;
-    s->fd = -1;
     s->base = p;
     s->bytes = bytes;
     return 0;
@@ -239,9 +288,32 @@ static int iso_shm_attach(IsoShm *s, const char *name, size_t bytes) {
 
 static void iso_shm_free(IsoShm *s) {
     if (s->base) munmap(s->base, s->bytes);
-    if (s->fd >= 0) close(s->fd);
     memset(s, 0, sizeof(*s));
-    s->fd = -1;
+}
+
+/* Removes the objects a server killed between a create and its child's
+ * open left behind: /davros-iso-<pid>-<n> whose pid is gone. Only where
+ * shared memory is a directory (Linux /dev/shm); elsewhere nothing lists
+ * the objects. */
+static void iso_shm_sweep(void) {
+    DIR *dir = opendir("/dev/shm");
+    if (!dir) return;
+    int removed = 0;
+    struct dirent *e;
+    while ((e = readdir(dir)) != NULL) {
+        long pid = 0;
+        int k = 0;
+        char extra;
+        if (sscanf(e->d_name, "davros-iso-%ld-%d%c", &pid, &k, &extra) != 2 || pid <= 0) continue;
+        if (pid == (long)getpid() || kill((pid_t)pid, 0) == 0 || errno != ESRCH) continue;
+        char name[300];
+        snprintf(name, sizeof(name), "/%s", e->d_name);
+        if (shm_unlink(name) == 0) removed++;
+    }
+    closedir(dir);
+    if (removed)
+        DLOG_INFO("[isolate] removed {} shared step buffer{} a stopped server left in /dev/shm", removed,
+                  removed == 1 ? "" : "s");
 }
 
 /* ── Frames ──────────────────────────────────────────────────────────── */
@@ -573,6 +645,7 @@ struct DvDevice {
  * and its mapping, which outlives the child. */
 struct DvPart {
     int          used, handle, dev;
+    int          live;           /* created; a replay re-creates it (table_mu) */
     IsoPartReq   req;
     IsoShm       shm;
     size_t       memory;
@@ -622,8 +695,10 @@ static struct {
     DvDevice            dev[ISO_MAX_DEVS];
     DvPart              part[ISO_MAX_PARTS];
     pthread_mutex_t     table_mu; /* dev[] and part[] */
+    pthread_mutex_t     shm_mu;   /* a step's input writes against a replay's copy of the mapping */
     DvBackendOps        ops;
-} g_iso = { .call = { .mu = PTHREAD_MUTEX_INITIALIZER }, .table_mu = PTHREAD_MUTEX_INITIALIZER };
+} g_iso = { .call = { .mu = PTHREAD_MUTEX_INITIALIZER }, .table_mu = PTHREAD_MUTEX_INITIALIZER,
+            .shm_mu = PTHREAD_MUTEX_INITIALIZER };
 
 /* Sends a request and waits for its reply (wait_ns; < 0: until the reply
  * or the child's death), from any thread but the relay's loop. Returns
@@ -783,13 +858,23 @@ static int relay_replay(xtc_xproc_t *child) {
     }
     for (int p = 0; rc == 0 && p < ISO_MAX_PARTS; p++) {
         DvPart *pt = &g_iso.part[p];
-        if (!pt->used) continue;
+        if (!pt->live) continue;   /* still being created or freed: not on the new child */
         IsoHdr h;
         memset(&h, 0, sizeof(h));
         h.op = ISO_PART_CREATE;
         h.handle = p;
         h.val[0] = pt->dev;
+        pthread_mutex_lock(&g_iso.shm_mu);
+        int sr = iso_shm_renew(&pt->shm, pt->req.shm_name, sizeof(pt->req.shm_name));
+        pthread_mutex_unlock(&g_iso.shm_mu);
+        if (sr != 0) {
+            snprintf(err, sizeof(err), "cannot create the step buffers again (shm_open)");
+            rc = -1;
+            break;
+        }
         rc = relay_request(child, &h, &pt->req, sizeof(pt->req), err, sizeof(err));
+        (void)shm_unlink(pt->req.shm_name);   /* the child has it mapped, or never will */
+        pt->req.shm_name[0] = '\0';
         if (rc == 0 && pt->attn != DV_ATTN_HEAD) {
             memset(&h, 0, sizeof(h));
             h.op = ISO_SET_ATTN;
@@ -1028,7 +1113,6 @@ static DvPart *px_part_create(DvDevice *d, const Config *cfg, const TransformerW
     pthread_mutex_unlock(&g_iso.table_mu);
     p->handle = i;
     p->dev = d->handle;
-    p->shm.fd = -1;
     IsoPartReq *pr = &p->req;
     *pr = (IsoPartReq){ spec->l0, spec->l1, spec->n_slots, spec->max_seq, spec->max_rows, spec->mc != NULL,
                         cfg->seq_len, cfg->rope_layout, "", 0 };
@@ -1042,22 +1126,28 @@ static DvPart *px_part_create(DvDevice *d, const Config *cfg, const TransformerW
     pr->shm_bytes = (int64_t)bytes;
     p->last = spec->l1 == cfg->n_layers;
     p->n_rows = 0;
-    if (px_part_send(p, err, err_cap) != 0) {
+    int rc = px_part_send(p, err, err_cap);
+    (void)shm_unlink(pr->shm_name);   /* the child has it mapped, or never will */
+    pr->shm_name[0] = '\0';
+    if (rc != 0) {
         iso_shm_free(&p->shm);
-        shm_unlink(pr->shm_name);
         p->used = 0;
         return NULL;
     }
-    /* The name stays for the next child to open: shm_unlink at free. */
+    pthread_mutex_lock(&g_iso.table_mu);
+    p->live = 1;
+    pthread_mutex_unlock(&g_iso.table_mu);
     return p;
 }
 
 static void px_part_free(DvPart *p) {
     if (!p) return;
     IsoHdr h;
+    pthread_mutex_lock(&g_iso.table_mu);   /* no replay copies the mapping after this */
+    p->live = 0;
+    pthread_mutex_unlock(&g_iso.table_mu);
     (void)iso_simple(ISO_PART_FREE, p->handle, NULL, 0, &h, NULL, 0);
     iso_shm_free(&p->shm);
-    shm_unlink(p->req.shm_name);
     pthread_mutex_lock(&g_iso.table_mu);
     p->used = 0;
     pthread_mutex_unlock(&g_iso.table_mu);
@@ -1073,14 +1163,16 @@ static int px_begin(DvPart *p, const DvStep *s, int *fence_fd) {
     *fence_fd = -1;
     p->failed = 1;
     if (!s || s->n < 1 || s->n > p->req.max_rows) return -1;
+    if (!s->tokens && !s->x) return -1;
     int n = s->n;
     IsoShm *m = &p->shm;
+    pthread_mutex_lock(&g_iso.shm_mu);
     if (s->tokens) memcpy(m->tokens, s->tokens, (size_t)n * sizeof(int));
-    else if (s->x) memcpy(m->x, s->x, (size_t)n * (size_t)g_iso.spawn.dim * sizeof(float));
-    else return -1;
+    else memcpy(m->x, s->x, (size_t)n * (size_t)g_iso.spawn.dim * sizeof(float));
     memcpy(m->pos, s->pos, (size_t)n * sizeof(int));
     memcpy(m->slot, s->slot, (size_t)n * sizeof(int));
     if (s->want) memcpy(m->want, s->want, (size_t)n);
+    pthread_mutex_unlock(&g_iso.shm_mu);
     IsoHdr h;
     memset(&h, 0, sizeof(h));
     h.op = ISO_BEGIN;
@@ -1185,6 +1277,7 @@ const DvBackendOps *dv_isolate_start(const char *name, const DvIsolateModel *m, 
         return NULL;
     }
     g_iso.started = 1;
+    iso_shm_sweep();
     IsoSpawn *sp = &g_iso.spawn;
     memset(sp, 0, sizeof(*sp));
     snprintf(sp->model_path, sizeof(sp->model_path), "%s", m->model_path);
