@@ -10,7 +10,8 @@
  * test-modules/ and sets DAVROS_BACKEND_PATH) are refused with a message
  * naming what differs, and one built with this tree (davros-fakeok.so)
  * loads, as does one of the oldest ABI the host loads (davros-fakeold.so,
- * its missing ops absent); one of that ABI from another build
+ * its missing ops absent), and one of the previous ABI with a table as
+ * long as this host's (davros-fakeprev.so); one of that ABI from another build
  * (davros-fakeoldid.so) is refused naming the build. The search skips relative DAVROS_BACKEND_PATH entries and goes on
  * past a module that does not load or refuses the host. With a model (DAVROS_TEST_MODEL or
  * models/smollm2-q8_0.gguf), a CPU part holding every layer gives the bits
@@ -102,6 +103,14 @@ static void test_loader(void) {
     TEST_ASSERT(old && dv_device_host_memory(old, NULL) == 0, "its missing device_host_memory op: 0");
     TEST_ASSERT(old && !dv_op_has(old, device_free) && dv_device_free(old, NULL) == 0,
                 "its missing device_free op: 0 (not known)");
+    /* A module of the previous ABI whose table is as long as this host's
+     * (ABI 11 grew only DvHost, so an ABI 10 module's table is): it
+     * accepts this host and loads. */
+    err[0] = '\0';
+    const DvBackendOps *prev = dv_backend_load("fakeprev", err, sizeof(err));
+    TEST_ASSERT(prev != NULL && prev->abi == DV_BACKEND_ABI - 1 && prev->size == sizeof(DvBackendOps),
+                "a module of the previous ABI with a full-length table loads");
+    if (!prev) printf("  previous ABI, full table: %s\n", err);
     /* One of that ABI from another build refuses both offers; the reason
      * reported is the build, not "built for backend ABI <min>". */
     err[0] = '\0';

@@ -14,7 +14,10 @@
  *         size, which the host must not see;
  *   oldid: built for DV_BACKEND_ABI_MIN by another davros version: it
  *         refuses this host's ABI for the ABI, and the older ABI for the
- *         build, which is the reason the host must report.
+ *         build, which is the reason the host must report;
+ *   prev: built for DV_BACKEND_ABI - 1 with a table as long as this
+ *         host's, as a module of an ABI whose successor grew only DvHost
+ *         (ABI 10 against 11) has; its entry accepts the newer host.
  * The size, id and ok modules check the host the way a real module does
  * (dv_host_refused).
  */
@@ -27,6 +30,7 @@
 #define FAKE_ok   4
 #define FAKE_old  5
 #define FAKE_oldid 6
+#define FAKE_prev 7
 
 #if FAKE_KIND == FAKE_abi
 static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI + 1, .name = "fakeabi" };
@@ -39,6 +43,8 @@ static size_t past_table_free(const DvDevice *d) { (void)d; return 12345; }
 static const DvBackendOps g_ops = { .size = (uint32_t)DV_BACKEND_OPS_MIN_SIZE, .abi = DV_BACKEND_ABI_MIN,
                                     .name = "fakeold", .device_driver = past_table,
                                     .device_free = past_table_free };
+#elif FAKE_KIND == FAKE_prev
+static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI - 1, .name = "fakeprev" };
 #else
 static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI, .name = "fake" };
 #endif
@@ -73,6 +79,14 @@ const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi, char 
         return NULL;
     }
 #endif
+    (void)mine;
+    return &g_ops;
+#elif FAKE_KIND == FAKE_prev
+    /* That ABI's dv_host_refused: its own ABI or a newer host. */
+    if (abi < DV_BACKEND_ABI - 1 || !host || host->abi < DV_BACKEND_ABI - 1) {
+        snprintf(err, err_cap, "built for backend ABI %d, this davros has %u", DV_BACKEND_ABI - 1, (unsigned)abi);
+        return NULL;
+    }
     (void)mine;
     return &g_ops;
 #else

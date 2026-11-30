@@ -37,6 +37,16 @@
   requests' spans and could take 2 s per batch, and the plants for a dropped reply and for
   unescaped JSON passed every test. Each now has a test that fails without its fix.
 
+### 2026-11-30 — The backend loader refused a module of the previous ABI with a full-length table
+
+- `check_module` accepted an older module only when its ops table was shorter than the
+  host's: true while every bump appended ops. ABI 11 grew only `DvHost`, so an ABI 10 module's
+  table has the same size and was refused ("rebuild the module"), against backend.h's promise
+  and the CHANGELOG.
+- Fix: `size <= sizeof(DvBackendOps)` for an older ABI; a fake module of `DV_BACKEND_ABI - 1`
+  with a full table (`davros-fakeprev.so`) in test_backend_load, so later bumps that append ops
+  cannot hide the case again.
+
 ### 2026-11-29 — e2e_multi_gpu compared a mixed Iris Xe + RTX split with one device's text
 
 - On floki (Iris Xe + RTX 3070 Ti) e2e_multi_gpu failed 2-4 of 12 checks, on master too. Two
