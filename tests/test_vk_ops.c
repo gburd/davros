@@ -16,8 +16,9 @@
  * past 16 rows on the 16-row pass, 2026-11-29), and batch invariance: a
  * row's output is the same bits whichever of them ran it, alone or with
  * 15 or 63 other rows (2026-11-15). matmul_q8, the tiled integer-dot
- * matmul for longer Q8_0 steps (2026-11-29), against the same reference
- * and for batch invariance across step sizes.
+ * matmul for longer Q8_0 steps (2026-11-29), and matmul_q8_cm, its int8
+ * cooperative-matrix form (2026-11-30), against the same reference and for
+ * batch invariance across step sizes.
  * Trellis codes (2026-11-23): trellis_rht against tr_rht (same bits),
  * trellis_mv against tr_matmul (float tolerance, and the same bits for a
  * row alone or with 15 others), trellis_dq against tr_decode_row (within
@@ -332,6 +333,39 @@ static void test_matmul_q8(VkCtx *vk, VkPipe *pq) {
     free(o70); free(o200);
     vk_pipe_free(vk, pm);
 }
+/* matmul_q8_cm (2026-11-30, int8 cooperative matrices), with vk_model.c's
+ * shape (128 input rows by 64 weight rows in 8 subgroups, two blocks a
+ * stage) and a second one (64 x 128, TM 2): against the reference at
+ * shapes with partial tiles and an odd number of blocks, and batch
+ * invariance as for matmul_q8. */
+static void test_matmul_q8_cm_shape(VkCtx *vk, VkPipe *pq, const uint32_t spec[6]) {
+    VkPipe *pm = vk_pipe_new(vk, VKS_MATMUL_Q8_CM, VKS_MATMUL_Q8_CM_LEN, sizeof(PMatmul), spec, 6);
+    TEST_ASSERT(pm != NULL, "matmul_q8_cm pipeline");
+    if (!pm) return;
+    uint32_t in_rows = spec[1] * spec[3] * 16, w_rows = spec[2] * spec[4] * 16;
+    static const int sh[][3] = { { 96, 70, 17 }, { 1056, 33, 65 }, { 2048, 130, 200 }, { 160, 257, 129 } };
+    char what[128];
+    for (size_t s = 0; s < sizeof(sh) / sizeof(sh[0]); s++)
+        for (int acc = 0; acc < 2; acc++) {
+            double e = run_q8(vk, pq, pm, w_rows, in_rows, sh[s][0], sh[s][1], sh[s][2], acc, 99u + (uint32_t)s, NULL);
+            snprintf(what, sizeof(what), "matmul_q8_cm %ux%u n=%d d=%d rows=%d%s: rel L2 %.1e", in_rows, w_rows,
+                     sh[s][0], sh[s][1], sh[s][2], acc ? " acc" : "", e);
+            TEST_ASSERT(e < 1e-4, what);
+        }
+    int n = 1056, d = 130;
+    float *o70 = (float *)malloc((size_t)70 * d * 4), *o200 = (float *)malloc((size_t)200 * d * 4);
+    run_q8(vk, pq, pm, w_rows, in_rows, n, d, 70, 0, 5151u, o70);
+    run_q8(vk, pq, pm, w_rows, in_rows, n, d, 200, 0, 5151u, o200);
+    TEST_ASSERT(memcmp(o70, o200, (size_t)70 * d * 4) == 0,
+                "matmul_q8_cm: a 70-row step gives the 200-row step's bits");
+    free(o70); free(o200);
+    vk_pipe_free(vk, pm);
+}
+
+static void test_matmul_q8_cm(VkCtx *vk, VkPipe *pq) {
+    static const uint32_t shapes[2][6] = { { 256, 8, 1, 1, 4, 2 }, { 256, 2, 4, 2, 2, 1 } };
+    for (int i = 0; i < 2; i++) test_matmul_q8_cm_shape(vk, pq, shapes[i]);
+}
 typedef struct { uint64_t x, out, signs, bt; uint32_t n, a, p, pad; float norm; } PTrRht;
 typedef struct { uint64_t codes, x, out, scales, rowmap, table; uint32_t n, d, rows, k, grows, accumulate; } PTrMv;
 typedef struct { uint64_t codes, out, scales, rowmap, table; uint32_t n, k, grows, f32; } PTrDq;
@@ -602,8 +636,9 @@ int main(void) {
     setenv("DAVROS_VK_IDOT", "1", 0);   /* the integer-dot kernels wherever the device has them */
     VkCtx *vk = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
     if (!vk) { printf("  (no Vulkan device: %s) skipped\n", err); TEST_SUMMARY(); }
-    printf("  device: %s (subgroup %u, cooperative matrices %s, integer dots %s)\n", vk_device_name(vk),
-           vk_subgroup_size(vk), vk_has_coopmat(vk) ? "yes" : "no", vk_has_idot(vk) ? "yes" : "no");
+    printf("  device: %s (subgroup %u, cooperative matrices %s%s, integer dots %s)\n", vk_device_name(vk),
+           vk_subgroup_size(vk), vk_has_coopmat(vk) ? "yes" : "no", vk_has_coopmat_s8(vk) ? " with int8" : "",
+           vk_has_idot(vk) ? "yes" : "no");
     uint32_t rpw = 8;   /* as vk_model.c */
     const uint32_t mv[2] = { 256, rpw };
     VkPipe *pv = vk_pipe_new(vk, VKS_MATVEC, VKS_MATVEC_LEN, sizeof(PMatmul), mv, 2);
@@ -653,6 +688,8 @@ int main(void) {
         for (uint32_t sg = sg_lo; pq && sg <= sg_hi && sg <= 128; sg *= 2)
             test_matvec_q8(vk, pq, sg);
         if (pq) test_matmul_q8(vk, pq);
+        if (pq && vk_has_coopmat_s8(vk)) test_matmul_q8_cm(vk, pq);
+        else printf("  (no int8 cooperative matrices on this device) matmul_q8_cm skipped\n");
         vk_pipe_free(vk, pq);
     } else {
         printf("  (no integer dot products or subgroup size control on this device) matvec_q8 skipped\n");

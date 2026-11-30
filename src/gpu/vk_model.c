@@ -76,6 +76,11 @@ static int MV_ROWS_CM = 4, CM_SMALL_ROWS = 64;
  * matvec_q8 takes 90-97 / 172-200 ms at 32 / 64 rows against matmul_q8's
  * 111 / 117 (one 64-row tile either way), and 686-710 at 256 against 451. */
 #define MVQ_ROWS_Q8MM 32
+/* With matmul_q8_cm (int8 cooperative matrices, below) it stays
+ * MVQ_ROWS_CM, so steps of up to 64 rows (decode rows and a prompt chunk)
+ * keep matvec_q8's bits: on an RTX 3070 Ti (SmolLM2-1.7B Q8_0, GPU ms,
+ * 2026-11-30) the two take the same time at 33 and 48 rows (18-20 and
+ * 19-23), and a 64-row step costs 30.4 on matvec_q8 against 19.7-23.2. */
 /* matmul_q8.comp's tile: weight rows x input rows, and the 32-element
  * blocks staged per stage. Steps of Q8_0 weights past mv_rows_q8 take it
  * (8-bit activations, integer dots) on a device with integer dots and no
@@ -84,6 +89,16 @@ static int MV_ROWS_CM = 4, CM_SMALL_ROWS = 64;
 #define Q8MM_BM 64
 #define Q8MM_BN 64
 #define Q8MM_KB 4
+/* matmul_q8_cm.comp (2026-11-30): the same products on int8 cooperative
+ * matrices (16 x 16 x 32, s8 x s8 -> s32), where the device lists them;
+ * it takes the place of matmul_q8 (DAVROS_VK_Q8MM=cm also asks for it,
+ * =1 for matmul_q8 instead). Its shape {LOCAL, WM, WN, TM, TN, KB}: 128
+ * input rows by 64 weight rows in 8 subgroups (one matrix row each, four
+ * weight matrices), two blocks a stage. By a sweep on an RTX 3070 Ti
+ * (512-row steps, GPU ms): SmolLM2-1.7B Q8_0 91.7-93.4 against 95.0-98.4
+ * for 4,2,1,4,2 and 103.9-106.0 for 4,2,2,4,2; Qwen2.5-7B Q8_0 335-337
+ * against 387-392 and 364-368. */
+static const uint32_t Q8CM_SHAPE[6] = { 256, 8, 1, 1, 4, 2 };
 /* matvec_q8 pipelines, one per input-row pass width NC = 1, 2, 4, 8, 16
  * (a step of n rows takes the smallest NC >= n), with WR weight rows per
  * subgroup. WR by an RTX 3070 Ti sweep (2026-11-15, SmolLM2-1.7B shapes);
@@ -165,7 +180,7 @@ struct VkModel {
     VkBuf *meta;                          /* host-visible: pos, slot, x rows */
     VkPipe *p_matvec, *p_matmul, *p_matmul_cm, *p_matmul_cm_s, *p_rms, *p_rope, *p_kv, *p_attn, *p_attn_gqa, *p_attn_reduce, *p_silu, *p_add;
     VkPipe *p_matvec_q8[MVQ_N], *p_quant; /* NULL without integer dot products */
-    VkPipe *p_matmul_q8;                  /* Q8_0 steps past mv_rows_q8; NULL: the f16/f32 matmuls */
+    VkPipe *p_matmul_q8;                  /* Q8_0 steps past mv_rows_q8 (matmul_q8 or matmul_q8_cm); NULL: the f16/f32 matmuls */
     uint32_t q8mm_bm, q8mm_bn;            /* its tile: weight rows x input rows */
     VkPipe *p_attn_rows;                  /* NULL for head widths other than 64 and 128 */
     VkPipe *p_qk_norm;
@@ -847,7 +862,32 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
         vk_pipe_set_name(m->p_quant, "quant_q8");
         if (!m->p_quant) FAIL("could not create the integer-dot pipelines");
         const char *eq = getenv("DAVROS_VK_Q8MM");
-        if (eq ? eq[0] == '1' : !vk_has_coopmat(vk)) {
+        if (vk_has_coopmat_s8(vk) && (eq ? strcmp(eq, "cm") == 0 : 1)) {
+            /* "WM,WN,TM,TN,KB", for tuning: each at least 1, at most 32
+             * subgroups of 32; anything else keeps the default. */
+            uint32_t sh[6];
+            memcpy(sh, Q8CM_SHAPE, sizeof(sh));
+            const char *et = getenv("DAVROS_VK_Q8CM_SHAPE");
+            if (et && sscanf(et, "%u,%u,%u,%u,%u", &sh[1], &sh[2], &sh[3], &sh[4], &sh[5]) == 5 && sh[1] && sh[2] &&
+                sh[3] && sh[4] && sh[5] && sh[1] * sh[2] <= 32)
+                sh[0] = sh[1] * sh[2] * 32;
+            else
+                memcpy(sh, Q8CM_SHAPE, sizeof(sh));
+            /* Its shared arrays (matmul_q8_cm.comp): the quants of BM input
+             * and BN weight rows (16 bytes per block half, one padding unit
+             * per row), their scales, and a 16 x 16 f32 matrix per subgroup. */
+            uint32_t in_rows = sh[1] * sh[3] * 16, w_rows = sh[2] * sh[4] * 16;   /* the shader's BM, BN */
+            size_t cm_shared = (size_t)16 * (sh[5] * 2 + 1) * (in_rows + w_rows) +
+                               (size_t)4 * sh[5] * (in_rows + w_rows) + (size_t)sh[1] * sh[2] * 1024;
+            if (cm_shared <= vk_shared_bytes(vk)) {
+                m->q8mm_bm = w_rows;   /* as matmul_q8's tile: weight rows, then input rows */
+                m->q8mm_bn = in_rows;
+                m->p_matmul_q8 = vk_pipe_new(vk, VKS_MATMUL_Q8_CM, VKS_MATMUL_Q8_CM_LEN, 48, sh, 6);
+                vk_pipe_set_name(m->p_matmul_q8, "matmul_q8_cm");
+                if (!m->p_matmul_q8) FAIL("could not create the int8 cooperative-matrix pipeline");
+            }
+        }
+        if (!m->p_matmul_q8 && (eq ? eq[0] == '1' : !vk_has_coopmat(vk))) {
             uint32_t q8mm[4] = { LOCAL, Q8MM_BM, Q8MM_BN, Q8MM_KB };
             /* "BM,BN,KB", for tuning: BM and BN multiples of 16 (the
              * thread layout), KB at least 1; anything else keeps the

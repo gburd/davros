@@ -91,6 +91,7 @@ struct VkCtx {
     VkPhysicalDeviceProperties props;
     uint32_t         subgroup;
     int              coopmat;       /* 16x16x16 f16 x f16 -> f32 subgroup matrices, subgroups of 32 */
+    int              coopmat_s8;    /* also 16x16x32 s8 x s8 -> s32 (matmul_q8_cm.comp) */
     int              idot;          /* 4x8-bit packed integer dot products (matvec_q8.comp) */
     /* VK_EXT_subgroup_size_control with full compute subgroups (and
      * subgroup shuffles): the range a pipeline can require (vk_pipe_new_sg);
@@ -461,18 +462,24 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
         if (fp && fp(c->phys, &ncm, NULL) == VK_SUCCESS && ncm > 0) {
             VkCooperativeMatrixPropertiesKHR *cm = (VkCooperativeMatrixPropertiesKHR *)calloc(ncm, sizeof(*cm));
             for (uint32_t i = 0; cm && i < ncm; i++) cm[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
-            if (cm && fp(c->phys, &ncm, cm) == VK_SUCCESS)
-                for (uint32_t i = 0; i < ncm; i++)
-                    if (cm[i].MSize == 16 && cm[i].NSize == 16 && cm[i].KSize == 16 &&
-                        cm[i].AType == VK_COMPONENT_TYPE_FLOAT16_KHR && cm[i].BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
-                        cm[i].CType == VK_COMPONENT_TYPE_FLOAT32_KHR && cm[i].ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
-                        cm[i].scope == VK_SCOPE_SUBGROUP_KHR)
-                        c->coopmat = 1;
+            if (cm && fp(c->phys, &ncm, cm) != VK_SUCCESS) ncm = 0;
+            for (uint32_t i = 0; cm && i < ncm; i++) {
+                if (cm[i].MSize != 16 || cm[i].NSize != 16 || cm[i].scope != VK_SCOPE_SUBGROUP_KHR) continue;
+                if (cm[i].KSize == 16 && cm[i].AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                    cm[i].BType == VK_COMPONENT_TYPE_FLOAT16_KHR && cm[i].CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                    cm[i].ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR)
+                    c->coopmat = 1;
+                if (cm[i].KSize == 32 && cm[i].AType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                    cm[i].BType == VK_COMPONENT_TYPE_SINT8_KHR && cm[i].CType == VK_COMPONENT_TYPE_SINT32_KHR &&
+                    cm[i].ResultType == VK_COMPONENT_TYPE_SINT32_KHR)
+                    c->coopmat_s8 = 1;
+            }
             free(cm);
         }
     }
     const char *nocm = getenv("DAVROS_VK_NO_COOPMAT");
     if (nocm && nocm[0] == '1') c->coopmat = 0;
+    if (!c->coopmat || !f12.shaderInt8) c->coopmat_s8 = 0;
     /* Integer dot products: used where the driver says signed 4x8-bit packed
      * dots are accelerated (NVIDIA since Pascal, Intel Xe, AMD RDNA).
      * DAVROS_VK_IDOT=1 also uses them where they are only emulated
@@ -658,6 +665,7 @@ int vk_device_is_host_memory(const VkCtx *c) {
 }
 uint32_t vk_subgroup_size(const VkCtx *c) { return c ? c->subgroup : 0; }
 int vk_has_coopmat(const VkCtx *c) { return c && c->coopmat; }
+int vk_has_coopmat_s8(const VkCtx *c) { return c && c->coopmat_s8; }
 int vk_has_idot(const VkCtx *c) { return c && c->idot; }
 void vk_subgroup_range(const VkCtx *c, uint32_t *min, uint32_t *max) {
     *min = c ? c->sg_min : 0;

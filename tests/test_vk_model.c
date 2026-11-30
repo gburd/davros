@@ -1053,14 +1053,16 @@ int main(void) {
          * with a bound of 8 rows so every device with the 8-bit path runs
          * it): each row's distribution as close to the f32 one as the CPU's
          * 8-bit path. */
-        if (g8 && ref) {
-            setenv("DAVROS_VK_Q8MM", "1", 1);
+        for (int cm = 0; g8 && ref && cm < 1 + vk_has_coopmat_s8(vk8); cm++) {
+            /* cm: the same on matmul_q8_cm, int8 cooperative matrices (2026-11-30). */
+            const char *kern = cm ? "matmul_q8_cm" : "matmul_q8";
+            setenv("DAVROS_VK_Q8MM", cm ? "cm" : "1", 1);
             setenv("DAVROS_VK_MV_Q8_ROWS", "8", 1);
             VkModel *gq = vk_model_create(vk8, &M.config, &M.weights, &M.moe_config, 1, max_seq, 32, err, sizeof(err));
             unsetenv("DAVROS_VK_Q8MM");
             unsetenv("DAVROS_VK_MV_Q8_ROWS");
             float *all = (float *)malloc((size_t)24 * V * sizeof(float));
-            TEST_ASSERT(gq && all, "upload the model (matmul_q8)");
+            TEST_ASSERT(gq && all, "upload the model (matmul_q8 or matmul_q8_cm)");
             /* matmul_q8 exists only beside matvec_q8, which needs a required
              * subgroup size: on a device without one (RADV on GCN: the HD
              * 7970s, the Vega M) the step runs the f32 kernels, and the
@@ -1073,17 +1075,17 @@ int main(void) {
                 int ps[24], sl[24];
                 unsigned char wt[24];
                 for (int p = 0; p < 24; p++) { ps[p] = p; sl[p] = 0; wt[p] = 1; }
-                TEST_ASSERT(vk_model_forward(gq, seq, ps, sl, wt, 24, all) == 0, "gpu 24-row step on matmul_q8");
+                TEST_ASSERT(vk_model_forward(gq, seq, ps, sl, wt, 24, all) == 0, "gpu 24-row step on matmul_q8(_cm)");
                 double kl = 0;
                 int agree = 0;
                 for (int p = 0; p < 24; p++) {
                     kl += kl_div(ref + (size_t)p * V, all + (size_t)p * V, V) / 24;
                     agree += argmax(all + (size_t)p * V, V) == argmax(ref + (size_t)p * V, V);
                 }
-                printf("  matmul_q8 24-row prompt step vs f32: GPU mean KL %.2e nats, argmax %d/24 (CPU 8-bit %.2e)\n",
-                       kl, agree, kl_cpu7);
-                TEST_ASSERT(kl <= 2 * kl_cpu7 + 1e-4, "matmul_q8: a prompt step within 2x the CPU 8-bit path's KL divergence");
-                TEST_ASSERT(agree >= 18, "matmul_q8: argmax matches f32 at 18 of 24 positions or more");
+                printf("  %s 24-row prompt step vs f32: GPU mean KL %.2e nats, argmax %d/24 (CPU 8-bit %.2e)\n",
+                       kern, kl, agree, kl_cpu7);
+                TEST_ASSERT(kl <= 2 * kl_cpu7 + 1e-4, "matmul_q8(_cm): a prompt step within 2x the CPU 8-bit path's KL divergence");
+                TEST_ASSERT(agree >= 18, "matmul_q8(_cm): argmax matches f32 at 18 of 24 positions or more");
             }
             free(all);
             vk_model_free(gq);
