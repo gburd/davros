@@ -41,8 +41,9 @@ DEPFLAGS        = -MMD -MP
 CFLAGS_COMMON   = -std=c99 -Wall -Wextra -Wpedantic -Iinclude -D_POSIX_C_SOURCE=200809L $(OS_DEFS) $(DEPFLAGS)
 CXXFLAGS_COMMON = -std=c++17 -Wall -Wextra -Iinclude -D_POSIX_C_SOURCE=200809L $(OS_DEFS) $(DEPFLAGS)
 # Version string baked into the binary (overridable; derived from git by default).
-# Used by --version and the startup banner; a #ifndef fallback in main.c covers
-# builds where it is not passed (e.g. plain `make debug`).
+# Used by --version, the startup banner and the backend build id (DV_BUILD_ID).
+# Release and debug both carry it, so a test module built under either agrees
+# with the library objects; a #ifndef fallback in main.c covers other builds.
 # Passed unquoted; main.c stringifies it (DAVROS_STRINGIFY). This avoids embedding
 # quotes that get mangled through the recursive-make CFLAGS="..." layer.
 DAVROS_VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
@@ -54,9 +55,11 @@ DAVROS_VERSION_DEF += -DDAVROS_UPDATE_REPO=$(DAVROS_UPDATE_REPO)
 endif
 
 CFLAGS_RELEASE   = $(CFLAGS_COMMON)   -O3 $(MARCH_NATIVE) -DNDEBUG $(DAVROS_VERSION_DEF)
-CFLAGS_DEBUG     = $(CFLAGS_COMMON)   -g -O0 $(MARCH_NATIVE) $(SAN) -fno-sanitize-recover=undefined
+CFLAGS_DEBUG     = $(CFLAGS_COMMON)   -g -O0 $(MARCH_NATIVE) $(SAN) -fno-sanitize-recover=undefined \
+                   $(DAVROS_VERSION_DEF)
 CXXFLAGS_RELEASE = $(CXXFLAGS_COMMON) -O3 $(MARCH_NATIVE) -DNDEBUG $(DAVROS_VERSION_DEF)
-CXXFLAGS_DEBUG   = $(CXXFLAGS_COMMON) -g -O0 $(MARCH_NATIVE) $(SAN) -fno-sanitize-recover=undefined
+CXXFLAGS_DEBUG   = $(CXXFLAGS_COMMON) -g -O0 $(MARCH_NATIVE) $(SAN) -fno-sanitize-recover=undefined \
+                   $(DAVROS_VERSION_DEF)
 # TSan is incompatible with ASan/UBSan in the same binary, so it gets its own
 # variant (-O1: TSan docs recommend >-O0 for usable performance under load).
 CFLAGS_TSAN      = $(CFLAGS_COMMON)   -g -O1 $(MARCH_NATIVE) -fsanitize=thread
