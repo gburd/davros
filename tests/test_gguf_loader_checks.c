@@ -1230,6 +1230,208 @@ static void test_deepseek3_split_mla_matches_reference(void) {
     unload(&L, h);
 }
 
+/* ── Llama 4 (2026-11-29) ────────────────────────────────────────────────
+ * Two layers in miniature (dim 32, 2 heads of 16 over 1 KV head, F32): layer
+ * 0 rotates, RMS-normalizes Q and K after RoPE and attends within its chunk,
+ * with a dense FFN; layer 1 has no RoPE, full attention, temperature-tuned
+ * queries and the MoE FFN (2 experts, top-1 on the raw logits, the sigmoid
+ * weight on the expert's input, plus a shared expert). The chunk and the
+ * temperature floor are set to 2 after loading so 4 positions cross both. */
+enum { L4D = 32, L4H = 2, L4HD = 16, L4FF = 32, L4EF = 16, L4E = 2, L4V = 8, L4C = 2 };
+
+static GGUFHeader *build_llama4(void) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "llama4");
+    meta_arch_u32(h, "embedding_length", L4D);
+    meta_arch_u32(h, "block_count", 2);
+    meta_arch_u32(h, "attention.head_count", L4H);
+    meta_arch_u32(h, "attention.head_count_kv", 1);
+    meta_arch_u32(h, "feed_forward_length", L4FF);
+    meta_arch_u32(h, "vocab_size", L4V);
+    meta_arch_u32(h, "expert_count", L4E);
+    meta_arch_u32(h, "expert_used_count", 1);
+    meta_arch_u32(h, "expert_feed_forward_length", L4EF);
+    meta_arch_u32(h, "interleave_moe_layer_step", 2);
+    tensor_f32(h, "token_embd.weight", L4D, L4V);
+    tensor_f32(h, "output_norm.weight", L4D, 0);
+    char n[64];
+#define L4T(l, suffix, a, b) (snprintf(n, sizeof(n), "blk.%d." suffix, (l)), tensor_f32(h, n, (a), (b)))
+    for (int l = 0; l < 2; l++) {
+        L4T(l, "attn_norm.weight", L4D, 0);
+        L4T(l, "ffn_norm.weight", L4D, 0);
+        L4T(l, "attn_q.weight", L4D, L4H * L4HD);
+        L4T(l, "attn_k.weight", L4D, L4HD);
+        L4T(l, "attn_v.weight", L4D, L4HD);
+        L4T(l, "attn_output.weight", L4H * L4HD, L4D);
+    }
+    L4T(0, "ffn_gate.weight", L4D, L4FF);
+    L4T(0, "ffn_up.weight", L4D, L4FF);
+    L4T(0, "ffn_down.weight", L4FF, L4D);
+    L4T(1, "ffn_gate_inp.weight", L4D, L4E);
+    L4T(1, "ffn_gate_shexp.weight", L4D, L4EF);
+    L4T(1, "ffn_up_shexp.weight", L4D, L4EF);
+    L4T(1, "ffn_down_shexp.weight", L4EF, L4D);
+#undef L4T
+    tensor_f32_3d(h, "blk.1.ffn_gate_exps.weight", L4D, L4EF, L4E);
+    tensor_f32_3d(h, "blk.1.ffn_up_exps.weight", L4D, L4EF, L4E);
+    tensor_f32_3d(h, "blk.1.ffn_down_exps.weight", L4EF, L4D, L4E);
+    for (uint64_t i = 0; i < h->n_tensors; i++) {
+        GGUFTensor *t = &h->tensors[i];
+        float *d = (float *)t->data;
+        const int norm = strstr(t->name, "norm") != NULL;
+        for (size_t j = 0; j < t->size_bytes / sizeof(float); j++)
+            d[j] = norm ? 1.0f + 0.05f * (float)((j * 5 + i) % 7)
+                        : 0.3f * sinf(0.41f * (float)j + 1.7f * (float)i);
+    }
+    return h;
+}
+
+static void ref_unit_rms(float *x, int n) {
+    float ss = 0.0f;
+    for (int i = 0; i < n; i++) ss += x[i] * x[i];
+    const float inv = 1.0f / sqrtf(ss / (float)n + 1e-5f);
+    for (int i = 0; i < n; i++) x[i] *= inv;
+}
+
+/* SwiGLU of xb through one F32 expert (gate/up rows of din, down rows of hid). */
+static void ref_swiglu(float *out, const float *xb, const float *g, const float *u,
+                       const float *d, int din, int hid) {
+    float a[L4FF], b[L4FF];
+    ref_matvec(a, xb, g, din, hid);
+    ref_matvec(b, xb, u, din, hid);
+    for (int i = 0; i < hid; i++) a[i] = a[i] / (1.0f + expf(-a[i])) * b[i];
+    ref_matvec(out, a, d, hid, din);
+}
+
+static void ref_llama4_forward(GGUFHeader *h, int n_pos, float *logits) {
+    enum { MAXP = 4 };
+    static float kc[2][MAXP][L4HD], vc[2][MAXP][L4HD];
+    float x[L4D], xb[L4D], q[L4H * L4HD], o[L4H * L4HD], tmp[L4D], ex[L4D], xs[L4D];
+    char n[64];
+#define L4W(l, suffix) (snprintf(n, sizeof(n), "blk.%d." suffix, (l)), tdata(h, n))
+    for (int pos = 0; pos < n_pos; pos++) {
+        for (int i = 0; i < L4D; i++) x[i] = tdata(h, "token_embd.weight")[(pos + 1) * L4D + i];
+        for (int l = 0; l < 2; l++) {
+            const int nope = l == 1;
+            ref_rmsnorm(xb, x, L4W(l, "attn_norm.weight"), L4D);
+            ref_matvec(q, xb, L4W(l, "attn_q.weight"), L4D, L4H * L4HD);
+            ref_matvec(kc[l][pos], xb, L4W(l, "attn_k.weight"), L4D, L4HD);
+            ref_matvec(vc[l][pos], xb, L4W(l, "attn_v.weight"), L4D, L4HD);
+            if (nope) {
+                const float t = logf(floorf((float)(pos + 1) / (float)L4C) + 1.0f) * 0.1f + 1.0f;
+                for (int i = 0; i < L4H * L4HD; i++) q[i] *= t;
+            } else {
+                for (int r = 0; r <= L4H; r++) {   /* the heads of q, then k: NORM pairs */
+                    float *v = r < L4H ? q + r * L4HD : kc[l][pos];
+                    for (int i = 0; i < L4HD / 2; i++) {
+                        float th = (float)pos / powf(10000.0f, (float)(2 * i) / (float)L4HD);
+                        float c = cosf(th), sn = sinf(th), a = v[2 * i], b = v[2 * i + 1];
+                        v[2 * i] = a * c - b * sn;
+                        v[2 * i + 1] = a * sn + b * c;
+                    }
+                    ref_unit_rms(v, L4HD);
+                }
+            }
+            const int t0 = nope ? 0 : pos - pos % L4C;
+            for (int hh = 0; hh < L4H; hh++) {
+                float att[MAXP], mx = -1e30f, sum = 0.0f;
+                for (int t = t0; t <= pos; t++) {
+                    float sc = 0.0f;
+                    for (int i = 0; i < L4HD; i++) sc += q[hh * L4HD + i] * kc[l][t][i];
+                    att[t] = sc / sqrtf((float)L4HD);
+                    if (att[t] > mx) mx = att[t];
+                }
+                for (int t = t0; t <= pos; t++) { att[t] = expf(att[t] - mx); sum += att[t]; }
+                for (int i = 0; i < L4HD; i++) {
+                    float acc = 0.0f;
+                    for (int t = t0; t <= pos; t++) acc += att[t] / sum * vc[l][t][i];
+                    o[hh * L4HD + i] = acc;
+                }
+            }
+            ref_matvec(tmp, o, L4W(l, "attn_output.weight"), L4H * L4HD, L4D);
+            for (int i = 0; i < L4D; i++) x[i] += tmp[i];
+            ref_rmsnorm(xb, x, L4W(l, "ffn_norm.weight"), L4D);
+            if (!nope) {
+                ref_swiglu(tmp, xb, L4W(0, "ffn_gate.weight"), L4W(0, "ffn_up.weight"),
+                           L4W(0, "ffn_down.weight"), L4D, L4FF);
+            } else {
+                float lg[L4E];
+                ref_matvec(lg, xb, L4W(1, "ffn_gate_inp.weight"), L4D, L4E);
+                const int e = lg[1] > lg[0];
+                const float wgt = 1.0f / (1.0f + expf(-lg[e]));
+                for (int i = 0; i < L4D; i++) xs[i] = wgt * xb[i];
+                ref_swiglu(ex, xs, L4W(1, "ffn_gate_exps.weight") + (size_t)e * L4EF * L4D,
+                           L4W(1, "ffn_up_exps.weight") + (size_t)e * L4EF * L4D,
+                           L4W(1, "ffn_down_exps.weight") + (size_t)e * L4D * L4EF, L4D, L4EF);
+                ref_swiglu(tmp, xb, L4W(1, "ffn_gate_shexp.weight"), L4W(1, "ffn_up_shexp.weight"),
+                           L4W(1, "ffn_down_shexp.weight"), L4D, L4EF);
+                for (int i = 0; i < L4D; i++) tmp[i] += ex[i];
+            }
+            for (int i = 0; i < L4D; i++) x[i] += tmp[i];
+        }
+    }
+#undef L4W
+    ref_rmsnorm(xb, x, tdata(h, "output_norm.weight"), L4D);
+    for (int v = 0; v < L4V; v++) {
+        float acc = 0.0f;
+        for (int i = 0; i < L4D; i++) acc += bf16_trunc(tdata(h, "token_embd.weight")[v * L4D + i]) * xb[i];
+        logits[v] = acc;
+    }
+}
+
+/* The llama4 loader's settings, and 4 tokens one by one and as one 4-row
+ * step against the scalar reference: chunked attention, the QK norm after
+ * RoPE, NoPE with the query temperature, interleaved experts weighted
+ * before the FFN and the shared expert. Without the chunk, the
+ * temperature, the QK norm or the input weighting the logits differ. */
+static void test_llama4_matches_reference(void) {
+    GGUFHeader *h = build_llama4();
+    float ref[L4V];
+    ref_llama4_forward(h, 4, ref);
+    float maxr = 0.0f;
+    for (int v = 0; v < L4V; v++) if (fabsf(ref[v]) > maxr) maxr = fabsf(ref[v]);
+    Loaded L;
+    const int loaded = load(h, &L) == TN_OK;
+    TEST_ASSERT(loaded && L.cfg.nope_step == 4 && L.cfg.attn_chunk == 8192 && L.cfg.qk_l2_norm &&
+                    L.mc.moe_layer_step == 2 && L.mc.weight_before_ffn &&
+                    L.mc.expert_gating_func == MOE_GATING_LLAMA4 && L.mc.n_shared_experts == 1,
+                "llama4 loads with Llama 4's attention and expert settings");
+    TEST_ASSERT(weights_gguf_last_unused_count() == 0, "every llama4 tensor is used");
+    if (!loaded) { unload(&L, h); return; }
+    L.cfg.nope_step = 2;
+    L.cfg.attn_chunk = L4C;
+    L.cfg.attn_temp_floor = L4C;
+    RunState s, sm;
+    TEST_ASSERT(run_state_alloc_model(&s, &L.cfg, &L.mc, 8) == TN_OK &&
+                    run_state_alloc_model(&sm, &L.cfg, &L.mc, 8) == TN_OK, "llama4 state");
+    sw_init(&s.sw, 8, 0);
+    sw_init(&sm.sw, 8, 0);
+    const float *lg = NULL;
+    for (int pos = 0; pos < 4; pos++) lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+    float d1 = 0.0f, d4 = 0.0f;
+    for (int v = 0; v < L4V; v++) if (!(fabsf(lg[v] - ref[v]) <= d1)) d1 = fabsf(lg[v] - ref[v]);
+    SpecBatchScratch sb;
+    float got[4][L4V];
+    const int toks[4] = { 1, 2, 3, 4 }, pos4[4] = { 0, 1, 2, 3 };
+    RunState *st[4] = { &sm, &sm, &sm, &sm };
+    ThreadPool *tp = threadpool_create(2);
+    TEST_ASSERT(spec_batch_scratch_alloc(&sb, &L.cfg, 4) == TN_OK &&
+                    transformer_forward_multi(toks, pos4, st, 4, &L.cfg, &L.w, &sb, &L.mc, tp,
+                                              (float *)got) == TN_OK,
+                "4-row llama4 step");
+    for (int v = 0; v < L4V; v++) if (!(fabsf(got[3][v] - ref[v]) <= d4)) d4 = fabsf(got[3][v] - ref[v]);
+    printf("  llama4 vs reference: one row %.3g, 4 rows %.3g, of %.3g\n", (double)d1, (double)d4,
+           (double)maxr);
+    TEST_ASSERT(maxr > 0.0f && d1 < 1e-4f * maxr + 1e-6f, "token by token matches the reference");
+    TEST_ASSERT(d4 < 1e-4f * maxr + 1e-6f, "a 4-row step on a pool matches the reference");
+    spec_batch_scratch_free(&sb);
+    threadpool_destroy(tp);
+    run_state_free_model(&s, &L.cfg, &L.mc);
+    run_state_free_model(&sm, &L.cfg, &L.mc);
+    unload(&L, h);
+}
+
 static void test_mixtral_matches_reference(void) {
     int ran, ran0;
     float lg[V], maxr = 0.0f;
@@ -2656,6 +2858,7 @@ int main(void) {
     RUN_TEST(test_mixtral_ffn_applies_each_expert);
     RUN_TEST(test_deepseek2_widened_shared_expert);
     RUN_TEST(test_deepseek3_split_mla_matches_reference);
+    RUN_TEST(test_llama4_matches_reference);
     RUN_TEST(test_key_length_head_matches_reference);
     RUN_TEST(test_head_mismatches_refused);
     RUN_TEST(test_bad_kv_head_count_refused);
