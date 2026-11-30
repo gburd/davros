@@ -15,3 +15,4 @@ per round. The load column is the box's own: nothing else ran on it, and each A/
 | bitnet-ab.txt | BitNet b1.58 2B I2_S, `nt` vs `new`, pp16 and pp512 then tg128 |
 | tg-ab.txt | SmolLM2-1.7B Q8_0, `base` vs `new`, pp16 then tg128 (short-context decode) |
 | pp-ab.txt | SmolLM2-1.7B Q8_0 and Q4_K_M, `base` vs `new`, pp512 in 128- and 512-row passes, tg32 |
+| avx2-ab.txt | as tg-ab.txt with `DAVROS_Q8A_VNNI=0` (the plain AVX2 Q8_0 GEMV) |

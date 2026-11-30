@@ -1,0 +1,14 @@
+load before: 4.00 3.97 3.99
+r1 base load 4.96 round 0: pp16 0.031 s (520.1 tok/s)  tg128 2.340 s (54.7 tok/s)  next 260 logits 13151dd2 
+r1 new load 4.96 round 0: pp16 0.027 s (589.7 tok/s)  tg128 2.160 s (59.3 tok/s)  next 260 logits 13151dd2 
+r2 new load 5.84 round 0: pp16 0.027 s (588.9 tok/s)  tg128 2.160 s (59.3 tok/s)  next 260 logits 13151dd2 
+r2 base load 5.84 round 0: pp16 0.029 s (544.2 tok/s)  tg128 2.333 s (54.9 tok/s)  next 260 logits 13151dd2 
+r3 base load 6.66 round 0: pp16 0.030 s (540.2 tok/s)  tg128 2.341 s (54.7 tok/s)  next 260 logits 13151dd2 
+r3 new load 6.66 round 0: pp16 0.027 s (588.7 tok/s)  tg128 2.170 s (59.0 tok/s)  next 260 logits 13151dd2 
+r4 new load 7.41 round 0: pp16 0.028 s (581.5 tok/s)  tg128 2.172 s (58.9 tok/s)  next 260 logits 13151dd2 
+r4 base load 7.41 round 0: pp16 0.030 s (541.0 tok/s)  tg128 2.333 s (54.9 tok/s)  next 260 logits 13151dd2 
+r5 base load 8.09 round 0: pp16 0.030 s (542.1 tok/s)  tg128 2.334 s (54.8 tok/s)  next 260 logits 13151dd2 
+r5 new load 8.09 round 0: pp16 0.027 s (589.4 tok/s)  tg128 2.163 s (59.2 tok/s)  next 260 logits 13151dd2 
+r6 new load 8.73 round 0: pp16 0.027 s (590.0 tok/s)  tg128 2.164 s (59.1 tok/s)  next 260 logits 13151dd2 
+r6 base load 8.73 round 0: pp16 0.030 s (540.8 tok/s)  tg128 2.337 s (54.8 tok/s)  next 260 logits 13151dd2 
+load after: 8.73 5.12 4.38

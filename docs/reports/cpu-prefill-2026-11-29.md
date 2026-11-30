@@ -80,7 +80,8 @@ floki (AVX-VNNI, 6 rounds at load 1-5) the prefetch gave 29.2 to 30.3, Q4_K_M (w
 use it) 47.1 to 47.3. With the plain AVX2 form of the GEMV forced (`DAVROS_Q8A_VNNI=0`, the
 kernel of an AVX2 CPU without VNNI), floki on 2026-11-30 (6 P-core threads, 6 interleaved
 rounds, load 2.2 to 5.0) gave 26.9 to 28.3 (+5.1%; the branch ahead in 5 rounds by 0.9 to 2.8,
-level in one; `floki/ab-floki-avx2.txt`). The plain KV stores do not change decode: 55.5 to
+level in one; `floki/ab-floki-avx2.txt`), and the second c7i 54.8 to 59.1 (+7.9%, 6 rounds, no
+overlap; `c7i-2026-11-30/avx2-ab.txt`). The plain KV stores do not change decode: 55.5 to
 56.0 on the c7i in 3 rounds, and BitNet below.
 
 ## Serving on the c7i (bench_serve, Q8_0, 512 in / 128 out, 16 slots, 2 rounds)
