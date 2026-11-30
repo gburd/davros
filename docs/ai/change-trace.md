@@ -4,6 +4,33 @@
 > Update after each meaningful sub-step. Last updated: 2026-11-30. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-11-30: MoE experts streamed from the model file (wip/w7-ssd, ROADMAP 5.8)
+
+- What: `--expert-stream` reads each layer's picked routed experts from the GGUF into a
+  bounded RAM cache (`memory/expert_cache.c`: slots of gate|up|down, CLOCK with a saturating
+  use count, pins, LOADING/READY/FAILED) and points the fused expert jobs at the slots
+  (`transformer/moe_ffn.c`, one-row and rows paths). Reads are fibers on a private
+  one-thread libxtc loop, one per matrix, each in `xtc_aio_pread` on an `XTC_FS_DIRECT` fd
+  (buffered when the file system refuses it), widened to `xtc_fs_dio_align`. In this mode
+  the model maps without MAP_POPULATE (`mapped_file_set_populate`), and every tensor but the
+  routed experts is moved into anonymous memory at the same address
+  (`mapped_file_make_resident`, mremap). `transformer/moe_stream.c` builds the table from
+  the GGUF, plans the budget (`xtc_mem_avail` less 20%, the mapped tensors and the KV) and
+  reports counters. `--expert-cache-mb`, `--expert-prefetch on`, `/v1/config`
+  `runtime.expert_stream` and `expert_cache_slots`.
+- Why: models larger than RAM (ds4 §4.1). llama.cpp relies on mmap, and ds4 streams only on
+  Metal/CUDA/ROCm.
+- Measured: `docs/reports/ssd-experts-2026-11-30.md`. Qwen3-30B-A3B in 5/7/11 GiB: 1.1-2.3x
+  the mapped run. Qwen3-235B-A22B Q2_K (85.7 GB, 62 GB RAM): 1.8 tok/s against 0.7-1.6
+  mapped and 0.4-0.5 for llama.cpp. Greedy text identical in every mode.
+- Affected: memory/{expert_cache,mapped_file}.c, transformer/{moe_stream,moe_ffn}.c,
+  core/{weights,src_model}.c, include/core/weights.h (`expert_stream`), cli/{args,main}.c,
+  config/davros_config.c, api/api_info.c, tests/{test_expert_cache.c,test_mmap.c,
+  e2e_expert_stream.sh}.
+- Carried: f73dc808 (wip/w7-place: Qwen3-MoE attention kept quantized) cherry-picked as
+  263d6d55; without it the 235B loads 26.7 GB of F32 attention. It drops out when w7-place
+  merges.
+
 ### 2026-11-30: --isolate-engine review fixes (wip/w7-xtc)
 
 - What: the shared step buffers get a fresh name per child, unlinked once the child has mapped

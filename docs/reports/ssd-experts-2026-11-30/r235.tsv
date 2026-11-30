@@ -1,0 +1,16 @@
+smoke235-auto	others%=176	psi10=0.08	load=2.42	rc=0	tok/s=1.31	wall=27.3	disk_MiB=57226	rss_MiB=20830	hits=29.1% hits	calib=0
+r1-235-stream-c8192	others%=325	psi10=0.16	load=6.96	rc=0	tok/s=1.37	wall=36.9	disk_MiB=68116	rss_MiB=15095	hits=34.9% hits	calib=0
+r1-235-stream-c16384	others%=330	psi10=1.07	load=13.50	rc=0	tok/s=1.30	wall=32.7	disk_MiB=67222	rss_MiB=23308	hits=44.7% hits	calib=0
+r1-235-stream-c24576	others%=437	psi10=1.08	load=16.13	rc=0	tok/s=1.05	wall=47.4	disk_MiB=58777	rss_MiB=31492	hits=52.2% hits	calib=0
+r1-235-uring-c16384	others%=393	psi10=1.53	load=18.96	rc=0	tok/s=0.85	wall=58.6	disk_MiB=73947	rss_MiB=23302	hits=44.7% hits	calib=0
+r1-235-ahead-c16384	others%=93	psi10=0.39	load=7.64	rc=0	tok/s=1.88	wall=26.8	disk_MiB=70567	rss_MiB=23308	hits=58.3% hits	calib=0
+r1-235-mmap	others%=142	psi10=1.36	load=8.46	rc=0	tok/s=1.55	wall=64.1	disk_MiB=124467	rss_MiB=47615	hits=NA	calib=0
+r1-235-llama	rc=0	tok/s=0.348813
+r1-235-llama--repack0	rc=0	tok/s=0.467175
+r2-235-stream-c8192	others%=106	psi10=0.00	load=0.80	rc=0	tok/s=1.42	wall=28.5	disk_MiB=72030	rss_MiB=15125	hits=34.9% hits	calib=0
+r2-235-stream-c16384	others%=107	psi10=0.58	load=7.63	rc=0	tok/s=1.51	wall=28.5	disk_MiB=67372	rss_MiB=23308	hits=44.7% hits	calib=0
+r2-235-stream-c24576	others%=307	psi10=0.61	load=8.55	rc=0	tok/s=1.78	wall=28.6	disk_MiB=57886	rss_MiB=31491	hits=52.2% hits	calib=0
+r2-235-ahead-c16384	others%=137	psi10=0.76	load=13.83	rc=0	tok/s=1.81	wall=27.4	disk_MiB=68612	rss_MiB=23308	hits=59.3% hits	calib=0
+r2-235-mmap	others%=96	psi10=1.26	load=13.68	rc=0	tok/s=0.67	wall=67.1	disk_MiB=166369	rss_MiB=46366	hits=NA	calib=0
+r2-235-llama	rc=0	tok/s=0.518908
+r2-235-llama--repack0	rc=0	tok/s=0.385377

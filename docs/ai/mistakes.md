@@ -5,6 +5,26 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-12-01.
 
+### 2026-11-30 — A lazily mapped model refaulted its attention weights every token
+
+- Under `--expert-stream` (the model maps without MAP_POPULATE, so a model larger than RAM
+  loads), Qwen3-30B-A3B in a 5 GiB cgroup with a 2 GiB expert cache read 53 GB from disk for
+  23 GB of expert reads. The kernel reclaimed the mapped attention, router and norm pages
+  under the memory the cache took, and faulted them back 4 KiB at a time (MADV_RANDOM) for
+  every token. Decode ran at 1.9 tok/s, below the mapped run's 2.8.
+- Fix: `mapped_file_make_resident` copies a range into anonymous memory and mremaps it over
+  the mapping at the same address. The kernel can no longer drop those pages, only swap them.
+  `moe_stream_attach` does this for every tensor but the routed experts. 5.5 tok/s, 24 GB
+  read.
+- Also on the way: my measurement and e2e scripts used a bare `wait` after backgrounding a
+  server and four requests; `wait` waited for the server too, and one ec2run hung for 3.8 h
+  until the lead killed the server. Wait on the request PIDs (`wait "${pids[@]}"`), start a
+  server as `timeout N ./davros ... < /dev/null &`, and kill it by PID in the same command.
+- Prevention: a mode that leaves the model's pages to the kernel under memory pressure must
+  say which tensors every token touches and keep those resident. Measure with the process's
+  own block reads (getrusage `ru_inblock`), not only tok/s: the refault showed as 2x the
+  expected bytes before it showed as a slowdown.
+
 ### 2026-11-29 — Qwen3-MoE attention ran on F32 copies of its Q4_K projections
 
 - `weights_from_gguf_qwen3moe` loaded the attention projections with its own macro

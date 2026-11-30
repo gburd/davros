@@ -1,0 +1,215 @@
+# MoE experts streamed from SSD (`--expert-stream`), 2026-11-30
+
+ROADMAP 5.8 (ds4 §4.1). Branch `wip/w7-ssd`. Host: floki (i7-12800H, 6 P-cores used,
+12 threads pinned to CPUs 0-11; 62 GB RAM; WD SN850X NVMe under btrfs on dm-crypt;
+Linux 6.18). Every number here is decode tok/s after a short prompt, greedy, under
+`/scratch/davros/aws/benchlock.sh floki`, with the model file dropped from the page cache
+(`posix_fadvise DONTNEED`) before each run and a 20 s quiet wait. Raw rows, the scripts
+and the matrix log: [ssd-experts-2026-11-30/](ssd-experts-2026-11-30/); per-run logs on
+werk in `/scratch/davros/w7-ssd/results/runs/`.
+
+## What it does
+
+- The routed experts stay in the GGUF. The ones each layer picks are read into a bounded
+  cache of slots in RAM (`memory/expert_cache.c`, one expert's gate, up and down per slot),
+  and the fused expert kernels run on the slots. Eviction is CLOCK with a saturating use
+  count; slots in use are pinned.
+- Reads run on libxtc. A private loop on one thread runs one fiber per matrix being read,
+  each parked in `xtc_aio_pread`, so a layer's misses are in flight together. The fd is
+  opened with `XTC_FS_DIRECT` (O_DIRECT) where the file system allows it, so the page cache
+  holds only what the rest of the model needs. The epoll build offloads the reads to the
+  blocking pool; `make XTC_IO_BACKEND=uring` submits them natively.
+- Every other tensor (attention, router, norms, embeddings, head: 0.9 GiB on Qwen3-30B-A3B,
+  3.2 GiB on Qwen3-235B-A22B) is moved into anonymous memory at the same address
+  (`mapped_file_make_resident`, mremap). Left as file pages, the kernel drops them under the
+  cache's memory and faults them back 4 KiB at a time. Before this fix, Qwen3-30B-A3B in a
+  5 GiB cgroup read 53 GB from disk for 23 GB of expert reads.
+- With every slot pinned, or a failed read, an expert is served from the mapping: the same
+  bytes. Greedy text is identical in every mode measured (md5 of the generated text, both
+  models, every cache size, read-ahead on and off, the mapped runs and the master binary).
+- `--expert-cache-mb N` sets the cache (0: free memory after the load less 20%, less the
+  mapped tensors and the KV cache). `--expert-prefetch on` runs the next layer's router on
+  this layer's input and reads its picks ahead, without evicting anything used since the last
+  sweep.
+- Flag names: ds4 calls this `--ssd-streaming` with `--ssd-streaming-cache-experts`.
+  llama.cpp has no counterpart: it relies on mmap (or `--no-mmap`, which needs the model in
+  RAM).
+
+## Qwen3-30B-A3B Q4_K_M (17.3 GiB file, 16.3 GiB routed experts)
+
+The run's cgroup is capped at cache + 3 GiB (`systemd-run --user --scope -p MemoryMax=
+-p MemorySwapMax=0`), which covers RSS and the page cache the run charges. The mapped
+davros and llama.cpp runs get the same cap, so each row compares the engines with the
+same memory. Two rounds (r4, r5). Other processes' CPU before each run was 57-174% of one
+CPU (floki's desktop, tailscale and unison; idle) in r5. In r4, the load rose to 10-17
+from these runs' own I/O wait and dm-crypt decrypt threads; no other job ran.
+
+| Memory | davros mmap | davros `--expert-stream` | hits | disk read, r5 (stream / mmap) | llama.cpp mmap | llama.cpp mmap `--repack 0` |
+|---|---:|---:|---:|---:|---:|---:|
+| 5 GiB (cache 2 GiB) | 3.06 / 2.77 | **5.66 / 5.49** | 44% | 23.8 / 51.4 GiB | OOM-killed | 0.36 / 0.32 |
+| 7 GiB (cache 4 GiB) | 4.81 / 5.46 | **5.20 / 7.54** | 59% | 18.0 / 37.3 GiB | OOM-killed | 0.22 / 0.21 |
+| 11 GiB (cache 8 GiB) | 4.79 / 7.01 | **11.19 / 13.79** | 74% | 12.4 / 31.9 GiB | OOM-killed | 2.31 / 2.88 |
+| 15 GiB (cache 12 GiB) | 12.35 / **17.32** | 11.88 / 15.82 | 77% | 11.2 / 22.6 GiB | 0.98 / 1.11 | 5.83 / 6.03 |
+
+Each cell is r4 / r5. Other references, same rounds:
+
+- Warm, no cap, the model cached: master 23.38 / 21.71, this branch without the flag
+  23.60 / 21.64 (the default path's A/B: no regression), llama.cpp mmap 21.47 / 20.25,
+  llama.cpp `--no-mmap` 16.22 / 15.37 (it must read the whole file first; no cap).
+- `--expert-prefetch on`, 4 GiB cache: 5.65 / 7.87 tok/s against 5.20 / 7.54 without (4-9%),
+  hits 69% / 67% against 59%; it reads more (20.0 GiB against 18.0).
+- llama.cpp's default load repacks the weights into anonymous memory for its CPU kernels,
+  so below the model's size its cgroup kills it. With `--repack 0` it runs from the
+  mapping, at 4-12% of davros's mapped speed in 5 and 7 GiB.
+
+Where streaming helps: with caches of 2-8 GiB (12-50% of the experts) it decodes 1.1-2.3x
+faster than the mapped run in the same memory, and reads 2-3x fewer bytes. It reads each
+picked expert in 3 large direct reads instead of faulting it in under memory pressure, and
+the page cache no longer evicts the attention weights. At 12 GiB (74% of the experts) the
+mapped run is 4-9% faster. My guess: in a 15 GiB cap the page cache keeps more of the
+experts than the 12 GiB cache does (about 78% of the file fits beside the rest of the
+process), and a page-cache hit costs the mapped run nothing, while the cache's misses wait
+for the disk.
+
+Per read, from the cache's counters (r5): a 2.9 MiB expert took 10-21 ms from hand-off to
+done, and while the forward pass waited for reads they came in at 3,900-4,140 MiB/s
+(24-48 reads in flight, SN850X under dm-crypt).
+
+## Qwen3-235B-A22B Q2_K (85.7 GB file, 76.6 GiB routed experts; floki has 62 GB)
+
+Merged from unsloth's 2-shard Q2_K (davros reads one GGUF; `gguf_merge.py` in the tools
+dir, checked tensor by tensor against the shards). No cgroup cap: the model does not fit
+either way. 16 decode tokens. About 16 GB of another project's postgres was resident on
+floki throughout, which is why the auto budget found 13.5 GiB. Round 2 (r2) is the clean
+one: other processes' CPU was 96-137% before each run, except 307% before the 24 GiB run.
+
+| Mode | r2 tok/s | r1 tok/s (noisy: others 93-437%) | hits | disk read (r2) |
+|---|---:|---:|---:|---:|
+| `--expert-stream`, cache 8 GiB | 1.42 | 1.37 | 35% | 70.3 GiB |
+| `--expert-stream`, cache 16 GiB | 1.51 | 1.30 | 45% | 65.8 GiB |
+| `--expert-stream`, cache 24 GiB | 1.78 | 1.05 | 52% | 56.5 GiB |
+| `--expert-stream`, cache 16 GiB, `--expert-prefetch on` | **1.81** | **1.88** | 59% | 67.0 GiB |
+| davros mmap | 0.67 | 1.55 | | 162.5 GiB |
+| llama.cpp mmap | 0.52 | 0.35 | | |
+| llama.cpp mmap `--repack 0` | 0.39 | 0.47 | | |
+
+The mapped runs differ 2x between the two rounds (0.67 and 1.55 tok/s; 166 and 124 GiB
+read), for a reason I have not found. The streamed runs differ much less. On this model
+read-ahead pays: 59% hits against 45% at the same 16 GiB. A token whose experts all miss
+reads 4.8 GiB (94 layers x 8 experts x 6.5 MiB). While the forward pass waits, the reads
+come in at 4,770-6,690 MiB/s, so decode is disk-bound near 2 tok/s on this drive.
+
+ds4 on the same host: not possible. ds4 refuses `--ssd-streaming` on the CPU (ds4.c:433-443
+and 74034: Metal, CUDA and ROCm only), and it runs only DeepSeek V4, GLM 5.x and Qwen3.8,
+none of which davros runs yet. Its CUDA streaming path on floki's 8 GB RTX 3070 Ti with
+one of its own models remains the only possible ds4 point. Not started: that comparison.
+
+## io_uring
+
+`make XTC_IO_BACKEND=uring` (liburing 2.14) against the default epoll build, Qwen3-30B-A3B,
+interleaved, `abio.sh`. Only round 3 is clean (others' CPU 153-237%); rounds 1 and 2 ran
+next to another job (400-1800%).
+
+| Cache | epoll (blocking pool) | io_uring | per-read time epoll / uring |
+|---|---:|---:|---:|
+| 2 GiB | 3.56 | 2.63 | 18 / 52 ms |
+| 8 GiB | 12.12 | 9.07 | |
+
+io_uring is slower here and reads 12-20% more bytes (26.6 against 23.8 GiB at 2 GiB). On btrfs over
+dm-crypt the kernel cannot run a direct read inline, so io_uring hands every one to an
+io-wq worker. libxtc caps those at 4 per ring. Raising the cap to 32 for the expert loop's
+ring (`xtc_runtime_set_iowq_workers` around its `xtc_loop_create`) did not close the gap.
+The extra bytes are not explained yet: the inblock count includes the punted reads'
+readahead. The default build stays on epoll. See the libxtc gaps below.
+
+## Tests
+
+- `tests/test_expert_cache.c` (63 checks). The cache alone over a file of known bytes:
+  misses land at unaligned offsets, direct and buffered; a second acquire hits; every slot
+  pinned serves the next expert from the mapping; a read failed by the
+  `davros.expert_cache.fail_read` injection point serves from the mapping and is retried
+  later; a read-ahead fills an unpinned slot. Then a three-layer qwen3moe model with Q8_0
+  experts, written to a GGUF and loaded as the CLI loads it: a 5-row batched prefill and 4
+  decode steps give the same logits, bit for bit, through a three-slot cache (direct,
+  buffered, read-ahead, every read failed) as from the mapping. Planted bugs caught: slot
+  matrices placed without the alignment offset (7 failures), and pinned slots evicted
+  (7 failures).
+- `tests/test_mmap.c`: `mapped_file_make_resident` keeps the bytes at the same address and
+  no longer follows a rewrite of the file. The case fails when the move is skipped.
+- `tests/e2e_expert_stream.sh` (12 checks): the CLI's greedy text through a four-expert
+  cache, with and without read-ahead, equals the mapped run. A server with `--parallel 4`
+  gives each of four concurrent chat requests the mapped server's text. `GET /v1/config`
+  reports `runtime.expert_stream`. A dense model, `--device` and `--fit` are refused.
+- Matrix on an EC2 c7i.4xlarge (hound, `i-056d324fb29696466`, torn down with its key and
+  SG): gcc and clang release, test (147 binaries) and debug PASS with no compiler warnings;
+  golden Paris; golden_regression 29/29; e2e_utf8, parallel, api_concurrency, completions,
+  engine_restart, server_io, json_mode, remote_layers, sampling_api and crash_dump all pass;
+  e2e_gpu_split skipped (no Vulkan there); `make check-dst CC=gcc` 50 seeds pass. The
+  matrix's own check-dst step links clang's DST objects against the gcc build's C++ object
+  and fails on `__ubsan_vptr_type_cache`. The same failure reproduces on the base commit
+  `263d6d55`, so it is in the script, not the branch.
+
+## Limits
+
+- CPU only, one GGUF file. `--device`, `--fit`, `--imatrix-collect`, `--remote-layers`,
+  `--rpc-worker`, Hugging Face directories, Nemotron-H and expert types the fused kernels
+  do not run are refused at start.
+- A VRAM expert cache (ds4's CUDA path) is not started. Neither are hotlists (preloading the
+  cache from a routing profile) or sorting a prefill's reads in file order.
+- Prefill is not measured separately here: the CLI reports decode tok/s only.
+- `--expert-prefetch` predicts from this layer's normalized input. Measured gains are 4-9%
+  (30B, 4 GiB) and 20% (235B, 16 GiB, the clean round); it stays opt-in.
+
+## Text for the lead
+
+ROADMAP 5.8 (replace the paragraph):
+
+> 8. **SSD expert streaming** (ds4 §4.1; **done 2026-11-30 on the CPU**,
+> [report](reports/ssd-experts-2026-11-30.md)). `--expert-stream`: the routed experts stay in
+> the GGUF and each layer's picks are read into a bounded RAM cache (CLOCK, pinned while in
+> use) by fibers on a private libxtc loop, each in `xtc_aio_pread` with O_DIRECT; every
+> other tensor is kept resident (mremap). `--expert-cache-mb`, `--expert-prefetch on`
+> (next layer's router on this layer's input). Greedy text unchanged. Qwen3-30B-A3B Q4_K_M in
+> 5/7/11 GiB on floki: 5.5/7.5/13.8 tok/s against 2.8/5.5/7.0 mapped and 0.3/0.2/2.9 for
+> llama.cpp `--repack 0` (its default repack is OOM-killed below the model's size). Qwen3-235B-A22B Q2_K
+> (85.7 GB on 62 GB RAM): 1.8 tok/s with a 16 GiB cache and read-ahead, against 0.7-1.6
+> mapped and 0.4-0.5 for llama.cpp. Open: a VRAM cache beside a GPU, hotlists, sorted prefill
+> reads, io_uring slower than the blocking pool on btrfs/dm-crypt (libxtc gap), the ds4
+> comparison (ds4 streams only on Metal/CUDA/ROCm and only its own models).
+
+ROADMAP feature matrix row "MoE experts streamed from SSD": davros column N → Y (CPU).
+
+README (features list): "Mixture-of-experts models larger than RAM run with
+`--expert-stream`: the routed experts are read from the GGUF into a bounded cache
+(`--expert-cache-mb`) as each token picks them."
+
+## libxtc gaps
+
+1. **io_uring direct reads are slower than the blocking pool** (davros
+   `src/memory/expert_cache.c`, `read_fiber`). On btrfs over dm-crypt every O_DIRECT read is
+   punted to io-wq. With 24-48 reads in flight, a 2.9 MiB read took 52 ms against 18 ms on
+   the blocking pool, and decode ran 26% slower (2.63 against 3.56 tok/s), with 12-20% more
+   bytes read. Raising the ring's bounded io-wq cap from 4 to 32 did not change it. Asks: a
+   per-loop way to set the io-wq caps (today `xtc_runtime_set_iowq_workers` is
+   process-global and read at ring creation, so davros sets it around `xtc_loop_create` and
+   restores it); and libxtc's own measurement of native file reads on a file system that
+   punts, to say when `XTC_IO_BACKEND=uring` should prefer the pool for file I/O.
+2. **No vectored or batched submit for a group of reads.** A layer's misses are top-k x 3
+   reads. davros spawns one fiber per read so they overlap, because `xtc_aio_pread` parks
+   its caller. A `xtc_aio_submit_many(ops, n)` (or an `xtc_aio` op with a completion
+   callback or a future) would read a layer's experts without a fiber each.
+3. **Waiting for a fiber's I/O from a plain thread.** The forward pass runs on a device
+   thread, not a fiber, so it waits on a pthread mutex and condition variable that the read
+   fibers signal. `xtc_future` would fit (one future per expert, `xtc_future_wait` from the
+   device thread), but a future is single-consumer, and two forward passes can wait for one
+   expert. A multi-waiter latch that both fibers and threads can wait on would replace the
+   condition variable.
+4. `xtc_bdev` is not used. It works on whole devices or files with sector-aligned spans,
+   while the experts lie at arbitrary offsets inside one GGUF on a file system. Opening the
+   file with `XTC_FS_DIRECT` and widening each read to `xtc_fs_dio_align` covers it.
+
+## Backend ABI
+
+Unchanged (10). `TransformerWeights` gains one pointer, `expert_stream`, which DvBuild's
+size check covers: a module built before this branch is refused with "rebuild the module",
+as for any struct change.

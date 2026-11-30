@@ -1,0 +1,72 @@
+r1-warm-base	rc=0	tok/s=2.06	wall=41.8	disk_MiB=2990	rss_MiB=19251	calib=0
+r1-warm-ssd	rc=0	tok/s=4.36	wall=25.2	disk_MiB=1272	rss_MiB=19530	calib=0
+r1-mmap-cap12G	rc=0	tok/s=1.38	wall=84.5	disk_MiB=30578	rss_MiB=12239	calib=0
+r1-stream-cap12G	rc=0	tok/s=1.25	wall=62.6	disk_MiB=17406	rss_MiB=3532	calib=0
+r1-ahead-cap12G	rc=0	tok/s=1.04	wall=76.5	disk_MiB=19409	rss_MiB=3533	calib=0
+r1-mmap-cap8G	rc=0	tok/s=0.47	wall=182.5	disk_MiB=92819	rss_MiB=8160	calib=0
+r1-stream-cap8G	rc=0	tok/s=1.00	wall=78.5	disk_MiB=40275	rss_MiB=6343	calib=0
+r1-ahead-cap8G	rc=0	tok/s=0.84	wall=93.7	disk_MiB=42722	rss_MiB=6343	calib=0
+r1-mmap-cap6G	rc=0	tok/s=1.20	wall=105.4	disk_MiB=57520	rss_MiB=6116	calib=0
+r1-stream-cap6G	rc=0	tok/s=2.03	wall=36.9	disk_MiB=62869	rss_MiB=4718	calib=0
+r1-ahead-cap6G	rc=0	tok/s=2.01	wall=37.1	disk_MiB=65586	rss_MiB=4718	calib=0
+r1-uring-cap8G	rc=0	tok/s=2.62	wall=34.9	disk_MiB=42702	rss_MiB=6337	calib=0
+r1-llama-mmap-cap8G	tok/s=NA
+r1-llama-none-cap8G	tok/s=NA
+r2-warm-base	load=1.63	rc=0	tok/s=23.45	wall=3.4	disk_MiB=1	rss_MiB=19525	hits=NA	calib=0
+r2-warm-ssd	load=1.74	rc=0	tok/s=23.12	wall=3.4	disk_MiB=1	rss_MiB=19525	hits=NA	calib=0
+r2-warm-llama-mmap	load=2.72	tok/s=16.305501
+r2-mmap-cap5G	load=3.88	rc=0	tok/s=2.79	wall=24.0	disk_MiB=52129	rss_MiB=5100	hits=NA	calib=0
+r2-stream-c2048	load=3.40	rc=0	tok/s=1.89	wall=20.3	disk_MiB=52695	rss_MiB=4665	hits=43.8% hits	calib=0
+r2-uring-c2048	load=6.04	rc=0	tok/s=1.57	wall=27.3	disk_MiB=55747	rss_MiB=4660	hits=43.8% hits	calib=0
+r3-warm-base	load=1.10	rc=0	tok/s=21.80	wall=3.3	disk_MiB=0	rss_MiB=19525	hits=NA	calib=0
+r3-warm-ssd	load=2.13	rc=0	tok/s=20.40	wall=3.4	disk_MiB=0	rss_MiB=19525	hits=NA	calib=0
+r3-warm-llama-mmap	load=2.12	tok/s=18.097452
+r3-mmap-cap5G	load=2.98	rc=0	tok/s=2.73	wall=24.6	disk_MiB=52518	rss_MiB=5094	hits=NA	calib=0
+r3-stream-c2048	load=3.96	rc=0	tok/s=5.54	wall=9.8	disk_MiB=24500	rss_MiB=4828	hits=43.8% hits	calib=0
+r3-uring-c2048	load=9.47	rc=0	tok/s=3.79	wall=16.0	disk_MiB=27690	rss_MiB=4823	hits=43.8% hits	calib=0
+r4-warm-base	load=1.27	rc=0	tok/s=23.38	wall=3.1	disk_MiB=3	rss_MiB=19525	hits=NA	calib=0
+r4-warm-ssd	load=1.27	rc=0	tok/s=23.60	wall=3.0	disk_MiB=2	rss_MiB=19525	hits=NA	calib=0
+r4-warm-llama-mmap	load=2.13	rc=0	tok/s=21.470608
+r4-mmap-cap5G	load=3.05	rc=0	tok/s=3.06	wall=22.7	disk_MiB=50574	rss_MiB=5099	hits=NA	calib=0
+r4-stream-c2048	load=5.19	rc=0	tok/s=5.66	wall=9.8	disk_MiB=24461	rss_MiB=4828	hits=43.8% hits	calib=0
+r4-uring-c2048	load=6.02	rc=0	tok/s=3.76	wall=15.8	disk_MiB=27782	rss_MiB=4823	hits=43.8% hits	calib=0
+r4-llama-mmap-cap5G	load=6.64	rc=137	tok/s=killed(rc137)
+r4-llama-mmap-norepack-cap5G	load=5.74	rc=0	tok/s=0.359993
+r4-mmap-cap7G	load=15.86	rc=0	tok/s=4.81	wall=18.6	disk_MiB=38595	rss_MiB=7139	hits=NA	calib=0
+r4-stream-c4096	load=13.94	rc=0	tok/s=5.20	wall=12.0	disk_MiB=18430	rss_MiB=6829	hits=58.9% hits	calib=0
+r4-uring-c4096	load=15.68	rc=0	tok/s=4.51	wall=16.4	disk_MiB=21636	rss_MiB=6823	hits=58.9% hits	calib=0
+r4-llama-mmap-cap7G	load=12.36	rc=137	tok/s=killed(rc137)
+r4-llama-mmap-norepack-cap7G	load=10.32	rc=0	tok/s=0.223962
+r4-mmap-cap11G	load=17.14	rc=0	tok/s=4.79	wall=17.7	disk_MiB=32720	rss_MiB=11219	hits=NA	calib=0
+r4-stream-c8192	load=14.05	rc=0	tok/s=11.19	wall=8.8	disk_MiB=12494	rss_MiB=10538	hits=74.1% hits	calib=0
+r4-uring-c8192	load=12.77	rc=0	tok/s=12.09	wall=10.9	disk_MiB=15395	rss_MiB=10532	hits=74.1% hits	calib=0
+r4-llama-mmap-cap11G	load=11.43	rc=137	tok/s=killed(rc137)
+r4-llama-mmap-norepack-cap11G	load=8.52	rc=0	tok/s=2.309724
+r4-mmap-cap15G	load=9.42	rc=0	tok/s=12.35	wall=12.6	disk_MiB=23090	rss_MiB=15293	hits=NA	calib=0
+r4-stream-c12288	load=7.92	rc=0	tok/s=11.88	wall=8.3	disk_MiB=11245	rss_MiB=11998	hits=77.4% hits	calib=0
+r4-uring-c12288	load=12.97	rc=0	tok/s=11.08	wall=12.1	disk_MiB=13756	rss_MiB=11993	hits=77.4% hits	calib=0
+r4-llama-mmap-cap15G	load=10.61	rc=0	tok/s=0.982567
+r4-llama-mmap-norepack-cap15G	load=10.49	rc=0	tok/s=5.829476
+r4-ahead-c4096	load=9.78	rc=0	tok/s=5.65	wall=11.4	disk_MiB=20496	rss_MiB=6823	hits=68.7% hits	calib=0
+r4-llama-nommap	load=15.16	rc=0	tok/s=16.217636
+r5-warm-base	others%=84	psi10=0.00	load=0.85	rc=0	tok/s=21.71	wall=3.7	disk_MiB=2318	rss_MiB=18620	hits=NA	calib=0
+r5-warm-ssd	others%=93	psi10=0.03	load=1.13	rc=0	tok/s=21.64	wall=4.0	disk_MiB=2240	rss_MiB=18690	hits=NA	calib=0
+r5-warm-llama-mmap	load=2.00	rc=0	tok/s=20.248242
+r5-mmap-cap5G	others%=174	psi10=0.08	load=2.18	rc=0	tok/s=2.77	wall=23.0	disk_MiB=52615	rss_MiB=5100	hits=NA	calib=0
+r5-stream-c2048	others%=120	psi10=0.34	load=2.22	rc=0	tok/s=5.49	wall=9.6	disk_MiB=24347	rss_MiB=4828	hits=43.8% hits	calib=0
+r5-llama-mmap-cap5G	load=8.28	rc=137	tok/s=killed(rc137)
+r5-llama-mmap-norepack-cap5G	load=6.87	rc=0	tok/s=0.320997
+r5-mmap-cap7G	others%=141	psi10=1.08	load=12.40	rc=0	tok/s=5.46	wall=17.3	disk_MiB=38177	rss_MiB=7140	hits=NA	calib=0
+r5-stream-c4096	others%=75	psi10=0.23	load=7.27	rc=0	tok/s=7.54	wall=8.4	disk_MiB=18467	rss_MiB=6829	hits=58.9% hits	calib=0
+r5-llama-mmap-cap7G	load=7.65	rc=137	tok/s=killed(rc137)
+r5-llama-mmap-norepack-cap7G	load=7.22	rc=0	tok/s=0.212170
+r5-mmap-cap11G	others%=86	psi10=0.95	load=11.30	rc=0	tok/s=7.01	wall=13.7	disk_MiB=32683	rss_MiB=11218	hits=NA	calib=0
+r5-stream-c8192	others%=133	psi10=0.21	load=8.52	rc=0	tok/s=13.79	wall=6.6	disk_MiB=12660	rss_MiB=10537	hits=74.1% hits	calib=0
+r5-llama-mmap-cap11G	load=7.66	rc=137	tok/s=killed(rc137)
+r5-llama-mmap-norepack-cap11G	load=6.03	rc=0	tok/s=2.877937
+r5-mmap-cap15G	others%=90	psi10=0.31	load=5.36	rc=0	tok/s=17.32	wall=10.4	disk_MiB=23132	rss_MiB=15293	hits=NA	calib=0
+r5-stream-c12288	others%=79	psi10=0.13	load=4.56	rc=0	tok/s=15.82	wall=6.3	disk_MiB=11459	rss_MiB=11999	hits=77.4% hits	calib=0
+r5-llama-mmap-cap15G	load=5.32	rc=0	tok/s=1.108005
+r5-llama-mmap-norepack-cap15G	load=8.26	rc=0	tok/s=6.033607
+r5-ahead-c4096	others%=57	psi10=0.35	load=5.86	rc=0	tok/s=7.87	wall=8.4	disk_MiB=20478	rss_MiB=6842	hits=67.1% hits	calib=0
+r5-llama-nommap	load=8.00	rc=0	tok/s=15.368153
