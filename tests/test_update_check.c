@@ -246,6 +246,14 @@ static void test_cli_checker(void) {
         nanosleep(&ts, NULL);
     }
     TEST_ASSERT_EQ(g_fetches, 1, "it fetched in the background");
+    /* The fetcher counts before it returns; the background check writes the
+     * cache after that. Unlinked before the write, the cache came back and
+     * the next run answered from it (meh, 2026-11-30: 5 runs in 10). */
+    for (int i = 0; i < 40 && !xtc_fs_exists(o.cache_path); i++) {
+        struct timespec ts = { 0, 50L * 1000000L };
+        nanosleep(&ts, NULL);
+    }
+    TEST_ASSERT(xtc_fs_exists(o.cache_path), "the background check wrote the cache");
 
     /* A run long enough for the check: its answer. */
     unlink(o.cache_path);
