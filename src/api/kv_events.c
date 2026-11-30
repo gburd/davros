@@ -36,7 +36,7 @@ struct KvEvents {
     Engine    *eng;
     Kept       ring[KV_EVENTS_KEEP];
     int        head, n;          /* ring: oldest at head */
-    long long  seq, total;
+    long long  seq;
 };
 
 static size_t slot_of(uint64_t h, size_t cap) { return (size_t)(h ^ (h >> 29)) & (cap - 1); }
@@ -154,7 +154,6 @@ void kv_events_commit(KvEvents *h, int engine, long long lost) {
     char *events = jb_finish(&g->batch);
     jb_init(&g->batch);
     long long seq = ++h->seq;
-    h->total += g->n_batch;
     g->n_batch = 0;
     JsonBuf jb;
     jb_init(&jb);
@@ -189,14 +188,6 @@ long long kv_events_seq(KvEvents *h) {
     long long s = h->seq;
     pthread_mutex_unlock(&h->mu);
     return s;
-}
-
-long long kv_events_total(KvEvents *h) {
-    if (!h) return 0;
-    pthread_mutex_lock(&h->mu);
-    long long t = h->total;
-    pthread_mutex_unlock(&h->mu);
-    return t;
 }
 
 char *kv_events_since(KvEvents *h, long long since, size_t max_bytes, long long *next) {

@@ -71,8 +71,4 @@ char *kv_events_since(KvEvents *h, long long since, size_t max_bytes, long long 
  * misses nothing. Heap; NULL out of memory. */
 char *kv_events_snapshot(KvEvents *h);
 
-/* Events published since start, and the batches a slow subscriber missed
- * (the stream had moved past them). /metrics. */
-long long kv_events_total(KvEvents *h);
-
 #endif /* DAVROS_API_KV_EVENTS_H */

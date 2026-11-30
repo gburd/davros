@@ -41,7 +41,6 @@ static void batches_and_resume(void) {
     kv_events_commit(h, 1, 0);
     kv_events_commit(h, 1, 0);                 /* nothing new: no batch */
     TEST_ASSERT_EQ((int)kv_events_seq(h), 2, "two batches, one sequence across engines");
-    TEST_ASSERT_EQ((int)kv_events_total(h), 3, "three events");
     long long next = 0;
     char *all = kv_events_since(h, 0, 0, &next);
     TEST_ASSERT(all && strstr(all, "id: 1\ndata: {\"seq\":1,") && strstr(all, "\"data_parallel_rank\":0"),
