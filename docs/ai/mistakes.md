@@ -5,6 +5,28 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-30.
 
+### 2026-11-30 — --isolate-engine and --otlp-endpoint: what the review of wip/w7-xtc found
+
+- `make check-dst` stopped linking: isolate.o, built against libxtc's real headers, called
+  `davros_rt_init()`, and the DST leaves xtc_rt.o out. It also spawns a real child the
+  simulation cannot run. Fix: isolate.o joins the DST filter-out, and `tests/dst/isolate_stub.c`
+  stands in for the three calls api_info.o and device_setup.o make. Lesson: a new TU that
+  includes libxtc's headers goes into the DST filter-out (Makefile and CMake) in the same
+  commit, and the branch's report carries a check-dst line.
+- The OTLP exporter ran on the server's loop and `xtc_net_dial_deadline` resolves the host name
+  with a synchronous getaddrinfo: 3.4-3.7 s loop stalls per batch with a slow name. Its
+  deadline starts after the lookup. Fix: a thread of its own. Lesson: on a loop, never dial a
+  host name; `xtc_net.h` says so at `xtc_dns_resolve`.
+- Every abnormal exit (give-up, SIGKILL, crash) left the 51-150 MB shared step buffer in
+  /dev/shm, because each new child opened it by name. Fix: a fresh name per child, unlinked as
+  soon as the child has mapped it, plus a start-up sweep. Lesson: a named shared-memory object
+  is unlinked the moment the last process that needs the name has opened it, never at exit.
+- Also: the parent trusted the child's reply sizes and rows (stale logits on a short step), a
+  step's reply had no bound (a lost reply waited for --step-timeout), a child stuck past
+  SIGKILL re-armed the watchdog for ever, the exporter's last flush ran before the drained
+  requests' spans and could take 2 s per batch, and the plants for a dropped reply and for
+  unescaped JSON passed every test. Each now has a test that fails without its fix.
+
 ### 2026-11-30 — quantization_config values accepted outside the formats' own ranges (wip/w7-formats review)
 
 - `hf_quant_config` cast `bits` and `group_size` from `long` to `int` before checking them, so

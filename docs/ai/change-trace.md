@@ -1,8 +1,62 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-11-29. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-11-30. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-11-30: --isolate-engine review fixes (wip/w7-xtc)
+
+- What: the shared step buffers get a fresh name per child, unlinked once the child has mapped
+  them (relay_replay re-creates each and maps it over the old one with MAP_FIXED, so the batch
+  core's views stay valid), and a start-up sweep removes those of dead pids; a step's reply
+  waits --step-timeout + 5 s; dv_isolate_kill_child gives up (exit 70) on a child still running
+  10 s after its SIGKILL; every reply's length, output rows and sizes are checked and
+  same_kernel_rows is copied into parent memory; the injection point davros.isolate.child_down
+  marks the relay's death decision; check-dst links a stub of backend/isolate.h.
+- Why: review findings F2, F4, F7, F12, F13, F14 (/scratch/davros/reviews/w7-xtc.md).
+- Affected: src/backend/isolate.c, include/backend/isolate.h, src/api/http_server.c,
+  include/engine/engine.h, tests/e2e_isolate_engine.sh, tests/test_engine_restart.c,
+  tests/dst/isolate_stub.c, Makefile, CMakeLists.txt, docs/WEBUI_GUIDE.md, CHANGELOG.md.
+
+### 2026-11-29: --otlp-endpoint, a span per generation request (wip/w7-xtc)
+
+- What: src/api/otlp.c. A generation request gets an OtlpSpan in its Conn when its route is known
+  (ids from the OS random source; a W3C traceparent header joins the caller's trace), its status
+  from the first status line the server writes for it, and its timings and tokens at
+  request_release, which runs on every exit (faults and kills too); then a bounded queue (1024).
+  An exporter thread POSTs OTLP/HTTP JSON batches (64 spans or 1 s) with xtc_net_dial_deadline
+  and conn_write_all, one 2 s attempt per batch; /metrics counts spans exported and dropped and
+  the batches that failed. It is a thread, not a proc on the app's loop, because the dial
+  resolves the host name with a synchronous getaddrinfo (review F1: 3.4-3.7 s loop stalls per
+  batch with a name that resolved slowly). server_teardown stops it after the app's loop ended,
+  so the spans of requests the drain let finish go out too, in one flush bounded to 2 s.
+- Why: ROADMAP 2.15 / 3.26.
+- Not done: exporting libxtc's xtc_trace message ring as spans. It records only while tracing is
+  on, which libxtc documents as a tax on every message; the request span covers the use.
+- Affected: src/api/otlp.c, include/api/otlp.h, src/api/http_server.c (Conn status and span, the
+  traceparent header, the exporter child, /metrics), src/api/api_info.c, src/cli/{args,main}.c,
+  src/config/davros_config.c, include/api/server_config.h, docs/WEBUI_GUIDE.md,
+  tests/test_otlp.c, tests/e2e_otlp.sh, CHANGELOG.md.
+
+### 2026-11-29: --isolate-engine, the GPU module in a child process (wip/w7-xtc)
+
+- What: backend/isolate.c, a proxy DvBackendOps in the parent whose ops are requests over
+  libxtc's xproc channel to a child process (this binary re-exec'd by xtc_xproc_spawn_entry),
+  which loads the model again and runs the real module. Steps cross through one POSIX shared
+  mapping per part. A relay proc (TRANSIENT child of an xtc_sup on a loop thread of its own,
+  libxtc 2.4's restart backoff) owns the child; on its DOWN it fails the request in flight,
+  kills the engine (the restart answers running requests 503 and keeps queued ones), and the
+  next relay spawns a fresh child and re-creates the devices and parts. The hang watchdog kills
+  the child under the flag instead of exiting 70; 5 child deaths a minute make the server exit 70.
+- Why: ROADMAP 2.14, unblocked by libxtc 2.4's xtc_xproc_parent_send / recv_from (report 21.5).
+- Caveats: the child waits for each step's fence itself (no fd passing over xproc, libxtc gap
+  G2), so no CPU/GPU overlap under the flag; davros writes its own relay body because
+  xtc_xproc_child_body forwards only the drain message (G1); the child polls getppid because an
+  xproc child whose root waits on a plain thread outlives its parent (G3). POSIX only; one device,
+  decoder models.
+- Affected: src/backend/isolate.c, include/backend/isolate.h, src/cli/{main,args,device_setup}.c,
+  src/api/{http_server,api_info}.c, src/engine/engine.c, src/config/davros_config.c,
+  tests/e2e_isolate_engine.sh, CMakeLists.txt, CHANGELOG.md.
 
 ### 2026-11-29 — KV block events and session_id (wip/w7-api, ROADMAP 3.17, 3.25)
 
@@ -103,46 +157,6 @@
 - 512-row passes: generate_ex, so the CLI, the REPL, --agent and the server's sequential and
   exclusive jobs; the batch core keeps 128. AMX tests: DAVROS_REQUIRE_AMX=1 fails them when the
   tiles are off.
-
-### 2026-11-29: --otlp-endpoint, a span per generation request (wip/w7-xtc)
-
-- What: src/api/otlp.c. A generation request gets an OtlpSpan in its Conn when its route is known
-  (ids from the OS random source; a W3C traceparent header joins the caller's trace), its status
-  from the first status line the server writes for it, and its timings and tokens at
-  request_release, which runs on every exit (faults and kills too); then a bounded queue (1024).
-  An exporter thread POSTs OTLP/HTTP JSON batches (64 spans or 1 s) with xtc_net_dial_deadline
-  and conn_write_all, one 2 s attempt per batch; /metrics counts spans exported and dropped and
-  the batches that failed. It is a thread, not a proc on the app's loop, because the dial
-  resolves the host name with a synchronous getaddrinfo (review F1: 3.4-3.7 s loop stalls per
-  batch with a name that resolved slowly). server_teardown stops it after the app's loop ended,
-  so the spans of requests the drain let finish go out too, in one flush bounded to 2 s.
-- Why: ROADMAP 2.15 / 3.26.
-- Not done: exporting libxtc's xtc_trace message ring as spans. It records only while tracing is
-  on, which libxtc documents as a tax on every message; the request span covers the use.
-- Affected: src/api/otlp.c, include/api/otlp.h, src/api/http_server.c (Conn status and span, the
-  traceparent header, the exporter child, /metrics), src/api/api_info.c, src/cli/{args,main}.c,
-  src/config/davros_config.c, include/api/server_config.h, docs/WEBUI_GUIDE.md,
-  tests/test_otlp.c, tests/e2e_otlp.sh, CHANGELOG.md.
-
-### 2026-11-29: --isolate-engine, the GPU module in a child process (wip/w7-xtc)
-
-- What: backend/isolate.c, a proxy DvBackendOps in the parent whose ops are requests over
-  libxtc's xproc channel to a child process (this binary re-exec'd by xtc_xproc_spawn_entry),
-  which loads the model again and runs the real module. Steps cross through one POSIX shared
-  mapping per part. A relay proc (TRANSIENT child of an xtc_sup on a loop thread of its own,
-  libxtc 2.4's restart backoff) owns the child; on its DOWN it fails the request in flight,
-  kills the engine (the restart answers running requests 503 and keeps queued ones), and the
-  next relay spawns a fresh child and re-creates the devices and parts. The hang watchdog kills
-  the child under the flag instead of exiting 70; 5 child deaths a minute make the server exit 70.
-- Why: ROADMAP 2.14, unblocked by libxtc 2.4's xtc_xproc_parent_send / recv_from (report 21.5).
-- Caveats: the child waits for each step's fence itself (no fd passing over xproc, libxtc gap
-  G2), so no CPU/GPU overlap under the flag; davros writes its own relay body because
-  xtc_xproc_child_body forwards only the drain message (G1); the child polls getppid because an
-  xproc child whose root waits on a plain thread outlives its parent (G3). POSIX only; one device,
-  decoder models.
-- Affected: src/backend/isolate.c, include/backend/isolate.h, src/cli/{main,args,device_setup}.c,
-  src/api/{http_server,api_info}.c, src/engine/engine.c, src/config/davros_config.c,
-  tests/e2e_isolate_engine.sh, CMakeLists.txt, CHANGELOG.md.
 
 ### 2026-11-29: libxtc submodule to v2026.11.29 (wip/w7-xtc)
 
