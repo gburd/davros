@@ -20,8 +20,16 @@
  * AVX2 the size made no difference. generate_ex serves the CLI, the REPL,
  * --agent, and the server's sequential path (no --parallel) and exclusive
  * jobs (best_of, mcts, images, echo with logprobs): one sequence, so no
- * decode rows wait for a larger pass. The scratch grows by 38 MB on
- * SmolLM2-1.7B (98 KB a row). */
+ * decode rows wait for a larger pass.
+ * The pass's scratch (spec_batch_scratch_alloc: x, xb, xb2 and q of dim
+ * floats, hb and hb2 of hidden_dim floats) takes 4 * (4 * dim + 2 *
+ * hidden_dim) bytes a row: at 512 rows 48 MiB on SmolLM2-1.7B (12 at 128),
+ * 102 MiB on a 7B shape (dim 3584, hidden 18944), 176 MiB on a 70B shape
+ * (8192, 28672). The GEMMs' per-thread activation buffers grow with the
+ * rows too (Q8_0 40 B and Q8K 292 B per row and block; the 70B FFN down
+ * projection's Q8K buffer is 16 MiB at 512 rows). The KV and fit planners
+ * count none of it; a failed scratch allocation falls back to token by
+ * token. */
 #define PREFILL_CHUNK 128
 #define PREFILL_CHUNK_AMX 512
 /* Rows per pass when every row's logits are kept (echo with logprobs): a
