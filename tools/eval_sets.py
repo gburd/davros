@@ -114,8 +114,11 @@ def ask(base, kind, item, key=None):
     return (msg.get("content") or ""), d["choices"][0].get("finish_reason"), d.get("usage", {}), time.time() - t0
 
 
-def run_set(base, name, out_path, parallel, key=None):
+def run_set(base, name, out_path, parallel, key=None, part=""):
     kind, items = load_set(name)
+    if part:   # "i/n": the i-th of n equal slices, so a long set runs in several holds
+        i, n = (int(x) for x in part.split("/"))
+        items = items[len(items) * (i - 1) // n: len(items) * i // n]
 
     def one(i):
         item = items[i]
@@ -165,12 +168,45 @@ def regrade(path):
     print(f"{path}: {name} {n_ok}/{len(recs)}")
 
 
+def merge_parts(out):
+    """<engine>-<set>.part<i>of<n>.jsonl, all n of them, into <engine>-<set>.jsonl."""
+    groups = {}
+    for fn in os.listdir(out):
+        m = re.match(r"(.+)\.part(\d+)of(\d+)\.jsonl$", fn)
+        if m:
+            groups.setdefault((m.group(1), int(m.group(3))), {})[int(m.group(2))] = fn
+    for (stem, n), parts in groups.items():
+        if sorted(parts) != list(range(1, n + 1)):
+            print(f"{stem}: parts {sorted(parts)} of {n}, not merged")
+            continue
+        recs, secs, name = [], 0.0, None
+        for i in range(1, n + 1):
+            with open(os.path.join(out, parts[i])) as f:
+                for line in f:
+                    r = json.loads(line)
+                    if r.get("summary"):
+                        secs += r["seconds"]
+                        name = r["set"]
+                    else:
+                        recs.append(r)
+        n_ok = sum(r["correct"] for r in recs)
+        summary = {"summary": True, "set": name, "items": len(recs), "correct": n_ok,
+                   "accuracy": round(n_ok / len(recs), 4),
+                   "unparsed": sum(r.get("extracted") is None and "error" not in r for r in recs),
+                   "errors": sum("error" in r for r in recs), "seconds": round(secs, 1), "parts": n}
+        with open(os.path.join(out, stem + ".jsonl"), "w") as f:
+            for r in recs:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            f.write(json.dumps(summary) + "\n")
+        print(f"{stem}: {n_ok}/{len(recs)} from {n} parts")
+
+
 def write_summary(out, model):
     """summary.md from the summary line of every trace in out, so runs of
     one engine at a time add up to one table."""
     rows = []
     for fn in sorted(os.listdir(out)):
-        if not fn.endswith(".jsonl"):
+        if not fn.endswith(".jsonl") or ".part" in fn:
             continue
         with open(os.path.join(out, fn)) as f:
             last = None
@@ -247,11 +283,18 @@ def main():
     ap.add_argument("--cpus", default="", help="taskset CPU list for the servers")
     ap.add_argument("--parallel", type=int, default=4, help="requests in flight (and server slots)")
     ap.add_argument("--ctx", type=int, default=2048, help="context per slot")
+    ap.add_argument("--part", default="", help="i/n: run the i-th of n slices of each set (trace "
+                    "<engine>-<set>.part<i>of<n>.jsonl; --merge joins them)")
+    ap.add_argument("--merge", action="store_true", help="join each engine's part traces in --out into one")
     ap.add_argument("--regrade", help="grade a trace again and print its score")
     a = ap.parse_args()
     stop_on_signal()
     if a.regrade:
         regrade(a.regrade)
+        return 0
+    if a.merge:
+        merge_parts(a.out)
+        write_summary(a.out, os.path.basename(a.model) if a.model else "")
         return 0
     if not a.set or not a.out:
         ap.error("--set and --out are required")
@@ -276,7 +319,9 @@ def main():
             if proc:
                 wait_health(base, proc)
             for name in a.set:
-                s = run_set(base, name, os.path.join(a.out, f"{engine}-{name}.jsonl"), a.parallel, a.api_key)
+                tag = f".part{a.part.replace('/', 'of')}" if a.part else ""
+                s = run_set(base, name, os.path.join(a.out, f"{engine}-{name}{tag}.jsonl"), a.parallel,
+                            a.api_key, a.part)
                 print(f"{engine} {name}: {s['correct']}/{s['items']} ({s['accuracy'] * 100:.1f}%), "
                       f"unparsed {s['unparsed']}, errors {s['errors']}, {s['seconds']} s", flush=True)
         finally:
