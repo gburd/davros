@@ -120,7 +120,7 @@ void vk_cmd_cache_stats(const VkCtx *c, unsigned long long *replays, unsigned lo
 /* on 0: vk_begin_cached records every time (as DAVROS_VK_CMD_CACHE=0). */
 void vk_cmd_cache_set(VkCtx *c, int on);
 void vk_dispatch(VkCtx *c, const VkPipe *p, const void *push, uint32_t gx, uint32_t gy, uint32_t gz);
-void vk_barrier(VkCtx *c);                  /* compute writes -> compute reads */
+void vk_barrier(VkCtx *c);                  /* compute and transfer writes -> later reads and writes */
 void vk_copy(VkCtx *c, const VkBuf *src, size_t src_off, VkBuf *dst, size_t dst_off, size_t bytes);
 int  vk_submit_wait(VkCtx *c);              /* returns 0, or -1 on device loss / timeout */
 
