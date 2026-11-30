@@ -58,13 +58,22 @@ static int held_grow(Engine *e) {
     return 0;
 }
 
+/* Stores h (or updates it). The probe runs to the first empty slot, so a
+ * hash already held past a removed slot is found and not entered twice;
+ * the first removed slot on the way is reused only when h is absent. */
 static void held_put(Engine *e, uint64_t h, uint64_t parent, uint64_t lora) {
     if (h < 2) return;
     if ((e->n + e->dead + 1) * 2 > e->cap && held_grow(e) != 0) return;
-    size_t j = slot_of(h, e->cap);
-    while (e->t[j].hash >= 2 && e->t[j].hash != h) j = (j + 1) & (e->cap - 1);
-    if (e->t[j].hash != h) e->n++;
-    if (e->t[j].hash == 1) e->dead--;
+    size_t j = slot_of(h, e->cap), reuse = e->cap;
+    for (; e->t[j].hash && e->t[j].hash != h; j = (j + 1) & (e->cap - 1))
+        if (e->t[j].hash == 1 && reuse == e->cap) reuse = j;
+    if (e->t[j].hash != h) {
+        e->n++;
+        if (reuse != e->cap) {
+            j = reuse;
+            e->dead--;
+        }
+    }
     e->t[j] = (Held){ h, parent, lora };
 }
 

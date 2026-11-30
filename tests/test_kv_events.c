@@ -103,9 +103,34 @@ static void gap_and_lost(void) {
     kv_events_free(h);
 }
 
+/* The snapshot's block set stays a set: a hash stored again after another
+ * hash in its probe chain was removed is still one entry (review C8).
+ * 2 and 1026 share a slot in a 1024-slot table. */
+static void held_set_stays_a_set(void) {
+    KvEvents *h = kv_events_new(1, 4);
+    int tok[4] = { 1, 2, 3, 4 };
+    KvPoolEvent a = stored(2, 0, NULL), b = stored(1026, 0, NULL), ra = removed(2);
+    kv_events_add(h, 0, &a, tok);
+    kv_events_add(h, 0, &b, tok);
+    kv_events_add(h, 0, &ra, NULL);
+    kv_events_add(h, 0, &b, tok);
+    kv_events_commit(h, 0, 0);
+    char *snap = kv_events_snapshot(h);
+    TEST_ASSERT(snap && strstr(snap, "\"blocks\":[[1026,null,null]]}"), "1026 is held once");
+    free(snap);
+    KvPoolEvent rb = removed(1026);
+    kv_events_add(h, 0, &rb, NULL);
+    kv_events_commit(h, 0, 0);
+    snap = kv_events_snapshot(h);
+    TEST_ASSERT(snap && strstr(snap, "\"blocks\":[]}"), "and one removal leaves none");
+    free(snap);
+    kv_events_free(h);
+}
+
 int main(void) {
     printf("=== KV block events (api/kv_events) ===\n");
     RUN_TEST(batches_and_resume);
     RUN_TEST(gap_and_lost);
+    RUN_TEST(held_set_stays_a_set);
     TEST_SUMMARY();
 }
