@@ -3,6 +3,7 @@
  */
 #include "transformer/moe_stream.h"
 #include "kv_cache/kv_strategy.h"
+#include "memory/mapped_file.h"
 #include "transformer/moe_experts.h"
 
 #include <xtc.h>
@@ -116,6 +117,16 @@ static size_t other_bytes(const GGUFHeader *hdr, size_t routed) {
     return all > routed ? all - routed : 0;
 }
 
+/* Asks the kernel to read in every tensor but the routed experts (the
+ * model maps lazily in this mode, and touching them first at 4 KiB a fault
+ * under MADV_RANDOM takes minutes on a large model). */
+static void willneed_others(const GGUFHeader *hdr) {
+    for (uint64_t i = 0; i < hdr->n_tensors; i++) {
+        const GGUFTensor *t = &hdr->tensors[i];
+        if (t->data && !strstr(t->name, "_exps.")) mapped_file_willneed(t->data, t->size_bytes);
+    }
+}
+
 /* The budget the user gave, or the auto one: what is free less a margin,
  * less `rest` (the mapped tensors and the KV cache, which are not resident
  * yet: the load maps lazily and the KV pages are committed on first write).
@@ -165,6 +176,7 @@ int moe_stream_attach(TransformerWeights *w, const Config *cfg, const MoEConfig 
         free(ms);
         return -1;
     }
+    willneed_others(hdr);
     ExpertCacheStats st;
     expert_cache_stats(ms->cache, &st);
     printf("[expert-stream] routed experts %.1f GiB; cache %d experts of %.1f MiB (%.1f GiB, "

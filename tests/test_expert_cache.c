@@ -1,0 +1,388 @@
+/*
+ * tests/test_expert_cache.c: --expert-stream (memory/expert_cache.c,
+ * transformer/moe_stream.c).
+ *
+ *   - the cache alone, over a file of known bytes: a miss reads the expert's
+ *     three matrices to the right place (unaligned offsets, direct and
+ *     buffered), a second acquire hits, CLOCK evicts an unpinned slot and
+ *     never a pinned one, every slot pinned serves from the mapping, a failed
+ *     read (fault injection) serves from the mapping, and the counters add
+ *     up;
+ *   - a qwen3moe model written to a GGUF (Q8_0 experts), loaded the way the
+ *     CLI loads it: the logits of a one-row decode and of a batched prefill
+ *     with the experts streamed through a 3-expert cache are the same bits
+ *     as from the mapping, with and without the next layer read ahead, and
+ *     with every read failed.
+ */
+#include "test_harness.h"
+
+#include "cli/model_load.h"
+#include "core/gguf_reader.h"
+#include "kv_cache/sliding_window.h"
+#include "math/simd_dispatch.h"
+#include "memory/expert_cache.h"
+#include "memory/mapped_file.h"
+#include "quant/gguf_write.h"
+#include "quant/kquant.h"
+#include "speculative/spec_scratch.h"
+#include "threading/thread_pool.h"
+#include "transformer/forward.h"
+#include "transformer/moe_stream.h"
+
+#include <xtc_inject.h>
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ── the cache alone ───────────────────────────────────────────────────── */
+
+#define FC_LAYERS 2
+#define FC_EXPERTS 6
+#define FC_MAT 5000   /* bytes of each matrix: not a multiple of any alignment */
+#define FC_GAP 123    /* bytes between matrices in the file */
+
+typedef struct {
+    const uint8_t *file;   /* the file's bytes, as the mapping would hold them */
+} FileSrc;
+
+static uint64_t fc_off(int layer, int e, int m) {
+    return 777 + (((uint64_t)layer * FC_EXPERTS + (uint64_t)e) * 3 + (uint64_t)m) *
+                     (FC_MAT + FC_GAP);
+}
+
+static int fc_src(void *user, int layer, int e, ExpertSrc *out) {
+    const FileSrc *f = (const FileSrc *)user;
+    if (layer < 0 || layer >= FC_LAYERS || e < 0 || e >= FC_EXPERTS) return -1;
+    for (int m = 0; m < 3; m++) {
+        out->off[m] = fc_off(layer, e, m);
+        out->bytes[m] = FC_MAT;
+        out->mapped[m] = f->file + out->off[m];
+    }
+    return 0;
+}
+
+static uint8_t *write_file(const char *path, size_t *len) {
+    *len = (size_t)fc_off(FC_LAYERS, 0, 0) + 4096;
+    uint8_t *b = (uint8_t *)malloc(*len);
+    uint32_t x = 99;
+    for (size_t i = 0; i < *len; i++) {
+        x = x * 1664525u + 1013904223u;
+        b[i] = (uint8_t)(x >> 24);
+    }
+    FILE *f = fopen(path, "wb");
+    if (!f || fwrite(b, 1, *len, f) != *len) {
+        if (f) fclose(f);
+        free(b);
+        return NULL;
+    }
+    fclose(f);
+    return b;
+}
+
+/* 1 when ref's three pointers hold expert (layer, e)'s bytes. */
+static int holds(const ExpertRef *r, const uint8_t *file, int layer, int e) {
+    for (int m = 0; m < 3; m++)
+        if (!r->p[m] || memcmp(r->p[m], file + fc_off(layer, e, m), FC_MAT) != 0) return 0;
+    return 1;
+}
+
+/* Attached to davros.expert_cache.fail_read: its presence fails every read. */
+static void fail_reads(const char *name, void *user) {
+    (void)name;
+    (void)user;
+}
+
+static void cache_case(int direct) {
+    const char *path = tn_test_tmp("expert_cache.bin");
+    size_t len = 0;
+    uint8_t *file = write_file(path, &len);
+    TEST_ASSERT(file != NULL, "test file written");
+    if (!file) return;
+    FileSrc fs = { file };
+    /* Room for 3 slots, whatever the alignment padding. */
+    ExpertCacheOpts o = { path, FC_LAYERS, FC_EXPERTS, 0, 3 * FC_MAT, 2, fc_src, &fs, direct };
+    o.budget_bytes = 3 * (3 * FC_MAT + 6 * 4096) + 100;
+    ExpertCache *c = expert_cache_create(&o);
+    TEST_ASSERT(c != NULL, "cache created");
+    if (!c) { free(file); return; }
+    ExpertCacheStats st;
+    expert_cache_stats(c, &st);
+    /* Three with direct reads (4 KiB padding per matrix end); more when
+     * buffered (no padding). */
+    const int ns = st.n_slots;
+    TEST_ASSERT(ns >= 3 && ns < FC_LAYERS * FC_EXPERTS, "slots for the budget");
+
+    /* A miss reads; the same expert again hits. */
+    int picks[2] = { 4, 1 };
+    ExpertRef r[FC_LAYERS * FC_EXPERTS];
+    TEST_ASSERT_EQ(expert_cache_acquire(c, 1, picks, 2, r), 0, "acquire");
+    expert_cache_wait(c, 1, picks, 2, r);
+    TEST_ASSERT(holds(&r[0], file, 1, 4) && holds(&r[1], file, 1, 1), "misses read the bytes");
+    TEST_ASSERT(r[0].slot >= 0 && r[1].slot >= 0, "both in slots");
+    TEST_ASSERT(r[0].p[0] != file + fc_off(1, 4, 0), "a slot, not the mapping");
+    expert_cache_release(c, r, 2);
+    TEST_ASSERT_EQ(expert_cache_acquire(c, 1, picks, 1, r), 0, "acquire again");
+    expert_cache_wait(c, 1, picks, 1, r);
+    TEST_ASSERT(holds(&r[0], file, 1, 4), "the hit has the bytes");
+    expert_cache_release(c, r, 1);
+    expert_cache_stats(c, &st);
+    TEST_ASSERT(st.misses == 2 && st.hits == 1, "two misses, one hit");
+    /* tmpfs refuses O_DIRECT: the cache then reads buffered. */
+    TEST_ASSERT(st.direct <= direct, "direct only when asked");
+
+    /* Pin every slot (experts of layer 0 first, then layer 1): one more
+     * comes from the mapping, and the pinned ones keep their bytes. */
+    int lay[FC_LAYERS * FC_EXPERTS], exp_[FC_LAYERS * FC_EXPERTS];
+    for (int i = 0; i < ns; i++) {
+        lay[i] = i / FC_EXPERTS;
+        exp_[i] = i % FC_EXPERTS;
+        (void)expert_cache_acquire(c, lay[i], &exp_[i], 1, &r[i]);
+        expert_cache_wait(c, lay[i], &exp_[i], 1, &r[i]);
+    }
+    const int xl = ns / FC_EXPERTS, xe = ns % FC_EXPERTS;
+    ExpertRef r4;
+    (void)expert_cache_acquire(c, xl, &xe, 1, &r4);
+    expert_cache_wait(c, xl, &xe, 1, &r4);
+    TEST_ASSERT(r4.slot < 0 && r4.p[0] == file + fc_off(xl, xe, 0), "all pinned: the mapping");
+    int kept = 1;
+    for (int i = 0; i < ns; i++) kept &= r[i].slot >= 0 && holds(&r[i], file, lay[i], exp_[i]);
+    TEST_ASSERT(kept, "pinned slots keep their experts");
+    for (int i = 0; i < ns; i++) expert_cache_release(c, &r[i], 1);
+    expert_cache_release(c, &r4, 1);
+
+    /* A failed read: the mapping, and the slot is free again. */
+    TEST_ASSERT_EQ(xtc_inject_attach("davros.expert_cache.fail_read", fail_reads, NULL), XTC_OK,
+                   "attach the read failure");
+    int bad = 5;
+    ExpertRef rb;
+    (void)expert_cache_acquire(c, 1, &bad, 1, &rb);
+    expert_cache_wait(c, 1, &bad, 1, &rb);
+    TEST_ASSERT(rb.slot < 0 && rb.p[2] == file + fc_off(1, 5, 2), "failed read: the mapping");
+    expert_cache_release(c, &rb, 1);
+    (void)xtc_inject_detach("davros.expert_cache.fail_read");
+    (void)expert_cache_acquire(c, 1, &bad, 1, &rb);
+    expert_cache_wait(c, 1, &bad, 1, &rb);
+    TEST_ASSERT(rb.slot >= 0 && holds(&rb, file, 1, 5), "read again once reads work");
+    expert_cache_release(c, &rb, 1);
+
+    /* A read-ahead fills a free or cold slot without pinning it. */
+    int ahead[1] = { 3 };
+    expert_cache_prefetch(c, 1, ahead, 1);
+    ExpertRef ra;
+    (void)expert_cache_acquire(c, 1, ahead, 1, &ra);
+    expert_cache_wait(c, 1, ahead, 1, &ra);
+    TEST_ASSERT(holds(&ra, file, 1, 3), "read-ahead bytes");
+    expert_cache_release(c, &ra, 1);
+    expert_cache_stats(c, &st);
+    TEST_ASSERT(st.prefetched <= 1, "at most one read ahead");
+    TEST_ASSERT(st.fallbacks == 2, "two from the mapping (all pinned, the failed read)");
+
+    expert_cache_destroy(c);
+    remove(path);
+    free(file);
+}
+
+static void test_cache(void) {
+    cache_case(1);
+    cache_case(0);
+    TEST_ASSERT(expert_cache_slots_for(100, 30) == 3 && expert_cache_slots_for(1, 0) == 0,
+                "slots_for");
+}
+
+/* ── a model ───────────────────────────────────────────────────────────── */
+
+#define M_DIM 64
+#define M_LAYERS 3
+#define M_HEADS 2
+#define M_KV 1
+#define M_HD 32
+#define M_EXP 8
+#define M_TOPK 2
+#define M_EHID 64
+#define M_VOCAB 40
+
+static uint32_t g_rng = 4242;
+static float frand(void) {
+    g_rng = g_rng * 1664525u + 1013904223u;
+    return ((float)(g_rng >> 8) / 16777216.0f) * 2.0f - 1.0f;
+}
+
+static void f32_tensor(GgufWriter *w, const char *name, uint64_t d0, uint64_t d1) {
+    uint64_t d[2] = { d0, d1 };
+    gw_tensor(w, name, d1 ? 2 : 1, d, GGUF_TYPE_F32, 0);
+}
+
+/* The model's tensors, in file order: name, dims, type. */
+typedef struct {
+    char     name[64];
+    uint32_t nd;
+    uint64_t d[3];
+    int      type;
+    float    scale;   /* 0: a norm (all 1) */
+} TDef;
+
+static int model_tensors(TDef *t) {
+    int n = 0;
+#define ADD(nm, n_d, a, b, c, ty, sc)                                                           \
+    do {                                                                                        \
+        snprintf(t[n].name, sizeof(t[n].name), "%s", nm);                                       \
+        t[n].nd = n_d; t[n].d[0] = a; t[n].d[1] = b; t[n].d[2] = c;                             \
+        t[n].type = ty; t[n].scale = sc; n++;                                                   \
+    } while (0)
+    ADD("token_embd.weight", 2, M_DIM, M_VOCAB, 0, GGUF_TYPE_F32, 0.5f);
+    ADD("output_norm.weight", 1, M_DIM, 0, 0, GGUF_TYPE_F32, 0.0f);
+    ADD("output.weight", 2, M_DIM, M_VOCAB, 0, GGUF_TYPE_F32, 0.3f);
+    for (int l = 0; l < M_LAYERS; l++) {
+        char nm[64];
+#define BLK(suffix) (snprintf(nm, sizeof(nm), "blk.%d.%s", l, suffix), nm)
+        ADD(BLK("attn_norm.weight"), 1, M_DIM, 0, 0, GGUF_TYPE_F32, 0.0f);
+        ADD(BLK("ffn_norm.weight"), 1, M_DIM, 0, 0, GGUF_TYPE_F32, 0.0f);
+        ADD(BLK("attn_q_norm.weight"), 1, M_HD, 0, 0, GGUF_TYPE_F32, 0.0f);
+        ADD(BLK("attn_k_norm.weight"), 1, M_HD, 0, 0, GGUF_TYPE_F32, 0.0f);
+        ADD(BLK("attn_q.weight"), 2, M_DIM, M_HEADS * M_HD, 0, GGUF_TYPE_F32, 0.2f);
+        ADD(BLK("attn_k.weight"), 2, M_DIM, M_KV * M_HD, 0, GGUF_TYPE_F32, 0.2f);
+        ADD(BLK("attn_v.weight"), 2, M_DIM, M_KV * M_HD, 0, GGUF_TYPE_F32, 0.2f);
+        ADD(BLK("attn_output.weight"), 2, M_HEADS * M_HD, M_DIM, 0, GGUF_TYPE_F32, 0.2f);
+        ADD(BLK("ffn_gate_inp.weight"), 2, M_DIM, M_EXP, 0, GGUF_TYPE_F32, 1.0f);
+        ADD(BLK("ffn_gate_exps.weight"), 3, M_DIM, M_EHID, M_EXP, GGUF_TYPE_Q8_0, 0.3f);
+        ADD(BLK("ffn_up_exps.weight"), 3, M_DIM, M_EHID, M_EXP, GGUF_TYPE_Q8_0, 0.3f);
+        ADD(BLK("ffn_down_exps.weight"), 3, M_EHID, M_DIM, M_EXP, GGUF_TYPE_Q8_0, 0.3f);
+#undef BLK
+    }
+#undef ADD
+    return n;
+}
+
+static const char *write_model(void) {
+    const char *path = tn_test_tmp("expert_stream_model.gguf");
+    GgufWriter w;
+    if (gw_init(&w, path) != 0) return NULL;
+    gw_kv_str(&w, "general.architecture", "qwen3moe");
+    gw_kv_u32(&w, "qwen3moe.block_count", M_LAYERS);
+    gw_kv_u32(&w, "qwen3moe.embedding_length", M_DIM);
+    gw_kv_u32(&w, "qwen3moe.feed_forward_length", M_EHID);
+    gw_kv_u32(&w, "qwen3moe.attention.head_count", M_HEADS);
+    gw_kv_u32(&w, "qwen3moe.attention.head_count_kv", M_KV);
+    gw_kv_u32(&w, "qwen3moe.attention.key_length", M_HD);
+    gw_kv_u32(&w, "qwen3moe.attention.value_length", M_HD);
+    gw_kv_u32(&w, "qwen3moe.context_length", 64);
+    gw_kv_u32(&w, "qwen3moe.expert_count", M_EXP);
+    gw_kv_u32(&w, "qwen3moe.expert_used_count", M_TOPK);
+    gw_kv_u32(&w, "qwen3moe.expert_feed_forward_length", M_EHID);
+    gw_kv_f32(&w, "qwen3moe.attention.layer_norm_rms_epsilon", 1e-6f);
+    gw_kv_f32(&w, "qwen3moe.rope.freq_base", 10000.0f);
+    static TDef t[64];
+    const int n = model_tensors(t);
+    for (int i = 0; i < n; i++) {
+        if (t[i].nd == 1) f32_tensor(&w, t[i].name, t[i].d[0], 0);
+        else gw_tensor(&w, t[i].name, t[i].nd, t[i].d, t[i].type, 0);
+    }
+    gw_begin(&w);
+    for (int i = 0; i < n; i++) {
+        size_t el = (size_t)t[i].d[0] * (t[i].nd > 1 ? (size_t)t[i].d[1] : 1) *
+                    (t[i].nd > 2 ? (size_t)t[i].d[2] : 1);
+        float *f = (float *)malloc(el * sizeof(float));
+        for (size_t k = 0; k < el; k++) f[k] = t[i].scale > 0 ? t[i].scale * frand() : 1.0f;
+        if (t[i].type == GGUF_TYPE_F32) {
+            gw_tensor_data(&w, f, el * sizeof(float));
+        } else {
+            size_t bytes = gw_tensor_bytes(t[i].type, t[i].nd, t[i].d);
+            void *q = malloc(bytes);
+            (void)kq_quantize_rows(t[i].type, f, q, (int64_t)(el / t[i].d[0]), (int64_t)t[i].d[0],
+                                   NULL);
+            gw_tensor_data(&w, q, bytes);
+            free(q);
+        }
+        free(f);
+    }
+    return gw_finish(&w) == 0 ? path : NULL;
+}
+
+#define N_PROMPT 5
+#define N_DEC 4
+static const int k_prompt[N_PROMPT] = { 3, 17, 9, 30, 1 };
+
+/* The logits of a batched prefill of k_prompt, then of N_DEC one-row decode
+ * steps (argmax fed back), into out ([N_PROMPT + N_DEC][vocab]). */
+static int run(LoadedModel *m, ThreadPool *tp, float *out) {
+    RunState *s = m->state;
+    const int V = m->config.vocab_size;
+    s->current_pos = 0;
+    sw_init(&s->sw, s->max_seq_len, 0);
+    SpecBatchScratch sb;
+    memset(&sb, 0, sizeof(sb));
+    if (spec_batch_scratch_alloc(&sb, &m->config, N_PROMPT) != TN_OK) return -1;
+    TernaryError e = transformer_forward_batch(k_prompt, 0, N_PROMPT, &m->config, &m->weights, s,
+                                               &sb, &m->moe_config, tp, out);
+    spec_batch_scratch_free(&sb);
+    if (e != TN_OK) return -1;
+    int tok = 0;
+    const float *last = out + (size_t)(N_PROMPT - 1) * V;
+    for (int i = 0; i < N_DEC; i++) {
+        for (int v = 1; v < V; v++) if (last[v] > last[tok]) tok = v;
+        const float *l = transformer_forward(tok, N_PROMPT + i, &m->config, &m->weights, s,
+                                             &m->moe_config, tp);
+        if (!l) return -1;
+        memcpy(out + (size_t)(N_PROMPT + i) * V, l, (size_t)V * sizeof(float));
+        last = out + (size_t)(N_PROMPT + i) * V;
+        tok = 0;
+    }
+    return 0;
+}
+
+static void test_model(void) {
+    const char *path = write_model();
+    TEST_ASSERT(path != NULL, "model written");
+    if (!path) return;
+    ThreadPool *tp = threadpool_create(3);
+    static LoadedModel m;
+    TEST_ASSERT(load_gguf_model(&m, path, false, 32, tp, false) == TN_OK, "model loads");
+    const size_t n = (size_t)(N_PROMPT + N_DEC) * (size_t)m.config.vocab_size;
+    float *ref = (float *)calloc(n, sizeof(float)), *got = (float *)calloc(n, sizeof(float));
+    TEST_ASSERT(run(&m, tp, ref) == 0, "mapped run");
+    TEST_ASSERT(moe_stream_unsupported(&m.weights, &m.config, &m.moe_config, &m.gguf_hdr) == NULL,
+                "Q8_0 experts can stream");
+
+    size_t one = 0;
+    (void)moe_stream_routed_bytes(&m.gguf_hdr, m.config.n_layers, &one);
+    /* top-k + 1 slots: the least the cache accepts; every layer evicts. */
+    const MoeStreamOpts cases[3] = { { 0, 1, 0 }, { 0, 1, 1 }, { 0, 0, 0 } };
+    const char *what[3] = { "streamed, direct", "streamed, read ahead", "streamed, buffered" };
+    for (int k = 0; k < 4; k++) {
+        MoeStreamOpts o = cases[k < 3 ? k : 0];
+        o.cache_bytes = (M_TOPK + 1) * (one + 6 * 4096) + 1;
+        const int fail = k == 3;
+        if (fail) (void)xtc_inject_attach("davros.expert_cache.fail_read", fail_reads, NULL);
+        int ok = moe_stream_attach(&m.weights, &m.config, &m.moe_config, &m.gguf_hdr, path,
+                                   src_model_data_offset(m.src), &o) == 0;
+        TEST_ASSERT(ok, "stream attached");
+        if (!ok) break;
+        ExpertCacheStats st;
+        expert_cache_stats(moe_stream_cache(&m.weights), &st);
+        TEST_ASSERT(st.n_slots >= M_TOPK + 1 && st.n_slots < M_LAYERS * M_EXP,
+                    "fewer slots than experts");
+        memset(got, 0, n * sizeof(float));
+        TEST_ASSERT(run(&m, tp, got) == 0, "streamed run");
+        TEST_ASSERT(memcmp(ref, got, n * sizeof(float)) == 0,
+                    fail ? "every read failed: the mapping's logits" : what[k]);
+        expert_cache_stats(moe_stream_cache(&m.weights), &st);
+        if (fail) TEST_ASSERT(st.fallbacks > 0 && st.hits == 0, "failed reads fall back");
+        else TEST_ASSERT(st.misses > (uint64_t)M_LAYERS && st.evictions > 0, "it streamed");
+        moe_stream_detach(&m.weights);
+        if (fail) (void)xtc_inject_detach("davros.expert_cache.fail_read");
+    }
+    free(ref);
+    free(got);
+    loaded_model_free(&m);
+    threadpool_destroy(tp);
+    remove(path);
+}
+
+int main(void) {
+    tn_simd_init();
+    RUN_TEST(test_cache);
+    RUN_TEST(test_model);
+    TEST_SUMMARY();
+}

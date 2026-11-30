@@ -352,6 +352,10 @@ void expert_cache_destroy(ExpertCache *c) {
  * slot, or -1 when it will be served from the mapping. Under mu. */
 static int pin_one(ExpertCache *c, int layer, int e) {
     int *ix = index_at(c, layer, e);
+    /* A read that failed with nobody waiting on it (a read-ahead) is tried
+     * again. */
+    if (*ix >= 0 && c->slots[*ix].state == SLOT_FAILED && c->slots[*ix].pins == 0)
+        unclaim(c, *ix);
     if (*ix >= 0) {
         Slot *s = &c->slots[*ix];
         s->pins++;
