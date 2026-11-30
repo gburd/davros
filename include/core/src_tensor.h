@@ -70,6 +70,10 @@ const GGUFHeader *src_model_header(const SrcModel *m);
 size_t src_model_n_tensors(const SrcModel *m);
 int src_model_tensor(const SrcModel *m, size_t i, SrcTensor *out);
 
+/* File offset of a GGUF's tensor data region (the tensors' offsets count
+ * from it); 0 for a Hugging Face directory. */
+uint64_t src_model_data_offset(const SrcModel *m);
+
 /* Bytes of the files the model was read from (every shard). */
 size_t src_model_bytes(const SrcModel *m);
 

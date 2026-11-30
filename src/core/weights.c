@@ -4,6 +4,7 @@
 #include "transformer/nemotron_h.h"
 #include "core/moe_config.h"
 #include "core/moe_weights.h"
+#include "transformer/moe_stream.h"
 #include "core/unpack.h"
 #include "core/hardware_profile.h"
 #include <stdlib.h>
@@ -104,6 +105,7 @@ TernaryError weights_alloc_pointers(TransformerWeights *w, const Config *cfg) {
 }
 
 void weights_free_pointers(TransformerWeights *w) {
+    moe_stream_detach(w);
     if (w->mamba) { mamba_weights_free(w->mamba); w->mamba = NULL; }
     if (w->nemo) { nemotron_h_weights_free(w->nemo); w->nemo = NULL; }
     if (w->enc) { encoder_weights_free(w->enc); w->enc = NULL; }

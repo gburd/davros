@@ -80,6 +80,7 @@
 /* Phase 34.2 GGUF loader */
 #include "core/gguf_reader.h"
 #include "core/gguf_loader.h"
+#include "transformer/moe_stream.h"
 
 /* Phase 21: OpenAI-compatible API server */
 #include "api/api_server.h"
@@ -774,6 +775,25 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    /* --expert-stream: what it cannot run beside, refused before the load;
+     * then the model maps lazily (its routed experts are read into the
+     * expert cache, never all at once through the mapping). */
+    {
+        const char *es_no = !args.expert_stream ? NULL
+                          : (args.device && strcmp(args.device, "cpu") != 0) ? "--device"
+                          : args.imatrix_collect ? "--imatrix-collect"
+                          : args.fit ? "--fit"
+                          : args.remote_layers ? "--remote-layers"
+                          : args.rpc_worker_port > 0 ? "--rpc-worker" : NULL;
+        if (es_no) {
+            fprintf(stderr, "Error: --expert-stream does not run with %s yet (it is a CPU path "
+                            "on one GGUF file)\n", es_no);
+            threadpool_destroy(tp);
+            return 1;
+        }
+        if (args.expert_stream) mapped_file_set_populate(0);
+    }
+
     /* Phase 22.3: coarse model-load progress (TTY-only in-place updates;
      * degrades to plain one-line-per-stage output otherwise). Stages are
      * named milestones, not fine-grained byte progress — threading a byte
@@ -842,6 +862,20 @@ int main(int argc, char **argv) {
             loaded_model_free(&lm);
             threadpool_destroy(tp);
             return 1;
+        }
+        if (args.expert_stream) {
+            const MoeStreamOpts so = { (size_t)args.expert_cache_mb << 20, 1,
+                                       args.expert_prefetch ? 1 : 0 };
+            if (src_kind != SRC_KIND_GGUF ||
+                moe_stream_attach(&lm.weights, &p, &mc, &lm.gguf_hdr, args.model_path,
+                                  src_model_data_offset(src), &so) != 0) {
+                if (src_kind != SRC_KIND_GGUF)
+                    fprintf(stderr, "Error: --expert-stream needs a GGUF file\n");
+                loaded_model_free(&lm);
+                threadpool_destroy(tp);
+                return 1;
+            }
+            w = lm.weights;
         }
     } else {
         printf("Model format: native ternary\n");
@@ -1648,6 +1682,7 @@ int main(int argc, char **argv) {
     }
 
     if (dist_active) dist_plan_close(&dist_plan);
+    moe_stream_report(&w, "run");
 
     /* Phase 38: one line after the output, from the update server's last
      * answer (the cache, or a check that finished during the run). */

@@ -1,0 +1,118 @@
+#ifndef DAVROS_MEMORY_EXPERT_CACHE_H
+#define DAVROS_MEMORY_EXPERT_CACHE_H
+
+/*
+ * memory/expert_cache: routed MoE experts streamed from the model file into
+ * a bounded RAM cache (--expert-stream, ROADMAP 5.8, ds4 §4.1).
+ *
+ * Without it every routed expert is read through the model's mmap: the
+ * kernel faults pages in on first touch (4 KiB at a time, behind the
+ * readahead it guesses) and evicts them by its own LRU, which on a model
+ * larger than RAM also evicts the attention weights and the KV cache. With
+ * it, a fixed set of slots, each one expert's gate, up and down matrices,
+ * holds the experts recently used; a miss is read from the file in one
+ * positioned read per matrix, directly into the slot, past the page cache
+ * where the file system allows it (O_DIRECT), so the page cache keeps what
+ * the rest of the model needs.
+ *
+ * Reads run on libxtc: a private loop on one thread ("expert-io") runs one
+ * fiber per expert being read, each parked in xtc_aio_pread, so the reads of
+ * a layer's picks are in flight together (io_uring when davros is built with
+ * XTC_IO_BACKEND=uring, the blocking pool otherwise). The forward pass asks
+ * for a layer's picks, waits until they are in, computes, and releases them.
+ *
+ * Eviction is CLOCK with a small use count per slot (a slot used often
+ * survives a few sweeps). A slot in use by a forward pass is pinned and never
+ * evicted. When every slot is pinned, or a read fails, the expert is
+ * served from the mmap instead: the bytes are the same, so the text is too.
+ *
+ * Any thread may call the acquire and release functions; several forward
+ * passes (CPU device threads of several models) can share one cache.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct ExpertCache ExpertCache;
+
+/* One expert's matrices: where they lie in the file and in the mapping. */
+typedef struct {
+    uint64_t       off[3];   /* file offsets of gate, up, down */
+    size_t         bytes[3]; /* their lengths */
+    const uint8_t *mapped[3];/* the same bytes in the mmap (the fallback) */
+} ExpertSrc;
+
+/* What a layer's expert table looks like to the cache: the file offsets and
+ * mapped addresses of expert e of layer l (fills *out; 0, or -1 when l or e
+ * is out of range). */
+typedef int (*ExpertSrcFn)(void *user, int layer, int expert, ExpertSrc *out);
+
+typedef struct {
+    const char *path;         /* the model file, opened read-only */
+    int         n_layers;     /* layer count of the model (every layer, MoE or not) */
+    int         n_experts;    /* routed experts per MoE layer */
+    size_t      budget_bytes; /* RAM for the slots; at least one layer's top-k */
+    size_t      slot_bytes;   /* the largest expert's gate + up + down bytes */
+    int         min_slots;    /* fewest slots the cache may have (top-k + 1) */
+    ExpertSrcFn src;
+    void       *src_user;
+    int         direct;       /* 1: O_DIRECT when the file system allows it */
+} ExpertCacheOpts;
+
+/* Counters since expert_cache_create (expert_cache_stats). */
+typedef struct {
+    uint64_t hits;        /* acquires served from a slot */
+    uint64_t misses;      /* acquires that read the file */
+    uint64_t waits;       /* acquires that waited for another caller's read */
+    uint64_t fallbacks;   /* acquires served from the mmap (no slot, or a failed read) */
+    uint64_t evictions;   /* slots given to another expert */
+    uint64_t prefetched;  /* reads started by expert_cache_prefetch */
+    uint64_t read_bytes;  /* bytes read from the file */
+    int64_t  read_ns;     /* summed time of the reads (submit to done, per expert) */
+    int64_t  wait_ns;     /* time callers spent waiting for reads */
+    int      n_slots;
+    int      direct;      /* the file is read with O_DIRECT */
+} ExpertCacheStats;
+
+/* Opens the file, allocates the slots and starts the read thread. Prints the
+ * reason on stderr and returns NULL when the budget cannot hold min_slots
+ * slots, the file cannot be opened or the thread cannot start. */
+ExpertCache *expert_cache_create(const ExpertCacheOpts *opts);
+
+/* Stops the read thread (after the reads in flight) and frees the slots.
+ * No acquire may be outstanding. NULL is a no-op. */
+void expert_cache_destroy(ExpertCache *c);
+
+/* One acquired expert: its gate, up and down matrices in RAM (a slot), or
+ * in the mapping when it could not be cached. */
+typedef struct {
+    const uint8_t *p[3];
+    int            slot;     /* the pinned slot, or -1 (mapping, or no expert) */
+} ExpertRef;
+
+/* Pins experts[0..n) of `layer` and starts reading the ones not cached; a
+ * negative expert is skipped (NULL pointers). refs[i] is filled by
+ * expert_cache_wait. Returns 0, or -1 for bad arguments (nothing pinned). */
+int expert_cache_acquire(ExpertCache *c, int layer, const int *experts, int n, ExpertRef *refs);
+
+/* Waits until every expert of an acquire is readable and fills refs[0..n)
+ * with its pointers (the mapping's for an expert whose read failed or that
+ * found no free slot). */
+void expert_cache_wait(ExpertCache *c, int layer, const int *experts, int n, ExpertRef *refs);
+
+/* Unpins the slots of an acquire (after the forward pass is done with them). */
+void expert_cache_release(ExpertCache *c, const ExpertRef *refs, int n);
+
+/* Starts reading experts[0..n) of `layer` into free slots without waiting
+ * and without pinning them (a prediction for a later layer). Experts already
+ * cached or being read are skipped, and so is the rest when no slot can be
+ * taken without evicting an expert used since the last sweep. */
+void expert_cache_prefetch(ExpertCache *c, int layer, const int *experts, int n);
+
+void expert_cache_stats(const ExpertCache *c, ExpertCacheStats *out);
+
+/* Slots a budget of `budget_bytes` holds for experts of slot_bytes each
+ * (with the alignment padding each slot needs). */
+int expert_cache_slots_for(size_t budget_bytes, size_t slot_bytes);
+
+#endif /* DAVROS_MEMORY_EXPERT_CACHE_H */

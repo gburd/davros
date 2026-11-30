@@ -65,7 +65,7 @@ static void hints_note_mapping(size_t bytes, int populated) {
 }
 
 /* mapped_file_set_populate: 1 (the default) reads the whole file in at
- * open; 0 leaves it to the first touch. */
+ * open; 0 leaves it to the first touch (--expert-stream). */
 static int g_populate = 1;
 
 void mapped_file_set_populate(int on) { g_populate = on ? 1 : 0; }

@@ -191,6 +191,15 @@ void print_usage(const char *prog_name) {
     printf("                      head_dim %% 32 == 0, else i8). Dense/GQA attention path.\n");
     printf("                      On a Vulkan GPU, i8 and i4 keep its KV in 8 bits (32-value\n");
     printf("                      blocks; head_dim %% 32 == 0, else F16), about half of F16.\n");
+    printf("  --expert-stream     MoE models: keep the routed experts on disk and read the\n");
+    printf("                      ones each token picks into a bounded RAM cache (direct\n");
+    printf("                      I/O where the file system allows it), so a model larger\n");
+    printf("                      than RAM runs. Text is the same as without it. CPU only.\n");
+    printf("  --expert-cache-mb <N> RAM for --expert-stream's cache in MiB (default 0: what\n");
+    printf("                      is free after the load, less 20%%, at most the experts)\n");
+    printf("  --expert-prefetch on|off  With --expert-stream, read the experts the next\n");
+    printf("                      layer's router would pick from this layer's input while\n");
+    printf("                      this layer runs (default off)\n");
     printf("  --kv-offload <dir>  Keep the KV cache in a disk-backed file in <dir> (NVMe/SSD):\n");
     printf("                      the OS keeps hot pages in RAM, so context is bounded by\n");
     printf("                      free disk (x --kv-ram-fraction), not RAM.\n");
@@ -669,6 +678,9 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->prompt_cache_min_tokens = 32;
     args->kv_disk_dir = NULL;
     args->kv_disk_mb = 4096;
+    args->expert_stream = false;
+    args->expert_cache_mb = 0;
+    args->expert_prefetch = false;
     args->ctx_size = 0;
     args->kv_type = 0;
     args->kv_offload_dir = NULL;
@@ -861,6 +873,22 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->kv_type = kv_type_parse(argv[++i]);
             if (args->kv_type < 0) {
                 fprintf(stderr, "Error: --kv-type must be f32, i8 or i4\n");
+                return TN_ERR_INVALID_CONFIG;
+            }
+        } else if (strcmp(argv[i], "--expert-stream") == 0) {
+            args->expert_stream = true;
+        } else if (strcmp(argv[i], "--expert-cache-mb") == 0 && i + 1 < argc) {
+            args->expert_cache_mb = atoi(argv[++i]);
+            if (args->expert_cache_mb < 0) {
+                fprintf(stderr, "Error: --expert-cache-mb must be >= 0\n");
+                return TN_ERR_INVALID_CONFIG;
+            }
+        } else if (strcmp(argv[i], "--expert-prefetch") == 0 && i + 1 < argc) {
+            const char *mode = argv[++i];
+            if (strcmp(mode, "on") == 0) args->expert_prefetch = true;
+            else if (strcmp(mode, "off") == 0) args->expert_prefetch = false;
+            else {
+                fprintf(stderr, "Error: --expert-prefetch must be on or off\n");
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--kv-offload") == 0 && i + 1 < argc) {

@@ -343,6 +343,11 @@ typedef struct {
      * the mmap; never freed. */
     const void *wcls_raw;
     int         wcls_raw_type;   /* GGUF_TYPE_Q4_K, GGUF_TYPE_Q6_K or GGUF_TYPE_Q8_0 */
+
+    /* --expert-stream (ROADMAP 5.8): the routed experts' cache
+     * (transformer/moe_stream.h), NULL when they are read from the mapping.
+     * Owned here: moe_stream_detach before the mapping closes. */
+    struct MoeStream *expert_stream;
 } TransformerWeights;
 
 /**

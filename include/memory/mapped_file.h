@@ -68,8 +68,10 @@ void mapped_file_fault_check(void);
  * Whether later mapped_file_open calls read the whole file in at open
  * (MAP_POPULATE and WILLNEED; the default) or leave each page to its first
  * touch. A mapping opened with it off keeps mapped_file_willneed asking for
- * the rest of the process. Process-wide: no other thread may open a file
- * meanwhile.
+ * the rest of the process. --expert-stream turns it off before the model
+ * loads: its routed experts are read into the expert cache, not through the
+ * mapping, and a model larger than RAM must not be read in whole.
+ * Process-wide: no other thread may open a file meanwhile.
  */
 void mapped_file_set_populate(int on);
 

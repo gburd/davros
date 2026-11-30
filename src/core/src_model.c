@@ -391,6 +391,11 @@ const GGUFHeader *src_model_header(const SrcModel *m) { return m->hdr; }
 
 size_t src_model_bytes(const SrcModel *m) { return m->bytes; }
 
+uint64_t src_model_data_offset(const SrcModel *m) {
+    if (m->kind != SRC_KIND_GGUF || !m->hdr->data_region || !m->mf.data) return 0;
+    return (uint64_t)((const char *)m->hdr->data_region - (const char *)m->mf.data);
+}
+
 uint64_t src_model_id(const SrcModel *m) { return m->id; }
 
 size_t src_model_n_tensors(const SrcModel *m) { return (size_t)m->hdr->n_tensors; }

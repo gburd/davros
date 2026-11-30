@@ -1,0 +1,214 @@
+/*
+ * transformer/moe_stream.c: see transformer/moe_stream.h.
+ */
+#include "transformer/moe_stream.h"
+#include "kv_cache/kv_strategy.h"
+#include "transformer/moe_experts.h"
+
+#include <xtc.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* The share of free memory the auto budget leaves to everything else (the
+ * KV cache grows, other processes run, the kernel needs its own). */
+#define MOE_STREAM_AUTO_MARGIN 0.20
+
+/* One layer's three stacked expert tensors, copied out of the header (the
+ * caller's GGUFHeader may move: main.c copies it by value). */
+typedef struct {
+    int            ok;          /* 0: not a MoE layer */
+    uint64_t       off[3];      /* gate, up, down: offset in the data region */
+    const uint8_t *data[3];     /* their first byte in the mapping */
+    size_t         bytes[3];    /* the whole tensor */
+    size_t         stride[3];   /* one expert */
+} LayerTensors;
+
+struct MoeStream {
+    ExpertCache  *cache;
+    int           n_layers, n_experts;
+    uint64_t      data_off;   /* file offset of the GGUF data region */
+    LayerTensors *layers;
+    int           prefetch;
+};
+
+static const char *const k_suffix[3] = { "ffn_gate_exps.weight", "ffn_up_exps.weight",
+                                         "ffn_down_exps.weight" };
+
+/* Layer l's stacked experts, when the file has all three. */
+static int layer_tensors(const GGUFHeader *hdr, int l, LayerTensors *out) {
+    memset(out, 0, sizeof(*out));
+    for (int m = 0; m < 3; m++) {
+        char name[96];
+        snprintf(name, sizeof(name), "blk.%d.%s", l, k_suffix[m]);
+        const GGUFTensor *t = gguf_find_tensor(hdr, name);
+        if (!t || t->n_dims != 3 || t->dims[2] == 0 || !t->data) {
+            memset(out, 0, sizeof(*out));
+            return 0;
+        }
+        out->off[m] = t->offset;
+        out->data[m] = (const uint8_t *)t->data;
+        out->bytes[m] = t->size_bytes;
+        out->stride[m] = t->size_bytes / (size_t)t->dims[2];
+    }
+    out->ok = 1;
+    return 1;
+}
+
+size_t moe_stream_routed_bytes(const GGUFHeader *hdr, int n_layers, size_t *max_expert) {
+    size_t total = 0, most = 0;
+    for (int l = 0; l < n_layers; l++) {
+        LayerTensors lt;
+        if (!layer_tensors(hdr, l, &lt)) continue;
+        size_t one = 0;
+        for (int m = 0; m < 3; m++) {
+            total += lt.bytes[m];
+            one += lt.stride[m];
+        }
+        if (one > most) most = one;
+    }
+    if (max_expert) *max_expert = most;
+    return total;
+}
+
+/* ExpertSrcFn: expert e of layer l in the file and in the mapping. */
+static int expert_src(void *user, int layer, int e, ExpertSrc *out) {
+    const MoeStream *ms = (const MoeStream *)user;
+    if (layer < 0 || layer >= ms->n_layers || e < 0 || e >= ms->n_experts) return -1;
+    const LayerTensors *lt = &ms->layers[layer];
+    if (!lt->ok) return -1;
+    for (int m = 0; m < 3; m++) {
+        const size_t at = (size_t)e * lt->stride[m];
+        out->off[m] = ms->data_off + lt->off[m] + at;
+        out->bytes[m] = lt->stride[m];
+        out->mapped[m] = lt->data[m] + at;
+    }
+    return 0;
+}
+
+const char *moe_stream_unsupported(const TransformerWeights *w, const Config *cfg,
+                                   const MoEConfig *mc, const GGUFHeader *hdr) {
+    if (!mc || !mc->is_moe || mc->is_nemotron_h)
+        return "--expert-stream needs a mixture-of-experts model (llama/Mixtral, qwen3moe, "
+               "deepseek2, gpt-oss)";
+    if (!w->has_expert_quant || !hdr || !hdr->data_region)
+        return "--expert-stream needs the routed experts in a GGUF file";
+    /* The cached experts run only on the fused kernels (moe_experts.c);
+     * the legacy per-expert path reads the mapping. */
+    for (int l = 0; l < w->moe_alloc_layers; l++) {
+        if (!moe_layer_is_moe(mc, l)) continue;
+        int w13 = w->expert_w13_quant_per_layer && w->expert_w13_quant_per_layer[l]
+                  ? w->expert_w13_quant_per_layer[l] : w->expert_w13_quant_type;
+        int w2 = w->expert_w2_quant_per_layer && w->expert_w2_quant_per_layer[l]
+                 ? w->expert_w2_quant_per_layer[l] : w->expert_w2_quant_type;
+        if (!moe_experts_type_ok(w13, cfg->dim) || !moe_experts_type_ok(w2, mc->expert_hidden_dim))
+            return "--expert-stream: this model's expert types have no fused kernel";
+    }
+    return NULL;
+}
+
+/* The bytes of every tensor the model keeps in the mapping besides the
+ * routed experts (they stay resident). */
+static size_t other_bytes(const GGUFHeader *hdr, size_t routed) {
+    size_t all = 0;
+    for (uint64_t i = 0; i < hdr->n_tensors; i++) all += hdr->tensors[i].size_bytes;
+    return all > routed ? all - routed : 0;
+}
+
+/* The budget the user gave, or the auto one: what is free less a margin,
+ * less `rest` (the mapped tensors and the KV cache, which are not resident
+ * yet: the load maps lazily and the KV pages are committed on first write).
+ * 0 when none fits. */
+static size_t plan_budget(const MoeStreamOpts *o, size_t routed, size_t rest) {
+    if (o->cache_bytes) return o->cache_bytes < routed ? o->cache_bytes : routed;
+    int64_t avail = 0;
+    if (xtc_mem_avail(&avail) != XTC_OK || avail <= 0) avail = (int64_t)tn_get_free_ram();
+    if (avail <= 0) return 0;
+    double room = (double)avail * (1.0 - MOE_STREAM_AUTO_MARGIN) - (double)rest;
+    if (room <= 0) return 0;
+    return (size_t)room < routed ? (size_t)room : routed;
+}
+
+int moe_stream_attach(TransformerWeights *w, const Config *cfg, const MoEConfig *mc,
+                      const GGUFHeader *hdr, const char *path, uint64_t data_off,
+                      const MoeStreamOpts *o) {
+    const char *why = moe_stream_unsupported(w, cfg, mc, hdr);
+    if (why) {
+        fprintf(stderr, "Error: %s\n", why);
+        return -1;
+    }
+    MoeStream *ms = (MoeStream *)calloc(1, sizeof(*ms));
+    if (!ms) return -1;
+    ms->n_layers = cfg->n_layers;
+    ms->n_experts = mc->num_experts;
+    ms->prefetch = o->prefetch;
+    ms->layers = (LayerTensors *)calloc((size_t)cfg->n_layers, sizeof(LayerTensors));
+    if (!ms->layers) {
+        free(ms);
+        return -1;
+    }
+    ms->data_off = data_off;
+    for (int l = 0; l < cfg->n_layers; l++) (void)layer_tensors(hdr, l, &ms->layers[l]);
+    size_t max_expert = 0;
+    const size_t routed = moe_stream_routed_bytes(hdr, cfg->n_layers, &max_expert);
+    const tn_i64 kv_tok = kv_strategy_bytes_per_token(cfg, mc);
+    const size_t kv = kv_tok > 0 ? (size_t)kv_tok * (size_t)cfg->seq_len : 0;
+    const size_t budget = plan_budget(o, routed, other_bytes(hdr, routed) + kv);
+    ExpertCacheOpts co = { path, cfg->n_layers, mc->num_experts, budget, max_expert,
+                           mc->num_experts_per_tok + 1, expert_src, ms, o->direct };
+    ms->cache = routed && max_expert ? expert_cache_create(&co) : NULL;
+    if (!ms->cache) {
+        fprintf(stderr, "Error: --expert-stream: no expert cache (budget %zu MiB, routed experts "
+                        "%zu MiB)\n", budget >> 20, routed >> 20);
+        free(ms->layers);
+        free(ms);
+        return -1;
+    }
+    ExpertCacheStats st;
+    expert_cache_stats(ms->cache, &st);
+    printf("[expert-stream] routed experts %.1f GiB; cache %d experts of %.1f MiB (%.1f GiB, "
+           "%.0f%% of them), %s reads%s\n",
+           (double)routed / (1u << 30), st.n_slots, (double)max_expert / (1u << 20),
+           (double)st.n_slots * (double)max_expert / (1u << 30),
+           100.0 * (double)st.n_slots * (double)max_expert / (double)routed,
+           st.direct ? "direct" : "buffered", ms->prefetch ? ", next layer read ahead" : "");
+    w->expert_stream = ms;
+    return 0;
+}
+
+void moe_stream_detach(TransformerWeights *w) {
+    MoeStream *ms = w ? (MoeStream *)w->expert_stream : NULL;
+    if (!ms) return;
+    expert_cache_destroy(ms->cache);
+    free(ms->layers);
+    free(ms);
+    w->expert_stream = NULL;
+}
+
+ExpertCache *moe_stream_cache(const TransformerWeights *w) {
+    const MoeStream *ms = w ? (const MoeStream *)w->expert_stream : NULL;
+    return ms ? ms->cache : NULL;
+}
+
+int moe_stream_prefetch_on(const TransformerWeights *w) {
+    const MoeStream *ms = w ? (const MoeStream *)w->expert_stream : NULL;
+    return ms ? ms->prefetch : 0;
+}
+
+void moe_stream_report(const TransformerWeights *w, const char *what) {
+    ExpertCache *c = moe_stream_cache(w);
+    if (!c) return;
+    ExpertCacheStats st;
+    expert_cache_stats(c, &st);
+    const uint64_t asks = st.hits + st.misses + st.waits + st.fallbacks;
+    const double mib = (double)st.read_bytes / (1u << 20);
+    fprintf(stderr, "[expert-stream] %s: %llu experts asked, %.1f%% hits, %llu read and %llu "
+                    "read ahead (%.0f MiB, %.0f MiB/s per read), %llu from the mapping, %llu "
+                    "evicted, %.2f s waiting\n",
+            what, (unsigned long long)asks, asks ? 100.0 * (double)st.hits / (double)asks : 0.0,
+            (unsigned long long)st.misses, (unsigned long long)st.prefetched, mib,
+            st.read_ns > 0 ? mib / ((double)st.read_ns / 1e9) : 0.0,
+            (unsigned long long)st.fallbacks, (unsigned long long)st.evictions,
+            (double)st.wait_ns / 1e9);
+}

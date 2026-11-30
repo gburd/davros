@@ -2,6 +2,7 @@
 #include "core/log.h"
 #include "transformer/moe_router.h"
 #include "transformer/moe_experts.h"
+#include "transformer/moe_stream.h"
 #include "math/parallel_matmul.h"
 #include "math/matmul_q4k.h"
 #include "math/matmul_q2k.h"
@@ -193,6 +194,36 @@ static const float *expert_bias(float *const *b, int l, int e, int n) {
     return b && b[l] ? b[l] + (size_t)e * (size_t)n : NULL;
 }
 
+/* --expert-stream: the layer's picks pinned in the expert cache. Starts the
+ * misses' reads, then (while they run) reads ahead the experts the next
+ * layer's router would pick from this layer's input, when that is on, and
+ * waits. refs[i] gets pick i's matrices; the caller releases them after the
+ * experts ran. */
+static void stream_acquire(const TransformerWeights *w, const Config *cfg, const MoEConfig *mc,
+                           int layer, const int *picks, int n, const float *xb, ThreadPool *tp,
+                           ExpertRef *refs) {
+    ExpertCache *c = moe_stream_cache(w);
+    (void)expert_cache_acquire(c, layer, picks, n, refs);
+    if (moe_stream_prefetch_on(w) && layer + 1 < cfg->n_layers && moe_layer_is_moe(mc, layer + 1) &&
+        w->moe_gate_w[layer + 1]) {
+        /* The residual stream changes little from one layer to the next, so
+         * the next router on this layer's normalized input names most of the
+         * experts it will pick (Pre-gated MoE, AdapMoE). Only the first row:
+         * a guess, not a promise. */
+        const int ne = mc->num_experts, k = mc->num_experts_per_tok;
+        float logits[MOE_MAX_EXPERTS], wsel[MOE_MAX_EXPERTS];
+        int guess[MOE_MAX_EXPERTS];
+        tn_matmul_f32_batch(logits, xb, (const float *)w->moe_gate_w[layer + 1], cfg->dim, ne, 1,
+                            tp);
+        const MoERouterOpts ro = { mc->expert_gating_func, mc->expert_weights_norm,
+                                   mc->expert_weights_scale, NULL,
+                                   w->moe_gate_b ? w->moe_gate_b[layer + 1] : NULL };
+        moe_router_select(logits, guess, wsel, ne, k, &ro);
+        expert_cache_prefetch(c, layer + 1, guess, k);
+    }
+    expert_cache_wait(c, layer, picks, n, refs);
+}
+
 static int moe_fused_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -212,6 +243,10 @@ static void moe_fused_try(RunState *s, const TransformerWeights *w,
     const int dim = cfg->dim;
     TnMoEExpertJob jobs[MOE_SCORE_BUF_SIZE + 1];
     int nj = 0, routed = 0, shared = 0;
+    /* --expert-stream: the picks come from the cache, pinned until the
+     * experts have run. */
+    const int streamed = moe_stream_cache(w) != NULL;
+    ExpertRef refs[MOE_SCORE_BUF_SIZE];
 
     if (w->has_expert_quant) {
         int w13 = (w->expert_w13_quant_per_layer && w->expert_w13_quant_per_layer[layer])
@@ -221,12 +256,14 @@ static void moe_fused_try(RunState *s, const TransformerWeights *w,
         TnMoEExpertJob probe = { (const uint8_t *)1, (const uint8_t *)1, (const uint8_t *)1,
                                  w13, w13, w2, mc->expert_hidden_dim, 0.0f, NULL, NULL, NULL };
         if (moe_experts_job_ok(&probe, dim)) {
+            if (streamed) stream_acquire(w, cfg, mc, layer, selected, top_k, s->xb, tp, refs);
             for (int i = 0; i < top_k; i++) {
                 int e = selected[i];
                 if (e < 0 || e >= mc->num_experts) continue;
-                TnMoEExpertJob j = { (const uint8_t *)w->moe_w1[layer][e],
-                                     (const uint8_t *)w->moe_w3[layer][e],
-                                     (const uint8_t *)w->moe_w2[layer][e],
+                const uint8_t *pg = streamed ? refs[i].p[0] : (const uint8_t *)w->moe_w1[layer][e];
+                const uint8_t *pu = streamed ? refs[i].p[1] : (const uint8_t *)w->moe_w3[layer][e];
+                const uint8_t *pd = streamed ? refs[i].p[2] : (const uint8_t *)w->moe_w2[layer][e];
+                TnMoEExpertJob j = { pg, pu, pd,
                                      w13, w13, w2, mc->expert_hidden_dim, scores[i],
                                      expert_bias(w->moe_b1, layer, e, mc->expert_hidden_dim),
                                      expert_bias(w->moe_b3, layer, e, mc->expert_hidden_dim),
@@ -249,7 +286,9 @@ static void moe_fused_try(RunState *s, const TransformerWeights *w,
         if (moe_experts_job_ok(&j, dim)) { jobs[nj++] = j; shared = 1; }
     }
     if (nj == 0) return;
-    if (moe_experts_forward(s->xb2, s->xb, jobs, nj, dim, cfg->act_type, tp) != 0) return;
+    const int frc = moe_experts_forward(s->xb2, s->xb, jobs, nj, dim, cfg->act_type, tp);
+    if (routed && streamed) expert_cache_release(moe_stream_cache(w), refs, top_k);
+    if (frc != 0) return;
     if (routed) {
         for (int i = 0; i < top_k; i++)
             if (selected[i] < mc->num_experts) count_expert_hit(layer, selected[i]);
@@ -364,9 +403,13 @@ int moe_ffn_forward_rows(SpecBatchScratch *sb, int n_rows, const TransformerWeig
     /* Step 1: scratch, carved from one per-thread buffer. */
     const int n_pick = top_k + 1;   /* + the shared expert, when there is one */
     const size_t nr = (size_t)n_rows;
-    size_t f_logits = nr * (size_t)ne, f_wgt = nr * (size_t)n_pick, i_pick = nr * (size_t)n_pick;
+    /* pick holds the picks, then the list of experts any row picked; the
+     * cache's refs of those follow the used marks (8-byte aligned). */
+    size_t f_logits = nr * (size_t)ne, f_wgt = nr * (size_t)n_pick,
+           i_pick = nr * (size_t)n_pick + (size_t)ne;
     size_t bytes = (f_logits + f_wgt) * sizeof(float) + i_pick * sizeof(int) +
-                   (size_t)(ne + 1) * sizeof(TnMoEExpertJob) + (size_t)ne;
+                   (size_t)(ne + 1) * sizeof(TnMoEExpertJob) + (size_t)ne + 8 +
+                   (size_t)ne * sizeof(ExpertRef);
     unsigned char *buf = (unsigned char *)tn_thread_buf(&s_rows_buf, bytes);
     if (!buf) return -1;
     TnMoEExpertJob *experts = (TnMoEExpertJob *)buf;
@@ -399,25 +442,40 @@ int moe_ffn_forward_rows(SpecBatchScratch *sb, int n_rows, const TransformerWeig
     }
     if (t_step) tn_step_timing_add(TN_STEP_15_MOE_ROUTING, tn_step_timing_now_ns() - t_step);
 
-    /* Step 3: page in every expert some row picked, then run each once over
-     * the rows that picked it, into xb2. */
+    /* Step 3: page in every expert some row picked (or, with
+     * --expert-stream, pin them in the cache and point their jobs at the
+     * slots), then run each once over the rows that picked it, into xb2. */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    {
+    int n_used = 0;
+    for (int e = 0; e < ne; e++)
+        if (used[e]) pick[nr * (size_t)n_pick + (size_t)n_used++] = e;
+    const int *used_list = pick + nr * (size_t)n_pick;
+    ExpertRef *refs = (ExpertRef *)(used + ne + (size_t)(-(intptr_t)(used + ne) & 7));
+    if (moe_stream_cache(w)) {
+        stream_acquire(w, cfg, mc, layer, used_list, n_used, sb->xb, tp, refs);
+        for (int i = 0; i < n_used; i++) {
+            TnMoEExpertJob *j = &experts[used_list[i]];
+            j->w_gate = refs[i].p[0];
+            j->w_up = refs[i].p[1];
+            j->w_down = refs[i].p[2];
+        }
+    } else {
         size_t w13_bytes = quant_tensor_bytes(experts[0].gate_type, (size_t)dim * mc->expert_hidden_dim);
         size_t w2_bytes  = quant_tensor_bytes(experts[0].down_type, (size_t)mc->expert_hidden_dim * dim);
-        for (int e = 0; e < ne; e++)
-            if (used[e]) prefetch_expert_weights(w, layer, &e, 1, w13_bytes, w2_bytes);
+        prefetch_expert_weights(w, layer, used_list, n_used, w13_bytes, w2_bytes);
     }
     memset(sb->xb2, 0, nr * (size_t)dim * sizeof(float));
+    int frc;
     if (mc->weight_before_ffn) {
-        if (rows_weight_before_ffn(sb->xb2, sb->xb, n_rows, experts, n_experts, pick, wgt,
-                                   n_pick, dim, cfg->act_type, tp) != 0)
-            return -1;
+        frc = rows_weight_before_ffn(sb->xb2, sb->xb, n_rows, experts, n_experts, pick, wgt,
+                                     n_pick, dim, cfg->act_type, tp);
     } else {
         TnMoERows r = { sb->xb2, sb->xb, (size_t)dim, (size_t)dim, n_rows, experts, n_experts,
                         pick, wgt, n_pick };
-        if (moe_experts_forward_rows(&r, dim, cfg->act_type, tp) != 0) return -1;
+        frc = moe_experts_forward_rows(&r, dim, cfg->act_type, tp);
     }
+    if (moe_stream_cache(w)) expert_cache_release(moe_stream_cache(w), refs, n_used);
+    if (frc != 0) return -1;
     for (int k = 0; k < n_rows; k++)
         for (int i = 0; i < top_k; i++) {
             int e = pick[(size_t)k * n_pick + i];
@@ -524,7 +582,7 @@ TernaryError moe_ffn_forward(RunState              *s,
     /* P4: Prefetch selected expert weight pages from mmap into OS page cache
      * immediately after routing. By the time expert 0's FFN finishes,
      * the OS will have page-faulted in experts 1..top_k-1's pages. */
-    if (w->has_expert_quant) {
+    if (w->has_expert_quant && !moe_stream_cache(w)) {
         int w2_qtype = (w->expert_w2_quant_per_layer &&
                         w->expert_w2_quant_per_layer[layer])
                        ? w->expert_w2_quant_per_layer[layer]

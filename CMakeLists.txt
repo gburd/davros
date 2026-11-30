@@ -364,6 +364,7 @@ set(MULTIMODAL_SOURCES
 set(MEMORY_SOURCES
     src/memory/aligned_alloc.c
     src/memory/mapped_file.c
+    src/memory/expert_cache.c
     src/memory/file_backed.c
     src/memory/safe_alloc.c
     src/memory/thread_buf.c
@@ -403,6 +404,7 @@ set(TRANSFORMER_SOURCES
     src/transformer/gen_session.c
     src/transformer/mla_attention.c
     src/transformer/moe_ffn.c
+    src/transformer/moe_stream.c
     src/transformer/moe_experts.c
     src/transformer/moe_router.c
     src/transformer/qwen35_attention.c
