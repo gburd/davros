@@ -9,7 +9,9 @@ davros has three checks of what a model computes, beyond the golden "Paris" answ
 - **Question sets** (`tools/eval_sets.py`): fixed 100-question subsets of MMLU and GSM8K, asked
   through `/v1/chat/completions` of davros and of llama-server, graded automatically, with a
   trace per question.
-- **Context-frontier sweep**: not yet in this tree.
+- **Context-frontier sweep** (`tools/frontier.py`): prefill of each added interval of one long
+  document, decode speed at each context length and a fixed recall probe, as CSV, for davros
+  and llama-server.
 
 ## Top-logprob vectors
 
@@ -204,4 +206,37 @@ to a few hundred tokens; their GSM8K scores differ by 4 (51 against 47), with 9 
 davros got right and 5 only llama.cpp did (exact McNemar test p = 0.42: no difference). Compare
 two engines by the questions they disagree on, not by the scores alone. The report
 `docs/reports/eval-2026-11-29.md` has the measured tables.
+
+## Context-frontier sweep
+
+```sh
+python3 tools/frontier.py --model models/qwen2.5-7b-q8_0.gguf --davros ./davros \
+    --llama /path/to/llama-server --llama-arg=--device --llama-arg=none \
+    --out /scratch/frontier --max-ctx 32768 --start 1024 --threads 6 --cpus 0,2,4,6,8,10
+```
+
+One generated document (numbered log entries, the same text for every engine, a code word in
+its first sentence) grows through one server slot: at each frontier (`--start`, then times
+`--mul`, default 2, or plus `--step`, up to the largest the context leaves room for) the request
+is the document's first `frontier` tokens, as token ids from the server's own `/tokenize`, sent
+to `/v1/completions` (no chat template). The server's prompt cache holds the previous frontier,
+so only the added interval is prefilled. Each frontier writes one CSV row (`<out>/<engine>.csv`):
+
+| Column | Meaning |
+|---|---|
+| `frontier`, `added_tokens`, `cached_tokens` | the context length, the tokens prefilled for it, the tokens reused (the server's `timings`: `prompt_n`, `cache_n`) |
+| `prefill_ms`, `prefill_tok_s` | the added interval's prefill time and rate (`prompt_ms`) |
+| `decode_tokens`, `decode_ms`, `decode_tok_s` | `--decode` greedy tokens after the context (`ignore_eos`; `predicted_n`, `predicted_ms`) |
+| `probe_answer`, `probe_ok` | a second request, the context then "Question: What is the code word given at the very start of this document?", 16 greedy tokens; ok when they contain the code word |
+
+`<out>/frontier.md` puts the engines side by side. Both servers run their defaults for one
+request at a time (davros without `--parallel`, llama-server `-np 1`) with a context of
+`--max-ctx`, pinned to `--cpus`; a warm-up request on other text goes first.
+
+A long context takes hours on a CPU (Qwen2.5-7B Q8_0 on 6 cores: 16 to 24k tokens is 9 minutes of
+prefill for llama.cpp), so a sweep can run in parts: `--only 8192,16384`, then `--only 24576`,
+then `--only max`, each with the same `--state-dir DIR`. After each frontier the context is saved
+there (davros `--kv-disk-dir DIR/davros`, llama-server's slot through `--slot-save-path
+DIR/llama`), and the next part starts from it, so its first frontier is an interval too
+(`cached_tokens` says so). A part without a state dir prefills its first frontier from 0.
 
