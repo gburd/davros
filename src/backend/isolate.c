@@ -79,6 +79,15 @@
 #define ISO_START_WAIT_NS (600LL * 1000 * 1000 * 1000)
 /* How often the child checks that its parent is alive while it waits. */
 #define ISO_PARENT_CHECK_NS (1000LL * 1000 * 1000)
+/* A step's reply waits --step-timeout plus this. The hang watchdog acts
+ * at --step-timeout (it kills the child, and the death ends the wait), so
+ * the bound only ends a wait the kill did not: the step then fails and
+ * the child is killed again. */
+#define ISO_STEP_SLACK_NS (5LL * 1000 * 1000 * 1000)
+/* A child that outlives SIGKILL this long is in a driver's uninterruptible
+ * sleep (a GPU process's teardown after SIGKILL takes a second or two), and
+ * the device is lost. */
+#define ISO_KILL_WAIT_NS (10LL * 1000 * 1000 * 1000)
 
 enum {
     ISO_HELLO = 1,   /* child -> parent: model loaded (or why not) */
@@ -385,10 +394,19 @@ static void child_reply(IsoChild *c, const IsoHdr *req, int rc, const int64_t *v
 /* DAVROS_TEST_FAULT=child-abort | child-segv | child-hang: the step of a
  * marked request (the parent sets val[7] = 1 on it) aborts, faults on a
  * bad store, or sleeps forever, in the child, right before the module's
- * begin. For tests/e2e_isolate_engine.sh. */
+ * begin. child-drop: the child runs the step and never sends its reply.
+ * child-stuck: the step hangs, and the kill the hang watchdog asks for is
+ * not sent, as if the process were in a driver's uninterruptible sleep,
+ * which SIGKILL does not end. For tests/e2e_isolate_engine.sh. */
+static int child_test_fault_is(int marked, const char *name) {
+    const char *tf = getenv("DAVROS_TEST_FAULT");
+    return marked && tf && strcmp(tf, name) == 0;
+}
+
 static void child_test_fault(int marked) {
     const char *tf = getenv("DAVROS_TEST_FAULT");
     if (!marked || !tf) return;
+    if (strcmp(tf, "child-stuck") == 0) tf = "child-hang";
     if (strcmp(tf, "child-abort") == 0) abort();
     if (strcmp(tf, "child-segv") == 0) {
         volatile int *volatile bad = (volatile int *)(uintptr_t)4096;
@@ -614,11 +632,18 @@ static void child_root(void *arg) {
             continue;
         }
         if (xtc_app_is_shutdown_msg(m, n)) { xtc_free(m); break; }
+        IsoHdr rq;
+        int drop = 0;
+        if (n >= sizeof(rq)) {
+            memcpy(&rq, m, sizeof(rq));
+            drop = rq.op == ISO_BEGIN && child_test_fault_is((int)rq.val[7], "child-drop");
+        }
         c.req = m;
         c.req_n = n;
         (void)xtc_notify_signal(c.go);
         child_wait_done(&c, parent);
         xtc_free(m);
+        if (drop) continue;   /* test only: the reply is lost */
         if (xtc_xproc_parent_send(c.reply, c.reply_n) != XTC_OK) break;   /* the parent is gone */
     }
     _exit(0);   /* the device thread may be inside a driver: no joins, no atexit */
@@ -691,6 +716,9 @@ static struct {
     atomic_int          restarts;
     atomic_int          down;     /* the supervisor gave up */
     xtc_atomic_pid_t   *engine;   /* killed on a child death */
+    int64_t             step_wait_ns;   /* a step's reply: --step-timeout + slack; -1 without a timeout */
+    atomic_long         killed;   /* the OS pid dv_isolate_kill_child sent SIGKILL first, 0 none */
+    atomic_llong        killed_at;   /* when (xtc_clock_mono) */
     IsoCall             call;
     DvDevice            dev[ISO_MAX_DEVS];
     DvPart              part[ISO_MAX_PARTS];
@@ -918,6 +946,7 @@ static void relay_main(void *arg) {
         goto failed;
     }
     atomic_fetch_add(&g_iso.gen, 1);
+    atomic_store(&g_iso.killed, 0L);
     atomic_store(&g_iso.child, (uintptr_t)child);
     (void)xtc_notify_signal(g_iso.up);
     if (first) {
@@ -1155,6 +1184,26 @@ static void px_part_free(DvPart *p) {
 
 static size_t px_part_memory(const DvPart *p) { return p->memory; }
 
+/* Kills the child after a step it did not answer in time, or answered
+ * wrongly: its state is unknown (it may still write the mapping). Waits
+ * for the relay to see the death, so the step's requests get the engine
+ * restart's retryable 503 as after a crash. A child that outlives SIGKILL
+ * leaves no device: the server exits 70, as a hung step does without the
+ * flag. On the engine's device thread. */
+static void px_kill_failed_child(const char *why) {
+    uintptr_t was = atomic_load(&g_iso.child);
+    if (!was) return;
+    DLOG_ERROR("[isolate] {}: killing the device process", why);
+    int k = dv_isolate_kill_child();
+    int64_t end = xtc_clock_mono() + ISO_KILL_WAIT_NS;
+    while (k >= 0 && atomic_load(&g_iso.child) == was && xtc_clock_mono() < end)
+        (void)xtc_thrd_sleep_ns(10LL * 1000 * 1000);
+    if (atomic_load(&g_iso.child) != was) return;
+    DLOG_ERROR("[isolate] the device process did not end after SIGKILL: the device is lost; exiting");
+    davros_log_flush();
+    _exit(70);
+}
+
 /* Starts a step: the rows go into the part's mapping, the child runs the
  * step to its end (it waits for the device), and the output is in the
  * mapping when this returns. So begin returns with *fence_fd -1 ("already
@@ -1184,9 +1233,11 @@ static int px_begin(DvPart *p, const DvStep *s, int *fence_fd) {
     h.val[7] = atomic_exchange(&g_iso_fault_armed, 0);
     int64_t t0 = xtc_clock_mono();
     size_t rn = 0;
-    /* No bound: a step that never returns is the hang watchdog's
-     * (--step-timeout), which kills the child, and the wait then ends. */
-    void *r = iso_call(&h, NULL, 0, -1, &rn);
+    /* --step-timeout 0 (no step limit) waits for ever, as a step without
+     * the flag does. */
+    void *r = iso_call(&h, NULL, 0, g_iso.step_wait_ns, &rn);
+    if (!r && atomic_load(&g_iso.child) && !atomic_load(&g_iso.call.dead))
+        px_kill_failed_child("no reply to a step within --step-timeout and the slack");
     int rc = iso_result(r, rn, &h, NULL, 0);
     DvDevice *d = &g_iso.dev[p->dev];
     atomic_fetch_add(&d->busy_ns, (unsigned long long)(xtc_clock_mono() - t0));
@@ -1241,15 +1292,30 @@ int dv_isolate_supported(const char **why) {
 
 void dv_isolate_test_fault_arm(void) { atomic_store(&g_iso_fault_armed, 1); }
 
-void dv_isolate_set_engine(xtc_atomic_pid_t *engine_pid) { g_iso.engine = engine_pid; }
+void dv_isolate_set_engine(xtc_atomic_pid_t *engine_pid, int step_timeout_s) {
+    g_iso.step_wait_ns = step_timeout_s > 0 ? step_timeout_s * 1000000000LL + ISO_STEP_SLACK_NS : -1;
+    g_iso.engine = engine_pid;
+}
 
 int dv_isolate_kill_child(void) {
     xtc_xproc_t *child = (xtc_xproc_t *)atomic_load(&g_iso.child);
     long pid = child ? xtc_xproc_os_pid(child) : -1;
     if (pid <= 0) return 0;
+    /* The same child, killed ISO_KILL_WAIT_NS ago, is still the one
+     * running: SIGKILL did not end it (uninterruptible sleep in a driver),
+     * and no restart will come. */
+    int64_t now = xtc_clock_mono();
+    if (atomic_load(&g_iso.killed) != pid) {
+        atomic_store(&g_iso.killed_at, now);
+        atomic_store(&g_iso.killed, pid);
+    } else if (now - atomic_load(&g_iso.killed_at) >= ISO_KILL_WAIT_NS) {
+        return -1;
+    }
     /* SIGKILL at once: a hung driver call ignores SIGTERM. The relay sees
-     * the DOWN and does the rest. */
-    (void)kill((pid_t)pid, SIGKILL);
+     * the DOWN and does the rest. DAVROS_TEST_FAULT=child-stuck: the kill
+     * is not sent, as if it had no effect. */
+    const char *tf = getenv("DAVROS_TEST_FAULT");
+    if (!tf || strcmp(tf, "child-stuck") != 0) (void)kill((pid_t)pid, SIGKILL);
     return 1;
 }
 
@@ -1294,6 +1360,7 @@ const DvBackendOps *dv_isolate_start(const char *name, const DvIsolateModel *m, 
     sp->dim = m->cfg->dim;
     sp->n_layers = m->cfg->n_layers;
     sp->vocab_size = m->cfg->vocab_size;
+    g_iso.step_wait_ns = -1;   /* until dv_isolate_set_engine */
     if (xtc_notify_create(&g_iso.call.done) != XTC_OK || xtc_notify_create(&g_iso.hello) != XTC_OK ||
         xtc_notify_create(&g_iso.up) != XTC_OK || xtc_loop_create(&g_iso.loop) != XTC_OK) {
         set_err(err, err_cap, "--isolate-engine: out of memory");
@@ -1367,7 +1434,10 @@ const DvBackendOps *dv_isolate_start(const char *name, const DvIsolateModel *m, 
     if (err && err_cap) snprintf(err, err_cap, "--isolate-engine is not available on Windows yet");
     return NULL;
 }
-void dv_isolate_set_engine(xtc_atomic_pid_t *engine_pid) { (void)engine_pid; }
+void dv_isolate_set_engine(xtc_atomic_pid_t *engine_pid, int step_timeout_s) {
+    (void)engine_pid;
+    (void)step_timeout_s;
+}
 int dv_isolate_kill_child(void) { return 0; }
 void dv_isolate_stats(int *restarts, int *down) { *restarts = 0; *down = 0; }
 void dv_isolate_test_fault_arm(void) {}

@@ -4189,15 +4189,20 @@ static void on_engine_hang(EngineShared *sh, int64_t ran_ns) {
     /* --isolate-engine: the hung step is in the device process. Killing it
      * ends the step; the relay then restarts the engine and the process,
      * and the server keeps serving. */
-    if (sh->isolated) {
-        if (dv_isolate_kill_child())
-            DLOG_ERROR("[engine] a device job has run {:.0} s (--step-timeout {}): killing the device "
-                       "process (--isolate-engine)", (double)ran_ns / 1e9, sh->step_timeout_s);
-        else
-            DLOG_WARN("[engine] a device job has waited {:.0} s for the device process to restart",
-                      (double)ran_ns / 1e9);
+    int k = sh->isolated ? dv_isolate_kill_child() : -1;
+    if (k > 0) {
+        DLOG_ERROR("[engine] a device job has run {:.0} s (--step-timeout {}): killing the device "
+                   "process (--isolate-engine)", (double)ran_ns / 1e9, sh->step_timeout_s);
         return;
     }
+    if (k == 0) {
+        DLOG_WARN("[engine] a device job has waited {:.0} s for the device process to restart",
+                  (double)ran_ns / 1e9);
+        return;
+    }
+    if (sh->isolated)
+        DLOG_ERROR("[engine] the device process did not end after SIGKILL (--isolate-engine): "
+                   "the device is lost");
     davros_log_flush();   /* the default ends in _exit, which runs no atexit drain */
     engine_default_on_hang(sh, ran_ns);
 }
@@ -5008,7 +5013,7 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
     sh->queue_timeout_s = ctx->server_config.queue_timeout_s;
     sh->step_timeout_s = ctx->server_config.step_timeout_s;
     sh->isolated = ctx->server_config.isolate_engine;
-    if (sh->isolated) dv_isolate_set_engine(&sh->pid);
+    if (sh->isolated) dv_isolate_set_engine(&sh->pid, sh->step_timeout_s);
     if (!sh->run_exclusive) { sh->run_exclusive = run_exclusive; sh->run_exclusive_ud = ctx; }
     if (!sh->on_hang) sh->on_hang = on_engine_hang;
     if (kvstore_enabled(&ctx->kv_store)) sh->on_drained = on_engine_drained;

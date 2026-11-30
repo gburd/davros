@@ -189,7 +189,8 @@ typedef struct EngineShared {
     /* --isolate-engine: the device runs in a child process, so a hung job
      * ends with that process (on_hang kills it) and the engine restarts.
      * The watchdog then never sets `hung`, and checks again a timeout
-     * after each on_hang. */
+     * after each on_hang; the server's on_hang exits 70 when a killed
+     * process stays (dv_isolate_kill_child). */
     int                       isolated;
     /* Called on the engine proc once a drain has finished every job and
      * the devices are idle, before the engine returns (NULL: nothing). The

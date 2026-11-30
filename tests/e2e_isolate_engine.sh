@@ -15,6 +15,14 @@
 #   - no shared step buffer is left in /dev/shm under the server's pid, while
 #     it serves (so a SIGKILL leaves none either), after SIGTERM and after
 #     the give-up below; one a dead server left is removed at start-up.
+# The device process also answers a step wrongly or not at all:
+#   - child-drop: it runs the step and never sends the reply. The hang
+#     watchdog kills it at --step-timeout, the step fails, the device
+#     process is restarted exactly once, and new requests are answered;
+#   - child-stuck: a hung step's device process survives the SIGKILL (as
+#     one in a driver's uninterruptible sleep does). The server exits 70
+#     10 s after the first kill instead of re-arming the watchdog for ever,
+#     and the orphaned device process then exits by itself.
 # Then a device process that dies at every step: after its restart budget
 # (5 a minute) the server exits 70 on its own, as without the flag.
 # Usage: tests/e2e_isolate_engine.sh <model.gguf>
@@ -135,6 +143,70 @@ if [ -n "${dead:-}" ]; then
 fi
 one_fault child-segv 'device process died of signal 11'
 one_fault child-hang 'killing the device process' --step-timeout 3
+
+wrong_reply() {  # wrong_reply <fault> <log pattern> <max seconds>: one bad step, one restart
+    local f=$1 pat=$2 max=$3
+    start_server "$f" --step-timeout 3 || { fail "$f: server did not start"; tail -20 "$TMP/server.log"; return; }
+    local t0 t1
+    t0=$(date +%s)
+    chat 'Tell a long story. @@davros-crash-engine@@' 64 "$TMP/w" ',"ignore_eos":true'
+    t1=$(date +%s)
+    if [ "$(cat "$TMP/w.code")" = 503 ] && grep -q '"type":"engine_restarted","retryable":true' "$TMP/w.json" &&
+       [ $((t1 - t0)) -le "$max" ]; then
+        pass "$f: the step fails with a retryable 503 in $((t1 - t0)) s"
+    else
+        fail "$f: code '$(cat "$TMP/w.code")' after $((t1 - t0)) s (max $max) $(head -c 200 "$TMP/w.json")"
+    fi
+    chat 'What is the capital of France?' 16 "$TMP/w2"
+    [ "$(cat "$TMP/w2.code")" = 200 ] && grep -q Paris "$TMP/w2.json" \
+        && pass "$f: a new request is answered (Paris)" || fail "$f: new request: $(cat "$TMP/w2.code")"
+    # 120 steps in a row, each one reply: a reply lost anywhere (not only
+    # the first) fails this request and adds a restart.
+    chat 'Tell a long story.' 120 "$TMP/w3" ',"ignore_eos":true'
+    [ "$(cat "$TMP/w3.code")" = 200 ] && grep -q '"completion_tokens":120' "$TMP/w3.json" \
+        && pass "$f: then 120 steps in a row are answered" \
+        || fail "$f: long request: code '$(cat "$TMP/w3.code")' $(head -c 200 "$TMP/w3.json")"
+    local r; r=$(restarts)
+    [ "$r" = 1 ] && pass "$f: exactly one device process restart" || fail "$f: restarts '$r'"
+    grep -q "$pat" "$TMP/server.log" && pass "$f: the log names it" \
+        || { fail "$f: no '$pat' in the log"; grep isolate "$TMP/server.log" | head -5; }
+    stop_server "$f"
+}
+wrong_reply child-drop 'killing the device process' 12
+
+# A hung step whose device process outlives SIGKILL: the server exits 70
+# once a watchdog check finds the same process 10 s after the first kill,
+# instead of serving nothing with /ready at 200.
+start_server child-stuck --step-timeout 2 || fail "child-stuck: server did not start"
+kid=$(sed -n 's/.*device runs in process \([0-9]*\).*/\1/p' "$TMP/server.log" | head -1)
+chat 'Say hi. @@davros-crash-engine@@' 8 "$TMP/s" > /dev/null 2>&1 &
+S=$!
+for _ in $(seq 1 160); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.25; done
+wait "$S"
+if kill -0 "$SERVER_PID" 2>/dev/null; then
+    fail "child-stuck: the server is still running 40 s after the hung step"
+    kill -9 "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+else
+    wait "$SERVER_PID"; rc=$?; SERVER_PID=
+    [ "$rc" = 70 ] && pass "child-stuck: the server exits 70 when SIGKILL does not end the device process" \
+        || fail "child-stuck: exit code $rc"
+    grep -q 'did not end after SIGKILL' "$TMP/server.log" && pass "child-stuck: the log says why" \
+        || fail "child-stuck: no reason in the log"
+    # The step's own wait is bounded too (--step-timeout + 5 s), so the
+    # device thread does not wait for ever on a reply that never comes.
+    grep -q 'no reply to a step within --step-timeout' "$TMP/server.log" \
+        && pass "child-stuck: the step's wait for its reply ended at its bound" \
+        || fail "child-stuck: the step's wait did not end at --step-timeout + 5 s"
+fi
+# Its device process is parked in the marked step (it was never sent the
+# kill); it sees its parent gone within a second and exits.
+for _ in $(seq 1 20); do kill -0 "${kid:-0}" 2>/dev/null || break; sleep 0.25; done
+if [ -n "$kid" ] && ! kill -0 "$kid" 2>/dev/null; then
+    pass "child-stuck: the orphaned device process exits by itself"
+else
+    fail "child-stuck: device process '${kid}' still running 5 s after the server exited"
+    [ -n "$kid" ] && kill -9 "$kid" 2>/dev/null
+fi
 
 # A device process that crashes at every step: each restart re-arms the
 # fault by a new marked request until the budget (5 a minute) is spent,

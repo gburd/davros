@@ -63,12 +63,17 @@ const DvBackendOps *dv_isolate_start(const char *name, const DvIsolateModel *m, 
                                      size_t err_cap);
 
 /* The engine proc to kill when the child dies (the restart forgets the KV
- * the dead child held). Set by the server once the engine runs; any
+ * the dead child held), and --step-timeout (0: off), which bounds the
+ * wait for a step's reply. Set by the server once the engine runs; any
  * thread. */
-void dv_isolate_set_engine(xtc_atomic_pid_t *engine_pid);
+void dv_isolate_set_engine(xtc_atomic_pid_t *engine_pid, int step_timeout_s);
 
-/* Kills the child (SIGTERM, then SIGKILL): the hang watchdog's action
- * under --isolate-engine. Any thread. Returns 1 when a child was running. */
+/* SIGKILLs the child: the hang watchdog's action under --isolate-engine.
+ * Any thread. Returns 1 when a child was running, 0 while none is (a
+ * restart is under way), and -1 when this child was first killed 10 s ago
+ * or more and still runs: SIGKILL did not end it (a process in a driver's
+ * uninterruptible sleep), so the device is lost, and the caller exits as
+ * without the flag. */
 int dv_isolate_kill_child(void);
 
 /* Child restarts after a crash or a kill since start, and 1 while the
