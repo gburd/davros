@@ -157,6 +157,28 @@
 - 512-row passes: generate_ex, so the CLI, the REPL, --agent and the server's sequential and
   exclusive jobs; the batch core keeps 128. AMX tests: DAVROS_REQUIRE_AMX=1 fails them when the
   tiles are off.
+### 2026-11-29: DeepSeek split layout, Qwen3.5 quants, Llama 4 (wip/w7-models)
+
+- What: `deepseek2` in the current llama.cpp layout (split `attn_k_b`/`attn_v_b`,
+  `key_length_mla`, query LoRA, MTP layers skipped) runs absorbed MLA over a latent cache
+  (`RunState.mla_kv_cache`, `mla_absorbed_forward_rows`, the single-token path is the
+  rows path with one row); DeepSeek-V3 routing (`exp_probs_b`, expert groups). `qwen35`
+  loads every projection in its file's type (`q35_proj`, `q35_ssm_type`) and the linear
+  attention clears its state at position 0. `llama4`: chunked RoPE layers with a weightless
+  QK norm, NoPE layers with query temperature (`Config.nope_step`, `attn_chunk`,
+  `attn_temp_*`, `qk_l2_norm`), interleaved MoE (`MoEConfig.moe_layer_step`) with the
+  routing weight on the expert input (`weight_before_ffn`, `MOE_GATING_LLAMA4`) and a shared
+  expert loaded zero-copy. The MoE-family loaders and the generic loader's F32 embedding
+  look tokens up in F32 rows.
+- Why: ROADMAP "Models davros cannot run yet": these families were refused.
+- Affected: gguf_loader.c, mla_attention.c, mla_run_state.c, qwen35_attention.c,
+  qwen3moe_attention.c, moe_ffn.c, moe_router.c, config.h, moe_config.h, weights.h/.c,
+  moe_weights.c, run_state.h/.c, kv_strategy.c, dense_matmul_dispatch.h
+  (`tn_dense_row_bytes`), tests/test_gguf_loader_checks.c, test_moe.c.
+- Checked: docs/reports/models-2026-11-29.md (PPL within 0.15% of llama.cpp on
+  DeepSeek-V2-Lite, GigaChat3.1 and Qwen3.5-0.8B Q8_0/Q4_K_M).
+- Left: the `deepseek-v3` and `kimi-k2` pre-tokenizers, FP8 (B15), MTP as a draft (B14c),
+  GPU paths, batched Qwen3.5.
 
 ### 2026-11-29: libxtc submodule to v2026.11.29 (wip/w7-xtc)
 
