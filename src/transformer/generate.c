@@ -68,7 +68,8 @@ static int prefill_chunked(GenSession *g, const Config *cfg, const TransformerWe
     unsigned char *want = (unsigned char *)malloc((size_t)rows);
     float *logits = (float *)malloc((size_t)(all ? chunk : 1) * (size_t)cfg->vocab_size * sizeof(float));
     int rc = -1;
-    if (!tok || !pos || !st || !want || !logits || spec_batch_scratch_alloc(&sb, cfg, chunk) != TN_OK)
+    if (!tok || !pos || !st || !want || !logits ||
+        spec_batch_scratch_alloc(&sb, cfg, chunk) != TN_OK)
         goto out;
     for (int k = 0; k < rows; k++) st[k] = s;
     rc = 0;

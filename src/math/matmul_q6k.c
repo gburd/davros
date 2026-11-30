@@ -361,18 +361,24 @@ static void q6k_lane_tile(const uint8_t *row0, size_t row_bytes, const Q6kLanePa
                         for (int i = 0; i < 4; i++)
                             a[4 * part + i] = vld1q_s8(p->q[32 * h + 8 * part + 4 * k + i]);
                     for (int r = 0; r < Q6KL_R; r++) {
-                        const uint8_t *blk = row0 + (size_t)r * row_bytes + (size_t)b * TN_Q6K_BYTES;
+                        const uint8_t *blk = row0 + (size_t)r * row_bytes +
+                                             (size_t)b * TN_Q6K_BYTES;
                         const int8_t *sc = (const int8_t *)(blk + 192) + 8 * h;
                         const uint8_t *ql = blk + 64 * h, *qh = blk + 128 + 32 * h;
-                        const uint8x16_t l0 = vld1q_u8(ql + 16 * k), l1 = vld1q_u8(ql + 32 + 16 * k);
+                        const uint8x16_t l0 = vld1q_u8(ql + 16 * k);
+                        const uint8x16_t l1 = vld1q_u8(ql + 32 + 16 * k);
                         const uint8x16_t hh = vld1q_u8(qh + 16 * k);
                         int8x16_t q[4];
-                        q[0] = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(l0, m4), vshlq_n_u8(vandq_u8(hh, m3), 4)));
-                        q[1] = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(l1, m4),
-                                                            vshlq_n_u8(vandq_u8(vshrq_n_u8(hh, 2), m3), 4)));
-                        q[2] = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l0, 4),
-                                                            vshlq_n_u8(vandq_u8(vshrq_n_u8(hh, 4), m3), 4)));
-                        q[3] = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l1, 4), vshlq_n_u8(vshrq_n_u8(hh, 6), 4)));
+                        q[0] = vreinterpretq_s8_u8(
+                            vorrq_u8(vandq_u8(l0, m4), vshlq_n_u8(vandq_u8(hh, m3), 4)));
+                        q[1] = vreinterpretq_s8_u8(
+                            vorrq_u8(vandq_u8(l1, m4),
+                                     vshlq_n_u8(vandq_u8(vshrq_n_u8(hh, 2), m3), 4)));
+                        q[2] = vreinterpretq_s8_u8(
+                            vorrq_u8(vshrq_n_u8(l0, 4),
+                                     vshlq_n_u8(vandq_u8(vshrq_n_u8(hh, 4), m3), 4)));
+                        q[3] = vreinterpretq_s8_u8(
+                            vorrq_u8(vshrq_n_u8(l1, 4), vshlq_n_u8(vshrq_n_u8(hh, 6), 4)));
                         for (int part = 0; part < 4; part++) {
                             int32x4_t s = vdupq_n_s32(0);
                             s = vdotq_laneq_s32(s, a[4 * part + 0], q[part], 0);

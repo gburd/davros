@@ -16,7 +16,8 @@
 #if defined(__x86_64__) && defined(__linux__) && \
     ((defined(__clang__) && __clang_major__ >= 12) || (!defined(__clang__) && __GNUC__ >= 11))
 #  define Q6K_AMX 1
-#  define AMX_TARGET __attribute__((target("amx-tile,amx-int8,avx512f,avx512bw,avx512vl,avx2,fma,f16c")))
+#  define AMX_TARGET \
+    __attribute__((target("amx-tile,amx-int8,avx512f,avx512bw,avx512vl,avx2,fma,f16c")))
 #  include <immintrin.h>
 #else
 #  define Q6K_AMX 0
@@ -61,11 +62,13 @@ AMX_TARGET void tn_q6k_amx_end(void) {
  * block b come out in element order as in the AVX2 row dot (half h, part p:
  * elements 128h + 32p .. + 31 from ql, qh), minus 32; the B tile of group g,
  * VNNI row k, is dword 4g + k of the 16 rows, one gather. */
-AMX_TARGET static void unit_decode(const uint8_t *w, size_t row_bytes, int nb, uint8_t *bt, int32_t *sc,
-                                   float *dw) {
-    const __m256i m4 = _mm256_set1_epi8(0x0F), m3 = _mm256_set1_epi8(0x03), k32 = _mm256_set1_epi8(32);
-    const __m512i idx = _mm512_mullo_epi32(_mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
-                                                             13, 14, 15), _mm512_set1_epi32(64));
+AMX_TARGET static void unit_decode(const uint8_t *w, size_t row_bytes, int nb, uint8_t *bt,
+                                   int32_t *sc, float *dw) {
+    const __m256i m4 = _mm256_set1_epi8(0x0F), m3 = _mm256_set1_epi8(0x03);
+    const __m256i k32 = _mm256_set1_epi8(32);
+    const __m512i idx = _mm512_mullo_epi32(
+        _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+        _mm512_set1_epi32(64));
     int8_t rows[16][256] __attribute__((aligned(64)));
     for (int b = 0; b < nb; b++) {
         for (int r = 0; r < 16; r++) {
@@ -77,14 +80,18 @@ AMX_TARGET static void unit_decode(const uint8_t *w, size_t row_bytes, int nb, u
                 __m256i q[4];
                 q[0] = _mm256_or_si256(_mm256_and_si256(l0, m4),
                                        _mm256_slli_epi16(_mm256_and_si256(hh, m3), 4));
-                q[1] = _mm256_or_si256(_mm256_and_si256(l1, m4),
-                                       _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(hh, 2), m3), 4));
-                q[2] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l0, 4), m4),
-                                       _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(hh, 4), m3), 4));
-                q[3] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l1, 4), m4),
-                                       _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(hh, 6), m3), 4));
+                q[1] = _mm256_or_si256(
+                    _mm256_and_si256(l1, m4),
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(hh, 2), m3), 4));
+                q[2] = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(l0, 4), m4),
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(hh, 4), m3), 4));
+                q[3] = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(l1, 4), m4),
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(hh, 6), m3), 4));
                 for (int p = 0; p < 4; p++)
-                    _mm256_store_si256((__m256i *)(rows[r] + 128 * h + 32 * p), _mm256_sub_epi8(q[p], k32));
+                    _mm256_store_si256((__m256i *)(rows[r] + 128 * h + 32 * p),
+                                       _mm256_sub_epi8(q[p], k32));
             }
             const int8_t *s8 = (const int8_t *)(blk + 192);
             for (int g = 0; g < GROUPS; g++) sc[((size_t)b * GROUPS + g) * 16 + r] = s8[g];
@@ -101,8 +108,8 @@ AMX_TARGET static void unit_decode(const uint8_t *w, size_t row_bytes, int nb, u
 }
 
 /* Block b's 16 group products for 16 tokens into C buffer c ([16][16][16]). */
-AMX_TARGET static void issue_block(const uint8_t *bt, int b, const TnQ8KActBlock *a0, size_t astride,
-                                   int32_t *c) {
+AMX_TARGET static void issue_block(const uint8_t *bt, int b, const TnQ8KActBlock *a0,
+                                   size_t astride, int32_t *c) {
     const int8_t *aq = a0[b].qs;
     const uint8_t *tb = bt + (size_t)b * GROUPS * BT_BYTES;
     for (int g = 0; g < GROUPS; g += 2) {
@@ -124,16 +131,17 @@ AMX_TARGET static void issue_block(const uint8_t *bt, int b, const TnQ8KActBlock
  * NB: the reference (matmul_q6k.c) is another translation unit, so under
  * FMA contraction (clang by default, gcc under gnu99) the bits hold only
  * while the compiler contracts the same expression alike in both. */
-AMX_TARGET static void finish_block(const int32_t *sc, const float *dw, int b, const TnQ8KActBlock *a0,
-                                    int nb, const int32_t *c, float *dot) {
+AMX_TARGET static void finish_block(const int32_t *sc, const float *dw, int b,
+                                    const TnQ8KActBlock *a0, int nb, const int32_t *c,
+                                    float *dot) {
     __m512i vsc[GROUPS];
     for (int g = 0; g < GROUPS; g++) vsc[g] = _mm512_load_si512(sc + ((size_t)b * GROUPS + g) * 16);
     const float *d = dw + (size_t)b * 16;
     for (int t = 0; t < 16; t++) {
         __m512i is = _mm512_mullo_epi32(_mm512_load_si512(c + t * 16), vsc[0]);
         for (int g = 1; g < GROUPS; g++)
-            is = _mm512_add_epi32(is, _mm512_mullo_epi32(_mm512_load_si512(c + (size_t)g * 256 + t * 16),
-                                                         vsc[g]));
+            is = _mm512_add_epi32(
+                is, _mm512_mullo_epi32(_mm512_load_si512(c + (size_t)g * 256 + t * 16), vsc[g]));
         int32_t isum[16];
         _mm512_storeu_si512(isum, is);
         const float d_a = a0[(size_t)t * nb + b].d;
@@ -142,8 +150,9 @@ AMX_TARGET static void finish_block(const int32_t *sc, const float *dw, int b, c
     }
 }
 
-AMX_TARGET void tn_q6k_amx_unit(const uint8_t *w, size_t row_bytes, int nb, const TnQ8KActBlock *acts,
-                                int n_groups, float *out, size_t out_stride, void *scratch) {
+AMX_TARGET void tn_q6k_amx_unit(const uint8_t *w, size_t row_bytes, int nb,
+                                const TnQ8KActBlock *acts, int n_groups, float *out,
+                                size_t out_stride, void *scratch) {
     uint8_t *bt = (uint8_t *)scratch;
     int32_t *sc = (int32_t *)(bt + (size_t)nb * GROUPS * BT_BYTES);
     float *dw = (float *)(sc + (size_t)nb * GROUPS * 16);
@@ -158,11 +167,13 @@ AMX_TARGET void tn_q6k_amx_unit(const uint8_t *w, size_t row_bytes, int nb, cons
         issue_block(bt, 0, a0, astride, c);
         for (int b = 0; b < nb; b++) {
             const int32_t *cur = c + (size_t)(b & 1) * GROUPS * 256;
-            if (b + 1 < nb) issue_block(bt, b + 1, a0, astride, c + (size_t)((b + 1) & 1) * GROUPS * 256);
+            if (b + 1 < nb)
+                issue_block(bt, b + 1, a0, astride, c + (size_t)((b + 1) & 1) * GROUPS * 256);
             finish_block(sc, dw, b, a0, nb, cur, dot);
         }
         float *o = out + (size_t)grp * 16 * out_stride;
-        for (int t = 0; t < 16; t++) memcpy(o + (size_t)t * out_stride, dot + t * 16, 16 * sizeof(float));
+        for (int t = 0; t < 16; t++)
+            memcpy(o + (size_t)t * out_stride, dot + t * 16, 16 * sizeof(float));
     }
 }
 

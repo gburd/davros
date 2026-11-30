@@ -211,7 +211,8 @@ static void test_quantize_q8k_matches_scalar(void) {
                 const int q = (int)nearbyintf(v);
                 sum += q;
                 if (got[b].qs[16 * j + k] != q) {
-                    printf("    block %d [%d]: %d, want %d\n", b, 16 * j + k, got[b].qs[16 * j + k], q);
+                    printf("    block %d [%d]: %d, want %d\n", b, 16 * j + k,
+                           got[b].qs[16 * j + k], q);
                     bad = 1;
                 }
             }

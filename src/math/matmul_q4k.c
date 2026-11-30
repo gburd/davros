@@ -185,7 +185,8 @@ static void quantize_to_q8k(TnQ8KActBlock *out, const float *x, int n_blocks) {
         TnQ8KActBlock *ob = out + b;
         float32x4_t vmax = vdupq_n_f32(0.0f);
         for (int i = 0; i < 256; i += 4) vmax = vmaxnmq_f32(vmax, vabsq_f32(vld1q_f32(xb + i)));
-        const float abs_max = vmaxnmvq_f32(vmax);   /* maxnm skips a NaN, as the scalar compare does */
+        /* maxnm skips a NaN, as the scalar compare does. */
+        const float abs_max = vmaxnmvq_f32(vmax);
         if (abs_max == 0.0f) {
             ob->d = 0.0f;
             memset(ob->qs, 0, 256);

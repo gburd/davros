@@ -17,7 +17,8 @@
 #if defined(__x86_64__) && defined(__linux__) && \
     ((defined(__clang__) && __clang_major__ >= 12) || (!defined(__clang__) && __GNUC__ >= 11))
 #  define Q4K_AMX 1
-#  define AMX_TARGET __attribute__((target("amx-tile,amx-int8,avx512f,avx512bw,avx512vl,avx2,fma,f16c")))
+#  define AMX_TARGET \
+    __attribute__((target("amx-tile,amx-int8,avx512f,avx512bw,avx512vl,avx2,fma,f16c")))
 #  include <immintrin.h>
 #else
 #  define Q4K_AMX 0
@@ -80,12 +81,15 @@ AMX_TARGET static void unit_decode(const TnQ4KX8Block *g0, const TnQ4KX8Block *g
     /* A 64-byte line of the x8 qs holds, per row r, 8 bytes: dword 2r is
      * the row's 4 bytes of an even VNNI row, dword 2r + 1 of the next odd
      * one. The permutes gather the 8 + 8 rows' dwords of one VNNI row. */
-    const __m512i even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
-    const __m512i odd = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+    const __m512i even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14,
+                                           16, 18, 20, 22, 24, 26, 28, 30);
+    const __m512i odd = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15,
+                                          17, 19, 21, 23, 25, 27, 29, 31);
     const __m512i m4 = _mm512_set1_epi8(0x0F);
     for (int b = 0; b < nb; b++) {
         uint8_t *bt = s->bt + (size_t)b * SUBS * BT_BYTES;
-        for (int g = 0; g < 4; g++)          /* 32-byte row group g: sub-blocks 2g (lo), 2g + 1 (hi) */
+        /* g: the 32-byte row group of sub-blocks 2g (lo) and 2g + 1 (hi). */
+        for (int g = 0; g < 4; g++)
             for (int m = 0; m < 4; m++) {    /* elements 8m .. 8m + 7: VNNI rows 2m, 2m + 1 */
                 const __m512i l0 = _mm512_loadu_si512(g0[b].qs + (4 * g + m) * 64);
                 const __m512i l1 = _mm512_loadu_si512(g1[b].qs + (4 * g + m) * 64);
@@ -94,8 +98,10 @@ AMX_TARGET static void unit_decode(const TnQ4KX8Block *g0, const TnQ4KX8Block *g
                 uint8_t *lo = bt + (size_t)(2 * g) * BT_BYTES, *hi = lo + BT_BYTES;
                 _mm512_storeu_si512(lo + (2 * m) * 64, _mm512_and_si512(ev, m4));
                 _mm512_storeu_si512(lo + (2 * m + 1) * 64, _mm512_and_si512(od, m4));
-                _mm512_storeu_si512(hi + (2 * m) * 64, _mm512_and_si512(_mm512_srli_epi16(ev, 4), m4));
-                _mm512_storeu_si512(hi + (2 * m + 1) * 64, _mm512_and_si512(_mm512_srli_epi16(od, 4), m4));
+                _mm512_storeu_si512(hi + (2 * m) * 64,
+                                    _mm512_and_si512(_mm512_srli_epi16(ev, 4), m4));
+                _mm512_storeu_si512(hi + (2 * m + 1) * 64,
+                                    _mm512_and_si512(_mm512_srli_epi16(od, 4), m4));
             }
         uint8_t sm[2][SUBS][16];
         for (int i = 0; i < SUBS; i++) {
@@ -113,7 +119,8 @@ AMX_TARGET static void unit_decode(const TnQ4KX8Block *g0, const TnQ4KX8Block *g
         _mm512_store_ps(s->dw + (size_t)b * 16, _mm512_cvtph_ps(_mm256_set_m128i(
             _mm_loadu_si128((const __m128i *)g1[b].d), _mm_loadu_si128((const __m128i *)g0[b].d))));
         _mm512_store_ps(s->dm + (size_t)b * 16, _mm512_cvtph_ps(_mm256_set_m128i(
-            _mm_loadu_si128((const __m128i *)g1[b].dmin), _mm_loadu_si128((const __m128i *)g0[b].dmin))));
+            _mm_loadu_si128((const __m128i *)g1[b].dmin),
+            _mm_loadu_si128((const __m128i *)g0[b].dmin))));
     }
 }
 
@@ -151,15 +158,19 @@ AMX_TARGET static void finish_block(const Q4kAmxScratch *s, int b, const TnQ8KAc
         /* The row's int32 sum: each sub-block's product times its scale. */
         __m512i is = _mm512_mullo_epi32(_mm512_load_si512(c + t * 16), vsc[0]);
         for (int i = 1; i < SUBS; i++)
-            is = _mm512_add_epi32(is, _mm512_mullo_epi32(_mm512_load_si512(c + (size_t)i * 256 + t * 16),
-                                                         vsc[i]));
+            is = _mm512_add_epi32(
+                is, _mm512_mullo_epi32(_mm512_load_si512(c + (size_t)i * 256 + t * 16), vsc[i]));
         /* The mins: sum_i min[i] * (bsums[2i] + bsums[2i + 1]), pairs of i. */
         const __m256i q8 = _mm256_loadu_si256((const __m256i *)a->bsums);
-        const __m128i bs = _mm_hadd_epi16(_mm256_castsi256_si128(q8), _mm256_extracti128_si256(q8, 1));
+        const __m128i bs = _mm_hadd_epi16(_mm256_castsi256_si128(q8),
+                                          _mm256_extracti128_si256(q8, 1));
         __m512i im = _mm512_madd_epi16(_mm512_set1_epi32(_mm_extract_epi32(bs, 0)), vmn[0]);
-        im = _mm512_add_epi32(im, _mm512_madd_epi16(_mm512_set1_epi32(_mm_extract_epi32(bs, 1)), vmn[1]));
-        im = _mm512_add_epi32(im, _mm512_madd_epi16(_mm512_set1_epi32(_mm_extract_epi32(bs, 2)), vmn[2]));
-        im = _mm512_add_epi32(im, _mm512_madd_epi16(_mm512_set1_epi32(_mm_extract_epi32(bs, 3)), vmn[3]));
+        im = _mm512_add_epi32(
+            im, _mm512_madd_epi16(_mm512_set1_epi32(_mm_extract_epi32(bs, 1)), vmn[1]));
+        im = _mm512_add_epi32(
+            im, _mm512_madd_epi16(_mm512_set1_epi32(_mm_extract_epi32(bs, 2)), vmn[2]));
+        im = _mm512_add_epi32(
+            im, _mm512_madd_epi16(_mm512_set1_epi32(_mm_extract_epi32(bs, 3)), vmn[3]));
         /* gemv8_q4k_x8_q8k's float steps for this block. */
         const __m512 da = _mm512_set1_ps(a->d);
         float *acc = s->acc + t * 16, *accm = s->accm + t * 16;
@@ -183,13 +194,15 @@ AMX_TARGET void tn_q4k_amx_unit(const TnQ4KX8Block *g0, const TnQ4KX8Block *g1, 
         issue_block(&s, 0, a0, astride, s.c);
         for (int b = 0; b < nb; b++) {
             int32_t *cur = s.c + (size_t)(b & 1) * SUBS * 256;
-            if (b + 1 < nb) issue_block(&s, b + 1, a0, astride, s.c + (size_t)((b + 1) & 1) * SUBS * 256);
+            if (b + 1 < nb)
+                issue_block(&s, b + 1, a0, astride, s.c + (size_t)((b + 1) & 1) * SUBS * 256);
             finish_block(&s, b, a0, (size_t)nb, cur);
         }
         float *o = out + (size_t)grp * 16 * out_stride;
         for (int t = 0; t < 16; t++)
             _mm512_storeu_ps(o + (size_t)t * out_stride,
-                             _mm512_sub_ps(_mm512_load_ps(s.acc + t * 16), _mm512_load_ps(s.accm + t * 16)));
+                             _mm512_sub_ps(_mm512_load_ps(s.acc + t * 16),
+                                           _mm512_load_ps(s.accm + t * 16)));
     }
 }
 
