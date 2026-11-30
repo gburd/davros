@@ -1,5 +1,6 @@
 #include "api/config_endpoint.h"
 #include "api/api_info.h"
+#include "transformer/moe_stream.h"
 #include "api/systemone.h"
 #include "api/conn_io.h"
 #include "transformer/embed.h"
@@ -229,6 +230,14 @@ char *api_config_json(const ApiContext *ctx) {
         /* Phase 31: whether the KV cache is disk-backed (the path stays server-side). */
         jb_raw(&jb, ","); jb_key(&jb, "kv_offload");
         jb_raw(&jb, ctx && ctx->run_state && ctx->run_state->kv_offload_base ? "true" : "false");
+        /* --expert-stream: whether the routed experts come from a bounded
+         * cache, and its size in experts and MiB (0 when off). */
+        {
+            ExpertCacheStats es;
+            expert_cache_stats(ctx ? moe_stream_cache(ctx->weights) : NULL, &es);
+            jb_raw(&jb, ","); jb_key(&jb, "expert_stream"); jb_bool(&jb, es.n_slots > 0);
+            jb_raw(&jb, ","); jb_key(&jb, "expert_cache_slots"); jb_int(&jb, es.n_slots);
+        }
         jb_raw(&jb, ","); jb_key(&jb, "attention_kernel"); jb_str(&jb, attn_kernel_name(attn_kernel_get()));
         jb_raw(&jb, ","); jb_key(&jb, "rope_layout");
         jb_str(&jb, rope_layout_name(ctx && ctx->cfg ? ctx->cfg->rope_layout : 0));
