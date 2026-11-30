@@ -889,7 +889,8 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     ctx->gpu_layers = gl;
     if (o->gpu_attention && strcmp(o->gpu_attention, "gqa") == 0 &&
         ops->set_attention(ctx->gpu_part, DV_ATTN_GQA) != 0)
-        fprintf(stderr, "Warning: --gpu-attention gqa needs at most 8 query heads per KV head; using head\n");
+        fprintf(stderr, "Warning: --gpu-attention gqa needs at most 8 query heads per KV head, and device "
+                "memory for its split-K scratch (it grows with --parallel-batch); using head\n");
     if (data)
         printf("[GPU] %s: model on the device (%.2f GB) and on the CPU (%.2f GB), each serving "
                "its own requests (--placement data)\n", ctx->gpu_name,
