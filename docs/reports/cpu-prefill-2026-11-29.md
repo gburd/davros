@@ -103,7 +103,10 @@ cores, so the batched NEON decode itself is not the limit.
   Q4_K 45 to 113, Q6_K 30 to 64 GOP/s. The Q4_K and Q6_K float steps stay scalar, per run of 16
   blocks, because a vector accumulation of the same expression rounds differently under FMA
   contraction. NEON forms of the two activation quantizers (the Q8K one was a quarter of the
-  Q4_K GEMM once the tile was in).
+  Q4_K GEMM once the tile was in). The tiles are compiled where `__ARM_FEATURE_DOTPROD` is
+  defined: gcc and clang under `-march=native` on a dotprod CPU (`make release`, CMake Release).
+  MSVC ARM64 does not define it, with or without `/arch:armv8.2`, so the Windows ARM64 build
+  keeps the previous kernels, as does a CMake build without `-march`.
 - **AMX Q4_K and Q6_K** from 16 tokens. Q4_K builds its B tiles from the x8 repack per unit, Q6_K
   from the GGUF rows (codes as q - 32), and both read the Q8K activations in place as the A tile.
   Per core: Q4_K 130 to 404, Q6_K 97 to 236 GOP/s.
