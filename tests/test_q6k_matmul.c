@@ -82,6 +82,14 @@ static void test_batched_tokens(void) {
      * unit (q6k_amx.h): 40 rows are two units and 8 rows past them, 37
      * tokens two tile groups and a tail of 5. */
     printf("    AMX tiles: %s\n", tn_q8_0_amx_ok() ? "yes" : "no");
+    {
+        /* Without AMX these shapes run the AVX2/VNNI (or NEON) kernels: an
+         * AMX regression shows only on an AMX CPU, where DAVROS_REQUIRE_AMX=1
+         * makes sure the tiles really ran. */
+        const char *req = getenv("DAVROS_REQUIRE_AMX");
+        TEST_ASSERT(tn_q8_0_amx_ok() || !req || strcmp(req, "1") != 0,
+                    "DAVROS_REQUIRE_AMX=1: the AMX tiles are in use");
+    }
     check_batched(3, 40, 37, 909);
     check_batched(2, 32, 16, 1010);
 }

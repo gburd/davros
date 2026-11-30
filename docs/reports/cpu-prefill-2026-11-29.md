@@ -130,6 +130,10 @@ cores, so the batched NEON decode itself is not the limit.
   planted bug that fails it: `test_q8a_tokens` (lane index), `test_q4k_batch_tokens` (the high
   sub-block's scale; the AMX mins), `test_q4k_matmul` (the NEON quantizer's rounding),
   `test_q6k_matmul` (the Q6_K lane scale; the AMX float order).
+- The AMX kernels run only on an AMX CPU; elsewhere `test_q8a_tokens`, `test_q4k_batch_tokens`
+  and `test_q6k_matmul` test the AVX2, VNNI or NEON paths with the same shapes. For any change to
+  `q8_0_amx.c`, `q4k_amx.c` or `q6k_amx.c`, run the three on an AMX host (a c7i) with
+  `DAVROS_REQUIRE_AMX=1`, which fails them when the tiles are not in use.
 - c7i, gcc 13 and clang 18: release, test (146 binaries), debug, `make dist` (0 warnings),
   golden Paris, golden_regression 29/0, every e2e script 0 failures (e2e_gpu_split skipped: no
   Vulkan), `make check-dst` 50 seeds. clang's first `make test` lost 2 of 78 in

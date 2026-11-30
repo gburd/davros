@@ -96,6 +96,14 @@ static void run_shapes(int type, ThreadPool *tp, const char *what) {
 
 static void test_q8_0_tokens_bit_identical(void) {
     printf("    AMX tiles: %s\n", tn_q8_0_amx_ok() ? "yes" : "no (VNNI/AVX2 tile)");
+    {
+        /* Without AMX these shapes run the AVX2/VNNI (or NEON) kernels: an
+         * AMX regression shows only on an AMX CPU, where DAVROS_REQUIRE_AMX=1
+         * makes sure the tiles really ran. */
+        const char *req = getenv("DAVROS_REQUIRE_AMX");
+        TEST_ASSERT(tn_q8_0_amx_ok() || !req || strcmp(req, "1") != 0,
+                    "DAVROS_REQUIRE_AMX=1: the AMX tiles are in use");
+    }
     ThreadPool *tp = threadpool_create(4);
     run_shapes(GGUF_TYPE_Q8_0, NULL, "Q8_0 tokens == single token, bit for bit (no pool)");
     run_shapes(GGUF_TYPE_Q8_0, tp, "Q8_0 tokens == single token, bit for bit (4 threads)");
