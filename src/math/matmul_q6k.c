@@ -326,7 +326,10 @@ static void q6k_lane_pack(Q6kLanePack *p, const TnQ8KActBlock *act0, int nb) {
  * sum; the -32 bias is 32 * sum(scale * bsum) per token, as in the row dot.
  * The float step is the row dot's C expression dw * d_a * (float)isum, per
  * token in block order, run per Q6KL_B blocks after their integer sums, so
- * every result keeps the row dot's bits. */
+ * every result keeps the row dot's bits.
+ * NB: under FMA contraction (clang by default, gcc under gnu99) the bits
+ * match only because the reference (dot_q6k_row_q8k_multi4 above) is the
+ * same C expression in this file, which the compiler contracts alike. */
 static void q6k_lane_tile(const uint8_t *row0, size_t row_bytes, const Q6kLanePack *pk,
                           int nb, float *out, size_t out_stride) {
     const uint8x16_t m4 = vdupq_n_u8(0x0F), m3 = vdupq_n_u8(0x03);

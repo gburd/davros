@@ -120,7 +120,10 @@ AMX_TARGET static void issue_block(const uint8_t *bt, int b, const TnQ8KActBlock
 }
 
 /* Block b's float step for 16 tokens: the row dot's dot += dw * d_a * isum,
- * per (token, row) in that C order (scalar, as the row dot compiles it). */
+ * per (token, row) in that C order (scalar, as the row dot compiles it).
+ * NB: the reference (matmul_q6k.c) is another translation unit, so under
+ * FMA contraction (clang by default, gcc under gnu99) the bits hold only
+ * while the compiler contracts the same expression alike in both. */
 AMX_TARGET static void finish_block(const int32_t *sc, const float *dw, int b, const TnQ8KActBlock *a0,
                                     int nb, const int32_t *c, float *dot) {
     __m512i vsc[GROUPS];
