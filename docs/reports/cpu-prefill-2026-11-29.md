@@ -181,9 +181,11 @@ cores, so the batched NEON decode itself is not the limit.
 
 ## Not done
 
-- Q4_0 prompt GEMM (brief item 2): not started.
+- Q4_0 prompt GEMM on NEON: not started. The AVX2 one is on master from wip/w7-formats (2-row x
+  4-token tiles, `06fa1622`), unchanged by this branch: its logits hash on Qwen2.5-0.5B Q4_0
+  equals master's on AVX2 and on NEON (where it still runs the row dot).
 - Tiled prompt attention with the row path's bits (item 3): probe only.
-- xtc_par against thread_pool.c and xtc_thread_set_cpus (lead, 2026-11-29): waits for the libxtc
-  v2026.11.29 bump on master.
+- xtc_par against thread_pool.c and xtc_thread_set_cpus (lead, 2026-11-29): not started. The
+  libxtc v2026.11.29 bump is on master; this branch's kernels still dispatch on thread_pool.c.
 - Apple M4: no Mac this round; wixa stands in for aarch64.
 - Q8_0 weights repacked for the AMX decode path (the short-context decode gap): not started.
