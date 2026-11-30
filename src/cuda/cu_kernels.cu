@@ -1570,3 +1570,73 @@ extern "C" int cu_enc_attention(void *st, const float *q, const float *k, const 
         return -1;
     return LAUNCHED();
 }
+
+/* ── Tensor parallel (2026-11-30, ROADMAP 5.6) ─────────────────────────────
+ * The all-reduce of a TP group's partial sums through host memory that
+ * every rank maps (cuda/cu_kernels.h cu_tp_allreduce). A rank's three
+ * launches for one sync point c: publish copies its partial into its row
+ * of the slot, and its last block to finish raises the rank's flag to c
+ * once every block's stores are visible system-wide; wait spins until
+ * every rank's flag reached c; reduce adds the ranks' rows in rank order
+ * into x, so every rank gets the same bits. Two slots, alternating, are
+ * enough: a rank publishes c + 2 into c's slot only after its wait for
+ * c + 1, which every other rank passes only after its reduce of c. The
+ * sync point lives in device memory (counter[0]; counter[1] counts the
+ * publish grid's finished blocks), so a captured graph replays with the
+ * next sync point's numbers. Loads and stores of the mapped memory are
+ * volatile (PTX relaxed, system scope): no stale cached line. */
+
+static __device__ __forceinline__ size_t tp_slot(unsigned c) { return (size_t)(c & 1u); }
+
+__global__ void tp_publish_kernel(const float *part, float *hbuf, volatile unsigned *flags, unsigned *counter,
+                                  int rank, int n_ranks, size_t count) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned c = counter[0] + 1u;
+    if (i < count) ((volatile float *)hbuf)[(tp_slot(c) * (size_t)n_ranks + (size_t)rank) * count + i] = part[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0 && atomicAdd(&counter[1], 1u) == gridDim.x - 1) {
+        counter[1] = 0;
+        __threadfence_system();
+        flags[rank * 32] = c;
+    }
+}
+
+/* One thread: every rank's flag at the next sync point, or past budget
+ * clock ticks the error flag; once it is set, later waits return at once
+ * (the step fails rather than hangs). Then the sync point advances. */
+__global__ void tp_wait_kernel(volatile const unsigned *flags, unsigned *counter, volatile int *err, int n_ranks,
+                               long long budget) {
+    unsigned c = counter[0] + 1u;
+    long long t0 = clock64();
+    for (int r = 0; r < n_ranks && !*err; r++)
+        while ((int)(flags[r * 32] - c) < 0)
+            if (clock64() - t0 > budget) {
+                *err = 1;
+                break;
+            }
+    __threadfence_system();
+    counter[0] = c;
+}
+
+/* Thread per float: x[i] (+)= the ranks' hbuf[slot][r][i] summed in rank
+ * order (the sync point already advanced by tp_wait_kernel). */
+__global__ void tp_reduce_kernel(float *x, const float *hbuf, const unsigned *counter, int n_ranks, size_t count,
+                                 int acc) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const volatile float *h = (const volatile float *)hbuf + tp_slot(counter[0]) * (size_t)n_ranks * count;
+    float s = 0.0f;
+    for (int r = 0; r < n_ranks; r++) s += h[(size_t)r * count + i];
+    x[i] = acc ? x[i] + s : s;
+}
+
+extern "C" int cu_tp_allreduce(void *st, float *x, const float *part, float *hbuf, unsigned *flags,
+                               unsigned *counter, int *err, int rank, int n_ranks, size_t count, int acc,
+                               long long budget) {
+    unsigned blocks = (unsigned)((count + 255) / 256);
+    tp_publish_kernel<<<blocks, 256, 0, ST(st)>>>(part, hbuf, flags, counter, rank, n_ranks, count);
+    tp_wait_kernel<<<1, 1, 0, ST(st)>>>(flags, counter, err, n_ranks, budget);
+    tp_reduce_kernel<<<blocks, 256, 0, ST(st)>>>(x, hbuf, counter, n_ranks, count, acc);
+    return LAUNCHED();
+}

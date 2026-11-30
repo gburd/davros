@@ -481,6 +481,7 @@ char *api_config_json(const ApiContext *ctx) {
             jb_raw(&jb, ","); jb_key(&jb, "name"); jb_str(&jb, ctx->part_ops[i]->device_name(ctx->part_dev[i]));
             jb_raw(&jb, ","); jb_key(&jb, "layers"); jb_int(&jb, l1 - ctx->part_l0[i]);
             jb_raw(&jb, ","); jb_key(&jb, "first_layer"); jb_int(&jb, ctx->part_l0[i]);
+            jb_raw(&jb, ","); jb_key(&jb, "tensor_parallel"); jb_int(&jb, ctx->part_tp[i] > 1 ? ctx->part_tp[i] : 1);
             jb_raw(&jb, "}");
         }
         jb_raw(&jb, "]");

@@ -64,6 +64,7 @@
 #define cudaEventCreate hipEventCreate
 #define cudaEventCreateWithFlags hipEventCreateWithFlags
 #define cudaEventDestroy hipEventDestroy
+#define cudaEventDisableTiming hipEventDisableTiming
 #define cudaEventElapsedTime hipEventElapsedTime
 #define cudaEventRecord hipEventRecord
 #define cudaEventSynchronize hipEventSynchronize
@@ -88,6 +89,14 @@
 #define cudaGraph_t hipGraph_t
 #define cudaMalloc hipMalloc
 #define cudaMallocHost(p, n) hipHostMalloc((p), (n), 0)
+#define cudaHostAlloc(p, n, f) hipHostMalloc((p), (n), (f))
+#define cudaHostAllocMapped hipHostMallocMapped
+#define cudaHostAllocPortable hipHostMallocPortable
+#define cudaHostGetDevicePointer hipHostGetDevicePointer
+#define cudaDevAttrClockRate hipDeviceAttributeClockRate
+#define cudaMemcpy2DAsync hipMemcpy2DAsync
+#define cudaMemset hipMemset
+#define cudaStreamWaitEvent hipStreamWaitEvent
 #define cudaMemGetInfo hipMemGetInfo
 #define cudaMemcpy hipMemcpy
 #define cudaMemcpyAsync hipMemcpyAsync

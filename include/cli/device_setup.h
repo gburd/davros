@@ -35,6 +35,9 @@ typedef struct {
     int           isolate;
     const Config *loaded_cfg;   /* the Config as the loader returned it */
     const char   *simd_force;   /* TN_FORCE_BACKEND as main() set it (NULL: auto) */
+    /* --tensor-parallel: devices per tensor-parallel group (1 or 0: none);
+     * a --device list is taken in runs of this many, one part each. */
+    int         tp;
 } DeviceSetupOptions;
 
 /* The most devices of one --device list (ROADMAP 5.6). */

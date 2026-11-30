@@ -153,9 +153,11 @@ void device_teardown(ApiContext *ctx) {
     }
     for (int i = ctx->n_parts - 1; i >= 0; i--) {
         ctx->part_ops[i]->part_free(ctx->parts[i]);
+        for (int k = ctx->part_tp[i] - 2; k >= 0; k--) ctx->part_ops[i]->close(ctx->part_tp_dev[i][k]);
         ctx->part_ops[i]->close(ctx->part_dev[i]);
         ctx->parts[i] = NULL;
         ctx->part_dev[i] = NULL;
+        ctx->part_tp[i] = 0;
     }
     ctx->n_parts = 0;
     if (ctx->server_config.isolate_engine) dv_isolate_stop();
@@ -1077,6 +1079,11 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
     if (o->isolate && (strchr(o->device, ',') || cfg->is_encoder)) {
         fprintf(stderr, "Error: --isolate-engine runs one GPU --device for a decoder model; not a "
                 "--device list or an encoder yet\n");
+        return -1;
+    }
+    if (o->tp > 1 && !strchr(o->device, ',')) {
+        fprintf(stderr, "Error: --tensor-parallel %d needs a --device list of that many GPUs or more "
+                "(cuda:0,cuda:1,...)\n", o->tp);
         return -1;
     }
     /* A device list: layers over several devices (ROADMAP 5.6). */

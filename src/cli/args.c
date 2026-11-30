@@ -171,6 +171,14 @@ void print_usage(const char *prog_name) {
     printf("                      host and --parallel ($XDG_CACHE_HOME/davros/placement).\n");
     printf("                      A --device list: single, layers or auto (the pipeline\n");
     printf("                      from the request count the probe says it pays at).\n");
+    printf("  --tensor-parallel <n> With a --device list of CUDA GPUs: split each layer's\n");
+    printf("                      attention heads and FFN over n GPUs (tensor parallel,\n");
+    printf("                      vLLM's --tensor-parallel-size), the partial sums added\n");
+    printf("                      through host memory after the attention output and the\n");
+    printf("                      FFN down projections. The list is taken in runs of n,\n");
+    printf("                      each run one part of the layer split (all of the list:\n");
+    printf("                      one part; cuda:0,..,cuda:3 with 2: two runs of two, run\n");
+    printf("                      as the pipeline). Default 1 (layers only).\n");
     printf("  --placement-reprobe With --placement auto: measure the devices again instead\n");
     printf("                      of using the cached choice, and cache the new one.\n");
     printf("  --list-devices      List the Vulkan, CUDA, HIP and OpenVINO devices and exit.\n");
@@ -667,6 +675,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->attn_parallel_min_ctx = ATTN_PARALLEL_MIN_CTX_DEFAULT;
     args->kv_ram_fraction = 0.0f;
     args->gpu_layers = GPU_LAYERS_UNSET;
+    args->tensor_parallel = 1;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
@@ -821,6 +830,15 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                         "count per --device list entry (n1,n2,...)\n");
                 return TN_ERR_INVALID_CONFIG;
             }
+        } else if (strcmp(argv[i], "--tensor-parallel") == 0 && i + 1 < argc) {
+            const char *v = argv[++i];
+            char *end = NULL;
+            long n = strtol(v, &end, 10);
+            if (end == v || *end != '\0' || n < 1 || n > 8) {
+                fprintf(stderr, "Error: --tensor-parallel must be 1 to 8 (GPUs per group)\n");
+                return TN_ERR_INVALID_CONFIG;
+            }
+            args->tensor_parallel = (int)n;
         } else if (strcmp(argv[i], "--placement-reprobe") == 0) {
             args->placement_reprobe = true;
         } else if (strcmp(argv[i], "--placement") == 0 && i + 1 < argc) {

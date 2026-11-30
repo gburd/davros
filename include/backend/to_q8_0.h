@@ -68,6 +68,17 @@ static inline void dv_bf16_to_f16(uint16_t *dst, const uint16_t *src, size_t n) 
 
 typedef int (*DvDequantFn)(float *out, const void *data, int gguf_type, size_t n_elems);
 
+/* 32 floats as one GGUF Q8_0 block (34 bytes) into o, as llama.cpp's
+ * quantize_row_q8_0 (scale amax / 127). */
+static inline void dv_q8_0_block(unsigned char *o, const float *x) {
+    float amax = 0.0f;
+    for (int k = 0; k < 32; k++) amax = fmaxf(amax, fabsf(x[k]));
+    const float sc = amax / 127.0f, id = sc != 0.0f ? 1.0f / sc : 0.0f;
+    uint16_t h = dv_float_to_half(sc);
+    memcpy(o, &h, 2);
+    for (int k = 0; k < 32; k++) o[2 + k] = (unsigned char)(int8_t)roundf(x[k] * id);
+}
+
 /* d rows of n elements of GGUF type gguf_type (dv_q8_0_source_type's
  * value) as GGUF Q8_0 blocks into dst (d * n / 32 * 34 bytes). Q4_0 and
  * Q5_0 convert exactly (the same scale, shifted codes); the others are
@@ -109,16 +120,7 @@ static inline int dv_to_q8_0(unsigned char *dst, const void *src, int gguf_type,
     if (!row || !dequant) { free(row); return -1; }
     for (size_t j = 0; j < (size_t)d; j++) {
         if (dequant(row, s + j * row_src, gguf_type, (size_t)n) != 0) { free(row); return -1; }
-        for (size_t b = 0; b < nb; b++) {
-            const float *x = row + b * 32;
-            unsigned char *o = dst + (j * nb + b) * 34;
-            float amax = 0.0f;
-            for (int k = 0; k < 32; k++) amax = fmaxf(amax, fabsf(x[k]));
-            const float sc = amax / 127.0f, id = sc != 0.0f ? 1.0f / sc : 0.0f;
-            uint16_t h = dv_float_to_half(sc);
-            memcpy(o, &h, 2);
-            for (int k = 0; k < 32; k++) o[2 + k] = (unsigned char)(int8_t)roundf(x[k] * id);
-        }
+        for (size_t b = 0; b < nb; b++) dv_q8_0_block(dst + (j * nb + b) * 34, row + b * 32);
     }
     free(row);
     return 0;

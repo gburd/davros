@@ -221,6 +221,7 @@ static const DvBackendOps g_cpu_ops = {
     NULL, NULL, NULL, NULL,   /* encoders: the CPU pass (transformer/encoder.c) */
     NULL, NULL,   /* no prefill ops: the CPU runs DvSteps */
     NULL,         /* part_fixed_bytes: the CPU sizes its KV by the host budget */
+    NULL, NULL, NULL, NULL,   /* no tensor parallel */
 };
 
 const DvBackendOps *dv_backend_cpu(void) { return &g_cpu_ops; }

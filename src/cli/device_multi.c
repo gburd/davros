@@ -30,14 +30,20 @@
 #include <string.h>
 #include <xtc.h>
 
-/* One device of the list, opened. */
+/* One device of the list, opened; with --tensor-parallel n, one run of n
+ * devices of one backend, which holds one part (DvBackendOps.part_create_tp):
+ * dev is the first, tp_dev[0..tp-1] all of them, room the smallest one's
+ * (each holds a share of every layer). */
+#define MULTI_TP_MAX 8
 typedef struct {
     const DvBackendOps *ops;
     DvDevice           *dev;
-    char                spec[40];   /* as written: "vulkan:1", "cpu" */
+    char                spec[40];   /* as written: "vulkan:1", "cpu"; a run: its first "+n" */
     int                 is_cpu;
     int                 exact;      /* the backend counts a part's bytes (part_fixed_bytes) */
-    size_t              room;       /* bytes its weights and KV may take */
+    size_t              room;       /* bytes its weights and KV may take (a run: on each device) */
+    int                 tp;         /* devices in the run (0 or 1: one device) */
+    DvDevice           *tp_dev[MULTI_TP_MAX];
 } MultiDev;
 
 /* What a device keeps free beside a part whose bytes the backend counts
@@ -76,9 +82,58 @@ static void parse_item(const char *item, char *name, size_t cap, int *index) {
     *index = colon ? atoi(colon + 1) : -1;
 }
 
+static void close_one(MultiDev *di) {
+    if (di->tp > 1) {
+        for (int k = di->tp - 1; k >= 0; k--)
+            if (di->tp_dev[k]) di->ops->close(di->tp_dev[k]);
+    } else if (di->dev) {
+        di->ops->close(di->dev);
+    }
+    di->dev = NULL;
+    memset(di->tp_dev, 0, sizeof(di->tp_dev));
+}
+
 static void close_all(MultiDev *d, int n) {
-    for (int i = n - 1; i >= 0; i--)
-        if (d[i].dev) d[i].ops->close(d[i].dev);
+    for (int i = n - 1; i >= 0; i--) close_one(&d[i]);
+}
+
+/* --tensor-parallel n: the opened devices d[0..*nd) in runs of n, each run
+ * one entry (in place: d[k] holds run k). Every device of a run is a GPU
+ * of one backend that has part_create_tp and takes the model split n
+ * ways. Returns 0, or -1 with the reason printed and everything closed. */
+static int group_runs(MultiDev *d, int *nd, int n, const Config *cfg, const TransformerWeights *w,
+                      const MoEConfig *mc, const char *list) {
+    if (n <= 1) return 0;
+    const char *why = NULL;
+    if (n > MULTI_TP_MAX) why = "at most 8 GPUs a group";
+    else if (*nd % n) why = "the device list is not a whole number of groups";
+    for (int i = 0; !why && i < *nd; i++)
+        if (d[i].is_cpu || d[i].ops != d[i - i % n].ops || !dv_op_has(d[i].ops, part_create_tp) ||
+            !dv_op_has(d[i].ops, tp_fixed_bytes) || !dv_op_has(d[i].ops, tp_kv_bytes_per_pos))
+            why = "every device of a group is a GPU of one backend that runs tensor parallel (cuda)";
+    if (!why) why = d[0].ops->tp_supported(cfg, w, mc, n);
+    if (why) {
+        fprintf(stderr, "Error: --device %s with --tensor-parallel %d: %s\n", list, n, why);
+        close_all(d, *nd);
+        return -1;
+    }
+    int runs = *nd / n;
+    for (int k = 0; k < runs; k++) {
+        MultiDev run = d[k * n];
+        size_t room = run.room;
+        for (int j = 0; j < n; j++) {
+            run.tp_dev[j] = d[k * n + j].dev;
+            if (d[k * n + j].room < room) room = d[k * n + j].room;
+        }
+        run.tp = n;
+        run.room = room;
+        run.exact = 1;
+        snprintf(run.spec, sizeof(run.spec), "%.30s+%d", d[k * n].spec, (n - 1) % 10);   /* n <= 8 */
+        d[k] = run;
+    }
+    for (int k = runs; k < *nd; k++) memset(&d[k], 0, sizeof(d[k]));
+    *nd = runs;
+    return 0;
 }
 
 /* Opens every device of the list and checks each can run the model.
@@ -166,6 +221,16 @@ static void size_rooms(MultiDev *d, int n) {
  * fails (a type it does not take: supported() refused it already). */
 static size_t part_fixed(const MultiDev *di, const Config *cfg, const TransformerWeights *w,
                          const MoEConfig *mc, size_t file, int l0, int l1, int max_seq, int rows) {
+    if (di->tp > 1) {   /* a run: its largest rank's share (rank 0 holds the classifier) */
+        DvPartSpec s = { l0, l1, 1, max_seq, rows, mc };
+        size_t most = 0;
+        for (int r = 0; r < di->tp; r++) {
+            size_t b = di->ops->tp_fixed_bytes(cfg, w, &s, r, di->tp);
+            if (b == 0) return 0;
+            if (b > most) most = b;
+        }
+        return most;
+    }
     if (di->exact) {
         DvPartSpec s = { l0, l1, 1, max_seq, rows, mc };
         return di->ops->part_fixed_bytes(di->dev, cfg, w, &s);
@@ -173,6 +238,26 @@ static size_t part_fixed(const MultiDev *di, const Config *cfg, const Transforme
     size_t n = (size_t)cfg->n_layers;
     size_t cls = l1 == cfg->n_layers ? (size_t)cfg->vocab_size * (size_t)cfg->dim * 2 : 0;
     return file / n * (size_t)(l1 - l0) + cls;
+}
+
+/* KV bytes a position a request of layers [l0, l1) on di: a run's
+ * largest rank's share. */
+static size_t kv_per_pos(const MultiDev *di, const Config *cfg, const MoEConfig *mc, int l0, int l1) {
+    if (di->tp <= 1) return di->ops->kv_bytes_per_pos(di->dev, cfg, mc, l0, l1);
+    size_t most = 0;
+    for (int r = 0; r < di->tp; r++) {
+        size_t b = di->ops->tp_kv_bytes_per_pos(cfg, mc, l0, l1, r, di->tp);
+        if (b > most) most = b;
+    }
+    return most;
+}
+
+/* A part of layers [l0, l1) on di: one device's, or a run's over its
+ * devices (part_create_tp). NULL with the reason in err. */
+static DvPart *part_on(const MultiDev *di, const Config *cfg, const TransformerWeights *w, const DvPartSpec *s,
+                       char *err, size_t cap) {
+    if (di->tp > 1) return di->ops->part_create_tp(di->tp_dev, di->tp, cfg, w, s, err, cap);
+    return di->ops->part_create(di->dev, cfg, w, s, err, cap);
 }
 
 /* The most layers device i holds with every request's KV of ctx positions:
@@ -185,7 +270,7 @@ static int layers_cap(const MultiDev *di, int last, const Config *cfg, const Tra
     for (int g = last ? n : n - 1; g > 0; g--) {
         int l0 = last ? n - g : 0, l1 = last ? n : g;
         size_t fixed = part_fixed(di, cfg, w, mc, file, l0, l1, ctx, o->rows);
-        size_t kv = (size_t)o->slots * (size_t)ctx * di->ops->kv_bytes_per_pos(di->dev, cfg, mc, l0, l1);
+        size_t kv = (size_t)o->slots * (size_t)ctx * kv_per_pos(di, cfg, mc, l0, l1);
         if (fixed > 0 && fixed + kv <= di->room) return g;
     }
     return 0;
@@ -242,7 +327,7 @@ static int probe_cost(const MultiDev *di, int first, int last, const Config *cfg
     for (int k = 0; k < 2; k++) {
         int l0 = last ? n - len[k] : first ? 0 : (n - len[k]) / 2;
         DvPartSpec s = { l0, l0 + len[k], 1, 64, rows, mc };
-        DvPart *p = di->ops->part_create(di->dev, cfg, w, &s, err, cap);
+        DvPart *p = part_on(di, cfg, w, &s, err, cap);
         if (!p) return -1;
         t[k] = step_best(di->ops, p, rows, cfg, l0 == 0);
         di->ops->part_free(p);
@@ -334,7 +419,7 @@ static int fit_ctx(const MultiDev *d, int nd, const int *layers, const Config *c
         } else {
             f[k].room = (double)d[i].room;
             f[k].fixed = (double)part_fixed(&d[i], cfg, w, mc, file, l0, l1, ctx, o->rows);
-            f[k].kv_per_pos = (double)d[i].ops->kv_bytes_per_pos(d[i].dev, cfg, mc, l0, l1);
+            f[k].kv_per_pos = (double)kv_per_pos(&d[i], cfg, mc, l0, l1);
         }
         k++;
     }
@@ -401,13 +486,12 @@ static int make_parts(ApiContext *ctx, MultiDev *d, int nd, const int *layers, c
     for (int i = 0, l0 = 0; i < nd; i++) {
         if (!layers[i]) {
             printf("[placement] %s takes no layers: left out\n", d[i].spec);
-            d[i].ops->close(d[i].dev);
-            d[i].dev = NULL;
+            close_one(&d[i]);
             continue;
         }
         DvPartSpec s = { l0, l0 + layers[i], o->slots, ctx_len, o->rows, mc };
         char err[256] = "";
-        DvPart *p = d[i].ops->part_create(d[i].dev, cfg, w, &s, err, sizeof(err));
+        DvPart *p = part_on(&d[i], cfg, w, &s, err, sizeof(err));
         if (!p) {
             fprintf(stderr, "Error: --device %s (%s, layers %d-%d): %s\n", d[i].spec,
                     d[i].ops->device_name(d[i].dev), s.l0, s.l1 - 1, err);
@@ -420,7 +504,11 @@ static int make_parts(ApiContext *ctx, MultiDev *d, int nd, const int *layers, c
         ctx->part_dev[k] = d[i].dev;
         ctx->parts[k] = p;
         ctx->part_l0[k] = l0;
-        d[i].dev = NULL;   /* the part list owns it */
+        ctx->part_tp[k] = d[i].tp;
+        for (int j = 1; j < d[i].tp; j++) ctx->part_tp_dev[k][j - 1] = d[i].tp_dev[j];
+        d[i].dev = NULL;   /* the part list owns them */
+        memset(d[i].tp_dev, 0, sizeof(d[i].tp_dev));
+        d[i].tp = 0;
         l0 += layers[i];
         if (l0 == n) break;
     }
@@ -448,6 +536,8 @@ int device_setup_multi(ApiContext *ctx, Config *cfg, const TransformerWeights *w
      * measured. */
     if (open_all(o->device, cfg, w, mc, tp, d, &nd) != 0) return -1;
     size_rooms(d, nd);
+    /* --tensor-parallel: the list's runs are its entries from here on. */
+    if (group_runs(d, &nd, o->tp, cfg, w, mc, o->device) != 0) return -1;
     int ctx_len = max_seq;
     if (o->layer_list_n > 0) {
         int sum = 0;
@@ -459,6 +549,8 @@ int device_setup_multi(ApiContext *ctx, Config *cfg, const TransformerWeights *w
             return -1;
         }
         memcpy(layers, o->layer_list, (size_t)nd * sizeof(int));
+    } else if (nd == 1) {
+        layers[0] = n;   /* one tensor-parallel group: the whole model */
     } else {
         int probe_ctx = max_seq < 1024 ? max_seq : 1024;
         if (plan_counts(d, nd, cfg, w, mc, o, probe_ctx, layers) != 0) {
@@ -497,7 +589,9 @@ int device_setup_multi(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     ctx->multi_device = 1;
     for (int p = 0; p < ctx->n_parts; p++) {
         int l1 = p == g ? n : ctx->part_l0[p + 1];
-        printf("[GPU] %s: layers %d-%d (%.2f GB)\n", ctx->part_ops[p]->device_name(ctx->part_dev[p]),
+        char over[32] = "";
+        if (ctx->part_tp[p] > 1) snprintf(over, sizeof(over), " x %d (tensor parallel)", ctx->part_tp[p]);
+        printf("[GPU] %s%s: layers %d-%d (%.2f GB)\n", ctx->part_ops[p]->device_name(ctx->part_dev[p]), over,
                ctx->part_l0[p], l1 - 1, (double)ctx->part_ops[p]->part_memory(ctx->parts[p]) / 1e9);
     }
     if (o->gpu_attention && strcmp(o->gpu_attention, "gqa") == 0)

@@ -145,6 +145,21 @@ int cu_enc_attn_ok(int hd);
 int cu_enc_attention(void *st, const float *q, const float *k, const float *v, float *out, const int *lo,
                      const int *hi, int n, int nh, int hd, int half_window, int blk0, int n_blk, float scale);
 
+/* Tensor parallel (2026-11-30, ROADMAP 5.6). The all-reduce of count
+ * floats of partial sums over n_ranks ranks, each on its own stream (and
+ * GPU), through host memory all of them map: hbuf [2][n_ranks][count]
+ * floats and flags [n_ranks * 32] unsigned (one cache line a rank), both
+ * zeroed once and shared by the group; counter ([2] unsigned) and err
+ * are this rank's, in device memory, zeroed once. Each rank queues the
+ * same sequence of calls; call k of every rank meets the others' call k.
+ * x (+)= the sum of the ranks' part in rank order (acc: added to x), the
+ * same bits on every rank. A rank that waits longer than budget clock
+ * ticks sets *err and goes on (its result is then wrong: the caller fails
+ * the step). NB: every rank's stream must be able to run its wait while
+ * the others are still queueing: the ranks' streams run concurrently. */
+int cu_tp_allreduce(void *st, float *x, const float *part, float *hbuf, unsigned *flags, unsigned *counter,
+                    int *err, int rank, int n_ranks, size_t count, int acc, long long budget);
+
 #ifdef __cplusplus
 }
 #endif

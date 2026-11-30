@@ -110,6 +110,40 @@ int cu_model_same_kernel_rows(const CuModel *m, int rows);
  * discard). Returns 0 or -1. For tests. */
 int cu_model_forward(CuModel *m, const DvStep *s, float *out);
 
+/* Tensor parallel (2026-11-30, ROADMAP 5.6): layers [l0, l1) over n GPUs
+ * as one part. Rank r holds KV heads [r nk / n, (r + 1) nk / n) with
+ * their query heads, FFN rows in the same shares (multiples of 32), and
+ * the matching columns of the attention output and FFN down projections;
+ * after each of those two projections the ranks' partial sums are added
+ * by cu_tp_allreduce through host memory every rank maps (no peer access
+ * needed), so every rank's hidden rows hold the same bits. Rank 0 runs
+ * the classifier on the whole vocabulary. A step queues every rank's
+ * work on its own stream; rank 0's end waits for the others', and its
+ * fence is the group's. The ranks' KV is a share of each layer's, so the
+ * group holds n times the context one GPU would at the same memory. The
+ * devices must outlive the group; each stays usable by one thread at a
+ * time (the group's caller). */
+#define CU_TP_MAX 8
+#define CU_TP_MAX_STR "8"
+typedef struct CuTp CuTp;
+/* NULL when layers of this model split over n GPUs, else why not. */
+const char *cu_tp_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int n);
+CuTp *cu_tp_create(CuDev *const *d, int n, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                   int l0, int l1, int n_slots, int max_seq, int max_rows, char *err, size_t err_cap);
+void cu_tp_free(CuTp *g);
+/* As cu_model_begin / cu_model_end / cu_model_forward for the group. */
+int cu_tp_begin(CuTp *g, const DvStep *s, int *fence_fd);
+float *cu_tp_end(CuTp *g);
+int cu_tp_forward(CuTp *g, const DvStep *s, float *out);
+int cu_tp_ranks(const CuTp *g);
+/* Rank r's model (tests, the memory line), and its device bytes. */
+CuModel *cu_tp_rank(CuTp *g, int rank);
+size_t cu_tp_device_bytes(const CuTp *g, int rank);
+/* cu_model_fixed_bytes and cu_model_kv_bytes_per_pos for rank r of n. */
+size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int l0, int l1,
+                         int max_seq, int max_rows, int rank, int n);
+size_t cu_tp_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1, int rank, int n);
+
 /* Tests: whether Q8_0 GEMVs round activations to 8 bits (on by default,
  * as the CPU's Q8_0 path; off: F32 activations). */
 void cu_model_set_q8_activations(CuModel *m, int on);

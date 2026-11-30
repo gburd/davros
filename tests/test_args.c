@@ -241,8 +241,22 @@ static void test_placement(void) {
                 "--placement-reprobe");
 }
 
+/* --tensor-parallel (2026-11-30): 1 to 8 GPUs a group, 1 by default. */
+static void test_tensor_parallel(void) {
+    char *a1[] = {"prog", "--model", "m.gguf", "--tensor-parallel", "4"};
+    char *a2[] = {"prog", "--model", "m.gguf", "--tensor-parallel", "9"};
+    char *a3[] = {"prog", "--model", "m.gguf", "--tensor-parallel", "2x"};
+    char *a4[] = {"prog", "--model", "m.gguf"};
+    CliArgs args;
+    TEST_ASSERT(parse_args(&args, 5, a1) == TN_OK && args.tensor_parallel == 4, "--tensor-parallel 4");
+    TEST_ASSERT(parse_args(&args, 5, a2) != TN_OK, "--tensor-parallel 9 is refused");
+    TEST_ASSERT(parse_args(&args, 5, a3) != TN_OK, "--tensor-parallel 2x is refused");
+    TEST_ASSERT(parse_args(&args, 3, a4) == TN_OK && args.tensor_parallel == 1, "default: 1 (layers only)");
+}
+
 int main(void) {
     RUN_TEST(test_encoder_max_tokens);
+    RUN_TEST(test_tensor_parallel);
     RUN_TEST(test_served_models);
     RUN_TEST(test_gpu_layers);
     RUN_TEST(test_placement);

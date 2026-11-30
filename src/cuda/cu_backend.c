@@ -5,7 +5,8 @@
  * exported symbol is DV_BACKEND_ENTRY_SYMBOL; everything else is hidden
  * (-fvisibility=hidden), so the module links only libc, libm, the CUDA
  * runtime and cuBLAS (HIP's and hipBLAS). A device is a CuDev, a part a
- * CuModel (cuda/cu_model.h), an encoder a CuEnc (cuda/cu_encoder.h).
+ * CuModel or a tensor-parallel CuTp over several CuDevs (cuda/cu_model.h),
+ * an encoder a CuEnc (cuda/cu_encoder.h).
  */
 #include "backend/backend.h"
 #include "cuda/cu_compat.h"
@@ -14,9 +15,17 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 static CuDev *dev(const DvDevice *d) { return (CuDev *)(void *)(uintptr_t)d; }
-static CuModel *model(const DvPart *p) { return (CuModel *)(void *)(uintptr_t)p; }
+
+/* A part: a model on one device, or a tensor-parallel group (tp set). */
+typedef struct {
+    CuModel *m;
+    CuTp    *tp;
+} CbPart;
+
+static CbPart *part(const DvPart *p) { return (CbPart *)(void *)(uintptr_t)p; }
 
 static int cb_list(char *buf, size_t cap) { return cu_list_devices(buf, cap); }
 
@@ -43,12 +52,66 @@ static DvPart *cb_part_create(DvDevice *d, const Config *cfg, const TransformerW
         if (err && err_cap) snprintf(err, err_cap, "no part spec");
         return NULL;
     }
-    return (DvPart *)(void *)cu_model_create(dev(d), cfg, w, spec->mc, spec->l0, spec->l1, spec->n_slots,
-                                             spec->max_seq, spec->max_rows, err, err_cap);
+    CbPart *p = (CbPart *)calloc(1, sizeof(*p));
+    if (!p) return NULL;
+    p->m = cu_model_create(dev(d), cfg, w, spec->mc, spec->l0, spec->l1, spec->n_slots, spec->max_seq,
+                           spec->max_rows, err, err_cap);
+    if (!p->m) {
+        free(p);
+        return NULL;
+    }
+    return (DvPart *)(void *)p;
 }
 
-static void cb_part_free(DvPart *p) { cu_model_free(model(p)); }
-static size_t cb_part_memory(const DvPart *p) { return cu_model_device_bytes(model(p)); }
+static DvPart *cb_part_create_tp(DvDevice *const *d, int n, const Config *cfg, const TransformerWeights *w,
+                                 const DvPartSpec *spec, char *err, size_t err_cap) {
+    CuDev *cd[CU_TP_MAX];
+    if (!spec || n < 2 || n > CU_TP_MAX) {
+        if (err && err_cap) snprintf(err, err_cap, "a tensor-parallel part is 2 to %d devices", CU_TP_MAX);
+        return NULL;
+    }
+    for (int i = 0; i < n; i++) cd[i] = dev(d[i]);
+    CbPart *p = (CbPart *)calloc(1, sizeof(*p));
+    if (!p) return NULL;
+    p->tp = cu_tp_create(cd, n, cfg, w, spec->mc, spec->l0, spec->l1, spec->n_slots, spec->max_seq,
+                         spec->max_rows, err, err_cap);
+    if (!p->tp) {
+        free(p);
+        return NULL;
+    }
+    return (DvPart *)(void *)p;
+}
+
+static void cb_part_free(DvPart *dp) {
+    CbPart *p = part(dp);
+    if (!p) return;
+    if (p->tp) cu_tp_free(p->tp);
+    else cu_model_free(p->m);
+    free(p);
+}
+
+/* A group's bytes: every rank's (placement sums a part's memory). */
+static size_t cb_part_memory(const DvPart *dp) {
+    CbPart *p = part(dp);
+    if (!p->tp) return cu_model_device_bytes(p->m);
+    size_t b = 0;
+    for (int r = 0; r < cu_tp_ranks(p->tp); r++) b += cu_tp_device_bytes(p->tp, r);
+    return b;
+}
+
+static const char *cb_tp_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int n) {
+    return cu_tp_supported(cfg, w, mc, n);
+}
+
+static size_t cb_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const DvPartSpec *spec, int rank,
+                                int n) {
+    return spec ? cu_tp_fixed_bytes(cfg, w, spec->mc, spec->l0, spec->l1, spec->max_seq, spec->max_rows, rank, n)
+                : 0;
+}
+
+static size_t cb_tp_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1, int rank, int n) {
+    return cu_tp_kv_bytes_per_pos(cfg, mc, l0, l1, rank, n);
+}
 
 static size_t cb_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, const MoEConfig *mc, int l0, int l1) {
     (void)d;
@@ -61,8 +124,15 @@ static size_t cb_part_fixed_bytes(const DvDevice *d, const Config *cfg, const Tr
     return spec ? cu_model_fixed_bytes(cfg, w, spec->mc, spec->l0, spec->l1, spec->max_seq, spec->max_rows) : 0;
 }
 
-static int cb_begin(DvPart *p, const DvStep *s, int *fence_fd) { return cu_model_begin(model(p), s, fence_fd); }
-static float *cb_end(DvPart *p) { return cu_model_end(model(p)); }
+static int cb_begin(DvPart *dp, const DvStep *s, int *fence_fd) {
+    CbPart *p = part(dp);
+    return p->tp ? cu_tp_begin(p->tp, s, fence_fd) : cu_model_begin(p->m, s, fence_fd);
+}
+
+static float *cb_end(DvPart *dp) {
+    CbPart *p = part(dp);
+    return p->tp ? cu_tp_end(p->tp) : cu_model_end(p->m);
+}
 
 /* One attention kernel, grouped by KV head (K and V read once per group). */
 static int cb_set_attention(DvPart *p, DvAttention kind) {
@@ -79,8 +149,17 @@ static void cb_busy(const DvDevice *d, unsigned long long *busy_ns, unsigned lon
     cu_dev_busy(dev(d), busy_ns, steps);
 }
 
-static int cb_same_kernel_rows(const DvPart *p, int rows) {
-    return cu_model_same_kernel_rows(model(p), rows);
+/* A group: the fewest rows any rank keeps its kernels to (the ranks'
+ * weights are shares, so their switch points may differ). */
+static int cb_same_kernel_rows(const DvPart *dp, int rows) {
+    CbPart *p = part(dp);
+    if (!p->tp) return cu_model_same_kernel_rows(p->m, rows);
+    int lim = cu_model_same_kernel_rows(cu_tp_rank(p->tp, 0), rows);
+    for (int r = 1; r < cu_tp_ranks(p->tp); r++) {
+        int k = cu_model_same_kernel_rows(cu_tp_rank(p->tp, r), rows);
+        if (k < lim) lim = k;
+    }
+    return lim;
 }
 
 static DvEnc *cb_enc_create(DvDevice *d, const EncoderWeights *ew, char *err, size_t err_cap) {
@@ -101,6 +180,7 @@ static const DvBackendOps g_ops = {
     cb_enc_create, cb_enc_free, cb_enc_memory, cb_enc_run,
     NULL, NULL,   /* no prefill ops */
     cb_part_fixed_bytes,
+    cb_tp_supported, cb_part_create_tp, cb_tp_fixed_bytes, cb_tp_kv_bytes_per_pos,
 };
 
 __attribute__((visibility("default")))

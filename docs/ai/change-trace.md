@@ -217,6 +217,28 @@
 - Left as is: model_registry_reclaim's rmu and double synchronize (the report-22 workaround)
   stay correct under 2.4 and can go in a follow-up.
 
+### 2026-11-30 — Tensor parallel in the CUDA module; N pipeline groups (wip/w7-tp)
+
+- What: `--tensor-parallel N` groups a `--device` list in runs of N; each run is one part made
+  by the new op `part_create_tp` (ABI 11, after `part_fixed_bytes`; also `tp_supported`,
+  `tp_fixed_bytes`, `tp_kv_bytes_per_pos`). In cu_model.c a rank holds whole KV-head groups
+  and FFN rows in 32s (`tp_shape`), weights sliced in GGUF blocks (`tp_slice`; K-quant column
+  slices off 256 requantized to Q8_0); `tp_out` all-reduces after wo and w2 with
+  `cu_tp_allreduce` (publish to host-mapped memory, 1-thread spin on flags, rank-order sum:
+  identical bits on every rank; device-memory counter so graphs replay). `CuTp` steps every
+  rank, rank 0's stream waits on the others' end events (one fence). Without a graph for
+  every rank the ranks' launches interleave per layer (a full launch queue cannot starve a
+  spin). Rank 0 alone holds the classifier. The batch core runs one pipeline group per part
+  (`BATCH_CORE_MAX_GROUPS` 16, rebalance to the group with the fewest).
+- Why: the 72B over four T4s ran a 4-stage relay with at most two stages busy.
+- Affected: backend.h, every ops table, cu_model.c/.h, cu_kernels.cu/.h, cu_backend.c,
+  cu_compat.h, to_q8_0.h (`dv_q8_0_block`), device_multi.c (`group_runs`, `part_on`,
+  `kv_per_pos`), device_setup.c, args, davros_config.c, api_info.c, batch_core, engine.c, DST
+  fake core and shapes, test_engine, test_cu_model part 13, test_args, e2e_multi_gpu.sh.
+- Not done: TP on Vulkan and HIP (HIP builds the code, untested), NCCL, peer copies, the
+  classifier split by vocabulary, a Q4_K/Q6_K tensor-core GEMM (the 72B's batched steps run on
+  the GEMVs because no F16 copies fit).
+
 ### 2026-11-30 — owned embedding and head buffers keep their pages (wip/w7-formats review)
 
 - What: `GGUFTensor.owned` is 1 when a Hugging Face SrcModel's tensor points into a buffer the

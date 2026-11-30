@@ -35,7 +35,16 @@
  *  12. cu_model_fixed_bytes (DvBackendOps.part_fixed_bytes, the context
  *      sizing of a device list) plus the KV is what a part allocates
  *      without its F16 copies (DAVROS_CU_F16_COPIES_MB=0), for the whole
- *      model and for each half.
+ *      model and for each half;
+ *  13. tensor parallel (cu_tp_*): the model over 2 ranks, and 3 where its
+ *      KV heads allow, each rank on its own opening (stream) of the device
+ *      or, alternating, of DAVROS_CU_DEVICE2=n (one GPU still runs the
+ *      all-reduce through host memory), against the one-part model on the
+ *      same 16 greedy steps: every step's logits within KV16_MAX_DIFF of
+ *      the one-part model's range (the partial sums add in another order)
+ *      and the same ids; an 8-row prefill within GEMM_MAX_REL; a replayed
+ *      graph and a direct launch give the same bits; each rank's
+ *      cu_tp_fixed_bytes plus its KV is what it allocates.
  * Parts 1-6 run F32 activations (cu_model_set_q8_activations(0)), so they
  * compare kernels at the CPU reference's precision.
  */
@@ -293,6 +302,88 @@ static void fixed_bytes(CuDev *d, const LoadedModel *M) {
     }
     if (old) setenv("DAVROS_CU_F16_COPIES_MB", keep, 1);
     else unsetenv("DAVROS_CU_F16_COPIES_MB");
+}
+
+/* Part 13: the model as a tensor-parallel group of n ranks, each on a
+ * device of its own opening (a stream each) of CUDA device i0 or i1
+ * (alternating), against gm, the one-part model, on the same steps. */
+static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const int *seq, int n) {
+    char err[256] = "";
+    int L = M->config.n_layers, V = M->config.vocab_size;
+    const char *why = cu_tp_supported(&M->config, &M->weights, &M->moe_config, n);
+    if (why) {
+        printf("  (tensor parallel over %d: %s) skipped\n", n, why);
+        return;
+    }
+    CuDev *dv[CU_TP_MAX] = { NULL };
+    int opened = 1;
+    for (int r = 0; r < n; r++) opened &= (dv[r] = cu_dev_open(r % 2 ? i1 : i0, err, sizeof(err))) != NULL;
+    TEST_ASSERT(opened, "tensor parallel: a device opening per rank");
+    if (!opened) {
+        printf("  %s\n", err);
+        for (int r = 0; r < n; r++) cu_dev_close(dv[r]);
+        return;
+    }
+    const char *old = getenv("DAVROS_CU_F16_COPIES_MB");
+    char keep[32] = "";
+    if (old) snprintf(keep, sizeof(keep), "%s", old);
+    setenv("DAVROS_CU_F16_COPIES_MB", "0", 1);   /* the byte count below is without copies */
+    CuTp *g = cu_tp_create(dv, n, &M->config, &M->weights, &M->moe_config, 0, L, 2, 320, 16, err, sizeof(err));
+    if (old) setenv("DAVROS_CU_F16_COPIES_MB", keep, 1);
+    else unsetenv("DAVROS_CU_F16_COPIES_MB");
+    TEST_ASSERT(g != NULL, "a tensor-parallel group");
+    if (!g) {
+        printf("  %s\n", err);
+        for (int r = 0; r < n; r++) cu_dev_close(dv[r]);
+        return;
+    }
+    for (int r = 0; r < n; r++) {
+        size_t want = cu_tp_fixed_bytes(&M->config, &M->weights, &M->moe_config, 0, L, 320, 16, r, n) +
+                      (size_t)2 * 320 * cu_tp_kv_bytes_per_pos(&M->config, &M->moe_config, 0, L, r, n);
+        TEST_ASSERT_EQ((long long)cu_tp_device_bytes(g, r), (long long)want,
+                       "tensor parallel: cu_tp_fixed_bytes + KV is the rank's device bytes");
+        cu_model_set_q8_activations(cu_tp_rank(g, r), 0);
+    }
+    float *a = (float *)malloc((size_t)8 * V * sizeof(float)), *b = (float *)malloc((size_t)8 * V * sizeof(float));
+    double worst = 0;
+    int same = 1;
+    /* 8-row prefill of slot 1, then 16 single rows of the same tokens. */
+    int ps[8], sl[8];
+    unsigned char wt[8];
+    for (int i = 0; i < 8; i++) { ps[i] = i; sl[i] = 1; wt[i] = i == 7; }
+    DvStep s8 = { 8, seq, NULL, ps, sl, wt };
+    TEST_ASSERT(cu_tp_forward(g, &s8, a) == 0 && fwd(gm, seq, ps, sl, wt, 8, b) == 0, "tensor parallel: prefill");
+    double ep = rel_l2(a, b, V);
+    printf("  tensor parallel x%d: 8-row prefill relative L2 %.2e against one part\n", n, ep);
+    TEST_ASSERT(ep < GEMM_MAX_REL && argmax(a, V) == argmax(b, V), "tensor parallel: prefill matches one part");
+    for (int p = 8; p < 24; p++) {
+        int slot = 1, tk = seq[p];
+        unsigned char want = 1;
+        DvStep s1 = { 1, &tk, NULL, &p, &slot, &want };
+        TEST_ASSERT(cu_tp_forward(g, &s1, a) == 0 && fwd(gm, &tk, &p, &slot, &want, 1, b) == 0,
+                    "tensor parallel: decode step");
+        double e = max_diff(a, b, V);
+        if (e > worst) worst = e;
+        same &= argmax(a, V) == argmax(b, V);
+    }
+    printf("  tensor parallel x%d: 16 decode steps, max |logit diff| %.2e of the range, argmax %s\n", n, worst,
+           same ? "same" : "differs");
+    TEST_ASSERT(worst <= KV16_MAX_DIFF && same, "tensor parallel: decode within KV16_MAX_DIFF, same ids");
+    /* Position 23 again: replayed (every rank's graph), then direct. */
+    int p = 23, slot = 1, tk = seq[23];
+    unsigned char want = 1;
+    DvStep s1 = { 1, &tk, NULL, &p, &slot, &want };
+    unsigned long long rep, cap;
+    cu_model_graph_stats(cu_tp_rank(g, n - 1), &rep, &cap);
+    TEST_ASSERT(rep >= 10, "tensor parallel: decode steps replay every rank's graph");
+    TEST_ASSERT(cu_tp_forward(g, &s1, a) == 0, "tensor parallel: replayed step");
+    for (int r = 0; r < n; r++) cu_model_set_graphs(cu_tp_rank(g, r), 0);
+    TEST_ASSERT(cu_tp_forward(g, &s1, b) == 0, "tensor parallel: direct step");
+    TEST_ASSERT(memcmp(a, b, (size_t)V * sizeof(float)) == 0, "tensor parallel: replayed and direct: same logits");
+    free(a);
+    free(b);
+    cu_tp_free(g);
+    for (int r = 0; r < n; r++) cu_dev_close(dv[r]);
 }
 
 /* Parts 1 and 7: single rows against the CPU; one step's fd polled. */
@@ -662,6 +753,12 @@ int main(void) {
         else if (room_for_copy(gm, "8-bit activations"))
             q8_activations(d, &M, tp, seq);
         if (room_for_copy(gm, "batch invariance")) batch_invariance(d, &M);
+        const char *dv2 = getenv("DAVROS_CU_DEVICE2");
+        int i0 = cu_dev_index(d), i1 = dv2 ? atoi(dv2) : i0;
+        if (room_for_copy(gm, "tensor parallel")) {
+            tensor_parallel(i0, i1, &M, gm, seq, 2);
+            tensor_parallel(i0, i1, &M, gm, seq, 3);
+        }
     }
     free(gl);
     cu_model_free(gm);

@@ -21,6 +21,11 @@
 #     turn) with the step rows and, on CUDA, the attention kernel held
 #     where the kernels give the same bits; every GPU's device thread ran
 #     jobs; /v1/config features.placement.groups is the device count;
+#   - tensor parallel (--tensor-parallel, ROADMAP 5.6): on CUDA, the list
+#     as one group gives the golden reply equal to the first device's
+#     alone, and /v1/config's one part names the group's size; on a
+#     backend without it (Vulkan), the flag is refused with the reason;
+#     without a list it is refused too;
 #   - a split that does not sum to the model's layers is refused, and so
 #     are a list of counts without a device list, one count with one, and
 #     a device listed twice (vulkan:0,vulkan:00).
@@ -277,6 +282,36 @@ if [ "$rc" = 1 ] && grep -q 'with a device list: give one count per device' "$TM
     pass "one count with a device list is refused"
 else
     fail "one count with a device list: rc=$rc $(tail -2 "$TMP/bad3.log")"
+fi
+# Tensor parallel over the whole list.
+if [ "$DEV" = cuda ]; then
+    start_server --device "$E2E_DEVICES" --tensor-parallel "$ND" --parallel 2 || exit 1
+    tp_reply=$(ask)
+    tp_parts=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c \
+        'import json,sys; p=json.load(sys.stdin)["features"]["placement"].get("parts", []); print(len(p), p[0]["tensor_parallel"] if p else 0)')
+    stop_server
+    if [ "$tp_reply" = "$ref" ] && [ "$tp_parts" = "1 $ND" ]; then
+        pass "tensor parallel over $ND GPUs: one part, the reply equals $FIRST alone"
+    else
+        fail "tensor parallel: parts '$tp_parts', reply '$tp_reply' against '$ref'"
+    fi
+else
+    timeout 120 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check \
+        --device "$E2E_DEVICES" --tensor-parallel "$ND" > "$TMP/bad5.log" 2>&1
+    rc=$?
+    if [ "$rc" = 1 ] && grep -q 'runs tensor parallel' "$TMP/bad5.log"; then
+        pass "--tensor-parallel on $DEV is refused with the reason"
+    else
+        fail "--tensor-parallel on $DEV: rc=$rc $(tail -2 "$TMP/bad5.log")"
+    fi
+fi
+timeout 120 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check \
+    --device "$FIRST" --tensor-parallel 2 > "$TMP/bad6.log" 2>&1
+rc=$?
+if [ "$rc" = 1 ] && grep -q 'needs a --device list' "$TMP/bad6.log"; then
+    pass "--tensor-parallel without a device list is refused"
+else
+    fail "--tensor-parallel without a list: rc=$rc $(tail -2 "$TMP/bad6.log")"
 fi
 # The first device twice, the second time with a leading zero (needs an
 # indexed first entry, as the default list has).

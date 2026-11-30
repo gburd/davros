@@ -1469,6 +1469,7 @@ static const DvBackendOps g_px_ops = {
     px_device_driver, px_device_host_memory, px_device_free,
     NULL, NULL, NULL, NULL, NULL, NULL,
     NULL,         /* part_fixed_bytes: one isolated GPU is sized as before */
+    NULL, NULL, NULL, NULL,   /* no tensor parallel: --isolate-engine takes one GPU */
 };
 
 const DvBackendOps *dv_isolate_start(const char *name, const DvIsolateModel *m, char *err,
