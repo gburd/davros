@@ -438,6 +438,19 @@ API key, `cache_salt` requests included: give `--kv-events` only to a server who
 each other's prompts, or keep the router the only key holder. Models served with `--serve-model` or
 `--models-dir` publish no events; only `--model`'s engines do.
 
+`--isolate-engine` (with `--server` and one GPU `--device`: vulkan, cuda or hip; Linux, macOS
+and the BSDs) runs the device module in a child process, so a driver crash in a step (an abort, a
+segmentation fault) or a step past `--step-timeout` ends that process, not the server. The
+requests that were generating get the same retryable `503` (`engine_restarted`) as after a
+scheduler restart, queued requests keep their place, and the server starts a new device process,
+which loads the model again. A step whose reply does not come within `--step-timeout` plus 5 s,
+or that returns the wrong number of rows, fails the same way. The device process is restarted up
+to five times a minute; a sixth failure in a minute makes the server exit with code 70, as does a
+device process still running 10 s after it was killed for a hung step (one stuck in a driver).
+Each step waits for the GPU in the child, so serving is 5 to 9% slower (see the CHANGELOG).
+`GET /v1/config` shows `isolate_engine`: `on`, `restarts` (device processes restarted since start)
+and `device_down` (`true` once the server has given up on the device).
+
 If the scheduler crashes, the server restarts it without dropping connections: requests that
 were generating get `503` with `Retry-After: 1` and an error of type `engine_restarted`
 (`"retryable": true`; streams get it as an SSE error event), queued requests keep their place,
@@ -449,7 +462,8 @@ than `?max_waiting=N` requests wait, default the `--parallel` slots, or when the
 the scheduler restarts or the server shuts down; `GET /health` only says the process is up. A
 generation step that runs longer than `--step-timeout` seconds (default 300) means the device
 is hung: the server logs its process state and exits with code 70 for the service manager to
-restart it. A server started with `--remote-layers` (Phase 28) shows a
+restart it (with `--isolate-engine`, the device process is killed and restarted instead, as
+above). A server started with `--remote-layers` (Phase 28) shows a
 `dist N nodes` tag in the header; hover it for each node's layer range. `/v1/config` lists
 each node's `retry_s`, the seconds a lost worker is reconnected for, or a worker that is down or still busy is waited for at start-up (`--remote-retry-s`). `--kv-offload <dir>` (Phase 31)
 shows a `KV on disk` tag.
