@@ -33,6 +33,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import signal
 import re
 import socket
 import subprocess
@@ -222,6 +223,16 @@ def start(kind, binary, model, port, a):
     return cmd
 
 
+def stop_on_signal():
+    """SIGTERM/SIGHUP (timeout(1), a closed ssh) end the script through
+    Python's normal exit, so the finally that stops a server it started
+    runs; by default they kill the process and leave the server behind."""
+    def handler(signum, frame):
+        raise SystemExit(128 + signum)
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, handler)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--set", action="append", default=[], help="mmlu-100, gsm8k-100 (repeatable)")
@@ -238,6 +249,7 @@ def main():
     ap.add_argument("--ctx", type=int, default=2048, help="context per slot")
     ap.add_argument("--regrade", help="grade a trace again and print its score")
     a = ap.parse_args()
+    stop_on_signal()
     if a.regrade:
         regrade(a.regrade)
         return 0

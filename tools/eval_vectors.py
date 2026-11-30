@@ -28,6 +28,7 @@ import argparse
 import hashlib
 import json
 import os
+import signal
 import socket
 import struct
 import subprocess
@@ -207,6 +208,15 @@ def gguf_architecture(path):
     return None
 
 
+def stop_on_signal():
+    """SIGTERM/SIGHUP (timeout(1), a closed ssh) end the script through
+    Python's normal exit, so the finally that stops llama-server runs."""
+    def handler(signum, frame):
+        raise SystemExit(128 + signum)
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, handler)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--llama-server", required=True)
@@ -226,6 +236,7 @@ def main():
                     help="llama.cpp commit to record when the build tree is not a git checkout")
     ap.add_argument("--server-arg", action="append", default=[], help="extra llama-server argument")
     a = ap.parse_args()
+    stop_on_signal()
 
     family = a.family or gguf_architecture(a.model)
     if not family:
