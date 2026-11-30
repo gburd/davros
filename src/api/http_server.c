@@ -4629,11 +4629,28 @@ static int handle_kv_events(Conn *c, ApiContext *ctx, const char *query, const c
         send_error_ex(c, 404, "KV events are off (start with --kv-events and --parallel >= 2)", extra_headers);
         return 404;
     }
+    /* ?since=N, else Last-Event-ID, else from now. A value that is not a
+     * whole number from 0 up is a 400; a sequence the hub never issued
+     * (another process's, or ahead of the stream) gets a gap event. */
     long long since = kv_events_seq(ctx->kv_events);
-    const char *q = query && *query == '?' ? strstr(query, "since=") : NULL;
-    if (q) since = atoll(q + 6);
-    else if (last_id && *last_id) since = atoll(last_id);
-    if (since < 0) since = 0;
+    const char *q = NULL;
+    const char *p = query && *query == '?' ? query + 1 : NULL;
+    while (p && *p) {
+        if (strncmp(p, "since=", 6) == 0) q = p + 6;
+        p = strchr(p, '&');
+        if (p) p++;
+    }
+    const char *text = q ? q : last_id && *last_id ? last_id : NULL;
+    if (text) {
+        char *end = NULL;
+        errno = 0;
+        since = *text >= '0' && *text <= '9' ? strtoll(text, &end, 10) : -1;
+        if (since < 0 || errno || (*end != '\0' && *end != '&')) {
+            send_invalid(c, q ? "since" : "Last-Event-ID", "a KV event sequence is a whole number, 0 or more",
+                         extra_headers);
+            return 400;
+        }
+    }
     xtc_reg_t *reg = xtc_app_registry(ctx->app);
     (void)xtc_pg_subscribe(reg, REQ_GROUP_KV_EVENTS, xtc_self());
     (void)xtc_pg_subscribe(reg, REQ_GROUP_READING, xtc_self());
@@ -4697,7 +4714,7 @@ static void kv_events_setup(ApiContext *ctx) {
         return;
     }
     int n = engines_n(ctx);
-    ctx->kv_events = kv_events_new(n, batch_core_kv_block(ctx->engine.core));
+    ctx->kv_events = kv_events_new(n, batch_core_kv_block(ctx->engine.core), xtc_clock_real() / 1000);
     for (int k = 0; ctx->kv_events && k < n; k++) {
         EngineShared *sh = engine_at(ctx, k);
         if (batch_core_kv_events_enable(sh->core, KV_EVENTS_POOL) != 0) {

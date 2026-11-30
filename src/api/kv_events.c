@@ -36,7 +36,7 @@ struct KvEvents {
     Engine    *eng;
     Kept       ring[KV_EVENTS_KEEP];
     int        head, n;          /* ring: oldest at head */
-    long long  seq;
+    long long  base, seq;        /* the sequence before the first batch; the newest */
 };
 
 static size_t slot_of(uint64_t h, size_t cap) { return (size_t)(h ^ (h >> 29)) & (cap - 1); }
@@ -100,13 +100,14 @@ static void held_clear(Engine *e) {
     e->n = e->dead = 0;
 }
 
-KvEvents *kv_events_new(int n_engines, int block_size) {
+KvEvents *kv_events_new(int n_engines, int block_size, long long seq_base) {
     KvEvents *h = (KvEvents *)calloc(1, sizeof(*h));
     if (!h) return NULL;
     h->eng = (Engine *)calloc((size_t)(n_engines > 0 ? n_engines : 1), sizeof(Engine));
     if (!h->eng) { free(h); return NULL; }
     h->n_engines = n_engines > 0 ? n_engines : 1;
     h->block_size = block_size;
+    h->base = h->seq = seq_base > 0 ? seq_base : 0;
     for (int k = 0; k < h->n_engines; k++) jb_init(&h->eng[k].batch);
     pthread_mutex_init(&h->mu, NULL);
     return h;
@@ -216,9 +217,12 @@ char *kv_events_since(KvEvents *h, long long since, size_t max_bytes, long long 
     jb_init(&jb);
     jb_raw(&jb, "");
     pthread_mutex_lock(&h->mu);
+    if (since == 0) since = h->base;   /* from this process's first batch */
     long long oldest = h->n ? h->ring[h->head].seq : h->seq + 1;
     size_t gap_len = 0;
-    if (since < h->seq && since + 1 < oldest) {
+    /* Behind the kept ring, or a sequence this process never had: one from
+     * an earlier process (below base) or ahead of the stream. */
+    if (since > h->seq || (since < h->seq && since + 1 < oldest)) {
         /* The gap moves the subscriber up to the ring, so the next call
          * resumes there even when no batch fits after it in this one; its
          * bytes do not count against max_bytes, so one batch always does. */
@@ -226,7 +230,7 @@ char *kv_events_since(KvEvents *h, long long since, size_t max_bytes, long long 
         snprintf(gap, sizeof(gap), "event: gap\ndata: {\"since\":%lld,\"oldest\":%lld}\n\n", since, oldest);
         jb_raw(&jb, gap);
         gap_len = jb.len;
-        *next = oldest - 1;
+        *next = since = oldest - 1;
     }
     for (int i = 0; i < h->n; i++) {
         const Kept *k = &h->ring[(h->head + i) % KV_EVENTS_KEEP];

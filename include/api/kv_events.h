@@ -42,8 +42,11 @@
 
 typedef struct KvEvents KvEvents;
 
-/* A hub for n_engines engines; NULL out of memory. */
-KvEvents *kv_events_new(int n_engines, int block_size);
+/* A hub for n_engines engines whose first batch is seq_base + 1; NULL out
+ * of memory. The server passes its start time in microseconds, so the
+ * sequence of an earlier process (a subscriber's Last-Event-ID after a
+ * restart) is below this one's and gets a gap event, not a silent skip. */
+KvEvents *kv_events_new(int n_engines, int block_size, long long seq_base);
 void      kv_events_free(KvEvents *h);
 
 /* Engine `engine` hands over its pool's new events (call with the
@@ -54,13 +57,15 @@ void      kv_events_free(KvEvents *h);
 void kv_events_add(KvEvents *h, int engine, const KvPoolEvent *e, const int *tokens);
 void kv_events_commit(KvEvents *h, int engine, long long lost);
 
-/* The newest sequence number (0: none yet). */
+/* The newest sequence number (seq_base: none yet). */
 long long kv_events_seq(KvEvents *h);
 
-/* The batches after `since`, as SSE events ("id: <seq>\ndata: <json>\n\n"
- * each), into a heap string, at most max_bytes of them (0: no limit).
- * *next is the last sequence written (since when none). When `since` is
- * older than the oldest batch kept, the first event is a gap event
+/* The batches after `since` (0: from the first), as SSE events ("id:
+ * <seq>\ndata: <json>\n\n" each), into a heap string, at most max_bytes of
+ * them (0: no limit). *next is the last sequence written (since when
+ * none). When `since` is older than the oldest batch kept, or is not a
+ * sequence of this hub (below seq_base, or ahead of the newest), the
+ * first event is a gap event
  * ("event: gap"), so the subscriber knows to take a snapshot, *next is at
  * least the sequence before the oldest kept, and the oldest kept batch
  * follows the gap whatever its size. NULL out of memory; "" when there is

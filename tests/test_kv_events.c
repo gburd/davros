@@ -31,7 +31,7 @@ static KvPoolEvent removed(uint64_t h) {
 }
 
 static void batches_and_resume(void) {
-    KvEvents *h = kv_events_new(2, 4);
+    KvEvents *h = kv_events_new(2, 4, 0);
     TEST_ASSERT(h != NULL, "a hub for 2 engines");
     int tok[4] = { 11, 12, 13, 14 };
     KvPoolEvent a = stored(1000, 0, "conv-1"), b = stored(2000, 1000, NULL);
@@ -84,7 +84,7 @@ static void batches_and_resume(void) {
 }
 
 static void gap_and_lost(void) {
-    KvEvents *h = kv_events_new(1, 4);
+    KvEvents *h = kv_events_new(1, 4, 0);
     int tok[4] = { 1, 2, 3, 4 };
     for (int i = 0; i < KV_EVENTS_KEEP + 5; i++) {
         KvPoolEvent e = stored((uint64_t)(100 + i), 0, NULL);
@@ -108,13 +108,44 @@ static void gap_and_lost(void) {
     kv_events_free(h);
 }
 
+/* A resume id this hub never issued gets a gap, not a silent skip (review
+ * C5): one from an earlier process (hub A's last id, given to hub B, which
+ * started later and so numbers from a larger base), and one ahead of the
+ * stream. Then the batches kept follow. */
+static void foreign_ids_get_a_gap(void) {
+    int tok[4] = { 1, 2, 3, 4 };
+    KvEvents *a = kv_events_new(1, 4, 1000), *b = kv_events_new(1, 4, 5000);
+    for (int i = 0; i < 3; i++) {
+        KvPoolEvent e = stored((uint64_t)(100 + i), 0, NULL);
+        kv_events_add(a, 0, &e, tok);
+        kv_events_commit(a, 0, 0);
+        kv_events_add(b, 0, &e, tok);
+        kv_events_commit(b, 0, 0);
+    }
+    TEST_ASSERT(kv_events_seq(a) == 1003 && kv_events_seq(b) == 5003, "each hub numbers from its own base");
+    long long next = 0;
+    char *s = kv_events_since(b, kv_events_seq(a), 0, &next);
+    TEST_ASSERT(s && strncmp(s, "event: gap\n", 11) == 0 && strstr(s, "id: 5001\n") && next == 5003,
+                "an id from the earlier process: a gap, then everything kept");
+    free(s);
+    s = kv_events_since(b, kv_events_seq(b) + 5, 0, &next);
+    TEST_ASSERT(s && strncmp(s, "event: gap\n", 11) == 0 && strstr(s, "id: 5001\n") && next == 5003,
+                "an id ahead of the stream: the same");
+    free(s);
+    s = kv_events_since(b, 0, 0, &next);
+    TEST_ASSERT(s && strncmp(s, "id: 5001\n", 9) == 0 && next == 5003, "since 0: everything kept, no gap");
+    free(s);
+    kv_events_free(a);
+    kv_events_free(b);
+}
+
 /* A subscriber behind the ring whose oldest kept batch is bigger than one
  * write still moves: after the gap event the next call returns that batch
  * (review C6: it got the gap again and again with next unchanged). Batch 1
  * is pushed out of the ring; batch 2, the oldest kept, holds 8 blocks
  * (about 1.2 KB) and the write limit is 200 bytes. */
 static void behind_ring_big_batch_advances(void) {
-    KvEvents *h = kv_events_new(1, 4);
+    KvEvents *h = kv_events_new(1, 4, 0);
     int tok[4] = { 1, 2, 3, 4 };
     for (int i = 0; i < KV_EVENTS_KEEP + 1; i++) {
         for (int b = 0; b < (i == 1 ? 8 : 1); b++) {
@@ -139,7 +170,7 @@ static void behind_ring_big_batch_advances(void) {
  * hash in its probe chain was removed is still one entry (review C8).
  * 2 and 1026 share a slot in a 1024-slot table. */
 static void held_set_stays_a_set(void) {
-    KvEvents *h = kv_events_new(1, 4);
+    KvEvents *h = kv_events_new(1, 4, 0);
     int tok[4] = { 1, 2, 3, 4 };
     KvPoolEvent a = stored(2, 0, NULL), b = stored(1026, 0, NULL), ra = removed(2);
     kv_events_add(h, 0, &a, tok);
@@ -163,7 +194,7 @@ static void held_set_stays_a_set(void) {
  * the snapshot walks stays sized to the 100, not to the removals (review
  * C4: it doubled with every table's worth of tombstones). */
 static void held_table_under_churn(void) {
-    KvEvents *h = kv_events_new(1, 4);
+    KvEvents *h = kv_events_new(1, 4, 0);
     for (int i = 0; i < 200100; i++) {
         KvPoolEvent e = stored((uint64_t)(1000 + i), 0, NULL);
         kv_events_add(h, 0, &e, NULL);
@@ -188,6 +219,7 @@ int main(void) {
     RUN_TEST(gap_and_lost);
     RUN_TEST(held_set_stays_a_set);
     RUN_TEST(behind_ring_big_batch_advances);
+    RUN_TEST(foreign_ids_get_a_gap);
     RUN_TEST(held_table_under_churn);
     TEST_SUMMARY();
 }

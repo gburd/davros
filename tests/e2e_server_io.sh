@@ -351,6 +351,38 @@ for _ in range(6):
     l = r.fp.readline()
     if l.startswith(b"id: "): first = l; break
 c.close()
+# A Last-Event-ID this process never issued (ahead of the stream, as an id
+# from before a restart can be) gets a gap event, then the batches kept.
+c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+c.request("GET", "/v1/kv_events", headers={"Last-Event-ID": str(last + 1000), "Connection": "close"})
+r = c.getresponse(); r.fp.readline()
+ahead = []
+for _ in range(8):
+    l = r.fp.readline()
+    if l.startswith(b"event: ") or l.startswith(b"id: "): ahead.append(l.strip().decode())
+    if l.startswith(b"id: "): break
+c.close()
+# A Last-Event-ID inside the stream resumes after it, as ?since= does.
+c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+c.request("GET", "/v1/kv_events", headers={"Last-Event-ID": str(last - 1), "Connection": "close"})
+r = c.getresponse(); r.fp.readline()
+lid = b""
+for _ in range(6):
+    l = r.fp.readline()
+    if l.startswith(b"id: "): lid = l; break
+c.close()
+# since must be a whole number, found by its own name.
+codes = []
+for q in ("since=-1", "since=abc", "nosince=5", "x=1&since=%d" % (last - 1)):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    c.request("GET", "/v1/kv_events?" + q, headers={"Connection": "close"})
+    r = c.getresponse(); codes.append(r.status)
+    if r.status == 200 and q.startswith("x="):
+        r.fp.readline()
+        for _ in range(6):
+            l = r.fp.readline()
+            if l.startswith(b"id: "): codes.append(l.strip().decode()); break
+    c.close()
 c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
 c.request("POST", "/v1/prompt_cache/clear", "{}", {"Content-Type": "application/json"}); cr = c.getresponse(); cr.read()
 t.join(15)
@@ -358,12 +390,14 @@ cleared = any(e["type"] == "AllBlocksCleared" for b in got for e in b["events"])
 ok = {
     "stored": s1 == 200 and s2 == 200 and len(stored) >= 4 and sessions >= {"conv-A", "conv-B"} and chained and shape,
     "snapshot": len(held) > 0 and hashes <= held and snap["seq"] >= last,
-    "resume": last > 0 and first.strip().decode() == "id: %d" % last,
+    "resume": last > 0 and first.strip().decode() == "id: %d" % last and lid.strip().decode() == "id: %d" % last,
+    "ahead": len(ahead) >= 2 and ahead[0] == "event: gap" and ahead[-1].startswith("id: "),
+    "since": codes[:3] == [400, 400, 200] and codes[3:] == [200, "id: %d" % last],
     "cleared": cleared,
 }
 for k, v in ok.items(): print(k, "ok" if v else "bad")
 print("detail", s1, s2, len(stored), sorted(x for x in sessions if x), chained, shape, len(hashes - held), snap["seq"], last,
-      first.strip().decode())
+      first.strip().decode(), lid.strip().decode(), ahead, codes)
 PY
 kv() { awk -v k="$1" '$1 == k {print $2}' "$TMP/kv.out"; }
 [ "$(kv stored)" = ok ] \
@@ -371,7 +405,12 @@ kv() { awk -v k="$1" '$1 == k {print $2}' "$TMP/kv.out"; }
     || fail "/v1/kv_events: $(tail -3 "$TMP/kv.out")"
 [ "$(kv snapshot)" = ok ] && pass "/v1/kv_blocks holds every stored block as of the stream's sequence" \
     || fail "/v1/kv_blocks: $(tail -3 "$TMP/kv.out")"
-[ "$(kv resume)" = ok ] && pass "?since=N-1 resumes with batch N" || fail "resume: $(grep detail "$TMP/kv.out")"
+[ "$(kv resume)" = ok ] && pass "?since=N-1 and Last-Event-ID N-1 resume with batch N" \
+    || fail "resume: $(grep detail "$TMP/kv.out")"
+[ "$(kv ahead)" = ok ] && pass "a Last-Event-ID this process never issued gets a gap event, then the batches" \
+    || fail "an id ahead of the stream: $(grep detail "$TMP/kv.out")"
+[ "$(kv since)" = ok ] && pass "since=-1 and since=abc are 400; nosince=5 is not since; x=1&since=N-1 is" \
+    || fail "since parsing: $(grep detail "$TMP/kv.out")"
 [ "$(kv cleared)" = ok ] && pass "POST /v1/prompt_cache/clear is an AllBlocksCleared event" \
     || fail "no AllBlocksCleared: $(tail -3 "$TMP/kv.out")"
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID"; rc=$?; SERVER_PID=

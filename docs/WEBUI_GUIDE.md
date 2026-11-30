@@ -408,7 +408,10 @@ each event is `id: <seq>` and `data: {"seq", "ts", "data_parallel_rank": <engine
 chains through its parent and covers its tokens, the LoRA adapter, `cache_salt` and steering.
 `GET /v1/kv_blocks` returns every block each engine holds and the sequence it is current to: read
 it, then `GET /v1/kv_events?since=<seq>` (or reconnect with `Last-Event-ID`) to miss nothing. The
-server keeps the last 4096 batches; a client further behind gets an `event: gap` first, and a
+server keeps the last 4096 batches; a client further behind gets an `event: gap` first, as does
+one that resumes with a sequence this process never issued (sequences start at the server's start
+time in microseconds, so an id from before a restart is one of them). `since` must be a whole
+number (400 otherwise). A
 batch with `"lost": true` means the server dropped events, so the client should read
 `/v1/kv_blocks` again. A request's `session_id` (or `X-Session-ID` header) is named on the blocks it
 stores and keeps its session on one engine with `--engines N`. Needs `--parallel` 2 or more; behind
