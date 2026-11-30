@@ -51,6 +51,7 @@ static inline size_t tn_dense_row_bytes(int wtype, int n_inner) {
     switch (wtype) {
     case WEIGHT_TYPE_F32:  return n * 4;
     case WEIGHT_TYPE_F16:  return n * 2;
+    case WEIGHT_TYPE_BF16: return n * 2;
     case WEIGHT_TYPE_Q4K:  return n / 256 * 144;
     case WEIGHT_TYPE_Q6K:  return n / 256 * 210;
     case WEIGHT_TYPE_Q5K:  return n / 256 * 176;

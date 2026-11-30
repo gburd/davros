@@ -1768,7 +1768,7 @@ static void test_q8_0_projections_zero_copy(void) {
 static void to_bf16(GGUFHeader *h, const char *name) {
     GGUFTensor *t = find_mut(h, name);
     float *f = (float *)t->data;
-    size_t n = t->dims[0] * t->dims[1];
+    size_t n = t->size_bytes / sizeof(float);
     uint16_t *b = (uint16_t *)malloc(n * 2);
     g_bufs[g_nbufs++] = b;
     for (size_t i = 0; i < n; i++) {
@@ -1815,6 +1815,39 @@ static void test_bf16_projections_zero_copy(void) {
         TEST_ASSERT(lg && maxd < 1e-4f, "BF16 forward matches the reference on the BF16 values");
         run_state_free(&s);
     }
+    unload(&L, h);
+}
+
+/* A BF16 attn_k_b / attn_v_b (a BF16 DeepSeek GGUF, or a checkpoint
+ * converted on load) stays BF16 and is split per head like the other row
+ * types: the absorbed path gives the reference's logits on the BF16 values. */
+static void test_deepseek3_split_mla_bf16(void) {
+    GGUFHeader *h = build_ds3_split();
+    static const char *const stk[] = { "blk.0.attn_k_b.weight", "blk.0.attn_v_b.weight" };
+    float *f32[2];
+    for (int i = 0; i < 2; i++) { f32[i] = (float *)find_mut(h, stk[i])->data; to_bf16(h, stk[i]); }
+    Loaded L;
+    const int loaded = load(h, &L) == TN_OK;
+    TEST_ASSERT(loaded && L.w.mla_wk_b_type[0] == WEIGHT_TYPE_BF16 &&
+                    L.w.mla_wv_b_type[0] == WEIGHT_TYPE_BF16,
+                "a BF16 split MLA layout loads with k_b and v_b kept as BF16");
+    if (!loaded) { unload(&L, h); return; }
+    RunState s;
+    float *lg = NULL, ref[MV], maxr = 0.0f, d = 0.0f;
+    if (run_state_alloc_model(&s, &L.cfg, &L.mc, 8) == TN_OK) {
+        sw_init(&s.sw, 8, 0);
+        for (int pos = 0; pos < 3; pos++)
+            lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+        for (int i = 0; i < 2; i++) find_mut(h, stk[i])->data = f32[i];
+        ref_ds3_forward(h, 3, ref);
+        for (int v = 0; v < MV; v++) {
+            if (fabsf(ref[v]) > maxr) maxr = fabsf(ref[v]);
+            if (!(fabsf(lg[v] - ref[v]) <= d)) d = fabsf(lg[v] - ref[v]);
+        }
+        run_state_free_model(&s, &L.cfg, &L.mc);
+    }
+    TEST_ASSERT(lg && maxr > 0.0f && d < 1e-4f * maxr + 1e-6f,
+                "BF16 absorbed MLA matches the reference on the BF16 values");
     unload(&L, h);
 }
 
@@ -2868,6 +2901,7 @@ int main(void) {
     RUN_TEST(test_qwen35_any_type_and_state_reset);
     RUN_TEST(test_q8_0_projections_zero_copy);
     RUN_TEST(test_bf16_projections_zero_copy);
+    RUN_TEST(test_deepseek3_split_mla_bf16);
     RUN_TEST(test_nemotron_h_layer_kinds);
     RUN_TEST(test_gemma_matches_reference);
     RUN_TEST(test_attention_sinks_per_head);
