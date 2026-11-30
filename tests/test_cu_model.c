@@ -44,7 +44,9 @@
  *      the one-part model's range (the partial sums add in another order)
  *      and the same ids; an 8-row prefill within GEMM_MAX_REL; a replayed
  *      graph and a direct launch give the same bits; each rank's
- *      cu_tp_fixed_bytes plus its KV is what it allocates.
+ *      cu_tp_fixed_bytes plus its KV is what it allocates; a step with
+ *      one rank missing fails (its waits give up) and the next step
+ *      gets the same bits as before it.
  * Parts 1-6 run F32 activations (cu_model_set_q8_activations(0)), so they
  * compare kernels at the CPU reference's precision.
  */
@@ -380,6 +382,15 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
     for (int r = 0; r < n; r++) cu_model_set_graphs(cu_tp_rank(g, r), 0);
     TEST_ASSERT(cu_tp_forward(g, &s1, b) == 0, "tensor parallel: direct step");
     TEST_ASSERT(memcmp(a, b, (size_t)V * sizeof(float)) == 0, "tensor parallel: replayed and direct: same logits");
+    /* A rank that queues nothing for a step: the others' waits give up
+     * (0.2 s budget, direct launches), the step fails, and the next one
+     * gets position 23's bits again. */
+    if (n == 2) {
+        cu_tp_test_fault(g, 1, 0.2);
+        TEST_ASSERT(cu_tp_forward(g, &s1, a) != 0, "tensor parallel: a step with a rank missing fails");
+        TEST_ASSERT(cu_tp_forward(g, &s1, a) == 0 && memcmp(a, b, (size_t)V * sizeof(float)) == 0,
+                    "tensor parallel: the step after a failed one gets the same logits");
+    }
     free(a);
     free(b);
     cu_tp_free(g);

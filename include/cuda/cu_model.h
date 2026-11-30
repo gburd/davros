@@ -139,6 +139,11 @@ int cu_tp_ranks(const CuTp *g);
 /* Rank r's model (tests, the memory line), and its device bytes. */
 CuModel *cu_tp_rank(CuTp *g, int rank);
 size_t cu_tp_device_bytes(const CuTp *g, int rank);
+/* Tests: rank's next step queues nothing (a rank that failed to queue;
+ * -1: none), and with budget_s > 0 every rank's all-reduce waits give up
+ * after budget_s seconds (steps and graphs recorded after the call). A
+ * failed step resets the group's sync state, so the step after it runs. */
+void cu_tp_test_fault(CuTp *g, int rank, double budget_s);
 /* cu_model_fixed_bytes and cu_model_kv_bytes_per_pos for rank r of n. */
 size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int l0, int l1,
                          int max_seq, int max_rows, int rank, int n);

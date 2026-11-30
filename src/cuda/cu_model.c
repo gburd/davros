@@ -1682,8 +1682,30 @@ struct CuTp {
     CuModel  *rank[CU_TP_MAX];
     CuDev    *dev[CU_TP_MAX];
     void     *hbuf_h, *flags_h;    /* host-mapped, portable: every rank's device maps them */
+    size_t    flags_bytes;
     cudaEvent_t done[CU_TP_MAX];   /* rank r's step end (r > 0), rank 0's stream waits on it */
+    int       drop;                /* tests: the rank whose next step queues nothing, -1 none */
 };
+
+/* After a failed step: every rank's stream drained (a wait past its
+ * budget returns), then every rank's sync counter and error flag and the
+ * shared flags back to zero, so the next step starts the ranks in step.
+ * Without it one rank that fell behind (a queue failure, a device fault)
+ * failed every later step of the group. The mapped partials need no
+ * reset: a slot is written before it is read. */
+static void tp_reset(CuTp *g) {
+    for (int r = 0; r < g->n; r++) {
+        CuModel *m = g->rank[r];
+        cudaSetDevice(m->dev->index);
+        cudaStreamSynchronize(m->dev->stream);
+        (void)cudaMemset(m->tp_counter, 0, 16);
+        (void)cudaMemset(m->tp_err, 0, 16);
+        cudaDeviceSynchronize();
+        *m->tp_err_h = 0;
+    }
+    memset(g->flags_h, 0, g->flags_bytes);
+    (void)cudaGetLastError();
+}
 
 void cu_tp_free(CuTp *g) {
     if (!g) return;
@@ -1739,6 +1761,8 @@ CuTp *cu_tp_create(CuDev *const *d, int n, const Config *cfg, const TransformerW
     }
     memset(g->hbuf_h, 0, hb);
     memset(g->flags_h, 0, fb);
+    g->flags_bytes = fb;
+    g->drop = -1;
     /* Step 2: each rank on its device, with its device's view of them. */
     for (int r = 0; r < n; r++) {
         g->dev[r] = d[r];
@@ -1794,23 +1818,27 @@ int cu_tp_begin(CuTp *g, const DvStep *st, int *fence_fd) {
         d->chained = d->collected;
         d->collected = 0;
         m->failed = cudaEventRecord(d->ev_start[d->cur], d->stream) != cudaSuccess;
-        if (all && cudaGraphLaunch(gx[r], d->stream) != cudaSuccess) m->failed = 1;
+        if (all && r != g->drop && cudaGraphLaunch(gx[r], d->stream) != cudaSuccess) m->failed = 1;
     }
     if (!all) {
         for (int r = g->n - 1; r >= 0; r--) {
+            if (r == g->drop) continue;
             cudaSetDevice(g->rank[r]->dev->index);
             record_in(g->rank[r], st->n);
         }
         for (int l = 0; l < m0->n_layers; l++)
             for (int r = g->n - 1; r >= 0; r--) {
+                if (r == g->drop) continue;
                 cudaSetDevice(g->rank[r]->dev->index);
                 record_layer(g->rank[r], l, st->n);
             }
         for (int r = g->n - 1; r >= 0; r--) {
+            if (r == g->drop) continue;
             cudaSetDevice(g->rank[r]->dev->index);
             record_out(g->rank[r], st->n, r == 0 ? nw : 0);
         }
     }
+    g->drop = -1;
     /* Rank 0's end, the group's fence, after every rank's end. */
     for (int r = g->n - 1; r >= 0; r--) {
         CuModel *m = g->rank[r];
@@ -1823,12 +1851,9 @@ int cu_tp_begin(CuTp *g, const DvStep *st, int *fence_fd) {
         failed |= m->failed;
     }
     if (failed) {
-        for (int r = 0; r < g->n; r++) {
-            cudaSetDevice(g->rank[r]->dev->index);
-            cudaStreamSynchronize(g->rank[r]->dev->stream);
-        }
         fprintf(stderr, CU_TAG " tensor-parallel step of %d rows failed to queue: %s\n", st->n,
                 cudaGetErrorString(cudaGetLastError()));
+        tp_reset(g);
         return -1;
     }
     for (int r = 0; r < g->n; r++) g->rank[r]->pending = 1;
@@ -1854,13 +1879,28 @@ float *cu_tp_end(CuTp *g) {
                 cu_dev_add_busy(m->dev, (unsigned long long)((double)ms * 1e6));
         }
         if (*m->tp_err_h) {
-            fprintf(stderr, CU_TAG " tensor-parallel rank %d of %d: an all-reduce wait ran past its 30 s "
-                    "budget; the group is out of step\n", r, g->n);
+            fprintf(stderr, CU_TAG " tensor-parallel rank %d of %d: an all-reduce wait ran past its budget; "
+                    "the group was out of step (the step fails, the next one starts in step)\n", r, g->n);
             bad = 1;
         }
     }
-    if (bad) return NULL;
+    if (bad) {
+        tp_reset(g);
+        return NULL;
+    }
     return m0->pending_n > 0 ? m0->out_h : NULL;
+}
+
+void cu_tp_test_fault(CuTp *g, int rank, double budget_s) {
+    if (!g) return;
+    g->drop = rank;
+    for (int r = 0; budget_s > 0 && r < g->n; r++) {
+        CuModel *m = g->rank[r];
+        int khz = 0;
+        if (cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, m->dev->index) != cudaSuccess || khz <= 0)
+            khz = 2000000;
+        m->tp_budget = (long long)((double)khz * 1000.0 * budget_s);
+    }
 }
 
 size_t cu_tp_device_bytes(const CuTp *g, int rank) {
