@@ -48,7 +48,12 @@ GGUF blocks when the directory opens. AWQ ("gemm" packing, groups and zero point
 GPTQ 4-bit Q4_0 (symmetric) or Q5_0, GPTQ 8-bit Q8_0, all holding the checkpoint's values
 exactly. A GPTQ act-order checkpoint (`desc_act`, a `g_idx` that mixes groups inside 32 inputs)
 and an asymmetric 8-bit one are requantized to Q8_0 instead, within half a Q8_0 step of the
-checkpoint. Quantized MoE experts and Marlin-packed GPTQ files are refused. The architectures read so far are
+checkpoint. FP8 checkpoints (E4M3 weights: `quant_method` `fp8` with a `weight_block_size`, as
+Qwen3 and DeepSeek-V3 ship them, or compressed-tensors `float-quantized` with a per-tensor,
+per-channel or per-block scale, as RedHat's and Neural Magic's do) are read as F16: each weight
+times its scale, rounded to F16, which keeps the FP8 values (E4M3 has 3 mantissa bits, F16 10) at
+twice their bytes. Quantized MoE experts and Marlin-packed GPTQ files are refused. The
+architectures read so far are
 llama (SmolLM2, Llama 3.x), mistral, mixtral, qwen2, qwen3, qwen3_moe, gemma2, gemma3, phi3,
 gpt_oss and the bert and nomic_bert embedding models; any other is refused with a message, and can
 still be converted to GGUF with llama.cpp. A BF16 directory holds two bytes a weight: quantize it to

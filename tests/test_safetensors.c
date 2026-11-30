@@ -679,6 +679,78 @@ static void test_gptq_act_order(void) {
     src_model_close(m);
 }
 
+/* FP8: E4M3 weights times their scale, as F16. Qwen3/DeepSeek-V3 "fp8"
+ * with weight_scale_inv per 32x32 block (here; 128x128 in the files), and
+ * compressed-tensors with one weight_scale per tensor and an unused
+ * input_scale. Codes cover every E4M3 value class: zero, subnormals
+ * (0x01-0x07), normals, the largest (0x7E = 448) and negatives. */
+static void test_fp8(void) {
+    const char *dir = make_dir("davros_st_fp8");
+    static uint8_t w[QL_N * QL_N];
+    static uint16_t sc[4], one[1], in_s[1];
+    static float want[QL_N][QL_N];
+    for (int i = 0; i < QL_N * QL_N; i++) w[i] = (uint8_t)((i * 37 + 11) % 256);
+    for (int i = 0; i < QL_N * QL_N; i++)
+        if ((w[i] & 0x7f) == 0x7f) w[i] = 0x7e;   /* no NaN codes */
+    /* E4M3 by hand: (1 + m/8) 2^(e-7), subnormal m 2^-9. */
+    float e4m3[256];
+    for (int c = 0; c < 256; c++) {
+        const int e = (c >> 3) & 15, mm = c & 7;
+        float v = e ? (1.0f + mm / 8.0f) * ldexpf(1.0f, e - 7) : mm * ldexpf(1.0f, -9);
+        e4m3[c] = (c & 0x80) ? -v : v;
+    }
+    TEST_ASSERT(e4m3[0x7e] == 448.0f && e4m3[0x01] == ldexpf(1.0f, -9), "E4M3 table by hand");
+    static const float bsc[4] = { 0.25f, 0.5f, 0.125f, 1.0f };   /* blocks [r/32][c/32] */
+    for (int i = 0; i < 4; i++) sc[i] = bf16(bsc[i]);
+    for (int j = 0; j < QL_N; j++)
+        for (int k = 0; k < QL_N; k++)
+            want[j][k] = e4m3[w[j * QL_N + k]] * bsc[(j / 32) * 2 + k / 32];
+    write_quant_config(dir, "{\"quant_method\":\"fp8\",\"fmt\":\"e4m3\",\"activation_scheme\":"
+                            "\"dynamic\",\"weight_block_size\":[32,32]}");
+    StT t[3] = {
+        { "model.layers.0.mlp.down_proj.weight", "F8_E4M3", 2, { QL_N, QL_N }, w, sizeof(w) },
+        { "model.layers.0.mlp.down_proj.weight_scale_inv", "BF16", 2, { 2, 2 }, sc, sizeof(sc) },
+        { "model.layers.0.mlp.down_proj.input_scale", "BF16", 1, { 1, 0 }, in_s, sizeof(in_s) },
+    };
+    write_tensors(dir, t, 2);
+    SrcModel *m = NULL;
+    TEST_ASSERT_EQ(src_model_open(&m, dir), TN_OK, "fp8 block-scaled directory opens");
+    if (!m) return;
+    const GGUFTensor *d = gguf_find_tensor(src_model_header(m), "blk.0.ffn_down.weight");
+    TEST_ASSERT(d && d->type == GGUF_TYPE_F16 && d->dims[0] == QL_N && d->dims[1] == QL_N,
+                "fp8: F16 [64 in, 64 out]");
+    /* Every product is a short binary fraction: F16 holds it exactly. */
+    TEST_ASSERT(ql_diff(d, want) == 0.0f, "fp8 blocks: e4m3 * block scale exactly");
+    src_model_close(m);
+
+    write_quant_config(dir, "{\"quant_method\":\"compressed-tensors\",\"format\":"
+                            "\"float-quantized\",\"config_groups\":{\"group_0\":{\"weights\":"
+                            "{\"num_bits\":8,\"type\":\"float\",\"strategy\":\"tensor\"}}}}");
+    one[0] = bf16(0.5f);
+    in_s[0] = bf16(3.0f);
+    t[1] = (StT){ "model.layers.0.mlp.down_proj.weight_scale", "BF16", 1, { 1, 0 }, one, sizeof(one) };
+    write_tensors(dir, t, 3);
+    for (int j = 0; j < QL_N; j++)
+        for (int k = 0; k < QL_N; k++) want[j][k] = e4m3[w[j * QL_N + k]] * 0.5f;
+    m = NULL;
+    TEST_ASSERT_EQ(src_model_open(&m, dir), TN_OK, "compressed-tensors FP8 directory opens");
+    if (!m) return;
+    d = gguf_find_tensor(src_model_header(m), "blk.0.ffn_down.weight");
+    TEST_ASSERT(ql_diff(d, want) == 0.0f, "per-tensor scale; input_scale unused");
+    TEST_ASSERT_EQ(src_model_n_tensors(m), (size_t)1, "the scales are consumed");
+    src_model_close(m);
+
+    /* A block scale of the wrong shape, and FP8 without a config, are refused. */
+    write_quant_config(dir, "{\"quant_method\":\"fp8\",\"weight_block_size\":[16,16]}");
+    t[1] = (StT){ "model.layers.0.mlp.down_proj.weight_scale_inv", "BF16", 2, { 2, 2 }, sc, sizeof(sc) };
+    write_tensors(dir, t, 2);
+    m = NULL;
+    TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "block scale shape mismatch refused");
+    write_text(dir, "config.json", k_config);
+    m = NULL;
+    TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "F8_E4M3 without quantization_config refused");
+}
+
 /* src_model_id: the same directory twice gives one id; another model, a
  * changed shard byte, a changed config.json or tokenizer.json each give
  * another (the disk KV store keys checkpoints on it). */
@@ -903,6 +975,7 @@ int main(void) {
     RUN_TEST(test_awq);
     RUN_TEST(test_gptq);
     RUN_TEST(test_gptq_act_order);
+    RUN_TEST(test_fp8);
     RUN_TEST(test_model_id);
     RUN_TEST(test_pretokenizer_pipeline);
     RUN_TEST(test_refusals);

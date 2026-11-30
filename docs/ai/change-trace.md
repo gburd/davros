@@ -23,6 +23,18 @@
 - Left as is: model_registry_reclaim's rmu and double synchronize (the report-22 workaround)
   stay correct under 2.4 and can go in a follow-up.
 
+### 2026-11-30 — FP8 checkpoints read as F16 (wip/w7-formats)
+
+- What: safetensors.c accepts F8_E4M3 (as `ST_DTYPE_F8_E4M3`, not a GGUF type); hf_quant.c reads
+  `quant_method` `fp8` (`weight_block_size`) and compressed-tensors `float-quantized`
+  (tensor/channel/block strategy) and converts each E4M3 linear with its `weight_scale_inv` or
+  `weight_scale` to F16 (`hf_fp8_to_f16`, `tn_e4m3_to_f32` in core/fp8.h); `input_scale` is
+  dropped; FP8 MoE experts are refused.
+- Why: ROADMAP 5.10/5.15 "FP8". F16 holds every E4M3 value times a BF16 scale within F16 rounding
+  (relative RMS 1.3e-4), so no new kernel is needed for correctness; an FP8 kernel would halve the
+  bytes again (not started).
+- Affected: core/fp8.h, core/hf_quant.{c,h}, core/hf_config.c, core/safetensors.{c,h}.
+
 ### 2026-11-29 — AWQ and GPTQ checkpoints repacked at load (wip/w7-formats)
 
 - What: core/hf_quant.c reads `quantization_config` (awq gemm, gptq / gptq_v2, 4 and 8 bits) and

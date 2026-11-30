@@ -28,9 +28,17 @@
  * 8-bit asymmetric zeros) is dequantized to F32 and requantized to Q8_0
  * as llama.cpp's quantize_row_q8_0 does: within half a Q8_0 step of the
  * checkpoint's values, not equal to them.
+ *
+ * FP8 (DeepSeek-V3 / Qwen3 "fp8" with weight_scale_inv per 128x128 block;
+ * compressed-tensors "float-quantized" with weight_scale per tensor or per
+ * output): W = e4m3(w) * scale, rounded to F16. F16 keeps 10 mantissa bits
+ * against E4M3's 3, so the only change is the rounding of the product
+ * (relative RMS 1.3e-4 on Qwen3-1.7B-FP8; Q8_0 would be 5.6e-3).
  */
 #include "core/hf_quant.h"
+#include "backend/to_q8_0.h"
 #include "core/f16.h"
+#include "core/fp8.h"
 #include "core/gguf_reader.h"
 #include "quant/kquant.h"
 
@@ -61,12 +69,69 @@ static int qc_false(const JsonValue *qc, const char *key) {
     return v && v->type == JV_BOOL && !v->b;
 }
 
+/* A JSON array of two positive integers into b; 0 when v is not one. */
+static int int_pair(const JsonValue *v, int *b) {
+    if (!v || v->type != JV_ARR || v->n != 2) return 0;
+    for (int i = 0; i < 2; i++) {
+        if (v->v[i].type != JV_NUM) return 0;
+        long x = strtol(v->v[i].s, NULL, 10);
+        if (x <= 0 || x > 65536) return 0;
+        b[i] = (int)x;
+    }
+    return 1;
+}
+
+/* "fp8" (weight_block_size) and compressed-tensors "float-quantized" (8-bit
+ * float weights per tensor, channel or block) into q. */
+static TernaryError fp8_config(HfQuant *q, const JsonValue *qc, int ct) {
+    q->method = HF_QUANT_FP8;
+    q->bits = 8;
+    if (!ct) {
+        const JsonValue *fmt = json_value_get(qc, "fmt");
+        const JsonValue *bs = json_value_get(qc, "weight_block_size");
+        if ((fmt && !str_eq_nocase(fmt, "e4m3")) ||
+            (bs && bs->type != JV_NULL && !int_pair(bs, q->block))) {
+            fprintf(stderr, "[hf] quantization_config: davros reads fp8 checkpoints in e4m3 "
+                            "with a weight_block_size of two positive integers or none\n");
+            return TN_ERR_UNSUPPORTED;
+        }
+        return TN_OK;
+    }
+    const JsonValue *groups = json_value_get(qc, "config_groups");
+    if (!str_eq_nocase(json_value_get(qc, "format"), "float-quantized") || !groups ||
+        groups->type != JV_OBJ || groups->n == 0) {
+        fprintf(stderr, "[hf] quantization_config: of compressed-tensors, davros reads the "
+                        "float-quantized (FP8) format only\n");
+        return TN_ERR_UNSUPPORTED;
+    }
+    for (int i = 0; i < groups->n; i++) {
+        const JsonValue *w = json_value_get(&groups->v[i], "weights");
+        const JsonValue *st = w ? json_value_get(w, "strategy") : NULL;
+        const JsonValue *bs = w ? json_value_get(w, "block_structure") : NULL;
+        int block[2] = { 0, 0 };
+        if (!w || qc_int(w, "num_bits", 0) != 8 || !str_eq_nocase(json_value_get(w, "type"), "float") ||
+            !(str_eq_nocase(st, "tensor") || str_eq_nocase(st, "channel") ||
+              (str_eq_nocase(st, "block") && int_pair(bs, block))) ||
+            (i > 0 && (block[0] != q->block[0] || block[1] != q->block[1]))) {
+            fprintf(stderr, "[hf] quantization_config: compressed-tensors group '%s' is not 8-bit "
+                            "float weights per tensor, channel or block (one block size)\n",
+                    groups->keys[i]);
+            return TN_ERR_UNSUPPORTED;
+        }
+        q->block[0] = block[0];
+        q->block[1] = block[1];
+    }
+    return TN_OK;
+}
+
 TernaryError hf_quant_config(HfQuant *q, const JsonValue *cfg) {
     memset(q, 0, sizeof(*q));
     const JsonValue *qc = json_value_get(cfg, "quantization_config");
     if (!qc || qc->type != JV_OBJ) return TN_OK;
     const JsonValue *m = json_value_get(qc, "quant_method");
     const int awq = str_eq_nocase(m, "awq"), gptq = str_eq_nocase(m, "gptq");
+    if (str_eq_nocase(m, "fp8")) return fp8_config(q, qc, 0);
+    if (str_eq_nocase(m, "compressed-tensors")) return fp8_config(q, qc, 1);
     /* Other methods (GPT-OSS's mxfp4) are read from their tensors' dtypes. */
     if (!awq && !gptq) return TN_OK;
     q->method = awq ? HF_QUANT_AWQ : HF_QUANT_GPTQ;
@@ -335,5 +400,69 @@ TernaryError hf_quant_repack(const HfQuant *q, const HfQuantParts *p, const char
     out->data = d;
     out->bytes = bytes;
     out->exact = exact;
+    return TN_OK;
+}
+
+/* ── FP8 ─────────────────────────────────────────────────────────────────── */
+
+/* Element i of an F32 or BF16 scale tensor. */
+static float scale_f32(const StEntry *s, size_t i) {
+    if (s->dtype == GGUF_TYPE_F32) {
+        float f;
+        memcpy(&f, (const uint8_t *)s->data + 4 * i, 4);
+        return f;
+    }
+    uint16_t h;
+    memcpy(&h, (const uint8_t *)s->data + 2 * i, 2);
+    const uint32_t u = (uint32_t)h << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+TernaryError hf_fp8_to_f16(const HfQuant *q, const StEntry *w, const StEntry *scale,
+                           const char *label, uint16_t **f16) {
+    *f16 = NULL;
+    if (w->n_dims != 2 || !scale || (scale->dtype != GGUF_TYPE_F32 && scale->dtype != GGUF_TYPE_BF16)) {
+        fprintf(stderr, "[hf] %s: an FP8 linear needs 2 dims and an F32 or BF16 weight scale\n",
+                label);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    const uint64_t rows = w->shape[0], cols = w->shape[1];
+    uint64_t sn = 1;
+    for (int i = 0; i < scale->n_dims; i++) sn *= scale->shape[i];
+    /* Which scale a weight takes: one, one per output, or one per block. */
+    uint64_t br = 0, bc = 0;   /* block (rows, cols); 0: per tensor */
+    if (sn == 1) {
+        br = bc = 0;
+    } else if (sn == rows && (scale->n_dims == 1 || scale->shape[1] == 1)) {
+        br = 1;
+        bc = cols;
+    } else if (q->block[0] > 0 && scale->n_dims == 2 &&
+               scale->shape[0] == (rows + (uint64_t)q->block[0] - 1) / (uint64_t)q->block[0] &&
+               scale->shape[1] == (cols + (uint64_t)q->block[1] - 1) / (uint64_t)q->block[1]) {
+        br = (uint64_t)q->block[0];
+        bc = (uint64_t)q->block[1];
+    } else {
+        fprintf(stderr, "[hf] %s: weight scale of %llu values fits neither a tensor, an output "
+                        "nor a %dx%d block layout\n",
+                label, (unsigned long long)sn, q->block[0], q->block[1]);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    uint16_t *o = (uint16_t *)malloc((size_t)(rows * cols) * sizeof(uint16_t));
+    if (!o) return TN_ERR_OOM;
+    float lut[256];
+    for (int i = 0; i < 256; i++) lut[i] = tn_e4m3_to_f32((uint8_t)i);
+    const uint8_t *src = (const uint8_t *)w->data;
+    const uint64_t run = br ? bc : cols, scols = br ? (cols + bc - 1) / bc : 1;
+    for (uint64_t r = 0; r < rows; r++)
+        for (uint64_t c0 = 0; c0 < cols; c0 += run) {
+            const float sc = br ? scale_f32(scale, (size_t)((r / br) * scols + c0 / bc))
+                                : scale_f32(scale, 0);
+            const uint64_t c1 = c0 + run < cols ? c0 + run : cols;
+            for (uint64_t c = c0; c < c1; c++)
+                o[r * cols + c] = dv_float_to_half(lut[src[r * cols + c]] * sc);
+        }
+    *f16 = o;
     return TN_OK;
 }

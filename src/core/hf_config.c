@@ -975,10 +975,13 @@ static int quant_base(const StEntry *e, const char *suffix, char *base, size_t c
     return 1;
 }
 
-/* The shard entry base + suffix, or NULL. */
+/* The shard entry base + suffix, or NULL (also when the name is longer
+ * than any entry's). */
 static const StEntry *quant_part(const SrcModel *m, const char *base, const char *suffix) {
-    char n[ST_MAX_NAME + 16];
-    snprintf(n, sizeof(n), "%s%s", base, suffix);
+    char n[ST_MAX_NAME];
+    if (strlen(base) + strlen(suffix) >= sizeof(n)) return NULL;
+    memcpy(n, base, strlen(base));
+    memcpy(n + strlen(base), suffix, strlen(suffix) + 1);
     return shard_find(m, n);
 }
 
@@ -996,7 +999,7 @@ static int all_zero(const StEntry *e) {
  * had none, which is dropped (davros has no slot for an FFN bias). *err is
  * set on failure. */
 static int quant_tensor(SrcModel *m, const StEntry *e, const HfShape *s, TernaryError *err) {
-    char base[ST_MAX_NAME], gname[GGUF_MAX_KEY_LEN], hname[ST_MAX_NAME + 16];
+    char base[ST_MAX_NAME], gname[GGUF_MAX_KEY_LEN], hname[ST_MAX_NAME + 8];
     *err = TN_OK;
     if (s->quant.method == HF_QUANT_NONE) return 0;
     if (quant_base(e, ".qzeros", base, sizeof(base)) || quant_base(e, ".scales", base, sizeof(base)) ||
@@ -1044,6 +1047,44 @@ static int quant_tensor(SrcModel *m, const StEntry *e, const HfShape *s, Ternary
     return 1;
 }
 
+/* An FP8 checkpoint's per-linear scales: 1 when e is one (consumed with its
+ * weight, or unused: davros quantizes activations itself, so input_scale
+ * is dropped). */
+static int fp8_scale_tensor(const SrcModel *m, const StEntry *e, const HfShape *s) {
+    char base[ST_MAX_NAME];
+    if (s->quant.method != HF_QUANT_FP8) return 0;
+    if (!quant_base(e, ".weight_scale_inv", base, sizeof(base)) &&
+        !quant_base(e, ".weight_scale", base, sizeof(base)) &&
+        !quant_base(e, ".input_scale", base, sizeof(base)))
+        return 0;
+    const StEntry *w = quant_part(m, base, ".weight");
+    return w && w->dtype == ST_DTYPE_F8_E4M3;
+}
+
+/* An F8_E4M3 weight as an F16 copy (owned by m) in *e2, which then stands
+ * for e in add_tensor. */
+static TernaryError fp8_weight(SrcModel *m, const StEntry *e, const HfShape *s, StEntry *e2) {
+    char base[ST_MAX_NAME];
+    if (s->quant.method != HF_QUANT_FP8 || !quant_base(e, ".weight", base, sizeof(base))) {
+        fprintf(stderr, "[hf] tensor '%s' is F8_E4M3 outside an fp8 or compressed-tensors "
+                        "checkpoint's linear\n", e->name);
+        return TN_ERR_UNSUPPORTED;
+    }
+    const StEntry *sc = quant_part(m, base, ".weight_scale_inv");
+    if (!sc) sc = quant_part(m, base, ".weight_scale");
+    uint16_t *f16 = NULL;
+    TernaryError err = hf_fp8_to_f16(&s->quant, e, sc, e->name, &f16);
+    if (err != TN_OK) return err;
+    if (!src_own(m, f16)) return TN_ERR_OOM;
+    /* Only the F16 copy is read from here on (see quant_tensor). */
+    mapped_file_release(e->data, e->size_bytes);
+    *e2 = *e;
+    e2->dtype = GGUF_TYPE_F16;
+    e2->data = f16;
+    e2->size_bytes = e->size_bytes * 2;
+    return TN_OK;
+}
+
 /* One shard entry as a GGUF tensor (experts go to x). */
 static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, Experts *x) {
     char name[GGUF_MAX_KEY_LEN];
@@ -1052,6 +1093,17 @@ static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, 
     TernaryError ge;
     if (s->arch->family == FAM_GPT_OSS && gpt_oss_expert(m, e, &ge)) return ge;
     if (quant_tensor(m, e, s, &ge)) return ge;
+    if (fp8_scale_tensor(m, e, s)) return TN_OK;
+    StEntry fp8;
+    if (e->dtype == ST_DTYPE_F8_E4M3) {
+        /* expert_slot keeps the entry's address, which fp8 is not. */
+        if (hf_expert_name(e->name, &el, &ee, &ew)) {
+            fprintf(stderr, "[hf] %s: FP8 MoE experts are not read yet\n", e->name);
+            return TN_ERR_UNSUPPORTED;
+        }
+        if ((ge = fp8_weight(m, e, s, &fp8)) != TN_OK) return ge;
+        e = &fp8;
+    }
     if (e->dtype == GGUF_TYPE_I8 || e->dtype == GGUF_TYPE_I32 || e->dtype == GGUF_TYPE_I64) {
         /* Integer tensors: only names the converter drops pass. */
         if (hf_tensor_name(e->name, s->arch->family, name, sizeof(name)) == 0) return TN_OK;

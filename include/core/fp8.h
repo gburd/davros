@@ -22,4 +22,27 @@ static inline float tn_ue4m3_half_to_f32(uint8_t x) {
     return f;
 }
 
+/*
+ * E4M3 ("float8_e4m3fn"), the 8-bit float of FP8 checkpoints (2026-11-29):
+ * sign bit 7, exponent bits 3..6 (bias 7), mantissa bits 0..2, no
+ * infinities; exponent 15 with mantissa 7 (0x7F, 0xFF) is NaN. Exact for
+ * every input, as torch's float8_e4m3fn -> float32.
+ */
+static inline float tn_e4m3_to_f32(uint8_t x) {
+    const uint32_t s = (uint32_t)(x & 0x80u) << 24, e = (x >> 3) & 0xFu, m = x & 0x7u;
+    uint32_t bits;
+    if (e == 15 && m == 7) {
+        bits = s | 0x7FC00000u;
+    } else if (e == 0) {
+        float f = (float)m * 0x1p-9f;    /* subnormal: m * 2^-9 */
+        memcpy(&bits, &f, 4);
+        bits |= s;
+    } else {
+        bits = s | ((e + 120u) << 23) | (m << 20);   /* (1 + m/8) * 2^(e-7) */
+    }
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
 #endif /* TN_CORE_FP8_H */
