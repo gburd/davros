@@ -151,8 +151,9 @@ against master's greedy text and with 4 concurrent requests, nothing more. The o
 - Disk KV checkpoints (`--kv-disk-dir`, `--kv-disk-mb`) that survive restarts, so a long
   conversation's next turn skips its prefill; the REPL keeps the conversation, with `/clear`,
   `/save NAME` and `/load NAME`
-- `--model` takes a Hugging Face directory (safetensors + `config.json` + `tokenizer.json`)
-  as well as a GGUF; it loads as the GGUF llama.cpp's converter writes, with identical output
+- `--model` takes a Hugging Face directory (safetensors + `config.json` + `tokenizer.json`),
+  including AWQ, GPTQ and FP8 checkpoints, as well as a GGUF; it loads as the GGUF llama.cpp's
+  converter writes, with identical output
 - `davros --quantize in.gguf out.gguf --type Q4_K_M` (and `--imatrix-collect`), byte-identical to
   `llama-quantize`: [docs/QUANTIZE.md](docs/QUANTIZE.md)
 - `--fit auto` (or `--fit 6GB`): quantize a high-precision model at load to fit the host, per

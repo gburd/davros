@@ -134,8 +134,8 @@ report §2.1) or plan item that adds it.
 | Jina, NeoBERT, EuroBERT encoders | refused | 5.13 (XLM-R done 2026-11-26) |
 | Vision-language (Qwen2.5/3-VL, Gemma 3, Pixtral, LLaVA via `mmproj`) | only the old vision path, which has to be rewritten | B21 |
 | Whisper and audio models | no | B22 |
-| Safetensors and Hugging Face checkpoints, FP8, AWQ, GPTQ, NVFP4 | no; GGUF only | 5.10 |
-| GGUF quants without a fused kernel (IQ* except IQ2_XXS, BF16 weights) | load as F32 copies (4–8× the memory); Q4_0, Q4_1, Q5_K, Q3_K and Q2_K run natively since 2026-11-21 (Qwen2.5-0.5B Q4_0 on floki 38 → 134 tok/s) | B23 |
+| NVFP4 checkpoints; FP8 and 4-bit kernels (FP8 loads as F16, AWQ/GPTQ as Q4_0/Q5_0/Q8_0); AWQ/GPTQ MoE experts | no (Hugging Face directories, FP8, AWQ and GPTQ load since 2026-11-30) | 5.10 |
+| GGUF quants without a fused kernel (IQ* except IQ2_XXS) | load as F32 copies (4–8× the memory); BF16 stays BF16 since 2026-11-30 (DeepSeek-V2 attention still widens it); Q4_0, Q4_1, Q5_K, Q3_K and Q2_K run natively since 2026-11-21 (Qwen2.5-0.5B Q4_0 on floki 38 → 134 tok/s) | B23 |
 | ARM | NEON dotprod kernels for every legacy and k-quant since 2026-11-21 (wixa Qwen2.5-0.5B Q4_0 11 → 63 tok/s) | i8mm/SVE |
 | On the GPU: shared-expert MoE (DeepSeek), MLA, Qwen3.5, Mamba, IQ quants, the 2026-11-20 families (Gemma, Phi, GPT-OSS) | refused by `vk_model_supported` (dense F32/F16/Q8_0/Q4_K/Q6_K, and Q4_0/Q4_1/Q5_x/Q3_K/Q2_K converted to Q8_0 at upload; Qwen3 and routed-expert MoE run) | 5.2 |
 
@@ -639,6 +639,10 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     data mode; e2e_gpu_split on CUDA fails 12/14 on one T4 on master (the CUDA prompt-attention
     kernel rounds by prompt grouping; passes with `DAVROS_CU_ATTN_ROWS=0`), and the T4 matrix has
     no CUDA build to see it.)
+    (**2026-11-30**, w7-formats review: on the CPU, F16 and BF16 projections run a 4-chain
+    single-row kernel at one row and `tn_vec_dot` order in batched steps, so their last bits depend
+    on whether a request shares its step; BF16 GGUFs ran as F32 copies, which are invariant, until
+    w7-formats. No greedy text changed in 36 prompts on three BF16 models.)
 19. **TLS** with `xtc_tls`, when the owner puts it in scope (decision 2026-11-08). (S)
     (**done 2026-11-22**: `--tls-cert`/`--tls-key`, TLS 1.2 and 1.3, SSE over TLS, the handshake
     on the request fiber under `--client-timeout`; about 0.57 ms per handshake on floki, no c16
@@ -926,8 +930,10 @@ and a placement planner decides which device runs which layers and which rows.
     `tokenizer.json`) as the GGUF llama.cpp's converter writes, header and tensor bytes equal on 12
     pairs and identical output: llama, mistral, mixtral, qwen2, qwen3, qwen3_moe, gemma2, gemma3,
     phi3, gpt_oss (MXFP4 repacked), bert, nomic_bert; also under `--serve-model` and `--models-dir`;
-    a pre-tokenizer pipeline davros does not reproduce exactly is refused. Open: FP8, AWQ, GPTQ,
-    BF16 kept as BF16 or F16 in memory instead of F32.)
+    a pre-tokenizer pipeline davros does not reproduce exactly is refused. (**2026-11-30**: AWQ,
+    GPTQ (act-order included) and FP8 checkpoints load, repacked at load as Q4_0/Q5_0/Q8_0 and F16;
+    BF16 stays BF16 ([report](reports/formats-2026-11-30.md)). Open: FP8 kernels (CPU, sm_89),
+    native 4-bit on CUDA, AWQ/GPTQ MoE experts, NVFP4.))
 11. **Quantization tooling:** importance-matrix collection and a quantizer for
     mixed-precision recipes (ds4 §4.20, llama.cpp `llama-quantize`). (M, after 5.10)
     Folded into 5.12.
