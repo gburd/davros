@@ -849,16 +849,28 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
         const char *eq = getenv("DAVROS_VK_Q8MM");
         if (eq ? eq[0] == '1' : !vk_has_coopmat(vk)) {
             uint32_t q8mm[4] = { LOCAL, Q8MM_BM, Q8MM_BN, Q8MM_KB };
-            const char *et = getenv("DAVROS_VK_Q8MM_TILE");   /* "BM,BN,KB", for tuning */
-            if (et && sscanf(et, "%u,%u,%u", &q8mm[1], &q8mm[2], &q8mm[3]) != 3) {
+            /* "BM,BN,KB", for tuning: BM and BN multiples of 16 (the
+             * thread layout), KB at least 1; anything else keeps the
+             * default, as a parse failure does. */
+            const char *et = getenv("DAVROS_VK_Q8MM_TILE");
+            if (et && (sscanf(et, "%u,%u,%u", &q8mm[1], &q8mm[2], &q8mm[3]) != 3 || q8mm[1] == 0 ||
+                       q8mm[1] % 16 || q8mm[2] == 0 || q8mm[2] % 16 || q8mm[3] == 0)) {
                 q8mm[1] = Q8MM_BM; q8mm[2] = Q8MM_BN; q8mm[3] = Q8MM_KB;
             }
-            m->q8mm_bm = q8mm[1];
-            m->q8mm_bn = q8mm[2];
-            m->p_matmul_q8 = vk_pipe_new(vk, VKS_MATMUL_Q8, VKS_MATMUL_Q8_LEN, 48, q8mm, 4);
-            vk_pipe_set_name(m->p_matmul_q8, "matmul_q8");
-            if (!m->p_matmul_q8) FAIL("could not create the integer-dot pipelines");
-            if (!getenv("DAVROS_VK_MV_Q8_ROWS") && m->mv_rows_q8 > MVQ_ROWS_Q8MM) m->mv_rows_q8 = MVQ_ROWS_Q8MM;
+            /* matmul_q8.comp's shared arrays: Wq, Xq (16 bytes per block
+             * half and row, plus a padding row) and Ws, Xs. Without room
+             * for them the f32/f16 matmuls take its steps. */
+            size_t q8mm_shared = (size_t)q8mm[3] * 2 * 16 * (q8mm[1] + 1 + q8mm[2] + 1) +
+                                 (size_t)q8mm[3] * 4 * (q8mm[1] + q8mm[2]);
+            if (q8mm_shared <= vk_shared_bytes(vk)) {
+                m->q8mm_bm = q8mm[1];
+                m->q8mm_bn = q8mm[2];
+                m->p_matmul_q8 = vk_pipe_new(vk, VKS_MATMUL_Q8, VKS_MATMUL_Q8_LEN, 48, q8mm, 4);
+                vk_pipe_set_name(m->p_matmul_q8, "matmul_q8");
+                if (!m->p_matmul_q8) FAIL("could not create the integer-dot pipelines");
+                if (!getenv("DAVROS_VK_MV_Q8_ROWS") && m->mv_rows_q8 > MVQ_ROWS_Q8MM)
+                    m->mv_rows_q8 = MVQ_ROWS_Q8MM;
+            }
         }
     }
     if (vk_has_coopmat(vk)) {
