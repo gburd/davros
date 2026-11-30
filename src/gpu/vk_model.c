@@ -1782,12 +1782,18 @@ int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const 
     return vk_model_forward_begin_x(m, tokens, NULL, pos, slot, want, n, fence_fd);
 }
 
+/* How long the MoE split's device thread polls a segment's fence before
+ * it blocks (vk_submit_wait_spin): a decode segment (one layer's attention)
+ * takes about 0.3 ms on an RTX 3070 Ti, a 256-row prompt segment a few. */
+#define SPLIT_SPIN_NS 20000000LL
+
 /* A step of a MoE split part (m->host): one segment per host layer, each
- * submitted and waited for on this thread, then the host's FFN of that
- * layer on the rows read back (DvHostFfn.run, in place) and written to
- * meta for the next segment; the last segment (the layers after the last
- * host layer, and the head) is submitted as any step and its fence
- * returned. Segments are recorded every time (they are short).
+ * submitted and waited for on this thread (polling its fence), then the
+ * host's FFN of that layer on the rows read back (DvHostFfn.run, in
+ * place) and written to meta for the next segment; the last segment (the
+ * layers after the last host layer, and the head) is submitted as any step
+ * and its fence returned. Segments are recorded every time (they are
+ * short).
  * shortcut: the GPU idles while the host runs the experts and the host
  * while the GPU runs attention; two groups interleaved would overlap them
  * (docs/design/moe-split.md), worth it when attention is a larger share. */
@@ -1799,7 +1805,8 @@ static int forward_split(VkModel *m, int n, const unsigned char *want, int split
         if (vk_begin(m->vk) != 0) return -1;
         nw = record_step(m, n, want, split, chunk, pos_addr, slot_addr, from, &stop);
         if (stop < 0) break;
-        if (vk_submit_wait(m->vk) != 0 || m->host->run(m->host->ud, m->l0 + stop, xh, n) != 0) return -1;
+        if (vk_submit_wait_spin(m->vk, SPLIT_SPIN_NS) != 0 || m->host->run(m->host->ud, m->l0 + stop, xh, n) != 0)
+            return -1;
         memcpy(xin, xh, (size_t)n * m->dim * 4);
         from = stop + 1;
     }

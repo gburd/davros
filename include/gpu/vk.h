@@ -124,6 +124,11 @@ void vk_dispatch(VkCtx *c, const VkPipe *p, const void *push, uint32_t gx, uint3
 void vk_barrier(VkCtx *c);
 void vk_copy(VkCtx *c, const VkBuf *src, size_t src_off, VkBuf *dst, size_t dst_off, size_t bytes);
 int  vk_submit_wait(VkCtx *c);              /* returns 0, or -1 on device loss / timeout */
+/* vk_submit_wait that polls the fence for up to spin_ns before blocking
+ * in vkWaitForFences. For short submits a thread waits for in a loop (the
+ * MoE split's per-layer segments): NVIDIA's blocking wait took about 10 ms
+ * to return for a 0.3 ms segment (floki, RTX 3070 Ti, driver 595). */
+int  vk_submit_wait_spin(VkCtx *c, long long spin_ns);
 
 /* Submit without waiting (2026-11-12). With SYNC_FD fence export
  * (vk_has_fence_fd) *fence_fd is a sync_file that becomes readable when the

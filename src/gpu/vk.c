@@ -910,6 +910,16 @@ int vk_submit_wait(VkCtx *c) {
     return r == VK_SUCCESS ? 0 : -1;
 }
 
+int vk_submit_wait_spin(VkCtx *c, long long spin_ns) {
+    if (submit(c) != 0) return -1;
+    VkResult r = VK_NOT_READY;
+    for (double t0 = now_ns(); r == VK_NOT_READY && now_ns() - t0 < (double)spin_ns;)
+        r = vkGetFenceStatus(c->dev, c->fence);
+    if (r == VK_NOT_READY) r = vkWaitForFences(c->dev, 1, &c->fence, VK_TRUE, 60ull * 1000 * 1000 * 1000);
+    if (r == VK_SUCCESS) collect_profile(c);
+    return r == VK_SUCCESS ? 0 : -1;
+}
+
 int vk_has_fence_fd(const VkCtx *c) {
 #if VK_FENCE_WAITER
     if (c && c->waiter_on) return 1;
