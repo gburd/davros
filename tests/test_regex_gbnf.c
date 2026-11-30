@@ -65,6 +65,10 @@ static void regex_matches(void) {
     /* Python's octal escapes and its {,n}. */
     check("\\012|\\01x|[\\101]", L("\n", "\x01x", "A"), L("12", "\n12"));
     check("a{,2}b{,}", L("", "aa", "abbb"), L("aaa", "a{,2}"));
+    check("[a\\-z]", L("a", "-", "z"), L("m"));
+    check("[\\^a]", L("^", "a"), L("b"));
+    check("[\\\\\"]x\\\\", L("\\x\\", "\"x\\"), L("ax\\"));
+    check("a\\$", L("a$"), L("a"));
 }
 
 static void refused(const char *pattern, const char *want) {
@@ -96,16 +100,22 @@ static void regex_refusals(void) {
     refused("\\q", "escape \\q");
     refused("a{1}{2}", "quantifier on a quantifier");
     refused("\\400", "above \\377");
+    char deep[2 * (REGEX_MAX_DEPTH + 1) + 2], *q = deep;
+    for (int i = 0; i <= REGEX_MAX_DEPTH; i++) *q++ = '(';
+    *q++ = 'a';
+    for (int i = 0; i <= REGEX_MAX_DEPTH; i++) *q++ = ')';
+    *q = '\0';
+    refused(deep, "nested more than 64");
 }
 
 static void choices(void) {
-    const char *list[] = { "positive", "negative", "say \"hi\"", "caf\xc3\xa9", "" };
+    const char *list[] = { "positive", "negative", "say \"hi\"", "caf\xc3\xa9", "", "c\\d" };
     char err[128];
-    char *text = choice_to_gbnf(list, 5, err, sizeof(err));
-    TEST_ASSERT(text != NULL, "five choices convert");
+    char *text = choice_to_gbnf(list, 6, err, sizeof(err));
+    TEST_ASSERT(text != NULL, "six choices convert");
     GbnfGrammar *g = text ? gbnf_compile(text, err, sizeof(err)) : NULL;
     TEST_ASSERT(g != NULL, "and compile");
-    for (int i = 0; g && i < 5; i++) TEST_ASSERT_EQ(whole(g, list[i]), 1, "each choice is accepted");
+    for (int i = 0; g && i < 6; i++) TEST_ASSERT_EQ(whole(g, list[i]), 1, "each choice is accepted");
     TEST_ASSERT(g && whole(g, "pos") == 0 && whole(g, "positive!") == 0 && whole(g, "neutral") == 0,
                 "a prefix, a longer string and another word are not");
     gbnf_free(g);
