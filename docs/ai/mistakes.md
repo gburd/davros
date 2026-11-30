@@ -5,6 +5,19 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-30.
 
+### 2026-11-30 — a 1-byte GPT-OSS expert bias was read as 2-byte BF16 (wip/w7-formats review)
+
+- `gate_up_bias_add` (hf_config.c) read `mlp.experts.gate_up_proj_bias` through `elem_f32`,
+  which takes every dtype other than F32 and F16 for BF16. A U8 bias (and, on this branch,
+  F8_E4M3) was read at twice its size: a 32 MiB one last in its shard crashed with SIGSEGV (ASan:
+  `elem_f32 <- gate_up_bias_add`). Present on master for U8. `all_zero()`, new on the branch,
+  used the same reader and took a 1-byte AWQ bias for AutoGPTQ's zero bias.
+- Fix: `is_float_dtype()` (F32, F16, BF16); `gate_up_bias_add` refuses anything else with a
+  message, and `all_zero` answers 0 for it, so `add_tensor`'s dtype checks refuse the tensor.
+  `test_gpt_oss_mxfp4` loads a U8 and an F8_E4M3 bias.
+- Prevention: a helper that reads elements by dtype names the dtypes it handles and is called
+  only after a check for them; a new safetensors dtype means reading every `elem_f32` caller.
+
 ### 2026-11-30 — an FP8 linear with no inputs divided by zero at load (wip/w7-formats review)
 
 - A Hugging Face directory whose FP8 weight had shape `[4, 0]` with one scale per output (fp8's

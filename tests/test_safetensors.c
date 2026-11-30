@@ -454,6 +454,30 @@ static void test_gpt_oss_mxfp4(void) {
     TEST_ASSERT(ud && ud[0] == 127, "up: the odd row's scale");
     TEST_ASSERT_EQ(gguf_meta_u32(h, "general.file_type", 0), 38u, "file_type MXFP4");
     src_model_close(m);
+
+    /* A 1-byte gate_up_proj_bias (U8, F8_E4M3), last in the file, is refused:
+     * it was read as 2-byte BF16, past its own bytes. */
+    static const char *const one_byte[2] = { "U8", "F8_E4M3" };
+    for (int i = 0; i < 2; i++) {
+        char json[640];
+        snprintf(json, sizeof(json),
+                 "{\"model.layers.0.mlp.experts.gate_up_proj_blocks\":{\"dtype\":\"U8\","
+                 "\"shape\":[1,2,1,16],\"data_offsets\":[0,32]},"
+                 "\"model.layers.0.mlp.experts.gate_up_proj_scales\":{\"dtype\":\"U8\","
+                 "\"shape\":[1,2,1],\"data_offsets\":[32,34]},"
+                 "\"model.layers.0.mlp.experts.gate_up_proj_bias\":{\"dtype\":\"%s\","
+                 "\"shape\":[1,2],\"data_offsets\":[34,36]}}",
+                 one_byte[i]);
+        uint8_t data2[sizeof(data) + 2];
+        memcpy(data2, data, sizeof(data));
+        data2[sizeof(data)] = data2[sizeof(data) + 1] = 1;
+        b = st_bytes(json, data2, sizeof(data2), &n);
+        write_file(dir, "model.safetensors", b, n);
+        free(b);
+        m = NULL;
+        TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, one_byte[i]);
+        src_model_close(m);
+    }
 }
 
 /* ── AWQ and GPTQ linears (2026-11-29) ───────────────────────────────────── */

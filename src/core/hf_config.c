@@ -285,6 +285,12 @@ static int hf_tensor_name(const char *hf, int family, char *out, size_t cap) {
 
 /* ── Element conversion ──────────────────────────────────────────────────── */
 
+/* 1 for the dtypes elem_f32 reads: F32, F16 and BF16. Any other (U8, I32,
+ * I64, F8_E4M3) has another element size, so elem_f32 would misread it. */
+static int is_float_dtype(int dtype) {
+    return dtype == GGUF_TYPE_F32 || dtype == GGUF_TYPE_F16 || dtype == GGUF_TYPE_BF16;
+}
+
 static float elem_f32(const void *data, int dtype, size_t i) {
     const uint8_t *b = (const uint8_t *)data;
     if (dtype == GGUF_TYPE_F32) {
@@ -889,6 +895,10 @@ static TernaryError mxfp4_add(SrcModel *m, const char *name, const StEntry *bl, 
 
 /* gate_up_proj_bias [E, 2*ff] -> gate (even columns) and up (odd), F32. */
 static TernaryError gate_up_bias_add(SrcModel *m, int l, const StEntry *e) {
+    if (!is_float_dtype(e->dtype)) {
+        fprintf(stderr, "[hf] %s: an expert bias must be F32, F16 or BF16\n", e->name);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
     if (e->n_dims != 2 || e->shape[1] % 2 != 0) return TN_ERR_INVALID_WEIGHTS;
     const uint64_t ne = e->shape[0], ff = e->shape[1] / 2;
     static const char *const names[2] = { "ffn_gate_exps.bias", "ffn_up_exps.bias" };
@@ -985,8 +995,9 @@ static const StEntry *quant_part(const SrcModel *m, const char *base, const char
     return shard_find(m, n);
 }
 
-/* 1 when every element of an F16/BF16/F32 tensor is zero. */
+/* 1 when e is an F16/BF16/F32 tensor whose every element is zero. */
 static int all_zero(const StEntry *e) {
+    if (!is_float_dtype(e->dtype)) return 0;
     const size_t n = e->size_bytes / dtype_size(e->dtype);
     for (size_t i = 0; i < n; i++)
         if (elem_f32(e->data, e->dtype, i) != 0.0f) return 0;
@@ -1006,7 +1017,7 @@ static int quant_tensor(SrcModel *m, const StEntry *e, const HfShape *s, Ternary
         quant_base(e, ".g_idx", base, sizeof(base)))
         return quant_part(m, base, ".qweight") != NULL;
     if (quant_base(e, ".bias", base, sizeof(base)))
-        return e->dtype != GGUF_TYPE_I32 && quant_part(m, base, ".qweight") && all_zero(e);
+        return quant_part(m, base, ".qweight") && all_zero(e);
     if (!quant_base(e, ".qweight", base, sizeof(base))) return 0;
     snprintf(hname, sizeof(hname), "%s.weight", base);
     if (hf_tensor_name(hname, s->arch->family, gname, sizeof(gname)) != 1) {
