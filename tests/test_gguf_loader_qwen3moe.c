@@ -749,12 +749,9 @@ static void test_tables_past_vocab_load(void) {
     ok = ok && moe_weights_alloc(&w, &cfg, &mc) == TN_OK;
     int moe_ok = ok;
     ok = ok && weights_from_gguf(&w, &cfg, hdr, &store) == TN_OK;
-    /* row 1, element 0 of token_embd is 0.1 + 8 * 0.01 (fill base + i * 0.01), in BF16 */
+    /* row 1, element 0 of token_embd is 0.1 + 8 * 0.01 (fill base + i * 0.01) */
     float e = 0.0f;
-    if (ok && w.token_embedding_table) {
-        uint32_t u = (uint32_t)w.token_embedding_table[T_DIM] << 16;
-        memcpy(&e, &u, 4);
-    }
+    if (ok && w.embd_f32) e = w.embd_f32[T_DIM];
     if (!ok) FAIL("tables_past_vocab_load", "token_embd/output.weight with rows > vocab_size refused");
     else if (fabsf(e - 0.18f) > 1e-3f) FAIL("tables_past_vocab_load", "embedding row 1 has the wrong values");
     else PASS("tables_past_vocab_load");

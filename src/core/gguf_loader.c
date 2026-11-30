@@ -1501,14 +1501,43 @@ static int classifier_keep_raw(TransformerWeights *w, const Config *cfg,
     return 1;
 }
 
-/* ── Shared dense-BF16 embedding + output.weight loader ──────────────────
- * Common to deepseek2 and qwen3moe (both dequant-then-BF16, unlike qwen35's
- * zero-copy-raw-Q2_0 embedding path). Extracted out of weights_from_gguf()'s
- * former inline deepseek2-only block so qwen3moe can reuse it verbatim
- * rather than duplicating ~35 lines. */
+/* A BF16 copy (truncated, as the other BF16 heads are) of n values: f32
+ * when the table was decoded, else t's own, decoded one row of dim at a
+ * time. The tied head when no kernel runs the table's own type. */
+static tn_u16 *bf16_table(const float *f32, const GGUFTensor *t, size_t n, int dim,
+                          GGUFWeightStore *store) {
+    tn_u16 *b = (tn_u16 *)malloc(n * sizeof(tn_u16));
+    float *row = f32 ? NULL : (float *)malloc((size_t)dim * sizeof(float));
+    if (!b || (!f32 && !row)) { free(b); free(row); return NULL; }
+    const size_t rb = gguf_row_bytes(t->type, (size_t)dim);
+    for (size_t r = 0; r < n / (size_t)dim; r++) {
+        const float *src = f32 ? f32 + r * (size_t)dim : row;
+        if (!f32) gguf_dequant(row, (const uint8_t *)t->data + r * rb, (int)t->type, (size_t)dim);
+        for (int i = 0; i < dim; i++) {
+            uint32_t bits; memcpy(&bits, &src[i], 4);
+            b[r * (size_t)dim + (size_t)i] = (tn_u16)(bits >> 16);
+        }
+    }
+    free(row);
+    if (store_add(store, b) != 0) { free(b); return NULL; }
+    return b;
+}
+
+/* ── Token embedding and head of the MoE-family loaders ─────────────────
+ * deepseek2, qwen3moe, mamba and qwen35 (other than PrismML's Q2_0). The
+ * lookup reads the file's values, as llama.cpp's get_rows does: with
+ * raw_lookup the table stays in the file (embd_raw) and each token decodes
+ * its row, else it is decoded to F32 once (embd_f32). The head is
+ * output.weight, the tied table in its own type when a kernel runs it
+ * (classifier_keep_raw), or else a BF16 copy of the table, built only then.
+ *
+ * NB: raw_lookup only for architectures no GPU module runs: the modules'
+ * embedding reads embd_f32 or the BF16 table (DvHost.embed_token). Qwen3.5's
+ * 248320-row tables took 3 bytes per weight as F32 + BF16 next to the file's
+ * Q8_0 or Q6_K one, which is the head (2026-11-30 review). */
 static TernaryError load_bf16_embedding_and_output(
         TransformerWeights *w, const Config *cfg, const GGUFHeader *hdr,
-        GGUFWeightStore *store) {
+        GGUFWeightStore *store, int raw_lookup) {
     const GGUFTensor *temb = gguf_find_tensor(hdr, "token_embd.weight");
     if (!temb) {
         fprintf(stderr, "[gguf_loader] missing 'token_embd.weight'\n");
@@ -1517,19 +1546,13 @@ static TernaryError load_bf16_embedding_and_output(
     if (!tensor_table_ok(temb, (uint64_t)cfg->dim, (uint64_t)cfg->vocab_size))
         return TN_ERR_INVALID_WEIGHTS;
     size_t n_emb = (size_t)cfg->vocab_size * (size_t)cfg->dim;
-    float *ftmp = tensor_decode_f32(temb, n_emb, store);
-    if (!ftmp) return TN_ERR_INVALID_WEIGHTS;
-    tn_u16 *ebuf = (tn_u16 *)malloc(n_emb * sizeof(tn_u16));
-    if (!ebuf) return TN_ERR_OOM;
-    for (size_t i = 0; i < n_emb; i++) {
-        uint32_t bits; memcpy(&bits, &ftmp[i], 4);
-        ebuf[i] = (tn_u16)(bits >> 16);
+    if (raw_lookup && gguf_row_bytes(temb->type, (size_t)cfg->dim) != 0) {
+        w->embd_raw      = temb->data;
+        w->embd_raw_type = (int)temb->type;
+    } else {
+        w->embd_f32 = tensor_decode_f32(temb, n_emb, store);
+        if (!w->embd_f32) return TN_ERR_INVALID_WEIGHTS;
     }
-    if (store_add(store, ebuf) != 0) { free(ebuf); return TN_ERR_OOM; }
-    w->token_embedding_table = ebuf;
-    /* The lookup reads the decoded F32 rows, as llama.cpp's get_rows does
-     * (ftmp is in the store either way); the BF16 copy is the tied head. */
-    w->embd_f32 = ftmp;
 
     const GGUFTensor *toutw = gguf_find_tensor(hdr, "output.weight");
     if (toutw && !tensor_table_ok(toutw, (uint64_t)cfg->dim, (uint64_t)cfg->vocab_size))
@@ -1552,6 +1575,8 @@ static TernaryError load_bf16_embedding_and_output(
          * tables) runs as it is, as llama.cpp runs it, not as BF16. */
         w->wcls = NULL;
     } else {
+        w->token_embedding_table = bf16_table(w->embd_f32, temb, n_emb, cfg->dim, store);
+        if (!w->token_embedding_table) return TN_ERR_OOM;
         w->wcls = w->token_embedding_table;
     }
     return TN_OK;
@@ -2103,7 +2128,7 @@ static TernaryError weights_from_gguf_qwen35(
     if (temb->type == GGUF_TYPE_Q2_0 && temb->q2_0_group == 128) {
         te = q35_q2_0_tables(w, cfg, hdr, store);
     } else {
-        te = load_bf16_embedding_and_output(w, cfg, hdr, store);
+        te = load_bf16_embedding_and_output(w, cfg, hdr, store, 1);
         if (te == TN_OK) weights_build_classifier_quant(w, cfg);
     }
     if (te != TN_OK) return te;
@@ -2255,7 +2280,7 @@ static TernaryError mamba_load_proj(const GGUFHeader *hdr, GGUFWeightStore *stor
 static TernaryError weights_from_gguf_mamba(TransformerWeights *w, const Config *cfg,
                                             const GGUFHeader *hdr, const MoEConfig *mc,
                                             GGUFWeightStore *store) {
-    TernaryError e = load_bf16_embedding_and_output(w, cfg, hdr, store);
+    TernaryError e = load_bf16_embedding_and_output(w, cfg, hdr, store, 1);
     if (e != TN_OK) return e;
     w->rms_final_weight = norm_to_f32(hdr, "output_norm.weight", (size_t)cfg->dim, store);
     if (!w->rms_final_weight) return TN_ERR_INVALID_WEIGHTS;
@@ -3055,7 +3080,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         TernaryError e = moe_config_from_gguf(&mc, hdr);
         if (e != TN_OK) return e;
 
-        TernaryError ee = load_bf16_embedding_and_output(w, cfg, hdr, store);
+        TernaryError ee = load_bf16_embedding_and_output(w, cfg, hdr, store, 1);
         if (ee != TN_OK) return ee;
 
         TernaryError e2 = weights_from_gguf_deepseek2(w, cfg, hdr, &mc, store);
@@ -3100,7 +3125,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         TernaryError e = moe_config_from_gguf(&mc, hdr);
         if (e != TN_OK) return e;
 
-        TernaryError ee = load_bf16_embedding_and_output(w, cfg, hdr, store);
+        TernaryError ee = load_bf16_embedding_and_output(w, cfg, hdr, store, 0);
         if (ee != TN_OK) return ee;
 
         TernaryError e2 = weights_from_gguf_qwen3moe(w, cfg, hdr, &mc, store);
@@ -3169,30 +3194,36 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         /* Gemma's tables hold 256k rows (2.4 GB as F32 for Gemma 2 2B): a
          * Q8_0 one stays in the file and is decoded one row per token, and
          * serves as the tied head as it is (classifier_keep_raw). */
-        /* GPT-OSS's (201k rows, its own output.weight) too. */
+        /* GPT-OSS's (201k rows, its own output.weight) too. Llama 4's
+         * (202048 rows; no GPU module runs it) in any type with a row size,
+         * not only Q8_0: a Q4_K or Q6_K table was an F32 copy. */
+        const int has_out = gguf_find_tensor(hdr, "output.weight") != NULL;
+        const int llama4_raw = strcmp(hdr->arch, "llama4") == 0 &&
+                               gguf_row_bytes(t->type, (size_t)dim) != 0 &&
+                               (has_out || classifier_keep_raw(w, cfg, t));
         const int gemma_raw = arch_wide_attention(hdr->arch) && t->type == GGUF_TYPE_Q8_0 &&
-                              dim % 32 == 0 &&
-                              (gguf_find_tensor(hdr, "output.weight") ||
-                               classifier_keep_raw(w, cfg, t));
-        if (gemma_raw) {
+                              dim % 32 == 0 && (has_out || classifier_keep_raw(w, cfg, t));
+        if (gemma_raw || llama4_raw) {
             w->embd_raw      = t->data;
             w->embd_raw_type = (int)t->type;
         } else if (t->type == GGUF_TYPE_BF16) {
             /* Zero-copy: BF16 is already uint16 layout, identical to tn_u16 */
             w->token_embedding_table = (tn_u16 *)t->data;
         } else if (t->type == GGUF_TYPE_F32) {
-            /* Convert F32 → BF16: keep upper 16 bits of IEEE 754 representation */
-            tn_u16 *buf = (tn_u16 *)malloc(n * sizeof(tn_u16));
-            if (!buf) return TN_ERR_OOM;
-            const float *src = (const float *)t->data;
-            for (size_t i = 0; i < n; i++) {
-                uint32_t bits; memcpy(&bits, &src[i], 4);
-                buf[i] = (tn_u16)(bits >> 16);
-            }
-            if (store_add(store, buf) != 0) { free(buf); return TN_ERR_OOM; }
-            w->token_embedding_table = buf;
             /* The lookup reads the file's F32 rows in the mapping (llama.cpp
-             * get_rows); the BF16 copy is the tied head. */
+             * get_rows), so its pages stay; a tied head gets a BF16 copy (the
+             * upper 16 bits). */
+            const float *src = (const float *)t->data;
+            if (!has_out) {
+                tn_u16 *buf = (tn_u16 *)malloc(n * sizeof(tn_u16));
+                if (!buf) return TN_ERR_OOM;
+                for (size_t i = 0; i < n; i++) {
+                    uint32_t bits; memcpy(&bits, &src[i], 4);
+                    buf[i] = (tn_u16)(bits >> 16);
+                }
+                if (store_add(store, buf) != 0) { free(buf); return TN_ERR_OOM; }
+                w->token_embedding_table = buf;
+            }
             w->embd_f32 = (float *)src;
         } else if (t->type == GGUF_TYPE_F16) {
             /* Dequant F16 → F32 → BF16 */
@@ -3233,8 +3264,10 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
 
             /* A tied Q8_0 table is the classifier as it is (classifier_keep_raw;
              * the mmap stays): no BF16 copy, and step 4, seeing no
-             * output.weight, leaves wcls NULL. */
-            if (gguf_find_tensor(hdr, "output.weight") || !classifier_keep_raw(w, cfg, t)) {
+             * output.weight, leaves wcls NULL. With an output.weight nothing
+             * reads a BF16 copy either. */
+            const int tied_raw = !has_out && classifier_keep_raw(w, cfg, t);
+            if (!has_out && !tied_raw) {
                 /* BF16 copy for classifier (wcls weight-tied) */
                 tn_u16 *buf = (tn_u16 *)malloc(n * sizeof(tn_u16));
                 if (!buf) return TN_ERR_OOM;
@@ -3244,8 +3277,8 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
                 }
                 if (store_add(store, buf) != 0) { free(buf); return TN_ERR_OOM; }
                 w->token_embedding_table = buf;
-                release_converted(t);
             }
+            if (!tied_raw) release_converted(t);
         } else {
             fprintf(stderr,
                 "[gguf_loader] unsupported embedding type %d ('%s')\n"
@@ -3561,7 +3594,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             } else {
                 /* Quantized types → F32 → BF16 */
                 float *ftmp = tensor_decode_f32(t, n, store);
-                if (!ftmp) { w->wcls = w->token_embedding_table; goto wcls_done; }
+                if (!ftmp) return TN_ERR_INVALID_WEIGHTS;
                 tn_u16 *buf = (tn_u16 *)malloc(n * sizeof(tn_u16));
                 if (!buf) return TN_ERR_OOM;
                 for (size_t i = 0; i < n; i++) {
@@ -3572,7 +3605,6 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
                 w->wcls = buf;
                 release_converted(t);
             }
-            wcls_done:;
         } else if (!w->wcls_raw) {
             w->wcls = w->token_embedding_table; /* weight-tied */
         }

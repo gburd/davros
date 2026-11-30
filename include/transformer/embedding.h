@@ -35,8 +35,9 @@ void embed_token(float *out, int token,
  */
 void embed_token_q2_0(float *out, int token, const void *embd_q2_0_raw, int dim);
 
-/* Row `token` of a [vocab][dim] table of GGUF type `type` (Q8_0, F16,
- * BF16, F32), decoded to F32 (2026-11-17). */
+/* Row `token` of a [vocab][dim] table of GGUF type `type`, decoded to F32
+ * (2026-11-17). NB: the loader keeps a table this way only when
+ * gguf_row_bytes(type, dim) sizes its rows. */
 void embed_token_raw(float *out, int token, const void *table, int type, int dim);
 
 #endif /* TN_EMBEDDING_H */

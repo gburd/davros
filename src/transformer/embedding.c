@@ -37,8 +37,7 @@ void embed_token(float *out, int token,
 }
 
 void embed_token_raw(float *out, int token, const void *table, int type, int dim) {
-    size_t row_bytes = type == GGUF_TYPE_Q8_0 ? (size_t)(dim / 32) * 34
-                     : type == GGUF_TYPE_F32  ? (size_t)dim * 4 : (size_t)dim * 2;
+    size_t row_bytes = gguf_row_bytes((GGUFType)type, (size_t)dim);
     const uint8_t *row = (const uint8_t *)table + (size_t)token * row_bytes;
     if (gguf_dequant(out, row, type, (size_t)dim) != 0) memset(out, 0, (size_t)dim * sizeof(float));
 }

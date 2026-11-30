@@ -241,4 +241,10 @@ const char *gguf_type_name(GGUFType t);
  */
 float gguf_type_bpe(GGUFType t);
 
+/* Bytes of one row of n weights of type t as a file stores it (the block
+ * table that sized every tensor), for the types gguf_dequant() decodes; 0
+ * for the others, for Q2_0 (its block layout is per tensor, q2_0_group),
+ * and when n is not a whole number of blocks. */
+size_t gguf_row_bytes(GGUFType t, size_t n);
+
 #endif /* TN_GGUF_READER_H */

@@ -631,6 +631,17 @@ float gguf_type_bpe(GGUFType t) {
     return (float)bs / (float)be;
 }
 
+size_t gguf_row_bytes(GGUFType t, size_t n) {
+    switch (t) {
+        case GGUF_TYPE_Q2_0: case GGUF_TYPE_I8:  case GGUF_TYPE_I16:
+        case GGUF_TYPE_I32:  case GGUF_TYPE_I64: case GGUF_TYPE_F64: return 0;
+        default: break;
+    }
+    const size_t be = gguf_block_elems(t), bs = gguf_block_size(t);
+    if (bs == 0 || n == 0 || n % be != 0) return 0;
+    return n / be * bs;
+}
+
 void gguf_header_free(GGUFHeader *hdr) {
     if (!hdr) return;
     /* Only GGUF_VAL_STRING metadata entries heap-allocate (parse_meta_entry

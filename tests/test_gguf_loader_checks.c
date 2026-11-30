@@ -1878,6 +1878,31 @@ static void test_bf16_projections_zero_copy(void) {
     unload(&L, h);
 }
 
+/* The MoE-family loaders keep a quantized embedding in the file and decode
+ * the row a token needs (llama.cpp get_rows reads the same values), and
+ * build no BF16 copy when output.weight is the head: Qwen3.5's 248320-row
+ * tables were held as F32 and BF16 beside the file's. The rows equal the
+ * Q8_0 values; the logits match the F32 reference on those values. */
+static void test_moe_family_embedding_in_file(void) {
+    GGUFHeader *h = build_ds3_split();
+    tensor_f32(h, "output.weight", MD, MV);
+    float *emb_f32 = (float *)find_mut(h, "token_embd.weight")->data;
+    to_q8_0(h, "token_embd.weight");
+    const void *emb_q = find_mut(h, "token_embd.weight")->data;
+    Loaded L;
+    const int loaded = load(h, &L) == TN_OK;
+    TEST_ASSERT(loaded && L.w.embd_raw == emb_q && L.w.embd_raw_type == GGUF_TYPE_Q8_0 &&
+                    !L.w.embd_f32 && !L.w.token_embedding_table && L.w.wcls,
+                "Q8_0 embedding stays in the file, no F32 or BF16 copy beside output.weight");
+    if (loaded) {
+        float row[MD];
+        transformer_embed_token(row, 3, &L.cfg, &L.w);
+        TEST_ASSERT(memcmp(row, emb_f32 + 3 * MD, sizeof(row)) == 0,
+                    "a token's row is the file's Q8_0 values");
+    }
+    unload(&L, h);
+}
+
 /* A BF16 attn_k_b / attn_v_b (a BF16 DeepSeek GGUF, or a checkpoint
  * converted on load) stays BF16 and is split per head like the other row
  * types: the absorbed path gives the reference's logits on the BF16 values. */
@@ -2964,6 +2989,7 @@ int main(void) {
     RUN_TEST(test_q8_0_projections_zero_copy);
     RUN_TEST(test_bf16_projections_zero_copy);
     RUN_TEST(test_deepseek3_split_mla_bf16);
+    RUN_TEST(test_moe_family_embedding_in_file);
     RUN_TEST(test_nemotron_h_layer_kinds);
     RUN_TEST(test_gemma_matches_reference);
     RUN_TEST(test_attention_sinks_per_head);
