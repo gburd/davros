@@ -1012,7 +1012,7 @@ static int all_zero(const StEntry *e) {
 static int quant_tensor(SrcModel *m, const StEntry *e, const HfShape *s, TernaryError *err) {
     char base[ST_MAX_NAME], gname[GGUF_MAX_KEY_LEN], hname[ST_MAX_NAME + 8];
     *err = TN_OK;
-    if (s->quant.method == HF_QUANT_NONE) return 0;
+    if (s->quant.method != HF_QUANT_AWQ && s->quant.method != HF_QUANT_GPTQ) return 0;
     if (quant_base(e, ".qzeros", base, sizeof(base)) || quant_base(e, ".scales", base, sizeof(base)) ||
         quant_base(e, ".g_idx", base, sizeof(base)))
         return quant_part(m, base, ".qweight") != NULL;

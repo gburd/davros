@@ -646,6 +646,20 @@ static void test_gptq(void) {
         TEST_ASSERT(ql_diff(d, want) == 0.0f, "GPTQ: blocks hold (q - z) * s exactly");
         src_model_close(m);
     }
+    /* GPTQ-shaped 8-bit tensors of one group under an fp8 config are not
+     * read as GPTQ (an FP8 config has no zero offset or group size). */
+    write_quant_config(dir, "{\"quant_method\":\"fp8\",\"weight_block_size\":[32,32]}");
+    const StT f[3] = {
+        { "model.layers.0.mlp.down_proj.qweight", "I32", 2, { QL_N / 4, QL_N }, qw,
+          sizeof(uint32_t) * QL_N / 4 * QL_N },
+        { "model.layers.0.mlp.down_proj.qzeros", "I32", 2, { 1, QL_N / 4 }, qz,
+          sizeof(uint32_t) * QL_N / 4 },
+        { "model.layers.0.mlp.down_proj.scales", "F16", 2, { 1, QL_N }, sc, sizeof(sc[0]) },
+    };
+    write_tensors(dir, f, 3);
+    SrcModel *m = NULL;
+    TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "qweight under an fp8 config refused");
+    src_model_close(m);
 }
 
 /* GPTQ act-order (desc_act; TinyLlama's GPTQ): g_idx mixes groups inside a
