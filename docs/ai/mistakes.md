@@ -5,6 +5,17 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-30.
 
+### 2026-11-30 — quantization_config values accepted outside the formats' own ranges (wip/w7-formats review)
+
+- `hf_quant_config` cast `bits` and `group_size` from `long` to `int` before checking them, so
+  `"bits": 4294967300` loaded as 4-bit, and for GPTQ any `group_size` below 1 (0, -2) meant "one
+  group", where only -1 does. `lin_open`'s shape checks kept memory safe; the config was still
+  malformed and taken silently.
+- Fix: both are checked as `long`: bits 4 or 8, group_size -1 or 1 to 2^20, anything else refused
+  with the values in the message. `test_gptq_act_order` loads four such configs.
+- Prevention: range-check a number from a file in the type it was parsed as, before any
+  narrowing cast.
+
 ### 2026-11-30 — a 1-byte GPT-OSS expert bias was read as 2-byte BF16 (wip/w7-formats review)
 
 - `gate_up_bias_add` (hf_config.c) read `mlp.experts.gate_up_proj_bias` through `elem_f32`,

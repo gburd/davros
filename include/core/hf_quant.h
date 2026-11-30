@@ -22,7 +22,7 @@ typedef enum { HF_QUANT_NONE = 0, HF_QUANT_AWQ, HF_QUANT_GPTQ, HF_QUANT_FP8 } Hf
 typedef struct {
     HfQuantMethod method;
     int bits;          /* 4 (AWQ, GPTQ) or 8 (GPTQ) */
-    int group_size;    /* inputs per group; <= 0: one group per output (GPTQ -1) */
+    int group_size;    /* inputs per group, 1 .. 2^20; -1: one group per output (GPTQ) */
     int zero_offset;   /* GPTQ "gptq" checkpoints store zero - 1: 1; AWQ: 0 */
     int block[2];      /* FP8: scale block (outputs, inputs); 0: per tensor or per channel */
 } HfQuant;

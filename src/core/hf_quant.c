@@ -135,8 +135,16 @@ TernaryError hf_quant_config(HfQuant *q, const JsonValue *cfg) {
     /* Other methods (GPT-OSS's mxfp4) are read from their tensors' dtypes. */
     if (!awq && !gptq) return TN_OK;
     q->method = awq ? HF_QUANT_AWQ : HF_QUANT_GPTQ;
-    q->bits = (int)qc_int(qc, "bits", 0);
-    q->group_size = (int)qc_int(qc, "group_size", -1);
+    /* Checked as read: an int cast first would wrap 2^32 + 4 to 4. GPTQ's
+     * "one group per output" is -1, and nothing else below 1. */
+    const long bits = qc_int(qc, "bits", 0), group = qc_int(qc, "group_size", -1);
+    if ((bits != 4 && bits != 8) || (group != -1 && (group < 1 || group > (1L << 20)))) {
+        fprintf(stderr, "[hf] quantization_config: bits %ld, group_size %ld; davros reads 4 or 8 "
+                        "bits and a group_size of -1 or 1 to 1048576\n", bits, group);
+        return TN_ERR_UNSUPPORTED;
+    }
+    q->bits = (int)bits;
+    q->group_size = (int)group;
     if (awq) {
         const JsonValue *ver = json_value_get(qc, "version");
         if ((ver && !str_eq_nocase(ver, "gemm")) || q->bits != 4 || q->group_size <= 0 ||
@@ -154,9 +162,9 @@ TernaryError hf_quant_config(HfQuant *q, const JsonValue *cfg) {
                         "(gptq and gptq_v2 are)\n", fmt->type == JV_STR ? fmt->s : "?");
         return TN_ERR_UNSUPPORTED;
     }
-    if ((q->bits != 4 && q->bits != 8) || (marlin && marlin->type == JV_BOOL && marlin->b)) {
-        fprintf(stderr, "[hf] quantization_config: davros reads 4- and 8-bit GPTQ checkpoints "
-                        "(not Marlin-packed ones); this one has bits %d\n", q->bits);
+    if (marlin && marlin->type == JV_BOOL && marlin->b) {
+        fprintf(stderr, "[hf] quantization_config: davros does not read Marlin-packed GPTQ "
+                        "checkpoints\n");
         return TN_ERR_UNSUPPORTED;
     }
     q->zero_offset = str_eq_nocase(fmt, "gptq_v2") ? 0 : 1;

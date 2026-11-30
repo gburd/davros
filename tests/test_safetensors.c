@@ -701,6 +701,22 @@ static void test_gptq_act_order(void) {
     m = NULL;
     TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, "g_idx past the groups refused");
     src_model_close(m);
+    gi[5] = (5 * 5 / 3) % 2;
+    /* Configs read as ints would wrap (2^32 + 4 is 4) or take any group
+     * size below 1 for GPTQ's -1. */
+    static const char *const bad_qc[] = {
+        "{\"quant_method\":\"gptq\",\"bits\":4294967300,\"group_size\":32}",
+        "{\"quant_method\":\"gptq\",\"bits\":4,\"group_size\":0}",
+        "{\"quant_method\":\"gptq\",\"bits\":4,\"group_size\":-2}",
+        "{\"quant_method\":\"gptq\",\"bits\":4,\"group_size\":4294967328}",
+    };
+    write_tensors(dir, t, 5);
+    for (size_t i = 0; i < sizeof(bad_qc) / sizeof(bad_qc[0]); i++) {
+        write_quant_config(dir, bad_qc[i]);
+        m = NULL;
+        TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m, bad_qc[i]);
+        src_model_close(m);
+    }
 }
 
 /* FP8: E4M3 weights times their scale, as F16. Qwen3/DeepSeek-V3 "fp8"
