@@ -222,6 +222,7 @@ void run_state_free(RunState *s) {
   tn_aligned_free(s->value_cache);
   tn_aligned_free(s->rope_freq);
   tn_aligned_free(s->mla_rope_freq);
+  tn_aligned_free(s->mla_kv_cache);
   tn_aligned_free(s->moe_dequant.p);
   tn_aligned_free(s->moe_gate.p);
   tn_aligned_free(s->moe_up.p);

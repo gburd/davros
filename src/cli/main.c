@@ -979,7 +979,8 @@ int main(int argc, char **argv) {
          * qwen3moe_value_cache, allocated below) — skip_kv_cache=true avoids a
          * multi-GB calloc+memset for those models' context. See
          * run_state_alloc_ex's header comment and docs/ai/mistakes.md. */
-        if (run_state_alloc_ex(s, &p, p.seq_len, mc.has_linear_attn || mc.has_qk_norm) != TN_OK) {
+        if (run_state_alloc_ex(s, &p, p.seq_len, mc.has_linear_attn || mc.has_qk_norm ||
+                                               mc.mla_absorbed) != TN_OK) {
             fprintf(stderr, "Failed to allocate RunState buffers.\n");
             free(s);
             if (mc.is_moe) moe_weights_free(&w, &mc);

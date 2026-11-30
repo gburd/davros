@@ -203,7 +203,8 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
      * run_state_alloc_ex's header comment and docs/ai/mistakes.md. */
     if (run_state_alloc_ex(out->state, &out->config, out->config.seq_len,
                             out->moe_config.has_linear_attn || out->moe_config.has_qk_norm ||
-                            out->moe_config.is_ssm || out->moe_config.is_nemotron_h) != TN_OK) {
+                            out->moe_config.is_ssm || out->moe_config.is_nemotron_h ||
+                            out->moe_config.mla_absorbed) != TN_OK) {
         fprintf(stderr, "Failed to allocate RunState buffers.\n");
         free(out->state);
         out->state = NULL;

@@ -264,6 +264,9 @@ static tn_i64 kv_bytes_per_token(const Config *cfg, const MoEConfig *mc, int kv_
       kvq_row_layout(KV_TYPE_I8, head_dim, &rb, &rs);
     row_bytes = (tn_i64)rb + (tn_i64)rs * (tn_i64)sizeof(float);
   }
+  /* Absorbed MLA keeps one F32 [latent | k_pe] row per layer (mla_attention.c). */
+  if (mc && mc->has_mla && mc->mla_absorbed)
+    return (tn_i64)cfg->n_layers * (tn_i64)(mc->kv_lora_rank + mc->qk_rope_head_dim) * 4;
   /* Nemotron-H keeps F32 K/V for its attention layers only (nemotron_h.c). */
   if (mc && mc->is_nemotron_h)
     return (tn_i64)mc->n_attn_layers * (tn_i64)cfg->n_kv_heads * (tn_i64)head_dim * 4 * 2;

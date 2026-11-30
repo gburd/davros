@@ -225,6 +225,16 @@ typedef struct {
     float   *mla_sq;             /* [n_layers] Q projection scale             */
     float   *mla_skv_a;          /* [n_layers] KV compress scale              */
     float   *mla_skv_b;          /* [n_layers] KV expand scale                */
+    /* Absorbed MLA (MoEConfig.mla_absorbed, 2026-11-29): mla_wq (or the
+     * query LoRA mla_wq_a, its norm and mla_wq_b), mla_wkv_a and wo zero-copy
+     * in the file's type, and per head the absorbed key k_b ([n_heads]
+     * [kv_lora_rank rows][qk_nope inner]) and value v_b ([n_heads][v_head
+     * rows][kv_lora_rank inner]). Types are WEIGHT_TYPE_* per layer; the
+     * output projection's is wo_type. NULL for every other model. */
+    tn_i8  **mla_wq_a, **mla_wq_b, **mla_wk_b, **mla_wv_b;
+    float  **mla_q_a_norm;
+    int     *mla_wq_type, *mla_wkv_a_type, *mla_wq_a_type, *mla_wq_b_type;
+    int     *mla_wk_b_type, *mla_wv_b_type;
 
     /* GGUF DeepSeek: routed expert weights kept in quantized form to avoid
      * dequantizing ~50 GB of expert data upfront. When has_expert_quant=true:

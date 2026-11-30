@@ -115,7 +115,8 @@ void qwen3moe_run_state_free(RunState *s, const Config *cfg) {
 TernaryError run_state_alloc_model(RunState *s, const Config *cfg, const MoEConfig *mc,
                                    int max_seq_len) {
     int wide = mc && mc->has_qk_norm, ssm = mc && mc->is_ssm;
-    TernaryError e = run_state_alloc_ex(s, cfg, max_seq_len, wide || ssm);
+    int latent = mc && mc->has_mla && mc->mla_absorbed;   /* own cache, mla_run_state_alloc */
+    TernaryError e = run_state_alloc_ex(s, cfg, max_seq_len, wide || ssm || latent);
     if (e != TN_OK) return e;
     if (wide) e = qwen3moe_run_state_alloc(s, cfg, mc, max_seq_len);
     else if (mc && mc->has_mla) e = mla_run_state_alloc(s, cfg, mc, max_seq_len);

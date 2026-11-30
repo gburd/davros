@@ -74,8 +74,23 @@ TernaryError moe_weights_alloc(TransformerWeights *w, const Config *cfg,
         w->mla_skv_a = (float  *)calloc(nl, sizeof(float));
         w->mla_skv_b = (float  *)calloc(nl, sizeof(float));
 
+        w->mla_wq_a     = (tn_i8 **)calloc(nl, sizeof(tn_i8 *));
+        w->mla_wq_b     = (tn_i8 **)calloc(nl, sizeof(tn_i8 *));
+        w->mla_wk_b     = (tn_i8 **)calloc(nl, sizeof(tn_i8 *));
+        w->mla_wv_b     = (tn_i8 **)calloc(nl, sizeof(tn_i8 *));
+        w->mla_q_a_norm = (float **)calloc(nl, sizeof(float *));
+        w->mla_wq_type    = (int *)calloc(nl, sizeof(int));
+        w->mla_wkv_a_type = (int *)calloc(nl, sizeof(int));
+        w->mla_wq_a_type  = (int *)calloc(nl, sizeof(int));
+        w->mla_wq_b_type  = (int *)calloc(nl, sizeof(int));
+        w->mla_wk_b_type  = (int *)calloc(nl, sizeof(int));
+        w->mla_wv_b_type  = (int *)calloc(nl, sizeof(int));
+
         if (!w->mla_wq || !w->mla_wkv_a || !w->mla_wkv_b ||
-            !w->mla_sq || !w->mla_skv_a || !w->mla_skv_b) {
+            !w->mla_sq || !w->mla_skv_a || !w->mla_skv_b || !w->mla_wq_a || !w->mla_wq_b ||
+            !w->mla_wk_b || !w->mla_wv_b || !w->mla_q_a_norm || !w->mla_wq_type ||
+            !w->mla_wkv_a_type || !w->mla_wq_a_type || !w->mla_wq_b_type ||
+            !w->mla_wk_b_type || !w->mla_wv_b_type) {
             moe_weights_free(w, mc);
             return TN_ERR_OOM;
         }
@@ -147,6 +162,17 @@ void moe_weights_free(TransformerWeights *w, const MoEConfig *mc) {
     if (w->mla_sq)    { free(w->mla_sq);     w->mla_sq    = NULL; }
     if (w->mla_skv_a) { free(w->mla_skv_a);  w->mla_skv_a = NULL; }
     if (w->mla_skv_b) { free(w->mla_skv_b);  w->mla_skv_b = NULL; }
+    free(w->mla_wq_a);       w->mla_wq_a = NULL;
+    free(w->mla_wq_b);       w->mla_wq_b = NULL;
+    free(w->mla_wk_b);       w->mla_wk_b = NULL;
+    free(w->mla_wv_b);       w->mla_wv_b = NULL;
+    free(w->mla_q_a_norm);   w->mla_q_a_norm = NULL;
+    free(w->mla_wq_type);    w->mla_wq_type = NULL;
+    free(w->mla_wkv_a_type); w->mla_wkv_a_type = NULL;
+    free(w->mla_wq_a_type);  w->mla_wq_a_type = NULL;
+    free(w->mla_wq_b_type);  w->mla_wq_b_type = NULL;
+    free(w->mla_wk_b_type);  w->mla_wk_b_type = NULL;
+    free(w->mla_wv_b_type);  w->mla_wv_b_type = NULL;
 }
 
 

@@ -16,8 +16,40 @@
 #include "core/run_state.h"
 #include "math/rope.h"
 #include "memory/aligned_alloc.h"
+#include "memory/safe_alloc.h"
 #include <stdlib.h>   /* malloc, free */
 #include <string.h>   /* memset */
+
+/* The legacy layout's shared RoPE key cache, [layer][pos * rope_dim]. */
+static TernaryError k_rope_cache_alloc(RunState *s, int n_layers, int rope_dim,
+                                       int max_seq_len) {
+    float **cache = (float **)malloc((size_t)n_layers * sizeof(float *));
+    if (!cache) return TN_ERR_OOM;
+    for (int l = 0; l < n_layers; l++) {
+        cache[l] = (float *)tn_aligned_calloc((size_t)max_seq_len * rope_dim, sizeof(float), 64);
+        if (!cache[l]) {
+            for (int i = 0; i < l; i++) tn_aligned_free(cache[i]);
+            free(cache);
+            return TN_ERR_OOM;
+        }
+    }
+    s->k_rope_cache = cache;
+    return TN_OK;
+}
+
+/* The absorbed layout's cache: one [normed latent | roped k_pe] row per
+ * layer and position (RunState.mla_kv_cache), in place of k_rope_cache and
+ * the generic K/V cache, which the caller does not allocate. */
+static TernaryError latent_cache_alloc(RunState *s, const MoEConfig *mc, int n_layers,
+                                       int max_seq_len) {
+    size_t rows, elems;
+    if (tn_size_mul_overflow((size_t)n_layers, (size_t)max_seq_len, &rows) ||
+        tn_size_mul_overflow(rows, (size_t)(mc->kv_lora_rank + mc->qk_rope_head_dim), &elems) ||
+        tn_alloc_too_large(elems, sizeof(float)))
+        return TN_ERR_OOM;
+    s->mla_kv_cache = (float *)tn_aligned_calloc(elems, sizeof(float), 64);
+    return s->mla_kv_cache ? TN_OK : TN_ERR_OOM;
+}
 
 TernaryError mla_run_state_alloc(RunState *s, const Config *cfg,
                                   const MoEConfig *mc, int max_seq_len) {
@@ -28,22 +60,9 @@ TernaryError mla_run_state_alloc(RunState *s, const Config *cfg,
 
     if (n_layers <= 0 || rope_dim <= 0 || max_seq_len <= 0) return TN_ERR_INVALID_WEIGHTS;
 
-    /* Allocate pointer array for k_rope_cache */
-    float **cache = (float **)malloc((size_t)n_layers * sizeof(float *));
-    if (!cache) return TN_ERR_OOM;
-
-    for (int l = 0; l < n_layers; l++) {
-        size_t elems = (size_t)max_seq_len * rope_dim;
-        cache[l] = (float *)tn_aligned_calloc(elems, sizeof(float), 64);
-        if (!cache[l]) {
-            /* Free what we already allocated */
-            for (int i = 0; i < l; i++) tn_aligned_free(cache[i]);
-            free(cache);
-            return TN_ERR_OOM;
-        }
-    }
-
-    s->k_rope_cache = cache;
+    TernaryError e = mc->mla_absorbed ? latent_cache_alloc(s, mc, n_layers, max_seq_len)
+                                      : k_rope_cache_alloc(s, n_layers, rope_dim, max_seq_len);
+    if (e != TN_OK) return e;
 
     /* Allocate and fill MLA RoPE frequency table.
      * Must use rope_dim (64) as the "head_dim" argument so that:
@@ -74,4 +93,6 @@ void mla_run_state_free(RunState *s, int n_layers) {
         tn_aligned_free(s->mla_rope_freq);
         s->mla_rope_freq = NULL;
     }
+    tn_aligned_free(s->mla_kv_cache);
+    s->mla_kv_cache = NULL;
 }

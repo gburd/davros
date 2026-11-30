@@ -62,6 +62,13 @@ typedef struct {
    * NULL for non-MLA models. Allocated by mla_run_state_alloc(). */
   float *mla_rope_freq;
 
+  /* Absorbed MLA (MoEConfig.mla_absorbed): one row per position and layer,
+   * [normed KV latent (kv_lora_rank) | roped k_pe (qk_rope_head_dim)]:
+   * mla_kv_cache[(layer * max_seq_len + pos) * (kv_lora_rank + qk_rope_head_dim)].
+   * Replaces k_rope_cache and the generic key/value cache for those models;
+   * NULL otherwise. Allocated by mla_run_state_alloc(). */
+  float *mla_kv_cache;
+
   /* Precomputed RoPE frequency table: freq[i] = 1/pow(10000, 2i/head_dim) */
   float *rope_freq;
   int rope_freq_len; /* head_dim / 2 */

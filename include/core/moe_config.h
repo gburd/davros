@@ -41,6 +41,12 @@ typedef struct {
     int  qk_nope_head_dim;    /* per-head non-positional Q/K dim, e.g. 128         */
     int  qk_rope_head_dim;    /* per-head RoPE positional dim, e.g. 64             */
     int  v_head_dim;          /* per-head value dim, e.g. 128                      */
+    /* MLA in the split layout of current llama.cpp conversions (2026-11-29,
+     * B14b): "<arch>.attention.key_length_mla" / "value_length_mla" present,
+     * attn_kv_b split per head into attn_k_b / attn_v_b, attention absorbed
+     * over a latent cache (mla_attention.c). 0 = the legacy attn_kv_b layout. */
+    int  mla_absorbed;
+    int  q_lora_rank;         /* query LoRA width (attn_q_a / attn_q_b), 0 = attn_q */
 
     /* Qwen3.5/3.6 hybrid Gated-DeltaNet + Gated-Attention fields.
      * has_linear_attn == 0 for ALL non-hybrid models → this code path is never

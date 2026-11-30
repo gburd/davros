@@ -16,6 +16,7 @@
 #include "transformer/encoder.h"
 #include "quant/rht.h"
 #include "quant/trellis.h"
+#include "transformer/dense_matmul_dispatch.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -376,17 +377,20 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
             return arch_refuse(arch, "mixture-of-experts layers are only supported for llama "
                                      "(Mixtral), deepseek2, qwen3moe and nemotron_h_moe");
     }
-    /* DeepSeek: only the legacy layout (one attn_q, unsplit attn_kv_b) is
-     * implemented (report §1.4). */
+    /* DeepSeek: the split layout of current conversions (key_length_mla,
+     * attn_k_b / attn_v_b, optional query LoRA) runs the absorbed MLA; the
+     * legacy layout (unsplit attn_kv_b) only without a query LoRA. */
     if (strcmp(arch, "deepseek2") == 0) {
-        if (gguf_find_tensor(hdr, "blk.0.attn_k_b.weight") ||
-            gguf_meta_find(hdr, "deepseek2.attention.key_length_mla"))
-            return arch_refuse(arch, "this file uses the split attn_k_b/attn_v_b layout of "
-                                     "current llama.cpp conversions; only the legacy layout "
-                                     "with attn_kv_b is supported");
-        if (gguf_find_tensor(hdr, "blk.0.attn_q_a.weight"))
-            return arch_refuse(arch, "query LoRA projections (attn_q_a/attn_q_b, DeepSeek-V2 "
-                                     "full / V3) are not supported; DeepSeek-V2-Lite is");
+        const int split = gguf_meta_find(hdr, "deepseek2.attention.key_length_mla") != NULL;
+        if (!split && gguf_find_tensor(hdr, "blk.0.attn_k_b.weight"))
+            return arch_refuse(arch, "attn_k_b/attn_v_b without attention.key_length_mla metadata");
+        if (!split && gguf_find_tensor(hdr, "blk.0.attn_q_a.weight"))
+            return arch_refuse(arch, "query LoRA projections (attn_q_a/attn_q_b) in the legacy "
+                                     "attn_kv_b layout are not supported; convert the model "
+                                     "again with a current llama.cpp");
+        if (gguf_meta_find(hdr, "deepseek2.attention.temperature_scale"))
+            return arch_refuse(arch, "attention temperature tuning (attention.temperature_scale) "
+                                     "is not implemented");
     }
     return TN_OK;
 }
@@ -529,6 +533,20 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
 
     cfg->dim       = (int)gguf_meta_u32(hdr, emb_key,  0);
     cfg->n_layers  = (int)gguf_meta_u32(hdr, blk_key,  0);
+    /* DeepSeek-V3 / GLM conversions with their MTP block keep it as the last
+     * nextn_predict_layers blocks (llama.cpp n_layer()); davros runs the
+     * trunk only, and those tensors stay unused. */
+    if (strcmp(arch, "deepseek2") == 0) {
+        char nk[128];
+        snprintf(nk, sizeof(nk), "%s.nextn_predict_layers", arch);
+        const int nextn = (int)gguf_meta_u32(hdr, nk, 0);
+        if (nextn < 0 || nextn >= cfg->n_layers) {
+            fprintf(stderr, "[gguf_loader] %s: nextn_predict_layers %d must be below "
+                            "block_count %d\n", arch, nextn, cfg->n_layers);
+            return TN_ERR_INVALID_CONFIG;
+        }
+        cfg->n_layers -= nextn;
+    }
     cfg->n_heads   = (int)gguf_meta_u32(hdr, head_key, 0);
     cfg->hidden_dim= (int)gguf_meta_u32(hdr, ffn_key,  0);
 
@@ -852,6 +870,8 @@ static TernaryError qwen35_shape_check(const GGUFHeader *hdr, const MoEConfig *m
  * expert outputs, the MLA KV-compress / KV-expand / Q rows go into
  * RunState's hidden_dim-wide hb/hb2; the MLA value concat into the
  * dim-wide xb2; K-nope and V into a KV cache with dim/n_heads per head. */
+#define MLA_MAX_WIDTH 4096
+
 static TernaryError moe_shape_check(const GGUFHeader *hdr, const MoEConfig *mc) {
     char k[128];
 #define MV(suffix, def) (snprintf(k, sizeof(k), "%s." suffix, hdr->arch), \
@@ -874,6 +894,19 @@ static TernaryError moe_shape_check(const GGUFHeader *hdr, const MoEConfig *mc) 
         bad = "expert_feed_forward_length must be between 1 and feed_forward_length";
     else if (mc->n_shared_experts < 0 || sh > hid)
         bad = "expert_shared_count x expert_feed_forward_length exceeds feed_forward_length";
+    else if (mc->has_mla && mc->mla_absorbed) {
+        /* The absorbed path sizes its own scratch (mla_attention.c); only
+         * widths no model has are refused, before they size an allocation. */
+        if (mc->qk_nope_head_dim <= 0 || mc->qk_rope_head_dim <= 0 || mc->v_head_dim <= 0 ||
+            mc->kv_lora_rank <= 0 || mc->q_lora_rank < 0)
+            bad = "MLA key/value/rope widths and kv_lora_rank must be positive";
+        else if (mc->qk_rope_head_dim % 2 != 0)
+            bad = "MLA rope.dimension_count must be even";
+        else if (mc->qk_nope_head_dim > MLA_MAX_WIDTH || mc->qk_rope_head_dim > MLA_MAX_WIDTH ||
+                 mc->v_head_dim > MLA_MAX_WIDTH || mc->kv_lora_rank > MLA_MAX_WIDTH ||
+                 mc->q_lora_rank > 4 * MLA_MAX_WIDTH)
+            bad = "MLA widths past 4096 (query LoRA past 16384)";
+    }
     else if (mc->has_mla) {
         const uint64_t nope = (uint64_t)mc->qk_nope_head_dim, rope = (uint64_t)mc->qk_rope_head_dim;
         const uint64_t v = (uint64_t)mc->v_head_dim, lora = (uint64_t)mc->kv_lora_rank;
@@ -1133,10 +1166,27 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
     mc->qk_rope_head_dim    = (int)gguf_meta_u32(hdr, MK("rope.dimension_count"),        64);
     mc->v_head_dim          = (int)gguf_meta_u32(hdr, MK("attention.value_length"),     128);
 
-    /* qk_nope = total_key_length - rope_dim */
+    /* qk_nope = total_key_length - rope_dim. In the split layout
+     * key_length / value_length are the absorbed widths (latent + rope,
+     * latent) and the per-head ones carry the _mla suffix (llama.cpp
+     * llama_hparams::is_mla). */
+    mc->mla_absorbed        = gguf_meta_find(hdr, MK("attention.key_length_mla")) != NULL;
     int key_length          = (int)gguf_meta_u32(hdr, MK("attention.key_length"),       192);
+    if (mc->mla_absorbed) {
+        key_length       = (int)gguf_meta_u32(hdr, MK("attention.key_length_mla"), 0);
+        mc->v_head_dim   = (int)gguf_meta_u32(hdr, MK("attention.value_length_mla"), 0);
+        /* A query LoRA when the file has one (the Lite models carry no
+         * rank key and an attn_q). */
+        if (gguf_find_tensor(hdr, "blk.0.attn_q_a.weight")) {
+            mc->q_lora_rank = (int)gguf_meta_u32(hdr, MK("attention.q_lora_rank"), 0);
+            if (mc->q_lora_rank <= 0) {
+                fprintf(stderr, "[gguf_loader] deepseek2: attn_q_a without attention.q_lora_rank\n");
+                return TN_ERR_INVALID_CONFIG;
+            }
+        }
+    }
     mc->qk_nope_head_dim    = key_length - mc->qk_rope_head_dim;
-    if (mc->qk_nope_head_dim <= 0) mc->qk_nope_head_dim = 128; /* fallback */
+    if (mc->qk_nope_head_dim <= 0 && !mc->mla_absorbed) mc->qk_nope_head_dim = 128; /* fallback */
 
 #undef MK
 
@@ -1144,8 +1194,16 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
     mc->shared_expert_hidden_dim = mc->n_shared_experts * mc->expert_hidden_dim;
 
     /* llama.cpp deepseek2.cpp: gating from metadata, softmax when absent
-     * (V2 / V2.5 GGUFs carry no gating key); norm defaults to false. */
-    moe_config_read_gating(mc, hdr, MOE_GATING_SOFTMAX, 0);
+     * (V2 / V2.5 GGUFs carry no gating key) except GLM-4.7-Flash (47 or 48
+     * layers, a 154880-token vocabulary: sigmoid); norm defaults to false. */
+    {
+        snprintf(k, sizeof(k), "%s.block_count", hdr->arch);
+        const uint32_t nl = gguf_meta_u32(hdr, k, 0);
+        snprintf(k, sizeof(k), "%s.vocab_size", hdr->arch);
+        const uint32_t nv = gguf_meta_u32(hdr, k, 0);
+        const int glm47 = (nl == 47 || nl == 48) && nv == 154880;
+        moe_config_read_gating(mc, hdr, glm47 ? MOE_GATING_SIGMOID : MOE_GATING_SOFTMAX, 0);
+    }
 
     /* DeepSeek-V3 group-limited routing (llama-model.cpp: expert_count must
      * divide into the groups, and fewer groups are used than exist). */
@@ -1396,6 +1454,9 @@ static TernaryError trellis_proj(const GGUFTensor *t, int d_rows, int n_inner,
  * the mamba loader and DeepSeek-V2's leading dense FFN layers (which were
  * F32-dequantized before: 269 MB/token for DeepSeek-V2-Lite's layer 0
  * instead of 42 MB). */
+static TernaryError tensor_typed(const GGUFTensor *t, int d_rows, int n_inner,
+                                 GGUFWeightStore *store, tn_i8 **out, int *type_out);
+
 static TernaryError load_proj_typed(const GGUFHeader *hdr, GGUFWeightStore *store,
                                     const char *name, int d_rows, int n_inner,
                                     tn_i8 **out, int *type_out) {
@@ -1405,6 +1466,14 @@ static TernaryError load_proj_typed(const GGUFHeader *hdr, GGUFWeightStore *stor
         return TN_ERR_INVALID_WEIGHTS;
     }
     if (!tensor_shape_ok(t, (uint64_t)n_inner, (uint64_t)d_rows)) return TN_ERR_INVALID_WEIGHTS;
+    return tensor_typed(t, d_rows, n_inner, store, out, type_out);
+}
+
+/* t's d_rows rows of n_inner weights, zero-copy in a type a dense kernel
+ * runs (WEIGHT_TYPE_*), or decoded to F32 into the store. The shape is the
+ * caller's to check. */
+static TernaryError tensor_typed(const GGUFTensor *t, int d_rows, int n_inner,
+                                 GGUFWeightStore *store, tn_i8 **out, int *type_out) {
     size_t n = (size_t)d_rows * (size_t)n_inner;
     const int k_ok = n_inner % 256 == 0, l_ok = n_inner % 32 == 0;
     if (t->type == GGUF_TYPE_DV_TRELLIS)
@@ -1429,6 +1498,75 @@ static TernaryError load_proj_typed(const GGUFHeader *hdr, GGUFWeightStore *stor
         *type_out = WEIGHT_TYPE_F32;
     }
     return TN_OK;
+}
+
+/* ── MLA in the split layout (2026-11-29, B14b) ──────────────────────────
+ * One layer's attention tensors of a current llama.cpp deepseek2
+ * conversion (llama.cpp deepseek2.cpp load_arch_tensors): the query as
+ * attn_q or, with a query LoRA, attn_q_a + attn_q_a_norm + attn_q_b; the KV
+ * compression attn_kv_a_mqa; the absorbed key attn_k_b [nope, lora, heads]
+ * and value attn_v_b [lora, v, heads]; attn_output. Everything stays in the
+ * file's type (tensor_typed); k_b and v_b in a type whose rows a dense
+ * kernel can step through per head. */
+static TernaryError mla_head_stack(const GGUFHeader *hdr, GGUFWeightStore *store,
+                                   const char *name, uint64_t inner, uint64_t rows,
+                                   uint64_t heads, tn_i8 **out, int *type_out) {
+    const GGUFTensor *t = gguf_find_tensor(hdr, name);
+    if (!t) {
+        fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    if (!tensor_has_data(t)) return TN_ERR_INVALID_WEIGHTS;
+    if (t->n_dims != 3 || t->dims[0] != inner || t->dims[1] != rows || t->dims[2] != heads) {
+        fprintf(stderr, "[gguf_loader] tensor '%s' must have shape [%llu, %llu, %llu]\n", name,
+                (unsigned long long)inner, (unsigned long long)rows, (unsigned long long)heads);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    TernaryError e = tensor_typed(t, (int)(rows * heads), (int)inner, store, out, type_out);
+    if (e == TN_OK && tn_dense_row_bytes(*type_out, (int)inner) == 0) {
+        fprintf(stderr, "[gguf_loader] '%s' (%s) cannot be split per head\n", name,
+                gguf_type_name(t->type));
+        return TN_ERR_UNSUPPORTED;
+    }
+    return e;
+}
+
+static TernaryError load_mla_split_layer(TransformerWeights *w, const GGUFHeader *hdr,
+                                         GGUFWeightStore *store, const Config *cfg,
+                                         const MoEConfig *mc, int l) {
+    const int dim = cfg->dim, heads = cfg->n_heads, lora = mc->kv_lora_rank;
+    const int nope = mc->qk_nope_head_dim, rope = mc->qk_rope_head_dim, v = mc->v_head_dim;
+    const int q_rows = heads * (nope + rope), ql = mc->q_lora_rank;
+    char nb[128];
+    TernaryError e;
+#define MLA_NAME(suffix) (snprintf(nb, sizeof(nb), "blk.%d." suffix, l), nb)
+    if (ql > 0) {
+        e = load_proj_typed(hdr, store, MLA_NAME("attn_q_a.weight"), ql, dim, &w->mla_wq_a[l],
+                            &w->mla_wq_a_type[l]);
+        if (e != TN_OK) return e;
+        w->mla_q_a_norm[l] = norm_to_f32(hdr, MLA_NAME("attn_q_a_norm.weight"), (size_t)ql, store);
+        if (!w->mla_q_a_norm[l]) return TN_ERR_INVALID_WEIGHTS;
+        e = load_proj_typed(hdr, store, MLA_NAME("attn_q_b.weight"), q_rows, ql, &w->mla_wq_b[l],
+                            &w->mla_wq_b_type[l]);
+    } else {
+        e = load_proj_typed(hdr, store, MLA_NAME("attn_q.weight"), q_rows, dim, &w->mla_wq[l],
+                            &w->mla_wq_type[l]);
+    }
+    if (e != TN_OK) return e;
+    e = load_proj_typed(hdr, store, MLA_NAME("attn_kv_a_mqa.weight"), lora + rope, dim,
+                        &w->mla_wkv_a[l], &w->mla_wkv_a_type[l]);
+    if (e == TN_OK)
+        e = mla_head_stack(hdr, store, MLA_NAME("attn_k_b.weight"), (uint64_t)nope,
+                           (uint64_t)lora, (uint64_t)heads, &w->mla_wk_b[l], &w->mla_wk_b_type[l]);
+    if (e == TN_OK)
+        e = mla_head_stack(hdr, store, MLA_NAME("attn_v_b.weight"), (uint64_t)lora, (uint64_t)v,
+                           (uint64_t)heads, &w->mla_wv_b[l], &w->mla_wv_b_type[l]);
+    if (e == TN_OK)
+        e = load_proj_typed(hdr, store, MLA_NAME("attn_output.weight"), dim, heads * v, &w->wo[l],
+                            &w->wo_type[l]);
+#undef MLA_NAME
+    w->mla_sq[l] = w->mla_skv_a[l] = w->mla_skv_b[l] = w->so[l] = 1.0f;
+    return e;
 }
 
 /* ── weights_from_gguf_deepseek2() — DeepSeek-V2 MLA+MoE weight loader ─── */
@@ -1606,10 +1744,15 @@ static TernaryError weights_from_gguf_deepseek2(
         /* MLA attention projections — Q4K heap-copy when available, F32 fallback otherwise.
          * DS_LOAD_MLA_PROJ_HEAP sets has_mla_quant=true so MLA_MATMUL dispatches
          * to parallel_matmul_q4k (7.1× less DRAM traffic; fits in L3 per layer). */
-        DS_LOAD_MLA_PROJ_HEAP(w->mla_wq,    "attn_q.weight",       (size_t)q_rows   * (size_t)dim);
-        DS_LOAD_MLA_PROJ_HEAP(w->mla_wkv_a, "attn_kv_a_mqa.weight",(size_t)kva_rows * (size_t)dim);
-        DS_LOAD_MLA_PROJ_HEAP(w->mla_wkv_b, "attn_kv_b.weight",    (size_t)kvb_rows * (size_t)lora);
-        DS_LOAD_MLA_PROJ_HEAP(w->wo,        "attn_output.weight",   (size_t)dim      * (size_t)dim);
+        if (mc->mla_absorbed) {
+            TernaryError ae = load_mla_split_layer(w, hdr, store, cfg, mc, l);
+            if (ae != TN_OK) return ae;
+        } else {
+            DS_LOAD_MLA_PROJ_HEAP(w->mla_wq,    "attn_q.weight",       (size_t)q_rows   * (size_t)dim);
+            DS_LOAD_MLA_PROJ_HEAP(w->mla_wkv_a, "attn_kv_a_mqa.weight",(size_t)kva_rows * (size_t)dim);
+            DS_LOAD_MLA_PROJ_HEAP(w->mla_wkv_b, "attn_kv_b.weight",    (size_t)kvb_rows * (size_t)lora);
+            DS_LOAD_MLA_PROJ_HEAP(w->wo,        "attn_output.weight",   (size_t)dim      * (size_t)dim);
+        }
         w->mla_sq[l]    = 1.0f;
         w->mla_skv_a[l] = 1.0f;
         w->mla_skv_b[l] = 1.0f;

@@ -28,6 +28,8 @@
 #include "kv_cache/kv_quant_ops.h"
 #include "memory/thread_buf.h"
 #include "transformer/attn_tiled.h"
+#include "transformer/dense_matmul_dispatch.h"
+#include "core/log.h"
 
 #include <math.h>
 #include <string.h>
@@ -159,9 +161,30 @@ static void mla_head_values(float *out_h, const float *att, const RunState *s, i
     }
 }
 
+static TernaryError mla_absorbed_forward_rows(RunState *const *states, const int *pos_arr,
+                                              SpecBatchScratch *sb, const TransformerWeights *w,
+                                              const Config *cfg, const MoEConfig *mc, int layer,
+                                              int n_tokens, ThreadPool *tp);
+
 void mla_attention_forward(RunState *s, const TransformerWeights *w,
                             const Config *cfg, const MoEConfig *mc,
                             int layer, int pos, ThreadPool *tp) {
+    /* The absorbed layout has one path: this token is a one-row step over
+     * the state's own buffers (x, xb, xb2 are dim wide, as the rows path
+     * needs). */
+    if (mc->mla_absorbed) {
+        SpecBatchScratch one;
+        memset(&one, 0, sizeof(one));
+        one.n_tokens = 1;
+        one.dim = cfg->dim;
+        one.x = s->x;
+        one.xb = s->xb;
+        one.xb2 = s->xb2;
+        RunState *st[1] = { s };
+        if (mla_absorbed_forward_rows(st, &pos, &one, w, cfg, mc, layer, 1, tp) != TN_OK)
+            DLOG_ERROR("[mla] layer {}: out of memory for the attention scratch", layer);
+        return;
+    }
     const int dim      = cfg->dim;
     const int n_heads  = cfg->n_heads;
     const int n_kv_h   = cfg->n_kv_heads;
@@ -420,6 +443,8 @@ TernaryError mla_attention_forward_rows(RunState *const *states, const int *pos_
                                         SpecBatchScratch *sb, const TransformerWeights *w,
                                         const Config *cfg, const MoEConfig *mc, int layer,
                                         int n_tokens, ThreadPool *tp) {
+    if (mc->mla_absorbed)
+        return mla_absorbed_forward_rows(states, pos_arr, sb, w, cfg, mc, layer, n_tokens, tp);
     const int dim      = cfg->dim;
     const int n_heads  = cfg->n_heads;
     const int n_kv_h   = cfg->n_kv_heads;
@@ -560,6 +585,207 @@ TernaryError mla_attention_forward_rows(RunState *const *states, const int *pos_
     /* Step 8: output projection over all rows, then the residual. */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     mla_matmul_rows(w, sb->xb2, attn_out, w->wo[layer], w->so[layer], out_w, dim, n_tokens, tp);
+    tn_vec_add(sb->x, sb->x, sb->xb2, n_tokens * dim);
+    if (t_step) tn_step_timing_add(TN_STEP_12_POST_ATTN, tn_step_timing_now_ns() - t_step);
+    return TN_OK;
+}
+
+/* ── Absorbed MLA over a latent cache (2026-11-29, B14b) ─────────────────
+ *
+ * The split layout of current llama.cpp conversions (llama.cpp
+ * deepseek2.cpp, is_mla): per position the cache keeps the normed KV latent
+ * c (kv_lora_rank) and the roped shared key k_pe (RunState.mla_kv_cache).
+ * Head h's key projection k_b[h] is absorbed into its query and its value
+ * projection v_b[h] applied after the weighted sum of latents:
+ *
+ *   q_abs = k_b[h] q_nope                       (kv_lora_rank)
+ *   s[t]  = (q_abs . c[t] + q_pe . k_pe[t]) * kq_scale
+ *   o_h   = v_b[h] (sum_t softmax(s)[t] c[t])   (v_head_dim)
+ *
+ * This is the attention of the legacy path with k_nope = k_b^T c and
+ * v = v_b c, without materializing either: the cache holds kv_lora_rank +
+ * rope floats per position and layer instead of n_heads (nope + v). Rows
+ * as in the legacy rows path: the projections run once over all rows, then
+ * each row's latent is normed, roped and written to its own state, then
+ * (head, row) items run on the pool. An item runs its head's two small
+ * matmuls inline (tp = NULL: the pool is not reentrant), so a row's result
+ * does not depend on which rows share its step. */
+
+/* Rows scratch of the dispatching thread and per-thread item scratch. */
+static TN_THREAD_LOCAL TnThreadBuf s_mla_abs_buf;
+static TN_THREAD_LOCAL TnThreadBuf s_mla_abs_items;
+
+typedef struct {
+    RunState *const *states;
+    const int *pos_arr;
+    const float *q;          /* [n_tokens][n_heads * (nope + rope)], q_pe roped */
+    float *out;              /* [n_tokens][n_heads * v_dim] */
+    const tn_i8 *k_b, *v_b;  /* this layer's per-head stacks */
+    int k_b_type, v_b_type;
+    size_t k_b_head, v_b_head;   /* bytes of one head's matrix */
+    int layer, n_heads, nope, rope, lora, v_dim, item_stride;
+    float scale;
+    float *scratch;          /* [threads][item_stride]: q_abs | latent sum | scores */
+} MlaAbsArgs;
+
+/* Item i is (head i % n_heads, row i / n_heads). */
+static void mla_absorbed_items(void *arg, int thread_id, int start, int end) {
+    const MlaAbsArgs *a = (const MlaAbsArgs *)arg;
+    const int row_w = a->lora + a->rope, qw = a->nope + a->rope;
+    float *q_abs = a->scratch + (size_t)thread_id * (size_t)a->item_stride;
+    float *lat = q_abs + a->lora;
+    float *att = lat + a->lora;
+    for (int i = start; i < end; i++) {
+        const int h = i % a->n_heads, k = i / a->n_heads;
+        const RunState *s = a->states[k];
+        const int pos = a->pos_arr[k], valid = sw_valid_count(&s->sw, pos);
+        const float *q_h = a->q + ((size_t)k * a->n_heads + h) * (size_t)qw;
+        const float *cache = s->mla_kv_cache + (size_t)a->layer * (size_t)s->max_seq_len * row_w;
+        tn_dense_matmul_dispatch(q_abs, q_h, a->k_b + (size_t)h * a->k_b_head, a->k_b_type,
+                                 a->nope, a->lora, NULL);
+        for (int t = 0; t < valid; t++) {
+            const int hist = pos >= valid ? pos - valid + 1 + t : t;
+            const float *r = cache + (size_t)sw_map_position(&s->sw, hist) * row_w;
+            att[t] = (tn_vec_dot(q_abs, r, a->lora) + tn_vec_dot(q_h + a->nope, r + a->lora,
+                                                                 a->rope)) * a->scale;
+        }
+        tn_softmax(att, valid);
+        memset(lat, 0, (size_t)a->lora * sizeof(float));
+        for (int t = 0; t < valid; t++) {
+            const int hist = pos >= valid ? pos - valid + 1 + t : t;
+            tn_vec_saxpy(lat, att[t], cache + (size_t)sw_map_position(&s->sw, hist) * row_w,
+                         a->lora);
+        }
+        tn_dense_matmul_dispatch(a->out + ((size_t)k * a->n_heads + h) * (size_t)a->v_dim, lat,
+                                 a->v_b + (size_t)h * a->v_b_head, a->v_b_type, a->lora,
+                                 a->v_dim, NULL);
+    }
+}
+
+/* q[k] (all heads, q_pe not yet roped) for every row of xb: attn_q, or the
+ * query LoRA attn_q_a, its RMSNorm and attn_q_b (qa: [n_tokens][q_lora]). */
+static void mla_absorbed_query(float *q, float *qa, const float *xb, const TransformerWeights *w,
+                               const Config *cfg, const MoEConfig *mc, int layer, int q_rows,
+                               int n_tokens, ThreadPool *tp) {
+    const int ql = mc->q_lora_rank;
+    if (ql <= 0) {
+        tn_dense_matmul_dispatch_batch(q, xb, w->mla_wq[layer], w->mla_wq_type[layer], cfg->dim,
+                                       q_rows, n_tokens, tp);
+        return;
+    }
+    tn_dense_matmul_dispatch_batch(qa, xb, w->mla_wq_a[layer], w->mla_wq_a_type[layer], cfg->dim,
+                                   ql, n_tokens, tp);
+    for (int k = 0; k < n_tokens; k++)
+        tn_rmsnorm(qa + (size_t)k * ql, qa + (size_t)k * ql, w->mla_q_a_norm[layer], ql,
+                   cfg->rms_norm_eps);
+    tn_dense_matmul_dispatch_batch(q, qa, w->mla_wq_b[layer], w->mla_wq_b_type[layer], ql, q_rows,
+                                   n_tokens, tp);
+}
+
+/* The write phase: each row's latent normed, its k_pe and q_pe roped at the
+ * row's position, and [latent | k_pe] stored at that position of the row's
+ * own cache. Every row writes before any row reads (see
+ * attention_forward_rows()), so a sequence's later rows see its earlier
+ * ones of the same step. */
+static void mla_absorbed_write(RunState *const *states, const int *pos_arr, float *kva, float *q,
+                               const TransformerWeights *w, const Config *cfg,
+                               const MoEConfig *mc, int layer, int n_tokens) {
+    const int lora = mc->kv_lora_rank, rope = mc->qk_rope_head_dim, nope = mc->qk_nope_head_dim;
+    const int row_w = lora + rope, n_heads = cfg->n_heads;
+    float corr[2];
+    yarn_corr_dims(rope, cfg->rope_orig_ctx_len, cfg->rope_theta, cfg->rope_yarn_beta_fast,
+                   cfg->rope_yarn_beta_slow, corr);
+    for (int k = 0; k < n_tokens; k++) {
+        RunState *s = states[k];
+        const float *rf = s->mla_rope_freq;
+        float *kv_k = kva + (size_t)k * row_w;
+        tn_rmsnorm(kv_k, kv_k, w->rms_attn_sub_norm[layer], lora, cfg->rms_norm_eps);
+        rope_apply_yarn(kv_k + lora, rf, rope, pos_arr[k], cfg->rope_freq_scale,
+                        cfg->rope_yarn_ext_factor, cfg->rope_yarn_attn_factor, corr);
+        for (int h = 0; h < n_heads; h++)
+            rope_apply_yarn(q + ((size_t)k * n_heads + h) * (nope + rope) + nope, rf, rope,
+                            pos_arr[k], cfg->rope_freq_scale, cfg->rope_yarn_ext_factor,
+                            cfg->rope_yarn_attn_factor, corr);
+        const int mapped = sw_map_position(&s->sw, pos_arr[k]);
+        memcpy(s->mla_kv_cache + ((size_t)layer * s->max_seq_len + mapped) * row_w, kv_k,
+               (size_t)row_w * sizeof(float));
+        sw_advance(&s->sw);   /* kept for parity with the legacy path */
+    }
+}
+
+/* kq_scale of llama.cpp deepseek2.cpp: mscale^2 / sqrt(nope + rope), with
+ * mscale = 1 + rope_yarn_log_mul ln(1 / freq_scale) under YaRN, else 1. */
+static float mla_kq_scale(const Config *cfg, const MoEConfig *mc) {
+    float mscale = 1.0f;
+    if (cfg->rope_yarn_ext_factor != 0.0f && cfg->rope_yarn_log_mul != 0.0f &&
+        cfg->rope_freq_scale < 1.0f)
+        mscale = 1.0f + cfg->rope_yarn_log_mul * logf(1.0f / cfg->rope_freq_scale);
+    return mscale * mscale / sqrtf((float)(mc->qk_nope_head_dim + mc->qk_rope_head_dim));
+}
+
+static TernaryError mla_absorbed_forward_rows(RunState *const *states, const int *pos_arr,
+                                              SpecBatchScratch *sb, const TransformerWeights *w,
+                                              const Config *cfg, const MoEConfig *mc, int layer,
+                                              int n_tokens, ThreadPool *tp) {
+    const int dim = cfg->dim, n_heads = cfg->n_heads, lora = mc->kv_lora_rank;
+    const int nope = mc->qk_nope_head_dim, rope = mc->qk_rope_head_dim, v_dim = mc->v_head_dim;
+    const int q_rows = n_heads * (nope + rope), kva_rows = lora + rope, out_w = n_heads * v_dim;
+    const int ql = mc->q_lora_rank > 0 ? mc->q_lora_rank : 0;
+    for (int k = 0; k < n_tokens; k++)
+        if (!states[k]->mla_kv_cache || !states[k]->mla_rope_freq) return TN_ERR_UNSUPPORTED;
+
+    /* Scratch: [rows][kva | q_lora | q | out] floats. */
+    const size_t nt = (size_t)n_tokens;
+    float *kva = (float *)tn_thread_buf(&s_mla_abs_buf, nt * ((size_t)kva_rows + (size_t)ql +
+                                                              (size_t)q_rows + (size_t)out_w) *
+                                                            sizeof(float));
+    if (!kva) return TN_ERR_OOM;
+    float *qa = kva + nt * (size_t)kva_rows;
+    float *q = qa + nt * (size_t)ql;
+    float *attn_out = q + nt * (size_t)q_rows;
+
+    /* Step 1: RMSNorm, the query and the KV compression over all rows. */
+    int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
+    for (int k = 0; k < n_tokens; k++)
+        tn_rmsnorm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim, w->rms_att_weight[layer],
+                   dim, cfg->rms_norm_eps);
+    mla_absorbed_query(q, qa, sb->xb, w, cfg, mc, layer, q_rows, n_tokens, tp);
+    tn_dense_matmul_dispatch_batch(kva, sb->xb, w->mla_wkv_a[layer], w->mla_wkv_a_type[layer], dim,
+                                   kva_rows, n_tokens, tp);
+    if (t_step) tn_step_timing_add(TN_STEP_5_Q_PROJECTION, tn_step_timing_now_ns() - t_step);
+
+    /* Step 2: norm, RoPE and the cache writes, row by row. */
+    t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
+    mla_absorbed_write(states, pos_arr, kva, q, w, cfg, mc, layer, n_tokens);
+    if (t_step) tn_step_timing_add(TN_STEP_10_KV_CACHE_WRITE, tn_step_timing_now_ns() - t_step);
+
+    /* Step 3: the (head, row) items, always on the pool: each runs two
+     * matmuls of kv_lora_rank x head width, worth a dispatch even at a
+     * short context. */
+    t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
+    int max_valid = 1;
+    for (int k = 0; k < n_tokens; k++) {
+        const int v = sw_valid_count(&states[k]->sw, pos_arr[k]);
+        if (v > max_valid) max_valid = v;
+    }
+    const int items = n_heads * n_tokens;
+    const int pooled = tp && tp->num_threads > 1 && items > 1;
+    const int k_b_t = w->mla_wk_b_type[layer], v_b_t = w->mla_wv_b_type[layer];
+    MlaAbsArgs a = { states, pos_arr, q, attn_out, w->mla_wk_b[layer], w->mla_wv_b[layer], k_b_t,
+                     v_b_t, (size_t)lora * tn_dense_row_bytes(k_b_t, nope),
+                     (size_t)v_dim * tn_dense_row_bytes(v_b_t, lora), layer, n_heads, nope, rope,
+                     lora, v_dim, (2 * lora + max_valid + 15) & ~15, mla_kq_scale(cfg, mc), NULL };
+    a.scratch = (float *)tn_thread_buf(&s_mla_abs_items, (size_t)(pooled ? tp->num_threads : 1) *
+                                                             (size_t)a.item_stride * sizeof(float));
+    if (!a.scratch) return TN_ERR_OOM;
+    if (pooled) threadpool_dispatch_chunked(tp, mla_absorbed_items, &a, items, 1);
+    else        mla_absorbed_items(&a, 0, 0, items);
+    if (t_step) tn_step_timing_add(TN_STEP_11_ATTN_SCORE, tn_step_timing_now_ns() - t_step);
+
+    /* Step 4: output projection over all rows, then the residual. */
+    t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
+    tn_dense_matmul_dispatch_batch(sb->xb2, attn_out, w->wo[layer], w->wo_type[layer], out_w, dim,
+                                   n_tokens, tp);
     tn_vec_add(sb->x, sb->x, sb->xb2, n_tokens * dim);
     if (t_step) tn_step_timing_add(TN_STEP_12_POST_ATTN, tn_step_timing_now_ns() - t_step);
     return TN_OK;

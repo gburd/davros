@@ -42,6 +42,29 @@ static inline int tn_kq_gguf_type(int wtype) {
          : wtype == WEIGHT_TYPE_Q3K ? GGUF_TYPE_Q3_K : GGUF_TYPE_Q2_K;
 }
 
+/* Bytes of one row of n_inner weights of a WEIGHT_TYPE_* projection, so a
+ * caller can step through a stack of matrices (MLA's per-head attn_k_b /
+ * attn_v_b); 0 for the types that are not plain rows (Q4_K_X8, Q2_0,
+ * ternary, trellis). */
+static inline size_t tn_dense_row_bytes(int wtype, int n_inner) {
+    const size_t n = (size_t)n_inner;
+    switch (wtype) {
+    case WEIGHT_TYPE_F32:  return n * 4;
+    case WEIGHT_TYPE_F16:  return n * 2;
+    case WEIGHT_TYPE_Q4K:  return n / 256 * 144;
+    case WEIGHT_TYPE_Q6K:  return n / 256 * 210;
+    case WEIGHT_TYPE_Q5K:  return n / 256 * 176;
+    case WEIGHT_TYPE_Q3K:  return n / 256 * 110;
+    case WEIGHT_TYPE_Q2K:  return n / 256 * 84;
+    case WEIGHT_TYPE_Q8_0: return n / 32 * 34;
+    case WEIGHT_TYPE_Q5_0: return n / 32 * 22;
+    case WEIGHT_TYPE_Q5_1: return n / 32 * 24;
+    case WEIGHT_TYPE_Q4_0: return n / 32 * 18;
+    case WEIGHT_TYPE_Q4_1: return n / 32 * 20;
+    default:               return 0;
+    }
+}
+
 static inline void tn_dense_matmul_dispatch(float *out, const float *x,
                                              const tn_i8 *w, int wtype,
                                              int n, int d, ThreadPool *tp) {
