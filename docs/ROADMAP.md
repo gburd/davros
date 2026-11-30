@@ -54,6 +54,7 @@ prompt per request, `ignore_eos`. Output tokens per second at concurrency 1 / 4 
 | NVIDIA L4, Qwen2.5-7B, 8 slots, 2026-11-24 | 41.0 / 110 / 156 | | 17.3 / 63.9 / 118 | | same |
 | 4 x Tesla T4, Qwen2.5-72B (davros Q4_K_M as a 4-stage layer pipeline; vLLM and SGLang AWQ, TP 4), 90-token prompts, 2026-11-27 | 2.5 / 6.1 / 10.8 | | 17.6 / 63.7 / 156 | 2.7 / 9.8 / 37.8 (no CUDA graphs) | [serve-72b-4xt4-2026-11-27](reports/serve-72b-4xt4-2026-11-27.md) |
 | Xeon 8488C, 16 threads, SmolLM2-1.7B Q8_0, 2026-11-19 | 40.8 / 83.0 / 112 | 47.7 / 73.9 / 89.8 | | | [serve-l4-c7i-2026-11-19](reports/serve-l4-c7i-2026-11-19.md) |
+| Cortex-X1C (wixa), 4 threads, SmolLM2-1.7B Q8_0, 256 in / 64 out, 2026-11-29 | 10.1 / 19.0 / 22.5 | 9.9 / 20.3 / 21.3 | | | [cpu-prefill-2026-11-29](reports/cpu-prefill-2026-11-29.md) |
 | Core Ultra 7 258V, 8 threads, SmolLM2-1.7B Q8_0, 2026-11-27 | 19.3 / 28.0 / 30.0 | 17.4 / 24.9 / 27.1 | | | [npu-openvino-wini](reports/npu-openvino-wini-2026-11-25.md), Stage 4 item 6 |
 | Apple M4, 4 threads, SmolLM2-1.7B Q8_0, 64-token replies, 2026-11-27 | 27.7 / 55.4 / 62.5 | 30.2 / 70.9 / 88.4 | | | Stage 4 item 5 |
 | SpacemiT X1 (riscv64 RVV), 8 cores, SmolLM2-1.7B decode, 2026-11-26 | 1.6x to 2.6x llama.cpp by quant | | | | [rvv-2026-11-25](reports/rvv-2026-11-25.md) |
@@ -64,9 +65,16 @@ twice vLLM's. On a model that needs several GPUs it is far behind: the 72B row i
 pipeline against tensor parallel, and davros caps a request's context at 256 tokens on that host
 (an estimate not yet explained). On a CPU it serves more than llama.cpp at 4 and 16 requests on
 x86 (with Windows' power throttling turned off on Windows), behind on Apple M4 at every level,
-and well ahead on RISC-V. On the CPU it trails llama.cpp in prompt processing (553 tok/s against
-884 on the Xeon; Q4_K_M 147 against 202 on the 258V) and single-stream decode on the Xeon (60.1
-against 73.8). No comparison has run against ds4: its smallest model holds 42 GiB resident
+and well ahead on RISC-V. On the CPU, prompt processing (pp512, SmolLM2-1.7B) on a Xeon 8488C at
+16 threads reaches 734 tok/s on Q8_0 against llama.cpp's 874, and 860 in the CLI's 512-row passes;
+Q4_K_M reaches 691 against 887, and 781 in 512-row passes (it was 367). On a Cortex-X1C at 4
+threads it is level with llama.cpp on Qwen2.5-1.5B Q4_K_M (107 against 109; it was 52) and at
+0.85x on SmolLM2-1.7B Q8_0 (121 against 143). Results are unchanged bit for bit. Decode after a
+512-token prompt is level with or ahead of llama.cpp on both hosts (Xeon Q8_0 57.9 against 54.9,
+Q4_K_M 72.2 against 60.3; X1C 14.9 against 14.3, 25.4 against 25.6). At a short context the
+Xeon's Q8_0 decode still trails, 60.7 against 73.5, because llama.cpp reads weights repacked for
+AMX/VNNI. On the 258V the prompt gap (Q4_K_M 147 against 202) was not re-measured. See
+[cpu-prefill-2026-11-29](reports/cpu-prefill-2026-11-29.md). No comparison has run against ds4: its smallest model holds 42 GiB resident
 (Qwen3.8 Q2), and none of the hosts used so far had both that memory and a backend ds4 runs on.
 
 ### Feature matrix
@@ -240,8 +248,10 @@ After it, the order follows the measured gaps.
 6. **API surface** (3.4, 3.5, 3.10, 3.12): embeddings, reasoning, Responses and Anthropic
    Messages. (`logprobs`, `n`, `logit_bias` done 2026-11-16; tools and JSON schema done
    2026-11-17.)
-7. **CPU kernels** (3.2): prefill toward llama.cpp's AMX repack, FFN bandwidth, ARM NEON for
-   every quant.
+7. **CPU kernels** (3.2): Q8_0 decode from weights repacked for AMX/VNNI (the remaining
+   short-context gap on the Xeon), tiled prompt attention (40% of prefill at 2048 tokens), the
+   pool's idle time between 128-row dispatches (an xtc_par A/B), and NEON for the quants not yet
+   covered (Q4_0, Q5_0, IQ*).
 8. **Platforms** (Stage 4), starting with CI on Codeberg.
 
 ### Benchmark hosts
@@ -471,6 +481,14 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    multi-dot; prompt chunks crowding decode steps for MoE/MLA at c4+ (DSV2-Lite c4 TPOT about
    1 s with 256-token prompts); a multi-round A/B for the MoE and MLA commits (review F6).)
 2. Batched GEMM kernels for every weight format and for prefill. (L)
+   (**2026-11-30**, w7-cpu: aarch64 prompt GEMMs for Q8_0, Q4_K and Q6_K use sdot lanes over four
+   interleaved tokens, and both activation quantizers have NEON forms; Q4_K and Q6_K run on AMX
+   tiles from 16 tokens; prompts run in 512-row passes where AMX runs; the Q8_0 decode GEMV
+   prefetches its rows; F32 KV rows use plain stores (BitNet decode within noise of the
+   non-temporal stores). Every result keeps the bits of the per-token dot. The AVX2 Q4_0/Q5_0
+   tiles came from w7-formats. Open: Q4_0, Q5_0 and the IQ formats on NEON; Q8_0 repacked for the
+   AMX/VNNI decode GEMV; tiled prompt attention with the row path's bits; the AVX-512 VNNI Q4_K
+   tile.)
 3. a. Paged KV pool: fixed-size blocks, per-sequence block table, on-demand growth, attention
    kernels reading through the table (dense, GQA, MLA, int8/int4 KV). Greedy text identical to
    contiguous KV. (L)
