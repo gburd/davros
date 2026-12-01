@@ -59,10 +59,14 @@ fi
 
 start_server() {  # start_server <fault> [extra flags]
     local fault=$1; shift
+    # --placement single: the device runs every step. Under auto, a host
+    # whose CPU beats the device by the probe's margin (cpu-isolated on an
+    # AMX Xeon: 108 against 94 tok/s) serves from the in-process CPU, and
+    # no step reaches the device process.
     # shellcheck disable=SC2086  # E2E_SERVER_ARGS is a flag list
     DAVROS_TEST_FAULT=$fault "$BIN" --model "$MODEL" --port "$PORT" --server --web-ui off --metrics \
         --no-update-check --threads 2 --queue-size 4 --device "$DEV" --isolate-engine \
-        ${E2E_SERVER_ARGS:-} "$@" > "$TMP/server.log" 2>&1 &
+        --placement single ${E2E_SERVER_ARGS:-} "$@" > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 480); do
         curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
