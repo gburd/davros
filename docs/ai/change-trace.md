@@ -206,6 +206,19 @@
   p(yes) of the last token; mean pooling and a missing softmax planted each fail it);
   e2e_encoders 27/27 with Qwen3-Reranker-0.6B F32 (order and usage equal llama.cpp 7d7f028,
   scores 1.06e-6 from transformers 5.5 fp32, llama.cpp 1.2e-4 away); F16 2.9e-6, Q8_0 8.7e-3.
+### 2026-12-01: FreeBSD GPU steps on libxtc's fence wait (wip/w8-plat8, ROADMAP 4.2, 4.6)
+- What: the Makefile and CMake configure libxtc `--with-accel=auto` on FreeBSD as on Linux
+  (`ACCEL_OS`; the variant stamp records it, so an old tree's `--with-accel=no` libxtc is
+  rebuilt). The engine's fence waiter then parks on the Vulkan step's sync_file there
+  (`xtc_accel_wait_fence` on kqueue, libxtc 21.13) instead of the device thread waiting for the
+  step (`fence_path` probes NOSYS and falls back). The sim libxtc of check-dst follows. illumos
+  stays off: its DRM sync_files poll ready early (libxtc refuses them at run time).
+  test_server_procs runs its three contained-fault cases under ASan on FreeBSD again (libxtc's
+  recovery now unpoisons the fiber stack).
+- Measured on nuc (Radeon RX Vega M, RADV): `davros_gpu_fence_waits_total` 0 before, about 380
+  per 3 x 128-token requests after; SmolLM2-1.7B Q8_0 decode 34.86 against 34.66 tok/s (6
+  interleaved rounds, 12 samples each, spread 0.3).
+- Affected: Makefile, CMakeLists.txt, tests/test_engine.c (comment), tests/test_server_procs.c.
 
 ### 2026-11-30: MoE experts streamed from the model file (wip/w7-ssd, ROADMAP 5.8)
 

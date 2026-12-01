@@ -133,6 +133,9 @@ endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # xtc_accel_wait_fence for the GPU step's sync_file (engine fence waiter).
     list(APPEND XTC_CONF --with-accel=auto --with-io-backend=epoll)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+    # The same wait on kqueue; illumos stays off (its DRM sync_files poll ready early).
+    list(APPEND XTC_CONF --with-accel=auto)
 else()
     list(APPEND XTC_CONF --with-accel=no)
 endif()

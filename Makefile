@@ -288,15 +288,18 @@ LIB_OBJS := $(filter-out build/cli/main.o, $(OBJS))
 XTC_SRC   := third_party/libxtc
 XTC_BUILD := build/xtc
 XTC_LIB   := $(XTC_BUILD)/libxtc.a
-# --with-accel=auto (Linux): xtc_accel_wait_fence parks the engine's
-# fence-waiter proc on the GPU step's sync_file. Without it (other OSes) the
-# call is XTC_E_NOSYS and the device thread waits for the GPU itself.
+# --with-accel=auto (Linux, FreeBSD): xtc_accel_wait_fence parks the engine's
+# fence-waiter proc on the GPU step's sync_file (kqueue polls it on FreeBSD).
+# Without it (other OSes) the call is XTC_E_NOSYS and the device thread waits
+# for the GPU itself.  illumos stays off: its DRM sync_files poll ready early.
+ACCEL_OS  := $(filter Linux FreeBSD,$(UNAME_S))
 # make XTC_IO_BACKEND=uring [XTC_LIBURING=<prefix>]: libxtc's io_uring backend
 # (Linux, liburing), where xtc_aio submits natively instead of offloading to
 # the blocking pool. epoll stays the default until the A/B says otherwise.
 XTC_IO_BACKEND ?= epoll
 XTC_LIBURING ?=
-XTC_CONF  := $(if $(filter Linux,$(UNAME_S)),--with-accel=auto --with-io-backend=$(XTC_IO_BACKEND),--with-accel=no) \
+XTC_CONF  := $(if $(ACCEL_OS),--with-accel=auto,--with-accel=no) \
+             $(if $(filter Linux,$(UNAME_S)),--with-io-backend=$(XTC_IO_BACKEND)) \
              $(if $(XTC_LIBURING),--with-liburing=$(XTC_LIBURING))
 # HTTPS (--tls-cert/--tls-key): libxtc's xtc_tls on OpenSSL, when pkg-config
 # finds it (TLS=auto); TLS=0 builds without it, TLS=1 fails without it. The
@@ -375,11 +378,13 @@ all: $(TARGET) $(if $(filter 1,$(VULKAN)),$(VK_MOD)) $(if $(filter 1,$(CUDA)),$(
 # 2026-11-26: kcopies= records KERNEL_COPIES; its first appearance also
 # rebuilds trees whose kernel objects were built with -mavx2 on every host
 # (they SIGILL on a CPU without AVX2, and make would not rebuild them).
+# 2026-12-01: accel= records ACCEL_OS, so a FreeBSD tree whose libxtc was
+# configured --with-accel=no is rebuilt (the library depends on configure only).
 BUILD_STAMP := build/.variant
 HOST_ISA := $(shell $(CC) $(MARCH_NATIVE) -dM -E - </dev/null 2>/dev/null | \
 	grep -E '__(AVX|SSE|FMA|F16C|BMI|AMX|ARM_FEATURE)' | sort | cksum | cut -d' ' -f1)
 VARIANT_ID = $(1) cc=$(notdir $(CC)) cxx=$(notdir $(CXX)) isa=$(HOST_ISA) vnni=$(_HAS_AVX512VNNI)$(_HAS_AVXVNNI) vulkan=$(VULKAN) cuda=$(CUDA) hip=$(HIP) \
-	kcopies=$(if $(filter dist,$(1)),$(DIST_KERNEL_COPIES),$(KERNEL_COPIES)) sched=$(XTC_SCHED_POLICY) tls=$(TLS_ON) io=$(XTC_IO_BACKEND)
+	kcopies=$(if $(filter dist,$(1)),$(DIST_KERNEL_COPIES),$(KERNEL_COPIES)) sched=$(XTC_SCHED_POLICY) tls=$(TLS_ON) io=$(XTC_IO_BACKEND) accel=$(ACCEL_OS)
 define ensure_variant
 	@mkdir -p build
 	@if [ -f $(BUILD_STAMP) ] && [ "$$(cat $(BUILD_STAMP))" != "$(call VARIANT_ID,$(1))" ]; then \
@@ -824,10 +829,10 @@ DST_OBJS    := $(filter-out build/engine/engine.o build/engine/device_worker.o b
                build/api/conn_io.o build/runtime/xtc_rt.o build/engine/batch_core.o build/cli/batch_cmd.o \
                build/backend/isolate.o,$(LIB_OBJS))
 
-# Accel support as in the real build (Linux), so the engine's GPU fence
-# waiter parks in xtc_accel_wait_fence on the fake core's fences. A change
-# of these options reconfigures (conf.stamp).
-XTC_SIM_CONF := --with-tls=none $(if $(filter Linux,$(UNAME_S)),--with-accel=auto,--with-accel=no) \
+# Accel support as in the real build (Linux, FreeBSD), so the engine's GPU
+# fence waiter parks in xtc_accel_wait_fence on the fake core's fences. A
+# change of these options reconfigures (conf.stamp).
+XTC_SIM_CONF := --with-tls=none $(if $(ACCEL_OS),--with-accel=auto,--with-accel=no) \
                 --with-io-backend=sim $(if $(filter 1,$(XTC_SCHED_POLICY)),--enable-sched-policy)
 $(XTC_SIM_BUILD)/conf.stamp: FORCE
 	@mkdir -p $(XTC_SIM_BUILD)
