@@ -34,6 +34,10 @@ TernaryError moe_ffn_forward(RunState              *s,
 int moe_ffn_forward_rows(SpecBatchScratch *sb, int n_rows, const TransformerWeights *w,
                          const Config *cfg, const MoEConfig *mc, int layer, ThreadPool *tp);
 
+/* 0 when DAVROS_MOE_FUSED=0 turns the fused expert kernels off (the
+ * per-expert loops run instead), else 1. Read once. */
+int moe_fused_enabled(void);
+
 /* ---- Expert hit tracking (Phase 17 diagnostics) ---- */
 
 /**

@@ -5,6 +5,7 @@
 #include "kv_cache/kv_strategy.h"
 #include "memory/mapped_file.h"
 #include "transformer/moe_experts.h"
+#include "transformer/moe_ffn.h"
 
 #include <xtc.h>
 
@@ -97,6 +98,8 @@ const char *moe_stream_unsupported(const TransformerWeights *w, const Config *cf
         return "--expert-stream needs the routed experts in a GGUF file";
     /* The cached experts run only on the fused kernels (moe_experts.c);
      * the legacy per-expert path reads the mapping. */
+    if (!moe_fused_enabled())
+        return "--expert-stream needs the fused expert kernels, which DAVROS_MOE_FUSED=0 turns off";
     for (int l = 0; l < w->moe_alloc_layers; l++) {
         if (!moe_layer_is_moe(mc, l)) continue;
         int w13 = w->expert_w13_quant_per_layer && w->expert_w13_quant_per_layer[l]

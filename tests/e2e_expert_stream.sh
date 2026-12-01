@@ -7,7 +7,9 @@
 #   - server: a chat request gets the same text with --expert-stream as
 #     without it, 4 requests at once (--parallel 4) each get their text, and
 #     GET /v1/config reports runtime.expert_stream (on, slots, direct);
-#   - refusals: a dense model, --device and --fit.
+#   - a --serve-model model beside the streamed one is read in at open as
+#     usual (only the streamed model maps lazily);
+#   - refusals: a dense model, --device, --fit and DAVROS_MOE_FUSED=0.
 # Usage: tests/e2e_expert_stream.sh <moe-model.gguf>   (e.g. TinyMixtral-4x248M Q4_K_M)
 set -u
 MODEL="${1:?usage: e2e_expert_stream.sh <moe-model.gguf>}"
@@ -100,6 +102,22 @@ for i in 0 1 2 3; do cmp -s "$TMP/one$i.txt" "$TMP/par$i.txt" || same=0; done
 [ $same = 1 ] && pass "4 at once: each its own text" || fail "4 at once: each its own text"
 stop
 
+# The served model's mapping, right after start and before any request to
+# it: populated at open (most of the file resident; the loader drops only
+# the pages it converted), not left to its first touch.
+if [ -f "$DENSE" ] && [ -r /proc/self/smaps ]; then
+    real=$(readlink -f "$DENSE")
+    serve --expert-stream --expert-cache-mb "$mb" --serve-model "dense=$real" ||
+        fail "server with --serve-model starts"
+    dpid=$(pgrep -P "$SPID" -x davros | head -1)   # SPID is the timeout wrapper
+    rss=$(awk -v f="$real" '$NF == f { on = 1; next } /^[0-9a-f]+-[0-9a-f]+ / { on = 0 }
+                            on && /^Rss:/ { s += $2 } END { print s + 0 }' "/proc/${dpid:-0}/smaps")
+    size=$(( $(stat -c %s "$real") / 1024 ))
+    [ "$rss" -gt $(( size / 2 )) ] && pass "served model read in at open ($rss of $size KiB)" \
+        || fail "served model read in at open ($rss of $size KiB)"
+    stop
+fi
+
 echo "=== 3. refusals ==="
 if [ -f "$DENSE" ]; then
     "$BIN" --model "$DENSE" --prompt hi --max-tokens 2 --expert-stream --no-update-check \
@@ -117,6 +135,11 @@ timeout 60 "$BIN" "${ARGS[@]}" --expert-stream --fit auto > "$TMP/fit.txt" 2>&1 
 rc=$?
 [ $rc -ne 0 ] && grep -q "does not run with --fit" "$TMP/fit.txt" && pass "--fit refused" \
     || fail "--fit refused (rc $rc)"
+DAVROS_MOE_FUSED=0 timeout 120 "$BIN" "${ARGS[@]}" --expert-stream > "$TMP/unfused.txt" 2>&1 \
+    < /dev/null
+rc=$?
+[ $rc -ne 0 ] && grep -q "DAVROS_MOE_FUSED=0" "$TMP/unfused.txt" && pass "DAVROS_MOE_FUSED=0 refused" \
+    || fail "DAVROS_MOE_FUSED=0 refused (rc $rc)"
 
 echo "$n_pass passed, $n_fail failed"
 [ $n_fail -eq 0 ]

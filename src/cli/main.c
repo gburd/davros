@@ -762,9 +762,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* --expert-stream: what it cannot run beside, refused before the load;
-     * then the model maps lazily (its routed experts are read into the
-     * expert cache, never all at once through the mapping). */
+    /* --expert-stream: what it cannot run beside, refused before the load. */
     {
         const char *es_no = !args.expert_stream ? NULL
                           : (args.device && strcmp(args.device, "cpu") != 0) ? "--device"
@@ -778,7 +776,6 @@ int main(int argc, char **argv) {
             threadpool_destroy(tp);
             return 1;
         }
-        if (args.expert_stream) mapped_file_set_populate(0);
     }
 
     /* --fit-measure: a mode of its own on the high-precision source. */
@@ -831,8 +828,14 @@ int main(int argc, char **argv) {
 
     if (is_gguf) {
         LoadedModel lm;
+        /* --expert-stream: this model maps lazily (its routed experts are
+         * read into the expert cache, never all at once through the
+         * mapping). Every file opened later (served and draft models,
+         * adapters) is read in at open as usual. */
+        if (args.expert_stream) mapped_file_set_populate(0);
         TernaryError lerr = load_gguf_model(&lm, args.model_path, /*is_primary=*/true,
                                              0, tp, stdout_is_tty);
+        mapped_file_set_populate(1);
         if (lerr != TN_OK) {
             fprintf(stderr, "Failed to load model: %s\n", tn_error_str(lerr));
             threadpool_destroy(tp);

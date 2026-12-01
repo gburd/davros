@@ -224,7 +224,7 @@ static void stream_acquire(const TransformerWeights *w, const Config *cfg, const
     expert_cache_wait(c, layer, picks, n, refs);
 }
 
-static int moe_fused_enabled(void) {
+int moe_fused_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
         const char *e = getenv("DAVROS_MOE_FUSED");
