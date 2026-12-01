@@ -32,8 +32,12 @@ int inject_text_into_kv(const char *text, const Config *cfg, const TransformerWe
             return -2;
         }
         /* Run forward pass for the token in the current_pos to populate KV */
-        (void)transformer_forward(tokens[i], s->current_pos, cfg, w, s, mc, tp);
-        if (dist_plan_failed()) { free(tokens); return -1; }   /* a --remote-layers worker is gone */
+        /* NULL: a layer could not run (logged). */
+        if (!transformer_forward(tokens[i], s->current_pos, cfg, w, s, mc, tp) ||
+            dist_plan_failed()) {   /* or a --remote-layers worker is gone */
+            free(tokens);
+            return -1;
+        }
         s->current_pos++;
     }
 

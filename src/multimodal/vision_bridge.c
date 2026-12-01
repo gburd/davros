@@ -37,7 +37,10 @@ int inject_vision_into_kv_cache(RunState *s, Config *p, TransformerWeights *w,
         // For now, let's call it manually using the standard behavior, but if token == -1 is not supported,
         // we might just need to modify transformer_forward or replicate the layers loop.
 
-        transformer_forward(-1, s->current_pos, p, w, s, mc, tp);
+        if (!transformer_forward(-1, s->current_pos, p, w, s, mc, tp)) {
+            DLOG_ERROR("Error: a layer could not run while the image was being read");
+            return -1;
+        }
         if (dist_plan_failed()) {
             DLOG_ERROR("Error: a --remote-layers worker failed while the image was being read");
             return -1;

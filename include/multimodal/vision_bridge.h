@@ -26,7 +26,8 @@ typedef struct {
  * @param mc The model's MoE configuration (NULL for a dense model)
  * @param v Vision Context containing projected embeddings
  * @param tp Thread Pool
- * @return 0, or -1 (embed_dim mismatch, or a --remote-layers worker failed)
+ * @return 0, or -1 (embed_dim mismatch, a layer that could not run, or a
+ *         --remote-layers worker failed)
  */
 int inject_vision_into_kv_cache(RunState *s, Config *p, TransformerWeights *w,
                                 const MoEConfig *mc, const VisionContext *v, ThreadPool *tp);

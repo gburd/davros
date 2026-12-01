@@ -128,8 +128,17 @@ void generate_ex(const Config *cfg, const TransformerWeights *w,
         if (w->nemo) (void)prefill_nemotron(&g, cfg, w, s, tp);
         else         (void)prefill_chunked(&g, cfg, w, s, mc, tp);
         int token, pos;
-        while (!aborted(&g) && gen_session_input(&g, &token, &pos))
-            gen_session_consume(&g, transformer_forward(token, pos, cfg, w, s, mc, tp));
+        while (!aborted(&g) && gen_session_input(&g, &token, &pos)) {
+            float *logits = transformer_forward(token, pos, cfg, w, s, mc, tp);
+            /* NULL is a layer that could not run (logged). consume() takes a
+             * NULL on a prompt row before the last for "no logits wanted". */
+            if (!logits) {
+                g.finish = GEN_FINISH_ERROR;
+                g.done = 1;
+                break;
+            }
+            gen_session_consume(&g, logits);
+        }
     }
     gen_session_end(&g);
 }

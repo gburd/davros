@@ -294,7 +294,8 @@ static const char *replay_blocker(const DistPlan *dp, const RunState *s, int pos
  * Mamba layers reset at position 0 and end in the state they had. The node
  * rebuilds its KV; its outputs before pos are dropped. Costs one forward
  * pass through layers [0, node->end) per position, on top of the node's
- * own work. Returns TN_OK, or the error of the node that failed (*at). */
+ * own work. Returns TN_OK, or the error of the node that failed (*at), or
+ * of a local layer (*at NULL). */
 static TernaryError replay(DistPlan *dp, RemoteNode *node, RunState *s, int pos,
                            RemoteNode **at) {
     const Config *cfg = dp->cfg;
@@ -310,7 +311,8 @@ static TernaryError replay(DistPlan *dp, RemoteNode *node, RunState *s, int pos,
         while (l < node->start && e == TN_OK) {
             RemoteNode *rn = dist_plan_node_starting_at(dp, l);
             if (!rn) {
-                transformer_layer_forward(s, w, cfg, dp->mc, l, q, dp->tp);
+                e = transformer_layer_forward(s, w, cfg, dp->mc, l, q, dp->tp);
+                if (e != TN_OK) *at = NULL;   /* a local layer: no node failed */
                 l++;
             } else if ((e = send_forward(dp, rn, s->x, q, pinned)) != TN_OK) {
                 *at = rn;
@@ -353,6 +355,10 @@ static TernaryError recover(DistPlan *dp, RemoteNode *node, RunState *s, int pos
                       "in {:.2} s", node->host, node->port, (double)(t1 - t0) / 1e9, pos + 1,
                       (double)(xtc_clock_mono() - t1) / 1e9);
             return TN_OK;
+        }
+        if (!at) {
+            DLOG_ERROR("[dist] a local layer failed during the replay: {}", tn_error_str(e));
+            return e;
         }
         DLOG_ERROR("[dist] layers {}-{} on {}:{} failed during the replay: {}",
                    at->start, at->end, at->host, at->port, tn_error_str(e));

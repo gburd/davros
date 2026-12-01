@@ -91,13 +91,15 @@ static double run_pp(const int *ids, int n, int chunk, LoadedModel *m, SpecBatch
     return t;
 }
 
-/* Seconds to decode n tokens greedily after a prompt of n_prompt rows. */
+/* Seconds to decode n tokens greedily after a prompt of n_prompt rows, or
+ * -1 when a forward pass fails. */
 static double run_tg(int first, int n_prompt, int n, LoadedModel *m, ThreadPool *tp) {
     int tok = first;
     double t0 = now_s();
     for (int i = 0; i < n; i++) {
         const float *lg = transformer_forward(tok, n_prompt + i, &m->config, &m->weights,
                                               m->state, &m->moe_config, tp);
+        if (!lg) return -1.0;
         tok = argmax(lg, m->config.vocab_size);
     }
     return now_s() - t0;
@@ -215,6 +217,7 @@ int main(int argc, char **argv) {
             if (ttg[r] < 0) { fprintf(stderr, "forward failed\n"); return 1; }
         } else {
             ttg[r] = n_tg > 0 ? run_tg(last, n_pp, n_tg, &m, tp) : 0.0;
+            if (ttg[r] < 0) { fprintf(stderr, "forward failed\n"); return 1; }
         }
         printf("round %d: pp%d %.3f s (%.1f tok/s)", r, n_pp, tpp[r], n_pp / tpp[r]);
         if (n_tg > 0) printf("  tg%d%s %.3f s (%.1f tok/s)", n_tg, batch > 1 ? "xB" : "",

@@ -137,6 +137,7 @@ TernaryError vision_pipeline_run(const char *image_path,
                             printf("  Projector done: %d tokens x %d-dim  (scale_factor=%d)\n",
                                    out_tokens, cfg->dim, vm.proj.scale_factor);
 
+                            int prefix_failed = 0;
                             /* For ChatML-style models (chat_template contains "im_start"),
                              * pre-process a chat prefix so visual tokens land at the correct
                              * sequence position (after "User: "), matching training layout.
@@ -153,13 +154,20 @@ TernaryError vision_pipeline_run(const char *image_path,
                                                              prefix_toks, 32);
                                 if (n_pre > 0) {
                                     for (int pi = 0; pi < n_pre && !dist_plan_failed(); pi++) {
-                                        transformer_forward(prefix_toks[pi], s->current_pos,
-                                                            cfg, w, s, mc, tp);
+                                        if (!transformer_forward(prefix_toks[pi], s->current_pos,
+                                                                 cfg, w, s, mc, tp)) {
+                                            /* A layer refused (logged): text only, from
+                                             * where the prefix began. */
+                                            s->current_pos -= pi;
+                                            prefix_failed = 1;
+                                            break;
+                                        }
                                         s->current_pos++;
                                     }
                                     const char *stripped = prompt_text;
                                     size_t pfx_len = strlen(vis_prefix);
-                                    if (strncmp(stripped, vis_prefix, pfx_len) == 0)
+                                    if (!prefix_failed &&
+                                        strncmp(stripped, vis_prefix, pfx_len) == 0)
                                         stripped += pfx_len;
                                     if (stripped_prompt_buf && stripped_prompt_buf_cap > 0) {
                                         snprintf(stripped_prompt_buf, stripped_prompt_buf_cap, "%s", stripped);
@@ -172,8 +180,11 @@ TernaryError vision_pipeline_run(const char *image_path,
                             vctx.patch_embeddings = projected;
                             vctx.num_patches      = out_tokens;
                             vctx.embed_dim        = cfg->dim;
-                            if (dist_plan_failed() ||
-                                inject_vision_into_kv_cache(s, cfg, w, mc, &vctx, tp) != 0) {
+                            if (prefix_failed) {
+                                result = TN_ERR_UNSUPPORTED;
+                            } else if (dist_plan_failed() ||
+                                       inject_vision_into_kv_cache(s, cfg, w, mc, &vctx,
+                                                                   tp) != 0) {
                                 result = TN_ERR_SOCKET_CREATE;
                             } else {
                                 printf("  Vision context injected (%d KV tokens)\n\n",
