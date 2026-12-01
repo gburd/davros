@@ -83,6 +83,41 @@ Two changes would close most of the gap, and neither is built:
 `--n-cpu-moe 42` puts 6 layers' experts on the GPU: 6 fewer segments a token, and it helps at
 c4 and c16 more than at c1.
 
+### The host experts' extra time was a read-in hint (2026-12-01)
+
+The 0.71 ms a layer of host experts above was 1.3 times what the same experts take on the CPU
+alone, and the CPU alone was not slower than llama.cpp: one-row decode, 12 threads on CPUs
+0-11, davros 23.2 and 22.8 tok/s against `llama-bench` tg128 21.9 and 22.0. With
+`TN_STEP_TIMING`, one request of 128 tokens, the CPU alone spent 440 us a layer in "MoE routed
+experts" and the split 576 us. Keeping the pool's workers polling through the GPU segments
+(they parked about once a layer) took their sleeps from 8900 to 30 and left the 576 us as it
+was, as did 11 threads instead of 12. The time was kernel time on the dispatching thread: each
+MoE layer called `posix_madvise(WILLNEED)` on the 24 matrices of the 8 picked experts, 120 to
+150 us a layer on a model that `MAP_POPULATE` had already read in whole. The CPU's one-row
+path made the same calls outside every timed step, so only the split's rows path showed them.
+
+The fix (`mapped_file_willneed`) asks only while a mapping might page from disk. Six
+interleaved rounds, one request of 128 tokens, TPOT in ms, under floki's lock, this branch
+before and after the fix on the same base:
+
+| run | before | after |
+|---|---|---|
+| CPU alone | 44.55 ± 1.08 | 37.15 ± 0.43 |
+| `--cpu-moe` on the RTX (Vulkan) | 45.84 ± 0.36 | 35.97 ± 1.84 |
+| CPU alone, c7i.8xlarge (Xeon 8488C, 16 threads, on master) | 24.38 ± 0.15 | 21.38 ± 0.21 |
+
+The split now decodes faster than the CPU alone, by the attention the GPU takes. Each pair
+gave the same 128 tokens.
+
+The hint still pays where the model does not stay in memory, so it stays on there. Hints go
+off only when every mapping was read in whole at open and fits in 90% of the memory the process
+may take. With the model in a 12 GiB `MemoryMax` cgroup (cold page cache, CPU alone, 64 tokens,
+two rounds) decode runs at 11.8 and 12.0 tok/s with the hint at every layer (the old code), 9.8
+and 11.9 with the new rule (which keeps the hint there), and 3.1 and 2.1 with no hint. A server whose model is evicted after load (its cgroup's `MemoryMax` lowered from
+40 to 12 GiB between requests) sees the major page faults at its next forward pass, turns the
+hints back on and logs it once: 61.4 and 56.2 ms a token after the eviction, against 60.5 and
+55.3 for the old code and 253 and 262 with no hint at all.
+
 ### NVIDIA's fence wait
 
 Before 7ff94744 the split decoded at 2.3 tok/s. `vkWaitForFences` on the 595 driver took about
