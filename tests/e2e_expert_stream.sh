@@ -101,6 +101,14 @@ same=1
 for i in 0 1 2 3; do cmp -s "$TMP/one$i.txt" "$TMP/par$i.txt" || same=0; done
 [ $same = 1 ] && pass "4 at once: each its own text" || fail "4 at once: each its own text"
 stop
+# Three slots, the fewest the cache takes (top-k + 1 on TinyMixtral's top-2):
+# a batched step of 4 rows can pin every one of the 4 experts, and the
+# server says the overflow comes from the mapping.
+mb3=$(echo "$one" | awk '{ printf "%d", $1 * 3 + 1 }')
+serve --expert-stream --expert-cache-mb "$mb3" || fail "3-slot server starts"
+grep -q "rows a step can pin up to" "$TMP/server.log" && pass "a cache below a step's picks is noted" \
+    || fail "a cache below a step's picks is noted"
+stop
 
 # The served model's mapping, right after start and before any request to
 # it: populated at open (most of the file resident; the loader drops only

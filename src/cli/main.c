@@ -868,7 +868,10 @@ int main(int argc, char **argv) {
         }
         if (args.expert_stream) {
             const MoeStreamOpts so = { (size_t)args.expert_cache_mb << 20, 1,
-                                       args.expert_prefetch ? 1 : 0 };
+                                       args.expert_prefetch ? 1 : 0,
+                                       args.server_mode ? args.engines : 1,
+                                       args.server_mode && args.parallel > 1
+                                           ? args_batch_tokens(&args) : 1 };
             if (src_kind != SRC_KIND_GGUF ||
                 moe_stream_attach(&lm.weights, &p, &mc, &lm.gguf_hdr, args.model_path,
                                   src_model_data_offset(src), &so) != 0) {

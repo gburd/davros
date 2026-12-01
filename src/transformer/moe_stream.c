@@ -193,6 +193,23 @@ static int budget_too_big(size_t asked, size_t budget, size_t kept, size_t room)
     return 1;
 }
 
+/* Says, once at attach, when the cache is smaller than what the forward
+ * passes can pin at once: each engine's step pins every expert any of its
+ * rows picked (up to all of a layer's experts), and a pick that finds every
+ * slot pinned is served from the mapping (the same bytes, read through the
+ * page cache). Text is unchanged; reads are what grows. */
+static void note_overflow(const MoeStreamOpts *o, const MoEConfig *mc, int n_slots) {
+    const long rows = o->step_rows > 0 ? o->step_rows : 1;
+    const long engines = o->engines > 0 ? o->engines : 1;
+    long per_step = rows * (long)mc->num_experts_per_tok;
+    if (per_step > mc->num_experts) per_step = mc->num_experts;
+    const long want = engines * per_step;
+    if (want <= n_slots) return;
+    printf("[expert-stream] %ld engine(s) x %ld rows a step can pin up to %ld experts a layer, "
+           "more than the cache's %d: the rest are read from the mapping (same text)\n",
+           engines, rows, want, n_slots);
+}
+
 int moe_stream_attach(TransformerWeights *w, const Config *cfg, const MoEConfig *mc,
                       const GGUFHeader *hdr, const char *path, uint64_t data_off,
                       const MoeStreamOpts *o) {
@@ -245,6 +262,7 @@ int moe_stream_attach(TransformerWeights *w, const Config *cfg, const MoEConfig 
            100.0 * (double)st.n_slots * (double)max_expert / (double)routed,
            st.direct ? "direct" : "buffered", ms->prefetch ? ", next layer read ahead" : "",
            (double)resident / (1u << 30));
+    note_overflow(o, mc, st.n_slots);
     w->expert_stream = ms;
     return 0;
 }

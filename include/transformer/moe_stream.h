@@ -28,6 +28,8 @@ typedef struct {
     size_t cache_bytes;   /* --expert-cache-mb in bytes; 0: auto (free RAM) */
     int    direct;        /* O_DIRECT reads where the file system allows it */
     int    prefetch;      /* read the next layer's predicted experts ahead */
+    int    engines;       /* forward passes that share the cache (--engines; 0: 1) */
+    int    step_rows;     /* rows one pass may carry (--max-batched-tokens; 0: 1) */
 } MoeStreamOpts;
 
 /* Why `w` cannot stream its experts (a message for the user), or NULL when
