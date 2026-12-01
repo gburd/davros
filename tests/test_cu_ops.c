@@ -323,7 +323,7 @@ static float tp_partial(int r, int i, int k, const float *noise) {
     return big[(r + i + k) % 3];
 }
 
-static void allreduce_parts(int dev) {
+static void allreduce_parts(void) {
     cudaStream_t st[TPN] = { NULL };
     float *x_d[TPN] = { NULL }, *part_d[TPN] = { NULL };
     unsigned *counter_d[TPN] = { NULL };
@@ -376,9 +376,7 @@ static void allreduce_parts(int dev) {
     /* Step 3: every rank queues the all-reduce of its partial for each
      * sync point, the last rank first (cu_tp_begin's order), with a 10 s
      * budget; the streams run at once. */
-    int khz = 0;
-    if (cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, dev) != cudaSuccess || khz <= 0) khz = 2000000;
-    const long long budget = (long long)khz * 1000LL * 10;
+    const long long budget = 10LL * 1000000000LL;
     for (int k = 0; k < TPSTEPS && ok; k++)
         for (int r = TPN - 1; r >= 0 && ok; r--)
             ok = cu_tp_allreduce((void *)st[r], x_d[r], part_d[r] + (size_t)k * TPC, hbuf_d, flags_d, counter_d[r],
@@ -457,7 +455,7 @@ int main(void) {
         TEST_ASSERT(major >= 8 || !mma, "a device below compute 8.0 never runs the int8 tensor-core GEMV");
     gemv_parts();
     attn_parts(mask);
-    allreduce_parts(dev);
+    allreduce_parts();
     TEST_SUMMARY();
 #endif
 }

@@ -71,6 +71,7 @@
 #include <string.h>
 #if defined(DAVROS_HAS_CUDA)
 #include <poll.h>   /* the CUDA module is Linux-only */
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -396,7 +397,13 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
      * gets position 23's bits again. */
     if (n == 2) {
         cu_tp_test_fault(g, 1, 0.2);
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
         TEST_ASSERT(cu_tp_forward(g, &s1, a) != 0, "tensor parallel: a step with a rank missing fails");
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double took = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
+        printf("  tensor parallel x%d: the step with a rank missing failed after %.3f s (budget 0.2 s)\n", n, took);
+        TEST_ASSERT(took >= 0.19 && took < 5.0, "tensor parallel: the waits give up after their wall-clock budget");
         TEST_ASSERT(cu_tp_forward(g, &s1, a) == 0 && memcmp(a, b, (size_t)V * sizeof(float)) == 0,
                     "tensor parallel: the step after a failed one gets the same logits");
     }

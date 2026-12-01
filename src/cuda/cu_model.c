@@ -442,7 +442,7 @@ struct CuModel {
     unsigned *tp_counter;     /* device: [0] the last sync point */
     int *tp_err;              /* device: a wait ran past its budget */
     int *tp_err_h;            /* pinned twin of tp_err, copied out at the step's end */
-    long long tp_budget;      /* clock ticks a wait may spin (about 30 s) */
+    long long tp_budget;      /* nanoseconds a wait may spin (30 s) */
 };
 
 static int head_width(const Config *cfg, const MoEConfig *mc) {
@@ -1179,9 +1179,7 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
         const TpShape sh = tp_shape(cfg, tp->rank, tp->n);
         m->tp_rank = tp->rank; m->tp_n = tp->n; m->tp_hbuf = tp->hbuf; m->tp_flags = tp->flags;
         m->q0 = sh.q0; m->nq = sh.nq; m->k0 = sh.k0; m->nk = sh.nk; m->f0 = sh.f0; m->hidden = sh.hid;
-        int khz = 0;
-        if (cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, d->index) != cudaSuccess || khz <= 0) khz = 2000000;
-        m->tp_budget = (long long)khz * 1000LL * 30;
+        m->tp_budget = 30LL * 1000000000LL;
     }
     m->kv_dim = m->hd * m->nk; m->qd = m->hd * m->nq;
     m->l0 = l0; m->n_layers = l1 - l0; m->first = l0 == 0; m->last = l1 == cfg->n_layers && m->tp_rank == 0;
@@ -1920,13 +1918,7 @@ float *cu_tp_end(CuTp *g) {
 void cu_tp_test_fault(CuTp *g, int rank, double budget_s) {
     if (!g) return;
     g->drop = rank;
-    for (int r = 0; budget_s > 0 && r < g->n; r++) {
-        CuModel *m = g->rank[r];
-        int khz = 0;
-        if (cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, m->dev->index) != cudaSuccess || khz <= 0)
-            khz = 2000000;
-        m->tp_budget = (long long)((double)khz * 1000.0 * budget_s);
-    }
+    for (int r = 0; budget_s > 0 && r < g->n; r++) g->rank[r]->tp_budget = (long long)(budget_s * 1e9);
 }
 
 int cu_tp_test_same_x(CuTp *g, int rows) {

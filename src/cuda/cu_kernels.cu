@@ -1602,16 +1602,30 @@ __global__ void tp_publish_kernel(const float *part, float *hbuf, volatile unsig
     }
 }
 
-/* One thread: every rank's flag at the next sync point, or past budget
- * clock ticks the error flag; once it is set, later waits return at once
+/* Wall-clock nanoseconds on the device (PTX %globaltimer), unlike
+ * clock64(), which counts the SM's current clock. */
+static __device__ __forceinline__ long long tp_now_ns(void) {
+#if defined(__HIPCC__)
+    /* shortcut: wall_clock64() ticks at hipDeviceAttributeWallClockRate, not 1 GHz; scale the
+     * budget by it when tensor parallel is enabled on HIP (cu_tp_supported refuses it now). */
+    return (long long)wall_clock64();
+#else
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return (long long)t;
+#endif
+}
+
+/* One thread: every rank's flag at the next sync point, or past budget_ns
+ * of wall time the error flag; once it is set, later waits return at once
  * (the step fails rather than hangs). Then the sync point advances. */
 __global__ void tp_wait_kernel(volatile const unsigned *flags, unsigned *counter, volatile int *err, int n_ranks,
-                               long long budget) {
+                               long long budget_ns) {
     unsigned c = counter[0] + 1u;
-    long long t0 = clock64();
+    long long t0 = tp_now_ns();
     for (int r = 0; r < n_ranks && !*err; r++)
         while ((int)(flags[r * 32] - c) < 0)
-            if (clock64() - t0 > budget) {
+            if (tp_now_ns() - t0 > budget_ns) {
                 *err = 1;
                 break;
             }
@@ -1647,10 +1661,10 @@ extern "C" int cu_tp_kernels_load(void) {
 
 extern "C" int cu_tp_allreduce(void *st, float *x, const float *part, float *hbuf, unsigned *flags,
                                unsigned *counter, int *err, int rank, int n_ranks, size_t count, int acc,
-                               long long budget) {
+                               long long budget_ns) {
     unsigned blocks = (unsigned)((count + 255) / 256);
     tp_publish_kernel<<<blocks, 256, 0, ST(st)>>>(part, hbuf, flags, counter, rank, n_ranks, count);
-    tp_wait_kernel<<<1, 1, 0, ST(st)>>>(flags, counter, err, n_ranks, budget);
+    tp_wait_kernel<<<1, 1, 0, ST(st)>>>(flags, counter, err, n_ranks, budget_ns);
     tp_reduce_kernel<<<blocks, 256, 0, ST(st)>>>(x, hbuf, counter, n_ranks, count, acc);
     return LAUNCHED();
 }
