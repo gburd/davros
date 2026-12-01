@@ -103,6 +103,9 @@ static void test_loader(void) {
     TEST_ASSERT(old && dv_device_host_memory(old, NULL) == 0, "its missing device_host_memory op: 0");
     TEST_ASSERT(old && !dv_op_has(old, device_free) && dv_device_free(old, NULL) == 0,
                 "its missing device_free op: 0 (not known)");
+    TEST_ASSERT(old && !dv_op_has(old, part_fixed_bytes) && !dv_op_has(old, tp_supported) &&
+                    !dv_op_has(old, part_create_tp),
+                "its table ends before the part_fixed_bytes and tensor-parallel ops");
     /* A module of the previous ABI whose table is as long as this host's
      * (ABI 11 grew only DvHost, so an ABI 10 module's table is): it
      * accepts this host and loads. */

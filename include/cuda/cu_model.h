@@ -123,8 +123,8 @@ int cu_model_forward(CuModel *m, const DvStep *s, float *out);
  * group holds n times the context one GPU would at the same memory. The
  * devices must outlive the group; each stays usable by one thread at a
  * time (the group's caller). */
-#define CU_TP_MAX 8
-#define CU_TP_MAX_STR "8"
+#define CU_TP_MAX DV_TP_MAX
+#define CU_TP_MAX_STR DV_TP_MAX_STR
 typedef struct CuTp CuTp;
 /* NULL when layers of this model split over n GPUs, else why not. */
 const char *cu_tp_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int n);

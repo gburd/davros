@@ -1439,7 +1439,7 @@ static void tp_out(CuModel *m, const CuW *wt, const float *in, int n) {
     }
     mm(m, wt, in, m->tp_part, n, 0);
     CHK(cu_tp_allreduce((void *)m->dev->stream, m->x, m->tp_part, m->tp_hbuf, m->tp_flags, m->tp_counter,
-                        m->tp_err, m->tp_rank, m->tp_n, (size_t)n * (size_t)m->dim, 1, m->tp_budget));
+                        m->tp_err, m->tp_rank, m->tp_n, (size_t)n * (size_t)m->dim, m->tp_budget));
 }
 
 /* A step's pieces, queued on m's stream: the meta copy in (record_in),

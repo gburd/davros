@@ -1633,16 +1633,15 @@ __global__ void tp_wait_kernel(volatile const unsigned *flags, unsigned *counter
     counter[0] = c;
 }
 
-/* Thread per float: x[i] (+)= the ranks' hbuf[slot][r][i] summed in rank
+/* Thread per float: x[i] += the ranks' hbuf[slot][r][i] summed in rank
  * order (the sync point already advanced by tp_wait_kernel). */
-__global__ void tp_reduce_kernel(float *x, const float *hbuf, const unsigned *counter, int n_ranks, size_t count,
-                                 int acc) {
+__global__ void tp_reduce_kernel(float *x, const float *hbuf, const unsigned *counter, int n_ranks, size_t count) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const volatile float *h = (const volatile float *)hbuf + tp_slot(counter[0]) * (size_t)n_ranks * count;
     float s = 0.0f;
     for (int r = 0; r < n_ranks; r++) s += h[(size_t)r * count + i];
-    x[i] = acc ? x[i] + s : s;
+    x[i] = x[i] + s;
 }
 
 /* Loading a kernel on its first launch (CUDA's lazy module loading, the
@@ -1660,11 +1659,11 @@ extern "C" int cu_tp_kernels_load(void) {
 }
 
 extern "C" int cu_tp_allreduce(void *st, float *x, const float *part, float *hbuf, unsigned *flags,
-                               unsigned *counter, int *err, int rank, int n_ranks, size_t count, int acc,
+                               unsigned *counter, int *err, int rank, int n_ranks, size_t count,
                                long long budget_ns) {
     unsigned blocks = (unsigned)((count + 255) / 256);
     tp_publish_kernel<<<blocks, 256, 0, ST(st)>>>(part, hbuf, flags, counter, rank, n_ranks, count);
     tp_wait_kernel<<<1, 1, 0, ST(st)>>>(flags, counter, err, n_ranks, budget_ns);
-    tp_reduce_kernel<<<blocks, 256, 0, ST(st)>>>(x, hbuf, counter, n_ranks, count, acc);
+    tp_reduce_kernel<<<blocks, 256, 0, ST(st)>>>(x, hbuf, counter, n_ranks, count);
     return LAUNCHED();
 }

@@ -380,7 +380,7 @@ static void allreduce_parts(void) {
     for (int k = 0; k < TPSTEPS && ok; k++)
         for (int r = TPN - 1; r >= 0 && ok; r--)
             ok = cu_tp_allreduce((void *)st[r], x_d[r], part_d[r] + (size_t)k * TPC, hbuf_d, flags_d, counter_d[r],
-                                 err_d[r], r, TPN, TPC, 1, budget) == 0;
+                                 err_d[r], r, TPN, TPC, budget) == 0;
     ok = ok && cudaDeviceSynchronize() == cudaSuccess;
     TEST_ASSERT(ok, "all-reduce: 3 sync points of 3 ranks ran");
     /* Step 4: every rank's x has the host's bits, and no wait gave up. */

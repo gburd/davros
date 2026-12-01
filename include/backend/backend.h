@@ -52,6 +52,11 @@
  * an older one in that range loads, and an op past its table's size is
  * absent (dv_op_has). */
 #define DV_BACKEND_ABI_MIN 7
+
+/* The most devices of a tensor-parallel group (--tensor-parallel, the
+ * part_create_tp op), and the same as a string for messages. */
+#define DV_TP_MAX 8
+#define DV_TP_MAX_STR "8"
 #define DV_BACKEND_ENTRY_SYMBOL "davros_backend_entry"
 
 /* The build a binary or module comes from: the davros version string
@@ -284,7 +289,8 @@ typedef struct DvBackendOps {
     size_t      (*part_fixed_bytes)(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
                                     const DvPartSpec *spec);
 
-    /* Tensor parallel (ABI 11, ROADMAP 5.6; NULL in backends without it):
+    /* Tensor parallel (ABI 11, ROADMAP 5.6; NULL in backends without it;
+     * n is 2 to DV_TP_MAX):
      * layers [spec->l0, spec->l1) over the n devices d[0..n-1] of this
      * backend as one part, each layer's attention heads and FFN rows split
      * over them and their partial sums all-reduced after the attention
@@ -327,13 +333,6 @@ static inline size_t dv_device_free(const DvBackendOps *ops, const DvDevice *d) 
 static inline void dv_device_driver(const DvBackendOps *ops, const DvDevice *d, char *buf, size_t cap) {
     if (dv_op_has(ops, device_driver)) ops->device_driver(d, buf, cap);
     else snprintf(buf, cap, "unknown");
-}
-
-/* DvBackendOps.part_fixed_bytes for spec on d; 0 (not known) when the
- * module predates the op or has none. */
-static inline size_t dv_part_fixed_bytes(const DvBackendOps *ops, const DvDevice *d, const Config *cfg,
-                                         const TransformerWeights *w, const DvPartSpec *spec) {
-    return dv_op_has(ops, part_fixed_bytes) ? ops->part_fixed_bytes(d, cfg, w, spec) : 0;
 }
 
 /* The function a module exports under DV_BACKEND_ENTRY_SYMBOL. Returns its

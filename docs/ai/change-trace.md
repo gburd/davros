@@ -307,7 +307,7 @@
   part bytes, the measured split lowers its probe context until the caps hold the model, and
   `placement_fit_ctx` takes the largest multiple of 256 that fits.
 - Why: the 72B over four T4s got 256 tokens a request (mistakes 2026-11-29).
-- Affected: backend.h (ABI 11, `dv_part_fixed_bytes`), every ops table, cu_model.c, device_multi.c,
+- Affected: backend.h (ABI 11), every ops table, cu_model.c, device_multi.c,
   placement.c; tests test_placement (test_context_72b), test_cu_model (part 12).
 - Merge note: w7-place also appends an op as ABI 11; whichever merges second renumbers to 12
   (the number is only `DV_BACKEND_ABI` in backend.h).

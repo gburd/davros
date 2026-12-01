@@ -152,8 +152,8 @@ int cu_enc_attention(void *st, const float *q, const float *k, const float *v, f
  * zeroed once and shared by the group; counter ([2] unsigned) and err
  * are this rank's, in device memory, zeroed once. Each rank queues the
  * same sequence of calls; call k of every rank meets the others' call k.
- * x (+)= the sum of the ranks' part in rank order (acc: added to x), the
- * same bits on every rank. A rank that waits longer than budget_ns
+ * x += the sum of the ranks' part in rank order, the same bits on every
+ * rank. A rank that waits longer than budget_ns
  * nanoseconds of wall time sets *err and goes on (its result is then
  * wrong: the caller fails the step). NB: every rank's stream must be able
  * to run its wait while the others are still queueing: the ranks' streams
@@ -161,7 +161,7 @@ int cu_enc_attention(void *st, const float *q, const float *k, const float *v, f
  * (CUDA_LAUNCH_BLOCKING=1, compute-sanitizer, one GPU without concurrent
  * kernels for ranks as streams) turns each wait into a budget expiry. */
 int cu_tp_allreduce(void *st, float *x, const float *part, float *hbuf, unsigned *flags, unsigned *counter,
-                    int *err, int rank, int n_ranks, size_t count, int acc, long long budget_ns);
+                    int *err, int rank, int n_ranks, size_t count, long long budget_ns);
 /* Loads cu_tp_allreduce's kernels on the current device (before a group's
  * first step: a kernel loaded at its first launch may wait for a spinning
  * one). Returns 0 or -1. */

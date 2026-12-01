@@ -1,4 +1,5 @@
 #include "cli/args.h"
+#include "backend/backend.h"   /* DV_TP_MAX */
 #include "transformer/attn_tiled.h"
 #include "kv_cache/kv_quant_ops.h"
 #include "api/chat_compile.h"
@@ -834,8 +835,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             const char *v = argv[++i];
             char *end = NULL;
             long n = strtol(v, &end, 10);
-            if (end == v || *end != '\0' || n < 1 || n > 8) {
-                fprintf(stderr, "Error: --tensor-parallel must be 1 to 8 (GPUs per group)\n");
+            if (end == v || *end != '\0' || n < 1 || n > DV_TP_MAX) {
+                fprintf(stderr, "Error: --tensor-parallel must be 1 to " DV_TP_MAX_STR " (GPUs per group)\n");
                 return TN_ERR_INVALID_CONFIG;
             }
             args->tensor_parallel = (int)n;

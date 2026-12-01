@@ -151,7 +151,7 @@ typedef struct {
     /* --tensor-parallel (ROADMAP 5.6): part i's devices after part_dev[i]
      * (part_tp[i] of them in all: 0 or 1 for a part on one device), closed
      * after the part. */
-    DvDevice        *part_tp_dev[API_MAX_PARTS][7];
+    DvDevice        *part_tp_dev[API_MAX_PARTS][DV_TP_MAX - 1];
     int              part_tp[API_MAX_PARTS];
     int              n_parts;
     /* A --device list (ROADMAP 5.6): the parts are on several devices in

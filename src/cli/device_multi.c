@@ -34,7 +34,6 @@
  * devices of one backend, which holds one part (DvBackendOps.part_create_tp):
  * dev is the first, tp_dev[0..tp-1] all of them, room the smallest one's
  * (each holds a share of every layer). */
-#define MULTI_TP_MAX 8
 typedef struct {
     const DvBackendOps *ops;
     DvDevice           *dev;
@@ -43,7 +42,7 @@ typedef struct {
     int                 exact;      /* the backend counts a part's bytes (part_fixed_bytes) */
     size_t              room;       /* bytes its weights and KV may take (a run: on each device) */
     int                 tp;         /* devices in the run (0 or 1: one device) */
-    DvDevice           *tp_dev[MULTI_TP_MAX];
+    DvDevice           *tp_dev[DV_TP_MAX];
 } MultiDev;
 
 /* What a device keeps free beside a part whose bytes the backend counts
@@ -105,11 +104,12 @@ static int group_runs(MultiDev *d, int *nd, int n, const Config *cfg, const Tran
                       const MoEConfig *mc, const char *list) {
     if (n <= 1) return 0;
     const char *why = NULL;
-    if (n > MULTI_TP_MAX) why = "at most 8 GPUs a group";
+    if (n > DV_TP_MAX) why = "at most " DV_TP_MAX_STR " GPUs a group";
     else if (*nd % n) why = "the device list is not a whole number of groups";
     for (int i = 0; !why && i < *nd; i++)
-        if (d[i].is_cpu || d[i].ops != d[i - i % n].ops || !dv_op_has(d[i].ops, part_create_tp) ||
-            !dv_op_has(d[i].ops, tp_fixed_bytes) || !dv_op_has(d[i].ops, tp_kv_bytes_per_pos))
+        if (d[i].is_cpu || d[i].ops != d[i - i % n].ops || !dv_op_has(d[i].ops, tp_supported) ||
+            !dv_op_has(d[i].ops, part_create_tp) || !dv_op_has(d[i].ops, tp_fixed_bytes) ||
+            !dv_op_has(d[i].ops, tp_kv_bytes_per_pos))
             why = "every device of a group is a GPU of one backend that runs tensor parallel (cuda)";
     if (!why) why = d[0].ops->tp_supported(cfg, w, mc, n);
     if (why) {
