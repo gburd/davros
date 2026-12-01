@@ -23,7 +23,8 @@
 #     jobs; /v1/config features.placement.groups is the device count;
 #   - tensor parallel (--tensor-parallel, ROADMAP 5.6): on CUDA, the list
 #     as one group gives the golden reply equal to the first device's
-#     alone, and /v1/config's one part names the group's size; on a
+#     alone, /v1/config's one part names the group's size and lists its
+#     devices, and /metrics has a busy line for each of its GPUs; on a
 #     backend without it (Vulkan), the flag is refused with the reason;
 #     without a list it is refused too;
 #   - a split that does not sum to the model's layers is refused, and so
@@ -288,12 +289,19 @@ if [ "$DEV" = cuda ]; then
     start_server --device "$E2E_DEVICES" --tensor-parallel "$ND" --parallel 2 || exit 1
     tp_reply=$(ask)
     tp_parts=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c \
-        'import json,sys; p=json.load(sys.stdin)["features"]["placement"].get("parts", []); print(len(p), p[0]["tensor_parallel"] if p else 0)')
+        'import json,sys; p=json.load(sys.stdin)["features"]["placement"].get("parts", []); print(len(p), p[0]["tensor_parallel"] if p else 0, len(p[0].get("devices", [])) if p else 0)')
+    tp_busy=$(curl -s "http://127.0.0.1:$PORT/metrics" | sed -n 's/^davros_gpu_busy_seconds_total{device="gpu[0-9]*",[^}]*} //p')
     stop_server
-    if [ "$tp_reply" = "$ref" ] && [ "$tp_parts" = "1 $ND" ]; then
-        pass "tensor parallel over $ND GPUs: one part, the reply equals $FIRST alone"
+    if [ "$tp_reply" = "$ref" ] && [ "$tp_parts" = "1 $ND $ND" ]; then
+        pass "tensor parallel over $ND GPUs: one part listing $ND devices, the reply equals $FIRST alone"
     else
         fail "tensor parallel: parts '$tp_parts', reply '$tp_reply' against '$ref'"
+    fi
+    if [ "$(echo "$tp_busy" | grep -c .)" = "$ND" ] &&
+       python3 -c 'import sys; sys.exit(0 if all(float(x) > 0 for x in sys.argv[1:]) else 1)' $tp_busy 2>/dev/null; then
+        pass "tensor parallel: /metrics has every GPU of the group busy"
+    else
+        fail "tensor parallel /metrics GPU busy: '$(echo "$tp_busy" | tr '\n' ' ')'"
     fi
 else
     timeout 120 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check \
