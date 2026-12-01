@@ -88,7 +88,9 @@ Tested end to end:
 | BitNet b1.58 2B-4T | converted `.bin`, official I2_S GGUF |
 | Falcon3-3B-Instruct-1.58bit | I2_S GGUF |
 | Ternary-Bonsai-27B (Qwen 3.5 hybrid) | Q2_0 GGUF |
-| DeepSeek-V2-Lite-Chat | Q4_K_S, Q2_K GGUF |
+| DeepSeek-V2-Lite-Chat | Q4_K_S, Q2_K, Q4_K_M (current layout) GGUF |
+| GigaChat3.1-10B-A1.8B, GLM-4.7-Flash | Q4_K_M, Q4_K GGUF |
+| Qwen3.5-0.8B / 2B | Q8_0, Q4_K_M GGUF |
 | Qwen3-8B, Qwen3-0.6B, Qwen2.5-0.5B-Instruct | Q4_K_M, Q8_0 GGUF |
 | SmolLM2-135M / 1.7B-Instruct | F16, Q8_0, Q4_K_M GGUF |
 | Mamba-130m | F16 GGUF |
@@ -117,7 +119,8 @@ against master's greedy text and with 4 concurrent requests, nothing more. The o
 - Sampling controls, JSON mode (`--json`), speculative decoding (`--draft-model`; in the server also `--spec auto|ngram`, the same text
   either way), best-of-N
   (`--best-of`) and tree search (`--mcts`)
-- LoRA adapters (`--lora`), image input (`--vision`), RAG memory (`--memory-db`), a tool-use agent
+- LoRA adapters (`--lora`), image input (`--vision`), RAG memory (`--memory-db`, dense llama-family
+  models only), a tool-use agent
   (`/agent` in the terminal chat), watermarking (`--watermark`)
 - KV cache in f32, int8 or int4 (`--kv-type`), on disk when RAM runs out (`--kv-offload`), with
   prompt caching (`--prompt-cache`)

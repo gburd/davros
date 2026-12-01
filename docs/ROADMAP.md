@@ -122,7 +122,7 @@ report §2.1) or plan item that adds it.
 | Model family | Today | Blocks |
 |---|---|---|
 | Llama 3.1–3.3 | runs (RoPE frequency factors since 2026-11-15; wikitext PPL at 12288 tokens matches llama.cpp) | |
-| Llama 4 | refused (unknown arch) | B6 chunked attention, B11, B13 |
+| Llama 4 | runs on the CPU (2026-11-30: chunked and NoPE attention, interleaved experts; greedy ids equal llama.cpp's on tiny random checkpoints; Q4_0, Q4_1 and IQ routed experts are refused at load) | GPU path; a real Scout check |
 | Mistral 7B v0.1 | loads; its sliding window is not applied | B6 |
 | Mixtral | runs (2026-11-16; Mixtral-8x7B-Instruct Q4_K_M wikitext PPL 5.0864, llama.cpp 5.0870); `--parallel` batched since 2026-11-16 | |
 | Qwen2-MoE, OLMoE, Granite-MoE, MiniMax-M2 | refused (own arch strings) | B13 for each arch |
@@ -132,10 +132,11 @@ report §2.1) or plan item that adds it.
 | Phi-2, PhiMoE | refused | B10 for Phi-2; MoE routing for PhiMoE |
 | Command-R, Cohere2, Granite, OLMo2/3, SmolLM3, Falcon, StarCoder2 | refused (unknown arch) | B7, B8, B10, B11 |
 | GPT-OSS 20B/120B | runs on the CPU (2026-11-21; MXFP4 experts, sinks, sliding window; PPL +0.27% at 256-token chunks, +0.63% / -1.7% at 512 / 1024) | GPU path |
-| DeepSeek-V2 (full), V3, R1, Kimi-K2, and any current conversion of V2-Lite | refused (split `k_b`/`v_b` or `q_lora`) | B14a, B14b, B15 |
+| DeepSeek-V2 (full), V3, R1, Kimi-K2, and any current conversion of V2-Lite | runs on the CPU (2026-11-30: absorbed MLA, query LoRA, V3 routing; V2-Lite PPL 9.729 vs llama.cpp 9.742, GigaChat3.1 10.012 vs 9.996) | B15 FP8, B14c MTP, `deepseek-v3`/`kimi-k2` pre-tokenizers, CPU expert offload for 671B |
 | DeepSeek-V3.2 and V4 Flash/PRO/V4.1 (sparse attention, hyper-connections, Engram) | refused | ds4 report §2; after B14 (5.9) |
-| GLM-4.5/4.6, GLM 5.x | refused | B11, B13, B14a; DSA and KDA layers for GLM 5 (5.9) |
-| Qwen3-Next, Qwen3.5/3.6 in any quant but PrismML Q2_0, Qwen3.8 | refused | B19; block-sparse attention and n-gram embeddings for 3.8 (5.9) |
+| GLM-4.5/4.6, GLM 5.x | GLM-4.7-Flash runs on the CPU (2026-11-30); the rest refused | B11, B13, B14a; DSA and KDA layers for GLM 5 (5.9) |
+| Qwen3.5/3.6 | runs in any quant on the CPU, one request at a time (2026-11-30: Qwen3.5-0.8B Q8_0 PPL +0.08%, Q4_K_M +0.02%; max RSS 831 MiB for the 774 MiB Q8_0 file, 1277 MiB for the 1221 MiB 2B Q4_K_M) | batched rows, GPU path |
+| Qwen3-Next, Qwen3.5-MoE, Qwen3.8 | refused | B13; block-sparse attention and n-gram embeddings for 3.8 (5.9) |
 | NVIDIA Nemotron-H (`nemotron_h_moe`, e.g. Nemotron-3.5-Bolt-74B-A9B-24GB) | runs on the CPU, one request at a time (2026-11-17: greedy ids equal llama.cpp's, wikitext-2 PPL 5.8403 against 5.8368; floki 12 threads decode 6.34 tok/s against 6.88, prefill 9.35 against 14.63) | GPU path; batching (3.1); a multi-token IQ2_XXS expert kernel for prefill |
 | Mamba-2 alone, Falcon-H1, Granite-4 hybrid, Zamba2, Jamba, RWKV, LFM2 | refused | their own layer schedules on the Mamba-2 mixer (B17 done for Nemotron-H), B18, short-conv |
 | BERT, bge, nomic-bert, Qwen3-Embedding | run on the CPU for `/v1/embeddings` (2026-11-21; cosine >= 0.9996 against llama-embedding) | |
