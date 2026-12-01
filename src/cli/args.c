@@ -1372,6 +1372,11 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
         fprintf(stderr, "Error: --device %s runs with --server only so far\n", args->device);
         return TN_ERR_INVALID_CONFIG;
     }
+    if (args->tensor_parallel > 1 && (!args->device || !strchr(args->device, ','))) {
+        fprintf(stderr, "Error: --tensor-parallel %d needs a --device list of that many GPUs or more "
+                "(cuda:0,cuda:1,...)\n", args->tensor_parallel);
+        return TN_ERR_INVALID_CONFIG;
+    }
 
     /* Only warn about missing tokenizer for non-GGUF models.
      * GGUF files embed tokenizer metadata (vocab, BPE merges, chat template,

@@ -1081,11 +1081,6 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
                 "--device list or an encoder yet\n");
         return -1;
     }
-    if (o->tp > 1 && !strchr(o->device, ',')) {
-        fprintf(stderr, "Error: --tensor-parallel %d needs a --device list of that many GPUs or more "
-                "(cuda:0,cuda:1,...)\n", o->tp);
-        return -1;
-    }
     /* A device list: layers over several devices (ROADMAP 5.6). */
     if (strchr(o->device, ',')) {
         if (device_setup_multi(ctx, cfg, w, mc, tp, max_seq, o) != 0) return -1;
