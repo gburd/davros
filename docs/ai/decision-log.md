@@ -4,6 +4,15 @@
 > Read at session start. Last updated: 2026-11-30. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-12-01 — `--isolate-engine` implies `--placement single` (owner)
+
+- Under `--placement auto` a host whose CPU beat the GPU in the start-up probe (an AMX Xeon) served
+  everything in process, and the isolated device process sat idle: the user asked for isolation and
+  got neither isolation nor the GPU. The flag exists to contain the GPU's driver, so the GPU it
+  isolates runs every step. `data` and `layers` are refused with it too: the CPU beside a child
+  cannot overlap with it while no fence crosses the process boundary (libxtc report 27). Revisit
+  (an auto that chooses only among GPU placements) once libxtc passes fds.
+
 ### 2026-11-30 — The OTLP exporter is a thread
 
 - The exporter runs on its own thread, not as a proc on the server's loop: `xtc_net_dial_deadline`

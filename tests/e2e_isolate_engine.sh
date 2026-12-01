@@ -71,14 +71,16 @@ fi
 ISO=--isolate-engine   # start_server's mode; empty: the device in this process
 start_server() {  # start_server <fault> [extra flags]
     local fault=$1; shift
-    # --placement single: the device runs every step. Under auto, a host
-    # whose CPU beats the device by the probe's margin (cpu-isolated on an
-    # AMX Xeon: 108 against 94 tok/s) serves from the in-process CPU, and
-    # no step reaches the device process.
-    # shellcheck disable=SC2086  # E2E_SERVER_ARGS is a flag list
+    # --isolate-engine implies --placement single, so the device process runs
+    # every step (under auto a host whose CPU beats the device, cpu-isolated
+    # on an AMX Xeon, served from the in-process CPU). The in-process run of
+    # the kv case (ISO empty) passes it itself, to compare like with like.
+    local place=
+    [ -z "$ISO" ] && place="--placement single"
+    # shellcheck disable=SC2086  # E2E_SERVER_ARGS and place are flag lists
     DAVROS_TEST_FAULT=$fault "$BIN" --model "$MODEL" --port "$PORT" --server --web-ui off \
         --metrics --no-update-check --threads 2 --queue-size 4 --device "$DEV" $ISO \
-        --placement single ${E2E_SERVER_ARGS:-} "$@" > "$TMP/server.log" 2>&1 &
+        $place ${E2E_SERVER_ARGS:-} "$@" > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 480); do
         curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
@@ -124,6 +126,9 @@ one_fault() {  # one_fault <fault> <log pattern> [extra flags]
     grep -q 'runs in process' "$TMP/server.log" \
         && pass "$f: the device module runs in a child process" \
         || fail "$f: no device process line"
+    curl -s "http://127.0.0.1:$PORT/v1/config" | grep -q '"placement":{"mode":"single"' \
+        && pass "$f: --isolate-engine runs placement single" \
+        || fail "$f: /v1/config placement is not single under --isolate-engine"
     local spid=$SERVER_PID
     chat 'Tell a long story. @@davros-crash-engine@@' 64 "$TMP/a" ',"ignore_eos":true' &
     local A=$!

@@ -271,9 +271,36 @@ static void test_tensor_parallel(void) {
                 "--tensor-parallel 2 with --isolate-engine is refused");
 }
 
+/* --isolate-engine (2026-12-01): implies --placement single, so the isolated
+ * GPU serves every step; any other placement is refused. */
+static void test_isolate_placement(void) {
+    char *a1[] = {"prog", "--model", "m.gguf", "--server", "--device", "vulkan",
+                  "--isolate-engine"};
+    char *a2[] = {"prog", "--model", "m.gguf", "--server", "--device", "vulkan",
+                  "--isolate-engine", "--placement", "single"};
+    char *a3[] = {"prog", "--model", "m.gguf", "--server", "--device", "vulkan",
+                  "--isolate-engine", "--placement", "auto"};
+    char *a4[] = {"prog", "--model", "m.gguf", "--server", "--device", "vulkan",
+                  "--placement", "data", "--isolate-engine"};
+    char *a5[] = {"prog", "--model", "m.gguf", "--server", "--device", "vulkan"};
+    CliArgs args;
+    TEST_ASSERT(parse_args(&args, 7, a1) == TN_OK && args.placement &&
+                strcmp(args.placement, "single") == 0,
+                "--isolate-engine alone: placement single");
+    TEST_ASSERT(parse_args(&args, 9, a2) == TN_OK && strcmp(args.placement, "single") == 0,
+                "--isolate-engine --placement single is taken");
+    TEST_ASSERT(parse_args(&args, 9, a3) != TN_OK,
+                "--isolate-engine --placement auto is refused");
+    TEST_ASSERT(parse_args(&args, 9, a4) != TN_OK,
+                "--placement data before --isolate-engine is refused");
+    TEST_ASSERT(parse_args(&args, 6, a5) == TN_OK && args.placement == NULL,
+                "without --isolate-engine the placement stays unset (auto)");
+}
+
 int main(void) {
     RUN_TEST(test_encoder_max_tokens);
     RUN_TEST(test_tensor_parallel);
+    RUN_TEST(test_isolate_placement);
     RUN_TEST(test_served_models);
     RUN_TEST(test_gpu_layers);
     RUN_TEST(test_placement);

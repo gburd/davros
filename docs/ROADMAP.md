@@ -422,8 +422,8 @@ waits for the fix rather than building its own (decision log 2026-11-11).
     reply restarts the device process (five restarts, exit at the sixth failure); each child's step
     buffers are a fresh shared-memory object, named only until the child maps it. Serving costs 5
     to 9% because libxtc passes no fds (reports 26-28: supervised xproc children receive only, no
-    fd passing, an orphaned child outlives its parent). With `--placement auto` a host whose CPU
-    wins the start-up probe serves in process and the child idles. `--kv-type` reaches the child,
+    fd passing, an orphaned child outlives its parent). It implies `--placement single`
+    (owner, 2026-12-01), so the isolated GPU runs every step. `--kv-type` reaches the child,
     so a Vulkan GPU's 8-bit KV and its context are the same with and without the flag. Open:
     Windows, several devices, CPU/GPU overlap under isolation; `child-segv` failed 2 of its 10
     checks in two runs at load about 21 (the crashed request got 500, not the retryable 503), not

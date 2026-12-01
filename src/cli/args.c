@@ -284,7 +284,8 @@ void print_usage(const char *prog_name) {
     printf("                      child, so the CPU does not prepare the next step while\n");
     printf("                      the GPU runs (see CHANGELOG for the cost). Up to 5\n");
     printf("                      restarts a minute; a 6th failure exits 70. One device,\n");
-    printf("                      decoder models; Linux, macOS and the BSDs.\n");
+    printf("                      decoder models; Linux, macOS and the BSDs. Implies\n");
+    printf("                      --placement single (any other placement is refused).\n");
     printf("  --parallel <N>      Serve up to N chat requests at once, batched into one\n");
     printf("                      forward pass per token (default: 1 = one at a time;\n");
     printf("                      max %d). Dense models only; others stay sequential.\n", DAVROS_PARALLEL_MAX);
@@ -1380,6 +1381,19 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
         fprintf(stderr, "Error: --tensor-parallel %d cannot be combined with --isolate-engine, "
                 "whose device process runs one GPU\n", args->tensor_parallel);
         return TN_ERR_INVALID_CONFIG;
+    }
+    /* The device process is there to contain the GPU, so the GPU serves every
+     * step: auto could pick the in-process CPU and leave the child idle, and
+     * data and layers would run the CPU beside a child that cannot overlap
+     * with it (no fence crosses the process boundary). */
+    if (args->isolate_engine) {
+        if (args->placement && strcmp(args->placement, "single") != 0) {
+            fprintf(stderr, "Error: --placement %s cannot be combined with --isolate-engine, "
+                    "which runs every step on the isolated GPU (--placement single)\n",
+                    args->placement);
+            return TN_ERR_INVALID_CONFIG;
+        }
+        args->placement = "single";
     }
     if (args->tensor_parallel > 1 && (!args->device || !strchr(args->device, ','))) {
         fprintf(stderr, "Error: --tensor-parallel %d needs a --device list of that many GPUs or "
