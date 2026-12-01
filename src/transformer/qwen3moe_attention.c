@@ -572,7 +572,8 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     {
         Q3RowsHeadArgs ra = { states, pos_arr, q_buf_all, attn_concat_all, layer, n_tokens,
-                              head_dim, kv_mul, q_width, n_kv_h, 0.0f, 0.0f, NULL, 0, 0, 0, 0, 0, NULL };
+                              head_dim, kv_mul, q_width, n_kv_h, 0.0f, 0.0f, NULL,
+                              0, 0, 0, 0, 0, NULL };
         q3_layer_args(&ra, cfg, w, layer, head_dim);
         if (q3_read_phase(&ra, n_heads, tp) != TN_OK) {
             free(q_buf_all); free(k_buf_all); free(v_buf_all); free(attn_concat_all);

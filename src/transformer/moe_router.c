@@ -171,7 +171,8 @@ void moe_router_select(float *expert_scores, int *selected_experts, float *selec
 
     if (gating == MOE_GATING_SOFTMAX_WEIGHT) softmax_inplace(selected_scores, top_k);
     if (gating == MOE_GATING_LLAMA4)
-        for (int i = 0; i < top_k; i++) selected_scores[i] = 1.0f / (1.0f + expf(-selected_scores[i]));
+        for (int i = 0; i < top_k; i++)
+            selected_scores[i] = 1.0f / (1.0f + expf(-selected_scores[i]));
 
     /* Step 5: optional renormalization (Qwen3-MoE norm_topk_prob) — the
      * sum is clamped like llama.cpp (smallest normal fp16) — then scale. */

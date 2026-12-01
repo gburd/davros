@@ -223,8 +223,8 @@ static void q35_linear_attn_forward(RunState *s, const TransformerWeights *w,
      * gate/beta/alpha projections to step 6 — the closest available buckets;
      * DeltaNet has no literal "Q projection"/"KV compression". */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    tn_dense_matmul_dispatch(qkv_mixed, s->xb, w->q35_ssm_qkv[layer], w->q35_ssm_type[0][layer], dim,
-                             conv_dim, tp);
+    tn_dense_matmul_dispatch(qkv_mixed, s->xb, w->q35_ssm_qkv[layer], w->q35_ssm_type[0][layer],
+                             dim, conv_dim, tp);
     if (t_step) {
         tn_step_timing_add(TN_STEP_5_Q_PROJECTION, tn_step_timing_now_ns() - t_step);
         t_step = tn_step_timing_now_ns();

@@ -294,8 +294,9 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
  * Qwen2 biases and Qwen3 QK-norm, the BitNet ReLU² branch, and the README
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
-    "llama", "llama4", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba", "nemotron_h_moe",
-    "gemma2", "gemma3", "phi3", "gpt-oss", "bert", "nomic-bert", "modern-bert", "bitnet*", NULL
+    "llama", "llama4", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba",
+    "nemotron_h_moe", "gemma2", "gemma3", "phi3", "gpt-oss", "bert", "nomic-bert",
+    "modern-bert", "bitnet*", NULL
 };
 
 /* Families whose names the generic path would accept but whose models it
@@ -1257,7 +1258,8 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
         if (gguf_find_tensor(hdr, "blk.0.attn_q_a.weight")) {
             mc->q_lora_rank = (int)gguf_meta_u32(hdr, MK("attention.q_lora_rank"), 0);
             if (mc->q_lora_rank <= 0) {
-                fprintf(stderr, "[gguf_loader] deepseek2: attn_q_a without attention.q_lora_rank\n");
+                fprintf(stderr,
+                        "[gguf_loader] deepseek2: attn_q_a without attention.q_lora_rank\n");
                 return TN_ERR_INVALID_CONFIG;
             }
         }
@@ -1906,10 +1908,14 @@ static TernaryError weights_from_gguf_deepseek2(
             TernaryError ae = load_mla_split_layer(w, hdr, store, cfg, mc, l);
             if (ae != TN_OK) return ae;
         } else {
-            DS_LOAD_MLA_PROJ_HEAP(w->mla_wq,    "attn_q.weight",       (size_t)q_rows   * (size_t)dim);
-            DS_LOAD_MLA_PROJ_HEAP(w->mla_wkv_a, "attn_kv_a_mqa.weight",(size_t)kva_rows * (size_t)dim);
-            DS_LOAD_MLA_PROJ_HEAP(w->mla_wkv_b, "attn_kv_b.weight",    (size_t)kvb_rows * (size_t)lora);
-            DS_LOAD_MLA_PROJ_HEAP(w->wo,        "attn_output.weight",   (size_t)dim      * (size_t)dim);
+            DS_LOAD_MLA_PROJ_HEAP(w->mla_wq, "attn_q.weight",
+                                  (size_t)q_rows * (size_t)dim);
+            DS_LOAD_MLA_PROJ_HEAP(w->mla_wkv_a, "attn_kv_a_mqa.weight",
+                                  (size_t)kva_rows * (size_t)dim);
+            DS_LOAD_MLA_PROJ_HEAP(w->mla_wkv_b, "attn_kv_b.weight",
+                                  (size_t)kvb_rows * (size_t)lora);
+            DS_LOAD_MLA_PROJ_HEAP(w->wo, "attn_output.weight",
+                                  (size_t)dim * (size_t)dim);
         }
         w->mla_sq[l]    = 1.0f;
         w->mla_skv_a[l] = 1.0f;

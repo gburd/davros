@@ -1186,7 +1186,8 @@ static void ref_ds3_forward(GGUFHeader *h, int n_pos, float *logits) {
     ref_rmsnorm(xb, x, tdata(h, "output_norm.weight"), MD);
     for (int v = 0; v < MV; v++) {
         float acc = 0.0f;
-        for (int i = 0; i < MD; i++) acc += bf16_trunc(tdata(h, "token_embd.weight")[v * MD + i]) * xb[i];
+        for (int i = 0; i < MD; i++)
+            acc += bf16_trunc(tdata(h, "token_embd.weight")[v * MD + i]) * xb[i];
         logits[v] = acc;
     }
 }
@@ -1219,7 +1220,8 @@ static void test_deepseek3_split_mla_matches_reference(void) {
     sw_init(&s.sw, 8, 0);
     sw_init(&sm.sw, 8, 0);
     float *lg = NULL;
-    for (int pos = 0; pos < 3; pos++) lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+    for (int pos = 0; pos < 3; pos++)
+        lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
     float d1 = 0.0f;
     for (int v = 0; v < MV; v++) if (!(fabsf(lg[v] - ref[v]) <= d1)) d1 = fabsf(lg[v] - ref[v]);
     ThreadPool *tp = threadpool_create(2);
@@ -1232,7 +1234,8 @@ static void test_deepseek3_split_mla_matches_reference(void) {
                                               (float *)got) == TN_OK,
                 "3-row absorbed MLA step");
     float d3 = 0.0f;
-    for (int v = 0; v < MV; v++) if (!(fabsf(got[2][v] - ref[v]) <= d3)) d3 = fabsf(got[2][v] - ref[v]);
+    for (int v = 0; v < MV; v++)
+        if (!(fabsf(got[2][v] - ref[v]) <= d3)) d3 = fabsf(got[2][v] - ref[v]);
     printf("  absorbed MLA vs reference: one row %.3g, 3 rows %.3g, of %.3g\n", (double)d1,
            (double)d3, (double)maxr);
     TEST_ASSERT(maxr > 0.0f && d1 < 1e-4f * maxr + 1e-6f, "token by token matches the reference");
@@ -1270,7 +1273,8 @@ static GGUFHeader *build_llama4(void) {
     tensor_f32(h, "token_embd.weight", L4D, L4V);
     tensor_f32(h, "output_norm.weight", L4D, 0);
     char n[64];
-#define L4T(l, suffix, a, b) (snprintf(n, sizeof(n), "blk.%d." suffix, (l)), tensor_f32(h, n, (a), (b)))
+#define L4T(l, suffix, a, b) \
+    (snprintf(n, sizeof(n), "blk.%d." suffix, (l)), tensor_f32(h, n, (a), (b)))
     for (int l = 0; l < 2; l++) {
         L4T(l, "attn_norm.weight", L4D, 0);
         L4T(l, "ffn_norm.weight", L4D, 0);
@@ -1389,7 +1393,8 @@ static void ref_llama4_forward(GGUFHeader *h, int n_pos, float *logits) {
     ref_rmsnorm(xb, x, tdata(h, "output_norm.weight"), L4D);
     for (int v = 0; v < L4V; v++) {
         float acc = 0.0f;
-        for (int i = 0; i < L4D; i++) acc += bf16_trunc(tdata(h, "token_embd.weight")[v * L4D + i]) * xb[i];
+        for (int i = 0; i < L4D; i++)
+            acc += bf16_trunc(tdata(h, "token_embd.weight")[v * L4D + i]) * xb[i];
         logits[v] = acc;
     }
 }
@@ -1422,7 +1427,8 @@ static void test_llama4_matches_reference(void) {
     sw_init(&s.sw, 8, 0);
     sw_init(&sm.sw, 8, 0);
     const float *lg = NULL;
-    for (int pos = 0; pos < 4; pos++) lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+    for (int pos = 0; pos < 4; pos++)
+        lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
     float d1 = 0.0f, d4 = 0.0f;
     for (int v = 0; v < L4V; v++) if (!(fabsf(lg[v] - ref[v]) <= d1)) d1 = fabsf(lg[v] - ref[v]);
     SpecBatchScratch sb;
@@ -1434,7 +1440,8 @@ static void test_llama4_matches_reference(void) {
                     transformer_forward_multi(toks, pos4, st, 4, &L.cfg, &L.w, &sb, &L.mc, tp,
                                               (float *)got) == TN_OK,
                 "4-row llama4 step");
-    for (int v = 0; v < L4V; v++) if (!(fabsf(got[3][v] - ref[v]) <= d4)) d4 = fabsf(got[3][v] - ref[v]);
+    for (int v = 0; v < L4V; v++)
+        if (!(fabsf(got[3][v] - ref[v]) <= d4)) d4 = fabsf(got[3][v] - ref[v]);
     printf("  llama4 vs reference: one row %.3g, 4 rows %.3g, of %.3g\n", (double)d1, (double)d4,
            (double)maxr);
     TEST_ASSERT(maxr > 0.0f && d1 < 1e-4f * maxr + 1e-6f, "token by token matches the reference");
@@ -1729,7 +1736,8 @@ static void test_qwen35_any_type_and_state_reset(void) {
     for (int pass = 0; pass < 2; pass++) {
         sw_init(&s.sw, 8, 0);
         const float *lg = NULL;
-        for (int pos = 0; pos < 3; pos++) lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+        for (int pos = 0; pos < 3; pos++)
+            lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
         memcpy(pass ? second : first, lg, sizeof(first));
     }
     int finite = 1;
