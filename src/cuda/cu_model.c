@@ -1748,6 +1748,11 @@ const char *cu_tp_supported(const Config *cfg, const TransformerWeights *w, cons
     if (n > 1) return "tensor parallel is not tested on HIP yet";
 #endif
     if (n < 2 || n > CU_TP_MAX) return "a tensor-parallel group is 2 to " CU_TP_MAX_STR " GPUs";
+    /* Serialized launches (and compute-sanitizer, which serializes too)
+     * leave every all-reduce wait spinning until its budget. */
+    const char *blocking = getenv("CUDA_LAUNCH_BLOCKING");
+    if (blocking && *blocking && strcmp(blocking, "0") != 0)
+        return "tensor parallel needs concurrent kernels, which CUDA_LAUNCH_BLOCKING=1 turns off";
     /* Uneven shares work (tp_shape), each rank at least one KV head. */
     if (cfg->n_kv_heads < n) return "the model has fewer KV heads than the group has GPUs";
     if (cfg->hidden_dim / 32 < n) return "the model's FFN is too narrow for the group";

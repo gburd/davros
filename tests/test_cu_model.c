@@ -323,6 +323,10 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
         TEST_ASSERT(!strstr(why, "weight type"), "tensor parallel: every projection type the module runs slices");
         return;
     }
+    setenv("CUDA_LAUNCH_BLOCKING", "1", 1);
+    why = cu_tp_supported(&M->config, &M->weights, &M->moe_config, n);
+    unsetenv("CUDA_LAUNCH_BLOCKING");
+    TEST_ASSERT(why && strstr(why, "CUDA_LAUNCH_BLOCKING"), "tensor parallel: refused with serialized launches");
     CuDev *dv[CU_TP_MAX] = { NULL };
     int opened = 1;
     for (int r = 0; r < n; r++) opened &= (dv[r] = cu_dev_open(r % 2 ? i1 : i0, err, sizeof(err))) != NULL;

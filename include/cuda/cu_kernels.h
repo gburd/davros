@@ -157,7 +157,9 @@ int cu_enc_attention(void *st, const float *q, const float *k, const float *v, f
  * nanoseconds of wall time sets *err and goes on (its result is then
  * wrong: the caller fails the step). NB: every rank's stream must be able
  * to run its wait while the others are still queueing: the ranks' streams
- * run concurrently. */
+ * run concurrently. Anything that serializes launches or kernels
+ * (CUDA_LAUNCH_BLOCKING=1, compute-sanitizer, one GPU without concurrent
+ * kernels for ranks as streams) turns each wait into a budget expiry. */
 int cu_tp_allreduce(void *st, float *x, const float *part, float *hbuf, unsigned *flags, unsigned *counter,
                     int *err, int rank, int n_ranks, size_t count, int acc, long long budget_ns);
 /* Loads cu_tp_allreduce's kernels on the current device (before a group's
