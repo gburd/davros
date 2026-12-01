@@ -55,7 +55,8 @@ for f in auto small ahead; do
 done
 reads=$(grep -o '\] run: [0-9]* experts asked, [0-9.]*% hits, [0-9]* read' "$TMP/small.txt" |
         awk '{ print $8 }')
-[ "${reads:-0}" -gt 32 ] && pass "small cache reads experts ($reads)" || fail "small cache reads ($reads)"
+[ "${reads:-0}" -gt 32 ] && pass "small cache reads experts ($reads)" \
+    || fail "small cache reads ($reads)"
 grep -q "read ahead (" "$TMP/ahead.txt" && pass "read-ahead reported" || fail "read-ahead reported"
 
 echo "=== 2. server: the same text, 4 at once, /v1/config ==="
@@ -71,8 +72,9 @@ serve() {
 }
 stop() { kill "$SPID" 2>/dev/null; wait "$SPID" 2>/dev/null; SPID=""; }
 ask() {
-    curl -sf "$URL/v1/chat/completions" -H 'Content-Type: application/json' \
-        -d "{\"messages\":[{\"role\":\"user\",\"content\":\"$1\"}],\"max_tokens\":24,\"temperature\":0}" |
+    local body="{\"messages\":[{\"role\":\"user\",\"content\":\"$1\"}],"
+    body+="\"max_tokens\":24,\"temperature\":0}"
+    curl -sf "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "$body" |
         "$PY" -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])'
 }
 Q=("Name a colour." "Count to five." "Say hello." "What is two plus two?")
@@ -81,7 +83,10 @@ for i in 0 1 2 3; do ask "${Q[$i]}" > "$TMP/ref$i.txt" || true; done
 stop
 serve --expert-stream --expert-cache-mb "$mb" || fail "streaming server starts"
 cfg=$(curl -sf "$URL/v1/config")
-echo "$cfg" | "$PY" -c 'import json,sys; r=json.load(sys.stdin)["runtime"]["expert_stream"]; sys.exit(0 if r["on"] and r["slots"] >= 3 and r["direct"] in (True, False) else 1)' \
+echo "$cfg" | "$PY" -c '
+import json, sys
+r = json.load(sys.stdin)["runtime"]["expert_stream"]
+sys.exit(0 if r["on"] and r["slots"] >= 3 and r["direct"] in (True, False) else 1)' \
     && pass "/v1/config: expert_stream on, slots, direct" || fail "/v1/config: expert_stream"
 for i in 0 1 2 3; do ask "${Q[$i]}" > "$TMP/one$i.txt" || true; done
 pids=()
@@ -106,8 +111,8 @@ stop
 # server says the overflow comes from the mapping.
 mb3=$(echo "$one" | awk '{ printf "%d", $1 * 3 + 1 }')
 serve --expert-stream --expert-cache-mb "$mb3" || fail "3-slot server starts"
-grep -q "rows a step can pin up to" "$TMP/server.log" && pass "a cache below a step's picks is noted" \
-    || fail "a cache below a step's picks is noted"
+grep -q "rows a step can pin up to" "$TMP/server.log" \
+    && pass "a cache below a step's picks is noted" || fail "a cache below a step's picks is noted"
 stop
 
 # The served model's mapping, right after start and before any request to
@@ -146,8 +151,8 @@ rc=$?
 DAVROS_MOE_FUSED=0 timeout 120 "$BIN" "${ARGS[@]}" --expert-stream > "$TMP/unfused.txt" 2>&1 \
     < /dev/null
 rc=$?
-[ $rc -ne 0 ] && grep -q "DAVROS_MOE_FUSED=0" "$TMP/unfused.txt" && pass "DAVROS_MOE_FUSED=0 refused" \
-    || fail "DAVROS_MOE_FUSED=0 refused (rc $rc)"
+[ $rc -ne 0 ] && grep -q "DAVROS_MOE_FUSED=0" "$TMP/unfused.txt" \
+    && pass "DAVROS_MOE_FUSED=0 refused" || fail "DAVROS_MOE_FUSED=0 refused (rc $rc)"
 
 echo "$n_pass passed, $n_fail failed"
 [ $n_fail -eq 0 ]

@@ -293,7 +293,8 @@ static atomic_int g_said_buffered;
 static int open_file(ExpertCache *c) {
     c->direct = 0;
     c->align = 1;
-    if (c->opts.direct && xtc_fs_open(c->opts.path, XTC_FS_READ | XTC_FS_DIRECT, &c->fd) == XTC_OK) {
+    if (c->opts.direct &&
+        xtc_fs_open(c->opts.path, XTC_FS_READ | XTC_FS_DIRECT, &c->fd) == XTC_OK) {
         /* libxtc v2026.11.29 opens the fd buffered on Linux with glibc and
          * says nothing (libxtc report 30): the fd's own flags decide. */
         if (!expert_cache_fd_direct(c->fd)) {
