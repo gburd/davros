@@ -7,9 +7,18 @@
 #include <math.h>
 #include <stdio.h>
 
-TernaryError embedder_init(Embedder *emb, const Config *cfg) {
+/* 1 when the forward pass needs the model's MoEConfig: run without it, the
+ * dense FFN reads a MoE layer's absent w1, and the plain attention reads
+ * KV caches and head widths these models do not have. */
+static int needs_moe_config(const MoEConfig *mc) {
+    return mc && (mc->is_moe || mc->has_mla || mc->has_linear_attn || mc->has_qk_norm ||
+                  mc->is_ssm || mc->is_nemotron_h);
+}
+
+TernaryError embedder_init(Embedder *emb, const Config *cfg, const MoEConfig *mc) {
     if (!emb || !cfg) return TN_ERR_INVALID_ARGS;
     memset(emb, 0, sizeof(*emb));
+    if (needs_moe_config(mc)) return TN_ERR_UNSUPPORTED;
 
     emb->state = (RunState *)malloc(sizeof(RunState));
     if (!emb->state) return TN_ERR_OOM;

@@ -13,6 +13,7 @@ int auto_retrieve_and_inject(const char *user_prompt,
                               VectorDB *db,
                               const Config *cfg,
                               const TransformerWeights *w,
+                              const MoEConfig *mc,
                               RunState *s,
                               Embedder *emb,
                               Tokenizer *tok,
@@ -58,7 +59,7 @@ int auto_retrieve_and_inject(const char *user_prompt,
     off += snprintf(buf + off, INJECT_BUF_SIZE - off, "</memory>\n");
 
     /* Inject into main KV cache */
-    int n_injected = inject_text_into_kv(buf, cfg, w, s, tok, tp);
+    int n_injected = inject_text_into_kv(buf, cfg, w, mc, s, tok, tp);
     free(buf);
 
     if (n_injected < 0) return n_injected;

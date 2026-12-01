@@ -173,7 +173,7 @@ TernaryError vision_pipeline_run(const char *image_path,
                             vctx.num_patches      = out_tokens;
                             vctx.embed_dim        = cfg->dim;
                             if (dist_plan_failed() ||
-                                inject_vision_into_kv_cache(s, cfg, w, &vctx, tp) != 0) {
+                                inject_vision_into_kv_cache(s, cfg, w, mc, &vctx, tp) != 0) {
                                 result = TN_ERR_SOCKET_CREATE;
                             } else {
                                 printf("  Vision context injected (%d KV tokens)\n\n",

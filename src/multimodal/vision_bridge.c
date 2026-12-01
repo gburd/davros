@@ -5,7 +5,8 @@
 #include <stdio.h>
 #include <string.h>
 
-int inject_vision_into_kv_cache(RunState *s, Config *p, TransformerWeights *w, const VisionContext *v, ThreadPool *tp) {
+int inject_vision_into_kv_cache(RunState *s, Config *p, TransformerWeights *w,
+                                const MoEConfig *mc, const VisionContext *v, ThreadPool *tp) {
     if (v->embed_dim != p->dim) {
         DLOG_ERROR("Error: Vision embed_dim ({}) does not match LLM dim ({})!", v->embed_dim, p->dim);
         return -1;
@@ -36,7 +37,7 @@ int inject_vision_into_kv_cache(RunState *s, Config *p, TransformerWeights *w, c
         // For now, let's call it manually using the standard behavior, but if token == -1 is not supported,
         // we might just need to modify transformer_forward or replicate the layers loop.
 
-        transformer_forward(-1, s->current_pos, p, w, s, NULL, tp);
+        transformer_forward(-1, s->current_pos, p, w, s, mc, tp);
         if (dist_plan_failed()) {
             DLOG_ERROR("Error: a --remote-layers worker failed while the image was being read");
             return -1;

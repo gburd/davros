@@ -235,8 +235,8 @@ static void repl_job(EngineJob *job, void *arg) {
         if (rw->sess && (rw->draft || !job->gp.prefix_cache)) prefix_cache_reset(&rw->sess->pc);
         break;
     case RW_RETRIEVE:
-        rw->rc = auto_retrieve_and_inject(rw->text, &rw->rag->db, rw->p, rw->w, rw->s, &rw->rag->emb,
-                                          rw->t, rw->tp);
+        rw->rc = auto_retrieve_and_inject(rw->text, &rw->rag->db, rw->p, rw->w, rw->mc, rw->s,
+                                          &rw->rag->emb, rw->t, rw->tp);
         if (rw->sess && rw->rc > 0) prefix_cache_reset(&rw->sess->pc);   /* it wrote the KV */
         break;
     case RW_SEARCH:

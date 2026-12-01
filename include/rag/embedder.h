@@ -16,6 +16,7 @@
  */
 
 #include "core/config.h"
+#include "core/moe_config.h"
 #include "core/run_state.h"
 #include "core/weights.h"
 #include "core/error.h"
@@ -45,11 +46,17 @@ typedef struct {
  * Initialise an Embedder.
  * Allocates a small RunState (EMBEDDER_MAX_SEQ tokens).
  *
+ * The embedder runs the plain dense forward pass, without a MoEConfig, so
+ * a model that needs one (experts, MLA, QK-norm or a head width other than
+ * dim / n_heads, linear attention, Mamba, Nemotron-H) is refused.
+ *
  * @param emb   Embedder to initialise (caller provides storage)
  * @param cfg   Model configuration (not stored, only used for alloc sizes)
- * @return TN_OK on success, TN_ERR_OOM on allocation failure.
+ * @param mc    The model's MoE configuration (NULL for a dense model)
+ * @return TN_OK on success, TN_ERR_UNSUPPORTED for such a model,
+ *         TN_ERR_OOM on allocation failure.
  */
-TernaryError embedder_init(Embedder *emb, const Config *cfg);
+TernaryError embedder_init(Embedder *emb, const Config *cfg, const MoEConfig *mc);
 
 /**
  * Free resources owned by the Embedder.

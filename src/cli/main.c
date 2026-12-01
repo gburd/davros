@@ -1246,10 +1246,10 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[RAG] Warning: could not open vector DB '%s' (err=%d). "
                     "Memory features disabled.\n", args.memory_db_path, (int)err);
         } else {
-            err = embedder_init(&rag.emb, &p);
+            err = embedder_init(&rag.emb, &p, &mc);
             if (err != TN_OK) {
-                fprintf(stderr, "[RAG] Warning: could not initialise embedder (err=%d). "
-                        "Memory features disabled.\n", (int)err);
+                fprintf(stderr, "[RAG] Warning: could not initialise embedder (%s). "
+                        "Memory features disabled.\n", tn_error_str(err));
                 vector_db_close(&rag.db);
             } else {
                 rag.enabled = 1;

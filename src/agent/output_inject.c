@@ -5,7 +5,8 @@
 #include <stdlib.h>
 #include <stdio.h>
 
-int inject_text_into_kv(const char *text, const Config *cfg, const TransformerWeights *w, RunState *s, Tokenizer *tok, ThreadPool *tp) {
+int inject_text_into_kv(const char *text, const Config *cfg, const TransformerWeights *w,
+                        const MoEConfig *mc, RunState *s, Tokenizer *tok, ThreadPool *tp) {
     if (!text || !cfg || !w || !s || !tok) return -1;
 
     /* Heuristic max tokens for the injected text */
@@ -31,7 +32,7 @@ int inject_text_into_kv(const char *text, const Config *cfg, const TransformerWe
             return -2;
         }
         /* Run forward pass for the token in the current_pos to populate KV */
-        (void)transformer_forward(tokens[i], s->current_pos, cfg, w, s, NULL, tp);
+        (void)transformer_forward(tokens[i], s->current_pos, cfg, w, s, mc, tp);
         if (dist_plan_failed()) { free(tokens); return -1; }   /* a --remote-layers worker is gone */
         s->current_pos++;
     }

@@ -12,6 +12,7 @@
 #include "rag/vector_db.h"
 #include "rag/similarity.h"
 #include "rag/auto_save.h"
+#include "rag/embedder.h"
 #include "math/simd_dispatch.h"
 
 #include <stdio.h>
@@ -318,6 +319,31 @@ static void test_db_long_text_truncated(void) {
     unlink(TMP_DB);
 }
 
+/* ── Embedder ─────────────────────────────────────────────────────────────── */
+
+/* The embedder runs the forward pass without a MoEConfig, which crashed on a
+ * MoE layer (no dense w1) and on Mamba: such a model is refused at init. */
+static void test_embedder_refuses_models_needing_moe_config(void) {
+    Config cfg = { .dim = 32, .hidden_dim = 64, .n_layers = 2, .n_heads = 4,
+                   .n_kv_heads = 2, .vocab_size = 32, .seq_len = 16 };
+    Embedder emb;
+    TEST_ASSERT(embedder_init(&emb, &cfg, NULL) == TN_OK && emb.initialised,
+                "dense model (no MoEConfig): embedder ready");
+    embedder_free(&emb);
+    MoEConfig mc;
+    moe_config_init_dense(&mc);
+    TEST_ASSERT(embedder_init(&emb, &cfg, &mc) == TN_OK, "dense MoEConfig: embedder ready");
+    embedder_free(&emb);
+    mc.is_moe = true;
+    TEST_ASSERT(embedder_init(&emb, &cfg, &mc) == TN_ERR_UNSUPPORTED && !emb.initialised,
+                "MoE model: refused");
+    embedder_free(&emb);
+    moe_config_init_dense(&mc);
+    mc.is_ssm = 1;
+    TEST_ASSERT(embedder_init(&emb, &cfg, &mc) == TN_ERR_UNSUPPORTED, "Mamba model: refused");
+    embedder_free(&emb);
+}
+
 /* ── main ────────────────────────────────────────────────────────────────── */
 
 int main(void) {
@@ -340,6 +366,8 @@ int main(void) {
 
     RUN_TEST(test_auto_save_dedup_uses_similarity);
     RUN_TEST(test_auto_save_distinct_vectors_not_duped);
+
+    RUN_TEST(test_embedder_refuses_models_needing_moe_config);
 
     TEST_SUMMARY();
 }

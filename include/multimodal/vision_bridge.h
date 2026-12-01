@@ -2,6 +2,7 @@
 #define TN_VISION_BRIDGE_H
 
 #include "core/config.h"
+#include "core/moe_config.h"
 #include "core/run_state.h"
 #include "core/weights.h"
 #include "threading/thread_pool.h"
@@ -22,10 +23,12 @@ typedef struct {
  * @param s RunState (modified in-place, advances current_pos)
  * @param p LLM Config
  * @param w LLM Weights
+ * @param mc The model's MoE configuration (NULL for a dense model)
  * @param v Vision Context containing projected embeddings
  * @param tp Thread Pool
  * @return 0, or -1 (embed_dim mismatch, or a --remote-layers worker failed)
  */
-int inject_vision_into_kv_cache(RunState *s, Config *p, TransformerWeights *w, const VisionContext *v, ThreadPool *tp);
+int inject_vision_into_kv_cache(RunState *s, Config *p, TransformerWeights *w,
+                                const MoEConfig *mc, const VisionContext *v, ThreadPool *tp);
 
 #endif /* TN_VISION_BRIDGE_H */

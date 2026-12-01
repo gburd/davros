@@ -18,6 +18,7 @@
 #include "rag/vector_db.h"
 #include "rag/embedder.h"
 #include "core/config.h"
+#include "core/moe_config.h"
 #include "core/run_state.h"
 #include "core/weights.h"
 #include "tokenizer/tokenizer.h"
@@ -43,6 +44,7 @@ extern "C" {
  * @param db           Open VectorDB
  * @param cfg          Model config
  * @param w            Transformer weights (read-only)
+ * @param mc           The model's MoE configuration (NULL for a dense model)
  * @param s            Main RunState (KV cache modified by injection)
  * @param emb          Embedder (separate RunState — not s)
  * @param tok          Tokenizer
@@ -54,6 +56,7 @@ int auto_retrieve_and_inject(const char *user_prompt,
                              VectorDB *db,
                              const Config *cfg,
                              const TransformerWeights *w,
+                             const MoEConfig *mc,
                              RunState *s,
                              Embedder *emb,
                              Tokenizer *tok,
