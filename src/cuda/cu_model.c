@@ -683,15 +683,34 @@ static int tp_gguf_type(int t) {
     }
 }
 
+/* The loader type of a rank's slice of a weight of loader type t: rows
+ * [j0, j0 + dj) whole (cols 0), or columns [c0, c0 + cn) of every row
+ * (cols 1). The slice keeps t (Q4_K for a Q4K_X8 source) for rows and for
+ * columns on t's blocks. K-quant columns off the 256 blocks are
+ * requantized: to Q8_0 where the upload converts t to Q8_0 anyway (Q5_K,
+ * Q3_K, Q2_K: the same 32-blocks, so one GPU's bits), else (Q4_K, Q6_K,
+ * which run as stored) to F16, which keeps their values to F16 rounding.
+ * A Q8_0 requantization of Q4_K and Q6_K moved SmolLM2-1.7B Q4_K_M's
+ * logits 2.3e-2 (relative L2) from one GPU's at 3 ranks, over the tests'
+ * 1e-2. -1 when the type cannot be sliced so (trellis). */
+static int tp_slice_type(int t, int cols, int c0, int cn) {
+    if (t == WEIGHT_TYPE_Q4K_X8) t = WEIGHT_TYPE_Q4K;
+    const int blk = tp_block(t);
+    if (blk == 0) return -1;
+    if (!cols || (c0 % blk == 0 && cn % blk == 0)) return t;
+    if (blk != 256 || c0 % 32 || cn % 32) return -1;
+    return dv_q8_0_source_type(t) >= 0 ? WEIGHT_TYPE_Q8_0 : WEIGHT_TYPE_F16;
+}
+
 /* A rank's slice of weight src (loader type t, d rows of n) in GGUF form
- * on the host: rows [j0, j0 + dj) whole (cols 0), or columns [c0, c0 + cn)
- * of every row (cols 1). *t_out is the slice's loader type: t, Q4_K for a
- * Q4K_X8 source, or Q8_0 for a K-quant column slice not on its 256 blocks
- * (dequantized and requantized as dv_to_q8_0 does). NULL (free() it
- * otherwise) when the type cannot be sliced so (trellis) or out of memory. */
+ * on the host, of loader type *t_out (tp_slice_type). NULL (free() it
+ * otherwise) when the type cannot be sliced so or out of memory. */
 static void *tp_slice(const void *src, int t, int n, int d, int cols, int j0, int dj, int c0, int cn,
                       int *t_out) {
     unsigned char *unx8 = NULL;
+    const int ts = tp_slice_type(t, cols, c0, cn);
+    *t_out = ts;
+    if (ts < 0) return NULL;
     if (t == WEIGHT_TYPE_Q4K_X8) {   /* back to GGUF Q4_K rows first */
         unx8 = (unsigned char *)malloc((size_t)d * tp_row_bytes(WEIGHT_TYPE_Q4K, n));
         if (!unx8) return NULL;
@@ -699,38 +718,36 @@ static void *tp_slice(const void *src, int t, int n, int d, int cols, int j0, in
         src = unx8;
         t = WEIGHT_TYPE_Q4K;
     }
-    const size_t rb = tp_row_bytes(t, n);
-    const int blk = tp_block(t);
+    const size_t rb = tp_row_bytes(t, n), sb = tp_row_bytes(ts, cols ? cn : n);
     unsigned char *out = NULL;
-    *t_out = t;
-    if (rb == 0 || blk == 0) {
-        free(unx8);
-        return NULL;
-    }
     if (!cols) {
         out = (unsigned char *)malloc((size_t)dj * rb);
         if (out) memcpy(out, (const unsigned char *)src + (size_t)j0 * rb, (size_t)dj * rb);
-    } else if (c0 % blk == 0 && cn % blk == 0) {
-        const size_t sb = tp_row_bytes(t, cn), off = tp_row_bytes(t, c0);
+    } else if (ts == t) {
+        const size_t off = tp_row_bytes(t, c0);
         out = (unsigned char *)malloc((size_t)d * sb);
         for (int j = 0; out && j < d; j++) memcpy(out + (size_t)j * sb, (const unsigned char *)src + (size_t)j * rb + off, sb);
-    } else if (blk == 256 && c0 % 32 == 0 && cn % 32 == 0) {
-        /* A K-quant slice off its 256 blocks: each row dequantized, the
-         * slice requantized to Q8_0 (as a Q5_0 ffn_down of hidden 29568
-         * already is at upload). */
+    } else {
+        /* Each row dequantized, the slice's columns requantized. */
         float *row = (float *)malloc((size_t)n * sizeof(float));
-        out = row ? (unsigned char *)malloc((size_t)d * (size_t)(cn / 32) * 34) : NULL;
+        out = row ? (unsigned char *)malloc((size_t)d * sb) : NULL;
         for (int j = 0; out && j < d; j++) {
             if (g_host->dequant(row, (const unsigned char *)src + (size_t)j * rb, tp_gguf_type(t), (size_t)n) != 0) {
                 free(out);
                 out = NULL;
                 break;
             }
-            for (int b = 0; b < cn / 32; b++)
-                dv_q8_0_block(out + ((size_t)j * (size_t)(cn / 32) + (size_t)b) * 34, row + c0 + b * 32);
+            unsigned char *o = out + (size_t)j * sb;
+            if (ts == WEIGHT_TYPE_Q8_0) {
+                for (int b = 0; b < cn / 32; b++) dv_q8_0_block(o + (size_t)b * 34, row + c0 + b * 32);
+            } else {
+                for (int k = 0; k < cn; k++) {
+                    uint16_t h = dv_float_to_half(row[c0 + k]);
+                    memcpy(o + (size_t)k * 2, &h, 2);
+                }
+            }
         }
         free(row);
-        *t_out = WEIGHT_TYPE_Q8_0;
     }
     free(unx8);
     return out;
@@ -739,13 +756,9 @@ static void *tp_slice(const void *src, int t, int n, int d, int cols, int j0, in
 /* The device bytes tp_slice's result takes once uploaded (upload_plain's
  * layout of its type); 0 when it cannot be sliced. */
 static size_t tp_slice_bytes(int t, int n, int d, int cols, int dj, int c0, int cn) {
-    if (t == WEIGHT_TYPE_Q4K_X8) t = WEIGHT_TYPE_Q4K;
-    const int blk = tp_block(t);
-    if (blk == 0 || tp_row_bytes(t, n) == 0) return 0;
-    if (!cols) return plain_bytes(map_type(t), n, dj);
-    if (c0 % blk == 0 && cn % blk == 0) return plain_bytes(map_type(t), cn, d);
-    if (blk == 256 && c0 % 32 == 0 && cn % 32 == 0) return plain_bytes(CU_WT_Q8_0, cn, d);
-    return 0;
+    const int ts = tp_slice_type(t, cols, c0, cn);
+    if (ts < 0) return 0;
+    return cols ? plain_bytes(map_type(ts), cn, d) : plain_bytes(map_type(ts), n, dj);
 }
 
 /* A weight of loader type t (not trellis), d rows of n, in the device
@@ -1240,14 +1253,15 @@ static size_t cls_bytes(const TransformerWeights *w, int dim, int vocab) {
     return plain_bytes(CU_WT_F16, dim, vocab);
 }
 
-/* The device bytes of projection i of layer l as rank r of n stores it
- * (tp_slice_bytes for a share), and the input width its F16 copy and
- * wtmp cover: *n_out x *d_out. */
-static size_t proj_bytes(int i, const void *src, int t, int n, int d, const TpShape *sh, int hd, int tp_n,
+/* The device bytes of projection i of layer l (loader type *t) as rank r
+ * of n stores it (tp_slice_bytes for a share), the input width its F16
+ * copy and wtmp cover, *n_out x *d_out, and in *t the type it is stored
+ * as (tp_slice_type). */
+static size_t proj_bytes(int i, const void *src, int *t, int n, int d, const TpShape *sh, int hd, int tp_n,
                          int *n_out, int *d_out) {
     *n_out = n;
     *d_out = d;
-    if (tp_n <= 1) return weight_bytes(src, t, n, d);
+    if (tp_n <= 1) return weight_bytes(src, *t, n, d);
     int cols = i == 3 || i == 5, dj = 0, c0 = 0, cn = 0;
     switch (i) {
     case 0: dj = sh->nq * hd; break;
@@ -1258,7 +1272,9 @@ static size_t proj_bytes(int i, const void *src, int t, int n, int d, const TpSh
     }
     if (cols) *n_out = cn;
     else *d_out = dj;
-    return tp_slice_bytes(t, n, d, cols, dj, c0, cn);
+    const size_t b = tp_slice_bytes(*t, n, d, cols, dj, c0, cn);
+    *t = tp_slice_type(*t, cols, c0, cn);
+    return b;
 }
 
 size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int l0, int l1,
@@ -1280,11 +1296,11 @@ size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const M
         const int nn[7] = { (int)dim, (int)dim, (int)dim, (int)fqd, (int)dim, (int)fhid, (int)dim };
         const int dd[7] = { (int)fqd, (int)fkvd, (int)fkvd, (int)dim, (int)fhid, (int)dim, (int)fhid };
         for (int i = 0; i < 7; i++) {
-            int pn, pd;
-            size_t b = proj_bytes(i, src[i], ty[i], nn[i], dd[i], &sh, (int)hd, n, &pn, &pd);
+            int pn, pd, ts = ty[i];
+            size_t b = proj_bytes(i, src[i], &ts, nn[i], dd[i], &sh, (int)hd, n, &pn, &pd);
             if (b == 0) return 0;
             total += b;
-            const int wt = map_type(ty[i]);
+            const int wt = map_type(ts);
             size_t h = (size_t)pn * (size_t)pd * 2;
             if (wt != CU_WT_F16 && h > tmp) tmp = h;
             if (wt == CU_WT_TR && (size_t)pn > tr_wide) tr_wide = (size_t)pn;

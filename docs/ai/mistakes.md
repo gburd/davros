@@ -50,6 +50,20 @@
   requests' spans and could take 2 s per batch, and the plants for a dropped reply and for
   unescaped JSON passed every test. Each now has a test that fails without its fix.
 
+### 2026-11-30 — a K-quant tensor-parallel share off its blocks failed the model's own bound (wip/w7-tp review)
+
+- `tp_slice()` requantized a Q4_K or Q6_K column share that does not fall on the 256-element
+  blocks to Q8_0 (per-32 scales from the dequantized K-quant values). No model the worker ran hit
+  that path: SmolLM2 and Qwen2.5 1.5B/7B are Q8_0, and the 72B's shares are on the blocks. The
+  reviewer ran SmolLM2-1.7B Q4_K_M at 3 ranks (`wo` and `w2` shares off the blocks):
+  `test_cu_model` part 13 failed, 2.3e-2 relative L2 against a 1e-2 bound.
+- Not a slicing bug: a one-GPU model whose `wo` and `w2` went through the same requantization at
+  full width was 2.3e-2 from the one-GPU model too, and the 3 ranks were 9.7e-4 from it.
+- Fix: such shares are F16 for Q4_K and Q6_K (exact to F16 rounding), Q8_0 for Q5_K, Q3_K and
+  Q2_K, which the one-GPU upload converts to the same Q8_0 blocks (`tp_slice_type`).
+- Prevention: a conversion path is tested on a model that takes it; a report says which models
+  reached which slice branch, not only which models were run.
+
 ### 2026-11-30 — a BF16 model split over GPUs failed with the wrong reason (wip/w7-tp review)
 
 - The tensor-parallel slicer (`tp_row_bytes`, `tp_block` in cu_model.c) was written before BF16

@@ -223,7 +223,7 @@
   by the new op `part_create_tp` (ABI 11, after `part_fixed_bytes`; also `tp_supported`,
   `tp_fixed_bytes`, `tp_kv_bytes_per_pos`). In cu_model.c a rank holds whole KV-head groups
   and FFN rows in 32s (`tp_shape`), weights sliced in GGUF blocks (`tp_slice`; K-quant column
-  slices off 256 requantized to Q8_0); `tp_out` all-reduces after wo and w2 with
+  slices off 256 held as F16 for Q4_K/Q6_K, Q8_0 for Q5_K/Q3_K/Q2_K: `tp_slice_type`); `tp_out` all-reduces after wo and w2 with
   `cu_tp_allreduce` (publish to host-mapped memory, 1-thread spin on flags, rank-order sum:
   identical bits on every rank; device-memory counter so graphs replay). `CuTp` steps every
   rank, rank 0's stream waits on the others' end events (one fence). Without a graph for
