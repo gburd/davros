@@ -142,7 +142,8 @@ against master's greedy text and with 4 concurrent requests, nothing more. The o
   and GPU pipeline when that pays, or the whole model on the GPU; `--kv-type i8` halves the GPU's KV
   cache, and on NVIDIA RTX GPUs Q8_0 prompt steps run on int8 cooperative matrices
 - `--device cuda:0,cuda:1` (or `vulkan:0,vulkan:1`, `hip:...`, or a mix) places a model's layers over
-  several GPUs
+  several GPUs; `--tensor-parallel N` splits each layer over N CUDA GPUs of the list (vLLM's
+  `--tensor-parallel-size`), and with more GPUs than N the runs of N are pipelined
 - A CUDA backend (`--device cuda`, built with `make CUDA=1 CUDA_ARCH=sm_NN`, or
   `CUDA_ARCH_FLAGS="-gencode ..."` for several GPUs; compute capability 7.0+, Volta with a CUDA
   12 toolkit since CUDA 13 builds 7.5 and later), also a module

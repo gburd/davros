@@ -52,6 +52,7 @@ prompt per request, `ignore_eos`. Output tokens per second at concurrency 1 / 4 
 | NVIDIA L4, SmolLM2-1.7B (davros Q8_0 on CUDA; vLLM BF16), 2026-11-24 | 111 / 316 / 617 | | 67 / 229 / 592 | | [serve-l4-cuda-2026-11-24](reports/serve-l4-cuda-2026-11-24.md) |
 | NVIDIA L4, Llama-3.2-1B, 2026-11-24 | 193 / 538 / 1102 | | 94 / 342 / 1059 | | same |
 | NVIDIA L4, Qwen2.5-7B, 8 slots, 2026-11-24 | 41.0 / 110 / 156 | | 17.3 / 63.9 / 118 | | same |
+| 4 x Tesla T4, Qwen2.5-72B (davros Q4_K_M tensor parallel 4; vLLM AWQ, TP 4), 512-token prompts, 2026-11-30 | 6.5 / 10.6 / 19.9 | | 16.2 / 47.9 / 81.6 | 2.6 / 9.9 / 28.8 (TP 4) | [serve-72b-tp-2026-11-30](reports/serve-72b-tp-2026-11-30.md) |
 | 4 x Tesla T4, Qwen2.5-72B (davros Q4_K_M as a 4-stage layer pipeline; vLLM and SGLang AWQ, TP 4), 90-token prompts, 2026-11-27 | 2.5 / 6.1 / 10.8 | | 17.6 / 63.7 / 156 | 2.7 / 9.8 / 37.8 (no CUDA graphs) | [serve-72b-4xt4-2026-11-27](reports/serve-72b-4xt4-2026-11-27.md) |
 | Xeon 8488C, 16 threads, SmolLM2-1.7B Q8_0, 2026-11-19 | 40.8 / 83.0 / 112 | 47.7 / 73.9 / 89.8 | | | [serve-l4-c7i-2026-11-19](reports/serve-l4-c7i-2026-11-19.md) |
 | Cortex-X1C (wixa), 4 threads, SmolLM2-1.7B Q8_0, 256 in / 64 out, 2026-11-29 | 10.1 / 19.0 / 22.5 | 9.9 / 20.3 / 21.3 | | | [cpu-prefill-2026-11-29](reports/cpu-prefill-2026-11-29.md) |
@@ -62,9 +63,11 @@ prompt per request, `ignore_eos`. Output tokens per second at concurrency 1 / 4 
 
 On a GPU, davros at 16 requests matches or passes vLLM on models up to 7B, but its time to first
 token at one request is higher (65 ms against 43 on the L4 for 1.7B) and its p99 at 16 is about
-twice vLLM's. On a model that needs several GPUs it is far behind: the 72B row is a layer
-pipeline against tensor parallel, and davros caps a request's context at 256 tokens on that host
-(an estimate not yet explained). On a CPU it serves more than llama.cpp at 4 and 16 requests on
+twice vLLM's. On a model that needs several GPUs it is behind: with tensor parallel over four
+T4s the 72B serves 6.5 / 10.6 / 19.9 tok/s against vLLM's 16.2 / 47.9 / 81.6 (2.5x to 4.1x), the
+all-reduce through host memory costing about 35 ms a token; a request's context there is 768
+tokens at 16 requests (the earlier 256 came from a fixed 15% margin, since replaced by each part's
+own device bytes). On a CPU it serves more than llama.cpp at 4 and 16 requests on
 x86 (with Windows' power throttling turned off on Windows), behind on Apple M4 at every level,
 and well ahead on RISC-V. On the CPU, prompt processing (pp512, SmolLM2-1.7B) on a Xeon 8488C at
 16 threads reaches 734 tok/s on Q8_0 against llama.cpp's 874, and 860 in the CLI's 512-row passes;
@@ -98,7 +101,7 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 | Speculative decoding in the server | Y | Y | Y | Y | Y (DSpark, MTP) | Y (prompt lookup, draft model on the CPU) | 3.7 |
 | Multi-LoRA per request | Y | Y | Y | P | N | Y (CPU; mixed adapters in one batch) | 3.8 |
 | Multi-model serving | N | N | N | Y (router) | N | Y (`--serve-model`, `--models-dir`, load and unload at run time; CPU) | 3.14 |
-| Tensor parallel, multi-GPU | Y | Y | Y | P | Y (CUDA, RDMA) | P (layers over up to 16 GPUs as a pipeline; no tensor parallel) | 5.6 |
+| Tensor parallel, multi-GPU | Y | Y | Y | P | Y (CUDA, RDMA) | P (layers over up to 16 GPUs as a pipeline, one group each; tensor parallel on CUDA) | 5.6 |
 | Pipeline parallel across hosts, with recovery | Y | Y | Y | P (RPC) | Y (replays the prompt) | Y (reconnects and replays) | |
 | Layers split across CPU and GPU, both busy | N | N | N | P (run in turn) | N | P (`--placement`: pipeline or in turn, by a startup probe; the CPU part is the bottleneck on floki) | 5.4 |
 | MoE experts streamed from SSD | N | N | N | N (mmap) | Y | N | 5.8 |
@@ -930,9 +933,18 @@ and a placement planner decides which device runs which layers and which rows.
    Radeon HD 7970s 1.7x; one request gains nothing (about 5 ms a token per hand-off)
    ([report](reports/multi-gpu-t4-tahiti-2026-11-25.md)). One request at a time gives the first
    device's text; concurrent CUDA requests can differ in 1-2 of 8 (prompt-attention grouping).
-   Open: tensor parallel, more than two pipeline groups (each of four T4s is busy 45%), data mode
-   and `--fit auto` over a list, a warning when one device alone beats the list, per-GPU
-   `/metrics`, multi-host.)
+   (**2026-11-30, w7-tp**: tensor parallel on CUDA, `--tensor-parallel N` over runs of a `--device`
+   list, the all-reduce through mapped host memory in rank order (every rank's residual bit for
+   bit the same; no peer access needed); the pipeline runs one group per device; a list's context
+   is sized from each part's own device allocation; K-quant shares off the 256-element blocks are
+   held as F16 (Q4_K/Q6_K) or Q8_0; per-GPU `/metrics`. Qwen2.5-72B Q4_K_M on four T4s at
+   512-token prompts: 6.5 / 10.6 / 19.9 tok/s at c1/c4/c16 with TP 4, against 2.4 / 8.5 / 12.9
+   for the pipeline and vLLM AWQ TP 4 at 16.2 / 47.9 / 81.6
+   ([report](reports/serve-72b-tp-2026-11-30.md)). Open: TP on Vulkan and HIP, TP under
+   `--isolate-engine`, a faster all-reduce (NCCL or peer copies where available; about 0.22 ms a
+   sync point now), the classifier split by vocabulary, K-quant tensor-core GEMMs for batched
+   steps, data mode and `--fit auto` over a list, a warning when one device alone beats the
+   list, multi-host.)
 7. **NPUs.** Intel NPU through OpenVINO (wixi, Lunar Lake; floki has no NPU): static graphs with a
    fixed prefill chunk, Q4_0 (models §3.2). Used by the planner for prefill chunks and small
    models first. Then AMD XDNA (it has a pollable fence) and Apple's Neural Engine for
