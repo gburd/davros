@@ -3926,6 +3926,7 @@ static int chat_jobs_back(const ChatOut *o) {
 static void request_reset(Conn *c) {
     if (c->chat && c->chat->eref) (void)xtc_demonitor(c->chat->eref, XTC_DEMONITOR_FLUSH);
     request_release(c);
+    c->status = 0;   /* the next request's span takes its own reply's status */
     c->id[0] = '\0';
     (void)xtc_proc_set_label(NULL);
     (void)xtc_proc_set_class(c->ctx->cls_request);

@@ -7,6 +7,8 @@
 #   - a request with a W3C traceparent joins that trace, as a child of the
 #     caller's span;
 #   - a refused request (400) is a span too, with its status;
+#   - two requests on one kept-alive connection: two spans, each with its
+#     own status;
 #   - /v1/config names the endpoint; /metrics counts the exported spans;
 #   - SIGTERM with a request running: the request finishes, the process
 #     exits 0, and that request's span reaches the collector;
@@ -111,6 +113,22 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1
 wait_spans 3 || true
 [ "$code" = 400 ] && tail -1 "$TMP/spans.jsonl" | grep -q '"intValue": "400"' \
     && pass "a refused request is a span with status 400" || fail "400 span: code $code, $(tail -1 "$TMP/spans.jsonl")"
+
+# Two requests on one kept-alive connection: each span carries its own
+# reply's status, not the connection's first.
+span_status() { sed -n 's/.*"http.response.status_code", "value": {"intValue": "\([0-9]*\)".*/\1/p'; }
+curl -s -m 60 -o /dev/null -w '%{http_code} %{num_connects}\n' -X POST \
+     "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
+     -d '{"messages":[{"role":"user","content":"Hi"}],"max_tokens":2,"temperature":0}' \
+     --next -s -m 60 -o /dev/null -w '%{http_code} %{num_connects}\n' -X POST \
+     "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
+     -d '{"messages":"not a list"}' > "$TMP/ka.txt"
+wait_spans 5 || true
+ka=$(tr '\n' ' ' < "$TMP/ka.txt")
+st=$(tail -2 "$TMP/spans.jsonl" | span_status | tr '\n' ' ')
+[ "$ka" = "200 1 400 0 " ] && [ "$st" = "200 400 " ] \
+    && pass "one kept-alive connection: each request's span has its own status" \
+    || fail "kept-alive spans: replies '$ka' (code, new connections), span statuses '$st'"
 
 curl -s "http://127.0.0.1:$PORT/v1/config" | grep -q "\"otlp_endpoint\":\"http://127.0.0.1:$SINK_PORT\"" \
     && pass "/v1/config names the endpoint" || fail "/v1/config: no otlp_endpoint"

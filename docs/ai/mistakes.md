@@ -5,6 +5,16 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-11-30.
 
+### 2026-12-01 — a kept-alive connection's second span took the first reply's status (w7-xtc rebase)
+
+- `--otlp-endpoint` records a span's status in `Conn.status`, set by the first status line
+  written and never cleared, since the branch was written when a connection carried one
+  request. After the rebase onto keep-alive (w7-api), a 400 on a connection's second request
+  was exported as 200. Fix: `request_reset` clears it; `e2e_otlp` sends a 200 and a 400 on one
+  connection and checks both spans.
+- Prevention: when a connection starts carrying several requests, every per-request field in
+  `Conn` is reset in `request_reset`; a rebase across that change reads each new `Conn` field.
+
 ### 2026-11-30 — --isolate-engine and --otlp-endpoint: what the review of wip/w7-xtc found
 
 - `make check-dst` stopped linking: isolate.o, built against libxtc's real headers, called
