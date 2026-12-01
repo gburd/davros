@@ -719,8 +719,8 @@ static void *tp_slice(const void *src, int t, int n, int d, int cols, int j0, in
          * slice requantized to Q8_0 (as a Q5_0 ffn_down of hidden 29568
          * already is at upload). */
         float *row = (float *)malloc((size_t)n * sizeof(float));
-        out = (unsigned char *)malloc((size_t)d * (size_t)(cn / 32) * 34);
-        for (int j = 0; row && out && j < d; j++) {
+        out = row ? (unsigned char *)malloc((size_t)d * (size_t)(cn / 32) * 34) : NULL;
+        for (int j = 0; out && j < d; j++) {
             if (g_host->dequant(row, (const unsigned char *)src + (size_t)j * rb, tp_gguf_type(t), (size_t)n) != 0) {
                 free(out);
                 out = NULL;
