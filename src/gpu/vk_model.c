@@ -2097,22 +2097,33 @@ static int stream_probe(VkModel *m) {
     while (i < m->n_layers && !host_layer(m->host->layers, m->l0 + i)) i++;
     float *x = (float *)malloc((size_t)m->max_rows * (size_t)m->dim * 4);
     float *xc = (float *)malloc((size_t)m->max_rows * (size_t)m->dim * 4);
-    double tcp = i < m->n_layers ? (stream_fill(m, i, 0), probe_copy(m, i)) : 0;
-    if (i < m->n_layers && x && xc && tcp > 0) {
+    enum { PROBE_N = 16 };
+    int rows[PROBE_N], np = 0;
+    double tc[PROBE_N], tf[PROBE_N], tg[PROBE_N], tcp = 0;
+    /* The set in st_dev[0] for the GPU runs; the copy is timed after them,
+     * once the GPU and its PCIe link are out of their idle states (a copy
+     * timed first ran at 4 GB/s against 13 on the RTX 3070 Ti). */
+    if (i < m->n_layers && x && xc) {
+        stream_fill(m, i, 0);
+        (void)probe_copy(m, i);
         probe_rows_fill(x, m->max_rows, m->dim);
-        char line[512];
+        for (int n = 8; np < PROBE_N; n *= 2) {
+            rows[np] = n < m->max_rows ? n : m->max_rows;
+            probe_layer(m, i, x, xc, rows[np], 2, &tc[np], &tf[np], &tg[np]);
+            if (rows[np++] == m->max_rows) break;
+        }
+        tcp = probe_copy(m, i);
+    }
+    if (tcp > 0) {
+        char line[768];
         int len = snprintf(line, sizeof(line), "[moe-split] a prompt step's expert layer, ms on the CPU / streamed to the GPU:");
-        for (int n = 8;; n = n * 2 < m->max_rows ? n * 2 : m->max_rows) {
-            int r = n < m->max_rows ? n : m->max_rows;
-            double tc, tf, tg;
-            probe_layer(m, i, x, xc, r, 2, &tc, &tf, &tg);
-            double gpu = m->st_xfer ? (tcp > tg ? tcp : tg) : tcp + tg, ts = tf > gpu ? tf : gpu;
+        for (int k = 0; k < np; k++) {
+            double gpu = m->st_xfer ? (tcp > tg[k] ? tcp : tg[k]) : tcp + tg[k], ts = tf[k] > gpu ? tf[k] : gpu;
             if (len > 0 && (size_t)len < sizeof(line))
-                len += snprintf(line + len, sizeof(line) - (size_t)len, " %d rows %.1f/%.1f (fill %.1f, GPU %.1f)", r,
-                                tc * 1e3, ts * 1e3, tf * 1e3, tg * 1e3);
-            if (tc > 0 && ts > 0 && ts < tc) { if (!from) from = r; }
+                len += snprintf(line + len, sizeof(line) - (size_t)len, " %d rows %.1f/%.1f (fill %.1f, GPU %.1f)",
+                                rows[k], tc[k] * 1e3, ts * 1e3, tf[k] * 1e3, tg[k] * 1e3);
+            if (tc[k] > 0 && ts > 0 && ts < tc[k]) { if (!from) from = rows[k]; }
             else from = 0;
-            if (r == m->max_rows) break;
         }
         printf("%s; the copy %.1f ms (%.1f GB/s%s); streaming from %d rows%s\n", line, tcp * 1e3,
                (double)m->st_lay[i].bytes / tcp / 1e9, m->st_xfer ? ", beside compute" : ", in turn with compute",
