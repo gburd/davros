@@ -220,6 +220,15 @@
   P-cores, 16 states: 300 tokens 0.97 -> 1.22 states/s, 720 tokens 0.31 -> 0.48 (laya fp32
   1.15 / 0.47). clang already kept the sums in registers: flat (0.0-0.7%) on an i7-8809G. A
   four-row Q K^T kernel was dropped in review: no gain under gcc, 30% slower under clang.
+- Review fixes (2026-12-01): the batch parse is bounded (413 for a state or question over 50000
+  characters and for more than 64 states or questions, as laya-serve; a running token total;
+  a stop poll for shutdown and hang-up, `conn_peer_closed` in api/conn_io.c); `davros batch`
+  sends encoder lines one at a time and names an over-8 MiB line; convert_laya.sh writes each
+  file under a temporary name; a 64-wide-head unit fixture covers the P V tile and both
+  half-tiles; `enc_exp_neg`'s signed shift (pre-existing UB) fixed.
+- Open: laya cuts a state at its checkpoint's `max_len` (1024) and davros does not (the GGUF has
+  no `max_len` key); laya-serve splits a batch over its token budget, davros refuses it (400);
+  `conn_peer_closed` does not see a TLS client's hang-up.
 
 ### 2026-11-29: libxtc submodule to v2026.11.29 (wip/w7-xtc)
 

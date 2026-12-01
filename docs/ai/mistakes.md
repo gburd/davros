@@ -321,6 +321,29 @@
   thread-local error text is copied into the call struct before the pool thread returns.
 - Lesson: a parse whose cost grows with a count the request chooses (questions, states, inputs)
   runs on the blocking pool, whatever its size today.
+- Not enough on its own (w7-laya review, 2026-11-30): on the pool the batch parse still
+  tokenized every (state, question) prompt in full before checking the token budget, 122-265 s
+  for one 7 MB body, and libxtc cannot kill a proc parked in `xtc_blocking_run`, so neither a
+  hang-up nor SIGTERM stopped it (exit 164 s after SIGTERM, past the 28 s drain). Fix: size
+  caps before any work (413), a running token total that stops at the first prompt over the
+  budget, and a stop poll between prompts (`ctx->running`, the engine's shutdown flag,
+  `conn_peer_closed`). Lesson: work moved to the pool needs its own bound and its own way out;
+  the pool removes the loop stall, not the cost.
+
+### 2026-11-30 — No gate ran an encoder model under a sanitizer
+
+- `enc_exp_neg()` (master since 2026-11-25) shifted `(ni + 127) << 23` as a signed int; attention
+  calls it on the keys outside a ModernBERT row's window, whose x can be positive, so the shift
+  overflowed (UB) and a UBSan build aborted on the first `/v1/systemone`, `/v1/rerank` or
+  `/v1/embeddings` request with a windowed model. Release output was unaffected (the slots are
+  zeroed after). The matrix runs `e2e_encoders.sh` on the release build only, and the unit
+  fixtures (6 tokens, window 2) never put an out-of-window key in a tile with a large score, so
+  "ASan green" never covered encoder attention on a real model. Found by the w7-laya review.
+- Fix: the shift on uint32_t (18eeae7a); verified with a clang release + UBSan build, base
+  aborts, fix 4/4.
+- Prevention: a kernel change on the encoder path is also run once through `e2e_encoders.sh`
+  on a sanitizer build (a release build plus `-fsanitize=undefined` is fast enough; an -O0 ASan
+  build is too slow for the script's timeouts under load).
 
 ### 2026-11-26 — Any GGUF model died with SIGILL on an x86 CPU without AVX2
 
