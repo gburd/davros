@@ -241,7 +241,8 @@ static void test_placement(void) {
                 "--placement-reprobe");
 }
 
-/* --tensor-parallel (2026-11-30): 1 to 8 GPUs a group, 1 by default. */
+/* --tensor-parallel (2026-11-30): 1 to 8 GPUs a group, 1 by default; not
+ * with --isolate-engine. */
 static void test_tensor_parallel(void) {
     char *a1[] = {"prog", "--model", "m.gguf", "--server", "--device",
                   "cuda:0,cuda:1,cuda:2,cuda:3", "--tensor-parallel", "4"};
@@ -252,6 +253,8 @@ static void test_tensor_parallel(void) {
     char *a6[] = {"prog", "--model", "m.gguf", "--server", "--device", "cuda:0",
                   "--tensor-parallel", "2"};
     char *a7[] = {"prog", "--model", "m.gguf", "--server", "--tensor-parallel", "1"};
+    char *a8[] = {"prog", "--model", "m.gguf", "--server", "--device", "cuda:0,cuda:1",
+                  "--tensor-parallel", "2", "--isolate-engine"};
     CliArgs args;
     TEST_ASSERT(parse_args(&args, 8, a1) == TN_OK && args.tensor_parallel == 4,
                 "--tensor-parallel 4");
@@ -264,6 +267,8 @@ static void test_tensor_parallel(void) {
     TEST_ASSERT(parse_args(&args, 8, a6) != TN_OK,
                 "--tensor-parallel 2 with one device is refused");
     TEST_ASSERT(parse_args(&args, 6, a7) == TN_OK, "--tensor-parallel 1 needs no device list");
+    TEST_ASSERT(parse_args(&args, 9, a8) != TN_OK,
+                "--tensor-parallel 2 with --isolate-engine is refused");
 }
 
 int main(void) {
