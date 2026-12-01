@@ -257,9 +257,12 @@ void api_context_init(ApiContext *ctx,
  * Returns TN_OK on success or an error code. */
 TernaryError api_server_start(int port, ApiContext *ctx);
 
-/* 1 when path is one of the five POST routes a `davros batch` line may name
+/* 1 when path is one of the POST routes a `davros batch` line may name
  * (the only routes, besides /health, its server answers). */
 int api_batch_route(const char *path);
+
+/* The largest request body the server reads (larger: 413), 8 MiB. */
+#define API_MAX_BODY_BYTES (8 * 1024 * 1024)
 
 /* POSIX: binds, starts the app and runs its loop on the calling thread
  * until SIGINT or SIGTERM drains it (xtc_app_drain_on_signal) or its

@@ -85,6 +85,10 @@ static void parse_line(BatchLine *b) {
         b->url = strdup(u->s);
         b->body = json_value_dump(body);
         if (!b->url || !b->body) b->error = "out of memory";
+        /* The server would answer 413 and close; the write of the rest
+         * then fails before the reply is read. */
+        else if (strlen(b->body) > API_MAX_BODY_BYTES)
+            b->error = "the body is larger than 8 MiB, the server's limit";
     }
     json_value_free(v);
 }
@@ -239,7 +243,7 @@ int batch_cmd_run(ApiContext *ctx, const char *in_path, const char *out_path, in
     for (int i = 0; i < r.n; i++) parse_line(&r.lines[i]);
     /* The loopback port is open to every local user for the run: requests
      * need a random key only this process knows, and the server answers
-     * only the generation routes (no config writes, no admin routes). */
+     * only the batch routes (no config writes, no admin routes). */
     unsigned char rnd[32];
     char key[2 * sizeof(rnd) + 1];
     if (tn_os_random(rnd, sizeof(rnd)) != 0) {
@@ -253,6 +257,15 @@ int batch_cmd_run(ApiContext *ctx, const char *in_path, const char *out_path, in
     ctx->server_config.auth.api_key = strdup(key);
     ctx->server_config.allow_config_write = 0;
     ctx->server_config.batch_routes_only = 1;
+    /* An encoder runs one exclusive job at a time: a second line in flight
+     * would get 429 (no queue), or 503 after --queue-timeout behind a long
+     * one (a queue), and gains nothing. So its lines go one at a time. */
+    int senders = parallel > 0 ? parallel : 1;
+    if (ctx->cfg && ctx->cfg->is_encoder && senders > 1) {
+        fprintf(stderr, "[batch] an encoder answers one request at a time: sending the lines one by "
+                        "one (--parallel %d ignored)\n", senders);
+        senders = 1;
+    }
     r.key = key;
     int rc = 1;
     TernaryError e = ctx->server_config.auth.api_key ? api_server_start(0, ctx) : TN_ERR_OOM;
@@ -261,7 +274,7 @@ int batch_cmd_run(ApiContext *ctx, const char *in_path, const char *out_path, in
     } else {
         r.port = server_port(ctx->server_fd);
         pthread_mutex_init(&r.mu, NULL);
-        if (r.port > 0) send_all(&r, parallel > 0 ? parallel : 1);
+        if (r.port > 0) send_all(&r, senders);
         pthread_mutex_destroy(&r.mu);
         api_server_stop(ctx);
         int answered = 0, failed = 0;

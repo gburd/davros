@@ -13,9 +13,11 @@
  * (port 0, the kernel's choice) that answers only those routes, and only with
  * a random API key made for the run (other local users can reach the port
  * but get 401; config writes are off). Every line goes to it as an
- * ordinary request, --parallel lines at a time, so a batch line is answered
+ * ordinary request, --parallel lines at a time (one at a time on an
+ * encoder, which runs one request at a time), so a batch line is answered
  * exactly as the same request to `davros --server` would be (batched with
- * --parallel N). Each output line is
+ * --parallel N). A line whose body is over the server's 8 MiB is not sent
+ * and says so. Each output line is
  *   {"id": "batch_req_<n>", "custom_id", "response": {"status_code",
  *    "request_id", "body"}, "error": null}
  * or, for a line that could not be sent (not JSON, a method other than

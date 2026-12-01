@@ -166,7 +166,7 @@
 
 /* ── Tuning constants ────────────────────────────────────────────────────── */
 #define HTTP_RECV_BUF        8192       /* receive buffer per connection */
-#define HTTP_MAX_BODY_BYTES  (8*1024*1024) /* 8 MiB max request body — raised from
+#define HTTP_MAX_BODY_BYTES  API_MAX_BODY_BYTES /* 8 MiB max request body — raised from
                                              * 512 KiB (Phase 21) to fit base64
                                              * image uploads (Phase 22.2). */
 #define HTTP_MAX_PROMPT_BYTES (65536)   /* compiled prompt size cap       */

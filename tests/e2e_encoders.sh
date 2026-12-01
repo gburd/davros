@@ -501,29 +501,36 @@ PY
             || fail "systemone/batch SIGTERM during a parse: rc $rc after $ms ms ($r)"
     fi
     # davros batch (the JSON-lines command) takes /v1/systemone and
-    # /v1/systemone/batch lines and answers them as the server does.
+    # /v1/systemone/batch lines and answers them as the server does. With
+    # --parallel 4 every valid line is still answered 200 (an encoder runs
+    # one request at a time; the extra lines got 429), and a line over the
+    # server's 8 MiB body cap names the cap.
     "$PY" - "$REF" "$TMP/so-in.jsonl" <<'PY'
 import json, sys
 req = json.load(open(f"{sys.argv[1]}/systemone_requests.json"))[0]
 with open(sys.argv[2], "w") as f:
     f.write(json.dumps({"custom_id": "b", "method": "POST", "url": "/v1/systemone/batch",
                         "body": {"states": [req["state"], "short"], "questions": req["questions"]}}) + "\n")
-    f.write(json.dumps({"custom_id": "s", "method": "POST", "url": "/v1/systemone",
-                        "body": {"state": "short", "questions": req["questions"]}}) + "\n")
+    for i in range(6):
+        f.write(json.dumps({"custom_id": "s%d" % i, "method": "POST", "url": "/v1/systemone",
+                            "body": {"state": "short", "questions": req["questions"]}}) + "\n")
+    f.write(json.dumps({"custom_id": "big", "method": "POST", "url": "/v1/systemone",
+                        "body": {"state": "x" * (9 << 20), "questions": req["questions"]}}) + "\n")
 PY
     timeout 600 $BIN batch "$TMP/so-in.jsonl" "$TMP/so-out.jsonl" --model "$DAVROS_DECISION_MODEL" \
-        --no-update-check > "$TMP/so-batch.log" 2>&1
+        --no-update-check --parallel 4 > "$TMP/so-batch.log" 2>&1
     rc=$?
     r=$("$PY" - "$TMP/so-out.jsonl" <<'PY'
 import json, sys
 L = [json.loads(l) for l in open(sys.argv[1])]
-b, s = L[0]["response"], L[1]["response"]
-ok = (len(L) == 2 and b["status_code"] == 200 and s["status_code"] == 200 and
-      len(b["body"]["results"]) == 2 and b["body"]["results"][1]["answers"] == s["body"]["answers"])
-print("ok" if ok else "bad")
+b, s = L[0]["response"], [x["response"] for x in L[1:7]]
+ok = (len(L) == 8 and b["status_code"] == 200 and all(x and x["status_code"] == 200 for x in s) and
+      len(b["body"]["results"]) == 2 and all(b["body"]["results"][1]["answers"] == x["body"]["answers"] for x in s) and
+      L[7]["response"] is None and "larger than 8 MiB" in L[7]["error"]["message"])
+print("ok" if ok else "bad " + "; ".join(str(x.get("response") and x["response"]["status_code"]) + " " + str(x["error"]) for x in L)[:300])
 PY
 )
-    [ "$rc" = 0 ] && [ "$r" = ok ] && pass "davros batch: /v1/systemone/batch and /v1/systemone lines answered as the server does" \
+    [ "$rc" = 0 ] && [ "$r" = ok ] && pass "davros batch --parallel 4: /v1/systemone/batch and /v1/systemone lines answered as the server does, an over-8 MiB line names the cap" \
         || { fail "davros batch systemone: rc $rc, $r"; tail -3 "$TMP/so-batch.log"; }
 fi
 # ── XLM-RoBERTa: bge-m3, bge-reranker-v2-m3 ─────────────────────────────────
