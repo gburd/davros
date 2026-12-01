@@ -48,6 +48,17 @@
 /* The cuBLAS workspace: set explicitly, so a graph capture never makes
  * cuBLAS allocate. */
 #define CU_BLAS_WS (32u << 20)
+/* A part's weights, norms, head, RoPE table and scratch are pieces of one
+ * device allocation (its arena), each at a multiple of this (cuBLAS's and
+ * the kernels' alignment). One allocation per piece cost up to 2 MiB more
+ * each: cudaMalloc rounds a request over 1 MiB up to a 2 MiB multiple, so
+ * SmolLM2-1.7B Q8_0 took 12.7% more device memory than it asked for. */
+#define CU_ARENA_ALIGN 256
+/* What cudaMalloc takes from the device for a request over 1 MiB: whole
+ * 2 MiB granules (measured with cudaMemGetInfo on an RTX 3070 Ti, driver
+ * 595; smaller requests share 2 MiB pages). test_cu_model part 12 checks
+ * it on the device it runs on. */
+#define CU_ALLOC_GRAIN ((size_t)2 << 20)
 
 static const DvHost *g_host;
 
@@ -414,9 +425,13 @@ struct CuModel {
     unsigned long long run_blocks;   /* run blocks sent to cu_attention_rows since create */
     int pending, pending_n;   /* a step in flight; its output rows */
     int failed;               /* a launch failed while queueing the step */
-    size_t device_bytes;      /* everything below included */
-    size_t weight_bytes;      /* the weights as stored */
-    size_t copies_bytes;      /* their F16 copies for cuBLAS (make_f16_copies) */
+    /* Device memory the part holds: each allocation (the arena, kc, vc,
+     * wtmp, each F16 copy) at its cost in whole granules (alloc_cost). */
+    size_t device_bytes;
+    char *arena;              /* every piece but kc, vc, wtmp and the copies (dev_take) */
+    size_t arena_cap, arena_used;
+    size_t weight_bytes;      /* the weights, norms, head and RoPE table: the arena's first pieces */
+    size_t copies_bytes;      /* their F16 copies for cuBLAS (make_f16_copies), at alloc_cost */
     size_t copies_want;       /* the copies of every quantized weight */
     /* Trellis projections: their rotated input [max_rows][tr_wide] (one
      * buffer: the stream orders each rotation after the matmuls that read
@@ -540,22 +555,45 @@ static float half_to_float(uint16_t h) {
     return f;
 }
 
-static void *dev_upload(CuModel *m, const void *src, size_t bytes) {
-    void *p = NULL;
-    if (cudaMalloc(&p, bytes) != cudaSuccess) return NULL;
-    if (cudaMemcpy(p, src, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-        cudaFree(p);
+static size_t arena_round(size_t bytes) {
+    return (bytes + CU_ARENA_ALIGN - 1) & ~(size_t)(CU_ARENA_ALIGN - 1);
+}
+
+/* The next piece of m's arena, bytes long (rounded to CU_ARENA_ALIGN);
+ * NULL when the arena has no room (part_layout, which sized it, missed a
+ * piece). */
+static void *dev_take(CuModel *m, size_t bytes) {
+    const size_t b = arena_round(bytes);
+    if (!m->arena) return NULL;
+    if (b > m->arena_cap - m->arena_used) {
+        fprintf(stderr, CU_TAG " the part's byte count missed a piece (%zu more bytes, %zu of %zu used): a bug\n",
+                b, m->arena_used, m->arena_cap);
         return NULL;
     }
-    m->device_bytes += bytes;
+    void *p = m->arena + m->arena_used;
+    m->arena_used += b;
     return p;
 }
 
+/* The device memory an allocation of bytes takes: whole CU_ALLOC_GRAIN
+ * granules (for 1 MiB or less an upper bound: such allocations share
+ * pages). */
+static size_t alloc_cost(size_t bytes) {
+    return bytes == 0 ? 0 : (bytes + CU_ALLOC_GRAIN - 1) / CU_ALLOC_GRAIN * CU_ALLOC_GRAIN;
+}
+
+static void *dev_upload(CuModel *m, const void *src, size_t bytes) {
+    void *p = dev_take(m, bytes);
+    return p && cudaMemcpy(p, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess ? p : NULL;
+}
+
+/* An allocation of its own (the KV and wtmp, which the arena leaves out),
+ * counted at its alloc_cost. */
 static void *dev_alloc(CuModel *m, size_t bytes) {
     void *p = NULL;
     if (bytes == 0) bytes = 16;
     if (cudaMalloc(&p, bytes) != cudaSuccess) return NULL;
-    m->device_bytes += bytes;
+    m->device_bytes += alloc_cost(bytes);
     return p;
 }
 
@@ -762,8 +800,9 @@ static size_t tp_slice_bytes(int t, int n, int d, int cols, int dj, int c0, int 
 }
 
 /* A weight of loader type t (not trellis), d rows of n, in the device
- * layout of shader type wt, its bytes added to *total. NULL on failure. */
-static void *upload_plain(const void *src, int t, int wt, int n, int d, size_t *total) {
+ * layout of shader type wt: a piece of m's arena, or (m NULL) an
+ * allocation of its own whose bytes are added to *total. NULL on failure. */
+static void *upload_plain(CuModel *m, const void *src, int t, int wt, int n, int d, size_t *total) {
     size_t e = (size_t)n * (size_t)d;
     unsigned char *h = NULL;
     size_t bytes = plain_bytes(wt, n, d);
@@ -815,12 +854,14 @@ static void *upload_plain(const void *src, int t, int wt, int n, int d, size_t *
     }
     if (h) from = h;
     void *p = NULL;
-    if (cudaMalloc(&p, bytes) == cudaSuccess && cudaMemcpy(p, from, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+    if (m) {
+        p = dev_upload(m, from, bytes);
+    } else if (cudaMalloc(&p, bytes) == cudaSuccess && cudaMemcpy(p, from, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
         cudaFree(p);
         p = NULL;
     }
     free(h);
-    if (p) *total += bytes;
+    if (p && !m) *total += bytes;
     return p;
 }
 
@@ -830,7 +871,7 @@ static int upload_weight_tr(CuModel *m, CuW *o, const void *src, int t, int n, i
     o->n = n;
     o->d = d;
     if (o->wt == CU_WT_TR) return upload_tr(m, o, (const TrMatrix *)src, prev, n_prev);
-    o->q = upload_plain(src, t, o->wt, n, d, &m->device_bytes);
+    o->q = upload_plain(m, src, t, o->wt, n, d, NULL);
     if (o->wt == CU_WT_F16) o->h = o->q;
     return o->q ? 0 : -1;
 }
@@ -839,7 +880,7 @@ void *cu_weight_upload_f16(const void *src, int weight_type, int n, int d, size_
     const int wt = map_type(weight_type);
     if (wt < 0 || wt == CU_WT_TR) return NULL;
     size_t qbytes = 0;
-    void *q = upload_plain(src, weight_type, wt, n, d, &qbytes);
+    void *q = upload_plain(NULL, src, weight_type, wt, n, d, &qbytes);
     if (!q || wt == CU_WT_F16) {
         if (q) *total += qbytes;
         return q;
@@ -945,10 +986,10 @@ static void make_f16_copies(CuModel *m) {
             size_t bytes = (size_t)o->n * (size_t)o->d * 2;
             m->copies_want += bytes;
             void *p = NULL;
-            if (all && m->copies_bytes + bytes <= budget && cudaMalloc(&p, bytes) == cudaSuccess) {
+            if (all && m->copies_bytes + alloc_cost(bytes) <= budget && cudaMalloc(&p, bytes) == cudaSuccess) {
                 if (dequant_w(NULL, o, p) == 0) {
                     o->h = p;
-                    m->copies_bytes += bytes;
+                    m->copies_bytes += alloc_cost(bytes);
                     continue;
                 }
                 cudaFree(p);
@@ -965,9 +1006,10 @@ static void make_f16_copies(CuModel *m) {
     }
 }
 
+/* A projection's F16 copy and host-side trellis layout; its stored
+ * weights are a piece of the arena. */
 static void free_w(CuW *o) {
     if (o->h && o->h != o->q) cudaFree(o->h);
-    cudaFree(o->q);
     free(o->tr);
 }
 
@@ -979,14 +1021,10 @@ void cu_model_free(CuModel *m) {
         CuLayer *y = &m->L[i];
         CuW *ws[7] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3 };
         for (int j = 0; j < 7; j++) free_w(ws[j]);
-        void *ps[] = { y->rms_att, y->rms_ffn, y->bq, y->bk, y->bv, y->qn, y->kn };
-        for (size_t j = 0; j < sizeof(ps) / sizeof(*ps); j++) cudaFree(ps[j]);
     }
     free(m->L);
     free_w(&m->cls);
-    void *ps[] = { m->rms_final, m->freq, m->kc, m->vc, m->x, m->xb, m->q, m->k, m->v, m->att, m->hb, m->hb2,
-                   m->logits, m->attn_part, m->xh, m->xq, m->wtmp, m->meta_d, m->xr, m->tp_part, m->tp_counter,
-                   m->tp_err };
+    void *ps[] = { m->arena, m->kc, m->vc, m->wtmp };
     for (size_t j = 0; j < sizeof(ps) / sizeof(*ps); j++) cudaFree(ps[j]);
     cudaFreeHost(m->tp_err_h);
     cudaFreeHost(m->meta_h);
@@ -1068,37 +1106,38 @@ static int alloc_buffers(CuModel *m) {
     size_t kv = (size_t)m->n_slots * m->n_layers * kvd * (size_t)m->max_seq * 2;
     m->kc = dev_alloc(m, kv);
     m->vc = dev_alloc(m, kv);
-    m->x = (float *)dev_alloc(m, R * dim * 4);
-    m->xb = (float *)dev_alloc(m, R * dim * 4);
-    m->q = (float *)dev_alloc(m, R * qd * 4);
-    m->k = (float *)dev_alloc(m, R * kvd * 4);
-    m->v = (float *)dev_alloc(m, R * kvd * 4);
-    m->att = (float *)dev_alloc(m, R * qd * 4);
-    m->hb = (float *)dev_alloc(m, R * hid * 4);
-    m->hb2 = (float *)dev_alloc(m, R * hid * 4);
+    /* The rest from the arena, as part_layout counts them. */
+    m->x = (float *)dev_take(m, R * dim * 4);
+    m->xb = (float *)dev_take(m, R * dim * 4);
+    m->q = (float *)dev_take(m, R * qd * 4);
+    m->k = (float *)dev_take(m, R * kvd * 4);
+    m->v = (float *)dev_take(m, R * kvd * 4);
+    m->att = (float *)dev_take(m, R * qd * 4);
+    m->hb = (float *)dev_take(m, R * hid * 4);
+    m->hb2 = (float *)dev_take(m, R * hid * 4);
     size_t wide = hid > dim ? hid : dim;
     if (qd > wide) wide = qd;
-    m->xh = dev_alloc(m, R * wide * 2);
-    m->xq = dev_alloc(m, R * wide + R * (wide / 32) * 4);
-    if (m->last) m->logits = (float *)dev_alloc(m, R * (size_t)m->vocab * 4);
-    if (m->tr_wide > 0) m->xr = (float *)dev_alloc(m, R * (size_t)m->tr_wide * 4);
+    m->xh = dev_take(m, R * wide * 2);
+    m->xq = dev_take(m, R * wide + R * (wide / 32) * 4);
+    if (m->last) m->logits = (float *)dev_take(m, R * (size_t)m->vocab * 4);
+    if (m->tr_wide > 0) m->xr = (float *)dev_take(m, R * (size_t)m->tr_wide * 4);
     m->attn_chunk = (m->max_seq + CU_ATTN_MAX_SPLIT - 1) / CU_ATTN_MAX_SPLIT;
     if (m->attn_chunk < CU_ATTN_MIN_CHUNK) m->attn_chunk = CU_ATTN_MIN_CHUNK;
     m->attn_split = (m->max_seq + m->attn_chunk - 1) / m->attn_chunk;
     if (m->attn_split > 1) {
         size_t rows = R < CU_GEMV_MAX_ROWS ? R : CU_GEMV_MAX_ROWS;
-        m->attn_part = (float *)dev_alloc(m, rows * (size_t)m->nq * (size_t)m->attn_split * (size_t)(m->hd + 2) * 4);
+        m->attn_part = (float *)dev_take(m, rows * (size_t)m->nq * (size_t)m->attn_split * (size_t)(m->hd + 2) * 4);
     }
     /* x rows, then pos, slot, idx (R each), run blocks (2R), the rest (R). */
     m->meta_bytes = R * dim * 4 + 6 * R * 4;
-    m->meta_d = (char *)dev_alloc(m, m->meta_bytes);
+    m->meta_d = (char *)dev_take(m, m->meta_bytes);
     size_t out = R * (m->last ? (size_t)m->vocab : dim) * 4;
     if (cudaMallocHost((void **)&m->meta_h, m->meta_bytes) != cudaSuccess) m->meta_h = NULL;
     if (cudaMallocHost((void **)&m->out_h, out) != cudaSuccess) m->out_h = NULL;
     if (m->tp_n > 1) {
-        m->tp_part = (float *)dev_alloc(m, R * dim * 4);
-        m->tp_counter = (unsigned *)dev_alloc(m, 16);
-        m->tp_err = (int *)dev_alloc(m, 16);
+        m->tp_part = (float *)dev_take(m, R * dim * 4);
+        m->tp_counter = (unsigned *)dev_take(m, 16);
+        m->tp_err = (int *)dev_take(m, 16);
         if (cudaMallocHost((void **)&m->tp_err_h, sizeof(int)) != cudaSuccess) m->tp_err_h = NULL;
         if (!m->tp_part || !m->tp_counter || !m->tp_err || !m->tp_err_h ||
             cudaMemset(m->tp_counter, 0, 16) != cudaSuccess || cudaMemset(m->tp_err, 0, 16) != cudaSuccess)
@@ -1143,6 +1182,8 @@ typedef struct {
 static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                              int l0, int l1, int n_slots, int max_seq, int max_rows, const TpRank *tp,
                              char *err, size_t err_cap);
+static size_t part_layout(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int l0, int l1,
+                          int max_seq, int max_rows, int rank, int n, size_t *tmp);
 
 CuModel *cu_model_create(CuDev *d, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                          int l0, int l1, int n_slots, int max_seq, int max_rows, char *err, size_t err_cap) {
@@ -1192,6 +1233,15 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     cudaSetDevice(d->index);
     m->L = (CuLayer *)calloc((size_t)m->n_layers, sizeof(CuLayer));
     if (!m->L) FAIL("out of memory");
+    size_t tmp_max = 0;   /* wtmp: make_f16_copies sizes it from the copies it made */
+    m->arena_cap = part_layout(cfg, w, mc, l0, l1, max_seq, max_rows, m->tp_rank, m->tp_n, &tmp_max);
+    if (m->arena_cap == 0) FAIL("a projection weight this module cannot size");
+    if (cudaMalloc((void **)&m->arena, m->arena_cap) != cudaSuccess) {
+        m->arena = NULL;
+        (void)cudaGetLastError();
+        FAIL("out of device memory uploading the weights");
+    }
+    m->device_bytes = alloc_cost(m->arena_cap);
     for (int i = 0; i < m->n_layers; i++)
         if (upload_layer(m, &m->L[i], mc, l0 + i) != 0) FAIL("out of device memory uploading the weights");
     if (m->last) {
@@ -1203,7 +1253,7 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     g_host->rope_freqs(fr, m->hd, cfg->rope_theta, cfg->rope_freq_factors, cfg->rope_n_freq_factors);
     m->freq = (float *)dev_upload(m, fr, (size_t)(m->hd / 2) * 4);
     free(fr);
-    m->weight_bytes = m->device_bytes;
+    m->weight_bytes = m->arena_used;
     if (!m->freq || alloc_buffers(m) != 0) FAIL("out of device memory (KV cache or scratch)");
     make_f16_copies(m);
     if (cudaDeviceSynchronize() != cudaSuccess) FAIL("a " CU_API " error while uploading the model");
@@ -1220,6 +1270,7 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
 }
 
 size_t cu_model_device_bytes(const CuModel *m) { return m ? m->device_bytes : 0; }
+size_t cu_model_arena_unused(const CuModel *m) { return m ? m->arena_cap - m->arena_used : 0; }
 
 void cu_model_memory(const CuModel *m, size_t *weights, size_t *copies, size_t *copies_want) {
     *weights = m ? m->weight_bytes : 0;
@@ -1275,8 +1326,14 @@ static size_t proj_bytes(int i, const void *src, int *t, int n, int d, const TpS
     return b;
 }
 
-size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int l0, int l1,
-                         int max_seq, int max_rows, int rank, int n) {
+/* The bytes of rank r of n's arena for layers [l0, l1) (n 1: a whole
+ * part): every piece model_create takes from it, each rounded as
+ * dev_take rounds it, in upload_layer's, the head's and alloc_buffers'
+ * order; *tmp the dequant scratch (wtmp) at its largest, an allocation of
+ * its own. 0 for a bad range or a weight it cannot size. */
+static size_t part_layout(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int l0, int l1,
+                          int max_seq, int max_rows, int rank, int n, size_t *tmp) {
+    *tmp = 0;
     if (!cfg || !w || l0 < 0 || l1 <= l0 || l1 > cfg->n_layers || max_seq < 1 || max_rows < 1 || n < 1 ||
         rank < 0 || rank >= n)
         return 0;
@@ -1285,7 +1342,8 @@ size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const M
     const size_t fqd = hd * (size_t)cfg->n_heads, fkvd = hd * (size_t)cfg->n_kv_heads, fhid = (size_t)cfg->hidden_dim;
     const size_t kvd = hd * (size_t)sh.nk, qd = hd * (size_t)sh.nq, hid = (size_t)sh.hid;
     const int last = l1 == cfg->n_layers && rank == 0;
-    size_t total = 0, tmp = 0, tr_wide = 0;
+    size_t total = 0, tr_wide = 0;
+#define PIECE(bytes) (total += arena_round(bytes))
     /* Step 1: the layers, as upload_layer (upload_proj's shares). */
     for (int l = l0; l < l1; l++) {
         const void *src[7] = { w->wq[l], w->wk[l], w->wv[l], w->wo[l], w->w1[l], w->w2[l], w->w3[l] };
@@ -1297,37 +1355,67 @@ size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const M
             int pn, pd, ts = ty[i];
             size_t b = proj_bytes(i, src[i], &ts, nn[i], dd[i], &sh, (int)hd, n, &pn, &pd);
             if (b == 0) return 0;
-            total += b;
+            PIECE(b);
             const int wt = map_type(ts);
             size_t h = (size_t)pn * (size_t)pd * 2;
-            if (wt != CU_WT_F16 && h > tmp) tmp = h;
+            if (wt != CU_WT_F16 && h > *tmp) *tmp = h;
             if (wt == CU_WT_TR && (size_t)pn > tr_wide) tr_wide = (size_t)pn;
         }
-        total += 2 * dim * 4;
-        if (w->bq && w->bq[l]) total += (qd + 2 * kvd) * 4;
-        if (qk_norm_w(w, mc, l, 0) && qk_norm_w(w, mc, l, 1)) total += 2 * hd * 4;
+        PIECE(dim * 4);
+        PIECE(dim * 4);
+        if (w->bq && w->bq[l]) {
+            PIECE(qd * 4);
+            PIECE(kvd * 4);
+            PIECE(kvd * 4);
+        }
+        if (qk_norm_w(w, mc, l, 0) && qk_norm_w(w, mc, l, 1)) {
+            PIECE(hd * 4);
+            PIECE(hd * 4);
+        }
     }
     /* Step 2: the head and the RoPE table. */
-    if (last) total += dim * 4 + cls_bytes(w, (int)dim, cfg->vocab_size);
-    total += hd / 2 * 4;
-    /* Step 3: alloc_buffers without kc and vc, then wtmp. */
+    if (last) {
+        PIECE(dim * 4);
+        PIECE(cls_bytes(w, (int)dim, cfg->vocab_size));
+    }
+    PIECE(hd / 2 * 4);
+    /* Step 3: alloc_buffers' scratch (the KV is its own allocation). */
     size_t wide = hid > dim ? hid : dim;
     if (qd > wide) wide = qd;
-    total += R * (2 * dim + 2 * qd + 2 * kvd + 2 * hid) * 4 + R * wide * 2 + R * wide + R * (wide / 32) * 4;
-    if (last) total += R * (size_t)cfg->vocab_size * 4;
-    total += R * tr_wide * 4;
+    const size_t rows[8] = { R * dim, R * dim, R * qd, R * kvd, R * kvd, R * qd, R * hid, R * hid };
+    for (int k = 0; k < 8; k++) PIECE(rows[k] * 4);
+    PIECE(R * wide * 2);
+    PIECE(R * wide + R * (wide / 32) * 4);
+    if (last) PIECE(R * (size_t)cfg->vocab_size * 4);
+    if (tr_wide > 0) PIECE(R * tr_wide * 4);
     size_t chunk = ((size_t)max_seq + CU_ATTN_MAX_SPLIT - 1) / CU_ATTN_MAX_SPLIT;
     if (chunk < CU_ATTN_MIN_CHUNK) chunk = CU_ATTN_MIN_CHUNK;
     size_t split = ((size_t)max_seq + chunk - 1) / chunk;
-    if (split > 1) total += (R < CU_GEMV_MAX_ROWS ? R : CU_GEMV_MAX_ROWS) * (size_t)sh.nq * split * (hd + 2) * 4;
-    total += R * dim * 4 + 6 * R * 4;
-    if (n > 1) total += R * dim * 4 + 16 + 16;   /* tp_part, tp_counter, tp_err */
-    return total + tmp;
+    if (split > 1) PIECE((R < CU_GEMV_MAX_ROWS ? R : CU_GEMV_MAX_ROWS) * (size_t)sh.nq * split * (hd + 2) * 4);
+    PIECE(R * dim * 4 + 6 * R * 4);
+    if (n > 1) {   /* tp_part, tp_counter, tp_err */
+        PIECE(R * dim * 4);
+        PIECE(16);
+        PIECE(16);
+    }
+#undef PIECE
+    return total;
 }
 
-/* Mirrors cu_model_create: upload_layer, the head, the RoPE table and
- * alloc_buffers less the KV; make_f16_copies' wtmp at its largest (no
- * copy at all, which is what a part sized to the last byte gets). */
+size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int l0, int l1,
+                         int max_seq, int max_rows, int rank, int n) {
+    size_t tmp = 0;
+    const size_t arena = part_layout(cfg, w, mc, l0, l1, max_seq, max_rows, rank, n, &tmp);
+    if (arena == 0) return 0;
+    /* The arena and wtmp at their alloc_cost, and a granule for each KV
+     * allocation's rounding (the KV itself is kv_bytes_per_pos's). */
+    return alloc_cost(arena) + alloc_cost(tmp) + 2 * CU_ALLOC_GRAIN;
+}
+
+/* Mirrors cu_model_create: its arena (upload_layer, the head, the RoPE
+ * table and alloc_buffers less the KV) and make_f16_copies' wtmp at its
+ * largest (no copy at all, which is what a part sized to the last byte
+ * gets), as the device takes them. */
 size_t cu_model_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int l0, int l1,
                             int max_seq, int max_rows) {
     return cu_tp_fixed_bytes(cfg, w, mc, l0, l1, max_seq, max_rows, 0, 1);

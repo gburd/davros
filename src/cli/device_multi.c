@@ -46,10 +46,11 @@ typedef struct {
 } MultiDev;
 
 /* What a device keeps free beside a part whose bytes the backend counts
- * (2026-11-29): the runtime's own allocations after open (CUDA graphs,
- * allocation granularity) and other processes' growth. A fixed amount, not
- * a share: on a 15 GB T4 the old 15% was 2.3 GB, the KV of 1.7 requests of
- * 1024 positions of a 72B model. */
+ * (2026-11-29): the runtime's own allocations after open (CUDA graphs and
+ * their executables, cuBLAS) and other processes' growth; the count
+ * already includes the allocator's rounding. A fixed amount, not a share:
+ * on a 15 GB T4 the old 15% was 2.3 GB, the KV of 1.7 requests of 1024
+ * positions of a 72B model. */
 #define MULTI_RESERVE ((size_t)512 << 20)
 /* Contexts are whole multiples of this, down to one. */
 #define MULTI_CTX_STEP 256

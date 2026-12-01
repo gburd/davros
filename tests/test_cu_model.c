@@ -33,9 +33,12 @@
  *      the one-row attention kernel;
  *  11. the F16 rounding of cuBLAS inputs saturates at +-65504;
  *  12. cu_model_fixed_bytes (DvBackendOps.part_fixed_bytes, the context
- *      sizing of a device list) plus the KV is what a part allocates
- *      without its F16 copies (DAVROS_CU_F16_COPIES_MB=0), for the whole
- *      model and for each half;
+ *      sizing of a device list) plus the KV, for a part without its F16
+ *      copies (DAVROS_CU_F16_COPIES_MB=0), for the whole model and for
+ *      each half: it covers the part's allocations and the drop in the
+ *      device's free memory (cudaMemGetInfo) over the part's creation,
+ *      and is within 3 granules of that drop; the arena holds exactly
+ *      the pieces the count placed;
  *  13. tensor parallel (cu_tp_*): the model over 2 ranks, and 3 where its
  *      KV heads allow, each rank on its own opening (stream) of the device
  *      or, alternating, of DAVROS_CU_DEVICE2=n (one GPU still runs the
@@ -45,8 +48,9 @@
  *      and the same ids; an 8-row prefill within GEMM_MAX_REL; a replayed
  *      graph and a direct launch give the same bits; after the prefill
  *      and each decode step every rank's residual x has rank 0's bits
- *      (cu_tp_test_same_x); each rank's
- *      cu_tp_fixed_bytes plus its KV is what it allocates; a step with
+ *      (cu_tp_test_same_x); each rank's cu_tp_fixed_bytes plus its KV
+ *      covers its allocations (and with every rank on one GPU, the
+ *      ranks' counts the drop in free memory, as in part 12); a step with
  *      one rank missing fails (its waits give up) and the next step
  *      gets the same bits as before it.
  * Parts 1-6 run F32 activations (cu_model_set_q8_activations(0)), so they
@@ -283,6 +287,30 @@ static void two_parts(CuDev *d, LoadedModel *M, CuModel *gm, const int *seq) {
     cu_model_free(a);
 }
 
+/* Device memory free now, after the device finished its work. */
+static size_t free_now(void) {
+    size_t fr = 0, tot = 0;
+    cudaDeviceSynchronize();
+    return cudaMemGetInfo(&fr, &tot) == cudaSuccess ? fr : 0;
+}
+
+/* The count the CLI sizes a part by (fixed + KV) against what the part
+ * holds (held: its allocations at their granule cost) and what the
+ * device lost to it (fell: the drop in free memory over its creation).
+ * The count covers both; it is at most 3 granules above what fell (the
+ * two KV allocations' rounding and the dequant scratch's, which the count
+ * takes at their worst), and the arena has no byte the count did not
+ * place. */
+static void check_part_bytes(const char *what, size_t want, size_t held, size_t fell, size_t unused) {
+    const size_t grain = (size_t)2 << 20;
+    printf("  %s: counted %zu, held %zu, free memory fell %zu (%+lld against the count)\n", what, want, held, fell,
+           (long long)fell - (long long)want);
+    TEST_ASSERT(unused == 0, "the part's arena is the count's size: no piece left out or counted twice");
+    TEST_ASSERT(held <= want, "part_fixed_bytes + KV covers the part's allocations");
+    TEST_ASSERT(fell <= want, "part_fixed_bytes + KV covers what the device lost to the part");
+    TEST_ASSERT(want - fell <= 3 * grain, "part_fixed_bytes + KV is within 3 granules of what the device lost");
+}
+
 /* Part 12: a part's device bytes without copies against the count the
  * CLI sizes the context by. */
 static void fixed_bytes(CuDev *d, const LoadedModel *M) {
@@ -293,16 +321,17 @@ static void fixed_bytes(CuDev *d, const LoadedModel *M) {
     int L = M->config.n_layers, h = L / 2;
     const int r0[3] = { 0, 0, h }, r1[3] = { L, h, L };
     for (int k = 0; k < 3; k++) {
-        char err[256] = "";
+        char err[256] = "", what[64];
+        const size_t f0 = free_now();
         CuModel *p = cu_model_create(d, &M->config, &M->weights, &M->moe_config, r0[k], r1[k], 2, 320, 24, err,
                                      sizeof(err));
+        const size_t f1 = free_now();
         TEST_ASSERT(p != NULL, "a part without F16 copies");
         if (!p) { printf("  %s\n", err); continue; }
         size_t want = cu_model_fixed_bytes(&M->config, &M->weights, &M->moe_config, r0[k], r1[k], 320, 24) +
                       (size_t)2 * 320 * cu_model_kv_bytes_per_pos(&M->config, &M->moe_config, r0[k], r1[k]);
-        printf("  layers %d-%d: part %zu bytes, counted %zu\n", r0[k], r1[k] - 1, cu_model_device_bytes(p), want);
-        TEST_ASSERT_EQ((long long)cu_model_device_bytes(p), (long long)want,
-                       "part_fixed_bytes + KV is the part's device bytes");
+        snprintf(what, sizeof(what), "layers %d-%d", r0[k], r1[k] - 1);
+        check_part_bytes(what, want, cu_model_device_bytes(p), f0 > f1 ? f0 - f1 : 0, cu_model_arena_unused(p));
         cu_model_free(p);
     }
     if (old) setenv("DAVROS_CU_F16_COPIES_MB", keep, 1);
@@ -340,7 +369,9 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
     char keep[32] = "";
     if (old) snprintf(keep, sizeof(keep), "%s", old);
     setenv("DAVROS_CU_F16_COPIES_MB", "0", 1);   /* the byte count below is without copies */
+    const size_t f0 = i0 == i1 ? free_now() : 0;
     CuTp *g = cu_tp_create(dv, n, &M->config, &M->weights, &M->moe_config, 0, L, 2, 320, 16, err, sizeof(err));
+    const size_t f1 = i0 == i1 ? free_now() : 0;
     if (old) setenv("DAVROS_CU_F16_COPIES_MB", keep, 1);
     else unsetenv("DAVROS_CU_F16_COPIES_MB");
     TEST_ASSERT(g != NULL, "a tensor-parallel group");
@@ -349,12 +380,28 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
         for (int r = 0; r < n; r++) cu_dev_close(dv[r]);
         return;
     }
+    /* Each rank's count covers what it holds; with every rank on one GPU
+     * the group's drop in free memory is checked against the sum (the
+     * mapped all-reduce buffers are host memory). */
+    size_t want_all = 0, held_all = 0, unused_all = 0;
     for (int r = 0; r < n; r++) {
         size_t want = cu_tp_fixed_bytes(&M->config, &M->weights, &M->moe_config, 0, L, 320, 16, r, n) +
                       (size_t)2 * 320 * cu_tp_kv_bytes_per_pos(&M->config, &M->moe_config, 0, L, r, n);
-        TEST_ASSERT_EQ((long long)cu_tp_device_bytes(g, r), (long long)want,
-                       "tensor parallel: cu_tp_fixed_bytes + KV is the rank's device bytes");
+        TEST_ASSERT(cu_tp_device_bytes(g, r) <= want, "tensor parallel: cu_tp_fixed_bytes + KV covers the rank");
+        TEST_ASSERT(cu_model_arena_unused(cu_tp_rank(g, r)) == 0, "tensor parallel: the rank's arena is its count");
+        want_all += want;
+        held_all += cu_tp_device_bytes(g, r);
+        unused_all += cu_model_arena_unused(cu_tp_rank(g, r));
         cu_model_set_q8_activations(cu_tp_rank(g, r), 0);
+    }
+    if (i0 == i1) {
+        char what[64];
+        snprintf(what, sizeof(what), "tensor parallel x%d, every rank", n);
+        const size_t fell = f0 > f1 ? f0 - f1 : 0;
+        printf("  %s: counted %zu, held %zu, free memory fell %zu (%+lld against the count)\n", what, want_all,
+               held_all, fell, (long long)fell - (long long)want_all);
+        TEST_ASSERT(fell <= want_all && want_all - fell <= (size_t)n * 3 * ((size_t)2 << 20) && unused_all == 0,
+                    "tensor parallel: the ranks' counts cover what the device lost, within 3 granules a rank");
     }
     float *a = (float *)malloc((size_t)8 * V * sizeof(float)), *b = (float *)malloc((size_t)8 * V * sizeof(float));
     double worst = 0;

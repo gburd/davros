@@ -50,6 +50,22 @@
   requests' spans and could take 2 s per batch, and the plants for a dropped reply and for
   unescaped JSON passed every test. Each now has a test that fails without its fix.
 
+### 2026-11-30 — "exact to the byte" counted the bytes asked for, not the device memory taken (wip/w7-tp review)
+
+- `part_fixed_bytes` and `test_cu_model` part 12 compared the module's own sum of the sizes it
+  passed to `cudaMalloc` with the same sum: both counted requested bytes. The reviewer measured
+  the drop in `cudaMemGetInfo` around a part's creation: 12.7% more on SmolLM2-1.7B Q8_0
+  (2,239,758,336 against 1,986,704,064). `cudaMalloc` rounds a request over 1 MiB up to a
+  multiple of 2 MiB (measured on the RTX 3070 Ti: 4.25 MiB takes 6, 17 takes 18), so one
+  allocation per weight cost about 10 MiB a layer, and on a 72B TP 4 rank an estimated 550 MiB,
+  more than the 512 MiB reserve.
+- Fix: a part's weights, norms, head, RoPE table and scratch are pieces of one allocation (its
+  arena), laid out by `part_layout`, which is also the count; the KV, the dequant scratch and
+  each F16 copy are allocations of their own, counted at their 2 MiB cost. Part 12 and part 13
+  now check the count against the free-memory drop: it covers it and is within 3 granules.
+  SmolLM2-1.7B Q8_0 takes 1,988,100,096 bytes (240 MiB less), the count 4 MiB more.
+- Prevention: a test of a memory count measures the device, not a second copy of the count.
+
 ### 2026-11-30 — a tensor-parallel group's first direct step could wait out its budget (wip/w7-tp review)
 
 - With CUDA's default lazy module loading, a kernel is loaded at its first launch, and the load
@@ -284,8 +300,8 @@
   T4), the classifier counted at 2.5 GB where its Q6_K takes 1.02 GB, and the halving. At 22
   layers device 0 really was nearly full (14.58 of 15 GB).
 - Fix: backend op `part_fixed_bytes` (ABI 11) returns a CUDA part's bytes from the same size
-  functions the upload uses (test_cu_model part 12: equal to the allocation, bit for bit, on
-  Q8_0, Q4_K_M and Qwen2.5); the room is free memory less 512 MiB; the context is the largest
+  functions the upload uses (test_cu_model part 12: equal to the bytes the part asks for, on
+  Q8_0, Q4_K_M and Qwen2.5; see 2026-11-30 for what the device gives); the room is free memory less 512 MiB; the context is the largest
   multiple of 256 that fits every device (`placement_fit_ctx`); a split that cannot hold 256 is
   refused at start.
 - Prevention: size device memory from the backend's own count of what it allocates; a share

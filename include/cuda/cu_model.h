@@ -81,18 +81,27 @@ const char *cu_model_supported(const Config *cfg, const TransformerWeights *w, c
 CuModel *cu_model_create(CuDev *d, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                          int l0, int l1, int n_slots, int max_seq, int max_rows, char *err, size_t err_cap);
 void cu_model_free(CuModel *m);
+/* The device memory the part holds: each of its allocations (one arena,
+ * the K and V caches, the dequant scratch, each F16 copy) in whole 2 MiB
+ * granules, as cudaMalloc takes them. */
 size_t cu_model_device_bytes(const CuModel *m);
+/* Tests: arena bytes no piece took (0 when the count that sized it is
+ * exact). */
+size_t cu_model_arena_unused(const CuModel *m);
 /* Of those bytes: the weights as stored, and their F16 copies for cuBLAS
  * (capped: cu_model.c make_f16_copies); copies_want is what copies of
  * every quantized weight would take. */
 void cu_model_memory(const CuModel *m, size_t *weights, size_t *copies, size_t *copies_want);
 size_t cu_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1);
-/* The device bytes cu_model_create(l0, l1, ..., max_seq, max_rows) takes
- * besides the KV and the F16 copies (DvBackendOps.part_fixed_bytes): the
- * weights as stored, norms, biases, RoPE table, the classifier on the last
- * part, scratch, and the dequant scratch for a weight without a copy (the
- * largest quantized projection: what is left when no copy fits). 0 for a
- * bad range. */
+/* The device memory cu_model_create(l0, l1, ..., max_seq, max_rows) takes
+ * besides the KV and the F16 copies (DvBackendOps.part_fixed_bytes): one
+ * allocation holding the weights as stored, norms, biases, RoPE table,
+ * the classifier on the last part and the scratch (each piece counted
+ * exactly, as the part lays it out), the dequant scratch for a weight
+ * without a copy (the largest quantized projection: what is left when no
+ * copy fits), each in whole 2 MiB granules, and a granule for each KV
+ * allocation's rounding. Never below cu_model_device_bytes less
+ * kv_bytes_per_pos's KV. 0 for a bad range. */
 size_t cu_model_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int l0, int l1,
                             int max_seq, int max_rows);
 

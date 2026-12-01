@@ -217,6 +217,18 @@
 - Left as is: model_registry_reclaim's rmu and double synchronize (the report-22 workaround)
   stay correct under 2.4 and can go in a follow-up.
 
+### 2026-11-30 — One device allocation per CUDA part (wip/w7-tp review F7)
+
+- What: cu_model.c's weights, norms, biases, head, RoPE table and step scratch are pieces of one
+  `cudaMalloc` (`arena`, 256-byte aligned pieces, `dev_take`), sized by `part_layout`, which
+  `cu_tp_fixed_bytes` / `cu_model_fixed_bytes` also return (plus the dequant scratch and the KV
+  allocations' rounding, in 2 MiB granules). `device_bytes` counts each allocation at its granule
+  cost (`alloc_cost`); the encoder's uploads keep their own allocations.
+- Why: one allocation per weight lost up to 2 MiB each to `cudaMalloc`'s rounding (12.7% of
+  SmolLM2-1.7B Q8_0), which the count did not see.
+- Affected: cuda/cu_model.{c,h}, tests/test_cu_model.c (parts 12 and 13 against cudaMemGetInfo),
+  cli/device_multi.c (MULTI_RESERVE's comment).
+
 ### 2026-11-30 — Tensor parallel in the CUDA module; N pipeline groups (wip/w7-tp)
 
 - What: `--tensor-parallel N` groups a `--device` list in runs of N; each run is one part made
