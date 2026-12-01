@@ -50,6 +50,19 @@
   requests' spans and could take 2 s per batch, and the plants for a dropped reply and for
   unescaped JSON passed every test. Each now has a test that fails without its fix.
 
+### 2026-11-30 — a tensor-parallel group's first direct step could wait out its budget (wip/w7-tp review)
+
+- With CUDA's default lazy module loading, a kernel is loaded at its first launch, and the load
+  can wait for the context. `cu_tp_begin()` launches the last rank first; once that rank's
+  1-thread wait kernel spins on ranks not launched yet, loading the next all-reduce kernel
+  waits for it, so the wait runs to its budget (30 s), sets the error flag, and the step fails.
+  Part 13 never saw it: its first steps are graph captures, which load before anything runs.
+  The direct all-reduce test (test_cu_ops part 4) failed on it at once: rank 2 wrong at every
+  float, its wait past the budget; with `CUDA_MODULE_LOADING=EAGER` the same binary passed.
+- Fix: `cu_tp_kernels_load()` loads the three kernels on each rank's device in `cu_tp_create()`.
+- Prevention: a kernel that spins on another stream's progress needs every kernel it can meet
+  loaded first; test such a protocol with direct launches, not only through graphs.
+
 ### 2026-11-30 — a K-quant tensor-parallel share off its blocks failed the model's own bound (wip/w7-tp review)
 
 - `tp_slice()` requantized a Q4_K or Q6_K column share that does not fall on the 256-element

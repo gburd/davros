@@ -1631,6 +1631,20 @@ __global__ void tp_reduce_kernel(float *x, const float *hbuf, const unsigned *co
     x[i] = acc ? x[i] + s : s;
 }
 
+/* Loading a kernel on its first launch (CUDA's lazy module loading, the
+ * default since 12.2) may wait for the whole context: with one rank's
+ * wait kernel already spinning on ranks not yet launched, that wait ends
+ * only at its budget. So the group loads the three kernels before any
+ * step. */
+extern "C" int cu_tp_kernels_load(void) {
+    cudaFuncAttributes a;
+    int ok = cudaFuncGetAttributes(&a, tp_publish_kernel) == cudaSuccess &&
+             cudaFuncGetAttributes(&a, tp_wait_kernel) == cudaSuccess &&
+             cudaFuncGetAttributes(&a, tp_reduce_kernel) == cudaSuccess;
+    if (!ok) (void)cudaGetLastError();
+    return ok ? 0 : -1;
+}
+
 extern "C" int cu_tp_allreduce(void *st, float *x, const float *part, float *hbuf, unsigned *flags,
                                unsigned *counter, int *err, int rank, int n_ranks, size_t count, int acc,
                                long long budget) {

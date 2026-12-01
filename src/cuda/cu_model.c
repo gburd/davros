@@ -1787,7 +1787,7 @@ CuTp *cu_tp_create(CuDev *const *d, int n, const Config *cfg, const TransformerW
         g->dev[r] = d[r];
         cudaSetDevice(d[r]->index);
         TpRank tr = { r, n, NULL, NULL };
-        if (cudaHostGetDevicePointer((void **)&tr.hbuf, g->hbuf_h, 0) != cudaSuccess ||
+        if (cu_tp_kernels_load() != 0 || cudaHostGetDevicePointer((void **)&tr.hbuf, g->hbuf_h, 0) != cudaSuccess ||
             cudaHostGetDevicePointer((void **)&tr.flags, g->flags_h, 0) != cudaSuccess ||
             (r > 0 && cudaEventCreateWithFlags(&g->done[r], cudaEventDisableTiming) != cudaSuccess)) {
             if (err && err_cap) snprintf(err, err_cap, "%s cannot map the all-reduce buffers", d[r]->name);

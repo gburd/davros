@@ -159,6 +159,10 @@ int cu_enc_attention(void *st, const float *q, const float *k, const float *v, f
  * the others are still queueing: the ranks' streams run concurrently. */
 int cu_tp_allreduce(void *st, float *x, const float *part, float *hbuf, unsigned *flags, unsigned *counter,
                     int *err, int rank, int n_ranks, size_t count, int acc, long long budget);
+/* Loads cu_tp_allreduce's kernels on the current device (before a group's
+ * first step: a kernel loaded at its first launch may wait for a spinning
+ * one). Returns 0 or -1. */
+int cu_tp_kernels_load(void);
 
 #ifdef __cplusplus
 }

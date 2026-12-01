@@ -14,7 +14,13 @@
  *      one-row kernel (cu_attention), for runs whose context is not a
  *      multiple of the 64-position tile and a run split in three blocks;
  *   3. the one-row kernel, unsplit and split (64-position chunks), at
- *      head widths 64, 128 and 256, against the double reference.
+ *      head widths 64, 128 and 256, against the double reference;
+ *   4. the tensor-parallel all-reduce (cu_tp_allreduce) of 3 ranks as 3
+ *      streams on the device, over 3 sync points (both buffer slots and a
+ *      reuse): partials whose float sum depends on the order (1e8, -1e8
+ *      and 1, rotated over the elements) and x starting at 1, so every
+ *      rank's x must have the bits of x + the rank-order sum, computed on
+ *      the host, and no wait may give up.
  * The KV cache has two slots and two layers and the rows use slot 1,
  * layer 1, so the cache offsets are exercised.
  */
@@ -302,6 +308,109 @@ done:
     free(q); free(o_rows); free(o_one); free(ref); free(pos); free(slot);
 }
 
+/* ── Part 4: the tensor-parallel all-reduce ────────────────────────────── */
+
+enum { TPN = 3, TPC = 3 * 256 + 5, TPSTEPS = 3 };
+
+/* Rank r's partial for element i at sync point k: one of 1e8, -1e8 and 1
+ * (rotated by i and k, so each rank holds each in turn), or for every
+ * fourth element a value of [-1, 1). The rank-order sum of the three big
+ * ones is 1 or 0 depending on their order; added one at a time to x = 1
+ * it is 1 or 2. */
+static float tp_partial(int r, int i, int k, const float *noise) {
+    static const float big[3] = { 1e8f, -1e8f, 1.0f };
+    if (i % 4 == 3) return noise[((size_t)k * TPN + (size_t)r) * TPC + (size_t)i];
+    return big[(r + i + k) % 3];
+}
+
+static void allreduce_parts(int dev) {
+    cudaStream_t st[TPN] = { NULL };
+    float *x_d[TPN] = { NULL }, *part_d[TPN] = { NULL };
+    unsigned *counter_d[TPN] = { NULL };
+    int *err_d[TPN] = { NULL };
+    void *hbuf_h = NULL, *flags_h = NULL;
+    float *hbuf_d = NULL;
+    unsigned *flags_d = NULL;
+    float *noise = (float *)malloc((size_t)TPSTEPS * TPN * TPC * sizeof(float));
+    float *want = (float *)malloc(TPC * sizeof(float)), *got = (float *)malloc(TPC * sizeof(float));
+    float *part = (float *)malloc((size_t)TPSTEPS * TPN * TPC * sizeof(float));
+    int ok = noise && want && got && part;
+    for (size_t i = 0; ok && i < (size_t)TPSTEPS * TPN * TPC; i++) noise[i] = frand();
+    /* Step 1: the group's mapped buffers and each rank's stream, x = 1,
+     * counters and errors zeroed, as cu_tp_create leaves them. */
+    const size_t hb = (size_t)2 * TPN * TPC * sizeof(float), fb = (size_t)TPN * 32 * sizeof(unsigned);
+    ok = ok && cudaHostAlloc(&hbuf_h, hb, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+         cudaHostAlloc(&flags_h, fb, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+         cudaHostGetDevicePointer((void **)&hbuf_d, hbuf_h, 0) == cudaSuccess &&
+         cudaHostGetDevicePointer((void **)&flags_d, flags_h, 0) == cudaSuccess;
+    if (ok) {
+        memset(hbuf_h, 0, hb);
+        memset(flags_h, 0, fb);
+    }
+    ok = ok && cu_tp_kernels_load() == 0;   /* as cu_tp_create */
+    for (int i = 0; ok && i < TPC; i++) want[i] = 1.0f;
+    for (int r = 0; ok && r < TPN; r++) {
+        ok = cudaStreamCreateWithFlags(&st[r], cudaStreamNonBlocking) == cudaSuccess &&
+             (x_d[r] = (float *)dev_copy(want, TPC * sizeof(float))) != NULL &&
+             (part_d[r] = (float *)dev_copy(NULL, (size_t)TPSTEPS * TPC * sizeof(float))) != NULL &&
+             (counter_d[r] = (unsigned *)dev_copy(NULL, 16)) != NULL && (err_d[r] = (int *)dev_copy(NULL, 16)) != NULL &&
+             cudaMemset(counter_d[r], 0, 16) == cudaSuccess && cudaMemset(err_d[r], 0, 16) == cudaSuccess;
+    }
+    TEST_ASSERT(ok, "all-reduce: buffers and 3 streams");
+    if (!ok) goto done;
+    /* Step 2: the expected x on the host, each sync point's sum in rank
+     * order (s from 0, then x + s), as the reduce kernel adds. */
+    for (int k = 0; k < TPSTEPS; k++)
+        for (int i = 0; i < TPC; i++) {
+            float s = 0.0f;
+            for (int r = 0; r < TPN; r++) {
+                float v = tp_partial(r, i, k, noise);
+                part[((size_t)r * TPSTEPS + (size_t)k) * TPC + (size_t)i] = v;
+                s += v;
+            }
+            want[i] = want[i] + s;
+        }
+    for (int r = 0; ok && r < TPN; r++)
+        ok = cudaMemcpy(part_d[r], part + (size_t)r * TPSTEPS * TPC, (size_t)TPSTEPS * TPC * sizeof(float),
+                        cudaMemcpyHostToDevice) == cudaSuccess;
+    /* Step 3: every rank queues the all-reduce of its partial for each
+     * sync point, the last rank first (cu_tp_begin's order), with a 10 s
+     * budget; the streams run at once. */
+    int khz = 0;
+    if (cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, dev) != cudaSuccess || khz <= 0) khz = 2000000;
+    const long long budget = (long long)khz * 1000LL * 10;
+    for (int k = 0; k < TPSTEPS && ok; k++)
+        for (int r = TPN - 1; r >= 0 && ok; r--)
+            ok = cu_tp_allreduce((void *)st[r], x_d[r], part_d[r] + (size_t)k * TPC, hbuf_d, flags_d, counter_d[r],
+                                 err_d[r], r, TPN, TPC, 1, budget) == 0;
+    ok = ok && cudaDeviceSynchronize() == cudaSuccess;
+    TEST_ASSERT(ok, "all-reduce: 3 sync points of 3 ranks ran");
+    /* Step 4: every rank's x has the host's bits, and no wait gave up. */
+    int same = ok, errs = 0;
+    for (int r = 0; ok && r < TPN; r++) {
+        int e = 0;
+        ok = cudaMemcpy(got, x_d[r], TPC * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+             cudaMemcpy(&e, err_d[r], sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess;
+        errs |= e;
+        int diff = 0;
+        for (int i = 0; ok && i < TPC; i++) diff += memcmp(&got[i], &want[i], sizeof(float)) != 0;
+        if (diff) printf("  all-reduce: rank %d differs from the rank-order sum at %d of %d floats\n", r, diff, TPC);
+        same &= ok && diff == 0;
+    }
+    printf("  all-reduce: 3 ranks, 3 sync points of %d floats: every rank has the rank-order sum's bits: %s\n", TPC,
+           same ? "yes" : "no");
+    TEST_ASSERT(same, "all-reduce: every rank's x is x + the rank-order sum, bit for bit");
+    TEST_ASSERT(ok && errs == 0, "all-reduce: no wait ran past its budget");
+done:
+    for (int r = 0; r < TPN; r++) {
+        cudaFree(x_d[r]); cudaFree(part_d[r]); cudaFree(counter_d[r]); cudaFree(err_d[r]);
+        if (st[r]) cudaStreamDestroy(st[r]);
+    }
+    cudaFreeHost(hbuf_h);
+    cudaFreeHost(flags_h);
+    free(noise); free(want); free(got); free(part);
+}
+
 static void attn_parts(unsigned mask) {
     static const int shapes[][3] = { { 64, 8, 2 }, { 128, 4, 2 }, { 256, 4, 1 } };   /* hd, nq, nk */
     static const int runs[][2] = { { 0, 64 }, { 37, 50 }, { 100, 130 }, { 0, 5 } };    /* p0, rows */
@@ -348,6 +457,7 @@ int main(void) {
         TEST_ASSERT(major >= 8 || !mma, "a device below compute 8.0 never runs the int8 tensor-core GEMV");
     gemv_parts();
     attn_parts(mask);
+    allreduce_parts(dev);
     TEST_SUMMARY();
 #endif
 }
