@@ -821,7 +821,8 @@ int main(int argc, char **argv) {
         p = lm.config;
         w = lm.weights;
         mc = lm.moe_config;
-        loaded_cfg = lm.config;   /* what --isolate-engine's device process checks its load against */
+        /* What --isolate-engine's device process checks its load against. */
+        loaded_cfg = lm.config;
         s = lm.state;
         src = lm.src;
         src_kind = lm.src_kind;

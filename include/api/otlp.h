@@ -48,8 +48,8 @@ typedef struct {
 /* Parses --otlp-endpoint's value (http://host[:port][/path]); 0, or -1
  * with the reason in why. https is refused: the exporter speaks plain HTTP
  * to a local collector. */
-int otlp_endpoint_parse(const char *url, char *host, int host_cap, int *port, char *path, int path_cap,
-                        const char **why);
+int otlp_endpoint_parse(const char *url, char *host, int host_cap, int *port, char *path,
+                        int path_cap, const char **why);
 
 /* The trace and parent span of a W3C traceparent header value
  * ("00-<32 hex>-<16 hex>-<2 hex>"). Returns 1 when it is valid (and not

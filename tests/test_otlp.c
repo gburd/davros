@@ -13,43 +13,60 @@ static void test_endpoint(void) {
     char host[64], path[64];
     int port = 0;
     const char *why = NULL;
-    TEST_ASSERT(otlp_endpoint_parse("http://127.0.0.1:4318", host, sizeof(host), &port, path, sizeof(path),
-                                    &why) == 0 && strcmp(host, "127.0.0.1") == 0 && port == 4318 &&
+    TEST_ASSERT(otlp_endpoint_parse("http://127.0.0.1:4318", host, sizeof(host), &port, path,
+                                    sizeof(path), &why) == 0 &&
+                strcmp(host, "127.0.0.1") == 0 && port == 4318 &&
                 strcmp(path, "/v1/traces") == 0, "host:port gets /v1/traces");
-    TEST_ASSERT(otlp_endpoint_parse("http://otel/", host, sizeof(host), &port, path, sizeof(path), &why) == 0 &&
+    TEST_ASSERT(otlp_endpoint_parse("http://otel/", host, sizeof(host), &port, path, sizeof(path),
+                                    &why) == 0 &&
                 port == 4318 && strcmp(path, "/v1/traces") == 0, "no port: 4318");
-    TEST_ASSERT(otlp_endpoint_parse("http://c:9000/collector/v1/traces", host, sizeof(host), &port, path,
-                                    sizeof(path), &why) == 0 && port == 9000 &&
+    TEST_ASSERT(otlp_endpoint_parse("http://c:9000/collector/v1/traces", host, sizeof(host), &port,
+                                    path, sizeof(path), &why) == 0 && port == 9000 &&
                 strcmp(path, "/collector/v1/traces") == 0, "a full traces path is kept");
-    TEST_ASSERT(otlp_endpoint_parse("https://c:4318", host, sizeof(host), &port, path, sizeof(path), &why) != 0 &&
+    TEST_ASSERT(otlp_endpoint_parse("https://c:4318", host, sizeof(host), &port, path, sizeof(path),
+                                    &why) != 0 &&
                 why && strstr(why, "https"), "https refused, named");
-    TEST_ASSERT(otlp_endpoint_parse("c:4318", host, sizeof(host), &port, path, sizeof(path), &why) != 0,
+    TEST_ASSERT(otlp_endpoint_parse("c:4318", host, sizeof(host), &port, path, sizeof(path),
+                                    &why) != 0,
                 "no scheme refused");
-    TEST_ASSERT(otlp_endpoint_parse("http://c:0", host, sizeof(host), &port, path, sizeof(path), &why) != 0 &&
-                otlp_endpoint_parse("http://c:99999", host, sizeof(host), &port, path, sizeof(path), &why) != 0 &&
-                otlp_endpoint_parse("http://:80", host, sizeof(host), &port, path, sizeof(path), &why) != 0,
+    TEST_ASSERT(otlp_endpoint_parse("http://c:0", host, sizeof(host), &port, path, sizeof(path),
+                                    &why) != 0 &&
+                otlp_endpoint_parse("http://c:99999", host, sizeof(host), &port, path,
+                                    sizeof(path), &why) != 0 &&
+                otlp_endpoint_parse("http://:80", host, sizeof(host), &port, path, sizeof(path),
+                                    &why) != 0,
                 "bad port or no host refused");
 }
 
 static void test_traceparent(void) {
     uint8_t t[16] = { 0 }, p[8] = { 0 };
-    TEST_ASSERT(otlp_traceparent_parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", t, p) == 1 &&
-                t[0] == 0x4b && t[15] == 0x36 && p[0] == 0x00 && p[7] == 0xb7, "the W3C example parses");
+    TEST_ASSERT(otlp_traceparent_parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                                       t, p) == 1 &&
+                t[0] == 0x4b && t[15] == 0x36 && p[0] == 0x00 && p[7] == 0xb7,
+                "the W3C example parses");
     uint8_t t2[16] = { 0 }, p2[8] = { 0 };
-    TEST_ASSERT(otlp_traceparent_parse("00-00000000000000000000000000000000-00f067aa0ba902b7-01", t2, p2) == 0 &&
+    TEST_ASSERT(otlp_traceparent_parse("00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+                                       t2, p2) == 0 &&
                 t2[0] == 0, "an all-zero trace id is invalid and changes nothing");
-    TEST_ASSERT(otlp_traceparent_parse("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01", t2, p2) == 0,
+    TEST_ASSERT(otlp_traceparent_parse("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+                                       t2, p2) == 0,
                 "an all-zero parent id is invalid");
-    TEST_ASSERT(otlp_traceparent_parse("00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01", t2, p2) == 0,
+    TEST_ASSERT(otlp_traceparent_parse("00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+                                       t2, p2) == 0,
                 "uppercase hex is invalid (W3C)");
-    TEST_ASSERT(otlp_traceparent_parse("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", t2, p2) == 0,
+    TEST_ASSERT(otlp_traceparent_parse("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                                       t2, p2) == 0,
                 "version ff is invalid");
-    TEST_ASSERT(otlp_traceparent_parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7", t2, p2) == 0 &&
-                otlp_traceparent_parse(NULL, t2, p2) == 0 && otlp_traceparent_parse("", t2, p2) == 0,
+    TEST_ASSERT(otlp_traceparent_parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7",
+                                       t2, p2) == 0 &&
+                otlp_traceparent_parse(NULL, t2, p2) == 0 &&
+                otlp_traceparent_parse("", t2, p2) == 0,
                 "short or missing is invalid");
-    TEST_ASSERT(otlp_traceparent_parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-x", t2, p2) == 0,
+    TEST_ASSERT(otlp_traceparent_parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-x",
+                                       t2, p2) == 0,
                 "version 00 with trailing data is invalid");
-    TEST_ASSERT(otlp_traceparent_parse("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-x", t2, p2) == 1,
+    TEST_ASSERT(otlp_traceparent_parse("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-x",
+                                       t2, p2) == 1,
                 "a later version may carry more fields");
 }
 
@@ -64,7 +81,8 @@ static void test_ids(void) {
     memcpy(keep, a.trace_id, 16);
     uint8_t old_span[8];
     memcpy(old_span, a.span_id, 8);
-    TEST_ASSERT(otlp_span_ids(&a) == 0 && memcmp(a.trace_id, keep, 16) == 0 && memcmp(a.span_id, old_span, 8) != 0,
+    TEST_ASSERT(otlp_span_ids(&a) == 0 && memcmp(a.trace_id, keep, 16) == 0 &&
+                memcmp(a.span_id, old_span, 8) != 0,
                 "a joined trace keeps its trace id, with a new span id");
 }
 
@@ -86,15 +104,21 @@ static void test_json(void) {
     char *j = otlp_json(&s, 1, "davros");
     TEST_ASSERT(j != NULL, "json");
     TEST_ASSERT(j && strstr(j, "\"traceId\":\"101112131415161718191a1b1c1d1e1f\"") &&
-                strstr(j, "\"spanId\":\"a0a1a2a3a4a5a6a7\"") && strstr(j, "\"parentSpanId\":\"0000000000000001\""),
+                strstr(j, "\"spanId\":\"a0a1a2a3a4a5a6a7\"") &&
+                strstr(j, "\"parentSpanId\":\"0000000000000001\""),
                 "ids in lowercase hex");
     TEST_ASSERT(j && strstr(j, "\"startTimeUnixNano\":\"1795987000000000000\"") &&
-                strstr(j, "\"endTimeUnixNano\":\"1795987000250000000\""), "times as decimal strings (OTLP/JSON)");
+                strstr(j, "\"endTimeUnixNano\":\"1795987000250000000\""),
+                "times as decimal strings (OTLP/JSON)");
     TEST_ASSERT(j && strstr(j, "\"kind\":2") && strstr(j, "\"name\":\"POST /v1/chat/completions\""),
                 "a SERVER span named by its route");
-    TEST_ASSERT(j && strstr(j, "\"key\":\"http.response.status_code\",\"value\":{\"intValue\":\"200\"}") &&
-                strstr(j, "\"key\":\"gen_ai.usage.input_tokens\",\"value\":{\"intValue\":\"37\"}") &&
-                strstr(j, "\"key\":\"gen_ai.response.id\",\"value\":{\"stringValue\":\"chatcmpl-abc\"}"),
+    TEST_ASSERT(j &&
+                strstr(j, "\"key\":\"http.response.status_code\","
+                          "\"value\":{\"intValue\":\"200\"}") &&
+                strstr(j, "\"key\":\"gen_ai.usage.input_tokens\","
+                          "\"value\":{\"intValue\":\"37\"}") &&
+                strstr(j, "\"key\":\"gen_ai.response.id\","
+                          "\"value\":{\"stringValue\":\"chatcmpl-abc\"}"),
                 "attributes");
     TEST_ASSERT(j && strstr(j, "davros.time_to_first_token_s") && !strstr(j, "davros.queue_time_s"),
                 "a figure not reached is left out");
@@ -128,7 +152,8 @@ static void test_escaping(void) {
     TEST_ASSERT(j && strstr(j, "{\"stringValue\":\"id\\\"\\\\\\n\\u0002\xEF\xBF\xBD\"}"),
                 "so are an attribute's");
     int raw = 0;
-    for (const unsigned char *p = (const unsigned char *)j; j && *p; p++) raw |= *p < 0x20 || *p >= 0xf8;
+    for (const unsigned char *p = (const unsigned char *)j; j && *p; p++)
+        raw |= *p < 0x20 || *p >= 0xf8;
     TEST_ASSERT(j && !raw, "no raw control byte or invalid UTF-8 lead byte in the body");
     free(j);
 }

@@ -44,17 +44,24 @@ n_pass=0; n_fail=0
 pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
 fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
 SERVER_PID=
-cleanup() { [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; pkill -9 -P $$ 2>/dev/null; rm -rf "$TMP"; }
+cleanup() {
+    [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null
+    pkill -9 -P $$ 2>/dev/null
+    rm -rf "$TMP"
+}
 trap cleanup EXIT
 # Each fault leaves a dead device process; its core (the model's pages)
 # is not what this test looks at.
 ulimit -c 0
 
-case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) echo "  (skipped: --isolate-engine is POSIX only)"; exit 0;; esac
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) echo "  (skipped: --isolate-engine is POSIX only)"; exit 0;;
+esac
 if [ "$DEV" != cpu-isolated ]; then
     want=$(case $DEV in cuda*) echo CUDA;; hip*) echo HIP;; *) echo Vulkan;; esac)
     "$BIN" --list-devices > "$TMP/devices.txt" 2>&1
-    grep -q "^[0-9]* $want device" "$TMP/devices.txt" || { echo "  (skipped: no $want device)"; exit 0; }
+    grep -q "^[0-9]* $want device" "$TMP/devices.txt" ||
+        { echo "  (skipped: no $want device)"; exit 0; }
 fi
 
 start_server() {  # start_server <fault> [extra flags]
@@ -64,8 +71,8 @@ start_server() {  # start_server <fault> [extra flags]
     # AMX Xeon: 108 against 94 tok/s) serves from the in-process CPU, and
     # no step reaches the device process.
     # shellcheck disable=SC2086  # E2E_SERVER_ARGS is a flag list
-    DAVROS_TEST_FAULT=$fault "$BIN" --model "$MODEL" --port "$PORT" --server --web-ui off --metrics \
-        --no-update-check --threads 2 --queue-size 4 --device "$DEV" --isolate-engine \
+    DAVROS_TEST_FAULT=$fault "$BIN" --model "$MODEL" --port "$PORT" --server --web-ui off \
+        --metrics --no-update-check --threads 2 --queue-size 4 --device "$DEV" --isolate-engine \
         --placement single ${E2E_SERVER_ARGS:-} "$@" > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 480); do
@@ -77,30 +84,40 @@ start_server() {  # start_server <fault> [extra flags]
 }
 
 chat() {  # chat <content> <max_tokens> <out-prefix> [extra json]
+    local body="{\"messages\":[{\"role\":\"user\",\"content\":\"$1\"}],"
+    body+="\"max_tokens\":$2,\"temperature\":0${4:-}}"
     curl -s -m 180 -D "$3.hdr" -o "$3.json" -w '%{http_code}' -X POST \
         "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
-        -d "{\"messages\":[{\"role\":\"user\",\"content\":\"$1\"}],\"max_tokens\":$2,\"temperature\":0${4:-}}" \
-        > "$3.code"
+        -d "$body" > "$3.code"
 }
 
 stop_server() {  # stop_server <what>: SIGTERM, expect exit 0
     kill -TERM "$SERVER_PID"
     for _ in $(seq 1 160); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.25; done
-    if kill -0 "$SERVER_PID" 2>/dev/null; then fail "$1: still running 40 s after SIGTERM"; return; fi
+    if kill -0 "$SERVER_PID" 2>/dev/null; then
+        fail "$1: still running 40 s after SIGTERM"; return
+    fi
     wait "$SERVER_PID"; local rc=$?; SERVER_PID=
     [ "$rc" = 0 ] && pass "$1: SIGTERM drains, exit 0" || fail "$1: SIGTERM exit code $rc"
 }
 
-restarts() { curl -s "http://127.0.0.1:$PORT/v1/config" | sed -n 's/.*"isolate_engine":{"on":true,"restarts":\([0-9]*\).*/\1/p'; }
+restarts() {
+    curl -s "http://127.0.0.1:$PORT/v1/config" |
+        sed -n 's/.*"isolate_engine":{"on":true,"restarts":\([0-9]*\).*/\1/p'
+}
 
 # The shared step buffers of server pid $1 still named in /dev/shm (Linux
 # lists POSIX shared memory there; elsewhere the check is skipped).
-shm_left() { [ -d /dev/shm ] && find /dev/shm -maxdepth 1 -name "davros-iso-$1-*" | wc -l || echo 0; }
+shm_left() {
+    [ -d /dev/shm ] && find /dev/shm -maxdepth 1 -name "davros-iso-$1-*" | wc -l || echo 0
+}
 
 one_fault() {  # one_fault <fault> <log pattern> [extra flags]
     local f=$1 pat=$2; shift 2
-    start_server "$f" "$@" || { fail "$f: server did not start"; tail -20 "$TMP/server.log"; return; }
-    grep -q 'runs in process' "$TMP/server.log" && pass "$f: the device module runs in a child process" \
+    start_server "$f" "$@" ||
+        { fail "$f: server did not start"; tail -20 "$TMP/server.log"; return; }
+    grep -q 'runs in process' "$TMP/server.log" \
+        && pass "$f: the device module runs in a child process" \
         || fail "$f: no device process line"
     local spid=$SERVER_PID
     chat 'Tell a long story. @@davros-crash-engine@@' 64 "$TMP/a" ',"ignore_eos":true' &
@@ -120,13 +137,16 @@ one_fault() {  # one_fault <fault> <log pattern> [extra flags]
         || fail "$f: queued request: code '$(cat "$TMP/b.code")' $(head -c 200 "$TMP/b.json")"
     chat 'What is the capital of France?' 16 "$TMP/c"
     [ "$(cat "$TMP/c.code")" = 200 ] && grep -q Paris "$TMP/c.json" \
-        && pass "$f: a new request is answered (Paris)" || fail "$f: new request: $(cat "$TMP/c.code")"
+        && pass "$f: a new request is answered (Paris)" \
+        || fail "$f: new request: $(cat "$TMP/c.code")"
     local r; r=$(restarts)
-    [ "$r" = 1 ] && pass "$f: /v1/config counts one device process restart" || fail "$f: restarts '$r'"
+    [ "$r" = 1 ] && pass "$f: /v1/config counts one device process restart" \
+        || fail "$f: restarts '$r'"
     local h rd
     h=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health")
     rd=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/ready")
-    [ "$h" = 200 ] && [ "$rd" = 200 ] && pass "$f: /health and /ready are 200" || fail "$f: health $h ready $rd"
+    [ "$h" = 200 ] && [ "$rd" = 200 ] && pass "$f: /health and /ready are 200" \
+        || fail "$f: health $h ready $rd"
     grep -q "$pat" "$TMP/server.log" && pass "$f: the log says how the device process ended" \
         || { fail "$f: no '$pat' in the log"; grep isolate "$TMP/server.log" | head -5; }
     local n; n=$(shm_left "$spid")
@@ -147,9 +167,11 @@ fi
 
 one_fault child-abort 'device process died of signal 6'
 if [ -n "${dead:-}" ]; then
-    [ ! -e "/dev/shm/davros-iso-$dead-7" ] && grep -q 'removed [0-9]* shared step buffer' "$TMP/server.log" \
+    [ ! -e "/dev/shm/davros-iso-$dead-7" ] &&
+        grep -q 'removed [0-9]* shared step buffer' "$TMP/server.log" \
         && pass "start-up removes a step buffer a dead server left in /dev/shm" \
-        || { fail "start-up left /dev/shm/davros-iso-$dead-7"; rm -f "/dev/shm/davros-iso-$dead-7"; }
+        || { fail "start-up left /dev/shm/davros-iso-$dead-7"
+             rm -f "/dev/shm/davros-iso-$dead-7"; }
 fi
 # The relay held at davros.isolate.child_down: the restarted engine's step
 # for the queued request reaches the proxy while the dead child's relay
@@ -163,20 +185,24 @@ one_fault child-hang 'killing the device process' --step-timeout 3
 
 wrong_reply() {  # wrong_reply <fault> <log pattern> <max seconds>: one bad step, one restart
     local f=$1 pat=$2 max=$3
-    start_server "$f" --step-timeout 3 || { fail "$f: server did not start"; tail -20 "$TMP/server.log"; return; }
+    start_server "$f" --step-timeout 3 ||
+        { fail "$f: server did not start"; tail -20 "$TMP/server.log"; return; }
     local t0 t1
     t0=$(date +%s)
     chat 'Tell a long story. @@davros-crash-engine@@' 64 "$TMP/w" ',"ignore_eos":true'
     t1=$(date +%s)
-    if [ "$(cat "$TMP/w.code")" = 503 ] && grep -q '"type":"engine_restarted","retryable":true' "$TMP/w.json" &&
+    if [ "$(cat "$TMP/w.code")" = 503 ] &&
+       grep -q '"type":"engine_restarted","retryable":true' "$TMP/w.json" &&
        [ $((t1 - t0)) -le "$max" ]; then
         pass "$f: the step fails with a retryable 503 in $((t1 - t0)) s"
     else
-        fail "$f: code '$(cat "$TMP/w.code")' after $((t1 - t0)) s (max $max) $(head -c 200 "$TMP/w.json")"
+        local got; got=$(head -c 200 "$TMP/w.json")
+        fail "$f: code '$(cat "$TMP/w.code")' after $((t1 - t0)) s (max $max) $got"
     fi
     chat 'What is the capital of France?' 16 "$TMP/w2"
     [ "$(cat "$TMP/w2.code")" = 200 ] && grep -q Paris "$TMP/w2.json" \
-        && pass "$f: a new request is answered (Paris)" || fail "$f: new request: $(cat "$TMP/w2.code")"
+        && pass "$f: a new request is answered (Paris)" \
+        || fail "$f: new request: $(cat "$TMP/w2.code")"
     # 120 steps in a row, each one reply: a reply lost anywhere (not only
     # the first) fails this request and adds a restart.
     chat 'Tell a long story.' 120 "$TMP/w3" ',"ignore_eos":true'
@@ -206,7 +232,8 @@ if kill -0 "$SERVER_PID" 2>/dev/null; then
     kill -9 "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 else
     wait "$SERVER_PID"; rc=$?; SERVER_PID=
-    [ "$rc" = 70 ] && pass "child-stuck: the server exits 70 when SIGKILL does not end the device process" \
+    [ "$rc" = 70 ] \
+        && pass "child-stuck: the server exits 70 when SIGKILL does not end the device process" \
         || fail "child-stuck: exit code $rc"
     grep -q 'did not end after SIGKILL' "$TMP/server.log" && pass "child-stuck: the log says why" \
         || fail "child-stuck: no reason in the log"
@@ -241,7 +268,8 @@ if kill -0 "$SERVER_PID" 2>/dev/null; then
 else
     gpid=$SERVER_PID
     wait "$SERVER_PID"; rc=$?; SERVER_PID=
-    [ "$rc" = 70 ] && pass "give-up: the server exits 70 once the device process's budget is spent" \
+    [ "$rc" = 70 ] \
+        && pass "give-up: the server exits 70 once the device process's budget is spent" \
         || fail "give-up: exit code $rc"
     grep -q 'no device is left' "$TMP/server.log" && pass "give-up: the log says why" \
         || fail "give-up: no reason in the log"

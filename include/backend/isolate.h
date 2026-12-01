@@ -45,7 +45,8 @@ typedef struct {
     const char   *model_path;
     const Config *cfg;
     int           threads;
-    const char   *simd_force;   /* the TN_FORCE_BACKEND value main() chose (--simd, calibration); NULL: auto */
+    /* The TN_FORCE_BACKEND value main() chose (--simd, calibration); NULL: auto. */
+    const char   *simd_force;
 } DvIsolateModel;
 
 /* 1 when this platform can run --isolate-engine; 0 with the reason in why. */

@@ -1049,8 +1049,8 @@ static int prefill_setup(ApiContext *ctx, const DvBackendOps *ops, int index, co
 /* --isolate-engine: the module `name` in a child process (backend/isolate.h).
  * "cpu-isolated" (tests) puts the CPU backend there, so the matrix runs
  * the whole path without a GPU; the parts then count as GPU parts. */
-static const DvBackendOps *isolate_load(const char *name, const DeviceSetupOptions *o, ThreadPool *tp,
-                                        char *err, size_t cap) {
+static const DvBackendOps *isolate_load(const char *name, const DeviceSetupOptions *o,
+                                        ThreadPool *tp, char *err, size_t cap) {
     const char *mod = strcmp(name, "cpu-isolated") == 0 ? "cpu" : name;
     if (strcmp(mod, "cpu") == 0 && strcmp(name, "cpu-isolated") != 0) {
         snprintf(err, cap, "--isolate-engine needs a GPU --device (vulkan, cuda or hip)");

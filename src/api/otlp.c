@@ -55,12 +55,13 @@ static struct {
 
 /* ── Pure parts (tests call these) ───────────────────────────────────── */
 
-int otlp_endpoint_parse(const char *url, char *host, int host_cap, int *port, char *path, int path_cap,
-                        const char **why) {
+int otlp_endpoint_parse(const char *url, char *host, int host_cap, int *port, char *path,
+                        int path_cap, const char **why) {
     *why = NULL;
     if (!url || strncmp(url, "http://", 7) != 0) {
         *why = url && strncmp(url, "https://", 8) == 0
-                   ? "https is not supported: point --otlp-endpoint at a collector's plain HTTP port"
+                   ? "https is not supported: point --otlp-endpoint at a collector's plain"
+                     " HTTP port"
                    : "--otlp-endpoint must look like http://host:4318";
         return -1;
     }
@@ -112,7 +113,9 @@ int otlp_traceparent_parse(const char *v, uint8_t trace_id[16], uint8_t parent_i
     /* version "00": 2 + 1 + 32 + 1 + 16 + 1 + 2 = 55 characters */
     if (strlen(v) < 55 || v[2] != '-' || v[35] != '-' || v[52] != '-') return 0;
     if (hex_val(v[0]) < 0 || hex_val(v[1]) < 0 || (v[0] == 'f' && v[1] == 'f')) return 0;
-    if (strncmp(v, "00", 2) == 0 && v[55] != '\0' && v[55] != ' ' && v[55] != '\r' && v[55] != '\n') return 0;
+    if (strncmp(v, "00", 2) == 0 && v[55] != '\0' && v[55] != ' ' && v[55] != '\r' &&
+        v[55] != '\n')
+        return 0;
     uint8_t t[16], p[8];
     if (hex_bytes(v + 3, t, 16) != 0 || hex_bytes(v + 36, p, 8) != 0) return 0;
     if (hex_val(v[53]) < 0 || hex_val(v[54]) < 0) return 0;   /* trace-flags */
@@ -179,7 +182,9 @@ static void attr_dbl(JsonBuf *jb, int *first, const char *k, double v) {
 static void span_json(JsonBuf *jb, const OtlpSpan *s) {
     jb_raw(jb, "{"); jb_key(jb, "traceId"); jb_hex(jb, s->trace_id, 16);
     jb_raw(jb, ","); jb_key(jb, "spanId"); jb_hex(jb, s->span_id, 8);
-    if (!is_zero(s->parent_id, 8)) { jb_raw(jb, ","); jb_key(jb, "parentSpanId"); jb_hex(jb, s->parent_id, 8); }
+    if (!is_zero(s->parent_id, 8)) {
+        jb_raw(jb, ","); jb_key(jb, "parentSpanId"); jb_hex(jb, s->parent_id, 8);
+    }
     jb_raw(jb, ","); jb_key(jb, "name"); jb_str(jb, s->name);
     jb_raw(jb, ","); jb_key(jb, "kind"); jb_int(jb, 2);   /* SPAN_KIND_SERVER */
     jb_raw(jb, ","); jb_key(jb, "startTimeUnixNano"); jb_u64s(jb, s->start_unix_ns);
@@ -189,7 +194,8 @@ static void span_json(JsonBuf *jb, const OtlpSpan *s) {
     attr_int(jb, &first, "http.response.status_code", s->status);
     if (s->request_id[0]) attr_str(jb, &first, "gen_ai.response.id", s->request_id);
     if (s->prompt_tokens > 0) attr_int(jb, &first, "gen_ai.usage.input_tokens", s->prompt_tokens);
-    if (s->completion_tokens > 0) attr_int(jb, &first, "gen_ai.usage.output_tokens", s->completion_tokens);
+    if (s->completion_tokens > 0)
+        attr_int(jb, &first, "gen_ai.usage.output_tokens", s->completion_tokens);
     if (s->ttft_s >= 0) attr_dbl(jb, &first, "davros.time_to_first_token_s", s->ttft_s);
     if (s->queue_s >= 0) attr_dbl(jb, &first, "davros.queue_time_s", s->queue_s);
     jb_raw(jb, "]");
@@ -217,7 +223,8 @@ char *otlp_json(const OtlpSpan *spans, int n, const char *service) {
 /* ── Queue ───────────────────────────────────────────────────────────── */
 
 int otlp_start(const char *url, const char **why) {
-    if (otlp_endpoint_parse(url, g.host, sizeof(g.host), &g.port, g.path, sizeof(g.path), why) != 0) return -1;
+    if (otlp_endpoint_parse(url, g.host, sizeof(g.host), &g.port, g.path, sizeof(g.path), why) != 0)
+        return -1;
     if (xtc_notify_create(&g.wake) != XTC_OK || xtc_notify_create(&g.done) != XTC_OK) {
         *why = "--otlp-endpoint: out of memory";
         return -1;
@@ -270,7 +277,8 @@ static int post(const char *body, int64_t dl) {
     char hdr[640];
     int hn = snprintf(hdr, sizeof(hdr),
                       "POST %s HTTP/1.1\r\nHost: %s:%d\r\nContent-Type: application/json\r\n"
-                      "Content-Length: %zu\r\nConnection: close\r\n\r\n", g.path, g.host, g.port, n);
+                      "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+                      g.path, g.host, g.port, n);
     int ok = hn > 0 && hn < (int)sizeof(hdr) && conn_write_all(fd, hdr, (size_t)hn, dl) == 0 &&
              conn_write_all(fd, body, n, dl) == 0;
     char st[16] = "";
@@ -289,8 +297,8 @@ static void batch_failed(int k) {
     long long f = atomic_fetch_add(&g.failed, 1) + 1;
     atomic_fetch_add(&g.dropped, k);
     if (f <= 3 || (f & (f - 1)) == 0)   /* the first three, then powers of two */
-        DLOG_WARN("[otlp] the collector at {}:{} did not take a batch of {} span{} ({} failed so far)",
-                  g.host, g.port, k, k == 1 ? "" : "s", f);
+        DLOG_WARN("[otlp] the collector at {}:{} did not take a batch of {} span{}"
+                  " ({} failed so far)", g.host, g.port, k, k == 1 ? "" : "s", f);
 }
 
 /* Sends what is queued, a batch at a time, each within OTLP_POST_NS; once

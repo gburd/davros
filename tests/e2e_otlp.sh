@@ -43,7 +43,8 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(n)
-        ok = self.path == "/v1/traces" and self.headers.get("Content-Type", "").startswith("application/json")
+        ctype = self.headers.get("Content-Type", "")
+        ok = self.path == "/v1/traces" and ctype.startswith("application/json")
         if ok:
             for rs in json.loads(body)["resourceSpans"]:
                 for ss in rs["scopeSpans"]:
@@ -63,8 +64,8 @@ SINK_PID=$!
 touch "$TMP/spans.jsonl"
 
 start_server() {  # start_server <log> [env assignment]
-    env ${2:+"$2"} "$BIN" --model "$MODEL" --port "$PORT" --server --web-ui off --metrics --no-update-check \
-        --threads 2 --otlp-endpoint "http://127.0.0.1:$SINK_PORT" > "$1" 2>&1 &
+    env ${2:+"$2"} "$BIN" --model "$MODEL" --port "$PORT" --server --web-ui off --metrics \
+        --no-update-check --threads 2 --otlp-endpoint "http://127.0.0.1:$SINK_PORT" > "$1" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
         curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
@@ -74,13 +75,18 @@ start_server() {  # start_server <log> [env assignment]
 start_server "$TMP/server.log"
 
 chat() {  # chat <out> [header]: a short chat request
-    curl -s -m 60 -o "$1.json" -w '%{http_code}' ${2:+-H "$2"} -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
-        -H "Content-Type: application/json" \
-        -d '{"messages":[{"role":"user","content":"What is the capital of France?"}],"max_tokens":8,"temperature":0}' > "$1.code"
+    local body='{"messages":[{"role":"user","content":"What is the capital of France?"}],'
+    body+='"max_tokens":8,"temperature":0}'
+    curl -s -m 60 -o "$1.json" -w '%{http_code}' ${2:+-H "$2"} -X POST \
+        "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
+        -d "$body" > "$1.code"
 }
 spans_with() { grep -c "$1" "$TMP/spans.jsonl"; }
 wait_spans() {  # wait_spans <n>: up to 5 s for n spans at the sink
-    for _ in $(seq 1 50); do [ "$(wc -l < "$TMP/spans.jsonl")" -ge "$1" ] && return 0; sleep 0.1; done
+    for _ in $(seq 1 50); do
+        [ "$(wc -l < "$TMP/spans.jsonl")" -ge "$1" ] && return 0
+        sleep 0.1
+    done
     return 1
 }
 
@@ -102,7 +108,8 @@ TP="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 chat "$TMP/b" "traceparent: $TP"
 wait_spans 2 || true
 if grep -q '"traceId": "4bf92f3577b34da6a3ce929d0e0e4736"' "$TMP/spans.jsonl" &&
-   grep '4bf92f3577b34da6a3ce929d0e0e4736' "$TMP/spans.jsonl" | grep -q '"parentSpanId": "00f067aa0ba902b7"'; then
+   grep '4bf92f3577b34da6a3ce929d0e0e4736' "$TMP/spans.jsonl" |
+       grep -q '"parentSpanId": "00f067aa0ba902b7"'; then
     pass "a traceparent joins the caller's trace as a child of its span"
 else
     fail "traceparent: $(tail -1 "$TMP/spans.jsonl")"
@@ -112,11 +119,14 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1
        -H "Content-Type: application/json" -d '{"messages":"not a list"}')
 wait_spans 3 || true
 [ "$code" = 400 ] && tail -1 "$TMP/spans.jsonl" | grep -q '"intValue": "400"' \
-    && pass "a refused request is a span with status 400" || fail "400 span: code $code, $(tail -1 "$TMP/spans.jsonl")"
+    && pass "a refused request is a span with status 400" \
+    || fail "400 span: code $code, $(tail -1 "$TMP/spans.jsonl")"
 
 # Two requests on one kept-alive connection: each span carries its own
 # reply's status, not the connection's first.
-span_status() { sed -n 's/.*"http.response.status_code", "value": {"intValue": "\([0-9]*\)".*/\1/p'; }
+span_status() {
+    sed -n 's/.*"http.response.status_code", "value": {"intValue": "\([0-9]*\)".*/\1/p'
+}
 curl -s -m 60 -o /dev/null -w '%{http_code} %{num_connects}\n' -X POST \
      "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
      -d '{"messages":[{"role":"user","content":"Hi"}],"max_tokens":2,"temperature":0}' \
@@ -130,10 +140,12 @@ st=$(tail -2 "$TMP/spans.jsonl" | span_status | tr '\n' ' ')
     && pass "one kept-alive connection: each request's span has its own status" \
     || fail "kept-alive spans: replies '$ka' (code, new connections), span statuses '$st'"
 
-curl -s "http://127.0.0.1:$PORT/v1/config" | grep -q "\"otlp_endpoint\":\"http://127.0.0.1:$SINK_PORT\"" \
+curl -s "http://127.0.0.1:$PORT/v1/config" |
+    grep -q "\"otlp_endpoint\":\"http://127.0.0.1:$SINK_PORT\"" \
     && pass "/v1/config names the endpoint" || fail "/v1/config: no otlp_endpoint"
 ex=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_otlp_spans_exported_total/{print $2}')
-[ "${ex:-0}" -ge 3 ] && pass "/metrics counts the exported spans ($ex)" || fail "exported metric '$ex'"
+[ "${ex:-0}" -ge 3 ] && pass "/metrics counts the exported spans ($ex)" \
+    || fail "exported metric '$ex'"
 
 stop_server() {  # stop_server <what> <max seconds>: SIGTERM, expect exit 0 in time
     local t0 t1 rc
@@ -141,26 +153,32 @@ stop_server() {  # stop_server <what> <max seconds>: SIGTERM, expect exit 0 in t
     kill -TERM "$SERVER_PID"
     for _ in $(seq 1 $(( $2 * 10 ))); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.1; done
     t1=$(date +%s%N)
-    if kill -0 "$SERVER_PID" 2>/dev/null; then fail "$1: still running $2 s after SIGTERM"; return; fi
+    if kill -0 "$SERVER_PID" 2>/dev/null; then
+        fail "$1: still running $2 s after SIGTERM"; return
+    fi
     wait "$SERVER_PID"; rc=$?; SERVER_PID=
-    [ "$rc" = 0 ] && pass "$1: SIGTERM exits 0 in $(( (t1 - t0) / 1000000 )) ms" || fail "$1: SIGTERM exit code $rc"
+    [ "$rc" = 0 ] && pass "$1: SIGTERM exits 0 in $(( (t1 - t0) / 1000000 )) ms" \
+        || fail "$1: SIGTERM exit code $rc"
 }
 
 # SIGTERM while a request runs: the drain lets it finish, and its span
 # still reaches the collector before the process exits.
-curl -s -m 60 -o "$TMP/d.json" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
-    -H "Content-Type: application/json" \
-    -d '{"messages":[{"role":"user","content":"Tell a long story."}],"max_tokens":400,"temperature":0,"ignore_eos":true}' \
-    > "$TMP/d.code" &
+body='{"messages":[{"role":"user","content":"Tell a long story."}],'
+body+='"max_tokens":400,"temperature":0,"ignore_eos":true}'
+curl -s -m 60 -o "$TMP/d.json" -w '%{http_code}' -X POST \
+    "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
+    -d "$body" > "$TMP/d.code" &
 D=$!
 sleep 0.5
 stop_server "drain" 40
 wait "$D"
 id=$(sed -n 's/.*"id":"\(chatcmpl-[0-9a-f]*\)".*/\1/p' "$TMP/d.json")
-if [ "$(cat "$TMP/d.code")" = 200 ] && [ -n "$id" ] && grep -q "\"stringValue\": \"$id\"" "$TMP/spans.jsonl"; then
+if [ "$(cat "$TMP/d.code")" = 200 ] && [ -n "$id" ] &&
+   grep -q "\"stringValue\": \"$id\"" "$TMP/spans.jsonl"; then
     pass "a request that ends in the shutdown drain is exported too"
 else
-    fail "drained request: code '$(cat "$TMP/d.code")' id '$id', $(wc -l < "$TMP/spans.jsonl") spans at the sink"
+    n=$(wc -l < "$TMP/spans.jsonl")
+    fail "drained request: code '$(cat "$TMP/d.code")' id '$id', $n spans at the sink"
 fi
 grep -q 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|runtime error:' "$TMP/server.log" &&
     fail "sanitizer report in the server log"
@@ -177,7 +195,8 @@ chat "$TMP/c"
 t1=$(date +%s%N)
 ms=$(( (t1 - t0) / 1000000 ))
 [ "$(cat "$TMP/c.code")" = 200 ] && grep -q Paris "$TMP/c.json" \
-    && pass "with the collector down a request is served ($ms ms)" || fail "collector down: $(cat "$TMP/c.code")"
+    && pass "with the collector down a request is served ($ms ms)" \
+    || fail "collector down: $(cat "$TMP/c.code")"
 for _ in $(seq 1 50); do
     curl -s -o /dev/null -w '%{time_total}\n' -m 10 "http://127.0.0.1:$PORT/health"
     sleep 0.1
@@ -190,7 +209,8 @@ st=$(( $(stalls) - ${st0:-0} ))
     || fail "slow lookup: $slow /health answers over 0.5 s (max ${max}s), $st loop stalls"
 dr=0
 for _ in $(seq 1 80); do
-    dr=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_otlp_spans_dropped_total/{print $2}')
+    dr=$(curl -s "http://127.0.0.1:$PORT/metrics" |
+         awk '/^davros_otlp_spans_dropped_total/{print $2}')
     [ "${dr:-0}" -ge 1 ] && break
     sleep 0.1
 done

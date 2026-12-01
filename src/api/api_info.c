@@ -498,7 +498,8 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "kv_disk_mb");
     jb_int(&jb, ctx && kvstore_enabled(&ctx->kv_store) ? (long long)(ctx->kv_store.budget >> 20) : 0);
     jb_raw(&jb, ","); jb_key(&jb, "metrics"); jb_bool(&jb, ctx && ctx->server_config.metrics.enabled);
-    jb_raw(&jb, ","); jb_key(&jb, "otlp_endpoint"); jb_str(&jb, ctx ? ctx->server_config.otlp_endpoint : NULL);
+    jb_raw(&jb, ","); jb_key(&jb, "otlp_endpoint");
+    jb_str(&jb, ctx ? ctx->server_config.otlp_endpoint : NULL);
     jb_raw(&jb, ","); jb_key(&jb, "system_prompt"); jb_bool(&jb, ctx && ctx->tok && ctx->tok->chat_template != NULL);
     jb_raw(&jb, ","); jb_key(&jb, "request_chat_template");
     jb_bool(&jb, ctx && ctx->server_config.allow_request_template);

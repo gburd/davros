@@ -260,7 +260,8 @@ void print_usage(const char *prog_name) {
     printf("                      read every request's prompt.\n");
     printf("  --step-timeout <s>  Exit with an error when one generation step runs longer\n");
     printf("                      than this (a hung kernel); a supervisor restarts the\n");
-    printf("                      process (default: %d; 0 = never). With\n", DAVROS_STEP_TIMEOUT_DEFAULT);
+    printf("                      process (default: %d; 0 = never). With\n",
+           DAVROS_STEP_TIMEOUT_DEFAULT);
     printf("                      --isolate-engine the device process is killed and\n");
     printf("                      restarted instead, and the server keeps serving.\n");
     printf("  --isolate-engine    With a GPU --device and --server: run the device module\n");

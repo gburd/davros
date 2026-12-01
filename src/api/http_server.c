@@ -1002,13 +1002,16 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
         long long ex = 0, dr = 0, fb = 0;
         otlp_stats(&ex, &dr, &fb);
         snprintf(buf + len, METRICS_CAP - len,
-                 "# HELP davros_otlp_spans_exported_total Request spans the OTLP collector (--otlp-endpoint) took.\n"
+                 "# HELP davros_otlp_spans_exported_total Request spans the OTLP collector"
+                 " (--otlp-endpoint) took.\n"
                  "# TYPE davros_otlp_spans_exported_total counter\n"
                  "davros_otlp_spans_exported_total %lld\n"
-                 "# HELP davros_otlp_spans_dropped_total Request spans dropped: the export queue was full, or the collector refused or did not answer their batch.\n"
+                 "# HELP davros_otlp_spans_dropped_total Request spans dropped: the export queue"
+                 " was full, or the collector refused or did not answer their batch.\n"
                  "# TYPE davros_otlp_spans_dropped_total counter\n"
                  "davros_otlp_spans_dropped_total %lld\n"
-                 "# HELP davros_otlp_batches_failed_total Span batches the collector refused or did not answer within 2 s.\n"
+                 "# HELP davros_otlp_batches_failed_total Span batches the collector refused or did"
+                 " not answer within 2 s.\n"
                  "# TYPE davros_otlp_batches_failed_total counter\n"
                  "davros_otlp_batches_failed_total %lld\n", ex, dr, fb);
     }
