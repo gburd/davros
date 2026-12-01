@@ -1171,6 +1171,7 @@ int main(void) {
         VkModel *g8 = vk8 && vk_has_idot(vk8) ? vk_model_create(vk8, &M.config, &M.weights, &M.moe_config, 1, max_seq, 32, err, sizeof(err)) : NULL;
         float *ref = (float *)malloc((size_t)24 * V * sizeof(float));
         double kl_cpu7 = 0;
+        int kq_model = 0;   /* Q4_K or Q6_K projections: part 7's and 7b's bound is 1e-2 */
         if (g8 && ref) {
             M.state->current_pos = 0;
             for (int p = 0; p < 24; p++)
@@ -1201,7 +1202,6 @@ int main(void) {
              * Q4_K_M: mean KL 1.28 nats on the CPU, 3.1e-3 on the GPU), so
              * for a K-quant model the bound is the GPU's own 8-bit error on
              * Q8_0 models (2.6e-3 to 2.9e-3) with room: 1e-2. */
-            int kq_model = 0;
             for (int l = 0; l < M.config.n_layers; l++)
                 kq_model |= M.weights.wq_type[l] == WEIGHT_TYPE_Q4K ||
                             M.weights.wq_type[l] == WEIGHT_TYPE_Q4K_X8 ||
@@ -1260,8 +1260,12 @@ int main(void) {
                 printf("  %s 24-row prompt step vs f32: GPU mean KL %.2e nats, argmax %d/24 "
                        "(CPU 8-bit %.2e)\n",
                        kern, kl, agree, kl_cpu7);
-                TEST_ASSERT(kl <= 2 * kl_cpu7 + 1e-4, "matmul_q8(_cm): a prompt step within 2x the "
-                                                      "CPU 8-bit path's KL divergence");
+                if (kq_model)   /* the CPU's K-quant kernels round in 256-element blocks: part 7 */
+                    TEST_ASSERT(kl < 1e-2, "matmul_q8(_cm), K-quants: a prompt step's mean KL "
+                                           "divergence under 1e-2 nats");
+                else
+                    TEST_ASSERT(kl <= 2 * kl_cpu7 + 1e-4, "matmul_q8(_cm): a prompt step within 2x "
+                                                          "the CPU 8-bit path's KL divergence");
                 TEST_ASSERT(agree >= 18,
                             "matmul_q8(_cm): argmax matches f32 at 18 of 24 positions or more");
             }

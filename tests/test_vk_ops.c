@@ -438,9 +438,46 @@ static void test_matmul_q8_cm_shape(VkCtx *vk, VkPipe *pq, const uint32_t spec[6
     vk_pipe_free(vk, pm);
 }
 
+/* matmul_kq_cm, Q4_K and Q6_K weights (2026-12-01; the weight type is
+ * spec 6): against the reference over quant_q8's codes at shapes with
+ * partial tiles and several super-blocks, and a 70-row step's rows with
+ * the bits of the same rows in a 200-row step. */
+static void test_matmul_kq_cm(VkCtx *vk, VkPipe *pq) {
+    static const int sh[][3] = { { 256, 70, 65 }, { 768, 130, 200 }, { 512, 257, 129 } };
+    char what[128];
+    for (int wt = WT_Q4K; wt <= WT_Q6K; wt++) {
+        const uint32_t spec[7] = { 256, 8, 1, 1, 4, 2, (uint32_t)wt };
+        VkPipe *pm = vk_pipe_new(vk, VKS_MATMUL_KQ_CM, VKS_MATMUL_KQ_CM_LEN, sizeof(PMatmul),
+                                 spec, 7);
+        const char *tn = wt == WT_Q4K ? "q4_k" : "q6_k";
+        snprintf(what, sizeof(what), "matmul_kq_cm %s pipeline", tn);
+        TEST_ASSERT(pm != NULL, what);
+        if (!pm) continue;
+        for (size_t s = 0; s < sizeof(sh) / sizeof(sh[0]); s++)
+            for (int acc = 0; acc < 2; acc++) {
+                double e = run_q8_wt(vk, pq, pm, wt, 64, 128, sh[s][0], sh[s][1], sh[s][2], acc,
+                                     61u + (uint32_t)s, NULL);
+                snprintf(what, sizeof(what), "matmul_kq_cm %s n=%d d=%d rows=%d%s: rel L2 %.1e",
+                         tn, sh[s][0], sh[s][1], sh[s][2], acc ? " acc" : "", e);
+                TEST_ASSERT(e < 1e-4, what);
+            }
+        int n = 768, d = 130;
+        float *o70 = (float *)malloc((size_t)70 * d * 4);
+        float *o200 = (float *)malloc((size_t)200 * d * 4);
+        run_q8_wt(vk, pq, pm, wt, 64, 128, n, d, 70, 0, 7171u, o70);
+        run_q8_wt(vk, pq, pm, wt, 64, 128, n, d, 200, 0, 7171u, o200);
+        snprintf(what, sizeof(what), "matmul_kq_cm %s: a 70-row step gives the 200-row step's bits",
+                 tn);
+        TEST_ASSERT(memcmp(o70, o200, (size_t)70 * d * 4) == 0, what);
+        free(o70); free(o200);
+        vk_pipe_free(vk, pm);
+    }
+}
+
 static void test_matmul_q8_cm(VkCtx *vk, VkPipe *pq) {
     static const uint32_t shapes[2][6] = { { 256, 8, 1, 1, 4, 2 }, { 256, 2, 4, 2, 2, 1 } };
     for (int i = 0; i < 2; i++) test_matmul_q8_cm_shape(vk, pq, shapes[i]);
+    test_matmul_kq_cm(vk, pq);
 }
 typedef struct { uint64_t x, out, signs, bt; uint32_t n, a, p, pad; float norm; } PTrRht;
 typedef struct { uint64_t codes, x, out, scales, rowmap, table; uint32_t n, d, rows, k, grows, accumulate; } PTrMv;

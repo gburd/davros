@@ -185,6 +185,9 @@ struct VkModel {
     VkPipe *p_matvec_kq[MVQ_N];           /* Q4_K and Q6_K on 8-bit activations, as matvec_q8 */
     /* Q8_0 steps past mv_rows_q8 (matmul_q8 or matmul_q8_cm); NULL: the f16/f32 matmuls. */
     VkPipe *p_matmul_q8;
+    /* matmul_kq_cm for Q4_K ([0]) and Q6_K ([1]) steps past mv_rows_q8, on
+     * matmul_q8_cm's tile; NULL: matmul_cm. */
+    VkPipe *p_matmul_kq_cm[2];
     uint32_t q8mm_bm, q8mm_bn;            /* its tile: weight rows x input rows */
     VkPipe *p_attn_rows;                  /* NULL for head widths other than 64 and 128 */
     VkPipe *p_qk_norm;
@@ -786,7 +789,8 @@ void vk_model_free(VkModel *m) {
     for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm,
                      m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine,
-                     m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8 };
+                     m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8,
+                     m->p_matmul_kq_cm[0], m->p_matmul_kq_cm[1] };
     for (size_t i = 0; i < sizeof(ps) / sizeof(*ps); i++) vk_pipe_free(c, ps[i]);
     for (int i = 0; i < MVQ_N; i++) vk_pipe_free(c, m->p_matvec_q8[i]);
     for (int i = 0; i < MVQ_N; i++) vk_pipe_free(c, m->p_matvec_kq[i]);
@@ -933,6 +937,27 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
                 m->p_matmul_q8 = vk_pipe_new(vk, VKS_MATMUL_Q8_CM, VKS_MATMUL_Q8_CM_LEN, 48, sh, 6);
                 vk_pipe_set_name(m->p_matmul_q8, "matmul_q8_cm");
                 if (!m->p_matmul_q8) FAIL("could not create the int8 cooperative-matrix pipeline");
+            }
+            /* matmul_kq_cm.comp (2026-12-01), the same tile for Q4_K and Q6_K
+             * (spec 6 = WT), each where its shared arrays fit: the input
+             * quants, NH weight copies a block (2 for Q6_K's two scale
+             * groups), the scales (input, NH weight), Q4_K's min scales and
+             * code sums (4 floats each otherwise), and the subgroups'
+             * matrices. A K-quant pipeline needs more than Q8_0's, so it
+             * never exists without it. */
+            for (uint32_t t = WT_Q4K; m->p_matmul_q8 && t <= WT_Q6K; t++) {
+                size_t nh = t == WT_Q6K ? 2 : 1, mk = t == WT_Q4K;
+                size_t kq_shared = (size_t)16 * ((sh[5] * 2 + 1) * in_rows +
+                                                 (sh[5] * nh * 2 + 1) * w_rows) +
+                                   (size_t)4 * sh[5] * (in_rows + nh * w_rows) +
+                                   (size_t)4 * (mk ? sh[5] * (in_rows + w_rows) : 8) +
+                                   (size_t)sh[1] * sh[2] * 1024;
+                if (kq_shared > vk_shared_bytes(vk)) continue;
+                const uint32_t spec[7] = { sh[0], sh[1], sh[2], sh[3], sh[4], sh[5], t };
+                VkPipe *pp = vk_pipe_new(vk, VKS_MATMUL_KQ_CM, VKS_MATMUL_KQ_CM_LEN, 48, spec, 7);
+                vk_pipe_set_name(pp, t == WT_Q4K ? "matmul_kq_cm_q4k" : "matmul_kq_cm_q6k");
+                m->p_matmul_kq_cm[t - WT_Q4K] = pp;
+                if (!pp) FAIL("could not create the int8 cooperative-matrix pipeline");
             }
         }
         if (!m->p_matmul_q8 && (eq ? eq[0] == '1' : !vk_has_coopmat(vk))) {
@@ -1248,6 +1273,7 @@ void vk_model_profile_report(VkModel *m, FILE *f) {
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm,
                      m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine,
                      m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8,
+                     m->p_matmul_kq_cm[0], m->p_matmul_kq_cm[1],
                      m->p_matvec_q8[0], m->p_matvec_q8[1], m->p_matvec_q8[2], m->p_matvec_q8[3],
                      m->p_matvec_q8[4],
                      m->p_matvec_kq[0], m->p_matvec_kq[1], m->p_matvec_kq[2], m->p_matvec_kq[3],
@@ -1279,8 +1305,10 @@ static int mm_kernel(const VkModel *m, int wt, int rows) {
     if (wt == WT_TR) return rows <= TR_MV_ROWS ? MM_TR : mm_kernel(m, m->p_matmul_cm ? WT_F16 : WT_F32, rows);
     if (wt == WT_Q8_0 && m->p_quant && rows <= m->mv_rows_q8) return MM_Q8;
     if (wt == WT_Q8_0 && m->p_matmul_q8) return MM_Q8MM;
-    /* K-quants on 8-bit activations up to the same bound (2026-11-30). */
+    /* K-quants on 8-bit activations up to the same bound (2026-11-30), and
+     * past it on int8 cooperative matrices where they exist (2026-12-01). */
     if ((wt == WT_Q4K || wt == WT_Q6K) && m->p_matvec_kq[0] && rows <= m->mv_rows_q8) return MM_KQ;
+    if ((wt == WT_Q4K || wt == WT_Q6K) && m->p_matmul_kq_cm[wt - WT_Q4K]) return MM_Q8MM;
     if (rows <= (m->p_matmul_cm ? MV_ROWS_CM : 16)) return MM_VEC;
     if (m->p_matmul_cm && rows <= CM_SMALL_ROWS) return MM_CM_S;
     return m->p_matmul_cm ? MM_CM : MM_TILED;
@@ -1317,7 +1345,8 @@ static void mm(VkModel *m, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d,
     }
     case MM_Q8MM:
         p.x = vk_buf_addr(m->xq);
-        vk_dispatch(m->vk, m->p_matmul_q8, &p, ((uint32_t)d + m->q8mm_bm - 1) / m->q8mm_bm,
+        vk_dispatch(m->vk, wt == WT_Q8_0 ? m->p_matmul_q8 : m->p_matmul_kq_cm[wt - WT_Q4K], &p,
+                    ((uint32_t)d + m->q8mm_bm - 1) / m->q8mm_bm,
                     ((uint32_t)rows + m->q8mm_bn - 1) / m->q8mm_bn, 1);
         break;
     case MM_VEC:

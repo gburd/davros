@@ -1,0 +1,256 @@
+#version 450
+// matmul_q8_cm.comp's batched matmul for Q4_K and Q6_K weights
+// (2026-12-01): the same int8 cooperative-matrix products, tiles, staging
+// of the activations and bias trick, but with K-quant weights staged as
+// int8 codes per 32-element block. A separate shader, so the Q8_0
+// pipeline is matmul_q8_cm.comp's code unchanged (a spec-constant variant
+// of that shader still slowed Q8_0 prompt steps 3-5% on an RTX 3070 Ti).
+//
+// Weights of type WT (spec constant 6: vk_model.c's WT_Q4K 3 or WT_Q6K 4)
+// as kquant.glsl describes them. A Q4_K block stages its 4-bit codes,
+// d * sc as its scale and dmin * mn as a second one: out gets
+// sx * (d sc (q . qx) - dmin mn sum(qx)), sum(qx) staged per input row and
+// block. A Q6_K block has two scale groups of 16: it stages its codes less
+// 32 twice, each copy with the other group's codes zero, each with its
+// group's d * s, and takes two products. Activations at p.x as
+// quant_q8.comp writes them: [rows][n] int8, then [rows][n / 32] f32
+// scales. n % 256 == 0. A workgroup of WM x WN subgroups (of 32) computes
+// a BM x BN tile (input rows x weight rows), BM = WM * TM * 16, BN = WN *
+// TN * 16, staging KB blocks of both in shared memory per stage; each
+// subgroup owns TM x TN matrices. Dispatch: (ceil(d / BN), ceil(rows / BM)).
+//
+// int32 -> float conversion runs at an eighth of the FMA rate on NVIDIA
+// GA10x, and one per output and block: the dots instead start from the
+// bit pattern of 1.5 * 2^23 (a float whose last mantissa bit is worth 1),
+// so the sum's bits read as a float are 1.5 * 2^23 + dot exactly (|dot| <=
+// 32 * 127 * 127 < 2^22), and one subtraction gives float(dot) with the
+// conversion's bits. Components with the same index are the same element
+// in matrices of one shape and use (conversions between them work
+// component by component), so the int and float accumulators line up.
+//
+// Batch invariance: the integer dots are exact and each output adds its
+// blocks in order with the same element-wise operations wherever it sits
+// in a tile, so a row's bits do not depend on the step's other rows. Rows
+// and weight rows past the matrix stage as zeros and add nothing.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_spirv_intrinsics : require
+#include "common.glsl"
+layout(local_size_x_id = 0) in;               // LOCAL = WM * WN * 32
+layout(constant_id = 1) const uint WM = 4;
+layout(constant_id = 2) const uint WN = 2;
+layout(constant_id = 3) const uint TM = 2;
+layout(constant_id = 4) const uint TN = 4;
+layout(constant_id = 5) const uint KB = 2;    // 32-element blocks per stage
+
+layout(push_constant, scalar) uniform P {
+    uint64_t w, x, out_;
+    uint n, d, rows, wtype;
+    uint accumulate;
+} p;
+
+const uint BM = WM * TM * 16u, BN = WN * TN * 16u;
+// Row pitch of the staged quants in 16-byte units: one more than the
+// stage's two per block, so the rows a matrix load reads together start in
+// different banks.
+layout(constant_id = 6) const uint WT = 3;    // 3 Q4_K, 4 Q6_K
+// NH: weight copies per block (2 for Q6_K's two scale groups). MK: 1 for
+// Q4_K, whose min term needs two more arrays, four floats otherwise. Every
+// shared array stays a multiple of 16 bytes: with one float more in Mw and
+// Xsum, Q4_K on an RTX 3070 Ti had a relative error of 0.12 (2026-12-01;
+// matrix loads from a misaligned array, I suspect).
+const uint NH = WT == 4u ? 2u : 1u, MK = WT == 3u ? 1u : 0u;
+const uint QP = KB * 2u + 1u, QPW = KB * NH * 2u + 1u;
+const uint MWN = MK != 0u ? KB * BN : 4u, XSN = MK != 0u ? KB * BM : 4u;
+shared uvec4 Aq[BM * QP];          // input rows' quants
+shared uvec4 Bq[BN * QPW];         // weight rows' quants, NH copies a block
+shared float Sx[KB * BM];          // [block][input row] scales
+shared float Sw[KB * NH * BN];     // [block][copy][weight row] scales
+shared float Mw[MWN];              // [block][weight row] Q4_K min scale (dmin * mn)
+shared float Xsum[XSN];            // [block][input row] sum of the codes (Q4_K)
+
+// OpSDot (4450) with PackedVectorFormat4x8Bit, as matvec_q8.comp.
+spirv_instruction(extensions = ["SPV_KHR_integer_dot_product"], capabilities = [6019, 6018],
+                  id = 4450)
+int sdot4x8(int a, int b, spirv_literal int packed_format);
+int sum16(uvec4 a) {
+    const int ONES = 0x01010101;
+    return sdot4x8(int(a.x), ONES, 0) + sdot4x8(int(a.y), ONES, 0) + sdot4x8(int(a.z), ONES, 0) +
+           sdot4x8(int(a.w), ONES, 0);
+}
+
+// Byte i (0..11) of a Q4_K block's scales, held in words 1..3 of its header.
+uint q4k_byte(uvec4 h, uint i) {
+    uint w = i < 4u ? h.y : i < 8u ? h.z : h.w;
+    return (w >> (8u * (i & 3u))) & 0xffu;
+}
+
+// K-quant weight row j's 32-element block b (of nb): its codes as two
+// halves and its scales, for each of the NH copies (q[c][0], q[c][1];
+// s[c]), and the Q4_K min scale. Q4_K fills copy 0 only. WT 4: Q6_K.
+void load_kq(uint j, uint b, uint nb, out uvec4 q[2][2], out float s[2], out float mn) {
+    q[1][0] = uvec4(0); q[1][1] = uvec4(0); s[1] = 0.0; mn = 0.0;
+    uint sb = b % 8u;
+    uint64_t blk = uint64_t(j) * (nb / 8u) + b / 8u;
+    if (WT == 3u) {
+        uint64_t a = p.w + blk * 144u;
+        uvec4 h = U4Buf(a).v[0];
+        vec2 dm = unpackHalf2x16(h.x);
+        uint sc, m;
+        if (sb < 4u) {
+            sc = q4k_byte(h, sb) & 63u;
+            m = q4k_byte(h, sb + 4u) & 63u;
+        } else {
+            sc = (q4k_byte(h, sb + 4u) & 15u) | ((q4k_byte(h, sb - 4u) >> 6) << 4);
+            m = (q4k_byte(h, sb + 4u) >> 4) | ((q4k_byte(h, sb) >> 6) << 4);
+        }
+        U4Buf Q = U4Buf(a + 16u + 32u * (sb / 2u));
+        uint sh = 4u * (sb & 1u);
+        q[0][0] = (Q.v[0] >> sh) & 0x0f0f0f0fu;
+        q[0][1] = (Q.v[1] >> sh) & 0x0f0f0f0fu;
+        s[0] = dm.x * float(sc);
+        mn = dm.y * float(m);
+        return;
+    }
+    uint64_t a = p.w + blk * 192u;
+    uint64_t sp = p.w + uint64_t(p.d) * (nb / 8u) * 192u + blk * 20u;
+    uint nn = sb / 4u, k = sb % 4u;
+    U4Buf L = U4Buf(a + 64u * nn + 32u * (k & 1u));
+    U4Buf H = U4Buf(a + 128u + 32u * nn);
+    uint shl = 4u * (k >> 1), shh = 2u * k;
+    // Codes 0..63 less 32 as signed bytes, four at a time: with each
+    // byte's top bit set first, subtracting 0x20 per byte cannot borrow
+    // from the byte above (every byte is at least 0x80), and clearing the
+    // top bit again leaves (c - 32) & 0xff.
+    uvec4 c0 = ((L.v[0] >> shl) & 0x0f0f0f0fu) | (((H.v[0] >> shh) & 0x03030303u) << 4);
+    uvec4 c1 = ((L.v[1] >> shl) & 0x0f0f0f0fu) | (((H.v[1] >> shh) & 0x03030303u) << 4);
+    uvec4 s0 = ((c0 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+    uvec4 s1 = ((c1 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+    q[0][0] = s0; q[0][1] = uvec4(0);
+    q[1][0] = uvec4(0); q[1][1] = s1;
+    float dd = F32Buf(sp + 16u).v[0];
+    s[0] = dd * float(int(I8Buf(sp).v[8u * nn + 2u * k]));
+    s[1] = dd * float(int(I8Buf(sp).v[8u * nn + 2u * k + 1u]));
+}
+shared float Cs[WM * WN * 256u];   // one 16 x 16 staging matrix per subgroup
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define IACC coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+const int BIAS_BITS = 0x4B400000;      // 1.5 * 2^23 as a float
+const float BIAS = 12582912.0;
+
+void main() {
+    uint lid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint r0 = gl_WorkGroupID.y * BM, j0 = gl_WorkGroupID.x * BN;
+    uint wm = sg % WM, wn = sg / WM;
+    uint nb = p.n / 32u;
+    uint64_t xsc = p.x + uint64_t(p.rows) * p.n;
+    ACC acc[TM][TN];
+    [[unroll]] for (uint a = 0; a < TM; a++)
+        [[unroll]] for (uint b = 0; b < TN; b++) acc[a][b] = ACC(0.0);
+    for (uint kb0 = 0; kb0 < nb; kb0 += KB) {
+        // Stage KB blocks of the tile's input and weight rows, 16 bytes an
+        // item (zeros past the matrix), and their scales.
+        for (uint e = lid; e < BM * KB * 2u; e += LOCAL) {
+            uint hf = e % 2u, kb = (e / 2u) % KB, r = e / (2u * KB);
+            uvec4 q = uvec4(0);
+            if (r0 + r < p.rows && kb0 + kb < nb)
+                q = U4Buf(p.x + uint64_t(r0 + r) * p.n + (kb0 + kb) * 32u + hf * 16u).v[0];
+            Aq[r * QP + kb * 2u + hf] = q;
+        }
+        // K-quants: one item per weight row and block, its codes (NH
+        // copies) and scales (zeros past the matrix).
+        for (uint e = lid; e < BN * KB; e += LOCAL) {
+            uint kb = e % KB, j = e / KB;
+            uvec4 q[2][2];
+            float sw[2], mw;
+            if (j0 + j < p.d && kb0 + kb < nb) {
+                load_kq(j0 + j, kb0 + kb, nb, q, sw, mw);
+            } else {
+                q[0][0] = q[0][1] = q[1][0] = q[1][1] = uvec4(0);
+                sw[0] = sw[1] = mw = 0.0;
+            }
+            [[unroll]] for (uint c = 0; c < NH; c++) {
+                Bq[j * QPW + (kb * NH + c) * 2u] = q[c][0];
+                Bq[j * QPW + (kb * NH + c) * 2u + 1u] = q[c][1];
+                Sw[(kb * NH + c) * BN + j] = sw[c];
+            }
+            if (MK != 0u) Mw[kb * BN + j] = mw;
+        }
+        for (uint e = lid; e < BM * KB; e += LOCAL) {
+            uint kb = e % KB, r = e / KB;
+            Sx[kb * BM + r] = r0 + r < p.rows && kb0 + kb < nb
+                            ? F32Buf(xsc + (uint64_t(r0 + r) * nb + kb0 + kb) * 4u).v[0] : 0.0;
+        }
+        barrier();
+        if (MK != 0u) {   // the code sums Q4_K's min term needs
+            for (uint e = lid; e < BM * KB; e += LOCAL) {
+                uint kb = e % KB, r = e / KB;
+                Xsum[kb * BM + r] = float(sum16(Aq[r * QP + kb * 2u]) +
+                                          sum16(Aq[r * QP + kb * 2u + 1u]));
+            }
+            barrier();
+        }
+        [[unroll]] for (uint kb = 0; kb < KB; kb++) {
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> ma[TM];
+            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> mb[TN];
+            [[unroll]] for (uint a = 0; a < TM; a++)
+                coopMatLoad(ma[a], Aq, (wm * TM * 16u + a * 16u) * QP + kb * 2u, QP,
+                            gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint c = 0; c < NH; c++) {
+                [[unroll]] for (uint b = 0; b < TN; b++)   // B = W^T: W rows are B's columns
+                    coopMatLoad(mb[b], Bq, (wn * TN * 16u + b * 16u) * QPW + (kb * NH + c) * 2u,
+                                QPW, gl_CooperativeMatrixLayoutColumnMajor);
+                ACC sw[TN];   // element (r, j) = sw[j]: each row holds the 16 weight rows' scales
+                [[unroll]] for (uint b = 0; b < TN; b++)
+                    coopMatLoad(sw[b], Sw, (kb * NH + c) * BN + wn * TN * 16u + b * 16u, 0,
+                                gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint a = 0; a < TM; a++) {
+                    ACC sx;   // element (r, j) = sx[r]: each column holds the 16 input rows' scales
+                    coopMatLoad(sx, Sx, kb * BM + wm * TM * 16u + a * 16u, 0,
+                                gl_CooperativeMatrixLayoutColumnMajor);
+                    [[unroll]] for (uint b = 0; b < TN; b++) {
+                        IACC dots = coopMatMulAdd(ma[a], mb[b], IACC(BIAS_BITS));
+                        ACC f;
+                        for (int i = 0; i < f.length(); i++) f[i] = intBitsToFloat(dots[i]) - BIAS;
+                        acc[a][b] = f * (sx * sw[b]) + acc[a][b];
+                    }
+                }
+            }
+            if (MK != 0u) {   // Q4_K: less sx * sum(qx) * dmin * mn
+                [[unroll]] for (uint a = 0; a < TM; a++) {
+                    ACC sx, xs;
+                    coopMatLoad(sx, Sx, kb * BM + wm * TM * 16u + a * 16u, 0,
+                                gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(xs, Xsum, kb * BM + wm * TM * 16u + a * 16u, 0,
+                                gl_CooperativeMatrixLayoutColumnMajor);
+                    [[unroll]] for (uint b = 0; b < TN; b++) {
+                        ACC mw;
+                        coopMatLoad(mw, Mw, kb * BN + wn * TN * 16u + b * 16u, 0,
+                                    gl_CooperativeMatrixLayoutRowMajor);
+                        acc[a][b] = acc[a][b] - (sx * xs) * mw;
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+    F32Buf O = F32Buf(p.out_);
+    [[unroll]] for (uint a = 0; a < TM; a++) {
+        [[unroll]] for (uint b = 0; b < TN; b++) {
+            coopMatStore(acc[a][b], Cs, sg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for (uint e = lane; e < 256u; e += gl_SubgroupSize) {
+                uint r = r0 + (wm * TM + a) * 16u + e / 16u,
+                     jj = j0 + (wn * TN + b) * 16u + e % 16u;
+                if (r < p.rows && jj < p.d) {
+                    uint o = r * p.d + jj;
+                    float v = Cs[sg * 256u + e];
+                    O.v[o] = p.accumulate != 0 ? O.v[o] + v : v;
+                }
+            }
+            subgroupBarrier();
+        }
+    }
+}
