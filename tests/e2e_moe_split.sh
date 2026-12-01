@@ -31,7 +31,10 @@ pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
 fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
 SERVER_PID=
 stop_server() {
-    [ -n "$SERVER_PID" ] && { kill -TERM "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null; }
+    if [ -n "$SERVER_PID" ]; then
+        kill -TERM "$SERVER_PID" 2>/dev/null
+        wait "$SERVER_PID" 2>/dev/null
+    fi
     SERVER_PID=
 }
 trap 'stop_server; rm -rf "$TMP"' EXIT
@@ -61,17 +64,21 @@ start_server() {   # extra args...
 ask() {   # -> reply text (greedy, 24 tokens)
     curl -s "http://127.0.0.1:$PORT/v1/completions" -H "Content-Type: application/json" \
         -d '{"prompt":"The capital of France is","max_tokens":24,"temperature":0}' |
-        python3 -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["text"], end="")' 2>/dev/null
+        python3 -c 'import json,sys
+print(json.load(sys.stdin)["choices"][0]["text"], end="")' 2>/dev/null
 }
 
 batch() {   # -> /v1/config features.parallel.batch_tokens
     curl -s "http://127.0.0.1:$PORT/v1/config" |
-        python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["parallel"]["batch_tokens"])'
+        python3 -c 'import json,sys
+print(json.load(sys.stdin)["features"]["parallel"]["batch_tokens"])'
 }
 
 placement() {   # -> "moe_cpu_layers gpu_layers"
     curl -s "http://127.0.0.1:$PORT/v1/config" |
-        python3 -c 'import json,sys; p=json.load(sys.stdin)["features"]["placement"]; print(p["moe_cpu_layers"], p["gpu_layers"])'
+        python3 -c 'import json,sys
+p = json.load(sys.stdin)["features"]["placement"]
+print(p["moe_cpu_layers"], p["gpu_layers"])'
 }
 
 # Reference: the whole model on the GPU (CUDA runs no experts, so the
@@ -134,7 +141,8 @@ fi
 timeout 60 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check --cpu-moe \
     > "$TMP/refused.log" 2>&1
 rc=$?
-if [ "$rc" != 0 ] && grep -q -- '--cpu-moe and --n-cpu-moe split a MoE model' "$TMP/refused.log"; then
+refusal='--cpu-moe and --n-cpu-moe split a MoE model'
+if [ "$rc" != 0 ] && grep -q -- "$refusal" "$TMP/refused.log"; then
     pass "--cpu-moe without a GPU --device is refused"
 else
     fail "--cpu-moe without --device: rc=$rc $(tail -2 "$TMP/refused.log")"

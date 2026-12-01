@@ -108,8 +108,9 @@ def server_cmd(kind, binary, model, port, threads, parallel, ctx, gpu=False, hf_
                 "--parallel", str(parallel), "--queue-size", "1024", "--web-ui", "off", "--metrics",
                 "--no-update-check", "--ctx-size", str(ctx)] + (["--device", dev] if gpu else []) + (extra or [])
     if kind == "llama":
-        return [binary, "-m", model, "--port", str(port), "-t", str(threads), "-np", str(parallel),
-                "-c", str(ctx * parallel), "--host", "127.0.0.1", "--no-webui"] + (["-ngl", "99"] if gpu else []) + (extra or [])
+        cmd = [binary, "-m", model, "--port", str(port), "-t", str(threads), "-np", str(parallel),
+               "-c", str(ctx * parallel), "--host", "127.0.0.1", "--no-webui"]
+        return cmd + (["-ngl", "99"] if gpu else []) + (extra or [])
     raise SystemExit(f"unknown server kind {kind}")
 
 
@@ -406,7 +407,8 @@ def main():
     ap.add_argument("--gpu", action="store_true", help="model on the GPU for every server (davros --device vulkan, llama -ngl 99)")
     ap.add_argument("--hf-model", default="", help="Hugging Face checkpoint directory for the vllm/sglang/trtllm kinds")
     ap.add_argument("--davros-args", default="", help="extra davros flags, e.g. \"--placement data\"")
-    ap.add_argument("--llama-args", default="", help="extra llama-server flags, e.g. \"-dev Vulkan1 --n-cpu-moe 30\"")
+    ap.add_argument("--llama-args", default="",
+                    help="extra llama-server flags, e.g. \"-dev Vulkan1 --n-cpu-moe 30\"")
     ap.add_argument("--prompt-set", default="random", choices=("random", "code"),
                     help="random words (default) or code-editing prompts whose reply repeats the prompt")
     ap.add_argument("--extra-body", default="", help='JSON merged into every request, e.g. \'{"speculative": true}\'')
