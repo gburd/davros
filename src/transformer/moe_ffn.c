@@ -194,6 +194,19 @@ static const float *expert_bias(float *const *b, int l, int e, int n) {
     return b && b[l] ? b[l] + (size_t)e * (size_t)n : NULL;
 }
 
+/* The router options of one layer: the model's gating, norm and scale,
+ * the layer's selection bias (DeepSeek-V3 exp_probs_b) and router bias
+ * (GPT-OSS), and the expert groups. */
+static MoERouterOpts layer_router_opts(const TransformerWeights *w, const MoEConfig *mc,
+                                       int layer) {
+    MoERouterOpts o = { mc->expert_gating_func, mc->expert_weights_norm,
+                        mc->expert_weights_scale,
+                        w->moe_probs_b ? w->moe_probs_b[layer] : NULL,
+                        w->moe_gate_b ? w->moe_gate_b[layer] : NULL,
+                        mc->n_expert_groups, mc->n_group_used };
+    return o;
+}
+
 /* --expert-stream: the layer's picks pinned in the expert cache. Starts the
  * misses' reads, then (while they run) reads ahead the experts the next
  * layer's router would pick from this layer's input, when that is on, and
@@ -215,9 +228,7 @@ static void stream_acquire(const TransformerWeights *w, const Config *cfg, const
         int guess[MOE_MAX_EXPERTS];
         tn_matmul_f32_batch(logits, xb, (const float *)w->moe_gate_w[layer + 1], cfg->dim, ne, 1,
                             tp);
-        const MoERouterOpts ro = { mc->expert_gating_func, mc->expert_weights_norm,
-                                   mc->expert_weights_scale, NULL,
-                                   w->moe_gate_b ? w->moe_gate_b[layer + 1] : NULL };
+        const MoERouterOpts ro = layer_router_opts(w, mc, layer + 1);
         moe_router_select(logits, guess, wsel, ne, k, &ro);
         expert_cache_prefetch(c, layer + 1, guess, k);
     }
@@ -343,19 +354,6 @@ static int rows_expert_table(TnMoEExpertJob *experts, const TransformerWeights *
     if (!moe_experts_job_ok(&sj, dim)) return 0;
     experts[ne] = sj;
     return ne + 1;
-}
-
-/* The router options of one layer: the model's gating, norm and scale,
- * the layer's selection bias (DeepSeek-V3 exp_probs_b) and router bias
- * (GPT-OSS), and the expert groups. */
-static MoERouterOpts layer_router_opts(const TransformerWeights *w, const MoEConfig *mc,
-                                       int layer) {
-    MoERouterOpts o = { mc->expert_gating_func, mc->expert_weights_norm,
-                        mc->expert_weights_scale,
-                        w->moe_probs_b ? w->moe_probs_b[layer] : NULL,
-                        w->moe_gate_b ? w->moe_gate_b[layer] : NULL,
-                        mc->n_expert_groups, mc->n_group_used };
-    return o;
 }
 
 /* Llama 4's experts (MoEConfig.weight_before_ffn; llama.cpp build_moe_ffn):
