@@ -50,6 +50,18 @@
   requests' spans and could take 2 s per batch, and the plants for a dropped reply and for
   unescaped JSON passed every test. Each now has a test that fails without its fix.
 
+### 2026-11-30 — a BF16 model split over GPUs failed with the wrong reason (wip/w7-tp review)
+
+- The tensor-parallel slicer (`tp_row_bytes`, `tp_block` in cu_model.c) was written before BF16
+  projections stayed BF16 (w7-formats), so after the rebase a BF16 model passed
+  `cu_tp_supported()`, `tp_fixed_bytes` returned 0, and `fit_ctx()` took 0 bytes as fitting:
+  the start failed late with "out of device memory uploading the weights".
+- Fix: BF16 slices as F16 does (2 bytes, any column; the upload converts it); `cu_tp_supported()`
+  refuses any type the slicer does not take, naming it; `placement_fit_ctx` treats a part the
+  backend cannot size (`fixed < 0`, from a count of 0) as not fitting.
+- Prevention: a byte count of 0 from a backend means "cannot say", never "free"; a switch over
+  weight types gets a refusal for the types it lacks, so a new type fails at the check.
+
 ### 2026-11-30 — Host reads of GPU results relied on implicit host visibility
 
 - Every Vulkan step ends by copying its logits (or hidden rows) into a mapped buffer, and the

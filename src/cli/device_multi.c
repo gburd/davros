@@ -418,7 +418,8 @@ static int fit_ctx(const MultiDev *d, int nd, const int *layers, const Config *c
             f[k].max_pos = budget > 0 ? budget : 0;
         } else {
             f[k].room = (double)d[i].room;
-            f[k].fixed = (double)part_fixed(&d[i], cfg, w, mc, file, l0, l1, ctx, o->rows);
+            size_t fixed = part_fixed(&d[i], cfg, w, mc, file, l0, l1, ctx, o->rows);
+            f[k].fixed = fixed > 0 ? (double)fixed : -1.0;   /* 0: the backend cannot size it */
             f[k].kv_per_pos = (double)kv_per_pos(&d[i], cfg, mc, l0, l1);
         }
         k++;

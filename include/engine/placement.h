@@ -208,7 +208,8 @@ int placement_fit_positions(double room, double weights, double kv_per_pos, int 
  * bytes its part may take (room), what the part takes besides its KV
  * (fixed), and its KV bytes a position a request (kv_per_pos); max_pos > 0
  * bounds the positions of every request together instead (the CPU's KV
- * budget, whose room the host's RAM sizes). */
+ * budget, whose room the host's RAM sizes). fixed < 0: the backend could
+ * not size the part, which then fits nowhere. */
 typedef struct {
     double    room, fixed, kv_per_pos;
     long long max_pos;

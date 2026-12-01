@@ -643,7 +643,7 @@ static size_t plain_bytes(int wt, int n, int d) {
 static size_t tp_row_bytes(int t, int n) {
     size_t e = (size_t)n;
     switch (t) {
-    case WEIGHT_TYPE_F16: return e * 2;
+    case WEIGHT_TYPE_F16: case WEIGHT_TYPE_BF16: return e * 2;
     case WEIGHT_TYPE_Q8_0: return e / 32 * 34;
     case WEIGHT_TYPE_Q4_0: return e / 32 * 18;
     case WEIGHT_TYPE_Q4_1: return e / 32 * 20;
@@ -658,11 +658,12 @@ static size_t tp_row_bytes(int t, int n) {
     }
 }
 
-/* The elements a block of loader type t holds: 1 for F16 (any column),
- * 32 or 256 for a quantized type, 0 for a type a slice does not take. */
+/* The elements a block of loader type t holds: 1 for F16 and BF16 (any
+ * column), 32 or 256 for a quantized type, 0 for a type a slice does not
+ * take. */
 static int tp_block(int t) {
     switch (t) {
-    case WEIGHT_TYPE_F16: return 1;
+    case WEIGHT_TYPE_F16: case WEIGHT_TYPE_BF16: return 1;
     case WEIGHT_TYPE_Q8_0: case WEIGHT_TYPE_Q4_0: case WEIGHT_TYPE_Q4_1: case WEIGHT_TYPE_Q5_0:
     case WEIGHT_TYPE_Q5_1: return 32;
     case WEIGHT_TYPE_Q4K: case WEIGHT_TYPE_Q5K: case WEIGHT_TYPE_Q6K: case WEIGHT_TYPE_Q3K:
@@ -1733,7 +1734,9 @@ const char *cu_tp_supported(const Config *cfg, const TransformerWeights *w, cons
         const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l], w->w1_type[l],
                            w->w2_type[l], w->w3_type[l] };
         for (int i = 0; i < 7; i++)
-            if (t[i] == WEIGHT_TYPE_TRELLIS) return "trellis weights do not split over GPUs yet";
+            if (tp_block(t[i] == WEIGHT_TYPE_Q4K_X8 ? WEIGHT_TYPE_Q4K : t[i]) == 0)
+                return t[i] == WEIGHT_TYPE_TRELLIS ? "trellis weights do not split over GPUs yet"
+                                                   : "a projection weight type that does not split over GPUs";
     }
     return NULL;
 }

@@ -148,6 +148,7 @@ int placement_fit_positions(double room, double weights, double kv_per_pos, int 
 
 /* Whether pos positions for each of slots requests fit device d. */
 static int dev_fits(const PlacementDevFit *d, int slots, int pos) {
+    if (d->fixed < 0) return 0;
     if (d->max_pos > 0 && (long long)slots * pos > d->max_pos) return 0;
     return d->fixed + (double)slots * pos * d->kv_per_pos <= d->room;
 }

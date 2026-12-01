@@ -315,6 +315,9 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
     const char *why = cu_tp_supported(&M->config, &M->weights, &M->moe_config, n);
     if (why) {
         printf("  (tensor parallel over %d: %s) skipped\n", n, why);
+        /* Every type the module runs slices but trellis: a model that runs
+         * here is refused only for its shape or its trellis weights. */
+        TEST_ASSERT(!strstr(why, "weight type"), "tensor parallel: every projection type the module runs slices");
         return;
     }
     CuDev *dv[CU_TP_MAX] = { NULL };

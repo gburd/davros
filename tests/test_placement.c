@@ -728,6 +728,9 @@ static void test_context_72b(void) {
     TEST_ASSERT_EQ(placement_fit_ctx(f, 4, 16, 200, 256), 200, "a context below the step: kept whole when it fits");
     f[0].room = 1e9;
     TEST_ASSERT_EQ(placement_fit_ctx(f, 4, 16, 2048, 256), 0, "a part over its room: 0 (refused)");
+    dev72(f, even, 4);
+    f[2].fixed = -1;
+    TEST_ASSERT_EQ(placement_fit_ctx(f, 4, 16, 2048, 256), 0, "a part the backend cannot size: 0 (refused)");
     /* A CPU part: its KV budget bounds every request's positions together. */
     PlacementDevFit cpu[2] = { { 1, 0, 0, 16 * 600 }, { 1e12, 0, 1, 0 } };
     TEST_ASSERT_EQ(placement_fit_ctx(cpu, 2, 16, 2048, 256), 512, "a CPU budget of 9600 positions: 512 each");
