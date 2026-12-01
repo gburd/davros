@@ -359,8 +359,8 @@ PY
         || fail "systemone limits ($r)"
     # /v1/systemone/batch (laya-serve's shape): each state's result is the
     # single route's answer for it, bit for bit, in order; total_usage sums
-    # them; a state's error names it; more than 64 states, or the states over
-    # --encoder-max-tokens together, get 400.
+    # them; a state's error names it; the states over --encoder-max-tokens
+    # together get 400; more than 64 states or questions 413.
     r=$("$PY" - "$PORT" "$REF" <<'PY'
 import json, sys, urllib.request, urllib.error
 port, ref = sys.argv[1], sys.argv[2]
@@ -382,19 +382,24 @@ q = {"a": {"type": "noul", "instructions": "p"}}
 for body, want in (({"state": "x", "questions": q}, '"states" must be a non-empty array'),
                    ({"states": [], "questions": q}, '"states" must be a non-empty array'),
                    ({"states": ["x", None], "questions": q}, '"states" must not hold null'),
-                   ({"states": ["x"] * 65, "questions": q}, "too many states (at most 64)"),
                    ({"states": ["x", "word " * 9000], "questions": q},
                     "states[1]: the prompt is longer than the model's context"),
                    ({"states": ["x"], "questions": {"a": {"type": "bad", "instructions": "p"}}},
                     'questions.a: "type" must be one of: choice, score, noul')):
     st, got = post("/v1/systemone/batch", body)
     if st != 400 or got["error"]["message"] != want: bad.append(f"{want[:20]}: {st} {got}")
+# Over laya-serve's counts: 413, as laya-serve answers them.
+many = {"q%d" % i: {"type": "noul", "instructions": "p"} for i in range(65)}
+for body, want in (({"states": ["x"] * 65, "questions": q}, "too many states (at most 64)"),
+                   ({"states": ["x"], "questions": many}, "too many questions (at most 64)")):
+    st, got = post("/v1/systemone/batch", body)
+    if st != 413 or got["error"]["message"] != want: bad.append(f"{want[:20]}: {st} {got}")
 st, got = post("/v1/systemone/batch", {"states": ["word " * 3000] * 4, "questions": q})
 if st != 400 or "send fewer states per request" not in got["error"]["message"]: bad.append(f"budget {st}")
 print("ok" if not bad else "bad " + "; ".join(bad))
 PY
 )
-    [ "$r" = ok ] && pass "systemone/batch: each state's answers equal the single request's, total_usage, errors name the state, 64 states, token budget" \
+    [ "$r" = ok ] && pass "systemone/batch: each state's answers equal the single request's, total_usage, errors name the state, token budget 400, 65 states or questions 413" \
         || fail "systemone/batch ($r)"
     # Bodies whose parse used to run minutes before their 400 (64 states
     # times a 7 MB instruction, 64 states of 7000 tokens times 64 questions,

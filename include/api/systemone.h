@@ -34,9 +34,9 @@
  * states share encoder passes), and answers
  *   {"results": [{"model", "answers", "usage"}, ...] (one per state, in
  *    order), "total_usage": {"input_tokens": n, "output_tokens": 0}}.
- * --encoder-max-tokens bounds all the states' questions together. A
- * state or a question over 50000 characters gets 413, as a state over
- * laya-serve's MAX_STATE_CHARS does there.
+ * --encoder-max-tokens bounds all the states' questions together. More
+ * than 64 states or questions, or a state or a question over 50000
+ * characters, gets 413, as laya-serve answers its own limits.
  */
 
 #include "api/api_server.h"
@@ -69,8 +69,8 @@ typedef struct {
 } SystemOneParseOpts;
 
 /* Parses body into a job for the engine. NULL with *status / *why set
- * (400 for a bad request, 413 for a batch state or question over its
- * character cap, 501 when the model is not a decision model or the
+ * (400 for a bad request, 413 for a batch over a count or a state or
+ * question over its character cap, 501 when the model is not a decision model or the
  * request has images, 503 when o->stop said stop, 500). The rendering
  * stops at the first prompt that takes the request past
  * --encoder-max-tokens. */

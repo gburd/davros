@@ -399,6 +399,9 @@ static const char *so_batch_caps(SystemOneJob *sj, const JsonValue *states, cons
     return NULL;
 }
 
+static const char k_too_many_states[] = "too many states (at most 64)";
+static const char k_too_many_questions[] = "too many questions (at most 64)";
+
 /* The states of the request: one ("state") or, for a batch, the array
  * "states". Returns NULL with *n set, or why. */
 static const char *so_states(const JsonValue *root, int batch, const JsonValue **one,
@@ -412,7 +415,7 @@ static const char *so_states(const JsonValue *root, int batch, const JsonValue *
     }
     *arr = json_value_get(root, "states");
     if (!*arr || (*arr)->type != JV_ARR || (*arr)->n == 0) return "\"states\" must be a non-empty array";
-    if ((*arr)->n > SYSTEMONE_MAX_STATES) return "too many states (at most 64)";
+    if ((*arr)->n > SYSTEMONE_MAX_STATES) return k_too_many_states;
     for (int i = 0; i < (*arr)->n; i++)
         if ((*arr)->v[i].type == JV_NULL) return "\"states\" must not hold null";
     *n = (*arr)->n;
@@ -477,7 +480,10 @@ SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_
      * request is refused; llama.cpp keeps it as a character. */
     if (!bad && (has_nul(state ? state : states) || (qs && has_nul(qs)))) bad = "strings must not contain U+0000";
     if (!bad && (!qs || qs->type != JV_OBJ || qs->n == 0)) bad = "\"questions\" must be a non-empty object";
-    if (!bad && qs->n > SYSTEMONE_MAX_QUESTIONS) bad = "too many questions (at most 64)";
+    if (!bad && qs->n > SYSTEMONE_MAX_QUESTIONS) bad = k_too_many_questions;
+    /* laya-serve answers a batch over its counts 413; the single route
+     * keeps llama.cpp's 400. */
+    if (batch && (bad == k_too_many_states || bad == k_too_many_questions)) *status = 413;
     for (int i = 0; !bad && i < 2; i++)
         if (files[i] && files[i]->type != JV_NULL && files[i]->type != JV_ARR) bad = files_key[i];
     for (int i = 0; !bad && i < 2; i++)

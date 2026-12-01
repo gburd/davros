@@ -3574,7 +3574,7 @@ static void handle_connection(Conn *c) {
     int get = strcmp(req.method, "GET") == 0, post = strcmp(req.method, "POST") == 0;
     if (ctx->server_config.batch_routes_only && !is_health && !(post && api_batch_route(req.path))) {
         metrics_record_request(&ctx->metrics, 404);
-        send_error_ex(c, 404, "davros batch serves only its generation routes", extra_headers);
+        send_error_ex(c, 404, "davros batch serves only its batch routes", extra_headers);
         return;
     }
     if (get && strcmp(req.path, "/v1/models") == 0) {

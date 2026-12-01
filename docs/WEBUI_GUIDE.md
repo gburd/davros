@@ -223,7 +223,8 @@ or more of these, depending on what the file holds:
   so their questions share encoder passes; an error in one state's prompt names it
   (`states[3]: ...`). A state of more than 50,000 characters (laya-serve's `MAX_STATE_CHARS`; an
   object or array state counts as compact JSON), or one question of more than 50,000, gets
-  `413`. All the states' questions together count against `--encoder-max-tokens`, and a batch
+  `413`, and so do more than 64 states or 64 questions (laya-serve's limits and status). All
+  the states' questions together count against `--encoder-max-tokens`, and a batch
   over it gets `400`: unlike laya-serve, which splits such a batch into several passes, davros
   refuses it, so send fewer states per request or raise the flag. For offline scoring, `davros batch <in.jsonl> <out.jsonl> --model
   <decision.gguf>` reads lines of `{"custom_id", "method": "POST", "url":
