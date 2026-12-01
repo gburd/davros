@@ -46,7 +46,8 @@ static long long mem_avail(void) {
 /* Before a mapping is made: the room, measured at the first open only. */
 static void hints_before_mapping(void) {
     long long unset = -2;
-    if (atomic_load(&g_room) == -2) (void)atomic_compare_exchange_strong(&g_room, &unset, mem_avail());
+    if (atomic_load(&g_room) == -2)
+        (void)atomic_compare_exchange_strong(&g_room, &unset, mem_avail());
 }
 
 /* After a mapping of `bytes` was made: hints go off when it was read in
@@ -283,9 +284,9 @@ void mapped_file_fault_check(void) {
     }
     if (atomic_fetch_add(&g_heavy, 1) + 1 < FAULT_PASSES) return;
     if (atomic_exchange(&g_hints, HINTS_PAGING) == HINTS_PAGING) return;
-    DLOG_WARN("[mmap] {} pages of mapped files were read from disk in the last forward pass, and {} "
-              "or more in each of the {} before it: the model no longer stays in memory, so MoE "
-              "layers ask the OS to read their experts in from now on", now - last,
+    DLOG_WARN("[mmap] {} pages of mapped files were read from disk in the last forward pass, "
+              "and {} or more in each of the {} before it: the model no longer stays in memory, "
+              "so MoE layers ask the OS to read their experts in from now on", now - last,
               FAULT_PAGES_PER_PASS, FAULT_PASSES - 1);
 #endif
 }

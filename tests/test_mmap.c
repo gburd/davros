@@ -173,7 +173,8 @@ static void hints_fault_child(void) {
     TEST_ASSERT(!mapped_file_hints_wanted(), "faults: no page read from disk keeps them off");
     long few = read_dropped(b, 8 * 4096);
     mapped_file_fault_check();
-    TEST_ASSERT(few < 64 && !mapped_file_hints_wanted(), "faults: a few pages read from disk keep them off");
+    TEST_ASSERT(few < 64 && !mapped_file_hints_wanted(),
+                "faults: a few pages read from disk keep them off");
     long many = read_dropped(b, n);
     if (many >= 64) {
         mapped_file_fault_check();
@@ -182,7 +183,8 @@ static void hints_fault_child(void) {
         TEST_ASSERT(!mapped_file_hints_wanted(), "faults: a quiet pass after it keeps them off");
         read_dropped(b, n);
         mapped_file_fault_check();
-        TEST_ASSERT(!mapped_file_hints_wanted(), "faults: many again after a quiet pass keeps them off");
+        TEST_ASSERT(!mapped_file_hints_wanted(),
+                    "faults: many again after a quiet pass keeps them off");
         read_dropped(b, n);
         mapped_file_fault_check();
         TEST_ASSERT(mapped_file_hints_wanted(), "faults: two passes of many in a row turn them on");
@@ -204,7 +206,8 @@ static void hints_lazy_child(void) {
     mapped_file_set_populate(0);
     MappedFile ma, mb;
     TEST_ASSERT(mapped_file_open(&ma, a) == TN_OK, "lazy: mapped with populate off");
-    TEST_ASSERT(mapped_file_hints_wanted(), "lazy: a mapping not read in at open keeps the hints on");
+    TEST_ASSERT(mapped_file_hints_wanted(),
+                "lazy: a mapping not read in at open keeps the hints on");
     mapped_file_set_populate(1);
     TEST_ASSERT(mapped_file_open(&mb, b) == TN_OK, "lazy: a populated one after it");
     TEST_ASSERT(mapped_file_hints_wanted(), "lazy: the hints stay on");
@@ -216,7 +219,8 @@ static void hints_lazy_child(void) {
 
 static void test_mmap_hints(void) {
     TEST_ASSERT(in_child(hints_fit_child) == 0, "hints follow whether the mappings fit");
-    TEST_ASSERT(in_child(hints_lazy_child) == 0, "a mapping opened with populate off keeps them on");
+    TEST_ASSERT(in_child(hints_lazy_child) == 0,
+                "a mapping opened with populate off keeps them on");
     TEST_ASSERT(in_child(hints_fault_child) == 0, "hints come back on after major faults");
 }
 #endif

@@ -294,7 +294,8 @@ static void build_synthetic_header_q4k_experts(GGUFHeader *hdr, uint8_t **out_bu
     /* A Q4_K attention projection (Qwen3-30B-A3B's Q4_K_M has Q4_K Q/K/O
      * and Q6_K V), as one "expert" of q_rows rows: the loader keeps it
      * zero-copy in its file type. out_bufs[0]. */
-    out_bufs[n++] = tq4k_add_expert_tensor(hdr, "blk.0.attn_q.weight", 1, TQ_Q_ROWS, TQ_DIM / TQ4K_SUPER);
+    out_bufs[n++] = tq4k_add_expert_tensor(hdr, "blk.0.attn_q.weight", 1, TQ_Q_ROWS,
+                                           TQ_DIM / TQ4K_SUPER);
 
     /* Real Q4_K expert tensors — the untested path. gate/up: expert_hdim
      * rows x (dim/256) blocks/row. down: dim rows x (expert_hdim/256)
