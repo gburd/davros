@@ -222,9 +222,9 @@ struct VkModel {
     int trh_used;                         /* a matmul of this step read trh */
     int tr_rot_next;
     uint32_t tr_rpw;                      /* trellis_mv's weight rows per block */
-    const DvHostFfn *host;                /* the MoE split: layers whose FFN the host runs (NULL: none) */
+    const DvHostFfn *host;                /* MoE split: layers whose FFN the host runs, or NULL */
     int gpu_moe;                          /* some layer's experts are held on the GPU */
-    int moe_pipes;                        /* the moe_* pipelines and scratch exist (held or streamed experts) */
+    int moe_pipes;                        /* moe_* pipelines and scratch exist (held or streamed) */
     /* The MoE split's streamed steps (DvHostFfn.stream_rows): a host
      * layer's router and experts, put in their device form by the host's
      * threads into one of two host staging buffers while the GPU runs the
@@ -232,7 +232,7 @@ struct VkModel {
     VkBuf *st_host[2], *st_dev[2];        /* st_dev[0] NULL: the part does not stream */
     struct StLay *st_lay;                 /* [n_layers]: where a host layer's set sits in them */
     int st_ok;                            /* the part may stream (stream_wanted) */
-    int st_xfer;                          /* two device buffers and a transfer queue: copies overlap compute */
+    int st_xfer;                          /* 2 buffers, a transfer queue: copies beside compute */
     int st_on;                            /* the step being recorded streams */
     /* The segment being recorded opens with the FFN of the set in
      * st_dev[st_lead] (-1: it does not), copied in first from
@@ -292,8 +292,8 @@ static void record_stream_ffn(VkModel *m, const Layer *y, int i, int n);
  * the layers whose experts stay on the GPU (host: the layers the host runs
  * the FFN of, NULL: none) no shared experts, at most MOE_MAXK picks of
  * MOE_MAXE experts, expert types the shaders read. */
-static const char *moe_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                                 const unsigned char *host) {
+static const char *moe_supported(const Config *cfg, const TransformerWeights *w,
+                                 const MoEConfig *mc, const unsigned char *host) {
     if (mc->first_k_dense_replace > 0) return "leading dense layers are not on the GPU path yet";
     int gpu_moe = 0;
     for (int l = 0; l < cfg->n_layers; l++) gpu_moe += !host_layer(host, l);
@@ -332,8 +332,8 @@ const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, c
     return vk_model_supported_split(cfg, w, mc, NULL);
 }
 
-const char *vk_model_supported_split(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                                     const unsigned char *host) {
+const char *vk_model_supported_split(const Config *cfg, const TransformerWeights *w,
+                                     const MoEConfig *mc, const unsigned char *host) {
     if (!cfg || !w) return "no model";
     if (!g_host) return "the Vulkan module was not given the host's helpers";
     if (w->q35_is_q2_0_model || (mc && (moe_is_recurrent(mc) || mc->has_mla || mc->has_linear_attn ||
@@ -826,8 +826,8 @@ void vk_model_free(VkModel *m) {
     VkBuf *bs[] = { m->rms_final, m->wcls, m->freq, m->kc, m->vc, m->x, m->xb, m->q, m->k, m->v,
                     m->att, m->attn_part, m->hb, m->hb2, m->logits, m->logits_host, m->hidden_host,
                     m->meta, m->xq, m->rlog, m->pick, m->wgt, m->eid, m->exr, m->eer, m->eofs,
-                    m->eh, m->eh2, m->ey, m->xr, m->trh, m->kcs, m->vcs, m->st_host[0], m->st_host[1],
-                    m->st_dev[0], m->st_dev[1] };
+                    m->eh, m->eh2, m->ey, m->xr, m->trh, m->kcs, m->vcs, m->st_host[0],
+                    m->st_host[1], m->st_dev[0], m->st_dev[1] };
     for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
     free(m->st_lay);
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm,
@@ -883,10 +883,12 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
                                  err_cap);
 }
 
-VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                               int l0, int l1, int n_slots, int max_seq, int max_rows, int kv,
-                               const DvHostFfn *host, char *err, size_t err_cap) {
-    if (!vk || !cfg || !w || l0 < 0 || l0 >= l1 || l1 > cfg->n_layers || (host && (!host->layers || !host->run))) {
+VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWeights *w,
+                               const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
+                               int max_rows, int kv, const DvHostFfn *host, char *err,
+                               size_t err_cap) {
+    if (!vk || !cfg || !w || l0 < 0 || l0 >= l1 || l1 > cfg->n_layers ||
+        (host && (!host->layers || !host->run))) {
         if (err && err_cap) snprintf(err, err_cap, "bad layer range %d-%d", l0, l1 - 1);
         return NULL;
     }
@@ -1592,8 +1594,8 @@ typedef struct { uint64_t router, e1, e3, e2; int te13, te2; size_t s13, s2; } E
 static void record_moe_set(VkModel *m, const ExpSet *y, int n);
 
 static void record_moe(VkModel *m, const Layer *y, int n) {
-    ExpSet es = { vk_buf_addr(y->router), vk_buf_addr(y->e1), vk_buf_addr(y->e3), vk_buf_addr(y->e2),
-                  y->te13, y->te2, y->s13, y->s2 };
+    ExpSet es = { vk_buf_addr(y->router), vk_buf_addr(y->e1), vk_buf_addr(y->e3),
+                  vk_buf_addr(y->e2), y->te13, y->te2, y->s13, y->s2 };
     record_moe_set(m, &es, n);
 }
 
@@ -1602,8 +1604,8 @@ static void record_moe_set(VkModel *m, const ExpSet *y, int n) {
     int dim = m->dim, k = m->top_k, E = n * k;
     /* The router in f32 (matvec or the tiled matmul, never matmul_cm's f16
      * inputs): a rounded logit can change which experts a row picks. */
-    PMatmul pg = { y->router, vk_buf_addr(m->xb), vk_buf_addr(m->rlog), (uint32_t)dim, (uint32_t)m->ne,
-                   (uint32_t)n, WT_F32, 0, 0 };
+    PMatmul pg = { y->router, vk_buf_addr(m->xb), vk_buf_addr(m->rlog), (uint32_t)dim,
+                   (uint32_t)m->ne, (uint32_t)n, WT_F32, 0, 0 };
     if (n <= 16)
         vk_dispatch(m->vk, m->p_matvec, &pg, ((uint32_t)m->ne + m->rpw - 1) / m->rpw, 1, 1);
     else
@@ -1901,7 +1903,8 @@ static StLay stream_layout(const VkModel *m, int l) {
  * moe_supported with no host layers says). */
 static int stream_wanted(const VkModel *m, const char *gpu_moe_why) {
     const DvHostFfn *h = m->host;
-    if (gpu_moe_why || !h || !h->stream_rows || *h->stream_rows == 0 || !h->par || m->ne <= 0) return 0;
+    if (gpu_moe_why || !h || !h->stream_rows || *h->stream_rows == 0 || !h->par || m->ne <= 0)
+        return 0;
     for (int i = 0; i < m->n_layers; i++)
         if (host_layer(h->layers, m->l0 + i) && stream_layout(m, m->l0 + i).bytes == 0) return 0;
     return 1;
@@ -1920,12 +1923,12 @@ static void stream_fill_task(void *arg, int i0, int i1) {
             memcpy(f->dst + f->y->router, w->moe_gate_w[f->l], (size_t)m->ne * (size_t)m->dim * 4);
             continue;
         }
-        expert_to_device(f->dst + f->y->e1 + (size_t)e * f->y->s13, (const unsigned char *)w->moe_w1[f->l][e],
-                         f->y->te13, m->dim, m->ehid);
-        expert_to_device(f->dst + f->y->e3 + (size_t)e * f->y->s13, (const unsigned char *)w->moe_w3[f->l][e],
-                         f->y->te13, m->dim, m->ehid);
-        expert_to_device(f->dst + f->y->e2 + (size_t)e * f->y->s2, (const unsigned char *)w->moe_w2[f->l][e],
-                         f->y->te2, m->ehid, m->dim);
+        expert_to_device(f->dst + f->y->e1 + (size_t)e * f->y->s13,
+                         (const unsigned char *)w->moe_w1[f->l][e], f->y->te13, m->dim, m->ehid);
+        expert_to_device(f->dst + f->y->e3 + (size_t)e * f->y->s13,
+                         (const unsigned char *)w->moe_w3[f->l][e], f->y->te13, m->dim, m->ehid);
+        expert_to_device(f->dst + f->y->e2 + (size_t)e * f->y->s2,
+                         (const unsigned char *)w->moe_w2[f->l][e], f->y->te2, m->ehid, m->dim);
     }
 }
 
@@ -1941,12 +1944,14 @@ static void stream_fill(VkModel *m, int i, int b) {
 static void record_stream_ffn(VkModel *m, const Layer *y, int i, int n) {
     const StLay *sl = &m->st_lay[i];
     uint64_t base = vk_buf_addr(m->st_dev[m->st_lead]);
-    if (m->st_copy >= 0) vk_copy(m->vk, m->st_host[m->st_copy], 0, m->st_dev[m->st_lead], 0, sl->bytes);
-    PRms pf = { vk_buf_addr(m->x), vk_buf_addr(y->rms_ffn), vk_buf_addr(m->xb), (uint32_t)m->dim, (uint32_t)n,
-                m->cfg->rms_norm_eps };
+    if (m->st_copy >= 0)
+        vk_copy(m->vk, m->st_host[m->st_copy], 0, m->st_dev[m->st_lead], 0, sl->bytes);
+    PRms pf = { vk_buf_addr(m->x), vk_buf_addr(y->rms_ffn), vk_buf_addr(m->xb), (uint32_t)m->dim,
+                (uint32_t)n, m->cfg->rms_norm_eps };
     vk_dispatch(m->vk, m->p_rms, &pf, (uint32_t)n, 1, 1);
     vk_barrier(m->vk);
-    ExpSet es = { base + sl->router, base + sl->e1, base + sl->e3, base + sl->e2, sl->te13, sl->te2, sl->s13, sl->s2 };
+    ExpSet es = { base + sl->router, base + sl->e1, base + sl->e3, base + sl->e2,
+                  sl->te13, sl->te2, sl->s13, sl->s2 };
     record_moe_set(m, &es, n);
 }
 
@@ -1990,7 +1995,8 @@ static int forward_streamed(VkModel *m, int n, const unsigned char *want, int sp
         int b = k & 1;
         if (ovl) {
             /* stop's set is in st_host[b]; fill the next one meanwhile. */
-            if (vk_xfer_copy(m->vk, b, m->st_host[b], m->st_dev[b], m->st_lay[stop].bytes) != 0) break;
+            if (vk_xfer_copy(m->vk, b, m->st_host[b], m->st_dev[b], m->st_lay[stop].bytes) != 0)
+                break;
             int nx = next_host_layer(m, stop + 1);
             if (nx >= 0) {
                 if (vk_xfer_wait(m->vk, 1 - b) != 0) break;
@@ -2053,8 +2059,8 @@ static double probe_copy(VkModel *m, int i) {
  * on the host's threads (*tf), and the GPU's MoE layer on the set already
  * in st_dev[0] (*tg; probe_copy put it there). Seconds; 0 when a run
  * failed. */
-static void probe_layer(VkModel *m, int i, const float *x, float *xc, int n, int rounds, double *tc, double *tf,
-                        double *tg) {
+static void probe_layer(VkModel *m, int i, const float *x, float *xc, int n, int rounds,
+                        double *tc, double *tf, double *tg) {
     size_t bytes = (size_t)n * (size_t)m->dim * 4;
     *tc = *tf = *tg = 0;
     for (int k = 0; k <= rounds; k++) {
@@ -2116,18 +2122,22 @@ static int stream_probe(VkModel *m) {
     }
     if (tcp > 0) {
         char line[768];
-        int len = snprintf(line, sizeof(line), "[moe-split] a prompt step's expert layer, ms on the CPU / streamed to the GPU:");
+        int len = snprintf(line, sizeof(line), "[moe-split] a prompt step's expert layer, ms on "
+                           "the CPU / streamed to the GPU:");
         for (int k = 0; k < np; k++) {
-            double gpu = m->st_xfer ? (tcp > tg[k] ? tcp : tg[k]) : tcp + tg[k], ts = tf[k] > gpu ? tf[k] : gpu;
+            double gpu = m->st_xfer ? (tcp > tg[k] ? tcp : tg[k]) : tcp + tg[k];
+            double ts = tf[k] > gpu ? tf[k] : gpu;
             if (len > 0 && (size_t)len < sizeof(line))
-                len += snprintf(line + len, sizeof(line) - (size_t)len, " %d rows %.1f/%.1f (fill %.1f, GPU %.1f)",
-                                rows[k], tc[k] * 1e3, ts * 1e3, tf[k] * 1e3, tg[k] * 1e3);
+                len += snprintf(line + len, sizeof(line) - (size_t)len,
+                                " %d rows %.1f/%.1f (fill %.1f, GPU %.1f)", rows[k], tc[k] * 1e3,
+                                ts * 1e3, tf[k] * 1e3, tg[k] * 1e3);
             if (tc[k] > 0 && ts > 0 && ts < tc[k]) { if (!from) from = rows[k]; }
             else from = 0;
         }
         printf("%s; the copy %.1f ms (%.1f GB/s%s); streaming from %d rows%s\n", line, tcp * 1e3,
-               (double)m->st_lay[i].bytes / tcp / 1e9, m->st_xfer ? ", beside compute" : ", in turn with compute",
-               from, from ? "" : " (never)");
+               (double)m->st_lay[i].bytes / tcp / 1e9,
+               m->st_xfer ? ", beside compute" : ", in turn with compute", from,
+               from ? "" : " (never)");
     }
     free(x);
     free(xc);
@@ -2152,10 +2162,11 @@ static int stream_setup(VkModel *m) {
     m->st_host[0] = vk_buf_new_xfer(m->vk, big, VK_BUF_HOST);
     m->st_host[1] = vk_buf_new_xfer(m->vk, big, VK_BUF_HOST);
     m->st_dev[0] = vk_buf_new_xfer(m->vk, big, 0);
-    if (!m->st_host[0] || !m->st_host[1] || !m->st_dev[0] || !vk_buf_map(m->st_host[0]) || !vk_buf_map(m->st_host[1])) {
-        fprintf(stderr, "[moe-split] no room for the streamed prompt steps' buffers (%.0f MB on the device, "
-                "%.0f MB of host RAM): prompts run the experts on the CPU\n", (double)big / 1e6,
-                2.0 * (double)big / 1e6);
+    if (!m->st_host[0] || !m->st_host[1] || !m->st_dev[0] || !vk_buf_map(m->st_host[0]) ||
+        !vk_buf_map(m->st_host[1])) {
+        fprintf(stderr, "[moe-split] no room for the streamed prompt steps' buffers (%.0f MB on "
+                "the device, %.0f MB of host RAM): prompts run the experts on the CPU\n",
+                (double)big / 1e6, 2.0 * (double)big / 1e6);
         for (int k = 0; k < 2; k++) { vk_buf_free(m->vk, m->st_host[k]); m->st_host[k] = NULL; }
         vk_buf_free(m->vk, m->st_dev[0]);
         m->st_dev[0] = NULL;
@@ -2191,7 +2202,8 @@ static int forward_split(VkModel *m, int n, const unsigned char *want, int split
         if (vk_begin(m->vk) != 0) return -1;
         nw = record_step(m, n, want, split, chunk, pos_addr, slot_addr, from, &stop);
         if (stop < 0) break;
-        if (vk_submit_wait_spin(m->vk, SPLIT_SPIN_NS) != 0 || m->host->run(m->host->ud, m->l0 + stop, xh, n) != 0)
+        if (vk_submit_wait_spin(m->vk, SPLIT_SPIN_NS) != 0 ||
+            m->host->run(m->host->ud, m->l0 + stop, xh, n) != 0)
             return -1;
         memcpy(xin, xh, (size_t)n * m->dim * 4);
         from = stop + 1;

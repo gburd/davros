@@ -260,8 +260,10 @@ static void trace_match(const Trace *a, const Trace *b, const char *what) {
     TEST_ASSERT(a->ok && b->ok, "both placements ran");
     if (!a->ok || !b->ok) return;
     double e[2 + DECODE];
-    for (int r = 0; r < 2; r++) e[r] = rel_l2(b->prefill + (size_t)r * V, a->prefill + (size_t)r * V, V);
-    for (int i = 0; i < DECODE; i++) e[2 + i] = rel_l2(b->decode + (size_t)i * V, a->decode + (size_t)i * V, V);
+    for (int r = 0; r < 2; r++)
+        e[r] = rel_l2(b->prefill + (size_t)r * V, a->prefill + (size_t)r * V, V);
+    for (int i = 0; i < DECODE; i++)
+        e[2 + i] = rel_l2(b->decode + (size_t)i * V, a->decode + (size_t)i * V, V);
     qsort(e, 2 + DECODE, sizeof(e[0]), cmp_double);
     double median = e[(2 + DECODE) / 2];
     printf("  %s: relative L2 median %.2e, worst %.2e\n", what, median, e[1 + DECODE]);
@@ -277,7 +279,8 @@ static void trace_match(const Trace *a, const Trace *b, const char *what) {
 /* Part 5, the MoE split: the model on vk with the FFN of the routed-expert
  * layers among the first n_first run by the host, against the whole model
  * on vk (a). */
-static void moe_split_case(const DvBackendOps *vk, const Trace *a, size_t whole_b, int n_first, int stream) {
+static void moe_split_case(const DvBackendOps *vk, const Trace *a, size_t whole_b, int n_first,
+                           int stream) {
     HostFfn h;
     int n = M.config.n_layers;
     TEST_ASSERT(host_ffn_init(&h, &M.config, &M.weights, &M.moe_config, TP, ROWS, n_first) == 0,
@@ -300,9 +303,10 @@ static void moe_split_case(const DvBackendOps *vk, const Trace *a, size_t whole_
     split.n = 1;
     size_t split_b = vk->part_memory(split.part[0]);
     int nh = host_ffn_count(&h);
-    printf("  MoE split, the experts of %d of %d layers on the host: GPU %.1f MB (whole model %.1f MB)\n",
-           nh, n, split_b / 1e6, whole_b / 1e6);
-    TEST_ASSERT(nh > 0 && split_b < whole_b, "the split's GPU part holds less than the whole model");
+    printf("  MoE split, the experts of %d of %d layers on the host: GPU %.1f MB (whole model "
+           "%.1f MB)\n", nh, n, split_b / 1e6, whole_b / 1e6);
+    TEST_ASSERT(nh > 0 && split_b < whole_b,
+                "the split's GPU part holds less than the whole model");
     Trace b = trace(&split);
     char what[64];
     if (stream) {
@@ -312,7 +316,8 @@ static void moe_split_case(const DvBackendOps *vk, const Trace *a, size_t whole_
             TEST_ASSERT(memcmp(a->prefill, b.prefill, (size_t)2 * V * sizeof(float)) == 0 &&
                         memcmp(a->decode, b.decode, (size_t)DECODE * V * sizeof(float)) == 0,
                         "streamed MoE split: logits bit-identical to the whole model on the GPU");
-            TEST_ASSERT(memcmp(a->tokens, b.tokens, sizeof(a->tokens)) == 0, "streamed MoE split: same 32 tokens");
+            TEST_ASSERT(memcmp(a->tokens, b.tokens, sizeof(a->tokens)) == 0,
+                        "streamed MoE split: same 32 tokens");
         }
         TEST_ASSERT(h.calls == 0, "streamed: the host ran no layer's FFN");
     } else {
@@ -332,11 +337,16 @@ static void test_moe_split(const DvBackendOps *vk) {
     Placement whole = { 0 };
     char err[256] = "";
     DvDevice *d = vk->open(dev_index(vk), err, sizeof(err));
-    const char *why = !d ? err : !dv_op_has(vk, host_ffn_supported) ? "the module has no host_ffn_supported"
-                                                                  : vk->host_ffn_supported(d, &M.config, &M.weights, &M.moe_config);
+    const char *why = !d ? err
+                    : !dv_op_has(vk, host_ffn_supported)
+                        ? "the module has no host_ffn_supported"
+                        : vk->host_ffn_supported(d, &M.config, &M.weights, &M.moe_config);
     if (d) (vk->close)(d);
     if (why) { printf("  (%s) MoE split skipped\n", why); return; }
-    if (place(&whole, vk, 0, n) != 0) { printf("  (the whole model does not run on the GPU) MoE split skipped\n"); return; }
+    if (place(&whole, vk, 0, n) != 0) {
+        printf("  (the whole model does not run on the GPU) MoE split skipped\n");
+        return;
+    }
     printf("  GPU: %s\n", vk->device_name(whole.dev[0]));
     size_t whole_b = vk->part_memory(whole.part[0]);
     Trace a = trace(&whole);

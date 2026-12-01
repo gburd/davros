@@ -520,8 +520,8 @@ const char *cu_model_supported(const Config *cfg, const TransformerWeights *w, c
     return cu_model_supported_split(cfg, w, mc, NULL);
 }
 
-const char *cu_model_supported_split(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                                     const unsigned char *host) {
+const char *cu_model_supported_split(const Config *cfg, const TransformerWeights *w,
+                                     const MoEConfig *mc, const unsigned char *host) {
     if (!cfg || !w) return "no model";
     if (!g_host || !g_host->dequant) return "the " CU_API " module was not given the host's helpers";
     if (w->q35_is_q2_0_model || (mc && (moe_is_recurrent(mc) || mc->has_mla || mc->has_linear_attn || mc->is_ssm)))
@@ -530,7 +530,8 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
      * of every routed-expert layer on the host (the MoE split). */
     for (int l = 0; mc && mc->is_moe && l < cfg->n_layers; l++)
         if (moe_layer_is_moe(mc, l) && !(host && host[l]))
-            return "routed experts run on the host only (--cpu-moe); " CU_API " has no expert kernels yet";
+            return "routed experts run on the host only (--cpu-moe); " CU_API
+                   " has no expert kernels yet";
     if (host && !(mc && mc->is_moe)) return "the host runs only routed-expert FFNs";
     if (w->layers_are_ternary || w->wcls_is_ternary) return "ternary weights run on the CPU only";
     if (cfg->is_encoder) return "encoder models run through enc_create (cuda/cu_encoder.h), not as parts";
@@ -1003,7 +1004,8 @@ static void make_f16_copies(CuModel *m) {
         }
         for (int j = 0; j < k; j++) {
             CuW *o = ws[j];
-            if (o->h || (!o->q && !o->tr)) continue;   /* a copy already, or not on the device (MoE split) */
+            /* A copy already, or not on the device (the MoE split's host FFN). */
+            if (o->h || (!o->q && !o->tr)) continue;
             size_t bytes = (size_t)o->n * (size_t)o->d * 2;
             m->copies_want += bytes;
             void *p = NULL;
@@ -1217,13 +1219,15 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
 
 CuModel *cu_model_create(CuDev *d, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                          int l0, int l1, int n_slots, int max_seq, int max_rows, char *err, size_t err_cap) {
-    return model_create(d, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, NULL, NULL, err, err_cap);
+    return model_create(d, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, NULL, NULL, err,
+                        err_cap);
 }
 
-CuModel *cu_model_create_split(CuDev *d, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                               int l0, int l1, int n_slots, int max_seq, int max_rows, const DvHostFfn *host,
-                               char *err, size_t err_cap) {
-    return model_create(d, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, NULL, host, err, err_cap);
+CuModel *cu_model_create_split(CuDev *d, const Config *cfg, const TransformerWeights *w,
+                               const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
+                               int max_rows, const DvHostFfn *host, char *err, size_t err_cap) {
+    return model_create(d, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, NULL, host, err,
+                        err_cap);
 }
 
 static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeights *w,
@@ -1688,12 +1692,14 @@ static void record_seg(CuModel *m, int n, int nw, int from, int *stop) {
     cudaStream_t s = m->dev->stream;
     *stop = -1;
     if (from == 0) record_in(m, n);
-    else if (cudaMemcpyAsync(m->x, m->hx_h, (size_t)n * m->dim * 4, cudaMemcpyHostToDevice, s) != cudaSuccess)
+    else if (cudaMemcpyAsync(m->x, m->hx_h, (size_t)n * m->dim * 4, cudaMemcpyHostToDevice, s) !=
+             cudaSuccess)
         m->failed = 1;
     for (int l = from; l < m->n_layers; l++) {
         record_attn(m, l, n);
         if (m->host->layers[m->l0 + l]) {
-            if (cudaMemcpyAsync(m->hx_h, m->x, (size_t)n * m->dim * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess)
+            if (cudaMemcpyAsync(m->hx_h, m->x, (size_t)n * m->dim * 4, cudaMemcpyDeviceToHost,
+                                s) != cudaSuccess)
                 m->failed = 1;
             *stop = l;
             return;
@@ -1855,7 +1861,8 @@ static void queue_step(CuModel *m, int n, int nw) {
                 m->failed = 1;
                 break;
             }
-            if (cudaEventElapsedTime(&ms, d->ev_start[d->cur], d->ev_end[d->cur]) == cudaSuccess && ms >= 0.0f)
+            if (cudaEventElapsedTime(&ms, d->ev_start[d->cur], d->ev_end[d->cur]) == cudaSuccess &&
+                ms >= 0.0f)
                 atomic_fetch_add(&d->busy_ns, (unsigned long long)((double)ms * 1e6));
             if (cudaEventRecord(d->ev_start[d->cur], d->stream) != cudaSuccess) m->failed = 1;
         }
@@ -2016,8 +2023,8 @@ CuTp *cu_tp_create(CuDev *const *d, int n, const Config *cfg, const TransformerW
             cu_tp_free(g);
             return NULL;
         }
-        g->rank[r] = model_create(d[r], cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, &tr, NULL, err,
-                                  err_cap);
+        g->rank[r] = model_create(d[r], cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, &tr, NULL,
+                                  err, err_cap);
         if (!g->rank[r]) {
             cu_tp_free(g);
             return NULL;

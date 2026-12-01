@@ -652,11 +652,14 @@ static void test_moe_cpu_layers(void) {
     double lb[48];
     for (int l = 0; l < 48; l++) lb[l] = l % 2 ? 391.6e6 : 339.7e6;
     double room = 0.85 * 8.07e9, kv = 16.0 * 1024 * 98304;
-    TEST_ASSERT_EQ(placement_moe_cpu_layers(room, 1.0e9, lb, 48, kv, 0), 37, "no scratch: 11 layers on the GPU");
+    TEST_ASSERT_EQ(placement_moe_cpu_layers(room, 1.0e9, lb, 48, kv, 0), 37,
+                   "no scratch: 11 layers on the GPU");
     TEST_ASSERT_EQ(placement_moe_cpu_layers(room, 1.0e9, lb, 48, kv, 1.33e9 + 2 * 393e6), 43,
                    "scratch and stream buffers: 5 layers on the GPU");
-    TEST_ASSERT_EQ(placement_moe_cpu_layers(1e9, 2e9, lb, 48, 0, 0), 48, "nothing fits: every layer on the host");
-    TEST_ASSERT_EQ(placement_moe_cpu_layers(1e12, 1e9, lb, 48, kv, 0), 0, "everything fits: none on the host");
+    TEST_ASSERT_EQ(placement_moe_cpu_layers(1e9, 2e9, lb, 48, 0, 0), 48,
+                   "nothing fits: every layer on the host");
+    TEST_ASSERT_EQ(placement_moe_cpu_layers(1e12, 1e9, lb, 48, kv, 0), 0,
+                   "everything fits: none on the host");
     double dense_first[4] = { 0, 5e8, 5e8, 5e8 };
     TEST_ASSERT_EQ(placement_moe_cpu_layers(1.1e9, 0, dense_first, 4, 0, 0), 2,
                    "a leading dense layer counts toward the leading layers");

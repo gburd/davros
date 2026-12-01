@@ -58,8 +58,12 @@ static const DavrosCfgKey g_schema[] = {
       "GPUs per tensor-parallel group with a --device list of CUDA GPUs (1 = layers only)", NULL,
       1, DV_TP_MAX, 0 },
     { "placement-reprobe", DAVROS_CFG_BOOL, "hardware", "Measure the devices again, not auto's cached choice", NULL, 0, 0, 0 },
-    { "cpu-moe",         DAVROS_CFG_BOOL,   "hardware", "With a GPU --device and a MoE model: every layer's routed experts on the CPU, the rest on the GPU", NULL, 0, 0, 0 },
-    { "n-cpu-moe",       DAVROS_CFG_INT,    "hardware", "With a GPU --device and a MoE model: the routed experts of the first n layers on the CPU", NULL, 0, 1000000, 0 },
+    { "cpu-moe",         DAVROS_CFG_BOOL,   "hardware",
+      "With a GPU --device and a MoE model: every layer's routed experts on the CPU, the rest on "
+      "the GPU", NULL, 0, 0, 0 },
+    { "n-cpu-moe",       DAVROS_CFG_INT,    "hardware",
+      "With a GPU --device and a MoE model: the routed experts of the first n layers on the CPU",
+      NULL, 0, 1000000, 0 },
     /* memory / context */
     { "ctx-size",        DAVROS_CFG_INT,    "memory", "Context length in tokens (0 = sized from RAM)", NULL, 0, 16777216, 0 },
     { "kv-type",         DAVROS_CFG_STRING, "memory", "KV cache storage", "f32|i8|i4", 0, 0, 0 },

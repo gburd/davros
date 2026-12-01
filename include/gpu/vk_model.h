@@ -72,8 +72,8 @@ const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, c
 /* The same with the FFN of the layers marked in host ([n_layers], NULL:
  * none) run by the host (the MoE split, DvHostFfn): those layers' experts
  * need no GPU kernel. */
-const char *vk_model_supported_split(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                                     const unsigned char *host);
+const char *vk_model_supported_split(const Config *cfg, const TransformerWeights *w,
+                                     const MoEConfig *mc, const unsigned char *host);
 
 /* Uploads the weights and allocates KV for n_slots sequences of max_seq
  * positions and scratch for max_rows rows per step. mc (NULL: none) gives
@@ -100,9 +100,10 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
  * vk_model_forward_begin_x (host->run on the calling thread), and its
  * router and experts are not uploaded. host (NULL: none) must outlive the
  * model. */
-VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                               int l0, int l1, int n_slots, int max_seq, int max_rows, int kv,
-                               const DvHostFfn *host, char *err, size_t err_cap);
+VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWeights *w,
+                               const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
+                               int max_rows, int kv, const DvHostFfn *host, char *err,
+                               size_t err_cap);
 void vk_model_free(VkModel *m);
 
 /* One step. tokens/pos/slot have n entries; want[i] != 0 for rows whose

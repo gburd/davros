@@ -1466,13 +1466,14 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     }
     if (args->cpu_moe != CPU_MOE_UNSET && (!args->device || strcmp(args->device, "cpu") == 0 ||
                                            strchr(args->device, ','))) {
-        fprintf(stderr, "Error: --cpu-moe and --n-cpu-moe split a MoE model between the CPU and one GPU "
-                "--device; give --device vulkan or cuda\n");
+        fprintf(stderr, "Error: --cpu-moe and --n-cpu-moe split a MoE model between the CPU and "
+                "one GPU --device; give --device vulkan or cuda\n");
         return TN_ERR_INVALID_CONFIG;
     }
-    if (args->cpu_moe != CPU_MOE_UNSET && args->gpu_layers != GPU_LAYERS_UNSET && args->gpu_layers != GPU_LAYERS_ALL) {
-        fprintf(stderr, "Error: --cpu-moe and --n-cpu-moe keep every layer's attention on the GPU; drop "
-                "--gpu-layers\n");
+    if (args->cpu_moe != CPU_MOE_UNSET && args->gpu_layers != GPU_LAYERS_UNSET &&
+        args->gpu_layers != GPU_LAYERS_ALL) {
+        fprintf(stderr, "Error: --cpu-moe and --n-cpu-moe keep every layer's attention on the GPU; "
+                "drop --gpu-layers\n");
         return TN_ERR_INVALID_CONFIG;
     }
 

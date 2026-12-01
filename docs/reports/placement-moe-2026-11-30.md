@@ -113,10 +113,11 @@ The hint still pays where the model does not stay in memory, so it stays on ther
 off only when every mapping was read in whole at open and fits in 90% of the memory the process
 may take. With the model in a 12 GiB `MemoryMax` cgroup (cold page cache, CPU alone, 64 tokens,
 two rounds) decode runs at 11.8 and 12.0 tok/s with the hint at every layer (the old code), 9.8
-and 11.9 with the new rule (which keeps the hint there), and 3.1 and 2.1 with no hint. A server whose model is evicted after load (its cgroup's `MemoryMax` lowered from
-40 to 12 GiB between requests) sees the major page faults at its next forward pass, turns the
-hints back on and logs it once: 61.4 and 56.2 ms a token after the eviction, against 60.5 and
-55.3 for the old code and 253 and 262 with no hint at all.
+and 11.9 with the new rule (which keeps the hint there), and 3.1 and 2.1 with no hint. A server
+whose model is evicted after load (its cgroup's `MemoryMax` lowered from 40 to 12 GiB between
+requests) sees the major page faults at its next forward passes, turns the hints back on and
+logs it once: 61.4 and 56.2 ms a token after the eviction, against 60.5 and 55.3 for the old
+code and 253 and 262 with no hint at all.
 
 ### NVIDIA's fence wait
 

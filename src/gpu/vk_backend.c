@@ -61,8 +61,8 @@ static DvPart *vb_part_create(DvDevice *d, const Config *cfg, const TransformerW
 }
 
 /* Every routed-expert layer's FFN on the host (the MoE split). */
-static const char *vb_host_ffn_supported(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
-                                         const MoEConfig *mc) {
+static const char *vb_host_ffn_supported(const DvDevice *d, const Config *cfg,
+                                         const TransformerWeights *w, const MoEConfig *mc) {
     (void)d;
     if (!cfg || !mc || !mc->is_moe) return "not a routed-expert (MoE) model";
     unsigned char *host = (unsigned char *)calloc((size_t)cfg->n_layers, 1);

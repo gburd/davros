@@ -166,8 +166,8 @@ int placement_fit_ctx(const PlacementDevFit *d, int n, int slots, int want, int 
     }
 }
 
-int placement_moe_cpu_layers(double room, double rest, const double *layer_bytes, int n, double kv_bytes,
-                             double extra) {
+int placement_moe_cpu_layers(double room, double rest, const double *layer_bytes, int n,
+                             double kv_bytes, double extra) {
     double need = rest + kv_bytes + extra;
     for (int l = 0; l < n; l++) need += layer_bytes[l];
     int cpu = 0;

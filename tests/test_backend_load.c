@@ -127,7 +127,8 @@ static void test_loader(void) {
     TEST_ASSERT(a11 && !dv_op_has(a11, part_fixed_bytes) && !dv_op_has(a11, tp_supported) &&
                     !dv_op_has(a11, part_create_tp) && !dv_op_has(a11, tp_fixed_bytes) &&
                     !dv_op_has(a11, tp_kv_bytes_per_pos) && !dv_op_has(a11, host_ffn_supported),
-                "its part_fixed_bytes, tensor-parallel and MoE split ops past its table are absent");
+                "its part_fixed_bytes, tensor-parallel and MoE split ops past its table are "
+                "absent");
     /* One of that ABI from another build refuses both offers; the reason
      * reported is the build, not "built for backend ABI <min>". */
     err[0] = '\0';

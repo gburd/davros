@@ -229,8 +229,8 @@ int placement_fit_ctx(const PlacementDevFit *d, int n, int slots, int want, int 
  * `slots` x ctx positions and `extra` bytes of scratch fit room. Returns
  * that count, or n when not even every layer's experts on the host fit.
  * The leading layers go first (llama.cpp's --n-cpu-moe rule). */
-int placement_moe_cpu_layers(double room, double rest, const double *layer_bytes, int n, double kv_bytes,
-                             double extra);
+int placement_moe_cpu_layers(double room, double rest, const double *layer_bytes, int n,
+                             double kv_bytes, double extra);
 
 /* The rows a MoE split's step takes when --parallel-batch is not given:
  * twice the row count from which its prompt steps stream their experts to

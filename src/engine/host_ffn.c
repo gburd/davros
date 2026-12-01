@@ -14,7 +14,8 @@
 /* DvHostFfn.run: layer's FFN over the n rows of x, in place. */
 static int host_ffn_run(void *ud, int layer, float *x, int n) {
     HostFfn *h = (HostFfn *)ud;
-    if (n < 1 || n > h->max_rows || layer < 0 || layer >= h->cfg->n_layers || !h->layers[layer]) return -1;
+    if (n < 1 || n > h->max_rows || layer < 0 || layer >= h->cfg->n_layers || !h->layers[layer])
+        return -1;
     int64_t t0 = xtc_clock_mono();
     size_t bytes = (size_t)n * (size_t)h->cfg->dim * sizeof(float);
     memcpy(h->sb.x, x, bytes);

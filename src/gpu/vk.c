@@ -438,8 +438,9 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
      * or video bits. */
     c->xfam = UINT32_MAX;
     for (uint32_t i = 0; i < nq && c->xfam == UINT32_MAX; i++)
-        if ((qf[i].queueFlags & ~(VkQueueFlags)(VK_QUEUE_SPARSE_BINDING_BIT | VK_QUEUE_PROTECTED_BIT)) ==
-            VK_QUEUE_TRANSFER_BIT && qf[i].queueCount > 0)
+        if ((qf[i].queueFlags &
+             ~(VkQueueFlags)(VK_QUEUE_SPARSE_BINDING_BIT | VK_QUEUE_PROTECTED_BIT)) ==
+                VK_QUEUE_TRANSFER_BIT && qf[i].queueCount > 0)
             c->xfam = i;
     const char *nx = getenv("DAVROS_VK_NO_XFER");
     if (nx && nx[0] == '1') c->xfam = UINT32_MAX;
@@ -450,8 +451,9 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
     }
 
     float prio = 1.0f;
-    VkDeviceQueueCreateInfo qci[2] = { { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, c->qfam, 1, &prio },
-                                       { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, c->xfam, 1, &prio } };
+    VkDeviceQueueCreateInfo qci[2] = {
+        { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, c->qfam, 1, &prio },
+        { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, c->xfam, 1, &prio } };
     VkPhysicalDeviceVulkan12Features f12;
     memset(&f12, 0, sizeof(f12));
     f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -601,8 +603,9 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
     if (c->coopmat) exts[n_ext++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
     if (c->idot) exts[n_ext++] = VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME;
     if (c->fence_fd_ok) exts[n_ext++] = VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME;
-    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &e2, 0, c->xfam != UINT32_MAX ? 2u : 1u, qci,
-                               0, NULL, n_ext, n_ext ? exts : NULL, NULL };
+    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &e2, 0,
+                               c->xfam != UINT32_MAX ? 2u : 1u, qci, 0, NULL, n_ext,
+                               n_ext ? exts : NULL, NULL };
     r = vkCreateDevice(c->phys, &dci, NULL, &c->dev);
     if (r != VK_SUCCESS) { set_err(err, err_cap, "vkCreateDevice failed", r); vkDestroyInstance(c->inst, NULL); free(c); return NULL; }
     vkGetDeviceQueue(c->dev, c->qfam, 0, &c->queue);
@@ -710,7 +713,9 @@ uint32_t vk_shared_bytes(const VkCtx *c) { return c ? c->props.limits.maxCompute
 
 static VkBuf *buf_new(VkCtx *c, size_t bytes, int host_visible, int shared);
 
-VkBuf *vk_buf_new(VkCtx *c, size_t bytes, int host_visible) { return buf_new(c, bytes, host_visible, 0); }
+VkBuf *vk_buf_new(VkCtx *c, size_t bytes, int host_visible) {
+    return buf_new(c, bytes, host_visible, 0);
+}
 
 VkBuf *vk_buf_new_xfer(VkCtx *c, size_t bytes, int host_visible) {
     return buf_new(c, bytes, host_visible, c && c->xqueue != VK_NULL_HANDLE);
@@ -726,7 +731,8 @@ static VkBuf *buf_new(VkCtx *c, size_t bytes, int host_visible, int shared) {
     VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, bytes,
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
         VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-        shared ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE, shared ? 2u : 0u, shared ? fams : NULL };
+        shared ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE, shared ? 2u : 0u,
+        shared ? fams : NULL };
     if (vkCreateBuffer(c->dev, &bci, NULL, &b->buf) != VK_SUCCESS) { free(b); return NULL; }
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(c->dev, b->buf, &req);
@@ -743,7 +749,8 @@ static VkBuf *buf_new(VkCtx *c, size_t bytes, int host_visible, int shared) {
      * (a ReBAR window would put it in VRAM). */
     for (uint32_t i = 0; host_visible == VK_BUF_HOST && mt < 0 && i < c->mem.memoryTypeCount; i++) {
         VkMemoryPropertyFlags f = c->mem.memoryTypes[i].propertyFlags;
-        if ((req.memoryTypeBits & (1u << i)) && (f & want) == want && !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+        if ((req.memoryTypeBits & (1u << i)) && (f & want) == want &&
+            !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
             mt = (int)i;
     }
     if (mt < 0) mt = find_mem(c, req.memoryTypeBits, want);
@@ -908,8 +915,10 @@ static int submit(VkCtx *c) {
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &c->cur, 0, NULL };
     /* After a vk_xfer_after: wait on the device for that copy. */
     const uint64_t wv = c->xwait;
-    const VkPipelineStageFlags wst = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
-    VkTimelineSemaphoreSubmitInfo tsi = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, NULL, 1, &wv, 0, NULL };
+    const VkPipelineStageFlags wst =
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkTimelineSemaphoreSubmitInfo tsi = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, NULL, 1,
+                                          &wv, 0, NULL };
     if (wv) {
         si.pNext = &tsi;
         si.waitSemaphoreCount = 1;
@@ -982,11 +991,13 @@ static void xfer_start(VkCtx *c) {
     vkGetDeviceQueue(c->dev, c->xfam, 0, &c->xqueue);
     VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL,
                                     VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, c->xfam };
-    VkCommandBufferAllocateInfo cai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, VK_NULL_HANDLE,
-                                        VK_COMMAND_BUFFER_LEVEL_PRIMARY, 2 };
-    VkSemaphoreTypeCreateInfo sti = { VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, NULL, VK_SEMAPHORE_TYPE_TIMELINE, 0 };
+    VkCommandBufferAllocateInfo cai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL,
+                                        VK_NULL_HANDLE, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 2 };
+    VkSemaphoreTypeCreateInfo sti = { VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, NULL,
+                                      VK_SEMAPHORE_TYPE_TIMELINE, 0 };
     VkSemaphoreCreateInfo sci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &sti, 0 };
-    int ok = c->xqueue != VK_NULL_HANDLE && vkCreateCommandPool(c->dev, &pci, NULL, &c->xpool) == VK_SUCCESS;
+    int ok = c->xqueue != VK_NULL_HANDLE &&
+             vkCreateCommandPool(c->dev, &pci, NULL, &c->xpool) == VK_SUCCESS;
     cai.commandPool = c->xpool;
     ok = ok && vkAllocateCommandBuffers(c->dev, &cai, c->xcmd) == VK_SUCCESS &&
          vkCreateSemaphore(c->dev, &sci, NULL, &c->xsem) == VK_SUCCESS;
@@ -1013,11 +1024,13 @@ int vk_xfer_copy(VkCtx *c, int slot, const VkBuf *src, VkBuf *dst, size_t bytes)
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL,
                                     VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
     VkBufferCopy rg = { 0, 0, bytes };
-    if (vkResetCommandBuffer(cb, 0) != VK_SUCCESS || vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) return -1;
+    if (vkResetCommandBuffer(cb, 0) != VK_SUCCESS || vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS)
+        return -1;
     vkCmdCopyBuffer(cb, src->buf, dst->buf, 1, &rg);
     if (vkEndCommandBuffer(cb) != VK_SUCCESS) return -1;
     uint64_t v = c->xval + 1;
-    VkTimelineSemaphoreSubmitInfo tsi = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, NULL, 0, NULL, 1, &v };
+    VkTimelineSemaphoreSubmitInfo tsi = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, NULL, 0,
+                                          NULL, 1, &v };
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, &tsi, 0, NULL, NULL, 1, &cb, 1, &c->xsem };
     if (vkQueueSubmit(c->xqueue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) return -1;
     c->xval = v;
@@ -1031,7 +1044,8 @@ int vk_wait_spin(VkCtx *c, long long spin_ns) {
     VkResult r = VK_NOT_READY;
     for (double t0 = now_ns(); r == VK_NOT_READY && now_ns() - t0 < (double)spin_ns;)
         r = vkGetFenceStatus(c->dev, c->fence);
-    if (r == VK_NOT_READY) r = vkWaitForFences(c->dev, 1, &c->fence, VK_TRUE, 60ull * 1000 * 1000 * 1000);
+    if (r == VK_NOT_READY)
+        r = vkWaitForFences(c->dev, 1, &c->fence, VK_TRUE, 60ull * 1000 * 1000 * 1000);
     if (r == VK_SUCCESS) collect_profile(c);
     return r == VK_SUCCESS ? 0 : -1;
 }
