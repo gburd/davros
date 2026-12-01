@@ -229,11 +229,15 @@ struct VkModel {
      * layer's router and experts, put in their device form by the host's
      * threads into one of two host staging buffers while the GPU runs the
      * segment before, then copied into st_dev and run there. */
-    VkBuf *st_host[2], *st_dev;           /* NULL: the part does not stream */
+    VkBuf *st_host[2], *st_dev[2];        /* st_dev[0] NULL: the part does not stream */
     struct StLay *st_lay;                 /* [n_layers]: where a host layer's set sits in them */
     int st_ok;                            /* the part may stream (stream_wanted) */
+    int st_xfer;                          /* two device buffers and a transfer queue: copies overlap compute */
     int st_on;                            /* the step being recorded streams */
-    int st_buf;                           /* the segment starts with the FFN staged in st_host[st_buf] (-1: no) */
+    /* The segment being recorded opens with the FFN of the set in
+     * st_dev[st_lead] (-1: it does not), copied in first from
+     * st_host[st_copy] on the compute queue (-1: it is there already). */
+    int st_lead, st_copy;
     size_t device_bytes;
 };
 
@@ -823,7 +827,7 @@ void vk_model_free(VkModel *m) {
                     m->att, m->attn_part, m->hb, m->hb2, m->logits, m->logits_host, m->hidden_host,
                     m->meta, m->xq, m->rlog, m->pick, m->wgt, m->eid, m->exr, m->eer, m->eofs,
                     m->eh, m->eh2, m->ey, m->xr, m->trh, m->kcs, m->vcs, m->st_host[0], m->st_host[1],
-                    m->st_dev };
+                    m->st_dev[0], m->st_dev[1] };
     for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
     free(m->st_lay);
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm,
@@ -1107,7 +1111,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     m->p_qk_norm = vk_pipe_new(vk, VKS_QK_NORM, VKS_QK_NORM_LEN, (uint32_t)sizeof(PQkNorm), local, 1);
     vk_pipe_set_name(m->p_qk_norm, "qk_norm");
     m->gpu_moe = gpu_experts(m, l0, l1);
-    m->st_buf = -1;
+    m->st_lead = m->st_copy = -1;
     /* Streaming runs the host layers' experts with the GPU's MoE kernels:
      * the model must be one whose experts the GPU could hold. */
     m->st_ok = stream_wanted(m, mc && mc->is_moe ? moe_supported(cfg, w, mc, NULL) : "not MoE");
@@ -1645,7 +1649,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
     float scale = 1.0f / sqrtf((float)m->hd);
     *stop = -1;
     m->trh_used = 0;
-    if (m->st_buf >= 0) {
+    if (m->st_lead >= 0) {
         /* A streamed step's later segment: x stays on the device, and the
          * segment opens with host layer `from`'s FFN, whose attention the
          * segment before ran. */
@@ -1931,12 +1935,13 @@ static void stream_fill(VkModel *m, int i, int b) {
     m->host->par(m->host->ud, stream_fill_task, &f, m->ne + 1);
 }
 
-/* Records part layer i's FFN from the set staged in st_host[st_buf]: the
- * copy into st_dev, the norm, and the GPU's MoE layer on it. */
+/* Records part layer i's FFN from the set in st_dev[st_lead] (copied in
+ * from st_host[st_copy] first, unless st_copy is -1): the norm and the
+ * GPU's MoE layer on it. */
 static void record_stream_ffn(VkModel *m, const Layer *y, int i, int n) {
     const StLay *sl = &m->st_lay[i];
-    uint64_t base = vk_buf_addr(m->st_dev);
-    vk_copy(m->vk, m->st_host[m->st_buf], 0, m->st_dev, 0, sl->bytes);
+    uint64_t base = vk_buf_addr(m->st_dev[m->st_lead]);
+    if (m->st_copy >= 0) vk_copy(m->vk, m->st_host[m->st_copy], 0, m->st_dev[m->st_lead], 0, sl->bytes);
     PRms pf = { vk_buf_addr(m->x), vk_buf_addr(y->rms_ffn), vk_buf_addr(m->xb), (uint32_t)m->dim, (uint32_t)n,
                 m->cfg->rms_norm_eps };
     vk_dispatch(m->vk, m->p_rms, &pf, (uint32_t)n, 1, 1);
@@ -1945,32 +1950,65 @@ static void record_stream_ffn(VkModel *m, const Layer *y, int i, int n) {
     record_moe_set(m, &es, n);
 }
 
-/* A streamed step: the segments as forward_split cuts them, each from the
- * FFN of the host layer it starts at to the next host layer's attention.
- * While the segment that ends at host layer h runs on the GPU, the host
- * fills h's set into staging buffer b, which the next segment copies; the
- * segment running meanwhile copied the other buffer, and the thread waits
- * for each segment before the next, so a buffer is never refilled while a
- * copy reads it. The last segment is submitted as any step. */
+/* The first host layer at or after part layer i, or -1. */
+static int next_host_layer(const VkModel *m, int i) {
+    for (; i < m->n_layers; i++)
+        if (host_layer(m->host->layers, m->l0 + i)) return i;
+    return -1;
+}
+
+/* A streamed step: the segments as forward_split cuts them, segment k
+ * from the FFN of host layer h(k-1) to the attention of h(k), x staying
+ * on the device.
+ * Serial (one device buffer, or no transfer queue): while segment k runs
+ * the host fills h(k)'s set into st_host[k & 1], and segment k + 1 copies
+ * it to st_dev[0] before its FFN.
+ * Overlapped (st_xfer): the host fills one layer ahead, and h(k)'s set
+ * crosses PCIe on the transfer queue into st_dev[k & 1] while segment k
+ * computes; segment k + 1 waits on the device for that copy. A device
+ * buffer is written only after the segment that read it finished, and a
+ * staging buffer refilled only after its copy finished.
+ * The thread waits for each segment before the next; the last segment is
+ * submitted as any step. */
 static int forward_streamed(VkModel *m, int n, const unsigned char *want, int split, int chunk,
                             uint64_t pos_addr, uint64_t slot_addr, int *fence_fd) {
-    int from = 0, stop = -1, nw = n, b = 0;
+    int from = 0, stop = -1, nw = n, k = 0, ovl = m->st_xfer;
+    if (ovl) {
+        int h0 = next_host_layer(m, 0);
+        if (h0 >= 0) {
+            if (vk_xfer_wait(m->vk, 0) != 0) return -1;
+            stream_fill(m, h0, 0);
+        }
+    }
     m->st_on = 1;
     for (;;) {
         if (vk_begin(m->vk) != 0) break;
         nw = record_step(m, n, want, split, chunk, pos_addr, slot_addr, from, &stop);
+        if (ovl && k > 0) vk_xfer_after(m->vk, (k - 1) & 1);
         if (stop < 0) break;
         if (vk_submit_nowait(m->vk) != 0) break;
-        stream_fill(m, stop, b);
+        int b = k & 1;
+        if (ovl) {
+            /* stop's set is in st_host[b]; fill the next one meanwhile. */
+            if (vk_xfer_copy(m->vk, b, m->st_host[b], m->st_dev[b], m->st_lay[stop].bytes) != 0) break;
+            int nx = next_host_layer(m, stop + 1);
+            if (nx >= 0) {
+                if (vk_xfer_wait(m->vk, 1 - b) != 0) break;
+                stream_fill(m, nx, 1 - b);
+            }
+        } else {
+            stream_fill(m, stop, b);
+        }
         if (vk_wait_spin(m->vk, STREAM_SPIN_NS) != 0) break;
-        m->st_buf = b;
-        b = 1 - b;
+        m->st_lead = ovl ? b : 0;
+        m->st_copy = ovl ? -1 : b;
         from = stop;
+        k++;
     }
     m->st_on = 0;
     int ok = stop < 0;
     if (ok && vk_submit_async(m->vk, fence_fd) != 0) ok = 0;
-    m->st_buf = -1;
+    m->st_lead = m->st_copy = -1;
     if (!ok) return -1;
     m->pending_nw = nw;
     m->pending_fd = *fence_fd >= 0;
@@ -1988,15 +2026,22 @@ static void probe_rows_fill(float *x, int n, int dim) {
     }
 }
 
-/* The copy of part layer i's set from st_host[0] to the device alone, the
- * best of 3: the PCIe rate the streamed steps get. Seconds, 0 on failure. */
+/* The copy of part layer i's set from st_host[0] into st_dev[0] alone, on
+ * the queue the streamed steps copy on, the best of 3: the PCIe rate they
+ * get. Seconds, 0 on failure. */
 static double probe_copy(VkModel *m, int i) {
     double best = 0;
     for (int k = 0; k < 3; k++) {
-        if (vk_begin(m->vk) != 0) return 0;
         double t0 = vk_now_ns();
-        vk_copy(m->vk, m->st_host[0], 0, m->st_dev, 0, m->st_lay[i].bytes);
-        if (vk_submit_wait_spin(m->vk, STREAM_SPIN_NS) != 0) return 0;
+        if (m->st_xfer) {
+            if (vk_xfer_copy(m->vk, 0, m->st_host[0], m->st_dev[0], m->st_lay[i].bytes) != 0 ||
+                vk_xfer_wait(m->vk, 0) != 0)
+                return 0;
+        } else {
+            if (vk_begin(m->vk) != 0) return 0;
+            vk_copy(m->vk, m->st_host[0], 0, m->st_dev[0], 0, m->st_lay[i].bytes);
+            if (vk_submit_wait_spin(m->vk, STREAM_SPIN_NS) != 0) return 0;
+        }
         double t = (vk_now_ns() - t0) * 1e-9;
         if (best == 0 || t < best) best = t;
     }
@@ -2004,9 +2049,10 @@ static double probe_copy(VkModel *m, int i) {
 }
 
 /* One host layer i's FFN for n rows of x, the best of `rounds` after a
- * warm-up: on the host (*tc, DvHostFfn.run) and streamed (*tf the fill of
- * a staging buffer on the host's threads, *tg the copy and the GPU's MoE
- * layer). Seconds; 0 when a run failed. */
+ * warm-up: on the host (*tc, DvHostFfn.run), the fill of a staging buffer
+ * on the host's threads (*tf), and the GPU's MoE layer on the set already
+ * in st_dev[0] (*tg; probe_copy put it there). Seconds; 0 when a run
+ * failed. */
 static void probe_layer(VkModel *m, int i, const float *x, float *xc, int n, int rounds, double *tc, double *tf,
                         double *tg) {
     size_t bytes = (size_t)n * (size_t)m->dim * 4;
@@ -2024,9 +2070,10 @@ static void probe_layer(VkModel *m, int i, const float *x, float *xc, int n, int
             t0 = vk_now_ns();
             vk_copy(m->vk, m->meta, 0, m->x, 0, bytes);
             vk_barrier(m->vk);
-            m->st_buf = 0;
+            m->st_lead = 0;
+            m->st_copy = -1;
             record_stream_ffn(m, &m->L[i], i, n);
-            m->st_buf = -1;
+            m->st_lead = m->st_copy = -1;
             if (vk_submit_wait_spin(m->vk, STREAM_SPIN_NS) == 0) g = (vk_now_ns() - t0) * 1e-9;
         }
         if (k == 0) continue;   /* the warm-up: pipelines, clocks, page cache */
@@ -2038,18 +2085,20 @@ static void probe_layer(VkModel *m, int i, const float *x, float *xc, int n, int
 
 /* Where streaming starts to pay (the host's *stream_rows was -1): the
  * first host layer's FFN at 8, 16, 32, ... rows up to max_rows, on the
- * host against streamed. In a streamed step the fill of a layer runs on
- * the host while the GPU copies and runs the one before, so a streamed
- * layer costs max(fill, copy + GPU) once the steps are under way. Returns
- * the smallest row count from which that is below the host's time at
- * every count measured, or 0 (never). About 1 s for Qwen3-30B-A3B on an
+ * host against streamed. In a streamed step the host fills one layer's
+ * set while the GPU works, so once the steps are under way a streamed
+ * layer costs max(fill, copy, GPU) when the copies run on the transfer
+ * queue beside compute, max(fill, copy + GPU) when they run in turn.
+ * Returns the smallest row count from which that is below the host's time
+ * at every count measured, or 0 (never). About 1 s for Qwen3-30B-A3B on an
  * RTX 3070 Ti. */
 static int stream_probe(VkModel *m) {
     int i = 0, from = 0;
     while (i < m->n_layers && !host_layer(m->host->layers, m->l0 + i)) i++;
     float *x = (float *)malloc((size_t)m->max_rows * (size_t)m->dim * 4);
     float *xc = (float *)malloc((size_t)m->max_rows * (size_t)m->dim * 4);
-    if (i < m->n_layers && x && xc) {
+    double tcp = i < m->n_layers ? (stream_fill(m, i, 0), probe_copy(m, i)) : 0;
+    if (i < m->n_layers && x && xc && tcp > 0) {
         probe_rows_fill(x, m->max_rows, m->dim);
         char line[512];
         int len = snprintf(line, sizeof(line), "[moe-split] a prompt step's expert layer, ms on the CPU / streamed to the GPU:");
@@ -2057,7 +2106,7 @@ static int stream_probe(VkModel *m) {
             int r = n < m->max_rows ? n : m->max_rows;
             double tc, tf, tg;
             probe_layer(m, i, x, xc, r, 2, &tc, &tf, &tg);
-            double ts = tf > tg ? tf : tg;
+            double gpu = m->st_xfer ? (tcp > tg ? tcp : tg) : tcp + tg, ts = tf > gpu ? tf : gpu;
             if (len > 0 && (size_t)len < sizeof(line))
                 len += snprintf(line + len, sizeof(line) - (size_t)len, " %d rows %.1f/%.1f (fill %.1f, GPU %.1f)", r,
                                 tc * 1e3, ts * 1e3, tf * 1e3, tg * 1e3);
@@ -2065,9 +2114,9 @@ static int stream_probe(VkModel *m) {
             else from = 0;
             if (r == m->max_rows) break;
         }
-        double tcp = probe_copy(m, i);
-        printf("%s; the copy alone %.1f ms (%.1f GB/s); streaming from %d rows%s\n", line, tcp * 1e3,
-               tcp > 0 ? (double)m->st_lay[i].bytes / tcp / 1e9 : 0.0, from, from ? "" : " (never)");
+        printf("%s; the copy %.1f ms (%.1f GB/s%s); streaming from %d rows%s\n", line, tcp * 1e3,
+               (double)m->st_lay[i].bytes / tcp / 1e9, m->st_xfer ? ", beside compute" : ", in turn with compute",
+               from, from ? "" : " (never)");
     }
     free(x);
     free(xc);
@@ -2089,25 +2138,30 @@ static int stream_setup(VkModel *m) {
             m->st_lay[i] = stream_layout(m, m->l0 + i);
             if (m->st_lay[i].bytes > big) big = m->st_lay[i].bytes;
         }
-    m->st_host[0] = vk_buf_new(m->vk, big, VK_BUF_HOST);
-    m->st_host[1] = vk_buf_new(m->vk, big, VK_BUF_HOST);
-    m->st_dev = vk_buf_new(m->vk, big, 0);
-    if (!m->st_host[0] || !m->st_host[1] || !m->st_dev || !vk_buf_map(m->st_host[0]) || !vk_buf_map(m->st_host[1])) {
+    m->st_host[0] = vk_buf_new_xfer(m->vk, big, VK_BUF_HOST);
+    m->st_host[1] = vk_buf_new_xfer(m->vk, big, VK_BUF_HOST);
+    m->st_dev[0] = vk_buf_new_xfer(m->vk, big, 0);
+    if (!m->st_host[0] || !m->st_host[1] || !m->st_dev[0] || !vk_buf_map(m->st_host[0]) || !vk_buf_map(m->st_host[1])) {
         fprintf(stderr, "[moe-split] no room for the streamed prompt steps' buffers (%.0f MB on the device, "
                 "%.0f MB of host RAM): prompts run the experts on the CPU\n", (double)big / 1e6,
                 2.0 * (double)big / 1e6);
         for (int k = 0; k < 2; k++) { vk_buf_free(m->vk, m->st_host[k]); m->st_host[k] = NULL; }
-        vk_buf_free(m->vk, m->st_dev);
-        m->st_dev = NULL;
+        vk_buf_free(m->vk, m->st_dev[0]);
+        m->st_dev[0] = NULL;
         return 0;
     }
     m->device_bytes += big;
+    /* A second device buffer lets a copy run beside the compute that reads
+     * the first: only with a transfer queue, and only if it fits. */
+    if (vk_has_xfer(m->vk)) m->st_dev[1] = vk_buf_new_xfer(m->vk, big, 0);
+    m->st_xfer = m->st_dev[1] != NULL;
+    if (m->st_xfer) m->device_bytes += big;
     return *m->host->stream_rows < 0 ? stream_probe(m) : *m->host->stream_rows;
 }
 
 /* The row count from which a step streams now (0: never). */
 static int stream_at(const VkModel *m) {
-    if (!m->st_dev) return 0;
+    if (!m->st_dev[0]) return 0;
     int r = *m->host->stream_rows;
     return r > 0 ? r : 0;
 }

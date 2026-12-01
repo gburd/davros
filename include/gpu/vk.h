@@ -139,6 +139,22 @@ int  vk_wait_spin(VkCtx *c, long long spin_ns);
 /* The monotonic clock in ns (the module links nothing of libxtc). */
 double vk_now_ns(void);
 
+/* A dedicated transfer queue (2026-11-30): copies that run while the
+ * compute queue works, on devices with a transfer-only queue family
+ * (NVIDIA's copy engines) and timeline semaphores; DAVROS_VK_NO_XFER=1
+ * turns it off. Two copy slots. Buffers both queues use come from
+ * vk_buf_new_xfer (as vk_buf_new without a transfer queue). */
+int    vk_has_xfer(const VkCtx *c);
+VkBuf *vk_buf_new_xfer(VkCtx *c, size_t bytes, int host_visible);
+/* Submits a copy of bytes from src to dst on the transfer queue in slot
+ * (0 or 1), after the slot's previous copy finished. 0, or -1 (no
+ * transfer queue, or a failure). */
+int    vk_xfer_copy(VkCtx *c, int slot, const VkBuf *src, VkBuf *dst, size_t bytes);
+/* Waits on the host for slot's last copy (before its source is rewritten). */
+int    vk_xfer_wait(VkCtx *c, int slot);
+/* The next compute submit waits on the device for slot's last copy. */
+void   vk_xfer_after(VkCtx *c, int slot);
+
 /* Submit without waiting (2026-11-12). With SYNC_FD fence export
  * (vk_has_fence_fd) *fence_fd is a sync_file that becomes readable when the
  * work is done; the caller owns it (close it after the wait) and calls
