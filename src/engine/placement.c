@@ -166,6 +166,25 @@ int placement_fit_ctx(const PlacementDevFit *d, int n, int slots, int want, int 
     }
 }
 
+int placement_moe_cpu_layers(double room, double rest, const double *layer_bytes, int n, double kv_bytes,
+                             double extra) {
+    double need = rest + kv_bytes + extra;
+    for (int l = 0; l < n; l++) need += layer_bytes[l];
+    int cpu = 0;
+    for (int l = 0; l < n && need > room; l++) {
+        need -= layer_bytes[l];
+        cpu = l + 1;
+    }
+    return need > room ? n : cpu;
+}
+
+int placement_split_rows(int stream_from, int slots) {
+    int r = stream_from > 0 ? 2 * stream_from : PLACEMENT_SPLIT_ROWS_MIN;
+    if (r < PLACEMENT_SPLIT_ROWS_MIN) r = PLACEMENT_SPLIT_ROWS_MIN;
+    if (r > PLACEMENT_SPLIT_ROWS_MAX) r = PLACEMENT_SPLIT_ROWS_MAX;
+    return r < slots ? slots : r;
+}
+
 int placement_more_rounds(const PlacementCmp *c) {
     return c->a >= 0 && fabs(c->gain - c->need) < PLACEMENT_MORE_MADS * c->spread + PLACEMENT_MORE_SLACK;
 }

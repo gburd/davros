@@ -222,6 +222,28 @@ typedef struct {
  * even min(step, want) fits. */
 int placement_fit_ctx(const PlacementDevFit *d, int n, int slots, int want, int step);
 
+/* The MoE split's auto fit (2026-11-30): the fewest leading MoE layers
+ * whose experts stay on the host so that the rest of the model (`rest`:
+ * the file less every layer's experts), the other layers' experts
+ * (layer_bytes[l]; 0 for a layer without routed experts), the KV of
+ * `slots` x ctx positions and `extra` bytes of scratch fit room. Returns
+ * that count, or n when not even every layer's experts on the host fit.
+ * The leading layers go first (llama.cpp's --n-cpu-moe rule). */
+int placement_moe_cpu_layers(double room, double rest, const double *layer_bytes, int n, double kv_bytes,
+                             double extra);
+
+/* The rows a MoE split's step takes when --parallel-batch is not given:
+ * twice the row count from which its prompt steps stream their experts to
+ * the GPU (stream_from; 0: they do not), so a prompt chunk is past the
+ * crossover with room, within [PLACEMENT_SPLIT_ROWS_MIN,
+ * PLACEMENT_SPLIT_ROWS_MAX], and at least slots. 1024-row steps cost
+ * about 1 GB of device scratch for Qwen3-30B-A3B and stalled the decode
+ * rows sharing them (floki, 2026-11-30: inter-token p99 at 16 requests 3.5
+ * s against 1.4 s at 512). */
+#define PLACEMENT_SPLIT_ROWS_MIN 256
+#define PLACEMENT_SPLIT_ROWS_MAX 512
+int placement_split_rows(int stream_from, int slots);
+
 /* Probe rounds auto takes at a cold start (device_setup's plan_fit). */
 #define PLACEMENT_PROBE_ROUNDS 3
 

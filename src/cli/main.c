@@ -1588,6 +1588,7 @@ int main(int argc, char **argv) {
         api_ctx.server_config.queue_size = args.queue_size;
         api_ctx.server_config.queue_timeout_s = args.queue_timeout_s;
         api_ctx.server_config.parallel = args.parallel;
+        int batch_given = args.parallel_batch > 0;
         args.parallel_batch = args_batch_tokens(&args);
         api_ctx.server_config.parallel_batch = args.parallel_batch;
         api_ctx.server_config.max_seqs = args.max_seqs;
@@ -1648,7 +1649,7 @@ int main(int argc, char **argv) {
                               : src ? src_model_id(src) : kv_disk_file_id(mf.data, mf.size, 4096);
             DeviceSetupOptions dso = { args.device, args.gpu_layers, args.gpu_attention, args.model_path, slots,
                                        args.parallel_batch > slots ? args.parallel_batch : slots,
-                                       args.placement, args.placement_reprobe, model_id, tp->num_threads,
+                                       batch_given, args.placement, args.placement_reprobe, model_id, tp->num_threads,
                                        args.gpu_layer_list, args.gpu_layer_n, args.gpu_layers_str,
                                        args.isolate_engine, &loaded_cfg, simd_forced,
                                        args.tensor_parallel, args.cpu_moe };

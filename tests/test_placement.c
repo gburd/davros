@@ -641,6 +641,32 @@ static void test_heap_room(void) {
     TEST_ASSERT_EQ(placement_fit_positions(1e9, 2e9, kv, 1, 4096, 256), 0, "weights alone over the room: 0");
 }
 
+/* The MoE split's auto fit and rows. Qwen3-30B-A3B Q4_K_M on an RTX 3070
+ * Ti Laptop (8.07 GB free, 2026-11-30): 1.0 GB besides the experts, 48
+ * layers of 340 or 392 MB of experts, 16 requests of 1024 positions of
+ * F16 KV (1.61 GB), in 85% of it. With nothing else counted, 11 layers'
+ * experts fit on the GPU (37 on the host); a part with 12 held 7.94 GB with
+ * half the context. With 1.33 GB of step scratch and two 393 MB stream
+ * buffers besides, 5. */
+static void test_moe_cpu_layers(void) {
+    double lb[48];
+    for (int l = 0; l < 48; l++) lb[l] = l % 2 ? 391.6e6 : 339.7e6;
+    double room = 0.85 * 8.07e9, kv = 16.0 * 1024 * 98304;
+    TEST_ASSERT_EQ(placement_moe_cpu_layers(room, 1.0e9, lb, 48, kv, 0), 37, "no scratch: 11 layers on the GPU");
+    TEST_ASSERT_EQ(placement_moe_cpu_layers(room, 1.0e9, lb, 48, kv, 1.33e9 + 2 * 393e6), 43,
+                   "scratch and stream buffers: 5 layers on the GPU");
+    TEST_ASSERT_EQ(placement_moe_cpu_layers(1e9, 2e9, lb, 48, 0, 0), 48, "nothing fits: every layer on the host");
+    TEST_ASSERT_EQ(placement_moe_cpu_layers(1e12, 1e9, lb, 48, kv, 0), 0, "everything fits: none on the host");
+    double dense_first[4] = { 0, 5e8, 5e8, 5e8 };
+    TEST_ASSERT_EQ(placement_moe_cpu_layers(1.1e9, 0, dense_first, 4, 0, 0), 2,
+                   "a leading dense layer counts toward the leading layers");
+    TEST_ASSERT_EQ(placement_split_rows(256, 16), 512, "crossover 256: 512 rows");
+    TEST_ASSERT_EQ(placement_split_rows(512, 16), 512, "crossover 512: capped at 512");
+    TEST_ASSERT_EQ(placement_split_rows(64, 16), 256, "crossover 64: at least 256");
+    TEST_ASSERT_EQ(placement_split_rows(0, 16), 256, "no streaming: 256");
+    TEST_ASSERT_EQ(placement_split_rows(0, 600), 600, "more slots than rows: a row each");
+}
+
 /* Several devices (5.6): arnold-like numbers, per layer of SmolLM2-1.7B
  * at 4 rows: the GTX 1050 Ti on NVK 9 ms a layer + 20 ms, the UHD 630
  * 14 ms + 10 ms, the CPU 3 ms + 2 ms. */
@@ -780,5 +806,6 @@ int main(void) {
     RUN_TEST(test_pick_fit);
     RUN_TEST(test_pick_layers_at);
     RUN_TEST(test_pick_data);
+    RUN_TEST(test_moe_cpu_layers);
     TEST_SUMMARY();
 }

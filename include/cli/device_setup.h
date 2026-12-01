@@ -20,6 +20,7 @@ typedef struct {
     const char *model_path;     /* the model file (its size estimates the weights) */
     int         slots;          /* --parallel */
     int         rows;           /* rows per step */
+    int         rows_given;     /* --parallel-batch was given (else the MoE split picks its rows) */
     const char *placement;      /* --placement auto|single|data|layers (NULL = auto) */
     int         reprobe;        /* --placement-reprobe: measure again, replace the cached decision */
     uint64_t    model_id;       /* the model's content identity (placement cache key; 0: no cache) */

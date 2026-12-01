@@ -8,6 +8,9 @@
 #   - /v1/config features.placement.moe_cpu_layers is the layer count, and
 #     the [GPU] line announces the split;
 #   - --n-cpu-moe N (half the layers): the same reply, moe_cpu_layers N;
+#   - without --parallel-batch the split picks its step rows from where its
+#     prompt steps stream (a [moe-split] line, /v1/config parallel_batch);
+#     --parallel-batch 48 keeps 48;
 #   - --cpu-moe without a GPU --device is refused at start.
 # The reference is the GPU alone, not the CPU: the split runs the GPU's
 # attention kernels, so on a near tie its text follows the GPU's (the
@@ -61,6 +64,11 @@ ask() {   # -> reply text (greedy, 24 tokens)
         python3 -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["text"], end="")' 2>/dev/null
 }
 
+batch() {   # -> /v1/config features.parallel.batch_tokens
+    curl -s "http://127.0.0.1:$PORT/v1/config" |
+        python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["parallel"]["batch_tokens"])'
+}
+
 placement() {   # -> "moe_cpu_layers gpu_layers"
     curl -s "http://127.0.0.1:$PORT/v1/config" |
         python3 -c 'import json,sys; p=json.load(sys.stdin)["features"]["placement"]; print(p["moe_cpu_layers"], p["gpu_layers"])'
@@ -80,7 +88,14 @@ half=$((n_layers / 2))
 if start_server --device "$DEV" --cpu-moe; then
     got=$(ask)
     pl=$(placement)
+    pb=$(batch)
     stop_server
+    rows=$(sed -n 's/^\[moe-split\] steps of up to \([0-9]*\) rows.*/\1/p' "$TMP/server.log")
+    if [ -n "$rows" ] && [ "$rows" = "$pb" ] && [ "$rows" -ge 256 ] && [ "$rows" -le 512 ]; then
+        pass "--cpu-moe without --parallel-batch: steps of $rows rows (/v1/config $pb)"
+    else
+        fail "split step rows: log '$rows', /v1/config '$pb'"
+    fi
     case "$got" in
         *Paris*) pass "--cpu-moe: the golden prompt names Paris" ;;
         *) fail "--cpu-moe reply: $got" ;;
@@ -98,10 +113,16 @@ else
     fail "--cpu-moe server never became ready: $(tail -3 "$TMP/server.log")"
 fi
 
-if start_server --device "$DEV" --n-cpu-moe "$half"; then
+if start_server --device "$DEV" --n-cpu-moe "$half" --parallel-batch 48; then
     got=$(ask)
     pl=$(placement)
+    pb=$(batch)
     stop_server
+    if [ "$pb" = 48 ] && ! grep -q "^\[moe-split\] steps of up to" "$TMP/server.log"; then
+        pass "--parallel-batch 48 is kept"
+    else
+        fail "--parallel-batch 48: /v1/config '$pb'"
+    fi
     if [ "$got" = "$ref" ]; then pass "--n-cpu-moe $half: the reply equals the GPU server's"
     else fail "--n-cpu-moe $half reply differs"; echo "    gpu:   $ref"; echo "    split: $got"; fi
     if [ "$pl" = "$half $n_layers" ]; then pass "--n-cpu-moe $half: moe_cpu_layers $half"

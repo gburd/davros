@@ -1085,23 +1085,83 @@ static double expert_bytes(const Config *cfg, const TransformerWeights *w, const
     return per * (2.0 * gguf_type_bpe((GGUFType)t13) + gguf_type_bpe((GGUFType)t2));
 }
 
+/* Layer l's routed experts and router as a GPU part holds them: the
+ * file's bytes, Q6_K in its split form (212 bytes a block for 210), and the
+ * F32 router. 0 for a layer without routed experts. */
+static double expert_dev_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int l) {
+    if (!moe_layer_is_moe(mc, l)) return 0;
+    int t[2] = { w->expert_w13_quant_per_layer ? w->expert_w13_quant_per_layer[l] : w->expert_w13_quant_type,
+                 w->expert_w2_quant_per_layer ? w->expert_w2_quant_per_layer[l] : w->expert_w2_quant_type };
+    double bpe[2];
+    for (int i = 0; i < 2; i++)
+        bpe[i] = t[i] == GGUF_TYPE_Q6_K ? 212.0 / 256.0 : gguf_type_bpe((GGUFType)t[i]);
+    double per = (double)cfg->dim * (double)mc->expert_hidden_dim * (double)mc->num_experts;
+    return per * (2.0 * bpe[0] + bpe[1]) + (double)mc->num_experts * cfg->dim * 4.0;
+}
+
+/* The share of the device's free bytes a MoE split's part may take. Its
+ * other bytes are measured (moe_split_fixed), not estimated from the file,
+ * so the margin is the driver's, not placement_heap_room's 15%: on the RTX
+ * 3070 Ti a part of 7.92 GB of 8.07 free allocated and served. */
+#define MOE_SPLIT_ROOM 0.97
+
+/* What a MoE split's part on gd holds besides its own layers' experts and
+ * its KV, measured rather than estimated: a part with every layer's
+ * experts on the host, one slot of 256 positions and `rows` rows a step
+ * (its streamed prompt steps' buffers made, their crossover not measured)
+ * is made and freed, and its bytes are the drop in the device's free bytes
+ * (its part_memory where the device does not say, and on a device whose
+ * memory is host RAM, where the budget does not follow allocations), less
+ * its KV. So the
+ * reserve is whatever the backend allocates for the weights it keeps and
+ * its step buffers: the classifier, attention, the logits and attention
+ * scratch for `rows` rows, the stream buffers (sized by the largest
+ * layer's experts, which is at least what the real part's are). 0 when the
+ * part cannot be made (reason in err). */
+static double moe_split_fixed(const DvBackendOps *ops, DvDevice *gd, const Config *cfg, const TransformerWeights *w,
+                              const MoEConfig *mc, ThreadPool *tp, int rows, char *err, size_t err_cap) {
+    int n = cfg->n_layers;
+    HostFfn h;
+    if (host_ffn_init(&h, cfg, w, mc, tp, rows, n) != 0) {
+        snprintf(err, err_cap, "out of memory for the MoE split's scratch");
+        return 0;
+    }
+    if (h.stream_rows != 0) h.stream_rows = 1;   /* the buffers, not the measurement */
+    DvPartSpec spec = { 0, n, 1, 256, rows, mc, &h.ffn };
+    size_t free0 = dv_device_free(ops, gd);
+    DvPart *p = ops->part_create(gd, cfg, w, &spec, err, err_cap);
+    size_t free1 = dv_device_free(ops, gd);
+    double fixed = 0;
+    if (p) {
+        double mem = (double)ops->part_memory(p);
+        double delta = free0 > free1 ? (double)(free0 - free1) : 0;
+        if (dv_device_host_memory(ops, gd) || delta <= 0 || delta > 2 * mem) delta = mem;
+        fixed = delta - 256.0 * (double)ops->kv_bytes_per_pos(gd, cfg, mc, 0, n);
+        printf("[moe-split] the part's own bytes at %d rows a step: %.2f GB (device free before %.2f GB, after "
+               "%.2f; part_memory %.2f)\n", rows, fixed / 1e9, (double)free0 / 1e9, (double)free1 / 1e9, mem / 1e9);
+        ops->part_free(p);
+    }
+    host_ffn_free(&h);
+    return fixed > 0 ? fixed : 0;
+}
+
 /* The MoE split's CPU layer count for a model whose routed experts the
  * GPU can also run (Vulkan): the fewest leading layers whose experts stay
- * on the host so that the rest of the file (every layer's attention, the
- * other layers' experts, the head: file bytes estimate what the GPU holds)
- * and the KV of `slots` x ctx_len positions fit in 85% of the device's
- * room; the layer count when no layer's experts fit. */
+ * on the host so that the part's own bytes (fixed, moe_split_fixed), the
+ * other layers' experts and the KV of `slots` x ctx_len positions fit
+ * MOE_SPLIT_ROOM of the device's room (placement_moe_cpu_layers); the
+ * layer count when no layer's experts fit. */
 static int moe_split_fit(const DvBackendOps *ops, DvDevice *gd, const Config *cfg, const TransformerWeights *w,
-                         const MoEConfig *mc, int slots, int ctx_len, double file) {
-    int n = cfg->n_layers, cpu = 0;
-    double room = (double)device_room(ops, gd) * 0.85 -
-                  (double)slots * ctx_len * (double)ops->kv_bytes_per_pos(gd, cfg, mc, 0, n);
-    for (int l = 0; l < n && file > room; l++) {
-        if (!moe_layer_is_moe(mc, l)) continue;
-        file -= expert_bytes(cfg, w, mc, l);
-        cpu = l + 1;
-    }
-    return file > room ? n : cpu;
+                         const MoEConfig *mc, int slots, int ctx_len, double fixed) {
+    int n = cfg->n_layers;
+    double *lb = (double *)calloc((size_t)n, sizeof(double));
+    if (!lb) return n;
+    for (int l = 0; l < n; l++) lb[l] = expert_dev_bytes(cfg, w, mc, l);
+    double room = (double)device_room(ops, gd) * MOE_SPLIT_ROOM;
+    double kv = (double)slots * ctx_len * (double)ops->kv_bytes_per_pos(gd, cfg, mc, 0, n);
+    int cpu = placement_moe_cpu_layers(room, fixed, lb, n, kv, 0);
+    free(lb);
+    return cpu;
 }
 
 /* The MoE split (ROADMAP 5.4, docs/design/moe-split.md): one GPU part
@@ -1116,29 +1176,53 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
                            const TransformerWeights *w, const MoEConfig *mc, ThreadPool *tp, int max_seq,
                            const DeviceSetupOptions *o, int cpu, int grow) {
     int n = cfg->n_layers, ctx_len = 0;
+    /* Without --parallel-batch the part takes steps of up to
+     * PLACEMENT_SPLIT_ROWS_MAX rows, and the server's step rows are set
+     * below from where its prompt steps start to stream. */
+    int rows = o->rows_given ? o->rows : PLACEMENT_SPLIT_ROWS_MAX;
+    if (rows < o->slots) rows = o->slots;
     size_t dev = device_room(ops, gd), per_pos = ops->kv_bytes_per_pos(gd, cfg, mc, 0, n);
     double host = 0;
     DvPart *p = NULL;
     char err[256] = "";
+    double fixed = moe_split_fixed(ops, gd, cfg, w, mc, tp, rows, err, sizeof(err));
+    if (fixed <= 0) {
+        fprintf(stderr, "Error: --device %s (%s): the MoE split's part: %s\n", o->device, ops->device_name(gd), err);
+        ops->close(gd);
+        return -1;
+    }
+    /* auto with a device that runs experts: as many layers' experts on it
+     * as fit beside the part's own bytes and 1024 positions a request. */
+    if (cpu < 0) {
+        cpu = moe_split_fit(ops, gd, cfg, w, mc, o->slots, max_seq < 1024 ? max_seq : 1024, fixed);
+        if (cpu >= n)
+            printf("[placement] auto: %s does not hold the MoE model whole: the MoE split, every layer's routed "
+                   "experts on the CPU\n", ops->device_name(gd));
+        else
+            printf("[placement] auto: %s does not hold the MoE model whole: the MoE split, the routed experts of "
+                   "the first %d layers on the CPU\n", ops->device_name(gd), cpu);
+    }
     for (;;) {
-        if (host_ffn_init(&ctx->moe_split, cfg, w, mc, tp, o->rows, cpu) != 0) {
+        if (host_ffn_init(&ctx->moe_split, cfg, w, mc, tp, rows, cpu) != 0) {
             snprintf(err, sizeof(err), "out of memory for the MoE split's scratch");
             break;
         }
         ctx->moe_split_n = host_ffn_count(&ctx->moe_split);
         host = 0;
-        for (int l = 0; l < n; l++)
+        double weights = fixed;
+        for (int l = 0; l < n; l++) {
             if (ctx->moe_split.layers[l]) host += expert_bytes(cfg, w, mc, l);
-        size_t weights = (size_t)((double)file_bytes(o->model_path) - host);
-        ctx_len = fit_context(dev, weights, per_pos, o->slots, max_seq);
+            else weights += expert_dev_bytes(cfg, w, mc, l);
+        }
+        ctx_len = placement_fit_positions((double)dev * MOE_SPLIT_ROOM, weights, (double)per_pos, o->slots, max_seq, 256);
         if (ctx_len > 0) {
-            DvPartSpec gs = { 0, n, o->slots, ctx_len, o->rows, mc, &ctx->moe_split.ffn };
+            DvPartSpec gs = { 0, n, o->slots, ctx_len, rows, mc, &ctx->moe_split.ffn };
             p = ops->part_create(gd, cfg, w, &gs, err, sizeof(err));
         } else {
-            snprintf(err, sizeof(err), "the model less the experts of %d layer%s (%.2f GB) and the KV of %d "
-                     "request%s of 256 positions need more than the %.2f GB the device has free",
-                     ctx->moe_split_n, ctx->moe_split_n == 1 ? "" : "s", (double)weights / 1e9, o->slots,
-                     o->slots == 1 ? "" : "s", (double)dev * 0.85 / 1e9);
+            snprintf(err, sizeof(err), "the model less the experts of %d layer%s, with its step buffers (%.2f GB), and the "
+                     "KV of %d request%s of 256 positions need more than the %.2f GB the device has free",
+                     ctx->moe_split_n, ctx->moe_split_n == 1 ? "" : "s", weights / 1e9, o->slots,
+                     o->slots == 1 ? "" : "s", (double)dev * MOE_SPLIT_ROOM / 1e9);
         }
         if (p) break;
         host_ffn_free(&ctx->moe_split);
@@ -1154,8 +1238,13 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
         ops->close(gd);
         return -1;
     }
-    DvPartSpec gs = { 0, n, o->slots, ctx_len, o->rows, mc, &ctx->moe_split.ffn };
+    DvPartSpec gs = { 0, n, o->slots, ctx_len, rows, mc, &ctx->moe_split.ffn };
     register_part(ctx, ops, gd, &gs, p);
+    if (!o->rows_given) {
+        ctx->server_config.parallel_batch = placement_split_rows(ctx->moe_split.stream_rows, o->slots);
+        printf("[moe-split] steps of up to %d rows (prompt steps stream from %d rows; --parallel-batch sets it)\n",
+               ctx->server_config.parallel_batch, ctx->moe_split.stream_rows);
+    }
     if (ctx_len < cfg->seq_len) cfg->seq_len = ctx_len;
     if (ctx->server_config.max_tokens_limit > ctx_len) ctx->server_config.max_tokens_limit = ctx_len;
     ctx->placement = "single";
@@ -1176,7 +1265,8 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
 }
 
 /* Whether this start takes the MoE split, and with how many leading MoE
- * layers' experts on the CPU (*cpu; CPU_MOE_ALL: every one): --cpu-moe or
+ * layers' experts on the CPU (*cpu; CPU_MOE_ALL: every one; -1: auto, the
+ * fit in moe_split_setup decides): --cpu-moe or
  * --n-cpu-moe asks for it; auto (no --gpu-layers, --placement auto) takes
  * it for a MoE model the GPU does not hold whole when the backend runs a
  * MoE layer's FFN on the host. 1: split, 0: not, -1: refused (printed). */
@@ -1218,14 +1308,11 @@ static int moe_split_wanted(const DvBackendOps *ops, DvDevice *gd, const Config 
     if (!ops->supported(gd, cfg, w, mc) &&
         gpu_layers_fit(ops, gd, cfg, mc, (size_t)file, o->slots, ctx256) >= cfg->n_layers)
         return 0;
-    *cpu = ops->supported(gd, cfg, w, mc) ? CPU_MOE_ALL
-                                          : moe_split_fit(ops, gd, cfg, w, mc, o->slots, max_seq < 1024 ? max_seq : 1024, file);
-    if (*cpu >= cfg->n_layers)
+    /* A device that runs experts: moe_split_setup fits the count (-1). */
+    *cpu = ops->supported(gd, cfg, w, mc) ? CPU_MOE_ALL : -1;
+    if (*cpu == CPU_MOE_ALL)
         printf("[placement] auto: %s does not hold the MoE model whole: the MoE split, every layer's routed "
                "experts on the CPU\n", ops->device_name(gd));
-    else
-        printf("[placement] auto: %s does not hold the MoE model whole: the MoE split, the routed experts of "
-               "the first %d layers on the CPU\n", ops->device_name(gd), *cpu);
     return 1;
 }
 
