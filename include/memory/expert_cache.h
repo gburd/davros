@@ -71,7 +71,7 @@ typedef struct {
     int64_t  read_ns;     /* summed time of the reads (submit to done, per expert) */
     int64_t  wait_ns;     /* time callers spent waiting for reads */
     int      n_slots;
-    int      direct;      /* the file is read with O_DIRECT */
+    int      direct;      /* the file's fd reads past the page cache (expert_cache_fd_direct) */
 } ExpertCacheStats;
 
 /* Opens the file, allocates the slots and starts the read thread. Prints the
@@ -110,6 +110,12 @@ void expert_cache_release(ExpertCache *c, const ExpertRef *refs, int n);
 void expert_cache_prefetch(ExpertCache *c, int layer, const int *experts, int n);
 
 void expert_cache_stats(const ExpertCache *c, ExpertCacheStats *out);
+
+/* 1 when reads on fd bypass the page cache: O_DIRECT is in its F_GETFL
+ * flags where the platform defines O_DIRECT; 1 elsewhere (macOS, Windows,
+ * illumos cannot report it, and the direct open is trusted). The cache reads
+ * with direct I/O's alignment only when this says 1. */
+int expert_cache_fd_direct(int fd);
 
 /* Slots a budget of `budget_bytes` holds for experts of slot_bytes each
  * (with the alignment padding each slot needs). */

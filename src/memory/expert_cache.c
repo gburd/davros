@@ -9,6 +9,11 @@
  * so the waits block the thread; the read loop's fibers never wait on the
  * mutex for long (they only flip a state and signal).
  */
+/* O_DIRECT (expert_cache_fd_direct) is declared by glibc only under
+ * _GNU_SOURCE, which must come before the first system header. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "memory/expert_cache.h"
 #include "core/platform.h"
 #include "memory/aligned_alloc.h"
@@ -23,6 +28,7 @@
 #include <xtc_runtime.h>
 #include <xtc_sync.h>
 
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -249,10 +255,34 @@ static void unclaim(ExpertCache *c, int i) {
 
 /* ── public ─────────────────────────────────────────────────────────── */
 
+int expert_cache_fd_direct(int fd) {
+#if defined(O_DIRECT)
+    const int fl = fcntl(fd, F_GETFL);
+    return fl >= 0 && (fl & O_DIRECT) != 0;
+#else
+    /* shortcut: macOS (F_NOCACHE), Windows (FILE_FLAG_NO_BUFFERING) and
+     * illumos (directio) cannot report an fd's mode back, so the open is
+     * trusted there; check it when libxtc can say. */
+    (void)fd;
+    return 1;
+#endif
+}
+
+/* Set once the "buffered reads" line has been printed (one per process). */
+static atomic_int g_said_buffered;
+
 static int open_file(ExpertCache *c) {
     c->direct = 0;
     c->align = 1;
     if (c->opts.direct && xtc_fs_open(c->opts.path, XTC_FS_READ | XTC_FS_DIRECT, &c->fd) == XTC_OK) {
+        /* libxtc v2026.11.29 opens the fd buffered on Linux with glibc and
+         * says nothing (libxtc report 30): the fd's own flags decide. */
+        if (!expert_cache_fd_direct(c->fd)) {
+            if (!atomic_exchange(&g_said_buffered, 1))
+                fprintf(stderr, "[expert-stream] buffered reads (libxtc report 30): the file was "
+                                "opened for direct I/O, but the fd reads through the page cache\n");
+            return 0;
+        }
         size_t mem = 0, off = 0, len = 0;
         (void)xtc_fs_dio_align(c->fd, &mem, &off, &len);
         size_t a = mem > off ? mem : off;

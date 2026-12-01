@@ -14,6 +14,11 @@
  *     as from the mapping, with and without the next layer read ahead, and
  *     with every read failed.
  */
+/* O_DIRECT (the direct-read checks) is declared by glibc only under
+ * _GNU_SOURCE, before the first system header. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "test_harness.h"
 
 #include "cli/model_load.h"
@@ -29,7 +34,13 @@
 #include "transformer/forward.h"
 #include "transformer/moe_stream.h"
 
+#include <xtc_fs.h>
 #include <xtc_inject.h>
+
+#include <fcntl.h>
+#if TN_POSIX
+#include <unistd.h>
+#endif
 
 #include <stdint.h>
 #include <stdio.h>
@@ -94,6 +105,46 @@ static void fail_reads(const char *name, void *user) {
     (void)user;
 }
 
+/* 1 when xtc_fs_open(XTC_FS_DIRECT) gives path an fd that bypasses the page
+ * cache, as the fd's own flags say (O_DIRECT); 1 where the platform has no
+ * O_DIRECT to report. */
+static int xtc_direct_open_works(const char *path) {
+    int fd = -1;
+    if (xtc_fs_open(path, XTC_FS_READ | XTC_FS_DIRECT, &fd) != XTC_OK) return 0;
+#if defined(O_DIRECT)
+    const int fl = fcntl(fd, F_GETFL);
+    const int on = fl >= 0 && (fl & O_DIRECT) != 0;
+#else
+    const int on = 1;
+#endif
+    (void)xtc_fs_close(fd);
+    return on;
+}
+
+/* expert_cache_fd_direct reads the fd's flags: an fd opened with O_DIRECT
+ * (where the file system takes it) is direct, a plain one is not. */
+static void test_fd_direct(void) {
+#if defined(O_DIRECT) && TN_POSIX
+    const char *path = tn_test_tmp("expert_cache_fd.bin");
+    size_t len = 0;
+    uint8_t *file = write_file(path, &len);
+    TEST_ASSERT(file != NULL, "test file written");
+    if (!file) return;
+    int fd = open(path, O_RDONLY);
+    TEST_ASSERT(fd >= 0 && expert_cache_fd_direct(fd) == 0, "a plain fd is buffered");
+    if (fd >= 0) close(fd);
+    fd = open(path, O_RDONLY | O_DIRECT);
+    if (fd >= 0) {
+        TEST_ASSERT(expert_cache_fd_direct(fd) == 1, "an O_DIRECT fd is direct");
+        close(fd);
+    } else {
+        printf("  (the file system refuses O_DIRECT: the direct case is skipped)\n");
+    }
+    remove(path);
+    free(file);
+#endif
+}
+
 static void cache_case(int direct) {
     const char *path = tn_test_tmp("expert_cache.bin");
     size_t len = 0;
@@ -129,8 +180,12 @@ static void cache_case(int direct) {
     expert_cache_release(c, r, 1);
     expert_cache_stats(c, &st);
     TEST_ASSERT(st.misses == 2 && st.hits == 1, "two misses, one hit");
-    /* tmpfs refuses O_DIRECT: the cache then reads buffered. */
-    TEST_ASSERT(st.direct <= direct, "direct only when asked");
+    /* The cache reads direct exactly when an fd libxtc opens for direct
+     * I/O on this file reads past the page cache: not on Linux with
+     * libxtc v2026.11.29 (report 30), nor where the file system refuses
+     * O_DIRECT. */
+    TEST_ASSERT_EQ(st.direct, direct ? xtc_direct_open_works(path) : 0,
+                   "direct only when the fd is direct");
 
     /* Pin every slot (experts of layer 0 first, then layer 1): one more
      * comes from the mapping, and the pinned ones keep their bytes. */
@@ -185,6 +240,7 @@ static void cache_case(int direct) {
 }
 
 static void test_cache(void) {
+    test_fd_direct();
     cache_case(1);
     cache_case(0);
     TEST_ASSERT(expert_cache_slots_for(100, 30) == 3 && expert_cache_slots_for(1, 0) == 0,

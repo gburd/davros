@@ -6,7 +6,7 @@
 #     and without --expert-prefetch, and the run reports its reads;
 #   - server: a chat request gets the same text with --expert-stream as
 #     without it, 4 requests at once (--parallel 4) each get their text, and
-#     GET /v1/config reports runtime.expert_stream and the cache's slots;
+#     GET /v1/config reports runtime.expert_stream (on, slots, direct);
 #   - refusals: a dense model, --device and --fit.
 # Usage: tests/e2e_expert_stream.sh <moe-model.gguf>   (e.g. TinyMixtral-4x248M Q4_K_M)
 set -u
@@ -79,8 +79,8 @@ for i in 0 1 2 3; do ask "${Q[$i]}" > "$TMP/ref$i.txt" || true; done
 stop
 serve --expert-stream --expert-cache-mb "$mb" || fail "streaming server starts"
 cfg=$(curl -sf "$URL/v1/config")
-echo "$cfg" | "$PY" -c 'import json,sys; r=json.load(sys.stdin)["runtime"]; sys.exit(0 if r["expert_stream"] and r["expert_cache_slots"] >= 3 else 1)' \
-    && pass "/v1/config: expert_stream, slots" || fail "/v1/config: expert_stream, slots"
+echo "$cfg" | "$PY" -c 'import json,sys; r=json.load(sys.stdin)["runtime"]["expert_stream"]; sys.exit(0 if r["on"] and r["slots"] >= 3 and r["direct"] in (True, False) else 1)' \
+    && pass "/v1/config: expert_stream on, slots, direct" || fail "/v1/config: expert_stream"
 for i in 0 1 2 3; do ask "${Q[$i]}" > "$TMP/one$i.txt" || true; done
 pids=()
 for i in 0 1 2 3; do
