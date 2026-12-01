@@ -2536,6 +2536,8 @@ static void chat_out_finish(ChatOut *o) {
         r.ttft = (double)(o->t_first - o->t_arrival) / 1e9;
         r.e2e = (double)(o->t_last - o->t_arrival) / 1e9;
         r.queue_time = o->t_started ? (double)(o->t_started - o->t_arrival) / 1e9 : 0.0;
+        r.prefill_time = o->t_started && o->t_first >= o->t_started
+                       ? (double)(o->t_first - o->t_started) / 1e9 : 0.0;
         r.prompt_tokens = gs->prompt_tokens;
         for (int i = 0; i < o->n; i++) r.completion_tokens += o->ch[i].cj->job.stats.completion_tokens;
         r.cached_tokens = gs->cached_tokens;

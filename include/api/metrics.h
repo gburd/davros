@@ -34,6 +34,7 @@ typedef struct {
     xtc_hist_t  *itl;               /* between tokens sent to one client */
     xtc_hist_t  *e2e;               /* request arrival -> last token */
     xtc_hist_t  *queue_time;        /* waiting for an engine slot */
+    xtc_hist_t  *prefill_time;      /* engine start -> first token (vLLM's PREFILL phase) */
     xtc_hist_t  *tpot;              /* (e2e - ttft) / (tokens - 1), per request */
     xtc_hist_t  *prompt_tokens;     /* prompt length per request */
     xtc_hist_t  *generation_tokens; /* completion length per request */
@@ -47,6 +48,7 @@ typedef struct {
 typedef struct {
     double ttft, e2e, queue_time;
     int    prompt_tokens, completion_tokens, cached_tokens, cache_eligible;
+    double prefill_time;
 } MetricsRequest;
 
 void metrics_init(MetricsState *m);

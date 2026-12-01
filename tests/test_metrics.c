@@ -99,7 +99,7 @@ static int append(const char *page, size_t n, void *user) {
  * family. The rejections by code stay in metrics_render. */
 static void test_serving_render(void) {
     MetricsState *m = new_metrics();
-    MetricsRequest r = { 0.2, 1.5, 0.05, 37, 7, 30, 1 };
+    MetricsRequest r = { 0.2, 1.5, 0.05, 37, 7, 30, 1, 0.15 };
     metrics_record_generation(m, &r);
     /* Exact in binary, so the per-CPU shard sums add up the same in any order. */
     const double itl[] = { 0.00390625, 0.0078125, 0.125, 3.0, -1.0 };
@@ -117,6 +117,9 @@ static void test_serving_render(void) {
                            "davros_time_to_first_token_seconds_count 1\n",
                            "davros_e2e_request_latency_seconds_bucket{le=\"1.5\"} 1\n",
                            "davros_request_time_per_output_token_seconds_count 1\n",
+                           "davros_request_prefill_time_seconds_bucket{le=\"0.1\"} 0\n",
+                           "davros_request_prefill_time_seconds_bucket{le=\"0.3\"} 1\n",
+                           "davros_request_prefill_time_seconds_count 1\n",
                            "davros_inter_token_latency_seconds_bucket{le=\"0.005\"} 2\n",
                            "davros_inter_token_latency_seconds_bucket{le=\"0.01\"} 3\n",
                            "davros_inter_token_latency_seconds_bucket{le=\"0.1\"} 3\n",
@@ -153,6 +156,8 @@ static void test_vllm_bounds(void) {
           "40.0 50.0 60.0 120.0 240.0 480.0 960.0 1920.0 7680.0" },
         { "davros_request_queue_time_seconds", "0.3 0.5 0.8 1.0 1.5 2.0 2.5 5.0 10.0 15.0 20.0 30.0 "
           "40.0 50.0 60.0 120.0 240.0 480.0 960.0 1920.0 7680.0" },
+        { "davros_request_prefill_time_seconds", "0.3 0.5 0.8 1.0 1.5 2.0 2.5 5.0 10.0 15.0 20.0 "
+          "30.0 40.0 50.0 60.0 120.0 240.0 480.0 960.0 1920.0 7680.0" },
         { "davros_request_prompt_tokens", "1.0 2.0 5.0 10.0 20.0 50.0 100.0 200.0 500.0 1000.0 2000.0" },
         { "davros_request_generation_tokens", "1.0 2.0 5.0 10.0 20.0 50.0 100.0 200.0 500.0 1000.0 "
           "2000.0" },

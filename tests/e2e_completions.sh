@@ -10,7 +10,7 @@
 #   - prompt as a one-string array is accepted; a missing prompt and a
 #     suffix get 400 naming the field (token-id prompts, several prompts
 #     and echo: tests/e2e_sampling_api.sh);
-#   - /metrics serving histograms counted the two generations (TTFT, e2e,
+#   - /metrics serving histograms counted the two generations (TTFT, prefill, e2e,
 #     token totals match the responses' usage);
 #   - without a seed, each request samples with its own seed (X-Davros-Seed),
 #     and sending that seed back reproduces the text;
@@ -91,7 +91,7 @@ if [ -n "$s1" ] && [ "$s1" != "$s2" ] && [ "$s3" = "$s1" ] && [ "$(text r1)" = "
 else
     fail "seeds: s1=$s1 s2=$s2 s3=$s3; r1='$(text r1)' r3='$(text r3)'"
 fi
-python3 - "$TMP/metrics.txt" <<'PY' && pass "/metrics histograms count both generations (TTFT, e2e, 12 generated tokens)" || { fail "metrics"; grep -E '_count|_sum|rejections' "$TMP/metrics.txt" | head -20; }
+python3 - "$TMP/metrics.txt" <<'PY' && pass "/metrics histograms count both generations (TTFT, prefill, e2e, 12 generated tokens)" || { fail "metrics"; grep -E '_count|_sum|rejections' "$TMP/metrics.txt" | head -20; }
 import re, sys
 t = open(sys.argv[1]).read()
 def val(name):
@@ -102,6 +102,8 @@ assert val("davros_e2e_request_latency_seconds_count") == 2
 assert val("davros_request_generation_tokens_sum") == 12          # 8 + 4
 assert val('davros_time_to_first_token_seconds_bucket{le="+Inf"}') == 2
 assert 0 < val("davros_time_to_first_token_seconds_sum") <= val("davros_e2e_request_latency_seconds_sum")
+assert val("davros_request_prefill_time_seconds_count") == 2
+assert 0 < val("davros_request_prefill_time_seconds_sum") <= val("davros_time_to_first_token_seconds_sum")
 assert val("davros_inter_token_latency_seconds_count") == 10       # (8-1) + (4-1)
 b = [int(x) for x in re.findall(r'davros_e2e_request_latency_seconds_bucket[{]le="[^"]+"[}] (\d+)', t)]
 assert b == sorted(b)

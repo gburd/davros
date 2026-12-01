@@ -67,6 +67,9 @@ void metrics_init(MetricsState *m) {
         "Seconds from a generation request's arrival to its last token.", E2E_BOUNDS, N_OF(E2E_BOUNDS));
     m->queue_time = hist("davros_request_queue_time_seconds",
         "Seconds a generation request waited for an engine slot.", E2E_BOUNDS, N_OF(E2E_BOUNDS));
+    m->prefill_time = hist("davros_request_prefill_time_seconds",
+        "Seconds from a generation request's start in the engine to its first token.",
+        E2E_BOUNDS, N_OF(E2E_BOUNDS));
     m->tpot = hist("davros_request_time_per_output_token_seconds",
         "Per request: (end-to-end - time to first token) / (tokens - 1).", ITL_BOUNDS, N_OF(ITL_BOUNDS));
     m->prompt_tokens = hist("davros_request_prompt_tokens",
@@ -88,13 +91,13 @@ void metrics_fini(MetricsState *m) {
                             m->prefix_cache_hits_total };
     for (size_t i = 0; i < sizeof(cs) / sizeof(cs[0]); i++) xtc_counter_destroy(cs[i]);
     xtc_gauge_destroy(m->active_connections);
-    xtc_hist_t *hs[] = { m->ttft, m->itl, m->e2e, m->queue_time, m->tpot, m->prompt_tokens,
-                         m->generation_tokens };
+    xtc_hist_t *hs[] = { m->ttft, m->itl, m->e2e, m->queue_time, m->prefill_time, m->tpot,
+                         m->prompt_tokens, m->generation_tokens };
     for (size_t i = 0; i < sizeof(hs) / sizeof(hs[0]); i++) xtc_hist_destroy(hs[i]);
     m->tokens_generated_total = m->generations_cancelled_total = m->prompt_tokens_total = NULL;
     m->prefix_cache_queries_total = m->prefix_cache_hits_total = NULL;
     m->active_connections = NULL;
-    m->ttft = m->itl = m->e2e = m->queue_time = m->tpot = NULL;
+    m->ttft = m->itl = m->e2e = m->queue_time = m->prefill_time = m->tpot = NULL;
     m->prompt_tokens = m->generation_tokens = NULL;
 }
 
@@ -131,6 +134,7 @@ void metrics_record_generation(MetricsState *m, const MetricsRequest *r) {
     xtc_hist_record_value(m->ttft, r->ttft);
     xtc_hist_record_value(m->e2e, r->e2e);
     xtc_hist_record_value(m->queue_time, r->queue_time);
+    xtc_hist_record_value(m->prefill_time, r->prefill_time);
     if (r->completion_tokens > 1)
         xtc_hist_record_value(m->tpot, (r->e2e - r->ttft) / (r->completion_tokens - 1));
     xtc_hist_record_value(m->prompt_tokens, r->prompt_tokens);
