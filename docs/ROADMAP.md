@@ -711,6 +711,14 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     model status codes, choices, legends and error messages equal llama.cpp's over 13 recorded
     requests, probabilities within 2e-5. `--encoder-max-tokens` (8192) bounds a request; a request
     stops at its deadline or on hang-up. Other decision types (openjev, lev, kev, clef) refused.)
+    (**2026-12-01**: `/v1/systemone/batch`, laya-serve's route, with its 413 limits (64 states,
+    64 questions, 50,000 characters each); an over-budget batch is refused with 400 where
+    laya-serve splits it; the parse is bounded and stops on hang-up or shutdown. `davros batch`
+    takes encoder lines; `tools/convert_laya.sh` writes F32/F16/Q8_0 files. A laya fine-tune's F32
+    and F16 GGUFs match laya 0.4.15 under PyTorch fp32 within 2.4e-6 on 300 states (Q8_0 does
+    not meet a 1e-3 bar); 16-state batches run at or above PyTorch fp32 on 4 cores with gcc
+    builds. Open: laya cuts a state at its checkpoint's `max_len` (1024) and davros does not, which
+    needs a converter key.)
 23. **More structured output:** regex and choice constraints, and grammar compilation at the
     speed of XGrammar's adaptive token masks for large vocabularies. (M)
     (**2026-11-30**: regex, choice and GBNF under vLLM's `structured_outputs` and `guided_*`
@@ -728,7 +736,8 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     the pool; at most 8 subscribers and 16 MiB kept. The stream carries prompt token ids to every
     API key holder. Open: contiguous-KV paths, disk checkpoints, `medium` beyond CPU.)
 26. **OTLP export** of `xtc_trace` spans and request traces (2.15 open). (S) (**2026-11-30**: request
-    spans done (2.15); `xtc_trace` spans open.)
+    spans done (2.15) for the four generation routes; open: `xtc_trace` spans, and spans for the
+    encoder routes: embeddings, rerank, systemone, systemone/batch.)
 
 Not planned: prefill/decode disaggregation across machines (vLLM documents that it does not
 raise throughput; survey §1.1), expert parallel and elastic EP, TPU support. Splitting prefill

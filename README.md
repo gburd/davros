@@ -167,7 +167,8 @@ against master's greedy text and with 4 concurrent requests, nothing more. The o
   tensor by sensitivity (the LookAtMyQuant method), cached after the first start:
   [docs/QUANTIZE.md](docs/QUANTIZE.md), [measurements](docs/reports/fit-2026-11-23.md)
 - `POST /v1/rerank` for cross-encoder rerankers and `POST /v1/systemone` for decision models
-  (laya's typed questions); ModernBERT matches llama.cpp run with `-fa off` (stock llama-server
+  (laya's typed questions), with `POST /v1/systemone/batch` for laya-serve clients and
+  `davros batch` for offline decision files; ModernBERT matches llama.cpp run with `-fa off` (stock llama-server
   differs in the third decimal), and BERT-family models (bge, XLM-R) follow transformers'
   float32 values; `--encoder-max-tokens` bounds a request on all three encoder routes
 - An Intel NPU backend for prompts (`--device openvino`, built with CMake `-DDAVROS_OPENVINO_DIR=`):
