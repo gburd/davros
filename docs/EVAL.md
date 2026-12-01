@@ -98,7 +98,7 @@ lowest, rounded up to two digits:
 | Qwen3-30B-A3B Q4_K_M | 0.0093 / 0.469 | 0.028 / 1.41 |
 
 (`-`: the fixture predates the noise-floor field.) What davros measures against each, and the
-one that fails (Qwen3-30B-A3B on the fused expert path), is in
+one that failed on one host (Qwen3-30B-A3B on floki), is in
 `docs/reports/eval-2026-11-29.md`.
 
 Mixture-of-experts models show the widest floors: their routers sit on near ties, and an expert
@@ -107,9 +107,9 @@ probability at its worst rows (2e-3 to 1.5e-2 elsewhere); Qwen3-30B-A3B's top-8 
 margins of 2e-6 in some layer at the row where davros is furthest away (`unicode`, position 26:
 davros picks token 137639, which both llama.cpp builds rank second). Such a row says little
 about one engine against another; what the check catches is a mean or a top-1 share that moves.
-davros's unfused expert path (`DAVROS_MOE_FUSED=0`) is within the Qwen3-30B-A3B limits (mean
-0.019, max 0.70, top-1 160/168): the fused path's sums differ from the unfused one's at those
-ties. The fused-path difference is open (the report).
+On every host but one, Qwen3-30B-A3B passes through both of davros's expert paths (the fused
+executor and `DAVROS_MOE_FUSED=0`); they differ by the rounding of the hidden activations before a
+Q6_K down projection (the report has the per-layer comparison).
 
 Each case passes when its largest KL is within `max_kl`; the run passes when, over all cases, the
 mean KL, the largest KL and the top-1 share are within the limits. A case's own mean and top-1
