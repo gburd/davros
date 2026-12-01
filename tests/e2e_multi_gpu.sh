@@ -288,17 +288,22 @@ fi
 if [ "$DEV" = cuda ]; then
     start_server --device "$E2E_DEVICES" --tensor-parallel "$ND" --parallel 2 || exit 1
     tp_reply=$(ask)
-    tp_parts=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c \
-        'import json,sys; p=json.load(sys.stdin)["features"]["placement"].get("parts", []); print(len(p), p[0]["tensor_parallel"] if p else 0, len(p[0].get("devices", [])) if p else 0)')
-    tp_busy=$(curl -s "http://127.0.0.1:$PORT/metrics" | sed -n 's/^davros_gpu_busy_seconds_total{device="gpu[0-9]*",[^}]*} //p')
+    parts_py='import json,sys
+p = json.load(sys.stdin)["features"]["placement"].get("parts", [])
+print(len(p), p[0]["tensor_parallel"] if p else 0, len(p[0].get("devices", [])) if p else 0)'
+    tp_parts=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c "$parts_py")
+    busy_re='s/^davros_gpu_busy_seconds_total{device="gpu[0-9]*",[^}]*} //p'
+    tp_busy=$(curl -s "http://127.0.0.1:$PORT/metrics" | sed -n "$busy_re")
     stop_server
     if [ "$tp_reply" = "$ref" ] && [ "$tp_parts" = "1 $ND $ND" ]; then
-        pass "tensor parallel over $ND GPUs: one part listing $ND devices, the reply equals $FIRST alone"
+        pass "tensor parallel over $ND GPUs: one part of $ND devices, the reply equals $FIRST's"
     else
         fail "tensor parallel: parts '$tp_parts', reply '$tp_reply' against '$ref'"
     fi
+    all_pos='import sys; sys.exit(0 if all(float(x) > 0 for x in sys.argv[1:]) else 1)'
+    # shellcheck disable=SC2086 # one argument per busy line
     if [ "$(echo "$tp_busy" | grep -c .)" = "$ND" ] &&
-       python3 -c 'import sys; sys.exit(0 if all(float(x) > 0 for x in sys.argv[1:]) else 1)' $tp_busy 2>/dev/null; then
+       python3 -c "$all_pos" $tp_busy 2>/dev/null; then
         pass "tensor parallel: /metrics has every GPU of the group busy"
     else
         fail "tensor parallel /metrics GPU busy: '$(echo "$tp_busy" | tr '\n' ' ')'"

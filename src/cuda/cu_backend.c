@@ -54,8 +54,8 @@ static DvPart *cb_part_create(DvDevice *d, const Config *cfg, const TransformerW
     }
     CbPart *p = (CbPart *)calloc(1, sizeof(*p));
     if (!p) return NULL;
-    p->m = cu_model_create(dev(d), cfg, w, spec->mc, spec->l0, spec->l1, spec->n_slots, spec->max_seq,
-                           spec->max_rows, err, err_cap);
+    p->m = cu_model_create(dev(d), cfg, w, spec->mc, spec->l0, spec->l1, spec->n_slots,
+                           spec->max_seq, spec->max_rows, err, err_cap);
     if (!p->m) {
         free(p);
         return NULL;
@@ -63,11 +63,13 @@ static DvPart *cb_part_create(DvDevice *d, const Config *cfg, const TransformerW
     return (DvPart *)(void *)p;
 }
 
-static DvPart *cb_part_create_tp(DvDevice *const *d, int n, const Config *cfg, const TransformerWeights *w,
-                                 const DvPartSpec *spec, char *err, size_t err_cap) {
+static DvPart *cb_part_create_tp(DvDevice *const *d, int n, const Config *cfg,
+                                 const TransformerWeights *w, const DvPartSpec *spec, char *err,
+                                 size_t err_cap) {
     CuDev *cd[CU_TP_MAX];
     if (!spec || n < 2 || n > CU_TP_MAX) {
-        if (err && err_cap) snprintf(err, err_cap, "a tensor-parallel part is 2 to %d devices", CU_TP_MAX);
+        if (err && err_cap)
+            snprintf(err, err_cap, "a tensor-parallel part is 2 to %d devices", CU_TP_MAX);
         return NULL;
     }
     for (int i = 0; i < n; i++) cd[i] = dev(d[i]);
@@ -99,17 +101,20 @@ static size_t cb_part_memory(const DvPart *dp) {
     return b;
 }
 
-static const char *cb_tp_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int n) {
+static const char *cb_tp_supported(const Config *cfg, const TransformerWeights *w,
+                                   const MoEConfig *mc, int n) {
     return cu_tp_supported(cfg, w, mc, n);
 }
 
-static size_t cb_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const DvPartSpec *spec, int rank,
-                                int n) {
-    return spec ? cu_tp_fixed_bytes(cfg, w, spec->mc, spec->l0, spec->l1, spec->max_seq, spec->max_rows, rank, n)
+static size_t cb_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w,
+                                const DvPartSpec *spec, int rank, int n) {
+    return spec ? cu_tp_fixed_bytes(cfg, w, spec->mc, spec->l0, spec->l1, spec->max_seq,
+                                    spec->max_rows, rank, n)
                 : 0;
 }
 
-static size_t cb_tp_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1, int rank, int n) {
+static size_t cb_tp_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1,
+                                     int rank, int n) {
     return cu_tp_kv_bytes_per_pos(cfg, mc, l0, l1, rank, n);
 }
 
@@ -121,7 +126,9 @@ static size_t cb_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, const Mo
 static size_t cb_part_fixed_bytes(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
                                   const DvPartSpec *spec) {
     (void)d;
-    return spec ? cu_model_fixed_bytes(cfg, w, spec->mc, spec->l0, spec->l1, spec->max_seq, spec->max_rows) : 0;
+    return spec ? cu_model_fixed_bytes(cfg, w, spec->mc, spec->l0, spec->l1, spec->max_seq,
+                                       spec->max_rows)
+                : 0;
 }
 
 static int cb_begin(DvPart *dp, const DvStep *s, int *fence_fd) {

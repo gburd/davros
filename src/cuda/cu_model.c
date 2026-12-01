@@ -430,7 +430,7 @@ struct CuModel {
     size_t device_bytes;
     char *arena;              /* every piece but kc, vc, wtmp and the copies (dev_take) */
     size_t arena_cap, arena_used;
-    size_t weight_bytes;      /* the weights, norms, head and RoPE table: the arena's first pieces */
+    size_t weight_bytes;      /* weights, norms, head and RoPE table: the arena's first pieces */
     size_t copies_bytes;      /* their F16 copies for cuBLAS (make_f16_copies), at alloc_cost */
     size_t copies_want;       /* the copies of every quantized weight */
     /* Trellis projections: their rotated input [max_rows][tr_wide] (one
@@ -566,7 +566,8 @@ static void *dev_take(CuModel *m, size_t bytes) {
     const size_t b = arena_round(bytes);
     if (!m->arena) return NULL;
     if (b > m->arena_cap - m->arena_used) {
-        fprintf(stderr, CU_TAG " the part's byte count missed a piece (%zu more bytes, %zu of %zu used): a bug\n",
+        fprintf(stderr, CU_TAG " the part's byte count missed a piece (%zu more bytes, %zu of %zu "
+                "used): a bug\n",
                 b, m->arena_used, m->arena_cap);
         return NULL;
     }
@@ -634,7 +635,8 @@ static int upload_tr(CuModel *m, CuW *o, const TrMatrix *tm, CuW *const *prev, i
     if (at == 0) return -1;
     t->rot = ++m->tr_rot_next;
     for (int i = 0; i < n_prev; i++)
-        if (prev[i]->tr && prev[i]->n == tm->n && memcmp(prev[i]->tr->host_signs, tm->sign_bits, sw * 4) == 0)
+        if (prev[i]->tr && prev[i]->n == tm->n &&
+            memcmp(prev[i]->tr->host_signs, tm->sign_bits, sw * 4) == 0)
             t->rot = prev[i]->tr->rot;
     t->host_signs = tm->sign_bits;
     unsigned char *h = (unsigned char *)calloc(1, at);
@@ -743,8 +745,8 @@ static int tp_slice_type(int t, int cols, int c0, int cn) {
 /* A rank's slice of weight src (loader type t, d rows of n) in GGUF form
  * on the host, of loader type *t_out (tp_slice_type). NULL (free() it
  * otherwise) when the type cannot be sliced so or out of memory. */
-static void *tp_slice(const void *src, int t, int n, int d, int cols, int j0, int dj, int c0, int cn,
-                      int *t_out) {
+static void *tp_slice(const void *src, int t, int n, int d, int cols, int j0, int dj, int c0,
+                      int cn, int *t_out) {
     unsigned char *unx8 = NULL;
     const int ts = tp_slice_type(t, cols, c0, cn);
     *t_out = ts;
@@ -764,20 +766,23 @@ static void *tp_slice(const void *src, int t, int n, int d, int cols, int j0, in
     } else if (ts == t) {
         const size_t off = tp_row_bytes(t, c0);
         out = (unsigned char *)malloc((size_t)d * sb);
-        for (int j = 0; out && j < d; j++) memcpy(out + (size_t)j * sb, (const unsigned char *)src + (size_t)j * rb + off, sb);
+        for (int j = 0; out && j < d; j++)
+            memcpy(out + (size_t)j * sb, (const unsigned char *)src + (size_t)j * rb + off, sb);
     } else {
         /* Each row dequantized, the slice's columns requantized. */
         float *row = (float *)malloc((size_t)n * sizeof(float));
         out = row ? (unsigned char *)malloc((size_t)d * sb) : NULL;
         for (int j = 0; out && j < d; j++) {
-            if (g_host->dequant(row, (const unsigned char *)src + (size_t)j * rb, tp_gguf_type(t), (size_t)n) != 0) {
+            if (g_host->dequant(row, (const unsigned char *)src + (size_t)j * rb, tp_gguf_type(t),
+                                (size_t)n) != 0) {
                 free(out);
                 out = NULL;
                 break;
             }
             unsigned char *o = out + (size_t)j * sb;
             if (ts == WEIGHT_TYPE_Q8_0) {
-                for (int b = 0; b < cn / 32; b++) dv_q8_0_block(o + (size_t)b * 34, row + c0 + b * 32);
+                for (int b = 0; b < cn / 32; b++)
+                    dv_q8_0_block(o + (size_t)b * 34, row + c0 + b * 32);
             } else {
                 for (int k = 0; k < cn; k++) {
                     uint16_t h = dv_float_to_half(row[c0 + k]);
@@ -856,7 +861,8 @@ static void *upload_plain(CuModel *m, const void *src, int t, int wt, int n, int
     void *p = NULL;
     if (m) {
         p = dev_upload(m, from, bytes);
-    } else if (cudaMalloc(&p, bytes) == cudaSuccess && cudaMemcpy(p, from, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+    } else if (cudaMalloc(&p, bytes) == cudaSuccess &&
+               cudaMemcpy(p, from, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
         cudaFree(p);
         p = NULL;
     }
@@ -986,7 +992,8 @@ static void make_f16_copies(CuModel *m) {
             size_t bytes = (size_t)o->n * (size_t)o->d * 2;
             m->copies_want += bytes;
             void *p = NULL;
-            if (all && m->copies_bytes + alloc_cost(bytes) <= budget && cudaMalloc(&p, bytes) == cudaSuccess) {
+            if (all && m->copies_bytes + alloc_cost(bytes) <= budget &&
+                cudaMalloc(&p, bytes) == cudaSuccess) {
                 if (dequant_w(NULL, o, p) == 0) {
                     o->h = p;
                     m->copies_bytes += alloc_cost(bytes);
@@ -1126,7 +1133,8 @@ static int alloc_buffers(CuModel *m) {
     m->attn_split = (m->max_seq + m->attn_chunk - 1) / m->attn_chunk;
     if (m->attn_split > 1) {
         size_t rows = R < CU_GEMV_MAX_ROWS ? R : CU_GEMV_MAX_ROWS;
-        m->attn_part = (float *)dev_take(m, rows * (size_t)m->nq * (size_t)m->attn_split * (size_t)(m->hd + 2) * 4);
+        m->attn_part = (float *)dev_take(m, rows * (size_t)m->nq * (size_t)m->attn_split *
+                                                (size_t)(m->hd + 2) * 4);
     }
     /* x rows, then pos, slot, idx (R each), run blocks (2R), the rest (R). */
     m->meta_bytes = R * dim * 4 + 6 * R * 4;
@@ -1140,7 +1148,8 @@ static int alloc_buffers(CuModel *m) {
         m->tp_err = (int *)dev_take(m, 16);
         if (cudaMallocHost((void **)&m->tp_err_h, sizeof(int)) != cudaSuccess) m->tp_err_h = NULL;
         if (!m->tp_part || !m->tp_counter || !m->tp_err || !m->tp_err_h ||
-            cudaMemset(m->tp_counter, 0, 16) != cudaSuccess || cudaMemset(m->tp_err, 0, 16) != cudaSuccess)
+            cudaMemset(m->tp_counter, 0, 16) != cudaSuccess ||
+            cudaMemset(m->tp_err, 0, 16) != cudaSuccess)
             return -1;
     }
     return m->kc && m->vc && m->x && m->xb && m->q && m->k && m->v && m->att && m->hb && m->hb2 && m->xh && m->xq &&
@@ -1179,21 +1188,22 @@ typedef struct {
     unsigned *flags;
 } TpRank;
 
-static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                             int l0, int l1, int n_slots, int max_seq, int max_rows, const TpRank *tp,
-                             char *err, size_t err_cap);
-static size_t part_layout(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int l0, int l1,
-                          int max_seq, int max_rows, int rank, int n, size_t *tmp);
+static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeights *w,
+                             const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
+                             int max_rows, const TpRank *tp, char *err, size_t err_cap);
+static size_t part_layout(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                          int l0, int l1, int max_seq, int max_rows, int rank, int n, size_t *tmp);
 
 CuModel *cu_model_create(CuDev *d, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                          int l0, int l1, int n_slots, int max_seq, int max_rows, char *err, size_t err_cap) {
     return model_create(d, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, NULL, err, err_cap);
 }
 
-static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                             int l0, int l1, int n_slots, int max_seq, int max_rows, const TpRank *tp,
-                             char *err, size_t err_cap) {
-    if (!d || !cfg || !w || l0 < 0 || l0 >= l1 || l1 > cfg->n_layers || n_slots < 1 || max_seq < 1 || max_rows < 1) {
+static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeights *w,
+                             const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
+                             int max_rows, const TpRank *tp, char *err, size_t err_cap) {
+    if (!d || !cfg || !w || l0 < 0 || l0 >= l1 || l1 > cfg->n_layers || n_slots < 1 ||
+        max_seq < 1 || max_rows < 1) {
         if (err && err_cap) snprintf(err, err_cap, "bad part: layers %d-%d", l0, l1 - 1);
         return NULL;
     }
@@ -1219,11 +1229,13 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
          * KV heads (GQA groups stay whole), FFN rows in units of 32. */
         const TpShape sh = tp_shape(cfg, tp->rank, tp->n);
         m->tp_rank = tp->rank; m->tp_n = tp->n; m->tp_hbuf = tp->hbuf; m->tp_flags = tp->flags;
-        m->q0 = sh.q0; m->nq = sh.nq; m->k0 = sh.k0; m->nk = sh.nk; m->f0 = sh.f0; m->hidden = sh.hid;
+        m->q0 = sh.q0; m->nq = sh.nq; m->k0 = sh.k0; m->nk = sh.nk;
+        m->f0 = sh.f0; m->hidden = sh.hid;
         m->tp_budget = 30LL * 1000000000LL;
     }
     m->kv_dim = m->hd * m->nk; m->qd = m->hd * m->nq;
-    m->l0 = l0; m->n_layers = l1 - l0; m->first = l0 == 0; m->last = l1 == cfg->n_layers && m->tp_rank == 0;
+    m->l0 = l0; m->n_layers = l1 - l0; m->first = l0 == 0;
+    m->last = l1 == cfg->n_layers && m->tp_rank == 0;
     m->gemm_rows = CU_GEMM_ROWS;
     if (getenv("DAVROS_CU_GEMM_ROWS")) m->gemm_rows = atoi(getenv("DAVROS_CU_GEMM_ROWS"));   /* tuning */
     if (m->gemm_rows < 1) m->gemm_rows = CU_GEMM_ROWS;
@@ -1234,7 +1246,8 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     m->L = (CuLayer *)calloc((size_t)m->n_layers, sizeof(CuLayer));
     if (!m->L) FAIL("out of memory");
     size_t tmp_max = 0;   /* wtmp: make_f16_copies sizes it from the copies it made */
-    m->arena_cap = part_layout(cfg, w, mc, l0, l1, max_seq, max_rows, m->tp_rank, m->tp_n, &tmp_max);
+    m->arena_cap = part_layout(cfg, w, mc, l0, l1, max_seq, max_rows, m->tp_rank, m->tp_n,
+                               &tmp_max);
     if (m->arena_cap == 0) FAIL("a projection weight this module cannot size");
     if (cudaMalloc((void **)&m->arena, m->arena_cap) != cudaSuccess) {
         m->arena = NULL;
@@ -1296,9 +1309,12 @@ static size_t weight_bytes(const void *src, int t, int n, int d) {
 
 /* The classifier's bytes as upload_cls stores it. */
 static size_t cls_bytes(const TransformerWeights *w, int dim, int vocab) {
-    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q8_0) return plain_bytes(CU_WT_Q8_0, dim, vocab);
-    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q6_K) return plain_bytes(CU_WT_Q6K, dim, vocab);
-    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q4_K) return plain_bytes(CU_WT_Q4K, dim, vocab);
+    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q8_0)
+        return plain_bytes(CU_WT_Q8_0, dim, vocab);
+    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q6_K)
+        return plain_bytes(CU_WT_Q6K, dim, vocab);
+    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q4_K)
+        return plain_bytes(CU_WT_Q4K, dim, vocab);
     return plain_bytes(CU_WT_F16, dim, vocab);
 }
 
@@ -1306,8 +1322,8 @@ static size_t cls_bytes(const TransformerWeights *w, int dim, int vocab) {
  * of n stores it (tp_slice_bytes for a share), the input width its F16
  * copy and wtmp cover, *n_out x *d_out, and in *t the type it is stored
  * as (tp_slice_type). */
-static size_t proj_bytes(int i, const void *src, int *t, int n, int d, const TpShape *sh, int hd, int tp_n,
-                         int *n_out, int *d_out) {
+static size_t proj_bytes(int i, const void *src, int *t, int n, int d, const TpShape *sh, int hd,
+                         int tp_n, int *n_out, int *d_out) {
     *n_out = n;
     *d_out = d;
     if (tp_n <= 1) return weight_bytes(src, *t, n, d);
@@ -1331,26 +1347,29 @@ static size_t proj_bytes(int i, const void *src, int *t, int n, int d, const TpS
  * dev_take rounds it, in upload_layer's, the head's and alloc_buffers'
  * order; *tmp the dequant scratch (wtmp) at its largest, an allocation of
  * its own. 0 for a bad range or a weight it cannot size. */
-static size_t part_layout(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int l0, int l1,
-                          int max_seq, int max_rows, int rank, int n, size_t *tmp) {
+static size_t part_layout(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                          int l0, int l1, int max_seq, int max_rows, int rank, int n, size_t *tmp) {
     *tmp = 0;
-    if (!cfg || !w || l0 < 0 || l1 <= l0 || l1 > cfg->n_layers || max_seq < 1 || max_rows < 1 || n < 1 ||
-        rank < 0 || rank >= n)
+    if (!cfg || !w || l0 < 0 || l1 <= l0 || l1 > cfg->n_layers || max_seq < 1 || max_rows < 1 ||
+        n < 1 || rank < 0 || rank >= n)
         return 0;
     const TpShape sh = tp_shape(cfg, rank, n);
     const size_t dim = (size_t)cfg->dim, hd = (size_t)head_width(cfg, mc), R = (size_t)max_rows;
-    const size_t fqd = hd * (size_t)cfg->n_heads, fkvd = hd * (size_t)cfg->n_kv_heads, fhid = (size_t)cfg->hidden_dim;
+    const size_t fqd = hd * (size_t)cfg->n_heads, fkvd = hd * (size_t)cfg->n_kv_heads,
+                 fhid = (size_t)cfg->hidden_dim;
     const size_t kvd = hd * (size_t)sh.nk, qd = hd * (size_t)sh.nq, hid = (size_t)sh.hid;
     const int last = l1 == cfg->n_layers && rank == 0;
     size_t total = 0, tr_wide = 0;
 #define PIECE(bytes) (total += arena_round(bytes))
     /* Step 1: the layers, as upload_layer (upload_proj's shares). */
     for (int l = l0; l < l1; l++) {
-        const void *src[7] = { w->wq[l], w->wk[l], w->wv[l], w->wo[l], w->w1[l], w->w2[l], w->w3[l] };
-        const int ty[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l], w->w1_type[l],
-                            w->w2_type[l], w->w3_type[l] };
+        const void *src[7] = { w->wq[l], w->wk[l], w->wv[l], w->wo[l], w->w1[l], w->w2[l],
+                               w->w3[l] };
+        const int ty[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
+                            w->w1_type[l], w->w2_type[l], w->w3_type[l] };
         const int nn[7] = { (int)dim, (int)dim, (int)dim, (int)fqd, (int)dim, (int)fhid, (int)dim };
-        const int dd[7] = { (int)fqd, (int)fkvd, (int)fkvd, (int)dim, (int)fhid, (int)dim, (int)fhid };
+        const int dd[7] = { (int)fqd, (int)fkvd, (int)fkvd, (int)dim, (int)fhid, (int)dim,
+                            (int)fhid };
         for (int i = 0; i < 7; i++) {
             int pn, pd, ts = ty[i];
             size_t b = proj_bytes(i, src[i], &ts, nn[i], dd[i], &sh, (int)hd, n, &pn, &pd);
@@ -1391,7 +1410,8 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
     size_t chunk = ((size_t)max_seq + CU_ATTN_MAX_SPLIT - 1) / CU_ATTN_MAX_SPLIT;
     if (chunk < CU_ATTN_MIN_CHUNK) chunk = CU_ATTN_MIN_CHUNK;
     size_t split = ((size_t)max_seq + chunk - 1) / chunk;
-    if (split > 1) PIECE((R < CU_GEMV_MAX_ROWS ? R : CU_GEMV_MAX_ROWS) * (size_t)sh.nq * split * (hd + 2) * 4);
+    if (split > 1)
+        PIECE((R < CU_GEMV_MAX_ROWS ? R : CU_GEMV_MAX_ROWS) * (size_t)sh.nq * split * (hd + 2) * 4);
     PIECE(R * dim * 4 + 6 * R * 4);
     if (n > 1) {   /* tp_part, tp_counter, tp_err */
         PIECE(R * dim * 4);
@@ -1402,8 +1422,8 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
     return total;
 }
 
-size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int l0, int l1,
-                         int max_seq, int max_rows, int rank, int n) {
+size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                         int l0, int l1, int max_seq, int max_rows, int rank, int n) {
     size_t tmp = 0;
     const size_t arena = part_layout(cfg, w, mc, l0, l1, max_seq, max_rows, rank, n, &tmp);
     if (arena == 0) return 0;
@@ -1416,12 +1436,13 @@ size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const M
  * table and alloc_buffers less the KV) and make_f16_copies' wtmp at its
  * largest (no copy at all, which is what a part sized to the last byte
  * gets), as the device takes them. */
-size_t cu_model_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int l0, int l1,
-                            int max_seq, int max_rows) {
+size_t cu_model_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                            int l0, int l1, int max_seq, int max_rows) {
     return cu_tp_fixed_bytes(cfg, w, mc, l0, l1, max_seq, max_rows, 0, 1);
 }
 
-size_t cu_tp_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1, int rank, int n) {
+size_t cu_tp_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1, int rank,
+                              int n) {
     if (!cfg || l0 < 0 || l1 <= l0 || n < 1 || rank < 0 || rank >= n) return 0;
     const TpShape sh = tp_shape(cfg, rank, n);
     return (size_t)2 * (size_t)(l1 - l0) * (size_t)(head_width(cfg, mc) * sh.nk) * 2;
@@ -1526,8 +1547,9 @@ static void tp_out(CuModel *m, const CuW *wt, const float *in, int n) {
         return;
     }
     mm(m, wt, in, m->tp_part, n, 0);
-    CHK(cu_tp_allreduce((void *)m->dev->stream, m->x, m->tp_part, m->tp_hbuf, m->tp_flags, m->tp_counter,
-                        m->tp_err, m->tp_rank, m->tp_n, (size_t)n * (size_t)m->dim, m->tp_budget));
+    CHK(cu_tp_allreduce((void *)m->dev->stream, m->x, m->tp_part, m->tp_hbuf, m->tp_flags,
+                        m->tp_counter, m->tp_err, m->tp_rank, m->tp_n, (size_t)n * (size_t)m->dim,
+                        m->tp_budget));
 }
 
 /* A step's pieces, queued on m's stream: the meta copy in (record_in),
@@ -1538,9 +1560,10 @@ static void record_in(CuModel *m, int n) {
     cudaStream_t s = m->dev->stream;
     size_t off = (size_t)m->max_rows * m->dim * 4;
     /* The rows, then pos, slot, idx, blocks and the rest in one copy. */
-    if (cudaMemcpyAsync(m->x, m->meta_h, (size_t)n * m->dim * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
-        cudaMemcpyAsync(m->meta_d + off, m->meta_h + off, (size_t)6 * m->max_rows * 4, cudaMemcpyHostToDevice, s) !=
-            cudaSuccess)
+    if (cudaMemcpyAsync(m->x, m->meta_h, (size_t)n * m->dim * 4, cudaMemcpyHostToDevice, s) !=
+            cudaSuccess ||
+        cudaMemcpyAsync(m->meta_d + off, m->meta_h + off, (size_t)6 * m->max_rows * 4,
+                        cudaMemcpyHostToDevice, s) != cudaSuccess)
         m->failed = 1;
 }
 
@@ -1567,11 +1590,12 @@ static void record_layer(CuModel *m, int l, int n) {
     }
     if (y->qn) CHK(cu_qk_norm(st, m->q, m->k, y->qn, y->kn, n, m->nq, m->nk, m->hd, eps));
     CHK(cu_rope(st, m->q, m->k, pos, m->freq, n, m->nq, m->nk, m->hd, cfg->rope_layout, fs));
-    CHK(cu_kv_store(st, m->k, m->v, m->kc, m->vc, pos, slot, n, m->nk, m->hd, m->max_seq, l, m->n_layers));
-    CHK(cu_attention_rows(st, m->q, m->kc, m->vc, pos, slot, m->att, blocks, m->n_blocks, m->nq, m->nk,
-                          m->hd, m->max_seq, l, m->n_layers, scale));
-    CHK(cu_attention(st, m->q, m->kc, m->vc, pos, slot, m->att, m->attn_part, m->n_rest, m->nq, m->nk,
-                     m->hd, m->max_seq, l, m->n_layers, scale, split, m->attn_chunk, rmap));
+    CHK(cu_kv_store(st, m->k, m->v, m->kc, m->vc, pos, slot, n, m->nk, m->hd, m->max_seq, l,
+                    m->n_layers));
+    CHK(cu_attention_rows(st, m->q, m->kc, m->vc, pos, slot, m->att, blocks, m->n_blocks, m->nq,
+                          m->nk, m->hd, m->max_seq, l, m->n_layers, scale));
+    CHK(cu_attention(st, m->q, m->kc, m->vc, pos, slot, m->att, m->attn_part, m->n_rest, m->nq,
+                     m->nk, m->hd, m->max_seq, l, m->n_layers, scale, split, m->attn_chunk, rmap));
     tp_out(m, &y->wo, m->att, n);
     CHK(cu_rmsnorm(st, m->x, y->rms_ffn, m->xb, dim, n, eps));
     m->xh_of = m->xq_of = m->xr_of = NULL;
@@ -1586,7 +1610,8 @@ static void record_out(CuModel *m, int n, int nw) {
     void *st = (void *)s;
     int dim = m->dim, R = m->max_rows;
     const int *idx = (const int *)(m->meta_d + (size_t)R * dim * 4) + 2 * R;
-    if (m->tp_n > 1 && cudaMemcpyAsync(m->tp_err_h, m->tp_err, sizeof(int), cudaMemcpyDeviceToHost, s) != cudaSuccess)
+    if (m->tp_n > 1 && cudaMemcpyAsync(m->tp_err_h, m->tp_err, sizeof(int), cudaMemcpyDeviceToHost,
+                                       s) != cudaSuccess)
         m->failed = 1;
     if (m->tp_rank > 0) return;   /* the classifier and the hidden rows out are rank 0's */
     if (!m->last) {
@@ -1754,8 +1779,10 @@ static void queue_step(CuModel *m, int n, int nw) {
 
 int cu_model_begin(CuModel *m, const DvStep *st, int *fence_fd) {
     *fence_fd = -1;
-    if (!m || !st || st->n <= 0 || st->n > m->max_rows || (m->first ? !st->tokens : !st->x)) return -1;
-    if (m->pending || m->tp_n > 1) return -1;   /* one step in flight; a TP rank steps with its group */
+    if (!m || !st || st->n <= 0 || st->n > m->max_rows || (m->first ? !st->tokens : !st->x))
+        return -1;
+    /* One step in flight; a TP rank steps with its group. */
+    if (m->pending || m->tp_n > 1) return -1;
     int n = st->n, nw = stage_meta(m, st);
     if (nw < 0) return -1;
     queue_step(m, n, nw);
@@ -1767,7 +1794,8 @@ int cu_model_begin(CuModel *m, const DvStep *st, int *fence_fd) {
     }
     m->pending = 1;
     m->pending_n = m->last ? nw : n;
-    if (waiter_arm(m->dev, m->dev->ev_end[m->dev->cur], fence_fd) != 0) *fence_fd = -1;   /* end waits itself */
+    if (waiter_arm(m->dev, m->dev->ev_end[m->dev->cur], fence_fd) != 0)
+        *fence_fd = -1;   /* end waits itself */
     return 0;
 }
 
@@ -1825,7 +1853,8 @@ void cu_tp_free(CuTp *g) {
     free(g);
 }
 
-const char *cu_tp_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int n) {
+const char *cu_tp_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                            int n) {
     const char *why = cu_model_supported(cfg, w, mc);
     if (why) return why;
 #if defined(DAVROS_HIP)
@@ -1845,18 +1874,20 @@ const char *cu_tp_supported(const Config *cfg, const TransformerWeights *w, cons
     if (cfg->n_kv_heads < n) return "the model has fewer KV heads than the group has GPUs";
     if (cfg->hidden_dim / 32 < n) return "the model's FFN is too narrow for the group";
     for (int l = 0; l < cfg->n_layers; l++) {
-        const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l], w->w1_type[l],
-                           w->w2_type[l], w->w3_type[l] };
+        const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
+                           w->w1_type[l], w->w2_type[l], w->w3_type[l] };
         for (int i = 0; i < 7; i++)
             if (tp_block(t[i] == WEIGHT_TYPE_Q4K_X8 ? WEIGHT_TYPE_Q4K : t[i]) == 0)
-                return t[i] == WEIGHT_TYPE_TRELLIS ? "trellis weights do not split over GPUs yet"
-                                                   : "a projection weight type that does not split over GPUs";
+                return t[i] == WEIGHT_TYPE_TRELLIS
+                           ? "trellis weights do not split over GPUs yet"
+                           : "a projection weight type that does not split over GPUs";
     }
     return NULL;
 }
 
-CuTp *cu_tp_create(CuDev *const *d, int n, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                   int l0, int l1, int n_slots, int max_seq, int max_rows, char *err, size_t err_cap) {
+CuTp *cu_tp_create(CuDev *const *d, int n, const Config *cfg, const TransformerWeights *w,
+                   const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq, int max_rows,
+                   char *err, size_t err_cap) {
     const char *why = cfg && w ? cu_tp_supported(cfg, w, mc, n) : "no model";
     if (why) {
         if (err && err_cap) snprintf(err, err_cap, "%s", why);
@@ -1870,9 +1901,11 @@ CuTp *cu_tp_create(CuDev *const *d, int n, const Config *cfg, const TransformerW
     const size_t fb = (size_t)n * 32 * sizeof(unsigned);
     cudaSetDevice(d[0]->index);
     if (cudaHostAlloc(&g->hbuf_h, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-        cudaHostAlloc(&g->flags_h, fb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
-        if (err && err_cap) snprintf(err, err_cap, "could not map %.1f MB of host memory for the all-reduce",
-                                     (double)(hb + fb) / 1e6);
+        cudaHostAlloc(&g->flags_h, fb, cudaHostAllocMapped | cudaHostAllocPortable) !=
+            cudaSuccess) {
+        if (err && err_cap)
+            snprintf(err, err_cap, "could not map %.1f MB of host memory for the all-reduce",
+                     (double)(hb + fb) / 1e6);
         cu_tp_free(g);
         return NULL;
     }
@@ -1885,14 +1918,18 @@ CuTp *cu_tp_create(CuDev *const *d, int n, const Config *cfg, const TransformerW
         g->dev[r] = d[r];
         cudaSetDevice(d[r]->index);
         TpRank tr = { r, n, NULL, NULL };
-        if (cu_tp_kernels_load() != 0 || cudaHostGetDevicePointer((void **)&tr.hbuf, g->hbuf_h, 0) != cudaSuccess ||
+        if (cu_tp_kernels_load() != 0 ||
+            cudaHostGetDevicePointer((void **)&tr.hbuf, g->hbuf_h, 0) != cudaSuccess ||
             cudaHostGetDevicePointer((void **)&tr.flags, g->flags_h, 0) != cudaSuccess ||
-            (r > 0 && cudaEventCreateWithFlags(&g->done[r], cudaEventDisableTiming) != cudaSuccess)) {
-            if (err && err_cap) snprintf(err, err_cap, "%s cannot map the all-reduce buffers", d[r]->name);
+            (r > 0 &&
+             cudaEventCreateWithFlags(&g->done[r], cudaEventDisableTiming) != cudaSuccess)) {
+            if (err && err_cap)
+                snprintf(err, err_cap, "%s cannot map the all-reduce buffers", d[r]->name);
             cu_tp_free(g);
             return NULL;
         }
-        g->rank[r] = model_create(d[r], cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, &tr, err, err_cap);
+        g->rank[r] = model_create(d[r], cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, &tr, err,
+                                  err_cap);
         if (!g->rank[r]) {
             cu_tp_free(g);
             return NULL;
@@ -1904,7 +1941,8 @@ CuTp *cu_tp_create(CuDev *const *d, int n, const Config *cfg, const TransformerW
 int cu_tp_begin(CuTp *g, const DvStep *st, int *fence_fd) {
     *fence_fd = -1;
     CuModel *m0 = g ? g->rank[0] : NULL;
-    if (!m0 || !st || st->n <= 0 || st->n > m0->max_rows || (m0->first ? !st->tokens : !st->x) || m0->pending)
+    if (!m0 || !st || st->n <= 0 || st->n > m0->max_rows || (m0->first ? !st->tokens : !st->x) ||
+        m0->pending)
         return -1;
     /* Step 1: every rank's inputs; each embeds or copies the same rows. */
     int nw = 0;
@@ -1991,13 +2029,16 @@ float *cu_tp_end(CuTp *g) {
             cudaSetDevice(m->dev->index);
             bad |= cudaEventSynchronize(m->dev->ev_end[m->dev->cur]) != cudaSuccess;
             float ms = 0.0f;
-            if (cudaEventElapsedTime(&ms, m->dev->ev_start[m->dev->cur], m->dev->ev_end[m->dev->cur]) ==
-                    cudaSuccess && ms >= 0.0f)
+            if (cudaEventElapsedTime(&ms, m->dev->ev_start[m->dev->cur],
+                                     m->dev->ev_end[m->dev->cur]) == cudaSuccess &&
+                ms >= 0.0f)
                 cu_dev_add_busy(m->dev, (unsigned long long)((double)ms * 1e6));
         }
         if (*m->tp_err_h) {
-            fprintf(stderr, CU_TAG " tensor-parallel rank %d of %d: an all-reduce wait ran past its budget; "
-                    "the group was out of step (the step fails, the next one starts in step)\n", r, g->n);
+            fprintf(stderr, CU_TAG " tensor-parallel rank %d of %d: an all-reduce wait ran past "
+                    "its budget; "
+                    "the group was out of step (the step fails, the next one starts in step)\n",
+                    r, g->n);
             bad = 1;
         }
     }
@@ -2011,7 +2052,8 @@ float *cu_tp_end(CuTp *g) {
 void cu_tp_test_fault(CuTp *g, int rank, double budget_s) {
     if (!g) return;
     g->drop = rank;
-    for (int r = 0; budget_s > 0 && r < g->n; r++) g->rank[r]->tp_budget = (long long)(budget_s * 1e9);
+    for (int r = 0; budget_s > 0 && r < g->n; r++)
+        g->rank[r]->tp_budget = (long long)(budget_s * 1e9);
 }
 
 int cu_tp_test_same_x(CuTp *g, int rows) {
@@ -2023,7 +2065,8 @@ int cu_tp_test_same_x(CuTp *g, int rows) {
     same = same && cudaMemcpy(a, g->rank[0]->x, b, cudaMemcpyDeviceToHost) == cudaSuccess;
     for (int r = 1; same && r < g->n; r++) {
         cudaSetDevice(g->rank[r]->dev->index);
-        same = cudaMemcpy(o, g->rank[r]->x, b, cudaMemcpyDeviceToHost) == cudaSuccess && memcmp(a, o, b) == 0;
+        same = cudaMemcpy(o, g->rank[r]->x, b, cudaMemcpyDeviceToHost) == cudaSuccess &&
+               memcmp(a, o, b) == 0;
     }
     free(a);
     free(o);
@@ -2036,7 +2079,9 @@ size_t cu_tp_device_bytes(const CuTp *g, int rank) {
 
 int cu_tp_ranks(const CuTp *g) { return g ? g->n : 0; }
 
-CuModel *cu_tp_rank(CuTp *g, int rank) { return g && rank >= 0 && rank < g->n ? g->rank[rank] : NULL; }
+CuModel *cu_tp_rank(CuTp *g, int rank) {
+    return g && rank >= 0 && rank < g->n ? g->rank[rank] : NULL;
+}
 
 int cu_tp_forward(CuTp *g, const DvStep *s, float *out) {
     int fd = -1;

@@ -212,7 +212,7 @@ typedef struct {
     int         gpu_layer_n;
     const char *gpu_layers_str;
     const char *placement;     /* --placement auto|single|data|layers (NULL = auto) */
-    int         tensor_parallel; /* --tensor-parallel <N>: GPUs per tensor-parallel group (1: none) */
+    int         tensor_parallel; /* --tensor-parallel <N>: GPUs a tensor-parallel group (1: none) */
     bool  placement_reprobe;   /* --placement-reprobe: measure again, not the cached decision */
     char  *kv_offload_dir;     /* --kv-offload <dir>: disk-backed KV (Phase 31) */
     float  kv_ram_fraction;    /* --kv-ram-fraction <f>: KV RAM budget (0=0.60) */

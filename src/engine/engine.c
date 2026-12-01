@@ -98,7 +98,7 @@ typedef struct EngineState {
     } dev[ENGINE_MAX_DEVICES];
     int           grp_busy[BATCH_CORE_MAX_GROUPS];   /* a device job runs the batch core group */
     unsigned      kick_first;      /* kick_device: the group tried first (after the last submitted) */
-    unsigned      grp_steps[BATCH_CORE_MAX_GROUPS];  /* the group's steps already observed (metrics) */
+    unsigned      grp_steps[BATCH_CORE_MAX_GROUPS];  /* the group's steps observed (metrics) */
     int           hang_reported;
     int64_t       hang_next;       /* --isolate-engine: the watchdog's next check, after it acted */
     unsigned      bug_flip[4];     /* decision_site alternation (simulation only) */

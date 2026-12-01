@@ -1592,7 +1592,8 @@ int main(int argc, char **argv) {
                                        args.parallel_batch > slots ? args.parallel_batch : slots,
                                        args.placement, args.placement_reprobe, model_id, tp->num_threads,
                                        args.gpu_layer_list, args.gpu_layer_n, args.gpu_layers_str,
-                                       args.isolate_engine, &loaded_cfg, simd_forced, args.tensor_parallel };
+                                       args.isolate_engine, &loaded_cfg, simd_forced,
+                                       args.tensor_parallel };
             if (device_setup(&api_ctx, &p, &w, &mc, tp, s->max_seq_len, &dso) != 0) return 1;
         }
 

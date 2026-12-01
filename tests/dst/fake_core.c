@@ -406,7 +406,9 @@ int batch_core_run(BatchCore *bc, int g, int d, int may_fence, int *fence_fd) {
          * pieces sit in the jobs' buffers until the engine has its DONE.
          * A GPU stage the engine lets fly is collected by a later run. */
         gr->stage++;
-        if (gr->stage == bc->n_parts && may_fence && begin_fence(bc, g, fence_fd) == 0) { fenced = 1; break; }
+        if (gr->stage == bc->n_parts && may_fence && begin_fence(bc, g, fence_fd) == 0) {
+            fenced = 1; break;
+        }
         if (gr->stage == bc->n_parts) {
             consume(bc, g);
             completed = 1;

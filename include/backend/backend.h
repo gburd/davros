@@ -286,8 +286,8 @@ typedef struct DvBackendOps {
      * classifier on the last part. 0 when the backend cannot say; the
      * caller then estimates from the file. What a caller sizes the
      * context by (cli/device_multi.c). NULL in backends without it. */
-    size_t      (*part_fixed_bytes)(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
-                                    const DvPartSpec *spec);
+    size_t (*part_fixed_bytes)(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
+                               const DvPartSpec *spec);
 
     /* Tensor parallel (ABI 11, ROADMAP 5.6; NULL in backends without it;
      * n is 2 to DV_TP_MAX):
@@ -299,12 +299,15 @@ typedef struct DvBackendOps {
      * devices. tp_supported says why a model cannot split over n devices
      * (NULL when it can). tp_fixed_bytes and tp_kv_bytes_per_pos are
      * part_fixed_bytes and kv_bytes_per_pos for device `rank` of the n. */
-    const char *(*tp_supported)(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int n);
-    DvPart     *(*part_create_tp)(DvDevice *const *d, int n, const Config *cfg, const TransformerWeights *w,
-                                  const DvPartSpec *spec, char *err, size_t err_cap);
-    size_t      (*tp_fixed_bytes)(const Config *cfg, const TransformerWeights *w, const DvPartSpec *spec, int rank,
+    const char *(*tp_supported)(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                                int n);
+    DvPart *(*part_create_tp)(DvDevice *const *d, int n, const Config *cfg,
+                              const TransformerWeights *w, const DvPartSpec *spec, char *err,
+                              size_t err_cap);
+    size_t (*tp_fixed_bytes)(const Config *cfg, const TransformerWeights *w, const DvPartSpec *spec,
+                             int rank, int n);
+    size_t (*tp_kv_bytes_per_pos)(const Config *cfg, const MoEConfig *mc, int l0, int l1, int rank,
                                   int n);
-    size_t      (*tp_kv_bytes_per_pos)(const Config *cfg, const MoEConfig *mc, int l0, int l1, int rank, int n);
 } DvBackendOps;
 
 /* 1 when ops' table (a module of an older ABI may have a shorter one)

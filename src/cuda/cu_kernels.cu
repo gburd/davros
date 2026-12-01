@@ -1588,11 +1588,12 @@ extern "C" int cu_enc_attention(void *st, const float *q, const float *k, const 
 
 static __device__ __forceinline__ size_t tp_slot(unsigned c) { return (size_t)(c & 1u); }
 
-__global__ void tp_publish_kernel(const float *part, float *hbuf, volatile unsigned *flags, unsigned *counter,
-                                  int rank, int n_ranks, size_t count) {
+__global__ void tp_publish_kernel(const float *part, float *hbuf, volatile unsigned *flags,
+                                  unsigned *counter, int rank, int n_ranks, size_t count) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     unsigned c = counter[0] + 1u;
-    if (i < count) ((volatile float *)hbuf)[(tp_slot(c) * (size_t)n_ranks + (size_t)rank) * count + i] = part[i];
+    const size_t row = (tp_slot(c) * (size_t)n_ranks + (size_t)rank) * count;
+    if (i < count) ((volatile float *)hbuf)[row + i] = part[i];
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0 && atomicAdd(&counter[1], 1u) == gridDim.x - 1) {
@@ -1619,8 +1620,8 @@ static __device__ __forceinline__ long long tp_now_ns(void) {
 /* One thread: every rank's flag at the next sync point, or past budget_ns
  * of wall time the error flag; once it is set, later waits return at once
  * (the step fails rather than hangs). Then the sync point advances. */
-__global__ void tp_wait_kernel(volatile const unsigned *flags, unsigned *counter, volatile int *err, int n_ranks,
-                               long long budget_ns) {
+__global__ void tp_wait_kernel(volatile const unsigned *flags, unsigned *counter, volatile int *err,
+                               int n_ranks, long long budget_ns) {
     unsigned c = counter[0] + 1u;
     long long t0 = tp_now_ns();
     for (int r = 0; r < n_ranks && !*err; r++)
@@ -1635,10 +1636,12 @@ __global__ void tp_wait_kernel(volatile const unsigned *flags, unsigned *counter
 
 /* Thread per float: x[i] += the ranks' hbuf[slot][r][i] summed in rank
  * order (the sync point already advanced by tp_wait_kernel). */
-__global__ void tp_reduce_kernel(float *x, const float *hbuf, const unsigned *counter, int n_ranks, size_t count) {
+__global__ void tp_reduce_kernel(float *x, const float *hbuf, const unsigned *counter, int n_ranks,
+                                 size_t count) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
-    const volatile float *h = (const volatile float *)hbuf + tp_slot(counter[0]) * (size_t)n_ranks * count;
+    const volatile float *h = (const volatile float *)hbuf +
+                              tp_slot(counter[0]) * (size_t)n_ranks * count;
     float s = 0.0f;
     for (int r = 0; r < n_ranks; r++) s += h[(size_t)r * count + i];
     x[i] = x[i] + s;

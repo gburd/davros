@@ -836,7 +836,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             char *end = NULL;
             long n = strtol(v, &end, 10);
             if (end == v || *end != '\0' || n < 1 || n > DV_TP_MAX) {
-                fprintf(stderr, "Error: --tensor-parallel must be 1 to " DV_TP_MAX_STR " (GPUs per group)\n");
+                fprintf(stderr, "Error: --tensor-parallel must be 1 to " DV_TP_MAX_STR
+                                " (GPUs per group)\n");
                 return TN_ERR_INVALID_CONFIG;
             }
             args->tensor_parallel = (int)n;
@@ -1374,8 +1375,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
         return TN_ERR_INVALID_CONFIG;
     }
     if (args->tensor_parallel > 1 && (!args->device || !strchr(args->device, ','))) {
-        fprintf(stderr, "Error: --tensor-parallel %d needs a --device list of that many GPUs or more "
-                "(cuda:0,cuda:1,...)\n", args->tensor_parallel);
+        fprintf(stderr, "Error: --tensor-parallel %d needs a --device list of that many GPUs or "
+                "more (cuda:0,cuda:1,...)\n", args->tensor_parallel);
         return TN_ERR_INVALID_CONFIG;
     }
 

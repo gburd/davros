@@ -111,7 +111,8 @@ static int group_runs(MultiDev *d, int *nd, int n, const Config *cfg, const Tran
         if (d[i].is_cpu || d[i].ops != d[i - i % n].ops || !dv_op_has(d[i].ops, tp_supported) ||
             !dv_op_has(d[i].ops, part_create_tp) || !dv_op_has(d[i].ops, tp_fixed_bytes) ||
             !dv_op_has(d[i].ops, tp_kv_bytes_per_pos))
-            why = "every device of a group is a GPU of one backend that runs tensor parallel (cuda)";
+            why = "every device of a group is a GPU of one backend that runs tensor parallel "
+                  "(cuda)";
     if (!why) why = d[0].ops->tp_supported(cfg, w, mc, n);
     if (why) {
         fprintf(stderr, "Error: --device %s with --tensor-parallel %d: %s\n", list, n, why);
@@ -129,7 +130,7 @@ static int group_runs(MultiDev *d, int *nd, int n, const Config *cfg, const Tran
         run.tp = n;
         run.room = room;
         run.exact = 1;
-        snprintf(run.spec, sizeof(run.spec), "%.30s+%d", d[k * n].spec, (n - 1) % 10);   /* n <= 8 */
+        snprintf(run.spec, sizeof(run.spec), "%.30s+%d", d[k * n].spec, (n - 1) % 10); /* n <= 8 */
         d[k] = run;
     }
     for (int k = runs; k < *nd; k++) memset(&d[k], 0, sizeof(d[k]));
@@ -243,7 +244,8 @@ static size_t part_fixed(const MultiDev *di, const Config *cfg, const Transforme
 
 /* KV bytes a position a request of layers [l0, l1) on di: a run's
  * largest rank's share. */
-static size_t kv_per_pos(const MultiDev *di, const Config *cfg, const MoEConfig *mc, int l0, int l1) {
+static size_t kv_per_pos(const MultiDev *di, const Config *cfg, const MoEConfig *mc, int l0,
+                         int l1) {
     if (di->tp <= 1) return di->ops->kv_bytes_per_pos(di->dev, cfg, mc, l0, l1);
     size_t most = 0;
     for (int r = 0; r < di->tp; r++) {
@@ -255,8 +257,8 @@ static size_t kv_per_pos(const MultiDev *di, const Config *cfg, const MoEConfig 
 
 /* A part of layers [l0, l1) on di: one device's, or a run's over its
  * devices (part_create_tp). NULL with the reason in err. */
-static DvPart *part_on(const MultiDev *di, const Config *cfg, const TransformerWeights *w, const DvPartSpec *s,
-                       char *err, size_t cap) {
+static DvPart *part_on(const MultiDev *di, const Config *cfg, const TransformerWeights *w,
+                       const DvPartSpec *s, char *err, size_t cap) {
     if (di->tp > 1) return di->ops->part_create_tp(di->tp_dev, di->tp, cfg, w, s, err, cap);
     return di->ops->part_create(di->dev, cfg, w, s, err, cap);
 }
@@ -344,7 +346,8 @@ static int probe_cost(const MultiDev *di, int first, int last, const Config *cfg
 /* Every device's layer cap with the KV of ctx positions a request; the
  * layers they hold together. */
 static int caps_at(const MultiDev *d, int nd, const Config *cfg, const TransformerWeights *w,
-                   const MoEConfig *mc, size_t file, const DeviceSetupOptions *o, int ctx, int *cap) {
+                   const MoEConfig *mc, size_t file, const DeviceSetupOptions *o, int ctx,
+                   int *cap) {
     int total = 0;
     for (int i = 0; i < nd; i++) {
         cap[i] = layers_cap(&d[i], i == nd - 1, cfg, w, mc, file, o, ctx);
@@ -380,8 +383,9 @@ static int plan_counts(const MultiDev *d, int nd, const Config *cfg, const Trans
                     "--gpu-layers n1,n2,...\n", o->device, d[i].spec, err[0] ? err : "too few layers");
             return -1;
         }
-        printf("[placement] %s (%s): %.2f ms a layer + %.2f ms at %d row%s a step; holds %d of %d layers "
-               "at %d positions a request\n", d[i].spec, d[i].ops->device_name(d[i].dev), cost[i].per_layer * 1e3,
+        printf("[placement] %s (%s): %.2f ms a layer + %.2f ms at %d row%s a step; holds %d of %d "
+               "layers at %d positions a request\n",
+               d[i].spec, d[i].ops->device_name(d[i].dev), cost[i].per_layer * 1e3,
                cost[i].fixed * 1e3, rows, rows == 1 ? "" : "s", cap[i], n, ctx);
         layers[i] = i == nd - 1 ? 1 : 0;
     }
@@ -402,8 +406,9 @@ static int plan_counts(const MultiDev *d, int nd, const Config *cfg, const Trans
  * MULTI_CTX_STEP up to ctx (ctx itself when it fits) at which every
  * device's part and its KV fit its room, and the CPU's KV the host's KV
  * budget. 0 when not even MULTI_CTX_STEP positions fit. */
-static int fit_ctx(const MultiDev *d, int nd, const int *layers, const Config *cfg, const TransformerWeights *w,
-                   const MoEConfig *mc, const DeviceSetupOptions *o, int ctx) {
+static int fit_ctx(const MultiDev *d, int nd, const int *layers, const Config *cfg,
+                   const TransformerWeights *w, const MoEConfig *mc, const DeviceSetupOptions *o,
+                   int ctx) {
     PlacementDevFit f[DEVICE_MULTI_MAX];
     size_t file = src_path_bytes(o->model_path);
     int k = 0;
@@ -472,7 +477,8 @@ static void plan_pipeline_n(ApiContext *ctx, const Config *cfg, const DeviceSetu
     } else if (min > 0) {
         ctx->pipe_min_jobs = min;
         ctx->placement = "layers";
-        printf("; the pipeline from %d request%s, %d groups\n", min, min == 1 ? "" : "s", ctx->pipe_groups);
+        printf("; the pipeline from %d request%s, %d groups\n", min, min == 1 ? "" : "s",
+               ctx->pipe_groups);
     } else {
         ctx->pipe_min_jobs = 0;
         ctx->placement = "single";
@@ -563,9 +569,10 @@ int device_setup_multi(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     /* Step 2: the context every device's KV allows, then the parts. */
     ctx_len = fit_ctx(d, nd, layers, cfg, w, mc, o, max_seq);
     if (ctx_len == 0) {
-        fprintf(stderr, "Error: --device %s: the split's parts and the KV of %d request%s of %d positions do "
-                "not fit the devices' free memory; use a smaller --parallel, or another split\n", o->device,
-                o->slots, o->slots == 1 ? "" : "s", max_seq < MULTI_CTX_STEP ? max_seq : MULTI_CTX_STEP);
+        fprintf(stderr, "Error: --device %s: the split's parts and the KV of %d request%s of %d "
+                "positions do not fit the devices' free memory; use a smaller --parallel, or "
+                "another split\n", o->device, o->slots, o->slots == 1 ? "" : "s",
+                max_seq < MULTI_CTX_STEP ? max_seq : MULTI_CTX_STEP);
         close_all(d, nd);
         return -1;
     }
@@ -592,9 +599,11 @@ int device_setup_multi(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     for (int p = 0; p < ctx->n_parts; p++) {
         int l1 = p == g ? n : ctx->part_l0[p + 1];
         char over[32] = "";
-        if (ctx->part_tp[p] > 1) snprintf(over, sizeof(over), " x %d (tensor parallel)", ctx->part_tp[p]);
-        printf("[GPU] %s%s: layers %d-%d (%.2f GB)\n", ctx->part_ops[p]->device_name(ctx->part_dev[p]), over,
-               ctx->part_l0[p], l1 - 1, (double)ctx->part_ops[p]->part_memory(ctx->parts[p]) / 1e9);
+        if (ctx->part_tp[p] > 1)
+            snprintf(over, sizeof(over), " x %d (tensor parallel)", ctx->part_tp[p]);
+        printf("[GPU] %s%s: layers %d-%d (%.2f GB)\n",
+               ctx->part_ops[p]->device_name(ctx->part_dev[p]), over, ctx->part_l0[p], l1 - 1,
+               (double)ctx->part_ops[p]->part_memory(ctx->parts[p]) / 1e9);
     }
     if (o->gpu_attention && strcmp(o->gpu_attention, "gqa") == 0)
         for (int p = 0; p < ctx->n_parts; p++)

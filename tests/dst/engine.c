@@ -557,7 +557,8 @@ static RunResult run_one(uint64_t seed) {
     /* As the server: the workers' completion fibers and the GPU fence
      * waiter run on the engine's loop. */
     for (int k = 0; k < g_n_eng; k++) {
-        for (int d = 0; d < g_n_dev; d++) device_worker_set_loop(E[k].device[d], xtc_app_loop(g_app));
+        for (int d = 0; d < g_n_dev; d++)
+            device_worker_set_loop(E[k].device[d], xtc_app_loop(g_app));
         E[k].loop = xtc_app_loop(g_app);
     }
     if (xtc_app_start(g_app, kids, g_n_eng) != XTC_OK) {
@@ -616,7 +617,8 @@ static RunResult run_one(uint64_t seed) {
     res.fp = g_fp;
     if (rc != XTC_OK) { snprintf(res.why, sizeof(res.why), "run did not quiesce (rc %d)", rc); goto out; }
     if (!dev_idle) {
-        snprintf(res.why, sizeof(res.why), "a device job's DONE was never delivered (cpu0 %s, gpus %s, "
+        snprintf(res.why, sizeof(res.why),
+                 "a device job's DONE was never delivered (cpu0 %s, gpus %s, "
                  "%d jobs, kills %d, restarts %d, shutdown %d, engine pid %s)",
                  dev_idle0 ? "idle" : "busy", dev_idle1 ? "idle" : "busy", g_dev_submitted,
                  atomic_load(&g_kills_hit), restarts, atomic_load(&E[0].shutdown),

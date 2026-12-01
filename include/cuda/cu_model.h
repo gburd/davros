@@ -102,8 +102,8 @@ size_t cu_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0,
  * copy fits), each in whole 2 MiB granules, and a granule for each KV
  * allocation's rounding. Never below cu_model_device_bytes less
  * kv_bytes_per_pos's KV. 0 for a bad range. */
-size_t cu_model_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int l0, int l1,
-                            int max_seq, int max_rows);
+size_t cu_model_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                            int l0, int l1, int max_seq, int max_rows);
 
 /* One step, as DvBackendOps begin/end (backend/backend.h): begin queues it
  * and returns its completion as a pollable fd in *fence_fd (-1: it already
@@ -136,9 +136,11 @@ int cu_model_forward(CuModel *m, const DvStep *s, float *out);
 #define CU_TP_MAX_STR DV_TP_MAX_STR
 typedef struct CuTp CuTp;
 /* NULL when layers of this model split over n GPUs, else why not. */
-const char *cu_tp_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int n);
-CuTp *cu_tp_create(CuDev *const *d, int n, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                   int l0, int l1, int n_slots, int max_seq, int max_rows, char *err, size_t err_cap);
+const char *cu_tp_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                            int n);
+CuTp *cu_tp_create(CuDev *const *d, int n, const Config *cfg, const TransformerWeights *w,
+                   const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq, int max_rows,
+                   char *err, size_t err_cap);
 void cu_tp_free(CuTp *g);
 /* As cu_model_begin / cu_model_end / cu_model_forward for the group. */
 int cu_tp_begin(CuTp *g, const DvStep *s, int *fence_fd);
@@ -157,9 +159,10 @@ void cu_tp_test_fault(CuTp *g, int rank, double budget_s);
  * hold rank 0's bits (the all-reduce's promise), else 0. */
 int cu_tp_test_same_x(CuTp *g, int rows);
 /* cu_model_fixed_bytes and cu_model_kv_bytes_per_pos for rank r of n. */
-size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int l0, int l1,
-                         int max_seq, int max_rows, int rank, int n);
-size_t cu_tp_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1, int rank, int n);
+size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                         int l0, int l1, int max_seq, int max_rows, int rank, int n);
+size_t cu_tp_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1, int rank,
+                              int n);
 
 /* Tests: whether Q8_0 GEMVs round activations to 8 bits (on by default,
  * as the CPU's Q8_0 path; off: F32 activations). */

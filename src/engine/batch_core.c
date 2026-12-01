@@ -1968,7 +1968,8 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
         opt->max_batch_rows < (opt->routes > 1 ? opt->n_slots / opt->routes : opt->n_slots) ||
         !batch_core_supported(w, mc) ||
         opt->n_parts < 0 || opt->n_parts > API_MAX_PARTS_CORE || (opt->n_parts > 0 && (!opt->ops || !opt->part)) ||
-        opt->groups < 0 || opt->groups > BATCH_CORE_MAX_GROUPS || (opt->groups > 1 && opt->groups > opt->n_parts) ||
+        opt->groups < 0 || opt->groups > BATCH_CORE_MAX_GROUPS ||
+        (opt->groups > 1 && opt->groups > opt->n_parts) ||
         opt->routes < 0 || opt->routes > 2 ||   /* data mode's admission weighs two routes */
         (opt->routes > 1 && (!opt->route_part || !opt->route_slot || !opt->route_t1 || !opt->route_tn)))
         return NULL;

@@ -712,7 +712,8 @@ static void test_context_72b(void) {
     PlacementDevFit f[4];
     static const int w6[4] = { 22, 22, 21, 15 }, even[4] = { 21, 21, 21, 17 };
     dev72(f, even, 4);
-    TEST_ASSERT_EQ(placement_fit_ctx(f, 4, 16, 2048, 256), 768, "21/21/21/17, 16 requests: 768 positions");
+    TEST_ASSERT_EQ(placement_fit_ctx(f, 4, 16, 2048, 256), 768,
+                   "21/21/21/17, 16 requests: 768 positions");
     /* Halving from 2048 (the rule before) gets 512 here, and from the
      * w6 run's 1024 too: the largest multiple is what gives 768. */
     int halved = 2048;
@@ -724,16 +725,20 @@ static void test_context_72b(void) {
     TEST_ASSERT_EQ(halved, 512, "halving stops at 512 where 768 fits");
     TEST_ASSERT_EQ(placement_fit_ctx(f, 4, 4, 2048, 256), 2048, "4 requests: the whole 2048");
     dev72(f, w6, 4);
-    TEST_ASSERT_EQ(placement_fit_ctx(f, 4, 16, 2048, 256), 256, "the w6 split 22/22/21/15: device 0 is full at 256");
-    TEST_ASSERT_EQ(placement_fit_ctx(f, 4, 16, 200, 256), 200, "a context below the step: kept whole when it fits");
+    TEST_ASSERT_EQ(placement_fit_ctx(f, 4, 16, 2048, 256), 256,
+                   "the w6 split 22/22/21/15: device 0 is full at 256");
+    TEST_ASSERT_EQ(placement_fit_ctx(f, 4, 16, 200, 256), 200,
+                   "a context below the step: kept whole when it fits");
     f[0].room = 1e9;
     TEST_ASSERT_EQ(placement_fit_ctx(f, 4, 16, 2048, 256), 0, "a part over its room: 0 (refused)");
     dev72(f, even, 4);
     f[2].fixed = -1;
-    TEST_ASSERT_EQ(placement_fit_ctx(f, 4, 16, 2048, 256), 0, "a part the backend cannot size: 0 (refused)");
+    TEST_ASSERT_EQ(placement_fit_ctx(f, 4, 16, 2048, 256), 0,
+                   "a part the backend cannot size: 0 (refused)");
     /* A CPU part: its KV budget bounds every request's positions together. */
     PlacementDevFit cpu[2] = { { 1, 0, 0, 16 * 600 }, { 1e12, 0, 1, 0 } };
-    TEST_ASSERT_EQ(placement_fit_ctx(cpu, 2, 16, 2048, 256), 512, "a CPU budget of 9600 positions: 512 each");
+    TEST_ASSERT_EQ(placement_fit_ctx(cpu, 2, 16, 2048, 256), 512,
+                   "a CPU budget of 9600 positions: 512 each");
 }
 
 static void test_pick_pipeline_n(void) {

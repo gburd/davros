@@ -301,14 +301,17 @@ static size_t free_now(void) {
  * two KV allocations' rounding and the dequant scratch's, which the count
  * takes at their worst), and the arena has no byte the count did not
  * place. */
-static void check_part_bytes(const char *what, size_t want, size_t held, size_t fell, size_t unused) {
+static void check_part_bytes(const char *what, size_t want, size_t held, size_t fell,
+                             size_t unused) {
     const size_t grain = (size_t)2 << 20;
-    printf("  %s: counted %zu, held %zu, free memory fell %zu (%+lld against the count)\n", what, want, held, fell,
-           (long long)fell - (long long)want);
-    TEST_ASSERT(unused == 0, "the part's arena is the count's size: no piece left out or counted twice");
+    printf("  %s: counted %zu, held %zu, free memory fell %zu (%+lld against the count)\n", what,
+           want, held, fell, (long long)fell - (long long)want);
+    TEST_ASSERT(unused == 0,
+                "the part's arena is the count's size: no piece left out or counted twice");
     TEST_ASSERT(held <= want, "part_fixed_bytes + KV covers the part's allocations");
     TEST_ASSERT(fell <= want, "part_fixed_bytes + KV covers what the device lost to the part");
-    TEST_ASSERT(want - fell <= 3 * grain, "part_fixed_bytes + KV is within 3 granules of what the device lost");
+    TEST_ASSERT(want - fell <= 3 * grain,
+                "part_fixed_bytes + KV is within 3 granules of what the device lost");
 }
 
 /* Part 12: a part's device bytes without copies against the count the
@@ -323,15 +326,17 @@ static void fixed_bytes(CuDev *d, const LoadedModel *M) {
     for (int k = 0; k < 3; k++) {
         char err[256] = "", what[64];
         const size_t f0 = free_now();
-        CuModel *p = cu_model_create(d, &M->config, &M->weights, &M->moe_config, r0[k], r1[k], 2, 320, 24, err,
-                                     sizeof(err));
+        CuModel *p = cu_model_create(d, &M->config, &M->weights, &M->moe_config, r0[k], r1[k], 2,
+                                     320, 24, err, sizeof(err));
         const size_t f1 = free_now();
         TEST_ASSERT(p != NULL, "a part without F16 copies");
         if (!p) { printf("  %s\n", err); continue; }
-        size_t want = cu_model_fixed_bytes(&M->config, &M->weights, &M->moe_config, r0[k], r1[k], 320, 24) +
-                      (size_t)2 * 320 * cu_model_kv_bytes_per_pos(&M->config, &M->moe_config, r0[k], r1[k]);
+        const MoEConfig *mc = &M->moe_config;
+        size_t want = cu_model_fixed_bytes(&M->config, &M->weights, mc, r0[k], r1[k], 320, 24);
+        want += (size_t)2 * 320 * cu_model_kv_bytes_per_pos(&M->config, mc, r0[k], r1[k]);
         snprintf(what, sizeof(what), "layers %d-%d", r0[k], r1[k] - 1);
-        check_part_bytes(what, want, cu_model_device_bytes(p), f0 > f1 ? f0 - f1 : 0, cu_model_arena_unused(p));
+        check_part_bytes(what, want, cu_model_device_bytes(p), f0 > f1 ? f0 - f1 : 0,
+                         cu_model_arena_unused(p));
         cu_model_free(p);
     }
     if (old) setenv("DAVROS_CU_F16_COPIES_MB", keep, 1);
@@ -349,16 +354,19 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
         printf("  (tensor parallel over %d: %s) skipped\n", n, why);
         /* Every type the module runs slices but trellis: a model that runs
          * here is refused only for its shape or its trellis weights. */
-        TEST_ASSERT(!strstr(why, "weight type"), "tensor parallel: every projection type the module runs slices");
+        TEST_ASSERT(!strstr(why, "weight type"),
+                    "tensor parallel: every projection type the module runs slices");
         return;
     }
     setenv("CUDA_LAUNCH_BLOCKING", "1", 1);
     why = cu_tp_supported(&M->config, &M->weights, &M->moe_config, n);
     unsetenv("CUDA_LAUNCH_BLOCKING");
-    TEST_ASSERT(why && strstr(why, "CUDA_LAUNCH_BLOCKING"), "tensor parallel: refused with serialized launches");
+    TEST_ASSERT(why && strstr(why, "CUDA_LAUNCH_BLOCKING"),
+                "tensor parallel: refused with serialized launches");
     CuDev *dv[CU_TP_MAX] = { NULL };
     int opened = 1;
-    for (int r = 0; r < n; r++) opened &= (dv[r] = cu_dev_open(r % 2 ? i1 : i0, err, sizeof(err))) != NULL;
+    for (int r = 0; r < n; r++)
+        opened &= (dv[r] = cu_dev_open(r % 2 ? i1 : i0, err, sizeof(err))) != NULL;
     TEST_ASSERT(opened, "tensor parallel: a device opening per rank");
     if (!opened) {
         printf("  %s\n", err);
@@ -370,7 +378,8 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
     if (old) snprintf(keep, sizeof(keep), "%s", old);
     setenv("DAVROS_CU_F16_COPIES_MB", "0", 1);   /* the byte count below is without copies */
     const size_t f0 = i0 == i1 ? free_now() : 0;
-    CuTp *g = cu_tp_create(dv, n, &M->config, &M->weights, &M->moe_config, 0, L, 2, 320, 16, err, sizeof(err));
+    CuTp *g = cu_tp_create(dv, n, &M->config, &M->weights, &M->moe_config, 0, L, 2, 320, 16, err,
+                           sizeof(err));
     const size_t f1 = i0 == i1 ? free_now() : 0;
     if (old) setenv("DAVROS_CU_F16_COPIES_MB", keep, 1);
     else unsetenv("DAVROS_CU_F16_COPIES_MB");
@@ -385,10 +394,13 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
      * mapped all-reduce buffers are host memory). */
     size_t want_all = 0, held_all = 0, unused_all = 0;
     for (int r = 0; r < n; r++) {
-        size_t want = cu_tp_fixed_bytes(&M->config, &M->weights, &M->moe_config, 0, L, 320, 16, r, n) +
-                      (size_t)2 * 320 * cu_tp_kv_bytes_per_pos(&M->config, &M->moe_config, 0, L, r, n);
-        TEST_ASSERT(cu_tp_device_bytes(g, r) <= want, "tensor parallel: cu_tp_fixed_bytes + KV covers the rank");
-        TEST_ASSERT(cu_model_arena_unused(cu_tp_rank(g, r)) == 0, "tensor parallel: the rank's arena is its count");
+        const MoEConfig *mc = &M->moe_config;
+        size_t want = cu_tp_fixed_bytes(&M->config, &M->weights, mc, 0, L, 320, 16, r, n);
+        want += (size_t)2 * 320 * cu_tp_kv_bytes_per_pos(&M->config, mc, 0, L, r, n);
+        TEST_ASSERT(cu_tp_device_bytes(g, r) <= want,
+                    "tensor parallel: cu_tp_fixed_bytes + KV covers the rank");
+        TEST_ASSERT(cu_model_arena_unused(cu_tp_rank(g, r)) == 0,
+                    "tensor parallel: the rank's arena is its count");
         want_all += want;
         held_all += cu_tp_device_bytes(g, r);
         unused_all += cu_model_arena_unused(cu_tp_rank(g, r));
@@ -398,12 +410,15 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
         char what[64];
         snprintf(what, sizeof(what), "tensor parallel x%d, every rank", n);
         const size_t fell = f0 > f1 ? f0 - f1 : 0;
-        printf("  %s: counted %zu, held %zu, free memory fell %zu (%+lld against the count)\n", what, want_all,
-               held_all, fell, (long long)fell - (long long)want_all);
-        TEST_ASSERT(fell <= want_all && want_all - fell <= (size_t)n * 3 * ((size_t)2 << 20) && unused_all == 0,
-                    "tensor parallel: the ranks' counts cover what the device lost, within 3 granules a rank");
+        printf("  %s: counted %zu, held %zu, free memory fell %zu (%+lld against the count)\n",
+               what, want_all, held_all, fell, (long long)fell - (long long)want_all);
+        TEST_ASSERT(fell <= want_all && want_all - fell <= (size_t)n * 3 * ((size_t)2 << 20) &&
+                        unused_all == 0,
+                    "tensor parallel: the ranks' counts cover what the device lost, within 3 "
+                    "granules a rank");
     }
-    float *a = (float *)malloc((size_t)8 * V * sizeof(float)), *b = (float *)malloc((size_t)8 * V * sizeof(float));
+    float *a = (float *)malloc((size_t)8 * V * sizeof(float)),
+          *b = (float *)malloc((size_t)8 * V * sizeof(float));
     double worst = 0;
     int same = 1;
     /* 8-row prefill of slot 1, then 16 single rows of the same tokens. */
@@ -411,11 +426,14 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
     unsigned char wt[8];
     for (int i = 0; i < 8; i++) { ps[i] = i; sl[i] = 1; wt[i] = i == 7; }
     DvStep s8 = { 8, seq, NULL, ps, sl, wt };
-    TEST_ASSERT(cu_tp_forward(g, &s8, a) == 0 && fwd(gm, seq, ps, sl, wt, 8, b) == 0, "tensor parallel: prefill");
+    TEST_ASSERT(cu_tp_forward(g, &s8, a) == 0 && fwd(gm, seq, ps, sl, wt, 8, b) == 0,
+                "tensor parallel: prefill");
     double ep = rel_l2(a, b, V);
     printf("  tensor parallel x%d: 8-row prefill relative L2 %.2e against one part\n", n, ep);
-    TEST_ASSERT(ep < GEMM_MAX_REL && argmax(a, V) == argmax(b, V), "tensor parallel: prefill matches one part");
-    TEST_ASSERT(cu_tp_test_same_x(g, 8), "tensor parallel: after the prefill every rank's x has rank 0's bits");
+    TEST_ASSERT(ep < GEMM_MAX_REL && argmax(a, V) == argmax(b, V),
+                "tensor parallel: prefill matches one part");
+    TEST_ASSERT(cu_tp_test_same_x(g, 8),
+                "tensor parallel: after the prefill every rank's x has rank 0's bits");
     int xsame = 1;
     for (int p = 8; p < 24; p++) {
         int slot = 1, tk = seq[p];
@@ -428,10 +446,12 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
         same &= argmax(a, V) == argmax(b, V);
         xsame &= cu_tp_test_same_x(g, 1);
     }
-    printf("  tensor parallel x%d: 16 decode steps, max |logit diff| %.2e of the range, argmax %s, ranks' x %s\n",
+    printf("  tensor parallel x%d: 16 decode steps, max |logit diff| %.2e of the range, argmax %s, "
+           "ranks' x %s\n",
            n, worst, same ? "same" : "differs", xsame ? "bitwise equal" : "DIFFER");
     TEST_ASSERT(xsame, "tensor parallel: after every decode step every rank's x has rank 0's bits");
-    TEST_ASSERT(worst <= KV16_MAX_DIFF && same, "tensor parallel: decode within KV16_MAX_DIFF, same ids");
+    TEST_ASSERT(worst <= KV16_MAX_DIFF && same,
+                "tensor parallel: decode within KV16_MAX_DIFF, same ids");
     /* Position 23 again: replayed (every rank's graph), then direct. */
     int p = 23, slot = 1, tk = seq[23];
     unsigned char want = 1;
@@ -442,7 +462,8 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
     TEST_ASSERT(cu_tp_forward(g, &s1, a) == 0, "tensor parallel: replayed step");
     for (int r = 0; r < n; r++) cu_model_set_graphs(cu_tp_rank(g, r), 0);
     TEST_ASSERT(cu_tp_forward(g, &s1, b) == 0, "tensor parallel: direct step");
-    TEST_ASSERT(memcmp(a, b, (size_t)V * sizeof(float)) == 0, "tensor parallel: replayed and direct: same logits");
+    TEST_ASSERT(memcmp(a, b, (size_t)V * sizeof(float)) == 0,
+                "tensor parallel: replayed and direct: same logits");
     /* A rank that queues nothing for a step: the others' waits give up
      * (0.2 s budget, direct launches), the step fails, and the next one
      * gets position 23's bits again. */
@@ -450,11 +471,15 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
         cu_tp_test_fault(g, 1, 0.2);
         struct timespec t0, t1;
         clock_gettime(CLOCK_MONOTONIC, &t0);
-        TEST_ASSERT(cu_tp_forward(g, &s1, a) != 0, "tensor parallel: a step with a rank missing fails");
+        TEST_ASSERT(cu_tp_forward(g, &s1, a) != 0,
+                    "tensor parallel: a step with a rank missing fails");
         clock_gettime(CLOCK_MONOTONIC, &t1);
         double took = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
-        printf("  tensor parallel x%d: the step with a rank missing failed after %.3f s (budget 0.2 s)\n", n, took);
-        TEST_ASSERT(took >= 0.19 && took < 5.0, "tensor parallel: the waits give up after their wall-clock budget");
+        printf("  tensor parallel x%d: the step with a rank missing failed after %.3f s (budget "
+               "0.2 s)\n",
+               n, took);
+        TEST_ASSERT(took >= 0.19 && took < 5.0,
+                    "tensor parallel: the waits give up after their wall-clock budget");
         TEST_ASSERT(cu_tp_forward(g, &s1, a) == 0 && memcmp(a, b, (size_t)V * sizeof(float)) == 0,
                     "tensor parallel: the step after a failed one gets the same logits");
     }

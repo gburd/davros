@@ -338,8 +338,10 @@ static void allreduce_parts(void) {
     for (size_t i = 0; ok && i < (size_t)TPSTEPS * TPN * TPC; i++) noise[i] = frand();
     /* Step 1: the group's mapped buffers and each rank's stream, x = 1,
      * counters and errors zeroed, as cu_tp_create leaves them. */
-    const size_t hb = (size_t)2 * TPN * TPC * sizeof(float), fb = (size_t)TPN * 32 * sizeof(unsigned);
-    ok = ok && cudaHostAlloc(&hbuf_h, hb, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+    const size_t hb = (size_t)2 * TPN * TPC * sizeof(float),
+                 fb = (size_t)TPN * 32 * sizeof(unsigned);
+    ok = ok &&
+         cudaHostAlloc(&hbuf_h, hb, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
          cudaHostAlloc(&flags_h, fb, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
          cudaHostGetDevicePointer((void **)&hbuf_d, hbuf_h, 0) == cudaSuccess &&
          cudaHostGetDevicePointer((void **)&flags_d, flags_h, 0) == cudaSuccess;
@@ -353,8 +355,10 @@ static void allreduce_parts(void) {
         ok = cudaStreamCreateWithFlags(&st[r], cudaStreamNonBlocking) == cudaSuccess &&
              (x_d[r] = (float *)dev_copy(want, TPC * sizeof(float))) != NULL &&
              (part_d[r] = (float *)dev_copy(NULL, (size_t)TPSTEPS * TPC * sizeof(float))) != NULL &&
-             (counter_d[r] = (unsigned *)dev_copy(NULL, 16)) != NULL && (err_d[r] = (int *)dev_copy(NULL, 16)) != NULL &&
-             cudaMemset(counter_d[r], 0, 16) == cudaSuccess && cudaMemset(err_d[r], 0, 16) == cudaSuccess;
+             (counter_d[r] = (unsigned *)dev_copy(NULL, 16)) != NULL &&
+             (err_d[r] = (int *)dev_copy(NULL, 16)) != NULL &&
+             cudaMemset(counter_d[r], 0, 16) == cudaSuccess &&
+             cudaMemset(err_d[r], 0, 16) == cudaSuccess;
     }
     TEST_ASSERT(ok, "all-reduce: buffers and 3 streams");
     if (!ok) goto done;
@@ -371,7 +375,8 @@ static void allreduce_parts(void) {
             want[i] = want[i] + s;
         }
     for (int r = 0; ok && r < TPN; r++)
-        ok = cudaMemcpy(part_d[r], part + (size_t)r * TPSTEPS * TPC, (size_t)TPSTEPS * TPC * sizeof(float),
+        ok = cudaMemcpy(part_d[r], part + (size_t)r * TPSTEPS * TPC,
+                        (size_t)TPSTEPS * TPC * sizeof(float),
                         cudaMemcpyHostToDevice) == cudaSuccess;
     /* Step 3: every rank queues the all-reduce of its partial for each
      * sync point, the last rank first (cu_tp_begin's order), with a 10 s
@@ -379,8 +384,8 @@ static void allreduce_parts(void) {
     const long long budget = 10LL * 1000000000LL;
     for (int k = 0; k < TPSTEPS && ok; k++)
         for (int r = TPN - 1; r >= 0 && ok; r--)
-            ok = cu_tp_allreduce((void *)st[r], x_d[r], part_d[r] + (size_t)k * TPC, hbuf_d, flags_d, counter_d[r],
-                                 err_d[r], r, TPN, TPC, budget) == 0;
+            ok = cu_tp_allreduce((void *)st[r], x_d[r], part_d[r] + (size_t)k * TPC, hbuf_d,
+                                 flags_d, counter_d[r], err_d[r], r, TPN, TPC, budget) == 0;
     ok = ok && cudaDeviceSynchronize() == cudaSuccess;
     TEST_ASSERT(ok, "all-reduce: 3 sync points of 3 ranks ran");
     /* Step 4: every rank's x has the host's bits, and no wait gave up. */
@@ -392,11 +397,14 @@ static void allreduce_parts(void) {
         errs |= e;
         int diff = 0;
         for (int i = 0; ok && i < TPC; i++) diff += memcmp(&got[i], &want[i], sizeof(float)) != 0;
-        if (diff) printf("  all-reduce: rank %d differs from the rank-order sum at %d of %d floats\n", r, diff, TPC);
+        if (diff)
+            printf("  all-reduce: rank %d differs from the rank-order sum at %d of %d floats\n", r,
+                   diff, TPC);
         same &= ok && diff == 0;
     }
-    printf("  all-reduce: 3 ranks, 3 sync points of %d floats: every rank has the rank-order sum's bits: %s\n", TPC,
-           same ? "yes" : "no");
+    printf("  all-reduce: 3 ranks, 3 sync points of %d floats: every rank has the rank-order sum's "
+           "bits: %s\n",
+           TPC, same ? "yes" : "no");
     TEST_ASSERT(same, "all-reduce: every rank's x is x + the rank-order sum, bit for bit");
     TEST_ASSERT(ok && errs == 0, "all-reduce: no wait ran past its budget");
 done:

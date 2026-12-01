@@ -478,15 +478,18 @@ char *api_config_json(const ApiContext *ctx) {
             int l1 = i == ctx->n_parts - 1 ? ctx->cfg->n_layers : ctx->part_l0[i + 1];
             if (i) jb_raw(&jb, ",");
             jb_raw(&jb, "{"); jb_key(&jb, "kind"); jb_str(&jb, ctx->part_ops[i]->name);
-            jb_raw(&jb, ","); jb_key(&jb, "name"); jb_str(&jb, ctx->part_ops[i]->device_name(ctx->part_dev[i]));
+            jb_raw(&jb, ","); jb_key(&jb, "name");
+            jb_str(&jb, ctx->part_ops[i]->device_name(ctx->part_dev[i]));
             jb_raw(&jb, ","); jb_key(&jb, "layers"); jb_int(&jb, l1 - ctx->part_l0[i]);
             jb_raw(&jb, ","); jb_key(&jb, "first_layer"); jb_int(&jb, ctx->part_l0[i]);
-            jb_raw(&jb, ","); jb_key(&jb, "tensor_parallel"); jb_int(&jb, ctx->part_tp[i] > 1 ? ctx->part_tp[i] : 1);
+            jb_raw(&jb, ","); jb_key(&jb, "tensor_parallel");
+            jb_int(&jb, ctx->part_tp[i] > 1 ? ctx->part_tp[i] : 1);
             /* Every GPU of the part, the first being "name". */
             jb_raw(&jb, ","); jb_key(&jb, "devices"); jb_raw(&jb, "[");
             for (int r = 0; r < (ctx->part_tp[i] > 1 ? ctx->part_tp[i] : 1); r++) {
                 if (r) jb_raw(&jb, ",");
-                jb_str(&jb, ctx->part_ops[i]->device_name(r == 0 ? ctx->part_dev[i] : ctx->part_tp_dev[i][r - 1]));
+                jb_str(&jb, ctx->part_ops[i]->device_name(r == 0 ? ctx->part_dev[i]
+                                                                 : ctx->part_tp_dev[i][r - 1]));
             }
             jb_raw(&jb, "]");
             jb_raw(&jb, "}");

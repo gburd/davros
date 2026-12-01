@@ -1116,13 +1116,14 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             /* A tensor-parallel part's GPUs each get a line, in group order. */
             for (int i = 0, k = 0; i < ctx->n_parts && len < METRICS_CAP; i++) {
                 if (strcmp(ctx->part_ops[i]->name, "cpu") == 0) continue;
-                for (int r = 0; r < (ctx->part_tp[i] > 1 ? ctx->part_tp[i] : 1) && len < METRICS_CAP; r++) {
+                for (int r = 0;
+                     r < (ctx->part_tp[i] > 1 ? ctx->part_tp[i] : 1) && len < METRICS_CAP; r++) {
                     DvDevice *dv = r == 0 ? ctx->part_dev[i] : ctx->part_tp_dev[i][r - 1];
                     unsigned long long ns = 0, steps = 0;
                     ctx->part_ops[i]->busy(dv, &ns, &steps);
                     snprintf(buf + len, METRICS_CAP - len,
-                             "davros_gpu_busy_seconds_total{device=\"gpu%d\",name=\"%s\"} %.6f\n", k++,
-                             ctx->part_ops[i]->device_name(dv), (double)ns / 1e9);
+                             "davros_gpu_busy_seconds_total{device=\"gpu%d\",name=\"%s\"} %.6f\n",
+                             k++, ctx->part_ops[i]->device_name(dv), (double)ns / 1e9);
                     len = strlen(buf);
                 }
             }

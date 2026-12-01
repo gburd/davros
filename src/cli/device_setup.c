@@ -153,7 +153,8 @@ void device_teardown(ApiContext *ctx) {
     }
     for (int i = ctx->n_parts - 1; i >= 0; i--) {
         ctx->part_ops[i]->part_free(ctx->parts[i]);
-        for (int k = ctx->part_tp[i] - 2; k >= 0; k--) ctx->part_ops[i]->close(ctx->part_tp_dev[i][k]);
+        for (int k = ctx->part_tp[i] - 2; k >= 0; k--)
+            ctx->part_ops[i]->close(ctx->part_tp_dev[i][k]);
         ctx->part_ops[i]->close(ctx->part_dev[i]);
         ctx->parts[i] = NULL;
         ctx->part_dev[i] = NULL;

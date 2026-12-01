@@ -243,21 +243,26 @@ static void test_placement(void) {
 
 /* --tensor-parallel (2026-11-30): 1 to 8 GPUs a group, 1 by default. */
 static void test_tensor_parallel(void) {
-    char *a1[] = {"prog", "--model", "m.gguf", "--server", "--device", "cuda:0,cuda:1,cuda:2,cuda:3",
-                  "--tensor-parallel", "4"};
+    char *a1[] = {"prog", "--model", "m.gguf", "--server", "--device",
+                  "cuda:0,cuda:1,cuda:2,cuda:3", "--tensor-parallel", "4"};
     char *a2[] = {"prog", "--model", "m.gguf", "--tensor-parallel", "9"};
     char *a3[] = {"prog", "--model", "m.gguf", "--tensor-parallel", "2x"};
     char *a4[] = {"prog", "--model", "m.gguf"};
     char *a5[] = {"prog", "--model", "m.gguf", "--server", "--tensor-parallel", "2"};
-    char *a6[] = {"prog", "--model", "m.gguf", "--server", "--device", "cuda:0", "--tensor-parallel", "2"};
+    char *a6[] = {"prog", "--model", "m.gguf", "--server", "--device", "cuda:0",
+                  "--tensor-parallel", "2"};
     char *a7[] = {"prog", "--model", "m.gguf", "--server", "--tensor-parallel", "1"};
     CliArgs args;
-    TEST_ASSERT(parse_args(&args, 8, a1) == TN_OK && args.tensor_parallel == 4, "--tensor-parallel 4");
+    TEST_ASSERT(parse_args(&args, 8, a1) == TN_OK && args.tensor_parallel == 4,
+                "--tensor-parallel 4");
     TEST_ASSERT(parse_args(&args, 5, a2) != TN_OK, "--tensor-parallel 9 is refused");
     TEST_ASSERT(parse_args(&args, 5, a3) != TN_OK, "--tensor-parallel 2x is refused");
-    TEST_ASSERT(parse_args(&args, 3, a4) == TN_OK && args.tensor_parallel == 1, "default: 1 (layers only)");
-    TEST_ASSERT(parse_args(&args, 6, a5) != TN_OK, "--tensor-parallel 2 without --device is refused");
-    TEST_ASSERT(parse_args(&args, 8, a6) != TN_OK, "--tensor-parallel 2 with one device is refused");
+    TEST_ASSERT(parse_args(&args, 3, a4) == TN_OK && args.tensor_parallel == 1,
+                "default: 1 (layers only)");
+    TEST_ASSERT(parse_args(&args, 6, a5) != TN_OK,
+                "--tensor-parallel 2 without --device is refused");
+    TEST_ASSERT(parse_args(&args, 8, a6) != TN_OK,
+                "--tensor-parallel 2 with one device is refused");
     TEST_ASSERT(parse_args(&args, 6, a7) == TN_OK, "--tensor-parallel 1 needs no device list");
 }
 
