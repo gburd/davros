@@ -413,13 +413,23 @@ waits for the fix rather than building its own (decision log 2026-11-11).
 14. **Process isolation for drivers.** `--isolate-engine`: the device worker in a child
     process (`xtc_osproc_isolated_spawn`, `xtc_xspawn` and `xtc_xmonitor`), so a GPU driver
     crash fails one step and the supervisor restarts the child. Needs U2. (M)
+    (**2026-11-30, done** on POSIX for one device: a crash, a hung step, or a lost or malformed
+    reply restarts the device process (five restarts, exit at the sixth failure); each child's step
+    buffers are a fresh shared-memory object, named only until the child maps it. Serving costs 5
+    to 9% because libxtc passes no fds (reports 26-28: supervised xproc children receive only, no
+    fd passing, an orphaned child outlives its parent). With `--placement auto` a host whose CPU
+    wins the start-up probe serves in process and the child idles. Open: Windows, several devices,
+    CPU/GPU overlap under isolation.)
 15. **Logging and tracing.** Adopt `xtc_logf()` across the roughly 1000 `fprintf(stderr)` call
     sites once upstream ships it (report 09); request procs carry names and trace identity
     from the HTTP fiber through the engine to the device thread (U3–U5); OTLP export of
     `xtc_trace` spans. (M) (**2026-11-19**: the server path (api, distributed, transformer,
     kv_cache, multimodal) logs through `core/log` and `xtc_logf`; the CLI and loaders stay on
     stdio by rule; `--log-level`; the engine's lines followed. Names and labels done 2026-11-18.
-    Open: OTLP export.)
+    (**2026-11-30**: `--otlp-endpoint` exports one span per request (OTLP/HTTP JSON, `traceparent`
+    honoured) from its own thread, so a slow collector or DNS lookup never touches the server's
+    loop; spans of requests that end in the shutdown drain are flushed, the last flush capped at
+    2 s. Open: export of `xtc_trace` spans.))
 
 Remaining OS threads and locks (2026-11-19), each kept for a measured reason or waiting on
 work in this stage:
@@ -709,7 +719,8 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     so a resume id from another run gets a gap; after a `lost` batch the snapshot is rebuilt from
     the pool; at most 8 subscribers and 16 MiB kept. The stream carries prompt token ids to every
     API key holder. Open: contiguous-KV paths, disk checkpoints, `medium` beyond CPU.)
-26. **OTLP export** of `xtc_trace` spans and request traces (2.15 open). (S)
+26. **OTLP export** of `xtc_trace` spans and request traces (2.15 open). (S) (**2026-11-30**: request
+    spans done (2.15); `xtc_trace` spans open.)
 
 Not planned: prefill/decode disaggregation across machines (vLLM documents that it does not
 raise throughput; survey §1.1), expert parallel and elastic EP, TPU support. Splitting prefill

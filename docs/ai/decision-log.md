@@ -1,8 +1,22 @@
 # Decision Log — davros
 
 > Timestamped architectural / tooling / workflow / process decisions. Newest first.
-> Read at session start. Last updated: 2026-11-18. Entries before 2026-11-08 were written for
+> Read at session start. Last updated: 2026-11-30. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
+
+### 2026-11-30 — The OTLP exporter is a thread
+
+- The exporter runs on its own thread, not as a proc on the server's loop: `xtc_net_dial_deadline`
+  resolves the collector's host name with a synchronous getaddrinfo before its deadline starts,
+  so on the loop a slow resolver stalled every request (a 3.9 s lookup made a chat take 3.4 s and
+  `/health` 3.7 s). The procs hand it batches; its last flush at shutdown is capped at 2 s.
+
+### 2026-11-30 — `--isolate-engine` step buffers are named only until mapped
+
+- Each device process gets a fresh shared-memory object, unlinked once the child has mapped it,
+  plus a start-up sweep of objects whose owner pid is dead, so no exit path (give-up, SIGKILL, a
+  crash) leaves one in /dev/shm. A name is needed at all only because libxtc passes no fds
+  (report 27).
 
 ### 2026-11-24 — libcmc 2.3.1: adopt later
 

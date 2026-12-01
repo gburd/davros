@@ -143,6 +143,8 @@ against master's greedy text and with 4 concurrent requests, nothing more. The o
   `CUDA_ARCH_FLAGS="-gencode ..."` for several GPUs; compute capability 7.0+, Volta with a CUDA
   12 toolkit since CUDA 13 builds 7.5 and later), also a module
   (`davros-cuda.so`): the same dense models as Vulkan, cuBLAS for batched steps
+- `--isolate-engine` (Linux, macOS, the BSDs) runs the GPU module in a child process that the
+  server restarts after a driver crash or a hung step
 - OpenAI request options: `logprobs`/`top_logprobs`, `n` (`--max-n`), `logit_bias`,
   `min_tokens`, `stop_token_ids`, and on `/v1/completions` `echo` and token-id prompts
 - Tool calling (`tools`, `tool_choice`) for Qwen, Llama 3 and Mistral chat formats, and
@@ -174,6 +176,7 @@ against master's greedy text and with 4 concurrent requests, nothing more. The o
   turn, so the prefix cache hits
 - HTTPS with `--tls-cert`/`--tls-key` in builds with OpenSSL 3 (release binaries have none;
   `davros --version` says); `--host` binds another address (off loopback it needs `--api-key`)
+- `--otlp-endpoint` sends a span per request to an OpenTelemetry collector
 - Operations: `timings` in every response, `GET /load` for load balancers, request `priority`,
   `cache_salt` to keep tenants' cached prompts apart, and `davros batch in.jsonl out.jsonl` for
   OpenAI batch files
