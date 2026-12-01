@@ -261,8 +261,9 @@ After it, the order follows the measured gaps.
    pool's idle time between 128-row dispatches (an xtc_par A/B), and NEON for the quants not yet
    covered (Q4_0, Q5_0, IQ*).
 8. **Platforms** (Stage 4), starting with CI on Codeberg.
-9. **Encrypted inference** (Stage 6, owner 2026-12-01): the design note and the FHE library
-   choice (6.0, 6.1) first, then correctness on the CPU (6.4) before any rented GPU time.
+9. **Encrypted inference** (Stage 6, owner 2026-12-01): starts only once every planned item of
+   Stages 1 to 5 is finished (owner, 2026-12-01). Then the design note and the FHE library choice
+   (6.0, 6.1) first, and correctness on the CPU (6.4) before any rented GPU time.
 
 ### Benchmark hosts
 
@@ -1233,8 +1234,9 @@ done.
 10. **Integrity** (research; tracked, not scheduled): a way for the client to check that the server
     ran the stated model, by verifiable CKKS (ePrint 2025/286) or attestation alongside FHE.
 
-Order: 6.0 and 6.1 first (about a week: the design note, the library measurements and the
-choice); then 6.2 and 6.3 alongside 6.4, where correctness on the CPU is settled; then 6.5, 6.6 for
+Order: Stage 6 starts only when every planned item of Stages 1 to 5 is finished (owner,
+2026-12-01). Then 6.0 and 6.1 first (about a week: the design note, the library measurements and
+the choice); then 6.2 and 6.3 alongside 6.4, where correctness on the CPU is settled; then 6.5, 6.6 for
 speed and 6.7 for scale; 6.8 after the first working model; 6.9 and 6.10 are research.
 
 Not planned in Stage 6: MoE models under encryption, grammar-constrained or tool-calling output

@@ -15,6 +15,8 @@
   dlopen module so the main binary carries no FHE code or licence; the open candidates are
   FIDESlib, Cheddar, HEonGPU (CUDA) and Poulpy (CUDA, HIP, Vulkan), with OpenFHE for the client
   and CPU (docs/research/encrypted-inference.md).
+- Order (owner, same day): every planned item of Stages 1 to 5 is finished before any Stage 6 work
+  starts, including the design note and the library evaluation.
 
 ### 2026-12-01 — `--isolate-engine` implies `--placement single` (owner)
 
