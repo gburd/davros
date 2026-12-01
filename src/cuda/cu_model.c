@@ -1742,6 +1742,13 @@ void cu_tp_free(CuTp *g) {
 const char *cu_tp_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int n) {
     const char *why = cu_model_supported(cfg, w, mc);
     if (why) return why;
+#if defined(DAVROS_HIP)
+    /* Not run on an AMD GPU yet. The spin needs the group's mapped flags
+     * coherent while a kernel runs: enabling it means passing
+     * hipHostMallocCoherent for hbuf and flags, which ROCm otherwise
+     * leaves to HIP_HOST_COHERENT. */
+    if (n > 1) return "tensor parallel is not tested on HIP yet";
+#endif
     if (n < 2 || n > CU_TP_MAX) return "a tensor-parallel group is 2 to " CU_TP_MAX_STR " GPUs";
     /* Uneven shares work (tp_shape), each rank at least one KV head. */
     if (cfg->n_kv_heads < n) return "the model has fewer KV heads than the group has GPUs";
