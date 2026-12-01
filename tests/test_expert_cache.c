@@ -465,6 +465,23 @@ static void test_model(void) {
 
     size_t one = 0;
     (void)moe_stream_routed_bytes(&m.gguf_hdr, m.config.n_layers, &one);
+    /* An explicit budget larger than the memory the process may take is
+     * refused at attach (DAVROS_TEST_FREE_RAM stands in for that memory),
+     * and the same budget is taken when there is room. */
+    {
+        MoeStreamOpts big = { (M_TOPK + 1) * (one + 6 * 4096) + 1, 0, 0 };
+        setenv("DAVROS_TEST_FREE_RAM", "4096", 1);
+        TEST_ASSERT(moe_stream_attach(&m.weights, &m.config, &m.moe_config, &m.gguf_hdr, path,
+                                      src_model_data_offset(m.src), &big) != 0 &&
+                        moe_stream_cache(&m.weights) == NULL,
+                    "a budget past the free memory is refused");
+        setenv("DAVROS_TEST_FREE_RAM", "1099511627776", 1);
+        TEST_ASSERT(moe_stream_attach(&m.weights, &m.config, &m.moe_config, &m.gguf_hdr, path,
+                                      src_model_data_offset(m.src), &big) == 0,
+                    "the same budget with room is taken");
+        moe_stream_detach(&m.weights);
+        unsetenv("DAVROS_TEST_FREE_RAM");
+    }
     /* top-k + 1 slots: the least the cache accepts; every layer evicts. */
     const MoeStreamOpts cases[3] = { { 0, 1, 0 }, { 0, 1, 1 }, { 0, 0, 0 } };
     const char *what[3] = { "streamed, direct", "streamed, read ahead", "streamed, buffered" };

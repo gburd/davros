@@ -154,18 +154,43 @@ static size_t pin_others(const TransformerWeights *w, const GGUFHeader *hdr) {
     return pinned;
 }
 
-/* The budget the user gave, or the auto one: what is free less a margin,
- * less `rest` (the mapped tensors and the KV cache, which are not resident
- * yet: the load maps lazily and the KV pages are committed on first write).
- * 0 when none fits. */
-static size_t plan_budget(const MoeStreamOpts *o, size_t routed, size_t rest) {
-    if (o->cache_bytes) return o->cache_bytes < routed ? o->cache_bytes : routed;
+/* The memory the process may still take now (xtc_mem_avail: MemAvailable,
+ * or less under a cgroup limit); DAVROS_TEST_FREE_RAM (bytes) stands in for
+ * it in tests. 0 when the platform cannot say. */
+static size_t mem_room(void) {
+    const char *fake = getenv("DAVROS_TEST_FREE_RAM");
+    if (fake && *fake) return (size_t)strtoull(fake, NULL, 10);
     int64_t avail = 0;
     if (xtc_mem_avail(&avail) != XTC_OK || avail <= 0) avail = (int64_t)tn_get_free_ram();
-    if (avail <= 0) return 0;
-    double room = (double)avail * (1.0 - MOE_STREAM_AUTO_MARGIN) - (double)rest;
-    if (room <= 0) return 0;
-    return (size_t)room < routed ? (size_t)room : routed;
+    return avail > 0 ? (size_t)avail : 0;
+}
+
+/* The budget the user gave, or the auto one: what is free (`room`) less a
+ * margin, less `rest` (the tensors kept resident and the KV cache, which
+ * are not resident yet: the load maps lazily and the KV pages are
+ * committed on first write). 0 when none fits. */
+static size_t plan_budget(const MoeStreamOpts *o, size_t routed, size_t rest, size_t room) {
+    if (o->cache_bytes) return o->cache_bytes < routed ? o->cache_bytes : routed;
+    if (room == 0) return 0;
+    double left = (double)room * (1.0 - MOE_STREAM_AUTO_MARGIN) - (double)rest;
+    if (left <= 0) return 0;
+    return (size_t)left < routed ? (size_t)left : routed;
+}
+
+/* An explicit --expert-cache-mb that cannot fit: the cache's slots plus the
+ * tensors kept resident are more than the memory the process may take, so
+ * it would be killed on the first requests (a cgroup's OOM killer) instead
+ * of refused. The KV cache is left out: the server sizes it from what is
+ * free after the cache. Prints the figures and returns 1, or returns 0. */
+static int budget_too_big(size_t asked, size_t budget, size_t kept, size_t room) {
+    if (room == 0 || budget + kept <= room) return 0;
+    fprintf(stderr, "Error: --expert-cache-mb %zu does not fit: the cache and the %zu MiB of other "
+                    "tensors kept in RAM need %zu MiB, and the process may take %zu MiB more "
+                    "(less under a cgroup limit). Use --expert-cache-mb %zu or less, or 0 for the "
+                    "auto size.\n",
+            asked >> 20, kept >> 20, (budget + kept) >> 20, room >> 20,
+            room > kept ? (room - kept) >> 20 : 0);
+    return 1;
 }
 
 int moe_stream_attach(TransformerWeights *w, const Config *cfg, const MoEConfig *mc,
@@ -193,7 +218,13 @@ int moe_stream_attach(TransformerWeights *w, const Config *cfg, const MoEConfig 
     const tn_i64 kv_tok = kv_strategy_bytes_per_token(cfg, mc);
     const size_t kv = kv_tok > 0 ? (size_t)kv_tok * (size_t)cfg->seq_len : 0;
     const size_t kept = moe_stream_kept_bytes(w, hdr);
-    const size_t budget = plan_budget(o, routed, kept + kv);
+    const size_t room = mem_room();
+    const size_t budget = plan_budget(o, routed, kept + kv, room);
+    if (o->cache_bytes && budget_too_big(o->cache_bytes, budget, kept, room)) {
+        free(ms->layers);
+        free(ms);
+        return -1;
+    }
     ExpertCacheOpts co = { path, cfg->n_layers, mc->num_experts, budget, max_expert,
                            mc->num_experts_per_tok + 1, expert_src, ms, o->direct };
     ms->cache = routed && max_expert ? expert_cache_create(&co) : NULL;

@@ -192,11 +192,14 @@ void print_usage(const char *prog_name) {
     printf("                      On a Vulkan GPU, i8 and i4 keep its KV in 8 bits (32-value\n");
     printf("                      blocks; head_dim %% 32 == 0, else F16), about half of F16.\n");
     printf("  --expert-stream     MoE models: keep the routed experts on disk and read the\n");
-    printf("                      ones each token picks into a bounded RAM cache (direct\n");
-    printf("                      I/O where the file system allows it), so a model larger\n");
-    printf("                      than RAM runs. Text is the same as without it. CPU only.\n");
+    printf("                      ones each token picks into a bounded RAM cache, so a model\n");
+    printf("                      larger than RAM runs. Text is the same as without it. CPU\n");
+    printf("                      only. The reads go through the page cache today (libxtc\n");
+    printf("                      report 30); /v1/config's runtime.expert_stream.direct says.\n");
     printf("  --expert-cache-mb <N> RAM for --expert-stream's cache in MiB (default 0: what\n");
-    printf("                      is free after the load, less 20%%, at most the experts)\n");
+    printf("                      is free after the load, less 20%%, at most the experts).\n");
+    printf("                      On top of it the other tensors are kept in RAM; a size\n");
+    printf("                      that does not fit beside them is refused at start\n");
     printf("  --expert-prefetch on|off  With --expert-stream, read the experts the next\n");
     printf("                      layer's router would pick from this layer's input while\n");
     printf("                      this layer runs (default off)\n");
