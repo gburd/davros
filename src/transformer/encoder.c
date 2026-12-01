@@ -70,7 +70,10 @@ static inline float enc_exp_neg(float x) {
     p = p * f + 1.6666665459e-1f;
     p = p * f + 5.0000001201e-1f;
     p = p * f * f + f + 1.0f;
-    const int32_t bits = (ni + 127) << 23;
+    /* Attention also calls this on keys outside a row's window, whose x may
+     * be positive and push ni + 127 past 255 (the result is discarded):
+     * shifted as unsigned, that stays defined. */
+    const int32_t bits = (int32_t)((uint32_t)(ni + 127) << 23);
     float scale;
     memcpy(&scale, &bits, sizeof(scale));
     return p * scale;
