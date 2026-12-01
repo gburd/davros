@@ -56,6 +56,7 @@ prompt per request, `ignore_eos`. Output tokens per second at concurrency 1 / 4 
 | Xeon 8488C, 16 threads, SmolLM2-1.7B Q8_0, 2026-11-19 | 40.8 / 83.0 / 112 | 47.7 / 73.9 / 89.8 | | | [serve-l4-c7i-2026-11-19](reports/serve-l4-c7i-2026-11-19.md) |
 | Cortex-X1C (wixa), 4 threads, SmolLM2-1.7B Q8_0, 256 in / 64 out, 2026-11-29 | 10.1 / 19.0 / 22.5 | 9.9 / 20.3 / 21.3 | | | [cpu-prefill-2026-11-29](reports/cpu-prefill-2026-11-29.md) |
 | Core Ultra 7 258V, 8 threads, SmolLM2-1.7B Q8_0, 2026-11-27 | 19.3 / 28.0 / 30.0 | 17.4 / 24.9 / 27.1 | | | [npu-openvino-wini](reports/npu-openvino-wini-2026-11-25.md), Stage 4 item 6 |
+| RTX 3070 Ti Laptop (Vulkan), per-step GPU time against llama.cpp `llama-bench`, 2026-11-30 | decode at parity on SmolLM2-1.7B and 7B, Q8_0 and Q4_K_M; 512-token prompt step at parity on 1.7B Q8_0 (5680 vs 5607 tok/s), 80% of llama.cpp on 7B Q8_0, 57-71% on Q4_K_M | | | | [vulkan-2026-11-30](reports/vulkan-2026-11-30.md) |
 | Apple M4, 4 threads, SmolLM2-1.7B Q8_0, 64-token replies, 2026-11-27 | 27.7 / 55.4 / 62.5 | 30.2 / 70.9 / 88.4 | | | Stage 4 item 5 |
 | SpacemiT X1 (riscv64 RVV), 8 cores, SmolLM2-1.7B decode, 2026-11-26 | 1.6x to 2.6x llama.cpp by quant | | | | [rvv-2026-11-25](reports/rvv-2026-11-25.md) |
 
@@ -418,8 +419,11 @@ waits for the fix rather than building its own (decision log 2026-11-11).
     buffers are a fresh shared-memory object, named only until the child maps it. Serving costs 5
     to 9% because libxtc passes no fds (reports 26-28: supervised xproc children receive only, no
     fd passing, an orphaned child outlives its parent). With `--placement auto` a host whose CPU
-    wins the start-up probe serves in process and the child idles. Open: Windows, several devices,
-    CPU/GPU overlap under isolation.)
+    wins the start-up probe serves in process and the child idles. `--kv-type` reaches the child,
+    so a Vulkan GPU's 8-bit KV and its context are the same with and without the flag. Open:
+    Windows, several devices, CPU/GPU overlap under isolation; `child-segv` failed 2 of its 10
+    checks in two runs at load about 21 (the crashed request got 500, not the retryable 503), not
+    reproduced unloaded or on master at load 13-14.)
 15. **Logging and tracing.** Adopt `xtc_logf()` across the roughly 1000 `fprintf(stderr)` call
     sites once upstream ships it (report 09); request procs carry names and trace identity
     from the HTTP fiber through the engine to the device thread (U3–U5); OTLP export of
@@ -810,17 +814,21 @@ and a placement planner decides which device runs which layers and which rows.
    VULKAN=1` builds the module and the main binary no longer links `libvulkan`. The release
    ships the modules beside the binary. (M)
 2. **Vulkan to full coverage.** In order of measured gap:
-   - batched decode (first pass done 2026-11-16: matvec_q8 stages activations and splits k by
-     lane, F16 KV with K in [hd/4][pos][4]; RTX 16 rows 36.3 -> 18.5 ms at ctx 512): before,
-     per-token time grew from 9.8 to 44.8 ms going from 1 to 16 rows on the L4, against 14.6 to
-     23.5 for the CUDA engines; next: 8-bit KV (16 requests at ctx 2048 do not fit 8 GB in F16),
-     and the 17+ row path (prefill chunks mixed in a step leave the 8-bit kernels);
-   - prefill matmul: integer-dot Q8_0 and larger tiles (TTFT 172 ms against 44 on the L4;
-     half of llama.cpp's speed on 7B);
-   - matvec bandwidth at one row (68% of the A10G's peak on 7B; llama.cpp 79%);
+   - batched decode, 8-bit KV and the 17+ row path (**done 2026-11-30**, w7-vk: `--kv-type i8` on
+     the GPU, also under `--isolate-engine`; matvec_q8 to 64 rows; F16 KV unchanged);
+   - prefill matmul (**done for Q8_0**: int8 cooperative matrices on the RTX, 5680 tok/s at 512
+     rows against llama.cpp coopmat1 5607 for SmolLM2-1.7B, 1560 against 1944 on Qwen2.5-7B; a
+     tiled integer-dot matmul on GPUs without cooperative matrices, Iris Xe 2.22 to 0.96 s;
+     [report](reports/vulkan-2026-11-30.md));
+   - matvec at one row (**done**: at parity with llama.cpp tg128 on 1.7B and 7B, Q8_0 and Q4_K_M;
+     the 27.8 ms host-time figure was the profile mode);
+   - Q4_K/Q6_K natively (**decode done**, matvec_kq: Mistral-7B 28.6 to 18.8 ms a token,
+     llama.cpp 19.8; **prompt not done**: `wip/w7-vk2-kp2` takes Q4_K_M 512-row steps 451 to 401
+     ms against llama.cpp's 287, but slows Q8_0 prompts 4 to 6% until the weight type is a
+     specialization constant);
    - TTFT under load (the 3.6 step budget); attention that splits long contexts; F16 KV;
      fused norm and matvec; overlap of the next step's sampling with the GPU;
-   - Q4_K, Q6_K and every other GGUF quant; ternary I2_S; QK-norm, YaRN, sliding windows;
+   - every other GGUF quant natively; ternary I2_S; QK-norm, YaRN, sliding windows;
      MoE with expert gather; the paged KV of 3.3;
    - the CLI and REPL on the GPU (they refuse `--device` today);
    - `--gpu-attention gqa` as the default once measured on a G = 7 model in serving.
