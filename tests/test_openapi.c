@@ -18,7 +18,9 @@ static void test_openapi_json_has_routes(void) {
     if (!json) { FAIL("openapi_json_has_routes", "NULL json"); return; }
     const char *routes[] = {
         "/v1/models", "/v1/chat/completions", "/v1/chat/completions/cancel",
-        "/health", "/ready", "/load", "/v1/completions", "/tokenize", "/detokenize", "/v1/embeddings", "/v1/rerank", "/v1/systemone", "/v1/systemone/batch", "/metrics", "/docs", "/v1/config", "/v1/watermark/detect", "/v1/prompt_cache"
+        "/health", "/ready", "/load", "/v1/completions", "/tokenize", "/detokenize",
+        "/v1/embeddings", "/v1/rerank", "/v1/systemone", "/v1/systemone/batch", "/metrics", "/docs",
+        "/v1/config", "/v1/watermark/detect", "/v1/prompt_cache"
     };
     for (size_t i = 0; i < sizeof(routes)/sizeof(routes[0]); i++) {
         if (!strstr(json, routes[i])) {

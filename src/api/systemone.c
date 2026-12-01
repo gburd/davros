@@ -414,7 +414,8 @@ static const char *so_states(const JsonValue *root, int batch, const JsonValue *
         return !*one || (*one)->type == JV_NULL ? "\"state\" must be provided" : NULL;
     }
     *arr = json_value_get(root, "states");
-    if (!*arr || (*arr)->type != JV_ARR || (*arr)->n == 0) return "\"states\" must be a non-empty array";
+    if (!*arr || (*arr)->type != JV_ARR || (*arr)->n == 0)
+        return "\"states\" must be a non-empty array";
     if ((*arr)->n > SYSTEMONE_MAX_STATES) return k_too_many_states;
     for (int i = 0; i < (*arr)->n; i++)
         if ((*arr)->v[i].type == JV_NULL) return "\"states\" must not hold null";
@@ -478,7 +479,8 @@ SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_
     if (!bad) bad = so_states(root, batch, &state, &states, &n_states);
     /* shortcut: the rendered prompt is a C string, so a U+0000 in the
      * request is refused; llama.cpp keeps it as a character. */
-    if (!bad && (has_nul(state ? state : states) || (qs && has_nul(qs)))) bad = "strings must not contain U+0000";
+    if (!bad && (has_nul(state ? state : states) || (qs && has_nul(qs))))
+        bad = "strings must not contain U+0000";
     if (!bad && (!qs || qs->type != JV_OBJ || qs->n == 0)) bad = "\"questions\" must be a non-empty object";
     if (!bad && qs->n > SYSTEMONE_MAX_QUESTIONS) bad = k_too_many_questions;
     /* laya-serve answers a batch over its counts 413; the single route
@@ -535,7 +537,8 @@ void api_systemone_run(EngineJob *job, ApiContext *ctx) {
         if (engine_job_should_stop(job)) { sj->err = TN_ERR_INVALID_ARGS; break; }
         /* The questions from i whose rows fit one batch (always one). */
         int k = 0, rows = 0;
-        while (i + k < sj->n && k < ENC_MAX_SEQS && (k == 0 || rows + sj->q[i + k].n_ids <= SO_BATCH_ROWS)) {
+        while (i + k < sj->n && k < ENC_MAX_SEQS &&
+               (k == 0 || rows + sj->q[i + k].n_ids <= SO_BATCH_ROWS)) {
             const SoQuestion *q = &sj->q[i + k];
             seqs[k] = (EncDecideSeq){ { q->ids, q->n_ids }, q->type, q->markers, q->n_opt, q->scores };
             rows += q->n_ids;

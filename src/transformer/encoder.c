@@ -264,8 +264,8 @@ static void enc_att_qk(float *s, const float *q, const float *kt, int hd, float 
  * head's V tile (EncAttnArgs.vt), rows hd apart; indexed directly, gcc
  * keeps c0 and c1 in registers, which it did not through an array of row
  * pointers (P V then ran at 4.6 GFLOP/s a thread on an i7-12800H, 44 now). */
-static void enc_att_pv2(float *o0, float *o1, const float *p0, const float *p1, const float *v, int hd,
-                        int nk) {
+static void enc_att_pv2(float *o0, float *o1, const float *p0, const float *p1, const float *v,
+                        int hd, int nk) {
     float c0[ENC_ATT_NR], c1[ENC_ATT_NR];
     for (int d = 0; d < ENC_ATT_NR; d++) { c0[d] = o0[d]; c1[d] = o1[d]; }
     for (int j = 0; j < nk; j++) {
@@ -328,12 +328,14 @@ static void enc_att_tile(const EncAttnArgs *a, EncAttBlock *b, int tile, int t0,
         const float *p0 = b->sc + (size_t)r * ENC_ATT_KB;
         const float *p1 = r + 1 < nq ? p0 + ENC_ATT_KB : p0;
         float *o0 = b->acc + (size_t)r * hd, *o1 = r + 1 < nq ? o0 + hd : b->spare;
-        for (int d = 0; d < hd_tiled; d += ENC_ATT_NR) enc_att_pv2(o0 + d, o1 + d, p0, p1, vt + d, hd, nk);
+        for (int d = 0; d < hd_tiled; d += ENC_ATT_NR)
+            enc_att_pv2(o0 + d, o1 + d, p0, p1, vt + d, hd, nk);
     }
     for (int r = 0; hd_tiled < hd && r < nq; r++)
         for (int j = 0; j < nk; j++) {
             const float w = b->sc[(size_t)r * ENC_ATT_KB + j];
-            for (int d = hd_tiled; d < hd; d++) b->acc[(size_t)r * hd + d] += w * vt[(size_t)j * hd + d];
+            for (int d = hd_tiled; d < hd; d++)
+                b->acc[(size_t)r * hd + d] += w * vt[(size_t)j * hd + d];
         }
 }
 
@@ -464,9 +466,9 @@ static void enc_attention(const EncoderWeights *ew, const EncLayer *L, const flo
     for (int k = 0; freq && k < n; k++)
         apply_rope_ex(s->q + (size_t)k * dim, s->k + (size_t)k * dim, freq, hd, s->pos[k], ew->n_heads,
                       ew->n_heads, 1.0f, 0.0f, 1.0f, corr, ROPE_LAYOUT_NEOX);
-    EncAttnArgs aa = { s->q, s->k, s->v, s->kt, s->vt, s->ao, s->att, s->lo, s->hi, s->tile_r0, s->tile_nk,
-                       s->blk_i0, s->blk_nq, s->blk_t0, s->n_tiles, s->n_blocks, dim, hd, ew->n_heads,
-                       half_window, run };
+    EncAttnArgs aa = { s->q, s->k, s->v, s->kt, s->vt, s->ao, s->att, s->lo, s->hi,
+                       s->tile_r0, s->tile_nk, s->blk_i0, s->blk_nq, s->blk_t0, s->n_tiles,
+                       s->n_blocks, dim, hd, ew->n_heads, half_window, run };
     threadpool_dispatch_chunked(tp, enc_kt_task, &aa, ew->n_heads * s->n_tiles, 1);
     threadpool_dispatch_chunked(tp, enc_attn_task, &aa, s->n_blocks * ew->n_heads, 1);
 }

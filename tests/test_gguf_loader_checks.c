@@ -2846,7 +2846,8 @@ static float mb_embed_diff(Loaded *L, GGUFHeader *h, int n) {
         for (int p = 0; p < n; p++) ref[i] += x[p][i] / (float)n;
         ss += ref[i] * ref[i];
     }
-    if (embed_ids(&L->cfg, &L->w, &L->mc, NULL, ids, n, got, NULL, NULL, NULL) != TN_OK) return INFINITY;
+    if (embed_ids(&L->cfg, &L->w, &L->mc, NULL, ids, n, got, NULL, NULL, NULL) != TN_OK)
+        return INFINITY;
     for (int i = 0; i < D; i++) d = fmaxf(d, fabsf(got[i] - ref[i] / sqrtf(ss)));
     return d;
 }
@@ -2918,7 +2919,8 @@ static void test_modern_bert_matches_reference(void) {
     TEST_ASSERT(le == TN_OK, "modern-bert fixture with 64-wide heads loads");
     if (le == TN_OK) {
         const float d = mb_embed_diff(&L, h, MB_NMAX);
-        snprintf(msg, sizeof(msg), "64-wide heads, 72 tokens: the embedding matches (%.3g)", (double)d);
+        snprintf(msg, sizeof(msg), "64-wide heads, 72 tokens: the embedding matches (%.3g)",
+                 (double)d);
         TEST_ASSERT(d < 1e-5f, msg);
     }
     unload(&L, h);

@@ -262,8 +262,8 @@ int batch_cmd_run(ApiContext *ctx, const char *in_path, const char *out_path, in
      * one (a queue), and gains nothing. So its lines go one at a time. */
     int senders = parallel > 0 ? parallel : 1;
     if (ctx->cfg && ctx->cfg->is_encoder && senders > 1) {
-        fprintf(stderr, "[batch] an encoder answers one request at a time: sending the lines one by "
-                        "one (--parallel %d ignored)\n", senders);
+        fprintf(stderr, "[batch] an encoder answers one request at a time: sending the lines "
+                        "one by one (--parallel %d ignored)\n", senders);
         senders = 1;
     }
     r.key = key;

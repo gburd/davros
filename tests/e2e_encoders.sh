@@ -376,7 +376,8 @@ states = [req["state"], "short", {"k": [1, 2]}, req["state"] + " Second copy, lo
 single = [post("/v1/systemone", {"state": s, "questions": req["questions"]})[1] for s in states]
 st, got = post("/v1/systemone/batch", {"states": states, "questions": req["questions"]})
 if st != 200 or got.get("results") != single: bad.append(f"results {st}")
-elif got["total_usage"] != {"input_tokens": sum(x["usage"]["input_tokens"] for x in single), "output_tokens": 0}:
+elif got["total_usage"] != {"input_tokens": sum(x["usage"]["input_tokens"] for x in single),
+                            "output_tokens": 0}:
     bad.append(f"total_usage {got['total_usage']}")
 q = {"a": {"type": "noul", "instructions": "p"}}
 for body, want in (({"state": "x", "questions": q}, '"states" must be a non-empty array'),
@@ -395,11 +396,14 @@ for body, want in (({"states": ["x"] * 65, "questions": q}, "too many states (at
     st, got = post("/v1/systemone/batch", body)
     if st != 413 or got["error"]["message"] != want: bad.append(f"{want[:20]}: {st} {got}")
 st, got = post("/v1/systemone/batch", {"states": ["word " * 3000] * 4, "questions": q})
-if st != 400 or "send fewer states per request" not in got["error"]["message"]: bad.append(f"budget {st}")
+if st != 400 or "send fewer states per request" not in got["error"]["message"]:
+    bad.append(f"budget {st}")
 print("ok" if not bad else "bad " + "; ".join(bad))
 PY
 )
-    [ "$r" = ok ] && pass "systemone/batch: each state's answers equal the single request's, total_usage, errors name the state, token budget 400, 65 states or questions 413" \
+    ok_msg="systemone/batch: each state's answers equal the single request's, total_usage,"
+    ok_msg+=" errors name the state, token budget 400, 65 states or questions 413"
+    [ "$r" = ok ] && pass "$ok_msg" \
         || fail "systemone/batch ($r)"
     # Bodies whose parse used to run minutes before their 400 (64 states
     # times a 7 MB instruction, 64 states of 7000 tokens times 64 questions,
@@ -409,7 +413,8 @@ PY
 import json, sys, time, urllib.request, urllib.error
 port = sys.argv[1]
 def post(body):
-    r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/systemone/batch", data=json.dumps(body).encode(),
+    r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/systemone/batch",
+                               data=json.dumps(body).encode(),
                                headers={"Content-Type": "application/json"})
     t = time.time()
     try:
@@ -420,11 +425,14 @@ def post(body):
 short = ["s%d" % i for i in range(64)]
 crit = {("k%03d" % i) + "y" * 28000: "" for i in range(255)}
 cases = (({"states": short, "questions": {"a": {"type": "noul", "instructions": "x " * 3500000}}},
-          413, "questions.a: the question holds 7000033 characters (as compact JSON), more than 50000"),
+          413, "questions.a: the question holds 7000033 characters (as compact JSON), "
+               "more than 50000"),
          ({"states": ["word " * 7000] * 64,
-           "questions": {"q%d" % i: {"type": "noul", "instructions": "Question %d?" % i} for i in range(64)}},
+           "questions": {"q%d" % i: {"type": "noul", "instructions": "Question %d?" % i}
+                         for i in range(64)}},
           400, "send fewer states per request"),
-         ({"states": short, "questions": {"c": {"type": "choice", "instructions": "pick", "criteria": crit}}},
+         ({"states": short,
+           "questions": {"c": {"type": "choice", "instructions": "pick", "criteria": crit}}},
           413, "questions.c: the question holds"),
          ({"states": ["x", "y" * 50001], "questions": {"a": {"type": "noul", "instructions": "p"}}},
           413, "states[1]: the state holds 50001 characters, more than 50000"))
@@ -432,11 +440,14 @@ bad, worst = [], 0.0
 for body, want_st, want in cases:
     st, msg, dt = post(body)
     worst = max(worst, dt)
-    if st != want_st or want not in str(msg) or dt > 3: bad.append(f"{want[:24]}: {st} {dt:.1f} s {msg}")
+    if st != want_st or want not in str(msg) or dt > 3:
+        bad.append(f"{want[:24]}: {st} {dt:.1f} s {msg}")
 print(("ok" if not bad else "bad " + "; ".join(bad)) + " %.2f s" % worst)
 PY
 )
-    case "$r" in ok*) pass "systemone/batch: three bodies that parsed for minutes answer 400/413 at once, a state over 50000 characters 413 (slowest ${r#ok })" ;;
+    ok_msg="systemone/batch: three bodies that parsed for minutes answer 400/413 at once,"
+    ok_msg+=" a state over 50000 characters 413 (slowest ${r#ok })"
+    case "$r" in ok*) pass "$ok_msg" ;;
                  *) fail "systemone/batch size caps ($r)" ;; esac
     stop
     # With no token budget (--encoder-max-tokens 0) the parse of 64 states
@@ -444,15 +455,18 @@ PY
     # that hangs up ends it within a second (no blocking-pool call is left
     # in flight), and SIGTERM during it exits within 5 s (it held the
     # process past the 28 s drain, 164 s, while the pool thread parsed on).
-    start "$DAVROS_DECISION_MODEL" --encoder-max-tokens 0 --metrics || fail "decision server (no budget) starts"
+    start "$DAVROS_DECISION_MODEL" --encoder-max-tokens 0 --metrics ||
+        fail "decision server (no budget) starts"
     "$PY" -c 'import json; print(json.dumps({"states": ["word " * 7000] * 64, "questions":
-        {"q%d" % i: {"type": "noul", "instructions": "Question %d?" % i} for i in range(64)}}))' > "$TMP/so-long.json"
+        {"q%d" % i: {"type": "noul", "instructions": "Question %d?" % i} for i in range(64)}}))' \
+        > "$TMP/so-long.json"
     r=$("$PY" - "$PORT" "$TMP/so-long.json" <<'PY'
 import socket, sys, time, urllib.request
 port, data = int(sys.argv[1]), open(sys.argv[2], "rb").read()
 def in_flight():
     page = urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=30).read().decode()
-    return [int(l.split()[1]) for l in page.splitlines() if l.startswith("davros_blocking_pool_calls_in_flight ")][0]
+    return [int(l.split()[1]) for l in page.splitlines()
+            if l.startswith("davros_blocking_pool_calls_in_flight ")][0]
 s = socket.create_connection(("127.0.0.1", port))
 s.sendall(b"POST /v1/systemone/batch HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
           b"Content-Length: %d\r\n\r\n" % len(data) + data)
@@ -464,10 +478,12 @@ after = during
 while after and time.time() - t < 1.0:
     time.sleep(0.05)
     after = in_flight()
-print("ok" if during == 1 and after == 0 else f"bad in flight {during} while parsing, {after} 1 s after the hang-up")
+print("ok" if during == 1 and after == 0
+      else f"bad in flight {during} while parsing, {after} 1 s after the hang-up")
 PY
 )
-    [ "$r" = ok ] && pass "systemone/batch: a client that hangs up mid-parse ends the parse within 1 s" \
+    ok_msg="systemone/batch: a client that hangs up mid-parse ends the parse within 1 s"
+    [ "$r" = ok ] && pass "$ok_msg" \
         || fail "systemone/batch hang-up ($r)"
     # The client keeps its connection open: the parse must end for the
     # shutdown, not for a hang-up, and the client reads its 503.
@@ -496,8 +512,9 @@ PY
         wait "$CPID" 2>/dev/null
         r=$(head -1 "$TMP/so-term.out")
         ms=$(( (t1 - t0) / 1000000 ))
+        ok_msg="systemone/batch: SIGTERM during a parse exits 0 in $ms ms, the client gets 503"
         [ "$r" = "HTTP/1.1 503 Error" ] && [ "$rc" = 0 ] && [ "$ms" -lt 5000 ] \
-            && pass "systemone/batch: SIGTERM during a parse exits 0 in $ms ms, the client gets 503" \
+            && pass "$ok_msg" \
             || fail "systemone/batch SIGTERM during a parse: rc $rc after $ms ms ($r)"
     fi
     # davros batch (the JSON-lines command) takes /v1/systemone and
@@ -510,7 +527,8 @@ import json, sys
 req = json.load(open(f"{sys.argv[1]}/systemone_requests.json"))[0]
 with open(sys.argv[2], "w") as f:
     f.write(json.dumps({"custom_id": "b", "method": "POST", "url": "/v1/systemone/batch",
-                        "body": {"states": [req["state"], "short"], "questions": req["questions"]}}) + "\n")
+                        "body": {"states": [req["state"], "short"],
+                                 "questions": req["questions"]}}) + "\n")
     for i in range(6):
         f.write(json.dumps({"custom_id": "s%d" % i, "method": "POST", "url": "/v1/systemone",
                             "body": {"state": "short", "questions": req["questions"]}}) + "\n")
@@ -525,12 +543,16 @@ import json, sys
 L = [json.loads(l) for l in open(sys.argv[1])]
 b, s = L[0]["response"], [x["response"] for x in L[1:7]]
 ok = (len(L) == 8 and b["status_code"] == 200 and all(x and x["status_code"] == 200 for x in s) and
-      len(b["body"]["results"]) == 2 and all(b["body"]["results"][1]["answers"] == x["body"]["answers"] for x in s) and
+      len(b["body"]["results"]) == 2 and
+      all(b["body"]["results"][1]["answers"] == x["body"]["answers"] for x in s) and
       L[7]["response"] is None and "larger than 8 MiB" in L[7]["error"]["message"])
-print("ok" if ok else "bad " + "; ".join(str(x.get("response") and x["response"]["status_code"]) + " " + str(x["error"]) for x in L)[:300])
+print("ok" if ok else "bad " + "; ".join(str(x.get("response") and x["response"]["status_code"]) +
+                                         " " + str(x["error"]) for x in L)[:300])
 PY
 )
-    [ "$rc" = 0 ] && [ "$r" = ok ] && pass "davros batch --parallel 4: /v1/systemone/batch and /v1/systemone lines answered as the server does, an over-8 MiB line names the cap" \
+    ok_msg="davros batch --parallel 4: /v1/systemone/batch and /v1/systemone lines answered as"
+    ok_msg+=" the server does, an over-8 MiB line names the cap"
+    [ "$rc" = 0 ] && [ "$r" = ok ] && pass "$ok_msg" \
         || { fail "davros batch systemone: rc $rc, $r"; tail -3 "$TMP/so-batch.log"; }
 fi
 # ── XLM-RoBERTa: bge-m3, bge-reranker-v2-m3 ─────────────────────────────────

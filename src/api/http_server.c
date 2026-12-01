@@ -5149,8 +5149,8 @@ TernaryError api_server_run(int port, ApiContext *ctx) {
 
 int api_batch_route(const char *path) {
     static const char *const ok[] = { "/v1/chat/completions", "/v1/completions", "/v1/embeddings",
-                                      "/v1/responses", "/v1/messages", "/v1/rerank", "/v1/systemone",
-                                      "/v1/systemone/batch" };
+                                      "/v1/responses", "/v1/messages", "/v1/rerank",
+                                      "/v1/systemone", "/v1/systemone/batch" };
     for (size_t i = 0; i < sizeof(ok) / sizeof(ok[0]); i++)
         if (strcmp(path, ok[i]) == 0) return 1;
     return 0;
