@@ -1,14 +1,84 @@
 #include "memory/mapped_file.h"
+#include "core/log.h"
 #include "core/platform.h"
+#include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <stdint.h>
+#include <xtc.h>
+
+/* mapped_file_hints_wanted: no mapping opened yet (hints on), every mapping
+ * read in whole at open and all of them fit (off), or one might page from
+ * disk (on, for good). */
+enum { HINTS_NO_MAPPING, HINTS_RESIDENT, HINTS_PAGING };
+static atomic_int g_hints = HINTS_NO_MAPPING;
+/* ru_majflt at the last mapped_file_fault_check; -1 before the first. */
+static atomic_llong g_majflt = -1;
+/* Hints come back on after FAULT_PASSES forward passes in a row with
+ * FAULT_PAGES_PER_PASS or more major faults each. A model that stays
+ * evicted takes thousands a pass (its mapping is MADV_RANDOM: one fault
+ * per page touched), pass after pass. A server start took 2 (pages of
+ * shared libraries read in late), and an RTX split's start 822 in its
+ * first pass and 6 in the next 16 (host experts' pages evicted while the
+ * GPU part loaded, read back once): neither must count. */
+#define FAULT_PAGES_PER_PASS 64
+#define FAULT_PASSES 2
+/* Passes in a row with FAULT_PAGES_PER_PASS or more major faults. */
+static atomic_int g_heavy;
+/* The bytes of the mappings open now, and the memory the process could
+ * take at the first open (-1: unknown, -2: not measured yet). One figure
+ * for all of them: under a cgroup a populated file's pages count against
+ * the room measured after it, outside one MemAvailable still counts them
+ * free, so a later measurement means a different thing. */
+static atomic_llong g_mapped;
+static atomic_llong g_room = -2;
+
+/* The memory the process could take now; -1 when the platform cannot say.
+ * DAVROS_TEST_FREE_RAM (bytes) stands in for it in tests. */
+static long long mem_avail(void) {
+    const char *fake = getenv("DAVROS_TEST_FREE_RAM");
+    if (fake && *fake) return atoll(fake);
+    int64_t v = 0;
+    return xtc_mem_avail(&v) == XTC_OK ? (long long)v : -1;
+}
+
+/* Before a mapping is made: the room, measured at the first open only. */
+static void hints_before_mapping(void) {
+    long long unset = -2;
+    if (atomic_load(&g_room) == -2) (void)atomic_compare_exchange_strong(&g_room, &unset, mem_avail());
+}
+
+/* After a mapping of `bytes` was made: hints go off when it was read in
+ * whole (populated) and the open mappings fit in 90% of the room; anything
+ * else turns them on for good. */
+static void hints_note_mapping(size_t bytes, int populated) {
+    long long total = atomic_fetch_add(&g_mapped, (long long)bytes) + (long long)bytes;
+    long long room = atomic_load(&g_room);
+    if (!populated || room < 0 || (double)total > 0.9 * (double)room) {
+        atomic_store(&g_hints, HINTS_PAGING);
+        return;
+    }
+    int expected = HINTS_NO_MAPPING;
+    (void)atomic_compare_exchange_strong(&g_hints, &expected, HINTS_RESIDENT);
+}
+
+/* mapped_file_set_populate: 1 (the default) reads the whole file in at
+ * open; 0 leaves it to the first touch. */
+static int g_populate = 1;
+
+void mapped_file_set_populate(int on) { g_populate = on ? 1 : 0; }
+
+int mapped_file_hints_wanted(void) {
+    return atomic_load_explicit(&g_hints, memory_order_relaxed) != HINTS_RESIDENT;
+}
 
 #if TN_POSIX
 
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -43,6 +113,7 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path) {
         return TN_ERR_FILE_STAT;
     }
     size_t file_size = (size_t)sb.st_size;
+    hints_before_mapping();
 
     /* MAP_POPULATE pre-faults all pages at mmap time, eliminating minor page
      * faults during inference.  Without it, MoE random expert access causes
@@ -58,7 +129,7 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path) {
 #define MAP_POPULATE 0
 #endif
     void *data = mmap(NULL, file_size, PROT_READ,
-                      MAP_PRIVATE | MAP_POPULATE, fd, 0);
+                      MAP_PRIVATE | (g_populate ? MAP_POPULATE : 0), fd, 0);
     if (data == MAP_FAILED) {
         flock(fd, LOCK_UN);
         close(fd);
@@ -69,7 +140,7 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path) {
      * disable read-ahead which would waste bandwidth pre-loading unused pages.
      * WILLNEED: belt-and-suspenders for kernels that ignore MAP_POPULATE. */
     posix_madvise(data, file_size, POSIX_MADV_RANDOM);
-    posix_madvise(data, file_size, POSIX_MADV_WILLNEED);
+    if (g_populate) posix_madvise(data, file_size, POSIX_MADV_WILLNEED);
 
     /*
      * K-3 RAM optimization: request Transparent Huge Pages (THP) backing.
@@ -90,6 +161,7 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path) {
     madvise(data, file_size, MADV_HUGEPAGE);
 #endif
 
+    hints_note_mapping(file_size, g_populate && MAP_POPULATE != 0);
     mf->data = data;
     mf->size = file_size;
     mf->fd   = fd;
@@ -107,6 +179,7 @@ void mapped_file_close(MappedFile *mf) {
      * while adding a caller — loaded_model_free() in cli/model_load.c — that
      * is documented to make exactly this zeroed-struct call). */
     if (mf->data) {
+        atomic_fetch_sub(&g_mapped, (long long)mf->size);
         munmap(mf->data, mf->size);
         if (mf->fd >= 0) {
             flock(mf->fd, LOCK_UN);
@@ -147,6 +220,7 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path) {
         return TN_ERR_MMAP_FAILED;
     }
 
+    hints_note_mapping((size_t)file_size.QuadPart, 0);   /* nothing reads it in at open */
     mf->data   = data;
     mf->size   = (size_t)file_size.QuadPart;
     mf->handle = hFile;  /* store native HANDLE without truncation (QA-BUG-003) */
@@ -155,6 +229,7 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path) {
 
 void mapped_file_close(MappedFile *mf) {
     if (mf->data) {
+        atomic_fetch_sub(&g_mapped, (long long)mf->size);
         UnmapViewOfFile(mf->data);
     }
     if (mf->handle) {
@@ -166,7 +241,7 @@ void mapped_file_close(MappedFile *mf) {
 #endif
 
 void mapped_file_willneed(const void *p, size_t n) {
-    if (!p || n == 0) return;
+    if (!p || n == 0 || !mapped_file_hints_wanted()) return;
 #if TN_WIN32
     /* PrefetchVirtualMemory (Windows 8+) takes whole pages itself. */
     WIN32_MEMORY_RANGE_ENTRY r = { (PVOID)p, n };
@@ -191,5 +266,26 @@ void mapped_file_release(const void *p, size_t n) {
     if (hi > lo) (void)madvise((void *)lo, hi - lo, MADV_DONTNEED);
 #else
     (void)p; (void)n;
+#endif
+}
+
+void mapped_file_fault_check(void) {
+#if TN_POSIX
+    if (mapped_file_hints_wanted()) return;
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) != 0) return;
+    long long now = (long long)ru.ru_majflt;
+    long long last = atomic_exchange(&g_majflt, now);
+    if (last < 0) return;
+    if (now - last < FAULT_PAGES_PER_PASS) {
+        atomic_store(&g_heavy, 0);
+        return;
+    }
+    if (atomic_fetch_add(&g_heavy, 1) + 1 < FAULT_PASSES) return;
+    if (atomic_exchange(&g_hints, HINTS_PAGING) == HINTS_PAGING) return;
+    DLOG_WARN("[mmap] {} pages of mapped files were read from disk in the last forward pass, and {} "
+              "or more in each of the {} before it: the model no longer stays in memory, so MoE "
+              "layers ask the OS to read their experts in from now on", now - last,
+              FAULT_PAGES_PER_PASS, FAULT_PASSES - 1);
 #endif
 }

@@ -33,8 +33,45 @@ void mapped_file_release(const void *p, size_t n);
  * Ask the OS to start reading [p, p + n) of a mapping in now (MoE experts
  * picked by the router, before the FFN touches them). A hint: it may do
  * nothing, and the bytes read the same either way.
+ *
+ * A no-op while mapped_file_hints_wanted() says no: the madvise costs about
+ * 120 us of kernel time per MoE layer even when every page is resident.
  */
 void mapped_file_willneed(const void *p, size_t n);
+
+/**
+ * Whether mapped_file_willneed asks the OS for anything. No once every
+ * mapping opened so far was read in whole at open (Linux MAP_POPULATE) and
+ * was at most 90% of the memory the process could still take then
+ * (xtc_mem_avail; DAVROS_TEST_FREE_RAM, in bytes, stands in for it).
+ * Yes before any mapping, on systems without MAP_POPULATE, and from the
+ * first mapping that failed either test, or the first
+ * mapped_file_fault_check that saw pages read from disk, on: that answer
+ * holds for the rest of the process. Any thread.
+ */
+int mapped_file_hints_wanted(void);
+
+/**
+ * Call once per forward pass (the MoE FFN does, at its first MoE layer).
+ * While hints are off, 64 or more major page faults (getrusage ru_majflt:
+ * pages read from disk) in each of two passes in a row turn them on for
+ * good and log it once: memory taken after load evicts the model's pages
+ * pass after pass, where a one-time burst (pages evicted while a GPU part
+ * loaded, read back once) does not. Faults in any file count (a
+ * --kv-disk-dir page read back too): a false alarm costs only the hints.
+ * The first call only takes the count. Any thread; a no-op once hints are
+ * on, and on Windows.
+ */
+void mapped_file_fault_check(void);
+
+/**
+ * Whether later mapped_file_open calls read the whole file in at open
+ * (MAP_POPULATE and WILLNEED; the default) or leave each page to its first
+ * touch. A mapping opened with it off keeps mapped_file_willneed asking for
+ * the rest of the process. Process-wide: no other thread may open a file
+ * meanwhile.
+ */
+void mapped_file_set_populate(int on);
 
 /**
  * Unmap and close the file. Safe to call on a zeroed MappedFile.

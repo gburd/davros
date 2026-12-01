@@ -359,6 +359,8 @@ int moe_ffn_forward_rows(SpecBatchScratch *sb, int n_rows, const TransformerWeig
     const int dim = cfg->dim, ne = mc->num_experts, top_k = mc->num_experts_per_tok;
     if (n_rows <= 0 || ne <= 0 || ne > MOE_MAX_EXPERTS || top_k <= 0 || top_k > ne) return -1;
 
+    if (layer == mc->first_k_dense_replace) mapped_file_fault_check();   /* once a pass */
+
     /* Step 1: scratch, carved from one per-thread buffer. */
     const int n_pick = top_k + 1;   /* + the shared expert, when there is one */
     const size_t nr = (size_t)n_rows;
@@ -466,6 +468,8 @@ TernaryError moe_ffn_forward(RunState              *s,
     float expert_scores[MOE_SCORE_BUF_SIZE];
     int   selected_experts[MOE_SCORE_BUF_SIZE];
     float selected_scores[MOE_SCORE_BUF_SIZE];
+
+    if (layer == mc->first_k_dense_replace) mapped_file_fault_check();   /* once a pass */
 
     /* ----------------------------------------------------------------
      * Step 1: RMSNorm  →  s->xb
