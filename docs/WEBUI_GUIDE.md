@@ -221,7 +221,11 @@ or more of these, depending on what the file holds:
   `{"results": [...], "total_usage": {"input_tokens": n, "output_tokens": 0}}`, one result per
   state in order, each what `/v1/systemone` returns for that state. The states run as one job,
   so their questions share encoder passes; an error in one state's prompt names it
-  (`states[3]: ...`). For offline scoring, `davros batch <in.jsonl> <out.jsonl> --model
+  (`states[3]: ...`). A state of more than 50,000 characters (laya-serve's `MAX_STATE_CHARS`; an
+  object or array state counts as compact JSON), or one question of more than 50,000, gets
+  `413`. All the states' questions together count against `--encoder-max-tokens`, and a batch
+  over it gets `400`: unlike laya-serve, which splits such a batch into several passes, davros
+  refuses it, so send fewer states per request or raise the flag. For offline scoring, `davros batch <in.jsonl> <out.jsonl> --model
   <decision.gguf>` reads lines of `{"custom_id", "method": "POST", "url":
   "/v1/systemone/batch", "body": {...}}` and writes one JSON line per input with its
   `response.body`, in input order.
@@ -237,7 +241,7 @@ The questions, pairs or inputs of one request run together as one job that holds
 the tokens one `/v1/systemone`, `/v1/rerank` or (on an encoder) `/v1/embeddings` request may
 run, all its questions, pairs or inputs together; a request over it gets `400` naming the flag.
 A request that still runs past half of `--step-timeout` stops with `503`, and a client that
-hangs up stops its request. On an i7-8850H, a 3-question laya Q8_0 request takes about 1.2 s
+hangs up stops its request, also while its prompts are still being tokenized. On an i7-8850H, a 3-question laya Q8_0 request takes about 1.2 s
 on 4 threads; on 6 threads a 255-option question takes about 8 s and a 7000-token rerank
 document about 32 s. A long input costs more than its length suggests, because attention grows
 with its square. On an i7-12800H's four P-cores (8 threads), a gcc build (the default) of laya

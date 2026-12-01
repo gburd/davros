@@ -333,24 +333,70 @@ static const char *so_question(const ApiContext *ctx, SystemOneJob *sj, SoQuesti
     return bad ? bad : so_prompt(ctx, q, instr, state, descs);
 }
 
-/* The tokens every question runs, against --encoder-max-tokens. Returns
- * NULL or why (in sj->why). A batch counts all its states' questions. */
-static const char *so_budget(const ApiContext *ctx, SystemOneJob *sj) {
+/* The tokens of the prompts rendered so far, against
+ * --encoder-max-tokens. Returns NULL or why (in sj->why). The parse calls
+ * it after each prompt, so tokens is a lower bound of the request's total
+ * and the rest is never rendered. A batch counts all its states'
+ * questions. */
+static const char *so_budget(const ApiContext *ctx, SystemOneJob *sj, long long tokens) {
     const int cap = ctx->server_config.encoder_max_tokens;
-    long long tokens = 0;
-    for (int i = 0; i < sj->n; i++) tokens += sj->q[i].n_ids;
     if (cap <= 0 || tokens <= cap) return NULL;
     if (sj->n_states)
         snprintf(sj->why, sizeof(sj->why),
-                 "\"states\": the states and their questions hold %lld tokens, more than one "
-                 "request may run (--encoder-max-tokens %d); send fewer states per request",
+                 "\"states\": the states and their questions hold at least %lld tokens, more than "
+                 "one request may run (--encoder-max-tokens %d); send fewer states per request",
                  tokens, cap);
     else
         snprintf(sj->why, sizeof(sj->why),
-                 "\"questions\": the questions hold %lld tokens, more than one request may run "
-                 "(--encoder-max-tokens %d); send fewer or shorter questions",
+                 "\"questions\": the questions hold at least %lld tokens, more than one request "
+                 "may run (--encoder-max-tokens %d); send fewer or shorter questions",
                  tokens, cap);
     return sj->why;
+}
+
+/* Code points of v as compact JSON (a string: its own, unquoted), as
+ * laya-serve measures a state; -1 out of memory. */
+static long long so_chars(const JsonValue *v) {
+    char *dump = v->type == JV_STR ? NULL : json_value_dump(v);
+    const char *s = v->type == JV_STR ? v->s : dump;
+    if (!s) return -1;
+    const size_t n = v->type == JV_STR ? v->len : strlen(dump);
+    long long chars = 0;
+    for (size_t i = 0; i < n; i++) chars += ((unsigned char)s[i] & 0xC0) != 0x80;
+    free(dump);
+    return chars;
+}
+
+/* A batch's size caps, before any prompt is rendered: every state and
+ * every question within their characters. Each state renders every
+ * question in full (the head's budget cuts it only after tokenizing), so
+ * without them one 8 MiB body costs 64 bodies' worth of tokenizing.
+ * Returns NULL, or why (in sj->why) with *status 413, or "out of memory". */
+static const char *so_batch_caps(SystemOneJob *sj, const JsonValue *states, const JsonValue *qs,
+                                 int *status) {
+    for (int k = 0; k < qs->n; k++) {
+        const long long chars = so_chars(&qs->v[k]);
+        if (chars < 0) return "out of memory";
+        if (chars > SYSTEMONE_MAX_QUESTION_CHARS) {
+            char m[96];
+            snprintf(m, sizeof(m), "the question holds %lld characters (as compact JSON), "
+                     "more than %d", chars, SYSTEMONE_MAX_QUESTION_CHARS);
+            *status = 413;
+            return q_err(sj, qs->keys[k], m);
+        }
+    }
+    for (int s = 0; s < states->n; s++) {
+        const long long chars = so_chars(&states->v[s]);
+        if (chars < 0) return "out of memory";
+        if (chars > SYSTEMONE_MAX_STATE_CHARS) {
+            snprintf(sj->why, sizeof(sj->why),
+                     "states[%d]: the state holds %lld characters, more than %d", s, chars,
+                     SYSTEMONE_MAX_STATE_CHARS);
+            *status = 413;
+            return sj->why;
+        }
+    }
+    return NULL;
 }
 
 /* The states of the request: one ("state") or, for a batch, the array
@@ -382,8 +428,34 @@ static const char *so_state_err(SystemOneJob *sj, int s, const char *msg) {
     return sj->why;
 }
 
-SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_t len, int batch,
-                                  int *status, const char **why) {
+/* Renders every question of every state into sj->q, state s's at
+ * q[s * nq ...]. Before each prompt it polls o->stop (503 when it says
+ * stop: a shutdown or a client gone), and after each it adds the prompt
+ * to the token total, stopping at the first one past
+ * --encoder-max-tokens. Returns NULL or why. */
+static const char *so_render(const ApiContext *ctx, SystemOneJob *sj, const JsonValue *qs,
+                             const JsonValue *state, const JsonValue *states,
+                             const SystemOneParseOpts *o, int *status) {
+    long long tokens = 0;
+    for (int i = 0; i < sj->n; i++) {
+        if (o->stop && o->stop(o->stop_arg)) {
+            *status = 503;
+            return "Server is shutting down";
+        }
+        const int s = i / sj->nq, k = i % sj->nq;
+        const char *bad = so_question(ctx, sj, &sj->q[i], qs->keys[k], &qs->v[k],
+                                      states ? &states->v[s] : state);
+        if (bad) return so_state_err(sj, s, bad);
+        tokens += sj->q[i].n_ids;
+        bad = so_budget(ctx, sj, tokens);
+        if (bad) return bad;
+    }
+    return NULL;
+}
+
+SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_t len,
+                                  const SystemOneParseOpts *o, int *status, const char **why) {
+    const int batch = o->batch;
     *status = 501;
     if (!api_systemone_supported(ctx)) { *why = "This model is not a decision model"; return NULL; }
     *status = 400;
@@ -413,6 +485,7 @@ SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_
             *status = 501;
             bad = "This server does not support image input for decisions";
         }
+    if (!bad && batch) bad = so_batch_caps(sj, states, qs, status);
     if (!bad) {
         sj->n_states = batch ? n_states : 0;
         sj->nq = qs->n;
@@ -420,13 +493,7 @@ SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_
         if (!sj->q) bad = "out of memory";
         sj->n = sj->q ? n_states * qs->n : 0;
     }
-    /* Each state renders every question: state s's are q[s * nq ...]. */
-    for (int i = 0; !bad && i < sj->n; i++) {
-        const int s = i / sj->nq, k = i % sj->nq;
-        bad = so_question(ctx, sj, &sj->q[i], qs->keys[k], &qs->v[k], states ? &states->v[s] : state);
-        bad = so_state_err(sj, s, bad);
-    }
-    if (!bad) bad = so_budget(ctx, sj);
+    if (!bad) bad = so_render(ctx, sj, qs, state, states, o, status);
     json_value_free(root);
     if (bad) {
         if (strcmp(bad, "out of memory") == 0) *status = 500;

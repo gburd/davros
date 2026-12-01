@@ -22,6 +22,9 @@ static long sock_read(int fd, void *buf, size_t cap) {
 static long sock_send(int fd, const void *buf, size_t len) {
     return send((SOCKET)fd, (const char *)buf, len > INT_MAX ? INT_MAX : (int)len, 0);
 }
+static long sock_peek(int fd, void *buf, size_t cap) {   /* accepted sockets are non-blocking */
+    return recv((SOCKET)fd, (char *)buf, cap > INT_MAX ? INT_MAX : (int)cap, MSG_PEEK);
+}
 static int sock_would_block(void) { return WSAGetLastError() == WSAEWOULDBLOCK; }
 static int sock_interrupted(void) { return WSAGetLastError() == WSAEINTR; }
 static int sock_poll(int fd, int want_write, int ms) {
@@ -37,6 +40,9 @@ static int sock_poll(int fd, int want_write, int ms) {
 #define MSG_NOSIGNAL 0   /* SIGPIPE is ignored server-wide as well */
 #endif
 static long sock_read(int fd, void *buf, size_t cap) { return (long)read(fd, buf, cap); }
+static long sock_peek(int fd, void *buf, size_t cap) {
+    return (long)recv(fd, buf, cap, MSG_PEEK | MSG_DONTWAIT);
+}
 static long sock_send(int fd, const void *buf, size_t len) {
     ssize_t n = send(fd, buf, len, MSG_NOSIGNAL);
     if (n < 0 && errno == ENOTSOCK) n = write(fd, buf, len);   /* pipes in tests */
@@ -205,6 +211,16 @@ long conn_probe(int fd, void *buf, size_t cap) {
         if (n >= 0) return n;
         if (sock_interrupted()) continue;
         return sock_would_block() ? CONN_NO_DATA : -1;
+    }
+}
+
+int conn_peer_closed(int fd) {
+    char b;
+    for (;;) {
+        long n = sock_peek(fd, &b, 1);
+        if (n >= 0) return n == 0;
+        if (sock_interrupted()) continue;
+        return !sock_would_block();
     }
 }
 

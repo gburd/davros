@@ -33,6 +33,15 @@ long conn_read_some(int fd, void *buf, size_t cap, int64_t deadline_ns);
  * Never parks. */
 long conn_probe(int fd, void *buf, size_t cap);
 
+/* 1 when the client has closed the socket fd (end of stream, or a
+ * reset) with nothing unread before it; 0 while it is there or has sent
+ * more (a pipelined request). Peeks: consumes nothing, never parks, so a
+ * blocking-pool thread may call it while the fd's proc waits for that
+ * thread. shortcut: it reads the raw socket, so under TLS the client's
+ * unread close_notify counts as more data and a hang-up is not seen; give
+ * xtc_tls a peek if a TLS client's hang-up must stop a parse. */
+int conn_peer_closed(int fd);
+
 /* Writes all len bytes. Returns 0, or -1 on error, a closed peer, or the
  * deadline passing first. */
 int conn_write_all(int fd, const void *buf, size_t len, int64_t deadline_ns);

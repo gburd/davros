@@ -25,6 +25,9 @@
 #     repeated keys count once (the last one sent); files / images not
 #     an array 400; a 1 MB instruction is cut and answered; a 1 MB rerank
 #     query is "longer than the model's context"; U+0000 in rerank 400;
+#     /v1/systemone/batch: a state or a question over 50000 characters
+#     413 and a batch over the budget 400, all at once; with no budget, a
+#     hang-up ends a long parse and SIGTERM during one exits in 5 s;
 #   - XLM-R: the SentencePiece Unigram ids equal llama.cpp's /tokenize on
 #     97 texts; embeddings and rerank scores within 1e-5 of transformers
 #     float32 (rerank scores within 1e-4 on a GPU, E2E_DEVICE; llama.cpp's
@@ -393,7 +396,105 @@ PY
 )
     [ "$r" = ok ] && pass "systemone/batch: each state's answers equal the single request's, total_usage, errors name the state, 64 states, token budget" \
         || fail "systemone/batch ($r)"
+    # Bodies whose parse used to run minutes before their 400 (64 states
+    # times a 7 MB instruction, 64 states of 7000 tokens times 64 questions,
+    # 255 options of 28 KB): the size caps and the running token total now
+    # answer them before the work.
+    r=$("$PY" - "$PORT" <<'PY'
+import json, sys, time, urllib.request, urllib.error
+port = sys.argv[1]
+def post(body):
+    r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/systemone/batch", data=json.dumps(body).encode(),
+                               headers={"Content-Type": "application/json"})
+    t = time.time()
+    try:
+        with urllib.request.urlopen(r, timeout=60) as f: st, out = f.status, f.read()
+    except urllib.error.HTTPError as e: st, out = e.code, e.read()
+    except Exception as e: st, out = -1, str(e).encode()
+    return st, json.loads(out or b"{}").get("error", {}).get("message", out[:80]), time.time() - t
+short = ["s%d" % i for i in range(64)]
+crit = {("k%03d" % i) + "y" * 28000: "" for i in range(255)}
+cases = (({"states": short, "questions": {"a": {"type": "noul", "instructions": "x " * 3500000}}},
+          413, "questions.a: the question holds 7000033 characters (as compact JSON), more than 50000"),
+         ({"states": ["word " * 7000] * 64,
+           "questions": {"q%d" % i: {"type": "noul", "instructions": "Question %d?" % i} for i in range(64)}},
+          400, "send fewer states per request"),
+         ({"states": short, "questions": {"c": {"type": "choice", "instructions": "pick", "criteria": crit}}},
+          413, "questions.c: the question holds"),
+         ({"states": ["x", "y" * 50001], "questions": {"a": {"type": "noul", "instructions": "p"}}},
+          413, "states[1]: the state holds 50001 characters, more than 50000"))
+bad, worst = [], 0.0
+for body, want_st, want in cases:
+    st, msg, dt = post(body)
+    worst = max(worst, dt)
+    if st != want_st or want not in str(msg) or dt > 3: bad.append(f"{want[:24]}: {st} {dt:.1f} s {msg}")
+print(("ok" if not bad else "bad " + "; ".join(bad)) + " %.2f s" % worst)
+PY
+)
+    case "$r" in ok*) pass "systemone/batch: three bodies that parsed for minutes answer 400/413 at once, a state over 50000 characters 413 (slowest ${r#ok })" ;;
+                 *) fail "systemone/batch size caps ($r)" ;; esac
     stop
+    # With no token budget (--encoder-max-tokens 0) the parse of 64 states
+    # of 7000 tokens times 64 questions runs for tens of seconds: a client
+    # that hangs up ends it within a second (no blocking-pool call is left
+    # in flight), and SIGTERM during it exits within 5 s (it held the
+    # process past the 28 s drain, 164 s, while the pool thread parsed on).
+    start "$DAVROS_DECISION_MODEL" --encoder-max-tokens 0 --metrics || fail "decision server (no budget) starts"
+    "$PY" -c 'import json; print(json.dumps({"states": ["word " * 7000] * 64, "questions":
+        {"q%d" % i: {"type": "noul", "instructions": "Question %d?" % i} for i in range(64)}}))' > "$TMP/so-long.json"
+    r=$("$PY" - "$PORT" "$TMP/so-long.json" <<'PY'
+import socket, sys, time, urllib.request
+port, data = int(sys.argv[1]), open(sys.argv[2], "rb").read()
+def in_flight():
+    page = urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=30).read().decode()
+    return [int(l.split()[1]) for l in page.splitlines() if l.startswith("davros_blocking_pool_calls_in_flight ")][0]
+s = socket.create_connection(("127.0.0.1", port))
+s.sendall(b"POST /v1/systemone/batch HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+          b"Content-Length: %d\r\n\r\n" % len(data) + data)
+time.sleep(1.5)
+during = in_flight()
+s.close()
+t = time.time()
+after = during
+while after and time.time() - t < 1.0:
+    time.sleep(0.05)
+    after = in_flight()
+print("ok" if during == 1 and after == 0 else f"bad in flight {during} while parsing, {after} 1 s after the hang-up")
+PY
+)
+    [ "$r" = ok ] && pass "systemone/batch: a client that hangs up mid-parse ends the parse within 1 s" \
+        || fail "systemone/batch hang-up ($r)"
+    # The client keeps its connection open: the parse must end for the
+    # shutdown, not for a hang-up, and the client reads its 503.
+    "$PY" - "$PORT" "$TMP/so-long.json" > "$TMP/so-term.out" 2>&1 <<'PY' &
+import socket, sys
+port, data = int(sys.argv[1]), open(sys.argv[2], "rb").read()
+s = socket.create_connection(("127.0.0.1", port))
+s.settimeout(30)
+s.sendall(b"POST /v1/systemone/batch HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+          b"Content-Length: %d\r\n\r\n" % len(data) + data)
+try: print(s.recv(4096).split(b"\r\n")[0].decode())
+except Exception as e: print(type(e).__name__)
+PY
+    CPID=$!
+    sleep 2
+    t0=$(date +%s%N)
+    kill -TERM "$SERVER_PID"
+    for _ in $(seq 1 100); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.1; done
+    t1=$(date +%s%N)
+    if kill -0 "$SERVER_PID" 2>/dev/null; then
+        fail "systemone/batch: still running 10 s after SIGTERM during a parse"
+        stop
+        kill "$CPID" 2>/dev/null; wait "$CPID" 2>/dev/null
+    else
+        wait "$SERVER_PID"; rc=$?; SERVER_PID=
+        wait "$CPID" 2>/dev/null
+        r=$(head -1 "$TMP/so-term.out")
+        ms=$(( (t1 - t0) / 1000000 ))
+        [ "$r" = "HTTP/1.1 503 Error" ] && [ "$rc" = 0 ] && [ "$ms" -lt 5000 ] \
+            && pass "systemone/batch: SIGTERM during a parse exits 0 in $ms ms, the client gets 503" \
+            || fail "systemone/batch SIGTERM during a parse: rc $rc after $ms ms ($r)"
+    fi
     # davros batch (the JSON-lines command) takes /v1/systemone and
     # /v1/systemone/batch lines and answers them as the server does.
     "$PY" - "$REF" "$TMP/so-in.jsonl" <<'PY'

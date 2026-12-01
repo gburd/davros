@@ -23,7 +23,7 @@
  * choice gets the best option and confidence, score the expected level,
  * noul the probability of true.
  *
- * The request is parsed, rendered and tokenized on the request proc; all
+ * The request is parsed, rendered and tokenized on the blocking pool; all
  * questions run as one exclusive engine job on the device thread; the
  * reply is built back on the request proc. Images (files, images) are not
  * supported by laya and are refused with 501.
@@ -34,7 +34,9 @@
  * states share encoder passes), and answers
  *   {"results": [{"model", "answers", "usage"}, ...] (one per state, in
  *    order), "total_usage": {"input_tokens": n, "output_tokens": 0}}.
- * --encoder-max-tokens bounds all the states' questions together.
+ * --encoder-max-tokens bounds all the states' questions together. A
+ * state or a question over 50000 characters gets 413, as a state over
+ * laya-serve's MAX_STATE_CHARS does there.
  */
 
 #include "api/api_server.h"
@@ -46,17 +48,34 @@
 #define SYSTEMONE_MAX_OPTIONS 255
 /* States of one /v1/systemone/batch request, at most (laya-serve's limit). */
 #define SYSTEMONE_MAX_STATES 64
+/* Characters (code points) of one /v1/systemone/batch state, at most:
+ * laya-serve's MAX_STATE_CHARS, a string state's own, an object's or
+ * array's as compact JSON. One question (its object as compact JSON) is
+ * held to the same: every state renders and tokenizes every question in
+ * full before the head's budget cuts it. laya-serve bounds its questions
+ * only by its 2 MiB body. */
+#define SYSTEMONE_MAX_STATE_CHARS    50000
+#define SYSTEMONE_MAX_QUESTION_CHARS 50000
 
 typedef struct SystemOneJob SystemOneJob;
 
 /* 1 when the model serves /v1/systemone (a decision model). */
 int api_systemone_supported(const ApiContext *ctx);
 
-/* Parses body into a job for the engine; batch: a /v1/systemone/batch
- * body. NULL with *status / *why set (400 for a bad request, 501 when the
- * model is not a decision model or the request has images, 500). */
-SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_t len, int batch,
-                                  int *status, const char **why);
+typedef struct {
+    int   batch;              /* a /v1/systemone/batch body */
+    int (*stop)(void *arg);   /* polled before each prompt: 1 = give up (NULL: never) */
+    void *stop_arg;
+} SystemOneParseOpts;
+
+/* Parses body into a job for the engine. NULL with *status / *why set
+ * (400 for a bad request, 413 for a batch state or question over its
+ * character cap, 501 when the model is not a decision model or the
+ * request has images, 503 when o->stop said stop, 500). The rendering
+ * stops at the first prompt that takes the request past
+ * --encoder-max-tokens. */
+SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_t len,
+                                  const SystemOneParseOpts *o, int *status, const char **why);
 
 EngineJob *api_systemone_job(SystemOneJob *sj);
 

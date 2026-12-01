@@ -119,7 +119,7 @@ static const char OPENAPI_JSON_3[] =
       "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Bad query, documents or top_n\"},\"501\":{\"description\":\"The model has no classifier head\"}}}},"
     "\"/v1/systemone\":{\"post\":{\"summary\":\"TypeSafe System One on a decision model (laya): {state, questions {id: {type choice|score|noul, instructions, criteria}}} -> {model, answers {id: {type, choice|score|noul, probabilities, legend, confidence}}, usage {input_tokens, output_tokens 0}}\","
       "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Invalid request (llama.cpp's messages)\"},\"501\":{\"description\":\"Not a decision model, or images\"}}}},"
-    "\"/v1/systemone/batch\":{\"post\":{\"summary\":\"System One over several states (laya-serve's shape): {states [state, ...] (at most 64), questions} -> {results [{model, answers, usage}, ...] in order, total_usage}; one job, --encoder-max-tokens counts every state's questions\","
+    "\"/v1/systemone/batch\":{\"post\":{\"summary\":\"System One over several states (laya-serve's shape): {states [state, ...] (at most 64), questions} -> {results [{model, answers, usage}, ...] in order, total_usage}; one job, --encoder-max-tokens counts every state's questions (400 over it); a state or question over 50000 characters 413\","
       "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Invalid request; a state's own error names it (states[i])\"},\"501\":{\"description\":\"Not a decision model, or images\"}}}},"
 "";
 

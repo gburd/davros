@@ -13,7 +13,8 @@
  * xtc_exec_class_runs counts its runs) with the loop's thread nearly idle.
  * Without the flag the wait returned at once on every pass while mail was
  * queued: conn_io slept 1 ms between passes (about 200 runs), and with no
- * sleep the loop spins for the whole 200 ms.
+ * sleep the loop spins for the whole 200 ms. Also conn_peer_closed, the
+ * non-consuming hang-up check a blocking-pool thread runs.
  */
 #include "test_harness.h"
 #include "api/conn_io.h"
@@ -32,6 +33,7 @@ int main(void) {
 #else
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -171,9 +173,26 @@ static void test_slow_write_with_mail_parks(void) {
     TEST_ASSERT_EQ(S.depth, (size_t)21, "every message is still queued for after the write");
 }
 
+/* conn_peer_closed (the systemone parse's hang-up check) on a socket pair:
+ * 0 while the client is there, also with a pipelined request unread
+ * (which it must not consume); 1 once the client has closed. */
+static void test_peer_closed(void) {
+    int sv[2];
+    TEST_ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0, "socketpair");
+    TEST_ASSERT_EQ(conn_peer_closed(sv[0]), 0, "an idle client is there");
+    TEST_ASSERT_EQ(write(sv[1], "GET", 3), 3, "the client sends more");
+    TEST_ASSERT_EQ(conn_peer_closed(sv[0]), 0, "a client with a pipelined request is there");
+    char b[8];
+    TEST_ASSERT_EQ(read(sv[0], b, sizeof(b)), 3, "the check consumed nothing");
+    close(sv[1]);
+    TEST_ASSERT_EQ(conn_peer_closed(sv[0]), 1, "a client that closed is gone");
+    close(sv[0]);
+}
+
 int main(void) {
     printf("=== conn_io fd waits ===\n");
     RUN_TEST(test_slow_write_with_mail_parks);
+    RUN_TEST(test_peer_closed);
     TEST_SUMMARY();
 }
 #endif

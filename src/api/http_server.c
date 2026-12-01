@@ -3785,17 +3785,31 @@ static int handle_embeddings(Conn *c, const char *body, size_t body_len, ApiCont
 
 typedef struct {
     ApiContext   *ctx;
+    int           fd;       /* the client's socket, for the hang-up check */
     const char   *body;
     size_t        len;
     int           batch, status;
+    int           gone;     /* the parse stopped because the client hung up */
     SystemOneJob *sj;
     char          why[256];   /* the parse's message is thread-local to the thread that ran it */
 } SystemOneParse;
 
+/* The parse's stop poll, on the pool thread between prompts: the server is
+ * stopping (the engine has its shutdown message), or the client hung up.
+ * libxtc cannot kill a proc while it waits in xtc_blocking_run, so without
+ * this a long parse held the shutdown drain past its deadline. */
+static int systemone_parse_stop(void *arg) {
+    SystemOneParse *p = (SystemOneParse *)arg;
+    if (!atomic_load(&p->ctx->running) || atomic_load(&p->ctx->engine.shutdown)) return 1;
+    p->gone = conn_peer_closed(p->fd);
+    return p->gone;
+}
+
 static int pool_systemone_parse(void *arg) {
     SystemOneParse *p = (SystemOneParse *)arg;
     const char *why = NULL;
-    p->sj = api_systemone_parse(p->ctx, p->body, p->len, p->batch, &p->status, &why);
+    const SystemOneParseOpts o = { p->batch, systemone_parse_stop, p };
+    p->sj = api_systemone_parse(p->ctx, p->body, p->len, &o, &p->status, &why);
     snprintf(p->why, sizeof(p->why), "%s", why ? why : "");
     return 0;
 }
@@ -3808,11 +3822,15 @@ static int pool_systemone_parse(void *arg) {
  * the blocking pool, off the request loop. */
 static int handle_systemone(Conn *c, const char *body, size_t body_len, ApiContext *ctx,
                             int batch, const char *extra_headers) {
-    SystemOneParse sp = { ctx, body, body_len, batch, 400, NULL, "" };
+    SystemOneParse sp = { ctx, c->fd, body, body_len, batch, 400, 0, NULL, "" };
     if (run_on_pool(pool_systemone_parse, &sp) != 0) return pool_busy(c, extra_headers);
     int status = sp.status;
     const char *why = sp.why;
     SystemOneJob *sj = sp.sj;
+    if (!sj && sp.gone) {
+        c->keep = 0;
+        return 499;   /* client closed the request */
+    }
     if (!sj) {
         send_error_ex(c, status, why, extra_headers);
         return status;
