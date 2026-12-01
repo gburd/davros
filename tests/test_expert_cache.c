@@ -6,8 +6,8 @@
  *     three matrices to the right place (unaligned offsets, direct and
  *     buffered), a second acquire hits, CLOCK evicts an unpinned slot and
  *     never a pinned one, every slot pinned serves from the mapping, a failed
- *     read (fault injection) serves from the mapping, and the counters add
- *     up;
+ *     read (fault injection) serves from the mapping, a read that does not
+ *     finish is waited for only so long, and the counters add up;
  *   - a qwen3moe model written to a GGUF (Q8_0 experts), loaded the way the
  *     CLI loads it: the logits of a one-row decode and of a batched prefill
  *     with the experts streamed through a 3-expert cache are the same bits
@@ -239,8 +239,61 @@ static void cache_case(int direct) {
     free(file);
 }
 
+/* A read that does not finish: the wait gives up after EXPERT_CACHE_WAIT_NS
+ * and serves the expert from the mapping; the read, once let go, fills the
+ * slot for the next acquire. The read fibers are held at the
+ * davros.expert_cache.read_done injection point (a wait attachment blocks
+ * the read loop's thread until it is detached). */
+static void hung_read_case(void) {
+    const char *path = tn_test_tmp("expert_cache_hung.bin");
+    size_t len = 0;
+    uint8_t *file = write_file(path, &len);
+    TEST_ASSERT(file != NULL, "test file written");
+    if (!file) return;
+    FileSrc fs = { file };
+    ExpertCacheOpts o = { path, FC_LAYERS, FC_EXPERTS, 4 * 3 * FC_MAT, 3 * FC_MAT, 2, fc_src, &fs,
+                          0 };
+    ExpertCache *c = expert_cache_create(&o);
+    TEST_ASSERT(c != NULL, "cache created");
+    if (!c) { free(file); return; }
+    TEST_ASSERT_EQ(xtc_inject_attach_wait("davros.expert_cache.read_done"), XTC_OK,
+                   "hold the reads");
+    int e = 2;
+    ExpertRef r;
+    const int64_t t0 = xtc_clock_mono();
+    (void)expert_cache_acquire(c, 0, &e, 1, &r);
+    expert_cache_wait(c, 0, &e, 1, &r);
+    const int64_t waited = xtc_clock_mono() - t0;
+    TEST_ASSERT(r.slot < 0 && r.p[1] == file + fc_off(0, 2, 1), "hung read: the mapping");
+    TEST_ASSERT(waited >= EXPERT_CACHE_WAIT_NS / 2 && waited < 4 * EXPERT_CACHE_WAIT_NS,
+                "the wait is bounded");
+    expert_cache_release(c, &r, 1);
+    (void)xtc_inject_detach("davros.expert_cache.read_done");
+    (void)expert_cache_acquire(c, 0, &e, 1, &r);
+    expert_cache_wait(c, 0, &e, 1, &r);
+    TEST_ASSERT(r.slot >= 0 && holds(&r, file, 0, 2), "the read, let go, fills the slot");
+    expert_cache_release(c, &r, 1);
+    /* A read that is not held ends the wait as soon as it is in, not at the
+     * bound: the fiber that finishes the fill leaves the slot's gate. */
+    e = 3;
+    const int64_t t1 = xtc_clock_mono();
+    (void)expert_cache_acquire(c, 0, &e, 1, &r);
+    expert_cache_wait(c, 0, &e, 1, &r);
+    const int64_t took = xtc_clock_mono() - t1;
+    TEST_ASSERT(r.slot >= 0 && holds(&r, file, 0, 3) && took < EXPERT_CACHE_WAIT_NS / 2,
+                "a miss is waited for, not timed out");
+    expert_cache_release(c, &r, 1);
+    ExpertCacheStats st;
+    expert_cache_stats(c, &st);
+    TEST_ASSERT(st.fallbacks == 1 && st.misses == 2, "one from the mapping, two read");
+    expert_cache_destroy(c);
+    remove(path);
+    free(file);
+}
+
 static void test_cache(void) {
     test_fd_direct();
+    hung_read_case();
     cache_case(1);
     cache_case(0);
     TEST_ASSERT(expert_cache_slots_for(100, 30) == 3 && expert_cache_slots_for(1, 0) == 0,

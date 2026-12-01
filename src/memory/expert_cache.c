@@ -2,12 +2,23 @@
  * memory/expert_cache.c: see memory/expert_cache.h.
  *
  * State and locking. One mutex guards the slot table and the index from
- * (layer, expert) to slot; one condition variable wakes callers waiting for
- * a read. A read fiber copies the file into a slot outside the mutex: the
- * slot is LOADING and pinned by its requester, so nobody else writes it or
- * reuses it meanwhile. The forward pass runs on OS threads (device threads),
- * so the waits block the thread; the read loop's fibers never wait on the
- * mutex for long (they only flip a state and signal).
+ * (layer, expert) to slot. A read fiber copies the file into a slot outside
+ * the mutex: the slot is LOADING and pinned by its requester (or, for a
+ * read-ahead, LOADING alone), so nobody else writes it or reuses it
+ * meanwhile. The fiber that finishes a slot's last read sets its state
+ * under the mutex and then leaves the slot's gate.
+ *
+ * Each slot has one xtc_gate, made with the slot and reused for every
+ * fill: start_read enters it once, under the mutex, before the first read
+ * fiber is spawned (an enter after the fiber could have left would leave
+ * the count stuck at 1), and the fiber that ends the fill leaves it. A
+ * forward pass waits by draining the gate with the mutex dropped, then
+ * reads the state under the mutex: the gate says only that the reads are
+ * over, the state says whether they worked. The waiter's pin is what keeps
+ * the slot from being refilled while it drains (pick_victim skips pinned
+ * and LOADING slots). xtc_gate_drain parks a fiber or blocks a plain
+ * thread, so the forward pass may run on either. A gate is never shut
+ * down: a closed gate refuses every later enter.
  */
 /* O_DIRECT (expert_cache_fd_direct) is declared by glibc only under
  * _GNU_SOURCE, which must come before the first system header. */
@@ -53,6 +64,7 @@ typedef struct {
     int64_t  t_start;         /* LOADING: when the reads were handed to the loop */
     int      pins;            /* acquires using it now */
     int      uses;            /* CLOCK's count */
+    xtc_gate_t *gate;         /* entered while a fill is in flight */
     uint8_t *mem;             /* slot_bytes, aligned for direct I/O */
     size_t   at[3];           /* offsets of gate, up and down inside mem */
 } Slot;
@@ -79,7 +91,6 @@ struct ExpertCache {
     int            *index;          /* [n_layers][n_experts]: slot or -1 */
     int             hand;           /* CLOCK */
     pthread_mutex_t mu;
-    pthread_cond_t  cv;
     /* The read loop: one OS thread runs it; a keeper fiber parks on `stop`
      * so the loop does not end while no read is in flight. */
     xtc_loop_t     *loop;
@@ -145,12 +156,14 @@ static void read_fiber(void *arg) {
     pthread_mutex_lock(&c->mu);
     if (!ok) sl->failed = 1;
     else c->st.read_bytes += j->span;
-    if (--sl->pending == 0) {
+    const int last = --sl->pending == 0;
+    if (last) {
         sl->state = sl->failed ? SLOT_FAILED : SLOT_READY;
         c->st.read_ns += now_ns() - sl->t_start;
-        pthread_cond_broadcast(&c->cv);
     }
     pthread_mutex_unlock(&c->mu);
+    /* After the state is set: a waiter whose drain returns reads it. */
+    if (last) (void)xtc_gate_leave(sl->gate);
     free(j);
 }
 
@@ -170,13 +183,16 @@ static void *loop_main(void *arg) {
 /* Hands the three matrix reads of slot `slot` to the loop: one fiber per
  * matrix, so a layer's picks are all in flight at once. Under mu. Returns
  * 0, or -1 when the expert does not fit a slot or no fiber could start (the
- * caller then serves the expert from the mapping; a read already started
- * still finishes into the slot, which stays LOADING until it does). */
+ * caller then serves the expert from the mapping). When only some fibers
+ * start, the others count as failed reads and the slot ends FAILED. */
 static int start_read(ExpertCache *c, int slot, const ExpertSrc *src) {
     Slot *sl = &c->slots[slot];
     uint64_t lo[3];
     size_t span[3], pos[3];
     if (slot_layout(c, src, sl->at, lo, span, pos) > c->slot_cap) return -1;
+    /* Before any fiber can run (see the top of the file). A gate that is
+     * never shut down always admits. */
+    (void)xtc_gate_enter(sl->gate);
     sl->pending = 3;
     sl->failed = 0;
     sl->t_start = now_ns();
@@ -199,7 +215,10 @@ static int start_read(ExpertCache *c, int slot, const ExpertSrc *src) {
         sl->failed = 1;
         sl->pending--;
     }
-    if (started == 0) return -1;
+    if (started == 0) {
+        (void)xtc_gate_leave(sl->gate);
+        return -1;
+    }
     return 0;
 }
 
@@ -327,7 +346,6 @@ ExpertCache *expert_cache_create(const ExpertCacheOpts *o) {
     c->opts = *o;
     c->fd = -1;
     pthread_mutex_init(&c->mu, NULL);
-    pthread_cond_init(&c->cv, NULL);
     if (open_file(c) != 0) {
         fprintf(stderr, "[expert-stream] cannot open %s\n", o->path);
         expert_cache_destroy(c);
@@ -357,7 +375,7 @@ ExpertCache *expert_cache_create(const ExpertCacheOpts *o) {
     for (int i = 0; i < c->n_slots; i++) {
         c->slots[i].layer = c->slots[i].expert = -1;
         c->slots[i].mem = (uint8_t *)tn_aligned_alloc(per_slot, mem_align);
-        if (!c->slots[i].mem) {
+        if (!c->slots[i].mem || xtc_gate_create(&c->slots[i].gate) != XTC_OK) {
             fprintf(stderr, "[expert-stream] out of memory for slot %d of %d\n", i, c->n_slots);
             expert_cache_destroy(c);
             return NULL;
@@ -384,11 +402,13 @@ void expert_cache_destroy(ExpertCache *c) {
     if (c->loop) xtc_loop_destroy(c->loop);
     if (c->stop) xtc_notify_destroy(c->stop);
     if (c->slots)
-        for (int i = 0; i < c->n_slots; i++) tn_aligned_free(c->slots[i].mem);
+        for (int i = 0; i < c->n_slots; i++) {
+            tn_aligned_free(c->slots[i].mem);
+            xtc_gate_destroy(c->slots[i].gate);
+        }
     free(c->slots);
     free(c->index);
     if (c->fd >= 0) (void)xtc_fs_close(c->fd);
-    pthread_cond_destroy(&c->cv);
     pthread_mutex_destroy(&c->mu);
     free(c);
 }
@@ -458,8 +478,11 @@ static void mapped_ptrs(ExpertCache *c, int layer, int e, ExpertRef *r) {
     }
 }
 
+/* Set once the "read did not finish" line has been printed. */
+static atomic_int g_said_slow;
+
 void expert_cache_wait(ExpertCache *c, int layer, const int *experts, int n, ExpertRef *refs) {
-    int64_t t0 = 0;
+    int64_t t0 = 0, deadline = 0;
     pthread_mutex_lock(&c->mu);
     for (int i = 0; i < n; i++) {
         const int e = experts[i];
@@ -472,18 +495,33 @@ void expert_cache_wait(ExpertCache *c, int layer, const int *experts, int n, Exp
             continue;
         }
         Slot *s = &c->slots[r->slot];
-        if (s->state == SLOT_LOADING && !t0) t0 = now_ns();
-        while (s->state == SLOT_LOADING) pthread_cond_wait(&c->cv, &c->mu);
+        if (s->state == SLOT_LOADING) {
+            /* One deadline for the whole call: a layer waits at most
+             * EXPERT_CACHE_WAIT_NS however many of its reads hang. */
+            if (!t0) {
+                t0 = now_ns();
+                deadline = t0 + EXPERT_CACHE_WAIT_NS;
+            }
+            pthread_mutex_unlock(&c->mu);
+            const int64_t left = deadline - now_ns();
+            (void)xtc_gate_drain(s->gate, left > 0 ? left : 0);
+            pthread_mutex_lock(&c->mu);
+        }
         if (s->state == SLOT_READY) {
             for (int m = 0; m < 3; m++) r->p[m] = s->mem + s->at[m];
             continue;
         }
-        /* A failed read: the slot goes back to the pool (no other holder
-         * can be waiting for READY on it once it is unpinned), and the
-         * expert comes from the mapping. */
+        /* A failed read, or one still running at the deadline: the expert
+         * comes from the mapping. A failed slot goes back to the pool once
+         * unpinned (nobody can be waiting for READY on it then); a slot
+         * still LOADING stays claimed, and pick_victim skips it until its
+         * read ends. */
+        if (s->state == SLOT_LOADING && !atomic_exchange(&g_said_slow, 1))
+            fprintf(stderr, "[expert-stream] an expert read did not finish in %.0f s; served "
+                            "from the mapping\n", (double)EXPERT_CACHE_WAIT_NS / 1e9);
         c->st.fallbacks++;
         s->pins--;
-        if (s->pins == 0) unclaim(c, r->slot);
+        if (s->state == SLOT_FAILED && s->pins == 0) unclaim(c, r->slot);
         r->slot = -1;
         pthread_mutex_unlock(&c->mu);
         mapped_ptrs(c, layer, e, r);

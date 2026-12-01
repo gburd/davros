@@ -198,13 +198,7 @@ README (features list): "Mixture-of-experts models larger than RAM run with
    reads. davros spawns one fiber per read so they overlap, because `xtc_aio_pread` parks
    its caller. A `xtc_aio_submit_many(ops, n)` (or an `xtc_aio` op with a completion
    callback or a future) would read a layer's experts without a fiber each.
-3. **Waiting for a fiber's I/O from a plain thread.** The forward pass runs on a device
-   thread, not a fiber, so it waits on a pthread mutex and condition variable that the read
-   fibers signal. `xtc_future` would fit (one future per expert, `xtc_future_wait` from the
-   device thread), but a future is single-consumer, and two forward passes can wait for one
-   expert. A multi-waiter latch that both fibers and threads can wait on would replace the
-   condition variable.
-4. `xtc_bdev` is not used. It works on whole devices or files with sector-aligned spans,
+3. `xtc_bdev` is not used. It works on whole devices or files with sector-aligned spans,
    while the experts lie at arbitrary offsets inside one GGUF on a file system. Opening the
    file with `XTC_FS_DIRECT` and widening each read to `xtc_fs_dio_align` covers it.
 

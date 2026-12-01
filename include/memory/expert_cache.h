@@ -95,9 +95,14 @@ typedef struct {
  * expert_cache_wait. Returns 0, or -1 for bad arguments (nothing pinned). */
 int expert_cache_acquire(ExpertCache *c, int layer, const int *experts, int n, ExpertRef *refs);
 
+/* The longest expert_cache_wait waits for reads, in all (ns). */
+#define EXPERT_CACHE_WAIT_NS ((int64_t)2000000000)
+
 /* Waits until every expert of an acquire is readable and fills refs[0..n)
- * with its pointers (the mapping's for an expert whose read failed or that
- * found no free slot). */
+ * with its pointers: the mapping's for an expert that found no free slot,
+ * whose read failed, or whose read had not finished EXPERT_CACHE_WAIT_NS
+ * after the call began (that slot keeps reading, and serves later acquires
+ * once done). Such a ref comes back with slot -1. Any thread or fiber. */
 void expert_cache_wait(ExpertCache *c, int layer, const int *experts, int n, ExpertRef *refs);
 
 /* Unpins the slots of an acquire (after the forward pass is done with them). */
