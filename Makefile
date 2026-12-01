@@ -841,10 +841,19 @@ $(XTC_SIM_LIB): $(XTC_SRC)/dist/configure $(XTC_SIM_BUILD)/conf.stamp
 DST_XTC_SRCS := src/engine/engine.c src/engine/device_worker.c src/api/conn_io.c tests/dst/fake_core.c \
                 tests/dst/isolate_stub.c
 
+# Compiled as C, linked by the C++ driver, as the test binaries are: chat_template.o is C++, and
+# clang's UBSan needs its C++ runtime (vptr checks), which `clang ... -lstdc++` does not link
+# (Ubuntu clang 18, 2026-12-01). g++ would compile .c sources as C++, so each is compiled first.
 $(DST_BUILD)/engine_bug%: tests/dst/engine.c $(DST_XTC_SRCS) $(XTC_SIM_LIB) FORCE_DST_OBJS
-	$(CC) $(DST_CFLAGS) $$($(XTC_SIM_PC) --cflags xtc-sim) $(if $(filter-out 0,$*),-DDAVROS_DST_INJECT_BUG=$*) \
-	    -o $@ tests/dst/engine.c $(DST_XTC_SRCS) $(DST_OBJS) $$($(XTC_SIM_PC) --libs xtc-sim) \
-	    -pthread -lm $(LDL) $(SAN) -lstdc++
+	@mkdir -p $@.o.d
+	for src in tests/dst/engine.c $(DST_XTC_SRCS); do \
+	    $(CC) $(DST_CFLAGS) $$($(XTC_SIM_PC) --cflags xtc-sim) \
+	        $(if $(filter-out 0,$*),-DDAVROS_DST_INJECT_BUG=$*) \
+	        -c -o $@.o.d/$$(echo $$src | tr / _).o $$src || exit 1; \
+	done
+	$(CXX) $(filter-out -std=% -Wpedantic,$(DST_CFLAGS)) -o $@ \
+	    $(foreach src,tests/dst/engine.c $(DST_XTC_SRCS),$@.o.d/$(subst /,_,$(src)).o) $(DST_OBJS) \
+	    $$($(XTC_SIM_PC) --libs xtc-sim) -pthread -lm $(LDL) $(SAN)
 
 .PHONY: FORCE_DST_OBJS check-dst check-dst-bugs
 FORCE_DST_OBJS:
