@@ -55,7 +55,8 @@ void main() {
     uint64_t slot_elems = uint64_t(p.n_layers) * p.nk * p.max_seq * p.hd;
     uint64_t base = uint64_t(sl) * slot_elems + (uint64_t(p.layer) * p.nk + kvh) * p.max_seq * p.hd;
     uint64_t esz = kv_esz(KVT);
-    uint64_t kb = p.kc + base * esz, vb = p.vc + base * esz, ksb = p.kcs + base / 16u, vsb = p.vcs + base / 16u;
+    uint64_t kb = p.kc + base * esz, vb = p.vc + base * esz;
+    uint64_t ksb = p.kcs + base / 16u, vsb = p.vcs + base / 16u;
     uint qo = r * p.nq * p.hd + kvh * G * p.hd;   // first query head of the group
     V4Buf Q = V4Buf(p.q + uint64_t(qo) * 4ul);
     for (uint i = lid; i < G * h4; i += LOCAL) qv[i / h4][i % h4] = Q.v[i] * p.scale;
@@ -75,7 +76,8 @@ void main() {
         for (uint i = lid; i < nt * G; i += LOCAL) {
             uint t = i / G, g = i % G;
             float s = 0.0;
-            [[unroll]] for (uint d = 0; d < h4; d++) s += dot(qv[g][d], kv_k4(kb, ksb, d, t0 + t, p.max_seq, KVT));
+            [[unroll]] for (uint d = 0; d < h4; d++)
+                s += dot(qv[g][d], kv_k4(kb, ksb, d, t0 + t, p.max_seq, KVT));
             sc[g][t] = s;
         }
         barrier();

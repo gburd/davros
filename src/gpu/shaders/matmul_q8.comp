@@ -31,7 +31,8 @@ layout(constant_id = 2) const uint BN = 64;   // input rows per tile, a multiple
 layout(constant_id = 3) const uint KB = 4;    // blocks staged per stage
 
 // OpSDot (4450) with PackedVectorFormat4x8Bit, as matvec_q8.comp.
-spirv_instruction(extensions = ["SPV_KHR_integer_dot_product"], capabilities = [6019, 6018], id = 4450)
+spirv_instruction(extensions = ["SPV_KHR_integer_dot_product"], capabilities = [6019, 6018],
+                  id = 4450)
 int sdot4x8(int a, int b, spirv_literal int packed_format);
 
 layout(push_constant, scalar) uniform P {
@@ -72,22 +73,27 @@ void main() {
         for (uint e = lid; e < BM * KB * 2u; e += LOCAL) {
             uint hf = e % 2u, kb = (e / 2u) % KB, j = e / (2u * KB);
             uvec4 q = uvec4(0);
-            if (j0 + j < p.d && kb0 + kb < nb) q = U4Buf(p.w + uint64_t(j0 + j) * p.n + (kb0 + kb) * 32u + hf * 16u).v[0];
+            if (j0 + j < p.d && kb0 + kb < nb)
+                q = U4Buf(p.w + uint64_t(j0 + j) * p.n + (kb0 + kb) * 32u + hf * 16u).v[0];
             Wq[(kb * 2u + hf) * BMP + j] = q;
         }
         for (uint e = lid; e < BN * KB * 2u; e += LOCAL) {
             uint hf = e % 2u, kb = (e / 2u) % KB, r = e / (2u * KB);
             uvec4 q = uvec4(0);
-            if (r0 + r < p.rows && kb0 + kb < nb) q = U4Buf(p.x + uint64_t(r0 + r) * p.n + (kb0 + kb) * 32u + hf * 16u).v[0];
+            if (r0 + r < p.rows && kb0 + kb < nb)
+                q = U4Buf(p.x + uint64_t(r0 + r) * p.n + (kb0 + kb) * 32u + hf * 16u).v[0];
             Xq[(kb * 2u + hf) * BNP + r] = q;
         }
         for (uint e = lid; e < BM * KB; e += LOCAL) {
             uint kb = e % KB, j = e / KB;
-            Ws[kb * BM + j] = j0 + j < p.d && kb0 + kb < nb ? float(F16Buf(wsc + (uint64_t(j0 + j) * nb + kb0 + kb) * 2u).v[0]) : 0.0;
+            Ws[kb * BM + j] = j0 + j < p.d && kb0 + kb < nb
+                            ? float(F16Buf(wsc + (uint64_t(j0 + j) * nb + kb0 + kb) * 2u).v[0])
+                            : 0.0;
         }
         for (uint e = lid; e < BN * KB; e += LOCAL) {
             uint kb = e % KB, r = e / KB;
-            Xs[kb * BN + r] = r0 + r < p.rows && kb0 + kb < nb ? F32Buf(xsc + (uint64_t(r0 + r) * nb + kb0 + kb) * 4u).v[0] : 0.0;
+            Xs[kb * BN + r] = r0 + r < p.rows && kb0 + kb < nb
+                            ? F32Buf(xsc + (uint64_t(r0 + r) * nb + kb0 + kb) * 4u).v[0] : 0.0;
         }
         barrier();
         [[unroll]] for (uint kb = 0; kb < KB; kb++) {

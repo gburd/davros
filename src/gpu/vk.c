@@ -464,13 +464,16 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
             for (uint32_t i = 0; cm && i < ncm; i++) cm[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
             if (cm && fp(c->phys, &ncm, cm) != VK_SUCCESS) ncm = 0;
             for (uint32_t i = 0; cm && i < ncm; i++) {
-                if (cm[i].MSize != 16 || cm[i].NSize != 16 || cm[i].scope != VK_SCOPE_SUBGROUP_KHR) continue;
+                if (cm[i].MSize != 16 || cm[i].NSize != 16 || cm[i].scope != VK_SCOPE_SUBGROUP_KHR)
+                    continue;
                 if (cm[i].KSize == 16 && cm[i].AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
-                    cm[i].BType == VK_COMPONENT_TYPE_FLOAT16_KHR && cm[i].CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                    cm[i].BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                    cm[i].CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
                     cm[i].ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR)
                     c->coopmat = 1;
                 if (cm[i].KSize == 32 && cm[i].AType == VK_COMPONENT_TYPE_SINT8_KHR &&
-                    cm[i].BType == VK_COMPONENT_TYPE_SINT8_KHR && cm[i].CType == VK_COMPONENT_TYPE_SINT32_KHR &&
+                    cm[i].BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                    cm[i].CType == VK_COMPONENT_TYPE_SINT32_KHR &&
                     cm[i].ResultType == VK_COMPONENT_TYPE_SINT32_KHR)
                     c->coopmat_s8 = 1;
             }
@@ -815,8 +818,10 @@ void vk_copy(VkCtx *c, const VkBuf *src, size_t src_off, VkBuf *dst, size_t dst_
  * mapped buffer here) then needs no vkInvalidateMappedMemoryRanges. */
 static void host_read_barrier(VkCtx *c) {
     VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
-                           VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
-    vkCmdPipelineBarrier(c->cur, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_ACCESS_HOST_READ_BIT };
+    vkCmdPipelineBarrier(c->cur,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
 }
 

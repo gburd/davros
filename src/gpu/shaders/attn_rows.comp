@@ -46,7 +46,8 @@ void main() {
     uint64_t slot_elems = uint64_t(p.n_layers) * p.nk * p.max_seq * HD;
     uint64_t base = uint64_t(sl) * slot_elems + (uint64_t(p.layer) * p.nk + kvh) * p.max_seq * HD;
     uint64_t esz = kv_esz(KVT);
-    uint64_t kb = p.kc + base * esz, vb = p.vc + base * esz, ksb = p.kcs + base / 16u, vsb = p.vcs + base / 16u;
+    uint64_t kb = p.kc + base * esz, vb = p.vc + base * esz;
+    uint64_t ksb = p.kcs + base / 16u, vsb = p.vcs + base / 16u;
     for (uint e = lid; e < QB * H4; e += LOCAL) {
         uint i = e / H4, d = e % H4;
         vec4 v = vec4(0.0);

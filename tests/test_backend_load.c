@@ -108,7 +108,8 @@ static void test_loader(void) {
      * accepts this host and loads. */
     err[0] = '\0';
     const DvBackendOps *prev = dv_backend_load("fakeprev", err, sizeof(err));
-    TEST_ASSERT(prev != NULL && prev->abi == DV_BACKEND_ABI - 1 && prev->size == sizeof(DvBackendOps),
+    TEST_ASSERT(prev != NULL && prev->abi == DV_BACKEND_ABI - 1 &&
+                prev->size == sizeof(DvBackendOps),
                 "a module of the previous ABI with a full-length table loads");
     if (!prev) printf("  previous ABI, full table: %s\n", err);
     /* One of that ABI from another build refuses both offers; the reason

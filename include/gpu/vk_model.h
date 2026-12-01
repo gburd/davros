@@ -88,8 +88,8 @@ enum { VK_KV_DEFAULT = -1, VK_KV_F32 = 0, VK_KV_F16 = 1, VK_KV_Q8 = 2 };
  * no final norm or classifier; a step's output is its rows' hidden
  * states, [n][dim]. */
 VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                               int l0, int l1, int n_slots, int max_seq, int max_rows, int kv, char *err,
-                               size_t err_cap);
+                               int l0, int l1, int n_slots, int max_seq, int max_rows, int kv,
+                               char *err, size_t err_cap);
 void vk_model_free(VkModel *m);
 
 /* One step. tokens/pos/slot have n entries; want[i] != 0 for rows whose

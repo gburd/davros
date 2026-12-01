@@ -60,7 +60,8 @@ echo "  devices: $E2E_DEVICES"
 # SAME=1 when every listed device has the first one's name in --list-devices.
 dev_name() {   # kind:index -> the device's name
     awk -v k="$want" -v i="${1#*:}" '$2 == k && $3 ~ /^device/ { on = 1; next }
-        on && /^[0-9]+: / { if ($1 == i ":") { sub(/^[0-9]+: /, ""); print; exit } next } on { on = 0 }' \
+        on && /^[0-9]+: / { if ($1 == i ":") { sub(/^[0-9]+: /, ""); print; exit } next }
+        on { on = 0 }' \
         "$TMP/devices.txt"
 }
 SAME=1
@@ -198,11 +199,14 @@ got=$(ask)
 stop_server
 mode=$(grep -E '^\[placement\] (single|layers) over' "$TMP/server.log" | tail -1)
 if grep -q '^\[placement\] layers over the devices:' "$TMP/server.log"; then
-    same_as "measured split, defaults: the reply equals $FIRST alone ($(grep '^\[placement\] layers over the devices:' "$TMP/server.log"); $mode)" "$ref" "$got"
+    split=$(grep '^\[placement\] layers over the devices:' "$TMP/server.log")
+    same_as "measured split, defaults: the reply equals $FIRST alone ($split; $mode)" "$ref" "$got"
 else
     fail "measured split, defaults: $(grep '^\[placement\]' "$TMP/server.log" | tail -3)"
 fi
-[ "$DEV" = vulkan ] && same_as "measured split, defaults: 8 concurrent replies equal $FIRST alone ($mode)" "$one8" "$def8"
+[ "$DEV" = vulkan ] &&
+    same_as "measured split, defaults: 8 concurrent replies equal $FIRST alone ($mode)" \
+        "$one8" "$def8"
 
 # The kernel-controlled check: the pipeline against the parts in turn,
 # with every step inside the rows the kernels give the same bits for. 16

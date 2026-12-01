@@ -344,7 +344,8 @@ static void part13_kv8(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *tok
         printf("  (head width not a multiple of 32: no 8-bit KV) 8-bit KV comparison skipped\n");
         return;
     }
-    float *ref = (float *)malloc((size_t)P * V * sizeof(float)), *gl = (float *)malloc((size_t)8 * V * sizeof(float));
+    float *ref = (float *)malloc((size_t)P * V * sizeof(float));
+    float *gl = (float *)malloc((size_t)8 * V * sizeof(float));
     int seq[P];
     RunState s8;
     memset(&s8, 0, sizeof(s8));
@@ -352,23 +353,27 @@ static void part13_kv8(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *tok
     kv_strategy_set_options(&o);
     TernaryError se = run_state_alloc(&s8, &M->config, 64);
     kv_strategy_set_options(NULL);
-    TEST_ASSERT(ref && gl && se == TN_OK && s8.kv_type == KV_TYPE_I8, "the CPU's 8-bit KV reference state");
+    TEST_ASSERT(ref && gl && se == TN_OK && s8.kv_type == KV_TYPE_I8,
+                "the CPU's 8-bit KV reference state");
     if (!ref || !gl || se != TN_OK) { free(ref); free(gl); run_state_free(&s8); return; }
     double kl_cpu = 0;
     int agree_cpu = 0;
     M->state->current_pos = 0;
     for (int p = 0; p < P; p++) {
         seq[p] = p < 8 ? toks[p] : argmax(ref + (size_t)(p - 1) * V, V);
-        memcpy(ref + (size_t)p * V, transformer_forward(seq[p], p, &M->config, cpu_weights(M), M->state, &M->moe_config, tp),
+        memcpy(ref + (size_t)p * V,
+               transformer_forward(seq[p], p, &M->config, cpu_weights(M), M->state, &M->moe_config,
+                                   tp),
                (size_t)V * sizeof(float));
-        const float *c8 = transformer_forward(seq[p], p, &M->config, cpu_weights(M), &s8, &M->moe_config, tp);
+        const float *c8 = transformer_forward(seq[p], p, &M->config, cpu_weights(M), &s8,
+                                              &M->moe_config, tp);
         kl_cpu += kl_div(ref + (size_t)p * V, c8, V) / P;
         agree_cpu += argmax(c8, V) == argmax(ref + (size_t)p * V, V);
     }
     run_state_free(&s8);
     unsetenv("DAVROS_VK_KV");
-    VkModel *g = vk_model_create_range(vk, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers, 2, 64,
-                                       8, VK_KV_Q8, err, sizeof(err));
+    VkModel *g = vk_model_create_range(vk, &M->config, &M->weights, &M->moe_config, 0,
+                                       M->config.n_layers, 2, 64, 8, VK_KV_Q8, err, sizeof(err));
     setenv("DAVROS_VK_KV", "f32", 1);
     TEST_ASSERT(g != NULL && vk_model_kv_kind(g) == VK_KV_Q8, "upload the model (8-bit KV)");
     for (int kind = 0; g && kind < 2; kind++) {
@@ -378,25 +383,30 @@ static void part13_kv8(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *tok
         for (int p = 0; p < P; p++) {
             int slot = 0;
             unsigned char want = 1;
-            TEST_ASSERT(vk_model_forward(g, &seq[p], &p, &slot, &want, 1, gl) == 0, "gpu step (8-bit KV)");
+            TEST_ASSERT(vk_model_forward(g, &seq[p], &p, &slot, &want, 1, gl) == 0,
+                        "gpu step (8-bit KV)");
             kl_gpu += kl_div(ref + (size_t)p * V, gl, V) / P;
             agree_gpu += argmax(gl, V) == argmax(ref + (size_t)p * V, V);
             if (p == 7 && kind == 0) memcpy(gl + (size_t)7 * V, gl, (size_t)V * sizeof(float));
         }
-        printf("  8-bit KV cache, %s attention, %d steps vs F32 KV: GPU mean KL %.2e nats, argmax %d/%d; "
-               "CPU i8 KV %.2e, %d/%d\n", kind ? "GQA-grouped" : "per-head", P, kl_gpu, agree_gpu, P, kl_cpu,
-               agree_cpu, P);
-        TEST_ASSERT(kl_gpu <= 2 * kl_cpu + 1e-4, "8-bit KV: GPU within 2x the CPU i8 cache's KL divergence");
-        TEST_ASSERT(agree_gpu >= agree_cpu - 2, "8-bit KV: GPU argmax agrees with F32 about as often as the CPU's");
+        printf("  8-bit KV cache, %s attention, %d steps vs F32 KV: GPU mean KL %.2e nats, "
+               "argmax %d/%d; CPU i8 KV %.2e, %d/%d\n", kind ? "GQA-grouped" : "per-head", P,
+               kl_gpu, agree_gpu, P, kl_cpu, agree_cpu, P);
+        TEST_ASSERT(kl_gpu <= 2 * kl_cpu + 1e-4,
+                    "8-bit KV: GPU within 2x the CPU i8 cache's KL divergence");
+        TEST_ASSERT(agree_gpu >= agree_cpu - 2,
+                    "8-bit KV: GPU argmax agrees with F32 about as often as the CPU's");
     }
     if (g) {
         int ps[8], sl[8];
         unsigned char wt[8];
         for (int i = 0; i < 8; i++) { ps[i] = i; sl[i] = 1; wt[i] = i == 7; }
         vk_model_set_attention(g, VK_ATTN_HEAD);
-        TEST_ASSERT(vk_model_forward(g, toks, ps, sl, wt, 8, gl) == 0, "gpu 8-row prompt step (8-bit KV)");
+        TEST_ASSERT(vk_model_forward(g, toks, ps, sl, wt, 8, gl) == 0,
+                    "gpu 8-row prompt step (8-bit KV)");
         double e = rel_l2(gl, gl + (size_t)7 * V, V);
-        printf("  8-bit KV cache, 8-row prompt step: relative L2 %.2e vs one-row steps (bound %.0e)\n", e, KV8_STEP_L2);
+        printf("  8-bit KV cache, 8-row prompt step: relative L2 %.2e vs one-row steps "
+               "(bound %.0e)\n", e, KV8_STEP_L2);
         TEST_ASSERT(e < KV8_STEP_L2 && argmax(gl, V) == argmax(gl + (size_t)7 * V, V),
                     "8-bit KV: a prompt step matches one-row steps");
     }
@@ -432,21 +442,26 @@ static void part9_run(VkCtx *vk, const LoadedModel *M, int kv) {
      * R rows, past 16, ending in a partial 16-row pass (25 rows: one full
      * pass and a 9-row one; under the 32-row bound of a device with
      * matmul_q8, where a longer step changes kernels). */
-    VkModel *g = vk_model_create_range(vk, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers, S + 1,
-                                       P * C, R, kv, err, sizeof(err));
+    VkModel *g = vk_model_create_range(vk, &M->config, &M->weights, &M->moe_config, 0,
+                                       M->config.n_layers, S + 1, P * C, R, kv, err, sizeof(err));
     TEST_ASSERT(g != NULL, "upload the model (16 slots)");
-    float *all = (float *)malloc((size_t)S * P * V * sizeof(float)), *one = (float *)malloc((size_t)V * sizeof(float));
+    float *all = (float *)malloc((size_t)S * P * V * sizeof(float));
+    float *one = (float *)malloc((size_t)V * sizeof(float));
     float *step = (float *)malloc((size_t)(S + 1) * V * sizeof(float));
     if (!g || !all || !one || !step) { free(all); free(one); free(step); vk_model_free(g); return; }
     int tk[R], ps[R], sl[R];
     unsigned char wt[R];
     for (int p = 0; p < P; p++) {
-        for (int s = 0; s < S; s++) { tk[s] = 1 + (37 * s + 11 * p) % 1000; ps[s] = p; sl[s] = s; wt[s] = 1; }
+        for (int s = 0; s < S; s++) {
+            tk[s] = 1 + (37 * s + 11 * p) % 1000; ps[s] = p; sl[s] = s; wt[s] = 1;
+        }
         int n = S;
         for (int i = 0; p > 0 && i < C; i++, n++) {
-            tk[n] = 2 + (13 * i + 5 * p) % 900; ps[n] = (p - 1) * C + i; sl[n] = S; wt[n] = i == C - 1;
+            tk[n] = 2 + (13 * i + 5 * p) % 900; ps[n] = (p - 1) * C + i; sl[n] = S;
+            wt[n] = i == C - 1;
         }
-        TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, n, step) == 0, "gpu 16-row and 25-row steps");
+        TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, n, step) == 0,
+                    "gpu 16-row and 25-row steps");
         memcpy(all + (size_t)p * S * V, step, (size_t)S * V * sizeof(float));
     }
     double worst = 0;
@@ -461,9 +476,11 @@ static void part9_run(VkCtx *vk, const LoadedModel *M, int kv) {
             if (e > worst) worst = e;
             exact += memcmp(one, ref, (size_t)V * sizeof(float)) == 0;
         }
-    printf("  batch invariance (8-bit activations, %s KV): 16- and %d-row vs 1-row steps, max |logit diff| %.2e of the range, %d/%d steps bit-identical\n",
+    printf("  batch invariance (8-bit activations, %s KV): 16- and %d-row vs 1-row steps, "
+           "max |logit diff| %.2e of the range, %d/%d steps bit-identical\n",
            vk_model_kv_kind(g) == VK_KV_Q8 ? "8-bit" : "F16", R, worst, exact, S * P);
-    TEST_ASSERT(exact == S * P, "batch invariance: a row's logits in a 16- or 25-row step have the bits of its 1-row logits");
+    TEST_ASSERT(exact == S * P, "batch invariance: a row's logits in a 16- or 25-row step have "
+                                "the bits of its 1-row logits");
     free(all); free(one); free(step);
     vk_model_free(g);
 }
@@ -643,7 +660,9 @@ static void part12b_wide_drafts(LoadedModel *M, int q8mm) {
     else unsetenv("DAVROS_VK_IDOT");
     unsetenv("DAVROS_VK_KV");
     VkCtx *vk = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
-    VkModel *g = vk ? vk_model_create(vk, &M->config, &M->weights, &M->moe_config, R, 8, R, err, sizeof(err)) : NULL;
+    VkModel *g = vk ? vk_model_create(vk, &M->config, &M->weights, &M->moe_config, R, 8, R, err,
+                                      sizeof(err))
+                    : NULL;
     unsetenv("DAVROS_VK_Q8MM");
     setenv("DAVROS_VK_IDOT", "0", 1);
     setenv("DAVROS_VK_KV", "f32", 1);
@@ -651,27 +670,36 @@ static void part12b_wide_drafts(LoadedModel *M, int q8mm) {
     TEST_ASSERT(g != NULL, "upload the model (70 slots)");
     int lim = g ? vk_model_same_kernel_rows(g, D) : 0;
     if (g && lim < R) {
-        printf("  (%s: a %d-row step's kernels end at %d rows) wide drafts skipped\n", what, D, lim);
+        printf("  (%s: a %d-row step's kernels end at %d rows) wide drafts skipped\n", what, D,
+               lim);
         vk_model_free(g);
         vk_close(vk);
         return;
     }
-    float *a = (float *)malloc((size_t)R * V * sizeof(float)), *b = (float *)malloc((size_t)R * V * sizeof(float));
+    float *a = (float *)malloc((size_t)R * V * sizeof(float));
+    float *b = (float *)malloc((size_t)R * V * sizeof(float));
     int tk[R], ps[R], sl[R];
     unsigned char wt[R];
     if (g && a && b) {
-        for (int i = 0; i < D; i++) { tk[i] = 1 + (37 * i) % 1000; ps[i] = 0; sl[i] = i; wt[i] = 1; }
+        for (int i = 0; i < D; i++) {
+            tk[i] = 1 + (37 * i) % 1000; ps[i] = 0; sl[i] = i; wt[i] = 1;
+        }
         TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, D, a) == 0, "wide drafts: 40-row step");
-        for (int i = 0; i < X; i++) { tk[i] = 3 + (11 * i) % 900; ps[i] = 0; sl[i] = D + i; wt[i] = 1; }
-        for (int i = 0; i < D; i++) { tk[X + i] = 1 + (37 * i) % 1000; ps[X + i] = 0; sl[X + i] = i; wt[X + i] = 1; }
+        for (int i = 0; i < X; i++) {
+            tk[i] = 3 + (11 * i) % 900; ps[i] = 0; sl[i] = D + i; wt[i] = 1;
+        }
+        for (int i = 0; i < D; i++) {
+            tk[X + i] = 1 + (37 * i) % 1000; ps[X + i] = 0; sl[X + i] = i; wt[X + i] = 1;
+        }
         TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, R, b) == 0, "wide drafts: 70-row step");
         int first = 0, second = 0;
         for (int i = 0; i < D; i++) {
-            int eq = memcmp(a + (size_t)i * V, b + (size_t)(X + i) * V, (size_t)V * sizeof(float)) == 0;
+            int eq = memcmp(a + (size_t)i * V, b + (size_t)(X + i) * V,
+                            (size_t)V * sizeof(float)) == 0;
             if (X + i < 64) first += eq; else second += eq;
         }
-        printf("  wide drafts (%s, limit %d): decode rows in the first classifier pass %d/%d, in the second "
-               "%d/%d bit-identical\n", what, lim, first, 64 - X, second, R - 64);
+        printf("  wide drafts (%s, limit %d): decode rows in the first classifier pass %d/%d, "
+               "in the second %d/%d bit-identical\n", what, lim, first, 64 - X, second, R - 64);
         TEST_ASSERT(first == 64 - X && second == R - 64,
                     "a decode row's logits keep their bits whichever classifier pass it lands in");
     }
@@ -923,20 +951,25 @@ int main(void) {
      * activations at 70 rows and 24 alike only on the f32 kernels:
      * DAVROS_VK_IDOT=0 here). */
     if (same) {
-        VkModel *g70 = vk_model_create(vk, &M.config, &M.weights, &M.moe_config, 3, 32, 70, err, sizeof(err));
+        VkModel *g70 = vk_model_create(vk, &M.config, &M.weights, &M.moe_config, 3, 32, 70, err,
+                                       sizeof(err));
         /* A second copy of the model: a big one (Mistral-7B Q4_K_M on 8
          * GB) does not fit beside part 1's, as part 11 notes. */
         if (!g70) printf("  (%s) 70-row classifier passes skipped\n", err);
-        float *l70 = (float *)malloc((size_t)70 * V * sizeof(float)), *l24 = (float *)malloc((size_t)24 * V * sizeof(float));
+        float *l70 = (float *)malloc((size_t)70 * V * sizeof(float));
+        float *l24 = (float *)malloc((size_t)24 * V * sizeof(float));
         if (g70 && l70 && l24) {
             int t70[70], p70[70], s70[70];
             unsigned char w70[70];
-            for (int i = 0; i < 70; i++) { t70[i] = seq[i % 24]; p70[i] = i % 24; s70[i] = i / 24; w70[i] = 1; }
+            for (int i = 0; i < 70; i++) {
+                t70[i] = seq[i % 24]; p70[i] = i % 24; s70[i] = i / 24; w70[i] = 1;
+            }
             TEST_ASSERT(vk_model_forward(g70, t70, p70, s70, w70, 70, l70) == 0, "gpu 70-row step");
             int ps24[24], sl24[24];
             unsigned char w24[24];
             for (int i = 0; i < 24; i++) { ps24[i] = i; sl24[i] = 0; w24[i] = 1; }
-            TEST_ASSERT(vk_model_forward(g70, seq, ps24, sl24, w24, 24, l24) == 0, "gpu 24-row step (same part)");
+            TEST_ASSERT(vk_model_forward(g70, seq, ps24, sl24, w24, 24, l24) == 0,
+                        "gpu 24-row step (same part)");
             double e = 0;
             for (int i = 64; i < 70; i++) {
                 double ei = rel_l2(l70 + (size_t)i * V, l24 + (size_t)(i % 24) * V, V);
@@ -947,12 +980,15 @@ int main(void) {
              * bit for bit. */
             int same_k = vk_model_same_kernel_rows(g70, 24) >= 70, exact = 1;
             for (int i = 64; i < 70; i++)
-                exact &= memcmp(l70 + (size_t)i * V, l24 + (size_t)(i % 24) * V, (size_t)V * sizeof(float)) == 0;
-            printf("  70 rows wanting logits (two classifier passes): rows 64-69 vs a 24-row step, worst "
-                   "relative L2 %.2e, %s (%s kernels)\n", e, exact ? "same bits" : "not the same bits",
-                   same_k ? "same" : "other");
+                exact &= memcmp(l70 + (size_t)i * V, l24 + (size_t)(i % 24) * V,
+                                (size_t)V * sizeof(float)) == 0;
+            printf("  70 rows wanting logits (two classifier passes): rows 64-69 vs a 24-row step, "
+                   "worst relative L2 %.2e, %s (%s kernels)\n", e,
+                   exact ? "same bits" : "not the same bits", same_k ? "same" : "other");
             TEST_ASSERT(e < 1e-5, "the second classifier pass's logits match a 24-row step's");
-            if (same_k) TEST_ASSERT(exact, "on the same kernels, the second pass's rows have the 24-row step's bits");
+            if (same_k)
+                TEST_ASSERT(exact, "on the same kernels, the second pass's rows have the 24-row "
+                                   "step's bits");
         }
         free(l70); free(l24);
         vk_model_free(g70);
@@ -1033,7 +1069,8 @@ int main(void) {
             tn_q8_0_f32_activations = 0;
             M.state->current_pos = 0;
             for (int p = 0; p < 24; p++) {
-                const float *c7 = transformer_forward(seq[p], p, &M.config, &M.weights, M.state, &M.moe_config, tp);
+                const float *c7 = transformer_forward(seq[p], p, &M.config, &M.weights, M.state,
+                                                      &M.moe_config, tp);
                 kl_cpu += kl_div(ref + (size_t)p * V, c7, V) / 24;
                 agree_cpu += argmax(c7, V) == argmax(ref + (size_t)p * V, V);
             }
@@ -1054,12 +1091,16 @@ int main(void) {
              * Q8_0 models (2.6e-3 to 2.9e-3) with room: 1e-2. */
             int kq_model = 0;
             for (int l = 0; l < M.config.n_layers; l++)
-                kq_model |= M.weights.wq_type[l] == WEIGHT_TYPE_Q4K || M.weights.wq_type[l] == WEIGHT_TYPE_Q4K_X8 ||
-                            M.weights.w2_type[l] == WEIGHT_TYPE_Q6K || M.weights.wv_type[l] == WEIGHT_TYPE_Q6K;
+                kq_model |= M.weights.wq_type[l] == WEIGHT_TYPE_Q4K ||
+                            M.weights.wq_type[l] == WEIGHT_TYPE_Q4K_X8 ||
+                            M.weights.w2_type[l] == WEIGHT_TYPE_Q6K ||
+                            M.weights.wv_type[l] == WEIGHT_TYPE_Q6K;
             if (kq_model)
-                TEST_ASSERT(kl_gpu < 1e-2, "8-bit activations (K-quants): GPU mean KL divergence under 1e-2 nats");
+                TEST_ASSERT(kl_gpu < 1e-2,
+                            "8-bit activations (K-quants): GPU mean KL divergence under 1e-2 nats");
             else
-                TEST_ASSERT(kl_gpu <= 2 * kl_cpu + 1e-4, "8-bit activations: GPU within 2x the CPU 8-bit path's KL divergence");
+                TEST_ASSERT(kl_gpu <= 2 * kl_cpu + 1e-4,
+                            "8-bit activations: GPU within 2x the CPU 8-bit path's KL divergence");
             /* Near-tie positions flip either way (SmolLM2-1.7B: 21/24 on an RTX, 22 on an Iris Xe, 23
              * on the CPU); a wrong scale or layout flips most of them. */
             TEST_ASSERT(agree_gpu >= 18, "8-bit activations: GPU argmax matches f32 at 18 of 24 positions or more");
@@ -1077,7 +1118,8 @@ int main(void) {
             const char *kern = cm ? "matmul_q8_cm" : "matmul_q8";
             setenv("DAVROS_VK_Q8MM", cm ? "cm" : "1", 1);
             setenv("DAVROS_VK_MV_Q8_ROWS", "8", 1);
-            VkModel *gq = vk_model_create(vk8, &M.config, &M.weights, &M.moe_config, 1, max_seq, 32, err, sizeof(err));
+            VkModel *gq = vk_model_create(vk8, &M.config, &M.weights, &M.moe_config, 1, max_seq, 32,
+                                          err, sizeof(err));
             unsetenv("DAVROS_VK_Q8MM");
             unsetenv("DAVROS_VK_MV_Q8_ROWS");
             float *all = (float *)malloc((size_t)24 * V * sizeof(float));
@@ -1089,22 +1131,27 @@ int main(void) {
             uint32_t sg7_lo = 0, sg7_hi = 0;
             vk_subgroup_range(vk8, &sg7_lo, &sg7_hi);
             if (gq && all && sg7_lo == 0) {
-                printf("  (no subgroup size control: no matmul_q8 on this device) matmul_q8 prompt step skipped\n");
+                printf("  (no subgroup size control: no matmul_q8 on this device) "
+                       "matmul_q8 prompt step skipped\n");
             } else if (gq && all) {
                 int ps[24], sl[24];
                 unsigned char wt[24];
                 for (int p = 0; p < 24; p++) { ps[p] = p; sl[p] = 0; wt[p] = 1; }
-                TEST_ASSERT(vk_model_forward(gq, seq, ps, sl, wt, 24, all) == 0, "gpu 24-row step on matmul_q8(_cm)");
+                TEST_ASSERT(vk_model_forward(gq, seq, ps, sl, wt, 24, all) == 0,
+                            "gpu 24-row step on matmul_q8(_cm)");
                 double kl = 0;
                 int agree = 0;
                 for (int p = 0; p < 24; p++) {
                     kl += kl_div(ref + (size_t)p * V, all + (size_t)p * V, V) / 24;
                     agree += argmax(all + (size_t)p * V, V) == argmax(ref + (size_t)p * V, V);
                 }
-                printf("  %s 24-row prompt step vs f32: GPU mean KL %.2e nats, argmax %d/24 (CPU 8-bit %.2e)\n",
+                printf("  %s 24-row prompt step vs f32: GPU mean KL %.2e nats, argmax %d/24 "
+                       "(CPU 8-bit %.2e)\n",
                        kern, kl, agree, kl_cpu7);
-                TEST_ASSERT(kl <= 2 * kl_cpu7 + 1e-4, "matmul_q8(_cm): a prompt step within 2x the CPU 8-bit path's KL divergence");
-                TEST_ASSERT(agree >= 18, "matmul_q8(_cm): argmax matches f32 at 18 of 24 positions or more");
+                TEST_ASSERT(kl <= 2 * kl_cpu7 + 1e-4, "matmul_q8(_cm): a prompt step within 2x the "
+                                                      "CPU 8-bit path's KL divergence");
+                TEST_ASSERT(agree >= 18,
+                            "matmul_q8(_cm): argmax matches f32 at 18 of 24 positions or more");
             }
             free(all);
             vk_model_free(gq);

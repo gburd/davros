@@ -37,7 +37,8 @@ layout(constant_id = 2) const uint NC = 1;    // input rows per pass: a power of
 layout(constant_id = 3) const uint KC = 32;   // activation blocks staged per chunk
 const uint CNT = WR * NC;                     // partial sums per lane
 
-spirv_instruction(extensions = ["SPV_KHR_integer_dot_product"], capabilities = [6019, 6018], id = 4450)
+spirv_instruction(extensions = ["SPV_KHR_integer_dot_product"], capabilities = [6019, 6018],
+                  id = 4450)
 int sdot4x8(int a, int b, spirv_literal int packed_format);
 
 layout(push_constant, scalar) uniform P {
@@ -67,12 +68,14 @@ void stage(uint r0, uint nr, uint kb0, uint kn, uint nb) {
     for (uint e = gl_LocalInvocationID.x; e < NC * KC * 2u; e += LOCAL) {
         uint r = e / (KC * 2u), bb = (e / 2u) % KC, hf = e % 2u;
         uvec4 q = uvec4(0);
-        if (r < nr && bb < kn) q = U4Buf(p.x + uint64_t(r0 + r) * p.n + uint64_t(kb0 + bb) * 32u + hf * 16u).v[0];
+        if (r < nr && bb < kn)
+            q = U4Buf(p.x + uint64_t(r0 + r) * p.n + uint64_t(kb0 + bb) * 32u + hf * 16u).v[0];
         xs[(r * 2u + hf) * KC + bb] = q;
     }
     for (uint e = gl_LocalInvocationID.x; e < NC * KC; e += LOCAL) {
         uint r = e / KC, bb = e % KC;
-        xss[e] = r < nr && bb < kn ? F32Buf(xsc + (uint64_t(r0 + r) * nb + kb0 + bb) * 4u).v[0] : 0.0;
+        xss[e] = r < nr && bb < kn
+               ? F32Buf(xsc + (uint64_t(r0 + r) * nb + kb0 + bb) * 4u).v[0] : 0.0;
     }
     barrier();
     for (uint e = gl_LocalInvocationID.x; e < NC * KC; e += LOCAL) {
@@ -141,7 +144,8 @@ void main() {
     uint nb = p.n / 32u;
     uint ngroups = (p.d + WR - 1) / WR;
     F32Buf O = F32Buf(p.out_);
-    for (uint g0 = gl_WorkGroupID.x * gl_NumSubgroups; g0 < ngroups; g0 += gl_NumWorkGroups.x * gl_NumSubgroups) {
+    for (uint g0 = gl_WorkGroupID.x * gl_NumSubgroups; g0 < ngroups;
+         g0 += gl_NumWorkGroups.x * gl_NumSubgroups) {
         uint j0 = (g0 + gl_SubgroupID) * WR;
         for (uint r0 = 0; r0 < p.rows; r0 += NC) {
             uint nr = min(NC, p.rows - r0);
@@ -156,7 +160,8 @@ void main() {
                     uint b = kb0 + bb;
                     uvec4 w0[WR], w1[WR];
                     vec2 f[WR];
-                    [[unroll]] for (uint i = 0; i < WR; i++) load_block(min(j0 + i, p.d - 1), b, nb, w0[i], w1[i], f[i]);
+                    [[unroll]] for (uint i = 0; i < WR; i++)
+                        load_block(min(j0 + i, p.d - 1), b, nb, w0[i], w1[i], f[i]);
                     [[unroll]] for (uint r = 0; r < NC; r++) {
                         if (r < nr) {
                             uvec4 x0 = xs[(r * 2u) * KC + bb], x1 = xs[(r * 2u + 1u) * KC + bb];
@@ -171,7 +176,8 @@ void main() {
                             } else {
                                 int s0 = sum16(x0), s1 = sum16(x1);
                                 [[unroll]] for (uint i = 0; i < WR; i++) {
-                                    int d0 = dot16(w0[i], x0) - 32 * s0, d1 = dot16(w1[i], x1) - 32 * s1;
+                                    int d0 = dot16(w0[i], x0) - 32 * s0,
+                                        d1 = dot16(w1[i], x1) - 32 * s1;
                                     float t = f[i].x * float(d0) + f[i].y * float(d1);
                                     v[i * NC + r] = fma(t, sx, v[i * NC + r]);
                                 }

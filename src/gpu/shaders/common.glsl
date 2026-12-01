@@ -26,7 +26,8 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32Buf { uin
 // Four signed bytes of u as floats.
 vec4 i8x4(uint u) {
     int i = int(u);
-    return vec4(bitfieldExtract(i, 0, 8), bitfieldExtract(i, 8, 8), bitfieldExtract(i, 16, 8), bitfieldExtract(i, 24, 8));
+    return vec4(bitfieldExtract(i, 0, 8), bitfieldExtract(i, 8, 8), bitfieldExtract(i, 16, 8),
+                bitfieldExtract(i, 24, 8));
 }
 
 // The KV cache's element kind, a specialization constant of the caller
@@ -50,7 +51,8 @@ vec4 kv_load4(uint64_t base, uint i, bool f16) {
 // head's code and scale addresses (ksb unused unless Q8).
 vec4 kv_k4(uint64_t kb, uint64_t ksb, uint d4, uint pos, uint max_seq, uint kvt) {
     if (kvt == KV_Q8)
-        return i8x4(U32Buf(kb).v[d4 * max_seq + pos]) * float(F16Buf(ksb).v[(d4 / 8u) * max_seq + pos]);
+        return i8x4(U32Buf(kb).v[d4 * max_seq + pos]) *
+               float(F16Buf(ksb).v[(d4 / 8u) * max_seq + pos]);
     return kv_load4(kb, d4 * max_seq + pos, kvt == KV_F16);
 }
 

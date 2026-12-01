@@ -44,7 +44,8 @@ static const DvBackendOps g_ops = { .size = (uint32_t)DV_BACKEND_OPS_MIN_SIZE, .
                                     .name = "fakeold", .device_driver = past_table,
                                     .device_free = past_table_free };
 #elif FAKE_KIND == FAKE_prev
-static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI - 1, .name = "fakeprev" };
+static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI - 1,
+                                    .name = "fakeprev" };
 #else
 static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI, .name = "fake" };
 #endif
@@ -84,7 +85,8 @@ const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi, char 
 #elif FAKE_KIND == FAKE_prev
     /* That ABI's dv_host_refused: its own ABI or a newer host. */
     if (abi < DV_BACKEND_ABI - 1 || !host || host->abi < DV_BACKEND_ABI - 1) {
-        snprintf(err, err_cap, "built for backend ABI %d, this davros has %u", DV_BACKEND_ABI - 1, (unsigned)abi);
+        snprintf(err, err_cap, "built for backend ABI %d, this davros has %u", DV_BACKEND_ABI - 1,
+                 (unsigned)abi);
         return NULL;
     }
     (void)mine;

@@ -44,7 +44,8 @@ void main() {
     uint64_t slot_elems = uint64_t(p.n_layers) * p.nk * p.max_seq * p.hd;
     uint64_t base = uint64_t(sl) * slot_elems + (uint64_t(p.layer) * p.nk + kvh) * p.max_seq * p.hd;
     uint64_t esz = kv_esz(KVT);
-    uint64_t kb = p.kc + base * esz, vb = p.vc + base * esz, ksb = p.kcs + base / 16u, vsb = p.vcs + base / 16u;
+    uint64_t kb = p.kc + base * esz, vb = p.vc + base * esz;
+    uint64_t ksb = p.kcs + base / 16u, vsb = p.vcs + base / 16u;
     uint qo = r * p.nq * p.hd + h * p.hd;
     V4Buf Q = V4Buf(p.q + uint64_t(qo) * 4ul);
     if (lid < h4) qv[lid] = Q.v[lid];
@@ -55,7 +56,8 @@ void main() {
         uint nt = min(TILE, n_ctx - t0);
         for (uint t = lid; t < nt; t += LOCAL) {
             float s = 0.0;
-            [[unroll]] for (uint d = 0; d < h4; d++) s += dot(qv[d], kv_k4(kb, ksb, d, t0 + t, p.max_seq, KVT));
+            [[unroll]] for (uint d = 0; d < h4; d++)
+                s += dot(qv[d], kv_k4(kb, ksb, d, t0 + t, p.max_seq, KVT));
             sc[t] = s * p.scale;
         }
         barrier();
@@ -72,7 +74,8 @@ void main() {
         l += ls;
         m = mn;
         if (team < nteam)
-            for (uint t = team; t < nt; t += nteam) acc += sc[t] * kv_v4(vb, vsb, dl, t0 + t, h4, KVT);
+            for (uint t = team; t < nt; t += nteam)
+                acc += sc[t] * kv_v4(vb, vsb, dl, t0 + t, h4, KVT);
         barrier();
     }
     part[lid] = acc;

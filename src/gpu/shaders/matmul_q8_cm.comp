@@ -79,37 +79,46 @@ void main() {
         for (uint e = lid; e < BM * KB * 2u; e += LOCAL) {
             uint hf = e % 2u, kb = (e / 2u) % KB, r = e / (2u * KB);
             uvec4 q = uvec4(0);
-            if (r0 + r < p.rows && kb0 + kb < nb) q = U4Buf(p.x + uint64_t(r0 + r) * p.n + (kb0 + kb) * 32u + hf * 16u).v[0];
+            if (r0 + r < p.rows && kb0 + kb < nb)
+                q = U4Buf(p.x + uint64_t(r0 + r) * p.n + (kb0 + kb) * 32u + hf * 16u).v[0];
             Aq[r * QP + kb * 2u + hf] = q;
         }
         for (uint e = lid; e < BN * KB * 2u; e += LOCAL) {
             uint hf = e % 2u, kb = (e / 2u) % KB, j = e / (2u * KB);
             uvec4 q = uvec4(0);
-            if (j0 + j < p.d && kb0 + kb < nb) q = U4Buf(p.w + uint64_t(j0 + j) * p.n + (kb0 + kb) * 32u + hf * 16u).v[0];
+            if (j0 + j < p.d && kb0 + kb < nb)
+                q = U4Buf(p.w + uint64_t(j0 + j) * p.n + (kb0 + kb) * 32u + hf * 16u).v[0];
             Bq[j * QP + kb * 2u + hf] = q;
         }
         for (uint e = lid; e < BM * KB; e += LOCAL) {
             uint kb = e % KB, r = e / KB;
-            Sx[kb * BM + r] = r0 + r < p.rows && kb0 + kb < nb ? F32Buf(xsc + (uint64_t(r0 + r) * nb + kb0 + kb) * 4u).v[0] : 0.0;
+            Sx[kb * BM + r] = r0 + r < p.rows && kb0 + kb < nb
+                            ? F32Buf(xsc + (uint64_t(r0 + r) * nb + kb0 + kb) * 4u).v[0] : 0.0;
         }
         for (uint e = lid; e < BN * KB; e += LOCAL) {
             uint kb = e % KB, j = e / KB;
-            Sw[kb * BN + j] = j0 + j < p.d && kb0 + kb < nb ? float(F16Buf(wsc + (uint64_t(j0 + j) * nb + kb0 + kb) * 2u).v[0]) : 0.0;
+            Sw[kb * BN + j] = j0 + j < p.d && kb0 + kb < nb
+                            ? float(F16Buf(wsc + (uint64_t(j0 + j) * nb + kb0 + kb) * 2u).v[0])
+                            : 0.0;
         }
         barrier();
         [[unroll]] for (uint kb = 0; kb < KB; kb++) {
             coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> ma[TM];
             coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> mb[TN];
             [[unroll]] for (uint a = 0; a < TM; a++)
-                coopMatLoad(ma[a], Aq, (wm * TM * 16u + a * 16u) * QP + kb * 2u, QP, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(ma[a], Aq, (wm * TM * 16u + a * 16u) * QP + kb * 2u, QP,
+                            gl_CooperativeMatrixLayoutRowMajor);
             [[unroll]] for (uint b = 0; b < TN; b++)   // B = W^T: W rows are B's columns
-                coopMatLoad(mb[b], Bq, (wn * TN * 16u + b * 16u) * QP + kb * 2u, QP, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(mb[b], Bq, (wn * TN * 16u + b * 16u) * QP + kb * 2u, QP,
+                            gl_CooperativeMatrixLayoutColumnMajor);
             ACC sw[TN];   // element (r, j) = sw[j]: each row holds the 16 weight rows' scales
             [[unroll]] for (uint b = 0; b < TN; b++)
-                coopMatLoad(sw[b], Sw, kb * BN + wn * TN * 16u + b * 16u, 0, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(sw[b], Sw, kb * BN + wn * TN * 16u + b * 16u, 0,
+                            gl_CooperativeMatrixLayoutRowMajor);
             [[unroll]] for (uint a = 0; a < TM; a++) {
                 ACC sx;   // element (r, j) = sx[r]: each column holds the 16 input rows' scales
-                coopMatLoad(sx, Sx, kb * BM + wm * TM * 16u + a * 16u, 0, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(sx, Sx, kb * BM + wm * TM * 16u + a * 16u, 0,
+                            gl_CooperativeMatrixLayoutColumnMajor);
                 [[unroll]] for (uint b = 0; b < TN; b++) {
                     IACC dots = coopMatMulAdd(ma[a], mb[b], IACC(BIAS_BITS));
                     ACC f;
@@ -127,7 +136,8 @@ void main() {
             subgroupMemoryBarrierShared();
             subgroupBarrier();
             for (uint e = lane; e < 256u; e += gl_SubgroupSize) {
-                uint r = r0 + (wm * TM + a) * 16u + e / 16u, jj = j0 + (wn * TN + b) * 16u + e % 16u;
+                uint r = r0 + (wm * TM + a) * 16u + e / 16u,
+                     jj = j0 + (wn * TN + b) * 16u + e % 16u;
                 if (r < p.rows && jj < p.d) {
                     uint o = r * p.d + jj;
                     float v = Cs[sg * 256u + e];

@@ -23,9 +23,12 @@ float quant32(F32Buf src, uint at, out uint w[8]) {
     for (uint i = 0; i < 32u; i++) amax = max(amax, abs(src.v[at + i]));
     float id = amax > 0.0 ? 127.0 / amax : 0.0;
     for (uint g = 0; g < 8u; g++) {
-        ivec4 q = clamp(ivec4(roundEven(vec4(src.v[at + 4u * g], src.v[at + 4u * g + 1u], src.v[at + 4u * g + 2u],
-                                             src.v[at + 4u * g + 3u]) * id)), ivec4(-127), ivec4(127));
-        w[g] = uint(q.x & 0xff) | (uint(q.y & 0xff) << 8) | (uint(q.z & 0xff) << 16) | (uint(q.w & 0xff) << 24);
+        ivec4 q = clamp(ivec4(roundEven(vec4(src.v[at + 4u * g], src.v[at + 4u * g + 1u],
+                                             src.v[at + 4u * g + 2u], src.v[at + 4u * g + 3u])
+                                        * id)),
+                        ivec4(-127), ivec4(127));
+        w[g] = uint(q.x & 0xff) | (uint(q.y & 0xff) << 8) | (uint(q.z & 0xff) << 16) |
+               (uint(q.w & 0xff) << 24);
     }
     return amax / 127.0;
 }
