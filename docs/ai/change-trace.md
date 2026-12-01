@@ -1,7 +1,7 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-11-30. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-01. Entries before 2026-11-08 use
 > the Project Zero names.
 
 ### 2026-11-30: MoE experts streamed from the model file (wip/w7-ssd, ROADMAP 5.8)
@@ -10,26 +10,37 @@
   bounded RAM cache (`memory/expert_cache.c`: slots of gate|up|down, CLOCK with a saturating
   use count, pins, LOADING/READY/FAILED) and points the fused expert jobs at the slots
   (`transformer/moe_ffn.c`, one-row and rows paths). Reads are fibers on a private
-  one-thread libxtc loop, one per matrix, each in `xtc_aio_pread` on an `XTC_FS_DIRECT` fd
-  (buffered when the file system refuses it), widened to `xtc_fs_dio_align`. In this mode
-  the model maps without MAP_POPULATE (`mapped_file_set_populate`), and every tensor but the
-  routed experts is moved into anonymous memory at the same address
-  (`mapped_file_make_resident`, mremap). `transformer/moe_stream.c` builds the table from
-  the GGUF, plans the budget (`xtc_mem_avail` less 20%, the mapped tensors and the KV) and
-  reports counters. `--expert-cache-mb`, `--expert-prefetch on`, `/v1/config`
-  `runtime.expert_stream` and `expert_cache_slots`.
+  one-thread libxtc loop, one per matrix, each in `xtc_aio_pread`; a forward pass waits on
+  the slot's `xtc_gate` for at most 2 s, then serves the expert from the mapping. The file
+  is opened with `XTC_FS_DIRECT`, and the cache reads direct only when the fd's flags say
+  O_DIRECT, which libxtc v2026.11.29 never sets on Linux/glibc (libxtc report 30): every
+  measurement so far is of buffered reads. The primary model maps without MAP_POPULATE
+  (`mapped_file_set_populate` around its load only), and the tensors the forward pass reads
+  from the mapping are moved into anonymous memory at the same address
+  (`moe_stream_keeps`, `mapped_file_make_resident`, mremap). `transformer/moe_stream.c`
+  builds the table from the GGUF, plans the budget (`xtc_mem_avail` less 20%, the kept
+  tensors and the KV; an explicit size that does not fit beside the kept tensors is
+  refused) and reports counters. `--expert-cache-mb`, `--expert-prefetch on`, `/v1/config`
+  `runtime.expert_stream` {on, slots, direct}. Refused with DAVROS_MOE_FUSED=0.
 - Why: models larger than RAM (ds4 §4.1). llama.cpp relies on mmap, and ds4 streams only on
   Metal/CUDA/ROCm.
-- Measured: `docs/reports/ssd-experts-2026-11-30.md`. Qwen3-30B-A3B in 5/7/11 GiB: 1.1-2.3x
-  the mapped run. Qwen3-235B-A22B Q2_K (85.7 GB, 62 GB RAM): 1.8 tok/s against 0.7-1.6
-  mapped and 0.4-0.5 for llama.cpp. Greedy text identical in every mode.
+- Measured (buffered reads): `docs/reports/ssd-experts-2026-11-30.md`. Qwen3-30B-A3B in
+  5/7/11 GiB: 1.1-2.3x the mapped run. Qwen3-235B-A22B Q2_K (85.7 GB, 62 GB RAM): 1.8 tok/s
+  against 0.7-1.6 mapped and 0.4-0.5 for llama.cpp. A scratch libxtc with O_DIRECT: +29%
+  (2 GiB cache) and +13% (8 GiB) on the 30B. Greedy text equal to the mapped run in the
+  runs checked; under memory pressure one near-tie token can flip on the mapped path too.
 - Affected: memory/{expert_cache,mapped_file}.c, transformer/{moe_stream,moe_ffn}.c,
   core/{weights,src_model}.c, include/core/weights.h (`expert_stream`), cli/{args,main}.c,
   config/davros_config.c, api/api_info.c, tests/{test_expert_cache.c,test_mmap.c,
   e2e_expert_stream.sh}.
-- Carried: f73dc808 (wip/w7-place: Qwen3-MoE attention kept quantized) cherry-picked as
-  263d6d55; without it the 235B loads 26.7 GB of F32 attention. It drops out when w7-place
-  merges.
+- Carried: f73dc808 (wip/w7-place: Qwen3-MoE attention kept quantized, same patch as
+  4bb29e92) cherry-picked; without it the 235B loads 26.7 GB of F32 attention. Whichever of
+  w7-ssd and w7-place merges second drops it.
+- Review fixes (/scratch/davros/reviews/w7-ssd.md): F1 module rebuild in the CHANGELOG, F5
+  gate per slot with a bounded wait, F6 DAVROS_MOE_FUSED=0 refused and populate scoped to
+  the primary model, F7 direct only when the fd says so, F8 SIGBUS on truncation documented,
+  F9 explicit budget refused past the room, F10 a note when a step can pin more than the
+  cache, F11 decoded embedding and output tables not kept.
 
 ### 2026-11-30: --isolate-engine review fixes (wip/w7-xtc)
 

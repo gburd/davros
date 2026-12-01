@@ -491,6 +491,18 @@ above). A server started with `--remote-layers` (Phase 28) shows a
 each node's `retry_s`, the seconds a lost worker is reconnected for, or a worker that is down or still busy is waited for at start-up (`--remote-retry-s`). `--kv-offload <dir>` (Phase 31)
 shows a `KV on disk` tag.
 
+**MoE experts from disk.** `--expert-stream` keeps a mixture-of-experts model's routed
+experts in the GGUF and reads the ones each token picks into a RAM cache of
+`--expert-cache-mb` MiB (default: the free memory after the load, less 20%). The tensors
+every token uses are kept in RAM on top of the cache, and a size that does not fit beside
+them is refused at start with the numbers. `GET /v1/config` shows `runtime.expert_stream`:
+`on`, `slots` (experts the cache holds) and `direct` (whether the reads bypass the page
+cache: `false` on Linux until libxtc report 30 is fixed, so each read also leaves its
+bytes in the page cache). With `--parallel` or `--engines`, a step can pin more experts
+than a small cache holds; those come from the mapping (same text, more reads), and the
+server says so at start. A model file truncated or rewritten while the server runs kills
+it with SIGBUS, with or without the flag.
+
 **Server log.** The server writes its diagnostics to stderr, one line each:
 `[<seconds since boot>] LEVEL [engine] ...`. `--log-level error|warn|info|debug` (default
 `info`, reported as `features.log_level` in `/v1/config`) sets the lowest level written. A line

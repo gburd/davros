@@ -8,6 +8,13 @@ Linux 6.18). Every number here is decode tok/s after a short prompt, greedy, und
 and the matrix log: [ssd-experts-2026-11-30/](ssd-experts-2026-11-30/); per-run logs on
 werk in `/scratch/davros/w7-ssd/results/runs/`.
 
+**Every streamed figure here is of buffered reads.** The cache opens the file with
+`XTC_FS_DIRECT`, but libxtc v2026.11.29 never sets O_DIRECT on Linux with glibc (libxtc
+report 30: its `os_file.c` tests `O_DIRECT`, which glibc defines only under `_GNU_SOURCE`),
+so every expert read went through the page cache and left its bytes there too. The cache
+now checks the fd's flags and says "buffered reads" when O_DIRECT is not set. What direct
+reads would give, measured with a scratch libxtc, is in its own section below.
+
 ## What it does
 
 - The routed experts stay in the GGUF. The ones each layer picks are read into a bounded
@@ -15,22 +22,32 @@ werk in `/scratch/davros/w7-ssd/results/runs/`.
   and the fused expert kernels run on the slots. Eviction is CLOCK with a saturating use
   count; slots in use are pinned.
 - Reads run on libxtc. A private loop on one thread runs one fiber per matrix being read,
-  each parked in `xtc_aio_pread`, so a layer's misses are in flight together. The fd is
-  opened with `XTC_FS_DIRECT` (O_DIRECT) where the file system allows it, so the page cache
-  holds only what the rest of the model needs. The epoll build offloads the reads to the
-  blocking pool; `make XTC_IO_BACKEND=uring` submits them natively.
-- Every other tensor (attention, router, norms, embeddings, head: 0.9 GiB on Qwen3-30B-A3B,
-  3.2 GiB on Qwen3-235B-A22B) is moved into anonymous memory at the same address
-  (`mapped_file_make_resident`, mremap). Left as file pages, the kernel drops them under the
-  cache's memory and faults them back 4 KiB at a time. Before this fix, Qwen3-30B-A3B in a
-  5 GiB cgroup read 53 GB from disk for 23 GB of expert reads.
-- With every slot pinned, or a failed read, an expert is served from the mapping: the same
-  bytes. Greedy text is identical in every mode measured (md5 of the generated text, both
-  models, every cache size, read-ahead on and off, the mapped runs and the master binary).
+  each parked in `xtc_aio_pread`, so a layer's misses are in flight together. Each slot has
+  an `xtc_gate`: the forward pass drains it (a fiber parks, a thread blocks) for at most
+  2 s, then serves an expert whose read has not finished from the mapping. The file is
+  opened with `XTC_FS_DIRECT`, and the reads bypass the page cache only when the fd's flags
+  say O_DIRECT; today they do not (above), so each read goes through the page cache. The
+  epoll build offloads the reads to the blocking pool; `make XTC_IO_BACKEND=uring` submits
+  them natively.
+- The tensors every token reads from the mapping (attention, router, norms, head: 0.9 GiB
+  on Qwen3-30B-A3B, about 3.0 GB on Qwen3-235B-A22B) are moved into anonymous memory at the same
+  address (`mapped_file_make_resident`, mremap). Left as file pages, the kernel drops them
+  under the cache's memory and faults them back 4 KiB at a time. Before this fix,
+  Qwen3-30B-A3B in a 5 GiB cgroup read 53 GB from disk for 23 GB of expert reads. The
+  token embedding and output tables the loader has already decoded into its own buffers
+  are not copied (the measured runs below copied them: 0.2 GB more on the 235B, whose
+  plan line said 3.24 GiB).
+- With every slot pinned, a failed read or a read past the 2 s bound, an expert is served
+  from the mapping: the same bytes. Greedy text equals the mapped run's in the runs below
+  (md5 of the generated text, both models, every cache size, read-ahead on and off, the
+  master binary). That is a sample, not a property: the review found that cold, in an
+  11 GiB cap, Qwen3-30B-A3B's greedy text differs by one near-tie token between runs on
+  the mapped path too (2 of 3 mapped runs, 1 of 3 streamed).
 - `--expert-cache-mb N` sets the cache (0: free memory after the load less 20%, less the
-  mapped tensors and the KV cache). `--expert-prefetch on` runs the next layer's router on
-  this layer's input and reads its picks ahead, without evicting anything used since the last
-  sweep.
+  kept tensors and the KV cache). A size that does not fit beside the kept tensors in the
+  memory the process may take is refused at start with the figures. `--expert-prefetch on`
+  runs the next layer's router on this layer's input and reads its picks ahead, without
+  evicting anything used since the last sweep.
 - Flag names: ds4 calls this `--ssd-streaming` with `--ssd-streaming-cache-experts`.
   llama.cpp has no counterpart: it relies on mmap (or `--no-mmap`, which needs the model in
   RAM).
@@ -64,8 +81,9 @@ Each cell is r4 / r5. Other references, same rounds:
 
 Where streaming helps: with caches of 2-8 GiB (12-50% of the experts) it decodes 1.1-2.3x
 faster than the mapped run in the same memory, and reads 2-3x fewer bytes. It reads each
-picked expert in 3 large direct reads instead of faulting it in under memory pressure, and
-the page cache no longer evicts the attention weights. At 12 GiB (74% of the experts) the
+picked expert in 3 large reads (buffered, through the page cache) instead of faulting it in
+4 KiB at a time under memory pressure, and the attention weights, kept in anonymous memory,
+no longer fall out of the page cache. At 12 GiB (74% of the experts) the
 mapped run is 4-9% faster. My guess: in a 15 GiB cap the page cache keeps more of the
 experts than the 12 GiB cache does (about 78% of the file fits beside the rest of the
 process), and a page-cache hit costs the mapped run nothing, while the cache's misses wait
@@ -115,31 +133,62 @@ next to another job (400-1800%).
 | 2 GiB | 3.56 | 2.63 | 18 / 52 ms |
 | 8 GiB | 12.12 | 9.07 | |
 
-io_uring is slower here and reads 12-20% more bytes (26.6 against 23.8 GiB at 2 GiB). On btrfs over
-dm-crypt the kernel cannot run a direct read inline, so io_uring hands every one to an
-io-wq worker. libxtc caps those at 4 per ring. Raising the cap to 32 for the expert loop's
-ring (`xtc_runtime_set_iowq_workers` around its `xtc_loop_create`) did not close the gap.
-The extra bytes are not explained yet: the inblock count includes the punted reads'
-readahead. The default build stays on epoll. See the libxtc gaps below.
+io_uring is slower here and reads 12-20% more bytes (26.6 against 23.8 GiB at 2 GiB). These
+were buffered reads (libxtc report 30), so my first explanation, that btrfs over dm-crypt
+punts every direct read to an io-wq worker, does not apply as stated. A buffered read that
+misses the page cache is punted too, which is the likelier cause, unverified. libxtc caps
+io-wq workers at 4 per ring; raising the cap to 32 for the expert loop's ring
+(`xtc_runtime_set_iowq_workers` around its `xtc_loop_create`) did not close the gap. The
+extra bytes are not explained yet: the inblock count includes the punted reads' readahead.
+The default build stays on epoll. Both builds need measuring again once direct reads work.
+
+## What direct reads would give (libxtc report 30's fix)
+
+Measured by the branch's review, not by the branch: a scratch twin of the branch binary
+whose libxtc `os_file.c` defines `_GNU_SOURCE` and tests `STATX_DIOALIGN` (the fix report 30
+asks for), against the branch binary as built (buffered). floki under the bench lock,
+Qwen3-30B-A3B Q4_K_M, `--expert-stream`, a cgroup of cache + 3 GiB, cold file, 64 tokens,
+12 threads on CPUs 0-11, 3 interleaved rounds with the arm order alternating, others' CPU
+47-127% before each run. Raw rows: floki `/scratch/davros/w7-ssd-review/ab-dio.tsv`.
+
+| Cache (cap) | buffered (as built), tok/s | direct (libxtc fixed), tok/s | per read, buffered / direct | rate while waiting, buffered / direct |
+|---|---:|---:|---:|---:|
+| 2 GiB (5 GiB) | 5.51, 5.48, 5.52 | 7.14, 7.11, 7.13 (+29%) | 7.3-7.5 / 5.7-5.8 ms | 3.69-3.72 / 4.88-4.92 GiB/s |
+| 8 GiB (11 GiB) | 15.42, 15.40, 15.46 | 17.24, 17.52, 17.55 (+13%) | 16.9-18.8 / 16.2-16.9 ms | 3.86-3.97 / 4.56-4.79 GiB/s |
+
+Both arms read the same experts and the same bytes from disk; the spread within each arm
+is under 1%. A direct read skips the page-cache copy and the cgroup's reclaim of the pages
+it fills. With the fix on arnold the expert fds carry O_DIRECT, and 43 of 348 MiB of
+TinyMixtral's experts are left in the page cache after a run against all 348 buffered.
+The rows above should be measured again once libxtc ships the fix.
 
 ## Tests
 
-- `tests/test_expert_cache.c` (63 checks). The cache alone over a file of known bytes:
-  misses land at unaligned offsets, direct and buffered; a second acquire hits; every slot
-  pinned serves the next expert from the mapping; a read failed by the
-  `davros.expert_cache.fail_read` injection point serves from the mapping and is retried
-  later; a read-ahead fills an unpinned slot. Then a three-layer qwen3moe model with Q8_0
-  experts, written to a GGUF and loaded as the CLI loads it: a 5-row batched prefill and 4
-  decode steps give the same logits, bit for bit, through a three-slot cache (direct,
-  buffered, read-ahead, every read failed) as from the mapping. Planted bugs caught: slot
-  matrices placed without the alignment offset (7 failures), and pinned slots evicted
-  (7 failures).
+- `tests/test_expert_cache.c` (77 checks). The cache alone over a file of known bytes:
+  the cache reads direct exactly when an O_DIRECT open of the file gives an fd with
+  O_DIRECT (not with today's libxtc on Linux, so no test runs a direct read yet); misses
+  land at unaligned offsets; a second acquire hits; every slot pinned serves the next expert
+  from the mapping; a read failed by the `davros.expert_cache.fail_read` injection point
+  serves from the mapping and is retried later; a read held at the `read_done` injection
+  point is served from the mapping after the 2 s bound and fills the slot once let go; a
+  read-ahead fills an unpinned slot. Then a three-layer qwen3moe model with Q8_0 experts,
+  written to a GGUF and loaded as the CLI loads it: what is kept resident (the attention,
+  not the experts or the decoded embedding); an explicit budget past the free memory is
+  refused; a 5-row batched prefill and 4 decode steps give the same logits, bit for bit,
+  through a three-slot cache (read-ahead on and off, every read failed) as from the
+  mapping. Planted bugs caught: slot matrices placed without the alignment offset
+  (7 failures), pinned slots evicted (7), trusting the direct open (1), an unbounded drain
+  (the test hangs), no gate leave (1), the decoded embedding kept (1), the budget check out
+  (1).
 - `tests/test_mmap.c`: `mapped_file_make_resident` keeps the bytes at the same address and
   no longer follows a rewrite of the file. The case fails when the move is skipped.
-- `tests/e2e_expert_stream.sh` (12 checks): the CLI's greedy text through a four-expert
+- `tests/e2e_expert_stream.sh` (15 checks): the CLI's greedy text through a four-expert
   cache, with and without read-ahead, equals the mapped run. A server with `--parallel 4`
   gives each of four concurrent chat requests the mapped server's text. `GET /v1/config`
-  reports `runtime.expert_stream`. A dense model, `--device` and `--fit` are refused.
+  reports `runtime.expert_stream` (on, slots, direct). A 3-slot server with `--parallel 4`
+  says a step can pin more experts than the cache holds. A `--serve-model` model beside the
+  streamed one is read in at open. A dense model, `--device`, `--fit` and
+  `DAVROS_MOE_FUSED=0` are refused.
 - Matrix on an EC2 c7i.4xlarge (hound, `i-056d324fb29696466`, torn down with its key and
   SG): gcc and clang release, test (147 binaries) and debug PASS with no compiler warnings;
   golden Paris; golden_regression 29/29; e2e_utf8, parallel, api_concurrency, completions,
@@ -152,8 +201,22 @@ readahead. The default build stays on epoll. See the libxtc gaps below.
 ## Limits
 
 - CPU only, one GGUF file. `--device`, `--fit`, `--imatrix-collect`, `--remote-layers`,
-  `--rpc-worker`, Hugging Face directories, Nemotron-H and expert types the fused kernels
-  do not run are refused at start.
+  `--rpc-worker`, Hugging Face directories, Nemotron-H, expert types the fused kernels
+  do not run and `DAVROS_MOE_FUSED=0` are refused at start.
+- Buffered reads until libxtc report 30 is fixed: each expert read also leaves its bytes
+  in the page cache, charged to the same cgroup as the cache.
+- A model file truncated or rewritten while davros runs kills the process with SIGBUS,
+  as it does without `--expert-stream`. The kept tensors and every expert served from the
+  mapping (all slots pinned, a failed or slow read) are read through the mapping, and so
+  are some routed-expert pages in normal operation (the review's SIGBUS was a fused kernel
+  reading a routed expert at its mapped address). A failed read is served from the
+  mapping too, so it does not turn a truncation into an error. `mapped_file_open`'s
+  `flock(LOCK_SH)` is advisory and stops only writers that take the lock.
+- The minimum cache is top-k + 1 experts, enough for one row of one forward pass. A
+  batched step pins every expert any of its rows picked, and `--engines N` runs N steps at
+  once; picks that find every slot pinned are read from the mapping (in the review's
+  `--engines 2` run with 5 slots, 1257 of 4312). davros says so at start when the cache is
+  below engines x the experts one step can pick.
 - A VRAM expert cache (ds4's CUDA path) is not started. Neither are hotlists (preloading the
   cache from a routing profile) or sorting a prefill's reads in file order.
 - Prefill is not measured separately here: the CLI reports decode tok/s only.
@@ -167,15 +230,18 @@ ROADMAP 5.8 (replace the paragraph):
 > 8. **SSD expert streaming** (ds4 §4.1; **done 2026-11-30 on the CPU**,
 > [report](reports/ssd-experts-2026-11-30.md)). `--expert-stream`: the routed experts stay in
 > the GGUF and each layer's picks are read into a bounded RAM cache (CLOCK, pinned while in
-> use) by fibers on a private libxtc loop, each in `xtc_aio_pread` with O_DIRECT; every
-> other tensor is kept resident (mremap). `--expert-cache-mb`, `--expert-prefetch on`
-> (next layer's router on this layer's input). Greedy text unchanged. Qwen3-30B-A3B Q4_K_M in
-> 5/7/11 GiB on floki: 5.5/7.5/13.8 tok/s against 2.8/5.5/7.0 mapped and 0.3/0.2/2.9 for
-> llama.cpp `--repack 0` (its default repack is OOM-killed below the model's size). Qwen3-235B-A22B Q2_K
-> (85.7 GB on 62 GB RAM): 1.8 tok/s with a 16 GiB cache and read-ahead, against 0.7-1.6
-> mapped and 0.4-0.5 for llama.cpp. Open: a VRAM cache beside a GPU, hotlists, sorted prefill
-> reads, io_uring slower than the blocking pool on btrfs/dm-crypt (libxtc gap), the ds4
-> comparison (ds4 streams only on Metal/CUDA/ROCm and only its own models).
+> use) by fibers on a private libxtc loop, each in `xtc_aio_pread`; the tensors every
+> token reads are kept resident (mremap). `--expert-cache-mb`, `--expert-prefetch on`
+> (next layer's router on this layer's input). Greedy text unchanged. The reads are
+> buffered until libxtc report 30 (O_DIRECT never set on Linux/glibc) is fixed; with them,
+> Qwen3-30B-A3B Q4_K_M in 5/7/11 GiB on floki: 5.5/7.5/13.8 tok/s against 2.8/5.5/7.0
+> mapped and 0.3/0.2/2.9 for llama.cpp `--repack 0` (its default repack is OOM-killed
+> below the model's size), and a scratch libxtc with direct reads was 13-29% faster again.
+> Qwen3-235B-A22B Q2_K (85.7 GB on 62 GB RAM): 1.8 tok/s with a 16 GiB cache and
+> read-ahead, against 0.7-1.6 mapped and 0.4-0.5 for llama.cpp. Open: direct reads (libxtc
+> report 30) and the figures again with them, a VRAM cache beside a GPU, hotlists, sorted
+> prefill reads, io_uring slower than the blocking pool on btrfs/dm-crypt (libxtc gap), the
+> ds4 comparison (ds4 streams only on Metal/CUDA/ROCm and only its own models).
 
 ROADMAP feature matrix row "MoE experts streamed from SSD": davros column N → Y (CPU).
 
@@ -185,11 +251,15 @@ README (features list): "Mixture-of-experts models larger than RAM run with
 
 ## libxtc gaps
 
-1. **io_uring direct reads are slower than the blocking pool** (davros
-   `src/memory/expert_cache.c`, `read_fiber`). On btrfs over dm-crypt every O_DIRECT read is
-   punted to io-wq. With 24-48 reads in flight, a 2.9 MiB read took 52 ms against 18 ms on
-   the blocking pool, and decode ran 26% slower (2.63 against 3.56 tok/s), with 12-20% more
-   bytes read. Raising the ring's bounded io-wq cap from 4 to 32 did not change it. Asks: a
+0. **`XTC_FS_DIRECT` sets nothing on Linux with glibc, and `xtc_fs_dio_align` never asks
+   the kernel** (libxtc report 30, filed separately). davros checks the fd's flags and reads
+   buffered until it is fixed; it does not set O_DIRECT itself.
+1. **io_uring file reads are slower than the blocking pool** (davros
+   `src/memory/expert_cache.c`, `read_fiber`). Measured with buffered reads (gap 0). With
+   24-48 reads in flight, a 2.9 MiB read took 52 ms against 18 ms on the blocking pool, and
+   decode ran 26% slower (2.63 against 3.56 tok/s), with 12-20% more bytes read. My guess:
+   a buffered read that misses the page cache is punted to io-wq. Raising the ring's
+   bounded io-wq cap from 4 to 32 did not change it. Asks: a
    per-loop way to set the io-wq caps (today `xtc_runtime_set_iowq_workers` is
    process-global and read at ring creation, so davros sets it around `xtc_loop_create` and
    restores it); and libxtc's own measurement of native file reads on a file system that
@@ -200,10 +270,12 @@ README (features list): "Mixture-of-experts models larger than RAM run with
    callback or a future) would read a layer's experts without a fiber each.
 3. `xtc_bdev` is not used. It works on whole devices or files with sector-aligned spans,
    while the experts lie at arbitrary offsets inside one GGUF on a file system. Opening the
-   file with `XTC_FS_DIRECT` and widening each read to `xtc_fs_dio_align` covers it.
+   file with `XTC_FS_DIRECT` and widening each read to `xtc_fs_dio_align` covers it, once
+   gap 0 is fixed.
 
 ## Backend ABI
 
-Unchanged (10). `TransformerWeights` gains one pointer, `expert_stream`, which DvBuild's
-size check covers: a module built before this branch is refused with "rebuild the module",
-as for any struct change.
+No ops added; the number stays master's (11 after w7-vk). `TransformerWeights` gains one
+pointer, `expert_stream`, which DvBuild's size check covers: a module built before this
+branch is refused with "rebuild the module", as for any struct change. The CHANGELOG
+entry says so.

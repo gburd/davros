@@ -8,9 +8,9 @@
  * moe_stream_attach builds the cache (memory/expert_cache.h) for a loaded
  * GGUF MoE model and hangs it on TransformerWeights.expert_stream; the MoE
  * forward pass (moe_ffn.c) then takes each layer's picked experts from the
- * cache instead of the mapping, and the routed bytes stay out of the page
- * cache. The rest of the model (attention, norms, router, embeddings, the
- * head, dense layers) stays in the mapping as before.
+ * cache instead of the mapping. The tensors the forward pass reads from the
+ * mapping (attention, norms, router, the head, dense layers) are kept
+ * resident (moe_stream_keeps).
  */
 
 #include "core/config.h"
@@ -26,7 +26,7 @@ typedef struct MoeStream MoeStream;
 
 typedef struct {
     size_t cache_bytes;   /* --expert-cache-mb in bytes; 0: auto (free RAM) */
-    int    direct;        /* O_DIRECT reads where the file system allows it */
+    int    direct;        /* open for direct I/O (used when the fd reports it) */
     int    prefetch;      /* read the next layer's predicted experts ahead */
     int    engines;       /* forward passes that share the cache (--engines; 0: 1) */
     int    step_rows;     /* rows one pass may carry (--max-batched-tokens; 0: 1) */

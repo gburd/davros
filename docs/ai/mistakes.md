@@ -5,6 +5,22 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-12-01.
 
+### 2026-12-01 — --expert-stream reported "direct reads" that were buffered (wip/w7-ssd review)
+
+- The expert cache opened the model with `xtc_fs_open(XTC_FS_DIRECT)` and took XTC_OK to
+  mean O_DIRECT. On Linux with glibc libxtc never sets it (libxtc report 30: `os_file.c`
+  tests `O_DIRECT`, which glibc defines only under `_GNU_SOURCE`), so the fd was buffered.
+  The plan line, the CHANGELOG, `--help`, the header comment and the report all described
+  reads past the page cache, and every measurement was of buffered reads. The unit test
+  asserted only `st.direct <= direct`, which a buffered fd passes. The review found it by
+  reading the fd's flags in `/proc/<pid>/fdinfo`.
+- Fix: the cache reads direct only when `F_GETFL & O_DIRECT` says so, logs "buffered reads
+  (libxtc report 30)" otherwise, and `/v1/config` reports `runtime.expert_stream.direct`; the
+  test compares it with what an O_DIRECT open of the file gives. Docs restated as buffered.
+- Prevention: a flag that asks the OS for a mode (direct I/O, huge pages, locked memory,
+  CPU affinity) is checked by reading the mode back, not by the call's return code; a test
+  asserts the mode, not "at most what was asked".
+
 ### 2026-11-30 — A lazily mapped model refaulted its attention weights every token
 
 - Under `--expert-stream` (the model maps without MAP_POPULATE, so a model larger than RAM
