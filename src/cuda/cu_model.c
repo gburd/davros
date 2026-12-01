@@ -1922,6 +1922,22 @@ void cu_tp_test_fault(CuTp *g, int rank, double budget_s) {
     }
 }
 
+int cu_tp_test_same_x(CuTp *g, int rows) {
+    if (!g || rows < 1 || rows > g->rank[0]->max_rows) return 0;
+    const size_t b = (size_t)rows * (size_t)g->rank[0]->dim * sizeof(float);
+    float *a = (float *)malloc(b), *o = (float *)malloc(b);
+    int same = a && o;
+    cudaSetDevice(g->rank[0]->dev->index);
+    same = same && cudaMemcpy(a, g->rank[0]->x, b, cudaMemcpyDeviceToHost) == cudaSuccess;
+    for (int r = 1; same && r < g->n; r++) {
+        cudaSetDevice(g->rank[r]->dev->index);
+        same = cudaMemcpy(o, g->rank[r]->x, b, cudaMemcpyDeviceToHost) == cudaSuccess && memcmp(a, o, b) == 0;
+    }
+    free(a);
+    free(o);
+    return same;
+}
+
 size_t cu_tp_device_bytes(const CuTp *g, int rank) {
     return g && rank >= 0 && rank < g->n ? cu_model_device_bytes(g->rank[rank]) : 0;
 }

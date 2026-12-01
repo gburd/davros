@@ -144,6 +144,9 @@ size_t cu_tp_device_bytes(const CuTp *g, int rank);
  * after budget_s seconds (steps and graphs recorded after the call). A
  * failed step resets the group's sync state, so the step after it runs. */
 void cu_tp_test_fault(CuTp *g, int rank, double budget_s);
+/* Tests: 1 when every rank's residual rows x[0..rows) after the last step
+ * hold rank 0's bits (the all-reduce's promise), else 0. */
+int cu_tp_test_same_x(CuTp *g, int rows);
 /* cu_model_fixed_bytes and cu_model_kv_bytes_per_pos for rank r of n. */
 size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc, int l0, int l1,
                          int max_seq, int max_rows, int rank, int n);

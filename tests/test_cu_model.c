@@ -43,7 +43,9 @@
  *      same 16 greedy steps: every step's logits within KV16_MAX_DIFF of
  *      the one-part model's range (the partial sums add in another order)
  *      and the same ids; an 8-row prefill within GEMM_MAX_REL; a replayed
- *      graph and a direct launch give the same bits; each rank's
+ *      graph and a direct launch give the same bits; after the prefill
+ *      and each decode step every rank's residual x has rank 0's bits
+ *      (cu_tp_test_same_x); each rank's
  *      cu_tp_fixed_bytes plus its KV is what it allocates; a step with
  *      one rank missing fails (its waits give up) and the next step
  *      gets the same bits as before it.
@@ -361,6 +363,8 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
     double ep = rel_l2(a, b, V);
     printf("  tensor parallel x%d: 8-row prefill relative L2 %.2e against one part\n", n, ep);
     TEST_ASSERT(ep < GEMM_MAX_REL && argmax(a, V) == argmax(b, V), "tensor parallel: prefill matches one part");
+    TEST_ASSERT(cu_tp_test_same_x(g, 8), "tensor parallel: after the prefill every rank's x has rank 0's bits");
+    int xsame = 1;
     for (int p = 8; p < 24; p++) {
         int slot = 1, tk = seq[p];
         unsigned char want = 1;
@@ -370,9 +374,11 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
         double e = max_diff(a, b, V);
         if (e > worst) worst = e;
         same &= argmax(a, V) == argmax(b, V);
+        xsame &= cu_tp_test_same_x(g, 1);
     }
-    printf("  tensor parallel x%d: 16 decode steps, max |logit diff| %.2e of the range, argmax %s\n", n, worst,
-           same ? "same" : "differs");
+    printf("  tensor parallel x%d: 16 decode steps, max |logit diff| %.2e of the range, argmax %s, ranks' x %s\n",
+           n, worst, same ? "same" : "differs", xsame ? "bitwise equal" : "DIFFER");
+    TEST_ASSERT(xsame, "tensor parallel: after every decode step every rank's x has rank 0's bits");
     TEST_ASSERT(worst <= KV16_MAX_DIFF && same, "tensor parallel: decode within KV16_MAX_DIFF, same ids");
     /* Position 23 again: replayed (every rank's graph), then direct. */
     int p = 23, slot = 1, tk = seq[23];
