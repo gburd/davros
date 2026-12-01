@@ -2655,6 +2655,7 @@ static void test_bert_encoder_matches_reference(void) {
 #define MB_L    3      /* layers: 0 global, 1-2 windowed (pattern 3), or 2 + 1 decision block */
 #define MB_WIN  2      /* sliding_window: a position sees +-1 */
 #define MB_N    6      /* tokens */
+#define MB_NMAX 72     /* tokens of the wide-head check: past one 64-key tile */
 
 static void meta_str_set(GGUFHeader *h, const char *key, const char *v) {
     GGUFMeta *m = &h->meta[h->n_meta++];
@@ -2753,15 +2754,19 @@ static const float *tdata_opt(GGUFHeader *h, const char *name) {
 
 static float mb_gelu_erf(float v) { return 0.5f * v * (1.0f + erff(v / sqrtf(2.0f))); }
 
-/* One pre-norm block l of llama.cpp modern-bert.cpp on x[MB_N][D]: the
- * encoder's (RoPE with the layer's base, window on l % 3 != 0, GeGLU) or
- * the decision head's (biases, no RoPE, full attention, ReLU). */
-static void ref_mb_block(GGUFHeader *h, int l, int dec, float x[MB_N][DMAX]) {
-    float t[MB_N][DMAX], q[MB_N][DMAX], k[MB_N][DMAX], v[MB_N][DMAX], o[MB_N][DMAX], y[DMAX];
+/* One pre-norm block l of llama.cpp modern-bert.cpp on x[n][D] (n <=
+ * MB_NMAX): the encoder's (RoPE with the layer's base, window on l % 3 !=
+ * 0, GeGLU) or the decision head's (biases, no RoPE, full attention,
+ * ReLU). Its rows are static: MB_NMAX x DMAX floats each, too many for a
+ * test thread's stack on every platform. */
+static void ref_mb_block(GGUFHeader *h, int l, int dec, int n, float x[][DMAX]) {
+    static float t[MB_NMAX][DMAX], q[MB_NMAX][DMAX], k[MB_NMAX][DMAX], v[MB_NMAX][DMAX],
+        o[MB_NMAX][DMAX];
+    float y[DMAX];
     const int hd = D / H, ff = dec ? 4 * D : FF, swa = !dec && l % 3 != 0;
     char nw[64], nb[64];
-    float up[4 * 8 * 2];
-    for (int p = 0; p < MB_N; p++) {
+    float up[4 * DMAX];
+    for (int p = 0; p < n; p++) {
         memcpy(t[p], x[p], sizeof(t[p]));
         snprintf(nw, sizeof(nw), "blk.%d.attn_norm.weight", l);
         snprintf(nb, sizeof(nb), "blk.%d.attn_norm.bias", l);
@@ -2780,23 +2785,23 @@ static void ref_mb_block(GGUFHeader *h, int l, int dec, float x[MB_N][DMAX]) {
             ref_rope_neox(k[p] + hh * hd, hd, p, th);
         }
     }
-    for (int p = 0; p < MB_N; p++)
+    for (int p = 0; p < n; p++)
         for (int hh = 0; hh < H; hh++) {
-            float a[MB_N], mx = -1e30f, sum = 0;
-            for (int j = 0; j < MB_N; j++) {
+            float a[MB_NMAX], mx = -1e30f, sum = 0;
+            for (int j = 0; j < n; j++) {
                 float sc = 0;
                 for (int i = 0; i < hd; i++) sc += q[p][hh * hd + i] * k[j][hh * hd + i];
                 a[j] = (swa && (j - p > MB_WIN / 2 || p - j > MB_WIN / 2)) ? -INFINITY : sc / sqrtf((float)hd);
                 if (a[j] > mx) mx = a[j];
             }
-            for (int j = 0; j < MB_N; j++) { a[j] = expf(a[j] - mx); sum += a[j]; }
+            for (int j = 0; j < n; j++) { a[j] = expf(a[j] - mx); sum += a[j]; }
             for (int i = 0; i < hd; i++) {
                 float acc = 0;
-                for (int j = 0; j < MB_N; j++) acc += a[j] / sum * v[j][hh * hd + i];
+                for (int j = 0; j < n; j++) acc += a[j] / sum * v[j][hh * hd + i];
                 o[p][hh * hd + i] = acc;
             }
         }
-    for (int p = 0; p < MB_N; p++) {
+    for (int p = 0; p < n; p++) {
         snprintf(nw, sizeof(nw), "blk.%d.attn_output.weight", l);
         snprintf(nb, sizeof(nb), "blk.%d.attn_output.bias", l);
         ref_matvec(y, o[p], tdata(h, nw), D, D);
@@ -2817,14 +2822,33 @@ static void ref_mb_block(GGUFHeader *h, int l, int dec, float x[MB_N][DMAX]) {
     }
 }
 
-/* llama.cpp modern-bert.cpp for tokens 0..MB_N-1: x[] after output_norm. */
-static void ref_mb_hidden(GGUFHeader *h, int n_enc, float x[MB_N][DMAX]) {
-    for (int p = 0; p < MB_N; p++) {
+/* llama.cpp modern-bert.cpp for the n tokens p % V (p < n): x[] after
+ * output_norm. */
+static void ref_mb_hidden(GGUFHeader *h, int n_enc, int n, float x[][DMAX]) {
+    for (int p = 0; p < n; p++) {
         memcpy(x[p], tdata(h, "token_embd.weight") + p % V * D, (size_t)D * sizeof(float));
         mb_ln(x[p], tdata(h, "token_embd_norm.weight"), NULL, D);
     }
-    for (int l = 0; l < n_enc; l++) ref_mb_block(h, l, 0, x);
-    for (int p = 0; p < MB_N; p++) mb_ln(x[p], tdata(h, "output_norm.weight"), NULL, D);
+    for (int l = 0; l < n_enc; l++) ref_mb_block(h, l, 0, n, x);
+    for (int p = 0; p < n; p++) mb_ln(x[p], tdata(h, "output_norm.weight"), NULL, D);
+}
+
+/* The mean-pooled, L2-normalized embedding of the n tokens p % V against
+ * the reference; returns the largest difference. */
+static float mb_embed_diff(Loaded *L, GGUFHeader *h, int n) {
+    static float x[MB_NMAX][DMAX];
+    float ref[DMAX], got[DMAX], ss = 0, d = 0;
+    int ids[MB_NMAX];
+    for (int p = 0; p < n; p++) ids[p] = p % V;
+    ref_mb_hidden(h, MB_L, n, x);
+    for (int i = 0; i < D; i++) {
+        ref[i] = 0;
+        for (int p = 0; p < n; p++) ref[i] += x[p][i] / (float)n;
+        ss += ref[i] * ref[i];
+    }
+    if (embed_ids(&L->cfg, &L->w, &L->mc, NULL, ids, n, got, NULL, NULL, NULL) != TN_OK) return INFINITY;
+    for (int i = 0; i < D; i++) d = fmaxf(d, fabsf(got[i] - ref[i] / sqrtf(ss)));
+    return d;
 }
 
 static void test_modern_bert_matches_reference(void) {
@@ -2837,15 +2861,13 @@ static void test_modern_bert_matches_reference(void) {
     TEST_ASSERT(le == TN_OK && L.cfg.is_encoder && L.w.enc && L.w.enc->rank && !L.w.enc->decision &&
                 weights_gguf_last_unused_count() == 0, "modern-bert fixture loads with a rank head");
     if (le == TN_OK) {
-        float x[MB_N][DMAX], ref[DMAX], got[DMAX], ss = 0, d = 0;
-        ref_mb_hidden(h, MB_L, x);
+        float x[MB_N][DMAX], ref[DMAX];
+        ref_mb_hidden(h, MB_L, MB_N, x);
         for (int i = 0; i < D; i++) {
             ref[i] = 0;
             for (int p = 0; p < MB_N; p++) ref[i] += x[p][i] / MB_N;
-            ss += ref[i] * ref[i];
         }
-        TEST_ASSERT(embed_ids(&L.cfg, &L.w, &L.mc, NULL, ids, MB_N, got, NULL, NULL, NULL) == TN_OK, "runs");
-        for (int i = 0; i < D; i++) d = fmaxf(d, fabsf(got[i] - ref[i] / sqrtf(ss)));
+        const float d = mb_embed_diff(&L, h, MB_N);
         snprintf(msg, sizeof(msg), "modern-bert embedding (windows, two RoPE bases) matches (%.3g)", (double)d);
         TEST_ASSERT(d < 1e-5f, msg);
         /* build_pooling RANK: mean, cls, GELU_erf, cls.norm (no bias), cls.output. */
@@ -2886,6 +2908,22 @@ static void test_modern_bert_matches_reference(void) {
     }
     unload(&L, h);
 
+    /* Step 1b: heads 64 wide (dim 128) over 72 tokens, so attention runs
+     * its 32-column P V tiles (enc_att_pv2) and fills both halves of a
+     * 64-key tile and part of a second, against the reference. The 6-token
+     * fixture above has 4-wide heads and never reaches them. */
+    D = 128;
+    h = build_modern(0);
+    le = load(h, &L);
+    TEST_ASSERT(le == TN_OK, "modern-bert fixture with 64-wide heads loads");
+    if (le == TN_OK) {
+        const float d = mb_embed_diff(&L, h, MB_NMAX);
+        snprintf(msg, sizeof(msg), "64-wide heads, 72 tokens: the embedding matches (%.3g)", (double)d);
+        TEST_ASSERT(d < 1e-5f, msg);
+    }
+    unload(&L, h);
+    D = 8;
+
     /* Step 2: the decision head, type 1, read at rows 2 and 5. */
     h = build_modern(1);
     le = load(h, &L);
@@ -2894,10 +2932,10 @@ static void test_modern_bert_matches_reference(void) {
     if (le == TN_OK) {
         float x[MB_N][DMAX], ref[2], got[2], d = 0;
         const int rows[2] = { 2, 5 };
-        ref_mb_hidden(h, MB_L - 1, x);
+        ref_mb_hidden(h, MB_L - 1, MB_N, x);
         for (int p = 0; p < MB_N; p++)
             for (int i = 0; i < D; i++) x[p][i] += tdata(h, "token_types.weight")[D + i];
-        ref_mb_block(h, MB_L - 1, 1, x);
+        ref_mb_block(h, MB_L - 1, 1, MB_N, x);
         for (int r = 0; r < 2; r++) {
             float t[DMAX], g[DMAX];
             memcpy(t, x[rows[r]], sizeof(t));
