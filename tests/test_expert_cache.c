@@ -453,6 +453,15 @@ static void test_model(void) {
     TEST_ASSERT(run(&m, tp, ref) == 0, "mapped run");
     TEST_ASSERT(moe_stream_unsupported(&m.weights, &m.config, &m.moe_config, &m.gguf_hdr) == NULL,
                 "Q8_0 experts can stream");
+    /* What streaming keeps resident: the attention and the router, not the
+     * routed experts, and not the token embedding the qwen3moe loader
+     * decoded into F32 and BF16 buffers of its own. */
+    const GGUFTensor *emb = gguf_find_tensor(&m.gguf_hdr, "token_embd.weight");
+    const GGUFTensor *aq = gguf_find_tensor(&m.gguf_hdr, "blk.0.attn_q.weight");
+    const GGUFTensor *ex = gguf_find_tensor(&m.gguf_hdr, "blk.0.ffn_up_exps.weight");
+    TEST_ASSERT(emb && aq && ex && moe_stream_keeps(&m.weights, aq) &&
+                !moe_stream_keeps(&m.weights, ex) && !moe_stream_keeps(&m.weights, emb),
+                "kept: attention; not: experts, the decoded embedding");
 
     size_t one = 0;
     (void)moe_stream_routed_bytes(&m.gguf_hdr, m.config.n_layers, &one);

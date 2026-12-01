@@ -112,24 +112,42 @@ const char *moe_stream_unsupported(const TransformerWeights *w, const Config *cf
     return NULL;
 }
 
-/* The bytes of every tensor the model keeps in the mapping besides the
- * routed experts (they stay resident). */
-static size_t other_bytes(const GGUFHeader *hdr, size_t routed) {
-    size_t all = 0;
-    for (uint64_t i = 0; i < hdr->n_tensors; i++) all += hdr->tensors[i].size_bytes;
-    return all > routed ? all - routed : 0;
+/* 1 when the forward pass reads tensor t from the mapping, so streaming
+ * keeps it resident: every tensor but the routed experts, a heap copy of a
+ * Hugging Face source, and a token embedding or output table the loader
+ * decoded into buffers of its own (Qwen3-MoE's token_embd becomes F32 and
+ * BF16 copies, and its raw bytes are never read again). */
+int moe_stream_keeps(const TransformerWeights *w, const GGUFTensor *t) {
+    if (!t->data || t->owned || strstr(t->name, "_exps.")) return 0;
+    const void *d = t->data;
+    if (strcmp(t->name, "token_embd.weight") == 0)
+        return d == (const void *)w->token_embedding_table || d == (const void *)w->embd_f32 ||
+               d == w->embd_raw || d == w->wcls_raw || d == (const void *)w->wcls ||
+               d == w->q35_token_embd_raw;
+    if (strcmp(t->name, "output.weight") == 0)
+        return d == (const void *)w->wcls || d == w->wcls_raw || d == w->q35_output_raw;
+    return 1;
 }
 
-/* Every tensor but the routed experts, read in and kept in RAM: they are
- * used by every token, and left as file pages the kernel drops them under
- * the memory the expert cache takes and faults them back 4 KiB at a time
- * (Qwen3-30B-A3B in 5 GiB: 53 GB read for 23 GB of experts). Returns the
- * bytes made resident. */
-static size_t pin_others(const GGUFHeader *hdr) {
+/* The bytes of the tensors moe_stream_keeps: what pin_others will copy into
+ * anonymous memory, on top of the expert cache. */
+size_t moe_stream_kept_bytes(const TransformerWeights *w, const GGUFHeader *hdr) {
+    size_t kept = 0;
+    for (uint64_t i = 0; i < hdr->n_tensors; i++)
+        if (moe_stream_keeps(w, &hdr->tensors[i])) kept += hdr->tensors[i].size_bytes;
+    return kept;
+}
+
+/* Every tensor the forward pass reads from the mapping, read in and kept
+ * in RAM: they are used by every token, and left as file pages the kernel
+ * drops them under the memory the expert cache takes and faults them back
+ * 4 KiB at a time (Qwen3-30B-A3B in 5 GiB: 53 GB read for 23 GB of
+ * experts). Returns the bytes made resident. */
+static size_t pin_others(const TransformerWeights *w, const GGUFHeader *hdr) {
     size_t pinned = 0;
     for (uint64_t i = 0; i < hdr->n_tensors; i++) {
         const GGUFTensor *t = &hdr->tensors[i];
-        if (!t->data || strstr(t->name, "_exps.")) continue;
+        if (!moe_stream_keeps(w, t)) continue;
         if (mapped_file_make_resident(t->data, t->size_bytes)) pinned += t->size_bytes;
         else mapped_file_willneed(t->data, t->size_bytes);
     }
@@ -174,7 +192,8 @@ int moe_stream_attach(TransformerWeights *w, const Config *cfg, const MoEConfig 
     const size_t routed = moe_stream_routed_bytes(hdr, cfg->n_layers, &max_expert);
     const tn_i64 kv_tok = kv_strategy_bytes_per_token(cfg, mc);
     const size_t kv = kv_tok > 0 ? (size_t)kv_tok * (size_t)cfg->seq_len : 0;
-    const size_t budget = plan_budget(o, routed, other_bytes(hdr, routed) + kv);
+    const size_t kept = moe_stream_kept_bytes(w, hdr);
+    const size_t budget = plan_budget(o, routed, kept + kv);
     ExpertCacheOpts co = { path, cfg->n_layers, mc->num_experts, budget, max_expert,
                            mc->num_experts_per_tok + 1, expert_src, ms, o->direct };
     ms->cache = routed && max_expert ? expert_cache_create(&co) : NULL;
@@ -185,7 +204,7 @@ int moe_stream_attach(TransformerWeights *w, const Config *cfg, const MoEConfig 
         free(ms);
         return -1;
     }
-    const size_t resident = pin_others(hdr);
+    const size_t resident = pin_others(w, hdr);
     ExpertCacheStats st;
     expert_cache_stats(ms->cache, &st);
     printf("[expert-stream] routed experts %.1f GiB; cache %d experts of %.1f MiB (%.1f GiB, "

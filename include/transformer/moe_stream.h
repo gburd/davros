@@ -59,6 +59,15 @@ int moe_stream_prefetch_on(const TransformerWeights *w);
  * prefixed by `what`. */
 void moe_stream_report(const TransformerWeights *w, const char *what);
 
+/* 1 when --expert-stream keeps tensor t of w's file resident (copied out
+ * of the mapping at attach): the tensors the forward pass reads from the
+ * mapping, that is, not the routed experts, a Hugging Face heap copy, or
+ * an embedding or output table the loader decoded into its own buffers. */
+int moe_stream_keeps(const TransformerWeights *w, const GGUFTensor *t);
+
+/* The bytes of the tensors moe_stream_keeps. */
+size_t moe_stream_kept_bytes(const TransformerWeights *w, const GGUFHeader *hdr);
+
 /* Bytes of the routed experts of every layer (what streaming keeps out of
  * RAM), and of the largest one expert's three matrices. */
 size_t moe_stream_routed_bytes(const GGUFHeader *hdr, int n_layers, size_t *max_expert);
