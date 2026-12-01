@@ -28,6 +28,10 @@
 #     one in a driver's uninterruptible sleep does). The server exits 70
 #     10 s after the first kill instead of re-arming the watchdog for ever,
 #     and the orphaned device process then exits by itself.
+# --kv-type reaches the device process: with i8 its parts hold a smaller KV
+# cache than the default (F32 on the CPU, F16 on a GPU), and on a GPU the
+# same flags in one process give the same part memory, context and greedy
+# text.
 # Then a device process that dies at every step: after its restart budget
 # (5 restarts a minute; the 6th death) the server exits 70 on its own, as
 # without the flag.
@@ -64,6 +68,7 @@ if [ "$DEV" != cpu-isolated ]; then
         { echo "  (skipped: no $want device)"; exit 0; }
 fi
 
+ISO=--isolate-engine   # start_server's mode; empty: the device in this process
 start_server() {  # start_server <fault> [extra flags]
     local fault=$1; shift
     # --placement single: the device runs every step. Under auto, a host
@@ -72,7 +77,7 @@ start_server() {  # start_server <fault> [extra flags]
     # no step reaches the device process.
     # shellcheck disable=SC2086  # E2E_SERVER_ARGS is a flag list
     DAVROS_TEST_FAULT=$fault "$BIN" --model "$MODEL" --port "$PORT" --server --web-ui off \
-        --metrics --no-update-check --threads 2 --queue-size 4 --device "$DEV" --isolate-engine \
+        --metrics --no-update-check --threads 2 --queue-size 4 --device "$DEV" $ISO \
         --placement single ${E2E_SERVER_ARGS:-} "$@" > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 480); do
@@ -251,6 +256,48 @@ if [ -n "$kid" ] && ! kill -0 "$kid" 2>/dev/null; then
 else
     fail "child-stuck: device process '${kid}' still running 5 s after the server exited"
     [ -n "$kid" ] && kill -9 "$kid" 2>/dev/null
+fi
+
+# --kv-type in the device process (DvHost.kv_type). kv_run <name> [flags]:
+# starts a server, records the part's memory from the start-up line, the
+# context and kv_type from /v1/config, and a greedy reply, then stops it.
+kv_run() {
+    local name=$1; shift
+    start_server none "$@" ||
+        { fail "kv $name: server did not start"; tail -20 "$TMP/server.log"; return; }
+    sed -n 's/^\[GPU\] .*on the device (\([0-9.]*\) GB).*/\1/p' "$TMP/server.log" |
+        head -1 > "$TMP/kv-$name.gb"
+    curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+print(c["model"]["context_length"], c["runtime"]["kv_type"])' > "$TMP/kv-$name.cfg"
+    chat 'What is the capital of France?' 16 "$TMP/kv-$name"
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])' \
+        < "$TMP/kv-$name.json" > "$TMP/kv-$name.txt" 2>/dev/null
+    stop_server "kv $name"
+}
+kv_run default
+kv_run i8 --kv-type i8
+d=$(cat "$TMP/kv-default.gb"); q=$(cat "$TMP/kv-i8.gb")
+if [ -n "$d" ] && [ -n "$q" ] && awk -v d="$d" -v q="$q" 'BEGIN { exit !(q < d) }'; then
+    pass "kv: --kv-type i8 shrinks the device process's part ($d -> $q GB)"
+else
+    fail "kv: the device process's part with --kv-type i8 is '$q' GB, default '$d' GB"
+fi
+grep -q ' i8$' "$TMP/kv-i8.cfg" && pass "kv: /v1/config says kv_type i8" \
+    || fail "kv: /v1/config: $(cat "$TMP/kv-i8.cfg")"
+if [ "$DEV" != cpu-isolated ]; then
+    ISO=
+    kv_run inproc --kv-type i8
+    ISO=--isolate-engine
+    for k in gb cfg txt; do
+        if [ -s "$TMP/kv-i8.$k" ] && cmp -s "$TMP/kv-i8.$k" "$TMP/kv-inproc.$k"; then
+            pass "kv: --kv-type i8 isolated = in one process ($k: $(head -c 80 "$TMP/kv-i8.$k"))"
+        else
+            fail "kv: $k isolated '$(cat "$TMP/kv-i8.$k")', in one process" \
+                "'$(cat "$TMP/kv-inproc.$k")'"
+        fi
+    done
 fi
 
 # A device process that crashes at every step: each restart re-arms the

@@ -39,6 +39,7 @@
 #include "core/moe_weights.h"
 #include "core/src_tensor.h"
 #include "backend/cpu_backend.h"
+#include "kv_cache/kv_strategy.h"
 #include "threading/thread_pool.h"
 #include "runtime/xtc_rt.h"
 
@@ -123,6 +124,7 @@ typedef struct {
     int32_t attn_kernel, attn_tile, attn_par_min, head_dim;
     int32_t classifier_fmt;       /* the parent's TnHardwareProfile choice: */
     int32_t classifier_explicit;  /* the loader keeps or widens the head by it */
+    int32_t kv_type;              /* --kv-type: the modules read it (DvHost.kv_type) */
     /* The parent's Config as loaded, to check the child's load gives the
      * same model (a different file at the path between the two loads). */
     int32_t dim, n_layers, vocab_size;
@@ -142,8 +144,17 @@ typedef struct {
  * does, without its run state: the child needs only the weights. */
 /* The child's process-wide set-up, as the parent's main() did it: the
  * SIMD backend the parent runs (by name, as TN_FORCE_BACKEND), the
- * hardware profile and its classifier choice, the attention kernel. */
+ * hardware profile and its classifier choice, the attention kernel, and
+ * --kv-type, which a module's part_create and kv_bytes_per_pos read
+ * (Vulkan's 8-bit KV), so the parent's context sizing (the proxy asks the
+ * child) and the parts the child builds use the KV the flag asked for.
+ * The other KV options (--ctx-size, --kv-ram-fraction, --kv-offload)
+ * govern the parent's own memory. */
 static void iso_process_init(const IsoSpawn *sp) {
+    KVStrategyOptions kv;
+    memset(&kv, 0, sizeof(kv));
+    kv.kv_type = sp->kv_type;
+    kv_strategy_set_options(&kv);
     if (sp->simd[0]) setenv("TN_FORCE_BACKEND", sp->simd, 1);
     (void)tn_simd_init();
     unsetenv("TN_FORCE_BACKEND");
@@ -1491,6 +1502,7 @@ const DvBackendOps *dv_isolate_start(const char *name, const DvIsolateModel *m, 
     sp->attn_kernel = attn_kernel_get();
     sp->attn_tile = attn_tile_get();
     sp->attn_par_min = attn_parallel_min_ctx_get();
+    sp->kv_type = kv_strategy_kv_type();
     sp->head_dim = config_head_dim(m->cfg);
     sp->dim = m->cfg->dim;
     sp->n_layers = m->cfg->n_layers;

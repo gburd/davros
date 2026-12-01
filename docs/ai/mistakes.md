@@ -3,7 +3,20 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-11-30.
+> Last updated: 2026-12-01.
+
+### 2026-12-01 — --kv-type did not reach --isolate-engine's device process (w7-vk2 rebase)
+
+- ABI 11 hands `--kv-type` to a module through `DvHost.kv_type`, which reads the process-wide
+  KV options main() sets. --isolate-engine's device process is this binary re-exec'd: its
+  main() never parses the flags, and `IsoSpawn` carried the kernel choices but no KV options.
+  So under the flag a Vulkan part kept F16 KV (and the CPU test device F32) while
+  `/v1/config` said i8; the parent sized the context by the child's answer, so the two
+  agreed, and nothing failed. Fix: `IsoSpawn.kv_type`, set in the child by
+  `iso_process_init` before the module loads; `e2e_isolate_engine` checks the part shrinks
+  with `--kv-type i8` and, on a GPU, matches the in-process run.
+- Prevention: a new `DvHost` field (or anything a module reads from the host's globals) is
+  also set in `iso_process_init`; read `IsoSpawn` when adding one.
 
 ### 2026-12-01 — a kept-alive connection's second span took the first reply's status (w7-xtc rebase)
 
