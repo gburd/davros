@@ -128,6 +128,10 @@ against master's greedy text and with 4 concurrent requests, nothing more. The o
   reconnected and the conversation replayed (`--remote-retry-s`)
 - The fastest SIMD path picked at startup: AVX-512 VNNI, AVX-512, AVX-VNNI, AVX2, ARM NEON/dotprod
   or scalar
+- Mixture-of-experts models larger than RAM run on the CPU with `--expert-stream`: the routed
+  experts stay in the GGUF and are read into a bounded cache (`--expert-cache-mb`) as each token
+  picks them. Qwen3-235B-A22B Q2_K (85.7 GB) decodes at 1.8 tok/s on a 62 GB machine, and
+  Qwen3-30B-A3B in a 5 GiB memory limit at 5.5 tok/s, against 2.8 from the mapped file
 - A CPU thread pool that keeps its speed when another process shares a core: work is split
   into small chunks the free threads claim, so a thread that loses its core does not stall the
   step (86-93% of quiet speed with one busy core on floki, where a barrier pool keeps about 25%)

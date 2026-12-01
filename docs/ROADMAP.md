@@ -105,7 +105,7 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 | Tensor parallel, multi-GPU | Y | Y | Y | P | Y (CUDA, RDMA) | P (layers over up to 16 GPUs as a pipeline, one group each; tensor parallel on CUDA) | 5.6 |
 | Pipeline parallel across hosts, with recovery | Y | Y | Y | P (RPC) | Y (replays the prompt) | Y (reconnects and replays) | |
 | Layers split across CPU and GPU, both busy | N | N | N | P (run in turn) | N | P (`--placement`: pipeline or in turn, by a startup probe; the CPU part is the bottleneck on floki) | 5.4 |
-| MoE experts streamed from SSD | N | N | N | N (mmap) | Y | N | 5.8 |
+| MoE experts streamed from SSD | N | N | N | N (mmap) | Y | Y (CPU) | 5.8 |
 | NPU backends | P | Y (Ascend) | N | Y (CANN, OpenVINO, Hexagon) | N | P (Intel NPU through OpenVINO, prefill only) | 5.7 |
 | GPU backends | CUDA, ROCm, XPU, TPU | CUDA, ROCm, XPU, TPU, MPS | CUDA | CUDA, HIP, Metal, Vulkan, SYCL, … | Metal, CUDA, ROCm | Vulkan, CUDA, HIP (built, untested on AMD) | 5.2, 5.5 |
 | Real CPU inference | P | P (AMX) | N | Y | N (reference only) | Y | 3.2, 4 |
@@ -412,7 +412,8 @@ waits for the fix rather than building its own (decision log 2026-11-11).
 12. **Files and I/O through libxtc.** (**2026-11-22**: static assets, config saves (the
     `config` proc, no `g_save_lock`, `fdatasync` before the rename) and KV checkpoints use
     `xtc_fs`/`xtc_aio`; `make XTC_IO_BACKEND=uring` builds libxtc on io_uring, measured no
-    faster than epoll here. Open: prompt-cache snapshot files, SSD expert streaming; gaps in
+    faster than epoll here. SSD expert streaming reads on `xtc_aio` (2026-12-01, 5.8). Open:
+    prompt-cache snapshot files; direct reads (libxtc report 30); gaps in
     libxtc report 21.12.) Static assets, config saves, prompt-cache snapshots, the
     disk KV store (3.15) and SSD expert streaming (5.8) use `xtc_aio`, `xtc_fs` and
     `xtc_bdev`, so reads park a fiber instead of holding a blocking-pool thread. The epoll
@@ -985,12 +986,27 @@ and a placement planner decides which device runs which layers and which rows.
    flipping some near ties on 1.7B. Open: NPU decode, splitting a step's rows between NPU and CPU,
    a device floor above 32 rows, the planner choosing the NPU, Qwen3 (QK-norm), attention biases and YaRN in the graph, a cache
    size cap, the NPU on Linux.)
-8. **SSD expert streaming** (ds4 §4.1). Bounded cache of routed experts in RAM or VRAM;
-   misses read from the GGUF while the shared expert computes; layer N+1 prefetched while N
-   runs during prefill; a hotlist profile preloads the cache at start. Whole-layer prefetch is
-   an `xtc_aio` proc; decode-time misses go to a small read pool owned by the device thread,
-   because they must land inside the shared-expert compute window. Runs MoE models larger than
-   RAM. Needs 3.1 and the MoE split of 5.4. (L)
+8. **SSD expert streaming** (ds4 §4.1; **done 2026-12-01 on the CPU**,
+   [report](reports/ssd-experts-2026-11-30.md)). `--expert-stream`: the routed experts stay in
+   the GGUF and each layer's picks are read into a bounded RAM cache (CLOCK, pinned while in
+   use) by fibers on a private libxtc loop, each in `xtc_aio_pread`, with one `xtc_gate` per
+   slot that the forward pass waits on for at most 2 s before it serves the expert from the
+   mapping; the tensors every token reads are kept resident (mremap). `--expert-cache-mb`,
+   `--expert-prefetch on` (the next layer's router on this layer's input). Greedy text
+   unchanged. The reads are buffered until libxtc report 30 (O_DIRECT never set on
+   Linux/glibc) is fixed. With buffered reads, Qwen3-30B-A3B Q4_K_M in 5/7/11 GiB on floki:
+   5.5/7.5/13.8 tok/s against 2.8/5.5/7.0 mapped and 0.3/0.2/2.9 for llama.cpp `--repack 0`
+   (its default repack is OOM-killed below the model's size); a scratch libxtc with direct
+   reads was 13-29% faster again. Qwen3-235B-A22B Q2_K (85.7 GB on 62 GB RAM): 1.8 tok/s with
+   a 16 GiB cache and read-ahead, against 0.7-1.6 mapped and 0.4-0.5 for llama.cpp. CPU only,
+   one GGUF file: `--device` (and so `--isolate-engine`), `--fit`, `--imatrix-collect`,
+   `--remote-layers`, `--rpc-worker`, Hugging Face directories, Nemotron-H, a dense model and
+   `DAVROS_MOE_FUSED=0` are refused at start.
+   Open: direct reads (libxtc report 30) and the figures again with them; a VRAM cache beside
+   a GPU (ds4's CUDA path) and `--expert-stream` with `--device`; hotlists (a routing profile
+   preloads the cache); prefill reads sorted in file order; io_uring slower than the blocking
+   pool on btrfs over dm-crypt (libxtc gap); the ds4 comparison (ds4 streams only on Metal,
+   CUDA and ROCm, and only its own models). (L)
 9. **Model families**, CPU first and each with its reference vectors (1.8):
    - Llama 3.1–3.3 RoPE factors (done 2026-11-15), Mixtral and the generic MoE loader (done
      2026-11-16, `llama` arch), Mistral sliding window (B6), other MoE archs
