@@ -232,7 +232,7 @@
 ### 2026-11-30 — Tensor parallel in the CUDA module; N pipeline groups (wip/w7-tp)
 
 - What: `--tensor-parallel N` groups a `--device` list in runs of N; each run is one part made
-  by the new op `part_create_tp` (ABI 11, after `part_fixed_bytes`; also `tp_supported`,
+  by the new op `part_create_tp` (ABI 12, after `part_fixed_bytes`; also `tp_supported`,
   `tp_fixed_bytes`, `tp_kv_bytes_per_pos`). In cu_model.c a rank holds whole KV-head groups
   and FFN rows in 32s (`tp_shape`), weights sliced in GGUF blocks (`tp_slice`; K-quant column
   slices off 256 held as F16 for Q4_K/Q6_K, Q8_0 for Q5_K/Q3_K/Q2_K: `tp_slice_type`); `tp_out` all-reduces after wo and w2 with
@@ -313,16 +313,16 @@
 
 ### 2026-11-29 — Device-list context from exact part bytes (wip/w7-tp)
 
-- What: backend op `part_fixed_bytes` (ABI 11, appended last), implemented by the CUDA module
+- What: backend op `part_fixed_bytes` (ABI 12, appended last), implemented by the CUDA module
   from the upload's own size functions (`plain_bytes`, `tr_layout`); `device_multi.c` rooms are
   free memory less 512 MiB for such a backend (85% otherwise), `layers_cap` and `fit_ctx` count
   part bytes, the measured split lowers its probe context until the caps hold the model, and
   `placement_fit_ctx` takes the largest multiple of 256 that fits.
 - Why: the 72B over four T4s got 256 tokens a request (mistakes 2026-11-29).
-- Affected: backend.h (ABI 11), every ops table, cu_model.c, device_multi.c,
+- Affected: backend.h (ABI 12), every ops table, cu_model.c, device_multi.c,
   placement.c; tests test_placement (test_context_72b), test_cu_model (part 12).
-- Merge note: w7-place also appends an op as ABI 11; whichever merges second renumbers to 12
-  (the number is only `DV_BACKEND_ABI` in backend.h).
+- Merge note: rebased over w7-vk's ABI 11 (`DvHost.kv_type`, no ops), so this op and the four
+  tensor-parallel ops are ABI 12; w7-place's op follows as 13.
 
 ### 2026-11-27 — Windows beyond the build: every test, e2e under Git Bash, ARM64 NEON (wip/w5-win)
 

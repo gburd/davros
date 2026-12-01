@@ -175,8 +175,8 @@ static const DvBackendOps *check_module(void *h, const char *path, char *err, si
         return NULL;
     }
     /* An older table in DV_BACKEND_ABI_MIN .. DV_BACKEND_ABI is shorter,
-     * or as long when the bumps since grew only DvHost (ABI 11): its
-     * missing ops read as absent (dv_op_has). */
+     * or as long when the bumps since grew only DvHost (an ABI 10 table
+     * under ABI 11): its missing ops read as absent (dv_op_has). */
     int abi_ok = ops->abi >= DV_BACKEND_ABI_MIN && ops->abi <= DV_BACKEND_ABI;
     int size_ok = ops->abi == DV_BACKEND_ABI ? ops->size == sizeof(DvBackendOps)
                 : ops->size >= DV_BACKEND_OPS_MIN_SIZE && ops->size <= sizeof(DvBackendOps);

@@ -17,7 +17,11 @@
  *         build, which is the reason the host must report;
  *   prev: built for DV_BACKEND_ABI - 1 with a table as long as this
  *         host's, as a module of an ABI whose successor grew only DvHost
- *         (ABI 10 against 11) has; its entry accepts the newer host.
+ *         (ABI 10 against 11) has; its entry accepts the newer host;
+ *   abi11: an ABI 11 module (DvHost.kv_type, a table that ends at
+ *         prefill_end): its entry refuses a host without kv_type, and its
+ *         part_fixed_bytes and tensor-parallel slots hold ops past the
+ *         table's size, which the host must not see.
  * The size, id and ok modules check the host the way a real module does
  * (dv_host_refused).
  */
@@ -31,6 +35,7 @@
 #define FAKE_old  5
 #define FAKE_oldid 6
 #define FAKE_prev 7
+#define FAKE_abi11 8
 
 #if FAKE_KIND == FAKE_abi
 static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI + 1, .name = "fakeabi" };
@@ -46,6 +51,27 @@ static const DvBackendOps g_ops = { .size = (uint32_t)DV_BACKEND_OPS_MIN_SIZE, .
 #elif FAKE_KIND == FAKE_prev
 static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI - 1,
                                     .name = "fakeprev" };
+#elif FAKE_KIND == FAKE_abi11
+static size_t past_fixed(const DvDevice *d, const Config *c, const TransformerWeights *w,
+                         const DvPartSpec *s) {
+    (void)d; (void)c; (void)w; (void)s;
+    return 12345;
+}
+static const char *past_tp(const Config *c, const TransformerWeights *w, const MoEConfig *mc,
+                           int n) {
+    (void)c; (void)w; (void)mc; (void)n;
+    return NULL;
+}
+static DvPart *past_tp_create(DvDevice *const *d, int n, const Config *c,
+                              const TransformerWeights *w, const DvPartSpec *s, char *err,
+                              size_t cap) {
+    (void)d; (void)n; (void)c; (void)w; (void)s; (void)err; (void)cap;
+    return NULL;
+}
+static const DvBackendOps g_ops = {
+    .size = (uint32_t)offsetof(DvBackendOps, part_fixed_bytes), .abi = 11, .name = "fakeabi11",
+    .part_fixed_bytes = past_fixed, .tp_supported = past_tp, .part_create_tp = past_tp_create,
+};
 #else
 static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI, .name = "fake" };
 #endif
@@ -87,6 +113,14 @@ const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi, char 
     if (abi < DV_BACKEND_ABI - 1 || !host || host->abi < DV_BACKEND_ABI - 1) {
         snprintf(err, err_cap, "built for backend ABI %d, this davros has %u", DV_BACKEND_ABI - 1,
                  (unsigned)abi);
+        return NULL;
+    }
+    (void)mine;
+    return &g_ops;
+#elif FAKE_KIND == FAKE_abi11
+    /* ABI 11's dv_host_refused, and the field it was built for. */
+    if (abi < 11 || !host || host->abi < 11 || !host->kv_type) {
+        snprintf(err, err_cap, "built for backend ABI 11, this davros has %u", (unsigned)abi);
         return NULL;
     }
     (void)mine;

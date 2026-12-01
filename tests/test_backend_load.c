@@ -11,7 +11,9 @@
  * naming what differs, and one built with this tree (davros-fakeok.so)
  * loads, as does one of the oldest ABI the host loads (davros-fakeold.so,
  * its missing ops absent), and one of the previous ABI with a table as
- * long as this host's (davros-fakeprev.so); one of that ABI from another build
+ * long as this host's (davros-fakeprev.so), and one of ABI 11 without the
+ * tensor-parallel ops (davros-fakeabi11.so, the ops past its table
+ * absent); one of that ABI from another build
  * (davros-fakeoldid.so) is refused naming the build. The search skips relative DAVROS_BACKEND_PATH entries and goes on
  * past a module that does not load or refuses the host. With a model (DAVROS_TEST_MODEL or
  * models/smollm2-q8_0.gguf), a CPU part holding every layer gives the bits
@@ -107,7 +109,7 @@ static void test_loader(void) {
                     !dv_op_has(old, part_create_tp),
                 "its table ends before the part_fixed_bytes and tensor-parallel ops");
     /* A module of the previous ABI whose table is as long as this host's
-     * (ABI 11 grew only DvHost, so an ABI 10 module's table is): it
+     * (as an ABI 10 module's was under ABI 11, which grew only DvHost): it
      * accepts this host and loads. */
     err[0] = '\0';
     const DvBackendOps *prev = dv_backend_load("fakeprev", err, sizeof(err));
@@ -115,6 +117,17 @@ static void test_loader(void) {
                 prev->size == sizeof(DvBackendOps),
                 "a module of the previous ABI with a full-length table loads");
     if (!prev) printf("  previous ABI, full table: %s\n", err);
+    /* An ABI 11 module (kv_type, no tensor-parallel ops) gets a host with
+     * kv_type, and the ops past its table read as absent, so its devices
+     * never form a tensor-parallel group (cli/device_multi.c). */
+    err[0] = '\0';
+    const DvBackendOps *a11 = dv_backend_load("fakeabi11", err, sizeof(err));
+    TEST_ASSERT(a11 != NULL && a11->abi == 11, "an ABI 11 module loads");
+    if (!a11) printf("  ABI 11: %s\n", err);
+    TEST_ASSERT(a11 && !dv_op_has(a11, part_fixed_bytes) && !dv_op_has(a11, tp_supported) &&
+                    !dv_op_has(a11, part_create_tp) && !dv_op_has(a11, tp_fixed_bytes) &&
+                    !dv_op_has(a11, tp_kv_bytes_per_pos),
+                "its part_fixed_bytes and tensor-parallel ops past its table are absent");
     /* One of that ABI from another build refuses both offers; the reason
      * reported is the build, not "built for backend ABI <min>". */
     err[0] = '\0';

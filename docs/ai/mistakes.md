@@ -299,7 +299,7 @@
   counted), so the estimate was too low, not too high. The cap came from the 15% margin (2.3 GB a
   T4), the classifier counted at 2.5 GB where its Q6_K takes 1.02 GB, and the halving. At 22
   layers device 0 really was nearly full (14.58 of 15 GB).
-- Fix: backend op `part_fixed_bytes` (ABI 11) returns a CUDA part's bytes from the same size
+- Fix: backend op `part_fixed_bytes` (ABI 12) returns a CUDA part's bytes from the same size
   functions the upload uses (test_cu_model part 12: equal to the bytes the part asks for, on
   Q8_0, Q4_K_M and Qwen2.5; see 2026-11-30 for what the device gives); the room is free memory less 512 MiB; the context is the largest
   multiple of 256 that fits every device (`placement_fit_ctx`); a split that cannot hold 256 is

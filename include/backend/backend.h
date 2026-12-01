@@ -285,11 +285,12 @@ typedef struct DvBackendOps {
      * as the device stores them, norms, scratch for max_rows rows, the
      * classifier on the last part. 0 when the backend cannot say; the
      * caller then estimates from the file. What a caller sizes the
-     * context by (cli/device_multi.c). NULL in backends without it. */
+     * context by (cli/device_multi.c). NULL in backends without it.
+     * ABI 12. */
     size_t (*part_fixed_bytes)(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
                                const DvPartSpec *spec);
 
-    /* Tensor parallel (ABI 11, ROADMAP 5.6; NULL in backends without it;
+    /* Tensor parallel (ABI 12, ROADMAP 5.6; NULL in backends without it;
      * n is 2 to DV_TP_MAX):
      * layers [spec->l0, spec->l1) over the n devices d[0..n-1] of this
      * backend as one part, each layer's attention heads and FFN rows split
