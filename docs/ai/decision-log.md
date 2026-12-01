@@ -4,6 +4,18 @@
 > Read at session start. Last updated: 2026-11-30. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
 
+### 2026-12-01 — Encrypted inference under FHE is on the plan (owner)
+
+- davros plans serving on fully homomorphically encrypted tokens (ROADMAP Stage 6), in the shape
+  of Belfort's Bel-0: the client encrypts token ids under CKKS, the server runs the model and the
+  choice of the next token on ciphertexts and returns encrypted tokens, and the server never holds
+  a decryption key. A separate path, opt-in per model, for dense models (MoE routing would leak or
+  run every expert); plaintext serving is unchanged. It gives confidentiality, not integrity: a
+  proof that the server ran the stated model is a later research item. The FHE library goes in a
+  dlopen module so the main binary carries no FHE code or licence; the open candidates are
+  FIDESlib, Cheddar, HEonGPU (CUDA) and Poulpy (CUDA, HIP, Vulkan), with OpenFHE for the client
+  and CPU (docs/research/encrypted-inference.md).
+
 ### 2026-12-01 — `--isolate-engine` implies `--placement single` (owner)
 
 - Under `--placement auto` a host whose CPU beat the GPU in the start-up probe (an AMX Xeon) served

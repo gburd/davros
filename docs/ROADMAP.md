@@ -29,7 +29,7 @@ The comparison set is vLLM, SGLang, TensorRT-LLM, LMDeploy, Ollama/llama.cpp, na
 ds4 (DwarfStar). Section [Where davros stands](#where-davros-stands-2026-11-27) holds the
 feature matrix, the measured numbers and the models davros cannot run yet.
 
-The detail is in six reports:
+The detail is in seven reports:
 
 | Report | Covers |
 |---|---|
@@ -38,6 +38,7 @@ The detail is in six reports:
 | [docs/research/ds4-dwarfstar.md](research/ds4-dwarfstar.md) (2026-11-15) | ds4 (DwarfStar): the models it runs and the ones it cannot, backends, SSD expert streaming, disk KV checkpoints, tensor and pipeline parallel across hosts, speculative decoding, server model; what davros should take from it (§7) |
 | [docs/design/libxtc-architecture.md](design/libxtc-architecture.md) | davros's threads and locks; which libxtc primitives apply; supervision tree, messages, request lifecycle; build integration; phases P0–P6 |
 | [docs/research/models-and-accelerators.md](research/models-and-accelerators.md) | model support verified from code and against llama.cpp; building blocks B1–B23 per model family; GPU/NPU APIs and how their completions reach an event loop; backend vtable; placement policy (§4.3) |
+| [docs/research/encrypted-inference.md](research/encrypted-inference.md) (2026-12-01) | FHE building blocks for serving on encrypted tokens: Belfort's Bel-0, CKKS libraries with bootstrapping and their licences and GPU support, open FHE transformer work, encrypted sampling, evaluation key size, the threat model (what leaks, key-recovery attacks, integrity), MoE under FHE (Stage 6) |
 | [docs/research/portability-audit.md](research/portability-audit.md) | every non-portable construct, per platform; libxtc coverage; SIMD matrix; build and CI plan; porting phases (§5) |
 
 ## Where davros stands (2026-11-27)
@@ -115,6 +116,7 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 | Bounded queue, connection cap, slow-client isolation | P | P | P | P | N | Y | |
 | Capability eval harness | P (lm-eval) | P | P | P (perplexity) | Y | P (perplexity, golden) | 1.8 |
 | Activation steering | N | N | N | Y (control vectors) | Y | Y (control vectors, CPU) | 3.16 |
+| Encrypted inference (FHE: requests the server cannot read) | N | N | N | N | N | N | 6 |
 
 ### Models davros cannot run yet
 
@@ -183,6 +185,7 @@ it. "Not planned" is a decision, not a gap in this list.
 | `davros eval` (capability regression harness); context-length speed sweep | 1.8, 1.9 |
 | A routing-fixed MoE measurement; MoE priors fitted per model (`--fit-measure` and MoE in `--fit` done 2026-11-26) | 5.17 |
 | `--isolate-engine` (GPU driver in a child process) | 2.14 (libxtc report 21.5) |
+| Encrypted inference (FHE): requests, activations and answers the server cannot read | Stage 6 |
 | Image generation; prefill/decode disaggregation across machines; TPUs; expert parallel | not planned |
 
 ## Done
@@ -258,6 +261,8 @@ After it, the order follows the measured gaps.
    pool's idle time between 128-row dispatches (an xtc_par A/B), and NEON for the quants not yet
    covered (Q4_0, Q5_0, IQ*).
 8. **Platforms** (Stage 4), starting with CI on Codeberg.
+9. **Encrypted inference** (Stage 6, owner 2026-12-01): the design note and the FHE library
+   choice (6.0, 6.1) first, then correctness on the CPU (6.4) before any rented GPU time.
 
 ### Benchmark hosts
 
@@ -1122,6 +1127,118 @@ reports: [A10G 2026-11-12](reports/serve-gpu-a10g-2026-11-12.md),
 [L4 2026-11-15](reports/serve-l4-2026-11-15.md). Hosts: floki (RTX 3070 Ti, Iris Xe), arnold
 (GTX 1050 Ti on NVK, UHD 630), nuc (Radeon Vega M), wixi (Lunar Lake Arc and NPU, under WSL),
 EC2 g5/g6.
+
+### Stage 6: Encrypted inference (FHE)
+
+Owner direction, 2026-12-01: davros serves a model on fully homomorphically encrypted tokens, so
+that neither the host, its operator nor anyone who compromises it can read a request, its
+activations or its answer. This is the model of Belfort's Bel-0: the client encrypts token ids under
+CKKS, the server runs every layer and the choice of the next token on ciphertexts and streams back
+encrypted tokens, and the server never holds a decryption key. TLS stays on for transport. The
+building blocks, what they cost and what is open, with sources:
+[docs/research/encrypted-inference.md](research/encrypted-inference.md).
+
+Bel-0 runs Llama 3.1 8B at 4.8 s to the first token (128-token prompt) and 1.7 tok/s on 8x B200,
+choosing a different token from a float64 reference in 0.028% of positions, all near-ties. Its
+limits: 513 tokens per request, one prompt per conversation, one user at a time, about 45 GB of
+evaluation keys per secret key, and about 2,000x fewer tokens per dollar than plaintext. Its GPU
+library is closed. The open state of the art is far behind it: Cerium (Apache-2.0) encrypts Llama
+3.1 8B's prefill in 43 s on 8x B200 and runs the head and the token choice in plaintext; Sylph
+(20 s to the first token, 12 s a token on 4x B200) runs on a proprietary library with no code.
+
+What FHE hides, and what it does not:
+
+- Hidden: the prompt, the activations, the KV cache, the logits, the sampled tokens and the answer;
+  the computation does not depend on the data, so the server's side channels reveal nothing.
+- Not hidden: that a request was made, when and from where, its ciphertext size (the prompt's
+  token count unless padded), how many tokens were generated (unless fixed), and which model and
+  key set ran.
+- Not guaranteed: that the server ran the model it claims (confidentiality, not integrity; no
+  LLM-scale proof of a CKKS computation has been published).
+- The server is the adversary that CKKS key-recovery attacks model (Li and Micciancio, EUROCRYPT
+  2021; ePrint 2026/2490 recovers the key from a client's 1-bit valid/invalid reactions). So the
+  client decodes only token ids, applies noise flooding at decryption, sends no decrypted value
+  back, uses a fixed output length rather than stopping at end-of-sequence, and rotates its key.
+- No MoE: routing depends on the data, and no published work routes experts under
+  non-interactive FHE. Stage 6 is for dense models.
+
+Encrypted requests are a separate path, opt-in per model; plaintext serving must not regress.
+Correctness first, on the CPU and a small model, judged against a float64 plaintext reference by
+`davros eval`; then the GPU for speed; then an 8B-class model. Each item keeps the definition of
+done.
+
+0. **Design note and threat model** (`docs/design/encrypted-inference.md`): what the server learns
+   and does not; the client contract (key generation and storage on the client, evaluation keys
+   uploaded once, fixed output length, noise flooding at decryption, no decrypted values sent back,
+   key rotation); what davros refuses for an encrypted request (prefix and disk KV caches, KV
+   events, request body logging, grammar, JSON and regex constraints, logit bias and penalties,
+   speculative decoding, `n` and `best_of`, MoE models, LoRA per request); how logs, metrics, crash
+   dumps and the `/debug` endpoints stay content-free; the scheme (CKKS, and whether a switch to
+   TFHE pays for the argmax); how the token embedding is formed (an encrypted one-hot or embedding
+   row from the client, or a server-side gather). (S)
+1. **FHE library evaluation and choice.** FIDESlib (MIT, CUDA, with OpenFHE as the client and CPU
+   library), Cheddar (MIT, CUDA, 32-bit words), HEonGPU (Apache-2.0, CUDA) and Poulpy (Rust,
+   Apache-2.0; CUDA, HIP, Metal and Vulkan) behind a thin C shim each, none having a C API.
+   Measured at 128-bit security by the lattice estimator, on the CPU and on CUDA: bootstrapping,
+   ciphertext x plaintext and ciphertext x ciphertext matmul, rotations, and evaluation key size
+   with and without hierarchical rotation keys (ePrint 2022/532: a client upload of 115.7 GB cut to
+   2.91 GB). The choice and its reasons go in the decision log; gaps are filed upstream. (M)
+2. **The encrypted request protocol and a reference client.** `POST /v1/fhe/keys` registers a
+   client's evaluation keys (tens of GB, uploaded once, resumable, stored on disk under a key id;
+   the server never holds a secret key). `POST /v1/fhe/completions` takes the model, the key id,
+   the ciphertexts of the prompt's token ids (optionally padded to a bucket), a fixed output length
+   and public sampling settings, and streams encrypted tokens back over SSE. `davros fhe-client`
+   and a small C library generate keys, tokenize with the model's own tokenizer, encrypt, decrypt
+   with noise flooding and detokenize, and run on a machine apart from the server. (M)
+3. **The FHE backend module** (`davros-fhe.so`, loaded as `davros-cuda.so` is, so the main binary
+   carries no FHE code or licence): the chosen library behind the backend ABI, with new ops for an
+   encrypted part (encode the plaintext weights once into the kernels' packing, run a layer on
+   ciphertexts, bootstrap). Packed weights are cached on disk keyed by model content and FHE
+   parameters, as the fit cache is (Sylph measured 13 GiB of 16-bit weights at 52-58 GiB
+   packed). (L)
+4. **Encrypted transformer on the CPU, small dense model first** (SmolLM2-135M, then Qwen2.5-0.5B or
+   Llama-3.2-1B): ciphertext x plaintext matmul packed to minimize rotations (projections, FFN,
+   output head); ciphertext x ciphertext attention over an encrypted KV cache (prefill batched,
+   decode one row against the cache); RoPE as plaintext rotations; polynomial approximations of
+   RMSNorm's inverse square root, softmax and SiLU/SwiGLU, each fitted per layer to the ranges the
+   model produces, which davros measures with its own activation statistics (`--imatrix-collect`
+   walks every layer); bootstrap placement planned per layer. Target: the same greedy token as the
+   plaintext model in at least 99.9% of positions on davros's eval set (Bel-0: 99.972%), every
+   disagreement a near-tie. (L)
+5. **Encrypted token choice on the server**: greedy argmax over the vocabulary, then temperature
+   and top-k/top-p (Cutmax, arXiv 2509.08383; Tyche, ePrint 2024/1087), the sampled token fed back
+   as a ciphertext so the client never round-trips per token. An interim mode returns encrypted
+   logits each step for the client to sample (simpler; megabytes a token, and it shows the client
+   the logits). The only published cost over Llama 3's vocabulary is 2.5 s a token on one GPU
+   (NEXUS's argmax as reused in MOAI). (L)
+6. **The FHE backend on CUDA**, then HIP and Vulkan if Poulpy proves out: bootstrapping and the NTT
+   on the GPU, ciphertexts and evaluation keys resident in VRAM, and one encrypted part split over
+   several GPUs with davros's tensor parallel (5.6). Targets: first Cerium's and Sylph's numbers on
+   rented hardware (g6e or p5 on hound), then Bel-0's (under 5 s to the first token for 128 tokens,
+   about 2 tok/s on 8 B200-class GPUs). Each 8-GPU round is planned and approved by the owner first:
+   it is the costliest hardware this project uses. (L)
+7. **8B-class model** (Llama 3.1 8B, as Bel-0, for a like-for-like comparison), then longer context
+   (several ciphertexts for the prompt and the KV cache), multi-turn (the client resends the
+   history, or the server keeps the encrypted KV cache under the key id), and several users per GPU
+   (evaluation keys resident or paged from disk). (L)
+8. **Serving encrypted requests**: a separate queue (a request's cost is known from its lengths,
+   not its content); quotas and rate limits per key id; evaluation keys paged between disk, RAM
+   and VRAM; the step watchdog and engine restart with steps of seconds to minutes; metrics that
+   count requests and ciphertext bytes and never content; `--isolate-engine` for the FHE module as
+   for any GPU module. (M)
+9. **FHE-friendly models** (research, after 7): an open model rebuilt with polynomial activations
+   and normalization in fewer, wider layers (Belfort's Bel-1 direction; Powerformer; the
+   encryption-friendly architecture, arXiv 2410.02486), by distillation or fine-tuning or from
+   published checkpoints, served by the same module. (L)
+10. **Integrity** (research; tracked, not scheduled): a way for the client to check that the server
+    ran the stated model, by verifiable CKKS (ePrint 2025/286) or attestation alongside FHE.
+
+Order: 6.0 and 6.1 first (about a week: the design note, the library measurements and the
+choice); then 6.2 and 6.3 alongside 6.4, where correctness on the CPU is settled; then 6.5, 6.6 for
+speed and 6.7 for scale; 6.8 after the first working model; 6.9 and 6.10 are research.
+
+Not planned in Stage 6: MoE models under encryption, grammar-constrained or tool-calling output
+under encryption, speculative decoding, prefix caching across requests.
 
 ### Requests to libxtc (scope §4.11)
 
