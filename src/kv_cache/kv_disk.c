@@ -78,6 +78,7 @@ struct KvDisk {
     uint64_t    tmp_bytes;   /* temp files of the last scan: writes in flight or orphans */
     int64_t     dir_mtime;   /* when the index was scanned; -1: never */
     KvDiskStats st;
+    unsigned long long gen;  /* bumped whenever the index changes (kv_disk_generation) */
 };
 
 /* ── hashing ─────────────────────────────────────────────────────────── */
@@ -251,6 +252,7 @@ static void entry_free(KvDiskEntry *e) {
 static void index_clear(KvDisk *d) {
     for (int i = 0; i < d->n; i++) entry_free(&d->e[i]);
     d->n = 0;
+    d->gen++;
 }
 
 static int index_push(KvDisk *d, const KvDiskEntry *e) {
@@ -262,6 +264,7 @@ static int index_push(KvDisk *d, const KvDiskEntry *e) {
         d->cap = nc;
     }
     d->e[d->n++] = *e;
+    d->gen++;
     return 0;
 }
 
@@ -461,6 +464,7 @@ static void remove_at(KvDisk *d, int i) {
     entry_free(&d->e[i]);
     d->e[i] = d->e[d->n - 1];
     d->n--;
+    d->gen++;
 }
 
 /* The entry to evict other than the file named keep (NULL: none): the
@@ -573,7 +577,12 @@ int kv_disk_put(KvDisk *d, const KvDiskCkpt *c, int64_t now_s) {
     char name[32];
     ckpt_name(d, c, name, sizeof(name));
     for (int i = 0; i < d->n; i++)   /* the same key: replaced by the rename */
-        if (strcmp(d->e[i].name, name) == 0) { entry_free(&d->e[i]); d->e[i] = d->e[--d->n]; break; }
+        if (strcmp(d->e[i].name, name) == 0) {
+            entry_free(&d->e[i]);
+            d->e[i] = d->e[--d->n];
+            d->gen++;
+            break;
+        }
     XTC_INJECTION_POINT("davros.kv_disk.put");   /* tests: another store writes meanwhile */
     if (write_file(d, c, name, now_s) != 0) return -1;
     d->st.writes++;
@@ -635,6 +644,7 @@ int kv_disk_load(KvDisk *d, int id, int n, float **kv, int64_t now_s) {
     if (open_regular(path, 1, &fd) != 0) {
         entry_free(e);
         d->e[id] = d->e[--d->n];
+        d->gen++;
         return -1;
     }
     float *buf = (float *)malloc((size_t)upto * bpp);
@@ -652,11 +662,20 @@ int kv_disk_load(KvDisk *d, int id, int n, float **kv, int64_t now_s) {
         snprintf(name, sizeof(name), "%s", e->name);
         entry_free(e);
         d->e[id] = d->e[--d->n];
+        d->gen++;
         drop_file(d, name, "its KV does not match its checksum");
         return -1;
     }
     *kv = buf;
     return 0;
+}
+
+unsigned long long kv_disk_generation(const KvDisk *d) { return d ? d->gen : 0; }
+
+void kv_disk_each(const KvDisk *d, KvDiskEntryFn fn, void *ud) {
+    for (int i = 0; d && i < d->n; i++)
+        if (d->e[i].model_key == d->m.key && d->e[i].tokens)
+            fn(ud, d->e[i].tokens, d->e[i].n_tokens, d->e[i].kv_key);
 }
 
 void kv_disk_stats(const KvDisk *d, KvDiskStats *st) {

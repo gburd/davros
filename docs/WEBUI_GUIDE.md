@@ -492,7 +492,13 @@ stores and keeps its session on one engine with `--engines N`. Without the paged
 keeps instead: each request slot's KV and each prompt snapshot, as full blocks of 16 tokens
 hashed the same way, so a block two of them hold is stored once and removed when the last one
 lets it go; such events carry no `session_id`. `medium` is `"GPU"` for an engine whose KV is held
-by GPU parts (`--device`), `"CPU"` otherwise. Behind `--api-key` like the other routes. At most 8 streams run at once (a router needs one or two); the
+by GPU parts (`--device`), `"CPU"` otherwise. With `--kv-disk-dir` the disk checkpoints are a
+tier of their own, `medium` `"STORAGE"` (as vLLM's offloaded blocks), in batches of
+`data_parallel_rank` 0 and in the snapshot's `"storage"` list: each checkpoint of this model as
+its chained full blocks, the same hashes as the same prompt in memory, stored when it is written
+or found at startup and removed when it is replaced or evicted. A checkpoint another server wrote
+under a LoRA adapter or a `cache_salt` is left out (its hashes depend on what this server does
+not know). Behind `--api-key` like the other routes. At most 8 streams run at once (a router needs one or two); the
 next gets `503`. Hashes and `lora_id` are unsigned 64-bit integers: decode them as such (not as
 JavaScript numbers or doubles, which round them above 2^53 so a `BlockRemoved` no longer matches its
 `BlockStored`). `token_ids` decode to the prompt text, and the stream is open to every holder of the

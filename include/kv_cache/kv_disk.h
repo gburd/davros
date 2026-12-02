@@ -113,6 +113,15 @@ int  kv_disk_load(KvDisk *d, int id, int n, float **kv, int64_t now_s);
 
 void kv_disk_stats(const KvDisk *d, KvDiskStats *st);
 
+/* Calls fn for each checkpoint of this model in the index, as of the
+ * last scan (any order): its tokens and kv_key. */
+typedef void (*KvDiskEntryFn)(void *ud, const int *tokens, int n, uint64_t kv_key);
+void kv_disk_each(const KvDisk *d, KvDiskEntryFn fn, void *ud);
+
+/* A number that changes whenever the index (what kv_disk_each lists) may
+ * have changed: a scan, a write, a removal. */
+unsigned long long kv_disk_generation(const KvDisk *d);
+
 /* Payload rows to and from a RunState's generic F32 KV cache (contiguous
  * or paged: kv_row), positions [from, to): gather fills kv (positions
  * [0, to - from) of the payload), scatter writes them back. */

@@ -35,7 +35,7 @@ typedef struct { long long seq; char *sse; size_t len; } Kept;
 struct KvEvents {
     pthread_mutex_t mu;
     int        n_engines, block_size;
-    Engine    *eng;
+    Engine    *eng;              /* [n_engines + 1]: the last is KV_EVENTS_STORAGE */
     Kept       ring[KV_EVENTS_KEEP];
     int        head, n;          /* ring: oldest at head */
     size_t     kept_bytes;       /* sum of the ring's len */
@@ -121,22 +121,28 @@ static void held_clear(Engine *e) {
 KvEvents *kv_events_new(int n_engines, int block_size, long long seq_base) {
     KvEvents *h = (KvEvents *)calloc(1, sizeof(*h));
     if (!h) return NULL;
-    h->eng = (Engine *)calloc((size_t)(n_engines > 0 ? n_engines : 1), sizeof(Engine));
-    if (!h->eng) { free(h); return NULL; }
     h->n_engines = n_engines > 0 ? n_engines : 1;
+    h->eng = (Engine *)calloc((size_t)h->n_engines + 1, sizeof(Engine));
+    if (!h->eng) { free(h); return NULL; }
     h->block_size = block_size;
     h->base = h->seq = seq_base > 0 ? seq_base : 0;
-    for (int k = 0; k < h->n_engines; k++) {
+    for (int k = 0; k <= h->n_engines; k++) {
         jb_init(&h->eng[k].batch);
-        h->eng[k].medium = "CPU";
+        h->eng[k].medium = k < h->n_engines ? "CPU" : "STORAGE";
     }
     pthread_mutex_init(&h->mu, NULL);
     return h;
 }
 
+/* engine's slot in h->eng (KV_EVENTS_STORAGE: the last), -1 for none. */
+static int eng_index(const KvEvents *h, int engine) {
+    if (engine == KV_EVENTS_STORAGE) return h->n_engines;
+    return engine >= 0 && engine < h->n_engines ? engine : -1;
+}
+
 void kv_events_free(KvEvents *h) {
     if (!h) return;
-    for (int k = 0; k < h->n_engines; k++) {
+    for (int k = 0; k <= h->n_engines; k++) {
         free(h->eng[k].t);
         jb_free(&h->eng[k].batch);
     }
@@ -160,9 +166,10 @@ static void jb_u64(JsonBuf *jb, uint64_t v) {
 }
 
 void kv_events_add(KvEvents *h, int engine, const KvPoolEvent *e, const int *tokens) {
-    if (!h || engine < 0 || engine >= h->n_engines) return;
+    const int x = h ? eng_index(h, engine) : -1;
+    if (x < 0) return;
     hub_lock(h);
-    Engine *g = &h->eng[engine];
+    Engine *g = &h->eng[x];
     JsonBuf *jb = &g->batch;
     if (g->n_batch++) jb_raw(jb, ",");
     if (e->kind == KV_EVENT_STORED) {
@@ -194,9 +201,10 @@ void kv_events_add(KvEvents *h, int engine, const KvPoolEvent *e, const int *tok
 }
 
 void kv_events_commit(KvEvents *h, int engine, long long lost) {
-    if (!h || engine < 0 || engine >= h->n_engines) return;
+    const int x = h ? eng_index(h, engine) : -1;
+    if (x < 0) return;
     hub_lock(h);
-    Engine *g = &h->eng[engine];
+    Engine *g = &h->eng[x];
     int dropped = lost > g->lost;
     g->lost = lost;
     if (g->n_batch == 0 && !dropped) { hub_unlock(h); return; }
@@ -215,7 +223,7 @@ void kv_events_commit(KvEvents *h, int engine, long long lost) {
     char ts[32];
     snprintf(ts, sizeof(ts), "%.6f", (double)xtc_clock_real() / 1e9);
     jb_raw(&jb, ",\"ts\":"); jb_raw(&jb, ts);
-    jb_raw(&jb, ",\"data_parallel_rank\":"); jb_int(&jb, engine);
+    jb_raw(&jb, ",\"data_parallel_rank\":"); jb_int(&jb, x < h->n_engines ? x : 0);
     /* The pool's own ring wrapped before the engine drained it: the
      * events in between are gone, and a router must re-read the snapshot. */
     if (dropped) jb_raw(&jb, ",\"lost\":true");
@@ -308,6 +316,23 @@ size_t kv_events_table_slots(KvEvents *h, int engine) {
     return n;
 }
 
+/* An engine's held blocks as [[hash, parent | null, lora | null], ...]. */
+static void held_json(JsonBuf *jb, const Engine *g) {
+    jb_raw(jb, "[");
+    int any = 0;
+    for (size_t i = 0; i < g->cap; i++) {
+        const Held *b = &g->t[i];
+        if (b->hash < 2) continue;
+        if (any++) jb_raw(jb, ",");
+        jb_raw(jb, "["); jb_u64(jb, b->hash); jb_raw(jb, ",");
+        if (b->parent) jb_u64(jb, b->parent); else jb_raw(jb, "null");
+        jb_raw(jb, ",");
+        if (b->lora) jb_u64(jb, b->lora); else jb_raw(jb, "null");
+        jb_raw(jb, "]");
+    }
+    jb_raw(jb, "]");
+}
+
 char *kv_events_snapshot(KvEvents *h) {
     JsonBuf jb;
     jb_init(&jb);
@@ -316,24 +341,15 @@ char *kv_events_snapshot(KvEvents *h) {
     jb_raw(&jb, ",\"block_size\":"); jb_int(&jb, h->block_size);
     jb_raw(&jb, ",\"engines\":[");
     for (int k = 0; k < h->n_engines; k++) {
-        const Engine *g = &h->eng[k];
         if (k) jb_raw(&jb, ",");
         jb_raw(&jb, "{\"engine\":"); jb_int(&jb, k);
-        jb_raw(&jb, ",\"blocks\":[");
-        int any = 0;
-        for (size_t i = 0; i < g->cap; i++) {
-            const Held *b = &g->t[i];
-            if (b->hash < 2) continue;
-            if (any++) jb_raw(&jb, ",");
-            jb_raw(&jb, "["); jb_u64(&jb, b->hash); jb_raw(&jb, ",");
-            if (b->parent) jb_u64(&jb, b->parent); else jb_raw(&jb, "null");
-            jb_raw(&jb, ",");
-            if (b->lora) jb_u64(&jb, b->lora); else jb_raw(&jb, "null");
-            jb_raw(&jb, "]");
-        }
-        jb_raw(&jb, "]}");
+        jb_raw(&jb, ",\"blocks\":");
+        held_json(&jb, &h->eng[k]);
+        jb_raw(&jb, "}");
     }
-    jb_raw(&jb, "]}");
+    jb_raw(&jb, "],\"storage\":");
+    held_json(&jb, &h->eng[h->n_engines]);
+    jb_raw(&jb, "}");
     hub_unlock(h);
     return jb_finish(&jb);
 }

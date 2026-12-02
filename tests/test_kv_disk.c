@@ -640,6 +640,47 @@ static void test_inflight_cap(void) {
     kvstore_fini(&k);
 }
 
+/* What --kv-events reads (kvstore_events): kv_disk_each lists this
+ * model's checkpoints, and the generation moves whenever that list may
+ * change (a put, an eviction, a rescan), not on a load. */
+typedef struct { int n, first[8]; } Each;
+static void each_one(void *ud, const int *tokens, int n, uint64_t kv_key) {
+    Each *e = (Each *)ud;
+    (void)kv_key;
+    if (e->n < 8 && n > 0) e->first[e->n] = tokens[0];
+    e->n++;
+}
+
+static void test_each_and_generation(void) {
+    KvDiskModel m = model(7), other = model(8);
+    size_t one = 64 * kv_disk_bytes_per_pos(&m) + 512;
+    KvDisk *d = NULL, *d2 = NULL;
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 2 * one, &m) == 0, "open with room for 2");
+    TEST_ASSERT(kv_disk_open(&d2, g_dir, 4 * one, &other) == 0, "another model's store, same dir");
+    fill(5, 64);
+    unsigned long long g0 = kv_disk_generation(d);
+    TEST_ASSERT(put(d, &m, 1000, 64, 10) == 0 && kv_disk_generation(d) != g0, "a put moves it");
+    TEST_ASSERT(put(d2, &other, 9000, 64, 10) == 0, "the other model writes one");
+    Each e = { 0, { 0 } };
+    int id;
+    (void)kv_disk_match_tokens(d, 0, (int[]){ 1000 }, 1, MAXSEQ, &id);   /* rescans */
+    kv_disk_each(d, each_one, &e);
+    TEST_ASSERT(e.n == 1 && e.first[0] == 1000, "each lists this model's checkpoint only");
+    unsigned long long g1 = kv_disk_generation(d);
+    float *kv = NULL;
+    TEST_ASSERT(kv_disk_load(d, id, 64, &kv, 11) == 0 && kv_disk_generation(d) == g1,
+                "a load leaves it");
+    free(kv);
+    TEST_ASSERT(put(d, &m, 2000, 64, 12) == 0 && put(d, &m, 3000, 64, 13) == 0,
+                "two more: the budget evicts one");
+    memset(&e, 0, sizeof(e));
+    kv_disk_each(d, each_one, &e);
+    TEST_ASSERT(kv_disk_generation(d) != g1 && e.n == 2, "the eviction moved it; two remain");
+    kv_disk_close(d2);
+    kv_disk_close(d);
+    clear_dir();
+}
+
 int main(void) {
     snprintf(g_dir, sizeof(g_dir), "%s", tn_test_tmp("kvdisk-XXXXXX"));
     if (!mkdtemp(g_dir)) { printf("mkdtemp failed\n"); return 1; }
@@ -655,6 +696,7 @@ int main(void) {
     test_keys();
     test_inflight_cap();
     test_dir_synced();
+    test_each_and_generation();
     (void)xtc_fs_rmdir(g_dir);
     TEST_SUMMARY();
 }

@@ -4,6 +4,7 @@
 #include "kv_cache/kvstore.h"
 #include "core/log.h"
 #include "kv_cache/kv_quant_ops.h"
+#include "kv_cache/kv_records.h"
 
 #include <xtc.h>
 #include <xtc_app.h>
@@ -20,7 +21,7 @@
  * Pointers travel in the messages: client and server share the process,
  * and every call waits for its reply (no timeout), so what a request
  * points at outlives its handling. */
-typedef struct { char kind; KvDiskCkpt *c; } KvPutMsg;
+typedef struct { char kind; KvDiskCkpt *c; KvKey key; } KvPutMsg;
 typedef struct { char kind; uint64_t key; const int *tokens; int n, have, max; } KvLoadReq;
 typedef struct { int m; float *kv; } KvLoadRep;
 
@@ -32,6 +33,80 @@ static void ckpt_free(KvDiskCkpt *c) {
 }
 
 static int64_t now_s(void) { return xtc_clock_real() / 1000000000LL; }
+
+/* The KvKeys this process wrote checkpoints under, by kv_key. shortcut:
+ * a list scanned linearly, at most KVSTORE_KEYS of them (the adapters and
+ * salts one server sees); past that a key's checkpoints are not
+ * published. Owned by the server proc. */
+#define KVSTORE_KEYS 256
+typedef struct KvStoreKeys {
+    int      n;
+    uint64_t kv_key[KVSTORE_KEYS];
+    KvKey    key[KVSTORE_KEYS];
+} KvStoreKeys;
+
+static void keys_note(KvStore *k, uint64_t kv_key, KvKey key) {
+    KvStoreKeys *t = k->keys;
+    if (!t || !kv_key) return;
+    for (int i = 0; i < t->n; i++) if (t->kv_key[i] == kv_key) return;
+    if (t->n == KVSTORE_KEYS) return;
+    t->kv_key[t->n] = kv_key;
+    t->key[t->n++] = key;
+}
+
+static int keys_find(const KvStore *k, uint64_t kv_key, KvKey *out) {
+    *out = (KvKey){ 0, 0, 0, 0 };
+    if (!kv_key) return 1;
+    for (int i = 0; k->keys && i < k->keys->n; i++)
+        if (k->keys->kv_key[i] == kv_key) { *out = k->keys->key[i]; return 1; }
+    return 0;
+}
+
+/* The checkpoints of the index, listed for kv_records_update_many. */
+typedef struct {
+    const KvStore *k;
+    const int    **tok;
+    int           *n;
+    KvKey         *key;
+    int            cnt, cap;
+} EvList;
+
+static void ev_entry(void *ud, const int *tokens, int n, uint64_t kv_key) {
+    EvList *l = (EvList *)ud;
+    KvKey key;
+    if (l->cnt == l->cap || !keys_find(l->k, kv_key, &key)) return;
+    l->tok[l->cnt] = tokens;
+    l->n[l->cnt] = n;
+    l->key[l->cnt++] = key;
+}
+
+/* --kv-events: publish what changed in the index since the last call. A
+ * checkpoint is a record slot of its own; slots past the index's entries
+ * are empty. shortcut: the tracker holds KVSTORE_EVENT_FILES slots; a
+ * directory with more of this model's files publishes the first that
+ * many the scan lists. */
+#define KVSTORE_EVENT_FILES 1024
+
+static void events_publish(KvStore *k) {
+    if (!k->events || !k->disk || kv_disk_generation(k->disk) == k->events_gen) return;
+    EvList l = { k, NULL, NULL, NULL, 0, KVSTORE_EVENT_FILES };
+    l.tok = (const int **)calloc(KVSTORE_EVENT_FILES, sizeof(int *));
+    l.n = (int *)calloc(KVSTORE_EVENT_FILES, sizeof(int));
+    l.key = (KvKey *)calloc(KVSTORE_EVENT_FILES, sizeof(KvKey));
+    if (l.tok && l.n && l.key) {
+        kv_disk_each(k->disk, ev_entry, &l);
+        /* The same checkpoints in another order (a rescan) move between
+         * slots: update_many publishes only what came or went. */
+        if (kv_records_update_many(k->events, 0, KVSTORE_EVENT_FILES, (const int *const *)l.tok,
+                                   l.n, l.key, k->event_fn, k->event_ud) >= 0) {
+            k->events_gen = kv_disk_generation(k->disk);
+            k->event_commit(k->event_ud);
+        }
+    }
+    free(l.tok);
+    free(l.n);
+    free(l.key);
+}
 
 static void publish(KvStore *k) {
     KvDiskStats st;
@@ -47,6 +122,7 @@ static int on_init(void *state) {
     kv_disk_close(k->disk);   /* a killed predecessor's index (it ran no terminate) */
     k->disk = NULL;
     k->engine_ref = 0;
+    k->events_gen = ~0ULL;   /* a new index: publish what differs from the old view */
     /* What a killed predecessor's mailbox held is gone with it, unwritten
      * and unreleased. */
     atomic_store(&k->inflight, 0);
@@ -55,6 +131,7 @@ static int on_init(void *state) {
         k->disk = NULL;
     }
     if (k->disk) publish(k);
+    events_publish(k);
     return XTC_OK;   /* a server without a directory answers every call with a miss */
 }
 
@@ -73,11 +150,13 @@ static int on_cast(void *state, const void *msg, size_t sz) {
     KvPutMsg m;
     memcpy(&m, msg, sizeof(m));
     (void)xtc_mask_enter();
+    keys_note(k, m.c->kv_key, m.key);
     if (k->disk && kv_disk_put(k->disk, m.c, now_s()) == 0) atomic_fetch_add(&k->puts, 1);
     else atomic_fetch_add(&k->put_drops, 1);
     kvstore_release(k, (uint64_t)m.c->n_tokens * kv_disk_bytes_per_pos(&k->model));
     ckpt_free(m.c);
     if (k->disk) publish(k);
+    events_publish(k);
     (void)xtc_mask_leave();
     return XTC_SVR_CONTINUE;
 }
@@ -93,6 +172,7 @@ static int on_call(void *state, const void *req, size_t sz, xtc_svr_call_t *call
         int id = -1, m = k->disk ? kv_disk_match_tokens(k->disk, r.key, r.tokens, r.n, r.max, &id) : 0;
         if (m > r.have && kv_disk_load(k->disk, id, m, &rep.kv, now_s()) == 0) rep.m = m;
         if (k->disk) publish(k);
+        events_publish(k);   /* a scan or a corrupt file's removal changes the index too */
         (void)xtc_svr_reply(call, &rep, sizeof(rep));
     } else if (kind == 'C' && sz == sizeof(KvLoadReq)) {
         KvLoadReq r;
@@ -172,8 +252,8 @@ void kvstore_release(KvStore *k, uint64_t bytes) { atomic_fetch_sub(&k->inflight
 /* Hands checkpoint c, whose bytes are reserved, to the server pid, which
  * owns it from here (writes it, frees it, releases the bytes). Returns 0,
  * or -1 when it was not taken (c freed, bytes released). */
-static int put_ckpt(KvStore *k, xtc_pid_t pid, KvDiskCkpt *c, uint64_t bytes) {
-    KvPutMsg m = { 'P', c };
+static int put_ckpt(KvStore *k, xtc_pid_t pid, KvDiskCkpt *c, KvKey key, uint64_t bytes) {
+    KvPutMsg m = { 'P', c, key };
     if (xtc_svr_cast(pid, &m, sizeof(m)) != XTC_OK) {
         ckpt_free(c);
         kvstore_release(k, bytes);
@@ -236,7 +316,7 @@ int kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *token
     if (!c->tokens || !c->kv) { ckpt_free(c); kvstore_release(k, bytes); return -1; }
     memcpy(c->tokens, tokens, (size_t)n * sizeof(int));
     kv_disk_gather(&k->model, s, 0, n, c->kv);
-    return put_ckpt(k, pid, c, bytes);
+    return put_ckpt(k, pid, c, key, bytes);
 }
 
 int kvstore_load(KvStore *k, KvKey key, RunState *s, const int *tokens, int n, int have, int max) {
@@ -267,8 +347,32 @@ int kvstore_load(KvStore *k, KvKey key, RunState *s, const int *tokens, int n, i
     return m;
 }
 
+int kvstore_events(KvStore *k, int block_size, KvPoolEventFn fn, void (*commit)(void *ud),
+                   void *ud) {
+    if (!kvstore_enabled(k) || !fn || !commit) return 0;
+    k->events = kv_records_new(KVSTORE_EVENT_FILES, block_size);
+    k->keys = (KvStoreKeys *)calloc(1, sizeof(KvStoreKeys));
+    if (!k->events || !k->keys) {
+        kv_records_free(k->events);
+        free(k->keys);
+        k->events = NULL;
+        k->keys = NULL;
+        return -1;
+    }
+    kv_records_no_clear(k->events);
+    k->event_fn = fn;
+    k->event_commit = commit;
+    k->event_ud = ud;
+    k->events_gen = 0;
+    return 0;
+}
+
 void kvstore_fini(KvStore *k) {
     if (!k) return;
     kv_disk_close(k->disk);
     k->disk = NULL;
+    kv_records_free(k->events);
+    k->events = NULL;
+    free(k->keys);
+    k->keys = NULL;
 }

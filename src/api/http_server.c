@@ -5150,6 +5150,20 @@ static void kv_events_teardown(ApiContext *ctx) {
     ctx->kv_events = NULL;
 }
 
+/* The disk checkpoints' events (kvstore_events), on the kvstore proc. */
+static void kv_storage_event(void *ud, const KvPoolEvent *e, const int *tokens) {
+    kv_events_add(((ApiContext *)ud)->kv_events, KV_EVENTS_STORAGE, e, tokens);
+}
+
+static void kv_storage_commit(void *ud) {
+    ApiContext *ctx = (ApiContext *)ud;
+    long long before = kv_events_seq(ctx->kv_events);
+    kv_events_commit(ctx->kv_events, KV_EVENTS_STORAGE, 0);
+    uint8_t m = REQ_MSG_KV_EVENTS;
+    if (kv_events_seq(ctx->kv_events) != before && ctx->app)
+        (void)xtc_pg_send(xtc_app_registry(ctx->app), REQ_GROUP_KV_EVENTS, &m, 1);
+}
+
 static void kv_events_setup(ApiContext *ctx) {
     if (!ctx->server_config.kv_events) return;
     int n = engines_n(ctx);
@@ -5170,6 +5184,10 @@ static void kv_events_setup(ApiContext *ctx) {
         }
         sh->on_kv_events = on_engine_kv_events;
     }
+    /* --kv-disk-dir: the checkpoints as the "STORAGE" tier. */
+    if (ctx->kv_events &&
+        kvstore_events(&ctx->kv_store, bs, kv_storage_event, kv_storage_commit, ctx) != 0)
+        DLOG_WARN("[API] --kv-events: the disk checkpoints publish no events (out of memory)");
 }
 
 static void on_engine_drained(EngineShared *sh) {

@@ -470,14 +470,23 @@
   `on_kv_events`, which the engine now also calls after an exclusive job. `--kv-events` is on
   for every engine (it was off without the paged pool). `kv_events_set_medium`: "GPU" for an
   engine whose batch core steps on device parts.
-- Why: ROADMAP 3.25 "Open: contiguous-KV paths, disk checkpoints, medium beyond CPU". Disk
-  checkpoints are the next commit.
+- Why: ROADMAP 3.25 "Open: contiguous-KV paths, disk checkpoints, medium beyond CPU".
+- Disk checkpoints (second commit): `kvstore_events` gives the kvstore proc a kv_records of up to
+  1024 checkpoint slots; after each put, load (a rescan or a dropped file) and incarnation it
+  diffs the index (`kv_disk_each`, guarded by `kv_disk_generation`, which every index change
+  bumps) and publishes through the hub's `KV_EVENTS_STORAGE` tier: rank 0, medium "STORAGE",
+  its own held set and the snapshot's "storage" list. A put carries its KvKey, so a salted or
+  adapter checkpoint this process wrote hashes as its requests do; one another process wrote
+  under a nonzero kv_key is left out.
 - Verified (arnold): test_kv_records 25/25, test_kv_events 34/34 (new medium_per_engine);
   e2e_server_io 50/50 with the new `--parallel 1` section (stored and chained, snapshot equal,
   a second prompt keeps the snapshot's blocks, clear is AllBlocksCleared). Planted: the record
   path skipped fails 2 of the new e2e checks; the removed event's medium fixed to CPU fails
   medium_per_engine. `--device vulkan` (UHD 630) `--parallel 1` and `2`: the first request's 7
-  blocks are stored with medium "GPU".
+  blocks are stored with medium "GPU". Disk: test_kv_disk 125/125 (each and generation; the
+  bumps removed fail 2), e2e_kv_disk 23/23 with the new STORAGE check (38 blocks of last run's
+  checkpoint listed at start; a new prompt's 29 STORAGE blocks have the hashes of its 29 CPU
+  blocks); routing the storage tier into engine 0's set fails it.
 
 ### 2026-12-02: repeats of nullable items compiled empty-free (wip/w8-api8, ROADMAP 3.23)
 

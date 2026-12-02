@@ -58,6 +58,13 @@ int kv_records_update(KvRecords *r, int i, const int *tokens, int n, KvKey key,
 int kv_records_update_many(KvRecords *r, int first, int count, const int *const *tokens,
                            const int *n, const KvKey *key, KvPoolEventFn fn, void *ud);
 
+/* From now on an update that empties every slot publishes each block's
+ * BlockRemoved instead of one KV_EVENT_CLEARED. For a tier that shares its
+ * data_parallel_rank with another (the disk store's STORAGE blocks are
+ * rank 0, as engine 0's): vLLM's AllBlocksCleared carries no medium, so a
+ * router would clear the other tier's blocks too. */
+void kv_records_no_clear(KvRecords *r);
+
 /* Every slot empty: one KV_EVENT_CLEARED event when anything was held. */
 int kv_records_clear(KvRecords *r, KvPoolEventFn fn, void *ud);
 

@@ -81,6 +81,17 @@ static void test_record_published_as_pool_chain(void) {
                     s.kind[0] == KV_EVENT_CLEARED,
                 "the last record emptied: one AllBlocksCleared");
     kv_records_free(r);
+
+    /* A tracker that shares its rank with another tier (the disk store's
+     * STORAGE) removes its blocks one by one instead. */
+    r = kv_records_new(2, BS);
+    kv_records_no_clear(r);
+    TEST_ASSERT(kv_records_update(r, 0, t, 8, key, on_event, &s) == 2, "no_clear: 2 blocks");
+    memset(&s, 0, sizeof(s));
+    TEST_ASSERT(kv_records_update(r, 0, NULL, 0, key, on_event, &s) == 2 &&
+                    count_kind(&s, KV_EVENT_REMOVED) == 2 && count_kind(&s, KV_EVENT_CLEARED) == 0,
+                "no_clear: the last record emptied removes its blocks, no AllBlocksCleared");
+    kv_records_free(r);
 }
 
 static void test_shared_block_published_once(void) {

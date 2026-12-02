@@ -24,6 +24,10 @@
 #     link, and SIGTERM ends it.
 #   - with E2E_KV_HF, a Hugging Face directory and the GGUF never load each
 #     other's checkpoints.
+#   - --kv-events: the checkpoints a new server finds are in /v1/kv_blocks'
+#     "storage", and a new checkpoint is stored in the stream with medium
+#     "STORAGE" as the chained full blocks the paged cache hashes, the same
+#     hashes as the in-memory copy.
 # Usage: tests/e2e_kv_disk.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_kv_disk.sh <model.gguf>}"
@@ -394,6 +398,115 @@ wait "$SPID" 2>/dev/null
 [ "$(cksum <"$TMP/outside/target.dvkv")" = "$sum0" ] && [ -p "$DIR/fifo.dvkv" ] && [ -L "$DIR/0000000000000ccc.dvkv" ] &&
     pass "the link's target was not written, the names were left alone" ||
     fail "a non-file was touched: $(ls -la "$DIR")"
+
+# 13. --kv-events: the directory's checkpoints are the STORAGE tier. A
+#     server on a directory holding last run's checkpoint lists its blocks
+#     under "storage"; a new request's checkpoint is stored with medium
+#     STORAGE and the hashes its in-memory copy gets (a router finds the
+#     prefix in either tier).
+clear_dir
+start "$PORT" "$TMP/e1.log" || exit 1
+read -r _ _ < <(chat "$PORT" 1)
+stop "$SPID"
+start "$PORT" "$TMP/e2.log" --kv-events --parallel 2 || exit 1
+r=$(python3 - "$PORT" "$TMP" <<'PY'
+import http.client, json, sys, threading, time
+port = int(sys.argv[1])
+def snap():
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    c.request("GET", "/v1/kv_blocks"); return json.loads(c.getresponse().read())
+s0 = snap()
+storage0 = {b[0] for b in s0["storage"]}
+got = []
+def listen():
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+    c.request("GET", "/v1/kv_events?since=%d" % s0["seq"])
+    r = c.getresponse()
+    t0 = time.time()
+    while time.time() - t0 < 60:
+        line = r.fp.readline()
+        if not line: break
+        if line.startswith(b"data: {"): got.append(json.loads(line[6:]))
+        stored = [e for b in got for e in b["events"] if e["type"] == "BlockStored"]
+        if {e["medium"] for e in stored} >= {"CPU", "STORAGE"}: break
+t = threading.Thread(target=listen, daemon=True); t.start()
+time.sleep(0.5)
+# A new long prompt: the paged cache stores its blocks (CPU), its cold
+# checkpoint is written (STORAGE), with the same hashes.
+def chat(content):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
+    body = {"messages": [{"role": "user", "content": content}], "max_tokens": 4, "temperature": 0}
+    c.request("POST", "/v1/chat/completions", json.dumps(body),
+              {"Content-Type": "application/json"})
+    r = c.getresponse(); r.read(); return r.status
+st = chat("Describe the history of lighthouses on rocky coasts. " * 40)
+t.join(70)
+ev = [e for b in got for e in b["events"]]
+cpu = {e["block_hashes"][0] for e in ev if e["type"] == "BlockStored" and e["medium"] == "CPU"}
+sto = [e for e in ev if e["type"] == "BlockStored" and e["medium"] == "STORAGE"]
+sto_h = {e["block_hashes"][0] for e in sto}
+s1 = snap()
+ok = (len(storage0) >= 16 and st == 200 and len(sto) >= 16 and sto_h <= cpu
+      and all(len(e["token_ids"]) == e["block_size"] for e in sto)
+      and sto_h <= {b[0] for b in s1["storage"]} and storage0 <= {b[0] for b in s1["storage"]}
+      and all(b["data_parallel_rank"] == 0 for b in got
+              if any(e.get("medium") == "STORAGE" for e in b["events"])))
+print(("ok" if ok else "bad") + " storage0 %d stored %d cpu %d subset %s" %
+      (len(storage0), len(sto), len(cpu), sto_h <= cpu))
+PY
+)
+case "$r" in
+    ok*) pass "--kv-events: checkpoints are the STORAGE tier, hashed as in memory (${r#ok })" ;;
+    *) fail "--kv-events storage ($r)" ;;
+esac
+# The directory's last checkpoint gone: the STORAGE tier removes its blocks
+# one by one. An AllBlocksCleared (no medium, rank 0) would read to a router
+# as a clear of engine 0's in-memory blocks too.
+r=$(python3 - "$PORT" "$DIR" <<'PY'
+import glob, http.client, json, os, sys, threading, time
+port, d = int(sys.argv[1]), sys.argv[2]
+def get(p):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30); c.request("GET", p)
+    return json.loads(c.getresponse().read())
+def chat(t):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
+    b = {"messages": [{"role": "user", "content": t}], "max_tokens": 4, "temperature": 0}
+    c.request("POST", "/v1/chat/completions", json.dumps(b), {"Content-Type": "application/json"})
+    c.getresponse().read()
+s0 = get("/v1/kv_blocks"); got = []
+cpu = {x[0] if isinstance(x, list) else x for x in s0["engines"][0]["blocks"]}
+def listen():
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+    c.request("GET", "/v1/kv_events?since=%d" % s0["seq"]); r = c.getresponse(); t0 = time.time()
+    while time.time() - t0 < 40:
+        l = r.fp.readline()
+        if not l: break
+        if l.startswith(b"data: {"): got.append(json.loads(l[6:]))
+th = threading.Thread(target=listen, daemon=True); th.start(); time.sleep(0.5)
+files = glob.glob(os.path.join(d, "*.dvkv")); [os.remove(f) for f in files]
+time.sleep(2.5)   # past the directory timestamp's granularity: the next lookup rescans
+chat("Explain how tides depend on the moon and the sun, in detail. " * 40); time.sleep(5)
+cleared, removed = 0, 0
+for b in got:
+    for e in b["events"]:
+        if e["type"] == "AllBlocksCleared":
+            cleared += 1
+            if b["data_parallel_rank"] == 0: cpu = set()
+        elif e.get("medium") == "STORAGE" and e["type"] == "BlockRemoved":
+            removed += 1
+        elif e.get("medium") == "CPU":
+            (cpu.add if e["type"] == "BlockStored" else cpu.discard)(e["block_hashes"][0])
+eng0 = {x[0] if isinstance(x, list) else x for x in get("/v1/kv_blocks")["engines"][0]["blocks"]}
+ok = files and cleared == 0 and removed >= 16 and eng0 <= cpu
+print(("ok" if ok else "bad") + " files %d cleared %d removed %d engine0 %d replayed %d" %
+      (len(files), cleared, removed, len(eng0), len(cpu & eng0)))
+PY
+)
+case "$r" in
+    ok*) pass "--kv-events: the last checkpoint gone, STORAGE removes its blocks (${r#ok })" ;;
+    *) fail "--kv-events: storage emptied ($r)" ;;
+esac
+stop "$SPID"
 
 echo "=== e2e_kv_disk: $n_pass passed, $n_fail failed ==="
 [ "$n_fail" -eq 0 ]

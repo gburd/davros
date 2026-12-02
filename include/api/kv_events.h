@@ -56,6 +56,14 @@ typedef struct KvEvents KvEvents;
 KvEvents *kv_events_new(int n_engines, int block_size, long long seq_base);
 void      kv_events_free(KvEvents *h);
 
+/* The engine argument of kv_events_add and kv_events_commit for the disk
+ * checkpoints (--kv-disk-dir): one tier the engines share. Its batches say
+ * data_parallel_rank 0 and medium "STORAGE" (vLLM's MEDIUM_STORAGE), and
+ * its blocks are held apart from the engines' (the same prefix in memory
+ * and on disk is two copies: removing one leaves the other), listed in the
+ * snapshot's "storage". */
+#define KV_EVENTS_STORAGE (-2)
+
 /* The "medium" engine's events name (vLLM's MEDIUM_GPU, MEDIUM_CPU):
  * "CPU" until set; "GPU" for an engine whose KV lives on device parts.
  * The string is borrowed (a literal). Before any event. */
@@ -96,8 +104,9 @@ char *kv_events_since(KvEvents *h, long long since, size_t max_bytes, long long 
 
 /* Every block the engines hold now, as JSON: {"seq": N, "block_size": B,
  * "engines": [{"engine": k, "blocks": [[hash, parent | null, lora | null],
- * ...]}]}. A subscriber that reads this, then the stream from "seq",
- * misses nothing. Heap; NULL out of memory. */
+ * ...]}], "storage": [[hash, parent | null, lora | null], ...]}. A
+ * subscriber that reads this, then the stream from "seq", misses nothing.
+ * Heap; NULL out of memory. */
 char *kv_events_snapshot(KvEvents *h);
 
 /* Slots in engine's table of held blocks (what the snapshot walks): about

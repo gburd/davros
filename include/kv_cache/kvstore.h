@@ -27,6 +27,7 @@
 
 #include "kv_cache/kv_disk.h"
 #include "kv_cache/kv_key.h"
+#include "kv_cache/kv_pool.h"
 
 #include <xtc_reg.h>
 #include <xtc_svr.h>
@@ -49,6 +50,17 @@ typedef struct KvStore {
     uint64_t        inflight_cap;   /* KVSTORE_INFLIGHT_CAP; tests may lower it */
     atomic_int      entries;
     atomic_llong    bytes, evictions, corrupt;
+    /* --kv-events (ROADMAP 3.25): the checkpoints as KV block events,
+     * from the server proc after each change of the directory's index
+     * (kvstore_events). NULL: none. */
+    struct KvRecords *events;
+    KvPoolEventFn     event_fn;
+    void             (*event_commit)(void *ud);
+    void             *event_ud;
+    unsigned long long events_gen;   /* the index generation last published */
+    /* The KvKey of each kv_key this process wrote under, so a salted or
+     * adapter checkpoint hashes as its requests do (kvstore_events). */
+    struct KvStoreKeys *keys;
 } KvStore;
 
 /* Puts beyond this many bytes waiting for the disk are dropped (each one
@@ -96,6 +108,16 @@ int  kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *toke
  * positions [0, have) of tokens already). Returns m, or have when nothing
  * longer was loaded. */
 int  kvstore_load(KvStore *k, KvKey key, RunState *s, const int *tokens, int n, int have, int max);
+
+/* --kv-events: publish the checkpoints of this model, each as the chain
+ * of its full blocks of block_size tokens hashed as the paged pool hashes
+ * them (kv_cache/kv_records.h), through fn (each event) and commit(ud)
+ * (once per change), from the server proc. A checkpoint whose kv_key is
+ * neither 0 (the base model, no salt, the CPU's arithmetic) nor one this
+ * process wrote has no KvKey to hash with and is not published. Before
+ * the app starts. Returns 0, or -1 out of memory. */
+int  kvstore_events(KvStore *k, int block_size, KvPoolEventFn fn, void (*commit)(void *ud),
+                    void *ud);
 
 /* After the app is gone: frees what the last incarnation left. */
 void kvstore_fini(KvStore *k);

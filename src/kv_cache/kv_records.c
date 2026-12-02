@@ -29,6 +29,7 @@ struct KvRecords {
     RecChain *chain;
     Holders  *h;
     size_t    h_cap, h_used;   /* slots with a hash, live or removed */
+    int       no_clear;        /* kv_records_no_clear: emptied slots remove their blocks */
 };
 
 KvRecords *kv_records_new(int n_records, int block_size) {
@@ -192,7 +193,8 @@ int kv_records_update_many(KvRecords *r, int first, int count, const int *const 
         if (n[k] < 0 || (n[k] > 0 && !tokens[k])) rc = -1;
         else if (!(nw[k] = chain_of(r, tokens[k], n[k], key[k], &nb[k]))) rc = -1;
     }
-    if (rc == 0 && empties_all(r, first, count, nb)) rc = kv_records_clear(r, fn, ud);
+    if (rc == 0 && !r->no_clear && empties_all(r, first, count, nb))
+        rc = kv_records_clear(r, fn, ud);
     else if (rc == 0) rc = apply(r, first, count, nw, nb, tokens, fn, ud);
     for (int k = 0; nw && k < count; k++) free(nw[k]);
     free(nw);
@@ -203,6 +205,10 @@ int kv_records_update_many(KvRecords *r, int first, int count, const int *const 
 int kv_records_update(KvRecords *r, int i, const int *tokens, int n, KvKey key,
                       KvPoolEventFn fn, void *ud) {
     return kv_records_update_many(r, i, 1, &tokens, &n, &key, fn, ud);
+}
+
+void kv_records_no_clear(KvRecords *r) {
+    if (r) r->no_clear = 1;
 }
 
 int kv_records_clear(KvRecords *r, KvPoolEventFn fn, void *ud) {
