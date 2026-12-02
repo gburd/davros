@@ -210,9 +210,10 @@ static void entry_path(const KvDisk *d, const char *name, char *out, size_t cap)
  * file of the directory itself: a FIFO would block the open forever, and
  * a symlink would let a hit rewrite another file's header. Returns 0 with
  * *fd, or -1 (skip the name).
- * shortcut: raw open(2)/lstat(2) because xtc_fs has no O_NOFOLLOW, no
- * O_NONBLOCK and no file kind (libxtc report 21.12); replace with
- * xtc_fs_open flags once libxtc has them. */
+ * shortcut: raw open(2)/lstat(2) with O_CLOEXEC: libxtc 2026.11.29 has
+ * XTC_FS_NOFOLLOW, XTC_FS_NONBLOCK and xtc_fs_lstat (report 21.12), but
+ * its opens are not close-on-exec, so the update check's curl would hold
+ * the checkpoint open; move to xtc_aio_open once they are. */
 static int open_regular(const char *path, int rw, int *fd) {
     *fd = -1;
 #if TN_WIN32
