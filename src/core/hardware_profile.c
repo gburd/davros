@@ -1,4 +1,5 @@
 #include "core/hardware_profile.h"
+#include "threading/cpu_plan.h"
 #include "core/bw_cache.h"
 #include "threading/cache_probe.h"
 #include "kv_cache/kv_strategy.h"
@@ -182,8 +183,6 @@ static int bw_run_all(void *(*fn)(void *), BwThreadArg *args, int n) {
     return on_pool;
 }
 
-/* Forward declaration — defined below after /proc/cpuinfo parsing */
-static int count_physical_cores(void);
 
 /* Free RAM seen by tn_hardware_profile_init() before the probe runs (caps
  * the probe buffer); 0 = unknown. */
@@ -191,7 +190,7 @@ static size_t g_free_ram_hint;
 
 static double probe_dram_bandwidth(void) {
     size_t l3 = detect_l3_cache();
-    int n_threads = count_physical_cores();
+    int n_threads = tn_cpu_physical_cores();
     if (n_threads < 1) n_threads = 1;
     if (n_threads > 8) n_threads = 8;
 
@@ -247,93 +246,19 @@ static double probe_dram_bandwidth(void) {
     return best_gbps;
 }
 
-/* ── Physical core count (duplicated lite version for profile) ─────── */
+/* ── Logical CPU count (the physical cores: tn_cpu_physical_cores) ──── */
 
-#if defined(__linux__)
-static int count_physical_cores(void) {
-    FILE *f = fopen("/proc/cpuinfo", "r");
-    if (!f) return 0;
-
-    int phys[512], core[512], count = 0;
-    int cur_phys = -1, cur_core = -1;
-    char line[256];
-
-    while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "physical id", 11) == 0) {
-            char *p = strchr(line, ':');
-            if (p) cur_phys = (int)strtol(p + 1, NULL, 10);
-        } else if (strncmp(line, "core id", 7) == 0) {
-            char *p = strchr(line, ':');
-            if (p) cur_core = (int)strtol(p + 1, NULL, 10);
-        } else if (line[0] == '\n') {
-            if (cur_phys >= 0 && cur_core >= 0 && count < 512) {
-                int found = 0;
-                for (int i = 0; i < count; i++) {
-                    if (phys[i] == cur_phys && core[i] == cur_core) {
-                        found = 1; break;
-                    }
-                }
-                if (!found) { phys[count] = cur_phys; core[count] = cur_core; count++; }
-            }
-            cur_phys = -1; cur_core = -1;
-        }
-    }
-    fclose(f);
-    return count;
-}
-
-static int count_logical_cores(void) {
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    return (n > 0) ? (int)n : 1;
-}
-
-#elif defined(__APPLE__)
-static int count_physical_cores(void) {
-    /* Use popen to avoid sys/sysctl.h conflicts with strict C99 mode */
-    FILE *f = popen("sysctl -n hw.physicalcpu 2>/dev/null", "r");
-    if (f) {
-        int n = 0;
-        if (fscanf(f, "%d", &n) == 1 && n > 0) { pclose(f); return n; }
-        pclose(f);
-    }
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    return (n > 1) ? (int)(n / 2) : 1;
-}
-
-static int count_logical_cores(void) {
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    return (n > 0) ? (int)n : 1;
-}
-
-#elif TN_POSIX
-static int count_physical_cores(void) { return (int)(sysconf(_SC_NPROCESSORS_ONLN) / 2); }
+#if TN_POSIX
 static int count_logical_cores(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return (n > 0) ? (int)n : 1;
 }
 #elif TN_WIN32
-/* One RelationProcessorCore record per physical core. */
-static int count_physical_cores(void) {
-    DWORD len = 0;
-    (void)GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len);
-    char *buf = len ? (char *)malloc(len) : NULL;
-    if (!buf) return 0;
-    int n = 0;
-    if (GetLogicalProcessorInformationEx(RelationProcessorCore,
-                                         (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &len))
-        for (DWORD off = 0; off < len;
-             off += ((PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf + off))->Size)
-            n++;
-    free(buf);
-    return n;
-}
-
 static int count_logical_cores(void) {
     DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
     return n > 0 ? (int)n : 1;
 }
 #else
-static int count_physical_cores(void) { return 1; }
 static int count_logical_cores(void) { return 1; }
 #endif
 
@@ -450,7 +375,7 @@ const TnHardwareProfile *tn_hardware_profile_init(void) {
     g_profile.cpu = tn_cpu_features_detect();
 
     /* 2. Core topology */
-    g_profile.physical_cores = count_physical_cores();
+    g_profile.physical_cores = tn_cpu_physical_cores();
     g_profile.logical_cores  = count_logical_cores();
     if (g_profile.physical_cores <= 0)
         g_profile.physical_cores = g_profile.logical_cores;

@@ -17,6 +17,7 @@
 #include "math/simd_dispatch.h"
 #include "math/parallel_matmul.h"
 #include "threading/thread_pool.h"
+#include "threading/cpu_plan.h"
 #include "threading/cpu_probe.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,28 +33,7 @@
 
 /* ── Hardware fingerprint ─────────────────────────────────────────────── */
 
-static void get_cpu_model(char *buf, size_t buflen) {
-    buf[0] = '\0';
-#if TN_POSIX
-    FILE *f = fopen("/proc/cpuinfo", "r");
-    if (!f) return;
-    char line[256];
-    while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "model name", 10) == 0) {
-            char *p = strchr(line, ':');
-            if (p) {
-                p++;
-                while (*p == ' ') p++;
-                size_t len = strlen(p);
-                if (len > 0 && p[len - 1] == '\n') p[len - 1] = '\0';
-                snprintf(buf, buflen, "%s", p);
-            }
-            break;
-        }
-    }
-    fclose(f);
-#endif
-}
+static void get_cpu_model(char *buf, size_t buflen) { tn_cpu_model_name(buf, buflen); }
 
 static bool fingerprint_matches(const TnCalibrationResult *cached,
                                  const TnHardwareProfile *hw) {

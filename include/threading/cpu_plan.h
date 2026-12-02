@@ -1,6 +1,8 @@
 #ifndef DAVROS_THREADING_CPU_PLAN_H
 #define DAVROS_THREADING_CPU_PLAN_H
 
+#include <stddef.h>
+
 /*
  * threading/cpu_plan: which CPUs each of --engines N engines' threads run
  * on (ROADMAP 2.11), from libxtc's xtc_topology.
@@ -30,5 +32,18 @@ int cpu_plan_engines(const CpuPlanCpu *host, int n, int n_eng, int per, int *cpu
  * array (*out, free it); returns the count, or -1 where the platform has
  * no topology (macOS) or memory ran out. */
 int cpu_plan_topology(CpuPlanCpu **out);
+
+/* The one topology answer the rest of davros asks (ROADMAP 4.1, replacing
+ * five /proc/cpuinfo parsers): the physical cores among the usable CPUs
+ * (xtc_topology: CPUs that are the lowest of their SMT siblings), or, where
+ * the platform has no topology, hw.physicalcpu on macOS and half the
+ * online CPUs elsewhere; at least 1. Computed once and cached. */
+int tn_cpu_physical_cores(void);
+
+/* The CPU's model name ("Intel(R) Xeon(R) Platinum 8488C"): /proc/cpuinfo's
+ * first "model name" line, "" where there is none (other platforms, ARM
+ * Linux). Into buf (always NUL-terminated if n > 0). The calibration and
+ * bandwidth caches key by it. */
+void tn_cpu_model_name(char *buf, size_t n);
 
 #endif /* DAVROS_THREADING_CPU_PLAN_H */

@@ -7,8 +7,10 @@
 #include "test_harness.h"
 #include "threading/cpu_plan.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <xtc.h>
 
 /* A host of n_cores cores with `smt` siblings each, cores split evenly over
  * n_nodes nodes; CPU numbering as Linux does it on Intel: the first
@@ -75,6 +77,16 @@ static void test_topology(void) {
     int one = 0;
     for (int i = 0; h && i < n; i++) one += h[i].core == h[i].cpu || h[i].core < 0;
     TEST_ASSERT(one > 0, "at least one physical core");
+    TEST_ASSERT_EQ(tn_cpu_physical_cores(), one, "tn_cpu_physical_cores counts those cores");
+    TEST_ASSERT(tn_cpu_physical_cores() <= xtc_ncpus(), "no more cores than usable CPUs");
+    char model[128];
+    tn_cpu_model_name(model, sizeof(model));
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    int has = 0;
+    char line[256];
+    while (f && fgets(line, sizeof(line), f)) has |= strncmp(line, "model name", 10) == 0;
+    if (f) fclose(f);
+    TEST_ASSERT(has ? model[0] != '\0' : model[0] == '\0', "the model name where /proc has one");
     free(h);
 }
 

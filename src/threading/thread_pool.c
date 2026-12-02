@@ -1,4 +1,5 @@
 #include "threading/thread_pool.h"
+#include "threading/cpu_plan.h"
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -74,43 +75,6 @@
 #define TP_PREEMPT_US 200
 /* Polls between clock reads while spinning. */
 #define TP_SPIN_CLOCK_EVERY 64
-
-/*
- * Count distinct (physical_id, core_id) pairs from /proc/cpuinfo.
- * Returns logical core count as fallback if /proc/cpuinfo is unavailable.
- */
-static int detect_physical_cores(void) {
-    FILE *f = fopen("/proc/cpuinfo", "r");
-    if (!f) return xtc_ncpus();
-    int phys_ids[512], core_ids[512], count = 0;
-    int cur_phys = -1, cur_core = -1;
-    char line[256];
-    while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "physical id", 11) == 0) {
-            char *p = strchr(line, ':');
-            if (p) cur_phys = (int)strtol(p + 1, NULL, 10);
-        } else if (strncmp(line, "core id", 7) == 0) {
-            char *p = strchr(line, ':');
-            if (p) cur_core = (int)strtol(p + 1, NULL, 10);
-            if (cur_phys >= 0 && cur_core >= 0 && count < 512) {
-                int found = 0;
-                for (int i = 0; i < count; i++) {
-                    if (phys_ids[i] == cur_phys && core_ids[i] == cur_core) {
-                        found = 1; break;
-                    }
-                }
-                if (!found) {
-                    phys_ids[count] = cur_phys;
-                    core_ids[count] = cur_core;
-                    count++;
-                }
-            }
-            cur_phys = -1; cur_core = -1;
-        }
-    }
-    fclose(f);
-    return count > 0 ? count : xtc_ncpus();
-}
 
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
 #  include <immintrin.h>
@@ -309,7 +273,7 @@ ThreadPool *threadpool_create_ex(int n, const int *cpus) {
 
     /* When the pool uses every hardware thread (both HT siblings of each
      * core), a poll steals a slot a sibling is computing on: park at once. */
-    tp->spin_ns = n >= detect_physical_cores() * 2
+    tp->spin_ns = n >= tn_cpu_physical_cores() * 2
                       ? 0 : (long long)env_int("DAVROS_POOL_SPIN_US", TP_SPIN_US) * 1000;
     atomic_init(&tp->gate, 0);
     atomic_init(&tp->next, 0);

@@ -2,11 +2,18 @@
  * threading/cpu_plan.c: see threading/cpu_plan.h.
  */
 #include "threading/cpu_plan.h"
+#include "core/platform.h"
 
+#include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <xtc.h>
 #include <xtc_thread.h>
+
+#if TN_POSIX
+#include <unistd.h>
+#endif
 
 /* The physical cores (one CPU each, the lowest of its siblings: cpu ==
  * core), fastest perf class first, then node, then CPU number. */
@@ -78,4 +85,54 @@ int cpu_plan_topology(CpuPlanCpu **out) {
     free(t);
     *out = c;
     return n;
+}
+
+/* Where xtc_topology has nothing (macOS): the platform's own count. */
+static int physical_fallback(void) {
+#if defined(__APPLE__)
+    /* popen, not sysctlbyname: sys/sysctl.h clashes with strict C99. */
+    FILE *f = popen("sysctl -n hw.physicalcpu 2>/dev/null", "r");
+    if (f) {
+        int n = 0;
+        int ok = fscanf(f, "%d", &n) == 1 && n > 0;
+        pclose(f);
+        if (ok) return n;
+    }
+#endif
+    int n = xtc_ncpus() / 2;
+    return n > 0 ? n : 1;
+}
+
+int tn_cpu_physical_cores(void) {
+    static atomic_int cached;
+    int v = atomic_load(&cached);
+    if (v > 0) return v;
+    CpuPlanCpu *h = NULL;
+    int n = cpu_plan_topology(&h);
+    v = 0;
+    for (int i = 0; i < n; i++) v += h[i].core < 0 || h[i].core == h[i].cpu;
+    free(h);
+    if (v < 1) v = physical_fallback();
+    atomic_store(&cached, v);
+    return v;
+}
+
+void tn_cpu_model_name(char *buf, size_t n) {
+    if (!buf || n == 0) return;
+    buf[0] = '\0';
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "model name", 10) != 0) continue;
+        char *p = strchr(line, ':');
+        if (p) {
+            p++;
+            while (*p == ' ') p++;
+            p[strcspn(p, "\r\n")] = '\0';
+            snprintf(buf, n, "%s", p);
+        }
+        break;
+    }
+    fclose(f);
 }

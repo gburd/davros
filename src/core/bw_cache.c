@@ -4,6 +4,7 @@
 #include "core/bw_cache.h"
 #include "core/platform.h"
 #include "runtime/file_io.h"
+#include "threading/cpu_plan.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -26,25 +27,7 @@ int tn_bw_cache_key(char *buf, size_t n, const char *cpu_model, int physical_cor
     return (w < 0 || (size_t)w >= n) ? -1 : 0;
 }
 
-void tn_bw_cache_cpu_model(char *buf, size_t n) {
-    if (!buf || n == 0) return;
-    buf[0] = '\0';
-    FILE *f = fopen("/proc/cpuinfo", "r");
-    if (!f) return;
-    char line[256];
-    while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "model name", 10) != 0) continue;
-        char *p = strchr(line, ':');
-        if (p) {
-            p++;
-            while (*p == ' ') p++;
-            p[strcspn(p, "\r\n")] = '\0';
-            snprintf(buf, n, "%s", p);
-        }
-        break;
-    }
-    fclose(f);
-}
+void tn_bw_cache_cpu_model(char *buf, size_t n) { tn_cpu_model_name(buf, n); }
 
 int tn_bw_cache_path(char *buf, size_t n) {
     const char *d = getenv("DAVROS_CACHE_DIR");

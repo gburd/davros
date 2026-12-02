@@ -1,4 +1,5 @@
 #include "threading/cpu_probe.h"
+#include "threading/cpu_plan.h"
 #include "math/cpu_features.h"
 #include "core/platform.h"
 #include <string.h>
@@ -15,47 +16,6 @@
 #endif
 #include <windows.h>
 #endif
-
-/*
- * Count unique physical cores on Linux by reading /proc/cpuinfo.
- * Returns 0 if the file is unreadable or parsing fails.
- */
-#if TN_POSIX && TN_ARCH_X86
-#include <stdio.h>
-static int count_physical_cores_linux(void) {
-    FILE *f = fopen("/proc/cpuinfo", "r");
-    if (!f) return 0;
-
-    /* Collect up to 512 unique (physical id, core id) pairs */
-    int phys[512], core[512], count = 0;
-    int cur_phys = -1, cur_core = -1;
-    char line[256];
-
-    while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "physical id", 11) == 0) {
-            char *p = strchr(line, ':');
-            if (p) cur_phys = (int)strtol(p + 1, NULL, 10);
-        } else if (strncmp(line, "core id", 7) == 0) {
-            char *p = strchr(line, ':');
-            if (p) cur_core = (int)strtol(p + 1, NULL, 10);
-        } else if (line[0] == '\n') {
-            /* End of a CPU block — record this (phys, core) pair if unseen */
-            if (cur_phys >= 0 && cur_core >= 0 && count < 512) {
-                int found = 0;
-                for (int i = 0; i < count; i++) {
-                    if (phys[i] == cur_phys && core[i] == cur_core) {
-                        found = 1; break;
-                    }
-                }
-                if (!found) { phys[count] = cur_phys; core[count] = cur_core; count++; }
-            }
-            cur_phys = -1; cur_core = -1;
-        }
-    }
-    fclose(f);
-    return count;
-}
-#endif /* TN_POSIX */
 
 int tn_get_optimal_thread_count(void) {
     int logical = 1;
@@ -97,7 +57,7 @@ int tn_get_optimal_thread_count(void) {
      * Safety cap: never exceed logical - 2, leaving at least 2 logical
      * CPUs free for the OS and background tasks.
      */
-    int physical = count_physical_cores_linux();
+    int physical = tn_cpu_physical_cores();
     if (physical <= 0) {
         /* Fallback: half of logical cores */
         int threads = logical / 2;
