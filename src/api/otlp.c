@@ -8,6 +8,7 @@
 #include "api/json_write.h"
 #include "core/log.h"
 #include "core/os_random.h"
+#include "runtime/tail_kinds.h"
 
 #include "runtime/xtc_rt.h"
 
@@ -51,6 +52,7 @@ static struct {
     atomic_llong    stop_until;          /* the last flush's deadline (xtc_clock_mono) */
     int64_t         test_delay_ns;       /* DAVROS_TEST_OTLP_RESOLVE_DELAY */
     atomic_llong    exported, dropped, failed;
+    int             traces;              /* otlp_request_traces: spans carry the recorded path */
 } g = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
 /* ── Pure parts (tests call these) ───────────────────────────────────── */
@@ -179,7 +181,66 @@ static void attr_dbl(JsonBuf *jb, int *first, const char *k, double v) {
     jb_raw(jb, "}}");
 }
 
-static void span_json(JsonBuf *jb, const OtlpSpan *s) {
+/* An OTLP span event at the monotonic time t_ns (placed on the span's
+ * wall clock), with at most one integer attribute (key NULL: none). */
+static void span_event(JsonBuf *jb, int *first, const OtlpSpan *s, int64_t t_ns, const char *name,
+                       const char *key, long long v) {
+    jb_raw(jb, *first ? "{" : ",{");
+    *first = 0;
+    jb_key(jb, "timeUnixNano"); jb_u64s(jb, s->start_unix_ns + (t_ns - s->start_mono_ns));
+    jb_raw(jb, ","); jb_key(jb, "name"); jb_str(jb, name);
+    if (key) {
+        int f = 1;
+        jb_raw(jb, ","); jb_key(jb, "attributes"); jb_raw(jb, "[");
+        attr_int(jb, &f, key, v);
+        jb_raw(jb, "]");
+    }
+    jb_raw(jb, "}");
+}
+
+/* The recorded path's counts, as attributes (inside the attributes array). */
+static void trace_attrs(JsonBuf *jb, int *first, const ReqTrace *t) {
+    if (!t->found) {
+        attr_int(jb, first, "davros.trace.lost", 1);
+        return;
+    }
+    long long pieces = 0;
+    for (int i = 0; i < t->n_events; i++) pieces += t->events[i].kind == DV_TAIL_PIECES;
+    attr_int(jb, first, "davros.trace.token_messages", pieces);
+    attr_int(jb, first, "davros.trace.steps", t->n_steps);
+    attr_int(jb, first, "davros.trace.step_rows", t->step_rows);
+}
+
+/* The recorded path's events: every one of the request proc's but the
+ * request's start and the token messages, of which only the first is an
+ * event (first_token); the counts above cover the rest. */
+static void trace_events(JsonBuf *jb, const OtlpSpan *s, const ReqTrace *t) {
+    jb_raw(jb, ","); jb_key(jb, "events"); jb_raw(jb, "[");
+    int first = 1, seen_piece = 0;
+    for (int i = 0; i < t->n_events; i++) {
+        const ReqTraceEvent *e = &t->events[i];
+        long long d = (long long)e->detail;
+        switch (e->kind) {
+        case DV_TAIL_ADMIT:    span_event(jb, &first, s, e->t_ns, "admit", "davros.choice", d); break;
+        case DV_TAIL_QUEUED:   span_event(jb, &first, s, e->t_ns, "queued", "davros.queue_position", d); break;
+        case DV_TAIL_STARTED:  span_event(jb, &first, s, e->t_ns, "started", NULL, 0); break;
+        case DV_TAIL_DONE:     span_event(jb, &first, s, e->t_ns, "done", "davros.choice", d); break;
+        case DV_TAIL_REJECTED:
+            span_event(jb, &first, s, e->t_ns, "rejected", "http.response.status_code", d);
+            break;
+        case DV_TAIL_END:
+            span_event(jb, &first, s, e->t_ns, "end", "http.response.status_code", d);
+            break;
+        case DV_TAIL_PIECES:
+            if (!seen_piece++) span_event(jb, &first, s, e->t_ns, "first_token", NULL, 0);
+            break;
+        default: break;
+        }
+    }
+    jb_raw(jb, "]");
+}
+
+static void span_json(JsonBuf *jb, const OtlpSpan *s, const ReqTrace *t) {
     jb_raw(jb, "{"); jb_key(jb, "traceId"); jb_hex(jb, s->trace_id, 16);
     jb_raw(jb, ","); jb_key(jb, "spanId"); jb_hex(jb, s->span_id, 8);
     if (!is_zero(s->parent_id, 8)) {
@@ -198,14 +259,16 @@ static void span_json(JsonBuf *jb, const OtlpSpan *s) {
         attr_int(jb, &first, "gen_ai.usage.output_tokens", s->completion_tokens);
     if (s->ttft_s >= 0) attr_dbl(jb, &first, "davros.time_to_first_token_s", s->ttft_s);
     if (s->queue_s >= 0) attr_dbl(jb, &first, "davros.queue_time_s", s->queue_s);
+    if (t) trace_attrs(jb, &first, t);
     jb_raw(jb, "]");
+    if (t && t->found) trace_events(jb, s, t);
     /* STATUS_CODE_ERROR (2) for a server error; OK otherwise is left
      * unset, as the spec advises for SERVER spans with 4xx. */
     if (s->status >= 500) { jb_raw(jb, ","); jb_key(jb, "status"); jb_raw(jb, "{\"code\":2}"); }
     jb_raw(jb, "}");
 }
 
-char *otlp_json(const OtlpSpan *spans, int n, const char *service) {
+char *otlp_json(const OtlpSpan *spans, const ReqTrace *traces, int n, const char *service) {
     JsonBuf jb;
     jb_init(&jb);
     jb_raw(&jb, "{\"resourceSpans\":[{\"resource\":{\"attributes\":[");
@@ -214,7 +277,7 @@ char *otlp_json(const OtlpSpan *spans, int n, const char *service) {
     jb_raw(&jb, "]},\"scopeSpans\":[{\"scope\":{\"name\":\"davros\"},\"spans\":[");
     for (int i = 0; i < n; i++) {
         if (i) jb_raw(&jb, ",");
-        span_json(&jb, &spans[i]);
+        span_json(&jb, &spans[i], traces && spans[i].request_id[0] ? &traces[i] : NULL);
     }
     jb_raw(&jb, "]}]}]}");
     return jb_finish(&jb);
@@ -238,6 +301,8 @@ int otlp_start(const char *url, const char **why) {
 }
 
 int otlp_enabled(void) { return g.on; }
+
+void otlp_request_traces(int on) { g.traces = on; }
 
 void otlp_submit(const OtlpSpan *s) {
     if (!g.on) return;
@@ -306,6 +371,7 @@ static void batch_failed(int k) {
  * then is dropped and counted. */
 static void flush(void) {
     static OtlpSpan batch[OTLP_BATCH_MAX];   /* one exporter thread */
+    static ReqTrace traces[OTLP_BATCH_MAX];
     int k;
     while ((k = take(batch, OTLP_BATCH_MAX)) > 0) {
         int64_t until = atomic_load(&g.stop_until);   /* 0 until the stop */
@@ -315,7 +381,16 @@ static void flush(void) {
             batch_failed(k);
             continue;
         }
-        char *body = otlp_json(batch, k, "davros");
+        /* The batch's recorded paths, in one pass over the tail ring; a
+         * failed pass leaves what it found (the rest is lost). */
+        if (g.traces) {
+            memset(traces, 0, sizeof(traces));
+            for (int i = 0; i < k; i++)
+                traces[i].key = batch[i].request_id[0] ? req_trace_key(batch[i].request_id) : 0;
+            (void)req_trace_collect(traces, k);
+        }
+        char *body = otlp_json(batch, g.traces ? traces : NULL, k, "davros");
+        if (g.traces) req_trace_free(traces, k);
         int rc = body ? post(body, dl) : -1;
         free(body);
         if (rc == 0) atomic_fetch_add(&g.exported, k);

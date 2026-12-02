@@ -131,6 +131,7 @@ struct BatchCore {
      * CPU part runs beside it on another device thread): consume may use it. */
     int    pool_free;
     float *logits;
+    unsigned trace_id;   /* batch_core_trace_id: tags this core's DV_TAIL_STEP events */
 
     /* Added by the engine (LIFO, lock-free; batch_core_add), taken in FIFO
      * order into pend_* by the boundary. */
@@ -251,6 +252,12 @@ long long batch_core_spec_proposed(const BatchCore *bc) { return bc ? atomic_loa
 long long batch_core_spec_accepted(const BatchCore *bc) { return bc ? atomic_load(&bc->spec_accepted) : 0; }
 
 int batch_core_kv_block(const BatchCore *bc) { return bc && bc->paged ? bc->pool.block_size : 0; }
+
+/* Each core's trace id, in creation order from 1 (wraps past 16 bits: two
+ * cores then share one, and a trace counts both's steps). */
+static atomic_uint g_trace_ids;
+
+unsigned batch_core_trace_id(const BatchCore *bc) { return bc ? bc->trace_id : 0; }
 
 long long batch_core_prefill_rows(const BatchCore *bc) { return bc ? atomic_load(&bc->prefill_rows) : 0; }
 
@@ -1324,7 +1331,7 @@ static void step_cpu(BatchCore *bc) {
     Group *gr = &bc->grp[0];
     double t0 = now_s();   /* from planning: a draft model's passes run in plan */
     if (plan(bc, 0) == 0) return;
-    (void)xtc_tail_app(DV_TAIL_STEP, (uint64_t)gr->rows);
+    (void)xtc_tail_app(DV_TAIL_STEP, DV_TAIL_STEP_DETAIL(gr->rows, bc->trace_id));
     PrefillDevRun run;
     int pf_n = 0, pf_want = 0, pf = prefill_begin_step(bc, gr, &run, &pf_n, &pf_want);
     /* A prefill device's job whose rows a cold run computes on the device
@@ -1629,7 +1636,7 @@ int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, int *fence_fd) {
             }
             if (bc->mu) (void)xtc_amutex_unlock(bc->mu);
             if (!go) return 0;
-            (void)xtc_tail_app(DV_TAIL_STEP, (uint64_t)gr->rows);
+            (void)xtc_tail_app(DV_TAIL_STEP, DV_TAIL_STEP_DETAIL(gr->rows, bc->trace_id));
             resumed = 0;
             gr->stage = gr->p0;
             gr->t_plan = now_s();
@@ -1973,6 +1980,7 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     BatchCore *bc = (BatchCore *)calloc(1, sizeof(*bc));
     (void)xtc_tail_app_name(DV_TAIL_STEP, "step");
     if (!bc) return NULL;
+    bc->trace_id = (atomic_fetch_add(&g_trace_ids, 1) + 1) & 0xffffu;
     const char *trace = getenv("DAVROS_ROUTE_TRACE");
     g_route_trace = trace && trace[0] == '1';
     bc->cfg = cfg; bc->w = w; bc->mc = mc; bc->tok = tok; bc->tp = tp; bc->pstore = pstore;

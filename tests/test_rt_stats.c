@@ -12,6 +12,7 @@
  */
 #include "test_harness.h"
 #include "api/debug_endpoints.h"
+#include "api/req_trace.h"
 #include "engine/device_worker.h"
 #include "runtime/rt_stats.h"
 #include "runtime/tail_kinds.h"
@@ -366,7 +367,7 @@ static void test_device_thread_identity(void) {
 static void *other_request(void *arg) {
     (void)arg;
     (void)xtc_thread_register("other", NULL);
-    (void)xtc_tail_app(DV_TAIL_REQUEST, debug_request_key("cmpl-b"));
+    (void)xtc_tail_app(DV_TAIL_REQUEST, req_trace_key("cmpl-b"));
     (void)xtc_tail_app(DV_TAIL_ADMIT, 0);
     (void)xtc_tail_app(DV_TAIL_PIECES, 77);
     return NULL;
@@ -383,7 +384,7 @@ static void test_request_trace(void) {
     unsetenv("XTC_TAIL_ENABLE");
     debug_trace_requests_start();   /* as --trace-requests does */
     TEST_ASSERT(xtc_thread_register("main", NULL) == XTC_OK, "register");
-    (void)xtc_tail_app(DV_TAIL_REQUEST, debug_request_key("cmpl-a"));
+    (void)xtc_tail_app(DV_TAIL_REQUEST, req_trace_key("cmpl-a"));
     (void)xtc_tail_app(DV_TAIL_ADMIT, 0);
     (void)xtc_tail_app(DV_TAIL_STEP, 7);      /* before it runs: not its step */
     (void)xtc_tail_app(DV_TAIL_STARTED, 0);
@@ -397,9 +398,9 @@ static void test_request_trace(void) {
     (void)xtc_tail_app(DV_TAIL_STEP, 5);      /* after its choice is back: not its step */
     (void)xtc_tail_app(DV_TAIL_END, 200);
     /* The same proc's next request on a kept-alive connection, never ended. */
-    (void)xtc_tail_app(DV_TAIL_REQUEST, debug_request_key("cmpl-c"));
+    (void)xtc_tail_app(DV_TAIL_REQUEST, req_trace_key("cmpl-c"));
     (void)xtc_tail_app(DV_TAIL_ADMIT, 0);
-    (void)xtc_tail_app(DV_TAIL_REQUEST, debug_request_key("cmpl-d"));
+    (void)xtc_tail_app(DV_TAIL_REQUEST, req_trace_key("cmpl-d"));
 
     int found = 0;
     char *a = debug_request_trace_json("cmpl-a", &found);
@@ -420,6 +421,23 @@ static void test_request_trace(void) {
     free(b);
     free(c);
     free(x);
+    /* --engines 2 (review finding 2): each engine's batch core tags its
+     * steps with its trace id, and a request started on core 1 counts
+     * core 1's steps only, not core 2's that ran meanwhile. */
+    (void)xtc_tail_reset();
+    (void)xtc_tail_app(DV_TAIL_REQUEST, req_trace_key("cmpl-e1"));
+    (void)xtc_tail_app(DV_TAIL_ADMIT, 0);
+    (void)xtc_tail_app(DV_TAIL_STARTED, 1);
+    (void)xtc_tail_app(DV_TAIL_STEP, DV_TAIL_STEP_DETAIL(4, 1));
+    (void)xtc_tail_app(DV_TAIL_STEP, DV_TAIL_STEP_DETAIL(6, 2));   /* engine 2's step */
+    (void)xtc_tail_app(DV_TAIL_STEP, DV_TAIL_STEP_DETAIL(1, 1));
+    (void)xtc_tail_app(DV_TAIL_DONE, 0);
+    (void)xtc_tail_app(DV_TAIL_END, 200);
+    char *e = debug_request_trace_json("cmpl-e1", &found);
+    TEST_ASSERT(found && e && strstr(e, "\"steps\":{\"count\":2,\"rows\":5,"),
+                "--engines 2: only its own engine's two steps (5 rows)");
+    TEST_ASSERT(e && count_of(e, "\"rows\":6") == 0, "not the other engine's step");
+    free(e);
     xtc_tail_disable();
     (void)xtc_trace_enable(0);
 }

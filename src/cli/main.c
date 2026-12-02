@@ -1515,6 +1515,8 @@ int main(int argc, char **argv) {
                 return 1;
             }
             printf("[otlp] request spans go to %s\n", args.otlp_endpoint);
+            /* The recorded path of each request rides on its span. */
+            otlp_request_traces(args.trace_requests || args.debug_endpoints);
         }
         api_ctx.server_config.debug_endpoints = args.debug_endpoints;
         api_ctx.server_config.trace_requests = args.trace_requests;

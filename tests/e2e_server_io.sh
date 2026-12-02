@@ -289,6 +289,34 @@ PY
     && pass "--trace-requests: an unknown id 404, a malformed one 400, /debug/procs still off" \
     || fail "--trace-requests: unknown, malformed or other routes"
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+# With --engines 2, four requests at once (two per engine): each trace's
+# steps come from one device thread (its engine's), and number at most the
+# request's tokens plus a few prompt chunks, not both engines' steps.
+start_server --trace-requests --engines 2 --parallel 2 --threads 4 || exit 1
+for i in 1 2 3 4; do
+    curl -s -o "$TMP/te$i.json" -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
+        -H "Content-Type: application/json" \
+        -d "$(body "Count to forty, question $i" 48 ',"ignore_eos":true')" &
+done
+wait_jobs() { for p in $(jobs -p); do [ "$p" = "$SERVER_PID" ] || wait "$p"; done; }
+wait_jobs
+for i in 1 2 3 4; do
+    rid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$TMP/te$i.json")
+    curl -s "http://127.0.0.1:$PORT/debug/trace?id=$rid" > "$TMP/tet$i.json"
+done
+python3 - "$TMP"/tet1.json "$TMP"/tet2.json "$TMP"/tet3.json "$TMP"/tet4.json <<'PY' \
+    && pass "--engines 2: each request's trace counts its own engine's steps only" \
+    || fail "--engines 2 traces: $(head -c 300 "$TMP/tet1.json")"
+import json, sys
+for f in sys.argv[1:]:
+    d = json.load(open(f))
+    threads = {s["thread"] for s in d["steps"]["list"]}
+    n = d["steps"]["count"]
+    if not (d["complete"] and len(threads) == 1 and 0 < n <= 48 + 8):
+        print(f, n, threads)
+        sys.exit(1)
+PY
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 unset DAVROS_STATE_DIR
 
 # 7. HTTP/1.1 keep-alive (ROADMAP 3.20): 20 requests on one connection

@@ -288,4 +288,9 @@ long long batch_core_spec_accepted(const BatchCore *bc);
  * contiguous KV. */
 int batch_core_kv_block(const BatchCore *bc);
 
+/* The id the core's DV_TAIL_STEP events carry (runtime/tail_kinds.h), so
+ * a request's trace counts the steps of the core its choices run on; 0
+ * for no core. Fixed at create. */
+unsigned batch_core_trace_id(const BatchCore *bc);
+
 #endif /* DAVROS_ENGINE_BATCH_CORE_H */

@@ -513,6 +513,7 @@ SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_
         return NULL;
     }
     sj->step_timeout_s = ctx->server_config.step_timeout_s;
+    for (int i = 0; i < sj->n; i++) sj->job.stats.prompt_tokens += sj->q[i].n_ids;   /* the span */
     sj->job.kind = ENGINE_JOB_EXCLUSIVE;
     sj->job.request = (void *)&k_systemone_tag;
     sj->job.free_fn = so_free_fn;

@@ -25,10 +25,20 @@
  * spans of every request, the drained ones included, get one last flush
  * of at most 2 s.
  *
- * Not exported: libxtc's xtc_trace message ring. It records only while
- * tracing is on, which libxtc documents as a debugging tax on every
- * message; the per-request span covers what an operator asks of a trace.
+ * The encoder routes (/v1/embeddings, /v1/rerank and its aliases,
+ * /v1/systemone, /v1/systemone/batch) are spans too, with the status, the
+ * request id, the input tokens and the queue time.
+ *
+ * With --trace-requests (or --debug-endpoints) too, each span carries the
+ * request's path that libxtc recorded (api/req_trace.h): span events for
+ * each choice admitted, queued, started, its first token and its hand-back,
+ * and the reply's end, at their times; and attributes counting the token
+ * messages and the device steps it ran in. The exporter reads them from the
+ * tail ring once per batch, on its own thread; a request the ring no longer
+ * holds goes without them (davros.trace.lost).
  */
+
+#include "api/req_trace.h"
 
 #include <stdint.h>
 
@@ -38,6 +48,7 @@ typedef struct {
     uint8_t     span_id[8];
     uint8_t     parent_id[8];   /* zero: a root span */
     int64_t     start_unix_ns, end_unix_ns;
+    int64_t     start_mono_ns;  /* xtc_clock_mono() at the start: places the trace's events */
     char        name[48];       /* "POST /v1/chat/completions" */
     char        request_id[48]; /* "chatcmpl-..." ("" when none was made) */
     int         status;         /* HTTP status */
@@ -62,8 +73,13 @@ int otlp_traceparent_parse(const char *v, uint8_t trace_id[16], uint8_t parent_i
 int otlp_span_ids(OtlpSpan *s);
 
 /* OTLP/HTTP JSON for spans[0..n) (resource service.name, scope "davros")
- * into a heap string the caller frees, or NULL. */
-char *otlp_json(const OtlpSpan *spans, int n, const char *service);
+ * into a heap string the caller frees, or NULL. traces, if not NULL, holds
+ * each span's recorded path (traces[i] for spans[i]; one not found gets
+ * davros.trace.lost). */
+char *otlp_json(const OtlpSpan *spans, const ReqTrace *traces, int n, const char *service);
+
+/* --trace-requests or --debug-endpoints: spans carry the recorded path. */
+void otlp_request_traces(int on);
 
 /* Starts the export queue for --otlp-endpoint url. Returns 0, or -1 with
  * the reason in why. Spans queue from then on; otlp_exporter_start sends

@@ -29,7 +29,6 @@
 
 #include "api/api_server.h"
 #include <stddef.h>
-#include <stdint.h>
 
 /* JSON for /debug/procs and /debug/loops; heap strings (caller frees) or NULL. */
 char *debug_procs_json(const ApiContext *ctx);
@@ -60,9 +59,6 @@ void debug_tail_start(void);
  * /debug/trace?id= reads. The ring is spilled like debug_tail_start's. */
 void debug_trace_requests_start(void);
 
-/* The DV_TAIL_REQUEST detail of a request id (a 64-bit hash of it). */
-uint64_t debug_request_key(const char *id);
-
 /* GET /debug/trace?id=<request id> (--trace-requests or --debug-endpoints):
  * the request's chain from the tail and the message trace, times in us from
  * the request getting its id:
@@ -74,7 +70,7 @@ uint64_t debug_request_key(const char *id);
  * pieces, done, rejected, end); steps are the device steps planned while
  * one of its choices ran (the first 256 listed); messages are the request
  * proc's sends and receives in that time, each receive naming the send
- * that caused it. *found is 0 when the ring holds no such request (never
+ * that caused it (api/req_trace.h says which events belong to it). *found is 0 when the ring holds no such request (never
  * recorded, or overwritten: "overwritten" counts the records the ring has
  * dropped); the JSON then carries only id and overwritten. Heap string
  * (caller frees) or NULL. */

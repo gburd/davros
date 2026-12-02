@@ -219,6 +219,7 @@ RerankJob *api_rerank_parse(const ApiContext *ctx, const char *body, size_t len,
         return NULL;
     }
     rj->step_timeout_s = ctx->server_config.step_timeout_s;
+    for (int i = 0; i < rj->n; i++) rj->job.stats.prompt_tokens += rj->d[i].n_ids;   /* the span */
     rj->job.kind = ENGINE_JOB_EXCLUSIVE;
     rj->job.request = (void *)&k_rerank_tag;
     rj->job.free_fn = rr_free_fn;

@@ -5,6 +5,7 @@
  */
 #include "test_harness.h"
 #include "api/otlp.h"
+#include "runtime/tail_kinds.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -101,7 +102,7 @@ static void test_json(void) {
     s.queue_s = -1;
     s.prompt_tokens = 37;
     s.completion_tokens = 16;
-    char *j = otlp_json(&s, 1, "davros");
+    char *j = otlp_json(&s, NULL, 1, "davros");
     TEST_ASSERT(j != NULL, "json");
     TEST_ASSERT(j && strstr(j, "\"traceId\":\"101112131415161718191a1b1c1d1e1f\"") &&
                 strstr(j, "\"spanId\":\"a0a1a2a3a4a5a6a7\"") &&
@@ -127,7 +128,7 @@ static void test_json(void) {
     free(j);
     s.status = 503;
     memset(s.parent_id, 0, sizeof(s.parent_id));
-    j = otlp_json(&s, 1, "davros");
+    j = otlp_json(&s, NULL, 1, "davros");
     TEST_ASSERT(j && strstr(j, "\"status\":{\"code\":2}") && !strstr(j, "parentSpanId"),
                 "a 5xx is an error span; a root span has no parent");
     free(j);
@@ -146,7 +147,7 @@ static void test_escaping(void) {
     s.ttft_s = s.queue_s = -1;
     snprintf(s.name, sizeof(s.name), "P \"q\" \\b\nn\x01\xffx");
     snprintf(s.request_id, sizeof(s.request_id), "id\"\\\n\x02\xfe");
-    char *j = otlp_json(&s, 1, "davros");
+    char *j = otlp_json(&s, NULL, 1, "davros");
     TEST_ASSERT(j && strstr(j, "\"name\":\"P \\\"q\\\" \\\\b\\nn\\u0001\xEF\xBF\xBDx\""),
                 "the name's quote, backslash, newline, control byte and bad UTF-8 are escaped");
     TEST_ASSERT(j && strstr(j, "{\"stringValue\":\"id\\\"\\\\\\n\\u0002\xEF\xBF\xBD\"}"),
@@ -158,6 +159,56 @@ static void test_escaping(void) {
     free(j);
 }
 
+/* With --trace-requests, a span carries its request's recorded path:
+ * events at their wall-clock times (the span's start plus the monotonic
+ * offset), only the first token message as an event, the counts as
+ * attributes; a path the ring lost is marked. */
+static void test_trace_events(void) {
+    OtlpSpan s;
+    memset(&s, 0, sizeof(s));
+    s.trace_id[0] = 1;
+    s.span_id[0] = 1;
+    s.status = 200;
+    s.ttft_s = s.queue_s = -1;
+    s.start_unix_ns = 1795987000000000000LL;
+    s.start_mono_ns = 5000;
+    snprintf(s.request_id, sizeof(s.request_id), "chatcmpl-t");
+    ReqTraceEvent ev[] = {
+        { 5000, DV_TAIL_REQUEST, 1 }, { 6000, DV_TAIL_ADMIT, 0 }, { 7000, DV_TAIL_QUEUED, 2 },
+        { 8000, DV_TAIL_STARTED, 0 }, { 9000, DV_TAIL_PIECES, 9 }, { 9500, DV_TAIL_PIECES, 5 },
+        { 10000, DV_TAIL_DONE, 0 }, { 11000, DV_TAIL_END, 200 },
+    };
+    ReqTrace t;
+    memset(&t, 0, sizeof(t));
+    t.found = 1;
+    t.events = ev;
+    t.n_events = (int)(sizeof(ev) / sizeof(ev[0]));
+    t.n_steps = 3;
+    t.step_rows = 12;
+    char *j = otlp_json(&s, &t, 1, "davros");
+    TEST_ASSERT(j && strstr(j, "\"events\":[{\"timeUnixNano\":\"1795987000000001000\",\"name\":\"admit\""),
+                "admit 1 us after the span's start");
+    TEST_ASSERT(j && strstr(j, "\"name\":\"queued\",\"attributes\":[{\"key\":\"davros.queue_position\","
+                               "\"value\":{\"intValue\":\"2\"}}]"), "queued with its position");
+    TEST_ASSERT(j && strstr(j, "{\"timeUnixNano\":\"1795987000000004000\",\"name\":\"first_token\"}") &&
+                !strstr(j, "1795987000000004500"), "only the first token message is an event");
+    TEST_ASSERT(j && strstr(j, "\"name\":\"end\",\"attributes\":[{\"key\":\"http.response.status_code\""),
+                "the end with its status");
+    TEST_ASSERT(j && strstr(j, "\"key\":\"davros.trace.token_messages\",\"value\":{\"intValue\":\"2\"}") &&
+                strstr(j, "\"key\":\"davros.trace.steps\",\"value\":{\"intValue\":\"3\"}") &&
+                strstr(j, "\"key\":\"davros.trace.step_rows\",\"value\":{\"intValue\":\"12\"}"),
+                "counts as attributes");
+    free(j);
+    t.found = 0;
+    j = otlp_json(&s, &t, 1, "davros");
+    TEST_ASSERT(j && strstr(j, "\"key\":\"davros.trace.lost\"") && !strstr(j, "\"events\""),
+                "a lost path is marked, with no events");
+    free(j);
+    j = otlp_json(&s, NULL, 1, "davros");
+    TEST_ASSERT(j && !strstr(j, "davros.trace") && !strstr(j, "\"events\""), "off: neither");
+    free(j);
+}
+
 int main(void) {
     printf("=== OTLP export ===\n");
     RUN_TEST(test_endpoint);
@@ -165,5 +216,6 @@ int main(void) {
     RUN_TEST(test_ids);
     RUN_TEST(test_json);
     RUN_TEST(test_escaping);
+    RUN_TEST(test_trace_events);
     TEST_SUMMARY();
 }

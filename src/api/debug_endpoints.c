@@ -4,7 +4,7 @@
 #include "api/debug_endpoints.h"
 #include "core/log.h"
 #include "api/json_write.h"
-#include "runtime/tail_kinds.h"
+#include "api/req_trace.h"
 
 #include <xtc.h>
 #include <xtc_app.h>
@@ -285,18 +285,13 @@ int debug_tail_from_env(void) {
     return 1;
 }
 
-/* The dial9 dump's and /debug/trace?id='s names of the APP kinds. */
-static const char *const g_tail_kind[DV_TAIL_KINDS] = {
-    NULL, "step", "request", "admit", "queued", "started", "pieces", "done", "rejected", "end"
-};
-
 /* The tail with `sources`, or XTC_TAIL_ENABLE's, plus APP; the kinds'
  * names; the message trace. */
 static void tail_on(unsigned sources) {
     g_tail_on = 1;
     unsigned env = xtc_tail_from_env();
     (void)xtc_tail_enable((env ? env : sources) | XTC_TAIL_APP);
-    for (unsigned k = 1; k < DV_TAIL_KINDS; k++) (void)xtc_tail_app_name(k, g_tail_kind[k]);
+    req_trace_name_kinds();
     (void)xtc_trace_enable(1);          /* causal message trace, /debug/trace */
 }
 
@@ -307,12 +302,6 @@ void debug_tail_start(void) {
 
 void debug_trace_requests_start(void) {
     tail_on(XTC_TAIL_APP);
-}
-
-uint64_t debug_request_key(const char *id) {
-    uint64_t h = 0xcbf29ce484222325ULL;   /* FNV-1a */
-    for (; id && *id; id++) h = (h ^ (unsigned char)*id) * 0x100000001b3ULL;
-    return h;
 }
 
 static const char *trace_kind(int k) {
@@ -411,145 +400,79 @@ char *debug_trace_json(const ApiContext *ctx) {
     return jb_finish(&jb);
 }
 
-/* /debug/trace?id=: one pass over the tail ring, oldest first. The newest
- * DV_TAIL_REQUEST with the id's key names the request proc and opens the
- * request; that proc's APP events follow until its DV_TAIL_END (or its next
- * request: a kept-alive connection serves several on one proc). Device
- * steps count while at least one of its choices is in the engine (between
- * a STARTED and its DONE). */
+/* /debug/trace?id=: the request's events and steps (api/req_trace.h), then
+ * the request proc's sends and receives in xtc_trace's message ring within
+ * the request's time, in HLC order (the HLC's high 48 bits are the same
+ * monotonic clock as the tail's stamps, in microseconds). */
 #define REQ_TRACE_STEPS_MAX 256   /* step records listed; all are counted */
 
-typedef struct {
-    uint64_t  key;
-    xtc_pid_t pid;
-    int       found, open, running, n_events, n_steps, status;
-    int64_t   t0, t_end;
-    long long step_rows;
-    JsonBuf   events, steps;
-} ReqWalk;
-
-static void req_walk_reset(ReqWalk *w) {
-    jb_free(&w->events);
-    jb_free(&w->steps);
-    jb_init(&w->events);
-    jb_init(&w->steps);
-    w->n_events = w->n_steps = w->running = 0;
-    w->step_rows = 0;
-    w->status = -1;
-    w->t_end = INT64_MAX;
-}
-
-static void req_event(ReqWalk *w, const xtc_tail_rec_t *r) {
-    if (w->n_events++) jb_raw(&w->events, ",");
-    jb_raw(&w->events, "{"); jb_key(&w->events, "t_us");
-    jb_int(&w->events, (long long)(((int64_t)r->ts_ns - w->t0) / 1000));
-    jb_raw(&w->events, ","); jb_key(&w->events, "kind"); jb_str(&w->events, g_tail_kind[r->kind]);
-    jb_raw(&w->events, ","); jb_key(&w->events, "detail"); jb_int(&w->events, (long long)r->detail);
-    jb_raw(&w->events, "}");
-}
-
-static void req_step(ReqWalk *w, const xtc_tail_rec_t *r) {
-    w->step_rows += (long long)r->detail;
-    if (w->n_steps++ >= REQ_TRACE_STEPS_MAX) return;
-    char tid[64];
-    pid_str(r->pid, tid, sizeof(tid));
-    if (w->n_steps > 1) jb_raw(&w->steps, ",");
-    jb_raw(&w->steps, "{"); jb_key(&w->steps, "t_us");
-    jb_int(&w->steps, (long long)(((int64_t)r->ts_ns - w->t0) / 1000));
-    jb_raw(&w->steps, ","); jb_key(&w->steps, "rows"); jb_int(&w->steps, (long long)r->detail);
-    jb_raw(&w->steps, ","); jb_key(&w->steps, "thread"); jb_str(&w->steps, tid);
-    jb_raw(&w->steps, "}");
-}
-
-static int req_tail_cb(const xtc_tail_rec_t *r, void *user) {
-    ReqWalk *w = (ReqWalk *)user;
-    if (r->source != XTC_TAIL_APP || r->kind == 0 || r->kind >= DV_TAIL_KINDS) return 0;
-    if (r->kind == DV_TAIL_REQUEST && r->detail == w->key) {
-        req_walk_reset(w);
-        w->found = w->open = 1;
-        w->pid = r->pid;
-        w->t0 = (int64_t)r->ts_ns;
-    } else if (r->kind == DV_TAIL_STEP) {
-        if (w->open && w->running > 0) req_step(w, r);
-        return 0;
-    } else if (!w->open || !xtc_pid_eq(r->pid, w->pid)) {
-        return 0;
-    } else if (r->kind == DV_TAIL_REQUEST) {   /* the proc's next request */
-        w->open = 0;
-        w->t_end = (int64_t)r->ts_ns;
-        return 0;
-    }
-    req_event(w, r);
-    if (r->kind == DV_TAIL_STARTED) w->running++;
-    if (r->kind == DV_TAIL_DONE && w->running > 0) w->running--;
-    if (r->kind == DV_TAIL_END) {
-        w->open = 0;
-        w->status = (int)r->detail;
-        w->t_end = (int64_t)r->ts_ns;
-    }
-    return 0;
-}
-
-/* xtc_trace's sends and receives of the request proc within the request,
- * in HLC order (the HLC's high 48 bits are the same monotonic clock as the
- * tail's stamps, in microseconds). */
-typedef struct { const ReqWalk *w; JsonBuf *jb; int n; } ReqMsgWalk;
+typedef struct { const ReqTrace *t; JsonBuf *jb; int n; } ReqMsgWalk;
 
 static int req_msg_cb(const xtc_trace_rec_t *r, void *user) {
     ReqMsgWalk *m = (ReqMsgWalk *)user;
-    int64_t t_us = (int64_t)(r->hlc >> 16);
-    if (!xtc_pid_eq(r->self, m->w->pid) || t_us < m->w->t0 / 1000 || t_us > m->w->t_end / 1000)
-        return 0;
+    int64_t t_us = (int64_t)(r->hlc >> 16), t0 = m->t->t0_ns / 1000;
+    if (!xtc_pid_eq(r->self, m->t->pid) || t_us < t0 || t_us > m->t->t_end_ns / 1000) return 0;
     char b[64];
     pid_str(r->peer, b, sizeof(b));
-    if (m->n++) jb_raw(m->jb, ",");
-    jb_raw(m->jb, "{"); jb_key(m->jb, "hlc"); jb_int(m->jb, (long long)r->hlc);
-    if (r->kind == XTC_TRACE_RECV) { jb_raw(m->jb, ","); jb_key(m->jb, "cause"); jb_int(m->jb, (long long)r->cause); }
-    jb_raw(m->jb, ","); jb_key(m->jb, "t_us"); jb_int(m->jb, (long long)(t_us - m->w->t0 / 1000));
-    jb_raw(m->jb, ","); jb_key(m->jb, "kind"); jb_str(m->jb, trace_kind(r->kind));
-    jb_raw(m->jb, ","); jb_key(m->jb, "peer"); jb_str(m->jb, xtc_pid_is_none(r->peer) ? NULL : b);
-    jb_raw(m->jb, ","); jb_key(m->jb, "peer_name"); name_of(r->peer, m->jb);
-    jb_raw(m->jb, ","); jb_key(m->jb, "bytes"); jb_int(m->jb, r->detail);
-    jb_raw(m->jb, "}");
+    JsonBuf *jb = m->jb;
+    if (m->n++) jb_raw(jb, ",");
+    jb_raw(jb, "{"); jb_key(jb, "hlc"); jb_int(jb, (long long)r->hlc);
+    if (r->kind == XTC_TRACE_RECV) { jb_raw(jb, ","); jb_key(jb, "cause"); jb_int(jb, (long long)r->cause); }
+    jb_raw(jb, ","); jb_key(jb, "t_us"); jb_int(jb, (long long)(t_us - t0));
+    jb_raw(jb, ","); jb_key(jb, "kind"); jb_str(jb, trace_kind(r->kind));
+    jb_raw(jb, ","); jb_key(jb, "peer"); jb_str(jb, xtc_pid_is_none(r->peer) ? NULL : b);
+    jb_raw(jb, ","); jb_key(jb, "peer_name"); name_of(r->peer, jb);
+    jb_raw(jb, ","); jb_key(jb, "bytes"); jb_int(jb, r->detail);
+    jb_raw(jb, "}");
     return 0;
 }
 
+static void req_trace_body(JsonBuf *jb, const ReqTrace *t) {
+    char p[64];
+    pid_str(t->pid, p, sizeof(p));
+    jb_raw(jb, ","); jb_key(jb, "pid"); jb_str(jb, p);
+    jb_raw(jb, ","); jb_key(jb, "complete"); jb_bool(jb, t->status >= 0);
+    jb_raw(jb, ","); jb_key(jb, "status");
+    if (t->status >= 0) jb_int(jb, t->status); else jb_raw(jb, "null");
+    jb_raw(jb, ","); jb_key(jb, "events"); jb_raw(jb, "[");
+    for (int i = 0; i < t->n_events; i++) {
+        const ReqTraceEvent *e = &t->events[i];
+        jb_raw(jb, i ? ",{" : "{"); jb_key(jb, "t_us"); jb_int(jb, (long long)((e->t_ns - t->t0_ns) / 1000));
+        jb_raw(jb, ","); jb_key(jb, "kind"); jb_str(jb, req_trace_kind_name(e->kind));
+        jb_raw(jb, ","); jb_key(jb, "detail"); jb_int(jb, (long long)e->detail);
+        jb_raw(jb, "}");
+    }
+    jb_raw(jb, "],"); jb_key(jb, "steps"); jb_raw(jb, "{");
+    jb_key(jb, "count"); jb_int(jb, t->n_steps);
+    jb_raw(jb, ","); jb_key(jb, "rows"); jb_int(jb, t->step_rows);
+    jb_raw(jb, ","); jb_key(jb, "list"); jb_raw(jb, "[");
+    for (int i = 0; i < t->n_steps && i < t->max_steps; i++) {
+        const ReqTraceStep *st = &t->steps[i];
+        char tid[64];
+        pid_str(st->thread, tid, sizeof(tid));
+        jb_raw(jb, i ? ",{" : "{"); jb_key(jb, "t_us"); jb_int(jb, (long long)((st->t_ns - t->t0_ns) / 1000));
+        jb_raw(jb, ","); jb_key(jb, "rows"); jb_int(jb, (long long)st->rows);
+        jb_raw(jb, ","); jb_key(jb, "thread"); jb_str(jb, tid);
+        jb_raw(jb, "}");
+    }
+    jb_raw(jb, "]},"); jb_key(jb, "messages"); jb_raw(jb, "[");
+    ReqMsgWalk m = { t, jb, 0 };
+    (void)xtc_trace_dump(req_msg_cb, &m);
+    jb_raw(jb, "]");
+}
+
 char *debug_request_trace_json(const char *id, int *found) {
-    ReqWalk w;
-    memset(&w, 0, sizeof(w));
-    jb_init(&w.events);
-    jb_init(&w.steps);
-    w.key = debug_request_key(id);
-    w.status = -1;
-    w.t_end = INT64_MAX;
-    (void)xtc_tail_read(req_tail_cb, &w);
-    *found = w.found;
+    ReqTrace t;
+    memset(&t, 0, sizeof(t));
+    t.key = req_trace_key(id);
+    t.max_steps = REQ_TRACE_STEPS_MAX;
+    (void)req_trace_collect(&t, 1);
+    *found = t.found;
     JsonBuf jb;
     jb_init(&jb);
     jb_raw(&jb, "{"); jb_key(&jb, "id"); jb_str(&jb, id);
-    if (w.found) {
-        char p[64];
-        pid_str(w.pid, p, sizeof(p));
-        char *ev = jb_finish(&w.events), *st = jb_finish(&w.steps);
-        jb_raw(&jb, ","); jb_key(&jb, "pid"); jb_str(&jb, p);
-        jb_raw(&jb, ","); jb_key(&jb, "complete"); jb_bool(&jb, w.status >= 0);
-        jb_raw(&jb, ","); jb_key(&jb, "status");
-        if (w.status >= 0) jb_int(&jb, w.status); else jb_raw(&jb, "null");
-        jb_raw(&jb, ","); jb_key(&jb, "events"); jb_raw(&jb, "["); jb_raw(&jb, ev ? ev : "");
-        jb_raw(&jb, "],"); jb_key(&jb, "steps"); jb_raw(&jb, "{");
-        jb_key(&jb, "count"); jb_int(&jb, w.n_steps);
-        jb_raw(&jb, ","); jb_key(&jb, "rows"); jb_int(&jb, w.step_rows);
-        jb_raw(&jb, ","); jb_key(&jb, "list"); jb_raw(&jb, "["); jb_raw(&jb, st ? st : "");
-        jb_raw(&jb, "]},"); jb_key(&jb, "messages"); jb_raw(&jb, "[");
-        free(ev);
-        free(st);
-        ReqMsgWalk m = { &w, &jb, 0 };
-        (void)xtc_trace_dump(req_msg_cb, &m);
-        jb_raw(&jb, "]");
-    } else {
-        jb_free(&w.events);
-        jb_free(&w.steps);
-    }
+    if (t.found) req_trace_body(&jb, &t);
+    req_trace_free(&t, 1);
     jb_raw(&jb, ","); jb_key(&jb, "overwritten"); jb_int(&jb, (long long)xtc_tail_dropped());
     jb_raw(&jb, "}");
     return jb_finish(&jb);

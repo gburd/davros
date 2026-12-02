@@ -147,6 +147,7 @@ EmbedJob *api_embeddings_parse(const ApiContext *ctx, const char *body, size_t l
         return NULL;
     }
     ej->step_timeout_s = ctx->server_config.step_timeout_s;
+    ej->job.stats.prompt_tokens = ej->total_tokens;   /* the request's span */
     ej->job.kind = ENGINE_JOB_EXCLUSIVE;
     ej->job.request = (void *)&k_embed_tag;
     ej->job.free_fn = embed_free_fn;

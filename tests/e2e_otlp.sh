@@ -9,7 +9,10 @@
 #   - a refused request (400) is a span too, with its status;
 #   - two requests on one kept-alive connection: two spans, each with its
 #     own status;
+#   - the encoder routes (rerank, systemone) are spans too, and with an
+#     embedding model (DAVROS_EMBED_MODEL) /v1/embeddings with its tokens;
 #   - /v1/config names the endpoint; /metrics counts the exported spans;
+#   - with --trace-requests a span carries the request's events and counts;
 #   - SIGTERM with a request running: the request finishes, the process
 #     exits 0, and that request's span reaches the collector;
 #   - with the collector gone and its name taking 3 s to resolve
@@ -63,9 +66,11 @@ python3 "$TMP/sink.py" "$SINK_PORT" "$TMP/spans.jsonl" &
 SINK_PID=$!
 touch "$TMP/spans.jsonl"
 
-start_server() {  # start_server <log> [env assignment]
-    env ${2:+"$2"} "$BIN" --model "$MODEL" --port "$PORT" --server --web-ui off --metrics \
-        --no-update-check --threads 2 --otlp-endpoint "http://127.0.0.1:$SINK_PORT" > "$1" 2>&1 &
+start_server() {  # start_server <log> [env assignment] [flags...]
+    local log=$1 envs=${2:-}
+    shift; [ $# -gt 0 ] && shift
+    env ${envs:+"$envs"} "$BIN" --model "$MODEL" --port "$PORT" --server --web-ui off --metrics \
+        --no-update-check --threads 2 --otlp-endpoint "http://127.0.0.1:$SINK_PORT" "$@" > "$log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
         curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
@@ -140,6 +145,18 @@ st=$(tail -2 "$TMP/spans.jsonl" | span_status | tr '\n' ' ')
     && pass "one kept-alive connection: each request's span has its own status" \
     || fail "kept-alive spans: replies '$ka' (code, new connections), span statuses '$st'"
 
+# The encoder routes are spans too: on this decoder model /v1/rerank and
+# /v1/systemone answer 501, each a span with its route and status.
+for r in rerank systemone; do
+    curl -s -o /dev/null -X POST "http://127.0.0.1:$PORT/v1/$r" -H "Content-Type: application/json" \
+        -d '{"query":"q","documents":["a"],"state":{},"questions":{"a":{}}}'
+done
+wait_spans 7 || true
+grep '"name": "POST /v1/rerank"' "$TMP/spans.jsonl" | grep -q '"intValue": "501"' &&
+    grep '"name": "POST /v1/systemone"' "$TMP/spans.jsonl" | grep -q '"intValue": "501"' \
+    && pass "the encoder routes are spans (rerank, systemone: 501 on a decoder model)" \
+    || fail "encoder spans: $(tail -2 "$TMP/spans.jsonl")"
+
 curl -s "http://127.0.0.1:$PORT/v1/config" |
     grep -q "\"otlp_endpoint\":\"http://127.0.0.1:$SINK_PORT\"" \
     && pass "/v1/config names the endpoint" || fail "/v1/config: no otlp_endpoint"
@@ -182,6 +199,57 @@ else
 fi
 grep -q 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|runtime error:' "$TMP/server.log" &&
     fail "sanitizer report in the server log"
+
+# With --trace-requests the span carries the request's recorded path:
+# events (admit, started, first_token, done, end) and the counts.
+start_server "$TMP/server-tr.log" "" --trace-requests --parallel 2
+: > "$TMP/spans.jsonl"
+chat "$TMP/t"
+id=$(sed -n 's/.*"id":"\(chatcmpl-[0-9a-f]*\)".*/\1/p' "$TMP/t.json")
+wait_spans 1 || true
+python3 - "$TMP/spans.jsonl" "$id" <<'PY' && pass "--trace-requests: the span carries admit, started, first_token, done and end events and the step count" \
+    || fail "traced span: $(tail -1 "$TMP/spans.jsonl" | head -c 600)"
+import json, sys
+spans = [json.loads(l) for l in open(sys.argv[1])]
+s = [x for x in spans if any(a["key"] == "gen_ai.response.id" and a["value"]["stringValue"] == sys.argv[2]
+                             for a in x["attributes"])][0]
+names = [e["name"] for e in s["events"]]
+t = [int(e["timeUnixNano"]) for e in s["events"]]
+a = {x["key"]: x["value"] for x in s["attributes"]}
+ok = names[:2] == ["admit", "started"] and "first_token" in names and names[-2:] == ["done", "end"]
+ok = ok and t == sorted(t) and int(s["startTimeUnixNano"]) <= t[0] and t[-1] <= int(s["endTimeUnixNano"])
+ok = ok and int(a["davros.trace.steps"]["intValue"]) > 0 and int(a["davros.trace.token_messages"]["intValue"]) > 0
+sys.exit(0 if ok else 1)
+PY
+stop_server "with --trace-requests" 10
+
+# An embedding model (DAVROS_EMBED_MODEL, a bert GGUF; skipped when unset):
+# /v1/embeddings is a span with status 200, its id, the input tokens and
+# the queue time, and with --trace-requests its admit, started, done and end.
+if [ -n "${DAVROS_EMBED_MODEL:-}" ]; then
+    MODEL_CHAT=$MODEL; MODEL=$DAVROS_EMBED_MODEL
+    start_server "$TMP/server-emb.log" "" --trace-requests
+    : > "$TMP/spans.jsonl"
+    curl -s -o "$TMP/e.json" -X POST "http://127.0.0.1:$PORT/v1/embeddings" \
+        -H "Content-Type: application/json" -d '{"input":["hello world","a second input"]}'
+    wait_spans 1 || true
+    python3 - "$TMP/spans.jsonl" "$TMP/e.json" <<'PY' && pass "/v1/embeddings: a span with status 200, the request id, input tokens, queue time and its events" \
+        || fail "embeddings span: $(tail -1 "$TMP/spans.jsonl" | head -c 600)"
+import json, sys
+s = json.loads(open(sys.argv[1]).readline())
+u = json.load(open(sys.argv[2]))["usage"]["prompt_tokens"]
+a = {x["key"]: x["value"] for x in s["attributes"]}
+names = [e["name"] for e in s.get("events", [])]
+sys.exit(0 if s["name"] == "POST /v1/embeddings" and a["http.response.status_code"]["intValue"] == "200"
+         and a["gen_ai.response.id"]["stringValue"].startswith("embd-")
+         and int(a["gen_ai.usage.input_tokens"]["intValue"]) == u and "davros.queue_time_s" in a
+         and names == ["admit", "started", "done", "end"] else 1)
+PY
+    stop_server "embedding model" 10
+    MODEL=$MODEL_CHAT
+else
+    echo "  (DAVROS_EMBED_MODEL unset: the /v1/embeddings span is not checked)"
+fi
 
 # The collector goes away and its name takes 3 s to resolve: requests are
 # served as before, the server's loop does not wait for the lookup, and

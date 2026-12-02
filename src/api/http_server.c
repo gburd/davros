@@ -128,6 +128,7 @@
 #include "transformer/generate.h"
 #include "core/debug.h"
 #include "api/debug_endpoints.h"
+#include "api/req_trace.h"
 #include "api/embeddings.h"
 #include "api/systemone.h"
 #include "api/rerank.h"
@@ -3128,7 +3129,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     free_body(c);
     snprintf(c->id, sizeof(c->id), "%s", cj->job.public_id);   /* xtc_proc_userdata */
     (void)xtc_proc_set_label(c->id);   /* /debug/procs, xtc_dump, the tail's LABEL event */
-    (void)xtc_tail_app(DV_TAIL_REQUEST, debug_request_key(c->id));   /* /debug/trace?id= */
+    (void)xtc_tail_app(DV_TAIL_REQUEST, req_trace_key(c->id));   /* /debug/trace?id= */
 
     o->eng_units = o->n;
     o->eng_prio = cj->job.priority;
@@ -3269,7 +3270,8 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
                     }
                 }
             } else if (kind == ENGINE_STARTED) {
-                (void)xtc_tail_app(DV_TAIL_STARTED, 0);
+                /* Its engine's core: the trace counts that core's steps. */
+                (void)xtc_tail_app(DV_TAIL_STARTED, batch_core_trace_id(o->esh->core));
                 if (!o->t_started) o->t_started = xtc_clock_mono();
                 (void)xtc_proc_set_class(ctx->cls_stream);   /* tokens follow: latency class */
                 /* The stream's 200 waits for the first token (chat_out_pieces)
@@ -3330,6 +3332,7 @@ static void otlp_span_begin(Conn *c, const char *path, const char *traceparent) 
     (void)otlp_traceparent_parse(traceparent, c->span.trace_id, c->span.parent_id);
     if (otlp_span_ids(&c->span) != 0) return;
     c->span.start_unix_ns = xtc_clock_real();
+    c->span.start_mono_ns = xtc_clock_mono();
     snprintf(c->span.name, sizeof(c->span.name), "POST %.40s", path);   /* the routes are short */
     c->span.ttft_s = c->span.queue_s = -1;
     c->span_on = 1;
@@ -3352,7 +3355,7 @@ static void otlp_span_end(Conn *c, const ChatOut *o) {
     snprintf(s->request_id, sizeof(s->request_id), "%s", c->id);
     if (o && o->t_first && o->t_arrival) s->ttft_s = (double)(o->t_first - o->t_arrival) / 1e9;
     if (o && o->t_started && o->t_arrival) s->queue_s = (double)(o->t_started - o->t_arrival) / 1e9;
-    otlp_submit(s);
+    otlp_submit(s);   /* an encoder route's queue_s and prompt_tokens: exclusive_wait */
 }
 
 /* ── Per-connection request proc ─────────────────────────────────────────── */
@@ -3680,13 +3683,17 @@ static void handle_connection(Conn *c) {
         otlp_span_begin(c, req.path, req.traceparent);
         handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 0, DIALECT_MESSAGES);
     } else if (post && strcmp(req.path, "/v1/embeddings") == 0) {
+        otlp_span_begin(c, req.path, req.traceparent);
         status = handle_embeddings(c, req.body, req.body_len, ctx, extra_headers);
     } else if (post && strcmp(req.path, "/v1/systemone") == 0) {
+        otlp_span_begin(c, req.path, req.traceparent);
         status = handle_systemone(c, req.body, req.body_len, ctx, 0, extra_headers);
     } else if (post && strcmp(req.path, "/v1/systemone/batch") == 0) {
+        otlp_span_begin(c, req.path, req.traceparent);
         status = handle_systemone(c, req.body, req.body_len, ctx, 1, extra_headers);
     } else if (post && (strcmp(req.path, "/v1/rerank") == 0 || strcmp(req.path, "/rerank") == 0 ||
                         strcmp(req.path, "/v1/reranking") == 0 || strcmp(req.path, "/reranking") == 0)) {
+        otlp_span_begin(c, req.path, req.traceparent);
         status = handle_rerank(c, req.body, req.body_len, ctx, extra_headers);
     } else if (post && strcmp(req.path, "/tokenize") == 0) {
         status = handle_tokenize(c, req.body, req.body_len, ctx, extra_headers, 0);
@@ -3724,7 +3731,12 @@ static void handle_connection(Conn *c) {
 static int exclusive_wait(Conn *c, ApiContext *ctx, EngineJob *job, const char *id_prefix,
                           const char *extra_headers) {
     job->requester = xtc_self();
-    snprintf(job->public_id, sizeof(job->public_id), "%s-%llx", id_prefix, (unsigned long long)xtc_clock_mono());
+    const int64_t t_arrival = xtc_clock_mono();
+    snprintf(job->public_id, sizeof(job->public_id), "%s-%llx", id_prefix, (unsigned long long)t_arrival);
+    snprintf(c->id, sizeof(c->id), "%s", job->public_id);   /* req_log, the span, /debug/procs */
+    (void)xtc_proc_set_label(c->id);
+    (void)xtc_tail_app(DV_TAIL_REQUEST, req_trace_key(c->id));
+    c->span.prompt_tokens = job->stats.prompt_tokens;   /* the parse counted them */
     gen_params_default(&job->gp);
     int units = 0;
     EngineShared *esh = engine_at(ctx, engine_for_job(ctx, job, &units));
@@ -3739,6 +3751,7 @@ static int exclusive_wait(Conn *c, ApiContext *ctx, EngineJob *job, const char *
         send_error_ex(c, 503, "Server is shutting down", extra_headers);
         return 503;
     }
+    (void)xtc_tail_app(DV_TAIL_ADMIT, 0);
     int got = 0, gone = 0;
     while (!got) {
         uint32_t rev = 0;
@@ -3770,9 +3783,15 @@ static int exclusive_wait(Conn *c, ApiContext *ctx, EngineJob *job, const char *
                     eng = engine_wait_restart(esh, eng, ENGINE_RESTART_WAIT_NS);
                     if (xtc_pid_is_none(eng)) got = -1;
                 }
+            } else if (kind == ENGINE_STARTED && sz >= sizeof(EngineJobMsg) &&
+                       ((EngineJobMsg *)m)->job == job) {
+                (void)xtc_tail_app(DV_TAIL_STARTED, 0);
+                c->span.queue_s = (double)(xtc_clock_mono() - t_arrival) / 1e9;
             } else if ((kind == ENGINE_DONE || kind == ENGINE_REJECTED) && sz >= sizeof(EngineJobMsg) &&
                        ((EngineJobMsg *)m)->job == job) {
                 got = kind == ENGINE_DONE ? 1 : 2;
+                (void)xtc_tail_app(got == 1 ? DV_TAIL_DONE : DV_TAIL_REJECTED,
+                                   got == 1 ? 0 : (uint64_t)job->reject_status);
             }
             xtc_free(m);
         }

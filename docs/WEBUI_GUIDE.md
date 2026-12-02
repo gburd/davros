@@ -171,6 +171,15 @@ it follows a collector that moves: a collector that is down, slow or slow to res
 of every request, the ones the drain lets finish included, are sent in one last flush of at most
 2 s. Plain HTTP only; run the collector on the host or a trusted network.
 
+The encoder routes (`/v1/embeddings`, `/v1/rerank` and its aliases, `/v1/systemone`,
+`/v1/systemone/batch`) are spans too, with the status, the request id, the input tokens and the
+queue time. With `--trace-requests` (or `--debug-endpoints`) as well, each span carries the path
+the server recorded for it: span events `admit`, `queued` (with `davros.queue_position`),
+`started`, `first_token`, `done` (or `rejected`) and `end`, at the times they happened, and the
+attributes `davros.trace.token_messages`, `davros.trace.steps` and `davros.trace.step_rows` (the
+batched device steps that ran while the request was in the engine). A request whose events the
+recording ring has already overwritten gets `davros.trace.lost` instead.
+
 `POST /v1/completions` takes a `prompt` (a string, an array of strings, an array of token ids,
 or an array of token-id arrays; each is a prompt of its own, at most 64 choices with `n`) and
 feeds it to the model as it is, without the chat template (token ids exactly as given, no BOS
