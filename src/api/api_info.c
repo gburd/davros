@@ -427,6 +427,9 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "attention");
     jb_str(&jb, !gpu || enc_gpu ? NULL : ctx->gpu_ops->attention(ctx->gpu_part) == DV_ATTN_GQA ? "gqa" : "head");
     jb_raw(&jb, ","); jb_key(&jb, "gpu_layers"); jb_int(&jb, gpu ? ctx->gpu_layers : 0);
+    /* The KV cache the GPU part holds (runtime.kv_type is the CPU's). */
+    jb_raw(&jb, ","); jb_key(&jb, "kv_type");
+    jb_str(&jb, ctx && ctx->gpu_part && ctx->n_parts > 0 ? ctx->part_kv[ctx->n_parts - 1] : NULL);
     /* --device openvino: the prefill device beside the CPU (null: none). */
     jb_raw(&jb, ","); jb_key(&jb, "prefill");
     if (ctx && ctx->prefill_part) {
@@ -509,6 +512,7 @@ char *api_config_json(const ApiContext *ctx) {
             jb_raw(&jb, ","); jb_key(&jb, "first_layer"); jb_int(&jb, ctx->part_l0[i]);
             jb_raw(&jb, ","); jb_key(&jb, "tensor_parallel");
             jb_int(&jb, ctx->part_tp[i] > 1 ? ctx->part_tp[i] : 1);
+            jb_raw(&jb, ","); jb_key(&jb, "kv_type"); jb_str(&jb, ctx->part_kv[i]);
             /* Every GPU of the part, the first being "name". */
             jb_raw(&jb, ","); jb_key(&jb, "devices"); jb_raw(&jb, "[");
             for (int r = 0; r < (ctx->part_tp[i] > 1 ? ctx->part_tp[i] : 1); r++) {

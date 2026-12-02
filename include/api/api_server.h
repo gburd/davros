@@ -162,6 +162,10 @@ typedef struct {
      * after the part. */
     DvDevice        *part_tp_dev[API_MAX_PARTS][DV_TP_MAX - 1];
     int              part_tp[API_MAX_PARTS];
+    /* The KV cache each part holds: "f32", "f16" or "i8" (device_note_kv_types;
+     * NULL when its bytes match none of them). A GPU part may differ from
+     * --kv-type: QK-norm models keep F32 on the CPU but 8 bits on a GPU. */
+    const char      *part_kv[API_MAX_PARTS];
     int              n_parts;
     /* A --device list (ROADMAP 5.6): the parts are on several devices in
      * list order, part_l0 their layer ranges; one device thread each. */

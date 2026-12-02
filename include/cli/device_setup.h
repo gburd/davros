@@ -90,6 +90,13 @@ int device_fit_budget(const char *device, const Config *cfg, const MoEConfig *mc
  * RAM (an integrated GPU). Shared by device_setup and device_setup_multi. */
 size_t device_room(const DvBackendOps *ops, DvDevice *d);
 
+/* Records in ctx->part_kv the KV cache each part holds, for /v1/config: a
+ * CPU part's is --kv-type's; a device's is read from its kv_bytes_per_pos
+ * (64, 32 or 17 sixteenths of a byte an element: "f32", "f16", "i8";
+ * NULL for any other count). Once, after device_setup: an isolated
+ * device's count is a call to its process. */
+void device_note_kv_types(ApiContext *ctx, const Config *cfg, const MoEConfig *mc);
+
 /* Frees the parts and closes the devices. After the engine stopped. */
 void device_teardown(ApiContext *ctx);
 

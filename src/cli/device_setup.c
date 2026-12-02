@@ -11,6 +11,7 @@
 #include "distributed/dist_plan.h"
 #include "engine/host_ffn.h"
 #include "engine/prefill_dev.h"
+#include "kv_cache/kv_quant_ops.h"
 #include "kv_cache/kv_strategy.h"
 #include "core/bw_cache.h"
 #include "core/hardware_profile.h"
@@ -136,6 +137,30 @@ static int fit_cpu_context(const Config *cfg, const MoEConfig *mc, int cpu_layer
     long long fit = budget / slots;
     int floor = ctx_len < 256 ? ctx_len : 256;
     return fit < floor ? 0 : (int)fit;
+}
+
+void device_note_kv_types(ApiContext *ctx, const Config *cfg, const MoEConfig *mc) {
+    /* The GPU modules' head width (QK-norm models have their own). */
+    const int hd = mc && mc->has_qk_norm && mc->attn_head_dim > 0 ? mc->attn_head_dim
+                                                                  : cfg->dim / cfg->n_heads;
+    for (int i = 0; i < ctx->n_parts; i++) {
+        const DvBackendOps *ops = ctx->part_ops[i];
+        if (strcmp(ops->name, "cpu") == 0) {
+            ctx->part_kv[i] = kv_strategy_kv_type() == KV_TYPE_I8   ? "i8"
+                              : kv_strategy_kv_type() == KV_TYPE_I4 ? "i4"
+                                                                    : "f32";
+            continue;
+        }
+        /* A part's first layer's K and V: two rows of n_kv_heads x hd. */
+        const int l0 = ctx->part_l0[i];
+        const size_t per = ops->kv_bytes_per_pos(ctx->part_dev[i], cfg, mc, l0, l0 + 1);
+        const size_t elems = (size_t)2 * (size_t)cfg->n_kv_heads * (size_t)hd;
+        ctx->part_kv[i] = per == 0                 ? NULL
+                          : per * 16 == elems * 64 ? "f32"
+                          : per * 16 == elems * 32 ? "f16"
+                          : per * 16 == elems * 17 ? "i8"
+                                                   : NULL;
+    }
 }
 
 void device_teardown(ApiContext *ctx) {

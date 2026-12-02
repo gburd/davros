@@ -269,7 +269,8 @@ fi
 
 # --kv-type in the device process (DvHost.kv_type). kv_run <name> [flags]:
 # starts a server, records the part's memory from the start-up line, the
-# context and kv_type from /v1/config, and a greedy reply, then stops it.
+# context, kv_type and the device part's from /v1/config, and a greedy
+# reply, then stops it.
 kv_run() {
     local name=$1; shift
     start_server none "$@" ||
@@ -279,7 +280,8 @@ kv_run() {
     curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c '
 import json, sys
 c = json.load(sys.stdin)
-print(c["model"]["context_length"], c["runtime"]["kv_type"])' > "$TMP/kv-$name.cfg"
+print(c["model"]["context_length"], c["runtime"]["kv_type"], c["features"]["device"]["kv_type"])' \
+        > "$TMP/kv-$name.cfg"
     chat 'What is the capital of France?' 16 "$TMP/kv-$name"
     python3 -c 'import json, sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])' \
         < "$TMP/kv-$name.json" > "$TMP/kv-$name.txt" 2>/dev/null
@@ -293,7 +295,7 @@ if [ -n "$d" ] && [ -n "$q" ] && awk -v d="$d" -v q="$q" 'BEGIN { exit !(q < d) 
 else
     fail "kv: the device process's part with --kv-type i8 is '$q' GB, default '$d' GB"
 fi
-grep -q ' i8$' "$TMP/kv-i8.cfg" && pass "kv: /v1/config says kv_type i8" \
+grep -q ' i8 i8$' "$TMP/kv-i8.cfg" && pass "kv: /v1/config says kv_type i8, the device's too" \
     || fail "kv: /v1/config: $(cat "$TMP/kv-i8.cfg")"
 if [ "$DEV" != cpu-isolated ]; then
     ISO=
