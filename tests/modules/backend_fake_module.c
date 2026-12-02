@@ -21,7 +21,10 @@
  *   abi11: an ABI 11 module (DvHost.kv_type, a table that ends at
  *         prefill_end): its entry refuses a host without kv_type, and its
  *         part_fixed_bytes, tensor-parallel and host_ffn_supported slots
- *         hold ops past the table's size, which the host must not see.
+ *         hold ops past the table's size, which the host must not see;
+ *   abi12: an ABI 12 module (a table that ends at tp_kv_bytes_per_pos):
+ *         its host_ffn_supported slot holds an op past the table's size.
+ * The ok module's table is this ABI's (13), with host_ffn_supported.
  * The size, id and ok modules check the host the way a real module does
  * (dv_host_refused).
  */
@@ -36,6 +39,7 @@
 #define FAKE_oldid 6
 #define FAKE_prev 7
 #define FAKE_abi11 8
+#define FAKE_abi12 9
 
 #if FAKE_KIND == FAKE_abi
 static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI + 1, .name = "fakeabi" };
@@ -51,6 +55,20 @@ static const DvBackendOps g_ops = { .size = (uint32_t)DV_BACKEND_OPS_MIN_SIZE, .
 #elif FAKE_KIND == FAKE_prev
 static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI - 1,
                                     .name = "fakeprev" };
+#elif FAKE_KIND == FAKE_abi12
+static size_t past_kv(const Config *c, const MoEConfig *mc, int l0, int l1, int r, int n) {
+    (void)c; (void)mc; (void)l0; (void)l1; (void)r; (void)n;
+    return 1;
+}
+static const char *past_host_ffn(const DvDevice *d, const Config *c, const TransformerWeights *w,
+                                 const MoEConfig *mc) {
+    (void)d; (void)c; (void)w; (void)mc;
+    return NULL;
+}
+static const DvBackendOps g_ops = {
+    .size = (uint32_t)offsetof(DvBackendOps, host_ffn_supported), .abi = 12, .name = "fakeabi12",
+    .tp_kv_bytes_per_pos = past_kv, .host_ffn_supported = past_host_ffn,
+};
 #elif FAKE_KIND == FAKE_abi11
 static size_t past_fixed(const DvDevice *d, const Config *c, const TransformerWeights *w,
                          const DvPartSpec *s) {
@@ -79,7 +97,13 @@ static const DvBackendOps g_ops = {
     .host_ffn_supported = past_host_ffn,
 };
 #else
-static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI, .name = "fake" };
+static const char *ok_host_ffn(const DvDevice *d, const Config *c, const TransformerWeights *w,
+                               const MoEConfig *mc) {
+    (void)d; (void)c; (void)w; (void)mc;
+    return "fake";
+}
+static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI, .name = "fake",
+                                    .host_ffn_supported = ok_host_ffn };
 #endif
 
 /* A TransformerWeights with a field added after the host was built. */
@@ -119,6 +143,14 @@ const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi, char 
     if (abi < DV_BACKEND_ABI - 1 || !host || host->abi < DV_BACKEND_ABI - 1) {
         snprintf(err, err_cap, "built for backend ABI %d, this davros has %u", DV_BACKEND_ABI - 1,
                  (unsigned)abi);
+        return NULL;
+    }
+    (void)mine;
+    return &g_ops;
+#elif FAKE_KIND == FAKE_abi12
+    /* ABI 12's dv_host_refused. */
+    if (abi < 12 || !host || host->abi < 12) {
+        snprintf(err, err_cap, "built for backend ABI 12, this davros has %u", (unsigned)abi);
         return NULL;
     }
     (void)mine;

@@ -942,7 +942,7 @@ if(ENABLE_TESTS)
     # TransformerWeights, another davros version) and one it must load. Not
     # beside davros (the build dir), which would load them by name: the
     # test finds them through DAVROS_BACKEND_PATH.
-    foreach(FAKE abi size id ok old oldid prev abi11)
+    foreach(FAKE abi size id ok old oldid prev abi11 abi12)
         add_library(davros-fake${FAKE} MODULE tests/modules/backend_fake_module.c)
         target_compile_definitions(davros-fake${FAKE} PRIVATE FAKE_KIND=FAKE_${FAKE})
         set_target_properties(davros-fake${FAKE} PROPERTIES PREFIX ""

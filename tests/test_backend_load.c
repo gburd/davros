@@ -129,6 +129,17 @@ static void test_loader(void) {
                     !dv_op_has(a11, tp_kv_bytes_per_pos) && !dv_op_has(a11, host_ffn_supported),
                 "its part_fixed_bytes, tensor-parallel and MoE split ops past its table are "
                 "absent");
+    /* An ABI 12 module (tensor parallel, no MoE split): its
+     * host_ffn_supported past the table reads as absent, so it offers no
+     * split (cli/device_setup.c), while its ABI 12 ops are there; this
+     * ABI's table (fakeok) has the op. */
+    err[0] = '\0';
+    const DvBackendOps *a12 = dv_backend_load("fakeabi12", err, sizeof(err));
+    TEST_ASSERT(a12 != NULL && a12->abi == 12, "an ABI 12 module loads");
+    if (!a12) printf("  ABI 12: %s\n", err);
+    TEST_ASSERT(a12 && dv_op_has(a12, tp_kv_bytes_per_pos) && !dv_op_has(a12, host_ffn_supported),
+                "its MoE split op past its table is absent, its tensor-parallel ops are not");
+    TEST_ASSERT(ok && dv_op_has(ok, host_ffn_supported), "an ABI 13 table has the MoE split op");
     /* One of that ABI from another build refuses both offers; the reason
      * reported is the build, not "built for backend ABI <min>". */
     err[0] = '\0';
