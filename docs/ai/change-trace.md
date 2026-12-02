@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-02: model families (wip/w8-models8, ROADMAP 5.9; inventory rows 5-61, 5-64, 5-101, 5-65)
+
+- What: Mistral 7B v0.1's sliding window applied when the GGUF key or config.json gives one
+  (`attention.c` decode, tiled and rows paths; `swa_pattern` 0 = every layer); Phi-2, SmolLM3,
+  StarCoder2, Granite 3.x, OLMo 2, Falcon, Command-R and Cohere2 load and run on the CPU;
+  ggml-org's Qwen3.5 GGUFs (fused `attn_qkv_gate` / `ssm_beta_alpha`, an MTP block) load.
+- How: the families share new Config fields, all 0 for older models: `layer_norm` (LayerNorm
+  with biases through `transformer_norm()`), `parallel_ffn` (attention output to xb2, the FFN
+  reads the normed input left in xb), `residual_scale` and `logit_scale` (Granite, Command-R),
+  `qk_norm_full` (OLMo 2); `nope_step` (Llama 4's) now also serves SmolLM3 and Cohere2. New
+  weight arrays `b1`, `b2`, `att_norm_b`, `ffn_norm_b`, `final_norm_b`, `wcls_b`; a NULL `w3`
+  means a gateless FFN (w1 = up). Fused tensors are row views (`fused_rows()`), so every half
+  keeps its zero-copy kernel choice. Most families run the independent-head-width attention;
+  StarCoder2 runs the generic one, which gained LayerNorm and the attention output bias.
+- Checked: each family a scalar reference in `test_gguf_loader_checks.c` written from its
+  llama.cpp `src/models/*.cpp`, decode and batched; real Q8_0 files against llama.cpp
+  (greedy and wikitext-2 PPL within 0.3%): `/scratch/davros/w8-models8/report-draft.md`.
+- Open: the GPU modules do not check the new fields (Command-R passes `vk_model_supported`);
+  OLMo 3's window, Falcon-40B's second norm, Command R+'s QK norms refused at load.
+
 ### 2026-12-03: routed experts on CUDA (wip/w8-cu8, ROADMAP 5.4 / 5.5, 5-18)
 
 - What: a MoE layer's FFN runs on the GPU: the router's logits in f32 (the GEMV with the new
