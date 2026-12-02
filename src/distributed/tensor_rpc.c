@@ -1,5 +1,8 @@
 #include "distributed/tensor_rpc.h"
 #include "api/conn_io.h"
+#include "backend/to_q8_0.h"
+#include "core/f16.h"
+#include <math.h>
 #include <xtc.h>
 #include <xtc_net.h>
 #include <errno.h>
@@ -124,6 +127,55 @@ void rpc_close(int fd) {
 }
 
 #endif
+
+uint32_t rpc_wire_words(RpcWire w, int n) {
+    if (n <= 0) return 0;
+    switch (w) {
+    case RPC_WIRE_F16: return (uint32_t)(n + 1) / 2;
+    case RPC_WIRE_Q8:  return n % 32 ? 0 : (uint32_t)(n / 32) * (1 + 32 / 4);
+    default:           return (uint32_t)n;
+    }
+}
+
+/* f as an f16, round to nearest even; inf and NaN kept (backend/to_q8_0.h). */
+static uint16_t to_half(float f) { return dv_float_to_half(f); }
+
+void rpc_wire_encode(RpcWire w, const float *x, int n, void *out) {
+    if (w == RPC_WIRE_F16) {
+        uint16_t *h = (uint16_t *)out;
+        for (int i = 0; i < n; i++) h[i] = to_half(x[i]);
+        if (n % 2) h[n] = 0;   /* the last word's spare half */
+    } else if (w == RPC_WIRE_Q8) {
+        /* Each block: an f32 scale amax / 127, then 32 codes. */
+        unsigned char *o = (unsigned char *)out;
+        for (int b = 0; b < n / 32; b++, o += 36) {
+            const float *v = x + (size_t)b * 32;
+            float amax = 0.0f;
+            for (int k = 0; k < 32; k++) amax = fmaxf(amax, fabsf(v[k]));
+            const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+            memcpy(o, &d, 4);
+            for (int k = 0; k < 32; k++) o[4 + k] = (unsigned char)(int8_t)roundf(v[k] * id);
+        }
+    } else {
+        memcpy(out, x, (size_t)n * sizeof(float));
+    }
+}
+
+void rpc_wire_decode(RpcWire w, const void *in, int n, float *x) {
+    if (w == RPC_WIRE_F16) {
+        const uint16_t *h = (const uint16_t *)in;
+        for (int i = 0; i < n; i++) x[i] = tn_f16_to_f32(h[i]);
+    } else if (w == RPC_WIRE_Q8) {
+        const unsigned char *o = (const unsigned char *)in;
+        for (int b = 0; b < n / 32; b++, o += 36) {
+            float d;
+            memcpy(&d, o, 4);
+            for (int k = 0; k < 32; k++) x[(size_t)b * 32 + k] = d * (float)(int8_t)o[4 + k];
+        }
+    } else {
+        memcpy(x, in, (size_t)n * sizeof(float));
+    }
+}
 
 TernaryError rpc_connect(const char *host, int port, int *sockfd) {
     return rpc_connect_by(host, port, 0, sockfd);

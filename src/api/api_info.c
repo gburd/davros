@@ -21,6 +21,7 @@
 #include "brand/block_font.h"
 #include "math/rope.h"
 #include "distributed/dist_plan.h"
+#include "distributed/tensor_rpc.h"
 #include "core/log.h"
 #include <stdio.h>
 #include "math/simd_dispatch.h"
@@ -257,6 +258,8 @@ char *api_config_json(const ApiContext *ctx) {
             char lr[32]; snprintf(lr, sizeof(lr), "%d-%d", dp->nodes[i].start, dp->nodes[i].end);
             jb_str(&jb, lr);
             jb_raw(&jb, ","); jb_key(&jb, "retry_s"); jb_int(&jb, dp->retry_s);
+            jb_raw(&jb, ","); jb_key(&jb, "wire");
+            jb_str(&jb, dp->wire == RPC_WIRE_F16 ? "f16" : dp->wire == RPC_WIRE_Q8 ? "q8" : "f32");
             jb_raw(&jb, "}");
         }
         jb_raw(&jb, "]");

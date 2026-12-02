@@ -10,6 +10,15 @@
  * FORWARD (arg = position, payload = hidden state + 1 float holding the
  * coordinator's sliding-window pinned length; reply = hidden state after the
  * worker's layers), ERROR (arg = TernaryError, no payload), BYE.
+ * FORWARD's payload is f32 unless the coordinator asked for a narrower wire
+ * format (--remote-wire, ROADMAP 3.13): then both directions carry the
+ * hidden state as RPC_WIRE_F16 (dim halves) or RPC_WIRE_Q8 (per 32 values
+ * an f32 scale and 32 int8, as Q8_0 with an f32 scale), packed in count
+ * 32-bit words (rpc_wire_words), the request then one f32 word more for
+ * the pinned length. The worker says which formats it decodes in
+ * RpcInfo.wire (a bit per format; 0 from a worker before 2026-12-02, which
+ * then takes f32 only), and the coordinator picks one in its INFO request's
+ * arg.
  * One request is outstanding per connection. The coordinator uses blocking
  * sockets (rpc_connect); the worker's are libxtc's non-blocking ones, read and
  * written with a deadline on a fiber (distributed/dist_worker.c).
@@ -33,10 +42,24 @@ typedef struct {
     uint32_t count;
 } RpcHeader;
 
-/* INFO payload (as floats would lose precision — sent as 8 int32 in place of floats). */
+/* INFO payload (as floats would lose precision — sent as 8 int32 in place of floats).
+ * wire: the RPC_WIRE_* formats the worker decodes beyond f32, a bit each. */
 typedef struct {
-    int32_t n_layers, dim, vocab_size, layer_start, layer_end, is_ssm, reserved0, reserved1;
+    int32_t n_layers, dim, vocab_size, layer_start, layer_end, is_ssm, wire, reserved1;
 } RpcInfo;
+
+/* Activation formats on the wire. f32 is exact; f16 keeps 11 bits of
+ * mantissa; q8 one byte a value and a scale per 32 (dim % 32 == 0). */
+typedef enum { RPC_WIRE_F32 = 0, RPC_WIRE_F16 = 1, RPC_WIRE_Q8 = 2 } RpcWire;
+#define RPC_WIRE_BIT(w) (1 << (w))
+
+/* 32-bit words that n values take in format w (0 when w cannot hold n:
+ * q8 needs n % 32 == 0). */
+uint32_t rpc_wire_words(RpcWire w, int n);
+/* Packs x[0..n) as format w into out (rpc_wire_words(w, n) words). */
+void rpc_wire_encode(RpcWire w, const float *x, int n, void *out);
+/* Unpacks format w from in into x[0..n). */
+void rpc_wire_decode(RpcWire w, const void *in, int n, float *x);
 
 TernaryError rpc_connect(const char *host, int port, int *sockfd);
 /* rpc_connect that gives up at deadline_ns (xtc_clock_mono time, 0 = never):

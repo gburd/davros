@@ -458,6 +458,23 @@
   with no exposition scale (only a histogram has one): draft gap
   `/scratch/davros/w8-xtc8/libxtc-gap-1.md`.
 
+### 2026-12-02: 16- and 8-bit activations on the --remote-layers wire (wip/w8-api8, ROADMAP 3.13)
+
+- What: `rpc_wire_words/encode/decode` (distributed/tensor_rpc.c) pack a hidden state as f32,
+  f16 (dim halves, round to nearest even) or q8 (per 32 values an f32 scale amax/127 and 32
+  int8: 36 bytes per 32). The coordinator names its format in the INFO request's arg; the
+  worker answers the formats it decodes for the model's width in `RpcInfo.wire` (was
+  `reserved0`, 0 from an older worker) and keeps the choice per connection. FORWARD carries
+  `rpc_wire_words(dim) + 1` words (the pinned length stays an f32 word) and the reply
+  `rpc_wire_words(dim)`, both in that format. `--remote-wire f32|f16|q8` (default f32).
+- Why: ROADMAP 3.13's "16- or 8-bit activations on the wire": a 576-wide SmolLM2 step sends
+  2.3 KB each way in f32, 1.15 KB in f16 and 648 B in q8.
+- Compatibility: an old coordinator sends INFO with arg 0 and gets f32 from a new worker; a
+  new coordinator asking f16 or q8 of an old worker (wire 0) refuses to start, naming it.
+- Tests: test_tensor_rpc test_wire_formats (sizes; f32 exact; f16 within 2^-11 relative; q8
+  within half a step per block; zero block). e2e_remote_layers: f32, f16 and q8 answer the
+  golden prompt; f16's greedy text equals f32's; an unknown format is refused.
+
 ### 2026-12-02: /agent session save and resume on the KV store (wip/w8-api8, ROADMAP 3.15)
 
 - What: `AgentModel` gains `kv_store`, `sessions_dir`, `save_as` and `resume`. The REPL's

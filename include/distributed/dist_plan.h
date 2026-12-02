@@ -35,7 +35,7 @@ typedef struct {
     int  port;
     int  start, end;   /* layers [start, end) */
     int  fd;           /* -1 until connected */
-    float *scratch;    /* dim + 1 floats: outgoing FORWARD payload */
+    float *scratch;    /* dim + 1 words: outgoing FORWARD payload, then the reply's */
 } RemoteNode;
 
 typedef struct {
@@ -51,6 +51,9 @@ typedef struct {
      * never closes the connection). 0 = wait forever. */
     int        step_timeout_s;
     int        failed;    /* a node did not come back: generation stops */
+    /* --remote-wire: the activations' format both ways (RpcWire; set after
+     * dist_plan_parse). A worker that does not decode it is refused. */
+    int        wire;
     /* Set by dist_plan_connect; replay recomputes layers with them. */
     const Config             *cfg;
     const TransformerWeights *w;

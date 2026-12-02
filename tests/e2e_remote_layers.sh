@@ -3,6 +3,9 @@
 # --rpc-worker serves the upper half of the layers and a --remote-layers
 # coordinator runs the rest.
 #   - the split answers the golden prompt ("Paris");
+#   - --remote-wire f16 and q8 (2026-12-02): the activations cross as halves
+#     or 8-bit blocks; the greedy golden answer stays Paris, f16's first
+#     16 tokens equal f32's, and an unknown format is refused;
 #   - the worker killed with SIGKILL mid-run: --perplexity prints no result
 #     and exits 1, a generation exits 1, and the transport error has a
 #     message (2026-11-13: both exited 0, the PPL came from stale logits, and
@@ -198,6 +201,34 @@ if [ "$rc" = 0 ] && grep -q Paris "$TMP/golden2.out"; then
     pass "the same worker serves the next coordinator"
 else
     fail "second coordinator: rc=$rc $(tail -c 300 "$TMP/golden2.out")"
+fi
+
+# Narrow activations on the wire: f16 keeps the greedy text of f32 here;
+# q8 (about a quarter of the bytes) still answers the golden prompt.
+# Text on stdout only (stderr has the run's timings).
+GOLDEN=(--prompt "What is the capital of France?" --max-tokens 16 --temperature 0)
+for wf in f32 f16 q8; do
+    $BIN "${COMMON[@]}" "${REMOTE[@]}" --remote-wire "$wf" "${GOLDEN[@]}" > "$TMP/wire_$wf.out" \
+        2> "$TMP/wire_$wf.err"
+    rc=$?
+    if [ "$rc" = 0 ] && grep -q Paris "$TMP/wire_$wf.out"; then
+        pass "--remote-wire $wf: the golden prompt answers Paris"
+    else
+        fail "--remote-wire $wf: rc=$rc $(tail -c 300 "$TMP/wire_$wf.err")"
+    fi
+done
+t16=$(gen_text "$TMP/wire_f16.out") t32=$(gen_text "$TMP/wire_f32.out")
+if [ "$t16" = "$t32" ]; then
+    pass "--remote-wire f16: the greedy text equals f32's"
+else
+    fail "f16 text '${t16:0:80}' vs f32 '${t32:0:80}'"
+fi
+$BIN "${COMMON[@]}" "${REMOTE[@]}" --remote-wire bf8 --prompt x > "$TMP/wire_bad.out" 2>&1
+rc=$?
+if [ "$rc" != 0 ] && grep -q "remote-wire must be f32, f16 or q8" "$TMP/wire_bad.out"; then
+    pass "an unknown --remote-wire is refused"
+else
+    fail "--remote-wire bf8: rc=$rc $(tail -c 200 "$TMP/wire_bad.out")"
 fi
 
 # A coordinator holds the worker (a long generation) while a second tries.
@@ -516,10 +547,10 @@ for _ in $(seq 1 240); do
     curl -s -o /dev/null "http://127.0.0.1:$SPORT/health" 2>/dev/null && break
     sleep 0.5
 done
-if curl -s "http://127.0.0.1:$SPORT/v1/config" | grep -q '"retry_s":0'; then
-    pass "/v1/config shows the node's --remote-retry-s"
+if curl -s "http://127.0.0.1:$SPORT/v1/config" | grep -q '"retry_s":0,"wire":"f32"'; then
+    pass "/v1/config shows the node's --remote-retry-s and --remote-wire"
 else
-    fail "/v1/config: no retry_s: $(curl -s "http://127.0.0.1:$SPORT/v1/config" | head -c 300)"
+    fail "/v1/config: no retry_s or wire: $(curl -s "http://127.0.0.1:$SPORT/v1/config" | head -c 300)"
 fi
 kill_worker
 for s in false true; do

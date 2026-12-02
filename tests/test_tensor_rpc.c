@@ -16,6 +16,7 @@
 #include "core/weights.h"
 #include <xtc.h>
 #include <xtc_net.h>
+#include <math.h>
 #include <pthread.h>
 #include <string.h>
 #include <unistd.h>
@@ -377,8 +378,45 @@ static void test_never_back(void) {
     pthread_join(th, NULL);
 }
 
+/* --remote-wire: each format's size, and how close its round trip comes.
+ * f32 is exact; f16 keeps a relative error under 2^-11 for normal values;
+ * q8 an absolute error under half a step (amax / 254) of each 32-block. */
+static void test_wire_formats(void) {
+    enum { N = 96 };
+    float x[N], y[N];
+    uint32_t buf[N];
+    for (int i = 0; i < N; i++) x[i] = (float)((i * 37) % 101 - 50) * 0.173f + (i == 40 ? 9.5f : 0);
+    TEST_ASSERT_EQ((int)rpc_wire_words(RPC_WIRE_F32, N), N, "f32: a word a value");
+    TEST_ASSERT_EQ((int)rpc_wire_words(RPC_WIRE_F16, N), N / 2, "f16: half a word a value");
+    TEST_ASSERT_EQ((int)rpc_wire_words(RPC_WIRE_Q8, N), N / 32 * 9, "q8: 9 words per 32 values");
+    TEST_ASSERT_EQ((int)rpc_wire_words(RPC_WIRE_Q8, 33), 0, "q8 needs a multiple of 32");
+    rpc_wire_encode(RPC_WIRE_F32, x, N, buf);
+    rpc_wire_decode(RPC_WIRE_F32, buf, N, y);
+    TEST_ASSERT(memcmp(x, y, sizeof(x)) == 0, "f32 round-trips bit-exactly");
+    rpc_wire_encode(RPC_WIRE_F16, x, N, buf);
+    rpc_wire_decode(RPC_WIRE_F16, buf, N, y);
+    int ok = 1;
+    for (int i = 0; i < N; i++) ok &= fabsf(y[i] - x[i]) <= fabsf(x[i]) / 2048.0f;
+    TEST_ASSERT(ok, "f16 within 2^-11 of each value");
+    rpc_wire_encode(RPC_WIRE_Q8, x, N, buf);
+    rpc_wire_decode(RPC_WIRE_Q8, buf, N, y);
+    ok = 1;
+    for (int b = 0; b < N / 32; b++) {
+        float amax = 0.0f;
+        for (int k = 0; k < 32; k++) amax = fmaxf(amax, fabsf(x[b * 32 + k]));
+        const float half_step = amax / 254.0f * 1.001f;
+        for (int k = 0; k < 32; k++) ok &= fabsf(y[b * 32 + k] - x[b * 32 + k]) <= half_step;
+    }
+    TEST_ASSERT(ok, "q8 within half a step of each 32-block's scale");
+    float z[32] = { 0 }, w[32];
+    rpc_wire_encode(RPC_WIRE_Q8, z, 32, buf);
+    rpc_wire_decode(RPC_WIRE_Q8, buf, 32, w);
+    TEST_ASSERT(memcmp(z, w, sizeof(z)) == 0, "q8 of an all-zero block is zero");
+}
+
 int main(void) {
     printf("=== Tensor RPC / Distributed Plan (Phase 28) Tests ===\n");
+    RUN_TEST(test_wire_formats);
     RUN_TEST(test_round_trip);
     RUN_TEST(test_bad_magic);
     RUN_TEST(test_recv_deadline);

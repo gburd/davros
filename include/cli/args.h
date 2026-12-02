@@ -170,6 +170,7 @@ typedef struct {
     bool   rpc_bind_all;       /* --rpc-bind-all: worker listens on 0.0.0.0     */
     char  *remote_layers;      /* --remote-layers host:port@A-B[,...]           */
     int    remote_retry_s;     /* --remote-retry-s <s>: reconnect window (30; 0 = off) */
+    int    remote_wire;        /* --remote-wire f32|f16|q8: activations' RpcWire (f32) */
     bool   remote_retry_set;   /* --remote-retry-s was given (also by file or env) */
     char  *plan_layers;        /* --plan-layers GB,GB,...: print a RAM split    */
     int    queue_size;         /* --queue-size <N>: waiting chat requests (0)   */

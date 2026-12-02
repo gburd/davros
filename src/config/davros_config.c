@@ -163,6 +163,7 @@ static const DavrosCfgKey g_schema[] = {
     { "mcts-max",        DAVROS_CFG_INT,    "server", "Largest tree-search budget a request may ask for", NULL, 0, 1048576, 0 },
     /* distributed layers */
     { "remote-retry-s",  DAVROS_CFG_INT,    "distributed", "Seconds a --remote-layers coordinator reconnects a lost worker, or waits at start-up for one that is down or busy (unset: 30, and 35 at start-up; 0 = stop at once)", NULL, 0, DIST_RETRY_S_MAX, 0 },
+    { "remote-wire",     DAVROS_CFG_STRING, "distributed", "Activations' format on the --remote-layers wire, both ways (unset: f32)", "f32|f16|q8", 0, 0, 0 },
     /* updates */
     { "no-update-check", DAVROS_CFG_BOOL,   "updates", "Never check for new releases", NULL, 0, 0, 0 },
     { "update-channel",  DAVROS_CFG_STRING, "updates", "Release channel", "auto|stable|prerelease", 0, 0, 0 },

@@ -1453,6 +1453,7 @@ int main(int argc, char **argv) {
         }
         int parsed = dist_plan_parse(&dist_plan, args.remote_layers, p.n_layers) == 0;
         dist_plan.retry_s = args.remote_retry_s;
+        dist_plan.wire = args.remote_wire;
         /* Unless --remote-retry-s was given, the start-up wait outlasts a
          * worker's default --client-timeout: a coordinator stopped while it
          * held the worker frees the slot only then (review F1, 2026-11-26). */

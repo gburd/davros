@@ -37,6 +37,10 @@ static void test_schema_and_validate(void) {
     TEST_ASSERT(davros_config_validate(tp, "1.5", err, sizeof(err)) != 0, "float range");
     const DavrosCfgKey *cors = davros_config_find_key("cors");
     TEST_ASSERT(davros_config_validate(cors, "yes", err, sizeof(err)) != 0, "bool must be true/false");
+    const DavrosCfgKey *rw = davros_config_find_key("remote-wire");
+    TEST_ASSERT(rw && davros_config_validate(rw, "q8", err, sizeof(err)) == 0 &&
+                davros_config_validate(rw, "bf8", err, sizeof(err)) != 0,
+                "remote-wire: a setting of f32, f16 or q8");
 }
 
 static void test_set_add_unset(void) {

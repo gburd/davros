@@ -91,7 +91,7 @@ static TernaryError connect_node(DistPlan *dp, RemoteNode *nd, int64_t deadline_
     }
     RpcInfo info;
     RpcHeader h;
-    TernaryError re = rpc_send_by(nd->fd, RPC_INFO, 0, NULL, 0, deadline_ns);
+    TernaryError re = rpc_send_by(nd->fd, RPC_INFO, dp->wire, NULL, 0, deadline_ns);
     if (re == TN_OK) re = rpc_recv_by(nd->fd, &h, &info, sizeof(info) / 4, deadline_ns);
     if (re == TN_ERR_INVALID_MAGIC) {
         snprintf(why, why_n, "%s:%d is not a davros --rpc-worker (bad handshake magic)",
@@ -114,6 +114,11 @@ static TernaryError connect_node(DistPlan *dp, RemoteNode *nd, int64_t deadline_
     } else if (info.layer_start != nd->start || info.layer_end != nd->end) {
         snprintf(why, why_n, "%s:%d serves layers %d-%d, expected %d-%d", nd->host, nd->port,
                  info.layer_start, info.layer_end, nd->start, nd->end);
+        e = TN_ERR_INVALID_CONFIG;
+    } else if (dp->wire != RPC_WIRE_F32 && !(info.wire & RPC_WIRE_BIT(dp->wire))) {
+        snprintf(why, why_n, "%s:%d does not take --remote-wire %s (a worker from before "
+                 "2026-12-02 takes f32 only)", nd->host, nd->port,
+                 dp->wire == RPC_WIRE_F16 ? "f16" : "q8");
         e = TN_ERR_INVALID_CONFIG;
     }
     /* Non-blocking when FORWARDs have a deadline (conn_io waits with
@@ -223,22 +228,25 @@ static TernaryError send_forward(DistPlan *dp, RemoteNode *node, float *x, int p
     /* Payload: hidden state + the coordinator's sliding-window pinned length,
      * so the worker maps positions to KV slots identically (2026-10-18: the
      * worker never initialised its window and read/wrote the wrong slots). */
+    const RpcWire wire = (RpcWire)dp->wire;
+    const uint32_t words = rpc_wire_words(wire, dp->dim);
     float *msg = node->scratch;
-    memcpy(msg, x, (size_t)dp->dim * sizeof(float));
-    msg[dp->dim] = (float)sw_pinned;
+    rpc_wire_encode(wire, x, dp->dim, msg);
+    msg[words] = (float)sw_pinned;
     if (node->fd < 0) return TN_ERR_SOCKET_CREATE;
     /* A deadline per round trip: a worker that hangs (SIGSTOP, a host that
      * lost power or the network) never closes the socket, and a receive
      * without one blocked recovery forever (review 2026-11-15). */
     int64_t dl = dp->step_timeout_s > 0 ? conn_deadline(dp->step_timeout_s) : 0;
-    TernaryError e = rpc_send_by(node->fd, RPC_FORWARD, pos, msg, (uint32_t)dp->dim + 1, dl);
-    if (e == TN_OK) e = rpc_recv_by(node->fd, &h, x, (uint32_t)dp->dim, dl);
+    TernaryError e = rpc_send_by(node->fd, RPC_FORWARD, pos, msg, words + 1, dl);
+    if (e == TN_OK) e = rpc_recv_by(node->fd, &h, msg, words, dl);
     if (e == TN_OK && h.type == RPC_ERROR) {
         e = (TernaryError)h.arg;
         if (e == TN_ERR_DIMENSION_MISMATCH) e = TN_ERR_INVALID_ARGS;   /* the worker refused the frame */
-    } else if (e == TN_OK && (h.type != RPC_FORWARD || h.count != (uint32_t)dp->dim)) {
+    } else if (e == TN_OK && (h.type != RPC_FORWARD || h.count != words)) {
         e = TN_ERR_DIMENSION_MISMATCH;   /* a garbled reply: a reconnect may fix it */
     }
+    if (e == TN_OK) rpc_wire_decode(wire, msg, dp->dim, x);
     return e;
 }
 

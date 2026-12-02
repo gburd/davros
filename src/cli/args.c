@@ -9,6 +9,7 @@
 #include "update/update_check.h"
 #include "math/rope.h"
 #include "distributed/dist_plan.h"
+#include "distributed/tensor_rpc.h"
 #include "core/log.h"
 #include "core/src_tensor.h"
 #include "engine/placement.h"   /* PLACEMENT_SPLIT_ROWS_* */
@@ -402,6 +403,10 @@ void print_usage(const char *prog_name) {
     printf("                      At start-up, wait as long for a worker that is down\n");
     printf("                      or busy (default: %d s, past a worker's default\n", DAVROS_CLIENT_TIMEOUT_DEFAULT + 5);
     printf("                      --client-timeout; 0 = one attempt).\n");
+    printf("  --remote-wire <f>   Activations between --remote-layers stages as f32 (exact,\n");
+    printf("                      default), f16 (half the bytes) or q8 (a byte a value and\n");
+    printf("                      a scale per 32: about a quarter). Workers from before\n");
+    printf("                      2026-12-02 take f32 only.\n");
     printf("  --plan-layers <s>   Print a layer split proportional to each node's RAM in GB\n");
     printf("                      (e.g. 16,8,8 — first entry is this coordinator), then exit.\n");
 
@@ -1027,6 +1032,15 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->remote_retry_set = true;
             if (args->remote_retry_s < 0 || args->remote_retry_s > DIST_RETRY_S_MAX) {
                 fprintf(stderr, "Error: --remote-retry-s must be 0..%d seconds\n", DIST_RETRY_S_MAX);
+                return TN_ERR_INVALID_CONFIG;
+            }
+        } else if (strcmp(argv[i], "--remote-wire") == 0 && i + 1 < argc) {
+            const char *f = argv[++i];
+            args->remote_wire = strcmp(f, "f32") == 0 ? RPC_WIRE_F32
+                              : strcmp(f, "f16") == 0 ? RPC_WIRE_F16
+                              : strcmp(f, "q8") == 0  ? RPC_WIRE_Q8 : -1;
+            if (args->remote_wire < 0) {
+                fprintf(stderr, "Error: --remote-wire must be f32, f16 or q8 (got '%s')\n", f);
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--plan-layers") == 0 && i + 1 < argc) {
