@@ -413,6 +413,14 @@ float tn_dot_q6k_row_q8k(const uint8_t *row, const TnQ8KActBlock *acts, int n_bl
 
 void tn_dot_q6k_row_q8k_multi(const uint8_t *row, const TnQ8KActBlock *const *acts,
                               int n_acts, int n_blocks, float *out) {
+#if TN_ARCH_RISCV
+    /* shortcut: at most 4 tokens, as matmul_q4k.c's twin (1.47-1.81x on the
+     * Ky X1 there; 0.72x for 64-token prompts of 2048-wide rows). */
+    if (n_acts <= 4 && tn_cpu_use_rvv()) {
+        tn_rvv_dot_q6k_q8k_multi4(row, acts, n_acts, n_blocks, out);
+        return;
+    }
+#endif
     for (int t = 0; t < n_acts; t++) out[t] = tn_dot_q6k_row_q8k(row, acts[t], n_blocks);
 }
 #endif

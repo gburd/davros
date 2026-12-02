@@ -1,7 +1,8 @@
 /*
  * rvv_vlen_check.c: every integer dot of src/math/matmul_rvv.c against a
- * plain C restatement of the scalar kernels' sums, bit for bit, at
- * whatever VLEN the CPU (or emulator) has (2026-11-25).
+ * plain C restatement of the scalar kernels' sums, bit for bit, and the
+ * four-token dots against the one-token ones, at whatever VLEN the CPU (or
+ * emulator) has (2026-11-25).
  *
  * The kernels strip-mine: one strip at VLEN 256 and above, two at VLEN
  * 128.  The unit tests run only at the host's VLEN (256 on the SpacemiT
@@ -26,9 +27,11 @@
 #include <stdio.h>
 #include <string.h>
 
-enum { T_Q4_0, T_Q4_1, T_Q5_0, T_Q5_1, T_Q8_0, T_Q5K, T_Q3K, T_Q2K, T_Q4K, T_Q6K, T_COUNT };
+enum { T_Q4_0, T_Q4_1, T_Q5_0, T_Q5_1, T_Q8_0, T_Q5K, T_Q3K, T_Q2K, T_Q4K, T_Q6K,
+       T_Q4K_M4, T_Q6K_M4, T_COUNT };
 static const char *const k_names[T_COUNT] = {
-    "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q5_K", "Q3_K", "Q2_K", "Q4_K", "Q6_K"
+    "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q5_K", "Q3_K", "Q2_K", "Q4_K", "Q6_K",
+    "Q4_K-multi4", "Q6_K-multi4"
 };
 static int g_bad[T_COUNT];
 
@@ -285,10 +288,55 @@ static void check_q4k_q6k_q3k(void) {
     }
 }
 
+/* The four-token dots against the one-token RVV dots (checked above), bit
+ * for bit: 1..4 tokens, rows of 1..11 blocks so a row ends anywhere in its
+ * first or second 8-block chunk, and each token with a zero-scale block of
+ * its own (blocks 1, 4, 9 and 10: the skip is per token and per block). */
+static void check_multi4(void) {
+    enum { KB = 11 };
+    static uint8_t r4[KB * 144], r6[KB * 210];
+    static TnQ8KActBlock act[4][KB];
+    for (int it = 0; it < 10; it++) {
+        for (size_t i = 0; i < sizeof r4; i++) r4[i] = (uint8_t)rnd();
+        for (size_t i = 0; i < sizeof r6; i++) r6[i] = (uint8_t)rnd();
+        for (int b = 0; b < KB; b++) {
+            put_f16(r4 + b * 144, 0x1000, 0x0800);
+            put_f16(r4 + b * 144 + 2, 0x1000, 0x0800);
+            put_f16(r6 + b * 210 + 208, 0x1C00, 0x0800);
+        }
+        for (int t = 0; t < 4; t++)
+            for (int b = 0; b < KB; b++) {
+                static const int zero_at[4] = { 1, 4, 9, 10 };
+                TnQ8KActBlock *a = &act[t][b];
+                a->d = b == zero_at[t] ? 0.0f : (float)(rnd() % 1000 + 1) * 1e-4f;
+                for (int i = 0; i < 256; i++) a->qs[i] = rnd_i8();
+                for (int j = 0; j < 16; j++) {
+                    int sum = 0;
+                    for (int i = 0; i < 16; i++) sum += a->qs[16 * j + i];
+                    a->bsums[j] = (int16_t)sum;
+                }
+            }
+        const TnQ8KActBlock *ap[4] = { act[0], act[1], act[2], act[3] };
+        for (int nt = 1; nt <= 4; nt++)
+            for (int nb = 1; nb <= KB; nb++) {
+                float m4[4], m6[4];
+                tn_rvv_dot_q4k_q8k_multi4(r4, ap, nt, nb, m4);
+                tn_rvv_dot_q6k_q8k_multi4(r6, ap, nt, nb, m6);
+                for (int t = 0; t < nt; t++) {
+                    const float s4 = tn_rvv_dot_q4k_q8k(r4, ap[t], nb);
+                    const float s6 = tn_rvv_dot_q6k_q8k(r6, ap[t], nb);
+                    if (memcmp(&s4, &m4[t], sizeof s4) != 0) g_bad[T_Q4K_M4]++;
+                    if (memcmp(&s6, &m6[t], sizeof s6) != 0) g_bad[T_Q6K_M4]++;
+                }
+            }
+    }
+}
+
 int main(void) {
     check_legacy();
     check_kq_blocks();
     check_q4k_q6k_q3k();
+    check_multi4();
     int total = 0;
     printf("VLEN %d:", 8 * vlenb());
     for (int t = 0; t < T_COUNT; t++) {

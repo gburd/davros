@@ -203,6 +203,32 @@
   tests/e2e_server_io.sh, CHANGELOG.md.
 
 ### 2026-12-02: davros's labelled metric families in libxtc's registry (wip/w8-xtc8)
+### 2026-12-02: RVV four-token Q4_K and Q6_K dots for batched decode (wip/w8-plat8, ROADMAP 4.4)
+
+- What: `tn_rvv_dot_q4k_q8k_multi4` and `tn_rvv_dot_q6k_q8k_multi4` (math/matmul_rvv.c) take one
+  row against up to four tokens, the scale decode and code unpack once per block, each token's
+  integer sum and float update the row dot's (bits equal). `tn_dot_q4k_row_q8k_multi` and
+  `tn_dot_q6k_row_q8k_multi` use them on RISC-V for calls of at most four tokens (batched decode,
+  MoE expert groups); larger calls (prompt GEMMs' 16-token groups) keep one row dot per token.
+- Measured on rv (Ky X1, VLEN 256; a shared host, a PostgreSQL buildfarm animal at load 7-15):
+  single thread, 512 rows x 16 tokens: Q4_K 1.16x, Q6_K 1.38x.  `parallel_matmul_*_tokens` at
+  SmolLM2-1.7B shapes on a 4-thread pool (evidence-414-gemm-rv.log): 4 tokens Q4_K 1.16-1.31x,
+  Q6_K 1.47-1.81x; 16 tokens Q4_K 0.98-1.05x, Q6_K 1.21-1.35x; 64 tokens Q4_K 0.45-1.03x, Q6_K
+  0.72-1.39x.  The 64-token loss appears with two or more threads reading the same activations
+  (two threads: 279 ms shared against 120 private; one thread is even): cause not found.  A
+  Q8_0 4x4 tile was also tried and dropped: 0.91-0.95x at 2048-wide rows, 1.22-1.25x at 8192.
+  Batched decode, 4 concurrent requests on SmolLM2-1.7B Q4_K_M, 6 interleaved rounds: about
+  1.2-1.35x on a loaded host (sum of the four per-request rates 1.56 -> 2.00 tok/s, 1.18-1.35x
+  every round; rv at load 7-16, no A/A, so the size is approximate and the direction holds).
+  The four-token dots: test_moe_experts' test_kquant_multi_dots at 11 blocks (past one 8-block
+  chunk) and rvv_vlen_check's multi4 check (1..4 tokens, 1..11 blocks) catch the review's plant
+  (Q4_K's float update reading blocks 0..7's activations in every chunk; 146/147, 300
+  mismatches); VLEN 128-1024 under qemu 0 mismatches.
+- Not done: a faster RISC-V prompt GEMM (prefill), the remaining half of 4.4's multi-token item.
+  A lane-packed form as NEON's (four tokens interleaved, one load per weight vector) is the next
+  thing to try, on a host where the shared-activation slowdown can be profiled (rv has no perf).
+- Affected: math/matmul_rvv.c, math/matmul_q4k.c, math/matmul_q6k.c, include/math/matmul_rvv.h.
+
 ### 2026-12-01: RVV Q3_K row dot (wip/w8-plat8, ROADMAP 4.4)
 
 - What: `tn_rvv_dot_q3k_q8k` (math/matmul_rvv.c) runs Q3_K's whole row on RVV: the 16 six-bit

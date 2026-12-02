@@ -190,10 +190,12 @@ static void fill_q6k(uint8_t *blk, unsigned long long *r) {
  * through the single-row dot, bit for bit, with the AVX2 and (where it
  * runs) the VNNI Q4_K kernels; 16 reaches each grouping of the VNNI multi
  * dot (8, 4 and a tail). Vector 2 has an all-zero block (the row dot skips
- * a block whose activation scale is 0). */
+ * a block whose activation scale is 0), and vector 3 one past the first
+ * eight blocks: the RVV four-token dots work in 8-block chunks, so 11
+ * blocks reach a second, partial chunk. */
 static void test_kquant_multi_dots(void) {
     unsigned long long r; rng_seed(&r, 1117);
-    enum { NB = 3, NV = 16 };
+    enum { NB = 11, NV = 16 };
     uint8_t q4[NB * 144], q6[NB * TN_Q6K_BYTES];
     for (int b = 0; b < NB; b++) { fill_q4k(q4 + b * 144, &r); fill_q6k(q6 + b * TN_Q6K_BYTES, &r); }
     static TnQ8KActBlock a[NV][NB];
@@ -201,6 +203,7 @@ static void test_kquant_multi_dots(void) {
     for (int v = 0; v < NV; v++) {
         for (int i = 0; i < NB * 256; i++) x[i] = rng_float(&r) * 2.0f - 1.0f;
         if (v == 2) memset(x + 256, 0, 256 * sizeof(float));
+        if (v == 3) memset(x + 9 * 256, 0, 256 * sizeof(float));
         tn_quantize_q8k(a[v], x, NB);
     }
     const TnQ8KActBlock *ap[NV];

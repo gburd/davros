@@ -40,6 +40,13 @@ float tn_rvv_dot_q5_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_bl
 float tn_rvv_dot_q5_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks);
 float tn_rvv_dot_q4k_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_blocks);
 float tn_rvv_dot_q6k_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_blocks);
+/* One Q4_K row against nt <= 4 tokens; out[t] is tn_rvv_dot_q4k_q8k of
+ * token t, bit for bit (the scale decode and nibble loads shared). */
+void tn_rvv_dot_q4k_q8k_multi4(const uint8_t *row, const TnQ8KActBlock *const *acts, int nt,
+                               int n_blocks, float *out);
+/* The same for Q6_K: out[t] is tn_rvv_dot_q6k_q8k of token t, bit for bit. */
+void tn_rvv_dot_q6k_q8k_multi4(const uint8_t *row, const TnQ8KActBlock *const *acts, int nt,
+                               int n_blocks, float *out);
 float tn_rvv_dot_q3k_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_blocks);
 /* One 256-element block: sum of sc[sub] * code * a (Q5_K), and of
  * s[sub] * 2-bit code * a (Q2_K). */

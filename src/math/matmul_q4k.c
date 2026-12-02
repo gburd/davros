@@ -948,6 +948,18 @@ static void q4k_lane_tile(const uint8_t *row0, size_t row_bytes, const Q4kLanePa
 
 void tn_dot_q4k_row_q8k_multi(const uint8_t *row_q4k, const TnQ8KActBlock *const *acts,
                               int n_acts, int n_blocks, int vnni, float *out) {
+#if TN_ARCH_RISCV
+    /* shortcut: the four-token form only for calls of at most 4 tokens
+     * (batched decode, small MoE groups), where it measured 1.16-1.31x on
+     * the Ky X1.  In a prompt's 16-token groups it was even at 16 tokens and
+     * 2x slower at 64 with two or more threads reading the same
+     * activations (cause not found); revisit with a lane-packed form as
+     * NEON's when a RISC-V host can be profiled. */
+    if (vnni && n_acts <= 4) {
+        tn_rvv_dot_q4k_q8k_multi4(row_q4k, acts, n_acts, n_blocks, out);
+        return;
+    }
+#endif
 #if TN_HAS_NEON && !TN_HAS_AVX2
     (void)vnni;
     for (int t = 0; t < n_acts; t += Q4K_NEON_MULTI_T) {

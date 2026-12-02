@@ -235,6 +235,83 @@ float tn_rvv_dot_q4k_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_block
     return dot;
 }
 
+/* One Q4_K row against nt <= 4 tokens (2026-12-02): the scale decode and
+ * the nibble loads run once per block for the tokens, and each token's
+ * integer sum and float update are tn_rvv_dot_q4k_q8k's (exact sums;
+ * the same float expression in block order, a block whose activation
+ * scale is 0 skipped for that token), so every result keeps that
+ * function's bits.  The per-token reductions of RVV_CHUNK blocks are
+ * stored before the float updates, as in the row dot. */
+void tn_rvv_dot_q4k_q8k_multi4(const uint8_t *row, const TnQ8KActBlock *const *acts, int nt,
+                               int n_blocks, float *out) {
+    const size_t vl = __riscv_vsetvl_e8m1(32);
+    const vint32m1_t zero = __riscv_vmv_v_x_i32m1(0, 1);
+    int32_t idot[RVV_CHUNK][4];
+    float dot[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int b0 = 0; b0 < n_blocks; b0 += RVV_CHUNK) {
+        const int nk = n_blocks - b0 < RVV_CHUNK ? n_blocks - b0 : RVV_CHUNK;
+        for (int k = 0; k < nk; k++) {
+            const uint8_t *blk = row + (size_t)(b0 + k) * Q4K_BYTES;
+            uint8_t sc[8], mn[8];
+            q4k_rvv_scales(blk + 4, sc, mn);
+            const uint8_t *qs = blk + 16;
+            /* Four named accumulators: RVV types cannot form arrays. */
+            vint32m4_t v0 = __riscv_vmv_v_x_i32m4(0, vl), v1 = v0, v2 = v0, v3 = v0;
+            const int8_t *a0 = acts[0][b0 + k].qs;
+            const int8_t *a1 = nt > 1 ? acts[1][b0 + k].qs : a0;
+            const int8_t *a2 = nt > 2 ? acts[2][b0 + k].qs : a0;
+            const int8_t *a3 = nt > 3 ? acts[3][b0 + k].qs : a0;
+            for (int g = 0; g < 4; g++) {
+                for (size_t j = 0, n; j < 32; j += n) {
+                    n = __riscv_vsetvl_e8m1(32 - j);
+                    const vuint8m1_t q = __riscv_vle8_v_u8m1(qs + g * 32 + j, n);
+                    const vint8m1_t lo =
+                        __riscv_vreinterpret_v_u8m1_i8m1(__riscv_vand_vx_u8m1(q, 0x0F, n));
+                    const vint8m1_t hi =
+                        __riscv_vreinterpret_v_u8m1_i8m1(__riscv_vsrl_vx_u8m1(q, 4, n));
+                    const size_t o = (size_t)g * 64 + j;
+                    const int16_t sl = (int16_t)sc[2 * g], sh = (int16_t)sc[2 * g + 1];
+#define Q4KM_TOK(V, A)                                                                     \
+    V = __riscv_vwmacc_vx_i32m4_tu(                                                        \
+        V, sl, __riscv_vwmul_vv_i16m2(lo, __riscv_vle8_v_i8m1(A + o, n), n), n);           \
+    V = __riscv_vwmacc_vx_i32m4_tu(                                                        \
+        V, sh, __riscv_vwmul_vv_i16m2(hi, __riscv_vle8_v_i8m1(A + o + 32, n), n), n)
+                    Q4KM_TOK(v0, a0);
+                    if (nt > 1) { Q4KM_TOK(v1, a1); }
+                    if (nt > 2) { Q4KM_TOK(v2, a2); }
+                    if (nt > 3) { Q4KM_TOK(v3, a3); }
+#undef Q4KM_TOK
+                }
+            }
+            __riscv_vse32_v_i32m1(&idot[k][0], __riscv_vredsum_vs_i32m4_i32m1(v0, zero, vl), 1);
+            __riscv_vse32_v_i32m1(&idot[k][1], __riscv_vredsum_vs_i32m4_i32m1(v1, zero, vl), 1);
+            __riscv_vse32_v_i32m1(&idot[k][2], __riscv_vredsum_vs_i32m4_i32m1(v2, zero, vl), 1);
+            __riscv_vse32_v_i32m1(&idot[k][3], __riscv_vredsum_vs_i32m4_i32m1(v3, zero, vl), 1);
+        }
+        for (int k = 0; k < nk; k++) {
+            const uint8_t *blk = row + (size_t)(b0 + k) * Q4K_BYTES;
+            uint8_t sc[8], mn[8];
+            q4k_rvv_scales(blk + 4, sc, mn);
+            uint16_t d_bits, dmin_bits;
+            memcpy(&d_bits, blk, 2);
+            memcpy(&dmin_bits, blk + 2, 2);
+            const float d_w = q4k_rvv_f16(d_bits);
+            const float dmin_w = q4k_rvv_f16(dmin_bits);
+            for (int t = 0; t < nt; t++) {
+                const TnQ8KActBlock *act = acts[t] + b0 + k;
+                const float d_a = act->d;
+                if (d_a == 0.0f) continue;
+                int32_t int_min = 0;
+                for (int j = 0; j < 8; j++)
+                    int_min += (int32_t)mn[j] *
+                               ((int32_t)act->bsums[2 * j] + (int32_t)act->bsums[2 * j + 1]);
+                dot[t] += d_a * (d_w * (float)idot[k][t] - dmin_w * (float)int_min);
+            }
+        }
+    }
+    for (int t = 0; t < nt; t++) out[t] = dot[t];
+}
+
 /* Q6_K x Q8K.  Per half (128 elements) and part p (32 elements l = 0..31):
  * the low 4 bits come from ql[l] (p 0, 2) or ql[l + 32] (p 1, 3), low or
  * high nibble by p >= 2, the top 2 bits from qh[l] >> 2p; q - 32 times the
@@ -284,6 +361,69 @@ float tn_rvv_dot_q6k_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_block
         }
     }
     return dot;
+}
+
+/* One Q6_K row against nt <= 4 tokens (2026-12-02): each 16-element strip's
+ * signed codes (q - 32) are built once and multiplied with every token's
+ * activations; each token's integer sum and float update are
+ * tn_rvv_dot_q6k_q8k's, so every result keeps that function's bits. */
+void tn_rvv_dot_q6k_q8k_multi4(const uint8_t *row, const TnQ8KActBlock *const *acts, int nt,
+                               int n_blocks, float *out) {
+    const size_t vl = __riscv_vsetvl_e8m1(16);
+    const vint32m1_t zero = __riscv_vmv_v_x_i32m1(0, 1);
+    int32_t isum[RVV_CHUNK][4];
+    float dot[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int b0 = 0; b0 < n_blocks; b0 += RVV_CHUNK) {
+        const int nk = n_blocks - b0 < RVV_CHUNK ? n_blocks - b0 : RVV_CHUNK;
+        for (int k = 0; k < nk; k++) {
+            const uint8_t *blk = row + (size_t)(b0 + k) * TN_Q6K_BYTES;
+            const int8_t *sc0 = (const int8_t *)(blk + 192);
+            /* Four named accumulators: RVV types cannot form arrays. */
+            vint32m4_t v0 = __riscv_vmv_v_x_i32m4(0, vl), v1 = v0, v2 = v0, v3 = v0;
+            const int8_t *a0 = acts[0][b0 + k].qs;
+            const int8_t *a1 = nt > 1 ? acts[1][b0 + k].qs : a0;
+            const int8_t *a2 = nt > 2 ? acts[2][b0 + k].qs : a0;
+            const int8_t *a3 = nt > 3 ? acts[3][b0 + k].qs : a0;
+            for (int h = 0; h < 2; h++) {
+                const uint8_t *ql = blk + 64 * h, *qh = blk + 128 + 32 * h;
+                for (int part = 0; part < 4; part++) {
+                    for (int half = 0; half < 2; half++) {
+                        const int l0 = 16 * half;
+                        vuint8m1_t lo = __riscv_vle8_v_u8m1(ql + l0 + ((part & 1) ? 32 : 0), vl);
+                        lo = part >= 2 ? __riscv_vsrl_vx_u8m1(lo, 4, vl)
+                                       : __riscv_vand_vx_u8m1(lo, 0x0F, vl);
+                        vuint8m1_t hi = __riscv_vle8_v_u8m1(qh + l0, vl);
+                        hi = __riscv_vand_vx_u8m1(__riscv_vsrl_vx_u8m1(hi, 2 * part, vl), 3, vl);
+                        const vuint8m1_t u =
+                            __riscv_vor_vv_u8m1(lo, __riscv_vsll_vx_u8m1(hi, 4, vl), vl);
+                        const vint8m1_t q =
+                            __riscv_vsub_vx_i8m1(__riscv_vreinterpret_v_u8m1_i8m1(u), 32, vl);
+                        const int16_t s = sc0[8 * h + 2 * part + half];
+                        const size_t o = (size_t)128 * h + 32 * part + l0;
+#define Q6KM_TOK(V, A) \
+    V = __riscv_vwmacc_vx_i32m4(                                                           \
+        V, s, __riscv_vwmul_vv_i16m2(q, __riscv_vle8_v_i8m1(A + o, vl), vl), vl)
+                        Q6KM_TOK(v0, a0);
+                        if (nt > 1) { Q6KM_TOK(v1, a1); }
+                        if (nt > 2) { Q6KM_TOK(v2, a2); }
+                        if (nt > 3) { Q6KM_TOK(v3, a3); }
+#undef Q6KM_TOK
+                    }
+                }
+            }
+            __riscv_vse32_v_i32m1(&isum[k][0], __riscv_vredsum_vs_i32m4_i32m1(v0, zero, vl), 1);
+            __riscv_vse32_v_i32m1(&isum[k][1], __riscv_vredsum_vs_i32m4_i32m1(v1, zero, vl), 1);
+            __riscv_vse32_v_i32m1(&isum[k][2], __riscv_vredsum_vs_i32m4_i32m1(v2, zero, vl), 1);
+            __riscv_vse32_v_i32m1(&isum[k][3], __riscv_vredsum_vs_i32m4_i32m1(v3, zero, vl), 1);
+        }
+        for (int k = 0; k < nk; k++) {
+            uint16_t dh;
+            memcpy(&dh, row + (size_t)(b0 + k) * TN_Q6K_BYTES + 208, 2);
+            const float dw = tn_f16_to_f32(dh);
+            for (int t = 0; t < nt; t++) dot[t] += dw * acts[t][b0 + k].d * (float)isum[k][t];
+        }
+    }
+    for (int t = 0; t < nt; t++) out[t] = dot[t];
 }
 
 /* Q5_K block (2026-11-25): the exact sum over 256 elements of
