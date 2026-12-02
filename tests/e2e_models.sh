@@ -102,6 +102,10 @@ MODEL=$SAVE_MODEL
 # 1. Reference: each model alone, one request at a time.
 start_server --serve-model "first=$TMP/dir/first.gguf" --serve-model "second=$TMP/dir/second.gguf" || exit 1
 run 1 "$JOBS" > "$TMP/seq.json"
+# Each served model's cost (file plus KV), for the budget in section 5.
+read -r BIG_BYTES SMALL_BYTES <<<"$(curl -s "$URL/v1/models" | $PY -c 'import json,sys
+b = sorted(m["bytes"] for m in json.load(sys.stdin)["data"] if m["id"] in ("first", "second"))
+print(b[1], b[0])')"
 # 2. Interleaved, 8 at once.
 run 8 "$JOBS" > "$TMP/mix.json"
 $PY - "$TMP/seq.json" "$TMP/mix.json" <<'PY' && pass "two models, 8 interleaved requests: each the text it gets alone" || fail "interleaved text differs"
@@ -209,13 +213,24 @@ maps=$(grep -cE 'second.gguf|first.gguf|'"$(basename "$(realpath "$SECOND")")" "
     || fail "keep-alive: listed '$names', mappings ${maps:-?}"
 stop_server
 
-# 5. A budget for one run-time model (1.5 x the larger one's cost): 20
-#    requests alternating first and second each evict the other. The
+# 5. A budget for one run-time model (the larger cost plus half the
+#    smaller: room for either alone, never both, whatever the two
+#    models' sizes): 20 requests alternating first and second each evict
+#    the other. The
 #    load runs on the blocking pool and the eviction never waits for an
 #    engine on the loop, so /health stays fast and the evicted model is
 #    freed (2026-11-22, review: the load ran on the loop, the eviction
 #    waited 10 s there for an engine that ran on that loop, then leaked it).
-MB=$(( MODEL_BYTES * 3 / 2 / 1048576 + 1 ))
+MB=$(( (BIG_BYTES + SMALL_BYTES / 2) / 1048576 + 1 ))
+# The section proves nothing unless the budget holds the larger model alone
+# and not both: stop here, loudly, if the costs read above (or the MiB
+# rounding of a tiny model) break that.
+if ! [ "${SMALL_BYTES:-0}" -gt 0 ] 2>/dev/null || [ $(( MB * 1048576 )) -lt "$BIG_BYTES" ] ||
+    [ $(( MB * 1048576 )) -ge $(( BIG_BYTES + SMALL_BYTES )) ]; then
+    fail "section 5 needs a budget for one model: costs '${BIG_BYTES:-}' and '${SMALL_BYTES:-}'" \
+         "bytes give $MB MiB"
+    exit 1
+fi
 printf 'not a gguf' > "$TMP/dir/junk.gguf"
 start_server --models-dir "$TMP/dir" --keep-alive 0 --models-memory-mb "$MB" || exit 1
 # A file in --models-dir that cannot load answers its own status, never
