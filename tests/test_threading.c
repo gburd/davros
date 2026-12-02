@@ -10,6 +10,11 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <xtc.h>
+#if !defined(_WIN32)
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 /* ---- CPU Probe ---- */
 
@@ -453,12 +458,57 @@ static void test_parallel_packed_quantizes_once(void) {
     threadpool_destroy(tp);
 }
 
+#if !defined(_WIN32)
+/* A dispatch from inside a dispatch on the same pool, which xtc_par refuses
+ * (XTC_E_STATE) and runs nothing of. */
+static ThreadPool *g_nested_tp;
+static void nested_task(void *arg, int thread_id, int start, int end) {
+    (void)start; (void)end;
+    if (thread_id == 0) threadpool_dispatch(g_nested_tp, write_id_task, arg, 8);
+}
+
+/* A refused dispatch must not return as if it ran (its output would be
+ * whatever was there before): the process aborts, naming the pool. Run in
+ * a child, which makes its own pool (pool threads do not survive fork). */
+static void test_threadpool_refused_dispatch_aborts(void) {
+    int fds[2];
+    TEST_ASSERT(pipe(fds) == 0, "refused dispatch: a pipe");
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(fds[1], 2);
+        close(fds[0]);
+        close(fds[1]);
+        int buf[8];
+        g_nested_tp = threadpool_create(2);
+        threadpool_dispatch(g_nested_tp, nested_task, buf, 2);
+        _exit(0);   /* reached only if the refusal was dropped */
+    }
+    close(fds[1]);
+    static char err[8192];
+    size_t n = 0;
+    ssize_t r;
+    while (n < sizeof(err) - 1 && (r = read(fds[0], err + n, sizeof(err) - 1 - n)) > 0)
+        n += (size_t)r;
+    err[n] = '\0';
+    close(fds[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    TEST_ASSERT(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT,
+                "a refused dispatch aborts the process");
+    TEST_ASSERT(strstr(err, "simd pool refused a dispatch") != NULL, "naming the pool");
+}
+#endif
+
 int main(void) {
     /* Initialize SIMD dispatch (needed for parallel_matmul) */
     tn_simd_init();
 
     RUN_TEST(test_cpu_probe_returns_positive);
     RUN_TEST(test_threadpool_create_destroy);
+#if !defined(_WIN32)
+    RUN_TEST(test_threadpool_refused_dispatch_aborts);
+#endif
     RUN_TEST(test_threadpool_dispatch_basic);
     RUN_TEST(test_threadpool_single_thread);
     RUN_TEST(test_threadpool_dispatch_multiple);

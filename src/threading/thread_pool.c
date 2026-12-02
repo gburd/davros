@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <xtc.h>
+#include <xtc_dump.h>
 #include <xtc_par.h>
 
 /*
@@ -102,7 +103,13 @@ void threadpool_dispatch_chunked(ThreadPool *tp, tn_task_fn fn, void *arg,
      * scratch indexing the tasks use. Its join time is the barrier. */
     xtc_par_stats_t s0 = XTC_PAR_STATS_INIT, s1 = XTC_PAR_STATS_INIT;
     (void)xtc_par_stats(tp->par, &s0);
-    (void)xtc_par_run(tp->par, (xtc_par_fn)fn, arg, total, chunk);
+    /* XTC_E_STATE: a dispatch overlapping one in flight (another thread, or
+     * from inside fn), which is a davros bug: nothing ran, and returning
+     * would hand the caller stale output. Not inline either: that would
+     * reuse worker 0's scratch of the dispatch in flight. */
+    int rc = xtc_par_run(tp->par, (xtc_par_fn)fn, arg, total, chunk);
+    XTC_ASSERT_F(rc == XTC_OK, "[threading] the simd pool refused a dispatch of %d items (%d): "
+                 "a dispatch overlapped one in flight", total, rc);
     (void)xtc_par_stats(tp->par, &s1);
     long long t_end = (long long)xtc_clock_mono();
     atomic_fetch_add_explicit(&tp->dispatch_ns, t_end - t_begin, memory_order_relaxed);
