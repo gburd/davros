@@ -83,7 +83,8 @@ def sha256_head(path, n=1 << 24):
 
 
 def tokenize(base, text, add_special=True):
-    r = post(base, "/tokenize", {"content": text, "add_special": add_special, "parse_special": True})
+    r = post(base, "/tokenize", {"content": text, "add_special": add_special,
+                                 "parse_special": True})
     return [t if isinstance(t, int) else t["id"] for t in r["tokens"]]
 
 
@@ -119,7 +120,8 @@ def top_row(entry, k):
 
 def completion(base, ids, n_predict, k):
     return post(base, "/completion", {"prompt": ids, "n_predict": n_predict, "n_probs": k,
-                                      "temperature": 0, "cache_prompt": True, "return_tokens": True})
+                                      "temperature": 0, "cache_prompt": True,
+                                      "return_tokens": True})
 
 
 def build_case(base, case, k):
@@ -250,13 +252,15 @@ def stop_on_signal():
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--llama-server", required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--family", help="family name (default: the GGUF's general.architecture)")
-    ap.add_argument("--out", help="fixture path (default: tests/eval/<model file name, lower case>.json)")
-    ap.add_argument("--cases", default=os.path.join(os.path.dirname(__file__), "..", "tests", "eval",
-                                                    "cases.json"))
+    ap.add_argument("--out",
+                    help="fixture path (default: tests/eval/<model file name, lower case>.json)")
+    ap.add_argument("--cases", default=os.path.join(os.path.dirname(__file__), "..", "tests",
+                                                    "eval", "cases.json"))
     ap.add_argument("--only", default="", help="comma-separated case names (default: all)")
     ap.add_argument("--top-k", type=int, default=10)
     ap.add_argument("--threads", type=int, default=4)
@@ -282,8 +286,8 @@ def main():
         cases = [c for c in cases if c["name"] in keep]
     port = free_port()
     base = f"http://127.0.0.1:{port}"
-    cmd = [a.llama_server, "-m", a.model, "--port", str(port), "--host", "127.0.0.1", "-t", str(a.threads),
-           "-c", str(a.ctx), "-np", "1", "--no-webui"] + a.server_arg
+    cmd = [a.llama_server, "-m", a.model, "--port", str(port), "--host", "127.0.0.1",
+           "-t", str(a.threads), "-c", str(a.ctx), "-np", "1", "--no-webui"] + a.server_arg
     log = open(a.out + ".server.log", "w")
     global SERVER
     proc = SERVER = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
@@ -298,8 +302,8 @@ def main():
         for c in cases:
             t0 = time.time()
             recs.append(build_case(base, c, a.top_k))
-            print(f"  {c['name']}: {recs[-1]['prompt_tokens']} prompt tokens, {len(recs[-1]['rows'])} rows, "
-                  f"{time.time() - t0:.1f} s", flush=True)
+            print(f"  {c['name']}: {recs[-1]['prompt_tokens']} prompt tokens, "
+                  f"{len(recs[-1]['rows'])} rows, {time.time() - t0:.1f} s", flush=True)
     finally:
         stop_server(proc)
         log.close()
@@ -310,7 +314,8 @@ def main():
         "family": family,
         "model": os.path.basename(os.path.realpath(a.model)),
         "model_sha256_16MiB": sha256_head(a.model),
-        "reference": f"llama.cpp llama-server ({server_version(a.llama_server, a.reference_commit)}, CPU, "
+        "reference": f"llama.cpp llama-server "
+                     f"({server_version(a.llama_server, a.reference_commit)}, CPU, "
                      f"{a.threads} threads)",
         "vocab": vocab,
         "ctx": a.ctx,
@@ -329,7 +334,8 @@ def main():
             f.write("]}" + (",\n" if i + 1 < len(recs) else "\n"))
         f.write("]}\n")
     os.remove(a.out + ".server.log")
-    print(f"wrote {a.out}: {sum(len(r['rows']) for r in recs)} rows, {os.path.getsize(a.out)} bytes")
+    print(f"wrote {a.out}: {sum(len(r['rows']) for r in recs)} rows, "
+          f"{os.path.getsize(a.out)} bytes")
 
 
 if __name__ == "__main__":
