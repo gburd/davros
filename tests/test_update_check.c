@@ -11,7 +11,9 @@
 #include "update/update_check.h"
 #include "cli/cli_app.h"
 #include "api/json_fields.h"
+#include "runtime/file_io.h"
 #include "runtime/xtc_rt.h"
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -203,6 +205,58 @@ static void test_check_and_cache(void) {
     TEST_ASSERT(notice[0] == '\0', "silent when up to date");
 }
 
+#if defined(__linux__)
+/* The update check's curl inherits no descriptor beyond stdin, stdout and
+ * stderr (libxtc report 32: a libxtc file fd is not close-on-exec). A
+ * fake curl first on PATH lists /proc/self/fd while this process holds a
+ * file open through xtc_fs_open, then answers an empty release list. */
+static void test_curl_inherits_no_fd(void) {
+    char bin[300], curl[320], seen[320], held[320], path_env[4096];
+    snprintf(bin, sizeof(bin), "%s/bin", g_dir);
+    snprintf(curl, sizeof(curl), "%s/curl", bin);
+    snprintf(seen, sizeof(seen), "%s/curl-fds", g_dir);
+    snprintf(held, sizeof(held), "%s/held-open", g_dir);
+    davros_mkdir_parents(curl);
+    FILE *f = fopen(curl, "w");
+    TEST_ASSERT(f != NULL, "write the fake curl");
+    if (!f) return;
+    fprintf(f, "#!/bin/sh\nls -l /proc/self/fd > '%s' 2>&1\necho '[]'\n", seen);
+    fclose(f);
+    TEST_ASSERT_EQ(chmod(curl, 0700), 0, "make it executable");
+    f = fopen(held, "w");
+    if (f) fclose(f);
+    int fd = -1;
+    TEST_ASSERT(xtc_fs_open(held, XTC_FS_READ, &fd) == XTC_OK, "hold a file open (xtc_fs_open)");
+    const char *old = getenv("PATH");
+    char *saved = old ? strdup(old) : NULL;
+    snprintf(path_env, sizeof(path_env), "%s:%s", bin, old ? old : "/usr/bin:/bin");
+    setenv("PATH", path_env, 1);
+    update_set_fetcher(NULL);   /* the real one: curl from PATH */
+    UpdateOptions o;
+    UpdateInfo u;
+    setup_opts(&o);
+    snprintf(o.cache_path, sizeof(o.cache_path), "%s/fd-cache", g_dir);
+    TEST_ASSERT_EQ(update_check(&o, "v0.1.0", 1, &u), 0, "the check ran the fake curl");
+    if (saved) setenv("PATH", saved, 1); else unsetenv("PATH");
+    free(saved);
+    (void)xtc_fs_close(fd);
+    char *list = NULL;
+    TEST_ASSERT(davros_file_read(seen, 1 << 16, &list, NULL) == 0 && list, "curl listed its fds");
+    TEST_ASSERT(list && !strstr(list, "held-open"), "curl does not hold the server's open file");
+    int extra = 0;
+    for (const char *p = list; p && (p = strstr(p, " -> ")) != NULL; p += 4) {
+        /* "lr-x------ 1 u g 64 date N -> target": the number before " -> ". */
+        const char *q = p;
+        while (q > list && q[-1] != ' ') q--;
+        int n = atoi(q);
+        if (n > 2 && !strstr(p, "/proc/")) extra++;   /* ls's own /proc/self/fd is fd 3 */
+    }
+    if (extra) printf("    curl's fds:\n%s", list);
+    TEST_ASSERT_EQ(extra, 0, "curl holds nothing past stdin, stdout and stderr");
+    free(list);
+}
+#endif
+
 /* The CLI app's mode: waits wait_ms (the user's generation), then returns. */
 static int g_mode_wait_ms;
 static int idle_mode(CliApp *app, void *arg) {
@@ -281,6 +335,9 @@ int main(void) {
     RUN_TEST(test_validation_and_env);
     RUN_TEST(test_check_and_cache);
     RUN_TEST(test_cli_checker);
+#if defined(__linux__)
+    RUN_TEST(test_curl_inherits_no_fd);
+#endif
     if (tn_test_rmtree(g_dir) != 0) { /* best effort */ }
     TEST_SUMMARY();
 }

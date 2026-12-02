@@ -1,3 +1,8 @@
+/* _DEFAULT_SOURCE for posix_spawn_file_actions_addclosefrom_np under
+ * strict -std=c99 on glibc; defined before any system header. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #include "update/update_check.h"
 #include "update/semver.h"
 #include "api/json_fields.h"
@@ -280,6 +285,16 @@ static int curl_fetch(const char *url, int timeout_s, const char *ua, char **bod
     posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
     posix_spawn_file_actions_addclose(&fa, fds[0]);
     posix_spawn_file_actions_addclose(&fa, fds[1]);
+    /* The child keeps stdin, stdout and stderr only: the server's files
+     * (config saves, KV checkpoints, the model) come from libxtc without
+     * close-on-exec (libxtc report 32), and a descriptor another thread
+     * opens without O_CLOEXEC would leak the same way.
+     * shortcut: glibc 2.34+ only; elsewhere curl inherits them until
+     * libxtc's opens are close-on-exec (or FreeBSD 13's closefrom_np is
+     * wired in, with a test run there). */
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
+    posix_spawn_file_actions_addclosefrom_np(&fa, 3);
+#endif
     /* argv goes straight to the program — no shell, so nothing in url/ua is interpreted. */
     char *const argv[] = {
         "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
