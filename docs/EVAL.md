@@ -185,7 +185,10 @@ afterwards; with `--server` it asks one that is already running. Every question 
 at a time. `<out>/<engine>-<set>.jsonl` holds one line per question (the answer, what the grader
 took from it, the reference, right or wrong, the finish reason, tokens and seconds) and a
 summary line; `<out>/summary.md` tabulates every trace in the directory, so runs of one engine
-at a time add up to one table. `--regrade` scores a trace again with the current grader.
+at a time add up to one table. `--regrade` scores a trace again with the current grader. `--compare A B` puts two traces of
+one set side by side: both scores, the answers with the same text, the questions only one engine
+got right and the exact McNemar p-value of that difference (the report's numbers come from it).
+`make test` runs `tools/test_eval_sets.py`, the graders' tests.
 
 ### Sets
 
@@ -194,8 +197,8 @@ at a time add up to one table. `--regrade` scores a trace again with the current
 
 | Set | Questions | Prompt | Graded by | Answer budget |
 |---|---|---|---|---|
-| `mmlu-100` | MMLU test, one from each of the 57 subjects and 43 more | the question and its four choices, "reply with the letter ... as `Answer: X`" | the letter opening the first line (`Answer: X`, `(X)`, `X.`), else the first "answer is X"; anything else is wrong and counted as unparsed | 16 tokens |
-| `gsm8k-100` | GSM8K test | the problem, "work it out step by step, then ... `#### <number>`" | the number after the last `####`, else the last number in the answer | 384 tokens |
+| `mmlu-100` | MMLU test, one from each of the 57 subjects and 43 more | the question and its four choices, "reply with the letter ... as `Answer: X`" | the letter opening the first line (`Answer: X`, `(X)`, `X.`, a lone `X`; not a sentence's first word, "A good ..."), else the first "answer is X"; anything else is wrong and counted as unparsed | 16 tokens |
+| `gsm8k-100` | GSM8K test | the problem, "work it out step by step, then ... `#### <number>`" | the number after the last `####` (a `$` before it allowed), else the last number in the answer | 384 tokens |
 
 Both sources are MIT-licensed, so the subsets and their notices are in the repository.
 

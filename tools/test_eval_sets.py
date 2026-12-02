@@ -24,8 +24,10 @@ class MmluGrade(unittest.TestCase):
     def test_wrong_and_unparsed(self):
         self.assertEqual(self.grade("A. something"), ("A", False))
         self.assertEqual(self.grade("I am not sure."), (None, False))
-        # A word starting with a choice letter is not a choice.
+        # A word starting with a choice letter is not a choice, and neither is
+        # the article "A" opening a sentence.
         self.assertEqual(self.grade("Correct is unknown"), (None, False))
+        self.assertEqual(self.grade("A good answer would be C"), (None, False))
 
 
 class Gsm8kGrade(unittest.TestCase):
@@ -37,6 +39,8 @@ class Gsm8kGrade(unittest.TestCase):
     def test_marked_answer_wins(self):
         self.assertEqual(self.grade("70000 is wrong, 5\n#### $70,000"), ("70000", True))
         self.assertEqual(self.grade("so 70000\n#### 7"), ("7", False))
+        # A currency sign after the marker, and a number after the answer.
+        self.assertEqual(self.grade("#### $70,000 (that is 5 houses)"), ("70000", True))
 
     def test_last_number_without_marker(self):
         self.assertEqual(self.grade("first 12, then 70,000."), ("70000", True))
@@ -44,6 +48,16 @@ class Gsm8kGrade(unittest.TestCase):
 
     def test_no_number(self):
         self.assertEqual(self.grade("no idea"), (None, False))
+
+
+class Compare(unittest.TestCase):
+    def test_mcnemar_exact(self):
+        # The report's four comparisons (docs/reports/eval-2026-11-29.md).
+        self.assertAlmostEqual(eval_sets.mcnemar_p(9, 5), 0.424, places=3)
+        self.assertAlmostEqual(eval_sets.mcnemar_p(4, 1), 0.375, places=3)
+        self.assertEqual(eval_sets.mcnemar_p(1, 0), 1.0)
+        self.assertEqual(eval_sets.mcnemar_p(0, 0), 1.0)
+        self.assertAlmostEqual(eval_sets.mcnemar_p(10, 0), 2 / 1024, places=6)
 
 
 class SetFiles(unittest.TestCase):

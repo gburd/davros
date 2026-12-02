@@ -772,6 +772,7 @@ run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS) $(if $(filter 1,$(VULKAN)),$(VK_M
 	@echo "=== Running tests ==="
 	@for t in $(TEST_BINS); do echo "--- $$t ---"; \
 	    LSAN_OPTIONS="suppressions=$(CURDIR)/tests/lsan.supp:$$LSAN_OPTIONS" $$t || exit 1; done
+	@echo "--- tools/test_eval_sets.py ---"; python3 tools/test_eval_sets.py
 	@echo "=== All tests passed ==="
 
 # TS-5.3: TSan run, scoped to the highest-value concurrency surfaces (thread

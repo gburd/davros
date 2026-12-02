@@ -25,13 +25,16 @@ Usage:
       --llama /path/llama-server --out DIR [--threads 6] [--cpus 0-5] [--parallel 4]
   eval_sets.py --set mmlu-100 --server http://127.0.0.1:8080 --out DIR
   eval_sets.py --regrade DIR/davros-mmlu-100.jsonl
+  eval_sets.py --compare DIR/davros-gsm8k-100.jsonl DIR/llama-gsm8k-100.jsonl
 
-Writes DIR/<engine>-<set>.jsonl (traces) and DIR/summary.md. Standard
+Writes DIR/<engine>-<set>.jsonl (traces) and DIR/summary.md; --compare prints
+two traces' discordant questions and the exact McNemar p-value. Standard
 library only.
 """
 import argparse
 import concurrent.futures
 import json
+import math
 import os
 import re
 import signal
@@ -74,7 +77,11 @@ def messages_for(kind, item):
             {"role": "user", "content": GSM_TEMPLATE.format(question=item["question"])}]
 
 
-MMLU_RE = re.compile(r"^\s*(?:\*\*)?(?:answer\s*[:\-]?\s*)?(?:\*\*)?\(?([ABCD])\)?(?:[.):\s*]|$)", re.I)
+# The letter opening the first line: "Answer: C", "(C)", "C.", "C". A capital
+# followed by a space opens a sentence ("A good answer would be C"), not a
+# choice, unless "Answer:" or a bracket says it is one.
+MMLU_RE = re.compile(r"^\s*(?:\*\*)?(?:(?:answer\s*[:\-]?\s*(?:\*\*)?\(?([ABCD])\)?"
+                     r"(?:[.):\s*]|$))|(?:\(([ABCD])\))|(?:([ABCD])(?:[.):*]|$)))", re.I)
 # "The correct answer is C", "the answer is (B)": anywhere in the answer.
 MMLU_LATE_RE = re.compile(r"answer\s+is\s*[:\-]?\s*\(?\*{0,2}([ABCD])\b", re.I)
 NUM_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
@@ -85,9 +92,9 @@ def grade(kind, item, answer):
     if kind == "mmlu":
         first = next((ln for ln in answer.splitlines() if ln.strip()), "")
         m = MMLU_RE.match(first) or MMLU_LATE_RE.search(answer)
-        got = m.group(1).upper() if m else None
+        got = next(g for g in m.groups() if g).upper() if m else None
         return got, got == "ABCD"[item["answer"]]
-    marked = re.findall(r"####\s*(" + NUM_RE.pattern + ")", answer)
+    marked = re.findall(r"####\s*\$?\s*(" + NUM_RE.pattern + ")", answer)
     nums = marked or NUM_RE.findall(answer)
     if not nums:
         return None, False
@@ -166,6 +173,46 @@ def regrade(path):
             r["extracted"], r["correct"] = grade(kind, by_id[r["id"]], r["answer"])
         n_ok += r["correct"]
     print(f"{path}: {name} {n_ok}/{len(recs)}")
+
+
+def read_trace(path):
+    """(set name, {id: record}) of a trace."""
+    name, recs = None, {}
+    with open(path) as f:
+        for line in f:
+            r = json.loads(line)
+            if r.get("summary"):
+                name = r["set"]
+            else:
+                recs[r["id"]] = r
+    return name, recs
+
+
+def mcnemar_p(b, c):
+    """Exact two-sided McNemar p-value for b and c discordant pairs: twice the
+    smaller binomial(b + c, 1/2) tail, at most 1."""
+    n, k = b + c, min(b, c)
+    if n == 0:
+        return 1.0
+    tail = sum(math.comb(n, i) for i in range(k + 1)) / 2 ** n
+    return min(1.0, 2 * tail)
+
+
+def compare(path_a, path_b):
+    """Two engines' traces of one set, question by question: the scores, the
+    answers with the same text, the questions only one got right, and the
+    exact McNemar p-value of that difference."""
+    name_a, a = read_trace(path_a)
+    name_b, b = read_trace(path_b)
+    if name_a != name_b or set(a) != set(b):
+        raise SystemExit(f"{path_a} and {path_b} are not traces of the same questions")
+    ids = sorted(a)
+    same = sum(a[i].get("answer") == b[i].get("answer") for i in ids)
+    only_a = sum(a[i]["correct"] and not b[i]["correct"] for i in ids)
+    only_b = sum(b[i]["correct"] and not a[i]["correct"] for i in ids)
+    print(f"{name_a}: {sum(a[i]['correct'] for i in ids)} vs {sum(b[i]['correct'] for i in ids)} "
+          f"of {len(ids)}; same answer text {same}; only the first right {only_a}, only the second "
+          f"{only_b}; exact McNemar p {mcnemar_p(only_a, only_b):.3g}")
 
 
 def merge_parts(out):
@@ -311,10 +358,15 @@ def main():
                     "<engine>-<set>.part<i>of<n>.jsonl; --merge joins them)")
     ap.add_argument("--merge", action="store_true", help="join each engine's part traces in --out into one")
     ap.add_argument("--regrade", help="grade a trace again and print its score")
+    ap.add_argument("--compare", nargs=2, metavar=("A", "B"),
+                    help="two traces of one set: the questions they disagree on and McNemar's p")
     a = ap.parse_args()
     stop_on_signal()
     if a.regrade:
         regrade(a.regrade)
+        return 0
+    if a.compare:
+        compare(*a.compare)
         return 0
     if a.merge:
         merge_parts(a.out)
