@@ -301,16 +301,16 @@ int engine_job_cancelled(EngineJob *job);
  * engine_job_should_stop: 0 to go on, ENGINE_STOP_CANCELLED, or
  * ENGINE_STOP_DEADLINE once that time has passed. The poll is safe from
  * any thread (the thread pool's too). */
+#define ENGINE_STOP_CANCELLED 1
+#define ENGINE_STOP_DEADLINE  2
+void engine_job_limit_run(EngineJob *job, int step_timeout_s);
+int engine_job_should_stop(EngineJob *job);
+
 /* Device thread, inside an exclusive job: its work moved on (a forward
  * pass ended), so the hang watchdog counts --step-timeout from now.
  * generate_ex reports through job->gp.progress, which the engine points at
  * job->progress_ns; other long exclusive work calls this. */
 void engine_job_progress(EngineJob *job);
-
-#define ENGINE_STOP_CANCELLED 1
-#define ENGINE_STOP_DEADLINE  2
-void engine_job_limit_run(EngineJob *job, int step_timeout_s);
-int engine_job_should_stop(EngineJob *job);
 
 /* The hang watchdog's default: log, xtc_dump to stderr, _exit(70). */
 void engine_default_on_hang(EngineShared *sh, int64_t ran_ns);
