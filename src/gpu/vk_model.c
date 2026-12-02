@@ -36,7 +36,11 @@
 /* Push-constant blocks; layouts match the shaders (scalar layout). */
 typedef struct { uint64_t w, x, out; uint32_t n, d, rows, wtype, accumulate; uint32_t pad; } PMatmul;
 typedef struct { uint64_t x, w, out; uint32_t n, rows; float eps; } PRms;
-typedef struct { uint64_t q, k, pos, freq; uint32_t rows, nq, nk, hd, layout; float freq_scale; } PRope;
+typedef struct {
+    uint64_t q, k, pos, freq;
+    uint32_t rows, nq, nk, hd, layout;
+    float freq_scale, ext_factor, attn_factor, corr0, corr1;
+} PRope;
 typedef struct { uint64_t k, v, kc, vc, pos, slot; uint32_t rows, nk, hd, max_seq, layer, n_layers;
                  uint64_t kcs, vcs; } PKv;
 /* map: attn's rowmap, attn_rows' blocks. */
@@ -202,6 +206,7 @@ struct VkModel {
     int first, last;                      /* embeds tokens (l0 == 0); runs the head (ends the model) */
     Layer *L;                             /* [n_layers], layer l0 + i at i */
     VkBuf *rms_final, *wcls, *freq;
+    float yarn_corr[2];                   /* YaRN ramp bounds (rope.comp), as attention.c's */
     int tcls;
     VkBuf *kc, *vc;                       /* [slot][layer][kv_head]: V [pos][hd], K [hd / 4][pos][4] */
     VkBuf *kcs, *vcs;                     /* VK_KV_Q8: their scales, one f16 per 32 elements */
@@ -386,9 +391,8 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
     /* Every Config feature the shaders do not implement, as
      * cu_model_supported refuses them: without these checks a Gemma or
      * Phi-4 file loaded and ran a wrong forward pass (2026-12-01). */
-    if (cfg->rope_yarn_ext_factor != 0.0f || cfg->rope_factors_long || cfg->rope_dim > 0 ||
-        (cfg->rope_yarn_attn_factor != 0.0f && cfg->rope_yarn_attn_factor != 1.0f))
-        return "YaRN, LongRoPE and partial RoPE are not on the GPU path yet";
+    if (cfg->rope_factors_long || cfg->rope_dim > 0)
+        return "LongRoPE and partial RoPE are not on the GPU path yet";
     if (cfg->embd_scale != 0.0f || cfg->attn_softcap != 0.0f || cfg->final_softcap != 0.0f ||
         cfg->attn_scale != 0.0f || cfg->swa_window > 0)
         return "Gemma's scales, soft caps and sliding windows are not on the GPU path yet";
@@ -1100,7 +1104,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         if (!m->p_matmul_cm || !m->p_matmul_cm_s) FAIL("could not create the cooperative-matrix pipelines");
     }
     m->p_rms    = vk_pipe_new(vk, VKS_RMSNORM, VKS_RMSNORM_LEN, 36, local, 1);
-    m->p_rope   = vk_pipe_new(vk, VKS_ROPE, VKS_ROPE_LEN, 56, local, 1);
+    m->p_rope   = vk_pipe_new(vk, VKS_ROPE, VKS_ROPE_LEN, (uint32_t)sizeof(PRope), local, 1);
     m->kvt = kv_kind(kv, m->hd);
     if (kv == VK_KV_Q8 && m->kvt != VK_KV_Q8)
         fprintf(stderr, "[GPU] 8-bit KV needs a head width that is a multiple of 32 "
@@ -1266,6 +1270,18 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     g_host->rope_freqs(fr, m->hd, cfg->rope_theta, cfg->rope_freq_factors, cfg->rope_n_freq_factors);
     m->freq = upload(m, fr, (size_t)(m->hd / 2) * 4);
     free(fr);
+    /* The YaRN ramp's bounds, attention.c's expression for the CPU's pass. */
+    if (cfg->rope_yarn_ext_factor != 0.0f) {
+        const float pi = 3.14159265358979323846f, log_base = logf(cfg->rope_theta);
+        float hdf = (float)m->hd;
+        float ctx = (float)cfg->rope_orig_ctx_len;
+        float start = floorf(hdf * logf(ctx / (cfg->rope_yarn_beta_fast * 2.0f * pi)) /
+                             (2.0f * log_base));
+        float end = ceilf(hdf * logf(ctx / (cfg->rope_yarn_beta_slow * 2.0f * pi)) /
+                          (2.0f * log_base));
+        m->yarn_corr[0] = start < 0.0f ? 0.0f : start > hdf - 1.0f ? hdf - 1.0f : start;
+        m->yarn_corr[1] = end < 0.0f ? 0.0f : end > hdf - 1.0f ? hdf - 1.0f : end;
+    }
     size_t kv_elems = (size_t)n_slots * (size_t)m->n_layers * (size_t)m->nk * (size_t)max_seq *
                       (size_t)m->hd;
     size_t kv_bytes = kv_elems * (m->kvt == VK_KV_F32 ? 4 : m->kvt == VK_KV_F16 ? 2 : 1);
@@ -1726,7 +1742,9 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         }
         PRope ro = { vk_buf_addr(m->q), vk_buf_addr(m->k), pos_addr, vk_buf_addr(m->freq), (uint32_t)n,
                      (uint32_t)m->nq, (uint32_t)m->nk, (uint32_t)m->hd, (uint32_t)cfg->rope_layout,
-                     cfg->rope_freq_scale > 0.0f ? cfg->rope_freq_scale : 1.0f };
+                     cfg->rope_freq_scale > 0.0f ? cfg->rope_freq_scale : 1.0f,
+                     cfg->rope_yarn_ext_factor, cfg->rope_yarn_attn_factor, m->yarn_corr[0],
+                     m->yarn_corr[1] };
         vk_dispatch(m->vk, m->p_rope, &ro, (uint32_t)n, 1, 1);
         vk_barrier(m->vk);
         PKv pk = { vk_buf_addr(m->k), vk_buf_addr(m->v), vk_buf_addr(m->kc), vk_buf_addr(m->vc), pos_addr, slot_addr,

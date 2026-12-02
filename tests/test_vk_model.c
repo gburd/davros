@@ -32,6 +32,8 @@
  * and (12b) when drafts take the step past one classifier pass.
  * Part 13 (2026-11-29): the 8-bit KV cache against the CPU's (--kv-type i8),
  * each scored against the F32 cache.
+ * Part 14 (2026-12-02): YaRN RoPE against the CPU's, the model's Config
+ * with YaRN switched on.
  * First, without a device: the Q4_K x8 unpack against the loader's repack.
  * Long CPU references run after their GPU steps, not between them: on a
  * GPU whose driver powers it down when idle (nouveau's runtime PM, 5 s), a
@@ -315,6 +317,47 @@ static void part8_run(VkModel *g, LoadedModel *M, ThreadPool *tp, const int *tok
     TEST_ASSERT(same_tok, "F16 KV: 32 greedy tokens match the CPU");
     TEST_ASSERT(worst <= KV16_MAX_DIFF, "F16 KV: every logit within KV16_MAX_DIFF of the CPU");
     free(gl);
+}
+
+/* Part 14 (2026-12-02): YaRN RoPE (rope.comp) against the CPU's
+ * (rope.c), on the loaded model with YaRN switched on in a copy of its
+ * Config: a factor of 4 and an original context of 128, so the ramp's
+ * bounds fall inside the head and every pair takes one of its three
+ * branches, at 40 positions one row at a time (positions past 128 are not
+ * needed: the blend applies at every position). The CPU reads the same
+ * Config. Same bound and argmax check as part 1. */
+static void part14_yarn(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *toks) {
+    char err[256] = "";
+    Config saved = M->config;
+    M->config.rope_yarn_ext_factor = 1.0f;
+    M->config.rope_freq_scale = 0.25f;
+    M->config.rope_orig_ctx_len = 128;
+    M->config.rope_yarn_attn_factor = 1.0f;
+    VkModel *g = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 1, 64, 1, err,
+                                 sizeof(err));
+    TEST_ASSERT(g != NULL, "upload the model with YaRN RoPE");
+    int V = M->config.vocab_size;
+    float *gl = (float *)malloc((size_t)V * sizeof(float));
+    double worst = 0;
+    int same_top = 1;
+    M->state->current_pos = 0;
+    for (int p = 0; g && gl && p < 40; p++) {
+        int t = toks[p % 8], slot = 0;
+        unsigned char want = 1;
+        TEST_ASSERT(vk_model_forward(g, &t, &p, &slot, &want, 1, gl) == 0, "gpu step (YaRN)");
+        const float *cl = transformer_forward(t, p, &M->config, cpu_weights(M), M->state,
+                                              &M->moe_config, tp);
+        double e = rel_l2(gl, cl, V);
+        if (e > worst) worst = e;
+        if (argmax(gl, V) != argmax(cl, V)) same_top = 0;
+    }
+    printf("  YaRN RoPE (factor 4, original context 128), 40 one-row steps: worst relative L2 "
+           "%.2e, argmax %s\n", worst, same_top ? "same" : "differs");
+    TEST_ASSERT(worst < 1e-3, "YaRN: single-row logits match the CPU (relative L2 < 1e-3)");
+    TEST_ASSERT(same_top, "YaRN: argmax matches the CPU at every position");
+    free(gl);
+    vk_model_free(g);
+    M->config = saved;
 }
 
 /* Part 13: the 8-bit KV cache (VK_KV_Q8, --kv-type i8 on the GPU) with f32
@@ -803,10 +846,13 @@ static void supported_refusals(void) {
     TEST_ASSERT(why == NULL, "vk_model_supported takes a small dense F32 model");
     why = vk_model_supported(&c0, &wm, &moe);
     TEST_ASSERT(why == NULL, "vk_model_supported takes a small routed-expert model");
+    Config cy = c0;   /* YaRN (rope.comp, 2026-12-02), with its amplitude */
+    cy.rope_yarn_ext_factor = 1.0f; cy.rope_freq_scale = 0.25f; cy.rope_yarn_attn_factor = 1.19f;
+    TEST_ASSERT(vk_model_supported(&cy, &w0, &mc) == NULL, "vk_model_supported takes YaRN RoPE");
     static const char *const what[] = {
         "GeGLU (act_type 2)", "an embedding scale", "an attention soft-cap", "a final soft-cap",
         "an attention scale", "a sliding window", "partial RoPE (rope_dim)", "LongRoPE factors",
-        "a RoPE amplitude (attn_factor)", "Llama 4 NoPE layers", "Llama 4 chunked attention",
+        "Llama 4 NoPE layers", "Llama 4 chunked attention",
         "Llama 4 QK L2 norm", "Gemma post-attention norms", "Gemma post-FFN norms",
         "an attention output bias", "attention sinks", "a quantized embedding kept in the file",
         "an encoder", "GPT-OSS's gating (softmax of the picks)", "Llama 4's gating",
@@ -815,8 +861,8 @@ static void supported_refusals(void) {
     };
     for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
         Config c = c0;
-        TransformerWeights w = i >= 18 ? wm : w0;
-        MoEConfig m = i >= 18 ? moe : mc;
+        TransformerWeights w = i >= 17 ? wm : w0;
+        MoEConfig m = i >= 17 ? moe : mc;
         switch (i) {
         case 0: c.act_type = 2; break;
         case 1: c.embd_scale = 8.0f; break;
@@ -826,23 +872,22 @@ static void supported_refusals(void) {
         case 5: c.swa_window = 4096; break;
         case 6: c.rope_dim = 8; break;
         case 7: c.rope_factors_long = sr_bias; break;
-        case 8: c.rope_yarn_attn_factor = 1.19f; break;
-        case 9: c.nope_step = 4; break;
-        case 10: c.attn_chunk = 8192; break;
-        case 11: c.qk_l2_norm = 1; break;
-        case 12: w.rms_post_att_weight = sr_norms; break;
-        case 13: w.rms_post_ffn_weight = sr_norms; break;
-        case 14: w.bo = sr_biases; break;
-        case 15: w.attn_sinks = sr_biases; break;
-        case 16: w.embd_raw = sr_embd; w.embd_raw_type = GGUF_TYPE_Q8_0; break;
-        case 17: c.is_encoder = 1; break;
-        case 18: m.expert_gating_func = MOE_GATING_SOFTMAX_WEIGHT; break;
-        case 19: m.expert_gating_func = MOE_GATING_LLAMA4; break;
-        case 20: m.n_expert_groups = 8; break;
-        case 21: m.moe_layer_step = 2; break;
-        case 22: m.weight_before_ffn = 1; break;
-        case 23: w.moe_probs_b = sr_biases; break;
-        case 24: w.moe_gate_b = sr_biases; break;
+        case 8: c.nope_step = 4; break;
+        case 9: c.attn_chunk = 8192; break;
+        case 10: c.qk_l2_norm = 1; break;
+        case 11: w.rms_post_att_weight = sr_norms; break;
+        case 12: w.rms_post_ffn_weight = sr_norms; break;
+        case 13: w.bo = sr_biases; break;
+        case 14: w.attn_sinks = sr_biases; break;
+        case 15: w.embd_raw = sr_embd; w.embd_raw_type = GGUF_TYPE_Q8_0; break;
+        case 16: c.is_encoder = 1; break;
+        case 17: m.expert_gating_func = MOE_GATING_SOFTMAX_WEIGHT; break;
+        case 18: m.expert_gating_func = MOE_GATING_LLAMA4; break;
+        case 19: m.n_expert_groups = 8; break;
+        case 20: m.moe_layer_step = 2; break;
+        case 21: m.weight_before_ffn = 1; break;
+        case 22: w.moe_probs_b = sr_biases; break;
+        case 23: w.moe_gate_b = sr_biases; break;
         default: w.moe_b1 = w.moe_b2 = w.moe_b3 = sr_biases; break;
         }
         char msg[160];
@@ -1349,6 +1394,7 @@ int main(void) {
         part10_mixed_runs(vk, &M, tp, toks, seq);
         part8_kv16(vk, &M, tp, toks);
         part13_kv8(vk, &M, tp, toks);
+        part14_yarn(vk, &M, tp, toks);
         part9_batch_invariance(&M);
         part12_drafts(&M);
         part12b_wide_drafts(&M, 0);
