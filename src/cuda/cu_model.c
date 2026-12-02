@@ -533,6 +533,10 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
             return "routed experts run on the host only (--cpu-moe); " CU_API
                    " has no expert kernels yet";
     if (host && !(mc && mc->is_moe)) return "the host runs only routed-expert FFNs";
+#if defined(DAVROS_HIP)
+    /* Not run on an AMD GPU yet (none in reach), as tensor parallel. */
+    if (host) return "the MoE split (--cpu-moe) is not tested on HIP yet";
+#endif
     if (w->layers_are_ternary || w->wcls_is_ternary) return "ternary weights run on the CPU only";
     if (cfg->is_encoder) return "encoder models run through enc_create (cuda/cu_encoder.h), not as parts";
     int hd = head_width(cfg, mc);
