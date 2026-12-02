@@ -286,6 +286,12 @@ struct VkModel {
      * st_dev[st_lead] (-1: it does not), copied in first from
      * st_host[st_copy] on the compute queue (-1: it is there already). */
     int st_lead, st_copy;
+    /* The MoE split's two-group steps (forward_groups): a step of 2 to
+     * ov_rows rows may run as two groups of rows, one group's segment on
+     * the GPU while the host runs the other's FFN (0: never). While a
+     * group's segment is recorded, seg_row0 is its first row in meta and
+     * hidden_host (0 else). */
+    int ov_rows, seg_row0;
     size_t device_bytes;
 };
 
@@ -334,6 +340,8 @@ static int  stream_wanted(const VkModel *m, const char *gpu_moe_why);
 static int  stream_setup(VkModel *m);
 static int  stream_at(const VkModel *m);
 static void record_stream_ffn(VkModel *m, const Layer *y, int i, int n);
+/* Its two-group steps (defined with forward_groups). */
+static int  overlap_setup(VkModel *m);
 
 /* Why a MoE model cannot run on the GPU, or NULL: routed experts in every
  * layer (Mixtral, Qwen3-MoE), no leading dense layers (DeepSeek), and for
@@ -1439,6 +1447,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         FAIL("out of device memory (attention scratch)");
     m->device_bytes += vk_buf_size(m->logits_host) + vk_buf_size(m->hidden_host) + vk_buf_size(m->meta);
     if (host && host->stream_rows) *host->stream_rows = stream_setup(m);
+    if (host) m->ov_rows = overlap_setup(m);
     vk_busy_reset(vk);   /* /metrics counts steps, not the weight upload */
     return m;
 }
@@ -1832,7 +1841,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
          * has finished. Synchronization validation cannot see a wait on an
          * exported SYNC_FD fence and reports a write-after-read hazard
          * here; with DAVROS_VK_NO_FENCE_FD=1 the same submits are clean. */
-        vk_copy(m->vk, m->meta, 0, m->x, 0, (size_t)n * dim * 4);
+        vk_copy(m->vk, m->meta, (size_t)m->seg_row0 * dim * 4, m->x, 0, (size_t)n * dim * 4);
         vk_barrier(m->vk);
     }
     static const int QKV[3] = { 0, 1, 2 }, O[1] = { 3 }, GU[2] = { 4, 6 }, DOWN[1] = { 5 };
@@ -1916,7 +1925,9 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         mmw(m, y, 3, y->wo, y->to, m->att, m->x, qd, dim, n, 1);    /* x += wo . att */
         vk_barrier(m->vk);
         if (host_layer(m->host ? m->host->layers : NULL, m->l0 + l)) {
-            if (!m->st_on) vk_copy(m->vk, m->x, 0, m->hidden_host, 0, (size_t)n * dim * 4);
+            if (!m->st_on)
+                vk_copy(m->vk, m->x, 0, m->hidden_host, (size_t)m->seg_row0 * dim * 4,
+                        (size_t)n * dim * 4);
             *stop = l;
             return n;
         }
@@ -1940,7 +1951,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
     }
     /* A part that does not end the model: its rows' hidden states out. */
     if (!m->last) {
-        vk_copy(m->vk, m->x, 0, m->hidden_host, 0, (size_t)n * dim * 4);
+        vk_copy(m->vk, m->x, 0, m->hidden_host, (size_t)m->seg_row0 * dim * 4, (size_t)n * dim * 4);
         return n;
     }
     /* Final norm and classifier for the rows that want logits, LOGIT_ROWS
@@ -2078,10 +2089,9 @@ static int submit_last(VkModel *m, int nw, int *fence_fd) {
  * place) and written to meta for the next segment; the last segment (the
  * layers after the last host layer, and the head) is submitted as any step
  * and its fence returned. Segments are recorded every time (they are
- * short).
- * shortcut: the GPU idles while the host runs the experts and the host
- * while the GPU runs attention; two groups interleaved would overlap them
- * (docs/design/moe-split.md), worth it when attention is a larger share. */
+ * short). In one group the GPU idles while the host runs the experts and
+ * the host while the GPU runs attention; steps of 2 to ov_rows rows run in
+ * two groups that overlap them (forward_groups). */
 /* The MoE split's streamed steps (docs/design/moe-split.md, 2026-11-30).
  *
  * A prompt chunk of R rows picks most of a layer's experts (Qwen3-30B-A3B:
@@ -2411,11 +2421,109 @@ static int stream_at(const VkModel *m) {
 static int forward_streamed(VkModel *m, int n, const unsigned char *want, int split, int chunk,
                             uint64_t pos_addr, uint64_t slot_addr, int *fence_fd);
 
+/* The MoE split's two-group steps (ROADMAP 5.4, docs/design/moe-split.md).
+ *
+ * A step in one group takes turns: the GPU runs a layer's attention while
+ * the host waits, then the host runs that layer's experts while the GPU
+ * waits. With two groups of rows, [0, c) and [c, n), the GPU runs one
+ * group's segment while the host runs the other group's FFN of the layer
+ * before:
+ *
+ *   GPU   G0(0) G1(0) G0(1) G1(1) ... G0(K) G1(K)
+ *   host    -   H0(1) H1(1) H0(2) ... H1(K)
+ *
+ * where Gg(k) is group g's segment k (from host layer k's FFN to host
+ * layer k + 1's attention, as forward_split cuts them) and Hg(k) group g's
+ * FFN of host layer k. A group's rows see the same layers in the same
+ * order as in one group, so each row gets the bits the kernels give it at
+ * its group's row count. One row cannot be split, and two groups read
+ * more distinct experts than one (the picks of the two halves overlap), so
+ * the part measures at create up to how many rows two groups pay
+ * (ov_rows, overlap_probe). */
+
+/* Group g's FFN of part layer i on the host: its rows of hidden_host, in
+ * place, then into meta for its next segment. */
+static int group_host_ffn(VkModel *m, int i, int r0, int rn) {
+    float *xh = (float *)vk_buf_map(m->hidden_host) + (size_t)r0 * m->dim;
+    if (m->host->run(m->host->ud, m->l0 + i, xh, rn) != 0) return -1;
+    memcpy((float *)vk_buf_map(m->meta) + (size_t)r0 * m->dim, xh, (size_t)rn * m->dim * 4);
+    return 0;
+}
+
+/* A step of n rows in the groups [0, c) and [c, n). The VkCtx holds one
+ * submit at a time, so the thread submits a group's segment, runs the
+ * other group's pending FFN, and waits for the segment before it records
+ * the next. The last segment (the layers after the last host layer, and
+ * the head) runs once for all n rows after both groups' last FFN, so the
+ * logits rows come out in order at offsets vk_copy can write; it is
+ * submitted as any step. */
+static int forward_groups(VkModel *m, int n, int c, const unsigned char *want, int split, int chunk,
+                          uint64_t pos_addr, uint64_t slot_addr, int *fence_fd) {
+    const int r0[2] = { 0, c }, rn[2] = { c, n - c };
+    int from = 0, pend = -1, stop = -1;
+    for (int last = next_host_layer(m, 0); last >= 0; last = next_host_layer(m, from)) {
+        for (int g = 0; g < 2; g++) {
+            if (vk_begin(m->vk) != 0) return -1;
+            m->seg_row0 = r0[g];
+            (void)record_step(m, rn[g], NULL, split, chunk, pos_addr + 4u * (uint64_t)r0[g],
+                              slot_addr + 4u * (uint64_t)r0[g], from, &stop);
+            m->seg_row0 = 0;
+            if (vk_submit_nowait(m->vk) != 0) return -1;
+            /* Wait whatever the host's run did: nothing stays in flight. */
+            int ok = pend < 0 || group_host_ffn(m, g ? last : pend, r0[1 - g], rn[1 - g]) == 0;
+            if (vk_wait_spin(m->vk, SPLIT_SPIN_NS) != 0 || !ok) return -1;
+            pend = last;   /* group 1's FFN of last, once group 0's ran above */
+        }
+        from = stop + 1;
+    }
+    if (pend >= 0 && group_host_ffn(m, pend, r0[1], rn[1]) != 0) return -1;
+    if (vk_begin(m->vk) != 0) return -1;
+    int nw = record_step(m, n, want, split, chunk, pos_addr, slot_addr, from, &stop);
+    return submit_last(m, nw, fence_fd);
+}
+
+/* Whether no slot has rows on both sides of row c: a row's attention
+ * reads the KV its slot's other rows of the step write, and group 1 runs
+ * each layer after group 0. */
+static int slots_apart(const int *slot, int n, int c) {
+    for (int i = 0; i < c; i++)
+        for (int j = c; j < n; j++)
+            if (slot[i] == slot[j]) return 0;
+    return 1;
+}
+
+/* Where a step of n rows splits into two groups: the slot boundary
+ * nearest n / 2 that keeps every slot's rows in one group and each
+ * group on the step's kernels (same_kernels). 0: one group
+ * (n above ov_rows, one slot, or attn_rows blocks this step, whose row
+ * map is the whole step's).
+ * shortcut: a step of one slot (one prompt chunk) is never split, though
+ * causal order would allow cutting it; cut it at a multiple of ROWS_QB if
+ * c1 prompt steps below the streaming threshold turn out to matter. */
+static int group_cut(const VkModel *m, int n, const int *slot) {
+    if (n < 2 || n > m->ov_rows || m->n_blocks > 0) return 0;
+    /* Only where each group's rows run the kernels a step of all n rows
+     * runs, so a row's bits do not depend on the cut (ROADMAP 3.18): on
+     * the RTX 3070 Ti the matmuls change kernel at 8 rows, so a 9-row step
+     * of 6 + 3 cannot be cut. */
+    /* Group 1's rows sit at row offsets of meta and hidden_host, and a
+     * copy after a dispatch needs 16-byte offsets (vk_copy). */
+    if (m->dim % 4) return 0;
+    int best = 0;
+    for (int c = 1; c < n; c++)
+        if (slot[c] != slot[c - 1] && (!best || abs(2 * c - n) < abs(2 * best - n)) &&
+            slots_apart(slot, n, c) && same_kernels(m, c, n) && same_kernels(m, n - c, n))
+            best = c;
+    return best;
+}
+
 static int forward_split(VkModel *m, int n, const unsigned char *want, int split, int chunk,
-                         uint64_t pos_addr, uint64_t slot_addr, int *fence_fd) {
+                         uint64_t pos_addr, uint64_t slot_addr, const int *slot, int *fence_fd) {
     int sr = stream_at(m);
     if (sr > 0 && n >= sr)
         return forward_streamed(m, n, want, split, chunk, pos_addr, slot_addr, fence_fd);
+    int c = group_cut(m, n, slot);
+    if (c > 0) return forward_groups(m, n, c, want, split, chunk, pos_addr, slot_addr, fence_fd);
     float *xh = (float *)vk_buf_map(m->hidden_host), *xin = (float *)vk_buf_map(m->meta);
     int from = 0, stop = -1, nw = n;
     for (;;) {
@@ -2429,6 +2537,112 @@ static int forward_split(VkModel *m, int n, const unsigned char *want, int split
         from = stop + 1;
     }
     return submit_last(m, nw, fence_fd);
+}
+
+/* One whole step of n rows of seeded hidden states over the part, in one
+ * group (cut 0) or two (rows [0, cut) and [cut, n)), at positions 0, 1, ...
+ * of slot r for row r: seconds from begin to the end of its wait, 0 on a
+ * failure. The KV it writes there is rewritten by any step that reaches a
+ * position before a step reads it. */
+static double probe_step(VkModel *m, int n, int cut) {
+    char *meta = (char *)vk_buf_map(m->meta);
+    int *posb = (int *)(meta + (size_t)m->max_rows * m->dim * 4), *slotb = posb + m->max_rows;
+    uint64_t pos_addr = vk_buf_addr(m->meta) + (uint64_t)m->max_rows * m->dim * 4;
+    uint64_t slot_addr = pos_addr + (uint64_t)m->max_rows * 4;
+    for (int r = 0; r < n; r++) {
+        posb[r] = 0;
+        slotb[r] = r;
+    }
+    probe_rows_fill((float *)meta, n, m->dim);
+    m->n_blocks = m->n_rest = 0;
+    int fd = -1;
+    double t0 = vk_now_ns();
+    int rc;
+    if (cut > 0) {
+        rc = forward_groups(m, n, cut, NULL, 0, 0, pos_addr, slot_addr, &fd);
+    } else {
+        int keep = m->ov_rows;
+        m->ov_rows = 0;
+        rc = forward_split(m, n, NULL, 0, 0, pos_addr, slot_addr, slotb, &fd);
+        m->ov_rows = keep;
+    }
+    if (rc != 0) return 0;
+    if (fd >= 0) {
+        struct pollfd pf = { fd, POLLIN, 0 };
+        int r;
+        do r = poll(&pf, 1, 60 * 1000);
+        while (r < 0 && errno == EINTR);
+        close(fd);
+        if (r <= 0) return 0;
+    }
+    double t = (vk_now_ns() - t0) * 1e-9;
+    return vk_model_forward_end(m, NULL) == 0 ? t : 0;
+}
+
+/* Up to how many rows a step pays in two groups (forward_groups): whole
+ * steps of 2, 4, 8, ... rows (one slot each; to 64, the part's max_rows
+ * and n_slots, and below the streaming threshold) in one group and in
+ * two, PROBE_PAIRS interleaved pairs at each count after a warm-up, the
+ * median of each. Two groups must beat one by OVERLAP_MARGIN at a count
+ * and at every smaller one. Whole steps, because the pieces alone mislead:
+ * on floki's RTX 3070 Ti a segment and the host's experts timed apart
+ * said two groups pay up to 8 rows, where serving ran c2 25% slower (the
+ * host's threads and the device thread share cores, and the GPU's expert
+ * kernels cost as much at half the rows). Returns the largest such count,
+ * or 0 (never). About 1 to 2 s on Qwen3-30B-A3B. */
+#define PROBE_PAIRS 5
+#define OVERLAP_MARGIN 0.05
+static int cmp_dbl(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+
+static int overlap_probe(VkModel *m) {
+    int lim = m->max_rows < 64 ? m->max_rows : 64, sr = stream_at(m), best = 0;
+    if (sr > 0 && sr - 1 < lim) lim = sr - 1;
+    if (lim > m->n_slots) lim = m->n_slots;
+    if (lim < 2 || next_host_layer(m, 0) < 0) return 0;
+    char line[768];
+    int len = snprintf(line, sizeof(line), "[moe-split] a step, ms in one group / two:");
+    for (int n = 2; n <= lim; n *= 2) {
+        double one[PROBE_PAIRS], two[PROBE_PAIRS];
+        (void)probe_step(m, n, 0);
+        (void)probe_step(m, n, n / 2);
+        int ok = 1;
+        for (int k = 0; k < PROBE_PAIRS && ok; k++) {
+            int rev = k & 1;   /* alternate the order within a pair */
+            two[k] = rev ? probe_step(m, n, n / 2) : 0;
+            one[k] = probe_step(m, n, 0);
+            if (!rev) two[k] = probe_step(m, n, n / 2);
+            ok = one[k] > 0 && two[k] > 0;
+        }
+        if (!ok) break;
+        qsort(one, PROBE_PAIRS, sizeof(double), cmp_dbl);
+        qsort(two, PROBE_PAIRS, sizeof(double), cmp_dbl);
+        double a = one[PROBE_PAIRS / 2], b = two[PROBE_PAIRS / 2];
+        if (len > 0 && (size_t)len < sizeof(line))
+            len += snprintf(line + len, sizeof(line) - (size_t)len, " %d rows %.1f/%.1f", n,
+                            a * 1e3, b * 1e3);
+        if (b > a * (1.0 - OVERLAP_MARGIN)) break;
+        best = n;
+    }
+    printf("%s; two groups up to %d rows%s\n", line, best, best ? "" : " (never)");
+    return best;
+}
+
+/* DAVROS_VK_MOE_GROUPS (tuning and tests): 0 runs every step in one
+ * group, N >= 2 steps of 2 to N rows in two; unset, measured
+ * (overlap_probe). */
+static int overlap_setup(VkModel *m) {
+    const char *e = getenv("DAVROS_VK_MOE_GROUPS");
+    if (e && *e) {
+        char *end;
+        long v = strtol(e, &end, 10);
+        if (*end == '\0' && v >= 0 && v <= m->max_rows) return v == 1 ? 0 : (int)v;
+        fprintf(stderr, "[moe-split] DAVROS_VK_MOE_GROUPS=%s is not a row count from 0 to %d: "
+                "measuring instead\n", e, m->max_rows);
+    }
+    return overlap_probe(m);
 }
 
 int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, const int *pos,
@@ -2478,7 +2692,8 @@ int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, cons
     }
     /* Steps where every row wants logits (decode) recur with the same
      * recording: replay it instead of recording 400 dispatches again. */
-    if (m->host) return forward_split(m, n, want, split, chunk, pos_addr, slot_addr, fence_fd);
+    if (m->host)
+        return forward_split(m, n, want, split, chunk, pos_addr, slot_addr, slot, fence_fd);
     uint64_t key = m->n_blocks > 0 ? 0 : step_key(m, n, want, split, chunk);
     int rep = vk_begin_cached(m->vk, key);
     if (rep < 0) return -1;

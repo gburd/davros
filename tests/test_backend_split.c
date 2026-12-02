@@ -37,6 +37,9 @@
  * its layers once per step. Both slots decode (two rows a step) on the
  * whole model's tokens, each slot is compared alone, and every row the
  * host returns has the bits of that row's FFN run alone (RowCheck).
+ * Each split also runs its steps in two groups of rows (DAVROS_VK_MOE_GROUPS=16, and as the
+ * part measures, and on a context without a sync_file: DAVROS_VK_NO_FENCE_FD=1), which must
+ * give the one-group split's logits bit for bit.
  * Then the split with every step streamed (DvHostFfn.stream_rows 1: the host layers'
  * experts copied to the GPU each step and run there): the GPU's own
  * kernels on the same weights, so the logits equal the whole model's bit
@@ -386,11 +389,24 @@ static void rowcheck_free(RowCheck *c) {
     run_state_free(&c->rs);
 }
 
+/* Host FFN runs per host layer that a's steps took: 1 + DECODE in one
+ * group, 1 + 2 x DECODE (the two-row decode steps in two groups; the
+ * prefill step's 6 + 3 rows in one or two) in two, as
+ * DAVROS_VK_MOE_GROUPS says; unset (measured), either. */
+static int calls_ok(unsigned long long calls, int nh) {
+    const char *g = getenv("DAVROS_VK_MOE_GROUPS");
+    unsigned long long one = (unsigned long long)(1 + DECODE) * nh;
+    unsigned long long lo = (unsigned long long)(1 + 2 * DECODE) * nh, hi = lo + nh;
+    if (g && atoi(g) < 2) return calls == one;
+    if (g) return calls >= lo && calls <= hi;
+    return calls == one || (calls >= lo && calls <= hi);
+}
+
 /* Part 5, the MoE split: the model on vk with the FFN of the routed-expert
  * layers among the first n_first run by the host, against the whole model
- * on vk (a). */
-static void moe_split_case(const DvBackendOps *vk, const Trace *a, size_t whole_b, int n_first,
-                           int stream) {
+ * on vk (a). Returns the split's trace (the caller frees it). */
+static Trace moe_split_case(const DvBackendOps *vk, const Trace *a, size_t whole_b, int n_first,
+                            int stream) {
     HostFfn h;
     RowCheck rc;
     int n = M.config.n_layers;
@@ -409,7 +425,9 @@ static void moe_split_case(const DvBackendOps *vk, const Trace *a, size_t whole_
         if (d) (vk->close)(d);
         rowcheck_free(&rc);
         host_ffn_free(&h);
-        return;
+        Trace none;
+        memset(&none, 0, sizeof(none));
+        return none;
     }
     split.ops[0] = vk;
     split.dev[0] = d;
@@ -420,6 +438,9 @@ static void moe_split_case(const DvBackendOps *vk, const Trace *a, size_t whole_
            "%.1f MB)\n", nh, n, split_b / 1e6, whole_b / 1e6);
     TEST_ASSERT(nh > 0 && split_b < whole_b,
                 "the split's GPU part holds less than the whole model");
+    /* Count from here: part_create's probes run the host's FFN too. */
+    h.calls = 0;
+    rc.rows = rc.bad = 0;
     Trace b = trace_rows(&split, 1, a);
     char what[64];
     if (stream) {
@@ -439,18 +460,37 @@ static void moe_split_case(const DvBackendOps *vk, const Trace *a, size_t whole_
     } else {
         snprintf(what, sizeof(what), "MoE split (%d host layers) vs GPU", nh);
         trace_match(a, &b, what);
-        /* One host run per host layer per step: the prefill and DECODE steps. */
-        TEST_ASSERT(h.calls == (unsigned long long)(1 + DECODE) * (unsigned long long)nh,
-                    "the host ran each of its layers' FFN once per step");
+        printf("  host layer runs: %llu (%d host layers, %d steps)\n", h.calls, nh, 1 + DECODE);
+        TEST_ASSERT(calls_ok(h.calls, nh), "the host ran each of its layers' FFN once per group");
         printf("  host rows checked alone: %llu, %llu with other bits\n", rc.rows, rc.bad);
         TEST_ASSERT(rc.rows == (unsigned long long)(9 + 2 * DECODE) * (unsigned long long)nh &&
                         rc.bad == 0,
                     "every row the host returns has the bits of its FFN run alone");
     }
-    trace_free(&b);
     placement_free(&split);
     rowcheck_free(&rc);
     host_ffn_free(&h);
+    return b;
+}
+
+/* The split's steps in two groups of rows (DAVROS_VK_MOE_GROUPS groups,
+ * NULL: as the part measures) against one group (one): each row runs the
+ * same kernels in the same order, so the logits are bit-identical. */
+static void moe_groups_case(const DvBackendOps *vk, const Trace *a, size_t whole_b, int n_first,
+                            const Trace *one, const char *groups) {
+    const size_t dv = (size_t)DECODE * V * sizeof(float);
+    if (groups) setenv("DAVROS_VK_MOE_GROUPS", groups, 1);
+    else unsetenv("DAVROS_VK_MOE_GROUPS");
+    Trace b = moe_split_case(vk, a, whole_b, n_first, 0);
+    TEST_ASSERT(one->ok && b.ok && one->decode1 && b.decode1, "both splits ran");
+    if (one->ok && b.ok && one->decode1 && b.decode1)
+        TEST_ASSERT(memcmp(one->prefill, b.prefill, (size_t)2 * V * sizeof(float)) == 0 &&
+                        memcmp(one->decode, b.decode, dv) == 0 &&
+                        memcmp(one->decode1, b.decode1, dv) == 0,
+                    groups ? "two groups: logits bit-identical to one group"
+                           : "groups as measured: logits bit-identical to one group");
+    trace_free(&b);
+    setenv("DAVROS_VK_MOE_GROUPS", "0", 1);
 }
 
 static void test_moe_split(const DvBackendOps *vk) {
@@ -472,9 +512,24 @@ static void test_moe_split(const DvBackendOps *vk) {
     size_t whole_b = vk->part_memory(whole.part[0]);
     Trace a = trace_rows(&whole, 1, NULL);
     placement_free(&whole);
-    moe_split_case(vk, &a, whole_b, n, 0);
-    moe_split_case(vk, &a, whole_b, n / 2, 0);
-    moe_split_case(vk, &a, whole_b, n, 1);
+    setenv("DAVROS_VK_MOE_GROUPS", "0", 1);
+    for (int half = 0; half < 2; half++) {
+        int n_first = half ? n / 2 : n;
+        Trace one = moe_split_case(vk, &a, whole_b, n_first, 0);
+        moe_groups_case(vk, &a, whole_b, n_first, &one, "16");
+        if (!half) moe_groups_case(vk, &a, whole_b, n_first, &one, NULL);
+        /* A context whose step waits go to the host (no sync_file: NVIDIA's
+         * datacenter driver): the two-group step's end must still wait. */
+        if (!half) {
+            setenv("DAVROS_VK_NO_FENCE_FD", "1", 1);
+            moe_groups_case(vk, &a, whole_b, n_first, &one, "16");
+            unsetenv("DAVROS_VK_NO_FENCE_FD");
+        }
+        trace_free(&one);
+    }
+    Trace st = moe_split_case(vk, &a, whole_b, n, 1);
+    trace_free(&st);
+    unsetenv("DAVROS_VK_MOE_GROUPS");
     trace_free(&a);
 }
 
