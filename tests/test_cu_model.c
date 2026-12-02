@@ -52,7 +52,7 @@
  *      covers its allocations (and with every rank on one GPU, the
  *      ranks' counts the drop in free memory, as in part 12); a step with
  *      one rank missing fails (its waits give up) and the next step
- *      gets the same bits as before it.
+ *      gets the same bits as before it;
  *  14. With a MoE model (DAVROS_TEST_MODEL=Qwen3-0.9B-A0.6B Q4_K_M, which
  *      the module takes only as the MoE split) in place of 1-13: the
  *      part with every routed-expert layer's FFN on the host
@@ -62,7 +62,10 @@
  *      KV covers it as in part 12, and 8 single rows through its segments
  *      (the host's own experts, engine/host_ffn) call the host once per
  *      host layer, the median row's logits within SPLIT_MAX_REL of the
- *      CPU's.
+ *      CPU's;
+ *  15. a prompt cut into chunks of S rows (part 9's bound) and into chunks
+ *      of 1, 2, .., S rows: its last row's logits and the next decode
+ *      row's have the same bits.
  * Parts 1-6 run F32 activations (cu_model_set_q8_activations(0)), so they
  * compare kernels at the CPU reference's precision.
  */
@@ -727,6 +730,65 @@ static void batch_invariance(CuDev *d, const LoadedModel *M) {
     cu_model_free(g);
 }
 
+/* Runs a P-row prompt into slot s of g in chunks: chunk k holds size(k)
+ * rows (at most S, cu_model_same_kernel_rows(g, 1)); every row but the
+ * last wants no logits, as the engine sends a prompt. The last row's logits
+ * go to out. */
+static int prompt_in_chunks(CuModel *g, int s, int P, int S, int by_s, float *out) {
+    int tk[16], ps[16], sl[16];
+    unsigned char wt[16];
+    for (int p = 0, k = 0; p < P; k++) {
+        int n = by_s ? S : 1 + k % S;
+        if (n > P - p) n = P - p;
+        for (int i = 0; i < n; i++) {
+            tk[i] = 1 + (53 * (p + i)) % 1000; ps[i] = p + i; sl[i] = s; wt[i] = p + i == P - 1;
+        }
+        if (fwd(g, tk, ps, sl, wt, n, out) != 0) return -1;
+        p += n;
+    }
+    return 0;
+}
+
+/* Part 15: a prompt's chunking (ROADMAP 3.18). The same prompt into slot
+ * 0 in chunks of S rows and into slot 1 in chunks of 1, 2, .., S rows (S
+ * as in part 9, so every chunk runs the GEMVs a 1-row step runs), then one
+ * decode row in each: the prompt's last logits and the decode row's have
+ * the same bits, so the prompt's KV does not depend on how a step groups
+ * it. A prompt row takes the run attention kernel however few of its
+ * prompt's rows share its step; a row that wants logits, the one-row
+ * kernel. */
+static void prompt_chunks(CuDev *d, const LoadedModel *M) {
+    enum { P = 23 };
+    char err[256] = "";
+    int V = M->config.vocab_size;
+    CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers, 2, P + 1, 16,
+                                 err, sizeof(err));
+    TEST_ASSERT(g != NULL, "upload the model (prompt chunks)");
+    float *lg = (float *)malloc((size_t)4 * V * sizeof(float));
+    if (!g || !lg) { printf("  %s\n", err); free(lg); cu_model_free(g); return; }
+    int S = cu_model_same_kernel_rows(g, 1);
+    if (S > 16) S = 16;
+    int ok = 1;
+    for (int s = 0; s < 2; s++) {
+        unsigned long long b0 = cu_model_run_blocks(g);
+        ok &= prompt_in_chunks(g, s, P, S, s == 0, lg + (size_t)s * V) == 0;
+        int t = 4649, p = P;
+        unsigned char w1 = 1;
+        ok &= fwd(g, &t, &p, &s, &w1, 1, lg + (size_t)(2 + s) * V) == 0;
+        printf("  prompt of %d rows in chunks of %s: %llu run blocks\n", P, s == 0 ? "S" : "1..S",
+               cu_model_run_blocks(g) - b0);
+    }
+    TEST_ASSERT(ok, "gpu prompt chunks and decode rows");
+    int same_last = memcmp(lg, lg + V, (size_t)V * sizeof(float)) == 0;
+    int same_next = memcmp(lg + (size_t)2 * V, lg + (size_t)3 * V, (size_t)V * sizeof(float)) == 0;
+    printf("  prompt chunks of %d rows against 1..%d: last row %s, next row %s (max |logit diff| %.2e)\n", S, S,
+           same_last ? "bit-identical" : "differs", same_next ? "bit-identical" : "differs",
+           max_diff(lg + (size_t)3 * V, lg + (size_t)2 * V, V));
+    TEST_ASSERT(same_last && same_next, "prompt chunks: the same bits however the prompt is cut");
+    free(lg);
+    cu_model_free(g);
+}
+
 /* Part 10: a device with 16 KiB of shared memory per block
  * (DAVROS_CU_SMEM_LIMIT), which the tensor-core prompt attention (18 KiB
  * at head width 64) does not fit: an 8-row prefill falls back to the one-row kernel and still matches
@@ -984,6 +1046,7 @@ int main(void) {
         else if (room_for_copy(gm, "8-bit activations"))
             q8_activations(d, &M, tp, seq);
         if (room_for_copy(gm, "batch invariance")) batch_invariance(d, &M);
+        if (room_for_copy(gm, "prompt chunks")) prompt_chunks(d, &M);
         const char *dv2 = getenv("DAVROS_CU_DEVICE2");
         int i0 = cu_dev_index(d), i1 = dv2 ? atoi(dv2) : i0;
         if (room_for_copy(gm, "tensor parallel")) {

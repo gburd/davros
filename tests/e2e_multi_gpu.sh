@@ -218,18 +218,16 @@ fi
 # with every step inside the rows the kernels give the same bits for. 16
 # rows a step keeps every
 # step inside the rows a GPU kernel gives the same bits for (see
-# e2e_gpu_split.sh); CUDA's F16/K-quant cuBLAS switch needs 7. On CUDA
-# the prompt-run attention kernel (cu_attention_rows, from 4 rows of one
-# prompt) rounds differently from the one-row kernel, and the pipeline's
-# half groups cut prompts into other runs than the serial steps do, so a
-# near tie flips; that holds on one GPU split with the CPU as well (master,
-# T4, 2026-11-25). DAVROS_CU_ATTN_ROWS=0 keeps every row on the one-row
-# kernel for this comparison. Vulkan's attn_rows.comp does the same: on
-# floki's Iris Xe + RTX 1-4 of 8 replies differed (and 1-2 of 8 between two
-# serial runs), none with DAVROS_VK_ATTN_ROWS=0 (2026-11-29).
+# e2e_gpu_split.sh); CUDA's F16/K-quant cuBLAS switch needs 7. CUDA's
+# attention kernel depends only on whether a row returns logits, not on how
+# a prompt is cut into runs (test_cu_model part 15). Vulkan's attn_rows.comp
+# still takes runs of 4 or more rows of one prompt, and the pipeline's half
+# groups cut prompts into other runs than the serial steps do, so a near tie
+# flips: on floki's Iris Xe + RTX 1-4 of 8 replies differed (and 1-2 of 8
+# between two serial runs), none with DAVROS_VK_ATTN_ROWS=0 (2026-11-29),
+# which keeps every row on the one-row kernel for this comparison.
 ROWS="--max-batched-tokens 16"
 [ "$DEV" = cuda ] || [ "$DEV" = hip ] && ROWS="--max-batched-tokens 7"
-[ "$DEV" = cuda ] || [ "$DEV" = hip ] && export DAVROS_CU_ATTN_ROWS=0
 [ "$DEV" = vulkan ] && export DAVROS_VK_ATTN_ROWS=0
 start_server --device "$E2E_DEVICES" --gpu-layers "$SPLIT" --parallel 8 $ROWS --placement single || exit 1
 serial=$(ask8)
@@ -245,7 +243,7 @@ if [ "$groups" = "$ND" ]; then
 else
     fail "pipeline groups: $groups for $ND devices"
 fi
-unset DAVROS_CU_ATTN_ROWS DAVROS_VK_ATTN_ROWS
+unset DAVROS_VK_ATTN_ROWS
 if [ "$piped" = "$serial" ] && ! grep -q '<no reply>' <<< "$piped"; then
     pass "pipeline over the GPUs: 8 concurrent replies equal the parts in turn"
 else

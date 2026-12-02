@@ -49,10 +49,11 @@
  * for the device and run unsplit. */
 #define CU_ATTN_MAX_SPLIT 32
 #define CU_ATTN_MIN_CHUNK 128
-/* Runs of at least this many rows of one slot at consecutive positions (a
- * prompt chunk) take cu_attention_rows; DAVROS_CU_ATTN_ROWS overrides (0:
- * never). The Vulkan module's ATTN_ROWS_MIN. */
-#define CU_ATTN_ROWS_MIN 4
+/* Runs of at least this many prompt rows (rows of one slot at consecutive
+ * positions that want no logits) take cu_attention_rows; DAVROS_CU_ATTN_ROWS
+ * overrides (0: never). 1, so a prompt row's attention kernel does not
+ * depend on how many of its prompt's rows share its step (ROADMAP 3.18). */
+#define CU_ATTN_ROWS_MIN 1
 /* The cuBLAS workspace: set explicitly, so a graph capture never makes
  * cuBLAS allocate. */
 #define CU_BLAS_WS (32u << 20)
@@ -1789,23 +1790,32 @@ static cudaGraphExec_t graph_for(CuModel *m, int n, int nw) {
 }
 
 /* Splits a step's rows for attention: runs of at least attn_rows_min rows
- * of one slot at consecutive positions go to cu_attention_rows in blocks
- * of up to CU_ATTN_RB rows, as (first row, rows) pairs at map; every other
- * row goes to cu_attention, listed at map + 2 max_rows. Sets n_blocks and
- * n_rest. A step without runs lists every row: cu_attention gets no row
- * map then (n_blocks 0), as before runs had their own kernel. */
+ * of one slot at consecutive positions that want no logits go to
+ * cu_attention_rows in blocks of up to CU_ATTN_RB rows, as (first row,
+ * rows) pairs at map; every other row goes to cu_attention, listed at
+ * map + 2 max_rows. Sets n_blocks and n_rest. A step without runs lists
+ * every row: cu_attention gets no row map then (n_blocks 0), as before
+ * runs had their own kernel.
+ * The two kernels round differently. Each gives a row the bits of its
+ * position and context alone (cu_attention_rows' tiles start at position
+ * 0 whatever the run), so a row's kernel must not depend on its step's
+ * other rows: a prompt row (no logits) always takes the run kernel, and a
+ * row that wants logits (a decode or draft row, or a prompt's last row)
+ * always takes cu_attention. A prompt then gets the same KV and first
+ * token however the engine cuts it into chunks. */
 static void plan_attn_rows(CuModel *m, const int *pos, const int *slot, const unsigned char *want, int n,
                            int *map) {
     int *rest = map + 2 * m->max_rows;
     m->n_blocks = 0;
     m->n_rest = 0;
     for (int r = 0; r < n;) {
+        /* A row that wants logits (want NULL: every row does) is never in
+         * a run. */
+        int run = want && !want[r];
         int e = r + 1;
-        /* A run ends after a row that wants logits (want NULL: every row
-         * does): a decode row and the draft rows after it stay on
-         * cu_attention, the kernel the decode row runs without drafts. */
-        while (e < n && want && !want[e - 1] && slot[e] == slot[r] && pos[e] == pos[e - 1] + 1) e++;
-        if (m->attn_rows_min > 0 && e - r >= m->attn_rows_min && cu_attn_rows_ok(m->hd, m->dev->attn_rows)) {
+        while (run && e < n && !want[e] && slot[e] == slot[r] && pos[e] == pos[e - 1] + 1) e++;
+        if (run && m->attn_rows_min > 0 && e - r >= m->attn_rows_min &&
+            cu_attn_rows_ok(m->hd, m->dev->attn_rows)) {
             for (int b = r; b < e; b += CU_ATTN_RB) {
                 map[2 * m->n_blocks] = b;
                 map[2 * m->n_blocks + 1] = e - b < CU_ATTN_RB ? e - b : CU_ATTN_RB;
