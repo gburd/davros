@@ -2796,6 +2796,16 @@ static TernaryError enc_decision_load(const GGUFHeader *hdr, GGUFWeightStore *st
         fprintf(stderr, "[gguf_loader] decision model has no valid max_head_tokens\n");
         return TN_ERR_INVALID_CONFIG;
     }
+    /* laya's max_len (rl_agent_config.json), which tools/convert_laya.sh
+     * writes; llama.cpp's converter does not, and a file without it cuts
+     * no state. */
+    snprintf(nb, sizeof(nb), "%s.decision.max_len", hdr->arch);
+    d->max_len = (int)gguf_meta_u32(hdr, nb, 0);
+    if (d->max_len < 0 || (d->max_len > 0 && d->max_len <= d->max_head_tokens)) {
+        fprintf(stderr, "[gguf_loader] decision.max_len %d leaves no room past "
+                        "max_head_tokens %d\n", d->max_len, d->max_head_tokens);
+        return TN_ERR_INVALID_CONFIG;
+    }
     snprintf(nb, sizeof(nb), "%s.decision.type", hdr->arch);
     const char *type = gguf_meta_str(hdr, nb);
     if (!type || strcmp(type, "laya") != 0) {

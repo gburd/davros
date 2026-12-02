@@ -10,6 +10,7 @@
 #   DAVROS_XLMR_EMBED         BAAI/bge-m3
 #   DAVROS_XLMR_RERANK        BAAI/bge-reranker-v2-m3
 #   DAVROS_QWEN3_RERANK       Qwen/Qwen3-Reranker-0.6B (a causal reranker, arch qwen3)
+#   DAVROS_LAYA_MODEL         typed-decisions as tools/convert_laya.sh writes it (F32)
 # The references are llama.cpp 7d7f028 (-fa off) outputs for the same
 # requests (tests/assets/encoder_ref/README.md):
 #   - davros --embed and /v1/embeddings: the token ids and counts llama.cpp
@@ -37,6 +38,9 @@
 #     budget, deadline and hang-up hold for it too;
 #     a GGUF with a tokenizer model davros lacks is refused at load, and so
 #     is an encoder whose tokenizer does not load (--embed and --server).
+#   - laya's max_len (DAVROS_LAYA_MODEL): a long text state, a long list
+#     state and a short one take laya 0.4.15's input_tokens and its fp32
+#     probabilities within 1e-5; options past max_len answer 400;
 #   - Qwen3-Reranker: order and usage equal llama.cpp's in both shapes,
 #     scores (p("yes")) within 1e-5 of transformers float32 and 1e-3 of
 #     llama.cpp; chat completions 501, and a CLI prompt refused.
@@ -62,9 +66,10 @@ trap cleanup EXIT
 
 ALL_MODELS="${DAVROS_MODERNBERT_EMBED:-}${DAVROS_MODERNBERT_RERANK:-}${DAVROS_DECISION_MODEL:-}"
 ALL_MODELS="$ALL_MODELS${DAVROS_XLMR_EMBED:-}${DAVROS_XLMR_RERANK:-}${DAVROS_QWEN3_RERANK:-}"
+ALL_MODELS="$ALL_MODELS${DAVROS_LAYA_MODEL:-}"
 if [ -z "$ALL_MODELS" ]; then
     echo "  [FAIL] no model: set DAVROS_MODERNBERT_EMBED, DAVROS_MODERNBERT_RERANK, DAVROS_DECISION_MODEL," \
-         "DAVROS_XLMR_EMBED, DAVROS_XLMR_RERANK and/or DAVROS_QWEN3_RERANK"
+         "DAVROS_XLMR_EMBED, DAVROS_XLMR_RERANK, DAVROS_QWEN3_RERANK and/or DAVROS_LAYA_MODEL"
     exit 1
 fi
 
@@ -608,6 +613,54 @@ PY
     [ "$rc" = 0 ] && [ "$r" = ok ] && pass "$ok_msg" \
         || { fail "davros batch systemone: rc $rc, $r"; tail -3 "$TMP/so-batch.log"; }
 fi
+# ── laya's max_len ─────────────────────────────────────────────────────────
+# A file from tools/convert_laya.sh carries decision.max_len: each question's
+# sequence is cut there as laya cuts it (llama.cpp's converter writes no
+# such key, and its file is checked against llama.cpp above).
+if ! have "${DAVROS_LAYA_MODEL:-}"; then
+    echo "  (DAVROS_LAYA_MODEL not set: laya max_len checks skipped)"
+else
+    start "$DAVROS_LAYA_MODEL" --encoder-max-tokens 0 || fail "laya server starts"
+    r=$("$PY" - "$PORT" "$REF" <<'PY'
+import json, sys, urllib.request, urllib.error
+port, ref = sys.argv[1], sys.argv[2]
+d = json.load(open(f"{ref}/systemone_maxlen_laya.json"))
+def post(body):
+    r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/systemone",
+                               data=json.dumps(body).encode(),
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=300) as f: return f.status, json.loads(f.read())
+    except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b"{}")
+bad, worst = [], 0.0
+for body, want in zip(d["requests"], d["laya"]):
+    st, got = post(body)
+    if st != 200 or got["usage"]["input_tokens"] != want["input_tokens"]:
+        n = got.get("usage", {}).get("input_tokens")
+        bad.append(f"{st} tokens {n} != {want['input_tokens']}")
+        continue
+    for qid, w in want["answers"].items():
+        a = got["answers"][qid]
+        g = a["noul"] if isinstance(w, float) else a["probabilities"]
+        diffs = [abs(g - w)] if isinstance(w, float) else [abs(g[k] - w[k]) for k in w]
+        worst = max([worst] + diffs)
+# 255 options cut to 4 tokens each after a question cut to 8: the last marker at row 1026.
+opts = {f"o{i}": "a long description of the option " * 6 for i in range(255)}
+q = {"type": "choice", "instructions": "pick the option that fits the state best " * 4,
+     "criteria": opts}
+st, got = post({"state": "s", "questions": {"q": q}})
+if st != 400 or "max_len 1024" not in got.get("error", {}).get("message", ""):
+    bad.append(f"options {st}")
+print(("ok %.3g" % worst) if not bad and worst < 1e-5 else "bad %s %.3g" % ("; ".join(bad), worst))
+PY
+)
+    case "$r" in
+        ok*) pass "laya max_len: long text and list states cut as laya does (max diff ${r#ok })" ;;
+        *) fail "laya max_len ($r)" ;;
+    esac
+    stop
+fi
+
 # ── XLM-RoBERTa: bge-m3, bge-reranker-v2-m3 ─────────────────────────────────
 if ! have "${DAVROS_XLMR_EMBED:-}"; then
     echo "  (DAVROS_XLMR_EMBED not set: XLM-R embedding checks skipped)"

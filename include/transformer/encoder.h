@@ -84,6 +84,7 @@ typedef struct {
     const float *cls_norm_w, *cls_norm_b;
     EncLinear    cls, cls_out;                 /* cls_out: one row (the score of one type) */
     int          max_head_tokens;              /* decision.max_head_tokens */
+    int          max_len;                      /* decision.max_len: laya's sequence cut, 0 none */
     int          mask_token_id;                /* the option marker (tokenizer.ggml.mask_token_id) */
     int          sep_token_id;                 /* tokenizer.ggml.seperator_token_id */
     const char  *tmpl;                         /* tokenizer.chat_template.systemone (owned by ew) */

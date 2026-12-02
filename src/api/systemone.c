@@ -154,9 +154,13 @@ static char *render_vars(const SoQuestion *q, const JsonValue *instr, const Json
  * option)* [sep] state [sep]; each option is kept to
  * SO_MAX_OPTION_TOKENS + 1 tokens, all of them shrunk evenly when they
  * and 16 more exceed the head's budget, and the question cut to what is
- * left (at least 8). Writes the markers' rows. Returns 0, or -1 when the
- * prompt does not have that layout. */
-static int laya_cut(SoQuestion *q, const EncDecisionHead *d) {
+ * left (at least 8). With the file's decision.max_len, the state is then
+ * cut to what the sequence has left, as laya build_sequence does: its
+ * first tokens kept, or its last ones for a list state (left), and the
+ * whole sequence to max_len. Writes the markers' rows. Returns 0, 1 when
+ * an option marker falls past max_len, or -1 when the prompt does not
+ * have that layout. */
+static int laya_cut(SoQuestion *q, const EncDecisionHead *d, int left) {
     int *t = q->ids, n = q->n_ids, m = 0;
     int *mk = (int *)malloc((size_t)(n > 0 ? n : 1) * sizeof(int));
     if (!mk) return -1;
@@ -203,7 +207,19 @@ static int laya_cut(SoQuestion *q, const EncDecisionHead *d) {
         q->markers[i] = o;
         for (int k = 0; k < len[i]; k++) out[o++] = t[mk[i] + k];
     }
-    for (int i = opts_end; i < n; i++) out[o++] = t[i];
+    /* Step 3: [sep], the state within max_len's room, [sep]. */
+    out[o++] = t[opts_end];
+    int s0 = opts_end + 1, s1 = n - 1;
+    const int room = d->max_len > 0 ? d->max_len - o - 1 : s1 - s0;
+    if (s1 - s0 > room) {
+        const int keep = room > 0 ? room : 0;
+        if (left) s0 = s1 - keep;
+        else s1 = s0 + keep;
+    }
+    for (int i = s0; i < s1; i++) out[o++] = t[i];
+    out[o++] = t[n - 1];
+    const int over = d->max_len > 0 && q->markers[m - 1] >= d->max_len;
+    if (d->max_len > 0 && o > d->max_len) o = d->max_len;
     free(mk);
     free(len);
     free(q->ids);
@@ -211,7 +227,7 @@ static int laya_cut(SoQuestion *q, const EncDecisionHead *d) {
     int *fit = (int *)realloc(out, (size_t)o * sizeof(int));
     q->ids = fit ? fit : out;
     q->n_ids = o;
-    return 0;
+    return over;
 }
 
 /* Renders, tokenizes and cuts question q. Returns NULL or why. */
@@ -244,7 +260,15 @@ static const char *so_prompt(const ApiContext *ctx, SoQuestion *q, const JsonVal
     q->n_ids = tokenizer_encode(ctx->tok, prompt, pl, q->ids, cap);
     free(prompt);
     if (q->n_ids <= 0) return "the prompt could not be tokenized";
-    if (laya_cut(q, d) != 0) return "unexpected layout of the decision prompt";
+    const int cut = laya_cut(q, d, state->type == JV_ARR);
+    if (cut < 0) return "unexpected layout of the decision prompt";
+    if (cut > 0) {
+        /* laya's message (agent.py _encode_state), with the file's limit. */
+        static TN_THREAD_LOCAL char msg[160];
+        snprintf(msg, sizeof(msg), "only some of the %d option markers fit in the model's max_len "
+                 "%d; use fewer or shorter options", q->n_opt, d->max_len);
+        return msg;
+    }
     if (q->n_ids > ctx->cfg->seq_len) return "the prompt is longer than the model's context";
     return NULL;
 }

@@ -15,7 +15,10 @@
 # is written by davros --quantize (DAVROS, default ./davros) from the F32 one, with the same bytes
 # as llama-quantize. llama.cpp 7d7f028 (2026-11) converts laya checkpoints unchanged: its
 # ModernBertDecisionModel writes the encoder, the decision head, the systemone template and the
-# fitted temperatures.
+# fitted temperatures. It does not write laya's max_len (rl_agent_config.json, 512 when absent),
+# where laya cuts each question's sequence, so this script adds it to the F32 and F16 files as
+# <arch>.decision.max_len (davros --quantize carries it into the Q8_0 one), with gguf-py's
+# gguf_new_metadata.py from the same checkout.
 set -euo pipefail
 
 [ $# -eq 2 ] || { echo "usage: $0 <checkpoint dir> <out prefix>" >&2; exit 2; }
@@ -46,9 +49,32 @@ publish() {
     mv -f "$1" "$2"
 }
 
+# add_max_len <in> <out>: a copy of <in> with <arch>.decision.max_len set to laya's max_len.
+add_max_len() {
+    PYTHONPATH="$LLAMA_CPP/gguf-py:$LLAMA_CPP/gguf-py/gguf/scripts" "$PYTHON" - "$CKPT" "$1" "$2" <<'PY'
+import json, sys
+import gguf
+from gguf_new_metadata import MetadataDetails, copy_with_new_metadata
+ckpt, src, dst = sys.argv[1:4]
+max_len = int(json.load(open(f"{ckpt}/rl_agent_config.json")).get("max_len", 512))
+reader = gguf.GGUFReader(src, "r")
+arch = reader.get_field(gguf.Keys.General.ARCHITECTURE).contents()
+writer = gguf.GGUFWriter(dst, arch=arch, endianess=reader.endianess)
+alignment = reader.get_field(gguf.Keys.General.ALIGNMENT)
+if alignment is not None:
+    writer.data_alignment = alignment.contents()
+key = MetadataDetails(gguf.GGUFValueType.UINT32, max_len)
+copy_with_new_metadata(reader, writer, {f"{arch}.decision.max_len": key}, [])
+print(f"{dst}: {arch}.decision.max_len = {max_len}")
+PY
+}
+
 for t in f32 f16; do
-    TMPS+=("$OUT-$t.gguf.tmp")
-    "$PYTHON" "$LLAMA_CPP/convert_hf_to_gguf.py" "$CKPT" --outtype "$t" --outfile "$OUT-$t.gguf.tmp"
+    TMPS+=("$OUT-$t.gguf.conv.tmp" "$OUT-$t.gguf.tmp")
+    "$PYTHON" "$LLAMA_CPP/convert_hf_to_gguf.py" "$CKPT" --outtype "$t" \
+        --outfile "$OUT-$t.gguf.conv.tmp"
+    add_max_len "$OUT-$t.gguf.conv.tmp" "$OUT-$t.gguf.tmp"
+    rm -f "$OUT-$t.gguf.conv.tmp"
     publish "$OUT-$t.gguf.tmp" "$OUT-$t.gguf"
 done
 TMPS+=("$OUT-q8_0.gguf.tmp")

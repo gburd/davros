@@ -39,3 +39,10 @@ Qwen3-Reranker-0.6B as `"llamacpp"`, and as `"hf"` the scores transformers 5.5 c
 float32 on the CPU the way the model card does (the rerank template, the last position's "yes"
 and "no" logits, a softmax over the two, p("yes")), per document in request order. llama.cpp's
 scores sit up to 1.2e-4 from those; davros's F32 file within 1.1e-6.
+
+`systemone_maxlen_laya.json` (2026-12-01) holds three `/v1/systemone` requests on made-up
+states (a text state and a conversation list, each past typed-decisions' `max_len` of 1024
+tokens, and a short one) with laya 0.4.15's answers under PyTorch fp32 on the CPU
+(`Agent.system_one`, probabilities unrounded): its `input_tokens` (1024 per question when a
+state is cut) and probabilities. llama.cpp does not cut at `max_len`; davros does when the file
+carries `modern-bert.decision.max_len`, which `tools/convert_laya.sh` writes.

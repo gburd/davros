@@ -20,6 +20,24 @@
   with no exposition scale (only a histogram has one): draft gap
   `/scratch/davros/w8-xtc8/libxtc-gap-1.md`.
 
+### 2026-12-01: laya's max_len on /v1/systemone (wip/w8-api8, ROADMAP 3.22)
+
+- What: `tools/convert_laya.sh` adds `<arch>.decision.max_len` (rl_agent_config.json's
+  `max_len`, laya's default 512) to the F32 and F16 files with gguf-py's
+  `copy_with_new_metadata`; `davros --quantize` copies it into the Q8_0 file.
+  `EncDecisionHead.max_len` (0 when absent; refused at load when not above max_head_tokens).
+  `laya_cut` then cuts the state to `max_len - head - 1` tokens, from the right for a text or
+  object state and from the left for an array, then the whole prompt to `max_len`, as laya
+  `build_sequence` does; a marker past `max_len` gives laya's refusal as a 400.
+- Why: laya cut a state at `max_len` and davros did not (w7-laya: a 1449-token state gave
+  0.521 against laya's 0.537). llama.cpp master still writes no such key, so the key is
+  davros's own, written by davros's converter wrapper.
+- Verified (arnold, the public typed-decisions checkpoint, made-up states): laya 0.4.15 fp32
+  against davros on a 2343-token text state, a 2980-token conversation and a short state:
+  input_tokens equal (3072, 3072, 109), probabilities within 5.4e-7 (F32, F16) and 8.4e-3
+  (Q8_0); before the change 7114 and 9025 tokens and up to 0.15 apart. e2e_encoders 28/28;
+  planting a right cut for list states fails the new check (0.431).
+
 ### 2026-12-01: Qwen3-Reranker on /v1/rerank (wip/w8-api8, ROADMAP 3.21)
 
 - What: a decoder with `pooling_type` rank (llama.cpp's converter writes Qwen3-Reranker as arch
@@ -229,6 +247,7 @@
 - 512-row passes: generate_ex, so the CLI, the REPL, --agent and the server's sequential and
   exclusive jobs; the batch core keeps 128. AMX tests: DAVROS_REQUIRE_AMX=1 fails them when the
   tiles are off.
+
 ### 2026-11-30: w7-models review fixes (wip/w7-models)
 
 - What: Llama 4 expert types the fused executor cannot run are refused at load, and a

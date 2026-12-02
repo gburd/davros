@@ -225,7 +225,12 @@ or more of these, depending on what the file holds:
   descriptions; at most 64 questions. Each answer gives `probabilities` per option and a
   `confidence`; `choice` adds the best option, `score` the expected level and the `legend`,
   `noul` the probability of yes. A repeated key counts once, the last one sent. Images
-  (`files`, `images`) get `501`, as laya does not take them.
+  (`files`, `images`) get `501`, as laya does not take them. A file from
+  `tools/convert_laya.sh` also carries the checkpoint's `max_len` (1024 for typed-decisions):
+  as laya does, each question's prompt is then cut to that many tokens, the state losing its
+  end (an array state, a conversation, its beginning), and a question whose option markers do
+  not all fit gets `400`. A file from llama.cpp's converter alone has no `max_len` and cuts no
+  state, as llama.cpp does.
 - `POST /v1/systemone/batch` asks several states the same questions, as laya-serve's route of
   that name does: `{"states": [state, ...], "questions": {...}}` (at most 64 states) returns
   `{"results": [...], "total_usage": {"input_tokens": n, "output_tokens": 0}}`, one result per
