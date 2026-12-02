@@ -167,6 +167,11 @@ typedef struct {
     const char      *prm_model;   /* basename of --prm, NULL when steps are self-scored */
     const SteerSet  *steer;       /* --control-vector files (main's; NULL = none): the default
                                      is in gen_defaults.steer, requests pick one by name */
+    /* The same files as given (main's CliArgs), which each served model
+     * loads again at its own width (api/served_model.h). */
+    const char      *steer_paths[STEER_MAX_VECTORS];
+    float            steer_scales[STEER_MAX_VECTORS];
+    int              steer_n, steer_l0, steer_l1;
 } ServerConfig;
 
 /* Zero-initialise. Must be called before use. */

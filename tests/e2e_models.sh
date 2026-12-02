@@ -96,6 +96,8 @@ lp() {   # model: the reply's tokens as logprobs names them (the reply side's to
 print("|".join(t["token"] for t in json.load(sys.stdin)["choices"][0]["logprobs"]["content"]))'
 }
 lp any > "$TMP/own_lp.txt"
+SHAPE_SECOND=$(curl -s "$URL/v1/config" | $PY -c 'import json,sys
+m = json.load(sys.stdin)["model"]; print(m["dim"], m["n_layers"])')   # for 1e's vector
 stop_server
 MODEL=$SAVE_MODEL
 
@@ -301,6 +303,53 @@ PY
 )
 [ "$r" = ok ] && pass "mcts on a served model beside primary traffic, with --prm: it self-scores, nothing hangs" \
     || fail "mcts on a served model with --prm: $r"
+stop_server
+
+# 1e. Steering on a served model: --control-vector files load again at
+#     each served model's width (the primary must fit them too, as without
+#     served models). With the second file as both the primary and the
+#     served model, a vector steers the served model's text by name, to
+#     the primary's steered text; on a server whose vector fits only the
+#     primary, the served model answers 400 and the primary steers.
+start_server --serve-model "second=$TMP/dir/second.gguf" || exit 1
+P=$(curl -s "$URL/v1/models" | $PY -c 'import json,sys
+print(json.load(sys.stdin)["data"][0]["id"])')
+read -r PD PL <<<"$(curl -s "$URL/v1/config" | $PY -c 'import json,sys
+m = json.load(sys.stdin)["model"]; print(m["dim"], m["n_layers"])')"
+stop_server
+read -r SD SL <<<"$SHAPE_SECOND"
+mkcv() {   # name dim n_layers
+    $PY tools/make_control_vector.py "$TMP/$1.gguf" --dim "$2" --layers "1-$(($3 - 1))" --seed 7
+}
+mkcv cv_s "$SD" "$SL" && mkcv cv_p "$PD" "$PL" ||
+    fail "no control vectors written (primary $PD x $PL, second $SD x $SL)"
+steer() {   # model extra: the completion's text, or HTTP <code>
+    curl -s -w '\n%{http_code}' "$URL/v1/completions" -H "Content-Type: application/json" \
+        -d "{\"model\":\"$1\",\"prompt\":\"The animals that live in water are\",
+        \"max_tokens\":12,\"temperature\":0$2}" | $PY -c 'import json,sys
+b, code = sys.stdin.read().rsplit("\n", 1)
+print(json.loads(b)["choices"][0]["text"] if code == "200" else "HTTP " + code)'
+}
+SERVE2=(--serve-model "second=$TMP/dir/second.gguf")
+SAVE_MODEL=$MODEL; MODEL=$SECOND
+start_server "${SERVE2[@]}" --control-vector-scaled "$TMP/cv_s.gguf:0" || exit 1
+PS=$(curl -s "$URL/v1/models" | $PY -c 'import json,sys
+print(json.load(sys.stdin)["data"][0]["id"])')
+SV=',"steering":{"vector":"cv_s","scale":8}'
+plain=$(steer second '') steered=$(steer second "$SV") prim=$(steer "$PS" "$SV")
+[ -n "$plain" ] && [ "${steered#HTTP}" = "$steered" ] && [ "$steered" != "$plain" ] \
+    && [ "$steered" = "$prim" ] \
+    && pass "a control vector steers a served model by name, as it steers the same primary" \
+    || fail "served steering: plain '${plain:0:30}' steered '${steered:0:30}'" \
+            "primary '${prim:0:30}'"
+stop_server
+MODEL=$SAVE_MODEL
+start_server "${SERVE2[@]}" --control-vector-scaled "$TMP/cv_p.gguf:0" || exit 1
+s=$(steer second ',"steering":{"vector":"cv_p","scale":8}')
+p=$(steer "$P" ',"steering":{"vector":"cv_p","scale":8}')
+[ "$s" = "HTTP 400" ] && [ "${p#HTTP}" = "$p" ] \
+    && pass "a vector that fits only the primary: 400 on the served model, the primary steers" \
+    || fail "primary-only vector: served '$s' (want HTTP 400), primary '${p:0:40}'"
 stop_server
 
 start_server || exit 1

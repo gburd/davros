@@ -40,6 +40,7 @@ struct ServedModel {
     PrefixCache   cache;
     PromptStore   store;
     LoraRegistry  loras;        /* its adapters, loaded at run time from --lora-dir */
+    SteerSet      steer;        /* --control-vector files at its width (n 0: none fit) */
     ThreadPool   *tp;
     EngineShared  sh;
     char          reg_name[MODEL_NAME_MAX + 32];   /* "model.<file>.<seq>" */
@@ -65,6 +66,7 @@ static void served_free(ServedModel *m) {
     prefix_cache_free(&m->cache);
     prompt_store_free(&m->store);
     lora_registry_fini(&m->loras);   /* no request holds the model, so none holds an adapter */
+    steer_set_free(&m->steer);
     if (m->tok_ok) tokenizer_free(&m->tok);
     loaded_model_free(&m->lm);
     free(m);
@@ -118,6 +120,16 @@ static void *served_model_load(void *ud, const char *path, size_t *bytes, char *
     if (mc->is_nemotron_h)
         lora_registry_refuse(&m->loras,
                              "LoRA adapters are not supported for nemotron_h_moe models yet");
+    /* The control vectors, when they fit it and its forward pass applies
+     * them (main.c's rule for the primary). A file of another width
+     * leaves the model with none; requests that steer it get a 400. */
+    const ServerConfig *sc = &ctx->server_config;
+    if (sc->steer_n > 0 && !mc->is_nemotron_h && !mc->has_linear_attn && !mc->has_mla &&
+        !m->lm.weights.q35_is_q2_0_model &&
+        steer_set_load(&m->steer, sc->steer_paths, sc->steer_scales, sc->steer_n, cfg->n_layers,
+                       cfg->dim, sc->steer_l0, sc->steer_l1) != TN_OK)
+        DLOG_WARN("[models] {}: the --control-vector files do not fit it (dim {}, {} layers); "
+                  "requests to it cannot steer", path, cfg->dim, cfg->n_layers);
     /* Step 4: one batch core of --parallel slots on a pool of its own and a
      * device thread. */
     int slots = ctx->server_config.parallel;
@@ -272,7 +284,7 @@ ModelView served_model_view(const ModelEntry *e) {
     const ServedModel *m = (const ServedModel *)model_registry_model(e);
     ModelView v = { &m->lm.config, &m->lm.weights, &m->lm.moe_config, (Tokenizer *)&m->tok,
                     (EngineShared *)&m->sh, model_registry_entry_name(e),
-                    (LoraRegistry *)&m->loras };
+                    (LoraRegistry *)&m->loras, m->steer.n > 0 ? &m->steer : NULL };
     return v;
 }
 

@@ -31,10 +31,15 @@
  * --lora-dir for it, and a request to it names one with "lora" (or
  * "model": "<served>:<adapter>").
  *
+ * The server's --control-vector files load again at each served model's
+ * width when they fit it (layers and dim): a request's "steering" names
+ * one, as on the primary. A served model runs no default steering (the
+ * files were chosen for the primary).
+ *
  * Limits, each refused with a clear message: the model must be one the
  * batch core serves (batch_core_supported) and runs on the CPU, with
- * --parallel 2 or more; requests to it run without images, steering or
- * a draft model. best_of, mcts and echo with logprobs run exclusive on
+ * --parallel 2 or more; requests to it run without images or a draft
+ * model. best_of, mcts and echo with logprobs run exclusive on
  * its slot 0 (run_exclusive reads the model from the job's engine);
  * prompt-lookup drafts (--spec ngram, "speculative") run on its core.
  */
@@ -60,6 +65,7 @@ typedef struct {
     EngineShared             *engine;
     const char               *id;     /* the name requests use (the primary's model id) */
     LoraRegistry             *loras;  /* the model's adapters (its own shape) */
+    const SteerSet           *steer;  /* --control-vector files at its width, or NULL */
 } ModelView;
 
 /* The registry's loader for ctx (ud = ctx). The memory cost a load reports

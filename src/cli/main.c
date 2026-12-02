@@ -1562,6 +1562,13 @@ int main(int argc, char **argv) {
          * (and the web UI, via GET /v1/config) starts from. */
         args_fill_gen_params(&args, &api_ctx.server_config.gen_defaults);
         api_ctx.server_config.steer = args.steer;
+        for (int i = 0; args.steer && i < args.n_cvec; i++) {
+            api_ctx.server_config.steer_paths[i] = args.cvec_path[i];
+            api_ctx.server_config.steer_scales[i] = args.cvec_scale[i];
+        }
+        api_ctx.server_config.steer_n = args.steer ? args.n_cvec : 0;
+        api_ctx.server_config.steer_l0 = args.cvec_l0;
+        api_ctx.server_config.steer_l1 = args.cvec_l1;
         /* Phase 30: --mcts* are the request defaults; --prm the judge. */
         api_ctx.server_config.mcts = args.mcts;
         api_ctx.server_config.mcts_max = args.mcts_max;

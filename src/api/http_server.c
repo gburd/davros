@@ -1775,15 +1775,15 @@ static int chat_job_tool_grammar(ChatJob *cj, char *err, size_t err_size) {
 /* Builds the engine job from a parsed request: generation settings, prompt
  * (or the message list for the model's own template), batching. Returns 0,
  * or an HTTP status with *why set. */
-/* "steering": one of the server's control vectors by name, with the
- * request's scale, mode and layers, in place of the default (a vector of
- * null: none). Steered KV is cached apart (KvKey.steer). Returns 0, or
- * -1 with *why for an unknown vector. */
+/* "steering": one of the server's control vectors by name, as loaded for
+ * the request's model, with the request's scale, mode and layers, in place
+ * of the default (a vector of null: none). Steered KV is cached apart
+ * (KvKey.steer). Returns 0, or -1 with *why for an unknown vector. */
 static int chat_job_steering(ChatJob *cj, const ApiContext *ctx, const char **why) {
     const ChatRequest *req = &cj->req;
     EngineJob *job = &cj->job;
     if (req->has_steering) {
-        const SteerSet *set = ctx->server_config.steer;
+        const SteerSet *set = cj->mv.steer;
         SteerUse u = { NULL, req->steer_scale, req->steer_project ? STEER_PROJECT : STEER_ADD,
                        set ? set->l0 : 0, set ? set->l1 : -1 };
         if (req->steer_vector[0]) {
@@ -1792,7 +1792,10 @@ static int chat_job_steering(ChatJob *cj, const ApiContext *ctx, const char **wh
                 cj->why_param = "steering";
                 *why = set && set->n ? "steering.vector is not one of the server's --control-vector files "
                                        "(GET /v1/config lists them)"
-                                     : "steering needs the server started with --control-vector";
+                     : cj->mref && ctx->server_config.steer
+                     ? "the server's --control-vector files do not fit this model "
+                       "(its width or layers)"
+                     : "steering needs the server started with --control-vector";
                 return -1;
             }
         }
@@ -1806,7 +1809,7 @@ static int chat_job_steering(ChatJob *cj, const ApiContext *ctx, const char **wh
 static ModelView primary_view(ApiContext *ctx) {
     ModelView v = { ctx->cfg, ctx->weights, ctx->moe_cfg, ctx->tok, &ctx->engine,
                     ctx->server_config.model_id ? ctx->server_config.model_id : "local",
-                    &ctx->loras };
+                    &ctx->loras, ctx->server_config.steer };
     return v;
 }
 
@@ -1929,13 +1932,6 @@ static int chat_job_build(ChatJob *cj, const char **why) {
      * whatever the client sent, clamped to valid ranges. */
     request_params_resolve(req, &ctx->server_config.gen_defaults,
                            cj->mref ? cj->mv.cfg->seq_len : api_max_tokens_limit(ctx), &job->gp);
-    /* A served model runs no steering vectors (they are the primary's: their
-     * width and layers are its own). */
-    if (cj->mref && req->has_steering) {
-        *why = "steering runs on the primary model only";
-        cj->why_param = "steering";
-        return 400;
-    }
     const char *mid = cj->mref ? cj->mv.id : api_model_id(ctx);   /* /v1/models' id */
     int lst = api_lora_resolve(cj->mv.loras, mid, req, &cj->lora, why);
     if (lst) { cj->why_param = "lora"; return lst; }
@@ -2072,11 +2068,10 @@ static int chat_job_build(ChatJob *cj, const char **why) {
     job->gp.kv_dev = ctx->prefill_part && !cj->mref && job->kind == ENGINE_JOB_BATCHED
                    ? ctx->prefill_kv_key : 0;
     job->priority = req->priority;
-    if (cj->mref) {
-        job->gp.steer.v = NULL;   /* the server's default vector has the primary's width */
-    } else if (chat_job_steering(cj, ctx, why) != 0) {
-        return 400;
-    }
+    /* A served model runs no default steering (the default is the primary's
+     * sum, at its width); a request's "steering" names its own copy. */
+    if (cj->mref) job->gp.steer.v = NULL;
+    if (chat_job_steering(cj, ctx, why) != 0) return 400;
     /* ROADMAP 3.15: the disk checkpoints, for jobs that reuse cached KV on
      * the primary model (the store is keyed by its weights). */
     job->gp.kv_store = job->use_cache && !cj->mref && kvstore_enabled(&ctx->kv_store)

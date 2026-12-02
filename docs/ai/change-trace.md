@@ -458,6 +458,21 @@
   with no exposition scale (only a histogram has one): draft gap
   `/scratch/davros/w8-xtc8/libxtc-gap-1.md`.
 
+### 2026-12-02: steering on served models (wip/w8-api8, ROADMAP 3.14)
+
+- What: ServerConfig keeps the --control-vector paths, scales and layer range; each served model
+  runs `steer_set_load` at its own n_layers and dim (skipped for MLA, linear attention,
+  nemotron_h and Q2_0 Qwen3.5, main.c's rule) into a SteerSet of its own, freed with the
+  model. `ModelView.steer` is the set of the request's model, and `chat_job_steering` looks the
+  vector up there. A served model with no fitting set answers a named vector with 400
+  ("do not fit this model"). A served model gets no default steering.
+- Why: ROADMAP 3.14's scope line. The vectors are per-width data, so the primary's set cannot
+  run on another model; loading the same files again at each width is the whole fix.
+- Tests: e2e_models section 1e: with the second file as both primary and served model, the
+  served model's steered text equals the primary's; a vector of the primary's width is a 400 on
+  a served model of another width. Looking the vector up in the primary's set (the planted
+  bug) runs a 576-wide vector on a 2048-wide model: garbage text, the check fails.
+
 ### 2026-12-02: best_of, mcts and echo with logprobs on served models (wip/w8-api8, ROADMAP 3.14)
 
 - What: `run_exclusive` (http_server.c) reads the model from the job's engine (`job->eng`:
