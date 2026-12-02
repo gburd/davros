@@ -12,25 +12,26 @@
  *
  * Readers and writers:
  *   - Lookups (request fibers, any thread) take no lock. The name table is
- *     published through an atomic pointer and read inside an xtc_rcu
- *     read-side; a lookup takes a reference on the entry only while its
- *     count is above zero, and the reference keeps the model loaded for as
- *     long as the request runs.
+ *     published through an atomic pointer and read inside a read side of
+ *     the registry's own xtc_rcu domain (so a writer waits only for this
+ *     registry's readers); a lookup takes a reference on the entry only
+ *     while its count is above zero, and the reference keeps the model
+ *     loaded for as long as the request runs.
  *   - Loads, unloads and swaps are serialised on one xtc_amutex. A writer
  *     builds a new table, publishes it, and hands the old one to
- *     xtc_rcu_retire. An entry leaves the table holding the table's
+ *     xtc_rcu_retire_async_d. An entry leaves the table holding the table's
  *     reference; when the last reference goes, the entry is retired the
  *     same way, so a reader that found it in an old table never touches
  *     freed memory, and the model is unloaded only after the grace period.
- *   - Retired objects are freed by model_registry_reclaim(), which waits for
- *     two grace periods (xtc_rcu frees a retirement two epochs later), one
- *     caller at a time (see model_registry_reclaim in the .c). It
- *     spins until readers leave, so the server calls it off the loop (the
- *     blocking pool); loads call it themselves before they give up on the
- *     memory budget. NB: xtc_rcu has no grace-period callback, so a model
- *     whose last holder lets go after its unload stays mapped until the next
- *     reclaim: the server must call it after releases too (its keep-alive
- *     sweep does).
+ *   - libxtc's reclaimer thread frees retired tables, and moves a retired
+ *     entry whose grace period passed onto a list; model_registry_reclaim()
+ *     unloads what is on it, on its caller's thread (ModelLoaderOps.unload
+ *     joins device threads and frees gigabytes, which the reclaimer thread
+ *     must not). It waits for the entries retired before the call, so a
+ *     load calls it before it gives up on the memory budget. NB: a model
+ *     whose last holder lets go after its unload stays loaded until the
+ *     next reclaim: the server's keep-alive sweep calls it every few
+ *     seconds, on the blocking pool.
  *
  * Memory budget: budget_bytes (0: none) bounds the sum of the loaded
  * models' costs, counted until a model is actually unloaded (a deferred
@@ -80,7 +81,10 @@ typedef struct {
     ModelLoaderOps ops;
     size_t         budget_bytes;
     struct xtc_amutex *wmu;          /* writers */
-    struct xtc_amutex *rmu;          /* model_registry_reclaim: one caller at a time */
+    struct rcu_state  *rcu;          /* the registry's xtc_rcu domain (xtc_rcu_domain_t) */
+    atomic_uintptr_t   freed;        /* ModelEntry *: past their grace period, to unload */
+    atomic_int         retiring;     /* entries retired whose grace period has not passed */
+    struct xtc_notify *freed_note;   /* signalled when retiring reaches 0 */
     atomic_uintptr_t table;          /* struct ModelTable *, published (the -std=c99 build has no _Atomic(T *)) */
     atomic_llong   used_bytes;       /* loaded models' costs, until each is unloaded */
     atomic_llong   pending_bytes;    /* of those, models whose deferred unload has not finished */
@@ -142,8 +146,10 @@ const char *model_registry_entry_name(const ModelEntry *e);
  * Any thread. */
 void model_registry_unloaded(ModelRegistry *r, size_t bytes);
 
-/* Frees what earlier unloads, swaps and releases retired: waits for two
- * xtc_rcu grace periods. Blocks while a reader is inside a lookup. */
+/* Unloads what earlier unloads, swaps and releases retired, on the
+ * caller's thread: waits (up to 10 s) for their grace periods, which last
+ * while a reader is inside a lookup. Off the loop (a proc's wait yields,
+ * but the unload may not). Any number of callers at once. */
 void model_registry_reclaim(ModelRegistry *r);
 
 /* Up to max loaded models into out, in load order. Returns how many. */

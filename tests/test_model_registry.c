@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define LIVE 0x11115u
 #define DEAD 0xdeadu
@@ -45,8 +46,14 @@ static void *fake_load(void *ud, const char *path, size_t *bytes, char *why, siz
     return m;
 }
 
+/* The thread the last unload ran on: the loader's unload joins device
+ * threads, so it must run on model_registry_reclaim's caller, never on
+ * libxtc's rcu reclaimer thread. */
+static pthread_t g_unload_thread;
+
 static int fake_unload(void *ud, void *p) {
     (void)ud;
+    g_unload_thread = pthread_self();
     FakeModel *m = (FakeModel *)p;
     atomic_store(&m->magic, DEAD);
     pthread_mutex_lock(&g_dead_mu);
@@ -88,10 +95,15 @@ static void test_names_and_unload_while_held(void) {
     TEST_ASSERT(atomic_load(&fm(a)->magic) == LIVE && atomic_load(&g_live) == 2,
                 "a stays loaded while a request holds it");
     model_registry_release(a);
-    TEST_ASSERT(atomic_load(&g_live) == 2, "not unloaded before a grace period");
+    struct timespec ts = { 0, 50L * 1000000L };
+    nanosleep(&ts, NULL);   /* the rcu reclaimer frees the entry meanwhile */
+    TEST_ASSERT(atomic_load(&g_live) == 2, "not unloaded until a reclaim");
+    g_unload_thread = (pthread_t)0;
     model_registry_reclaim(&r);
     TEST_ASSERT(atomic_load(&g_live) == 1 && atomic_load(&r.used_bytes) == 20,
                 "a unloaded after the release and a grace period");
+    TEST_ASSERT(pthread_equal(g_unload_thread, pthread_self()),
+                "the unload ran on the reclaim's caller");
     TEST_ASSERT(model_registry_unload(&r, "a") == -1, "second unload: not found");
     model_registry_fini(&r);
     TEST_ASSERT(atomic_load(&g_live) == 0, "fini unloads everything");
@@ -245,11 +257,11 @@ static void test_evict_under_readers(void) {
     model_registry_fini(&r);
 }
 
-/* Two threads reclaim at once (the server's keep-alive sweep and a load's
- * make_room). Each reclaim advances the xtc_rcu epoch twice; a lost
- * advance (two synchronizers' load + store interleaved) shows as a
- * shortfall, and a reader in the newer epoch could then have its objects
- * freed under it. */
+/* Four threads reclaim at once (the server's keep-alive sweep and a load's
+ * make_room). Each reclaim advances the registry's xtc_rcu domain twice; a
+ * lost advance (two synchronizers' load + store interleaved, libxtc report
+ * 22, fixed in 2.4) shows as a shortfall, and a reader in the newer epoch
+ * could then have its objects freed under it. */
 typedef struct { ModelRegistry *r; int n; } ReclaimArg;
 
 static void *reclaimer(void *p) {
@@ -262,12 +274,12 @@ static void test_concurrent_reclaim(void) {
     ModelRegistry r;
     TEST_ASSERT(model_registry_init(&r, &k_ops, 0) == MODEL_REG_OK, "init");
     enum { NT = 4, N = 20000 };
-    uint64_t e0 = xtc_rcu_current_epoch();
+    uint64_t e0 = xtc_rcu_current_epoch_d(r.rcu);
     pthread_t th[NT];
     ReclaimArg ra = { &r, N };
     for (int i = 0; i < NT; i++) pthread_create(&th[i], NULL, reclaimer, &ra);
     for (int i = 0; i < NT; i++) pthread_join(th[i], NULL);
-    uint64_t adv = xtc_rcu_current_epoch() - e0;
+    uint64_t adv = xtc_rcu_current_epoch_d(r.rcu) - e0;
     if (adv != 2ull * NT * N) printf("    epoch advanced %llu, expected %llu\n",
                                      (unsigned long long)adv, 2ull * NT * N);
     TEST_ASSERT(adv == 2ull * NT * N, "every reclaim's two epoch advances happened");
