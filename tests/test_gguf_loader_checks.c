@@ -1206,6 +1206,72 @@ static void test_deepseek2_widened_shared_expert(void) {
     unload(&L, h);
 }
 
+/* Re-encode an F32 tensor whose values are exact in BF16 as BF16. */
+static void to_bf16_exact(GGUFHeader *h, const char *name) {
+    GGUFTensor *t = find_mut(h, name);
+    const float *f = (const float *)t->data;
+    const size_t n = t->size_bytes / sizeof(float);
+    uint16_t *b = (uint16_t *)malloc(n * 2);
+    g_bufs[g_nbufs++] = b;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t u;
+        memcpy(&u, &f[i], 4);
+        b[i] = (uint16_t)(u >> 16);
+    }
+    t->type = GGUF_TYPE_BF16;
+    t->data = b;
+    t->size_bytes = n * 2;
+}
+
+/* BF16 MLA projections in DeepSeek-V2's fused layout stay BF16, zero-copy
+ * in the file (2026-12-02; they were widened to F32), and the forward pass
+ * equals the same fixture with those values as F32 within the BF16/F32
+ * kernels' summation difference. */
+static void test_deepseek2_bf16_attention_kept(void) {
+    static const char *const att[4] = { "blk.0.attn_q.weight", "blk.0.attn_kv_a_mqa.weight",
+                                        "blk.0.attn_kv_b.weight", "blk.0.attn_output.weight" };
+    float *wg, *wu, *wd, lg32[V], lg16[V];
+    int ok32 = 0, ok16 = 0, kept = 0;
+    for (int bf = 0; bf < 2; bf++) {
+        GGUFHeader *h = build_ds2_shexp(&wg, &wu, &wd);
+        for (int i = 0; i < 4; i++) {
+            /* Values exact in BF16, so both loads multiply the same numbers. */
+            GGUFTensor *t = find_mut(h, att[i]);
+            float *f = (float *)t->data;
+            for (size_t j = 0; j < t->size_bytes / sizeof(float); j++)
+                f[j] = (float)((int)((j * 37 + (size_t)i * 13) % 61) - 30) / 256.0f;
+            if (bf) to_bf16_exact(h, att[i]);
+        }
+        Loaded L;
+        const int loaded = load(h, &L) == TN_OK;
+        if (bf && loaded)
+            kept = L.w.mla_wq_type[0] == WEIGHT_TYPE_BF16 &&
+                   L.w.mla_wkv_a_type[0] == WEIGHT_TYPE_BF16 &&
+                   L.w.mla_wkv_b_type[0] == WEIGHT_TYPE_BF16 &&
+                   L.w.wo_type[0] == WEIGHT_TYPE_BF16 &&
+                   L.w.mla_wkv_b[0] == (const tn_i8 *)find_mut(h, att[2])->data;
+        RunState s;
+        L.cfg.seq_len = 8;
+        if (loaded && run_state_alloc_model(&s, &L.cfg, &L.mc, L.cfg.seq_len) == TN_OK) {
+            const float *lg = NULL;
+            for (int pos = 0; pos < 3; pos++)
+                lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+            if (lg) memcpy(bf ? lg16 : lg32, lg, sizeof(lg32));
+            if (bf) ok16 = lg != NULL; else ok32 = lg != NULL;
+            run_state_free_model(&s, &L.cfg, &L.mc);
+        }
+        unload(&L, h);
+    }
+    TEST_ASSERT(kept, "BF16 MLA projections (fused layout) are kept BF16, zero-copy");
+    float maxd = ok32 && ok16 ? 0.0f : INFINITY, scale = 0.0f;
+    for (int v = 0; ok32 && ok16 && v < V; v++) {
+        const float d = fabsf(lg16[v] - lg32[v]);
+        if (!(d <= maxd)) maxd = isfinite(d) ? d : INFINITY;
+        if (fabsf(lg32[v]) > scale) scale = fabsf(lg32[v]);
+    }
+    TEST_ASSERT(maxd <= 1e-4f * (scale + 1.0f), "BF16 MLA forward equals the F32 load's");
+}
+
 /* ── DeepSeek-V3 split MLA layout (2026-11-29, B14b) ─────────────────────
  * Two layers of a current llama.cpp deepseek2 conversion in miniature: dim
  * 32, 2 heads, query LoRA 16, KV latent 16, nope 8, rope 4 (YaRN off),
@@ -5917,6 +5983,7 @@ int main(void) {
     RUN_TEST(test_qwen2moe_matches_reference);
     RUN_TEST(test_mixtral_ffn_applies_each_expert);
     RUN_TEST(test_deepseek2_widened_shared_expert);
+    RUN_TEST(test_deepseek2_bf16_attention_kept);
     RUN_TEST(test_deepseek3_split_mla_matches_reference);
     RUN_TEST(test_llama4_matches_reference);
     RUN_TEST(test_llama4_unfused_expert_type_refused);

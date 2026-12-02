@@ -246,6 +246,11 @@ typedef struct {
     float  **mla_q_a_norm;
     int     *mla_wq_type, *mla_wkv_a_type, *mla_wq_a_type, *mla_wq_b_type;
     int     *mla_wk_b_type, *mla_wv_b_type;
+    /* The fused layout's KV expansion (mla_wkv_b), WEIGHT_TYPE_* per layer;
+     * mla_wq_type, mla_wkv_a_type and wo_type hold the others' (2026-12-02:
+     * MLA_MATMUL dispatches on them, so BF16 and every typed format stay as
+     * in the file). */
+    int     *mla_wkv_b_type;
 
     /* GGUF DeepSeek: routed expert weights kept in quantized form to avoid
      * dequantizing ~50 GB of expert data upfront. When has_expert_quant=true:
@@ -258,10 +263,6 @@ typedef struct {
     int     expert_w2_quant_type;       /* GGUFType for w2 (down experts) — layer 0 fallback   */
     int    *expert_w13_quant_per_layer; /* per-layer GGUFType for w1/w3; NULL=use above */
     int    *expert_w2_quant_per_layer;  /* per-layer GGUFType for w2;    NULL=use above */
-    /* true = MLA projection weights (wq/wkv_a/wkv_b/wo) are stored as raw
-     * quantized bytes (heap copy) rather than dequantized F32.
-     * When set, mla_wq/mla_wkv_a/mla_wkv_b/wo store raw Q4_K bytes. */
-    bool    has_mla_quant;
     /* Per-layer quant type for shared expert projections.
      * GGUF type code stored per layer: 12=Q4_K (use parallel_matmul_q4k),
      * 13=Q5_K→F32 (use parallel_matmul_float32), 0=F32.

@@ -1033,6 +1033,24 @@
   src/transformer/attention.c, Makefile, CMakeLists.txt, tests/test_batched_matmul.c,
   tests/test_forward_batch.c.
 
+### 2026-12-02: DeepSeek-V2 fused-layout MLA projections in the file's type (wip/w8-cpuk, ROADMAP 5.15)
+
+- What: gguf_loader.c `weights_from_gguf_deepseek2` loads attn_q, attn_kv_a_mqa, attn_kv_b and
+  attn_output of the fused (non-absorbed) MLA layout with `load_proj_typed` (zero-copy where a
+  dense kernel runs the type, F32 copy otherwise), types in `mla_wq_type`, `mla_wkv_a_type`, the
+  new `mla_wkv_b_type` (include/core/weights.h, core/moe_weights.c) and `wo_type`.
+  mla_attention.c `MLA_MATMUL` and `mla_matmul_rows` run `tn_dense_matmul_dispatch(_batch)` on
+  those types (packed ternary for .bin models as before). Removed: `has_mla_quant` and the
+  `DS_LOAD_MLA_PROJ`/`DS_LOAD_MLA_PROJ_HEAP` macros (Q4_K heap copy, else F32).
+- Why: ROADMAP 5.15 table: "BF16 stays BF16 since 2026-11-30 (DeepSeek-V2 attention still
+  widens it)". Every non-Q4_K type was widened to F32; the Q4_K heap copy duplicated file pages.
+- Measured: c7i, DeepSeek-V2-Lite Q4_K_S, 3 interleaved rounds against 586f5815: logits hash
+  equal (6386988c), pp64 92.6 -> 92.4, tg16 35.5 -> 35.8; server RssAnon 508 -> 309 MiB
+  (RssFile equal), text " Paris.\n\nThe official" both (evidence/ab597.log).
+- Affected: src/core/gguf_loader.c, src/core/moe_weights.c, include/core/weights.h,
+  src/transformer/mla_attention.c, tests/test_gguf_loader_checks.c
+  (test_deepseek2_bf16_attention_kept).
+
 ### 2026-12-02: one-row F16/BF16 projections in tn_vec_dot order (wip/w8-cpuk, ROADMAP 3.18)
 
 - What: `tn_gemv_tiled_f16` (math/gemm_tiled.c, include/math/gemm_tiled.h): one token against F16

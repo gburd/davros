@@ -102,21 +102,14 @@ static void rope_apply_yarn(float *v, const float *freq, int d, int pos,
     }
 }
 
-/* Dispatch helper for MLA projection matmuls.
- * Three paths, selected at runtime from weight flags set by gguf_loader:
- *   1. has_mla_quant=true  → zero-copy Q4_K kernel (best performance for GGUF)
- *   2. is_float=true       → F32 dequantized path  (fallback for non-Q4K GGUF)
- *   3. else                → packed ternary path   (native .bin models)
- * Adding a new quant type: add a flag to TransformerWeights, set in gguf_loader,
- * add a branch here. Never hardcode tensor names or dimension checks. */
-#define MLA_MATMUL(out, in, wptr, sptr, n_in, n_out)                       \
+/* Dispatch helper for MLA projection matmuls. A GGUF model's projections
+ * carry a WEIGHT_TYPE_* per layer (gguf_loader.c, 2026-12-02), which the
+ * dense dispatch runs; a native .bin model's are packed ternary. */
+#define MLA_MATMUL(out, in, wptr, wtype, sptr, n_in, n_out)                \
     do {                                                                    \
-        if (w->has_mla_quant) {                                             \
-            parallel_matmul_q4k((out), (in),                               \
-                (const uint8_t *)(wptr), (n_in), (n_out), tp);             \
-        } else if (is_float) {                                              \
-            parallel_matmul_float32((out), (in), (const float *)(wptr),    \
-                                    (n_in), (n_out), tp);                   \
+        if (is_float) {                                                     \
+            tn_dense_matmul_dispatch((out), (in), (wptr), (wtype), (n_in),  \
+                                     (n_out), tp);                          \
         } else {                                                            \
             parallel_ternary_matmul_packed((out), (in),                    \
                 (const tn_u8 *)(wptr), (n_in), (n_out), (sptr), tp);      \
@@ -267,7 +260,7 @@ void mla_attention_forward(RunState *s, const TransformerWeights *w,
 
     /* Step 2: KV compress → hb2 (kva_rows ≤ hidden_dim) */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    MLA_MATMUL(s->hb2, s->xb, w->mla_wkv_a[layer], w->mla_skv_a[layer],
+    MLA_MATMUL(s->hb2, s->xb, w->mla_wkv_a[layer], w->mla_wkv_a_type[layer], w->mla_skv_a[layer],
                dim, kva_rows);
     if (t_step) {
         tn_step_timing_add(TN_STEP_6_KV_A_COMPRESSION,
@@ -289,7 +282,7 @@ void mla_attention_forward(RunState *s, const TransformerWeights *w,
 
     /* Step 3: KV expand → hb  (kvb_rows ≤ hidden_dim; e.g. 4096 << 11008) */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    MLA_MATMUL(s->hb, kv_latent, w->mla_wkv_b[layer], w->mla_skv_b[layer],
+    MLA_MATMUL(s->hb, kv_latent, w->mla_wkv_b[layer], w->mla_wkv_b_type[layer], w->mla_skv_b[layer],
                lora, kvb_rows);
     if (t_step) {
         tn_step_timing_add(TN_STEP_8_KV_B_EXPANSION,
@@ -312,7 +305,8 @@ void mla_attention_forward(RunState *s, const TransformerWeights *w,
 
     /* Step 4: Q projection → hb  (q_rows ≤ hidden_dim; overwrites kv_full, already cached) */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    MLA_MATMUL(s->hb, s->xb, w->mla_wq[layer], w->mla_sq[layer], dim, q_rows);
+    MLA_MATMUL(s->hb, s->xb, w->mla_wq[layer], w->mla_wq_type[layer], w->mla_sq[layer], dim,
+               q_rows);
     if (t_step) {
         tn_step_timing_add(TN_STEP_5_Q_PROJECTION,
                            tn_step_timing_now_ns() - t_step);
@@ -385,7 +379,8 @@ void mla_attention_forward(RunState *s, const TransformerWeights *w,
 
     /* Step 8: wo projection → xb; residual */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    MLA_MATMUL(s->xb, s->xb2, w->wo[layer], w->so[layer], n_heads * v_dim, dim);
+    MLA_MATMUL(s->xb, s->xb2, w->wo[layer], w->wo_type[layer], w->so[layer], n_heads * v_dim,
+               dim);
     /* Step 12: W_o projection output (pre-residual) */
     DBG_DUMP(layer, "attn_wo_out", s->xb, dim);
     for (int i = 0; i < dim; i++) s->x[i] += s->xb[i];
@@ -424,12 +419,10 @@ static TN_THREAD_LOCAL TnThreadBuf s_mla_att_buf;
 /* out[k][n_out] = W in[k] for n_tokens rows, in the format the loader gave
  * the MLA projections (the batched form of MLA_MATMUL). */
 static void mla_matmul_rows(const TransformerWeights *w, float *out, const float *in,
-                            const tn_i8 *wptr, float scale, int n_in, int n_out, int n_tokens,
-                            ThreadPool *tp) {
-    if (w->has_mla_quant)
-        parallel_matmul_q4k_tokens(out, in, (const uint8_t *)wptr, n_in, n_out, n_tokens, tp);
-    else if (!w->layers_are_ternary)
-        tn_matmul_f32_batch(out, in, (const float *)wptr, n_in, n_out, n_tokens, tp);
+                            const tn_i8 *wptr, int wtype, float scale, int n_in, int n_out,
+                            int n_tokens, ThreadPool *tp) {
+    if (!w->layers_are_ternary)
+        tn_dense_matmul_dispatch_batch(out, in, wptr, wtype, n_in, n_out, n_tokens, tp);
     else
         tn_ternary_matmul_packed_batch(out, in, (const tn_u8 *)wptr, n_in, n_out, scale,
                                        n_tokens, tp);
@@ -527,7 +520,8 @@ TernaryError mla_attention_forward_rows(RunState *const *states, const int *pos_
     /* Step 2: KV compress over all rows, then each row's latent normed and
      * packed for the KV expand. */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    mla_matmul_rows(w, kva, sb->xb, w->mla_wkv_a[layer], w->mla_skv_a[layer], dim, kva_rows,
+    mla_matmul_rows(w, kva, sb->xb, w->mla_wkv_a[layer], w->mla_wkv_a_type[layer],
+                    w->mla_skv_a[layer], dim, kva_rows,
                     n_tokens, tp);
     if (t_step) tn_step_timing_add(TN_STEP_6_KV_A_COMPRESSION, tn_step_timing_now_ns() - t_step);
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
@@ -541,13 +535,15 @@ TernaryError mla_attention_forward_rows(RunState *const *states, const int *pos_
 
     /* Step 3: KV expand over all rows. */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    mla_matmul_rows(w, kvb, latent, w->mla_wkv_b[layer], w->mla_skv_b[layer], lora, kvb_rows,
+    mla_matmul_rows(w, kvb, latent, w->mla_wkv_b[layer], w->mla_wkv_b_type[layer],
+                    w->mla_skv_b[layer], lora, kvb_rows,
                     n_tokens, tp);
     if (t_step) tn_step_timing_add(TN_STEP_8_KV_B_EXPANSION, tn_step_timing_now_ns() - t_step);
 
     /* Step 4: Q projection over all rows. */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    mla_matmul_rows(w, q, sb->xb, w->mla_wq[layer], w->mla_sq[layer], dim, q_rows, n_tokens, tp);
+    mla_matmul_rows(w, q, sb->xb, w->mla_wq[layer], w->mla_wq_type[layer], w->mla_sq[layer], dim,
+                    q_rows, n_tokens, tp);
     if (t_step) tn_step_timing_add(TN_STEP_5_Q_PROJECTION, tn_step_timing_now_ns() - t_step);
 
     /* Step 5: RoPE on each row's shared k_rope and per-head q_rope at the
@@ -610,7 +606,8 @@ TernaryError mla_attention_forward_rows(RunState *const *states, const int *pos_
 
     /* Step 8: output projection over all rows, then the residual. */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    mla_matmul_rows(w, sb->xb2, attn_out, w->wo[layer], w->so[layer], out_w, dim, n_tokens, tp);
+    mla_matmul_rows(w, sb->xb2, attn_out, w->wo[layer], w->wo_type[layer], w->so[layer], out_w,
+                    dim, n_tokens, tp);
     tn_vec_add(sb->x, sb->x, sb->xb2, n_tokens * dim);
     if (t_step) tn_step_timing_add(TN_STEP_12_POST_ATTN, tn_step_timing_now_ns() - t_step);
     return TN_OK;

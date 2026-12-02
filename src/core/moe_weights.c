@@ -86,12 +86,13 @@ TernaryError moe_weights_alloc(TransformerWeights *w, const Config *cfg,
         w->mla_wq_b_type  = (int *)calloc(nl, sizeof(int));
         w->mla_wk_b_type  = (int *)calloc(nl, sizeof(int));
         w->mla_wv_b_type  = (int *)calloc(nl, sizeof(int));
+        w->mla_wkv_b_type = (int *)calloc(nl, sizeof(int));
 
         if (!w->mla_wq || !w->mla_wkv_a || !w->mla_wkv_b ||
             !w->mla_sq || !w->mla_skv_a || !w->mla_skv_b || !w->mla_wq_a || !w->mla_wq_b ||
             !w->mla_wk_b || !w->mla_wv_b || !w->mla_q_a_norm || !w->mla_wq_type ||
             !w->mla_wkv_a_type || !w->mla_wq_a_type || !w->mla_wq_b_type ||
-            !w->mla_wk_b_type || !w->mla_wv_b_type) {
+            !w->mla_wk_b_type || !w->mla_wv_b_type || !w->mla_wkv_b_type) {
             moe_weights_free(w, mc);
             return TN_ERR_OOM;
         }
@@ -175,6 +176,7 @@ void moe_weights_free(TransformerWeights *w, const MoEConfig *mc) {
     free(w->mla_wq_b_type);  w->mla_wq_b_type = NULL;
     free(w->mla_wk_b_type);  w->mla_wk_b_type = NULL;
     free(w->mla_wv_b_type);  w->mla_wv_b_type = NULL;
+    free(w->mla_wkv_b_type); w->mla_wkv_b_type = NULL;
 }
 
 

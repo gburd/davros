@@ -2458,26 +2458,6 @@ static TernaryError weights_from_gguf_deepseek2(
     (field)[l] = (tn_i8 *)_f;                                              \
 } while(0)
 
-/* Zero-copy loader for MLA projection weights (mmap pointer, may page-fault).
- * Falls back to F32 dequant for non-Q4_K types. */
-#define DS_LOAD_MLA_PROJ(field, tname, n_elems) do {                       \
-    snprintf(name_buf, sizeof(name_buf), "blk.%d." tname, l);              \
-    const GGUFTensor *_t = gguf_find_tensor(hdr, name_buf);                \
-    if (!_t) {                                                              \
-        fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name_buf);  \
-        return TN_ERR_INVALID_WEIGHTS;                                      \
-    }                                                                       \
-    if (!tensor_elems_ok(_t, (n_elems))) return TN_ERR_INVALID_WEIGHTS;      \
-    if (_t->type == GGUF_TYPE_Q4_K) {                                      \
-        (field)[l] = (tn_i8 *)_t->data; /* zero-copy raw Q4_K bytes */     \
-        w->has_mla_quant = true;                                            \
-    } else {                                                                \
-        float *_f = tensor_to_f32(_t, (n_elems), store);                   \
-        if (!_f) return TN_ERR_INVALID_WEIGHTS;                             \
-        (field)[l] = (tn_i8 *)_f;                                          \
-    }                                                                       \
-} while(0)
-
 /* Heap-copy loader for shared expert weights.
  * Stores raw Q4_K bytes when tensor is Q4_K (type 12), else dequantizes to F32.
  * Records the actual GGUF type per-layer in type_arr[l] for correct dispatch.
@@ -2535,36 +2515,6 @@ static TernaryError weights_from_gguf_deepseek2(
     }                                                                       \
 } while(0)
 
-/* Heap-copy loader for MLA projection weights.
- * Copies Q4_K bytes from mmap → malloc'd heap buffer.
- * Advantages vs zero-copy mmap:
- *   - Guaranteed RAM residency (never evicted under memory pressure)
- *   - 8× smaller than F32 dequant (~200 MB vs ~1.5 GB for all MLA)
- *   - Stays warm in CPU cache across tokens
- * Analogous to llama.cpp CPU_REPACK approach. */
-#define DS_LOAD_MLA_PROJ_HEAP(field, tname, n_elems) do {                  \
-    snprintf(name_buf, sizeof(name_buf), "blk.%d." tname, l);              \
-    const GGUFTensor *_t = gguf_find_tensor(hdr, name_buf);                \
-    if (!_t) {                                                              \
-        fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name_buf);  \
-        return TN_ERR_INVALID_WEIGHTS;                                      \
-    }                                                                       \
-    if (!tensor_elems_ok(_t, (n_elems))) return TN_ERR_INVALID_WEIGHTS;      \
-    if (_t->type == GGUF_TYPE_Q4_K) {                                      \
-        size_t _q4k_bytes = ((size_t)(n_elems) / 256) * 144;               \
-        uint8_t *_heap = (uint8_t *)malloc(_q4k_bytes);                    \
-        if (!_heap) return TN_ERR_OOM;                                      \
-        memcpy(_heap, (const uint8_t *)_t->data, _q4k_bytes);              \
-        if (store_add(store, _heap) != 0) { free(_heap); return TN_ERR_OOM; } \
-        (field)[l] = (tn_i8 *)_heap;                                       \
-        w->has_mla_quant = true;                                            \
-    } else {                                                                \
-        float *_f = tensor_to_f32(_t, (n_elems), store);                   \
-        if (!_f) return TN_ERR_INVALID_WEIGHTS;                             \
-        (field)[l] = (tn_i8 *)_f;                                          \
-    }                                                                       \
-} while(0)
-
     /* Allocate per-layer w2 and w13 quant type arrays */
     w->expert_w2_quant_per_layer  = (int *)calloc((size_t)nl, sizeof(int));
     w->expert_w13_quant_per_layer = (int *)calloc((size_t)nl, sizeof(int));
@@ -2592,21 +2542,31 @@ static TernaryError weights_from_gguf_deepseek2(
         w->rms_attn_sub_norm[l] = norm_to_f32(hdr, name_buf, (size_t)lora, store);
         if (!w->rms_attn_sub_norm[l]) return TN_ERR_INVALID_WEIGHTS;
 
-        /* MLA attention projections — Q4K heap-copy when available, F32 fallback otherwise.
-         * DS_LOAD_MLA_PROJ_HEAP sets has_mla_quant=true so MLA_MATMUL dispatches
-         * to parallel_matmul_q4k (7.1× less DRAM traffic; fits in L3 per layer). */
+        /* MLA attention projections, each in the file's type where a dense
+         * kernel runs it (zero-copy: Q4_K, BF16, F16, Q8_0, ...), else an
+         * F32 copy (2026-12-02; they were a Q4_K heap copy or F32, so BF16
+         * widened). MLA_MATMUL dispatches on the per-layer types. */
         if (mc->mla_absorbed) {
             TernaryError ae = load_mla_split_layer(w, hdr, store, cfg, mc, l);
             if (ae != TN_OK) return ae;
         } else {
-            DS_LOAD_MLA_PROJ_HEAP(w->mla_wq, "attn_q.weight",
-                                  (size_t)q_rows * (size_t)dim);
-            DS_LOAD_MLA_PROJ_HEAP(w->mla_wkv_a, "attn_kv_a_mqa.weight",
-                                  (size_t)kva_rows * (size_t)dim);
-            DS_LOAD_MLA_PROJ_HEAP(w->mla_wkv_b, "attn_kv_b.weight",
-                                  (size_t)kvb_rows * (size_t)lora);
-            DS_LOAD_MLA_PROJ_HEAP(w->wo, "attn_output.weight",
-                                  (size_t)dim * (size_t)dim);
+            TernaryError pe;
+            snprintf(name_buf, sizeof(name_buf), "blk.%d.attn_q.weight", l);
+            pe = load_proj_typed(hdr, store, name_buf, q_rows, dim, &w->mla_wq[l],
+                                 &w->mla_wq_type[l]);
+            if (pe != TN_OK) return pe;
+            snprintf(name_buf, sizeof(name_buf), "blk.%d.attn_kv_a_mqa.weight", l);
+            pe = load_proj_typed(hdr, store, name_buf, kva_rows, dim, &w->mla_wkv_a[l],
+                                 &w->mla_wkv_a_type[l]);
+            if (pe != TN_OK) return pe;
+            snprintf(name_buf, sizeof(name_buf), "blk.%d.attn_kv_b.weight", l);
+            pe = load_proj_typed(hdr, store, name_buf, kvb_rows, lora, &w->mla_wkv_b[l],
+                                 &w->mla_wkv_b_type[l]);
+            if (pe != TN_OK) return pe;
+            snprintf(name_buf, sizeof(name_buf), "blk.%d.attn_output.weight", l);
+            pe = load_proj_typed(hdr, store, name_buf, dim, n_heads * v_dim, &w->wo[l],
+                                 &w->wo_type[l]);
+            if (pe != TN_OK) return pe;
         }
         w->mla_sq[l]    = 1.0f;
         w->mla_skv_a[l] = 1.0f;
