@@ -4,6 +4,32 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-02. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-02: AArch64 portable build with a dotprod kernel copy (wip/w8-plat8, ROADMAP 4.1)
+
+- What: `make dist` and `cmake -DDAVROS_DIST=ON` on Linux AArch64 build at `-march=armv8-a
+  -mtune=neoverse-n1` (libxtc too) and compile KERNEL_TUS twice, at that baseline and with
+  `-march=armv8-a+dotprod`; kernel_copies.h names the second copy `dotprod` (TN_KERNEL_COPY 2 on
+  AArch64), kernel_dispatch.c picks it from cpu_features' HWCAP bit. ternary_matmul_packed_dotprod.c
+  gets the dotprod flag in the dist build and simd_dispatch.c and cpu_features.c see it
+  (TN_FORCE_DISPATCH_DOTPROD). TN_CPU_DISABLE gains DOTPROD (tn_isa_disabled(), read on every
+  architecture), so the baseline copy can run on any AArch64 host; golden_regression checks both.
+- Why -mtune=neoverse-n1: with gcc 14's generic tuning the whole tree ran Qwen2.5-1.5B Q4_K_M
+  prompts at 74 tok/s against `make release`'s 85 on wixa (Cortex-X1C class); the flags of the
+  dotprod copy alone (+fp16, armv8.2-a, -mtune=native on the copy) did not move it, the copy
+  mechanism alone (release flags with two copies) gave 83, -mtune=cortex-x1 or neoverse-n1 on the
+  whole tree gave 84-85. Tuning emits no instruction above the -march floor.
+- Verified on wixa (WSL2, Linux aarch64, gcc 14.4; cmake with clang 21): dist builds with 0
+  warnings, "Model kernels: dotprod" and "baseline" with TN_CPU_DISABLE=dotprod, golden 30/30 on
+  the dist binary; the .base.o copies have no sdot, the .dotprod.o ones 48-144 each. qemu-aarch64
+  -cpu cortex-a72 (ARMv8.0): the dist binary runs its baseline copy and answers Paris, a `make
+  release` binary dies with SIGILL. bench_pp pp256 4 threads (dist, its baseline copy, release):
+  Q4_0 0.5B 129 / 88 / 131, Q4_K_M 1.5B 83 / 33 / 85, Q8_0 135M 835 / 432 / 873 tok/s. `make test`
+  149 binaries: all pass except test_cmd_exec, _gaps and _rlimits, which fail the same on master
+  (wixa is NixOS: no /bin/cat).
+- Affected: Makefile, CMakeLists.txt, include/math/kernel_copies.h, src/math/kernel_dispatch.c,
+  include/core/isa_check.h, src/core/isa_check.c, src/math/cpu_features.c, src/math/simd_dispatch.c,
+  tests/golden_regression.sh, tests/test_isa_check.c, docs/RELEASING.md.
+
 ### 2026-12-02: e2e_gpu_split refuses a non-F16 model (wip/w8-vk8-p110, row 5-110)
 
 - What: `tests/e2e_gpu_split.sh` reads general.file_type from the GGUF header and exits 2 unless

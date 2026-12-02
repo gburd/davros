@@ -93,6 +93,12 @@ Design — **per-TU multiversioning** (leverages the existing `simd_dispatch`):
 - `src/math/simd_dispatch.c` stays at the baseline (no SIMD in the always-run
   startup path) but is compiled with `-DTN_FORCE_DISPATCH_ALL` so every runtime
   branch is present even though the dispatcher TU itself emits no AVX.
+- On Linux AArch64 `make dist` builds at **`-march=armv8-a -mtune=neoverse-n1`**
+  and compiles the directly-called model kernels twice, at that baseline and with
+  `-march=armv8-a+dotprod` (math/kernel_copies.h); the binary runs the dotprod
+  copy where the kernel reports it (HWCAP) and the baseline copy elsewhere, so
+  one binary runs on a Raspberry Pi 4 (Cortex-A72) and uses SDOT on a Graviton
+  or Cortex-X core.  `TN_CPU_DISABLE=dotprod` runs the baseline copy anywhere.
 - The model kernels the forward pass calls directly (the Makefile's
   `KERNEL_TUS`: matmul_q*, matmul_f16, q8_0_act, parallel_matmul, ...) choose
   their SIMD path at compile time, so the portable build compiles each of them

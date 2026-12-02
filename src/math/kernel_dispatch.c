@@ -4,8 +4,10 @@
  * define TN_KERNEL_DISPATCH; other builds have one copy of each kernel and
  * get tn_kernel_copy_level() alone from here.
  *
- * Each wrapper calls the copy for the CPU: AVX-512 (F, BW, VL, DQ with AVX2,
- * FMA and F16C), else AVX2 (with FMA and F16C), else the baseline.  The
+ * Each wrapper calls the copy for the CPU: on x86-64 AVX-512 (F, BW, VL, DQ
+ * with AVX2, FMA and F16C), else AVX2 (with FMA and F16C), else the
+ * baseline; on AArch64 dotprod (the HWCAP bit, as cpu_features.c reads it),
+ * else the baseline.  The
  * choice is made once, by a constructor, and never changes, so a kernel's
  * results do not change during a run; the branch on it costs one predicted
  * compare per call, and every wrapped function does a row or more of work.
@@ -17,7 +19,11 @@
 #include "math/kernel_copies.h"
 
 const char *tn_kernel_copy_name(void) {
+#if defined(__aarch64__)
+    static const char *const names[] = { "native", "baseline", "dotprod" };
+#else
     static const char *const names[] = { "native", "baseline", "AVX2", "AVX-512" };
+#endif
     return names[tn_kernel_copy_level()];
 }
 
@@ -28,6 +34,7 @@ int tn_kernel_copy_level(void) { return 0; }
 #else /* TN_KERNEL_DISPATCH */
 
 #include "core/isa_check.h"
+#include "math/cpu_features.h"
 #include "math/matmul_f16.h"
 #include "math/matmul_iq2xxs.h"
 #include "math/matmul_kq.h"
@@ -58,6 +65,15 @@ __attribute__((constructor(102)))
 #else
 __attribute__((constructor))
 #endif
+#if defined(__aarch64__)
+static void kernel_copy_pick(void) {
+    g_kcopy = tn_cpu_features_detect()->arm_dotprod ? TN_KCOPY_DOTPROD : TN_KCOPY_BASE;
+}
+
+/* Declares name's two copies, with name's own type. */
+#define KCOPY_DECL(name) extern __typeof__(name) name##__base, name##__dotprod
+#define KCOPY_PICK(name) (g_kcopy == TN_KCOPY_DOTPROD ? name##__dotprod : name##__base)
+#else
 static void kernel_copy_pick(void) {
     const uint32_t isa = tn_isa_cpu();
     const uint32_t avx2 = TN_ISA_AVX2 | TN_ISA_FMA | TN_ISA_F16C;
@@ -74,6 +90,7 @@ static void kernel_copy_pick(void) {
 #define KCOPY_PICK(name)                                          \
     (g_kcopy == TN_KCOPY_AVX512 ? name##__avx512                  \
      : g_kcopy == TN_KCOPY_AVX2 ? name##__avx2 : name##__base)
+#endif
 
 /* ── matmul_f16 ── */
 KCOPY_DECL(parallel_matmul_f16);

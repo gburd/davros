@@ -108,7 +108,15 @@ endif
 # per-file rules further down, and simd_dispatch.c is compiled at the baseline
 # with -DTN_FORCE_DISPATCH_ALL so every runtime branch is present without
 # emitting SIMD in the always-run startup path. Override DIST_MARCH to raise
-# the floor (e.g. -march=x86-64-v3 to require AVX2 everywhere).
+# the floor (e.g. -march=x86-64-v3 to require AVX2 everywhere).  On Linux
+# AArch64 the floor is ARMv8-A, and the dotprod kernels are built per file.
+# -mtune=neoverse-n1 schedules for a current out-of-order core without
+# using any instruction above the floor: with gcc 14's generic tuning the
+# Q4_K_M prompt ran 13% below the -march=native build on a Cortex-X1C, with
+# this tuning 2% below (2026-12-02).
+ifeq ($(UNAME_M),aarch64)
+DIST_MARCH   ?= -march=armv8-a -mtune=neoverse-n1
+endif
 DIST_MARCH   ?= -march=x86-64-v2 -mtune=generic
 CFLAGS_DIST   = $(CFLAGS_COMMON)   -O3 $(DIST_MARCH) -DNDEBUG $(DAVROS_VERSION_DEF)
 CXXFLAGS_DIST = $(CXXFLAGS_COMMON) -O3 $(DIST_MARCH) -DNDEBUG $(DAVROS_VERSION_DEF)
@@ -126,6 +134,10 @@ else
   ISA_AVX2   = -mavx2 -mfma -mf16c
   ISA_AVX512 = $(ISA_AVX2) -mavx512f -mavx512bw -mavx512vl -mavx512dq
 endif
+# Linux AArch64: the dotprod extension, for the portable build's dotprod
+# kernel copy and ternary kernel.  Unlike the x86 flags it is not additive
+# (this -march replaces -march=native), so only `make dist` uses it.
+ISA_DOTPROD = $(if $(filter aarch64,$(UNAME_M)),-march=armv8-a+dotprod)
 
 # Default to release
 CFLAGS   ?= $(CFLAGS_RELEASE)
@@ -145,16 +157,19 @@ KERNEL_TUS := math/matmul_q4k math/matmul_q4k_x8 math/matmul_q2k math/matmul_q8_
               math/matmul_nvfp4 math/matmul_iq2xxs math/matmul_kq math/matmul_trellis \
               quant/rht quant/trellis_enc quant/trellis_ldlq
 KERNEL_OBJS := $(addprefix build/,$(addsuffix .o,$(KERNEL_TUS)))
-# KERNEL_COPIES=1 (set by `make dist` on x86-64): three copies of each.
+# KERNEL_COPIES=1 (set by `make dist` on x86-64 and Linux AArch64): three
+# copies of each on x86-64, two on AArch64.
 KERNEL_COPIES ?= 0
 KCOPY_OBJS_BASE   := $(addprefix build/,$(addsuffix .base.o,$(KERNEL_TUS)))
 KCOPY_OBJS_AVX2   := $(addprefix build/,$(addsuffix .avx2.o,$(KERNEL_TUS)))
 KCOPY_OBJS_AVX512 := $(addprefix build/,$(addsuffix .avx512.o,$(KERNEL_TUS)))
+KCOPY_OBJS_DOTPROD := $(addprefix build/,$(addsuffix .dotprod.o,$(KERNEL_TUS)))
+KCOPY_OBJS_MORE := $(if $(ISA_DOTPROD),$(KCOPY_OBJS_DOTPROD),\
+                   $(KCOPY_OBJS_AVX2) $(KCOPY_OBJS_AVX512))
 OBJS     := $(patsubst src/%.c,   build/%.o, $(SRCS)) \
             $(patsubst src/%.cpp, build/%.o, $(CXX_SRCS))
 ifeq ($(KERNEL_COPIES),1)
-OBJS     := $(filter-out $(KERNEL_OBJS),$(OBJS)) \
-            $(KCOPY_OBJS_BASE) $(KCOPY_OBJS_AVX2) $(KCOPY_OBJS_AVX512)
+OBJS     := $(filter-out $(KERNEL_OBJS),$(OBJS)) $(KCOPY_OBJS_BASE) $(KCOPY_OBJS_MORE)
 endif
 
 # ── Vulkan backend module (2026-11-11; a module since 2026-11-15) ────────────
@@ -413,12 +428,16 @@ debug:
 # runs on a stock image without OpenSSL (the release's verify-clean job);
 # packagers that ship OpenSSL build with DIST_TLS=auto.
 DIST_TLS ?= 0
-DIST_KERNEL_COPIES := $(if $(ISA_AVX2),1,0)
+DIST_KERNEL_COPIES := $(if $(ISA_AVX2)$(ISA_DOTPROD),1,0)
+ifneq ($(ISA_DOTPROD),)
+DIST_ISA = DISPATCH_DEFS=-DTN_FORCE_DISPATCH_DOTPROD
+else
+DIST_ISA = _HAS_AVXVNNI=1 _HAS_AVX512VNNI=1 DISPATCH_DEFS=-DTN_FORCE_DISPATCH_ALL
+endif
 dist:
 	$(call ensure_variant,dist)
 	$(MAKE) CFLAGS="$(CFLAGS_DIST)" CXXFLAGS="$(CXXFLAGS_DIST)" LDFLAGS="$(LDFLAGS_DIST)" TLS=$(DIST_TLS) \
-	        _HAS_AVXVNNI=1 _HAS_AVX512VNNI=1 DISPATCH_DEFS=-DTN_FORCE_DISPATCH_ALL \
-	        KERNEL_COPIES=$(DIST_KERNEL_COPIES) all
+	        $(DIST_ISA) KERNEL_COPIES=$(DIST_KERNEL_COPIES) all
 
 # Build all object files without linking (useful when main.c doesn't exist yet)
 objs: $(OBJS) $(XTC_LIB)
@@ -532,8 +551,9 @@ $(AVX512_OBJS): build/%.o: src/%.c
 # The kernels the forward pass calls directly (KERNEL_TUS, listed with the
 # sources above) choose their SIMD path at compile time. A -march=native
 # build compiles them once, for the build host's CPU. The portable build
-# (KERNEL_COPIES=1, x86-64) compiles each three times, at the baseline, with
-# ISA_AVX2 and with ISA_AVX512, renamed by math/kernel_copies.h, and
+# (KERNEL_COPIES=1) compiles each three times on x86-64, at the baseline,
+# with ISA_AVX2 and with ISA_AVX512, and twice on AArch64, at the baseline
+# and with ISA_DOTPROD, renamed by math/kernel_copies.h, and
 # math/kernel_dispatch.c calls the copy for the CPU it runs on.
 KCOPY_DEFS = -include math/kernel_copies.h -DTN_KERNEL_COPY=$(1)
 NO_CONTRACT = $(if $(filter $(1),$(NO_FMA_CONTRACT_TUS)),-ffp-contract=off)
@@ -549,6 +569,16 @@ $(KCOPY_OBJS_AVX2): build/%.avx2.o: src/%.c
 $(KCOPY_OBJS_AVX512): build/%.avx512.o: src/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(ISA_AVX512) $(call NO_CONTRACT,$*) $(call KCOPY_DEFS,3) -c -o $@ $<
+
+$(KCOPY_OBJS_DOTPROD): build/%.dotprod.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(ISA_DOTPROD) $(call NO_CONTRACT,$*) $(call KCOPY_DEFS,2) -c -o $@ $<
+
+# The ternary dotprod kernel: simd_dispatch calls it only on a CPU with
+# dotprod (cpu->arm_dotprod).
+build/math/ternary_matmul_packed_dotprod.o: src/math/ternary_matmul_packed_dotprod.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(ISA_DOTPROD) -c -o $@ $<
 
 build/math/kernel_dispatch.o: src/math/kernel_dispatch.c
 	@mkdir -p $(dir $@)

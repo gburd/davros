@@ -19,7 +19,7 @@
 static const char *const k_names[TN_ISA_COUNT] = {
     "SSE3", "SSSE3", "SSE4.1", "SSE4.2", "POPCNT", "AVX", "F16C", "FMA", "BMI1", "BMI2",
     "AVX2", "AVX512F", "AVX512DQ", "AVX512CD", "AVX512BW", "AVX512VL", "AVX512VNNI",
-    "AVX512VBMI", "AVX512BF16", "AVX512FP16", "AVXVNNI",
+    "AVX512VBMI", "AVX512BF16", "AVX512FP16", "AVXVNNI", "DOTPROD",
 };
 
 const char *tn_isa_names(uint32_t mask, char *buf, int cap) {
@@ -34,6 +34,37 @@ const char *tn_isa_names(uint32_t mask, char *buf, int cap) {
     }
     if (!len) snprintf(buf, (size_t)cap, "none");
     return buf;
+}
+
+/* Copies the name s up to its end or a comma into out, lower-case and
+ * without dots ("SSE4.1" -> "sse41"); returns where it stopped. */
+static const char *norm_name(const char *s, char *out, int cap) {
+    int n = 0;
+    for (; *s && *s != ','; s++) {
+        char ch = *s;
+        if (ch == '.') continue;
+        if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+        if (n < cap - 1) out[n++] = ch;
+    }
+    out[n] = '\0';
+    return s;
+}
+
+/* TN_CPU_DISABLE: comma-separated feature names, any case, with or without
+ * the dot ("sse4.1", "SSE41"); unknown names are ignored. */
+uint32_t tn_isa_disabled(void) {
+    const char *e = getenv("TN_CPU_DISABLE");
+    uint32_t m = 0;
+    while (e && *e) {
+        char tok[24], name[24];
+        e = norm_name(e, tok, (int)sizeof(tok));
+        if (*e == ',') e++;
+        for (int i = 0; i < TN_ISA_COUNT; i++) {
+            (void)norm_name(k_names[i], name, (int)sizeof(name));
+            if (strcmp(tok, name) == 0) m |= 1u << i;
+        }
+    }
+    return m;
 }
 
 #if TN_ARCH_X86
@@ -84,39 +115,8 @@ static uint32_t cpuid_mask(void) {
     return m;
 }
 
-/* Copies the name s up to its end or a comma into out, lower-case and
- * without dots ("SSE4.1" -> "sse41"); returns where it stopped. */
-static const char *norm_name(const char *s, char *out, int cap) {
-    int n = 0;
-    for (; *s && *s != ','; s++) {
-        char ch = *s;
-        if (ch == '.') continue;
-        if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
-        if (n < cap - 1) out[n++] = ch;
-    }
-    out[n] = '\0';
-    return s;
-}
-
-/* TN_CPU_DISABLE: comma-separated feature names, any case, with or without
- * the dot ("sse4.1", "SSE41"); unknown names are ignored. */
-static uint32_t disabled_mask(void) {
-    const char *e = getenv("TN_CPU_DISABLE");
-    uint32_t m = 0;
-    while (e && *e) {
-        char tok[24], name[24];
-        e = norm_name(e, tok, (int)sizeof(tok));
-        if (*e == ',') e++;
-        for (int i = 0; i < TN_ISA_COUNT; i++) {
-            (void)norm_name(k_names[i], name, (int)sizeof(name));
-            if (strcmp(tok, name) == 0) m |= 1u << i;
-        }
-    }
-    return m;
-}
-
 uint32_t tn_isa_cpu(void) {
-    uint32_t m = cpuid_mask() & ~disabled_mask();
+    uint32_t m = cpuid_mask() & ~tn_isa_disabled();
     /* A feature goes with what it extends, as a disabled one would on a
      * real CPU: no AVX, no AVX2; no AVX2, no AVX-512. */
     if (!(m & TN_ISA_AVX)) m &= ~(uint32_t)(ISA_NEEDS_YMM | ISA_AVX512_ALL);

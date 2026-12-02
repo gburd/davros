@@ -7,10 +7,12 @@
  *
  * The matmul and activation kernels below are called straight from the
  * forward pass, not through simd_dispatch's function pointers, and pick
- * their SIMD path at compile time (TN_HAS_AVX2, TN_HAS_AVX512).  A
- * -march=native build compiles them once, for its own CPU.  The portable
- * build compiles each of their TUs three times: at the baseline (DIST_MARCH,
- * x86-64-v2), with -mavx2 -mfma -mf16c, and with the AVX-512 flags as well.
+ * their SIMD path at compile time (TN_HAS_AVX2, TN_HAS_AVX512,
+ * TN_HAS_ARM_DOTPROD).  A -march=native build compiles them once, for its
+ * own CPU.  The portable build compiles each of their TUs once per copy: on
+ * x86-64 three times, at the baseline (DIST_MARCH, x86-64-v2), with -mavx2
+ * -mfma -mf16c, and with the AVX-512 flags as well; on AArch64 twice, at
+ * the baseline (armv8-a) and with the dotprod extension (armv8-a+dotprod).
  * Each copy renames every external function of those TUs (this header,
  * forced in with -include and TN_KERNEL_COPY = 1, 2 or 3), so the copies
  * link side by side, and math/kernel_dispatch.c defines the public names:
@@ -23,13 +25,14 @@
  * into the baseline copy only (see TN_KERNEL_OWNS_DATA).
  */
 
-/* The copy the kernels run: TN_KCOPY_BASE, _AVX2 or _AVX512 in the portable
- * build, chosen once before main; 0 in a build with one copy. */
-enum { TN_KCOPY_BASE = 1, TN_KCOPY_AVX2 = 2, TN_KCOPY_AVX512 = 3 };
+/* The copy the kernels run: TN_KCOPY_BASE, _AVX2 or _AVX512 (x86-64), or
+ * TN_KCOPY_BASE or _DOTPROD (AArch64) in the portable build, chosen once
+ * before main; 0 in a build with one copy. */
+enum { TN_KCOPY_BASE = 1, TN_KCOPY_AVX2 = 2, TN_KCOPY_AVX512 = 3, TN_KCOPY_DOTPROD = 2 };
 int tn_kernel_copy_level(void);
 
-/* "AVX-512", "AVX2" or "baseline" in the portable build; "native" (one
- * copy, built for the build's flags) otherwise. */
+/* "AVX-512", "AVX2", "dotprod" or "baseline" in the portable build;
+ * "native" (one copy, built for the build's flags) otherwise. */
 const char *tn_kernel_copy_name(void);
 
 /* True in a build without copies, and in the baseline copy: the one TU
@@ -43,12 +46,14 @@ const char *tn_kernel_copy_name(void);
 #if defined(TN_KERNEL_COPY)
 #if TN_KERNEL_COPY == 1
 #define TN_KERNEL_TAG base
+#elif TN_KERNEL_COPY == 2 && defined(__aarch64__)
+#define TN_KERNEL_TAG dotprod
 #elif TN_KERNEL_COPY == 2
 #define TN_KERNEL_TAG avx2
-#elif TN_KERNEL_COPY == 3
+#elif TN_KERNEL_COPY == 3 && !defined(__aarch64__)
 #define TN_KERNEL_TAG avx512
 #else
-#error "TN_KERNEL_COPY must be 1 (baseline), 2 (AVX2) or 3 (AVX-512)"
+#error "TN_KERNEL_COPY must be 1 (baseline), 2 (AVX2 or dotprod) or 3 (AVX-512)"
 #endif
 #define TN_KCOPY__(name, tag) name##__##tag
 #define TN_KCOPY_(name, tag) TN_KCOPY__(name, tag)

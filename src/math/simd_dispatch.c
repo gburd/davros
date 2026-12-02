@@ -20,6 +20,13 @@
  * This file contains no intrinsics, so redefining the macros cannot cause the
  * compiler to emit AVX/AVX-512 instructions.
  */
+/* The AArch64 portable build: the dotprod kernel TU is built with the
+ * dotprod extension, this one at the armv8-a baseline (cpu->arm_dotprod
+ * gates the call). */
+#ifdef TN_FORCE_DISPATCH_DOTPROD
+#undef  TN_HAS_ARM_DOTPROD
+#define TN_HAS_ARM_DOTPROD 1
+#endif
 #ifdef TN_FORCE_DISPATCH_ALL
 #undef  TN_HAS_AVX2
 #define TN_HAS_AVX2 1

@@ -44,7 +44,7 @@ option(ENABLE_AVX512 "Enable AVX-512 SIMD kernels"  ${DEFAULT_AVX512})
 # simd_dispatch, plus static libstdc++/libgcc. The Makefile remains canonical
 # for releases; this keeps CMake in sync (config rule). OFF by default so the
 # security-audit CI (plain cmake) is unaffected.
-option(DAVROS_DIST "Portable x86-64 distribution build (static libstdc++, runtime SIMD dispatch)" OFF)
+option(DAVROS_DIST "Portable x86-64 or AArch64 build (static libstdc++, runtime SIMD dispatch)" OFF)
 
 # Version string baked into the binary (parity with the Makefile). main.c
 # stringifies it; falls back to "dev" when git is unavailable.
@@ -191,6 +191,8 @@ if(MSVC)
     target_compile_options(xtc PRIVATE $<$<COMPILE_LANGUAGE:C>:/W3>)
     # advapi32 for the security descriptor xtc_fs_mkdir_mode builds (libxtc 2.4).
     target_link_libraries(xtc PUBLIC ws2_32 ntdll dbghelp advapi32)
+elseif(DAVROS_DIST AND CMAKE_SYSTEM_PROCESSOR MATCHES "(aarch64|arm64)")
+    davros_add_libxtc(xtc "-O2 -march=armv8-a -mtune=neoverse-n1")
 elseif(DAVROS_DIST)
     davros_add_libxtc(xtc "-O2 -march=x86-64-v2 -mtune=generic")
 else()
@@ -243,7 +245,10 @@ else()
     if(ENABLE_NEON AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "(aarch64|ARM64|arm64)")
         set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mfpu=neon")
     endif()
-    if(DAVROS_DIST)
+    if(DAVROS_DIST AND CMAKE_SYSTEM_PROCESSOR MATCHES "(aarch64|arm64)")
+        set(CMAKE_C_FLAGS_RELEASE
+            "-O3 -march=armv8-a -mtune=neoverse-n1 -DNDEBUG -D_FORTIFY_SOURCE=2")
+    elseif(DAVROS_DIST)
         set(CMAKE_C_FLAGS_RELEASE "-O3 -march=x86-64-v2 -mtune=generic -DNDEBUG -D_FORTIFY_SOURCE=2")
     endif()
 endif()
@@ -795,12 +800,23 @@ set(DAVROS_KERNEL_SRCS
     src/math/matmul_nvfp4.c src/math/matmul_iq2xxs.c src/math/matmul_kq.c src/math/matmul_trellis.c
     src/quant/rht.c src/quant/trellis_enc.c src/quant/trellis_ldlq.c)
 set(DAVROS_KCOPY_OBJS "")
-if(DAVROS_DIST AND NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64)")
+set(DAVROS_KCOPY_ARM OFF)
+if(DAVROS_DIST AND NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "(aarch64|arm64)" AND NOT APPLE)
+    set(DAVROS_KCOPY_ARM ON)
+endif()
+if(DAVROS_DIST AND NOT MSVC AND
+   (DAVROS_KCOPY_ARM OR CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64)"))
     list(REMOVE_ITEM SOURCES ${DAVROS_KERNEL_SRCS})
     set(DAVROS_KCOPY_ISA_1 "")
-    set(DAVROS_KCOPY_ISA_2 -mavx2 -mfma -mf16c)
-    set(DAVROS_KCOPY_ISA_3 -mavx2 -mfma -mf16c -mavx512f -mavx512bw -mavx512vl -mavx512dq)
-    foreach(KC 1 2 3)
+    if(DAVROS_KCOPY_ARM)
+        set(DAVROS_KCOPY_ISA_2 -march=armv8-a+dotprod)
+        set(DAVROS_KCOPY_LIST 1 2)
+    else()
+        set(DAVROS_KCOPY_ISA_2 -mavx2 -mfma -mf16c)
+        set(DAVROS_KCOPY_ISA_3 -mavx2 -mfma -mf16c -mavx512f -mavx512bw -mavx512vl -mavx512dq)
+        set(DAVROS_KCOPY_LIST 1 2 3)
+    endif()
+    foreach(KC ${DAVROS_KCOPY_LIST})
         add_library(davros_kcopy${KC} OBJECT ${DAVROS_KERNEL_SRCS})
         target_link_libraries(davros_kcopy${KC} PRIVATE xtc)
         target_compile_definitions(davros_kcopy${KC} PRIVATE TN_KERNEL_COPY=${KC})
@@ -873,8 +889,16 @@ endif()
 # Portable multiversioning (mirrors the Makefile `dist` per-file ISA rules):
 # each SIMD kernel TU carries its own ISA; simd_dispatch.c stays at the baseline
 # but forces all runtime branches present; the binary statically links the C++
-# runtime so only libc/libm are needed at run time.
-if(DAVROS_DIST AND NOT MSVC)
+# runtime so only libc/libm are needed at run time.  On Linux AArch64 the
+# ternary dotprod kernel is built with the extension and the dispatcher and
+# banner see it (cpu->arm_dotprod gates the call).
+if(DAVROS_KCOPY_ARM)
+    set_source_files_properties(src/math/ternary_matmul_packed_dotprod.c PROPERTIES
+        COMPILE_OPTIONS "-march=armv8-a+dotprod")
+    set_source_files_properties(src/math/simd_dispatch.c src/math/cpu_features.c PROPERTIES
+        COMPILE_DEFINITIONS "TN_FORCE_DISPATCH_DOTPROD")
+    target_link_options(davros PRIVATE -static-libstdc++ -static-libgcc)
+elseif(DAVROS_DIST AND NOT MSVC)
     set(DAVROS_AVX2_SRCS
         src/math/ternary_matmul_avx2.c src/math/ternary_matmul_packed_avx2.c
         src/math/elementwise_avx2.c src/math/rmsnorm_avx2.c src/math/softmax_avx2.c

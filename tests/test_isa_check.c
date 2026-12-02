@@ -76,8 +76,22 @@ static void test_features_masked(void) {
 }
 #endif
 
+#if TN_ARCH_ARM
+/* As test_features_masked: TN_CPU_DISABLE=dotprod takes the dotprod kernels
+ * away on any AArch64 CPU, which the portable build's copy choice follows. */
+static void test_dotprod_masked(void) {
+    setenv("TN_CPU_DISABLE", "dotprod", 1);
+    TEST_ASSERT(tn_isa_disabled() == TN_ISA_DOTPROD, "TN_CPU_DISABLE names DOTPROD");
+    TEST_ASSERT(!tn_cpu_features_detect()->arm_dotprod, "with dotprod off, no dotprod kernels");
+    unsetenv("TN_CPU_DISABLE");
+}
+#endif
+
 int main(void) {
     printf("=== core/isa_check ===\n");
+#if TN_ARCH_ARM
+    RUN_TEST(test_dotprod_masked);
+#endif
 #if TN_ARCH_X86
     RUN_TEST(test_features_masked);
     RUN_TEST(test_disable_fires);

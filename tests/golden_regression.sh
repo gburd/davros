@@ -134,17 +134,21 @@ else
 fi
 
 echo "--- the portable build's kernel copies (make dist): each one answers ---"
-# A dist binary has three copies of the model kernels and runs the one for
-# the CPU; TN_CPU_DISABLE steps it down to the AVX2 copy and the baseline.
+# A dist binary has three copies of the model kernels on x86-64 (two on
+# AArch64) and runs the one for the CPU; TN_CPU_DISABLE steps it down to the
+# AVX2 copy and the baseline (on AArch64, the baseline).
+# TN_CPU_DISABLE=none (no such feature) disables nothing.
 copy=$($BIN --version 2>/dev/null | sed -n 's/^Model kernels: //p')
+offs="none avx512f avx2"
+[ "$(uname -m)" = aarch64 ] && offs="none dotprod"
 case "$copy" in
-baseline|AVX2|AVX-512)
-    for off in "" avx512f avx2; do
+baseline|AVX2|AVX-512|dotprod)
+    for off in $offs; do
         got=$(TN_CPU_DISABLE="$off" $BIN --version 2>/dev/null | sed -n 's/^Model kernels: //p')
         out=$(TN_CPU_DISABLE="$off" run_once "auto" "4" "The capital of France is" "")
         check_contains "kernel copy $got (TN_CPU_DISABLE=$off)" "$out" "Paris"
         case "$off:$got" in
-        avx2:baseline|avx512f:AVX2|avx512f:baseline|:*) ;;
+        avx2:baseline|avx512f:AVX2|avx512f:baseline|dotprod:baseline|none:*) ;;
         *) echo "  [FAIL] TN_CPU_DISABLE=$off left the $got copy"; n_fail=$((n_fail + 1));;
         esac
     done;;

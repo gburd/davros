@@ -7,11 +7,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "core/isa_check.h"
 
 /* ── x86-64 CPUID detection ───────────────────────────────────────────────── */
 #if TN_ARCH_X86
 #include "core/x86_cpuid.h"
-#include "core/isa_check.h"
 
 /*
  * CPUID leaf/sub-leaf/register/bit positions for each feature:
@@ -326,6 +326,7 @@ const TnCpuFeatures *tn_cpu_features_detect(void) {
 #  elif TN_WIN32
     detect_arm_windows(&g_features);
 #  endif
+    if (tn_isa_disabled() & TN_ISA_DOTPROD) g_features.arm_dotprod = false;
 #endif
 
 #if TN_ARCH_RISCV && defined(__linux__)
@@ -348,6 +349,11 @@ const TnCpuFeatures *tn_cpu_features_detect(void) {
  * portable build compiles them per file and says so with
  * TN_FORCE_DISPATCH_ALL, as it does for simd_dispatch.c, which picks the
  * tier this name reports. */
+#if defined(TN_FORCE_DISPATCH_DOTPROD)
+#  define CPUF_DOTPROD_BUILT 1
+#else
+#  define CPUF_DOTPROD_BUILT TN_HAS_ARM_DOTPROD
+#endif
 #if defined(TN_FORCE_DISPATCH_ALL)
 #  define CPUF_AVX512VNNI_BUILT 1
 #  define CPUF_AVXVNNI_BUILT 1
@@ -368,8 +374,9 @@ const char *tn_cpu_best_backend_name(const TnCpuFeatures *f) {
     if (f->avx2 && CPUF_AVX2_BUILT)             return "AVX2";
 
     /* ARM priority: DOTPROD > NEON > Scalar. The dotprod kernels exist only
-     * when the compiler targets it (MSVC has no flag for it). */
-    if (f->arm_dotprod && TN_HAS_ARM_DOTPROD) return "NEON+dotprod";
+     * when the compiler targets it (MSVC has no flag for it), or in the
+     * portable build, which compiles them per file. */
+    if (f->arm_dotprod && CPUF_DOTPROD_BUILT) return "NEON+dotprod";
     if (f->neon)        return "NEON";
 
     if (f->rvv)         return "RVV";

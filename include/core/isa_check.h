@@ -42,12 +42,18 @@ enum {
     TN_ISA_AVX512BF16 = 1u << 18,
     TN_ISA_AVX512FP16 = 1u << 19,
     TN_ISA_AVXVNNI = 1u << 20,
-    TN_ISA_COUNT = 21
+    TN_ISA_DOTPROD = 1u << 21,   /* AArch64 SDOT/UDOT: TN_CPU_DISABLE only (tn_isa_disabled) */
+    TN_ISA_COUNT = 22
 };
 
 /* The features the CPU has (CPUID and the OS's XCR0 register state), less
  * those TN_CPU_DISABLE names.  0 off x86. */
 uint32_t tn_isa_cpu(void);
+
+/* The features TN_CPU_DISABLE names, on any architecture.  tn_isa_cpu()
+ * leaves them out on x86; on AArch64 tn_cpu_features_detect() drops dotprod
+ * when it names DOTPROD. */
+uint32_t tn_isa_disabled(void);
 
 /* The features some code in this binary was compiled to use without asking
  * the CPU first (from the compilers' predefined macros).  0 off x86. */
