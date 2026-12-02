@@ -667,6 +667,10 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
         if (why) return why;
     }
     if (host && !(mc && mc->is_moe)) return "the host runs only routed-expert FFNs";
+    /* Qwen2-MoE's shared-expert gate runs with the host's FFN only. */
+    for (int l = 0; w->moe_shared_gate && l < cfg->n_layers; l++)
+        if (w->moe_shared_gate[l] && !(host && host[l]))
+            return "a gated shared expert (Qwen2-MoE) runs on the host only (--cpu-moe)";
 #if defined(DAVROS_HIP)
     /* Not run on an AMD GPU yet (none in reach), as tensor parallel. */
     if (host) return "the MoE split (--cpu-moe) is not tested on HIP yet";

@@ -1330,6 +1330,7 @@ static void supported_refusals(void) {
         "an FFN-norm bias (StarCoder2)",
         "a residual scale (Granite)", "a logit scale",
         "a QK-norm over all heads (OLMo 2)",
+        "a shared expert's gate (Qwen2-MoE)",
     };
     for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
         Config c = c0;
@@ -1348,6 +1349,7 @@ static void supported_refusals(void) {
         case 10: c.residual_scale = 0.22f; break;
         case 11: c.logit_scale = 0.25f; break;
         case 12: c.qk_norm_full = 1; break;
+        case 13: w.moe_shared_gate = sr_biases; break;
         default: break;
         }
         why = cu_model_supported(&c, &w, &mc);

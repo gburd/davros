@@ -886,10 +886,11 @@ static void supported_refusals(void) {
         "an FFN-norm bias (StarCoder2)",
         "a residual scale (Granite)", "a logit scale",
         "a QK-norm over all heads (OLMo 2)",
+        "a shared expert's gate (Qwen2-MoE)",
     };
     for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
         Config c = c0;
-        const int routed = i >= 17 && i <= 24;
+        const int routed = (i >= 17 && i <= 24) || i == 38;
         TransformerWeights w = routed ? wm : w0;
         MoEConfig m = routed ? moe : mc;
         switch (i) {
@@ -931,6 +932,7 @@ static void supported_refusals(void) {
         case 35: c.residual_scale = 0.22f; break;
         case 36: c.logit_scale = 0.25f; break;
         case 37: c.qk_norm_full = 1; break;
+        case 38: w.moe_shared_gate = sr_biases; break;
         default: break;
         }
         char msg[160];

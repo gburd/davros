@@ -362,6 +362,9 @@ static const char *moe_supported(const Config *cfg, const TransformerWeights *w,
             (w->moe_b1 && w->moe_b1[l]) || (w->moe_b2 && w->moe_b2[l]) ||
             (w->moe_b3 && w->moe_b3[l]))
             return "router and expert biases are not on the GPU path yet";
+    for (int l = 0; l < cfg->n_layers; l++)
+        if (w->moe_shared_gate && w->moe_shared_gate[l])
+            return "a gated shared expert (Qwen2-MoE) is not on the GPU path yet";
     if (!w->has_expert_quant || !w->moe_gate_w || !w->expert_w13_quant_per_layer || !w->expert_w2_quant_per_layer)
         return "experts not in the GGUF stacked layout";
     if (mc->expert_hidden_dim % 32) return "expert width not a multiple of 32";

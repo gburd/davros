@@ -206,6 +206,11 @@ typedef struct {
     float   *moe_shared_s1;      /* [n_layers] shared w1 scale               */
     float   *moe_shared_s2;      /* [n_layers] shared w2 scale               */
     float   *moe_shared_s3;      /* [n_layers] shared w3 scale               */
+    /* Qwen2-MoE (2026-12-02): the shared expert's output scaled by
+     * sigmoid(moe_shared_gate[l] . x), x the FFN's normed input; [n_layers]
+     * pointers to dim F32 values into the mmap, NULL entries (or the array
+     * NULL) for an ungated shared expert. */
+    float  **moe_shared_gate;
 
     /* Phase 17.6: MLA (Multi-head Latent Attention) weight pointers.
      * All NULL for non-MLA models — zero memory overhead.

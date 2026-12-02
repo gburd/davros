@@ -57,9 +57,10 @@ TernaryError moe_weights_alloc(TransformerWeights *w, const Config *cfg,
         w->moe_shared_s1 = (float  *)calloc(nl, sizeof(float));
         w->moe_shared_s2 = (float  *)calloc(nl, sizeof(float));
         w->moe_shared_s3 = (float  *)calloc(nl, sizeof(float));
+        w->moe_shared_gate = (float **)calloc(nl, sizeof(float *));
 
         if (!w->moe_shared_w1 || !w->moe_shared_w2 || !w->moe_shared_w3 ||
-            !w->moe_shared_s1 || !w->moe_shared_s2 || !w->moe_shared_s3) {
+            !w->moe_shared_s1 || !w->moe_shared_s2 || !w->moe_shared_s3 || !w->moe_shared_gate) {
             moe_weights_free(w, mc);
             return TN_ERR_OOM;
         }
@@ -154,6 +155,7 @@ void moe_weights_free(TransformerWeights *w, const MoEConfig *mc) {
     if (w->moe_shared_s1) { free(w->moe_shared_s1); w->moe_shared_s1 = NULL; }
     if (w->moe_shared_s2) { free(w->moe_shared_s2); w->moe_shared_s2 = NULL; }
     if (w->moe_shared_s3) { free(w->moe_shared_s3); w->moe_shared_s3 = NULL; }
+    free(w->moe_shared_gate); w->moe_shared_gate = NULL;
 
     /* MLA weight pointer arrays (data is mmap'd; only free the pointer arrays) */
     if (w->mla_wq)    { free(w->mla_wq);    w->mla_wq    = NULL; }

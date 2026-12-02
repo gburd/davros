@@ -22,6 +22,7 @@
 
 #include <xtc_sync.h>
 #include <stdatomic.h>
+#include <math.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -198,6 +199,17 @@ static const float *expert_bias(float *const *b, int l, int e, int n) {
 /* The router options of one layer: the model's gating, norm and scale,
  * the layer's selection bias (DeepSeek-V3 exp_probs_b) and router bias
  * (GPT-OSS), and the expert groups. */
+/* The shared expert's weight for the normed row x: 1, or Qwen2-MoE's
+ * sigmoid(moe_shared_gate . x) (llama.cpp qwen2moe.cpp). */
+static float shared_expert_weight(const TransformerWeights *w, int layer, const float *x,
+                                  int dim) {
+    const float *g = w->moe_shared_gate ? w->moe_shared_gate[layer] : NULL;
+    if (!g) return 1.0f;
+    double d = 0.0;
+    for (int i = 0; i < dim; i++) d += (double)g[i] * x[i];
+    return (float)(1.0 / (1.0 + exp(-d)));
+}
+
 static MoERouterOpts layer_router_opts(const TransformerWeights *w, const MoEConfig *mc,
                                        int layer) {
     MoERouterOpts o = { mc->expert_gating_func, mc->expert_weights_norm,
@@ -294,7 +306,8 @@ static void moe_fused_try(RunState *s, const TransformerWeights *w,
                              w->shared_w1_type_per_layer[layer],
                              w->shared_w3_type_per_layer[layer],
                              w->shared_w2_type_per_layer[layer],
-                             mc->shared_expert_hidden_dim, 1.0f, NULL, NULL, NULL };
+                             mc->shared_expert_hidden_dim,
+                             shared_expert_weight(w, layer, s->xb, dim), NULL, NULL, NULL };
         if (moe_experts_job_ok(&j, dim)) { jobs[nj++] = j; shared = 1; }
     }
     if (nj == 0) return;
@@ -437,7 +450,7 @@ int moe_ffn_forward_rows(SpecBatchScratch *sb, int n_rows, const TransformerWeig
         float *wk = wgt + (size_t)k * n_pick;
         moe_router_select(logits + (size_t)k * ne, pk, wk, ne, top_k, &ropts);
         pk[top_k] = shared ? ne : -1;   /* the shared expert, last as in moe_fused_try */
-        wk[top_k] = 1.0f;
+        wk[top_k] = shared ? shared_expert_weight(w, layer, sb->xb + (size_t)k * dim, dim) : 1.0f;
         for (int i = 0; i < top_k; i++) if (pk[i] >= 0 && pk[i] < ne) used[pk[i]] = 1;
     }
     if (t_step) tn_step_timing_add(TN_STEP_15_MOE_ROUTING, tn_step_timing_now_ns() - t_step);
@@ -935,7 +948,7 @@ TernaryError moe_ffn_forward(RunState              *s,
                                     (const float *)w->moe_shared_w2[layer],
                                     shdim, dim, tp);
 
-        tn_vec_saxpy(s->xb2, 1.0f, s->q, dim);
+        tn_vec_saxpy(s->xb2, shared_expert_weight(w, layer, s->xb, dim), s->q, dim);
         if (t_step) {
             tn_step_timing_add(TN_STEP_17_SHARED_EXPERT,
                                tn_step_timing_now_ns() - t_step);

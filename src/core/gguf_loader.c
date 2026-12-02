@@ -294,7 +294,7 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
  * Qwen2 biases and Qwen3 QK-norm, the BitNet ReLU² branch, and the README
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
-    "llama", "llama4", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba",
+    "llama", "llama4", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba",
     "nemotron_h_moe", "gemma2", "gemma3", "phi2", "phi3", "phimoe", "gpt-oss", "smollm3",
     "starcoder2", "granite", "granitemoe", "olmo2", "olmoe", "minimax-m2", "falcon", "command-r",
     "cohere2",
@@ -349,6 +349,7 @@ static int arch_is_encoder(const char *arch) {
 /* Architectures loaded by the generic dense path of weights_from_gguf(). */
 static int arch_uses_generic_loader(const char *arch) {
     return strcmp(arch, "llama") == 0 || strcmp(arch, "qwen2") == 0 ||
+           strcmp(arch, "qwen2moe") == 0 ||
            strcmp(arch, "qwen3") == 0 || strncmp(arch, "bitnet", 6) == 0 ||
            strcmp(arch, "starcoder2") == 0 || arch_wide_attention(arch);
 }
@@ -405,14 +406,16 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
         strcmp(arch, "llama") != 0 && strcmp(arch, "nemotron_h_moe") != 0 &&
         strcmp(arch, "gpt-oss") != 0 && strcmp(arch, "llama4") != 0 &&
         strcmp(arch, "olmoe") != 0 && strcmp(arch, "granitemoe") != 0 &&
-        strcmp(arch, "phimoe") != 0 && strcmp(arch, "minimax-m2") != 0) {
+        strcmp(arch, "phimoe") != 0 && strcmp(arch, "minimax-m2") != 0 &&
+        strcmp(arch, "qwen2moe") != 0) {
         char k[128];
         snprintf(k, sizeof(k), "%s.expert_count", arch);
         if (gguf_meta_u32(hdr, k, 0) > 0 || gguf_find_tensor(hdr, "blk.0.ffn_gate_inp.weight") ||
             gguf_find_tensor(hdr, "blk.0.ffn_up_exps.weight"))
             return arch_refuse(arch, "mixture-of-experts layers are only supported for llama "
                                      "(Mixtral), llama4, olmoe, granitemoe, phimoe, "
-                                     "minimax-m2, deepseek2, qwen3moe and nemotron_h_moe");
+                                     "minimax-m2, qwen2moe, deepseek2, qwen3moe and "
+                                     "nemotron_h_moe");
     }
     /* DeepSeek: the split layout of current conversions (key_length_mla,
      * attn_k_b / attn_v_b, optional query LoRA) runs the absorbed MLA; the
@@ -728,6 +731,14 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
      * the encoder's, then the decision head's 4 x dim. */
     if (strcmp(arch, "modern-bert") == 0 && gguf_meta_array_count(hdr, ffn_key) > 0)
         cfg->hidden_dim = meta_array_max(hdr, ffn_key);
+    /* Qwen2-57B-A14B's shared expert (20480) is wider than its
+     * feed_forward_length (18944): the FFN buffers take the wider. */
+    if (strcmp(arch, "qwen2moe") == 0) {
+        char sk[128];
+        snprintf(sk, sizeof(sk), "%s.expert_shared_feed_forward_length", arch);
+        const int shff = (int)gguf_meta_u32(hdr, sk, 0);
+        if (shff > cfg->hidden_dim) cfg->hidden_dim = shff;
+    }
     if (strcmp(arch, "mamba") == 0) {
         char ik[128];
         snprintf(ik, sizeof(ik), "%s.ssm.inner_size", arch);
@@ -1140,13 +1151,27 @@ static TernaryError qwen35_shape_check(const GGUFHeader *hdr, const MoEConfig *m
 #define MLA_MAX_HEADS 1024
 #define MLA_MAX_HEADS_WIDTH (1u << 24)
 
+/* OLMoE and Qwen2-MoE weight the top-k without renormalizing them, as
+ * llama.cpp's graphs do whatever the file says: a file asking for
+ * expert_weights_norm is refused rather than run without it. */
+static TernaryError moe_norm_refused(const GGUFHeader *hdr) {
+    fprintf(stderr, "[gguf_loader] %s: expert_weights_norm true is not supported for this "
+                    "architecture\n", hdr->arch);
+    return TN_ERR_UNSUPPORTED;
+}
+
 static TernaryError moe_shape_check(const GGUFHeader *hdr, const MoEConfig *mc) {
     char k[128];
 #define MV(suffix, def) (snprintf(k, sizeof(k), "%s." suffix, hdr->arch), \
                          (uint64_t)gguf_meta_u32(hdr, k, (def)))
-    const uint64_t dim = MV("embedding_length", 0), hid = MV("feed_forward_length", 0);
+    const uint64_t dim = MV("embedding_length", 0), ff = MV("feed_forward_length", 0);
     const uint64_t heads = MV("attention.head_count", 0);
     const uint64_t kv = MV("attention.head_count_kv", (uint32_t)heads);
+    /* The FFN buffers' width (config_from_gguf): Qwen2-MoE's is the wider
+     * of feed_forward_length and the shared expert's. */
+    const uint64_t shff = strcmp(hdr->arch, "qwen2moe") == 0
+                        ? MV("expert_shared_feed_forward_length", 0) : 0;
+    const uint64_t hid = shff > ff ? shff : ff;
 #undef MV
     const uint64_t eh = (uint64_t)(mc->expert_hidden_dim > 0 ? mc->expert_hidden_dim : 0);
     const uint64_t sh = mc->n_shared_experts <= 0 ? 0
@@ -1247,12 +1272,16 @@ static TernaryError generic_moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
     mc->num_experts         = (int)gguf_meta_u32(hdr, MK("expert_count"), 0);
     mc->num_experts_per_tok = (int)gguf_meta_u32(hdr, MK("expert_used_count"), 0);
     uint32_t ff             = gguf_meta_u32(hdr, MK("feed_forward_length"), 0);
-    mc->expert_hidden_dim   = (int)gguf_meta_u32(hdr, MK("expert_feed_forward_length"), ff);
+    /* Qwen2-MoE files without the key size an expert as feed_forward_length
+     * over expert_used_count (llama.cpp qwen2moe.cpp load_arch_tensors). */
+    const uint32_t ff_exp = strcmp(hdr->arch, "qwen2moe") == 0 && mc->num_experts_per_tok > 0
+                          ? ff / (uint32_t)mc->num_experts_per_tok : ff;
+    mc->expert_hidden_dim   = (int)gguf_meta_u32(hdr, MK("expert_feed_forward_length"), ff_exp);
     uint32_t gating         = gguf_meta_u32(hdr, MK("expert_gating_func"), 0);
     const int minimax = strcmp(hdr->arch, "minimax-m2") == 0;
     if (gating != 0 && gating != MOE_GATING_SOFTMAX && !(minimax && gating == MOE_GATING_SIGMOID))
         why = "expert_gating_func other than softmax (1) is not supported for this architecture";
-    else if (strcmp(hdr->arch, "granitemoe") != 0 &&
+    else if (strcmp(hdr->arch, "granitemoe") != 0 && strcmp(hdr->arch, "qwen2moe") != 0 &&
              (gguf_meta_u32(hdr, MK("expert_shared_count"), 0) > 0 ||
               gguf_find_tensor(hdr, "blk.0.ffn_up_shexp.weight")))
         why = "shared experts are not supported for this architecture";
@@ -1292,6 +1321,23 @@ static TernaryError generic_moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
             mc->shared_expert_hidden_dim = (int)shff;
         }
     }
+    if (strcmp(hdr->arch, "qwen2moe") == 0) {
+        /* llama.cpp qwen2moe.cpp: softmax top-k, not renormalized, times
+         * expert_weights_scale when given, and in every layer a shared
+         * SwiGLU expert of expert_shared_feed_forward_length rows
+         * (feed_forward_length when absent) scaled by
+         * sigmoid(ffn_gate_inp_shexp . x). */
+        moe_config_read_gating(mc, hdr, MOE_GATING_SOFTMAX, 0);
+        if (mc->expert_weights_norm) return moe_norm_refused(hdr);
+        snprintf(k, sizeof(k), "%s.feed_forward_length", hdr->arch);
+        const uint32_t ff = gguf_meta_u32(hdr, k, 0);
+        snprintf(k, sizeof(k), "%s.expert_shared_feed_forward_length", hdr->arch);
+        mc->n_shared_experts = 1;
+        mc->shared_expert_hidden_dim = (int)gguf_meta_u32(hdr, k, ff);
+        mc->first_k_dense_replace = 0;
+        mc->is_moe = true;
+        return moe_shape_check(hdr, mc);
+    }
     if (strcmp(hdr->arch, "minimax-m2") == 0) {
         /* llama.cpp minimax-m2.cpp: DeepSeek-V3's routing: the gating of
          * expert_gating_func (sigmoid in the published files), the top-k
@@ -1308,8 +1354,7 @@ static TernaryError generic_moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
          * probabilities as they are (norm_w false), times
          * expert_weights_scale when the file has one. */
         moe_config_read_gating(mc, hdr, MOE_GATING_SOFTMAX, 0);
-        mc->expert_gating_func = MOE_GATING_SOFTMAX;
-        mc->expert_weights_norm = 0;
+        if (mc->expert_weights_norm) return moe_norm_refused(hdr);
         mc->first_k_dense_replace = 0;
         mc->is_moe = true;
         return moe_shape_check(hdr, mc);
@@ -3881,6 +3926,11 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             if (strcmp(hdr->arch, "phimoe") == 0) {
                 w->bo[l] = f32_exact(hdr, name_with(name_buf, l, "attn_output.bias"), (size_t)dim);
                 if (!w->bo[l]) return TN_ERR_INVALID_WEIGHTS;
+            }
+            if (strcmp(hdr->arch, "qwen2moe") == 0) {   /* the shared expert's gate */
+                w->moe_shared_gate[l] = f32_exact(hdr, name_with(name_buf, l,
+                                                  "ffn_gate_inp_shexp.weight"), (size_t)dim);
+                if (!w->moe_shared_gate[l]) return TN_ERR_INVALID_WEIGHTS;
             }
             if (strcmp(hdr->arch, "minimax-m2") == 0) {   /* the selection bias */
                 w->moe_probs_b[l] = f32_exact(hdr, name_with(name_buf, l, "exp_probs_b.bias"),

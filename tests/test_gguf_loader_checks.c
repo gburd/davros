@@ -565,6 +565,19 @@ static void test_mixtral_unsupported_refused(void) {
     TEST_ASSERT(load(h, &L) == TN_ERR_UNSUPPORTED, "per-expert tensors refused");
     unload(&L, h);
 
+    /* OLMoE and Qwen2-MoE do not renormalize their picks: a file asking
+     * for it is refused, not run without it. */
+    static const char *const no_norm[2] = { "olmoe", "qwen2moe" };
+    for (int i = 0; i < 2; i++) {
+        h = build_moe_arch(no_norm[i], 4, 2);
+        meta_arch_u32(h, "expert_weights_norm", 1);
+        char msg[96], why[512];
+        snprintf(msg, sizeof(msg), "%s with expert_weights_norm true refused", no_norm[i]);
+        TernaryError e = load_capture(h, &L, why, sizeof(why));
+        TEST_ASSERT(e == TN_ERR_UNSUPPORTED && strstr(why, "expert_weights_norm") != NULL, msg);
+        unload(&L, h);
+    }
+
     h = build_mixtral(4, 2);
     find_mut(h, "blk.0.ffn_gate_inp.weight")->dims[1] = 2;   /* 2 router rows for 4 experts */
     TEST_ASSERT(load(h, &L) == TN_ERR_INVALID_WEIGHTS, "router with too few rows refused");
@@ -781,7 +794,7 @@ static void ref_moe_ffn(GGUFHeader *h, const float *xb, float *out) {
     snprintf(kk, sizeof(kk), "%s.expert_used_count", h->arch);
     const int k = (int)gguf_meta_u32(h, kk, 0);
     float p[MAXE], mx = -1e30f, sum = 0.0f, wsum = 0.0f;
-    float ga[FF], up[FF], tmp[64];
+    float ga[2 * FF], up[2 * FF], tmp[64];
     int pick[MAXE], taken[MAXE] = { 0 };
     ref_matvec(p, xb, tdata(h, "blk.0.ffn_gate_inp.weight"), D, ne);
     float sel[MAXE];
@@ -829,6 +842,23 @@ static void ref_moe_ffn(GGUFHeader *h, const float *xb, float *out) {
         for (int i = 0; i < FF; i++) ga[i] = ga[i] / (1.0f + expf(-ga[i])) * up[i];
         ref_matvec(tmp, ga, tdata(h, "blk.0.ffn_down_exps.weight") + (size_t)e * D * FF, FF, D);
         for (int i = 0; i < D; i++) out[i] += wt * tmp[i];
+    }
+    /* A shared expert of up to 2 FF rows (Qwen2-MoE: scaled by
+     * sigmoid(gate . x)). */
+    if (find_mut(h, "blk.0.ffn_up_shexp.weight")) {
+        const int sf = (int)find_mut(h, "blk.0.ffn_up_shexp.weight")->dims[1];
+        float g = 1.0f;
+        const GGUFTensor *gt = find_mut(h, "blk.0.ffn_gate_inp_shexp.weight");
+        if (gt) {
+            double d = 0.0;
+            for (int i = 0; i < D; i++) d += (double)((const float *)gt->data)[i] * xb[i];
+            g = (float)(1.0 / (1.0 + exp(-d)));
+        }
+        ref_matvec(ga, xb, tdata(h, "blk.0.ffn_gate_shexp.weight"), D, sf);
+        ref_matvec(up, xb, tdata(h, "blk.0.ffn_up_shexp.weight"), D, sf);
+        for (int i = 0; i < sf; i++) ga[i] = ga[i] / (1.0f + expf(-ga[i])) * up[i];
+        ref_matvec(tmp, ga, tdata(h, "blk.0.ffn_down_shexp.weight"), sf, D);
+        for (int i = 0; i < D; i++) out[i] += g * tmp[i];
     }
 }
 
@@ -3021,6 +3051,91 @@ static void test_granite_multipliers(void) {
     free(h);
 }
 
+/* Qwen2-MoE: the Mixtral fixture as qwen2moe with Q/K/V biases, a shared
+ * expert of sf rows scaled by sigmoid(ffn_gate_inp_shexp . x), and the
+ * routed weights not renormalized (llama.cpp qwen2moe.cpp); one token at a
+ * time and batched. Without the gate the reference differs. sf 2 FF is
+ * wider than feed_forward_length, as Qwen2-57B-A14B's 20480 against 18944. */
+static void check_qwen2moe(int sf) {
+    const int NP = 3;
+    GGUFHeader *h = build_moe_arch("qwen2moe", 4, 2);
+    meta_arch_u32(h, "expert_feed_forward_length", FF);
+    meta_arch_u32(h, "expert_shared_feed_forward_length", (uint32_t)sf);
+    tensor_f32(h, "blk.0.attn_q.bias", D, 0);
+    tensor_f32(h, "blk.0.attn_k.bias", KVH * (D / H), 0);
+    tensor_f32(h, "blk.0.attn_v.bias", KVH * (D / H), 0);
+    tensor_f32(h, "blk.0.ffn_gate_shexp.weight", D, (uint64_t)sf);
+    tensor_f32(h, "blk.0.ffn_up_shexp.weight", D, (uint64_t)sf);
+    tensor_f32(h, "blk.0.ffn_down_shexp.weight", (uint64_t)sf, D);
+    tensor_f32(h, "blk.0.ffn_gate_inp_shexp.weight", D, 0);
+    float *g = (float *)find_mut(h, "blk.0.ffn_gate_inp_shexp.weight")->data;
+    for (int i = 0; i < D; i++) g[i] = 4.0f * sinf(1.7f * (float)i);
+    /* A shared expert large enough for its gate to show in the logits. */
+    GGUFTensor *sd = find_mut(h, "blk.0.ffn_down_shexp.weight");
+    for (size_t k = 0; k < sd->size_bytes / sizeof(float); k++) ((float *)sd->data)[k] *= 40.0f;
+    Loaded L;
+    TernaryError le = load(h, &L);
+    TEST_ASSERT(le == TN_OK && weights_gguf_last_unused_count() == 0 &&
+                    L.cfg.hidden_dim == (sf > FF ? sf : FF),
+                "qwen2moe fixture loads, every tensor used, the FFN buffers the widest");
+    if (le != TN_OK) { unload(&L, h); return; }
+    float ref[V], ungated[V], maxr = 0.0f, dg = 0.0f, d1 = INFINITY, d2 = INFINITY;
+    g_ref_neox = 1;
+    g_ref_renorm = 0;
+    ref_forward(h, D / H, NP, ref);
+    GGUFTensor *gt = find_mut(h, "blk.0.ffn_gate_inp_shexp.weight");
+    snprintf(gt->name, sizeof(gt->name), "unused");
+    ref_forward(h, D / H, NP, ungated);
+    snprintf(gt->name, sizeof(gt->name), "blk.0.ffn_gate_inp_shexp.weight");
+    g_ref_neox = 0;
+    g_ref_renorm = 1;
+    for (int v = 0; v < V; v++) {
+        maxr = fmaxf(maxr, fabsf(ref[v]));
+        dg = fmaxf(dg, fabsf(ungated[v] - ref[v]));
+    }
+    TEST_ASSERT(dg > 1e-3f * maxr, "the shared expert's gate changes the reference");
+    L.cfg.seq_len = 8;
+    RunState s;
+    if (run_state_alloc_model(&s, &L.cfg, &L.mc, 8) == TN_OK) {
+        float *lg = NULL;
+        for (int pos = 0; pos < NP; pos++)
+            lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+        d1 = 0.0f;
+        for (int v = 0; lg && v < V; v++) d1 = fmaxf(d1, fabsf(lg[v] - ref[v]));
+        if (!lg) d1 = INFINITY;
+        run_state_free_model(&s, &L.cfg, &L.mc);
+    }
+    char msg[128];
+    snprintf(msg, sizeof(msg), "qwen2moe (shared %d) matches the reference (%.3g of %.3g)", sf,
+             (double)d1, (double)maxr);
+    TEST_ASSERT(maxr > 0.0f && d1 < 1e-4f * maxr, msg);
+    SpecBatchScratch sb;
+    memset(&sb, 0, sizeof(sb));
+    if (run_state_alloc_model(&s, &L.cfg, &L.mc, 8) == TN_OK &&
+        spec_batch_scratch_alloc(&sb, &L.cfg, NP) == TN_OK) {
+        int toks[3] = { 1, 2, 3 }, pos[3] = { 0, 1, 2 };
+        RunState *st[3] = { &s, &s, &s };
+        unsigned char want[3] = { 0, 0, 1 };
+        float lg[V];
+        if (transformer_forward_multi_ex(toks, pos, st, NP, want, &L.cfg, &L.w, &sb, &L.mc, NULL,
+                                         lg) == TN_OK) {
+            d2 = 0.0f;
+            for (int v = 0; v < V; v++) d2 = fmaxf(d2, fabsf(lg[v] - ref[v]));
+        }
+        run_state_free_model(&s, &L.cfg, &L.mc);
+    }
+    spec_batch_scratch_free(&sb);
+    snprintf(msg, sizeof(msg), "qwen2moe (shared %d) batched prefill matches the reference (%.3g)",
+             sf, (double)d2);
+    TEST_ASSERT(d2 < 1e-4f * maxr, msg);
+    unload(&L, h);
+}
+
+static void test_qwen2moe_matches_reference(void) {
+    check_qwen2moe(FF);
+    check_qwen2moe(2 * FF);
+}
+
 /* MiniMax-M2: the Mixtral fixture as minimax-m2 in the real model's shape
  * (heads twice dim / head_count wide, so Q is twice dim, as 6144 against
  * 3072; half of each head rotated, 4 of 8 as 64 of 128, where NEOX pairs
@@ -4664,6 +4779,7 @@ int main(void) {
     RUN_TEST(test_granitemoe_matches_reference);
     RUN_TEST(test_phimoe_matches_reference);
     RUN_TEST(test_minimax_m2_matches_reference);
+    RUN_TEST(test_qwen2moe_matches_reference);
     RUN_TEST(test_mixtral_ffn_applies_each_expert);
     RUN_TEST(test_deepseek2_widened_shared_expert);
     RUN_TEST(test_deepseek3_split_mla_matches_reference);
