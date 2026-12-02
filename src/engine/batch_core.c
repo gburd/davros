@@ -426,7 +426,8 @@ static void slot_register_blocks(BatchCore *bc, Slot *sl) {
              * prompt had cached. */
             if (i && sl->chain < 0) continue;
             int twin = kv_pool_lookup(&bc->pool, sl->chain, h, tok, key);
-            if (twin < 0) kv_pool_register(&bc->pool, sl->table[i], sl->chain, h, tok, key);
+            /* With a twin, this admits it (kv_pool_admit_second). */
+            kv_pool_register(&bc->pool, sl->table[i], sl->chain, h, tok, key);
             sl->chain = twin >= 0 ? twin : sl->table[i];
             continue;
         }
@@ -890,6 +891,8 @@ static void preempt(BatchCore *bc, int idx) {
     Slot *sl = &bc->slots[idx];
     BatchCoreJob *j = sl->job;
     slot_register_blocks(bc, sl);
+    /* The job comes back for its blocks: they age as blocks seen twice. */
+    for (int b = 0; b < sl->n_blocks; b++) kv_pool_keep(&bc->pool, sl->table[b]);
     (void)slot_free_kv(bc, sl);
     prefix_cache_reset(sl->pc);
     sl->job = NULL;
@@ -2079,6 +2082,7 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     if (bc->paged) bc->pstore = NULL;
     int ok = bc->slots && bc->logits && spec_batch_scratch_alloc(&bc->sb, cfg, rows) == TN_OK;
     if (ok && bc->paged) ok = pool_create(bc, slot0->max_seq_len) == TN_OK;
+    if (ok && bc->paged && opt->admit_second) ok = kv_pool_admit_second(&bc->pool) == 0;
     if (ok && bc->paged && pstore) {
         size_t per_block = kv_pool_bytes_per_pos(&bc->pool) * (size_t)bc->pool.block_size;
         size_t keep = cache_bytes / per_block;

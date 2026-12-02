@@ -10,6 +10,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <xtc.h>
+#include <xtc_prob.h>
 
 void kv_pool_free(KvPool *p) {
     if (!p) return;
@@ -25,6 +27,8 @@ void kv_pool_free(KvPool *p) {
     free(p->parent); free(p->parent_gen); free(p->gen);
     free(p->tokens); free(p->hnext); free(p->bucket);
     free(p->events); free(p->ev_tokens);
+    free(p->admitted);
+    xtc_bloom_destroy(p->seen);
     memset(p, 0, sizeof(*p));
 }
 
@@ -144,14 +148,17 @@ TernaryError kv_pool_create(KvPool *p, const Config *cfg, const KvPoolSpec *spec
     }
     p->head[0] = 0;
     p->tail[0] = n_blocks - 1;
-    p->head[1] = p->tail[1] = -1;
+    p->head[1] = p->tail[1] = p->head[2] = p->tail[2] = -1;
     p->n_list[0] = p->n_free = n_blocks;
     p->keep_cached = n_blocks;
     return TN_OK;
 }
 
-/* The free list block b is on (b free). */
-static int list_of(const KvPool *p, int b) { return p->cached[b] ? 1 : 0; }
+/* The free list block b is on (b free): plain, the LRU, or probation. */
+static int list_of(const KvPool *p, int b) {
+    if (!p->cached[b]) return 0;
+    return p->seen && !p->admitted[b] ? 2 : 1;
+}
 
 static void list_remove(KvPool *p, int l, int b) {
     if (p->prev[b] >= 0) p->next[p->prev[b]] = p->next[b]; else p->head[l] = p->next[b];
@@ -234,8 +241,11 @@ static void unregister(KvPool *p, int b) {
 
 int kv_pool_alloc(KvPool *p) {
     int h = p->head[0];
-    int l = h >= 0 && (p->touched[h] || p->n_list[1] <= p->keep_cached) ? 0 : 1;
-    if (p->n_list[l] == 0) l = 1 - l;
+    /* A cached block to evict comes off probation first. */
+    int cached_l = p->n_list[2] ? 2 : 1;
+    int n_cached = p->n_list[1] + p->n_list[2];
+    int l = h >= 0 && (p->touched[h] || n_cached <= p->keep_cached) ? 0 : cached_l;
+    if (p->n_list[l] == 0) l = l ? 0 : cached_l;
     int b = p->head[l];
     if (b < 0) return -1;
     list_remove(p, l, b);
@@ -251,7 +261,8 @@ void kv_pool_ref(KvPool *p, int b) { p->ref[b]++; }
 
 int kv_pool_unref(KvPool *p, int b) {
     if (--p->ref[b] > 0) return p->ref[b];
-    if (p->cached[b]) list_push_back(p, 1, b);
+    int l = list_of(p, b);
+    if (l) list_push_back(p, l, b);
     else list_push_front(p, 0, b);
     return 0;
 }
@@ -285,13 +296,47 @@ int kv_pool_lookup(const KvPool *p, int parent, uint64_t h, const int *tokens, K
     return -1;
 }
 
+/* Admit on second hit: registered block b was seen a second time, so it
+ * ages in the LRU from now on (a free one moves off probation). */
+static void admit(KvPool *p, int b) {
+    if (!p->seen || p->admitted[b]) return;
+    if (p->ref[b] == 0) list_remove(p, 2, b);
+    p->admitted[b] = 1;
+    if (p->ref[b] == 0) list_push_back(p, 1, b);
+}
+
+/* Admit on second hit, at a registration: whether hash h was registered
+ * before (and since the filter last started over), remembering it now. */
+static int seen_before(KvPool *p, uint64_t h) {
+    if (xtc_bloom_maybe_contains(p->seen, &h, sizeof(h))) return 1;
+    if (++p->seen_n > p->seen_cap) {
+        /* Full: start over (a failed create keeps the old filter, which
+         * then answers "seen" more often: closer to the plain LRU). */
+        xtc_bloom_t *fresh = NULL;
+        if (xtc_bloom_create((size_t)p->seen_cap, 0.01, &fresh) == XTC_OK) {
+            xtc_bloom_destroy(p->seen);
+            p->seen = fresh;
+        }
+        p->seen_n = 1;
+    }
+    xtc_bloom_add(p->seen, &h, sizeof(h));
+    return 0;
+}
+
 void kv_pool_take(KvPool *p, int b) {
     if (p->ref[b] == 0) list_remove(p, list_of(p, b), b);
     p->ref[b]++;
+    admit(p, b);   /* a hit */
 }
 
 void kv_pool_register(KvPool *p, int b, int parent, uint64_t h, const int *tokens, KvKey key) {
-    if (p->cached[b] || kv_pool_lookup(p, parent, h, tokens, key) >= 0) return;
+    if (p->cached[b]) return;
+    int twin = kv_pool_lookup(p, parent, h, tokens, key);
+    if (twin >= 0) {   /* another sequence computed the same block */
+        admit(p, twin);
+        return;
+    }
+    if (p->seen) p->admitted[b] = (unsigned char)seen_before(p, h);
     p->cached[b] = 1;
     p->hash[b] = h;
     p->key[b] = key;
@@ -310,12 +355,31 @@ void kv_pool_forget_all(KvPool *p) {
     if (any) event_add(p, KV_EVENT_CLEARED, -1);
     for (int b = 0; b < p->n_blocks; b++) {
         if (!p->cached[b]) continue;
-        if (p->ref[b] == 0) list_remove(p, 1, b);
+        if (p->ref[b] == 0) list_remove(p, list_of(p, b), b);
         p->cached[b] = 0;
         p->gen[b]++;
         if (p->ref[b] == 0) list_push_back(p, 0, b);   /* now a plain free block */
     }
     for (unsigned i = 0; i <= p->mask; i++) p->bucket[i] = -1;
+}
+
+int kv_pool_admit_second(KvPool *p) {
+    if (p->seen) return 0;
+    long long cap = 4LL * p->n_blocks;
+    p->admitted = (unsigned char *)calloc((size_t)p->n_blocks, 1);
+    if (!p->admitted || xtc_bloom_create((size_t)cap, 0.01, &p->seen) != XTC_OK) {
+        free(p->admitted);
+        p->admitted = NULL;
+        p->seen = NULL;
+        return -1;
+    }
+    p->seen_cap = cap;
+    p->seen_n = 0;
+    return 0;
+}
+
+void kv_pool_keep(KvPool *p, int b) {
+    if (p->cached[b]) admit(p, b);
 }
 
 /* 1 when registered block b's parent link is live: no parent, or a

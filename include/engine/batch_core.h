@@ -111,6 +111,10 @@ typedef struct {
      * contexts; on disk with --kv-offload). Contiguous regardless with
      * device parts. */
     int        kv_block_size;
+    /* Paged, --prompt-cache-admit second: the block cache evicts blocks
+     * seen once before any seen twice (kv_cache/kv_pool.h,
+     * kv_pool_admit_second). 0: one LRU of cached blocks. */
+    int        admit_second;
     /* Sequences that get rows in one step, at most (0: every running one;
      * --max-seqs, ROADMAP 3.6), oldest first as every step: decode rows,
      * then prompt chunks, up to max_batch_rows rows. */

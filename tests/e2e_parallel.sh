@@ -8,7 +8,8 @@
 # keep contiguous KV refuses --admission estimate and serves with reserve,
 # that --admission reserve on a tight pool preempts nothing, and that
 # --engines 2 serves the same text from both engines and keeps a repeated
-# prompt on the engine that cached it.
+# prompt on the engine that cached it; --prompt-cache-admit second keeps a
+# prompt seen twice in the block cache past one-off prompts.
 #
 # Usage: tests/e2e_parallel.sh <dense-model.gguf> [contiguous-slot-model.gguf]
 # (the second: an MLA, Qwen3.5, Mamba or Nemotron-H file, for the --admission checks)
@@ -235,6 +236,42 @@ else
     fail "--max-batched-tokens 16 --max-seqs 3: /v1/config '$cfg' (want '16 3 16'), all 200 and same text '$res'"
 fi
 stop_server
+# --prompt-cache-admit second (ROADMAP libxtc facilities, xtc_prob): idle
+# cached blocks for about 22 blocks (--prompt-cache-mb 16). A prompt sent
+# twice, then 8 one-off prompts, then the first prompt again: with the
+# plain LRU the one-offs push its blocks out; seen twice, they stay.
+admit_req() {   # content -> $TMP/adm.json
+    curl -s -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
+        -H "Content-Type: application/json" \
+        -d "{\"messages\":[{\"role\":\"user\",\"content\":\"$1\"}],\"max_tokens\":4}" \
+        > "$TMP/adm.json"
+}
+admit_run() {   # mode -> "<cached tokens> <prompt tokens> <mode in /v1/config>" of the last send
+    start_server "$MODEL" --parallel 2 --prompt-cache-mb 16 --prompt-cache-admit "$1" || return
+    local shared i c m
+    shared="You are a careful assistant. Rules: $(seq -s ' ' 200 260). Answer briefly."
+    admit_req "$shared"; admit_req "$shared"
+    for i in $(seq 1 8); do
+        admit_req "One-off question number $i: $(seq -s ' ' $((i * 1000)) $((i * 1000 + 25)))"
+    done
+    admit_req "$shared"
+    c=$(python3 -c 'import json,sys
+u = json.load(open(sys.argv[1]))["usage"]
+print(u["prompt_tokens_details"]["cached_tokens"], u["prompt_tokens"])' "$TMP/adm.json")
+    m=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys
+print(json.load(sys.stdin)["features"]["parallel"]["kv_block_admit"])')
+    stop_server
+    echo "$c $m"
+}
+lru=$(admit_run first); two=$(admit_run second)
+read -r lru_c lru_n lru_m <<< "$lru"; read -r two_c two_n two_m <<< "$two"
+msg="--prompt-cache-admit second keeps a prompt seen twice past 8 one-offs"
+if [ "$lru_m" = first ] && [ "$two_m" = second ] && [ "${lru_c:-0}" -lt 64 ] &&
+   [ "${two_c:-0}" -ge $(( (${two_n:-0} - 1) / 16 * 16 )) ] && [ "${two_c:-0}" -gt 0 ]; then
+    pass "$msg (cached $two_c of $two_n tokens; first: $lru_c of $lru_n)"
+else
+    fail "--prompt-cache-admit: first '$lru', second '$two' (cached, prompt tokens, mode)"
+fi
 else
     echo "  (paged-pool checks skipped: this model's slots keep their own KV)"
 fi

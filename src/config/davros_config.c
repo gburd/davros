@@ -79,6 +79,9 @@ static const DavrosCfgKey g_schema[] = {
     { "expert-prefetch", DAVROS_CFG_STRING, "memory",
       "Read the next layer's predicted experts ahead", "on|off", 0, 0, 0 },
     { "prompt-cache-mb", DAVROS_CFG_INT,    "memory", "Prompt snapshot cache budget in MiB", NULL, 0, 1048576, 0 },
+    { "prompt-cache-admit", DAVROS_CFG_STRING, "memory",
+      "Idle KV blocks dropped first with --parallel: least recently used, or not yet reused",
+      "first|second", 0, 0, 0 },
     { "kv-disk-dir",     DAVROS_CFG_STRING, "memory", "Directory for prompt KV checkpoints that survive restarts", NULL, 0, 0, 0 },
     { "kv-disk-mb",      DAVROS_CFG_INT,    "memory", "Disk budget for kv-disk-dir in MiB", NULL, 1, 16777216, 0 },
     /* generation defaults */

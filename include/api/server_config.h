@@ -120,6 +120,7 @@ typedef struct {
     int              prompt_cache; /* --prompt-cache on|off: default for KV prefix reuse (1) */
     int              prompt_cache_mb;         /* --prompt-cache-mb: Phase 26 snapshot budget (0 = off) */
     int              prompt_cache_min_tokens; /* --prompt-cache-min-tokens: shortest stored sequence */
+    int              prompt_cache_admit_second; /* --prompt-cache-admit second: block cache 2Q */
     const char      *kv_disk_dir;             /* --kv-disk-dir: KV checkpoints on disk (NULL: off) */
     int              kv_disk_mb;              /* --kv-disk-mb: their budget */
     unsigned long long kv_disk_weights_id;    /* the model file's kv_disk_file_id (main.c) */

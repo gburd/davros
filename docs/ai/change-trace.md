@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-02: admit on second hit in the KV block cache (wip/w8-xtc8)
+
+- What: `--prompt-cache-admit first|second` (default first). With `second`, `KvPool` keeps a
+  third free list, probation, for registered blocks seen once, and `kv_pool_alloc` evicts
+  from it before the LRU. A block is admitted to the LRU when it is taken from the cache
+  (`kv_pool_take`), when another sequence registers the same key (the twin), when the batch
+  core preempts the job holding it (`kv_pool_keep`), or when it is registered again after
+  being handed out: an `xtc_bloom` of the hashes registered (four pools' worth at 1%, then a
+  fresh filter) remembers it. `/v1/config` `features.parallel.kv_block_admit`.
+- Why: ROADMAP's libxtc facilities list (`xtc_prob` for "admit on second hit"). In the paged
+  pool the block cache is the only reuse path, so a literal doorkeeper (register only on the
+  second sight) would make every prefix's second request recompute it (a chat's second turn
+  recomputes the first); a KV block costs nothing to insert once computed, so only the
+  eviction order changes (2Q's A1in/Am split).
+- Measured: SmolLM2-135M, `--parallel 2 --prompt-cache-mb 16`, a prompt twice, 8 one-offs,
+  the prompt again: 272 of 286 tokens reused with `second`, 16 with `first`
+  (tests/e2e_parallel.sh).
+
 ### 2026-12-03: test_vk_model sizes a wide-head model's projections (wip/w8-vk8-q3m, row 5-118)
 
 - What: `cpu_weights()` in `tests/test_vk_model.c` takes the head width from

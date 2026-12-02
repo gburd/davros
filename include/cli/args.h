@@ -237,6 +237,7 @@ typedef struct {
     struct KvStore *kv_store;  /* the REPL's store when --kv-disk-dir applies (main.c) */
     bool   prompt_cache;       /* --prompt-cache on|off: server KV prefix reuse
                                   default (on)                                  */
+    bool   prompt_cache_admit_second; /* --prompt-cache-admit first|second (first) */
 } CliArgs;
 
 // Parse CLI arguments into the CliArgs struct

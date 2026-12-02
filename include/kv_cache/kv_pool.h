@@ -41,6 +41,15 @@
  * (oldest freed first: an LRU of cached blocks), when its registration and
  * its generation's children are dropped; kv_pool_take revives it.
  *
+ * Admit on second hit (--prompt-cache-admit second, kv_pool_admit_second).
+ * A registered block seen once (computed once, never read from the cache)
+ * waits on its own probation list when freed, and every cached block on
+ * it is handed out before any block of the LRU above. Its second sighting
+ * admits it to the LRU: a hit (kv_pool_take), or a second computation of
+ * the same key after it was handed out, which an xtc_bloom of the hashes
+ * registered so far recognises. So a prefix many requests share stays
+ * cached while one-off prompts pass through the pool.
+ *
  * Not thread-safe: the batch core's boundary owns the pool.
  */
 
@@ -66,9 +75,11 @@ typedef struct {
     float *ks, *vs;          /* quantized scales */
     int   *ref;              /* reference count per block */
     int   *prev, *next;      /* free list links (-1 ends), valid while ref == 0 */
-    int    head[2], tail[2];  /* [0] plain free list, [1] cached free list (LRU) */
-    int    n_list[2];
-    int    n_free;           /* n_list[0] + n_list[1] */
+    /* [0] plain free list, [1] cached free list (LRU), [2] cached blocks
+     * on probation (seen once; kv_pool_admit_second) */
+    int    head[3], tail[3];
+    int    n_list[3];
+    int    n_free;           /* n_list[0] + n_list[1] + n_list[2] */
     int    keep_cached;      /* cached free blocks kept before a never-used one is touched */
     unsigned char *touched;  /* per block: handed out at least once */
     /* Block prefix cache, per block: registered or not, its chained hash,
@@ -82,6 +93,11 @@ typedef struct {
     int   *hnext, *bucket;   /* hash chains: bucket[hash & mask] -> block -> hnext */
     unsigned mask;
     long long evictions;     /* cached blocks handed out again */
+    /* Admit on second hit, when seen is set: per block, 1 once its key
+     * was seen twice; the hashes registered, forgotten after seen_cap. */
+    unsigned char *admitted;
+    struct xtc_bloom *seen;
+    long long seen_n, seen_cap;
     /* KV block events (ROADMAP 3.25), when events is set: each block
      * registered, each registered block handed out again or forgotten, and
      * kv_pool_forget_all, in order, for an external KV router (vLLM's
@@ -144,6 +160,17 @@ void kv_pool_register(KvPool *p, int b, int parent, uint64_t h, const int *token
 
 /* Drops every registration (the blocks stay as they are). */
 void kv_pool_forget_all(KvPool *p);
+
+/* Turns on admit on second hit (above). Call before the first block is
+ * registered. The filter remembers four pools' worth of registrations at
+ * a 1% false-positive rate, then starts over. Returns 0, or -1 out of
+ * memory (the pool stays as it was). */
+int  kv_pool_admit_second(KvPool *p);
+
+/* Registered block b's key will be asked for again soon (a preempted job
+ * comes back for it): with admit on second hit it ages in the LRU, not on
+ * probation. A no-op for a block that is not registered. */
+void kv_pool_keep(KvPool *p, int b);
 
 /* What kv_pool_each_chain hands its callback: one registered chain, the
  * block ids from the sequence's first block (table[0..n)), its n *

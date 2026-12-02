@@ -367,6 +367,11 @@ void print_usage(const char *prog_name) {
     printf("                      With --parallel it also bounds the idle blocks the\n");
     printf("                      KV block cache keeps (0: idle blocks are reused first).\n");
     printf("  --prompt-cache-min-tokens <N> Shortest sequence worth storing (default 32)\n");
+    printf("  --prompt-cache-admit <m> With --parallel, which idle blocks the KV block\n");
+    printf("                      cache drops first: first (default) the least recently\n");
+    printf("                      used; second: blocks no other request has read yet,\n");
+    printf("                      so prompt prefixes many requests share outlast\n");
+    printf("                      one-off prompts.\n");
     printf("  --tls-cert <pem>    Serve HTTPS (TLS 1.2+) on --port with this PEM certificate\n");
     printf("                      chain instead of plain HTTP; needs --tls-key.\n");
     printf("  --tls-key <pem>     PEM private key of --tls-cert (unencrypted). Read at start;\n");
@@ -718,6 +723,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->prompt_cache = true;
     args->prompt_cache_mb = 256;
     args->prompt_cache_min_tokens = 32;
+    args->prompt_cache_admit_second = false;
     args->kv_disk_dir = NULL;
     args->kv_disk_mb = 4096;
     args->expert_stream = false;
@@ -979,6 +985,14 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->kv_disk_mb = atoi(argv[++i]);
             if (args->kv_disk_mb < 1) {
                 fprintf(stderr, "Error: --kv-disk-mb must be >= 1\n");
+                return TN_ERR_INVALID_CONFIG;
+            }
+        } else if (strcmp(argv[i], "--prompt-cache-admit") == 0 && i + 1 < argc) {
+            const char *mode = argv[++i];
+            if (strcmp(mode, "first") == 0) args->prompt_cache_admit_second = false;
+            else if (strcmp(mode, "second") == 0) args->prompt_cache_admit_second = true;
+            else {
+                fprintf(stderr, "Error: --prompt-cache-admit must be first or second\n");
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--prompt-cache") == 0 && i + 1 < argc) {

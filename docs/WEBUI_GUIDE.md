@@ -422,6 +422,9 @@ fewer at once (the default, `estimate`, starts one once its prompt fits). MLA, Q
 and Nemotron-H models and `--device` parts keep a whole context per request and always reserve;
 `--admission estimate` is refused for them. `/v1/config` reports the mode under
 `features.parallel.admission`.
+Blocks no request holds stay cached up to `--prompt-cache-mb`, and the least recently used go
+first; with `--prompt-cache-admit second` a block no second request has read yet goes before any
+that one has, so a system prompt many requests share outlasts a stream of one-off prompts.
 With a GPU `--device` (`--spec auto`, the default) or `--spec ngram`, each request also drafts
 a few tokens from its own text and keeps those the model would have chosen: same text, faster
 when the reply repeats the prompt (code edits, quoting). `--draft-model PATH` drafts with a

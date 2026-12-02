@@ -123,6 +123,7 @@ static void *served_model_load(void *ud, const char *path, size_t *bytes, char *
         o.admission = ctx->server_config.admission >= 0 ? ctx->server_config.admission
                     : batch_core_paged(mc, &o) ? BATCH_CORE_ADMIT_ESTIMATE
                     : BATCH_CORE_ADMIT_RESERVE;
+        o.admit_second = ctx->server_config.prompt_cache_admit_second;
         const char *no = batch_core_admission_refusal(mc, &o);
         if (no) {
             snprintf(why, why_cap, "%s: %s", path, no);

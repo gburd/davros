@@ -5461,6 +5461,7 @@ static void start_parallel(ApiContext *ctx) {
         o.n_slots = want; o.max_batch_rows = rows; o.kv_budget_tokens = budget; o.groups = 1;
         o.max_seqs = ctx->server_config.max_seqs;
         o.admission = core_admission(ctx, ctx->moe_cfg, ctx->n_parts);
+        o.admit_second = ctx->server_config.prompt_cache_admit_second;
         o.spec_tokens = ctx->server_config.spec_tokens;
         /* A draft model runs on the CPU core's device thread only: with
          * device parts the CPU pool belongs to another thread. */
@@ -5632,6 +5633,7 @@ static TernaryError start_engines(ApiContext *ctx) {
         o.kv_budget_tokens = ctx->parallel_kv_budget;   /* engine 0's share */
         o.max_seqs = ctx->server_config.max_seqs;
         o.admission = core_admission(ctx, ctx->moe_cfg, 0);
+        o.admit_second = ctx->server_config.prompt_cache_admit_second;
         if (x->tp)
             sh->core = batch_core_create(ctx->cfg, ctx->weights, &x->slot0, &x->cache, &x->store,
                                          ctx->moe_cfg, ctx->tok, x->tp, &o);

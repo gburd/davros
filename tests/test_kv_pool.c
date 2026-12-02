@@ -268,6 +268,75 @@ static void test_events(void) {
     kv_pool_free(&p);
 }
 
+/* Admit on second hit (kv_pool_admit_second): a block seen once is
+ * evicted before any block seen twice, whichever was freed first; a hit
+ * (take), a second sequence's twin registration, a recompute of an evicted
+ * key (the filter remembers it) and a preempted job's block (keep) each
+ * admit one. Without it, the same frees and allocs follow the one LRU. */
+static void test_admit_second(void) {
+    Config c = small_cfg();
+    KvPool p;
+    static const int t0[4] = { 1, 2, 3, 4 }, t1[4] = { 5, 6, 7, 8 }, t2[4] = { 9, 9, 9, 9 };
+    uint64_t h0 = kv_pool_hash(0, t0, 4, K0), h1 = kv_pool_hash(0, t1, 4, K0);
+    uint64_t h2 = kv_pool_hash(0, t2, 4, K0);
+    for (int second = 0; second < 2; second++) {
+        TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 3, 4, KV_TYPE_F32, NULL }) == TN_OK,
+                    "pool of 3 blocks");
+        TEST_ASSERT(!second || kv_pool_admit_second(&p) == 0, "admit on second hit on");
+        int a = kv_pool_alloc(&p), b = kv_pool_alloc(&p), d = kv_pool_alloc(&p);
+        kv_pool_register(&p, a, -1, h0, t0, K0);
+        kv_pool_register(&p, b, -1, h1, t1, K0);
+        kv_pool_register(&p, d, -1, h2, t2, K0);
+        kv_pool_unref(&p, a);
+        kv_pool_take(&p, a);   /* a hit: a is seen twice */
+        kv_pool_unref(&p, a);
+        kv_pool_unref(&p, b);   /* b, then d, seen once; a freed first of the three */
+        kv_pool_unref(&p, d);
+        int first = kv_pool_alloc(&p);
+        if (second) {
+            TEST_ASSERT_EQ(first, b, "a block seen once goes before one seen twice");
+            TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t0, K0), a, "the block seen twice stays");
+        } else {
+            TEST_ASSERT_EQ(first, a, "without it: the least recently freed goes first");
+        }
+        kv_pool_free(&p);
+    }
+    /* A key computed again after its block was handed out is admitted: the
+     * filter remembers the first registration. */
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 2, 4, KV_TYPE_F32, NULL }) == TN_OK &&
+                kv_pool_admit_second(&p) == 0, "pool of 2 blocks, admit on second hit");
+    int a = kv_pool_alloc(&p), b = kv_pool_alloc(&p);
+    kv_pool_register(&p, a, -1, h0, t0, K0);
+    kv_pool_unref(&p, a);
+    TEST_ASSERT_EQ(kv_pool_alloc(&p), a, "h0's block is handed out");
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t0, K0), -1, "and h0 is no longer cached");
+    kv_pool_register(&p, b, -1, h0, t0, K0);   /* computed again */
+    kv_pool_register(&p, a, -1, h1, t1, K0);   /* a new key */
+    kv_pool_unref(&p, b);
+    kv_pool_unref(&p, a);
+    TEST_ASSERT_EQ(kv_pool_alloc(&p), a, "the new key goes first, though freed after");
+    TEST_ASSERT_EQ(kv_pool_lookup(&p, -1, h0, t0, K0), b, "the recomputed key stays");
+    kv_pool_free(&p);
+    /* A twin (another sequence registers the same key) admits the block;
+     * keep admits a held block before it is freed. */
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 4, 4, KV_TYPE_F32, NULL }) == TN_OK &&
+                kv_pool_admit_second(&p) == 0, "pool of 4 blocks, admit on second hit");
+    a = kv_pool_alloc(&p); b = kv_pool_alloc(&p);
+    int d = kv_pool_alloc(&p), e = kv_pool_alloc(&p);
+    kv_pool_register(&p, a, -1, h0, t0, K0);
+    kv_pool_register(&p, b, -1, h0, t0, K0);   /* the twin: b stays private */
+    kv_pool_register(&p, d, -1, h1, t1, K0);
+    kv_pool_register(&p, e, -1, h2, t2, K0);
+    kv_pool_keep(&p, e);
+    kv_pool_unref(&p, a); kv_pool_unref(&p, e); kv_pool_unref(&p, d); kv_pool_unref(&p, b);
+    TEST_ASSERT(p.n_list[2] == 1 && p.n_list[1] == 2, "one on probation (d), two admitted");
+    TEST_ASSERT_EQ(kv_pool_alloc(&p), b, "the plain block first");
+    TEST_ASSERT_EQ(kv_pool_alloc(&p), d, "then probation");
+    TEST_ASSERT_EQ(kv_pool_alloc(&p), a, "then the LRU: the twin's block");
+    TEST_ASSERT_EQ(kv_pool_alloc(&p), e, "and the kept block");
+    kv_pool_free(&p);
+}
+
 int main(void) {
     RUN_TEST(test_alloc_free_refcount);
     RUN_TEST(test_table_walk);
@@ -275,5 +344,6 @@ int main(void) {
     RUN_TEST(test_prefix_cache_kv_key);
     RUN_TEST(test_each_chain);
     RUN_TEST(test_events);
+    RUN_TEST(test_admit_second);
     TEST_SUMMARY();
 }

@@ -397,6 +397,8 @@ char *api_config_json(const ApiContext *ctx) {
     jb_str(&jb, !ctx || !ctx->engine.core ? NULL
                 : batch_core_admission(ctx->engine.core) == BATCH_CORE_ADMIT_RESERVE ? "reserve"
                 : "estimate");
+    jb_raw(&jb, ","); jb_key(&jb, "kv_block_admit");
+    jb_str(&jb, ctx && ctx->server_config.prompt_cache_admit_second ? "second" : "first");
     jb_raw(&jb, ","); jb_key(&jb, "max"); jb_int(&jb, DAVROS_PARALLEL_MAX);
     jb_raw(&jb, ","); jb_key(&jb, "batch_tokens_max"); jb_int(&jb, DAVROS_PARALLEL_BATCH_MAX);
     jb_raw(&jb, ","); jb_key(&jb, "note"); jb_str(&jb, ctx ? ctx->parallel_note : NULL);

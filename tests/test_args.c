@@ -98,6 +98,18 @@ static void test_max_batched_tokens_and_max_seqs(void) {
     TEST_ASSERT_EQ(parse_args(&args, 5, a11), TN_ERR_INVALID_CONFIG, "--max-queued-tokens 4k");
 }
 
+/* --prompt-cache-admit first|second: the block cache's eviction order. */
+static void test_prompt_cache_admit(void) {
+    CliArgs args;
+    char *a0[] = {"prog", "--model", "m.gguf"};
+    char *a1[] = {"prog", "--model", "m.gguf", "--prompt-cache-admit", "second"};
+    char *a2[] = {"prog", "--model", "m.gguf", "--prompt-cache-admit", "third"};
+    TEST_ASSERT(parse_args(&args, 3, a0) == TN_OK && !args.prompt_cache_admit_second,
+                "default: first");
+    TEST_ASSERT(parse_args(&args, 5, a1) == TN_OK && args.prompt_cache_admit_second, "second");
+    TEST_ASSERT_EQ(parse_args(&args, 5, a2), TN_ERR_INVALID_CONFIG, "another mode is rejected");
+}
+
 /* --log-level: info by default, the four names, anything else refused. */
 static void test_log_level(void) {
     CliArgs args;
@@ -336,6 +348,7 @@ int main(void) {
     RUN_TEST(test_draft_model_missing_value_rejected);
     RUN_TEST(test_max_n);
     RUN_TEST(test_max_batched_tokens_and_max_seqs);
+    RUN_TEST(test_prompt_cache_admit);
     RUN_TEST(test_log_level);
     RUN_TEST(test_repl_single_turn);
     TEST_SUMMARY();

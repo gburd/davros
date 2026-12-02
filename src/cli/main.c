@@ -1622,6 +1622,7 @@ int main(int argc, char **argv) {
         gbnf_memory_limit_set((size_t)args.grammar_memory_mb << 20);
         api_ctx.server_config.prompt_cache_mb = args.prompt_cache_mb;
         api_ctx.server_config.prompt_cache_min_tokens = args.prompt_cache_min_tokens;
+        api_ctx.server_config.prompt_cache_admit_second = args.prompt_cache_admit_second;
         api_ctx.server_config.kv_disk_dir = args.kv_disk_dir;
         api_ctx.server_config.kv_disk_mb = args.kv_disk_mb;
         api_ctx.server_config.kv_disk_weights_id = kv_weights_id;
