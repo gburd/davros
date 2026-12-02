@@ -41,7 +41,10 @@ static bool fingerprint_matches(const TnCalibrationResult *cached,
     get_cpu_model(current_model, sizeof(current_model));
 
     if (strcmp(cached->cpu_model, current_model) != 0) return false;
-    if (cached->physical_cores != hw->physical_cores) return false;
+    /* The machine's cores and online CPUs, not the ones this process may
+     * use: a taskset or a cgroup's cpuset restricts the process, not the
+     * hardware the calibration describes. */
+    if (cached->physical_cores != tn_cpu_host_cores()) return false;
     if (cached->logical_cores != hw->logical_cores) return false;
     if (cached->l2_cache_bytes != hw->l2_cache_bytes) return false;
     if (cached->l3_cache_bytes != hw->l3_cache_bytes) return false;
@@ -241,7 +244,7 @@ void tn_calibrate(TnCalibrationResult *result, const TnHardwareProfile *hw) {
 
     /* Fingerprint */
     get_cpu_model(result->cpu_model, sizeof(result->cpu_model));
-    result->physical_cores = hw->physical_cores;
+    result->physical_cores = tn_cpu_host_cores();
     result->logical_cores  = hw->logical_cores;
     result->l2_cache_bytes = hw->l2_cache_bytes;
     result->l3_cache_bytes = hw->l3_cache_bytes;
@@ -532,6 +535,12 @@ void tn_calibration_save(const TnCalibrationResult *result) {
     fclose(f);
 
     printf("[Calibration] Saved to %s\n", path);
+}
+
+int tn_calibration_threads(const TnCalibrationResult *result) {
+    if (!result || !result->valid || result->best_threads <= 0) return 0;
+    int usable = tn_cpu_physical_cores();
+    return result->best_threads > usable ? usable : result->best_threads;
 }
 
 void tn_calibration_report(const TnCalibrationResult *result) {

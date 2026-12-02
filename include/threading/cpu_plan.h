@@ -45,6 +45,14 @@ int cpu_plan_topology(CpuPlanCpu **out);
  * online CPUs elsewhere; at least 1. Computed once and cached. */
 int tn_cpu_physical_cores(void);
 
+/* The machine's physical cores, whatever CPUs the process may use: what
+ * describes the hardware (the calibration cache's fingerprint), where
+ * tn_cpu_physical_cores is what this process can run on. Linux: the
+ * distinct cores of every online CPU (sysfs core_cpus_list); elsewhere
+ * libxtc's topology already lists every online CPU (FreeBSD, illumos,
+ * Windows), so tn_cpu_physical_cores' answer. At least 1. Cached. */
+int tn_cpu_host_cores(void);
+
 /* The CPU's model name ("Intel(R) Xeon(R) Platinum 8488C"): /proc/cpuinfo's
  * first "model name" line, "" where there is none (other platforms, ARM
  * Linux). Into buf (always NUL-terminated if n > 0). The calibration and

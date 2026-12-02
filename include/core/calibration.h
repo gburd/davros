@@ -47,10 +47,11 @@
 #define TN_CALIB_OVERRIDE_MARGIN 1.05
 
 typedef struct {
-    /* Hardware fingerprint (for cache invalidation) */
+    /* Hardware fingerprint (for cache invalidation): the machine, not the
+     * CPUs the calibrating process could use */
     char cpu_model[128];       /* /proc/cpuinfo model name */
-    int  physical_cores;
-    int  logical_cores;
+    int  physical_cores;       /* tn_cpu_host_cores() */
+    int  logical_cores;        /* online CPUs */
     size_t l2_cache_bytes;
     size_t l3_cache_bytes;
 
@@ -98,6 +99,14 @@ bool tn_calibration_load(TnCalibrationResult *result, const TnHardwareProfile *h
  * Save calibration results to ~/.davros/calibration.bin.
  */
 void tn_calibration_save(const TnCalibrationResult *result);
+
+/*
+ * The thread count to run with from a calibration: its sweep's best, capped
+ * at the physical cores this process may use (tn_cpu_physical_cores), since
+ * a calibration made without a CPU mask is kept under one. 0 when it has
+ * no thread count.
+ */
+int tn_calibration_threads(const TnCalibrationResult *result);
 
 /*
  * Print calibration results as a formatted table.

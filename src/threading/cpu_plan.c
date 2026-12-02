@@ -151,6 +151,71 @@ int tn_cpu_physical_cores(void) {
     return v;
 }
 
+#if defined(__linux__)
+/* The first number of a sysfs CPU list ("0,8", "0-1"), or -1. */
+static int first_cpu_of(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    int c = -1;
+    if (fscanf(f, "%d", &c) != 1) c = -1;
+    fclose(f);
+    return c;
+}
+
+/* The distinct cores of the online CPUs: each online CPU's core named by
+ * the lowest CPU of its core_cpus_list (thread_siblings_list on kernels
+ * before 5.7). 0 when sysfs cannot say. */
+static int linux_host_cores(void) {
+    FILE *f = fopen("/sys/devices/system/cpu/online", "r");
+    if (!f) return 0;
+    char list[1024];
+    char *ok = fgets(list, sizeof(list), f);
+    fclose(f);
+    if (!ok) return 0;
+    enum { MAXC = 4096 };
+    unsigned char *seen = (unsigned char *)calloc(MAXC, 1);
+    if (!seen) return 0;
+    int n = 0;
+    for (char *p = list; *p && *p != '\n';) {
+        char *end;
+        long a = strtol(p, &end, 10), b = a;
+        if (end == p) break;
+        if (*end == '-') b = strtol(end + 1, &end, 10);
+        for (long c = a; c <= b && c < MAXC; c++) {
+            char path[96];
+            snprintf(path, sizeof(path),
+                     "/sys/devices/system/cpu/cpu%ld/topology/core_cpus_list", c);
+            int core = first_cpu_of(path);
+            if (core < 0) {
+                snprintf(path, sizeof(path),
+                         "/sys/devices/system/cpu/cpu%ld/topology/thread_siblings_list", c);
+                core = first_cpu_of(path);
+            }
+            if (core < 0) core = (int)c;   /* no topology: a core of one */
+            if (core < MAXC && !seen[core]) {
+                seen[core] = 1;
+                n++;
+            }
+        }
+        p = *end == ',' ? end + 1 : end;
+    }
+    free(seen);
+    return n;
+}
+#endif
+
+int tn_cpu_host_cores(void) {
+    static atomic_int cached;
+    int v = atomic_load(&cached);
+    if (v > 0) return v;
+#if defined(__linux__)
+    v = linux_host_cores();
+#endif
+    if (v < tn_cpu_physical_cores()) v = tn_cpu_physical_cores();
+    atomic_store(&cached, v);
+    return v;
+}
+
 void tn_cpu_model_name(char *buf, size_t n) {
     if (!buf || n == 0) return;
     buf[0] = '\0';

@@ -99,6 +99,10 @@ static void test_topology(void) {
     TEST_ASSERT(one > 0, "at least one physical core");
     TEST_ASSERT_EQ(tn_cpu_physical_cores(), one, "tn_cpu_physical_cores counts those cores");
     TEST_ASSERT(tn_cpu_physical_cores() <= xtc_ncpus(), "no more cores than usable CPUs");
+    /* The machine's cores: never fewer than this process's (under a CPU
+     * mask, more). Run under taskset to see them differ. */
+    TEST_ASSERT(tn_cpu_host_cores() >= tn_cpu_physical_cores(),
+                "the machine has at least the cores this process may use");
     char model[128];
     tn_cpu_model_name(model, sizeof(model));
     FILE *f = fopen("/proc/cpuinfo", "r");

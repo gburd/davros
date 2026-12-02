@@ -778,8 +778,8 @@ int main(int argc, char **argv) {
     int active_threads;
     if (args.num_threads > 0) {
         active_threads = args.num_threads;
-    } else if (have_calib && calib.best_threads > 0) {
-        active_threads = calib.best_threads;
+    } else if (have_calib && tn_calibration_threads(&calib) > 0) {
+        active_threads = tn_calibration_threads(&calib);
     } else {
         active_threads = hw->optimal_threads;
     }
