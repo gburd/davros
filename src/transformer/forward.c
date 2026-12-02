@@ -62,8 +62,12 @@ void transformer_embed_token(float *out, int token, const Config *cfg,
 
 void transformer_norm(float *out, const float *x, const float *w, const float *b, int n,
                       const Config *cfg) {
-  if (cfg->layer_norm) encoder_layernorm(out, x, w, b, n, cfg->rms_norm_eps);
-  else tn_rmsnorm(out, x, w, n, cfg->rms_norm_eps);
+  if (cfg->layer_norm) {
+    encoder_layernorm(out, x, w, b, n, cfg->rms_norm_eps);
+    return;
+  }
+  tn_rmsnorm(out, x, w, n, cfg->rms_norm_eps);
+  if (b) tn_vec_add(out, out, b, n);
 }
 
 /* Gemma's final soft-cap: logits -> c * tanh(logit / c), n_rows rows. */

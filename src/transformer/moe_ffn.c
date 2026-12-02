@@ -17,6 +17,7 @@
 #include "memory/aligned_alloc.h"   /* tn_size_mul* */
 #include "memory/thread_buf.h"
 #include "memory/mapped_file.h"
+#include "transformer/forward.h"
 #include "math/batched_matmul.h"
 
 #include <xtc_sync.h>
@@ -423,8 +424,9 @@ int moe_ffn_forward_rows(SpecBatchScratch *sb, int n_rows, const TransformerWeig
      * (the same dot per (row, expert) as the one-row router), top-k per row. */
     int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     for (int k = 0; k < n_rows; k++)
-        tn_rmsnorm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim,
-                   w->rms_ffn_weight[layer], dim, cfg->rms_norm_eps);
+        transformer_norm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim,
+                         w->rms_ffn_weight[layer], w->ffn_norm_b ? w->ffn_norm_b[layer] : NULL,
+                         dim, cfg);
     if (t_step) tn_step_timing_add(TN_STEP_13_PRE_FFN_RMSNORM, tn_step_timing_now_ns() - t_step);
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     tn_matmul_f32_batch(logits, sb->xb, (const float *)w->moe_gate_w[layer], dim, ne, n_rows, tp);
@@ -533,7 +535,8 @@ TernaryError moe_ffn_forward(RunState              *s,
      * Identical to the dense path; normalise s->x into s->xb.
      * ---------------------------------------------------------------- */
     int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    tn_rmsnorm(s->xb, s->x, w->rms_ffn_weight[layer], dim, cfg->rms_norm_eps);
+    transformer_norm(s->xb, s->x, w->rms_ffn_weight[layer],
+                     w->ffn_norm_b ? w->ffn_norm_b[layer] : NULL, dim, cfg);
     if (t_step) {
         tn_step_timing_add(TN_STEP_13_PRE_FFN_RMSNORM,
                            tn_step_timing_now_ns() - t_step);

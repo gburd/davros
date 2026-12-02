@@ -18,7 +18,8 @@ void transformer_embed_token(float *out, int token, const Config *cfg,
 
 /* The layers' pre-norm and the final norm of n values of x into out (in
  * place allowed): RMSNorm times w, or with Config.layer_norm (Phi-2) a
- * LayerNorm times w plus b (b may be NULL). */
+ * LayerNorm times w; then plus b when it is not NULL (PhiMoE has RMSNorm
+ * biases), as llama.cpp's build_norm adds a norm's bias. */
 void transformer_norm(float *out, const float *x, const float *w, const float *b, int n,
                       const Config *cfg);
 

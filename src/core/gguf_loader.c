@@ -295,7 +295,7 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
     "llama", "llama4", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba",
-    "nemotron_h_moe", "gemma2", "gemma3", "phi2", "phi3", "gpt-oss", "smollm3",
+    "nemotron_h_moe", "gemma2", "gemma3", "phi2", "phi3", "phimoe", "gpt-oss", "smollm3",
     "starcoder2", "granite", "granitemoe", "olmo2", "olmoe", "falcon", "command-r", "cohere2",
     "bert", "nomic-bert", "modern-bert", "bitnet*", NULL
 };
@@ -305,7 +305,7 @@ static const char *const k_supported_archs[] = {
 static const struct { const char *prefix; const char *why; } k_refused_archs[] = {
     { "gemma", "only the Gemma 2 and Gemma 3 text architectures (gemma2, gemma3) are "
                "implemented" },
-    { "phi",   "only Phi-2 and Phi-3/3.5/4 (phi2, phi3) are implemented" },
+    { "phi",   "only Phi-2, Phi-3/3.5/4 and Phi-3.5-MoE (phi2, phi3, phimoe) are implemented" },
     { NULL, NULL }
 };
 
@@ -321,9 +321,9 @@ static int arch_is_cohere(const char *arch) {
     return strcmp(arch, "command-r") == 0 || strcmp(arch, "cohere2") == 0;
 }
 
-/* Phi-2 and Phi-3/3.5/4: partial rotary embedding. */
+/* Phi-2, Phi-3/3.5/4 and Phi-3.5-MoE: partial rotary embedding. */
 static int arch_is_phi(const char *arch) {
-    return strcmp(arch, "phi2") == 0 || strcmp(arch, "phi3") == 0;
+    return strcmp(arch, "phi2") == 0 || strcmp(arch, "phi3") == 0 || strcmp(arch, "phimoe") == 0;
 }
 
 /* Architectures that always run the independent-head-width attention
@@ -402,14 +402,15 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
     if (strcmp(arch, "deepseek2") != 0 && strcmp(arch, "qwen3moe") != 0 &&
         strcmp(arch, "llama") != 0 && strcmp(arch, "nemotron_h_moe") != 0 &&
         strcmp(arch, "gpt-oss") != 0 && strcmp(arch, "llama4") != 0 &&
-        strcmp(arch, "olmoe") != 0 && strcmp(arch, "granitemoe") != 0) {
+        strcmp(arch, "olmoe") != 0 && strcmp(arch, "granitemoe") != 0 &&
+        strcmp(arch, "phimoe") != 0) {
         char k[128];
         snprintf(k, sizeof(k), "%s.expert_count", arch);
         if (gguf_meta_u32(hdr, k, 0) > 0 || gguf_find_tensor(hdr, "blk.0.ffn_gate_inp.weight") ||
             gguf_find_tensor(hdr, "blk.0.ffn_up_exps.weight"))
             return arch_refuse(arch, "mixture-of-experts layers are only supported for llama "
-                                     "(Mixtral), llama4, olmoe, granitemoe, deepseek2, "
-                                     "qwen3moe and nemotron_h_moe");
+                                     "(Mixtral), llama4, olmoe, granitemoe, phimoe, "
+                                     "deepseek2, qwen3moe and nemotron_h_moe");
     }
     /* DeepSeek: the split layout of current conversions (key_length_mla,
      * attn_k_b / attn_v_b, optional query LoRA) runs the absorbed MLA; the
@@ -818,6 +819,10 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         TernaryError pe = phi3_config(cfg, hdr);
         if (pe != TN_OK) return pe;
     }
+    /* Phi-3.5-MoE's norms are LayerNorms with biases and rms_norm_eps
+     * (transformers modeling_phimoe.py nn.LayerNorm); llama.cpp's phi3.cpp
+     * runs RMSNorm plus the bias. */
+    if (strcmp(hdr->arch, "phimoe") == 0) cfg->layer_norm = 1;
     if (strcmp(hdr->arch, "gpt-oss") == 0) {
         /* llama.cpp openai-moe.cpp: every other layer, from layer 0, slides
          * over attention.sliding_window positions; experts use the clamped
@@ -1283,6 +1288,23 @@ static TernaryError generic_moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
         moe_config_read_gating(mc, hdr, MOE_GATING_SOFTMAX, 0);
         mc->expert_gating_func = MOE_GATING_SOFTMAX;
         mc->expert_weights_norm = 0;
+        mc->first_k_dense_replace = 0;
+        mc->is_moe = true;
+        return moe_shape_check(hdr, mc);
+    }
+    if (strcmp(hdr->arch, "phimoe") == 0) {
+        /* Phi-3.5-MoE routes by sparsemixer (transformers
+         * modeling_phimoe.py, vLLM phimoe.py), top-2. llama.cpp's phi3.cpp
+         * renormalizes a softmax top-2 instead: the same experts, other
+         * weights. The converter writes no gating keys. */
+        if (mc->num_experts_per_tok != 2) {
+            fprintf(stderr, "[gguf_loader] phimoe: expert_used_count %d (sparsemixer routes "
+                            "2 experts)\n", mc->num_experts_per_tok);
+            return TN_ERR_UNSUPPORTED;
+        }
+        mc->expert_gating_func = MOE_GATING_SPARSEMIXER;
+        mc->expert_weights_norm = 0;
+        mc->expert_weights_scale = 0.0f;
         mc->first_k_dense_replace = 0;
         mc->is_moe = true;
         return moe_shape_check(hdr, mc);
@@ -3626,7 +3648,9 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         /* FFN norm (rms_ffn_weight); GPT-OSS names it post_attention_norm.
          * Phi-2 has none (a parallel FFN reads the attention's norm), and
          * LayerNorm biases. */
-        if (cfg->layer_norm && !arch_is_cohere(hdr->arch)) {
+        /* Phi-3.5-MoE's RMSNorms carry biases too (llama.cpp phi3.cpp). */
+        const int phimoe = strcmp(hdr->arch, "phimoe") == 0;
+        if ((cfg->layer_norm && !arch_is_cohere(hdr->arch)) || phimoe) {
             snprintf(name_buf, sizeof(name_buf), "blk.%d.attn_norm.bias", l);
             w->att_norm_b[l] = f32_exact(hdr, name_buf, (size_t)dim);
             if (!w->att_norm_b[l]) return TN_ERR_INVALID_WEIGHTS;
@@ -3637,7 +3661,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             w->rms_ffn_weight[l] = norm_to_f32(hdr, name_buf, (size_t)dim, store);
             if (!w->rms_ffn_weight[l]) return TN_ERR_INVALID_WEIGHTS;
         }
-        if (!cfg->parallel_ffn && cfg->layer_norm) {
+        if (!cfg->parallel_ffn && (cfg->layer_norm || phimoe)) {
             snprintf(name_buf, sizeof(name_buf), "blk.%d.ffn_norm.bias", l);
             w->ffn_norm_b[l] = f32_exact(hdr, name_buf, (size_t)dim);
             if (!w->ffn_norm_b[l]) return TN_ERR_INVALID_WEIGHTS;
@@ -3831,6 +3855,10 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             if (re == TN_OK && gmc.n_shared_experts > 0)
                 re = load_shared_expert_raw(w, hdr, l, dim, gmc.shared_expert_hidden_dim);
             if (re != TN_OK) return re;
+            if (strcmp(hdr->arch, "phimoe") == 0) {
+                w->bo[l] = f32_exact(hdr, name_with(name_buf, l, "attn_output.bias"), (size_t)dim);
+                if (!w->bo[l]) return TN_ERR_INVALID_WEIGHTS;
+            }
         } else if (arch_gelu_layernorm(hdr->arch)) {
             /* Phi-2, StarCoder2, Falcon: a gateless GELU FFN; w1 is the up
              * projection, w3 stays NULL. Both projections and the attention
@@ -3912,11 +3940,12 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
     /* 3. Final RMS norm; Phi-2's LayerNorm and classifier have biases. */
     w->rms_final_weight = norm_to_f32(hdr, "output_norm.weight", (size_t)dim, store);
     if (!w->rms_final_weight) return TN_ERR_INVALID_WEIGHTS;
-    if (arch_gelu_layernorm(hdr->arch)) {
+    const int phimoe = strcmp(hdr->arch, "phimoe") == 0;
+    if (arch_gelu_layernorm(hdr->arch) || phimoe) {
         w->final_norm_b = f32_exact(hdr, "output_norm.bias", (size_t)dim);
         if (!w->final_norm_b) return TN_ERR_INVALID_WEIGHTS;
     }
-    if (strcmp(hdr->arch, "phi2") == 0) {
+    if (strcmp(hdr->arch, "phi2") == 0 || phimoe) {
         w->wcls_b = f32_exact(hdr, "output.bias", (size_t)cfg->vocab_size);
         if (!w->wcls_b) return TN_ERR_INVALID_WEIGHTS;
     }

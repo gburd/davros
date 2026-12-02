@@ -121,6 +121,13 @@ typedef struct {
 /* Llama 4 (llama.cpp LLM_ARCH_LLAMA4): top-k on the raw logits, each pick
  * weighted by the sigmoid of its logit. */
 #define MOE_GATING_LLAMA4 4
+/* PhiMoE (transformers modeling_phimoe.py sparsemixer, inference): top-2
+ * only. The first pick is the largest logit, weighted by the softmax over
+ * the logits within 2 * jitter_eps (relative) of it; the second is the
+ * largest of the rest, weighted the same way over the rest. The two
+ * weights do not sum to 1. */
+#define MOE_GATING_SPARSEMIXER 5
+#define MOE_SPARSEMIXER_JITTER_EPS 0.01f   /* Phi-3.5-MoE's router_jitter_noise */
 
 /* True for models whose per-token state is recurrent (cannot be rewound to
  * an arbitrary earlier position or batched across positions): Qwen3.5/3.6

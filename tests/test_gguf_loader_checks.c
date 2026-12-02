@@ -420,7 +420,7 @@ static void test_supported_archs_load(void) {
 }
 
 static void test_unknown_arch_refused(void) {
-    const char *archs[] = { "foo", "gemma", "gemma3n", "phimoe", "starcoder" };
+    const char *archs[] = { "foo", "gemma", "gemma3n", "phi4mm", "starcoder" };
     for (size_t i = 0; i < sizeof(archs) / sizeof(archs[0]); i++) {
         GGUFHeader *h = build_llama(archs[i], 0);
         Config cfg;
@@ -754,6 +754,14 @@ static float bf16_trunc(float f) {
  * (left as softmax probabilities when g_ref_renorm is 0), SwiGLU per expert,
  * the weighted sum into out. */
 static int g_ref_renorm = 1;
+/* PhiMoE: sparsemixer routing (top-2, each pick its own softmax over the
+ * logits within 2 * 0.01 relative of it) and LayerNorms with biases. */
+static int g_ref_sparsemixer = 0, g_ref_layernorm = 0;
+static void ref_layernorm(float *o, const float *x, const float *w, const float *b, int n);
+/* The norm of a block: RMSNorm plus the bias when the fixture has one, or
+ * LayerNorm (g_ref_layernorm). */
+static void ref_block_norm(GGUFHeader *h, float *o, const float *x, const char *wn,
+                           const char *bn);
 
 static void ref_moe_ffn(GGUFHeader *h, const float *xb, float *out) {
     enum { MAXE = 8 };
@@ -776,10 +784,29 @@ static void ref_moe_ffn(GGUFHeader *h, const float *xb, float *out) {
         taken[best] = 1;
         wsum += p[best];
     }
+    float smw[MAXE] = { 0 };
+    if (g_ref_sparsemixer) {
+        /* transformers' sparsemixer on the raw logits, not p. */
+        float lg[MAXE];
+        int tk[MAXE] = { 0 };
+        ref_matvec(lg, xb, tdata(h, "blk.0.ffn_gate_inp.weight"), D, ne);
+        for (int j = 0; j < 2; j++) {
+            int best = -1;
+            for (int e = 0; e < ne; e++) if (!tk[e] && (best < 0 || lg[e] > lg[best])) best = e;
+            double z = 0.0;
+            for (int e = 0; e < ne; e++) {
+                const float f = fmaxf(fabsf(lg[e]), lg[best]);
+                if (!tk[e] && (lg[best] - lg[e]) / f <= 0.02f) z += exp(lg[e] - lg[best]);
+            }
+            pick[j] = best;
+            smw[j] = (float)(1.0 / z);
+            tk[best] = 1;
+        }
+    }
     for (int i = 0; i < D; i++) out[i] = 0.0f;
     for (int j = 0; j < k; j++) {
         const int e = pick[j];
-        const float wt = g_ref_renorm ? p[e] / wsum : p[e];
+        const float wt = g_ref_sparsemixer ? smw[j] : g_ref_renorm ? p[e] / wsum : p[e];
         ref_matvec(ga, xb, tdata(h, "blk.0.ffn_gate_exps.weight") + (size_t)e * FF * D, D, FF);
         ref_matvec(up, xb, tdata(h, "blk.0.ffn_up_exps.weight") + (size_t)e * FF * D, D, FF);
         for (int i = 0; i < FF; i++) ga[i] = ga[i] / (1.0f + expf(-ga[i])) * up[i];
@@ -796,9 +823,17 @@ static int g_ref_nope = 0;     /* 1: no RoPE (a NoPE layer) */
 /* OLMoE: RMSNorm of all of Q and all of K (attn_q_norm, attn_k_norm) before
  * NEOX rotation, instead of NORM rotation without a QK-norm */
 static int g_ref_olmoe = 0;
+static int g_ref_neox = 0;     /* 1: NEOX rotation without OLMoE's QK-norm (PhiMoE) */
 /* Granite's multipliers in the reference: embedding, attention scale,
  * residual, logit divisor (0 = none) */
 static float g_ref_gr[4];
+
+/* y += the tensor `name` of h (n F32 values) when the fixture has it: the
+ * biases of the families that carry them (PhiMoE's RMSNorm biases too). */
+static void ref_add_bias(GGUFHeader *h, const char *name, float *y, int n) {
+    const GGUFTensor *t = find_mut(h, name);
+    for (int i = 0; t && i < n; i++) y[i] += ((const float *)t->data)[i];
+}
 
 static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
     enum { MAXP = 6 };
@@ -809,15 +844,18 @@ static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
         int tok = pos + 1;
         for (int i = 0; i < D; i++) x[i] = tdata(h, "token_embd.weight")[tok * D + i];
         for (int i = 0; g_ref_gr[0] > 0.0f && i < D; i++) x[i] *= g_ref_gr[0];
-        ref_rmsnorm(xb, x, tdata(h, "blk.0.attn_norm.weight"), D);
+        ref_block_norm(h, xb, x, "blk.0.attn_norm.weight", "blk.0.attn_norm.bias");
         ref_matvec(q, xb, tdata(h, "blk.0.attn_q.weight"), D, qw);
         ref_matvec(kc[pos], xb, tdata(h, "blk.0.attn_k.weight"), D, kw);
         ref_matvec(vc[pos], xb, tdata(h, "blk.0.attn_v.weight"), D, kw);
+        ref_add_bias(h, "blk.0.attn_q.bias", q, qw);
+        ref_add_bias(h, "blk.0.attn_k.bias", kc[pos], kw);
+        ref_add_bias(h, "blk.0.attn_v.bias", vc[pos], kw);
         if (g_ref_olmoe) {
             ref_rmsnorm(q, q, tdata(h, "blk.0.attn_q_norm.weight"), qw);
             ref_rmsnorm(kc[pos], kc[pos], tdata(h, "blk.0.attn_k_norm.weight"), kw);
         }
-        for (int hh = 0; g_ref_olmoe && hh < H + KVH; hh++) {   /* NEOX rope: (i, i + hd/2) */
+        for (int hh = 0; (g_ref_olmoe || g_ref_neox) && hh < H + KVH; hh++) {   /* NEOX rope */
             float *v = hh < H ? q + hh * hd : kc[pos] + (hh - H) * hd;
             for (int i = 0; i < hd / 2; i++) {
                 float th = (float)pos / powf(10000.0f, (float)(2 * i) / (float)hd);
@@ -826,7 +864,7 @@ static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
                 v[i + hd / 2] = a * sn + b * c;
             }
         }
-        for (int hh = 0; !g_ref_nope && !g_ref_olmoe && hh < H + KVH; hh++) {   /* NORM rope */
+        for (int hh = 0; !g_ref_nope && !g_ref_olmoe && !g_ref_neox && hh < H + KVH; hh++) {
             float *v = hh < H ? q + hh * hd : kc[pos] + (hh - H) * hd;
             for (int i = 0; i < hd / 2; i++) {
                 float th = (float)pos / powf(10000.0f, (float)(2 * i) / (float)hd);
@@ -853,9 +891,10 @@ static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
             }
         }
         ref_matvec(tmp, o, tdata(h, "blk.0.attn_output.weight"), qw, D);
+        ref_add_bias(h, "blk.0.attn_output.bias", tmp, D);
         const float rs = g_ref_gr[2] > 0.0f ? g_ref_gr[2] : 1.0f;
         for (int i = 0; i < D; i++) x[i] += rs * tmp[i];
-        ref_rmsnorm(xb, x, tdata(h, "blk.0.ffn_norm.weight"), D);
+        ref_block_norm(h, xb, x, "blk.0.ffn_norm.weight", "blk.0.ffn_norm.bias");
         if (find_mut(h, "blk.0.ffn_gate_inp.weight")) {
             ref_moe_ffn(h, xb, tmp);
         } else {
@@ -866,10 +905,16 @@ static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
         }
         for (int i = 0; i < D; i++) x[i] += rs * tmp[i];
     }
-    ref_rmsnorm(xb, x, tdata(h, "output_norm.weight"), D);
+    ref_block_norm(h, xb, x, "output_norm.weight", "output_norm.bias");
+    /* The head: output.weight when the fixture has one, else the tied
+     * embedding (both widened to BF16 by the loader). */
+    const float *head = find_mut(h, "output.weight") ? tdata(h, "output.weight")
+                                                     : tdata(h, "token_embd.weight");
     for (int v = 0; v < V; v++) {
         float acc = 0.0f;
-        for (int i = 0; i < D; i++) acc += bf16_trunc(tdata(h, "token_embd.weight")[v * D + i]) * xb[i];
+        for (int i = 0; i < D; i++) acc += bf16_trunc(head[v * D + i]) * xb[i];
+        const GGUFTensor *ob = find_mut(h, "output.bias");
+        if (ob) acc += ((const float *)ob->data)[v];
         logits[v] = g_ref_gr[3] > 0.0f ? acc / g_ref_gr[3] : acc;
     }
 }
@@ -2945,6 +2990,77 @@ static void test_granite_multipliers(void) {
     free(h);
 }
 
+/* PhiMoE (Phi-3.5-MoE): the Mixtral fixture as phimoe, as transformers'
+ * modeling_phimoe.py: LayerNorms with biases, biases on Q/K/V, the
+ * attention output and the classifier, NEOX rotation, and sparsemixer
+ * routing; one token at a time and batched. llama.cpp's approximation
+ * (RMSNorm plus the bias, a renormalized softmax top-2) differs. */
+static void test_phimoe_matches_reference(void) {
+    const int NP = 3;
+    GGUFHeader *h = build_moe_arch("phimoe", 4, 2);
+    static const char *const bias[] = { "blk.0.attn_norm.bias", "blk.0.ffn_norm.bias",
+                                        "blk.0.attn_q.bias", "blk.0.attn_output.bias",
+                                        "output_norm.bias" };
+    for (size_t i = 0; i < sizeof(bias) / sizeof(bias[0]); i++) tensor_f32(h, bias[i], D, 0);
+    tensor_f32(h, "blk.0.attn_k.bias", KVH * (D / H), 0);
+    tensor_f32(h, "blk.0.attn_v.bias", KVH * (D / H), 0);
+    tensor_f32(h, "output.weight", D, V);
+    tensor_f32(h, "output.bias", V, 0);
+    Loaded L;
+    TernaryError le = load(h, &L);
+    TEST_ASSERT(le == TN_OK && weights_gguf_last_unused_count() == 0,
+                "phimoe fixture loads, every tensor used");
+    if (le != TN_OK) { unload(&L, h); return; }
+    float ref[V], approx[V], maxr = 0.0f, da = 0.0f, d1 = INFINITY, d2 = INFINITY;
+    g_ref_neox = 1;
+    ref_forward(h, D / H, NP, approx);
+    g_ref_sparsemixer = g_ref_layernorm = 1;
+    ref_forward(h, D / H, NP, ref);
+    g_ref_sparsemixer = g_ref_layernorm = 0;
+    g_ref_neox = 0;
+    for (int v = 0; v < V; v++) {
+        maxr = fmaxf(maxr, fabsf(ref[v]));
+        da = fmaxf(da, fabsf(approx[v] - ref[v]));
+    }
+    TEST_ASSERT(L.cfg.layer_norm && L.mc.expert_gating_func == MOE_GATING_SPARSEMIXER &&
+                    da > 1e-3f * maxr,
+                "phimoe: LayerNorm and sparsemixer, which differ from llama.cpp's approximation");
+    L.cfg.seq_len = 8;
+    RunState s;
+    if (run_state_alloc_model(&s, &L.cfg, &L.mc, 8) == TN_OK) {
+        float *lg = NULL;
+        for (int pos = 0; pos < NP; pos++)
+            lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+        d1 = 0.0f;
+        for (int v = 0; lg && v < V; v++) d1 = fmaxf(d1, fabsf(lg[v] - ref[v]));
+        if (!lg) d1 = INFINITY;
+        run_state_free_model(&s, &L.cfg, &L.mc);
+    }
+    char msg[128];
+    snprintf(msg, sizeof(msg), "phimoe matches the reference (%.3g of %.3g)", (double)d1,
+             (double)maxr);
+    TEST_ASSERT(maxr > 0.0f && d1 < 1e-4f * maxr, msg);
+    SpecBatchScratch sb;
+    memset(&sb, 0, sizeof(sb));
+    if (run_state_alloc_model(&s, &L.cfg, &L.mc, 8) == TN_OK &&
+        spec_batch_scratch_alloc(&sb, &L.cfg, NP) == TN_OK) {
+        int toks[3] = { 1, 2, 3 }, pos[3] = { 0, 1, 2 };
+        RunState *st[3] = { &s, &s, &s };
+        unsigned char want[3] = { 0, 0, 1 };
+        float lg[V];
+        if (transformer_forward_multi_ex(toks, pos, st, NP, want, &L.cfg, &L.w, &sb, &L.mc, NULL,
+                                         lg) == TN_OK) {
+            d2 = 0.0f;
+            for (int v = 0; v < V; v++) d2 = fmaxf(d2, fabsf(lg[v] - ref[v]));
+        }
+        run_state_free_model(&s, &L.cfg, &L.mc);
+    }
+    spec_batch_scratch_free(&sb);
+    snprintf(msg, sizeof(msg), "phimoe batched prefill matches the reference (%.3g)", (double)d2);
+    TEST_ASSERT(d2 < 1e-4f * maxr, msg);
+    unload(&L, h);
+}
+
 /* Granite-MoE: the Mixtral fixture as granitemoe with Granite's four
  * multipliers, against the reference with them (llama.cpp granite.cpp
  * routes it as Mixtral: softmax top-k renormalized), one token at a time. */
@@ -3180,6 +3296,16 @@ static void ref_layernorm(float *o, const float *x, const float *w, const float 
     for (int i = 0; i < n; i++) v += (x[i] - m) * (x[i] - m);
     v /= n;
     for (int i = 0; i < n; i++) o[i] = (float)((x[i] - m) / sqrt(v + 1e-5)) * w[i] + b[i];
+}
+
+static void ref_block_norm(GGUFHeader *h, float *o, const float *x, const char *wn,
+                           const char *bn) {
+    if (g_ref_layernorm) {
+        ref_layernorm(o, x, tdata(h, wn), tdata(h, bn), D);
+        return;
+    }
+    ref_rmsnorm(o, x, tdata(h, wn), D);
+    ref_add_bias(h, bn, o, D);
 }
 
 /* Scalar Phi-2 forward written from llama.cpp's phi2.cpp: LayerNorm, Q/K/V
@@ -4442,6 +4568,7 @@ int main(void) {
     RUN_TEST(test_mixtral_matches_reference);
     RUN_TEST(test_olmoe_matches_reference);
     RUN_TEST(test_granitemoe_matches_reference);
+    RUN_TEST(test_phimoe_matches_reference);
     RUN_TEST(test_mixtral_ffn_applies_each_expert);
     RUN_TEST(test_deepseek2_widened_shared_expert);
     RUN_TEST(test_deepseek3_split_mla_matches_reference);

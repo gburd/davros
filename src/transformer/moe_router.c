@@ -130,9 +130,47 @@ void moe_router_forward_opts(float       *expert_scores,
     moe_router_select(expert_scores, selected_experts, selected_scores, num_experts, top_k, opts);
 }
 
+/* One sparsemixer pick (PhiMoE): the largest logit not yet taken, and its
+ * weight, the softmax over the logits l not taken with
+ * (best - l) / max(|l|, best) <= 2 * eps (transformers' mask: |l| clamped
+ * below at best). The second pick's mask divides by the original logits, as
+ * there. */
+static void sparsemixer_pick(const float *logits, const int *taken, int n, float eps,
+                             int *pick, float *weight) {
+    int best = -1;
+    for (int e = 0; e < n; e++)
+        if (!taken[e] && (best < 0 || logits[e] > logits[best])) best = e;
+    *pick = best;
+    *weight = 0.0f;
+    if (best < 0) return;
+    const float top = logits[best];
+    double sum = 0.0;
+    for (int e = 0; e < n; e++) {
+        if (taken[e]) continue;
+        const float factor = fabsf(logits[e]) > top ? fabsf(logits[e]) : top;
+        if ((top - logits[e]) / factor > 2.0f * eps) continue;
+        sum += exp((double)(logits[e] - top));
+    }
+    *weight = (float)(1.0 / sum);
+}
+
+/* PhiMoE's routing (MOE_GATING_SPARSEMIXER) over raw logits: top-2, each
+ * pick weighted on its own (moe_config.h). */
+static void sparsemixer_select(const float *logits, int n, int *sel, float *w) {
+    int taken[MOE_MAX_EXPERTS] = { 0 };
+    for (int i = 0; i < 2; i++) {
+        sparsemixer_pick(logits, taken, n, MOE_SPARSEMIXER_JITTER_EPS, &sel[i], &w[i]);
+        if (sel[i] >= 0) taken[sel[i]] = 1;
+    }
+}
+
 void moe_router_select(float *expert_scores, int *selected_experts, float *selected_scores,
                        int num_experts, int top_k, const MoERouterOpts *opts) {
     const int gating = (opts && opts->gating_func) ? opts->gating_func : MOE_GATING_SOFTMAX;
+    if (gating == MOE_GATING_SPARSEMIXER && top_k == 2) {
+        sparsemixer_select(expert_scores, num_experts, selected_experts, selected_scores);
+        return;
+    }
     if (opts && opts->logit_bias)
         for (int e = 0; e < num_experts; e++) expert_scores[e] += opts->logit_bias[e];
     /* Step 2: Softmax — convert raw logits to probabilities.
