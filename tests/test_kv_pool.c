@@ -78,6 +78,34 @@ static void test_table_walk(void) {
     kv_pool_free(&p);
 }
 
+/* A pool of another shape than cfg's (KvPoolSpec n_layers, n_kv_heads,
+ * k_only): one row per layer and position (absorbed MLA's latent), K only,
+ * sized and committed for that shape; a quantized K-only pool is refused. */
+static void test_shape(void) {
+    Config c = small_cfg();
+    KvPool p;
+    KvPoolSpec sp = { 12, 4, 4, KV_TYPE_F32, NULL };
+    const KvPoolShape one_head = { 3, 1, 1 };
+    TEST_ASSERT(kv_pool_create_shaped(&p, &c, &sp, &one_head) == TN_OK,
+                "pool of 3 layers x 1 head, K only");
+    TEST_ASSERT(p.rows_per_block == 12 && p.k && !p.v && p.n_kv_heads == 1,
+                "its rows per block, K storage, no V");
+    TEST_ASSERT_EQ(kv_pool_bytes_per_pos(&p), (size_t)(3 * 12 * 4), "bytes per position: K only");
+    RunState s;
+    memset(&s, 0, sizeof(s));
+    static const int table[2] = { 3, 0 };
+    kv_pool_attach(&p, &s, table);
+    int b = kv_pool_alloc(&p);
+    float *row = s.key_cache + kv_row(&s, 2, 0, 7, p.n_kv_heads) * (size_t)p.head_dim;
+    row[11] = 1.0f;   /* the last float of layer 2's row at position 7: block 0 */
+    TEST_ASSERT(b == 0 && row + 12 == p.k + p.rows_per_block * 12,
+                "layer 2's last position of block 0 ends the block");
+    kv_pool_free(&p);
+    sp.kv_type = KV_TYPE_I8;
+    TEST_ASSERT(kv_pool_create_shaped(&p, &c, &sp, &one_head) == TN_ERR_INVALID_ARGS,
+                "a quantized K-only pool is refused");
+}
+
 /* The block prefix cache: register, hit, a hash collision that must miss,
  * revival from the cached free list in LRU order, and eviction dropping a
  * block's registration and its children's. */
@@ -340,6 +368,7 @@ static void test_admit_second(void) {
 int main(void) {
     RUN_TEST(test_alloc_free_refcount);
     RUN_TEST(test_table_walk);
+    RUN_TEST(test_shape);
     RUN_TEST(test_prefix_cache);
     RUN_TEST(test_prefix_cache_kv_key);
     RUN_TEST(test_each_chain);

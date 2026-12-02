@@ -9,15 +9,18 @@
  * every layer and KV head of the generic dense/GQA cache, as F32 or as
  * quantized rows (--kv-type i8/i4, the same row format as a contiguous
  * RunState), or of Qwen3's wide-head cache (F32 rows of attn_head_dim,
- * 2026-11-17). A sequence owns a block table (block ids, position p in
+ * 2026-11-17), or, F32, of the caches the spec shapes (2026-12-03, ROADMAP
+ * 3.3: Qwen3.5's full-attention layers, MLA's latent or its K/V and rope
+ * key). A sequence owns a block table (block ids, position p in
  * table[p / block_size]); a RunState attached to the pool
  * (kv_pool_attach) reads and writes its KV through that table, so the
  * attention code addresses a row with kv_row() whichever layout the state
  * has.
  *
- * Block layout: block b holds rows_per_block = n_layers (Config.kv_layers
- * when set) x n_kv_heads x block_size rows, ordered [layer][kv_head][position in block], so one
- * head's positions inside a block are contiguous, as in the contiguous
+ * Block layout: block b holds rows_per_block = n_layers x n_kv_heads x
+ * block_size rows (the spec's shape, else cfg's, whose n_layers is
+ * Config.kv_layers when set), ordered [layer][kv_head][position in block],
+ * so one head's positions inside a block are contiguous, as in the contiguous
  * cache. Row r's F32 data is at k + r * head_dim; quantized data at
  * kq + r * row_bytes and its scales at ks + r * row_scales.
  *
@@ -67,6 +70,8 @@ typedef struct {
     int    block_shift;      /* log2(block_size) */
     size_t rows_per_block;   /* KV layers * n_kv_heads * block_size */
     int    head_dim;
+    int    n_kv_heads;       /* the row index's heads (kv_row's n_kv_heads) */
+    int    k_only;           /* no V storage (KvPoolShape.k_only) */
     int    kv_type;          /* KVCacheType */
     int    row_bytes, row_scales;   /* quantized row layout (kvq_row_layout) */
     size_t block_bytes;      /* bytes of one block in each of k/v (or kq/vq) */
@@ -128,9 +133,21 @@ typedef struct {
     const char *offload_dir;
 } KvPoolSpec;
 
+/* The cache's shape when it is not cfg's n_layers x n_kv_heads of K and V
+ * rows (a field 0: cfg's): Qwen3.5 keeps rows for its full-attention
+ * layers only; absorbed MLA one latent row per layer and position (one
+ * head, K only: value_cache stays NULL); split MLA one head more for its
+ * shared rope key. K only needs F32 rows. */
+typedef struct {
+    int n_layers, n_kv_heads, k_only;
+} KvPoolShape;
+
 /* Creates a pool for cfg's layers and KV heads as spec says. Storage is
  * committed lazily: a block costs memory once it is used. */
 TernaryError kv_pool_create(KvPool *p, const Config *cfg, const KvPoolSpec *spec);
+/* The same, of the given shape (NULL: cfg's). */
+TernaryError kv_pool_create_shaped(KvPool *p, const Config *cfg, const KvPoolSpec *spec,
+                                   const KvPoolShape *shape);
 void kv_pool_free(KvPool *p);
 
 /* Takes a free block (reference count 1, its pages committed), or -1 when

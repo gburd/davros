@@ -75,21 +75,33 @@ static TernaryError pool_storage(KvPool *p, const char *dir, const size_t *sizes
 }
 
 TernaryError kv_pool_create(KvPool *p, const Config *cfg, const KvPoolSpec *spec) {
+    return kv_pool_create_shaped(p, cfg, spec, NULL);
+}
+
+TernaryError kv_pool_create_shaped(KvPool *p, const Config *cfg, const KvPoolSpec *spec,
+                                   const KvPoolShape *shape) {
     memset(p, 0, sizeof(*p));
+    const KvPoolShape cfg_shape = { 0, 0, 0 };
+    const KvPoolShape *sh = shape ? shape : &cfg_shape;
     if (!cfg || !spec || spec->head_dim < 0 || spec->n_blocks < 1 || spec->block_size < 1 ||
-        (spec->block_size & (spec->block_size - 1)))
+        (spec->block_size & (spec->block_size - 1)) || sh->n_layers < 0 || sh->n_kv_heads < 0 ||
+        (sh->k_only && spec->kv_type != KV_TYPE_F32))
         return TN_ERR_INVALID_ARGS;
     const int n_blocks = spec->n_blocks, block_size = spec->block_size;
+    /* Gemma 4's layers from kv_layers on read an earlier layer's rows
+     * (config_kv_source), so only the first kv_layers have any. */
+    const int cfg_layers = cfg->kv_layers > 0 ? cfg->kv_layers : cfg->n_layers;
+    const int n_layers = sh->n_layers > 0 ? sh->n_layers : cfg_layers;
+    const int n_heads = sh->n_kv_heads > 0 ? sh->n_kv_heads : cfg->n_kv_heads;
     int kv_type = spec->kv_type;
     int hd = spec->head_dim ? spec->head_dim : config_head_dim(cfg);
     p->n_blocks = n_blocks;
     p->block_size = block_size;
     while ((1 << p->block_shift) < block_size) p->block_shift++;
-    /* Gemma 4's layers from kv_layers on read an earlier layer's rows
-     * (config_kv_source), so only the first kv_layers have any. */
-    const int kv_layers = cfg->kv_layers > 0 ? cfg->kv_layers : cfg->n_layers;
-    p->rows_per_block = (size_t)kv_layers * (size_t)cfg->n_kv_heads * (size_t)block_size;
+    p->rows_per_block = (size_t)n_layers * (size_t)n_heads * (size_t)block_size;
     p->head_dim = hd;
+    p->n_kv_heads = n_heads;
+    p->k_only = sh->k_only != 0;
     /* Step 1: the row format, as run_state_alloc_ex picks it. */
     if (kv_type != KV_TYPE_F32 &&
         kvq_row_layout((KVCacheType)kv_type, hd, &p->row_bytes, &p->row_scales) != 0) {
@@ -107,7 +119,8 @@ TernaryError kv_pool_create(KvPool *p, const Config *cfg, const KvPoolSpec *spec
                         quant ? array_bytes(n_blocks, sc, on_disk) : 1,
                         quant ? array_bytes(n_blocks, sc, on_disk) : 1 };
     void *arr[4] = { NULL, NULL, NULL, NULL };
-    TernaryError e = sizes[0] && sizes[2] ? pool_storage(p, spec->offload_dir, sizes, arr, quant ? 4 : 2)
+    const int n_arr = quant ? 4 : p->k_only ? 1 : 2;
+    TernaryError e = sizes[0] && sizes[2] ? pool_storage(p, spec->offload_dir, sizes, arr, n_arr)
                                           : TN_ERR_OOM;
     p->on_disk = on_disk;
     if (quant) {
@@ -196,7 +209,7 @@ static void block_commit(KvPool *p, int b) {
     size_t off = (size_t)b * p->block_bytes;
     if (p->k) {
         tn_mem_commit((char *)p->k + off, p->block_bytes);
-        tn_mem_commit((char *)p->v + off, p->block_bytes);
+        if (p->v) tn_mem_commit((char *)p->v + off, p->block_bytes);
         return;
     }
     size_t sc = p->rows_per_block * (size_t)p->row_scales * sizeof(float);
@@ -494,5 +507,5 @@ int kv_pool_take_events(KvPool *p, KvPoolEventFn fn, void *ud) {
 size_t kv_pool_bytes_per_pos(const KvPool *p) {
     size_t row = p->kv_type == KV_TYPE_F32 ? (size_t)p->head_dim * sizeof(float)
                                            : (size_t)p->row_bytes + (size_t)p->row_scales * sizeof(float);
-    return 2 * row * (p->rows_per_block / (size_t)p->block_size);
+    return (p->k_only ? 1 : 2) * row * (p->rows_per_block / (size_t)p->block_size);
 }
