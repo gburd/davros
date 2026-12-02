@@ -77,8 +77,12 @@ start_server() {  # start_server <fault> [extra flags]
     # the kv case (ISO empty) passes it itself, to compare like with like.
     local place=
     [ -z "$ISO" ] && place="--placement single"
+    # DAVROS_TEST_CFG_KEPT: the CPU backend fails a step whose part's Config
+    # changed since part_create (the device process once passed a stack
+    # copy that the GPU modules kept a pointer to: wrong text on CUDA).
     # shellcheck disable=SC2086  # E2E_SERVER_ARGS and place are flag lists
-    DAVROS_TEST_FAULT=$fault "$BIN" --model "$MODEL" --port "$PORT" --server --web-ui off \
+    DAVROS_TEST_CFG_KEPT=1 DAVROS_TEST_FAULT=$fault "$BIN" --model "$MODEL" --port "$PORT" \
+        --server --web-ui off \
         --metrics --no-update-check --threads 2 --queue-size 4 --device "$DEV" $ISO \
         $place ${E2E_SERVER_ARGS:-} "$@" > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!

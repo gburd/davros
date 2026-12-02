@@ -385,6 +385,10 @@ typedef struct {
     ThreadPool         *pool;              /* the CPU backend's (tests), else NULL */
     DvDevice           *dev[ISO_MAX_DEVS];
     DvPart             *part[ISO_MAX_PARTS];
+    /* Each part's Config (the model's, with the parent's seq_len and
+     * rope_layout): a module keeps the pointer part_create gets (the CUDA
+     * and Vulkan models read it at every step), so it lives as the part. */
+    Config              part_cfg[ISO_MAX_PARTS];
     IsoShm              shm[ISO_MAX_PARTS];
     int                 max_rows[ISO_MAX_PARTS];
     /* root -> thread: a request; thread -> root: its reply. */
@@ -486,10 +490,11 @@ static void child_part_create(IsoChild *c, const IsoHdr *req, const IsoPartReq *
     }
     DvPartSpec spec = { pr->l0, pr->l1, pr->n_slots, pr->max_seq, pr->max_rows,
                         pr->has_mc ? &c->model.mc : NULL };
-    Config cfg = c->model.cfg;
-    cfg.seq_len = pr->seq_len;
-    cfg.rope_layout = pr->rope_layout;
-    c->part[h] = c->ops->part_create(c->dev[d], &cfg, &c->model.w, &spec, err, sizeof(err));
+    Config *cfg = &c->part_cfg[h];
+    *cfg = c->model.cfg;
+    cfg->seq_len = pr->seq_len;
+    cfg->rope_layout = pr->rope_layout;
+    c->part[h] = c->ops->part_create(c->dev[d], cfg, &c->model.w, &spec, err, sizeof(err));
     if (!c->part[h]) {
         iso_shm_free(s);
         child_reply(c, req, -1, NULL, 0, err);

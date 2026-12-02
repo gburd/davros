@@ -201,8 +201,9 @@ typedef struct DvBackendOps {
     const char *(*supported)(const DvDevice *d, const Config *cfg,
                              const TransformerWeights *w, const MoEConfig *mc);
     /* Places layers [spec->l0, spec->l1) of the model on the device (weights
-     * uploaded or mapped, KV and scratch allocated). The weights must
-     * outlive the part. NULL with a reason in err. */
+     * uploaded or mapped, KV and scratch allocated). NB: cfg and the
+     * weights must outlive the part (the GPU modules keep both pointers and
+     * read cfg at every step). NULL with a reason in err. */
     DvPart     *(*part_create)(DvDevice *d, const Config *cfg, const TransformerWeights *w,
                                const DvPartSpec *spec, char *err, size_t err_cap);
     void        (*part_free)(DvPart *p);

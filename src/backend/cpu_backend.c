@@ -23,6 +23,11 @@ struct DvDevice {
 
 struct DvPart {
     DvDevice                 *d;
+    /* DAVROS_TEST_CFG_KEPT (tests): part_create's cfg pointer and a copy
+     * of what it held then; each step checks the caller kept it unchanged,
+     * which the GPU modules need (they keep the pointer). */
+    const Config             *cfg_seen;
+    Config                    cfg_then;
     Config                    cfg;        /* the model's, with n_layers = l1 - l0 */
     TransformerWeights        w;          /* weights_layer_view at l0 */
     DvPartSpec                spec;
@@ -103,6 +108,10 @@ static DvPart *cpu_part_create(DvDevice *d, const Config *cfg, const Transformer
     if (!p) { set_err(err, err_cap, "out of memory"); return NULL; }
     p->d = d;
     p->spec = *spec;
+    if (getenv("DAVROS_TEST_CFG_KEPT")) {
+        p->cfg_seen = cfg;
+        p->cfg_then = *cfg;
+    }
     p->cfg = *cfg;
     p->cfg.n_layers = spec->l1 - spec->l0;
     p->last = spec->l1 == cfg->n_layers;
@@ -149,6 +158,12 @@ static size_t cpu_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, const M
 static int cpu_begin(DvPart *p, const DvStep *s, int *fence_fd) {
     *fence_fd = -1;
     p->out = NULL;
+    /* DAVROS_TEST_CFG_KEPT: the Config part_create got must still hold
+     * what it held then (a caller that passed a temporary fails here). */
+    if (p->cfg_seen && memcmp(p->cfg_seen, &p->cfg_then, sizeof(Config)) != 0) {
+        fprintf(stderr, "[cpu] part_create's Config changed after the call (DAVROS_TEST_CFG_KEPT)\n");
+        return -1;
+    }
     if (!s || s->n < 1 || s->n > p->spec.max_rows || (!s->tokens) == (!s->x) ||
         (p->spec.l0 == 0) != (s->tokens != NULL))
         return -1;
