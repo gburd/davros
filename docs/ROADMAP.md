@@ -171,7 +171,6 @@ it. "Not planned" is a decision, not a gap in this list.
 | Several GPUs per model (layers over devices, tensor parallel); multi-host tensor parallel | 5.6 |
 | macOS on x86-64 and the M4 serving gap (arm64 builds and passes, 2026-11-27); macOS CI | Stage 4 items 1, 5 |
 | An AVX-512 run of the released binary's AVX-512 kernel copy (x86 without AVX2 done 2026-11-26: the release binary carries baseline, AVX2 and AVX-512 copies and a start-up CPU check) | Stage 4 item 1 |
-| CUDA on Windows (Vulkan on the Arc and FreeBSD's Radeon done) | Stage 4 items 3, 6 |
 | DeepSeek-V3/R1, Kimi-K2, GLM, Llama 4, Qwen3-Next, Gemma 1/3n/4, PhiMoE, Command-R, OLMo, Granite, Falcon, StarCoder2 | 5.9 (the cannot-run table above names each block) |
 | Mamba hybrids other than Nemotron-H (Falcon-H1, Granite-4, Zamba2, Jamba, RWKV, LFM2) | 5.9 (B17, B18) |
 | Jina, NeoBERT and EuroBERT encoders (ModernBERT, laya's decision head and XLM-R done) | 5.13 |
@@ -826,6 +825,9 @@ to follow.
    2.6x llama.cpp's RVV build ([report](reports/rvv-2026-11-25.md); A/B at load 5-10). VLEN 128,
    512 and 1024 checked under qemu only. Open: vector detection off Linux; RISC-V multi-token
    dots for prefill and batched decode; Q3_K's scalar scale decode.)
+   (**2026-12-02**: Q3_K's scale decode and offset run in the vector code (SmolLM2-1.7B Q3_K_M
+   1.15 to 1.58 tok/s on rv). Open: vector detection off Linux; RISC-V multi-token dots for
+   prefill and batched decode.)
 5. macOS (arm64 and x86-64): the kqueue backend, the Accelerate-free CPU path, then Metal
    (5.3, 5.14). (M)
    (**2026-11-27, arm64**: on an EC2 `mac-m4.metal` (M4, 4 P + 6 E cores, 24 GB, macOS 15.8)
@@ -854,6 +856,11 @@ to follow.
    GPU 34.4 / CPU 14.3 tok/s on Q8_0 and 40.1 / 24.2 on Q4_K_M. The engine waits for the GPU on
    its device thread there, because libxtc's `xtc_accel_wait_fence` is Linux-only (a libxtc
    gap: the sync-file fd is pollable on FreeBSD too).)
+   (**2026-12-02**: CUDA on Windows: CMake with `-DDAVROS_CUDA=ON` builds `davros-cuda.dll` with
+   MSVC and CUDA 12.9, 0 warnings; on an EC2 g4dn.xlarge (Tesla T4, Windows Server 2022)
+   test_cu_model, test_cu_ops and test_cu_prefill pass and the GPU e2e scripts pass under Git Bash.
+   FreeBSD's Vulkan waits for a step on libxtc's fence wait (21.13 added it there), not on the
+   device thread.)
 
 Solnix sparcv9 waits on the big-endian decision.
 
