@@ -63,6 +63,15 @@ static void test_row_score(void) {
     TEST_ASSERT(eval_row_score(lg2, 8, ref, 4, &r4) == 0 && r4.kl <= r.kl + 1e-12,
                 "top-4 + rest is a lower bound of the full KL");
 
+    /* k below the vocabulary, worked by hand: the reference puts 0.5 and 0.3
+     * on its top 2 (0.2 on the rest), davros 0.5, 0.45 and 0.05 on the rest,
+     * so KL = 0.3 ln(0.3/0.45) + 0.2 ln(0.2/0.05) = 0.155619; without the
+     * rest bucket it would be negative. */
+    EvalTop top2[2] = { { 0, (float)log(0.5) }, { 1, (float)log(0.3) } };
+    float q4[4] = { (float)log(0.5), (float)log(0.45), (float)log(0.025), (float)log(0.025) };
+    TEST_ASSERT(eval_row_score(q4, 4, top2, 2, &r) == 0, "scores a top-2 row");
+    TEST_ASSERT_FLOAT_EQ(r.kl, 0.155619, 1e-5, "the rest of the vocabulary is one outcome");
+
     /* davros's top-1 outside the reference's top-k: an infinite margin. */
     float lg3[8];
     memcpy(lg3, lg, sizeof(lg));
