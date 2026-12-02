@@ -1,0 +1,187 @@
+{
+ "meta": {
+  "date_utc": "2026-12-02T23:10:12Z",
+  "host": "ip-172-31-45-240",
+  "kernel": "7.0.0-1017-aws",
+  "python": "3.12.3",
+  "model": "/home/ubuntu/w/models/smollm2-1.7b-f16.gguf",
+  "model_sha256_first16MiB": "d62cd5432511cd26a6af308dd0db4bc947626ef2688cbebe67130da379eabae2",
+  "args": {
+   "vllm": "/home/ubuntu/w/vllm",
+   "model": "/home/ubuntu/w/models/smollm2-1.7b-f16.gguf",
+   "out": "/home/ubuntu/w/serve/t4f16/f16-r3",
+   "server": [
+    "davros-cuda:./davros"
+   ],
+   "cpus": "",
+   "threads": 4,
+   "parallel": 16,
+   "ctx": 2048,
+   "concurrency": "1,4,16",
+   "requests": 32,
+   "input_len": 512,
+   "output_len": 128,
+   "rounds": 1,
+   "seed": 303,
+   "gpu": true,
+   "hf_model": "",
+   "davros_args": "",
+   "llama_args": "",
+   "prompt_set": "random",
+   "extra_body": "",
+   "prefix_len": 0
+  },
+  "client": "vllm/benchmarks/lib/endpoint_request_func.py (openai backend)",
+  "servers": {
+   "davros-cuda": {
+    "binary": "/home/ubuntu/w/wt/w8-cu8/davros",
+    "version": [
+     "davros v0.2.0-1317-g1defcd0d-dirty",
+     "SIMD backend (this CPU): AVX-512 VNNI",
+     "Built for: SSE3, SSSE3, SSE4.1, SSE4.2, POPCNT, AVX, F16C, FMA, BMI1, BMI2, AVX2, AVX512F, AVX512DQ, AVX512CD, AVX512BW, AVX512VL, AVX512VNNI"
+    ]
+   }
+  },
+  "lscpu": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           46 bits physical, 48 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  4\nOn-line CPU(s) list:                     0-3\nVendor ID:                               GenuineIntel\nModel name:                              Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz\nCPU family:                              6\nModel:                                   85\nThread(s) per core:                      2\nCore(s) per socket:                      2\nSocket(s):                               1\nStepping:                                7\nBogoMIPS:                                4999.99\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch cpuid_fault pti fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid mpx avx512f avx512dq rdseed adx smap clflushopt clwb avx512cd avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves ida arat pku ospke avx512_vnni\nHypervisor vendor:                       KVM\nVirtualization type:                     full\nL1d cache:                               64 KiB (2 instances)\nL1i cache:                               64 KiB (2 instances)\nL2 cache:                                2 MiB (2 instances)\nL3 cache:                                35.8 MiB (1 instance)\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0-3\nVulnerability Gather data sampling:      Unknown: Dependent on hypervisor status\nVulnerability Ghostwrite:                Not affected\nVulnerability Indirect target selection: Mitigation; Aligned branch/return thunks\nVulnerability Itlb multihit:             KVM: Mitigation: VMX unsupported\nVulnerability L1tf:                      Mitigation; PTE Inversion\nVulnerability Mds:                       Vulnerable: Clear CPU buffers attempted, no microcode; SMT Host state unknown\nVulnerability Meltdown:                  Mitigation; PTI\nVulnerability Mmio stale data:           Vulnerable: Clear CPU buffers attempted, no microcode; SMT Host state unknown\nVulnerability Old microcode:             Not affected\nVulnerability Reg file data sampling:    Not affected\nVulnerability Retbleed:                  Vulnerable\nVulnerability Spec rstack overflow:      Not affected\nVulnerability Spec store bypass:         Vulnerable\nVulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization\nVulnerability Spectre v2:                Mitigation; Retpolines; STIBP disabled; RSB filling; PBRSB-eIBRS Not affected; BHI Retpoline\nVulnerability Srbds:                     Not affected\nVulnerability Tsa:                       Not affected\nVulnerability Tsx async abort:           Not affected\nVulnerability Vmscape:                   Not affected\n",
+  "loadavg_start": "0.22 0.35 0.35 1/217 30509",
+  "gpu": "Tesla T4, 595.112.07, 15360 MiB, 1590 MHz",
+  "loadavg_end": "0.30 0.35 0.35 1/218 32395"
+ },
+ "results": [
+  {
+   "concurrency": 1,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 67.94650400999672,
+   "output_tok_s": 60.28271887833068,
+   "request_s": 0.4709587412369584,
+   "ttft_ms": {
+    "mean": 130.11150596867083,
+    "median": 130.93756300077075,
+    "p99": 138.80398499895819
+   },
+   "tpot_ms": {
+    "mean": 15.69346330093838,
+    "median": 15.65617066928356,
+    "p99": 17.283805826784057
+   },
+   "itl_ms": {
+    "mean": 15.5708581188998,
+    "median": 15.592406500218203,
+    "p99": 20.411798999703024
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 0.05,
+    "gpu_util_pct_mean": 97.6,
+    "gpu_mem_util_pct_mean": 97.4,
+    "gpu_samples": 528,
+    "davros_device_busy_frac": 0.03,
+    "davros_cpu0_busy_frac": 0.0,
+    "davros_gpu0_busy_frac": 0.03,
+    "davros_spec_accept_frac": 0.107,
+    "davros_spec_accepted_per_tok": 0.002,
+    "davros_gpu_busy_frac": 0.976,
+    "davros_idle_with_work_frac": 0.0002,
+    "davros_gpu_step_gap_ms_mean": 0.377
+   },
+   "server": "davros-cuda",
+   "round": 0,
+   "peak_rss_mib": 3816.7
+  },
+  {
+   "concurrency": 4,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 39.16791574399758,
+   "output_tok_s": 104.5753883553966,
+   "request_s": 0.8169952215265359,
+   "ttft_ms": {
+    "mean": 217.50894584374691,
+    "median": 212.251141500019,
+    "p99": 446.9180250016507
+   },
+   "tpot_ms": {
+    "mean": 36.78424677854413,
+    "median": 36.68638962599074,
+    "p99": 38.52758557480938
+   },
+   "itl_ms": {
+    "mean": 36.496869850586755,
+    "median": 35.802918499030056,
+    "p99": 58.09508399761398
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 0.07,
+    "gpu_util_pct_mean": 97.8,
+    "gpu_mem_util_pct_mean": 52.3,
+    "gpu_samples": 312,
+    "davros_device_busy_frac": 0.026,
+    "davros_cpu0_busy_frac": 0.0,
+    "davros_gpu0_busy_frac": 0.026,
+    "davros_spec_accept_frac": 0.095,
+    "davros_spec_accepted_per_tok": 0.001,
+    "davros_gpu_busy_frac": 0.978,
+    "davros_idle_with_work_frac": 0.0001,
+    "davros_gpu_step_gap_ms_mean": 0.757
+   },
+   "server": "davros-cuda",
+   "round": 0,
+   "peak_rss_mib": 3816.7
+  },
+  {
+   "concurrency": 16,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 10.640473879997444,
+   "output_tok_s": 384.94526147936784,
+   "request_s": 3.0073848553075613,
+   "ttft_ms": {
+    "mean": 626.1455910940867,
+    "median": 291.287222500614,
+    "p99": 1873.7153239999316
+   },
+   "tpot_ms": {
+    "mean": 34.612523081936104,
+    "median": 35.77501998426139,
+    "p99": 36.52027592913263
+   },
+   "itl_ms": {
+    "mean": 34.34211274535848,
+    "median": 29.406683999695815,
+    "p99": 60.32946200139122
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 0.23,
+    "gpu_util_pct_mean": 92.4,
+    "gpu_mem_util_pct_mean": 85.6,
+    "gpu_samples": 82,
+    "davros_device_busy_frac": 0.08,
+    "davros_cpu0_busy_frac": 0.0,
+    "davros_gpu0_busy_frac": 0.08,
+    "davros_spec_accept_frac": 0.211,
+    "davros_spec_accepted_per_tok": 0.001,
+    "davros_gpu_busy_frac": 0.936,
+    "davros_idle_with_work_frac": 0.0002,
+    "davros_gpu_step_gap_ms_mean": 2.589
+   },
+   "server": "davros-cuda",
+   "round": 0,
+   "peak_rss_mib": 3816.7
+  }
+ ]
+}

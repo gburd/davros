@@ -1,0 +1,161 @@
+{
+ "meta": {
+  "date_utc": "2026-12-02T07:20:06Z",
+  "host": "ip-172-31-8-54",
+  "kernel": "7.0.0-1017-aws",
+  "python": "3.12.3",
+  "model": "/home/ubuntu/w/models/smollm2-1.7b-q8_0.gguf",
+  "model_sha256_first16MiB": "fc43a8255412714c06b5f814f8fa855d3154d2e970fe644dd586ae25c61c1e23",
+  "args": {
+   "vllm": "/home/ubuntu/w/vllm",
+   "model": "/home/ubuntu/w/models/smollm2-1.7b-q8_0.gguf",
+   "out": "/home/ubuntu/w/serve/t4/vllm-r3",
+   "server": [
+    "vllm:vllm/vllm-openai:latest"
+   ],
+   "cpus": "",
+   "threads": 4,
+   "parallel": 16,
+   "ctx": 2048,
+   "concurrency": "1,4,16",
+   "requests": 32,
+   "input_len": 512,
+   "output_len": 128,
+   "rounds": 1,
+   "seed": 303,
+   "gpu": true,
+   "hf_model": "/home/ubuntu/w/hf/SmolLM2-1.7B-Instruct",
+   "davros_args": "",
+   "prompt_set": "random",
+   "extra_body": "",
+   "prefix_len": 0
+  },
+  "client": "vllm/benchmarks/lib/endpoint_request_func.py (openai backend)",
+  "servers": {
+   "vllm": {
+    "image": "vllm/vllm-openai:latest",
+    "version": [
+     "sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1 2026-11-16T04:49:56.979422945Z"
+    ],
+    "hf_model": "/home/ubuntu/w/hf/SmolLM2-1.7B-Instruct"
+   }
+  },
+  "lscpu": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           46 bits physical, 48 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  4\nOn-line CPU(s) list:                     0-3\nVendor ID:                               GenuineIntel\nModel name:                              Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz\nCPU family:                              6\nModel:                                   85\nThread(s) per core:                      2\nCore(s) per socket:                      2\nSocket(s):                               1\nStepping:                                7\nBogoMIPS:                                5000.00\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch cpuid_fault pti fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid mpx avx512f avx512dq rdseed adx smap clflushopt clwb avx512cd avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves ida arat pku ospke avx512_vnni\nHypervisor vendor:                       KVM\nVirtualization type:                     full\nL1d cache:                               64 KiB (2 instances)\nL1i cache:                               64 KiB (2 instances)\nL2 cache:                                2 MiB (2 instances)\nL3 cache:                                35.8 MiB (1 instance)\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0-3\nVulnerability Gather data sampling:      Unknown: Dependent on hypervisor status\nVulnerability Ghostwrite:                Not affected\nVulnerability Indirect target selection: Mitigation; Aligned branch/return thunks\nVulnerability Itlb multihit:             KVM: Mitigation: VMX unsupported\nVulnerability L1tf:                      Mitigation; PTE Inversion\nVulnerability Mds:                       Vulnerable: Clear CPU buffers attempted, no microcode; SMT Host state unknown\nVulnerability Meltdown:                  Mitigation; PTI\nVulnerability Mmio stale data:           Vulnerable: Clear CPU buffers attempted, no microcode; SMT Host state unknown\nVulnerability Old microcode:             Not affected\nVulnerability Reg file data sampling:    Not affected\nVulnerability Retbleed:                  Vulnerable\nVulnerability Spec rstack overflow:      Not affected\nVulnerability Spec store bypass:         Vulnerable\nVulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization\nVulnerability Spectre v2:                Mitigation; Retpolines; STIBP disabled; RSB filling; PBRSB-eIBRS Not affected; BHI Retpoline\nVulnerability Srbds:                     Not affected\nVulnerability Tsa:                       Not affected\nVulnerability Tsx async abort:           Not affected\nVulnerability Vmscape:                   Not affected\n",
+  "loadavg_start": "0.57 0.60 0.80 1/232 104540",
+  "gpu": "Tesla T4, 595.112.07, 15360 MiB, 1590 MHz",
+  "loadavg_end": "0.66 0.68 0.80 1/235 106904"
+ },
+ "results": [
+  {
+   "concurrency": 1,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 75.3011939470016,
+   "output_tok_s": 54.394887853741636,
+   "request_s": 0.42496006135735653,
+   "ttft_ms": {
+    "mean": 116.77615953146869,
+    "median": 116.95793299804791,
+    "p99": 119.2302670024219
+   },
+   "tpot_ms": {
+    "mean": 17.607530037154657,
+    "median": 17.62272094094628,
+    "p99": 17.671629874003404
+   },
+   "itl_ms": {
+    "mean": 17.607530037154657,
+    "median": 17.615773002034985,
+    "p99": 18.250651999551337
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 0.0,
+    "gpu_util_pct_mean": 99.6,
+    "gpu_mem_util_pct_mean": 93.3,
+    "gpu_samples": 573
+   },
+   "server": "vllm",
+   "round": 0,
+   "peak_rss_mib": 31.5
+  },
+  {
+   "concurrency": 4,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 30.248644567996962,
+   "output_tok_s": 135.41102613019441,
+   "request_s": 1.0578986416421439,
+   "ttft_ms": {
+    "mean": 354.420997218881,
+    "median": 425.51161849951313,
+    "p99": 435.03303100078483
+   },
+   "tpot_ms": {
+    "mean": 26.972800867618275,
+    "median": 26.416039165341083,
+    "p99": 28.685242889756537
+   },
+   "itl_ms": {
+    "mean": 26.972800867618275,
+    "median": 26.415980499223224,
+    "p99": 27.9446079985064
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 0.0,
+    "gpu_util_pct_mean": 99.7,
+    "gpu_mem_util_pct_mean": 70.8,
+    "gpu_samples": 236
+   },
+   "server": "vllm",
+   "round": 0,
+   "peak_rss_mib": 31.5
+  },
+  {
+   "concurrency": 16,
+   "requests": 32,
+   "completed": 32,
+   "wall_s": 18.119437802000903,
+   "output_tok_s": 226.0555788076209,
+   "request_s": 1.7660592094345382,
+   "ttft_ms": {
+    "mean": 1033.503824562672,
+    "median": 1125.9556794993841,
+    "p99": 1706.786782000563
+   },
+   "tpot_ms": {
+    "mean": 62.904348943649396,
+    "median": 61.47464279920529,
+    "p99": 69.04964881102823
+   },
+   "itl_ms": {
+    "mean": 62.904348943649396,
+    "median": 58.70774950017221,
+    "p99": 370.4295320021629
+   },
+   "output_tokens": [
+    128
+   ],
+   "output_tokens_from": "usage",
+   "errors": [],
+   "util": {
+    "cpu_cores_used": 0.0,
+    "gpu_util_pct_mean": 99.1,
+    "gpu_mem_util_pct_mean": 45.2,
+    "gpu_samples": 142
+   },
+   "server": "vllm",
+   "round": 0,
+   "peak_rss_mib": 31.5
+  }
+ ]
+}
