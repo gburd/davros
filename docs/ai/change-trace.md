@@ -4,6 +4,27 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-02. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-02: CUDA on Windows (wip/w8-plat8, ROADMAP 4.6)
+
+- What: `src/cuda/cu_model.c` builds without its step waiter on Windows (`CU_WAITER` 0: no eventfd
+  or pthreads there; begin hands out no fence, end waits for the step), `cu_backend.c` exports
+  `davros_backend_entry` with `__declspec(dllexport)`, CMake names the module `davros-cuda.dll` on
+  Windows and gives it libxtc's compat include path under MSVC (as the OpenVINO and test modules).
+  test_cu_model's part 7 checks that Windows hands out no fd; the CUDA tests time with
+  `timer_now_us` (no `clock_gettime` in MSVC's CRT). e2e_gpu_split sums with awk (Git Bash has
+  no bc).
+- Verified on EC2 g4dn.xlarge (Tesla T4, sm_75), Windows Server 2022 ami-01de10b5f0b219804,
+  driver 576.57 (TCC), CUDA 12.9.1, VS 2022 Build Tools: 0 warnings; test_cu_model 246/246,
+  test_cu_ops and test_cu_prefill pass; e2e under Git Bash with E2E_DEVICE=cuda: gpu_split 14/14,
+  gpu_spec 12/12, moe_split 6/6 (Qwen3-0.9B-A0.6B Q4_K_M), golden_regression 29/29,
+  completions 8/8, sampling_api 42/42, utf8 14/14, json_mode 26/26; test_cu_model's part 14 on
+  the MoE model 17/17. ctest 155/155 on the branch rebased onto 730deb2c, with the Llama 4
+  reference and kv_disk fixes (rows 4-26 and 4-27; both failed on master's own MSVC build).
+  Linux: CUDA (sm_75, sm_89) and HIP modules build with 0 warnings. Decode on the T4,
+  SmolLM2-135M: F16 326 tok/s, Q8_0 427 (CPU, 4 threads: 80 and 93).
+- Affected: src/cuda/cu_model.c, src/cuda/cu_backend.c, CMakeLists.txt, tests/test_cu_model.c,
+  tests/test_cu_prefill.c, tests/e2e_gpu_split.sh.
+
 ### 2026-12-02: `--max-queued-tokens` (wip/w8-batch, ROADMAP 3.6)
 
 - What: `EngineJob.prompt_tokens` (http_server.c `prompt_token_estimate`: token ids exactly,

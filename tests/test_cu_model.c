@@ -71,6 +71,7 @@
 #include "backend/q4k_x8.h"
 #include "backend/to_q8_0.h"
 #include "cli/model_load.h"
+#include "cli/timer.h"
 #include "core/gguf_quant.h"
 #include "core/gguf_reader.h"
 #include "core/run_state.h"
@@ -85,9 +86,11 @@
 #include <stdlib.h>
 #include <string.h>
 #if defined(DAVROS_HAS_CUDA)
-#include <poll.h>   /* the CUDA module is Linux-only */
 #include <time.h>
+#if !defined(_WIN32)
+#include <poll.h>
 #include <unistd.h>
+#endif
 #endif
 
 #if defined(DAVROS_HAS_CUDA)
@@ -494,12 +497,10 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
      * gets position 23's bits again. */
     if (n == 2) {
         cu_tp_test_fault(g, 1, 0.2);
-        struct timespec t0, t1;
-        clock_gettime(CLOCK_MONOTONIC, &t0);
+        const int64_t t0 = timer_now_us();
         TEST_ASSERT(cu_tp_forward(g, &s1, a) != 0,
                     "tensor parallel: a step with a rank missing fails");
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        double took = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
+        double took = (double)(timer_now_us() - t0) * 1e-6;
         printf("  tensor parallel x%d: the step with a rank missing failed after %.3f s (budget "
                "0.2 s)\n",
                n, took);
@@ -525,10 +526,16 @@ static int single_rows(CuModel *gm, LoadedModel *M, ThreadPool *tp, const int *t
         if (p == 0) {
             DvStep s = { 1, &toks[0], NULL, &p, &slot, &want };
             int fd = -1;
+#if defined(_WIN32)
+            /* No waiter on Windows: begin hands out no fd and end waits. */
+            TEST_ASSERT(cu_model_begin(gm, &s, &fd) == 0 && fd < 0,
+                        "begin hands out no fd (Windows)");
+#else
             TEST_ASSERT(cu_model_begin(gm, &s, &fd) == 0 && fd >= 0, "begin hands out a pollable fd");
             struct pollfd pf = { fd, POLLIN, 0 };
             TEST_ASSERT(fd >= 0 && poll(&pf, 1, 60000) == 1, "the fd becomes readable");
             if (fd >= 0) close(fd);
+#endif
             const float *o = cu_model_end(gm);
             TEST_ASSERT(o != NULL, "end returns the logits");
             if (o) memcpy(gl, o, (size_t)V * sizeof(float));

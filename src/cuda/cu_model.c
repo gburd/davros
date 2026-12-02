@@ -14,16 +14,24 @@
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
-#include <poll.h>
-#include <pthread.h>
-#include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+/* The step waiter (CuDev.waiter) hands the engine a pollable eventfd: Linux
+ * and FreeBSD.  Windows has no eventfd, so there begin hands out no fence
+ * and end waits for the step itself, as the Vulkan module does there. */
+#if defined(_WIN32)
+#define CU_WAITER 0
+#else
+#define CU_WAITER 1
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
+#endif
 
 /* cuBLAS takes projections of at least this many rows by default: from 8
  * rows its tensor-core GEMM over F16 weights beats the GEMV, which reads
@@ -86,6 +94,7 @@ struct CuDev {
     int              chained;        /* the step in flight began right after a collect */
     int              collected;      /* a collect since the last begin */
     atomic_ullong    busy_ns, steps;
+#if CU_WAITER
     /* The waiter: waits for each armed step's end event, then makes its
      * eventfd readable (CUDA has no pollable completion). One step in
      * flight per device: one slot. */
@@ -95,6 +104,7 @@ struct CuDev {
     int              wfd;            /* the armed step's eventfd (the waiter's copy), -1: none */
     cudaEvent_t      wev;            /* the event it waits for */
     int              wstop, wfailed;
+#endif
 };
 
 static void set_err(char *err, size_t cap, const char *fmt, const char *detail) {
@@ -133,6 +143,7 @@ int cu_list_devices(char *buf, size_t cap) {
     return n;
 }
 
+#if CU_WAITER
 static void *waiter_main(void *arg) {
     CuDev *d = (CuDev *)arg;
     cudaSetDevice(d->index);
@@ -182,6 +193,9 @@ static int waiter_start(CuDev *d) {
     }
     return 0;
 }
+#else
+static int waiter_start(CuDev *d) { (void)d; return 0; }
+#endif
 
 CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
     int n = 0;
@@ -263,6 +277,7 @@ CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
 
 void cu_dev_close(CuDev *d) {
     if (!d) return;
+#if CU_WAITER
     pthread_mutex_lock(&d->wmu);
     d->wstop = 1;
     pthread_cond_broadcast(&d->wcv);
@@ -270,6 +285,7 @@ void cu_dev_close(CuDev *d) {
     pthread_join(d->waiter, NULL);
     pthread_mutex_destroy(&d->wmu);
     pthread_cond_destroy(&d->wcv);
+#endif
     cudaSetDevice(d->index);
     cudaStreamSynchronize(d->stream);
     cublasDestroy(d->blas);
@@ -316,6 +332,10 @@ void cu_dev_busy(const CuDev *d, unsigned long long *busy_ns, unsigned long long
 /* Arms the waiter for the step whose end is ev: an eventfd the caller owns
  * (*fd_out) and the waiter's dup of it. Returns 0, or -1 (nothing armed). */
 static int waiter_arm(CuDev *d, cudaEvent_t ev, int *fd_out) {
+#if !CU_WAITER
+    (void)d; (void)ev; (void)fd_out;
+    return -1;
+#else
     int fd = eventfd(0, EFD_CLOEXEC);
     if (fd < 0) return -1;
     int mine = dup(fd);
@@ -331,16 +351,20 @@ static int waiter_arm(CuDev *d, cudaEvent_t ev, int *fd_out) {
     pthread_mutex_unlock(&d->wmu);
     *fd_out = fd;
     return 0;
+#endif
 }
 
 /* After the step's fd signalled: whether it failed, and its device time
  * (and the gap since the previous step) into the counters. */
 static int collect(CuDev *d) {
+    int failed = 0;
+#if CU_WAITER
     pthread_mutex_lock(&d->wmu);
     while (d->wfd >= 0) pthread_cond_wait(&d->wcv, &d->wmu);
-    int failed = d->wfailed;
+    failed = d->wfailed;
     d->wfailed = 0;
     pthread_mutex_unlock(&d->wmu);
+#endif
     d->collected = 1;
     if (failed || cudaEventSynchronize(d->ev_end[d->cur]) != cudaSuccess) return -1;
     float ms = 0.0f;
@@ -2197,6 +2221,7 @@ CuModel *cu_tp_rank(CuTp *g, int rank) {
 int cu_tp_forward(CuTp *g, const DvStep *s, float *out) {
     int fd = -1;
     if (cu_tp_begin(g, s, &fd) != 0) return -1;
+#if CU_WAITER
     if (fd >= 0) {
         struct pollfd pf = { fd, POLLIN, 0 };
         int r;
@@ -2205,6 +2230,7 @@ int cu_tp_forward(CuTp *g, const DvStep *s, float *out) {
         close(fd);
         if (r <= 0) return -1;
     }
+#endif
     CuModel *m0 = g->rank[0];
     int rows = m0->pending_n;
     const float *o = cu_tp_end(g);
@@ -2216,6 +2242,7 @@ int cu_tp_forward(CuTp *g, const DvStep *s, float *out) {
 int cu_model_forward(CuModel *m, const DvStep *s, float *out) {
     int fd = -1;
     if (cu_model_begin(m, s, &fd) != 0) return -1;
+#if CU_WAITER
     if (fd >= 0) {
         struct pollfd pf = { fd, POLLIN, 0 };
         int r;
@@ -2224,6 +2251,7 @@ int cu_model_forward(CuModel *m, const DvStep *s, float *out) {
         close(fd);
         if (r <= 0) return -1;
     }
+#endif
     int rows = m->pending_n;
     const float *o = cu_model_end(m);
     if (!o && rows > 0) return -1;

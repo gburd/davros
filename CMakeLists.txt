@@ -712,10 +712,20 @@ if(DAVROS_CUDA)
                           POSITION_INDEPENDENT_CODE ON CUDA_STANDARD 17)
     add_library(davros-cuda MODULE src/cuda/cu_backend.c src/cuda/cu_model.c src/cuda/cu_encoder.c
                 $<TARGET_OBJECTS:davros-cuda-kernels>)
-    set_target_properties(davros-cuda PROPERTIES PREFIX "" SUFFIX ".so"
+    # davros-cuda.so; davros-cuda.dll on Windows (backend.c loads either).
+    set_target_properties(davros-cuda PROPERTIES PREFIX ""
                           C_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON
                           LINKER_LANGUAGE CXX LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+    if(NOT WIN32)
+        set_target_properties(davros-cuda PROPERTIES SUFFIX ".so")
+    endif()
     target_compile_definitions(davros-cuda PRIVATE DAVROS_HAS_CUDA)
+    if(MSVC)
+        # backend.h reaches <pthread.h> (encoder.h, thread_pool.h): libxtc's shims
+        # (include path only; the module links nothing of davros or libxtc).
+        target_include_directories(davros-cuda SYSTEM PRIVATE ${XTC_SRC}/src/inc
+                                   ${XTC_SRC}/src/inc/compat)
+    endif()
     target_link_libraries(davros-cuda PRIVATE CUDA::cudart CUDA::cublas Threads::Threads ${DAVROS_LIBM})
 endif()
 

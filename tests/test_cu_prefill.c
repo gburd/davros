@@ -12,6 +12,7 @@
 #include "test_harness.h"
 #include "backend/backend.h"
 #include "cli/model_load.h"
+#include "cli/timer.h"
 #include "math/simd_dispatch.h"
 #include "threading/thread_pool.h"
 
@@ -29,11 +30,7 @@ const char *__asan_default_options(void) { return "protect_shadow_gap=0"; }   /*
 
 #define ROUNDS 15
 
-static double now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
-}
+static double now_ms(void) { return (double)timer_now_us() / 1e3; }
 
 static int cmp_d(const void *a, const void *b) {
     double x = *(const double *)a, y = *(const double *)b;
