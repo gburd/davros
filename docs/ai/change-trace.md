@@ -4,12 +4,14 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
 
-### 2026-12-02: model families (wip/w8-models8, ROADMAP 5.9; inventory rows 5-61, 5-64, 5-101, 5-65)
+### 2026-12-02: model families (wip/w8-models8, ROADMAP 5.9; rows 5-61, 5-64, 5-101, 5-65, 5-62)
 
 - What: Mistral 7B v0.1's sliding window applied when the GGUF key or config.json gives one
   (`attention.c` decode, tiled and rows paths; `swa_pattern` 0 = every layer); Phi-2, SmolLM3,
   StarCoder2, Granite 3.x, OLMo 2, Falcon, Command-R and Cohere2 load and run on the CPU;
   ggml-org's Qwen3.5 GGUFs (fused `attn_qkv_gate` / `ssm_beta_alpha`, an MTP block) load.
+  The MoE families OLMoE, Granite-MoE, PhiMoE, MiniMax-M2 and Qwen2-MoE take the generic MoE
+  loader.
 - How: the families share new Config fields, all 0 for older models: `layer_norm` (LayerNorm
   with biases through `transformer_norm()`), `parallel_ffn` (attention output to xb2, the FFN
   reads the normed input left in xb), `residual_scale` and `logit_scale` (Granite, Command-R),
@@ -18,11 +20,23 @@
   means a gateless FFN (w1 = up). Fused tensors are row views (`fused_rows()`), so every half
   keeps its zero-copy kernel choice. Most families run the independent-head-width attention;
   StarCoder2 runs the generic one, which gained LayerNorm and the attention output bias.
+  The MoE families: softmax without renormalization (OLMoE, Qwen2-MoE), sigmoid with a
+  selection bias (MiniMax-M2), `residual_scale` in the MoE FFN (Granite-MoE), and a shared
+  expert scaled by sigmoid(`ffn_gate_inp_shexp` . x) (`moe_shared_gate`,
+  `shared_expert_weight()`, Qwen2-MoE; the FFN buffers take the wider of feed_forward_length
+  and the shared width, Qwen2-57B-A14B's 20480). PhiMoE runs transformers' model rather than
+  llama.cpp's: LayerNorms and sparsemixer routing (`MOE_GATING_SPARSEMIXER`, moe_router.c),
+  checked against transformers fp32 on a random PhiMoE.
 - Checked: each family a scalar reference in `test_gguf_loader_checks.c` written from its
   llama.cpp `src/models/*.cpp`, decode and batched; real Q8_0 files against llama.cpp
-  (greedy and wikitext-2 PPL within 0.3%): `/scratch/davros/w8-models8/report-draft.md`.
-- Open: the GPU modules do not check the new fields (Command-R passes `vk_model_supported`);
-  OLMo 3's window, Falcon-40B's second norm, Command R+'s QK norms refused at load.
+  (greedy and wikitext-2 PPL within 0.3%; Qwen1.5-MoE Q4_K_M 0.35%):
+  `/scratch/davros/w8-models8/report-draft.md`. MiniMax-M2 has no real-file check: no published
+  GGUF loads until split loading (5-105) and the IQ expert dots (5-106).
+- GPU: `vk_model_supported` and `cu_model_supported` refuse each new field, tested without a
+  GPU in `test_vk_model.c` and `test_cu_model.c`; vk8/cu8 remove a refusal as they implement it.
+- Open: OLMo 3's window, Falcon-40B's second norm, Falcon-RW (biases, ALiBi), Granite's optional
+  biases and Command R+'s QK norms are refused at load; StarCoder2's 4096 window is not applied
+  (llama.cpp's converter writes no key, as for Mistral v0.1's GGUFs).
 
 ### 2026-12-03: routed experts on CUDA (wip/w8-cu8, ROADMAP 5.4 / 5.5, 5-18)
 
