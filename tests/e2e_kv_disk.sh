@@ -360,8 +360,9 @@ print(max([struct.unpack_from("<i", open(f, "rb").read(48), 44)[0]
            for f in glob.glob(sys.argv[1] + "/*.dvkv")] or [0]))
 PY
 )
+msg="shutdown writes the snapshot store: the earlier conversation's reply too"
 [ "$nt" -ge $((pa + 64)) ] &&
-    pass "shutdown writes the snapshot store: the earlier conversation's reply too ($nt positions, prompt $pa)" ||
+    pass "$msg ($nt positions, prompt $pa)" ||
     fail "snapshot store at shutdown: longest checkpoint $nt positions, prompt $pa"
 
 # 12. Names that are not regular files: the server skips them, answers,
