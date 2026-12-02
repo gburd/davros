@@ -1214,14 +1214,13 @@ template <int HD>
 static int attn_rows_fits(int smem_optin) {
     size_t sm = attn_rows_smem<HD>();
     if (!CU_TENSOR_CORES) return 0;   /* as cu_gemv_q8_mma_usable */
+    /* Named, so the HIP name mapping's macros see one argument each. */
+    auto *const k16 = attn_rows_kernel<HD, false>, *const k8 = attn_rows_kernel<HD, true>;
     cudaFuncAttributes fa;
-    if (cudaFuncGetAttributes(&fa, attn_rows_kernel<HD, false>) != cudaSuccess || code_arch(&fa) < AR_MMA_ARCH)
-        return 0;
+    if (cudaFuncGetAttributes(&fa, k16) != cudaSuccess || code_arch(&fa) < AR_MMA_ARCH) return 0;
     if (sm > (size_t)smem_optin) return 0;
-    return cudaFuncSetAttribute(attn_rows_kernel<HD, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int)sm) == cudaSuccess &&
-           cudaFuncSetAttribute(attn_rows_kernel<HD, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int)sm) == cudaSuccess;
+    return cudaFuncSetAttribute(k16, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) == cudaSuccess &&
+           cudaFuncSetAttribute(k8, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) == cudaSuccess;
 }
 
 extern "C" unsigned cu_attn_rows_setup(int smem_optin) {
