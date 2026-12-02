@@ -16,6 +16,7 @@
 #include "core/platform.h"
 #include "core/weights.h"
 #include "core/step_timing.h"
+#include "transformer/forward.h"
 #include <math.h>
 #include <string.h>
 
@@ -200,9 +201,10 @@ void attention_forward(RunState *s, const TransformerWeights *w,
   /* Map logical position to physical circular buffer slot */
   int mapped_pos = sw_map_position(&s->sw, pos);
 
-  /* Step 1: RMSNorm — normalize s->x into s->xb */
+  /* Step 1: RMSNorm (LayerNorm for StarCoder2) — normalize s->x into s->xb */
   int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-  tn_rmsnorm(s->xb, s->x, w->rms_att_weight[layer], dim, cfg->rms_norm_eps);
+  transformer_norm(s->xb, s->x, w->rms_att_weight[layer],
+                   w->att_norm_b ? w->att_norm_b[layer] : NULL, dim, cfg);
   if (t_step) {
       tn_step_timing_add(TN_STEP_4_PRE_ATTN_RMSNORM,
                          tn_step_timing_now_ns() - t_step);
@@ -381,6 +383,7 @@ void attention_forward(RunState *s, const TransformerWeights *w,
   if (s->active_lora) {
     lora_apply(s->xb2, s->xb, lora_mod(s->active_lora->o, layer), dim, dim, tp);
   }
+  attn_add_bias(s->xb2, w->bo ? w->bo[layer] : NULL, dim);   /* StarCoder2 */
 
 
   /* Step 8: Residual connection — s->x += s->xb2 */
@@ -664,8 +667,9 @@ static TernaryError attention_forward_rows(RunState *const *states, const int *p
   /* rmsnorm is per-row (each token normalizes against its own mean square),
    * so it must loop per token -- not a batchable weight-matrix operation. */
   for (int k = 0; k < n_tokens; k++) {
-    tn_rmsnorm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim,
-               w->rms_att_weight[layer], dim, cfg->rms_norm_eps);
+    transformer_norm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim,
+                     w->rms_att_weight[layer], w->att_norm_b ? w->att_norm_b[layer] : NULL,
+                     dim, cfg);
   }
   if (t_step) {
       tn_step_timing_add(TN_STEP_4_PRE_ATTN_RMSNORM,
@@ -821,6 +825,8 @@ static TernaryError attention_forward_rows(RunState *const *states, const int *p
   }
   if (sb->any_lora)
     lora_apply_rows(sb->xb2, sb->xb, sb->row_lora, LORA_TARGET_O, layer, dim, dim, n_tokens, tp);
+  for (int k = 0; w->bo && w->bo[layer] && k < n_tokens; k++)
+    attn_add_bias(sb->xb2 + (size_t)k * dim, w->bo[layer], dim);
 
   /* Residual: elementwise, so one call over the full n_tokens*dim span is
    * equivalent to n_tokens per-row calls (row boundaries don't matter for

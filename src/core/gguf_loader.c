@@ -295,8 +295,8 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
     "llama", "llama4", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba",
-    "nemotron_h_moe", "gemma2", "gemma3", "phi2", "phi3", "gpt-oss", "smollm3", "bert",
-    "nomic-bert", "modern-bert", "bitnet*", NULL
+    "nemotron_h_moe", "gemma2", "gemma3", "phi2", "phi3", "gpt-oss", "smollm3",
+    "starcoder2", "bert", "nomic-bert", "modern-bert", "bitnet*", NULL
 };
 
 /* Families whose names the generic path would accept but whose models it
@@ -338,7 +338,13 @@ static int arch_is_encoder(const char *arch) {
 static int arch_uses_generic_loader(const char *arch) {
     return strcmp(arch, "llama") == 0 || strcmp(arch, "qwen2") == 0 ||
            strcmp(arch, "qwen3") == 0 || strncmp(arch, "bitnet", 6) == 0 ||
-           arch_wide_attention(arch);
+           strcmp(arch, "starcoder2") == 0 || arch_wide_attention(arch);
+}
+
+/* Phi-2 and StarCoder2: LayerNorm with biases, a gateless GELU FFN with
+ * biases, biases on the attention output and the final norm. */
+static int arch_gelu_layernorm(const char *arch) {
+    return strcmp(arch, "phi2") == 0 || strcmp(arch, "starcoder2") == 0;
 }
 
 static int arch_supported(const char *arch) {
@@ -758,17 +764,20 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         if (cfg->rms_norm_eps <= 0.0f || cfg->rms_norm_eps > 1e-3f)
             cfg->rms_norm_eps = 1e-5f; /* sanity clamp */
     }
-    if (strcmp(hdr->arch, "phi2") == 0) {
-        /* llama.cpp phi2.cpp: LayerNorm with biases, one pre-norm whose
-         * output feeds both the attention and a gateless GELU FFN, their
-         * outputs added to the residual together. */
+    if (arch_gelu_layernorm(hdr->arch)) {
+        /* llama.cpp phi2.cpp and starcoder2.cpp: LayerNorm with biases and
+         * a gateless GELU FFN. Phi-2's one pre-norm feeds both the attention
+         * and the FFN, their outputs added to the residual together;
+         * StarCoder2's blocks are sequential, each with its own norm. */
+        char ek[128];
+        snprintf(ek, sizeof(ek), "%s.attention.layer_norm_epsilon", hdr->arch);
         cfg->layer_norm   = 1;
-        cfg->parallel_ffn = 1;
+        cfg->parallel_ffn = strcmp(hdr->arch, "phi2") == 0;
         cfg->act_type     = 2;
-        cfg->rms_norm_eps = gguf_meta_f32(hdr, "phi2.attention.layer_norm_epsilon", 1e-5f);
+        cfg->rms_norm_eps = gguf_meta_f32(hdr, ek, 1e-5f);
         if (!(cfg->rms_norm_eps > 0.0f && cfg->rms_norm_eps <= 1e-3f)) {
-            fprintf(stderr, "[gguf_loader] phi2: attention.layer_norm_epsilon %g out of range\n",
-                    (double)cfg->rms_norm_eps);
+            fprintf(stderr, "[gguf_loader] %s: attention.layer_norm_epsilon %g out of range\n",
+                    hdr->arch, (double)cfg->rms_norm_eps);
             return TN_ERR_INVALID_CONFIG;
         }
     }
@@ -3448,6 +3457,11 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             w->rms_ffn_weight[l] = norm_to_f32(hdr, name_buf, (size_t)dim, store);
             if (!w->rms_ffn_weight[l]) return TN_ERR_INVALID_WEIGHTS;
         }
+        if (!cfg->parallel_ffn && cfg->layer_norm) {
+            snprintf(name_buf, sizeof(name_buf), "blk.%d.ffn_norm.bias", l);
+            w->ffn_norm_b[l] = f32_exact(hdr, name_buf, (size_t)dim);
+            if (!w->ffn_norm_b[l]) return TN_ERR_INVALID_WEIGHTS;
+        }
 
         /* Gemma 2/3 post-norms: required there, absent elsewhere. */
         if (arch_is_gemma(hdr->arch)) {
@@ -3635,9 +3649,9 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             if (re == TN_OK && gmc.n_shared_experts > 0)
                 re = load_shared_expert_raw(w, hdr, l, dim, gmc.shared_expert_hidden_dim);
             if (re != TN_OK) return re;
-        } else if (strcmp(hdr->arch, "phi2") == 0) {
-            /* Phi-2: a gateless GELU FFN; w1 is the up projection, w3 stays
-             * NULL. Both projections have biases. */
+        } else if (arch_gelu_layernorm(hdr->arch)) {
+            /* Phi-2, StarCoder2: a gateless GELU FFN; w1 is the up
+             * projection, w3 stays NULL. Both projections have biases. */
             LOAD_PROJ(w->w1, "ffn_up.weight",   hidden_dim, dim,        w->w1_type, w->s1);
             LOAD_PROJ(w->w2, "ffn_down.weight", dim,        hidden_dim, w->w2_type, w->s2);
             w->b1[l] = f32_exact(hdr, name_with(name_buf, l, "ffn_up.bias"), (size_t)hidden_dim);
@@ -3712,10 +3726,13 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
     /* 3. Final RMS norm; Phi-2's LayerNorm and classifier have biases. */
     w->rms_final_weight = norm_to_f32(hdr, "output_norm.weight", (size_t)dim, store);
     if (!w->rms_final_weight) return TN_ERR_INVALID_WEIGHTS;
-    if (strcmp(hdr->arch, "phi2") == 0) {
+    if (arch_gelu_layernorm(hdr->arch)) {
         w->final_norm_b = f32_exact(hdr, "output_norm.bias", (size_t)dim);
+        if (!w->final_norm_b) return TN_ERR_INVALID_WEIGHTS;
+    }
+    if (strcmp(hdr->arch, "phi2") == 0) {
         w->wcls_b = f32_exact(hdr, "output.bias", (size_t)cfg->vocab_size);
-        if (!w->final_norm_b || !w->wcls_b) return TN_ERR_INVALID_WEIGHTS;
+        if (!w->wcls_b) return TN_ERR_INVALID_WEIGHTS;
     }
 
     /* Gemma 3's sliding layers rotate with their own base (rope.freq_base_swa). */

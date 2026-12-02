@@ -312,13 +312,13 @@ typedef struct {
      * [n_layers] pointers, NULL entries when the model has none. Added after
      * the projection, before QK-norm/RoPE (llama.cpp build_qkv order). */
     float **bq, **bk, **bv;
-    /* Phi-2 (2026-12-02), NULL entries for every other model: the biases of
-     * the FFN's input projection w1 [hidden_dim] and of w2 [dim], of the
-     * attention norm [dim] (Config.layer_norm), and of the final norm [dim]
-     * and the classifier [vocab_size]. A layer with no w3 has no gate: w1
-     * is its up projection. Into the mmap. */
+    /* Phi-2 and StarCoder2 (2026-12-02), NULL entries for every other
+     * model: the biases of the FFN's input projection w1 [hidden_dim] and
+     * of w2 [dim], of the attention and FFN norms [dim] (Config.layer_norm),
+     * and of the final norm [dim] and the classifier [vocab_size]. A layer
+     * with no w3 has no gate: w1 is its up projection. Into the mmap. */
     float **b1, **b2;
-    float **att_norm_b;
+    float **att_norm_b, **ffn_norm_b;
     const float *final_norm_b;
     const float *wcls_b;
 

@@ -91,7 +91,8 @@ TernaryError ffn_forward(RunState *s, const TransformerWeights *w,
      * reads the attention's normed input, which the attention left in xb. */
     int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     if (!cfg->parallel_ffn)
-        tn_rmsnorm(s->xb, s->x, w->rms_ffn_weight[layer], dim, cfg->rms_norm_eps);
+        transformer_norm(s->xb, s->x, w->rms_ffn_weight[layer],
+                         w->ffn_norm_b ? w->ffn_norm_b[layer] : NULL, dim, cfg);
     if (t_step) {
         tn_step_timing_add(TN_STEP_13_PRE_FFN_RMSNORM,
                            tn_step_timing_now_ns() - t_step);
@@ -217,8 +218,9 @@ TernaryError ffn_forward_batch(RunState *s, SpecBatchScratch *sb,
     /* Dense SwiGLU FFN — fully batched. A parallel FFN reads the
      * attention's normed rows in xb (as ffn_forward). */
     for (int k = 0; !cfg->parallel_ffn && k < n_tokens; k++) {
-        tn_rmsnorm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim,
-                   w->rms_ffn_weight[layer], dim, cfg->rms_norm_eps);
+        transformer_norm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim,
+                         w->rms_ffn_weight[layer], w->ffn_norm_b ? w->ffn_norm_b[layer] : NULL,
+                         dim, cfg);
     }
     if (t_step) {
         tn_step_timing_add(TN_STEP_13_PRE_FFN_RMSNORM,

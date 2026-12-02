@@ -431,6 +431,8 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
             return "FFN and attention-norm biases (Phi-2) are not on the GPU path yet";
         if (!w->w3[l] && !(mc && moe_layer_is_moe(mc, l)))
             return "a gateless FFN (Phi-2) is not on the GPU path yet";
+        if (w->ffn_norm_b && w->ffn_norm_b[l])
+            return "FFN-norm biases (StarCoder2) are not on the GPU path yet";
     }
     if (hd > 256) return "head width above 256";
     if (hd % 4) return "head width not a multiple of 4";
