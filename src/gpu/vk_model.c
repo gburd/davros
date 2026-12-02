@@ -426,6 +426,13 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
         return "residual and logit scales (Granite) are not on the GPU path yet";
     if (cfg->qk_norm_full)
         return "a QK-norm over all heads (OLMo 2) is not on the GPU path yet";
+    if (cfg->kv_layers > 0)
+        return "layers that read an earlier layer's KV (Gemma 4) are not on the GPU path yet";
+    if (cfg->v_norm) return "a V norm (Gemma 4) is not on the GPU path yet";
+    if (cfg->ple_dim > 0 || w->g4)
+        return "per-layer embeddings and output scales (Gemma 4) are not on the GPU path yet";
+    if (w->ffn_dim || (mc && mc->attn_head_dim_swa > 0))
+        return "per-layer head and FFN widths (Gemma 4) are not on the GPU path yet";
     if (w->embd_raw)
         return "a quantized embedding table kept in the file is not on the GPU path yet";
     for (int l = 0; l < cfg->n_layers; l++) {

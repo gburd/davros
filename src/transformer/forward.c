@@ -9,6 +9,7 @@
 #include "transformer/mamba.h"
 #include "transformer/nemotron_h.h"
 #include "memory/thread_buf.h"
+#include "transformer/gemma4.h"
 #include "distributed/dist_plan.h"
 #include "core/moe_config.h"
 #include "core/debug.h"
@@ -127,6 +128,16 @@ float *transformer_forward(int token, int pos, const Config *cfg,
 
   if (g_profile_enabled) t1 = prof_now();
 
+    /* Gemma 4: this token's per-layer embeddings (an injected x takes
+     * token 0's rows, as llama.cpp does for image rows). */
+    float *ple = NULL;
+    if (cfg->ple_dim > 0) {
+      ple = (float *)run_state_scratch(&s->g4_ple, (size_t)cfg->n_layers * (size_t)cfg->ple_dim *
+                                                   sizeof(float));
+      const int tok = token >= 0 ? token : 0;
+      if (!ple || gemma4_ple_rows(ple, &tok, s->x, 1, cfg, w->g4, tp) != TN_OK) return NULL;
+    }
+
     /* Step 2: Run through all transformer layers */
     DistPlan *dist = dist_plan_active();
     if (w->nemo) {
@@ -160,6 +171,7 @@ float *transformer_forward(int token, int pos, const Config *cfg,
       attention_forward(s, w, cfg, mc, l, pos, tp);
       if (g_profile_enabled) lb = prof_now();
       if (ffn_forward(s, w, cfg, mc, l, tp) != TN_OK) return NULL;
+      if (w->g4 && gemma4_layer_tail(s->x, ple, 1, l, cfg, w->g4, tp) != TN_OK) return NULL;
       }
       steer_apply(&s->steer, l, s->x, 1);
       if (g_profile_enabled) { int64_t lc = prof_now(); g_prof_attn_only_ns += (lb - la); g_prof_ffn_only_ns += (lc - lb); }
@@ -535,6 +547,18 @@ TernaryError transformer_forward_layers(const int *tokens, const float *x_in,
     if (err != TN_OK) return err;
     l1 = l0;
   }
+  /* Gemma 4: the rows' per-layer embeddings come from their tokens and
+   * embeddings, so a call from a later layer (x_in) cannot rebuild them. A
+   * call with no layers (the head alone) needs none. */
+  float *ple = NULL;
+  if (cfg->ple_dim > 0 && l1 > l0) {
+    if (!tokens) return TN_ERR_UNSUPPORTED;
+    ple = (float *)run_state_scratch(&states[0]->g4_ple, (size_t)n_tokens * (size_t)cfg->n_layers *
+                                                         (size_t)cfg->ple_dim * sizeof(float));
+    if (!ple) return TN_ERR_OOM;
+    TernaryError pe = gemma4_ple_rows(ple, tokens, sb->x, n_tokens, cfg, w->g4, tp);
+    if (pe != TN_OK) return pe;
+  }
   for (int l = l0; l < l1; l++) {
     TernaryError err = TN_OK;
     if (mc && mc->is_ssm) {
@@ -542,6 +566,7 @@ TernaryError transformer_forward_layers(const int *tokens, const float *x_in,
     } else {
       err = attention_forward_multi(states, pos_arr, sb, w, cfg, mc, l, n_tokens, tp);
       if (err == TN_OK) err = ffn_forward_batch(states[0], sb, w, cfg, mc, l, n_tokens, tp);
+      if (err == TN_OK && w->g4) err = gemma4_layer_tail(sb->x, ple, n_tokens, l, cfg, w->g4, tp);
     }
     if (err != TN_OK) return err;
     /* Each row has its own sequence's steering (rows of one sequence are
@@ -575,8 +600,12 @@ TernaryError transformer_layer_forward(RunState *s, const TransformerWeights *w,
     mamba_block_forward(s->x, s->xb, s->xb2, s->mamba, w->mamba, cfg, mc, layer, pos, tp);
     return TN_OK;
   }
+  /* Gemma 4's per-layer embeddings need the token (dist_plan refuses it). */
+  if (cfg->ple_dim > 0) return TN_ERR_UNSUPPORTED;
   attention_forward(s, w, cfg, mc, layer, pos, tp);
-  return ffn_forward(s, w, cfg, mc, layer, tp);
+  TernaryError e = ffn_forward(s, w, cfg, mc, layer, tp);
+  if (e == TN_OK && w->g4) e = gemma4_layer_tail(s->x, NULL, 1, layer, cfg, w->g4, tp);
+  return e;
 }
 
 /* Nemotron-H prompt rows (2026-11-17): positions pos..pos+n_tokens-1 of

@@ -430,6 +430,14 @@ static void test_unknown_arch_refused(void) {
         free_bufs();
         free(h);
     }
+    /* Gemma 3n's reason names what is missing (row 5-104). */
+    GGUFHeader *h = build_llama("gemma3n", 0);
+    Loaded L;
+    char why[512];
+    TernaryError e = load_capture(h, &L, why, sizeof(why));
+    TEST_ASSERT(e == TN_ERR_UNSUPPORTED && strstr(why, "AltUp") && strstr(why, "LAuReL"),
+                "gemma3n refused with its missing pieces named");
+    unload(&L, h);
 }
 
 /* Experts in a generic arch other than llama (llama.cpp defines none). */
@@ -2976,6 +2984,311 @@ static void test_gemma_matches_reference(void) {
     check_gemma("gemma3", NULL);
 }
 
+/* ── Gemma 4 ───────────────────────────────────────────────────────────── */
+
+/* G4L layers: sliding (head G4S), global (head G4G), then two layers that
+ * read layer 0's and layer 1's KV (shared_kv_layers 2); every other layer
+ * global (pattern T, F); FFN widths G4F0 then G4F1 (an array); per-layer
+ * embeddings of G4P values per layer; output scales; rope_freqs zeroing the
+ * global layers' last rotary pair (proportional RoPE). Dim D (8), 2 heads,
+ * 1 KV head, window GWIN, final soft-cap 0.5. */
+enum { G4L = 4, G4S = 4, G4G = 8, G4F0 = 8, G4F1 = 16, G4P = 2 };
+
+static void meta_arch_bool_array(GGUFHeader *h, const char *suffix, const uint8_t *v, int n) {
+    uint8_t *buf = (uint8_t *)malloc((size_t)n);
+    memcpy(buf, v, (size_t)n);
+    g_bufs[g_nbufs++] = buf;
+    GGUFMeta *m = &h->meta[h->n_meta++];
+    memset(m, 0, sizeof(*m));
+    snprintf(m->key, sizeof(m->key), "%s.%s", h->arch, suffix);
+    m->val_type = GGUF_VAL_ARRAY;
+    m->val.array.elem_type = GGUF_VAL_BOOL;
+    m->val.array.count = (uint64_t)n;
+    m->val.array.data = buf;
+}
+
+static int g4_swa(int l) { return l % 2 == 0; }
+static int g4_hd(int l) { return g4_swa(l) ? G4S : G4G; }
+static int g4_ff(int l) { return l < 2 ? G4F0 : G4F1; }
+
+static GGUFHeader *build_gemma4(void) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "gemma4");
+    static const uint8_t pat[G4L] = { 1, 0, 1, 0 };
+    static const int32_t ff[G4L] = { G4F0, G4F0, G4F1, G4F1 };
+    meta_arch_u32(h, "embedding_length", D);
+    meta_arch_u32(h, "block_count", G4L);
+    meta_arch_u32(h, "attention.head_count", H);
+    meta_arch_u32(h, "attention.head_count_kv", KVH);
+    meta_arch_i32_array(h, "feed_forward_length", ff, G4L);
+    meta_arch_u32(h, "attention.key_length", G4G);
+    meta_arch_u32(h, "attention.value_length", G4G);
+    meta_arch_u32(h, "attention.key_length_swa", G4S);
+    meta_arch_u32(h, "attention.value_length_swa", G4S);
+    meta_arch_u32(h, "rope.dimension_count", G4G);
+    meta_arch_u32(h, "rope.dimension_count_swa", G4S);
+    meta_arch_u32(h, "attention.sliding_window", GWIN);
+    meta_arch_bool_array(h, "attention.sliding_window_pattern", pat, G4L);
+    meta_arch_u32(h, "attention.shared_kv_layers", 2);
+    meta_arch_u32(h, "embedding_length_per_layer_input", G4P);
+    meta_f32(h, "rope.freq_base", 1000000.0f);
+    meta_f32(h, "rope.freq_base_swa", 10000.0f);
+    meta_f32(h, "final_logit_softcapping", 0.5f);
+    tensor_f32(h, "token_embd.weight", D, V);
+    tensor_f32(h, "output_norm.weight", D, 0);
+    tensor_f32(h, "rope_freqs.weight", G4G / 2, 0);
+    tensor_f32(h, "per_layer_token_embd.weight", G4L * G4P, V);
+    tensor_f32(h, "per_layer_model_proj.weight", D, G4L * G4P);
+    tensor_f32(h, "per_layer_proj_norm.weight", G4P, 0);
+    for (int l = 0; l < G4L; l++) {
+        char n[64];
+        const int hd = g4_hd(l);
+#define GT(suffix, a, b) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tensor_f32(h, n, a, b))
+        GT("attn_norm.weight", D, 0);
+        GT("ffn_norm.weight", D, 0);
+        GT("post_attention_norm.weight", D, 0);
+        GT("post_ffw_norm.weight", D, 0);
+        GT("attn_q.weight", D, H * hd);
+        GT("attn_k.weight", D, KVH * hd);
+        GT("attn_v.weight", D, KVH * hd);
+        GT("attn_output.weight", H * hd, D);
+        GT("attn_q_norm.weight", hd, 0);
+        GT("attn_k_norm.weight", hd, 0);
+        GT("ffn_gate.weight", D, g4_ff(l));
+        GT("ffn_up.weight", D, g4_ff(l));
+        GT("ffn_down.weight", g4_ff(l), D);
+        GT("inp_gate.weight", D, G4P);
+        GT("proj.weight", G4P, D);
+        GT("post_norm.weight", D, 0);
+        GT("layer_output_scale.weight", 1, 0);
+#undef GT
+    }
+    for (uint64_t i = 0; i < h->n_tensors; i++) {
+        GGUFTensor *ts = &h->tensors[i];
+        float *d = (float *)ts->data;
+        size_t n = ts->size_bytes / sizeof(float);
+        const int norm = strstr(ts->name, "norm") != NULL;
+        for (size_t k = 0; k < n; k++)
+            d[k] = (norm ? 1.0f : 0.0f) + 0.3f * sinf(0.7f * (float)k + 1.3f * (float)i);
+        if (strstr(ts->name, "layer_output_scale")) d[0] = 0.5f + 0.1f * (float)i / 64.0f;
+    }
+    /* Proportional RoPE: the global layers' last pair does not rotate. */
+    float *rf = (float *)find_mut(h, "rope_freqs.weight")->data;
+    for (int i = 0; i < G4G / 2; i++) rf[i] = i == G4G / 2 - 1 ? 1e30f : 1.0f;
+    return h;
+}
+
+static void ref_rope_neox_ff(float *v, int hd, int pos, float theta, const float *ff) {
+    for (int i = 0; i < hd / 2; i++) {
+        float th = (float)pos / powf(theta, (float)(2 * i) / (float)hd) / (ff ? ff[i] : 1.0f);
+        float c = cosf(th), sn = sinf(th), a = v[i], b = v[i + hd / 2];
+        v[i] = a * c - b * sn;
+        v[i + hd / 2] = a * sn + b * c;
+    }
+}
+
+/* Scalar Gemma 4 forward written from llama.cpp's gemma4.cpp: embedding *
+ * sqrt(dim); per-layer inputs (token row * sqrt(P) + RMSNorm(proj(x_emb) /
+ * sqrt(dim)) * proj_norm, over sqrt(2)); per layer pre-norm, Q (QK-norm,
+ * RoPE with the layer's width and base; rope_freqs on the global layers),
+ * K, V (V RMS-normed without a weight) only on layers with their own KV,
+ * scores unscaled, window on sliding layers, post-attention norm,
+ * residual, GeGLU FFN of the layer's width, post-FFN norm, residual, then
+ * x += RMSNorm(proj(GELU(inp_gate x) * ple_l)) * post_norm, x *= scale;
+ * output norm, tied head, final soft-cap. Logits of the last of n_pos
+ * tokens 1, 2, ... */
+static void ref_gemma4(GGUFHeader *h, int n_pos, float *logits) {
+    enum { MAXP = 8 };
+    static float kc[G4L][MAXP][G4G], vc[G4L][MAXP][G4G];
+    float x[DMAX], xb[DMAX], q[H * G4G], o[H * G4G], fa[G4F1], fb[G4F1], tmp[DMAX];
+    float ple[G4L * G4P], pj[G4L * G4P], gate[G4P];
+    const float *rf = tdata(h, "rope_freqs.weight");
+    char n[64];
+#define TD(suffix) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tdata(h, n))
+    for (int pos = 0; pos < n_pos; pos++) {
+        int tok = pos + 1;
+        for (int i = 0; i < D; i++)
+            x[i] = tdata(h, "token_embd.weight")[tok * D + i] * sqrtf((float)D);
+        ref_matvec(pj, x, tdata(h, "per_layer_model_proj.weight"), D, G4L * G4P);
+        for (int l = 0; l < G4L; l++) {
+            float *v = pj + l * G4P;
+            for (int i = 0; i < G4P; i++) v[i] /= sqrtf((float)D);
+            ref_rmsnorm(v, v, tdata(h, "per_layer_proj_norm.weight"), G4P);
+        }
+        for (int i = 0; i < G4L * G4P; i++)
+            ple[i] = (tdata(h, "per_layer_token_embd.weight")[tok * G4L * G4P + i] *
+                      sqrtf((float)G4P) + pj[i]) / sqrtf(2.0f);
+        for (int l = 0; l < G4L; l++) {
+            const int swa = g4_swa(l), hd = g4_hd(l), src = l < 2 ? l : l - 2;
+            ref_rmsnorm(xb, x, TD("attn_norm.weight"), D);
+            ref_matvec(q, xb, TD("attn_q.weight"), D, H * hd);
+            for (int hh = 0; hh < H; hh++) {
+                ref_rmsnorm(q + hh * hd, q + hh * hd, TD("attn_q_norm.weight"), hd);
+                ref_rope_neox_ff(q + hh * hd, hd, pos, swa ? 10000.0f : 1000000.0f,
+                                 swa ? NULL : rf);
+            }
+            if (l == src) {
+                ref_matvec(kc[l][pos], xb, TD("attn_k.weight"), D, hd);
+                ref_matvec(vc[l][pos], xb, TD("attn_v.weight"), D, hd);
+                ref_rmsnorm(kc[l][pos], kc[l][pos], TD("attn_k_norm.weight"), hd);
+                ref_unit_rms(vc[l][pos], hd);
+                ref_rope_neox_ff(kc[l][pos], hd, pos, swa ? 10000.0f : 1000000.0f,
+                                 swa ? NULL : rf);
+            }
+            const int t0 = swa && pos + 1 > GWIN ? pos + 1 - GWIN : 0;
+            for (int hh = 0; hh < H; hh++) {
+                float att[MAXP], mx = -1e30f, sum = 0.0f;
+                for (int tt = t0; tt <= pos; tt++) {
+                    float sc = 0.0f;
+                    for (int i = 0; i < hd; i++) sc += q[hh * hd + i] * kc[src][tt][i];
+                    att[tt] = sc;
+                    if (sc > mx) mx = sc;
+                }
+                for (int tt = t0; tt <= pos; tt++) { att[tt] = expf(att[tt] - mx); sum += att[tt]; }
+                for (int i = 0; i < hd; i++) {
+                    float acc = 0.0f;
+                    for (int tt = t0; tt <= pos; tt++) acc += att[tt] / sum * vc[src][tt][i];
+                    o[hh * hd + i] = acc;
+                }
+            }
+            ref_matvec(tmp, o, TD("attn_output.weight"), H * hd, D);
+            ref_rmsnorm(tmp, tmp, TD("post_attention_norm.weight"), D);
+            for (int i = 0; i < D; i++) x[i] += tmp[i];
+            const int ffw = g4_ff(l);
+            ref_rmsnorm(xb, x, TD("ffn_norm.weight"), D);
+            ref_matvec(fa, xb, TD("ffn_gate.weight"), D, ffw);
+            ref_matvec(fb, xb, TD("ffn_up.weight"), D, ffw);
+            for (int i = 0; i < ffw; i++) fa[i] = ref_gelu(fa[i]) * fb[i];
+            ref_matvec(tmp, fa, TD("ffn_down.weight"), ffw, D);
+            ref_rmsnorm(tmp, tmp, TD("post_ffw_norm.weight"), D);
+            for (int i = 0; i < D; i++) x[i] += tmp[i];
+            ref_matvec(gate, x, TD("inp_gate.weight"), D, G4P);
+            for (int i = 0; i < G4P; i++) gate[i] = ref_gelu(gate[i]) * ple[l * G4P + i];
+            ref_matvec(tmp, gate, TD("proj.weight"), G4P, D);
+            ref_rmsnorm(tmp, tmp, TD("post_norm.weight"), D);
+            const float scale = TD("layer_output_scale.weight")[0];
+            for (int i = 0; i < D; i++) x[i] = (x[i] + tmp[i]) * scale;
+        }
+    }
+#undef TD
+    ref_rmsnorm(xb, x, tdata(h, "output_norm.weight"), D);
+    for (int v = 0; v < V; v++) {
+        float acc = 0.0f;
+        const float *er = tdata(h, "token_embd.weight") + v * D;
+        for (int i = 0; i < D; i++) acc += bf16_trunc(er[i]) * xb[i];
+        logits[v] = 0.5f * tanhf(acc / 0.5f);
+    }
+}
+
+/* Gemma 4 (dense, E2B-style): the fixture loads with every tensor used and
+ * matches the scalar reference over 5 tokens one at a time and as one
+ * batched prefill. */
+static void test_gemma4_matches_reference(void) {
+    const int NP = 5;
+    GGUFHeader *h = build_gemma4();
+    Loaded L;
+    TernaryError le = load(h, &L);
+    TEST_ASSERT(le == TN_OK && weights_gguf_last_unused_count() == 0,
+                "gemma4 fixture loads, every tensor used");
+    if (le != TN_OK) { unload(&L, h); return; }
+    TEST_ASSERT(L.cfg.kv_layers == 2 && config_kv_source(&L.cfg, 2) == 0 &&
+                config_kv_source(&L.cfg, 3) == 1 && L.mc.attn_head_dim == G4G &&
+                L.mc.attn_head_dim_swa == G4S && L.w.ffn_dim && L.w.ffn_dim[3] == G4F1 &&
+                L.cfg.hidden_dim == G4F1 && L.cfg.ple_dim == G4P && L.cfg.v_norm,
+                "gemma4: shared KV sources, head widths, FFN widths, per-layer embeddings");
+    float ref[V], maxr = 0.0f, d1 = INFINITY, d2 = INFINITY;
+    ref_gemma4(h, NP, ref);
+    for (int v = 0; v < V; v++) maxr = fmaxf(maxr, fabsf(ref[v]));
+    L.cfg.seq_len = 8;
+    RunState s;
+    if (run_state_alloc_model(&s, &L.cfg, &L.mc, L.cfg.seq_len) == TN_OK) {
+        float *lg = NULL;
+        for (int pos = 0; pos < NP; pos++)
+            lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+        if (lg) {
+            d1 = 0.0f;
+            for (int v = 0; v < V; v++) d1 = fmaxf(d1, fabsf(lg[v] - ref[v]));
+        }
+        run_state_free_model(&s, &L.cfg, &L.mc);
+    }
+    char msg[128];
+    snprintf(msg, sizeof(msg), "gemma4 one token at a time matches the reference (%.3g of %.3g)",
+             (double)d1, (double)maxr);
+    TEST_ASSERT(maxr > 0.0f && d1 <= 1e-4f * maxr + 1e-6f, msg);
+    SpecBatchScratch sb;
+    memset(&sb, 0, sizeof(sb));
+    if (run_state_alloc_model(&s, &L.cfg, &L.mc, L.cfg.seq_len) == TN_OK &&
+        spec_batch_scratch_alloc(&sb, &L.cfg, NP) == TN_OK) {
+        int toks[5] = { 1, 2, 3, 4, 5 }, pos[5] = { 0, 1, 2, 3, 4 };
+        RunState *st[5] = { &s, &s, &s, &s, &s };
+        unsigned char want[5] = { 0, 0, 0, 0, 1 };
+        float lg[V];
+        if (transformer_forward_multi_ex(toks, pos, st, NP, want, &L.cfg, &L.w, &sb, &L.mc, NULL,
+                                         lg) == TN_OK) {
+            d2 = 0.0f;
+            for (int v = 0; v < V; v++) d2 = fmaxf(d2, fabsf(lg[v] - ref[v]));
+        }
+        run_state_free_model(&s, &L.cfg, &L.mc);
+    }
+    spec_batch_scratch_free(&sb);
+    snprintf(msg, sizeof(msg), "gemma4 batched prefill matches the reference (%.3g)", (double)d2);
+    TEST_ASSERT(d2 <= 1e-4f * maxr + 1e-6f, msg);
+    /* The paged KV pool (--parallel) holds rows for the layers that own a
+     * cache only, as the KV budget counts them, and a decode on it, as the
+     * batch core attaches a slot, still matches. */
+    KvPool pool;
+    float d3 = INFINITY;
+    static const int tab[4] = { 3, 0, 2, 1 };
+    if (kv_pool_create(&pool, &L.cfg, &(KvPoolSpec){ L.mc.attn_head_dim, 4, 2, KV_TYPE_F32,
+                                                     NULL }) == TN_OK) {
+        TEST_ASSERT((tn_i64)kv_pool_bytes_per_pos(&pool) ==
+                        kv_strategy_bytes_per_token(&L.cfg, &L.mc),
+                    "gemma4: the KV pool's bytes per position equal the KV budget's");
+        if (run_state_alloc_ex(&s, &L.cfg, L.cfg.seq_len, true) == TN_OK &&
+            qwen3moe_run_state_alloc_ex(&s, &L.cfg, &L.mc, L.cfg.seq_len, 0) == TN_OK) {
+            kv_pool_attach(&pool, &s, tab);
+            float *lg = NULL;
+            for (int pos = 0; pos < NP; pos++)
+                lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+            d3 = 0.0f;
+            for (int v = 0; lg && v < V; v++) d3 = fmaxf(d3, fabsf(lg[v] - ref[v]));
+            if (!lg) d3 = INFINITY;
+            run_state_free_model(&s, &L.cfg, &L.mc);
+        }
+        kv_pool_free(&pool);
+    }
+    snprintf(msg, sizeof(msg), "gemma4 decode on a paged KV pool matches the reference (%.3g)",
+             (double)d3);
+    TEST_ASSERT(d3 <= 1e-4f * maxr + 1e-6f, msg);
+    unload(&L, h);
+}
+
+/* Gemma 4 26B-A4B (routed experts) and 31B (a per-layer KV head count) are
+ * refused at load with the reason, until row 5-103 builds them. */
+static void test_gemma4_variants_refused(void) {
+    for (int c = 0; c < 2; c++) {
+        GGUFHeader *h = build_gemma4();
+        if (c == 0) {
+            meta_arch_u32(h, "expert_count", 4);
+        } else {
+            static const int32_t kv[G4L] = { 1, 1, 1, 1 };
+            for (uint64_t i = 0; i < h->n_meta; i++)
+                if (strcmp(h->meta[i].key, "gemma4.attention.head_count_kv") == 0)
+                    snprintf(h->meta[i].key, sizeof(h->meta[i].key), "unused");
+            meta_arch_i32_array(h, "attention.head_count_kv", kv, G4L);
+        }
+        Loaded L;
+        char msg[512];
+        TernaryError e = load_capture(h, &L, msg, sizeof(msg));
+        TEST_ASSERT(e == TN_ERR_UNSUPPORTED &&
+                    strstr(msg, c == 0 ? "routed experts" : "per-layer KV head count") != NULL,
+                    c == 0 ? "gemma4 with experts (26B-A4B) refused with the reason"
+                           : "gemma4 with per-layer KV heads (31B) refused with the reason");
+        unload(&L, h);
+    }
+}
+
 /* Attention sinks, a different logit per head, on the Gemma 3 fixture. */
 static void test_attention_sinks_per_head(void) {
     static const float sinks[H] = { 0.8f, -1.5f };
@@ -4811,6 +5124,8 @@ int main(void) {
     RUN_TEST(test_moe_family_embedding_in_file);
     RUN_TEST(test_nemotron_h_layer_kinds);
     RUN_TEST(test_gemma_matches_reference);
+    RUN_TEST(test_gemma4_matches_reference);
+    RUN_TEST(test_gemma4_variants_refused);
     RUN_TEST(test_attention_sinks_per_head);
     RUN_TEST(test_phi3_matches_reference);
     RUN_TEST(test_phi2_matches_reference);

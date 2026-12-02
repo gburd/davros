@@ -85,7 +85,10 @@ TernaryError kv_pool_create(KvPool *p, const Config *cfg, const KvPoolSpec *spec
     p->n_blocks = n_blocks;
     p->block_size = block_size;
     while ((1 << p->block_shift) < block_size) p->block_shift++;
-    p->rows_per_block = (size_t)cfg->n_layers * (size_t)cfg->n_kv_heads * (size_t)block_size;
+    /* Gemma 4's layers from kv_layers on read an earlier layer's rows
+     * (config_kv_source), so only the first kv_layers have any. */
+    const int kv_layers = cfg->kv_layers > 0 ? cfg->kv_layers : cfg->n_layers;
+    p->rows_per_block = (size_t)kv_layers * (size_t)cfg->n_kv_heads * (size_t)block_size;
     p->head_dim = hd;
     /* Step 1: the row format, as run_state_alloc_ex picks it. */
     if (kv_type != KV_TYPE_F32 &&

@@ -91,7 +91,7 @@ int rope_layout_for_arch(const char *arch) {
     /* llama.cpp src/llama-model.cpp, llama_model_rope_type(): NEOX group. */
     static const char *const neox[] = {
         "bitnet", "bitnet-b1.58", "qwen", "qwen2", "qwen2moe", "qwen3", "qwen3moe",
-        "stablelm", "phi2", "phi3", "phimoe", "gemma", "gemma2", "gemma3", "gemma3n",
+        "stablelm", "phi2", "phi3", "phimoe", "gemma", "gemma2", "gemma3", "gemma3n", "gemma4",
         "starcoder2", "gptneox", "falcon", "olmo2", "olmoe", "openelm", "codeshell",
         "orion", "nemotron", "exaone", "exaone4", "minicpm3", "dbrx", "grok",
         "plamo", "plamo2", "dots1", "hunyuan-moe", "hunyuan-dense", "smallthinker",

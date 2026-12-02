@@ -2,6 +2,7 @@
 #include "core/f16.h"
 #include "transformer/mamba.h"
 #include "transformer/nemotron_h.h"
+#include "transformer/gemma4.h"
 #include "core/gguf_quant.h"
 #include "core/moe_config.h"
 #include "core/platform.h"
@@ -295,17 +296,19 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
     "llama", "llama4", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba",
-    "nemotron_h_moe", "gemma", "gemma2", "gemma3", "phi2", "phi3", "phimoe", "gpt-oss", "smollm3",
-    "starcoder2", "granite", "granitemoe", "olmo2", "olmoe", "minimax-m2", "falcon", "command-r",
-    "cohere2",
+    "nemotron_h_moe", "gemma", "gemma2", "gemma3", "gemma4", "phi2", "phi3", "phimoe", "gpt-oss",
+    "smollm3", "starcoder2", "granite", "granitemoe", "olmo2", "olmoe", "minimax-m2", "falcon",
+    "command-r", "cohere2",
     "bert", "nomic-bert", "modern-bert", "bitnet*", NULL
 };
 
 /* Families whose names the generic path would accept but whose models it
  * runs wrong; refused with the reason (research report §1.1). */
 static const struct { const char *prefix; const char *why; } k_refused_archs[] = {
-    { "gemma", "only the Gemma 1, Gemma 2 and Gemma 3 text architectures (gemma, gemma2, "
-               "gemma3) are implemented" },
+    { "gemma3n", "Gemma 3n's AltUp, LAuReL and gaussian top-k activation sparsity are not "
+                 "implemented" },
+    { "gemma", "only the Gemma 1, 2, 3 and 4 text architectures (gemma, gemma2, gemma3, "
+               "gemma4) are implemented" },
     { "phi",   "only Phi-2, Phi-3/3.5/4 and Phi-3.5-MoE (phi2, phi3, phimoe) are implemented" },
     { NULL, NULL }
 };
@@ -315,7 +318,7 @@ static const struct { const char *prefix; const char *why; } k_refused_archs[] =
  * dim/n_heads). */
 static int arch_is_gemma(const char *arch) {
     return strcmp(arch, "gemma") == 0 || strcmp(arch, "gemma2") == 0 ||
-           strcmp(arch, "gemma3") == 0;
+           strcmp(arch, "gemma3") == 0 || strcmp(arch, "gemma4") == 0;
 }
 
 /* Command-R and Cohere2 (Command R7B): LayerNorm without a bias, a parallel
@@ -400,6 +403,15 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
             return arch_refuse(arch, k_refused_archs[i].why);
     if (!arch_supported(arch)) return arch_refuse(arch, NULL);
 
+    /* Gemma 4 26B-A4B: a shared FFN beside the experts, the router on its
+     * own scaled norm, three more norms (llama.cpp gemma4.cpp); row 5-103. */
+    if (strcmp(arch, "gemma4") == 0) {
+        char k[128];
+        snprintf(k, sizeof(k), "%s.expert_count", arch);
+        if (gguf_meta_u32(hdr, k, 0) > 0 || gguf_find_tensor(hdr, "blk.0.ffn_gate_inp.weight"))
+            return arch_refuse(arch, "the routed experts of Gemma 4 26B-A4B (the parallel shared "
+                                     "FFN, the router's scale and norms) are not implemented");
+    }
     /* Routed experts in a dense architecture: llama (Mixtral, converted as
      * "llama" plus *_exps tensors) runs them through the generic loader
      * (generic_moe_config); llama.cpp defines no MoE for the other generic
@@ -507,6 +519,134 @@ static TernaryError gemma_config(Config *cfg, const GGUFHeader *hdr) {
     if (cfg->final_softcap < 0.0f || cfg->attn_softcap < 0.0f || cfg->swa_window < 0) {
         fprintf(stderr, "[gguf_loader] %s: negative soft-cap or sliding window\n", hdr->arch);
         return TN_ERR_INVALID_CONFIG;
+    }
+    return TN_OK;
+}
+
+/* Gemma 4's per-layer FFN widths (feed_forward_length as an array: E2B's
+ * last 20 layers are twice as wide), into w->ffn_dim; a scalar key leaves
+ * it NULL. Each must be positive and at most cfg->hidden_dim, the widest. */
+static TernaryError gemma4_ffn_dims(TransformerWeights *w, const Config *cfg,
+                                    const GGUFHeader *hdr) {
+    char k[128];
+    snprintf(k, sizeof(k), "%s.feed_forward_length", hdr->arch);
+    if (gguf_meta_array_count(hdr, k) == 0) return TN_OK;
+    w->ffn_dim = (int *)calloc((size_t)cfg->n_layers, sizeof(int));
+    if (!w->ffn_dim) return TN_ERR_OOM;
+    for (int l = 0; l < cfg->n_layers; l++) {
+        w->ffn_dim[l] = meta_array_at(hdr, k, l);
+        if (w->ffn_dim[l] <= 0 || w->ffn_dim[l] > cfg->hidden_dim) {
+            fprintf(stderr, "[gguf_loader] gemma4: feed_forward_length[%d] = %d is not between 1 "
+                            "and %d\n", l, w->ffn_dim[l], cfg->hidden_dim);
+            return TN_ERR_INVALID_CONFIG;
+        }
+    }
+    return TN_OK;
+}
+
+/* Gemma 4's per-layer embedding tables (gemma4.h) and the model-wide
+ * tensors: the per-token table stays in the file as it is (a Q8_0 table is
+ * 2.3 GB for E2B) and is decoded a row at a time; the layer loop loads the
+ * per-layer tensors. */
+static TernaryError gemma4_weights_alloc(TransformerWeights *w, const Config *cfg,
+                                         const GGUFHeader *hdr, GGUFWeightStore *store) {
+    const int nl = cfg->n_layers, dim = cfg->dim, pd = cfg->ple_dim;
+    Gemma4Weights *g = (Gemma4Weights *)calloc(1, sizeof(*g));
+    if (!g) return TN_ERR_OOM;
+    w->g4 = g;   /* freed by weights_free_pointers() from here on */
+    g->out_scale = (const float **)calloc((size_t)nl, sizeof(float *));
+    if (!g->out_scale) return TN_ERR_OOM;
+    if (pd == 0) return TN_OK;
+    g->gate = (tn_i8 **)calloc((size_t)nl, sizeof(tn_i8 *));
+    g->gate_type = (int *)calloc((size_t)nl, sizeof(int));
+    g->gate_s = (float *)calloc((size_t)nl, sizeof(float));
+    g->proj = (tn_i8 **)calloc((size_t)nl, sizeof(tn_i8 *));
+    g->proj_type = (int *)calloc((size_t)nl, sizeof(int));
+    g->proj_s = (float *)calloc((size_t)nl, sizeof(float));
+    g->post_norm = (float **)calloc((size_t)nl, sizeof(float *));
+    if (!g->gate || !g->gate_type || !g->gate_s || !g->proj || !g->proj_type || !g->proj_s ||
+        !g->post_norm)
+        return TN_ERR_OOM;
+    const uint64_t width = (uint64_t)nl * (uint64_t)pd;
+    const GGUFTensor *t = gguf_find_tensor(hdr, "per_layer_token_embd.weight");
+    if (!t || !tensor_table_ok(t, width, (uint64_t)cfg->vocab_size) ||
+        gguf_row_bytes(t->type, (size_t)width) == 0) {
+        fprintf(stderr, "[gguf_loader] gemma4: per_layer_token_embd.weight must be a "
+                        "[%llu x vocab] table of a type with whole rows\n",
+                (unsigned long long)width);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    g->tok = t->data;
+    g->tok_type = (int)t->type;
+    g->proj_norm = norm_to_f32(hdr, "per_layer_proj_norm.weight", (size_t)pd, store);
+    if (!g->proj_norm) return TN_ERR_INVALID_WEIGHTS;
+    t = gguf_find_tensor(hdr, "per_layer_model_proj.weight");
+    if (!t || !tensor_shape_ok(t, (uint64_t)dim, width)) {
+        fprintf(stderr, "[gguf_loader] gemma4: per_layer_model_proj.weight must be [%d x %llu]\n",
+                dim, (unsigned long long)width);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    return TN_OK;
+}
+
+/* Gemma 4's sliding-window layers from its per-layer bool pattern
+ * (attention.sliding_window_pattern), as Config.swa_pattern: every
+ * period-th layer global, the rest sliding, the last layer global. 0 when
+ * the pattern has no such period (refused by the caller). */
+static int gemma4_swa_period(const GGUFHeader *hdr, const char *key, int n_layers) {
+    GGUFValType et;
+    const uint8_t *b = (const uint8_t *)gguf_meta_array_data(hdr, key, &et);
+    if (!b || et != GGUF_VAL_BOOL || gguf_meta_array_count(hdr, key) != (uint64_t)n_layers)
+        return 0;
+    int period = 0;
+    while (period < n_layers && b[period]) period++;
+    period++;
+    for (int l = 0; l < n_layers; l++)
+        if (!b[l] != (l % period == period - 1)) return 0;
+    return period;
+}
+
+/* Gemma 4 dense settings (2026-12-02), as llama.cpp's gemma4.cpp
+ * load_arch_hparams: Gemma 3's layer with queries unscaled (scale 1),
+ * V RMS-normed per head, sliding layers by a per-layer bool pattern with
+ * their own head width (attention.key_length_swa, MoEConfig) and RoPE
+ * base, the last attention.shared_kv_layers layers reading an earlier
+ * layer's KV (Config.kv_layers) and per-layer embeddings of
+ * embedding_length_per_layer_input values (Config.ple_dim). The global
+ * layers' proportional RoPE is rope_freqs.weight (config_from_gguf). */
+static TernaryError gemma4_config(Config *cfg, const GGUFHeader *hdr) {
+    char k[128];
+#define MK(suffix) (snprintf(k, sizeof(k), "%s." suffix, hdr->arch), k)
+    cfg->act_type      = 2;
+    cfg->embd_scale    = sqrtf((float)cfg->dim);
+    cfg->attn_scale    = 1.0f;
+    cfg->v_norm        = 1;
+    cfg->final_softcap = gguf_meta_f32(hdr, MK("final_logit_softcapping"), 0.0f);
+    cfg->swa_window    = (int)gguf_meta_u32(hdr, MK("attention.sliding_window"), 0);
+    cfg->swa_pattern   = gemma4_swa_period(hdr, MK("attention.sliding_window_pattern"),
+                                           cfg->n_layers);
+    cfg->rope_theta_swa = gguf_meta_f32(hdr, MK("rope.freq_base_swa"), 10000.0f);
+    const int shared = (int)gguf_meta_u32(hdr, MK("attention.shared_kv_layers"), 0);
+    cfg->ple_dim       = (int)gguf_meta_u32(hdr, MK("embedding_length_per_layer_input"), 0);
+#undef MK
+    const char *why = NULL;
+    if (cfg->swa_window <= 0 || cfg->swa_pattern <= 1)
+        why = "a sliding-window pattern other than every n-th layer global";
+    else if (shared < 0 || shared > cfg->n_layers - 2)
+        why = "attention.shared_kv_layers leaves fewer than 2 layers with their own KV";
+    else if (cfg->final_softcap < 0.0f || cfg->ple_dim < 0)
+        why = "a negative soft-cap or per-layer embedding width";
+    if (!why && shared > 0) {
+        /* config_kv_source reads layer kv_layers - 1 as global and
+         * kv_layers - 2 as sliding (llama.cpp's assumption). */
+        cfg->kv_layers = cfg->n_layers - shared;
+        if (config_layer_is_swa(cfg, cfg->kv_layers - 1) ||
+            !config_layer_is_swa(cfg, cfg->kv_layers - 2))
+            why = "the last layers with their own KV are not a sliding then a global one";
+    }
+    if (why) {
+        fprintf(stderr, "[gguf_loader] gemma4: %s is not supported\n", why);
+        return TN_ERR_UNSUPPORTED;
     }
     return TN_OK;
 }
@@ -733,7 +873,8 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
      * and size hb/hb2 by the SSM inner width so they are never zero-length. */
     /* A laya decision model (modern-bert) lists one FFN width per layer:
      * the encoder's, then the decision head's 4 x dim. */
-    if (strcmp(arch, "modern-bert") == 0 && gguf_meta_array_count(hdr, ffn_key) > 0)
+    if ((strcmp(arch, "modern-bert") == 0 || strcmp(arch, "gemma4") == 0) &&
+        gguf_meta_array_count(hdr, ffn_key) > 0)
         cfg->hidden_dim = meta_array_max(hdr, ffn_key);
     /* Qwen2-57B-A14B's shared expert (20480) is wider than its
      * feed_forward_length (18944): the FFN buffers take the wider. */
@@ -830,7 +971,8 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         cfg->scale_mode = 0;
     }
     if (arch_is_gemma(hdr->arch)) {
-        TernaryError ge = gemma_config(cfg, hdr);
+        TernaryError ge = strcmp(hdr->arch, "gemma4") == 0 ? gemma4_config(cfg, hdr)
+                                                            : gemma_config(cfg, hdr);
         if (ge != TN_OK) return ge;
     }
     if (arch_is_phi(hdr->arch)) {
@@ -1397,6 +1539,35 @@ static TernaryError generic_moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
 
 /* ── moe_config_from_gguf() ───────────────────────────────────────────────── */
 
+/* Gemma 4's attention shape (2026-12-02): the sliding layers' own head
+ * width (attention.key_length_swa, at most the global one, value and
+ * rotary widths equal to it, as llama.cpp requires). A per-layer KV head
+ * count (31B) is refused; the experts of 26B-A4B are refused by
+ * gguf_arch_check. */
+static TernaryError gemma4_moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
+    char k[128];
+#define MK(suffix) (snprintf(k, sizeof(k), "%s." suffix, hdr->arch), k)
+    const uint32_t ks = gguf_meta_u32(hdr, MK("attention.key_length_swa"), 0);
+    const uint32_t vs = gguf_meta_u32(hdr, MK("attention.value_length_swa"), ks);
+    const uint32_t rs = gguf_meta_u32(hdr, MK("rope.dimension_count_swa"), ks);
+    const uint32_t rd = gguf_meta_u32(hdr, MK("rope.dimension_count"), (uint32_t)mc->attn_head_dim);
+    const int kv_arr = gguf_meta_array_count(hdr, MK("attention.head_count_kv")) > 0;
+#undef MK
+    const char *why = NULL;
+    if (kv_arr)
+        why = "a per-layer KV head count (Gemma 4 31B) is not implemented";
+    else if (!mc->has_qk_norm || ks == 0 || (int)ks > mc->attn_head_dim || ks % 2 != 0 ||
+             vs != ks || rs != ks || rd != (uint32_t)mc->attn_head_dim)
+        why = "this head-width layout (key_length_swa, value and rotary widths) is not "
+              "supported";
+    if (why) {
+        fprintf(stderr, "[gguf_loader] gemma4: %s\n", why);
+        return TN_ERR_UNSUPPORTED;
+    }
+    mc->attn_head_dim_swa = (int)ks;
+    return TN_OK;
+}
+
 TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
     moe_config_init_dense(mc);
 
@@ -1509,6 +1680,10 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
             if (se != TN_OK) return se;
             mc->attn_head_dim = (int)kl;
             mc->has_qk_norm   = 1;
+        }
+        if (strcmp(hdr->arch, "gemma4") == 0) {
+            TernaryError ge = gemma4_moe_config(mc, hdr);
+            if (ge != TN_OK) return ge;
         }
         /* gguf_arch_check let experts through for llama only */
         snprintf(k, sizeof(k), "%s.expert_count", hdr->arch);
@@ -3552,15 +3727,13 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
     }
 
     int dim        = cfg->dim;
-    int hidden_dim = cfg->hidden_dim;
-    int kv_dim     = config_kv_dim(cfg);
     int head_dim   = config_head_dim(cfg);
     int nl         = cfg->n_layers;
     char name_buf[128];
     /* Independent head width (dense Qwen3 with key_length != dim/n_heads):
      * Q/K/V/O widths and the per-head norms follow it, and the forward pass
-     * routes to the QK-norm attention (MoEConfig.has_qk_norm). */
-    int q_rows = dim;
+     * routes to the QK-norm attention (MoEConfig.has_qk_norm). The layer
+     * loop takes each layer's widths from it. */
     int wide_heads = 0;
     MoEConfig gmc;   /* is_moe: routed experts in every layer (generic_moe_config) */
     {
@@ -3570,8 +3743,6 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         if (gmc.has_qk_norm && gmc.attn_head_dim > 0) {
             wide_heads = 1;
             head_dim = gmc.attn_head_dim;
-            q_rows = cfg->n_heads * head_dim;
-            kv_dim = cfg->n_kv_heads * head_dim;
         }
         if (gmc.is_moe) {
             w->expert_w2_quant_per_layer  = (int *)calloc((size_t)nl, sizeof(int));
@@ -3709,7 +3880,20 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
     /* OLMo2: no pre-norms, post-norms after the attention and the FFN as
      * Gemma's, and its QK-norm over all of Q and all of K. */
     const int post_norm_only = strcmp(hdr->arch, "olmo2") == 0;
+    /* Gemma 4: per-layer FFN widths (the model-wide hidden_dim is their
+     * maximum) and the sliding layers' own head width. */
+    const int model_head_dim = head_dim, model_hidden_dim = cfg->hidden_dim;
+    if (strcmp(hdr->arch, "gemma4") == 0) {
+        TernaryError ge = gemma4_ffn_dims(w, cfg, hdr);
+        if (ge == TN_OK) ge = gemma4_weights_alloc(w, cfg, hdr, store);
+        if (ge != TN_OK) return ge;
+    }
     for (int l = 0; l < nl; l++) {
+        const int head_dim = gmc.attn_head_dim_swa > 0 && config_layer_is_swa(cfg, l)
+                           ? gmc.attn_head_dim_swa : model_head_dim;
+        const int q_rows = wide_heads ? cfg->n_heads * head_dim : dim;
+        const int kv_dim = wide_heads ? cfg->n_kv_heads * head_dim : config_kv_dim(cfg);
+        const int hidden_dim = w->ffn_dim ? w->ffn_dim[l] : model_hidden_dim;
         /* Attention norm (rms_att_weight): F32 zero-copy or dequant */
         snprintf(name_buf, sizeof(name_buf), "blk.%d.attn_norm.weight", l);
         if (!post_norm_only) {
@@ -3974,6 +4158,30 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             LOAD_PROJ(w->w3, "ffn_up.weight",   hidden_dim, dim,        w->w3_type, w->s3);
         }
 
+        /* Gemma 4: the per-layer embedding's gate, projection and norm, and
+         * the layer's output scale (gemma4.h); with layer 0, the model-wide
+         * projection (LOAD_PROJ_T's entry 0). */
+        if (w->g4) {
+            Gemma4Weights *g = w->g4;
+            if (cfg->ple_dim > 0 && l == 0) {
+                const GGUFTensor *mp = gguf_find_tensor(hdr, "per_layer_model_proj.weight");
+                LOAD_PROJ_T(g->model_proj, mp, cfg->n_layers * cfg->ple_dim, dim,
+                            g->model_proj_type, g->model_proj_s);
+            }
+            if (cfg->ple_dim > 0) {
+                LOAD_PROJ(g->gate, "inp_gate.weight", cfg->ple_dim, dim, g->gate_type, g->gate_s);
+                LOAD_PROJ(g->proj, "proj.weight", dim, cfg->ple_dim, g->proj_type, g->proj_s);
+                g->post_norm[l] = norm_to_f32(hdr, name_with(name_buf, l, "post_norm.weight"),
+                                              (size_t)dim, store);
+                if (!g->post_norm[l]) return TN_ERR_INVALID_WEIGHTS;
+            }
+            snprintf(name_buf, sizeof(name_buf), "blk.%d.layer_output_scale.weight", l);
+            if (gguf_find_tensor(hdr, name_buf)) {
+                g->out_scale[l] = f32_exact(hdr, name_buf, 1);
+                if (!g->out_scale[l]) return TN_ERR_INVALID_WEIGHTS;
+            }
+        }
+
         /* Q/K/V biases (Qwen2/2.5) — optional; 2026-10-19: previously never
          * loaded, so such models produced garbage instead of being refused.
          * A fused attn_qkv's bias (Phi-2) splits as its rows do. */
@@ -4032,12 +4240,14 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         if (!w->wcls_b) return TN_ERR_INVALID_WEIGHTS;
     }
 
-    /* Gemma 3's sliding layers rotate with their own base (rope.freq_base_swa). */
+    /* Gemma 3's sliding layers rotate with their own base (rope.freq_base_swa),
+     * Gemma 4's over their own head width. */
     if (cfg->swa_window > 0 && cfg->rope_theta_swa > 0.0f) {
-        float *f = (float *)malloc((size_t)(head_dim / 2) * sizeof(float));
+        const int swa_hd = gmc.attn_head_dim_swa > 0 ? gmc.attn_head_dim_swa : head_dim;
+        float *f = (float *)malloc((size_t)(swa_hd / 2) * sizeof(float));
         if (!f) return TN_ERR_OOM;
         if (store_add(store, f) != 0) { free(f); return TN_ERR_OOM; }
-        rope_precompute_freqs(f, head_dim, cfg->rope_theta_swa);
+        rope_precompute_freqs(f, swa_hd, cfg->rope_theta_swa);
         w->rope_freq_swa = f;
     }
 

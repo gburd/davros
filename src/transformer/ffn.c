@@ -85,7 +85,7 @@ TernaryError ffn_forward(RunState *s, const TransformerWeights *w,
     if (moe_layer_is_moe(mc, layer)) return moe_ffn_forward(s, w, cfg, mc, layer, tp);
 
     int dim        = cfg->dim;
-    int hidden_dim = cfg->hidden_dim;
+    int hidden_dim = w->ffn_dim ? w->ffn_dim[layer] : cfg->hidden_dim;   /* Gemma 4 */
 
     /* Step 1: RMSNorm — normalize s->x into s->xb. A parallel FFN (Phi-2)
      * reads the attention's normed input, which the attention left in xb. */
@@ -200,7 +200,7 @@ TernaryError ffn_forward_batch(RunState *s, SpecBatchScratch *sb,
                                 const TransformerWeights *w, const Config *cfg,
                                 const MoEConfig *mc, int layer, int n_tokens, ThreadPool *tp) {
     int dim = cfg->dim;
-    int hidden_dim = cfg->hidden_dim;
+    int hidden_dim = w->ffn_dim ? w->ffn_dim[layer] : cfg->hidden_dim;   /* Gemma 4 */
 
     if (moe_layer_is_moe(mc, layer)) {
         if (moe_ffn_forward_rows(sb, n_tokens, w, cfg, mc, layer, tp) == 0) return TN_OK;

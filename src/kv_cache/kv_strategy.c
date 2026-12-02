@@ -277,7 +277,9 @@ static tn_i64 kv_bytes_per_token(const Config *cfg, const MoEConfig *mc, int kv_
     for (int l = 0; l < cfg->n_layers; l++) n_full += q35_layer_is_full_attn(mc, l);
     return n_full * (tn_i64)cfg->n_kv_heads * (tn_i64)head_dim * 4 * 2;
   }
-  return (tn_i64)cfg->n_layers * (tn_i64)(cfg->n_kv_heads > 0 ? cfg->n_kv_heads : cfg->n_heads)
+  /* Gemma 4's layers from kv_layers on read an earlier layer's cache. */
+  const int kv_layers = cfg->kv_layers > 0 ? cfg->kv_layers : cfg->n_layers;
+  return (tn_i64)kv_layers * (tn_i64)(cfg->n_kv_heads > 0 ? cfg->n_kv_heads : cfg->n_heads)
          * row_bytes * 2;
 }
 

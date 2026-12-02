@@ -176,6 +176,7 @@ typedef struct {
   RunStateBuf moe_dequant;   /* one expert weight matrix decoded to F32 */
   RunStateBuf moe_gate, moe_up, moe_down;   /* [top_k][expert_hdim], [top_k][dim] */
   RunStateBuf moe_xb_q8k;    /* xb as Q8K blocks */
+  RunStateBuf g4_ple;        /* Gemma 4: this token's per-layer embeddings (gemma4.h) */
 } RunState;
 
 /* Row index of (layer, kv_head, physical position pos) in s's generic KV

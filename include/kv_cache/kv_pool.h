@@ -15,8 +15,8 @@
  * attention code addresses a row with kv_row() whichever layout the state
  * has.
  *
- * Block layout: block b holds rows_per_block = n_layers x n_kv_heads x
- * block_size rows, ordered [layer][kv_head][position in block], so one
+ * Block layout: block b holds rows_per_block = n_layers (Config.kv_layers
+ * when set) x n_kv_heads x block_size rows, ordered [layer][kv_head][position in block], so one
  * head's positions inside a block are contiguous, as in the contiguous
  * cache. Row r's F32 data is at k + r * head_dim; quantized data at
  * kq + r * row_bytes and its scales at ks + r * row_scales.
@@ -65,7 +65,7 @@ typedef struct {
     int    n_blocks;
     int    block_size;       /* positions per block, a power of two */
     int    block_shift;      /* log2(block_size) */
-    size_t rows_per_block;   /* n_layers * n_kv_heads * block_size */
+    size_t rows_per_block;   /* KV layers * n_kv_heads * block_size */
     int    head_dim;
     int    kv_type;          /* KVCacheType */
     int    row_bytes, row_scales;   /* quantized row layout (kvq_row_layout) */

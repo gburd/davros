@@ -96,6 +96,7 @@
 #include "threading/thread_pool.h"
 #include "transformer/dense_matmul_dispatch.h"
 #include "transformer/forward.h"
+#include "transformer/gemma4.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1297,7 +1298,8 @@ enum { SR_L = 2, SR_DIM = 256 };
 static float sr_norm[SR_DIM], sr_bias[SR_DIM], sr_embd[8 * SR_DIM];
 static float *sr_norms[SR_L], *sr_biases[SR_L], *sr_none[SR_L];
 static tn_i8 *sr_ws[SR_L], *sr_none_w[SR_L];
-static int sr_types[SR_L];
+static int sr_types[SR_L], sr_ffn_dim[SR_L];
+static Gemma4Weights sr_g4;
 static void supported_refusals(void) {
     static float sr_w[SR_DIM * SR_DIM];
     Config c0;
@@ -1331,10 +1333,13 @@ static void supported_refusals(void) {
         "a residual scale (Granite)", "a logit scale",
         "a QK-norm over all heads (OLMo 2)",
         "a shared expert's gate (Qwen2-MoE)",
+        "layers reading an earlier layer's KV (Gemma 4)", "a V norm", "per-layer embeddings",
+        "per-layer output scales", "per-layer FFN widths", "a sliding layers' head width",
     };
     for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
         Config c = c0;
         TransformerWeights w = w0;
+        MoEConfig m = mc;
         switch (i) {
         case 0: c.layer_norm = 1; break;
         case 1: c.parallel_ffn = 1; break;
@@ -1350,9 +1355,15 @@ static void supported_refusals(void) {
         case 11: c.logit_scale = 0.25f; break;
         case 12: c.qk_norm_full = 1; break;
         case 13: w.moe_shared_gate = sr_biases; break;
+        case 14: c.kv_layers = 1; break;
+        case 15: c.v_norm = 1; break;
+        case 16: c.ple_dim = 8; break;
+        case 17: w.g4 = &sr_g4; break;
+        case 18: w.ffn_dim = sr_ffn_dim; break;
+        case 19: m.attn_head_dim_swa = 8; break;
         default: break;
         }
-        why = cu_model_supported(&c, &w, &mc);
+        why = cu_model_supported(&c, &w, &m);
         snprintf(msg, sizeof(msg), "cu_model_supported refuses %s (%s)", what[i],
                  why ? why : "accepted");
         TEST_ASSERT(why != NULL, msg);

@@ -338,6 +338,14 @@ typedef struct {
     /* Nemotron-H hybrid stack (MoEConfig.is_nemotron_h), NULL otherwise;
      * owned here, freed by weights_free_pointers(). */
     struct NemotronHWeights *nemo;
+    /* Gemma 4 (Config.ple_dim, layer_output_scale): per-layer embeddings
+     * and output scales, NULL otherwise; owned here, freed by
+     * weights_free_pointers(). */
+    struct Gemma4Weights *g4;
+    /* Per-layer FFN widths ([n_layers]; Gemma 4's feed_forward_length
+     * array), NULL when every layer is Config.hidden_dim wide (which is
+     * then their maximum). */
+    int *ffn_dim;
     /* Bidirectional encoder (bert, nomic-bert; Config.is_encoder), NULL
      * otherwise; owned here, freed by weights_free_pointers(). */
     struct EncoderWeights *enc;

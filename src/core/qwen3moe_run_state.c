@@ -55,7 +55,9 @@ TernaryError qwen3moe_run_state_alloc_ex(RunState *s, const Config *cfg, const M
         s->qwen3moe_value_cache = vc;
 
         size_t kv_elems = (size_t)n_kv_h * (size_t)max_seq_len * (size_t)head_dim;
+        /* A Gemma 4 layer that reads an earlier layer's KV has none. */
         for (int l = 0; l < n_layers; l++) {
+            if (config_kv_source(cfg, l) != l) continue;
             kc[l] = (float *)tn_aligned_calloc(kv_elems, sizeof(float), 64);
             vc[l] = (float *)tn_aligned_calloc(kv_elems, sizeof(float), 64);
             if (!kc[l] || !vc[l]) { qwen3moe_run_state_free(s, cfg); return TN_ERR_OOM; }

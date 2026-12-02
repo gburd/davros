@@ -228,6 +228,7 @@ void run_state_free(RunState *s) {
   tn_aligned_free(s->moe_up.p);
   tn_aligned_free(s->moe_down.p);
   tn_aligned_free(s->moe_xb_q8k.p);
+  tn_aligned_free(s->g4_ple.p);
   /* k_rope_cache is allocated per-layer by mla_run_state_alloc(); free if present */
   if (s->k_rope_cache) {
     /* number of layers is unknown here; mla_run_state_alloc stores layers in cache[0..n-1].
@@ -255,7 +256,7 @@ void *run_state_scratch(RunStateBuf *b, size_t bytes) {
 static void wide_kv_commit(RunState *s, const Config *cfg, int from, int n_pos) {
   size_t hd = (size_t)s->qwen3moe_head_dim, cnt = (size_t)(n_pos - from);
   for (int l = 0; l < cfg->n_layers; l++)
-    for (int h = 0; h < cfg->n_kv_heads; h++) {
+    for (int h = 0; s->qwen3moe_key_cache[l] && h < cfg->n_kv_heads; h++) {
       size_t off = ((size_t)h * (size_t)s->max_seq_len + (size_t)from) * hd;
       tn_mem_commit(s->qwen3moe_key_cache[l] + off, cnt * hd * sizeof(float));
       tn_mem_commit(s->qwen3moe_value_cache[l] + off, cnt * hd * sizeof(float));
@@ -266,9 +267,10 @@ static int wide_kv_release(RunState *s, const Config *cfg) {
   size_t bytes = (size_t)cfg->n_kv_heads * (size_t)s->max_seq_len *
                  (size_t)s->qwen3moe_head_dim * sizeof(float);
   int ok = 1;
-  for (int l = 0; l < cfg->n_layers; l++)
-    ok &= tn_mem_release(s->qwen3moe_key_cache[l], bytes) &
-          tn_mem_release(s->qwen3moe_value_cache[l], bytes);
+  for (int l = 0; l < cfg->n_layers; l++)   /* NULL: a Gemma 4 layer without its own KV */
+    if (s->qwen3moe_key_cache[l])
+      ok &= tn_mem_release(s->qwen3moe_key_cache[l], bytes) &
+            tn_mem_release(s->qwen3moe_value_cache[l], bytes);
   return ok;
 }
 

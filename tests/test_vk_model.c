@@ -55,6 +55,7 @@
 #include "tokenizer/tokenizer_gguf.h"
 #include "transformer/forward.h"
 #include "transformer/dense_matmul_dispatch.h"
+#include "transformer/gemma4.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -816,7 +817,8 @@ enum { SR_L = 2, SR_DIM = 64 };
 static float sr_norm[SR_DIM], sr_w[SR_DIM * SR_DIM], sr_bias[SR_DIM], sr_embd[8 * SR_DIM];
 static float *sr_norms[SR_L], *sr_biases[SR_L], *sr_none[SR_L];
 static tn_i8 *sr_ws[SR_L], *sr_none_w[SR_L];
-static int sr_types[SR_L], sr_etypes[SR_L];
+static int sr_types[SR_L], sr_etypes[SR_L], sr_ffn_dim[SR_L];
+static Gemma4Weights sr_g4;
 static void sr_model(Config *c, TransformerWeights *w, MoEConfig *mc, TransformerWeights *wm,
                      MoEConfig *moe) {
     memset(c, 0, sizeof(*c)); memset(w, 0, sizeof(*w)); memset(mc, 0, sizeof(*mc));
@@ -887,6 +889,8 @@ static void supported_refusals(void) {
         "a residual scale (Granite)", "a logit scale",
         "a QK-norm over all heads (OLMo 2)",
         "a shared expert's gate (Qwen2-MoE)",
+        "layers reading an earlier layer's KV (Gemma 4)", "a V norm", "per-layer embeddings",
+        "per-layer output scales", "per-layer FFN widths", "a sliding layers' head width",
     };
     for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
         Config c = c0;
@@ -933,6 +937,12 @@ static void supported_refusals(void) {
         case 36: c.logit_scale = 0.25f; break;
         case 37: c.qk_norm_full = 1; break;
         case 38: w.moe_shared_gate = sr_biases; break;
+        case 39: c.kv_layers = 1; break;
+        case 40: c.v_norm = 1; break;
+        case 41: c.ple_dim = 8; break;
+        case 42: w.g4 = &sr_g4; break;
+        case 43: w.ffn_dim = sr_ffn_dim; break;
+        case 44: m.attn_head_dim_swa = 8; break;
         default: break;
         }
         char msg[160];

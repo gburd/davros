@@ -11,7 +11,13 @@
   StarCoder2, Granite 3.x, OLMo 2, Falcon, Command-R and Cohere2 load and run on the CPU;
   ggml-org's Qwen3.5 GGUFs (fused `attn_qkv_gate` / `ssm_beta_alpha`, an MTP block) load.
   The MoE families OLMoE, Granite-MoE, PhiMoE, MiniMax-M2 and Qwen2-MoE take the generic MoE
-  loader; Gemma 1 takes Gemma 2's path without the post-norms (row 5-63).
+  loader; Gemma 1 takes Gemma 2's path without the post-norms (row 5-63). Gemma 4 E2B/E4B
+  (dense) take the Qwen3 wide-head attention with per-layer head widths (`attn_head_dim_swa`
+  for the sliding layers), KV shared from layer `kv_layers` on (`config_kv_source()`: the last
+  own-cache layer of the same kind; those layers get no cache and compute Q only), a weightless
+  V norm, per-layer FFN widths (`TransformerWeights.ffn_dim`), proportional RoPE on the global
+  layers (`rope_freqs`), and the per-layer embeddings plus output scale in `gemma4.c`
+  (`gemma4_ple_rows()`, `gemma4_layer_tail()`, after each layer's FFN residual).
 - How: the families share new Config fields, all 0 for older models: `layer_norm` (LayerNorm
   with biases through `transformer_norm()`), `parallel_ffn` (attention output to xb2, the FFN
   reads the normed input left in xb), `residual_scale` and `logit_scale` (Granite, Command-R),

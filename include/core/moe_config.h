@@ -70,6 +70,9 @@ typedef struct {
      * qwen35) rather than a new field — same "independent head_dim"
      * problem qwen35 already solves, populated from attention.key_length. */
     int  has_qk_norm;            /* 1 for Qwen3-MoE-style per-head QK RMSNorm before RoPE */
+    int  attn_head_dim_swa;      /* Gemma 4: the head width of the sliding-window layers
+                                    (attention.key_length_swa); 0 = attn_head_dim everywhere.
+                                    The wide-head cache rows stay attn_head_dim wide. */
 
     /* Phase 22-SSM: pure state-space model (GGUF arch "mamba"). Reuses the
      * ssm_* fields above with Mamba-1 meaning: ssm_inner_size = d_inner,

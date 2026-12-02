@@ -90,6 +90,14 @@ typedef struct {
     /* OLMo2 (2026-12-02, llama.cpp olmo2.cpp): the QK-norm normalizes all
      * of Q (n_heads x head width) and all of K at once, not each head. */
     int   qk_norm_full;
+    /* Gemma 4 (2026-12-02, llama.cpp gemma4.cpp); 0 for every other model.
+     * Layers from kv_layers on (when > 0) compute only Q and read the KV of
+     * the last earlier layer of their kind (config_kv_source()). v_norm
+     * RMS-normalizes each V head without a weight. ple_dim is the width of
+     * the per-layer embeddings (transformer/gemma4.h). */
+    int   kv_layers;
+    int   v_norm;
+    int   ple_dim;
 } Config;
 
 /* True for a layer without RoPE (Llama 4, with full attention; SmolLM3). */
@@ -102,6 +110,15 @@ static inline int config_layer_is_nope(const Config *cfg, int l) {
 static inline int config_layer_is_swa(const Config *cfg, int l) {
     if (cfg->swa_window <= 0) return 0;
     return cfg->swa_pattern <= 0 || l % cfg->swa_pattern < cfg->swa_pattern - 1;
+}
+
+/* The layer whose KV cache layer l reads: l itself, or for a Gemma 4
+ * layer at or past kv_layers the last layer before kv_layers of the same
+ * kind (sliding or global; llama.cpp kv_source_impl, which assumes layer
+ * kv_layers - 1 is global and kv_layers - 2 sliding; the loader checks). */
+static inline int config_kv_source(const Config *cfg, int l) {
+    if (cfg->kv_layers <= 0 || l < cfg->kv_layers) return l;
+    return cfg->kv_layers - (config_layer_is_swa(cfg, l) ? 2 : 1);
 }
 
 /**

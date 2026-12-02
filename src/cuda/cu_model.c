@@ -698,6 +698,15 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
         return "residual and logit scales (Granite) are not on the " CU_API " path yet";
     if (cfg->qk_norm_full)
         return "a QK-norm over all heads (OLMo 2) is not on the " CU_API " path yet";
+    if (cfg->kv_layers > 0)
+        return "layers that read an earlier layer's KV (Gemma 4) are not on the " CU_API
+               " path yet";
+    if (cfg->v_norm) return "a V norm (Gemma 4) is not on the " CU_API " path yet";
+    if (cfg->ple_dim > 0 || w->g4)
+        return "per-layer embeddings and output scales (Gemma 4) are not on the " CU_API
+               " path yet";
+    if (w->ffn_dim || (mc && mc->attn_head_dim_swa > 0))
+        return "per-layer head and FFN widths (Gemma 4) are not on the " CU_API " path yet";
     if (cfg->n_heads % cfg->n_kv_heads) return "heads not a multiple of KV heads";
     if (!cu_attn_ok(hd, cfg->n_heads / cfg->n_kv_heads))
         return CU_API " attention takes head widths 64, 128 and 256 with at most 8 query heads per KV head";
