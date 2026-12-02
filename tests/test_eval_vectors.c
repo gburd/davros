@@ -95,7 +95,7 @@ static void test_stats(void) {
     memset(&st, 0, sizeof(st));
     TEST_ASSERT(!eval_stats_pass(&st, &ev, 1) && !eval_stats_pass(&st, &ev, 0),
                 "no rows does not pass");
-    EvalRowScore ok = { 0.001, 3, 0.0 }, off = { 0.04, 4, 0.2 }, far = { 0.06, 4, 0.2 };
+    EvalRowScore ok = { 0.001, 3, 0.0 }, off = { 0.04, 4, 0.2 }, too_far = { 0.06, 4, 0.2 };
     for (int i = 0; i < 9; i++) eval_stats_add(&st, &ok, i);
     eval_stats_add(&st, &off, 9);
     TEST_ASSERT(st.rows == 10 && st.agree == 9 && st.n_diff == 1 && st.diff_pos[0] == 9, "counted");
@@ -110,7 +110,7 @@ static void test_stats(void) {
     TEST_ASSERT(!eval_case_pass(&st, &ev, &c), "a case over its own mean_kl fails");
     c.lim_mean_kl = 0.02;
     TEST_ASSERT(eval_case_pass(&st, &ev, &c), "a case within its own mean_kl passes");
-    eval_stats_add(&st, &far, 11);
+    eval_stats_add(&st, &too_far, 11);
     TEST_ASSERT(!eval_stats_pass(&st, &ev, 0) && !eval_case_pass(&st, &ev, &c),
                 "a case over max_kl fails");
 }
