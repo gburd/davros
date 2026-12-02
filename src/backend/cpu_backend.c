@@ -204,10 +204,11 @@ static void cpu_busy(const DvDevice *d, unsigned long long *busy_ns, unsigned lo
 }
 
 /* The batched CPU forward pass gives a row the same bits at any row count
- * of 2 or more. NB: not between 1 row and more for F16 and BF16 projections:
- * a 1-row step runs parallel_matmul_f16/bf16 (four accumulator chains), a
- * larger one tn_vec_dot's order, so a draft row can change a lone decode
- * row's last bits there (ROADMAP 3.18). */
+ * of 2 or more, and from 1 row too for F16 and BF16 projections where the
+ * one-row tile runs (tn_gemv_tiled_f16, 2026-12-02: AVX2, AVX-512, NEON).
+ * NB: on RVV and x86 below AVX2 a 1-row F16/BF16 step still runs
+ * parallel_matmul_f16/bf16 (four chains), so a draft row can change a lone
+ * decode row's last bits there (ROADMAP 3.18). */
 static int cpu_same_kernel_rows(const DvPart *p, int rows) {
     return p && rows < p->spec.max_rows ? p->spec.max_rows : rows;
 }

@@ -152,6 +152,31 @@ static int gt_run(GemmArgs *a, ThreadPool *tp) {
     return 1;
 }
 
+/* The one-token task in tn_vec_dot's order for this CPU, or NULL. */
+static tn_task_fn gt_gemv_task(int bf16) {
+#if TN_HAS_AVX512
+    if (tn_vec_dot == vec_dot_avx512)
+        return bf16 ? tn_gemv_tiled_bf16_avx512 : tn_gemv_tiled_f16_avx512;
+#endif
+#if TN_HAS_AVX2
+    if (tn_vec_dot == vec_dot_avx2) return bf16 ? tn_gemv_tiled_bf16_avx2 : tn_gemv_tiled_f16_avx2;
+#elif TN_HAS_NEON
+    if (tn_vec_dot == vec_dot) return bf16 ? tn_gemv_tiled_bf16_neon : tn_gemv_tiled_f16_neon;
+#endif
+    return NULL;
+}
+
+int tn_gemv_tiled_f16(float *out, const float *x, const tn_u16 *w, int n, int d, int bf16,
+                      ThreadPool *tp) {
+    const tn_task_fn task = gt_gemv_task(bf16);
+    if (!task || n < 1 || d < 1) return 0;
+    GemmArgs a = { out, x, NULL, w, NULL, bf16, n, d, 1, 0, 0, 0, 0 };
+    const int groups = (d + GT_RM1 - 1) / GT_RM1;
+    if (!tp) task(&a, 0, 0, groups);
+    else threadpool_dispatch(tp, task, &a, groups);
+    return 1;
+}
+
 int tn_gemm_tiled_f32(float *out, const float *x, const float *w,
                       int n, int d, int n_tokens, ThreadPool *tp) {
     GemmArgs a = { out, x, w, NULL, NULL, 0, n, d, n_tokens, 0, 0, 0, 0 };

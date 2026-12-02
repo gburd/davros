@@ -21,6 +21,7 @@
 #include "core/unpack.h"
 #include "core/weights.h"
 #include "math/elementwise.h"
+#include "transformer/dense_matmul_dispatch.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -367,6 +368,48 @@ static void test_tiled_gemm_same_bits(void) {
     if (tp) threadpool_destroy(tp);
 }
 
+/* One row of F16 or BF16 weights through the projection dispatch has the
+ * bits a batched step gives that row (2026-12-02, ROADMAP 3.18): both sum
+ * in tn_vec_dot's order. n = 93 runs the 16-lane, 8-lane and tail parts;
+ * d = 7 a last group of three rows. Only where the one-row tile runs
+ * (AVX2, AVX-512, NEON): RVV and x86 below AVX2 keep their own kernel. */
+static void test_one_row_f16_matches_batch(void) {
+    const int n = 93, d = 7, n_tokens = 9;
+    ThreadPool *tp = threadpool_create(3);
+    tn_u16 *w = (tn_u16 *)malloc((size_t)n * d * sizeof(tn_u16));
+    float *x = (float *)malloc((size_t)n_tokens * n * sizeof(float));
+    float *batch = (float *)malloc((size_t)n_tokens * d * sizeof(float));
+    float one[7];
+    int ok = 1;
+    for (int bf16 = 0; bf16 < 2; bf16++) {
+        fill_f16_safe(w, n * d, 5151u + (unsigned)bf16);
+        if (bf16)
+            for (int i = 0; i < n * d; i++) {
+                const float f = tn_f16_to_f32(w[i]);
+                uint32_t u;
+                memcpy(&u, &f, 4);
+                w[i] = (tn_u16)(u >> 16);
+            }
+        fill_floats(x, n_tokens * n, 5252u);
+        const int wt = bf16 ? WEIGHT_TYPE_BF16 : WEIGHT_TYPE_F16;
+        tn_dense_matmul_dispatch_batch(batch, x, (const tn_i8 *)w, wt, n, d, n_tokens, tp);
+        for (int t = 0; t < n_tokens; t++) {
+            tn_dense_matmul_dispatch(one, x + (size_t)t * n, (const tn_i8 *)w, wt, n, d,
+                                     t % 2 ? tp : NULL);
+            ok &= memcmp(one, batch + (size_t)t * d, sizeof(one)) == 0;
+        }
+    }
+    float probe[1];
+    const tn_u16 one_w[1] = { 0 };
+    const float one_x[1] = { 0.0f };
+    if (tn_gemv_tiled_f16(probe, one_x, one_w, 1, 1, 0, NULL))
+        TEST_ASSERT(ok, "one F16/BF16 row has the bits of the same row in a batched step");
+    else
+        printf("  (no one-row tile for this tn_vec_dot) skipped\n");
+    free(w); free(x); free(batch);
+    threadpool_destroy(tp);
+}
+
 /* The attention tiles (math/attn_tile.h, 2026-12-02): every score equals
  * tn_vec_dot * scale and every output the per-key tn_vec_saxpy loop, bit
  * for bit, at head_dim 64, 128, 80 and 16 (the generic offsets, a last
@@ -432,6 +475,7 @@ int main(void) {
     RUN_TEST(test_i4_batch_matches_single);
     RUN_TEST(test_batch_single_token_edge_case);
     RUN_TEST(test_tiled_gemm_same_bits);
+    RUN_TEST(test_one_row_f16_matches_batch);
     RUN_TEST(test_attn_tiles_same_bits);
     TEST_SUMMARY();
 }

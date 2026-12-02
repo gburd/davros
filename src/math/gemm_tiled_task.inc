@@ -4,7 +4,11 @@
  * gemm_tiled_neon.c. Each includes this file once, after it defines
  *   static inline void gt_tile(float *out, size_t ld, const GtTile *tl);
  * (one tile pass, gemm_tiled_kernels.h, in tn_vec_dot's order for that
- * ISA) and GT_TASK, the exported name of the pool task.
+ * ISA) and GT_TASK, the exported name of the pool task; and
+ *   static inline void gt_rows1(float out[GT_RM1], const tn_u16 *const w[GT_RM1],
+ *                               const float *x, int n, int bf16);
+ * (GT_RM1 F16 or BF16 rows against one token, each in tn_vec_dot's order)
+ * and GT_GEMV_F16 / GT_GEMV_BF16, the exported names of its two tasks.
  */
 
 /* count F16 weights as F32 into dst (exact, as every conversion here). */
@@ -105,4 +109,28 @@ void GT_TASK(void *arg, int thread_id, int start, int end) {
             gt_tiles(a, rows, (size_t)a->n, 0, r0, r1, t0, t1, 0, a->n, NULL);
         }
     }
+}
+
+/* One token: groups [start, end) of GT_RM1 rows. A last group of fewer
+ * rows points the missing ones at its first row and drops their results. */
+static inline __attribute__((always_inline)) void gt_gemv_run(const GemmArgs *a, int start,
+                                                              int end, int bf16) {
+    for (int g = start; g < end; g++) {
+        const int i = g * GT_RM1, rm = a->d - i < GT_RM1 ? a->d - i : GT_RM1;
+        const tn_u16 *w[GT_RM1];
+        for (int q = 0; q < GT_RM1; q++) w[q] = a->w16 + (size_t)(i + (q < rm ? q : 0)) * a->n;
+        float r[GT_RM1];
+        gt_rows1(r, w, a->x, a->n, bf16);
+        for (int q = 0; q < rm; q++) a->out[i + q] = r[q];
+    }
+}
+
+void GT_GEMV_F16(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    gt_gemv_run((const GemmArgs *)arg, start, end, 0);
+}
+
+void GT_GEMV_BF16(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    gt_gemv_run((const GemmArgs *)arg, start, end, 1);
 }

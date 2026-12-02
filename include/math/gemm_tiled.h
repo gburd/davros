@@ -37,4 +37,12 @@ int tn_gemm_tiled_f16(float *out, const float *x, const tn_u16 *w,
 int tn_gemm_tiled_bf16(float *out, const float *x, const tn_u16 *w,
                        int n, int d, int n_tokens, ThreadPool *tp);
 
+/* One token against F16 (bf16 0) or BF16 (bf16 1) weights [d][n], each
+ * row's result with tn_vec_dot's bits, so the same as the batched path
+ * (2026-12-02, ROADMAP 3.18). Returns 1 when it wrote out, 0 when no tile
+ * matches tn_vec_dot here (RVV, x86 below AVX2, a forced scalar backend:
+ * the caller keeps its own kernel, whose order differs). */
+int tn_gemv_tiled_f16(float *out, const float *x, const tn_u16 *w, int n, int d, int bf16,
+                      ThreadPool *tp);
+
 #endif /* TN_GEMM_TILED_H */

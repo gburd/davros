@@ -8,6 +8,7 @@
 #if TN_HAS_NEON && !TN_HAS_AVX2
 
 #include <arm_neon.h>
+#include <string.h>
 
 /* One tile: out[t * ld + i] = dot(w[i], x[t]) for i < rm, t < rn. Two
  * 4-lane FMA chains per pair (vec_dot's s0 and s1): 24 accumulators + 6
@@ -61,7 +62,47 @@ static inline void gt_tile(float *out, size_t ld, const GtTile *tl) {
         }
 }
 
+/* 4 F16 or BF16 weights as F32 (exact). */
+static inline float32x4_t gt_w16x4(const tn_u16 *p, int bf16) {
+    const uint16x4_t h = vld1_u16(p);
+    if (bf16) return vreinterpretq_f32_u32(vshll_n_u16(h, 16));
+    return vcvt_f32_f16(vreinterpret_f16_u16(h));
+}
+
+/* One F16 or BF16 weight as F32 (exact). */
+static inline float gt_w16x1(tn_u16 v, int bf16) {
+    if (!bf16) return tn_f16_to_f32(v);
+    const uint32_t u = (uint32_t)v << 16;
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+/* GT_RM1 rows against one token in vec_dot's order (two 4-lane chains a
+ * row, gt_tile's with one token). */
+static inline void gt_rows1(float out[GT_RM1], const tn_u16 *const w[GT_RM1], const float *x,
+                            int n, int bf16) {
+    float32x4_t lo[GT_RM1], hi[GT_RM1];
+    for (int i = 0; i < GT_RM1; i++) lo[i] = hi[i] = vdupq_n_f32(0.0f);
+    int j = 0;
+    for (; j + 8 <= n; j += 8) {
+        const float32x4_t xl = vld1q_f32(x + j), xh = vld1q_f32(x + j + 4);
+        for (int i = 0; i < GT_RM1; i++) gt_prefetch_next(w[i] + j, n);
+        for (int i = 0; i < GT_RM1; i++) {
+            lo[i] = vfmaq_f32(lo[i], gt_w16x4(w[i] + j, bf16), xl);
+            hi[i] = vfmaq_f32(hi[i], gt_w16x4(w[i] + j + 4, bf16), xh);
+        }
+    }
+    for (int i = 0; i < GT_RM1; i++) {
+        float r = vaddvq_f32(vaddq_f32(lo[i], hi[i]));
+        for (int k = j; k < n; k++) r += gt_w16x1(w[i][k], bf16) * x[k];
+        out[i] = r;
+    }
+}
+
 #define GT_TASK tn_gemm_tiled_task_neon
+#define GT_GEMV_F16 tn_gemv_tiled_f16_neon
+#define GT_GEMV_BF16 tn_gemv_tiled_bf16_neon
 #include "gemm_tiled_task.inc"
 
 #endif /* TN_HAS_NEON && !TN_HAS_AVX2 */

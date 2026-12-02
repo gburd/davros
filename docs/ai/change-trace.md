@@ -1033,6 +1033,27 @@
   src/transformer/attention.c, Makefile, CMakeLists.txt, tests/test_batched_matmul.c,
   tests/test_forward_batch.c.
 
+### 2026-12-02: one-row F16/BF16 projections in tn_vec_dot order (wip/w8-cpuk, ROADMAP 3.18)
+
+- What: `tn_gemv_tiled_f16` (math/gemm_tiled.c, include/math/gemm_tiled.h): one token against F16
+  or BF16 weights, each row with `tn_vec_dot`'s bits, the weights widened in registers
+  (`gt_rows1` per ISA in gemm_tiled_avx512.c, _avx2.c, _neon.c; pool tasks `GT_GEMV_F16/BF16`
+  from gemm_tiled_task.inc). Rows go in groups of `GT_RM1` (8 on x86, 1 on NEON) with
+  `gt_prefetch_next` fetching the next group's rows. `tn_dense_matmul_dispatch` runs it for
+  WEIGHT_TYPE_F16/BF16 and falls back to parallel_matmul_f16/bf16 where no tile matches
+  (RVV, x86 below AVX2, a forced scalar backend). cpu_backend.c's `same_kernel_rows` note updated.
+- Why: ROADMAP 3.18 (w7-formats review): a 1-row step ran the 4-chain kernels and a batched
+  step `tn_vec_dot` order, so F16/BF16 last bits depended on whether a request shared its step.
+- Measured: c7i 8488C, 6 interleaved rounds against dc77ced1: SmolLM2-1.7B F16 t8 tg 20.7 ->
+  23.8, SmolLM2-135M F16 t1 38.6 -> 42.0, t8 214.9 -> 215.3; one logits hash per case per tree.
+  Without the prefetch the 8-row groups lost 20% at one thread (interleaved row streams defeat
+  the hardware prefetcher). wixa Cortex-X1C, 135M F16 t1, quiet host: base 59.5-60.1, 1 row
+  with the prefetch 61.0-62.5; 2, 4 and 8 rows 44-50 with or without it.
+- Affected: src/math/gemm_tiled.c, gemm_tiled_task.inc, gemm_tiled_avx2.c, gemm_tiled_avx512.c,
+  gemm_tiled_neon.c, include/math/gemm_tiled.h, gemm_tiled_kernels.h,
+  include/transformer/dense_matmul_dispatch.h, src/backend/cpu_backend.c,
+  tests/test_batched_matmul.c (test_one_row_f16_matches_batch).
+
 ### 2026-12-02: tiled F16/F32 GEMM over column panels (wip/w8-cpuk, ROADMAP 5.13)
 
 - What: the tiled GEMM's tile pass (`gt_tile`, AVX-512, AVX2, NEON) takes a `GtTile` with a column

@@ -14,8 +14,34 @@
 
 #include "core/platform.h"
 #include <stddef.h>
+#include <stdint.h>
 
 #define GT_TM 4      /* weight rows per tile */
+/* Weight rows per one-token group (gt_rows1). Measured 2026-12-02, one
+ * thread, SmolLM2-135M F16 decode, with gt_prefetch_next: 8 on a c7i 8488C
+ * (42.6 tok/s; 1, 2 and 4 rows 36-40), 1 on a Cortex-X1C (61.8; 2, 4 and 8
+ * rows 44-50, where interleaved row streams lose even with the prefetch). */
+#if TN_HAS_NEON && !TN_HAS_AVX2
+#  define GT_RM1 1
+#else
+#  define GT_RM1 8
+#endif
+
+/* The same column of the row GT_RM1 rows on, the next group's (gt_rows1's
+ * loads). Without it 8 interleaved row streams defeat the hardware
+ * prefetcher: on a c7i 8488C one-token F16 decode of SmolLM2-135M on one
+ * core ran at 31.6 tok/s against 39.8 for the one-row kernel it replaced,
+ * and at 42.6 with it (2026-12-02). With GT_RM1 1 it fetches the next row.
+ * The last group prefetches past the matrix, which a prefetch allows (it
+ * never faults); the address goes
+ * through uintptr_t, since a pointer past the object would be undefined. */
+static inline void gt_prefetch_next(const tn_u16 *p, int n) {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch((const void *)((uintptr_t)p + (size_t)GT_RM1 * (size_t)n * sizeof(*p)));
+#else
+    (void)p; (void)n;
+#endif
+}
 #define GT_TN 3      /* tokens per tile */
 
 /* Floats of one tile's carried accumulators (GtTile.acc): TM x TN chains of
@@ -59,5 +85,15 @@ typedef struct {
 void tn_gemm_tiled_task_avx2(void *arg, int thread_id, int start, int end);
 void tn_gemm_tiled_task_avx512(void *arg, int thread_id, int start, int end);
 void tn_gemm_tiled_task_neon(void *arg, int thread_id, int start, int end);
+
+/* One token (2026-12-02): pool tasks over groups of GT_RM1 rows of F16 (or
+ * BF16) weights, each row's dot in that ISA's tn_vec_dot order, the
+ * weights converted in registers. x is a->x, out a->out[0 .. d). */
+void tn_gemv_tiled_f16_avx2(void *arg, int thread_id, int start, int end);
+void tn_gemv_tiled_bf16_avx2(void *arg, int thread_id, int start, int end);
+void tn_gemv_tiled_f16_avx512(void *arg, int thread_id, int start, int end);
+void tn_gemv_tiled_bf16_avx512(void *arg, int thread_id, int start, int end);
+void tn_gemv_tiled_f16_neon(void *arg, int thread_id, int start, int end);
+void tn_gemv_tiled_bf16_neon(void *arg, int thread_id, int start, int end);
 
 #endif /* TN_GEMM_TILED_KERNELS_H */
