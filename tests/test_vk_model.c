@@ -462,6 +462,10 @@ static void part9_run(VkCtx *vk, const LoadedModel *M, int kv) {
     float *one = (float *)malloc((size_t)V * sizeof(float));
     float *step = (float *)malloc((size_t)(S + 1) * V * sizeof(float));
     if (!g || !all || !one || !step) { free(all); free(one); free(step); vk_model_free(g); return; }
+    /* The chunk keeps the step on the 16 rows' kernels: a trellis model's
+     * projections leave trellis_mv past 16 rows, so its steps stay at 16. */
+    int c = vk_model_same_kernel_rows(g, S) - S;
+    if (c > C) c = C;
     int tk[R], ps[R], sl[R];
     unsigned char wt[R];
     for (int p = 0; p < P; p++) {
@@ -469,9 +473,9 @@ static void part9_run(VkCtx *vk, const LoadedModel *M, int kv) {
             tk[s] = 1 + (37 * s + 11 * p) % 1000; ps[s] = p; sl[s] = s; wt[s] = 1;
         }
         int n = S;
-        for (int i = 0; p > 0 && i < C; i++, n++) {
-            tk[n] = 2 + (13 * i + 5 * p) % 900; ps[n] = (p - 1) * C + i; sl[n] = S;
-            wt[n] = i == C - 1;
+        for (int i = 0; p > 0 && i < c; i++, n++) {
+            tk[n] = 2 + (13 * i + 5 * p) % 900; ps[n] = (p - 1) * c + i; sl[n] = S;
+            wt[n] = i == c - 1;
         }
         TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, n, step) == 0,
                     "gpu 16-row and 25-row steps");
@@ -491,9 +495,9 @@ static void part9_run(VkCtx *vk, const LoadedModel *M, int kv) {
         }
     printf("  batch invariance (8-bit activations, %s KV): 16- and %d-row vs 1-row steps, "
            "max |logit diff| %.2e of the range, %d/%d steps bit-identical\n",
-           vk_model_kv_kind(g) == VK_KV_Q8 ? "8-bit" : "F16", R, worst, exact, S * P);
-    TEST_ASSERT(exact == S * P, "batch invariance: a row's logits in a 16- or 25-row step have "
-                                "the bits of its 1-row logits");
+           vk_model_kv_kind(g) == VK_KV_Q8 ? "8-bit" : "F16", S + c, worst, exact, S * P);
+    TEST_ASSERT(exact == S * P, "batch invariance: a row's logits in a 16-row or longer step "
+                                "have the bits of its 1-row logits");
     free(all); free(one); free(step);
     vk_model_free(g);
 }
