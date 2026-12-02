@@ -169,10 +169,7 @@ static void check_kq_blocks(void) {
         for (int i = 0; i < 16; i++) s[i] = (int)(rnd() % 64) - 32;
         for (int i = 0; i < 256; i++) a[i] = rnd_i8();
         if (tn_rvv_q5k_block_dot(qh, qs, sc, a) != ref_q5k_block(qh, qs, sc, a)) g_bad[T_Q5K]++;
-        if (tn_rvv_q2plane_block_dot(qs, qh, s, a) != ref_q2plane_block(qs, qh, s, a))
-            g_bad[T_Q3K]++;
-        if (tn_rvv_q2plane_block_dot(qs, NULL, s, a) != ref_q2plane_block(qs, NULL, s, a))
-            g_bad[T_Q2K]++;
+        if (tn_rvv_q2k_block_dot(qs, s, a) != ref_q2plane_block(qs, NULL, s, a)) g_bad[T_Q2K]++;
     }
 }
 
@@ -238,18 +235,39 @@ static float ref_q6k_row(const uint8_t *row, const TnQ8KActBlock *acts, int nb) 
     return dot;
 }
 
+/* matmul_kq.c's tn_dot_q3k_row_q8k (its scalar form): the scales decoded
+ * one at a time, the codes 0..7 and the -4 taken off as 4 * bsums. */
+static float ref_q3k_row(const uint8_t *row, const TnQ8KActBlock *acts, int nb) {
+    float dot = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * 110, *p = blk + 96;
+        int s[16];
+        int32_t bias = 0;
+        for (int j = 0; j < 16; j++) {
+            const int lo = j < 8 ? (p[j] & 15) : (p[j - 8] >> 4);
+            s[j] = (lo | (((p[8 + j % 4] >> (2 * (j / 4))) & 3) << 4)) - 32;
+            bias += s[j] * acts[b].bsums[j];
+        }
+        const int32_t int_dot = ref_q2plane_block(blk + 32, blk, s, acts[b].qs) - 4 * bias;
+        dot += f16_at(blk + 108) * acts[b].d * (float)int_dot;
+    }
+    return dot;
+}
+
 /* Rows of 3 blocks; one activation block has scale 0 (Q4_K skips it). */
-static void check_q4k_q6k(void) {
+static void check_q4k_q6k_q3k(void) {
     enum { KB = 11 };   /* past one RVV_CHUNK of eight blocks */
-    static uint8_t r4[KB * 144], r6[KB * 210];
+    static uint8_t r4[KB * 144], r6[KB * 210], r3[KB * 110];
     static TnQ8KActBlock act[KB];
     for (int it = 0; it < 30; it++) {
         for (size_t i = 0; i < sizeof r4; i++) r4[i] = (uint8_t)rnd();
         for (size_t i = 0; i < sizeof r6; i++) r6[i] = (uint8_t)rnd();
+        for (size_t i = 0; i < sizeof r3; i++) r3[i] = (uint8_t)rnd();
         for (int b = 0; b < KB; b++) {
             put_f16(r4 + b * 144, 0x1000, 0x0800);
             put_f16(r4 + b * 144 + 2, 0x1000, 0x0800);
             put_f16(r6 + b * 210 + 208, 0x1C00, 0x0800);
+            put_f16(r3 + b * 110 + 108, 0x1C00, 0x0800);
             act[b].d = it == 3 && b == 1 ? 0.0f : (float)(rnd() % 1000 + 1) * 1e-4f;
             for (int i = 0; i < 256; i++) act[b].qs[i] = rnd_i8();
             for (int j = 0; j < 16; j++) {
@@ -262,13 +280,15 @@ static void check_q4k_q6k(void) {
         const float g4 = tn_rvv_dot_q4k_q8k(r4, act, KB), g6 = tn_rvv_dot_q6k_q8k(r6, act, KB);
         if (memcmp(&g4, &w4, sizeof w4) != 0) g_bad[T_Q4K]++;
         if (memcmp(&g6, &w6, sizeof w6) != 0) g_bad[T_Q6K]++;
+        const float w3 = ref_q3k_row(r3, act, KB), g3 = tn_rvv_dot_q3k_q8k(r3, act, KB);
+        if (memcmp(&g3, &w3, sizeof w3) != 0) g_bad[T_Q3K]++;
     }
 }
 
 int main(void) {
     check_legacy();
     check_kq_blocks();
-    check_q4k_q6k();
+    check_q4k_q6k_q3k();
     int total = 0;
     printf("VLEN %d:", 8 * vlenb());
     for (int t = 0; t < T_COUNT; t++) {

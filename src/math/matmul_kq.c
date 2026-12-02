@@ -22,7 +22,8 @@
  * so scalar, AVX2 and NEON give the same bits.  Q3_K's signed codes are
  * taken as low + 4 * high (0..7) and the -4 comes off as 4 * bsums, which
  * cover exactly one 16-element sub-block each.  On RISC-V with vectors
- * the block sums come from matmul_rvv.c (the same integers).
+ * the block sums come from matmul_rvv.c (the same integers), and Q3_K's
+ * whole row dot.
  */
 
 #include "math/matmul_kq.h"
@@ -209,7 +210,8 @@ static int32_t q2plane_block_dot(const uint8_t *qs, const uint8_t *hm, const int
     return vaddvq_s32(acc);
 #else
 #  if TN_ARCH_RISCV
-    if (tn_cpu_use_rvv()) return tn_rvv_q2plane_block_dot(qs, hm, s, a);
+    /* Q3_K (hm set) has a row dot of its own there. */
+    if (!hm && tn_cpu_use_rvv()) return tn_rvv_q2k_block_dot(qs, s, a);
 #  endif
     int32_t sum = 0;
     for (int h = 0; h < 2; h++)
@@ -224,6 +226,9 @@ static int32_t q2plane_block_dot(const uint8_t *qs, const uint8_t *hm, const int
 }
 
 float tn_dot_q3k_row_q8k(const uint8_t *row, const TnQ8KActBlock *acts, int n_blocks) {
+#if TN_ARCH_RISCV
+    if (tn_cpu_use_rvv()) return tn_rvv_dot_q3k_q8k(row, acts, n_blocks);
+#endif
     float dot = 0.0f;
     for (int b = 0; b < n_blocks; b++) {
         const uint8_t *blk = row + (size_t)b * TN_Q3K_BYTES;

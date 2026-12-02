@@ -9,6 +9,7 @@
 #include "math/matmul_kq.h"
 #include "math/matmul_rvv.h"
 #include "math/cpu_features.h"
+#include "core/f16.h"
 #include "core/gguf_quant.h"
 #include "core/gguf_reader.h"
 #include "threading/thread_pool.h"
@@ -149,8 +150,32 @@ static int32_t ref_q2plane_block(const uint8_t *qs, const uint8_t *hm, const int
     return sum;
 }
 
+/* matmul_kq.c's scalar tn_dot_q3k_row_q8k: the scales decoded one at a
+ * time, the codes as 0..7 and the -4 taken off as 4 * bsums. */
+static float ref_q3k_row(const uint8_t *row, const TnQ8KActBlock *acts, int nb) {
+    float dot = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * TN_Q3K_BYTES, *p = blk + 96;
+        int s[16];
+        int32_t bias = 0;
+        for (int j = 0; j < 16; j++) {
+            const int lo = j < 8 ? (p[j] & 0x0F) : (p[j - 8] >> 4);
+            s[j] = (lo | (((p[8 + j % 4] >> (2 * (j / 4))) & 3) << 4)) - 32;
+            bias += s[j] * acts[b].bsums[j];
+        }
+        const int32_t int_dot = ref_q2plane_block(blk + 32, blk, s, acts[b].qs) - 4 * bias;
+        uint16_t h;
+        memcpy(&h, blk + 108, 2);
+        dot += tn_f16_to_f32(h) * acts[b].d * (float)int_dot;
+    }
+    return dot;
+}
+
 /* Random codes, scales at their extremes (63; -32 and 31) and activations
- * of +-127: every block sum equals the reference. */
+ * of +-127: every block sum equals the reference, and the Q3_K row dot
+ * (which decodes its own scales) equals the scalar row dot bit for bit,
+ * over rows longer than its 8-block chunk, with every scale byte at its
+ * extremes in turn (all 0: every scale -32; all 0xFF: 31). */
 static void test_rvv_block_dots(void) {
     if (!tn_cpu_use_rvv()) { printf("    no RVV: skipped\n"); return; }
     unsigned long long r; rng_seed(&r, 31337);
@@ -168,11 +193,31 @@ static void test_rvv_block_dots(void) {
             a[i] = it % 4 == 1 ? (int8_t)(i % 3 ? 127 : -127)
                                : (int8_t)(rng_float(&r) * 255.0f - 127.0f);
         ok5 &= tn_rvv_q5k_block_dot(qh, qs, sc, a) == ref_q5k_block(qh, qs, sc, a);
-        ok3 &= tn_rvv_q2plane_block_dot(qs, qh, s, a) == ref_q2plane_block(qs, qh, s, a);
-        ok2 &= tn_rvv_q2plane_block_dot(qs, NULL, s, a) == ref_q2plane_block(qs, NULL, s, a);
+        ok2 &= tn_rvv_q2k_block_dot(qs, s, a) == ref_q2plane_block(qs, NULL, s, a);
     }
+    enum { NB3 = 11 };
+    uint8_t *row = (uint8_t *)malloc((size_t)NB3 * TN_Q3K_BYTES);
+    TnQ8KActBlock *acts = (TnQ8KActBlock *)malloc(NB3 * sizeof(TnQ8KActBlock));
+    float *x = (float *)malloc((size_t)NB3 * 256 * sizeof(float));
+    for (int it = 0; it < 60; it++) {
+        for (int b = 0; b < NB3; b++) {
+            uint8_t *blk = row + (size_t)b * TN_Q3K_BYTES;
+            make_block(GGUF_TYPE_Q3_K, blk, TN_Q3K_BYTES, &r);
+            if (it % 3) memset(blk + 96, it % 3 == 1 ? 0x00 : 0xFF, 12);
+        }
+        for (int i = 0; i < NB3 * 256; i++)
+            x[i] = it % 4 == 1 ? (i % 3 ? 3.0f : -3.0f) : rng_float(&r) * 4.0f - 2.0f;
+        tn_quantize_q8k(acts, x, NB3);
+        const float got = tn_rvv_dot_q3k_q8k(row, acts, NB3);
+        const float want = ref_q3k_row(row, acts, NB3);
+        if (memcmp(&got, &want, sizeof got) != 0) {
+            if (ok3) printf("    Q3_K row %d: RVV %.9g vs scalar %.9g\n", it, got, want);
+            ok3 = 0;
+        }
+    }
+    free(row); free(acts); free(x);
     TEST_ASSERT(ok5, "Q5_K RVV block dot == scalar integer sum");
-    TEST_ASSERT(ok3, "Q3_K RVV block dot == scalar integer sum");
+    TEST_ASSERT(ok3, "Q3_K RVV row dot == scalar row dot, bit for bit");
     TEST_ASSERT(ok2, "Q2_K RVV block dot == scalar integer sum");
 }
 #endif

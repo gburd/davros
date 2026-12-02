@@ -17,8 +17,9 @@
  *
  * The integer dots compute the scalar path's integer block sums exactly
  * and then apply its float formula in its order, so their results equal
- * the scalar kernels' bit for bit.  The Q5_K, Q3_K and Q2_K entries are
- * block dots: matmul_kq.c keeps the scale decoding and the float update.
+ * the scalar kernels' bit for bit.  The Q5_K and Q2_K entries are block
+ * dots: matmul_kq.c keeps the scale decoding and the float update.  Q3_K
+ * has a row dot (2026-12-01) that decodes its scales itself.
  * The F16 row dot accumulates in vector lanes and differs from the scalar
  * sum by rounding only.
  *
@@ -39,12 +40,12 @@ float tn_rvv_dot_q5_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_bl
 float tn_rvv_dot_q5_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks);
 float tn_rvv_dot_q4k_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_blocks);
 float tn_rvv_dot_q6k_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_blocks);
+float tn_rvv_dot_q3k_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_blocks);
 /* One 256-element block: sum of sc[sub] * code * a (Q5_K), and of
- * s[sub] * (2-bit code + 4 * hmask bit) * a (Q3_K; Q2_K with hm NULL). */
+ * s[sub] * 2-bit code * a (Q2_K). */
 int32_t tn_rvv_q5k_block_dot(const uint8_t *qh, const uint8_t *qs, const uint8_t *sc,
                              const int8_t *a);
-int32_t tn_rvv_q2plane_block_dot(const uint8_t *qs, const uint8_t *hm, const int *s,
-                                 const int8_t *a);
+int32_t tn_rvv_q2k_block_dot(const uint8_t *qs, const int *s, const int8_t *a);
 /* out[i] = dot(row i of w, x) for rows [start, end); w is d x n F16. */
 void tn_rvv_f16_rows(float *out, const float *x, const tn_u16 *w, int n, int start, int end);
 #endif
