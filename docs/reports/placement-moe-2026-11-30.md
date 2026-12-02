@@ -113,11 +113,25 @@ The hint still pays where the model does not stay in memory, so it stays on ther
 off only when every mapping was read in whole at open and fits in 90% of the memory the process
 may take. With the model in a 12 GiB `MemoryMax` cgroup (cold page cache, CPU alone, 64 tokens,
 two rounds) decode runs at 11.8 and 12.0 tok/s with the hint at every layer (the old code), 9.8
-and 11.9 with the new rule (which keeps the hint there), and 3.1 and 2.1 with no hint. A server
+and 11.9 with the new rule (which keeps the hint there), and 3.1 and 2.1 with no hint; two more
+rounds on the merged rule that evening gave 12.3 and 8.8 for the old code, 11.9 and 13.0 for the
+new rule, and 1.8 and 1.8 with no hint. A server
 whose model is evicted after load (its cgroup's `MemoryMax` lowered from 40 to 12 GiB between
-requests) sees the major page faults at its next forward passes, turns the hints back on and
-logs it once: 61.4 and 56.2 ms a token after the eviction, against 60.5 and 55.3 for the old
-code and 253 and 262 with no hint at all.
+requests) sees the major page faults at its next forward passes, turns the hints back on after
+the second pass in a row of 64 or more faults, and logs it once. TPOT in ms over the two requests
+after the eviction, two interleaved rounds, each waiting for the cap's reclaim to finish before
+the next request:
+
+| build | before the cap | first request after | second request after | major faults |
+|---|---|---|---|---|
+| hint at every layer (the old code) | 44.6, 44.8 | 283.8, 90.0 | 346.7, 81.0 | 216k, 6.4k |
+| hints off while resident, back on after two faulting passes | 37.9, 37.5 | 70.8, 72.7 | 59.6, 60.7 | 37.7k, 36.2k |
+| no hint | 41.9, 37.5 | 412.4, 277.5 | 364.4, 447.6 | 665k, 643k |
+
+The new rule's first request pays for the two passes it runs without the hint. The old code's
+first round paged as if it had no hint (216k faults); I did not find out why. An earlier single
+run that did not wait for the reclaim gave the same picture (old 64.7 and 57.0, new 74.5 and
+61.6, none 279 and 378).
 
 ### NVIDIA's fence wait
 
