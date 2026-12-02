@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <xtc.h>
+#include <xtc_par.h>
 #include <xtc_sync.h>
 
 /*
@@ -266,6 +267,32 @@ static void tp_stop(ThreadPool *tp, int started) {
     for (int i = 0; i < started; i++) pthread_join(tp->threads[i], NULL);
 }
 
+/* DAVROS_POOL=xtc_par: the pool is libxtc's xtc_par (n - 1 threads and
+ * the dispatcher, chunks_per_worker and spin as this pool's), read once. */
+static int use_xtc_par(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DAVROS_POOL");
+        v = e && strcmp(e, "xtc_par") == 0;
+    }
+    return v;
+}
+
+/* The xtc_par form of threadpool_create; NULL when libxtc refuses it. */
+static ThreadPool *par_create(ThreadPool *tp, int n) {
+    xtc_par_opts_t o = XTC_PAR_OPTS_INIT;
+    o.n_workers = n;
+    o.spin_ns = tp->spin_ns;
+    o.chunks_per_worker = tp_chunks_per_thread();
+    o.name = "simd";
+    if (xtc_par_create(&o, &tp->par) != XTC_OK) {
+        free(tp);
+        return NULL;
+    }
+    tp->num_workers = 0;   /* no threads of this pool's own */
+    return tp;
+}
+
 ThreadPool *threadpool_create(int n) {
     if (n <= 0) return NULL;
 
@@ -286,6 +313,7 @@ ThreadPool *threadpool_create(int n) {
     atomic_init(&tp->barrier_ns, 0);
     atomic_init(&tp->dispatches, 0);
     atomic_init(&tp->contended_until, 0);
+    if (n > 1 && use_xtc_par()) return par_create(tp, n);
 
     size_t nw = (size_t)(n > 1 ? n - 1 : 1);
     tp->threads = malloc(sizeof(pthread_t) * nw);
@@ -338,6 +366,19 @@ void threadpool_dispatch_chunked(ThreadPool *tp, tn_task_fn fn, void *arg,
     if (!tp || tp->num_threads <= 1) { fn(arg, 0, 0, total); return; }
     if (chunk <= 0) chunk = threadpool_chunk_size(tp, total);
     long long t_begin = (long long)xtc_clock_mono();
+    if (tp->par) {
+        /* xtc_par calls fn as worker 0 (the caller) .. n-1: the same
+         * per-thread scratch indexing. Its join time is the barrier. */
+        xtc_par_stats_t s0 = XTC_PAR_STATS_INIT, s1 = XTC_PAR_STATS_INIT;
+        (void)xtc_par_stats(tp->par, &s0);
+        (void)xtc_par_run(tp->par, (xtc_par_fn)fn, arg, total, chunk);
+        (void)xtc_par_stats(tp->par, &s1);
+        long long t_end = (long long)xtc_clock_mono();
+        atomic_fetch_add_explicit(&tp->dispatch_ns, t_end - t_begin, memory_order_relaxed);
+        atomic_fetch_add_explicit(&tp->barrier_ns, s1.join_ns - s0.join_ns, memory_order_relaxed);
+        atomic_fetch_add_explicit(&tp->dispatches, 1, memory_order_relaxed);
+        return;
+    }
 
     /* Publish the task, then open the gate of a new epoch. */
     tp->task_fn = fn;
@@ -381,6 +422,11 @@ void threadpool_dispatch(ThreadPool *tp, tn_task_fn fn, void *arg, int total) {
 
 void threadpool_destroy(ThreadPool *tp) {
     if (!tp) return;
+    if (tp->par) {
+        xtc_par_destroy(tp->par);
+        free(tp);
+        return;
+    }
     tp_stop(tp, tp->num_workers);
     tp_free(tp);
 }

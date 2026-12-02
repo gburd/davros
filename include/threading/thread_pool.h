@@ -20,6 +20,7 @@
 typedef void (*tn_task_fn)(void *arg, int thread_id, int start, int end);
 
 typedef struct xtc_notify TpNotify;   /* libxtc's xtc_notify_t (<xtc_sync.h>) */
+struct xtc_par;                       /* libxtc's xtc_par_t (<xtc_par.h>) */
 
 /* One worker's parking state, a cache line of its own. */
 typedef struct {
@@ -37,6 +38,10 @@ typedef struct {
  * workers that joined it (see thread_pool.c for the gate protocol).
  */
 typedef struct {
+    /* DAVROS_POOL=xtc_par (ROADMAP 2.10 A/B): the dispatches run on
+     * libxtc's xtc_par pool instead of the threads below, which are then
+     * not started. NULL: davros's own pool. */
+    struct xtc_par *par;
     pthread_t *threads;
     TpWorker  *workers;      /* [num_workers] */
     TpNotify  *done;         /* the last leaving worker wakes a parked dispatcher */
