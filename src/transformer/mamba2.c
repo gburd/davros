@@ -50,66 +50,73 @@ static int proj(float *out, const float *x, const uint8_t *w, int type, float sc
 
 static inline float softplus(float v) { return v > 20.0f ? v : logf(1.0f + expf(v)); }
 
-/* The scan's pool task: heads [start, end) over every row. */
+/* The scan's pool task: heads [start, end) over every run's rows. */
 typedef struct {
     const Mamba2Layer *L;
     const Mamba2Shape *sh;
     const float *zxbcdt;   /* [n_rows][d_in_proj] (for dt) */
     const float *xbc;      /* [n_rows][conv_dim] after conv + SiLU */
     float *y;              /* [n_rows][d_inner] */
-    float *ssm_state;
-    int n_rows, d_in_proj, conv_dim, dt_off;
+    const Mamba2Run *runs;
+    int n_runs, d_in_proj, conv_dim, dt_off;
 } ScanArgs;
 
-static void scan_task(void *arg, int thread_id, int start, int end) {
-    (void)thread_id;
-    const ScanArgs *a = (const ScanArgs *)arg;
+/* One run's rows of head h, in order, on the run's state. */
+static void scan_run(const ScanArgs *a, const Mamba2Run *run, int h) {
     const Mamba2Shape *sh = a->sh;
     const int hd = sh->d_inner / sh->n_head, ds = sh->d_state;
-    const int heads_per_group = sh->n_head / sh->n_group;
-    for (int h = start; h < end; h++) {
-        const int g = h / heads_per_group;
-        float *S = a->ssm_state + (size_t)h * (size_t)hd * (size_t)ds;
-        for (int t = 0; t < a->n_rows; t++) {
-            const float *row = a->xbc + (size_t)t * (size_t)a->conv_dim;
-            const float *x = row + (size_t)h * (size_t)hd;
-            const float *B = row + sh->d_inner + (size_t)g * (size_t)ds;
-            const float *C = row + sh->d_inner + (size_t)sh->n_group * (size_t)ds + (size_t)g * (size_t)ds;
-            const float dt = softplus(a->zxbcdt[(size_t)t * (size_t)a->d_in_proj + (size_t)a->dt_off + (size_t)h] +
-                                      a->L->dt_b[h]);
-            const float dA = expf(dt * a->L->A[h]);
-            float *y = a->y + (size_t)t * (size_t)sh->d_inner + (size_t)h * (size_t)hd;
-            for (int i = 0; i < hd; i++) {
-                float *s = S + (size_t)i * (size_t)ds;
-                const float xdt = x[i] * dt;
-                float sum = 0.0f;
-                for (int k = 0; k < ds; k++) {
-                    s[k] = s[k] * dA + B[k] * xdt;
-                    sum += s[k] * C[k];
-                }
-                y[i] = sum + a->L->D[h] * x[i];
+    const int g = h / (sh->n_head / sh->n_group);
+    float *S = run->ssm_state + (size_t)h * (size_t)hd * (size_t)ds;
+    for (int t = run->r0; t < run->r0 + run->n; t++) {
+        const float *row = a->xbc + (size_t)t * (size_t)a->conv_dim;
+        const float *x = row + (size_t)h * (size_t)hd;
+        const float *B = row + sh->d_inner + (size_t)g * (size_t)ds;
+        const float *C = row + sh->d_inner + (size_t)sh->n_group * (size_t)ds + (size_t)g * (size_t)ds;
+        const float dt = softplus(a->zxbcdt[(size_t)t * (size_t)a->d_in_proj + (size_t)a->dt_off + (size_t)h] +
+                                  a->L->dt_b[h]);
+        const float dA = expf(dt * a->L->A[h]);
+        float *y = a->y + (size_t)t * (size_t)sh->d_inner + (size_t)h * (size_t)hd;
+        for (int i = 0; i < hd; i++) {
+            float *s = S + (size_t)i * (size_t)ds;
+            const float xdt = x[i] * dt;
+            float sum = 0.0f;
+            for (int k = 0; k < ds; k++) {
+                s[k] = s[k] * dA + B[k] * xdt;
+                sum += s[k] * C[k];
             }
+            y[i] = sum + a->L->D[h] * x[i];
         }
     }
 }
 
-/* depthwise causal conv1d over n_rows, then bias and SiLU, in place on the
- * xBC part of each row's projection; advances conv_state. */
+static void scan_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const ScanArgs *a = (const ScanArgs *)arg;
+    for (int h = start; h < end; h++)
+        for (int ri = 0; ri < a->n_runs; ri++) scan_run(a, &a->runs[ri], h);
+}
+
+/* depthwise causal conv1d over each run's rows, then bias and SiLU, in
+ * place on the xBC part of each row's projection; advances each run's
+ * conv_state. */
 static void conv_rows(float *xbc_out, const float *zxbcdt, int n_rows, int d_in_proj,
                       int xbc_off, int conv_dim, int d_conv, const Mamba2Layer *L,
-                      float *conv_state) {
+                      const Mamba2Run *runs, int n_runs) {
     const int cw = d_conv - 1;
-    for (int c = 0; c < conv_dim; c++) {
-        float *st = conv_state + (size_t)c * (size_t)cw;
-        const float *w = L->conv_w + (size_t)c * (size_t)d_conv;
-        for (int t = 0; t < n_rows; t++) {
-            const float in = zxbcdt[(size_t)t * (size_t)d_in_proj + (size_t)xbc_off + (size_t)c];
-            float acc = 0.0f;
-            for (int k = 0; k < cw; k++) acc += st[k] * w[k];
-            acc += in * w[cw];
-            for (int k = 0; k + 1 < cw; k++) st[k] = st[k + 1];
-            st[cw - 1] = in;
-            xbc_out[(size_t)t * (size_t)conv_dim + (size_t)c] = acc + (L->conv_b ? L->conv_b[c] : 0.0f);
+    for (int ri = 0; ri < n_runs; ri++) {
+        const int t0 = runs[ri].r0, t1 = runs[ri].r0 + runs[ri].n;
+        for (int c = 0; c < conv_dim; c++) {
+            float *st = runs[ri].conv_state + (size_t)c * (size_t)cw;
+            const float *w = L->conv_w + (size_t)c * (size_t)d_conv;
+            for (int t = t0; t < t1; t++) {
+                const float in = zxbcdt[(size_t)t * (size_t)d_in_proj + (size_t)xbc_off + (size_t)c];
+                float acc = 0.0f;
+                for (int k = 0; k < cw; k++) acc += st[k] * w[k];
+                acc += in * w[cw];
+                for (int k = 0; k + 1 < cw; k++) st[k] = st[k + 1];
+                st[cw - 1] = in;
+                xbc_out[(size_t)t * (size_t)conv_dim + (size_t)c] = acc + (L->conv_b ? L->conv_b[c] : 0.0f);
+            }
         }
     }
     for (int t = 0; t < n_rows; t++) tn_silu(xbc_out + (size_t)t * (size_t)conv_dim, conv_dim);
@@ -120,9 +127,21 @@ static TN_THREAD_LOCAL TnThreadBuf s_zxbcdt, s_xbc, s_y;
 TernaryError mamba2_forward_rows(float *out, const float *xn, int n_rows, int dim,
                                  const Mamba2Layer *L, const Mamba2Shape *sh,
                                  float *conv_state, float *ssm_state, ThreadPool *tp) {
-    if (!out || !xn || n_rows <= 0 || dim <= 0 || !L || !mamba2_shape_ok(sh) ||
-        !conv_state || !ssm_state || !L->conv_w || !L->dt_b || !L->A || !L->D)
+    if (!conv_state || !ssm_state) return TN_ERR_INVALID_ARGS;
+    const Mamba2Run run = { 0, n_rows, conv_state, ssm_state };
+    return mamba2_forward_runs(out, xn, n_rows, dim, L, sh, &run, 1, tp);
+}
+
+TernaryError mamba2_forward_runs(float *out, const float *xn, int n_rows, int dim,
+                                 const Mamba2Layer *L, const Mamba2Shape *sh,
+                                 const Mamba2Run *runs, int n_runs, ThreadPool *tp) {
+    if (!out || !xn || n_rows <= 0 || dim <= 0 || !L || !mamba2_shape_ok(sh) || !runs ||
+        n_runs <= 0 || !L->conv_w || !L->dt_b || !L->A || !L->D)
         return TN_ERR_INVALID_ARGS;
+    for (int i = 0; i < n_runs; i++)
+        if (runs[i].r0 < 0 || runs[i].n <= 0 || runs[i].r0 + runs[i].n > n_rows ||
+            !runs[i].conv_state || !runs[i].ssm_state)
+            return TN_ERR_INVALID_ARGS;
     const int di = sh->d_inner, gs = sh->n_group * sh->d_state;
     const int conv_dim = di + 2 * gs, d_in_proj = 2 * di + 2 * gs + sh->n_head;
     size_t nz, nx, ny;
@@ -139,9 +158,10 @@ TernaryError mamba2_forward_rows(float *out, const float *xn, int n_rows, int di
     if (proj(zxbcdt, xn, L->in_proj, L->in_type, L->in_scale, dim, d_in_proj, n_rows, tp) != 0)
         return TN_ERR_INVALID_ARGS;
 
-    /* Step 2: the causal conv over x, B and C, then the scan per head. */
-    conv_rows(xbc, zxbcdt, n_rows, d_in_proj, di, conv_dim, sh->d_conv, L, conv_state);
-    ScanArgs sa = { L, sh, zxbcdt, xbc, y, ssm_state, n_rows, d_in_proj, conv_dim, 2 * di + 2 * gs };
+    /* Step 2: the causal conv over x, B and C, then the scan per head,
+     * each run on its own state. */
+    conv_rows(xbc, zxbcdt, n_rows, d_in_proj, di, conv_dim, sh->d_conv, L, runs, n_runs);
+    ScanArgs sa = { L, sh, zxbcdt, xbc, y, runs, n_runs, d_in_proj, conv_dim, 2 * di + 2 * gs };
     if (tp) threadpool_dispatch(tp, scan_task, &sa, sh->n_head);
     else    scan_task(&sa, 0, 0, sh->n_head);
 

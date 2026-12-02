@@ -298,6 +298,24 @@ static int q35_kv_release(RunState *s, const Config *cfg) {
   return ok;
 }
 
+/* Nemotron-H's KV, [n_attn][n_kv_heads][max_seq][head_dim] in s->nemo. */
+static void nemo_kv_commit(RunState *s, int from, int n_pos) {
+  const NemotronHState *st = s->nemo;
+  size_t hd = (size_t)st->head_dim, cnt = (size_t)(n_pos - from);
+  for (int r = 0; r < st->n_attn * st->n_kv_heads; r++) {
+    size_t off = ((size_t)r * (size_t)st->max_seq + (size_t)from) * hd;
+    tn_mem_commit(st->k + off, cnt * hd * sizeof(float));
+    tn_mem_commit(st->v + off, cnt * hd * sizeof(float));
+  }
+}
+
+static int nemo_kv_release(RunState *s) {
+  const NemotronHState *st = s->nemo;
+  size_t bytes = (size_t)st->n_attn * (size_t)st->n_kv_heads * (size_t)st->max_seq *
+                 (size_t)st->head_dim * sizeof(float);
+  return tn_mem_release(st->k, bytes) & tn_mem_release(st->v, bytes);
+}
+
 /* Bytes of one row and of one layer of the absorbed MLA latent cache
  * (mla_kv_cache: per layer, max_seq_len rows of mla_kv_row floats). */
 static size_t latent_row_bytes(const RunState *s) { return (size_t)s->mla_kv_row * sizeof(float); }
@@ -325,6 +343,12 @@ void run_state_kv_reserve(RunState *s, const Config *cfg, int n_pos) {
   }
   if (s->q35_key_cache) {
     q35_kv_commit(s, cfg, from, n_pos);
+    s->kv_committed = n_pos;
+    return;
+  }
+  if (s->nemo) {
+    if (n_pos > s->nemo->max_seq) n_pos = s->nemo->max_seq;
+    if (n_pos > from) nemo_kv_commit(s, from, n_pos);
     s->kv_committed = n_pos;
     return;
   }
@@ -361,6 +385,8 @@ int run_state_kv_release(RunState *s, const Config *cfg) {
     ok = wide_kv_release(s, cfg);
   } else if (s->q35_key_cache) {
     ok = q35_kv_release(s, cfg);
+  } else if (s->nemo) {
+    ok = nemo_kv_release(s);
   } else if (s->kv_type != KV_TYPE_F32) {
     if (!s->key_cache_q || !s->value_cache_q || !s->key_scale || !s->value_scale) return 0;
     size_t rb = (size_t)s->kv_row_bytes, rs = (size_t)s->kv_row_scales;

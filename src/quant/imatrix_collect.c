@@ -164,7 +164,7 @@ TernaryError imatrix_collect(const int *tokens, int n_tokens, const ImatCollectO
                              ImatSet *out) {
     memset(out, 0, sizeof(*out));
     if (!transformer_forward_multi_supported(w, mc) || w->layers_are_ternary || !w->wq ||
-        (mc && mc->has_linear_attn) ||
+        (mc && (mc->has_linear_attn || mc->is_nemotron_h)) ||
         (mc && mc->is_moe && (mc->has_mla || !w->has_expert_quant))) {
         fprintf(stderr, "Error: --imatrix-collect runs on the batched CPU forward of dense and "
                         "GQA MoE models only\n");

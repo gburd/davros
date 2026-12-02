@@ -84,4 +84,22 @@ TernaryError mamba2_forward_rows(float *out, const float *xn, int n_rows, int di
                                  const Mamba2Layer *L, const Mamba2Shape *sh,
                                  float *conv_state, float *ssm_state, ThreadPool *tp);
 
+/* Rows [r0, r0 + n) of one sequence, whose state is conv_state and
+ * ssm_state (laid out as for mamba2_forward_rows). */
+typedef struct {
+    int    r0, n;
+    float *conv_state, *ssm_state;
+} Mamba2Run;
+
+/*
+ * mamba2_forward_rows over the rows of several sequences (2026-12-02,
+ * ROADMAP 3.1): the in- and out-projections run once over all n_rows rows,
+ * the conv and the scan per run on that run's state, rows in order. Each
+ * row gets the bits mamba2_forward_rows gives it. runs [n_runs] lie in
+ * [0, n_rows), each with its own state. Returns as mamba2_forward_rows.
+ */
+TernaryError mamba2_forward_runs(float *out, const float *xn, int n_rows, int dim,
+                                 const Mamba2Layer *L, const Mamba2Shape *sh,
+                                 const Mamba2Run *runs, int n_runs, ThreadPool *tp);
+
 #endif /* TN_MAMBA2_H */

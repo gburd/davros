@@ -34,7 +34,7 @@
 int fit_measure_supported(const FitMeasureSource *src) {
     return src && src->w && transformer_forward_multi_supported(src->w, src->mc) &&
            !src->w->layers_are_ternary && src->w->wq &&
-           !(src->mc && (src->mc->has_mla || src->mc->is_ssm || src->mc->has_linear_attn));
+           !(src->mc && (src->mc->has_mla || moe_is_recurrent(src->mc)));
 }
 
 /* The per-layer tensors slot_of() can swap: a dense projection or a

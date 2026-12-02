@@ -8,6 +8,7 @@
 #include "kv_cache/sliding_window.h"
 #include "transformer/mamba.h"
 #include "transformer/nemotron_h.h"
+#include "memory/thread_buf.h"
 #include "distributed/dist_plan.h"
 #include "core/moe_config.h"
 #include "core/debug.h"
@@ -419,12 +420,12 @@ TernaryError transformer_forward_batch(const int *tokens, int pos, int n_tokens,
  * and the classifier are batched across rows; attention runs per row against
  * states[k]'s own KV. */
 int transformer_forward_multi_supported(const TransformerWeights *w, const MoEConfig *mc) {
-  if (!w || dist_plan_active() || w->q35_is_q2_0_model || w->nemo) return 0;
-  /* Mamba and Qwen3.5's linear attention run their rows per sequence in
-   * order (mamba_block_forward_rows, qwen35_attention_forward_rows); the
-   * Nemotron-H hybrid stack has no rows path yet, and the PrismML Q2_0
-   * Bonsai files no batched head. */
-  if (mc && mc->is_nemotron_h) return 0;
+  if (!w || dist_plan_active() || w->q35_is_q2_0_model) return 0;
+  /* Mamba, Qwen3.5's linear attention and the Nemotron-H hybrid stack run
+   * their rows per sequence in order (mamba_block_forward_rows,
+   * qwen35_attention_forward_rows, nemotron_h_forward_multi); the PrismML
+   * Q2_0 Bonsai files have no batched head. */
+  if (mc && mc->is_nemotron_h && !w->nemo) return 0;
   if (mc && mc->is_ssm && !w->mamba) return 0;
   return 1;
 }
@@ -461,6 +462,21 @@ TernaryError transformer_forward_multi_rows(const int *tokens, const float *x_in
                                     tp, logits_out);
 }
 
+/* Nemotron-H rows of several sequences in x ([n][dim], in place): each
+ * row's state is states[k]->nemo. */
+static TN_THREAD_LOCAL TnThreadBuf s_nemo_states;
+
+static TernaryError nemotron_rows(float *x, RunState *const *states, const int *pos_arr, int n,
+                                  const Config *cfg, const TransformerWeights *w, ThreadPool *tp) {
+  NemotronHState **st = (NemotronHState **)tn_thread_buf(&s_nemo_states, (size_t)n * sizeof(*st));
+  if (!st) return TN_ERR_OOM;
+  for (int k = 0; k < n; k++) {
+    if (!states[k]->nemo) return TN_ERR_INVALID_ARGS;
+    st[k] = states[k]->nemo;
+  }
+  return nemotron_h_forward_multi(x, st, pos_arr, n, w->nemo, cfg, tp);
+}
+
 TernaryError transformer_forward_layers(const int *tokens, const float *x_in,
                                         const int *pos_arr, RunState *const *states,
                                         int n_tokens, int l0, int l1, int head,
@@ -488,6 +504,13 @@ TernaryError transformer_forward_layers(const int *tokens, const float *x_in,
       transformer_embed_token(sb->x + (size_t)k * dim, token, cfg, w);
   }
   if (x_in && x_in != sb->x) memcpy(sb->x, x_in, (size_t)n_tokens * dim * sizeof(float));
+  if (w->nemo) {
+    /* The hybrid stack runs as one unit (no per-layer entry point). */
+    if (l0 != 0 || l1 != cfg->n_layers) return TN_ERR_INVALID_ARGS;
+    TernaryError err = nemotron_rows(sb->x, states, pos_arr, n_tokens, cfg, w, tp);
+    if (err != TN_OK) return err;
+    l1 = l0;
+  }
   for (int l = l0; l < l1; l++) {
     TernaryError err = TN_OK;
     if (mc && mc->is_ssm) {

@@ -5368,8 +5368,8 @@ static void start_parallel(ApiContext *ctx) {
     if ((ctx->n_parts || ctx->prefill_part) && want < 1) want = 1;
     if (want > 1 && !batch_core_supported(ctx->weights, ctx->moe_cfg)) {
         ctx->parallel_note = "this model architecture runs one request at a time "
-                             "(batched serving covers dense, Qwen3, Qwen3.5, MLA, Mamba and "
-                             "routed-expert models; not Nemotron-H)";
+                             "(batched serving covers dense, Qwen3, Qwen3.5, MLA, Mamba, "
+                             "Nemotron-H and routed-expert models)";
     } else if (want > 1 || ctx->n_parts || ctx->prefill_part) {
         /* The batch core drafts at most SPEC_POLICY_MAX_DEPTH rows per job
          * and step; the CLI's --draft-model loop takes up to 64. */

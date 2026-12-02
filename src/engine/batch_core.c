@@ -10,6 +10,7 @@
 #include "engine/spec_ngram.h"
 #include "engine/spec_policy.h"
 #include "transformer/forward.h"
+#include "transformer/nemotron_h.h"
 #include "speculative/spec_scratch.h"
 #include "core/run_state.h"
 #include "kv_cache/kv_pool.h"
@@ -1905,6 +1906,14 @@ static TernaryError slot_attach(BatchCore *bc, Slot *sl, int max_seq) {
     return TN_OK;
 }
 
+/* Nemotron-H: state s's sequence state, when it has none (one row's
+ * scratch: a step of several rows runs on the rows path's own). Freed with
+ * the RunState (run_state_free). */
+static TernaryError slot_nemo(BatchCore *bc, RunState *s) {
+    if (!bc->w->nemo || s->nemo) return TN_OK;
+    return nemotron_h_state_alloc(&s->nemo, bc->w->nemo, bc->cfg, s->max_seq_len, 1);
+}
+
 /* Group gi's row arrays (rows per step, n slots) and hidden-state buffer. */
 static int group_alloc(BatchCore *bc, int gi, int rows, int n) {
     Group *gr = &bc->grp[gi];
@@ -2020,8 +2029,8 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     bc->logits = (float *)malloc((size_t)n * (size_t)(1 + depth) * (size_t)cfg->vocab_size * sizeof(float));
     if (opt->n_parts) bc->pstore = NULL;   /* snapshots copy host KV; the parts hold their own */
     bc->spec_ok = !moe_is_recurrent(mc);   /* a rejected row would advance a recurrent state */
-    bc->paged = opt->kv_block_size >= 0 && !opt->n_parts &&
-                !(mc && (mc->has_mla || mc->is_ssm || mc->has_linear_attn));
+    bc->paged = opt->kv_block_size >= 0 && !opt->n_parts && !(mc && mc->has_mla) &&
+                !moe_is_recurrent(mc);
     if (bc->paged && !opt->kv_block_size) bc->opt.kv_block_size = BATCH_CORE_KV_BLOCK_DEFAULT;
     /* Snapshots copy contiguous KV rows; the block cache replaces them,
      * holding at most the snapshot store's budget in blocks no request
@@ -2053,9 +2062,13 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
         if (bc->paged) ok = slot_attach(bc, sl, slot0->max_seq_len) == TN_OK;
         else ok = run_state_alloc_model(sl->s, cfg, mc, slot0->max_seq_len) == TN_OK;
         if (!ok) { free(sl->s); sl->s = NULL; break; }
+        ok = slot_nemo(bc, sl->s) == TN_OK;
         prefix_cache_init(&sl->own_pc, sl->s->max_seq_len);
         sl->pc = &sl->own_pc;
     }
+    /* A slot 0 the caller allocated without the Nemotron-H state
+     * (run_state_alloc_model: an extra engine's) gets it here. */
+    if (ok && !bc->paged) ok = slot_nemo(bc, slot0) == TN_OK;
     for (int i = 0; ok && i < n; i++) bc->slots[i].chain = -1;
     if (ok && opt->draft_cfg) ok = draft_alloc(bc, slot0->max_seq_len) == TN_OK;
     if (ok && opt->prefill_ops) {

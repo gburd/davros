@@ -92,7 +92,7 @@ static void *served_model_load(void *ud, const char *path, size_t *bytes, char *
         !batch_core_supported(&m->lm.weights, mc)) {
         snprintf(why, why_cap,
                  "%s: only models the batched server runs (dense, Qwen3, Qwen3.5, MLA, "
-                 "Mamba, routed experts) can be served beside the primary one", path);
+                 "Mamba, Nemotron-H, routed experts) can be served beside the primary one", path);
         served_free(m);
         return NULL;
     }

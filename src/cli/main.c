@@ -863,7 +863,7 @@ int main(int argc, char **argv) {
                             : (args.device && strcmp(args.device, "cpu") != 0) ? "--device" : NULL;
         if (nemo_no) {
             fprintf(stderr, "Error: %s is not supported for nemotron_h_moe models yet; they run "
-                            "on the CPU, one request at a time\n", nemo_no);
+                            "on the CPU\n", nemo_no);
             loaded_model_free(&lm);
             threadpool_destroy(tp);
             return 1;

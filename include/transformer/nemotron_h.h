@@ -61,6 +61,7 @@ typedef struct NemotronHState {
     float *x, *xn, *tmp;       /* [rows][dim] scratch, rows = max_rows */
     float *q, *kb, *vb, *ao;   /* attention scratch, [rows][...] */
     int max_rows, dim;
+    int n_attn, n_kv_heads, head_dim;   /* the layout of k and v */
 } NemotronHState;
 
 /* 1 for the arch this module loads. */
@@ -87,5 +88,21 @@ long long nemotron_h_state_bytes(const NemotronHWeights *nw, const Config *cfg, 
  */
 TernaryError nemotron_h_forward_rows(float *x, int pos, int n_rows, const NemotronHWeights *nw,
                                      NemotronHState *st, const Config *cfg, ThreadPool *tp);
+
+/*
+ * nemotron_h_forward_rows over the rows of several sequences (2026-12-02,
+ * ROADMAP 3.1): row r of x ([n_rows][dim], in place) is states[r]'s
+ * position pos_arr[r]. A state's rows must be adjacent and consecutive in
+ * position, starting at 0 (which resets it) or at the next position it
+ * holds. Every projection, the latent MoE and the experts run once over all
+ * rows; the conv, the scan and the attention per sequence. Each row gets the
+ * bits its sequence alone gives it. Scratch is per calling thread (the
+ * states' max_rows does not bound n_rows). Returns TN_OK,
+ * TN_ERR_INVALID_ARGS (a position that is not the next one, past a state's
+ * max_seq, a state's rows split), TN_ERR_OOM.
+ */
+TernaryError nemotron_h_forward_multi(float *x, NemotronHState *const *states, const int *pos_arr,
+                                      int n_rows, const NemotronHWeights *nw, const Config *cfg,
+                                      ThreadPool *tp);
 
 #endif /* TN_NEMOTRON_H_H */

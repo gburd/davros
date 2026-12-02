@@ -80,7 +80,7 @@ static const char *cpu_supported(const DvDevice *d, const Config *cfg,
     if (!cfg || !w) return "no model";
     /* The parts run without a MoEConfig: plain llama-style layers only. */
     if (!transformer_forward_multi_supported(w, mc) ||
-        (mc && (mc->is_moe || mc->has_qk_norm || mc->has_mla || mc->is_ssm || mc->has_linear_attn)))
+        (mc && (mc->is_moe || mc->has_qk_norm || mc->has_mla || moe_is_recurrent(mc))))
         return "only dense attention models run batched on the CPU";
     return NULL;
 }
