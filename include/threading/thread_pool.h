@@ -81,6 +81,12 @@ void threadpool_load(const ThreadPool *tp, long long *dispatch_ns, long long *ba
  */
 ThreadPool *threadpool_create(int n);
 
+/* threadpool_create with the n - 1 pool threads pinned, thread i to
+ * cpus[i] (xtc_thread_set_cpus; cpus NULL: not pinned). The dispatching
+ * thread (participant n - 1) is its caller's: pin it there. A CPU that
+ * cannot be used leaves that thread unpinned. */
+ThreadPool *threadpool_create_ex(int n, const int *cpus);
+
 /**
  * Dispatch work across the pool.
  *

@@ -39,6 +39,10 @@ typedef struct {
 /* Starts the thread. name is for logs ("cpu0"). Returns NULL on failure. */
 DeviceWorker *device_worker_start(const char *name);
 
+/* device_worker_start with the thread pinned to cpu (xtc_thread_set_cpus;
+ * -1: not pinned, as device_worker_start). */
+DeviceWorker *device_worker_start_on(const char *name, int cpu);
+
 /* The loop completion fibers run on (the engine's). Set it once the loop
  * exists and before the first submit; NULL (the default, and after the app
  * stopped) makes the device thread send DeviceDone itself, once. */

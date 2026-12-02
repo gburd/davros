@@ -389,6 +389,7 @@ set(MEMORY_SOURCES
 set(THREADING_SOURCES
     src/threading/cpu_probe.c
     src/threading/thread_pool.c
+    src/threading/cpu_plan.c
     src/threading/cache_probe.c
     src/runtime/xtc_rt.c
     src/runtime/thread_mask.c

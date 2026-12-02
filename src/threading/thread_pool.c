@@ -6,6 +6,7 @@
 #include <xtc.h>
 #include <xtc_par.h>
 #include <xtc_sync.h>
+#include <xtc_thread.h>
 
 /*
  * The SIMD pool: N-1 OS worker threads plus the dispatching thread, which
@@ -222,6 +223,7 @@ static void gate_leave(ThreadPool *tp) {
 typedef struct {
     ThreadPool *tp;
     int         id;
+    int         cpu;   /* pin to it at start; -1: not pinned */
 } TpWorkerArg;
 
 static void *worker_entry(void *opaque) {
@@ -230,6 +232,7 @@ static void *worker_entry(void *opaque) {
     const int id = wa->id;
     TpWorker *self = &tp->workers[id];
     unsigned seen = 0;
+    if (wa->cpu >= 0) (void)xtc_thread_set_cpus(&wa->cpu, 1);
 
     for (;;) {
         /* Wait for a new epoch: poll, then park. */
@@ -279,9 +282,10 @@ static int use_xtc_par(void) {
 }
 
 /* The xtc_par form of threadpool_create; NULL when libxtc refuses it. */
-static ThreadPool *par_create(ThreadPool *tp, int n) {
+static ThreadPool *par_create(ThreadPool *tp, int n, const int *cpus) {
     xtc_par_opts_t o = XTC_PAR_OPTS_INIT;
     o.n_workers = n;
+    o.cpus = cpus;
     o.spin_ns = tp->spin_ns;
     o.chunks_per_worker = tp_chunks_per_thread();
     o.name = "simd";
@@ -293,7 +297,9 @@ static ThreadPool *par_create(ThreadPool *tp, int n) {
     return tp;
 }
 
-ThreadPool *threadpool_create(int n) {
+ThreadPool *threadpool_create(int n) { return threadpool_create_ex(n, NULL); }
+
+ThreadPool *threadpool_create_ex(int n, const int *cpus) {
     if (n <= 0) return NULL;
 
     ThreadPool *tp = calloc(1, sizeof(ThreadPool));
@@ -313,7 +319,7 @@ ThreadPool *threadpool_create(int n) {
     atomic_init(&tp->barrier_ns, 0);
     atomic_init(&tp->dispatches, 0);
     atomic_init(&tp->contended_until, 0);
-    if (n > 1 && use_xtc_par()) return par_create(tp, n);
+    if (n > 1 && use_xtc_par()) return par_create(tp, n, cpus);
 
     size_t nw = (size_t)(n > 1 ? n - 1 : 1);
     tp->threads = malloc(sizeof(pthread_t) * nw);
@@ -337,6 +343,7 @@ ThreadPool *threadpool_create(int n) {
     for (int i = 0; i < tp->num_workers; i++) {
         args[i].tp = tp;
         args[i].id = i;
+        args[i].cpu = cpus ? cpus[i] : -1;
         if (pthread_create(&tp->threads[i], NULL, worker_entry, &args[i]) != 0) {
             tp_stop(tp, i);
             tp_free(tp);

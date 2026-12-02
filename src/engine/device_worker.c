@@ -11,6 +11,7 @@
 #include <xtc_inject.h>
 #include <xtc_sim.h>
 #include <xtc_sync.h>
+#include <xtc_thread.h>
 
 #include <pthread.h>
 #include <sched.h>
@@ -36,6 +37,7 @@ struct DeviceWorker {
     pthread_t        thread;
     char             name[16];
     int              lane;          /* xtc_sim_external_begin lane: one FIFO per worker */
+    int              cpu;           /* pinned to it (device_worker_start_on); -1: not pinned */
     atomic_uintptr_t loop;          /* xtc_loop_t *: where the completion fiber runs (the engine's loop) */
     xtc_notify_t    *go;            /* submit -> device thread: a job is in `job` */
     atomic_uintptr_t job;           /* DeviceJob *: the job handed over, 0 while none (-std=c99: no _Atomic(T *)) */
@@ -127,6 +129,7 @@ static void deliver_done(void *arg) {
 static void *device_main(void *arg) {
     DeviceWorker *dw = (DeviceWorker *)arg;
     int registered = 0;
+    if (dw->cpu >= 0) (void)xtc_thread_set_cpus(&dw->cpu, 1);
     for (;;) {
         (void)xtc_notify_wait(dw->go, -1);   /* a plain thread: spins briefly, then a condvar */
         DeviceJob *j = (DeviceJob *)atomic_exchange(&dw->job, (uintptr_t)0);
@@ -155,10 +158,13 @@ static void *device_main(void *arg) {
     return NULL;
 }
 
-DeviceWorker *device_worker_start(const char *name) {
+DeviceWorker *device_worker_start(const char *name) { return device_worker_start_on(name, -1); }
+
+DeviceWorker *device_worker_start_on(const char *name, int cpu) {
     DeviceWorker *dw = (DeviceWorker *)calloc(1, sizeof(*dw));
     if (!dw) return NULL;
     snprintf(dw->name, sizeof(dw->name), "%s", name ? name : "dev");
+    dw->cpu = cpu;
     static atomic_int lanes;
     dw->lane = atomic_fetch_add(&lanes, 1) % 16;   /* libxtc keeps 16 lanes */
     if (xtc_notify_create(&dw->go) != XTC_OK) {

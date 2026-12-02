@@ -76,6 +76,7 @@
 #undef strpbrk
 #undef memchr
 
+#include "threading/cpu_plan.h"
 #include "api/config_endpoint.h"
 #include "runtime/xtc_rt.h"
 #include "api/api_server.h"
@@ -4553,12 +4554,14 @@ static void engines_reg_clear(ApiContext *ctx) {
     for (int k = 0; k < engines_n(ctx); k++) engine_at(ctx, k)->reg = NULL;
 }
 
+static int engine_device_cpu(const ApiContext *ctx, int k);
+
 /* The device threads (engine.h EngineShared.device): cpu0 always, gpu0
  * when an accelerator holds the batch core's last part. Returns 0, or -1
  * with none left running. */
 static int start_devices(ApiContext *ctx) {
     EngineShared *sh = &ctx->engine;
-    sh->device[0] = device_worker_start("cpu0");
+    sh->device[0] = device_worker_start_on("cpu0", engine_device_cpu(ctx, 0));
     /* gpu0 .. gpu<k>: one thread per engine device the parts name
      * (start_parallel's part_device), at least gpu0 for a GPU core. */
     int top = ctx->gpu_part ? 1 : 0;
@@ -5265,6 +5268,8 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
         sh->core = NULL;
         threadpool_destroy(ctx->engine0_tp);
         ctx->engine0_tp = NULL;
+        free(ctx->engine_cpus);
+        ctx->engine_cpus = NULL;
         xtc_gate_destroy(ctx->req_gate);
         ctx->req_gate = NULL;
         xtc_net_close(ctx->server_fd);
@@ -5552,6 +5557,42 @@ static void start_parallel(ApiContext *ctx) {
                ctx->parallel_note ? "" : " (batched)");
 }
 
+/* --engines N (ROADMAP 2.11): each engine's own physical cores, one NUMA
+ * node's while it has room (threading/cpu_plan.h), when the host has
+ * N x engine_threads of them; else no pinning, with a notice.
+ * DAVROS_ENGINE_PIN=0 turns it off (A/B aid). */
+static void engines_pin_plan(ApiContext *ctx) {
+    int n = ctx->n_engines, per = ctx->engine_threads;
+    const char *pin = getenv("DAVROS_ENGINE_PIN");
+    if (pin && strcmp(pin, "0") == 0) {
+        printf("[API] Engines: not pinned (DAVROS_ENGINE_PIN=0)\n");
+        return;
+    }
+    CpuPlanCpu *host = NULL;
+    int nh = cpu_plan_topology(&host);
+    int *cpus = nh > 0 ? (int *)malloc((size_t)n * (size_t)per * sizeof(int)) : NULL;
+    if (cpus && cpu_plan_engines(host, nh, n, per, cpus) == 0) {
+        ctx->engine_cpus = cpus;
+        printf("[API] Engines: each on %d cores of its own (engine 0 from CPU %d, engine %d from "
+               "CPU %d)\n", per, cpus[0], n - 1, cpus[(n - 1) * per]);
+    } else {
+        free(cpus);
+        printf("[API] Engines: not pinned (%d engines x %d threads need that many physical "
+               "cores)\n", n, per);
+    }
+    free(host);
+}
+
+/* Engine k's pool threads' CPUs (all but its device thread's), or NULL. */
+static const int *engine_pool_cpus(const ApiContext *ctx, int k) {
+    return ctx->engine_cpus ? ctx->engine_cpus + (size_t)k * ctx->engine_threads + 1 : NULL;
+}
+
+/* Engine k's device thread's CPU, or -1. */
+static int engine_device_cpu(const ApiContext *ctx, int k) {
+    return ctx->engine_cpus ? ctx->engine_cpus[(size_t)k * ctx->engine_threads] : -1;
+}
+
 /*
  * --engines N, before engine 0's batch core is made: whether N engines can
  * run, and on how many threads each. They need a CPU model served batched
@@ -5587,7 +5628,8 @@ static TernaryError engines_plan(ApiContext *ctx) {
     }
     int t = ctx->engine_threads > 0 ? ctx->engine_threads : ctx->tp->num_threads / n;
     ctx->engine_threads = t < 1 ? 1 : t;
-    ctx->engine0_tp = threadpool_create(ctx->engine_threads);
+    engines_pin_plan(ctx);
+    ctx->engine0_tp = threadpool_create_ex(ctx->engine_threads, engine_pool_cpus(ctx, 0));
     return ctx->engine0_tp ? TN_OK : TN_ERR_THREAD_CREATE;
 }
 
@@ -5626,7 +5668,7 @@ static TernaryError start_engines(ApiContext *ctx) {
                                               ? ctx->server_config.prompt_cache_mb : 0) * 1024u * 1024u,
                           ctx->server_config.prompt_cache_min_tokens);
         x->slot0.active_lora = ctx->run_state->active_lora;
-        if (ok) x->tp = threadpool_create(ctx->engine_threads);
+        if (ok) x->tp = threadpool_create_ex(ctx->engine_threads, engine_pool_cpus(ctx, k));
         BatchCoreOptions o;
         memset(&o, 0, sizeof(o));
         o.n_slots = want; o.max_batch_rows = rows; o.groups = 1;
@@ -5637,7 +5679,7 @@ static TernaryError start_engines(ApiContext *ctx) {
         if (x->tp)
             sh->core = batch_core_create(ctx->cfg, ctx->weights, &x->slot0, &x->cache, &x->store,
                                          ctx->moe_cfg, ctx->tok, x->tp, &o);
-        if (sh->core) sh->device[0] = device_worker_start(x->dev);
+        if (sh->core) sh->device[0] = device_worker_start_on(x->dev, engine_device_cpu(ctx, k));
         if (!sh->device[0]) {
             DLOG_ERROR("[API] --engines {}: engine {} could not be set up (out of memory?)", n, k);
             ctx->n_engines = k + 1;   /* free_engines frees 1..k */
@@ -5733,6 +5775,8 @@ static void server_teardown(ApiContext *ctx) {
     ctx->engine.core = NULL;
     threadpool_destroy(ctx->engine0_tp);   /* after the core that ran on it */
     ctx->engine0_tp = NULL;
+    free(ctx->engine_cpus);
+    ctx->engine_cpus = NULL;
     engine_shared_fini(&ctx->engine);
     xtc_net_close(ctx->server_fd);
     ctx->server_fd = -1;

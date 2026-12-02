@@ -411,7 +411,9 @@ prompt never makes one pass larger; `--max-seqs N` caps the requests one pass se
 first). `--engines N` runs N such schedulers side by side, each with its own pool of
 `--engine-threads` threads, prompt cache and 1/N of the KV budget, restarted on its own; a
 conversation stays on one engine while it has a free slot, and goes to the least loaded one
-otherwise. Engines are not yet pinned to cores or NUMA nodes and share one copy of the weights,
+otherwise. Each engine's device thread and pool threads run on physical cores of their own,
+one NUMA node's while a node has enough (a host with fewer physical cores than engines times
+threads runs them unpinned, and says so at start). The engines share one copy of the weights,
 so on one socket a single engine with all the threads is faster. The supervisor's restart
 budget (5 a minute) covers every engine together. The requests share one pool of 16-token KV blocks sized by `--kv-ram-fraction`; a prompt
 reuses the blocks it shares with any earlier request, and when the pool runs out the most recently

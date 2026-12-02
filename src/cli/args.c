@@ -348,8 +348,9 @@ void print_usage(const char *prog_name) {
     printf("                      request goes to the engine its first user message hashes to\n");
     printf("                      while it has a free slot, else the least loaded (default: 1;\n");
     printf("                      max %d; CPU models served with --parallel >= 2, without\n", DAVROS_ENGINES_MAX);
-    printf("                      --device; no NUMA pinning yet, so one engine is faster on\n");
-    printf("                      one socket)\n");
+    printf("                      --device; each engine's threads on cores of their own, one\n");
+    printf("                      NUMA node's while it has room; one engine is faster on one\n");
+    printf("                      socket)\n");
     printf("  --engine-threads <N> SIMD pool threads per engine (default: --threads / --engines)\n");
     printf("  --ui-title <name>   Brand name shown in the web UI (default: davros)\n");
     printf("  --ui-logo <m>       ascii (default: the block wordmark of --ui-title, as in the\n");
