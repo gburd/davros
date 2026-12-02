@@ -60,6 +60,24 @@ static void test_two_nodes(void) {
     TEST_ASSERT(e1, "engine 1 on one node (node 1), not split over the rest of node 0");
 }
 
+/* A mask that holds only the second siblings (taskset -c 1,3,5,...): each
+ * core is still a core, through the sibling the process may use. */
+static void test_odd_siblings(void) {
+    CpuPlanCpu h[32], odd[16];
+    int n = make_host(h, 8, 2, 1), m = 0, cpus[8];
+    for (int i = 0; i < n; i++)
+        if (h[i].cpu != h[i].core) odd[m++] = h[i];
+    TEST_ASSERT_EQ(cpu_plan_engines(odd, m, 2, 4, cpus), 0,
+                   "2 engines x 4 on the second siblings of 8 cores");
+    int ok = 1;
+    for (int i = 0; i < 8; i++) ok &= cpus[i] == 8 + i;
+    TEST_ASSERT(ok, "each engine on usable CPUs, one per core");
+    TEST_ASSERT_EQ(cpu_plan_count_cores(odd, m), 8, "8 cores counted, not 0");
+    /* CPUs 1, 2, 3 of a 4-core host numbered 0-3 then 4-7: cores 1, 2, 3. */
+    CpuPlanCpu three[3] = { { 1, 1, 0, 0 }, { 2, 2, 0, 0 }, { 5, 1, 0, 0 } };
+    TEST_ASSERT_EQ(cpu_plan_count_cores(three, 3), 2, "two siblings of one core count once");
+}
+
 static void test_hybrid(void) {
     /* 4 E-cores (class 1) listed first, then 4 P-cores (class 0). */
     CpuPlanCpu h[8];
@@ -74,8 +92,7 @@ static void test_topology(void) {
     CpuPlanCpu *h = NULL;
     int n = cpu_plan_topology(&h);
     TEST_ASSERT(n > 0 && h != NULL, "this host's topology");
-    int one = 0;
-    for (int i = 0; h && i < n; i++) one += h[i].core == h[i].cpu || h[i].core < 0;
+    int one = cpu_plan_count_cores(h, n);
     TEST_ASSERT(one > 0, "at least one physical core");
     TEST_ASSERT_EQ(tn_cpu_physical_cores(), one, "tn_cpu_physical_cores counts those cores");
     TEST_ASSERT(tn_cpu_physical_cores() <= xtc_ncpus(), "no more cores than usable CPUs");
@@ -93,6 +110,7 @@ static void test_topology(void) {
 int main(void) {
     RUN_TEST(test_one_socket_smt);
     RUN_TEST(test_two_nodes);
+    RUN_TEST(test_odd_siblings);
     RUN_TEST(test_hybrid);
     RUN_TEST(test_topology);
     TEST_SUMMARY();

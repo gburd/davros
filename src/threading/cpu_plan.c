@@ -15,8 +15,8 @@
 #include <unistd.h>
 #endif
 
-/* The physical cores (one CPU each, the lowest of its siblings: cpu ==
- * core), fastest perf class first, then node, then CPU number. */
+/* The physical cores (one usable CPU each), fastest perf class first, then
+ * node, then CPU number. */
 static int cmp_core(const void *a, const void *b) {
     const CpuPlanCpu *x = (const CpuPlanCpu *)a, *y = (const CpuPlanCpu *)b;
     if (x->perf_class != y->perf_class) return x->perf_class - y->perf_class;
@@ -24,15 +24,50 @@ static int cmp_core(const void *a, const void *b) {
     return x->cpu - y->cpu;
 }
 
-int cpu_plan_engines(const CpuPlanCpu *host, int n, int n_eng, int per, int *cpus) {
-    if (!host || n < 1 || n_eng < 1 || per < 1 || !cpus) return -1;
-    /* Step 1: one entry per physical core. A CPU whose core is unknown
-     * (-1) counts as its own core. */
-    CpuPlanCpu *core = (CpuPlanCpu *)malloc((size_t)n * sizeof(*core));
-    if (!core) return -1;
+/* By core, then CPU: a core's usable siblings next to each other, its
+ * lowest first. */
+static int cmp_sibling(const void *a, const void *b) {
+    const CpuPlanCpu *x = (const CpuPlanCpu *)a, *y = (const CpuPlanCpu *)b;
+    if (x->core != y->core) return x->core - y->core;
+    return x->cpu - y->cpu;
+}
+
+/* One entry per physical core into a malloc'd array (*out): the lowest
+ * usable CPU of each. xtc_topology lists only the usable CPUs, but `core`
+ * names the core's lowest sibling whether it is usable or not, so a mask
+ * that holds a core's second sibling and not its first must still count
+ * that core. A CPU whose core is unknown (-1) is its own core. Returns
+ * the count, or -1 when memory ran out. */
+static int distinct_cores(const CpuPlanCpu *host, int n, CpuPlanCpu **out) {
+    CpuPlanCpu *c = (CpuPlanCpu *)malloc((size_t)(n > 0 ? n : 1) * sizeof(*c));
+    *out = c;
+    if (!c) return -1;
+    /* Unknown cores first, each kept; then the known ones by core, and of
+     * each run of siblings only the first (the lowest CPU). */
     int nc = 0;
     for (int i = 0; i < n; i++)
-        if (host[i].core < 0 || host[i].core == host[i].cpu) core[nc++] = host[i];
+        if (host[i].core < 0) c[nc++] = host[i];
+    int known = nc, m = nc;
+    for (int i = 0; i < n; i++)
+        if (host[i].core >= 0) c[m++] = host[i];
+    qsort(c + known, (size_t)(m - known), sizeof(*c), cmp_sibling);
+    for (int i = known; i < m; i++)
+        if (nc == known || c[i].core != c[nc - 1].core) c[nc++] = c[i];
+    return nc;
+}
+
+int cpu_plan_count_cores(const CpuPlanCpu *host, int n) {
+    CpuPlanCpu *c = NULL;
+    int nc = host && n > 0 ? distinct_cores(host, n, &c) : 0;
+    free(c);
+    return nc > 0 ? nc : 0;
+}
+
+int cpu_plan_engines(const CpuPlanCpu *host, int n, int n_eng, int per, int *cpus) {
+    if (!host || n < 1 || n_eng < 1 || per < 1 || !cpus) return -1;
+    /* Step 1: one entry per physical core, its lowest usable CPU. */
+    CpuPlanCpu *core = NULL;
+    int nc = distinct_cores(host, n, &core);
     if (nc < n_eng * per) {
         free(core);
         return -1;
@@ -109,8 +144,7 @@ int tn_cpu_physical_cores(void) {
     if (v > 0) return v;
     CpuPlanCpu *h = NULL;
     int n = cpu_plan_topology(&h);
-    v = 0;
-    for (int i = 0; i < n; i++) v += h[i].core < 0 || h[i].core == h[i].cpu;
+    v = n > 0 ? cpu_plan_count_cores(h, n) : 0;
     free(h);
     if (v < 1) v = physical_fallback();
     atomic_store(&cached, v);
