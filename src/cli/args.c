@@ -10,6 +10,7 @@
 #include "distributed/dist_plan.h"
 #include "core/log.h"
 #include "core/src_tensor.h"
+#include "engine/placement.h"   /* PLACEMENT_SPLIT_ROWS_* */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -318,9 +319,12 @@ void print_usage(const char *prog_name) {
     printf("                      max %d). Dense models only; others stay sequential.\n", DAVROS_PARALLEL_MAX);
     printf("  --max-batched-tokens <N> Tokens per batched pass: every active reply's next\n");
     printf("                      token, then chunks of waiting prompts, so no pass is\n");
-    printf("                      larger (default: %d, %d with --device <gpu>;\n", DAVROS_PARALLEL_BATCH_DEFAULT,
-           DAVROS_PARALLEL_BATCH_GPU_DEFAULT);
-    printf("                      --parallel-batch is the same)\n");
+    printf("                      larger (default: %d, %d with --device <gpu>, twice the\n",
+           DAVROS_PARALLEL_BATCH_DEFAULT, DAVROS_PARALLEL_BATCH_GPU_DEFAULT);
+    printf("                      rows from which the MoE split's prompt steps stream, %d\n",
+           PLACEMENT_SPLIT_ROWS_MIN);
+    printf("                      to %d, for the split; --parallel-batch is the same)\n",
+           PLACEMENT_SPLIT_ROWS_MAX);
     printf("  --max-seqs <N>      Requests that get tokens in one batched pass, at most;\n");
     printf("                      oldest first, the others wait (default: 0 = all of --parallel)\n");
     printf("  --engines <N>       Run N engines, each with its own scheduler, device thread,\n");
