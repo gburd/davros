@@ -892,9 +892,13 @@ and a placement planner decides which device runs which layers and which rows.
    - matvec at one row (**done**: at parity with llama.cpp tg128 on 1.7B and 7B, Q8_0 and Q4_K_M;
      the 27.8 ms host-time figure was the profile mode);
    - Q4_K/Q6_K natively (**decode done**, matvec_kq: Mistral-7B 28.6 to 18.8 ms a token,
-     llama.cpp 19.8; **prompt not done**: `wip/w7-vk2-kp2` takes Q4_K_M 512-row steps 451 to 401
-     ms against llama.cpp's 287, but slows Q8_0 prompts 4 to 6% until the weight type is a
-     specialization constant);
+     llama.cpp 19.8; **prompt done 2026-12-02**: Q4_K and Q6_K prompt steps run on int8
+     cooperative matrices, the weight type a specialization constant so Q8_0's pipeline is
+     unchanged, each type in a tile shape of its own (a sweep of 16 on the RTX); Mistral-7B
+     Q4_K_M 512-row step 399.9 to 370.6 ms on the RTX, 6 rounds, Q8_0 unchanged; a barrier audit
+     (`tests/vk_barrier_audit.sh`) leaves out each `vk_barrier()` in turn and finds 28 of 34
+     caught by a test on a T4, the rest named in its
+     [report](reports/vk-barrier-audit-2026-12-02.md));
    - TTFT under load (the 3.6 step budget); attention that splits long contexts; F16 KV;
      fused norm and matvec; overlap of the next step's sampling with the GPU;
    - every other GGUF quant natively; ternary I2_S; QK-norm, YaRN, sliding windows;
