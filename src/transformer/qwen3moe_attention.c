@@ -277,6 +277,20 @@ static void q3_rope_rotate(float *q, float *k, const float *freq, const Config *
                   freq_scale, ext_factor, attn_factor, corr, cfg->rope_layout);
 }
 
+/* One row's QK-norm before RoPE (absent in dense files whose only reason
+ * for this path is key_length != dim/n_heads): RMSNorm of each head of Q
+ * and K with the per-head weights (Qwen3, Gemma 3), or with
+ * Config.qk_norm_full of all of Q and all of K at once (OLMo2). */
+static void q3_qk_norm(float *q, float *k, const TransformerWeights *w, const Config *cfg,
+                       int layer, int head_dim) {
+    const float *qn = w->qwen3moe_attn_q_norm[layer], *kn = w->qwen3moe_attn_k_norm[layer];
+    const int nq = cfg->qk_norm_full ? 1 : cfg->n_heads, nk = cfg->qk_norm_full ? 1 : cfg->n_kv_heads;
+    const int wq = cfg->qk_norm_full ? cfg->n_heads * head_dim : head_dim;
+    const int wk = cfg->qk_norm_full ? cfg->n_kv_heads * head_dim : head_dim;
+    for (int h = 0; qn && h < nq; h++) tn_rmsnorm(q + (size_t)h * wq, q + (size_t)h * wq, qn, wq, cfg->rms_norm_eps);
+    for (int h = 0; kn && h < nk; h++) tn_rmsnorm(k + (size_t)h * wk, k + (size_t)h * wk, kn, wk, cfg->rms_norm_eps);
+}
+
 /* The positions of one row's Q and K: q3_rope_rotate, except on a NoPE
  * layer (Llama 4, llama.cpp llama4.cpp; SmolLM3), which leaves Q and K
  * unrotated; Llama 4's also scales Q by the temperature
@@ -317,9 +331,13 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
     float *v_buf = s->qwen3moe_v;
     float *attn_concat = s->qwen3moe_attn_out;
 
-    /* Step 1: RMSNorm (LayerNorm for Phi-2) */
+    /* Step 1: RMSNorm (LayerNorm for Phi-2; none for OLMo2: x as it is) */
     int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    transformer_norm(s->xb, s->x, w->rms_att_weight[layer], w->att_norm_b ? w->att_norm_b[layer] : NULL, dim, cfg);
+    if (w->rms_att_weight[layer])
+        transformer_norm(s->xb, s->x, w->rms_att_weight[layer],
+                         w->att_norm_b ? w->att_norm_b[layer] : NULL, dim, cfg);
+    else
+        memcpy(s->xb, s->x, (size_t)dim * sizeof(float));
     if (t_step) {
         tn_step_timing_add(TN_STEP_4_PRE_ATTN_RMSNORM,
                            tn_step_timing_now_ns() - t_step);
@@ -358,16 +376,8 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
     q3_add_bias(k_buf, w->bk ? w->bk[layer] : NULL, kv_width);
     q3_add_bias(v_buf, w->bv ? w->bv[layer] : NULL, kv_width);
 
-    /* Step 3: per-head QK-norm, before RoPE (absent in dense files whose
-     * only reason for this path is key_length != dim/n_heads) */
-    for (int h = 0; w->qwen3moe_attn_q_norm[layer] && h < n_heads; h++) {
-        float *qh = q_buf + (size_t)h * head_dim;
-        tn_rmsnorm(qh, qh, w->qwen3moe_attn_q_norm[layer], head_dim, cfg->rms_norm_eps);
-    }
-    for (int kh = 0; w->qwen3moe_attn_k_norm[layer] && kh < n_kv_h; kh++) {
-        float *khp = k_buf + (size_t)kh * head_dim;
-        tn_rmsnorm(khp, khp, w->qwen3moe_attn_k_norm[layer], head_dim, cfg->rms_norm_eps);
-    }
+    /* Step 3: QK-norm, before RoPE */
+    q3_qk_norm(q_buf, k_buf, w, cfg, layer, head_dim);
     if (t_step) {
         tn_step_timing_add(TN_STEP_5_Q_PROJECTION,
                            tn_step_timing_now_ns() - t_step);
@@ -487,10 +497,11 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
     int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
 
     /* Step 1: rmsnorm (LayerNorm for Phi-2), per token */
-    for (int k = 0; k < n_tokens; k++) {
+    for (int k = 0; w->rms_att_weight[layer] && k < n_tokens; k++) {
         transformer_norm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim,
                          w->rms_att_weight[layer], w->att_norm_b ? w->att_norm_b[layer] : NULL, dim, cfg);
     }
+    if (!w->rms_att_weight[layer]) memcpy(sb->xb, sb->x, (size_t)n_tokens * dim * sizeof(float));
     if (t_step) {
         tn_step_timing_add(TN_STEP_4_PRE_ATTN_RMSNORM,
                            tn_step_timing_now_ns() - t_step);
@@ -537,15 +548,8 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
         float *q_k = q_buf_all + (size_t)k * q_width;
         float *k_k = k_buf_all + (size_t)k * kv_width;
 
-        /* Step 3: per-head QK-norm, before RoPE */
-        for (int h = 0; w->qwen3moe_attn_q_norm[layer] && h < n_heads; h++) {
-            float *qh = q_k + (size_t)h * head_dim;
-            tn_rmsnorm(qh, qh, w->qwen3moe_attn_q_norm[layer], head_dim, cfg->rms_norm_eps);
-        }
-        for (int kh = 0; w->qwen3moe_attn_k_norm[layer] && kh < n_kv_h; kh++) {
-            float *khp = k_k + (size_t)kh * head_dim;
-            tn_rmsnorm(khp, khp, w->qwen3moe_attn_k_norm[layer], head_dim, cfg->rms_norm_eps);
-        }
+        /* Step 3: QK-norm, before RoPE */
+        q3_qk_norm(q_k, k_k, w, cfg, layer, head_dim);
 
         /* Step 4: full (non-partial) RoPE with YaRN support */
         q3_rope(q_k, k_k, states[k]->qwen3moe_rope_freq, cfg, w, layer, head_dim, tok_pos);

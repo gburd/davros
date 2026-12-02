@@ -3403,6 +3403,164 @@ static void test_starcoder2_matches_reference(void) {
 }
 
 
+/* 1-layer olmo2 fixture: dim D (8), 2 heads of 4, one KV head; no
+ * attn_norm or ffn_norm, attn_q_norm over all of Q [D] and attn_k_norm
+ * over all of K [KV width], post_attention_norm and post_ffw_norm, SwiGLU,
+ * an output.weight. */
+static GGUFHeader *build_olmo2(void) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "olmo2");
+    meta_arch_u32(h, "embedding_length", D);
+    meta_arch_u32(h, "block_count", 1);
+    meta_arch_u32(h, "attention.head_count", H);
+    meta_arch_u32(h, "attention.head_count_kv", KVH);
+    meta_arch_u32(h, "feed_forward_length", FF);
+    const int kw = KVH * (D / H);
+    tensor_f32(h, "token_embd.weight", D, V);
+    tensor_f32(h, "output_norm.weight", D, 0);
+    tensor_f32(h, "output.weight", D, V);
+    tensor_f32(h, "blk.0.attn_q.weight", D, D);
+    tensor_f32(h, "blk.0.attn_k.weight", D, (uint64_t)kw);
+    tensor_f32(h, "blk.0.attn_v.weight", D, (uint64_t)kw);
+    tensor_f32(h, "blk.0.attn_q_norm.weight", D, 0);
+    tensor_f32(h, "blk.0.attn_k_norm.weight", (uint64_t)kw, 0);
+    tensor_f32(h, "blk.0.attn_output.weight", D, D);
+    tensor_f32(h, "blk.0.post_attention_norm.weight", D, 0);
+    tensor_f32(h, "blk.0.ffn_gate.weight", D, FF);
+    tensor_f32(h, "blk.0.ffn_up.weight", D, FF);
+    tensor_f32(h, "blk.0.ffn_down.weight", FF, D);
+    tensor_f32(h, "blk.0.post_ffw_norm.weight", D, 0);
+    for (uint64_t i = 0; i < h->n_tensors; i++) {
+        GGUFTensor *ts = &h->tensors[i];
+        float *d = (float *)ts->data;
+        float base = strstr(ts->name, "norm") ? 1.0f : 0.0f;
+        for (size_t k = 0; k < ts->size_bytes / sizeof(float); k++)
+            d[k] = base + 0.3f * sinf(0.7f * (float)k + 1.3f * (float)i);
+    }
+    return h;
+}
+
+/* Scalar OLMo2 forward written from llama.cpp's olmo2.cpp: Q/K/V from x
+ * (no pre-norm), RMSNorm of all of Q and all of K, NEOX rotation of the
+ * whole head (base 10000), GQA attention, output projection, post-norm,
+ * residual; SwiGLU from that residual stream, post-norm, residual; final
+ * RMSNorm, output.weight. Logits of the last of n_pos tokens 1, 2, ... */
+static void ref_olmo2(GGUFHeader *h, int n_pos, float *logits) {
+    enum { MAXP = 8 };
+    float kc[MAXP][DMAX], vc[MAXP][DMAX], x[DMAX], q[DMAX], o[DMAX], a[DMAX];
+    float fa[FF], fb[FF], tmp[DMAX];
+    const int HD = D / H, kw = KVH * HD;
+    for (int pos = 0; pos < n_pos; pos++) {
+        for (int i = 0; i < D; i++) x[i] = tdata(h, "token_embd.weight")[(pos + 1) * D + i];
+        ref_matvec(q, x, tdata(h, "blk.0.attn_q.weight"), D, D);
+        ref_matvec(kc[pos], x, tdata(h, "blk.0.attn_k.weight"), D, kw);
+        ref_matvec(vc[pos], x, tdata(h, "blk.0.attn_v.weight"), D, kw);
+        ref_rmsnorm(q, q, tdata(h, "blk.0.attn_q_norm.weight"), D);
+        ref_rmsnorm(kc[pos], kc[pos], tdata(h, "blk.0.attn_k_norm.weight"), kw);
+        for (int hh = 0; hh < H + KVH; hh++) {
+            float *r = hh < H ? q + hh * HD : kc[pos] + (hh - H) * HD;
+            for (int i = 0; i < HD / 2; i++) {
+                float th = (float)pos / powf(10000.0f, (float)(2 * i) / (float)HD);
+                float c = cosf(th), sn = sinf(th), p0 = r[i], p1 = r[i + HD / 2];
+                r[i] = p0 * c - p1 * sn;
+                r[i + HD / 2] = p0 * sn + p1 * c;
+            }
+        }
+        for (int hh = 0; hh < H; hh++) {
+            const int kh = hh / (H / KVH);
+            float att[MAXP], mx = -1e30f, sum = 0.0f;
+            for (int tt = 0; tt <= pos; tt++) {
+                float sc = 0.0f;
+                for (int i = 0; i < HD; i++) sc += q[hh * HD + i] * kc[tt][kh * HD + i];
+                att[tt] = sc / sqrtf((float)HD);
+                if (att[tt] > mx) mx = att[tt];
+            }
+            for (int tt = 0; tt <= pos; tt++) { att[tt] = expf(att[tt] - mx); sum += att[tt]; }
+            for (int i = 0; i < HD; i++) {
+                float acc = 0.0f;
+                for (int tt = 0; tt <= pos; tt++) acc += att[tt] / sum * vc[tt][kh * HD + i];
+                o[hh * HD + i] = acc;
+            }
+        }
+        ref_matvec(a, o, tdata(h, "blk.0.attn_output.weight"), D, D);
+        ref_rmsnorm(a, a, tdata(h, "blk.0.post_attention_norm.weight"), D);
+        for (int i = 0; i < D; i++) x[i] += a[i];
+        ref_matvec(fa, x, tdata(h, "blk.0.ffn_gate.weight"), D, FF);
+        ref_matvec(fb, x, tdata(h, "blk.0.ffn_up.weight"), D, FF);
+        for (int i = 0; i < FF; i++) fa[i] = fa[i] / (1.0f + expf(-fa[i])) * fb[i];
+        ref_matvec(tmp, fa, tdata(h, "blk.0.ffn_down.weight"), FF, D);
+        ref_rmsnorm(tmp, tmp, tdata(h, "blk.0.post_ffw_norm.weight"), D);
+        for (int i = 0; i < D; i++) x[i] += tmp[i];
+    }
+    ref_rmsnorm(x, x, tdata(h, "output_norm.weight"), D);
+    for (int v = 0; v < V; v++) {
+        float acc = 0.0f;
+        for (int i = 0; i < D; i++) acc += bf16_trunc(tdata(h, "output.weight")[v * D + i]) * x[i];
+        logits[v] = acc;
+    }
+}
+
+/* OLMo2 matches the reference one token at a time and batched; a file
+ * with OLMo 3's sliding window is refused. */
+static void test_olmo2_matches_reference(void) {
+    const int NP = 3;
+    GGUFHeader *h = build_olmo2();
+    Loaded L;
+    TernaryError le = load(h, &L);
+    TEST_ASSERT(le == TN_OK && weights_gguf_last_unused_count() == 0,
+                "olmo2 fixture loads, every tensor used");
+    if (le != TN_OK) { unload(&L, h); return; }
+    TEST_ASSERT(L.cfg.qk_norm_full && !L.w.rms_att_weight[0] && !L.w.rms_ffn_weight[0] &&
+                L.cfg.rope_layout == ROPE_LAYOUT_NEOX,
+                "no pre-norms, QK-norm over all heads, NEOX rotation");
+    float ref[V], maxr = 0.0f, d1 = INFINITY, d2 = INFINITY;
+    ref_olmo2(h, NP, ref);
+    for (int v = 0; v < V; v++) if (fabsf(ref[v]) > maxr) maxr = fabsf(ref[v]);
+    L.cfg.seq_len = 8;
+    RunState s;
+    if (run_state_alloc_model(&s, &L.cfg, &L.mc, 8) == TN_OK) {
+        float *lg = NULL;
+        for (int pos = 0; pos < NP; pos++)
+            lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+        d1 = 0.0f;
+        for (int v = 0; lg && v < V; v++) d1 = fmaxf(d1, fabsf(lg[v] - ref[v]));
+        if (!lg) d1 = INFINITY;
+        run_state_free_model(&s, &L.cfg, &L.mc);
+    }
+    char msg[128];
+    snprintf(msg, sizeof(msg), "olmo2 matches the reference (%.3g of %.3g)", (double)d1,
+             (double)maxr);
+    TEST_ASSERT(maxr > 0.0f && d1 <= 1e-4f * maxr + 1e-6f, msg);
+    SpecBatchScratch sb;
+    memset(&sb, 0, sizeof(sb));
+    if (run_state_alloc_model(&s, &L.cfg, &L.mc, 8) == TN_OK &&
+        spec_batch_scratch_alloc(&sb, &L.cfg, NP) == TN_OK) {
+        int toks[3] = { 1, 2, 3 }, pos[3] = { 0, 1, 2 };
+        RunState *st[3] = { &s, &s, &s };
+        unsigned char want[3] = { 0, 0, 1 };
+        float lg[V];
+        if (transformer_forward_multi_ex(toks, pos, st, NP, want, &L.cfg, &L.w, &sb, &L.mc, NULL,
+                                         lg) == TN_OK) {
+            d2 = 0.0f;
+            for (int v = 0; v < V; v++) d2 = fmaxf(d2, fabsf(lg[v] - ref[v]));
+        }
+        run_state_free_model(&s, &L.cfg, &L.mc);
+    }
+    spec_batch_scratch_free(&sb);
+    snprintf(msg, sizeof(msg), "olmo2 batched prefill matches the reference (%.3g)", (double)d2);
+    TEST_ASSERT(d2 <= 1e-4f * maxr + 1e-6f, msg);
+    unload(&L, h);
+    h = build_olmo2();
+    meta_arch_u32(h, "attention.sliding_window", 4096);
+    Config cfg;
+    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED,
+                "olmo2 with a sliding window (OLMo 3) is refused");
+    free_bufs();
+    free(h);
+}
+
+
 /* ── BERT encoder ─────────────────────────────────────────────────────── */
 
 #include "transformer/encoder.h"
@@ -4043,6 +4201,7 @@ int main(void) {
     RUN_TEST(test_smollm3_nope_layers);
     RUN_TEST(test_starcoder2_matches_reference);
     RUN_TEST(test_granite_multipliers);
+    RUN_TEST(test_olmo2_matches_reference);
     RUN_TEST(test_bert_encoder_matches_reference);
     RUN_TEST(test_modern_bert_matches_reference);
     RUN_TEST(test_qwen3_reranker);

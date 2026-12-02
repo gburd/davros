@@ -87,6 +87,9 @@ typedef struct {
                               their residual add; 0 = 1 */
     float logit_scale;     /* logits times this (Granite: 1 / its logit_scale, as llama.cpp
                               scales); 0 = 1 */
+    /* OLMo2 (2026-12-02, llama.cpp olmo2.cpp): the QK-norm normalizes all
+     * of Q (n_heads x head width) and all of K at once, not each head. */
+    int   qk_norm_full;
 } Config;
 
 /* True for a layer without RoPE (Llama 4, with full attention; SmolLM3). */

@@ -692,6 +692,8 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
         return "final-norm and classifier biases (Phi-2) are not on the " CU_API " path yet";
     if (cfg->residual_scale != 0.0f || cfg->logit_scale != 0.0f)
         return "residual and logit scales (Granite) are not on the " CU_API " path yet";
+    if (cfg->qk_norm_full)
+        return "a QK-norm over all heads (OLMo 2) is not on the " CU_API " path yet";
     if (cfg->n_heads % cfg->n_kv_heads) return "heads not a multiple of KV heads";
     if (!cu_attn_ok(hd, cfg->n_heads / cfg->n_kv_heads))
         return CU_API " attention takes head widths 64, 128 and 256 with at most 8 query heads per KV head";

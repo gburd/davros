@@ -296,7 +296,7 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
 static const char *const k_supported_archs[] = {
     "llama", "llama4", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba",
     "nemotron_h_moe", "gemma2", "gemma3", "phi2", "phi3", "gpt-oss", "smollm3",
-    "starcoder2", "granite", "bert", "nomic-bert", "modern-bert", "bitnet*", NULL
+    "starcoder2", "granite", "olmo2", "bert", "nomic-bert", "modern-bert", "bitnet*", NULL
 };
 
 /* Families whose names the generic path would accept but whose models it
@@ -326,7 +326,7 @@ static int arch_is_phi(const char *arch) {
 static int arch_wide_attention(const char *arch) {
     return arch_is_gemma(arch) || arch_is_phi(arch) || strcmp(arch, "gpt-oss") == 0 ||
            strcmp(arch, "llama4") == 0 || strcmp(arch, "smollm3") == 0 ||
-           strcmp(arch, "granite") == 0;
+           strcmp(arch, "granite") == 0 || strcmp(arch, "olmo2") == 0;
 }
 
 /* Bidirectional encoders (embedding models only, transformer/encoder.h). */
@@ -772,6 +772,18 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
     if (strcmp(hdr->arch, "granite") == 0) {
         TernaryError ge = granite_config(cfg, hdr);
         if (ge != TN_OK) return ge;
+    }
+    if (strcmp(hdr->arch, "olmo2") == 0) {
+        /* llama.cpp olmo2.cpp: QK-norm over all of Q and of K. OLMo 3's
+         * sliding window (attention.sliding_window) is not implemented. */
+        cfg->qk_norm_full = 1;
+        char k[128];
+        snprintf(k, sizeof(k), "%s.attention.sliding_window", hdr->arch);
+        if (gguf_meta_u32(hdr, k, 0) > 0) {
+            fprintf(stderr, "[gguf_loader] olmo2: attention.sliding_window (OLMo 3) is not "
+                            "supported\n");
+            return TN_ERR_UNSUPPORTED;
+        }
     }
     if (strcmp(hdr->arch, "llama") == 0) {
         /* Mistral 7B v0.1 (config.json sliding_window 4096): every layer
@@ -3480,11 +3492,16 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
     }
 
     /* 2. Per-layer weights */
+    /* OLMo2: no pre-norms, post-norms after the attention and the FFN as
+     * Gemma's, and its QK-norm over all of Q and all of K. */
+    const int post_norm_only = strcmp(hdr->arch, "olmo2") == 0;
     for (int l = 0; l < nl; l++) {
         /* Attention norm (rms_att_weight): F32 zero-copy or dequant */
         snprintf(name_buf, sizeof(name_buf), "blk.%d.attn_norm.weight", l);
-        w->rms_att_weight[l] = norm_to_f32(hdr, name_buf, (size_t)dim, store);
-        if (!w->rms_att_weight[l]) return TN_ERR_INVALID_WEIGHTS;
+        if (!post_norm_only) {
+            w->rms_att_weight[l] = norm_to_f32(hdr, name_buf, (size_t)dim, store);
+            if (!w->rms_att_weight[l]) return TN_ERR_INVALID_WEIGHTS;
+        }
 
         /* FFN norm (rms_ffn_weight); GPT-OSS names it post_attention_norm.
          * Phi-2 has none (a parallel FFN reads the attention's norm), and
@@ -3494,7 +3511,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             w->att_norm_b[l] = f32_exact(hdr, name_buf, (size_t)dim);
             if (!w->att_norm_b[l]) return TN_ERR_INVALID_WEIGHTS;
         }
-        if (!cfg->parallel_ffn) {
+        if (!cfg->parallel_ffn && !post_norm_only) {
             snprintf(name_buf, sizeof(name_buf), strcmp(hdr->arch, "gpt-oss") == 0
                      ? "blk.%d.post_attention_norm.weight" : "blk.%d.ffn_norm.weight", l);
             w->rms_ffn_weight[l] = norm_to_f32(hdr, name_buf, (size_t)dim, store);
@@ -3506,8 +3523,8 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             if (!w->ffn_norm_b[l]) return TN_ERR_INVALID_WEIGHTS;
         }
 
-        /* Gemma 2/3 post-norms: required there, absent elsewhere. */
-        if (arch_is_gemma(hdr->arch)) {
+        /* Gemma 2/3 and OLMo2 post-norms: required there, absent elsewhere. */
+        if (arch_is_gemma(hdr->arch) || post_norm_only) {
             snprintf(name_buf, sizeof(name_buf), "blk.%d.post_attention_norm.weight", l);
             w->rms_post_att_weight[l] = norm_to_f32(hdr, name_buf, (size_t)dim, store);
             snprintf(name_buf, sizeof(name_buf), "blk.%d.post_ffw_norm.weight", l);
@@ -3524,10 +3541,12 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         if (gguf_find_tensor(hdr, name_buf)) {
             float **qn = wide_heads ? w->qwen3moe_attn_q_norm : w->q35_attn_q_norm;
             float **kn = wide_heads ? w->qwen3moe_attn_k_norm : w->q35_attn_k_norm;
-            qn[l] = norm_to_f32(hdr, name_buf, (size_t)head_dim, store);
+            const size_t qw = cfg->qk_norm_full ? (size_t)q_rows : (size_t)head_dim;
+            const size_t kw = cfg->qk_norm_full ? (size_t)kv_dim : (size_t)head_dim;
+            qn[l] = norm_to_f32(hdr, name_buf, qw, store);
             if (!qn[l]) return TN_ERR_INVALID_WEIGHTS;
             snprintf(name_buf, sizeof(name_buf), "blk.%d.attn_k_norm.weight", l);
-            kn[l] = norm_to_f32(hdr, name_buf, (size_t)head_dim, store);
+            kn[l] = norm_to_f32(hdr, name_buf, kw, store);
             if (!kn[l]) return TN_ERR_INVALID_WEIGHTS;
         }
 
