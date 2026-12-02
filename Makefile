@@ -161,7 +161,10 @@ endif
 # libvulkan; the binary links no Vulkan (dv_backend_load dlopens the module).
 # Shaders (src/gpu/shaders/*.comp) are compiled with glslc to SPIR-V and
 # embedded by tools/spv_to_c.py. VK_HEADERS / VK_LOADER may point at a
-# vulkan-headers / vulkan-loader prefix (nix), GLSLC at glslc.
+# vulkan-headers / vulkan-loader prefix (nix), GLSLC at glslc. The oldest
+# glslc the shaders build with is Ubuntu 24.04's (shaderc 2023.8, spirv-tools
+# 2023.6); its glslang gives only the first declarator of a declaration a
+# cooperative matrix's use, so declare one matrix per declaration.
 # Cooperative-matrix shaders (*_cm.comp) skip spirv-opt, which has miscompiled
 # them (llama.cpp issue 10734).
 comma     := ,

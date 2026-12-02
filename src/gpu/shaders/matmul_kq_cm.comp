@@ -219,7 +219,9 @@ void main() {
             }
             if (MK != 0u) {   // Q4_K: less sx * sum(qx) * dmin * mn
                 [[unroll]] for (uint a = 0; a < TM; a++) {
-                    ACC sx, xs;
+                    // One matrix a declaration (the glslc floor, Makefile).
+                    ACC sx;
+                    ACC xs;
                     coopMatLoad(sx, Sx, kb * BM + wm * TM * 16u + a * 16u, 0,
                                 gl_CooperativeMatrixLayoutColumnMajor);
                     coopMatLoad(xs, Xsum, kb * BM + wm * TM * 16u + a * 16u, 0,
