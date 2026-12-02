@@ -237,8 +237,10 @@
   hook survives (tests) is reported again after the device's next DONE.
 - The existing e2e test relied on the bug: e2e_server_io sent a 1500-token request with
   `--step-timeout 1` to make the server "hang". It now marks a request (`@@davros-stall@@`
-  with `DAVROS_TEST_STALL_MS`) whose device step sleeps before it runs, and a 600-token request
-  under `--step-timeout 3` must answer 200.
+  with `DAVROS_TEST_STALL_MS`) whose device step sleeps before it runs. Under
+  `--step-timeout 3` a 2000-token completion and a 4096-token prompt (echo with logprobs, so
+  the prefill runs in 32-row passes) must answer 200, and each must take longer than the limit
+  (a 600-token one took 1.75 s on a c7i and checked nothing there).
 - Prevention: a watchdog's clock is the unit its limit names. When a job can hold the device
   for a whole request, it reports progress at that unit, and a test runs a long job that
   progresses under a short limit as well as one that stalls.

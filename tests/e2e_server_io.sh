@@ -252,15 +252,33 @@ case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) want_modes=$modes;; esac
 # device job, and a generation that runs past the limit while each step
 # finishes is not a hang (2026-11-29: the server exited 70 on any request
 # longer than --step-timeout).
-start_server --step-timeout 3 || exit 1
-code=$(curl -s -m 120 -o "$TMP/long.out" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/completions" \
-    -H "Content-Type: application/json" -d '{"prompt":"Once upon a time","max_tokens":600,"ignore_eos":true,"temperature":0}')
-secs=$(grep -o '"predicted_ms":[0-9.]*' "$TMP/long.out" | head -1 | cut -d: -f2)
-if [ "$code" = 200 ] && kill -0 "$SERVER_PID" 2>/dev/null && grep -q '"completion_tokens":600' "$TMP/long.out"; then
-    pass "a 600-token request (${secs:-?} ms) under --step-timeout 3 answers 200 and the server stays up"
-else
-    fail "long request under --step-timeout 3: HTTP $code, $(tail -2 "$TMP/server.log")"
-fi
+# Each request must outlast the limit, or it cannot tell a per-pass clock
+# from a per-request one: the test fails, naming the time, on a host fast
+# enough to finish first (2000 tokens: 8.7 s on a c7i.4xlarge).
+long_request() {   # long_request <label> <timing field> <body>
+    local code ms
+    code=$(curl -s -m 600 -o "$TMP/long.out" -w '%{http_code}' -X POST \
+        "http://127.0.0.1:$PORT/v1/completions" -H "Content-Type: application/json" -d "$3")
+    ms=$(grep -o "\"$2\":[0-9.]*" "$TMP/long.out" | head -1 | cut -d: -f2)
+    if [ "$code" != 200 ] || ! kill -0 "$SERVER_PID" 2>/dev/null; then
+        fail "$1 under --step-timeout 3: HTTP $code, $(tail -2 "$TMP/server.log")"
+    elif ! python3 -c "import sys; sys.exit(0 if float('${ms:-0}') > 3000 else 1)"; then
+        fail "$1 took ${ms:-?} ms ($2), under --step-timeout 3: it checks nothing; lengthen it"
+    else
+        pass "$1 ($2 ${ms} ms) under --step-timeout 3 answers 200 and the server stays up"
+    fi
+}
+start_server --step-timeout 3 --ctx-size 8192 || exit 1
+long_request "a 2000-token completion" predicted_ms \
+    '{"prompt":"Once upon a time","max_tokens":2000,"ignore_eos":true,"temperature":0}'
+grep -q '"completion_tokens":2000' "$TMP/long.out" || fail "the 2000-token completion was cut short"
+# A long prefill: echo with logprobs keeps every prompt row's logits, so
+# generate_ex prefills the 4096 ids in 32-row passes (each well under the
+# limit; 10 s in all on a c7i.4xlarge, 60 s on an AVX-only Xeon).
+long_request "a 4096-token prompt (echo, logprobs)" prompt_ms "$(python3 -c '
+import json
+ids = [1000 + (i * 7) % 20000 for i in range(4096)]
+print(json.dumps({"prompt": ids, "max_tokens": 1, "echo": True, "logprobs": 1, "temperature": 0}))')"
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 # The hang watchdog spills the trace too: a forward pass that never ends
 # (DAVROS_TEST_STALL_MS: a marked request's device step sleeps that long)
