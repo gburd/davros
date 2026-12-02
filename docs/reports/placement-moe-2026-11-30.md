@@ -24,7 +24,44 @@ and against llama.cpp's Vulkan build with its own `--n-cpu-moe` on the same host
 - Two rounds per server, the second in reverse order (llama.cpp first). Tables show the mean
   of the two rounds, with both values where they spread.
 
-## Throughput
+## Final figures (2026-12-01)
+
+The split as merged: prompt steps stream the host layers' experts to the GPU over a transfer
+queue from 256 rows (measured at start), auto sizes the split by the part's own bytes (37 of 48
+layers' experts on the CPU at 16 slots, the full 1024 positions a slot), steps of 512 rows, and
+the CPU's MoE layers no longer hint WILLNEED on a resident model. Same host, model, client and
+pinning as the setup above, with these differences: davros at the branch head (wip/w7-place
+rebased on master 5a91385a has the same split code), `--spec off` (no prompt-lookup drafts, so
+TPOT is the model's), 64 output tokens, fresh random prompts per level and round (bench_serve
+`--seed` 7 x round). Each round runs davros auto, auto with `--parallel-batch 1024` and
+llama.cpp in one hold, in turn, reversed every other round; the CPU-alone servers in a hold of
+their own. Eight split rounds (five on 2026-12-01 morning, three that evening), six CPU rounds.
+
+Output tok/s at 1, 4 and 16 concurrent requests, mean and standard deviation over the rounds;
+TTFT p50 and TPOT p99 in ms:
+
+| server | c1 | c4 | c16 | TTFT c1 / c16 | TPOT p99 c1 / c16 | ITL p99 c16 |
+|---|---|---|---|---|---|---|
+| davros auto (MoE split, 512-row steps) | 14.0 ± 0.7 | 23.1 ± 1.7 | 35.1 ± 3.2 | 1314 / 8168 | 54 / 408 | 1944 |
+| davros auto, `--parallel-batch 1024` | 13.9 ± 0.8 | 26.1 ± 1.7 | 36.0 ± 1.5 | 1320 / 7917 | 56 / 386 | 3176 |
+| llama.cpp Vulkan `--n-cpu-moe 36` | 17.8 ± 2.0 | 27.4 ± 3.7 | 30.3 ± 3.7 | 1613 / 15063 | 36 / 426 | 1364 |
+| davros CPU alone | 7.6 ± 1.1 | 9.1 ± 1.4 | 10.0 ± 1.6 | 5198 / 48015 | 62 / 1437 | 3237 |
+| llama.cpp CPU alone | 7.2 ± 0.8 | 9.2 ± 1.6 | 10.9 ± 1.2 | 5132 / 68098 | 82 / 1010 | 3592 |
+
+Paired by round against llama.cpp's best split, davros auto serves 1.17x at c16 (more in 7 of 8
+rounds; TTFT half of llama.cpp's), 0.86x at c4 and 0.80x at c1. With 1024-row steps: 1.20x at c16
+(8 of 8), 0.96x at c4, 0.79x at c1, at the cost of an inter-token p99 at c16 of 3.2 s against
+1.9 s, because the decode rows that share a 1024-row prompt step wait for it. The c1 gap is
+decode: TPOT 52 ms against 32. davros's GPU segments and its host experts still run in turn
+(the two-group overlap is not built), and llama.cpp at 36 keeps 12 layers' experts on the GPU
+to davros's 11.
+
+Both engines' CPU-alone servers are within each other's spread. Four of the six CPU rounds ran
+slower for both (c1 6.0 to 6.8 tok/s against 8.2 to 8.5) at a load of 10 to 13; I did not find
+the cause (the client is not pinned and shares the P-cores at c16; the governor is powersave
+with balance_performance).
+
+## Throughput (2026-11-30, before streaming, the fit and the hint fix)
 
 Output tok/s at 1, 4 and 16 concurrent requests (TPOT and TTFT p50 in ms):
 
