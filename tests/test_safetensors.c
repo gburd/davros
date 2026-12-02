@@ -277,6 +277,49 @@ static void test_hf_directory(void) {
     src_model_close(m);
 }
 
+/* Mistral's sliding_window from config.json as llama.attention.sliding_window
+ * (MistralConfig's default, 4096, when absent; none when null; MixtralConfig
+ * has no default); a window that is not a number is refused. */
+static void test_mistral_sliding_window(void) {
+    static const struct {
+        const char *type, *extra;
+        uint32_t want; /* 0: no key */
+        int ok;
+    } cases[] = {
+        { "mistral", ",\"sliding_window\":4096", 4096, 1 },
+        { "mistral", ",\"sliding_window\":null", 0, 1 },
+        { "mistral", "", 4096, 1 },
+        { "mixtral", "", 0, 1 },
+        { "mixtral", ",\"sliding_window\":512", 512, 1 },
+        { "mistral", ",\"sliding_window\":\"4096\"", 0, 0 },
+        { "mistral", ",\"sliding_window\":-1", 0, 0 },
+    };
+    const char *dir = make_dir("davros_st_mistral");
+    write_shard(dir, "model.safetensors", 0, 11, "BF16");
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char cfg[1024], msg[160];
+        const char *at = strstr(k_config, "\"llama\"");
+        const char *end = strrchr(k_config, '}');
+        snprintf(cfg, sizeof(cfg), "%.*s\"%s\"%.*s%s}", (int)(at - k_config), k_config,
+                 cases[i].type, (int)(end - at - 7), at + 7, cases[i].extra);
+        write_text(dir, "config.json", cfg);
+        SrcModel *m = NULL;
+        TernaryError e = src_model_open(&m, dir);
+        snprintf(msg, sizeof(msg), "%s%s: %s", cases[i].type, cases[i].extra,
+                 cases[i].ok ? "opens" : "refused");
+        TEST_ASSERT(cases[i].ok ? e == TN_OK : e != TN_OK && !m, msg);
+        if (!m) continue;
+        const GGUFHeader *h = src_model_header(m);
+        const int has = gguf_meta_find(h, "llama.attention.sliding_window") != NULL;
+        snprintf(msg, sizeof(msg), "%s%s: window %u", cases[i].type, cases[i].extra,
+                 cases[i].want);
+        TEST_ASSERT(has == (cases[i].want != 0) &&
+                        gguf_meta_u32(h, "llama.attention.sliding_window", 0) == cases[i].want,
+                    msg);
+        src_model_close(m);
+    }
+}
+
 /* attn_q of 1 head of 4 rows: GGUF row 2i+j is HF row j*2+i, i.e. HF rows
  * [0,1,2,3] become [0,2,1,3]. */
 static void test_llama_permute(void) {
@@ -1095,6 +1138,7 @@ int main(void) {
     RUN_TEST(test_hostile_headers);
     RUN_TEST(test_hf_directory);
     RUN_TEST(test_llama_permute);
+    RUN_TEST(test_mistral_sliding_window);
     RUN_TEST(test_shards);
     RUN_TEST(test_sentencepiece);
     RUN_TEST(test_gpt_oss_mxfp4);

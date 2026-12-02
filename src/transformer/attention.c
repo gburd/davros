@@ -95,7 +95,15 @@ typedef struct {
   int layer, pos, head_dim, kv_mul, n_kv_heads, max_seq;
   float inv_sqrt_head_dim;
   int use_tiled, tile;
+  int window;   /* the layer attends to its last `window` positions; 0 = all (Mistral v0.1) */
 } AttnHeadArgs;
+
+/* The first of valid_ctx attended positions a layer with a sliding window
+ * of `window` reads: the last `window` positions, the row's own included
+ * (llama.cpp masks p1 - p0 >= n_swa). */
+static inline int attn_window_start(int valid_ctx, int window) {
+  return window > 0 && valid_ctx > window ? valid_ctx - window : 0;
+}
 
 static void attn_one_head(const AttnHeadArgs *a, int h) {
   RunState *s = a->s;
@@ -109,14 +117,18 @@ static void attn_one_head(const AttnHeadArgs *a, int h) {
   /* Resolve which KV head this query head maps to (GQA) */
   int kv_h = h / a->kv_mul;
 
-  /* Number of valid context tokens to attend to */
+  /* Number of valid context tokens, and the first one a sliding-window
+   * layer reads */
   int valid_ctx = sw_valid_count(&s->sw, pos);
+  const int t0 = attn_window_start(valid_ctx, a->window);
 
-  /* Phase 27.3: single-pass tiled online-softmax kernel (opt-in; F32 KV only). */
+  /* Phase 27.3: single-pass tiled online-softmax kernel (opt-in; F32 KV
+   * only). It reads the last valid_ctx positions, so a window is a shorter
+   * count. */
   if (a->use_tiled && s->kv_type == KV_TYPE_F32 && !s->kv_table) {
     size_t slab = KV_CACHE_IDX(layer, kv_h, 0, 0, n_kv_heads, max_seq, head_dim);
     attn_head_tiled(s->xb + h * head_dim, q_head, &s->key_cache[slab],
-                    &s->value_cache[slab], head_dim, &s->sw, pos, valid_ctx,
+                    &s->value_cache[slab], head_dim, &s->sw, pos, valid_ctx - t0,
                     inv_sqrt_head_dim, a->tile);
     return;
   }
@@ -126,19 +138,19 @@ static void attn_one_head(const AttnHeadArgs *a, int h) {
 
   /* Step 5a: attention scores: score[t] = Q · K[t] / sqrt(head_dim), over
    * the logical history mapped to physical rows. */
-  for (int t = 0, n; t < valid_ctx; t += n) {
+  for (int t = t0, n; t < valid_ctx; t += n) {
     size_t r = head_rows(s, layer, kv_h, n_kv_heads, pos, valid_ctx, t, &n);
     head_scores(s, q_head, r, n, head_dim, inv_sqrt_head_dim, att_scores + t);
   }
 
-  /* Step 5b: Softmax over attention scores [0..valid_ctx-1] */
-  tn_softmax(att_scores, valid_ctx);
+  /* Step 5b: Softmax over attention scores [t0..valid_ctx-1] */
+  tn_softmax(att_scores + t0, valid_ctx - t0);
 
   /* Step 5c: weighted sum of the value rows (the same rows as Step 5a) ->
    * s->xb[h * head_dim .. (h+1)*head_dim) */
   float *out_head = s->xb + h * head_dim;
   memset(out_head, 0, head_dim * sizeof(float));
-  for (int t = 0, n; t < valid_ctx; t += n) {
+  for (int t = t0, n; t < valid_ctx; t += n) {
     size_t r = head_rows(s, layer, kv_h, n_kv_heads, pos, valid_ctx, t, &n);
     head_values(s, out_head, att_scores + t, r, n, head_dim);
   }
@@ -335,7 +347,8 @@ void attention_forward(RunState *s, const TransformerWeights *w,
   {
     AttnHeadArgs ha = { s, layer, pos, head_dim, kv_mul, n_kv_heads, max_seq,
                         inv_sqrt_head_dim, attn_kernel_get() == ATTN_KERNEL_TILED,
-                        attn_tile_get() };
+                        attn_tile_get(),
+                        config_layer_is_swa(cfg, layer) ? cfg->swa_window : 0 };
     /* Phase 27: heads are independent (own score row in s->att, own output
      * slice of s->xb) — spread them over the pool once the context is long
      * enough for the dispatch to pay off (--attn-parallel-min-ctx). */
@@ -419,6 +432,7 @@ typedef struct {
   SpecBatchScratch *sb;
   int layer, n_tokens, dim, head_dim, kv_mul, n_kv_heads;
   float inv_sqrt_head_dim;
+  int window;   /* as AttnHeadArgs.window */
 } RowsHeadArgs;
 
 static void rows_one_head(const RowsHeadArgs *a, int h) {
@@ -431,16 +445,17 @@ static void rows_one_head(const RowsHeadArgs *a, int h) {
     const float *q_head = a->sb->q + (size_t)k * a->dim + h * head_dim;
     float *out_head = a->sb->xb + (size_t)k * a->dim + h * head_dim;
     int valid_ctx = sw_valid_count(&s->sw, tok_pos);
+    const int t0 = attn_window_start(valid_ctx, a->window);
     float *att_scores = s->att + h * max_seq;
 
-    for (int t = 0, n; t < valid_ctx; t += n) {
+    for (int t = t0, n; t < valid_ctx; t += n) {
       size_t r = head_rows(s, layer, kv_h, n_kv_heads, tok_pos, valid_ctx, t, &n);
       head_scores(s, q_head, r, n, head_dim, a->inv_sqrt_head_dim, att_scores + t);
     }
-    tn_softmax(att_scores, valid_ctx);
+    tn_softmax(att_scores + t0, valid_ctx - t0);
 
     memset(out_head, 0, head_dim * sizeof(float));
-    for (int t = 0, n; t < valid_ctx; t += n) {
+    for (int t = t0, n; t < valid_ctx; t += n) {
       size_t r = head_rows(s, layer, kv_h, n_kv_heads, tok_pos, valid_ctx, t, &n);
       head_values(s, out_head, att_scores + t, r, n, head_dim);
     }
@@ -768,7 +783,8 @@ static TernaryError attention_forward_rows(RunState *const *states, const int *p
      * every row's output, and walks the rows in order, so rows that share a
      * state (a prefill chunk) never touch the same score row at once. */
     RowsHeadArgs ra = { states, pos_arr, sb, layer, n_tokens, dim, head_dim, kv_mul,
-                        n_kv_heads, 1.0f / sqrtf((float)head_dim) };
+                        n_kv_heads, 1.0f / sqrtf((float)head_dim),
+                        config_layer_is_swa(cfg, layer) ? cfg->swa_window : 0 };
     int work = 0;
     for (int k = 0; k < n_tokens; k++) work += sw_valid_count(&states[k]->sw, pos_arr[k]);
     int min_ctx = attn_parallel_min_ctx_get();

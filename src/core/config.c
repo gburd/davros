@@ -63,4 +63,7 @@ void config_print(const Config *cfg) {
     printf("  rope_theta: %.1f\n", cfg->rope_theta);
     printf("  head_dim:   %d\n", config_head_dim(cfg));
     printf("  kv_dim:     %d\n", config_kv_dim(cfg));
+    if (cfg->swa_window > 0)
+        printf("  sliding window: %d positions%s\n", cfg->swa_window,
+               cfg->swa_pattern > 0 ? "" : ", every layer");
 }

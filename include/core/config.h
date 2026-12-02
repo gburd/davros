@@ -45,7 +45,8 @@ typedef struct {
     float final_softcap;     /* logits -> c * tanh(l / c); 0 = none */
     float attn_scale;        /* query scale; 0 = 1 / sqrt(head_dim) */
     int   swa_window;        /* sliding-window layers see the last swa_window positions */
-    int   swa_pattern;       /* layer l is sliding when l % swa_pattern < swa_pattern - 1 */
+    int   swa_pattern;       /* layer l is sliding when l % swa_pattern < swa_pattern - 1;
+                                0 = every layer (Mistral v0.1) */
     float rope_theta_swa;    /* RoPE base of the sliding layers (no scaling there) */
     /* Phi-3 (2026-11-20). */
     int   rope_dim;          /* rotated dims per head (partial rotary); 0 = the whole head */
@@ -79,10 +80,11 @@ static inline int config_layer_is_nope(const Config *cfg, int l) {
     return cfg->nope_step > 0 && (l + 1) % cfg->nope_step == 0;
 }
 
-/* True when layer l attends over a sliding window (cfg->swa_window > 0). */
+/* True when layer l attends over a sliding window (cfg->swa_window > 0): a
+ * pattern of 0 slides every layer, as llama.cpp's set_swa_pattern(0). */
 static inline int config_layer_is_swa(const Config *cfg, int l) {
     if (cfg->swa_window <= 0) return 0;
-    return cfg->swa_pattern > 0 && l % cfg->swa_pattern < cfg->swa_pattern - 1;
+    return cfg->swa_pattern <= 0 || l % cfg->swa_pattern < cfg->swa_pattern - 1;
 }
 
 /**

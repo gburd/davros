@@ -159,6 +159,10 @@ void kv_disk_model(KvDiskModel *m, const Config *cfg, uint64_t weights_id, uint6
                             cfg->rope_factors_long && cfg->seq_len > cfg->rope_orig_ctx_len };
     h = hash_bytes(h, rf, sizeof(rf));
     h = hash_bytes(h, ri, sizeof(ri));
+    /* A window changes every later layer's K and V past it (a Mistral
+     * directory read before the window was applied kept its file id).
+     * Hashed only when set: the keys of models without one stay. */
+    if (cfg->swa_window > 0) h = hash_bytes(h, &cfg->swa_window, sizeof(cfg->swa_window));
     h = hash_floats(h, cfg->rope_freq_factors, cfg->rope_n_freq_factors);
     h = hash_bytes(h, &extra, sizeof(extra));
     m->key = hash_fin(h);

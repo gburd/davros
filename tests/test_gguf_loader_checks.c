@@ -14,11 +14,14 @@
 #include "core/run_state.h"
 #include "math/rope.h"
 #include "transformer/forward.h"
+#include "transformer/attn_tiled.h"
 #include "transformer/moe_ffn.h"
 #include "transformer/qwen3moe_attention.h"
 #include "transformer/qwen35_attention.h"
 #include "transformer/moe_router.h"
 #include "transformer/nemotron_h.h"
+#include "kv_cache/kv_pool.h"
+#include "kv_cache/kv_quant_ops.h"
 #include "kv_cache/kv_strategy.h"
 #include "kv_cache/sliding_window.h"
 #include "speculative/spec_scratch.h"
@@ -782,8 +785,10 @@ static void ref_moe_ffn(GGUFHeader *h, const float *xb, float *out) {
 /* Scalar llama forward (NORM rope, theta 10000, no output.weight -> tied
  * BF16 head, F32 embedding lookup) for a 1-layer model with head width hd,
  * dense or Mixtral FFN; returns logits of the last of n_pos tokens 1, 2, ... */
+static int g_ref_window = 0;   /* > 0: each position attends to its last g_ref_window */
+
 static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
-    enum { MAXP = 4 };
+    enum { MAXP = 6 };
     const int qw = H * hd, kw = KVH * hd;
     float kc[MAXP][KVH * 16], vc[MAXP][KVH * 16];
     float x[DMAX], xb[DMAX], q[H * 16], o[H * 16], ffa[FF], ffb[FF], tmp[DMAX];
@@ -806,16 +811,17 @@ static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
         for (int hh = 0; hh < H; hh++) {
             int kh = hh / (H / KVH);
             float att[MAXP], mx = -1e30f, sum = 0.0f;
-            for (int t = 0; t <= pos; t++) {
+            const int t0 = g_ref_window > 0 && pos >= g_ref_window ? pos - g_ref_window + 1 : 0;
+            for (int t = t0; t <= pos; t++) {
                 float sc = 0.0f;
                 for (int i = 0; i < hd; i++) sc += q[hh * hd + i] * kc[t][kh * hd + i];
                 att[t] = sc / sqrtf((float)hd);
                 if (att[t] > mx) mx = att[t];
             }
-            for (int t = 0; t <= pos; t++) { att[t] = expf(att[t] - mx); sum += att[t]; }
+            for (int t = t0; t <= pos; t++) { att[t] = expf(att[t] - mx); sum += att[t]; }
             for (int i = 0; i < hd; i++) {
                 float acc = 0.0f;
-                for (int t = 0; t <= pos; t++) acc += att[t] / sum * vc[t][kh * hd + i];
+                for (int t = t0; t <= pos; t++) acc += att[t] / sum * vc[t][kh * hd + i];
                 o[hh * hd + i] = acc;
             }
         }
@@ -1532,6 +1538,90 @@ static void test_key_length_head_matches_reference(void) {
     int ran;
     float d = forward_vs_ref(build_llama("llama", 8), 8, 3, &ran);
     TEST_ASSERT(ran && d < 1e-4f, "key_length head width (8 != 8/2) matches the scalar reference");
+}
+
+/* Mistral 7B v0.1's sliding window (attention.sliding_window on a llama
+ * file): every layer attends to its last 2 positions, one token at a time
+ * (standard and tiled kernels) and as a batched prefill, against the
+ * scalar reference; full attention differs from it at 5 positions. */
+static void test_llama_sliding_window(void) {
+    enum { NP = 5 };
+    GGUFHeader *h = build_llama("llama", 0);
+    meta_arch_u32(h, "attention.sliding_window", 2);
+    Loaded L;
+    TEST_ASSERT(load(h, &L) == TN_OK && L.cfg.swa_window == 2 && config_layer_is_swa(&L.cfg, 0),
+                "llama attention.sliding_window: every layer slides");
+    float ref[V], full[V], maxr = 0.0f, dfull = 0.0f;
+    g_ref_window = 2;
+    ref_forward(h, D / H, NP, ref);
+    g_ref_window = 0;
+    ref_forward(h, D / H, NP, full);
+    for (int v = 0; v < V; v++) {
+        maxr = fmaxf(maxr, fabsf(ref[v]));
+        dfull = fmaxf(dfull, fabsf(full[v] - ref[v]));
+    }
+    TEST_ASSERT(dfull > 1e-3f * maxr, "the window changes the reference's logits");
+    L.cfg.seq_len = 8;
+    for (int tiled = 0; tiled < 2; tiled++) {
+        attn_kernel_configure(tiled ? ATTN_KERNEL_TILED : ATTN_KERNEL_STANDARD, 0, D / H);
+        RunState s;
+        float d = INFINITY;
+        if (run_state_alloc_model(&s, &L.cfg, &L.mc, L.cfg.seq_len) == TN_OK) {
+            float *lg = NULL;
+            for (int pos = 0; pos < NP; pos++)
+                lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+            d = 0.0f;
+            for (int v = 0; lg && v < V; v++) d = fmaxf(d, fabsf(lg[v] - ref[v]));
+            if (!lg) d = INFINITY;
+            run_state_free_model(&s, &L.cfg, &L.mc);
+        }
+        TEST_ASSERT(d < 1e-4f * maxr, tiled ? "windowed decode (tiled) matches the reference"
+                                            : "windowed decode matches the reference");
+    }
+    attn_kernel_configure(ATTN_KERNEL_STANDARD, 0, D / H);
+    /* The same decode with its KV in a paged pool (the batch core's), in
+     * blocks of 2 out of order, so the window starts mid-table. */
+    {
+        KvPool pool;
+        static const int tab[4] = { 3, 0, 2, 1 };
+        RunState s;
+        float d = INFINITY;
+        if (kv_pool_create(&pool, &L.cfg, &(KvPoolSpec){ 0, 4, 2, KV_TYPE_F32, NULL }) == TN_OK) {
+            if (run_state_alloc_ex(&s, &L.cfg, L.cfg.seq_len, true) == TN_OK) {
+                sw_init(&s.sw, L.cfg.seq_len, 0);
+                kv_pool_attach(&pool, &s, tab);
+                float *lg = NULL;
+                for (int pos = 0; pos < NP; pos++)
+                    lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+                d = 0.0f;
+                for (int v = 0; lg && v < V; v++) d = fmaxf(d, fabsf(lg[v] - ref[v]));
+                if (!lg) d = INFINITY;
+                run_state_free(&s);
+            }
+            kv_pool_free(&pool);
+        }
+        TEST_ASSERT(d < 1e-4f * maxr, "windowed decode on a paged KV pool matches the reference");
+    }
+    RunState s;
+    SpecBatchScratch sb;
+    memset(&sb, 0, sizeof(sb));
+    float d2 = INFINITY;
+    if (run_state_alloc_model(&s, &L.cfg, &L.mc, L.cfg.seq_len) == TN_OK &&
+        spec_batch_scratch_alloc(&sb, &L.cfg, NP) == TN_OK) {
+        int toks[NP] = { 1, 2, 3, 4, 5 }, pos[NP] = { 0, 1, 2, 3, 4 };
+        RunState *st[NP] = { &s, &s, &s, &s, &s };
+        unsigned char want[NP] = { 0, 0, 0, 0, 1 };
+        float lg[V];
+        if (transformer_forward_multi_ex(toks, pos, st, NP, want, &L.cfg, &L.w, &sb, &L.mc, NULL,
+                                         lg) == TN_OK) {
+            d2 = 0.0f;
+            for (int v = 0; v < V; v++) d2 = fmaxf(d2, fabsf(lg[v] - ref[v]));
+        }
+        run_state_free_model(&s, &L.cfg, &L.mc);
+    }
+    spec_batch_scratch_free(&sb);
+    TEST_ASSERT(d2 < 1e-4f * maxr, "windowed batched prefill matches the reference");
+    unload(&L, h);
 }
 
 static void test_head_mismatches_refused(void) {
@@ -3376,6 +3466,7 @@ int main(void) {
     RUN_TEST(test_llama4_unfused_expert_type_refused);
     RUN_TEST(test_llama4_refused_layer_fails_the_step);
     RUN_TEST(test_key_length_head_matches_reference);
+    RUN_TEST(test_llama_sliding_window);
     RUN_TEST(test_head_mismatches_refused);
     RUN_TEST(test_bad_kv_head_count_refused);
     RUN_TEST(test_wide_head_limits);

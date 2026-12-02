@@ -163,8 +163,12 @@ static int compare_headers(const GGUFHeader *a, const GGUFHeader *b) {
     }
     for (uint64_t i = 0; i < a->n_meta; i++)
         if (!key_ignored(a->meta[i].key) && !gguf_meta_find(b, a->meta[i].key)) {
-            printf("meta %s: only in A\n", a->meta[i].key);
-            bad = 1;
+            /* config.json's Mistral window, which llama.cpp's converter
+             * drops (hf_config.c meta_mistral_window): a known difference. */
+            const int window = !strcmp(a->meta[i].key, "llama.attention.sliding_window");
+            printf("meta %s: only in A%s\n", a->meta[i].key,
+                   window ? " (the converter drops Mistral's window)" : "");
+            if (!window) bad = 1;
         }
     for (uint64_t i = 0; i < b->n_tensors; i++) {
         const GGUFTensor *tb = &b->tensors[i];

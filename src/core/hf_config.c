@@ -735,6 +735,27 @@ static int meta_gpt_oss(SrcModel *m, const JsonValue *cfg) {
     return bad;
 }
 
+/* Mistral and Mixtral: config.json's sliding_window, which transformers
+ * applies to every layer (MistralConfig defaults it to 4096 when the key is
+ * absent, MixtralConfig to none; null is none for both). llama.cpp's
+ * converter writes no such key, so a Mistral 7B v0.1 directory's header has
+ * one key more than the GGUF llama.cpp makes of it. */
+static int meta_mistral_window(SrcModel *m, const JsonValue *cfg, const HfShape *s) {
+    const int mistral = strcmp(s->arch->model_type, "mistral") == 0;
+    if (!mistral && strcmp(s->arch->model_type, "mixtral") != 0) return 0;
+    const JsonValue *v = json_value_get(cfg, "sliding_window");
+    long win = v ? cfg_int(cfg, "sliding_window", 0) : (mistral ? 4096 : 0);
+    if (v && v->type != JV_NULL && v->type != JV_NUM) {
+        fprintf(stderr, "[hf] config.json: sliding_window must be a number or null\n");
+        return 1;
+    }
+    if (win < 0 || win > (1L << 30)) {
+        fprintf(stderr, "[hf] config.json: sliding_window %ld is out of range\n", win);
+        return 1;
+    }
+    return win > 0 ? src_meta_u32(m, "llama.attention.sliding_window", (uint32_t)win) : 0;
+}
+
 static TernaryError write_meta(SrcModel *m, const JsonValue *cfg, const HfShape *s,
                                const char *dir) {
     int bad = src_meta_str(m, "general.architecture", s->arch->arch);
@@ -748,6 +769,7 @@ static TernaryError write_meta(SrcModel *m, const JsonValue *cfg, const HfShape 
     if (fam == FAM_GEMMA2 || fam == FAM_GEMMA3) bad |= meta_gemma(m, cfg, s);
     if (fam == FAM_PHI3) bad |= meta_phi3(m, cfg, s);
     if (fam == FAM_GPT_OSS) bad |= meta_gpt_oss(m, cfg);
+    if (fam == FAM_DENSE) bad |= meta_mistral_window(m, cfg, s);
     return bad ? TN_ERR_INVALID_CONFIG : TN_OK;
 }
 

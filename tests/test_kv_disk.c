@@ -588,7 +588,10 @@ static void test_keys(void) {
     cfg.rope_layout = 0; cfg.rope_freq_scale = 0.5f;
     kv_disk_model(&m2, &cfg, 11, 0);
     TEST_ASSERT(m.key != m2.key, "the RoPE scaling changes the model key");
-    cfg.rope_freq_scale = 0;
+    cfg.rope_freq_scale = 0; cfg.swa_window = 4096;
+    kv_disk_model(&m2, &cfg, 11, 0);
+    TEST_ASSERT(m.key != m2.key, "a sliding window changes the model key");
+    cfg.swa_window = 0;
     kv_disk_model(&m2, &cfg, 12, 0);
     TEST_ASSERT(m.key != m2.key, "another file id changes the model key");
 
