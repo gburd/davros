@@ -312,12 +312,14 @@ static int tiled_case(int n, int d, int n_tokens, ThreadPool *tp, int f16) {
             want[(size_t)t * d + i] = tn_vec_dot(w32 + (size_t)i * n, x + (size_t)t * n, n);
     int same = memcmp(got, want, (size_t)n_tokens * d * sizeof(float)) == 0;
     /* And near a double-precision scalar sum, so the row path and the
-     * tiled one cannot agree on a wrong answer. */
+     * tiled one cannot agree on a wrong answer. The bound grows with n: a
+     * float sum's rounding does (the scalar tn_vec_dot over 7157 terms). */
+    const double tol = TOL * (n > 1000 ? n / 1000.0 : 1.0);
     for (int t = 0; same && t < n_tokens; t++)
         for (int i = 0; same && i < d; i++) {
             double ref = 0.0;
             for (int j = 0; j < n; j++) ref += (double)w32[(size_t)i * n + j] * x[(size_t)t * n + j];
-            same = fabs((double)got[(size_t)t * d + i] - ref) <= TOL * (fabs(ref) + 1.0);
+            same = fabs((double)got[(size_t)t * d + i] - ref) <= tol * (fabs(ref) + 1.0);
         }
     free(w16); free(w32); free(x); free(got); free(want);
     return same;
@@ -335,6 +337,14 @@ static void test_tiled_gemm_same_bits(void) {
         ok &= tiled_case(93, 12, 9, NULL, f16);   /* AVX-512: 16-lane loop, one 8-lane step, tail */
         ok &= tiled_case(40, 12, 9, tp, f16);
         ok &= tiled_case(700, 13, 37, tp, f16);   /* 33 tokens a block: two token blocks */
+        /* Past 4096 columns, panels of 1024 that carry the accumulators
+         * (2026-12-02; forced: these tokens fit any L3): a short last panel
+         * with the 8-lane step and the tail, and whole panels only. */
+        setenv("DAVROS_TEST_GEMM_PANELS", "1", 1);
+        ok &= tiled_case(4096 + 1000 + 13, 9, 10, tp, f16);
+        ok &= tiled_case(5 * 1024, 6, 8, NULL, f16);
+        unsetenv("DAVROS_TEST_GEMM_PANELS");
+        ok &= tiled_case(4096 + 1000 + 13, 9, 10, tp, f16);
     }
     TEST_ASSERT(ok, "F16/BF16/F32 batched matmul, any token count: same bits as tn_vec_dot per pair");
     /* The tiled kernel must have run, or the comparison proved nothing. */

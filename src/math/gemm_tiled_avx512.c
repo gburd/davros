@@ -22,26 +22,36 @@
 #  define GT_IN_REG(v) ((void)0)
 #endif
 
-/* One tile in vec_dot_avx512's order: a 16-lane chain reduced by
- * _mm512_reduce_add_ps, then at most one 8-lane step whose horizontal sum
- * is added even when the step does not run (as vec_dot_avx512 adds its
- * zero acc8), then the scalar tail. 12 accumulators + 3 loads + 1 of 32
- * zmm. w[] and x[] always hold GT_TM / GT_TN pointers. */
-static inline void gt_tile(float *out, size_t ld, const float *const w[GT_TM],
-                           const float *const x[GT_TN], int rm, int rn, int n) {
+/* One tile pass (GtTile) in vec_dot_avx512's order: a 16-lane chain
+ * reduced by _mm512_reduce_add_ps, then at most one 8-lane step whose
+ * horizontal sum is added even when the step does not run (as
+ * vec_dot_avx512 adds its zero acc8), then the scalar tail. 12
+ * accumulators + 3 loads + 1 of 32 zmm. tl->w and tl->x always hold GT_TM
+ * / GT_TN pointers. */
+static inline void gt_tile(float *out, size_t ld, const GtTile *tl) {
+    const float *const *w = tl->w, *const *x = tl->x;
+    const int n = tl->n, j1 = tl->j1, wc = tl->wcol;
     float r[GT_TN][GT_TM];
-    int j = 0;
+    int j = tl->j0;
     __m512 acc[GT_TN][GT_TM];
     for (int t = 0; t < GT_TN; t++)
-        for (int i = 0; i < GT_TM; i++) acc[t][i] = _mm512_setzero_ps();
-    for (; j + 15 < n; j += 16) {
+        for (int i = 0; i < GT_TM; i++)
+            acc[t][i] = tl->acc && j > 0 ? _mm512_loadu_ps(tl->acc + (t * GT_TM + i) * 16)
+                                         : _mm512_setzero_ps();
+    for (; j + 15 < j1; j += 16) {
         __m512 xv[GT_TN];
         for (int t = 0; t < GT_TN; t++) xv[t] = _mm512_loadu_ps(x[t] + j);
         for (int i = 0; i < GT_TM; i++) {
-            __m512 wv = _mm512_loadu_ps(w[i] + j);
+            __m512 wv = _mm512_loadu_ps(w[i] + (j - wc));
             GT_IN_REG(wv);
             for (int t = 0; t < GT_TN; t++) acc[t][i] = _mm512_fmadd_ps(wv, xv[t], acc[t][i]);
         }
+    }
+    if (j1 < n) {
+        for (int t = 0; t < GT_TN; t++)
+            for (int i = 0; i < GT_TM; i++)
+                _mm512_storeu_ps(tl->acc + (t * GT_TM + i) * 16, acc[t][i]);
+        return;
     }
     /* After the 16-lane loop at most one 8-lane step is left (n - j < 16). */
     const int j8 = j + 8 <= n ? j : -1;
@@ -51,16 +61,17 @@ static inline void gt_tile(float *out, size_t ld, const float *const w[GT_TM],
             r[t][i] = _mm512_reduce_add_ps(acc[t][i]);
             __m256 a8 = _mm256_setzero_ps();
             if (j8 >= 0)
-                a8 = _mm256_fmadd_ps(_mm256_loadu_ps(w[i] + j8), _mm256_loadu_ps(x[t] + j8), a8);
+                a8 = _mm256_fmadd_ps(_mm256_loadu_ps(w[i] + (j8 - wc)), _mm256_loadu_ps(x[t] + j8),
+                                     a8);
             const __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(a8), _mm256_extractf128_ps(a8, 1));
             const __m128 s2 = _mm_add_ps(s4, _mm_movehdup_ps(s4));
             r[t][i] += _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(s2, s2)));
         }
     /* The scalar tail, one element at a time as tn_vec_dot adds it. */
-    for (int t = 0; t < rn; t++)
-        for (int i = 0; i < rm; i++) {
+    for (int t = 0; t < tl->rn; t++)
+        for (int i = 0; i < tl->rm; i++) {
             float s = r[t][i];
-            for (int k = j; k < n; k++) s += w[i][k] * x[t][k];
+            for (int k = j; k < n; k++) s += w[i][k - wc] * x[t][k];
             out[(size_t)t * ld + i] = s;
         }
 }

@@ -1033,6 +1033,24 @@
   src/transformer/attention.c, Makefile, CMakeLists.txt, tests/test_batched_matmul.c,
   tests/test_forward_batch.c.
 
+### 2026-12-02: tiled F16/F32 GEMM over column panels (wip/w8-cpuk, ROADMAP 5.13)
+
+- What: the tiled GEMM's tile pass (`gt_tile`, AVX-512, AVX2, NEON) takes a `GtTile` with a column
+  range [j0, j1) and a carried-accumulator buffer; `gt_panels` (math/gemm_tiled_task.inc) runs a
+  row block's token blocks panel by panel, F16/BF16 panels converted per token block. gemm_tiled.c
+  `gt_shape`: panels of 1024 columns (`GT_PANEL`) when n > 4096 and the tokens' x exceeds 60% of
+  the L3 (`tn_cache_info`; `DAVROS_TEST_GEMM_PANELS` forces it), with 32-row blocks (128 KiB of a
+  panel) and 96 KiB token blocks. Panel bounds are multiples of 16, so each lane's chain runs in
+  one pass's order and the result keeps `tn_vec_dot`'s bits.
+- Why: ROADMAP 5.13 "blocking over n for rows wider than 8192": from n = 4096 a row block was 4
+  rows, so x streamed from memory once per 4 rows once it outgrew L3.
+- Measured: probe (/scratch/davros/w8-cpuk/probe/gemm_kb.c, c7i 8488C, 16 threads, F16, d 2048, 3
+  interleaved rounds): 2048 tokens n = 16384 282 -> 626 GFLOP/s, 28672 280 -> 647; 1024 tokens
+  n = 16384 581 -> 637; 512 tokens (x in L3, no panels) unchanged. Sweeps: panels of 512 or 2048
+  columns, or 192 KiB token blocks, were slower; panels with x in L3 cost up to 20%.
+- Affected: src/math/gemm_tiled.c, gemm_tiled_task.inc, gemm_tiled_avx2.c, gemm_tiled_avx512.c,
+  gemm_tiled_neon.c, include/math/gemm_tiled_kernels.h, tests/test_batched_matmul.c.
+
 ### 2026-12-02: NEON lane tiles for Q4_0 and Q5_0 prompt GEMMs (wip/w8-cpuk, ROADMAP 3.2)
 
 - What: the NEON dotprod lane tile of math/q8_0_act.c (`q8a_lane_tile_t`, 8 rows x 4 tokens
