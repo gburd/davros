@@ -26,11 +26,16 @@
  * bytes back. Every model load, unload and reclaim runs off the loop, on
  * the blocking pool or on main.
  *
+ * Each served model has its own LoRA adapters (LoraRegistry of its
+ * shape): POST /v1/lora/load {"model": "<served>", ...} loads one from
+ * --lora-dir for it, and a request to it names one with "lora" (or
+ * "model": "<served>:<adapter>").
+ *
  * Limits, each refused with a clear message: the model must be one the
  * batch core serves (batch_core_supported) and runs on the CPU, with
  * --parallel 2 or more; requests to it run batched only (no best_of,
- * mcts, images or echo with logprobs) and without LoRA adapters,
- * steering or draft models.
+ * mcts, images or echo with logprobs) and without steering or draft
+ * models.
  */
 
 #include "api/api_server.h"
@@ -53,6 +58,7 @@ typedef struct {
     Tokenizer                *tok;
     EngineShared             *engine;
     const char               *id;     /* the name requests use (the primary's model id) */
+    LoraRegistry             *loras;  /* the model's adapters (its own shape) */
 } ModelView;
 
 /* The registry's loader for ctx (ud = ctx). The memory cost a load reports
@@ -61,6 +67,11 @@ ModelLoaderOps served_model_ops(ApiContext *ctx);
 
 /* The view of the model a registry entry holds. */
 ModelView served_model_view(const ModelEntry *e);
+
+/* The adapters of the served model called name, with a reference to it
+ * in *ref (release with model_registry_release), or NULL when no served
+ * model has that name. */
+LoraRegistry *served_model_loras(ApiContext *ctx, const char *name, ModelEntry **ref);
 
 /* Starts the model's engine under the app's supervisor. From a proc on
  * the app's loop (xtc_sup_add_child awaits the supervisor). Returns 0, or

@@ -39,6 +39,7 @@ struct ServedModel {
     int           tok_ok;
     PrefixCache   cache;
     PromptStore   store;
+    LoraRegistry  loras;        /* its adapters, loaded at run time from --lora-dir */
     ThreadPool   *tp;
     EngineShared  sh;
     char          reg_name[MODEL_NAME_MAX + 32];   /* "model.<file>.<seq>" */
@@ -63,6 +64,7 @@ static void served_free(ServedModel *m) {
     threadpool_destroy(m->tp);
     prefix_cache_free(&m->cache);
     prompt_store_free(&m->store);
+    lora_registry_fini(&m->loras);   /* no request holds the model, so none holds an adapter */
     if (m->tok_ok) tokenizer_free(&m->tok);
     loaded_model_free(&m->lm);
     free(m);
@@ -103,7 +105,20 @@ static void *served_model_load(void *ud, const char *path, size_t *bytes, char *
         served_free(m);
         return NULL;
     }
-    /* Step 3: one batch core of --parallel slots on a pool of its own and a
+    /* Step 3: its adapters' registry, of its shape (none loaded yet). */
+    int q_dim, kv_dim;
+    lora_registry_shape(cfg, mc, &q_dim, &kv_dim);
+    if (lora_registry_init(&m->loras, cfg->dim, q_dim, kv_dim, cfg->hidden_dim,
+                           cfg->n_layers) != 0) {
+        snprintf(why, why_cap, "%s: could not set up its LoRA adapters", path);
+        served_free(m);
+        return NULL;
+    }
+    m->loras.max = ctx->loras.max;
+    if (mc->is_nemotron_h)
+        lora_registry_refuse(&m->loras,
+                             "LoRA adapters are not supported for nemotron_h_moe models yet");
+    /* Step 4: one batch core of --parallel slots on a pool of its own and a
      * device thread. */
     int slots = ctx->server_config.parallel;
     int rows = ctx->server_config.parallel_batch > slots ? ctx->server_config.parallel_batch : slots;
@@ -141,7 +156,7 @@ static void *served_model_load(void *ud, const char *path, size_t *bytes, char *
         served_free(m);
         return NULL;
     }
-    /* Step 4: the engine's shared state, as start_engines sets an extra
+    /* Step 5: the engine's shared state, as start_engines sets an extra
      * engine's. */
     EngineShared *sh = &m->sh;
     /* The last path part, trailing slashes dropped ("dir/" names dir). */
@@ -258,8 +273,15 @@ ModelLoaderOps served_model_ops(ApiContext *ctx) {
 ModelView served_model_view(const ModelEntry *e) {
     const ServedModel *m = (const ServedModel *)model_registry_model(e);
     ModelView v = { &m->lm.config, &m->lm.weights, &m->lm.moe_config, (Tokenizer *)&m->tok,
-                    (EngineShared *)&m->sh, model_registry_entry_name(e) };
+                    (EngineShared *)&m->sh, model_registry_entry_name(e),
+                    (LoraRegistry *)&m->loras };
     return v;
+}
+
+LoraRegistry *served_model_loras(ApiContext *ctx, const char *name, ModelEntry **ref) {
+    *ref = ctx->models_on && name && name[0] ? model_registry_acquire(&ctx->models, name) : NULL;
+    if (!*ref) return NULL;
+    return &((ServedModel *)model_registry_model(*ref))->loras;
 }
 
 int served_model_start(ApiContext *ctx, const ModelEntry *e) {
@@ -439,9 +461,21 @@ void served_models_list(ApiContext *ctx, JsonBuf *jb) {
             ModelView v = served_model_view(e);
             jb_raw(jb, ","); jb_key(jb, "context_length"); jb_int(jb, v.cfg->seq_len);
             jb_raw(jb, ","); jb_key(jb, "vocab_size"); jb_int(jb, v.cfg->vocab_size);
-            model_registry_release(e);
         }
         jb_raw(jb, "}");
+        /* Its adapters, as "<model>:<adapter>" (a bare adapter name runs
+         * on the primary). */
+        char lname[LORA_NAME_MAX], id[MODEL_NAME_MAX + LORA_NAME_MAX];
+        for (int j = 0; e && lora_registry_name(&((ServedModel *)model_registry_model(e))->loras, j,
+                                                lname, sizeof(lname), NULL, NULL) == 0; j++) {
+            snprintf(id, sizeof(id), "%.127s:%.63s", info[i].name, lname);
+            jb_raw(jb, ",{"); jb_key(jb, "id"); jb_str(jb, id);
+            jb_raw(jb, ","); jb_key(jb, "object"); jb_str(jb, "model");
+            jb_raw(jb, ","); jb_key(jb, "owned_by"); jb_str(jb, "davros");
+            jb_raw(jb, ","); jb_key(jb, "parent"); jb_str(jb, info[i].name);
+            jb_raw(jb, "}");
+        }
+        model_registry_release(e);
     }
 }
 

@@ -462,8 +462,9 @@ void print_usage(const char *prog_name) {
            CLI_MAX_SERVED_MODELS);
     printf("                      directory under name, on its own CPU engine of\n");
     printf("                      --parallel slots (2 or more); never unloaded. Batched\n");
-    printf("                      requests only: no best_of, mcts, images, LoRA or\n");
-    printf("                      steering on it.\n");
+    printf("                      requests only: no best_of, mcts, images or steering on\n");
+    printf("                      it. Its LoRA adapters load from --lora-dir with\n");
+    printf("                      POST /v1/lora/load {\"model\": \"<name>\", ...}.\n");
     printf("  --models-dir <dir>  A request for \"model\": \"<name>\" loads <dir>/<name>.gguf\n");
     printf("                      (else the HF directory <dir>/<name>/) on first use;\n");
     printf("                      POST /v1/models/load {\"name\",\"path\"?, \"replace\"?}\n");

@@ -12,26 +12,34 @@
  * adapter, if any: OpenAI clients send whatever model string they were
  * configured with. A "lora" name that is not loaded is a 404.
  *
- * POST /v1/lora/load   {"name": "...", "path": "<file>"}: loads a .lora.bin
- *                      file from --lora-dir (a bare file name: no '/', no
- *                      ".."); 403 without --lora-dir. Runs on the blocking
- *                      pool (the file can be large).
- * POST /v1/lora/unload {"name": "..."}: requests running it finish with it.
- *                      Adapters loaded at startup (--lora) stay: 409.
+ * POST /v1/lora/load   {"name": "...", "path": "<file>", "model"?}: loads a
+ *                      .lora.bin file from --lora-dir (a bare file name: no
+ *                      '/', no ".."); 403 without --lora-dir. Runs on the
+ *                      blocking pool (the file can be large). "model"
+ *                      names a served model (api/served_model.h) to load
+ *                      it for; absent or the primary's id: the primary.
+ *                      Another name is a 404.
+ * POST /v1/lora/unload {"name": "...", "model"?}: requests running it
+ *                      finish with it. Adapters loaded at startup (--lora)
+ *                      stay: 409.
  * --lora-max N caps the adapters loaded at once (startup and run time); a
  * load past it answers 409. Every file comes from --lora-dir, which the
  * operator fills, so N times the largest file there bounds the memory.
- * GET  /v1/lora        {"object":"list","data":[{"id","default","sha256"}...]}:
- *                      sha256 is the file's, what KV caches key the adapter by
+ * GET  /v1/lora        {"object":"list","data":[{"id","model","default",
+ *                      "sha256"}...]}: model is the one the adapter runs
+ *                      on; sha256 is the file's, what KV caches key the
+ *                      adapter by. A served model's adapters go when it
+ *                      is unloaded.
  */
 
 #include "api/api_server.h"
 #include "api/chat_request.h"
 
-/* The adapter req runs: *out gets a reference (NULL: the base model) the
+/* The adapter req runs on the model whose adapters r holds and whose id
+ * requests name it by: *out gets a reference (NULL: the base model) the
  * caller releases with lora_registry_release. Returns 0, or 404 with *why. */
-int api_lora_resolve(ApiContext *ctx, const ChatRequest *req, const LoRAWeights **out,
-                     const char **why);
+int api_lora_resolve(LoraRegistry *r, const char *model_id, const ChatRequest *req,
+                     const LoRAWeights **out, const char **why);
 
 /* The endpoints: a heap JSON body (caller frees), *status set. */
 char *api_lora_load(ApiContext *ctx, const char *body, int *status);

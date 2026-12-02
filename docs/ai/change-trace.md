@@ -458,6 +458,24 @@
   with no exposition scale (only a histogram has one): draft gap
   `/scratch/davros/w8-xtc8/libxtc-gap-1.md`.
 
+### 2026-12-02: LoRA adapters on served models (wip/w8-api8, ROADMAP 3.14)
+
+- What: each served model (api/served_model.c) has a `LoraRegistry` of its own shape
+  (`lora_registry_shape`, moved from cli/main.c), freed with the model. `ModelView.loras` is
+  the registry the request's model uses; `api_lora_resolve` takes the registry and the model's
+  id. `POST /v1/lora/load` and `/unload` take an optional `"model"` (absent or the primary's id:
+  the primary; another unknown name: 404); `GET /v1/lora` lists every model's adapters with
+  `"model"`; `/v1/models` lists `<served>:<adapter>`; `chat_job_model` maps
+  `"<served>:<adapter>"` to the served model.
+- Why: ROADMAP 3.14's scope line ("CPU, batched only; no LoRA ..."). The batch core already
+  runs a per-job adapter (`active_lora`), so only the API side was missing.
+- Scope: adapters come from `--lora-dir` only (no `--lora` per served model at startup); a
+  served model's adapters go when it is unloaded or swapped. `--lora-max` caps each model's
+  adapters separately. Device placement, steering, drafts, best_of/mcts and images on served
+  models stay open.
+- Tests: e2e_models section 1b (3 checks): load for a served model, its text changes by
+  `"lora"` and by `"second:sa"`, the primary has no such adapter, unload removes it.
+
 ### 2026-12-02: KV events without the paged cache, and medium GPU (wip/w8-api8, ROADMAP 3.25)
 
 - What: `kv_cache/kv_records` describes prefix records (tokens + KvKey) as chains of full

@@ -73,6 +73,12 @@ static int find(const LoraTable *t, const char *name) {
     return -1;
 }
 
+void lora_registry_shape(const Config *p, const MoEConfig *mc, int *q_dim, int *kv_dim) {
+    int lhd = (mc && mc->has_qk_norm && mc->attn_head_dim > 0) ? mc->attn_head_dim : 0;
+    *q_dim = lhd ? p->n_heads * lhd : p->dim;
+    *kv_dim = lhd ? p->n_kv_heads * lhd : config_kv_dim(p);
+}
+
 int lora_registry_init(LoraRegistry *r, int dim, int q_dim, int kv_dim, int hidden_dim,
                        int n_layers) {
     memset(r, 0, sizeof(*r));

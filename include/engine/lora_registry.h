@@ -35,7 +35,9 @@
  * thread or fiber.
  */
 
+#include "core/config.h"
 #include "core/lora.h"
+#include "core/moe_config.h"
 #include <stdatomic.h>
 #include <stddef.h>
 
@@ -53,6 +55,11 @@ typedef struct {
     int                max;    /* adapters loaded at once (--lora-max); 0: no cap */
     atomic_uintptr_t   refuse; /* const char *: why this server takes no adapter, or 0 */
 } LoraRegistry;
+
+/* The base model's LoRA shape: Qwen3 (QK-norm path) has head_dim from GGUF
+ * key_length, so its Q is n_heads*head_dim wide, not dim (Phase 19-B,
+ * 2026-10-19). */
+void lora_registry_shape(const Config *p, const MoEConfig *mc, int *q_dim, int *kv_dim);
 
 /* Sets the base model's shape; no adapters. Returns 0, or -1 when the
  * lock, the rcu domain or the empty table cannot be made. */

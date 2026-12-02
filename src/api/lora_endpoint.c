@@ -5,6 +5,7 @@
 #include "api/api_info.h"
 #include "api/json_fields.h"
 #include "api/json_write.h"
+#include "api/served_model.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,10 +31,9 @@ static char *ok_body(const char *name) {
     return jb_finish(&jb);
 }
 
-int api_lora_resolve(ApiContext *ctx, const ChatRequest *req, const LoRAWeights **out,
-                     const char **why) {
+int api_lora_resolve(LoraRegistry *r, const char *model_id, const ChatRequest *req,
+                     const LoRAWeights **out, const char **why) {
     *out = NULL;
-    LoraRegistry *r = &ctx->loras;
     /* Step 1: an explicit "lora" must exist. */
     if (req->lora[0]) {
         *out = lora_registry_acquire(r, req->lora);
@@ -44,7 +44,7 @@ int api_lora_resolve(ApiContext *ctx, const ChatRequest *req, const LoRAWeights 
     /* Step 2: "model": "<anything>:<name>" or "<name>". The served
      * model's own id is the base model (vLLM's rule), not the default. */
     const char *m = req->model;
-    if (strcmp(m, api_model_id(ctx)) == 0) return 0;
+    if (strcmp(m, model_id) == 0) return 0;
     const char *colon = strrchr(m, ':');
     if (colon && colon[1]) *out = lora_registry_acquire(r, colon + 1);
     if (!*out && m[0]) *out = lora_registry_acquire(r, m);
@@ -52,6 +52,27 @@ int api_lora_resolve(ApiContext *ctx, const ChatRequest *req, const LoRAWeights 
      * with) runs the default adapter, if any. */
     if (!*out) *out = lora_registry_acquire(r, NULL);
     return 0;
+}
+
+/* The registry a load, unload or list body's "model" names: absent, or
+ * the primary's id, is the primary's; a served model's name is that
+ * model's (*ref holds it: release with model_registry_release). NULL,
+ * with *out an error body and *status 404, for any other name. */
+static LoraRegistry *body_registry(ApiContext *ctx, const char *body, ModelEntry **ref, char **out,
+                                   int *status) {
+    *ref = NULL;
+    char *model = json_field_string(body, "model");
+    LoraRegistry *r = &ctx->loras;
+    if (model && model[0] && strcmp(model, api_model_id(ctx)) != 0) {
+        r = served_model_loras(ctx, model, ref);
+        if (!r) {
+            *status = 404;
+            *out = error_body("no model of that name is served (GET /v1/models lists them)",
+                              "not_found_error");
+        }
+    }
+    free(model);
+    return r;
 }
 
 /* A file name --lora-dir may serve: no directory parts. */
@@ -66,11 +87,14 @@ char *api_lora_load(ApiContext *ctx, const char *body, int *status) {
         *status = 403;
         return error_body("loading adapters at run time needs --lora-dir", "permission_error");
     }
+    ModelEntry *ref;
+    char *out = NULL;
+    LoraRegistry *r = body_registry(ctx, body, &ref, &out, status);
+    if (!r) return out;
     char *name = json_field_string(body, "name");
     char *file = json_field_string(body, "path");
     int replace = 0;
     (void)json_field_bool(body, "replace", &replace);
-    char *out = NULL;
     if (!name || !bare_name(file)) {
         *status = 400;
         out = error_body("expected {\"name\": \"...\", \"path\": \"<file in --lora-dir>\"}",
@@ -78,7 +102,7 @@ char *api_lora_load(ApiContext *ctx, const char *body, int *status) {
     } else {
         char path[4096], why[160];
         snprintf(path, sizeof(path), "%s/%s", dir, file);
-        int rc = lora_registry_load(&ctx->loras, name, path, replace ? LORA_REG_REPLACE : 0, why,
+        int rc = lora_registry_load(r, name, path, replace ? LORA_REG_REPLACE : 0, why,
                                     sizeof(why));
         *status = rc == 0 ? 200 : rc == -3 || rc == -4 || rc == -5 ? 409 : rc == -6 ? 404
                 : rc == -7 ? 500 : 400;
@@ -86,13 +110,17 @@ char *api_lora_load(ApiContext *ctx, const char *body, int *status) {
     }
     free(name);
     free(file);
+    model_registry_release(ref);
     return out;
 }
 
 char *api_lora_unload(ApiContext *ctx, const char *body, int *status) {
+    ModelEntry *ref;
+    char *out = NULL;
+    LoraRegistry *r = body_registry(ctx, body, &ref, &out, status);
+    if (!r) return out;
     char *name = json_field_string(body, "name");
-    char *out;
-    int rc = name ? lora_registry_unload(&ctx->loras, name) : 0;
+    int rc = name ? lora_registry_unload(r, name) : 0;
     if (!name) {
         *status = 400;
         out = error_body("expected {\"name\": \"...\"}", "invalid_request_error");
@@ -107,24 +135,42 @@ char *api_lora_unload(ApiContext *ctx, const char *body, int *status) {
         out = ok_body(name);
     }
     free(name);
+    model_registry_release(ref);
     return out;
+}
+
+/* One entry per adapter in r, each naming model, the model it runs on;
+ * *n counts the entries written so far (for the commas). */
+static void list_registry(JsonBuf *jb, LoraRegistry *r, const char *model, int *n) {
+    char name[LORA_NAME_MAX], sha[65];
+    int def = 0;
+    for (int i = 0; lora_registry_name(r, i, name, sizeof(name), &def, sha) == 0; i++) {
+        if ((*n)++) jb_raw(jb, ",");
+        jb_raw(jb, "{\"id\":");
+        jb_str(jb, name);
+        jb_raw(jb, ",\"object\":\"lora\",\"model\":");
+        jb_str(jb, model);
+        jb_raw(jb, ",\"default\":");
+        jb_bool(jb, def);
+        jb_raw(jb, ",\"sha256\":");
+        jb_str(jb, sha);
+        jb_raw(jb, "}");
+    }
 }
 
 char *api_lora_list(ApiContext *ctx) {
     JsonBuf jb;
     jb_init(&jb);
     jb_raw(&jb, "{\"object\":\"list\",\"data\":[");
-    char name[LORA_NAME_MAX], sha[65];
-    int def = 0;
-    for (int i = 0; lora_registry_name(&ctx->loras, i, name, sizeof(name), &def, sha) == 0; i++) {
-        if (i) jb_raw(&jb, ",");
-        jb_raw(&jb, "{\"id\":");
-        jb_str(&jb, name);
-        jb_raw(&jb, ",\"object\":\"lora\",\"default\":");
-        jb_bool(&jb, def);
-        jb_raw(&jb, ",\"sha256\":");
-        jb_str(&jb, sha);
-        jb_raw(&jb, "}");
+    int n = 0;
+    list_registry(&jb, &ctx->loras, api_model_id(ctx), &n);
+    ModelInfo info[32];
+    int n_models = ctx->models_on ? model_registry_list(&ctx->models, info, 32) : 0;
+    for (int i = 0; i < n_models; i++) {
+        ModelEntry *ref;
+        LoraRegistry *r = served_model_loras(ctx, info[i].name, &ref);   /* NULL: unloaded since */
+        if (r) list_registry(&jb, r, info[i].name, &n);
+        model_registry_release(ref);
     }
     jb_raw(&jb, "]}");
     return jb_finish(&jb);

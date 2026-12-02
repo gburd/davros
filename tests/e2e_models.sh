@@ -159,6 +159,72 @@ q=$(run 1 "[[\"$want\",1]]" | $PY -c 'import json,sys; print(list(json.load(sys.
 [ "$p" = "HTTP 404" ] && [ "$q" = "$want" ] && pass "an unknown \"model\" is a 404; the primary's id runs the primary" \
     || fail "unknown model answered '$p', the primary's id '$q'"
 stop_server
+
+# 1b. LoRA on a served model: an adapter of the served model's shape loads
+#     from --lora-dir for it ("model" in /v1/lora/load), changes its text,
+#     and runs by "lora" or "<served>:<adapter>"; the primary refuses it.
+#     The adapter: rank 8 on down only, F16 values in [-0.2, 0.2), of the
+#     shape the server names for a wrong one; raw completions, so no
+#     template's reasoning hides the text.
+mkdir -p "$TMP/loras"
+start_server --serve-model "second=$TMP/dir/second.gguf" --lora-dir "$TMP/loras" || exit 1
+lora_load() {   # body [unload]: the status
+    curl -s -o "$TMP/ll.json" -w '%{http_code}' -X POST "$URL/v1/lora/${2:-load}" -d "$1"
+}
+mk_adapter() {   # n_layers dim q_dim kv_dim hidden_dim: sa.lora.bin of that shape
+    $PY - "$TMP/loras/sa.lora.bin" "$@" <<'PY'
+import random, struct, sys
+out = sys.argv[1]
+L, dim, q_dim, kv, hid = map(int, sys.argv[2:7])
+rank, mask = 8, 1 << 6
+rnd = random.Random(7)
+def blk(n): return struct.pack("<%de" % n, *[rnd.uniform(-0.2, 0.2) for _ in range(n)])
+with open(out, "wb") as f:
+    hdr = struct.pack("<IIiifiiiii", 0x41524F4C, 1, L, rank, 16.0, dim, hid, mask, kv, q_dim)
+    f.write(hdr + b"\0" * 24)
+    for _ in range(L): f.write(blk(rank * hid) + blk(dim * rank))   # down
+PY
+}
+# The served model's shape: a probe adapter of the wrong one is refused,
+# and the server log names the model's (lora_load_ex).
+mk_adapter 1 1 1 1 1
+lora_load '{"name":"probe","path":"sa.lora.bin","model":"second"}' > /dev/null
+SHAPE=$(grep -o 'model: n_layers=[0-9]* dim=[0-9]* q_dim=[0-9]* kv_dim=[0-9]* hidden_dim=[0-9]*' \
+    "$TMP/server.log" | tail -1 | grep -o '=[0-9]*' | tr -d = | tr '\n' ' ')
+# shellcheck disable=SC2086  # five numbers
+mk_adapter $SHAPE || fail "no adapter written (shape '$SHAPE')"
+c1=$(lora_load '{"name":"sa","path":"sa.lora.bin","model":"second"}')
+c2=$(lora_load '{"name":"sa","path":"sa.lora.bin","model":"nope"}')
+listed=$(curl -s "$URL/v1/lora" | $PY -c 'import json,sys
+print(" ".join(m["model"] + "/" + m["id"] for m in json.load(sys.stdin)["data"]))')
+ids=$(curl -s "$URL/v1/models" | $PY -c 'import json,sys
+print(" ".join(m["id"] for m in json.load(sys.stdin)["data"][1:]))')
+[ "$c1 $c2" = "200 404" ] && [ "$listed" = "second/sa" ] && [ "$ids" = "second second:sa" ] \
+    && pass "/v1/lora/load \"model\" loads an adapter for a served model (listed under it)" \
+    || fail "served-model adapter load: $c1 $c2 (want 200 404), /v1/lora '$listed'," \
+            "/v1/models '$ids'"
+chat() {   # model [extra]: the completion's text, or HTTP <code>
+    curl -s -w '\n%{http_code}' "$URL/v1/completions" -H "Content-Type: application/json" \
+        -d "{\"model\":\"$1\",\"prompt\":\"The animals that live in water are\",
+        \"max_tokens\":16,\"temperature\":0${2:-}}" | $PY -c 'import json,sys
+b, code = sys.stdin.read().rsplit("\n", 1)
+print(json.loads(b)["choices"][0]["text"] if code == "200" else "HTTP " + code)'
+}
+base=$(chat second) by_field=$(chat second ',"lora":"sa"') by_name=$(chat second:sa)
+[ -n "$base" ] && [ "${base#HTTP}" = "$base" ] && [ "$by_field" = "$by_name" ] \
+    && [ "${by_field#HTTP}" = "$by_field" ] && [ "$by_field" != "$base" ] \
+    && pass "the adapter changes the served model's text, by \"lora\" or \"second:sa\"" \
+    || fail "served adapter: base '${base:0:40}' lora '${by_field:0:40}' name '${by_name:0:40}'"
+P=$(curl -s "$URL/v1/models" | $PY -c 'import json,sys
+print(json.load(sys.stdin)["data"][0]["id"])')
+p=$(chat "$P" ',"lora":"sa"')
+u=$(lora_load '{"name":"sa","model":"second"}' unload)
+after=$(chat second ',"lora":"sa"')
+[ "$p" = "HTTP 404" ] && [ "$u" = 200 ] && [ "$after" = "HTTP 404" ] \
+    && pass "the primary has no such adapter (404); unload for the served model removes it" \
+    || fail "primary with the served adapter '$p' (want HTTP 404), unload $u, after '$after'"
+stop_server
+
 start_server || exit 1
 p=$(run 1 '[["gpt-4o",1]]' | $PY -c 'import json,sys; print(list(json.load(sys.stdin).values())[0].split("::")[0])')
 [ "$p" = "$want" ] && pass "a one-model server runs any \"model\" on --model ($p)" || fail "one-model server answered '$p'"

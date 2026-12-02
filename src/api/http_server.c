@@ -1523,7 +1523,7 @@ typedef struct {
 
 static void chat_job_free(EngineJob *job) {
     ChatJob *cj = (ChatJob *)job;
-    lora_registry_release(&cj->ctx->loras, cj->lora);
+    lora_registry_release(cj->mv.loras, cj->lora);   /* before mref: the registry is the model's */
     model_registry_release(cj->mref);
     grammar_ref_release(cj->grammar);
     free(cj->tools_json);
@@ -1791,7 +1791,8 @@ static int chat_job_steering(ChatJob *cj, const ApiContext *ctx, const char **wh
 /* The primary model as a ModelView: its id as the replies name it. */
 static ModelView primary_view(ApiContext *ctx) {
     ModelView v = { ctx->cfg, ctx->weights, ctx->moe_cfg, ctx->tok, &ctx->engine,
-                    ctx->server_config.model_id ? ctx->server_config.model_id : "local" };
+                    ctx->server_config.model_id ? ctx->server_config.model_id : "local",
+                    &ctx->loras };
     return v;
 }
 
@@ -1838,6 +1839,14 @@ static int chat_job_model(ChatJob *cj, const char **why) {
     cj->mv = primary_view(ctx);
     if (!ctx->models_on || !cj->req.model[0]) return 0;
     cj->mref = model_registry_acquire(&ctx->models, cj->req.model);
+    /* "<served>:<adapter>" runs that adapter on a served model already
+     * loaded (api_lora_resolve takes the adapter after the colon). */
+    const char *colon = strrchr(cj->req.model, ':');
+    if (!cj->mref && colon && colon != cj->req.model && colon[1]) {
+        char base[sizeof(cj->req.model)];
+        snprintf(base, sizeof(base), "%.*s", (int)(colon - cj->req.model), cj->req.model);
+        cj->mref = model_registry_acquire(&ctx->models, base);
+    }
     int st = 404;   /* the load's status: 404 (and 400, a name no file can have) = no such file */
     if (!cj->mref && ctx->models_dir) {
         NamedLoad nl = { ctx, cj->req.model, 500, "" };
@@ -1904,24 +1913,17 @@ static int chat_job_build(ChatJob *cj, const char **why) {
      * whatever the client sent, clamped to valid ranges. */
     request_params_resolve(req, &ctx->server_config.gen_defaults,
                            cj->mref ? cj->mv.cfg->seq_len : api_max_tokens_limit(ctx), &job->gp);
-    if (cj->mref) {
-        /* A served model runs no adapter, steering or draft rows (they are
-         * the primary's: their shapes and vectors are its own). */
-        if (req->lora[0]) {
-            *why = "LoRA adapters run on the primary model only";
-            cj->why_param = "lora";
-            return 400;
-        }
-        if (req->has_steering) {
-            *why = "steering runs on the primary model only";
-            cj->why_param = "steering";
-            return 400;
-        }
-    } else {
-        int lst = api_lora_resolve(ctx, req, &cj->lora, why);
-        if (lst) { cj->why_param = "lora"; return lst; }
-        job->gp.lora = cj->lora;
+    /* A served model runs no steering vectors (they are the primary's: their
+     * width and layers are its own). */
+    if (cj->mref && req->has_steering) {
+        *why = "steering runs on the primary model only";
+        cj->why_param = "steering";
+        return 400;
     }
+    const char *mid = cj->mref ? cj->mv.id : api_model_id(ctx);   /* /v1/models' id */
+    int lst = api_lora_resolve(cj->mv.loras, mid, req, &cj->lora, why);
+    if (lst) { cj->why_param = "lora"; return lst; }
+    job->gp.lora = cj->lora;
     /* Per-request templates only when the operator allows them. */
     if (!ctx->server_config.allow_request_template) job->gp.chat_template = NULL;
     /* Every piece comes framed (chat_out_pieces); logprobs per endpoint:

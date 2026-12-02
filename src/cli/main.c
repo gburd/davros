@@ -233,21 +233,12 @@ typedef struct {
 
 static int job_aborted(void *job) { return engine_job_cancelled((EngineJob *)job); }
 
-/* The base model's LoRA shape: Qwen3 (QK-norm path) has head_dim from GGUF
- * key_length, so its Q is n_heads*head_dim wide, not dim (Phase 19-B,
- * 2026-10-19). */
-static void lora_shape(const Config *p, const MoEConfig *mc, int *q_dim, int *kv_dim) {
-    int lhd = (mc->has_qk_norm && mc->attn_head_dim > 0) ? mc->attn_head_dim : 0;
-    *q_dim = lhd ? p->n_heads * lhd : p->dim;
-    *kv_dim = lhd ? p->n_kv_heads * lhd : config_kv_dim(p);
-}
-
 /* --server: the adapters requests pick from (multi-LoRA, ROADMAP 3.8). A
  * bare --lora path is the default adapter, named after its file; each
  * --lora name=path is loaded under its name. Returns 0, or -1 (said why). */
 static int server_loras(ApiContext *ctx, const CliArgs *a, const Config *p, const MoEConfig *mc) {
     int q_dim, kv_dim;
-    lora_shape(p, mc, &q_dim, &kv_dim);
+    lora_registry_shape(p, mc, &q_dim, &kv_dim);
     if (lora_registry_init(&ctx->loras, p->dim, q_dim, kv_dim, p->hidden_dim, p->n_layers) != 0) {
         fprintf(stderr, "Error: could not set up the LoRA adapters\n");
         return -1;
@@ -1280,7 +1271,7 @@ int main(int argc, char **argv) {
     /* --server loads its adapters into the API's registry (server_loras). */
     if (args.lora_path && !args.server_mode) {
         int l_q_dim, l_kv_dim;
-        lora_shape(&p, &mc, &l_q_dim, &l_kv_dim);
+        lora_registry_shape(&p, &mc, &l_q_dim, &l_kv_dim);
         if (lora_load_ex(&lora, args.lora_path, p.dim, l_q_dim, l_kv_dim, p.hidden_dim, p.n_layers) != TN_OK) {
             fprintf(stderr, "Error: failed to load --lora '%s'.\n", args.lora_path);
             if (draft_active) draft_model_free(&draft_model);
