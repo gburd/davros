@@ -4,12 +4,20 @@
  * accept exactly the strings the pattern matches whole (checked through
  * the grammar engine itself: gbnf_compile, then gbnf_state_accept and
  * gbnf_state_can_end), and each unsupported feature must be refused with
- * its name.
+ * its name. language_equals_python() checks whole languages: for each
+ * pattern of tests/assets/regex_lang/fullmatch.txt (tools/regex_lang_ref.py
+ * writes it from Python's re.fullmatch), every string over a small
+ * alphabet up to 6 to 8 characters.
  */
 #include "test_harness.h"
 #include "sampling/gbnf.h"
 #include "sampling/regex_gbnf.h"
 #include "api/grammar_ref.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 /* 1 when grammar g accepts the whole of s. */
 static int whole(const GbnfGrammar *g, const char *s) {
@@ -143,9 +151,101 @@ static void choices(void) {
     grammar_ref_release(nul);
 }
 
+/* One code point as UTF-8 into out; returns the bytes. */
+static int utf8_put(char *out, unsigned cp) {
+    if (cp < 0x80) { out[0] = (char)cp; return 1; }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | cp >> 6);
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    out[0] = (char)(0xE0 | cp >> 12);
+    out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[2] = (char)(0x80 | (cp & 0x3F));
+    return 3;
+}
+
+/* Pattern `pat`'s grammar against Python's answers: bit k of `bits` (hex,
+ * low bit first) is re.fullmatch on the k-th string over the alphabet
+ * (cps, n_cp code points), shorter strings first, each length in
+ * itertools.product order. Returns the mismatches (0: equal), printing
+ * the first. */
+static int hexval(char c) { return c <= '9' ? c - '0' : c - 'a' + 10; }
+
+static int lang_check(const char *pat, const unsigned *cps, int n_cp, int max_len,
+                      const char *bits) {
+    char err[256];
+    char *text = regex_to_gbnf(pat, err, sizeof(err));
+    GbnfGrammar *g = text ? gbnf_compile(text, err, sizeof(err)) : NULL;
+    free(text);
+    if (!g) { printf("    /%s/: %s\n", pat, err); return 1; }
+    int digit[8] = { 0 }, bad = 0;
+    long k = 0;
+    char s[64];
+    for (int len = 0; len <= max_len; len++) {
+        memset(digit, 0, sizeof(digit));
+        for (;;) {
+            int o = 0;
+            for (int i = 0; i < len; i++) o += utf8_put(s + o, cps[digit[i]]);
+            s[o] = '\0';
+            const int byte = hexval(bits[(k / 8) * 2]) * 16 + hexval(bits[(k / 8) * 2 + 1]);
+            const int want = byte >> (k % 8) & 1;
+            const int got = whole(g, s);
+            if (got != want && bad++ == 0)
+                printf("    /%s/ on \"%s\" (%d bytes): grammar %d, Python %d\n", pat, s, o, got,
+                       want);
+            k++;
+            int i = len - 1;   /* the next string of this length, last character fastest */
+            while (i >= 0 && ++digit[i] == n_cp) digit[i--] = 0;
+            if (i < 0) break;
+        }
+    }
+    gbnf_free(g);
+    return bad;
+}
+
+static void language_equals_python(void) {
+    FILE *f = fopen("tests/assets/regex_lang/fullmatch.txt", "rb");
+    TEST_ASSERT(f != NULL, "tests/assets/regex_lang/fullmatch.txt opens (run from the repo root)");
+    if (!f) return;
+    static char line[1 << 17];
+    int n_pat = 0;
+    long n_str = 0;
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\n")] = '\0';
+        char *alpha = line, *len = strchr(alpha, '\t');
+        char *bits = len ? strchr(len + 1, '\t') : NULL;
+        char *pat = bits ? strchr(bits + 1, '\t') : NULL;
+        TEST_ASSERT(pat != NULL, "a fullmatch.txt line has four fields");
+        if (!pat) break;
+        *len++ = *bits++ = *pat++ = '\0';
+        unsigned cps[8];
+        int n_cp = 0;
+        for (char *p = alpha; *p && n_cp < 8; n_cp++) {
+            cps[n_cp] = (unsigned)strtoul(p, &p, 16);
+            if (*p == ',') p++;
+        }
+        const int max_len = atoi(len);
+        char what[300];
+        const int bad = lang_check(pat, cps, n_cp, max_len, bits);
+        long count = 0, pw = 1;
+        for (int i = 0; i <= max_len; i++, pw *= n_cp) count += pw;
+        snprintf(what, sizeof(what),
+                 "/%s/ accepts exactly what re.fullmatch does (%ld strings, %d differ)", pat, count,
+                 bad);
+        TEST_ASSERT(bad == 0, what);
+        n_pat++;
+        n_str += count;
+    }
+    fclose(f);
+    printf("    %d patterns, %ld strings compared with Python's re.fullmatch\n", n_pat, n_str);
+    TEST_ASSERT(n_pat >= 50, "every pattern of fullmatch.txt ran");
+}
+
 int main(void) {
     printf("=== regex and choice as GBNF (sampling/regex_gbnf) ===\n");
     RUN_TEST(regex_matches);
+    RUN_TEST(language_equals_python);
     RUN_TEST(regex_refusals);
     RUN_TEST(choices);
     TEST_SUMMARY();

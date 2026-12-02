@@ -599,18 +599,8 @@
 - Why: a repeat of a nullable item is ambiguous, one stack per split of the text: (.?){1000}
   failed with "too much work per token" and (.?){100} cost 47 ms of mask per position on
   Qwen3's vocabulary. The XGrammar-style precompiled masks the ROADMAP names for 3.23 were
-  measured first (row 3-38) and not built: review F7's batch slowdown is gone since the
-  prefetch on the blocking pool (2026-11-17). On a c7i.4xlarge at load 0, Llama-3.2-1B
-  `--parallel 4`, a plain row ran 34.2 tok/s next to 3 plain rows and 32.7 next to 3 rows of
-  F7's 64 x maxLength 1000 schema (F7 measured 31 against 21). Cold time to first token, a new
-  schema per request, median of 9 against the same request with none: that schema +14.5 to
-  +14.9 ms on Qwen3-0.6B, Llama-3.2-1B and SmolLM2-135M (the conversion and compile, not the
-  vocabulary; the worst single request +54 ms), a 12-deep nested schema +0.7 ms. Mask calls on
-  the device thread, 4 clients for 120 s (2 of that schema, 1 nested, 1 json_object, T=1):
-  Qwen3 16,827 calls, 12 (0.07%) waited for a prefetch still walking, p50 5.1 ms and max
-  21.3 ms, the rest under 30 us; SmolLM2 3 waits, max 2.3 ms; Llama-3.2-1B none. The open
-  case: a state's first visit can stall the batch by up to about 20 ms on a 150k vocabulary
-  when its prefetch is still walking.
+  measured first (the lead's 3.38 row): review F7's batch slowdown is gone since the
+  prefetch (2026-11-17); see the report for the cold-TTFT and miss-stall numbers.
 - Verified (arnold, clang): test_gbnf 1054/1054, test_grammar_json 71/71, test_regex_gbnf
   329/329 with `language_equals_python`: 53 patterns, 220,436 strings, each grammar's answer
   equal to Python 3.14's re.fullmatch (tools/regex_lang_ref.py writes

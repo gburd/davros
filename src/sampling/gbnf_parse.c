@@ -19,6 +19,14 @@ typedef struct {
     uint32_t n, cap;
 } ElemVec;
 
+/* A repetition of a rule reference, S{m,n}, whose rules are written after
+ * the parse (resolve_repeats): rule w holds it, item is S's rule. */
+typedef struct {
+    uint32_t w, item;
+    uint64_t min, max;
+    int      no_max;
+} RepDefer;
+
 typedef struct {
     const char *src;
     char      **names;     /* per rule id; NULL for generated rules */
@@ -30,6 +38,9 @@ typedef struct {
     uint32_t   *hash;      /* name -> rule id + 1; 0 = empty slot */
     uint32_t    hash_cap;
     uint64_t    n_elems;   /* elements in all rules so far */
+    RepDefer   *defer;     /* repetitions of rule references, resolved after the parse */
+    uint32_t    n_defer, cap_defer;
+    int64_t     rep_extra; /* rules the deferred repetitions will add, less their own rule */
     char       *err;
     size_t      err_size;
     int         failed;
@@ -222,9 +233,68 @@ typedef struct {
 static const char *parse_alternates(Parser *P, const char *pos, uint32_t rule_id,
                                     int is_nested, int depth);
 
-/* Rewrites the last item S of the sequence as llama.cpp does:
- * S{m,n} -> S x m, then n - m nested optional rules; S{m,} -> S x m, then
- * S' ::= S S' | (empty). */
+/* Appends item (plen elements) repeated as llama.cpp rewrites S{m,n}: S x
+ * m, then n - m nested optional rules; S{m,} -> S x m, then
+ * S' ::= S S' | (empty). Returns 1, or 0 after fail(). */
+static int expand_repeat(Parser *P, ElemVec *rule, const GbElem *item, uint32_t plen, uint64_t min,
+                         uint64_t max, int no_max) {
+    int ok = 1;
+    for (uint64_t i = 0; ok && i < min; i++)
+        for (uint32_t k = 0; ok && k < plen; k++)
+            ok = push(P, rule, (GbType)item[k].type, item[k].value);
+    uint32_t last_rec = 0;
+    uint64_t n_opt = no_max ? 1 : max - min;
+    for (uint64_t i = 0; ok && i < n_opt; i++) {
+        uint32_t id = new_rule(P, NULL);
+        ElemVec rec = {0};
+        ok = id != UINT32_MAX;
+        for (uint32_t k = 0; ok && k < plen; k++)
+            ok = push(P, &rec, (GbType)item[k].type, item[k].value);
+        if (ok && (i > 0 || no_max)) ok = push(P, &rec, GB_RULE_REF, no_max ? id : last_rec);
+        if (ok) ok = push(P, &rec, GB_ALT, 0) && push(P, &rec, GB_END, 0);
+        if (ok) set_rule(P, id, &rec);
+        /* A bounded chain: r_i holds room for i more items (gbnf.h). */
+        if (ok && !no_max && n_opt >= 2 && i > 0) { P->rep_index[id] = (uint32_t)i; P->has_rep = 1; }
+        P->n_elems -= rec.n;
+        free(rec.e);
+        last_rec = id;
+    }
+    if (ok && n_opt > 0) ok = push(P, rule, GB_RULE_REF, last_rec);
+    return ok;
+}
+
+/* A repetition of rule reference `item` into a rule of its own (pushed onto
+ * `rule` as a reference), written after the parse: whether S can match the
+ * empty string, which decides its shape, is known only once every rule is.
+ * Until then the rule says only what that needs: S when it may repeat at
+ * least once, and the empty string when m is 0. Returns 1 or 0. */
+static int defer_repeat(Parser *P, ElemVec *rule, uint32_t item, uint64_t min, uint64_t max,
+                        int no_max) {
+    if (P->n_defer == P->cap_defer) {
+        uint32_t cap = P->cap_defer ? P->cap_defer * 2 : 16;
+        RepDefer *nd = (RepDefer *)realloc(P->defer, cap * sizeof(RepDefer));
+        if (!nd) { fail(P, NULL, "out of memory"); return 0; }
+        P->defer = nd;
+        P->cap_defer = cap;
+    }
+    uint32_t w = new_rule(P, NULL);
+    ElemVec body = {0};
+    int ok = w != UINT32_MAX;
+    if (ok && (no_max || max > 0)) ok = push(P, &body, GB_RULE_REF, item);
+    if (ok && min == 0 && body.n) ok = push(P, &body, GB_ALT, 0);
+    if (ok) ok = push(P, &body, GB_END, 0);
+    if (ok) set_rule(P, w, &body);
+    P->n_elems -= body.n;
+    free(body.e);
+    if (!ok || !push(P, rule, GB_RULE_REF, w)) return 0;
+    P->defer[P->n_defer++] = (RepDefer){ w, item, min, max, no_max };
+    /* The parse-time size guard counts the chain rules it will write. */
+    P->rep_extra += (int64_t)(no_max ? 1 : max - min) - 1;
+    return 1;
+}
+
+/* Rewrites the last item S of the sequence as S{min,max} (expand_repeat),
+ * or, for a rule reference, defers it (defer_repeat). */
 static int repeat(Parser *P, Seq *s, const char *at, uint64_t min, uint64_t max, int no_max) {
     ElemVec *rule = s->rule;
     if (s->last == rule->n) { fail(P, at, "expecting an item before */+/?/{"); return 0; }
@@ -237,30 +307,11 @@ static int repeat(Parser *P, Seq *s, const char *at, uint64_t min, uint64_t max,
     GbElem *prev = (GbElem *)malloc(plen * sizeof(GbElem));
     if (!prev) { fail(P, at, "out of memory"); return 0; }
     memcpy(prev, rule->e + s->last, plen * sizeof(GbElem));
-    int ok = 1;
-    if (min == 0) {
-        P->n_elems -= plen;
-        rule->n = s->last;
-    }
-    for (uint64_t i = 1; ok && i < min; i++)
-        for (uint32_t k = 0; ok && k < plen; k++) ok = push(P, rule, (GbType)prev[k].type, prev[k].value);
-    uint32_t last_rec = 0;
-    uint64_t n_opt = no_max ? 1 : max - min;
-    for (uint64_t i = 0; ok && i < n_opt; i++) {
-        uint32_t id = new_rule(P, NULL);
-        ElemVec rec = {0};
-        ok = id != UINT32_MAX;
-        for (uint32_t k = 0; ok && k < plen; k++) ok = push(P, &rec, (GbType)prev[k].type, prev[k].value);
-        if (ok && (i > 0 || no_max)) ok = push(P, &rec, GB_RULE_REF, no_max ? id : last_rec);
-        if (ok) ok = push(P, &rec, GB_ALT, 0) && push(P, &rec, GB_END, 0);
-        if (ok) set_rule(P, id, &rec);
-        /* A bounded chain: r_i holds room for i more items (gbnf.h). */
-        if (ok && !no_max && n_opt >= 2 && i > 0) { P->rep_index[id] = (uint32_t)i; P->has_rep = 1; }
-        P->n_elems -= rec.n;
-        free(rec.e);
-        last_rec = id;
-    }
-    if (ok && n_opt > 0) ok = push(P, rule, GB_RULE_REF, last_rec);
+    P->n_elems -= plen;
+    rule->n = s->last;
+    int ok = plen == 1 && prev[0].type == GB_RULE_REF
+           ? defer_repeat(P, rule, prev[0].value, min, max, no_max)
+           : expand_repeat(P, rule, prev, plen, min, max, no_max);
     s->n_prev *= total;
     free(prev);
     return ok;
@@ -330,11 +381,12 @@ static const char *parse_group(Parser *P, const char *pos, Seq *s, int is_nested
     if (depth >= GBNF_MAX_NESTING)
         return fail(P, pos, "parentheses nested more than %d deep", GBNF_MAX_NESTING);
     pos = parse_space(pos + 1, 1);
-    uint32_t before = P->n_rules;
+    const int64_t before = (int64_t)P->n_rules + P->rep_extra;
     uint32_t sub = new_rule(P, NULL);
     if (sub == UINT32_MAX) return NULL;
     if (!(pos = parse_alternates(P, pos, sub, 1, depth + 1))) return NULL;
-    s->n_prev = P->n_rules - before > 1 ? P->n_rules - before : 1;
+    const int64_t made = (int64_t)P->n_rules + P->rep_extra - before;
+    s->n_prev = made > 1 ? (uint64_t)made : 1;
     s->last = s->rule->n;
     if (!push(P, s->rule, GB_RULE_REF, sub)) return NULL;
     if (*pos != ')') return fail(P, pos, "expecting ')'");
@@ -601,12 +653,151 @@ static int check_left_recursion(Parser *P, const uint8_t *nullable) {
     return ok;
 }
 
+/* ── Repeats of rules that can match the empty string ───────────────────
+ * S{m,n} with S nullable is S'{0,n}, S' being S without the empty string:
+ * a repeat of S itself is ambiguous (each copy may match nothing), and the
+ * run time then carries one stack per way of splitting the text, which
+ * made (.?){100} cost 47 ms of mask per position and (.?){1000} fail on
+ * the work limit. S' is a rule of its own: each alternative X1 .. Xk of S
+ * gives one alternative per item that can be the first non-empty one,
+ * Xi' X(i+1) .. Xk with X1 .. X(i-1) all nullable and dropped (the
+ * empty-free copy of a nullable rule reference, a terminal or a
+ * non-nullable reference as it is). Every non-empty string of S has one
+ * such split, so S' adds no ambiguity of its own. */
+
+/* The nullable flags and the empty-free copies being written. */
+typedef struct {
+    Parser   *P;
+    uint8_t  *nullable;   /* per rule id; a copy is never nullable */
+    uint32_t *prime;      /* per rule id: its copy's id + 1, 0 none yet */
+    uint32_t *todo;       /* rules whose copy's body is still to write */
+    uint32_t  cap, n_todo;
+} Primes;
+
+/* Grows the per-rule arrays to the rule count (new entries 0). */
+static int primes_fit(Primes *pr) {
+    Parser *P = pr->P;
+    if (P->n_rules <= pr->cap) return 1;
+    uint32_t cap = P->n_rules * 2;
+    uint8_t *nn = (uint8_t *)realloc(pr->nullable, cap);
+    if (nn) { memset(nn + pr->cap, 0, cap - pr->cap); pr->nullable = nn; }
+    uint32_t *np = (uint32_t *)realloc(pr->prime, cap * sizeof(uint32_t));
+    if (np) { memset(np + pr->cap, 0, (cap - pr->cap) * sizeof(uint32_t)); pr->prime = np; }
+    uint32_t *nt = (uint32_t *)realloc(pr->todo, cap * sizeof(uint32_t));
+    if (nt) pr->todo = nt;
+    if (!nn || !np || !nt) { fail(P, NULL, "out of memory"); return 0; }
+    pr->cap = cap;
+    return 1;
+}
+
+/* The rule to use for r without the empty string: r itself when it is not
+ * nullable, else its copy (made now, body written later). UINT32_MAX on
+ * failure. */
+static uint32_t prime_of(Primes *pr, uint32_t r) {
+    if (!pr->nullable[r]) return r;
+    if (pr->prime[r]) return pr->prime[r] - 1;
+    uint32_t id = new_rule(pr->P, NULL);
+    if (id == UINT32_MAX || !primes_fit(pr)) return UINT32_MAX;
+    pr->prime[r] = id + 1;
+    pr->todo[pr->n_todo++] = r;
+    return id;
+}
+
+/* One past the item at e[i]: a rule reference, or a character class (its
+ * first element and the ranges and alternatives after it). */
+static uint32_t item_end(const GbElem *e, uint32_t i) {
+    if (e[i].type == GB_RULE_REF) return i + 1;
+    for (i++; e[i].type == GB_CHAR_ALT || e[i].type == GB_CHAR_RNG_UPPER; i++) {}
+    return i;
+}
+
+/* Writes the body of r's empty-free copy (Primes, above). A rule that
+ * matches only the empty string gets a class no character matches. */
+static int write_prime(Primes *pr, uint32_t r) {
+    Parser *P = pr->P;
+    const GbElem *e = P->rules[r].e;   /* stays valid: no element is added to r */
+    const uint32_t n = P->rules[r].n;
+    ElemVec body = {0};
+    int ok = 1, any = 0;
+    for (uint32_t a = 0; ok && a < n;) {
+        uint32_t end = a;
+        while (e[end].type != GB_END && e[end].type != GB_ALT) end++;
+        /* Step 1: one alternative per item that may be the first non-empty one. */
+        for (uint32_t i = a; ok && i < end;) {
+            const uint32_t j = item_end(e, i);
+            const int nullable = e[i].type == GB_RULE_REF && pr->nullable[e[i].value];
+            if (any) ok = push(P, &body, GB_ALT, 0);
+            any = 1;
+            if (ok && e[i].type == GB_RULE_REF) {
+                const uint32_t q = prime_of(pr, e[i].value);
+                ok = q != UINT32_MAX && push(P, &body, GB_RULE_REF, q);
+            }
+            for (uint32_t k = e[i].type == GB_RULE_REF ? j : i; ok && k < end; k++)
+                ok = push(P, &body, (GbType)e[k].type, e[k].value);
+            if (!nullable) break;
+            i = j;
+        }
+        if (e[end].type == GB_END) break;
+        a = end + 1;
+    }
+    /* Step 2: no non-empty string at all: [^\x00-\U0010FFFF]. */
+    if (ok && !any)
+        ok = push(P, &body, GB_CHAR_NOT, 0) && push(P, &body, GB_CHAR_RNG_UPPER, 0x10FFFF);
+    if (ok) ok = push(P, &body, GB_END, 0);
+    if (ok) set_rule(P, pr->prime[r] - 1, &body);
+    P->n_elems -= body.n;
+    free(body.e);
+    return ok;
+}
+
+/* Writes the rules of the repeats of rule references (defer_repeat): S as
+ * llama.cpp repeats it when S cannot match the empty string, S'{0,n} (or
+ * S'*) when it can. The placeholder bodies match the empty string exactly
+ * when the final ones do, so the nullable flags read from them hold for
+ * the final grammar. Returns 1, or 0 after fail(). */
+static int resolve_repeats(Parser *P) {
+    if (!P->n_defer) return 1;
+    Primes pr = { P, NULL, NULL, NULL, 0, 0 };
+    pr.cap = P->n_rules;
+    pr.nullable = (uint8_t *)calloc(pr.cap ? pr.cap : 1, 1);
+    pr.prime = (uint32_t *)calloc(pr.cap ? pr.cap : 1, sizeof(uint32_t));
+    pr.todo = (uint32_t *)malloc((pr.cap ? pr.cap : 1) * sizeof(uint32_t));
+    int ok = pr.nullable && pr.prime && pr.todo && compute_nullable(P, pr.nullable) == 0;
+    if (!ok) fail(P, NULL, "out of memory");
+    /* Step 1: each repeat's rule, with the copies it names left for step 2. */
+    for (uint32_t d = 0; ok && d < P->n_defer; d++) {
+        const RepDefer *rd = &P->defer[d];
+        const int empty_free = pr.nullable[rd->item] && (rd->no_max || rd->max > 0);
+        const uint32_t item = empty_free ? prime_of(&pr, rd->item) : rd->item;
+        const GbElem it = { GB_RULE_REF, item };
+        ElemVec body = {0};
+        ok = item != UINT32_MAX &&
+             expand_repeat(P, &body, &it, 1, empty_free ? 0 : rd->min, rd->max, rd->no_max) &&
+             push(P, &body, GB_END, 0);
+        if (ok) set_rule(P, rd->w, &body);
+        P->n_elems -= body.n;
+        free(body.e);
+    }
+    /* Step 2: the copies, from the final rules (the repeat chains added in
+     * step 1 match the empty string; recount every rule's flag). */
+    if (ok && (ok = primes_fit(&pr))) {
+        memset(pr.nullable, 0, pr.cap);
+        if (compute_nullable(P, pr.nullable) != 0) ok = 0, fail(P, NULL, "out of memory");
+    }
+    while (ok && pr.n_todo > 0) ok = write_prime(&pr, pr.todo[--pr.n_todo]);
+    free(pr.nullable);
+    free(pr.prime);
+    free(pr.todo);
+    return ok;
+}
+
 static int check_rules(Parser *P) {
     for (uint32_t r = 0; r < P->n_rules; r++) {
         if (P->defined[r]) continue;
         fail(P, NULL, "undefined rule '%s'", P->names[r] ? P->names[r] : "?");
         return 0;
     }
+    if (!resolve_repeats(P)) return 0;
     uint8_t *nullable = (uint8_t *)calloc(P->n_rules ? P->n_rules : 1, 1);
     if (!nullable || compute_nullable(P, nullable) != 0) {
         free(nullable);
@@ -653,6 +844,7 @@ static void parser_free(Parser *P) {
     free(P->defined);
     free(P->rep_index);
     free(P->hash);
+    free(P->defer);
 }
 
 GbnfGrammar *gbnf_compile(const char *text, char *err, size_t err_size) {
