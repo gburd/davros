@@ -145,6 +145,9 @@ static void *served_model_load(void *ud, const char *path, size_t *bytes, char *
             served_free(m);
             return NULL;
         }
+        /* Prompt-lookup drafts only: --draft-model is the primary's (its
+         * vocabulary checked against the primary's). */
+        o.spec_tokens = ctx->server_config.spec_tokens;
         m->sh.core = batch_core_create(cfg, &m->lm.weights, m->lm.state, &m->cache, &m->store, mc,
                                        &m->tok, m->tp, &o);
     }
@@ -490,6 +493,21 @@ void served_models_load(ApiContext *ctx, int *running, int *waiting) {
         const EngineShared *sh = served_model_view(e).engine;
         *running += atomic_load(&sh->in_use);
         *waiting += atomic_load(&sh->waiting);
+        model_registry_release(e);
+    }
+}
+
+void served_models_spec(ApiContext *ctx, long long *proposed, long long *accepted) {
+    *proposed = *accepted = 0;
+    if (!ctx->models_on) return;
+    ModelInfo info[32];
+    int n = model_registry_list(&ctx->models, info, 32);
+    for (int i = 0; i < n; i++) {
+        ModelEntry *e = model_registry_acquire(&ctx->models, info[i].name);
+        if (!e) continue;   /* unloaded since */
+        const BatchCore *core = served_model_view(e).engine->core;
+        *proposed += batch_core_spec_proposed(core);
+        *accepted += batch_core_spec_accepted(core);
         model_registry_release(e);
     }
 }

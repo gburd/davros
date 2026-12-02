@@ -823,6 +823,10 @@ static EngineTotals engine_totals(ApiContext *ctx) {
         t.spec_proposed += batch_core_spec_proposed(sh->core);
         t.spec_accepted += batch_core_spec_accepted(sh->core);
     }
+    long long sp, sa;
+    served_models_spec(ctx, &sp, &sa);
+    t.spec_proposed += sp;
+    t.spec_accepted += sa;
     t.slots = (ctx->parallel_slots > 0 ? ctx->parallel_slots : 1) * engines_n(ctx);
     return t;
 }
@@ -2038,7 +2042,7 @@ static int chat_job_build(ChatJob *cj, const char **why) {
     /* ROADMAP 3.7: prompt-lookup drafts (batched jobs only), as --spec
      * says unless the request's "speculative" does. */
     int spec = (req->set_mask & CHAT_SET_SPECULATIVE) ? req->speculative
-             : ctx->server_config.spec_ngram || ctx->spec_draft;
+             : ctx->server_config.spec_ngram || (ctx->spec_draft && !cj->mref);
     job->gp.spec_tokens = spec && job->kind == ENGINE_JOB_BATCHED ? ctx->server_config.spec_tokens : 0;
 
     /* Phase 21.5: reuse the KV prefix unless disabled server-wide

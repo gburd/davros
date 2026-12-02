@@ -225,6 +225,25 @@ after=$(chat second ',"lora":"sa"')
     || fail "primary with the served adapter '$p' (want HTTP 404), unload $u, after '$after'"
 stop_server
 
+# 1c. Prompt-lookup drafts on a served model: "speculative": true drafts
+#     (davros_spec_proposed_total rises) and the greedy text stays the
+#     text without drafts. A prompt that repeats itself gives the n-gram
+#     lookup something to propose.
+start_server --serve-model "second=$TMP/dir/second.gguf" --metrics || exit 1
+spec_text() {   # extra: the completion's text
+    curl -s "$URL/v1/completions" -H "Content-Type: application/json" -d "{\"model\":\"second\",
+        \"prompt\":\"1 2 3 4 5 6 7 8 1 2 3 4 5 6 7 8 1 2 3 4\",\"max_tokens\":24,
+        \"temperature\":0$1}" | $PY -c 'import json,sys
+print(json.load(sys.stdin)["choices"][0]["text"])'
+}
+drafts() { curl -s "$URL/metrics" | awk '/^davros_spec_proposed_total /{print $2}'; }
+plain=$(spec_text ',"speculative":false') d0=$(drafts)
+spec=$(spec_text ',"speculative":true') d1=$(drafts)
+[ -n "$plain" ] && [ "$spec" = "$plain" ] && [ "${d1:-0}" -gt "${d0:-0}" ] \
+    && pass "a served model drafts with \"speculative\": true ($((d1 - d0)) drafts), same text" \
+    || fail "served drafts: drafts ${d0:-?} -> ${d1:-?}, plain '${plain:0:40}' spec '${spec:0:40}'"
+stop_server
+
 start_server || exit 1
 p=$(run 1 '[["gpt-4o",1]]' | $PY -c 'import json,sys; print(list(json.load(sys.stdin).values())[0].split("::")[0])')
 [ "$p" = "$want" ] && pass "a one-model server runs any \"model\" on --model ($p)" || fail "one-model server answered '$p'"

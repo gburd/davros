@@ -34,8 +34,8 @@
  * Limits, each refused with a clear message: the model must be one the
  * batch core serves (batch_core_supported) and runs on the CPU, with
  * --parallel 2 or more; requests to it run batched only (no best_of,
- * mcts, images or echo with logprobs) and without steering or draft
- * models.
+ * mcts, images or echo with logprobs) and without steering or a draft
+ * model; prompt-lookup drafts (--spec ngram, "speculative") run on them.
  */
 
 #include "api/api_server.h"
@@ -99,6 +99,10 @@ void served_models_list(ApiContext *ctx, JsonBuf *jb);
 /* Slots in use and requests waiting over every served model's engine
  * (GET /load). */
 void served_models_load(ApiContext *ctx, int *running, int *waiting);
+
+/* Draft tokens proposed and accepted over every served model's batch core
+ * (/metrics' davros_spec_*_total, beside the primary's engines). */
+void served_models_spec(ApiContext *ctx, long long *proposed, long long *accepted);
 
 /* --keep-alive: unloads run-time models idle that long, then frees what
  * unloads retired (model_registry_reclaim, served_models_collect). On the

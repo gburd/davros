@@ -458,6 +458,19 @@
   with no exposition scale (only a histogram has one): draft gap
   `/scratch/davros/w8-xtc8/libxtc-gap-1.md`.
 
+### 2026-12-02: prompt-lookup drafts on served models (wip/w8-api8, ROADMAP 3.14)
+
+- What: a served model's batch core gets `o.spec_tokens` (--spec-tokens), so a request that
+  drafts (--spec ngram, `"speculative": true`) drafts on it by prompt lookup
+  (engine/spec_ngram.h). `served_models_spec` adds the served cores' draft counters to
+  /metrics (`engine_totals`). A server with `--draft-model` and no `--spec ngram` drafts on the
+  primary only: the draft is the primary's (draft_model_load checks it against the primary's
+  vocabulary), and the batch core of a served model has no draft.
+- Why: ROADMAP 3.14's scope line ("no LoRA/steering/drafts"); before, `spec_tokens` was 0 on a
+  served core, so `"speculative"` did nothing there.
+- Tests: e2e_models section 1c: a repeating prompt drafts (the /metrics counter rises) and the
+  greedy text equals the text without drafts; with `o.spec_tokens = 0` the counter stays 0.
+
 ### 2026-12-02: LoRA adapters on served models (wip/w8-api8, ROADMAP 3.14)
 
 - What: each served model (api/served_model.c) has a `LoraRegistry` of its own shape
