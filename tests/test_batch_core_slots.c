@@ -17,6 +17,11 @@
  * (the default), where a prompt reuses every full 16-token block it shares
  * with a finished request, whichever slot ran it: the second pass runs all
  * four at once, so each repeat lands on a slot another request just used.
+ *
+ * 2026-12-03: a recurrent model (Qwen3.5, Mamba, Nemotron-H) reuses no
+ * prefix, since its state cannot be rewound, so only the text checks run for
+ * it; a model the block pool does not take (Mamba, Nemotron-H) checks the
+ * paged leg's reuse as contiguous slots'.
  */
 #include "test_harness.h"
 #include "cli/model_load.h"
@@ -92,6 +97,8 @@ int main(void) {
         threadpool_destroy(TP);
         TEST_SUMMARY();
     }
+    const int reuse = !moe_is_recurrent(&M.moe_config);
+    if (!reuse) printf("  (model %s is recurrent and reuses no prefix) reuse checks skipped\n", path);
 
     static char prompts[N][2048];
     static const char *const words[] = { "lighthouse", "keeper", "storm", "harbour", "lantern",
@@ -113,6 +120,7 @@ int main(void) {
         memset(&o, 0, sizeof(o));
         o.n_slots = N; o.max_batch_rows = 64; o.groups = 1;
         o.kv_block_size = paged ? 16 : -1;
+        const int blocks = batch_core_paged(&M.moe_config, &o);
         BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, &pc, NULL, &M.moe_config, &T, TP, &o);
         TEST_ASSERT(bc != NULL, "batch core with one slot per prompt");
         if (bc) {
@@ -125,11 +133,11 @@ int main(void) {
             run_pass(bc, prompts, gp, st2, jobs, ab, t2, !paged);
             int reused = 1, same = 1;
             for (int i = 0; i < N; i++) {
-                int want = paged ? (st2[i].prompt_tokens - 1) / 16 * 16 : st2[i].prompt_tokens - 1;
+                int want = blocks ? (st2[i].prompt_tokens - 1) / 16 * 16 : st2[i].prompt_tokens - 1;
                 /* Paged, the first pass already shares the chat template's
                  * first block between the different prompts. */
-                if ((i == 0 && st1[i].cached_tokens != 0) || st2[i].cached_tokens < want ||
-                    (paged && i > 0 && st1[i].cached_tokens == 0)) {
+                if (reuse && ((i == 0 && st1[i].cached_tokens != 0) || st2[i].cached_tokens < want ||
+                              (blocks && i > 0 && st1[i].cached_tokens == 0))) {
                     printf("    request %d: %d then %d of %d prompt tokens reused\n", i,
                            st1[i].cached_tokens, st2[i].cached_tokens, st2[i].prompt_tokens);
                     reused = 0;
@@ -138,7 +146,7 @@ int main(void) {
                 if (paged && strcmp(t0[i], t2[i]) != 0) { printf("    request %d paged text differs\n", i); same = 0; }
                 if (!paged) memcpy(t0[i], t1[i], sizeof(t0[i]));
             }
-            TEST_ASSERT(reused, paged ? "paged: a repeated prompt reuses every full block, from any slot"
+            TEST_ASSERT(reused, blocks ? "paged: a repeated prompt reuses every full block, from any slot"
                                       : "a repeated prompt reuses its whole prefix when prompts share only a short head");
             TEST_ASSERT(same, paged ? "paged: text equals the contiguous slots' text, cached or not"
                                     : "text from cached prefixes == text computed fresh");
