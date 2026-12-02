@@ -482,6 +482,19 @@ static int engine_count(uint64_t seed) {
     return (h >> 7) & 1 ? 2 : 1;
 }
 
+/* --admission reserve in half the paged runs (2026-12-02, ROADMAP 3.6): a
+ * hash of the seed like engine_count, not an APP draw, so the paged runs
+ * keep the draws, and the schedules, they had before reserve existed. An
+ * APP draw here shifted every later draw of a paged run, and planted bug 10
+ * went uncaught in 1000 seeds: the one seed of the first 2000 that catches
+ * it with DST_SHAPE=2x2, 0x8441b84bf696f904, is a paged run, and the bit
+ * taken here keeps it on estimate admission. */
+static int reserve_admission(uint64_t seed) {
+    uint64_t h = (seed ^ 0x5E5EULL) * 0x94D049BB133111EBULL;
+    h ^= h >> 31;
+    return (int)((h >> 13) & 1);
+}
+
 /* The layer pipeline's shape (2026-11-29, ROADMAP 5.6: as many groups as
  * stages): half the runs keep two parts and two groups, as before; the
  * others take 3 or 4 parts (devices cpu0, gpu0, gpu1, ...) and 2 up to
@@ -552,7 +565,7 @@ static RunResult run_one(uint64_t seed) {
     /* Paged runs (half): 8 slots, mostly batched requests of 16-30 pieces,
      * a pool for 3 of them at their longest. */
     int paged = (int)draw(2);
-    int reserve = paged && draw(2);
+    int reserve = paged && reserve_admission(seed);
     for (int i = 0; i < g_n_req; i++) {
         Req *r = &g_req[i];
         r->idx = i;
