@@ -3,7 +3,31 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-12-01.
+> Last updated: 2026-12-02.
+
+### 2026-12-02 — the eval fixtures' limits could not tell a regression from noise (wip/w7-eval review)
+
+- **A check that checked nothing passed.** tests/check_eval.sh found a fixture's model by its
+  file name, so on meh (links not named as upstream) the matrix line skipped both SmolLM2
+  fixtures and exited 0, and a host with no models passed too. It now matches the fixture's
+  hash of the file's first 16 MiB and exits 2 when every fixture was skipped.
+- **The limits came from one host, and the cases were too short.** Defaults of 0.01 / 0.1 / 90%
+  let a 1-ulp RMSNorm change fail the 1.7B fixture on meh (one near-tie row), and a RoPE base 5%
+  high pass everywhere (no case reached position 405). The SmolLM2 fixtures now have a 3.6k-token
+  recall case with its own mean limit, and limits from davros's spread over four hosts.
+- **The reference depended on how it was asked.** tools/eval_vectors.py requested every
+  `every`-th prefix, so llama-server's prompt cache prefilled `every` tokens a request; its rows
+  past position 256 moved by a mean KL of 0.0017 against one token a request, as far as davros
+  is from llama.cpp. It now asks for every prefix. llama.cpp's CPU build also differs by host
+  (AVX-512 against AVX2: 0.0017 on SmolLM2-135M), so a fixture names one reference host.
+- **The watchdog's own test missed its case.** The e2e long request was a 4-token prompt, so
+  removing the prefill progress stamp passed every test, and its 600 tokens took less than
+  `--step-timeout` on a fast host. It now sends a long prefill too, and each request must
+  outlast the limit.
+- Prevention: a check whose input can be missing says so and fails; a limit is set from the
+  spread of correct builds on every host that runs it, shown to pass a harmless plant and fail
+  the smallest harmful one each way by a margin (1.35x here); a reference is generated one way,
+  on one named host.
 
 ### 2026-12-01 — --expert-stream reported "direct reads" that were buffered (wip/w7-ssd review)
 

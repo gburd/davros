@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-02. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-02: wip/w7-eval review fixes (eval harness, watchdog tests)
+
+- What: check_eval.sh matches fixtures by `model_sha256_16MiB` and exits 2 when nothing ran;
+  `--eval-vectors` warns on a different head hash (`sha256_file_head_hex`); a case's own
+  `mean_kl` (`eval_case_pass`); a 3.6k-token `recall` case and host-spread limits for the two
+  SmolLM2 fixtures (`host_spread`); eval_vectors.py asks for every prefix; eval_sets.py
+  `--compare` (McNemar) and two grader fixes, run by `make test`; the eval tools stop their
+  server in the signal handler; the vision pipeline, the image injection and the PRM judge
+  report progress to the hang watchdog; e2e_server_io sends a long prefill under
+  `--step-timeout 3`; the report's stale text and the Qwen3-30B-A3B floki run.
+- Why: the review (/scratch/davros/reviews/w7-eval.md, F2-F15).
+- Affected: tests/check_eval.sh, src/eval/logprob_vectors.c, include/eval/logprob_vectors.h,
+  src/cli/eval_cmd.c, src/core/sha256.c, tests/eval/{cases.json,smollm2-*.json},
+  tools/{eval_vectors,eval_sets,frontier,test_eval_sets}.py, Makefile, src/multimodal/
+  {vision_pipeline,vision_bridge}.c, src/reasoning/{prm,mcts}.c, src/api/http_server.c,
+  src/cli/main.c, tests/{e2e_server_io,e2e_completions}.sh, tests/test_{eval_vectors,mcts,
+  config_cmd}.c, docs/EVAL.md, docs/reports/eval-2026-11-29.md.
+- Not done: long cases and host-spread limits for the other 14 fixtures (inventory 1-03).
+
 ### 2026-11-30: the hang watchdog counts an exclusive request's forward passes (wip/w7-eval)
 
 - What: `GenerationParams.progress` (generate_ex stamps it after each prompt chunk and each
