@@ -46,9 +46,17 @@
  * CU_ATTN_MIN_CHUNK, at most CU_ATTN_MAX_SPLIT chunks for max_seq), one
  * block each, so a row's result does not depend on the step's other rows
  * (batch invariance, test_cu_model part 9). Larger steps have rows enough
- * for the device and run unsplit. */
-#define CU_ATTN_MAX_SPLIT 32
-#define CU_ATTN_MIN_CHUNK 128
+ * for the device and run unsplit. A step launches only the chunks its
+ * longest context reaches (in groups of CU_ATTN_SPLIT_STEP, so a decode
+ * shape's graph is captured again every 2048 positions rather than at
+ * each chunk): the chunks past every row's context would add exact zeros.
+ * The chunk does not grow with max_seq up to 131072 positions: at the
+ * server's default slot sizes a 32-chunk cap made it 2048 positions or
+ * more, so one row of an 8-KV-head model ran 16 blocks on a 40-SM T4
+ * (Llama-3.2-1B, 1 row at 4096 positions: 168 us a layer, 48 GB/s). */
+#define CU_ATTN_MAX_SPLIT 512
+#define CU_ATTN_MIN_CHUNK 256
+#define CU_ATTN_SPLIT_STEP 8
 /* Runs of at least this many prompt rows (rows of one slot at consecutive
  * positions that want no logits) take cu_attention_rows; DAVROS_CU_ATTN_ROWS
  * overrides (0: never). 1, so a prompt row's attention kernel does not
@@ -438,6 +446,7 @@ struct CuModel {
     int attn_split, attn_chunk;   /* split attention's chunks per row and their length */
     int attn_rows_min;            /* shortest run for cu_attention_rows (0: never) */
     int n_blocks, n_rest;         /* this step: run blocks, rows left to cu_attention (meta) */
+    int n_split;                  /* this step: chunks cu_attention launches (1: unsplit) */
     /* Device meta: x rows (first part: embeddings), pos, slot, the wanted
      * rows' indexes; its pinned host twin is copied in at a step's start. */
     char *meta_d, *meta_h;
@@ -1653,7 +1662,7 @@ static void record_attn(CuModel *m, int l, int n) {
     float fs = cfg->rope_freq_scale > 0.0f ? cfg->rope_freq_scale : 1.0f;
     const int *pos = (const int *)(m->meta_d + (size_t)R * dim * 4), *slot = pos + R, *idx = slot + R;
     const int *blocks = idx + R, *rest = blocks + 2 * R;
-    int split = m->n_rest <= CU_GEMV_MAX_ROWS ? m->attn_split : 1;
+    float *part = m->attn_split > 1 && m->n_rest <= CU_GEMV_MAX_ROWS ? m->attn_part : NULL;
     const int *rmap = m->n_blocks > 0 ? rest : NULL;
     const CuLayer *y = &m->L[l];
     CHK(cu_rmsnorm(st, m->x, y->rms_att, m->xb, dim, n, eps));
@@ -1672,8 +1681,8 @@ static void record_attn(CuModel *m, int l, int n) {
                     m->n_layers));
     CHK(cu_attention_rows(st, m->q, m->kc, m->vc, pos, slot, m->att, blocks, m->n_blocks, m->nq,
                           m->nk, m->hd, m->max_seq, l, m->n_layers, scale));
-    CHK(cu_attention(st, m->q, m->kc, m->vc, pos, slot, m->att, m->attn_part, m->n_rest, m->nq,
-                     m->nk, m->hd, m->max_seq, l, m->n_layers, scale, split, m->attn_chunk, rmap));
+    CHK(cu_attention(st, m->q, m->kc, m->vc, pos, slot, m->att, part, m->n_rest, m->nq, m->nk,
+                     m->hd, m->max_seq, l, m->n_layers, scale, m->n_split, m->attn_chunk, rmap));
     tp_out(m, &y->wo, m->att, n);
 }
 
@@ -1754,9 +1763,10 @@ static void record_seg(CuModel *m, int n, int nw, int from, int *stop) {
  * launch directly (graphs off, a large step, or a capture failure). */
 static cudaGraphExec_t graph_for(CuModel *m, int n, int nw) {
     if (!m->graphs_on || n > CU_GRAPH_MAX_ROWS || m->host) return NULL;
-    /* The recording's grids depend on (n, nw, run blocks, rest rows). */
-    uint64_t key = ((uint64_t)n << 48) | ((uint64_t)(unsigned)nw << 32) | ((uint64_t)(unsigned)m->n_blocks << 16) |
-                   (uint64_t)(unsigned)m->n_rest;
+    /* The recording's grids depend on (n, nw, run blocks, rest rows,
+     * chunks), each under 4096 for a step of at most CU_GRAPH_MAX_ROWS. */
+    uint64_t key = ((uint64_t)n << 48) | ((uint64_t)(unsigned)nw << 36) | ((uint64_t)(unsigned)m->n_blocks << 24) |
+                   ((uint64_t)(unsigned)m->n_rest << 12) | (uint64_t)(unsigned)m->n_split;
     int lru = 0;
     for (int i = 0; i < CU_GRAPH_CACHE; i++) {
         CuGraph *c = &m->graph[i];
@@ -1828,6 +1838,21 @@ static void plan_attn_rows(CuModel *m, const int *pos, const int *slot, const un
     }
 }
 
+/* The chunks cu_attention launches for this step's rest rows (rest: their
+ * indexes, plan_attn_rows'): 1 for an unsplit step, else as many as the
+ * longest context needs, rounded up to CU_ATTN_SPLIT_STEP and at most
+ * attn_split. */
+static void plan_attn_split(CuModel *m, const int *pos, const int *rest) {
+    m->n_split = 1;
+    if (m->attn_split <= 1 || m->n_rest > CU_GEMV_MAX_ROWS) return;
+    int ctx = 1;
+    for (int i = 0; i < m->n_rest; i++)
+        if (pos[rest[i]] + 1 > ctx) ctx = pos[rest[i]] + 1;
+    int k = (ctx + m->attn_chunk - 1) / m->attn_chunk;
+    k = (k + CU_ATTN_SPLIT_STEP - 1) / CU_ATTN_SPLIT_STEP * CU_ATTN_SPLIT_STEP;
+    m->n_split = k < m->attn_split ? k : m->attn_split;
+}
+
 /* The most rows (rows .. max_rows) a step may have and still run every
  * kernel a step of `rows` decode rows runs (DvBackendOps.same_kernel_rows):
  * the GEMVs are batch invariant up to the first weight that switches to
@@ -1876,6 +1901,7 @@ static int stage_meta(CuModel *m, const DvStep *st) {
     }
     plan_attn_rows(m, st->pos, st->slot, st->want, n, idx + R);
     m->run_blocks += (unsigned long long)m->n_blocks;
+    plan_attn_split(m, st->pos, idx + 3 * R);
     return nw;
 }
 

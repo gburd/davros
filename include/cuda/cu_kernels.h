@@ -79,10 +79,11 @@ int cu_kv_store(void *st, const float *k, const float *v, void *kc, void *vc, co
 /* Causal attention of q [rows][nq][hd] over each row's slot, positions
  * 0..pos[r], into out [rows][nq][hd], one block per (row, KV head, split).
  * rowmap (NULL: rows 0 .. rows - 1) lists the rows to do, rows of them.
- * n_split > 1: split s takes positions [s chunk, (s + 1) chunk) of each
- * row (n_split x chunk must cover every row's context) with partials in
- * part, [rows][nq][n_split][hd + 2] floats; a row's result then depends on
- * chunk, not on n_split or the other rows. n_split 1: chunk is ignored.
+ * part not NULL: split s takes positions [s chunk, (s + 1) chunk) of each
+ * row (n_split x chunk must cover every row's context, n_split >= 1) with
+ * partials in part, [rows][nq][n_split][hd + 2] floats; a row's result
+ * then depends on chunk, not on n_split or the other rows. part NULL: one
+ * block per (row, KV head), n_split and chunk ignored (other bits).
  * hd is 64, 128 or 256 and nq / nk at most 8 (cu_attn_ok). */
 int cu_attention(void *st, const float *q, const void *kc, const void *vc, const int *pos,
                  const int *slot, float *out, float *part, int rows, int nq, int nk, int hd, int max_seq,

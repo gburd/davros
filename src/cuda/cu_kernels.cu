@@ -668,12 +668,13 @@ extern "C" int cu_kv_store(void *st, const float *k, const float *v, void *kc, v
  * row) of every PG-th position of the tile (position group pg), so each
  * of its loads is 16 contiguous bytes and independent of the others; the
  * position groups' sums meet in shuffles at the end.
- * The warps meet in shared memory at the end. With n_split > 1 split s
- * takes positions [s chunk, (s + 1) chunk) and writes (acc, max, sum)
- * partials that attn_reduce_kernel combines; a split past the row's
- * context writes an empty partial, which adds exact zeros. So a row's
- * result depends on its context and chunk only, not on n_split (the
- * other rows): batch invariant.
+ * The warps meet in shared memory at the end. With partials (part not
+ * NULL) split s takes positions [s chunk, (s + 1) chunk) and writes (acc,
+ * max, sum) partials that attn_reduce_kernel combines; a split past the
+ * row's context writes an empty partial, which adds exact zeros. So a
+ * row's result depends on its context and chunk only, not on n_split (the
+ * other rows): batch invariant. Without partials the block writes the
+ * output itself, which rounds otherwise.
  */
 #define ATTN_WARPS 4
 #define NEG_BIG (-1e30f)
@@ -691,7 +692,7 @@ attn_kernel(const float *__restrict__ q, const __half *__restrict__ kc, const __
     int r = rowmap ? rowmap[blockIdx.x] : (int)blockIdx.x, kvh = blockIdx.y, sp = blockIdx.z;
     int G = nq / nk, lane = threadIdx.x & 31, wi = threadIdx.x >> 5;
     int n_ctx = pos[r] + 1;
-    int t_beg = n_split > 1 ? sp * chunk : 0, t_end = n_split > 1 ? min(n_ctx, t_beg + chunk) : n_ctx;
+    int t_beg = part ? sp * chunk : 0, t_end = part ? min(n_ctx, t_beg + chunk) : n_ctx;
     if (t_beg >= n_ctx) {   /* past the row's context: an empty partial (block-uniform) */
         for (int i = threadIdx.x; i < G * HD; i += blockDim.x) {
             float *pp = part + (((size_t)blockIdx.x * nq + kvh * G + i / HD) * n_split + sp) * (HD + 2);
@@ -796,7 +797,7 @@ attn_kernel(const float *__restrict__ q, const __half *__restrict__ kc, const __
             A += wacc[w][g][e] * f;
         }
         int h = kvh * G + g;
-        if (n_split == 1) {
+        if (!part) {
             out[((size_t)r * nq + h) * HD + e] = A / L;
         } else {
             float *pp = part + (((size_t)blockIdx.x * nq + h) * n_split + sp) * (HD + 2);
@@ -1071,12 +1072,14 @@ extern "C" int cu_attention(void *st, const float *q, const void *kc, const void
     int G = nq / nk;
     if (!cu_attn_ok(hd, G)) return -1;
     if (rows <= 0) return 0;
+    if (!part) n_split = 1;
+    if (n_split < 1) return -1;
     dim3 g((unsigned)rows, (unsigned)nk, (unsigned)n_split);
     const __half *k = (const __half *)kc, *v = (const __half *)vc;
     if (hd == 64) attn_launch<64>(g, ST(st), G, q, k, v, pos, slot, out, part, nq, nk, max_seq, layer, n_layers, scale, n_split, chunk, rowmap);
     else if (hd == 128) attn_launch<128>(g, ST(st), G, q, k, v, pos, slot, out, part, nq, nk, max_seq, layer, n_layers, scale, n_split, chunk, rowmap);
     else attn_launch<256>(g, ST(st), G, q, k, v, pos, slot, out, part, nq, nk, max_seq, layer, n_layers, scale, n_split, chunk, rowmap);
-    if (n_split > 1)
+    if (part)
         attn_reduce_kernel<<<dim3((unsigned)rows, (unsigned)nq), (unsigned)(hd < 256 ? hd : 256), 0, ST(st)>>>(
             part, out, nq, hd, n_split, rowmap);
     return LAUNCHED();

@@ -14,7 +14,8 @@
  *      one-row kernel (cu_attention), for runs whose context is not a
  *      multiple of the 64-position tile and a run split in three blocks;
  *   3. the one-row kernel, unsplit and split (64-position chunks), at
- *      head widths 64, 128 and 256, against the double reference;
+ *      head widths 64, 128 and 256, against the double reference; split
+ *      in only the chunks the rows reach, the bits of split in all;
  *   4. the tensor-parallel all-reduce (cu_tp_allreduce) of 3 ranks as 3
  *      streams on the device, over 3 sync points (both buffer slots and a
  *      reuse): partials whose float sum depends on the order (1e8, -1e8
@@ -253,6 +254,7 @@ static void attn_case_free(AttnCase *c) {
 static void attn_run(const AttnCase *c, int p0, int nr, unsigned mask) {
     size_t qn = (size_t)nr * c->nq * c->hd;
     float *q = (float *)malloc(qn * 4), *o_rows = (float *)malloc(qn * 4), *o_one = (float *)malloc(qn * 4);
+    float *o_all = (float *)malloc(qn * 4);
     double *ref = (double *)malloc(qn * sizeof(double));
     int *pos = (int *)malloc((size_t)nr * sizeof(int)), *slot = (int *)malloc((size_t)nr * sizeof(int));
     int blocks[2 * 8], nb = 0;
@@ -287,17 +289,22 @@ static void attn_run(const AttnCase *c, int p0, int nr, unsigned mask) {
     } else if (c->hd <= 128) {
         printf("  (prompt attention hd %d not on this device) skipped\n", c->hd);
     }
-    for (int split = 0; split < 2; split++) {
-        int ns = split ? n_split : 1;
-        int ok = cu_attention(NULL, q_d, c->kc, c->vc, pos_d, slot_d, o_d, part_d, nr, c->nq, c->nk, c->hd, A_SEQ,
-                              A_LAYER, A_LAYERS, scale, ns, CHUNK, NULL) == 0 &&
+    /* Unsplit, split in every chunk of the slot, and split in only the
+     * chunks the rows' contexts reach: the last two give the same bits. */
+    for (int split = 0; split < 3; split++) {
+        int ns = split == 0 ? 1 : split == 1 ? n_split : (p0 + nr + CHUNK - 1) / CHUNK;
+        int ok = cu_attention(NULL, q_d, c->kc, c->vc, pos_d, slot_d, o_d, split ? part_d : NULL, nr, c->nq,
+                              c->nk, c->hd, A_SEQ, A_LAYER, A_LAYERS, scale, ns, CHUNK, NULL) == 0 &&
                  cudaMemcpy(o_one, o_d, qn * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
         snprintf(what, sizeof(what), "one-row attention hd %d G %d, rows %d..%d, %d split(s)", c->hd,
                  c->nq / c->nk, p0, p0 + nr - 1, ns);
         double e = ok ? rel_l2(o_one, ref, qn) : 1;
         printf("  %s: relative L2 %.2e vs the double reference\n", what, e);
         TEST_ASSERT(ok && e < ATTN1_MAX_REL, what);
+        if (split == 1 && o_all) memcpy(o_all, o_one, qn * 4);
     }
+    TEST_ASSERT(o_all && memcmp(o_all, o_one, qn * 4) == 0,
+                "split attention: the chunks past every row's context change no bit");
     if (cu_attn_rows_ok(c->hd, mask)) {
         double e = rel_l2f(o_rows, o_one, qn);
         printf("  prompt vs one-row attention hd %d: relative L2 %.2e\n", c->hd, e);
@@ -305,7 +312,7 @@ static void attn_run(const AttnCase *c, int p0, int nr, unsigned mask) {
     }
 done:
     cudaFree(q_d); cudaFree(o_d); cudaFree(pos_d); cudaFree(slot_d); cudaFree(blk_d); cudaFree(part_d);
-    free(q); free(o_rows); free(o_one); free(ref); free(pos); free(slot);
+    free(q); free(o_rows); free(o_one); free(o_all); free(ref); free(pos); free(slot);
 }
 
 /* ── Part 4: the tensor-parallel all-reduce ────────────────────────────── */

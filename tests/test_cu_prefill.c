@@ -5,7 +5,9 @@
  * DAVROS_CU_BENCH_ROWS rows (default 512) of DAVROS_TEST_MODEL (default
  * models/smollm2-1.7b-q8_0.gguf) in one step, ROUNDS times after a warm-up;
  * DAVROS_CU_BENCH_DECODE=S times a decode step instead (S slots, one row
- * each, at position DAVROS_CU_BENCH_CTX, default 512). Prints the median
+ * each, at position DAVROS_CU_BENCH_CTX, default 512, in slots of
+ * DAVROS_CU_BENCH_SEQ positions, default the context plus one: split
+ * attention's chunks follow the slot's size). Prints the median
  * and spread of the host's time and the device's (events). The timed
  * rounds sit between cudaProfilerStart and Stop, for nsys's capture range.
  */
@@ -37,9 +39,10 @@ static int cmp_d(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
-static void bench(CuDev *d, LoadedModel *M, int n, int slots, int ctx) {
+static void bench(CuDev *d, LoadedModel *M, int n, int slots, int ctx, int max_seq) {
     char err[256] = "";
     int ns = slots > 0 ? slots : 1, seq = slots > 0 ? ctx + 1 : n, rows = slots > 0 ? (ctx > ns ? ctx : ns) : n;
+    if (slots > 0 && max_seq > seq) seq = max_seq;
     CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers, ns, seq, rows,
                                  err, sizeof(err));
     TEST_ASSERT(g != NULL, "upload the model");
@@ -107,7 +110,8 @@ int main(void) {
     if (why) printf("  (model not supported on " CU_API ": %s) skipped\n", why);
     else {
         const char *ds = getenv("DAVROS_CU_BENCH_DECODE"), *cs = getenv("DAVROS_CU_BENCH_CTX");
-        bench(d, &M, n, ds ? atoi(ds) : 0, cs ? atoi(cs) : 512);
+        const char *ss = getenv("DAVROS_CU_BENCH_SEQ");
+        bench(d, &M, n, ds ? atoi(ds) : 0, cs ? atoi(cs) : 512, ss ? atoi(ss) : 0);
     }
     loaded_model_free(&M);
     threadpool_destroy(tp);
