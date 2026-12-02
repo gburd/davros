@@ -15,7 +15,8 @@
  */
 enum {
     DV_TAIL_STEP = 1,   /* device thread: a batched step planned; detail = its rows */
-    DV_TAIL_REQUEST,    /* request proc: the request has its id; detail = req_trace_key (api/req_trace.h) */
+    DV_TAIL_REQUEST,    /* request proc: the request has its id;
+                         * detail = req_trace_key (api/req_trace.h) */
     DV_TAIL_ADMIT,      /* a choice handed to the engine; detail = the choice's index */
     DV_TAIL_QUEUED,     /* the engine queued a choice; detail = its queue position */
     DV_TAIL_STARTED,    /* the engine started a choice; detail = its core's trace id */

@@ -411,12 +411,14 @@ static void test_request_trace(void) {
     TEST_ASSERT(a && strstr(a, "\"steps\":{\"count\":2,\"rows\":5,"), "the two steps it ran in");
     char *b = debug_request_trace_json("cmpl-b", &found);
     TEST_ASSERT(found && b && strstr(b, "\"complete\":false,\"status\":null,"), "cmpl-b open");
-    TEST_ASSERT(b && count_of(b, "\"kind\":") == 3 && strstr(b, "\"count\":0,"), "cmpl-b: 3 events, no step");
+    TEST_ASSERT(b && count_of(b, "\"kind\":") == 3 && strstr(b, "\"count\":0,"),
+                "cmpl-b: 3 events, no step");
     char *c = debug_request_trace_json("cmpl-c", &found);
     TEST_ASSERT(found && c && count_of(c, "\"kind\":") == 2 && strstr(c, "\"complete\":false"),
                 "cmpl-c ends at the proc's next request");
     char *x = debug_request_trace_json("cmpl-x", &found);
-    TEST_ASSERT(!found && x && strstr(x, "{\"id\":\"cmpl-x\",\"overwritten\":"), "unknown id: not found");
+    TEST_ASSERT(!found && x && strstr(x, "{\"id\":\"cmpl-x\",\"overwritten\":"),
+                "unknown id: not found");
     free(a);
     free(b);
     free(c);

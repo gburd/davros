@@ -70,10 +70,11 @@ void debug_trace_requests_start(void);
  * pieces, done, rejected, end); steps are the device steps planned while
  * one of its choices ran (the first 256 listed); messages are the request
  * proc's sends and receives in that time, each receive naming the send
- * that caused it (api/req_trace.h says which events belong to it). *found is 0 when the ring holds no such request (never
- * recorded, or overwritten: "overwritten" counts the records the ring has
- * dropped); the JSON then carries only id and overwritten. Heap string
- * (caller frees) or NULL. */
+ * that caused it (api/req_trace.h says which events belong to it).
+ * *found is 0 when the ring holds no such request (never recorded, or
+ * overwritten: "overwritten" counts the records the ring has dropped);
+ * the JSON then carries only id and overwritten. Heap string (caller
+ * frees) or NULL. */
 char *debug_request_trace_json(const char *id, int *found);
 
 /* Without --debug-endpoints: XTC_TAIL_ENABLE=1|sched|all turns recording on

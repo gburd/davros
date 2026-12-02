@@ -70,7 +70,8 @@ start_server() {  # start_server <log> [env assignment] [flags...]
     local log=$1 envs=${2:-}
     shift; [ $# -gt 0 ] && shift
     env ${envs:+"$envs"} "$BIN" --model "$MODEL" --port "$PORT" --server --web-ui off --metrics \
-        --no-update-check --threads 2 --otlp-endpoint "http://127.0.0.1:$SINK_PORT" "$@" > "$log" 2>&1 &
+        --no-update-check --threads 2 --otlp-endpoint "http://127.0.0.1:$SINK_PORT" "$@" \
+        > "$log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
         curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
@@ -148,7 +149,8 @@ st=$(tail -2 "$TMP/spans.jsonl" | span_status | tr '\n' ' ')
 # The encoder routes are spans too: on this decoder model /v1/rerank and
 # /v1/systemone answer 501, each a span with its route and status.
 for r in rerank systemone; do
-    curl -s -o /dev/null -X POST "http://127.0.0.1:$PORT/v1/$r" -H "Content-Type: application/json" \
+    curl -s -o /dev/null -X POST "http://127.0.0.1:$PORT/v1/$r" \
+        -H "Content-Type: application/json" \
         -d '{"query":"q","documents":["a"],"state":{},"questions":{"a":{}}}'
 done
 wait_spans 7 || true
@@ -207,18 +209,23 @@ start_server "$TMP/server-tr.log" "" --trace-requests --parallel 2
 chat "$TMP/t"
 id=$(sed -n 's/.*"id":"\(chatcmpl-[0-9a-f]*\)".*/\1/p' "$TMP/t.json")
 wait_spans 1 || true
-python3 - "$TMP/spans.jsonl" "$id" <<'PY' && pass "--trace-requests: the span carries admit, started, first_token, done and end events and the step count" \
+msg="--trace-requests: the span carries admit, started, first_token, done and end events"
+python3 - "$TMP/spans.jsonl" "$id" <<'PY' && pass "$msg and the step count" \
     || fail "traced span: $(tail -1 "$TMP/spans.jsonl" | head -c 600)"
 import json, sys
 spans = [json.loads(l) for l in open(sys.argv[1])]
-s = [x for x in spans if any(a["key"] == "gen_ai.response.id" and a["value"]["stringValue"] == sys.argv[2]
-                             for a in x["attributes"])][0]
+def ours(x):
+    return any(a["key"] == "gen_ai.response.id" and a["value"]["stringValue"] == sys.argv[2]
+               for a in x["attributes"])
+s = [x for x in spans if ours(x)][0]
 names = [e["name"] for e in s["events"]]
 t = [int(e["timeUnixNano"]) for e in s["events"]]
 a = {x["key"]: x["value"] for x in s["attributes"]}
 ok = names[:2] == ["admit", "started"] and "first_token" in names and names[-2:] == ["done", "end"]
-ok = ok and t == sorted(t) and int(s["startTimeUnixNano"]) <= t[0] and t[-1] <= int(s["endTimeUnixNano"])
-ok = ok and int(a["davros.trace.steps"]["intValue"]) > 0 and int(a["davros.trace.token_messages"]["intValue"]) > 0
+ok = ok and t == sorted(t)
+ok = ok and int(s["startTimeUnixNano"]) <= t[0] and t[-1] <= int(s["endTimeUnixNano"])
+ok = ok and int(a["davros.trace.steps"]["intValue"]) > 0
+ok = ok and int(a["davros.trace.token_messages"]["intValue"]) > 0
 sys.exit(0 if ok else 1)
 PY
 stop_server "with --trace-requests" 10
@@ -233,14 +240,16 @@ if [ -n "${DAVROS_EMBED_MODEL:-}" ]; then
     curl -s -o "$TMP/e.json" -X POST "http://127.0.0.1:$PORT/v1/embeddings" \
         -H "Content-Type: application/json" -d '{"input":["hello world","a second input"]}'
     wait_spans 1 || true
-    python3 - "$TMP/spans.jsonl" "$TMP/e.json" <<'PY' && pass "/v1/embeddings: a span with status 200, the request id, input tokens, queue time and its events" \
+    msg="/v1/embeddings: a span with status 200, the request id, input tokens, queue time"
+    python3 - "$TMP/spans.jsonl" "$TMP/e.json" <<'PY' && pass "$msg and its events" \
         || fail "embeddings span: $(tail -1 "$TMP/spans.jsonl" | head -c 600)"
 import json, sys
 s = json.loads(open(sys.argv[1]).readline())
 u = json.load(open(sys.argv[2]))["usage"]["prompt_tokens"]
 a = {x["key"]: x["value"] for x in s["attributes"]}
 names = [e["name"] for e in s.get("events", [])]
-sys.exit(0 if s["name"] == "POST /v1/embeddings" and a["http.response.status_code"]["intValue"] == "200"
+sys.exit(0 if s["name"] == "POST /v1/embeddings"
+         and a["http.response.status_code"]["intValue"] == "200"
          and a["gen_ai.response.id"]["stringValue"].startswith("embd-")
          and int(a["gen_ai.usage.input_tokens"]["intValue"]) == u and "davros.queue_time_s" in a
          and names == ["admit", "started", "done", "end"] else 1)

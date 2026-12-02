@@ -186,15 +186,20 @@ static void test_trace_events(void) {
     t.n_steps = 3;
     t.step_rows = 12;
     char *j = otlp_json(&s, &t, 1, "davros");
-    TEST_ASSERT(j && strstr(j, "\"events\":[{\"timeUnixNano\":\"1795987000000001000\",\"name\":\"admit\""),
+    TEST_ASSERT(j && strstr(j, "\"events\":[{\"timeUnixNano\":\"1795987000000001000\","
+                               "\"name\":\"admit\""),
                 "admit 1 us after the span's start");
-    TEST_ASSERT(j && strstr(j, "\"name\":\"queued\",\"attributes\":[{\"key\":\"davros.queue_position\","
+    TEST_ASSERT(j && strstr(j, "\"name\":\"queued\",\"attributes\":"
+                               "[{\"key\":\"davros.queue_position\","
                                "\"value\":{\"intValue\":\"2\"}}]"), "queued with its position");
-    TEST_ASSERT(j && strstr(j, "{\"timeUnixNano\":\"1795987000000004000\",\"name\":\"first_token\"}") &&
+    TEST_ASSERT(j && strstr(j, "{\"timeUnixNano\":\"1795987000000004000\","
+                               "\"name\":\"first_token\"}") &&
                 !strstr(j, "1795987000000004500"), "only the first token message is an event");
-    TEST_ASSERT(j && strstr(j, "\"name\":\"end\",\"attributes\":[{\"key\":\"http.response.status_code\""),
+    TEST_ASSERT(j && strstr(j, "\"name\":\"end\",\"attributes\":"
+                               "[{\"key\":\"http.response.status_code\""),
                 "the end with its status");
-    TEST_ASSERT(j && strstr(j, "\"key\":\"davros.trace.token_messages\",\"value\":{\"intValue\":\"2\"}") &&
+    TEST_ASSERT(j && strstr(j, "\"key\":\"davros.trace.token_messages\","
+                               "\"value\":{\"intValue\":\"2\"}") &&
                 strstr(j, "\"key\":\"davros.trace.steps\",\"value\":{\"intValue\":\"3\"}") &&
                 strstr(j, "\"key\":\"davros.trace.step_rows\",\"value\":{\"intValue\":\"12\"}"),
                 "counts as attributes");

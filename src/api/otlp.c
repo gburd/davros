@@ -221,10 +221,18 @@ static void trace_events(JsonBuf *jb, const OtlpSpan *s, const ReqTrace *t) {
         const ReqTraceEvent *e = &t->events[i];
         long long d = (long long)e->detail;
         switch (e->kind) {
-        case DV_TAIL_ADMIT:    span_event(jb, &first, s, e->t_ns, "admit", "davros.choice", d); break;
-        case DV_TAIL_QUEUED:   span_event(jb, &first, s, e->t_ns, "queued", "davros.queue_position", d); break;
-        case DV_TAIL_STARTED:  span_event(jb, &first, s, e->t_ns, "started", NULL, 0); break;
-        case DV_TAIL_DONE:     span_event(jb, &first, s, e->t_ns, "done", "davros.choice", d); break;
+        case DV_TAIL_ADMIT:
+            span_event(jb, &first, s, e->t_ns, "admit", "davros.choice", d);
+            break;
+        case DV_TAIL_QUEUED:
+            span_event(jb, &first, s, e->t_ns, "queued", "davros.queue_position", d);
+            break;
+        case DV_TAIL_STARTED:
+            span_event(jb, &first, s, e->t_ns, "started", NULL, 0);
+            break;
+        case DV_TAIL_DONE:
+            span_event(jb, &first, s, e->t_ns, "done", "davros.choice", d);
+            break;
         case DV_TAIL_REJECTED:
             span_event(jb, &first, s, e->t_ns, "rejected", "http.response.status_code", d);
             break;

@@ -998,10 +998,14 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             "# HELP davros_engine_restarts_total Times the scheduler was restarted after a crash.\n"
             "# TYPE davros_engine_restarts_total counter\n"
             "davros_engine_restarts_total %d\n"
-            "# HELP davros_services_up 1 while the supervisor of the update checker and config writer runs; 0 while it waits to be restarted (GET /v1/update and POST /v1/config/defaults then answer 503).\n"
+            "# HELP davros_services_up 1 while the supervisor of the update checker and config"
+            " writer runs; 0 while it waits to be restarted (GET /v1/update and POST"
+            " /v1/config/defaults then answer 503).\n"
             "# TYPE davros_services_up gauge\n"
             "davros_services_up %d\n"
-            "# HELP davros_services_crashes_total Crashes of the update checker and config writer (a fault or an error exit); each is restarted after a delay that doubles from 0.1 s to 30 s.\n"
+            "# HELP davros_services_crashes_total Crashes of the update checker and config writer"
+            " (a fault or an error exit); each is restarted after a delay that doubles from 0.1 s"
+            " to 30 s.\n"
             "# TYPE davros_services_crashes_total counter\n"
             "davros_services_crashes_total %d\n"
             "# HELP davros_loop_stalls_total Server event-loop runs over the 20 ms budget.\n"
@@ -1299,7 +1303,8 @@ static int handle_request_trace(Conn *c, const char *query, const char *extra_he
     for (size_t i = 0; ok && i < n; i++)
         ok = isalnum((unsigned char)id[i]) || id[i] == '-' || id[i] == '_';
     if (!ok) {
-        send_error_ex(c, 400, "id: a request id (chatcmpl-..., cmpl-..., resp-..., msg-...)", extra_headers);
+        send_error_ex(c, 400, "id: a request id (chatcmpl-..., cmpl-..., resp-..., msg-...)",
+                      extra_headers);
         return 400;
     }
     int found = 0;
@@ -1314,7 +1319,8 @@ static int handle_debug(Conn *c, ApiContext *ctx, const char *what, const char *
         return handle_request_trace(c, what + 5, extra_headers);
     if (!ctx->server_config.debug_endpoints) {
         send_error_ex(c, 404, ctx->server_config.trace_requests
-                                  ? "Only /debug/trace?id= is on (start with --debug-endpoints for the rest)"
+                                  ? "Only /debug/trace?id= is on (start with "
+                                    "--debug-endpoints for the rest)"
                                   : "Debug endpoints disabled (start with --debug-endpoints)",
                       extra_headers);
         return 404;
@@ -3307,7 +3313,8 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
                 handed_back = 1;
                 EngineJob *job = &ch->cj->job;
                 (void)xtc_tail_app(kind == ENGINE_DONE ? DV_TAIL_DONE : DV_TAIL_REJECTED,
-                                   kind == ENGINE_DONE ? (uint64_t)idx : (uint64_t)job->reject_status);
+                                   kind == ENGINE_DONE ? (uint64_t)idx
+                                                       : (uint64_t)job->reject_status);
                 if (kind == ENGINE_DONE) {
                     ch->finished = 1;
                     hold = 0;
@@ -3755,7 +3762,8 @@ static int exclusive_wait(Conn *c, ApiContext *ctx, EngineJob *job, const char *
                           const char *extra_headers) {
     job->requester = xtc_self();
     const int64_t t_arrival = xtc_clock_mono();
-    snprintf(job->public_id, sizeof(job->public_id), "%s-%llx", id_prefix, (unsigned long long)t_arrival);
+    snprintf(job->public_id, sizeof(job->public_id), "%s-%llx", id_prefix,
+             (unsigned long long)t_arrival);
     snprintf(c->id, sizeof(c->id), "%s", job->public_id);   /* req_log, the span, /debug/procs */
     (void)xtc_proc_set_label(c->id);
     (void)xtc_tail_app(DV_TAIL_REQUEST, req_trace_key(c->id));

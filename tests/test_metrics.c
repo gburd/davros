@@ -55,7 +55,10 @@ static void test_render_shape(void) {
     if (n == 0) { FAIL("render_shape", "expected non-empty output"); return; }
     if (!strstr(buf, "# HELP")) { FAIL("render_shape", "missing HELP line"); return; }
     if (!strstr(buf, "# TYPE")) { FAIL("render_shape", "missing TYPE line"); return; }
-    if (!strstr(buf, "davros_uptime_seconds")) { FAIL("render_shape", "missing uptime metric"); return; }
+    if (!strstr(buf, "davros_uptime_seconds")) {
+        FAIL("render_shape", "missing uptime metric");
+        return;
+    }
     PASS("render_shape");
 }
 
@@ -73,7 +76,8 @@ static void test_counters_reflect_increments(void) {
 
     metrics_record_request(m, 302);   /* no class of its own: not counted */
     char *page = registry_page();
-    int ok = page && strstr(page, "# HELP davros_requests_total Total HTTP requests handled, by status class.\n"
+    int ok = page && strstr(page, "# HELP davros_requests_total Total HTTP requests handled,"
+                                  " by status class.\n"
                                   "# TYPE davros_requests_total counter\n"
                                   "davros_requests_total{status=\"2xx\"} 2\n"
                                   "davros_requests_total{status=\"4xx\"} 1\n"
@@ -89,7 +93,10 @@ static void test_counters_reflect_increments(void) {
 static void test_many_increments_no_overflow(void) {
     MetricsState *m = new_metrics();
     for (int i = 0; i < 100000; i++) metrics_record_request(m, 200);
-    if (xtc_counter_read(m->requests[0]) != 100000) { FAIL("many_increments_no_overflow", "expected 100000"); return; }
+    if (xtc_counter_read(m->requests[0]) != 100000) {
+        FAIL("many_increments_no_overflow", "expected 100000");
+        return;
+    }
     PASS("many_increments_no_overflow");
 }
 
@@ -205,7 +212,8 @@ static int reg_cb(const char *name, xtc_metric_kind_t kind, const void *h, void 
         if (h == mine[i] && strncmp(name, "davros_", 7) == 0) w->n_davros++;
     if (h == m->tokens_generated_total && kind == XTC_METRIC_COUNTER)
         w->tokens = (long long)xtc_counter_read((const xtc_counter_t *)h);
-    if (kind == XTC_METRIC_FAMILY && (h == m->requests_fam || h == m->rejections_fam)) w->families++;
+    if (kind == XTC_METRIC_FAMILY && (h == m->requests_fam || h == m->rejections_fam))
+        w->families++;
     return 0;
 }
 
@@ -237,9 +245,11 @@ static void test_libxtc_registry(void) {
     xtc_metrics_iterate(reg_cb, &after);
     metrics_fini(&m);   /* twice: no-op */
     if (ok && after.n_davros == 0 && after.families == 0) PASS("libxtc_registry");
-    else { printf("davros metrics in registry %d (want 6), families %d (want 2), after fini %d and %d\n",
-                  w.n_davros, w.families, after.n_davros, after.families);
-           FAIL("libxtc_registry", "see above"); }
+    else {
+        printf("davros metrics in registry %d (want 6), families %d (want 2), "
+               "after fini %d and %d\n", w.n_davros, w.families, after.n_davros, after.families);
+        FAIL("libxtc_registry", "see above");
+    }
 }
 
 int main(void) {

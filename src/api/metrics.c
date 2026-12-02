@@ -73,8 +73,8 @@ void metrics_init(MetricsState *m) {
     counter_family(&m->requests_fam, m->requests, "davros_requests_total",
                    "Total HTTP requests handled, by status class.", "status", classes, 3);
     counter_family(&m->rejections_fam, m->rejections, "davros_admission_rejections_total",
-                   "Generation requests refused: 429 busy/queue full/timeout, 503 shutdown/restart.",
-                   "code", codes, 2);
+                   "Generation requests refused: 429 busy/queue full/timeout, "
+                   "503 shutdown/restart.", "code", codes, 2);
     m->tokens_generated_total = counter("davros_tokens_generated_total",
         "Total tokens generated across all requests.");
     if (xtc_gauge_create("davros_active_connections", &m->active_connections) == XTC_OK &&

@@ -417,7 +417,9 @@ static int req_msg_cb(const xtc_trace_rec_t *r, void *user) {
     JsonBuf *jb = m->jb;
     if (m->n++) jb_raw(jb, ",");
     jb_raw(jb, "{"); jb_key(jb, "hlc"); jb_int(jb, (long long)r->hlc);
-    if (r->kind == XTC_TRACE_RECV) { jb_raw(jb, ","); jb_key(jb, "cause"); jb_int(jb, (long long)r->cause); }
+    if (r->kind == XTC_TRACE_RECV) {
+        jb_raw(jb, ","); jb_key(jb, "cause"); jb_int(jb, (long long)r->cause);
+    }
     jb_raw(jb, ","); jb_key(jb, "t_us"); jb_int(jb, (long long)(t_us - t0));
     jb_raw(jb, ","); jb_key(jb, "kind"); jb_str(jb, trace_kind(r->kind));
     jb_raw(jb, ","); jb_key(jb, "peer"); jb_str(jb, xtc_pid_is_none(r->peer) ? NULL : b);
@@ -437,7 +439,8 @@ static void req_trace_body(JsonBuf *jb, const ReqTrace *t) {
     jb_raw(jb, ","); jb_key(jb, "events"); jb_raw(jb, "[");
     for (int i = 0; i < t->n_events; i++) {
         const ReqTraceEvent *e = &t->events[i];
-        jb_raw(jb, i ? ",{" : "{"); jb_key(jb, "t_us"); jb_int(jb, (long long)((e->t_ns - t->t0_ns) / 1000));
+        jb_raw(jb, i ? ",{" : "{"); jb_key(jb, "t_us");
+        jb_int(jb, (long long)((e->t_ns - t->t0_ns) / 1000));
         jb_raw(jb, ","); jb_key(jb, "kind"); jb_str(jb, req_trace_kind_name(e->kind));
         jb_raw(jb, ","); jb_key(jb, "detail"); jb_int(jb, (long long)e->detail);
         jb_raw(jb, "}");
@@ -450,7 +453,8 @@ static void req_trace_body(JsonBuf *jb, const ReqTrace *t) {
         const ReqTraceStep *st = &t->steps[i];
         char tid[64];
         pid_str(st->thread, tid, sizeof(tid));
-        jb_raw(jb, i ? ",{" : "{"); jb_key(jb, "t_us"); jb_int(jb, (long long)((st->t_ns - t->t0_ns) / 1000));
+        jb_raw(jb, i ? ",{" : "{"); jb_key(jb, "t_us");
+        jb_int(jb, (long long)((st->t_ns - t->t0_ns) / 1000));
         jb_raw(jb, ","); jb_key(jb, "rows"); jb_int(jb, (long long)st->rows);
         jb_raw(jb, ","); jb_key(jb, "thread"); jb_str(jb, tid);
         jb_raw(jb, "}");
