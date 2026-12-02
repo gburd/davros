@@ -71,9 +71,9 @@ static void scan_run(const ScanArgs *a, const Mamba2Run *run, int h) {
         const float *row = a->xbc + (size_t)t * (size_t)a->conv_dim;
         const float *x = row + (size_t)h * (size_t)hd;
         const float *B = row + sh->d_inner + (size_t)g * (size_t)ds;
-        const float *C = row + sh->d_inner + (size_t)sh->n_group * (size_t)ds + (size_t)g * (size_t)ds;
-        const float dt = softplus(a->zxbcdt[(size_t)t * (size_t)a->d_in_proj + (size_t)a->dt_off + (size_t)h] +
-                                  a->L->dt_b[h]);
+        const float *C = B + (size_t)sh->n_group * (size_t)ds;
+        const size_t dt_at = (size_t)t * (size_t)a->d_in_proj + (size_t)a->dt_off + (size_t)h;
+        const float dt = softplus(a->zxbcdt[dt_at] + a->L->dt_b[h]);
         const float dA = expf(dt * a->L->A[h]);
         float *y = a->y + (size_t)t * (size_t)sh->d_inner + (size_t)h * (size_t)hd;
         for (int i = 0; i < hd; i++) {
@@ -109,13 +109,15 @@ static void conv_rows(float *xbc_out, const float *zxbcdt, int n_rows, int d_in_
             float *st = runs[ri].conv_state + (size_t)c * (size_t)cw;
             const float *w = L->conv_w + (size_t)c * (size_t)d_conv;
             for (int t = t0; t < t1; t++) {
-                const float in = zxbcdt[(size_t)t * (size_t)d_in_proj + (size_t)xbc_off + (size_t)c];
+                const size_t at = (size_t)t * (size_t)d_in_proj + (size_t)xbc_off + (size_t)c;
+                const float in = zxbcdt[at];
                 float acc = 0.0f;
                 for (int k = 0; k < cw; k++) acc += st[k] * w[k];
                 acc += in * w[cw];
                 for (int k = 0; k + 1 < cw; k++) st[k] = st[k + 1];
                 st[cw - 1] = in;
-                xbc_out[(size_t)t * (size_t)conv_dim + (size_t)c] = acc + (L->conv_b ? L->conv_b[c] : 0.0f);
+                const float bias = L->conv_b ? L->conv_b[c] : 0.0f;
+                xbc_out[(size_t)t * (size_t)conv_dim + (size_t)c] = acc + bias;
             }
         }
     }

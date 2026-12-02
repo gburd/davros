@@ -171,9 +171,12 @@ static TernaryError attn_rows(float *out, const float *xn, int n_rows, const Nem
                               const NemoScratch *sc, int dim, ThreadPool *tp) {
     const int hd = nw->head_dim, qd = nw->n_heads * hd, kvd = nw->n_kv_heads * hd;
     const NemoAttnLayer *A = &L->attn;
-    tn_dense_matmul_dispatch_batch(sc->q, xn, (const tn_i8 *)A->wq, A->wq_type, dim, qd, n_rows, tp);
-    tn_dense_matmul_dispatch_batch(sc->kb, xn, (const tn_i8 *)A->wk, A->wk_type, dim, kvd, n_rows, tp);
-    tn_dense_matmul_dispatch_batch(sc->vb, xn, (const tn_i8 *)A->wv, A->wv_type, dim, kvd, n_rows, tp);
+    tn_dense_matmul_dispatch_batch(sc->q, xn, (const tn_i8 *)A->wq, A->wq_type, dim, qd, n_rows,
+                                   tp);
+    tn_dense_matmul_dispatch_batch(sc->kb, xn, (const tn_i8 *)A->wk, A->wk_type, dim, kvd, n_rows,
+                                   tp);
+    tn_dense_matmul_dispatch_batch(sc->vb, xn, (const tn_i8 *)A->wv, A->wv_type, dim, kvd, n_rows,
+                                   tp);
     /* Every row's K/V into its own sequence's cache before any row reads. */
     for (int ri = 0; ri < n_runs; ri++) {
         const NemoRun *R = &runs[ri];
@@ -183,15 +186,17 @@ static TernaryError attn_rows(float *out, const float *xn, int n_rows, const Nem
         for (int r = R->r0; r < R->r0 + R->n; r++)
             for (int h = 0; h < nw->n_kv_heads; h++) {
                 const size_t dst = ((size_t)h * ms + (size_t)(R->pos + r - R->r0)) * hd;
-                memcpy(kc + dst, sc->kb + (size_t)r * kvd + (size_t)h * hd, (size_t)hd * sizeof(float));
-                memcpy(vc + dst, sc->vb + (size_t)r * kvd + (size_t)h * hd, (size_t)hd * sizeof(float));
+                const size_t src = (size_t)r * kvd + (size_t)h * hd;
+                memcpy(kc + dst, sc->kb + src, (size_t)hd * sizeof(float));
+                memcpy(vc + dst, sc->vb + src, (size_t)hd * sizeof(float));
             }
     }
     AttnArgs aa = { nw, runs, sc, (size_t)L->attn_index };
     const int items = n_rows * nw->n_heads;
     if (tp) threadpool_dispatch(tp, attn_task, &aa, items);
     else    attn_task(&aa, 0, 0, items);
-    tn_dense_matmul_dispatch_batch(out, sc->ao, (const tn_i8 *)A->wo, A->wo_type, qd, dim, n_rows, tp);
+    tn_dense_matmul_dispatch_batch(out, sc->ao, (const tn_i8 *)A->wo, A->wo_type, qd, dim, n_rows,
+                                   tp);
     return TN_OK;
 }
 
@@ -211,11 +216,13 @@ static TernaryError stack_runs(float *x, int n_rows, const NemoRun *runs, int n_
                                const Config *cfg, ThreadPool *tp) {
     const int dim = cfg->dim;
     const size_t row_n = (size_t)n_rows * (size_t)dim;
-    const long long conv_len = mamba2_conv_state_len(&nw->ssm), ssm_len = mamba2_ssm_state_len(&nw->ssm);
+    const long long conv_len = mamba2_conv_state_len(&nw->ssm);
+    const long long ssm_len = mamba2_ssm_state_len(&nw->ssm);
     for (int l = 0; l < nw->n_layers; l++) {
         const NemoLayer *L = &nw->layers[l];
         for (int r = 0; r < n_rows; r++)
-            tn_rmsnorm(sc->xn + (size_t)r * dim, x + (size_t)r * dim, L->norm, dim, cfg->rms_norm_eps);
+            tn_rmsnorm(sc->xn + (size_t)r * dim, x + (size_t)r * dim, L->norm, dim,
+                       cfg->rms_norm_eps);
         TernaryError e;
         if (L->kind == NEMO_MAMBA) {
             for (int ri = 0; ri < n_runs; ri++) {
@@ -224,7 +231,8 @@ static TernaryError stack_runs(float *x, int n_rows, const NemoRun *runs, int n_
                                           st->conv + (size_t)L->ssm_index * (size_t)conv_len,
                                           st->ssm + (size_t)L->ssm_index * (size_t)ssm_len };
             }
-            e = mamba2_forward_runs(sc->tmp, sc->xn, n_rows, dim, &L->mamba, &nw->ssm, sc->m2, n_runs, tp);
+            e = mamba2_forward_runs(sc->tmp, sc->xn, n_rows, dim, &L->mamba, &nw->ssm, sc->m2,
+                                    n_runs, tp);
         } else if (L->kind == NEMO_ATTN) {
             e = attn_rows(sc->tmp, sc->xn, n_rows, L, nw, runs, n_runs, sc, dim, tp);
         } else {
@@ -267,7 +275,8 @@ TernaryError nemotron_h_forward_multi(float *x, NemotronHState *const *states, c
     /* Step 1: the runs, rows of one state together and in position order;
      * a state in two runs is refused (its second run would start where
      * the first left it only by luck). */
-    const size_t qd = (size_t)nw->n_heads * nw->head_dim, kvd = (size_t)nw->n_kv_heads * nw->head_dim;
+    const size_t qd = (size_t)nw->n_heads * nw->head_dim;
+    const size_t kvd = (size_t)nw->n_kv_heads * nw->head_dim;
     const size_t per_row = 2 * (size_t)cfg->dim + 2 * qd + 2 * kvd;
     size_t fbytes, ibytes;
     if (tn_size_mul3((size_t)n_rows, per_row, sizeof(float), &fbytes) ||

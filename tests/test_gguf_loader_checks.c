@@ -2219,9 +2219,11 @@ static void nemotron_multi_check(Loaded *L) {
         const int ha[3] = { 1, 4, 2 }, hc[3] = { 5, 1, 4 };
         for (int side = 0; side < 2; side++) {
             RunState *st = side ? mul : ref;
-            for (int p = 0; p < 3; p++) transformer_forward(ha[p], p, cfg, &L->w, &st[0], &L->mc, tp);
+            for (int p = 0; p < 3; p++)
+                transformer_forward(ha[p], p, cfg, &L->w, &st[0], &L->mc, tp);
             transformer_forward(3, 0, cfg, &L->w, &st[1], &L->mc, tp);
-            for (int p = 0; p < 3; p++) transformer_forward(hc[p], p, cfg, &L->w, &st[2], &L->mc, tp);
+            for (int p = 0; p < 3; p++)
+                transformer_forward(hc[p], p, cfg, &L->w, &st[2], &L->mc, tp);
         }
         int tokens[4] = { 5, 0, 2, 3 }, pos[4] = { 3, 1, 0, 1 };
         const int seq[4] = { 0, 1, 2, 2 };
@@ -2231,14 +2233,16 @@ static void nemotron_multi_check(Loaded *L) {
             memcpy(want[k], ref[seq[k]].x, sizeof(want[k]));
         }
         RunState *st[4] = { &mul[0], &mul[1], &mul[2], &mul[2] };
-        TEST_ASSERT(transformer_forward_multi_rows(tokens, NULL, pos, st, 4, 0, NULL, cfg, &L->w, &sb,
-                                                   &L->mc, tp, NULL) == TN_OK, "Nemotron-H rows call");
+        TEST_ASSERT(transformer_forward_multi_rows(tokens, NULL, pos, st, 4, 0, NULL, cfg, &L->w,
+                                                   &sb, &L->mc, tp, NULL) == TN_OK,
+                    "Nemotron-H rows call");
         for (int k = 0; k < 4; k++) {
             memcpy(got[k], sb.x + (size_t)k * NH_D, sizeof(got[k]));
             tn_rmsnorm(got[k], got[k], L->w.rms_final_weight, NH_D, cfg->rms_norm_eps);
         }
         TEST_ASSERT(memcmp(got, want, sizeof(want)) == 0,
-                    pass ? "Nemotron-H rows of 3 sequences == each stepped alone (bits; 2-thread pool)"
+                    pass ? "Nemotron-H rows of 3 sequences == each stepped alone "
+                           "(bits; 2-thread pool)"
                          : "Nemotron-H rows of 3 sequences == each stepped alone (bits)");
         int same = 1;
         for (int i = 0; i < 3; i++) {
@@ -2252,11 +2256,13 @@ static void nemotron_multi_check(Loaded *L) {
         if (pass == 1) {
             int t3[3] = { 1, 2, 3 }, split[3] = { 5, 3, 6 }, gap[1] = { 7 };
             RunState *s3[3] = { &mul[0], &mul[1], &mul[0] };
-            TEST_ASSERT(transformer_forward_multi_rows(t3, NULL, split, s3, 3, 0, NULL, cfg, &L->w,
-                                                       &sb, &L->mc, tp, NULL) == TN_ERR_INVALID_ARGS,
+            TEST_ASSERT(transformer_forward_multi_rows(t3, NULL, split, s3, 3, 0, NULL, cfg,
+                                                       &L->w, &sb, &L->mc, tp, NULL) ==
+                            TN_ERR_INVALID_ARGS,
                         "a state's rows split by another state's are refused");
-            TEST_ASSERT(transformer_forward_multi_rows(t3, NULL, gap, s3, 1, 0, NULL, cfg, &L->w, &sb,
-                                                       &L->mc, tp, NULL) == TN_ERR_INVALID_ARGS,
+            TEST_ASSERT(transformer_forward_multi_rows(t3, NULL, gap, s3, 1, 0, NULL, cfg, &L->w,
+                                                       &sb, &L->mc, tp, NULL) ==
+                            TN_ERR_INVALID_ARGS,
                         "a position that is not the next one is refused");
         }
         for (int i = 0; i < 3; i++) {
@@ -2288,7 +2294,8 @@ static void test_nemotron_h_layer_kinds(void) {
         TEST_ASSERT(L.w.embd_raw && L.w.wcls_raw_type == GGUF_TYPE_Q8_0, "Q8_0 embedding and head in place");
         TEST_ASSERT(L.mc.n_attn_layers == 1 && kv_strategy_bytes_per_token(&L.cfg, &L.mc) == 1 * 2 * 64 * 4 * 2,
                     "KV budget counts the attention layer only");
-        TEST_ASSERT(transformer_forward_multi_supported(&L.w, &L.mc), "a batched multi-sequence path");
+        TEST_ASSERT(transformer_forward_multi_supported(&L.w, &L.mc),
+                    "a batched multi-sequence path");
         nemotron_multi_check(&L);
         RunState s;
         L.cfg.seq_len = 8;
