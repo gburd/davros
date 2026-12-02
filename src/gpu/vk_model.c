@@ -101,6 +101,23 @@ static int MV_ROWS_CM = 4, CM_SMALL_ROWS = 64;
  * for 4,2,1,4,2 and 103.9-106.0 for 4,2,2,4,2; Qwen2.5-7B Q8_0 335-337
  * against 387-392 and 364-368. */
 static const uint32_t Q8CM_SHAPE[6] = { 256, 8, 1, 1, 4, 2 };
+/* matmul_kq_cm's shapes (2026-12-02): Q4_K, Q6_K, and Q6_K for a step of
+ * at least KQ_WIDE_WGS workgroups. Each is Q8CM_SHAPE's 128 x 64 tile, so
+ * they share its dispatch grid. Each output adds the same terms in the
+ * same order in any shape, but the compiled code can still round
+ * differently: on an RTX 3070 Ti the two Q6_K shapes give the same bits
+ * (test_vk_ops checks it, as a step's size picks one) and Q4_K's own and
+ * Q8CM_SHAPE do not, so Q4_K takes one shape at every size. By a sweep on an
+ * RTX 3070 Ti (GPU ms of a prompt step's Q4_K or Q6_K matmuls, Q4_K_M
+ * files): Q4_K at 4,2,2,2,4 against Q8CM_SHAPE, Mistral-7B 128 rows 72.5
+ * against 78.3, 512 rows 246 against 276, SmolLM2-1.7B the same; Q6_K at
+ * 4,1,2,4,2, Mistral-7B 512 rows 50 against 65, SmolLM2-1.7B 11.5 against
+ * 19.5, but slower in steps under about 96 workgroups (SmolLM2-1.7B 256
+ * rows, 64 workgroups: 9.6 against 9.0). */
+static const uint32_t KQCM_SHAPE[3][6] = {
+    { 256, 4, 2, 2, 2, 4 }, { 256, 8, 1, 1, 4, 2 }, { 128, 4, 1, 2, 4, 2 } };
+#define KQ_WIDE_WGS 96
+
 /* matvec_q8 pipelines, one per input-row pass width NC = 1, 2, 4, 8, 16
  * (a step of n rows takes the smallest NC >= n), with WR weight rows per
  * subgroup. WR by an RTX 3070 Ti sweep (2026-11-15, SmolLM2-1.7B shapes);
@@ -116,6 +133,19 @@ static const uint32_t MVQ_WR[MVQ_N] = { 2, 1, 1, 4, 4 };
  * WT_TR, trellis codes, has kernels of its own (trellis_*.comp): it never
  * reaches the matmul shaders' wtype. */
 enum { WT_F32 = 0, WT_F16 = 1, WT_Q8_0 = 2, WT_Q4K = 3, WT_Q6K = 4, WT_TR = 5 };
+
+/* matmul_kq_cm's shared arrays for weight type t in shape ks {LOCAL, WM,
+ * WN, TM, TN, KB}: the quants of BM input rows and of NH copies of BN
+ * weight rows a block (2 for Q6_K's two scale groups; 16 bytes per block
+ * half, one padding unit per row), their scales, Q4_K's min scales and
+ * code sums (4 floats each otherwise), and a 16 x 16 f32 matrix per
+ * subgroup. */
+static size_t kq_shared_bytes(const uint32_t *ks, uint32_t t) {
+    size_t bm = (size_t)ks[1] * ks[3] * 16, bn = (size_t)ks[2] * ks[4] * 16, kb = ks[5];
+    size_t nh = t == WT_Q6K ? 2 : 1, mk = t == WT_Q4K;
+    return 16 * ((kb * 2 + 1) * bm + (kb * nh * 2 + 1) * bn) + 4 * kb * (bm + nh * bn) +
+           4 * (mk ? kb * (bm + bn) : 8) + (size_t)ks[1] * ks[2] * 1024;
+}
 
 /* Trellis projections (2026-11-23): steps of up to TR_MV_ROWS rows run
  * trellis_mv.comp on the codes; larger ones dequantize the matrix to F16
@@ -185,9 +215,10 @@ struct VkModel {
     VkPipe *p_matvec_kq[MVQ_N];           /* Q4_K and Q6_K on 8-bit activations, as matvec_q8 */
     /* Q8_0 steps past mv_rows_q8 (matmul_q8 or matmul_q8_cm); NULL: the f16/f32 matmuls. */
     VkPipe *p_matmul_q8;
-    /* matmul_kq_cm for Q4_K ([0]) and Q6_K ([1]) steps past mv_rows_q8, on
+    /* matmul_kq_cm for Q4_K ([0]) and Q6_K ([1]; [2] in steps of at least
+     * KQ_WIDE_WGS workgroups, NULL: [1]) steps past mv_rows_q8, on
      * matmul_q8_cm's tile; NULL: matmul_cm. */
-    VkPipe *p_matmul_kq_cm[2];
+    VkPipe *p_matmul_kq_cm[3];
     uint32_t q8mm_bm, q8mm_bn;            /* its tile: weight rows x input rows */
     VkPipe *p_attn_rows;                  /* NULL for head widths other than 64 and 128 */
     VkPipe *p_qk_norm;
@@ -833,7 +864,7 @@ void vk_model_free(VkModel *m) {
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm,
                      m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine,
                      m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8,
-                     m->p_matmul_kq_cm[0], m->p_matmul_kq_cm[1] };
+                     m->p_matmul_kq_cm[0], m->p_matmul_kq_cm[1], m->p_matmul_kq_cm[2] };
     for (size_t i = 0; i < sizeof(ps) / sizeof(*ps); i++) vk_pipe_free(c, ps[i]);
     for (int i = 0; i < MVQ_N; i++) vk_pipe_free(c, m->p_matvec_q8[i]);
     for (int i = 0; i < MVQ_N; i++) vk_pipe_free(c, m->p_matvec_kq[i]);
@@ -1003,25 +1034,24 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
                 vk_pipe_set_name(m->p_matmul_q8, "matmul_q8_cm");
                 if (!m->p_matmul_q8) FAIL("could not create the int8 cooperative-matrix pipeline");
             }
-            /* matmul_kq_cm.comp (2026-12-01), the same tile for Q4_K and Q6_K
-             * (spec 6 = WT), each where its shared arrays fit: the input
-             * quants, NH weight copies a block (2 for Q6_K's two scale
-             * groups), the scales (input, NH weight), Q4_K's min scales and
-             * code sums (4 floats each otherwise), and the subgroups'
-             * matrices. A K-quant pipeline needs more than Q8_0's, so it
-             * never exists without it. */
-            for (uint32_t t = WT_Q4K; m->p_matmul_q8 && t <= WT_Q6K; t++) {
-                size_t nh = t == WT_Q6K ? 2 : 1, mk = t == WT_Q4K;
-                size_t kq_shared = (size_t)16 * ((sh[5] * 2 + 1) * in_rows +
-                                                 (sh[5] * nh * 2 + 1) * w_rows) +
-                                   (size_t)4 * sh[5] * (in_rows + nh * w_rows) +
-                                   (size_t)4 * (mk ? sh[5] * (in_rows + w_rows) : 8) +
-                                   (size_t)sh[1] * sh[2] * 1024;
-                if (kq_shared > vk_shared_bytes(vk)) continue;
-                const uint32_t spec[7] = { sh[0], sh[1], sh[2], sh[3], sh[4], sh[5], t };
+            /* matmul_kq_cm.comp (2026-12-01) for Q4_K and Q6_K (spec 6 =
+             * WT) in KQCM_SHAPE's shapes, or in matmul_q8_cm's where a
+             * type's own does not fit in shared memory (no wide Q6_K
+             * pipeline then) or DAVROS_VK_Q8CM_SHAPE names another. A
+             * K-quant pipeline needs more than Q8_0's, so it never exists
+             * without it. */
+            static const char *const kq_names[3] = { "matmul_kq_cm_q4k", "matmul_kq_cm_q6k",
+                                                     "matmul_kq_cm_q6w" };
+            int own = memcmp(sh, Q8CM_SHAPE, sizeof(sh)) == 0;
+            for (int i = 0; m->p_matmul_q8 && i < 3; i++) {
+                uint32_t t = i == 0 ? WT_Q4K : WT_Q6K;
+                const uint32_t *ks = own ? KQCM_SHAPE[i] : sh;
+                if (kq_shared_bytes(ks, t) > vk_shared_bytes(vk)) ks = sh;
+                if ((i == 2 && ks == sh) || kq_shared_bytes(ks, t) > vk_shared_bytes(vk)) continue;
+                const uint32_t spec[7] = { ks[0], ks[1], ks[2], ks[3], ks[4], ks[5], t };
                 VkPipe *pp = vk_pipe_new(vk, VKS_MATMUL_KQ_CM, VKS_MATMUL_KQ_CM_LEN, 48, spec, 7);
-                vk_pipe_set_name(pp, t == WT_Q4K ? "matmul_kq_cm_q4k" : "matmul_kq_cm_q6k");
-                m->p_matmul_kq_cm[t - WT_Q4K] = pp;
+                vk_pipe_set_name(pp, kq_names[i]);
+                m->p_matmul_kq_cm[i] = pp;
                 if (!pp) FAIL("could not create the int8 cooperative-matrix pipeline");
             }
         }
@@ -1347,7 +1377,7 @@ void vk_model_profile_report(VkModel *m, FILE *f) {
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm,
                      m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine,
                      m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8,
-                     m->p_matmul_kq_cm[0], m->p_matmul_kq_cm[1],
+                     m->p_matmul_kq_cm[0], m->p_matmul_kq_cm[1], m->p_matmul_kq_cm[2],
                      m->p_matvec_q8[0], m->p_matvec_q8[1], m->p_matvec_q8[2], m->p_matvec_q8[3],
                      m->p_matvec_q8[4],
                      m->p_matvec_kq[0], m->p_matvec_kq[1], m->p_matvec_kq[2], m->p_matvec_kq[3],
@@ -1417,12 +1447,16 @@ static void mm(VkModel *m, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d,
                     ((uint32_t)d + per_wg - 1) / per_wg, 1, 1);
         break;
     }
-    case MM_Q8MM:
+    case MM_Q8MM: {
+        uint32_t gx = ((uint32_t)d + m->q8mm_bm - 1) / m->q8mm_bm;
+        uint32_t gy = ((uint32_t)rows + m->q8mm_bn - 1) / m->q8mm_bn;
+        VkPipe *pp = wt == WT_Q8_0 ? m->p_matmul_q8 : m->p_matmul_kq_cm[wt - WT_Q4K];
+        if (wt == WT_Q6K && m->p_matmul_kq_cm[2] && gx * gy >= KQ_WIDE_WGS)
+            pp = m->p_matmul_kq_cm[2];
         p.x = vk_buf_addr(m->xq);
-        vk_dispatch(m->vk, wt == WT_Q8_0 ? m->p_matmul_q8 : m->p_matmul_kq_cm[wt - WT_Q4K], &p,
-                    ((uint32_t)d + m->q8mm_bm - 1) / m->q8mm_bm,
-                    ((uint32_t)rows + m->q8mm_bn - 1) / m->q8mm_bn, 1);
+        vk_dispatch(m->vk, pp, &p, gx, gy, 1);
         break;
+    }
     case MM_VEC:
         vk_dispatch(m->vk, m->p_matvec, &p, (d + m->rpw - 1) / m->rpw, 1, 1);
         break;

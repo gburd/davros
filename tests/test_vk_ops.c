@@ -487,38 +487,57 @@ static void test_matmul_q8_cm_shape(VkCtx *vk, VkPipe *pq, const uint32_t spec[6
 }
 
 /* matmul_kq_cm, Q4_K and Q6_K weights (2026-12-01; the weight type is
- * spec 6): against the reference over quant_q8's codes at shapes with
- * partial tiles and several super-blocks, and a 70-row step's rows with
- * the bits of the same rows in a 200-row step. */
+ * spec 6), in matmul_q8_cm's shape and in the type's own (vk_model.c's
+ * KQCM_SHAPE, 2026-12-02): against the reference over quant_q8's codes at
+ * shapes with partial tiles and several super-blocks, and a 70-row step's
+ * rows with the bits of the same rows in a 200-row step: in the same shape
+ * for Q4_K, and in Q6_K's other shape for Q6_K (vk_model.c picks Q6_K's
+ * shape by the step's size, so its shapes must agree bit for bit; Q4_K's
+ * do not on an RTX 3070 Ti, and vk_model.c gives Q4_K one shape). */
 static void test_matmul_kq_cm(VkCtx *vk, VkPipe *pq) {
     static const int sh[][3] = { { 256, 70, 65 }, { 768, 130, 200 }, { 512, 257, 129 } };
+    static const uint32_t shapes[2][2][6] = {
+        { { 256, 8, 1, 1, 4, 2 }, { 256, 4, 2, 2, 2, 4 } },     /* Q4_K */
+        { { 256, 8, 1, 1, 4, 2 }, { 128, 4, 1, 2, 4, 2 } } };   /* Q6_K */
     char what[128];
     for (int wt = WT_Q4K; wt <= WT_Q6K; wt++) {
-        const uint32_t spec[7] = { 256, 8, 1, 1, 4, 2, (uint32_t)wt };
-        VkPipe *pm = vk_pipe_new(vk, VKS_MATMUL_KQ_CM, VKS_MATMUL_KQ_CM_LEN, sizeof(PMatmul),
-                                 spec, 7);
         const char *tn = wt == WT_Q4K ? "q4_k" : "q6_k";
-        snprintf(what, sizeof(what), "matmul_kq_cm %s pipeline", tn);
-        TEST_ASSERT(pm != NULL, what);
-        if (!pm) continue;
-        for (size_t s = 0; s < sizeof(sh) / sizeof(sh[0]); s++)
-            for (int acc = 0; acc < 2; acc++) {
-                double e = run_q8_wt(vk, pq, pm, wt, 64, 128, sh[s][0], sh[s][1], sh[s][2], acc,
-                                     61u + (uint32_t)s, NULL);
-                snprintf(what, sizeof(what), "matmul_kq_cm %s n=%d d=%d rows=%d%s: rel L2 %.1e",
-                         tn, sh[s][0], sh[s][1], sh[s][2], acc ? " acc" : "", e);
-                TEST_ASSERT(e < 1e-4, what);
-            }
+        VkPipe *pm[2];
+        for (int k = 0; k < 2; k++) {
+            const uint32_t *q = shapes[wt - WT_Q4K][k];
+            const uint32_t spec[7] = { q[0], q[1], q[2], q[3], q[4], q[5], (uint32_t)wt };
+            pm[k] = vk_pipe_new(vk, VKS_MATMUL_KQ_CM, VKS_MATMUL_KQ_CM_LEN, sizeof(PMatmul),
+                                spec, 7);
+            snprintf(what, sizeof(what), "matmul_kq_cm %s pipeline, shape %u,%u,%u,%u,%u", tn,
+                     q[1], q[2], q[3], q[4], q[5]);
+            TEST_ASSERT(pm[k] != NULL, what);
+        }
+        if (!pm[0] || !pm[1]) continue;
+        for (int k = 0; k < 2; k++)
+            for (size_t s = 0; s < sizeof(sh) / sizeof(sh[0]); s++)
+                for (int acc = 0; acc < 2; acc++) {
+                    double e = run_q8_wt(vk, pq, pm[k], wt, 64, 128, sh[s][0], sh[s][1],
+                                         sh[s][2], acc, 61u + (uint32_t)s, NULL);
+                    snprintf(what, sizeof(what),
+                             "matmul_kq_cm %s shape %d n=%d d=%d rows=%d%s: rel L2 %.1e", tn, k,
+                             sh[s][0], sh[s][1], sh[s][2], acc ? " acc" : "", e);
+                    TEST_ASSERT(e < 1e-4, what);
+                }
         int n = 768, d = 130;
         float *o70 = (float *)malloc((size_t)70 * d * 4);
         float *o200 = (float *)malloc((size_t)200 * d * 4);
-        run_q8_wt(vk, pq, pm, wt, 64, 128, n, d, 70, 0, 7171u, o70);
-        run_q8_wt(vk, pq, pm, wt, 64, 128, n, d, 200, 0, 7171u, o200);
-        snprintf(what, sizeof(what), "matmul_kq_cm %s: a 70-row step gives the 200-row step's bits",
-                 tn);
-        TEST_ASSERT(memcmp(o70, o200, (size_t)70 * d * 4) == 0, what);
+        for (int k = 0; k < 2; k++) {
+            int k2 = wt == WT_Q6K ? 1 - k : k;
+            run_q8_wt(vk, pq, pm[k], wt, 64, 128, n, d, 70, 0, 7171u, o70);
+            run_q8_wt(vk, pq, pm[k2], wt, 64, 128, n, d, 200, 0, 7171u, o200);
+            snprintf(what, sizeof(what),
+                     "matmul_kq_cm %s: a 70-row step in shape %d gives the bits of a 200-row "
+                     "step in shape %d", tn, k, k2);
+            TEST_ASSERT(memcmp(o70, o200, (size_t)70 * d * 4) == 0, what);
+        }
         free(o70); free(o200);
-        vk_pipe_free(vk, pm);
+        vk_pipe_free(vk, pm[0]);
+        vk_pipe_free(vk, pm[1]);
     }
 }
 
