@@ -562,7 +562,12 @@ float tn_rvv_dot_q3k_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_block
 
 /* F16 rows x F32 vector: halves widened with vfwcvt (Zvfhmin, exact for
  * every half), fused multiply-add into one LMUL=4 accumulator per row,
- * one ordered-free reduction at the end. */
+ * one ordered-free reduction at the end.  gcc 13 defines __riscv_zvfhmin
+ * as 0 (it takes the extension name but has no f16 vector intrinsics), so
+ * there the F16 rows stay scalar (tn_rvv_has_f16() is 0). */
+#if defined(__riscv_zvfhmin) && __riscv_zvfhmin > 0
+int tn_rvv_has_f16(void) { return 1; }
+
 void tn_rvv_f16_rows(float *out, const float *x, const tn_u16 *w, int n, int start, int end) {
     const size_t vlmax = __riscv_vsetvlmax_e32m4();
     for (int i = start; i < end; i++) {
@@ -579,5 +584,12 @@ void tn_rvv_f16_rows(float *out, const float *x, const tn_u16 *w, int n, int sta
         out[i] = __riscv_vfmv_f_s_f32m1_f32(s);
     }
 }
+#else
+int tn_rvv_has_f16(void) { return 0; }
+
+void tn_rvv_f16_rows(float *out, const float *x, const tn_u16 *w, int n, int start, int end) {
+    (void)out; (void)x; (void)w; (void)n; (void)start; (void)end;
+}
+#endif /* __riscv_zvfhmin */
 
 #endif /* TN_ARCH_RISCV && __riscv_vector */
