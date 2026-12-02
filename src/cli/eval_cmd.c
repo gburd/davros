@@ -124,7 +124,7 @@ static int run_case(EngineJob *job, const EvalVectorsRun *r, const EvalVectors *
         emitf(job, "  %s: %s\n", c->name, tn_error_str(e != TN_OK ? e : ep));
         return 1;
     }
-    return !eval_stats_pass(dec, ev, 0) || (*pre_ran && !eval_stats_pass(pre, ev, 0));
+    return !eval_case_pass(dec, ev, c) || (*pre_ran && !eval_case_pass(pre, ev, c));
 }
 
 static void eval_job(EngineJob *job, void *arg) {
@@ -151,6 +151,9 @@ static void eval_job(EngineJob *job, void *arg) {
               "%d: LongRoPE models pick their factors by it)\n", ev.ctx, r->s->max_seq_len, ev.ctx);
     emitf(job, "limits: mean KL <= %g, max KL <= %g (each case), top-1 >= %.0f%% (over all cases)\n",
           ev.lim_mean_kl, ev.lim_max_kl, ev.lim_top1 * 100.0);
+    for (int i = 0; i < ev.n_cases; i++)
+        if (ev.cases[i].lim_mean_kl > 0.0)
+            emitf(job, "limits: case %s mean KL <= %g\n", ev.cases[i].name, ev.cases[i].lim_mean_kl);
     emitf(job, "%-12s %-8s %-27s   %-27s\n%-12s %-8s %-27s   %-27s\n", "case", "tokens", "decode",
           "prefill", "", "", "KL mean KL max  top-1", "KL mean KL max  top-1");
     EvalStats dec_all, pre_all;

@@ -91,8 +91,15 @@ static void test_stats(void) {
     eval_stats_add(&st, &off, 10);
     TEST_ASSERT(!eval_stats_pass(&st, &ev, 1), "9/11 top-1 is below 90%");
     TEST_ASSERT(eval_stats_pass(&st, &ev, 0), "a case checks only the largest KL");
+    EvalCase c;
+    memset(&c, 0, sizeof(c));
+    TEST_ASSERT(eval_case_pass(&st, &ev, &c), "a case without its own mean limit: max only");
+    c.lim_mean_kl = 0.005;   /* the mean is 0.0081 */
+    TEST_ASSERT(!eval_case_pass(&st, &ev, &c), "a case over its own mean_kl fails");
+    c.lim_mean_kl = 0.02;
+    TEST_ASSERT(eval_case_pass(&st, &ev, &c), "a case within its own mean_kl passes");
     eval_stats_add(&st, &far, 11);
-    TEST_ASSERT(!eval_stats_pass(&st, &ev, 0), "a case over max_kl fails");
+    TEST_ASSERT(!eval_stats_pass(&st, &ev, 0) && !eval_case_pass(&st, &ev, &c), "a case over max_kl fails");
 }
 
 static const char *write_tmp(const char *name, const char *body) {
@@ -126,6 +133,14 @@ static void test_loader(void) {
     eval_vectors_free(&ev);
     p = write_tmp("ev_sha.json", "{\"model_sha256_16MiB\":\"C0B7\"," HDR_KEYS CASE1);
     TEST_ASSERT(eval_vectors_load(p, &ev, err, sizeof(err)) != 0, "a malformed head hash is refused");
+    p = write_tmp("ev_cm.json", HDR "[{\"name\":\"a\",\"text\":\"hi\",\"mean_kl\":0.002,"
+                                "\"prompt_tokens\":2,\"tokens\":[1,2,3],\"rows\":[[1,3,-0.1]]}]}");
+    TEST_ASSERT(eval_vectors_load(p, &ev, err, sizeof(err)) == 0 && ev.cases[0].lim_mean_kl == 0.002,
+                "a case's own mean_kl is read");
+    eval_vectors_free(&ev);
+    p = write_tmp("ev_cm.json", HDR "[{\"name\":\"a\",\"text\":\"hi\",\"mean_kl\":0,"
+                                "\"prompt_tokens\":2,\"tokens\":[1,2,3],\"rows\":[[1,3,-0.1]]}]}");
+    TEST_ASSERT(eval_vectors_load(p, &ev, err, sizeof(err)) != 0, "a case mean_kl of 0 is refused");
 
     static const struct { const char *body, *why; } bad[] = {
         { HDR "[{\"name\":\"a\",\"text\":\"hi\",\"prompt_tokens\":2,\"tokens\":[1,2,12],"

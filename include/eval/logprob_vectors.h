@@ -50,6 +50,8 @@ typedef struct {
                                   template wrote none; davros's ids match tokens[1..) */
     int    *tokens;
     int     n_tokens;
+    double  lim_mean_kl;       /* the case's own mean KL limit (0: none; "mean_kl" in the case),
+                                  for a case with enough rows that its mean is stable */
     int     n_rows;            /* stored rows: row r follows tokens[0..row_pos[r]] */
     int    *row_pos;
     EvalTop *top;              /* [n_rows][top_k], most likely first */
@@ -99,6 +101,9 @@ void eval_stats_merge(EvalStats *into, const EvalStats *from);
  * only max_kl for one case (a case's mean and top-1 share over a few dozen
  * rows move with a single near tie). */
 int  eval_stats_pass(const EvalStats *st, const EvalVectors *ev, int whole);
+/* 1 when case c's stats are within the case's limits: max_kl, and its own
+ * mean_kl when the case has one. */
+int  eval_case_pass(const EvalStats *st, const EvalVectors *ev, const EvalCase *c);
 
 /* The bytes model_sha covers (tools/eval_vectors.py's sha256_head). */
 #define EVAL_MODEL_SHA_BYTES ((size_t)16 << 20)

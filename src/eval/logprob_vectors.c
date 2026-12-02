@@ -96,6 +96,11 @@ static int load_case(const JsonValue *jc, const EvalVectors *ev, EvalCase *c, ch
         snprintf(err, es, "case %s: tokens and prompt_tokens", c->name);
         return -1;
     }
+    const JsonValue *cm = json_value_get(jc, "mean_kl");
+    if (cm && (num_of(cm, &c->lim_mean_kl) != 0 || !(c->lim_mean_kl > 0.0))) {
+        snprintf(err, es, "case %s: mean_kl must be a positive number", c->name);
+        return -1;
+    }
     const JsonValue *rb = json_value_get(jc, "reference_bos");
     if (rb && (int_of(rb, &c->reference_bos) != 0 || c->reference_bos < 0 || c->reference_bos > 1 ||
                (c->reference_bos && (!msgs || c->n_prompt < 2)))) {
@@ -277,6 +282,11 @@ int eval_stats_pass(const EvalStats *st, const EvalVectors *ev, int whole) {
     if (st->rows == 0) return 0;
     if (st->max_kl > ev->lim_max_kl) return 0;
     return !whole || (st->sum_kl / st->rows <= ev->lim_mean_kl && (double)st->agree / st->rows >= ev->lim_top1);
+}
+
+int eval_case_pass(const EvalStats *st, const EvalVectors *ev, const EvalCase *c) {
+    if (!eval_stats_pass(st, ev, 0)) return 0;
+    return c->lim_mean_kl <= 0.0 || st->sum_kl / st->rows <= c->lim_mean_kl;
 }
 
 /* ── Running a case ───────────────────────────────────────────────────── */
