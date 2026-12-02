@@ -235,7 +235,9 @@ for i in 1 2 3 4 5 6 7 8; do
 done
 if [ "$ok" = 1 ]; then pass "placement data: every reply is its device's (CPU or GPU server)"
 else fail "placement data: a reply matches neither device"; fi
-reqs=$(sed -n 's/^davros_placement_requests_total{device="[a-z0-9]*"} //p' "$TMP/metrics-data.txt" | paste -sd+ - | bc)
+# awk, not bc: Git Bash on Windows has no bc.
+reqs=$(awk '/^davros_placement_requests_total\{device="[a-z0-9]*"\} / {n += $2} END {print n + 0}' \
+       "$TMP/metrics-data.txt")
 if [ "$reqs" = 8 ] && grep -q '^\[placement\] .*decode step' "$TMP/server.log"; then
     pass "placement data: probe logged, $(grep '^davros_placement_requests_total' "$TMP/metrics-data.txt" | tr '\n' ' ')"
 else
