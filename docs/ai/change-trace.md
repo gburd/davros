@@ -276,6 +276,24 @@
   src/transformer/attention.c, Makefile, CMakeLists.txt, tests/test_batched_matmul.c,
   tests/test_forward_batch.c.
 
+### 2026-12-02: NEON lane tiles for Q4_0 and Q5_0 prompt GEMMs (wip/w8-cpuk, ROADMAP 3.2)
+
+- What: the NEON dotprod lane tile of math/q8_0_act.c (`q8a_lane_tile_t`, 8 rows x 4 tokens
+  interleaved as Q8aLanePack) takes a weight type: `q8a_lane_weights` decodes a Q4_0 or Q5_0
+  block to the 32 signed bytes the row dot multiplies, and `q8a_lane_run` is inlined into one
+  pool task per type (`q8a_lane_task`, `_q4_0`, `_q5_0`). The NEON Q4_0 and Q5_0 row dots now
+  sum per block as Q8_0's do (`q8a_fmaf(dw * da, isum, acc)`, block-exact), so the tile has
+  their bits; `q8a_fmaf` moved above the NEON helpers. x86 is unchanged (its AVX2 dots
+  accumulate per lane and its tiles follow that order).
+- Why: ROADMAP 3.2 "Q4_0, Q5_0 and the IQ formats on NEON": prompt GEMMs of Q4_0 and Q5_0 ran
+  the row dot per token and row on aarch64. The IQ part needs native IQ dots first (they load
+  as F32 copies today: row 5-95).
+- Measured: wixa (Cortex-X1C, 8 threads, pp512 chunk 512, 6 interleaved rounds, quiet host):
+  SmolLM2-1.7B Q4_0 29.6 -> 129.5 tok/s, Q5_0 26.9 -> 99.3, Qwen2.5-0.5B Q4_0 165.0 -> 544.5,
+  Q8_0 control 168.9 -> 169.9, decode level. A first version with one out-of-line tile and a
+  type switch per call cost Q8_0 7.5%; the per-type tasks recover it.
+- Affected: src/math/q8_0_act.c, tests/test_q8a_tokens.c (test_q45_dot_is_block_fmaf_neon).
+
 ### 2026-12-02: AVX-512 VNNI Q4_K prompt unit (wip/w8-cpuk, ROADMAP 3.2)
 
 - What: `tn_q4k_vnni_unit` (math/q4k_amx.c, include/math/q4k_amx.h): the AMX Q4_K unit's

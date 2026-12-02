@@ -321,6 +321,37 @@ static inline __m256i q8a_reduce8(const __m256i v[8]) {
 /* ── NEON helpers (2026-11-20) ─────────────────────────────────────────────
  * Each block's integer dot is exact, so these kernels give the scalar
  * paths' bits: the float update per block is the same expression. */
+/* fmaf(a, b, c), correctly rounded, for builds without the FMA
+ * instruction (glibc's fmaf there is a software routine of ~40 ns, 2026-11-26
+ * on a Xeon E5 v2: more than the block's 32 multiply-adds).  The product of
+ * two floats is exact in a double; the sum p + c is formed with its rounding
+ * error (TwoSum), and when that error is not zero the sum's last bit is set
+ * (round to odd), so the one rounding to float gives fmaf's bits.  Only the
+ * paths below AVX2 call it. */
+#if !TN_HAS_AVX2
+static inline float q8a_fmaf(float a, float b, float c) {
+#if defined(__FMA__) || TN_HAS_NEON || TN_ARCH_RISCV
+    return fmaf(a, b, c);
+#else
+    const double p = (double)a * (double)b, cd = (double)c;
+    const double s = p + cd;
+    const double t = s - p;
+    const double err = (p - (s - t)) + (cd - t);
+    uint64_t bits;
+    memcpy(&bits, &s, sizeof(bits));
+    /* err > 0 || err < 0, not err != 0: false for a NaN (an inf input). */
+    if ((err > 0.0 || err < 0.0) && !(bits & 1u)) {
+        /* s is even: moving it toward the exact sum by one ulp makes it odd. */
+        bits = (err > 0.0) == (s > 0.0) ? bits + 1u : bits - 1u;
+        double so;
+        memcpy(&so, &bits, sizeof(so));
+        return (float)so;
+    }
+    return (float)s;
+#endif
+}
+#endif
+
 #if TN_HAS_NEON && !TN_HAS_AVX2
 /* 32 x 5-bit unsigned codes of a Q5_0 / Q5_1 block: nibbles | qh bit << 4.
  * Element j < 16 is the low nibble of qs[j], j >= 16 the high nibble of
@@ -375,12 +406,15 @@ float tn_dot_q4_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
         const int32_t si = q8a_neon_dot32(
             vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q, vdupq_n_u8(0x0F))), off),
             vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(q, 4)), off), a[b].qs);
+        /* Block-exact, as Q8_0: the NEON lane tile (q45_lane_tile) gives
+         * these bits, whatever the compiler contracts. */
+        sum = q8a_fmaf(q8a_f16(blk) * a[b].d, (float)si, sum);
 #  else
         int32_t si = 0;
         for (int j = 0; j < 16; j++)
             si += ((qs[j] & 0x0F) - 8) * a[b].qs[j] + ((qs[j] >> 4) - 8) * a[b].qs[j + 16];
-#  endif
         sum += q8a_f16(blk) * a[b].d * (float)si;
+#  endif
     }
 #endif
     return sum;
@@ -457,6 +491,7 @@ float tn_dot_q5_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
         const int8x16_t off = vdupq_n_s8(16);
         const int32_t si = q8a_neon_dot32(vsubq_s8(vreinterpretq_s8_u8(c0), off),
                                           vsubq_s8(vreinterpretq_s8_u8(c1), off), a[b].qs);
+        sum = q8a_fmaf(dw * a[b].d, (float)si, sum);   /* block-exact, as Q4_0 above */
 #  else
         uint32_t qh; memcpy(&qh, blk + 2, 4);
         const uint8_t *qs = blk + 6;
@@ -466,8 +501,8 @@ float tn_dot_q5_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
             int q1 = (int)((qs[j] >> 4)   | (((qh >> (j + 16)) & 1u) << 4)) - 16;
             si += q0 * a[b].qs[j] + q1 * a[b].qs[j + 16];
         }
-#  endif
         sum += dw * a[b].d * (float)si;
+#  endif
     }
     return sum;
 #endif
@@ -527,36 +562,6 @@ float tn_dot_q5_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
 }
 
 /* ── Q8_0 ─────────────────────────────────────────────────────────────────── */
-/* fmaf(a, b, c), correctly rounded, for builds without the FMA
- * instruction (glibc's fmaf there is a software routine of ~40 ns, 2026-11-26
- * on a Xeon E5 v2: more than the block's 32 multiply-adds).  The product of
- * two floats is exact in a double; the sum p + c is formed with its rounding
- * error (TwoSum), and when that error is not zero the sum's last bit is set
- * (round to odd), so the one rounding to float gives fmaf's bits.  Only the
- * paths below AVX2 call it. */
-#if !TN_HAS_AVX2
-static inline float q8a_fmaf(float a, float b, float c) {
-#if defined(__FMA__) || TN_HAS_NEON || TN_ARCH_RISCV
-    return fmaf(a, b, c);
-#else
-    const double p = (double)a * (double)b, cd = (double)c;
-    const double s = p + cd;
-    const double t = s - p;
-    const double err = (p - (s - t)) + (cd - t);
-    uint64_t bits;
-    memcpy(&bits, &s, sizeof(bits));
-    /* err > 0 || err < 0, not err != 0: false for a NaN (an inf input). */
-    if ((err > 0.0 || err < 0.0) && !(bits & 1u)) {
-        /* s is even: moving it toward the exact sum by one ulp makes it odd. */
-        bits = (err > 0.0) == (s > 0.0) ? bits + 1u : bits - 1u;
-        double so;
-        memcpy(&so, &bits, sizeof(so));
-        return (float)so;
-    }
-    return (float)s;
-#endif
-}
-#endif
 
 /* Block-exact (2026-11-14): sum over blocks, in order, of
  * fmaf(dw * da, (float)isum, acc), with isum the exact int32 dot of the
@@ -1024,15 +1029,39 @@ static void q8a_lane_pack(Q8aLanePack *p, const TnQ8_0ActBlock *act0, int nb) {
         }
 }
 
-/* Q8L_R weight rows x 4 tokens of tn_dot_q8_0_q8_0 (2026-11-29). With the
+/* Block b of a weight row as 32 signed bytes, elements 0..15 in *w0 and
+ * 16..31 in *w1 (the order the activation block's bytes are in). Q4_0 and
+ * Q5_0 decode to the integers their row dots multiply (2026-12-02). */
+static inline void q8a_lane_weights(int type, const uint8_t *blk, int8x16_t *w0,
+                                    int8x16_t *w1) {
+    if (type == GGUF_TYPE_Q4_0) {
+        const uint8x16_t q = vld1q_u8(blk + 2);
+        const int8x16_t off = vdupq_n_s8(8);
+        *w0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q, vdupq_n_u8(0x0F))), off);
+        *w1 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(q, 4)), off);
+    } else if (type == GGUF_TYPE_Q5_0) {
+        uint8x16_t c0, c1;
+        q8a_neon_q5_codes(blk + 2, blk + 6, &c0, &c1);
+        const int8x16_t off = vdupq_n_s8(16);
+        *w0 = vsubq_s8(vreinterpretq_s8_u8(c0), off);
+        *w1 = vsubq_s8(vreinterpretq_s8_u8(c1), off);
+    } else {
+        *w0 = vld1q_s8((const int8_t *)(blk + 2));
+        *w1 = vld1q_s8((const int8_t *)(blk + 18));
+    }
+}
+
+/* Q8L_R weight rows x 4 tokens of the row dot (2026-11-29). With the
  * tokens interleaved (Q8aLanePack), one sdot by lane multiplies 4 bytes of
  * a weight row with the same 4 positions of all four tokens, so the int32
  * lanes are the four tokens' exact block sums with no pairwise reduction
  * (llama.cpp's q8_0_4x4 layout, applied to the activations so the GGUF rows
  * stay in place). Each lane's float update is fma(da * dw, isum, acc) per
- * block, in tn_dot_q8_0_q8_0's order, so every result keeps its bits. */
-static void q8_0_lane_tile(const uint8_t *row0, size_t row_bytes, const Q8aLanePack *pk,
-                           int nb, float *out, size_t out_stride) {
+ * block, in the row dot's order, so every result keeps its bits. Inlined
+ * per type, so the type test leaves the loop. */
+static inline __attribute__((always_inline)) void q8a_lane_tile_t(
+    int type, size_t blk_bytes, const uint8_t *row0, size_t row_bytes, const Q8aLanePack *pk,
+    int nb, float *out, size_t out_stride) {
     float32x4_t acc[Q8L_R];   /* acc[r] lane t: row r, token t */
     for (int r = 0; r < Q8L_R; r++) acc[r] = vdupq_n_f32(0.0f);
     for (int b = 0; b < nb; b++) {
@@ -1040,9 +1069,9 @@ static void q8_0_lane_tile(const uint8_t *row0, size_t row_bytes, const Q8aLaneP
         for (int g = 0; g < 8; g++) a[g] = vld1q_s8(pk[b].q[g]);
         const float32x4_t dav = vld1q_f32(pk[b].d);
         for (int r = 0; r < Q8L_R; r++) {
-            const uint8_t *blk = row0 + (size_t)r * row_bytes + (size_t)b * Q8_0_BYTES;
-            const int8x16_t w0 = vld1q_s8((const int8_t *)(blk + 2));
-            const int8x16_t w1 = vld1q_s8((const int8_t *)(blk + 18));
+            const uint8_t *blk = row0 + (size_t)r * row_bytes + (size_t)b * blk_bytes;
+            int8x16_t w0, w1;
+            q8a_lane_weights(type, blk, &w0, &w1);
             int32x4_t s = vdupq_n_s32(0);
             s = vdotq_laneq_s32(s, a[0], w0, 0);
             s = vdotq_laneq_s32(s, a[1], w0, 1);
@@ -1062,28 +1091,53 @@ static void q8_0_lane_tile(const uint8_t *row0, size_t row_bytes, const Q8aLaneP
     }
 }
 
+/* One row of the lane task's tail: the row dot of the GEMM's type. */
+static float q8a_lane_row_dot(const Q8ATokensArgs *a, int r, int k) {
+    const uint8_t *row = a->w + (size_t)r * a->row_bytes;
+    const TnQ8_0ActBlock *ak = a->acts + (size_t)k * a->n_blocks;
+    switch (a->type) {
+    case GGUF_TYPE_Q4_0: return tn_dot_q4_0_q8_0(row, ak, a->n_blocks, a->vnni);
+    case GGUF_TYPE_Q5_0: return tn_dot_q5_0_q8_0(row, ak, a->n_blocks, a->vnni);
+    default:             return tn_dot_q8_0_q8_0(row, ak, a->n_blocks, a->vnni);
+    }
+}
+
 /* Units of Q8L_R rows x every token: whole groups of 4 tokens on the lane
  * tile, the tokens past the last group and a last unit of fewer rows on
- * the row dot. */
-static void q8a_lane_task(void *arg, int thread_id, int start, int end) {
-    (void)thread_id;
-    const Q8ATokensArgs *a = (const Q8ATokensArgs *)arg;
+ * the row dot. One copy per weight type (Q4_0 and Q5_0 since 2026-12-02:
+ * their NEON row dots are block-exact, as Q8_0's), each with its tile
+ * inlined. */
+static inline __attribute__((always_inline)) void q8a_lane_run(
+    const Q8ATokensArgs *a, int type, size_t blk_bytes, int start, int end) {
     const Q8aLanePack *pk = (const Q8aLanePack *)a->lane;
     const int r_end = end * Q8L_R < a->d ? end * Q8L_R : a->d;
     for (int r0 = start * Q8L_R; r0 < r_end; r0 += Q8L_R) {
         int k0 = 0;
         if (r0 + Q8L_R <= a->d)
             for (; k0 + 4 <= a->n_tokens; k0 += 4)
-                q8_0_lane_tile(a->w + (size_t)r0 * a->row_bytes, a->row_bytes,
-                               pk + (size_t)(k0 / 4) * a->n_blocks, a->n_blocks,
-                               a->out + (size_t)k0 * a->d + r0, (size_t)a->d);
+                q8a_lane_tile_t(type, blk_bytes, a->w + (size_t)r0 * a->row_bytes, a->row_bytes,
+                                pk + (size_t)(k0 / 4) * a->n_blocks, a->n_blocks,
+                                a->out + (size_t)k0 * a->d + r0, (size_t)a->d);
         const int r1 = r0 + Q8L_R < a->d ? r0 + Q8L_R : a->d;
         for (int r = r0; r < r1; r++)
             for (int k = k0; k < a->n_tokens; k++)
-                a->out[(size_t)k * a->d + r] =
-                    tn_dot_q8_0_q8_0(a->w + (size_t)r * a->row_bytes,
-                                     a->acts + (size_t)k * a->n_blocks, a->n_blocks, a->vnni);
+                a->out[(size_t)k * a->d + r] = q8a_lane_row_dot(a, r, k);
     }
+}
+
+static void q8a_lane_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    q8a_lane_run((const Q8ATokensArgs *)arg, GGUF_TYPE_Q8_0, Q8_0_BYTES, start, end);
+}
+
+static void q8a_lane_task_q4_0(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    q8a_lane_run((const Q8ATokensArgs *)arg, GGUF_TYPE_Q4_0, Q4_0_BYTES, start, end);
+}
+
+static void q8a_lane_task_q5_0(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    q8a_lane_run((const Q8ATokensArgs *)arg, GGUF_TYPE_Q5_0, Q5_0_BYTES, start, end);
 }
 #else
 #define Q8A_LANE 0
@@ -1223,10 +1277,15 @@ int parallel_matmul_q8a_tokens(float *out, const float *x, const uint8_t *w,
         return 0;
     }
 #if Q8A_LANE
-    if (gguf_type == GGUF_TYPE_Q8_0 && (a.lane = lane_pack_tokens(acts, nb, n_tokens)) != NULL) {
+    if ((gguf_type == GGUF_TYPE_Q8_0 || gguf_type == GGUF_TYPE_Q4_0 ||
+         gguf_type == GGUF_TYPE_Q5_0) &&
+        (a.lane = lane_pack_tokens(acts, nb, n_tokens)) != NULL) {
         const int units = (d + Q8L_R - 1) / Q8L_R;
-        if (tp) threadpool_dispatch_chunked(tp, q8a_lane_task, &a, units, 0);
-        else    q8a_lane_task(&a, 0, 0, units);
+        void (*task)(void *, int, int, int) = gguf_type == GGUF_TYPE_Q4_0 ? q8a_lane_task_q4_0
+                                            : gguf_type == GGUF_TYPE_Q5_0 ? q8a_lane_task_q5_0
+                                            : q8a_lane_task;
+        if (tp) threadpool_dispatch_chunked(tp, task, &a, units, 0);
+        else    task(&a, 0, 0, units);
         return 0;
     }
 #endif

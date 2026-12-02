@@ -231,6 +231,70 @@ static void test_q8_0_dot_is_block_fmaf(void) {
     TEST_ASSERT(!bad, "Q8_0 row dot == per-block fmaf, bit for bit");
 }
 
+#if TN_HAS_NEON && !defined(__AVX2__)
+/* 1 when got is the per-block fmaf form of the type's dot (see
+ * test_q45_dot_is_block_fmaf_neon); prints the first mismatch. */
+static int block_fmaf_dot_q45(int type, const uint8_t *row, const TnQ8_0ActBlock *a, int nb,
+                              float got) {
+    float want = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * block_bytes(type);
+        uint16_t h; memcpy(&h, blk, 2);
+        int32_t si = 0;
+        for (int j = 0; j < 32; j++) {
+            int q;
+            if (type == GGUF_TYPE_Q4_0) {
+                q = (j < 16 ? (blk[2 + j] & 0x0F) : (blk[2 + j - 16] >> 4)) - 8;
+            } else {
+                const uint8_t *qh = blk + 2, *qs = blk + 6;
+                const int nib = j < 16 ? (qs[j] & 0x0F) : (qs[j - 16] >> 4);
+                q = (nib | (((qh[j / 8] >> (j % 8)) & 1) << 4)) - 16;
+            }
+            si += q * a[b].qs[j];
+        }
+        want = fmaf(tn_f16_to_f32(h) * a[b].d, (float)si, want);
+    }
+    if (memcmp(&got, &want, sizeof(got)) == 0) return 1;
+    printf("    type %d: %.9g, block fmaf %.9g\n", type, got, want);
+    return 0;
+}
+#endif
+
+/* Block-exact Q4_0 and Q5_0 on NEON (2026-12-02), so the lane tile can give
+ * the row dot's bits: fmaf(dw * da, isum, acc) per block, in order, with
+ * isum the integers ref_dot multiplies. (The AVX2 forms accumulate
+ * per lane, and their tile follows that order instead.) */
+static void test_q45_dot_is_block_fmaf_neon(void) {
+#if TN_HAS_NEON && !defined(__AVX2__)
+    static const int types[] = { GGUF_TYPE_Q4_0, GGUF_TYPE_Q5_0 };
+    const int n = 4096, d = 16, nb = n / 32;
+    float *x = (float *)malloc(sizeof(float) * (size_t)n);
+    TnQ8_0ActBlock *acts = (TnQ8_0ActBlock *)malloc(sizeof(TnQ8_0ActBlock) * (size_t)nb);
+    int bad = 0;
+    for (size_t ti = 0; ti < sizeof types / sizeof *types; ti++) {
+        size_t rb;
+        uint8_t *w = make_weights(types[ti], n, d, 1, &rb);
+        for (int trial = 0; trial < 4 && !bad; trial++) {
+            for (int i = 0; i < n; i++)
+                x[i] = (float)((int)(rnd() % 20001) - 10000) / (i % 7 == 0 ? 3.0f : 977.0f);
+            tn_quantize_q8_0_act(acts, x, nb);
+            for (int r = 0; r < d && !bad; r++) {
+                const uint8_t *row = w + (size_t)r * rb;
+                const float got = types[ti] == GGUF_TYPE_Q4_0
+                    ? tn_dot_q4_0_q8_0(row, acts, nb, 0) : tn_dot_q5_0_q8_0(row, acts, nb, 0);
+                bad = !block_fmaf_dot_q45(types[ti], row, acts, nb, got);
+            }
+        }
+        free(w);
+    }
+    free(acts);
+    free(x);
+    TEST_ASSERT(!bad, "NEON Q4_0/Q5_0 row dots == per-block fmaf, bit for bit");
+#else
+    printf("  (not a NEON build) skipped\n");
+#endif
+}
+
 /* tn_quantize_q8_0_act against its definition: d = amax / 127, q =
  * nearbyint(x * 127 / amax), s = d * sum(q).  Every SIMD form must give the
  * scalar bits (the AVX2 one and, below AVX2, the SSSE3 one, 2026-11-26),
@@ -317,6 +381,7 @@ int main(void) {
     RUN_TEST(test_row_dots_match_reference);
     RUN_TEST(test_quantize_act_matches_scalar);
     RUN_TEST(test_q8_0_dot_is_block_fmaf);
+    RUN_TEST(test_q45_dot_is_block_fmaf_neon);
     RUN_TEST(test_q8_0_tokens_bit_identical);
     RUN_TEST(test_q8_0_multi_bit_identical);
     RUN_TEST(test_q5_tokens_bit_identical);
