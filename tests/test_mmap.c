@@ -130,6 +130,7 @@ static void hints_fit_child(void) {
     remove(b);
 }
 
+#if defined(__linux__)
 /* Reads n bytes of a mapping of path, one page at a time, after dropping
  * the file from the page cache; MADV_RANDOM, so each page is a fault of its
  * own (no read-ahead). Returns the major faults it took. */
@@ -152,6 +153,7 @@ static long read_dropped(const char *path, size_t n) {
     getrusage(RUSAGE_SELF, &r1);
     return r1.ru_majflt - r0.ru_majflt;
 }
+#endif
 
 /* Many pages read from disk in each of two forward passes in a row turn
  * the hints back on; a few (a server start's late library pages), or many

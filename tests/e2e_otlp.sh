@@ -278,7 +278,7 @@ for _ in $(seq 1 50); do
     curl -s -o /dev/null -w '%{time_total}\n' -m 10 "http://127.0.0.1:$PORT/health"
     sleep 0.1
 done > "$TMP/health.txt"
-slow=$(awk '$1 > 0.5' "$TMP/health.txt" | wc -l)
+slow=$(awk '$1 > 0.5 {n++} END {print n + 0}' "$TMP/health.txt")   # BSD wc pads its count
 max=$(sort -g "$TMP/health.txt" | tail -1)
 st=$(( $(stalls) - ${st0:-0} ))
 [ "$slow" = 0 ] && [ "$st" = 0 ] \
