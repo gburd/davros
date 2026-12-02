@@ -11,6 +11,7 @@ converted with its `convert_hf_to_gguf.py --outtype f32`):
 | `tokenize_xlmr_llamacpp.json` | BAAI/bge-reranker-v2-m3 (Q8_0) | `--embeddings`, `/tokenize` without `add_special` |
 | `embed_bge_m3.json` | BAAI/bge-m3 | `--embeddings` (CLS pooling) |
 | `rerank_bge_v2_m3.json` | BAAI/bge-reranker-v2-m3 | `--reranking` |
+| `rerank_qwen3.json` | Qwen/Qwen3-Reranker-0.6B | `--reranking` |
 
 Each `*_requests.json` / `embed_inputs.txt` holds the request bodies, in the
 order of the `[status, body]` pairs in the matching `*_llamacpp.json`.
@@ -32,3 +33,9 @@ the exact erf GELU, so e2e_encoders.sh holds it to the `"hf"` values and
 uses llama.cpp's for token ids, usage, order and a loose bound. Inputs:
 `xlmr_embed_inputs.txt` (the last line runs past 512 tokens) and
 `xlmr_rerank_requests.json`.
+
+`rerank_qwen3.json` (2026-12-01) holds llama.cpp's answers to `rerank_requests.json` for
+Qwen3-Reranker-0.6B as `"llamacpp"`, and as `"hf"` the scores transformers 5.5 computes in
+float32 on the CPU the way the model card does (the rerank template, the last position's "yes"
+and "no" logits, a softmax over the two, p("yes")), per document in request order. llama.cpp's
+scores sit up to 1.2e-4 from those; davros's F32 file within 1.1e-6.

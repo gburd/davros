@@ -7,6 +7,7 @@
 #include "api/api_info.h"
 #include "api/json_value.h"
 #include "api/json_write.h"
+#include "transformer/embed.h"
 #include "transformer/encoder.h"
 
 #include <stdio.h>
@@ -36,7 +37,13 @@ struct RerankJob {
     char         why[256];
 };
 
+/* A causal reranker (Qwen3-Reranker): a decoder with a rank head. */
+static int rr_decoder(const ApiContext *ctx) {
+    return ctx && embed_rank_decoder_supported(ctx->cfg, ctx->weights, ctx->moe_cfg);
+}
+
 int api_rerank_supported(const ApiContext *ctx) {
+    if (rr_decoder(ctx)) return 1;
     return ctx && ctx->cfg && ctx->cfg->is_encoder && ctx->weights && ctx->weights->enc &&
            ctx->weights->enc->rank;
 }
@@ -111,11 +118,66 @@ static int encode_plain(const ApiContext *ctx, const char *text, int *ids, int c
     return k;
 }
 
+/* The buffer holds 4 x the context: text that overflows it is too long. */
+static const char too_long[] = "a query and document are longer than the model's context";
+
+/* Appends s[0..n) to the heap string *buf (length *len), NUL-terminated.
+ * Returns 0, or -1 when out of memory. */
+static int rr_append(char **buf, size_t *len, const char *s, size_t n) {
+    char *b = (char *)realloc(*buf, *len + n + 1);
+    if (!b) return -1;
+    memcpy(b + *len, s, n);
+    *len += n;
+    b[*len] = '\0';
+    *buf = b;
+    return 0;
+}
+
+/* The pair's tokens through the model's rerank template (llama.cpp
+ * format_rerank_template, then a tokenize without added specials and with
+ * the template's control tokens parsed): each {query} and {document} is
+ * the text. Unlike llama.cpp, the query and document are neutralized
+ * first, so a control-token string in them stays text (davros's rule for
+ * every request text). Returns NULL or why. */
+static const char *pair_tokens_tmpl(const ApiContext *ctx, const char *tmpl, const char *query,
+                                    RrDoc *d) {
+    char *q = tokenizer_neutralize_control(ctx->tok, query);
+    char *doc = q ? tokenizer_neutralize_control(ctx->tok, d->text) : NULL;
+    char *prompt = NULL;
+    size_t len = 0;
+    int bad = !q || !doc || rr_append(&prompt, &len, "", 0) != 0;
+    for (const char *t = tmpl; !bad && *t;) {
+        if (strncmp(t, "{query}", 7) == 0) {
+            bad = rr_append(&prompt, &len, q, strlen(q)) != 0;
+            t += 7;
+        } else if (strncmp(t, "{document}", 10) == 0) {
+            bad = rr_append(&prompt, &len, doc, strlen(doc)) != 0;
+            t += 10;
+        } else {
+            bad = rr_append(&prompt, &len, t, 1) != 0;
+            t++;
+        }
+    }
+    free(q);
+    free(doc);
+    const int cap4 = ctx->cfg->seq_len * 4;
+    const int cap = len + 8 < (size_t)cap4 ? (int)len + 8 : cap4;
+    d->ids = bad ? NULL : (int *)malloc((size_t)cap * sizeof(int));
+    const int n = d->ids ? tokenizer_encode(ctx->tok, prompt, len, d->ids, cap) : -1;
+    free(prompt);
+    if (!d->ids) return "out of memory";
+    if (n < 0)
+        return len + 8 > (size_t)cap ? too_long : "a query and document could not be tokenized";
+    d->n_ids = n;
+    return n > ctx->cfg->seq_len ? too_long : NULL;
+}
+
 /* The pair's tokens (llama.cpp format_prompt_rerank without a rerank
  * template): [BOS] query [EOS] [SEP] doc [EOS], each special where the
  * vocab adds it (EOS falls back to SEP). Returns NULL or why. */
 static const char *pair_tokens(const ApiContext *ctx, const char *query, RrDoc *d) {
     const Config *cfg = ctx->cfg;
+    if (rr_decoder(ctx)) return pair_tokens_tmpl(ctx, ctx->weights->rank->tmpl, query, d);
     const int bos = ctx->tok->add_bos_token ? cfg->bos_token_id : -1;
     const int eos = cfg->add_eos_token ? (cfg->eos_token_id >= 0 ? cfg->eos_token_id : cfg->sep_token_id) : -1;
     const int sep = cfg->add_sep_token ? cfg->sep_token_id : -1;
@@ -125,8 +187,6 @@ static const char *pair_tokens(const ApiContext *ctx, const char *query, RrDoc *
     if (!d->ids) return "out of memory";
     int n = 0, k;
     if (bos >= 0) d->ids[n++] = bos;
-    /* The buffer holds 4 x the context: text that overflows it is too long. */
-    static const char too_long[] = "a query and document are longer than the model's context";
     if ((k = encode_plain(ctx, query, d->ids + n, cap - n - 3)) < 0)
         return want > (size_t)cap ? too_long : "the query could not be tokenized";
     n += k;
@@ -235,8 +295,31 @@ RerankJob *api_rerank_parse(const ApiContext *ctx, const char *body, size_t len,
 
 static int rr_aborted(void *job) { return engine_job_should_stop((EngineJob *)job) != 0; }
 
+/* A causal reranker's pairs, one causal pass each (each one's KV starts
+ * from position 0 in the server's RunState). */
+static void rr_run_decoder(RerankJob *rj, EngineJob *job, ApiContext *ctx) {
+    const int n_out = ctx->weights->rank->n_out;
+    float *o = (float *)malloc((size_t)n_out * sizeof(float));
+    rj->err = o ? TN_OK : TN_ERR_OOM;
+    for (int i = 0; i < rj->n && rj->err == TN_OK; i++) {
+        rj->err = embed_rank_decoder(ctx->cfg, ctx->weights, ctx->moe_cfg, ctx->run_state,
+                                     rj->d[i].ids, rj->d[i].n_ids, o, ctx->tp, rr_aborted, job);
+        if (rj->err == TN_OK) rj->d[i].score = o[0];
+    }
+    free(o);
+    /* The pass overwrote the KV the prefix cache describes. */
+    prefix_cache_reset(&ctx->prefix_cache);
+}
+
 void api_rerank_run(EngineJob *job, ApiContext *ctx) {
     RerankJob *rj = (RerankJob *)job;
+    if (rr_decoder(ctx)) {
+        engine_job_limit_run(job, rj->step_timeout_s);
+        rr_run_decoder(rj, job, ctx);
+        if (rj->err != TN_OK) rj->stopped = engine_job_should_stop(job);
+        job->stats.finish_reason = rj->err == TN_OK ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
+        return;
+    }
     const EncoderWeights *ew = ctx->weights->enc;
     const int n_out = ew->rank->n_out;
     const EncRun run = { ctx->tp, rr_aborted, job, &ctx->enc_dev };

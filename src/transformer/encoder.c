@@ -686,8 +686,26 @@ TernaryError encoder_rank(const EncoderWeights *ew, const EncSeq *seqs, int n_se
             enc_norm_rows(s.k, n_seq, dim, r->cls_norm_w, r->cls_norm_b, ew->eps, enc_tp(run));
         p = s.k;
     }
-    enc_linear(out, p, &r->cls_out, dim, r->n_out, n_seq, run);
+    rank_head_out(r, p, n_seq, out, run);
     return TN_OK;
+}
+
+void rank_head_out(const EncRankHead *r, const float *x, int n, float *out, const EncRun *run) {
+    enc_linear(out, x, &r->cls_out, r->dim, r->n_out, n, run);
+    if (!r->softmax) return;
+    /* Step 2: each row's softmax (ggml_soft_max: subtract the max first). */
+    for (int k = 0; k < n; k++) {
+        float *o = out + (size_t)k * r->n_out, mx = o[0], sum = 0.0f;
+        for (int i = 1; i < r->n_out; i++) mx = o[i] > mx ? o[i] : mx;
+        for (int i = 0; i < r->n_out; i++) { o[i] = expf(o[i] - mx); sum += o[i]; }
+        for (int i = 0; i < r->n_out; i++) o[i] /= sum;
+    }
+}
+
+void rank_head_free(EncRankHead *r) {
+    if (!r) return;
+    free((char *)r->tmpl);
+    free(r);
 }
 
 TernaryError encoder_decide(const EncoderWeights *ew, const EncDecideSeq *seqs, int n_seq,
@@ -745,7 +763,7 @@ void encoder_weights_free(EncoderWeights *ew) {
         free((char *)ew->decision->tmpl);
     }
     free(ew->decision);
-    free(ew->rank);
+    rank_head_free(ew->rank);
     free(ew->layers);
     free(ew);
 }

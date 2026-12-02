@@ -51,4 +51,19 @@ TernaryError embed_ids_batch(const Config *cfg, const TransformerWeights *w, con
                              RunState *s, const int *const *ids, const int *lens, int n, float *out,
                              ThreadPool *tp, EmbedAbortFn aborted, void *abort_arg, const EncDevice *dev);
 
+/* 1 when the model is a causal reranker this build runs (Qwen3-Reranker:
+ * a decoder with a rank head, TransformerWeights.rank, on the rows path). */
+int embed_rank_decoder_supported(const Config *cfg, const TransformerWeights *w,
+                                 const MoEConfig *mc);
+
+/* A causal reranker's scores of one sequence ids[0..n) into out
+ * (w->rank->n_out floats; out[0] is the rerank score): the causal pass,
+ * the last row's final-norm hidden state, then the rank head
+ * (rank_head_out). s's KV is overwritten; aborted as in embed_ids.
+ * Returns TN_OK, TN_ERR_INVALID_ARGS (not a causal reranker, empty, or
+ * aborted), TN_ERR_UNSUPPORTED (longer than s holds) or TN_ERR_OOM. */
+TernaryError embed_rank_decoder(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                                RunState *s, const int *ids, int n, float *out, ThreadPool *tp,
+                                EmbedAbortFn aborted, void *abort_arg);
+
 #endif /* TN_EMBED_H */

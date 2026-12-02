@@ -245,7 +245,11 @@ or more of these, depending on what the file holds:
   returns `results` of `index` and `relevance_score`, highest first (Jina and Cohere's shape);
   `{"query": "...", "texts": [...], "return_text": true}` returns TEI's list of `index`,
   `score` and `text`. Scores are the head's raw output, as llama.cpp returns them; no
-  `--reranking` flag is needed.
+  `--reranking` flag is needed. A causal reranker (Qwen3-Reranker, converted with llama.cpp's
+  `convert_hf_to_gguf.py`) runs too: each pair goes through the file's rerank template and the
+  score is the probability of "yes" at its end, between 0 and 1 (Qwen3-Reranker-0.6B within
+  1.1e-6 of transformers in float32). It runs on the CPU, one document after another, and does
+  not generate text (chat requests get `501`).
 
 The questions, pairs or inputs of one request run together as one job that holds the engine.
 `--encoder-max-tokens` (default 8192, 0 = no limit; `/v1/config` `encoder_max_tokens`) caps

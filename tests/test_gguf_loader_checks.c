@@ -2995,6 +2995,75 @@ static void test_modern_bert_matches_reference(void) {
     unload(&L, h);
 }
 
+/* ── Causal reranker (Qwen3-Reranker): qwen3 + pooling_type rank ────── */
+
+/* A qwen3 fixture as llama.cpp's converter writes a Qwen3-Reranker:
+ * pooling_type rank, cls.output = the LM head's rows of tokens 2 ("yes")
+ * and 4 ("no") (BF16-rounded, as the tied head davros builds), and the
+ * rerank template. */
+static GGUFHeader *build_qwen3_reranker(void) {
+    GGUFHeader *h = build_llama("qwen3", 0);
+    meta_arch_u32(h, "pooling_type", ENC_POOL_RANK);
+    meta_str_set(h, "tokenizer.chat_template.rerank", "Q: {query} D: {document}");
+    tensor_f32(h, "cls.output.weight", D, 2);
+    float *co = (float *)find_mut(h, "cls.output.weight")->data;
+    const float *te = tdata(h, "token_embd.weight");
+    for (int i = 0; i < D; i++) {
+        co[i] = bf16_trunc(te[2 * D + i]);
+        co[D + i] = bf16_trunc(te[4 * D + i]);
+    }
+    return h;
+}
+
+static void test_qwen3_reranker(void) {
+    GGUFHeader *h = build_qwen3_reranker();
+    Loaded L;
+    RunState s;
+    char msg[160];
+    TernaryError le = load(h, &L);
+    TEST_ASSERT(le == TN_OK && L.w.rank && L.w.rank->n_out == 2 && L.w.rank->softmax &&
+                L.w.rank->tmpl && strcmp(L.w.rank->tmpl, "Q: {query} D: {document}") == 0 &&
+                weights_gguf_last_unused_count() == 0 &&
+                embed_rank_decoder_supported(&L.cfg, &L.w, &L.mc),
+                "qwen3 reranker fixture loads with a rank head and its template");
+    /* The score is p("yes") of the last position: the softmax of the
+     * logits of tokens 2 and 4 the causal pass gives there. */
+    L.cfg.seq_len = 8;
+    if (le == TN_OK && run_state_alloc_ex(&s, &L.cfg, L.cfg.seq_len, 0) == TN_OK) {
+        float *lg = NULL, got[2] = { 0 };
+        for (int pos = 0; pos < 3; pos++)
+            lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+        const float yes = lg ? lg[2] : 0, no = lg ? lg[4] : 0;
+        const float want = 1.0f / (1.0f + expf(no - yes));
+        const int ids[3] = { 1, 2, 3 };
+        TernaryError re = embed_rank_decoder(&L.cfg, &L.w, &L.mc, &s, ids, 3, got, NULL, NULL,
+                                             NULL);
+        TEST_ASSERT(re == TN_OK, "the causal reranker runs");
+        snprintf(msg, sizeof(msg), "rerank score is p(yes) of the last token (%.7g vs %.7g)",
+                 (double)got[0], (double)want);
+        TEST_ASSERT(lg && fabsf(got[0] - want) < 1e-4f && fabsf(got[0] + got[1] - 1.0f) < 1e-6f,
+                    msg);
+        run_state_free(&s);
+    }
+    unload(&L, h);
+
+    /* Refusals: no template, or pooling_type rank on another decoder. */
+    char out[512];
+    h = build_qwen3_reranker();
+    for (uint64_t i = 0; i < h->n_meta; i++)
+        if (strcmp(h->meta[i].key, "tokenizer.chat_template.rerank") == 0)
+            snprintf(h->meta[i].key, sizeof(h->meta[i].key), "tokenizer.unused");
+    TEST_ASSERT(load_capture(h, &L, out, sizeof(out)) == TN_ERR_INVALID_CONFIG &&
+                strstr(out, "tokenizer.chat_template.rerank"),
+                "a reranker without its template: refused, named");
+    unload(&L, h);
+    h = build_llama("llama", 0);
+    meta_arch_u32(h, "pooling_type", ENC_POOL_RANK);
+    TEST_ASSERT(load_capture(h, &L, out, sizeof(out)) == TN_ERR_UNSUPPORTED &&
+                strstr(out, "qwen3 only"), "pooling_type rank on llama: refused, named");
+    unload(&L, h);
+}
+
 int main(void) {
     tn_simd_init();
     RUN_TEST(test_llama_fixture_loads);
@@ -3044,5 +3113,6 @@ int main(void) {
     RUN_TEST(test_phi3_matches_reference);
     RUN_TEST(test_bert_encoder_matches_reference);
     RUN_TEST(test_modern_bert_matches_reference);
+    RUN_TEST(test_qwen3_reranker);
     TEST_SUMMARY();
 }

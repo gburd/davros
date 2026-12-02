@@ -44,10 +44,10 @@ static void l2_normalize(float *v, int n) {
 }
 
 /* Decoder: the causal pass in chunks of rows, every row's final-norm
- * hidden state pooled (mean, first or last). */
+ * hidden state pooled (pooling: mean, first or last). */
 static TernaryError embed_decoder(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                                  RunState *s, const int *ids, int n, float *out, ThreadPool *tp,
-                                  EmbedAbortFn aborted, void *abort_arg) {
+                                  RunState *s, const int *ids, int n, int pooling, float *out,
+                                  ThreadPool *tp, EmbedAbortFn aborted, void *abort_arg) {
     const int dim = cfg->dim;
     if (!s || n > s->max_seq_len || !transformer_forward_multi_supported(w, mc)) return TN_ERR_UNSUPPORTED;
     SpecBatchScratch sb;
@@ -68,8 +68,8 @@ static TernaryError embed_decoder(const Config *cfg, const TransformerWeights *w
         e = transformer_forward_multi_rows(ids + p0, NULL, pos, st, m, 0, NULL, cfg, w, &sb, mc, tp, NULL);
         for (int k = 0; e == TN_OK && k < m; k++) {
             const int p = p0 + k;
-            const int take = cfg->pooling == ENC_POOL_MEAN || (cfg->pooling == ENC_POOL_CLS && p == 0) ||
-                             (cfg->pooling == ENC_POOL_LAST && p == n - 1);
+            const int take = pooling == ENC_POOL_MEAN || (pooling == ENC_POOL_CLS && p == 0) ||
+                             (pooling == ENC_POOL_LAST && p == n - 1);
             if (!take) continue;
             float *xk = sb.x + (size_t)k * dim;
             if (w->rms_final_weight) tn_rmsnorm(xk, xk, w->rms_final_weight, dim, cfg->rms_norm_eps);
@@ -77,7 +77,29 @@ static TernaryError embed_decoder(const Config *cfg, const TransformerWeights *w
         }
     }
     spec_batch_scratch_free(&sb);
-    if (e == TN_OK && cfg->pooling == ENC_POOL_MEAN) tn_vec_scale(out, 1.0f / (float)n, dim);
+    if (e == TN_OK && pooling == ENC_POOL_MEAN) tn_vec_scale(out, 1.0f / (float)n, dim);
+    return e;
+}
+
+int embed_rank_decoder_supported(const Config *cfg, const TransformerWeights *w,
+                                 const MoEConfig *mc) {
+    return cfg && w && !cfg->is_encoder && w->rank && w->rank->cls_out.w &&
+           transformer_forward_multi_supported(w, mc);
+}
+
+TernaryError embed_rank_decoder(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                                RunState *s, const int *ids, int n, float *out, ThreadPool *tp,
+                                EmbedAbortFn aborted, void *abort_arg) {
+    if (!embed_rank_decoder_supported(cfg, w, mc) || !ids || n <= 0 || !out)
+        return TN_ERR_INVALID_ARGS;
+    /* The last row's final-norm hidden state (llama.cpp reads a causal
+     * reranker's last token), then the head. */
+    float *x = (float *)malloc((size_t)cfg->dim * sizeof(float));
+    if (!x) return TN_ERR_OOM;
+    TernaryError e = embed_decoder(cfg, w, mc, s, ids, n, ENC_POOL_LAST, x, tp, aborted, abort_arg);
+    const EncRun run = { tp, aborted, abort_arg, NULL };
+    if (e == TN_OK) rank_head_out(w->rank, x, 1, out, &run);
+    free(x);
     return e;
 }
 
@@ -126,7 +148,8 @@ TernaryError embed_ids(const Config *cfg, const TransformerWeights *w, const MoE
     if (!embed_supported(cfg, w) || !ids || n <= 0 || !out) return TN_ERR_INVALID_ARGS;
     const EncRun run = { tp, aborted, abort_arg, NULL };
     TernaryError e = cfg->is_encoder ? encoder_embed(w->enc, ids, n, cfg->pooling, out, &run)
-                                     : embed_decoder(cfg, w, mc, s, ids, n, out, tp, aborted, abort_arg);
+                                     : embed_decoder(cfg, w, mc, s, ids, n, cfg->pooling, out, tp,
+                                                     aborted, abort_arg);
     if (e == TN_OK) l2_normalize(out, cfg->dim);
     return e;
 }

@@ -20,6 +20,24 @@
   with no exposition scale (only a histogram has one): draft gap
   `/scratch/davros/w8-xtc8/libxtc-gap-1.md`.
 
+### 2026-12-01: Qwen3-Reranker on /v1/rerank (wip/w8-api8, ROADMAP 3.21)
+
+- What: a decoder with `pooling_type` rank (llama.cpp's converter writes Qwen3-Reranker as arch
+  `qwen3` with `cls.output.weight` = the LM head's "yes" and "no" rows and
+  `tokenizer.chat_template.rerank`) loads a rank head into `TransformerWeights.rank`
+  (`decoder_rank_load`; `EncRankHead` gains `dim`, `softmax` and `tmpl`). `config_from_gguf`
+  refuses rank pooling on any other decoder arch, as llama.cpp builds it for qwen3 only.
+  `embed_rank_decoder` runs the causal pass, takes the last row's final-norm state and calls
+  `rank_head_out` (cls_out then softmax; `encoder_rank` ends in it too). `api/rerank.c` renders
+  each pair through the template (query and document neutralized first) and runs the pairs one
+  by one on the server's RunState. Chat routes answer 501, a CLI prompt is refused, and
+  `--serve-model` refuses a reranker.
+- Why: ROADMAP 3.21 names Qwen3-Reranker; no support existed.
+- Verified (arnold): test_gguf_loader_checks 222/222 with a qwen3 reranker fixture (score =
+  p(yes) of the last token; mean pooling and a missing softmax planted each fail it);
+  e2e_encoders 27/27 with Qwen3-Reranker-0.6B F32 (order and usage equal llama.cpp 7d7f028,
+  scores 1.06e-6 from transformers 5.5 fp32, llama.cpp 1.2e-4 away); F16 2.9e-6, Q8_0 8.7e-3.
+
 ### 2026-11-30: MoE experts streamed from the model file (wip/w7-ssd, ROADMAP 5.8)
 
 - What: `--expert-stream` reads each layer's picked routed experts from the GGUF into a

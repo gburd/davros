@@ -741,6 +741,13 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         const char *tm = gguf_meta_str(hdr, "tokenizer.ggml.model");
         cfg->add_sep_token = as && as->val_type == GGUF_VAL_BOOL ? as->val.boolean
                                                                   : tm && strcmp(tm, "bert") == 0;
+        /* pooling_type rank on a decoder: llama.cpp builds a causal
+         * reranker's head (last token, softmax) for qwen3 alone. */
+        if (!cfg->is_encoder && cfg->pooling == ENC_POOL_RANK && strcmp(hdr->arch, "qwen3") != 0) {
+            fprintf(stderr, "[gguf_loader] %s: pooling_type rank (a causal reranker) is "
+                            "supported for qwen3 only\n", hdr->arch);
+            return TN_ERR_UNSUPPORTED;
+        }
         if (cfg->is_encoder) {
             snprintf(pk, sizeof(pk), "%s.attention.layer_norm_epsilon", hdr->arch);
             cfg->rms_norm_eps = gguf_meta_f32(hdr, pk, 1e-12f);
@@ -2892,6 +2899,7 @@ static TernaryError enc_rank_load(const GGUFHeader *hdr, GGUFWeightStore *store,
     if (!r) return TN_ERR_OOM;
     ew->rank = r;
     r->n_out = (int)rows;
+    r->dim = dim;
     char k[128];
     snprintf(k, sizeof(k), "%s.classifier.pooling_type", hdr->arch);
     r->pooling = (int)gguf_meta_u32(hdr, k, ew->kind == ENC_KIND_MODERN ? ENC_POOL_MEAN : ENC_POOL_CLS);
@@ -2915,6 +2923,44 @@ static TernaryError enc_rank_load(const GGUFHeader *hdr, GGUFWeightStore *store,
     return TN_OK;
 }
 
+
+/* A causal reranker's head (llama.cpp qwen3.cpp cls_out, build_pooling
+ * RANK with causal attention): cls.output ([dim, n_out], the converter's
+ * "yes" and "no" rows of the LM head), the softmax llama.cpp applies for
+ * qwen3, and tokenizer.chat_template.rerank, which formats each pair
+ * (config_from_gguf refuses pooling_type rank on other decoders). */
+static TernaryError decoder_rank_load(const GGUFHeader *hdr, GGUFWeightStore *store,
+                                      const Config *cfg, TransformerWeights *w) {
+    const GGUFTensor *co = gguf_find_tensor(hdr, "cls.output.weight");
+    if (!co) {
+        fprintf(stderr, "[gguf_loader] %s: pooling_type rank without cls.output.weight\n",
+                hdr->arch);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    const GGUFMeta *tm = gguf_meta_find(hdr, "tokenizer.chat_template.rerank");
+    if (!tm || tm->val_type != GGUF_VAL_STRING || !tm->val.string.str) {
+        fprintf(stderr, "[gguf_loader] a causal reranker needs tokenizer.chat_template.rerank\n");
+        return TN_ERR_INVALID_CONFIG;
+    }
+    const uint64_t rows = co->n_dims == 2 ? co->dims[1] : 0;
+    if (co->dims[0] != (uint64_t)cfg->dim || rows < 1 || rows > 1024) {
+        fprintf(stderr, "[gguf_loader] cls.output.weight has a bad shape\n");
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    EncRankHead *r = (EncRankHead *)calloc(1, sizeof(*r));
+    if (!r) return TN_ERR_OOM;
+    w->rank = r;   /* freed with w from here on */
+    r->pooling = ENC_POOL_LAST;
+    r->n_out = (int)rows;
+    r->dim = cfg->dim;
+    r->softmax = 1;
+    char *tc = (char *)malloc(tm->val.string.len + 1);
+    if (!tc) return TN_ERR_OOM;
+    memcpy(tc, tm->val.string.str, tm->val.string.len);
+    tc[tm->val.string.len] = '\0';
+    r->tmpl = tc;
+    return enc_top_linear(hdr, store, "cls.output", r->n_out, cfg->dim, 1, &r->cls_out);
+}
 
 /* The bert / nomic-bert layers (llama.cpp bert.cpp, nomic-bert.cpp
  * load_arch_tensors): Q/K/V (or one fused attn_qkv), output, two
@@ -3630,6 +3676,10 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
 
     /* 6. Build INT8 / INT4 quantized classifier variants */
     weights_build_classifier_quant(w, cfg);
+    if (cfg->pooling == ENC_POOL_RANK) {
+        TernaryError re = decoder_rank_load(hdr, store, cfg, w);
+        if (re != TN_OK) return re;
+    }
 
     if (gmc.is_moe)
         printf("[GGUF] Weights loaded (%d layers, arch=%s, %d experts/layer, top-%d)\n", nl,

@@ -1350,6 +1350,14 @@ int main(int argc, char **argv) {
         exit_code = 1;
         goto cleanup_after_run;
     }
+    /* A causal reranker (Qwen3-Reranker) scores pairs; its LM head may not
+     * be in the file (http_server.c handle_chat_completions). */
+    if (p.pooling == ENC_POOL_RANK && !args.server_mode) {
+        fprintf(stderr, "Error: this is a reranker (%s); it cannot generate text. "
+                "Use --server (POST /v1/rerank)\n", gguf_hdr.arch);
+        exit_code = 1;
+        goto cleanup_after_run;
+    }
 
     /* Phase 28.1: --plan-layers prints a RAM-proportional split and exits. */
     if (args.plan_layers) {

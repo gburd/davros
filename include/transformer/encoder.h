@@ -41,6 +41,7 @@
 #define ENC_POOL_MEAN 1
 #define ENC_POOL_CLS  2
 #define ENC_POOL_LAST 3
+#define ENC_POOL_RANK 4   /* a reranker: the rank head's scores (EncRankHead) */
 
 /* Encoder families (EncoderWeights.kind). */
 #define ENC_KIND_BERT   0
@@ -95,13 +96,24 @@ typedef struct {
 
 /* The sequence-classification head of a reranker (llama.cpp
  * build_pooling, LLAMA_POOLING_TYPE_RANK): pool (mean or CLS), then cls ->
- * activation -> cls_norm (each when present), then cls_out. */
-typedef struct {
-    int          pooling;                      /* ENC_POOL_MEAN or ENC_POOL_CLS */
+ * activation -> cls_norm (each when present), then cls_out.
+ *
+ * A causal reranker (Qwen3-Reranker, GGUF arch qwen3 with pooling_type
+ * rank, 2026-12-01) has the same head on a decoder: its last row's
+ * final-norm hidden state goes through cls_out (the LM head's "yes" and
+ * "no" rows, as llama.cpp's converter writes them), then a softmax, and
+ * the score is the first output, p("yes"). Its pairs are rendered
+ * through tmpl (tokenizer.chat_template.rerank, with {query} and
+ * {document}). */
+typedef struct EncRankHead {
+    int          pooling;                      /* ENC_POOL_MEAN, ENC_POOL_CLS or ENC_POOL_LAST */
     int          act;                          /* ENC_RANK_ACT_* */
     EncLinear    cls, cls_out;                 /* cls.w may be NULL; cls_out.w NULL: no head */
     const float *cls_norm_w, *cls_norm_b;      /* may be NULL */
     int          n_out;                        /* rows of cls_out */
+    int          dim;                          /* columns of cls_out */
+    int          softmax;                      /* 1: softmax over the n_out outputs */
+    const char  *tmpl;                         /* the rerank template (owned), or NULL */
 } EncRankHead;
 
 #define ENC_RANK_ACT_TANH 0
@@ -192,6 +204,15 @@ TernaryError encoder_embed_seqs(const EncoderWeights *ew, const EncSeq *seqs, in
  * TN_ERR_UNSUPPORTED without a rank head; otherwise as encoder_embed. */
 TernaryError encoder_rank(const EncoderWeights *ew, const EncSeq *seqs, int n_seq, float *out,
                           const EncRun *run);
+
+/* The rank head's last step on n rows x of width r->dim: cls_out (with
+ * its bias), then a softmax over each row's n_out outputs when r->softmax;
+ * n x r->n_out scores into out. encoder_rank and a causal reranker's pass
+ * (transformer/embed.h embed_rank_decoder) end with it. */
+void rank_head_out(const EncRankHead *r, const float *x, int n, float *out, const EncRun *run);
+
+/* Frees a rank head and its template. */
+void rank_head_free(EncRankHead *r);
 
 /* The decision head of each question: seqs[q].out[i] is the score at row
  * seqs[q].rows[i], read from column qtype of the scorer's output, as

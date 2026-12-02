@@ -3021,6 +3021,14 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
                                   : "This model only produces embeddings (POST /v1/embeddings)", extra_headers);
         return;
     }
+    if (ctx->cfg && ctx->cfg->pooling == ENC_POOL_RANK) {
+        /* A causal reranker's converter keeps only the head's "yes" and "no"
+         * rows of an untied LM head (Qwen3-Reranker-8B): its text would be
+         * the tied table's, not the model's. */
+        send_error_ex(c, 501, "This model is a reranker without text generation, use /v1/rerank",
+                      extra_headers);
+        return;
+    }
     /* Everything below that the proc holds across a park hangs off c (body,
      * c->chat with the jobs and the reply text, c->out): request_release
      * frees it on every exit, so the early returns free nothing here. */

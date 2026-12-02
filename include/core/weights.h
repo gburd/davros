@@ -327,6 +327,10 @@ typedef struct {
     /* Bidirectional encoder (bert, nomic-bert; Config.is_encoder), NULL
      * otherwise; owned here, freed by weights_free_pointers(). */
     struct EncoderWeights *enc;
+    /* A causal reranker's head (Config.pooling ENC_POOL_RANK: Qwen3-Reranker,
+     * transformer/encoder.h EncRankHead), NULL otherwise; owned here, freed by
+     * weights_free_pointers(). */
+    struct EncRankHead *rank;
     /* Token embedding kept in the file's own format and decoded one row
      * per token (embed_token_raw), when not NULL: Nemotron-H's Q8_0 table
      * is 0.5 GiB, 2 GiB as F32. embd_raw_type is a GGUFType. */

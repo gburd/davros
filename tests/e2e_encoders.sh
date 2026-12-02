@@ -9,6 +9,7 @@
 #   DAVROS_DECISION_MODEL     convaiinnovations/laya typed-decisions
 #   DAVROS_XLMR_EMBED         BAAI/bge-m3
 #   DAVROS_XLMR_RERANK        BAAI/bge-reranker-v2-m3
+#   DAVROS_QWEN3_RERANK       Qwen/Qwen3-Reranker-0.6B (a causal reranker, arch qwen3)
 # The references are llama.cpp 7d7f028 (-fa off) outputs for the same
 # requests (tests/assets/encoder_ref/README.md):
 #   - davros --embed and /v1/embeddings: the token ids and counts llama.cpp
@@ -36,6 +37,9 @@
 #     budget, deadline and hang-up hold for it too;
 #     a GGUF with a tokenizer model davros lacks is refused at load, and so
 #     is an encoder whose tokenizer does not load (--embed and --server).
+#   - Qwen3-Reranker: order and usage equal llama.cpp's in both shapes,
+#     scores (p("yes")) within 1e-5 of transformers float32 and 1e-3 of
+#     llama.cpp; chat completions 501, and a CLI prompt refused.
 # E2E_DEVICE (e.g. vulkan or vulkan:1): every server runs with --device
 # $E2E_DEVICE and must say the encoder is on the device; the same checks
 # and tolerances then hold for the GPU's layers (but XLM-R rerank against
@@ -56,9 +60,11 @@ SERVER_PID=
 cleanup() { [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; find "$TMP" -delete 2>/dev/null; }
 trap cleanup EXIT
 
-if [ -z "${DAVROS_MODERNBERT_EMBED:-}${DAVROS_MODERNBERT_RERANK:-}${DAVROS_DECISION_MODEL:-}${DAVROS_XLMR_EMBED:-}${DAVROS_XLMR_RERANK:-}" ]; then
+ALL_MODELS="${DAVROS_MODERNBERT_EMBED:-}${DAVROS_MODERNBERT_RERANK:-}${DAVROS_DECISION_MODEL:-}"
+ALL_MODELS="$ALL_MODELS${DAVROS_XLMR_EMBED:-}${DAVROS_XLMR_RERANK:-}${DAVROS_QWEN3_RERANK:-}"
+if [ -z "$ALL_MODELS" ]; then
     echo "  [FAIL] no model: set DAVROS_MODERNBERT_EMBED, DAVROS_MODERNBERT_RERANK, DAVROS_DECISION_MODEL," \
-         "DAVROS_XLMR_EMBED and/or DAVROS_XLMR_RERANK"
+         "DAVROS_XLMR_EMBED, DAVROS_XLMR_RERANK and/or DAVROS_QWEN3_RERANK"
     exit 1
 fi
 
@@ -265,6 +271,53 @@ PY
         [ "$code" = 501 ] && pass "rerank on a model without a rank head: 501" || fail "rerank 501 ($code)"
         stop
     fi
+fi
+
+# ── Qwen3-Reranker (a causal reranker) ───────────────────────────────────
+# A decoder runs on the CPU (the encoder's E2E_DEVICE layers do not apply).
+if ! have "${DAVROS_QWEN3_RERANK:-}"; then
+    echo "  (DAVROS_QWEN3_RERANK not set: Qwen3-Reranker checks skipped)"
+else
+    CPU_ONLY=1 start "$DAVROS_QWEN3_RERANK" || fail "Qwen3-Reranker server starts"
+    r=$("$PY" - "$PORT" "$REF" <<'PY'
+import json, sys, urllib.request
+port, ref = sys.argv[1], sys.argv[2]
+reqs = json.load(open(f"{ref}/rerank_requests.json"))
+want = json.load(open(f"{ref}/rerank_qwen3.json"))
+ok, hf, ll = True, 0.0, 0.0
+paths = ["/v1/rerank", "/rerank", "/v1/reranking"]
+for path, body, (_, w), h in zip(paths, reqs, want["llamacpp"], want["hf"]):
+    r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(),
+                               headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(r, timeout=300) as f: got = json.loads(f.read())
+    tei = isinstance(w, list)
+    gl, wl = (got, w) if tei else (got["results"], w["results"])
+    k = "score" if tei else "relevance_score"
+    ok = ok and (tei or got["usage"] == w["usage"])
+    ok = ok and [x["index"] for x in gl] == [x["index"] for x in wl]
+    ok = ok and [x.get("text") for x in gl] == [x.get("text") for x in wl]
+    hf = max([hf] + [abs(x[k] - h[x["index"]]) for x in gl])
+    ll = max([ll] + [abs(a[k] - b[k]) for a, b in zip(gl, wl)])
+print(("ok" if ok and hf < 1e-5 and ll < 1e-3 else "bad") + " hf %.3g llama.cpp %.3g" % (hf, ll))
+PY
+)
+    case "$r" in
+        ok*) pass "qwen3-reranker: as llama.cpp, scores as transformers (${r#ok })" ;;
+        *) fail "qwen3-reranker ($r)" ;;
+    esac
+    code=$(curl -s -o "$TMP/bad.out" -w '%{http_code}' -X POST \
+           "http://127.0.0.1:$PORT/v1/chat/completions" \
+           -H "Content-Type: application/json" -d '{"messages":[{"role":"user","content":"hi"}]}')
+    [ "$code" = 501 ] && grep -q 'use /v1/rerank' "$TMP/bad.out" \
+        && pass "qwen3-reranker: chat completions 501" \
+        || fail "qwen3-reranker chat ($code $(head -c 200 "$TMP/bad.out"))"
+    stop
+    $BIN --model "$DAVROS_QWEN3_RERANK" --prompt hi --max-tokens 1 --no-update-check \
+        > "$TMP/gen.log" 2>&1
+    rc=$?
+    [ "$rc" = 1 ] && grep -q "it cannot generate text" "$TMP/gen.log" \
+        && pass "qwen3-reranker: a CLI prompt is refused" \
+        || fail "qwen3-reranker CLI ($rc $(tail -1 "$TMP/gen.log"))"
 fi
 
 # ── /v1/systemone ──────────────────────────────────────────────────────────
