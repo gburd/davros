@@ -296,7 +296,8 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
 static const char *const k_supported_archs[] = {
     "llama", "llama4", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba",
     "nemotron_h_moe", "gemma2", "gemma3", "phi2", "phi3", "gpt-oss", "smollm3",
-    "starcoder2", "granite", "olmo2", "bert", "nomic-bert", "modern-bert", "bitnet*", NULL
+    "starcoder2", "granite", "olmo2", "falcon", "bert", "nomic-bert", "modern-bert", "bitnet*",
+    NULL
 };
 
 /* Families whose names the generic path would accept but whose models it
@@ -326,7 +327,8 @@ static int arch_is_phi(const char *arch) {
 static int arch_wide_attention(const char *arch) {
     return arch_is_gemma(arch) || arch_is_phi(arch) || strcmp(arch, "gpt-oss") == 0 ||
            strcmp(arch, "llama4") == 0 || strcmp(arch, "smollm3") == 0 ||
-           strcmp(arch, "granite") == 0 || strcmp(arch, "olmo2") == 0;
+           strcmp(arch, "granite") == 0 || strcmp(arch, "olmo2") == 0 ||
+           strcmp(arch, "falcon") == 0;
 }
 
 /* Bidirectional encoders (embedding models only, transformer/encoder.h). */
@@ -342,10 +344,17 @@ static int arch_uses_generic_loader(const char *arch) {
            strcmp(arch, "starcoder2") == 0 || arch_wide_attention(arch);
 }
 
-/* Phi-2 and StarCoder2: LayerNorm with biases, a gateless GELU FFN with
- * biases, biases on the attention output and the final norm. */
+/* Phi-2, StarCoder2 and Falcon: LayerNorm with biases and a gateless GELU
+ * FFN; the projections of Phi-2 and StarCoder2 have biases too. */
 static int arch_gelu_layernorm(const char *arch) {
-    return strcmp(arch, "phi2") == 0 || strcmp(arch, "starcoder2") == 0;
+    return strcmp(arch, "phi2") == 0 || strcmp(arch, "starcoder2") == 0 ||
+           strcmp(arch, "falcon") == 0;
+}
+
+/* Phi-2 and Falcon: one pre-norm feeds the attention and the FFN, their
+ * outputs added to the residual together (Config.parallel_ffn). */
+static int arch_parallel_block(const char *arch) {
+    return strcmp(arch, "phi2") == 0 || strcmp(arch, "falcon") == 0;
 }
 
 static int arch_supported(const char *arch) {
@@ -820,14 +829,33 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
             cfg->rms_norm_eps = 1e-5f; /* sanity clamp */
     }
     if (arch_gelu_layernorm(hdr->arch)) {
-        /* llama.cpp phi2.cpp and starcoder2.cpp: LayerNorm with biases and
-         * a gateless GELU FFN. Phi-2's one pre-norm feeds both the attention
-         * and the FFN, their outputs added to the residual together;
-         * StarCoder2's blocks are sequential, each with its own norm. */
+        /* llama.cpp phi2.cpp, starcoder2.cpp and falcon.cpp: LayerNorm
+         * with biases and a gateless GELU FFN. The one pre-norm of Phi-2 and
+         * Falcon feeds both the attention and the FFN, their outputs added
+         * to the residual together; StarCoder2's blocks are sequential, each
+         * with its own norm. Falcon-40B's second attention norm
+         * (attn_norm_2) is not implemented. */
         char ek[128];
         snprintf(ek, sizeof(ek), "%s.attention.layer_norm_epsilon", hdr->arch);
+        if (gguf_find_tensor(hdr, "blk.0.attn_norm_2.weight")) {
+            fprintf(stderr, "[gguf_loader] %s: a second attention norm (attn_norm_2, "
+                            "Falcon-40B) is not supported\n", hdr->arch);
+            return TN_ERR_UNSUPPORTED;
+        }
+        /* Falcon-RW (1B/7B RefinedWeb) has projection biases, ALiBi and
+         * sequential blocks; the falcon path runs Falcon-7B's layout only,
+         * and llama.cpp's converter writes no key that tells them apart. */
+        if (strcmp(hdr->arch, "falcon") == 0 &&
+            (gguf_find_tensor(hdr, "blk.0.attn_qkv.bias") ||
+             gguf_find_tensor(hdr, "blk.0.attn_output.bias") ||
+             gguf_find_tensor(hdr, "blk.0.ffn_up.bias") ||
+             gguf_meta_find(hdr, "falcon.attention.max_alibi_bias"))) {
+            fprintf(stderr, "[gguf_loader] falcon: projection biases or ALiBi (the Falcon-RW "
+                            "RefinedWeb layout) are not supported\n");
+            return TN_ERR_UNSUPPORTED;
+        }
         cfg->layer_norm   = 1;
-        cfg->parallel_ffn = strcmp(hdr->arch, "phi2") == 0;
+        cfg->parallel_ffn = arch_parallel_block(hdr->arch);
         cfg->act_type     = 2;
         cfg->rms_norm_eps = gguf_meta_f32(hdr, ek, 1e-5f);
         if (!(cfg->rms_norm_eps > 0.0f && cfg->rms_norm_eps <= 1e-3f)) {
@@ -3712,14 +3740,17 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
                 re = load_shared_expert_raw(w, hdr, l, dim, gmc.shared_expert_hidden_dim);
             if (re != TN_OK) return re;
         } else if (arch_gelu_layernorm(hdr->arch)) {
-            /* Phi-2, StarCoder2: a gateless GELU FFN; w1 is the up
-             * projection, w3 stays NULL. Both projections have biases. */
+            /* Phi-2, StarCoder2, Falcon: a gateless GELU FFN; w1 is the up
+             * projection, w3 stays NULL. Both projections and the attention
+             * output have biases, but Falcon's. */
             LOAD_PROJ(w->w1, "ffn_up.weight",   hidden_dim, dim,        w->w1_type, w->s1);
             LOAD_PROJ(w->w2, "ffn_down.weight", dim,        hidden_dim, w->w2_type, w->s2);
-            w->b1[l] = f32_exact(hdr, name_with(name_buf, l, "ffn_up.bias"), (size_t)hidden_dim);
-            w->b2[l] = f32_exact(hdr, name_with(name_buf, l, "ffn_down.bias"), (size_t)dim);
-            w->bo[l] = f32_exact(hdr, name_with(name_buf, l, "attn_output.bias"), (size_t)dim);
-            if (!w->b1[l] || !w->b2[l] || !w->bo[l]) return TN_ERR_INVALID_WEIGHTS;
+            if (strcmp(hdr->arch, "falcon") != 0) {
+                w->b1[l] = f32_exact(hdr, name_with(name_buf, l, "ffn_up.bias"), (size_t)hidden_dim);
+                w->b2[l] = f32_exact(hdr, name_with(name_buf, l, "ffn_down.bias"), (size_t)dim);
+                w->bo[l] = f32_exact(hdr, name_with(name_buf, l, "attn_output.bias"), (size_t)dim);
+                if (!w->b1[l] || !w->b2[l] || !w->bo[l]) return TN_ERR_INVALID_WEIGHTS;
+            }
         } else if (!gguf_find_tensor(hdr, name_with(name_buf, l, "ffn_gate.weight"))) {
             /* Phi-3: no ffn_gate; ffn_up holds the gate rows, then the up rows. */
             GGUFTensor vg, vu;

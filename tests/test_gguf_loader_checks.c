@@ -3054,22 +3054,28 @@ static void test_phi3_matches_reference(void) {
 static GGUFHeader *build_phi2(int fused) {
     GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
     h->version = 3;
-    snprintf(h->arch, sizeof(h->arch), "phi2");
+    /* fused 2: Falcon, the same block (one LayerNorm for a parallel
+     * attention and gateless GELU FFN) with a fused attn_qkv, a rotation
+     * of the whole head, and no projection biases or output bias. */
+    const int falcon = fused == 2;
+    snprintf(h->arch, sizeof(h->arch), falcon ? "falcon" : "phi2");
     meta_arch_u32(h, "embedding_length", D);
     meta_arch_u32(h, "block_count", 1);
     meta_arch_u32(h, "attention.head_count", 2);
     meta_arch_u32(h, "attention.head_count_kv", 2);
     meta_arch_u32(h, "feed_forward_length", FF);
-    meta_arch_u32(h, "rope.dimension_count", PROT2);
+    if (!falcon) meta_arch_u32(h, "rope.dimension_count", PROT2);
     meta_f32(h, "attention.layer_norm_epsilon", 1e-5f);
     tensor_f32(h, "token_embd.weight", D, V);
     tensor_f32(h, "output_norm.weight", D, 0);
     tensor_f32(h, "output_norm.bias", D, 0);
     tensor_f32(h, "output.weight", D, V);
-    tensor_f32(h, "output.bias", V, 0);
+    if (!falcon) tensor_f32(h, "output.bias", V, 0);
     tensor_f32(h, "blk.0.attn_norm.weight", D, 0);
     tensor_f32(h, "blk.0.attn_norm.bias", D, 0);
-    if (fused) {
+    if (falcon) {
+        tensor_f32(h, "blk.0.attn_qkv.weight", D, 3 * D);
+    } else if (fused) {
         tensor_f32(h, "blk.0.attn_qkv.weight", D, 3 * D);
         tensor_f32(h, "blk.0.attn_qkv.bias", 3 * D, 0);
     } else {
@@ -3081,11 +3087,13 @@ static GGUFHeader *build_phi2(int fused) {
         tensor_f32(h, "blk.0.attn_v.bias", D, 0);
     }
     tensor_f32(h, "blk.0.attn_output.weight", D, D);
-    tensor_f32(h, "blk.0.attn_output.bias", D, 0);
     tensor_f32(h, "blk.0.ffn_up.weight", D, FF);
-    tensor_f32(h, "blk.0.ffn_up.bias", FF, 0);
     tensor_f32(h, "blk.0.ffn_down.weight", FF, D);
-    tensor_f32(h, "blk.0.ffn_down.bias", D, 0);
+    if (!falcon) {
+        tensor_f32(h, "blk.0.attn_output.bias", D, 0);
+        tensor_f32(h, "blk.0.ffn_up.bias", FF, 0);
+        tensor_f32(h, "blk.0.ffn_down.bias", D, 0);
+    }
     for (uint64_t i = 0; i < h->n_tensors; i++) {
         GGUFTensor *ts = &h->tensors[i];
         float *d = (float *)ts->data;
@@ -3114,6 +3122,9 @@ static void ref_layernorm(float *o, const float *x, const float *w, const float 
  * last of n_pos tokens 1, 2, ... */
 static void ref_phi2(GGUFHeader *h, int fused, int n_pos, float *logits) {
     enum { MAXP = 8, HD2 = 4 };
+    const int falcon = fused == 2, rot = falcon ? HD2 : PROT2;
+    static const float zero[4 * DMAX];   /* the biases Falcon has not */
+#define PB(name) (falcon ? zero : tdata(h, name))
     float kc[MAXP][DMAX], vc[MAXP][DMAX], x[DMAX], xb[DMAX], q[DMAX], o[DMAX], a[DMAX];
     float f[FF], tmp[DMAX];
     const float *wq, *wk, *wv, *bq, *bk, *bv;
@@ -3121,7 +3132,7 @@ static void ref_phi2(GGUFHeader *h, int fused, int n_pos, float *logits) {
         wq = tdata(h, "blk.0.attn_qkv.weight");
         wk = wq + D * D;
         wv = wq + 2 * D * D;
-        bq = tdata(h, "blk.0.attn_qkv.bias");
+        bq = PB("blk.0.attn_qkv.bias");
         bk = bq + D;
         bv = bq + 2 * D;
     } else {
@@ -3146,11 +3157,11 @@ static void ref_phi2(GGUFHeader *h, int fused, int n_pos, float *logits) {
         for (int hh = 0; hh < 2; hh++) {
             for (int v = 0; v < 2; v++) {
                 float *r = (v ? kc[pos] : q) + hh * HD2;
-                for (int i = 0; i < PROT2 / 2; i++) {
-                    float th = (float)pos / powf(10000.0f, (float)(2 * i) / (float)PROT2);
-                    float c = cosf(th), sn = sinf(th), p0 = r[i], p1 = r[i + PROT2 / 2];
+                for (int i = 0; i < rot / 2; i++) {
+                    float th = (float)pos / powf(10000.0f, (float)(2 * i) / (float)rot);
+                    float c = cosf(th), sn = sinf(th), p0 = r[i], p1 = r[i + rot / 2];
                     r[i] = p0 * c - p1 * sn;
-                    r[i + PROT2 / 2] = p0 * sn + p1 * c;
+                    r[i + rot / 2] = p0 * sn + p1 * c;
                 }
             }
         }
@@ -3172,26 +3183,27 @@ static void ref_phi2(GGUFHeader *h, int fused, int n_pos, float *logits) {
         ref_matvec(a, o, tdata(h, "blk.0.attn_output.weight"), D, D);
         ref_matvec(f, xb, tdata(h, "blk.0.ffn_up.weight"), D, FF);
         for (int i = 0; i < FF; i++) {
-            float u = f[i] + tdata(h, "blk.0.ffn_up.bias")[i];
+            float u = f[i] + PB("blk.0.ffn_up.bias")[i];
             f[i] = 0.5f * u * (1.0f + tanhf(0.7978845608f * u * (1.0f + 0.044715f * u * u)));
         }
         ref_matvec(tmp, f, tdata(h, "blk.0.ffn_down.weight"), FF, D);
         for (int i = 0; i < D; i++)
-            x[i] += a[i] + tdata(h, "blk.0.attn_output.bias")[i] + tmp[i] +
-                    tdata(h, "blk.0.ffn_down.bias")[i];
+            x[i] += a[i] + PB("blk.0.attn_output.bias")[i] + tmp[i] +
+                    PB("blk.0.ffn_down.bias")[i];
     }
     ref_layernorm(xb, x, tdata(h, "output_norm.weight"), tdata(h, "output_norm.bias"), D);
     for (int v = 0; v < V; v++) {
-        float acc = tdata(h, "output.bias")[v];
+        float acc = PB("output.bias")[v];
         for (int i = 0; i < D; i++) acc += bf16_trunc(tdata(h, "output.weight")[v * D + i]) * xb[i];
         logits[v] = acc;
     }
+#undef PB
 }
 
-/* Phi-2, separate and fused Q/K/V, matches the reference one token at a
- * time and batched (prefill rows). */
+/* Phi-2, separate and fused Q/K/V, and Falcon match the reference one
+ * token at a time and batched (prefill rows). */
 static void test_phi2_matches_reference(void) {
-    for (int fused = 0; fused < 2; fused++) {
+    for (int fused = 0; fused < 3; fused++) {
         const int NP = 3;
         GGUFHeader *h = build_phi2(fused);
         Loaded L;
@@ -3199,9 +3211,10 @@ static void test_phi2_matches_reference(void) {
         TEST_ASSERT(le == TN_OK && weights_gguf_last_unused_count() == 0,
                     "phi2 fixture loads, every tensor used");
         if (le != TN_OK) { unload(&L, h); continue; }
-        TEST_ASSERT(L.cfg.layer_norm && L.cfg.parallel_ffn && L.cfg.rope_dim == PROT2 &&
+        TEST_ASSERT(L.cfg.layer_norm && L.cfg.parallel_ffn &&
+                    L.cfg.rope_dim == (fused == 2 ? 0 : PROT2) &&
                     L.cfg.act_type == 2 && L.mc.has_qk_norm && !L.w.w3[0],
-                    "LayerNorm, parallel gateless GELU FFN, partial rotary");
+                    "LayerNorm, parallel gateless GELU FFN, partial rotary (not Falcon's)");
         float ref[V], maxr = 0.0f, d1 = 0.0f, d2 = 0.0f;
         ref_phi2(h, fused, NP, ref);
         for (int v = 0; v < V; v++) if (fabsf(ref[v]) > maxr) maxr = fabsf(ref[v]);
@@ -3216,8 +3229,9 @@ static void test_phi2_matches_reference(void) {
             run_state_free_model(&s, &L.cfg, &L.mc);
         }
         char msg[128];
-        snprintf(msg, sizeof(msg), "phi2 (%s QKV) matches the reference (%.3g of %.3g)",
-                 fused ? "fused" : "separate", (double)d1, (double)maxr);
+        const char *what = fused == 2 ? "falcon" : fused ? "phi2 fused QKV" : "phi2 separate QKV";
+        snprintf(msg, sizeof(msg), "%s matches the reference (%.3g of %.3g)", what, (double)d1,
+                 (double)maxr);
         TEST_ASSERT(ran && maxr > 0.0f && d1 <= 1e-4f * maxr + 1e-6f, msg);
         SpecBatchScratch sb;
         memset(&sb, 0, sizeof(sb));
@@ -3234,11 +3248,20 @@ static void test_phi2_matches_reference(void) {
             run_state_free_model(&s, &L.cfg, &L.mc);
         }
         spec_batch_scratch_free(&sb);
-        snprintf(msg, sizeof(msg), "phi2 (%s QKV) batched prefill matches the reference (%.3g)",
-                 fused ? "fused" : "separate", (double)d2);
+        snprintf(msg, sizeof(msg), "%s batched prefill matches the reference (%.3g)", what,
+                 (double)d2);
         TEST_ASSERT(ran && d2 <= 1e-4f * maxr + 1e-6f, msg);
         unload(&L, h);
     }
+    /* Falcon-RW: the Falcon fixture with one of its projection biases. */
+    GGUFHeader *h = build_phi2(2);
+    tensor_f32(h, "blk.0.ffn_up.bias", FF, 0);
+    Loaded L;
+    char why[512];
+    TernaryError e = load_capture(h, &L, why, sizeof(why));
+    TEST_ASSERT(e == TN_ERR_UNSUPPORTED && strstr(why, "Falcon-RW") != NULL,
+                "falcon with projection biases (Falcon-RW) refused with the reason");
+    unload(&L, h);
 }
 
 
