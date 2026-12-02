@@ -25,6 +25,7 @@ typedef struct {
     Held    *t;
     size_t   cap, n, dead;
     JsonBuf  batch;       /* the "events" array being filled, without its brackets */
+    const char *medium;   /* kv_events_set_medium's, "CPU" by default */
     int      n_batch;
     long long lost;       /* the pool's events_lost at the last commit */
 } Engine;
@@ -125,7 +126,10 @@ KvEvents *kv_events_new(int n_engines, int block_size, long long seq_base) {
     h->n_engines = n_engines > 0 ? n_engines : 1;
     h->block_size = block_size;
     h->base = h->seq = seq_base > 0 ? seq_base : 0;
-    for (int k = 0; k < h->n_engines; k++) jb_init(&h->eng[k].batch);
+    for (int k = 0; k < h->n_engines; k++) {
+        jb_init(&h->eng[k].batch);
+        h->eng[k].medium = "CPU";
+    }
     pthread_mutex_init(&h->mu, NULL);
     return h;
 }
@@ -140,6 +144,13 @@ void kv_events_free(KvEvents *h) {
     pthread_mutex_destroy(&h->mu);
     free(h->eng);
     free(h);
+}
+
+void kv_events_set_medium(KvEvents *h, int engine, const char *medium) {
+    if (!h || engine < 0 || engine >= h->n_engines || !medium) return;
+    hub_lock(h);
+    h->eng[engine].medium = medium;
+    hub_unlock(h);
 }
 
 static void jb_u64(JsonBuf *jb, uint64_t v) {
@@ -166,13 +177,14 @@ void kv_events_add(KvEvents *h, int engine, const KvPoolEvent *e, const int *tok
         jb_raw(jb, "],\"block_size\":"); jb_int(jb, h->block_size);
         jb_raw(jb, ",\"lora_id\":");
         if (e->key.lora) jb_u64(jb, e->key.lora); else jb_raw(jb, "null");
-        jb_raw(jb, ",\"medium\":\"CPU\",\"lora_name\":null,\"session_id\":");
+        jb_raw(jb, ",\"medium\":"); jb_str(jb, g->medium);
+        jb_raw(jb, ",\"lora_name\":null,\"session_id\":");
         jb_str(jb, e->session[0] ? e->session : NULL);
         jb_raw(jb, "}");
         held_put(g, e->hash, e->parent_hash, e->key.lora);
     } else if (e->kind == KV_EVENT_REMOVED) {
         jb_raw(jb, "{\"type\":\"BlockRemoved\",\"block_hashes\":["); jb_u64(jb, e->hash);
-        jb_raw(jb, "],\"medium\":\"CPU\"}");
+        jb_raw(jb, "],\"medium\":"); jb_str(jb, g->medium); jb_raw(jb, "}");
         held_del(g, e->hash);
     } else {
         jb_raw(jb, "{\"type\":\"AllBlocksCleared\"}");

@@ -465,6 +465,7 @@ set(KV_CACHE_SOURCES
     src/kv_cache/kv_disk.c
     src/kv_cache/kvstore.c
     src/kv_cache/kv_pool.c
+    src/kv_cache/kv_records.c
     src/kv_cache/kv_quant_ops.c
     src/math/kvq4_avx2.c
     src/math/kvq4_avx512.c

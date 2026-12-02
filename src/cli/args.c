@@ -304,7 +304,8 @@ void print_usage(const char *prog_name) {
     printf("  --kv-events         Publish KV block events for an external KV-cache router:\n");
     printf("                      GET /v1/kv_events (SSE, vLLM's BlockStored / BlockRemoved /\n");
     printf("                      AllBlocksCleared as JSON) and GET /v1/kv_blocks (a snapshot).\n");
-    printf("                      Needs --parallel >= 2 (the paged KV); behind --api-key.\n");
+    printf("                      Any --parallel (without the paged KV: each slot's KV and\n");
+    printf("                      prompt snapshot); behind --api-key.\n");
     printf("                      The events carry prompt token ids: every key holder can\n");
     printf("                      read every request's prompt.\n");
     printf("  --step-timeout <s>  Exit with an error when one generation step runs longer\n");

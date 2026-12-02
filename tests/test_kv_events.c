@@ -291,6 +291,32 @@ static void held_table_under_churn(void) {
     kv_events_free(h);
 }
 
+/* An engine whose KV is on GPU parts names its tier "GPU", as vLLM's
+ * MEDIUM_GPU; the other engines of the hub stay "CPU". */
+static void medium_per_engine(void) {
+    KvEvents *h = kv_events_new(2, 4, 0);
+    kv_events_set_medium(h, 1, "GPU");
+    int tok[4] = { 1, 2, 3, 4 };
+    KvPoolEvent a = stored(10, 0, NULL), r = removed(20);
+    kv_events_add(h, 0, &a, tok);
+    kv_events_commit(h, 0, 0);
+    kv_events_add(h, 1, &a, tok);
+    kv_events_add(h, 1, &r, NULL);
+    kv_events_commit(h, 1, 0);
+    long long next = 0;
+    char *all = kv_events_since(h, 0, 0, &next);
+    const char *b2 = all ? strstr(all, "id: 2\n") : NULL;
+    TEST_ASSERT(all && b2 && strstr(all, "\"medium\":\"CPU\"") < b2,
+                "engine 0's blocks: medium CPU");
+    static const char rm_gpu[] = "{\"type\":\"BlockRemoved\",\"block_hashes\":[20],"
+                                 "\"medium\":\"GPU\"}";
+    TEST_ASSERT(b2 && strstr(b2, "\"lora_id\":null,\"medium\":\"GPU\",") && strstr(b2, rm_gpu) &&
+                    !strstr(b2, "\"CPU\""),
+                "engine 1's stored and removed blocks: medium GPU");
+    free(all);
+    kv_events_free(h);
+}
+
 int main(void) {
     printf("=== KV block events (api/kv_events) ===\n");
     RUN_TEST(batches_and_resume);
@@ -301,5 +327,6 @@ int main(void) {
     RUN_TEST(lost_resyncs_from_pool);
     RUN_TEST(ring_bounded_by_bytes);
     RUN_TEST(held_table_under_churn);
+    RUN_TEST(medium_per_engine);
     TEST_SUMMARY();
 }

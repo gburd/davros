@@ -135,6 +135,7 @@
 #include "api/rerank.h"
 #include "api/bind_addr.h"
 #include "api/kv_events.h"
+#include "kv_cache/kv_records.h"
 #include "backend/isolate.h"
 #include "api/otlp.h"
 
@@ -4948,24 +4949,83 @@ static int core_blocks_each(void *core, KvPoolBlockFn fn, void *ud) {
     return batch_core_kv_blocks_each((const BatchCore *)core, fn, ud);
 }
 
+/* Prompt-store snapshots described per engine, at most (they share the
+ * tracker with the slots). shortcut: a store holding more entries than
+ * this publishes its first KV_RECORDS_STORE only; raise it or track the
+ * store by entry identity when a server keeps that many snapshots. */
+#define KV_RECORDS_STORE 64
+
+/* The prefix records of a contiguous engine, in the order kv_records
+ * tracks them: slot 0 (the engine's own state, also the batch core's
+ * slot 0), the batch core's other slots, then the prompt store's entries.
+ * Fills tok/n/key (KvKey of each); returns the count. */
+static int engine_records(EngineShared *sh, const int **tok, int *n, KvKey *key, int cap) {
+    int r = 0;
+    const PrefixCache *pc = sh->slot0_cache;
+    tok[r] = pc ? pc->tokens : NULL; n[r] = pc ? pc->n : 0;
+    key[r] = pc ? pc->key : (KvKey){ 0, 0, 0, 0 };
+    r++;
+    for (int i = 1; sh->core && r < cap; i++) {
+        RunState *s = NULL;
+        PrefixCache *spc = NULL;
+        if (batch_core_slot_kv(sh->core, i, &s, &spc) != 0) break;
+        tok[r] = spc->tokens; n[r] = spc->n; key[r] = spc->key;
+        r++;
+    }
+    const PromptStore *ps = sh->pstore;
+    for (int i = 0; r < cap; i++, r++) {
+        const int live = ps && i < ps->n;
+        tok[r] = live ? ps->entries[i].tokens : NULL;
+        n[r] = live ? ps->entries[i].len : 0;
+        key[r] = live ? ps->entries[i].key : (KvKey){ 0, 0, 0, 0 };
+    }
+    return r;
+}
+
+/* The tracker size for an engine: slot 0, the core's other slots, the
+ * snapshots. */
+static int engine_record_slots(EngineShared *sh) {
+    int n = 1;
+    RunState *s = NULL;
+    PrefixCache *pc = NULL;
+    while (sh->core && batch_core_slot_kv(sh->core, n, &s, &pc) == 0) n++;
+    return n + KV_RECORDS_STORE;
+}
+
 /* --kv-events: on the engine proc, between steps (EngineShared.on_kv_events):
- * the pool's new block events go to the hub as one batch. When the pool's
- * ring dropped events since the last batch, the hub's view of this
- * engine's blocks is rebuilt from the pool first, so the snapshot a
- * subscriber reads after the "lost" batch is right. */
+ * the KV's new block events go to the hub as one batch. A paged engine's
+ * come from its pool; when the pool's ring dropped events since the last
+ * batch, the hub's view of this engine's blocks is rebuilt from the pool
+ * first, so the snapshot a subscriber reads after the "lost" batch is
+ * right. A contiguous engine's come from comparing its prefix records
+ * with what was last published (kv_records). */
 static void on_engine_kv_events(EngineShared *sh) {
     ApiContext *ctx = (ApiContext *)sh->run_exclusive_ud;
     KvEventsFwd f = { ctx->kv_events, engine_index(ctx, sh) };
     if (!f.hub || f.engine < 0) return;
     long long lost = 0;
-    if (batch_core_take_kv_events(sh->core, kv_event_fwd, &f, &lost) > 0 || lost) {
+    long long before = kv_events_seq(f.hub);
+    KvRecords *rec = ctx->kv_records[f.engine];
+    if (rec) {
+        const int cap = engine_record_slots(sh);
+        const int **tok = (const int **)calloc((size_t)cap, sizeof(int *));
+        int *n = (int *)calloc((size_t)cap, sizeof(int));
+        KvKey *key = (KvKey *)calloc((size_t)cap, sizeof(KvKey));
+        const int cnt = tok && n && key ? engine_records(sh, tok, n, key, cap) : 0;
+        /* A failed update keeps the old view; the next one retries. */
+        if (cnt > 0 && kv_records_update_many(rec, 0, cnt, (const int *const *)tok, n, key,
+                                              kv_event_fwd, &f) > 0)
+            kv_events_commit(f.hub, f.engine, 0);
+        free(tok);
+        free(n);
+        free(key);
+    } else if (batch_core_take_kv_events(sh->core, kv_event_fwd, &f, &lost) > 0 || lost) {
         kv_events_resync(f.hub, f.engine, lost, core_blocks_each, sh->core);
-        long long before = kv_events_seq(f.hub);
         kv_events_commit(f.hub, f.engine, lost);
-        uint8_t m = REQ_MSG_KV_EVENTS;
-        if (kv_events_seq(f.hub) != before && ctx->app)
-            (void)xtc_pg_send(xtc_app_registry(ctx->app), REQ_GROUP_KV_EVENTS, &m, 1);
     }
+    uint8_t m = REQ_MSG_KV_EVENTS;
+    if (kv_events_seq(f.hub) != before && ctx->app)
+        (void)xtc_pg_send(xtc_app_registry(ctx->app), REQ_GROUP_KV_EVENTS, &m, 1);
 }
 
 static int count_member(xtc_pid_t pid, void *user) {
@@ -4983,7 +5043,7 @@ static int count_member(xtc_pid_t pid, void *user) {
 static int handle_kv_events(Conn *c, ApiContext *ctx, const char *query, const char *last_id,
                             const char *extra_headers) {
     if (!ctx->kv_events) {
-        send_error_ex(c, 404, "KV events are off (start with --kv-events and --parallel >= 2)",
+        send_error_ex(c, 404, "KV events are off (start with --kv-events)",
                       extra_headers);
         return 404;
     }
@@ -5067,7 +5127,7 @@ static int handle_kv_events(Conn *c, ApiContext *ctx, const char *query, const c
  * the event sequence they are as of. */
 static int handle_kv_blocks(Conn *c, ApiContext *ctx, const char *extra_headers) {
     if (!ctx->kv_events) {
-        send_error_ex(c, 404, "KV events are off (start with --kv-events and --parallel >= 2)",
+        send_error_ex(c, 404, "KV events are off (start with --kv-events)",
                       extra_headers);
         return 404;
     }
@@ -5075,25 +5135,38 @@ static int handle_kv_blocks(Conn *c, ApiContext *ctx, const char *extra_headers)
     return 200;
 }
 
-/* --kv-events: one hub for every paged engine, each pool with its event
- * ring. Off, with a note, when a core is not paged (--parallel 1, device
- * parts, MLA, recurrent models): there are no blocks to report. */
-static void kv_events_setup(ApiContext *ctx) {
-    if (!ctx->server_config.kv_events || !ctx->engine.core) {
-        if (ctx->server_config.kv_events)
-            DLOG_WARN("[API] --kv-events: off (needs --parallel >= 2: the paged KV)");
-        return;
+/* --kv-events: one hub for every engine. A paged engine's pool records
+ * its block events; any other (--parallel 1, device parts, MLA,
+ * recurrent models) gets a tracker of its prefix records. KV on device
+ * parts is named "GPU". */
+/* The hub and the trackers go (every engine that published to them is
+ * gone, or never ran). */
+static void kv_events_teardown(ApiContext *ctx) {
+    for (int k = 0; k < DAVROS_ENGINES_MAX; k++) {
+        kv_records_free(ctx->kv_records[k]);
+        ctx->kv_records[k] = NULL;
     }
+    kv_events_free(ctx->kv_events);
+    ctx->kv_events = NULL;
+}
+
+static void kv_events_setup(ApiContext *ctx) {
+    if (!ctx->server_config.kv_events) return;
     int n = engines_n(ctx);
-    ctx->kv_events = kv_events_new(n, batch_core_kv_block(ctx->engine.core),
-                                   xtc_clock_real() / 1000);
+    const int bs = ctx->engine.core && batch_core_kv_block(ctx->engine.core) > 0
+                 ? batch_core_kv_block(ctx->engine.core) : BATCH_CORE_KV_BLOCK_DEFAULT;
+    ctx->kv_events = kv_events_new(n, bs, xtc_clock_real() / 1000);
     for (int k = 0; ctx->kv_events && k < n; k++) {
         EngineShared *sh = engine_at(ctx, k);
-        if (batch_core_kv_events_enable(sh->core, KV_EVENTS_POOL) != 0) {
-            DLOG_WARN("[API] --kv-events: off (the KV is not paged for this model or device)");
-            kv_events_free(ctx->kv_events);
-            ctx->kv_events = NULL;
-            break;
+        if (sh->core && batch_core_gpu(sh->core)) kv_events_set_medium(ctx->kv_events, k, "GPU");
+        const int paged = sh->core && batch_core_kv_block(sh->core) > 0;
+        int ok = paged ? batch_core_kv_events_enable(sh->core, KV_EVENTS_POOL) == 0
+                       : (ctx->kv_records[k] = kv_records_new(engine_record_slots(sh), bs)) != NULL;
+        if (!ok) {
+            DLOG_WARN("[API] --kv-events: off (out of memory)");
+            for (int j = 0; j < k; j++) engine_at(ctx, j)->on_kv_events = NULL;
+            kv_events_teardown(ctx);
+            return;
         }
         sh->on_kv_events = on_engine_kv_events;
     }
@@ -5290,8 +5363,7 @@ static void server_teardown(ApiContext *ctx);
 static void setup_undo(ApiContext *ctx) {
     atomic_store(&ctx->running, 0);
     stop_devices(ctx);
-    kv_events_free(ctx->kv_events);
-    ctx->kv_events = NULL;
+    kv_events_teardown(ctx);
     xtc_gate_destroy(ctx->req_gate);
     ctx->req_gate = NULL;
     tls_ctx_free(ctx);
@@ -5806,8 +5878,7 @@ static void server_teardown(ApiContext *ctx) {
         ctx->prompt_store_ready = 0;
     }
     kvstore_fini(&ctx->kv_store);
-    kv_events_free(ctx->kv_events);   /* the engines that published to it are gone */
-    ctx->kv_events = NULL;
+    kv_events_teardown(ctx);   /* the engines that published to it are gone */
     server_config_free(&ctx->server_config);
     metrics_fini(&ctx->metrics);
     lora_registry_fini(&ctx->loras);   /* no job holds an adapter any more */

@@ -6,8 +6,11 @@
  * (2026-11-29, ROADMAP 3.17 and 3.25).
  *
  * The paged KV pools (one per engine) record the blocks they cache and
- * drop (kv_cache/kv_pool.h). Each engine hands its events to this hub
- * between steps (kv_events_publish, on the engine proc). The hub numbers
+ * drop (kv_cache/kv_pool.h); an engine whose KV is contiguous (--parallel
+ * 1, device parts, MLA, recurrent models) describes its prefix records the
+ * same way (kv_cache/kv_records.h). Each engine hands its events to this
+ * hub between steps (kv_events_add and kv_events_commit, on the engine
+ * proc). The hub numbers
  * them in one sequence, keeps the newest KV_EVENTS_KEEP of them for
  * subscribers that reconnect, and keeps the set of blocks every engine
  * holds, so a router that starts late reads a snapshot first and then
@@ -19,9 +22,9 @@
  *   {"seq": N, "ts": seconds, "data_parallel_rank": engine,
  *    "events": [{"type": "BlockStored", "block_hashes": [h],
  *                "parent_block_hash": p | null, "token_ids": [...],
- *                "block_size": 16, "lora_id": id | null, "medium": "CPU",
+ *                "block_size": 16, "lora_id": id | null, "medium": "CPU" | "GPU",
  *                "lora_name": null, "session_id": s | null}
- *             | {"type": "BlockRemoved", "block_hashes": [h], "medium": "CPU"}
+ *             | {"type": "BlockRemoved", "block_hashes": [h], "medium": ...}
  *             | {"type": "AllBlocksCleared"}]}
  * Hashes are kv_pool_hash values, unsigned 64-bit; they chain through the
  * parent and cover the tokens, the LoRA adapter, cache_salt and steering.
@@ -52,6 +55,11 @@ typedef struct KvEvents KvEvents;
  * restart) is below this one's and gets a gap event, not a silent skip. */
 KvEvents *kv_events_new(int n_engines, int block_size, long long seq_base);
 void      kv_events_free(KvEvents *h);
+
+/* The "medium" engine's events name (vLLM's MEDIUM_GPU, MEDIUM_CPU):
+ * "CPU" until set; "GPU" for an engine whose KV lives on device parts.
+ * The string is borrowed (a literal). Before any event. */
+void kv_events_set_medium(KvEvents *h, int engine, const char *medium);
 
 /* Engine `engine` hands over its pool's new events (call with the
  * events batch_core_take_kv_events gives, from inside its callback:

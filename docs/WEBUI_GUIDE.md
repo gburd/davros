@@ -487,8 +487,12 @@ number (400 otherwise). A
 batch with `"lost": true` means the server dropped events, so the client should read
 `/v1/kv_blocks` again (the server rebuilds that list from the cache itself before it sends the
 batch). A request's `session_id` (or `X-Session-ID` header) is named on the blocks it
-stores and keeps its session on one engine with `--engines N`. Needs `--parallel` 2 or more; behind
-`--api-key` like the other routes. At most 8 streams run at once (a router needs one or two); the
+stores and keeps its session on one engine with `--engines N`. Without the paged cache
+(`--parallel 1`, a model or device that serves without it) the stream describes what the server
+keeps instead: each request slot's KV and each prompt snapshot, as full blocks of 16 tokens
+hashed the same way, so a block two of them hold is stored once and removed when the last one
+lets it go; such events carry no `session_id`. `medium` is `"GPU"` for an engine whose KV is held
+by GPU parts (`--device`), `"CPU"` otherwise. Behind `--api-key` like the other routes. At most 8 streams run at once (a router needs one or two); the
 next gets `503`. Hashes and `lora_id` are unsigned 64-bit integers: decode them as such (not as
 JavaScript numbers or doubles, which round them above 2^53 so a `BlockRemoved` no longer matches its
 `BlockStored`). `token_ids` decode to the prompt text, and the stream is open to every holder of the

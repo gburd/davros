@@ -914,6 +914,9 @@ static void on_device_done(Engine *e, int d) {
         EngineJob *job = e->running_exclusive;
         e->running_exclusive = NULL;
         e->exclusive = NULL;
+        /* The job changed slot 0's KV (and the prompt store); no device
+         * job runs now. */
+        if (e->sh->on_kv_events) e->sh->on_kv_events(e->sh);
         if (job) finish_job(e, job);
     } else if (kind == DJ_CORE) {
         collect_core(e, g);

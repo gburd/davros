@@ -538,6 +538,78 @@ kv() { awk -v k="$1" '$1 == k {print $2}' "$TMP/kv.out"; }
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID"; rc=$?; SERVER_PID=
 [ "$rc" = 0 ] && pass "SIGTERM with a /v1/kv_events subscriber: exits 0" \
     || fail "SIGTERM with a subscriber: exit $rc"
+# 7c. The same stream with --parallel 1 (no paged pool: the engine's own
+#     KV and its prompt snapshots, ROADMAP 3.25): a request's prompt is
+#     published as chained full blocks with its tokens, /v1/kv_blocks holds
+#     each of them once, a second prompt removes no block the snapshots
+#     still hold, and clearing the cache is AllBlocksCleared.
+start_server --parallel 1 --kv-events || exit 1
+python3 - "$PORT" > "$TMP/kv1.out" 2>&1 <<'PY'
+import http.client, json, sys, threading, time
+port = int(sys.argv[1])
+got = []
+def listen():
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    c.request("GET", "/v1/kv_events")
+    r = c.getresponse()
+    while True:
+        line = r.fp.readline()
+        if not line: break
+        if line.startswith(b"data: {"): got.append(json.loads(line[6:]))
+        if any(e["type"] == "AllBlocksCleared" for b in got for e in b["events"]): break
+t = threading.Thread(target=listen, daemon=True); t.start()
+time.sleep(0.5)
+def chat(content):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+    body = {"messages": [{"role": "user", "content": content}], "max_tokens": 4, "temperature": 0}
+    c.request("POST", "/v1/chat/completions", json.dumps(body),
+              {"Content-Type": "application/json"})
+    r = c.getresponse(); r.read(); return r.status
+def snapshot():
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    c.request("GET", "/v1/kv_blocks"); return json.loads(c.getresponse().read())
+s1 = chat("Tell me about lighthouses. " * 12)
+time.sleep(0.5)
+first = [e for b in got for e in b["events"] if e["type"] == "BlockStored"]
+snap1 = snapshot()
+s2 = chat("A different question about the sea and ships. " * 6)
+time.sleep(0.5)
+evs = [e for b in got for e in b["events"]]
+stored = [e for e in evs if e["type"] == "BlockStored"]
+removed = {e["block_hashes"][0] for e in evs if e["type"] == "BlockRemoved"}
+hashes = {e["block_hashes"][0] for e in stored}
+snap2 = snapshot()
+held = [b[0] for eng in snap2["engines"] for b in eng["blocks"]]
+c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+c.request("POST", "/v1/prompt_cache/clear", "{}", {"Content-Type": "application/json"})
+c.getresponse().read()
+t.join(15)
+first_h = {e["block_hashes"][0] for e in first}
+ok = {
+    "stored": s1 == 200 and len(first) >= 4
+              and all(len(e["token_ids"]) == e["block_size"] for e in first)
+              and all(e["medium"] == "CPU" for e in first)
+              and all(e["parent_block_hash"] in hashes | {None} for e in stored)
+              and first[0]["parent_block_hash"] is None,
+    "snapshot": {b[0] for eng in snap1["engines"] for b in eng["blocks"]} == first_h,
+    "second": s2 == 200 and len(held) == len(set(held)) and set(held) == hashes - removed
+              and not (first_h & removed),
+    "cleared": any(e["type"] == "AllBlocksCleared" for b in got for e in b["events"]),
+}
+for k, v in ok.items(): print(k, "ok" if v else "bad")
+print("detail", s1, s2, len(first), len(stored), len(removed), len(held), len(set(held)))
+PY
+kv1() { awk -v k="$1" '$1 == k {print $2}' "$TMP/kv1.out"; }
+[ "$(kv1 stored)" = ok ] && [ "$(kv1 snapshot)" = ok ] \
+    && pass "--parallel 1 --kv-events: the prompt's full blocks are stored, chained, medium CPU,"\
+" and /v1/kv_blocks holds them" \
+    || fail "--parallel 1 kv events: $(tail -5 "$TMP/kv1.out")"
+[ "$(kv1 second)" = ok ] \
+    && pass "--parallel 1: a second prompt keeps the snapshot's blocks; each is held once" \
+    || fail "--parallel 1 second prompt: $(grep detail "$TMP/kv1.out")"
+[ "$(kv1 cleared)" = ok ] && pass "--parallel 1: clearing the cache is AllBlocksCleared" \
+    || fail "--parallel 1 clear: $(grep detail "$TMP/kv1.out")"
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 start_server || exit 1
 [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/v1/kv_events")" = 404 ] \
     && [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/v1/kv_blocks")" = 404 ] \

@@ -458,6 +458,63 @@
   with no exposition scale (only a histogram has one): draft gap
   `/scratch/davros/w8-xtc8/libxtc-gap-1.md`.
 
+### 2026-12-02: KV events without the paged cache, and medium GPU (wip/w8-api8, ROADMAP 3.25)
+
+- What: `kv_cache/kv_records` describes prefix records (tokens + KvKey) as chains of full
+  blocks hashed with `kv_pool_hash`, and publishes the difference from the last published view
+  (BlockStored for new blocks, BlockRemoved deepest first, a block several records hold once,
+  AllBlocksCleared when the last record empties; `kv_records_update_many` counts every slot's
+  new blocks before dropping old ones, so a snapshot the prompt store moves to another index
+  publishes nothing). The server gives each non-paged engine a tracker over slot 0, the batch
+  core's other slots (`batch_core_slot_kv`) and up to 64 prompt-store entries, updated in
+  `on_kv_events`, which the engine now also calls after an exclusive job. `--kv-events` is on
+  for every engine (it was off without the paged pool). `kv_events_set_medium`: "GPU" for an
+  engine whose batch core steps on device parts.
+- Why: ROADMAP 3.25 "Open: contiguous-KV paths, disk checkpoints, medium beyond CPU". Disk
+  checkpoints are the next commit.
+- Verified (arnold): test_kv_records 25/25, test_kv_events 34/34 (new medium_per_engine);
+  e2e_server_io 50/50 with the new `--parallel 1` section (stored and chained, snapshot equal,
+  a second prompt keeps the snapshot's blocks, clear is AllBlocksCleared). Planted: the record
+  path skipped fails 2 of the new e2e checks; the removed event's medium fixed to CPU fails
+  medium_per_engine. `--device vulkan` (UHD 630) `--parallel 1` and `2`: the first request's 7
+  blocks are stored with medium "GPU".
+
+### 2026-12-02: repeats of nullable items compiled empty-free (wip/w8-api8, ROADMAP 3.23)
+
+- What: `gbnf_parse.c` defers a repeat of a rule reference (`defer_repeat`, which every group
+  and named rule is) until the parse ends, then `resolve_repeats` writes it: as llama.cpp does
+  when the item cannot match the empty string, and as S'{0,n} (S'* for {m,}) when it can,
+  S' being S's empty-free copy (`write_prime`: per alternative, one alternative per item that
+  may be the first non-empty one, the nullable items before it dropped). A placeholder body
+  keeps the item's nullability visible until then; `rep_extra` keeps the parse-time size
+  guard counting the chain rules the deferred repeats will add.
+- Why: a repeat of a nullable item is ambiguous, one stack per split of the text: (.?){1000}
+  failed with "too much work per token" and (.?){100} cost 47 ms of mask per position on
+  Qwen3's vocabulary. The XGrammar-style precompiled masks the ROADMAP names for 3.23 were
+  measured first (row 3-38) and not built: review F7's batch slowdown is gone since the
+  prefetch on the blocking pool (2026-11-17). On a c7i.4xlarge at load 0, Llama-3.2-1B
+  `--parallel 4`, a plain row ran 34.2 tok/s next to 3 plain rows and 32.7 next to 3 rows of
+  F7's 64 x maxLength 1000 schema (F7 measured 31 against 21). Cold time to first token, a new
+  schema per request, median of 9 against the same request with none: that schema +14.5 to
+  +14.9 ms on Qwen3-0.6B, Llama-3.2-1B and SmolLM2-135M (the conversion and compile, not the
+  vocabulary; the worst single request +54 ms), a 12-deep nested schema +0.7 ms. Mask calls on
+  the device thread, 4 clients for 120 s (2 of that schema, 1 nested, 1 json_object, T=1):
+  Qwen3 16,827 calls, 12 (0.07%) waited for a prefetch still walking, p50 5.1 ms and max
+  21.3 ms, the rest under 30 us; SmolLM2 3 waits, max 2.3 ms; Llama-3.2-1B none. The open
+  case: a state's first visit can stall the batch by up to about 20 ms on a 150k vocabulary
+  when its prefetch is still walking.
+- Verified (arnold, clang): test_gbnf 1054/1054, test_grammar_json 71/71, test_regex_gbnf
+  329/329 with `language_equals_python`: 53 patterns, 220,436 strings, each grammar's answer
+  equal to Python 3.14's re.fullmatch (tools/regex_lang_ref.py writes
+  tests/assets/regex_lang/fullmatch.txt; for (.?){1000} and (.?){100}x Python's own
+  backtracking takes exponential time, so the reference is the equal .{0,n}). Building S'
+  without the alternatives after a nullable first item fails 6 patterns' languages. Masks on
+  Qwen3-0.6B's vocabulary, c7i.4xlarge at load 0, pinned, old and new parser linked into the
+  same probe, 2 rounds each: (.?){100} 48.1 to 5.7 ms mean per position (.{0,100}: 5.5),
+  (.?){0,1000} 1.03 to 0.09 ms (first mask 187 to 6 ms), (.?){1000} refused at run time to
+  0.095 ms; the 64 x maxLength 1000 schema document (no nullable repeat) 613 and 612 against
+  623 and 622 ms over 694 tokens.
+
 ### 2026-12-01: nullable repeats in GBNF and regex (wip/w8-api8, ROADMAP 3.23)
 
 - What: `gbnf_parse.c`'s left-recursion check (`check_rule`, a DFS that refused any cycle of

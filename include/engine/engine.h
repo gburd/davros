@@ -218,10 +218,11 @@ typedef struct EngineShared {
      * the devices are idle, before the engine returns (NULL: nothing). The
      * server writes its shutdown KV checkpoints here (ROADMAP 3.15). */
     void                    (*on_drained)(struct EngineShared *sh);
-    /* Called on the engine proc whenever the batch core may have new KV
-     * block events and no device job runs for it: after a step is
-     * collected, after the caches are cleared, after a restart's reset
-     * (NULL: nothing). The server forwards them to api/kv_events. */
+    /* Called on the engine proc whenever the KV caches may have changed
+     * and no device job runs for them: after a batch core step is
+     * collected, after an exclusive job (slot 0's KV), after the caches
+     * are cleared, after a restart's reset (NULL: nothing). The server
+     * forwards the block events to api/kv_events. */
     void                    (*on_kv_events)(struct EngineShared *sh);
     EngineExclusiveFn         run_exclusive;
     void                     *run_exclusive_ud;
