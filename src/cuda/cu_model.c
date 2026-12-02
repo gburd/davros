@@ -94,13 +94,18 @@ struct CuDev {
     atomic_ullong    busy_ns, steps;
     /* CUDA has no pollable completion and no timed event wait, and the
      * host's wait for a step (DvHost.wait_offload) must be bounded: a host
-     * function queued after each step's end event (step_done) sets wdone
-     * and signals wcv, so a wait is a timed wait on wcv. One step in
-     * flight per device: one flag. */
+     * function queued after each step's end event (step_done) bumps wdone
+     * and signals wcv (on CLOCK_MONOTONIC), so a wait is a timed wait on
+     * wcv. One step in flight per device: one wait slot, filled at arm. */
     pthread_mutex_t  wmu;
     pthread_cond_t   wcv;
     unsigned         wseq;           /* steps queued */
     unsigned         wdone;          /* steps whose host function ran */
+    struct CuWait {
+        struct CuDev *d;
+        cudaEvent_t   ev;            /* the waited step's end event */
+        unsigned      seq;           /* its wseq */
+    } wait;
 };
 
 static void set_err(char *err, size_t cap, const char *fmt, const char *detail) {
@@ -150,28 +155,46 @@ static void CUDART_CB step_done(void *arg) {
     pthread_mutex_unlock(&d->wmu);
 }
 
-/* The host's wait for the step in flight on d (a DvWaitFn, through
- * DvHost.wait_offload): at most timeout_ns (-1: no limit) for its host
- * function, then the end event's status. 0 done, 1 not yet, -1 failed.
- * A host function is not called once the context has failed, so a wait
- * that times out asks the event too: an error ends the wait at once. */
+/* The clock wcv's deadlines are on. POSIX: CLOCK_MONOTONIC (the condattr
+ * of cu_dev_open), so a wall-clock step cannot stretch a bounded wait.
+ * Windows (libxtc's compat pthread shim): the shim turns a CLOCK_REALTIME
+ * deadline back into a relative timeout at once, so only the moment of the
+ * call matters and there is no condattr clock to set. */
+static void wait_clock_now(struct timespec *ts) {
+#if defined(_WIN32)
+    timespec_get(ts, TIME_UTC);
+#else
+    clock_gettime(CLOCK_MONOTONIC, ts);
+#endif
+}
+
+/* The host's wait for one step (a DvWaitFn, through DvHost.wait_offload;
+ * arg is its CuWait, filled at arm): at most timeout_ns (-1: no limit) for
+ * its host function, then its end event's status. 0 done, 1 not yet, -1
+ * failed. It reads only what arm_wait captured and the counter, so a begin
+ * on the device meanwhile does not change what it waits for. A host
+ * function is not called once the context has failed, so a wait that
+ * times out asks the event too: an error ends the wait at once. */
 static int step_wait(void *arg, int64_t timeout_ns) {
-    CuDev *d = (CuDev *)arg;
+    const struct CuWait *w = (const struct CuWait *)arg;
+    CuDev *d = w->d;
+    /* wdone - seq: wrap-safe "has step seq's host function run". */
     pthread_mutex_lock(&d->wmu);
     if (timeout_ns < 0) {
-        while (d->wdone != d->wseq) pthread_cond_wait(&d->wcv, &d->wmu);
-    } else if (d->wdone != d->wseq) {
+        while ((int)(d->wdone - w->seq) < 0) pthread_cond_wait(&d->wcv, &d->wmu);
+    } else if ((int)(d->wdone - w->seq) < 0) {
         struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
+        wait_clock_now(&ts);
         int64_t ns = ts.tv_nsec + timeout_ns;
         ts.tv_sec += (time_t)(ns / 1000000000LL);
         ts.tv_nsec = (long)(ns % 1000000000LL);
-        while (d->wdone != d->wseq && pthread_cond_timedwait(&d->wcv, &d->wmu, &ts) == 0) {}
+        while ((int)(d->wdone - w->seq) < 0 &&
+               pthread_cond_timedwait(&d->wcv, &d->wmu, &ts) == 0) {}
     }
-    int done = d->wdone == d->wseq;
+    int done = (int)(d->wdone - w->seq) >= 0;
     pthread_mutex_unlock(&d->wmu);
     cudaSetDevice(d->index);
-    cudaError_t q = cudaEventQuery(d->ev_end[d->cur]);
+    cudaError_t q = cudaEventQuery(w->ev);
     if (q == cudaSuccess) return 0;
     return !done && q == cudaErrorNotReady ? 1 : -1;
 }
@@ -239,10 +262,23 @@ CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
     ok = ok && hipblasSetAtomicsMode(d->blas, HIPBLAS_ATOMICS_NOT_ALLOWED) == HIPBLAS_STATUS_SUCCESS;
 #endif
     ok = ok && pthread_mutex_init(&d->wmu, NULL) == 0;
+    /* The host's slices are measured on the monotonic clock: a wall-clock
+     * step must not stretch a bounded wait. */
+#if defined(_WIN32)
     if (ok && pthread_cond_init(&d->wcv, NULL) != 0) {
         pthread_mutex_destroy(&d->wmu);
         ok = 0;
     }
+#else
+    pthread_condattr_t ca;
+    int ca_ok = ok && pthread_condattr_init(&ca) == 0;
+    if (ok && (!ca_ok || pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) != 0 ||
+               pthread_cond_init(&d->wcv, &ca) != 0)) {
+        pthread_mutex_destroy(&d->wmu);
+        ok = 0;
+    }
+    if (ca_ok) pthread_condattr_destroy(&ca);
+#endif
     if (!ok) {
         set_err(err, err_cap, "%s", "could not set up the " CU_API " stream, events or cuBLAS");
         if (d->blas) cublasDestroy(d->blas);
@@ -323,7 +359,10 @@ static int arm_wait(CuDev *d) {
         (void)cudaGetLastError();
         return -1;
     }
-    if (g_host && g_host->wait_offload) (void)g_host->wait_offload(step_wait, d);
+    /* The slot is the device's own: one step in flight, and the host's
+     * wait for it returns before end, which comes before the next begin. */
+    d->wait = (struct CuWait){ d, d->ev_end[d->cur], d->wseq };
+    if (g_host && g_host->wait_offload) (void)g_host->wait_offload(step_wait, &d->wait);
     return 0;
 }
 
