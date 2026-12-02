@@ -453,12 +453,16 @@ static void test_experts_in_other_archs_refused(void) {
 /* build_llama with the dense FFN replaced by a router ([D, ne], the
  * default fill) and ne stacked experts of width FF, top-k routing. Each
  * expert gets other values (the fill does not repeat every FF x D). */
-static GGUFHeader *build_mixtral(int ne, int k) {
+static GGUFHeader *build_moe_arch(const char *arch, int ne, int k);
+static GGUFHeader *build_mixtral(int ne, int k) { return build_moe_arch("llama", ne, k); }
+
+/* The Mixtral fixture under another architecture name (OLMoE). */
+static GGUFHeader *build_moe_arch(const char *arch, int ne, int k) {
     static const char *const from[3] = { "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight",
                                           "blk.0.ffn_down.weight" };
     static const char *const to[3] = { "blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight",
                                         "blk.0.ffn_down_exps.weight" };
-    GGUFHeader *h = build_llama("llama", 0);
+    GGUFHeader *h = build_llama(arch, 0);
     meta_arch_u32(h, "expert_count", (uint32_t)ne);
     meta_arch_u32(h, "expert_used_count", (uint32_t)k);
     for (int i = 0; i < 3; i++) {
@@ -754,7 +758,9 @@ static int g_ref_renorm = 1;
 static void ref_moe_ffn(GGUFHeader *h, const float *xb, float *out) {
     enum { MAXE = 8 };
     const int ne = (int)find_mut(h, "blk.0.ffn_gate_inp.weight")->dims[1];
-    const int k = (int)gguf_meta_u32(h, "llama.expert_used_count", 0);
+    char kk[96];
+    snprintf(kk, sizeof(kk), "%s.expert_used_count", h->arch);
+    const int k = (int)gguf_meta_u32(h, kk, 0);
     float p[MAXE], mx = -1e30f, sum = 0.0f, wsum = 0.0f;
     float ga[FF], up[FF], tmp[64];
     int pick[MAXE], taken[MAXE] = { 0 };
@@ -787,6 +793,9 @@ static void ref_moe_ffn(GGUFHeader *h, const float *xb, float *out) {
  * dense or Mixtral FFN; returns logits of the last of n_pos tokens 1, 2, ... */
 static int g_ref_window = 0;   /* > 0: each position attends to its last g_ref_window */
 static int g_ref_nope = 0;     /* 1: no RoPE (a NoPE layer) */
+/* OLMoE: RMSNorm of all of Q and all of K (attn_q_norm, attn_k_norm) before
+ * NEOX rotation, instead of NORM rotation without a QK-norm */
+static int g_ref_olmoe = 0;
 /* Granite's multipliers in the reference: embedding, attention scale,
  * residual, logit divisor (0 = none) */
 static float g_ref_gr[4];
@@ -804,7 +813,20 @@ static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
         ref_matvec(q, xb, tdata(h, "blk.0.attn_q.weight"), D, qw);
         ref_matvec(kc[pos], xb, tdata(h, "blk.0.attn_k.weight"), D, kw);
         ref_matvec(vc[pos], xb, tdata(h, "blk.0.attn_v.weight"), D, kw);
-        for (int hh = 0; !g_ref_nope && hh < H + KVH; hh++) {   /* NORM rope: adjacent pairs */
+        if (g_ref_olmoe) {
+            ref_rmsnorm(q, q, tdata(h, "blk.0.attn_q_norm.weight"), qw);
+            ref_rmsnorm(kc[pos], kc[pos], tdata(h, "blk.0.attn_k_norm.weight"), kw);
+        }
+        for (int hh = 0; g_ref_olmoe && hh < H + KVH; hh++) {   /* NEOX rope: (i, i + hd/2) */
+            float *v = hh < H ? q + hh * hd : kc[pos] + (hh - H) * hd;
+            for (int i = 0; i < hd / 2; i++) {
+                float th = (float)pos / powf(10000.0f, (float)(2 * i) / (float)hd);
+                float c = cosf(th), sn = sinf(th), a = v[i], b = v[i + hd / 2];
+                v[i] = a * c - b * sn;
+                v[i + hd / 2] = a * sn + b * c;
+            }
+        }
+        for (int hh = 0; !g_ref_nope && !g_ref_olmoe && hh < H + KVH; hh++) {   /* NORM rope */
             float *v = hh < H ? q + hh * hd : kc[pos] + (hh - H) * hd;
             for (int i = 0; i < hd / 2; i++) {
                 float th = (float)pos / powf(10000.0f, (float)(2 * i) / (float)hd);
@@ -1537,6 +1559,29 @@ static void test_mixtral_matches_reference(void) {
     TEST_ASSERT(ran && maxr > 0.0f && d < 1e-4f * maxr,
                 "Mixtral (4 experts, top-2) matches the scalar reference");
     TEST_ASSERT(ran0 && d0 > 1e-3f * maxr, "the reference without renormalization differs from it");
+}
+
+/* OLMoE: the Mixtral fixture as olmoe, with OLMo 2's QK-norm over all of Q
+ * and of K, NEOX rotation and the top-k softmax weights not renormalized
+ * (llama.cpp olmoe.cpp), one token at a time. */
+static void test_olmoe_matches_reference(void) {
+    int ran;
+    float lg[V], maxr = 0.0f;
+    GGUFHeader *h = build_moe_arch("olmoe", 4, 2);
+    tensor_f32(h, "blk.0.attn_q_norm.weight", (uint64_t)H * (D / H), 0);
+    tensor_f32(h, "blk.0.attn_k_norm.weight", (uint64_t)KVH * (D / H), 0);
+    g_ref_olmoe = 1;
+    g_ref_renorm = 0;
+    ref_forward(h, D / H, 3, lg);
+    for (int v = 0; v < V; v++) if (fabsf(lg[v]) > maxr) maxr = fabsf(lg[v]);
+    float d = forward_vs_ref(h, D / H, 3, &ran);
+    g_ref_olmoe = 0;
+    g_ref_renorm = 1;
+    char msg[128];
+    snprintf(msg, sizeof(msg),
+             "OLMoE (4 experts, top-2) matches the scalar reference (%.3g of %.3g)", (double)d,
+             (double)maxr);
+    TEST_ASSERT(ran && maxr > 0.0f && d < 1e-4f * maxr, msg);
 }
 
 static void test_key_length_head_matches_reference(void) {
@@ -4373,6 +4418,7 @@ int main(void) {
     RUN_TEST(test_moe_shape_limits);
     RUN_TEST(test_default_head_matches_reference);
     RUN_TEST(test_mixtral_matches_reference);
+    RUN_TEST(test_olmoe_matches_reference);
     RUN_TEST(test_mixtral_ffn_applies_each_expert);
     RUN_TEST(test_deepseek2_widened_shared_expert);
     RUN_TEST(test_deepseek3_split_mla_matches_reference);
