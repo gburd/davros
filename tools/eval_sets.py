@@ -33,8 +33,8 @@ import argparse
 import concurrent.futures
 import json
 import os
-import signal
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -259,11 +259,35 @@ def start(kind, binary, model, port, a):
     return cmd
 
 
+# The server this script started and has not stopped yet (stop_on_signal).
+SERVER = None
+
+
+def stop_server(proc):
+    """Stops a server this script started: SIGTERM (davros drains its requests
+    in flight, at most 30 s), then SIGKILL."""
+    global SERVER
+    proc.terminate()
+    try:
+        proc.wait(timeout=35)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    if SERVER is proc:
+        SERVER = None
+
+
 def stop_on_signal():
-    """SIGTERM/SIGHUP (timeout(1), a closed ssh) end the script through
-    Python's normal exit, so the finally that stops a server it started
-    runs; by default they kill the process and leave the server behind."""
+    """SIGTERM/SIGHUP (timeout(1), a closed ssh) stop the server this script
+    started, then end the script. The handler stops it itself: a SystemExit
+    alone reaches the finally only after the requests in flight return
+    (ThreadPoolExecutor waits for them), which can take minutes.
+    Nothing runs on a SIGKILL of the script alone (the OOM killer); the
+    server stays in the script's process group, so a caller that kills the
+    group, as timeout(1) does, stops it too."""
     def handler(signum, frame):
+        if SERVER is not None:
+            stop_server(SERVER)
         raise SystemExit(128 + signum)
     for s in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(s, handler)
@@ -314,7 +338,9 @@ def main():
             port = free_port()
             base = f"http://127.0.0.1:{port}"
             log = open(os.path.join(a.out, f"{engine}.log"), "w")
-            proc = subprocess.Popen(start(engine, binary, a.model, port, a), stdout=log, stderr=subprocess.STDOUT)
+            global SERVER
+            proc = SERVER = subprocess.Popen(start(engine, binary, a.model, port, a), stdout=log,
+                                             stderr=subprocess.STDOUT)
         try:
             if proc:
                 wait_health(base, proc)
@@ -326,11 +352,7 @@ def main():
                       f"unparsed {s['unparsed']}, errors {s['errors']}, {s['seconds']} s", flush=True)
         finally:
             if proc:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+                stop_server(proc)
     write_summary(a.out, os.path.basename(a.model) if a.model else a.server)
     return 0
 

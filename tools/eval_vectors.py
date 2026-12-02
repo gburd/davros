@@ -208,10 +208,35 @@ def gguf_architecture(path):
     return None
 
 
+# The server this script started and has not stopped yet (stop_on_signal).
+SERVER = None
+
+
+def stop_server(proc):
+    """Stops a server this script started: SIGTERM (llama-server stops at
+    once), then SIGKILL."""
+    global SERVER
+    proc.terminate()
+    try:
+        proc.wait(timeout=35)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    if SERVER is proc:
+        SERVER = None
+
+
 def stop_on_signal():
-    """SIGTERM/SIGHUP (timeout(1), a closed ssh) end the script through
-    Python's normal exit, so the finally that stops llama-server runs."""
+    """SIGTERM/SIGHUP (timeout(1), a closed ssh) stop the server this script
+    started, then end the script. The handler stops it itself: a SystemExit
+    alone reaches the finally only after the requests in flight return
+    (a /completion can run for minutes).
+    Nothing runs on a SIGKILL of the script alone (the OOM killer); the
+    server stays in the script's process group, so a caller that kills the
+    group, as timeout(1) does, stops it too."""
     def handler(signum, frame):
+        if SERVER is not None:
+            stop_server(SERVER)
         raise SystemExit(128 + signum)
     for s in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(s, handler)
@@ -253,7 +278,8 @@ def main():
     cmd = [a.llama_server, "-m", a.model, "--port", str(port), "--host", "127.0.0.1", "-t", str(a.threads),
            "-c", str(a.ctx), "-np", "1", "--no-webui"] + a.server_arg
     log = open(a.out + ".server.log", "w")
-    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+    global SERVER
+    proc = SERVER = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
     try:
         wait_health(base, proc)
         vocab = None
@@ -268,11 +294,7 @@ def main():
             print(f"  {c['name']}: {recs[-1]['prompt_tokens']} prompt tokens, {len(recs[-1]['rows'])} rows, "
                   f"{time.time() - t0:.1f} s", flush=True)
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        stop_server(proc)
         log.close()
     if not vocab:
         raise SystemExit("llama-server's /v1/models did not report n_vocab")
