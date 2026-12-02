@@ -4,6 +4,30 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-02. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-02: Nemotron-H on the batched rows path (wip/w8-batch, ROADMAP 3.1)
+
+- What: `nemotron_h_forward_multi()` (transformer/nemotron_h.c) runs rows of several sequences:
+  rows grouped into runs (one state each, adjacent, consecutive positions), the projections,
+  router, latent MoE and experts once over all rows, the Mamba-2 conv and scan per run
+  (`mamba2_forward_runs`, transformer/mamba2.c; `mamba2_forward_rows` is its one-run case), and
+  attention writing every run's K/V before any row reads, each row over its own causal length.
+  `nemotron_h_forward_rows` is the one-run case of the same `stack_runs`. A call over several
+  sequences takes per-thread scratch, so the batch core's slot states carry one row's.
+  `transformer_forward_layers` runs the stack as one unit; `run_state_alloc_model` gives no
+  generic KV; batch_core adds each slot's sequence state (`slot_nemo`, slot 0 included);
+  `run_state_kv_reserve`/`_release` commit and release its KV (`NemotronHState.n_attn`,
+  `n_kv_heads`, `head_dim`).
+- Why: Nemotron-H served one request at a time (ROADMAP 3.1).
+- Measured: Nemotron-3.5-Bolt-74B-A9B-24GB on a c7i.4xlarge (8 threads), 4 concurrent greedy
+  requests of 24 tokens: 5.7 -> 8.7 tok/s (2 rounds interleaved against master); text equal
+  alone and batched (4/4).
+- Still refused: --lora, --draft-model, --device, --remote-layers (startup), the CPU backend's
+  parts, --imatrix-collect, --fit-measure, the trellis Hessian. Prefill keeps the multi-token
+  IQ2_XXS expert kernel gap (ROADMAP's Nemotron-H row).
+- Affected: transformer/{nemotron_h,mamba2,forward}.c, core/{run_state,qwen3moe_run_state}.c,
+  engine/batch_core.c, cli/main.c, backend/cpu_backend.c, quant/*, api/{http_server,
+  served_model}.c, tests/test_gguf_loader_checks.c.
+
 ### 2026-12-01: Qwen3.5 on the batched rows path (wip/w8-batch, ROADMAP 3.1)
 
 - What: `qwen35_attention_forward_rows()` (transformer/qwen35_attention.c) runs rows of several
