@@ -105,6 +105,7 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 | Tensor parallel, multi-GPU | Y | Y | Y | P | Y (CUDA, RDMA) | P (layers over up to 16 GPUs as a pipeline, one group each; tensor parallel on CUDA) | 5.6 |
 | Pipeline parallel across hosts, with recovery | Y | Y | Y | P (RPC) | Y (replays the prompt) | Y (reconnects and replays) | |
 | Layers split across CPU and GPU, both busy | N | N | N | P (run in turn) | N | P (`--placement`: pipeline or in turn, by a startup probe; the CPU part is the bottleneck on floki) | 5.4 |
+| MoE experts on the CPU beside a GPU | P (`cpu_offload_gb`: weights over UVA) | N | N | Y (`--n-cpu-moe`) | Y | Y (`--cpu-moe`, `--n-cpu-moe`, auto; Vulkan and CUDA; Vulkan prompt steps stream experts to the GPU) | 5.4 |
 | MoE experts streamed from SSD | N | N | N | N (mmap) | Y | Y (CPU) | 5.8 |
 | NPU backends | P | Y (Ascend) | N | Y (CANN, OpenVINO, Hexagon) | N | P (Intel NPU through OpenVINO, prefill only) | 5.7 |
 | GPU backends | CUDA, ROCm, XPU, TPU | CUDA, ROCm, XPU, TPU, MPS | CUDA | CUDA, HIP, Metal, Vulkan, SYCL, … | Metal, CUDA, ROCm | Vulkan, CUDA, HIP (built, untested on AMD) | 5.2, 5.5 |
@@ -222,8 +223,10 @@ After it, the order follows the measured gaps.
    2026-11-16**: one device thread per device, a two-group CPU+GPU layer pipeline, data mode
    and `--placement auto`. Qwen2.5-7B Q8_0 on floki serves 2.6-3.3x the CPU alone; the GPU is
    18-26% busy because the CPU's layers bound the step. Data mode ties the GPU alone on the
-   RTX for SmolLM2-1.7B. Next: the MoE split, the split point per request count, overlap the
-   CPU's attention, and a host where the GPU is the slower side.)
+   RTX for SmolLM2-1.7B. Next: the split point per request count, overlap the CPU's attention
+   (and the MoE split's host experts with the other group's GPU segments), and a host where the
+   GPU is the slower side. (MoE split first pass 2026-12-02: Qwen3-30B-A3B on an 8 GB RTX serves
+   1.17x llama.cpp's best `--n-cpu-moe` at c16 and 0.80x at c1.))
 2. **Batched GPU decode** (5.2). (**first pass done 2026-11-16**, 4ce6864: on the RTX 3070 Ti,
    16 requests 36.3 -> 18.5 ms per step, serving c16 700 -> 1410 tok/s; to re-measure against
    the CUDA engines on the L4.) Before: davros served half of what the CUDA engines serve at 16
@@ -923,6 +926,27 @@ and a placement planner decides which device runs which layers and which rows.
    ([docs/design/gpu-paged-kv.md](design/gpu-paged-kv.md): +1 to 2 GPU layers for the 7B) and
    the MoE split ([docs/design/moe-split.md](design/moe-split.md)). Still not met: both devices
    above 80% busy (floki's 7B: GPU 27-38%).
+   **2026-12-02, the MoE split** (backend ABI 13, `host_ffn_supported`;
+   [report](reports/placement-moe-2026-11-30.md), [design](design/moe-split.md)): `--cpu-moe`,
+   `--n-cpu-moe N` and auto on Vulkan and CUDA. The GPU part runs every layer's attention and the
+   FFN of the layers it holds; at a host layer the device thread hands the rows to the CPU's own
+   router and experts from the mmap (`engine/host_ffn`). On Vulkan, prompt steps of 256 rows or
+   more stream each host layer's experts to the GPU over a transfer queue, beside compute, and
+   run them there (llama.cpp's op offload); the crossover is measured at start. auto sizes the
+   split by the part's own measured bytes. Refused: `--n-cpu-moe 0` means no split (as llama.cpp),
+   `--cpu-moe` on a dense model, with `--isolate-engine`, and on HIP until it has run on an AMD GPU.
+   Qwen3-30B-A3B Q4_K_M on floki (RTX 3070 Ti 8 GB, 16 requests, 8 interleaved rounds): 14.0/23.1/
+   35.1 tok/s c1/c4/c16 against llama.cpp Vulkan `--n-cpu-moe 36` 17.8/27.4/30.3 (0.80x/0.86x/
+   1.17x; 0.76x/0.81x/1.16x without the three rounds run at load 12-13) and the CPU alone
+   7.6/9.1/10.0; median TTFT c16 8.2 s against 15.1. A split's greedy text follows neither the CPU
+   nor the GPU running the whole model more closely than those two follow each other (TinyMixtral,
+   24 prompts: split = whole-model GPU on 13, split = CPU on 9, GPU = CPU on 12): GPU attention
+   numerics, not the split; the e2e compares next-token log-probabilities with the whole-model GPU
+   over 8 prompts. Open: c1 decode (TPOT 52 against 32 ms: the GPU segments and the host experts
+   run in turn; the two-group overlap and fewer dispatches per GPU layer are not built), GPT-OSS on
+   the GPU path, expert kernels on CUDA (5-18), a GPU cache of hot experts, prefill and decode on
+   different devices, re-picking the split as the load changes. Still not met: both devices above
+   80% busy (not measured for the split).
 5. **CUDA, then HIP from the same sources.** cuBLAS for prefill, FP8 and FP4 on the hardware
    that has them. Completion through a waiter thread and `xtc_future` (CUDA has no pollable
    fence). (L) (**2026-11-22**: `davros-cuda.so`, `make CUDA=1`, `--device cuda`: dense Llama-family
