@@ -203,6 +203,19 @@
   tests/e2e_server_io.sh, CHANGELOG.md.
 
 ### 2026-12-02: davros's labelled metric families in libxtc's registry (wip/w8-xtc8)
+### 2026-12-02: RVV on FreeBSD riscv64 (wip/w8-plat8, row 4-13)
+
+- What: cpu_features.c's detect_riscv_freebsd reads elf_aux_info(AT_HWCAP) bit 'v' (FreeBSD has
+  no riscv_hwprobe), so the RVV kernels run where the kernel enables V (FreeBSD main since
+  2026-06; 15.1 does not). The Makefile's RISC-V tests match `uname -m` riscv as well as riscv64
+  (FreeBSD says riscv), so `gmake` builds rv64gc with matmul_rvv.c's V rule there; CMake's
+  Release flags use -march=rv64gc on riscv64 instead of -march=native (review w8-plat8-1 F1).
+- Verified: FreeBSD main 7a11a86d riscv64 CI image under qemu-system-riscv64 10.2.4, a davros
+  cross-built on wixa through the Makefile (UNAME_S=FreeBSD UNAME_M=riscv, clang 21, the image's
+  base system as sysroot): -cpu rva23s64 gives "SIMD backend: RVV" and Paris on SmolLM2-135M,
+  -cpu rv64,v=false Scalar and Paris. rv: the CMake Release build and `make UNAME_M=riscv`.
+- Affected: src/math/cpu_features.c, include/math/cpu_features.h, Makefile, CMakeLists.txt.
+
 ### 2026-12-02: RVV four-token Q4_K and Q6_K dots for batched decode (wip/w8-plat8, ROADMAP 4.4)
 
 - What: `tn_rvv_dot_q4k_q8k_multi4` and `tn_rvv_dot_q6k_q8k_multi4` (math/matmul_rvv.c) take one

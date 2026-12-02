@@ -17,6 +17,7 @@
  *   ARM Linux                  : getauxval(AT_HWCAP / AT_HWCAP2)
  *   ARM macOS (Apple Silicon)  : sysctlbyname("hw.optional.arm.FEAT_*")
  *   RISC-V Linux               : riscv_hwprobe(2), else getauxval(AT_HWCAP)
+ *   RISC-V FreeBSD             : elf_aux_info(AT_HWCAP), V only (no Zvfhmin)
  */
 
 typedef struct {

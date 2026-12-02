@@ -274,6 +274,21 @@ static void detect_riscv_linux(TnCpuFeatures *f) {
 }
 #endif /* TN_ARCH_RISCV && __linux__ */
 
+#if TN_ARCH_RISCV && defined(__FreeBSD__)
+#include <sys/auxv.h>
+
+/* FreeBSD sets bit 'v' - 'a' of AT_HWCAP (HWCAP_ISA_V) when the kernel
+ * found V in the CPU's ISA string and saves the vector state of its
+ * threads: main since 2026-06-24 (riscv/vector.c); FreeBSD 15 and older
+ * never set it, so they run the scalar kernels.  It names no Zvf*
+ * extension, so the F16 kernel (Zvfhmin) stays off there. */
+static void detect_riscv_freebsd(TnCpuFeatures *f) {
+    unsigned long hwcap = 0;
+    if (elf_aux_info(AT_HWCAP, &hwcap, sizeof(hwcap)) == 0)
+        f->rvv = (hwcap & (1UL << ('v' - 'a'))) != 0;
+}
+#endif /* TN_ARCH_RISCV && __FreeBSD__ */
+
 /* ── Cached result ────────────────────────────────────────────────────────── */
 static TnCpuFeatures g_features;
 static bool          g_detected = false;
@@ -315,6 +330,8 @@ const TnCpuFeatures *tn_cpu_features_detect(void) {
 
 #if TN_ARCH_RISCV && defined(__linux__)
     detect_riscv_linux(&g_features);
+#elif TN_ARCH_RISCV && defined(__FreeBSD__)
+    detect_riscv_freebsd(&g_features);
 #endif
 
     /* Populate best_backend name */

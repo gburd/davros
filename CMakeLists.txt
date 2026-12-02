@@ -218,7 +218,12 @@ else()
         set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -pie -Wl,-z,relro,-z,now")
     endif()
 
-    set(CMAKE_C_FLAGS_RELEASE "-O3 -march=native -DNDEBUG -D_FORTIFY_SOURCE=2")
+    # gcc and clang have no -march=native on RISC-V: RV64GC, as the Makefile.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
+        set(CMAKE_C_FLAGS_RELEASE "-O3 -march=rv64gc -DNDEBUG -D_FORTIFY_SOURCE=2")
+    else()
+        set(CMAKE_C_FLAGS_RELEASE "-O3 -march=native -DNDEBUG -D_FORTIFY_SOURCE=2")
+    endif()
     # quant/kquant.c rounds like llama.cpp's quantizers, and the trellis code
     # matches LookAtMyQuant bit for bit and gives a row the same bits at any
     # batch size: no FMA contraction (gnu99 would allow it). Applied per

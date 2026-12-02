@@ -17,9 +17,11 @@ else
     OS_DEFS =
 endif
 # The host's ISA.  gcc and clang have no -march=native on RISC-V: build for
-# RV64GC, which every riscv64 Linux runs, and let the vector kernels (their
-# own -march below) be chosen at run time.
-ifeq ($(UNAME_M),riscv64)
+# RV64GC, which every riscv64 Linux and FreeBSD runs, and let the vector
+# kernels (their own -march below) be chosen at run time.  FreeBSD's
+# uname -m says riscv (its hw.machine; uname -p says riscv64).
+RISCV64 := $(filter riscv64 riscv,$(UNAME_M))
+ifneq ($(RISCV64),)
     MARCH_NATIVE = -march=rv64gc
 else
     MARCH_NATIVE = -march=native
@@ -568,7 +570,7 @@ endif
 
 # RISC-V vector kernels: this file alone is built for RVV 1.0 with Zvfhmin;
 # its callers check tn_cpu_use_rvv() first.  Elsewhere it compiles empty.
-ifeq ($(UNAME_M),riscv64)
+ifneq ($(RISCV64),)
 build/math/matmul_rvv.o: src/math/matmul_rvv.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -march=rv64gcv_zvfhmin -c -o $@ $<
