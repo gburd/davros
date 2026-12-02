@@ -458,6 +458,24 @@
   with no exposition scale (only a histogram has one): draft gap
   `/scratch/davros/w8-xtc8/libxtc-gap-1.md`.
 
+### 2026-12-02: /agent session save and resume on the KV store (wip/w8-api8, ROADMAP 3.15)
+
+- What: `AgentModel` gains `kv_store`, `sessions_dir`, `save_as` and `resume`. The REPL's
+  `/agent` takes leading `--resume NAME` and `--save NAME` (names checked as `/save`'s). A
+  resume reads `<kv-disk-dir>/sessions/NAME.agent.json` (`{"version":1,"conversation":...}`)
+  and appends the prompt; every round passes `gp.kv_store`, so the first resumed round loads
+  the KV the store holds (gen_session_kv_load); a save at the loop's end writes the file and
+  puts the prefix cache's KV with `kvstore_put_state(KV_DISK_SESSION)` on the device thread.
+  The REPL's verbose `[AGENT] N of M prompt tokens reused` line reports each round's reuse.
+- Why: ROADMAP 3.15's open clause "`/agent` save and resume". The agent's conversation is raw
+  text (BOS + text, no template), so it is saved as one string, not as chat messages.
+- Scope: a conversation shorter than --prompt-cache-min-tokens is saved without KV (the store
+  keeps none that short) and resumes by prefilling. Only the REPL's /agent has sessions (no
+  --agent CLI flag exists to extend).
+- Tests: e2e_repl_session section 5: save, then a new REPL resumes with 61 of 67 prompt tokens
+  loaded; a missing session and a path name are refused. Without `gp.kv_store` in the rounds
+  (the planted bug) the resume reuses 0 of 67 and the check fails.
+
 ### 2026-12-02: steering on served models (wip/w8-api8, ROADMAP 3.14)
 
 - What: ServerConfig keeps the --control-vector paths, scales and layer range; each served model

@@ -334,6 +334,31 @@ static void cmd_save(CliApp *app, ReplWork *rw, ReplSession *ss, const char *nam
            ss->pc.n > 0 ? "" : " (no KV yet: the next /load computes it)");
 }
 
+/* /agent's leading "--resume NAME" and "--save NAME": each name, checked as
+ * /save's, into names[0] (resume) and names[1] (save) and am, and *prompt
+ * past them. With --kv-disk-dir every agent round may load its KV from
+ * the store. Returns 0, or -1 having said why. */
+static int agent_session_args(const CliArgs *a, const char **prompt, char names[2][80],
+                              AgentModel *am) {
+    am->kv_store = a->kv_store;
+    for (;;) {
+        int which = strncmp(*prompt, "--resume ", 9) == 0 ? 0
+                  : strncmp(*prompt, "--save ", 7) == 0   ? 1 : -1;
+        if (which < 0) return 0;
+        const char *n = *prompt + (which ? 7 : 9);
+        size_t len = strcspn(n, " ");
+        snprintf(names[which], 80, "%.*s", (int)(len < 79 ? len : 79), n);
+        if (!a->kv_store) { printf("[AGENT] sessions need --kv-disk-dir\n"); return -1; }
+        if (len >= 79 || !session_name_ok(names[which])) {
+            printf("[Session] name: letters, digits, '-', '_', '.'\n");
+            return -1;
+        }
+        if (which) am->save_as = names[1];
+        else am->resume = names[0];
+        *prompt = n + len + (n[len] == ' ');
+    }
+}
+
 /* fgets on the blocking pool: the REPL's proc parks instead of holding the
  * loop while the user types. */
 typedef struct { char *buf; int cap; } LineRead;
@@ -397,7 +422,8 @@ void run_repl(CliApp *app, Config *p, TransformerWeights *w,
             printf("  /context            Show KV cache usage\n");
             printf("  /think              Toggle reasoning mode\n");
             printf("  /json               Toggle JSON-constrained output mode\n");
-            printf("  /agent <prompt>     Run agentic tool loop\n");
+            printf("  /agent <prompt>     Run agentic tool loop; --resume NAME and --save NAME\n");
+            printf("                      (first) continue and keep a session (--kv-disk-dir)\n");
             printf("  /memory list        List all stored memories (Phase 15)\n");
             printf("  /memory search <q>  Manually search memories (Phase 15)\n");
             printf("  /memory save <text> Manually save a memory (Phase 15)\n");
@@ -486,12 +512,19 @@ void run_repl(CliApp *app, Config *p, TransformerWeights *w,
             continue;
         }
 
-        /* /agent <prompt> */
+        /* /agent [--resume NAME] [--save NAME] <prompt> */
         if (strncmp(line, "/agent ", 7) == 0 || strcmp(line, "/agent") == 0) {
             const char *agent_prompt = (strncmp(line, "/agent ", 7) == 0) ? (line + 7) : "";
             GenerationParams agp;
             args_fill_gen_params(args, &agp);
-            AgentModel am = { p, w, mc, s, t, tp, &agp, args->max_tokens, rag };
+            AgentModel am = { p, w, mc, s, t, tp, &agp, args->max_tokens, rag,
+                              NULL, NULL, NULL, NULL };
+            char names[2][80], sdir[1100];
+            if (agent_session_args(args, &agent_prompt, names, &am) != 0) continue;
+            if (am.kv_store) {
+                snprintf(sdir, sizeof(sdir), "%s/sessions", args->kv_disk_dir);
+                am.sessions_dir = sdir;
+            }
             (void)run_agent_loop(app, &am, agent_prompt);
             if (rw.sess) prefix_cache_reset(&rw.sess->pc);   /* the agent used the KV */
             continue;

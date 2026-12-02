@@ -3,8 +3,13 @@
 #include "agent/cmd_exec.h"
 
 #include "transformer/generate.h"
+#include "kv_cache/kvstore.h"
 #include "kv_cache/prefix_cache.h"
+#include "api/json_value.h"
+#include "api/json_write.h"
+#include "runtime/file_io.h"
 #include "distributed/dist_plan.h"
+#include "core/debug.h"
 #include "core/log.h"
 
 /* Phase 15 RAG */
@@ -12,6 +17,7 @@
 #include "rag/memory_search.h"
 
 #include <xtc_blocking.h>
+#include <xtc_fs.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -231,6 +237,122 @@ static int handle_tag(CliApp *app, Agent *a) {
     return buf[0] ? conv_append(a, buf) : 0;
 }
 
+/* ── Sessions (ROADMAP 3.15) ─────────────────────────────────────────────
+ * A session is the conversation text, in <sessions_dir>/<name>.agent.json
+ * as {"version": 1, "model": "<16 hex>", "conversation": "..."}, and its
+ * KV, a KV_DISK_SESSION checkpoint on the store keyed by the conversation's
+ * tokens. "model" is the store's model key (the weights, shape and RoPE
+ * settings, kv_disk_model). A resumed session's first round loads that KV
+ * instead of prefilling it; a session another model saved is refused. */
+
+#define AGENT_SESSION_MAX_BYTES ((size_t)16 << 20)
+#define AGENT_SESSION_VERSION   1
+
+static int session_file(const AgentModel *m, const char *name, char *out, size_t cap) {
+    int w = snprintf(out, cap, "%s/%s.agent.json", m->sessions_dir, name);
+    return w > 0 && (size_t)w < cap ? 0 : -1;
+}
+
+static void session_model_id(const AgentModel *m, char out[17]) {
+    snprintf(out, 17, "%016llx", (unsigned long long)m->kv_store->model.key);
+}
+
+/* 0 when the session file v is version 1 and was saved by this model; -1
+ * with a message naming what differs. A session without "model" (saved
+ * before it was written) resumes on any model, as it did then. */
+static int session_check(const Agent *a, const JsonValue *v, const char *name) {
+    const JsonValue *ver = json_value_get(v, "version");
+    if (!ver || ver->type != JV_NUM || strcmp(ver->s, "1") != 0) {
+        printf("[AGENT] the session '%s' has a format this davros does not read "
+               "(version %s; this one reads %d)\n", name,
+               ver && ver->type == JV_NUM ? ver->s : "none", AGENT_SESSION_VERSION);
+        return -1;
+    }
+    const JsonValue *mv = json_value_get(v, "model");
+    char mine[17];
+    session_model_id(a->m, mine);
+    if (mv && mv->type == JV_STR && strcmp(mv->s, mine) != 0) {
+        printf("[AGENT] the session '%s' was saved by another model (%s; this one is %s); "
+               "resume it with that model, or start a new session\n", name, mv->s, mine);
+        return -1;
+    }
+    return 0;
+}
+
+/* Appends the saved conversation called name to a. Returns 0, or -1 with
+ * a message when there is none, it is not a session file, or another
+ * model or format wrote it. */
+static int session_resume(Agent *a, const char *name) {
+    char path[1200], err[160];
+    if (session_file(a->m, name, path, sizeof(path)) != 0) return -1;
+    char *text = NULL;
+    size_t len = 0;
+    if (davros_file_read(path, AGENT_SESSION_MAX_BYTES, &text, &len) != 0) {
+        printf("[AGENT] no session '%s'\n", name);
+        free(text);
+        return -1;
+    }
+    JsonValue *v = json_value_parse(text, len, NULL, err, sizeof(err));
+    free(text);
+    const JsonValue *c = v ? json_value_get(v, "conversation") : NULL;
+    if (c && c->type == JV_STR && session_check(a, v, name) != 0) {
+        json_value_free(v);
+        return -1;
+    }
+    int rc = c && c->type == JV_STR ? conv_append(a, c->s) : -1;
+    if (rc != 0) printf("[AGENT] '%s' is not a saved agent session\n", name);
+    json_value_free(v);
+    return rc;
+}
+
+/* Device thread: the KV the state holds for the conversation, to the
+ * store. */
+typedef struct { const AgentModel *m; const PrefixCache *pc; int rc; } AgentSave;
+
+static void agent_save_job(EngineJob *job, void *arg) {
+    AgentSave *sv = (AgentSave *)arg;
+    job->stats.finish_reason = GEN_FINISH_STOP;
+    sv->rc = kvstore_put_state(sv->m->kv_store, sv->pc->key, sv->m->s, sv->pc->tokens, sv->pc->n,
+                               KV_DISK_SESSION);
+}
+
+/* Writes a's conversation as the session called name, then its KV.
+ * Returns 0, or -1 with a message. */
+static int session_save(CliApp *app, const Agent *a, const PrefixCache *pc, const char *name) {
+    char path[1200];
+    (void)xtc_fs_mkdir(a->m->sessions_dir);
+    JsonBuf jb;
+    jb_init(&jb);
+    char model_id[17];
+    session_model_id(a->m, model_id);
+    jb_raw(&jb, "{"); jb_key(&jb, "version"); jb_int(&jb, AGENT_SESSION_VERSION);
+    jb_raw(&jb, ","); jb_key(&jb, "model"); jb_str(&jb, model_id);
+    jb_raw(&jb, ","); jb_key(&jb, "conversation"); jb_str(&jb, a->conv ? a->conv : "");
+    jb_raw(&jb, "}\n");
+    char *json = jb_finish(&jb);
+    int ok = json && session_file(a->m, name, path, sizeof(path)) == 0 &&
+             davros_file_replace(path, json, strlen(json)) == 0;
+    free(json);
+    if (!ok) {
+        printf("[AGENT] cannot write the session '%s'\n", name);
+        return -1;
+    }
+    /* The store keeps no sequence shorter than --prompt-cache-min-tokens;
+     * such a session resumes by prefilling its few tokens. */
+    if (pc->n < a->m->kv_store->min_tokens) {
+        printf("[AGENT] saved the session '%s' (%d tokens: too short to keep its KV)\n", name,
+               pc->n);
+        return 0;
+    }
+    AgentSave sv = { a->m, pc, 0 };
+    if (cli_job_run(app, agent_save_job, &sv, NULL, NULL, NULL, NULL) != 0 || sv.rc != 0) {
+        printf("[AGENT] saved the conversation as '%s' but not its KV\n", name);
+        return -1;
+    }
+    printf("[AGENT] saved the session '%s' (%d tokens of KV)\n", name, pc->n);
+    return 0;
+}
+
 int run_agent_loop(CliApp *app, const AgentModel *m, const char *prompt) {
     if (!m || !m->cfg || !m->w || !m->s || !m->tok) return -1;
     Agent a;
@@ -239,18 +361,23 @@ int run_agent_loop(CliApp *app, const AgentModel *m, const char *prompt) {
     PrefixCache pc;
     memset(&pc, 0, sizeof(pc));
     (void)prefix_cache_init(&pc, m->s->max_seq_len);
-    int rc = conv_append(&a, prompt ? prompt : "");
+    int rc = m->resume ? session_resume(&a, m->resume) : 0;
+    if (rc == 0) rc = conv_append(&a, prompt ? prompt : "");
     ti_init();
     m->s->current_pos = 0;
     while (rc == 0) {
         a.tag = TI_TAG_NONE;
         GenerationParams gp = *m->gp;   /* the prompt goes as ids (agent_gen_job) */
         gp.max_tokens = m->max_tokens - a.generated;
+        gp.kv_store = m->kv_store;   /* a resumed session's KV, or a checkpoint this run made */
         GenerationStats st;
         memset(&st, 0, sizeof(st));
         AgentGen g = { &a, &pc };
         if (gp.max_tokens <= 0) break;
         if (cli_job_run(app, agent_gen_job, &g, &gp, agent_piece, &a, &st) != 0) { rc = -1; break; }
+        if (m->kv_store && g_tn_verbose)
+            fprintf(stderr, "[AGENT] %d of %d prompt tokens reused\n", st.cached_tokens,
+                    st.prompt_tokens);
         if (st.finish_reason == GEN_FINISH_ERROR && a.tag == TI_TAG_NONE) {
             fprintf(stderr, "\n[AGENT] the generation failed%s; stopping\n",
                     dist_plan_failed() ? " (a --remote-layers worker failed)" : "");
@@ -260,6 +387,7 @@ int run_agent_loop(CliApp *app, const AgentModel *m, const char *prompt) {
         if (a.tag == TI_TAG_NONE) break;   /* the model finished, or the budget is spent */
         rc = handle_tag(app, &a);
     }
+    if (rc == 0 && m->save_as) rc = session_save(app, &a, &pc, m->save_as);
     prefix_cache_free(&pc);
     free(a.conv);
     printf("\n");

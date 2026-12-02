@@ -26,6 +26,16 @@ typedef struct {
     const GenerationParams   *gp;          /* sampling (the CLI's flags) */
     int                       max_tokens;  /* generated tokens over every round */
     RagContext               *rag;         /* Phase 15; NULL or disabled: no memory */
+    /* Sessions on the checkpoint store (--kv-disk-dir, ROADMAP 3.15): with
+     * kv_store set, every round may load its KV from disk, and save_as
+     * (a session name, or NULL) writes the conversation to
+     * <sessions_dir>/<save_as>.agent.json and its KV to the store when the
+     * loop ends. resume (a name, or NULL) starts from that file's
+     * conversation, the prompt appended to it. */
+    struct KvStore           *kv_store;
+    const char               *sessions_dir;
+    const char               *save_as;
+    const char               *resume;
 } AgentModel;
 
 /**
@@ -35,7 +45,7 @@ typedef struct {
  * between them, their results appended to the conversation.
  *
  * @return 0 on success, -1 when a round failed (a --remote-layers worker
- *         gone, the engine down).
+ *         gone, the engine down) or a session could not be read or written.
  */
 int run_agent_loop(CliApp *app, const AgentModel *m, const char *prompt);
 

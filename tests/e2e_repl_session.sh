@@ -12,7 +12,10 @@
 #     out with a notice and the REPL goes on;
 #   - --repl-single-turn answers each piped line on its own;
 #   - a bad name (a relative or absolute path) and a missing session are
-#     refused, and nothing is written outside the sessions directory.
+#     refused, and nothing is written outside the sessions directory;
+#   - /agent --save NAME keeps the agent's conversation and its KV, and a
+#     new REPL's /agent --resume NAME continues it: its first round loads
+#     the saved KV (most of its prompt reused) instead of prefilling.
 # Usage: tests/e2e_repl_session.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_repl_session.sh <model.gguf>}"
@@ -123,6 +126,43 @@ repl "$TMP/c.out" "$SYSTEM_TURN" "/save ../../esc1" "/save $TMP/esc2" "/load ../
 if find "$TMP" -name 'esc*' | grep -q .; then fail "a session escaped: $(find "$TMP" -name 'esc*')"; else
     pass "nothing written outside $DIR/sessions"; fi
 grep -q "no session 'nope'" "$TMP/c.out" && pass "a missing session is reported" || fail "missing session"
+
+# 5. /agent sessions: save in one REPL, resume in another.
+ROAD=$(printf 'The road ran past fields, farms and small towns. %.0s' 1 2 3 4)
+TRIP="We drove to the coast in May. $ROAD Write one sentence about the trip."
+repl "$TMP/ag1.out" "/agent --save trip $TRIP"
+grep -q "\[AGENT\] saved the session 'trip' ([1-9][0-9]* tokens of KV)" "$TMP/ag1.out" &&
+    [ -s "$DIR/sessions/trip.agent.json" ] &&
+    pass "/agent --save keeps the conversation and its KV" ||
+    fail "/agent --save: $(grep AGENT "$TMP/ag1.out" | tail -2)"
+saved=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["conversation"]))' \
+    "$DIR/sessions/trip.agent.json" 2>/dev/null)
+repl "$TMP/ag2.out" "/agent --resume trip Then write one more sentence."
+first=$(sed -n 's/^\[AGENT\] \([0-9]*\) of \([0-9]*\) prompt tokens reused$/\1 \2/p' \
+    "$TMP/ag2.out.err" | head -1)
+read -r used total <<<"${first:-0 0}"
+[ "${saved:-0}" -gt 0 ] && [ "$total" -gt 0 ] && [ $((used * 2)) -gt "$total" ] &&
+    pass "/agent --resume loads the saved KV ($used of $total prompt tokens)" ||
+    fail "/agent --resume: first round reused '${first:-none}' (conversation ${saved:-?} chars)"
+repl "$TMP/ag3.out" "/agent --resume nope hi" "/agent --save ../x hi"
+grep -q "no session 'nope'" "$TMP/ag3.out" && grep -q "name: letters" "$TMP/ag3.out" &&
+    pass "/agent: a missing session and a path name are refused" ||
+    fail "/agent bad names: $(grep -E 'AGENT|Session' "$TMP/ag3.out" | head -3)"
+# The session file names its model and format: one another model saved, or
+# of another version, is refused by name (the KV would not match anyway).
+python3 - "$DIR/sessions" <<'PY'
+import json, sys
+d = sys.argv[1]
+s = json.load(open(f"{d}/trip.agent.json"))
+other = dict(s, model="0123456789abcdef"); json.dump(other, open(f"{d}/other.agent.json", "w"))
+newer = dict(s, version=2); json.dump(newer, open(f"{d}/newer.agent.json", "w"))
+PY
+repl "$TMP/ag4.out" "/agent --resume other hi" "/agent --resume newer hi"
+grep -q '"model": *"[0-9a-f]\{16\}"' "$DIR/sessions/trip.agent.json" &&
+    grep -q "was saved by another model (0123456789abcdef" "$TMP/ag4.out" &&
+    grep -q "format this davros does not read (version 2" "$TMP/ag4.out" &&
+    pass "/agent --resume refuses a session of another model or format" ||
+    fail "/agent --resume other/newer: $(grep AGENT "$TMP/ag4.out" | head -3)"
 
 echo "=== e2e_repl_session: $n_pass passed, $n_fail failed ==="
 [ "$n_fail" -eq 0 ]
