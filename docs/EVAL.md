@@ -138,7 +138,7 @@ Q8_0 on x86: it does not repack Q8_0 there):
 | SmolLM2 Q8_0 | hosts: mean / largest KL / top-1 | recall mean, hosts | limits: mean / max / top-1; recall mean |
 |---|---|---|---|
 | 135M | 0.00179-0.00193 / 0.057-0.093 / 96.3-96.7% | 0.00165-0.00184 | 0.01 / 0.15 / 94%; 0.0025 |
-| 1.7B | 0.00104-0.00113 / 0.013-0.085 / 97.8-98.3% (3 hosts) | 0.00104-0.00107 | 0.01 / 0.15 / 95%; 0.0015 |
+| 1.7B | 0.00103-0.00113 / 0.013-0.085 / 97.6-98.3% | 0.00104-0.00107 | 0.01 / 0.15 / 95%; 0.0015 |
 
 They catch the review's three plants and pass the harmless one: the RMSNorm scale 1 ulp high
 passes (recall 0.00178-0.00184 and 0.00104-0.00108; its largest row reaches 0.110 on floki,
