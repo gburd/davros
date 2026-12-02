@@ -263,11 +263,14 @@ static int attn_case_q8(AttnCase *c, size_t n) {
     c->vc = dev_copy(NULL, n);
     c->sc.k = dev_copy(NULL, n / 32 * 2);
     c->sc.v = dev_copy(NULL, n / 32 * 2);
-    int ok = k && v && kq && vq && ks && vs && pos && slot && c->kd && c->vd && c->kc && c->vc && c->sc.k && c->sc.v;
+    int ok = k && v && kq && vq && ks && vs && pos && slot && c->kd && c->vd && c->kc && c->vc &&
+             c->sc.k && c->sc.v;
     /* Rows [slot * A_SEQ + t] of kvd values: layer l's rows go in with a
      * cu_kv_store per layer, every slot and position in one call. */
-    float *kr = (float *)malloc((size_t)rows * kvd * 4), *vr = (float *)malloc((size_t)rows * kvd * 4);
-    float *kr_d = (float *)dev_copy(NULL, (size_t)rows * kvd * 4), *vr_d = (float *)dev_copy(NULL, (size_t)rows * kvd * 4);
+    float *kr = (float *)malloc((size_t)rows * kvd * 4),
+          *vr = (float *)malloc((size_t)rows * kvd * 4);
+    float *kr_d = (float *)dev_copy(NULL, (size_t)rows * kvd * 4),
+          *vr_d = (float *)dev_copy(NULL, (size_t)rows * kvd * 4);
     int *pos_d = NULL, *slot_d = NULL;
     for (int i = 0; ok && i < rows; i++) { slot[i] = i / A_SEQ; pos[i] = i % A_SEQ; }
     ok = ok && kr && vr && kr_d && vr_d && (pos_d = (int *)dev_copy(pos, (size_t)rows * 4)) &&
@@ -285,14 +288,16 @@ static int attn_case_q8(AttnCase *c, size_t n) {
         for (int i = 0; i < rows; i++)
             for (int h = 0; h < c->nk; h++)
                 for (int e = 0; e < c->hd; e++) {
-                    size_t o = ((((size_t)slot[i] * A_LAYERS + l) * c->nk + h) * A_SEQ + pos[i]) * c->hd + e;
+                    size_t o = ((((size_t)slot[i] * A_LAYERS + l) * c->nk + h) * A_SEQ + pos[i]) *
+                                   c->hd +
+                               e;
                     k[o] = kr[(size_t)i * kvd + h * c->hd + e];
                     v[o] = vr[(size_t)i * kvd + h * c->hd + e];
                 }
         ok = cudaMemcpy(kr_d, kr, (size_t)rows * kvd * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
              cudaMemcpy(vr_d, vr, (size_t)rows * kvd * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
-             cu_kv_store(NULL, kr_d, vr_d, c->kc, c->vc, &c->sc, pos_d, slot_d, rows, c->nk, c->hd, A_SEQ, l,
-                         A_LAYERS) == 0;
+             cu_kv_store(NULL, kr_d, vr_d, c->kc, c->vc, &c->sc, pos_d, slot_d, rows, c->nk, c->hd,
+                         A_SEQ, l, A_LAYERS) == 0;
     }
     ok = ok && cudaMemcpy(kq, c->kc, n, cudaMemcpyDeviceToHost) == cudaSuccess &&
          cudaMemcpy(vq, c->vc, n, cudaMemcpyDeviceToHost) == cudaSuccess &&
@@ -310,13 +315,24 @@ static int attn_case_q8(AttnCase *c, size_t n) {
             float id = amax > 0.0f ? 127.0f / amax : 0.0f, f = half_bits_to_float(sb[j]);
             codes_ok &= sb[j] == dv_float_to_half(amax / 127.0f);
             for (int e = 0; e < 32; e++) {
-                codes_ok &= q[j][e] == (int8_t)fminf(fmaxf(nearbyintf(src[j][e] * id), -127.0f), 127.0f);
+                codes_ok &= q[j][e] ==
+                            (int8_t)fminf(fmaxf(nearbyintf(src[j][e] * id), -127.0f), 127.0f);
                 dst[j][e] = (float)q[j][e] * f;
             }
         }
     }
-    TEST_ASSERT(codes_ok, "8-bit KV store: codes and scales are amax / 127 per 32, rounded half to even");
-    free(k); free(v); free(kq); free(vq); free(ks); free(vs); free(pos); free(slot); free(kr); free(vr);
+    TEST_ASSERT(codes_ok,
+                "8-bit KV store: codes and scales are amax / 127 per 32, rounded half to even");
+    free(k);
+    free(v);
+    free(kq);
+    free(vq);
+    free(ks);
+    free(vs);
+    free(pos);
+    free(slot);
+    free(kr);
+    free(vr);
     cudaFree(kr_d); cudaFree(vr_d); cudaFree(pos_d); cudaFree(slot_d);
     return ok ? 0 : -1;
 }
@@ -373,8 +389,9 @@ static void attn_run(const AttnCase *c, int p0, int nr, unsigned mask) {
         goto done;
     }
     if (cu_attn_rows_ok(c->hd, mask)) {
-        int ok = cu_attention_rows(NULL, q_d, c->kc, c->vc, c->sc.k ? &c->sc : NULL, pos_d, slot_d, o_d, blk_d, nb,
-                                   c->nq, c->nk, c->hd, A_SEQ, A_LAYER, A_LAYERS, scale) == 0 &&
+        int ok = cu_attention_rows(NULL, q_d, c->kc, c->vc, c->sc.k ? &c->sc : NULL, pos_d, slot_d,
+                                   o_d, blk_d, nb, c->nq, c->nk, c->hd, A_SEQ, A_LAYER, A_LAYERS,
+                                   scale) == 0 &&
                  cudaMemcpy(o_rows, o_d, qn * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
         snprintf(what, sizeof(what), "prompt attention hd %d%s, rows %d..%d (%d blocks)", c->hd,
                  c->sc.k ? " 8-bit KV" : "", p0, p0 + nr - 1, nb);
@@ -390,11 +407,11 @@ static void attn_run(const AttnCase *c, int p0, int nr, unsigned mask) {
     for (int split = 0; split < 3; split++) {
         int ns = split == 0 ? 1 : split == 1 ? n_split : (p0 + nr + CHUNK - 1) / CHUNK;
         int ok = cu_attention(NULL, q_d, c->kc, c->vc, c->sc.k ? &c->sc : NULL, pos_d, slot_d, o_d,
-                              split ? part_d : NULL, nr, c->nq, c->nk, c->hd, A_SEQ, A_LAYER, A_LAYERS, scale,
-                              ns, CHUNK, NULL) == 0 &&
+                              split ? part_d : NULL, nr, c->nq, c->nk, c->hd, A_SEQ, A_LAYER,
+                              A_LAYERS, scale, ns, CHUNK, NULL) == 0 &&
                  cudaMemcpy(o_one, o_d, qn * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
-        snprintf(what, sizeof(what), "one-row attention hd %d%s G %d, rows %d..%d, %d split(s)", c->hd,
-                 c->sc.k ? " 8-bit KV" : "", c->nq / c->nk, p0, p0 + nr - 1, ns);
+        snprintf(what, sizeof(what), "one-row attention hd %d%s G %d, rows %d..%d, %d split(s)",
+                 c->hd, c->sc.k ? " 8-bit KV" : "", c->nq / c->nk, p0, p0 + nr - 1, ns);
         double e = ok ? rel_l2(o_one, ref, qn) : 1;
         printf("  %s: relative L2 %.2e vs the double reference\n", what, e);
         TEST_ASSERT(ok && e < ATTN1_MAX_REL, what);
@@ -530,7 +547,8 @@ static void attn_parts(unsigned mask) {
             AttnCase c;
             memset(&c, 0, sizeof(c));
             int ok = attn_case_init(&c, shapes[s][0], shapes[s][1], shapes[s][2], q8) == 0;
-            TEST_ASSERT(ok, q8 ? "8-bit attention cache on the device" : "attention cache on the device");
+            TEST_ASSERT(ok, q8 ? "8-bit attention cache on the device"
+                               : "attention cache on the device");
             for (size_t r = 0; ok && r < sizeof(runs) / sizeof(*runs); r++)
                 attn_run(&c, runs[r][0], runs[r][1], mask);
             attn_case_free(&c);

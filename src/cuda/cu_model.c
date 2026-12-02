@@ -1369,13 +1369,13 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     if (cudaDeviceSynchronize() != cudaSuccess) FAIL("a " CU_API " error while uploading the model");
     /* The total is DvBackendOps.part_memory (device_setup's [GPU] line);
      * this says what it holds. */
-    printf("[GPU] %s, layers %d-%d: weights %.2f GB, F16 copies for cuBLAS %.2f of %.2f GB, %s KV and "
-           "scratch %.2f GB\n", d->name, l0, l1 - 1, (double)m->weight_bytes / 1e9, (double)m->copies_bytes / 1e9,
-           (double)m->copies_want / 1e9, m->kv_q8 ? "8-bit" : "F16",
+    printf("[GPU] %s, layers %d-%d: weights %.2f GB, F16 copies for cuBLAS %.2f of %.2f GB, "
+           "%s KV and scratch %.2f GB\n", d->name, l0, l1 - 1, (double)m->weight_bytes / 1e9,
+           (double)m->copies_bytes / 1e9, (double)m->copies_want / 1e9, m->kv_q8 ? "8-bit" : "F16",
            (double)(m->device_bytes - m->weight_bytes - m->copies_bytes) / 1e9);
     if (!m->kv_q8 && g_host && g_host->kv_type && g_host->kv_type() != 0 && m->hd % 32)
-        fprintf(stderr, "[GPU] 8-bit KV needs a head width that is a multiple of 32 (this model: %d): F16 KV\n",
-                m->hd);
+        fprintf(stderr, "[GPU] 8-bit KV needs a head width that is a multiple of 32 "
+                "(this model: %d): F16 KV\n", m->hd);
     atomic_store(&d->busy_ns, 0);
     atomic_store(&d->steps, 0);
     d->have_prev = 0;
@@ -1799,8 +1799,9 @@ static cudaGraphExec_t graph_for(CuModel *m, int n, int nw) {
     if (!m->graphs_on || n > CU_GRAPH_MAX_ROWS || m->host) return NULL;
     /* The recording's grids depend on (n, nw, run blocks, rest rows,
      * chunks), each under 4096 for a step of at most CU_GRAPH_MAX_ROWS. */
-    uint64_t key = ((uint64_t)n << 48) | ((uint64_t)(unsigned)nw << 36) | ((uint64_t)(unsigned)m->n_blocks << 24) |
-                   ((uint64_t)(unsigned)m->n_rest << 12) | (uint64_t)(unsigned)m->n_split;
+    uint64_t key = ((uint64_t)n << 48) | ((uint64_t)(unsigned)nw << 36) |
+                   ((uint64_t)(unsigned)m->n_blocks << 24) | ((uint64_t)(unsigned)m->n_rest << 12) |
+                   (uint64_t)(unsigned)m->n_split;
     int lru = 0;
     for (int i = 0; i < CU_GRAPH_CACHE; i++) {
         CuGraph *c = &m->graph[i];

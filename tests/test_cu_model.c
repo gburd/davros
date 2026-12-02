@@ -782,8 +782,8 @@ static void prompt_chunks(CuDev *d, const LoadedModel *M) {
     enum { P = 23 };
     char err[256] = "";
     int V = M->config.vocab_size;
-    CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers, 2, P + 1, 16,
-                                 err, sizeof(err));
+    CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0,
+                                 M->config.n_layers, 2, P + 1, 16, err, sizeof(err));
     TEST_ASSERT(g != NULL, "upload the model (prompt chunks)");
     float *lg = (float *)malloc((size_t)4 * V * sizeof(float));
     if (!g || !lg) { printf("  %s\n", err); free(lg); cu_model_free(g); return; }
@@ -802,7 +802,8 @@ static void prompt_chunks(CuDev *d, const LoadedModel *M) {
     TEST_ASSERT(ok, "gpu prompt chunks and decode rows");
     int same_last = memcmp(lg, lg + V, (size_t)V * sizeof(float)) == 0;
     int same_next = memcmp(lg + (size_t)2 * V, lg + (size_t)3 * V, (size_t)V * sizeof(float)) == 0;
-    printf("  prompt chunks of %d rows against 1..%d: last row %s, next row %s (max |logit diff| %.2e)\n", S, S,
+    printf("  prompt chunks of %d rows against 1..%d: last row %s, next row %s "
+           "(max |logit diff| %.2e)\n", S, S,
            same_last ? "bit-identical" : "differs", same_next ? "bit-identical" : "differs",
            max_diff(lg + (size_t)3 * V, lg + (size_t)2 * V, V));
     TEST_ASSERT(same_last && same_next, "prompt chunks: the same bits however the prompt is cut");
@@ -832,8 +833,10 @@ static void prompt_chunks(CuDev *d, const LoadedModel *M) {
 static void kv8(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *toks) {
     enum { P = 40 };
     char err[256] = "";
-    int V = M->config.vocab_size, hd = M->moe_config.has_qk_norm && M->moe_config.attn_head_dim > 0
-                                              ? M->moe_config.attn_head_dim : M->config.dim / M->config.n_heads;
+    int V = M->config.vocab_size;
+    const MoEConfig *mc = &M->moe_config;
+    int hd = mc->has_qk_norm && mc->attn_head_dim > 0 ? mc->attn_head_dim
+                                                      : M->config.dim / M->config.n_heads;
     if (hd % 32) {
         printf("  (head width not a multiple of 32: no 8-bit KV) 8-bit KV comparison skipped\n");
         return;
@@ -861,7 +864,8 @@ static void kv8(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *toks) {
     for (int p = 0; p < P; p++) {
         seq[p] = p < 8 ? toks[p] : argmax(ref + (size_t)(p - 1) * V, V);
         memcpy(ref + (size_t)p * V,
-               transformer_forward(seq[p], p, &M->config, cpu_weights(M), M->state, &M->moe_config, tp),
+               transformer_forward(seq[p], p, &M->config, cpu_weights(M), M->state, &M->moe_config,
+                                   tp),
                (size_t)V * sizeof(float));
         if (!cpu8) continue;
         const float *c8 =
@@ -871,13 +875,14 @@ static void kv8(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *toks) {
     }
     if (cpu8) run_state_free(&s8);
     setenv("DAVROS_CU_KV", "q8", 1);
-    CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers, 2, 64, 8,
-                                 err, sizeof(err));
+    CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0,
+                                 M->config.n_layers, 2, 64, 8, err, sizeof(err));
     size_t kvb = cu_model_kv_bytes_per_pos(&M->config, &M->moe_config, 0, M->config.n_layers);
     unsetenv("DAVROS_CU_KV");
     size_t kvb16 = cu_model_kv_bytes_per_pos(&M->config, &M->moe_config, 0, M->config.n_layers);
     TEST_ASSERT(g != NULL && cu_model_kv_q8(g), "upload the model (8-bit KV)");
-    TEST_ASSERT(kvb * 32 == kvb16 * 17, "8-bit KV: a position takes 17/32 of the F16 cache's bytes");
+    TEST_ASSERT(kvb * 32 == kvb16 * 17,
+                "8-bit KV: a position takes 17/32 of the F16 cache's bytes");
     if (g) {
         cu_model_set_q8_activations(g, 0);
         for (int p = 0; p < P; p++) {
@@ -903,10 +908,15 @@ static void kv8(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *toks) {
         }
         int ps[8], sl[8];
         unsigned char wt[8];
-        for (int i = 0; i < 8; i++) { ps[i] = i; sl[i] = 1; wt[i] = i == 7; }
+        for (int i = 0; i < 8; i++) {
+            ps[i] = i;
+            sl[i] = 1;
+            wt[i] = i == 7;
+        }
         TEST_ASSERT(fwd(g, toks, ps, sl, wt, 8, gl) == 0, "gpu 8-row prompt step (8-bit KV)");
         double e = rel_l2(gl, gl + (size_t)7 * V, V);
-        printf("  8-bit KV cache, 8-row prompt step: relative L2 %.2e vs one-row steps (bound %.0e)\n", e,
+        printf("  8-bit KV cache, 8-row prompt step: relative L2 %.2e vs one-row steps "
+               "(bound %.0e)\n", e,
                KV8_STEP_L2);
         TEST_ASSERT(e < KV8_STEP_L2 && argmax(gl, V) == argmax(gl + (size_t)7 * V, V),
                     "8-bit KV: a prompt step matches one-row steps");

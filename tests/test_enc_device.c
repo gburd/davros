@@ -156,7 +156,8 @@ static void fill_ids(int *ids, int n, int vocab, int seed) {
 static int all_f32(const EncoderWeights *ew) {
     const int nd = ew->decision ? ew->decision->n_layers : 0;
     for (int l = 0; l < ew->n_layers + nd; l++) {
-        const EncLayer *L = l < ew->n_layers ? &ew->layers[l] : &ew->decision->layers[l - ew->n_layers];
+        const EncLayer *L = l < ew->n_layers ? &ew->layers[l]
+                                             : &ew->decision->layers[l - ew->n_layers];
         const EncLinear *ls[7] = { &L->q, &L->k, &L->v, &L->o, &L->up, &L->gate, &L->down };
         for (int i = 0; i < 7; i++)
             if (ls[i]->w && ls[i]->type != WEIGHT_TYPE_F32) return 0;

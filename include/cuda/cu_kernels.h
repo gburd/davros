@@ -96,8 +96,8 @@ int cu_kv_store(void *st, const float *k, const float *v, void *kc, void *vc, co
  * block per (row, KV head), n_split and chunk ignored (other bits).
  * hd is 64, 128 or 256 and nq / nk at most 8 (cu_attn_ok). */
 int cu_attention(void *st, const float *q, const void *kc, const void *vc, const CuKvScales *sc,
-                 const int *pos, const int *slot, float *out, float *part, int rows, int nq, int nk, int hd,
-                 int max_seq, int layer, int n_layers, float scale, int n_split, int chunk,
+                 const int *pos, const int *slot, float *out, float *part, int rows, int nq, int nk,
+                 int hd, int max_seq, int layer, int n_layers, float scale, int n_split, int chunk,
                  const int *rowmap);
 /* Attention for prompt runs on tensor cores: blocks holds n_blocks (first
  * row, rows) pairs, each up to CU_ATTN_RB rows of one slot at consecutive
@@ -114,9 +114,10 @@ enum { CU_ATTN_ROWS_HD64 = 1u, CU_ATTN_ROWS_HD128 = 2u };
 unsigned cu_attn_rows_setup(int smem_optin);
 /* Whether cu_attention_rows runs head width hd, given setup's mask. */
 int cu_attn_rows_ok(int hd, unsigned mask);
-int cu_attention_rows(void *st, const float *q, const void *kc, const void *vc, const CuKvScales *sc,
-                      const int *pos, const int *slot, float *out, const int *blocks, int n_blocks, int nq,
-                      int nk, int hd, int max_seq, int layer, int n_layers, float scale);
+int cu_attention_rows(void *st, const float *q, const void *kc, const void *vc,
+                      const CuKvScales *sc, const int *pos, const int *slot, float *out,
+                      const int *blocks, int n_blocks, int nq, int nk, int hd, int max_seq,
+                      int layer, int n_layers, float scale);
 int cu_attn_ok(int hd, int group);
 /* Trellis codes (quant/trellis.h, 2026-11-23). x [rows][n] rotated into
  * out [rows][n] (quant/rht.h tr_rht's bits): signs one bit a column, bt
