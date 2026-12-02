@@ -5,10 +5,6 @@
 #include <stdbool.h>
 #include <stdatomic.h>
 
-/* POSIX threads; on Windows, MSVC builds get libxtc's compat <pthread.h>
- * (SRWLOCK, CONDITION_VARIABLE, _beginthreadex). */
-#include <pthread.h>
-
 /**
  * Task function signature for thread pool dispatch.
  *
@@ -19,53 +15,23 @@
  */
 typedef void (*tn_task_fn)(void *arg, int thread_id, int start, int end);
 
-typedef struct xtc_notify TpNotify;   /* libxtc's xtc_notify_t (<xtc_sync.h>) */
-struct xtc_par;                       /* libxtc's xtc_par_t (<xtc_par.h>) */
-
-/* One worker's parking state, a cache line of its own. */
-typedef struct {
-    TpNotify  *wake;     /* the dispatcher signals it while `parked` is set */
-    atomic_int parked;   /* 1 while the worker sleeps (or is about to) on `wake` */
-    char       pad[64 - sizeof(void *) - sizeof(atomic_int)];
-} TpWorker;
+struct xtc_par;   /* libxtc's xtc_par_t (<xtc_par.h>) */
 
 /**
- * Thread pool for parallel work distribution.
- *
- * N-1 OS threads plus the dispatching thread. A dispatch cuts its items
- * into chunks that every participant claims from one counter, so a thread
- * that lost its core simply claims fewer; the dispatch waits only for the
- * workers that joined it (see thread_pool.c for the gate protocol).
+ * The SIMD pool: libxtc's data-parallel pool (xtc_par, ROADMAP 2.10) of
+ * num_threads participants, num_threads - 1 OS threads plus the
+ * dispatching thread. A dispatch cuts its items into chunks that every
+ * participant claims, so a thread that lost its core claims fewer; the
+ * dispatch waits only for the threads that joined it.
  */
 typedef struct {
-    /* DAVROS_POOL=xtc_par (ROADMAP 2.10 A/B): the dispatches run on
-     * libxtc's xtc_par pool instead of the threads below, which are then
-     * not started. NULL: davros's own pool. */
-    struct xtc_par *par;
-    pthread_t *threads;
-    TpWorker  *workers;      /* [num_workers] */
-    TpNotify  *done;         /* the last leaving worker wakes a parked dispatcher */
-    int num_threads;         /* participants: num_workers + the dispatcher */
-    int num_workers;         /* OS threads, num_threads - 1 */
-    long long spin_ns;       /* poll this long before parking; 0 when all HT siblings are in use */
-    atomic_llong contended_until;   /* xtc_clock_mono ns: poll briefly until then (thread_pool.c) */
-    void *worker_args;       /* [num_workers] thread start arguments */
-
-    /* The current dispatch: written by the dispatcher before it opens the gate. */
-    tn_task_fn task_fn;
-    void *task_arg;
-    int task_total, task_chunk, task_nchunks;
-    atomic_int next;         /* the next unclaimed chunk */
-
-    /* epoch << 32 | TP_GATE_CLOSED | joined workers still running. */
-    atomic_ullong gate;
-    atomic_int    caller_parked;
-    atomic_bool   shutdown;
+    struct xtc_par *par;     /* NULL for a one-thread pool (dispatches run inline) */
+    int num_threads;         /* participants: the pool's threads + the dispatcher */
 
     /* Load accounting (/metrics davros_simd_pool_*): wall time inside
      * threadpool_dispatch, the part of it the caller spent waiting for
-     * joined workers after the last chunk was claimed, and dispatches.
-     * Written by the caller thread only; read from any thread. */
+     * joined workers after its own last chunk (xtc_par's join time), and
+     * dispatches. Written by the caller thread only; read from any thread. */
     atomic_llong dispatch_ns;
     atomic_llong barrier_ns;
     atomic_llong dispatches;
@@ -82,9 +48,9 @@ void threadpool_load(const ThreadPool *tp, long long *dispatch_ns, long long *ba
 ThreadPool *threadpool_create(int n);
 
 /* threadpool_create with the n - 1 pool threads pinned, thread i to
- * cpus[i] (xtc_thread_set_cpus; cpus NULL: not pinned). The dispatching
- * thread (participant n - 1) is its caller's: pin it there. A CPU that
- * cannot be used leaves that thread unpinned. */
+ * cpus[i] (xtc_par's cpus; cpus NULL: not pinned). The dispatching
+ * thread (participant 0) is its caller's: pin it there. NULL when a CPU
+ * cannot be used. */
 ThreadPool *threadpool_create_ex(int n, const int *cpus);
 
 /**
