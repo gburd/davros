@@ -2945,6 +2945,28 @@ static void test_granite_multipliers(void) {
     free(h);
 }
 
+/* Granite-MoE: the Mixtral fixture as granitemoe with Granite's four
+ * multipliers, against the reference with them (llama.cpp granite.cpp
+ * routes it as Mixtral: softmax top-k renormalized), one token at a time. */
+static void test_granitemoe_matches_reference(void) {
+    int ran;
+    float lg[V], maxr = 0.0f;
+    GGUFHeader *h = build_moe_arch("granitemoe", 4, 2);
+    meta_f32(h, "embedding_scale", 1.5f);
+    meta_f32(h, "attention.scale", 0.4f);
+    meta_f32(h, "residual_scale", 0.22f);
+    meta_f32(h, "logit_scale", 8.0f);
+    g_ref_gr[0] = 1.5f, g_ref_gr[1] = 0.4f, g_ref_gr[2] = 0.22f, g_ref_gr[3] = 8.0f;
+    ref_forward(h, D / H, 3, lg);
+    for (int v = 0; v < V; v++) if (fabsf(lg[v]) > maxr) maxr = fabsf(lg[v]);
+    float d = forward_vs_ref(h, D / H, 3, &ran);
+    memset(g_ref_gr, 0, sizeof(g_ref_gr));
+    char msg[128];
+    snprintf(msg, sizeof(msg), "Granite-MoE matches the scalar reference (%.3g of %.3g)",
+             (double)d, (double)maxr);
+    TEST_ASSERT(ran && maxr > 0.0f && d < 1e-4f * maxr, msg);
+}
+
 /* 1-layer phi3 fixture: dim D (8), one head of 8 and one KV head, wider
  * than its rotated part (PROT 4); fused attn_qkv
  * (Q, K, V rows) and ffn_up (gate rows, then up rows), short and long
@@ -4419,6 +4441,7 @@ int main(void) {
     RUN_TEST(test_default_head_matches_reference);
     RUN_TEST(test_mixtral_matches_reference);
     RUN_TEST(test_olmoe_matches_reference);
+    RUN_TEST(test_granitemoe_matches_reference);
     RUN_TEST(test_mixtral_ffn_applies_each_expert);
     RUN_TEST(test_deepseek2_widened_shared_expert);
     RUN_TEST(test_deepseek3_split_mla_matches_reference);

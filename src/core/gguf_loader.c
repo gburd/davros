@@ -296,9 +296,8 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
 static const char *const k_supported_archs[] = {
     "llama", "llama4", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba",
     "nemotron_h_moe", "gemma2", "gemma3", "phi2", "phi3", "gpt-oss", "smollm3",
-    "starcoder2", "granite", "olmo2", "olmoe", "falcon", "command-r", "cohere2", "bert",
-    "nomic-bert",
-    "modern-bert", "bitnet*", NULL
+    "starcoder2", "granite", "granitemoe", "olmo2", "olmoe", "falcon", "command-r", "cohere2",
+    "bert", "nomic-bert", "modern-bert", "bitnet*", NULL
 };
 
 /* Families whose names the generic path would accept but whose models it
@@ -335,7 +334,7 @@ static int arch_wide_attention(const char *arch) {
     return arch_is_gemma(arch) || arch_is_phi(arch) || strcmp(arch, "gpt-oss") == 0 ||
            strcmp(arch, "llama4") == 0 || strcmp(arch, "smollm3") == 0 ||
            strcmp(arch, "granite") == 0 || strcmp(arch, "olmo2") == 0 ||
-           strcmp(arch, "olmoe") == 0 ||
+           strcmp(arch, "olmoe") == 0 || strcmp(arch, "granitemoe") == 0 ||
            strcmp(arch, "falcon") == 0 || arch_is_cohere(arch);
 }
 
@@ -403,14 +402,14 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
     if (strcmp(arch, "deepseek2") != 0 && strcmp(arch, "qwen3moe") != 0 &&
         strcmp(arch, "llama") != 0 && strcmp(arch, "nemotron_h_moe") != 0 &&
         strcmp(arch, "gpt-oss") != 0 && strcmp(arch, "llama4") != 0 &&
-        strcmp(arch, "olmoe") != 0) {
+        strcmp(arch, "olmoe") != 0 && strcmp(arch, "granitemoe") != 0) {
         char k[128];
         snprintf(k, sizeof(k), "%s.expert_count", arch);
         if (gguf_meta_u32(hdr, k, 0) > 0 || gguf_find_tensor(hdr, "blk.0.ffn_gate_inp.weight") ||
             gguf_find_tensor(hdr, "blk.0.ffn_up_exps.weight"))
             return arch_refuse(arch, "mixture-of-experts layers are only supported for llama "
-                                     "(Mixtral), llama4, olmoe, deepseek2, qwen3moe and "
-                                     "nemotron_h_moe");
+                                     "(Mixtral), llama4, olmoe, granitemoe, deepseek2, "
+                                     "qwen3moe and nemotron_h_moe");
     }
     /* DeepSeek: the split layout of current conversions (key_length_mla,
      * attn_k_b / attn_v_b, optional query LoRA) runs the absorbed MLA; the
@@ -591,30 +590,33 @@ static TernaryError cohere_config(Config *cfg, const GGUFHeader *hdr) {
     return TN_OK;
 }
 
-/* Granite 3.x (2026-12-02), as llama.cpp's granite.cpp: the embedding
- * times embedding_scale, attention.scale instead of 1/sqrt(head width),
- * each block's output times residual_scale before its residual add, and
- * the logits divided by logit_scale (required). rope.scaling.finetuned
- * false turns RoPE off, a case no published file has: refused. So are the
- * optional attention-output and FFN biases granite.cpp reads, which no
- * published Granite 3.x file has either. */
+/* Granite 3.x and Granite-MoE (2026-12-02), as llama.cpp's granite.cpp:
+ * the embedding times embedding_scale, attention.scale instead of
+ * 1/sqrt(head width), each block's output times residual_scale before its
+ * residual add, and the logits divided by logit_scale (required).
+ * rope.scaling.finetuned false turns RoPE off, a case no published file
+ * has: refused. So are the optional attention-output and FFN biases
+ * granite.cpp reads, which no published Granite 3.x file has either. */
 static TernaryError granite_config(Config *cfg, const GGUFHeader *hdr) {
-    const char *keys[4] = { "granite.embedding_scale", "granite.attention.scale",
-                            "granite.residual_scale", "granite.logit_scale" };
+    static const char *const keys[4] = { "embedding_scale", "attention.scale", "residual_scale",
+                                         "logit_scale" };
     float *dst[4] = { &cfg->embd_scale, &cfg->attn_scale, &cfg->residual_scale, &cfg->logit_scale };
+    char k[128];
     for (int i = 0; i < 4; i++) {
-        const GGUFMeta *m = gguf_meta_find(hdr, keys[i]);
+        snprintf(k, sizeof(k), "%s.%s", hdr->arch, keys[i]);
+        const GGUFMeta *m = gguf_meta_find(hdr, k);
         if (!m && i < 3) continue;
         if (!m || m->val_type != GGUF_VAL_FLOAT32 || !(m->val.f32 > 0.0f)) {
-            fprintf(stderr, "[gguf_loader] granite: %s must be a positive float\n", keys[i]);
+            fprintf(stderr, "[gguf_loader] %s: %s must be a positive float\n", hdr->arch, keys[i]);
             return TN_ERR_INVALID_CONFIG;
         }
         *dst[i] = i == 3 ? 1.0f / m->val.f32 : m->val.f32;
     }
-    const GGUFMeta *ft = gguf_meta_find(hdr, "granite.rope.scaling.finetuned");
+    snprintf(k, sizeof(k), "%s.rope.scaling.finetuned", hdr->arch);
+    const GGUFMeta *ft = gguf_meta_find(hdr, k);
     if (ft && ft->val_type == GGUF_VAL_BOOL && !ft->val.boolean) {
-        fprintf(stderr, "[gguf_loader] granite: rope.scaling.finetuned false (no RoPE) is not "
-                        "supported\n");
+        fprintf(stderr, "[gguf_loader] %s: rope.scaling.finetuned false (no RoPE) is not "
+                        "supported\n", hdr->arch);
         return TN_ERR_UNSUPPORTED;
     }
     static const char *const biases[4] = { "blk.0.attn_output.bias", "blk.0.ffn_gate.bias",
@@ -836,7 +838,7 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
     /* SmolLM3 (llama.cpp smollm3.cpp): every fourth layer, from layer 3,
      * has no RoPE; with attn_temp_scale 0 its queries keep their scale. */
     if (strcmp(hdr->arch, "smollm3") == 0) cfg->nope_step = 4;
-    if (strcmp(hdr->arch, "granite") == 0) {
+    if (strcmp(hdr->arch, "granite") == 0 || strcmp(hdr->arch, "granitemoe") == 0) {
         TernaryError ge = granite_config(cfg, hdr);
         if (ge != TN_OK) return ge;
     }
@@ -1132,7 +1134,9 @@ static TernaryError moe_shape_check(const GGUFHeader *hdr, const MoEConfig *mc) 
     const uint64_t kv = MV("attention.head_count_kv", (uint32_t)heads);
 #undef MV
     const uint64_t eh = (uint64_t)(mc->expert_hidden_dim > 0 ? mc->expert_hidden_dim : 0);
-    const uint64_t sh = (uint64_t)(mc->n_shared_experts > 0 ? mc->n_shared_experts : 0) * eh;
+    const uint64_t sh = mc->n_shared_experts <= 0 ? 0
+                      : mc->shared_expert_hidden_dim > 0 ? (uint64_t)mc->shared_expert_hidden_dim
+                      : (uint64_t)mc->n_shared_experts * eh;
     const char *bad = NULL;
     if (mc->num_experts <= 0 || mc->num_experts > MOE_MAX_EXPERTS) {
         fprintf(stderr, "[gguf_loader] %s: expert_count %d must be between 1 and %d\n",
@@ -1144,7 +1148,7 @@ static TernaryError moe_shape_check(const GGUFHeader *hdr, const MoEConfig *mc) 
     else if (eh == 0 || eh > hid)
         bad = "expert_feed_forward_length must be between 1 and feed_forward_length";
     else if (mc->n_shared_experts < 0 || sh > hid)
-        bad = "expert_shared_count x expert_feed_forward_length exceeds feed_forward_length";
+        bad = "the shared expert's width exceeds feed_forward_length";
     else if (mc->has_mla && mc->mla_absorbed) {
         /* The absorbed path sizes its own scratch (mla_attention.c); only
          * widths no model has are refused, before they size an allocation. */
@@ -1232,8 +1236,9 @@ static TernaryError generic_moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
     uint32_t gating         = gguf_meta_u32(hdr, MK("expert_gating_func"), 0);
     if (gating != 0 && gating != MOE_GATING_SOFTMAX)
         why = "expert_gating_func other than softmax (1) is not supported for this architecture";
-    else if (gguf_meta_u32(hdr, MK("expert_shared_count"), 0) > 0 ||
-             gguf_find_tensor(hdr, "blk.0.ffn_up_shexp.weight"))
+    else if (strcmp(hdr->arch, "granitemoe") != 0 &&
+             (gguf_meta_u32(hdr, MK("expert_shared_count"), 0) > 0 ||
+              gguf_find_tensor(hdr, "blk.0.ffn_up_shexp.weight")))
         why = "shared experts are not supported for this architecture";
     else if (gguf_meta_u32(hdr, MK("expert_group_count"), 0) > 1)
         why = "expert groups (expert_group_count) are not supported";
@@ -1259,6 +1264,17 @@ static TernaryError generic_moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
         mc->first_k_dense_replace = 0;
         mc->is_moe = true;
         return moe_shape_check(hdr, mc);
+    }
+    if (strcmp(hdr->arch, "granitemoe") == 0) {
+        /* llama.cpp granite.cpp (Granite-MoE): softmax top-k renormalized,
+         * plus, in Granite-MoE-Shared, an ungated shared SwiGLU expert of
+         * expert_shared_feed_forward_length rows added to the routed sum. */
+        snprintf(k, sizeof(k), "%s.expert_shared_feed_forward_length", hdr->arch);
+        const uint32_t shff = gguf_meta_u32(hdr, k, 0);
+        if (shff > 0) {
+            mc->n_shared_experts = 1;
+            mc->shared_expert_hidden_dim = (int)shff;
+        }
     }
     if (strcmp(hdr->arch, "olmoe") == 0) {
         /* llama.cpp olmoe.cpp: softmax over the router logits, the top-k

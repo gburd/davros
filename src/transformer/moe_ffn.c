@@ -481,7 +481,8 @@ int moe_ffn_forward_rows(SpecBatchScratch *sb, int n_rows, const TransformerWeig
         }
     if (t_step) tn_step_timing_add(TN_STEP_16_MOE_ROUTED, tn_step_timing_now_ns() - t_step);
 
-    /* Step 4: residual. */
+    /* Step 4: residual (Granite-MoE scales the block's output first). */
+    if (cfg->residual_scale > 0.0f) tn_vec_scale(sb->xb2, cfg->residual_scale, n_rows * dim);
     tn_vec_add(sb->x, sb->x, sb->xb2, n_rows * dim);
     return 0;
 }
@@ -941,8 +942,9 @@ TernaryError moe_ffn_forward(RunState              *s,
 
     /* ----------------------------------------------------------------
      * Step 4: Residual connection  →  s->x += s->xb2
-     * Same as the dense FFN residual.
+     * Same as the dense FFN residual (with Granite-MoE's residual scale).
      * ---------------------------------------------------------------- */
+    if (cfg->residual_scale > 0.0f) tn_vec_scale(s->xb2, cfg->residual_scale, dim);
     tn_vec_add(s->x, s->x, s->xb2, dim);
     DBG_DUMP(layer, "ffn_out", s->x, dim);
     return TN_OK;
