@@ -1042,12 +1042,25 @@ static void relay_main(void *arg) {
             continue;
         }
         xtc_free(m);
+        /* The engine's kill goes first: the step in flight fails once
+         * `dead` is set below, and its DONE must find the engine already
+         * marked to die, or the engine finishes the request as failed
+         * (500) instead of rejecting it as restarted (a retryable 503;
+         * arnold at load 20, 2026-12-02). A killed proc takes the kill at
+         * its next receive, before the DONE. */
+        xtc_pid_t eng = g_iso.engine ? xtc_atomic_pid_load(g_iso.engine) : XTC_PID_NONE;
+        if (!xtc_pid_is_none(eng)) (void)xtc_exit_pid(eng, 1);
         /* The DOWN comes after every reply the child sent (libxtc 2.4). */
         pthread_mutex_lock(&g_iso.kill_mu);
         atomic_store(&g_iso.child, (uintptr_t)0);
         pthread_mutex_unlock(&g_iso.kill_mu);
         atomic_store(&g_iso.call.dead, 1);
         (void)xtc_notify_signal(g_iso.call.done);
+        /* The death is announced (the step failed, the engine restarts) and
+         * the relay has not let go of the child yet: the window in which
+         * the restarted engine's next step arrives. A test may hold or
+         * fault the relay here. */
+        XTC_INJECTION_POINT("davros.isolate.child_down");
         if (di.kind == XTC_DOWN_KIND_SIGNAL)
             DLOG_ERROR("[isolate] the device process died of signal {}; restarting it and the"
                        " engine", di.signal);
@@ -1055,14 +1068,7 @@ static void relay_main(void *arg) {
             DLOG_ERROR("[isolate] the device process exited with status {}; restarting it and"
                        " the engine", di.exit_code);
         atomic_fetch_add(&g_iso.restarts, 1);
-        xtc_pid_t eng = g_iso.engine ? xtc_atomic_pid_load(g_iso.engine) : XTC_PID_NONE;
-        if (!xtc_pid_is_none(eng)) (void)xtc_exit_pid(eng, 1);
         (void)xtc_notify_signal(g_iso.up);
-        /* The death is announced (the step failed, the engine restarts) and
-         * the relay has not let go of the child yet: the window in which
-         * the restarted engine's next step arrives. A test may hold or
-         * fault the relay here. */
-        XTC_INJECTION_POINT("davros.isolate.child_down");
         relay_unpublish();   /* the request in flight has seen `dead` and let go of the handle */
         xtc_xproc_destroy(child);
         (void)xtc_exit_self(1);
