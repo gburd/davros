@@ -532,46 +532,55 @@ typedef struct {
     MatmulQ4KX8TokensArgs m;
     uint8_t *scratch;        /* one tn_q4k_amx_scratch_bytes slice per participant */
     size_t   scratch_bytes;
+    int      amx;            /* the tile unit runs the 16-token groups */
 } Q4kAmxArgs;
 
-/* Units of 16 rows (two x8 groups) x every token: whole groups of 16
- * tokens on the tile unit, the tokens past them, and a last unit of 8 rows,
- * on the AVX2 kernel (the same bits, q4k_amx.h). */
+/* Tokens from which the multi-token GEMM runs on the AVX-512 VNNI unit
+ * (q4k_amx.h) where AMX does not. */
+#define Q4K_VNNI_MIN_TOKENS 4
+
+/* Units of 16 rows (two x8 groups) x every token: with AMX, whole groups of
+ * 16 tokens on the tile unit; the tokens past them (all of them without
+ * AMX) on the VNNI unit; a last unit of 8 rows on the AVX2 kernel. All
+ * three give the same bits (q4k_amx.h). */
 static void matmul_q4k_x8_amx_task(void *arg, int thread_id, int start, int end) {
     const Q4kAmxArgs *a = (const Q4kAmxArgs *)arg;
     const MatmulQ4KX8TokensArgs *m = &a->m;
-    const int tg = m->n_tokens / 16, groups = m->d / 8;
+    const int tg = a->amx ? m->n_tokens / 16 : 0, groups = m->d / 8;
     void *scratch = a->scratch + (size_t)thread_id * a->scratch_bytes;
-    tn_q8_0_amx_begin();
+    if (a->amx) tn_q8_0_amx_begin();
     for (int u = start; u < end; u++) {
         const int g = 2 * u;
         const TnQ4KX8Block *g0 = m->repacked + (size_t)g * m->n_blocks;
         if (g + 1 < groups) {
-            tn_q4k_amx_unit(g0, g0 + m->n_blocks, m->n_blocks, m->acts, tg, m->out + (size_t)g * 8,
-                            (size_t)m->d, scratch);
-            for (int h = 0; h < 2 && 16 * tg < m->n_tokens; h++)
-                gemm8_q4k_x8_q8k_tokens(m->out + (size_t)16 * tg * m->d + (size_t)(g + h) * 8,
-                                        (size_t)m->d, m->acts + (size_t)16 * tg * m->n_blocks,
-                                        (size_t)m->n_blocks, g0 + (size_t)h * m->n_blocks,
-                                        m->n_blocks, m->n_tokens - 16 * tg);
+            if (tg)
+                tn_q4k_amx_unit(g0, g0 + m->n_blocks, m->n_blocks, m->acts, tg,
+                                m->out + (size_t)g * 8, (size_t)m->d, scratch);
+            if (16 * tg < m->n_tokens)
+                tn_q4k_vnni_unit(g0, g0 + m->n_blocks, m->n_blocks,
+                                 m->acts + (size_t)16 * tg * m->n_blocks, m->n_tokens - 16 * tg,
+                                 m->out + (size_t)16 * tg * m->d + (size_t)g * 8, (size_t)m->d,
+                                 scratch);
         } else {
             gemm8_q4k_x8_q8k_tokens(m->out + (size_t)g * 8, (size_t)m->d, m->acts,
                                     (size_t)m->n_blocks, g0, m->n_blocks, m->n_tokens);
         }
     }
-    tn_q8_0_amx_end();
+    if (a->amx) tn_q8_0_amx_end();
 }
 
-/* The AMX run of a multi-token GEMM, or 0 when it does not apply (no AMX,
- * fewer than Q4K_AMX_MIN_TOKENS tokens, no scratch): the caller runs AVX2. */
+/* The AMX and AVX-512 VNNI run of a multi-token GEMM, or 0 when it does not
+ * apply (neither unit runs here, too few tokens, no scratch): the caller
+ * runs AVX2. */
 static int q4k_x8_amx_run(const MatmulQ4KX8TokensArgs *m, ThreadPool *tp) {
     static TN_THREAD_LOCAL TnThreadBuf s_scratch;
-    if (m->n_tokens < Q4K_AMX_MIN_TOKENS || !tn_q8_0_amx_ok()) return 0;
+    const int amx = m->n_tokens >= Q4K_AMX_MIN_TOKENS && tn_q8_0_amx_ok();
+    if (!amx && (m->n_tokens < Q4K_VNNI_MIN_TOKENS || !tn_q4k_vnni_unit_ok())) return 0;
     const int threads = tp && tp->num_threads > 1 ? tp->num_threads : 1;
     const size_t per = (tn_q4k_amx_scratch_bytes(m->n_blocks) + 63) / 64 * 64;
     uint8_t *scratch = (uint8_t *)tn_thread_buf(&s_scratch, per * (size_t)threads);
     if (!scratch) return 0;
-    Q4kAmxArgs a = { *m, scratch, per };
+    Q4kAmxArgs a = { *m, scratch, per, amx };
     const int units = (m->d / 8 + 1) / 2;
     if (!tp) matmul_q4k_x8_amx_task(&a, 0, 0, units);
     else threadpool_dispatch_chunked(tp, matmul_q4k_x8_amx_task, &a, units, 1);

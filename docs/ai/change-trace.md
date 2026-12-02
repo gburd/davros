@@ -276,6 +276,28 @@
   src/transformer/attention.c, Makefile, CMakeLists.txt, tests/test_batched_matmul.c,
   tests/test_forward_batch.c.
 
+### 2026-12-02: AVX-512 VNNI Q4_K prompt unit (wip/w8-cpuk, ROADMAP 3.2)
+
+- What: `tn_q4k_vnni_unit` (math/q4k_amx.c, include/math/q4k_amx.h): the AMX Q4_K unit's
+  work (16 rows of Q4K_X8, every token) on AVX-512 VNNI. It decodes the B tiles into the same
+  scratch, sums each sub-block by vpdpbusd (unsigned weights 0..15 against signed activations,
+  exact int32, so the tile's sums) into the AMX C layout, and runs the AMX unit's
+  `finish_block` float steps for up to 16 tokens at a time, so every row has the tile unit's
+  bits, which are the AVX2 kernel's. `q4k_x8_amx_run` (math/matmul_q4k_x8.c) takes it from
+  4 tokens where AMX does not run (`Q4K_VNNI_MIN_TOKENS`), and for the tokens past AMX's
+  last full group of 16. Built where the AMX unit is (Linux x86-64, gcc 11+ or clang 12+);
+  runs where `tn_q4k_vnni_unit_ok()` (AVX-512 F/BW/VL/VNNI per `tn_isa_cpu`).
+- Why: an AVX-512 VNNI host without AMX (Ice Lake, Cascade Lake, Zen 4) ran Q4_K prompt GEMMs
+  on the AVX2 maddubs kernel (ROADMAP 3.2 "the AVX-512 VNNI Q4_K tile").
+- Measured: bench_pp c7i (Xeon 8488C) cpus 0-7, 8 threads, 6 interleaved rounds,
+  SmolLM2-1.7B Q4_K_M: `DAVROS_AMX=0` pp512 chunk 128 238.0 -> 392.1 tok/s, chunk 512 221.3
+  -> 358.3, pp256 chunk 8 193.3 -> 226.4; AMX on, chunk 20 (16 on AMX, 4 on the tail)
+  289.9 -> 292.9 (within noise); decode level; one logits hash per case.
+- Not covered: Windows and macOS builds (the AMX unit's build guard); AVX-VNNI (256-bit,
+  Alder Lake and later clients) keeps the AVX2 kernel (row 4-20).
+- Affected: src/math/q4k_amx.c, include/math/q4k_amx.h, src/math/matmul_q4k_x8.c,
+  tests/test_q4k_batch_tokens.c.
+
 ### 2026-12-02: shared-decode VNNI Q4_K multi dot (wip/w8-cpuk, ROADMAP 3.1)
 
 - What: `dot_q4k_row_q8k_vnni_multi` (math/matmul_q4k.c): one Q4_K row against up to 8

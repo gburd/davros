@@ -33,4 +33,15 @@ void tn_q4k_amx_unit(const TnQ4KX8Block *g0, const TnQ4KX8Block *g1, int nb,
                      const TnQ8KActBlock *acts, int n_groups, float *out, size_t out_stride,
                      void *scratch);
 
+/* The same unit on AVX-512 VNNI (2026-12-02), for CPUs without AMX and for
+ * the tokens past the AMX groups: n_tokens tokens of any count, the tile
+ * unit's B layout, int32 sums by vpdpbusd (exact, so the tile unit's) and
+ * its float steps, so the same bits. Same scratch. Runs where
+ * tn_q4k_vnni_unit_ok() (AVX-512 F, BW, VL and VNNI, as tn_isa_cpu() sees
+ * them); a stub elsewhere. */
+int tn_q4k_vnni_unit_ok(void);
+void tn_q4k_vnni_unit(const TnQ4KX8Block *g0, const TnQ4KX8Block *g1, int nb,
+                      const TnQ8KActBlock *acts, int n_tokens, float *out, size_t out_stride,
+                      void *scratch);
+
 #endif /* TN_Q4K_AMX_H */

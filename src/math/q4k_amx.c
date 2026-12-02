@@ -10,6 +10,7 @@
  */
 #include "math/q4k_amx.h"
 #include "math/q8_0_amx.h"
+#include "core/isa_check.h"
 
 #include <stdint.h>
 #include <string.h>
@@ -19,6 +20,10 @@
 #  define Q4K_AMX 1
 #  define AMX_TARGET \
     __attribute__((target("amx-tile,amx-int8,avx512f,avx512bw,avx512vl,avx2,fma,f16c")))
+/* The VNNI unit inlines the AMX unit's decode and float steps: a superset
+ * of their target, though it runs no tile instruction. */
+#  define VNNI_TARGET __attribute__((target( \
+    "amx-tile,amx-int8,avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma,f16c")))
 #  include <immintrin.h>
 #else
 #  define Q4K_AMX 0
@@ -145,15 +150,15 @@ AMX_TARGET static void issue_block(const Q4kAmxScratch *s, int b, const TnQ8KAct
     }
 }
 
-/* Block b's float steps for the 16 tokens of a0, from its C buffer. */
+/* Block b's float steps for the nt <= 16 tokens of a0, from its C buffer. */
 AMX_TARGET static void finish_block(const Q4kAmxScratch *s, int b, const TnQ8KActBlock *a0,
-                                    size_t a_stride_blocks, const int32_t *c) {
+                                    size_t a_stride_blocks, const int32_t *c, int nt) {
     __m512i vsc[SUBS], vmn[4];
     for (int i = 0; i < SUBS; i++) vsc[i] = _mm512_load_si512(s->sc + ((size_t)b * SUBS + i) * 16);
     for (int j = 0; j < 4; j++) vmn[j] = _mm512_load_si512(s->mn + ((size_t)b * 4 + j) * 16);
     const __m512 vdw = _mm512_load_ps(s->dw + (size_t)b * 16);
     const __m512 vdm = _mm512_load_ps(s->dm + (size_t)b * 16);
-    for (int t = 0; t < 16; t++) {
+    for (int t = 0; t < nt; t++) {
         const TnQ8KActBlock *a = a0 + (size_t)t * a_stride_blocks + b;
         /* The row's int32 sum: each sub-block's product times its scale. */
         __m512i is = _mm512_mullo_epi32(_mm512_load_si512(c + t * 16), vsc[0]);
@@ -196,7 +201,7 @@ AMX_TARGET void tn_q4k_amx_unit(const TnQ4KX8Block *g0, const TnQ4KX8Block *g1, 
             int32_t *cur = s.c + (size_t)(b & 1) * SUBS * 256;
             if (b + 1 < nb)
                 issue_block(&s, b + 1, a0, astride, s.c + (size_t)((b + 1) & 1) * SUBS * 256);
-            finish_block(&s, b, a0, (size_t)nb, cur);
+            finish_block(&s, b, a0, (size_t)nb, cur, 16);
         }
         float *o = out + (size_t)grp * 16 * out_stride;
         for (int t = 0; t < 16; t++)
@@ -206,7 +211,67 @@ AMX_TARGET void tn_q4k_amx_unit(const TnQ4KX8Block *g0, const TnQ4KX8Block *g1, 
     }
 }
 
+int tn_q4k_vnni_unit_ok(void) {
+    const uint32_t need = TN_ISA_AVX2 | TN_ISA_FMA | TN_ISA_F16C | TN_ISA_AVX512F |
+                          TN_ISA_AVX512BW | TN_ISA_AVX512VL | TN_ISA_AVX512VNNI;
+    return (tn_isa_cpu() & need) == need;
+}
+
+/* Block b's 8 sub-block products for nt <= 16 tokens into C buffer c, in
+ * the AMX unit's layout ([8][16][16]): per B-tile line k, the 16 rows' four
+ * weights of elements 4k .. 4k + 3 (unsigned, 0 .. 15) against the token's
+ * four activations there, by vpdpbusd. The int32 sums are exact, so they
+ * are the tile unit's. */
+VNNI_TARGET static void vnni_block(const Q4kAmxScratch *s, int b, const TnQ8KActBlock *a0,
+                                   size_t a_stride_blocks, int nt, int32_t *c) {
+    const uint8_t *bt = s->bt + (size_t)b * SUBS * BT_BYTES;
+    for (int i = 0; i < SUBS; i++) {
+        __m512i w[8];
+        for (int k = 0; k < 8; k++) w[k] = _mm512_loadu_si512(bt + (size_t)i * BT_BYTES + k * 64);
+        for (int t = 0; t < nt; t++) {
+            const int8_t *aq = a0[(size_t)t * a_stride_blocks + b].qs + 32 * i;
+            __m512i acc = _mm512_setzero_si512();
+            for (int k = 0; k < 8; k++) {
+                int32_t v;
+                memcpy(&v, aq + 4 * k, 4);
+                acc = _mm512_dpbusd_epi32(acc, w[k], _mm512_set1_epi32(v));
+            }
+            _mm512_store_si512(c + (size_t)i * 256 + t * 16, acc);
+        }
+    }
+}
+
+VNNI_TARGET void tn_q4k_vnni_unit(const TnQ4KX8Block *g0, const TnQ4KX8Block *g1, int nb,
+                                  const TnQ8KActBlock *acts, int n_tokens, float *out,
+                                  size_t out_stride, void *scratch) {
+    const Q4kAmxScratch s = scratch_parts(scratch, nb);
+    unit_decode(g0, g1, nb, &s);
+    for (int t0 = 0; t0 < n_tokens; t0 += 16) {
+        const int nt = n_tokens - t0 < 16 ? n_tokens - t0 : 16;
+        const TnQ8KActBlock *a0 = acts + (size_t)t0 * nb;
+        for (int k = 0; k < 16 * nt; k++) { s.acc[k] = 0.0f; s.accm[k] = 0.0f; }
+        for (int b = 0; b < nb; b++) {
+            vnni_block(&s, b, a0, (size_t)nb, nt, s.c);
+            finish_block(&s, b, a0, (size_t)nb, s.c, nt);
+        }
+        float *o = out + (size_t)t0 * out_stride;
+        for (int t = 0; t < nt; t++)
+            _mm512_storeu_ps(o + (size_t)t * out_stride,
+                             _mm512_sub_ps(_mm512_load_ps(s.acc + t * 16),
+                                           _mm512_load_ps(s.accm + t * 16)));
+    }
+}
+
 #else  /* no AMX in this build */
+
+int tn_q4k_vnni_unit_ok(void) { return 0; }
+
+void tn_q4k_vnni_unit(const TnQ4KX8Block *g0, const TnQ4KX8Block *g1, int nb,
+                      const TnQ8KActBlock *acts, int n_tokens, float *out, size_t out_stride,
+                      void *scratch) {
+    (void)g0; (void)g1; (void)nb; (void)acts; (void)n_tokens; (void)out; (void)out_stride;
+    (void)scratch;
+}
 
 void tn_q4k_amx_unit(const TnQ4KX8Block *g0, const TnQ4KX8Block *g1, int nb,
                      const TnQ8KActBlock *acts, int n_groups, float *out, size_t out_stride,

@@ -3,6 +3,7 @@
  * matmuls over n_tokens activations are bit-identical to per-token calls.
  */
 #include "test_harness.h"
+#include "math/q4k_amx.h"
 #include "math/matmul_q4k.h"
 #include "math/matmul_q4k_x8.h"
 #include "math/batched_matmul.h"
@@ -108,6 +109,13 @@ static void test_shapes(void) {
     }
     check(3, 40, 37, tp);
     check(2, 32, 16, NULL);
+    /* The AVX-512 VNNI unit (q4k_amx.h) takes the AMX unit's tail of 5
+     * above, and with DAVROS_AMX=0 every shape from 4 tokens: 4 (its
+     * minimum), 21 (a group of 16 and one of 5) and 3 (the AVX2 kernel). */
+    printf("    AVX-512 VNNI unit: %s\n", tn_q4k_vnni_unit_ok() ? "yes" : "no");
+    check(2, 32, 4, tp);
+    check(3, 48, 21, NULL);
+    check(2, 16, 3, NULL);
     threadpool_destroy(tp);
 }
 
