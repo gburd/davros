@@ -206,6 +206,14 @@ static void settle_tie(PlacementCmp *c, int n) {
     if (n >= PLACEMENT_PROBE_MAX && c->won && c->gain - c->need < placement_tie_band(c)) c->won = 0;
 }
 
+int placement_probe_next(int n, const PlacementChoice *c, double extra_s, double budget_s) {
+    if (n < PLACEMENT_PROBE_ROUNDS) return PLACEMENT_PROBE_MORE;
+    if (n >= PLACEMENT_PROBE_MAX ||
+        (!placement_more_rounds(&c->cpu) && !placement_more_rounds(&c->data)))
+        return PLACEMENT_PROBE_DONE;
+    return extra_s >= budget_s ? PLACEMENT_PROBE_CUT : PLACEMENT_PROBE_MORE;
+}
+
 int placement_pick_stable(const PlacementFit *rounds, int n, double margin, PlacementChoice *out) {
     double t[3][64];
     if (n > 64) n = 64;

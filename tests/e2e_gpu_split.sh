@@ -26,7 +26,9 @@
 #     prompt (each request is served whole on one device), and
 #     davros_placement_requests_total counts 8;
 #   - auto on llvmpipe (a GPU much slower than the CPU) serves on the CPU
-#     alone, unless --gpu-layers all is given.
+#     alone, unless --gpu-layers all is given;
+#   - auto's layer split comes from the placement cache on a second start,
+#     and a probe cut by its time budget is not cached.
 # Skips (exit 0) when ./davros has no module or device for E2E_DEVICE.
 # E2E_DEVICE=cuda (2026-11-21) runs the same checks on davros-cuda.so,
 # E2E_DEVICE=hip on davros-hip.so (the same sources); the llvmpipe checks
@@ -290,6 +292,53 @@ if [ -n "$both" ] && ! printf '%s' "$both" | grep -qE '(step|GPU) 0\.0 ms'; then
     pass "placement data: both devices' steps measured at once (${both#*: })"
 else
     fail "placement data: no concurrent step times ($both)"
+fi
+
+# auto's layer split comes from the placement cache on a second start
+# (2026-12-02): with 200 MB free (DAVROS_TEST_FREE_RAM; a device whose
+# memory is host RAM, or the CPU part's room) the model does not fit whole,
+# auto probes the split and its pipeline once and the next start reuses
+# both. Skipped where the device's memory is its own (the pin does not
+# shrink it, and auto keeps the model whole).
+mkdir -p "$TMP/scache"
+DAVROS_CACHE_DIR="$TMP/scache" DAVROS_TEST_FREE_RAM=200000000 \
+    start_server --device "$DEV" --parallel 4 || exit 1
+gl1=$(device)
+stop_server
+if grep -q '^\[placement\] auto: .* split by layers' "$TMP/server.log"; then
+    DAVROS_CACHE_DIR="$TMP/scache" DAVROS_TEST_FREE_RAM=200000000 \
+        start_server --device "$DEV" --parallel 4 || exit 1
+    gl2=$(device)
+    stop_server
+    if [ "$gl1" = "$gl2" ] &&
+       grep -q '^\[placement\] auto: the split from the cache' "$TMP/server.log" &&
+       ! grep -q 'split step ms' "$TMP/server.log"; then
+        pass "auto's layer split from the cache on the second start ($gl2), no probe"
+    else
+        fail "auto's split cache: first '$gl1', second '$gl2',\
+ $(grep -c 'from the cache' "$TMP/server.log") cache lines"
+    fi
+else
+    echo "  (the split cache check skipped: $DEV keeps the model whole with 200 MB of RAM free)"
+fi
+# The extra probe rounds' budget: DAVROS_PLACEMENT_BUDGET_S=0 stops after
+# the first rounds whenever one more was wanted; such a decision is not
+# cached. Whether more were wanted depends on the rounds' noise, so the
+# check is: a cut start leaves the cache empty, an uncut one fills it.
+mkdir -p "$TMP/bcache"
+DAVROS_CACHE_DIR="$TMP/bcache" DAVROS_PLACEMENT_BUDGET_S=0 \
+    start_server --device "$DEV" --parallel 4 || exit 1
+stop_server
+entries=$(ls "$TMP/bcache/placement" 2>/dev/null | wc -l)
+if grep -q 'passed their 0 s budget' "$TMP/server.log"; then
+    if [ "$entries" = 0 ]; then pass "probe budget 0: a tentative decision, not cached"
+    else fail "probe budget 0: cut, yet $entries cache entries"; fi
+elif grep -q '^\[placement\] auto: [0-9]* probe rounds' "$TMP/server.log"; then
+    if [ "$entries" = 1 ]; then pass "probe budget 0: no extra round wanted, the decision cached"
+    else fail "probe budget 0: not cut, $entries cache entries"; fi
+else
+    echo "  (the probe budget check skipped: auto did not probe\
+ ($(grep -m1 '^\[placement\]' "$TMP/server.log")))"
 fi
 
 # auto with a GPU slower than the CPU (2026-11-17): llvmpipe, Vulkan's

@@ -185,6 +185,22 @@ int placement_tie(const PlacementCmp *c);
 /* The most probe rounds a cold start takes (placement_more_rounds). */
 #define PLACEMENT_PROBE_MAX 7
 
+/* How long the rounds after the first PLACEMENT_PROBE_ROUNDS may take, in
+ * seconds (2026-12-02): a round is a fixed number of steps, so on a slow
+ * device seven rounds took 70 to 106 s (SmolLM2-1.7B at 16 requests on a
+ * UHD 630 under load). Past the budget the probe decides on the rounds it
+ * has, and the decision is not cached (the next start probes again). */
+#define PLACEMENT_PROBE_BUDGET_S 10.0
+
+/* After n probe rounds with decision c (placement_pick_stable over them)
+ * and extra_s seconds spent in the rounds past the first
+ * PLACEMENT_PROBE_ROUNDS: PLACEMENT_PROBE_MORE (another round),
+ * PLACEMENT_PROBE_DONE (c stands), or PLACEMENT_PROBE_CUT (another round
+ * was wanted but the budget is spent: c stands as a tentative decision,
+ * which the caller does not cache). */
+enum { PLACEMENT_PROBE_MORE, PLACEMENT_PROBE_DONE, PLACEMENT_PROBE_CUT };
+int placement_probe_next(int n, const PlacementChoice *c, double extra_s, double budget_s);
+
 /* A device's memory for placement (2026-11-25): its heap's size and what
  * is free on it now (other processes' buffers, a desktop). free 0: not
  * known (the module cannot say), and the size stands in for it. */

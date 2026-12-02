@@ -28,7 +28,8 @@ static void put_str(char *buf, size_t cap, size_t *len, const char *s) {
     *len += n;
 }
 
-uint64_t placement_cache_key(const PlacementKey *k) {
+/* The key's hash with tag put after the backend ("" for plan_fit's). */
+static uint64_t key_hash(const PlacementKey *k, const char *tag) {
     /* Field by field, strings with their NUL, so no two keys concatenate
      * to the same bytes and the struct's padding stays out. */
     char buf[2048];
@@ -45,7 +46,17 @@ uint64_t placement_cache_key(const PlacementKey *k) {
     put_str(buf, sizeof(buf), &len, k->device);
     put_str(buf, sizeof(buf), &len, k->driver);
     put_str(buf, sizeof(buf), &len, k->backend);
+    if (tag[0]) put_str(buf, sizeof(buf), &len, tag);
     return kv_disk_file_id(buf, len, len);
+}
+
+uint64_t placement_cache_key(const PlacementKey *k) { return key_hash(k, ""); }
+
+uint64_t placement_split_key(const PlacementKey *k, const char *gpu_attention) {
+    /* --gpu-attention changes the GPU part's step time (not its bound). */
+    char tag[64];
+    snprintf(tag, sizeof(tag), "split|%s", gpu_attention ? gpu_attention : "");
+    return key_hash(k, tag);
 }
 
 int placement_cache_dir(char *buf, size_t cap) {
@@ -133,6 +144,36 @@ int placement_cache_load(const char *dir, uint64_t key, int slots, PlacementEntr
     /* Another version, another key, a truncated or edited file: a miss, so
      * the caller probes and rewrites it. */
     if (n != 28 || strcmp(got, PLACEMENT_CACHE_TAG) != 0 || k != key || !entry_ok(&x, slots)) return 0;
+    *e = x;
+    return 1;
+}
+
+/* NB: bump when plan_split's or plan_pipeline's measurement or rule
+ * changes: the key holds no davros version, so an old file would be used. */
+#define PLACEMENT_SPLIT_TAG "davros-placement-split 1"
+
+int placement_split_save(const char *dir, uint64_t key, const PlacementSplit *e) {
+    char path[1024], line[128];
+    if (entry_path(path, sizeof(path), dir, key) != 0) return -1;
+    int w = snprintf(line, sizeof(line), "%s %016" PRIx64 " %d %d\n", PLACEMENT_SPLIT_TAG, key,
+                     e->gpu_layers, e->pipe_min);
+    if (w < 0 || (size_t)w >= sizeof(line)) return -1;
+    return davros_file_replace(path, line, (size_t)w);
+}
+
+int placement_split_load(const char *dir, uint64_t key, int n_layers, PlacementSplit *e) {
+    char path[1024], *text = NULL;
+    if (entry_path(path, sizeof(path), dir, key) != 0) return 0;
+    if (davros_file_read(path, 512, &text, NULL) != 0) return 0;
+    char tag[32] = "", ver[8] = "", got[48];
+    uint64_t k = 0;
+    PlacementSplit x = { 0, -1 };
+    int n = sscanf(text, "%31s %7s %" SCNx64 " %d %d", tag, ver, &k, &x.gpu_layers, &x.pipe_min);
+    free(text);
+    snprintf(got, sizeof(got), "%s %s", tag, ver);
+    if (n != 5 || strcmp(got, PLACEMENT_SPLIT_TAG) != 0 || k != key || x.gpu_layers < 1 ||
+        x.gpu_layers >= n_layers || x.pipe_min < 0 || x.pipe_min > PLACEMENT_SPLIT_PIPE_MAX)
+        return 0;
     *e = x;
     return 1;
 }

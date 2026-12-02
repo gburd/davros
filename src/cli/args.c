@@ -177,8 +177,10 @@ void print_usage(const char *prog_name) {
     printf("                      (each device holds the whole model and serves its own\n");
     printf("                      requests), layers (the split as a pipeline: two groups\n");
     printf("                      of requests, one per device with a --device list).\n");
-    printf("                      auto's choice for a model that fits is cached per model,\n");
-    printf("                      host and --parallel ($XDG_CACHE_HOME/davros/placement).\n");
+    printf("                      auto's choice (and its layer split for a model that does\n");
+    printf("                      not fit) is cached per model, host and --parallel\n");
+    printf("                      ($XDG_CACHE_HOME/davros/placement); probe rounds past the\n");
+    printf("                      first three stop after 10 s and that choice is not cached.\n");
     printf("                      A --device list: single, layers or auto (the pipeline\n");
     printf("                      from the request count the probe says it pays at).\n");
     printf("  --tensor-parallel <n> With a --device list of CUDA GPUs: split each layer's\n");

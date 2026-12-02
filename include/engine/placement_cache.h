@@ -68,4 +68,26 @@ int placement_cache_load(const char *dir, uint64_t key, int slots, PlacementEntr
 /* Writes the entry for key (temp file and rename). 0 or -1. */
 int placement_cache_save(const char *dir, uint64_t key, const PlacementEntry *e);
 
+/* auto's layer split for a model that does not fit the GPU (2026-12-02):
+ * the GPU's layer count (plan_split) and the request count from which the
+ * pipeline pays (plan_pipeline; 0: never), cached under its own key (the
+ * PlacementKey's, with "split" and --gpu-attention after the backend) in a
+ * file of its own:
+ *   davros-placement-split 1 <key> <gpu_layers> <pipe_min>
+ * A cached split skips both probes, about a second each on floki's RTX
+ * and tens of seconds on a UHD 630. */
+typedef struct {
+    int gpu_layers;   /* 1 .. the model's layers - 1 */
+    int pipe_min;     /* ctx->pipe_min_jobs: 0 (never) or a request count */
+} PlacementSplit;
+
+/* gpu_attention: --gpu-attention ("head", "gqa" or NULL), in the key. */
+uint64_t placement_split_key(const PlacementKey *k, const char *gpu_attention);
+/* 1 with *e filled when dir holds a well-formed split for key (gpu_layers
+ * in 1..n_layers - 1, pipe_min in 0..PLACEMENT_SPLIT_PIPE_MAX), else 0.
+ * pipe_min may exceed --parallel: plan_pipeline probes up to 16 rows. */
+#define PLACEMENT_SPLIT_PIPE_MAX 1024
+int placement_split_load(const char *dir, uint64_t key, int n_layers, PlacementSplit *e);
+int placement_split_save(const char *dir, uint64_t key, const PlacementSplit *e);
+
 #endif /* DAVROS_ENGINE_PLACEMENT_CACHE_H */

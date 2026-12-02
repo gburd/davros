@@ -307,10 +307,12 @@ static PlacementFit noisy_round(unsigned *seed, const double t[4], double noise,
  * noise of the bar. Each round's timings are t scaled by noise, and with
  * probability hit / 100 the CPU's are slower by 1-5x (another process's
  * burst during the round). Returns the pick; *rounds gets the count. */
-static int probe_loop(unsigned *seed, const double t[4], double noise, int hit, int slots, int *rounds) {
+static int probe_loop_budget(unsigned *seed, const double t[4], double noise, int hit, int slots,
+                             int *rounds, double round_s, double budget_s, int *cut) {
     PlacementFit r[PLACEMENT_PROBE_MAX];
     PlacementChoice c;
     int n = 0;
+    *cut = 0;
     for (;;) {
         r[n] = noisy_round(seed, t, noise, slots);
         *seed = *seed * 1103515245u + 12345u;
@@ -322,11 +324,20 @@ static int probe_loop(unsigned *seed, const double t[4], double noise, int hit, 
         n++;
         if (n < PLACEMENT_PROBE_ROUNDS) continue;
         (void)placement_pick_stable(r, n, PLACEMENT_DATA_MARGIN, &c);
-        if (n == PLACEMENT_PROBE_MAX || (!placement_more_rounds(&c.cpu) && !placement_more_rounds(&c.data)))
-            break;
+        int next = placement_probe_next(n, &c, (n - PLACEMENT_PROBE_ROUNDS) * round_s, budget_s);
+        if (next == PLACEMENT_PROBE_CUT) *cut = 1;
+        if (next != PLACEMENT_PROBE_MORE) break;
     }
     if (rounds) *rounds = n;
     return c.pick;
+}
+
+/* probe_loop with rounds that take no time: never cut by the budget. */
+static int probe_loop(unsigned *seed, const double t[4], double noise, int hit, int slots,
+                      int *rounds) {
+    int cut;
+    return probe_loop_budget(seed, t, noise, hit, slots, rounds, 0.0, PLACEMENT_PROBE_BUDGET_S,
+                             &cut);
 }
 
 /* ROADMAP 3.18: auto's choice must not move with probe noise. 1000 starts
@@ -392,6 +403,27 @@ static void test_pick_stable_noise(void) {
     printf("  clear gain, CPU bursts in 1 of 3 rounds: data %d GPU %d of 1000, %.2f extra rounds a start\n",
            clear_n[PLACEMENT_DATA], clear_n[PLACEMENT_GPU], extra / 1000.0);
     TEST_ASSERT(clear_n[PLACEMENT_DATA] >= 950, "CPU bursts: data on at least 95% of starts");
+
+    /* The extra rounds' time budget (PLACEMENT_PROBE_BUDGET_S): the same
+     * clear gain with CPU bursts (3.3 extra rounds a start above), rounds
+     * of 11 s each (the UHD 630's 1.7B at 16 requests: 78 s for 7). A start
+     * stops after one extra round (11 s > 10 s) and says its decision is
+     * tentative; data still wins on most starts. */
+    int cut_n = 0, cut_data = 0, most = 0;
+    for (int s = 0; s < 1000; s++) {
+        int rounds = 0, cut = 0;
+        int pick = probe_loop_budget(&seed, clear, 0.06, 33, 16, &rounds, 11.0,
+                                     PLACEMENT_PROBE_BUDGET_S, &cut);
+        cut_n += cut;
+        cut_data += pick == PLACEMENT_DATA;
+        if (rounds > most) most = rounds;
+    }
+    printf("  the same in 11 s rounds: %d of 1000 starts cut by the budget, at most %d "
+           "rounds, data %d\n", cut_n, most, cut_data);
+    TEST_ASSERT(most <= PLACEMENT_PROBE_ROUNDS + 1,
+                "11 s rounds: at most one round past the first");
+    TEST_ASSERT(cut_n > 0, "the budget cut some starts");
+    TEST_ASSERT(cut_data >= 900, "with the budget, data on at least 90% of starts");
 }
 
 /* The stable rule's comparisons on exact numbers. */
@@ -610,6 +642,37 @@ static void test_cache(void) {
     FILE *f = fopen(path, "w");
     if (f) { fputs("davros-placement 3 00000000 0 1\n", f); fclose(f); }
     TEST_ASSERT(placement_cache_load(got_dir, key, 4, &back) == 0, "a truncated file: a miss");
+    remove(path);
+
+    /* The layer split's entry: its own key and file beside plan_fit's,
+     * the layer count and pipeline request count back as saved, and a
+     * count out of range a miss. */
+    uint64_t sk = placement_split_key(&k, NULL);
+    TEST_ASSERT(sk != key, "the split's key is not the decision's");
+    o = k; o.gpu_layers = 20;
+    TEST_ASSERT(placement_split_key(&o, NULL) != sk, "another GPU layer bound: another split key");
+    TEST_ASSERT(placement_split_key(&k, "gqa") != sk && placement_split_key(&k, "gqa") !=
+                    placement_split_key(&k, "head"),
+                "another --gpu-attention: another split key");
+    PlacementSplit sp = { 19, 3 }, sb = { 0, 0 };
+    snprintf(path, sizeof(path), "%s/%016llx", got_dir, (unsigned long long)sk);
+    remove(path);
+    TEST_ASSERT(placement_split_load(got_dir, sk, 28, &sb) == 0, "no split saved: a miss");
+    TEST_ASSERT(placement_split_save(got_dir, sk, &sp) == 0, "split saved");
+    TEST_ASSERT(placement_split_load(got_dir, sk, 28, &sb) == 1 && sb.gpu_layers == 19 &&
+                    sb.pipe_min == 3,
+                "the split comes back: 19 layers, the pipeline from 3 requests");
+    TEST_ASSERT(placement_cache_load(got_dir, sk, 4, &back) == 0,
+                "a split's file is not a decision");
+    TEST_ASSERT(placement_split_load(got_dir, sk, 19, &sb) == 0,
+                "19 GPU layers of a 19-layer model: not a split, a miss");
+    FILE *sf = fopen(path, "w");
+    if (sf) { fputs("davros-placement-split 1 0 19 -1\n", sf); fclose(sf); }
+    TEST_ASSERT(placement_split_load(got_dir, sk, 28, &sb) == 0, "another key's line: a miss");
+    PlacementSplit neg = { 19, -1 };
+    TEST_ASSERT(placement_split_save(got_dir, sk, &neg) == 0 &&
+                    placement_split_load(got_dir, sk, 28, &sb) == 0,
+                "a negative pipeline count: a miss");
     remove(path);
     unsetenv("DAVROS_CACHE_DIR");
 }

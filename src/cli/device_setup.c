@@ -421,6 +421,11 @@ typedef struct {
     int auto_fit;              /* auto, the model fits the GPU: the GPU, the CPU or both (plan_fit) */
     int auto_pipe;             /* auto split: keep the pipeline only if it pays */
     const MoEConfig *mc;       /* the model's, for every DvPartSpec */
+    /* auto's split from the placement cache: the cached pipeline request
+     * count (0 never), or -1 when the split was probed (split_key: where
+     * to save it, 0 none). */
+    int pipe_cached;
+    uint64_t split_key;
 } PartPlan;
 
 /* One probe round of plan_fit: the GPU part gp and the CPU probe part cp
@@ -453,8 +458,11 @@ static int probe_round(const DvBackendOps *ops, DvPart *gp, int gs, DvPart *cp, 
     return 0;
 }
 
-/* The placement cache's key for this start (engine/placement_cache.h). */
-static uint64_t fit_key(const DvBackendOps *ops, DvDevice *gd, const DeviceSetupOptions *o) {
+/* The placement cache's key for this start (engine/placement_cache.h):
+ * plan_fit's decision, or with split the layer split's (gpu_layers then
+ * the GPU's layer bound). */
+static uint64_t fit_key(const DvBackendOps *ops, DvDevice *gd, const DeviceSetupOptions *o,
+                        int gpu_layers, int split) {
     char cpu[256], model[128], driver[512];
     tn_bw_cache_cpu_model(model, sizeof(model));
     const TnHardwareProfile *hw = tn_hardware_profile_get();
@@ -463,8 +471,8 @@ static uint64_t fit_key(const DvBackendOps *ops, DvDevice *gd, const DeviceSetup
              hw ? (int)hw->classifier_fmt : -1);
     dv_device_driver(ops, gd, driver, sizeof(driver));
     PlacementKey k = { o->model_id, cpu, ops->device_name(gd), driver, ops->name, o->threads, o->slots,
-                       o->rows, o->gpu_layers };
-    return placement_cache_key(&k);
+                       o->rows, gpu_layers };
+    return split ? placement_split_key(&k, o->gpu_attention) : placement_cache_key(&k);
 }
 
 /* Each step time at its least over the rounds into e, and each drag as
@@ -485,17 +493,29 @@ static void entry_best(PlacementEntry *e, const double g[][2], const double c[][
     e->drag[1] = both[1] > e->tn[0] ? both[1] / e->tn[0] : 1.0;
 }
 
+/* PLACEMENT_PROBE_BUDGET_S, or DAVROS_PLACEMENT_BUDGET_S (seconds; the
+ * e2e tests set 0 to exercise the cut). */
+static double probe_budget(void) {
+    const char *e = getenv("DAVROS_PLACEMENT_BUDGET_S");
+    char *end = NULL;
+    double v = e && *e ? strtod(e, &end) : -1;
+    return v >= 0 && end && *end == '\0' ? v : PLACEMENT_PROBE_BUDGET_S;
+}
+
 /* plan_fit's measurement: probe rounds with a CPU probe part (the whole
  * model with one slot of 64 positions: review F10, no --parallel slots of
  * KV only to measure), at R rows and at 1, decided by
  * placement_pick_stable. PLACEMENT_PROBE_ROUNDS rounds, then more, up to
  * PLACEMENT_PROBE_MAX, while a comparison that decides the choice sits
  * within its noise of its bar (placement_more_rounds): the CPU against
- * the GPU, and data against the device it is compared with. 0 with *e
- * filled, or -1 with the reason printed (a part or a step failed). */
+ * the GPU, and data against the device it is compared with, and while the
+ * rounds past the first PLACEMENT_PROBE_ROUNDS have taken less than
+ * PLACEMENT_PROBE_BUDGET_S (*cut 1 when the budget stopped the rounds).
+ * 0 with *e filled, or -1 with the reason printed (a part or a step
+ * failed). */
 static int probe_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const TransformerWeights *w,
                      const MoEConfig *mc, const DeviceSetupOptions *o, int rows, int data_no_room,
-                     PlacementEntry *e) {
+                     PlacementEntry *e, int *cut) {
     const DvBackendOps *cpu = dv_backend_cpu(), *ops = ctx->part_ops[0];
     char err[256] = "";
     DvPartSpec spec = { 0, cfg->n_layers, 1, 64, rows, mc, NULL };
@@ -503,7 +523,9 @@ static int probe_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const Tra
     PlacementFit f[PLACEMENT_PROBE_MAX];
     double g[PLACEMENT_PROBE_MAX][2], c[PLACEMENT_PROBE_MAX][2];
     int n = 0, failed = !cp;
+    double extra_from = 0;
     memset(e, 0, sizeof(*e));
+    *cut = 0;
     while (!failed && n < PLACEMENT_PROBE_MAX) {
         PlacementFit r = { o->slots, o->gpu_layers == GPU_LAYERS_UNSET, { 0, 0 }, { 0, 0 }, 1.0, 1.0,
                            data_no_room };
@@ -517,8 +539,16 @@ static int probe_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const Tra
                c[n][0] * 1e3, c[n][1] * 1e3, r.drag_gpu, r.drag_cpu);
         n++;
         if (n < PLACEMENT_PROBE_ROUNDS) continue;
+        if (n == PLACEMENT_PROBE_ROUNDS) extra_from = secs_now();
         (void)placement_pick_stable(f, n, PLACEMENT_DATA_MARGIN, &e->choice);
-        if (!placement_more_rounds(&e->choice.cpu) && !placement_more_rounds(&e->choice.data)) break;
+        int next = placement_probe_next(n, &e->choice, secs_now() - extra_from, probe_budget());
+        if (next == PLACEMENT_PROBE_DONE) break;
+        if (next == PLACEMENT_PROBE_CUT) {
+            *cut = 1;
+            printf("[placement] auto: the extra probe rounds passed their %.0f s budget after %d "
+                   "rounds: a tentative decision, not cached\n", probe_budget(), n);
+            break;
+        }
     }
     if (cp) cpu->part_free(cp);
     if (failed) {
@@ -591,17 +621,18 @@ static int plan_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const Tran
                "positions, %.2f GB of RAM is free\n", need / 1e9, o->slots, room / 1e9);
     char dir[1024];
     int have_dir = o->model_id != 0 && placement_cache_dir(dir, sizeof(dir)) == 0;
-    uint64_t key = have_dir ? fit_key(ops, ctx->part_dev[0], o) : 0;
+    uint64_t key = have_dir ? fit_key(ops, ctx->part_dev[0], o, o->gpu_layers, 0) : 0;
     PlacementEntry e;
     double t0 = secs_now();
-    int cached = have_dir && !o->reprobe && placement_cache_load(dir, key, o->slots, &e);
-    if (!cached && probe_fit(ctx, cd, cfg, w, mc, o, rows, data_no_room, &e) != 0) return PLACEMENT_GPU;
+    int cached = have_dir && !o->reprobe && placement_cache_load(dir, key, o->slots, &e), cut = 0;
+    if (!cached && probe_fit(ctx, cd, cfg, w, mc, o, rows, data_no_room, &e, &cut) != 0)
+        return PLACEMENT_GPU;
     double probe_ms = cached ? 0 : (secs_now() - t0) * 1e3;
     /* A probe that left data out for want of RAM never compared it, so its
      * choice must not stand for a start with the RAM back. */
     if (!cached && have_dir && data_no_room)
         printf("[placement] auto: not cached: data was left out for RAM, so the next start probes again\n");
-    else if (!cached && have_dir && placement_cache_save(dir, key, &e) != 0)
+    else if (!cached && have_dir && !cut && placement_cache_save(dir, key, &e) != 0)
         fprintf(stderr, "Warning: [placement] auto: could not write the decision to %s\n", dir);
     PlacementChoice *ch = &e.choice;
     if (cached && data_no_room && ch->pick == PLACEMENT_DATA) {
@@ -677,8 +708,9 @@ static int add_cpu_route(ApiContext *ctx, DvDevice *cd, Config *cfg, const Trans
 /* auto, a split: from how many active requests does the two-group
  * pipeline beat running the parts one after the other? Probes both parts
  * at 1, 2, 4, ... rows (up to `rows`) and sets ctx->pipe_min_jobs
- * (placement_pipe_min, 3% margin); never: single. */
-static void plan_pipeline(ApiContext *ctx, const Config *cfg, int rows) {
+ * (placement_pipe_min, 3% margin); never: single. -1 when a probe step
+ * failed (and single), else 0. */
+static int plan_pipeline(ApiContext *ctx, const Config *cfg, int rows) {
     int r[8], n = 0;
     double c[8], g[8];
     char line[512];
@@ -702,6 +734,26 @@ static void plan_pipeline(ApiContext *ctx, const Config *cfg, int rows) {
     else printf("the pipeline never pays: single (one part after the other)\n");
     ctx->pipe_min_jobs = min;
     if (!min) ctx->placement = "single";
+    return failed ? -1 : 0;
+}
+
+/* auto's pipeline decision for its split: from the placement cache when
+ * plan_split's lookup found one (pp->pipe_cached >= 0), else measured
+ * (plan_pipeline) and saved with the layer count. */
+static void split_pipeline(ApiContext *ctx, const Config *cfg, const PartPlan *pp, int rows) {
+    char dir[1024];
+    if (pp->pipe_cached >= 0) {
+        ctx->pipe_min_jobs = pp->pipe_cached;
+        if (!pp->pipe_cached) ctx->placement = "single";
+        printf("[placement] auto: the pipeline from the cache: %s\n", pp->pipe_cached
+               ? "layers" : "single (one part after the other)");
+        return;
+    }
+    int failed = plan_pipeline(ctx, cfg, rows) != 0;
+    PlacementSplit e = { pp->gl, ctx->pipe_min_jobs };
+    if (pp->split_key && !failed && placement_cache_dir(dir, sizeof(dir)) == 0 &&
+        placement_split_save(dir, pp->split_key, &e) != 0)
+        fprintf(stderr, "Warning: [placement] auto: could not write the split to %s\n", dir);
 }
 
 /* auto's split probe: a probe part on each device (one slot, `rows` rows
@@ -749,7 +801,7 @@ static int probe_split(const PartPlan *pp, const DvBackendOps *cpu, const Config
  * (placement_pick_layers_at). A probe that fails: g_max.
  * shortcut: one probe at the full load; a split re-picked as the load
  * changes needs its KV moved between devices (ROADMAP 5.4). */
-static int plan_split(const PartPlan *pp, const DvBackendOps *cpu, const Config *cfg,
+static int plan_split(PartPlan *pp, const DvBackendOps *cpu, const Config *cfg,
                       const TransformerWeights *w, int rows, int slots) {
     int g_max = pp->gl;
     int n = cfg->n_layers, a = g_max / 4 > 0 ? g_max / 4 : 1, b = g_max / 2 > a ? g_max / 2 : a + 1;
@@ -761,6 +813,7 @@ static int plan_split(const PartPlan *pp, const DvBackendOps *cpu, const Config 
     if (np == 0) {
         fprintf(stderr, "Warning: [placement] auto: could not probe the layer split (%s); %d layers on "
                 "the GPU\n", err[0] ? err : "a probe step failed", g_max);
+        pp->split_key = 0;   /* nothing measured: nothing to cache */
         return g_max;
     }
     PlacementLayers pl = { n, g_max, { 0, 0 }, { 0, 0 } };
@@ -933,7 +986,8 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     } else if (data) {
         probe_drag(ctx, cfg, probe_rows);
     }
-    else if (pp.auto_pipe && ctx->n_parts == 2 && o->slots > 1) plan_pipeline(ctx, cfg, probe_rows);
+    else if (pp.auto_pipe && ctx->n_parts == 2 && o->slots > 1) split_pipeline(ctx, cfg, &pp,
+                                                                               probe_rows);
     data = strcmp(ctx->placement, "data") == 0;
     int g = ctx->n_parts - 1;
     ctx->gpu_ops = ops;
@@ -1428,6 +1482,37 @@ static int moe_split_wanted(const DvBackendOps *ops, DvDevice *gd, const Config 
     return 1;
 }
 
+/* auto's layer count for a split: from the placement cache (the split's
+ * key: fit_key's fields with the GPU's layer bound in gpu_layers) unless
+ * --placement-reprobe, else plan_split, whose result split_pipeline saves
+ * with the pipeline decision. A cached count above what fits now (less
+ * free memory) is not used. */
+static int split_cached(PartPlan *pp, const DvBackendOps *cpu, const Config *cfg,
+                        const TransformerWeights *w, const DeviceSetupOptions *o) {
+    char dir[1024];
+    PlacementSplit e;
+    int have_dir = o->model_id != 0 && placement_cache_dir(dir, sizeof(dir)) == 0;
+    /* The VRAM bound is in the key: another bound, another split. */
+    if (have_dir) pp->split_key = fit_key(pp->ops, pp->gd, o, pp->gl, 1);
+    if (have_dir && !o->reprobe &&
+        placement_split_load(dir, pp->split_key, cfg->n_layers, &e) &&
+        e.gpu_layers <= pp->gl) {
+        printf("[placement] auto: the split from the cache (%s/%016llx; --placement-reprobe "
+               "measures again): %d layers on the GPU\n", dir, (unsigned long long)pp->split_key,
+               e.gpu_layers);
+        pp->pipe_cached = e.pipe_min;
+        return e.gpu_layers;
+    }
+    int g = plan_split(pp, cpu, cfg, w, o->rows < 16 ? o->rows : 16, o->slots);
+    /* One request never pipelines (build_parts probes no pipeline), so the
+     * split is complete here. */
+    PlacementSplit one = { g, 0 };
+    if (pp->split_key && o->slots <= 1 && g < cfg->n_layers &&
+        placement_split_save(dir, pp->split_key, &one) != 0)
+        fprintf(stderr, "Warning: [placement] auto: could not write the split to %s\n", dir);
+    return g;
+}
+
 int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                  ThreadPool *tp, int max_seq, const DeviceSetupOptions *o) {
     /* The batch core the parts run in has no remote ranges; the server
@@ -1538,7 +1623,7 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
     /* Step 1: open the GPU and check it can run the model; choose the mode
      * (auto may shrink gl to what fits); open the CPU when a mode needs it. */
     const DvBackendOps *cpu = dv_backend_cpu();
-    PartPlan pp = { ops, NULL, NULL, gl, 0, 0, 0, mc };
+    PartPlan pp = { ops, NULL, NULL, gl, 0, 0, 0, mc, -1, 0 };
     pp.gd = open_checked(ops, index, cfg, w, mc, o->device);
     if (!pp.gd) return -1;
     const char *mode = choose_mode(o, cfg, max_seq, &pp);
@@ -1567,7 +1652,7 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
     }
     int is_auto = !o->placement || strcmp(o->placement, "auto") == 0;
     if (pp.gl < n_layers && is_auto && o->gpu_layers == GPU_LAYERS_UNSET)
-        pp.gl = plan_split(&pp, cpu, cfg, w, o->rows < 16 ? o->rows : 16, o->slots);
+        pp.gl = split_cached(&pp, cpu, cfg, w, o);
     pp.auto_pipe = is_auto && pp.gl < n_layers;
     ctx->placement = mode;
     if (build_parts(ctx, cfg, w, mc, max_seq, o, pp) != 0) return -1;
