@@ -420,10 +420,11 @@ TernaryError transformer_forward_batch(const int *tokens, int pos, int n_tokens,
  * states[k]'s own KV. */
 int transformer_forward_multi_supported(const TransformerWeights *w, const MoEConfig *mc) {
   if (!w || dist_plan_active() || w->q35_is_q2_0_model || w->nemo) return 0;
-  /* Mamba runs its rows per sequence in order (mamba_block_forward_rows);
-   * Qwen3.5's linear attention and the Nemotron-H hybrid stack have no
-   * rows path yet. */
-  if (mc && (mc->has_linear_attn || mc->is_nemotron_h)) return 0;
+  /* Mamba and Qwen3.5's linear attention run their rows per sequence in
+   * order (mamba_block_forward_rows, qwen35_attention_forward_rows); the
+   * Nemotron-H hybrid stack has no rows path yet, and the PrismML Q2_0
+   * Bonsai files no batched head. */
+  if (mc && mc->is_nemotron_h) return 0;
   if (mc && mc->is_ssm && !w->mamba) return 0;
   return 1;
 }

@@ -124,10 +124,10 @@ TernaryError transformer_forward_layers(const int *tokens, const float *x_in,
                                         SpecBatchScratch *sb, const MoEConfig *mc,
                                         ThreadPool *tp, float *logits_out);
 
-/* 1 when transformer_forward_multi() can run this model (generic dense/GQA
- * and Qwen3 QK-norm attention, dense or routed-expert FFN, local), 0 when
- * callers must stay sequential (MLA, linear attention, SSM, Q2_0 Qwen3.5).
- * The states of a QK-norm model come from run_state_alloc_model(). */
+/* 1 when transformer_forward_multi() can run this model (generic dense/GQA,
+ * Qwen3 QK-norm, MLA and Qwen3.5 attention, Mamba, dense or routed-expert
+ * FFN, local), 0 when callers must stay sequential (Nemotron-H, Q2_0
+ * Qwen3.5, --remote-layers). The states come from run_state_alloc_model(). */
 int transformer_forward_multi_supported(const TransformerWeights *w, const MoEConfig *mc);
 
 /* Nemotron-H prompt chunk: tokens at positions pos..pos+n_tokens-1 of the

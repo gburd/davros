@@ -29,6 +29,7 @@
 #include "quant/gguf_write.h"
 #include "cli/model_load.h"
 #include "transformer/generate.h"
+#include "engine/batch_core.h"
 #include <math.h>
 #include "test_harness.h"
 
@@ -1811,6 +1812,61 @@ static void q35_generate(LoadedModel *M, const int *ids, int n, int max_tokens,
                 ignore_piece, NULL);
 }
 
+/* Batched (two slots of a batch core): A (a 200-token prompt) generates
+ * to the state's last position, about 100 steps in, while B (10 tokens,
+ * 120 to generate) still decodes beside it. A ends `length` there and B
+ * gets all its tokens. (2026-12-02 review: with the context left above
+ * the state, A's row past the state failed the whole step, and B with
+ * it.) */
+static void q35_batched_at_the_cap(LoadedModel *M, const int *ids) {
+    static Tokenizer tok;
+    memset(&tok, 0, sizeof(tok));
+    tok.bos_token_id = tok.eos_token_id = -1;
+    static PrefixCache pc;
+    prefix_cache_init(&pc, M->state->max_seq_len);
+    BatchCoreOptions o;
+    memset(&o, 0, sizeof(o));
+    o.n_slots = 2; o.max_batch_rows = 16; o.groups = 1;
+    BatchCore *bc = batch_core_create(&M->config, &M->weights, M->state, &pc, NULL,
+                                      &M->moe_config, &tok, NULL, &o);
+    TEST_ASSERT(bc != NULL, "qwen35 batch core with 2 slots");
+    if (!bc) { prefix_cache_free(&pc); return; }
+    static GenerationParams gp[2];
+    static GenerationStats st[2];
+    static BatchCoreJob jobs[2];
+    static atomic_int ab[2];
+    for (int i = 0; i < 2; i++) {
+        memset(&jobs[i], 0, sizeof(jobs[i]));
+        gen_params_default(&gp[i]);
+        gp[i].prompt_ids = ids;
+        gp[i].n_prompt_ids = i == 0 ? 200 : 10;
+        gp[i].max_tokens = i == 0 ? 1000 : 120;
+        gp[i].ignore_eos = true;
+        gp[i].sampler.temperature = 0.0f;
+        memset(&st[i], 0, sizeof(st[i]));
+        gp[i].stats = &st[i];
+        atomic_store(&ab[i], 0);
+        jobs[i].prompt = "";
+        jobs[i].gp = &gp[i];
+        jobs[i].abort = &ab[i];
+        batch_core_add(bc, &jobs[i]);
+    }
+    int finished = 0;
+    for (int it = 0; finished < 2 && it < 10000; it++) {
+        batch_core_iterate(bc);
+        for (int i = 0; i < 2; i++) jobs[i].out_len = jobs[i].out_pieces = 0;
+        while (batch_core_take_done(bc)) finished++;
+    }
+    for (int i = 0; i < 2; i++) free(jobs[i].out);
+    batch_core_destroy(bc);
+    prefix_cache_free(&pc);
+    TEST_ASSERT(finished == 2 && st[0].finish_reason == GEN_FINISH_LENGTH &&
+                    st[0].completion_tokens == M->state->max_seq_len - 200 + 1,
+                "batched: the sequence that reaches the state's end finishes `length` there");
+    TEST_ASSERT(st[1].finish_reason == GEN_FINISH_LENGTH && st[1].completion_tokens == 120,
+                "batched: the other sequence beside it gets all its tokens");
+}
+
 /* Qwen3.5's attention KV has a fixed ceiling (q35_run_state_alloc; the test
  * hook DAVROS_TEST_Q35_KV_BYTES sets it to 300 positions of this shape),
  * so its state may hold fewer positions than the context the model was
@@ -1845,6 +1901,7 @@ static void test_qwen35_context_is_the_state(void) {
     q35_generate(&M, ids, CAP + 100, 4, &st);
     TEST_ASSERT(st.finish_reason == GEN_FINISH_ERROR && st.prompt_tokens == 0 &&
                     st.completion_tokens == 0, "a 400-token prompt is refused");
+    q35_batched_at_the_cap(&M, ids);
     loaded_model_free(&M);
     unlink(path);
 }

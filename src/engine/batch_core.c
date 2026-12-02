@@ -1934,7 +1934,7 @@ static int group_alloc(BatchCore *bc, int gi, int rows, int n) {
 static TernaryError draft_alloc(BatchCore *bc, int max_seq) {
     const Config *dc = bc->opt.draft_cfg;
     int n = bc->opt.n_slots, rows = bc->opt.max_batch_rows, k = bc->opt.spec_tokens > 0 ? bc->opt.spec_tokens : 1;
-    if (dc->vocab_size != bc->cfg->vocab_size || (bc->opt.draft_mc && bc->opt.draft_mc->is_ssm) ||
+    if (dc->vocab_size != bc->cfg->vocab_size || moe_is_recurrent(bc->opt.draft_mc) ||
         !transformer_forward_multi_supported(bc->opt.draft_w, bc->opt.draft_mc))
         return TN_ERR_UNSUPPORTED;
     bc->d_tok = (int *)malloc((size_t)rows * sizeof(int));
@@ -2019,8 +2019,9 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     int depth = bc->opt.spec_tokens < SPEC_POLICY_MAX_DEPTH ? bc->opt.spec_tokens : SPEC_POLICY_MAX_DEPTH;
     bc->logits = (float *)malloc((size_t)n * (size_t)(1 + depth) * (size_t)cfg->vocab_size * sizeof(float));
     if (opt->n_parts) bc->pstore = NULL;   /* snapshots copy host KV; the parts hold their own */
-    bc->spec_ok = !(mc && mc->is_ssm);   /* a rejected row would advance Mamba's state */
-    bc->paged = opt->kv_block_size >= 0 && !opt->n_parts && !(mc && (mc->has_mla || mc->is_ssm));
+    bc->spec_ok = !moe_is_recurrent(mc);   /* a rejected row would advance a recurrent state */
+    bc->paged = opt->kv_block_size >= 0 && !opt->n_parts &&
+                !(mc && (mc->has_mla || mc->is_ssm || mc->has_linear_attn));
     if (bc->paged && !opt->kv_block_size) bc->opt.kv_block_size = BATCH_CORE_KV_BLOCK_DEFAULT;
     /* Snapshots copy contiguous KV rows; the block cache replaces them,
      * holding at most the snapshot store's budget in blocks no request

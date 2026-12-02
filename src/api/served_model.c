@@ -90,8 +90,8 @@ static void *served_model_load(void *ud, const char *path, size_t *bytes, char *
     const MoEConfig *mc = &m->lm.moe_config;
     if (cfg->is_encoder || cfg->pooling == ENC_POOL_RANK ||
         !batch_core_supported(&m->lm.weights, mc)) {
-        snprintf(why, why_cap, "%s: only models the batched server runs (dense, Qwen3, MLA, Mamba, "
-                 "routed experts) can be served beside the primary one", path);
+        snprintf(why, why_cap, "%s: only models the batched server runs (dense, Qwen3, Qwen3.5, MLA, "
+                 "Mamba, routed experts) can be served beside the primary one", path);
         served_free(m);
         return NULL;
     }

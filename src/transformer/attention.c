@@ -655,13 +655,12 @@ TernaryError attention_forward_batch(RunState *s, SpecBatchScratch *sb,
                                       const MoEConfig *mc, int layer, int pos,
                                       int n_tokens, ThreadPool *tp) {
   if (mc && mc->has_linear_attn) {
-    /* Qwen3.5/3.6 hybrid's Gated-DeltaNet linear-attention layers hold a
-     * genuinely recurrent state (q35_recur_state) that position k+1's
-     * update must read only after position k's update has landed -- this
-     * cannot be batched with a local restructuring like the write/read
-     * split above. Refuse cleanly; speculative_generate() checks this once
-     * at startup so callers should never actually reach this branch in
-     * practice (see docs/architecture/IMPLEMENTATION_PLAN.md Phase 18). */
+    /* Qwen3.5/3.6 hybrid's Gated-DeltaNet layers hold a recurrent state
+     * (q35_recur_state) that a verify pass would advance over rows the
+     * draft gets wrong, with no way back. Refuse cleanly;
+     * speculative_generate() checks this once at startup, so callers
+     * should not reach this branch (multi-sequence rows go through
+     * attention_forward_multi). */
     return TN_ERR_UNSUPPORTED;
   }
   enum { ROWS_ON_STACK = 64 };
@@ -685,8 +684,10 @@ TernaryError attention_forward_multi(RunState *const *states, const int *pos_arr
                                      const Config *cfg, const MoEConfig *mc, int layer,
                                      int n_tokens, ThreadPool *tp) {
   if (!states || !pos_arr || n_tokens <= 0) return TN_ERR_INVALID_ARGS;
-  if (mc && (mc->has_linear_attn || mc->is_ssm))
-    return TN_ERR_UNSUPPORTED;   /* generic dense/GQA, MLA and QK-norm paths only */
+  if (mc && mc->is_ssm)
+    return TN_ERR_UNSUPPORTED;   /* Mamba's rows run in mamba_block_forward_rows */
+  if (mc && mc->has_linear_attn)
+    return qwen35_attention_forward_rows(states, pos_arr, sb, w, cfg, mc, layer, n_tokens, tp);
   if (mc && mc->has_mla)
     return mla_attention_forward_rows(states, pos_arr, sb, w, cfg, mc, layer, n_tokens, tp);
   if (mc && mc->has_qk_norm)

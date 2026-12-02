@@ -30,7 +30,10 @@
  */
 
 #include "transformer/qwen35_attention.h"
+#include "transformer/attn_tiled.h"
 #include "transformer/dense_matmul_dispatch.h"
+#include "memory/aligned_alloc.h"
+#include "memory/thread_buf.h"
 #include "math/simd_dispatch.h"
 #include "core/platform.h"
 #include "core/step_timing.h"
@@ -63,6 +66,73 @@ static void rope_apply_neox_partial(float *v, const float *freq, int rope_dim, i
 
 /* ── Full attention: GQA + QK-norm + partial rotary + sigmoid gate ──────── */
 
+/* Per-head Q/K RMSNorm, then partial NEOX rotary at pos, on one token's
+ * [Q | gate] projection (q_full, 2 * head_dim per head) and K projection.
+ * The one-row and the rows path both call this and the two helpers below,
+ * so a row gets the same bits on either. */
+static void q35_full_qk(float *q_full, float *k_buf, const TransformerWeights *w,
+                        const Config *cfg, const MoEConfig *mc, const float *rope_freq,
+                        int layer, int pos) {
+    const int head_dim = mc->attn_head_dim;
+    const int rope_dim = mc->attn_rope_dim > 0 ? mc->attn_rope_dim : head_dim;
+    for (int h = 0; h < cfg->n_heads; h++) {
+        float *q_h = q_full + (size_t)h * 2 * head_dim;
+        tn_rmsnorm(q_h, q_h, w->q35_attn_q_norm[layer], head_dim, cfg->rms_norm_eps);
+        rope_apply_neox_partial(q_h, rope_freq, rope_dim, pos);
+    }
+    for (int kh = 0; kh < cfg->n_kv_heads; kh++) {
+        float *k_h = k_buf + (size_t)kh * head_dim;
+        tn_rmsnorm(k_h, k_h, w->q35_attn_k_norm[layer], head_dim, cfg->rms_norm_eps);
+        rope_apply_neox_partial(k_h, rope_freq, rope_dim, pos);
+    }
+}
+
+/* One token's K/V into s's cache of this layer at pos. */
+static void q35_full_store(RunState *s, int layer, const float *k_buf, const float *v_buf,
+                           int n_kv_h, int head_dim, int pos) {
+    int mapped_pos = sw_map_position(&s->sw, pos);
+    for (int kh = 0; kh < n_kv_h; kh++) {
+        size_t off = ((size_t)kh * s->max_seq_len + (size_t)mapped_pos) * head_dim;
+        memcpy(&s->q35_key_cache[layer][off],   &k_buf[(size_t)kh * head_dim], (size_t)head_dim * sizeof(float));
+        memcpy(&s->q35_value_cache[layer][off], &v_buf[(size_t)kh * head_dim], (size_t)head_dim * sizeof(float));
+    }
+    sw_advance(&s->sw);
+}
+
+/* Head h of one token at pos against s's cache (scores, softmax, weighted
+ * sum, sigmoid output gate) into out_h; s->att's row h is its scratch. */
+static void q35_full_head(RunState *s, int layer, int h, int kv_mul, int head_dim,
+                          const float *q_full, float *out_h, int pos) {
+    const int max_seq = s->max_seq_len;
+    const int valid_ctx = sw_valid_count(&s->sw, pos);
+    const float inv_sqrt_hd = 1.0f / sqrtf((float)head_dim);
+    const float *q_h = q_full + (size_t)h * 2 * head_dim;
+    const float *gate_h = q_h + head_dim;
+    const int kh = h / kv_mul;
+    float *att = s->att + (size_t)h * max_seq;
+
+    for (int t = 0; t < valid_ctx; t++) {
+        int hist     = (pos >= valid_ctx) ? (pos - valid_ctx + 1 + t) : t;
+        int mapped_t = sw_map_position(&s->sw, hist);
+        size_t off = ((size_t)kh * max_seq + (size_t)mapped_t) * head_dim;
+        att[t] = tn_vec_dot(q_h, &s->q35_key_cache[layer][off], head_dim) * inv_sqrt_hd;
+    }
+    tn_softmax(att, valid_ctx);
+
+    memset(out_h, 0, (size_t)head_dim * sizeof(float));
+    for (int t = 0; t < valid_ctx; t++) {
+        int hist     = (pos >= valid_ctx) ? (pos - valid_ctx + 1 + t) : t;
+        int mapped_t = sw_map_position(&s->sw, hist);
+        size_t off = ((size_t)kh * max_seq + (size_t)mapped_t) * head_dim;
+        tn_vec_saxpy(out_h, att[t], &s->q35_value_cache[layer][off], head_dim);
+    }
+    /* Step 6: sigmoid output gate (per-element, matches build_layer_attn) */
+    for (int d = 0; d < head_dim; d++) {
+        float g = 1.0f / (1.0f + expf(-gate_h[d]));
+        out_h[d] *= g;
+    }
+}
+
 static void q35_full_attn_forward(RunState *s, const TransformerWeights *w,
                                    const Config *cfg, const MoEConfig *mc,
                                    int layer, int pos, ThreadPool *tp) {
@@ -70,11 +140,9 @@ static void q35_full_attn_forward(RunState *s, const TransformerWeights *w,
     int n_head    = cfg->n_heads;
     int n_kv_h    = cfg->n_kv_heads;
     int head_dim  = mc->attn_head_dim;
-    int rope_dim  = mc->attn_rope_dim > 0 ? mc->attn_rope_dim : head_dim;
     int kv_mul    = n_head / n_kv_h;
     int q_width   = 2 * n_head * head_dim;   /* [Q | gate] doubled per head */
     int kv_width  = n_kv_h * head_dim;
-    int max_seq   = s->max_seq_len;
 
     /* this RunState's scratch, sized by q35_run_state_alloc() */
     float *q_full = s->q35_q;
@@ -102,28 +170,13 @@ static void q35_full_attn_forward(RunState *s, const TransformerWeights *w,
 
     /* Step 3: per-head Q/K RMSNorm, then partial NEOX rotary */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    for (int h = 0; h < n_head; h++) {
-        float *q_h = q_full + (size_t)h * 2 * head_dim;
-        tn_rmsnorm(q_h, q_h, w->q35_attn_q_norm[layer], head_dim, cfg->rms_norm_eps);
-        rope_apply_neox_partial(q_h, s->q35_rope_freq, rope_dim, pos);
-    }
-    for (int kh = 0; kh < n_kv_h; kh++) {
-        float *k_h = k_buf + (size_t)kh * head_dim;
-        tn_rmsnorm(k_h, k_h, w->q35_attn_k_norm[layer], head_dim, cfg->rms_norm_eps);
-        rope_apply_neox_partial(k_h, s->q35_rope_freq, rope_dim, pos);
-    }
+    q35_full_qk(q_full, k_buf, w, cfg, mc, s->q35_rope_freq, layer, pos);
     if (t_step)
         tn_step_timing_add(TN_STEP_9_YARN_ROPE, tn_step_timing_now_ns() - t_step);
 
     /* Step 4: write K/V into this layer's own correctly-sized cache */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    int mapped_pos = sw_map_position(&s->sw, pos);
-    for (int kh = 0; kh < n_kv_h; kh++) {
-        size_t off = ((size_t)kh * max_seq + (size_t)mapped_pos) * head_dim;
-        memcpy(&s->q35_key_cache[layer][off],   &k_buf[(size_t)kh * head_dim], (size_t)head_dim * sizeof(float));
-        memcpy(&s->q35_value_cache[layer][off], &v_buf[(size_t)kh * head_dim], (size_t)head_dim * sizeof(float));
-    }
-    sw_advance(&s->sw);
+    q35_full_store(s, layer, k_buf, v_buf, n_kv_h, head_dim, pos);
     if (t_step)
         tn_step_timing_add(TN_STEP_10_KV_CACHE_WRITE, tn_step_timing_now_ns() - t_step);
 
@@ -131,37 +184,8 @@ static void q35_full_attn_forward(RunState *s, const TransformerWeights *w,
      * one bucket; splitting inside the per-head loop would add timer calls on
      * a per-head granularity for little attribution value) */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    int valid_ctx = sw_valid_count(&s->sw, pos);
-    float inv_sqrt_hd = 1.0f / sqrtf((float)head_dim);
-
-    for (int h = 0; h < n_head; h++) {
-        float *q_h   = q_full + (size_t)h * 2 * head_dim;
-        float *gate_h = q_h + head_dim;
-        int    kh    = h / kv_mul;
-        float *att   = s->att + (size_t)h * max_seq;
-
-        for (int t = 0; t < valid_ctx; t++) {
-            int hist     = (pos >= valid_ctx) ? (pos - valid_ctx + 1 + t) : t;
-            int mapped_t = sw_map_position(&s->sw, hist);
-            size_t off = ((size_t)kh * max_seq + (size_t)mapped_t) * head_dim;
-            att[t] = tn_vec_dot(q_h, &s->q35_key_cache[layer][off], head_dim) * inv_sqrt_hd;
-        }
-        tn_softmax(att, valid_ctx);
-
-        float *out_h = attn_concat + (size_t)h * head_dim;
-        memset(out_h, 0, (size_t)head_dim * sizeof(float));
-        for (int t = 0; t < valid_ctx; t++) {
-            int hist     = (pos >= valid_ctx) ? (pos - valid_ctx + 1 + t) : t;
-            int mapped_t = sw_map_position(&s->sw, hist);
-            size_t off = ((size_t)kh * max_seq + (size_t)mapped_t) * head_dim;
-            tn_vec_saxpy(out_h, att[t], &s->q35_value_cache[layer][off], head_dim);
-        }
-        /* Step 6: sigmoid output gate (per-element, matches build_layer_attn) */
-        for (int d = 0; d < head_dim; d++) {
-            float g = 1.0f / (1.0f + expf(-gate_h[d]));
-            out_h[d] *= g;
-        }
-    }
+    for (int h = 0; h < n_head; h++)
+        q35_full_head(s, layer, h, kv_mul, head_dim, q_full, attn_concat + (size_t)h * head_dim, pos);
     if (t_step)
         tn_step_timing_add(TN_STEP_11_ATTN_SCORE, tn_step_timing_now_ns() - t_step);
 
@@ -182,6 +206,134 @@ static inline int q35_head_repeat_index(int v_head, int n_k_heads) {
     return v_head % n_k_heads;
 }
 
+/* A sequence starts from an empty conv history and state, as Mamba's
+ * layers do: the previous prompt's state is not this one's. */
+static void q35_linear_reset(RunState *s, const MoEConfig *mc, int layer) {
+    const int conv_dim = mc->ssm_group_count * mc->ssm_state_size * 2 + mc->ssm_inner_size;
+    const int state_sz = mc->ssm_state_size;
+    memset(s->q35_conv_state[layer], 0, (size_t)(mc->ssm_conv_kernel - 1) * conv_dim * sizeof(float));
+    memset(s->q35_recur_state[layer], 0,
+           (size_t)mc->ssm_time_step_rank * state_sz * state_sz * sizeof(float));
+}
+
+/* Step 3: per-head scalar decay gate of one token, in place: beta becomes
+ * sigmoid(beta), and g_exp = exp(ssm_a * softplus(alpha + dt_bias)).
+ * ssm_a/dt_bias already carry whatever sign/scale the conversion baked in
+ * (build_layer_attn_linear multiplies them directly, no extra negation) —
+ * matched verbatim, not re-derived. */
+static void q35_linear_gate(float *beta, const float *alpha, float *g_exp,
+                            const TransformerWeights *w, int layer, int n_v_heads) {
+    for (int hv = 0; hv < n_v_heads; hv++) {
+        float sig = 1.0f / (1.0f + expf(-beta[hv]));
+        beta[hv] = sig;
+        float ab = alpha[hv] + w->q35_ssm_dt_bias[layer][hv];
+        float softplus = (ab > 20.0f) ? ab : log1pf(expf(ab));
+        float gate = w->q35_ssm_a[layer][hv] * softplus;
+        g_exp[hv] = expf(gate);
+    }
+}
+
+/* Step 4, one channel c of one token: the depthwise causal conv1d over
+ * the channel's (conv_k-1)-timestep history and the new sample x, then
+ * SiLU; the history slides (drop the oldest, append x, the *pre-conv*
+ * sample). Channels are independent, so the rows path runs them over the
+ * pool, each channel's rows in position order.
+ *
+ * ssm_conv1d.weight's GGUF shape is [conv_k, conv_dim] in ne[] order
+ * (ne0=conv_k is the fast/contiguous dimension — confirmed both from
+ * the real Ternary-Bonsai-27B.gguf's tensor dims and from llama.cpp's
+ * own create_tensor(..., {ssm_d_conv, conv_dim}, ...) — ne0 listed
+ * first is always the fastest-varying axis). So per channel c, the
+ * conv_k tap weights are contiguous: kernel[c*conv_k + i], NOT
+ * kernel[i*conv_dim + c] (channel-major, not tap-major) — the
+ * transposed indexing this file originally used silently read the
+ * wrong weight for every tap/channel pair except the diagonal-ish
+ * overlap, corrupting every linear-attention layer's q/k/v inputs
+ * while still producing finite, plausible-looking numbers (see
+ * docs/ai/mistakes.md). The history is this file's own buffer,
+ * [conv_k-1][conv_dim] tap-major, no GGUF layout constraint. */
+static inline float q35_conv_channel(float *hist, int conv_dim, int c, const float *kernel,
+                                     float x, int conv_k) {
+    const float *kc = kernel + (size_t)c * conv_k;
+    float acc = 0.0f;
+    for (int i = 0; i < conv_k - 1; i++)
+        acc += kc[i] * hist[(size_t)i * conv_dim + c];
+    acc += kc[conv_k - 1] * x;
+    for (int i = 0; i < conv_k - 2; i++)
+        hist[(size_t)i * conv_dim + c] = hist[(size_t)(i + 1) * conv_dim + c];
+    if (conv_k - 1 > 0) hist[(size_t)(conv_k - 2) * conv_dim + c] = x;
+    return acc / (1.0f + expf(-acc));  /* SiLU */
+}
+
+/* Step 5: split one token's conv output into q/k/v and L2-normalize q/k
+ * per head (unit vectors). */
+static void q35_linear_qk_norm(float *conv_out, int n_k_heads, int state_sz, float eps) {
+    const int key_dim = n_k_heads * state_sz;
+    float *q_lin = conv_out;               /* [n_k_heads][state_sz] */
+    float *k_lin = conv_out + key_dim;     /* [n_k_heads][state_sz] */
+    for (int kh = 0; kh < n_k_heads; kh++) {
+        float *qh = q_lin + (size_t)kh * state_sz;
+        float *kh_ = k_lin + (size_t)kh * state_sz;
+        float qn = 0.0f, kn = 0.0f;
+        for (int d = 0; d < state_sz; d++) { qn += qh[d]*qh[d]; kn += kh_[d]*kh_[d]; }
+        float qs = 1.0f / fmaxf(sqrtf(qn), eps);
+        float ks = 1.0f / fmaxf(sqrtf(kn), eps);
+        for (int d = 0; d < state_sz; d++) { qh[d] *= qs; kh_[d] *= ks; }
+    }
+}
+
+/* Step 6, v-head hv of one token: the gated delta-rule recurrence on its
+ * persistent state S ([state_sz][state_sz], [i][d]) and the read-out into
+ * out_h. conv_out is the token's normalized [q | k | v]. */
+static void q35_delta_head(float *S, const float *conv_out, int hv, int n_k_heads, int state_sz,
+                           float gamma, float bh, float *out_h) {
+    const int key_dim = n_k_heads * state_sz;
+    const int kh = q35_head_repeat_index(hv, n_k_heads);
+    const float *q_h = conv_out + (size_t)kh * state_sz;
+    const float *k_h = conv_out + key_dim + (size_t)kh * state_sz;
+    const float *v_h = conv_out + 2 * key_dim + (size_t)hv * state_sz;
+    const float q_scale = 1.0f / sqrtf((float)state_sz);
+
+    /* decay */
+    for (int idx = 0; idx < state_sz * state_sz; idx++) S[idx] *= gamma;
+
+    /* v_pred[d] = sum_i S[i][d]*k[i]; delta[d] = beta*(v[d]-v_pred[d]) */
+    float v_pred[Q35_MAX_HEAD_DIM];
+    for (int d = 0; d < state_sz; d++) v_pred[d] = 0.0f;
+    for (int i = 0; i < state_sz; i++) {
+        float ki = k_h[i];
+        if (ki == 0.0f) continue;
+        const float *Srow = S + (size_t)i * state_sz;
+        for (int d = 0; d < state_sz; d++) v_pred[d] += Srow[d] * ki;
+    }
+    float delta[Q35_MAX_HEAD_DIM];
+    for (int d = 0; d < state_sz; d++) delta[d] = bh * (v_h[d] - v_pred[d]);
+
+    /* rank-1 update: S[i][d] += k[i]*delta[d] */
+    for (int i = 0; i < state_sz; i++) {
+        float ki = k_h[i];
+        float *Srow = S + (size_t)i * state_sz;
+        for (int d = 0; d < state_sz; d++) Srow[d] += ki * delta[d];
+    }
+
+    /* read out: out[d] = sum_i S[i][d] * (q[i]*q_scale) */
+    for (int d = 0; d < state_sz; d++) out_h[d] = 0.0f;
+    for (int i = 0; i < state_sz; i++) {
+        float qi = q_h[i] * q_scale;
+        if (qi == 0.0f) continue;
+        const float *Srow = S + (size_t)i * state_sz;
+        for (int d = 0; d < state_sz; d++) out_h[d] += Srow[d] * qi;
+    }
+}
+
+/* Step 7, one v-head: gated RMSNorm, norm(out_h) * silu(z_h). */
+static void q35_gated_norm_head(float *out_h, const float *z_h, const float *norm, int state_sz,
+                                float eps) {
+    tn_rmsnorm(out_h, out_h, norm, state_sz, eps);
+    for (int d = 0; d < state_sz; d++)
+        out_h[d] *= z_h[d] / (1.0f + expf(-z_h[d])); /* SiLU(z) */
+}
+
 static void q35_linear_attn_forward(RunState *s, const TransformerWeights *w,
                                      const Config *cfg, const MoEConfig *mc,
                                      int layer, int pos, ThreadPool *tp) {
@@ -195,13 +347,7 @@ static void q35_linear_attn_forward(RunState *s, const TransformerWeights *w,
     int conv_dim   = key_dim * 2 + value_dim;
     float eps      = cfg->rms_norm_eps;
 
-    /* A sequence starts from an empty conv history and state, as Mamba's
-     * layers do: the previous prompt's state is not this one's. */
-    if (pos == 0) {
-        memset(s->q35_conv_state[layer], 0, (size_t)(conv_k - 1) * conv_dim * sizeof(float));
-        memset(s->q35_recur_state[layer], 0,
-               (size_t)n_v_heads * state_sz * state_sz * sizeof(float));
-    }
+    if (pos == 0) q35_linear_reset(s, mc, layer);
 
     /* this RunState's scratch, sized by q35_run_state_alloc() */
     float *qkv_mixed = s->q35_qkv;
@@ -238,129 +384,33 @@ static void q35_linear_attn_forward(RunState *s, const TransformerWeights *w,
     if (t_step)
         tn_step_timing_add(TN_STEP_6_KV_A_COMPRESSION, tn_step_timing_now_ns() - t_step);
 
-    /* Step 3: per-head scalar decay gate.
-     * gate = ssm_a * softplus(alpha + dt_bias); g_exp = exp(gate).
-     * ssm_a/dt_bias already carry whatever sign/scale the conversion baked
-     * in (build_layer_attn_linear multiplies them directly, no extra
-     * negation) — matched verbatim, not re-derived. */
-    for (int hv = 0; hv < n_v_heads; hv++) {
-        float sig = 1.0f / (1.0f + expf(-beta[hv]));
-        beta[hv] = sig;
-        float ab = alpha[hv] + w->q35_ssm_dt_bias[layer][hv];
-        float softplus = (ab > 20.0f) ? ab : log1pf(expf(ab));
-        float gate = w->q35_ssm_a[layer][hv] * softplus;
-        g_exp[hv] = expf(gate);
-    }
+    /* Step 3: per-head scalar decay gate. */
+    q35_linear_gate(beta, alpha, g_exp, w, layer, n_v_heads);
 
-    /* Step 4: depthwise causal conv1d (kernel=conv_k) + SiLU, using the
-     * persisted (conv_k-1)-timestep history; then slide the history window.
-     *
-     * ssm_conv1d.weight's GGUF shape is [conv_k, conv_dim] in ne[] order
-     * (ne0=conv_k is the fast/contiguous dimension — confirmed both from
-     * the real Ternary-Bonsai-27B.gguf's tensor dims and from llama.cpp's
-     * own create_tensor(..., {ssm_d_conv, conv_dim}, ...) — ne0 listed
-     * first is always the fastest-varying axis). So per channel c, the
-     * conv_k tap weights are contiguous: kernel[c*conv_k + i], NOT
-     * kernel[i*conv_dim + c] (channel-major, not tap-major) — the
-     * transposed indexing this file originally used silently read the
-     * wrong weight for every tap/channel pair except the diagonal-ish
-     * overlap, corrupting every linear-attention layer's q/k/v inputs
-     * while still producing finite, plausible-looking numbers (see
-     * docs/ai/mistakes.md). */
+    /* Step 4: depthwise causal conv1d (kernel=conv_k) + SiLU, per channel. */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    {
-        float *hist = s->q35_conv_state[layer];          /* [conv_k-1][conv_dim], tap-major (this file's own buffer, no GGUF layout constraint) */
-        const float *kernel = w->q35_ssm_conv1d[layer];  /* [conv_dim][conv_k], channel-major per GGUF */
-        for (int c = 0; c < conv_dim; c++) {
-            const float *kc = kernel + (size_t)c * conv_k;
-            float acc = 0.0f;
-            for (int i = 0; i < conv_k - 1; i++)
-                acc += kc[i] * hist[(size_t)i * conv_dim + c];
-            acc += kc[conv_k - 1] * qkv_mixed[c];
-            conv_out[c] = acc / (1.0f + expf(-acc));  /* SiLU */
-        }
-        /* Slide history: drop oldest, append the *pre-conv* qkv_mixed sample. */
-        for (int i = 0; i < conv_k - 2; i++)
-            memcpy(&hist[(size_t)i * conv_dim], &hist[(size_t)(i + 1) * conv_dim],
-                   (size_t)conv_dim * sizeof(float));
-        if (conv_k - 1 > 0)
-            memcpy(&hist[(size_t)(conv_k - 2) * conv_dim], qkv_mixed, (size_t)conv_dim * sizeof(float));
-    }
+    for (int c = 0; c < conv_dim; c++)
+        conv_out[c] = q35_conv_channel(s->q35_conv_state[layer], conv_dim, c,
+                                       w->q35_ssm_conv1d[layer], qkv_mixed[c], conv_k);
     if (t_step)
         tn_step_timing_add(TN_STEP_22_DELTANET_CONV, tn_step_timing_now_ns() - t_step);
 
-    /* Step 5: split into q/k/v, L2-normalize q/k per head (unit vectors) —
-     * billed to the recurrence bucket together with step 6 below */
+    /* Step 5: L2-normalize q/k per head; step 6: the recurrence per v-head
+     * (persistent state) — billed to the recurrence bucket together */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    float *q_lin = conv_out;               /* [n_k_heads][state_sz] */
-    float *k_lin = conv_out + key_dim;     /* [n_k_heads][state_sz] */
-    float *v_lin = conv_out + 2 * key_dim; /* [n_v_heads][state_sz] */
-
-    for (int kh = 0; kh < n_k_heads; kh++) {
-        float *qh = q_lin + (size_t)kh * state_sz;
-        float *kh_ = k_lin + (size_t)kh * state_sz;
-        float qn = 0.0f, kn = 0.0f;
-        for (int d = 0; d < state_sz; d++) { qn += qh[d]*qh[d]; kn += kh_[d]*kh_[d]; }
-        float qs = 1.0f / fmaxf(sqrtf(qn), eps);
-        float ks = 1.0f / fmaxf(sqrtf(kn), eps);
-        for (int d = 0; d < state_sz; d++) { qh[d] *= qs; kh_[d] *= ks; }
-    }
-
-    /* Step 6: gated delta-rule recurrence, per v-head (persistent state) */
-    float q_scale = 1.0f / sqrtf((float)state_sz);
-    for (int hv = 0; hv < n_v_heads; hv++) {
-        int kh = q35_head_repeat_index(hv, n_k_heads);
-        const float *q_h = q_lin + (size_t)kh * state_sz;
-        const float *k_h = k_lin + (size_t)kh * state_sz;
-        const float *v_h = v_lin + (size_t)hv * state_sz;
-        float gamma = g_exp[hv];
-        float bh    = beta[hv];
-        float *S = s->q35_recur_state[layer] + (size_t)hv * state_sz * state_sz; /* [i][d] */
-
-        /* decay */
-        for (int idx = 0; idx < state_sz * state_sz; idx++) S[idx] *= gamma;
-
-        /* v_pred[d] = sum_i S[i][d]*k[i]; delta[d] = beta*(v[d]-v_pred[d]) */
-        float v_pred[Q35_MAX_HEAD_DIM];
-        for (int d = 0; d < state_sz; d++) v_pred[d] = 0.0f;
-        for (int i = 0; i < state_sz; i++) {
-            float ki = k_h[i];
-            if (ki == 0.0f) continue;
-            const float *Srow = S + (size_t)i * state_sz;
-            for (int d = 0; d < state_sz; d++) v_pred[d] += Srow[d] * ki;
-        }
-        float delta[Q35_MAX_HEAD_DIM];
-        for (int d = 0; d < state_sz; d++) delta[d] = bh * (v_h[d] - v_pred[d]);
-
-        /* rank-1 update: S[i][d] += k[i]*delta[d] */
-        for (int i = 0; i < state_sz; i++) {
-            float ki = k_h[i];
-            float *Srow = S + (size_t)i * state_sz;
-            for (int d = 0; d < state_sz; d++) Srow[d] += ki * delta[d];
-        }
-
-        /* read out: out[d] = sum_i S[i][d] * (q[i]*q_scale) */
-        float *out_h = core_out + (size_t)hv * state_sz;
-        for (int d = 0; d < state_sz; d++) out_h[d] = 0.0f;
-        for (int i = 0; i < state_sz; i++) {
-            float qi = q_h[i] * q_scale;
-            if (qi == 0.0f) continue;
-            const float *Srow = S + (size_t)i * state_sz;
-            for (int d = 0; d < state_sz; d++) out_h[d] += Srow[d] * qi;
-        }
-    }
+    q35_linear_qk_norm(conv_out, n_k_heads, state_sz, eps);
+    for (int hv = 0; hv < n_v_heads; hv++)
+        q35_delta_head(s->q35_recur_state[layer] + (size_t)hv * state_sz * state_sz, conv_out, hv,
+                       n_k_heads, state_sz, g_exp[hv], beta[hv],
+                       core_out + (size_t)hv * state_sz);
     if (t_step)
         tn_step_timing_add(TN_STEP_23_DELTANET_RECURRENCE, tn_step_timing_now_ns() - t_step);
 
     /* Step 7: gated RMSNorm per head — norm(core_out) * silu(z), both per-head */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    for (int hv = 0; hv < n_v_heads; hv++) {
-        float *out_h = core_out + (size_t)hv * state_sz;
-        float *z_h   = z + (size_t)hv * state_sz;
-        tn_rmsnorm(out_h, out_h, w->q35_ssm_norm[layer], state_sz, eps);
-        for (int d = 0; d < state_sz; d++)
-            out_h[d] *= z_h[d] / (1.0f + expf(-z_h[d])); /* SiLU(z) */
-    }
+    for (int hv = 0; hv < n_v_heads; hv++)
+        q35_gated_norm_head(core_out + (size_t)hv * state_sz, z + (size_t)hv * state_sz,
+                            w->q35_ssm_norm[layer], state_sz, eps);
 
     /* Step 8: output projection + residual (gated norm above included) */
     tn_dense_matmul_dispatch(s->xb, core_out, w->q35_ssm_out[layer], w->q35_ssm_type[4][layer],
@@ -368,6 +418,220 @@ static void q35_linear_attn_forward(RunState *s, const TransformerWeights *w,
     tn_vec_add(s->x, s->x, s->xb, dim);
     if (t_step)
         tn_step_timing_add(TN_STEP_12_POST_ATTN, tn_step_timing_now_ns() - t_step);
+}
+
+/* ── Rows of several sequences (2026-12-01, ROADMAP 3.1) ──────────────────
+ * Row k belongs to states[k] at position pos_arr[k], as in
+ * attention_forward_multi(): one sequence's consecutive tokens (a prompt
+ * chunk) and one token from each of several sequences (a decode step) are
+ * the same computation. Every projection runs once over all rows
+ * (tn_dense_matmul_dispatch_batch); the per-token work (QK-norm, RoPE, the
+ * KV writes and reads, the conv, the recurrence, the gated norm) runs per
+ * row through the helpers the one-row path calls, so a row gets the one-row
+ * bits wherever the batched projection kernel gives them (Q8_0, Q4_K, Q6_K,
+ * F32). Rows of one state come in position order. */
+
+/* [rows][...] scratch of one rows call, grown on the dispatching thread. */
+static TN_THREAD_LOCAL TnThreadBuf s_q35_rows_buf;
+
+typedef struct {
+    RunState *const *states;
+    const int *pos_arr;
+    const TransformerWeights *w;
+    const MoEConfig *mc;
+    int layer, n, n_k_heads, n_v_heads, state_sz, conv_dim, conv_k, value_dim;
+    int head_dim, kv_mul, q_width, out_width;
+    const float *q_all, *qkv_all, *g_all, *beta_all;
+    float *conv_all, *core_all, *out_all;
+} Q35RowsArgs;
+
+/* Full attention, heads [start, end) of every row, rows in order: a head
+ * owns its s->att row and its slice of each row's output, so rows sharing
+ * a state never touch the same score row at once. */
+static void q35_rows_heads_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const Q35RowsArgs *a = (const Q35RowsArgs *)arg;
+    for (int h = start; h < end; h++)
+        for (int k = 0; k < a->n; k++)
+            q35_full_head(a->states[k], a->layer, h, a->kv_mul, a->head_dim,
+                          a->q_all + (size_t)k * a->q_width,
+                          a->out_all + (size_t)k * a->out_width + (size_t)h * a->head_dim,
+                          a->pos_arr[k]);
+}
+
+/* Linear attention, channels [start, end) of every row's conv, rows in
+ * order, so rows of one state slide its history in position order. */
+static void q35_rows_conv_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const Q35RowsArgs *a = (const Q35RowsArgs *)arg;
+    const float *kernel = a->w->q35_ssm_conv1d[a->layer];
+    for (int c = start; c < end; c++)
+        for (int k = 0; k < a->n; k++) {
+            const size_t r = (size_t)k * a->conv_dim;
+            a->conv_all[r + c] = q35_conv_channel(a->states[k]->q35_conv_state[a->layer],
+                                                  a->conv_dim, c, kernel, a->qkv_all[r + c],
+                                                  a->conv_k);
+        }
+}
+
+/* Linear attention, v-heads [start, end) of every row's recurrence, rows
+ * in order (a v-head's state is its own). */
+static void q35_rows_delta_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const Q35RowsArgs *a = (const Q35RowsArgs *)arg;
+    const int ss = a->state_sz, nv = a->n_v_heads;
+    for (int hv = start; hv < end; hv++)
+        for (int k = 0; k < a->n; k++) {
+            float *S = a->states[k]->q35_recur_state[a->layer] + (size_t)hv * ss * ss;
+            q35_delta_head(S, a->conv_all + (size_t)k * a->conv_dim, hv, a->n_k_heads, ss,
+                           a->g_all[(size_t)k * nv + hv], a->beta_all[(size_t)k * nv + hv],
+                           a->core_all + (size_t)k * a->value_dim + (size_t)hv * ss);
+        }
+}
+
+/* Floats of one row's scratch: the larger of a full-attention row
+ * ([Q | gate], K, V, heads' output) and a linear-attention row (qkv, conv
+ * output, z, recurrence output, beta, alpha, decay). */
+static size_t q35_row_floats(const Config *cfg, const MoEConfig *mc) {
+    const size_t hd = (size_t)mc->attn_head_dim, nh = (size_t)cfg->n_heads;
+    const size_t full = 2 * nh * hd + 2 * (size_t)cfg->n_kv_heads * hd + nh * hd;
+    const size_t conv_dim = 2 * (size_t)mc->ssm_group_count * (size_t)mc->ssm_state_size +
+                            (size_t)mc->ssm_inner_size;
+    const size_t lin = 2 * conv_dim + 2 * (size_t)mc->ssm_inner_size +
+                       3 * (size_t)mc->ssm_time_step_rank;
+    return full > lin ? full : lin;
+}
+
+static void q35_full_rows(RunState *const *states, const int *pos_arr, SpecBatchScratch *sb,
+                          const TransformerWeights *w, const Config *cfg, const MoEConfig *mc,
+                          int layer, int n, float *buf, ThreadPool *tp) {
+    const int dim = cfg->dim, n_head = cfg->n_heads, n_kv_h = cfg->n_kv_heads;
+    const int head_dim = mc->attn_head_dim;
+    const int q_width = 2 * n_head * head_dim, kv_width = n_kv_h * head_dim;
+    const int out_width = n_head * head_dim;
+    float *q_all = buf, *k_all = q_all + (size_t)n * q_width, *v_all = k_all + (size_t)n * kv_width;
+    float *out_all = v_all + (size_t)n * kv_width;
+
+    /* Step 1: RMSNorm per row; step 2: the projections over all rows. */
+    for (int k = 0; k < n; k++)
+        tn_rmsnorm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim, w->rms_att_weight[layer], dim,
+                   cfg->rms_norm_eps);
+    tn_dense_matmul_dispatch_batch(q_all, sb->xb, w->wq[layer], w->wq_type[layer], dim, q_width, n, tp);
+    tn_dense_matmul_dispatch_batch(k_all, sb->xb, w->wk[layer], w->wk_type[layer], dim, kv_width, n, tp);
+    tn_dense_matmul_dispatch_batch(v_all, sb->xb, w->wv[layer], w->wv_type[layer], dim, kv_width, n, tp);
+
+    /* Steps 3-4: QK-norm and rotary at each row's position, then its K/V
+     * into its own cache: every row's KV is written before any row reads,
+     * and a row reads only positions up to its own. */
+    for (int k = 0; k < n; k++) {
+        float *kk = k_all + (size_t)k * kv_width;
+        q35_full_qk(q_all + (size_t)k * q_width, kk, w, cfg, mc, states[k]->q35_rope_freq, layer,
+                    pos_arr[k]);
+        q35_full_store(states[k], layer, kk, v_all + (size_t)k * kv_width, n_kv_h, head_dim,
+                       pos_arr[k]);
+    }
+
+    /* Step 5: the heads over the pool once the rows read enough positions. */
+    Q35RowsArgs a;
+    memset(&a, 0, sizeof(a));
+    a.states = states; a.pos_arr = pos_arr; a.w = w; a.mc = mc; a.layer = layer; a.n = n;
+    a.head_dim = head_dim; a.kv_mul = n_head / n_kv_h; a.q_width = q_width;
+    a.out_width = out_width; a.q_all = q_all; a.out_all = out_all;
+    int work = 0;
+    for (int k = 0; k < n; k++) work += sw_valid_count(&states[k]->sw, pos_arr[k]);
+    const int min_ctx = attn_parallel_min_ctx_get();
+    if (tp && n_head > 1 && min_ctx > 0 && work >= min_ctx)
+        threadpool_dispatch(tp, q35_rows_heads_task, &a, n_head);
+    else
+        q35_rows_heads_task(&a, 0, 0, n_head);
+
+    /* Step 7: the output projection over all rows, and the residual. */
+    tn_dense_matmul_dispatch_batch(sb->xb2, out_all, w->wo[layer], w->wo_type[layer], out_width, dim,
+                                   n, tp);
+    tn_vec_add(sb->x, sb->x, sb->xb2, n * dim);
+}
+
+static void q35_linear_rows(RunState *const *states, const int *pos_arr, SpecBatchScratch *sb,
+                            const TransformerWeights *w, const Config *cfg, const MoEConfig *mc,
+                            int layer, int n, float *buf, ThreadPool *tp) {
+    const int dim = cfg->dim, n_k_heads = mc->ssm_group_count, n_v_heads = mc->ssm_time_step_rank;
+    const int state_sz = mc->ssm_state_size, value_dim = mc->ssm_inner_size;
+    const int conv_dim = 2 * n_k_heads * state_sz + value_dim;
+    const float eps = cfg->rms_norm_eps;
+    float *qkv_all = buf, *conv_all = qkv_all + (size_t)n * conv_dim;
+    float *z_all = conv_all + (size_t)n * conv_dim, *core_all = z_all + (size_t)n * value_dim;
+    float *beta_all = core_all + (size_t)n * value_dim, *alpha_all = beta_all + (size_t)n * n_v_heads;
+    float *g_all = alpha_all + (size_t)n * n_v_heads;
+
+    /* A row at position 0 starts its sequence: clear that state's layer
+     * before any of its rows run. */
+    for (int k = 0; k < n; k++)
+        if (pos_arr[k] == 0) q35_linear_reset(states[k], mc, layer);
+
+    /* Steps 1-2: RMSNorm per row, the projections over all rows. */
+    for (int k = 0; k < n; k++)
+        tn_rmsnorm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim, w->rms_att_weight[layer], dim,
+                   eps);
+    tn_dense_matmul_dispatch_batch(qkv_all, sb->xb, w->q35_ssm_qkv[layer], w->q35_ssm_type[0][layer],
+                                   dim, conv_dim, n, tp);
+    tn_dense_matmul_dispatch_batch(z_all, sb->xb, w->q35_ssm_gate[layer], w->q35_ssm_type[1][layer],
+                                   dim, value_dim, n, tp);
+    tn_dense_matmul_dispatch_batch(beta_all, sb->xb, w->q35_ssm_beta[layer], w->q35_ssm_type[3][layer],
+                                   dim, n_v_heads, n, tp);
+    tn_dense_matmul_dispatch_batch(alpha_all, sb->xb, w->q35_ssm_alpha[layer],
+                                   w->q35_ssm_type[2][layer], dim, n_v_heads, n, tp);
+    for (int k = 0; k < n; k++)
+        q35_linear_gate(beta_all + (size_t)k * n_v_heads, alpha_all + (size_t)k * n_v_heads,
+                        g_all + (size_t)k * n_v_heads, w, layer, n_v_heads);
+
+    /* Steps 4-6: the conv per channel, q/k normalized per row, then the
+     * recurrence per v-head, each over the pool. */
+    Q35RowsArgs a;
+    memset(&a, 0, sizeof(a));
+    a.states = states; a.pos_arr = pos_arr; a.w = w; a.mc = mc; a.layer = layer; a.n = n;
+    a.n_k_heads = n_k_heads; a.n_v_heads = n_v_heads; a.state_sz = state_sz;
+    a.conv_dim = conv_dim; a.conv_k = mc->ssm_conv_kernel; a.value_dim = value_dim;
+    a.qkv_all = qkv_all; a.g_all = g_all; a.beta_all = beta_all;
+    a.conv_all = conv_all; a.core_all = core_all;
+    threadpool_dispatch_chunked(tp, q35_rows_conv_task, &a, conv_dim, 0);
+    for (int k = 0; k < n; k++)
+        q35_linear_qk_norm(conv_all + (size_t)k * conv_dim, n_k_heads, state_sz, eps);
+    if (tp) threadpool_dispatch(tp, q35_rows_delta_task, &a, n_v_heads);
+    else    q35_rows_delta_task(&a, 0, 0, n_v_heads);
+
+    /* Steps 7-8: the gated norm per row and v-head, the output projection
+     * over all rows, and the residual. */
+    for (int k = 0; k < n; k++)
+        for (int hv = 0; hv < n_v_heads; hv++) {
+            const size_t o = (size_t)k * value_dim + (size_t)hv * state_sz;
+            q35_gated_norm_head(core_all + o, z_all + o, w->q35_ssm_norm[layer], state_sz, eps);
+        }
+    tn_dense_matmul_dispatch_batch(sb->xb2, core_all, w->q35_ssm_out[layer], w->q35_ssm_type[4][layer],
+                                   value_dim, dim, n, tp);
+    tn_vec_add(sb->x, sb->x, sb->xb2, n * dim);
+}
+
+TernaryError qwen35_attention_forward_rows(RunState *const *states, const int *pos_arr,
+                                           SpecBatchScratch *sb, const TransformerWeights *w,
+                                           const Config *cfg, const MoEConfig *mc, int layer,
+                                           int n_tokens, ThreadPool *tp) {
+    if (!states || !pos_arr || !sb || n_tokens <= 0 || !mc || !mc->has_linear_attn)
+        return TN_ERR_INVALID_ARGS;
+    for (int k = 0; k < n_tokens; k++)
+        if (!states[k]->q35_conv_state || !states[k]->q35_q) return TN_ERR_INVALID_ARGS;
+    size_t bytes;
+    if (tn_size_mul3((size_t)n_tokens, q35_row_floats(cfg, mc), sizeof(float), &bytes))
+        return TN_ERR_OOM;
+    float *buf = (float *)tn_thread_buf(&s_q35_rows_buf, bytes);
+    if (!buf) return TN_ERR_OOM;
+    int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
+    if (q35_layer_is_full_attn(mc, layer))
+        q35_full_rows(states, pos_arr, sb, w, cfg, mc, layer, n_tokens, buf, tp);
+    else
+        q35_linear_rows(states, pos_arr, sb, w, cfg, mc, layer, n_tokens, buf, tp);
+    /* One bracket per call: the rows' steps interleave per row. */
+    if (t_step) tn_step_timing_add(TN_STEP_11_ATTN_SCORE, tn_step_timing_now_ns() - t_step);
+    return TN_OK;
 }
 
 void qwen35_attention_forward(RunState *s, const TransformerWeights *w,

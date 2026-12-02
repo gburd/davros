@@ -8,8 +8,8 @@
  * Qwen3-MoE QK-norm) with tiny synthetic ternary-weighted models — proving
  * the write-phase/read-phase restructuring is correct, and that it
  * genuinely exercises the real Stage-1 batched kernels (not just the
- * sequential-fallback path), plus a negative test for the documented
- * has_linear_attn refusal.
+ * sequential-fallback path), and Qwen3.5's hybrid rows against each
+ * sequence stepped alone.
  */
 #include "test_harness.h"
 #include "core/config.h"
@@ -969,38 +969,209 @@ static void test_qwen3moe_paged_matches_contiguous(void) {
     free_qwen3moe_ternary_model(&w);
 }
 
-/* ── Negative test: linear-attention (Qwen3.5/3.6 hybrid) refusal ──────── */
+/* ── Qwen3.5/3.6 hybrid (Gated DeltaNet + gated attention) ───────────── */
 
-static void test_linear_attn_returns_unsupported(void) {
+/* A tiny hybrid with F32 projections: layers 0-2 linear attention, layer 3
+ * full attention (full_attention_interval 4), a dense FFN. The F32 batched
+ * kernel gives a row the one-row bits, so the rows path is held to bits. */
+enum { H_DIM = 32, H_HID = 48, H_LAYERS = 4, H_VOCAB = 10, H_SEQ = 16, H_HEADS = 2, H_KV = 1,
+       H_HD = 16, H_G = 2, H_S = 8, H_T = 4 };
+#define H_KEY (H_G * H_S)
+#define H_VAL (H_T * H_S)
+#define H_CONV (2 * H_KEY + H_VAL)
+
+typedef struct { float *bufs[128]; int n; } HybridBufs;
+
+static float *hb_rand(HybridBufs *b, size_t n, unsigned seed, float scale, float base) {
+    float *p = (float *)malloc(n * sizeof(float));
+    for (size_t i = 0; i < n; i++) {
+        seed = seed * 1103515245u + 12345u;
+        p[i] = base + scale * ((float)((seed >> 16) % 2001) / 1000.0f - 1.0f);
+    }
+    b->bufs[b->n++] = p;
+    return p;
+}
+
+static void build_hybrid_model(Config *cfg, TransformerWeights *w, MoEConfig *mc, HybridBufs *b) {
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->dim = H_DIM; cfg->hidden_dim = H_HID; cfg->n_layers = H_LAYERS;
+    cfg->n_heads = H_HEADS; cfg->n_kv_heads = H_KV; cfg->vocab_size = H_VOCAB;
+    cfg->seq_len = H_SEQ; cfg->rms_norm_eps = 1e-6f; cfg->rope_theta = 10000.0f;
+    cfg->rope_freq_scale = 1.0f; cfg->rope_yarn_attn_factor = 1.0f;
+    moe_config_init_dense(mc);
+    mc->has_linear_attn = 1; mc->full_attention_interval = 4;
+    mc->attn_head_dim = H_HD; mc->attn_rope_dim = 8;
+    mc->ssm_conv_kernel = 4; mc->ssm_group_count = H_G; mc->ssm_state_size = H_S;
+    mc->ssm_time_step_rank = H_T; mc->ssm_inner_size = H_VAL;
+    memset(w, 0, sizeof(*w));
+    weights_alloc_pointers(w, cfg);
+    b->n = 0;
+    unsigned sd = 7;
+    for (int l = 0; l < H_LAYERS; l++) {
+        w->rms_att_weight[l] = hb_rand(b, H_DIM, sd++, 0.1f, 1.0f);
+        w->rms_ffn_weight[l] = hb_rand(b, H_DIM, sd++, 0.1f, 1.0f);
+        w->w1[l] = (tn_i8 *)hb_rand(b, (size_t)H_HID * H_DIM, sd++, 0.3f, 0.0f);
+        w->w3[l] = (tn_i8 *)hb_rand(b, (size_t)H_HID * H_DIM, sd++, 0.3f, 0.0f);
+        w->w2[l] = (tn_i8 *)hb_rand(b, (size_t)H_DIM * H_HID, sd++, 0.3f, 0.0f);
+        if (q35_layer_is_full_attn(mc, l)) {
+            w->wq[l] = (tn_i8 *)hb_rand(b, (size_t)2 * H_HEADS * H_HD * H_DIM, sd++, 0.3f, 0.0f);
+            w->wk[l] = (tn_i8 *)hb_rand(b, (size_t)H_KV * H_HD * H_DIM, sd++, 0.3f, 0.0f);
+            w->wv[l] = (tn_i8 *)hb_rand(b, (size_t)H_KV * H_HD * H_DIM, sd++, 0.3f, 0.0f);
+            w->wo[l] = (tn_i8 *)hb_rand(b, (size_t)H_DIM * H_HEADS * H_HD, sd++, 0.3f, 0.0f);
+            w->q35_attn_q_norm[l] = hb_rand(b, H_HD, sd++, 0.1f, 1.0f);
+            w->q35_attn_k_norm[l] = hb_rand(b, H_HD, sd++, 0.1f, 1.0f);
+        } else {
+            w->q35_ssm_qkv[l] = (tn_i8 *)hb_rand(b, (size_t)H_CONV * H_DIM, sd++, 0.3f, 0.0f);
+            w->q35_ssm_gate[l] = (tn_i8 *)hb_rand(b, (size_t)H_VAL * H_DIM, sd++, 0.3f, 0.0f);
+            w->q35_ssm_conv1d[l] = hb_rand(b, (size_t)4 * H_CONV, sd++, 0.5f, 0.0f);
+            w->q35_ssm_dt_bias[l] = hb_rand(b, H_T, sd++, 0.5f, 0.0f);
+            w->q35_ssm_a[l] = hb_rand(b, H_T, sd++, 0.3f, -1.0f);
+            w->q35_ssm_alpha[l] = (tn_i8 *)hb_rand(b, (size_t)H_T * H_DIM, sd++, 0.3f, 0.0f);
+            w->q35_ssm_beta[l] = (tn_i8 *)hb_rand(b, (size_t)H_T * H_DIM, sd++, 0.3f, 0.0f);
+            w->q35_ssm_norm[l] = hb_rand(b, H_S, sd++, 0.1f, 1.0f);
+            w->q35_ssm_out[l] = (tn_i8 *)hb_rand(b, (size_t)H_DIM * H_VAL, sd++, 0.3f, 0.0f);
+        }
+    }
+    w->rms_final_weight = hb_rand(b, H_DIM, sd++, 0.1f, 1.0f);
+    w->embd_f32 = hb_rand(b, (size_t)H_VOCAB * H_DIM, sd++, 1.0f, 0.0f);
+    w->wcls = (tn_u16 *)calloc((size_t)H_VOCAB * H_DIM, sizeof(tn_u16));
+    fill_pattern_bf16(w->wcls, (size_t)H_VOCAB * H_DIM, 5);
+}
+
+static void free_hybrid_model(TransformerWeights *w, HybridBufs *b) {
+    for (int i = 0; i < b->n; i++) free(b->bufs[i]);
+    free(w->wcls);
+    weights_free_pointers(w);
+}
+
+/* Qwen3.5 rows from several sequences in one step equal each sequence
+ * stepped alone (2026-12-01, ROADMAP 3.1). A and B decode one row each on
+ * their own histories while C, whose state ran an earlier request, prefills
+ * positions 0 and 1 in the same step: a row reading another state's
+ * recurrence or cache, C's position-0 row not clearing its state (C's
+ * reference is a fresh state), or C's second row not seeing its first
+ * changes the logits. The hidden states
+ * after all four layers are compared bit for bit (F32 projections), the
+ * logits within TOL (the BF16 head's batched kernel rounds differently),
+ * on no pool and on a 2-thread pool with the head loop pooled from 1
+ * position. Then one more single step on every sequence: the states the
+ * rows call left are the ones stepping alone leaves. */
+static void test_qwen35_multi_matches_sequential(void) {
+    tn_simd_init();
     Config cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.dim = D_DIM; cfg.hidden_dim = D_HIDDEN; cfg.n_layers = 1;
-    cfg.n_heads = D_HEADS; cfg.n_kv_heads = D_KV_HEADS; cfg.vocab_size = D_VOCAB;
-    cfg.seq_len = D_SEQ; cfg.rms_norm_eps = 1e-5f; cfg.rope_freq_scale = 1.0f;
-
-    MoEConfig mc;
-    moe_config_init_dense(&mc);
-    mc.has_linear_attn = 1;
-
     TransformerWeights w;
-    build_dense_ternary_model(&cfg, &w); /* dims match; has_linear_attn is what's under test */
-
-    RunState s;
-    TEST_ASSERT(run_state_alloc(&s, &cfg, cfg.seq_len) == TN_OK, "linear-attn run_state_alloc");
-    sw_init(&s.sw, cfg.seq_len, 0);
+    MoEConfig mc;
+    HybridBufs hb;
+    build_hybrid_model(&cfg, &w, &mc, &hb);
+    TEST_ASSERT(transformer_forward_multi_supported(&w, &mc), "Qwen3.5 runs batched");
+    ThreadPool *tp2 = threadpool_create(2);
+    const int min_ctx0 = attn_parallel_min_ctx_get();
     SpecBatchScratch sb;
-    TEST_ASSERT(spec_batch_scratch_alloc(&sb, &cfg, 3) == TN_OK, "linear-attn spec_batch_scratch_alloc");
-
-    int tokens[3] = {1, 2, 3};
-    float logits[3][D_VOCAB];
-    TernaryError err = transformer_forward_batch(tokens, 0, 3, &cfg, &w, &s, &sb, &mc, NULL,
-                                                  (float *)logits);
-    TEST_ASSERT(err == TN_ERR_UNSUPPORTED,
-                "transformer_forward_batch refuses has_linear_attn models with TN_ERR_UNSUPPORTED");
-
+    TEST_ASSERT(spec_batch_scratch_alloc(&sb, &cfg, 4) == TN_OK, "scratch for 4 rows");
+    for (int pass = 0; pass < 2; pass++) {
+        ThreadPool *tp = pass ? tp2 : NULL;
+        attn_parallel_min_ctx_set(pass ? 1 : min_ctx0);
+        RunState ref[3], mul[3];
+        for (int i = 0; i < 3; i++) {
+            TEST_ASSERT(run_state_alloc_model(&ref[i], &cfg, &mc, cfg.seq_len) == TN_OK, "ref state");
+            TEST_ASSERT(run_state_alloc_model(&mul[i], &cfg, &mc, cfg.seq_len) == TN_OK, "rows state");
+            sw_init(&ref[i].sw, cfg.seq_len, 0);
+            sw_init(&mul[i].sw, cfg.seq_len, 0);
+        }
+        /* histories: A = {1, 4, 2}, B = {3}, C = an earlier request {8, 9, 6}
+         * on the rows side only: its reference is a fresh state, so a
+         * reused state that keeps the earlier request's conv window or
+         * recurrence fails the comparison. */
+        const int ha[3] = {1, 4, 2}, hc[3] = {8, 9, 6};
+        for (int side = 0; side < 2; side++) {
+            RunState *st = side ? mul : ref;
+            for (int p = 0; p < 3; p++) transformer_forward(ha[p], p, &cfg, &w, &st[0], &mc, tp);
+            transformer_forward(3, 0, &cfg, &w, &st[1], &mc, tp);
+            if (!side) continue;
+            for (int p = 0; p < 3; p++) transformer_forward(hc[p], p, &cfg, &w, &st[2], &mc, tp);
+            sw_init(&st[2].sw, cfg.seq_len, 0);
+        }
+        int tokens[4] = {5, 0, 2, 7}, pos[4] = {3, 1, 0, 1};
+        const int seq[4] = {0, 1, 2, 2};
+        float want[4][H_VOCAB], want_x[4][H_DIM];
+        for (int k = 0; k < 4; k++) {
+            memcpy(want[k], transformer_forward(tokens[k], pos[k], &cfg, &w, &ref[seq[k]], &mc, tp),
+                   sizeof(want[k]));
+        }
+        /* The hidden states before the head: transformer_forward leaves the
+         * final-normed row in s->x, the rows path in sb.x (head 0). */
+        RunState *st[4] = {&mul[0], &mul[1], &mul[2], &mul[2]};
+        RunState sx[3];
+        for (int i = 0; i < 3; i++) {
+            TEST_ASSERT(run_state_alloc_model(&sx[i], &cfg, &mc, cfg.seq_len) == TN_OK, "x state");
+            sw_init(&sx[i].sw, cfg.seq_len, 0);
+        }
+        for (int p = 0; p < 3; p++) transformer_forward(ha[p], p, &cfg, &w, &sx[0], &mc, tp);
+        transformer_forward(3, 0, &cfg, &w, &sx[1], &mc, tp);
+        for (int k = 0; k < 4; k++) {
+            transformer_forward(tokens[k], pos[k], &cfg, &w, &sx[seq[k]], &mc, tp);
+            memcpy(want_x[k], sx[seq[k]].x, sizeof(want_x[k]));
+        }
+        TEST_ASSERT(transformer_forward_multi_rows(tokens, NULL, pos, st, 4, 0, NULL, &cfg, &w, &sb,
+                                                   &mc, tp, NULL) == TN_OK, "rows call (no head)");
+        float got_x[4][H_DIM];
+        for (int k = 0; k < 4; k++) {
+            memcpy(got_x[k], sb.x + (size_t)k * H_DIM, sizeof(got_x[k]));
+            tn_rmsnorm(got_x[k], got_x[k], w.rms_final_weight, H_DIM, cfg.rms_norm_eps);
+        }
+        TEST_ASSERT(memcmp(got_x, want_x, sizeof(want_x)) == 0,
+                    pass ? "Qwen3.5 rows of 3 sequences == each stepped alone (bits; 2-thread pool)"
+                         : "Qwen3.5 rows of 3 sequences == each stepped alone (bits)");
+        /* The same step again with the head, on states with the same
+         * histories (the rows call above advanced mul): logits too. */
+        for (int i = 0; i < 3; i++) run_state_free_model(&mul[i], &cfg, &mc);
+        for (int i = 0; i < 3; i++) {
+            TEST_ASSERT(run_state_alloc_model(&mul[i], &cfg, &mc, cfg.seq_len) == TN_OK, "rows state");
+            sw_init(&mul[i].sw, cfg.seq_len, 0);
+        }
+        for (int p = 0; p < 3; p++) transformer_forward(ha[p], p, &cfg, &w, &mul[0], &mc, tp);
+        transformer_forward(3, 0, &cfg, &w, &mul[1], &mc, tp);
+        for (int p = 0; p < 3; p++) transformer_forward(hc[p], p, &cfg, &w, &mul[2], &mc, tp);
+        sw_init(&mul[2].sw, cfg.seq_len, 0);
+        float got[4][H_VOCAB];
+        TEST_ASSERT(transformer_forward_multi(tokens, pos, st, 4, &cfg, &w, &sb, &mc, tp,
+                                              (float *)got) == TN_OK, "rows call");
+        int ok = 1;
+        for (int k = 0; k < 4; k++)
+            for (int i = 0; i < H_VOCAB; i++)
+                if (fabsf(want[k][i] - got[k][i]) > TOL) ok = 0;
+        TEST_ASSERT(ok, "each Qwen3.5 row's logits equal its own sequence's sequential forward");
+        int states_ok = 1;
+        for (int i = 0; i < 3; i++) {
+            const int next = i == 0 ? 4 : 2;
+            float a[H_VOCAB];
+            memcpy(a, transformer_forward(1, next, &cfg, &w, &ref[i], &mc, tp), sizeof(a));
+            states_ok &= memcmp(a, transformer_forward(1, next, &cfg, &w, &mul[i], &mc, tp),
+                                sizeof(a)) == 0;
+        }
+        TEST_ASSERT(states_ok, "the rows call leaves every Qwen3.5 state as stepping alone does");
+        for (int i = 0; i < 3; i++) {
+            run_state_free_model(&ref[i], &cfg, &mc);
+            run_state_free_model(&mul[i], &cfg, &mc);
+            run_state_free_model(&sx[i], &cfg, &mc);
+        }
+    }
+    attn_parallel_min_ctx_set(min_ctx0);
+    threadpool_destroy(tp2);
     spec_batch_scratch_free(&sb);
-    run_state_free(&s);
-    free_dense_ternary_model(&w);
+    /* The speculative verify pass still refuses the recurrence. */
+    RunState s;
+    TEST_ASSERT(run_state_alloc_model(&s, &cfg, &mc, cfg.seq_len) == TN_OK, "verify state");
+    SpecBatchScratch vb;
+    TEST_ASSERT(spec_batch_scratch_alloc(&vb, &cfg, 3) == TN_OK, "verify scratch");
+    int vt[3] = {1, 2, 3};
+    float vl[3][H_VOCAB];
+    TEST_ASSERT(transformer_forward_batch(vt, 0, 3, &cfg, &w, &s, &vb, &mc, NULL, (float *)vl) ==
+                    TN_ERR_UNSUPPORTED,
+                "transformer_forward_batch refuses has_linear_attn models with TN_ERR_UNSUPPORTED");
+    spec_batch_scratch_free(&vb);
+    run_state_free_model(&s, &cfg, &mc);
+    free_hybrid_model(&w, &hb);
 }
 
 int main(void) {
@@ -1027,6 +1198,6 @@ int main(void) {
     RUN_TEST(test_qwen3moe_batch_matches_sequential);
     RUN_TEST(test_qwen3moe_multi_matches_sequential);
     RUN_TEST(test_qwen3moe_paged_matches_contiguous);
-    RUN_TEST(test_linear_attn_returns_unsupported);
+    RUN_TEST(test_qwen35_multi_matches_sequential);
     TEST_SUMMARY();
 }

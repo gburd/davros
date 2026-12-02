@@ -59,7 +59,7 @@ static void hook(const tn_i8 *w, const float *x, int n, int n_tokens) {
 
 int trh_supported(const TrhSource *src) {
     return transformer_forward_multi_supported(src->w, src->mc) && !src->w->layers_are_ternary &&
-           src->w->wq && !(src->mc && src->mc->is_moe);
+           src->w->wq && !(src->mc && (src->mc->is_moe || src->mc->has_linear_attn));
 }
 
 int trh_input_of(const char *name, int *layer) {

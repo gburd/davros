@@ -5,6 +5,7 @@
 #include "core/moe_config.h"
 #include "core/run_state.h"
 #include "core/weights.h"
+#include "speculative/spec_scratch.h"
 #include "threading/thread_pool.h"
 
 /* Largest shape qwen35_attention.c accepts (Bonsai-27B's largest is
@@ -28,5 +29,22 @@
 void qwen35_attention_forward(RunState *s, const TransformerWeights *w,
                                const Config *cfg, const MoEConfig *mc,
                                int layer, int pos, ThreadPool *tp);
+
+/**
+ * Qwen3.5/3.6 hybrid attention over n_tokens rows (2026-12-01, ROADMAP 3.1):
+ * row k belongs to states[k] at position pos_arr[k], the contract of
+ * attention_forward_multi() (attention.h); rows of one state come in
+ * position order. The projections run once over all rows; QK-norm, rotary,
+ * the KV writes and reads, the conv, the delta-rule recurrence and the gated
+ * norm run per row in that row's own state, through the code the one-row
+ * path runs. A row at position 0 clears its state's linear-attention layer
+ * first. Every state needs q35_run_state_alloc() state. Returns
+ * TN_ERR_INVALID_ARGS for a state without it, TN_ERR_OOM when the rows'
+ * scratch cannot be had.
+ */
+TernaryError qwen35_attention_forward_rows(RunState *const *states, const int *pos_arr,
+                                           SpecBatchScratch *sb, const TransformerWeights *w,
+                                           const Config *cfg, const MoEConfig *mc, int layer,
+                                           int n_tokens, ThreadPool *tp);
 
 #endif /* TN_QWEN35_ATTENTION_H */
