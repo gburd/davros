@@ -570,10 +570,11 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
 
     cfg->dim       = (int)gguf_meta_u32(hdr, emb_key,  0);
     cfg->n_layers  = (int)gguf_meta_u32(hdr, blk_key,  0);
-    /* DeepSeek-V3 / GLM conversions with their MTP block keep it as the last
-     * nextn_predict_layers blocks (llama.cpp n_layer()); davros runs the
-     * trunk only, and those tensors stay unused. */
-    if (strcmp(arch, "deepseek2") == 0) {
+    /* DeepSeek-V3 / GLM conversions, and ggml-org's Qwen3.5 (2026-11), with
+     * their MTP block keep it as the last nextn_predict_layers blocks
+     * (llama.cpp n_layer()); davros runs the trunk only, and those tensors
+     * stay unused. */
+    if (strcmp(arch, "deepseek2") == 0 || strcmp(arch, "qwen35") == 0) {
         char nk[128];
         snprintf(nk, sizeof(nk), "%s.nextn_predict_layers", arch);
         const int nextn = (int)gguf_meta_u32(hdr, nk, 0);
@@ -1389,6 +1390,26 @@ static size_t quant_bytes_for_elems(GGUFType type, size_t n_elems) {
     }
 }
 
+/* *v = rows [row0, row0 + n_rows) of the 2-D tensor t, sharing its data:
+ * the fused attn_qkv and gate+up tensors of Phi-3 hold several
+ * projections one after the other, and a row of every supported type is a
+ * whole number of blocks. Returns 0 (with a message) for a type whose row
+ * size is unknown here or a range past the tensor. */
+static int fused_rows(GGUFTensor *v, const GGUFTensor *t, int row0, int n_rows) {
+    const size_t rb = quant_bytes_for_elems(t->type, (size_t)t->dims[0]);
+    if (rb == 0 || t->n_dims != 2 || row0 < 0 || (uint64_t)row0 + (uint64_t)n_rows > t->dims[1] ||
+        (size_t)(row0 + n_rows) * rb > t->size_bytes) {
+        fprintf(stderr, "[gguf_loader] cannot split fused tensor '%s' (type %s)\n", t->name,
+                gguf_type_name(t->type));
+        return 0;
+    }
+    *v = *t;
+    v->data = (const char *)t->data + (size_t)row0 * rb;
+    v->dims[1] = (uint64_t)n_rows;
+    v->size_bytes = (size_t)n_rows * rb;
+    return 1;
+}
+
 /* The MoE forward pass decodes a layer's up experts with the gate experts'
  * type (expert_w13_quant_per_layer); down has its own. A file whose up type
  * differs from gate decoded up wrongly, and could read the last expert past
@@ -2047,6 +2068,21 @@ static TernaryError weights_from_gguf_deepseek2(
  * Bonsai models, every other type through tensor_typed (Q4_K, Q5_K, Q6_K
  * and Q8_0 zero-copy). Mainline ggml's 64-element Q2_0 has no kernel and
  * is refused. */
+/* q35_proj on a tensor whose shape the caller checked (or a row view of
+ * a fused one: fused_rows()). */
+static TernaryError q35_proj_t(const GGUFTensor *t, GGUFWeightStore *store, int d_rows,
+                               int n_inner, tn_i8 **out, int *type_out) {
+    if (t->type != GGUF_TYPE_Q2_0) return tensor_typed(t, d_rows, n_inner, store, out, type_out);
+    if (t->q2_0_group != 128) {
+        fprintf(stderr, "[gguf_loader] qwen35: '%s' uses mainline ggml's 64-element Q2_0 "
+                        "blocks; only PrismML's 128-element Q2_0 is supported\n", t->name);
+        return TN_ERR_UNSUPPORTED;
+    }
+    *out = (tn_i8 *)t->data;
+    *type_out = WEIGHT_TYPE_Q2_0;
+    return TN_OK;
+}
+
 static TernaryError q35_proj(const GGUFHeader *hdr, GGUFWeightStore *store, const char *name,
                              int d_rows, int n_inner, tn_i8 **out, int *type_out) {
     const GGUFTensor *t = gguf_find_tensor(hdr, name);
@@ -2055,15 +2091,31 @@ static TernaryError q35_proj(const GGUFHeader *hdr, GGUFWeightStore *store, cons
         return TN_ERR_INVALID_WEIGHTS;
     }
     if (!tensor_shape_ok(t, (uint64_t)n_inner, (uint64_t)d_rows)) return TN_ERR_INVALID_WEIGHTS;
-    if (t->type != GGUF_TYPE_Q2_0) return tensor_typed(t, d_rows, n_inner, store, out, type_out);
-    if (t->q2_0_group != 128) {
-        fprintf(stderr, "[gguf_loader] qwen35: '%s' uses mainline ggml's 64-element Q2_0 "
-                        "blocks; only PrismML's 128-element Q2_0 is supported\n", name);
-        return TN_ERR_UNSUPPORTED;
-    }
-    *out = (tn_i8 *)t->data;
-    *type_out = WEIGHT_TYPE_Q2_0;
-    return TN_OK;
+    return q35_proj_t(t, store, d_rows, n_inner, out, type_out);
+}
+
+/* Two projections of layer l stored as one tensor `fused` of rows_a + rows_b
+ * rows over dim inputs, a's rows first (ggml-org's conversions since
+ * 2026-11: attn_qkv_gate = [attn_qkv | attn_gate], ssm_beta_alpha =
+ * [ssm_beta | ssm_alpha], as llama.cpp's create_merged), as row views into
+ * the file. Returns 1 when the file has no such tensor (the caller loads
+ * the separate ones), 0 when both views loaded, -1 on an error (message
+ * printed, *err set). */
+static int q35_fused_pair(const GGUFHeader *hdr, GGUFWeightStore *store, int l, const char *fused,
+                          int rows_a, int rows_b, int dim, tn_i8 **out_a, int *type_a,
+                          tn_i8 **out_b, int *type_b, TernaryError *err) {
+    char nb[128];
+    snprintf(nb, sizeof(nb), "blk.%d.%s", l, fused);
+    const GGUFTensor *t = gguf_find_tensor(hdr, nb);
+    if (!t) return 1;
+    GGUFTensor va, vb;
+    *err = TN_ERR_INVALID_WEIGHTS;
+    if (!tensor_shape_ok(t, (uint64_t)dim, (uint64_t)rows_a + (uint64_t)rows_b) ||
+        !fused_rows(&va, t, 0, rows_a) || !fused_rows(&vb, t, rows_a, rows_b))
+        return -1;
+    *err = q35_proj_t(&va, store, rows_a, dim, out_a, type_a);
+    if (*err == TN_OK) *err = q35_proj_t(&vb, store, rows_b, dim, out_b, type_b);
+    return *err == TN_OK ? 0 : -1;
 }
 
 #define Q35_PROJ(field, types, tname, d_rows, n_inner) do {                \
@@ -2152,14 +2204,28 @@ static TernaryError weights_from_gguf_qwen35(
             Q35_LOAD_NORM(w->q35_attn_k_norm, "attn_k_norm.weight", head_dim);
             w->sq[l] = w->sk[l] = w->sv[l] = w->so[l] = 1.0f;
         } else {
-            /* Linear attention (Gated DeltaNet) */
-            Q35_PROJ(w->q35_ssm_qkv,   w->q35_ssm_type[0], "attn_qkv.weight", conv_dim, dim);
-            Q35_PROJ(w->q35_ssm_gate,  w->q35_ssm_type[1], "attn_gate.weight", value_dim, dim);
+            /* Linear attention (Gated DeltaNet): qkv and gate, and beta and
+             * alpha, as separate tensors or each pair fused. */
+            TernaryError fe = TN_OK;
+            int r = q35_fused_pair(hdr, store, l, "attn_qkv_gate.weight", conv_dim, value_dim, dim,
+                                   &w->q35_ssm_qkv[l], &w->q35_ssm_type[0][l],
+                                   &w->q35_ssm_gate[l], &w->q35_ssm_type[1][l], &fe);
+            if (r < 0) return fe;
+            if (r > 0) {
+                Q35_PROJ(w->q35_ssm_qkv,  w->q35_ssm_type[0], "attn_qkv.weight", conv_dim, dim);
+                Q35_PROJ(w->q35_ssm_gate, w->q35_ssm_type[1], "attn_gate.weight", value_dim, dim);
+            }
             Q35_LOAD_NORM(w->q35_ssm_conv1d, "ssm_conv1d.weight", (size_t)mc->ssm_conv_kernel * conv_dim);
             Q35_LOAD_NORM(w->q35_ssm_dt_bias, "ssm_dt.bias", n_v_heads);
             Q35_LOAD_NORM(w->q35_ssm_a,      "ssm_a", n_v_heads);
-            Q35_PROJ(w->q35_ssm_alpha, w->q35_ssm_type[2], "ssm_alpha.weight", n_v_heads, dim);
-            Q35_PROJ(w->q35_ssm_beta,  w->q35_ssm_type[3], "ssm_beta.weight", n_v_heads, dim);
+            r = q35_fused_pair(hdr, store, l, "ssm_beta_alpha.weight", n_v_heads, n_v_heads, dim,
+                               &w->q35_ssm_beta[l], &w->q35_ssm_type[3][l],
+                               &w->q35_ssm_alpha[l], &w->q35_ssm_type[2][l], &fe);
+            if (r < 0) return fe;
+            if (r > 0) {
+                Q35_PROJ(w->q35_ssm_alpha, w->q35_ssm_type[2], "ssm_alpha.weight", n_v_heads, dim);
+                Q35_PROJ(w->q35_ssm_beta,  w->q35_ssm_type[3], "ssm_beta.weight", n_v_heads, dim);
+            }
             Q35_LOAD_NORM(w->q35_ssm_norm,   "ssm_norm.weight", mc->ssm_state_size);
             Q35_PROJ(w->q35_ssm_out,   w->q35_ssm_type[4], "ssm_out.weight", dim, value_dim);
         }
@@ -2649,26 +2715,6 @@ static TernaryError gpt_oss_layer_extras(TransformerWeights *w, const GGUFHeader
 static const char *name_with(char *buf, int l, const char *suffix) {
     snprintf(buf, 128, "blk.%d.%s", l, suffix);
     return buf;
-}
-
-/* *v = rows [row0, row0 + n_rows) of the 2-D tensor t, sharing its data:
- * the fused attn_qkv and gate+up tensors of Phi-3 hold several
- * projections one after the other, and a row of every supported type is a
- * whole number of blocks. Returns 0 (with a message) for a type whose row
- * size is unknown here or a range past the tensor. */
-static int fused_rows(GGUFTensor *v, const GGUFTensor *t, int row0, int n_rows) {
-    const size_t rb = quant_bytes_for_elems(t->type, (size_t)t->dims[0]);
-    if (rb == 0 || t->n_dims != 2 || row0 < 0 || (uint64_t)row0 + (uint64_t)n_rows > t->dims[1] ||
-        (size_t)(row0 + n_rows) * rb > t->size_bytes) {
-        fprintf(stderr, "[gguf_loader] cannot split fused tensor '%s' (type %s)\n", t->name,
-                gguf_type_name(t->type));
-        return 0;
-    }
-    *v = *t;
-    v->data = (const char *)t->data + (size_t)row0 * rb;
-    v->dims[1] = (uint64_t)n_rows;
-    v->size_bytes = (size_t)n_rows * rb;
-    return 1;
 }
 
 /* One encoder projection: rows x cols, zero-copy in the dense kernels'

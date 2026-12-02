@@ -1765,24 +1765,31 @@ static void test_qwen35_shape_limits(void) {
     }
 }
 
-/* Qwen3.5 in a type other than PrismML Q2_0 (2026-11-29, B19): a tiny
- * hybrid (layers 0-2 Gated DeltaNet, layer 3 full attention) in F32 loads
- * with every tensor used and runs through the dense dispatch. A second
- * sequence started at position 0 gives the first one's logits: the
- * conv history and the recurrent state start empty for each sequence
- * (they carried over before, so a second prompt or PPL chunk began from
- * the previous one's state). */
+/* A tiny Qwen3.5 hybrid in F32 (layers 0-2 Gated DeltaNet, layer 3 full
+ * attention). fused, as ggml-org's conversions: each Gated DeltaNet layer's
+ * attn_qkv and attn_gate as one attn_qkv_gate, and ssm_beta and ssm_alpha
+ * as one ssm_beta_alpha, a's rows first, and an MTP block 4 after the
+ * trunk (nextn_predict_layers 1, two of its tensors here); the weights are
+ * the same as in the separate file, so both give the same logits. */
 enum { QD = 64, QH = 2, QKV = 1, QHD = 32, QFF = 64, QG = 2, QS = 16, QT = 2, QL = 4 };
 
-/* The tiny hybrid both Qwen3.5 tests load: layers 0-2 Gated DeltaNet,
- * layer 3 full attention, every tensor F32. */
-static GGUFHeader *build_qwen35(void) {
+/* A fixture value of element k of tensor `suffix` in `layer` (-1 for the
+ * global tensors). */
+static float q35_value(const char *suffix, int layer, size_t k) {
+    unsigned hsh = 2166136261u;
+    for (const char *c = suffix; *c; c++) hsh = (hsh ^ (unsigned char)*c) * 16777619u;
+    hsh ^= (unsigned)(layer + 1) * 977u;
+    return 0.05f * sinf(0.37f * (float)k + 0.001f * (float)(hsh % 10007u));
+}
+
+static GGUFHeader *build_qwen35(int fused) {
     const int key_dim = QG * QS, value_dim = QT * QS, conv_dim = 2 * key_dim + value_dim;
     GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
     h->version = 3;
     snprintf(h->arch, sizeof(h->arch), "qwen35");
     meta_arch_u32(h, "embedding_length", QD);
-    meta_arch_u32(h, "block_count", QL);
+    meta_arch_u32(h, "block_count", QL + (fused ? 1 : 0));
+    if (fused) meta_arch_u32(h, "nextn_predict_layers", 1);
     meta_arch_u32(h, "attention.head_count", QH);
     meta_arch_u32(h, "attention.head_count_kv", QKV);
     meta_arch_u32(h, "feed_forward_length", QFF);
@@ -1813,57 +1820,111 @@ static GGUFHeader *build_qwen35(void) {
             QT2("attn_output.weight", QH * QHD, QD);
             QT2("attn_q_norm.weight", QHD, 0);
             QT2("attn_k_norm.weight", QHD, 0);
+            continue;
+        }
+        if (fused) {
+            QT2("attn_qkv_gate.weight", QD, conv_dim + value_dim);
+            QT2("ssm_beta_alpha.weight", QD, 2 * QT);
         } else {
             QT2("attn_qkv.weight", QD, conv_dim);
             QT2("attn_gate.weight", QD, value_dim);
-            QT2("ssm_conv1d.weight", 4, conv_dim);
-            QT2("ssm_dt.bias", QT, 0);
-            QT2("ssm_a", QT, 0);
-            QT2("ssm_alpha.weight", QD, QT);
             QT2("ssm_beta.weight", QD, QT);
-            QT2("ssm_norm.weight", QS, 0);
-            QT2("ssm_out.weight", value_dim, QD);
+            QT2("ssm_alpha.weight", QD, QT);
         }
+        QT2("ssm_conv1d.weight", 4, conv_dim);
+        QT2("ssm_dt.bias", QT, 0);
+        QT2("ssm_a", QT, 0);
+        QT2("ssm_norm.weight", QS, 0);
+        QT2("ssm_out.weight", value_dim, QD);
+    }
+    if (fused) {
+        const int l = QL;
+        QT2("attn_norm.weight", QD, 0);
+        QT2("nextn.eh_proj.weight", 2 * QD, QD);
     }
 #undef QT2
+    /* Each value from its logical tensor, layer and index (q35_value), so
+     * a fused tensor's rows hold the separate tensors' values in order. */
+    for (uint64_t i = 0; i < h->n_tensors; i++) {
+        GGUFTensor *ts = &h->tensors[i];
+        float *d = (float *)ts->data;
+        const size_t n_el = ts->size_bytes / sizeof(float);
+        int layer = -1;
+        const char *a = ts->name, *b = NULL;
+        size_t na = n_el;
+        if (strncmp(ts->name, "blk.", 4) == 0) {
+            layer = atoi(ts->name + 4);
+            a = strchr(ts->name + 4, '.') + 1;
+        }
+        if (strcmp(a, "attn_qkv_gate.weight") == 0) {
+            a = "attn_qkv.weight", b = "attn_gate.weight", na = (size_t)QD * conv_dim;
+        } else if (strcmp(a, "ssm_beta_alpha.weight") == 0) {
+            a = "ssm_beta.weight", b = "ssm_alpha.weight", na = (size_t)QD * QT;
+        }
+        const float base = strstr(ts->name, "norm") ? 1.0f : 0.0f;
+        for (size_t k = 0; k < n_el; k++)
+            d[k] = base + (k < na ? q35_value(a, layer, k) : q35_value(b, layer, k - na));
+    }
     return h;
 }
 
+/* Qwen3.5 in a type other than PrismML Q2_0 (2026-11-29, B19): the F32
+ * hybrid loads with every tensor used and runs through the dense
+ * dispatch. A second sequence started at position 0 gives the first one's
+ * logits: the conv history and the recurrent state start empty for each
+ * sequence (they carried over before, so a second prompt or PPL chunk began
+ * from the previous one's state). The fused layout (2026-12-02) loads with
+ * every tensor used and gives the separate layout's logits. */
 static void test_qwen35_any_type_and_state_reset(void) {
-    GGUFHeader *h = build_qwen35();
-    Loaded L;
-    const int loaded = load(h, &L) == TN_OK;
-    TEST_ASSERT(loaded && !L.w.q35_is_q2_0_model && L.w.q35_ssm_type[4][0] == WEIGHT_TYPE_F32,
-                "an F32 qwen35 file loads (not only PrismML Q2_0)");
-    TEST_ASSERT(weights_gguf_last_unused_count() == 0, "every qwen35 tensor is used");
-    if (!loaded) { unload(&L, h); return; }
-    /* KV: only the full-attention layer (layer 3) has a cache; the
-     * budget counts it alone, and committing rows commits that cache's. */
-    TEST_ASSERT(kv_strategy_bytes_per_token(&L.cfg, &L.mc) == 1 * QKV * QHD * 4 * 2,
-                "KV budget counts the full-attention layer only");
-    RunState s;
-    L.cfg.seq_len = 8;
-    TEST_ASSERT(run_state_alloc_ex(&s, &L.cfg, 8, true) == TN_OK &&
-                    q35_run_state_alloc(&s, &L.cfg, &L.mc, 8) == TN_OK, "qwen35 state");
-    TEST_ASSERT(s.q35_head_dim == QHD && s.q35_key_cache[3] && !s.q35_key_cache[0],
-                "K/V caches for the full-attention layer only");
-    run_state_kv_reserve(&s, &L.cfg, 5);
-    TEST_ASSERT(s.kv_committed == 5, "qwen35 KV rows are committed and counted");
-    float first[V], second[V];
-    for (int pass = 0; pass < 2; pass++) {
-        sw_init(&s.sw, 8, 0);
-        const float *lg = NULL;
-        for (int pos = 0; pos < 3; pos++)
-            lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
-        memcpy(pass ? second : first, lg, sizeof(first));
+    float logits[2][V];
+    for (int fused = 0; fused < 2; fused++) {
+        GGUFHeader *h = build_qwen35(fused);
+        Loaded L;
+        const int loaded = load(h, &L) == TN_OK;
+        TEST_ASSERT(loaded && !L.w.q35_is_q2_0_model && L.w.q35_ssm_type[4][0] == WEIGHT_TYPE_F32,
+                    fused ? "a fused qwen35 file (attn_qkv_gate, ssm_beta_alpha) loads"
+                          : "an F32 qwen35 file loads (not only PrismML Q2_0)");
+        TEST_ASSERT(L.cfg.n_layers == QL && weights_gguf_last_unused_count() == (fused ? 2 : 0),
+                    "the trunk's 4 layers run, every trunk tensor used (the MTP block's not)");
+        if (!loaded) { unload(&L, h); return; }
+        /* KV: only the full-attention layer (layer 3) has a cache; the
+         * budget counts it alone, and committing rows commits that cache's. */
+        TEST_ASSERT(kv_strategy_bytes_per_token(&L.cfg, &L.mc) == 1 * QKV * QHD * 4 * 2,
+                    "KV budget counts the full-attention layer only");
+        RunState s;
+        L.cfg.seq_len = 8;
+        TEST_ASSERT(run_state_alloc_ex(&s, &L.cfg, 8, true) == TN_OK &&
+                        q35_run_state_alloc(&s, &L.cfg, &L.mc, 8) == TN_OK, "qwen35 state");
+        TEST_ASSERT(s.q35_head_dim == QHD && s.q35_key_cache[3] && !s.q35_key_cache[0],
+                    "K/V caches for the full-attention layer only");
+        run_state_kv_reserve(&s, &L.cfg, 5);
+        TEST_ASSERT(s.kv_committed == 5, "qwen35 KV rows are committed and counted");
+        float first[V], second[V];
+        for (int pass = 0; pass < 2; pass++) {
+            sw_init(&s.sw, 8, 0);
+            const float *lg = NULL;
+            for (int pos = 0; pos < 3; pos++)
+                lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+            memcpy(pass ? second : first, lg, sizeof(first));
+        }
+        int finite = 1;
+        for (int v = 0; v < V; v++) finite &= isfinite(first[v]);
+        TEST_ASSERT(finite && memcmp(first, second, sizeof(first)) == 0,
+                    "a second sequence from position 0 gives the first one's logits");
+        memcpy(logits[fused], first, sizeof(first));
+        q35_run_state_free(&s, &L.cfg, &L.mc);
+        run_state_free(&s);
+        unload(&L, h);
     }
-    int finite = 1;
-    for (int v = 0; v < V; v++) finite &= isfinite(first[v]);
-    TEST_ASSERT(finite && memcmp(first, second, sizeof(first)) == 0,
-                "a second sequence from position 0 gives the first one's logits");
-    q35_run_state_free(&s, &L.cfg, &L.mc);
-    run_state_free(&s);
-    unload(&L, h);
+    float d = 0.0f, mx = 0.0f;
+    for (int v = 0; v < V; v++) {
+        d = fmaxf(d, fabsf(logits[0][v] - logits[1][v]));
+        mx = fmaxf(mx, fabsf(logits[0][v]));
+    }
+    char msg[128];
+    snprintf(msg, sizeof(msg), "fused and separate qwen35 layouts give the same logits (%.3g of %.3g)",
+             (double)d, (double)mx);
+    TEST_ASSERT(mx > 0.0f && d == 0.0f, msg);
 }
 
 /* Writes h's metadata and F32 tensors as a GGUF file at path, for a test
@@ -1976,7 +2037,7 @@ static void test_qwen35_context_is_the_state(void) {
     char bytes[32];
     snprintf(bytes, sizeof(bytes), "%d", CAP * QKV * QHD * 2 * (int)sizeof(float));
     setenv("DAVROS_TEST_Q35_KV_BYTES", bytes, 1);
-    GGUFHeader *h = build_qwen35();
+    GGUFHeader *h = build_qwen35(0);
     const char *path = tn_test_tmp("qwen35_ctx.gguf");
     static LoadedModel M;
     memset(&M, 0, sizeof(M));
