@@ -95,7 +95,7 @@ int rope_layout_for_arch(const char *arch) {
         "starcoder2", "gptneox", "falcon", "olmo2", "olmoe", "openelm", "codeshell",
         "orion", "nemotron", "exaone", "exaone4", "minicpm3", "dbrx", "grok",
         "plamo", "plamo2", "dots1", "hunyuan-moe", "hunyuan-dense", "smallthinker",
-        "seed_oss", "lfm2", NULL
+        "seed_oss", "lfm2", "minimax-m2", NULL
     };
     if (!arch) return ROPE_LAYOUT_NORM;
     for (int i = 0; neox[i]; i++)

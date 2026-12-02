@@ -296,7 +296,8 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
 static const char *const k_supported_archs[] = {
     "llama", "llama4", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba",
     "nemotron_h_moe", "gemma2", "gemma3", "phi2", "phi3", "phimoe", "gpt-oss", "smollm3",
-    "starcoder2", "granite", "granitemoe", "olmo2", "olmoe", "falcon", "command-r", "cohere2",
+    "starcoder2", "granite", "granitemoe", "olmo2", "olmoe", "minimax-m2", "falcon", "command-r",
+    "cohere2",
     "bert", "nomic-bert", "modern-bert", "bitnet*", NULL
 };
 
@@ -335,6 +336,7 @@ static int arch_wide_attention(const char *arch) {
            strcmp(arch, "llama4") == 0 || strcmp(arch, "smollm3") == 0 ||
            strcmp(arch, "granite") == 0 || strcmp(arch, "olmo2") == 0 ||
            strcmp(arch, "olmoe") == 0 || strcmp(arch, "granitemoe") == 0 ||
+           strcmp(arch, "minimax-m2") == 0 ||
            strcmp(arch, "falcon") == 0 || arch_is_cohere(arch);
 }
 
@@ -403,14 +405,14 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
         strcmp(arch, "llama") != 0 && strcmp(arch, "nemotron_h_moe") != 0 &&
         strcmp(arch, "gpt-oss") != 0 && strcmp(arch, "llama4") != 0 &&
         strcmp(arch, "olmoe") != 0 && strcmp(arch, "granitemoe") != 0 &&
-        strcmp(arch, "phimoe") != 0) {
+        strcmp(arch, "phimoe") != 0 && strcmp(arch, "minimax-m2") != 0) {
         char k[128];
         snprintf(k, sizeof(k), "%s.expert_count", arch);
         if (gguf_meta_u32(hdr, k, 0) > 0 || gguf_find_tensor(hdr, "blk.0.ffn_gate_inp.weight") ||
             gguf_find_tensor(hdr, "blk.0.ffn_up_exps.weight"))
             return arch_refuse(arch, "mixture-of-experts layers are only supported for llama "
                                      "(Mixtral), llama4, olmoe, granitemoe, phimoe, "
-                                     "deepseek2, qwen3moe and nemotron_h_moe");
+                                     "minimax-m2, deepseek2, qwen3moe and nemotron_h_moe");
     }
     /* DeepSeek: the split layout of current conversions (key_length_mla,
      * attn_k_b / attn_v_b, optional query LoRA) runs the absorbed MLA; the
@@ -688,8 +690,9 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
     /* DeepSeek-V3 / GLM conversions, and ggml-org's Qwen3.5 (2026-11), with
      * their MTP block keep it as the last nextn_predict_layers blocks
      * (llama.cpp n_layer()); davros runs the trunk only, and those tensors
-     * stay unused. */
-    if (strcmp(arch, "deepseek2") == 0 || strcmp(arch, "qwen35") == 0) {
+     * stay unused. MiniMax-M2 (use_mtp) is read the same way. */
+    if (strcmp(arch, "deepseek2") == 0 || strcmp(arch, "qwen35") == 0 ||
+        strcmp(arch, "minimax-m2") == 0) {
         char nk[128];
         snprintf(nk, sizeof(nk), "%s.nextn_predict_layers", arch);
         const int nextn = (int)gguf_meta_u32(hdr, nk, 0);
@@ -853,7 +856,14 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
     }
     /* OLMoE (llama.cpp olmoe.cpp): OLMo 2's QK-norm over all of Q and of
      * K, with the usual pre-norms. */
-    if (strcmp(hdr->arch, "olmoe") == 0) cfg->qk_norm_full = 1;
+    if (strcmp(hdr->arch, "olmoe") == 0 || strcmp(hdr->arch, "minimax-m2") == 0)
+        cfg->qk_norm_full = 1;
+    /* MiniMax-M2 rotates the first rope.dimension_count dims of a head
+     * (64 of 128), as Phi-3 does. */
+    if (strcmp(hdr->arch, "minimax-m2") == 0) {
+        TernaryError pe = phi3_config(cfg, hdr);
+        if (pe != TN_OK) return pe;
+    }
     if (strcmp(hdr->arch, "olmo2") == 0) {
         /* llama.cpp olmo2.cpp: QK-norm over all of Q and of K. OLMo 3's
          * sliding window (attention.sliding_window) is not implemented. */
@@ -1239,7 +1249,8 @@ static TernaryError generic_moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
     uint32_t ff             = gguf_meta_u32(hdr, MK("feed_forward_length"), 0);
     mc->expert_hidden_dim   = (int)gguf_meta_u32(hdr, MK("expert_feed_forward_length"), ff);
     uint32_t gating         = gguf_meta_u32(hdr, MK("expert_gating_func"), 0);
-    if (gating != 0 && gating != MOE_GATING_SOFTMAX)
+    const int minimax = strcmp(hdr->arch, "minimax-m2") == 0;
+    if (gating != 0 && gating != MOE_GATING_SOFTMAX && !(minimax && gating == MOE_GATING_SIGMOID))
         why = "expert_gating_func other than softmax (1) is not supported for this architecture";
     else if (strcmp(hdr->arch, "granitemoe") != 0 &&
              (gguf_meta_u32(hdr, MK("expert_shared_count"), 0) > 0 ||
@@ -1247,7 +1258,7 @@ static TernaryError generic_moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
         why = "shared experts are not supported for this architecture";
     else if (gguf_meta_u32(hdr, MK("expert_group_count"), 0) > 1)
         why = "expert groups (expert_group_count) are not supported";
-    else if (gguf_find_tensor(hdr, "blk.0.exp_probs_b.bias"))
+    else if (!minimax && gguf_find_tensor(hdr, "blk.0.exp_probs_b.bias"))
         why = "expert selection biases (exp_probs_b) are not supported";
     else if (gguf_find_tensor(hdr, "blk.0.ffn_gate_up_exps.weight"))
         why = "fused gate+up expert tensors (ffn_gate_up_exps) are not supported";
@@ -1280,6 +1291,17 @@ static TernaryError generic_moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
             mc->n_shared_experts = 1;
             mc->shared_expert_hidden_dim = (int)shff;
         }
+    }
+    if (strcmp(hdr->arch, "minimax-m2") == 0) {
+        /* llama.cpp minimax-m2.cpp: DeepSeek-V3's routing: the gating of
+         * expert_gating_func (sigmoid in the published files), the top-k
+         * picked on the scores plus exp_probs_b, their unbiased scores
+         * renormalized, times expert_weights_scale when given. */
+        moe_config_read_gating(mc, hdr, MOE_GATING_SIGMOID, 1);
+        mc->expert_weights_norm = 1;
+        mc->first_k_dense_replace = 0;
+        mc->is_moe = true;
+        return moe_shape_check(hdr, mc);
     }
     if (strcmp(hdr->arch, "olmoe") == 0) {
         /* llama.cpp olmoe.cpp: softmax over the router logits, the top-k
@@ -1425,7 +1447,8 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
                     hdr->arch, vl, head);
             return TN_ERR_UNSUPPORTED;
         }
-        if (rd && rd != head && !(arch_is_phi(hdr->arch) && rd < head && rd % 2 == 0)) {
+        const int partial_ok = arch_is_phi(hdr->arch) || strcmp(hdr->arch, "minimax-m2") == 0;
+        if (rd && rd != head && !(partial_ok && rd < head && rd % 2 == 0)) {
             fprintf(stderr, "[gguf_loader] %s: rope.dimension_count %u differs from the head "
                             "width %u; partial rotary embedding is not supported for this "
                             "architecture\n", hdr->arch, rd, head);
@@ -3858,6 +3881,11 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             if (strcmp(hdr->arch, "phimoe") == 0) {
                 w->bo[l] = f32_exact(hdr, name_with(name_buf, l, "attn_output.bias"), (size_t)dim);
                 if (!w->bo[l]) return TN_ERR_INVALID_WEIGHTS;
+            }
+            if (strcmp(hdr->arch, "minimax-m2") == 0) {   /* the selection bias */
+                w->moe_probs_b[l] = f32_exact(hdr, name_with(name_buf, l, "exp_probs_b.bias"),
+                                              (size_t)gmc.num_experts);
+                if (!w->moe_probs_b[l]) return TN_ERR_INVALID_WEIGHTS;
             }
         } else if (arch_gelu_layernorm(hdr->arch)) {
             /* Phi-2, StarCoder2, Falcon: a gateless GELU FFN; w1 is the up

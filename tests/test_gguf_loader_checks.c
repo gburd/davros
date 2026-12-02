@@ -453,16 +453,20 @@ static void test_experts_in_other_archs_refused(void) {
 /* build_llama with the dense FFN replaced by a router ([D, ne], the
  * default fill) and ne stacked experts of width FF, top-k routing. Each
  * expert gets other values (the fill does not repeat every FF x D). */
-static GGUFHeader *build_moe_arch(const char *arch, int ne, int k);
+static GGUFHeader *build_moe_arch_head(const char *arch, int ne, int k, int head);
+static GGUFHeader *build_moe_arch(const char *arch, int ne, int k) {
+    return build_moe_arch_head(arch, ne, k, 0);
+}
 static GGUFHeader *build_mixtral(int ne, int k) { return build_moe_arch("llama", ne, k); }
 
 /* The Mixtral fixture under another architecture name (OLMoE). */
-static GGUFHeader *build_moe_arch(const char *arch, int ne, int k) {
+/* head: the per-head width (0: D / H), as build_llama's. */
+static GGUFHeader *build_moe_arch_head(const char *arch, int ne, int k, int head) {
     static const char *const from[3] = { "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight",
                                           "blk.0.ffn_down.weight" };
     static const char *const to[3] = { "blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight",
                                         "blk.0.ffn_down_exps.weight" };
-    GGUFHeader *h = build_llama(arch, 0);
+    GGUFHeader *h = build_llama(arch, head);
     meta_arch_u32(h, "expert_count", (uint32_t)ne);
     meta_arch_u32(h, "expert_used_count", (uint32_t)k);
     for (int i = 0; i < 3; i++) {
@@ -754,6 +758,13 @@ static float bf16_trunc(float f) {
  * (left as softmax probabilities when g_ref_renorm is 0), SwiGLU per expert,
  * the weighted sum into out. */
 static int g_ref_renorm = 1;
+/* > 0: NEOX rotation of the first g_ref_rot dims of each head only
+ * (MiniMax-M2's partial rotary) */
+static int g_ref_rot = 0;
+/* 1: MiniMax-M2's routing (DeepSeek-V3's): sigmoid scores, the top-k picked
+ * on the scores plus blk.0.exp_probs_b.bias, the picks' unbiased scores
+ * (renormalized as g_ref_renorm says) */
+static int g_ref_sigmoid = 0;
 /* PhiMoE: sparsemixer routing (top-2, each pick its own softmax over the
  * logits within 2 * 0.01 relative of it) and LayerNorms with biases. */
 static int g_ref_sparsemixer = 0, g_ref_layernorm = 0;
@@ -773,13 +784,19 @@ static void ref_moe_ffn(GGUFHeader *h, const float *xb, float *out) {
     float ga[FF], up[FF], tmp[64];
     int pick[MAXE], taken[MAXE] = { 0 };
     ref_matvec(p, xb, tdata(h, "blk.0.ffn_gate_inp.weight"), D, ne);
-    for (int e = 0; e < ne; e++) if (p[e] > mx) mx = p[e];
-    for (int e = 0; e < ne; e++) { p[e] = expf(p[e] - mx); sum += p[e]; }
-    for (int e = 0; e < ne; e++) p[e] /= sum;
+    float sel[MAXE];
+    if (g_ref_sigmoid) {
+        const float *b = tdata(h, "blk.0.exp_probs_b.bias");
+        for (int e = 0; e < ne; e++) { p[e] = 1.0f / (1.0f + expf(-p[e])); sel[e] = p[e] + b[e]; }
+    } else {
+        for (int e = 0; e < ne; e++) if (p[e] > mx) mx = p[e];
+        for (int e = 0; e < ne; e++) { p[e] = expf(p[e] - mx); sum += p[e]; }
+        for (int e = 0; e < ne; e++) { p[e] /= sum; sel[e] = p[e]; }
+    }
     for (int j = 0; j < k; j++) {
         int best = -1;
         for (int e = 0; e < ne; e++)
-            if (!taken[e] && (best < 0 || p[e] > p[best])) best = e;
+            if (!taken[e] && (best < 0 || sel[e] > sel[best])) best = e;
         pick[j] = best;
         taken[best] = 1;
         wsum += p[best];
@@ -857,11 +874,12 @@ static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
         }
         for (int hh = 0; (g_ref_olmoe || g_ref_neox) && hh < H + KVH; hh++) {   /* NEOX rope */
             float *v = hh < H ? q + hh * hd : kc[pos] + (hh - H) * hd;
-            for (int i = 0; i < hd / 2; i++) {
-                float th = (float)pos / powf(10000.0f, (float)(2 * i) / (float)hd);
-                float c = cosf(th), sn = sinf(th), a = v[i], b = v[i + hd / 2];
+            const int rot = g_ref_rot > 0 ? g_ref_rot : hd;
+            for (int i = 0; i < rot / 2; i++) {
+                float th = (float)pos / powf(10000.0f, (float)(2 * i) / (float)rot);
+                float c = cosf(th), sn = sinf(th), a = v[i], b = v[i + rot / 2];
                 v[i] = a * c - b * sn;
-                v[i + hd / 2] = a * sn + b * c;
+                v[i + rot / 2] = a * sn + b * c;
             }
         }
         for (int hh = 0; !g_ref_nope && !g_ref_olmoe && !g_ref_neox && hh < H + KVH; hh++) {
@@ -1606,6 +1624,18 @@ static void test_mixtral_matches_reference(void) {
     TEST_ASSERT(ran0 && d0 > 1e-3f * maxr, "the reference without renormalization differs from it");
 }
 
+/* The Q and K norm weights of a MoE fixture: 3 + a ripple, so the scores are
+ * sharp and the rotation shows in the logits (tensor_f32's +-0.1 makes the
+ * attention near uniform, where RoPE changes nothing). */
+static void sharp_qk_norms(GGUFHeader *h) {
+    const char *n[2] = { "blk.0.attn_q_norm.weight", "blk.0.attn_k_norm.weight" };
+    for (int i = 0; i < 2; i++) {
+        GGUFTensor *t = find_mut(h, n[i]);
+        for (size_t k = 0; k < t->size_bytes / sizeof(float); k++)
+            ((float *)t->data)[k] = 3.0f + 0.3f * sinf(0.9f * (float)k + (float)i);
+    }
+}
+
 /* OLMoE: the Mixtral fixture as olmoe, with OLMo 2's QK-norm over all of Q
  * and of K, NEOX rotation and the top-k softmax weights not renormalized
  * (llama.cpp olmoe.cpp), one token at a time. */
@@ -1615,6 +1645,7 @@ static void test_olmoe_matches_reference(void) {
     GGUFHeader *h = build_moe_arch("olmoe", 4, 2);
     tensor_f32(h, "blk.0.attn_q_norm.weight", (uint64_t)H * (D / H), 0);
     tensor_f32(h, "blk.0.attn_k_norm.weight", (uint64_t)KVH * (D / H), 0);
+    sharp_qk_norms(h);
     g_ref_olmoe = 1;
     g_ref_renorm = 0;
     ref_forward(h, D / H, 3, lg);
@@ -2988,6 +3019,69 @@ static void test_granite_multipliers(void) {
                 "granite with an attention-output bias is refused");
     free_bufs();
     free(h);
+}
+
+/* MiniMax-M2: the Mixtral fixture as minimax-m2 in the real model's shape
+ * (heads twice dim / head_count wide, so Q is twice dim, as 6144 against
+ * 3072; half of each head rotated, 4 of 8 as 64 of 128, where NEOX pairs
+ * differ from NORM's), with the full-width QK-norm (OLMoE's), sigmoid
+ * gating with a selection bias (exp_probs_b) and renormalized picks
+ * (llama.cpp minimax-m2.cpp), and an MTP block after the trunk
+ * (nextn_predict_layers 1), which does not run. The bias is large enough
+ * to change the picks: without it the reference differs. */
+static void test_minimax_m2_matches_reference(void) {
+    int ran;
+    float lg[V], unb[V], maxr = 0.0f, dunb = 0.0f;
+    enum { MHD = 8 };
+    GGUFHeader *h = build_moe_arch_head("minimax-m2", 4, 2, MHD);
+    meta_arch_u32(h, "expert_gating_func", MOE_GATING_SIGMOID);
+    meta_arch_u32(h, "rope.dimension_count", (uint32_t)(MHD / 2));
+    tensor_f32(h, "blk.0.attn_q_norm.weight", (uint64_t)H * MHD, 0);
+    tensor_f32(h, "blk.0.attn_k_norm.weight", (uint64_t)KVH * MHD, 0);
+    sharp_qk_norms(h);
+    /* The MTP block: block 1 of 2, after the trunk. */
+    for (uint64_t i = 0; i < h->n_meta; i++)
+        if (strcmp(h->meta[i].key, "minimax-m2.block_count") == 0) h->meta[i].val.u32 = 2;
+    meta_arch_u32(h, "nextn_predict_layers", 1);
+    tensor_f32(h, "blk.1.attn_norm.weight", D, 0);
+    tensor_f32(h, "blk.0.exp_probs_b.bias", 4, 0);
+    float *b = (float *)find_mut(h, "blk.0.exp_probs_b.bias")->data;
+    b[0] = 0.0f, b[1] = 0.5f, b[2] = -0.5f, b[3] = 1.0f;
+    g_ref_olmoe = 1;
+    g_ref_sigmoid = 1;
+    g_ref_rot = MHD / 2;
+    ref_forward(h, MHD, 3, lg);
+    b[0] = b[1] = b[2] = b[3] = 0.0f;
+    ref_forward(h, MHD, 3, unb);
+    b[0] = 0.0f, b[1] = 0.5f, b[2] = -0.5f, b[3] = 1.0f;
+    float full[V], dfull = 0.0f;
+    g_ref_rot = 0;
+    ref_forward(h, MHD, 3, full);
+    g_ref_rot = MHD / 2;
+    for (int v = 0; v < V; v++) {
+        maxr = fmaxf(maxr, fabsf(lg[v]));
+        dunb = fmaxf(dunb, fabsf(unb[v] - lg[v]));
+        dfull = fmaxf(dfull, fabsf(full[v] - lg[v]));
+    }
+    Config cfg;
+    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_OK && cfg.n_layers == 1 &&
+                    cfg.rope_dim == MHD / 2 &&
+                cfg.qk_norm_full && cfg.rope_layout == ROPE_LAYOUT_NEOX,
+                "minimax-m2: the trunk only, NEOX partial rotary of half the head, "
+                "QK-norm over all heads");
+    float d = forward_vs_ref(h, MHD, 3, &ran);
+    g_ref_olmoe = 0;
+    g_ref_sigmoid = 0;
+    g_ref_rot = 0;
+    TEST_ASSERT(dunb > 1e-3f * maxr, "the selection bias changes the reference's picks");
+    char msg0[128];
+    snprintf(msg0, sizeof(msg0), "the partial rotation changes the reference (%.3g of %.3g)",
+             (double)dfull, (double)maxr);
+    TEST_ASSERT(dfull > 1e-3f * maxr, msg0);
+    char msg[128];
+    snprintf(msg, sizeof(msg), "MiniMax-M2 matches the scalar reference (%.3g of %.3g)",
+             (double)d, (double)maxr);
+    TEST_ASSERT(ran && maxr > 0.0f && d < 1e-4f * maxr, msg);
 }
 
 /* PhiMoE (Phi-3.5-MoE): the Mixtral fixture as phimoe, as transformers'
@@ -4569,6 +4663,7 @@ int main(void) {
     RUN_TEST(test_olmoe_matches_reference);
     RUN_TEST(test_granitemoe_matches_reference);
     RUN_TEST(test_phimoe_matches_reference);
+    RUN_TEST(test_minimax_m2_matches_reference);
     RUN_TEST(test_mixtral_ffn_applies_each_expert);
     RUN_TEST(test_deepseek2_widened_shared_expert);
     RUN_TEST(test_deepseek3_split_mla_matches_reference);

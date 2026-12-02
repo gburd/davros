@@ -537,7 +537,7 @@ static const struct { const char *name; PretokType type; int flags; } NAMES[] = 
     /* TEKKEN (case-aware letter runs, single digits) */
     { "tekken", PRETOK_TEKKEN, PRETOK_F_IGNORE_MERGES | PRETOK_F_ADD_BOS },
     { "pixtral", PRETOK_TEKKEN, PRETOK_F_IGNORE_MERGES | PRETOK_F_ADD_BOS },
-    { "gpt-4o", PRETOK_GPT4O, 0 }, { "llama4", PRETOK_GPT4O, 0 },
+    { "gpt-4o", PRETOK_GPT4O, 0 }, { "llama4", PRETOK_GPT4O, 0 }, { "minimax-m2", PRETOK_GPT4O, 0 },
     /* GPT2, MPT, OLMO, JAIS, TRILLION, GRANITE_DOCLING */
     { "gpt-2", PRETOK_GPT2, 0 }, { "gpt2", PRETOK_GPT2, 0 }, { "phi-2", PRETOK_GPT2, 0 },
     { "jina-es", PRETOK_GPT2, 0 }, { "jina-de", PRETOK_GPT2, 0 }, { "gigachat", PRETOK_GPT2, 0 },
