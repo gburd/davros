@@ -5595,6 +5595,21 @@ static int engine_device_cpu(const ApiContext *ctx, int k) {
     return ctx->engine_cpus ? ctx->engine_cpus[(size_t)k * ctx->engine_threads] : -1;
 }
 
+/* Engine k's SIMD pool, pinned as planned. A plan the OS refuses (a CPU
+ * outside the process's cpuset: libxtc's topology on FreeBSD lists every
+ * online CPU) drops the plan for every engine, so none is pinned and the
+ * server starts as it would unpinned; engines already made keep their
+ * pins, which the OS accepted. */
+static ThreadPool *engine_pool(ApiContext *ctx, int k) {
+    ThreadPool *tp = threadpool_create_ex(ctx->engine_threads, engine_pool_cpus(ctx, k));
+    if (tp || !ctx->engine_cpus) return tp;
+    DLOG_WARN("[API] Engines: not pinned (the OS refused engine {}'s CPUs, from CPU {})", k,
+              engine_device_cpu(ctx, k));
+    free(ctx->engine_cpus);
+    ctx->engine_cpus = NULL;
+    return threadpool_create_ex(ctx->engine_threads, NULL);
+}
+
 /*
  * --engines N, before engine 0's batch core is made: whether N engines can
  * run, and on how many threads each. They need a CPU model served batched
@@ -5631,7 +5646,7 @@ static TernaryError engines_plan(ApiContext *ctx) {
     int t = ctx->engine_threads > 0 ? ctx->engine_threads : ctx->tp->num_threads / n;
     ctx->engine_threads = t < 1 ? 1 : t;
     engines_pin_plan(ctx);
-    ctx->engine0_tp = threadpool_create_ex(ctx->engine_threads, engine_pool_cpus(ctx, 0));
+    ctx->engine0_tp = engine_pool(ctx, 0);
     return ctx->engine0_tp ? TN_OK : TN_ERR_THREAD_CREATE;
 }
 
@@ -5670,7 +5685,7 @@ static TernaryError start_engines(ApiContext *ctx) {
                                               ? ctx->server_config.prompt_cache_mb : 0) * 1024u * 1024u,
                           ctx->server_config.prompt_cache_min_tokens);
         x->slot0.active_lora = ctx->run_state->active_lora;
-        if (ok) x->tp = threadpool_create_ex(ctx->engine_threads, engine_pool_cpus(ctx, k));
+        if (ok) x->tp = engine_pool(ctx, k);
         BatchCoreOptions o;
         memset(&o, 0, sizeof(o));
         o.n_slots = want; o.max_batch_rows = rows; o.groups = 1;
