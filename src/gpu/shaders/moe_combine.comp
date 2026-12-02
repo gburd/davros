@@ -11,6 +11,11 @@ void main() {
     uint r = i / p.dim, j = i % p.dim;
     F32Buf X = F32Buf(p.x), Y = F32Buf(p.y), W = F32Buf(p.wgt);
     float s = 0.0;
-    for (uint c = 0; c < p.k; c++) s += W.v[r * p.k + c] * Y.v[(r * p.k + c) * p.dim + j];
+    // A pick of weight 0 is one the expert matmuls did not run (the
+    // hot-expert cache's host-run picks): its y row is stale, never read.
+    for (uint c = 0; c < p.k; c++) {
+        float wc = W.v[r * p.k + c];
+        if (wc != 0.0) s += wc * Y.v[(r * p.k + c) * p.dim + j];
+    }
     X.v[i] += s;
 }

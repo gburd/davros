@@ -35,6 +35,10 @@ static int ROWS_SPLIT_WGS = 512;   /* no split from this many (block, head) work
  * GiB of weights) off an 8 GB GPU. Decode steps want at most --parallel
  * rows (plus drafts) and prompt chunks one, so most steps take one pass. */
 #define LOGIT_ROWS 64
+/* The MoE split's hot-expert cache: the most slots filled a step (a slot
+ * is one expert's gate, up and down: 3 MB for Qwen3-30B-A3B Q4_K_M, about
+ * 0.25 ms over the RTX 3070 Ti's PCIe). */
+#define CACHE_REFILL_MAX 8
 #define ROWS_QB 16        /* QB in attn_rows.comp: rows per block */
 /* Runs of at least this many rows (consecutive positions of one slot) take
  * attn_rows.comp; DAVROS_VK_ATTN_ROWS overrides (0: never), per model. */
@@ -202,6 +206,15 @@ typedef struct {
     int    te13, te2;             /* their shader weight types */
     size_t s13, s2;               /* bytes per expert */
     VkTr *tr[7];                  /* trellis forms of q, k, v, o, 1, 2, 3 (NULL: not trellis) */
+    /* A host layer's cache of hot experts (DvHostFfn.cache_bytes): c_n
+     * slots of gate, up and down at the strides above (te13 .. s2 set);
+     * slot_of[e] the slot of expert e or -1, ex_of[s] the expert in slot
+     * s or -1, hits[e] its picks since the last halving. c_n 0: none. */
+    VkBuf *c_e1, *c_e3, *c_e2;
+    int    c_n;
+    int   *slot_of, *ex_of;
+    unsigned char *on_dev;        /* [ne] slot_of[e] >= 0, for run_partial */
+    float *hits;
 } Layer;
 
 struct VkModel {
@@ -292,6 +305,21 @@ struct VkModel {
      * group's segment is recorded, seg_row0 is its first row in meta and
      * hidden_host (0 else). */
     int ov_rows, seg_row0;
+    /* The hot-expert cache (layers' c_n > 0): the picks of the rows whose
+     * host FFN ran last, as slots (-1: not on the device) and weights (0
+     * for those), [max_rows][top_k], host-visible; c_rowcnt[r] row r's
+     * cached picks; xa the rows' hidden states after attention, which the
+     * cached experts read (their FFN norm). The refill of one slot a step,
+     * recorded at its start from c_stage (c_ref_*: -1 none). */
+    VkBuf *c_pick, *c_wgt, *xa, *c_stage;
+    int   *c_hpick;                       /* [max_rows][top_k] run_partial's picks */
+    float *c_hwgt;
+    int    c_want;                        /* a cache exists: plan refills each step */
+    int    c_open;                        /* part layer whose cached half opens the segment; -1 */
+    int    c_ref_n;                       /* refills staged for the step being recorded */
+    int    c_ref_l[CACHE_REFILL_MAX], c_ref_s[CACHE_REFILL_MAX];
+    int    c_cursor;                      /* the layer the next refill pass starts at */
+    unsigned long long c_steps, c_hit_n, c_pick_n, c_fills;
     size_t device_bytes;
 };
 
@@ -342,6 +370,9 @@ static int  stream_at(const VkModel *m);
 static void record_stream_ffn(VkModel *m, const Layer *y, int i, int n);
 /* Its two-group steps (defined with forward_groups). */
 static int  overlap_setup(VkModel *m);
+/* Its cache of hot experts (defined with forward_split). */
+static int  cache_setup(VkModel *m, const char **why);
+static void record_cached_half(VkModel *m, int i, int r0, int rn);
 
 /* Why a MoE model cannot run on the GPU, or NULL: routed experts in every
  * layer (Mixtral, Qwen3-MoE), no leading dense layers (DeepSeek), and for
@@ -919,8 +950,13 @@ void vk_model_free(VkModel *m) {
     for (int l = 0; m->L && l < m->n_layers; l++) {
         Layer *y = &m->L[l];
         VkBuf *bs[] = { y->wq, y->wk, y->wv, y->wo, y->w1, y->w2, y->w3, y->rms_att, y->rms_ffn, y->bq, y->bk, y->bv,
-                        y->qn, y->kn, y->router, y->e1, y->e2, y->e3, y->sub_att, y->sub_ffn };
+                        y->qn, y->kn, y->router, y->e1, y->e2, y->e3, y->sub_att, y->sub_ffn,
+                        y->c_e1, y->c_e3, y->c_e2 };
         for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
+        free(y->slot_of);
+        free(y->ex_of);
+        free(y->on_dev);
+        free(y->hits);
         for (int i = 0; i < 7; i++) free(y->tr[i]);   /* their buffers are wq .. w3 */
     }
     free(m->L);
@@ -929,9 +965,12 @@ void vk_model_free(VkModel *m) {
                     m->hidden_host,
                     m->meta, m->xq, m->rlog, m->pick, m->wgt, m->eid, m->exr, m->eer, m->eofs,
                     m->eh, m->eh2, m->ey, m->xr, m->trh, m->kcs, m->vcs, m->st_host[0],
-                    m->st_host[1], m->st_dev[0], m->st_dev[1] };
+                    m->st_host[1], m->st_dev[0], m->st_dev[1], m->c_pick, m->c_wgt, m->xa,
+                    m->c_stage };
     for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
     free(m->st_lay);
+    free(m->c_hpick);
+    free(m->c_hwgt);
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm,
                      m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine,
                      m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8, m->p_rms_q8,
@@ -1233,10 +1272,14 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     vk_pipe_set_name(m->p_qk_norm, "qk_norm");
     m->gpu_moe = gpu_experts(m, l0, l1);
     m->st_lead = m->st_copy = -1;
+    m->c_open = -1;
     /* Streaming runs the host layers' experts with the GPU's MoE kernels:
      * the model must be one whose experts the GPU could hold. */
-    m->st_ok = stream_wanted(m, mc && mc->is_moe ? moe_supported(cfg, w, mc, NULL) : "not MoE");
-    m->moe_pipes = m->gpu_moe || m->st_ok;
+    const char *gpu_moe_why = mc && mc->is_moe ? moe_supported(cfg, w, mc, NULL) : "not MoE";
+    m->st_ok = stream_wanted(m, gpu_moe_why);
+    /* The hot-expert cache runs its experts on the same kernels. */
+    int cache_ok = host && host->run_partial && host->cache_bytes > 0 && !gpu_moe_why;
+    m->moe_pipes = m->gpu_moe || m->st_ok || cache_ok;
     if (m->moe_pipes) {
         m->p_moe_route = vk_pipe_new(vk, VKS_MOE_ROUTE, VKS_MOE_ROUTE_LEN, (uint32_t)sizeof(PMoeRoute), local, 1);
         m->p_moe_sort = vk_pipe_new(vk, VKS_MOE_SORT, VKS_MOE_SORT_LEN, (uint32_t)sizeof(PMoeSort), local, 1);
@@ -1448,6 +1491,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     m->device_bytes += vk_buf_size(m->logits_host) + vk_buf_size(m->hidden_host) + vk_buf_size(m->meta);
     if (host && host->stream_rows) *host->stream_rows = stream_setup(m);
     if (host) m->ov_rows = overlap_setup(m);
+    const char *cwhy = NULL;
+    if (host && cache_setup(m, &cwhy) != 0) FAIL(cwhy);
     vk_busy_reset(vk);   /* /metrics counts steps, not the weight upload */
     return m;
 }
@@ -1843,6 +1888,8 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
          * here; with DAVROS_VK_NO_FENCE_FD=1 the same submits are clean. */
         vk_copy(m->vk, m->meta, (size_t)m->seg_row0 * dim * 4, m->x, 0, (size_t)n * dim * 4);
         vk_barrier(m->vk);
+        /* After a host layer with cached experts: their half of its FFN. */
+        if (m->c_open >= 0) record_cached_half(m, m->c_open, m->seg_row0, n);
     }
     static const int QKV[3] = { 0, 1, 2 }, O[1] = { 3 }, GU[2] = { 4, 6 }, DOWN[1] = { 5 };
     for (int l = from; l < m->n_layers; l++) {
@@ -1927,6 +1974,11 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         if (host_layer(m->host ? m->host->layers : NULL, m->l0 + l)) {
             if (!m->st_on)
                 vk_copy(m->vk, m->x, 0, m->hidden_host, (size_t)m->seg_row0 * dim * 4,
+                        (size_t)n * dim * 4);
+            /* The cached experts' input stays on the device (in xa's rows
+             * of this group: the next segment's x is the host's). */
+            if (!m->st_on && y->c_n)
+                vk_copy(m->vk, m->x, 0, m->xa, (size_t)m->seg_row0 * dim * 4,
                         (size_t)n * dim * 4);
             *stop = l;
             return n;
@@ -2421,6 +2473,266 @@ static int stream_at(const VkModel *m) {
 static int forward_streamed(VkModel *m, int n, const unsigned char *want, int split, int chunk,
                             uint64_t pos_addr, uint64_t slot_addr, int *fence_fd);
 
+/* The MoE split's cache of hot experts (ROADMAP 5.4, rows 5-17 and 5-56).
+ *
+ * Each host layer keeps c_n of its experts in device memory, the ones its
+ * rows picked most (hits, halved every CACHE_DECAY_STEPS steps). The host
+ * routes every row as before (DvHostFfn.run_partial) but leaves the
+ * cached picks out of its sum and reports every pick; the segment after
+ * the layer opens with the cached half: the FFN norm of the rows' hidden
+ * states after attention (xa, kept on the device), the picks mapped to
+ * slots (c_pick, written by the host; -1 and weight 0 for the rest), the
+ * grouped expert matmuls over the slots, and their weighted sum added to x
+ * (which holds the host's half). A row gets the same experts and weights
+ * as without the cache, with the cached picks' outputs from the GPU's
+ * kernels and the sum in another order.
+ *
+ * A slot is refilled only at the start of a step, in the step's first
+ * command buffer, before anything reads it: the step before has finished
+ * (one step in flight; its end collected it), so no recorded dispatch can
+ * read a slot while it changes. At most CACHE_REFILL_MAX slots a step, the
+ * swaps with the largest hit gain past CACHE_SWAP_MARGIN. */
+
+#define CACHE_DECAY_STEPS 256
+#define CACHE_SWAP_MARGIN 2.0f
+
+/* Whether host layer l may have cache slots: the host runs it partially. */
+static int cache_layer(const DvHostFfn *h, int l) {
+    return host_layer(h->layers, l) && h->partial_ok && h->partial_ok[l];
+}
+
+/* Gives each host layer cache slots (the host's cache_bytes split evenly)
+ * and the cache's step buffers. 0, or -1 with *why (out of memory). No
+ * cache without run_partial and cache_bytes, or where the GPU's MoE
+ * kernels cannot run this model (moe_pipes off). */
+static int cache_setup(VkModel *m, const char **why) {
+    const DvHostFfn *h = m->host;
+    if (h->cache_used) *h->cache_used = 0;
+    /* The cached half's copies of x rows after dispatches need 16-byte
+     * offsets (vk_copy): rows of a multiple of 4 floats. */
+    if (!h->run_partial || h->cache_bytes == 0 || !m->moe_pipes || !m->p_moe_mm || m->ne <= 0 ||
+        m->dim % 4 || !h->par)
+        return 0;
+    int nh = 0;
+    for (int i = 0; i < m->n_layers; i++) nh += cache_layer(h, m->l0 + i);
+    if (nh == 0) return 0;
+    const TransformerWeights *w = m->w;
+    size_t used = 0, R = (size_t)m->max_rows, E = R * (size_t)m->top_k, big = 0;
+    /* The step buffers first (the picks, xa, and the staging of
+     * CACHE_REFILL_MAX refills; host memory where the device has it, but
+     * counted here as a device may map it from its own), then the slots
+     * from what is left: the cache's bytes stay within cache_bytes. */
+    for (int i = 0; i < m->n_layers; i++) {
+        Layer *y = &m->L[i];
+        int l = m->l0 + i;
+        if (!host_layer(h->layers, l)) continue;
+        y->te13 = y->te2 = -1;   /* no slots: the slot loop below skips it */
+        if (!cache_layer(h, l)) continue;
+        y->te13 = expert_type(w->expert_w13_quant_per_layer[l]);
+        y->te2 = expert_type(w->expert_w2_quant_per_layer[l]);
+        if (y->te13 < 0 || y->te2 < 0) continue;
+        y->s13 = device_weight_bytes(y->te13, m->dim, m->ehid);
+        y->s2 = device_weight_bytes(y->te2, m->ehid, m->dim);
+        if (2 * y->s13 + y->s2 > big) big = 2 * y->s13 + y->s2;
+    }
+    size_t fixed = 2 * E * 4 + R * (size_t)m->dim * 4 + big * CACHE_REFILL_MAX;
+    if (big == 0 || h->cache_bytes <= fixed) return 0;
+    size_t room = h->cache_bytes - fixed;
+    for (int i = 0; i < m->n_layers; i++) {
+        Layer *y = &m->L[i];
+        if (!cache_layer(h, m->l0 + i) || y->te13 < 0 || y->te2 < 0) continue;
+        size_t per = 2 * y->s13 + y->s2, share = room / (size_t)nh;
+        int n = (int)(share / per);
+        if (n > m->ne) n = m->ne;
+        if (n < 1) continue;
+        y->c_e1 = vk_buf_new(m->vk, (size_t)n * y->s13, 0);
+        y->c_e3 = vk_buf_new(m->vk, (size_t)n * y->s13, 0);
+        y->c_e2 = vk_buf_new(m->vk, (size_t)n * y->s2, 0);
+        y->slot_of = (int *)malloc((size_t)m->ne * sizeof(int));
+        y->ex_of = (int *)malloc((size_t)n * sizeof(int));
+        y->on_dev = (unsigned char *)calloc((size_t)m->ne, 1);
+        y->hits = (float *)calloc((size_t)m->ne, sizeof(float));
+        if (!y->c_e1 || !y->c_e3 || !y->c_e2 || !y->slot_of || !y->ex_of || !y->on_dev ||
+            !y->hits) {
+            *why = "out of device memory for the hot-expert cache";
+            return -1;
+        }
+        for (int e = 0; e < m->ne; e++) y->slot_of[e] = -1;
+        for (int k = 0; k < n; k++) y->ex_of[k] = -1;
+        y->c_n = n;
+        used += (size_t)n * per;
+    }
+    if (used == 0) return 0;
+    m->c_pick = vk_buf_new(m->vk, E * 4, VK_BUF_UPLOAD);
+    m->c_wgt = vk_buf_new(m->vk, E * 4, VK_BUF_UPLOAD);
+    m->xa = vk_buf_new(m->vk, R * (size_t)m->dim * 4, 0);
+    m->c_stage = vk_buf_new(m->vk, big * CACHE_REFILL_MAX, VK_BUF_HOST);
+    m->c_hpick = (int *)malloc(E * sizeof(int));
+    m->c_hwgt = (float *)malloc(E * sizeof(float));
+    if (!m->c_pick || !m->c_wgt || !m->xa || !m->c_stage || !vk_buf_map(m->c_stage) ||
+        !vk_buf_map(m->c_pick) || !vk_buf_map(m->c_wgt) || !m->c_hpick || !m->c_hwgt) {
+        *why = "out of device memory for the hot-expert cache's step buffers";
+        return -1;
+    }
+    used += vk_buf_size(m->c_pick) + vk_buf_size(m->c_wgt) + vk_buf_size(m->xa) +
+            vk_buf_size(m->c_stage);
+    m->device_bytes += used;
+    m->c_want = 1;
+    if (h->cache_used) *h->cache_used = used;
+    return 0;
+}
+
+/* Part layer i's cache from run_partial's picks of rows [r0, r0 + rn):
+ * the hit counts, and c_pick / c_wgt rows [r0, r0 + rn) as slots and
+ * weights (-1 and 0 for the picks the host ran). */
+static void cache_take_picks(VkModel *m, int i, int r0, int rn) {
+    Layer *y = &m->L[i];
+    int *cp = (int *)vk_buf_map(m->c_pick) + (size_t)r0 * m->top_k;
+    float *cw = (float *)vk_buf_map(m->c_wgt) + (size_t)r0 * m->top_k;
+    const int *hp = m->c_hpick + (size_t)r0 * m->top_k;
+    const float *hw = m->c_hwgt + (size_t)r0 * m->top_k;
+    for (int j = 0; j < rn * m->top_k; j++) {
+        int e = hp[j], sl = e >= 0 && e < m->ne ? y->slot_of[e] : -1;
+        cp[j] = sl;
+        cw[j] = sl >= 0 ? hw[j] : 0.0f;
+        if (e >= 0 && e < m->ne) y->hits[e] += 1.0f;
+        m->c_pick_n++;
+        m->c_hit_n += sl >= 0;
+    }
+}
+
+/* The host's FFN of part layer i for rows [r0, r0 + rn) of hidden_host,
+ * in place: run_partial leaving the layer's cached experts to the device
+ * when it has some, else run. */
+static int host_ffn_rows(VkModel *m, int i, float *xh, int r0, int rn) {
+    Layer *y = &m->L[i];
+    float *x = xh + (size_t)r0 * m->dim;
+    if (!y->c_n) return m->host->run(m->host->ud, m->l0 + i, x, rn);
+    int *hp = m->c_hpick + (size_t)r0 * m->top_k;
+    float *hw = m->c_hwgt + (size_t)r0 * m->top_k;
+    if (m->host->run_partial(m->host->ud, m->l0 + i, x, rn, y->on_dev, hp, hw) != 0) return -1;
+    cache_take_picks(m, i, r0, rn);
+    return 0;
+}
+
+/* Records the cached half of part layer i for rows [r0, r0 + rn): x
+ * (holding the host's half) += the cached picks' weighted outputs, from
+ * xa's rows [r0, r0 + rn) (the hidden states after attention). Uses xb,
+ * the MoE scratch, and the cache's slots. Called at the start of the
+ * group's next segment, after x has its rows. */
+static void record_cached_half(VkModel *m, int i, int r0, int rn) {
+    Layer *y = &m->L[i];
+    const Config *cfg = m->cfg;
+    int dim = m->dim, k = m->top_k, E = rn * k;
+    PRms pf = { vk_buf_addr(m->xa) + (uint64_t)r0 * dim * 4, vk_buf_addr(y->rms_ffn),
+                vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)rn, cfg->rms_norm_eps };
+    vk_dispatch(m->vk, m->p_rms, &pf, (uint32_t)rn, 1, 1);
+    vk_barrier(m->vk);
+    uint64_t pick = vk_buf_addr(m->c_pick) + (uint64_t)r0 * k * 4;
+    uint64_t wgt = vk_buf_addr(m->c_wgt) + (uint64_t)r0 * k * 4;
+    PMoeSort ps = { pick, vk_buf_addr(m->eid), vk_buf_addr(m->exr), vk_buf_addr(m->eer),
+                    vk_buf_addr(m->eofs), (uint32_t)E, (uint32_t)y->c_n, (uint32_t)k };
+    vk_dispatch(m->vk, m->p_moe_sort, &ps, 1, 1, 1);
+    vk_barrier(m->vk);
+    moe_mm(m, vk_buf_addr(y->c_e1), y->te13, y->s13, m->xb, m->eh, dim, m->ehid, E, 1, 0);
+    moe_mm(m, vk_buf_addr(y->c_e3), y->te13, y->s13, m->xb, m->eh2, dim, m->ehid, E, 1, 0);
+    vk_barrier(m->vk);
+    PSilu pa = { vk_buf_addr(m->eh), vk_buf_addr(m->eh2), (uint32_t)(E * m->ehid),
+                 (uint32_t)cfg->act_type };
+    vk_dispatch(m->vk, m->p_silu, &pa, (uint32_t)((E * m->ehid + LOCAL - 1) / LOCAL), 1, 1);
+    vk_barrier(m->vk);
+    moe_mm(m, vk_buf_addr(y->c_e2), y->te2, y->s2, m->eh, m->ey, m->ehid, dim, E, 0, 1);
+    vk_barrier(m->vk);
+    PMoeCombine pc = { vk_buf_addr(m->x), vk_buf_addr(m->ey), wgt, (uint32_t)rn, (uint32_t)dim,
+                       (uint32_t)k };
+    vk_dispatch(m->vk, m->p_moe_combine, &pc, (uint32_t)((rn * dim + LOCAL - 1) / LOCAL), 1, 1);
+    vk_barrier(m->vk);
+}
+
+/* Refill r's expert (c_ref_l, c_ref_s; slot_of already names it) in its
+ * device form into c_stage's r-th place, on the host's threads. */
+typedef struct { VkModel *m; unsigned char *st; size_t big; } CacheFill;
+
+static void cache_fill_task(void *arg, int i0, int i1) {
+    const CacheFill *f = (const CacheFill *)arg;
+    const VkModel *m = f->m;
+    const TransformerWeights *w = m->w;
+    for (int r = i0; r < i1; r++) {
+        const Layer *y = &m->L[m->c_ref_l[r]];
+        int l = m->l0 + m->c_ref_l[r], e = y->ex_of[m->c_ref_s[r]];
+        unsigned char *d = f->st + (size_t)r * f->big;
+        expert_to_device(d, (const unsigned char *)w->moe_w1[l][e], y->te13, m->dim, m->ehid);
+        expert_to_device(d + y->s13, (const unsigned char *)w->moe_w3[l][e], y->te13, m->dim,
+                         m->ehid);
+        expert_to_device(d + 2 * y->s13, (const unsigned char *)w->moe_w2[l][e], y->te2, m->ehid,
+                         m->dim);
+    }
+}
+
+/* The refills of this step, chosen and staged before its first command
+ * buffer: from layer c_cursor on, each layer's hottest uncached expert
+ * against its coldest slot (an empty slot first), when the hot one's hits
+ * exceed the cold one's by CACHE_SWAP_MARGIN; up to CACHE_REFILL_MAX. The
+ * experts' device forms go into c_stage (host memory: the step before has
+ * finished, so no copy still reads it). */
+static void cache_plan_refills(VkModel *m) {
+    m->c_ref_n = 0;
+    if (!m->c_want) return;
+    if (++m->c_steps % CACHE_DECAY_STEPS == 0)
+        for (int i = 0; i < m->n_layers; i++)
+            for (int e = 0; m->L[i].c_n && e < m->ne; e++) m->L[i].hits[e] *= 0.5f;
+    size_t big = vk_buf_size(m->c_stage) / CACHE_REFILL_MAX;
+    unsigned char *st = (unsigned char *)vk_buf_map(m->c_stage);
+    for (int t = 0; t < m->n_layers && m->c_ref_n < CACHE_REFILL_MAX; t++) {
+        int i = (m->c_cursor + t) % m->n_layers;
+        Layer *y = &m->L[i];
+        if (!y->c_n) continue;
+        int hot = -1, cold = -1;
+        for (int e = 0; e < m->ne; e++)
+            if (y->slot_of[e] < 0 && y->hits[e] > 0 && (hot < 0 || y->hits[e] > y->hits[hot]))
+                hot = e;
+        for (int k = 0; k < y->c_n; k++)
+            if (y->ex_of[k] < 0) { cold = k; break; }
+            else if (cold < 0 || y->hits[y->ex_of[k]] < y->hits[y->ex_of[cold]]) cold = k;
+        if (hot < 0 || (y->ex_of[cold] >= 0 && y->hits[hot] < y->hits[y->ex_of[cold]] +
+                                                               CACHE_SWAP_MARGIN))
+            continue;
+        if (y->ex_of[cold] >= 0) {
+            y->slot_of[y->ex_of[cold]] = -1;
+            y->on_dev[y->ex_of[cold]] = 0;
+        }
+        y->ex_of[cold] = hot;
+        y->slot_of[hot] = cold;
+        y->on_dev[hot] = 1;
+        m->c_ref_l[m->c_ref_n] = i;
+        m->c_ref_s[m->c_ref_n] = cold;
+        m->c_ref_n++;
+        m->c_fills++;
+        m->c_cursor = (i + 1) % m->n_layers;
+    }
+    if (m->c_ref_n > 0) {
+        CacheFill f = { m, st, big };
+        m->host->par(m->host->ud, cache_fill_task, &f, m->c_ref_n);
+    }
+}
+
+/* Records the staged refills into the command buffer begun for a step's
+ * first segment, then a barrier: copies before anything of the step
+ * reads the slots. */
+static void cache_record_refills(VkModel *m) {
+    if (m->c_ref_n == 0) return;
+    size_t big = vk_buf_size(m->c_stage) / CACHE_REFILL_MAX;
+    for (int r = 0; r < m->c_ref_n; r++) {
+        Layer *y = &m->L[m->c_ref_l[r]];
+        size_t o = (size_t)r * big, s = (size_t)m->c_ref_s[r];
+        vk_copy(m->vk, m->c_stage, o, y->c_e1, s * y->s13, y->s13);
+        vk_copy(m->vk, m->c_stage, o + y->s13, y->c_e3, s * y->s13, y->s13);
+        vk_copy(m->vk, m->c_stage, o + 2 * y->s13, y->c_e2, s * y->s2, y->s2);
+    }
+    vk_barrier(m->vk);
+    m->c_ref_n = 0;
+}
+
 /* The MoE split's two-group steps (ROADMAP 5.4, docs/design/moe-split.md).
  *
  * A step in one group takes turns: the GPU runs a layer's attention while
@@ -2444,9 +2756,10 @@ static int forward_streamed(VkModel *m, int n, const unsigned char *want, int sp
 /* Group g's FFN of part layer i on the host: its rows of hidden_host, in
  * place, then into meta for its next segment. */
 static int group_host_ffn(VkModel *m, int i, int r0, int rn) {
-    float *xh = (float *)vk_buf_map(m->hidden_host) + (size_t)r0 * m->dim;
-    if (m->host->run(m->host->ud, m->l0 + i, xh, rn) != 0) return -1;
-    memcpy((float *)vk_buf_map(m->meta) + (size_t)r0 * m->dim, xh, (size_t)rn * m->dim * 4);
+    float *xh = (float *)vk_buf_map(m->hidden_host);
+    if (host_ffn_rows(m, i, xh, r0, rn) != 0) return -1;
+    memcpy((float *)vk_buf_map(m->meta) + (size_t)r0 * m->dim, xh + (size_t)r0 * m->dim,
+           (size_t)rn * m->dim * 4);
     return 0;
 }
 
@@ -2460,25 +2773,37 @@ static int group_host_ffn(VkModel *m, int i, int r0, int rn) {
 static int forward_groups(VkModel *m, int n, int c, const unsigned char *want, int split, int chunk,
                           uint64_t pos_addr, uint64_t slot_addr, int *fence_fd) {
     const int r0[2] = { 0, c }, rn[2] = { c, n - c };
-    int from = 0, pend = -1, stop = -1;
+    int from = 0, pend = -1, stop = -1, prev = -1, first = 1;
     for (int last = next_host_layer(m, 0); last >= 0; last = next_host_layer(m, from)) {
         for (int g = 0; g < 2; g++) {
             if (vk_begin(m->vk) != 0) return -1;
+            if (first) cache_record_refills(m);
+            first = 0;
             m->seg_row0 = r0[g];
+            /* Group g's segment opens with its cached half of the host
+             * layer before (prev), whose host half ran on its rows. */
+            m->c_open = prev >= 0 && m->L[prev].c_n ? prev : -1;
             (void)record_step(m, rn[g], NULL, split, chunk, pos_addr + 4u * (uint64_t)r0[g],
                               slot_addr + 4u * (uint64_t)r0[g], from, &stop);
             m->seg_row0 = 0;
+            m->c_open = -1;
             if (vk_submit_nowait(m->vk) != 0) return -1;
             /* Wait whatever the host's run did: nothing stays in flight. */
             int ok = pend < 0 || group_host_ffn(m, g ? last : pend, r0[1 - g], rn[1 - g]) == 0;
             if (vk_wait_spin(m->vk, SPLIT_SPIN_NS) != 0 || !ok) return -1;
             pend = last;   /* group 1's FFN of last, once group 0's ran above */
         }
+        prev = last;
         from = stop + 1;
     }
     if (pend >= 0 && group_host_ffn(m, pend, r0[1], rn[1]) != 0) return -1;
     if (vk_begin(m->vk) != 0) return -1;
+    if (first) cache_record_refills(m);
+    /* The last segment, both groups' rows: the cached half of the last host
+     * layer for all n rows (xa and c_pick hold both groups'). */
+    m->c_open = prev >= 0 && m->L[prev].c_n ? prev : -1;
     int nw = record_step(m, n, want, split, chunk, pos_addr, slot_addr, from, &stop);
+    m->c_open = -1;
     return submit_last(m, nw, fence_fd);
 }
 
@@ -2522,20 +2847,27 @@ static int forward_split(VkModel *m, int n, const unsigned char *want, int split
     int sr = stream_at(m);
     if (sr > 0 && n >= sr)
         return forward_streamed(m, n, want, split, chunk, pos_addr, slot_addr, fence_fd);
+    cache_plan_refills(m);
     int c = group_cut(m, n, slot);
     if (c > 0) return forward_groups(m, n, c, want, split, chunk, pos_addr, slot_addr, fence_fd);
     float *xh = (float *)vk_buf_map(m->hidden_host), *xin = (float *)vk_buf_map(m->meta);
     int from = 0, stop = -1, nw = n;
+    m->c_open = -1;
     for (;;) {
         if (vk_begin(m->vk) != 0) return -1;
+        cache_record_refills(m);
         nw = record_step(m, n, want, split, chunk, pos_addr, slot_addr, from, &stop);
         if (stop < 0) break;
         if (vk_submit_wait_spin(m->vk, SPLIT_SPIN_NS) != 0 ||
-            m->host->run(m->host->ud, m->l0 + stop, xh, n) != 0)
+            host_ffn_rows(m, stop, xh, 0, n) != 0) {
+            m->c_open = -1;
             return -1;
+        }
         memcpy(xin, xh, (size_t)n * m->dim * 4);
+        m->c_open = m->L[stop].c_n ? stop : -1;
         from = stop + 1;
     }
+    m->c_open = -1;
     return submit_last(m, nw, fence_fd);
 }
 

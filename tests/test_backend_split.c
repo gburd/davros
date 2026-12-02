@@ -39,7 +39,10 @@
  * host returns has the bits of that row's FFN run alone (RowCheck).
  * Each split also runs its steps in two groups of rows (DAVROS_VK_MOE_GROUPS=16, and as the
  * part measures, and on a context without a sync_file: DAVROS_VK_NO_FENCE_FD=1), which must
- * give the one-group split's logits bit for bit.
+ * give the one-group split's logits bit for bit. And with a
+ * hot-expert cache (DvHostFfn.cache_bytes: room for half of each layer's experts), in one group
+ * and in two, against the uncached split by slot_match's bounds; the cache must stay within its
+ * bytes and serve picks (partial host runs).
  * Then the split with every step streamed (DvHostFfn.stream_rows 1: the host layers'
  * experts copied to the GPU each step and run there): the GPU's own
  * kernels on the same weights, so the logits equal the whole model's bit
@@ -344,6 +347,7 @@ typedef struct {
     RunState          rs;
     float            *in;       /* [ROWS][dim] the rows as the device handed them */
     unsigned long long rows, bad;
+    unsigned long long partial, on_dev_max;   /* run_partial calls, experts on the device summed */
 } RowCheck;
 
 static int rowcheck_run(void *ud, int layer, float *x, int n) {
@@ -364,6 +368,18 @@ static int rowcheck_run(void *ud, int layer, float *x, int n) {
     return 0;
 }
 
+/* The partial runs (the hot-expert cache) pass through: their rows hold
+ * only the host's half, which no one-row reference gives. */
+static int rowcheck_partial(void *ud, int layer, float *x, int n, const unsigned char *on_dev,
+                            int *pick, float *wgt) {
+    RowCheck *c = (RowCheck *)ud;
+    c->partial++;
+    for (int e = 0; on_dev && e < M.moe_config.num_experts; e++) c->on_dev_max += on_dev[e];
+    /* A layer the host's batched path refuses fails, as host_ffn's does. */
+    if (c->ffn.partial_ok && !c->ffn.partial_ok[layer]) return -1;
+    return c->inner->run_partial(c->inner->ud, layer, x, n, on_dev, pick, wgt);
+}
+
 static void rowcheck_par(void *ud, void (*fn)(void *arg, int i0, int i1), void *arg, int n) {
     RowCheck *c = (RowCheck *)ud;
     c->inner->par(c->inner->ud, fn, arg, n);
@@ -374,6 +390,7 @@ static int rowcheck_init(RowCheck *c, const DvHostFfn *inner) {
     c->ffn = *inner;
     c->ffn.run = rowcheck_run;
     c->ffn.par = rowcheck_par;
+    if (inner->run_partial) c->ffn.run_partial = rowcheck_partial;
     c->ffn.ud = c;
     c->inner = inner;
     c->in = (float *)malloc((size_t)ROWS * M.config.dim * sizeof(float));
@@ -405,8 +422,22 @@ static int calls_ok(unsigned long long calls, int nh) {
 /* Part 5, the MoE split: the model on vk with the FFN of the routed-expert
  * layers among the first n_first run by the host, against the whole model
  * on vk (a). Returns the split's trace (the caller frees it). */
+static Trace moe_split_case_c(const DvBackendOps *vk, const Trace *a, size_t whole_b, int n_first,
+                              int stream, size_t cache_bytes, size_t *cache_used,
+                              unsigned long long *partial);
+
+/* Clears the host's partial_ok for every layer (test hook): what a model
+ * whose experts have no fused kernels (DAVROS_MOE_FUSED=0) gives. */
+static int g_no_partial;
+
 static Trace moe_split_case(const DvBackendOps *vk, const Trace *a, size_t whole_b, int n_first,
                             int stream) {
+    return moe_split_case_c(vk, a, whole_b, n_first, stream, 0, NULL, NULL);
+}
+
+static Trace moe_split_case_c(const DvBackendOps *vk, const Trace *a, size_t whole_b, int n_first,
+                              int stream, size_t cache_bytes, size_t *cache_used,
+                              unsigned long long *partial) {
     HostFfn h;
     RowCheck rc;
     int n = M.config.n_layers;
@@ -414,6 +445,10 @@ static Trace moe_split_case(const DvBackendOps *vk, const Trace *a, size_t whole
                 "the host FFN of the split");
     TEST_ASSERT(rowcheck_init(&rc, &h.ffn) == 0, "the row check's scratch");
     h.stream_rows = stream;
+    if (g_no_partial) memset(h.partial_ok, 0, (size_t)n);
+    size_t used = 0;
+    rc.ffn.cache_bytes = cache_bytes;
+    rc.ffn.cache_used = &used;
     char err[256] = "";
     DvDevice *d = vk->open(dev_index(vk), err, sizeof(err));
     DvPartSpec spec = { 0, n, 2, SEQ, ROWS, &M.moe_config, &rc.ffn };
@@ -441,7 +476,10 @@ static Trace moe_split_case(const DvBackendOps *vk, const Trace *a, size_t whole
     /* Count from here: part_create's probes run the host's FFN too. */
     h.calls = 0;
     rc.rows = rc.bad = 0;
+    rc.partial = 0;
     Trace b = trace_rows(&split, 1, a);
+    if (cache_used) *cache_used = used;
+    if (partial) *partial = rc.partial;
     char what[64];
     if (stream) {
         const size_t dv = (size_t)DECODE * V * sizeof(float);
@@ -462,10 +500,16 @@ static Trace moe_split_case(const DvBackendOps *vk, const Trace *a, size_t whole
         trace_match(a, &b, what);
         printf("  host layer runs: %llu (%d host layers, %d steps)\n", h.calls, nh, 1 + DECODE);
         TEST_ASSERT(calls_ok(h.calls, nh), "the host ran each of its layers' FFN once per group");
+        if (cache_bytes)
+            printf("  hot-expert cache: %.1f MB on the device, %llu partial runs, %llu experts "
+                   "cached over them\n", (double)used / 1e6, rc.partial, rc.on_dev_max);
         printf("  host rows checked alone: %llu, %llu with other bits\n", rc.rows, rc.bad);
-        TEST_ASSERT(rc.rows == (unsigned long long)(9 + 2 * DECODE) * (unsigned long long)nh &&
-                        rc.bad == 0,
-                    "every row the host returns has the bits of its FFN run alone");
+        if (cache_bytes == 0)
+            TEST_ASSERT(rc.rows == (unsigned long long)(9 + 2 * DECODE) * (unsigned long long)nh &&
+                            rc.bad == 0,
+                        "every row the host returns has the bits of its FFN run alone");
+        else
+            TEST_ASSERT(rc.bad == 0, "every row the host ran whole has the bits of its FFN alone");
     }
     placement_free(&split);
     rowcheck_free(&rc);
@@ -491,6 +535,54 @@ static void moe_groups_case(const DvBackendOps *vk, const Trace *a, size_t whole
                            : "groups as measured: logits bit-identical to one group");
     trace_free(&b);
     setenv("DAVROS_VK_MOE_GROUPS", "0", 1);
+}
+
+/* The hot-expert cache (DvHostFfn.cache_bytes, ABI 15): the split with
+ * room for half of every host layer's experts on the device, in one group
+ * and in two, against the split without it. A cached pick's output comes
+ * from the GPU's expert kernels and the sum runs in another order, so the
+ * check is slot_match's (median row within 2e-2, the same picks away from
+ * near ties) against the uncached split, and the cache must have held and
+ * served experts (partial runs with experts on the device). */
+static void moe_cache_cases(const DvBackendOps *vk, const Trace *a, size_t whole_b, int n) {
+    const int ne = M.moe_config.num_experts;
+    /* At least an expert's device form (3 matrices of a byte a weight). */
+    const size_t per = (size_t)M.config.dim * M.moe_config.expert_hidden_dim * 3;
+    const size_t want = per * (size_t)(ne / 2) * (size_t)n;
+    setenv("DAVROS_VK_MOE_GROUPS", "0", 1);
+    Trace ref = moe_split_case(vk, a, whole_b, n, 0);
+    for (int g = 0; g < 2; g++) {
+        setenv("DAVROS_VK_MOE_GROUPS", g ? "16" : "0", 1);
+        size_t used = 0;
+        unsigned long long partial = 0;
+        Trace b = moe_split_case_c(vk, a, whole_b, n, 0, want, &used, &partial);
+        char what[64];
+        snprintf(what, sizeof(what), "cached (%s) vs uncached split",
+                 g ? "two groups" : "one group");
+        trace_match(&ref, &b, what);
+        /* The slots fit in want; the step buffers (picks, xa, one refill's
+         * staging) come on top: a few MB at most for TinyMixtral. */
+        printf("  cache given %.1f MB, used %.1f MB\n", (double)want / 1e6, (double)used / 1e6);
+        TEST_ASSERT(used > 0 && used <= want + ((size_t)16 << 20),
+                    "the cache took device memory within what it was given");
+        TEST_ASSERT(partial > 0, "the host ran partial layers (the device held some experts)");
+        trace_free(&b);
+    }
+    /* No layer the host runs partially (no fused kernels): no cache, and
+     * the uncached split's logits bit for bit. */
+    g_no_partial = 1;
+    size_t used = 0;
+    unsigned long long partial = 0;
+    Trace c = moe_split_case_c(vk, a, whole_b, n, 0, want, &used, &partial);
+    g_no_partial = 0;
+    TEST_ASSERT(c.ok && used == 0 && partial == 0,
+                "no layer runs partially on the host: no cache, no partial runs");
+    if (ref.ok && c.ok && ref.decode1 && c.decode1)
+        TEST_ASSERT(memcmp(ref.decode1, c.decode1, (size_t)DECODE * V * sizeof(float)) == 0,
+                    "no layer runs partially on the host: the uncached split's logits");
+    trace_free(&c);
+    setenv("DAVROS_VK_MOE_GROUPS", "0", 1);
+    trace_free(&ref);
 }
 
 static void test_moe_split(const DvBackendOps *vk) {
@@ -529,6 +621,7 @@ static void test_moe_split(const DvBackendOps *vk) {
     }
     Trace st = moe_split_case(vk, &a, whole_b, n, 1);
     trace_free(&st);
+    moe_cache_cases(vk, &a, whole_b, n);
     unsetenv("DAVROS_VK_MOE_GROUPS");
     trace_free(&a);
 }

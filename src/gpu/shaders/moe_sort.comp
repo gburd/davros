@@ -38,4 +38,9 @@ void main() {
                 o++;
             }
     }
+    // Entries whose pick is no expert (-1: the hot-expert cache's host-run
+    // picks) sort into none; the tail past the last expert's reads as the
+    // end of the list (moe_mm stops at an expert id of -1).
+    uint used = uint(I32Buf(p.ofs).v[p.ne]);
+    for (uint i = used + lid; i < p.n; i += LOCAL) I32Buf(p.eid).v[i] = -1;
 }

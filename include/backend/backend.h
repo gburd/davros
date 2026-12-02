@@ -180,6 +180,10 @@ typedef struct {
     size_t cache_bytes;
     int  (*run_partial)(void *ud, int layer, float *x, int n, const unsigned char *on_dev,
                         int *pick, float *wgt);
+    /* NULL, or where part_create writes the device bytes it gave the cache
+     * (0: none; also from a module that has no cache, which never writes
+     * it: the host sets 0 first). */
+    size_t *cache_used;
     /* [the model's n_layers] 1: run_partial runs layer l (the host's
      * batched path takes it); the device caches no experts of a layer
      * without it, whose run_partial would fail. */
