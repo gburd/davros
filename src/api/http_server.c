@@ -5105,6 +5105,8 @@ static void on_engine_drained(EngineShared *sh) {
     const PrefixCache *pc = &ctx->prefix_cache;
     if (pc->n > 0)
         (void)kvstore_put_state(k, pc->key, ctx->run_state, pc->tokens, pc->n, KV_DISK_SHUTDOWN);
+    /* The snapshots of the other conversations (ROADMAP 2.12). */
+    (void)prompt_store_spill_all(sh->pstore);
     /* Paged (--parallel N): the slots gave their blocks back when their
      * jobs ended; the block cache still holds each sequence's full
      * blocks (a last partial block is not kept, so up to a block of

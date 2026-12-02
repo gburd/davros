@@ -105,16 +105,22 @@ int prompt_store_restore(PromptStore *ps, const Config *cfg, RunState *s,
     return best_len;
 }
 
-/* An evicted entry to the disk store: its packed rows are the contiguous
- * KV layout of a state whose context is the entry's length. */
-static void spill(PromptStore *ps, const PromptStoreEntry *e) {
+/* An entry to the disk store: its packed rows are the contiguous KV
+ * layout of a state whose context is the entry's length. */
+static void spill(PromptStore *ps, const PromptStoreEntry *e, int reason) {
     RunState s;
     memset(&s, 0, sizeof(s));
     s.key_cache = e->k;
     s.value_cache = e->v;
     s.max_seq_len = e->len;
     s.kv_type = KV_TYPE_F32;
-    (void)kvstore_put_state(ps->spill, e->key, &s, e->tokens, e->len, KV_DISK_EVICT);
+    (void)kvstore_put_state(ps->spill, e->key, &s, e->tokens, e->len, reason);
+}
+
+int prompt_store_spill_all(PromptStore *ps) {
+    if (!ps || !ps->spill) return 0;
+    for (int i = 0; i < ps->n; i++) spill(ps, &ps->entries[i], KV_DISK_SHUTDOWN);
+    return ps->n;
 }
 
 static int evict_lru(PromptStore *ps) {
@@ -122,7 +128,7 @@ static int evict_lru(PromptStore *ps) {
     int victim = 0;
     for (int i = 1; i < ps->n; i++)
         if (ps->entries[i].last_used < ps->entries[victim].last_used) victim = i;
-    if (ps->spill) spill(ps, &ps->entries[victim]);
+    if (ps->spill) spill(ps, &ps->entries[victim], KV_DISK_EVICT);
     remove_at(ps, victim);
     ps->evictions++;
     return 1;

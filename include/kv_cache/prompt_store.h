@@ -70,6 +70,11 @@ size_t prompt_store_bytes_per_token(const Config *cfg);
 int prompt_store_restore(PromptStore *ps, const Config *cfg, RunState *s,
                          PrefixCache *live, const int *tokens, int n, int live_match);
 
+/* Every entry to the disk store (spill), as the server's engine drains, so
+ * the conversations held only as snapshots outlive a restart. Returns the
+ * entries handed over (0 without a store). */
+int prompt_store_spill_all(PromptStore *ps);
+
 /* Snapshot the live sequence (live->tokens[0..live->n)) from the RunState,
  * under live->key. Replaces entries of that key that are a prefix of it;
  * evicts LRU entries to fit. */

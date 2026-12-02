@@ -17,7 +17,8 @@
 #     files of one name and shape never load each other's;
 #   - a --device server writes none (its KV is on the device).
 #   - with --parallel 4 the shutdown checkpoint holds the reply's positions
-#     too (the block cache's sequences), not only the prompt's;
+#     too (the block cache's sequences), not only the prompt's; one request
+#     at a time, the snapshot store's conversations are written at shutdown;
 #   - a FIFO, a directory and symlinks named *.dvkv in the directory are
 #     skipped: the server answers, loads its checkpoint, writes through no
 #     link, and SIGTERM ends it.
@@ -328,6 +329,40 @@ PY
 )
 [ "$nt" -ge $((np + 64)) ] && pass "--parallel 4 shutdown checkpoints the reply too ($nt positions, prompt $np)" ||
     fail "--parallel 4 shutdown: longest checkpoint $nt positions, prompt $np"
+
+# 11b. One request at a time (the snapshot store, --prompt-cache-mb): a
+# conversation the live cache no longer holds (another came after it) is
+# written at shutdown from its snapshot, reply included (ROADMAP 2.12);
+# the cold-prompt checkpoint alone holds only its prompt.
+clear_dir
+start "$PORT" "$TMP/ps.log" || exit 1
+pa=$(python3 - "$PORT" <<'PY'
+import json, sys, urllib.request
+port = sys.argv[1]
+def ask(content, n):
+    SYSTEM = "You are a careful assistant. " + " ".join(
+        f"Rule {i}: answer precisely and briefly." for i in range(60))
+    body = {"messages": [{"role": "system", "content": SYSTEM},
+                         {"role": "user", "content": content}],
+            "temperature": 0, "max_tokens": n, "ignore_eos": True}
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions",
+                                 json.dumps(body).encode(), {"Content-Type": "application/json"})
+    return json.load(urllib.request.urlopen(req))["usage"]["prompt_tokens"]
+a = ask("Explain what a CPU cache is.", 96)
+ask("Name three rivers in Europe and say which is longest.", 8)
+print(a)
+PY
+)
+stop "$SPID"
+nt=$(python3 - "$DIR" <<'PY'
+import glob, struct, sys
+print(max([struct.unpack_from("<i", open(f, "rb").read(48), 44)[0]
+           for f in glob.glob(sys.argv[1] + "/*.dvkv")] or [0]))
+PY
+)
+[ "$nt" -ge $((pa + 64)) ] &&
+    pass "shutdown writes the snapshot store: the earlier conversation's reply too ($nt positions, prompt $pa)" ||
+    fail "snapshot store at shutdown: longest checkpoint $nt positions, prompt $pa"
 
 # 12. Names that are not regular files: the server skips them, answers,
 # loads its own checkpoint, writes through no link, and SIGTERM ends it.
