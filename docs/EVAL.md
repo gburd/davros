@@ -25,8 +25,8 @@ make check-eval EVAL=tests/eval/smollm2-135m-instruct-q8_0.json
 
 The DoD matrix (`/scratch/davros/matrix.sh`) runs the fixtures of the models in `models/`
 (SmolLM2-135M, and SmolLM2-1.7B where it is linked): `EVAL_MODELS_DIRS= bash tests/check_eval.sh
-tests/eval/smollm2-135m-instruct-q8_0.json tests/eval/smollm2-1.7b-instruct-q8_0.json`, 80 s
-on arnold (4 threads; the 1.7B model is 65 s of it).
+tests/eval/smollm2-135m-instruct-q8_0.json tests/eval/smollm2-1.7b-instruct-q8_0.json`, about
+6 minutes at 4 threads (most of it the 1.7B model's 3.6k-token recall case, through both paths).
 
 `tests/check_eval.sh` finds each fixture's model by the SHA-256 of the file's first 16 MiB (the
 fixture's `model_sha256_16MiB`), so a file under another name is found and another quant of the
@@ -92,7 +92,8 @@ lowest, rounded up to two digits:
 
 | Model | noise floor mean / max KL | limits mean / max |
 |---|---|---|
-| SmolLM2-135M/1.7B, Llama-3.2-1B, Mistral-7B Q4_K_M, Qwen2.5-1.5B, Qwen3-0.6B, Gemma-2-2B | - | 0.01 / 0.1 |
+| SmolLM2-135M/1.7B | 0 (no Q8_0 repack on x86) | 0.01 / 0.15, from the host spread (below) |
+| Llama-3.2-1B, Mistral-7B Q4_K_M, Qwen2.5-1.5B, Qwen3-0.6B, Gemma-2-2B | - | 0.01 / 0.1 |
 | Qwen2.5-0.5B-Instruct Q4_0 | 0.0018 / 0.146 | 0.01 / 0.44 |
 | Gemma-3-1B-it Q8_0 | 0 / 0 | 0.01 / 0.1 |
 | Phi-3.5-mini-instruct Q4_K_M | 0.0021 / 0.044 | 0.01 / 0.14 |
@@ -118,9 +119,33 @@ down projection (the report has the per-layer comparison). Rounding the embeddin
 BF16 alone moves its largest KL by 0.37, a quarter of its limit, so its per-row limit leaves
 little room.
 
-Each case passes when its largest KL is within `max_kl`; the run passes when, over all cases, the
-mean KL, the largest KL and the top-1 share are within the limits. A case's own mean and top-1
-share over a few dozen rows move with a single near tie, so they are printed but not checked.
+Each case passes when its largest KL is within `max_kl`, and its own mean within the case's
+`mean_kl` when it has one; the run passes when, over all cases, the mean KL, the largest KL and
+the top-1 share are within the limits. A short case's mean and top-1 share over a few dozen rows
+move with a single near tie, so they are printed but not checked.
+
+The `recall` case (a 3.6k-token keeper's log that ends by reading back a list from its start, a
+row every 4 positions: 919 rows) is long enough for its mean to be checked, and has to be: a
+small RoPE error grows with the position and never moves one row past what correct builds
+reach. On SmolLM2-1.7B, a RoPE base 5% high gives a recall mean of 0.0022 against 0.0010 to
+0.0011 for correct builds on four hosts, while its largest row (0.22) stays near the hosts'
+largest (0.09). The reference host matters as well: llama.cpp's own CPU build on an AVX-512 host
+and on an AVX2 one gives SmolLM2-135M rows a mean KL of 0.0017 apart, as far as davros is, so
+the SmolLM2 fixtures come from one host (arnold, AVX2) and are regenerated there. The SmolLM2 fixtures' limits come from davros's own spread over the hosts the
+matrix runs on, recorded in each fixture as `host_spread` (llama.cpp's repack floor is 0 for
+Q8_0 on x86: it does not repack Q8_0 there):
+
+| SmolLM2 Q8_0 | hosts: mean / largest KL / top-1 | recall mean, hosts | limits: mean / max / top-1; recall mean |
+|---|---|---|---|
+| 135M | 0.00179-0.00193 / 0.057-0.093 / 96.3-96.7% | 0.00165-0.00184 | 0.01 / 0.15 / 94%; 0.0025 |
+| 1.7B | 0.00104-0.00113 / 0.013-0.085 / 97.8-98.3% (3 hosts) | 0.00104-0.00107 | 0.01 / 0.15 / 95%; 0.0015 |
+
+They catch the review's three plants and pass the harmless one: the RMSNorm scale 1 ulp high
+passes (recall 0.00178-0.00184 and 0.00104-0.00108; its largest row reaches 0.110 on floki,
+which is why `max_kl` is 0.15 and not 0.1), RoPE base 10000 fails everything (mean 0.99 and
+1.90), and RoPE base 5% high fails the recall mean (0.00337-0.00396 and 0.00210-0.00219) and the
+largest KL (0.20 to 1.07). Each way the margin to the recall limit is 1.35x or more on every
+host. docs/reports/eval-2026-11-29.md has the per-host table.
 
 Run the reference and davros with the same context size: Phi-3 and Phi-4 (LongRoPE) switch to
 their long RoPE factors once the context passes `rope.scaling.original_context_length` (4096),
@@ -136,10 +161,11 @@ build both say 872, as davros does.
 ### Fixtures
 
 `tests/eval/<model>.json`, one per model file, written by `tools/eval_vectors.py` from the
-cases in `tests/eval/cases.json` (short texts written for this repo: a fact, code, non-ASCII
-text, numbers, two chats, and a 370-token passage). Each case stores the prompt's ids, llama.cpp's
-greedy continuation, and llama.cpp's top-k log-probabilities after every `every`-th prompt
-position and after each generated token; a fixture is about 30 KB.
+cases in `tests/eval/cases.json` (texts written for this repo: a fact, code, non-ASCII text,
+numbers, two chats, a 370-token passage and the 3.6k-token recall log). Each case stores the
+prompt's ids, llama.cpp's greedy continuation, and llama.cpp's top-k log-probabilities after
+every `every`-th prompt position and after each generated token; a fixture with the recall case
+is about 215 KB, about 30 KB without it.
 
 ```sh
 python3 tools/eval_vectors.py --llama-server /path/to/llama-server \
@@ -150,7 +176,11 @@ python3 tools/eval_vectors.py --llama-server /path/to/llama-server \
 The script starts `llama-server` (CPU), tokenizes each case with `/tokenize` (chat cases are
 rendered by `/apply-template` first, and the count is checked against `/v1/chat/completions`'
 `prompt_tokens`), and reads each prompt row from a one-token `/completion` with `n_probs`, which
-llama.cpp computes as the softmax of the raw logits before sampling. `llama-server` reports no
+llama.cpp computes as the softmax of the raw logits before sampling. It asks for every prefix,
+each one token longer than the last, and keeps every `every`-th row: llama-server's prompt cache
+then extends one token a request, and a row does not depend on `every` (extending by 4 tokens a
+request moved SmolLM2-135M's rows past position 256 by a mean KL of 0.0017, as far as davros is
+from llama.cpp). `llama-server` reports no
 probabilities for a token whose text ends inside a UTF-8 character (the first byte token of a
 CJK character); such rows are left out.
 
@@ -163,7 +193,8 @@ The format (`"format": "davros-logprob-vectors/1"`):
 | `vocab`, `ctx`, `top_k` | the vocabulary size (a model with another is refused), the reference's context size, the alternatives per row |
 | `limits` | `mean_kl`, `max_kl`, `top1` (share of rows) |
 | `noise_floor` | optional: `mean_kl`, `max_kl`, `top1` between two reference builds, and which (`between`) |
-| `cases[]` | `name`; `text` or `messages`; `prompt_tokens` (how many of `tokens` are the prompt); `tokens`; `rows` |
+| `host_spread` | optional: what davros measured against the fixture on each host (`hosts`: mean, largest KL, top-1 share, and the long case's mean), and on the planted bugs (`plants`) |
+| `cases[]` | `name`; `text` or `messages`; `prompt_tokens` (how many of `tokens` are the prompt); `tokens`; `rows`; optional `mean_kl`, the case's own mean limit |
 | `rows[]` | `[pos, id0, lp0, id1, lp1, ...]`: the distribution of the token after `tokens[0..pos]`, most likely first |
 
 Each new model family gets a fixture when it lands (ROADMAP 1.8).
