@@ -4,14 +4,14 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
 
-### 2026-12-02: model families (wip/w8-models8, ROADMAP 5.9; rows 5-61, 5-64, 5-101, 5-65, 5-62)
+### 2026-12-02: model families (wip/w8-models8, ROADMAP 5.9; rows 5-61, 5-64, 5-101, 5-65, 5-62, 5-63)
 
 - What: Mistral 7B v0.1's sliding window applied when the GGUF key or config.json gives one
   (`attention.c` decode, tiled and rows paths; `swa_pattern` 0 = every layer); Phi-2, SmolLM3,
   StarCoder2, Granite 3.x, OLMo 2, Falcon, Command-R and Cohere2 load and run on the CPU;
   ggml-org's Qwen3.5 GGUFs (fused `attn_qkv_gate` / `ssm_beta_alpha`, an MTP block) load.
   The MoE families OLMoE, Granite-MoE, PhiMoE, MiniMax-M2 and Qwen2-MoE take the generic MoE
-  loader.
+  loader; Gemma 1 takes Gemma 2's path without the post-norms (row 5-63).
 - How: the families share new Config fields, all 0 for older models: `layer_norm` (LayerNorm
   with biases through `transformer_norm()`), `parallel_ffn` (attention output to xb2, the FFN
   reads the normed input left in xb), `residual_scale` and `logit_scale` (Granite, Command-R),

@@ -295,7 +295,7 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
     "llama", "llama4", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba",
-    "nemotron_h_moe", "gemma2", "gemma3", "phi2", "phi3", "phimoe", "gpt-oss", "smollm3",
+    "nemotron_h_moe", "gemma", "gemma2", "gemma3", "phi2", "phi3", "phimoe", "gpt-oss", "smollm3",
     "starcoder2", "granite", "granitemoe", "olmo2", "olmoe", "minimax-m2", "falcon", "command-r",
     "cohere2",
     "bert", "nomic-bert", "modern-bert", "bitnet*", NULL
@@ -304,16 +304,18 @@ static const char *const k_supported_archs[] = {
 /* Families whose names the generic path would accept but whose models it
  * runs wrong; refused with the reason (research report §1.1). */
 static const struct { const char *prefix; const char *why; } k_refused_archs[] = {
-    { "gemma", "only the Gemma 2 and Gemma 3 text architectures (gemma2, gemma3) are "
-               "implemented" },
+    { "gemma", "only the Gemma 1, Gemma 2 and Gemma 3 text architectures (gemma, gemma2, "
+               "gemma3) are implemented" },
     { "phi",   "only Phi-2, Phi-3/3.5/4 and Phi-3.5-MoE (phi2, phi3, phimoe) are implemented" },
     { NULL, NULL }
 };
 
-/* Gemma 2 and Gemma 3: the generic loader plus post-norms, and always the
- * independent-head-width attention (their key_length is rarely dim/n_heads). */
+/* Gemma 1, 2 and 3: the generic loader, post-norms on Gemma 2 and 3, and
+ * always the independent-head-width attention (their key_length is rarely
+ * dim/n_heads). */
 static int arch_is_gemma(const char *arch) {
-    return strcmp(arch, "gemma2") == 0 || strcmp(arch, "gemma3") == 0;
+    return strcmp(arch, "gemma") == 0 || strcmp(arch, "gemma2") == 0 ||
+           strcmp(arch, "gemma3") == 0;
 }
 
 /* Command-R and Cohere2 (Command R7B): LayerNorm without a bias, a parallel
@@ -469,14 +471,16 @@ static int meta_array_at(const GGUFHeader *hdr, const char *key, int l) {
     return v;
 }
 
-/* Gemma 2/3 settings (2026-11-20), keys and defaults as llama.cpp's
- * gemma2.cpp/gemma3.cpp load_arch_hparams: GeGLU, sqrt(dim) embedding
+/* Gemma settings (2026-11-20), keys and defaults as llama.cpp's gemma.cpp,
+ * gemma2.cpp and gemma3.cpp load_arch_hparams: GeGLU, sqrt(dim) embedding
  * scale, logit soft-capping (Gemma 2: attention 50, final 30), sliding
  * window layers (Gemma 2: every other layer, window 4096; Gemma 3: five
  * of every six when the file names a window) whose RoPE base is
  * rope.freq_base_swa (Gemma 3, default 10000). The query scale is
  * 1/sqrt(head_dim) except for the 27B models (46 / 62 layers), which use
- * 1/sqrt(dim/n_heads) (query_pre_attn_scalar), as llama.cpp decides it. */
+ * 1/sqrt(dim/n_heads) (query_pre_attn_scalar), as llama.cpp decides it.
+ * Gemma 1 files carry no soft-cap or window keys, so it takes Gemma 3's
+ * defaults: neither. */
 static TernaryError gemma_config(Config *cfg, const GGUFHeader *hdr) {
     const int g2 = strcmp(hdr->arch, "gemma2") == 0;
     char k[128];
@@ -3736,7 +3740,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         }
 
         /* Gemma 2/3 and OLMo2 post-norms: required there, absent elsewhere. */
-        if (arch_is_gemma(hdr->arch) || post_norm_only) {
+        if ((arch_is_gemma(hdr->arch) && strcmp(hdr->arch, "gemma") != 0) || post_norm_only) {
             snprintf(name_buf, sizeof(name_buf), "blk.%d.post_attention_norm.weight", l);
             w->rms_post_att_weight[l] = norm_to_f32(hdr, name_buf, (size_t)dim, store);
             snprintf(name_buf, sizeof(name_buf), "blk.%d.post_ffw_norm.weight", l);

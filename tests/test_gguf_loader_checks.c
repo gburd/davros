@@ -420,7 +420,7 @@ static void test_supported_archs_load(void) {
 }
 
 static void test_unknown_arch_refused(void) {
-    const char *archs[] = { "foo", "gemma", "gemma3n", "phi4mm", "starcoder" };
+    const char *archs[] = { "foo", "gemma3n", "phi4mm", "starcoder" };
     for (size_t i = 0; i < sizeof(archs) / sizeof(archs[0]); i++) {
         GGUFHeader *h = build_llama(archs[i], 0);
         Config cfg;
@@ -2758,11 +2758,12 @@ static void meta_f32(GGUFHeader *h, const char *suffix, float v) {
     m->val.f32 = v;
 }
 
-/* GL-layer gemma2/gemma3 fixture, dim D (8), 2 heads of GHD, 1 KV head,
- * window GWIN on layer 0 only (pattern 2), soft-caps that bite on these
- * small values (Gemma 2), QK-norms and a second RoPE base (Gemma 3). */
+/* GL-layer gemma/gemma2/gemma3 fixture, dim D (8), 2 heads of GHD, 1 KV
+ * head, window GWIN on layer 0 only (pattern 2), soft-caps that bite on
+ * these small values (Gemma 2), QK-norms and a second RoPE base (Gemma 3).
+ * Gemma 1 has no post-norms; its file has no window or soft-cap keys. */
 static GGUFHeader *build_gemma(const char *arch) {
-    const int g3 = strcmp(arch, "gemma3") == 0;
+    const int g3 = strcmp(arch, "gemma3") == 0, g1 = strcmp(arch, "gemma") == 0;
     GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
     h->version = 3;
     snprintf(h->arch, sizeof(h->arch), "%s", arch);
@@ -2773,9 +2774,12 @@ static GGUFHeader *build_gemma(const char *arch) {
     meta_arch_u32(h, "feed_forward_length", FF);
     meta_arch_u32(h, "attention.key_length", GHD);
     meta_arch_u32(h, "attention.value_length", GHD);
-    meta_arch_u32(h, "attention.sliding_window", GWIN);
-    meta_arch_u32(h, "attention.sliding_window_pattern", 2);
-    if (g3) {
+    if (!g1) {
+        meta_arch_u32(h, "attention.sliding_window", GWIN);
+        meta_arch_u32(h, "attention.sliding_window_pattern", 2);
+    }
+    if (g1) {
+    } else if (g3) {
         meta_f32(h, "rope.freq_base", 1000000.0f);
         meta_f32(h, "rope.freq_base_swa", 10000.0f);
     } else {
@@ -2789,8 +2793,10 @@ static GGUFHeader *build_gemma(const char *arch) {
 #define GT(suffix, a, b) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tensor_f32(h, n, a, b))
         GT("attn_norm.weight", D, 0);
         GT("ffn_norm.weight", D, 0);
-        GT("post_attention_norm.weight", D, 0);
-        GT("post_ffw_norm.weight", D, 0);
+        if (!g1) {
+            GT("post_attention_norm.weight", D, 0);
+            GT("post_ffw_norm.weight", D, 0);
+        }
         GT("attn_q.weight", D, H * GHD);
         GT("attn_k.weight", D, KVH * GHD);
         GT("attn_v.weight", D, KVH * GHD);
@@ -2835,9 +2841,11 @@ static void ref_rope_neox(float *v, int hd, int pos, float theta) {
  * scores * 1/sqrt(head) soft-capped (Gemma 2), causal plus window on
  * sliding layers, post-attention norm, residual, GeGLU FFN, post-FFN norm,
  * residual; output norm, tied BF16 head, final soft-cap (Gemma 2).
+ * Gemma 1 (gemma.cpp) has no window, soft-caps or post-norms.
  * sinks (NULL = none) adds one logit per head to its softmax sum (GPT-OSS).
  * Logits of the last of n_pos tokens 1, 2, ... */
 static void ref_gemma(GGUFHeader *h, int g3, int n_pos, const float *sinks, float *logits) {
+    const int g1 = strcmp(h->arch, "gemma") == 0;
     enum { MAXP = 8 };
     static float kc[GL][MAXP][KVH * GHD], vc[GL][MAXP][KVH * GHD];
     float x[DMAX], xb[DMAX], q[H * GHD], o[H * GHD], fa[FF], fb[FF], tmp[DMAX];
@@ -2848,7 +2856,7 @@ static void ref_gemma(GGUFHeader *h, int g3, int n_pos, const float *sinks, floa
         for (int i = 0; i < D; i++)
             x[i] = tdata(h, "token_embd.weight")[tok * D + i] * sqrtf((float)D);
         for (int l = 0; l < GL; l++) {
-            const int swa = l == 0;
+            const int swa = l == 0 && !g1;
             ref_rmsnorm(xb, x, TD("attn_norm.weight"), D);
             ref_matvec(q, xb, TD("attn_q.weight"), D, H * GHD);
             ref_matvec(kc[l][pos], xb, TD("attn_k.weight"), D, KVH * GHD);
@@ -2868,7 +2876,7 @@ static void ref_gemma(GGUFHeader *h, int g3, int n_pos, const float *sinks, floa
                     float sc = 0.0f;
                     for (int i = 0; i < GHD; i++) sc += q[hh * GHD + i] * kc[l][tt][i];
                     sc /= sqrtf((float)GHD);
-                    if (!g3) sc = 0.05f * tanhf(sc / 0.05f);
+                    if (!g3 && !g1) sc = 0.05f * tanhf(sc / 0.05f);
                     att[tt] = sc;
                     if (sc > mx) mx = sc;
                 }
@@ -2881,14 +2889,14 @@ static void ref_gemma(GGUFHeader *h, int g3, int n_pos, const float *sinks, floa
                 }
             }
             ref_matvec(tmp, o, TD("attn_output.weight"), H * GHD, D);
-            ref_rmsnorm(tmp, tmp, TD("post_attention_norm.weight"), D);
+            if (!g1) ref_rmsnorm(tmp, tmp, TD("post_attention_norm.weight"), D);
             for (int i = 0; i < D; i++) x[i] += tmp[i];
             ref_rmsnorm(xb, x, TD("ffn_norm.weight"), D);
             ref_matvec(fa, xb, TD("ffn_gate.weight"), D, FF);
             ref_matvec(fb, xb, TD("ffn_up.weight"), D, FF);
             for (int i = 0; i < FF; i++) fa[i] = ref_gelu(fa[i]) * fb[i];
             ref_matvec(tmp, fa, TD("ffn_down.weight"), FF, D);
-            ref_rmsnorm(tmp, tmp, TD("post_ffw_norm.weight"), D);
+            if (!g1) ref_rmsnorm(tmp, tmp, TD("post_ffw_norm.weight"), D);
             for (int i = 0; i < D; i++) x[i] += tmp[i];
         }
     }
@@ -2897,7 +2905,7 @@ static void ref_gemma(GGUFHeader *h, int g3, int n_pos, const float *sinks, floa
     for (int v = 0; v < V; v++) {
         float acc = 0.0f;
         for (int i = 0; i < D; i++) acc += bf16_trunc(tdata(h, "token_embd.weight")[v * D + i]) * xb[i];
-        logits[v] = g3 ? acc : 0.5f * tanhf(acc / 0.5f);
+        logits[v] = g3 || g1 ? acc : 0.5f * tanhf(acc / 0.5f);
     }
 }
 
@@ -2917,9 +2925,10 @@ static void check_gemma(const char *arch, const float *sinks) {
     TernaryError le = load(h, &L);
     TEST_ASSERT(le == TN_OK && weights_gguf_last_unused_count() == 0, msg);
     if (le != TN_OK) { unload(&L, h); return; }
+    const int g1 = strcmp(arch, "gemma") == 0;
     TEST_ASSERT(L.cfg.act_type == 2 && L.mc.has_qk_norm && L.mc.attn_head_dim == GHD &&
-                config_layer_is_swa(&L.cfg, 0) && !config_layer_is_swa(&L.cfg, 1),
-                "GeGLU, wide-head attention, layer 0 sliding and layer 1 global");
+                config_layer_is_swa(&L.cfg, 0) == !g1 && !config_layer_is_swa(&L.cfg, 1),
+                "GeGLU, wide-head attention, layer 0 sliding (not Gemma 1) and layer 1 global");
     for (int l = 0; sinks && l < GL; l++) L.w.attn_sinks[l] = (float *)sinks;
     float ref[V], maxr = 0.0f, d1 = 0.0f, d2 = 0.0f;
     ref_gemma(h, g3, NP, sinks, ref);
@@ -2962,6 +2971,7 @@ static void check_gemma(const char *arch, const float *sinks) {
 }
 
 static void test_gemma_matches_reference(void) {
+    check_gemma("gemma", NULL);
     check_gemma("gemma2", NULL);
     check_gemma("gemma3", NULL);
 }
