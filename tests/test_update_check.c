@@ -13,6 +13,7 @@
 #include "api/json_fields.h"
 #include "runtime/file_io.h"
 #include "runtime/xtc_rt.h"
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -124,7 +125,7 @@ static void test_validation_and_env(void) {
 }
 
 /* ---- fake network ---- */
-static int g_fetches;
+static atomic_int g_fetches;   /* the CLI checker's fetch counts on a pool thread */
 static int g_fail;
 static int g_delay_ms;   /* the CLI checker's fetch, on a blocking-pool thread */
 static char g_seen_url[400], g_seen_ua[128];
@@ -135,7 +136,7 @@ static int fake_fetch(const char *url, int timeout_s, const char *ua, char **bod
         struct timespec ts = { g_delay_ms / 1000, (long)(g_delay_ms % 1000) * 1000000L };
         nanosleep(&ts, NULL);
     }
-    g_fetches++;
+    atomic_fetch_add(&g_fetches, 1);
     snprintf(g_seen_url, sizeof(g_seen_url), "%s", url);
     snprintf(g_seen_ua, sizeof(g_seen_ua), "%s", ua);
     if (g_fail) { *body = NULL; return -1; }
