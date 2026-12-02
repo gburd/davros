@@ -77,7 +77,7 @@ typedef struct {
 /* The laya decision head (llama.cpp build_decision_head): pre-norm blocks
  * with biases, ReLU FFN and no positional encoding, then the scorer
  * cls_norm -> cls -> GELU_erf -> cls_out (one score per question type). */
-typedef struct {
+typedef struct EncDecisionHead {
     int          n_layers;
     EncLayer    *layers;
     const float *type_rows;                    /* [ENC_DECISION_TYPES][dim] */

@@ -51,7 +51,8 @@ publish() {
 
 # add_max_len <in> <out>: a copy of <in> with <arch>.decision.max_len set to laya's max_len.
 add_max_len() {
-    PYTHONPATH="$LLAMA_CPP/gguf-py:$LLAMA_CPP/gguf-py/gguf/scripts" "$PYTHON" - "$CKPT" "$1" "$2" <<'PY'
+    PYTHONPATH="$LLAMA_CPP/gguf-py:$LLAMA_CPP/gguf-py/gguf/scripts" \
+        "$PYTHON" - "$CKPT" "$1" "$2" <<'PY'
 import json, sys
 import gguf
 from gguf_new_metadata import MetadataDetails, copy_with_new_metadata

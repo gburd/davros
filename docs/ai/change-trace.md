@@ -57,7 +57,9 @@
   against davros on a 2343-token text state, a 2980-token conversation and a short state:
   input_tokens equal (3072, 3072, 109), probabilities within 5.4e-7 (F32, F16) and 8.4e-3
   (Q8_0); before the change 7114 and 9025 tokens and up to 0.15 apart. e2e_encoders 28/28;
-  planting a right cut for list states fails the new check (0.431).
+  planting a right cut for list states fails the new check (0.431). tests/test_systemone_cut.c
+  (review of 865c4751 F2) checks the cut on hand-made ids in every matrix, with no model:
+  `api_systemone_laya_cut` exposes `laya_cut` for it.
 
 ### 2026-12-01: Qwen3-Reranker on /v1/rerank (wip/w8-api8, ROADMAP 3.21)
 

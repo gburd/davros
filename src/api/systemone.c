@@ -230,6 +230,20 @@ static int laya_cut(SoQuestion *q, const EncDecisionHead *d, int left) {
     return over;
 }
 
+int api_systemone_laya_cut(int **ids, int *n, int n_opt, int *markers,
+                           const EncDecisionHead *d, int left) {
+    SoQuestion q;
+    memset(&q, 0, sizeof(q));
+    q.ids = *ids;
+    q.n_ids = *n;
+    q.n_opt = n_opt;
+    q.markers = markers;
+    const int rc = laya_cut(&q, d, left);
+    *ids = q.ids;
+    *n = q.n_ids;
+    return rc;
+}
+
 /* Renders, tokenizes and cuts question q. Returns NULL or why. */
 static const char *so_prompt(const ApiContext *ctx, SoQuestion *q, const JsonValue *instr,
                              const JsonValue *state, const JsonValue *const *descs) {

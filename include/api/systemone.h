@@ -79,6 +79,17 @@ SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_
 
 EngineJob *api_systemone_job(SystemOneJob *sj);
 
+/* laya's cut of one question's prompt (fill_task_laya and laya
+ * build_sequence, systemone.c laya_cut), for tests: *ids (heap, *n ids,
+ * [cls] question [sep] ([marker] option)* [sep] state [sep]) is replaced
+ * by the cut prompt, markers[0..n_opt) get the option rows. left: the
+ * state is a list (cut from its start). Returns 0, 1 when an option marker
+ * falls past d->max_len, or -1 when the prompt does not have that layout
+ * (*ids then unchanged). */
+struct EncDecisionHead;
+int api_systemone_laya_cut(int **ids, int *n, int n_opt, int *markers,
+                           const struct EncDecisionHead *d, int left);
+
 /* 1 when job is a systemone job (run_exclusive dispatches on it). */
 int api_systemone_is_job(const EngineJob *job);
 
