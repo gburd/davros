@@ -6,8 +6,8 @@
 # adapters, also with speculative drafts (--spec ngram, --draft-model).
 # Also: "model": "<model>:<name>" and "lora" pick the adapter, an
 # unknown "lora" is 404, /v1/models lists adapters, run-time load from
-# --lora-dir (a path outside it refused) and unload, also while a request
-# runs on the adapter.
+# --lora-dir (a path outside it refused), a swap ("replace": true) and an
+# unload, each while a request runs on the adapter.
 #
 # Usage: tests/e2e_lora.sh <dense-model.gguf>   Not part of `make test`.
 set -u
@@ -149,6 +149,30 @@ c8=$(post /v1/lora/unload '{"name":"alpha"}')
 ask g1 1 gamma > /dev/null
 g=$(content "$TMP/g1.json")
 [ -n "$g" ] && [ "$g" != "$a" ] && [ "$g" != "$b" ] && pass "a run-time adapter serves requests" || fail "gamma text: $g"
+# Swap gamma for alpha's file ("replace": true) while a long request runs
+# on gamma: that request finishes with the weights it started with, the
+# next request on "gamma" gets alpha's text, and a swap of a name that is
+# not loaded is 404.
+LONGB='{"model":"gamma","messages":[{"role":"user","content":"Tell a long story."}],'
+LONGB+='"max_tokens":200,"ignore_eos":true,"temperature":0}'
+curl -s -o "$TMP/swap-long.json" -X POST "$URL/v1/chat/completions" \
+    -H "Content-Type: application/json" -d "$LONGB" &
+SP=$!
+sleep 0.5
+c9=$(post /v1/lora/load '{"name":"gamma","path":"alpha.lora.bin","replace":true}')
+wait $SP
+stoks=$(python3 -c 'import json,sys
+print(json.load(open(sys.argv[1]))["usage"]["completion_tokens"])' \
+        "$TMP/swap-long.json" 2>/dev/null)
+ask g3 1 gamma > /dev/null
+c10=$(post /v1/lora/load '{"name":"nope","path":"alpha.lora.bin","replace":true}')
+if [ "$c9" = 200 ] && [ "${stoks:-0}" = 200 ] && [ "$(content "$TMP/g3.json")" = "$b" ] &&
+   [ "$c10" = 404 ]; then
+    pass "swap (replace: true) while a request runs: it finishes (200 tokens), then gamma is alpha"
+else
+    now=$(content "$TMP/g3.json" | head -c 50)
+    fail "swap: load $c9, tokens ${stoks:-none}, missing $c10, gamma now '$now'"
+fi
 # Unload while a long request runs on it: the request finishes normally.
 curl -s -o "$TMP/long.json" -X POST "$URL/v1/chat/completions" -H "Content-Type: application/json" \
     -d '{"model":"gamma","messages":[{"role":"user","content":"Tell a long story."}],"max_tokens":200,"ignore_eos":true,"temperature":0}' &

@@ -68,6 +68,8 @@ char *api_lora_load(ApiContext *ctx, const char *body, int *status) {
     }
     char *name = json_field_string(body, "name");
     char *file = json_field_string(body, "path");
+    int replace = 0;
+    (void)json_field_bool(body, "replace", &replace);
     char *out = NULL;
     if (!name || !bare_name(file)) {
         *status = 400;
@@ -76,8 +78,10 @@ char *api_lora_load(ApiContext *ctx, const char *body, int *status) {
     } else {
         char path[4096], why[160];
         snprintf(path, sizeof(path), "%s/%s", dir, file);
-        int rc = lora_registry_load(&ctx->loras, name, path, 0, why, sizeof(why));
-        *status = rc == 0 ? 200 : rc == -3 || rc == -4 || rc == -5 ? 409 : 400;
+        int rc = lora_registry_load(&ctx->loras, name, path, replace ? LORA_REG_REPLACE : 0, why,
+                                    sizeof(why));
+        *status = rc == 0 ? 200 : rc == -3 || rc == -4 || rc == -5 ? 409 : rc == -6 ? 404
+                : rc == -7 ? 500 : 400;
         out = rc == 0 ? ok_body(name) : error_body(why, "invalid_request_error");
     }
     free(name);

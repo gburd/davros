@@ -441,7 +441,9 @@ void print_usage(const char *prog_name) {
     printf("                      under a name; a request picks it with \"model\":\n");
     printf("                      \"<model>:<name>\" or \"<name>\", or \"lora\": \"<name>\", and\n");
     printf("                      requests with different adapters share a batch. More at\n");
-    printf("                      run time: POST /v1/lora/load {\"name\",\"path\"}, /v1/lora/unload.\n");
+    printf("                      run time: POST /v1/lora/load {\"name\",\"path\"},\n");
+    printf("                      /v1/lora/unload; \"replace\": true swaps a loaded adapter\n");
+    printf("                      while requests run.\n");
     printf("  --lora-dir <dir>    With --server: POST /v1/lora/load may load .lora.bin files\n");
     printf("                      from this directory (by file name). Unset: refused.\n");
     printf("                      Adapters given with --lora stay loaded (unload: 409).\n");

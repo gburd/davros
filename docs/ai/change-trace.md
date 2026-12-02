@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-02: LoRA adapters hot-swapped through xtc_rcu (wip/w8-xtc8, ROADMAP 2.13)
+
+- What: `engine/lora_registry` follows `model_registry`'s shape: the adapters are an
+  immutable table behind an atomic pointer, lookups run in a read side of the registry's own
+  `xtc_rcu` domain and take a reference (CAS while refs > 0), writers serialise on one
+  `xtc_amutex`, build the next table, publish it and retire the old one. Retired tables and
+  entries go to libxtc's reclaimer thread (`xtc_rcu_retire_async_d`, falling back to
+  `xtc_rcu_retire_d`), so no reader and no loop thread frees adapter arrays (the old code sent
+  frees to the blocking pool). `LORA_REG_REPLACE` / `POST /v1/lora/load {"replace": true}`
+  swaps in one publish; the new entry keeps the default and pinned marks.
+- Why: ROADMAP 2.13 ("load, unload and swap ... LoRA adapters while serving ... through
+  `xtc_rcu`"). Models already used it; adapters took an amutex per lookup and had no swap.
+- Tests: test_lora_registry's `test_swap_under_readers` (3 reader threads, 3000 swaps,
+  ~0.5M acquire/read/release, ASan): freeing the old table without a grace period gives a
+  heap-use-after-free in `lora_registry_acquire` 3 runs out of 3. e2e_lora: a swap during a
+  200-token request.
+
 ### 2026-12-02: admit on second hit in the KV block cache (wip/w8-xtc8)
 
 - What: `--prompt-cache-admit first|second` (default first). With `second`, `KvPool` keeps a
