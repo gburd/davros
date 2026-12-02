@@ -738,6 +738,104 @@ static void q4k_unpack_roundtrip(void) {
  * dequantizer: Q4_0 and Q5_0 give exactly the source values, the others
  * each value within half a Q8_0 step of its block (amax / 254) plus the
  * f16 rounding of the scale. No device needed (the host's dequantizer only). */
+/* supported_refusals' model: a small dense F32 model vk_model_supported
+ * takes (c, w, mc), and the same with routed experts (wm, moe). Static
+ * storage: the pointers stay valid after the call. */
+enum { SR_L = 2, SR_DIM = 64 };
+static float sr_norm[SR_DIM], sr_w[SR_DIM * SR_DIM], sr_bias[SR_DIM], sr_embd[8 * SR_DIM];
+static float *sr_norms[SR_L], *sr_biases[SR_L], *sr_none[SR_L];
+static tn_i8 *sr_ws[SR_L];
+static int sr_types[SR_L], sr_etypes[SR_L];
+static void sr_model(Config *c, TransformerWeights *w, MoEConfig *mc, TransformerWeights *wm,
+                     MoEConfig *moe) {
+    memset(c, 0, sizeof(*c)); memset(w, 0, sizeof(*w)); memset(mc, 0, sizeof(*mc));
+    c->dim = SR_DIM; c->hidden_dim = 2 * SR_DIM; c->n_layers = SR_L; c->n_heads = 4;
+    c->n_kv_heads = 2; c->vocab_size = 8; c->seq_len = 64; c->rope_theta = 10000.0f;
+    c->rms_norm_eps = 1e-5f; c->rope_yarn_attn_factor = 1.0f;
+    for (int l = 0; l < SR_L; l++) {
+        sr_norms[l] = sr_norm; sr_biases[l] = sr_bias; sr_ws[l] = (tn_i8 *)(void *)sr_w;
+        sr_types[l] = WEIGHT_TYPE_F32; sr_etypes[l] = GGUF_TYPE_F16;
+    }
+    w->wq = w->wk = w->wv = w->wo = w->w1 = w->w2 = w->w3 = sr_ws;
+    w->wq_type = w->wk_type = w->wv_type = w->wo_type = sr_types;
+    w->w1_type = w->w2_type = w->w3_type = sr_types;
+    w->rms_att_weight = w->rms_ffn_weight = sr_norms;
+    w->rms_post_att_weight = w->rms_post_ffn_weight = w->bo = w->attn_sinks = sr_none;
+    w->rms_final_weight = sr_norm;
+    w->embd_f32 = sr_embd;
+    *wm = *w;
+    wm->has_expert_quant = true;
+    wm->moe_gate_w = sr_ws;
+    wm->expert_w13_quant_per_layer = wm->expert_w2_quant_per_layer = sr_etypes;
+    *moe = *mc;
+    moe->is_moe = true; moe->num_experts = 4; moe->num_experts_per_tok = 2;
+    moe->expert_hidden_dim = 64; moe->expert_gating_func = MOE_GATING_SOFTMAX;
+}
+
+/* vk_model_supported refuses every Config and weight feature the shaders do
+ * not implement (2026-12-01: Gemma 2/3 and Phi-4-mini files loaded and ran a
+ * wrong forward pass). Needs no GPU and no model file: sr_model's dense and
+ * MoE models are taken, then each feature alone must be refused; cases 18
+ * on are routing features, set on the MoE model. */
+static void supported_refusals(void) {
+    Config c0;
+    TransformerWeights w0, wm;
+    MoEConfig mc, moe;
+    sr_model(&c0, &w0, &mc, &wm, &moe);
+    const char *why = vk_model_supported(&c0, &w0, &mc);
+    TEST_ASSERT(why == NULL, "vk_model_supported takes a small dense F32 model");
+    why = vk_model_supported(&c0, &wm, &moe);
+    TEST_ASSERT(why == NULL, "vk_model_supported takes a small routed-expert model");
+    static const char *const what[] = {
+        "GeGLU (act_type 2)", "an embedding scale", "an attention soft-cap", "a final soft-cap",
+        "an attention scale", "a sliding window", "partial RoPE (rope_dim)", "LongRoPE factors",
+        "a RoPE amplitude (attn_factor)", "Llama 4 NoPE layers", "Llama 4 chunked attention",
+        "Llama 4 QK L2 norm", "Gemma post-attention norms", "Gemma post-FFN norms",
+        "an attention output bias", "attention sinks", "a quantized embedding kept in the file",
+        "an encoder", "GPT-OSS's gating (softmax of the picks)", "Llama 4's gating",
+        "group-limited routing", "interleaved MoE layers", "routing weights before the FFN",
+        "an expert selection bias", "a router bias", "expert biases",
+    };
+    for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
+        Config c = c0;
+        TransformerWeights w = i >= 18 ? wm : w0;
+        MoEConfig m = i >= 18 ? moe : mc;
+        switch (i) {
+        case 0: c.act_type = 2; break;
+        case 1: c.embd_scale = 8.0f; break;
+        case 2: c.attn_softcap = 50.0f; break;
+        case 3: c.final_softcap = 30.0f; break;
+        case 4: c.attn_scale = 0.125f; break;
+        case 5: c.swa_window = 4096; break;
+        case 6: c.rope_dim = 8; break;
+        case 7: c.rope_factors_long = sr_bias; break;
+        case 8: c.rope_yarn_attn_factor = 1.19f; break;
+        case 9: c.nope_step = 4; break;
+        case 10: c.attn_chunk = 8192; break;
+        case 11: c.qk_l2_norm = 1; break;
+        case 12: w.rms_post_att_weight = sr_norms; break;
+        case 13: w.rms_post_ffn_weight = sr_norms; break;
+        case 14: w.bo = sr_biases; break;
+        case 15: w.attn_sinks = sr_biases; break;
+        case 16: w.embd_raw = sr_embd; w.embd_raw_type = GGUF_TYPE_Q8_0; break;
+        case 17: c.is_encoder = 1; break;
+        case 18: m.expert_gating_func = MOE_GATING_SOFTMAX_WEIGHT; break;
+        case 19: m.expert_gating_func = MOE_GATING_LLAMA4; break;
+        case 20: m.n_expert_groups = 8; break;
+        case 21: m.moe_layer_step = 2; break;
+        case 22: m.weight_before_ffn = 1; break;
+        case 23: w.moe_probs_b = sr_biases; break;
+        case 24: w.moe_gate_b = sr_biases; break;
+        default: w.moe_b1 = w.moe_b2 = w.moe_b3 = sr_biases; break;
+        }
+        char msg[160];
+        why = vk_model_supported(&c, &w, &m);
+        snprintf(msg, sizeof(msg), "vk_model_supported refuses %s (%s)", what[i],
+                 why ? why : "accepted");
+        TEST_ASSERT(why != NULL, msg);
+    }
+}
+
 static void q8_0_conversion(void) {
     static const struct { int type; size_t bytes, per; } T[] = {
         { GGUF_TYPE_Q4_0, 18, 32 }, { GGUF_TYPE_Q5_0, 22, 32 }, { GGUF_TYPE_Q4_1, 20, 32 },
@@ -804,6 +902,7 @@ int main(void) {
 #else
     q4k_unpack_roundtrip();
     vk_model_set_host(dv_backend_host());
+    supported_refusals();
     q8_0_conversion();
     const char *path = getenv("DAVROS_TEST_MODEL");
     if (!path) path = "models/smollm2-q8_0.gguf";

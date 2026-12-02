@@ -268,6 +268,19 @@ static const char *moe_supported(const Config *cfg, const TransformerWeights *w,
         return "shared experts and leading dense layers are not on the GPU path yet";
     if (mc->num_experts_per_tok > MOE_MAXK || mc->num_experts > MOE_MAXE || mc->num_experts_per_tok < 1)
         return "more experts per token than the GPU router takes";
+    /* Routing moe_route.comp does not do (GPT-OSS, Llama 4, DeepSeek-V3),
+     * whatever else refuses those models today. */
+    if (mc->expert_gating_func != 0 && mc->expert_gating_func != MOE_GATING_SOFTMAX &&
+        mc->expert_gating_func != MOE_GATING_SIGMOID)
+        return "only softmax and sigmoid expert gating run on the GPU";
+    if (mc->n_expert_groups > 1 || mc->moe_layer_step > 0 || mc->weight_before_ffn)
+        return "group-limited routing, interleaved MoE layers and routing weights before the FFN "
+               "are not on the GPU path yet";
+    for (int l = 0; l < cfg->n_layers; l++)
+        if ((w->moe_probs_b && w->moe_probs_b[l]) || (w->moe_gate_b && w->moe_gate_b[l]) ||
+            (w->moe_b1 && w->moe_b1[l]) || (w->moe_b2 && w->moe_b2[l]) ||
+            (w->moe_b3 && w->moe_b3[l]))
+            return "router and expert biases are not on the GPU path yet";
     if (!w->has_expert_quant || !w->moe_gate_w || !w->expert_w13_quant_per_layer || !w->expert_w2_quant_per_layer)
         return "experts not in the GGUF stacked layout";
     if (mc->expert_hidden_dim % 32) return "expert width not a multiple of 32";
@@ -292,15 +305,38 @@ const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, c
         if (why) return why;
     }
     if (w->layers_are_ternary || w->wcls_is_ternary) return "ternary weights run on the CPU only";
+    if (cfg->is_encoder) return "encoder models run through vk_enc_create, not as parts";
     /* An independent head width comes with the QK-norm attention (Qwen3:
      * has_qk_norm, the norms in qwen3moe_attn_*_norm); any other model with
      * one is not a model this path knows. */
     int hd = head_width(cfg, mc);
-    if (hd != cfg->dim / cfg->n_heads && !mc->has_qk_norm) return "head width differs from dim/heads";
-    if (cfg->rope_yarn_ext_factor != 0.0f) return "YaRN RoPE is not on the GPU path yet";
-    for (int l = 0; l < cfg->n_layers; l++)
-        if ((w->rms_attn_sub_norm && w->rms_attn_sub_norm[l]) || (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l]))
+    if (hd != cfg->dim / cfg->n_heads && !(mc && mc->has_qk_norm))
+        return "head width differs from dim/heads";
+    /* Every Config feature the shaders do not implement, as
+     * cu_model_supported refuses them: without these checks a Gemma or
+     * Phi-4 file loaded and ran a wrong forward pass (2026-12-01). */
+    if (cfg->rope_yarn_ext_factor != 0.0f || cfg->rope_factors_long || cfg->rope_dim > 0 ||
+        (cfg->rope_yarn_attn_factor != 0.0f && cfg->rope_yarn_attn_factor != 1.0f))
+        return "YaRN, LongRoPE and partial RoPE are not on the GPU path yet";
+    if (cfg->embd_scale != 0.0f || cfg->attn_softcap != 0.0f || cfg->final_softcap != 0.0f ||
+        cfg->attn_scale != 0.0f || cfg->swa_window > 0)
+        return "Gemma's scales, soft caps and sliding windows are not on the GPU path yet";
+    if (cfg->nope_step > 0 || cfg->attn_chunk > 0 || cfg->qk_l2_norm)
+        return "Llama 4's chunked and NoPE attention is not on the GPU path yet";
+    if (cfg->act_type != 0 && cfg->act_type != 1)
+        return "only SiLU and ReLU^2 gates run on the GPU";
+    if (w->embd_raw)
+        return "a quantized embedding table kept in the file is not on the GPU path yet";
+    for (int l = 0; l < cfg->n_layers; l++) {
+        if ((w->rms_attn_sub_norm && w->rms_attn_sub_norm[l]) ||
+            (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l]))
             return "sub-norms are not on the GPU path yet";
+        if ((w->rms_post_att_weight && w->rms_post_att_weight[l]) ||
+            (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l]))
+            return "post-norms (Gemma) are not on the GPU path yet";
+        if ((w->bo && w->bo[l]) || (w->attn_sinks && w->attn_sinks[l]))
+            return "attention output bias and sinks (GPT-OSS) are not on the GPU path yet";
+    }
     if (hd > 256) return "head width above 256";
     if (hd % 4) return "head width not a multiple of 4";
     if (cfg->dim % 32 || cfg->hidden_dim % 32) return "model width not a multiple of 32";
