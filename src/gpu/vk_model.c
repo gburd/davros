@@ -258,7 +258,7 @@ struct VkModel {
     int attn_kind;                        /* VK_ATTN_HEAD or VK_ATTN_GQA */
     int attn_rows_min;                    /* shortest run for attn_rows.comp (0: never) */
     int pending_nw;                       /* logits rows (last part) or hidden rows of the submitted step */
-    int pending_fd;                       /* the step's completion went out as an fd */
+    int pending_fd;                       /* the step's completion went out (fd or host wait) */
     uint32_t cm_bm, cm_bn;                /* p_matmul_cm's tile: input rows x weight rows */
     uint32_t rpw;                         /* weight rows per matvec workgroup */
     uint32_t gen;                         /* this model's number: part of its command-cache keys */
@@ -2017,6 +2017,23 @@ int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const 
     return vk_model_forward_begin_x(m, tokens, NULL, pos, slot, want, n, fence_fd);
 }
 
+/* The host's wait for a step in flight (a DvWaitFn). */
+static int fence_wait(void *arg, int64_t timeout_ns) {
+    return vk_fence_wait((VkCtx *)arg, timeout_ns);
+}
+
+/* Submits a step's last (or only) command buffer as vk_submit_async does,
+ * and without a sync_file offers the host the fence wait off this thread
+ * (DvHost.wait_offload); if it does not take it, collect waits. */
+static int submit_last(VkModel *m, int nw, int *fence_fd) {
+    if (vk_submit_async(m->vk, fence_fd) != 0) return -1;
+    m->pending_nw = nw;
+    m->pending_fd = *fence_fd >= 0 || vk_has_wait_offload(m->vk);
+    if (*fence_fd < 0 && vk_has_wait_offload(m->vk) && g_host && g_host->wait_offload)
+        (void)g_host->wait_offload(fence_wait, m->vk);
+    return 0;
+}
+
 /* How long the MoE split's device thread polls a segment's fence before
  * it blocks (vk_submit_wait_spin): a decode segment (one layer's attention)
  * takes about 0.3 ms on an RTX 3070 Ti, a 256-row prompt segment a few. */
@@ -2194,13 +2211,9 @@ static int forward_streamed(VkModel *m, int n, const unsigned char *want, int sp
         k++;
     }
     m->st_on = 0;
-    int ok = stop < 0;
-    if (ok && vk_submit_async(m->vk, fence_fd) != 0) ok = 0;
+    int ok = stop < 0 && submit_last(m, nw, fence_fd) == 0;
     m->st_lead = m->st_copy = -1;
-    if (!ok) return -1;
-    m->pending_nw = nw;
-    m->pending_fd = *fence_fd >= 0;
-    return 0;
+    return ok ? 0 : -1;
 }
 
 /* The crossover probe's rows: x [n][dim] of seeded values in [-1, 1),
@@ -2390,10 +2403,7 @@ static int forward_split(VkModel *m, int n, const unsigned char *want, int split
         memcpy(xin, xh, (size_t)n * m->dim * 4);
         from = stop + 1;
     }
-    if (vk_submit_async(m->vk, fence_fd) != 0) return -1;
-    m->pending_nw = nw;
-    m->pending_fd = *fence_fd >= 0;
-    return 0;
+    return submit_last(m, nw, fence_fd);
 }
 
 int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, const int *pos,
@@ -2449,10 +2459,7 @@ int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, cons
     if (rep < 0) return -1;
     int nw = n, stop;
     if (rep == 0) nw = record_step(m, n, want, split, chunk, pos_addr, slot_addr, 0, &stop);
-    if (vk_submit_async(m->vk, fence_fd) != 0) return -1;
-    m->pending_nw = nw;
-    m->pending_fd = *fence_fd >= 0;
-    return 0;
+    return submit_last(m, nw, fence_fd);
 }
 
 float *vk_model_forward_end_view(VkModel *m) {

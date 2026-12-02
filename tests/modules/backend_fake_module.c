@@ -22,9 +22,15 @@
  *         prefill_end): its entry refuses a host without kv_type, and its
  *         part_fixed_bytes, tensor-parallel and host_ffn_supported slots
  *         hold ops past the table's size, which the host must not see;
- *   abi12: an ABI 12 module (a table that ends at tp_kv_bytes_per_pos):
- *         its host_ffn_supported slot holds an op past the table's size.
- * The ok module's table is this ABI's (13), with host_ffn_supported.
+ *   abi12: an ABI 12 module (a table that ends at tp_kv_bytes_per_pos,
+ *         before DvHost.wait_offload): its host_ffn_supported slot holds
+ *         an op past the table's size, and its begin hands its completion
+ *         out as a pollable fd, as ABI 12's Vulkan and CUDA modules did (an
+ *         eventfd their waiter thread wrote): a pipe a thread of the module
+ *         writes 50 ms after begin;
+ *   abi13: an ABI 13 module (the MoE split op, before DvHost.wait_offload):
+ *         a full ABI 13 table, so wait_offload is not something it calls.
+ * The ok module's table is this ABI's (14).
  * The size, id and ok modules check the host the way a real module does
  * (dv_host_refused).
  */
@@ -40,6 +46,7 @@
 #define FAKE_prev 7
 #define FAKE_abi11 8
 #define FAKE_abi12 9
+#define FAKE_abi13 10
 
 #if FAKE_KIND == FAKE_abi
 static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI + 1, .name = "fakeabi" };
@@ -55,20 +62,6 @@ static const DvBackendOps g_ops = { .size = (uint32_t)DV_BACKEND_OPS_MIN_SIZE, .
 #elif FAKE_KIND == FAKE_prev
 static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI - 1,
                                     .name = "fakeprev" };
-#elif FAKE_KIND == FAKE_abi12
-static size_t past_kv(const Config *c, const MoEConfig *mc, int l0, int l1, int r, int n) {
-    (void)c; (void)mc; (void)l0; (void)l1; (void)r; (void)n;
-    return 1;
-}
-static const char *past_host_ffn(const DvDevice *d, const Config *c, const TransformerWeights *w,
-                                 const MoEConfig *mc) {
-    (void)d; (void)c; (void)w; (void)mc;
-    return NULL;
-}
-static const DvBackendOps g_ops = {
-    .size = (uint32_t)offsetof(DvBackendOps, host_ffn_supported), .abi = 12, .name = "fakeabi12",
-    .tp_kv_bytes_per_pos = past_kv, .host_ffn_supported = past_host_ffn,
-};
 #elif FAKE_KIND == FAKE_abi11
 static size_t past_fixed(const DvDevice *d, const Config *c, const TransformerWeights *w,
                          const DvPartSpec *s) {
@@ -96,6 +89,77 @@ static const DvBackendOps g_ops = {
     .part_fixed_bytes = past_fixed, .tp_supported = past_tp, .part_create_tp = past_tp_create,
     .host_ffn_supported = past_host_ffn,
 };
+#elif FAKE_KIND == FAKE_abi12
+#include <pthread.h>
+#include <time.h>
+#include <unistd.h>
+static int g_dev, g_part;   /* one device, one part: any address will do */
+static DvDevice *a12_open(int index, char *err, size_t cap) {
+    (void)index; (void)err; (void)cap;
+    return (DvDevice *)(void *)&g_dev;
+}
+static void a12_close(DvDevice *d) { (void)d; }
+static DvPart *a12_part_create(DvDevice *d, const Config *c, const TransformerWeights *w,
+                               const DvPartSpec *s, char *err, size_t cap) {
+    (void)d; (void)c; (void)w; (void)s; (void)err; (void)cap;
+    return (DvPart *)(void *)&g_part;
+}
+static void a12_part_free(DvPart *p) { (void)p; }
+static void *a12_signal(void *arg) {
+    struct timespec ts = { 0, 50 * 1000 * 1000 };
+    nanosleep(&ts, NULL);
+    char one = 1;
+    if (write((int)(intptr_t)arg, &one, 1) != 1) { /* the reader is gone */ }
+    close((int)(intptr_t)arg);
+    return NULL;
+}
+static float g_out[4] = { 1, 2, 3, 4 };
+static int g_pending;
+static int a12_begin(DvPart *p, const DvStep *s, int *fence_fd) {
+    (void)p; (void)s;
+    int fds[2];
+    pthread_t t;
+    *fence_fd = -1;
+    if (pipe(fds) != 0) return -1;
+    if (pthread_create(&t, NULL, a12_signal, (void *)(intptr_t)fds[1]) != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+    pthread_detach(t);
+    g_pending = 1;
+    *fence_fd = fds[0];
+    return 0;
+}
+static float *a12_end(DvPart *p) {
+    (void)p;
+    int was = g_pending;
+    g_pending = 0;
+    return was ? g_out : NULL;
+}
+static size_t past_kv(const Config *c, const MoEConfig *mc, int l0, int l1, int r, int n) {
+    (void)c; (void)mc; (void)l0; (void)l1; (void)r; (void)n;
+    return 1;
+}
+static const char *past_host_ffn(const DvDevice *d, const Config *c, const TransformerWeights *w,
+                                 const MoEConfig *mc) {
+    (void)d; (void)c; (void)w; (void)mc;
+    return NULL;
+}
+static const DvBackendOps g_ops = {
+    .size = (uint32_t)offsetof(DvBackendOps, host_ffn_supported), .abi = 12, .name = "fakeabi12",
+    .open = a12_open, .close = a12_close, .part_create = a12_part_create,
+    .part_free = a12_part_free, .begin = a12_begin, .end = a12_end,
+    .tp_kv_bytes_per_pos = past_kv, .host_ffn_supported = past_host_ffn,
+};
+#elif FAKE_KIND == FAKE_abi13
+static const char *a13_host_ffn(const DvDevice *d, const Config *c, const TransformerWeights *w,
+                                const MoEConfig *mc) {
+    (void)d; (void)c; (void)w; (void)mc;
+    return "fake13";
+}
+static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = 13, .name = "fakeabi13",
+                                    .host_ffn_supported = a13_host_ffn };
 #else
 static const char *ok_host_ffn(const DvDevice *d, const Config *c, const TransformerWeights *w,
                                const MoEConfig *mc) {
@@ -148,9 +212,17 @@ const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi, char 
     (void)mine;
     return &g_ops;
 #elif FAKE_KIND == FAKE_abi12
-    /* ABI 12's dv_host_refused. */
+    /* ABI 12's dv_host_refused: its own ABI or a newer host. */
     if (abi < 12 || !host || host->abi < 12) {
         snprintf(err, err_cap, "built for backend ABI 12, this davros has %u", (unsigned)abi);
+        return NULL;
+    }
+    (void)mine;
+    return &g_ops;
+#elif FAKE_KIND == FAKE_abi13
+    /* ABI 13's dv_host_refused: its own ABI or a newer host. */
+    if (abi < 13 || !host || host->abi < 13) {
+        snprintf(err, err_cap, "built for backend ABI 13, this davros has %u", (unsigned)abi);
         return NULL;
     }
     (void)mine;

@@ -47,7 +47,12 @@
  * as a real GPU step is. The run returns a pipe's read end as the
  * stage's fence, and xtc_sim_fd_ready_at makes it readable a seeded 1-3 ms
  * of virtual time later; the engine's fence waiter parks on it in
- * xtc_accel_wait_fence. The group's next run on the last device collects
+ * xtc_accel_wait_fence. In half of those runs (fake_core_wait_fn) the
+ * stage hands the engine a module's wait instead (DvFence.fn, as CUDA and
+ * Vulkan without SYNC_FD do): it says "not yet" until the stage is due,
+ * and the waiter runs it in slices (inline under the simulation's
+ * xtc_blocking_run, sleeping between slices of virtual time). The
+ * group's next run on the last device collects
  * the stage (its pieces), and the last part is the group's until then (no
  * other group begins it). In the other runs every stage finishes inside its run (fence
  * -1), as on a device that exports no fence (llvmpipe) or a build without
@@ -81,6 +86,8 @@
 atomic_int fake_core_violations, fake_core_early_fences;
 long long fake_core_fences;   /* GPU stages left in flight */
 int fake_core_fence_on;       /* this run's GPU stages fence */
+int fake_core_wait_fn;        /* ... through a module's wait, not an fd */
+long long fake_core_wait_slices;   /* calls of that wait that said "not yet" */
 /* The engine's device workers, set by tests/dst/engine.c for each run. */
 
 typedef struct { BatchCoreJob *job; int emitted, held; unsigned long long admit_seq; } FakeSlot;
@@ -173,18 +180,42 @@ static void end_fence(BatchCore *bc, int g) {
     if (!gr->in_flight) return;
     if (xtc_clock_mono() < gr->fence_due) atomic_fetch_add(&fake_core_early_fences, 1);
     fence_withdraw(bc, gr->fence_rd);
-    close(gr->fence_wr);
+    if (gr->fence_wr >= 0) close(gr->fence_wr);
     gr->in_flight = 0;
     bc->holder[bc->n_parts - 1] = -1;
 }
 
-/* Leaves group g's last-part stage in flight: *fd is its fence, readable a
- * seeded while from now. Returns 0, or -1 when this run does not fence or
- * no pipe could be made (the stage then finishes on this thread). */
-static int begin_fence(BatchCore *bc, int g, int *fd) {
+/* The module's wait of a stage in flight (fake_core_wait_fn; a DvWaitFn):
+ * done once its due time has passed, else it waits out the slice in
+ * virtual time and says "not yet". arg is the group's fence_due. */
+static int fake_wait(void *arg, int64_t timeout_ns) {
+    int64_t due = *(const int64_t *)arg, now = xtc_clock_mono();
+    if (now >= due) return 0;
+    fake_core_wait_slices++;
+    int64_t t = timeout_ns < 0 || due - now < timeout_ns ? due - now : timeout_ns;
+    (void)xtc_proc_sleep(t);
+    return xtc_clock_mono() >= due ? 0 : 1;
+}
+
+/* Leaves group g's last-part stage in flight: *f is its fence (a pipe's
+ * read end, or fake_wait), done a seeded while from now. Returns 0, or -1
+ * when this run does not fence or no pipe could be made (the stage then
+ * finishes on this thread). */
+static int begin_fence(BatchCore *bc, int g, DvFence *f) {
     FakeGroup *gr = &bc->grp[g];
     int p[2];
-    if (!fake_core_fence_on || pipe(p) != 0) return -1;
+    if (!fake_core_fence_on) return -1;
+    if (fake_core_wait_fn) {
+        gr->fence_due = xtc_clock_mono() + (int64_t)(1 + xtc_sim_rand(3)) * MS;
+        gr->fence_rd = gr->fence_wr = -1;
+        f->fn = fake_wait;
+        f->arg = &gr->fence_due;
+        gr->in_flight = 1;
+        bc->holder[bc->n_parts - 1] = g;
+        fake_core_fences++;
+        return 0;
+    }
+    if (pipe(p) != 0) return -1;
     if (p[0] >= FENCE_FD_MAX) {
         close(p[0]);
         close(p[1]);
@@ -197,7 +228,7 @@ static int begin_fence(BatchCore *bc, int g, int *fd) {
         return -1;
     }
     g_fence_owner[p[0]] = bc;
-    gr->fence_rd = *fd = p[0];
+    gr->fence_rd = f->fd = p[0];
     gr->fence_wr = p[1];
     gr->in_flight = 1;
     bc->holder[bc->n_parts - 1] = g;
@@ -208,7 +239,10 @@ static int begin_fence(BatchCore *bc, int g, int *fd) {
 void batch_core_destroy(BatchCore *bc) {
     if (!bc) return;
     for (int g = 0; g < bc->n_groups; g++)
-        if (bc->grp[g].in_flight) { fence_withdraw(bc, bc->grp[g].fence_rd); close(bc->grp[g].fence_wr); }
+        if (bc->grp[g].in_flight) {
+            fence_withdraw(bc, bc->grp[g].fence_rd);
+            if (bc->grp[g].fence_wr >= 0) close(bc->grp[g].fence_wr);
+        }
     free(bc);
 }
 
@@ -401,8 +435,8 @@ static void check_pieces(const BatchCore *bc) {
             if (held(bc, g, d) && out_total(bc, g) < bc->grp[g].out_after) { violation(); break; }
 }
 
-int batch_core_run(BatchCore *bc, int g, int d, int may_fence, int *fence_fd) {
-    *fence_fd = -1;
+int batch_core_run(BatchCore *bc, int g, int d, int may_fence, DvFence *fence) {
+    *fence = (DvFence)DV_FENCE_NONE;
     int last = bc->n_parts - 1;
     /* Device d's worker runs this job now: its previous one is done. */
     bc->dev_group[d] = -1;
@@ -437,7 +471,7 @@ int batch_core_run(BatchCore *bc, int g, int d, int may_fence, int *fence_fd) {
          * pieces sit in the jobs' buffers until the engine has its DONE.
          * A GPU stage the engine lets fly is collected by a later run. */
         gr->stage++;
-        if (gr->stage == bc->n_parts && may_fence && begin_fence(bc, g, fence_fd) == 0) {
+        if (gr->stage == bc->n_parts && may_fence && begin_fence(bc, g, fence) == 0) {
             fenced = 1; break;
         }
         if (gr->stage == bc->n_parts) {

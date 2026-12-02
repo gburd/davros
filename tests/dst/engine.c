@@ -68,8 +68,10 @@
  * server with a loop for its fence waiter (EngineShared.loop), so in about
  * half the runs (fake_core_fence_on) the fake core's GPU stages are left in
  * flight with a pipe as their fence, made readable at a seeded virtual time
- * by xtc_sim_fd_ready_at. The engine's real fence waiter proc parks on it
- * in xtc_accel_wait_fence and reports ENGINE_FENCE_DONE; the next device
+ * by xtc_sim_fd_ready_at, or (half of those, fake_core_wait_fn) with a
+ * module's wait (DvFence.fn) that is done at that time. The engine's real
+ * fence waiter proc parks on the pipe in xtc_accel_wait_fence, or runs the
+ * wait in slices, and reports ENGINE_FENCE_DONE; the next device
  * job on gpu0 collects the stage. The chaos proc sometimes kills the waiter
  * instead of the engine, so the engine starts a new one on the same fence.
  * The other runs take the pipeline without fences (llvmpipe, a build
@@ -158,7 +160,8 @@ static void fp_add(uint64_t a, uint64_t b) {
 
 extern atomic_int fake_core_violations, fake_core_early_fences;   /* tests/dst/fake_core.c */
 extern long long fake_core_fences;
-extern int fake_core_fence_on;
+extern int fake_core_fence_on, fake_core_wait_fn;
+extern long long fake_core_wait_slices;
 void fake_core_bind(BatchCore *bc, DeviceWorker *const *dev);   /* tests/dst/fake_core.c */
 
 /* Device jobs submitted (engine fiber) and run with their completion
@@ -468,7 +471,7 @@ typedef struct { int ok; uint64_t fp; char why[160]; } RunResult;
 
 static long long g_preemptions, g_device_jobs;
 static int g_reserve_runs;
-static int g_paged_runs, g_fenced_runs, g_two_engine_runs;
+static int g_paged_runs, g_fenced_runs, g_wait_fn_runs, g_two_engine_runs;
 static int g_shape_runs[MAX_DEV + 1][MAX_DEV + 1];   /* runs per (parts, groups) */
 
 /* --engines 2 in half the runs (2026-11-21, ROADMAP 3.9): the requests go
@@ -603,6 +606,7 @@ static RunResult run_one(uint64_t seed) {
         r->job.priority = request_priority(seed, i);
     }
     fake_core_fence_on = (int)draw(2);
+    fake_core_wait_fn = fake_core_fence_on && draw(2);
     /* The fake batch core (tests/dst/fake_core.c): g_n_dev parts, part p
      * on device p, g_n_grp groups. The engine's capacity is its slots.
      * Paged: 8 slots, blocks for 3 requests of 30 pieces (31 blocks each). */
@@ -799,6 +803,7 @@ out:
     g_paged_runs += bo.kv_budget_tokens > 0;
     g_reserve_runs += reserve;
     g_fenced_runs += fake_core_fence_on;
+    g_wait_fn_runs += fake_core_wait_fn;
     g_device_jobs += g_dev_submitted;
     for (int k = 0; k < g_n_eng; k++) {
         engine_shared_fini(&E[k]);
@@ -850,8 +855,10 @@ int main(int argc, char **argv) {
     printf("=== %d seeds passed (I1-I11 hold, replays identical), %d distinct schedules ===\n", n,
            distinct);
     printf("  device workers (cpu0, gpu0 threads): %lld jobs\n", g_device_jobs);
-    printf("  GPU fence path: %d of %d runs fenced, %lld stages in flight, %lld fence waiters killed\n",
-           g_fenced_runs, n, fake_core_fences, g_waiter_kills);
+    printf("  GPU fence path: %d of %d runs fenced (%d by a module's wait, %lld slices not done), "
+           "%lld stages in flight, %lld fence waiters killed\n",
+           g_fenced_runs, n, g_wait_fn_runs, fake_core_wait_slices, fake_core_fences,
+           g_waiter_kills);
     printf("  exclusive jobs: %lld run, %lld stopped by a cancel mid-run\n", g_excl_runs, g_excl_mid_stops);
     printf("  --engines 2: %d of %d runs\n", g_two_engine_runs, n);
     printf("  pipeline shapes (parts x groups):");

@@ -21,7 +21,8 @@
  *      takes split attention) against the CPU;
  *   6. the model as two parts (layers split in half, hidden rows between
  *      them): the bits of the one-part model;
- *   7. the step's completion comes out as a pollable fd (the waiter);
+ *   7. the step's completion goes to the host as a bounded wait
+ *      (DvHost.wait_offload), which the host runs off the device thread;
  *   8. Q8_0 on 8-bit activations (the default for GEMV steps): no
  *      further from the F32 reference than the CPU's own 8-bit path;
  *   9. batch invariance as far as cu_model_same_kernel_rows says (16
@@ -96,7 +97,6 @@
 #if defined(DAVROS_HAS_CUDA)
 #include <time.h>
 #if !defined(_WIN32)
-#include <poll.h>
 #include <unistd.h>
 #endif
 #endif
@@ -539,7 +539,14 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
     for (int r = 0; r < n; r++) cu_dev_close(dv[r]);
 }
 
-/* Parts 1 and 7: single rows against the CPU; one step's fd polled. */
+/* Part 7's begin as DvBackendOps.begin, so dv_part_begin takes the step's
+ * wait from cu_model_begin as the engine's device thread does. */
+static int part7_begin(DvPart *p, const DvStep *s, int *fence_fd) {
+    return cu_model_begin((CuModel *)(void *)p, s, fence_fd);
+}
+
+/* Parts 1 and 7: single rows against the CPU; one step's wait taken by the
+ * host (DvHost.wait_offload) and run as the engine's waiter runs it. */
 static int single_rows(CuModel *gm, LoadedModel *M, ThreadPool *tp, const int *toks, float *gl) {
     int V = M->config.vocab_size, same_top = 1;
     double worst = 0;
@@ -549,17 +556,16 @@ static int single_rows(CuModel *gm, LoadedModel *M, ThreadPool *tp, const int *t
         unsigned char want = 1;
         if (p == 0) {
             DvStep s = { 1, &toks[0], NULL, &p, &slot, &want };
-            int fd = -1;
-#if defined(_WIN32)
-            /* No waiter on Windows: begin hands out no fd and end waits. */
-            TEST_ASSERT(cu_model_begin(gm, &s, &fd) == 0 && fd < 0,
-                        "begin hands out no fd (Windows)");
-#else
-            TEST_ASSERT(cu_model_begin(gm, &s, &fd) == 0 && fd >= 0, "begin hands out a pollable fd");
-            struct pollfd pf = { fd, POLLIN, 0 };
-            TEST_ASSERT(fd >= 0 && poll(&pf, 1, 60000) == 1, "the fd becomes readable");
-            if (fd >= 0) close(fd);
-#endif
+            DvBackendOps ops;
+            memset(&ops, 0, sizeof(ops));
+            ops.begin = part7_begin;
+            DvFence f;
+            TEST_ASSERT(dv_part_begin(&ops, (DvPart *)(void *)gm, &s, &f) == 0 && f.fn && f.fd < 0,
+                        "begin hands the host the step's wait");
+            /* A wait of no time returns at once, done or not yet. */
+            int r0 = f.fn ? f.fn(f.arg, 0) : -1;
+            TEST_ASSERT(r0 == 0 || r0 == 1, "a wait of 0 ns returns at once");
+            TEST_ASSERT(dv_fence_wait_any(&f, 60000) == 0, "the host's wait sees the step done");
             const float *o = cu_model_end(gm);
             TEST_ASSERT(o != NULL, "end returns the logits");
             if (o) memcpy(gl, o, (size_t)V * sizeof(float));
@@ -623,6 +629,28 @@ static int greedy(CuModel *gm, LoadedModel *M, ThreadPool *tp, const int *toks, 
     TEST_ASSERT(fwd(gm, &tk, &p, &slot, &want, 1, b) == 0, "direct step");
     cu_model_set_graphs(gm, 1);
     TEST_ASSERT(memcmp(a, b, (size_t)V * sizeof(float)) == 0, "a replayed graph and a direct launch: same logits");
+    /* Replayed steps through the host's wait, as the engine runs them: each
+     * queues one host function after the graph, which runs once. */
+    DvBackendOps ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.begin = part7_begin;
+    unsigned q0, r0, q1, r1;
+    unsigned long long rep0, rep1;
+    cu_model_graph_stats(gm, &rep0, &cap);
+    cu_model_wait_stats(gm, &q0, &r0);
+    int waited = 1;
+    for (int k = 0; k < 8; k++) {
+        DvStep s = { 1, &tk, NULL, &p, &slot, &want };
+        DvFence f;
+        waited &= dv_part_begin(&ops, (DvPart *)(void *)gm, &s, &f) == 0 && f.fn != NULL;
+        waited &= dv_fence_wait_any(&f, 60000) == 0;
+        waited &= cu_model_end(gm) != NULL;
+    }
+    cu_model_graph_stats(gm, &rep1, &cap);
+    cu_model_wait_stats(gm, &q1, &r1);
+    TEST_ASSERT(waited, "graph steps through the host's wait");
+    TEST_ASSERT(rep1 - rep0 == 8, "the 8 steps replayed a graph");
+    TEST_ASSERT(q1 - q0 == 8 && r1 == q1, "one host function per replayed step, none captured");
     free(a); free(b);
     return same;
 }

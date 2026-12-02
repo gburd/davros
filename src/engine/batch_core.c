@@ -1475,15 +1475,14 @@ static void stage_collect(BatchCore *bc, int gi) {
 }
 
 /* Begins part gr->stage for group gi. Returns 1 with the part's fence in
- * *fd (or -1 when the step already finished: collect at once), 0 when the
+ * *f (none when the step already finished: collect at once), 0 when the
  * part failed (the rows' sessions were ended). */
-static int stage_begin(BatchCore *bc, int gi, int *fd) {
+static int stage_begin(BatchCore *bc, int gi, DvFence *f) {
     Group *gr = &bc->grp[gi];
     int p = gr->stage;
     DvStep st = { gr->rows, p == gr->p0 ? gr->row_tok : NULL, p == gr->p0 ? NULL : gr->x, gr->row_pos,
                   gr->part_slot, gr->row_want };
-    *fd = -1;
-    if (bc->opt.ops[p]->begin(bc->opt.part[p], &st, fd) != 0) {
+    if (dv_part_begin(bc->opt.ops[p], bc->opt.part[p], &st, f) != 0) {
         stage_failed(bc, gi);
         return 0;
     }
@@ -1633,20 +1632,21 @@ void batch_core_iterate(BatchCore *bc) {
         int crossed = 0;
         for (;;) {
             const Group *gr = &bc->grp[g];
-            int at_boundary = gr->stage == gr->p1 && !gr->in_flight, collect, fd;
+            int at_boundary = gr->stage == gr->p1 && !gr->in_flight, collect;
             if (at_boundary && crossed) break;
             int d = batch_core_next(bc, g, &collect);
             if (d < 0) break;
             crossed |= at_boundary;
-            (void)batch_core_run(bc, g, d, 0, &fd);
+            DvFence f;
+            (void)batch_core_run(bc, g, d, 0, &f);
         }
     }
 }
 
-int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, int *fence_fd) {
+int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, DvFence *fence) {
     Group *gr = &bc->grp[gi];
     int n = bc->opt.n_parts, p1 = gr->p1, last_dev = n ? part_device(bc, p1 - 1) : 0;
-    *fence_fd = -1;
+    *fence = (DvFence)DV_FENCE_NONE;
     if (!n) {   /* no parts: one CPU iteration */
         if (boundary(bc, 0)) step_cpu(bc);
         finish_done(bc);
@@ -1689,14 +1689,14 @@ int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, int *fence_fd) {
         /* Step 3: begin the next stage if it is this device's and its part
          * is free. */
         if (stage_device(bc, gi, gr->stage) != d || part_held(bc, gr->stage, gi)) return 0;
-        int fd;
+        DvFence f;
         double t0 = g_st.on ? now_s() : 0;
-        if (!stage_begin(bc, gi, &fd)) continue;   /* failed: the boundary ends the rows */
+        if (!stage_begin(bc, gi, &f)) continue;    /* failed: the boundary ends the rows */
         if (g_st.on && gr->stage == gr->p1) {      /* the last part: one step's host time */
             g_st.begin += now_s() - t0;
             step_trace_report();
         }
-        if (fd < 0) continue;                      /* finished on this thread: collect now */
+        if (f.fd < 0 && !f.fn) continue;           /* finished on this thread: collect now */
         /* Only the last part's fence goes to the engine, which holds one
          * at a time: with GPU parts in a row (ROADMAP 5.6) the other group
          * may have its last stage in flight, so an earlier part's stage is
@@ -1705,8 +1705,8 @@ int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, int *fence_fd) {
          * it: this device job stays busy, and the engine's --step-timeout
          * watchdog (oldest_device_work) covers a hung GPU, as the fence
          * waiter's limit does for the last part. */
-        if (may_fence && gr->stage == p1) { *fence_fd = fd; return 1; }
-        (void)dv_fence_wait_ms(fd, -1);
+        if (may_fence && gr->stage == p1) { *fence = f; return 1; }
+        (void)dv_fence_wait_any(&f, -1);
     }
 }
 

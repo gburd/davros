@@ -990,7 +990,11 @@ if(ENABLE_TESTS)
     # TransformerWeights, another davros version) and one it must load. Not
     # beside davros (the build dir), which would load them by name: the
     # test finds them through DAVROS_BACKEND_PATH.
-    foreach(FAKE abi size id ok old oldid prev abi11 abi12)
+    set(FAKE_KINDS abi size id ok old oldid prev abi11 abi13)
+    if(NOT WIN32)
+        list(APPEND FAKE_KINDS abi12)   # its begin hands out a pipe (POSIX)
+    endif()
+    foreach(FAKE ${FAKE_KINDS})
         add_library(davros-fake${FAKE} MODULE tests/modules/backend_fake_module.c)
         target_compile_definitions(davros-fake${FAKE} PRIVATE FAKE_KIND=FAKE_${FAKE})
         set_target_properties(davros-fake${FAKE} PROPERTIES PREFIX ""
@@ -1002,6 +1006,9 @@ if(ENABLE_TESTS)
         endif()
         if(NOT WIN32)
             set_target_properties(davros-fake${FAKE} PROPERTIES SUFFIX ".so")
+            find_package(Threads REQUIRED)
+            target_link_libraries(davros-fake${FAKE} PRIVATE Threads::Threads)
+            target_compile_definitions(davros-fake${FAKE} PRIVATE _POSIX_C_SOURCE=200809L)
         endif()
         add_dependencies(test_backend_load davros-fake${FAKE})
     endforeach()

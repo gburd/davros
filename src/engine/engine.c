@@ -16,6 +16,7 @@
 
 #include <xtc_accel.h>
 #include <xtc_app.h>
+#include <xtc_blocking.h>
 #include <xtc_dump.h>
 #include <xtc_inject.h>
 #include <xtc_sim.h>
@@ -77,9 +78,9 @@ static int decision_site(const char *name, unsigned *flip) {
 
 /* Lives in EngineShared.state, so it survives an engine restart. */
 /* A batch core job (device thread d): batch_core_run for group g. With
- * may_fence, a GPU stage it begins is left in flight and its fence fd comes
- * back in fd (in_flight 1); the engine reads cs after the DONE. */
-typedef struct { BatchCore *core; int g, d, may_fence, fd, in_flight; } CoreSubmit;
+ * may_fence, a GPU stage it begins is left in flight and its fence comes
+ * back in fence (in_flight 1); the engine reads cs after the DONE. */
+typedef struct { BatchCore *core; int g, d, may_fence, in_flight; DvFence fence; } CoreSubmit;
 
 typedef struct EngineState {
     EngineShared *sh;
@@ -123,14 +124,14 @@ typedef struct EngineState {
     int           shutdown;
     /* GPU fence path (EngineShared.loop): a device job that began a GPU
      * stage reports DONE with the stage in flight; the engine hands the
-     * fence fd to the waiter proc; on ENGINE_FENCE_DONE the group's next
+     * fence to the waiter proc; on ENGINE_FENCE_DONE the group's next
      * device job collects the stage (batch_core_next says where). One
      * fence at a time: only the last part's stage is left in flight (a
      * GPU part before it is waited for on its own device thread), and one
      * group's step holds a part at a time. */
-    int           fence_pending;   /* a group's stage is in flight; fence_fd valid */
-    int           fence_fd;        /* owned here: closed after the waiter is done with it */
-    int           fence_sent;      /* the waiter has the fd */
+    int           fence_pending;   /* a group's stage is in flight; fence valid */
+    DvFence       fence;           /* owned here: released after the waiter is done with it */
+    int           fence_sent;      /* the waiter has it */
     int           fence_group;     /* the group whose stage it is */
     int           fence_dev;       /* the device that began it */
     uint64_t      fence_tag;       /* that device job's tag (EngineFenceMsg.tag) */
@@ -496,7 +497,7 @@ static int dev_worker_idle(const EngineShared *sh, int d) { return device_worker
 static struct {
     int on;                     /* -1 unknown */
     int64_t t_engine_got_done;  /* engine handled the device job's DONE */
-    int64_t t_waiter_woke;      /* xtc_accel_wait_fence returned */
+    int64_t t_waiter_woke;      /* the waiter's fence wait returned */
     int64_t t_next_sub;         /* the next device job was submitted */
     int64_t sum[4], n;
 } g_ft = { -1, 0, 0, 0, { 0 }, 0 };
@@ -574,17 +575,60 @@ static void device_run_exclusive(void *arg) {
 
 static void device_run_core(void *arg) {
     CoreSubmit *cs = (CoreSubmit *)arg;
-    cs->fd = -1;
-    cs->in_flight = batch_core_run(cs->core, cs->g, cs->d, cs->may_fence, &cs->fd);
+    cs->in_flight = batch_core_run(cs->core, cs->g, cs->d, cs->may_fence, &cs->fence);
 }
 
 /* ── Fence waiter proc ────────────────────────────────────────────────── */
 
-/* Parks on one fence at a time with xtc_accel_wait_fence: a fiber waiting
- * on the GPU's sync_file through the loop's poller, no OS thread held, and
- * visible in /debug/procs as parked on an fd. Reports to the engine's
- * current pid (EngineShared.pid), so a restarted engine gets it. Exits on a
- * non-fence message (the engine's shutdown). */
+/* The slice of a module's wait (DvFence.fn) per xtc_blocking_run: the pool
+ * call cannot be cancelled, so a kill of the waiter, or a shutdown, waits
+ * at most this long for the pool thread to come back.
+ *
+ * Pool capacity: a slice holds one blocking-pool thread. An engine holds
+ * one fence at a time (adopt_submitted_step), and only engine 0 can have
+ * GPU parts (--engines N and the extra --serve-model models are CPU-only),
+ * so a process has at most one module wait in flight: one thread of a
+ * pool that has max(4, CPUs) and grows to 64 when work queues
+ * (xtc_blocking.h). No cap of its own. */
+#define FENCE_SLICE_NS (100LL * 1000 * 1000)
+
+/* One slice of a module's wait, on a blocking-pool thread. */
+typedef struct { DvFence f; int64_t slice_ns; } FenceSlice;
+
+static int fence_slice(void *arg) {
+    FenceSlice *fs = (FenceSlice *)arg;
+    return fs->f.fn(fs->f.arg, fs->slice_ns);
+}
+
+/* Waits for f with a limit of timeout_ns (-1: none) on this proc: an fd
+ * parks it on the loop's poller (xtc_accel_wait_fence); a module's wait runs
+ * on libxtc's blocking pool in FENCE_SLICE_NS slices, the proc parked
+ * meanwhile. XTC_OK when the step is done, XTC_E_AGAIN at the limit, or
+ * XTC_E_IO when the device failed it. */
+static int wait_fence(const DvFence *f, int64_t timeout_ns) {
+    if (!f->fn) return xtc_accel_wait_fence(f->fd, timeout_ns);
+    int64_t end = timeout_ns < 0 ? -1 : xtc_clock_mono() + timeout_ns;
+    for (;;) {
+        FenceSlice fs = { *f, FENCE_SLICE_NS };
+        if (end >= 0) {
+            int64_t left = end - xtc_clock_mono();
+            if (left <= 0) return XTC_E_AGAIN;
+            if (left < fs.slice_ns) fs.slice_ns = left;
+        }
+        int r = 1;
+        int rc = xtc_blocking_run(fence_slice, &fs, &r);
+        if (rc != XTC_OK) return rc;
+        if (r == 0) return XTC_OK;
+        if (r < 0) return XTC_E_IO;
+    }
+}
+
+/* Parks on one fence at a time: on a GPU's sync_file through the loop's
+ * poller (xtc_accel_wait_fence), no OS thread held, visible in /debug/procs
+ * as parked on an fd; or, for a device with no pollable completion, on the
+ * module's wait run in libxtc's blocking pool (wait_fence). Reports to the
+ * engine's current pid (EngineShared.pid), so a restarted engine gets it.
+ * Exits on a non-fence message (the engine's shutdown). */
 static void fence_waiter_main(void *arg) {
     EngineShared *sh = (EngineShared *)arg;
     for (;;) {
@@ -597,7 +641,8 @@ static void fence_waiter_main(void *arg) {
         xtc_free(msg);
         if (!ok) return;
         m.kind = ENGINE_FENCE_DONE;   /* tag echoed */
-        m.rc = xtc_accel_wait_fence(m.fd, sh->step_timeout_s > 0 ? (int64_t)sh->step_timeout_s * 1000000000LL : -1);
+        int64_t limit = sh->step_timeout_s > 0 ? (int64_t)sh->step_timeout_s * 1000000000LL : -1;
+        m.rc = wait_fence(&m.fence, limit);
         if (g_ft.on > 0) g_ft.t_waiter_woke = xtc_clock_mono();
         /* Before the report: an engine killed with the report in its
          * mailbox loses it, and its successor reads this instead. Only a
@@ -631,8 +676,8 @@ static const char *fence_name(EngineShared *sh) {
 
 /* Hands the pending fence to the waiter (spawned on first use and after it
  * died). Returns 0, or -1 when no waiter could be started: the caller then
- * waits for the fence on this proc (xtc_accel_wait_fence parks the engine,
- * which stops serving its mailbox until the GPU is done). */
+ * waits for the fence on this proc (wait_fence parks the engine, which
+ * stops serving its mailbox until the GPU is done). */
 static int send_fence(Engine *e) {
     EngineShared *sh = e->sh;
     if (xtc_pid_is_none(e->waiter)) {
@@ -648,7 +693,7 @@ static int send_fence(Engine *e) {
          * reaper drops the name when the waiter dies. */
         if (sh->reg) (void)xtc_reg_put(sh->reg, fence_name(sh), e->waiter, NULL, XTC_REG_MONITOR);
     }
-    EngineFenceMsg m = { ENGINE_FENCE_WAIT, e->fence_fd, e->fence_tag, 0 };
+    EngineFenceMsg m = { ENGINE_FENCE_WAIT, e->fence, e->fence_tag, 0 };
     if (xtc_send(e->waiter, &m, sizeof(m)) != XTC_OK) return -1;
     e->fence_sent = 1;
     return 0;
@@ -671,22 +716,22 @@ static int adopt_submitted_step(Engine *e, int d) {
     CRIT_BEGIN();
     e->fence_pending = 1;
     e->fence_sent = 0;
-    e->fence_fd = cs->fd;
+    e->fence = cs->fence;
     e->fence_group = cs->g;
     e->fence_dev = d;
     e->fence_tag = e->dev[d].tag;
     e->fence_since = e->dev[d].since ? e->dev[d].since : xtc_clock_mono();
-    cs->fd = -1;
+    cs->fence = (DvFence)DV_FENCE_NONE;
     cs->in_flight = 0;
     CRIT_END();
     return 1;
 }
 
 static void close_fence(Engine *e) {
-    if (e->fence_pending && e->fence_fd >= 0) close(e->fence_fd);
+    if (e->fence_pending && e->fence.fd >= 0) close(e->fence.fd);
     e->fence_pending = 0;
     e->fence_sent = 0;
-    e->fence_fd = -1;
+    e->fence = (DvFence)DV_FENCE_NONE;
 }
 
 /* Granted batched jobs join the core in grant order (the list is LIFO).
@@ -763,7 +808,7 @@ static void kick_device(Engine *e) {
             cs->d = d;
             cs->may_fence = fence_path(sh);
             cs->in_flight = 0;
-            cs->fd = -1;
+            cs->fence = (DvFence)DV_FENCE_NONE;
             if (dev_submit(e, d, DJ_CORE, g, device_run_core, cs) == 0 && !DAVROS_DST_BUG(DST_BUG_KICK_PER_CALL))
                 e->kick_first = (unsigned)g + 1;
         }
@@ -859,7 +904,7 @@ static void on_device_done(Engine *e, int d) {
     XTC_INJECTION_POINT("davros.engine.device_done");   /* tests: fault here */
     if (e->recovering) {
         if (in_flight) {            /* a step went out after all: wait it out, then recover */
-            (void)xtc_accel_wait_fence(e->fence_fd, -1);
+            (void)wait_fence(&e->fence, -1);
             close_fence(e);
         }
         if (dev_idle(e->sh)) finish_recovery(e);
@@ -884,7 +929,7 @@ static void on_device_done(Engine *e, int d) {
         /* tests: fault here, with the GPU step in flight and the fence held */
         XTC_INJECTION_POINT("davros.engine.fence_sent");
         if (sent != 0) {   /* no waiter: park the engine itself on the fence */
-            int rc = xtc_accel_wait_fence(e->fence_fd, -1);
+            int rc = wait_fence(&e->fence, -1);
             if (g_ft.on > 0) g_ft.t_waiter_woke = xtc_clock_mono();
             on_fence_done(e, rc);
         }
@@ -1007,7 +1052,7 @@ static void on_down(Engine *e, xtc_pid_t pid) {
         if (e->fence_pending && e->fence_sent) {
             e->fence_sent = 0;
             if (send_fence(e) != 0) {
-                (void)xtc_accel_wait_fence(e->fence_fd, -1);
+                (void)wait_fence(&e->fence, -1);
                 on_fence_done(e, XTC_OK);
             }
         }
@@ -1265,7 +1310,7 @@ static void begin_recovery(Engine *e) {
         if (e->fence_sent && atomic_load(&sh->fence_failed) == e->fence_tag && !xtc_pid_is_none(e->waiter))
             (void)xtc_exit_pid(e->waiter, 1);
         if (!e->fence_sent && send_fence(e) != 0) {
-            (void)xtc_accel_wait_fence(e->fence_fd, -1);
+            (void)wait_fence(&e->fence, -1);
             close_fence(e);
         }
     }
@@ -1282,9 +1327,9 @@ static void finish_recovery(Engine *e) {
     for (int d = 0; d < ENGINE_MAX_DEVICES; d++) {
         CoreSubmit *cs = &e->core_submit[d];
         if (!cs->in_flight) continue;
-        (void)xtc_accel_wait_fence(cs->fd, -1);
-        close(cs->fd);
-        cs->fd = -1;
+        (void)wait_fence(&cs->fence, -1);
+        if (cs->fence.fd >= 0) close(cs->fence.fd);
+        cs->fence = (DvFence)DV_FENCE_NONE;
         cs->in_flight = 0;
     }
     e->recovering = 0;
@@ -1402,7 +1447,7 @@ static void drain_inbox(Engine *e) {
 
 void engine_shared_fini(EngineShared *sh) {
     if (!sh) return;
-    if (sh->state && sh->state->fence_fd >= 0) close(sh->state->fence_fd);
+    if (sh->state && sh->state->fence.fd >= 0) close(sh->state->fence.fd);
     free(sh->state);
     sh->state = NULL;
 }
@@ -1474,7 +1519,7 @@ void engine_main(void *arg) {
         sh->state = (Engine *)calloc(1, sizeof(Engine));
         if (!sh->state) { DLOG_ERROR("[engine] out of memory"); return; }
         sh->state->sh = sh;
-        sh->state->fence_fd = -1;
+        sh->state->fence = (DvFence)DV_FENCE_NONE;
         sh->state->waiter = XTC_PID_NONE;
     }
     Engine *e = sh->state;

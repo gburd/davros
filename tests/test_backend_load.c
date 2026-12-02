@@ -19,7 +19,9 @@
  * models/smollm2-q8_0.gguf), a CPU part holding every layer gives the bits
  * of transformer_forward_multi_ex for the same rows, across two steps that
  * mix two slots. dv_fence_wait_ms gives up at its limit and, with none,
- * waits for a fence that signals late.
+ * waits for a fence that signals late. A module of ABI 12 (davros-
+ * fakeabi12.so) hands a step's completion out as a pollable fd, which the
+ * host still waits on.
  */
 #include "test_harness.h"
 #include "backend/backend.h"
@@ -34,6 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <signal.h>
 #include <time.h>
 #include <unistd.h>
 #include <xtc.h>
@@ -139,7 +142,14 @@ static void test_loader(void) {
     if (!a12) printf("  ABI 12: %s\n", err);
     TEST_ASSERT(a12 && dv_op_has(a12, tp_kv_bytes_per_pos) && !dv_op_has(a12, host_ffn_supported),
                 "its MoE split op past its table is absent, its tensor-parallel ops are not");
-    TEST_ASSERT(ok && dv_op_has(ok, host_ffn_supported), "an ABI 13 table has the MoE split op");
+    /* An ABI 13 module (the MoE split, before DvHost.wait_offload): a table
+     * as long as this host's, so it loads with its ops. */
+    err[0] = '\0';
+    const DvBackendOps *a13 = dv_backend_load("fakeabi13", err, sizeof(err));
+    TEST_ASSERT(a13 != NULL && a13->abi == 13 && dv_op_has(a13, host_ffn_supported),
+                "an ABI 13 module loads, with its MoE split op");
+    if (!a13) printf("  ABI 13: %s\n", err);
+    TEST_ASSERT(ok && dv_op_has(ok, host_ffn_supported), "an ABI 14 table has the MoE split op");
     /* One of that ABI from another build refuses both offers; the reason
      * reported is the build, not "built for backend ABI <min>". */
     err[0] = '\0';
@@ -334,6 +344,37 @@ static void *late_signal(void *arg) {
     return NULL;
 }
 
+/* A module of ABI 12 (before DvHost.wait_offload; davros-fakeabi12.so) hands
+ * a step's completion out as a pollable fd, as the Vulkan and CUDA modules of
+ * that ABI did: it loads, and a step through dv_part_begin, the engine's
+ * call, comes back as that fd with no module wait, which the host waits on
+ * and then collects. */
+static void test_abi12_fd_step(void) {
+    /* As the server (http_server.c): a write to a fence whose reader is
+     * gone fails instead of ending the process. */
+    signal(SIGPIPE, SIG_IGN);
+    char err[512] = "";
+    const DvBackendOps *ops = dv_backend_load("fakeabi12", err, sizeof(err));
+    TEST_ASSERT(ops != NULL && ops->abi == 12, "an ABI 12 module loads");
+    if (!ops) { printf("  ABI 12: %s\n", err); return; }
+    DvDevice *d = ops->open(0, err, sizeof(err));
+    DvPart *p = d ? ops->part_create(d, NULL, NULL, NULL, err, sizeof(err)) : NULL;
+    int tok = 1, pos = 0, slot = 0;
+    DvStep s = { 1, &tok, NULL, &pos, &slot, NULL };
+    DvFence f;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    TEST_ASSERT(p && dv_part_begin(ops, p, &s, &f) == 0 && f.fd >= 0 && !f.fn,
+                "its step's completion is an fd, not a module wait");
+    TEST_ASSERT(dv_fence_wait_any(&f, 10000) == 0 && f.fd < 0, "the host waits on the fd");
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+    TEST_ASSERT(ms >= 40.0, "until the module signals it (50 ms after begin)");
+    TEST_ASSERT(p && ops->end(p) != NULL, "then collects the step");
+    if (p) ops->part_free(p);
+    if (d) (ops->close)(d);
+}
+
 /* dv_fence_wait_ms: a limit shorter than the step gives up (-1), and no
  * limit (-1) waits for the signal, as the batch core's wait on an earlier
  * GPU part needs. */
@@ -367,6 +408,9 @@ int main(int argc, char **argv) {
     else if (slash) snprintf(mods, sizeof(mods), "%.*s", (int)(slash - argv[0]), argv[0]);
     else snprintf(mods, sizeof(mods), ".");
     test_search(mods);
+#if !defined(_WIN32)
+    test_abi12_fd_step();
+#endif
     test_cpu_whole_model();
     TEST_SUMMARY();
 }

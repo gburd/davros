@@ -730,11 +730,12 @@ static int drive(BatchCore *bc, int stop_g, int max_rounds) {
     for (int round = 0; round < max_rounds; round++) {
         int ran = 0;
         for (int g = 0; g < batch_core_groups(bc); g++) {
-            int collect = 0, fd = -1, d = batch_core_next(bc, g, &collect);
+            int collect = 0, d = batch_core_next(bc, g, &collect);
             if (d < 0) continue;
             ran = 1;
-            if (batch_core_run(bc, g, d, 1, &fd)) {
-                close(fd);
+            DvFence f;
+            if (batch_core_run(bc, g, d, 1, &f)) {
+                close(f.fd);
                 if (g == stop_g) return 1;
             }
         }

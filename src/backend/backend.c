@@ -80,9 +80,22 @@ static int path_is_absolute(const char *p) { return p[0] == '/'; }
 
 static void step_gap(double seconds) { xtc_hist_record_value(davros_stats.gpu_gap, seconds); }
 
+/* The wait a module's begin hands over (DvHost.wait_offload) goes to the
+ * DvFence of the dv_part_begin running on this thread; begin's other
+ * callers have none here, so their module keeps the wait (end waits). */
+static TN_THREAD_LOCAL DvFence *t_capture;
+
+static int wait_offload(DvWaitFn fn, void *arg) {
+    if (!t_capture || !fn) return -1;
+    t_capture->fn = fn;
+    t_capture->arg = arg;
+    return 0;
+}
+
 static const DvHost g_host = {
     sizeof(DvHost), DV_BACKEND_ABI, DV_BUILD_THIS, embed_token, rope_precompute_freqs_ff, step_gap,
     gguf_dequant, (uint32_t)sizeof(EncoderWeights), (uint32_t)sizeof(EncLayer), kv_strategy_kv_type,
+    wait_offload,
 };
 
 const DvHost *dv_backend_host(void) { return &g_host; }
@@ -302,6 +315,38 @@ int dv_fence_wait_ms(int fd, int timeout_ms) {
 }
 
 int dv_fence_wait(int fd) { return dv_fence_wait_ms(fd, 60 * 1000); }
+
+int dv_part_begin(const DvBackendOps *ops, DvPart *p, const DvStep *s, DvFence *f) {
+    f->fd = -1;
+    f->fn = NULL;
+    f->arg = NULL;
+    t_capture = f;
+    int rc = ops->begin(p, s, &f->fd);
+    t_capture = NULL;
+    return rc;
+}
+
+/* The slice a wait offload's fn waits at a time here: a step that never
+ * completes is noticed at the limit, give or take one slice. */
+#define DV_WAIT_SLICE_NS (100LL * 1000 * 1000)
+
+int dv_fence_wait_any(DvFence *f, int timeout_ms) {
+    if (f->fd >= 0) {
+        int rc = dv_fence_wait_ms(f->fd, timeout_ms);
+        f->fd = -1;
+        return rc;
+    }
+    if (!f->fn) return 0;
+    int64_t left = timeout_ms < 0 ? -1 : (int64_t)timeout_ms * 1000000;
+    int rc;
+    do {
+        int64_t slice = left >= 0 && left < DV_WAIT_SLICE_NS ? left : DV_WAIT_SLICE_NS;
+        rc = f->fn(f->arg, slice);
+        if (left >= 0) left -= slice;
+    } while (rc == 1 && left != 0);
+    f->fn = NULL;
+    return rc == 0 ? 0 : -1;
+}
 
 int dv_parts_begin(const DvBackendOps *const *ops, DvPart *const *part, int n, const DvStep *s,
                    int *fence_fd) {

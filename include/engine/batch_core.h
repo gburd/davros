@@ -213,12 +213,13 @@ void batch_core_add(BatchCore *bc, BatchCoreJob *job);
 void batch_core_iterate(BatchCore *bc);
 
 /* Device thread d, for group g: runs g's stages while they are on device d.
- * A stage whose part returned a fence is left in flight: returns 1 with
- * *fence_fd a pollable fd, owned by the caller, and g's next run on d (once
- * the fd is readable) collects it first. Returns 0 when g's work on d is
- * done for now (batch_core_next says what comes next); *fence_fd is -1.
- * may_fence 0: wait for the fence on this thread instead. */
-int  batch_core_run(BatchCore *bc, int g, int d, int may_fence, int *fence_fd);
+ * A stage whose part returned a fence (a pollable fd, or a module's wait:
+ * DvFence) is left in flight: returns 1 with it in *fence, owned by the
+ * caller, and g's next run on d (once the fence completed) collects it
+ * first. Returns 0 when g's work on d is done for now (batch_core_next says
+ * what comes next); *fence is DV_FENCE_NONE. may_fence 0: wait for the
+ * fence on this thread instead. */
+int  batch_core_run(BatchCore *bc, int g, int d, int may_fence, DvFence *fence);
 
 /* The device group g needs next, or -1 when it has nothing to run (no
  * active jobs in it and nothing waiting to start). *collect is 1 when that

@@ -383,7 +383,7 @@ flowchart TD
 | `listener` | TRANSIENT | listen fd; the count and pids of live request procs, through monitors | Restart re-listens. On shutdown it closes the fd and waits a bounded time for its request procs. |
 | request proc (one per connection) | unsupervised, spawned with `xtc_proc_spawn_monitor` by the listener | conn fd (`xtc_proc_recovery_track_fd`), parsed request; the job struct until ADMIT succeeds | A fault while parsing a request takes down only that connection. |
 | `update` server | TRANSIENT child of the TRANSIENT `services` subtree, restarts backed off | `UpdateInfo`, next-check timer, rate limit for "check now" | Replaces `g_mu` + `g_thread` + join on the request path. |
-| gpu-fence waiter | monitored by the engine, re-spawned on first use after it dies | one GPU fence fd at a time | A fiber parked on the fence (`xtc_accel_wait_fence`) wakes the engine the moment the GPU is done, with no thread per step. |
+| gpu-fence waiter | monitored by the engine, re-spawned on first use after it dies | one GPU fence at a time | A fiber parked on the fence (`xtc_accel_wait_fence`) wakes the engine the moment the GPU is done, with no thread per step. For a device with no pollable fence (CUDA, Vulkan without SYNC_FD) it runs the module's bounded wait (`DvHost.wait_offload`) on the blocking pool in 100 ms slices. |
 | `config_writer` | TRANSIENT (`xtc_svr`) | serializes load→change→save of the config file | File I/O runs through `xtc_blocking_run`. |
 
 As built (2026-11-12, keepers replaced 2026-11-18): both services are `xtc_svr_child_main`

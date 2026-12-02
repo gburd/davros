@@ -16,12 +16,12 @@
  * GEMV kernels over the stored weights for few rows, on cuBLAS (f16 inputs,
  * f32 accumulation) from CU_GEMM_ROWS rows on; attention over each slot's
  * F16 KV cache. The work is queued on the device's stream (as a CUDA graph
- * for shapes seen before) and its completion handed out as an eventfd that
- * the device's waiter thread signals (cudaEventSynchronize on that thread):
- * CUDA has no pollable completion of its own.
+ * for shapes seen before) and its completion handed to the host as a wait
+ * (DvHost.wait_offload): CUDA has no pollable completion of its own.
  *
  * Threading: a device and its parts are used by one thread at a time (the
- * engine's device thread); the waiter is internal.
+ * engine's device thread); the host's wait for a step in flight may run on
+ * another thread meanwhile.
  */
 
 #include "backend/backend.h"
@@ -127,18 +127,19 @@ size_t cu_model_fixed_bytes(const Config *cfg, const TransformerWeights *w, cons
                             int l0, int l1, int max_seq, int max_rows,
                             const unsigned char *host);
 
-/* One step, as DvBackendOps begin/end (backend/backend.h): begin queues it
- * and returns its completion as a pollable fd in *fence_fd (-1: it already
- * finished); end returns the logits of the wanted rows, packed (last
- * part), or the rows' hidden states (other parts), valid until the next
- * begin; NULL when no row wanted logits or on a device error. */
+/* One step, as DvBackendOps begin/end (backend/backend.h): begin queues it,
+ * offers the host its wait (DvHost.wait_offload) and returns *fence_fd -1;
+ * end (after the host's wait, or waiting itself) returns the logits of the
+ * wanted rows, packed (last part), or the rows' hidden states (other
+ * parts), valid until the next begin; NULL when no row wanted logits or on
+ * a device error. */
 int cu_model_begin(CuModel *m, const DvStep *s, int *fence_fd);
 float *cu_model_end(CuModel *m);
 /* How far a step of `rows` decode rows may grow and run the same kernels
  * (DvBackendOps.same_kernel_rows, backend/backend.h). */
 int cu_model_same_kernel_rows(const CuModel *m, int rows);
-/* begin, a wait on its fd, and end, copying the result into out (NULL:
- * discard). Returns 0 or -1. For tests. */
+/* begin and end, copying the result into out (NULL: discard). Returns 0 or
+ * -1. For tests. */
 int cu_model_forward(CuModel *m, const DvStep *s, float *out);
 
 /* Tensor parallel (2026-11-30, ROADMAP 5.6): layers [l0, l1) over n GPUs
@@ -196,5 +197,9 @@ void cu_model_graph_stats(const CuModel *m, unsigned long long *replays, unsigne
 /* Prompt-run blocks the steps sent to the tensor-core attention since
  * create (tests: whether it ran). */
 unsigned long long cu_model_run_blocks(const CuModel *m);
+/* Tests: the step-done host functions m's device queued and the ones that
+ * ran (one per step: a host function captured into a graph would run on
+ * every replay too). */
+void cu_model_wait_stats(const CuModel *m, unsigned *queued, unsigned *ran);
 
 #endif /* DAVROS_CUDA_CU_MODEL_H */

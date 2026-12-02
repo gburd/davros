@@ -167,16 +167,25 @@ void   vk_xfer_after(VkCtx *c, int slot);
  * (vk_has_fence_fd) *fence_fd is a sync_file that becomes readable when the
  * work is done; the caller owns it (close it after the wait) and calls
  * vk_submit_collect after it signalled and before the next vk_begin.
- * *fence_fd == -1 means the work is already done (no export, or it
- * finished before the export): collect was done here. Returns 0, or -1 on
- * a submit failure (no fd). */
+ * Without it, on a context with vk_has_wait_offload, *fence_fd is -1 and
+ * the step is still running: vk_fence_wait waits for it (on any one
+ * thread, while the device thread leaves the context alone), and
+ * vk_submit_collect waits for whatever is left. Otherwise *fence_fd == -1
+ * means the work is already done (no export, or it finished before the
+ * export): collect was done here. Returns 0, or -1 on a submit failure
+ * (no fd). */
 int  vk_has_fence_fd(const VkCtx *c);
+int  vk_has_wait_offload(const VkCtx *c);
 int  vk_submit_async(VkCtx *c, int *fence_fd);
+/* Waits at most timeout_ns (-1: no limit) for the step vk_submit_async
+ * left running on a wait-offload context: 0 done, 1 not yet, -1 the fence
+ * wait failed (device lost). A DvWaitFn (backend/backend.h). */
+int  vk_fence_wait(VkCtx *c, int64_t timeout_ns);
 /* Returns 0, or -1 when the step's fence wait failed (device lost): its
  * outputs are not valid. */
 int  vk_submit_collect(VkCtx *c);
-/* Tests: the fence waiter reports its next wait as failed (no-op without
- * the waiter). */
+/* Tests: the next fence wait of a wait-offload context reports failure
+ * (no-op on others). */
 void vk_test_fail_next_wait(VkCtx *c);
 
 /* DAVROS_VK_PROFILE=1 at vk_open: every dispatch is timed with GPU

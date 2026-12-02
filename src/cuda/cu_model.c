@@ -11,27 +11,15 @@
 #include "quant/rht.h"
 #include "quant/trellis.h"
 
-#include <errno.h>
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-/* The step waiter (CuDev.waiter) hands the engine a pollable eventfd: Linux
- * and FreeBSD.  Windows has no eventfd, so there begin hands out no fence
- * and end waits for the step itself, as the Vulkan module does there. */
-#if defined(_WIN32)
-#define CU_WAITER 0
-#else
-#define CU_WAITER 1
-#include <poll.h>
-#include <pthread.h>
-#include <signal.h>
-#include <sys/eventfd.h>
-#include <unistd.h>
-#endif
+#include <time.h>
 
 /* cuBLAS takes projections of at least this many rows by default: from 8
  * rows its tensor-core GEMM over F16 weights beats the GEMV (L4 sweep,
@@ -104,17 +92,15 @@ struct CuDev {
     int              chained;        /* the step in flight began right after a collect */
     int              collected;      /* a collect since the last begin */
     atomic_ullong    busy_ns, steps;
-#if CU_WAITER
-    /* The waiter: waits for each armed step's end event, then makes its
-     * eventfd readable (CUDA has no pollable completion). One step in
-     * flight per device: one slot. */
-    pthread_t        waiter;
+    /* CUDA has no pollable completion and no timed event wait, and the
+     * host's wait for a step (DvHost.wait_offload) must be bounded: a host
+     * function queued after each step's end event (step_done) sets wdone
+     * and signals wcv, so a wait is a timed wait on wcv. One step in
+     * flight per device: one flag. */
     pthread_mutex_t  wmu;
     pthread_cond_t   wcv;
-    int              wfd;            /* the armed step's eventfd (the waiter's copy), -1: none */
-    cudaEvent_t      wev;            /* the event it waits for */
-    int              wstop, wfailed;
-#endif
+    unsigned         wseq;           /* steps queued */
+    unsigned         wdone;          /* steps whose host function ran */
 };
 
 static void set_err(char *err, size_t cap, const char *fmt, const char *detail) {
@@ -153,59 +139,42 @@ int cu_list_devices(char *buf, size_t cap) {
     return n;
 }
 
-#if CU_WAITER
-static void *waiter_main(void *arg) {
+/* Queued on the stream after a step's end event (cudaLaunchHostFunc): the
+ * step is done. Runs on a CUDA runtime thread while the stream waits for
+ * it, so it makes no CUDA call and only signals. */
+static void CUDART_CB step_done(void *arg) {
     CuDev *d = (CuDev *)arg;
-    cudaSetDevice(d->index);
     pthread_mutex_lock(&d->wmu);
-    for (;;) {
-        while (d->wfd < 0 && !d->wstop) pthread_cond_wait(&d->wcv, &d->wmu);
-        if (d->wfd < 0) break;
-        int fd = d->wfd;
-        cudaEvent_t ev = d->wev;
-        pthread_mutex_unlock(&d->wmu);
-        /* No timeout of its own: the engine's step watchdog owns hangs. A
-         * failed wait still makes the fd readable; the collect reports it. */
-        cudaError_t r = cudaEventSynchronize(ev);
-        pthread_mutex_lock(&d->wmu);
-        d->wfailed = r != cudaSuccess;
-        pthread_mutex_unlock(&d->wmu);
-        uint64_t one = 1;
-        ssize_t w;
-        do w = write(fd, &one, sizeof(one));
-        while (w < 0 && errno == EINTR);
-        close(fd);
-        pthread_mutex_lock(&d->wmu);
-        d->wfd = -1;
-        pthread_cond_broadcast(&d->wcv);
-    }
+    d->wdone++;
+    pthread_cond_broadcast(&d->wcv);
     pthread_mutex_unlock(&d->wmu);
-    return NULL;
 }
 
-/* Starts the waiter with process signals blocked (they go to davros' own
- * threads; faults stay on the faulting thread), as the Vulkan module's. */
-static int waiter_start(CuDev *d) {
-    d->wfd = -1;
-    pthread_mutex_init(&d->wmu, NULL);
-    pthread_cond_init(&d->wcv, NULL);
-    sigset_t mask, old;
-    sigfillset(&mask);
-    static const int keep[] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT };
-    for (size_t i = 0; i < sizeof(keep) / sizeof(keep[0]); i++) sigdelset(&mask, keep[i]);
-    pthread_sigmask(SIG_SETMASK, &mask, &old);
-    int rc = pthread_create(&d->waiter, NULL, waiter_main, d);
-    pthread_sigmask(SIG_SETMASK, &old, NULL);
-    if (rc != 0) {
-        pthread_mutex_destroy(&d->wmu);
-        pthread_cond_destroy(&d->wcv);
-        return -1;
+/* The host's wait for the step in flight on d (a DvWaitFn, through
+ * DvHost.wait_offload): at most timeout_ns (-1: no limit) for its host
+ * function, then the end event's status. 0 done, 1 not yet, -1 failed.
+ * A host function is not called once the context has failed, so a wait
+ * that times out asks the event too: an error ends the wait at once. */
+static int step_wait(void *arg, int64_t timeout_ns) {
+    CuDev *d = (CuDev *)arg;
+    pthread_mutex_lock(&d->wmu);
+    if (timeout_ns < 0) {
+        while (d->wdone != d->wseq) pthread_cond_wait(&d->wcv, &d->wmu);
+    } else if (d->wdone != d->wseq) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        int64_t ns = ts.tv_nsec + timeout_ns;
+        ts.tv_sec += (time_t)(ns / 1000000000LL);
+        ts.tv_nsec = (long)(ns % 1000000000LL);
+        while (d->wdone != d->wseq && pthread_cond_timedwait(&d->wcv, &d->wmu, &ts) == 0) {}
     }
-    return 0;
+    int done = d->wdone == d->wseq;
+    pthread_mutex_unlock(&d->wmu);
+    cudaSetDevice(d->index);
+    cudaError_t q = cudaEventQuery(d->ev_end[d->cur]);
+    if (q == cudaSuccess) return 0;
+    return !done && q == cudaErrorNotReady ? 1 : -1;
 }
-#else
-static int waiter_start(CuDev *d) { (void)d; return 0; }
-#endif
 
 CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
     int n = 0;
@@ -269,7 +238,11 @@ CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
      * scheduling and break batch invariance; cuBLAS and rocBLAS 5+ do not use them. */
     ok = ok && hipblasSetAtomicsMode(d->blas, HIPBLAS_ATOMICS_NOT_ALLOWED) == HIPBLAS_STATUS_SUCCESS;
 #endif
-    ok = ok && waiter_start(d) == 0;
+    ok = ok && pthread_mutex_init(&d->wmu, NULL) == 0;
+    if (ok && pthread_cond_init(&d->wcv, NULL) != 0) {
+        pthread_mutex_destroy(&d->wmu);
+        ok = 0;
+    }
     if (!ok) {
         set_err(err, err_cap, "%s", "could not set up the " CU_API " stream, events or cuBLAS");
         if (d->blas) cublasDestroy(d->blas);
@@ -287,17 +260,10 @@ CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
 
 void cu_dev_close(CuDev *d) {
     if (!d) return;
-#if CU_WAITER
-    pthread_mutex_lock(&d->wmu);
-    d->wstop = 1;
-    pthread_cond_broadcast(&d->wcv);
-    pthread_mutex_unlock(&d->wmu);
-    pthread_join(d->waiter, NULL);
+    cudaSetDevice(d->index);
+    cudaStreamSynchronize(d->stream);   /* every step's host function has run */
     pthread_mutex_destroy(&d->wmu);
     pthread_cond_destroy(&d->wcv);
-#endif
-    cudaSetDevice(d->index);
-    cudaStreamSynchronize(d->stream);
     cublasDestroy(d->blas);
     cudaFree(d->blas_ws);
     for (int i = 0; i < 2; i++) {
@@ -339,44 +305,33 @@ void cu_dev_busy(const CuDev *d, unsigned long long *busy_ns, unsigned long long
     *steps = d ? atomic_load(&((CuDev *)d)->steps) : 0;
 }
 
-/* Arms the waiter for the step whose end is ev: an eventfd the caller owns
- * (*fd_out) and the waiter's dup of it. Returns 0, or -1 (nothing armed). */
-static int waiter_arm(CuDev *d, cudaEvent_t ev, int *fd_out) {
-#if !CU_WAITER
-    (void)d; (void)ev; (void)fd_out;
-    return -1;
-#else
-    int fd = eventfd(0, EFD_CLOEXEC);
-    if (fd < 0) return -1;
-    int mine = dup(fd);
-    if (mine < 0) {
-        close(fd);
+/* Queues the step's host function after its end event and offers the host
+ * its wait (DvHost.wait_offload): 0, or -1 when the function could not be
+ * queued (end then synchronizes on the event). */
+static int arm_wait(CuDev *d) {
+    /* After the graph launch or the recorded kernels and the end event,
+     * never inside a capture: a captured host function would become a host
+     * node that runs again on every replay. */
+    cudaSetDevice(d->index);
+    pthread_mutex_lock(&d->wmu);
+    d->wseq++;
+    pthread_mutex_unlock(&d->wmu);
+    if (cudaLaunchHostFunc(d->stream, step_done, d) != cudaSuccess) {
+        pthread_mutex_lock(&d->wmu);
+        d->wseq--;
+        pthread_mutex_unlock(&d->wmu);
+        (void)cudaGetLastError();
         return -1;
     }
-    pthread_mutex_lock(&d->wmu);
-    while (d->wfd >= 0) pthread_cond_wait(&d->wcv, &d->wmu);   /* the previous step's write */
-    d->wfd = mine;
-    d->wev = ev;
-    pthread_cond_broadcast(&d->wcv);
-    pthread_mutex_unlock(&d->wmu);
-    *fd_out = fd;
+    if (g_host && g_host->wait_offload) (void)g_host->wait_offload(step_wait, d);
     return 0;
-#endif
 }
 
-/* After the step's fd signalled: whether it failed, and its device time
- * (and the gap since the previous step) into the counters. */
+/* After the host's wait (or none): whether the step failed, and its device
+ * time (and the gap since the previous step) into the counters. */
 static int collect(CuDev *d) {
-    int failed = 0;
-#if CU_WAITER
-    pthread_mutex_lock(&d->wmu);
-    while (d->wfd >= 0) pthread_cond_wait(&d->wcv, &d->wmu);
-    failed = d->wfailed;
-    d->wfailed = 0;
-    pthread_mutex_unlock(&d->wmu);
-#endif
     d->collected = 1;
-    if (failed || cudaEventSynchronize(d->ev_end[d->cur]) != cudaSuccess) return -1;
+    if (cudaEventSynchronize(d->ev_end[d->cur]) != cudaSuccess) return -1;
     float ms = 0.0f;
     if (cudaEventElapsedTime(&ms, d->ev_start[d->cur], d->ev_end[d->cur]) == cudaSuccess && ms >= 0.0f) {
         atomic_fetch_add(&d->busy_ns, (unsigned long long)((double)ms * 1e6));
@@ -1575,6 +1530,16 @@ void cu_model_graph_stats(const CuModel *m, unsigned long long *replays, unsigne
 
 unsigned long long cu_model_run_blocks(const CuModel *m) { return m ? m->run_blocks : 0; }
 
+void cu_model_wait_stats(const CuModel *m, unsigned *queued, unsigned *ran) {
+    CuDev *d = m ? m->dev : NULL;
+    *queued = *ran = 0;
+    if (!d) return;
+    pthread_mutex_lock(&d->wmu);
+    *queued = d->wseq;
+    *ran = d->wdone;
+    pthread_mutex_unlock(&d->wmu);
+}
+
 /* ── One step ─────────────────────────────────────────────────────────── */
 
 #define CHK(call) do { if ((call) != 0) m->failed = 1; } while (0)
@@ -2001,8 +1966,7 @@ int cu_model_begin(CuModel *m, const DvStep *st, int *fence_fd) {
     }
     m->pending = 1;
     m->pending_n = m->last ? nw : n;
-    if (waiter_arm(m->dev, m->dev->ev_end[m->dev->cur], fence_fd) != 0)
-        *fence_fd = -1;   /* end waits itself */
+    (void)arm_wait(m->dev);   /* not armed: end waits itself */
     return 0;
 }
 
@@ -2220,7 +2184,7 @@ int cu_tp_begin(CuTp *g, const DvStep *st, int *fence_fd) {
     }
     for (int r = 0; r < g->n; r++) g->rank[r]->pending = 1;
     m0->pending_n = m0->last ? nw : st->n;
-    if (waiter_arm(m0->dev, m0->dev->ev_end[m0->dev->cur], fence_fd) != 0) *fence_fd = -1;
+    (void)arm_wait(m0->dev);
     return 0;
 }
 
@@ -2293,16 +2257,6 @@ CuModel *cu_tp_rank(CuTp *g, int rank) {
 int cu_tp_forward(CuTp *g, const DvStep *s, float *out) {
     int fd = -1;
     if (cu_tp_begin(g, s, &fd) != 0) return -1;
-#if CU_WAITER
-    if (fd >= 0) {
-        struct pollfd pf = { fd, POLLIN, 0 };
-        int r;
-        do r = poll(&pf, 1, 60 * 1000);
-        while (r < 0 && errno == EINTR);
-        close(fd);
-        if (r <= 0) return -1;
-    }
-#endif
     CuModel *m0 = g->rank[0];
     int rows = m0->pending_n;
     const float *o = cu_tp_end(g);
@@ -2314,16 +2268,6 @@ int cu_tp_forward(CuTp *g, const DvStep *s, float *out) {
 int cu_model_forward(CuModel *m, const DvStep *s, float *out) {
     int fd = -1;
     if (cu_model_begin(m, s, &fd) != 0) return -1;
-#if CU_WAITER
-    if (fd >= 0) {
-        struct pollfd pf = { fd, POLLIN, 0 };
-        int r;
-        do r = poll(&pf, 1, 60 * 1000);
-        while (r < 0 && errno == EINTR);
-        close(fd);
-        if (r <= 0) return -1;
-    }
-#endif
     int rows = m->pending_n;
     const float *o = cu_model_end(m);
     if (!o && rows > 0) return -1;

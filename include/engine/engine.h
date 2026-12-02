@@ -59,8 +59,8 @@ enum {
     ENGINE_CANCEL_BY_ID,      /* request -> engine: EngineCancelMsg, replies ENGINE_REPLY */
     ENGINE_CLEAR_CACHES,      /* request -> engine: EngineCancelMsg (reply_to only), replies ENGINE_REPLY */
     ENGINE_MEM_PRESSURE,      /* libxtc PSI listener -> engine: drop the prompt-snapshot store (no reply) */
-    ENGINE_FENCE_WAIT,        /* engine -> fence waiter: EngineFenceMsg (wait on fd) */
-    ENGINE_FENCE_DONE,        /* fence waiter -> engine: EngineFenceMsg (fd signalled; rc) */
+    ENGINE_FENCE_WAIT,        /* engine -> fence waiter: EngineFenceMsg (wait on fence) */
+    ENGINE_FENCE_DONE,        /* fence waiter -> engine: EngineFenceMsg (fence done; rc) */
     ENGINE_QUEUED = 0x20,     /* engine -> request: EngineQueuedMsg */
     ENGINE_STARTED,           /* engine -> request: EngineJobMsg */
     ENGINE_PIECES,            /* engine/device -> request: kind byte, then NUL-separated pieces */
@@ -149,7 +149,7 @@ typedef struct { uint8_t kind; EngineJob *job; int position; } EngineQueuedMsg;
  * request share their id), else the first live job with public_id. */
 typedef struct { uint8_t kind; xtc_pid_t reply_to; char public_id[48]; EngineJob *job; } EngineCancelMsg;
 typedef struct { uint8_t kind; int ok; } EngineReplyMsg;
-typedef struct { uint8_t kind; int fd; uint64_t tag; int rc; } EngineFenceMsg;
+typedef struct { uint8_t kind; DvFence fence; uint64_t tag; int rc; } EngineFenceMsg;
 
 /* Everything the engine needs, created by the server before the app runs. It
  * outlives engine restarts. */
@@ -174,9 +174,11 @@ typedef struct EngineShared {
     DeviceWorker             *device[ENGINE_MAX_DEVICES];
     /* GPU steps (2026-11-12): the device thread submits and returns; a
      * fence-waiter proc on this loop parks on the step's sync_file with
-     * xtc_accel_wait_fence (no OS thread held while the GPU runs) and tells
-     * the engine; the device thread then collects the logits. NULL loop, or
-     * a libxtc built without accel support: the device thread waits. */
+     * xtc_accel_wait_fence (no OS thread held while the GPU runs), or on
+     * the module's wait in libxtc's blocking pool where the device has no
+     * pollable completion (DvHost.wait_offload), and tells the engine; the
+     * device thread then collects the logits. NULL loop, or a libxtc built
+     * without accel support: the device thread waits. */
     xtc_loop_t               *loop;
     /* The app registry (xtc_app_registry). The supervisor names each
      * engine incarnation "engine" (its child spec's reg_name); the engine

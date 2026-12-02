@@ -66,9 +66,11 @@
 #define cudaEventDestroy hipEventDestroy
 #define cudaEventDisableTiming hipEventDisableTiming
 #define cudaEventElapsedTime hipEventElapsedTime
+#define cudaEventQuery hipEventQuery
 #define cudaEventRecord hipEventRecord
 #define cudaEventSynchronize hipEventSynchronize
 #define cudaEvent_t hipEvent_t
+#define cudaErrorNotReady hipErrorNotReady
 #define cudaFree hipFree
 #define cudaFreeHost hipHostFree
 #define cudaFuncAttributeMaxDynamicSharedMemorySize hipFuncAttributeMaxDynamicSharedMemorySize
@@ -77,6 +79,7 @@
 #define cudaFuncGetAttributes(attr, fn) hipFuncGetAttributes((attr), reinterpret_cast<const void *>(fn))
 #define cudaFuncSetAttribute(fn, a, v) hipFuncSetAttribute(reinterpret_cast<const void *>(fn), (a), (v))
 #define cudaGetDeviceCount hipGetDeviceCount
+#define cudaLaunchHostFunc hipLaunchHostFunc
 #define cudaGetDeviceProperties hipGetDeviceProperties
 #define cudaGetErrorString hipGetErrorString
 #define cudaGetLastError hipGetLastError
@@ -114,6 +117,7 @@
 #define cudaStreamSynchronize hipStreamSynchronize
 #define cudaStream_t hipStream_t
 #define cudaSuccess hipSuccess
+#define CUDART_CB
 /* hipProfilerStart is deprecated (rocprofv3 marks ranges its own way). */
 #define cudaProfilerStart() ((void)0)
 #define cudaProfilerStop() ((void)0)

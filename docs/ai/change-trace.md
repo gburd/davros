@@ -4,6 +4,28 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-02: GPU module waiter threads move into the host (wip/w8-xtc8, ROADMAP 2.9, backend ABI 14)
+
+- What: the Vulkan module (drivers without SYNC_FD export) and the CUDA module no longer run a
+  waiter thread per device that waits on the runtime and writes an eventfd. A module's begin
+  hands the host a bounded wait instead, `DvHost.wait_offload(fn, arg)` with
+  `fn(arg, timeout_ns)` (0 done, 1 not yet, -1 failed): `vkWaitForFences` with the timeout on
+  Vulkan; on CUDA, which has no timed event wait, a `cudaLaunchHostFunc` queued after the
+  step's end event signals a condition variable that fn waits on with a timeout, then
+  `cudaEventQuery`. The host takes the wait only inside `dv_part_begin` (the batch core's
+  call); every other begin caller (probes, the isolate child, earlier parts) gets none and the
+  module waits in end. The engine's gpu-fence proc runs fn through `xtc_blocking_run` in
+  100 ms slices (`engine.c wait_fence`), so a kill or shutdown waits one slice at most.
+  `DvFence` (fd or fn) replaces the fence fd in `batch_core_run`, `CoreSubmit` and
+  `EngineFenceMsg`. Modules of ABI 12 still load and hand out their eventfd.
+- Why: ROADMAP 2.9 / row 2-08. The modules link no libxtc, so the waits move to the host, and
+  libxtc's blocking pool does the waiting: no dedicated thread anywhere.
+- Pool capacity: one module wait per process at most (one fence per engine, GPU parts only in
+  engine 0), so one blocking-pool thread of max(4, CPUs).
+- Tests: test_backend_load (ABI 12 fake module's fd step), test_vk_model part 11 (host wait,
+  failure), test_cu_model part 7 and the graph replays (one host function per step), DST
+  (module waits in a quarter of the runs, sliced).
+
 ### 2026-12-02: LoRA adapters hot-swapped through xtc_rcu (wip/w8-xtc8, ROADMAP 2.13)
 
 - What: `engine/lora_registry` follows `model_registry`'s shape: the adapters are an

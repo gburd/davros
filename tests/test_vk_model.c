@@ -27,7 +27,7 @@
  * row's logits in 16-row steps have the bits of its logits in 1-row steps.
  * Part 10
  * runs a step mixing prompt runs (attn_rows) with a lone row (attn). Part
- * 11 runs steps through the fence waiter (DAVROS_VK_FENCE_WAITER=1). Part
+ * 11 runs steps through the host's fence wait (DAVROS_VK_FENCE_WAITER=1). Part
  * 12: a decode row's logits keep their bits when draft rows join its step,
  * and (12b) when drafts take the step past one classifier pass.
  * Part 13 (2026-11-29): the 8-bit KV cache against the CPU's (--kv-type i8),
@@ -62,6 +62,13 @@
 #include <string.h>
 
 #if defined(DAVROS_HAS_VULKAN)
+/* Part 11's begin as DvBackendOps.begin, so dv_part_begin takes the step's
+ * wait from the model as the engine's device thread does. */
+static int waiter_begin(DvPart *p, const DvStep *s, int *fence_fd) {
+    return vk_model_forward_begin((VkModel *)(void *)p, s->tokens, s->pos, s->slot, s->want, s->n,
+                                  fence_fd);
+}
+
 static int argmax(const float *x, int n) {
     int b = 0;
     for (int i = 1; i < n; i++) if (x[i] > x[b]) b = i;
@@ -1381,14 +1388,12 @@ int main(void) {
         vk_model_free(nm);
     }
 
-    /* 11. The fence waiter (2026-11-20; the path of drivers without
-     * SYNC_FD export, as on an L4): steps through vk_model_forward_begin /
-     * end on a context with the waiter forced on give the logits of the
-     * synchronous steps, bit for bit, and their fds become readable.
-     * Windows has no pollable fence fd: the step waits in submit there. */
-#if defined(_WIN32)
-    printf("  (Windows: no fence fds) fence waiter skipped\n");
-#else
+    /* 11. The host's fence wait (2026-11-20, DvHost.wait_offload since
+     * 2026-12-02; the path of drivers without SYNC_FD export, as on an
+     * L4): steps through dv_part_begin on a context with the path forced on
+     * hand the host a bounded wait and no fd; the host's wait (or end's,
+     * where nobody took it) gives the logits of the synchronous steps, bit
+     * for bit. A failed wait fails the step. */
     if (same) {
         setenv("DAVROS_VK_FENCE_WAITER", "1", 1);
         setenv("DAVROS_VK_IDOT", "0", 1);   /* as vk (part 7 turned it on) */
@@ -1398,31 +1403,51 @@ int main(void) {
         VkModel *gs = vk_model_create(vk, &M.config, &M.weights, &M.moe_config, 1, max_seq, 32, err, sizeof(err));
         /* Two more copies of the model: a big one may not fit beside part 1's. */
         int run = gw && gs;
-        TEST_ASSERT(vw && vk_has_fence_fd(vw), "a context with the fence waiter");
-        if (vw && !run) printf("  (%s) fence waiter skipped\n", err);
+        TEST_ASSERT(vw && vk_has_wait_offload(vw) && !vk_has_fence_fd(vw),
+                    "a context whose fence waits go to the host");
+        if (vw && !run) printf("  (%s) host fence wait skipped\n", err);
         float *a = (float *)malloc((size_t)V * sizeof(float)), *b = (float *)malloc((size_t)V * sizeof(float));
-        int fds = 0, same_bits = 1;
+        DvBackendOps ops;
+        memset(&ops, 0, sizeof(ops));
+        ops.begin = waiter_begin;
+        int taken = 0, same_bits = 1;
         for (int p = 0; run && p < 24; p++) {
-            int slot = 0, fd = -1;
+            int slot = 0;
             unsigned char want = 1;
             TEST_ASSERT(vk_model_forward(gs, &seq[p], &p, &slot, &want, 1, a) == 0, "synchronous step");
-            TEST_ASSERT(vk_model_forward_begin(gw, &seq[p], &p, &slot, &want, 1, &fd) == 0, "waiter step begin");
-            if (fd >= 0) { fds++; TEST_ASSERT(dv_fence_wait(fd) == 0, "the waiter's fd becomes readable"); }
-            TEST_ASSERT(vk_model_forward_end(gw, b) == 0, "waiter step end");
+            DvStep st = { 1, &seq[p], NULL, &p, &slot, &want };
+            DvFence f;
+            TEST_ASSERT(dv_part_begin(&ops, (DvPart *)(void *)gw, &st, &f) == 0 && f.fd < 0,
+                        "host-wait step begin");
+            /* Odd steps: the host waits. Even ones: nobody does, end waits. */
+            if (f.fn && (p & 1)) {
+                taken++;
+                int r0 = f.fn(f.arg, 0);
+                TEST_ASSERT(r0 == 0 || r0 == 1, "a wait of 0 ns returns at once");
+                TEST_ASSERT(dv_fence_wait_any(&f, 60000) == 0,
+                            "the host's wait sees the step done");
+            }
+            TEST_ASSERT(vk_model_forward_end(gw, b) == 0, "host-wait step end");
             same_bits &= memcmp(a, b, (size_t)V * sizeof(float)) == 0;
         }
         if (run) {
-            printf("  fence waiter: 24 steps, %d fds, logits %s\n", fds, same_bits ? "same bits" : "differ");
-            TEST_ASSERT(fds == 24, "every waiter step hands out an fd");
-            TEST_ASSERT(same_bits, "waiter steps give the synchronous steps' logits");
+            printf("  host fence wait: 24 steps, %d waited by the host, logits %s\n", taken,
+                   same_bits ? "same bits" : "differ");
+            TEST_ASSERT(taken == 12, "every step offers the host its wait");
+            TEST_ASSERT(same_bits, "host-wait steps give the synchronous steps' logits");
         }
         /* A failed fence wait (device lost) fails the step: no logits. */
         for (int k = 0; run && k < 2; k++) {
-            int p = 0, slot = 0, fd = -1;
+            int p = 0, slot = 0;
             unsigned char want = 1;
             vk_test_fail_next_wait(vw);
-            TEST_ASSERT(vk_model_forward_begin(gw, &seq[p], &p, &slot, &want, 1, &fd) == 0, "failing step begin");
-            if (fd >= 0) TEST_ASSERT(dv_fence_wait(fd) == 0, "the failing step's fd becomes readable");
+            DvStep st = { 1, &seq[p], NULL, &p, &slot, &want };
+            DvFence f;
+            TEST_ASSERT(dv_part_begin(&ops, (DvPart *)(void *)gw, &st, &f) == 0,
+                        "failing step begin");
+            if (k == 0)
+                TEST_ASSERT(dv_fence_wait_any(&f, 60000) != 0,
+                            "the host's wait reports the failure");
             if (k == 0) TEST_ASSERT(vk_model_forward_end(gw, b) != 0, "a failed fence wait fails the step");
             else TEST_ASSERT(vk_model_forward_end_view(gw) == NULL, "a failed fence wait gives no logits view");
         }
@@ -1434,7 +1459,6 @@ int main(void) {
         free(a); free(b);
         vk_model_free(gw); vk_model_free(gs); vk_close(vw);
     }
-#endif
 
     /* Parts 8 and 9 upload the model again: free this copy first. */
     vk_model_free(gm);

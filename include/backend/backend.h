@@ -28,7 +28,10 @@
  * Threading: a backend's functions run on the engine's device thread, one
  * caller per DvPart. begin may return a pollable fence (a GPU's sync_file);
  * the caller waits on it (libxtc parks a fiber on it) and then calls end.
- * busy may be read from any thread (metrics).
+ * Where a device has no pollable completion (CUDA; Vulkan without SYNC_FD
+ * export) begin hands the host a wait instead (DvHost.wait_offload), and
+ * the host runs it off the device thread. busy may be read from any thread
+ * (metrics).
  */
 
 #include "core/config.h"
@@ -46,7 +49,7 @@
  * structs the ops read (Config, TransformerWeights, MoEConfig, and the
  * encoder's) change far more often than anyone would bump this: DvBuild
  * and DvHost's encoder sizes cover them. */
-#define DV_BACKEND_ABI 13
+#define DV_BACKEND_ABI 14
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -90,6 +93,14 @@ typedef struct {
 #define DV_BUILD_THIS { (uint32_t)sizeof(Config), (uint32_t)sizeof(TransformerWeights), \
                         (uint32_t)sizeof(MoEConfig), DV_BUILD_ID }
 
+/* A step's completion wait that a module hands the host (DvHost.wait_offload,
+ * ABI 14). fn(arg, timeout_ns) waits at most timeout_ns for the step begin
+ * started and returns 0 when it is done, 1 while it still runs, or -1 when
+ * the device failed it. It runs on a thread of the host's choosing, never
+ * the device thread and never two at once for one step; arg stays valid
+ * until the part's end. */
+typedef int (*DvWaitFn)(void *arg, int64_t timeout_ns);
+
 /* What the host gives a module: its build, the few model-format helpers a
  * device needs to read the host's weights, and where its measurements go. */
 typedef struct {
@@ -121,6 +132,13 @@ typedef struct {
      * on Vulkan); I8 or I4 asks for 8-bit KV where the backend has it
      * (Vulkan). part_create and kv_bytes_per_pos read it alike. ABI 11. */
     int (*kv_type)(void);
+    /* Called by begin, on the device thread, for a step whose completion
+     * no fd can signal: returns 0 when the host takes the wait (the step's
+     * caller runs fn until it returns 0 or -1, then calls end), or -1 when
+     * it does not (begin's caller is not the engine, or it is not the
+     * step it can wait on): end then waits itself. begin returns *fence_fd
+     * -1 either way. ABI 14. */
+    int (*wait_offload)(DvWaitFn fn, void *arg);
 } DvHost;
 
 /* The MoE split (docs/design/moe-split.md): the host runs the
@@ -445,6 +463,27 @@ int dv_fence_wait(int fd);
 
 /* dv_fence_wait with a limit of timeout_ms (-1: none). */
 int dv_fence_wait_ms(int fd, int timeout_ms);
+
+/* A step in flight: the fence begin returned (fd >= 0), or the wait a module
+ * handed over (fn), or neither (the step is done, or end waits). */
+typedef struct {
+    int       fd;
+    DvWaitFn  fn;
+    void     *arg;
+} DvFence;
+
+#define DV_FENCE_NONE { -1, NULL, NULL }
+
+/* ops->begin(p, s, ...), taking the module's wait into *f (DvHost.
+ * wait_offload) as well as its fence fd: for a caller that waits for the
+ * step off the device thread. Any other caller's begin gets no wait
+ * offload, and end waits. Returns begin's result. */
+int dv_part_begin(const DvBackendOps *ops, DvPart *p, const DvStep *s, DvFence *f);
+
+/* Waits for *f with a limit of timeout_ms (-1: none) on this thread and
+ * releases it (closes the fd). Returns 0, or -1 when it did not complete
+ * or the device failed it. */
+int dv_fence_wait_any(DvFence *f, int timeout_ms);
 
 /* The host table dv_backend_load hands a module (for tests that link a
  * backend's objects instead of loading it). */

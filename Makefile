@@ -703,13 +703,13 @@ build/tests/test_q2k_matvec: tests/test_q2k_matvec.c $(LIB_OBJS) $(XTC_LIB)
 # by another davros version, and one built with this tree, next to the test
 # binary that loads them (dv_backend_load looks in the executable's directory
 # first). Same version define as the library objects the test links.
-FAKE_MODS := $(patsubst %,build/tests/davros-fake%.so,abi size id ok old oldid prev abi11 abi12)
+FAKE_MODS := $(patsubst %,build/tests/davros-fake%.so,abi size id ok old oldid prev abi11 abi12 abi13)
 build/tests/davros-fake%.so: tests/modules/backend_fake_module.c include/backend/backend.h \
                              include/core/config.h include/core/weights.h include/core/moe_config.h \
                              $(VERSION_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) -std=c99 -Wall -Wextra -Iinclude $(filter -DDAVROS_VERSION=%,$(CFLAGS)) -DFAKE_KIND=FAKE_$* \
-	    -fPIC -shared -o $@ $<
+	    -D_POSIX_C_SOURCE=200809L -fPIC -shared -o $@ $< -pthread
 build/tests/test_backend_load: $(FAKE_MODS)
 
 # The Vulkan tests drive vk/vk_model directly: with VULKAN=1 they link the
