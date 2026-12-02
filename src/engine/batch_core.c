@@ -183,6 +183,14 @@ int batch_core_supported(const TransformerWeights *w, const MoEConfig *mc) {
     return transformer_forward_multi_supported(w, mc);
 }
 
+/* Paged KV: device parts keep their own KV; MLA and the recurrent models
+ * keep contiguous slots (their caches have their own layouts, and a
+ * recurrent state cannot be recomputed from a prefix of blocks). */
+int batch_core_paged(const MoEConfig *mc, const BatchCoreOptions *opt) {
+    return opt && opt->kv_block_size >= 0 && !opt->n_parts && !(mc && mc->has_mla) &&
+           !moe_is_recurrent(mc);
+}
+
 /* ── Output ───────────────────────────────────────────────────────────── */
 
 /* GenSession callback (device thread): keep the piece for the engine.
@@ -259,6 +267,22 @@ int batch_core_kv_block(const BatchCore *bc) { return bc && bc->paged ? bc->pool
 static atomic_uint g_trace_ids;
 
 unsigned batch_core_trace_id(const BatchCore *bc) { return bc ? bc->trace_id : 0; }
+
+int batch_core_admission(const BatchCore *bc) {
+    return bc && bc->paged ? bc->opt.admission : BATCH_CORE_ADMIT_RESERVE;
+}
+
+const char *batch_core_admission_refusal(const MoEConfig *mc, const BatchCoreOptions *opt) {
+    if (!opt || opt->admission != BATCH_CORE_ADMIT_ESTIMATE || batch_core_paged(mc, opt)) return NULL;
+    if (opt->n_parts) return "--admission estimate: --device parts keep their own KV and cannot be "
+                             "preempted; use --admission reserve";
+    if (mc && mc->has_mla) return "--admission estimate: MLA models keep contiguous KV per request "
+                                  "and cannot be preempted; use --admission reserve";
+    if (moe_is_recurrent(mc)) return "--admission estimate: recurrent models (Qwen3.5, Mamba, "
+                                     "Nemotron-H) keep their state per request and cannot be "
+                                     "preempted; use --admission reserve";
+    return "--admission estimate: these slots keep contiguous KV; use --admission reserve";
+}
 
 long long batch_core_prefill_rows(const BatchCore *bc) { return bc ? atomic_load(&bc->prefill_rows) : 0; }
 
@@ -364,6 +388,13 @@ static long long blocks_to_start(const BatchCore *bc, const BatchCoreJob *job) {
     int n_known, bs = bc->pool.block_size;
     (void)gen_session_known_tokens(&job->g, &n_known);
     return (n_known + bs - 1) / bs;
+}
+
+/* Paged, --admission reserve: blocks the job holds when it ends, its
+ * prompt plus max_tokens (as kv_need), at most one context. */
+static long long blocks_at_end(const BatchCore *bc, const BatchCoreJob *job) {
+    long long bs = bc->pool.block_size;
+    return (kv_need(&job->g, bc->cfg) + bs - 1) / bs;
 }
 
 /* Paged, after a step: offers slot sl's newly full blocks to the cache,
@@ -505,14 +536,23 @@ static int kv_make_room(BatchCore *bc, int idx, int match, const BatchCoreJob *j
      * admitted (or resumed) is not preempted again at once. */
     if (bc->paged) {
         (void)idx; (void)match;
+        /* --admission reserve: spoken for is every running job's growth to
+         * its end, and the new job needs its end too, so a running job
+         * always finds its next block and none is preempted. A lone job
+         * whose end exceeds the pool would never start: it starts alone,
+         * as estimate's would, and the pool (at least one context) holds
+         * it. */
+        const int reserve = bc->opt.admission == BATCH_CORE_ADMIT_RESERVE;
         long long spoken = 0;
         for (int i = 0; i < bc->opt.n_slots; i++) {
             const Slot *sl = &bc->slots[i];
             if (!sl->job) continue;
-            long long want = blocks_to_start(bc, sl->job) - sl->n_blocks;
-            spoken += (want > 0 ? want : 0) + 1;
+            long long want = (reserve ? blocks_at_end(bc, sl->job) : blocks_to_start(bc, sl->job)) -
+                             sl->n_blocks;
+            spoken += (want > 0 ? want : 0) + (reserve ? 0 : 1);
         }
-        return blocks_to_start(bc, job) + spoken <= bc->pool.n_free || atomic_load(&bc->n_active) == 0;
+        long long need = reserve ? blocks_at_end(bc, job) : blocks_to_start(bc, job);
+        return need + spoken <= bc->pool.n_free || atomic_load(&bc->n_active) == 0;
     }
     if (budget <= 0) return 1;
     long long need = blocks_pos(bc, kv_need(&job->g, bc->cfg));
@@ -2029,8 +2069,7 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     bc->logits = (float *)malloc((size_t)n * (size_t)(1 + depth) * (size_t)cfg->vocab_size * sizeof(float));
     if (opt->n_parts) bc->pstore = NULL;   /* snapshots copy host KV; the parts hold their own */
     bc->spec_ok = !moe_is_recurrent(mc);   /* a rejected row would advance a recurrent state */
-    bc->paged = opt->kv_block_size >= 0 && !opt->n_parts && !(mc && mc->has_mla) &&
-                !moe_is_recurrent(mc);
+    bc->paged = batch_core_paged(mc, opt);
     if (bc->paged && !opt->kv_block_size) bc->opt.kv_block_size = BATCH_CORE_KV_BLOCK_DEFAULT;
     /* Snapshots copy contiguous KV rows; the block cache replaces them,
      * holding at most the snapshot store's budget in blocks no request

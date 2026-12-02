@@ -1594,6 +1594,7 @@ int main(int argc, char **argv) {
         args.parallel_batch = args_batch_tokens(&args);
         api_ctx.server_config.parallel_batch = args.parallel_batch;
         api_ctx.server_config.max_seqs = args.max_seqs;
+        api_ctx.server_config.admission = args.admission;
         api_ctx.server_config.spec_ngram = args.spec_ngram;
         api_ctx.server_config.spec_tokens = args.spec_length;
         if (draft_active) {

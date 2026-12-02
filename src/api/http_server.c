@@ -4838,6 +4838,7 @@ void api_context_init(ApiContext *ctx,
 }
 
 static void start_parallel(ApiContext *ctx);
+static TernaryError admission_check(const ApiContext *ctx);
 
 /* After the last connection: xtc_tls_ctx_destroy needs every session gone. */
 static void tls_ctx_free(ApiContext *ctx) {
@@ -5208,7 +5209,8 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
     if (!sh->run_exclusive) { sh->run_exclusive = run_exclusive; sh->run_exclusive_ud = ctx; }
     if (!sh->on_hang) sh->on_hang = on_engine_hang;
     if (kvstore_enabled(&ctx->kv_store)) sh->on_drained = on_engine_drained;
-    TernaryError pe = engines_plan(ctx);
+    TernaryError pe = admission_check(ctx);
+    if (pe == TN_OK) pe = engines_plan(ctx);
     if (pe == TN_OK) {
         start_parallel(ctx);
         sh->capacity = ctx->parallel_slots > 0 ? ctx->parallel_slots : 1;
@@ -5356,6 +5358,34 @@ static void print_endpoints(int port, const ApiContext *ctx) {
         printf("[API]   Auth enabled (Authorization: Bearer <key> required)\n");
 }
 
+/* --admission for the batch core of the primary model (BatchCoreOptions.
+ * admission): the asked mode, or, unset, estimate where the KV is paged and
+ * reserve where the slots keep it contiguous. */
+static int core_admission(const ApiContext *ctx, const MoEConfig *mc, int n_parts) {
+    BatchCoreOptions o;
+    memset(&o, 0, sizeof(o));
+    o.n_parts = n_parts;
+    if (ctx->server_config.admission >= 0) return ctx->server_config.admission;
+    return batch_core_paged(mc, &o) ? BATCH_CORE_ADMIT_ESTIMATE : BATCH_CORE_ADMIT_RESERVE;
+}
+
+/* --admission estimate on a model whose batched slots keep contiguous KV
+ * (MLA, the recurrent models, device parts): refused at start with the
+ * reason, not ignored (TN_ERR_INVALID_CONFIG). Only when the batch core will
+ * run: a sequential server has no admission to choose. */
+static TernaryError admission_check(const ApiContext *ctx) {
+    int batched = ctx->server_config.parallel > 1 || ctx->n_parts || ctx->prefill_part;
+    if (!batched || ctx->server_config.admission < 0) return TN_OK;
+    BatchCoreOptions o;
+    memset(&o, 0, sizeof(o));
+    o.n_parts = ctx->n_parts;
+    o.admission = ctx->server_config.admission;
+    const char *why = batch_core_admission_refusal(ctx->moe_cfg, &o);
+    if (!why) return TN_OK;
+    DLOG_ERROR("[API] {}", why);
+    return TN_ERR_INVALID_CONFIG;
+}
+
 /* Phase 23 stage 2b: --parallel N > 1 builds the batch core when the model
  * can run batched; otherwise (or if it cannot be set up) the server stays
  * sequential and /v1/config says why. */
@@ -5389,6 +5419,7 @@ static void start_parallel(ApiContext *ctx) {
         memset(&o, 0, sizeof(o));
         o.n_slots = want; o.max_batch_rows = rows; o.kv_budget_tokens = budget; o.groups = 1;
         o.max_seqs = ctx->server_config.max_seqs;
+        o.admission = core_admission(ctx, ctx->moe_cfg, ctx->n_parts);
         o.spec_tokens = ctx->server_config.spec_tokens;
         /* A draft model runs on the CPU core's device thread only: with
          * device parts the CPU pool belongs to another thread. */
@@ -5559,6 +5590,7 @@ static TernaryError start_engines(ApiContext *ctx) {
         o.n_slots = want; o.max_batch_rows = rows; o.groups = 1;
         o.kv_budget_tokens = ctx->parallel_kv_budget;   /* engine 0's share */
         o.max_seqs = ctx->server_config.max_seqs;
+        o.admission = core_admission(ctx, ctx->moe_cfg, 0);
         if (x->tp)
             sh->core = batch_core_create(ctx->cfg, ctx->weights, &x->slot0, &x->cache, &x->store,
                                          ctx->moe_cfg, ctx->tok, x->tp, &o);

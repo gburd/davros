@@ -4,6 +4,31 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-02. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-02: `--admission estimate|reserve` (wip/w8-batch, ROADMAP 3.6)
+
+- What: `BatchCoreOptions.admission`. Estimate (the default; the paged pool's behaviour since
+  2026-11-17): a job starts once the pool has blocks for its known tokens plus one spoken for
+  per running job; when a block runs out the newest running job is preempted. Reserve
+  (`kv_make_room`): a job starts only when its end (`blocks_at_end`: prompt plus max_tokens,
+  at most one context) fits beside every running job's end, so `plan_blocks` always finds a
+  block and nothing is preempted; a lone job starts whatever its end (the pool holds one
+  context). `batch_core_paged()` decides paged before a core exists; contiguous slots (MLA,
+  `moe_is_recurrent`, device parts) always reserve, and `batch_core_admission_refusal()` names
+  why estimate cannot run there. The server refuses an explicit `--admission estimate` for such
+  a primary model at start (`admission_check`, TN_ERR_INVALID_CONFIG) and for such a
+  `--serve-model`/`--models-dir` model at load (per model); unset, each core takes estimate
+  where paged and reserve where contiguous. `/v1/config` `features.parallel.admission`;
+  `davros config` key `admission`.
+- DST: the fake core reserves in half of the paged runs; invariant I11 (no preemption with
+  reserve); planted bug 14 (reserve admits as estimate) is caught. (Bug 13 and I10 are
+  wip/w7-eval's.)
+- Why: ROADMAP 3.6; the lead's 2026-12-02 rules (refuse, never ignore; per model; DST both
+  modes).
+- Affected: engine/batch_core.c, include/engine/batch_core.h, api/{http_server,served_model,
+  api_info}.c, cli/{args,main}.c, config/davros_config.c, include/{cli/args,api/server_config}.h,
+  tests/{test_args,test_batch_core_preempt,e2e_parallel.sh}, tests/dst/{engine,fake_core}.c,
+  Makefile (DST_BUGS), docs/WEBUI_GUIDE.md.
+
 ### 2026-12-02: Nemotron-H on the batched rows path (wip/w8-batch, ROADMAP 3.1)
 
 - What: `nemotron_h_forward_multi()` (transformer/nemotron_h.c) runs rows of several sequences:

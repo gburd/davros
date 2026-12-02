@@ -390,6 +390,11 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "kv_budget_tokens_total");   /* every engine's pool */
     jb_int(&jb, ctx ? ctx->parallel_kv_budget * (ctx->xeng ? ctx->n_engines : 1) : 0);
     jb_raw(&jb, ","); jb_key(&jb, "kv_block_tokens"); jb_int(&jb, ctx ? ctx->parallel_kv_block : 0);
+    /* --admission in effect (ROADMAP 3.6); null without a batch core. */
+    jb_raw(&jb, ","); jb_key(&jb, "admission");
+    jb_str(&jb, !ctx || !ctx->engine.core ? NULL
+                : batch_core_admission(ctx->engine.core) == BATCH_CORE_ADMIT_RESERVE ? "reserve"
+                : "estimate");
     jb_raw(&jb, ","); jb_key(&jb, "max"); jb_int(&jb, DAVROS_PARALLEL_MAX);
     jb_raw(&jb, ","); jb_key(&jb, "batch_tokens_max"); jb_int(&jb, DAVROS_PARALLEL_BATCH_MAX);
     jb_raw(&jb, ","); jb_key(&jb, "note"); jb_str(&jb, ctx ? ctx->parallel_note : NULL);

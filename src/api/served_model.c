@@ -118,6 +118,16 @@ static void *served_model_load(void *ud, const char *path, size_t *bytes, char *
         o.n_slots = slots; o.max_batch_rows = rows; o.groups = 1;
         o.kv_budget_tokens = kv;
         o.max_seqs = ctx->server_config.max_seqs;
+        /* --admission per model: estimate where this model's KV is paged;
+         * a model whose slots keep contiguous KV takes reserve only. */
+        o.admission = ctx->server_config.admission >= 0 ? ctx->server_config.admission
+                    : batch_core_paged(mc, &o) ? BATCH_CORE_ADMIT_ESTIMATE : BATCH_CORE_ADMIT_RESERVE;
+        const char *no = batch_core_admission_refusal(mc, &o);
+        if (no) {
+            snprintf(why, why_cap, "%s: %s", path, no);
+            served_free(m);
+            return NULL;
+        }
         m->sh.core = batch_core_create(cfg, &m->lm.weights, m->lm.state, &m->cache, &m->store, mc,
                                        &m->tok, m->tp, &o);
     }

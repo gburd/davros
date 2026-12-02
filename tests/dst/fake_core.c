@@ -34,6 +34,13 @@
  * real core resumes a session. DAVROS_DST_INJECT_BUG 7 drops a preempted
  * job instead of queueing it.
  *
+ * --admission reserve (2026-12-02, ROADMAP 3.6): with opt->admission
+ * BATCH_CORE_ADMIT_RESERVE a job starts only when the pool holds every
+ * block it ends with (one per piece of gp->max_tokens, plus one) beside
+ * what every running job may still take, so a block is always free for a
+ * running job's next piece and none is preempted (tests/dst/engine.c I11).
+ * DAVROS_DST_INJECT_BUG 14 admits as estimate in reserve runs.
+ *
  * The GPU fence path (2026-11-19, libxtc 2.2.0): in the runs that fence
  * (fake_core_fence_on, drawn per run by tests/dst/engine.c) and when the
  * engine allows it (may_fence), the last part's stage is left in flight,
@@ -82,6 +89,7 @@ typedef struct { BatchCoreJob *job; int emitted, held; unsigned long long admit_
 #  define DAVROS_DST_INJECT_BUG 0
 #endif
 #define FAKE_BUG_PREEMPT_DROPS 7   /* a preempted job is never queued again */
+#define FAKE_BUG_RESERVE_AS_ESTIMATE 14   /* --admission reserve admits as estimate */
 
 typedef struct {
     int        stage;         /* next part to begin; n_parts = at the boundary */
@@ -108,6 +116,7 @@ struct BatchCore {
     BatchCoreJob    *pend_head, *pend_tail, *done_head;
     atomic_int       n_waiting, n_active;
     int              pool, pool_free;  /* blocks; pool 0: no paged KV */
+    int              reserve;          /* --admission reserve */
     unsigned long long seq;
     long long        preemptions;
     DeviceWorker    *dev[FAKE_MAX_PARTS];   /* its engine's devices (fake_core_bind) */
@@ -131,6 +140,8 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w, Run
     if (!bc) return NULL;
     bc->n_slots = opt && opt->n_slots > 0 && opt->n_slots <= FAKE_SLOTS ? opt->n_slots : FAKE_SLOTS;
     bc->pool = bc->pool_free = opt && opt->kv_budget_tokens > 0 ? (int)opt->kv_budget_tokens : 0;
+    bc->reserve = opt && opt->admission == BATCH_CORE_ADMIT_RESERVE &&
+                  DAVROS_DST_INJECT_BUG != FAKE_BUG_RESERVE_AS_ESTIMATE;
     bc->n_parts = opt && opt->n_parts >= 2 && opt->n_parts <= FAKE_MAX_PARTS ? opt->n_parts : 2;
     bc->n_groups = opt && opt->groups >= 2 && opt->groups <= bc->n_parts ? opt->groups : 2;
     for (int p = 0; p < bc->n_parts; p++) {
@@ -241,6 +252,26 @@ static int fewest(const BatchCore *bc) {
     return to;
 }
 
+/* Blocks job j's pieces take at their end: one per piece but the last,
+ * plus one (take_block's emitted + 2 before the last piece). */
+static int blocks_at_end(const BatchCoreJob *j) {
+    int target = j->gp && j->gp->max_tokens > 0 ? j->gp->max_tokens : 1;
+    return target + 1;
+}
+
+/* Whether job j, which needs `need` blocks to start, may start now:
+ * estimate, its start plus one spoken for per running job; reserve, its
+ * end beside every running job's end. */
+static int admit_fits(const BatchCore *bc, const BatchCoreJob *j, int need) {
+    if (!bc->reserve) return need + atomic_load(&bc->n_active) <= bc->pool_free;
+    int spoken = 0;
+    for (int k = 0; k < bc->n_slots; k++) {
+        const FakeSlot *s = &bc->slot[k];
+        if (s->job) spoken += blocks_at_end(s->job) - s->held;
+    }
+    return blocks_at_end(j) + spoken <= bc->pool_free;
+}
+
 /* The boundary of group g: finish its done jobs, then admit waiting ones
  * (each into the group with the fewest jobs). Returns g's job count. */
 static int boundary(BatchCore *bc, int g) {
@@ -274,7 +305,7 @@ static int boundary(BatchCore *bc, int g) {
         BatchCoreJob *j = bc->pend_head;
         /* A resumed job's emitted pieces live in its session's step. */
         int emitted = j->prepared == 2 ? j->g.step : 0, need = emitted + 1;
-        if (bc->pool && need + atomic_load(&bc->n_active) > bc->pool_free && atomic_load(&bc->n_active) > 0)
+        if (bc->pool && !admit_fits(bc, j, need) && atomic_load(&bc->n_active) > 0)
             break;   /* wait for blocks */
         bc->pend_head = j->next;
         if (!bc->pend_head) bc->pend_tail = NULL;
@@ -486,5 +517,13 @@ long long batch_core_started(const BatchCore *bc, int g) { return bc ? bc->grp[g
 long long batch_core_kv_committed(const BatchCore *bc) { return bc ? bc->pool - bc->pool_free : 0; }
 long long batch_core_preemptions(const BatchCore *bc) { return bc ? bc->preemptions : 0; }
 long long batch_core_kv_budget(const BatchCore *bc) { (void)bc; return 0; }
+int batch_core_paged(const MoEConfig *mc, const BatchCoreOptions *opt) { (void)mc; return opt && !opt->n_parts; }
+int batch_core_admission(const BatchCore *bc) {
+    return bc && bc->reserve ? BATCH_CORE_ADMIT_RESERVE : BATCH_CORE_ADMIT_ESTIMATE;
+}
+const char *batch_core_admission_refusal(const MoEConfig *mc, const BatchCoreOptions *opt) {
+    (void)mc; (void)opt;
+    return NULL;
+}
 
 

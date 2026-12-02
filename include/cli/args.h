@@ -185,6 +185,7 @@ typedef struct {
     int    parallel;           /* --parallel <N>: chat requests served at once (1) */
     int    parallel_batch;     /* --max-batched-tokens (--parallel-batch) <N>: rows per batched pass (128) */
     int    max_seqs;           /* --max-seqs <N>: sequences per batched pass (0 = all running) */
+    int    admission;          /* --admission estimate|reserve: BATCH_CORE_ADMIT_*; -1 unset */
     int    engines;            /* --engines <N>: engines, each its own device thread, pool and KV (1) */
     int    engine_threads;     /* --engine-threads <N>: pool threads per engine (0 = --threads / N) */
     int    best_of;            /* --best-of <N>: candidates, keep most likely (1) */

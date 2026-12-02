@@ -26,6 +26,11 @@
  * request must be the one preempted (its row taken back out of the step),
  * never the older one; both texts equal each request run alone.
  *
+ * --admission reserve (2026-12-02): the eight on the same tight pool start
+ * only as the pool holds each one's prompt and max_tokens; none is
+ * preempted and the text is unchanged. Estimate on a recurrent model's
+ * contiguous slots is refused by name.
+ *
  * A preempted request waits ahead of one already staged (review F2): A
  * and B (100-token prompts, 40 tokens each) hold 14 of 16 blocks when C
  * (a 120-token prompt) comes, so C waits staged; at position 128 A's next
@@ -124,7 +129,7 @@ static int run(BatchCore *bc, int use_cache, int alone, char text[N][2048]) {
     return finished;
 }
 
-static int g_rows = 32, g_max_seqs;
+static int g_rows = 32, g_max_seqs, g_admission;
 static const LoadedModel *g_draft;   /* the draft model of the next core(), or NULL */
 
 static BatchCore *core(long long budget) {
@@ -135,6 +140,7 @@ static BatchCore *core(long long budget) {
     memset(&o, 0, sizeof(o));
     o.n_slots = N; o.max_batch_rows = g_rows; o.groups = 1; o.kv_budget_tokens = budget;
     o.max_seqs = g_max_seqs;
+    o.admission = g_admission;
     o.spec_tokens = 4;
     if (g_draft) { o.draft_cfg = &g_draft->config; o.draft_w = &g_draft->weights; o.draft_mc = &g_draft->moe_config; }
     return batch_core_create(&M.config, &M.weights, M.state, &pc, NULL, &M.moe_config, &T, TP, &o);
@@ -406,6 +412,41 @@ int main(void) {
                                     : "text with preemption == text alone (full recompute)");
         TEST_ASSERT_EQ(batch_core_kv_committed(bc), 0, "every block back in the pool");
         batch_core_destroy(bc);
+    }
+    /* ROADMAP 3.6, --admission reserve: on the same pool a request starts
+     * only when the pool holds its prompt and max_tokens beside every
+     * running request's end, so none is preempted; the text is unchanged
+     * and every request finishes. */
+    g_admission = BATCH_CORE_ADMIT_RESERVE;
+    bc = core(CTX);
+    TEST_ASSERT(bc != NULL, "core with --admission reserve");
+    if (bc) {
+        TEST_ASSERT_EQ(batch_core_admission(bc), BATCH_CORE_ADMIT_RESERVE, "reserve in effect");
+        TEST_ASSERT_EQ(run(bc, 1, 0, got), N, "reserve: every request finishes");
+        TEST_ASSERT_EQ(batch_core_preemptions(bc), 0, "reserve: no request was preempted");
+        int same = 1;
+        for (int i = 0; i < N; i++) same &= strcmp(ref[i], got[i]) == 0;
+        TEST_ASSERT(same, "reserve: text == text alone");
+        TEST_ASSERT_EQ(batch_core_kv_committed(bc), 0, "reserve: every block back in the pool");
+        batch_core_destroy(bc);
+    }
+    g_admission = BATCH_CORE_ADMIT_ESTIMATE;
+    /* Estimate on contiguous slots is refused by name; reserve is not. */
+    {
+        BatchCoreOptions o;
+        memset(&o, 0, sizeof(o));
+        MoEConfig ssm;
+        memset(&ssm, 0, sizeof(ssm));
+        ssm.is_ssm = 1;
+        o.admission = BATCH_CORE_ADMIT_ESTIMATE;
+        const char *why = batch_core_admission_refusal(&ssm, &o);
+        TEST_ASSERT(why && strstr(why, "recurrent") && strstr(why, "reserve"),
+                    "estimate on a recurrent model is refused with the reason");
+        TEST_ASSERT(batch_core_admission_refusal(&M.moe_config, &o) == NULL,
+                    "estimate on a paged model is accepted");
+        o.admission = BATCH_CORE_ADMIT_RESERVE;
+        TEST_ASSERT(batch_core_admission_refusal(&ssm, &o) == NULL,
+                    "reserve on a recurrent model is accepted");
     }
     /* ROADMAP 3.6: --max-batched-tokens 8 and --max-seqs 3 bound every
      * step, and the text is still each request's alone. */

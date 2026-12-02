@@ -61,6 +61,8 @@
  *      progress (engine_job_progress, as generate_ex does after a forward
  *      pass), so a 30-piece job runs 9 s while each step stays under the
  *      limit. Planted bug 13 (the watchdog times the whole job) breaks it.
+ *   I11 a paged run with --admission reserve preempted no job (the paged
+ *      runs, below).
  *
  * The GPU fence path (2026-11-19, libxtc 2.2.0): the engine runs as in the
  * server with a loop for its fence waiter (EngineShared.loop), so in about
@@ -80,7 +82,11 @@
  * Paged KV (2026-11-17, ROADMAP 3.3c): in about half the runs the fake core
  * has 8 slots and a block pool sized for 3 of 8 batched requests at their
  * longest, so running requests are preempted and resumed; I1, I3 and I8
- * must still hold (every admitted job finishes, with all its pieces).
+ * must still hold (every admitted job finishes, with all its pieces). Half
+ * of the paged runs admit with --admission reserve (2026-12-02, ROADMAP
+ * 3.6): a job starts only when the pool holds it at its end beside every
+ * running job's end, so I11 requires no preemption in them, and I1, I3
+ * and I8 hold there too.
  * I4 compares the engine's grant order (EngineJob.grant_seq) with its
  * admission order (EngineJob.admit_seq, the same sequence). It used to
  * compare the order the requests received
@@ -461,6 +467,7 @@ static void coordinator_main(void *arg) {
 typedef struct { int ok; uint64_t fp; char why[160]; } RunResult;
 
 static long long g_preemptions, g_device_jobs;
+static int g_reserve_runs;
 static int g_paged_runs, g_fenced_runs, g_two_engine_runs;
 static int g_shape_runs[MAX_DEV + 1][MAX_DEV + 1];   /* runs per (parts, groups) */
 
@@ -545,6 +552,7 @@ static RunResult run_one(uint64_t seed) {
     /* Paged runs (half): 8 slots, mostly batched requests of 16-30 pieces,
      * a pool for 3 of them at their longest. */
     int paged = (int)draw(2);
+    int reserve = paged && draw(2);
     for (int i = 0; i < g_n_req; i++) {
         Req *r = &g_req[i];
         r->idx = i;
@@ -569,6 +577,7 @@ static RunResult run_one(uint64_t seed) {
     BatchCoreOptions bo;
     memset(&bo, 0, sizeof(bo));
     if (paged) { E[0].capacity = 8; bo.kv_budget_tokens = 3 * 31; }
+    bo.admission = reserve ? BATCH_CORE_ADMIT_RESERVE : BATCH_CORE_ADMIT_ESTIMATE;
     bo.n_slots = E[0].capacity;
     bo.n_parts = g_n_dev;
     bo.groups = g_n_grp;
@@ -707,6 +716,12 @@ static RunResult run_one(uint64_t seed) {
                  atomic_load(&fake_core_violations));
         goto out;
     }
+    for (int k = 0; reserve && k < g_n_eng; k++)
+        if (batch_core_preemptions(E[k].core) != 0) {
+            snprintf(res.why, sizeof(res.why), "I11: engine %d preempted %lld jobs with --admission "
+                     "reserve", k, batch_core_preemptions(E[k].core));
+            goto out;
+        }
     for (int k = 0; k < g_n_eng; k++)
         if (atomic_load(&E[k].in_use) != 0 || atomic_load(&E[k].waiting) != 0) {
             snprintf(res.why, sizeof(res.why), "I3: engine %d in_use %d waiting %d at the end", k,
@@ -749,6 +764,7 @@ out:
     g_watchdog_runs += g_watchdog;
     for (int k = 0; k < g_n_eng; k++) g_preemptions += batch_core_preemptions(E[k].core);
     g_paged_runs += bo.kv_budget_tokens > 0;
+    g_reserve_runs += reserve;
     g_fenced_runs += fake_core_fence_on;
     g_device_jobs += g_dev_submitted;
     for (int k = 0; k < g_n_eng; k++) {
@@ -785,7 +801,7 @@ int main(int argc, char **argv) {
         if (a.fp != last) distinct++;
         last = a.fp;
     }
-    printf("=== %d seeds passed (I1-I10 hold, replays identical), %d distinct schedules ===\n", n,
+    printf("=== %d seeds passed (I1-I11 hold, replays identical), %d distinct schedules ===\n", n,
            distinct);
     printf("  device workers (cpu0, gpu0 threads): %lld jobs\n", g_device_jobs);
     printf("  GPU fence path: %d of %d runs fenced, %lld stages in flight, %lld fence waiters killed\n",
@@ -798,7 +814,8 @@ int main(int argc, char **argv) {
     printf("\n");
     printf("  hang watchdog: %d of %d runs with step_timeout_s 1 and 300 ms exclusive pieces\n",
            g_watchdog_runs, n);
-    printf("  paged KV: %d runs with a pool for 3 of 8 requests, %lld preemptions\n", g_paged_runs, g_preemptions);
+    printf("  paged KV: %d runs with a pool for 3 of 8 requests (%d with --admission reserve), "
+           "%lld preemptions\n", g_paged_runs, g_reserve_runs, g_preemptions);
     for (int k = 0; k < N_SITES; k++)
         printf("  buggify %-24s reached %d times, taken %d\n", SITES[k], g_site_reached[k], g_site_taken[k]);
     return 0;

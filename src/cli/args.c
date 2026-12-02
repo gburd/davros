@@ -5,6 +5,7 @@
 #include "api/chat_compile.h"
 #include "reasoning/best_of.h"
 #include "api/server_config.h"
+#include "engine/batch_core.h"   /* BATCH_CORE_ADMIT_* */
 #include "update/update_check.h"
 #include "math/rope.h"
 #include "distributed/dist_plan.h"
@@ -328,6 +329,13 @@ void print_usage(const char *prog_name) {
            PLACEMENT_SPLIT_ROWS_MAX);
     printf("  --max-seqs <N>      Requests that get tokens in one batched pass, at most;\n");
     printf("                      oldest first, the others wait (default: 0 = all of --parallel)\n");
+    printf("  --admission <mode>  When a --parallel request starts: estimate (the default)\n");
+    printf("                      once the KV pool holds its prompt, growing as it generates;\n");
+    printf("                      the newest is recomputed later if the pool runs out.\n");
+    printf("                      reserve: only once the pool also holds its max_tokens beside\n");
+    printf("                      what the running requests may grow to; none is recomputed.\n");
+    printf("                      MLA, Qwen3.5, Mamba and Nemotron-H models and --device parts\n");
+    printf("                      keep contiguous KV and always reserve (estimate is refused)\n");
     printf("  --engines <N>       Run N engines, each with its own scheduler, device thread,\n");
     printf("                      SIMD pool and 1/N of the KV budget, restarted on its own; a\n");
     printf("                      request goes to the engine its first user message hashes to\n");
@@ -686,6 +694,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->parallel = 1;
     args->parallel_batch = 0;   /* unset: 128, or 256 with a GPU device (main.c) */
     args->max_seqs = 0;
+    args->admission = -1;   /* unset: estimate where the KV is paged */
     args->engines = 1;
     args->engine_threads = 0;
     args->best_of_max = BEST_OF_MAX_DEFAULT;
@@ -1067,6 +1076,14 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->engine_threads = atoi(argv[++i]);
             if (args->engine_threads < 0 || args->engine_threads > 1024) {
                 fprintf(stderr, "Error: --engine-threads must be 0..1024\n");
+                return TN_ERR_INVALID_CONFIG;
+            }
+        } else if (strcmp(argv[i], "--admission") == 0 && i + 1 < argc) {
+            const char *mode = argv[++i];
+            if (strcmp(mode, "estimate") == 0) args->admission = BATCH_CORE_ADMIT_ESTIMATE;
+            else if (strcmp(mode, "reserve") == 0) args->admission = BATCH_CORE_ADMIT_RESERVE;
+            else {
+                fprintf(stderr, "Error: --admission must be one of: estimate, reserve\n");
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--max-seqs") == 0 && i + 1 < argc) {

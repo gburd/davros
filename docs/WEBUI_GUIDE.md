@@ -416,6 +416,12 @@ so on one socket a single engine with all the threads is faster. The supervisor'
 budget (5 a minute) covers every engine together. The requests share one pool of 16-token KV blocks sized by `--kv-ram-fraction`; a prompt
 reuses the blocks it shares with any earlier request, and when the pool runs out the most recently
 started request is paused and recomputed later (`davros_preemptions_total` in `/metrics`).
+`--admission reserve` starts a request only once the pool also holds its `max_tokens` beside
+what the running requests may still grow to, so none is ever paused, at the cost of starting
+fewer at once (the default, `estimate`, starts one once its prompt fits). MLA, Qwen3.5, Mamba
+and Nemotron-H models and `--device` parts keep a whole context per request and always reserve;
+`--admission estimate` is refused for them. `/v1/config` reports the mode under
+`features.parallel.admission`.
 With a GPU `--device` (`--spec auto`, the default) or `--spec ngram`, each request also drafts
 a few tokens from its own text and keeps those the model would have chosen: same text, faster
 when the reply repeats the prompt (code edits, quoting). `--draft-model PATH` drafts with a

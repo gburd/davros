@@ -4,12 +4,14 @@
 # byte-for-byte the text a sequential server gives, that a whole-engine
 # request (best_of) waits its turn among them, that the cancel endpoint
 # stops only the request it names, that /v1/config and /metrics publish the
-# slots, that --spec ngram gives the same text, that a model the batched
-# forward cannot run falls back to sequential with a reason, and that
+# slots, that --spec ngram gives the same text, that a model whose slots
+# keep contiguous KV refuses --admission estimate and serves with reserve,
+# that --admission reserve on a tight pool preempts nothing, and that
 # --engines 2 serves the same text from both engines and keeps a repeated
 # prompt on the engine that cached it.
 #
-# Usage: tests/e2e_parallel.sh <dense-model.gguf> [recurrent-model.gguf]
+# Usage: tests/e2e_parallel.sh <dense-model.gguf> [contiguous-slot-model.gguf]
+# (the second: an MLA, Qwen3.5, Mamba or Nemotron-H file, for the --admission checks)
 # Requires real downloaded models; not part of `make test`.
 # E2E_PARALLEL_ARGS: extra flags for the parallel server only, e.g.
 # "--device vulkan" (the sequential reference stays on the CPU, so the GPU
@@ -17,7 +19,7 @@
 # activation rounding). E2E_PARALLEL_N: concurrent requests (default 4).
 set -u
 
-MODEL="${1:?usage: e2e_parallel.sh <dense-model.gguf> [recurrent-model.gguf]}"
+MODEL="${1:?usage: e2e_parallel.sh <dense-model.gguf> [contiguous-slot-model.gguf]}"
 FALLBACK_MODEL="${2:-}"
 BIN="./davros"
 PORT="${E2E_PORT:-8099}"
@@ -189,6 +191,11 @@ run_all() {   # tag ref n [extra json]: n concurrent requests -> $TMP/<tag>$i.js
     echo "$ok $same"
 }
 LONG=',"ignore_eos":true,"max_tokens":120'
+admission() {   # the --admission /v1/config reports
+    curl -s "http://127.0.0.1:$PORT/v1/config" |
+        python3 -c 'import json, sys
+print(json.load(sys.stdin)["features"]["parallel"]["admission"])'
+}
 if [ "${paged:-0}" -gt 0 ]; then
 start_server "$MODEL" --ctx-size 256 || exit 1
 for i in $(seq 1 8); do
@@ -199,10 +206,24 @@ stop_server
 start_server "$MODEL" --parallel 8 --queue-size 8 --ctx-size 256 --kv-ram-fraction 0.00001 || exit 1
 res=$(run_all pre lseq 8 "$LONG")
 pre=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_preemptions_total /{print $2}')
-if [ "$res" = "1 1" ] && [ "${pre:-0}" -gt 0 ]; then
-    pass "a pool for one context answers 8 requests with the sequential text ($pre preemptions)"
+adm=$(admission)
+if [ "$res" = "1 1" ] && [ "${pre:-0}" -gt 0 ] && [ "$adm" = "estimate" ]; then
+    pass "a pool for one context: 8 requests, the sequential text ($pre preemptions, $adm)"
 else
-    fail "small pool: all 200 and same text '$res', preemptions ${pre:-none}"
+    fail "small pool: all 200 and same text '$res', preemptions ${pre:-none}, $adm (want estimate)"
+fi
+stop_server
+# --admission reserve (ROADMAP 3.6): the same pool, a request starts only
+# once its max_tokens fit too; none is preempted, every one gets its text.
+start_server "$MODEL" --parallel 8 --queue-size 8 --ctx-size 256 --kv-ram-fraction 0.00001 \
+    --admission reserve || exit 1
+res=$(run_all res lseq 8 "$LONG")
+pre=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_preemptions_total /{print $2}')
+adm=$(admission)
+if [ "$res" = "1 1" ] && [ "${pre:-x}" = "0" ] && [ "$adm" = "reserve" ]; then
+    pass "--admission reserve: the same pool, 8 requests, the sequential text, 0 preemptions"
+else
+    fail "--admission reserve: all 200 and same text '$res', preemptions ${pre:-none}, $adm"
 fi
 stop_server
 start_server "$MODEL" --parallel "$N" --queue-size 8 --max-batched-tokens 16 --max-seqs 3 || exit 1
@@ -446,12 +467,28 @@ else
     echo "  (skipped: --engines 2 KV refusal needs /proc/meminfo)"
 fi
 
-# --- Fallback: a model the batched forward cannot run stays sequential. ---
+# --- A model whose batched slots keep contiguous KV (MLA, Qwen3.5, Mamba,
+# Nemotron-H): it refuses --admission estimate by name, and serves --parallel
+# batched with reserve in effect and no block pool. ---
 if [ -n "$FALLBACK_MODEL" ]; then
+    timeout 120 $BIN --model "$FALLBACK_MODEL" --port "$PORT" --server --web-ui off --parallel $N \
+        --admission estimate > "$TMP/adm.log" 2>&1
+    rc=$?
+    if [ "$rc" != 0 ] && [ "$rc" != 124 ] && grep -q "use --admission reserve" "$TMP/adm.log"; then
+        pass "--admission estimate on a model with contiguous slots is refused at start (exit $rc)"
+    else
+        fail "--admission estimate on the fallback model: exit $rc; $(tail -1 "$TMP/adm.log")"
+    fi
     start_server "$FALLBACK_MODEL" --parallel $N || exit 1
-    out=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; p=json.load(sys.stdin)["features"]["parallel"]; print(p["slots"], p["requested"], bool(p["note"]))')
-    [ "$out" = "1 $N True" ] && pass "unsupported model: 1 slot, requested $N, reason published" \
-                             || fail "unsupported model fallback: got '$out'"
+    out=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c '
+import json, sys
+p = json.load(sys.stdin)["features"]["parallel"]
+print(p["slots"], p["admission"], p["kv_block_tokens"])')
+    if [ "$out" = "$N reserve 0" ]; then
+        pass "contiguous-slot model: $N slots, admission reserve, no block pool"
+    else
+        fail "contiguous-slot model: slots, admission, kv_block_tokens '$out' (want $N reserve 0)"
+    fi
     stop_server
 fi
 

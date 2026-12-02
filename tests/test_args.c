@@ -6,6 +6,7 @@
 #include "test_harness.h"
 #include "cli/args.h"
 #include "api/server_config.h"
+#include "engine/batch_core.h"
 #include "core/log.h"
 #include <string.h>
 
@@ -76,6 +77,14 @@ static void test_max_batched_tokens_and_max_seqs(void) {
                 "--max-batched-tokens 64 --max-seqs 4");
     TEST_ASSERT_EQ(parse_args(&args, 5, a2), TN_ERR_INVALID_CONFIG, "--max-batched-tokens 0 is rejected");
     TEST_ASSERT_EQ(parse_args(&args, 5, a3), TN_ERR_INVALID_CONFIG, "--max-seqs -1 is rejected");
+    /* --admission (ROADMAP 3.6): unset is -1 (estimate where the KV is
+     * paged); estimate and reserve parse; anything else is refused. */
+    char *a7[] = {"prog", "--model", "m.gguf", "--admission", "reserve"};
+    char *a8[] = {"prog", "--model", "m.gguf", "--admission", "evict"};
+    TEST_ASSERT(parse_args(&args, 3, a0) == TN_OK && args.admission == -1, "--admission unset");
+    TEST_ASSERT(parse_args(&args, 5, a7) == TN_OK && args.admission == BATCH_CORE_ADMIT_RESERVE,
+                "--admission reserve");
+    TEST_ASSERT_EQ(parse_args(&args, 5, a8), TN_ERR_INVALID_CONFIG, "--admission evict is rejected");
 }
 
 /* --log-level: info by default, the four names, anything else refused. */

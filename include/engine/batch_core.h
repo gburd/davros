@@ -115,6 +115,14 @@ typedef struct {
      * --max-seqs, ROADMAP 3.6), oldest first as every step: decode rows,
      * then prompt chunks, up to max_batch_rows rows. */
     int        max_seqs;
+    /* Admission (--admission, ROADMAP 3.6). BATCH_CORE_ADMIT_ESTIMATE: a
+     * paged job starts once the pool has blocks for its prompt and grows
+     * block by block; when a block runs out the newest running job is
+     * preempted. BATCH_CORE_ADMIT_RESERVE: a job starts only when the pool
+     * holds its prompt plus max_tokens beside what every running job may
+     * still grow to, so no job is ever preempted (slower to admit, never
+     * recomputed). Contiguous slots reserve whatever this says. */
+    int        admission;
     /* Speculative decoding (ROADMAP 3.7, --spec-tokens): the most draft
      * rows a job may add after its decode row in one step (its
      * GenerationParams.spec_tokens, up to this). Each step drafts as
@@ -141,6 +149,8 @@ typedef struct {
     DvPart             *prefill_part;
     int                 prefill_min_rows, prefill_max_rows;
 } BatchCoreOptions;
+
+enum { BATCH_CORE_ADMIT_ESTIMATE = 0, BATCH_CORE_ADMIT_RESERVE = 1 };
 
 /* The most groups a core runs (BatchCoreOptions.groups, routes): one per
  * part of a model (api_server.h API_MAX_PARTS). */
@@ -292,5 +302,19 @@ int batch_core_kv_block(const BatchCore *bc);
  * a request's trace counts the steps of the core its choices run on; 0
  * for no core. Fixed at create. */
 unsigned batch_core_trace_id(const BatchCore *bc);
+
+/* 1 when the core runs paged KV, so --admission estimate applies (0: its
+ * slots keep contiguous KV and always reserve). Decided from the model and
+ * the options alone, before a core exists. */
+int batch_core_paged(const MoEConfig *mc, const BatchCoreOptions *opt);
+
+/* The admission mode in effect (BatchCoreOptions.admission; contiguous
+ * slots: BATCH_CORE_ADMIT_RESERVE). */
+int batch_core_admission(const BatchCore *bc);
+
+/* Why opt->admission cannot run for this model and options (estimate on
+ * slots that keep contiguous KV: they cannot be preempted), or NULL when
+ * it can. The text names what keeps the slots contiguous. */
+const char *batch_core_admission_refusal(const MoEConfig *mc, const BatchCoreOptions *opt);
 
 #endif /* DAVROS_ENGINE_BATCH_CORE_H */
