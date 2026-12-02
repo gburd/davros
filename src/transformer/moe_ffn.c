@@ -407,6 +407,21 @@ static int rows_weight_before_ffn(float *out, const float *x, int n_rows,
 
 int moe_ffn_forward_rows(SpecBatchScratch *sb, int n_rows, const TransformerWeights *w,
                          const Config *cfg, const MoEConfig *mc, int layer, ThreadPool *tp) {
+    return moe_ffn_forward_rows_partial(sb, n_rows, w, cfg, mc, layer, tp, NULL, NULL, NULL);
+}
+
+int moe_ffn_rows_partial_ok(const TransformerWeights *w, const Config *cfg, const MoEConfig *mc,
+                            int layer) {
+    TnMoEExpertJob *experts = (TnMoEExpertJob *)malloc((size_t)(mc->num_experts + 1) *
+                                                       sizeof(TnMoEExpertJob));
+    int ok = experts && rows_expert_table(experts, w, cfg, mc, layer) > 0;
+    free(experts);
+    return ok;
+}
+
+int moe_ffn_forward_rows_partial(SpecBatchScratch *sb, int n_rows, const TransformerWeights *w,
+                                 const Config *cfg, const MoEConfig *mc, int layer, ThreadPool *tp,
+                                 const unsigned char *skip, int *picks, float *weights) {
     const int dim = cfg->dim, ne = mc->num_experts, top_k = mc->num_experts_per_tok;
     if (n_rows <= 0 || ne <= 0 || ne > MOE_MAX_EXPERTS || top_k <= 0 || top_k > ne) return -1;
 
@@ -451,7 +466,16 @@ int moe_ffn_forward_rows(SpecBatchScratch *sb, int n_rows, const TransformerWeig
         moe_router_select(logits + (size_t)k * ne, pk, wk, ne, top_k, &ropts);
         pk[top_k] = shared ? ne : -1;   /* the shared expert, last as in moe_fused_try */
         wk[top_k] = shared ? shared_expert_weight(w, layer, sb->xb + (size_t)k * dim, dim) : 1.0f;
-        for (int i = 0; i < top_k; i++) if (pk[i] >= 0 && pk[i] < ne) used[pk[i]] = 1;
+        for (int i = 0; i < top_k; i++) {
+            if (picks) {
+                picks[(size_t)k * top_k + i] = pk[i];
+                weights[(size_t)k * top_k + i] = wk[i];
+            }
+            /* An expert the caller runs elsewhere: out of range here, so
+             * the experts below skip it (moe_experts_forward_rows). */
+            if (skip && pk[i] >= 0 && pk[i] < ne && skip[pk[i]]) pk[i] = -1 - pk[i];
+            if (pk[i] >= 0 && pk[i] < ne) used[pk[i]] = 1;
+        }
     }
     if (t_step) tn_step_timing_add(TN_STEP_15_MOE_ROUTING, tn_step_timing_now_ns() - t_step);
 
@@ -492,6 +516,7 @@ int moe_ffn_forward_rows(SpecBatchScratch *sb, int n_rows, const TransformerWeig
     for (int k = 0; k < n_rows; k++)
         for (int i = 0; i < top_k; i++) {
             int e = pick[(size_t)k * n_pick + i];
+            if (e < 0) e = -1 - e;   /* a skipped pick still counts as a hit */
             if (e >= 0 && e < ne) count_expert_hit(layer, e);
         }
     if (t_step) tn_step_timing_add(TN_STEP_16_MOE_ROUTED, tn_step_timing_now_ns() - t_step);

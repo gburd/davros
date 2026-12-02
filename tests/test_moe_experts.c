@@ -462,6 +462,62 @@ static int check_rows(RowsModel *m, int n, ThreadPool *tp, unsigned long long *r
     return distinct;
 }
 
+/* moe_ffn_forward_rows_partial (the GPU's hot-expert cache): with nothing
+ * skipped, the bits of moe_ffn_forward_rows and the router's picks; with
+ * one expert skipped, each row's result less the full one is that
+ * expert's weighted output alone (the rows that did not pick it are
+ * unchanged), within float rounding of the pick order. */
+static void test_rows_partial(void) {
+    unsigned long long r; rng_seed(&r, 317);
+    ThreadPool *tp = threadpool_create(3);
+    RowsModel m;
+    rows_model_build(&m, 1, 0, &r);
+    enum { N = 6 };
+    SpecBatchScratch a, b;
+    float *x0 = (float *)malloc(sizeof(float) * N * DIM);
+    int pick[N * TOPK], pick2[N * TOPK];
+    float wgt[N * TOPK], wgt2[N * TOPK];
+    unsigned char none[NEXP] = { 0 }, skip[NEXP] = { 0 };
+    int ok = spec_batch_scratch_alloc(&a, &m.cfg, N) == TN_OK &&
+             spec_batch_scratch_alloc(&b, &m.cfg, N) == TN_OK && x0;
+    for (int i = 0; ok && i < N * DIM; i++) x0[i] = rng_float(&r) * 2.0f - 1.0f;
+    if (ok) {
+        memcpy(a.x, x0, sizeof(float) * N * DIM);
+        memcpy(b.x, x0, sizeof(float) * N * DIM);
+        ok = moe_ffn_forward_rows(&a, N, &m.w, &m.cfg, &m.mc, 0, tp) == 0 &&
+             moe_ffn_forward_rows_partial(&b, N, &m.w, &m.cfg, &m.mc, 0, tp, none, pick, wgt) == 0;
+    }
+    TEST_ASSERT(ok && memcmp(a.x, b.x, sizeof(float) * N * DIM) == 0,
+                "nothing skipped: the bits of moe_ffn_forward_rows");
+    /* The expert row 0 picked first: skip it. */
+    int e = ok ? pick[0] : 0, with = 0;
+    skip[e] = 1;
+    memcpy(b.x, x0, sizeof(float) * N * DIM);
+    ok = ok && moe_ffn_forward_rows_partial(&b, N, &m.w, &m.cfg, &m.mc, 0, tp, skip, pick2,
+                                            wgt2) == 0;
+    TEST_ASSERT(ok && memcmp(pick, pick2, sizeof(pick)) == 0 && memcmp(wgt, wgt2, sizeof(wgt)) == 0,
+                "a skip does not change the picks or weights reported");
+    double worst_off = 0, gap_on = 0;
+    for (int k = 0; ok && k < N; k++) {
+        int picked = 0;
+        for (int i = 0; i < TOPK; i++) picked |= pick[k * TOPK + i] == e;
+        with += picked;
+        double d = 0;
+        for (int j = 0; j < DIM; j++) d += fabs((double)a.x[k * DIM + j] - b.x[k * DIM + j]);
+        if (picked) gap_on += d;
+        else if (d > worst_off) worst_off = d;
+    }
+    printf("  expert %d skipped: %d of %d rows picked it; their sum moved %.3g, the others %.3g\n",
+           e, with, N, gap_on, worst_off);
+    TEST_ASSERT(ok && worst_off == 0 && gap_on > 0,
+                "a skipped expert changes exactly the rows that picked it");
+    spec_batch_scratch_free(&a);
+    spec_batch_scratch_free(&b);
+    free(x0);
+    rows_model_free(&m);
+    threadpool_destroy(tp);
+}
+
 /* GPT-OSS experts: MXFP4 gate/up/down with biases and the clamped SwiGLU,
  * one row and three rows, against an F32 reference of the dequantized
  * weights (llama.cpp's graph: up/gate + bias, swiglu_oai, down + bias, times
@@ -821,6 +877,7 @@ int main(void) {
     RUN_TEST(test_fused_matches_legacy);
     RUN_TEST(test_router_opts);
     RUN_TEST(test_ffn_rows_match_single);
+    RUN_TEST(test_rows_partial);
     RUN_TEST(test_gpt_oss_experts);
     RUN_TEST(test_kq_experts);
     RUN_TEST(test_float_experts);

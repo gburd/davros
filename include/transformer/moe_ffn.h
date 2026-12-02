@@ -34,6 +34,27 @@ TernaryError moe_ffn_forward(RunState              *s,
 int moe_ffn_forward_rows(SpecBatchScratch *sb, int n_rows, const TransformerWeights *w,
                          const Config *cfg, const MoEConfig *mc, int layer, ThreadPool *tp);
 
+/*
+ * moe_ffn_forward_rows for a MoE split whose device runs some experts (the
+ * GPU's hot-expert cache, ROADMAP 5.4): routes every row as the host
+ * does, but runs only the picks whose expert e has skip[e] == 0 (skip
+ * NULL: every pick), so x gets the residual plus those picks' sum; the
+ * device adds the rest. picks and weights (NULL: not wanted) get every
+ * row's top_k picks and their weights, [n_rows][top_k] in pick order.
+ * A skipped pick counts as a hit (moe_expert_tracking). The shared expert,
+ * where there is one, runs here. Same returns as moe_ffn_forward_rows.
+ */
+int moe_ffn_forward_rows_partial(SpecBatchScratch *sb, int n_rows, const TransformerWeights *w,
+                                 const Config *cfg, const MoEConfig *mc, int layer, ThreadPool *tp,
+                                 const unsigned char *skip, int *picks, float *weights);
+
+/* 1 when moe_ffn_forward_rows_partial runs layer (the batched rows path,
+ * the only one that reports picks), 0 when the layer has no fused kernels
+ * (DAVROS_MOE_FUSED=0, an expert or shared-expert type without one) and
+ * would fall back to rows one at a time. */
+int moe_ffn_rows_partial_ok(const TransformerWeights *w, const Config *cfg, const MoEConfig *mc,
+                            int layer);
+
 /* 0 when DAVROS_MOE_FUSED=0 turns the fused expert kernels off (the
  * per-expert loops run instead), else 1. Read once. */
 int moe_fused_enabled(void);

@@ -2,6 +2,7 @@
  * engine/host_ffn.c: see engine/host_ffn.h.
  */
 #include "engine/host_ffn.h"
+#include "transformer/moe_ffn.h"
 
 #include "core/log.h"
 #include "transformer/ffn.h"
@@ -22,6 +23,31 @@ static int host_ffn_run(void *ud, int layer, float *x, int n) {
     TernaryError e = ffn_forward_batch(&h->rs, &h->sb, h->w, h->cfg, h->mc, layer, n, h->tp);
     if (e != TN_OK) {
         DLOG_ERROR("[moe-split] the host FFN of layer {} failed: {}", layer, tn_error_str(e));
+        return -1;
+    }
+    memcpy(x, h->sb.x, bytes);
+    h->calls++;
+    h->secs += (double)(xtc_clock_mono() - t0) * 1e-9;
+    return 0;
+}
+
+/* DvHostFfn.run_partial: host_ffn_run, leaving the experts with on_dev
+ * set to the device and reporting every row's picks. Only the batched
+ * rows path reports picks, so a layer it refuses (an expert type with no
+ * fused kernel) fails; ffn.partial_ok tells the device which layers it
+ * takes, and the device caches experts of those only. */
+static int host_ffn_run_partial(void *ud, int layer, float *x, int n, const unsigned char *on_dev,
+                                int *pick, float *wgt) {
+    HostFfn *h = (HostFfn *)ud;
+    if (n < 1 || n > h->max_rows || layer < 0 || layer >= h->cfg->n_layers || !h->layers[layer] ||
+        !on_dev || !pick || !wgt)
+        return -1;
+    int64_t t0 = xtc_clock_mono();
+    size_t bytes = (size_t)n * (size_t)h->cfg->dim * sizeof(float);
+    memcpy(h->sb.x, x, bytes);
+    if (moe_ffn_forward_rows_partial(&h->sb, n, h->w, h->cfg, h->mc, layer, h->tp, on_dev, pick,
+                                     wgt) != 0) {
+        DLOG_ERROR("[moe-split] the host's part of layer {}'s FFN failed", layer);
         return -1;
     }
     memcpy(x, h->sb.x, bytes);
@@ -83,21 +109,27 @@ static int init_layers(HostFfn *h, const Config *cfg, const TransformerWeights *
     h->tp = tp;
     h->max_rows = max_rows;
     h->layers = (unsigned char *)calloc((size_t)cfg->n_layers, 1);
+    h->partial_ok = (unsigned char *)calloc((size_t)cfg->n_layers, 1);
     /* The one-row RunState is ffn_forward_batch's fallback scratch (a
      * layer whose experts have no fused kernel): no KV is read. */
-    if (!h->layers || spec_batch_scratch_alloc(&h->sb, cfg, max_rows) != TN_OK ||
+    if (!h->layers || !h->partial_ok || spec_batch_scratch_alloc(&h->sb, cfg, max_rows) != TN_OK ||
         run_state_alloc_ex(&h->rs, cfg, 1, true) != TN_OK) {
         host_ffn_free(h);
         return -1;
     }
     for (int l = 0; l < cfg->n_layers; l++)
+    {
         h->layers[l] = (mask ? mask[l] != 0 : l < n_first) && moe_layer_is_moe(mc, l);
+        h->partial_ok[l] = h->layers[l] && moe_ffn_rows_partial_ok(w, cfg, mc, l);
+    }
     h->ffn.layers = h->layers;
     h->ffn.run = host_ffn_run;
     h->ffn.ud = h;
     h->ffn.par = host_ffn_par;
     h->stream_rows = stream_rows_env();
     h->ffn.stream_rows = &h->stream_rows;
+    h->ffn.run_partial = host_ffn_run_partial;
+    h->ffn.partial_ok = h->partial_ok;
     return 0;
 }
 
@@ -116,6 +148,7 @@ int host_ffn_init_mask(HostFfn *h, const Config *cfg, const TransformerWeights *
 void host_ffn_free(HostFfn *h) {
     if (!h) return;
     free(h->layers);
+    free(h->partial_ok);
     spec_batch_scratch_free(&h->sb);
     if (h->cfg) run_state_free(&h->rs);
     memset(h, 0, sizeof(*h));

@@ -33,6 +33,7 @@
 typedef struct {
     DvHostFfn                 ffn;      /* what DvPartSpec.host_ffn points at */
     unsigned char            *layers;   /* [n_layers] ffn.layers */
+    unsigned char            *partial_ok;   /* [n_layers] ffn.partial_ok */
     const Config             *cfg;
     const TransformerWeights *w;
     const MoEConfig          *mc;

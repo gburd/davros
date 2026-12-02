@@ -49,7 +49,11 @@
  * structs the ops read (Config, TransformerWeights, MoEConfig, and the
  * encoder's) change far more often than anyone would bump this: DvBuild
  * and DvHost's encoder sizes cover them. */
-#define DV_BACKEND_ABI 14
+/* The ABI that added DvHostFfn.cache_bytes and run_partial (the GPU's
+ * cache of hot experts): a module of an older ABI never reads them, so the
+ * host sizes no cache for it (ops->abi). */
+#define DV_ABI_HOST_FFN_CACHE 15
+#define DV_BACKEND_ABI DV_ABI_HOST_FFN_CACHE
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -165,6 +169,21 @@ typedef struct {
      * measures where streaming starts to pay; part_create writes what the
      * part uses (0: never, also for a device that cannot). */
     int   *stream_rows;
+    /* The GPU's cache of hot experts (ABI 15): cache_bytes is the device
+     * memory the part may give to copies of host layers' experts (0: no
+     * cache; a module of an older ABI never reads it). run_partial(ud, l,
+     * x, n, on_dev, pick, wgt) is run for layer l, except that the
+     * experts e with on_dev[e] set are left to the device: x gets the
+     * residual, the shared expert and the other picks' sum, and pick and
+     * wgt get every row's top-k experts and weights ([n][top_k]), from
+     * which the device adds the picks it holds. */
+    size_t cache_bytes;
+    int  (*run_partial)(void *ud, int layer, float *x, int n, const unsigned char *on_dev,
+                        int *pick, float *wgt);
+    /* [the model's n_layers] 1: run_partial runs layer l (the host's
+     * batched path takes it); the device caches no experts of a layer
+     * without it, whose run_partial would fail. */
+    const unsigned char *partial_ok;
 } DvHostFfn;
 
 /* The layer range a DvPart holds and the batch shape it serves. */
