@@ -1073,8 +1073,10 @@ static void test_qwen35_multi_matches_sequential(void) {
         attn_parallel_min_ctx_set(pass ? 1 : min_ctx0);
         RunState ref[3], mul[3];
         for (int i = 0; i < 3; i++) {
-            TEST_ASSERT(run_state_alloc_model(&ref[i], &cfg, &mc, cfg.seq_len) == TN_OK, "ref state");
-            TEST_ASSERT(run_state_alloc_model(&mul[i], &cfg, &mc, cfg.seq_len) == TN_OK, "rows state");
+            TEST_ASSERT(run_state_alloc_model(&ref[i], &cfg, &mc, cfg.seq_len) == TN_OK,
+                        "ref state");
+            TEST_ASSERT(run_state_alloc_model(&mul[i], &cfg, &mc, cfg.seq_len) == TN_OK,
+                        "rows state");
             sw_init(&ref[i].sw, cfg.seq_len, 0);
             sw_init(&mul[i].sw, cfg.seq_len, 0);
         }
@@ -1126,7 +1128,8 @@ static void test_qwen35_multi_matches_sequential(void) {
          * histories (the rows call above advanced mul): logits too. */
         for (int i = 0; i < 3; i++) run_state_free_model(&mul[i], &cfg, &mc);
         for (int i = 0; i < 3; i++) {
-            TEST_ASSERT(run_state_alloc_model(&mul[i], &cfg, &mc, cfg.seq_len) == TN_OK, "rows state");
+            TEST_ASSERT(run_state_alloc_model(&mul[i], &cfg, &mc, cfg.seq_len) == TN_OK,
+                        "rows state");
             sw_init(&mul[i].sw, cfg.seq_len, 0);
         }
         for (int p = 0; p < 3; p++) transformer_forward(ha[p], p, &cfg, &w, &mul[0], &mc, tp);

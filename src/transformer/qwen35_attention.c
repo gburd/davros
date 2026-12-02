@@ -93,8 +93,10 @@ static void q35_full_store(RunState *s, int layer, const float *k_buf, const flo
     int mapped_pos = sw_map_position(&s->sw, pos);
     for (int kh = 0; kh < n_kv_h; kh++) {
         size_t off = ((size_t)kh * s->max_seq_len + (size_t)mapped_pos) * head_dim;
-        memcpy(&s->q35_key_cache[layer][off],   &k_buf[(size_t)kh * head_dim], (size_t)head_dim * sizeof(float));
-        memcpy(&s->q35_value_cache[layer][off], &v_buf[(size_t)kh * head_dim], (size_t)head_dim * sizeof(float));
+        memcpy(&s->q35_key_cache[layer][off],   &k_buf[(size_t)kh * head_dim],
+               (size_t)head_dim * sizeof(float));
+        memcpy(&s->q35_value_cache[layer][off], &v_buf[(size_t)kh * head_dim],
+               (size_t)head_dim * sizeof(float));
     }
     sw_advance(&s->sw);
 }
@@ -185,7 +187,8 @@ static void q35_full_attn_forward(RunState *s, const TransformerWeights *w,
      * a per-head granularity for little attribution value) */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     for (int h = 0; h < n_head; h++)
-        q35_full_head(s, layer, h, kv_mul, head_dim, q_full, attn_concat + (size_t)h * head_dim, pos);
+        q35_full_head(s, layer, h, kv_mul, head_dim, q_full, attn_concat + (size_t)h * head_dim,
+                      pos);
     if (t_step)
         tn_step_timing_add(TN_STEP_11_ATTN_SCORE, tn_step_timing_now_ns() - t_step);
 
@@ -211,7 +214,8 @@ static inline int q35_head_repeat_index(int v_head, int n_k_heads) {
 static void q35_linear_reset(RunState *s, const MoEConfig *mc, int layer) {
     const int conv_dim = mc->ssm_group_count * mc->ssm_state_size * 2 + mc->ssm_inner_size;
     const int state_sz = mc->ssm_state_size;
-    memset(s->q35_conv_state[layer], 0, (size_t)(mc->ssm_conv_kernel - 1) * conv_dim * sizeof(float));
+    memset(s->q35_conv_state[layer], 0,
+           (size_t)(mc->ssm_conv_kernel - 1) * conv_dim * sizeof(float));
     memset(s->q35_recur_state[layer], 0,
            (size_t)mc->ssm_time_step_rank * state_sz * state_sz * sizeof(float));
 }
@@ -516,9 +520,12 @@ static void q35_full_rows(RunState *const *states, const int *pos_arr, SpecBatch
     for (int k = 0; k < n; k++)
         tn_rmsnorm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim, w->rms_att_weight[layer], dim,
                    cfg->rms_norm_eps);
-    tn_dense_matmul_dispatch_batch(q_all, sb->xb, w->wq[layer], w->wq_type[layer], dim, q_width, n, tp);
-    tn_dense_matmul_dispatch_batch(k_all, sb->xb, w->wk[layer], w->wk_type[layer], dim, kv_width, n, tp);
-    tn_dense_matmul_dispatch_batch(v_all, sb->xb, w->wv[layer], w->wv_type[layer], dim, kv_width, n, tp);
+    tn_dense_matmul_dispatch_batch(q_all, sb->xb, w->wq[layer], w->wq_type[layer], dim, q_width, n,
+                                   tp);
+    tn_dense_matmul_dispatch_batch(k_all, sb->xb, w->wk[layer], w->wk_type[layer], dim, kv_width, n,
+                                   tp);
+    tn_dense_matmul_dispatch_batch(v_all, sb->xb, w->wv[layer], w->wv_type[layer], dim, kv_width, n,
+                                   tp);
 
     /* Steps 3-4: QK-norm and rotary at each row's position, then its K/V
      * into its own cache: every row's KV is written before any row reads,
@@ -546,8 +553,8 @@ static void q35_full_rows(RunState *const *states, const int *pos_arr, SpecBatch
         q35_rows_heads_task(&a, 0, 0, n_head);
 
     /* Step 7: the output projection over all rows, and the residual. */
-    tn_dense_matmul_dispatch_batch(sb->xb2, out_all, w->wo[layer], w->wo_type[layer], out_width, dim,
-                                   n, tp);
+    tn_dense_matmul_dispatch_batch(sb->xb2, out_all, w->wo[layer], w->wo_type[layer], out_width,
+                                   dim, n, tp);
     tn_vec_add(sb->x, sb->x, sb->xb2, n * dim);
 }
 
@@ -560,7 +567,8 @@ static void q35_linear_rows(RunState *const *states, const int *pos_arr, SpecBat
     const float eps = cfg->rms_norm_eps;
     float *qkv_all = buf, *conv_all = qkv_all + (size_t)n * conv_dim;
     float *z_all = conv_all + (size_t)n * conv_dim, *core_all = z_all + (size_t)n * value_dim;
-    float *beta_all = core_all + (size_t)n * value_dim, *alpha_all = beta_all + (size_t)n * n_v_heads;
+    float *beta_all = core_all + (size_t)n * value_dim;
+    float *alpha_all = beta_all + (size_t)n * n_v_heads;
     float *g_all = alpha_all + (size_t)n * n_v_heads;
 
     /* A row at position 0 starts its sequence: clear that state's layer
@@ -572,12 +580,12 @@ static void q35_linear_rows(RunState *const *states, const int *pos_arr, SpecBat
     for (int k = 0; k < n; k++)
         tn_rmsnorm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim, w->rms_att_weight[layer], dim,
                    eps);
-    tn_dense_matmul_dispatch_batch(qkv_all, sb->xb, w->q35_ssm_qkv[layer], w->q35_ssm_type[0][layer],
-                                   dim, conv_dim, n, tp);
+    tn_dense_matmul_dispatch_batch(qkv_all, sb->xb, w->q35_ssm_qkv[layer],
+                                   w->q35_ssm_type[0][layer], dim, conv_dim, n, tp);
     tn_dense_matmul_dispatch_batch(z_all, sb->xb, w->q35_ssm_gate[layer], w->q35_ssm_type[1][layer],
                                    dim, value_dim, n, tp);
-    tn_dense_matmul_dispatch_batch(beta_all, sb->xb, w->q35_ssm_beta[layer], w->q35_ssm_type[3][layer],
-                                   dim, n_v_heads, n, tp);
+    tn_dense_matmul_dispatch_batch(beta_all, sb->xb, w->q35_ssm_beta[layer],
+                                   w->q35_ssm_type[3][layer], dim, n_v_heads, n, tp);
     tn_dense_matmul_dispatch_batch(alpha_all, sb->xb, w->q35_ssm_alpha[layer],
                                    w->q35_ssm_type[2][layer], dim, n_v_heads, n, tp);
     for (int k = 0; k < n; k++)
@@ -606,8 +614,8 @@ static void q35_linear_rows(RunState *const *states, const int *pos_arr, SpecBat
             const size_t o = (size_t)k * value_dim + (size_t)hv * state_sz;
             q35_gated_norm_head(core_all + o, z_all + o, w->q35_ssm_norm[layer], state_sz, eps);
         }
-    tn_dense_matmul_dispatch_batch(sb->xb2, core_all, w->q35_ssm_out[layer], w->q35_ssm_type[4][layer],
-                                   value_dim, dim, n, tp);
+    tn_dense_matmul_dispatch_batch(sb->xb2, core_all, w->q35_ssm_out[layer],
+                                   w->q35_ssm_type[4][layer], value_dim, dim, n, tp);
     tn_vec_add(sb->x, sb->x, sb->xb2, n * dim);
 }
 
