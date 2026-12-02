@@ -277,14 +277,16 @@ static void q3_rope_rotate(float *q, float *k, const float *freq, const Config *
                   freq_scale, ext_factor, attn_factor, corr, cfg->rope_layout);
 }
 
-/* The positions of one row's Q and K: q3_rope_rotate, except for Llama 4
- * (llama.cpp llama4.cpp). A Llama 4 NoPE layer leaves K as it is and scales
- * Q by the temperature log(floor((pos + 1) / attn_temp_floor) + 1) *
- * attn_temp_scale + 1; its other layers rotate, then RMS-normalize every
- * head of Q and K without a weight (qk_l2_norm). */
+/* The positions of one row's Q and K: q3_rope_rotate, except on a NoPE
+ * layer (Llama 4, llama.cpp llama4.cpp; SmolLM3), which leaves Q and K
+ * unrotated; Llama 4's also scales Q by the temperature
+ * log(floor((pos + 1) / attn_temp_floor) + 1) * attn_temp_scale + 1. Llama
+ * 4's other layers rotate, then RMS-normalize every head of Q and K
+ * without a weight (qk_l2_norm). */
 static void q3_rope(float *q, float *k, const float *freq, const Config *cfg,
                     const TransformerWeights *w, int layer, int head_dim, int pos) {
     if (config_layer_is_nope(cfg, layer)) {
+        if (cfg->attn_temp_floor <= 0) return;
         const float t = logf(floorf((float)(pos + 1) / (float)cfg->attn_temp_floor) + 1.0f) *
                         cfg->attn_temp_scale + 1.0f;
         tn_vec_scale(q, t, cfg->n_heads * head_dim);

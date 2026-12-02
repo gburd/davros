@@ -1326,7 +1326,7 @@ static void supported_refusals(void) {
     static const char *const what[] = {
         "LayerNorm (Phi-2)", "a parallel attention + FFN block", "an FFN up bias",
         "an FFN down bias", "an attention-norm bias", "a final-norm bias", "a classifier bias",
-        "a gateless FFN (no w3)",
+        "a gateless FFN (no w3)", "NoPE layers (SmolLM3)",
     };
     for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
         Config c = c0;
@@ -1340,6 +1340,7 @@ static void supported_refusals(void) {
         case 5: w.final_norm_b = sr_bias; break;
         case 6: w.wcls_b = sr_bias; break;
         case 7: w.w3 = sr_none_w; break;
+        case 8: c.nope_step = 4; break;
         default: break;
         }
         why = cu_model_supported(&c, &w, &mc);

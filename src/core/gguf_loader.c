@@ -295,8 +295,8 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
     "llama", "llama4", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba",
-    "nemotron_h_moe", "gemma2", "gemma3", "phi2", "phi3", "gpt-oss", "bert", "nomic-bert",
-    "modern-bert", "bitnet*", NULL
+    "nemotron_h_moe", "gemma2", "gemma3", "phi2", "phi3", "gpt-oss", "smollm3", "bert",
+    "nomic-bert", "modern-bert", "bitnet*", NULL
 };
 
 /* Families whose names the generic path would accept but whose models it
@@ -325,7 +325,7 @@ static int arch_is_phi(const char *arch) {
  * LongRoPE, Phi-2's parallel FFN). */
 static int arch_wide_attention(const char *arch) {
     return arch_is_gemma(arch) || arch_is_phi(arch) || strcmp(arch, "gpt-oss") == 0 ||
-           strcmp(arch, "llama4") == 0;
+           strcmp(arch, "llama4") == 0 || strcmp(arch, "smollm3") == 0;
 }
 
 /* Bidirectional encoders (embedding models only, transformer/encoder.h). */
@@ -721,6 +721,9 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         TernaryError le = llama4_config(cfg, hdr);
         if (le != TN_OK) return le;
     }
+    /* SmolLM3 (llama.cpp smollm3.cpp): every fourth layer, from layer 3,
+     * has no RoPE; with attn_temp_scale 0 its queries keep their scale. */
+    if (strcmp(hdr->arch, "smollm3") == 0) cfg->nope_step = 4;
     if (strcmp(hdr->arch, "llama") == 0) {
         /* Mistral 7B v0.1 (config.json sliding_window 4096): every layer
          * attends to its last attention.sliding_window positions, as

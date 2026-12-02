@@ -67,7 +67,9 @@ typedef struct {
      * and attends over the whole context with its queries scaled by
      * log(floor((pos + 1) / attn_temp_floor) + 1) * attn_temp_scale + 1;
      * the other layers rotate, RMS-normalize Q and K after RoPE (no weight,
-     * when qk_l2_norm) and attend within their attn_chunk-position chunk. */
+     * when qk_l2_norm) and attend within their attn_chunk-position chunk.
+     * SmolLM3 (2026-12-02) sets nope_step 4 alone: no temperature (floor
+     * 0), no chunks. */
     int   nope_step;
     int   attn_chunk;
     int   attn_temp_floor;
@@ -80,7 +82,7 @@ typedef struct {
                               RunState.xb (SpecBatchScratch.xb) for ffn_forward */
 } Config;
 
-/* True for a Llama 4 layer without RoPE (and with full attention). */
+/* True for a layer without RoPE (Llama 4, with full attention; SmolLM3). */
 static inline int config_layer_is_nope(const Config *cfg, int l) {
     return cfg->nope_step > 0 && (l + 1) % cfg->nope_step == 0;
 }

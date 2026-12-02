@@ -786,6 +786,7 @@ static void ref_moe_ffn(GGUFHeader *h, const float *xb, float *out) {
  * BF16 head, F32 embedding lookup) for a 1-layer model with head width hd,
  * dense or Mixtral FFN; returns logits of the last of n_pos tokens 1, 2, ... */
 static int g_ref_window = 0;   /* > 0: each position attends to its last g_ref_window */
+static int g_ref_nope = 0;     /* 1: no RoPE (a NoPE layer) */
 
 static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
     enum { MAXP = 6 };
@@ -799,7 +800,7 @@ static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
         ref_matvec(q, xb, tdata(h, "blk.0.attn_q.weight"), D, qw);
         ref_matvec(kc[pos], xb, tdata(h, "blk.0.attn_k.weight"), D, kw);
         ref_matvec(vc[pos], xb, tdata(h, "blk.0.attn_v.weight"), D, kw);
-        for (int hh = 0; hh < H + KVH; hh++) {     /* NORM rope: adjacent pairs */
+        for (int hh = 0; !g_ref_nope && hh < H + KVH; hh++) {   /* NORM rope: adjacent pairs */
             float *v = hh < H ? q + hh * hd : kc[pos] + (hh - H) * hd;
             for (int i = 0; i < hd / 2; i++) {
                 float th = (float)pos / powf(10000.0f, (float)(2 * i) / (float)hd);
@@ -1621,6 +1622,65 @@ static void test_llama_sliding_window(void) {
     }
     spec_batch_scratch_free(&sb);
     TEST_ASSERT(d2 < 1e-4f * maxr, "windowed batched prefill matches the reference");
+    unload(&L, h);
+}
+
+/* SmolLM3: every fourth layer (3, 7, ...) has no RoPE. The fixture's one
+ * layer is made a NoPE layer (nope_step 1) and matches the reference
+ * without rotation, one token at a time and batched. */
+static void test_smollm3_nope_layers(void) {
+    enum { NP = 4 };
+    GGUFHeader *h = build_llama("smollm3", 0);
+    /* Sharp attention scores, so the rotation shows in the logits. */
+    const char *qk[2] = { "blk.0.attn_q.weight", "blk.0.attn_k.weight" };
+    for (int i = 0; i < 2; i++) {
+        GGUFTensor *t = find_mut(h, qk[i]);
+        for (size_t k = 0; k < t->size_bytes / sizeof(float); k++) ((float *)t->data)[k] *= 30.0f;
+    }
+    Loaded L;
+    TEST_ASSERT(load(h, &L) == TN_OK && L.cfg.nope_step == 4 && !config_layer_is_nope(&L.cfg, 2) &&
+                config_layer_is_nope(&L.cfg, 3) && config_layer_is_nope(&L.cfg, 7),
+                "smollm3 loads; layers 3, 7, ... have no RoPE");
+    L.cfg.nope_step = 1;
+    L.cfg.seq_len = 8;
+    float ref[V], rot[V], maxr = 0.0f, drot = 0.0f, d1 = INFINITY, d2 = INFINITY;
+    g_ref_nope = 1;
+    ref_forward(h, D / H, NP, ref);
+    g_ref_nope = 0;
+    ref_forward(h, D / H, NP, rot);
+    for (int v = 0; v < V; v++) {
+        maxr = fmaxf(maxr, fabsf(ref[v]));
+        drot = fmaxf(drot, fabsf(rot[v] - ref[v]));
+    }
+    TEST_ASSERT(drot > 1e-3f * maxr, "RoPE changes the reference's logits");
+    RunState s;
+    if (run_state_alloc_model(&s, &L.cfg, &L.mc, L.cfg.seq_len) == TN_OK) {
+        float *lg = NULL;
+        for (int pos = 0; pos < NP; pos++)
+            lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+        d1 = 0.0f;
+        for (int v = 0; lg && v < V; v++) d1 = fmaxf(d1, fabsf(lg[v] - ref[v]));
+        if (!lg) d1 = INFINITY;
+        run_state_free_model(&s, &L.cfg, &L.mc);
+    }
+    TEST_ASSERT(d1 < 1e-4f * maxr, "a NoPE layer's decode matches the reference");
+    SpecBatchScratch sb;
+    memset(&sb, 0, sizeof(sb));
+    if (run_state_alloc_model(&s, &L.cfg, &L.mc, L.cfg.seq_len) == TN_OK &&
+        spec_batch_scratch_alloc(&sb, &L.cfg, NP) == TN_OK) {
+        int toks[NP] = { 1, 2, 3, 4 }, pos[NP] = { 0, 1, 2, 3 };
+        RunState *st[NP] = { &s, &s, &s, &s };
+        unsigned char want[NP] = { 0, 0, 0, 1 };
+        float lg[V];
+        if (transformer_forward_multi_ex(toks, pos, st, NP, want, &L.cfg, &L.w, &sb, &L.mc, NULL,
+                                         lg) == TN_OK) {
+            d2 = 0.0f;
+            for (int v = 0; v < V; v++) d2 = fmaxf(d2, fabsf(lg[v] - ref[v]));
+        }
+        run_state_free_model(&s, &L.cfg, &L.mc);
+    }
+    spec_batch_scratch_free(&sb);
+    TEST_ASSERT(d2 < 1e-4f * maxr, "a NoPE layer's batched prefill matches the reference");
     unload(&L, h);
 }
 
@@ -3741,6 +3801,7 @@ int main(void) {
     RUN_TEST(test_attention_sinks_per_head);
     RUN_TEST(test_phi3_matches_reference);
     RUN_TEST(test_phi2_matches_reference);
+    RUN_TEST(test_smollm3_nope_layers);
     RUN_TEST(test_bert_encoder_matches_reference);
     RUN_TEST(test_modern_bert_matches_reference);
     RUN_TEST(test_qwen3_reranker);

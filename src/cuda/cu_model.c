@@ -680,6 +680,9 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
         cfg->attn_scale != 0.0f || cfg->swa_window > 0)
         return "Gemma's scales, soft caps and sliding windows are not on the " CU_API " path yet";
     if (cfg->act_type != 0 && cfg->act_type != 1) return "only SiLU and ReLU^2 gates run on " CU_API;
+    if (cfg->nope_step > 0 || cfg->attn_chunk > 0 || cfg->qk_l2_norm)
+        return "NoPE layers and chunked attention (Llama 4, SmolLM3) are not on the " CU_API
+               " path yet";
     if (cfg->layer_norm || cfg->parallel_ffn)
         return "LayerNorm and the parallel attention + FFN block (Phi-2) are not on the " CU_API
                " path yet";
