@@ -525,6 +525,14 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    22.3/22.1 -> 24.3/29.3 on floki. Open: Qwen3.5's rows path; a shared-decode VNNI Q4_K
    multi-dot; prompt chunks crowding decode steps for MoE/MLA at c4+ (DSV2-Lite c4 TPOT about
    1 s with 256-token prompts); a multi-round A/B for the MoE and MLA commits (review F6).)
+   (**2026-12-02**: Qwen3.5 (Gated DeltaNet and full attention, each sequence's recurrent state its
+   own) and Nemotron-H (the Mamba-2 scan state per sequence) run several sequences per step; batched
+   text equals each request alone. Qwen3.5-0.8B Q8_0 on a c7i, 8 threads, 4 rounds: 4 clients
+   41.8-42.7 -> 135.8-136.7 tok/s, one client 42.2-42.5 -> 53.6-54.3 (its chat prompt now prefills
+   in one pass; decode unchanged); Nemotron-3.5-Bolt-74B 4 clients 5.7 -> 8.7. Prompt chunks
+   crowding decode for MoE/MLA at c4+ (3.6 above) is the MoE prompt rate (3.2's VNNI Q4_K multi-dot).
+   Open: MLA and Qwen3.5 KV on the paged pool (3.3); the multi-round A/B for the MoE and MLA
+   commits.)
 2. Batched GEMM kernels for every weight format and for prefill. (L)
    (**2026-11-30**, w7-cpu: aarch64 prompt GEMMs for Q8_0, Q4_K and Q6_K use sdot lanes over four
    interleaved tokens, and both activation quantizers have NEON forms; Q4_K and Q6_K run on AMX
@@ -573,7 +581,12 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    thread and a schema of long bounded strings slows the whole batch (review F7: a plain row
    31 to 21 tok/s next to three such rows).)
 6. Token-budget scheduler: `--max-batched-tokens`, `--max-seqs`, `--admission
-   reserve|estimate` (reserve stays the default), token-based 503 with `Retry-After`. (M)
+   reserve|estimate`, token-based 503 with `Retry-After`. (M) (**2026-12-02**: `--admission
+   estimate` (the default on the paged pool, decision log 2026-11-17) or `reserve` (a request starts
+   only when the pool holds it at its end beside every running request's end, so none is preempted;
+   models with contiguous KV are reserve only and refuse estimate by name, per served model), and
+   `--max-queued-tokens N`: a request that would put an engine's queued prompt tokens past N gets 503
+   with `Retry-After` from the engine's measured prefill rate (1 s before a measurement, 1-60 s).)
    (**2026-11-17**: `--max-batched-tokens` (the old `--parallel-batch`) and `--max-seqs`.
    Open: `--admission`, the token-based 503, and the c32 TTFT tail: p99 30 s, and a smaller
    step does not lower it (32 rows: TPOT 222 to 65 ms, TTFT p99 30.7 to 39.5 s). Measured
