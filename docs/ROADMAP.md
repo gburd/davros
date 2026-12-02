@@ -114,7 +114,7 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 | Engine restart with HTTP up | N | N | N | N | N | Y | |
 | Deterministic simulation, fault injection | N | N | N | N | N | Y | |
 | Bounded queue, connection cap, slow-client isolation | P | P | P | P | N | Y | |
-| Capability eval harness | P (lm-eval) | P | P | P (perplexity) | Y | P (perplexity, golden) | 1.8 |
+| Capability eval harness | P (lm-eval) | P | P | P (perplexity) | Y | Y (logprob vectors, MMLU/GSM8K subsets) | 1.8 |
 | Activation steering | N | N | N | Y (control vectors) | Y | Y (control vectors, CPU) | 3.16 |
 | Encrypted inference (FHE: requests the server cannot read) | N | N | N | N | N | N | 6 |
 
@@ -328,12 +328,23 @@ reference.
    public question sets and graded traces, plus top-logprob vectors per model family compared
    against llama.cpp or Hugging Face references. It catches tokenizer, template and kernel
    drift that perplexity and the golden answer miss. Each new family in 5.9 lands with its
-   vectors. (M)
+   vectors. (M) (**done 2026-12-02**, [docs/EVAL.md](EVAL.md),
+   [report](reports/eval-2026-11-29.md): `davros eval --eval-vectors` against llama.cpp's
+   top-logprob vectors for 16 models, `make check-eval` (fixtures matched to model files by a
+   head hash; exit 2 when nothing was checked); MMLU and GSM8K 100-question subsets graded
+   through the chat API with McNemar tests (`tools/eval_sets.py`). The SmolLM2 fixtures gate the
+   matrix on a 3.6k-token recall case with limits from davros's spread over four hosts: a
+   one-ulp RMSNorm change passes, a RoPE base off by 5% fails. Open: the same long case and
+   host-spread limits for the other 14 fixtures (wave 8 row 1-03); references from Hugging Face
+   transformers where llama.cpp cannot run a family.)
 9. Context-frontier speed sweep (ds4 §4.15): prefill per added interval and a fixed greedy
    probe at each context length, written as CSV next to `tools/bench_serve.py` output, so
-   long-context decay is measured. (S)
+   long-context decay is measured. (S) (**done 2026-12-02**: `tools/frontier.py`. It found the
+   CPU's prompt attention reading each row's whole KV: Qwen2.5-7B Q8_0 prefill falls from 34.7
+   tok/s at 1k to 9.4 at 16k and 4.8 at 24k, against llama.cpp's 33.1, 19.3 and 16.2; the tiled
+   prompt attention of 3.2 is the fix.)
 
-Status 2026-11-16: items 1–7 merged. Items 8 and 9 not started.
+Status 2026-12-02: items 1–9 merged.
 
 ### Stage 2: libxtc everywhere (design P0–P6)
 
