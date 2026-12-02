@@ -16,6 +16,12 @@
 void transformer_embed_token(float *out, int token, const Config *cfg,
                              const TransformerWeights *w);
 
+/* The layers' pre-norm and the final norm of n values of x into out (in
+ * place allowed): RMSNorm times w, or with Config.layer_norm (Phi-2) a
+ * LayerNorm times w plus b (b may be NULL). */
+void transformer_norm(float *out, const float *x, const float *w, const float *b, int n,
+                      const Config *cfg);
+
 /**
  * Full transformer forward pass for a single token.
  *

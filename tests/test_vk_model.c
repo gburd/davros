@@ -815,7 +815,7 @@ static void q4k_unpack_roundtrip(void) {
 enum { SR_L = 2, SR_DIM = 64 };
 static float sr_norm[SR_DIM], sr_w[SR_DIM * SR_DIM], sr_bias[SR_DIM], sr_embd[8 * SR_DIM];
 static float *sr_norms[SR_L], *sr_biases[SR_L], *sr_none[SR_L];
-static tn_i8 *sr_ws[SR_L];
+static tn_i8 *sr_ws[SR_L], *sr_none_w[SR_L];
 static int sr_types[SR_L], sr_etypes[SR_L];
 static void sr_model(Config *c, TransformerWeights *w, MoEConfig *mc, TransformerWeights *wm,
                      MoEConfig *moe) {
@@ -846,8 +846,10 @@ static void sr_model(Config *c, TransformerWeights *w, MoEConfig *mc, Transforme
 /* vk_model_supported refuses every Config and weight feature the shaders do
  * not implement (2026-12-01: Gemma 2/3 and Phi-4-mini files loaded and ran a
  * wrong forward pass). Needs no GPU and no model file: sr_model's dense and
- * MoE models are taken, then each feature alone must be refused; cases 18
- * on are routing features, set on the MoE model. */
+ * MoE models are taken, then each feature alone must be refused; cases 17
+ * to 24 are routing features, set on the MoE model; 25 is a ternary head;
+ * 26 on are later families' features (a family that adds one adds its case
+ * here). */
 static void supported_refusals(void) {
     Config c0;
     TransformerWeights w0, wm;
@@ -878,11 +880,15 @@ static void supported_refusals(void) {
         "an encoder", "GPT-OSS's gating (softmax of the picks)", "Llama 4's gating",
         "group-limited routing", "interleaved MoE layers", "routing weights before the FFN",
         "an expert selection bias", "a router bias", "expert biases", "a ternary output head",
+        "LayerNorm (Phi-2)", "a parallel attention + FFN block", "an FFN up bias",
+        "an FFN down bias", "an attention-norm bias", "a final-norm bias", "a classifier bias",
+        "a gateless FFN (no w3)",
     };
     for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
         Config c = c0;
-        TransformerWeights w = i >= 17 && i <= 24 ? wm : w0;
-        MoEConfig m = i >= 17 && i <= 24 ? moe : mc;
+        const int routed = i >= 17 && i <= 24;
+        TransformerWeights w = routed ? wm : w0;
+        MoEConfig m = routed ? moe : mc;
         switch (i) {
         case 0: c.act_type = 2; break;
         case 1: c.embd_scale = 8.0f; break;
@@ -909,7 +915,16 @@ static void supported_refusals(void) {
         case 22: w.moe_probs_b = sr_biases; break;
         case 23: w.moe_gate_b = sr_biases; break;
         case 24: w.moe_b1 = w.moe_b2 = w.moe_b3 = sr_biases; break;
-        default: w.wcls_is_ternary = true; break;
+        case 25: w.wcls_is_ternary = true; break;
+        case 26: c.layer_norm = 1; break;
+        case 27: c.parallel_ffn = 1; break;
+        case 28: w.b1 = sr_biases; break;
+        case 29: w.b2 = sr_biases; break;
+        case 30: w.att_norm_b = sr_biases; break;
+        case 31: w.final_norm_b = sr_bias; break;
+        case 32: w.wcls_b = sr_bias; break;
+        case 33: w.w3 = sr_none_w; break;
+        default: break;
         }
         char msg[160];
         why = vk_model_supported(&c, &w, &m);

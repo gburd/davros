@@ -73,6 +73,11 @@ typedef struct {
     int   attn_temp_floor;
     float attn_temp_scale;
     int   qk_l2_norm;
+    /* Phi-2 (2026-12-02, llama.cpp phi2.cpp). 0 for every other model. */
+    int   layer_norm;      /* LayerNorm (with the norms' biases) instead of RMSNorm */
+    int   parallel_ffn;    /* the FFN reads the attention's normed input and both outputs
+                              add to the residual; NB: the attention leaves that input in
+                              RunState.xb (SpecBatchScratch.xb) for ffn_forward */
 } Config;
 
 /* True for a Llama 4 layer without RoPE (and with full attention). */

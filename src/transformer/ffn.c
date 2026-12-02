@@ -8,6 +8,7 @@
 #include "core/step_timing.h"
 #include "core/weights.h"
 #include "transformer/dense_matmul_dispatch.h"
+#include "transformer/forward.h"
 #include <math.h>
 #include <string.h>
 
@@ -32,11 +33,11 @@ static void ffn_activate(float *x, int n, int act_type) {
     }
 }
 
-/* ffn_activate then hb *= hb2 over rows [start, end) of hidden_dim each,
- * one call per row: a SIMD activation finishes a call with a scalar tail
- * (silu_avx512 with expf), so a call over several rows would give a row's
- * last values other bits than the single-token path does, by where the
- * call starts. */
+/* ffn_activate then hb *= hb2 (no product without a gate: hb2 NULL) over
+ * rows [start, end) of hidden_dim each, one call per row: a SIMD activation
+ * finishes a call with a scalar tail (silu_avx512 with expf), so a call
+ * over several rows would give a row's last values other bits than the
+ * single-token path does, by where the call starts. */
 typedef struct {
     float       *hb;
     const float *hb2;
@@ -50,8 +51,29 @@ static void ffn_act_rows_task(void *arg, int thread_id, int start, int end) {
     for (int k = start; k < end; k++) {
         float *h = a->hb + (size_t)k * hd;
         ffn_activate(h, hd, a->act_type);
-        tn_vec_mul(h, h, a->hb2 + (size_t)k * hd, hd);
+        if (a->hb2) tn_vec_mul(h, h, a->hb2 + (size_t)k * hd, hd);
     }
+}
+
+/* y += b over n_rows rows of n; no-op without a bias. */
+static void ffn_add_bias(float *y, const float *b, int n, int n_rows) {
+    for (int k = 0; b && k < n_rows; k++) tn_vec_add(y + (size_t)k * n, y + (size_t)k * n, b, n);
+}
+
+/* A gateless FFN (Phi-2: w3 NULL), one row: down(act(w1 xb + b1)) + b2
+ * into xb. */
+static void ffn_gateless(RunState *s, const TransformerWeights *w, const Config *cfg, int layer,
+                         ThreadPool *tp) {
+    const int dim = cfg->dim, hidden_dim = cfg->hidden_dim;
+    tn_dense_matmul_dispatch(s->hb, s->xb, w->w1[layer], w->w1_type[layer], dim, hidden_dim, tp);
+    if (s->active_lora)
+        lora_apply(s->hb, s->xb, lora_mod(s->active_lora->up, layer), dim, hidden_dim, tp);
+    ffn_add_bias(s->hb, w->b1 ? w->b1[layer] : NULL, hidden_dim, 1);
+    ffn_activate(s->hb, hidden_dim, cfg->act_type);
+    tn_dense_matmul_dispatch(s->xb, s->hb, w->w2[layer], w->w2_type[layer], hidden_dim, dim, tp);
+    if (s->active_lora)
+        lora_apply(s->xb, s->hb, lora_mod(s->active_lora->down, layer), hidden_dim, dim, tp);
+    ffn_add_bias(s->xb, w->b2 ? w->b2[layer] : NULL, dim, 1);
 }
 
 TernaryError ffn_forward(RunState *s, const TransformerWeights *w,
@@ -65,12 +87,21 @@ TernaryError ffn_forward(RunState *s, const TransformerWeights *w,
     int dim        = cfg->dim;
     int hidden_dim = cfg->hidden_dim;
 
-    /* Step 1: RMSNorm — normalize s->x into s->xb */
+    /* Step 1: RMSNorm — normalize s->x into s->xb. A parallel FFN (Phi-2)
+     * reads the attention's normed input, which the attention left in xb. */
     int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    tn_rmsnorm(s->xb, s->x, w->rms_ffn_weight[layer], dim, cfg->rms_norm_eps);
+    if (!cfg->parallel_ffn)
+        tn_rmsnorm(s->xb, s->x, w->rms_ffn_weight[layer], dim, cfg->rms_norm_eps);
     if (t_step) {
         tn_step_timing_add(TN_STEP_13_PRE_FFN_RMSNORM,
                            tn_step_timing_now_ns() - t_step);
+    }
+    if (!w->w3[layer]) {
+        t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
+        ffn_gateless(s, w, cfg, layer, tp);
+        tn_vec_add(s->x, s->x, s->xb, dim);
+        if (t_step) tn_step_timing_add(TN_STEP_14_DENSE_FFN, tn_step_timing_now_ns() - t_step);
+        return TN_OK;
     }
     /* Step 13: pre-FFN RMSNorm output (dense layer) */
     DBG_DUMP(layer, "dense_ffn_norm", s->xb, dim);
@@ -183,8 +214,9 @@ TernaryError ffn_forward_batch(RunState *s, SpecBatchScratch *sb,
      * the equivalent batched call boundaries. */
     int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
 
-    /* Dense SwiGLU FFN — fully batched. */
-    for (int k = 0; k < n_tokens; k++) {
+    /* Dense SwiGLU FFN — fully batched. A parallel FFN reads the
+     * attention's normed rows in xb (as ffn_forward). */
+    for (int k = 0; !cfg->parallel_ffn && k < n_tokens; k++) {
         tn_rmsnorm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim,
                    w->rms_ffn_weight[layer], dim, cfg->rms_norm_eps);
     }
@@ -194,6 +226,7 @@ TernaryError ffn_forward_batch(RunState *s, SpecBatchScratch *sb,
     }
 
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
+    const int gated = w->w3[layer] != NULL;   /* gateless (Phi-2): w1 is the up projection */
     if (w->layers_are_ternary) {
         tn_ternary_matmul_packed_batch(sb->hb,  sb->xb, (const tn_u8 *)w->w1[layer],
                                         dim, hidden_dim, w->s1[layer], n_tokens, tp);
@@ -202,19 +235,23 @@ TernaryError ffn_forward_batch(RunState *s, SpecBatchScratch *sb,
     } else {
         tn_dense_matmul_dispatch_batch(sb->hb,  sb->xb, w->w1[layer], w->w1_type[layer],
                                         dim, hidden_dim, n_tokens, tp);
-        tn_dense_matmul_dispatch_batch(sb->hb2, sb->xb, w->w3[layer], w->w3_type[layer],
-                                        dim, hidden_dim, n_tokens, tp);
+        if (gated)
+            tn_dense_matmul_dispatch_batch(sb->hb2, sb->xb, w->w3[layer], w->w3_type[layer],
+                                            dim, hidden_dim, n_tokens, tp);
     }
-    if (sb->any_lora) {      /* Phase 19: gate/up deltas, as the single-token path */
+    if (sb->any_lora && gated) {   /* Phase 19: gate/up deltas, as the single-token path */
         lora_apply_rows(sb->hb,  sb->xb, sb->row_lora, LORA_TARGET_GATE, layer, dim, hidden_dim, n_tokens, tp);
         lora_apply_rows(sb->hb2, sb->xb, sb->row_lora, LORA_TARGET_UP,   layer, dim, hidden_dim, n_tokens, tp);
+    } else if (sb->any_lora) {
+        lora_apply_rows(sb->hb, sb->xb, sb->row_lora, LORA_TARGET_UP, layer, dim, hidden_dim, n_tokens, tp);
     }
+    ffn_add_bias(sb->hb, w->b1 ? w->b1[layer] : NULL, hidden_dim, n_tokens);
 
     /* Activation + SwiGLU gate, each row computed alone, so a row's bits
      * do not depend on the row count or the split over the pool. A decode
      * step's few rows stay on this thread (a dispatch costs more than
      * they do). */
-    FfnActArgs aa = { sb->hb, sb->hb2, hidden_dim, cfg->act_type };
+    FfnActArgs aa = { sb->hb, gated ? sb->hb2 : NULL, hidden_dim, cfg->act_type };
     if (n_tokens >= 8) threadpool_dispatch_chunked(tp, ffn_act_rows_task, &aa, n_tokens, 0);
     else ffn_act_rows_task(&aa, 0, 0, n_tokens);
 
@@ -234,6 +271,7 @@ TernaryError ffn_forward_batch(RunState *s, SpecBatchScratch *sb,
     }
     if (sb->any_lora)
         lora_apply_rows(sb->xb, sb->hb, sb->row_lora, LORA_TARGET_DOWN, layer, hidden_dim, dim, n_tokens, tp);
+    ffn_add_bias(sb->xb, w->b2 ? w->b2[layer] : NULL, dim, n_tokens);
     for (int k = 0; w->rms_post_ffn_weight && w->rms_post_ffn_weight[layer] && k < n_tokens; k++)
         tn_rmsnorm(sb->xb + (size_t)k * dim, sb->xb + (size_t)k * dim, w->rms_post_ffn_weight[layer],
                    dim, cfg->rms_norm_eps);

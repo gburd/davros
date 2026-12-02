@@ -23,6 +23,7 @@
  */
 
 #include "transformer/qwen3moe_attention.h"
+#include "transformer/forward.h"
 #include "math/parallel_matmul.h"
 #include "math/rope.h"
 #include "math/simd_dispatch.h"
@@ -314,9 +315,9 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
     float *v_buf = s->qwen3moe_v;
     float *attn_concat = s->qwen3moe_attn_out;
 
-    /* Step 1: RMSNorm */
+    /* Step 1: RMSNorm (LayerNorm for Phi-2) */
     int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    tn_rmsnorm(s->xb, s->x, w->rms_att_weight[layer], dim, cfg->rms_norm_eps);
+    transformer_norm(s->xb, s->x, w->rms_att_weight[layer], w->att_norm_b ? w->att_norm_b[layer] : NULL, dim, cfg);
     if (t_step) {
         tn_step_timing_add(TN_STEP_4_PRE_ATTN_RMSNORM,
                            tn_step_timing_now_ns() - t_step);
@@ -419,18 +420,21 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
      * width is q_width (n_heads*head_dim), NOT dim — attn_output.weight is
      * shaped [dim x q_width] for this arch, unlike the generic dense path's
      * [dim x dim] assumption (see weights_from_gguf_qwen3moe). */
+    /* With a parallel FFN (Phi-2) the output goes to xb2: the FFN reads the
+     * normed input still in xb. */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
+    float *out = cfg->parallel_ffn ? s->xb2 : s->xb;
     if (w->layers_are_ternary) {
-        parallel_ternary_matmul_packed(s->xb, attn_concat, (const tn_u8 *)w->wo[layer], q_width, dim, w->so[layer], tp);
+        parallel_ternary_matmul_packed(out, attn_concat, (const tn_u8 *)w->wo[layer], q_width, dim, w->so[layer], tp);
     } else {
-        tn_dense_matmul_dispatch(s->xb, attn_concat, w->wo[layer], w->wo_type[layer], q_width, dim, tp);
+        tn_dense_matmul_dispatch(out, attn_concat, w->wo[layer], w->wo_type[layer], q_width, dim, tp);
     }
     if (s->active_lora)
-        lora_apply(s->xb, attn_concat, lora_mod(s->active_lora->o, layer), q_width, dim, tp);
-    q3_add_bias(s->xb, w->bo ? w->bo[layer] : NULL, dim);
+        lora_apply(out, attn_concat, lora_mod(s->active_lora->o, layer), q_width, dim, tp);
+    q3_add_bias(out, w->bo ? w->bo[layer] : NULL, dim);
     if (w->rms_post_att_weight && w->rms_post_att_weight[layer])   /* Gemma post-norm */
-        tn_rmsnorm(s->xb, s->xb, w->rms_post_att_weight[layer], dim, cfg->rms_norm_eps);
-    tn_vec_add(s->x, s->x, s->xb, dim);
+        tn_rmsnorm(out, out, w->rms_post_att_weight[layer], dim, cfg->rms_norm_eps);
+    tn_vec_add(s->x, s->x, out, dim);
     if (t_step) {
         tn_step_timing_add(TN_STEP_12_POST_ATTN,
                            tn_step_timing_now_ns() - t_step);
@@ -479,10 +483,10 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
      * mapping as attention_forward_rows() -- see that function's comment. */
     int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
 
-    /* Step 1: rmsnorm, per token */
+    /* Step 1: rmsnorm (LayerNorm for Phi-2), per token */
     for (int k = 0; k < n_tokens; k++) {
-        tn_rmsnorm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim,
-                   w->rms_att_weight[layer], dim, cfg->rms_norm_eps);
+        transformer_norm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim,
+                         w->rms_att_weight[layer], w->att_norm_b ? w->att_norm_b[layer] : NULL, dim, cfg);
     }
     if (t_step) {
         tn_step_timing_add(TN_STEP_4_PRE_ATTN_RMSNORM,
@@ -587,21 +591,23 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
 
     /* Step 7: output projection (q_width -> dim), batched; + residual */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
+    /* xb2 with a parallel FFN, as the single-token path. */
+    float *out = cfg->parallel_ffn ? sb->xb2 : sb->xb;
     if (w->layers_are_ternary) {
-        tn_ternary_matmul_packed_batch(sb->xb, attn_concat_all, (const tn_u8 *)w->wo[layer],
+        tn_ternary_matmul_packed_batch(out, attn_concat_all, (const tn_u8 *)w->wo[layer],
                                         q_width, dim, w->so[layer], n_tokens, tp);
     } else {
-        tn_dense_matmul_dispatch_batch(sb->xb, attn_concat_all, w->wo[layer], w->wo_type[layer],
+        tn_dense_matmul_dispatch_batch(out, attn_concat_all, w->wo[layer], w->wo_type[layer],
                                         q_width, dim, n_tokens, tp);
     }
     if (sb->any_lora)
-        lora_apply_rows(sb->xb, attn_concat_all, sb->row_lora, LORA_TARGET_O, layer, q_width, dim, n_tokens, tp);
+        lora_apply_rows(out, attn_concat_all, sb->row_lora, LORA_TARGET_O, layer, q_width, dim, n_tokens, tp);
     for (int k = 0; w->bo && w->bo[layer] && k < n_tokens; k++)
-        q3_add_bias(sb->xb + (size_t)k * dim, w->bo[layer], dim);
+        q3_add_bias(out + (size_t)k * dim, w->bo[layer], dim);
     for (int k = 0; w->rms_post_att_weight && w->rms_post_att_weight[layer] && k < n_tokens; k++)
-        tn_rmsnorm(sb->xb + (size_t)k * dim, sb->xb + (size_t)k * dim, w->rms_post_att_weight[layer],
+        tn_rmsnorm(out + (size_t)k * dim, out + (size_t)k * dim, w->rms_post_att_weight[layer],
                    dim, cfg->rms_norm_eps);
-    tn_vec_add(sb->x, sb->x, sb->xb, n_tokens * dim);
+    tn_vec_add(sb->x, sb->x, out, n_tokens * dim);
     if (t_step) {
         tn_step_timing_add(TN_STEP_12_POST_ATTN,
                            tn_step_timing_now_ns() - t_step);

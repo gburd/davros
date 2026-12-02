@@ -295,7 +295,7 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
     "llama", "llama4", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba",
-    "nemotron_h_moe", "gemma2", "gemma3", "phi3", "gpt-oss", "bert", "nomic-bert",
+    "nemotron_h_moe", "gemma2", "gemma3", "phi2", "phi3", "gpt-oss", "bert", "nomic-bert",
     "modern-bert", "bitnet*", NULL
 };
 
@@ -304,7 +304,7 @@ static const char *const k_supported_archs[] = {
 static const struct { const char *prefix; const char *why; } k_refused_archs[] = {
     { "gemma", "only the Gemma 2 and Gemma 3 text architectures (gemma2, gemma3) are "
                "implemented" },
-    { "phi",   "partial rotary embedding and fused QKV are not implemented" },
+    { "phi",   "only Phi-2 and Phi-3/3.5/4 (phi2, phi3) are implemented" },
     { NULL, NULL }
 };
 
@@ -314,12 +314,17 @@ static int arch_is_gemma(const char *arch) {
     return strcmp(arch, "gemma2") == 0 || strcmp(arch, "gemma3") == 0;
 }
 
+/* Phi-2 and Phi-3/3.5/4: partial rotary embedding. */
+static int arch_is_phi(const char *arch) {
+    return strcmp(arch, "phi2") == 0 || strcmp(arch, "phi3") == 0;
+}
+
 /* Architectures that always run the independent-head-width attention
  * (qwen3moe_attention.c), whatever their head width: Gemma (key_length is
- * rarely dim/n_heads; soft-caps, windows) and Phi-3 (partial rotary,
- * LongRoPE). */
+ * rarely dim/n_heads; soft-caps, windows) and Phi (partial rotary; Phi-3's
+ * LongRoPE, Phi-2's parallel FFN). */
 static int arch_wide_attention(const char *arch) {
-    return arch_is_gemma(arch) || strcmp(arch, "phi3") == 0 || strcmp(arch, "gpt-oss") == 0 ||
+    return arch_is_gemma(arch) || arch_is_phi(arch) || strcmp(arch, "gpt-oss") == 0 ||
            strcmp(arch, "llama4") == 0;
 }
 
@@ -694,7 +699,7 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         TernaryError ge = gemma_config(cfg, hdr);
         if (ge != TN_OK) return ge;
     }
-    if (strcmp(hdr->arch, "phi3") == 0) {
+    if (arch_is_phi(hdr->arch)) {
         TernaryError pe = phi3_config(cfg, hdr);
         if (pe != TN_OK) return pe;
     }
@@ -748,6 +753,20 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         cfg->rms_norm_eps = gguf_meta_f32(hdr, eps_key, 1e-5f);
         if (cfg->rms_norm_eps <= 0.0f || cfg->rms_norm_eps > 1e-3f)
             cfg->rms_norm_eps = 1e-5f; /* sanity clamp */
+    }
+    if (strcmp(hdr->arch, "phi2") == 0) {
+        /* llama.cpp phi2.cpp: LayerNorm with biases, one pre-norm whose
+         * output feeds both the attention and a gateless GELU FFN, their
+         * outputs added to the residual together. */
+        cfg->layer_norm   = 1;
+        cfg->parallel_ffn = 1;
+        cfg->act_type     = 2;
+        cfg->rms_norm_eps = gguf_meta_f32(hdr, "phi2.attention.layer_norm_epsilon", 1e-5f);
+        if (!(cfg->rms_norm_eps > 0.0f && cfg->rms_norm_eps <= 1e-3f)) {
+            fprintf(stderr, "[gguf_loader] phi2: attention.layer_norm_epsilon %g out of range\n",
+                    (double)cfg->rms_norm_eps);
+            return TN_ERR_INVALID_CONFIG;
+        }
     }
     /* Embedding models: pooling type; encoders take LayerNorm's epsilon
      * (layer_norm_epsilon, 1e-12 for BERT) instead of the RMSNorm one. */
@@ -1196,7 +1215,7 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
                     hdr->arch, vl, head);
             return TN_ERR_UNSUPPORTED;
         }
-        if (rd && rd != head && !(strcmp(hdr->arch, "phi3") == 0 && rd < head && rd % 2 == 0)) {
+        if (rd && rd != head && !(arch_is_phi(hdr->arch) && rd < head && rd % 2 == 0)) {
             fprintf(stderr, "[gguf_loader] %s: rope.dimension_count %u differs from the head "
                             "width %u; partial rotary embedding is not supported for this "
                             "architecture\n", hdr->arch, rd, head);
@@ -3366,11 +3385,20 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         w->rms_att_weight[l] = norm_to_f32(hdr, name_buf, (size_t)dim, store);
         if (!w->rms_att_weight[l]) return TN_ERR_INVALID_WEIGHTS;
 
-        /* FFN norm (rms_ffn_weight); GPT-OSS names it post_attention_norm. */
-        snprintf(name_buf, sizeof(name_buf), strcmp(hdr->arch, "gpt-oss") == 0
-                 ? "blk.%d.post_attention_norm.weight" : "blk.%d.ffn_norm.weight", l);
-        w->rms_ffn_weight[l] = norm_to_f32(hdr, name_buf, (size_t)dim, store);
-        if (!w->rms_ffn_weight[l]) return TN_ERR_INVALID_WEIGHTS;
+        /* FFN norm (rms_ffn_weight); GPT-OSS names it post_attention_norm.
+         * Phi-2 has none (a parallel FFN reads the attention's norm), and
+         * LayerNorm biases. */
+        if (cfg->layer_norm) {
+            snprintf(name_buf, sizeof(name_buf), "blk.%d.attn_norm.bias", l);
+            w->att_norm_b[l] = f32_exact(hdr, name_buf, (size_t)dim);
+            if (!w->att_norm_b[l]) return TN_ERR_INVALID_WEIGHTS;
+        }
+        if (!cfg->parallel_ffn) {
+            snprintf(name_buf, sizeof(name_buf), strcmp(hdr->arch, "gpt-oss") == 0
+                     ? "blk.%d.post_attention_norm.weight" : "blk.%d.ffn_norm.weight", l);
+            w->rms_ffn_weight[l] = norm_to_f32(hdr, name_buf, (size_t)dim, store);
+            if (!w->rms_ffn_weight[l]) return TN_ERR_INVALID_WEIGHTS;
+        }
 
         /* Gemma 2/3 post-norms: required there, absent elsewhere. */
         if (arch_is_gemma(hdr->arch)) {
@@ -3558,6 +3586,15 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             if (re == TN_OK && gmc.n_shared_experts > 0)
                 re = load_shared_expert_raw(w, hdr, l, dim, gmc.shared_expert_hidden_dim);
             if (re != TN_OK) return re;
+        } else if (strcmp(hdr->arch, "phi2") == 0) {
+            /* Phi-2: a gateless GELU FFN; w1 is the up projection, w3 stays
+             * NULL. Both projections have biases. */
+            LOAD_PROJ(w->w1, "ffn_up.weight",   hidden_dim, dim,        w->w1_type, w->s1);
+            LOAD_PROJ(w->w2, "ffn_down.weight", dim,        hidden_dim, w->w2_type, w->s2);
+            w->b1[l] = f32_exact(hdr, name_with(name_buf, l, "ffn_up.bias"), (size_t)hidden_dim);
+            w->b2[l] = f32_exact(hdr, name_with(name_buf, l, "ffn_down.bias"), (size_t)dim);
+            w->bo[l] = f32_exact(hdr, name_with(name_buf, l, "attn_output.bias"), (size_t)dim);
+            if (!w->b1[l] || !w->b2[l] || !w->bo[l]) return TN_ERR_INVALID_WEIGHTS;
         } else if (!gguf_find_tensor(hdr, name_with(name_buf, l, "ffn_gate.weight"))) {
             /* Phi-3: no ffn_gate; ffn_up holds the gate rows, then the up rows. */
             GGUFTensor vg, vu;
@@ -3579,8 +3616,16 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         }
 
         /* Q/K/V biases (Qwen2/2.5) — optional; 2026-10-19: previously never
-         * loaded, so such models produced garbage instead of being refused. */
-        {
+         * loaded, so such models produced garbage instead of being refused.
+         * A fused attn_qkv's bias (Phi-2) splits as its rows do. */
+        snprintf(name_buf, sizeof(name_buf), "blk.%d.attn_qkv.bias", l);
+        if (fqkv && gguf_find_tensor(hdr, name_buf)) {
+            float *b = norm_to_f32(hdr, name_buf, (size_t)q_rows + 2u * (size_t)kv_dim, store);
+            if (!b) return TN_ERR_INVALID_WEIGHTS;
+            w->bq[l] = b;
+            w->bk[l] = b + q_rows;
+            w->bv[l] = b + q_rows + kv_dim;
+        } else {
             static const char *const bias_names[3] = { "attn_q.bias", "attn_k.bias", "attn_v.bias" };
             float **dst[3] = { w->bq, w->bk, w->bv };
             const int lens[3] = { q_rows, kv_dim, kv_dim };
@@ -3615,9 +3660,14 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
 #undef LOAD_PROJ_T
     }
 
-    /* 3. Final RMS norm */
+    /* 3. Final RMS norm; Phi-2's LayerNorm and classifier have biases. */
     w->rms_final_weight = norm_to_f32(hdr, "output_norm.weight", (size_t)dim, store);
     if (!w->rms_final_weight) return TN_ERR_INVALID_WEIGHTS;
+    if (strcmp(hdr->arch, "phi2") == 0) {
+        w->final_norm_b = f32_exact(hdr, "output_norm.bias", (size_t)dim);
+        w->wcls_b = f32_exact(hdr, "output.bias", (size_t)cfg->vocab_size);
+        if (!w->final_norm_b || !w->wcls_b) return TN_ERR_INVALID_WEIGHTS;
+    }
 
     /* Gemma 3's sliding layers rotate with their own base (rope.freq_base_swa). */
     if (cfg->swa_window > 0 && cfg->rope_theta_swa > 0.0f) {

@@ -414,6 +414,11 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
         return "Llama 4's chunked and NoPE attention is not on the GPU path yet";
     if (cfg->act_type != 0 && cfg->act_type != 1)
         return "only SiLU and ReLU^2 gates run on the GPU";
+    if (cfg->layer_norm || cfg->parallel_ffn)
+        return "LayerNorm and the parallel attention + FFN block (Phi-2) are not on the GPU path "
+               "yet";
+    if (w->final_norm_b || w->wcls_b)
+        return "final-norm and classifier biases (Phi-2) are not on the GPU path yet";
     if (w->embd_raw)
         return "a quantized embedding table kept in the file is not on the GPU path yet";
     for (int l = 0; l < cfg->n_layers; l++) {
@@ -422,6 +427,10 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
             return "post-norms (Gemma) are not on the GPU path yet";
         if ((w->bo && w->bo[l]) || (w->attn_sinks && w->attn_sinks[l]))
             return "attention output bias and sinks (GPT-OSS) are not on the GPU path yet";
+        if ((w->b1 && w->b1[l]) || (w->b2 && w->b2[l]) || (w->att_norm_b && w->att_norm_b[l]))
+            return "FFN and attention-norm biases (Phi-2) are not on the GPU path yet";
+        if (!w->w3[l] && !(mc && moe_layer_is_moe(mc, l)))
+            return "a gateless FFN (Phi-2) is not on the GPU path yet";
     }
     if (hd > 256) return "head width above 256";
     if (hd % 4) return "head width not a multiple of 4";

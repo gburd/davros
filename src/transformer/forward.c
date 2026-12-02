@@ -25,6 +25,7 @@
 #include "transformer/attention.h"
 #include "transformer/embedding.h"
 #include "transformer/ffn.h"
+#include "transformer/encoder.h"
 #include "core/hardware_profile.h"
 
 /*
@@ -59,12 +60,28 @@ void transformer_embed_token(float *out, int token, const Config *cfg,
     for (int i = 0; i < dim; i++) out[i] *= cfg->embd_scale;
 }
 
+void transformer_norm(float *out, const float *x, const float *w, const float *b, int n,
+                      const Config *cfg) {
+  if (cfg->layer_norm) encoder_layernorm(out, x, w, b, n, cfg->rms_norm_eps);
+  else tn_rmsnorm(out, x, w, n, cfg->rms_norm_eps);
+}
+
 /* Gemma's final soft-cap: logits -> c * tanh(logit / c), n_rows rows. */
 static void logits_softcap(float *logits, const Config *cfg, int n_rows) {
   if (cfg->final_softcap <= 0.0f) return;
   const float c = cfg->final_softcap, inv = 1.0f / c;
   const size_t n = (size_t)n_rows * (size_t)cfg->vocab_size;
   for (size_t i = 0; i < n; i++) logits[i] = c * tanhf(logits[i] * inv);
+}
+
+/* The classifier's bias (Phi-2), then the soft cap, over n_rows rows. */
+static void logits_finish(float *logits, const Config *cfg, const TransformerWeights *w,
+                          int n_rows) {
+  for (int k = 0; w->wcls_b && k < n_rows; k++) {
+    float *row = logits + (size_t)k * cfg->vocab_size;
+    tn_vec_add(row, row, w->wcls_b, cfg->vocab_size);
+  }
+  logits_softcap(logits, cfg, n_rows);
 }
 
 float *transformer_forward(int token, int pos, const Config *cfg,
@@ -152,7 +169,7 @@ float *transformer_forward(int token, int pos, const Config *cfg,
     /* Step 3: Final RMSNorm */
     if (w->rms_final_weight) {
       int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-      tn_rmsnorm(s->x, s->x, w->rms_final_weight, dim, cfg->rms_norm_eps);
+      transformer_norm(s->x, s->x, w->rms_final_weight, w->final_norm_b, dim, cfg);
       if (t_step) {
           tn_step_timing_add(TN_STEP_18_FINAL_RMSNORM,
                              tn_step_timing_now_ns() - t_step);
@@ -244,7 +261,7 @@ float *transformer_forward(int token, int pos, const Config *cfg,
     }
   }
 
-  logits_softcap(s->logits, cfg, 1);
+  logits_finish(s->logits, cfg, w, 1);
 
   /* Step 19: dump top-8 logit values + their token indices for LM head verification */
   if (g_dump_fp) {
@@ -312,7 +329,7 @@ static void forward_rows_logits(SpecBatchScratch *sb, const TransformerWeights *
   if (w->rms_final_weight) {
     for (int k = 0; k < n_tokens; k++) {
       float *x_k = sb->x + (size_t)k * dim;
-      tn_rmsnorm(x_k, x_k, w->rms_final_weight, dim, cfg->rms_norm_eps);
+      transformer_norm(x_k, x_k, w->rms_final_weight, w->final_norm_b, dim, cfg);
     }
   }
   if (t_step) {
@@ -350,7 +367,7 @@ static void forward_rows_logits(SpecBatchScratch *sb, const TransformerWeights *
       tn_matmul_bf16_batch(logits_out, sb->x, w->wcls, dim, cfg->vocab_size, n_tokens, tp);
     }
   }
-  logits_softcap(logits_out, cfg, n_tokens);
+  logits_finish(logits_out, cfg, w, n_tokens);
   if (t_step) {
     tn_step_timing_add(TN_STEP_19_LM_HEAD, tn_step_timing_now_ns() - t_step);
   }

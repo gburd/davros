@@ -580,6 +580,9 @@ static const char *layer_unsupported(const TransformerWeights *w, int l, int hos
         return "post-norms (Gemma) are not on the " CU_API " path yet";
     if ((w->bo && w->bo[l]) || (w->attn_sinks && w->attn_sinks[l]))
         return "attention output bias and sinks (GPT-OSS) are not on the " CU_API " path yet";
+    if ((w->b1 && w->b1[l]) || (w->b2 && w->b2[l]) || (w->att_norm_b && w->att_norm_b[l]))
+        return "FFN and attention-norm biases (Phi-2) are not on the " CU_API " path yet";
+    if (!w->w3[l]) return "a gateless FFN (Phi-2) is not on the " CU_API " path yet";
     return NULL;
 }
 
@@ -677,6 +680,11 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
         cfg->attn_scale != 0.0f || cfg->swa_window > 0)
         return "Gemma's scales, soft caps and sliding windows are not on the " CU_API " path yet";
     if (cfg->act_type != 0 && cfg->act_type != 1) return "only SiLU and ReLU^2 gates run on " CU_API;
+    if (cfg->layer_norm || cfg->parallel_ffn)
+        return "LayerNorm and the parallel attention + FFN block (Phi-2) are not on the " CU_API
+               " path yet";
+    if (w->final_norm_b || w->wcls_b)
+        return "final-norm and classifier biases (Phi-2) are not on the " CU_API " path yet";
     if (cfg->n_heads % cfg->n_kv_heads) return "heads not a multiple of KV heads";
     if (!cu_attn_ok(hd, cfg->n_heads / cfg->n_kv_heads))
         return CU_API " attention takes head widths 64, 128 and 256 with at most 8 query heads per KV head";

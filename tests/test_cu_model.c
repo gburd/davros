@@ -1287,6 +1287,68 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     free(gl); free(one);
     cu_model_free(p);
 }
+
+/* cu_model_supported refuses every Config and weight feature the kernels do
+ * not implement (2026-12-02: a Command-R file passed it). Needs no GPU and
+ * no model file, only the host's helpers (cu_set_host): a small dense F16
+ * model is taken, then each feature alone must be refused. A family that
+ * adds a feature the kernels lack adds its case here and its refusal there. */
+enum { SR_L = 2, SR_DIM = 256 };
+static float sr_norm[SR_DIM], sr_bias[SR_DIM], sr_embd[8 * SR_DIM];
+static float *sr_norms[SR_L], *sr_biases[SR_L], *sr_none[SR_L];
+static tn_i8 *sr_ws[SR_L], *sr_none_w[SR_L];
+static int sr_types[SR_L];
+static void supported_refusals(void) {
+    static float sr_w[SR_DIM * SR_DIM];
+    Config c0;
+    TransformerWeights w0;
+    MoEConfig mc;
+    memset(&c0, 0, sizeof(c0)); memset(&w0, 0, sizeof(w0)); memset(&mc, 0, sizeof(mc));
+    c0.dim = SR_DIM; c0.hidden_dim = SR_DIM; c0.n_layers = SR_L; c0.n_heads = 4; c0.n_kv_heads = 2;
+    c0.vocab_size = 8; c0.seq_len = 64; c0.rope_theta = 10000.0f; c0.rms_norm_eps = 1e-5f;
+    c0.rope_yarn_attn_factor = 1.0f;
+    for (int l = 0; l < SR_L; l++) {
+        sr_norms[l] = sr_norm; sr_biases[l] = sr_bias; sr_ws[l] = (tn_i8 *)(void *)sr_w;
+        sr_types[l] = WEIGHT_TYPE_F16;
+    }
+    w0.wq = w0.wk = w0.wv = w0.wo = w0.w1 = w0.w2 = w0.w3 = sr_ws;
+    w0.wq_type = w0.wk_type = w0.wv_type = w0.wo_type = sr_types;
+    w0.w1_type = w0.w2_type = w0.w3_type = sr_types;
+    w0.rms_att_weight = w0.rms_ffn_weight = sr_norms;
+    w0.rms_post_att_weight = w0.rms_post_ffn_weight = w0.bo = w0.attn_sinks = sr_none;
+    w0.rms_final_weight = sr_norm;
+    w0.embd_f32 = sr_embd;
+    const char *why = cu_model_supported(&c0, &w0, &mc);
+    char msg[200];
+    snprintf(msg, sizeof(msg), "cu_model_supported takes a small dense F16 model (%s)",
+             why ? why : "taken");
+    TEST_ASSERT(why == NULL, msg);
+    static const char *const what[] = {
+        "LayerNorm (Phi-2)", "a parallel attention + FFN block", "an FFN up bias",
+        "an FFN down bias", "an attention-norm bias", "a final-norm bias", "a classifier bias",
+        "a gateless FFN (no w3)",
+    };
+    for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
+        Config c = c0;
+        TransformerWeights w = w0;
+        switch (i) {
+        case 0: c.layer_norm = 1; break;
+        case 1: c.parallel_ffn = 1; break;
+        case 2: w.b1 = sr_biases; break;
+        case 3: w.b2 = sr_biases; break;
+        case 4: w.att_norm_b = sr_biases; break;
+        case 5: w.final_norm_b = sr_bias; break;
+        case 6: w.wcls_b = sr_bias; break;
+        case 7: w.w3 = sr_none_w; break;
+        default: break;
+        }
+        why = cu_model_supported(&c, &w, &mc);
+        snprintf(msg, sizeof(msg), "cu_model_supported refuses %s (%s)", what[i],
+                 why ? why : "accepted");
+        TEST_ASSERT(why != NULL, msg);
+    }
+}
+
 #endif
 
 int main(void) {
@@ -1296,6 +1358,8 @@ int main(void) {
 #else
     tn_simd_init();
     tn_q8_0_f32_activations = 1;
+    cu_set_host(dv_backend_host());
+    supported_refusals();
     const char *path = getenv("DAVROS_TEST_MODEL");
     if (!path) path = "models/smollm2-q8_0.gguf";
     FILE *f = fopen(path, "rb");
