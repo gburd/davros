@@ -4,6 +4,34 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-02. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-01: Qwen3.5 on the batched rows path (wip/w8-batch, ROADMAP 3.1)
+
+- What: `qwen35_attention_forward_rows()` (transformer/qwen35_attention.c) runs rows of several
+  states, as the dense, Qwen3, MLA and Mamba rows paths do: the projections once over all rows,
+  the per-token work per row through helpers the one-row path now calls too (`q35_full_qk`,
+  `q35_full_store`, `q35_full_head`, `q35_linear_gate`, `q35_conv_channel`,
+  `q35_linear_qk_norm`, `q35_delta_head`, `q35_gated_norm_head`). Full attention writes every
+  row's K/V before any row reads, then heads over the pool; linear attention runs the conv per
+  channel and the recurrence per v-head over the pool, rows in order. `attention_forward_multi`
+  dispatches to it; `transformer_forward_multi_supported` admits Qwen3.5 (not the PrismML Q2_0
+  files, which have no batched head). `run_state_alloc_model` gives a slot its q35 state; the
+  batch core keeps such slots unpaged with speculative decoding off (`moe_is_recurrent`).
+  `kv_strategy_bytes_per_token` counts the full-attention layers only, and
+  `run_state_kv_reserve`/`_release` commit and release the q35 caches (`RunState.q35_head_dim`).
+- Why: Qwen3.5 served one request at a time and prefilled token by token (ROADMAP 3.1).
+- Measured (c7i.4xlarge, 8 threads pinned, idle, 4 rounds interleaved against master 28065fe0):
+  Qwen3.5-0.8B Q8_0 bench_parallel --parallel 4, 4 clients x 64 tokens 41.8-42.7 -> 135.8-136.7
+  tok/s; 1 client 42.2-42.5 -> 53.6-54.3 (a 22-token chat prompt prefilled in one pass instead of
+  token by token); CLI decode of one request 55.4-55.6 -> 55.7-55.9 tok/s
+  (evidence/3-03-rounds-c7i.txt in the worker's scratch); --perplexity 10x512 99.2 -> 8.8 s (Q4_K_M 78.1 -> 21.3 s), PPL unchanged; greedy text
+  equal alone and batched (4/4).
+- Still refused: the CPU backend's parts, --imatrix-collect, --fit-measure, the trellis Hessian,
+  the speculative verify (`transformer_forward_batch`).
+- Affected: transformer/{qwen35_attention,attention,forward}.c, core/{qwen35_run_state,
+  qwen3moe_run_state,run_state}.c, kv_cache/kv_strategy.c, engine/batch_core.c,
+  backend/cpu_backend.c, quant/{fit_measure,imatrix_collect,trellis_hessian}.c, api/{http_server,
+  served_model}.c, tests/{test_forward_batch,test_gguf_loader_checks}.c.
+
 ### 2026-12-02: wip/w7-eval review fixes (eval harness, watchdog tests)
 
 - What: check_eval.sh matches fixtures by `model_sha256_16MiB` and exits 2 when nothing ran;
