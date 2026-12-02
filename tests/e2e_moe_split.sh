@@ -198,7 +198,8 @@ if [ -n "$ref" ] && start_server --device "$DEV" --n-cpu-moe 0 --placement singl
     if [ "$pl" = "0 $n_layers" ] && ! grep -q "MoE split" "$TMP/server.log" && [ "$pb" = 256 ]; then
         pass "--n-cpu-moe 0: no split (moe_cpu_layers 0, the GPU's $pb-row steps)"
     else
-        fail "--n-cpu-moe 0: placement '$pl', batch '$pb', $(grep -m1 'MoE split' "$TMP/server.log")"
+        fail "--n-cpu-moe 0: placement '$pl', batch '$pb'," \
+            "$(grep -m1 'MoE split' "$TMP/server.log")"
     fi
 elif [ -n "$ref" ]; then
     fail "--n-cpu-moe 0 server never became ready: $(tail -3 "$TMP/server.log")"

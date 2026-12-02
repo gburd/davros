@@ -874,7 +874,8 @@ static void moe_split(CuDev *d, LoadedModel *M, ThreadPool *tp) {
         TEST_ASSERT(h.calls - calls0 == 8ULL * (unsigned long long)nh,
                     "each step hands each host layer's rows to the host once");
         TEST_ASSERT(e[4] < SPLIT_MAX_REL,
-                    "MoE split single rows: the median row's logits within SPLIT_MAX_REL of the CPU");
+                    "MoE split single rows: the median row's logits within SPLIT_MAX_REL of "
+                    "the CPU");
     }
     free(gl);
     cu_model_free(p);

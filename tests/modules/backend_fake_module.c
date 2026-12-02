@@ -102,8 +102,8 @@ static const char *ok_host_ffn(const DvDevice *d, const Config *c, const Transfo
     (void)d; (void)c; (void)w; (void)mc;
     return "fake";
 }
-static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI, .name = "fake",
-                                    .host_ffn_supported = ok_host_ffn };
+static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI,
+                                    .name = "fake", .host_ffn_supported = ok_host_ffn };
 #endif
 
 /* A TransformerWeights with a field added after the host was built. */
