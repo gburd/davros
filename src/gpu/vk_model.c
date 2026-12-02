@@ -1847,8 +1847,11 @@ int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const 
 #define SPLIT_SPIN_NS 20000000LL
 /* The same for a streamed step's segments, which copy a layer's experts
  * (393 MB for Qwen3-30B-A3B, tens of ms over PCIe): past SPLIT_SPIN_NS the
- * blocking wait added about 10 ms to each on the RTX 3070 Ti. The thread
- * has nothing else to do meanwhile (the pool's fill ran before the wait). */
+ * blocking wait added about 10 ms to each on the RTX 3070 Ti (NVIDIA 595's
+ * late wake-ups; the spin is sized for them). The thread has nothing else
+ * to do meanwhile (the pool's fill ran before the wait), but it is a busy
+ * core beside the pool's threads for the 30 to 90 ms a streamed layer
+ * takes. */
 #define STREAM_SPIN_NS 1000000000LL
 
 /* A step of a MoE split part (m->host): one segment per host layer, each
@@ -1994,14 +1997,17 @@ static int forward_streamed(VkModel *m, int n, const unsigned char *want, int sp
         if (vk_submit_nowait(m->vk) != 0) break;
         int b = k & 1;
         if (ovl) {
-            /* stop's set is in st_host[b]; fill the next one meanwhile. */
-            if (vk_xfer_copy(m->vk, b, m->st_host[b], m->st_dev[b], m->st_lay[stop].bytes) != 0)
+            /* stop's set is in st_host[b]; fill the next one meanwhile. A
+             * failure leaves the segment in flight: wait for it, so the next
+             * step's begin and submit do not reset a pending command buffer
+             * and fence. */
+            int nx = -1;
+            if (vk_xfer_copy(m->vk, b, m->st_host[b], m->st_dev[b], m->st_lay[stop].bytes) != 0 ||
+                ((nx = next_host_layer(m, stop + 1)) >= 0 && vk_xfer_wait(m->vk, 1 - b) != 0)) {
+                (void)vk_wait_spin(m->vk, 0);
                 break;
-            int nx = next_host_layer(m, stop + 1);
-            if (nx >= 0) {
-                if (vk_xfer_wait(m->vk, 1 - b) != 0) break;
-                stream_fill(m, nx, 1 - b);
             }
+            if (nx >= 0) stream_fill(m, nx, 1 - b);
         } else {
             stream_fill(m, stop, b);
         }
