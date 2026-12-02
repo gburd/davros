@@ -74,13 +74,16 @@ static void logits_softcap(float *logits, const Config *cfg, int n_rows) {
   for (size_t i = 0; i < n; i++) logits[i] = c * tanhf(logits[i] * inv);
 }
 
-/* The classifier's bias (Phi-2), then the soft cap, over n_rows rows. */
+/* The classifier's bias (Phi-2), the logit scale (Granite), then the soft
+ * cap, over n_rows rows. */
 static void logits_finish(float *logits, const Config *cfg, const TransformerWeights *w,
                           int n_rows) {
   for (int k = 0; w->wcls_b && k < n_rows; k++) {
     float *row = logits + (size_t)k * cfg->vocab_size;
     tn_vec_add(row, row, w->wcls_b, cfg->vocab_size);
   }
+  if (cfg->logit_scale > 0.0f)
+    tn_vec_scale(logits, cfg->logit_scale, n_rows * cfg->vocab_size);
   logits_softcap(logits, cfg, n_rows);
 }
 

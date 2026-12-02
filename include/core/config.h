@@ -80,6 +80,13 @@ typedef struct {
     int   parallel_ffn;    /* the FFN reads the attention's normed input and both outputs
                               add to the residual; NB: the attention leaves that input in
                               RunState.xb (SpecBatchScratch.xb) for ffn_forward */
+    /* Granite (2026-12-02, llama.cpp granite.cpp); 0 for every other model.
+     * embd_scale and attn_scale above carry its embedding and attention
+     * multipliers. */
+    float residual_scale;  /* the attention's and the FFN's outputs times this before
+                              their residual add; 0 = 1 */
+    float logit_scale;     /* logits times this (Granite: 1 / its logit_scale, as llama.cpp
+                              scales); 0 = 1 */
 } Config;
 
 /* True for a layer without RoPE (Llama 4, with full attention; SmolLM3). */

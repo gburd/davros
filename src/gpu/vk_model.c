@@ -419,6 +419,8 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
                "yet";
     if (w->final_norm_b || w->wcls_b)
         return "final-norm and classifier biases (Phi-2) are not on the GPU path yet";
+    if (cfg->residual_scale != 0.0f || cfg->logit_scale != 0.0f)
+        return "residual and logit scales (Granite) are not on the GPU path yet";
     if (w->embd_raw)
         return "a quantized embedding table kept in the file is not on the GPU path yet";
     for (int l = 0; l < cfg->n_layers; l++) {

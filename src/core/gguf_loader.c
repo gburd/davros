@@ -296,7 +296,7 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
 static const char *const k_supported_archs[] = {
     "llama", "llama4", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba",
     "nemotron_h_moe", "gemma2", "gemma3", "phi2", "phi3", "gpt-oss", "smollm3",
-    "starcoder2", "bert", "nomic-bert", "modern-bert", "bitnet*", NULL
+    "starcoder2", "granite", "bert", "nomic-bert", "modern-bert", "bitnet*", NULL
 };
 
 /* Families whose names the generic path would accept but whose models it
@@ -325,7 +325,8 @@ static int arch_is_phi(const char *arch) {
  * LongRoPE, Phi-2's parallel FFN). */
 static int arch_wide_attention(const char *arch) {
     return arch_is_gemma(arch) || arch_is_phi(arch) || strcmp(arch, "gpt-oss") == 0 ||
-           strcmp(arch, "llama4") == 0 || strcmp(arch, "smollm3") == 0;
+           strcmp(arch, "llama4") == 0 || strcmp(arch, "smollm3") == 0 ||
+           strcmp(arch, "granite") == 0;
 }
 
 /* Bidirectional encoders (embedding models only, transformer/encoder.h). */
@@ -519,6 +520,44 @@ static TernaryError phi3_config(Config *cfg, const GGUFHeader *hdr) {
         cfg->rope_freq_factors = sf;
         cfg->rope_n_freq_factors = rd / 2;
         cfg->rope_factors_long = lf;
+    }
+    return TN_OK;
+}
+
+/* Granite 3.x (2026-12-02), as llama.cpp's granite.cpp: the embedding
+ * times embedding_scale, attention.scale instead of 1/sqrt(head width),
+ * each block's output times residual_scale before its residual add, and
+ * the logits divided by logit_scale (required). rope.scaling.finetuned
+ * false turns RoPE off, a case no published file has: refused. So are the
+ * optional attention-output and FFN biases granite.cpp reads, which no
+ * published Granite 3.x file has either. */
+static TernaryError granite_config(Config *cfg, const GGUFHeader *hdr) {
+    const char *keys[4] = { "granite.embedding_scale", "granite.attention.scale",
+                            "granite.residual_scale", "granite.logit_scale" };
+    float *dst[4] = { &cfg->embd_scale, &cfg->attn_scale, &cfg->residual_scale, &cfg->logit_scale };
+    for (int i = 0; i < 4; i++) {
+        const GGUFMeta *m = gguf_meta_find(hdr, keys[i]);
+        if (!m && i < 3) continue;
+        if (!m || m->val_type != GGUF_VAL_FLOAT32 || !(m->val.f32 > 0.0f)) {
+            fprintf(stderr, "[gguf_loader] granite: %s must be a positive float\n", keys[i]);
+            return TN_ERR_INVALID_CONFIG;
+        }
+        *dst[i] = i == 3 ? 1.0f / m->val.f32 : m->val.f32;
+    }
+    const GGUFMeta *ft = gguf_meta_find(hdr, "granite.rope.scaling.finetuned");
+    if (ft && ft->val_type == GGUF_VAL_BOOL && !ft->val.boolean) {
+        fprintf(stderr, "[gguf_loader] granite: rope.scaling.finetuned false (no RoPE) is not "
+                        "supported\n");
+        return TN_ERR_UNSUPPORTED;
+    }
+    static const char *const biases[4] = { "blk.0.attn_output.bias", "blk.0.ffn_gate.bias",
+                                           "blk.0.ffn_up.bias", "blk.0.ffn_down.bias" };
+    for (int i = 0; i < 4; i++) {
+        if (gguf_find_tensor(hdr, biases[i])) {
+            fprintf(stderr, "[gguf_loader] %s: %s (an attention-output or FFN bias) is not "
+                            "supported\n", hdr->arch, biases[i]);
+            return TN_ERR_UNSUPPORTED;
+        }
     }
     return TN_OK;
 }
@@ -730,6 +769,10 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
     /* SmolLM3 (llama.cpp smollm3.cpp): every fourth layer, from layer 3,
      * has no RoPE; with attn_temp_scale 0 its queries keep their scale. */
     if (strcmp(hdr->arch, "smollm3") == 0) cfg->nope_step = 4;
+    if (strcmp(hdr->arch, "granite") == 0) {
+        TernaryError ge = granite_config(cfg, hdr);
+        if (ge != TN_OK) return ge;
+    }
     if (strcmp(hdr->arch, "llama") == 0) {
         /* Mistral 7B v0.1 (config.json sliding_window 4096): every layer
          * attends to its last attention.sliding_window positions, as

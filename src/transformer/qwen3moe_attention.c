@@ -436,6 +436,7 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
     q3_add_bias(out, w->bo ? w->bo[layer] : NULL, dim);
     if (w->rms_post_att_weight && w->rms_post_att_weight[layer])   /* Gemma post-norm */
         tn_rmsnorm(out, out, w->rms_post_att_weight[layer], dim, cfg->rms_norm_eps);
+    if (cfg->residual_scale > 0.0f) tn_vec_scale(out, cfg->residual_scale, dim);   /* Granite */
     tn_vec_add(s->x, s->x, out, dim);
     if (t_step) {
         tn_step_timing_add(TN_STEP_12_POST_ATTN,
@@ -609,6 +610,7 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
     for (int k = 0; w->rms_post_att_weight && w->rms_post_att_weight[layer] && k < n_tokens; k++)
         tn_rmsnorm(out + (size_t)k * dim, out + (size_t)k * dim, w->rms_post_att_weight[layer],
                    dim, cfg->rms_norm_eps);
+    if (cfg->residual_scale > 0.0f) tn_vec_scale(out, cfg->residual_scale, n_tokens * dim);
     tn_vec_add(sb->x, sb->x, out, n_tokens * dim);
     if (t_step) {
         tn_step_timing_add(TN_STEP_12_POST_ATTN,

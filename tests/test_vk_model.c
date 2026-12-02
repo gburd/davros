@@ -884,6 +884,7 @@ static void supported_refusals(void) {
         "an FFN down bias", "an attention-norm bias", "a final-norm bias", "a classifier bias",
         "a gateless FFN (no w3)",
         "an FFN-norm bias (StarCoder2)",
+        "a residual scale (Granite)", "a logit scale",
     };
     for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
         Config c = c0;
@@ -926,6 +927,8 @@ static void supported_refusals(void) {
         case 32: w.wcls_b = sr_bias; break;
         case 33: w.w3 = sr_none_w; break;
         case 34: w.ffn_norm_b = sr_biases; break;
+        case 35: c.residual_scale = 0.22f; break;
+        case 36: c.logit_scale = 0.25f; break;
         default: break;
         }
         char msg[160];

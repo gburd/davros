@@ -787,6 +787,9 @@ static void ref_moe_ffn(GGUFHeader *h, const float *xb, float *out) {
  * dense or Mixtral FFN; returns logits of the last of n_pos tokens 1, 2, ... */
 static int g_ref_window = 0;   /* > 0: each position attends to its last g_ref_window */
 static int g_ref_nope = 0;     /* 1: no RoPE (a NoPE layer) */
+/* Granite's multipliers in the reference: embedding, attention scale,
+ * residual, logit divisor (0 = none) */
+static float g_ref_gr[4];
 
 static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
     enum { MAXP = 6 };
@@ -796,6 +799,7 @@ static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
     for (int pos = 0; pos < n_pos; pos++) {
         int tok = pos + 1;
         for (int i = 0; i < D; i++) x[i] = tdata(h, "token_embd.weight")[tok * D + i];
+        for (int i = 0; g_ref_gr[0] > 0.0f && i < D; i++) x[i] *= g_ref_gr[0];
         ref_rmsnorm(xb, x, tdata(h, "blk.0.attn_norm.weight"), D);
         ref_matvec(q, xb, tdata(h, "blk.0.attn_q.weight"), D, qw);
         ref_matvec(kc[pos], xb, tdata(h, "blk.0.attn_k.weight"), D, kw);
@@ -816,7 +820,7 @@ static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
             for (int t = t0; t <= pos; t++) {
                 float sc = 0.0f;
                 for (int i = 0; i < hd; i++) sc += q[hh * hd + i] * kc[t][kh * hd + i];
-                att[t] = sc / sqrtf((float)hd);
+                att[t] = g_ref_gr[1] > 0.0f ? sc * g_ref_gr[1] : sc / sqrtf((float)hd);
                 if (att[t] > mx) mx = att[t];
             }
             for (int t = t0; t <= pos; t++) { att[t] = expf(att[t] - mx); sum += att[t]; }
@@ -827,7 +831,8 @@ static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
             }
         }
         ref_matvec(tmp, o, tdata(h, "blk.0.attn_output.weight"), qw, D);
-        for (int i = 0; i < D; i++) x[i] += tmp[i];
+        const float rs = g_ref_gr[2] > 0.0f ? g_ref_gr[2] : 1.0f;
+        for (int i = 0; i < D; i++) x[i] += rs * tmp[i];
         ref_rmsnorm(xb, x, tdata(h, "blk.0.ffn_norm.weight"), D);
         if (find_mut(h, "blk.0.ffn_gate_inp.weight")) {
             ref_moe_ffn(h, xb, tmp);
@@ -837,13 +842,13 @@ static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
             for (int i = 0; i < FF; i++) ffa[i] = ffa[i] / (1.0f + expf(-ffa[i])) * ffb[i];
             ref_matvec(tmp, ffa, tdata(h, "blk.0.ffn_down.weight"), FF, D);
         }
-        for (int i = 0; i < D; i++) x[i] += tmp[i];
+        for (int i = 0; i < D; i++) x[i] += rs * tmp[i];
     }
     ref_rmsnorm(xb, x, tdata(h, "output_norm.weight"), D);
     for (int v = 0; v < V; v++) {
         float acc = 0.0f;
         for (int i = 0; i < D; i++) acc += bf16_trunc(tdata(h, "token_embd.weight")[v * D + i]) * xb[i];
-        logits[v] = acc;
+        logits[v] = g_ref_gr[3] > 0.0f ? acc / g_ref_gr[3] : acc;
     }
 }
 
@@ -2821,6 +2826,79 @@ static void test_attention_sinks_per_head(void) {
 #define PROT 4    /* rotated dims per head (partial rotary) */
 #define PORIG 3   /* rope.scaling.original_context_length */
 
+/* Granite: the llama fixture with Granite's four multipliers (embedding
+ * 1.5, attention scale 0.4, residual 0.22, logits / 8) matches the
+ * reference with them, one token at a time and batched; a file without
+ * logit_scale is refused. ffn_down is scaled so the FFN's share of the
+ * residual stream shows in the logits. */
+static void test_granite_multipliers(void) {
+    enum { NP = 4 };
+    GGUFHeader *h = build_llama("granite", 0);
+    GGUFTensor *fd = find_mut(h, "blk.0.ffn_down.weight");
+    for (size_t k = 0; k < fd->size_bytes / sizeof(float); k++) ((float *)fd->data)[k] *= 20.0f;
+    meta_f32(h, "embedding_scale", 1.5f);
+    meta_f32(h, "attention.scale", 0.4f);
+    meta_f32(h, "residual_scale", 0.22f);
+    meta_f32(h, "logit_scale", 8.0f);
+    Loaded L;
+    TEST_ASSERT(load(h, &L) == TN_OK && L.cfg.embd_scale == 1.5f && L.cfg.attn_scale == 0.4f &&
+                L.cfg.residual_scale == 0.22f && L.cfg.logit_scale == 0.125f,
+                "granite loads with its multipliers");
+    L.cfg.seq_len = 8;
+    float ref[V], plain[V], maxr = 0.0f, dplain = 0.0f, d1 = INFINITY, d2 = INFINITY;
+    ref_forward(h, D / H, NP, plain);
+    g_ref_gr[0] = 1.5f, g_ref_gr[1] = 0.4f, g_ref_gr[2] = 0.22f, g_ref_gr[3] = 8.0f;
+    ref_forward(h, D / H, NP, ref);
+    memset(g_ref_gr, 0, sizeof(g_ref_gr));
+    for (int v = 0; v < V; v++) {
+        maxr = fmaxf(maxr, fabsf(ref[v]));
+        dplain = fmaxf(dplain, fabsf(plain[v] - ref[v]));
+    }
+    TEST_ASSERT(dplain > 1e-2f * maxr, "the multipliers change the reference's logits");
+    RunState s;
+    if (run_state_alloc_model(&s, &L.cfg, &L.mc, L.cfg.seq_len) == TN_OK) {
+        float *lg = NULL;
+        for (int pos = 0; pos < NP; pos++)
+            lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+        d1 = 0.0f;
+        for (int v = 0; lg && v < V; v++) d1 = fmaxf(d1, fabsf(lg[v] - ref[v]));
+        if (!lg) d1 = INFINITY;
+        run_state_free_model(&s, &L.cfg, &L.mc);
+    }
+    TEST_ASSERT(d1 < 1e-4f * maxr, "granite decode matches the reference");
+    SpecBatchScratch sb;
+    memset(&sb, 0, sizeof(sb));
+    if (run_state_alloc_model(&s, &L.cfg, &L.mc, L.cfg.seq_len) == TN_OK &&
+        spec_batch_scratch_alloc(&sb, &L.cfg, NP) == TN_OK) {
+        int toks[NP] = { 1, 2, 3, 4 }, pos[NP] = { 0, 1, 2, 3 };
+        RunState *st[NP] = { &s, &s, &s, &s };
+        unsigned char want[NP] = { 0, 0, 0, 1 };
+        float lg[V];
+        if (transformer_forward_multi_ex(toks, pos, st, NP, want, &L.cfg, &L.w, &sb, &L.mc, NULL,
+                                         lg) == TN_OK) {
+            d2 = 0.0f;
+            for (int v = 0; v < V; v++) d2 = fmaxf(d2, fabsf(lg[v] - ref[v]));
+        }
+        run_state_free_model(&s, &L.cfg, &L.mc);
+    }
+    spec_batch_scratch_free(&sb);
+    TEST_ASSERT(d2 < 1e-4f * maxr, "granite batched prefill matches the reference");
+    unload(&L, h);
+    h = build_llama("granite", 0);
+    Config cfg;
+    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_INVALID_CONFIG,
+                "granite without logit_scale is refused");
+    free_bufs();
+    free(h);
+    h = build_llama("granite", 0);
+    meta_f32(h, "logit_scale", 8.0f);
+    tensor_f32(h, "blk.0.attn_output.bias", D, 0);
+    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED,
+                "granite with an attention-output bias is refused");
+    free_bufs();
+    free(h);
+}
+
 /* 1-layer phi3 fixture: dim D (8), one head of 8 and one KV head, wider
  * than its rotated part (PROT 4); fused attn_qkv
  * (Q, K, V rows) and ffn_up (gate rows, then up rows), short and long
@@ -3964,6 +4042,7 @@ int main(void) {
     RUN_TEST(test_phi2_matches_reference);
     RUN_TEST(test_smollm3_nope_layers);
     RUN_TEST(test_starcoder2_matches_reference);
+    RUN_TEST(test_granite_multipliers);
     RUN_TEST(test_bert_encoder_matches_reference);
     RUN_TEST(test_modern_bert_matches_reference);
     RUN_TEST(test_qwen3_reranker);

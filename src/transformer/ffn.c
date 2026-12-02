@@ -181,6 +181,7 @@ TernaryError ffn_forward(RunState *s, const TransformerWeights *w,
 
     if (w->rms_post_ffn_weight && w->rms_post_ffn_weight[layer])   /* Gemma post-norm */
         tn_rmsnorm(s->xb, s->xb, w->rms_post_ffn_weight[layer], dim, cfg->rms_norm_eps);
+    if (cfg->residual_scale > 0.0f) tn_vec_scale(s->xb, cfg->residual_scale, dim);   /* Granite */
 
     /* Step 7: Residual connection — s->x += s->xb */
     tn_vec_add(s->x, s->x, s->xb, dim);
@@ -277,6 +278,7 @@ TernaryError ffn_forward_batch(RunState *s, SpecBatchScratch *sb,
     for (int k = 0; w->rms_post_ffn_weight && w->rms_post_ffn_weight[layer] && k < n_tokens; k++)
         tn_rmsnorm(sb->xb + (size_t)k * dim, sb->xb + (size_t)k * dim, w->rms_post_ffn_weight[layer],
                    dim, cfg->rms_norm_eps);
+    if (cfg->residual_scale > 0.0f) tn_vec_scale(sb->xb, cfg->residual_scale, n_tokens * dim);
 
     tn_vec_add(sb->x, sb->x, sb->xb, n_tokens * dim);
     if (t_step) {
