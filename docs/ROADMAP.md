@@ -340,7 +340,7 @@ Status 2026-11-16: items 1–7 merged. Items 8 and 9 not started.
 davros is a libxtc program. Items 1–7 put the server on libxtc. Items 8–15 finish the job:
 every davros mode runs as a libxtc app, every remaining thread and lock is replaced or
 justified by a measurement, and every libxtc facility that fits a davros job is used. Where
-libxtc lacks something, the gap goes upstream as a report (`/tmp/libxtc-reports/`) and davros
+libxtc lacks something, the gap goes upstream as a report (`/scratch/davros/libxtc-reports/`) and davros
 waits for the fix rather than building its own (decision log 2026-11-11).
 
 1. P0 (**done 2026-11-09**; pin moved to 2.2.0 on 2026-11-18): libxtc as a submodule pinned to `v2.1.2`, built per variant;
@@ -355,9 +355,10 @@ waits for the fix rather than building its own (decision log 2026-11-11).
    surveyed engine restarts its core; vLLM's contract is "restart the process".
 4. (**done 2026-11-10**) Serving metrics (scope §3.4): TTFT, inter-token latency,
    end-to-end, queue time as histograms; running/waiting, KV use, prefix hits, step time,
-   rows per step, rejections, engine mailbox depth. (scope 2.7; S) Open: prefill time,
-   preemptions (needs Stage 3.3c), and the check that `vllm bench serve` percentiles match
-   the histograms within one bucket on a quiet host.
+   rows per step, rejections, engine mailbox depth. (scope 2.7; S) (**2026-12-02**: prefill
+   time as `davros_request_prefill_time_seconds`, once per generation request; preemptions are
+   `davros_preemptions_total`.) Open: the check that `vllm bench serve` percentiles match the
+   histograms within one bucket on a quiet host.
 5. (**2026-11-19**: on libxtc 2.2.0's external completions, the real device workers and the GPU
    fence path are under the simulation; `EngineDeviceOps` is gone.) (**done 2026-11-10**:
    `make check-dst`, `make check-dst-bugs`, ctest `dst_engine` with
@@ -378,8 +379,11 @@ waits for the fix rather than building its own (decision log 2026-11-11).
    (2026-11-12). libxtc's crash dump on abort (2026-11-12: the crash handler keeps SIGABRT
    next to the fault guard; since libxtc 2.2.0 a fault on a device or SIMD thread dumps too,
    report 02).
-   Open: `--trace-requests`. (2026-11-18: every proc named and request procs labelled with
-   their request id in `/debug/procs`, device threads named in traces, U3-U5.)
+   (2026-11-18: every proc named and request procs labelled with their request id in
+   `/debug/procs`, device threads named in traces, U3-U5.) (**2026-12-02**: `--trace-requests`
+   records each request's path (admission, start, its own engine's steps, done) from libxtc's
+   tail ring, served by `GET /debug/trace?id=` with `--trace-requests` or `--debug-endpoints`;
+   no request text; off by default at the cost of one relaxed load per event site.)
 
 8. **One runtime for every mode.** The CLI's one-shot generation, the REPL, `/agent`,
    `--perplexity`, `--calibrate`, `--remote-layers` and the vision path run as an `xtc_app`
@@ -444,7 +448,9 @@ waits for the fix rather than building its own (decision log 2026-11-11).
     (**2026-11-30**: `--otlp-endpoint` exports one span per request (OTLP/HTTP JSON, `traceparent`
     honoured) from its own thread, so a slow collector or DNS lookup never touches the server's
     loop; spans of requests that end in the shutdown drain are flushed, the last flush capped at
-    2 s. Open: export of `xtc_trace` spans.))
+    2 s. (**2026-12-02**: the spans carry each request's libxtc tail events (admission, start,
+    steps, done), and the encoder routes have spans too. The `xtc_trace` message ring is not
+    exported: it is a send and a receive per message, which no collector needs (not planned).)
 
 Remaining OS threads and locks (2026-11-19), each kept for a measured reason or waiting on
 work in this stage:
@@ -742,9 +748,10 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     so a resume id from another run gets a gap; after a `lost` batch the snapshot is rebuilt from
     the pool; at most 8 subscribers and 16 MiB kept. The stream carries prompt token ids to every
     API key holder. Open: contiguous-KV paths, disk checkpoints, `medium` beyond CPU.)
-26. **OTLP export** of `xtc_trace` spans and request traces (2.15 open). (S) (**2026-11-30**: request
-    spans done (2.15) for the four generation routes; open: `xtc_trace` spans, and spans for the
-    encoder routes: embeddings, rerank, systemone, systemone/batch.)
+26. **OTLP export** of request traces (2.15). (S) (**2026-11-30**: request spans for the four
+    generation routes. **Done 2026-12-02**: spans for the encoder routes (embeddings, rerank,
+    systemone, systemone/batch) and each request's libxtc tail events as span events; the
+    `xtc_trace` message ring is not exported, see 2.15.)
 
 Not planned: prefill/decode disaggregation across machines (vLLM documents that it does not
 raise throughput; survey §1.1), expert parallel and elastic EP, TPU support. Splitting prefill
@@ -1275,7 +1282,7 @@ that needs them.
 | U8 | `xtc_batch_create` after the loop starts | revisit `xtc_batch` for GPU groups |
 | U9 | `xtc_fault_guard_install` keeps an existing signal stack, or can be undone | davros restores it by hand (mistakes 2026-11-10) |
 
-Written up for the libxtc team on 2026-11-11 (`/tmp/libxtc-reports/`, each with evidence and,
+Written up for the libxtc team on 2026-11-11 (`/scratch/davros/libxtc-reports/`, each with evidence and,
 for defects, a reproducer): 01 a contained fault leaks an `XTC_RES_FDS` unit; 02 fault guard
 and crash handler overwrite each other, the guard replaces the signal stack (U9); 03 proc
 names dropped, no labels, no critical-section depth, no application tail events, no trace
@@ -1285,7 +1292,7 @@ no root-supervisor accessor; 06 simulation API not installed, `__xtc_sim_rng`, n
 thread completion seam (U7); 07 `xtc_proc_wait_fd` cannot ignore mail; 08 no wait-for-name,
 no blocking send from threads, no mailbox-room notification; 09 `xtc_log` reads unwritten
 slots; 10 no `xtc_demonitor`; 11 the PSI memory-pressure listener cannot start without root.
-An index is in `/tmp/libxtc-reports/README.md`.
+An index is in `/scratch/davros/libxtc-reports/README.md`.
 
 **2026-11-18: libxtc answered every report** (reply in
 `/scratch/davros/libxtc-reply-2026-11-17.md`): 2.2.0 fixes or adds all of U1, U3-U5, U7-U9
@@ -1303,7 +1310,10 @@ half the runs through `xtc_sim_fd_ready_at` (invariant I9), with ten planted bug
 found two engine bugs (a group starved of the GPU, a fence lost across a restart). The batch core stays davros's: `--enable-sched-policy` costs nothing above
 noise ([report](reports/libxtc-sched-policy-2026-11-18.md), `make XTC_SCHED_POLICY=1`), but
 `xtc_batch`'s recharge and preempt work only on the group's loop while davros grows KV on the
-device thread (report 20). U2 and U6 are still open; report 19 asks for a restart backoff.
+device thread (report 20). (**2026-12-02**: the services subtree restarts a crashed update
+checker or config writer after a growing delay instead of giving up (21.3's backoff), and davros's
+labelled `/metrics` families are libxtc metric families (21.6), except the `*_seconds_total`
+counters, which wait for libxtc report 31.)
 
 libxtc facilities planned for later stages (catalogue in
 `/scratch/davros/libxtc-review/catalog.md`): `xtc_rcu` for model and LoRA hot-swap (readers
