@@ -516,6 +516,27 @@ static void test_two_stores(void) {
     clear_dir();
 }
 
+/* Store b scans the directory, then a writes at once, often within the
+ * same tick of the directory's mtime clock (15.6 ms on Windows): b still
+ * sees the new file.  Sixteen rounds, since a write lands in the same tick
+ * only some of the time. */
+static void test_write_in_the_same_tick(void) {
+    KvDiskModel m = model(7);
+    KvDisk *a = NULL;
+    TEST_ASSERT(kv_disk_open(&a, g_dir, 1 << 24, &m) == 0, "a opens");
+    int seen = 0;
+    for (int r = 0; r < 16; r++) {
+        KvDisk *b = NULL;
+        fill(5, 64);
+        if (kv_disk_open(&b, g_dir, 1 << 24, &m) != 0) break;
+        seen += put(a, &m, 1000 * (r + 1), 64, 1) == 0 && loads(b, &m, 1000 * (r + 1), 64, 64, 5);
+        kv_disk_close(b);
+    }
+    TEST_ASSERT_EQ(seen, 16, "b sees a's write right after its own scan, every round");
+    kv_disk_close(a);
+    clear_dir();
+}
+
 /* The davros.kv_disk.put hook: store g_racer writes its own checkpoint
  * while the hooked store is between its budget check and its write. */
 static KvDisk *g_racer;
@@ -629,6 +650,7 @@ int main(void) {
     test_not_files();
     test_temp_files();
     test_two_stores();
+    test_write_in_the_same_tick();
     test_concurrent_writers();
     test_keys();
     test_inflight_cap();

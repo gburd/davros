@@ -34,6 +34,7 @@
 #define KV_DISK_MAX_DIM 4096                /* cap on each shape field of a header */
 #define KV_DISK_TMP     ".tmp-"
 #define KV_DISK_TMP_AGE_S 3600              /* a temp file this old has no live writer */
+#define KV_DISK_MTIME_TICK_NS 16000000LL    /* the coarsest sub-second mtime clock (Windows) */
 
 /* The fixed-size header at offset 0. hit_score and hit_s are rewritten in
  * place on a hit; meta_hash does not cover them. */
@@ -404,12 +405,15 @@ static int refresh(KvDisk *d) {
     xtc_fs_dir_close(dir);
     for (int i = 0; i < n_bad; i++) drop_file(d, bad[i], "not a valid checkpoint (corrupt or another ABI)");
     /* The removals moved the mtime again: take it now, so they do not
-     * cost a second scan. A whole-second mtime (libxtc's Windows stat) is
-     * not trusted until it is 2 s old: another store's write later in the
-     * same second would leave it unchanged, and this store would miss it. */
+     * cost a second scan. An mtime is not trusted until it is two of its
+     * clock's ticks old: another store's write later in the same tick
+     * would leave it unchanged, and this store would miss it. A whole-
+     * second mtime ticks in seconds, a finer one in at most the 15.6 ms
+     * of the Windows clock that NTFS stamps with. */
     if (xtc_fs_stat(d->dir, &st) == XTC_OK) {
         const int64_t s_ns = 1000000000LL;
-        int racy = st.mtime_ns % s_ns == 0 && xtc_clock_real() - st.mtime_ns < 2 * s_ns;
+        const int64_t tick = st.mtime_ns % s_ns == 0 ? s_ns : KV_DISK_MTIME_TICK_NS;
+        int racy = xtc_clock_real() - st.mtime_ns < 2 * tick;
         d->dir_mtime = racy ? -1 : st.mtime_ns;
     }
     return 0;
