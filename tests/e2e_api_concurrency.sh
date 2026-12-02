@@ -83,6 +83,18 @@ else
 fi
 rm -f "$REQ_A_OUT" "${REQ_A_OUT}.code"
 
+# The 429 is counted in libxtc's labelled family, one # TYPE line for it.
+met=$(curl -s "http://127.0.0.1:$PORT/metrics")
+if echo "$met" | grep -q '^davros_admission_rejections_total{code="429"} 1$' \
+    && echo "$met" | grep -q '^davros_admission_rejections_total{code="503"} 0$' \
+    && echo "$met" | grep -q '^davros_requests_total{status="2xx"} [1-9]' \
+    && [ "$(echo "$met" | grep -c '^# TYPE davros_admission_rejections_total ')" = 1 ] \
+    && [ "$(echo "$met" | grep -c '^# TYPE davros_requests_total ')" = 1 ]; then
+    pass "/metrics counts the 429 by code, each labelled family typed once"
+else
+    fail "/metrics: $(echo "$met" | grep -E 'rejections_total|requests_total')"
+fi
+
 # --- No state leak: sequential JSON-mode requests with different shapes,
 # each independently valid, plus a non-JSON request in between. ----------
 content1=$(curl -s -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \

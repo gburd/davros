@@ -1,8 +1,24 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-01. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-02. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-02: davros's labelled metric families in libxtc's registry (wip/w8-xtc8)
+
+- What: `davros_requests_total{status}`, `davros_admission_rejections_total{code}` and the
+  `--engines N` families (`davros_engine_slots_busy`, `_queue_waiting`, `_kv_tokens`,
+  `_routed_total`, each `{engine="k"}`) are libxtc `xtc_metric_family_*` families (21.6), each
+  child made at init, so libxtc renders them with the rest of the registry. The per-engine
+  gauges are set before each scrape; `davros_engine_moved_total` is a plain registry counter.
+  `metrics_render` writes only `davros_uptime_seconds`.
+- Why: Stage 2 uses every libxtc facility that fits; these were hand-written text because
+  libxtc had no labels. A family's name is unique in the registry, so one `MetricsState` lives
+  at a time (metrics.h).
+- Still hand-written: the device, GPU, part, prefill-device and placement blocks. Most are
+  `_seconds_total` counters of fractional seconds, and a libxtc counter or gauge is an integer
+  with no exposition scale (only a histogram has one): draft gap
+  `/scratch/davros/w8-xtc8/libxtc-gap-1.md`.
 
 ### 2026-11-30: MoE experts streamed from the model file (wip/w7-ssd, ROADMAP 5.8)
 

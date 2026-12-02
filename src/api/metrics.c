@@ -32,6 +32,27 @@ static xtc_hist_t *hist(const char *name, const char *help, const double *bounds
     return h;
 }
 
+/* A labelled counter family in libxtc's registry with one label and a
+ * child per value, made now: *fam and kids[0..n) stay NULL when it cannot
+ * be made (they count nothing and the family is not shown). */
+static void counter_family(xtc_metric_family_t **fam, xtc_counter_t **kids, const char *name,
+                           const char *help, const char *label, const char *const *values,
+                           int n) {
+    xtc_metric_family_opts_t o = XTC_METRIC_FAMILY_OPTS_INIT;
+    o.kind = XTC_METRIC_COUNTER;
+    o.name = name;
+    o.help = help;
+    o.label_names = &label;
+    o.n_labels = 1;
+    o.max_children = n;
+    if (xtc_metric_family_create(&o, fam) != XTC_OK) {
+        *fam = NULL;
+        return;
+    }
+    for (int i = 0; i < n; i++)
+        if (xtc_metric_family_counter(*fam, &values[i], &kids[i]) != XTC_OK) kids[i] = NULL;
+}
+
 /* A counter in libxtc's registry with its # HELP text; NULL when either
  * step fails (the counter then counts nothing and is not shown). */
 static xtc_counter_t *counter(const char *name, const char *help) {
@@ -47,8 +68,13 @@ static xtc_counter_t *counter(const char *name, const char *help) {
 void metrics_init(MetricsState *m) {
     if (!m) return;
     memset(m, 0, sizeof(*m));
-    for (int i = 0; i < 3; i++) atomic_init(&m->requests[i], 0);
-    for (int i = 0; i < 2; i++) atomic_init(&m->rejections[i], 0);
+    static const char *const classes[3] = { "2xx", "4xx", "5xx" };
+    static const char *const codes[2] = { "429", "503" };
+    counter_family(&m->requests_fam, m->requests, "davros_requests_total",
+                   "Total HTTP requests handled, by status class.", "status", classes, 3);
+    counter_family(&m->rejections_fam, m->rejections, "davros_admission_rejections_total",
+                   "Generation requests refused: 429 busy/queue full/timeout, 503 shutdown/restart.",
+                   "code", codes, 2);
     m->tokens_generated_total = counter("davros_tokens_generated_total",
         "Total tokens generated across all requests.");
     if (xtc_gauge_create("davros_active_connections", &m->active_connections) == XTC_OK &&
@@ -94,6 +120,11 @@ void metrics_fini(MetricsState *m) {
     xtc_hist_t *hs[] = { m->ttft, m->itl, m->e2e, m->queue_time, m->prefill_time, m->tpot,
                          m->prompt_tokens, m->generation_tokens };
     for (size_t i = 0; i < sizeof(hs) / sizeof(hs[0]); i++) xtc_hist_destroy(hs[i]);
+    xtc_metric_family_destroy(m->requests_fam);   /* and its children */
+    xtc_metric_family_destroy(m->rejections_fam);
+    m->requests_fam = m->rejections_fam = NULL;
+    memset(m->requests, 0, sizeof(m->requests));
+    memset(m->rejections, 0, sizeof(m->rejections));
     m->tokens_generated_total = m->generations_cancelled_total = m->prompt_tokens_total = NULL;
     m->prefix_cache_queries_total = m->prefix_cache_hits_total = NULL;
     m->active_connections = NULL;
@@ -106,7 +137,7 @@ void metrics_record_request(MetricsState *m, int status_code) {
     int k = status_code >= 200 && status_code < 300 ? 0
           : status_code >= 400 && status_code < 500 ? 1
           : status_code >= 500 ? 2 : -1;
-    if (k >= 0) atomic_fetch_add_explicit(&m->requests[k], 1, memory_order_relaxed);
+    if (k >= 0) xtc_counter_inc(m->requests[k]);
 }
 
 void metrics_add_tokens(MetricsState *m, long long n) {
@@ -152,8 +183,8 @@ void metrics_record_itl(MetricsState *m, double seconds) {
 
 void metrics_record_rejection(MetricsState *m, int status) {
     if (!m) return;
-    if (status == 429) atomic_fetch_add_explicit(&m->rejections[0], 1, memory_order_relaxed);
-    else if (status == 503) atomic_fetch_add_explicit(&m->rejections[1], 1, memory_order_relaxed);
+    if (status == 429) xtc_counter_inc(m->rejections[0]);
+    else if (status == 503) xtc_counter_inc(m->rejections[1]);
 }
 
 size_t metrics_render(const MetricsState *m, char *buf, size_t cap) {
@@ -165,19 +196,8 @@ size_t metrics_render(const MetricsState *m, char *buf, size_t cap) {
     int n = snprintf(buf, cap,
         "# HELP davros_uptime_seconds Seconds since the API server started.\n"
         "# TYPE davros_uptime_seconds gauge\n"
-        "davros_uptime_seconds %lld\n"
-        "# HELP davros_requests_total Total HTTP requests handled, by status class.\n"
-        "# TYPE davros_requests_total counter\n"
-        "davros_requests_total{status=\"2xx\"} %lld\n"
-        "davros_requests_total{status=\"4xx\"} %lld\n"
-        "davros_requests_total{status=\"5xx\"} %lld\n"
-        "# HELP davros_admission_rejections_total Generation requests refused: 429 busy/queue full/timeout, 503 shutdown/restart.\n"
-        "# TYPE davros_admission_rejections_total counter\n"
-        "davros_admission_rejections_total{code=\"429\"} %lld\n"
-        "davros_admission_rejections_total{code=\"503\"} %lld\n",
-        uptime, (long long)atomic_load(&m->requests[0]), (long long)atomic_load(&m->requests[1]),
-        (long long)atomic_load(&m->requests[2]), (long long)atomic_load(&m->rejections[0]),
-        (long long)atomic_load(&m->rejections[1]));
+        "davros_uptime_seconds %lld\n",
+        uptime);
     if (n < 0) { buf[0] = '\0'; return 0; }
     if ((size_t)n >= cap) return cap - 1; /* truncated but still NUL-terminated by snprintf */
     return (size_t)n;

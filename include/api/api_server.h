@@ -46,6 +46,7 @@
 #include <xtc_orc.h>
 #include <xtc_proc.h>
 #include <xtc_res.h>
+#include <xtc_stats.h>
 #include <xtc_sync.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -86,8 +87,15 @@ typedef struct {
      * it; the request adds its choices once routed and takes them off in
      * request_release). */
     atomic_int      engine_load[DAVROS_ENGINES_MAX][ENGINE_ROUTE_BUCKETS];
-    atomic_llong    engine_routed[DAVROS_ENGINES_MAX];   /* requests routed, ever */
-    atomic_llong    engine_moved;     /* routed away from a full hashed engine */
+    /* --engines N's labelled /metrics families (libxtc metric families,
+     * made by start_engines, one child per engine): the slots in use, the
+     * queue and the KV positions are gauges set at each scrape; routed is
+     * counted where the router picks. moved is a plain counter. NULL when
+     * one engine serves, or a family could not be made (it counts nothing). */
+    xtc_metric_family_t *eng_fam[4];   /* slots_busy, queue_waiting, kv_tokens, routed_total */
+    xtc_gauge_t   *eng_gauge[3][DAVROS_ENGINES_MAX];
+    xtc_counter_t *eng_routed[DAVROS_ENGINES_MAX];
+    xtc_counter_t *eng_moved;          /* davros_engine_moved_total */
     /* Phase 21.5: which tokens currently sit in run_state's KV cache, so the
      * next request can skip its shared prefix. Used by exclusive jobs on the
      * device thread; process-lifetime like the rest. */

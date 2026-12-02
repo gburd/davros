@@ -607,9 +607,9 @@ static int engine_for_job(ApiContext *ctx, const EngineJob *job, int *units) {
         DLOG_DEBUG("[route] {} priority {} -> engine {} (hashed {}; load/ahead/slots:{})",
                    job->public_id, job->priority, k, h, seen);
     }
-    if (k != h) atomic_fetch_add(&ctx->engine_moved, 1);
+    if (k != h) xtc_counter_inc(ctx->eng_moved);
     atomic_fetch_add(&ctx->engine_load[k][b], *units);
-    atomic_fetch_add(&ctx->engine_routed[k], 1);
+    xtc_counter_inc(ctx->eng_routed[k]);
     return k;
 }
 
@@ -816,37 +816,59 @@ static EngineTotals engine_totals(ApiContext *ctx) {
     return t;
 }
 
-/* --engines N: each engine's slots in use, queue, KV and routed requests,
- * as families with an "engine" label (libxtc has no metric labels of its
- * own yet, report 21.6; the label is plain text here). Appends to buf. */
-static void metrics_engines(ApiContext *ctx, char *buf, size_t cap) {
-    static const char *const fam[5][2] = {
+/* --engines N's families in libxtc's registry (ApiContext.eng_fam), made
+ * with a child per engine; engine k's child is labelled engine="k". */
+static void engines_metrics_create(ApiContext *ctx) {
+    static const char *const fam[4][2] = {
         { "davros_engine_slots_busy", "Generation slots in use, per engine (--engines)." },
         { "davros_engine_queue_waiting", "Chat requests waiting for a slot, per engine." },
         { "davros_engine_kv_tokens", "KV positions held by the engine's slots." },
         { "davros_engine_routed_total", "Requests the router sent to the engine." },
-        { "davros_engine_moved_total", "Requests routed away from the engine their prefix hashes to, because it was full." },
     };
-    for (int f = 0; f < 5; f++) {
-        size_t len = strlen(buf);
-        if (len >= cap) return;
-        snprintf(buf + len, cap - len, "# HELP %s %s\n# TYPE %s %s\n", fam[f][0], fam[f][1],
-                 fam[f][0], f >= 3 ? "counter" : "gauge");
-        if (f == 4) {
-            len = strlen(buf);
-            if (len < cap)
-                snprintf(buf + len, cap - len, "%s %lld\n", fam[f][0],
-                         (long long)atomic_load(&ctx->engine_moved));
-            continue;
+    static const char *const label = "engine";
+    for (int f = 0; f < 4; f++) {
+        xtc_metric_family_opts_t o = XTC_METRIC_FAMILY_OPTS_INIT;
+        o.kind = f == 3 ? XTC_METRIC_COUNTER : XTC_METRIC_GAUGE;
+        o.name = fam[f][0];
+        o.help = fam[f][1];
+        o.label_names = &label;
+        o.n_labels = 1;
+        o.max_children = DAVROS_ENGINES_MAX;
+        if (xtc_metric_family_create(&o, &ctx->eng_fam[f]) != XTC_OK) ctx->eng_fam[f] = NULL;
+        for (int k = 0; ctx->eng_fam[f] && k < ctx->n_engines; k++) {
+            char v[12];
+            snprintf(v, sizeof(v), "%d", k);
+            const char *vp = v;
+            if (f == 3) (void)xtc_metric_family_counter(ctx->eng_fam[f], &vp, &ctx->eng_routed[k]);
+            else (void)xtc_metric_family_gauge(ctx->eng_fam[f], &vp, &ctx->eng_gauge[f][k]);
         }
-        for (int k = 0; k < engines_n(ctx); k++) {
-            EngineShared *sh = engine_at(ctx, k);
-            long long v = f == 0 ? atomic_load(&sh->in_use) : f == 1 ? atomic_load(&sh->waiting)
-                        : f == 2 ? (long long)atomic_load(&sh->kv_committed)
-                        : (long long)atomic_load(&ctx->engine_routed[k]);
-            len = strlen(buf);
-            if (len < cap) snprintf(buf + len, cap - len, "%s{engine=\"%d\"} %lld\n", fam[f][0], k, v);
-        }
+    }
+    if (xtc_counter_create("davros_engine_moved_total", &ctx->eng_moved) == XTC_OK &&
+        xtc_metrics_set_help(ctx->eng_moved, "Requests routed away from the engine their prefix "
+                                             "hashes to, because it was full.") != XTC_OK) {
+        xtc_counter_destroy(ctx->eng_moved);
+        ctx->eng_moved = NULL;
+    }
+}
+
+static void engines_metrics_destroy(ApiContext *ctx) {
+    for (int f = 0; f < 4; f++) {
+        xtc_metric_family_destroy(ctx->eng_fam[f]);   /* and its children */
+        ctx->eng_fam[f] = NULL;
+    }
+    memset(ctx->eng_gauge, 0, sizeof(ctx->eng_gauge));
+    memset(ctx->eng_routed, 0, sizeof(ctx->eng_routed));
+    xtc_counter_destroy(ctx->eng_moved);
+    ctx->eng_moved = NULL;
+}
+
+/* Before a scrape: each engine's gauges from its live counts. */
+static void engines_metrics_set(ApiContext *ctx) {
+    for (int k = 0; k < engines_n(ctx); k++) {
+        EngineShared *sh = engine_at(ctx, k);
+        xtc_gauge_set(ctx->eng_gauge[0][k], atomic_load(&sh->in_use));
+        xtc_gauge_set(ctx->eng_gauge[1][k], atomic_load(&sh->waiting));
+        xtc_gauge_set(ctx->eng_gauge[2][k], (int64_t)atomic_load(&sh->kv_committed));
     }
 }
 
@@ -1019,7 +1041,7 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
                  "# TYPE davros_otlp_batches_failed_total counter\n"
                  "davros_otlp_batches_failed_total %lld\n", ex, dr, fb);
     }
-    if (engines_n(ctx) > 1) metrics_engines(ctx, buf, METRICS_CAP);
+    if (engines_n(ctx) > 1) engines_metrics_set(ctx);   /* libxtc renders them, below */
     /* Each device thread's busy time (device_worker_busy): divided by wall
      * time, the share of time the device ran a job. cpu0 runs exclusive
      * jobs and a CPU batch core; gpu0, when there is one, the batch core of
@@ -5523,6 +5545,7 @@ static TernaryError start_engines(ApiContext *ctx) {
         sh->capacity = ctx->engine.capacity;
         sh->reg_name = x->name;
     }
+    engines_metrics_create(ctx);
     printf("[API] Engines: %d, each %d request%s at once on %d threads, KV for %lld tokens\n", n,
            want, want == 1 ? "" : "s", ctx->engine_threads, ctx->parallel_kv_budget);
     return TN_OK;
@@ -5545,6 +5568,7 @@ static void free_engine(ApiContext *ctx, ApiEngine *x) {
 static void free_engines(ApiContext *ctx) {
     if (!ctx->xeng) return;
     for (int k = 1; k < ctx->n_engines; k++) free_engine(ctx, &ctx->xeng[k - 1]);
+    engines_metrics_destroy(ctx);
     free(ctx->xeng);
     ctx->xeng = NULL;
 }

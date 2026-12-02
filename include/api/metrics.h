@@ -8,7 +8,6 @@
  * exists and returns data).
  */
 
-#include <stdatomic.h>
 #include <stddef.h>
 #include <time.h>
 #include <xtc_stats.h>
@@ -19,10 +18,13 @@
  * text: /metrics shows them through xtc_metrics_write_prometheus
  * (runtime/rt_stats.h). A NULL handle (allocation failed) counts nothing
  * and is not shown. The two labelled families (requests by status class,
- * rejections by code) are plain atomics that metrics_render writes:
- * libxtc's exposition has no labels. */
+ * rejections by code) are libxtc metric families (2026-12-02), each child
+ * made at init so recording is one counter add. A family's name is unique
+ * in the registry: one MetricsState at a time (metrics_fini before the
+ * next metrics_init), or the second gets no families. */
 typedef struct {
-    atomic_llong   requests[3];   /* davros_requests_total{status}: 2xx, 4xx, 5xx */
+    xtc_metric_family_t *requests_fam;     /* davros_requests_total{status} */
+    xtc_counter_t        *requests[3];     /* its 2xx, 4xx, 5xx children */
     xtc_counter_t *tokens_generated_total;
     xtc_gauge_t   *active_connections;
     xtc_counter_t *generations_cancelled_total;
@@ -41,7 +43,8 @@ typedef struct {
     xtc_counter_t *prompt_tokens_total;
     xtc_counter_t *prefix_cache_queries_total;   /* prompt tokens of cache-eligible requests */
     xtc_counter_t *prefix_cache_hits_total;      /* of those, read from the cache */
-    atomic_llong   rejections[2];   /* davros_admission_rejections_total{code}: 429, 503 */
+    xtc_metric_family_t *rejections_fam;   /* davros_admission_rejections_total{code} */
+    xtc_counter_t        *rejections[2];   /* its 429, 503 children */
 } MetricsState;
 
 /* One finished generation, as the request proc saw it (seconds, tokens). */
@@ -62,10 +65,10 @@ void metrics_record_generation(MetricsState *m, const MetricsRequest *r);
 void metrics_record_itl(MetricsState *m, double seconds);
 void metrics_record_rejection(MetricsState *m, int status);
 
-/* Renders the families davros writes itself (uptime, requests by status,
- * admission rejections by code) in Prometheus text-exposition format into
- * buf (truncates safely, always NUL-terminated if cap > 0). Returns the
- * number of bytes written (excluding the NUL terminator). */
+/* Renders the one family davros writes itself here (uptime) in Prometheus
+ * text-exposition format into buf (truncates safely, always NUL-terminated
+ * if cap > 0). Returns the number of bytes written (excluding the NUL
+ * terminator). */
 size_t metrics_render(const MetricsState *m, char *buf, size_t cap);
 
 #endif /* TN_METRICS_H */
