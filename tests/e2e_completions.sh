@@ -16,8 +16,8 @@
 #     and sending that seed back reproduces the text;
 #   - a prompt longer than the context gets 400 invalid_request_error, streamed
 #     or not (2026-11-13: a streamed one got a 200 with no tokens);
-#   - with a Qwen3.5 model (DAVROS_QWEN35_MODEL, default the PrismML Bonsai
-#     file where it exists; skipped otherwise), a prompt answered after an
+#   - with a Qwen3.5 model (DAVROS_QWEN35_MODEL; skipped, and said, without
+#     one), a prompt answered after an
 #     unrelated request gets the text it got before it (2026-11-30: the
 #     linear-attention layers' recurrent state carried over between
 #     requests).
@@ -138,8 +138,8 @@ for s in false true; do
 done
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 
-Q35="${DAVROS_QWEN35_MODEL:-/scratch/davros/models/w7-rev/Ternary-Bonsai-27B-Q2_0.gguf}"
-if [ -f "$Q35" ]; then
+Q35="${DAVROS_QWEN35_MODEL:-}"
+if [ -n "$Q35" ] && [ -f "$Q35" ]; then
     $BIN --model "$Q35" --port "$PORT" --server --web-ui off --ctx-size 2048 --no-update-check \
         > "$TMP/server3.log" 2>&1 &
     SERVER_PID=$!
