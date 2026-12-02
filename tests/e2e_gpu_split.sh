@@ -283,6 +283,14 @@ if [ "$reqs" = 8 ] && grep -q '^\[placement\] .*decode step' "$TMP/server.log"; 
 else
     fail "placement data: requests $reqs, $(grep -c '^\[placement\]' "$TMP/server.log") probe lines"
 fi
+# The two devices' steps at once (the drag, ctx->probe_drag): a step time
+# for each (0.0 ms when its half of the concurrent probe did not run).
+both=$(grep -m1 '^\[placement\] both devices at once' "$TMP/server.log")
+if [ -n "$both" ] && ! printf '%s' "$both" | grep -qE '(step|GPU) 0\.0 ms'; then
+    pass "placement data: both devices' steps measured at once (${both#*: })"
+else
+    fail "placement data: no concurrent step times ($both)"
+fi
 
 # auto with a GPU slower than the CPU (2026-11-17): llvmpipe, Vulkan's
 # software device, is far slower than davros's CPU path on any host, so

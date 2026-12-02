@@ -18,7 +18,6 @@
 #include "core/src_tensor.h"
 #include "math/simd_dispatch.h"
 
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +25,8 @@
 #include <string.h>
 #include <xtc.h>
 #include <xtc_accel.h>
+#include <xtc_blocking.h>
+#include <xtc_future.h>
 
 /* The accelerator's backend name and device index from --device. */
 static void parse_device(const char *device, char *name, size_t cap, int *index) {
@@ -337,9 +338,12 @@ typedef struct {
     const Config *cfg;
     double secs;
     atomic_int *stop;
+    xtc_promise_t *done;
 } ProbeRun;
 
-static void *probe_thread(void *arg) {
+/* One device's half, on a blocking-pool thread (ROADMAP 2.8: no threads of
+ * the probe's own); done is set when it returns. */
+static int probe_run(void *arg) {
     ProbeRun *r = (ProbeRun *)arg;
     double t0 = secs_now();
     while (!atomic_load(r->stop) && r->steps < 200) {
@@ -348,7 +352,8 @@ static void *probe_thread(void *arg) {
         if (secs_now() - t0 > 0.5) atomic_store(r->stop, 1);
     }
     r->secs = secs_now() - t0;
-    return NULL;
+    (void)xtc_promise_set(r->done, 0, XTC_OK);
+    return 0;
 }
 
 static void probe_concurrent(const DvBackendOps *const ops[2], DvPart *const part[2],
@@ -356,14 +361,22 @@ static void probe_concurrent(const DvBackendOps *const ops[2], DvPart *const par
     atomic_int stop;
     atomic_init(&stop, 0);
     ProbeRun run[2];
-    pthread_t th[2];
+    xtc_future_t *fut[2] = { NULL, NULL };
     for (int p = 0; p < 2; p++) {
-        ProbeRun r = { ops[p], part[p], n_slots[p], rows, 0, cfg, 0, &stop };
+        ProbeRun r = { ops[p], part[p], n_slots[p], rows, 0, cfg, 0, &stop, NULL };
         run[p] = r;
+        if (xtc_future_create(&run[p].done, &fut[p]) != XTC_OK) fut[p] = NULL;
+        if (fut[p] && xtc_blocking_submit(probe_run, &run[p]) != XTC_OK) {
+            xtc_promise_destroy(run[p].done);
+            (void)xtc_future_wait(fut[p], NULL, -1);
+            fut[p] = NULL;
+        }
     }
     int started[2];
-    for (int p = 0; p < 2; p++) started[p] = pthread_create(&th[p], NULL, probe_thread, &run[p]) == 0;
-    for (int p = 0; p < 2; p++) if (started[p]) pthread_join(th[p], NULL);
+    for (int p = 0; p < 2; p++) {
+        started[p] = fut[p] != NULL;
+        if (started[p]) (void)xtc_future_wait(fut[p], NULL, -1);
+    }
     for (int p = 0; p < 2; p++)
         t_both[p] = started[p] && run[p].steps > 0 ? run[p].secs / run[p].steps : 0;
 }

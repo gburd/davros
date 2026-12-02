@@ -4,6 +4,15 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-02: the placement probe's concurrent steps on the blocking pool (wip/w8-xtc8, ROADMAP 2.8)
+
+- What: `cli/device_setup.c probe_concurrent` (data mode's drag, `--placement auto`'s rounds)
+  runs its two devices' halves with `xtc_blocking_submit` and waits on an `xtc_future` each,
+  as the bandwidth probe does (`hardware_profile.c bw_run_all`); its two `pthread_create`s
+  went. A half the pool refuses is not run (its time reads 0, as when a thread did not start).
+- Test: e2e_gpu_split's data-mode case checks the "both devices at once" line has a step time
+  for each device.
+
 ### 2026-12-02: GPU module waiter threads move into the host (wip/w8-xtc8, ROADMAP 2.9, backend ABI 14)
 
 - What: the Vulkan module (drivers without SYNC_FD export) and the CUDA module no longer run a
