@@ -1326,12 +1326,19 @@ static void ref_swiglu(float *out, const float *xb, const float *g, const float 
     ref_matvec(out, a, d, hid, din);
 }
 
+/* Layer l's tensor by suffix, each call with its own name buffer: ref_swiglu
+ * takes three as arguments, and C leaves open how those evaluations interleave. */
+static const float *l4_tensor(GGUFHeader *h, int l, const char *suffix) {
+    char n[64];
+    snprintf(n, sizeof(n), "blk.%d.%s", l, suffix);
+    return tdata(h, n);
+}
+
 static void ref_llama4_forward(GGUFHeader *h, int n_pos, float *logits) {
     enum { MAXP = 4 };
     static float kc[2][MAXP][L4HD], vc[2][MAXP][L4HD];
     float x[L4D], xb[L4D], q[L4H * L4HD], o[L4H * L4HD], tmp[L4D], ex[L4D], xs[L4D];
-    char n[64];
-#define L4W(l, suffix) (snprintf(n, sizeof(n), "blk.%d." suffix, (l)), tdata(h, n))
+#define L4W(l, suffix) l4_tensor(h, (l), suffix)
     for (int pos = 0; pos < n_pos; pos++) {
         for (int i = 0; i < L4D; i++) x[i] = tdata(h, "token_embd.weight")[(pos + 1) * L4D + i];
         for (int l = 0; l < 2; l++) {
