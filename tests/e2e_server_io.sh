@@ -6,6 +6,7 @@
 #   - a streaming client that disconnects while queued leaves the queue;
 #   - SIGTERM drains: an in-flight request finishes, the process exits 0;
 #   - --debug-endpoints shows libxtc's procs, loops, dial9 tail and dump;
+#   - --trace-requests serves one request's chain at /debug/trace?id=;
 #   - /metrics passes `promtool check metrics` (when promtool is found);
 #   - keep-alive: many requests on one connection, none with --timeout-keep-alive 0;
 #   - --host: refused off loopback without --api-key, IPv6 ::1, a LAN address;
@@ -260,8 +261,35 @@ seg=$(ls "$TMP/state-hang/traces"/xtc-tail-*.d9 2>/dev/null | head -1)
 unset DAVROS_STATE_DIR
 start_server || exit 1
 [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/debug/procs")" = "404" ] \
+    && [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/debug/trace?id=cmpl-0")" = "404" ] \
     && pass "debug endpoints are off by default (404)" || fail "debug endpoints answer without --debug-endpoints"
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+# --trace-requests alone: GET /debug/trace?id= gives one request's chain in
+# order, with the batched steps it ran in; the other debug routes stay off.
+export DAVROS_STATE_DIR="$TMP/state-trace"
+start_server --trace-requests --parallel 2 || exit 1
+curl -s -N -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
+    -d "$(body 'Hi' 6 ',"stream":true')" > "$TMP/tr.sse"
+rid=$(grep -o '"id":"chatcmpl-[^"]*"' "$TMP/tr.sse" | head -1 | cut -d'"' -f4)
+curl -s "http://127.0.0.1:$PORT/debug/trace?id=$rid" > "$TMP/tr.json"
+python3 - "$TMP/tr.json" "$rid" <<'PY' && pass "--trace-requests: /debug/trace?id= lists request, admit, started, pieces, done, end and its steps" \
+    || fail "--trace-requests: $(head -c 400 "$TMP/tr.json")"
+import json, sys
+d = json.load(open(sys.argv[1]))
+k = [e["kind"] for e in d["events"]]
+t = [e["t_us"] for e in d["events"]]
+sys.exit(0 if sys.argv[2] and d["id"] == sys.argv[2] and d["complete"] and d["status"] == 200
+         and k[:3] == ["request", "admit", "started"] and k[-2:] == ["done", "end"] and "pieces" in k
+         and t == sorted(t) and d["steps"]["count"] > 0 and d["steps"]["rows"] >= d["steps"]["count"]
+         and any(m["kind"] == "recv" and m["peer_name"] == "engine" for m in d["messages"]) else 1)
+PY
+[ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/debug/trace?id=chatcmpl-none")" = "404" ] \
+    && [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/debug/trace?id=a%22b")" = "400" ] \
+    && [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/debug/procs")" = "404" ] \
+    && pass "--trace-requests: an unknown id 404, a malformed one 400, /debug/procs still off" \
+    || fail "--trace-requests: unknown, malformed or other routes"
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+unset DAVROS_STATE_DIR
 
 # 7. HTTP/1.1 keep-alive (ROADMAP 3.20): 20 requests on one connection
 #    (http.client reuses it while the server says keep-alive), a stream

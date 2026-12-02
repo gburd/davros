@@ -256,6 +256,11 @@ void print_usage(const char *prog_name) {
     printf("                      /debug/runtime (host tuning advice), /debug/tail (a dial9\n");
     printf("                      trace of the scheduler) and /debug/dump: the server's\n");
     printf("                      libxtc runtime state. Off by default; behind --api-key.\n");
+    printf("  --trace-requests    Record each generation request's path through the server\n");
+    printf("                      (admission, queue, start, tokens, the device steps it\n");
+    printf("                      shared, end) and serve it at GET /debug/trace?id=<id>\n");
+    printf("                      (the response's id). Off by default; costs a lock per\n");
+    printf("                      recorded event. Behind --api-key.\n");
     printf("  --web-ui <mode>     Web chat UI: auto (default, on with --server), on, off.\n");
     printf("  --max-tokens-limit <N> Per-request max_tokens cap (default: 0 = model\n");
     printf("                      context length). Generation flags above become the\n");
@@ -610,6 +615,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->metrics_enabled = false;
     args->otlp_endpoint = NULL;
     args->debug_endpoints = false;
+    args->trace_requests = false;
     args->static_dir = NULL;
     args->tls_cert = NULL;
     args->tls_key = NULL;
@@ -1241,6 +1247,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->otlp_endpoint = argv[++i];
         } else if (strcmp(argv[i], "--debug-endpoints") == 0) {
             args->debug_endpoints = true;
+        } else if (strcmp(argv[i], "--trace-requests") == 0) {
+            args->trace_requests = true;
         } else if (strcmp(argv[i], "--tls-cert") == 0 && i + 1 < argc) {
             args->tls_cert = argv[++i];
         } else if (strcmp(argv[i], "--tls-key") == 0 && i + 1 < argc) {

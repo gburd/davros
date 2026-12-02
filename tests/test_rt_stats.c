@@ -7,12 +7,14 @@
  *     (cumulative _bucket{le}, _sum, _count, # HELP) through libxtc's
  *     xtc_metrics_write_prometheus, and appends nothing to a full buffer;
  *   - /debug/runtime's JSON (libxtc's tuning findings);
- *   - a device thread's app event and send carry its registered pseudo-pid.
+ *   - a device thread's app event and send carry its registered pseudo-pid;
+ *   - /debug/trace?id= picks one request's events and steps from the tail.
  */
 #include "test_harness.h"
 #include "api/debug_endpoints.h"
 #include "engine/device_worker.h"
 #include "runtime/rt_stats.h"
+#include "runtime/tail_kinds.h"
 #include "runtime/xtc_rt.h"
 
 #include <xtc.h>
@@ -24,6 +26,7 @@
 #include <xtc_fs.h>
 #include <stdatomic.h>
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -356,6 +359,71 @@ static void test_device_thread_identity(void) {
     davros_rt_shutdown();
 }
 
+/* /debug/trace?id=: a request's events are its proc's, from its
+ * DV_TAIL_REQUEST to its DV_TAIL_END (or the proc's next request); device
+ * steps count only while one of its choices runs; another proc's events and
+ * an unknown id stay out. The "procs" are two registered plain threads. */
+static void *other_request(void *arg) {
+    (void)arg;
+    (void)xtc_thread_register("other", NULL);
+    (void)xtc_tail_app(DV_TAIL_REQUEST, debug_request_key("cmpl-b"));
+    (void)xtc_tail_app(DV_TAIL_ADMIT, 0);
+    (void)xtc_tail_app(DV_TAIL_PIECES, 77);
+    return NULL;
+}
+
+static int count_of(const char *s, const char *what) {
+    int n = 0;
+    for (const char *p = s; (p = strstr(p, what)) != NULL; p += strlen(what)) n++;
+    return n;
+}
+
+static void test_request_trace(void) {
+    (void)xtc_tail_reset();
+    unsetenv("XTC_TAIL_ENABLE");
+    debug_trace_requests_start();   /* as --trace-requests does */
+    TEST_ASSERT(xtc_thread_register("main", NULL) == XTC_OK, "register");
+    (void)xtc_tail_app(DV_TAIL_REQUEST, debug_request_key("cmpl-a"));
+    (void)xtc_tail_app(DV_TAIL_ADMIT, 0);
+    (void)xtc_tail_app(DV_TAIL_STEP, 7);      /* before it runs: not its step */
+    (void)xtc_tail_app(DV_TAIL_STARTED, 0);
+    (void)xtc_tail_app(DV_TAIL_STEP, 3);
+    pthread_t t;
+    TEST_ASSERT(pthread_create(&t, NULL, other_request, NULL) == 0, "thread");
+    pthread_join(t, NULL);
+    (void)xtc_tail_app(DV_TAIL_PIECES, 9);
+    (void)xtc_tail_app(DV_TAIL_STEP, 2);
+    (void)xtc_tail_app(DV_TAIL_DONE, 0);
+    (void)xtc_tail_app(DV_TAIL_STEP, 5);      /* after its choice is back: not its step */
+    (void)xtc_tail_app(DV_TAIL_END, 200);
+    /* The same proc's next request on a kept-alive connection, never ended. */
+    (void)xtc_tail_app(DV_TAIL_REQUEST, debug_request_key("cmpl-c"));
+    (void)xtc_tail_app(DV_TAIL_ADMIT, 0);
+    (void)xtc_tail_app(DV_TAIL_REQUEST, debug_request_key("cmpl-d"));
+
+    int found = 0;
+    char *a = debug_request_trace_json("cmpl-a", &found);
+    TEST_ASSERT(found && a, "cmpl-a found");
+    TEST_ASSERT(a && strstr(a, "\"complete\":true,\"status\":200,"), "cmpl-a ended with 200");
+    TEST_ASSERT(a && count_of(a, "\"kind\":") == 6, "its six events, none of the other thread's");
+    TEST_ASSERT(a && !strstr(a, "\"detail\":77"), "no event of the other request");
+    TEST_ASSERT(a && strstr(a, "\"steps\":{\"count\":2,\"rows\":5,"), "the two steps it ran in");
+    char *b = debug_request_trace_json("cmpl-b", &found);
+    TEST_ASSERT(found && b && strstr(b, "\"complete\":false,\"status\":null,"), "cmpl-b open");
+    TEST_ASSERT(b && count_of(b, "\"kind\":") == 3 && strstr(b, "\"count\":0,"), "cmpl-b: 3 events, no step");
+    char *c = debug_request_trace_json("cmpl-c", &found);
+    TEST_ASSERT(found && c && count_of(c, "\"kind\":") == 2 && strstr(c, "\"complete\":false"),
+                "cmpl-c ends at the proc's next request");
+    char *x = debug_request_trace_json("cmpl-x", &found);
+    TEST_ASSERT(!found && x && strstr(x, "{\"id\":\"cmpl-x\",\"overwritten\":"), "unknown id: not found");
+    free(a);
+    free(b);
+    free(c);
+    free(x);
+    xtc_tail_disable();
+    (void)xtc_trace_enable(0);
+}
+
 int main(void) {
     printf("=== libxtc stats (runtime/rt_stats) ===\n");
     RUN_TEST(test_records_and_render);
@@ -363,5 +431,6 @@ int main(void) {
     RUN_TEST(test_debug_runtime);
     RUN_TEST(test_tail_spill);
     RUN_TEST(test_device_thread_identity);
+    RUN_TEST(test_request_trace);
     TEST_SUMMARY();
 }

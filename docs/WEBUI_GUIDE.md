@@ -154,6 +154,7 @@ the CLI.
 | `GET /health` | Liveness check (JSON) |
 | `GET /metrics` | Prometheus text exposition (needs `--metrics`) |
 | `GET /debug/procs`, `/debug/loops`, `/debug/trace`, `/debug/tail`, `/debug/dump` | The server's libxtc runtime (needs `--debug-endpoints`): every proc with its name, its label (a request proc's request id), run state, what it waits on, critical-section depth and mailbox counters; scheduler loops, scheduling classes, I/O backend, CPU topology; the causal message trace (each receive names the send that caused it, hybrid-logical-clock order); the scheduler event ring as a [dial9](https://github.com/dial9-rs/dial9) trace; an `xtc_dump` of loops and procs with each one's recent park sites |
+| `GET /debug/trace?id=<request id>` | One generation request's path (needs `--trace-requests` or `--debug-endpoints`): its events in order with their times in microseconds (`request`, `admit`, `queued`, `started`, `pieces`, `done` or `rejected`, `end` with the HTTP status), the batched device steps that ran while one of its choices was in the engine (count, rows, the first 256), and its sends and receives in the causal message trace. 404 when the ring no longer holds it (`overwritten` counts records the ring dropped) |
 | `GET /docs`, `GET /openapi.json` | Interactive API docs / OpenAPI 3.0 spec |
 | `GET /`, `GET /assets/*` | The web UI (see `--web-ui` above) |
 

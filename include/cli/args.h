@@ -87,6 +87,7 @@ typedef struct {
     bool  metrics_enabled;     /* --metrics: enable GET /metrics                       */
     char *otlp_endpoint;       /* --otlp-endpoint <url>: per-request spans to a collector */
     bool  debug_endpoints;     /* --debug-endpoints: GET /debug/{procs,loops,tail,dump} */
+    bool  trace_requests;      /* --trace-requests: GET /debug/trace?id=<request id> */
     /* Phase 22.2: web UI */
     char     *static_dir;      /* --static-dir <path>: serve UI from disk (dev mode)   */
     char     *tls_cert;        /* --tls-cert <pem>: serve HTTPS with this certificate  */

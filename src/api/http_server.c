@@ -88,6 +88,7 @@
 #include "api/auth.h"
 #include "api/metrics.h"
 #include "runtime/rt_stats.h"
+#include "runtime/tail_kinds.h"
 #include "core/log.h"
 #include "api/openapi.h"
 #include "api/static_assets.h"
@@ -149,6 +150,7 @@
 #include <xtc_res.h>
 #include <xtc_slab.h>
 #include <xtc_sync.h>
+#include <xtc_tail.h>
 #include <xtc_tls.h>
 
 #include <unistd.h>
@@ -156,6 +158,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
@@ -1264,9 +1267,33 @@ static int pool_debug_runtime(void *arg) {
     return 0;
 }
 
+/* GET /debug/trace?id=<request id>: one request's chain (debug_endpoints.h).
+ * A request id is the short ASCII one the server made, sent back as is. */
+static int handle_request_trace(Conn *c, const char *query, const char *extra_headers) {
+    const char *id = strncmp(query, "?id=", 4) == 0 ? query + 4 : NULL;
+    size_t n = id ? strlen(id) : 0;
+    int ok = n > 0 && n < sizeof(c->id);
+    for (size_t i = 0; ok && i < n; i++)
+        ok = isalnum((unsigned char)id[i]) || id[i] == '-' || id[i] == '_';
+    if (!ok) {
+        send_error_ex(c, 400, "id: a request id (chatcmpl-..., cmpl-..., resp-..., msg-...)", extra_headers);
+        return 400;
+    }
+    int found = 0;
+    char *json = debug_request_trace_json(id, &found);
+    send_json_heap(c, found ? 200 : 404, json, extra_headers);
+    return found ? 200 : 404;
+}
+
 static int handle_debug(Conn *c, ApiContext *ctx, const char *what, const char *extra_headers) {
+    if (strncmp(what, "trace?", 6) == 0 &&
+        (ctx->server_config.trace_requests || ctx->server_config.debug_endpoints))
+        return handle_request_trace(c, what + 5, extra_headers);
     if (!ctx->server_config.debug_endpoints) {
-        send_error_ex(c, 404, "Debug endpoints disabled (start with --debug-endpoints)", extra_headers);
+        send_error_ex(c, 404, ctx->server_config.trace_requests
+                                  ? "Only /debug/trace?id= is on (start with --debug-endpoints for the rest)"
+                                  : "Debug endpoints disabled (start with --debug-endpoints)",
+                      extra_headers);
         return 404;
     }
     if (strcmp(what, "procs") == 0) { send_json_heap(c, 200, debug_procs_json(ctx), extra_headers); return 200; }
@@ -2801,6 +2828,7 @@ static int admit_choices(ChatOut *o, int cap) {
         ch->cj->job.reject_status = 0;      /* a choice refused with 429 earlier goes again */
         ch->cj->job.reject_why = NULL;
         if (engine_admit(o->esh, &ch->cj->job) != 0) return -1;
+        (void)xtc_tail_app(DV_TAIL_ADMIT, (uint64_t)i);
         ch->job_state = CJ_ENGINE;          /* until DONE / REJECTED hands it back */
         ch->admitted = 1;
         o->in_flight++;
@@ -3100,6 +3128,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     free_body(c);
     snprintf(c->id, sizeof(c->id), "%s", cj->job.public_id);   /* xtc_proc_userdata */
     (void)xtc_proc_set_label(c->id);   /* /debug/procs, xtc_dump, the tail's LABEL event */
+    (void)xtc_tail_app(DV_TAIL_REQUEST, debug_request_key(c->id));   /* /debug/trace?id= */
 
     o->eng_units = o->n;
     o->eng_prio = cj->job.priority;
@@ -3222,9 +3251,11 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
             int idx = kind != ENGINE_PIECES && sz >= sizeof(EngineJobMsg)
                       ? choice_of(o, ((EngineJobMsg *)msg)->job) : -1;
             if (kind == ENGINE_PIECES) {
+                (void)xtc_tail_app(DV_TAIL_PIECES, (uint64_t)sz);
                 chat_out_pieces(o, (const char *)msg + 1, sz - 1);
                 XTC_INJECTION_POINT("davros.request.pieces");   /* tests: fault while the engine holds the job */
             } else if (kind == ENGINE_QUEUED && sz >= sizeof(EngineQueuedMsg)) {
+                (void)xtc_tail_app(DV_TAIL_QUEUED, (uint64_t)((EngineQueuedMsg *)msg)->position);
                 /* Phase 23 stage 1: streaming clients see their position
                  * (also a keep-alive). A failed write means they left. */
                 if (o->stream && !o->client_gone) {
@@ -3238,6 +3269,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
                     }
                 }
             } else if (kind == ENGINE_STARTED) {
+                (void)xtc_tail_app(DV_TAIL_STARTED, 0);
                 if (!o->t_started) o->t_started = xtc_clock_mono();
                 (void)xtc_proc_set_class(ctx->cls_stream);   /* tokens follow: latency class */
                 /* The stream's 200 waits for the first token (chat_out_pieces)
@@ -3249,6 +3281,8 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
                 o->in_flight--;
                 handed_back = 1;
                 EngineJob *job = &ch->cj->job;
+                (void)xtc_tail_app(kind == ENGINE_DONE ? DV_TAIL_DONE : DV_TAIL_REJECTED,
+                                   kind == ENGINE_DONE ? (uint64_t)idx : (uint64_t)job->reject_status);
                 if (kind == ENGINE_DONE) {
                     ch->finished = 1;
                     hold = 0;
@@ -3892,6 +3926,8 @@ static int match_handback(const void *data, size_t size, void *ud) {
 static void request_release(void *arg) {
     Conn *c = (Conn *)arg;
     ChatOut *o = c->chat;
+    /* /debug/trace?id=: the request is over (none sent: a fault or a kill) */
+    if (c->id[0]) (void)xtc_tail_app(DV_TAIL_END, (uint64_t)(c->status ? c->status : 500));
     if (o) {
         if (o->esh) engine_unroute(o->ctx, o->eng_k, o->eng_prio, o->eng_units);
         if (o->msg) xtc_free(o->msg);
@@ -4621,6 +4657,7 @@ static int app_prepare(ApiContext *ctx) {
             kids[n_kids++] = e;
         }
         if (ctx->server_config.debug_endpoints) debug_tail_start();
+        else if (ctx->server_config.trace_requests) debug_trace_requests_start();
         else (void)debug_tail_from_env();   /* XTC_TAIL_ENABLE: spilled at exit */
         kids[n_kids++] = services_spec(ctx, loop);
         if (kvstore_enabled(&ctx->kv_store)) {

@@ -1517,6 +1517,7 @@ int main(int argc, char **argv) {
             printf("[otlp] request spans go to %s\n", args.otlp_endpoint);
         }
         api_ctx.server_config.debug_endpoints = args.debug_endpoints;
+        api_ctx.server_config.trace_requests = args.trace_requests;
         api_ctx.server_config.web_ui = args.web_ui_mode;
         /* Generation flags become the server-side defaults every request
          * (and the web UI, via GET /v1/config) starts from. */

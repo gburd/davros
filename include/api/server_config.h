@@ -85,6 +85,7 @@ typedef struct {
     AuthConfig    auth;
     MetricsConfig metrics;
     int           debug_endpoints;
+    int           trace_requests;   /* --trace-requests: GET /debug/trace?id= */
     WebUiMode     web_ui;
     char         *static_dir;  /* --static-dir: serve UI from disk instead of the embedded bundle */
     char         *host;        /* --host: bind address (NULL: 127.0.0.1; api/bind_addr.h) */
