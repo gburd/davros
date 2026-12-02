@@ -820,7 +820,7 @@ XTC_SIM_BUILD := $(DST_BUILD)/xtc
 XTC_SIM_PREFIX := $(abspath $(DST_BUILD))/xtc-inst
 XTC_SIM_LIB := $(XTC_SIM_PREFIX)/lib/libxtc-sim.a
 XTC_SIM_PC  := PKG_CONFIG_PATH=$(XTC_SIM_PREFIX)/lib/pkgconfig pkg-config --static
-DST_CFLAGS  := -std=c99 -Wall -Wextra -Wpedantic -Iinclude -D_POSIX_C_SOURCE=200809L -g -O1 \
+DST_CFLAGS  := -std=c99 -Wall -Wextra -Wpedantic -Iinclude -D_POSIX_C_SOURCE=200809L $(OS_DEFS) -g -O1 \
                $(SAN)
 # The objects that include libxtc headers are rebuilt against the sim build
 # (engine) or left out (server, runtime, the --isolate-engine child, whose
