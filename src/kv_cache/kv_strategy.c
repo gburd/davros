@@ -267,9 +267,16 @@ static tn_i64 kv_bytes_per_token(const Config *cfg, const MoEConfig *mc, int kv_
   /* Absorbed MLA keeps one F32 [latent | k_pe] row per layer (mla_attention.c). */
   if (mc && mc->has_mla && mc->mla_absorbed)
     return (tn_i64)cfg->n_layers * (tn_i64)(mc->kv_lora_rank + mc->qk_rope_head_dim) * 4;
-  /* Nemotron-H keeps F32 K/V for its attention layers only (nemotron_h.c). */
+  /* Nemotron-H keeps F32 K/V for its attention layers only (nemotron_h.c),
+   * and so does Qwen3.5 (q35_run_state_alloc): its linear-attention layers
+   * hold a fixed-size state instead. */
   if (mc && mc->is_nemotron_h)
     return (tn_i64)mc->n_attn_layers * (tn_i64)cfg->n_kv_heads * (tn_i64)head_dim * 4 * 2;
+  if (mc && mc->has_linear_attn) {
+    tn_i64 n_full = 0;
+    for (int l = 0; l < cfg->n_layers; l++) n_full += q35_layer_is_full_attn(mc, l);
+    return n_full * (tn_i64)cfg->n_kv_heads * (tn_i64)head_dim * 4 * 2;
+  }
   return (tn_i64)cfg->n_layers * (tn_i64)(cfg->n_kv_heads > 0 ? cfg->n_kv_heads : cfg->n_heads)
          * row_bytes * 2;
 }

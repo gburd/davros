@@ -87,6 +87,7 @@ typedef struct {
   float **q35_conv_state;   /* [n_layers] linear-attn: [conv_kernel-1][conv_dim] history */
   float **q35_recur_state;  /* [n_layers] linear-attn: [n_v_heads][state_size][state_size] */
   float  *q35_rope_freq;    /* [attn_rope_dim/2] shared partial-rotary freq table */
+  int     q35_head_dim;     /* attn_head_dim the K/V caches above were sized with */
   /* One token's scratch (qwen35_attention.c), sized from the MoEConfig.
    * Full-attention layers: */
   float  *q35_q;            /* [2 * n_heads * attn_head_dim] [Q | gate] per head */

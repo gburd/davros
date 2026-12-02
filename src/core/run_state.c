@@ -272,6 +272,32 @@ static int wide_kv_release(RunState *s, const Config *cfg) {
   return ok;
 }
 
+/* Qwen3.5's caches: one [n_kv_heads][max_seq][head_dim] K and V buffer per
+ * full-attention layer, none for the linear-attention ones
+ * (q35_run_state_alloc). */
+static void q35_kv_commit(RunState *s, const Config *cfg, int from, int n_pos) {
+  size_t hd = (size_t)s->q35_head_dim, cnt = (size_t)(n_pos - from);
+  for (int l = 0; l < cfg->n_layers; l++) {
+    if (!s->q35_key_cache[l]) continue;
+    for (int h = 0; h < cfg->n_kv_heads; h++) {
+      size_t off = ((size_t)h * (size_t)s->max_seq_len + (size_t)from) * hd;
+      tn_mem_commit(s->q35_key_cache[l] + off, cnt * hd * sizeof(float));
+      tn_mem_commit(s->q35_value_cache[l] + off, cnt * hd * sizeof(float));
+    }
+  }
+}
+
+static int q35_kv_release(RunState *s, const Config *cfg) {
+  size_t bytes = (size_t)cfg->n_kv_heads * (size_t)s->max_seq_len * (size_t)s->q35_head_dim *
+                 sizeof(float);
+  int ok = 1;
+  for (int l = 0; l < cfg->n_layers; l++)
+    if (s->q35_key_cache[l])
+      ok &= tn_mem_release(s->q35_key_cache[l], bytes) &
+            tn_mem_release(s->q35_value_cache[l], bytes);
+  return ok;
+}
+
 /* Bytes of one row and of one layer of the absorbed MLA latent cache
  * (mla_kv_cache: per layer, max_seq_len rows of mla_kv_row floats). */
 static size_t latent_row_bytes(const RunState *s) { return (size_t)s->mla_kv_row * sizeof(float); }
@@ -294,6 +320,11 @@ void run_state_kv_reserve(RunState *s, const Config *cfg, int n_pos) {
   }
   if (s->qwen3moe_key_cache) {
     wide_kv_commit(s, cfg, from, n_pos);
+    s->kv_committed = n_pos;
+    return;
+  }
+  if (s->q35_key_cache) {
+    q35_kv_commit(s, cfg, from, n_pos);
     s->kv_committed = n_pos;
     return;
   }
@@ -328,6 +359,8 @@ int run_state_kv_release(RunState *s, const Config *cfg) {
     ok = tn_mem_release(s->mla_kv_cache, (size_t)cfg->n_layers * latent_layer_bytes(s));
   } else if (s->qwen3moe_key_cache) {
     ok = wide_kv_release(s, cfg);
+  } else if (s->q35_key_cache) {
+    ok = q35_kv_release(s, cfg);
   } else if (s->kv_type != KV_TYPE_F32) {
     if (!s->key_cache_q || !s->value_cache_q || !s->key_scale || !s->value_scale) return 0;
     size_t rb = (size_t)s->kv_row_bytes, rs = (size_t)s->kv_row_scales;

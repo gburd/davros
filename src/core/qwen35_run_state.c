@@ -127,6 +127,7 @@ TernaryError q35_run_state_alloc(RunState *s, const Config *cfg,
     }
     s->q35_key_cache   = kc;
     s->q35_value_cache = vc;
+    s->q35_head_dim    = head_dim;
     s->q35_conv_state  = cs;
     s->q35_recur_state = rs;
 
@@ -204,6 +205,7 @@ void q35_run_state_free(RunState *s, const Config *cfg, const MoEConfig *mc) {
         tn_aligned_free(s->q35_rope_freq);
         s->q35_rope_freq = NULL;
     }
+    s->q35_head_dim = 0;
     float **scratch[] = { &s->q35_q, &s->q35_k, &s->q35_v, &s->q35_attn_out, &s->q35_qkv,
                           &s->q35_conv_out, &s->q35_z, &s->q35_core_out, &s->q35_beta,
                           &s->q35_alpha, &s->q35_g_exp };

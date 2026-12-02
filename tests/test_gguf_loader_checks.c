@@ -1739,10 +1739,18 @@ static void test_qwen35_any_type_and_state_reset(void) {
                 "an F32 qwen35 file loads (not only PrismML Q2_0)");
     TEST_ASSERT(weights_gguf_last_unused_count() == 0, "every qwen35 tensor is used");
     if (!loaded) { unload(&L, h); return; }
+    /* KV: only the full-attention layer (layer 3) has a cache; the
+     * budget counts it alone, and committing rows commits that cache's. */
+    TEST_ASSERT(kv_strategy_bytes_per_token(&L.cfg, &L.mc) == 1 * QKV * QHD * 4 * 2,
+                "KV budget counts the full-attention layer only");
     RunState s;
     L.cfg.seq_len = 8;
     TEST_ASSERT(run_state_alloc_ex(&s, &L.cfg, 8, true) == TN_OK &&
                     q35_run_state_alloc(&s, &L.cfg, &L.mc, 8) == TN_OK, "qwen35 state");
+    TEST_ASSERT(s.q35_head_dim == QHD && s.q35_key_cache[3] && !s.q35_key_cache[0],
+                "K/V caches for the full-attention layer only");
+    run_state_kv_reserve(&s, &L.cfg, 5);
+    TEST_ASSERT(s.kv_committed == 5, "qwen35 KV rows are committed and counted");
     float first[V], second[V];
     for (int pass = 0; pass < 2; pass++) {
         sw_init(&s.sw, 8, 0);
