@@ -5,6 +5,25 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-12-02.
 
+### 2026-12-02 — Qwen3.5's KV ceiling was invisible to every length check (wip/w8-batch review)
+
+- **A cap set in one place, read in none.** q35_run_state_alloc() caps the attention KV at 600 MB
+  and sets the state's max_seq_len, but cfg->seq_len kept the file's 262144, and the prompt check,
+  a session's end, the batch core's KV need and /v1/models all read cfg->seq_len. On master a
+  prompt longer than the cap wrote past the cache (one remote request); batching Qwen3.5 (3-03)
+  turned the same mismatch into a step that failed for every row. The batching work never ran a
+  sequence near its state's end, so neither showed. Fixed on master (28065fe0): the loaders lower
+  cfg->seq_len to what the state holds.
+- **A test's reference shared the helper under test.** test_forward_batch built the reused slot's
+  reference by stepping a second state through the same reset path, so a reset that left the conv
+  window behind changed both sides alike and passed. The reference is now a fresh state.
+- **A dead-man shutdown ended a measurement.** The c7i's 4-hour shutdown, armed at 10:36Z, ended
+  the 14:30Z A/B rounds and took the models with it.
+- Prevention: when an allocator clamps a size, the clamp becomes the value every caller checks
+  (lower the config, do not keep a second limit); a batched path gets a test where one row hits a
+  limit while the others run; a test's reference must not run the code it checks; re-arm an EC2
+  dead-man before every job longer than 30 minutes.
+
 ### 2026-12-02 — the eval fixtures' limits could not tell a regression from noise (wip/w7-eval review)
 
 - **A check that checked nothing passed.** tests/check_eval.sh found a fixture's model by its
