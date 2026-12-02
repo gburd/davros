@@ -73,9 +73,19 @@ int cu_rope(void *st, float *q, float *k, const int *pos, const float *freq, int
 int cu_add_bias(void *st, float *x, const float *b, int rows, int width);
 /* g = act(g) * u over n elements; act 0 SiLU, 1 ReLU^2. */
 int cu_act_mul(void *st, float *g, const float *u, size_t n, int act);
-/* k, v [rows][nk][hd] into the cache at (slot[r], layer, head, pos[r]). */
-int cu_kv_store(void *st, const float *k, const float *v, void *kc, void *vc, const int *pos,
-                const int *slot, int rows, int nk, int hd, int max_seq, int layer, int n_layers);
+/* The scales of an 8-bit KV cache (--kv-type i8, 2026-12-02): one F16
+ * per 32 elements of a head's row, at the element's offset / 32. NULL in
+ * the calls below: the cache's elements are F16. */
+typedef struct {
+    void *k, *v;
+} CuKvScales;
+/* k, v [rows][nk][hd] into the cache at (slot[r], layer, head, pos[r]):
+ * F16 (sc NULL, saturated to +-65504), or 8-bit codes with their scale
+ * (sc set: amax / 127 per 32 elements, codes rounded half to even, as the
+ * Vulkan module's 8-bit cache; hd a multiple of 32). */
+int cu_kv_store(void *st, const float *k, const float *v, void *kc, void *vc, const CuKvScales *sc,
+                const int *pos, const int *slot, int rows, int nk, int hd, int max_seq, int layer,
+                int n_layers);
 /* Causal attention of q [rows][nq][hd] over each row's slot, positions
  * 0..pos[r], into out [rows][nq][hd], one block per (row, KV head, split).
  * rowmap (NULL: rows 0 .. rows - 1) lists the rows to do, rows of them.
@@ -85,9 +95,10 @@ int cu_kv_store(void *st, const float *k, const float *v, void *kc, void *vc, co
  * then depends on chunk, not on n_split or the other rows. part NULL: one
  * block per (row, KV head), n_split and chunk ignored (other bits).
  * hd is 64, 128 or 256 and nq / nk at most 8 (cu_attn_ok). */
-int cu_attention(void *st, const float *q, const void *kc, const void *vc, const int *pos,
-                 const int *slot, float *out, float *part, int rows, int nq, int nk, int hd, int max_seq,
-                 int layer, int n_layers, float scale, int n_split, int chunk, const int *rowmap);
+int cu_attention(void *st, const float *q, const void *kc, const void *vc, const CuKvScales *sc,
+                 const int *pos, const int *slot, float *out, float *part, int rows, int nq, int nk, int hd,
+                 int max_seq, int layer, int n_layers, float scale, int n_split, int chunk,
+                 const int *rowmap);
 /* Attention for prompt runs on tensor cores: blocks holds n_blocks (first
  * row, rows) pairs, each up to CU_ATTN_RB rows of one slot at consecutive
  * positions; K and V are read once per block instead of once per row.
@@ -103,9 +114,9 @@ enum { CU_ATTN_ROWS_HD64 = 1u, CU_ATTN_ROWS_HD128 = 2u };
 unsigned cu_attn_rows_setup(int smem_optin);
 /* Whether cu_attention_rows runs head width hd, given setup's mask. */
 int cu_attn_rows_ok(int hd, unsigned mask);
-int cu_attention_rows(void *st, const float *q, const void *kc, const void *vc, const int *pos,
-                      const int *slot, float *out, const int *blocks, int n_blocks, int nq, int nk, int hd,
-                      int max_seq, int layer, int n_layers, float scale);
+int cu_attention_rows(void *st, const float *q, const void *kc, const void *vc, const CuKvScales *sc,
+                      const int *pos, const int *slot, float *out, const int *blocks, int n_blocks, int nq,
+                      int nk, int hd, int max_seq, int layer, int n_layers, float scale);
 int cu_attn_ok(int hd, int group);
 /* Trellis codes (quant/trellis.h, 2026-11-23). x [rows][n] rotated into
  * out [rows][n] (quant/rht.h tr_rht's bits): signs one bit a column, bt

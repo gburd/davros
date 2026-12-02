@@ -433,7 +433,9 @@ struct CuModel {
     CuLayer *L;
     CuW cls;
     float *rms_final, *freq;
-    void *kc, *vc;
+    void *kc, *vc;            /* the KV cache: F16 elements, or 8-bit codes (kv_q8) */
+    int kv_q8;                /* 8-bit KV (cu_kv_q8 at create) */
+    CuKvScales kv_sc;         /* kv_q8: the codes' scales */
     /* Scratch, [max_rows] rows each. */
     float *x, *xb, *q, *k, *v, *att, *hb, *hb2, *logits, *attn_part;
     void *xh;                 /* F16 activations for cuBLAS [max_rows][widest input] */
@@ -499,6 +501,22 @@ struct CuModel {
 static int head_width(const Config *cfg, const MoEConfig *mc) {
     return mc && mc->has_qk_norm && mc->attn_head_dim > 0 ? mc->attn_head_dim : cfg->dim / cfg->n_heads;
 }
+
+/* Whether a part of head width hd keeps its KV in 8 bits: --kv-type i8 or
+ * i4 (DvHost.kv_type; the GPU has no 4-bit KV, as on Vulkan), or
+ * DAVROS_CU_KV=q8 (tests; f16 forces F16). An 8-bit cache needs hd a
+ * multiple of 32 (one scale per 32 elements) and keeps F16 otherwise. */
+int cu_kv_q8(int hd) {
+    const char *e = getenv("DAVROS_CU_KV");
+    int q8 = g_host && g_host->kv_type && g_host->kv_type() != 0;   /* KV_TYPE_F32 */
+    if (e && strcmp(e, "q8") == 0) q8 = 1;
+    if (e && strcmp(e, "f16") == 0) q8 = 0;
+    return q8 && hd % 32 == 0;
+}
+
+/* KV bytes per element, in 1/16 bytes: F16 32, 8-bit 17 (a byte and two
+ * bytes of scale per 32). */
+static size_t kv_sixteenths(int hd) { return cu_kv_q8(hd) ? 17 : 32; }
 
 static const float *qk_norm_w(const TransformerWeights *w, const MoEConfig *mc, int l, int k) {
     float **wide = k ? w->qwen3moe_attn_k_norm : w->qwen3moe_attn_q_norm;
@@ -1086,7 +1104,7 @@ void cu_model_free(CuModel *m) {
     }
     free(m->L);
     free_w(&m->cls);
-    void *ps[] = { m->arena, m->kc, m->vc, m->wtmp };
+    void *ps[] = { m->arena, m->kc, m->vc, m->wtmp, m->kv_sc.k, m->kv_sc.v };
     for (size_t j = 0; j < sizeof(ps) / sizeof(*ps); j++) cudaFree(ps[j]);
     cudaFreeHost(m->tp_err_h);
     cudaFreeHost(m->hx_h);
@@ -1168,9 +1186,14 @@ static int upload_layer(CuModel *m, CuLayer *y, const MoEConfig *mc, int l) {
 static int alloc_buffers(CuModel *m) {
     size_t R = (size_t)m->max_rows, dim = (size_t)m->dim, kvd = (size_t)m->kv_dim, hid = (size_t)m->hidden;
     size_t qd = (size_t)m->qd;
-    size_t kv = (size_t)m->n_slots * m->n_layers * kvd * (size_t)m->max_seq * 2;
-    m->kc = dev_alloc(m, kv);
-    m->vc = dev_alloc(m, kv);
+    size_t kv = (size_t)m->n_slots * m->n_layers * kvd * (size_t)m->max_seq;
+    m->kc = dev_alloc(m, kv * (m->kv_q8 ? 1 : 2));
+    m->vc = dev_alloc(m, kv * (m->kv_q8 ? 1 : 2));
+    if (m->kv_q8) {
+        m->kv_sc.k = dev_alloc(m, kv / 32 * 2);
+        m->kv_sc.v = dev_alloc(m, kv / 32 * 2);
+        if (!m->kv_sc.k || !m->kv_sc.v) return -1;
+    }
     /* The rest from the arena, as part_layout counts them. */
     m->x = (float *)dev_take(m, R * dim * 4);
     m->xb = (float *)dev_take(m, R * dim * 4);
@@ -1307,6 +1330,7 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
         m->tp_budget = 30LL * 1000000000LL;
     }
     m->kv_dim = m->hd * m->nk; m->qd = m->hd * m->nq;
+    m->kv_q8 = cu_kv_q8(m->hd);
     m->l0 = l0; m->n_layers = l1 - l0; m->first = l0 == 0;
     m->last = l1 == cfg->n_layers && m->tp_rank == 0;
     m->gemm_rows = CU_GEMM_ROWS;
@@ -1345,10 +1369,13 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     if (cudaDeviceSynchronize() != cudaSuccess) FAIL("a " CU_API " error while uploading the model");
     /* The total is DvBackendOps.part_memory (device_setup's [GPU] line);
      * this says what it holds. */
-    printf("[GPU] %s, layers %d-%d: weights %.2f GB, F16 copies for cuBLAS %.2f of %.2f GB, KV and scratch "
-           "%.2f GB\n", d->name, l0, l1 - 1, (double)m->weight_bytes / 1e9, (double)m->copies_bytes / 1e9,
-           (double)m->copies_want / 1e9,
+    printf("[GPU] %s, layers %d-%d: weights %.2f GB, F16 copies for cuBLAS %.2f of %.2f GB, %s KV and "
+           "scratch %.2f GB\n", d->name, l0, l1 - 1, (double)m->weight_bytes / 1e9, (double)m->copies_bytes / 1e9,
+           (double)m->copies_want / 1e9, m->kv_q8 ? "8-bit" : "F16",
            (double)(m->device_bytes - m->weight_bytes - m->copies_bytes) / 1e9);
+    if (!m->kv_q8 && g_host && g_host->kv_type && g_host->kv_type() != 0 && m->hd % 32)
+        fprintf(stderr, "[GPU] 8-bit KV needs a head width that is a multiple of 32 (this model: %d): F16 KV\n",
+                m->hd);
     atomic_store(&d->busy_ns, 0);
     atomic_store(&d->steps, 0);
     d->have_prev = 0;
@@ -1366,7 +1393,8 @@ void cu_model_memory(const CuModel *m, size_t *weights, size_t *copies, size_t *
 
 size_t cu_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1) {
     if (!cfg || l0 < 0 || l1 <= l0) return 0;
-    return (size_t)2 * (size_t)(l1 - l0) * (size_t)(head_width(cfg, mc) * cfg->n_kv_heads) * 2;
+    const int hd = head_width(cfg, mc);
+    return (size_t)2 * (size_t)(l1 - l0) * (size_t)(hd * cfg->n_kv_heads) * kv_sixteenths(hd) / 16;
 }
 
 /* A projection's device bytes as upload_weight_tr stores it (0 for a type
@@ -1500,14 +1528,16 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
 }
 
 /* part_layout's arena and wtmp at their alloc_cost, and a granule for
- * each KV allocation's rounding (the KV itself is kv_bytes_per_pos's). */
+ * each KV allocation's rounding (the KV itself is kv_bytes_per_pos's): K
+ * and V, and with an 8-bit cache their scales. */
 static size_t fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                           int l0, int l1, int max_seq, int max_rows, int rank, int n,
                           const unsigned char *host) {
     size_t tmp = 0;
     const size_t arena = part_layout(cfg, w, mc, l0, l1, max_seq, max_rows, rank, n, host, &tmp);
     if (arena == 0) return 0;
-    return alloc_cost(arena) + alloc_cost(tmp) + 2 * CU_ALLOC_GRAIN;
+    const int kv_allocs = cu_kv_q8(head_width(cfg, mc)) ? 4 : 2;
+    return alloc_cost(arena) + alloc_cost(tmp) + (size_t)kv_allocs * CU_ALLOC_GRAIN;
 }
 
 size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
@@ -1529,10 +1559,12 @@ size_t cu_tp_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, in
                               int n) {
     if (!cfg || l0 < 0 || l1 <= l0 || n < 1 || rank < 0 || rank >= n) return 0;
     const TpShape sh = tp_shape(cfg, rank, n);
-    return (size_t)2 * (size_t)(l1 - l0) * (size_t)(head_width(cfg, mc) * sh.nk) * 2;
+    const int hd = head_width(cfg, mc);
+    return (size_t)2 * (size_t)(l1 - l0) * (size_t)(hd * sh.nk) * kv_sixteenths(hd) / 16;
 }
 
 void cu_model_set_graphs(CuModel *m, int on) { if (m) m->graphs_on = on; }
+int cu_model_kv_q8(const CuModel *m) { return m ? m->kv_q8 : 0; }
 void cu_model_set_q8_activations(CuModel *m, int on) { if (m) m->q8_act = on; }
 
 void cu_model_graph_stats(const CuModel *m, unsigned long long *replays, unsigned long long *captures) {
@@ -1677,12 +1709,14 @@ static void record_attn(CuModel *m, int l, int n) {
     }
     if (y->qn) CHK(cu_qk_norm(st, m->q, m->k, y->qn, y->kn, n, m->nq, m->nk, m->hd, eps));
     CHK(cu_rope(st, m->q, m->k, pos, m->freq, n, m->nq, m->nk, m->hd, cfg->rope_layout, fs));
-    CHK(cu_kv_store(st, m->k, m->v, m->kc, m->vc, pos, slot, n, m->nk, m->hd, m->max_seq, l,
+    const CuKvScales *ksc = m->kv_q8 ? &m->kv_sc : NULL;
+    CHK(cu_kv_store(st, m->k, m->v, m->kc, m->vc, ksc, pos, slot, n, m->nk, m->hd, m->max_seq, l,
                     m->n_layers));
-    CHK(cu_attention_rows(st, m->q, m->kc, m->vc, pos, slot, m->att, blocks, m->n_blocks, m->nq,
-                          m->nk, m->hd, m->max_seq, l, m->n_layers, scale));
-    CHK(cu_attention(st, m->q, m->kc, m->vc, pos, slot, m->att, part, m->n_rest, m->nq, m->nk,
-                     m->hd, m->max_seq, l, m->n_layers, scale, m->n_split, m->attn_chunk, rmap));
+    CHK(cu_attention_rows(st, m->q, m->kc, m->vc, ksc, pos, slot, m->att, blocks, m->n_blocks,
+                          m->nq, m->nk, m->hd, m->max_seq, l, m->n_layers, scale));
+    CHK(cu_attention(st, m->q, m->kc, m->vc, ksc, pos, slot, m->att, part, m->n_rest, m->nq,
+                     m->nk, m->hd, m->max_seq, l, m->n_layers, scale, m->n_split, m->attn_chunk,
+                     rmap));
     tp_out(m, &y->wo, m->att, n);
 }
 

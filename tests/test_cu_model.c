@@ -65,7 +65,10 @@
  *      CPU's;
  *  15. a prompt cut into chunks of S rows (part 9's bound) and into chunks
  *      of 1, 2, .., S rows: its last row's logits and the next decode
- *      row's have the same bits.
+ *      row's have the same bits;
+ *  16. the 8-bit KV cache (--kv-type i8): no further from the F32 cache
+ *      than the CPU's own 8-bit cache, a prompt step within KV8_STEP_L2
+ *      of one-row steps, 17/32 of the F16 cache's bytes.
  * Parts 1-6 run F32 activations (cu_model_set_q8_activations(0)), so they
  * compare kernels at the CPU reference's precision.
  */
@@ -79,6 +82,8 @@
 #include "core/gguf_reader.h"
 #include "core/run_state.h"
 #include "engine/host_ffn.h"
+#include "kv_cache/kv_quant_ops.h"
+#include "kv_cache/kv_strategy.h"
 #include "math/simd_dispatch.h"
 #include "threading/thread_pool.h"
 #include "transformer/dense_matmul_dispatch.h"
@@ -112,6 +117,12 @@ const char *__asan_default_options(void) { return "protect_shadow_gap=0"; }
  * mirrored on the CPU: accumulation order only. The Vulkan module's bound
  * (test_vk_model part 8), which has the same arithmetic. */
 #define KV16_MAX_DIFF 2e-3
+/* Tensor parallel on an 8-bit cache against the one-part 8-bit model: the
+ * codes amplify the all-reduce's rounding. Decode, of the range, and the
+ * 8-row prefill's relative L2 (T4, four models: at most 1.03e-2 and
+ * 1.85e-2, both on SmolLM2-135M). */
+#define KV8_TP_MAX_DIFF 2e-2
+#define KV8_TP_MAX_REL 3e-2
 /* Relative L2 bound for steps on cuBLAS (activations rounded to F16 on
  * the way in, as test_vk_model's cooperative-matrix steps). */
 #define GEMM_MAX_REL 1e-2
@@ -324,24 +335,32 @@ static size_t free_now(void) {
     return cudaMemGetInfo(&fr, &tot) == cudaSuccess ? fr : 0;
 }
 
+/* The granules a part's count may sit above what the device lost to it:
+ * each KV allocation's rounding and the dequant scratch's, which the count
+ * takes at their worst. An F16 cache has 2 KV allocations, an 8-bit one 4
+ * (K, V and their scales; DAVROS_CU_KV=q8 in part 16). */
+static int count_grains(void) {
+    const char *e = getenv("DAVROS_CU_KV");
+    return e && strcmp(e, "q8") == 0 ? 5 : 3;
+}
+
 /* The count the CLI sizes a part by (fixed + KV) against what the part
  * holds (held: its allocations at their granule cost) and what the
  * device lost to it (fell: the drop in free memory over its creation).
- * The count covers both; it is at most 3 granules above what fell (the
- * two KV allocations' rounding and the dequant scratch's, which the count
- * takes at their worst), and the arena has no byte the count did not
- * place. */
+ * The count covers both; it is at most count_grains() granules above what
+ * fell, and the arena has no byte the count did not place. */
 static void check_part_bytes(const char *what, size_t want, size_t held, size_t fell,
                              size_t unused) {
     const size_t grain = (size_t)2 << 20;
+    const int grains = count_grains();
     printf("  %s: counted %zu, held %zu, free memory fell %zu (%+lld against the count)\n", what,
            want, held, fell, (long long)fell - (long long)want);
     TEST_ASSERT(unused == 0,
                 "the part's arena is the count's size: no piece left out or counted twice");
     TEST_ASSERT(held <= want, "part_fixed_bytes + KV covers the part's allocations");
     TEST_ASSERT(fell <= want, "part_fixed_bytes + KV covers what the device lost to the part");
-    TEST_ASSERT(want - fell <= 3 * grain,
-                "part_fixed_bytes + KV is within 3 granules of what the device lost");
+    TEST_ASSERT(want - fell <= (size_t)grains * grain,
+                "part_fixed_bytes + KV is within its granules of what the device lost");
 }
 
 /* Part 12: a part's device bytes without copies against the count the
@@ -443,10 +462,11 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
         const size_t fell = f0 > f1 ? f0 - f1 : 0;
         printf("  %s: counted %zu, held %zu, free memory fell %zu (%+lld against the count)\n",
                what, want_all, held_all, fell, (long long)fell - (long long)want_all);
-        TEST_ASSERT(fell <= want_all && want_all - fell <= (size_t)n * 3 * ((size_t)2 << 20) &&
+        TEST_ASSERT(fell <= want_all &&
+                        want_all - fell <= (size_t)n * count_grains() * ((size_t)2 << 20) &&
                         unused_all == 0,
-                    "tensor parallel: the ranks' counts cover what the device lost, within 3 "
-                    "granules a rank");
+                    "tensor parallel: the ranks' counts cover what the device lost, within "
+                    "their granules a rank");
     }
     float *a = (float *)malloc((size_t)8 * V * sizeof(float)),
           *b = (float *)malloc((size_t)8 * V * sizeof(float));
@@ -461,7 +481,8 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
                 "tensor parallel: prefill");
     double ep = rel_l2(a, b, V);
     printf("  tensor parallel x%d: 8-row prefill relative L2 %.2e against one part\n", n, ep);
-    TEST_ASSERT(ep < GEMM_MAX_REL && argmax(a, V) == argmax(b, V),
+    TEST_ASSERT(ep < (cu_model_kv_q8(gm) ? KV8_TP_MAX_REL : GEMM_MAX_REL) &&
+                    argmax(a, V) == argmax(b, V),
                 "tensor parallel: prefill matches one part");
     TEST_ASSERT(cu_tp_test_same_x(g, 8),
                 "tensor parallel: after the prefill every rank's x has rank 0's bits");
@@ -481,8 +502,8 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
            "ranks' x %s\n",
            n, worst, same ? "same" : "differs", xsame ? "bitwise equal" : "DIFFER");
     TEST_ASSERT(xsame, "tensor parallel: after every decode step every rank's x has rank 0's bits");
-    TEST_ASSERT(worst <= KV16_MAX_DIFF && same,
-                "tensor parallel: decode within KV16_MAX_DIFF, same ids");
+    const double bound = cu_model_kv_q8(gm) ? KV8_TP_MAX_DIFF : KV16_MAX_DIFF;
+    TEST_ASSERT(worst <= bound && same, "tensor parallel: decode within its bound, same ids");
     /* Position 23 again: replayed (every rank's graph), then direct. */
     int p = 23, slot = 1, tk = seq[23];
     unsigned char want = 1;
@@ -789,6 +810,123 @@ static void prompt_chunks(CuDev *d, const LoadedModel *M) {
     cu_model_free(g);
 }
 
+/* Part 16: the 8-bit KV cache (--kv-type i8 on the GPU, DAVROS_CU_KV=q8
+ * here) with f32 activations, as test_vk_model part 13. An 8-bit cache
+ * moves logits by more than accumulation order, so the reference is the
+ * CPU's own 8-bit cache (one scale per head row, where the GPU has one per
+ * 32 elements): both read every position quantized, the newest included,
+ * and both are scored against the CPU's F32 cache on the same 40 tokens
+ * (the 8 prompt tokens, then the F32 reference's greedy tokens). The GPU
+ * must be no further off than the CPU's 8-bit path (mean KL divergence,
+ * 2x and 1e-4 of slack) and agree with the F32 argmax as often less 2.
+ * Then the prompt as one 8-row step (the prompt-run kernel on the 8-bit
+ * tiles) on a second slot: its last logits as slot 0's at position 7
+ * within KV8_STEP_L2, and the part holds half the F16 cache's bytes and
+ * a sixteenth more (the scales), as cu_model_kv_bytes_per_pos counts. */
+#define KV8_STEP_L2 5e-2
+/* The GPU's 8-bit cache against F32 where the CPU has no 8-bit cache to
+ * compare with (QK-norm models): the largest mean KL over the 40 steps
+ * (Qwen3-0.6B Q8_0 on a T4: 1.86e-2). */
+#define KV8_MAX_KL 5e-2
+
+static void kv8(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *toks) {
+    enum { P = 40 };
+    char err[256] = "";
+    int V = M->config.vocab_size, hd = M->moe_config.has_qk_norm && M->moe_config.attn_head_dim > 0
+                                              ? M->moe_config.attn_head_dim : M->config.dim / M->config.n_heads;
+    if (hd % 32) {
+        printf("  (head width not a multiple of 32: no 8-bit KV) 8-bit KV comparison skipped\n");
+        return;
+    }
+    /* A QK-norm model's CPU cache is F32 whatever --kv-type says
+     * (kv_strategy), so the GPU's 8-bit cache is scored against the F32 one
+     * with a fixed bound there. */
+    const int cpu8 = M->state->key_cache != NULL;
+    if (!cpu8) printf("  (the CPU keeps F32 KV for this model) 8-bit KV against F32 only\n");
+    float *ref = (float *)malloc((size_t)P * V * sizeof(float));
+    float *gl = (float *)malloc((size_t)8 * V * sizeof(float));
+    int seq[P];
+    RunState s8;
+    memset(&s8, 0, sizeof(s8));
+    KVStrategyOptions o = { 0, 0.0f, KV_TYPE_I8, NULL };
+    kv_strategy_set_options(&o);
+    TernaryError se = cpu8 ? run_state_alloc(&s8, &M->config, 64) : TN_OK;
+    kv_strategy_set_options(NULL);
+    TEST_ASSERT(ref && gl && se == TN_OK && (!cpu8 || s8.kv_type == KV_TYPE_I8),
+                "the CPU's 8-bit KV reference state");
+    if (!ref || !gl || se != TN_OK) { free(ref); free(gl); run_state_free(&s8); return; }
+    double kl_cpu = 0, kl_gpu = 0;
+    int agree_cpu = 0, agree_gpu = 0;
+    M->state->current_pos = 0;
+    for (int p = 0; p < P; p++) {
+        seq[p] = p < 8 ? toks[p] : argmax(ref + (size_t)(p - 1) * V, V);
+        memcpy(ref + (size_t)p * V,
+               transformer_forward(seq[p], p, &M->config, cpu_weights(M), M->state, &M->moe_config, tp),
+               (size_t)V * sizeof(float));
+        if (!cpu8) continue;
+        const float *c8 =
+            transformer_forward(seq[p], p, &M->config, cpu_weights(M), &s8, &M->moe_config, tp);
+        kl_cpu += kl_div(ref + (size_t)p * V, c8, V) / P;
+        agree_cpu += argmax(c8, V) == argmax(ref + (size_t)p * V, V);
+    }
+    if (cpu8) run_state_free(&s8);
+    setenv("DAVROS_CU_KV", "q8", 1);
+    CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers, 2, 64, 8,
+                                 err, sizeof(err));
+    size_t kvb = cu_model_kv_bytes_per_pos(&M->config, &M->moe_config, 0, M->config.n_layers);
+    unsetenv("DAVROS_CU_KV");
+    size_t kvb16 = cu_model_kv_bytes_per_pos(&M->config, &M->moe_config, 0, M->config.n_layers);
+    TEST_ASSERT(g != NULL && cu_model_kv_q8(g), "upload the model (8-bit KV)");
+    TEST_ASSERT(kvb * 32 == kvb16 * 17, "8-bit KV: a position takes 17/32 of the F16 cache's bytes");
+    if (g) {
+        cu_model_set_q8_activations(g, 0);
+        for (int p = 0; p < P; p++) {
+            int slot = 0;
+            unsigned char want = 1;
+            TEST_ASSERT(fwd(g, &seq[p], &p, &slot, &want, 1, gl) == 0, "gpu step (8-bit KV)");
+            kl_gpu += kl_div(ref + (size_t)p * V, gl, V) / P;
+            agree_gpu += argmax(gl, V) == argmax(ref + (size_t)p * V, V);
+            if (p == 7) memcpy(gl + (size_t)7 * V, gl, (size_t)V * sizeof(float));
+        }
+        printf("  8-bit KV cache, %d steps vs F32 KV: GPU mean KL %.2e nats, argmax %d/%d", P,
+               kl_gpu, agree_gpu, P);
+        if (cpu8) printf("; CPU i8 KV %.2e, %d/%d\n", kl_cpu, agree_cpu, P);
+        else printf(" (bound %.0e)\n", KV8_MAX_KL);
+        if (cpu8) {
+            TEST_ASSERT(kl_gpu <= 2 * kl_cpu + 1e-4,
+                        "8-bit KV: GPU within 2x the CPU i8 cache's KL divergence");
+            TEST_ASSERT(agree_gpu >= agree_cpu - 2,
+                        "8-bit KV: GPU argmax agrees with F32 about as often as the CPU's");
+        } else {
+            TEST_ASSERT(kl_gpu <= KV8_MAX_KL && agree_gpu >= P - 3,
+                        "8-bit KV: GPU within KV8_MAX_KL of F32, argmax as F32's but 3");
+        }
+        int ps[8], sl[8];
+        unsigned char wt[8];
+        for (int i = 0; i < 8; i++) { ps[i] = i; sl[i] = 1; wt[i] = i == 7; }
+        TEST_ASSERT(fwd(g, toks, ps, sl, wt, 8, gl) == 0, "gpu 8-row prompt step (8-bit KV)");
+        double e = rel_l2(gl, gl + (size_t)7 * V, V);
+        printf("  8-bit KV cache, 8-row prompt step: relative L2 %.2e vs one-row steps (bound %.0e)\n", e,
+               KV8_STEP_L2);
+        TEST_ASSERT(e < KV8_STEP_L2 && argmax(gl, V) == argmax(gl + (size_t)7 * V, V),
+                    "8-bit KV: a prompt step matches one-row steps");
+    } else {
+        printf("  %s\n", err);
+    }
+    /* Parts 12 and 13 on the 8-bit cache: the count covers a part's and
+     * each rank's allocations, and tensor parallel matches the one part. */
+    if (g) {
+        setenv("DAVROS_CU_KV", "q8", 1);
+        fixed_bytes(d, M);
+        const char *dv2 = getenv("DAVROS_CU_DEVICE2");
+        const int i0 = cu_dev_index(d);
+        tensor_parallel(i0, dv2 ? atoi(dv2) : i0, M, g, seq, 2);
+        unsetenv("DAVROS_CU_KV");
+    }
+    free(ref); free(gl);
+    cu_model_free(g);
+}
+
 /* Part 10: a device with 16 KiB of shared memory per block
  * (DAVROS_CU_SMEM_LIMIT), which the tensor-core prompt attention (18 KiB
  * at head width 64) does not fit: an 8-row prefill falls back to the one-row kernel and still matches
@@ -1047,6 +1185,7 @@ int main(void) {
             q8_activations(d, &M, tp, seq);
         if (room_for_copy(gm, "batch invariance")) batch_invariance(d, &M);
         if (room_for_copy(gm, "prompt chunks")) prompt_chunks(d, &M);
+        if (room_for_copy(gm, "8-bit KV")) kv8(d, &M, tp, toks);
         const char *dv2 = getenv("DAVROS_CU_DEVICE2");
         int i0 = cu_dev_index(d), i1 = dv2 ? atoi(dv2) : i0;
         if (room_for_copy(gm, "tensor parallel")) {

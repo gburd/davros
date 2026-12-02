@@ -653,11 +653,63 @@ __global__ void kv_store_kernel(const float *k, const float *v, __half *kc, __ha
     }
 }
 
-extern "C" int cu_kv_store(void *st, const float *k, const float *v, void *kc, void *vc, const int *pos,
-                           const int *slot, int rows, int nk, int hd, int max_seq, int layer, int n_layers) {
+/* One block of 32 elements of x as 8-bit codes at q and their F16 scale at
+ * *sc: amax / 127, codes x / scale rounded half to even and clamped to
+ * +-127 (the Vulkan module's kv_store.comp, so both devices hold the same
+ * codes). A lane per element; the warp finds the block's amax. */
+static __device__ __forceinline__ void q8_block(const float *x, int8_t *q, __half *sc, int lane) {
+    float a = x[lane], amax = warp_max(fabsf(a));
+    float id = amax > 0.0f ? 127.0f / amax : 0.0f;
+    q[lane] = (int8_t)fminf(fmaxf(rintf(a * id), -127.0f), 127.0f);
+    if (lane == 0) *sc = __float2half_rn(fminf(amax / 127.0f, 65504.0f));
+}
+
+/* The 8-bit cache: a warp per 32-element block of a (row, KV head),
+ * K's and V's codes at the F16 cache's element offsets, their scales at
+ * offset / 32. */
+__global__ void kv_store_q8_kernel(const float *k, const float *v, int8_t *kc, int8_t *vc, __half *ks,
+                                   __half *vs, const int *pos, const int *slot, int nk, int hd, int max_seq,
+                                   int layer, int n_layers) {
+    int r = blockIdx.x, lane = threadIdx.x & 31, total = nk * hd;
+    size_t p = (size_t)pos[r], sl = (size_t)slot[r];
+    for (int b = threadIdx.x >> 5; b < total / 32; b += blockDim.x >> 5) {
+        int h = b * 32 / hd, e = b * 32 % hd;
+        size_t o = (((sl * n_layers + layer) * nk + h) * max_seq + p) * hd + e;
+        q8_block(k + (size_t)r * total + (size_t)b * 32, kc + o, ks + o / 32, lane);
+        q8_block(v + (size_t)r * total + (size_t)b * 32, vc + o, vs + o / 32, lane);
+    }
+}
+
+extern "C" int cu_kv_store(void *st, const float *k, const float *v, void *kc, void *vc, const CuKvScales *sc,
+                           const int *pos, const int *slot, int rows, int nk, int hd, int max_seq, int layer,
+                           int n_layers) {
+    if (sc) {
+        if (hd % 32) return -1;
+        kv_store_q8_kernel<<<(unsigned)rows, 256, 0, ST(st)>>>(k, v, (int8_t *)kc, (int8_t *)vc,
+                                                               (__half *)sc->k, (__half *)sc->v, pos, slot, nk,
+                                                               hd, max_seq, layer, n_layers);
+        return LAUNCHED();
+    }
     kv_store_kernel<<<(unsigned)rows, 256, 0, ST(st)>>>(k, v, (__half *)kc, (__half *)vc, pos, slot, nk, hd,
                                                         max_seq, layer, n_layers);
     return LAUNCHED();
+}
+
+/* Eight cache elements at element offset o as floats: F16 (a uint4), or
+ * 8-bit codes (a uint2) times the scale of their 32-element block. */
+template <bool Q8>
+static __device__ __forceinline__ void kv_load8(const void *c, const __half *s, size_t o, float4 &a, float4 &b) {
+    if (Q8) {
+        uint2 u = __ldg((const uint2 *)((const int8_t *)c + o));
+        float f = __half2float(__ldg(s + o / 32));
+        float4 x = i8x4(u.x), y = i8x4(u.y);
+        a = make_float4(x.x * f, x.y * f, x.z * f, x.w * f);
+        b = make_float4(y.x * f, y.y * f, y.z * f, y.w * f);
+    } else {
+        uint4 u = __ldg((const uint4 *)((const __half *)c + o));
+        a = h2x2(u.x, u.y);
+        b = h2x2(u.z, u.w);
+    }
 }
 
 /*
@@ -679,9 +731,10 @@ extern "C" int cu_kv_store(void *st, const float *k, const float *v, void *kc, v
 #define ATTN_WARPS 4
 #define NEG_BIG (-1e30f)
 
-template <int HD, int GM>
+template <int HD, int GM, bool Q8>
 __global__ void __launch_bounds__(ATTN_WARPS * 32)
-attn_kernel(const float *__restrict__ q, const __half *__restrict__ kc, const __half *__restrict__ vc,
+attn_kernel(const float *__restrict__ q, const void *__restrict__ kc, const void *__restrict__ vc,
+            const __half *__restrict__ ksc, const __half *__restrict__ vsc,
             const int *__restrict__ pos, const int *__restrict__ slot, float *__restrict__ out,
             float *__restrict__ part, int nq, int nk, int max_seq, int layer, int n_layers, float scale,
             int n_split, int chunk, const int *__restrict__ rowmap) {
@@ -707,7 +760,6 @@ attn_kernel(const float *__restrict__ q, const __half *__restrict__ kc, const __
     }
     __syncthreads();
     size_t base = (((size_t)slot[r] * n_layers + layer) * nk + kvh) * (size_t)max_seq * HD;
-    const __half *kb = kc + base, *vb = vc + base;
     int pg = lane / CPR, dc = lane % CPR;
     float m[GM], l[GM], acc[GM][8];
 #pragma unroll
@@ -723,11 +775,11 @@ attn_kernel(const float *__restrict__ q, const __half *__restrict__ kc, const __
 #pragma unroll
         for (int g = 0; g < GM; g++) sc[g] = 0.0f;
         if (valid) {
-            const uint4 *kr = (const uint4 *)(kb + (size_t)t * HD);
+            const size_t kr = base + (size_t)t * HD;
 #pragma unroll 8
             for (int c = 0; c < HD / 8; c++) {
-                uint4 u = __ldg(kr + c);
-                float4 a = h2x2(u.x, u.y), b = h2x2(u.z, u.w);
+                float4 a, b;
+                kv_load8<Q8>(kc, ksc, kr + c * 8, a, b);
 #pragma unroll
                 for (int g = 0; g < GM; g++) {
                     if (g < G) {
@@ -752,16 +804,38 @@ attn_kernel(const float *__restrict__ q, const __half *__restrict__ kc, const __
             for (int e = 0; e < 8; e++) acc[g][e] *= corr;
         }
         /* Positions past the tile's end hold whatever the cache held (never
-         * written: maybe NaN), so they are not loaded: 0 * NaN is NaN. */
+         * written: maybe NaN), so they are not loaded: 0 * NaN is NaN. The
+         * loads are issued together before their use: raw codes (and
+         * scales) for the 8-bit cache, raw halves for the F16 one. */
         uint4 vv[CPR];
+        float vf[CPR];
 #pragma unroll
         for (int i = 0; i < CPR; i++) {
             int t = t0 + pg + PG * i;
-            vv[i] = t < t_end ? __ldg((const uint4 *)(vb + (size_t)t * HD + dc * 8)) : make_uint4(0, 0, 0, 0);
+            size_t o = base + (size_t)t * HD + dc * 8;
+            vv[i] = make_uint4(0, 0, 0, 0);
+            vf[i] = 0.0f;
+            if (t < t_end) {
+                if (Q8) {
+                    uint2 u = __ldg((const uint2 *)((const int8_t *)vc + o));
+                    vv[i].x = u.x; vv[i].y = u.y;
+                    vf[i] = __half2float(__ldg(vsc + o / 32));
+                } else {
+                    vv[i] = __ldg((const uint4 *)((const __half *)vc + o));
+                }
+            }
         }
 #pragma unroll
         for (int i = 0; i < CPR; i++) {
-            float4 a = h2x2(vv[i].x, vv[i].y), b = h2x2(vv[i].z, vv[i].w);
+            float4 a, b;
+            if (Q8) {
+                float4 x = i8x4(vv[i].x), y = i8x4(vv[i].y);
+                a = make_float4(x.x * vf[i], x.y * vf[i], x.z * vf[i], x.w * vf[i]);
+                b = make_float4(y.x * vf[i], y.y * vf[i], y.z * vf[i], y.w * vf[i]);
+            } else {
+                a = h2x2(vv[i].x, vv[i].y);
+                b = h2x2(vv[i].z, vv[i].w);
+            }
 #pragma unroll
             for (int g = 0; g < GM; g++) {
                 if (g >= G) continue;
@@ -825,22 +899,36 @@ __global__ void attn_reduce_kernel(const float *part, float *out, int nq, int hd
     }
 }
 
-template <int HD>
-static void attn_launch(dim3 g, cudaStream_t s, int G, const float *q, const __half *kc, const __half *vc,
-                        const int *pos, const int *slot, float *out, float *part, int nq, int nk, int max_seq,
-                        int layer, int n_layers, float scale, int n_split, int chunk, const int *rowmap) {
+template <int HD, bool Q8>
+static void attn_launch_q(dim3 g, cudaStream_t s, int G, const float *q, const void *kc, const void *vc,
+                          const __half *ksc, const __half *vsc, const int *pos, const int *slot, float *out,
+                          float *part, int nq, int nk, int max_seq, int layer, int n_layers, float scale,
+                          int n_split, int chunk, const int *rowmap) {
     if (G <= 1)
-        attn_kernel<HD, 1><<<g, ATTN_WARPS * 32, 0, s>>>(q, kc, vc, pos, slot, out, part, nq, nk, max_seq, layer,
-                                                         n_layers, scale, n_split, chunk, rowmap);
+        attn_kernel<HD, 1, Q8><<<g, ATTN_WARPS * 32, 0, s>>>(q, kc, vc, ksc, vsc, pos, slot, out, part, nq, nk,
+                                                             max_seq, layer, n_layers, scale, n_split, chunk, rowmap);
     else if (G <= 2)
-        attn_kernel<HD, 2><<<g, ATTN_WARPS * 32, 0, s>>>(q, kc, vc, pos, slot, out, part, nq, nk, max_seq, layer,
-                                                         n_layers, scale, n_split, chunk, rowmap);
+        attn_kernel<HD, 2, Q8><<<g, ATTN_WARPS * 32, 0, s>>>(q, kc, vc, ksc, vsc, pos, slot, out, part, nq, nk,
+                                                             max_seq, layer, n_layers, scale, n_split, chunk, rowmap);
     else if (G <= 4)
-        attn_kernel<HD, 4><<<g, ATTN_WARPS * 32, 0, s>>>(q, kc, vc, pos, slot, out, part, nq, nk, max_seq, layer,
-                                                         n_layers, scale, n_split, chunk, rowmap);
+        attn_kernel<HD, 4, Q8><<<g, ATTN_WARPS * 32, 0, s>>>(q, kc, vc, ksc, vsc, pos, slot, out, part, nq, nk,
+                                                             max_seq, layer, n_layers, scale, n_split, chunk, rowmap);
     else
-        attn_kernel<HD, 8><<<g, ATTN_WARPS * 32, 0, s>>>(q, kc, vc, pos, slot, out, part, nq, nk, max_seq, layer,
-                                                         n_layers, scale, n_split, chunk, rowmap);
+        attn_kernel<HD, 8, Q8><<<g, ATTN_WARPS * 32, 0, s>>>(q, kc, vc, ksc, vsc, pos, slot, out, part, nq, nk,
+                                                             max_seq, layer, n_layers, scale, n_split, chunk, rowmap);
+}
+
+template <int HD>
+static void attn_launch(dim3 g, cudaStream_t s, int G, const float *q, const void *kc, const void *vc,
+                        const CuKvScales *sc, const int *pos, const int *slot, float *out, float *part, int nq,
+                        int nk, int max_seq, int layer, int n_layers, float scale, int n_split, int chunk,
+                        const int *rowmap) {
+    if (sc)
+        attn_launch_q<HD, true>(g, s, G, q, kc, vc, (const __half *)sc->k, (const __half *)sc->v, pos, slot, out,
+                                part, nq, nk, max_seq, layer, n_layers, scale, n_split, chunk, rowmap);
+    else
+        attn_launch_q<HD, false>(g, s, G, q, kc, vc, NULL, NULL, pos, slot, out, part, nq, nk, max_seq, layer,
+                                 n_layers, scale, n_split, chunk, rowmap);
 }
 
 extern "C" const char *cu_kernels_check(void) {
@@ -933,9 +1021,29 @@ static __device__ __forceinline__ void ldsm_x4_t(uint32_t r[4], const void *p) {
 #endif
 }
 
-template <int HD>
+/* Eight elements of an 8-bit cache at element offset o as the halves the
+ * tiles hold: codes times their block's scale, rounded to F16 (the F16
+ * cache's precision; the one-row kernel keeps them in f32). A block holds
+ * up to 127 x 65504, so each saturates at +-65504 as the F16 store does:
+ * an inf would turn the row's softmax into NaN. */
+static __device__ __forceinline__ float kv_h_sat(float x) {
+    return fminf(fmaxf(x, -65504.0f), 65504.0f);
+}
+
+static __device__ __forceinline__ uint4 kv_q8_to_h8(const int8_t *c, const __half *s, size_t o) {
+    uint2 u = __ldg((const uint2 *)(c + o));
+    float f = __half2float(__ldg(s + o / 32));
+    float4 x = i8x4(u.x), y = i8x4(u.y);
+    return make_uint4(pack_h2(kv_h_sat(x.x * f), kv_h_sat(x.y * f)),
+                      pack_h2(kv_h_sat(x.z * f), kv_h_sat(x.w * f)),
+                      pack_h2(kv_h_sat(y.x * f), kv_h_sat(y.y * f)),
+                      pack_h2(kv_h_sat(y.z * f), kv_h_sat(y.w * f)));
+}
+
+template <int HD, bool Q8>
 __global__ void __launch_bounds__(AR_WARPS * 32)
-attn_rows_kernel(const float *__restrict__ q, const __half *__restrict__ kc, const __half *__restrict__ vc,
+attn_rows_kernel(const float *__restrict__ q, const void *__restrict__ kc, const void *__restrict__ vc,
+                 const __half *__restrict__ ksc, const __half *__restrict__ vsc,
                  const int *__restrict__ pos, const int *__restrict__ slot, float *__restrict__ out,
                  const int *__restrict__ blocks, int nq, int nk, int max_seq, int layer, int n_layers, float scale) {
     constexpr int LD = AR_LD(HD), KC = HD / 16, NT = AR_T / 8, NO = HD / 8;
@@ -970,15 +1078,24 @@ attn_rows_kernel(const float *__restrict__ q, const __half *__restrict__ kc, con
     float mrow[2] = { NEG_BIG, NEG_BIG }, lrow[2] = { 0.0f, 0.0f };
     int lim[2] = { p0 + w0 + qr, p0 + w0 + qr + 8 };   /* row sees positions <= lim */
     size_t base = (((size_t)slot[r0] * n_layers + layer) * nk + kvh) * (size_t)max_seq * HD;
-    const __half *kb = kc + base, *vb = vc + base;
     for (int t0 = 0; t0 < n_ctx; t0 += AR_T) {
         int nt = min(AR_T, n_ctx - t0);
         __syncthreads();
         for (int i = threadIdx.x; i < AR_T * HD / 8; i += blockDim.x) {
             int t = i / (HD / 8), c = i % (HD / 8);
-            uint4 z = make_uint4(0, 0, 0, 0);
-            *(uint4 *)(ks + t * LD + c * 8) = t < nt ? __ldg((const uint4 *)(kb + (size_t)(t0 + t) * HD) + c) : z;
-            *(uint4 *)(vs + t * LD + c * 8) = t < nt ? __ldg((const uint4 *)(vb + (size_t)(t0 + t) * HD) + c) : z;
+            uint4 kz = make_uint4(0, 0, 0, 0), vz = kz;
+            if (t < nt) {
+                size_t o = base + (size_t)(t0 + t) * HD + c * 8;
+                if (Q8) {
+                    kz = kv_q8_to_h8((const int8_t *)kc, ksc, o);
+                    vz = kv_q8_to_h8((const int8_t *)vc, vsc, o);
+                } else {
+                    kz = __ldg((const uint4 *)((const __half *)kc + o));
+                    vz = __ldg((const uint4 *)((const __half *)vc + o));
+                }
+            }
+            *(uint4 *)(ks + t * LD + c * 8) = kz;
+            *(uint4 *)(vs + t * LD + c * 8) = vz;
         }
         __syncthreads();
         if (wn <= 0 || t0 > w_last) continue;   /* warp-uniform */
@@ -1065,9 +1182,9 @@ attn_rows_kernel(const float *__restrict__ q, const __half *__restrict__ kc, con
     }
 }
 
-extern "C" int cu_attention(void *st, const float *q, const void *kc, const void *vc, const int *pos,
-                            const int *slot, float *out, float *part, int rows, int nq, int nk, int hd,
-                            int max_seq, int layer, int n_layers, float scale, int n_split, int chunk,
+extern "C" int cu_attention(void *st, const float *q, const void *kc, const void *vc, const CuKvScales *sc,
+                            const int *pos, const int *slot, float *out, float *part, int rows, int nq, int nk,
+                            int hd, int max_seq, int layer, int n_layers, float scale, int n_split, int chunk,
                             const int *rowmap) {
     int G = nq / nk;
     if (!cu_attn_ok(hd, G)) return -1;
@@ -1075,10 +1192,15 @@ extern "C" int cu_attention(void *st, const float *q, const void *kc, const void
     if (!part) n_split = 1;
     if (n_split < 1) return -1;
     dim3 g((unsigned)rows, (unsigned)nk, (unsigned)n_split);
-    const __half *k = (const __half *)kc, *v = (const __half *)vc;
-    if (hd == 64) attn_launch<64>(g, ST(st), G, q, k, v, pos, slot, out, part, nq, nk, max_seq, layer, n_layers, scale, n_split, chunk, rowmap);
-    else if (hd == 128) attn_launch<128>(g, ST(st), G, q, k, v, pos, slot, out, part, nq, nk, max_seq, layer, n_layers, scale, n_split, chunk, rowmap);
-    else attn_launch<256>(g, ST(st), G, q, k, v, pos, slot, out, part, nq, nk, max_seq, layer, n_layers, scale, n_split, chunk, rowmap);
+    if (hd == 64)
+        attn_launch<64>(g, ST(st), G, q, kc, vc, sc, pos, slot, out, part, nq, nk, max_seq, layer, n_layers,
+                        scale, n_split, chunk, rowmap);
+    else if (hd == 128)
+        attn_launch<128>(g, ST(st), G, q, kc, vc, sc, pos, slot, out, part, nq, nk, max_seq, layer, n_layers,
+                         scale, n_split, chunk, rowmap);
+    else
+        attn_launch<256>(g, ST(st), G, q, kc, vc, sc, pos, slot, out, part, nq, nk, max_seq, layer, n_layers,
+                         scale, n_split, chunk, rowmap);
     if (part)
         attn_reduce_kernel<<<dim3((unsigned)rows, (unsigned)nq), (unsigned)(hd < 256 ? hd : 256), 0, ST(st)>>>(
             part, out, nq, hd, n_split, rowmap);
@@ -1093,11 +1215,13 @@ static int attn_rows_fits(int smem_optin) {
     size_t sm = attn_rows_smem<HD>();
     if (!CU_TENSOR_CORES) return 0;   /* as cu_gemv_q8_mma_usable */
     cudaFuncAttributes fa;
-    if (cudaFuncGetAttributes(&fa, attn_rows_kernel<HD>) != cudaSuccess || code_arch(&fa) < AR_MMA_ARCH)
+    if (cudaFuncGetAttributes(&fa, attn_rows_kernel<HD, false>) != cudaSuccess || code_arch(&fa) < AR_MMA_ARCH)
         return 0;
     if (sm > (size_t)smem_optin) return 0;
-    return cudaFuncSetAttribute(attn_rows_kernel<HD>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) ==
-           cudaSuccess;
+    return cudaFuncSetAttribute(attn_rows_kernel<HD, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                (int)sm) == cudaSuccess &&
+           cudaFuncSetAttribute(attn_rows_kernel<HD, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                (int)sm) == cudaSuccess;
 }
 
 extern "C" unsigned cu_attn_rows_setup(int smem_optin) {
@@ -1113,22 +1237,30 @@ extern "C" int cu_attn_rows_ok(int hd, unsigned mask) {
 }
 
 template <int HD>
-static void attn_rows_launch(cudaStream_t s, dim3 g, const float *q, const __half *k, const __half *v, const int *pos,
-                             const int *slot, float *out, const int *blocks, int nq, int nk, int max_seq, int layer,
-                             int n_layers, float scale) {
-    attn_rows_kernel<HD><<<g, AR_WARPS * 32, attn_rows_smem<HD>(), s>>>(q, k, v, pos, slot, out, blocks, nq, nk,
-                                                                        max_seq, layer, n_layers, scale);
+static void attn_rows_launch(cudaStream_t s, dim3 g, const float *q, const void *k, const void *v,
+                             const CuKvScales *sc, const int *pos, const int *slot, float *out, const int *blocks,
+                             int nq, int nk, int max_seq, int layer, int n_layers, float scale) {
+    if (sc)
+        attn_rows_kernel<HD, true><<<g, AR_WARPS * 32, attn_rows_smem<HD>(), s>>>(
+            q, k, v, (const __half *)sc->k, (const __half *)sc->v, pos, slot, out, blocks, nq, nk, max_seq, layer,
+            n_layers, scale);
+    else
+        attn_rows_kernel<HD, false><<<g, AR_WARPS * 32, attn_rows_smem<HD>(), s>>>(
+            q, k, v, NULL, NULL, pos, slot, out, blocks, nq, nk, max_seq, layer, n_layers, scale);
 }
 
-extern "C" int cu_attention_rows(void *st, const float *q, const void *kc, const void *vc, const int *pos,
-                                 const int *slot, float *out, const int *blocks, int n_blocks, int nq, int nk,
-                                 int hd, int max_seq, int layer, int n_layers, float scale) {
+extern "C" int cu_attention_rows(void *st, const float *q, const void *kc, const void *vc, const CuKvScales *sc,
+                                 const int *pos, const int *slot, float *out, const int *blocks, int n_blocks,
+                                 int nq, int nk, int hd, int max_seq, int layer, int n_layers, float scale) {
     if (n_blocks <= 0) return 0;
     if (hd != 64 && hd != 128) return -1;
     dim3 g((unsigned)n_blocks, (unsigned)nq);
-    const __half *k = (const __half *)kc, *v = (const __half *)vc;
-    if (hd == 64) attn_rows_launch<64>(ST(st), g, q, k, v, pos, slot, out, blocks, nq, nk, max_seq, layer, n_layers, scale);
-    else attn_rows_launch<128>(ST(st), g, q, k, v, pos, slot, out, blocks, nq, nk, max_seq, layer, n_layers, scale);
+    if (hd == 64)
+        attn_rows_launch<64>(ST(st), g, q, kc, vc, sc, pos, slot, out, blocks, nq, nk, max_seq, layer, n_layers,
+                             scale);
+    else
+        attn_rows_launch<128>(ST(st), g, q, kc, vc, sc, pos, slot, out, blocks, nq, nk, max_seq, layer, n_layers,
+                              scale);
     return LAUNCHED();
 }
 

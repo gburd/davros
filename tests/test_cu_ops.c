@@ -16,6 +16,9 @@
  *   3. the one-row kernel, unsplit and split (64-position chunks), at
  *      head widths 64, 128 and 256, against the double reference; split
  *      in only the chunks the rows reach, the bits of split in all;
+ *      parts 2 and 3 again on an 8-bit cache (--kv-type i8) that
+ *      cu_kv_store writes, its codes and scales checked, the reference
+ *      on the decoded values;
  *   4. the tensor-parallel all-reduce (cu_tp_allreduce) of 3 ranks as 3
  *      streams on the device, over 3 sync points (both buffer slots and a
  *      reuse): partials whose float sum depends on the order (1e8, -1e8
@@ -196,16 +199,27 @@ enum { A_SLOTS = 2, A_LAYERS = 2, A_SEQ = 320, A_SLOT = 1, A_LAYER = 1 };
 
 typedef struct {
     int hd, nq, nk;
-    uint16_t *kh, *vh;    /* the cache on the host, F16 bits */
+    uint16_t *kh, *vh;    /* the cache on the host, F16 bits (8-bit: its decoded values as F16) */
     void *kc, *vc;        /* and on the device */
+    float *kd, *vd;       /* 8-bit: the decoded values on the host (the reference's) */
+    CuKvScales sc;        /* 8-bit: the device's scales; sc.k NULL for an F16 cache */
+    int big_t;            /* 8-bit: a position whose K holds 70000, past F16's range */
 } AttnCase;
 
 static size_t kv_at(const AttnCase *c, int kvh, int t) {
     return ((((size_t)A_SLOT * A_LAYERS + A_LAYER) * c->nk + kvh) * A_SEQ + t) * c->hd;
 }
 
+/* Element i of the host cache: F16 bits h, or the 8-bit cache's decoded d,
+ * saturated at +-65504 when sat (as the prompt kernel stages it). */
+static double kv_val(const AttnCase *c, const uint16_t *h, const float *d, size_t i, int sat) {
+    double x = c->sc.k ? (double)d[i] : (double)half_bits_to_float(h[i]);
+    return sat ? fmin(fmax(x, -65504.0), 65504.0) : x;
+}
+
 /* out [rows][nq][hd] for rows at positions pos[] of slot A_SLOT. */
-static void attn_ref(const AttnCase *c, const float *q, const int *pos, int rows, double *out) {
+static void attn_ref(const AttnCase *c, const float *q, const int *pos, int rows, int sat,
+                     double *out) {
     int G = c->nq / c->nk;
     double scale = 1.0 / sqrt((double)c->hd);
     double *sc = (double *)malloc((size_t)A_SEQ * sizeof(double));
@@ -214,9 +228,10 @@ static void attn_ref(const AttnCase *c, const float *q, const int *pos, int rows
             const float *qq = q + ((size_t)r * c->nq + h) * c->hd;
             double mx = -1e300, sum = 0;
             for (int t = 0; t <= pos[r]; t++) {
-                const uint16_t *k = c->kh + kv_at(c, h / G, t);
+                const size_t at = kv_at(c, h / G, t);
                 double s = 0;
-                for (int e = 0; e < c->hd; e++) s += (double)qq[e] * half_bits_to_float(k[e]);
+                for (int e = 0; e < c->hd; e++)
+                    s += (double)qq[e] * kv_val(c, c->kh, c->kd, at + e, sat);
                 sc[t] = s * scale;
                 if (sc[t] > mx) mx = sc[t];
             }
@@ -224,16 +239,92 @@ static void attn_ref(const AttnCase *c, const float *q, const int *pos, int rows
             double *o = out + ((size_t)r * c->nq + h) * c->hd;
             for (int e = 0; e < c->hd; e++) o[e] = 0;
             for (int t = 0; t <= pos[r]; t++) {
-                const uint16_t *v = c->vh + kv_at(c, h / G, t);
-                for (int e = 0; e < c->hd; e++) o[e] += sc[t] / sum * half_bits_to_float(v[e]);
+                const size_t at = kv_at(c, h / G, t);
+                for (int e = 0; e < c->hd; e++)
+                    o[e] += sc[t] / sum * kv_val(c, c->vh, c->vd, at + e, sat);
             }
         }
     free(sc);
 }
 
-static int attn_case_init(AttnCase *c, int hd, int nq, int nk) {
+/* The 8-bit cache of c, written on the device by cu_kv_store from F32
+ * K and V (every slot, layer and position, one position per call), then
+ * its codes and scales decoded on the host into kd and vd. Checks the
+ * codes against amax / 127 per 32 elements, rounded half to even. */
+static int attn_case_q8(AttnCase *c, size_t n) {
+    const int kvd = c->nk * c->hd, rows = A_SLOTS * A_SEQ;
+    float *k = (float *)malloc(n * 4), *v = (float *)malloc(n * 4);
+    int8_t *kq = (int8_t *)malloc(n), *vq = (int8_t *)malloc(n);
+    uint16_t *ks = (uint16_t *)malloc(n / 32 * 2), *vs = (uint16_t *)malloc(n / 32 * 2);
+    int *pos = (int *)malloc((size_t)rows * 4), *slot = (int *)malloc((size_t)rows * 4);
+    c->kd = (float *)malloc(n * 4);
+    c->vd = (float *)malloc(n * 4);
+    c->kc = dev_copy(NULL, n);
+    c->vc = dev_copy(NULL, n);
+    c->sc.k = dev_copy(NULL, n / 32 * 2);
+    c->sc.v = dev_copy(NULL, n / 32 * 2);
+    int ok = k && v && kq && vq && ks && vs && pos && slot && c->kd && c->vd && c->kc && c->vc && c->sc.k && c->sc.v;
+    /* Rows [slot * A_SEQ + t] of kvd values: layer l's rows go in with a
+     * cu_kv_store per layer, every slot and position in one call. */
+    float *kr = (float *)malloc((size_t)rows * kvd * 4), *vr = (float *)malloc((size_t)rows * kvd * 4);
+    float *kr_d = (float *)dev_copy(NULL, (size_t)rows * kvd * 4), *vr_d = (float *)dev_copy(NULL, (size_t)rows * kvd * 4);
+    int *pos_d = NULL, *slot_d = NULL;
+    for (int i = 0; ok && i < rows; i++) { slot[i] = i / A_SEQ; pos[i] = i % A_SEQ; }
+    ok = ok && kr && vr && kr_d && vr_d && (pos_d = (int *)dev_copy(pos, (size_t)rows * 4)) &&
+         (slot_d = (int *)dev_copy(slot, (size_t)rows * 4));
+    /* Planted in the slot the attention cases read: a K element exactly 0 at
+     * position 0, an all-zero V block at 1, and at big_t a K element whose
+     * block decodes past F16's range (only the 100..229 run reaches it). */
+    const size_t row0 = (size_t)A_SLOT * A_SEQ;
+    c->big_t = 200;
+    for (int l = 0; ok && l < A_LAYERS; l++) {
+        for (int i = 0; i < rows * kvd; i++) { kr[i] = 3.0f * frand(); vr[i] = 3.0f * frand(); }
+        kr[row0 * kvd + 5] = 0.0f;
+        for (int e = 0; e < 32; e++) vr[(row0 + 1) * kvd + e] = 0.0f;
+        kr[(row0 + (size_t)c->big_t) * kvd + 7] = 70000.0f;
+        for (int i = 0; i < rows; i++)
+            for (int h = 0; h < c->nk; h++)
+                for (int e = 0; e < c->hd; e++) {
+                    size_t o = ((((size_t)slot[i] * A_LAYERS + l) * c->nk + h) * A_SEQ + pos[i]) * c->hd + e;
+                    k[o] = kr[(size_t)i * kvd + h * c->hd + e];
+                    v[o] = vr[(size_t)i * kvd + h * c->hd + e];
+                }
+        ok = cudaMemcpy(kr_d, kr, (size_t)rows * kvd * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(vr_d, vr, (size_t)rows * kvd * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+             cu_kv_store(NULL, kr_d, vr_d, c->kc, c->vc, &c->sc, pos_d, slot_d, rows, c->nk, c->hd, A_SEQ, l,
+                         A_LAYERS) == 0;
+    }
+    ok = ok && cudaMemcpy(kq, c->kc, n, cudaMemcpyDeviceToHost) == cudaSuccess &&
+         cudaMemcpy(vq, c->vc, n, cudaMemcpyDeviceToHost) == cudaSuccess &&
+         cudaMemcpy(ks, c->sc.k, n / 32 * 2, cudaMemcpyDeviceToHost) == cudaSuccess &&
+         cudaMemcpy(vs, c->sc.v, n / 32 * 2, cudaMemcpyDeviceToHost) == cudaSuccess;
+    int codes_ok = ok;
+    for (size_t b = 0; ok && b < n / 32; b++) {
+        const float *src[2] = { k + b * 32, v + b * 32 };
+        const int8_t *q[2] = { kq + b * 32, vq + b * 32 };
+        const uint16_t sb[2] = { ks[b], vs[b] };
+        float *dst[2] = { c->kd + b * 32, c->vd + b * 32 };
+        for (int j = 0; j < 2; j++) {
+            float amax = 0.0f;
+            for (int e = 0; e < 32; e++) amax = fmaxf(amax, fabsf(src[j][e]));
+            float id = amax > 0.0f ? 127.0f / amax : 0.0f, f = half_bits_to_float(sb[j]);
+            codes_ok &= sb[j] == dv_float_to_half(amax / 127.0f);
+            for (int e = 0; e < 32; e++) {
+                codes_ok &= q[j][e] == (int8_t)fminf(fmaxf(nearbyintf(src[j][e] * id), -127.0f), 127.0f);
+                dst[j][e] = (float)q[j][e] * f;
+            }
+        }
+    }
+    TEST_ASSERT(codes_ok, "8-bit KV store: codes and scales are amax / 127 per 32, rounded half to even");
+    free(k); free(v); free(kq); free(vq); free(ks); free(vs); free(pos); free(slot); free(kr); free(vr);
+    cudaFree(kr_d); cudaFree(vr_d); cudaFree(pos_d); cudaFree(slot_d);
+    return ok ? 0 : -1;
+}
+
+static int attn_case_init(AttnCase *c, int hd, int nq, int nk, int q8) {
     c->hd = hd; c->nq = nq; c->nk = nk;
     size_t n = (size_t)A_SLOTS * A_LAYERS * nk * A_SEQ * hd;
+    if (q8) return attn_case_q8(c, n);
     c->kh = (uint16_t *)malloc(n * 2);
     c->vh = (uint16_t *)malloc(n * 2);
     if (!c->kh || !c->vh) return -1;
@@ -244,8 +335,8 @@ static int attn_case_init(AttnCase *c, int hd, int nq, int nk) {
 }
 
 static void attn_case_free(AttnCase *c) {
-    free(c->kh); free(c->vh);
-    cudaFree(c->kc); cudaFree(c->vc);
+    free(c->kh); free(c->vh); free(c->kd); free(c->vd);
+    cudaFree(c->kc); cudaFree(c->vc); cudaFree(c->sc.k); cudaFree(c->sc.v);
 }
 
 /* One run of nr rows at positions p0 .. p0 + nr - 1 of slot A_SLOT:
@@ -256,6 +347,7 @@ static void attn_run(const AttnCase *c, int p0, int nr, unsigned mask) {
     float *q = (float *)malloc(qn * 4), *o_rows = (float *)malloc(qn * 4), *o_one = (float *)malloc(qn * 4);
     float *o_all = (float *)malloc(qn * 4);
     double *ref = (double *)malloc(qn * sizeof(double));
+    double *ref_sat = (double *)malloc(qn * sizeof(double));
     int *pos = (int *)malloc((size_t)nr * sizeof(int)), *slot = (int *)malloc((size_t)nr * sizeof(int));
     int blocks[2 * 8], nb = 0;
     for (size_t i = 0; i < qn; i++) q[i] = 2.0f * frand();
@@ -264,7 +356,10 @@ static void attn_run(const AttnCase *c, int p0, int nr, unsigned mask) {
         blocks[2 * nb] = b;
         blocks[2 * nb + 1] = nr - b < CU_ATTN_RB ? nr - b : CU_ATTN_RB;
     }
-    attn_ref(c, q, pos, nr, ref);
+    /* The prompt kernel stages the cache as F16, saturated; the one-row
+     * kernel reads it in f32. */
+    attn_ref(c, q, pos, nr, 0, ref);
+    attn_ref(c, q, pos, nr, 1, ref_sat);
     float scale = 1.0f / sqrtf((float)c->hd);
     float *q_d = (float *)dev_copy(q, qn * 4), *o_d = (float *)dev_copy(NULL, qn * 4);
     int *pos_d = (int *)dev_copy(pos, (size_t)nr * 4), *slot_d = (int *)dev_copy(slot, (size_t)nr * 4);
@@ -278,12 +373,13 @@ static void attn_run(const AttnCase *c, int p0, int nr, unsigned mask) {
         goto done;
     }
     if (cu_attn_rows_ok(c->hd, mask)) {
-        int ok = cu_attention_rows(NULL, q_d, c->kc, c->vc, pos_d, slot_d, o_d, blk_d, nb, c->nq, c->nk, c->hd,
-                                   A_SEQ, A_LAYER, A_LAYERS, scale) == 0 &&
+        int ok = cu_attention_rows(NULL, q_d, c->kc, c->vc, c->sc.k ? &c->sc : NULL, pos_d, slot_d, o_d, blk_d, nb,
+                                   c->nq, c->nk, c->hd, A_SEQ, A_LAYER, A_LAYERS, scale) == 0 &&
                  cudaMemcpy(o_rows, o_d, qn * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
-        snprintf(what, sizeof(what), "prompt attention hd %d, rows %d..%d (%d blocks)", c->hd, p0, p0 + nr - 1, nb);
+        snprintf(what, sizeof(what), "prompt attention hd %d%s, rows %d..%d (%d blocks)", c->hd,
+                 c->sc.k ? " 8-bit KV" : "", p0, p0 + nr - 1, nb);
         TEST_ASSERT(ok, what);
-        double e = rel_l2(o_rows, ref, qn);
+        double e = rel_l2(o_rows, ref_sat, qn);
         printf("  %s: relative L2 %.2e vs the double reference\n", what, e);
         TEST_ASSERT(ok && e < ATTN_MAX_REL, what);
     } else if (c->hd <= 128) {
@@ -293,11 +389,12 @@ static void attn_run(const AttnCase *c, int p0, int nr, unsigned mask) {
      * chunks the rows' contexts reach: the last two give the same bits. */
     for (int split = 0; split < 3; split++) {
         int ns = split == 0 ? 1 : split == 1 ? n_split : (p0 + nr + CHUNK - 1) / CHUNK;
-        int ok = cu_attention(NULL, q_d, c->kc, c->vc, pos_d, slot_d, o_d, split ? part_d : NULL, nr, c->nq,
-                              c->nk, c->hd, A_SEQ, A_LAYER, A_LAYERS, scale, ns, CHUNK, NULL) == 0 &&
+        int ok = cu_attention(NULL, q_d, c->kc, c->vc, c->sc.k ? &c->sc : NULL, pos_d, slot_d, o_d,
+                              split ? part_d : NULL, nr, c->nq, c->nk, c->hd, A_SEQ, A_LAYER, A_LAYERS, scale,
+                              ns, CHUNK, NULL) == 0 &&
                  cudaMemcpy(o_one, o_d, qn * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
-        snprintf(what, sizeof(what), "one-row attention hd %d G %d, rows %d..%d, %d split(s)", c->hd,
-                 c->nq / c->nk, p0, p0 + nr - 1, ns);
+        snprintf(what, sizeof(what), "one-row attention hd %d%s G %d, rows %d..%d, %d split(s)", c->hd,
+                 c->sc.k ? " 8-bit KV" : "", c->nq / c->nk, p0, p0 + nr - 1, ns);
         double e = ok ? rel_l2(o_one, ref, qn) : 1;
         printf("  %s: relative L2 %.2e vs the double reference\n", what, e);
         TEST_ASSERT(ok && e < ATTN1_MAX_REL, what);
@@ -312,7 +409,8 @@ static void attn_run(const AttnCase *c, int p0, int nr, unsigned mask) {
     }
 done:
     cudaFree(q_d); cudaFree(o_d); cudaFree(pos_d); cudaFree(slot_d); cudaFree(blk_d); cudaFree(part_d);
-    free(q); free(o_rows); free(o_one); free(o_all); free(ref); free(pos); free(slot);
+    free(q); free(o_rows); free(o_one); free(o_all); free(ref); free(ref_sat);
+    free(pos); free(slot);
 }
 
 /* ── Part 4: the tensor-parallel all-reduce ────────────────────────────── */
@@ -427,14 +525,16 @@ done:
 static void attn_parts(unsigned mask) {
     static const int shapes[][3] = { { 64, 8, 2 }, { 128, 4, 2 }, { 256, 4, 1 } };   /* hd, nq, nk */
     static const int runs[][2] = { { 0, 64 }, { 37, 50 }, { 100, 130 }, { 0, 5 } };    /* p0, rows */
-    for (size_t s = 0; s < sizeof(shapes) / sizeof(*shapes); s++) {
-        AttnCase c;
-        memset(&c, 0, sizeof(c));
-        int ok = attn_case_init(&c, shapes[s][0], shapes[s][1], shapes[s][2]) == 0;
-        TEST_ASSERT(ok, "attention cache on the device");
-        for (size_t r = 0; ok && r < sizeof(runs) / sizeof(*runs); r++) attn_run(&c, runs[r][0], runs[r][1], mask);
-        attn_case_free(&c);
-    }
+    for (int q8 = 0; q8 < 2; q8++)
+        for (size_t s = 0; s < sizeof(shapes) / sizeof(*shapes); s++) {
+            AttnCase c;
+            memset(&c, 0, sizeof(c));
+            int ok = attn_case_init(&c, shapes[s][0], shapes[s][1], shapes[s][2], q8) == 0;
+            TEST_ASSERT(ok, q8 ? "8-bit attention cache on the device" : "attention cache on the device");
+            for (size_t r = 0; ok && r < sizeof(runs) / sizeof(*runs); r++)
+                attn_run(&c, runs[r][0], runs[r][1], mask);
+            attn_case_free(&c);
+        }
 }
 #endif
 

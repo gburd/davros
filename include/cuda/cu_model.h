@@ -103,7 +103,15 @@ size_t cu_model_arena_unused(const CuModel *m);
  * (capped: cu_model.c make_f16_copies); copies_want is what copies of
  * every quantized weight would take. */
 void cu_model_memory(const CuModel *m, size_t *weights, size_t *copies, size_t *copies_want);
+/* KV bytes per position of layers [l0, l1): F16, or 8-bit codes and
+ * their scales when cu_kv_q8 says so. */
 size_t cu_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1);
+/* Whether a part of head width hd keeps its KV in 8 bits: --kv-type i8
+ * or i4 (the host's DvHost.kv_type), or DAVROS_CU_KV=q8 (tests; f16
+ * forces F16), and hd a multiple of 32. */
+int cu_kv_q8(int hd);
+/* Whether m's KV cache is 8-bit. */
+int cu_model_kv_q8(const CuModel *m);
 /* The device memory cu_model_create(l0, l1, ..., max_seq, max_rows) takes
  * besides the KV and the F16 copies (DvBackendOps.part_fixed_bytes): one
  * allocation holding the weights as stored, norms, biases, RoPE table,
