@@ -437,12 +437,21 @@ PY
     [ "$r" = ok ] && pass "systemone: over the token budget 400, repeated keys count once, files not an array 400, a 1 MB instruction" \
         || fail "systemone limits ($r)"
     # /v1/systemone/batch (laya-serve's shape): each state's result is the
-    # single route's answer for it, bit for bit, in order; total_usage sums
-    # them; a state's error names it; the states over --encoder-max-tokens
-    # together get 400; more than 64 states or questions 413.
-    r=$("$PY" - "$PORT" "$REF" <<'PY'
+    # single route's answer for it, in order (bit for bit on the CPU; on a
+    # device, E2E_DEVICE, each number within 1e-5: cuBLAS picks its kernels
+    # by the pass's rows, which the batch shares); total_usage sums them; a
+    # state's error names it; the states over --encoder-max-tokens together
+    # get 400; more than 64 states or questions 413.
+    r=$("$PY" - "$PORT" "$REF" "$([ -n "${E2E_DEVICE:-}" ] && echo 1e-5 || echo 0)" <<'PY'
 import json, sys, urllib.request, urllib.error
-port, ref = sys.argv[1], sys.argv[2]
+port, ref, tol = sys.argv[1], sys.argv[2], float(sys.argv[3])
+def close(a, b):
+    if isinstance(a, float) and isinstance(b, float): return abs(a - b) <= tol
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(close(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(close(x, y) for x, y in zip(a, b))
+    return a == b
 def post(path, body):
     r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(),
                                headers={"Content-Type": "application/json"})
@@ -454,7 +463,7 @@ req = json.load(open(f"{ref}/systemone_requests.json"))[0]
 states = [req["state"], "short", {"k": [1, 2]}, req["state"] + " Second copy, longer."]
 single = [post("/v1/systemone", {"state": s, "questions": req["questions"]})[1] for s in states]
 st, got = post("/v1/systemone/batch", {"states": states, "questions": req["questions"]})
-if st != 200 or got.get("results") != single: bad.append(f"results {st}")
+if st != 200 or not close(got.get("results"), single): bad.append(f"results {st}")
 elif got["total_usage"] != {"input_tokens": sum(x["usage"]["input_tokens"] for x in single),
                             "output_tokens": 0}:
     bad.append(f"total_usage {got['total_usage']}")
