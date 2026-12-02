@@ -123,8 +123,16 @@ void vk_cmd_cache_stats(const VkCtx *c, unsigned long long *replays, unsigned lo
 /* on 0: vk_begin_cached records every time (as DAVROS_VK_CMD_CACHE=0). */
 void vk_cmd_cache_set(VkCtx *c, int on);
 void vk_dispatch(VkCtx *c, const VkPipe *p, const void *push, uint32_t gx, uint32_t gy, uint32_t gz);
-/* Compute and transfer writes -> later reads and writes. */
-void vk_barrier(VkCtx *c);
+/* Compute and transfer writes -> later reads and writes. vk_barrier()
+ * passes its call site ("src/gpu/vk_model.c:1294") for the barrier audit,
+ * tests/vk_barrier_audit.sh: in a build without NDEBUG,
+ * DAVROS_VK_BARRIER_SKIP=<site>[,<site>...] leaves those sites' barriers
+ * out ("host_read" names the one each submit ends with), so a test can
+ * show that a barrier matters; vk_close() prints how many it left out. */
+void vk_barrier_at(VkCtx *c, const char *site);
+#define VK_SITE_STR2(x) #x
+#define VK_SITE_STR(x) VK_SITE_STR2(x)
+#define vk_barrier(c) vk_barrier_at((c), __FILE__ ":" VK_SITE_STR(__LINE__))
 void vk_copy(VkCtx *c, const VkBuf *src, size_t src_off, VkBuf *dst, size_t dst_off, size_t bytes);
 int  vk_submit_wait(VkCtx *c);              /* returns 0, or -1 on device loss / timeout */
 /* vk_submit_wait that polls the fence for up to spin_ns before blocking

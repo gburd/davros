@@ -1,5 +1,6 @@
 build/
 build-dst/
+build-audit/
 *.o
 /davros
 

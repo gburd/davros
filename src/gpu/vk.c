@@ -68,6 +68,8 @@ struct VkCtx {
     int              cur_replay;    /* cur is a finished recording: submit as is */
     int              dispatched;    /* cur records a dispatch (vk_copy's offset check) */
     int              cache_off;     /* DAVROS_VK_CMD_CACHE=0 */
+    char            *bar_skip;      /* DAVROS_VK_BARRIER_SKIP (no NDEBUG), NULL: none */
+    unsigned long    bar_skipped;   /* barriers it left out */
     atomic_ullong    cmd_replays, cmd_records;
     VkFence          fence;
     /* A dedicated transfer queue (a copy engine beside compute, 2026-11-30):
@@ -617,6 +619,13 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
     vkAllocateCommandBuffers(c->dev, &cai, &c->cmd);
     c->cur = c->cmd;
     c->cur_entry = -1;
+#ifndef NDEBUG
+    const char *bs = getenv("DAVROS_VK_BARRIER_SKIP");
+    if (bs && bs[0]) {
+        c->bar_skip = (char *)malloc(strlen(bs) + 1);
+        if (c->bar_skip) strcpy(c->bar_skip, bs);
+    }
+#endif
     const char *cc = getenv("DAVROS_VK_CMD_CACHE");
     c->cache_off = cc && cc[0] == '0';
     for (int i = 0; i < VK_CMD_CACHE; i++) vkAllocateCommandBuffers(c->dev, &cai, &c->cache[i].cmd);
@@ -649,6 +658,10 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
 
 void vk_close(VkCtx *c) {
     if (!c) return;
+    if (c->bar_skip)
+        fprintf(stderr, "[vk] barrier audit: %lu barrier(s) left out (DAVROS_VK_BARRIER_SKIP=%s)\n",
+                c->bar_skipped, c->bar_skip);
+    free(c->bar_skip);
     waiter_stop(c);
     if (c->dev) vkDeviceWaitIdle(c->dev);
     if (c->staging) vk_buf_free(c, c->staging);
@@ -848,10 +861,30 @@ void vk_cmd_cache_set(VkCtx *c, int on) {
     if (c) c->cache_off = !on;
 }
 
+/* Whether DAVROS_VK_BARRIER_SKIP names site, an exact item of its comma
+ * list (so "vk_model.c:12" does not match "vk_model.c:1294"); counts the
+ * barriers it leaves out. Never true in a build with NDEBUG. */
+static int skip_barrier(VkCtx *c, const char *site) {
+    if (!c->bar_skip) return 0;
+    size_t n = strlen(site);
+    for (const char *p = c->bar_skip; *p; ) {
+        const char *e = strchr(p, ',');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (len == n && strncmp(p, site, n) == 0) {
+            c->bar_skipped++;
+            return 1;
+        }
+        if (!e) break;
+        p = e + 1;
+    }
+    return 0;
+}
+
 /* Orders every compute and transfer access before it with every one after:
  * writes before reads, and writes before writes (a later copy into a
  * buffer an earlier copy wrote, as the classifier's passes do). */
-void vk_barrier(VkCtx *c) {
+void vk_barrier_at(VkCtx *c, const char *site) {
+    if (skip_barrier(c, site)) return;
     VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
         VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
@@ -890,6 +923,7 @@ void vk_copy(VkCtx *c, const VkBuf *src, size_t src_off, VkBuf *dst, size_t dst_
  * "Fences", the note on host visibility). Host-coherent memory (every
  * mapped buffer here) then needs no vkInvalidateMappedMemoryRanges. */
 static void host_read_barrier(VkCtx *c) {
+    if (skip_barrier(c, "host_read")) return;
     VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
                            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                            VK_ACCESS_HOST_READ_BIT };
