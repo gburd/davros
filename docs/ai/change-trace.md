@@ -139,6 +139,38 @@
   backend/cpu_backend.c, quant/{fit_measure,imatrix_collect,trellis_hessian}.c, api/{http_server,
   served_model}.c, tests/{test_forward_batch,test_gguf_loader_checks}.c.
 
+### 2026-12-02: 8-bit KV cache on CUDA (wip/w8-cu8, ROADMAP 5.5, 5-96)
+
+- What: `--kv-type i8` (and `i4`, which takes 8 bits on a GPU) keeps a CUDA part's KV as int8
+  codes with an F16 scale per 32 elements of a head's row, Vulkan's `kv_store.comp` rule; the
+  scales are two more allocations (`CuKvScales`) at element offset / 32. `cu_kv_store`,
+  `cu_attention` and `cu_attention_rows` take the scales (NULL: F16); the one-row kernel decodes
+  to f32, the prompt-run kernel into its F16 tiles (`kv_q8_to_h8`, saturating at +-65504).
+  `cu_model_kv_bytes_per_pos` counts 17/32 of F16's bytes; `fixed_bytes` reserves 4 KV
+  granules. The module reads `DvHost.kv_type` (ABI 11), so no ABI change; `DAVROS_CU_KV=q8|f16`
+  overrides it for tests. `/v1/config` gains `features.device.kv_type` and each list part's
+  `kv_type` (`device_note_kv_types`), because QK-norm models keep F32 on the CPU
+  (`runtime.kv_type`) while the GPU holds 8 bits.
+- Why: decode at long contexts reads the KV; 8 bits cut SmolLM2-1.7B's decode at 4096
+  positions by 8-23% on a T4 and double the context `--parallel 16` fits.
+- Tests: test_cu_ops (codes and scales against the rule; the kernels on an 8-bit cache with a
+  zero element, an all-zero block and an element past F16's range); test_cu_model part 16 (KL
+  against F32 within 2x the CPU i8 cache's, or a fixed bound on QK-norm models; parts 12 and 13
+  again on the 8-bit cache); e2e_isolate_engine's kv checks.
+
+### 2026-12-02: split decode attention in fixed 256-position chunks (wip/w8-cu8, ROADMAP 5.5, 5-31)
+
+- What: split attention (steps of up to 16 rows) cuts a slot into 256-position chunks up to
+  131072-position slots (at most 512), and a step launches only the chunks its longest context
+  reaches; the CUDA graph key holds the chunk count. The partials buffer grows with the slot;
+  `part_layout` counts it.
+- Why: the chunk was slot / 32, so at server slot sizes one row of an 8-KV-head model ran 8 to
+  16 blocks on 40 SMs (48 GB/s of a T4's 276). Llama-3.2-1B, one row at 4096 positions: 16-23%
+  faster. Decode attention at 2+ rows was already at 79-89% of the read ceiling, so
+  flash-decoding beyond this is not planned.
+- Exactness: an empty chunk's partial (A 0, M -1e30, L 0) changes no bit of the reduce
+  (test_cu_ops: every chunk and only the reached ones give the same bits).
+
 ### 2026-12-02: wip/w7-eval review fixes (eval harness, watchdog tests)
 
 - What: check_eval.sh matches fixtures by `model_sha256_16MiB` and exits 2 when nothing ran;

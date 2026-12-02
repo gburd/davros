@@ -35,6 +35,57 @@
   limit while the others run; a test's reference must not run the code it checks; re-arm an EC2
   dead-man before every job longer than 30 minutes.
 
+### 2026-12-02 — CUDA's prompt rows took their attention kernel by run length (wip/w8-cu8, 3-30)
+
+- A prompt row took `cu_attention_rows` (tensor cores, F16 Q and P) only when 4 or more rows of
+  its prompt shared its step, and `cu_attention` (one row, F32) otherwise. The two round
+  differently, so a prompt's KV, and with it a greedy reply, depended on how the engine cut the
+  prompt into steps (`--placement layers`, a CPU+GPU split, concurrent prompts):
+  e2e_gpu_split failed 2 of 14 checks on SmolLM2-135M Q8_0 on a T4, and the 2026-11-25 entry
+  below worked around it in the test only.
+- Root cause: the kernel was chosen by a property of the step (the run's length), not of the
+  row. Each kernel gives a row the bits of its position and context alone, so the choice can
+  be per row.
+- Fix (7f6028e4): a row that returns no logits takes the run kernel from a run of 1; a row that
+  returns logits (a prompt's last row, decode and draft rows) always takes `cu_attention`. The
+  last row moves because a backend cannot tell it from a decode row when it is alone in its step.
+  test_cu_model part 15 runs one prompt in chunks of S rows and of 1, 2, .., S and wants the
+  same bits for the last prompt row and the next decode row; the old rule fails it.
+- Prevention: choose a kernel by what the row is, never by what else shares its step. Vulkan's
+  `attn_rows.comp` still chooses by run length (e2e_multi_gpu keeps `DAVROS_VK_ATTN_ROWS=0`).
+
+### 2026-12-02 — the 8-bit KV prompt kernel staged values past F16's range as inf (wip/w8-cu8 review)
+
+- `kv_q8_to_h8` decoded an 8-bit block's code times its scale and rounded it to F16 for the
+  tensor-core tiles without saturating. A block holds up to 127 x 65504, so one K element of
+  70000 staged as inf and the row's softmax gave NaN, where the F16 cache clamps at +-65504 on
+  store (the one-row kernel decodes to f32 and was fine). Since 3-30 every prompt row takes that
+  kernel.
+- The test that should have caught it planted its special values (a zero element, an all-zero
+  block) in slot 0, and the attention cases read slot 1, so the kernels never saw them.
+- Fix: the decode saturates at +-65504, as the F16 store does; test_cu_ops plants a zero
+  element, an all-zero block and a K element of 70000 in the slot the cases read, and the prompt
+  case is scored against a reference on the saturated values (unclamped: NaN in 3 cases).
+- Prevention: a new storage format keeps every guarantee of the format it replaces (here, no
+  inf reaches the softmax); a planted value is checked to be one the kernel under test reads.
+
+### 2026-12-02 — --isolate-engine handed GPU parts a Config on the stack (wip/w8-cu8-iso, 2-26)
+
+- With `--isolate-engine` the device process built each part's Config on
+  `child_part_create`'s stack and passed its address to `part_create`. The CUDA and Vulkan
+  modules keep that pointer and read it at every step, so a step read whatever the stack held
+  later: on a T4 `rope_freq_scale` read as 4.2e-41 and every chat reply came back empty
+  (e2e_isolate_engine cuda 61/73). floki's RTX 3070 Ti passed because the dead frame kept its
+  values there, and cpu-isolated passed because the CPU backend copies the Config.
+- Root cause: `part_create`'s contract never said how long `cfg` must live, and the only
+  isolated run the matrix had used a backend that copies it.
+- Fix (d12d2839): each part's Config lives in `IsoChild.part_cfg[h]` beside the part;
+  backend.h says `cfg` must outlive the part. With `DAVROS_TEST_CFG_KEPT` the CPU backend keeps
+  the pointer and a copy and fails a step whose Config changed, so cpu-isolated catches a
+  caller that passes a temporary.
+- Prevention: state the lifetime of every pointer an op may keep; a test of a forwarding layer
+  runs a backend that keeps pointers, not only one that copies.
+
 ### 2026-12-02 — the eval fixtures' limits could not tell a regression from noise (wip/w7-eval review)
 
 - **A check that checked nothing passed.** tests/check_eval.sh found a fixture's model by its
@@ -827,8 +878,9 @@
   1 of 8 replies in each of two runs). `cu_attention_rows` takes a prompt's runs of 4 or more
   rows and rounds differently from `cu_attention`, and the pipeline's half groups cut a prompt
   into other runs than the serial steps. With `DAVROS_CU_ATTN_ROWS=0` both agree.
-- Fix: the test compares with `DAVROS_CU_ATTN_ROWS=0` on CUDA. Not fixed in the kernel: making
-  the prompt-run kernel round as the one-row kernel does would cost its speed.
+- Fix: the test compares with `DAVROS_CU_ATTN_ROWS=0` on CUDA. The kernel was fixed on
+  2026-12-02 (3-30, entry above): the choice is per row, so a prompt's chunking no longer
+  matters, and the test no longer sets the variable on CUDA.
 - Prevention: `same_kernel_rows` bounds draft rows of one decode step; a test that compares
   groupings of prompts also changes the prompt chunks, which no row bound covers. Compare
   groupings only with every row on one kernel, or compare against the same grouping.
