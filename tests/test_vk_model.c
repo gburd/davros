@@ -340,8 +340,17 @@ static void part13_kv8(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *tok
     enum { P = 40 };
     char err[256] = "";
     int V = M->config.vocab_size;
+    const MoEConfig *mc = &M->moe_config;
     if ((M->config.dim / M->config.n_heads) % 32) {
         printf("  (head width not a multiple of 32: no 8-bit KV) 8-bit KV comparison skipped\n");
+        return;
+    }
+    /* The wide-head (QK-norm) attention keeps the CPU's cache in F32
+     * whatever --kv-type says (kv_strategy.c): there is no CPU 8-bit cache
+     * to hold the GPU's to. */
+    if (mc->has_qk_norm) {
+        printf("  (the CPU keeps this model's KV in F32: no 8-bit reference) "
+               "8-bit KV comparison skipped\n");
         return;
     }
     float *ref = (float *)malloc((size_t)P * V * sizeof(float));
@@ -351,11 +360,15 @@ static void part13_kv8(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *tok
     memset(&s8, 0, sizeof(s8));
     KVStrategyOptions o = { 0, 0.0f, KV_TYPE_I8, NULL };
     kv_strategy_set_options(&o);
-    TernaryError se = run_state_alloc(&s8, &M->config, 64);
+    TernaryError se = run_state_alloc_model(&s8, &M->config, mc, 64);
     kv_strategy_set_options(NULL);
     TEST_ASSERT(ref && gl && se == TN_OK && s8.kv_type == KV_TYPE_I8,
                 "the CPU's 8-bit KV reference state");
-    if (!ref || !gl || se != TN_OK) { free(ref); free(gl); run_state_free(&s8); return; }
+    if (!ref || !gl || se != TN_OK) {
+        free(ref); free(gl);
+        if (se == TN_OK) run_state_free_model(&s8, &M->config, mc);
+        return;
+    }
     double kl_cpu = 0;
     int agree_cpu = 0;
     M->state->current_pos = 0;
@@ -370,7 +383,7 @@ static void part13_kv8(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *tok
         kl_cpu += kl_div(ref + (size_t)p * V, c8, V) / P;
         agree_cpu += argmax(c8, V) == argmax(ref + (size_t)p * V, V);
     }
-    run_state_free(&s8);
+    run_state_free_model(&s8, &M->config, mc);
     unsetenv("DAVROS_VK_KV");
     VkModel *g = vk_model_create_range(vk, &M->config, &M->weights, &M->moe_config, 0,
                                        M->config.n_layers, 2, 64, 8, VK_KV_Q8, err, sizeof(err));
