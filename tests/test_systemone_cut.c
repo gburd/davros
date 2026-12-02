@@ -89,8 +89,8 @@ static void test_list_state_cut_from_the_start(void) {
     TEST_ASSERT(api_systemone_laya_cut(&t, &n, 2, mk, &d, 1) == 0, "list state: cut runs");
     int first;
     const int kept = kept_state(t, n, &first);
-    TEST_ASSERT(n == 1024 && kept == 1007 && first == 1000 + 3000 - 1007 && t[n - 2] == 1000 + 2999 &&
-                    t[n - 1] == SEP,
+    TEST_ASSERT(n == 1024 && kept == 1007 && first == 1000 + 3000 - 1007 &&
+                    t[n - 2] == 1000 + 2999 && t[n - 1] == SEP,
                 "list state: its last max_len - head - 1 tokens (the newest turns), then [sep]");
     free(t);
 }
