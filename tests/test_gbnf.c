@@ -431,6 +431,41 @@ static void test_gbnf_mask_bounded(void) {
     free_tokenizer(t);
 }
 
+/* Walks for n masks along fill (repeated) under grammar text, prefetch
+ * off; -1 when a mask or an accept fails. */
+static long long walks_along(Tokenizer *t, const char *text, const char *fill, int n) {
+    GbnfGrammar *g = compile_ok(text);
+    GbnfState *st = g ? gbnf_state_new(g, NULL, 0) : NULL;
+    unsigned char allowed[N_PIECES];
+    int ok = st != NULL;
+    for (int i = 0; ok && i < n; i++) {
+        ok = gbnf_state_allowed(st, tokenizer_vocab_trie(t), allowed) == 0 &&
+             gbnf_state_accept(st, fill + i % strlen(fill), 1) == 0;
+    }
+    long long walks = ok ? (long long)gbnf_state_walks(st) : -1;
+    gbnf_state_free(st);
+    gbnf_free(g);
+    return walks;
+}
+
+/* Repeats of nullable items (review w8-api8-2, F1 and F2): one character or
+ * nothing, repeated, is written empty-free, so the positions of
+ * ([ab]?){1000} share one mask (the llama.cpp form holds a new set of chain
+ * positions at each: 900 walks here, and on a real vocabulary (.?){1000}
+ * fails on the work limit); a repeat of an item that still splits a text
+ * several ways keeps the llama.cpp form, whose clamped state repeats, so
+ * its masks share one walk too (empty-free, each position is new). */
+static void test_gbnf_nullable_repeat_cost(void) {
+    Tokenizer *t = make_tokenizer(PIECES, N_PIECES, 35);
+    long long w1 = walks_along(t, "root ::= ([ab]?){1000}", "ab", 900);
+    printf("    ([ab]?){1000}, 900 positions: %lld walks\n", w1);
+    TEST_ASSERT(w1 >= 0 && w1 <= 4, "([ab]?){1000}: 900 characters, the positions share a mask");
+    long long w2 = walks_along(t, "root ::= ([ab]* [ ]?){0,200}", "ab ab ", 250);
+    printf("    ([ab]* [ ]?){0,200}, 250 positions: %lld walks\n", w2);
+    TEST_ASSERT(w2 >= 0 && w2 <= 4, "([ab]* [ ]?){0,200}: the positions share a mask");
+    free_tokenizer(t);
+}
+
 /* The JSON-mode mask (trie walk) against the per-token decode it replaced,
  * along a document. */
 static void check_fsm_document(Tokenizer *t, const int *doc, int n, const char *what) {
@@ -531,6 +566,7 @@ int main(void) {
     RUN_TEST(test_memory_budget);
     RUN_TEST(test_gbnf_mask);
     RUN_TEST(test_gbnf_mask_bounded);
+    RUN_TEST(test_gbnf_nullable_repeat_cost);
     RUN_TEST(test_prefetch_claimed_when_queued);
     RUN_TEST(test_fsm_mask_small);
     RUN_TEST(test_fsm_mask_model);

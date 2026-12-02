@@ -587,6 +587,26 @@
   checkpoint listed at start; a new prompt's 29 STORAGE blocks have the hashes of its 29 CPU
   blocks); routing the storage tier into engine 0's set fails it.
 
+### 2026-12-02: the empty-free rewrite limited to one-character items (wip/w8-api8, review w8-api8-2)
+
+- What: `resolve_repeats` rewrites S{m,n} as S'{0,n} only when S is one character or nothing
+  (`one_char_or_nothing`: each alternative empty, one class, or a reference to such a rule, never
+  another repeat's rule); every other nullable repeat keeps the llama.cpp form.
+- Why: review F1. Where S' still splits a text several ways (`(\w*\s?)`), each copy is
+  non-empty, so the state's set of chain positions changes at every character and the mask cache
+  misses at each one: `(\s*\w*\s*[,;]?){0,200}` went from 0.6 to 104 ms a mask. The old form's
+  clamped state repeats, so it needs one walk. Limiting the rewrite also removes F3 (no suffix is
+  copied for a one-item alternative) and returns F4's deep nested `+` to the base's behaviour.
+- Measured (c7i.4xlarge, Qwen3-0.6B vocabulary, prefetch off, 3 rounds, base = this branch
+  without 3-38): `(\w*\s?){0,200}` 0.27 to 0.24 ms (1 walk both), `(\s*\w*\s*[,;]?){0,200}`
+  0.29 to 0.26 (1), `(\w*,?){0,200}` 0.40 to 0.40 (13), `([a-z]?){0,200}` 0.57 to 0.44 (first
+  mask 3.2 to 0.7), `(.?){100}` 50.2 to 5.9, `(.?){0,1000}` 9.3 to 0.82 (first 196 to 6.5).
+- Tests: test_gbnf `test_gbnf_nullable_repeat_cost` (walks over the synthetic vocabulary):
+  `([ab]?){1000}` 900 positions share a mask (900 walks with the rewrite off), and
+  `([ab]* [ ]?){0,200}` 250 positions share one (9 walks with the rewrite on every item). The
+  language asset gains `(a?` x 64 `){0,3}b` (F3; the ungated rewrite differs on 5 strings), and
+  regex_lang_ref.py uses re.ASCII (F5; the 53 old lines are byte-identical).
+
 ### 2026-12-02: repeats of nullable items compiled empty-free (wip/w8-api8, ROADMAP 3.23)
 
 - What: `gbnf_parse.c` defers a repeat of a rule reference (`defer_repeat`, which every group

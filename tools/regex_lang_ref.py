@@ -18,10 +18,12 @@ import sys
 # (pattern, alphabet, longest length). The alphabets hold the pattern's characters and one
 # it does not use, so a string the pattern refuses is in each enumeration.
 #
-# Python's backtracking takes exponential time on (.?){1000} and (.?){100}x against strings
-# they refuse, so for those two the reference is an equal pattern Python decides at once
-# (REF_AS): (.?){n} is .{0,n} (each copy one character or none).
-REF_AS = {"(.?){1000}": ".{0,1000}", "(.?){100}x": ".{0,100}x"}
+# Python's backtracking takes exponential time on (.?){1000}, (.?){100}x and 64 a? in a row
+# against strings they refuse, so for those the reference is an equal pattern Python decides
+# at once (REF_AS): (.?){n} is .{0,n} (each copy one character or none), and three copies of
+# 64 a? are a{0,192}.
+A64 = "(" + "a?" * 64 + "){0,3}b"
+REF_AS = {"(.?){1000}": ".{0,1000}", "(.?){100}x": ".{0,100}x", A64: "a{0,192}b"}
 
 CASES = [
     # Repeats of items that can match nothing: the shapes of the empty-free rewrite.
@@ -38,8 +40,12 @@ CASES = [
     # The review's and the ROADMAP's: a long bound on a nullable item.
     ("(.?){1000}", "a\n", 8), ("(.?){5}", "ab\n", 7), ("(.?){0,1000}", "a\n", 8),
     ("(.?){100}x", "ax\n", 7),
+    # Many nullable items in a row (review w8-api8-2, F3): an empty-free copy that wrote one
+    # suffix per item made this too ambiguous at 5 characters.
+    (A64, "ab", 8),
     # Ordinary patterns (tests/test_regex_gbnf.c regex_matches), at short lengths.
-    ("abc", "abcd", 5), ("^a|b$", "abc", 6), ("\\d+(\\.\\d+)?", "1.x", 7), ("(?:yes|no)!?", "yeson!", 4),
+    ("abc", "abcd", 5), ("^a|b$", "abc", 6), ("\\d+(\\.\\d+)?", "1.x", 7),
+    ("(?:yes|no)!?", "yeson!", 4),
     ("[^a-c]x", "adx", 6), ("a.c", "ac\n\u00e9", 6), ("colou?r", "colur", 7), ("x{2,}", "xy", 8),
     ("x{0,2}y", "xy", 8), ("[\\d.]+", "1.a", 7), ("\\s?\\S", " x\t", 7), ("a{,2}b{,}", "abc", 7),
     ("[a\\-z]", "a-zm", 5), ("(ab|a)(bc|c)?", "abc", 7), ("(a|ab)(c|bcd)", "abcd", 6),
@@ -49,7 +55,8 @@ CASES = [
 def bits(pattern, alphabet, n):
     out = bytearray()
     k = 0
-    rx = re.compile(REF_AS.get(pattern, pattern))
+    # The converter's \d \w \s are ASCII (sampling/regex_gbnf.h), as re.ASCII's.
+    rx = re.compile(REF_AS.get(pattern, pattern), re.ASCII)
     for length in range(n + 1):
         for chars in itertools.product(alphabet, repeat=length):
             if k % 8 == 0:

@@ -165,13 +165,17 @@ static int utf8_put(char *out, unsigned cp) {
     return 3;
 }
 
+static int hexval(char c) { return c <= '9' ? c - '0' : c - 'a' + 10; }
+
+/* The longest string and the largest alphabet a fullmatch.txt line may
+ * have (lang_check's and its caller's arrays). */
+#define LANG_MAX 8
+
 /* Pattern `pat`'s grammar against Python's answers: bit k of `bits` (hex,
  * low bit first) is re.fullmatch on the k-th string over the alphabet
  * (cps, n_cp code points), shorter strings first, each length in
  * itertools.product order. Returns the mismatches (0: equal), printing
  * the first. */
-static int hexval(char c) { return c <= '9' ? c - '0' : c - 'a' + 10; }
-
 static int lang_check(const char *pat, const unsigned *cps, int n_cp, int max_len,
                       const char *bits) {
     char err[256];
@@ -179,7 +183,7 @@ static int lang_check(const char *pat, const unsigned *cps, int n_cp, int max_le
     GbnfGrammar *g = text ? gbnf_compile(text, err, sizeof(err)) : NULL;
     free(text);
     if (!g) { printf("    /%s/: %s\n", pat, err); return 1; }
-    int digit[8] = { 0 }, bad = 0;
+    int digit[LANG_MAX] = { 0 }, bad = 0;
     long k = 0;
     char s[64];
     for (int len = 0; len <= max_len; len++) {
@@ -219,17 +223,23 @@ static void language_equals_python(void) {
         TEST_ASSERT(pat != NULL, "a fullmatch.txt line has four fields");
         if (!pat) break;
         *len++ = *bits++ = *pat++ = '\0';
-        unsigned cps[8];
+        unsigned cps[LANG_MAX + 1];
         int n_cp = 0;
-        for (char *p = alpha; *p && n_cp < 8; n_cp++) {
+        for (char *p = alpha; *p && n_cp <= LANG_MAX; n_cp++) {
             cps[n_cp] = (unsigned)strtoul(p, &p, 16);
             if (*p == ',') p++;
         }
         const int max_len = atoi(len);
-        char what[300];
-        const int bad = lang_check(pat, cps, n_cp, max_len, bits);
         long count = 0, pw = 1;
         for (int i = 0; i <= max_len; i++, pw *= n_cp) count += pw;
+        /* A line past the arrays or with too few answer bits is the asset's
+         * fault, not the converter's. */
+        const int fits = n_cp >= 1 && n_cp <= LANG_MAX && max_len >= 0 && max_len <= LANG_MAX &&
+                         (long)strlen(bits) >= (count + 7) / 8 * 2;
+        TEST_ASSERT(fits, "a fullmatch.txt line fits the test (alphabet, length, answer bits)");
+        if (!fits) break;
+        char what[300];
+        const int bad = lang_check(pat, cps, n_cp, max_len, bits);
         snprintf(what, sizeof(what),
                  "/%s/ accepts exactly what re.fullmatch does (%ld strings, %d differ)", pat, count,
                  bad);

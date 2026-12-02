@@ -663,7 +663,9 @@ static int check_left_recursion(Parser *P, const uint8_t *nullable) {
  * Xi' X(i+1) .. Xk with X1 .. X(i-1) all nullable and dropped (the
  * empty-free copy of a nullable rule reference, a terminal or a
  * non-nullable reference as it is). Every non-empty string of S has one
- * such split, so S' adds no ambiguity of its own. */
+ * such split, so S' adds no ambiguity of its own. resolve_repeats applies
+ * it only where S is one character or nothing, so each alternative has at
+ * most one item and no suffix is copied. */
 
 /* The nullable flags and the empty-free copies being written. */
 typedef struct {
@@ -750,11 +752,40 @@ static int write_prime(Primes *pr, uint32_t r) {
     return ok;
 }
 
+/* 1 when rule r is one character or nothing: each alternative is empty, a
+ * single character class, or a reference to such a rule (`x?` is a rule
+ * of its own, so `(.?)` is a reference to `[^\n] |`), depth levels deep at
+ * most: `(.?)`, `([a-z]?)`, `(a|b|)`. A reference to another repeat of a
+ * rule (rep[] set) is never one character: its body may still be the
+ * placeholder, which does not show the repeat's length; nor is a rule made
+ * after rep[] was (an empty-free copy, its body not written yet). Its
+ * empty-free copy is one class and a repeat of it splits a text one way.
+ * Only those repeats are rewritten (review w8-api8-2, F1): when S' still
+ * splits a text several ways (`(\w*\s?)`), its repeat holds a different
+ * set of chain positions after every character, the mask cache misses at
+ * each one, and masks cost 10 to 150 times what the llama.cpp form costs,
+ * whose clamped state stays the same along the text. */
+static int one_char_or_nothing(const Parser *P, const uint8_t *rep, uint32_t n_rep, uint32_t r,
+                               int depth) {
+    const GbElem *e = P->rules[r].e;
+    for (uint32_t a = 0;; ) {
+        uint32_t end = a;
+        while (e[end].type != GB_END && e[end].type != GB_ALT) end++;
+        if (end > a && item_end(e, a) != end) return 0;   /* more than one item */
+        if (end > a && e[a].type == GB_RULE_REF &&
+            (depth == 0 || e[a].value >= n_rep || rep[e[a].value] ||
+             !one_char_or_nothing(P, rep, n_rep, e[a].value, depth - 1)))
+            return 0;
+        if (e[end].type == GB_END) return 1;
+        a = end + 1;
+    }
+}
+
 /* Writes the rules of the repeats of rule references (defer_repeat): S as
- * llama.cpp repeats it when S cannot match the empty string, S'{0,n} (or
- * S'*) when it can. The placeholder bodies match the empty string exactly
- * when the final ones do, so the nullable flags read from them hold for
- * the final grammar. Returns 1, or 0 after fail(). */
+ * llama.cpp repeats it, unless S is one character or nothing
+ * (one_char_or_nothing): then S'{0,n} (or S'*). The placeholder bodies
+ * match the empty string exactly when the final ones do, so the nullable
+ * flags read from them hold for the final grammar. Returns 1, or 0 after fail(). */
 static int resolve_repeats(Parser *P) {
     if (!P->n_defer) return 1;
     Primes pr = { P, NULL, NULL, NULL, 0, 0 };
@@ -762,12 +793,16 @@ static int resolve_repeats(Parser *P) {
     pr.nullable = (uint8_t *)calloc(pr.cap ? pr.cap : 1, 1);
     pr.prime = (uint32_t *)calloc(pr.cap ? pr.cap : 1, sizeof(uint32_t));
     pr.todo = (uint32_t *)malloc((pr.cap ? pr.cap : 1) * sizeof(uint32_t));
-    int ok = pr.nullable && pr.prime && pr.todo && compute_nullable(P, pr.nullable) == 0;
+    const uint32_t n_rep = P->n_rules;
+    uint8_t *rep = (uint8_t *)calloc(n_rep ? n_rep : 1, 1);   /* the repeats' own rules */
+    int ok = pr.nullable && pr.prime && pr.todo && rep && compute_nullable(P, pr.nullable) == 0;
     if (!ok) fail(P, NULL, "out of memory");
+    for (uint32_t d = 0; ok && d < P->n_defer; d++) rep[P->defer[d].w] = 1;
     /* Step 1: each repeat's rule, with the copies it names left for step 2. */
     for (uint32_t d = 0; ok && d < P->n_defer; d++) {
         const RepDefer *rd = &P->defer[d];
-        const int empty_free = pr.nullable[rd->item] && (rd->no_max || rd->max > 0);
+        const int empty_free = pr.nullable[rd->item] && (rd->no_max || rd->max > 0) &&
+                               one_char_or_nothing(P, rep, n_rep, rd->item, 4);
         const uint32_t item = empty_free ? prime_of(&pr, rd->item) : rd->item;
         const GbElem it = { GB_RULE_REF, item };
         ElemVec body = {0};
@@ -785,6 +820,7 @@ static int resolve_repeats(Parser *P) {
         if (compute_nullable(P, pr.nullable) != 0) ok = 0, fail(P, NULL, "out of memory");
     }
     while (ok && pr.n_todo > 0) ok = write_prime(&pr, pr.todo[--pr.n_todo]);
+    free(rep);
     free(pr.nullable);
     free(pr.prime);
     free(pr.todo);
