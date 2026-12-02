@@ -250,7 +250,8 @@ TernaryError ffn_forward_batch(RunState *s, SpecBatchScratch *sb,
         lora_apply_rows(sb->hb,  sb->xb, sb->row_lora, LORA_TARGET_GATE, layer, dim, hidden_dim, n_tokens, tp);
         lora_apply_rows(sb->hb2, sb->xb, sb->row_lora, LORA_TARGET_UP,   layer, dim, hidden_dim, n_tokens, tp);
     } else if (sb->any_lora) {
-        lora_apply_rows(sb->hb, sb->xb, sb->row_lora, LORA_TARGET_UP, layer, dim, hidden_dim, n_tokens, tp);
+        lora_apply_rows(sb->hb, sb->xb, sb->row_lora, LORA_TARGET_UP, layer, dim, hidden_dim,
+                        n_tokens, tp);
     }
     ffn_add_bias(sb->hb, w->b1 ? w->b1[layer] : NULL, hidden_dim, n_tokens);
 

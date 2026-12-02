@@ -3804,7 +3804,8 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             LOAD_PROJ(w->w1, "ffn_up.weight",   hidden_dim, dim,        w->w1_type, w->s1);
             LOAD_PROJ(w->w2, "ffn_down.weight", dim,        hidden_dim, w->w2_type, w->s2);
             if (strcmp(hdr->arch, "falcon") != 0) {
-                w->b1[l] = f32_exact(hdr, name_with(name_buf, l, "ffn_up.bias"), (size_t)hidden_dim);
+                w->b1[l] = f32_exact(hdr, name_with(name_buf, l, "ffn_up.bias"),
+                                     (size_t)hidden_dim);
                 w->b2[l] = f32_exact(hdr, name_with(name_buf, l, "ffn_down.bias"), (size_t)dim);
                 w->bo[l] = f32_exact(hdr, name_with(name_buf, l, "attn_output.bias"), (size_t)dim);
                 if (!w->b1[l] || !w->b2[l] || !w->bo[l]) return TN_ERR_INVALID_WEIGHTS;

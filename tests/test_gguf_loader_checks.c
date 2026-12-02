@@ -1987,7 +1987,8 @@ static void test_qwen35_any_type_and_state_reset(void) {
         mx = fmaxf(mx, fabsf(logits[0][v]));
     }
     char msg[128];
-    snprintf(msg, sizeof(msg), "fused and separate qwen35 layouts give the same logits (%.3g of %.3g)",
+    snprintf(msg, sizeof(msg),
+             "fused and separate qwen35 layouts give the same logits (%.3g of %.3g)",
              (double)d, (double)mx);
     TEST_ASSERT(mx > 0.0f && d == 0.0f, msg);
 }
@@ -3145,7 +3146,8 @@ static void ref_phi2(GGUFHeader *h, int fused, int n_pos, float *logits) {
     }
     for (int pos = 0; pos < n_pos; pos++) {
         for (int i = 0; i < D; i++) x[i] = tdata(h, "token_embd.weight")[(pos + 1) * D + i];
-        ref_layernorm(xb, x, tdata(h, "blk.0.attn_norm.weight"), tdata(h, "blk.0.attn_norm.bias"), D);
+        ref_layernorm(xb, x, tdata(h, "blk.0.attn_norm.weight"), tdata(h, "blk.0.attn_norm.bias"),
+                      D);
         ref_matvec(q, xb, wq, D, D);
         ref_matvec(kc[pos], xb, wk, D, D);
         ref_matvec(vc[pos], xb, wv, D, D);
@@ -3321,7 +3323,8 @@ static void ref_starcoder2(GGUFHeader *h, int n_pos, float *logits) {
     const int HD = D / H, kw = KVH * HD;
     for (int pos = 0; pos < n_pos; pos++) {
         for (int i = 0; i < D; i++) x[i] = tdata(h, "token_embd.weight")[(pos + 1) * D + i];
-        ref_layernorm(xb, x, tdata(h, "blk.0.attn_norm.weight"), tdata(h, "blk.0.attn_norm.bias"), D);
+        ref_layernorm(xb, x, tdata(h, "blk.0.attn_norm.weight"), tdata(h, "blk.0.attn_norm.bias"),
+                      D);
         ref_matvec(q, xb, tdata(h, "blk.0.attn_q.weight"), D, D);
         ref_matvec(kc[pos], xb, tdata(h, "blk.0.attn_k.weight"), D, kw);
         ref_matvec(vc[pos], xb, tdata(h, "blk.0.attn_v.weight"), D, kw);
@@ -3369,7 +3372,8 @@ static void ref_starcoder2(GGUFHeader *h, int n_pos, float *logits) {
     ref_layernorm(xb, x, tdata(h, "output_norm.weight"), tdata(h, "output_norm.bias"), D);
     for (int v = 0; v < V; v++) {
         float acc = 0.0f;
-        for (int i = 0; i < D; i++) acc += bf16_trunc(tdata(h, "token_embd.weight")[v * D + i]) * xb[i];
+        for (int i = 0; i < D; i++)
+            acc += bf16_trunc(tdata(h, "token_embd.weight")[v * D + i]) * xb[i];
         logits[v] = acc;
     }
 }
@@ -3420,7 +3424,8 @@ static void test_starcoder2_matches_reference(void) {
         run_state_free_model(&s, &L.cfg, &L.mc);
     }
     spec_batch_scratch_free(&sb);
-    snprintf(msg, sizeof(msg), "starcoder2 batched prefill matches the reference (%.3g)", (double)d2);
+    snprintf(msg, sizeof(msg), "starcoder2 batched prefill matches the reference (%.3g)",
+             (double)d2);
     TEST_ASSERT(d2 <= 1e-4f * maxr + 1e-6f, msg);
     unload(&L, h);
 }
@@ -3674,7 +3679,8 @@ static void ref_cohere(GGUFHeader *h, int c2, int n_pos, float *logits) {
                 for (int tt = t0; tt <= pos; tt++) { att[tt] = expf(att[tt] - mx); sum += att[tt]; }
                 for (int i = 0; i < HD; i++) {
                     float acc = 0.0f;
-                    for (int tt = t0; tt <= pos; tt++) acc += att[tt] / sum * vc[l][tt][kh * HD + i];
+                    for (int tt = t0; tt <= pos; tt++)
+                        acc += att[tt] / sum * vc[l][tt][kh * HD + i];
                     o[hh * HD + i] = acc;
                 }
             }
@@ -3690,7 +3696,8 @@ static void ref_cohere(GGUFHeader *h, int c2, int n_pos, float *logits) {
     ref_layernorm(xb, x, tdata(h, "output_norm.weight"), zero, D);
     for (int v = 0; v < V; v++) {
         float acc = 0.0f;
-        for (int i = 0; i < D; i++) acc += bf16_trunc(tdata(h, "token_embd.weight")[v * D + i]) * xb[i];
+        for (int i = 0; i < D; i++)
+            acc += bf16_trunc(tdata(h, "token_embd.weight")[v * D + i]) * xb[i];
         logits[v] = 0.25f * acc;
     }
 }

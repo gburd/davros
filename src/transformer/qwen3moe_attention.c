@@ -284,11 +284,14 @@ static void q3_rope_rotate(float *q, float *k, const float *freq, const Config *
 static void q3_qk_norm(float *q, float *k, const TransformerWeights *w, const Config *cfg,
                        int layer, int head_dim) {
     const float *qn = w->qwen3moe_attn_q_norm[layer], *kn = w->qwen3moe_attn_k_norm[layer];
-    const int nq = cfg->qk_norm_full ? 1 : cfg->n_heads, nk = cfg->qk_norm_full ? 1 : cfg->n_kv_heads;
+    const int nq = cfg->qk_norm_full ? 1 : cfg->n_heads;
+    const int nk = cfg->qk_norm_full ? 1 : cfg->n_kv_heads;
     const int wq = cfg->qk_norm_full ? cfg->n_heads * head_dim : head_dim;
     const int wk = cfg->qk_norm_full ? cfg->n_kv_heads * head_dim : head_dim;
-    for (int h = 0; qn && h < nq; h++) tn_rmsnorm(q + (size_t)h * wq, q + (size_t)h * wq, qn, wq, cfg->rms_norm_eps);
-    for (int h = 0; kn && h < nk; h++) tn_rmsnorm(k + (size_t)h * wk, k + (size_t)h * wk, kn, wk, cfg->rms_norm_eps);
+    for (int h = 0; qn && h < nq; h++)
+        tn_rmsnorm(q + (size_t)h * wq, q + (size_t)h * wq, qn, wq, cfg->rms_norm_eps);
+    for (int h = 0; kn && h < nk; h++)
+        tn_rmsnorm(k + (size_t)h * wk, k + (size_t)h * wk, kn, wk, cfg->rms_norm_eps);
 }
 
 /* The positions of one row's Q and K: q3_rope_rotate, except on a NoPE
@@ -437,9 +440,11 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     float *out = cfg->parallel_ffn ? s->xb2 : s->xb;
     if (w->layers_are_ternary) {
-        parallel_ternary_matmul_packed(out, attn_concat, (const tn_u8 *)w->wo[layer], q_width, dim, w->so[layer], tp);
+        parallel_ternary_matmul_packed(out, attn_concat, (const tn_u8 *)w->wo[layer], q_width, dim,
+                                       w->so[layer], tp);
     } else {
-        tn_dense_matmul_dispatch(out, attn_concat, w->wo[layer], w->wo_type[layer], q_width, dim, tp);
+        tn_dense_matmul_dispatch(out, attn_concat, w->wo[layer], w->wo_type[layer], q_width, dim,
+                                 tp);
     }
     if (s->active_lora)
         lora_apply(out, attn_concat, lora_mod(s->active_lora->o, layer), q_width, dim, tp);
@@ -499,7 +504,8 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
     /* Step 1: rmsnorm (LayerNorm for Phi-2), per token */
     for (int k = 0; w->rms_att_weight[layer] && k < n_tokens; k++) {
         transformer_norm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim,
-                         w->rms_att_weight[layer], w->att_norm_b ? w->att_norm_b[layer] : NULL, dim, cfg);
+                         w->rms_att_weight[layer], w->att_norm_b ? w->att_norm_b[layer] : NULL,
+                         dim, cfg);
     }
     if (!w->rms_att_weight[layer]) memcpy(sb->xb, sb->x, (size_t)n_tokens * dim * sizeof(float));
     if (t_step) {
@@ -608,7 +614,8 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
                                         q_width, dim, n_tokens, tp);
     }
     if (sb->any_lora)
-        lora_apply_rows(out, attn_concat_all, sb->row_lora, LORA_TARGET_O, layer, q_width, dim, n_tokens, tp);
+        lora_apply_rows(out, attn_concat_all, sb->row_lora, LORA_TARGET_O, layer, q_width, dim,
+                        n_tokens, tp);
     for (int k = 0; w->bo && w->bo[layer] && k < n_tokens; k++)
         q3_add_bias(out + (size_t)k * dim, w->bo[layer], dim);
     for (int k = 0; w->rms_post_att_weight && w->rms_post_att_weight[layer] && k < n_tokens; k++)
