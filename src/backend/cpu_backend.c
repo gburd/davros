@@ -161,7 +161,8 @@ static int cpu_begin(DvPart *p, const DvStep *s, int *fence_fd) {
     /* DAVROS_TEST_CFG_KEPT: the Config part_create got must still hold
      * what it held then (a caller that passed a temporary fails here). */
     if (p->cfg_seen && memcmp(p->cfg_seen, &p->cfg_then, sizeof(Config)) != 0) {
-        fprintf(stderr, "[cpu] part_create's Config changed after the call (DAVROS_TEST_CFG_KEPT)\n");
+        fprintf(stderr, "[cpu] part_create's Config changed after the call "
+                "(DAVROS_TEST_CFG_KEPT)\n");
         return -1;
     }
     if (!s || s->n < 1 || s->n > p->spec.max_rows || (!s->tokens) == (!s->x) ||
