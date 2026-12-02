@@ -23,9 +23,10 @@
  *     CUDA also leaves the runtime's last error set, as a real out of
  *     memory does) fails, and the 9-row run after it gives the CPU's
  *     embedding again.
- * Tolerances: 2e-4 relative for F32 weights (every device keeps them in
- * f32), 1e-2 for the others, which a device may run on f16 inputs
- * (cooperative matrices, cuBLAS); scores ten times that, absolute.
+ * Tolerances: 2e-4 relative for a file whose projections are all F32
+ * (every device keeps them in f32), 1e-2 for the others, which a device
+ * may run on f16 inputs (cooperative matrices, cuBLAS); scores ten times
+ * that, absolute.
  * The CPU reference takes F32 activations everywhere, so the difference is
  * the GPU's own rounding: Q8_0 through tn_q8_0_f32_activations, and the
  * types whose CPU kernels quantize activations (Q4_K, Q6_K, Q5_0, ...)
@@ -149,6 +150,20 @@ static void fill_ids(int *ids, int n, int vocab, int seed) {
     for (int i = 1; i < n; i++) { r = r * 1664525u + 1013904223u; ids[i] = (int)((r >> 8) % (unsigned)vocab); }
 }
 
+/* Whether every projection of the encoder and its decision head is F32 (a
+ * quantized file may hold some as F32: the loader decodes a fused attn_qkv
+ * of a K-quant type to F32, and its other projections stay quantized). */
+static int all_f32(const EncoderWeights *ew) {
+    const int nd = ew->decision ? ew->decision->n_layers : 0;
+    for (int l = 0; l < ew->n_layers + nd; l++) {
+        const EncLayer *L = l < ew->n_layers ? &ew->layers[l] : &ew->decision->layers[l - ew->n_layers];
+        const EncLinear *ls[7] = { &L->q, &L->k, &L->v, &L->o, &L->up, &L->gate, &L->down };
+        for (int i = 0; i < 7; i++)
+            if (ls[i]->w && ls[i]->type != WEIGHT_TYPE_F32) return 0;
+    }
+    return 1;
+}
+
 static void one_model(const DvBackendOps *ops, DvDevice *dv, const char *path, ThreadPool *tp) {
     static LoadedModel M;
     memset(&M, 0, sizeof(M));
@@ -168,7 +183,7 @@ static void one_model(const DvBackendOps *ops, DvDevice *dv, const char *path, T
     if (!ge) { printf("  %s: %s\n", path, err); ref_free(&ref); loaded_model_free(&M); return; }
     printf("  %s: %d layers, dim %d, device %.1f MB\n", path, ew->n_layers, ew->dim,
            (double)ops->enc_memory(ge) / 1e6);
-    const double tol = ew->layers[0].q.type == WEIGHT_TYPE_F32 ? ENC_TOL_F32 : ENC_TOL_F16;
+    const double tol = all_f32(ew) ? ENC_TOL_F32 : ENC_TOL_F16;
     const EncDevice dev = { ops, ge };
     const EncRun cpu = { tp, NULL, NULL, NULL }, gpu = { tp, NULL, NULL, &dev };
     const int dim = ew->dim, max_n = ew->rope ? 600 : (ew->n_pos < 600 ? ew->n_pos : 600);
