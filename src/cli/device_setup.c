@@ -1297,6 +1297,12 @@ static int moe_split_wanted(const DvBackendOps *ops, DvDevice *gd, const Config 
                   ? ops->host_ffn_supported(gd, cfg, w, mc)
                   : "the module predates the MoE split (no host_ffn_supported op)";
     int is_auto = !o->placement || strcmp(o->placement, "auto") == 0;
+    /* --n-cpu-moe 0, or N short of the first MoE layer, leaves every
+     * expert on the GPU: no split, as llama.cpp. */
+    int any = 0;
+    for (int l = 0; o->cpu_moe != CPU_MOE_UNSET && l < o->cpu_moe && l < cfg->n_layers; l++)
+        any |= moe_layer_is_moe(mc, l);
+    if (o->cpu_moe != CPU_MOE_UNSET && !any) return 0;
     if (o->cpu_moe != CPU_MOE_UNSET) {
         if (why) {
             fprintf(stderr, "Error: --device %s (%s): --cpu-moe: %s\n", o->device,

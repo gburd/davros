@@ -60,9 +60,12 @@ static const DavrosCfgKey g_schema[] = {
     { "placement-reprobe", DAVROS_CFG_BOOL, "hardware", "Measure the devices again, not auto's cached choice", NULL, 0, 0, 0 },
     { "cpu-moe",         DAVROS_CFG_BOOL,   "hardware",
       "With a GPU --device and a MoE model: every layer's routed experts on the CPU, the rest on "
-      "the GPU", NULL, 0, 0, 0 },
+      "the GPU (unset: --placement auto splits a MoE model the GPU cannot hold whole)", NULL, 0,
+      0, 0 },
     { "n-cpu-moe",       DAVROS_CFG_INT,    "hardware",
-      "With a GPU --device and a MoE model: the routed experts of the first n layers on the CPU",
+      "With a GPU --device and a MoE model: the routed experts of the first n layers on the CPU "
+      "(0: no split; with cpu-moe set too, the later flag wins: a command-line flag over the "
+      "file's, and in the file n-cpu-moe)",
       NULL, 0, 1000000, 0 },
     /* memory / context */
     { "ctx-size",        DAVROS_CFG_INT,    "memory", "Context length in tokens (0 = sized from RAM)", NULL, 0, 16777216, 0 },

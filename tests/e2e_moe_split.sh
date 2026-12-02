@@ -7,6 +7,7 @@
 #   - /v1/config features.placement.moe_cpu_layers is the layer count, and
 #     the [GPU] line announces the split;
 #   - --n-cpu-moe N (half the layers): moe_cpu_layers N;
+#   - --n-cpu-moe 0 is no split (moe_cpu_layers 0, the GPU's own step rows);
 #   - without --parallel-batch the split picks its step rows from where its
 #     prompt steps stream (a [moe-split] line, /v1/config parallel_batch);
 #     --parallel-batch 48 keeps 48;
@@ -185,6 +186,21 @@ elif start_server --device "$DEV" --n-cpu-moe "$half" --parallel-batch 48; then
     else fail "--n-cpu-moe $half placement: $pl"; fi
 else
     fail "--n-cpu-moe $half server never became ready: $(tail -3 "$TMP/server.log")"
+fi
+
+# --n-cpu-moe 0 keeps every expert on the GPU: no split, as llama.cpp
+# (a device without expert kernels refuses the model, as without the flag).
+if [ -n "$ref" ] && start_server --device "$DEV" --n-cpu-moe 0 --placement single; then
+    pl=$(placement)
+    pb=$(batch)
+    stop_server
+    if [ "$pl" = "0 $n_layers" ] && ! grep -q "MoE split" "$TMP/server.log" && [ "$pb" = 256 ]; then
+        pass "--n-cpu-moe 0: no split (moe_cpu_layers 0, the GPU's $pb-row steps)"
+    else
+        fail "--n-cpu-moe 0: placement '$pl', batch '$pb', $(grep -m1 'MoE split' "$TMP/server.log")"
+    fi
+elif [ -n "$ref" ]; then
+    fail "--n-cpu-moe 0 server never became ready: $(tail -3 "$TMP/server.log")"
 fi
 
 timeout 60 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check --cpu-moe \

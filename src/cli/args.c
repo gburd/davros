@@ -192,7 +192,8 @@ void print_usage(const char *prog_name) {
     printf("                      and everything else on the GPU (the MoE split; auto picks\n");
     printf("                      it for a MoE model that does not fit the GPU).\n");
     printf("  --n-cpu-moe <n>     The same for the experts of the first n layers only; the\n");
-    printf("                      other layers' experts go on the GPU (Vulkan only).\n");
+    printf("                      other layers' experts go on the GPU (Vulkan only); 0: no\n");
+    printf("                      split. With --cpu-moe, the later of the two wins.\n");
     printf("  --list-devices      List the Vulkan, CUDA, HIP and OpenVINO devices and exit.\n");
     printf("  --gpu-attention <k> GPU attention kernel: head (default; one workgroup per\n");
     printf("                      query head) | gqa (one per KV head: K/V read once per\n");
