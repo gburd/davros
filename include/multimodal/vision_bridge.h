@@ -7,6 +7,8 @@
 #include "core/weights.h"
 #include "threading/thread_pool.h"
 
+#include <stdatomic.h>
+
 /**
  * Context holding the final projected vision embeddings ready for LLM processing.
  */
@@ -26,10 +28,13 @@ typedef struct {
  * @param mc The model's MoE configuration (NULL for a dense model)
  * @param v Vision Context containing projected embeddings
  * @param tp Thread Pool
+ * @param progress Non-NULL: xtc_clock_mono() is stored here after each
+ *        forward pass, as generate_ex does (the engine's hang watchdog)
  * @return 0, or -1 (embed_dim mismatch, a layer that could not run, or a
  *         --remote-layers worker failed)
  */
 int inject_vision_into_kv_cache(RunState *s, Config *p, TransformerWeights *w,
-                                const MoEConfig *mc, const VisionContext *v, ThreadPool *tp);
+                                const MoEConfig *mc, const VisionContext *v, ThreadPool *tp,
+                                atomic_llong *progress);
 
 #endif /* TN_VISION_BRIDGE_H */

@@ -378,7 +378,8 @@ static void vision_job(EngineJob *job, void *arg) {
     const char *stripped_prompt = v->args->prompt;
     vision_pipeline_run(v->args->image_path, v->args->vision_path, v->args->proj_path,
                         v->p, v->w, v->s, v->mc, v->t, v->tp,
-                        v->args->prompt, vis_prompt_buf, sizeof(vis_prompt_buf), &stripped_prompt);
+                        v->args->prompt, vis_prompt_buf, sizeof(vis_prompt_buf), &stripped_prompt,
+                        job->gp.progress);
     v->args->prompt = (char *)stripped_prompt;
     job->stats.finish_reason = engine_job_cancelled(job) ? GEN_FINISH_CANCELLED : GEN_FINISH_STOP;
 }

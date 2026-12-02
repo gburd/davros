@@ -19,6 +19,8 @@
 #include "threading/thread_pool.h"
 #include "tokenizer/tokenizer.h"
 
+#include <stdatomic.h>
+
 #define PRM_DEFAULT_FORMAT \
     "Question: {question}\nSolution so far:\n{steps}\nIs the last step correct? Answer Yes or No.\nAnswer:"
 #define PRM_DEFAULT_GOOD " Yes"
@@ -40,8 +42,10 @@ TernaryError prm_load(PrmModel *pm, const char *path, const char *format,
                       const char *good, const char *bad, int max_seq_len, ThreadPool *tp);
 void         prm_free(PrmModel *pm);
 
-/* Score of the last step of `steps` for `question`: [0, 1], or -1 on error. */
-float prm_score(PrmModel *pm, const char *question, const char *steps);
+/* Score of the last step of `steps` for `question`: [0, 1], or -1 on error.
+ * progress non-NULL: xtc_clock_mono() is stored there after each of the
+ * judge's forward passes (the engine's hang watchdog, as generate_ex). */
+float prm_score(PrmModel *pm, const char *question, const char *steps, atomic_llong *progress);
 
 /* ── pure helpers (unit-tested without a model) ── */
 

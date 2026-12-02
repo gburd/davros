@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <xtc.h>
 
 char *prm_format(const char *fmt, const char *question, const char *steps) {
     if (!fmt) fmt = PRM_DEFAULT_FORMAT;
@@ -83,7 +84,7 @@ void prm_free(PrmModel *pm) {
     memset(pm, 0, sizeof(*pm));
 }
 
-float prm_score(PrmModel *pm, const char *question, const char *steps) {
+float prm_score(PrmModel *pm, const char *question, const char *steps, atomic_llong *progress) {
     if (!pm || !pm->loaded) return -1.0f;
     char *text = prm_format(pm->format, question, steps);
     if (!text) return -1.0f;
@@ -110,6 +111,7 @@ float prm_score(PrmModel *pm, const char *question, const char *steps) {
         logits = transformer_forward(ids[i], i, &pm->model.config, &pm->model.weights, s,
                                      &pm->model.moe_config, pm->tp);
         if (!logits) { pm->n_prev = 0; free(ids); return -1.0f; }
+        if (progress) atomic_store(progress, (long long)xtc_clock_mono());
     }
     memcpy(pm->prev, ids, (size_t)n * sizeof(int));
     pm->n_prev = n;

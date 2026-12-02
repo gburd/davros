@@ -194,7 +194,8 @@ TernaryError generate_mcts(const Config *cfg, const TransformerWeights *w, RunSt
         double r;
         if (res.used_prm) {
             char *steps = path_text(&t, child, opt.step_delim, 0);
-            float p = steps ? prm_score(prm, question ? question : prompt, steps) : -1.0f;
+            float p = steps ? prm_score(prm, question ? question : prompt, steps, base->progress)
+                            : -1.0f;
             free(steps);
             r = p >= 0.0f ? p : 0.0;
         } else {

@@ -20,6 +20,7 @@
 #include "core/moe_config.h"
 #include "tokenizer/tokenizer.h"
 #include "threading/thread_pool.h"
+#include <stdatomic.h>
 #include <stddef.h>
 
 /*
@@ -41,6 +42,11 @@
  * @param out_prompt               Receives either prompt_text unchanged or a
  *                                 pointer into stripped_prompt_buf. Never
  *                                 NULL on return (falls back to prompt_text).
+ * @param progress                 Non-NULL: xtc_clock_mono() is stored here
+ *                                 after the encoder, the projector and each
+ *                                 forward pass of the injection (the engine's
+ *                                 hang watchdog, GenerationParams.progress).
+ *                                 The encoder itself is one unreported step.
  * @return TN_OK if the image was loaded and injected (even if some
  *         cosmetic step like dimension matching warned); a TN_ERR_* code if
  *         the vision model or image failed to load, in which case
@@ -59,6 +65,7 @@ TernaryError vision_pipeline_run(const char *image_path,
                                   const char *prompt_text,
                                   char *stripped_prompt_buf,
                                   size_t stripped_prompt_buf_cap,
-                                  const char **out_prompt);
+                                  const char **out_prompt,
+                                  atomic_llong *progress);
 
 #endif /* TN_VISION_PIPELINE_H */

@@ -4,9 +4,11 @@
 #include "distributed/dist_plan.h"
 #include <stdio.h>
 #include <string.h>
+#include <xtc.h>
 
 int inject_vision_into_kv_cache(RunState *s, Config *p, TransformerWeights *w,
-                                const MoEConfig *mc, const VisionContext *v, ThreadPool *tp) {
+                                const MoEConfig *mc, const VisionContext *v, ThreadPool *tp,
+                                atomic_llong *progress) {
     if (v->embed_dim != p->dim) {
         DLOG_ERROR("Error: Vision embed_dim ({}) does not match LLM dim ({})!", v->embed_dim, p->dim);
         return -1;
@@ -41,6 +43,7 @@ int inject_vision_into_kv_cache(RunState *s, Config *p, TransformerWeights *w,
             DLOG_ERROR("Error: a layer could not run while the image was being read");
             return -1;
         }
+        if (progress) atomic_store(progress, (long long)xtc_clock_mono());
         if (dist_plan_failed()) {
             DLOG_ERROR("Error: a --remote-layers worker failed while the image was being read");
             return -1;

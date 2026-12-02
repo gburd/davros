@@ -2,14 +2,20 @@
  * tests/test_mcts.c — Phase 30 step search helpers: UCB1, self-score from
  * generation stats, option defaults, PRM input formatting and the two-token
  * judge score. (The search loop itself is exercised live against real GGUFs —
- * see IMPLEMENTATION_PLAN Phase 30.)
+ * see IMPLEMENTATION_PLAN Phase 30.) With models/smollm2-q8_0.gguf (or
+ * DAVROS_TEST_MODEL) as the judge, and as the model an image is injected
+ * into: both report progress to the hang watchdog after each forward pass.
  */
 #include "test_harness.h"
+#include "math/simd_dispatch.h"
+#include "multimodal/vision_bridge.h"
 #include "reasoning/mcts.h"
 #include "reasoning/prm.h"
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <xtc.h>
 
 static void test_ucb(void) {
     TEST_ASSERT(isinf(mcts_ucb(0.0, 0, 5, 1.4)), "unvisited child explored first");
@@ -66,11 +72,59 @@ static void test_prm_helpers(void) {
     TEST_ASSERT(prm_score_from_logits(logits, 4, 1, 7) < 0.0f, "out-of-vocab refused");
 }
 
+/* The work an exclusive request runs between generate_ex calls (the PRM
+ * judge of an MCTS search, an image's injection into the KV cache) stores
+ * the clock after each forward pass, as generate_ex does, so the hang
+ * watchdog counts --step-timeout per pass and not per request. */
+static void test_progress(const char *path) {
+    ThreadPool *tp = threadpool_create(2);
+    PrmModel pm;
+    if (prm_load(&pm, path, NULL, NULL, NULL, 256, tp) != TN_OK) {
+        printf("  (could not load %s) skipped\n", path);
+        threadpool_destroy(tp);
+        return;
+    }
+    atomic_llong progress;
+    atomic_store(&progress, 0);
+    const long long t0 = (long long)xtc_clock_mono();
+    float p = prm_score(&pm, "What is 2 + 2?", "2 + 2 is 4.", &progress);
+    TEST_ASSERT(p >= 0.0f && p <= 1.0f, "the judge scores the step");
+    TEST_ASSERT(atomic_load(&progress) >= t0, "prm_score reports progress");
+    TEST_ASSERT(prm_score(&pm, "What is 2 + 2?", "2 + 2 is 4.", NULL) >= 0.0f, "NULL: no report");
+
+    /* Three image tokens into the judge's own model and state. */
+    enum { N_IMG = 3 };
+    LoadedModel *m = &pm.model;
+    float *emb = (float *)calloc((size_t)N_IMG * (size_t)m->config.dim, sizeof(float));
+    for (int i = 0; emb && i < N_IMG * m->config.dim; i++) emb[i] = 0.01f * (float)(i % 7);
+    VisionContext v = { N_IMG, m->config.dim, emb };
+    m->state->current_pos = 0;
+    atomic_store(&progress, 0);
+    const long long t1 = (long long)xtc_clock_mono();
+    TEST_ASSERT(emb && inject_vision_into_kv_cache(m->state, &m->config, &m->weights, &m->moe_config,
+                                                   &v, tp, &progress) == 0, "the image tokens run");
+    TEST_ASSERT(m->state->current_pos == N_IMG && atomic_load(&progress) >= t1,
+                "inject_vision_into_kv_cache reports progress");
+    free(emb);
+    prm_free(&pm);
+    threadpool_destroy(tp);
+}
+
 int main(void) {
     printf("=== MCTS / PRM (Phase 30) Tests ===\n");
     RUN_TEST(test_ucb);
     RUN_TEST(test_self_score);
     RUN_TEST(test_defaults);
     RUN_TEST(test_prm_helpers);
+    const char *path = getenv("DAVROS_TEST_MODEL");
+    if (!path || !*path) path = "models/smollm2-q8_0.gguf";
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        fclose(f);
+        tn_simd_init();
+        test_progress(path);
+    } else {
+        printf("  (no model at %s; set DAVROS_TEST_MODEL) progress part skipped\n", path);
+    }
     TEST_SUMMARY();
 }

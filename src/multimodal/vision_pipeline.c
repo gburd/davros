@@ -23,6 +23,12 @@
 #include <stdio.h>
 #include <math.h>
 #include <string.h>
+#include <xtc.h>
+
+/* A pass of the pipeline ended (progress: see the header). */
+static void note_progress(atomic_llong *progress) {
+    if (progress) atomic_store(progress, (long long)xtc_clock_mono());
+}
 
 TernaryError vision_pipeline_run(const char *image_path,
                                   const char *vision_path,
@@ -36,7 +42,8 @@ TernaryError vision_pipeline_run(const char *image_path,
                                   const char *prompt_text,
                                   char *stripped_prompt_buf,
                                   size_t stripped_prompt_buf_cap,
-                                  const char **out_prompt) {
+                                  const char **out_prompt,
+                                  atomic_llong *progress) {
     if (out_prompt) *out_prompt = prompt_text; /* default: unchanged */
 
     if (!vision_path || !proj_path) {
@@ -103,6 +110,7 @@ TernaryError vision_pipeline_run(const char *image_path,
                 } else {
                     printf("  Running vision encoder (%d layers)...\n", vm.cfg.n_layers);
                     vision_encoder_forward(vis_emb, patches, &vm.cfg, &vm.weights, tp);
+                    note_progress(progress);
                     printf("  Encoder done.\n");
 
                     /* MLP projector (or pixel-shuffle + single linear) */
@@ -125,6 +133,7 @@ TernaryError vision_pipeline_run(const char *image_path,
                         if (proj_buf) {
                             vision_projector_forward_batch(proj_buf, vis_emb,
                                                            num_patches, &vm.proj, tp);
+                            note_progress(progress);
                             /* Copy into projected, matching LLM dim */
                             int copy_dim = vm.proj.llm_dim < cfg->dim ? vm.proj.llm_dim : cfg->dim;
                             memset(projected, 0, (size_t)out_tokens * cfg->dim * sizeof(float));
@@ -162,6 +171,7 @@ TernaryError vision_pipeline_run(const char *image_path,
                                             prefix_failed = 1;
                                             break;
                                         }
+                                        note_progress(progress);
                                         s->current_pos++;
                                     }
                                     const char *stripped = prompt_text;
@@ -184,7 +194,7 @@ TernaryError vision_pipeline_run(const char *image_path,
                                 result = TN_ERR_UNSUPPORTED;
                             } else if (dist_plan_failed() ||
                                        inject_vision_into_kv_cache(s, cfg, w, mc, &vctx,
-                                                                   tp) != 0) {
+                                                                   tp, progress) != 0) {
                                 result = TN_ERR_SOCKET_CREATE;
                             } else {
                                 printf("  Vision context injected (%d KV tokens)\n\n",

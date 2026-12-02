@@ -1587,7 +1587,7 @@ static void run_exclusive(EngineJob *job, void *ud) {
                             (Config *)ctx->cfg, (TransformerWeights *)ctx->weights, ctx->run_state,
                             ctx->moe_cfg, ctx->tok, ctx->tp,
                             req->messages[i].content, stripped_buf, sizeof(stripped_buf),
-                            &stripped_prompt);
+                            &stripped_prompt, gp->progress);
         unlink(tmp_path);
         if (stripped_prompt != req->messages[i].content) {
             char *nc = strdup(stripped_prompt);
