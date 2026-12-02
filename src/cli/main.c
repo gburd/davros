@@ -345,6 +345,37 @@ static void embed_job(EngineJob *job, void *arg) {
     job->stats.finish_reason = er->rc == 0 ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
 }
 
+/* --calibrate and the first-run calibration (ROADMAP 2.8): the sweep runs
+ * as the CLI app's one exclusive engine job, on the device thread, before
+ * any model is loaded (the engine reads no model of its own). */
+typedef struct {
+    TnCalibrationResult    *calib;
+    const TnHardwareProfile *hw;
+} CalibRun;
+
+static void calib_job(EngineJob *job, void *arg) {
+    (void)job;
+    const CalibRun *cr = (const CalibRun *)arg;
+    tn_calibrate(cr->calib, cr->hw);
+}
+
+static int calib_mode(CliApp *app, void *arg) {
+    if (cli_job_run(app, calib_job, arg, NULL, NULL, NULL, NULL) != 0) {
+        fprintf(stderr, "Error: the engine did not run the calibration\n");
+        return 1;
+    }
+    return 0;
+}
+
+/* Runs tn_calibrate(calib, hw) inside a CLI app (calib_mode). Returns 0
+ * when it ran; 1 (calib untouched) when the app could not run it. */
+static int calibrate_in_app(TnCalibrationResult *calib, const TnHardwareProfile *hw) {
+    CalibRun cr = { calib, hw };
+    CliAppModel cm;
+    memset(&cm, 0, sizeof(cm));
+    return cli_app_run(&cm, calib_mode, &cr);
+}
+
 static int embed_mode(CliApp *app, void *arg) {
     EmbedRun *er = (EmbedRun *)arg;
     if (!embed_supported(er->p, er->w)) {
@@ -691,11 +722,10 @@ int main(int argc, char **argv) {
 
     if (args.calibrate) {
         /* User explicitly requested calibration */
-        tn_calibrate(&calib, hw);
+        have_calib = calibrate_in_app(&calib, hw) == 0;
         /* A sanitizer build measures 5-20x slower than release: never let
          * it overwrite the cache release builds read (2026-10-22). */
-        if (!TN_SANITIZED) tn_calibration_save(&calib);
-        have_calib = true;
+        if (have_calib && !TN_SANITIZED) tn_calibration_save(&calib);
     } else {
         /* Try to load cached calibration */
         have_calib = tn_calibration_load(&calib, hw);
@@ -707,9 +737,8 @@ int main(int argc, char **argv) {
         } else if (!have_calib) {
             /* First run or hardware changed — auto-calibrate */
             printf("[Calibration] First run on this hardware — calibrating...\n");
-            tn_calibrate(&calib, hw);
-            tn_calibration_save(&calib);
-            have_calib = true;
+            have_calib = calibrate_in_app(&calib, hw) == 0;
+            if (have_calib) tn_calibration_save(&calib);
         }
     }
 
