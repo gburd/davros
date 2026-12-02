@@ -23,7 +23,9 @@
  * Limits (a grammar can come from a request): text GBNF_MAX_TEXT bytes,
  * GBNF_MAX_RULES rules, GBNF_MAX_ELEMS elements, parentheses nested
  * GBNF_MAX_NESTING deep, rule-reference chains GBNF_MAX_NESTING deep (left
- * recursion is an error), repetitions as llama.cpp's (2000). At run time a
+ * recursion that leaves something to match after it is an error; a repeat
+ * of something that can be empty, `("a"*)*`, is not, though llama.cpp
+ * refuses it), repetitions as llama.cpp's (2000). At run time a
  * state holds at most GBNF_MAX_STACKS stacks, a session at most
  * GBNF_MAX_NODES stack nodes, GBNF_MAX_STATES states holding GBNF_MAX_POOL
  * stacks in all and GBNF_MAX_TRANS cached transitions (the caches are

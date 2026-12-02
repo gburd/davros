@@ -20,6 +20,20 @@
   with no exposition scale (only a histogram has one): draft gap
   `/scratch/davros/w8-xtc8/libxtc-gap-1.md`.
 
+### 2026-12-01: nullable repeats in GBNF and regex (wip/w8-api8, ROADMAP 3.23)
+
+- What: `gbnf_parse.c`'s left-recursion check (`check_rule`, a DFS that refused any cycle of
+  left references) became `check_left_recursion`: Tarjan's components over the left
+  references (`left_ref_next`), refusing only a left reference that pushes elements (more of
+  its alternative follows it) and whose ends share a component. A cycle that pushes nothing
+  is what a repeat of a nullable item makes (`(a*)*` is R ::= A R | "" with A nullable), and
+  `advance` meets the same interned stack again and stops there. The depth limit stays.
+- Why: `(a*)*`, `(a|)+`, `(a?b?)*c` were refused with "left recursion in rule '(generated)'".
+- Verified (arnold, clang): test_gbnf 1053/1053, test_regex_gbnf 187/187, test_grammar_json
+  71/71. Accepting every cycle fails test_parse_bad (3 left-recursion grammars), refusing
+  every cycle fails the new nullable-repeat cases in both suites; `((a?b?)*c?)*` over 20,000
+  characters accepts in under 1 ms.
+
 ### 2026-12-01: laya's max_len on /v1/systemone (wip/w8-api8, ROADMAP 3.22)
 
 - What: `tools/convert_laya.sh` adds `<arch>.decision.max_len` (rl_agent_config.json's

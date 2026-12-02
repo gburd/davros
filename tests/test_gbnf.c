@@ -102,6 +102,8 @@ static void test_parse_bad(void) {
           "empty ::= \"blah\" | ", "left recursion" },
         /* Empty only through another rule: llama.cpp's test misses this one. */
         { "root ::= e root \"a\" | \"b\"\ne ::= f\nf ::= ", "left recursion" },
+        /* A cycle through a nullable rule that pushes on the way. */
+        { "root ::= a \"x\"\na ::= b a \"y\" | \"z\"\nb ::= \"q\"?", "left recursion" },
         { "root ::= \"\\xZZ\"", "hex digits" },
         { "root ::= \"\xff\"", "invalid UTF-8" },
     };
@@ -201,6 +203,13 @@ static void test_match(void) {
     TEST_ASSERT(g != NULL, "json.gbnf compiles");
     TEST_ASSERT(matches(g, "{\"a\": [1, 2.5e3, \"x\\u00e9\", {\"b\": null}], \"c\": true}"), "json.gbnf doc");
     TEST_ASSERT(!matches(g, "{\"a\": [1, 2,]}") && !matches(g, "{\"a\"}"), "json.gbnf rejects");
+    gbnf_free(g);
+
+    /* A repeat of something that can be empty: left recursion that pushes
+     * nothing, which the run time expands (llama.cpp refuses it). */
+    g = compile_ok("root ::= (\"a\"*)* \"b\" | (x | \"c\")+\nx ::= \"d\"?");
+    TEST_ASSERT(g && matches(g, "b") && matches(g, "aaab") && matches(g, "ab") && matches(g, "") &&
+                matches(g, "cdc") && !matches(g, "ba") && !matches(g, "e"), "nullable repeats");
     gbnf_free(g);
 }
 

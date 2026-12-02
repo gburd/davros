@@ -472,39 +472,106 @@ out:
     return rc;
 }
 
-/* Left recursion: from each rule, the references it can reach without
- * consuming a character (the leftmost one of each alternative, and the next
- * while the ones before can be empty). Meeting a rule still in progress is
- * left recursion, which the run time cannot expand; llama.cpp refuses it
- * the same way (with a looser test of "can be empty"). Returns 0 or -1. */
-enum { RS_NEW = 0, RS_ACTIVE, RS_DONE };
-
-static int check_rule(Parser *P, uint32_t r, uint8_t *state, const uint8_t *nullable, int depth) {
-    if (state[r] == RS_DONE) return 0;
-    if (state[r] == RS_ACTIVE) {
-        fail(P, NULL, "left recursion in rule '%s'", P->names[r] ? P->names[r] : "(generated)");
-        return -1;
-    }
-    if (depth > GBNF_MAX_NESTING) {
-        fail(P, NULL, "rules are chained more than %d deep", GBNF_MAX_NESTING);
-        return -1;
-    }
-    state[r] = RS_ACTIVE;
+/* The next left reference of rule r from element *i on: a reference
+ * reached without consuming a character (the leftmost one of an
+ * alternative, and the next while the ones before can be empty). Returns 1
+ * with its rule in *q and in *pushes whether elements follow it in its
+ * alternative (the run time pushes them when it expands the reference), or
+ * 0 at the rule's end. *i and *descend start at 0 and 1. */
+static int left_ref_next(const Parser *P, const uint8_t *nullable, uint32_t r, uint32_t *i,
+                         int *descend, uint32_t *q, int *pushes) {
     const ElemVec *v = &P->rules[r];
-    int descend = 1;
-    for (uint32_t i = 0; i < v->n; i++) {
-        const GbElem *el = &v->e[i];
+    while (*i < v->n) {
+        const GbElem *el = &v->e[(*i)++];
         if (el->type == GB_END || el->type == GB_ALT) {
-            descend = 1;
-        } else if (el->type == GB_RULE_REF && descend) {
-            if (check_rule(P, el->value, state, nullable, depth + 1) < 0) return -1;
-            descend = nullable[el->value];
+            *descend = 1;
+        } else if (el->type == GB_RULE_REF && *descend) {
+            *q = el->value;
+            /* el[1] exists: every rule ends in GB_END. */
+            *pushes = el[1].type != GB_END && el[1].type != GB_ALT;
+            *descend = nullable[el->value];
+            return 1;
         } else if (el->type != GB_RULE_REF) {
-            descend = 0;
+            *descend = 0;
         }
     }
-    state[r] = RS_DONE;
     return 0;
+}
+
+/* Tarjan's strongly connected components of the left references. */
+typedef struct {
+    Parser        *P;
+    const uint8_t *nullable;
+    uint32_t      *index, *low, *comp, *stack;   /* index 0: not visited yet */
+    uint8_t       *on_stack;
+    uint32_t       next, sp, n_comp;
+} LeftScc;
+
+static int scc_visit(LeftScc *s, uint32_t r, int depth) {
+    if (depth > GBNF_MAX_NESTING) {
+        fail(s->P, NULL, "rules are chained more than %d deep", GBNF_MAX_NESTING);
+        return -1;
+    }
+    s->index[r] = s->low[r] = ++s->next;
+    s->stack[s->sp++] = r;
+    s->on_stack[r] = 1;
+    uint32_t i = 0, q = 0;
+    int descend = 1, pushes = 0;
+    while (left_ref_next(s->P, s->nullable, r, &i, &descend, &q, &pushes)) {
+        if (!s->index[q]) {
+            if (scc_visit(s, q, depth + 1) < 0) return -1;
+            if (s->low[q] < s->low[r]) s->low[r] = s->low[q];
+        } else if (s->on_stack[q] && s->index[q] < s->low[r]) {
+            s->low[r] = s->index[q];
+        }
+    }
+    if (s->low[r] == s->index[r]) {
+        uint32_t w;
+        do {
+            w = s->stack[--s->sp];
+            s->on_stack[w] = 0;
+            s->comp[w] = s->n_comp;
+        } while (w != r);
+        s->n_comp++;
+    }
+    return 0;
+}
+
+/* Left recursion the run time cannot expand. It expands a left reference
+ * by pushing what follows it in its alternative, so a cycle of left
+ * references that pushes something on the way grows the stack without end:
+ * refused, as llama.cpp refuses left recursion. A cycle whose references
+ * each end their alternative pushes nothing, and the run time meets the
+ * same interned stack again and stops: accepted. A repeat of something
+ * that can be empty makes one (`(a*)*` is R ::= A R | "" with A nullable),
+ * which llama.cpp refuses too. A left reference that pushes lies on such a
+ * cycle exactly when both its ends are in one component. Returns 1 when
+ * the grammar passes, 0 after fail(). */
+static int check_left_recursion(Parser *P, const uint8_t *nullable) {
+    const uint32_t nr = P->n_rules ? P->n_rules : 1;
+    LeftScc s = { P, nullable, NULL, NULL, NULL, NULL, NULL, 0, 0, 0 };
+    s.index = (uint32_t *)calloc(nr, sizeof(uint32_t));
+    s.low = (uint32_t *)calloc(nr, sizeof(uint32_t));
+    s.comp = (uint32_t *)calloc(nr, sizeof(uint32_t));
+    s.stack = (uint32_t *)calloc(nr, sizeof(uint32_t));
+    s.on_stack = (uint8_t *)calloc(nr, 1);
+    int ok = s.index && s.low && s.comp && s.stack && s.on_stack;
+    if (!ok) fail(P, NULL, "out of memory");
+    for (uint32_t r = 0; ok && r < P->n_rules; r++)
+        if (!s.index[r]) ok = scc_visit(&s, r, 0) == 0;
+    for (uint32_t r = 0; ok && r < P->n_rules; r++) {
+        uint32_t i = 0, q = 0;
+        int descend = 1, pushes = 0;
+        while (ok && left_ref_next(P, nullable, r, &i, &descend, &q, &pushes)) {
+            if (!pushes || s.comp[q] != s.comp[r]) continue;
+            const char *name = P->names[r] ? P->names[r]
+                             : P->names[q] ? P->names[q] : "(generated)";
+            fail(P, NULL, "left recursion in rule '%s'", name);
+            ok = 0;
+        }
+    }
+    free(s.index); free(s.low); free(s.comp); free(s.stack); free(s.on_stack);
+    return ok;
 }
 
 static int check_rules(Parser *P) {
@@ -513,16 +580,14 @@ static int check_rules(Parser *P) {
         fail(P, NULL, "undefined rule '%s'", P->names[r] ? P->names[r] : "?");
         return 0;
     }
-    uint8_t *state = (uint8_t *)calloc(P->n_rules ? P->n_rules : 1, 2);
-    if (!state || compute_nullable(P, state + P->n_rules) != 0) {
-        free(state);
+    uint8_t *nullable = (uint8_t *)calloc(P->n_rules ? P->n_rules : 1, 1);
+    if (!nullable || compute_nullable(P, nullable) != 0) {
+        free(nullable);
         fail(P, NULL, "out of memory");
         return 0;
     }
-    int ok = 1;
-    for (uint32_t r = 0; ok && r < P->n_rules; r++)
-        ok = check_rule(P, r, state, state + P->n_rules, 0) == 0;
-    free(state);
+    int ok = check_left_recursion(P, nullable);
+    free(nullable);
     return ok;
 }
 

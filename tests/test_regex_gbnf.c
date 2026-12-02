@@ -69,6 +69,11 @@ static void regex_matches(void) {
     check("[\\^a]", L("^", "a"), L("b"));
     check("[\\\\\"]x\\\\", L("\\x\\", "\"x\\"), L("ax\\"));
     check("a\\$", L("a$"), L("a"));
+    /* Repeats of something that can be empty. */
+    check("(a*)*", L("", "a", "aaa"), L("b", "ab"));
+    check("(a|)+b", L("b", "aab"), L("", "a"));
+    check("(?:a?b?)*c", L("c", "abbac"), L("", "abba"));
+    check("(a{0,2}){2,}", L("", "aaaaa"), L("b"));
 }
 
 static void refused(const char *pattern, const char *want) {
