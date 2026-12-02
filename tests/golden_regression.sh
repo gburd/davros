@@ -88,13 +88,15 @@ check_contains "factual completion" "$out" "cold"
 echo "--- /agent: one round, the text master's agent loop wrote ---"
 # The agent's conversation starts with BOS whatever add_bos_token says, as
 # its own loop did before it ran on the engine; without it SmolLM2 answers
-# " Paris. Paris is the largest city..." and Qwen2.5 repeats until the budget.
-out=$(printf '/agent The capital of France is\n/quit\n' |
+# " the Netherlands, known for" (by 1.55 nats at " Netherlands") and Qwen2.5
+# repeats until the budget.  With BOS, SmolLM2 picks each of the five
+# checked tokens by at least 0.8 nats, far beyond what a last-bit libm or
+# exp polynomial difference moves them (FreeBSD and AVX-512 flipped "The
+# capital of France is" at a 0.07-nat tie).
+out=$(printf '/agent Amsterdam is a beautiful city in\n/quit\n' |
       $BIN --model "$MODEL" --max-tokens 16 --temperature 0 --threads 4 --no-update-check 2>/dev/null |
       sed -n 's/^> //p' | head -1)
-# The words after "a city of" are a near tie that libm (FreeBSD) and the
-# exp polynomial (AVX-512) flip, so the check stops before them.
-check_contains "/agent round" "$out" "the city of Paris, a city of"
+check_contains "/agent round" "$out" "the heart of the Netherlands"
 
 echo "--- the runtime starts before the bandwidth probe uses its blocking pool ---"
 # A probe that used the pool first fixed its size, so DAVROS_BLOCKING_POOL
