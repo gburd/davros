@@ -87,14 +87,22 @@ void sha256_to_hex(const unsigned char d[32], char hex[65]) {
 }
 
 int sha256_file_hex(const char *path, char hex[65]) {
+    return sha256_file_head_hex(path, SIZE_MAX, hex);
+}
+
+int sha256_file_head_hex(const char *path, size_t max_bytes, char hex[65]) {
     FILE *f = path ? fopen(path, "rb") : NULL;
     if (!f) return -1;
-    unsigned char *buf = (unsigned char *)malloc(1 << 20);
+    const size_t chunk = (size_t)1 << 20;
+    unsigned char *buf = (unsigned char *)malloc(chunk);
     if (!buf) { fclose(f); return -1; }
     Sha256 s;
     sha256_init(&s);
-    size_t n;
-    while ((n = fread(buf, 1, 1 << 20, f)) > 0) sha256_update(&s, buf, n);
+    size_t n, left = max_bytes;
+    while (left > 0 && (n = fread(buf, 1, left < chunk ? left : chunk, f)) > 0) {
+        sha256_update(&s, buf, n);
+        left -= n;
+    }
     int bad = ferror(f);
     fclose(f);
     free(buf);

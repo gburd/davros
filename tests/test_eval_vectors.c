@@ -102,9 +102,10 @@ static const char *write_tmp(const char *name, const char *body) {
     return p;
 }
 
-#define HDR "{\"format\":\"davros-logprob-vectors/1\",\"family\":\"t\",\"model\":\"m\"," \
-            "\"reference\":\"r\",\"vocab\":10,\"top_k\":2," \
-            "\"limits\":{\"mean_kl\":0.01,\"max_kl\":0.1,\"top1\":0.9},\"cases\":"
+#define HDR_KEYS "\"format\":\"davros-logprob-vectors/1\",\"family\":\"t\",\"model\":\"m\"," \
+                 "\"reference\":\"r\",\"vocab\":10,\"top_k\":2," \
+                 "\"limits\":{\"mean_kl\":0.01,\"max_kl\":0.1,\"top1\":0.9},\"cases\":"
+#define HDR "{" HDR_KEYS
 
 static void test_loader(void) {
     EvalVectors ev;
@@ -114,7 +115,17 @@ static void test_loader(void) {
     TEST_ASSERT(eval_vectors_load(p, &ev, err, sizeof(err)) == 0, err);
     TEST_ASSERT(ev.n_cases == 1 && ev.cases[0].n_rows == 2 && ev.cases[0].row_pos[1] == 2 &&
                 ev.cases[0].top[2].id == 5 && ev.cases[0].top[3].id == -1, "rows padded to top_k");
+    TEST_ASSERT(ev.model_sha[0] == '\0', "no model_sha256_16MiB: none recorded");
     eval_vectors_free(&ev);
+#define SHA "c0b7b8f052470a7c210b40a59029a540ec0c7488f0d03d916d5b2e3baf43f627"
+#define CASE1 "[{\"name\":\"a\",\"text\":\"hi\",\"prompt_tokens\":2,\"tokens\":[1,2,3]," \
+              "\"rows\":[[1,3,-0.1]]}]}"
+    p = write_tmp("ev_sha.json", "{\"model_sha256_16MiB\":\"" SHA "\"," HDR_KEYS CASE1);
+    TEST_ASSERT(eval_vectors_load(p, &ev, err, sizeof(err)) == 0 && strcmp(ev.model_sha, SHA) == 0,
+                "the model's head hash is kept");
+    eval_vectors_free(&ev);
+    p = write_tmp("ev_sha.json", "{\"model_sha256_16MiB\":\"C0B7\"," HDR_KEYS CASE1);
+    TEST_ASSERT(eval_vectors_load(p, &ev, err, sizeof(err)) != 0, "a malformed head hash is refused");
 
     static const struct { const char *body, *why; } bad[] = {
         { HDR "[{\"name\":\"a\",\"text\":\"hi\",\"prompt_tokens\":2,\"tokens\":[1,2,12],"

@@ -28,9 +28,14 @@ The DoD matrix (`/scratch/davros/matrix.sh`) runs the fixtures of the models in 
 tests/eval/smollm2-135m-instruct-q8_0.json tests/eval/smollm2-1.7b-instruct-q8_0.json`, 80 s
 on arnold (4 threads; the 1.7B model is 65 s of it).
 
-`tests/check_eval.sh` finds each fixture's model by its file name (the fixture's `model`) under
-`models/` (symlinks resolved) or in `EVAL_MODELS_DIRS` (default `/scratch/davros/models`), and
-skips a fixture whose model is not there. `EVAL_THREADS` sets `--threads` (4).
+`tests/check_eval.sh` finds each fixture's model by the SHA-256 of the file's first 16 MiB (the
+fixture's `model_sha256_16MiB`), so a file under another name is found and another quant of the
+same model is not. It hashes each file of `models/` (links followed) and each `*.gguf` in the
+directories of `EVAL_MODELS_DIRS` (colon-separated, default `/scratch/davros/models`; set and
+empty, `models/` only) once, and skips a fixture whose model is not there. It exits 1 when a
+fixture fails and 2 when every fixture was skipped, so a run that checked nothing does not pass.
+`EVAL_THREADS` sets `--threads` (4). `--eval-vectors` itself warns when the model file's head
+hash is not the fixture's.
 
 The output has one line per case and one for all of them:
 

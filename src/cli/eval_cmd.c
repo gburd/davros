@@ -2,6 +2,7 @@
  * cli/eval_cmd.c — see cli/eval_cmd.h.
  */
 #include "cli/eval_cmd.h"
+#include "core/sha256.h"
 #include "eval/logprob_vectors.h"
 #include "transformer/gen_session.h"
 
@@ -53,6 +54,22 @@ static int tokens_match(const EvalVectorsRun *r, const EvalCase *c, int *at, int
     }
     gen_session_end(&g);
     return rc;
+}
+
+/* A warning when the model file is not the one the reference ran: another
+ * quant or conversion of the same model has the same vocabulary and passes
+ * the vocabulary check, but its vectors are not the fixture's. */
+static void check_model_sha(EngineJob *job, const EvalVectorsRun *r, const EvalVectors *ev) {
+    char hex[65];
+    if (!ev->model_sha[0]) return;
+    if (sha256_file_head_hex(r->args->model_path, EVAL_MODEL_SHA_BYTES, hex) != 0) {
+        emitf(job, "warning: cannot read %s to compare it with the fixture's model\n",
+              r->args->model_path);
+    } else if (strcmp(hex, ev->model_sha) != 0) {
+        emitf(job, "warning: this model file is not the fixture's %s (SHA-256 of the first 16 MiB "
+              "%.16s, the fixture's %.16s): the vectors may not apply to it\n", ev->model, hex,
+              ev->model_sha);
+    }
 }
 
 /* "mean max agree/rows" of one path, or a dash when it did not run. */
@@ -128,6 +145,7 @@ static void eval_job(EngineJob *job, void *arg) {
     }
     emitf(job, "eval-vectors: %s (%s), top %d, %d case(s)\nreference: %s\n", ev.model, ev.family,
           ev.top_k, ev.n_cases, ev.reference);
+    check_model_sha(job, r, &ev);
     if (ev.ctx > 0 && ev.ctx != r->s->max_seq_len)
         emitf(job, "warning: the reference ran with a context of %d, this run %d (pass --ctx-size "
               "%d: LongRoPE models pick their factors by it)\n", ev.ctx, r->s->max_seq_len, ev.ctx);

@@ -107,6 +107,15 @@ static void test_sha256_vectors(void) {
     FILE *f = fopen(shaf, "wb");
     if (f) { fputs("abc", f); fclose(f); }
     TEST_ASSERT(sha256_file_hex(shaf, hex) == 0 && strcmp(hex, abc) == 0, "sha256 of a file");
+    TEST_ASSERT(sha256_file_head_hex(shaf, 3, hex) == 0 && strcmp(hex, abc) == 0 &&
+                sha256_file_head_hex(shaf, 1000, hex) == 0 && strcmp(hex, abc) == 0,
+                "a head as long as the file, or longer, is the whole file");
+    TEST_ASSERT(sha256_file_head_hex(shaf, 0, hex) == 0 && strcmp(hex, empty) == 0,
+                "an empty head");
+    f = fopen(shaf, "wb");
+    if (f) { fputs("abcdef", f); fclose(f); }
+    TEST_ASSERT(sha256_file_head_hex(shaf, 3, hex) == 0 && strcmp(hex, abc) == 0,
+                "the first 3 bytes of a longer file");
     remove(shaf);
     TEST_ASSERT(sha256_file_hex("/nonexistent/x", hex) != 0, "missing file reported");
 }

@@ -60,6 +60,7 @@ typedef struct {
     int      vocab, top_k;
     int      ctx;              /* the reference's context size (0: not recorded); LongRoPE
                                   models pick their factors by it */
+    char     model_sha[65];    /* hex SHA-256 of the model file's first 16 MiB ("": none) */
     double   lim_mean_kl, lim_max_kl, lim_top1;   /* the fixture's pass limits */
     EvalCase *cases;
     int      n_cases;
@@ -98,6 +99,9 @@ void eval_stats_merge(EvalStats *into, const EvalStats *from);
  * only max_kl for one case (a case's mean and top-1 share over a few dozen
  * rows move with a single near tie). */
 int  eval_stats_pass(const EvalStats *st, const EvalVectors *ev, int whole);
+
+/* The bytes model_sha covers (tools/eval_vectors.py's sha256_head). */
+#define EVAL_MODEL_SHA_BYTES ((size_t)16 << 20)
 
 typedef enum { EVAL_PATH_DECODE = 0, EVAL_PATH_PREFILL = 1 } EvalPath;
 

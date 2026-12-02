@@ -38,6 +38,14 @@ static int int_of(const JsonValue *v, int *out) {
     return 0;
 }
 
+/* A SHA-256 digest in lower-case hex, as sha256sum writes it. */
+static int is_sha_hex(const JsonValue *v) {
+    if (v->type != JV_STR || strlen(v->s) != 64) return 0;
+    for (int i = 0; i < 64; i++)
+        if (!strchr("0123456789abcdef", v->s[i])) return 0;
+    return 1;
+}
+
 static char *str_dup_of(const JsonValue *v) {
     return v && v->type == JV_STR ? strdup(v->s) : NULL;
 }
@@ -143,6 +151,12 @@ static int load_header(const JsonValue *root, EvalVectors *ev, char *err, size_t
         snprintf(err, es, "ctx must be a positive integer");
         return -1;
     }
+    const JsonValue *sha = json_value_get(root, "model_sha256_16MiB");
+    if (sha && !is_sha_hex(sha)) {
+        snprintf(err, es, "model_sha256_16MiB must be 64 lower-case hex digits");
+        return -1;
+    }
+    if (sha) memcpy(ev->model_sha, sha->s, 65);
     return 0;
 }
 
