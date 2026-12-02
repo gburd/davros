@@ -1058,6 +1058,8 @@ int main(int argc, char **argv) {
                 threadpool_destroy(tp);
                 return 1;
             }
+            /* As load_gguf_model: the context is what the state holds. */
+            if (s->max_seq_len < p.seq_len) p.seq_len = s->max_seq_len;
         }
 
         /* Qwen3-MoE attention state (allocated only when has_qk_norm=1) */

@@ -20,7 +20,10 @@
 #     one), a prompt answered after an
 #     unrelated request gets the text it got before it (2026-11-30: the
 #     linear-attention layers' recurrent state carried over between
-#     requests).
+#     requests); and with its attention KV capped at 512 positions
+#     (DAVROS_TEST_Q35_KV_BYTES), /v1/models reports that context, a longer
+#     prompt gets 400 and a long generation ends `length` there (2026-12-02:
+#     the context stayed 2048 and such a prompt overflowed the KV cache).
 # Usage: tests/e2e_completions.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_completions.sh <model.gguf>}"
@@ -140,8 +143,9 @@ kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 
 Q35="${DAVROS_QWEN35_MODEL:-}"
 if [ -n "$Q35" ] && [ -f "$Q35" ]; then
-    $BIN --model "$Q35" --port "$PORT" --server --web-ui off --ctx-size 2048 --no-update-check \
-        > "$TMP/server3.log" 2>&1 &
+    # 512 positions of Qwen3.5-0.8B's attention KV (6 layers, 2 KV heads of 256).
+    DAVROS_TEST_Q35_KV_BYTES=12582912 $BIN --model "$Q35" --port "$PORT" --server --web-ui off \
+        --ctx-size 2048 --no-update-check > "$TMP/server3.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 1200); do
         curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
@@ -159,6 +163,20 @@ if [ -n "$Q35" ] && [ -f "$Q35" ]; then
         pass "Qwen3.5: the same prompt after another request gets the same text (\"$t1\")"
     else
         fail "Qwen3.5: the recurrent state carried over: \"$t1\" then \"$t2\""
+    fi
+    ctx=$(curl -s "http://127.0.0.1:$PORT/v1/models" |
+        python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["context_length"])')
+    ids=$(python3 -c "print(list(range(100, 100 + $ctx + 50)))")
+    code=$(post q35long "{\"prompt\":$ids,\"max_tokens\":4}")
+    req='{"prompt":"Once upon a time","max_tokens":4096,"temperature":0,"ignore_eos":true}'
+    post q35len "$req" > /dev/null
+    usage='import json,sys; d=json.load(open(sys.argv[1]))
+print(d["choices"][0]["finish_reason"], d["usage"]["total_tokens"])'
+    got=$(python3 -c "$usage" "$TMP/q35len.out" 2>/dev/null)
+    if [ "$ctx" -lt 2048 ] && [ "$code" = 400 ] && [ "$got" = "length $((ctx + 1))" ]; then
+        pass "Qwen3.5 at its KV's $ctx positions: a longer prompt gets 400, a generation ends there"
+    else
+        fail "Qwen3.5 KV ceiling: context '$ctx', long prompt $code, generation '$got'"
     fi
     kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 else

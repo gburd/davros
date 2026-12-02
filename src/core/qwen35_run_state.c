@@ -90,8 +90,11 @@ TernaryError q35_run_state_alloc(RunState *s, const Config *cfg,
          * host once the ~7 GB of MAP_POPULATE'd weights (always resident,
          * see comment above) and tokenizer/other overhead are accounted
          * for. Raise this if a host with more free RAM needs longer
-         * context — it's intentionally conservative, not tuned per-host. */
-        const tn_i64 FIXED_BUDGET_BYTES = 600000000LL;
+         * context — it's intentionally conservative, not tuned per-host.
+         * DAVROS_TEST_Q35_KV_BYTES stands in for it in tests. */
+        const char *test_bytes = getenv("DAVROS_TEST_Q35_KV_BYTES");
+        const tn_i64 FIXED_BUDGET_BYTES = test_bytes && *test_bytes ? atoll(test_bytes)
+                                                                    : 600000000LL;
         tn_i64 per_pos_bytes = (tn_i64)n_kv_h * (tn_i64)head_dim * 2 * (tn_i64)sizeof(float)
                              * (tn_i64)n_full_layers;
         if (per_pos_bytes > 0) {

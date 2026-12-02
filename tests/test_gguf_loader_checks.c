@@ -26,6 +26,9 @@
 #include "eval/perplexity.h"
 #include "core/gguf_quant.h"
 #include "quant/kquant.h"
+#include "quant/gguf_write.h"
+#include "cli/model_load.h"
+#include "transformer/generate.h"
 #include <math.h>
 #include "test_harness.h"
 
@@ -1671,8 +1674,11 @@ static void test_qwen35_shape_limits(void) {
  * conv history and the recurrent state start empty for each sequence
  * (they carried over before, so a second prompt or PPL chunk began from
  * the previous one's state). */
-static void test_qwen35_any_type_and_state_reset(void) {
-    enum { QD = 64, QH = 2, QKV = 1, QHD = 32, QFF = 64, QG = 2, QS = 16, QT = 2, QL = 4 };
+enum { QD = 64, QH = 2, QKV = 1, QHD = 32, QFF = 64, QG = 2, QS = 16, QT = 2, QL = 4 };
+
+/* The tiny hybrid both Qwen3.5 tests load: layers 0-2 Gated DeltaNet,
+ * layer 3 full attention, every tensor F32. */
+static GGUFHeader *build_qwen35(void) {
     const int key_dim = QG * QS, value_dim = QT * QS, conv_dim = 2 * key_dim + value_dim;
     GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
     h->version = 3;
@@ -1722,6 +1728,11 @@ static void test_qwen35_any_type_and_state_reset(void) {
         }
     }
 #undef QT2
+    return h;
+}
+
+static void test_qwen35_any_type_and_state_reset(void) {
+    GGUFHeader *h = build_qwen35();
     Loaded L;
     const int loaded = load(h, &L) == TN_OK;
     TEST_ASSERT(loaded && !L.w.q35_is_q2_0_model && L.w.q35_ssm_type[4][0] == WEIGHT_TYPE_F32,
@@ -1747,6 +1758,87 @@ static void test_qwen35_any_type_and_state_reset(void) {
     q35_run_state_free(&s, &L.cfg, &L.mc);
     run_state_free(&s);
     unload(&L, h);
+}
+
+/* Writes h's metadata and F32 tensors as a GGUF file at path, for a test
+ * that loads through load_gguf_model(). Returns 0 on success. */
+static int write_header(const GGUFHeader *h, const char *path) {
+    GgufWriter w;
+    if (gw_init(&w, path) != 0) return -1;
+    gw_kv_str(&w, "general.architecture", h->arch);
+    for (uint64_t i = 0; i < h->n_meta; i++) gw_kv_copy(&w, &h->meta[i]);
+    for (uint64_t i = 0; i < h->n_tensors; i++) {
+        const GGUFTensor *t = &h->tensors[i];
+        gw_tensor(&w, t->name, t->n_dims, t->dims, (int)t->type, t->size_bytes);
+    }
+    gw_begin(&w);
+    for (uint64_t i = 0; i < h->n_tensors; i++)
+        gw_tensor_data(&w, h->tensors[i].data, h->tensors[i].size_bytes);
+    return gw_finish(&w);
+}
+
+static int ignore_piece(const char *piece, void *ud) {
+    (void)piece; (void)ud;
+    return 0;
+}
+
+/* A greedy, ignore_eos generation on M from token ids, through
+ * generate_ex() as the CLI and the sequential server run it. */
+static void q35_generate(LoadedModel *M, const int *ids, int n, int max_tokens,
+                         GenerationStats *st) {
+    static Tokenizer tok;   /* no vocabulary: the prompt is ids, pieces are empty */
+    memset(&tok, 0, sizeof(tok));
+    tok.bos_token_id = tok.eos_token_id = -1;
+    GenerationParams gp;
+    gen_params_default(&gp);
+    gp.prompt_ids = ids;
+    gp.n_prompt_ids = n;
+    gp.max_tokens = max_tokens;
+    gp.ignore_eos = true;
+    gp.sampler.temperature = 0.0f;
+    memset(st, 0, sizeof(*st));
+    gp.stats = st;
+    M->state->current_pos = 0;
+    generate_ex(&M->config, &M->weights, M->state, &M->moe_config, &tok, NULL, "", &gp,
+                ignore_piece, NULL);
+}
+
+/* Qwen3.5's attention KV has a fixed ceiling (q35_run_state_alloc; the test
+ * hook DAVROS_TEST_Q35_KV_BYTES sets it to 300 positions of this shape),
+ * so its state may hold fewer positions than the context the model was
+ * loaded with. The loaded model's context is what the state holds: a
+ * prompt longer than it is refused, a generation ends `length` at its
+ * end. (2026-12-02 review: the context stayed 4096, a 400-token prompt
+ * wrote past the KV cache, ASan heap-buffer-overflow in q35_full_store.) */
+static void test_qwen35_context_is_the_state(void) {
+    enum { CAP = 300 };
+    char bytes[32];
+    snprintf(bytes, sizeof(bytes), "%d", CAP * QKV * QHD * 2 * (int)sizeof(float));
+    setenv("DAVROS_TEST_Q35_KV_BYTES", bytes, 1);
+    GGUFHeader *h = build_qwen35();
+    const char *path = tn_test_tmp("qwen35_ctx.gguf");
+    static LoadedModel M;
+    memset(&M, 0, sizeof(M));
+    const int ok = write_header(h, path) == 0 &&
+                   load_gguf_model(&M, path, false, 4096, NULL, false) == TN_OK;
+    unsetenv("DAVROS_TEST_Q35_KV_BYTES");
+    free_bufs();
+    free(h);
+    TEST_ASSERT(ok, "qwen35 file written and loaded with a 4096-token context");
+    if (!ok) { unlink(path); return; }
+    TEST_ASSERT(M.state->max_seq_len == CAP && M.config.seq_len == CAP,
+                "the model's context is the 300 positions its state holds");
+    static int ids[CAP + 100];
+    for (int i = 0; i < CAP + 100; i++) ids[i] = 1 + i % (V - 1);
+    GenerationStats st;
+    q35_generate(&M, ids, 10, 1000, &st);
+    TEST_ASSERT(st.finish_reason == GEN_FINISH_LENGTH && st.completion_tokens == CAP - 10 + 1,
+                "a generation ends `length` at the state's last position");
+    q35_generate(&M, ids, CAP + 100, 4, &st);
+    TEST_ASSERT(st.finish_reason == GEN_FINISH_ERROR && st.prompt_tokens == 0 &&
+                    st.completion_tokens == 0, "a 400-token prompt is refused");
+    loaded_model_free(&M);
+    unlink(path);
 }
 
 /* ── Q8_0 projections stay zero-copy ──────────────────────────────────── */
@@ -3103,6 +3195,7 @@ int main(void) {
     RUN_TEST(test_qwen3moe_head_limits);
     RUN_TEST(test_qwen35_shape_limits);
     RUN_TEST(test_qwen35_any_type_and_state_reset);
+    RUN_TEST(test_qwen35_context_is_the_state);
     RUN_TEST(test_q8_0_projections_zero_copy);
     RUN_TEST(test_bf16_projections_zero_copy);
     RUN_TEST(test_deepseek3_split_mla_bf16);
