@@ -6,11 +6,14 @@
  */
 #include "test_harness.h"
 #include "threading/cpu_plan.h"
+#include "threading/thread_pool.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
 #include <xtc.h>
+#include <xtc_thread.h>
 
 /* A host of n_cores cores with `smt` siblings each, cores split evenly over
  * n_nodes nodes; CPU numbering as Linux does it on Intel: the first
@@ -107,11 +110,53 @@ static void test_topology(void) {
     free(h);
 }
 
+/* Each pool participant's view of its own CPUs: the only CPU xtc_topology
+ * lists for it (its affinity mask), or -1 when it may run on several. */
+typedef struct { atomic_int cpu[8]; } SeenCpus;
+
+static void see_cpu(void *arg, int thread_id, int start, int end) {
+    (void)start; (void)end;
+    xtc_topo_cpu_t t[2] = { XTC_TOPO_CPU_INIT, XTC_TOPO_CPU_INIT };
+    int n = xtc_topology(t, 2);
+    if (thread_id < 8) atomic_store(&((SeenCpus *)arg)->cpu[thread_id], n == 1 ? t[0].cpu : -1);
+}
+
+/* threadpool_create_ex puts pool thread i (worker i, the task's thread_id)
+ * on cpus[i - 1], as 2-11's engines' pools are: each pool thread reports
+ * the one CPU it was given. Linux only
+ * (xtc_topology lists the thread's mask there; elsewhere every CPU). */
+static void test_pool_pinned(void) {
+#if defined(__linux__)
+    CpuPlanCpu *h = NULL;
+    int n = cpu_plan_topology(&h);
+    if (n < 3) {
+        printf("  (fewer than 3 usable CPUs) pool pinning skipped\n");
+        free(h);
+        return;
+    }
+    int cpus[2] = { h[n - 1].cpu, h[n - 2].cpu };   /* two pool threads, the last CPUs */
+    free(h);
+    ThreadPool *tp = threadpool_create_ex(3, cpus);
+    TEST_ASSERT(tp != NULL, "a pool of 3, its 2 threads pinned");
+    SeenCpus seen;
+    for (int i = 0; i < 8; i++) atomic_init(&seen.cpu[i], -2);
+    /* One item per participant per round, until both pool threads took one. */
+    for (int round = 0; tp && round < 200; round++) {
+        threadpool_dispatch_chunked(tp, see_cpu, &seen, 3, 1);
+        if (atomic_load(&seen.cpu[1]) != -2 && atomic_load(&seen.cpu[2]) != -2) break;
+    }
+    int a = atomic_load(&seen.cpu[1]), b = atomic_load(&seen.cpu[2]);
+    TEST_ASSERT(a == cpus[0] && b == cpus[1], "pool thread i runs on cpus[i - 1] alone");
+    threadpool_destroy(tp);
+#endif
+}
+
 int main(void) {
     RUN_TEST(test_one_socket_smt);
     RUN_TEST(test_two_nodes);
     RUN_TEST(test_odd_siblings);
     RUN_TEST(test_hybrid);
     RUN_TEST(test_topology);
+    RUN_TEST(test_pool_pinned);
     TEST_SUMMARY();
 }
