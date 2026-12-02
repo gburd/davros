@@ -1292,6 +1292,8 @@ static int moe_split_wanted(const DvBackendOps *ops, DvDevice *gd, const Config 
                             const TransformerWeights *w, const MoEConfig *mc, int max_seq,
                             const DeviceSetupOptions *o, int *cpu) {
     const char *why = host_ffn_model_ok(w, mc);
+    if (!why && o->isolate)
+        why = "the device process cannot call the host's experts (--isolate-engine)";
     if (!why)
         why = dv_op_has(ops, host_ffn_supported)
                   ? ops->host_ffn_supported(gd, cfg, w, mc)
@@ -1380,6 +1382,15 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
                                          : dv_backend_load(name, err, sizeof(err));
     if (!ops) {
         fprintf(stderr, "Error: --device %s: %s\n", o->device, err);
+        return -1;
+    }
+    if (o->cpu_moe != CPU_MOE_UNSET && (cfg->is_encoder || !(mc && mc->is_moe))) {
+        fprintf(stderr, "Error: --cpu-moe and --n-cpu-moe: not a routed-expert (MoE) model\n");
+        return -1;
+    }
+    if (o->cpu_moe != CPU_MOE_UNSET && dv_op_has(ops, prefill_begin)) {
+        fprintf(stderr, "Error: --cpu-moe and --n-cpu-moe need a GPU --device; --device %s runs "
+                "prompt chunks only\n", o->device);
         return -1;
     }
     if (cfg->is_encoder) return encoder_setup(ctx, ops, index, w, o);

@@ -11,7 +11,8 @@
 #   - without --parallel-batch the split picks its step rows from where its
 #     prompt steps stream (a [moe-split] line, /v1/config parallel_batch);
 #     --parallel-batch 48 keeps 48;
-#   - --cpu-moe without a GPU --device is refused at start.
+#   - --cpu-moe without a GPU --device, and on a dense model (E2E_DENSE_MODEL,
+#     default models/smollm2-q8_0.gguf, when it exists), is refused at start.
 # Where the GPU runs the whole model (Vulkan), the split's next-token
 # log-probabilities after 8 prompts are within LP_TOL of the GPU-alone
 # server's (the mean absolute difference over the tokens both top-5 lists
@@ -201,6 +202,18 @@ if [ -n "$ref" ] && start_server --device "$DEV" --n-cpu-moe 0 --placement singl
     fi
 elif [ -n "$ref" ]; then
     fail "--n-cpu-moe 0 server never became ready: $(tail -3 "$TMP/server.log")"
+fi
+
+DENSE=${E2E_DENSE_MODEL:-models/smollm2-q8_0.gguf}
+if [ -f "$DENSE" ]; then
+    timeout 120 $BIN --model "$DENSE" --port "$PORT" --server --web-ui off \
+        --no-update-check --device "$DEV" --cpu-moe > "$TMP/dense.log" 2>&1
+    rc=$?
+    if [ "$rc" != 0 ] && grep -q -- "not a routed-expert (MoE) model" "$TMP/dense.log"; then
+        pass "--cpu-moe on a dense model is refused"
+    else
+        fail "--cpu-moe on a dense model: rc=$rc $(tail -2 "$TMP/dense.log")"
+    fi
 fi
 
 timeout 60 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check --cpu-moe \

@@ -1475,6 +1475,11 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                 "one GPU --device; give --device vulkan or cuda\n");
         return TN_ERR_INVALID_CONFIG;
     }
+    if (args->cpu_moe != CPU_MOE_UNSET && args->isolate_engine) {
+        fprintf(stderr, "Error: --cpu-moe and --n-cpu-moe cannot be combined with "
+                "--isolate-engine: the device process cannot call the host's experts\n");
+        return TN_ERR_INVALID_CONFIG;
+    }
     if (args->cpu_moe != CPU_MOE_UNSET && args->gpu_layers != GPU_LAYERS_UNSET &&
         args->gpu_layers != GPU_LAYERS_ALL) {
         fprintf(stderr, "Error: --cpu-moe and --n-cpu-moe keep every layer's attention on the GPU; "
