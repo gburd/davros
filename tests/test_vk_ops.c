@@ -183,6 +183,54 @@ static double run(VkCtx *vk, VkPipe *pipe, int kind, int wt, int n, int d, int r
     return sqrt(num / (den > 0 ? den : 1));
 }
 
+/* The last part's classifier step at one row, as vk_model.c records it
+ * (2026-12-02): matvec on a Q6_K head into a device buffer of exactly one
+ * row of logits, a barrier, and a copy into a host-readback buffer read
+ * after the fence, 8 times. d: an odd vocabulary (TinyMixtral's 32003,
+ * whose copy Mesa's ANV left partly unwritten before vk_copy split it)
+ * and one a multiple of the workgroup's rows. */
+static void test_head_copy(VkCtx *vk, VkPipe *pv, uint32_t rpw) {
+    static const int ds[2] = { 32003, 32000 };
+    for (int di = 0; di < 2; di++) {
+        int n = 1024, d = ds[di], wt = WT_Q6K;
+        void *w = make_w(wt, n, d);
+        float *x = (float *)malloc((size_t)n * 4), *ref = (float *)malloc((size_t)d * 4);
+        for (int i = 0; i < n; i++) x[i] = frand();
+        for (int j = 0; j < d; j++) {
+            double s = 0;
+            for (int k = 0; k < n; k++) s += (double)x[k] * wval(wt, w, n, d, j, k);
+            ref[j] = (float)s;
+        }
+        size_t wb = (size_t)n * d / 256 * 212;
+        void *wdev = q6k_planes(w, n, d);
+        VkBuf *bw = vk_buf_new(vk, wb, 0), *bx = vk_buf_new(vk, (size_t)n * 4, 0);
+        VkBuf *bo = vk_buf_new(vk, (size_t)d * 4, 0);
+        VkBuf *bh = vk_buf_new(vk, (size_t)d * 4, VK_BUF_READBACK);
+        vk_upload(vk, bw, 0, wdev, wb);
+        vk_upload(vk, bx, 0, x, (size_t)n * 4);
+        PMatmul p = { vk_buf_addr(bw), vk_buf_addr(bx), vk_buf_addr(bo), (uint32_t)n, (uint32_t)d,
+                      1, (uint32_t)wt, 0, 0 };
+        int bad = 0;
+        for (int round = 0; round < 8; round++) {
+            memset(vk_buf_map(bh), 0xff, (size_t)d * 4);   /* NaNs: a missed copy shows */
+            vk_begin(vk);
+            vk_dispatch(vk, pv, &p, ((uint32_t)d + rpw - 1) / rpw, 1, 1);
+            vk_barrier(vk);
+            vk_copy(vk, bo, 0, bh, 0, (size_t)d * 4);
+            vk_submit_wait(vk);
+            const float *o = (const float *)vk_buf_map(bh);
+            for (int j = 0; j < d; j++)
+                bad += !(fabsf(o[j] - ref[j]) <= 1e-3f * (fabsf(ref[j]) + 1.0f));
+        }
+        char what[128];
+        snprintf(what, sizeof(what), "classifier step (Q6_K, d=%d, one row, copied to the host, "
+                 "8 rounds): %d logits wrong", d, bad);
+        TEST_ASSERT(bad == 0, what);
+        vk_buf_free(vk, bw); vk_buf_free(vk, bx); vk_buf_free(vk, bo); vk_buf_free(vk, bh);
+        free(wdev); free(w); free(x); free(ref);
+    }
+}
+
 typedef struct { uint64_t x, xq; uint32_t n, rows; } PQuant;
 
 /* quant_q8 then matvec_q8 (bn 0: workgroups of per_wg weight rows) or
@@ -810,6 +858,7 @@ int main(void) {
         printf("  (no integer dot products or subgroup size control on this device) matvec_q8 skipped\n");
     }
     test_trellis(vk);
+    test_head_copy(vk, pv, rpw);
     vk_pipe_free(vk, pv); vk_pipe_free(vk, pm); vk_pipe_free(vk, pc); vk_pipe_free(vk, ps);
     free(kq_deq);
     vk_close(vk);

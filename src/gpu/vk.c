@@ -4,6 +4,7 @@
 #include "gpu/vk.h"
 
 #include <vulkan/vulkan.h>
+#include <assert.h>
 #include <errno.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -65,6 +66,7 @@ struct VkCtx {
     VkCommandBuffer  cur;           /* the buffer being recorded or replayed */
     int              cur_entry;     /* cache entry being recorded, -1 = none */
     int              cur_replay;    /* cur is a finished recording: submit as is */
+    int              dispatched;    /* cur records a dispatch (vk_copy's offset check) */
     int              cache_off;     /* DAVROS_VK_CMD_CACHE=0 */
     atomic_ullong    cmd_replays, cmd_records;
     VkFence          fence;
@@ -733,6 +735,7 @@ static int begin_into(VkCtx *c, VkCommandBuffer cmd, VkCommandBufferUsageFlags f
     if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) return -1;
     c->cur = cmd;
     c->cur_replay = 0;
+    c->dispatched = 0;
     if (c->qp) { vkCmdResetQueryPool(cmd, c->qp, 0, 2 * VK_PROF_MAX); c->nq = 0; }
     if (c->busy_qp) {
         vkCmdResetQueryPool(cmd, c->busy_qp, 0, 2);
@@ -805,9 +808,26 @@ void vk_barrier(VkCtx *c) {
                          0, 1, &mb, 0, NULL, 0, NULL);
 }
 
+/* Copies a size that is not a multiple of 16 bytes as two regions, the
+ * 16-byte multiple and the rest. Mesa's ANV (UHD 630, Mesa 26.2.7) copies
+ * a buffer as a surface whose texel is the largest power of two dividing
+ * the offsets and the size, and a copy recorded after a dispatch in the
+ * same command buffer with 4-byte texels left some of them unwritten
+ * (200-900 of 8 x 32003 logits; synchronization validation finds no
+ * hazard). 16-byte texels copy right. NB: offsets that are not multiples
+ * of 16 still get the narrow texel for the whole copy, so a copy recorded
+ * after a dispatch must start at multiples of 16 bytes (vk_model.c's do:
+ * rows of dim floats, LOGIT_ROWS passes of logits); the assert holds new
+ * callers to that. */
 void vk_copy(VkCtx *c, const VkBuf *src, size_t src_off, VkBuf *dst, size_t dst_off, size_t bytes) {
-    VkBufferCopy rg = { src_off, dst_off, bytes };
-    vkCmdCopyBuffer(c->cur, src->buf, dst->buf, 1, &rg);
+    assert(!c->dispatched || (src_off % 16 == 0 && dst_off % 16 == 0));
+    size_t body = bytes / 16 * 16;
+    VkBufferCopy rg[2] = { { src_off, dst_off, body },
+                           { src_off + body, dst_off + body, bytes - body } };
+    if (body == 0 || body == bytes)
+        vkCmdCopyBuffer(c->cur, src->buf, dst->buf, 1, &rg[body == 0]);
+    else
+        vkCmdCopyBuffer(c->cur, src->buf, dst->buf, 2, rg);
 }
 
 /* Makes every write of the recording available to the host: a fence
@@ -1036,6 +1056,7 @@ void vk_dispatch(VkCtx *c, const VkPipe *p, const void *push, uint32_t gx, uint3
     if (p->push_bytes && push)
         vkCmdPushConstants(c->cur, p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, p->push_bytes, push);
     vkCmdDispatch(c->cur, gx, gy, gz);
+    c->dispatched = 1;
     if (q) {
         vkCmdWriteTimestamp(c->cur, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->qp, 2 * c->nq + 1);
         c->qpipe[c->nq++] = (struct VkPipe *)p;
