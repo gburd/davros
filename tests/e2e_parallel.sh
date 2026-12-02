@@ -265,12 +265,13 @@ else
 fi
 stop_server
 
-# --spec auto (the default): prompt lookup with a GPU device, off on the CPU.
+# --spec auto (the default): prompt lookup with a GPU device (vulkan, cuda or
+# hip), off on the CPU.
 # shellcheck disable=SC2086  # E2E_PARALLEL_ARGS is a flag list
 start_server "$MODEL" --parallel "$N" --queue-size 8 ${E2E_PARALLEL_ARGS:-} || exit 1
 auto=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["parallel"]["spec"])')
 want=off
-case " ${E2E_PARALLEL_ARGS:-} " in *" --device vulkan"*) want=ngram;; esac
+case " ${E2E_PARALLEL_ARGS:-} " in *" --device "*) want=ngram;; esac
 [ "$auto" = "$want" ] && pass "--spec auto: $auto" || fail "--spec auto: /v1/config spec '$auto', want '$want'"
 stop_server
 
