@@ -723,7 +723,9 @@ static int all_q8(const TransformerWeights *w, int n_layers) {
     for (int l = 0; l < n_layers; l++) {
         const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l], w->w1_type[l], w->w2_type[l], w->w3_type[l] };
         for (int i = 0; i < 7; i++)
-            if (t[i] != WEIGHT_TYPE_Q8_0 && dv_q8_0_source_type(t[i]) < 0) return 0;
+            if (t[i] != WEIGHT_TYPE_Q8_0 && t[i] != WEIGHT_TYPE_Q8_0_R16 &&
+                dv_q8_0_source_type(t[i]) < 0)
+                return 0;
     }
     return 1;
 }
@@ -1476,7 +1478,8 @@ int main(void) {
     if (greedy(gm, &M, tp, toks, seq, gl)) {
         long_steps(gm, &M, tp, seq, gl);
         if (room_for_copy(gm, "two parts")) two_parts(d, &M, gm, seq);
-        if (M.weights.wq_type[0] != WEIGHT_TYPE_Q8_0 && dv_q8_0_source_type(M.weights.wq_type[0]) < 0)
+        const int t0 = M.weights.wq_type[0];
+        if (t0 != WEIGHT_TYPE_Q8_0 && t0 != WEIGHT_TYPE_Q8_0_R16 && dv_q8_0_source_type(t0) < 0)
             printf("  (projections not Q8_0) 8-bit activations skipped\n");
         else if (room_for_copy(gm, "8-bit activations"))
             q8_activations(d, &M, tp, seq);

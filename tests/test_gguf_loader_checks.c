@@ -33,6 +33,9 @@
 #include "cli/model_load.h"
 #include "transformer/generate.h"
 #include "engine/batch_core.h"
+#include "math/q8_0_r16.h"
+#include "backend/q8_0_r16.h"
+#include "memory/mapped_file.h"
 #include <math.h>
 #include "test_harness.h"
 
@@ -43,6 +46,7 @@
 #include "core/platform.h"
 #if TN_POSIX
 #include <unistd.h>
+#include <sys/wait.h>
 #else
 #include <io.h>
 #endif
@@ -2435,6 +2439,8 @@ static void to_q8_0(GGUFHeader *h, const char *name) {
 
 static void test_q8_0_projections_zero_copy(void) {
     D = 32;
+    /* The GGUF rows: the 16-row form has a test of its own below. */
+    setenv("DAVROS_Q8_R16", "0", 1);
     GGUFHeader *h = build_llama("llama", 0);
     static const char *const proj[] = { "blk.0.attn_q.weight", "blk.0.attn_k.weight",
                                          "blk.0.attn_v.weight", "blk.0.attn_output.weight",
@@ -2469,7 +2475,212 @@ static void test_q8_0_projections_zero_copy(void) {
         run_state_free(&s);
     }
     unload(&L, h);
+    unsetenv("DAVROS_Q8_R16");
     D = 8;
+}
+
+/* The Q8_0 fixture's logits after 3 tokens into out, its projections in
+ * the 16-row form (r16) or as GGUF rows; *wq_type the type attn_q got.
+ * Returns 0, or -1 when it did not load or run. */
+static int q8_0_fixture_logits(int r16, float *out, int *wq_type) {
+    static const char *const proj[] = { "blk.0.attn_q.weight", "blk.0.attn_k.weight",
+                                         "blk.0.attn_v.weight", "blk.0.attn_output.weight",
+                                         "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight" };
+    if (r16) unsetenv("DAVROS_Q8_R16");
+    else setenv("DAVROS_Q8_R16", "0", 1);
+    GGUFHeader *h = build_llama("llama", 0);
+    for (int i = 0; i < 6; i++) to_q8_0(h, proj[i]);
+    Loaded L;
+    int rc = -1;
+    if (load(h, &L) == TN_OK) {
+        *wq_type = L.w.wq_type[0];
+        RunState s;
+        L.cfg.seq_len = 8;
+        if (run_state_alloc_ex(&s, &L.cfg, L.cfg.seq_len, 0) == TN_OK) {
+            const float *lg = NULL;
+            for (int pos = 0; pos < 3; pos++)
+                lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+            if (lg) {
+                memcpy(out, lg, V * sizeof(float));
+                rc = 0;
+            }
+            run_state_free(&s);
+        }
+    }
+    unload(&L, h);
+    unsetenv("DAVROS_Q8_R16");
+    return rc;
+}
+
+#if TN_POSIX
+/* Maps a 4 KiB scratch file, read in at open, with DAVROS_TEST_FREE_RAM
+ * standing in for the memory left: the room the repack's fit test
+ * (mapped_file_hints_wanted, gguf_loader.c r16_fits) measures. The mapping
+ * stays open for the process, as a model file would. */
+static void map_with_room(const char *room) {
+    const char *path = tn_test_tmp("tn_test_r16_room.bin");
+    FILE *f = fopen(path, "wb");
+    for (int i = 0; f && i < 4096; i++) fputc(i & 0xff, f);
+    if (f) fclose(f);
+    setenv("DAVROS_TEST_FREE_RAM", room, 1);
+    static MappedFile mf;
+    TEST_ASSERT(mapped_file_open(&mf, path) == TN_OK, "R16: scratch file mapped");
+    unsetenv("DAVROS_TEST_FREE_RAM");
+}
+
+/* Runs fn in a child: the fit state is process-wide and, once a mapping
+ * is open, moves only toward "does not fit". Returns its exit status. */
+static int r16_in_child(void (*fn)(void)) {
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        tn_tests_failed = 0;
+        fn();
+        fflush(stdout);
+        _exit(tn_tests_failed ? 1 : 0);
+    }
+    int st = 0;
+    if (pid < 0 || waitpid(pid, &st, 0) != pid) return -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+/* A model that fits: the loader repacks the Q8_0 projections of 16k rows
+ * (WEIGHT_TYPE_Q8_0_R16, 2026-12-01), and the forward pass gives the GGUF
+ * rows' logits bit for bit. */
+static void r16_fits_child(void) {
+    map_with_room("1073741824");
+    float rows[V], r16[V];
+    int t_rows = -1, t_r16 = -1;
+    TEST_ASSERT(q8_0_fixture_logits(0, rows, &t_rows) == 0 && t_rows == WEIGHT_TYPE_Q8_0,
+                "with DAVROS_Q8_R16=0 Q8_0 projections stay GGUF rows");
+    TEST_ASSERT(q8_0_fixture_logits(1, r16, &t_r16) == 0 && t_r16 == WEIGHT_TYPE_Q8_0_R16,
+                "Q8_0 projections of 16k rows are repacked to the 16-row form");
+    TEST_ASSERT(memcmp(rows, r16, sizeof(rows)) == 0,
+                "the 16-row form gives the GGUF rows' logits bit for bit");
+}
+
+/* Less memory left than the mappings (2026-12-02, review w8-cpuk-1 F1):
+ * the repack would turn reclaimable file pages into an anonymous copy, so
+ * the projections stay GGUF rows. */
+static void r16_tight_child(void) {
+    map_with_room("1024");
+    float out[V];
+    int t = -1;
+    TEST_ASSERT(q8_0_fixture_logits(1, out, &t) == 0 && t == WEIGHT_TYPE_Q8_0,
+                "less free memory than the mappings: Q8_0 projections stay GGUF rows");
+}
+
+/* The model resident and within the hints' room, but its 16-row copies
+ * not within 80% of the memory left at the realize (2026-12-02, review
+ * w8-cpuk-2 F1: a no-swap cgroup a little above the file's size). The
+ * fixture's six Q8_0 projections (q and o 32 x 32, k, v, gate, up 16 x 32)
+ * take `need` bytes in the form: a room of need keeps GGUF rows, a room of
+ * twice need repacks. */
+static void r16_room_child(void) {
+    map_with_room("1073741824");
+    const size_t need = 2 * dv_q8_0_r16_bytes(D, D) + 4 * dv_q8_0_r16_bytes(D, 16);
+    char room[32];
+    float out[V];
+    int t = -1;
+    snprintf(room, sizeof(room), "%zu", need);
+    setenv("DAVROS_TEST_FREE_RAM", room, 1);
+    TEST_ASSERT(q8_0_fixture_logits(1, out, &t) == 0 && t == WEIGHT_TYPE_Q8_0,
+                "the copies do not fit the memory left: Q8_0 projections stay GGUF rows");
+    snprintf(room, sizeof(room), "%zu", 2 * need);
+    setenv("DAVROS_TEST_FREE_RAM", room, 1);
+    TEST_ASSERT(q8_0_fixture_logits(1, out, &t) == 0 && t == WEIGHT_TYPE_Q8_0_R16,
+                "twice the copies' bytes left: the projections are repacked");
+    unsetenv("DAVROS_TEST_FREE_RAM");
+}
+
+/* The copies fit, but would move the KV sizing over a tier boundary (review w8-cpuk-3 F1):
+ * select_kv_strategy gives the fixture (4096 positions) 1024 tokens above 2 GiB of room and
+ * 512 at or below it. Just above 2 GiB by less than the copies' bytes the projections stay
+ * GGUF rows; above 2 GiB by twice them they are repacked. */
+static void r16_tier_child(void) {
+    map_with_room("1073741824");
+    const long long need = (long long)(2 * dv_q8_0_r16_bytes(D, D) +
+                                       4 * dv_q8_0_r16_bytes(D, 16));
+    const long long gib2 = 2LL * 1024 * 1024 * 1024;
+    char room[32];
+    float out[V];
+    int t = -1;
+    snprintf(room, sizeof(room), "%lld", gib2 + need / 2);
+    setenv("DAVROS_TEST_FREE_RAM", room, 1);
+    TEST_ASSERT(q8_0_fixture_logits(1, out, &t) == 0 && t == WEIGHT_TYPE_Q8_0,
+                "the copies would cut the KV context to the next tier: GGUF rows kept");
+    snprintf(room, sizeof(room), "%lld", gib2 + 2 * need);
+    setenv("DAVROS_TEST_FREE_RAM", room, 1);
+    TEST_ASSERT(q8_0_fixture_logits(1, out, &t) == 0 && t == WEIGHT_TYPE_Q8_0_R16,
+                "the KV context is the same with the copies: the projections are repacked");
+    unsetenv("DAVROS_TEST_FREE_RAM");
+}
+
+/* Deferred (--device): the projections stay rows until the caller
+ * realizes the layers the CPU runs; then they are R16, with the same
+ * logits as rows. */
+static void r16_defer_child(void) {
+    map_with_room("1073741824");
+    static const char *const proj[] = { "blk.0.attn_q.weight", "blk.0.attn_k.weight",
+                                         "blk.0.attn_v.weight", "blk.0.attn_output.weight",
+                                         "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight" };
+    float rows[V];
+    int t_rows = -1;
+    TEST_ASSERT(q8_0_fixture_logits(0, rows, &t_rows) == 0, "rows reference");
+    GGUFHeader *h = build_llama("llama", 0);
+    for (int i = 0; i < 6; i++) to_q8_0(h, proj[i]);
+    Loaded L;
+    weights_gguf_set_r16_defer(1);
+    const TernaryError e = load(h, &L);
+    weights_gguf_set_r16_defer(0);
+    TEST_ASSERT(e == TN_OK && L.w.wq_type[0] == WEIGHT_TYPE_Q8_0,
+                "deferred: Q8_0 projections load as GGUF rows");
+    /* main.c copies the loader's header out of a scope that ends before
+     * the realize: the store must not point into the header it read. */
+    GGUFHeader *moved = (GGUFHeader *)malloc(sizeof(*h));
+    TEST_ASSERT(moved != NULL, "header copy");
+    if (!moved) return;
+    memcpy(moved, h, sizeof(*h));
+    memset(h->tensors, 0xa5, sizeof(h->tensors));
+    TEST_ASSERT(weights_gguf_r16_realize(L.store, 1, 2) == 0 && L.w.wq_type[0] == WEIGHT_TYPE_Q8_0,
+                "realizing other layers repacks none of layer 0's");
+    TEST_ASSERT(weights_gguf_r16_realize(L.store, 0, 1) == 6 &&
+                L.w.wq_type[0] == WEIGHT_TYPE_Q8_0_R16 && L.w.w1_type[0] == WEIGHT_TYPE_Q8_0_R16,
+                "realizing layer 0 repacks its six Q8_0 projections");
+    TEST_ASSERT(weights_gguf_r16_realize(L.store, 0, 1) == 0, "a second realize repacks nothing");
+    RunState s;
+    L.cfg.seq_len = 8;
+    int same = 0;
+    if (run_state_alloc_ex(&s, &L.cfg, L.cfg.seq_len, 0) == TN_OK) {
+        const float *lg = NULL;
+        for (int pos = 0; pos < 3; pos++)
+            lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+        same = lg && memcmp(lg, rows, sizeof(rows)) == 0;
+        run_state_free(&s);
+    }
+    TEST_ASSERT(same, "realized R16 gives the GGUF rows' logits bit for bit");
+    unload(&L, moved);
+    free(h);
+}
+#endif
+
+/* On an AVX-512 VNNI host the loader keeps Q8_0 projections in the 16-row
+ * form where the model fits in memory; each case in a child process. */
+static void test_q8_0_projections_r16(void) {
+    if (!tn_q8_0_r16_ok()) {
+        printf("  (no AVX-512 VNNI R16 kernels here) skipped\n");
+        return;
+    }
+#if TN_POSIX
+    D = 32;
+    TEST_ASSERT(r16_in_child(r16_fits_child) == 0, "R16 where the model fits (child)");
+    TEST_ASSERT(r16_in_child(r16_tight_child) == 0, "no R16 where it does not fit (child)");
+    TEST_ASSERT(r16_in_child(r16_room_child) == 0, "no R16 where its copies do not fit (child)");
+    TEST_ASSERT(r16_in_child(r16_tier_child) == 0,
+                "no R16 where its copies change the KV context (child)");
+    TEST_ASSERT(r16_in_child(r16_defer_child) == 0, "deferred R16 (child)");
+    D = 8;
+#endif
 }
 
 /* Re-encode an F32 tensor as BF16 (truncated, as the reference reads it:
@@ -5670,6 +5881,10 @@ static void test_qwen3_reranker(void) {
 
 int main(void) {
     tn_simd_init();
+    /* First: its cases fork children that must open the process's first
+     * mapping (the fit state is measured once), and later tests map files
+     * through load_gguf_model(). */
+    RUN_TEST(test_q8_0_projections_r16);
     RUN_TEST(test_llama_fixture_loads);
     RUN_TEST(test_wrong_projection_shape_fails);
     RUN_TEST(test_wrong_ffn_shape_fails);

@@ -36,6 +36,7 @@
 #include "runtime/xtc_rt.h"
 #include "core/log.h"
 #include "cli/device_setup.h"
+#include "backend/backend.h"
 #include "backend/isolate.h"
 #include "api/otlp.h"
 #include <xtc_xproc.h>
@@ -855,8 +856,13 @@ int main(int argc, char **argv) {
          * mapping). Every file opened later (served and draft models,
          * adapters) is read in at open as usual. */
         if (args.expert_stream) mapped_file_set_populate(0);
+        /* --device: the Q8_0 16-row repack waits for the placement, which
+         * decides the layers the CPU runs (device_setup below). */
+        const int on_device = args.device && strcmp(args.device, "cpu") != 0;
+        weights_gguf_set_r16_defer(on_device);
         TernaryError lerr = load_gguf_model(&lm, args.model_path, /*is_primary=*/true,
                                              0, tp, stdout_is_tty);
+        weights_gguf_set_r16_defer(0);
         mapped_file_set_populate(1);
         if (lerr != TN_OK) {
             fprintf(stderr, "Failed to load model: %s\n", tn_error_str(lerr));
@@ -1693,6 +1699,21 @@ int main(int argc, char **argv) {
                                        args.moe_cache_mib };
             if (device_setup(&api_ctx, &p, &w, &mc, tp, s->max_seq_len, &dso) != 0) return 1;
             device_note_kv_types(&api_ctx, &p, &mc);
+            /* The layers left on the CPU get the Q8_0 16-row form now. The
+             * parts share the model's weight arrays (weights_layer_view), so
+             * the repacked slots are what their steps read; a device part
+             * copied its bytes at upload. Each part's range runs from its
+             * first layer to the next part's, except in data mode, where
+             * every part runs the whole model (http_server.c's metrics). */
+            const int data = api_ctx.placement && strcmp(api_ctx.placement, "data") == 0;
+            for (int k = 0; k < api_ctx.n_parts; k++) {
+                if (api_ctx.part_ops[k] != dv_backend_cpu()) continue;
+                const int l0 = data ? 0 : api_ctx.part_l0[k];
+                const int l1 = data || k + 1 == api_ctx.n_parts ? p.n_layers
+                                                                : api_ctx.part_l0[k + 1];
+                (void)weights_gguf_r16_realize(gguf_store, l0, l1);
+            }
+            if (api_ctx.n_parts == 0) (void)weights_gguf_r16_realize(gguf_store, 0, p.n_layers);
         }
 
 #if defined(_WIN32)

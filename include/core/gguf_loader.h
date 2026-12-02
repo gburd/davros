@@ -30,6 +30,19 @@ TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
  * use (they are also listed on stderr as a warning). */
 int weights_gguf_last_unused_count(void);
 
+/* The Q8_0 16-row form (WEIGHT_TYPE_Q8_0_R16, 2026-12-02). With defer on,
+ * weights_from_gguf() keeps the Q8_0 projections it would repack as GGUF
+ * rows and records them in the store; weights_gguf_r16_realize() repacks
+ * those of layers [l0, l1) once the caller knows the CPU runs them (a
+ * --device placement that leaves layers on the CPU). Without defer the
+ * load ends with a realize of every layer. It repacks nothing where the
+ * model is not resident or the range's copies do not fit the memory left
+ * (gguf_loader.c, "The Q8_0 16-row form"), and returns how many it
+ * repacked. The caller sets defer before the load and
+ * clears it after; nothing else may run the model's layers meanwhile. */
+void weights_gguf_set_r16_defer(int on);
+int weights_gguf_r16_realize(GGUFWeightStore *store, int l0, int l1);
+
 /* Free all dequantized buffers allocated by weights_from_gguf(). */
 void weights_free_gguf(GGUFWeightStore *store);
 

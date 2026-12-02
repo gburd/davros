@@ -472,6 +472,26 @@ static void test_model(void) {
     TEST_ASSERT(emb && aq && ex && moe_stream_keeps(&m.weights, aq) &&
                 !moe_stream_keeps(&m.weights, ex) && !moe_stream_keeps(&m.weights, emb),
                 "kept: attention; not: experts, the decoded embedding");
+    /* A projection the loader repacked into a buffer of its own (the Q8_0
+     * 16-row form, Q4_K x8) is read from that buffer, not the mapping: it is
+     * not kept, nor budgeted (2026-12-02, review w8-cpuk-1 F2). Stand-in:
+     * layer 0's q slot typed as the repack leaves it. Another reader of
+     * the name (MLA's mla_wq, review w8-cpuk-2 F6) keeps it: a q slot that
+     * does not read the tensor at all is not a reason to drop it. */
+    if (aq) {
+        const size_t kept = moe_stream_kept_bytes(&m.weights, &m.gguf_hdr);
+        const int was_type = m.weights.wq_type[0];
+        tn_i8 *const was = m.weights.wq[0];
+        m.weights.wq_type[0] = WEIGHT_TYPE_Q8_0_R16;
+        TEST_ASSERT(!moe_stream_keeps(&m.weights, aq) &&
+                    moe_stream_kept_bytes(&m.weights, &m.gguf_hdr) == kept - aq->size_bytes,
+                    "a repacked projection is not kept: kept bytes less its tensor");
+        m.weights.wq_type[0] = was_type;
+        m.weights.wq[0] = NULL;
+        TEST_ASSERT(moe_stream_keeps(&m.weights, aq),
+                    "a projection its dense slot does not read (an MLA attn_q) is kept");
+        m.weights.wq[0] = was;
+    }
 
     size_t one = 0;
     (void)moe_stream_routed_bytes(&m.gguf_hdr, m.config.n_layers, &one);

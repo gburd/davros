@@ -112,14 +112,43 @@ const char *moe_stream_unsupported(const TransformerWeights *w, const Config *cf
     return NULL;
 }
 
+/* The dense projections LOAD_PROJ_T fills the slots of (gguf_loader.c),
+ * in the order of the slots in replaced(). */
+static const char *const k_dense_proj[7] = { "attn_q.weight", "attn_k.weight", "attn_v.weight",
+                                             "attn_output.weight", "ffn_gate.weight",
+                                             "ffn_down.weight", "ffn_up.weight" };
+
+/* 1 when tensor blk.l.<suffix> is a dense projection whose slot of layer l
+ * holds a form the loader built in a buffer of its own (Q8_0_R16, Q4_K_X8),
+ * so the forward pass no longer reads the tensor's bytes. Every other
+ * reader of such a name (MLA's mla_wq, a shared expert, a GGUF-row slot)
+ * keeps it (2026-12-02, review w8-cpuk-2 F6). */
+static int replaced(const TransformerWeights *w, int l, const char *suffix) {
+    const int *const types[7] = { w->wq_type, w->wk_type, w->wv_type, w->wo_type,
+                                  w->w1_type, w->w2_type, w->w3_type };
+    for (int i = 0; i < 7; i++) {
+        if (strcmp(suffix, k_dense_proj[i]) != 0) continue;
+        const int t = types[i] ? types[i][l] : -1;
+        return t == WEIGHT_TYPE_Q8_0_R16 || t == WEIGHT_TYPE_Q4K_X8;
+    }
+    return 0;
+}
+
 /* 1 when the forward pass reads tensor t from the mapping, so streaming
  * keeps it resident: every tensor but the routed experts, a heap copy of a
- * Hugging Face source, and a token embedding or output table the loader
+ * Hugging Face source, a token embedding or output table the loader
  * decoded into buffers of its own (Qwen3-MoE's token_embd becomes F32 and
- * BF16 copies, and its raw bytes are never read again). */
+ * BF16 copies, and its raw bytes are never read again), and a dense
+ * projection the loader repacked into a buffer of its own (replaced()). */
 int moe_stream_keeps(const TransformerWeights *w, const GGUFTensor *t) {
     if (!t->data || t->owned || strstr(t->name, "_exps.")) return 0;
     const void *d = t->data;
+    /* moe_alloc_layers is the model's layer count: --expert-stream runs
+     * MoE models only (moe_stream_supported). */
+    int l = -1, len = 0;
+    if (sscanf(t->name, "blk.%d.%n", &l, &len) == 1 && len > 0 && l >= 0 &&
+        l < w->moe_alloc_layers && replaced(w, l, t->name + len))
+        return 0;
     if (strcmp(t->name, "token_embd.weight") == 0)
         return d == (const void *)w->token_embedding_table || d == (const void *)w->embd_f32 ||
                d == w->embd_raw || d == w->wcls_raw || d == (const void *)w->wcls ||

@@ -46,6 +46,12 @@
  * was dequantized to an F32 heap copy (2x the bytes). Rows widen to F32 in
  * the kernels; the GPU modules upload it as F16. */
 #define WEIGHT_TYPE_BF16 17
+/* 2026-12-01: Q8_0 in the 16-row interleaved form (backend/q8_0_r16.h) the
+ * loader builds on AVX-512 VNNI hosts for the generic dense path's
+ * projections with a row count that is a multiple of 16; run by
+ * math/q8_0_r16.c with the bits of the Q8_0 kernels. Device modules turn
+ * it back into GGUF rows (dv_q8_0_unpack_r16). */
+#define WEIGHT_TYPE_Q8_0_R16 18
 
 /* Block size for the classifier INT8/INT4 quantization scale granularity
  * (weights_build_classifier_quant in weights.c, consumed by

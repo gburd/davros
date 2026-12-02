@@ -375,11 +375,10 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
         tn_dense_matmul_dispatch(q_buf, s->xb, w->wq[layer], w->wq_type[layer], dim, q_width, tp);
         memset(k_buf, 0, (size_t)kv_width * sizeof(float));
     } else if (tn_q8_0_shared_input(w->wq_type[layer], w->wk_type[layer], w->wv_type[layer]) &&
-               parallel_matmul_q8a_multi((float *const[]){ q_buf, k_buf, v_buf }, s->xb,
-                                         (const uint8_t *const[]){ (const uint8_t *)w->wq[layer],
-                                                                  (const uint8_t *)w->wk[layer],
-                                                                  (const uint8_t *)w->wv[layer] },
-                                         (const int[]){ q_width, kv_width, kv_width }, 3, dim, tp) == 0) {
+               tn_q8_0_multi((float *const[]){ q_buf, k_buf, v_buf }, s->xb,
+                             (const tn_i8 *const[]){ w->wq[layer], w->wk[layer], w->wv[layer] },
+                             (const int[]){ q_width, kv_width, kv_width }, 3, dim,
+                             w->wq_type[layer], tp) == 0) {
         /* Q8_0 Q/K/V: one dispatch, one quantization of s->xb (as attention.c) */
     } else {
         tn_dense_matmul_dispatch(q_buf, s->xb, w->wq[layer], w->wq_type[layer], dim, q_width,  tp);

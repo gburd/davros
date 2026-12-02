@@ -11,6 +11,7 @@
 #include "ov/ov_graph.h"
 
 #include "backend/q4k_x8.h"
+#include "backend/q8_0_r16.h"
 #include "backend/to_q8_0.h"
 #include "core/gguf_reader.h"
 #include "math/rope.h"
@@ -210,6 +211,17 @@ out:
  * into GGUF rows first, so it converts as plain Q4_K does. */
 static int weight_node(G *g, const void *data, int type, int64_t N, int64_t K) {
     if (type == WEIGHT_TYPE_Q8_0) return q8_0_node(g, (const uint8_t *)data, N, K);
+    if (type == WEIGHT_TYPE_Q8_0_R16) {   /* back to GGUF Q8_0 rows first */
+        unsigned char *q = (unsigned char *)malloc((size_t)(N * K / 32) * 34);
+        if (!q) {
+            g->failed = 1;
+            return 0;
+        }
+        dv_q8_0_unpack_r16(q, (const unsigned char *)data, (int)K, (int)N);
+        int id = q8_0_node(g, q, N, K);
+        free(q);
+        return id;
+    }
     if (type == WEIGHT_TYPE_Q4_0) return q4_0_node(g, (const uint8_t *)data, N, K);
     if (type != WEIGHT_TYPE_Q4K_X8) return requant_node(g, data, gguf_of(type), N, K);
     unsigned char *rows = (unsigned char *)malloc((size_t)(N * K / 256) * 144);
@@ -339,7 +351,8 @@ const char *ov_graph_supported(const Config *cfg, const TransformerWeights *w, c
         const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                            w->w1_type[l], w->w2_type[l], w->w3_type[l] };
         for (int i = 0; i < 7; i++)
-            if (t[i] != WEIGHT_TYPE_Q8_0 && t[i] != WEIGHT_TYPE_Q4_0 && gguf_of(t[i]) < 0)
+            if (t[i] != WEIGHT_TYPE_Q8_0 && t[i] != WEIGHT_TYPE_Q8_0_R16 &&
+                t[i] != WEIGHT_TYPE_Q4_0 && gguf_of(t[i]) < 0)
                 return "a projection type the graph does not read (trellis, Q2_0)";
     }
     return NULL;

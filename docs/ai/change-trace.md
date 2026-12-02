@@ -1091,6 +1091,46 @@
 - Affected: src/math/matmul_q4k.c, tests/test_moe_experts.c (test_kquant_multi_dots: 1-16
   vectors, the AVX2 and the VNNI kernels).
 
+### 2026-12-02: Q8_0 weights in a 16-row form for AVX-512 VNNI (wip/w8-cpuk, ROADMAP 3.2)
+
+- What: `WEIGHT_TYPE_Q8_0_R16` (include/core/weights.h). The generic dense loader
+  (LOAD_PROJ_T) repacks a Q8_0 projection whose row count is a multiple of 16 into groups of
+  16 rows (`include/backend/q8_0_r16.h`: per block 8 lines of 64 bytes, line k holding
+  weights 4k..4k+3 of all 16 rows as w + 128, then the 16 f16 scales) when
+  `tn_q8_0_r16_wanted()` (AVX-512 F/BW/VL/VNNI per `tn_isa_cpu`, `DAVROS_Q8_R16` not 0) and
+  the model is resident and fits (`!mapped_file_hints_wanted()`: every mapping read in at open
+  and within 90% of xtc_mem_avail), and drops the file's pages (`release_converted`). The copy
+  is anonymous memory, so where the CPU does not run a layer it is not made: under `--device`
+  main.c defers the repack (`weights_gguf_set_r16_defer`) and realizes it after device_setup for
+  the layer ranges of CPU parts (`weights_gguf_r16_realize`); the `--isolate-engine` child of a
+  GPU module defers and never realizes. `moe_stream_keeps` skips a dense projection that no slot
+  of its layer points into (R16 and Q4_K_X8 copies), so `--expert-stream` neither pins nor
+  budgets the file's copy. `math/q8_0_r16.c`: the decode GEMV in runs
+  of 4 groups per claimed chunk (one activation broadcast per block for 64 rows), a 16-row x
+  4-token tile for 2-15 tokens, AMX TDPBSUD (tokens as A in place, the 512-byte block as B,
+  which is its layout) from 16 tokens; the multi-matrix GEMV for Q/K/V and gate/up
+  (`tn_q8_0_multi` in dense_matmul_dispatch.h). Every kernel starts each block's int32 dot
+  at -128 * sum(a) and applies fma(dw * da, isum, acc) per block, so it has
+  tn_dot_q8_0_q8_0's bits on the GGUF rows. Vulkan, CUDA (and its TP slicing) and OpenVINO
+  turn R16 back into GGUF rows at upload (`dv_q8_0_unpack_r16`).
+- Why: decode over GGUF rows streamed four 34-byte-strided rows per core and read about 65
+  GB/s on 8 cores of a Xeon 8488C; llama.cpp reads Q8_0 repacked for its VNNI/AMX GEMV
+  (ggml-cpu/amx/mmq.cpp) and decoded 26% faster at short context. Probe
+  (/scratch/davros/w8-cpuk/probe/q8r_probe.c): 2048 x 8192 at 67.6 -> 96.5 GB/s; runs of 4
+  groups beat 1 (72 GB/s) and software prefetch made it 2-9% slower. The GEMM gains up to 2.2x
+  without AMX at 4-16 tokens; AMX only from 16 tokens (below that the 4-token tile wins).
+- Measured: c7i.4xlarge (Xeon 8488C), 8 threads, SmolLM2-1.7B Q8_0, bench_pp, 6 interleaved
+  rounds: tg128 after a 16-token prompt 33.80 -> 44.17 tok/s (llama-bench tg128 42.4), tg32
+  after 512 tokens 31.43 -> 40.68; pp512 chunk 512 1.7-2% slower (the review's 8 rounds); Q4_K_M
+  and Q4_0 unchanged; logits hash equal in every round.
+- Not covered: MLA, Qwen3.5, Qwen3-MoE, Mamba, Nemotron-H and the MoE expert stacks load their own way
+  and keep GGUF rows; the classifier (wcls_raw) too.
+- Affected: include/backend/q8_0_r16.h, include/math/q8_0_r16.h, src/math/q8_0_r16.c,
+  include/core/weights.h, include/transformer/dense_matmul_dispatch.h,
+  src/core/gguf_loader.c, src/transformer/{attention,ffn,qwen3moe_attention}.c,
+  src/gpu/vk_model.c, src/cuda/cu_model.c, src/ov/ov_graph.c, CMakeLists.txt,
+  tests/{test_q8_0_r16.c,test_gguf_loader_checks.c,test_vk_model.c,test_cu_model.c}.
+
 ### 2026-11-30: MoE experts streamed from the model file (wip/w7-ssd, ROADMAP 5.8)
 
 - What: `--expert-stream` reads each layer's picked routed experts from the GGUF into a

@@ -134,11 +134,11 @@ TernaryError ffn_forward(RunState *s, const TransformerWeights *w,
         tn_quantize_q8k(acts, s->xb, n_blocks);
         tn_dense_matmul_dispatch_preq(s->hb,  acts, w->w1[layer], w->w1_type[layer], dim, hidden_dim, tp);
         tn_dense_matmul_dispatch_preq(s->hb2, acts, w->w3[layer], w->w3_type[layer], dim, hidden_dim, tp);
-    } else if (tn_q8_0_shared_input(w->w1_type[layer], w->w3_type[layer], WEIGHT_TYPE_Q8_0) &&
-               parallel_matmul_q8a_multi((float *const[]){ s->hb, s->hb2 }, s->xb,
-                                         (const uint8_t *const[]){ (const uint8_t *)w->w1[layer],
-                                                                  (const uint8_t *)w->w3[layer] },
-                                         (const int[]){ hidden_dim, hidden_dim }, 2, dim, tp) == 0) {
+    } else if (tn_q8_0_shared_input(w->w1_type[layer], w->w3_type[layer], w->w1_type[layer]) &&
+               tn_q8_0_multi((float *const[]){ s->hb, s->hb2 }, s->xb,
+                             (const tn_i8 *const[]){ w->w1[layer], w->w3[layer] },
+                             (const int[]){ hidden_dim, hidden_dim }, 2, dim, w->w1_type[layer],
+                             tp) == 0) {
         /* Q8_0 gate and up (2026-11-15): one dispatch, one quantization */
     } else {
         tn_dense_matmul_dispatch(s->hb,  s->xb, w->w1[layer], w->w1_type[layer], dim, hidden_dim, tp);

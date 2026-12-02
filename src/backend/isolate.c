@@ -185,9 +185,16 @@ static int iso_model_load(IsoModel *m, const IsoSpawn *sp, char *err, size_t cap
         snprintf(err, cap, "cannot read the model's configuration");
         return -1;
     }
-    if (weights_alloc_pointers(&m->w, &m->cfg) != TN_OK ||
-        (m->mc.is_moe && moe_weights_alloc(&m->w, &m->cfg, &m->mc) != TN_OK) ||
-        weights_from_gguf(&m->w, &m->cfg, &m->hdr, &m->store) != TN_OK) {
+    /* The Q8_0 16-row form is for the CPU forward pass: a GPU module's
+     * upload turns it back into rows, so the child of a GPU module keeps
+     * the file's pages (shared with the parent's) instead of an anonymous
+     * copy. The CPU module (--device cpu-isolated) runs it. */
+    weights_gguf_set_r16_defer(strcmp(sp->module, "cpu") != 0);
+    const int loaded = weights_alloc_pointers(&m->w, &m->cfg) == TN_OK &&
+                       (!m->mc.is_moe || moe_weights_alloc(&m->w, &m->cfg, &m->mc) == TN_OK) &&
+                       weights_from_gguf(&m->w, &m->cfg, &m->hdr, &m->store) == TN_OK;
+    weights_gguf_set_r16_defer(0);
+    if (!loaded) {
         snprintf(err, cap, "cannot load the model's weights");
         return -1;
     }

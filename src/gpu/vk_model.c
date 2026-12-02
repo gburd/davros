@@ -4,6 +4,7 @@
 #include "gpu/vk_model.h"
 
 #include "gpu/vk_shaders.h"
+#include "backend/q8_0_r16.h"
 #include "core/gguf_reader.h"
 #include "quant/rht.h"
 #include "quant/trellis.h"
@@ -496,7 +497,7 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
                            w->w1_type[l], w->w2_type[l], w->w3_type[l] };
         for (int i = 0; i < (mc && mc->is_moe ? 4 : 7); i++)
             if (t[i] != WEIGHT_TYPE_F32 && t[i] != WEIGHT_TYPE_F16 && t[i] != WEIGHT_TYPE_BF16 &&
-                t[i] != WEIGHT_TYPE_Q8_0 &&
+                t[i] != WEIGHT_TYPE_Q8_0 && t[i] != WEIGHT_TYPE_Q8_0_R16 &&
                 t[i] != WEIGHT_TYPE_Q4K && t[i] != WEIGHT_TYPE_Q4K_X8 && t[i] != WEIGHT_TYPE_Q6K &&
                 t[i] != WEIGHT_TYPE_TRELLIS && t[i] != WEIGHT_TYPE_TERNARY &&
                 vk_q8_0_source_type(t[i]) < 0)
@@ -532,7 +533,7 @@ static int map_type(int t) {
     if (vk_q8_0_source_type(t) >= 0) return WT_Q8_0;   /* converted at upload (vk_to_q8_0) */
     switch (t) {
     case WEIGHT_TYPE_F16: case WEIGHT_TYPE_BF16: return WT_F16;   /* BF16 converted at upload */
-    case WEIGHT_TYPE_Q8_0: return WT_Q8_0;
+    case WEIGHT_TYPE_Q8_0: case WEIGHT_TYPE_Q8_0_R16: return WT_Q8_0;
     case WEIGHT_TYPE_Q4K: case WEIGHT_TYPE_Q4K_X8: return WT_Q4K;
     case WEIGHT_TYPE_Q6K: return WT_Q6K;
     case WEIGHT_TYPE_TRELLIS: return WT_TR;
@@ -798,6 +799,14 @@ static VkBuf *upload_w_to(VkCtx *vk, size_t *total, const void *src, int t, int 
         unsigned char *h = (unsigned char *)malloc((size_t)d * ((size_t)n / 32) * 34);
         if (!h) return NULL;
         VkBuf *b = vk_to_q8_0(h, src, conv, n, d) == 0 ? upload_q8_0_to(vk, total, h, n, d) : NULL;
+        free(h);
+        return b;
+    }
+    if (t == WEIGHT_TYPE_Q8_0_R16) {   /* back to GGUF Q8_0 rows first */
+        unsigned char *h = (unsigned char *)malloc((size_t)d * ((size_t)n / 32) * 34);
+        if (!h) return NULL;
+        dv_q8_0_unpack_r16(h, (const unsigned char *)src, n, d);
+        VkBuf *b = upload_q8_0_to(vk, total, h, n, d);
         free(h);
         return b;
     }

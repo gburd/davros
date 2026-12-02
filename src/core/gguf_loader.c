@@ -8,7 +8,10 @@
 #include "core/platform.h"
 #include "core/hardware_profile.h"
 #include "math/matmul_q4k_x8.h"
+#include "math/q8_0_r16.h"
+#include "backend/q8_0_r16.h"
 #include "core/gguf_i2s.h"
+#include "memory/aligned_alloc.h"
 #include "memory/mapped_file.h"
 #include "math/rope.h"
 #include "core/unpack.h"
@@ -19,6 +22,7 @@
 #include "quant/trellis.h"
 #include "transformer/dense_matmul_dispatch.h"
 #include "transformer/moe_experts.h"
+#include "kv_cache/kv_strategy.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -105,14 +109,30 @@ static inline tn_u16 f32_to_bf16_round(float f) {
 
 /* ── GGUFWeightStore — growable list of heap buffers to free on cleanup ──── */
 
+/* A Q8_0 projection the loader left as GGUF rows for a later
+ * weights_gguf_r16_realize: its weight slot and type slot, its layer and
+ * shape, and a copy of its tensor (whose pages the repack drops). A copy:
+ * the header that holds the tensor is the loader's, and the caller may
+ * copy it elsewhere before the realize. */
+typedef struct {
+    tn_i8 **field;
+    int *type;
+    GGUFTensor t;
+    int layer, n_inner, d_rows, done;
+} R16Deferred;
+
 struct GGUFWeightStore {
     void **bufs;
     size_t count;
     size_t cap;
+    R16Deferred *r16;   /* deferred repacks (weights_gguf_set_r16_defer) */
+    size_t n_r16, cap_r16;
+    Config r16_cfg;     /* the model, for the realize's KV sizing test */
+    MoEConfig r16_mc;
 };
 
 static GGUFWeightStore *store_alloc(void) {
-    GGUFWeightStore *s = (GGUFWeightStore *)malloc(sizeof(GGUFWeightStore));
+    GGUFWeightStore *s = (GGUFWeightStore *)calloc(1, sizeof(GGUFWeightStore));
     if (!s) return NULL;
     s->cap   = 64;
     s->count = 0;
@@ -145,7 +165,109 @@ void weights_free_gguf(GGUFWeightStore *s) {
     if (!s) return;
     for (size_t i = 0; i < s->count; i++) free(s->bufs[i]);
     free(s->bufs);
+    free(s->r16);
     free(s);
+}
+
+/* ── The Q8_0 16-row form (WEIGHT_TYPE_Q8_0_R16) ─────────────────────────────
+ *
+ * The repack turns a projection's file pages (reclaimable, shared between
+ * processes on one file) into an anonymous copy only swap can evict. So the
+ * loader records each eligible projection (r16_defer) and repacks a layer
+ * range only once it knows the CPU runs it (weights_gguf_r16_realize: at
+ * the end of the load, or after device_setup under --device) and only when
+ * both hold: the mapping was read in at open and fits (mapped_file_hints_
+ * wanted() 0, so not --expert-stream's lazy mapping nor a model larger than
+ * the room), and the range's 16-row copies fit in R16_ROOM_SHARE of the
+ * memory the process may still take, counting reclaimable file pages as
+ * free (tn_get_free_ram; DAVROS_TEST_FREE_RAM stands in for it in tests).
+ * The rest of the room is left for the KV cache and scratch, sized after
+ * the load (2026-12-02, review w8-cpuk-2 F1: with only the first test, a
+ * no-swap cgroup at 1.07x-1.13x a SmolLM2-1.7B Q8_0 file OOM-killed the
+ * load that GGUF rows survive). And the copies must not change that KV
+ * sizing: select_kv_strategy() picks its tier and context from the room
+ * after the load, so the realize repacks only where it gives the same
+ * strategy and context with and without the copies' bytes (review
+ * w8-cpuk-3 F1: a 9-10 GB cgroup for SmolLM2-1.7B Q8_0 went from 8192
+ * tokens to 1024, a 2.6-4 GB one from 1024 to 512). */
+static int g_r16_defer;
+
+void weights_gguf_set_r16_defer(int on) { g_r16_defer = on ? 1 : 0; }
+
+#define R16_ROOM_SHARE 0.8
+
+static int r16_wanted(void) { return tn_q8_0_r16_wanted() && !mapped_file_hints_wanted(); }
+
+/* The memory the process may still take; -1 unknown. */
+static long long r16_room(void) {
+    const char *fake = getenv("DAVROS_TEST_FREE_RAM");
+    return fake && *fake ? atoll(fake) : (long long)tn_get_free_ram();
+}
+
+/* Repacks one Q8_0 projection into the 16-row form and drops its tensor's
+ * pages. TN_ERR_OOM leaves the slot as it was. */
+static TernaryError r16_repack(GGUFWeightStore *store, tn_i8 **field, int *type,
+                               const GGUFTensor *t, int n_inner, int d_rows) {
+    const size_t rb = dv_q8_0_r16_bytes(n_inner, d_rows);
+    uint8_t *r16 = (uint8_t *)tn_aligned_alloc(rb, TN_SIMD_ALIGN);
+    if (!r16) return TN_ERR_OOM;
+    dv_q8_0_pack_r16(r16, (const unsigned char *)t->data, n_inner, d_rows);
+    if (store_add(store, r16) != 0) { tn_aligned_free(r16); return TN_ERR_OOM; }
+    release_converted(t);
+    *field = (tn_i8 *)r16;
+    *type = WEIGHT_TYPE_Q8_0_R16;
+    return TN_OK;
+}
+
+/* Records a projection for weights_gguf_r16_realize (the slot stays GGUF
+ * rows meanwhile). */
+static TernaryError r16_defer(GGUFWeightStore *s, tn_i8 **field, int *type, const GGUFTensor *t,
+                              int layer, int n_inner, int d_rows) {
+    if (s->n_r16 == s->cap_r16) {
+        size_t cap = s->cap_r16 ? 2 * s->cap_r16 : 64;
+        R16Deferred *n = (R16Deferred *)realloc(s->r16, cap * sizeof(*n));
+        if (!n) return TN_ERR_OOM;
+        s->r16 = n;
+        s->cap_r16 = cap;
+    }
+    s->r16[s->n_r16++] = (R16Deferred){ field, type, *t, layer, n_inner, d_rows, 0 };
+    return TN_OK;
+}
+
+int weights_gguf_r16_realize(GGUFWeightStore *s, int l0, int l1) {
+    if (!s || !r16_wanted()) return 0;
+    double need = 0.0;
+    for (size_t i = 0; i < s->n_r16; i++) {
+        const R16Deferred *r = &s->r16[i];
+        if (!r->done && r->layer >= l0 && r->layer < l1)
+            need += (double)dv_q8_0_r16_bytes(r->n_inner, r->d_rows);
+    }
+    if (need == 0.0) return 0;
+    const long long room = r16_room();
+    if (room < 0 || need > R16_ROOM_SHARE * (double)room) {
+        printf("[GGUF] Q8_0: GGUF rows kept: the 16-row form needs %.2f GB, more than %.0f%% "
+               "of the %.2f GB the process may take\n", need / 1e9, R16_ROOM_SHARE * 100.0,
+               room < 0 ? 0.0 : (double)room / 1e9);
+        return 0;
+    }
+    const KVStrategyResult kv_rows = select_kv_strategy(&s->r16_cfg, room, &s->r16_mc);
+    const KVStrategyResult kv_r16 =
+        select_kv_strategy(&s->r16_cfg, room - (long long)need, &s->r16_mc);
+    if (kv_rows.strategy != kv_r16.strategy || kv_rows.max_seq_len != kv_r16.max_seq_len) {
+        printf("[GGUF] Q8_0: GGUF rows kept: the 16-row form's %.2f GB would cut the KV cache "
+               "from %d to %d tokens\n", need / 1e9, kv_rows.max_seq_len, kv_r16.max_seq_len);
+        return 0;
+    }
+    int done = 0;
+    for (size_t i = 0; i < s->n_r16; i++) {
+        R16Deferred *r = &s->r16[i];
+        if (r->done || r->layer < l0 || r->layer >= l1) continue;
+        if (r16_repack(s, r->field, r->type, &r->t, r->n_inner, r->d_rows) != TN_OK) break;
+        r->done = 1;
+        done++;
+    }
+    if (done) printf("[GGUF] Q8_0: %d projections repacked for the AVX-512 VNNI kernels\n", done);
+    return done;
 }
 
 /* ── Dequantization helpers ───────────────────────────────────────────────── */
@@ -4194,6 +4316,17 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         /* Zero-copy Q6_K, fused kernel (matmul_q6k.c) — 2026-10-18 */      \
         (field)[l] = (tn_i8 *)_t->data;                                    \
         (type_out)[l] = WEIGHT_TYPE_Q6K;                                    \
+    } else if (_t->type == GGUF_TYPE_Q8_0 && (size_t)(n_inner) % 32 == 0 &&  \
+               (size_t)(d_rows) % 16 == 0 && !_t->owned && r16_wanted()) {    \
+        /* The 16-row form for the AVX-512 VNNI kernels (2026-12-01; see   \
+         * r16_wanted). A Hugging Face buffer (owned) stays as it is: no   \
+         * second copy. GGUF rows until weights_gguf_r16_realize, at the  \
+         * end of the load or (deferred) once the CPU is known to run it. */ \
+        (field)[l] = (tn_i8 *)_t->data;                                    \
+        (type_out)[l] = WEIGHT_TYPE_Q8_0;                                   \
+        TernaryError _re = r16_defer(store, &(field)[l], &(type_out)[l], _t, l, \
+                                     (int)(n_inner), (int)(d_rows));        \
+        if (_re != TN_OK) return _re;                                       \
     } else if ((_t->type == GGUF_TYPE_Q8_0 || _t->type == GGUF_TYPE_Q5_0 || \
                 _t->type == GGUF_TYPE_Q5_1 || _t->type == GGUF_TYPE_Q4_0 || \
                 _t->type == GGUF_TYPE_Q4_1) && (size_t)(n_inner) % 32 == 0) { \
@@ -4530,6 +4663,17 @@ TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
         (void)gguf_find_tensor(hdr, "rope_factors_long.weight");
     }
     TernaryError e = weights_from_gguf_impl(w, cfg, hdr, store_out);
+    /* The realize sizes the KV cache as the load's caller will: from this
+     * model's Config and MoEConfig (every caller reads the same MoEConfig
+     * from hdr before the load). */
+    if (e == TN_OK && *store_out) {
+        (*store_out)->r16_cfg = *cfg;
+        if (moe_config_from_gguf(&(*store_out)->r16_mc, hdr) != TN_OK)
+            moe_config_init_dense(&(*store_out)->r16_mc);
+    }
+    /* The Q8_0 16-row form for every layer, unless the caller defers it
+     * (weights_gguf_set_r16_defer). */
+    if (e == TN_OK && !g_r16_defer) (void)weights_gguf_r16_realize(*store_out, 0, cfg->n_layers);
     g_used = NULL;
     g_used_hdr = NULL;
     if (e == TN_OK) report_unused_tensors(hdr, used);

@@ -17,6 +17,7 @@
 #include "math/matmul_q6k.h"
 #include "math/matmul_kq.h"
 #include "math/q8_0_act.h"
+#include "math/q8_0_r16.h"
 #include "math/matmul_q8_0.h"
 #include "math/matmul_trellis.h"
 #include "core/gguf_reader.h"
@@ -44,8 +45,8 @@ static inline int tn_kq_gguf_type(int wtype) {
 
 /* Bytes of one row of n_inner weights of a WEIGHT_TYPE_* projection, so a
  * caller can step through a stack of matrices (MLA's per-head attn_k_b /
- * attn_v_b); 0 for the types that are not plain rows (Q4_K_X8, Q2_0,
- * ternary, trellis). */
+ * attn_v_b); 0 for the types that are not plain rows (Q4_K_X8, Q8_0_R16,
+ * Q2_0, ternary, trellis). */
 static inline size_t tn_dense_row_bytes(int wtype, int n_inner) {
     const size_t n = (size_t)n_inner;
     switch (wtype) {
@@ -108,6 +109,12 @@ static inline void tn_dense_matmul_dispatch(float *out, const float *x,
         if (tn_q8_0_f32_activations) parallel_matmul_q8_0(out, x, (const uint8_t *)w, n, d, tp);
         else parallel_matmul_q8a(out, x, (const uint8_t *)w, GGUF_TYPE_Q8_0, n, d, tp);
         break;
+    case WEIGHT_TYPE_Q8_0_R16:
+        if (tn_q8_0_f32_activations)
+            parallel_matmul_q8_0_r16_f32(out, x, (const uint8_t *)w, n, d, tp);
+        else
+            parallel_matmul_q8_0_r16(out, x, (const uint8_t *)w, n, d, tp);
+        break;
     case WEIGHT_TYPE_Q5K:
     case WEIGHT_TYPE_Q3K:
     case WEIGHT_TYPE_Q2K:
@@ -123,12 +130,23 @@ static inline void tn_dense_matmul_dispatch(float *out, const float *x,
     }
 }
 
-/* True when three projections over one input are all Q8_0 on the 8-bit
- * activation path, so parallel_matmul_q8a_multi can run them in one
- * dispatch (pass WEIGHT_TYPE_Q8_0 for an unused third). */
+/* True when three projections over one input are all Q8_0, or all
+ * Q8_0_R16, on the 8-bit activation path, so tn_q8_0_multi can run them in
+ * one dispatch (pass t0 again for an unused third). */
 static inline int tn_q8_0_shared_input(int t0, int t1, int t2) {
-    return !tn_q8_0_f32_activations &&
-           t0 == WEIGHT_TYPE_Q8_0 && t1 == WEIGHT_TYPE_Q8_0 && t2 == WEIGHT_TYPE_Q8_0;
+    return !tn_q8_0_f32_activations && (t0 == WEIGHT_TYPE_Q8_0 || t0 == WEIGHT_TYPE_Q8_0_R16) &&
+           t1 == t0 && t2 == t0;
+}
+
+/* The m matrices of type wtype (tn_q8_0_shared_input) over x in one
+ * dispatch, as parallel_matmul_q8a_multi. Returns 0, or -1 (outs
+ * untouched). */
+static inline int tn_q8_0_multi(float *const *outs, const float *x, const tn_i8 *const *ws,
+                                const int *ds, int m, int n, int wtype, ThreadPool *tp) {
+    const uint8_t *const *w8 = (const uint8_t *const *)(const void *)ws;
+    if (wtype == WEIGHT_TYPE_Q8_0_R16)
+        return parallel_matmul_q8_0_r16_multi(outs, x, w8, ds, m, n, tp);
+    return parallel_matmul_q8a_multi(outs, x, w8, ds, m, n, tp);
 }
 
 /* True for weight types that consume pre-quantized Q8K activation blocks
@@ -209,6 +227,9 @@ static inline void tn_dense_matmul_dispatch_batch(float *out, const float *x,
         if (parallel_matmul_q8a_tokens(out, x, (const uint8_t *)w, gt, n, d, n_tokens, tp) == 0)
             return;
     }
+    if (wtype == WEIGHT_TYPE_Q8_0_R16 && !tn_q8_0_f32_activations &&
+        parallel_matmul_q8_0_r16_tokens(out, x, (const uint8_t *)w, n, d, n_tokens, tp) == 0)
+        return;
     if ((wtype == WEIGHT_TYPE_Q5K || wtype == WEIGHT_TYPE_Q3K || wtype == WEIGHT_TYPE_Q2K) &&
         parallel_matmul_kq_tokens(out, x, (const uint8_t *)w, tn_kq_gguf_type(wtype), n, d,
                                   n_tokens, tp) == 0)

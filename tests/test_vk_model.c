@@ -580,7 +580,8 @@ static void part9_batch_invariance(const LoadedModel *M) {
         const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                            w->w1_type[l], w->w2_type[l], w->w3_type[l] };
         for (int i = 0; i < 7; i++)
-            if (t[i] != WEIGHT_TYPE_Q8_0 && t[i] != WEIGHT_TYPE_TRELLIS) {
+            if (t[i] != WEIGHT_TYPE_Q8_0 && t[i] != WEIGHT_TYPE_Q8_0_R16 &&
+                t[i] != WEIGHT_TYPE_TRELLIS) {
                 printf("  (projections not all Q8_0 or trellis) batch invariance skipped\n");
                 return;
             }

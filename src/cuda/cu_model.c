@@ -4,6 +4,7 @@
 #include "cuda/cu_model.h"
 
 #include "backend/q4k_x8.h"
+#include "backend/q8_0_r16.h"
 #include "backend/to_q8_0.h"
 #include "core/gguf_reader.h"
 #include "cuda/cu_compat.h"
@@ -548,7 +549,7 @@ static int map_type(int t) {
     switch (t) {
     case WEIGHT_TYPE_TRELLIS: return CU_WT_TR;
     case WEIGHT_TYPE_F16: case WEIGHT_TYPE_BF16: return CU_WT_F16;   /* BF16 converted at upload */
-    case WEIGHT_TYPE_Q8_0: return CU_WT_Q8_0;
+    case WEIGHT_TYPE_Q8_0: case WEIGHT_TYPE_Q8_0_R16: return CU_WT_Q8_0;
     case WEIGHT_TYPE_Q4K: case WEIGHT_TYPE_Q4K_X8: return CU_WT_Q4K;
     case WEIGHT_TYPE_Q6K: return CU_WT_Q6K;
     default: return -1;
@@ -914,6 +915,7 @@ static int tp_gguf_type(int t) {
  * 1e-2. -1 when the type cannot be sliced so (trellis). */
 static int tp_slice_type(int t, int cols, int c0, int cn) {
     if (t == WEIGHT_TYPE_Q4K_X8) t = WEIGHT_TYPE_Q4K;
+    if (t == WEIGHT_TYPE_Q8_0_R16) t = WEIGHT_TYPE_Q8_0;
     const int blk = tp_block(t);
     if (blk == 0) return -1;
     if (!cols || (c0 % blk == 0 && cn % blk == 0)) return t;
@@ -936,6 +938,12 @@ static void *tp_slice(const void *src, int t, int n, int d, int cols, int j0, in
         dv_q4k_unpack_x8(unx8, (const unsigned char *)src, n, d);
         src = unx8;
         t = WEIGHT_TYPE_Q4K;
+    } else if (t == WEIGHT_TYPE_Q8_0_R16) {   /* back to GGUF Q8_0 rows first */
+        unx8 = (unsigned char *)malloc((size_t)d * tp_row_bytes(WEIGHT_TYPE_Q8_0, n));
+        if (!unx8) return NULL;
+        dv_q8_0_unpack_r16(unx8, (const unsigned char *)src, n, d);
+        src = unx8;
+        t = WEIGHT_TYPE_Q8_0;
     }
     const size_t rb = tp_row_bytes(t, n), sb = tp_row_bytes(ts, cols ? cn : n);
     unsigned char *out = NULL;
@@ -1004,6 +1012,10 @@ static const void *plain_host(const void *src, int t, int wt, int n, int d, unsi
         if (st >= 0) {   /* another 32-element or K-quant type: Q8_0 blocks first */
             conv = (unsigned char *)malloc((size_t)d * nb * 34);
             if (!conv || dv_to_q8_0(conv, src, st, n, d, g_host->dequant) != 0) { free(conv); return NULL; }
+        } else if (t == WEIGHT_TYPE_Q8_0_R16) {   /* back to GGUF rows */
+            conv = (unsigned char *)malloc((size_t)d * nb * 34);
+            if (!conv) return NULL;
+            dv_q8_0_unpack_r16(conv, (const unsigned char *)src, n, d);
         }
         h = (unsigned char *)malloc(bytes);
         if (!h) { free(conv); return NULL; }
@@ -2367,7 +2379,8 @@ const char *cu_tp_supported(const Config *cfg, const TransformerWeights *w, cons
         const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                            w->w1_type[l], w->w2_type[l], w->w3_type[l] };
         for (int i = 0; i < 7; i++)
-            if (tp_block(t[i] == WEIGHT_TYPE_Q4K_X8 ? WEIGHT_TYPE_Q4K : t[i]) == 0)
+            if (tp_block(t[i] == WEIGHT_TYPE_Q4K_X8 ? WEIGHT_TYPE_Q4K
+                         : t[i] == WEIGHT_TYPE_Q8_0_R16 ? WEIGHT_TYPE_Q8_0 : t[i]) == 0)
                 return t[i] == WEIGHT_TYPE_TRELLIS
                            ? "trellis weights do not split over GPUs yet"
                            : "a projection weight type that does not split over GPUs";
