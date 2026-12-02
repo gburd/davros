@@ -112,9 +112,12 @@ size_t cu_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0,
  * without a copy (the largest quantized projection: what is left when no
  * copy fits), each in whole 2 MiB granules, and a granule for each KV
  * allocation's rounding. Never below cu_model_device_bytes less
- * kv_bytes_per_pos's KV. 0 for a bad range. */
+ * kv_bytes_per_pos's KV. host (NULL: none) is cu_model_create_split's
+ * host->layers: those layers' FFN weights are not counted. 0 for a bad
+ * range. */
 size_t cu_model_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                            int l0, int l1, int max_seq, int max_rows);
+                            int l0, int l1, int max_seq, int max_rows,
+                            const unsigned char *host);
 
 /* One step, as DvBackendOps begin/end (backend/backend.h): begin queues it
  * and returns its completion as a pollable fd in *fence_fd (-1: it already

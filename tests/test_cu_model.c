@@ -53,6 +53,15 @@
  *      ranks' counts the drop in free memory, as in part 12); a step with
  *      one rank missing fails (its waits give up) and the next step
  *      gets the same bits as before it.
+ *  14. With a MoE model (DAVROS_TEST_MODEL=Qwen3-0.9B-A0.6B Q4_K_M, which
+ *      the module takes only as the MoE split) in place of 1-13: the
+ *      part with every routed-expert layer's FFN on the host
+ *      (cu_model_create_split) is counted by cu_model_fixed_bytes with its
+ *      host layers, which have no FFN projections (no device needed); with
+ *      a device the part is made without F16 copies, its count plus the
+ *      KV covers it as in part 12, and a 4-row step and a 1-row step
+ *      through its segments call the host once per host layer and return
+ *      finite logits.
  * Parts 1-6 run F32 activations (cu_model_set_q8_activations(0)), so they
  * compare kernels at the CPU reference's precision.
  */
@@ -332,7 +341,8 @@ static void fixed_bytes(CuDev *d, const LoadedModel *M) {
         TEST_ASSERT(p != NULL, "a part without F16 copies");
         if (!p) { printf("  %s\n", err); continue; }
         const MoEConfig *mc = &M->moe_config;
-        size_t want = cu_model_fixed_bytes(&M->config, &M->weights, mc, r0[k], r1[k], 320, 24);
+        size_t want = cu_model_fixed_bytes(&M->config, &M->weights, mc, r0[k], r1[k], 320, 24,
+                                           NULL);
         want += (size_t)2 * 320 * cu_model_kv_bytes_per_pos(&M->config, mc, r0[k], r1[k]);
         snprintf(what, sizeof(what), "layers %d-%d", r0[k], r1[k] - 1);
         check_part_bytes(what, want, cu_model_device_bytes(p), f0 > f1 ? f0 - f1 : 0,
@@ -776,6 +786,84 @@ static void long_steps(CuModel *gm, LoadedModel *M, ThreadPool *tp, const int *s
     printf("  one row at position 300 (split attention): max |logit diff| %.2e of the range\n", e);
     TEST_ASSERT(e <= KV16_MAX_DIFF && argmax(gl, V) == argmax(cl, V), "split attention matches the CPU");
 }
+
+/* Part 14's host side: counts the rows each host layer is handed and
+ * leaves them as they are (the FFN's numbers are test_backend_split's). */
+typedef struct { int n_layers; unsigned long long calls; int bad; } SplitHost;
+
+static int split_host_run(void *ud, int layer, float *x, int n) {
+    SplitHost *h = (SplitHost *)ud;
+    (void)x;
+    if (layer < 0 || layer >= h->n_layers || n < 1) h->bad = 1;
+    h->calls++;
+    return 0;
+}
+
+/* Part 14: the MoE split's part, every routed-expert layer's FFN on the
+ * host. d may be NULL (no device): only the count is checked. */
+static void moe_split(CuDev *d, const LoadedModel *M) {
+    const Config *c = &M->config;
+    const MoEConfig *mc = &M->moe_config;
+    int L = c->n_layers, nh = 0;
+    unsigned char *host = (unsigned char *)calloc((size_t)L, 1);
+    if (!host) return;
+    for (int l = 0; l < L; l++) nh += host[l] = moe_layer_is_moe(mc, l);
+    const char *why = cu_model_supported_split(c, &M->weights, mc, host);
+    if (why) {
+        printf("  (the MoE split on " CU_API ": %s) skipped\n", why);
+        free(host);
+        return;
+    }
+    size_t want = cu_model_fixed_bytes(c, &M->weights, mc, 0, L, 320, 24, host);
+    printf("  MoE split, the FFN of %d of %d layers on the host: %.1f MB counted\n", nh, L,
+           (double)want / 1e6);
+    TEST_ASSERT(want > 0, "the MoE split's part is counted without its host layers' FFN weights");
+    if (!d) {
+        printf("  (no " CU_API " device) the MoE split's part skipped\n");
+        free(host);
+        return;
+    }
+    const char *old = getenv("DAVROS_CU_F16_COPIES_MB");
+    char keep[32] = "", err[256] = "";
+    if (old) snprintf(keep, sizeof(keep), "%s", old);
+    setenv("DAVROS_CU_F16_COPIES_MB", "0", 1);
+    SplitHost sh = { L, 0, 0 };
+    DvHostFfn hf = { host, split_host_run, &sh, NULL, NULL };
+    const size_t f0 = free_now();
+    CuModel *p = cu_model_create_split(d, c, &M->weights, mc, 0, L, 2, 320, 24, &hf, err,
+                                       sizeof(err));
+    const size_t f1 = free_now();
+    TEST_ASSERT(p != NULL, "the MoE split's part is made");
+    if (!p) printf("  %s\n", err);
+    if (p) {
+        want += (size_t)2 * 320 * cu_model_kv_bytes_per_pos(c, mc, 0, L);
+        check_part_bytes("MoE split", want, cu_model_device_bytes(p), f0 > f1 ? f0 - f1 : 0,
+                         cu_model_arena_unused(p));
+        /* One prompt step of 4 rows over two slots, then a decode row. */
+        static const int tk[4] = { 1, 504, 3458, 314 };
+        static const int ps[4] = { 0, 1, 0, 1 }, sl[4] = { 0, 0, 1, 1 };
+        static const unsigned char wt[4] = { 0, 1, 0, 1 };
+        int V = c->vocab_size, fin = 1, ok = 0;
+        float *out = (float *)malloc((size_t)2 * V * sizeof(float));
+        if (out && fwd(p, tk, ps, sl, wt, 4, out) == 0) {
+            for (int i = 0; i < 2 * V; i++) fin &= isfinite(out[i]) != 0;
+            int t = argmax(out, V), pos = 2, slot = 0;
+            unsigned char w1 = 1;
+            ok = fwd(p, &t, &pos, &slot, &w1, 1, out) == 0;
+            for (int i = 0; ok && i < V; i++) fin &= isfinite(out[i]) != 0;
+        }
+        printf("  MoE split steps: host called %llu times (%d host layers, 2 steps)\n", sh.calls,
+               nh);
+        TEST_ASSERT(ok && fin, "the MoE split's part runs a prompt and a decode step");
+        TEST_ASSERT(sh.calls == 2ULL * (unsigned long long)nh && !sh.bad,
+                    "each step hands each host layer's rows to the host once");
+        free(out);
+        cu_model_free(p);
+    }
+    if (old) setenv("DAVROS_CU_F16_COPIES_MB", keep, 1);
+    else unsetenv("DAVROS_CU_F16_COPIES_MB");
+    free(host);
+}
 #endif
 
 int main(void) {
@@ -793,14 +881,27 @@ int main(void) {
     char err[256] = "";
     const char *dv = getenv("DAVROS_CU_DEVICE");
     CuDev *d = cu_dev_open(dv ? atoi(dv) : -1, err, sizeof(err));
-    if (!d) { printf("  (no " CU_API " device: %s) skipped\n", err); TEST_SUMMARY(); }
-    printf("  device: %s, model %s\n", cu_dev_name(d), path);
     cu_set_host(dv_backend_host());
     ThreadPool *tp = threadpool_create(4);
     static LoadedModel M;
+    /* A MoE model takes part 14 alone, whose count needs no device. */
+    if (!d) {
+        int moe = load_gguf_model(&M, path, true, 0, tp, false) == TN_OK && M.moe_config.is_moe;
+        if (moe) moe_split(NULL, &M);
+        printf("  (no " CU_API " device: %s) skipped\n", err);
+        if (M.state) loaded_model_free(&M);
+        threadpool_destroy(tp);
+        TEST_SUMMARY();
+    }
+    printf("  device: %s, model %s\n", cu_dev_name(d), path);
     int loaded = load_gguf_model(&M, path, true, 0, tp, false) == TN_OK;
     TEST_ASSERT(loaded, "load model");
     if (!loaded) { threadpool_destroy(tp); cu_dev_close(d); TEST_SUMMARY(); }
+    if (M.moe_config.is_moe) {
+        moe_split(d, &M);
+        loaded_model_free(&M); threadpool_destroy(tp); cu_dev_close(d);
+        TEST_SUMMARY();
+    }
     const char *why = cu_model_supported(&M.config, &M.weights, &M.moe_config);
     if (!why) (void)cpu_weights(&M);   /* before the upload: it changes a K-quant head */
     if (why) {

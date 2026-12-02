@@ -1215,7 +1215,8 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
                              int max_rows, const TpRank *tp, const DvHostFfn *host, char *err,
                              size_t err_cap);
 static size_t part_layout(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                          int l0, int l1, int max_seq, int max_rows, int rank, int n, size_t *tmp);
+                          int l0, int l1, int max_seq, int max_rows, int rank, int n,
+                          const unsigned char *host, size_t *tmp);
 
 CuModel *cu_model_create(CuDev *d, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                          int l0, int l1, int n_slots, int max_seq, int max_rows, char *err, size_t err_cap) {
@@ -1281,7 +1282,7 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     if (!m->L) FAIL("out of memory");
     size_t tmp_max = 0;   /* wtmp: make_f16_copies sizes it from the copies it made */
     m->arena_cap = part_layout(cfg, w, mc, l0, l1, max_seq, max_rows, m->tp_rank, m->tp_n,
-                               &tmp_max);
+                               host ? host->layers : NULL, &tmp_max);
     if (m->arena_cap == 0) FAIL("a projection weight this module cannot size");
     if (cudaMalloc((void **)&m->arena, m->arena_cap) != cudaSuccess) {
         m->arena = NULL;
@@ -1380,9 +1381,12 @@ static size_t proj_bytes(int i, const void *src, int *t, int n, int d, const TpS
  * part): every piece model_create takes from it, each rounded as
  * dev_take rounds it, in upload_layer's, the head's and alloc_buffers'
  * order; *tmp the dequant scratch (wtmp) at its largest, an allocation of
- * its own. 0 for a bad range or a weight it cannot size. */
+ * its own. host (NULL: none) marks the layers whose FFN the host runs (the
+ * MoE split), which upload only their attention projections. 0 for a bad
+ * range or a weight it cannot size. */
 static size_t part_layout(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                          int l0, int l1, int max_seq, int max_rows, int rank, int n, size_t *tmp) {
+                          int l0, int l1, int max_seq, int max_rows, int rank, int n,
+                          const unsigned char *host, size_t *tmp) {
     *tmp = 0;
     if (!cfg || !w || l0 < 0 || l1 <= l0 || l1 > cfg->n_layers || max_seq < 1 || max_rows < 1 ||
         n < 1 || rank < 0 || rank >= n)
@@ -1404,7 +1408,8 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
         const int nn[7] = { (int)dim, (int)dim, (int)dim, (int)fqd, (int)dim, (int)fhid, (int)dim };
         const int dd[7] = { (int)fqd, (int)fkvd, (int)fkvd, (int)dim, (int)fhid, (int)dim,
                             (int)fhid };
-        for (int i = 0; i < 7; i++) {
+        const int np = host && host[l] ? 4 : 7;
+        for (int i = 0; i < np; i++) {
             int pn, pd, ts = ty[i];
             size_t b = proj_bytes(i, src[i], &ts, nn[i], dd[i], &sh, (int)hd, n, &pn, &pd);
             if (b == 0) return 0;
@@ -1456,14 +1461,20 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
     return total;
 }
 
+/* part_layout's arena and wtmp at their alloc_cost, and a granule for
+ * each KV allocation's rounding (the KV itself is kv_bytes_per_pos's). */
+static size_t fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                          int l0, int l1, int max_seq, int max_rows, int rank, int n,
+                          const unsigned char *host) {
+    size_t tmp = 0;
+    const size_t arena = part_layout(cfg, w, mc, l0, l1, max_seq, max_rows, rank, n, host, &tmp);
+    if (arena == 0) return 0;
+    return alloc_cost(arena) + alloc_cost(tmp) + 2 * CU_ALLOC_GRAIN;
+}
+
 size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                          int l0, int l1, int max_seq, int max_rows, int rank, int n) {
-    size_t tmp = 0;
-    const size_t arena = part_layout(cfg, w, mc, l0, l1, max_seq, max_rows, rank, n, &tmp);
-    if (arena == 0) return 0;
-    /* The arena and wtmp at their alloc_cost, and a granule for each KV
-     * allocation's rounding (the KV itself is kv_bytes_per_pos's). */
-    return alloc_cost(arena) + alloc_cost(tmp) + 2 * CU_ALLOC_GRAIN;
+    return fixed_bytes(cfg, w, mc, l0, l1, max_seq, max_rows, rank, n, NULL);
 }
 
 /* Mirrors cu_model_create: its arena (upload_layer, the head, the RoPE
@@ -1471,8 +1482,9 @@ size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const M
  * largest (no copy at all, which is what a part sized to the last byte
  * gets), as the device takes them. */
 size_t cu_model_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                            int l0, int l1, int max_seq, int max_rows) {
-    return cu_tp_fixed_bytes(cfg, w, mc, l0, l1, max_seq, max_rows, 0, 1);
+                            int l0, int l1, int max_seq, int max_rows,
+                            const unsigned char *host) {
+    return fixed_bytes(cfg, w, mc, l0, l1, max_seq, max_rows, 0, 1, host);
 }
 
 size_t cu_tp_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1, int rank,
