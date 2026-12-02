@@ -37,7 +37,8 @@ static void test_row_score(void) {
     ref_from_logits(lg, 8, 4, ref);
     EvalRowScore r;
     TEST_ASSERT(eval_row_score(lg, 8, ref, 4, &r) == 0, "scores");
-    TEST_ASSERT(r.kl < 1e-6 && r.top1 == 0 && r.gap == 0.0, "same distribution: KL 0, top-1 agrees");
+    TEST_ASSERT(r.kl < 1e-6 && r.top1 == 0 && r.gap == 0.0,
+                "same distribution: KL 0, top-1 agrees");
 
     /* davros prefers id 7 (the reference's second): KL > 0, margin = lp0 - lp1. */
     float lg2[8];
@@ -45,7 +46,8 @@ static void test_row_score(void) {
     lg2[7] = 3.0f;
     TEST_ASSERT(eval_row_score(lg2, 8, ref, 4, &r) == 0, "scores the shifted row");
     TEST_ASSERT(r.top1 == 7 && r.kl > 0.01, "a different top-1 and a positive KL");
-    TEST_ASSERT_FLOAT_EQ(r.gap, (double)ref[0].lp - (double)ref[1].lp, 1e-6, "margin to davros's pick");
+    TEST_ASSERT_FLOAT_EQ(r.gap, (double)ref[0].lp - (double)ref[1].lp, 1e-6,
+                         "margin to davros's pick");
 
     /* The KL over top-k + rest equals the full KL when k covers the vocabulary. */
     EvalTop full[8];
@@ -82,7 +84,8 @@ static void test_stats(void) {
     ev.lim_top1 = 0.9;
     EvalStats st;
     memset(&st, 0, sizeof(st));
-    TEST_ASSERT(!eval_stats_pass(&st, &ev, 1) && !eval_stats_pass(&st, &ev, 0), "no rows does not pass");
+    TEST_ASSERT(!eval_stats_pass(&st, &ev, 1) && !eval_stats_pass(&st, &ev, 0),
+                "no rows does not pass");
     EvalRowScore ok = { 0.001, 3, 0.0 }, off = { 0.04, 4, 0.2 }, far = { 0.06, 4, 0.2 };
     for (int i = 0; i < 9; i++) eval_stats_add(&st, &ok, i);
     eval_stats_add(&st, &off, 9);
@@ -99,7 +102,8 @@ static void test_stats(void) {
     c.lim_mean_kl = 0.02;
     TEST_ASSERT(eval_case_pass(&st, &ev, &c), "a case within its own mean_kl passes");
     eval_stats_add(&st, &far, 11);
-    TEST_ASSERT(!eval_stats_pass(&st, &ev, 0) && !eval_case_pass(&st, &ev, &c), "a case over max_kl fails");
+    TEST_ASSERT(!eval_stats_pass(&st, &ev, 0) && !eval_case_pass(&st, &ev, &c),
+                "a case over max_kl fails");
 }
 
 static const char *write_tmp(const char *name, const char *body) {
@@ -117,8 +121,9 @@ static const char *write_tmp(const char *name, const char *body) {
 static void test_loader(void) {
     EvalVectors ev;
     char err[256];
-    const char *p = write_tmp("ev_ok.json", HDR "[{\"name\":\"a\",\"text\":\"hi\",\"prompt_tokens\":2,"
-                                            "\"tokens\":[1,2,3],\"rows\":[[1,3,-0.1,4,-2.5],[2,5,-0.3]]}]}");
+    const char *p = write_tmp("ev_ok.json",
+                              HDR "[{\"name\":\"a\",\"text\":\"hi\",\"prompt_tokens\":2,"
+                              "\"tokens\":[1,2,3],\"rows\":[[1,3,-0.1,4,-2.5],[2,5,-0.3]]}]}");
     TEST_ASSERT(eval_vectors_load(p, &ev, err, sizeof(err)) == 0, err);
     TEST_ASSERT(ev.n_cases == 1 && ev.cases[0].n_rows == 2 && ev.cases[0].row_pos[1] == 2 &&
                 ev.cases[0].top[2].id == 5 && ev.cases[0].top[3].id == -1, "rows padded to top_k");
@@ -132,11 +137,12 @@ static void test_loader(void) {
                 "the model's head hash is kept");
     eval_vectors_free(&ev);
     p = write_tmp("ev_sha.json", "{\"model_sha256_16MiB\":\"C0B7\"," HDR_KEYS CASE1);
-    TEST_ASSERT(eval_vectors_load(p, &ev, err, sizeof(err)) != 0, "a malformed head hash is refused");
+    TEST_ASSERT(eval_vectors_load(p, &ev, err, sizeof(err)) != 0,
+                "a malformed head hash is refused");
     p = write_tmp("ev_cm.json", HDR "[{\"name\":\"a\",\"text\":\"hi\",\"mean_kl\":0.002,"
                                 "\"prompt_tokens\":2,\"tokens\":[1,2,3],\"rows\":[[1,3,-0.1]]}]}");
-    TEST_ASSERT(eval_vectors_load(p, &ev, err, sizeof(err)) == 0 && ev.cases[0].lim_mean_kl == 0.002,
-                "a case's own mean_kl is read");
+    TEST_ASSERT(eval_vectors_load(p, &ev, err, sizeof(err)) == 0 &&
+                ev.cases[0].lim_mean_kl == 0.002, "a case's own mean_kl is read");
     eval_vectors_free(&ev);
     p = write_tmp("ev_cm.json", HDR "[{\"name\":\"a\",\"text\":\"hi\",\"mean_kl\":0,"
                                 "\"prompt_tokens\":2,\"tokens\":[1,2,3],\"rows\":[[1,3,-0.1]]}]}");
@@ -149,8 +155,8 @@ static void test_loader(void) {
           "\"rows\":[[2,3,-0.1],[1,3,-0.1]]}]}", "rows out of order" },
         { HDR "[{\"name\":\"a\",\"text\":\"hi\",\"prompt_tokens\":2,\"tokens\":[1,2,3],"
           "\"rows\":[[1,3,0.5]]}]}", "a positive log-probability" },
-        { HDR "[{\"name\":\"a\",\"text\":\"hi\",\"messages\":[],\"prompt_tokens\":2,\"tokens\":[1,2,3],"
-          "\"rows\":[[1,3,-0.1]]}]}", "both text and messages" },
+        { HDR "[{\"name\":\"a\",\"text\":\"hi\",\"messages\":[],\"prompt_tokens\":2,"
+          "\"tokens\":[1,2,3],\"rows\":[[1,3,-0.1]]}]}", "both text and messages" },
         { HDR "[{\"name\":\"a\",\"text\":\"hi\",\"prompt_tokens\":2,\"tokens\":[1,2,3],"
           "\"rows\":[[1,3,-0.1,4,-1,5,-2]]}]}", "more alternatives than top_k" },
         { HDR "[{\"name\":\"a\",\"text\":\"hi\",\"reference_bos\":1,\"prompt_tokens\":2,"
@@ -189,14 +195,16 @@ static void test_self_reference(const char *path) {
     c.top = (EvalTop *)malloc((size_t)c.n_rows * K * sizeof(EvalTop));
     M.state->current_pos = 0;
     for (int p = 0; p < c.n_rows; p++) {
-        const float *lg = transformer_forward(toks[p], p, &M.config, &M.weights, M.state, &M.moe_config, tp);
+        const float *lg = transformer_forward(toks[p], p, &M.config, &M.weights, M.state,
+                                              &M.moe_config, tp);
         c.row_pos[p] = p;
         ref_from_logits(lg, vocab, K, c.top + (size_t)p * K);
     }
     EvalStats st;
     TEST_ASSERT(eval_vectors_run_case(&c, K, EVAL_PATH_DECODE, &M.config, &M.weights, M.state,
                                       &M.moe_config, tp, NULL, &st) == TN_OK, "decode path runs");
-    TEST_ASSERT(st.rows == N - 1 && st.agree == N - 1 && st.max_kl < 1e-6, "decode: its own vectors");
+    TEST_ASSERT(st.rows == N - 1 && st.agree == N - 1 && st.max_kl < 1e-6,
+                "decode: its own vectors");
     TEST_ASSERT(eval_vectors_run_case(&c, K, EVAL_PATH_PREFILL, &M.config, &M.weights, M.state,
                                       &M.moe_config, tp, NULL, &st) == TN_OK, "prefill path runs");
     if (st.max_kl >= 1e-4) printf("  prefill max KL %.3g at %d\n", st.max_kl, st.max_kl_pos);
@@ -207,8 +215,10 @@ static void test_self_reference(const char *path) {
     row[0] = row[1];
     row[1] = t;
     TEST_ASSERT(eval_vectors_run_case(&c, K, EVAL_PATH_DECODE, &M.config, &M.weights, M.state,
-                                      &M.moe_config, tp, NULL, &st) == TN_OK, "decode path runs again");
-    TEST_ASSERT(st.agree == N - 2 && st.n_diff == 1 && st.diff_pos[0] == 7, "the swapped row disagrees");
+                                      &M.moe_config, tp, NULL, &st) == TN_OK,
+                "decode path runs again");
+    TEST_ASSERT(st.agree == N - 2 && st.n_diff == 1 && st.diff_pos[0] == 7,
+                "the swapped row disagrees");
     free(c.row_pos);
     free(c.top);
     loaded_model_free(&M);

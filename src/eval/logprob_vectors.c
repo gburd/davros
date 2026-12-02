@@ -66,20 +66,23 @@ static int load_messages(const JsonValue *msgs, EvalCase *c) {
 }
 
 /* One stored row, [pos, id0, lp0, id1, lp1, ...] with at most top_k pairs. */
-static int load_row(const JsonValue *r, int top_k, int vocab, int n_tokens, int *pos, EvalTop *top) {
+static int load_row(const JsonValue *r, int top_k, int vocab, int n_tokens, int *pos,
+                    EvalTop *top) {
     if (r->type != JV_ARR || r->n < 3 || (r->n - 1) % 2 != 0 || (r->n - 1) / 2 > top_k) return -1;
     if (int_of(&r->v[0], pos) != 0 || *pos < 0 || *pos >= n_tokens) return -1;
     for (int j = 0; j < top_k; j++) { top[j].id = -1; top[j].lp = 0.0f; }
     for (int j = 0; j < (r->n - 1) / 2; j++) {
         double lp;
-        if (int_of(&r->v[1 + 2 * j], &top[j].id) != 0 || top[j].id < 0 || top[j].id >= vocab) return -1;
+        if (int_of(&r->v[1 + 2 * j], &top[j].id) != 0 || top[j].id < 0 || top[j].id >= vocab)
+            return -1;
         if (num_of(&r->v[2 + 2 * j], &lp) != 0 || !(lp <= 0.0)) return -1;
         top[j].lp = (float)lp;
     }
     return 0;
 }
 
-static int load_case(const JsonValue *jc, const EvalVectors *ev, EvalCase *c, char *err, size_t es) {
+static int load_case(const JsonValue *jc, const EvalVectors *ev, EvalCase *c, char *err,
+                     size_t es) {
     c->name = str_dup_of(json_value_get(jc, "name"));
     const JsonValue *text = json_value_get(jc, "text"), *msgs = json_value_get(jc, "messages");
     const JsonValue *toks = json_value_get(jc, "tokens"), *rows = json_value_get(jc, "rows");
@@ -88,8 +91,14 @@ static int load_case(const JsonValue *jc, const EvalVectors *ev, EvalCase *c, ch
         snprintf(err, es, "case %s: exactly one of text and messages", c->name);
         return -1;
     }
-    if (text && !(c->text = str_dup_of(text))) { snprintf(err, es, "case %s: text", c->name); return -1; }
-    if (msgs && load_messages(msgs, c) != 0) { snprintf(err, es, "case %s: messages", c->name); return -1; }
+    if (text && !(c->text = str_dup_of(text))) {
+        snprintf(err, es, "case %s: text", c->name);
+        return -1;
+    }
+    if (msgs && load_messages(msgs, c) != 0) {
+        snprintf(err, es, "case %s: messages", c->name);
+        return -1;
+    }
     if (!toks || toks->type != JV_ARR || toks->n < 2 ||
         int_of(json_value_get(jc, "prompt_tokens"), &c->n_prompt) != 0 ||
         c->n_prompt < 1 || c->n_prompt > toks->n) {
@@ -111,11 +120,15 @@ static int load_case(const JsonValue *jc, const EvalVectors *ev, EvalCase *c, ch
     c->tokens = (int *)malloc((size_t)toks->n * sizeof(int));
     if (!c->tokens) return -1;
     for (int i = 0; i < toks->n; i++)
-        if (int_of(&toks->v[i], &c->tokens[i]) != 0 || c->tokens[i] < 0 || c->tokens[i] >= ev->vocab) {
+        if (int_of(&toks->v[i], &c->tokens[i]) != 0 || c->tokens[i] < 0 ||
+            c->tokens[i] >= ev->vocab) {
             snprintf(err, es, "case %s: token %d is not an id below the vocabulary", c->name, i);
             return -1;
         }
-    if (!rows || rows->type != JV_ARR || rows->n < 1) { snprintf(err, es, "case %s: rows", c->name); return -1; }
+    if (!rows || rows->type != JV_ARR || rows->n < 1) {
+        snprintf(err, es, "case %s: rows", c->name);
+        return -1;
+    }
     c->n_rows = rows->n;
     c->row_pos = (int *)malloc((size_t)rows->n * sizeof(int));
     c->top = (EvalTop *)malloc((size_t)rows->n * (size_t)ev->top_k * sizeof(EvalTop));
@@ -281,7 +294,8 @@ void eval_stats_merge(EvalStats *into, const EvalStats *from) {
 int eval_stats_pass(const EvalStats *st, const EvalVectors *ev, int whole) {
     if (st->rows == 0) return 0;
     if (st->max_kl > ev->lim_max_kl) return 0;
-    return !whole || (st->sum_kl / st->rows <= ev->lim_mean_kl && (double)st->agree / st->rows >= ev->lim_top1);
+    return !whole || (st->sum_kl / st->rows <= ev->lim_mean_kl &&
+                      (double)st->agree / st->rows >= ev->lim_top1);
 }
 
 int eval_case_pass(const EvalStats *st, const EvalVectors *ev, const EvalCase *c) {
@@ -303,7 +317,8 @@ static int score_if_row(const EvalCase *c, int top_k, const float *logits, int v
     EvalRowScore r;
     const EvalTop *ref = c->top + (size_t)*next * top_k;
     if (eval_row_score(logits, vocab, ref, top_k, &r) != 0) return -1;
-    DLOG_DEBUG("[eval] {} pos {}: KL {:.5} top-1 {} (reference {})", c->name, pos, r.kl, r.top1, ref[0].id);
+    DLOG_DEBUG("[eval] {} pos {}: KL {:.5} top-1 {} (reference {})", c->name, pos, r.kl, r.top1,
+               ref[0].id);
     eval_stats_add(st, &r, pos);
     (*next)++;
     return 0;
@@ -319,7 +334,8 @@ static TernaryError run_decode(const EvalCase *c, int top_k, const Config *cfg,
         const float *logits = transformer_forward(c->tokens[p], p, cfg, w, s, mc, tp);
         if (!logits) return TN_ERR_INVALID_ARGS;
         if (dist_plan_failed()) return TN_ERR_SOCKET_CREATE;
-        if (score_if_row(c, top_k, logits, cfg->vocab_size, p, &next, st) != 0) return TN_ERR_INVALID_ARGS;
+        if (score_if_row(c, top_k, logits, cfg->vocab_size, p, &next, st) != 0)
+            return TN_ERR_INVALID_ARGS;
     }
     return TN_OK;
 }
@@ -359,8 +375,8 @@ static TernaryError run_prefill(const EvalCase *c, int top_k, const Config *cfg,
         const int m = n - p0 < R ? n - p0 : R;
         e = prefill_pass(c->tokens + p0, p0, m, cfg, w, s, mc, tp, &sb, logits);
         for (int k = 0; e == TN_OK && k < m; k++)
-            if (score_if_row(c, top_k, logits + (size_t)k * cfg->vocab_size, cfg->vocab_size, p0 + k,
-                             &next, st) != 0)
+            if (score_if_row(c, top_k, logits + (size_t)k * cfg->vocab_size, cfg->vocab_size,
+                             p0 + k, &next, st) != 0)
                 e = TN_ERR_INVALID_ARGS;
     }
     spec_batch_scratch_free(&sb);

@@ -278,7 +278,8 @@ grep -q '"completion_tokens":2000' "$TMP/long.out" || fail "the 2000-token compl
 long_request "a 4096-token prompt (echo, logprobs)" prompt_ms "$(python3 -c '
 import json
 ids = [1000 + (i * 7) % 20000 for i in range(4096)]
-print(json.dumps({"prompt": ids, "max_tokens": 1, "echo": True, "logprobs": 1, "temperature": 0}))')"
+print(json.dumps({"prompt": ids, "max_tokens": 1, "echo": True, "logprobs": 1,
+                  "temperature": 0}))')"
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 # The hang watchdog spills the trace too: a forward pass that never ends
 # (DAVROS_TEST_STALL_MS: a marked request's device step sleeps that long)

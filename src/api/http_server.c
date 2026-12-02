@@ -2722,7 +2722,8 @@ static atomic_int g_stall_armed;
 
 static void test_stall_cb(const char *name, void *user) {
     (void)name; (void)user;
-    if (atomic_exchange(&g_stall_armed, 0)) (void)xtc_thrd_sleep_ns((int64_t)g_stall_ms * 1000000LL);
+    if (atomic_exchange(&g_stall_armed, 0))
+        (void)xtc_thrd_sleep_ns((int64_t)g_stall_ms * 1000000LL);
 }
 
 static void api_test_fault_arm_if_marked(const char *body) {
@@ -4458,7 +4459,8 @@ static void guard_main(void *arg) {
     } else if (getenv("DAVROS_TEST_STALL_MS") && atoi(getenv("DAVROS_TEST_STALL_MS")) > 0 &&
                xtc_inject_attach("davros.device.before_run", test_stall_cb, NULL) == XTC_OK) {
         g_stall_ms = atoi(getenv("DAVROS_TEST_STALL_MS"));
-        DLOG_INFO("[API] DAVROS_TEST_STALL_MS={}: a marked request's device step stalls", g_stall_ms);
+        DLOG_INFO("[API] DAVROS_TEST_STALL_MS={}: a marked request's device step stalls",
+                  g_stall_ms);
     } else if (tf && strcmp(tf, "update") == 0 &&
                xtc_inject_attach("davros.update.init", test_crash_cb, NULL) == XTC_OK) {
         DLOG_INFO("[API] DAVROS_TEST_FAULT=update: the update server crashes on every start");

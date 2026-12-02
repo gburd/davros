@@ -101,8 +101,9 @@ static void test_progress(const char *path) {
     m->state->current_pos = 0;
     atomic_store(&progress, 0);
     const long long t1 = (long long)xtc_clock_mono();
-    TEST_ASSERT(emb && inject_vision_into_kv_cache(m->state, &m->config, &m->weights, &m->moe_config,
-                                                   &v, tp, &progress) == 0, "the image tokens run");
+    TEST_ASSERT(emb && inject_vision_into_kv_cache(m->state, &m->config, &m->weights,
+                                                   &m->moe_config, &v, tp, &progress) == 0,
+                "the image tokens run");
     TEST_ASSERT(m->state->current_pos == N_IMG && atomic_load(&progress) >= t1,
                 "inject_vision_into_kv_cache reports progress");
     free(emb);

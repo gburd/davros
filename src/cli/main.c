@@ -1455,8 +1455,8 @@ int main(int argc, char **argv) {
     UpdateInfo update_info;
     memset(&update_info, 0, sizeof(update_info));
     int update_notice = 0;
-    if (!args.watermark_detect && !args.perplexity_file && !args.eval_vectors && !args.imatrix_collect &&
-        !args.embed_text && !args.server_mode &&
+    if (!args.watermark_detect && !args.perplexity_file && !args.eval_vectors &&
+        !args.imatrix_collect && !args.embed_text && !args.server_mode &&
         isatty(fileno(stderr))) {
         UpdateOptions uo;
         args_fill_update_options(&args, &uo);

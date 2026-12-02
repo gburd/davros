@@ -291,7 +291,8 @@ static void hang_progress_test(void) {
     xtc_pid_t eng = admit(&t);
     TestJob *one[1] = { &t };
     wait_all(&eng, one, 1, 10000);
-    TEST_ASSERT(t.done == 1 && t.job.stats.completion_tokens == 1100, "the progressing job finishes");
+    TEST_ASSERT(t.done == 1 && t.job.stats.completion_tokens == 1100,
+                "the progressing job finishes");
     TEST_ASSERT_EQ(atomic_load(&g_hangs), 0, "a job that reports progress is not hung");
     TEST_ASSERT(atomic_load(&SH.hung) == 0, "and /ready stays up");
 
@@ -304,7 +305,8 @@ static void hang_progress_test(void) {
     TEST_ASSERT(t.done == 1, "the stalled job still finishes (the test hook does not exit)");
     TEST_ASSERT_EQ(atomic_load(&g_hangs), 1, "a job that stops reporting trips the watchdog");
     long long ns = (long long)atomic_load(&g_hang_ns);
-    TEST_ASSERT(ns >= 1000000000LL && ns < 1600000000LL, "about step_timeout_s after its last report");
+    TEST_ASSERT(ns >= 1000000000LL && ns < 1600000000LL,
+                "about step_timeout_s after its last report");
     SH.step_timeout_s = 0;
     SH.on_hang = NULL;
     atomic_store(&SH.hung, 0);

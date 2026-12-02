@@ -82,7 +82,8 @@ for fx in "${fixtures[@]}"; do
         n_pass=$((n_pass + 1))
     else
         echo "FAIL $(basename "$fx") (exit $rc)"
-        echo "$out" | sed -n '/^case /,$p' | grep -E 'LIMITS|DIFF|ERROR|Error|^all|RESULT|differs' | head -12
+        echo "$out" | sed -n '/^case /,$p' \
+            | grep -E 'LIMITS|DIFF|ERROR|Error|^all|RESULT|differs' | head -12
         echo "$out" | grep -E '^Error' | head -3
         n_fail=$((n_fail + 1))
     fi

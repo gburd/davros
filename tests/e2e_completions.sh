@@ -140,7 +140,8 @@ kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 
 Q35="${DAVROS_QWEN35_MODEL:-/scratch/davros/models/w7-rev/Ternary-Bonsai-27B-Q2_0.gguf}"
 if [ -f "$Q35" ]; then
-    $BIN --model "$Q35" --port "$PORT" --server --web-ui off --ctx-size 2048 --no-update-check > "$TMP/server3.log" 2>&1 &
+    $BIN --model "$Q35" --port "$PORT" --server --web-ui off --ctx-size 2048 --no-update-check \
+        > "$TMP/server3.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 1200); do
         curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
@@ -148,10 +149,12 @@ if [ -f "$Q35" ]; then
     done
     a='{"prompt":"The capital of France is","max_tokens":12,"temperature":0}'
     post q35a "$a" > /dev/null
-    post q35b '{"prompt":"Once upon a time, in a small village by the sea, there lived","max_tokens":12,"temperature":0}' > /dev/null
+    b='{"prompt":"Once upon a time, in a small village by the sea, there lived",'
+    post q35b "$b"'"max_tokens":12,"temperature":0}' > /dev/null
     post q35c "$a" > /dev/null
-    t1=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["choices"][0]["text"])' "$TMP/q35a.out" 2>/dev/null)
-    t2=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["choices"][0]["text"])' "$TMP/q35c.out" 2>/dev/null)
+    text_of='import json,sys; print(json.load(open(sys.argv[1]))["choices"][0]["text"])'
+    t1=$(python3 -c "$text_of" "$TMP/q35a.out" 2>/dev/null)
+    t2=$(python3 -c "$text_of" "$TMP/q35c.out" 2>/dev/null)
     if [ -n "$t1" ] && [ "$t1" = "$t2" ]; then
         pass "Qwen3.5: the same prompt after another request gets the same text (\"$t1\")"
     else

@@ -696,10 +696,10 @@ static RunResult run_one(uint64_t seed) {
         goto out;
     }
     if (g_watchdog && atomic_load(&g_hangs)) {
-        snprintf(res.why, sizeof(res.why), "I10: %d hangs reported for exclusive jobs that progressed "
-                 "(the last after %.3f s; %d engine%s, kills %d, fenced %d)", atomic_load(&g_hangs),
-                 (double)g_hang_ran_ns / 1e9, g_n_eng, g_n_eng > 1 ? "s" : "", atomic_load(&g_kills_hit),
-                 fake_core_fence_on);
+        snprintf(res.why, sizeof(res.why), "I10: %d hangs reported for exclusive jobs that "
+                 "progressed (the last after %.3f s; %d engine%s, kills %d, fenced %d)",
+                 atomic_load(&g_hangs), (double)g_hang_ran_ns / 1e9, g_n_eng,
+                 g_n_eng > 1 ? "s" : "", atomic_load(&g_kills_hit), fake_core_fence_on);
         goto out;
     }
     if (atomic_load(&fake_core_violations)) {
@@ -785,7 +785,8 @@ int main(int argc, char **argv) {
         if (a.fp != last) distinct++;
         last = a.fp;
     }
-    printf("=== %d seeds passed (I1-I10 hold, replays identical), %d distinct schedules ===\n", n, distinct);
+    printf("=== %d seeds passed (I1-I10 hold, replays identical), %d distinct schedules ===\n", n,
+           distinct);
     printf("  device workers (cpu0, gpu0 threads): %lld jobs\n", g_device_jobs);
     printf("  GPU fence path: %d of %d runs fenced, %lld stages in flight, %lld fence waiters killed\n",
            g_fenced_runs, n, fake_core_fences, g_waiter_kills);

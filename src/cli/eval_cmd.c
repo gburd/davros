@@ -27,7 +27,8 @@ static void emitf(EngineJob *job, const char *fmt, ...) {
  * template as /v1/chat/completions does. Returns 1 when the ids equal the
  * reference's prompt ids, 0 when they differ (*at = first differing index,
  * *n_out = davros's count), -1 when nothing could be rendered. */
-static int tokens_match(const EvalVectorsRun *r, const EvalCase *c, int *at, int *mine, int *n_out) {
+static int tokens_match(const EvalVectorsRun *r, const EvalCase *c, int *at, int *mine,
+                        int *n_out) {
     GenerationParams gp;
     gen_params_default(&gp);
     gp.max_tokens = 1;
@@ -75,7 +76,8 @@ static void check_model_sha(EngineJob *job, const EvalVectorsRun *r, const EvalV
 /* "mean max agree/rows" of one path, or a dash when it did not run. */
 static void stats_cell(char *out, size_t cap, const EvalStats *st, int ran) {
     if (!ran || st->rows == 0) { snprintf(out, cap, "%-27s", "-"); return; }
-    snprintf(out, cap, "%.5f %.5f %3d/%-3d", st->sum_kl / st->rows, st->max_kl, st->agree, st->rows);
+    snprintf(out, cap, "%.5f %.5f %3d/%-3d", st->sum_kl / st->rows, st->max_kl, st->agree,
+             st->rows);
 }
 
 static void emit_row(EngineJob *job, const char *name, const char *tok, const EvalStats *dec,
@@ -112,12 +114,13 @@ static int check_tokens(const EvalVectorsRun *r, const EvalCase *c, char *cell, 
 /* Both paths over case c. Returns 0, 1 when a path failed or fell outside
  * the limits, 130 when cancelled; *pre_ran is 0 when the model has no
  * batched prompt path. */
-static int run_case(EngineJob *job, const EvalVectorsRun *r, const EvalVectors *ev, const EvalCase *c,
-                    EvalStats *dec, EvalStats *pre, int *pre_ran) {
-    TernaryError e = eval_vectors_run_case(c, ev->top_k, EVAL_PATH_DECODE, r->cfg, r->w, r->s, r->mc,
-                                           r->tp, &job->cancel, dec);
-    TernaryError ep = e != TN_OK ? e : eval_vectors_run_case(c, ev->top_k, EVAL_PATH_PREFILL, r->cfg,
-                                                             r->w, r->s, r->mc, r->tp, &job->cancel, pre);
+static int run_case(EngineJob *job, const EvalVectorsRun *r, const EvalVectors *ev,
+                    const EvalCase *c, EvalStats *dec, EvalStats *pre, int *pre_ran) {
+    TernaryError e = eval_vectors_run_case(c, ev->top_k, EVAL_PATH_DECODE, r->cfg, r->w, r->s,
+                                           r->mc, r->tp, &job->cancel, dec);
+    TernaryError ep = e != TN_OK ? e
+                    : eval_vectors_run_case(c, ev->top_k, EVAL_PATH_PREFILL, r->cfg, r->w, r->s,
+                                            r->mc, r->tp, &job->cancel, pre);
     if (engine_job_cancelled(job)) return 130;
     *pre_ran = ep != TN_ERR_UNSUPPORTED;
     if (e != TN_OK || (ep != TN_OK && *pre_ran)) {
@@ -149,11 +152,12 @@ static void eval_job(EngineJob *job, void *arg) {
     if (ev.ctx > 0 && ev.ctx != r->s->max_seq_len)
         emitf(job, "warning: the reference ran with a context of %d, this run %d (pass --ctx-size "
               "%d: LongRoPE models pick their factors by it)\n", ev.ctx, r->s->max_seq_len, ev.ctx);
-    emitf(job, "limits: mean KL <= %g, max KL <= %g (each case), top-1 >= %.0f%% (over all cases)\n",
-          ev.lim_mean_kl, ev.lim_max_kl, ev.lim_top1 * 100.0);
+    emitf(job, "limits: mean KL <= %g, max KL <= %g (each case), top-1 >= %.0f%% "
+          "(over all cases)\n", ev.lim_mean_kl, ev.lim_max_kl, ev.lim_top1 * 100.0);
     for (int i = 0; i < ev.n_cases; i++)
         if (ev.cases[i].lim_mean_kl > 0.0)
-            emitf(job, "limits: case %s mean KL <= %g\n", ev.cases[i].name, ev.cases[i].lim_mean_kl);
+            emitf(job, "limits: case %s mean KL <= %g\n", ev.cases[i].name,
+                  ev.cases[i].lim_mean_kl);
     emitf(job, "%-12s %-8s %-27s   %-27s\n%-12s %-8s %-27s   %-27s\n", "case", "tokens", "decode",
           "prefill", "", "", "KL mean KL max  top-1", "KL mean KL max  top-1");
     EvalStats dec_all, pre_all;
@@ -177,7 +181,8 @@ static void eval_job(EngineJob *job, void *arg) {
         eval_stats_merge(&pre_all, &pre);
     }
     if (r->rc != 130) {
-        int all_ok = eval_stats_pass(&dec_all, &ev, 1) && (!pre_any || eval_stats_pass(&pre_all, &ev, 1));
+        int all_ok = eval_stats_pass(&dec_all, &ev, 1) &&
+                     (!pre_any || eval_stats_pass(&pre_all, &ev, 1));
         bad |= !all_ok;
         emit_row(job, "all", "", &dec_all, &pre_all, pre_any, all_ok);
         if (!pre_any) emitf(job, "prefill: not run (this model has no batched prompt path)\n");
