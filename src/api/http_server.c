@@ -764,7 +764,7 @@ static int handle_config_save(Conn *c, const char *body_start, size_t body_len,
     char *body = copy_body(c, body_start, body_len);
     if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return 500; }
     int status = 500;
-    char *json = atomic_load(&ctx->services_up)   /* gone for good: no 10 s wait */
+    char *json = atomic_load(&ctx->services_up)   /* the subtree is down: no 10 s wait */
                  ? config_writer_save(&ctx->config_writer, body, CONFIG_CALL_NS, &status) : NULL;
     free_body(c);
     if (!json) {
@@ -976,10 +976,10 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             "# HELP davros_engine_restarts_total Times the scheduler was restarted after a crash.\n"
             "# TYPE davros_engine_restarts_total counter\n"
             "davros_engine_restarts_total %d\n"
-            "# HELP davros_services_up 1 while the update checker and config writer run; 0 once more than 10 crashes in a minute stopped them (GET /v1/update and POST /v1/config/defaults then answer 503 until the server restarts).\n"
+            "# HELP davros_services_up 1 while the supervisor of the update checker and config writer runs; 0 while it waits to be restarted (GET /v1/update and POST /v1/config/defaults then answer 503).\n"
             "# TYPE davros_services_up gauge\n"
             "davros_services_up %d\n"
-            "# HELP davros_services_crashes_total Crashes of the update checker and config writer (a fault or an error exit); each is restarted at once while davros_services_up is 1.\n"
+            "# HELP davros_services_crashes_total Crashes of the update checker and config writer (a fault or an error exit); each is restarted after a delay that doubles from 0.1 s to 30 s.\n"
             "# TYPE davros_services_crashes_total counter\n"
             "davros_services_crashes_total %d\n"
             "# HELP davros_loop_stalls_total Server event-loop runs over the 20 ms budget.\n"
@@ -2678,8 +2678,9 @@ static void test_segv_cb(const char *name, void *user) {
 }
 
 /* DAVROS_TEST_FAULT=update: the update server faults in init on every
- * start (contained: its services subtree restarts it until it gives up).
- * For tests/e2e_engine_restart.sh only. */
+ * start (contained: its services subtree restarts it after a delay that
+ * doubles to 30 s, and never gives up). For tests/e2e_engine_restart.sh
+ * only. */
 static void test_crash_cb(const char *name, void *user) {
     (void)name; (void)user;
     *g_bad_ptr = 1;
@@ -4498,14 +4499,24 @@ static void stop_devices(ApiContext *ctx) {
     free_engines(ctx);
 }
 
-/* Restarts of the update and config servers spend this subtree's budget,
- * not the root's (which ends the whole server when used up): ten in a
- * minute, then the subtree stops its servers and exits. It is TEMPORARY:
- * libxtc restarts a child at once, with no backoff, so a server that
- * crashes on every start would spend a restarted subtree's budget again
- * in milliseconds and then the root's. Once it is gone, GET /v1/update and
- * POST /v1/config/defaults answer 503 and generation goes on. */
-#define SERVICES_MAX_RESTARTS 10
+/* The update and config servers restart after a delay that doubles from
+ * 0.1 s to 30 s, back to 0.1 s once one has stayed up a minute (libxtc's
+ * restart backoff, child spec restart_delay_ns). A server that crashes on
+ * every start therefore restarts at most 10 times in a minute (0.1 + 0.2 +
+ * ... + 25.6 s = 51.1 s), then every 30 s, for as long as the process
+ * runs; the other server is not touched. Their restarts spend this
+ * subtree's budget, never the root's (which ends the whole server when
+ * used up). The budget is above what the two servers' backoff can spend,
+ * so a crash loop never stops the subtree; should the subtree itself end,
+ * the root restarts it (TRANSIENT) after 30 s, doubling to 10 minutes, so
+ * it spends at most two of the root's five restarts a minute. While a
+ * server waits for its restart, its route waits for it (GET /v1/update up
+ * to 2 s, POST /v1/config/defaults up to 10 s) and then answers 503. */
+#define SERVICE_RESTART_DELAY_NS     (100LL * 1000 * 1000)
+#define SERVICE_RESTART_DELAY_MAX_NS (30LL * 1000 * 1000 * 1000)
+#define SERVICES_MAX_RESTARTS        25
+#define SERVICES_RESTART_DELAY_NS     (30LL * 1000 * 1000 * 1000)
+#define SERVICES_RESTART_DELAY_MAX_NS (600LL * 1000 * 1000 * 1000)
 
 /* How a supervised child ended, for a log line. */
 static void down_text(const xtc_down_info_t *d, char *buf, size_t cap) {
@@ -4534,9 +4545,10 @@ static void on_service_down(xtc_supervisor_t *sup, const xtc_child_spec_t *spec,
     DLOG_WARN("[services] {} server {}", spec->name, how);
 }
 
-/* The root supervisor's on_child_down: the end of the TEMPORARY "services"
- * child, which nothing restarts. It exits with XTC_E_RESOURCE when its
- * budget runs out. The engine and the listener log their own restarts. */
+/* The root supervisor's on_child_down: the end of the "services" child,
+ * which the root restarts after SERVICES_RESTART_DELAY_NS (services_main
+ * marks it up again). It exits with XTC_E_RESOURCE if its budget runs out.
+ * The engine and the listener log their own restarts. */
 static void on_root_child_down(xtc_supervisor_t *sup, const xtc_child_spec_t *spec,
                                const xtc_down_info_t *d, void *user) {
     (void)sup;
@@ -4556,7 +4568,14 @@ static void on_root_child_down(xtc_supervisor_t *sup, const xtc_child_spec_t *sp
     else
         down_text(d, how, sizeof(how));
     DLOG_ERROR("[services] the update and config servers stopped ({}); GET /v1/update and "
-               "POST /v1/config/defaults answer 503 until the server restarts", how);
+               "POST /v1/config/defaults answer 503 until they restart", how);
+}
+
+/* The "services" child's body: up from here, then the nested supervisor. */
+static void services_main(void *arg) {
+    ApiContext *ctx = (ApiContext *)arg;
+    atomic_store(&ctx->services_up, 1);
+    xtc_sup_child_main(&ctx->svc);
 }
 
 /* The "services" child: a nested supervisor (xtc_sup_child_main) whose
@@ -4574,6 +4593,8 @@ static xtc_child_spec_t services_spec(ApiContext *ctx, xtc_loop_t *loop) {
         k.arg = &ctx->update.child;
         k.policy = XTC_RESTART_TRANSIENT;
         k.sched_class = ctx->cls_background;
+        k.restart_delay_ns = SERVICE_RESTART_DELAY_NS;
+        k.restart_delay_max_ns = SERVICE_RESTART_DELAY_MAX_NS;
         ctx->svc_kids[n++] = k;
     }
     config_writer_prepare(&ctx->config_writer, reg);
@@ -4583,6 +4604,8 @@ static xtc_child_spec_t services_spec(ApiContext *ctx, xtc_loop_t *loop) {
     k.arg = &ctx->config_writer.child;
     k.policy = XTC_RESTART_TRANSIENT;
     k.sched_class = ctx->cls_background;
+    k.restart_delay_ns = SERVICE_RESTART_DELAY_NS;
+    k.restart_delay_max_ns = SERVICE_RESTART_DELAY_MAX_NS;
     ctx->svc_kids[n++] = k;
     xtc_sup_opts_t so = XTC_SUP_OPTS_INIT;
     so.max_restarts = SERVICES_MAX_RESTARTS;
@@ -4591,7 +4614,6 @@ static xtc_child_spec_t services_spec(ApiContext *ctx, xtc_loop_t *loop) {
     so.on_child_down = on_service_down;
     so.on_child_down_user = ctx;
     ctx->svc_opts = so;
-    atomic_store(&ctx->services_up, 1);
     xtc_sup_child_t svc = XTC_SUP_CHILD_INIT;
     svc.opts = &ctx->svc_opts;
     svc.children = ctx->svc_kids;
@@ -4599,9 +4621,11 @@ static xtc_child_spec_t services_spec(ApiContext *ctx, xtc_loop_t *loop) {
     ctx->svc = svc;
     xtc_child_spec_t spec = XTC_CHILD_SPEC_INIT;
     spec.name = "services";
-    spec.fn = xtc_sup_child_main;
-    spec.arg = &ctx->svc;
-    spec.policy = XTC_RESTART_TEMPORARY;
+    spec.fn = services_main;
+    spec.arg = ctx;
+    spec.policy = XTC_RESTART_TRANSIENT;
+    spec.restart_delay_ns = SERVICES_RESTART_DELAY_NS;
+    spec.restart_delay_max_ns = SERVICES_RESTART_DELAY_MAX_NS;
     return spec;
 }
 

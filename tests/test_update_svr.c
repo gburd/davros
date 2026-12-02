@@ -205,8 +205,10 @@ int main(void) {
     ao.sup = &so;
     TEST_ASSERT(xtc_app_create(&ao, &APP) == XTC_OK, "app");
     update_svr_prepare(&U, xtc_app_loop(APP), NULL, xtc_app_registry(APP));
-    /* As the server: a "services" subtree with its own budget (10 a minute)
-     * whose child is the server, named "update". */
+    /* A "services" subtree with its own budget (10 a minute) whose child is
+     * the server, named "update". The server's own subtree also backs its
+     * restarts off (http_server.c services_spec); this one does not, so the
+     * kills below spend its budget at once. */
     static xtc_child_spec_t svc_kid = XTC_CHILD_SPEC_INIT;
     svc_kid.name = svc_kid.reg_name = "update";
     svc_kid.fn = xtc_svr_child_main;

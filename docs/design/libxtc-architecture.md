@@ -382,16 +382,20 @@ flowchart TD
 | `engine` | TRANSIENT | admission FIFO (units, `--queue-size`, `--queue-timeout`), id→job map, slot assignment, KV budget bookkeeping, sticky shutdown flag. The big allocations (RunStates, prefix caches, prompt store, job structs) live in `EngineResources`, created by `main` before the app starts, so they survive a restart. | One owner for every piece of mutable scheduling state replaces four mutexes (`generation_mutex`, `GenQueue`, `CancelState`, `BatchScheduler.mu`). |
 | `listener` | TRANSIENT | listen fd; the count and pids of live request procs, through monitors | Restart re-listens. On shutdown it closes the fd and waits a bounded time for its request procs. |
 | request proc (one per connection) | unsupervised, spawned with `xtc_proc_spawn_monitor` by the listener | conn fd (`xtc_proc_recovery_track_fd`), parsed request; the job struct until ADMIT succeeds | A fault while parsing a request takes down only that connection. |
-| `update` server | TRANSIENT child of the TEMPORARY `services` subtree | `UpdateInfo`, next-check timer, rate limit for "check now" | Replaces `g_mu` + `g_thread` + join on the request path. |
+| `update` server | TRANSIENT child of the TRANSIENT `services` subtree, restarts backed off | `UpdateInfo`, next-check timer, rate limit for "check now" | Replaces `g_mu` + `g_thread` + join on the request path. |
 | gpu-fence waiter | monitored by the engine, re-spawned on first use after it dies | one GPU fence fd at a time | A fiber parked on the fence (`xtc_accel_wait_fence`) wakes the engine the moment the GPU is done, with no thread per step. |
 | `config_writer` | TRANSIENT (`xtc_svr`) | serializes load→change→save of the config file | File I/O runs through `xtc_blocking_run`. |
 
 As built (2026-11-12, keepers replaced 2026-11-18): both services are `xtc_svr_child_main`
 children of a TEMPORARY "services" `xtc_sup_child_main` subtree (libxtc 2.2.0, report 15), so a
-crashing service spends the subtree's budget (10 restarts a minute), never the root's. libxtc
-restarts with no backoff (report 19), which is why the subtree is TEMPORARY: once it gives up,
-`/v1/update` and config saves answer 503 until the server restarts, and `davros_services_up`
-reads 0.
+crashing service spends the subtree's budget, never the root's. Since libxtc 2026.11.29 (report
+19, 21.3) each service restarts after a delay that doubles from 0.1 s to 30 s
+(`restart_delay_ns`, `restart_delay_max_ns`), so one that crashes on every start restarts ten
+times in its first minute and then every 30 s, and the other keeps running. The subtree's budget
+(25 a minute) is above what that can spend; if the subtree ends anyway, the root restarts it
+(TRANSIENT) after 30 s, doubling to 10 minutes. While it is down, `/v1/update` and config saves
+answer 503 and `davros_services_up` reads 0. (Before the backoff the subtree was TEMPORARY: a
+restarted subtree would have spent the root's budget in milliseconds.)
 `g_save_lock` stays: a server killed mid-save holds the kill until its blocking call returns,
 and its successor must not save beside it. The listener counts request procs in an `xtc_gate`.
 
@@ -453,11 +457,12 @@ Why this shape (2026-11-17, the reasoning in one place):
   the engine's watchdog, which dumps the procs and exits 70 for the service manager.
 - **A subtree for the services.** The update and config servers are `xtc_svr_child_main`
   children of a nested supervisor (libxtc 2.2.0, report 15) with its own budget, so a flapping
-  update check never spends the root's. It is TEMPORARY: libxtc restarts with no backoff, and a
-  restarted subtree would burn through the root's budget too. Once it gives up, `/v1/update`
-  and saving defaults answer 503; generation goes on. The subtree's `on_child_down` logs each
-  server exit and the root's logs the give-up; `/metrics` shows `davros_services_up` and
-  `davros_services_crashes_total`.
+  update check never spends the root's. Each service's restarts back off (0.1 s doubling to
+  30 s), and the subtree is TRANSIENT with a 30 s backoff of its own (doubling to 10 minutes),
+  so neither a crash loop nor a subtree that ends takes the services away for good. While they
+  are down, `/v1/update` and saving defaults answer 503; generation goes on. The subtree's
+  `on_child_down` logs each server exit and the root's logs the give-up; `/metrics` shows
+  `davros_services_up` and `davros_services_crashes_total`.
 
 Root intensity: `max_restarts = 5`, `period_ns = 60 s`, set explicitly. When exceeded, the
 root exits, `xtc_app_run` returns, and davros exits non-zero, so an external manager
