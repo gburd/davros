@@ -1692,6 +1692,15 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         record_stream_ffn(m, &m->L[from], from, n);
         from++;
     } else {
+        /* No barrier orders this write of x after the previous step's
+         * reads of it (its copies to hidden_host or into xb): the host's
+         * wait does. The next begin needs the previous end (vk_model.h),
+         * and the caller ends a step only after its fence signalled
+         * (batch_core's stage_collect() after the exported fence fd,
+         * vk_model_forward()'s poll, or vk_submit_wait()), so that step
+         * has finished. Synchronization validation cannot see a wait on an
+         * exported SYNC_FD fence and reports a write-after-read hazard
+         * here; with DAVROS_VK_NO_FENCE_FD=1 the same submits are clean. */
         vk_copy(m->vk, m->meta, 0, m->x, 0, (size_t)n * dim * 4);
         vk_barrier(m->vk);
     }
