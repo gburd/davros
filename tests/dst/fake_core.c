@@ -517,7 +517,10 @@ long long batch_core_started(const BatchCore *bc, int g) { return bc ? bc->grp[g
 long long batch_core_kv_committed(const BatchCore *bc) { return bc ? bc->pool - bc->pool_free : 0; }
 long long batch_core_preemptions(const BatchCore *bc) { return bc ? bc->preemptions : 0; }
 long long batch_core_kv_budget(const BatchCore *bc) { (void)bc; return 0; }
-int batch_core_paged(const MoEConfig *mc, const BatchCoreOptions *opt) { (void)mc; return opt && !opt->n_parts; }
+int batch_core_paged(const MoEConfig *mc, const BatchCoreOptions *opt) {
+    (void)mc;
+    return opt && !opt->n_parts;
+}
 int batch_core_admission(const BatchCore *bc) {
     return bc && bc->reserve ? BATCH_CORE_ADMIT_RESERVE : BATCH_CORE_ADMIT_ESTIMATE;
 }

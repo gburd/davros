@@ -273,7 +273,8 @@ int batch_core_admission(const BatchCore *bc) {
 }
 
 const char *batch_core_admission_refusal(const MoEConfig *mc, const BatchCoreOptions *opt) {
-    if (!opt || opt->admission != BATCH_CORE_ADMIT_ESTIMATE || batch_core_paged(mc, opt)) return NULL;
+    if (!opt || opt->admission != BATCH_CORE_ADMIT_ESTIMATE || batch_core_paged(mc, opt))
+        return NULL;
     if (opt->n_parts) return "--admission estimate: --device parts keep their own KV and cannot be "
                              "preempted; use --admission reserve";
     if (mc && mc->has_mla) return "--admission estimate: MLA models keep contiguous KV per request "

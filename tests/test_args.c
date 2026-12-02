@@ -84,7 +84,8 @@ static void test_max_batched_tokens_and_max_seqs(void) {
     TEST_ASSERT(parse_args(&args, 3, a0) == TN_OK && args.admission == -1, "--admission unset");
     TEST_ASSERT(parse_args(&args, 5, a7) == TN_OK && args.admission == BATCH_CORE_ADMIT_RESERVE,
                 "--admission reserve");
-    TEST_ASSERT_EQ(parse_args(&args, 5, a8), TN_ERR_INVALID_CONFIG, "--admission evict is rejected");
+    TEST_ASSERT_EQ(parse_args(&args, 5, a8), TN_ERR_INVALID_CONFIG,
+                   "--admission evict is rejected");
 }
 
 /* --log-level: info by default, the four names, anything else refused. */

@@ -718,8 +718,9 @@ static RunResult run_one(uint64_t seed) {
     }
     for (int k = 0; reserve && k < g_n_eng; k++)
         if (batch_core_preemptions(E[k].core) != 0) {
-            snprintf(res.why, sizeof(res.why), "I11: engine %d preempted %lld jobs with --admission "
-                     "reserve", k, batch_core_preemptions(E[k].core));
+            snprintf(res.why, sizeof(res.why),
+                     "I11: engine %d preempted %lld jobs with --admission reserve", k,
+                     batch_core_preemptions(E[k].core));
             goto out;
         }
     for (int k = 0; k < g_n_eng; k++)

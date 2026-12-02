@@ -121,7 +121,8 @@ static void *served_model_load(void *ud, const char *path, size_t *bytes, char *
         /* --admission per model: estimate where this model's KV is paged;
          * a model whose slots keep contiguous KV takes reserve only. */
         o.admission = ctx->server_config.admission >= 0 ? ctx->server_config.admission
-                    : batch_core_paged(mc, &o) ? BATCH_CORE_ADMIT_ESTIMATE : BATCH_CORE_ADMIT_RESERVE;
+                    : batch_core_paged(mc, &o) ? BATCH_CORE_ADMIT_ESTIMATE
+                    : BATCH_CORE_ADMIT_RESERVE;
         const char *no = batch_core_admission_refusal(mc, &o);
         if (no) {
             snprintf(why, why_cap, "%s: %s", path, no);
