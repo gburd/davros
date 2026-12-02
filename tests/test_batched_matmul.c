@@ -12,6 +12,7 @@
 #include "core/f16.h"
 #include "math/batched_matmul.h"
 #include "math/gemm_tiled.h"
+#include "math/attn_tile.h"
 #include "threading/thread_pool.h"
 #include "math/parallel_matmul.h"
 #include "math/matmul_f16.h"
@@ -356,6 +357,48 @@ static void test_tiled_gemm_same_bits(void) {
     if (tp) threadpool_destroy(tp);
 }
 
+/* The attention tiles (math/attn_tile.h, 2026-12-02): every score equals
+ * tn_vec_dot * scale and every output the per-key tn_vec_saxpy loop, bit
+ * for bit, at head_dim 64, 128, 80 and 16 (the generic offsets, a last
+ * column piece of 16), with key counts off 16 and query counts off the
+ * value tile's 6. Scores of zero vectors check the row dot's -0 to +0. */
+static void test_attn_tiles_same_bits(void) {
+    static const int hds[4] = { 64, 128, 80, 16 };
+    enum { NQ = 13, NK = 37 };
+    if (!tn_attn_tile_ok(64)) {
+        printf("  (no attention tiles here) skipped\n");
+        return;
+    }
+    TEST_ASSERT(!tn_attn_tile_ok(72), "head_dim 72 (not a multiple of 16) has no tile");
+    int ok_s = 1, ok_v = 1;
+    for (int c = 0; c < 4; c++) {
+        const int hd = hds[c];
+        static float Q[NQ * 128], K[NK * 128], V[NK * 128], S[NQ * 48], O[NQ * 128], R[128];
+        fill_floats(Q, NQ * hd, 77u + (unsigned)hd);
+        fill_floats(K, NK * hd, 78u + (unsigned)hd);
+        fill_floats(V, NK * hd, 79u + (unsigned)hd);
+        memset(Q + 3 * hd, 0, (size_t)hd * sizeof(float));   /* query 3: -0 * x sums */
+        for (int i = 0; i < hd; i++) K[5 * hd + i] = -0.0f;
+        tn_attn_tile_scores(S, 48, Q, NQ, K, NK, hd, 0.125f);
+        for (int q = 0; q < NQ; q++)
+            for (int j = 0; j < NK; j++) {
+                const float want = tn_vec_dot(Q + q * hd, K + j * hd, hd) * 0.125f;
+                if (memcmp(&want, &S[q * 48 + j], sizeof want) != 0) ok_s = 0;
+            }
+        fill_floats(O, NQ * hd, 80u + (unsigned)hd);
+        float O0[NQ * 128];
+        memcpy(O0, O, sizeof(O0));
+        tn_attn_tile_values(O, (size_t)hd, S, 48, NQ, V, NK, hd);
+        for (int q = 0; q < NQ; q++) {
+            memcpy(R, O0 + q * hd, (size_t)hd * sizeof(float));
+            for (int j = 0; j < NK; j++) tn_vec_saxpy(R, S[q * 48 + j], V + j * hd, hd);
+            if (memcmp(R, O + q * hd, (size_t)hd * sizeof(float)) != 0) ok_v = 0;
+        }
+    }
+    TEST_ASSERT(ok_s, "attention score tile == tn_vec_dot * scale (bits)");
+    TEST_ASSERT(ok_v, "attention value tile == tn_vec_saxpy per key in order (bits)");
+}
+
 int main(void) {
     /* The 2026-09-24 SIMD rewrite of the batched kernels routes their
      * per-token dot products through tn_vec_dot (math/simd_dispatch.h), a
@@ -372,5 +415,6 @@ int main(void) {
     RUN_TEST(test_i4_batch_matches_single);
     RUN_TEST(test_batch_single_token_edge_case);
     RUN_TEST(test_tiled_gemm_same_bits);
+    RUN_TEST(test_attn_tiles_same_bits);
     TEST_SUMMARY();
 }

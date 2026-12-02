@@ -1,0 +1,77 @@
+/*
+ * attn_tile.c: the entry points of the attention tiles (math/attn_tile.h).
+ * Built at the baseline ISA with the dispatch macros (as gemm_tiled.c), so
+ * the portable dist build checks which tn_vec_dot runs before any AVX-512
+ * instruction does.
+ */
+#include "math/attn_tile.h"
+#include "math/simd_dispatch.h"
+
+/* The portable dist build compiles this file at the baseline ISA and
+ * defines TN_FORCE_DISPATCH_ALL, so the AVX-512 form below is present;
+ * tn_vec_dot, chosen at run time by CPUID, decides whether it runs. This
+ * file has no intrinsics, so the macro cannot make the compiler emit AVX
+ * here. */
+#ifdef TN_FORCE_DISPATCH_ALL
+#undef  TN_HAS_AVX2
+#define TN_HAS_AVX2 1
+#undef  TN_HAS_AVX512
+#define TN_HAS_AVX512 1
+#endif
+
+#if TN_HAS_AVX512
+extern float vec_dot_avx512(const float *a, const float *b, int n);
+extern void vec_saxpy_avx512(float *out, float scale, const float *v, int n);
+#endif
+#if TN_HAS_AVX2
+extern float vec_dot_avx2(const float *a, const float *b, int n);
+extern void vec_saxpy_avx2(float *out, float scale, const float *v, int n);
+#endif
+
+/* Which tile form mirrors the dot and saxpy simd_dispatch chose. */
+enum { AT_NONE, AT_AVX2, AT_AVX512 };
+static int at_form(void) {
+#if TN_HAS_AVX512
+    if (tn_vec_dot == vec_dot_avx512 && tn_vec_saxpy == vec_saxpy_avx512) return AT_AVX512;
+#endif
+#if TN_HAS_AVX2
+    if (tn_vec_dot == vec_dot_avx2 && tn_vec_saxpy == vec_saxpy_avx2) return AT_AVX2;
+#endif
+    return AT_NONE;
+}
+
+int tn_attn_tile_ok(int hd) {
+    return hd > 0 && hd % 16 == 0 && at_form() != AT_NONE;
+}
+
+void tn_attn_tile_scores(float *S, size_t ld, const float *Q, int nq, const float *K, int nk,
+                         int hd, float scale) {
+    switch (at_form()) {
+#if TN_HAS_AVX512
+    case AT_AVX512: tn_attn_scores_avx512(S, ld, Q, nq, K, nk, hd, scale); break;
+#endif
+#if TN_HAS_AVX2
+    case AT_AVX2: tn_attn_scores_avx2(S, ld, Q, nq, K, nk, hd, scale); break;
+#endif
+    default: break;
+    }
+#if !TN_HAS_AVX2 && !TN_HAS_AVX512
+    (void)S; (void)ld; (void)Q; (void)nq; (void)K; (void)nk; (void)hd; (void)scale;
+#endif
+}
+
+void tn_attn_tile_values(float *O, size_t o_ld, const float *P, size_t p_ld, int nq,
+                         const float *V, int nk, int hd) {
+    switch (at_form()) {
+#if TN_HAS_AVX512
+    case AT_AVX512: tn_attn_values_avx512(O, o_ld, P, p_ld, nq, V, nk, hd); break;
+#endif
+#if TN_HAS_AVX2
+    case AT_AVX2: tn_attn_values_avx2(O, o_ld, P, p_ld, nq, V, nk, hd); break;
+#endif
+    default: break;
+    }
+#if !TN_HAS_AVX2 && !TN_HAS_AVX512
+    (void)O; (void)o_ld; (void)P; (void)p_ld; (void)nq; (void)V; (void)nk; (void)hd;
+#endif
+}

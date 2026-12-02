@@ -245,6 +245,37 @@
   p(yes) of the last token; mean pooling and a missing softmax planted each fail it);
   e2e_encoders 27/27 with Qwen3-Reranker-0.6B F32 (order and usage equal llama.cpp 7d7f028,
   scores 1.06e-6 from transformers 5.5 fp32, llama.cpp 1.2e-4 away); F16 2.9e-6, Q8_0 8.7e-3.
+### 2026-12-02: tiled CPU prompt attention with the row path's bits (wip/w8-cpuk, ROADMAP 3.2)
+
+- What: the rows read phase (`attention_forward_rows`, transformer/attention.c) runs
+  `rows_read_tiled` when the step's KV is F32, no row's window has wrapped and the tiles run
+  (`tn_attn_tile_ok`: tn_vec_dot is vec_dot_avx512 or vec_dot_avx2, head_dim a multiple of
+  16). An item is a
+  block of up to 64 consecutive rows of one sequence (score rows in 512 KiB) and one KV group
+  (or one head, when blocks x KV heads are fewer than two per thread); it scores all its query
+  vectors with `tn_attn_tile_scores` (16 keys at once: 16 FMA chains, then
+  `_mm512_reduce_add_ps`'s halving tree for the 16 by shuffles, + 0.0f as vec_dot_avx512's
+  unused 8-lane step adds, * scale), runs tn_softmax per row over its own keys, and sums the
+  values with `tn_attn_tile_values` (6 queries x 64 columns in registers over 64 keys, the
+  same fmadd(p, v, out) per key as vec_saxpy_avx512) for the keys every row sees, then
+  tn_vec_saxpy per key for the block's own diagonal. The AVX2 tiles do the same with 8 keys
+  (vec_dot_avx2's 128-bit fold and two hadds) and 6 queries x 16 columns.
+  math/attn_tile{,_avx2,_avx512}.c, built like gemm_tiled (dispatch defines; the kernel TUs in
+  AVX2_TUS and AVX512_TUS).
+- Why: rows_one_head read a head's whole K and V once per row and reduced every score on its
+  own; attention was 67% of a 4096-token SmolLM2-1.7B prefill on a Xeon (10.9 of 16.2 s), and
+  w7-eval's frontier found prefill at half llama.cpp's rate by 16k tokens.
+- Bits: test_batched_matmul test_attn_tiles_same_bits (head_dim 64/128/80/16, -0 inputs),
+  test_forward_batch test_tiled_rows_match_one_row (80 rows of three sequences in one step ==
+  the rows one per step, unpooled, 2 and 5 threads); /scratch/davros/w8-cpuk/probe/reduce_tree.c
+  checked the reduction tree for gcc and clang at -O2/-O3.
+- Not covered: NEON and scalar builds keep rows_one_head (no tiles written for them); --kv-type
+  i8/i4, wrapped sliding windows, MLA, Qwen3-MoE
+  (QK-norm) and Qwen3.5 attention keep their own read phases.
+- Affected: include/math/attn_tile.h, src/math/attn_tile.c, src/math/attn_tile_avx512.c,
+  src/transformer/attention.c, Makefile, CMakeLists.txt, tests/test_batched_matmul.c,
+  tests/test_forward_batch.c.
+
 ### 2026-12-02: shared-decode VNNI Q4_K multi dot (wip/w8-cpuk, ROADMAP 3.1)
 
 - What: `dot_q4k_row_q8k_vnni_multi` (math/matmul_q4k.c): one Q4_K row against up to 8

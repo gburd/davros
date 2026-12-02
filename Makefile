@@ -511,11 +511,11 @@ build/math/ternary_matmul_packed_vnni256.o: src/math/ternary_matmul_packed_vnni2
 # AVX-512 flags. These flags are additive and harmless under -march=native.
 AVX2_TUS := math/ternary_matmul_avx2 math/ternary_matmul_packed_avx2 \
             math/elementwise_avx2 math/rmsnorm_avx2 math/softmax_avx2 \
-            core/unpack_avx2 math/kvq4_avx2 math/gemm_tiled_avx2
+            core/unpack_avx2 math/kvq4_avx2 math/gemm_tiled_avx2 math/attn_tile_avx2
 AVX2_OBJS := $(addprefix build/,$(addsuffix .o,$(AVX2_TUS)))
 
 AVX512_TUS := math/ternary_matmul_packed_avx512 math/ternary_matmul_lut_avx512bw \
-              math/elementwise_avx512 math/gemm_tiled_avx512 \
+              math/elementwise_avx512 math/gemm_tiled_avx512 math/attn_tile_avx512 \
               math/rmsnorm_avx512 math/softmax_avx512 math/kvq4_avx512
 AVX512_OBJS := $(addprefix build/,$(addsuffix .o,$(AVX512_TUS)))
 
@@ -609,6 +609,11 @@ build/math/cpu_features.o: src/math/cpu_features.c
 # The tiled GEMM picks its AVX2 or AVX-512 tile (their own TUs, above) by
 # which tn_vec_dot simd_dispatch chose, from the same macros.
 build/math/gemm_tiled.o: src/math/gemm_tiled.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(DISPATCH_DEFS) -c -o $@ $<
+
+# The attention tiles' entry points check for their AVX-512 forms the same way.
+build/math/attn_tile.o: src/math/attn_tile.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DISPATCH_DEFS) -c -o $@ $<
 

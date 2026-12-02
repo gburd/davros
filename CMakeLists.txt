@@ -350,6 +350,9 @@ set(MATH_SOURCES
     src/math/gemm_tiled_avx2.c
     src/math/gemm_tiled_avx512.c
     src/math/gemm_tiled_neon.c
+    src/math/attn_tile.c
+    src/math/attn_tile_avx2.c
+    src/math/attn_tile_avx512.c
     src/math/batched_matmul_classifier.c
     src/math/lora_matmul.c
 )
@@ -870,10 +873,11 @@ if(DAVROS_DIST AND NOT MSVC)
     set(DAVROS_AVX2_SRCS
         src/math/ternary_matmul_avx2.c src/math/ternary_matmul_packed_avx2.c
         src/math/elementwise_avx2.c src/math/rmsnorm_avx2.c src/math/softmax_avx2.c
-        src/core/unpack_avx2.c src/math/kvq4_avx2.c src/math/gemm_tiled_avx2.c)
+        src/core/unpack_avx2.c src/math/kvq4_avx2.c src/math/gemm_tiled_avx2.c
+        src/math/attn_tile_avx2.c)
     set(DAVROS_AVX512_SRCS
         src/math/ternary_matmul_packed_avx512.c src/math/ternary_matmul_lut_avx512bw.c
-        src/math/elementwise_avx512.c src/math/gemm_tiled_avx512.c
+        src/math/elementwise_avx512.c src/math/gemm_tiled_avx512.c src/math/attn_tile_avx512.c
         src/math/rmsnorm_avx512.c src/math/softmax_avx512.c src/math/kvq4_avx512.c)
     set_source_files_properties(${DAVROS_AVX2_SRCS} PROPERTIES
         COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
@@ -889,6 +893,7 @@ if(DAVROS_DIST AND NOT MSVC)
     set_source_files_properties(src/math/ternary_matmul_packed_avx_vnni.c PROPERTIES
         COMPILE_OPTIONS "-mavxvnni")
     set_source_files_properties(src/math/simd_dispatch.c src/core/calibration.c src/math/gemm_tiled.c
+        src/math/attn_tile.c
         src/math/cpu_features.c PROPERTIES
         COMPILE_DEFINITIONS "TN_FORCE_DISPATCH_ALL")
     target_link_options(davros PRIVATE -static-libstdc++ -static-libgcc)

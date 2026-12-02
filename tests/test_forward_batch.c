@@ -83,15 +83,19 @@ static void fill_ones(float *buf, int count) {
 #define D_VOCAB 8
 #define D_SEQ 16
 
-static void build_dense_ternary_model(Config *cfg, TransformerWeights *w) {
+/* The dense fixture at a given shape (dim, heads, KV heads, positions);
+ * hidden is 2 * dim. */
+typedef struct { int dim, heads, kv_heads, seq; } DenseShape;
+
+static void build_dense_ternary_model_shape(Config *cfg, TransformerWeights *w, DenseShape sh) {
     memset(cfg, 0, sizeof(*cfg));
-    cfg->dim = D_DIM;
-    cfg->hidden_dim = D_HIDDEN;
+    cfg->dim = sh.dim;
+    cfg->hidden_dim = 2 * sh.dim;
     cfg->n_layers = D_LAYERS;
-    cfg->n_heads = D_HEADS;
-    cfg->n_kv_heads = D_KV_HEADS;
+    cfg->n_heads = sh.heads;
+    cfg->n_kv_heads = sh.kv_heads;
     cfg->vocab_size = D_VOCAB;
-    cfg->seq_len = D_SEQ;
+    cfg->seq_len = sh.seq;
     cfg->rms_norm_eps = 1e-5f;
     cfg->rope_freq_scale = 1.0f;
     cfg->rope_theta = 10000.0f;
@@ -103,37 +107,41 @@ static void build_dense_ternary_model(Config *cfg, TransformerWeights *w) {
 
     int kv_dim = config_kv_dim(cfg);
 
-    w->token_embedding_table = (tn_u16 *)calloc((size_t)D_VOCAB * D_DIM, sizeof(tn_u16));
-    fill_pattern_bf16(w->token_embedding_table, (size_t)D_VOCAB * D_DIM, 1);
+    w->token_embedding_table = (tn_u16 *)calloc((size_t)D_VOCAB * cfg->dim, sizeof(tn_u16));
+    fill_pattern_bf16(w->token_embedding_table, (size_t)D_VOCAB * cfg->dim, 1);
 
     for (int l = 0; l < D_LAYERS; l++) {
-        w->wq[l] = (tn_i8 *)make_packed_ternary(D_DIM, D_DIM, 100 + l);
+        w->wq[l] = (tn_i8 *)make_packed_ternary(cfg->dim, cfg->dim, 100 + l);
         w->sq[l] = 1.0f;
-        w->wk[l] = (tn_i8 *)make_packed_ternary(kv_dim, D_DIM, 200 + l);
+        w->wk[l] = (tn_i8 *)make_packed_ternary(kv_dim, cfg->dim, 200 + l);
         w->sk[l] = 1.0f;
-        w->wv[l] = (tn_i8 *)make_packed_ternary(kv_dim, D_DIM, 300 + l);
+        w->wv[l] = (tn_i8 *)make_packed_ternary(kv_dim, cfg->dim, 300 + l);
         w->sv[l] = 1.0f;
-        w->wo[l] = (tn_i8 *)make_packed_ternary(D_DIM, D_DIM, 400 + l);
+        w->wo[l] = (tn_i8 *)make_packed_ternary(cfg->dim, cfg->dim, 400 + l);
         w->so[l] = 1.0f;
 
-        w->w1[l] = (tn_i8 *)make_packed_ternary(D_HIDDEN, D_DIM, 500 + l);
+        w->w1[l] = (tn_i8 *)make_packed_ternary(cfg->hidden_dim, cfg->dim, 500 + l);
         w->s1[l] = 1.0f;
-        w->w3[l] = (tn_i8 *)make_packed_ternary(D_HIDDEN, D_DIM, 600 + l);
+        w->w3[l] = (tn_i8 *)make_packed_ternary(cfg->hidden_dim, cfg->dim, 600 + l);
         w->s3[l] = 1.0f;
-        w->w2[l] = (tn_i8 *)make_packed_ternary(D_DIM, D_HIDDEN, 700 + l);
+        w->w2[l] = (tn_i8 *)make_packed_ternary(cfg->dim, cfg->hidden_dim, 700 + l);
         w->s2[l] = 1.0f;
 
-        w->rms_att_weight[l] = (float *)malloc(D_DIM * sizeof(float));
-        fill_ones(w->rms_att_weight[l], D_DIM);
-        w->rms_ffn_weight[l] = (float *)malloc(D_DIM * sizeof(float));
-        fill_ones(w->rms_ffn_weight[l], D_DIM);
+        w->rms_att_weight[l] = (float *)malloc((size_t)cfg->dim * sizeof(float));
+        fill_ones(w->rms_att_weight[l], cfg->dim);
+        w->rms_ffn_weight[l] = (float *)malloc((size_t)cfg->dim * sizeof(float));
+        fill_ones(w->rms_ffn_weight[l], cfg->dim);
     }
 
-    w->rms_final_weight = (float *)malloc(D_DIM * sizeof(float));
-    fill_ones(w->rms_final_weight, D_DIM);
+    w->rms_final_weight = (float *)malloc((size_t)cfg->dim * sizeof(float));
+    fill_ones(w->rms_final_weight, cfg->dim);
 
-    w->wcls = (tn_u16 *)calloc((size_t)D_VOCAB * D_DIM, sizeof(tn_u16));
-    fill_pattern_bf16(w->wcls, (size_t)D_VOCAB * D_DIM, 99);
+    w->wcls = (tn_u16 *)calloc((size_t)D_VOCAB * cfg->dim, sizeof(tn_u16));
+    fill_pattern_bf16(w->wcls, (size_t)D_VOCAB * cfg->dim, 99);
+}
+
+static void build_dense_ternary_model(Config *cfg, TransformerWeights *w) {
+    build_dense_ternary_model_shape(cfg, w, (DenseShape){ D_DIM, D_HEADS, D_KV_HEADS, D_SEQ });
 }
 
 static void free_dense_ternary_model(TransformerWeights *w) {
@@ -387,6 +395,102 @@ static void test_forward_multi_matches_sequential(void) {
                 == TN_ERR_INVALID_ARGS, "position past the context refused");
     spec_batch_scratch_free(&sb);
     for (int i = 0; i < 3; i++) { run_state_free(&ref[i]); run_state_free(&mul[i]); }
+    free_dense_ternary_model(&w);
+}
+
+/* The tiled read phase (2026-12-02): a step of prompt rows reads each K and
+ * V row once for a block of rows, and must give each row the bits it gets
+ * alone. GQA shape (8 heads on 2 KV heads, head_dim 16): A prefills 70
+ * rows after a 30-token history (blocks of 64 and 6), B one decode row, C
+ * 9 rows from 0; unpooled, on a 2-thread pool (a KV group per item) and on
+ * a 5-thread one (8 items are too few: a head per item); and A's KV paged
+ * through blocks out of order. A score scaled
+ * twice, a row reading a later row's key, or a block's rows written to
+ * another block's outputs change the logits. */
+static void test_tiled_rows_match_one_row(void) {
+    tn_simd_init();
+    enum { NA = 70, HA = 30, NC = 9, NR = NA + 1 + NC };
+    Config cfg;
+    TransformerWeights w;
+    build_dense_ternary_model_shape(&cfg, &w, (DenseShape){ 128, 8, 2, 128 });
+    RunState ref[3], mul[3], one[3];
+    RunState *all[3] = { ref, mul, one };
+    for (int a = 0; a < 3; a++)
+        for (int i = 0; i < 3; i++) {
+            run_state_alloc(&all[a][i], &cfg, cfg.seq_len);
+            sw_init(&all[a][i].sw, cfg.seq_len, 0);
+        }
+    for (int a = 0; a < 3; a++) {
+        for (int p = 0; p < HA; p++)
+            transformer_forward((p * 5 + 1) % D_VOCAB, p, &cfg, &w, &all[a][0], NULL, NULL);
+        transformer_forward(3, 0, &cfg, &w, &all[a][1], NULL, NULL);
+    }
+    int tokens[NR], pos[NR];
+    RunState *st[NR], *st1[NR];
+    for (int k = 0; k < NR; k++) {
+        const int seq = k < NA ? 0 : k == NA ? 1 : 2;
+        tokens[k] = (k * 3 + 2) % D_VOCAB;
+        pos[k] = seq == 0 ? HA + k : seq == 1 ? 1 : k - NA - 1;
+        st[k] = &mul[seq];
+        st1[k] = &one[seq];
+    }
+    /* The single-token path (attn_one_head, not the rows path) as the
+     * reference within TOL: the ternary projections round differently. */
+    static float want[NR][D_VOCAB], got[NR][D_VOCAB], got1[NR][D_VOCAB];
+    for (int k = 0; k < NR; k++)
+        memcpy(want[k], transformer_forward(tokens[k], pos[k], &cfg, &w,
+                                            &ref[st[k] - mul], NULL, NULL), sizeof(want[k]));
+    SpecBatchScratch sb;
+    TEST_ASSERT(spec_batch_scratch_alloc(&sb, &cfg, NR) == TN_OK, "scratch for 80 rows");
+    /* Paged: A's KV through a table of 8-position blocks out of order, so
+     * the read phase's runs of rows end at block edges. */
+    KvPool pool;
+    TEST_ASSERT(kv_pool_create(&pool, &cfg, &(KvPoolSpec){ 0, 16, 8, KV_TYPE_F32, NULL }) == TN_OK,
+                "pool of 16 blocks of 8");
+    static const int tab[16] = { 9, 2, 14, 0, 7, 11, 3, 15, 5, 12, 1, 8, 13, 4, 10, 6 };
+    RunState pg;
+    run_state_alloc_ex(&pg, &cfg, cfg.seq_len, true);
+    sw_init(&pg.sw, cfg.seq_len, 0);
+    kv_pool_attach(&pool, &pg, tab);
+    for (int p = 0; p < HA; p++)
+        transformer_forward((p * 5 + 1) % D_VOCAB, p, &cfg, &w, &pg, NULL, NULL);
+    RunState *stp[NR];
+    for (int k = 0; k < NR; k++) stp[k] = st[k] == &mul[0] ? &pg : st[k];
+    static float gotp[NR][D_VOCAB];
+    TEST_ASSERT(transformer_forward_multi(tokens, pos, stp, NR, &cfg, &w, &sb, NULL, NULL,
+                                          (float *)gotp) == TN_OK, "paged 80-row step");
+    ThreadPool *pools[3] = { NULL, threadpool_create(2), threadpool_create(5) };
+    static const char *const what[3] = {
+        "80 rows in one step == the rows one per step (bits)",
+        "80 rows in one step == the rows one per step (bits; 2-thread pool)",
+        "80 rows in one step == the rows one per step (bits; 5 threads, a head per item)" };
+    const int min_ctx0 = attn_parallel_min_ctx_get();
+    for (int pass = 0; pass < 3; pass++) {
+        ThreadPool *tp = pools[pass];
+        if (pass) attn_parallel_min_ctx_set(1);
+        int ok = transformer_forward_multi(tokens, pos, st, NR, &cfg, &w, &sb, NULL, tp,
+                                           (float *)got) == TN_OK;
+        for (int k = 0; k < NR; k++)
+            ok &= transformer_forward_multi(&tokens[k], &pos[k], &st1[k], 1, &cfg, &w, &sb, NULL,
+                                            tp, got1[k]) == TN_OK;
+        TEST_ASSERT(ok && memcmp(got, got1, sizeof(got)) == 0, what[pass]);
+        int near = 1;
+        for (int k = 0; k < NR; k++)
+            for (int i = 0; i < D_VOCAB; i++)
+                if (fabsf(want[k][i] - got[k][i]) > TOL) near = 0;
+        TEST_ASSERT(near, "each of the 80 rows equals its single-token forward");
+        if (pass == 0)
+            TEST_ASSERT(memcmp(gotp, got, sizeof(got)) == 0,
+                        "80 rows with A's KV paged == contiguous (bits)");
+    }
+    attn_parallel_min_ctx_set(min_ctx0);
+    threadpool_destroy(pools[1]);
+    threadpool_destroy(pools[2]);
+    spec_batch_scratch_free(&sb);
+    run_state_free(&pg);
+    kv_pool_free(&pool);
+    for (int a = 0; a < 3; a++)
+        for (int i = 0; i < 3; i++) run_state_free(&all[a][i]);
     free_dense_ternary_model(&w);
 }
 
@@ -1193,6 +1297,7 @@ int main(void) {
     RUN_TEST(test_dense_batch_matches_sequential);
     RUN_TEST(test_dense_batch_matches_sequential_with_lora);
     RUN_TEST(test_forward_multi_matches_sequential);
+    RUN_TEST(test_tiled_rows_match_one_row);
     RUN_TEST(test_forward_multi_mixed_lora);
     RUN_TEST(test_paged_matches_contiguous);
     RUN_TEST(test_paged_matches_contiguous_i8);

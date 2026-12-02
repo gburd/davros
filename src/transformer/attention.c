@@ -10,6 +10,8 @@
 #include "math/simd_dispatch.h"
 #include "math/batched_matmul.h"
 #include "math/lora_matmul.h"
+#include "math/attn_tile.h"
+#include "memory/thread_buf.h"
 #include "speculative/spec_scratch.h"
 #include "core/platform.h"
 #include "core/weights.h"
@@ -450,6 +452,168 @@ static void rows_heads_task(void *arg, int thread_id, int start, int end) {
   for (int h = start; h < end; h++) rows_one_head((const RowsHeadArgs *)arg, h);
 }
 
+/* ── Tiled read phase (2026-12-02, ROADMAP 3.2) ─────────────────────────────
+ *
+ * rows_one_head reads a head's whole K and V once per row, so a prompt
+ * chunk of n rows at context c reads n * c rows of each, and every score is
+ * a separate reduction: at 4096 tokens attention was 67% of a SmolLM2-1.7B
+ * prefill on a Xeon. Here an item is one block of consecutive rows of one
+ * sequence (a prompt chunk) and one KV group, or one head when the groups
+ * are too few for the pool, and it runs the block's query vectors (rows x
+ * heads) through math/attn_tile.h: sixteen keys' scores reduced at once,
+ * and the values summed in registers across keys.
+ *
+ * Every result keeps rows_one_head's bits: the tiles give each score
+ * tn_vec_dot()'s bits and each output the same tn_vec_saxpy() calls in key
+ * order (attn_tile.h); each row gets the same tn_softmax over its own
+ * valid_ctx scores. Scores a row cannot see (keys past its position, within
+ * the block) are computed and never read.
+ *
+ * Used when the tiles run (AVX-512 or AVX2, head_dim a multiple of 16), the
+ * step's KV is F32 and no row's window has wrapped; else rows_one_head runs. */
+
+/* Bytes of score rows per item, so the block's scores stay in L2 while the
+ * softmax and the value pass read them back. */
+#define ROWS_TILE_SCORE_BYTES (512 * 1024)
+#define ROWS_TILE_MAX_ROWS    64
+
+typedef struct {
+  const RowsHeadArgs *ra;
+  const int *blk_k0, *blk_n;   /* block b: rows blk_k0[b] .. + blk_n[b] - 1 */
+  int n_blocks;
+  int group, n_units;          /* query heads per item (kv_mul or 1), n_heads / group */
+  float *scratch;              /* per thread: scores [nq_max][ld], Q and O [nq_max][head_dim] */
+  size_t ld, per_thread, q_off, o_off;
+} RowsTileArgs;
+
+static void rows_tile_item(const RowsTileArgs *a, int thread_id, int item) {
+  const RowsHeadArgs *ra = a->ra;
+  const int hd = ra->head_dim, g_n = a->group, n_kv = ra->n_kv_heads, dim = ra->dim;
+  /* Items go unit by unit, so a thread's run of items reuses one unit's K
+   * and V from its L2 (as rows_one_head does) instead of fetching another
+   * head's for every block. */
+  const int b = item % a->n_blocks, h0 = (item / a->n_blocks) * g_n;
+  const int kvh = h0 / ra->kv_mul;
+  const int k0 = a->blk_k0[b], nr = a->blk_n[b], nq = nr * g_n;
+  RunState *s = ra->states[k0];
+  const int p0 = ra->pos_arr[k0];
+  const size_t ld = a->ld;
+  float *S = a->scratch + (size_t)thread_id * a->per_thread;
+  float *Q = S + a->q_off, *O = S + a->o_off;
+
+  /* Step 1: the block's query vectors in a row, q = row * group + head. */
+  for (int j = 0; j < nr; j++)
+    memcpy(Q + (size_t)j * g_n * hd, ra->sb->q + (size_t)(k0 + j) * dim + (size_t)h0 * hd,
+           (size_t)g_n * hd * sizeof(float));
+
+  /* Step 2: every vector's scores against the keys of the block's last
+   * row, one run of consecutive cache rows at a time; softmax over each
+   * row's own keys. */
+  const int vmax = p0 + nr;
+  for (int t = 0, n; t < vmax; t += n) {
+    size_t r = head_rows(s, ra->layer, kvh, n_kv, vmax - 1, vmax, t, &n);
+    tn_attn_tile_scores(S + t, ld, Q, nq, s->key_cache + r * (size_t)hd, n, hd,
+                        ra->inv_sqrt_head_dim);
+  }
+  for (int q = 0; q < nq; q++) tn_softmax(S + (size_t)q * ld, p0 + q / g_n + 1);
+
+  /* Step 3: the outputs, in O then copied out. Keys up to p0 every vector
+   * sees; past it, row j sees keys up to p0 + j, which it takes one at a
+   * time (as tn_vec_saxpy would) after the shared part. */
+  memset(O, 0, (size_t)nq * hd * sizeof(float));
+  for (int t = 0, n; t <= p0; t += n) {
+    size_t r = head_rows(s, ra->layer, kvh, n_kv, vmax - 1, vmax, t, &n);
+    if (n > p0 + 1 - t) n = p0 + 1 - t;
+    tn_attn_tile_values(O, (size_t)hd, S + t, ld, nq, s->value_cache + r * (size_t)hd, n, hd);
+  }
+  for (int t = p0 + 1, n; t < vmax; t += n) {
+    size_t r = head_rows(s, ra->layer, kvh, n_kv, vmax - 1, vmax, t, &n);
+    for (int i = 0; i < n; i++)
+      for (int q = (t + i - p0) * g_n; q < nq; q++)
+        tn_vec_saxpy(O + (size_t)q * hd, S[(size_t)q * ld + t + i],
+                     s->value_cache + (r + (size_t)i) * hd, hd);
+  }
+  for (int j = 0; j < nr; j++)
+    memcpy(ra->sb->xb + (size_t)(k0 + j) * dim + (size_t)h0 * hd, O + (size_t)j * g_n * hd,
+           (size_t)g_n * hd * sizeof(float));
+}
+
+static void rows_tile_task(void *arg, int thread_id, int start, int end) {
+  for (int i = start; i < end; i++) rows_tile_item((const RowsTileArgs *)arg, thread_id, i);
+}
+
+/* Rows per block: the block's scores (group heads a row, ld floats each)
+ * in ROWS_TILE_SCORE_BYTES, but at least 1 and at most ROWS_TILE_MAX_ROWS. */
+static int rows_tile_block_rows(size_t ld, int group) {
+  int rb = (int)(ROWS_TILE_SCORE_BYTES / (ld * sizeof(float) * (size_t)group));
+  if (rb < 1) rb = 1;
+  return rb > ROWS_TILE_MAX_ROWS ? ROWS_TILE_MAX_ROWS : rb;
+}
+
+/* Splits ra's rows into blocks of at most rb consecutive rows of one
+ * sequence at consecutive positions: block b starts at row blk[b] and holds
+ * blk[n_tokens + b] rows. Returns the number of blocks. */
+static int rows_tile_blocks(const RowsHeadArgs *ra, int rb, int *blk) {
+  const int n_tokens = ra->n_tokens;
+  int nb = 0;
+  for (int k = 0; k < n_tokens; ) {
+    int n = 1;
+    while (k + n < n_tokens && n < rb && ra->states[k + n] == ra->states[k] &&
+           ra->pos_arr[k + n] == ra->pos_arr[k] + n)
+      n++;
+    blk[nb] = k;
+    blk[n_tokens + nb] = n;
+    nb++;
+    k += n;
+  }
+  return nb;
+}
+
+/* The tiled read phase for ra's rows when it applies (F32 KV, no wrapped
+ * window); 0 when rows_one_head must run instead (that, or no memory for
+ * the scratch). */
+static int rows_read_tiled(const RowsHeadArgs *ra, ThreadPool *tp, int pooled) {
+  static TN_THREAD_LOCAL TnThreadBuf s_blk, s_scr;
+  const int n_tokens = ra->n_tokens, hd = ra->head_dim;
+  if (!tn_attn_tile_ok(hd)) return 0;
+  int vmax = 1;
+  for (int k = 0; k < n_tokens; k++) {
+    const RunState *s = ra->states[k];
+    if (s->kv_type != KV_TYPE_F32 || ra->pos_arr[k] >= s->sw.window_size) return 0;
+    if (ra->pos_arr[k] + 1 > vmax) vmax = ra->pos_arr[k] + 1;
+  }
+  /* A whole KV group per item reads each K and V row once for all its
+   * heads; with too few items for the pool (a few KV heads and short
+   * blocks) one head per item instead. */
+  const int threads = pooled ? tp->num_threads : 1;
+  /* Score rows a whole number of cache lines apart, an odd number of them,
+   * so the block's rows do not crowd a few cache sets. */
+  size_t ld = ((size_t)vmax + 15) & ~(size_t)15;
+  if ((ld / 16) % 2 == 0) ld += 16;
+  int *blk = (int *)tn_thread_buf(&s_blk, 2 * (size_t)n_tokens * sizeof(int));
+  if (!blk) return 0;
+  int group = ra->kv_mul, rb = 1, nb = 0;
+  for (int pass = 0; pass < 2; pass++) {
+    rb = rows_tile_block_rows(ld, group);
+    nb = rows_tile_blocks(ra, rb, blk);
+    if (group == 1 || (long long)nb * ra->n_kv_heads >= 2LL * threads) break;
+    group = 1;
+  }
+  const size_t nq_max = (size_t)rb * (size_t)group;
+  RowsTileArgs ta = { ra, blk, blk + n_tokens, nb, group, ra->n_kv_heads * ra->kv_mul / group,
+                      NULL, ld, 0, nq_max * ld, nq_max * (ld + (size_t)hd) };
+  ta.per_thread = ta.o_off + nq_max * (size_t)hd;
+  ta.scratch = (float *)tn_thread_buf(&s_scr, (size_t)threads * ta.per_thread * sizeof(float));
+  if (!ta.scratch) return 0;
+  /* With units enough for the pool, a unit's blocks are one chunk; else
+   * one contiguous run of items per thread. */
+  const int items = nb * ta.n_units;
+  const int chunk = ta.n_units >= 2 * threads ? nb : (items + threads - 1) / threads;
+  if (pooled) threadpool_dispatch_chunked(tp, rows_tile_task, &ta, items, chunk);
+  else rows_tile_task(&ta, 0, 0, items);
+  return 1;
+}
+
 /* Generic dense/GQA batched attention over n_tokens rows whose K/V live in
  * states[k] at position pos_arr[k] (Phase 23, 2026-10-19). One sequence's
  * consecutive tokens (speculative verify) and one token from each of several
@@ -608,10 +772,14 @@ static TernaryError attention_forward_rows(RunState *const *states, const int *p
     int work = 0;
     for (int k = 0; k < n_tokens; k++) work += sw_valid_count(&states[k]->sw, pos_arr[k]);
     int min_ctx = attn_parallel_min_ctx_get();
-    if (tp && n_heads > 1 && min_ctx > 0 && work >= min_ctx)
+    const int pooled = tp && n_heads > 1 && min_ctx > 0 && work >= min_ctx;
+    if (rows_read_tiled(&ra, tp, pooled)) {
+      /* done */
+    } else if (pooled) {
       threadpool_dispatch(tp, rows_heads_task, &ra, n_heads);
-    else
+    } else {
       rows_heads_task(&ra, 0, 0, n_heads);
+    }
   }
   if (t_step) {
       tn_step_timing_add(TN_STEP_11_ATTN_SCORE,
