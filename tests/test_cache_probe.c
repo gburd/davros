@@ -7,6 +7,10 @@
 #include "transformer/attn_tiled.h"
 #include "math/simd_dispatch.h"
 #include "sampling/rng.h"
+#include "core/platform.h"
+#include <string.h>
+#include <xtc.h>
+#include <xtc_inject.h>
 
 static void test_parse_size(void) {
     TEST_ASSERT_EQ(tn_cache_parse_size("48K"), 49152, "48K");
@@ -26,6 +30,42 @@ static void test_probe_sane(void) {
     TEST_ASSERT(tn_cache_info() == ci, "probed once, cached");
     TEST_ASSERT(tn_cache_rows_fitting_l1(1 << 30, 0.5) == 1, "at least one row");
     TEST_ASSERT(tn_cache_rows_fitting_l1(512, 0.5) == ci->l1d_bytes / 2 / 512, "rows = fraction * L1d / row");
+}
+
+#if TN_ARCH_X86
+/* The davros.cache_probe.cpu hook: the walk's second CPU "never runs" the
+ * probe thread (it sleeps there five timeouts long), as on nuc, where a CPU
+ * spun in the kernel for another process and every davros start hung. */
+static int g_pins;
+static void stuck_second_cpu(const char *name, void *ud) {
+    (void)name; (void)ud;
+    if (++g_pins == 2) (void)xtc_thrd_sleep_ns(5LL * CACHE_PROBE_CPU_TIMEOUT_MS * 1000000);
+}
+#endif
+
+static void test_cpuid_walk_times_out(void) {
+#if TN_ARCH_X86
+    CacheInfo all, one;
+    memset(&all, 0, sizeof(all));
+    memset(&one, 0, sizeof(one));
+    TEST_ASSERT(tn_cache_probe_cpuid(&one, 0) == 1, "leaf 4 on this CPU has an L1d");
+    TEST_ASSERT(xtc_inject_attach("davros.cache_probe.cpu", stuck_second_cpu, NULL) == XTC_OK,
+                "attach");
+    const int64_t t0 = xtc_clock_mono();
+    const int got = tn_cache_probe_cpuid(&all, 1);
+    const double ms = (double)(xtc_clock_mono() - t0) / 1e6;
+    (void)xtc_inject_detach("davros.cache_probe.cpu");
+    printf("  walk with CPU 2 stuck: %.0f ms, L1d %d\n", ms, all.l1d_bytes);
+    if (xtc_ncpus() < 2) {
+        printf("  (one CPU: nothing to time out) skipped\n");
+        return;
+    }
+    TEST_ASSERT(got == 1 && all.l1d_bytes > 0, "the first CPU's caches stand");
+    TEST_ASSERT(ms < 3.0 * CACHE_PROBE_CPU_TIMEOUT_MS, "the walk gives up on the stuck CPU");
+    (void)xtc_thrd_sleep_ns(6LL * CACHE_PROBE_CPU_TIMEOUT_MS * 1000000);   /* the thread ends */
+#else
+    printf("  (no CPUID) skipped\n");
+#endif
 }
 
 /* Writes one sysfs cache entry: <root>/cpu<cpu>/cache/index<idx>/{level,type,size}. */
@@ -147,6 +187,7 @@ int main(void) {
     RUN_TEST(test_parse_size);
     RUN_TEST(test_probe_sane);
     RUN_TEST(test_hybrid_takes_max);
+    RUN_TEST(test_cpuid_walk_times_out);
     RUN_TEST(test_tiled_matches_standard);
     RUN_TEST(test_kernel_config);
     TEST_SUMMARY();

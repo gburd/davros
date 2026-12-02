@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-02. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-02: the CPUID cache probe gives each CPU 200 ms (wip/w8-plat8, row 4-28)
+
+- What: threading/cache_probe.c's CPUID path (every host without Linux sysfs or Windows' cache
+  report: FreeBSD, illumos, Intel macOS) pinned a thread to each CPU in turn and joined it with no
+  timeout, so a CPU that never ran the thread (nuc 2026-12-02: another session's test spun in
+  soreceive in the kernel) stopped every davros start, `--version` included. The walk now runs
+  only on a hybrid part (CPUID.07H:EDX[15]); other x86 CPUs answer leaf 4 alike and are read once
+  on the calling CPU. The walk's thread signals an xtc_notify after each CPU; the caller waits
+  CACHE_PROBE_CPU_TIMEOUT_MS (200) per CPU, and on a timeout logs the CPU, keeps what was read and
+  detaches the thread (the walk is on the heap, reference-counted). tn_cache_probe_cpuid() and the
+  davros.cache_probe.cpu injection point let test_cache_probe make the second CPU stall.
+- Not here: libxtc's FreeBSD xtc_topology lists every online CPU, not the process's cpuset
+  (report 35), so `cpuset -l` does not keep the walk off a CPU either.
+- Verified on arnold (x86 Linux, gcc and clang): test_cache_probe 35/35, the walk with CPU 2
+  stalled for 1000 ms returns in 207-210 ms with the first CPU's L1d; with the caller planted to
+  keep waiting on a stalled CPU it takes 1008 ms and the test fails.
+- Affected: src/threading/cache_probe.c, include/threading/cache_probe.h, tests/test_cache_probe.c.
+
 ### 2026-12-02: AArch64 portable build with a dotprod kernel copy (wip/w8-plat8, ROADMAP 4.1)
 
 - What: `make dist` and `cmake -DDAVROS_DIST=ON` on Linux AArch64 build at `-march=armv8-a

@@ -1,7 +1,10 @@
 #include "threading/cache_probe.h"
+#include "core/log.h"
 #include "core/platform.h"
 #include <xtc.h>
 #include <xtc_fs.h>
+#include <xtc_inject.h>
+#include <xtc_sync.h>
 #include <xtc_thread.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -125,15 +128,60 @@ static int cpuid_this_cpu(CacheInfo *ci) {
     return found;
 }
 
-/* Runs on a thread of its own, so pinning it leaves the caller's affinity
- * alone: leaf 4 on every usable CPU in turn (xtc_topology lists them,
- * xtc_thread_set_cpus pins), because a hybrid CPU's cores answer with
- * their own caches (an i9-12900H's P-cores 1280 KiB of L2, its E-cores
- * 2048 KiB) and the largest per level is the same whichever core the
- * process started on. Where the platform cannot list or pin (macOS has no
- * hard affinity), one read on whatever CPU this thread is on. */
-static void *cpuid_all_main(void *arg) {
-    CacheInfo *ci = (CacheInfo *)arg;
+/* CPUID.07H:EDX[15], Intel's hybrid flag: the cores do not all report the
+ * same caches (an i9-12900H's P-cores 1280 KiB of L2, its E-cores 2048
+ * KiB).  Off a hybrid part every core answers leaf 4 the same, so one read
+ * on the calling CPU is the answer. */
+static int x86_hybrid(void) {
+    unsigned eax, ebx, ecx, edx;
+    if (!__get_cpuid(0, &eax, &ebx, &ecx, &edx) || eax < 7) return 0;
+    if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return 0;
+    return (edx >> 15) & 1;
+}
+
+/* The walk over every CPU, shared by its thread and the caller: either may
+ * be the last to let go (the caller stops waiting on a CPU that does not
+ * run the thread), so it is on the heap and counted. */
+typedef struct {
+    pthread_mutex_t mu;
+    xtc_notify_t   *tick;      /* signalled after each CPU and at the end */
+    CacheInfo       ci;        /* what the thread read so far */
+    int             read;      /* some CPU reported a data cache */
+    int             n_done;    /* CPUs read */
+    int             at_cpu;    /* the CPU the thread is pinning to next, or -1 */
+    int             finished;
+    int             refs;
+} CpuidWalk;
+
+static void walk_release(CpuidWalk *w) {
+    pthread_mutex_lock(&w->mu);
+    const int last = --w->refs == 0;
+    pthread_mutex_unlock(&w->mu);
+    if (!last) return;
+    xtc_notify_destroy(w->tick);
+    pthread_mutex_destroy(&w->mu);
+    free(w);
+}
+
+/* One CPU's leaf 4 into the walk, under its lock. */
+static void walk_add(CpuidWalk *w, const CacheInfo *one, int found, int next_cpu) {
+    pthread_mutex_lock(&w->mu);
+    tn_cache_merge_max(&w->ci, one);
+    w->read |= found;
+    w->n_done++;
+    w->at_cpu = next_cpu;
+    pthread_mutex_unlock(&w->mu);
+    (void)xtc_notify_signal(w->tick);
+}
+
+/* The walk's thread: leaf 4 on every usable CPU in turn (xtc_topology lists
+ * them, xtc_thread_set_cpus pins), so each level is the largest any core
+ * reports whichever core the process started on.  Where the platform cannot
+ * list or pin (macOS has no hard affinity), one read on whatever CPU this
+ * thread is on.  Pinning on a thread of its own leaves the caller's
+ * affinity alone. */
+static void *cpuid_walk_main(void *arg) {
+    CpuidWalk *w = (CpuidWalk *)arg;
     xtc_topo_cpu_t first = XTC_TOPO_CPU_INIT;
     int n = xtc_topology(&first, 1);
     xtc_topo_cpu_t *cpus = n > 0 ? (xtc_topo_cpu_t *)calloc((size_t)n, sizeof(*cpus)) : NULL;
@@ -142,26 +190,94 @@ static void *cpuid_all_main(void *arg) {
         int got = xtc_topology(cpus, n);   /* a CPU that came online since counts, unlisted */
         n = got < n ? got : n;
     }
-    int read = 0;
+    int pinned = 0;
     for (int i = 0; cpus && i < n; i++) {
+        pthread_mutex_lock(&w->mu);
+        w->at_cpu = cpus[i].cpu;
+        pthread_mutex_unlock(&w->mu);
+        XTC_INJECTION_POINT("davros.cache_probe.cpu");   /* tests: a CPU that never runs */
         if (xtc_thread_set_cpus(&cpus[i].cpu, 1) != XTC_OK) break;
-        read |= cpuid_this_cpu(ci);
+        CacheInfo one;
+        memset(&one, 0, sizeof(one));
+        walk_add(w, &one, cpuid_this_cpu(&one), -1);
+        pinned = 1;
     }
     free(cpus);
-    if (!read) (void)cpuid_this_cpu(ci);
+    if (!pinned) {
+        CacheInfo one;
+        memset(&one, 0, sizeof(one));
+        walk_add(w, &one, cpuid_this_cpu(&one), -1);
+    }
+    pthread_mutex_lock(&w->mu);
+    w->finished = 1;
+    pthread_mutex_unlock(&w->mu);
+    (void)xtc_notify_signal(w->tick);
+    walk_release(w);
     return NULL;
+}
+
+/* Runs the walk and waits for it, at most CACHE_PROBE_CPU_TIMEOUT_MS per
+ * CPU: a CPU that never runs the thread (another process spinning on it in
+ * the kernel, nuc 2026-12-02) would otherwise stop the start for good.  On
+ * a timeout it logs the CPU, keeps what the CPUs before it reported and
+ * leaves the thread to finish, or not, on its own.  Returns 1 when some
+ * CPU reported a data cache. */
+static int cpuid_walk(CacheInfo *ci) {
+    CpuidWalk *w = (CpuidWalk *)calloc(1, sizeof(*w));
+    if (!w) return cpuid_this_cpu(ci);
+    pthread_mutex_init(&w->mu, NULL);
+    w->refs = 2;
+    w->at_cpu = -1;
+    pthread_t th;
+    if (xtc_notify_create(&w->tick) != XTC_OK ||
+        pthread_create(&th, NULL, cpuid_walk_main, w) != 0) {
+        if (w->tick) xtc_notify_destroy(w->tick);
+        pthread_mutex_destroy(&w->mu);
+        free(w);
+        return cpuid_this_cpu(ci);
+    }
+    (void)pthread_detach(th);
+    const int64_t wait_ns = (int64_t)CACHE_PROBE_CPU_TIMEOUT_MS * 1000000;
+    int last_done = 0, stalled = 0, at_cpu = -1;
+    for (;;) {
+        const int rc = xtc_notify_wait(w->tick, wait_ns);
+        pthread_mutex_lock(&w->mu);
+        const int finished = w->finished, done = w->n_done;
+        at_cpu = w->at_cpu;
+        pthread_mutex_unlock(&w->mu);
+        if (finished) break;
+        if (rc != XTC_OK && done == last_done) { stalled = 1; break; }
+        last_done = done;
+    }
+    pthread_mutex_lock(&w->mu);
+    tn_cache_merge_max(ci, &w->ci);
+    const int read = w->read, done = w->n_done;
+    pthread_mutex_unlock(&w->mu);
+    if (stalled)
+        DLOG_WARN("[cache] CPU {} did not run the cache probe in {} ms; using the caches of the "
+                  "{} CPUs read before it", at_cpu, CACHE_PROBE_CPU_TIMEOUT_MS, done);
+    walk_release(w);
+    return read;
 }
 #endif
 
-static int probe_cpuid(CacheInfo *ci) {
+int tn_cache_probe_cpuid(CacheInfo *ci, int every_cpu) {
 #if TN_ARCH_X86
-    pthread_t th;
-    if (pthread_create(&th, NULL, cpuid_all_main, ci) == 0) pthread_join(th, NULL);
+    if (every_cpu) (void)cpuid_walk(ci);
     else (void)cpuid_this_cpu(ci);
     return ci->l1d_bytes > 0;
 #else
     (void)ci;
+    (void)every_cpu;
     return 0;
+#endif
+}
+
+static int probe_cpuid(CacheInfo *ci) {
+#if TN_ARCH_X86
+    return tn_cache_probe_cpuid(ci, x86_hybrid());
+#else
+    return tn_cache_probe_cpuid(ci, 0);
 #endif
 }
 
