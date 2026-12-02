@@ -432,8 +432,12 @@ models that cannot batch) and saves these values for the next start. Requests th
 `best_of`, tree search) wait for the others and run alone. When every slot is busy a request gets
 `429 Too Many Requests`; start the server with `--queue-size N` (and optionally
 `--queue-timeout S`) to let up to N requests wait their turn instead (the web UI shows the queue
-position). A request whose client disconnects, streaming or not, leaves the queue or stops
-generating. `/metrics` reports `davros_generation_slots`, `_slots_busy`, `queue_waiting`,
+position). `--max-queued-tokens N` bounds the time to first token instead: while the requests an
+engine has not run the prompts of yet hold N prompt tokens or more, a new one gets `503` with a
+`Retry-After` (the backlog over the prompt rate the engine measured, 1-60 s) and can go to another
+server; N is about the wanted wait in seconds times the prompt tokens per second. A text prompt
+counts 4 bytes a token. `davros_queued_prompt_tokens` in `/metrics` is the backlog. A request
+whose client disconnects, streaming or not, leaves the queue or stops generating. `/metrics` reports `davros_generation_slots`, `_slots_busy`, `queue_waiting`,
 `parallel_kv_tokens` and `connections`, and the serving histograms vLLM uses (same meanings
 and buckets): time to first token, inter-token latency, end-to-end latency, queue time, time
 per output token, prompt and generated tokens per request, batched step time and tokens per

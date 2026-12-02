@@ -309,6 +309,41 @@ else
 fi
 stop_server
 
+# --- --max-queued-tokens (ROADMAP 3.6): while one request still runs its
+# prompt (a long one), a second is answered 503 with a Retry-After and a
+# message naming the backlog; /v1/config and /metrics report the cap and
+# the backlog; once the first is done the second is served.
+start_server "$MODEL" --parallel "$N" --queue-size 8 --max-queued-tokens 64 || exit 1
+BIGQ="Summarise this: $(seq -s ' ' 1 1500)"
+bigbody="{\"messages\":[{\"role\":\"user\",\"content\":\"$BIGQ\"}],"
+bigbody="$bigbody\"max_tokens\":8,\"temperature\":0}"
+curl -s -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
+    -d "$bigbody" -o /dev/null &
+BIG=$!
+qt=0
+for _ in $(seq 1 100); do
+    qt=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_queued_prompt_tokens /{print $2}')
+    [ "${qt:-0}" -gt 64 ] && break
+    sleep 0.05
+done
+code=$(curl -s -D "$TMP/mqt.hdr" -o "$TMP/mqt.json" -w '%{http_code}' -X POST \
+    "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" -d "$(body 1)")
+ra=$(awk -F': ' 'tolower($1)=="retry-after"{print $2+0}' "$TMP/mqt.hdr")
+cap=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c '
+import json, sys
+print(json.load(sys.stdin)["features"]["max_queued_tokens"])' 2>/dev/null)
+wait $BIG
+after=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+    "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" -d "$(body 1)")
+if [ "$code" = "503" ] && [ "${ra:-0}" -ge 1 ] && [ "${ra:-0}" -le 60 ] && [ "$cap" = "64" ] &&
+   grep -q "prompt backlog is full" "$TMP/mqt.json" && [ "$after" = "200" ]; then
+    pass "--max-queued-tokens 64: 503, Retry-After $ra s while $qt prompt tokens wait; then 200"
+else
+    why="code $code Retry-After '${ra:-}' backlog '$qt' cap '$cap' after '$after'"
+    fail "--max-queued-tokens: $why; $(head -c 200 "$TMP/mqt.json")"
+fi
+stop_server
+
 # --- --engines 2 (ROADMAP 3.9): two engines, each its own device thread and
 # pool. Every request gets the sequential text, both engines run some of
 # them (davros_device_jobs_total cpu0 and cpu1), and a conversation's second

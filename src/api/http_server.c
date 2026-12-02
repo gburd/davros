@@ -387,11 +387,14 @@ static void send_response_ex(Conn *c, int status, const char *content_type,
  * so in a field clients can test instead of parsing the text (P3). */
 static const char *error_type(const char *msg, int *retryable) {
     *retryable = msg && strstr(msg, "retry the request") != NULL;
-    if (*retryable && strstr(msg, "--grammar-memory-mb")) return "rate_limit_error";
+    if (*retryable && (strstr(msg, "--grammar-memory-mb") || strstr(msg, "--max-queued-tokens")))
+        return "rate_limit_error";
     return *retryable ? "engine_restarted" : "server_error";
 }
 
-static void send_error_ex(Conn *c, int status, const char *msg, const char *extra_headers) {
+/* send_error_ex with a 503's Retry-After of retry_s seconds (1 when < 1). */
+static void send_error_retry(Conn *c, int status, const char *msg, const char *extra_headers,
+                             int retry_s) {
     char body[640];
     if (!c->status) c->status = status;
     int retryable;
@@ -408,20 +411,25 @@ static void send_error_ex(Conn *c, int status, const char *msg, const char *extr
              retryable ? ",\"retryable\":true" : "");
     free(qmsg);
     const char *extra = extra_headers ? extra_headers : "";
+    char retry[40] = "";
+    if (status == 503)   /* restart, shutdown, a full prompt backlog: retryable */
+        snprintf(retry, sizeof(retry), "Retry-After: %d\r\n", retry_s > 1 ? retry_s : 1);
     char hdr[1024];
     int n = snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %d Error\r\n"
         "Content-Type: application/json\r\n"
         "Content-Length: %zu\r\n"
         "%s%s%s"
-        "\r\n", status, strlen(body), conn_header(c),
-        status == 503 ? "Retry-After: 1\r\n" : "",   /* restart / shutdown: retryable */
-        extra);
+        "\r\n", status, strlen(body), conn_header(c), retry, extra);
     c->dl = io_deadline(c->ctx);
     if (n > 0) {
         conn_write(c, hdr, (size_t)n);
         conn_write(c, body, strlen(body));
     }
+}
+
+static void send_error_ex(Conn *c, int status, const char *msg, const char *extra_headers) {
+    send_error_retry(c, status, msg, extra_headers, 1);
 }
 
 static void send_error(Conn *c, int status, const char *msg) {
@@ -796,7 +804,7 @@ static void handle_health(Conn *c, const char *extra_headers) {
 /* /metrics and /v1/config totals over the engines of --engines N. */
 typedef struct {
     int       slots, in_use, waiting, pressure_drops;
-    long long kv_committed, preemptions, spec_proposed, spec_accepted;
+    long long kv_committed, preemptions, spec_proposed, spec_accepted, queued_tokens;
 } EngineTotals;
 
 static EngineTotals engine_totals(ApiContext *ctx) {
@@ -806,6 +814,7 @@ static EngineTotals engine_totals(ApiContext *ctx) {
         EngineShared *sh = engine_at(ctx, k);
         t.in_use += atomic_load(&sh->in_use);
         t.waiting += atomic_load(&sh->waiting);
+        t.queued_tokens += atomic_load(&sh->queued_tokens);
         t.pressure_drops += atomic_load(&sh->pressure_drops);
         t.kv_committed += (long long)atomic_load(&sh->kv_committed);
         t.preemptions += batch_core_preemptions(sh->core);
@@ -974,6 +983,9 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             "# HELP davros_queue_waiting Chat requests waiting for a slot.\n"
             "# TYPE davros_queue_waiting gauge\n"
             "davros_queue_waiting %d\n"
+            "# HELP davros_queued_prompt_tokens Prompt tokens of requests that have not run their prompt yet (--max-queued-tokens).\n"
+            "# TYPE davros_queued_prompt_tokens gauge\n"
+            "davros_queued_prompt_tokens %lld\n"
             "# HELP davros_parallel_kv_tokens KV-cache positions held by parallel slots.\n"
             "# TYPE davros_parallel_kv_tokens gauge\n"
             "davros_parallel_kv_tokens %lld\n"
@@ -1017,7 +1029,7 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             "# HELP davros_gpu_fence_waits_total GPU steps whose completion a proc waited for on the step's fence (libxtc xtc_accel_wait_fence).\n"
             "# TYPE davros_gpu_fence_waits_total counter\n"
             "davros_gpu_fence_waits_total %llu\n",
-            et.slots, et.in_use, et.waiting, et.kv_committed, et.preemptions,
+            et.slots, et.in_use, et.waiting, et.queued_tokens, et.kv_committed, et.preemptions,
             et.spec_proposed, et.spec_accepted,
             (int)(xtc_res_used(&ctx->net_res, XTC_RES_FDS) > 0 ? xtc_res_used(&ctx->net_res, XTC_RES_FDS) - 1 : 0),
             et.pressure_drops,
@@ -1451,6 +1463,23 @@ static char *append_mcts_json(char *json, const MctsResult *r) {
     if (!out) { json[len - 1] = '}'; return json; }
     free(json);
     return out;
+}
+
+/* The prompt tokens --max-queued-tokens counts for job: its token ids, or
+ * its text (messages, tools, system prompt, raw prompt) at 4 bytes a
+ * token, at least 1. */
+#define PROMPT_BYTES_PER_TOKEN 4
+static int prompt_token_estimate(const EngineJob *job) {
+    const GenerationParams *gp = &job->gp;
+    if (gp->prompt_ids) return gp->n_prompt_ids;
+    size_t bytes = 0;
+    if (gp->messages_json) bytes += strlen(gp->messages_json);
+    else for (int i = 0; i < gp->n_messages; i++) bytes += gp->contents[i] ? strlen(gp->contents[i]) : 0;
+    if (gp->tools_json) bytes += strlen(gp->tools_json);
+    if (gp->system_prompt) bytes += strlen(gp->system_prompt);
+    if (!gp->n_messages && !gp->messages_json && job->prompt) bytes += strlen(job->prompt);
+    size_t t = (bytes + PROMPT_BYTES_PER_TOKEN - 1) / PROMPT_BYTES_PER_TOKEN;
+    return t < 1 ? 1 : t > (size_t)INT_MAX ? INT_MAX : (int)t;
 }
 
 /* What a chat request keeps alive while the engine holds its job. */
@@ -1992,6 +2021,12 @@ static int chat_job_build(ChatJob *cj, const char **why) {
         cj->free_prompt = 1;
         job->prompt = compiled;
     }
+
+    /* --max-queued-tokens (ROADMAP 3.6): the prompt's tokens for the
+     * engine's backlog. The request proc does not tokenize (tokenization
+     * runs on the device thread), so a text prompt counts its bytes at 4 a
+     * token; token-id prompts count exactly. */
+    job->prompt_tokens = prompt_token_estimate(job);
 
     /* ROADMAP 3.7: prompt-lookup drafts (batched jobs only), as --spec
      * says unless the request's "speculative" does. */
@@ -3243,7 +3278,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     /* stop: no more admissions (failed, cancelled, client gone). hold: a
      * choice was refused for lack of room while siblings run; it goes again
      * when one of them finishes. */
-    int stop = 0, hold = 0, fail_status = 0;
+    int stop = 0, hold = 0, fail_status = 0, fail_retry = 0;
     const char *fail_why = NULL;
     for (;;) {
         if (!stop && !hold && !o->client_gone && admit_choices(o, cap) != 0) {
@@ -3355,6 +3390,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
                     stop = 1;
                     fail_status = job->reject_status;
                     fail_why = job->reject_why;
+                    fail_retry = job->retry_after_s;
                     metrics_record_rejection(&ctx->metrics, job->reject_status);
                     cancel_own_jobs(o);
                 }
@@ -3366,7 +3402,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     XTC_INJECTION_POINT("davros.request.done");   /* tests: fault once the job is ours again */
     if (fail_status) {
         if (!o->client_gone) {
-            if (!o->headers_sent) send_error_ex(c, fail_status, fail_why, extra_headers);
+            if (!o->headers_sent) send_error_retry(c, fail_status, fail_why, extra_headers, fail_retry);
             else if (!dialect_stream_error(o, fail_why, NULL, NULL)) send_sse_error(c, fail_why);
         }
         return;
@@ -5202,6 +5238,7 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
     sh->slot0_cache = &ctx->prefix_cache;
     sh->pstore = &ctx->prompt_store;
     sh->max_waiting = ctx->server_config.queue_size;
+    sh->max_queued_tokens = ctx->server_config.max_queued_tokens;
     sh->queue_timeout_s = ctx->server_config.queue_timeout_s;
     sh->step_timeout_s = ctx->server_config.step_timeout_s;
     sh->isolated = ctx->server_config.isolate_engine;
@@ -5603,6 +5640,7 @@ static TernaryError start_engines(ApiContext *ctx) {
         sh->cfg = ctx->cfg; sh->w = ctx->weights; sh->mc = ctx->moe_cfg; sh->tok = ctx->tok;
         sh->tp = x->tp; sh->slot0 = &x->slot0; sh->slot0_cache = &x->cache; sh->pstore = &x->store;
         sh->max_waiting = ctx->engine.max_waiting;
+        sh->max_queued_tokens = ctx->engine.max_queued_tokens;
         sh->queue_timeout_s = ctx->engine.queue_timeout_s;
         sh->step_timeout_s = ctx->engine.step_timeout_s;
         sh->run_exclusive = ctx->engine.run_exclusive;

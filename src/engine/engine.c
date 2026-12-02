@@ -87,6 +87,12 @@ typedef struct EngineState {
     EngineJob    *q_head, *q_tail; /* queued jobs: by priority, FIFO within one */
     int           n_waiting;
     int           in_use;
+    /* --max-queued-tokens: the prompt backlog (EngineJob.prompt_tokens of the
+     * jobs with `backlog` set), and its measured drain rate: prompt tokens
+     * that left it over the time it was not empty. */
+    long long     backlog_tokens;
+    long long     drained_tokens;
+    int64_t       backlog_busy_ns, backlog_since;
     EngineJob    *exclusive;       /* granted exclusive job, NULL if none */
     EngineJob    *running_exclusive;
     /* Each device's job (EngineShared.device): one at a time per device. */
@@ -278,6 +284,7 @@ static void publish(Engine *e) {
     atomic_store(&e->sh->recovering, e->recovering);
     atomic_store(&e->sh->in_use, e->in_use);
     atomic_store(&e->sh->waiting, e->n_waiting);
+    atomic_store(&e->sh->queued_tokens, e->backlog_tokens);
     if (e->sh->core && device_quiet(e))
         atomic_store(&e->sh->kv_committed, batch_core_kv_committed(e->sh->core));
 }
@@ -336,8 +343,50 @@ static void deliver_or_wait(Engine *e, EngineJob *job) {
     if (rc != XTC_OK && rc != XTC_E_INVAL) e->room_retry = 1;   /* out of memory: poll for it */
 }
 
+/* ── The prompt backlog (--max-queued-tokens, ROADMAP 3.6) ──────────────
+ * A job with prompt_tokens joins the backlog at admission and leaves it
+ * once its prompt has run (backlog_leave: a batched job's session is past
+ * its prompt, an exclusive job finished) or it leaves the engine. The time
+ * the backlog is not empty is accumulated, so drained / busy time is the
+ * rate prompts leave it, which a refusal's Retry-After is derived from. */
+
+/* Accumulates the time the backlog was not empty up to now. */
+static void backlog_tick(Engine *e, int64_t now) {
+    if (e->backlog_tokens > 0 && e->backlog_since) e->backlog_busy_ns += now - e->backlog_since;
+    e->backlog_since = now;
+}
+
+static void backlog_join(Engine *e, EngineJob *job) {
+    if (job->prompt_tokens <= 0 || job->backlog) return;
+    backlog_tick(e, xtc_clock_mono());
+    job->backlog = 1;
+    e->backlog_tokens += job->prompt_tokens;
+}
+
+/* drained: its prompt ran (counted towards the rate); else it left unrun.
+ * NB: every way a job leaves the engine passes here (hand_back), so a job
+ * is never counted twice, also when a restart admits it again. */
+static void backlog_leave(Engine *e, EngineJob *job, int drained) {
+    if (!job->backlog) return;
+    backlog_tick(e, xtc_clock_mono());
+    job->backlog = 0;
+    e->backlog_tokens -= job->prompt_tokens;
+    if (e->backlog_tokens < 0) e->backlog_tokens = 0;
+    if (drained) e->drained_tokens += job->prompt_tokens;
+}
+
+/* Seconds until the backlog would have drained at the measured rate,
+ * ceil(backlog / rate) within 1..60; 1 before anything drained. */
+static int backlog_retry_after(const Engine *e) {
+    if (e->drained_tokens <= 0 || e->backlog_busy_ns <= 0) return 1;
+    double rate = (double)e->drained_tokens * 1e9 / (double)e->backlog_busy_ns;
+    double s = (double)e->backlog_tokens / rate;
+    return s < 1.0 ? 1 : s > 60.0 ? 60 : (int)(s + 0.999999);
+}
+
 /* The job is finished; hand it back to its request (now or on ROOM). */
 static void hand_back(Engine *e, EngineJob *job, uint8_t kind) {
+    backlog_leave(e, job, 0);   /* a job that leaves unrun (finish_job counts its own) */
     job->finishing = 1;
     job->hb_kind = kind;
     deliver_or_wait(e, job);
@@ -363,6 +412,22 @@ static void reject(Engine *e, EngineJob *job, int status, const char *why) {
     job->reject_status = status;
     job->reject_why = why;
     hand_back(e, job, ENGINE_REJECTED);
+}
+
+/* Refuses job with 503 when the prompt backlog is at --max-queued-tokens.
+ * The message names the numbers the decision used, never the prompt.
+ * Returns 1 when refused. */
+static int backlog_refuse(Engine *e, EngineJob *job) {
+    long long cap = e->sh->max_queued_tokens;
+    if (cap <= 0 || job->prompt_tokens <= 0 || e->backlog_tokens < cap) return 0;
+    int s = backlog_retry_after(e);
+    double rate = e->backlog_busy_ns > 0 ? (double)e->drained_tokens * 1e9 / (double)e->backlog_busy_ns : 0;
+    snprintf(job->reject_buf, sizeof(job->reject_buf),
+             "The prompt backlog is full (%lld queued prompt tokens, --max-queued-tokens %lld, "
+             "about %.0f tokens/s); retry the request in %d s", e->backlog_tokens, cap, rate, s);
+    job->retry_after_s = s;
+    reject(e, job, 503, job->reject_buf);
+    return 1;
 }
 
 static void report_positions(Engine *e) {
@@ -725,11 +790,14 @@ static void flush_core_pieces(Engine *e) {
         if (j->kind != ENGINE_JOB_BATCHED || !j->started || j->finishing) continue;
         int g = atomic_load(&j->core.group);
         if (g < 0 || (e->grp_busy[g] && !DAVROS_DST_BUG(DST_BUG_FLUSH_RUNNING))) continue;   /* not started, or running */
+        /* The group is between steps: its sessions may be read. */
+        if (j->backlog && j->core.g.started && j->core.g.step >= j->core.g.n_prompt) backlog_leave(e, j, 1);
         flush_job_pieces(j);
     }
 }
 
 static void finish_job(Engine *e, EngineJob *job) {
+    backlog_leave(e, job, job->stats.completion_tokens > 0);   /* a token: its prompt ran */
     if (!DAVROS_DST_BUG(DST_BUG_UNITS_LEAK) || job->units <= 1) e->in_use -= job->units;
     if (e->in_use < 0) e->in_use = 0;
     hand_back(e, job, ENGINE_DONE);
@@ -868,7 +936,10 @@ static void on_admit(Engine *e, EngineJob *job) {
     job->units = job->kind == ENGINE_JOB_BATCHED && sh->core ? 1 : sh->capacity;
     if (job->kind == ENGINE_JOB_BATCHED && !sh->core) job->kind = ENGINE_JOB_EXCLUSIVE;
     list_push(e, job);
+    job->retry_after_s = 0;
     if (e->shutdown) { reject(e, job, 503, "Server is shutting down"); return; }
+    if (backlog_refuse(e, job)) return;
+    backlog_join(e, job);
     job->admit_seq = atomic_fetch_add(&g_job_seq, 1) + 1;
     uint64_t ref;
     (void)xtc_monitor(job->requester, &ref);   /* DOWN: the request proc died */

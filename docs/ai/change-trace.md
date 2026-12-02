@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-02. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-02: `--max-queued-tokens` (wip/w8-batch, ROADMAP 3.6)
+
+- What: `EngineJob.prompt_tokens` (http_server.c `prompt_token_estimate`: token ids exactly,
+  text at 4 bytes a token, since the request proc does not tokenize) joins the engine's prompt
+  backlog at admission (`backlog_join`) and leaves it when the job's prompt has run
+  (`flush_core_pieces` once the session is past its prompt; `finish_job`) or the job leaves
+  unrun (`hand_back`). `backlog_refuse` answers 503 when the backlog is at
+  `EngineShared.max_queued_tokens`, with `retry_after_s` = ceil(backlog / rate), 1..60 s,
+  where rate = prompt tokens drained over the time the backlog was not empty (1 s before any
+  drained); the message names the backlog, the cap and the rate, never the prompt. Per engine
+  (each `EngineShared` its own backlog and cap; served models copy engine 0's cap).
+  `send_error_retry` writes the header; `error_type` makes it `rate_limit_error`. `/v1/config`
+  `features.max_queued_tokens`, `/metrics` `davros_queued_prompt_tokens`, `davros config` key.
+- Why: ROADMAP 3.6 "token-based 503 with Retry-After"; vLLM's `max_num_queued_tokens`.
+- Affected: engine/engine.c, include/engine/engine.h, api/{http_server,served_model,api_info}.c,
+  cli/{args,main}.c, config/davros_config.c, include/{cli/args,api/server_config}.h,
+  tests/{test_engine,test_args}.c, tests/e2e_parallel.sh, docs/WEBUI_GUIDE.md.
+
 ### 2026-12-02: `--admission estimate|reserve` (wip/w8-batch, ROADMAP 3.6)
 
 - What: `BatchCoreOptions.admission`. Estimate (the default; the paged pool's behaviour since

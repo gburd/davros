@@ -289,6 +289,8 @@ char *api_config_json(const ApiContext *ctx) {
     if (ctx && ctx->prm && ctx->server_config.prm_model) jb_str(&jb, ctx->server_config.prm_model);
     else jb_raw(&jb, "null");
     jb_raw(&jb, ","); jb_key(&jb, "queue_size"); jb_int(&jb, ctx ? ctx->server_config.queue_size : 0);
+    jb_raw(&jb, ","); jb_key(&jb, "max_queued_tokens");   /* per engine, 0 = off */
+    jb_int(&jb, ctx ? ctx->server_config.max_queued_tokens : 0);
     jb_raw(&jb, ","); jb_key(&jb, "client_timeout_s");
     jb_int(&jb, ctx ? ctx->server_config.client_timeout_s : DAVROS_CLIENT_TIMEOUT_DEFAULT);
     jb_raw(&jb, ","); jb_key(&jb, "debug_endpoints");

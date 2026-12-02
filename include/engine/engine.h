@@ -92,6 +92,10 @@ struct EngineJob {
     GenerationParams  gp;                /* gp.stats points at .stats below */
     GenerationStats   stats;
     int               use_cache;
+    /* --max-queued-tokens (ROADMAP 3.6): the request's prompt tokens, counted
+     * in the engine's prompt backlog from admission until the job has run
+     * its prompt; 0: not counted and never refused for the backlog. */
+    int               prompt_tokens;
     int               priority;          /* "priority": lower starts first; FIFO within one (0) */
     int               best_of;           /* > 1: best-of-N (exclusive) */
     MctsOptions       mcts;              /* simulations > 0: tree search (exclusive) */
@@ -110,6 +114,10 @@ struct EngineJob {
     int               queued;            /* waiting in the queue */
     int               reject_status;     /* 429 | 503 with ENGINE_REJECTED */
     const char       *reject_why;
+    int               retry_after_s;     /* a 503's Retry-After when > 0 (else 1) */
+    char              reject_buf[160];   /* reject_why's text when the engine formats one */
+    int               backlog;           /* counted in the engine's prompt backlog now (zero
+                                          * it with the job: the engine clears it on exit) */
     int64_t           deadline_ns;       /* queue timeout (xtc_clock_mono), 0 = none */
     int64_t           run_deadline_ns;   /* exclusive work stops past this (xtc_clock_mono), 0 = none */
     /* Running exclusive: xtc_clock_mono when the job's work last moved on
@@ -184,6 +192,10 @@ typedef struct EngineShared {
     char                      fence_name[40];  /* its GPU fence waiter's name (engine.c fence_name) */
     int                       capacity;      /* units: --parallel slots, >= 1 */
     int                       max_waiting;   /* --queue-size (0 = 429 when busy) */
+    /* --max-queued-tokens (ROADMAP 3.6, 0 = off): a job with prompt_tokens
+     * is refused 503 while this engine's prompt backlog (the prompt tokens
+     * of its jobs that have not run their prompt yet) is at least this. */
+    long long                 max_queued_tokens;
     int                       queue_timeout_s;
     /* Hung device job limit; 0 = off. A device job that runs this long
      * without progress is hung: a batched step from its submit, an
@@ -232,6 +244,7 @@ typedef struct EngineShared {
     atomic_int                in_use;        /* units held */
     atomic_int                waiting;       /* requests in the queue */
     atomic_llong              kv_committed;  /* batch core KV positions */
+    atomic_llong              queued_tokens; /* the prompt backlog (--max-queued-tokens) */
     atomic_int                cancelled_total;
     atomic_ullong             fence_waits;   /* GPU steps completed through a fence wait */
     atomic_ullong             fence_signalled;  /* tag of the last fence the waiter saw signal, set before it reports */

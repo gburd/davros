@@ -173,6 +173,7 @@ typedef struct {
     bool   remote_retry_set;   /* --remote-retry-s was given (also by file or env) */
     char  *plan_layers;        /* --plan-layers GB,GB,...: print a RAM split    */
     int    queue_size;         /* --queue-size <N>: waiting chat requests (0)   */
+    long long max_queued_tokens; /* --max-queued-tokens <N>: prompt backlog cap per engine (0 off) */
     int    queue_timeout_s;    /* --queue-timeout <s>: max wait (120)           */
     int    client_timeout_s;   /* --client-timeout <s>: idle client limit (30)  */
     int    max_connections;    /* --max-connections <N>: open connections (256) */

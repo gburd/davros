@@ -4,6 +4,8 @@
  * test_batch_scheduler.c:
  *   - admission: strict FIFO by units, 429 when busy without a queue, a full
  *     queue, queue timeouts, whole-engine requests not starved, positions;
+ *     --max-queued-tokens: 503 with a Retry-After while the prompt backlog
+ *     is at the cap;
  *   - cancellation by id (queued and running), by job among jobs that share
  *     an id (the choices of an n > 1 request), on the request proc dying,
  *     and the sticky shutdown;
@@ -264,6 +266,59 @@ static void queue_tests(void) {
     wait_done(all, 1, 5000);
     SH.queue_timeout_s = 120;
     TEST_ASSERT(atomic_load(&SH.in_use) == 0 && atomic_load(&SH.waiting) == 0, "engine idle afterwards");
+}
+
+/* --max-queued-tokens (ROADMAP 3.6): a request whose prompt would join a
+ * prompt backlog at the cap is refused 503 with a Retry-After of 1 s
+ * before any prompt has run (no rate measured yet) and a message that
+ * names the numbers; the backlog shrinks as jobs finish, so a request after
+ * them is served; requests without prompt_tokens are never counted. After
+ * one job ran, Retry-After comes from the measured rate and stays within
+ * 1..60 s. */
+static void backlog_tests(void) {
+    TestJob a, b, c;
+    TestJob *all[3] = { &a, &b, &c };
+    SH.max_waiting = 2;
+    SH.max_queued_tokens = 100;
+    /* a (60 tokens) runs, b (60) queues: 120 queued; c is refused. */
+    tj_init(&a, ENGINE_JOB_EXCLUSIVE, "q-a", 30);
+    tj_init(&b, ENGINE_JOB_EXCLUSIVE, "q-b", 1);
+    tj_init(&c, ENGINE_JOB_EXCLUSIVE, "q-c", 1);
+    a.job.prompt_tokens = b.job.prompt_tokens = c.job.prompt_tokens = 60;
+    admit(&a);
+    for (int i = 0; i < 50 && !a.started; i++) pump_one(10LL * 1000000LL);
+    admit(&b);
+    pump_one(20LL * 1000000LL);
+    TEST_ASSERT_EQ(atomic_load(&SH.queued_tokens), 120, "two requests' prompts in the backlog");
+    admit(&c);
+    wait_done(all, 3, 5000);
+    TEST_ASSERT(a.done == 1 && b.done == 1, "the requests within the backlog run");
+    TEST_ASSERT(c.done == 2 && c.job.reject_status == 503 && c.job.retry_after_s == 1 &&
+                strstr(c.job.reject_why, "120 queued prompt tokens") &&
+                strstr(c.job.reject_why, "--max-queued-tokens 100"),
+                "a full backlog: 503, Retry-After 1 s before a rate, the numbers named");
+    TEST_ASSERT_EQ(atomic_load(&SH.queued_tokens), 0, "the backlog empties as jobs finish");
+    /* With a rate measured, a refusal's Retry-After is within 1..60 s. */
+    tj_init(&a, ENGINE_JOB_EXCLUSIVE, "q-a2", 30);
+    tj_init(&b, ENGINE_JOB_EXCLUSIVE, "q-b2", 1);
+    tj_init(&c, ENGINE_JOB_EXCLUSIVE, "q-c2", 1);
+    a.job.prompt_tokens = 10000000;
+    c.job.prompt_tokens = 1;
+    admit(&a);
+    for (int i = 0; i < 50 && !a.started; i++) pump_one(10LL * 1000000LL);
+    admit(&b);   /* no prompt_tokens: never counted or refused */
+    admit(&c);
+    wait_done(all, 3, 5000);
+    TEST_ASSERT(a.done == 1 && b.done == 1, "a request without prompt_tokens is not refused");
+    /* 10M queued tokens over the rate the first round measured (the fake
+     * runner finishes 120 tokens of prompt in about 0.1 s) is hours: the
+     * rate was measured (not the 1 s fallback), and the 60 s cap holds. */
+    TEST_ASSERT(c.done == 2 && c.job.retry_after_s == 60,
+                "Retry-After from the measured rate, capped at 60 s");
+    printf("    backlog refusal: %s (Retry-After %d)\n", c.job.reject_why, c.job.retry_after_s);
+    SH.max_queued_tokens = 0;
+    TEST_ASSERT(atomic_load(&SH.in_use) == 0 && atomic_load(&SH.waiting) == 0 &&
+                atomic_load(&SH.queued_tokens) == 0, "engine idle afterwards");
 }
 
 /* A request proc that dies while its job runs: the engine cancels and frees
@@ -612,6 +667,7 @@ static void driver(void *arg) {
         xtc_proc_sleep(5LL * 1000000LL);
     if (g_phase_rc == 0) {
         RUN_TEST(queue_tests);
+        RUN_TEST(backlog_tests);
         RUN_TEST(orphan_test);
         RUN_TEST(full_mailbox_test);
         RUN_TEST(pressure_test);

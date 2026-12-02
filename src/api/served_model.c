@@ -153,6 +153,7 @@ static void *served_model_load(void *ud, const char *path, size_t *bytes, char *
     sh->cfg = cfg; sh->w = &m->lm.weights; sh->mc = mc; sh->tok = &m->tok;
     sh->tp = m->tp; sh->slot0 = m->lm.state; sh->slot0_cache = &m->cache; sh->pstore = &m->store;
     sh->max_waiting = ctx->engine.max_waiting;
+    sh->max_queued_tokens = ctx->engine.max_queued_tokens;
     sh->queue_timeout_s = ctx->engine.queue_timeout_s;
     sh->step_timeout_s = ctx->engine.step_timeout_s;
     sh->on_hang = ctx->engine.on_hang;

@@ -281,6 +281,12 @@ void print_usage(const char *prog_name) {
     printf("  --queue-size <N>    Let up to N chat requests wait (in order) while one is\n");
     printf("                      generating, instead of answering 429 (default: 0)\n");
     printf("  --queue-timeout <s> Seconds a queued request waits before giving up (120)\n");
+    printf("  --max-queued-tokens <N> Answer a chat request 503 with Retry-After while an\n");
+    printf("                      engine's requests that have not run their prompts yet\n");
+    printf("                      hold N prompt tokens or more (a time-to-first-token\n");
+    printf("                      bound: N = target seconds x prompt tokens/s; text counts\n");
+    printf("                      4 bytes a token). Retry-After is the backlog over the\n");
+    printf("                      engine's measured prompt rate, 1-60 s (default: 0 = off)\n");
     printf("  --client-timeout <s> Close a connection whose client sends or accepts nothing\n");
     printf("                      for this many seconds (default: %d); with --remote-layers,\n", DAVROS_CLIENT_TIMEOUT_DEFAULT);
     printf("                      also the wait for a worker's reply before it counts as lost\n");
@@ -677,6 +683,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->chat_format = -1;
     args->best_of = 1;
     args->queue_size = 0;
+    args->max_queued_tokens = 0;
     args->rpc_worker_port = 0;
     args->worker_layers = NULL;
     args->rpc_bind_all = false;
@@ -1006,6 +1013,15 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->queue_size = atoi(argv[++i]);
             if (args->queue_size < 0) {
                 fprintf(stderr, "Error: --queue-size must be >= 0\n");
+                return TN_ERR_INVALID_CONFIG;
+            }
+        } else if (strcmp(argv[i], "--max-queued-tokens") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            args->max_queued_tokens = strtoll(argv[++i], &end, 10);
+            if (!end || *end || args->max_queued_tokens < 0 ||
+                args->max_queued_tokens > DAVROS_MAX_QUEUED_TOKENS_MAX) {
+                fprintf(stderr, "Error: --max-queued-tokens must be 0..%lld\n",
+                        (long long)DAVROS_MAX_QUEUED_TOKENS_MAX);
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--queue-timeout") == 0 && i + 1 < argc) {

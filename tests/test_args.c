@@ -86,6 +86,16 @@ static void test_max_batched_tokens_and_max_seqs(void) {
                 "--admission reserve");
     TEST_ASSERT_EQ(parse_args(&args, 5, a8), TN_ERR_INVALID_CONFIG,
                    "--admission evict is rejected");
+    /* --max-queued-tokens: 0 (off) by default, a count, not negative or text. */
+    char *a9[] = {"prog", "--model", "m.gguf", "--max-queued-tokens", "4096"};
+    char *a10[] = {"prog", "--model", "m.gguf", "--max-queued-tokens", "-1"};
+    char *a11[] = {"prog", "--model", "m.gguf", "--max-queued-tokens", "4k"};
+    TEST_ASSERT(parse_args(&args, 3, a0) == TN_OK && args.max_queued_tokens == 0,
+                "--max-queued-tokens off by default");
+    TEST_ASSERT(parse_args(&args, 5, a9) == TN_OK && args.max_queued_tokens == 4096,
+                "--max-queued-tokens 4096");
+    TEST_ASSERT_EQ(parse_args(&args, 5, a10), TN_ERR_INVALID_CONFIG, "--max-queued-tokens -1");
+    TEST_ASSERT_EQ(parse_args(&args, 5, a11), TN_ERR_INVALID_CONFIG, "--max-queued-tokens 4k");
 }
 
 /* --log-level: info by default, the four names, anything else refused. */

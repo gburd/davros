@@ -1588,6 +1588,7 @@ int main(int argc, char **argv) {
             !t.chat_template ? "none" : (chat_template_from_file ? "file" : "gguf");
         api_ctx.server_config.best_of = args.best_of;
         api_ctx.server_config.queue_size = args.queue_size;
+        api_ctx.server_config.max_queued_tokens = args.max_queued_tokens;
         api_ctx.server_config.queue_timeout_s = args.queue_timeout_s;
         api_ctx.server_config.parallel = args.parallel;
         int batch_given = args.parallel_batch > 0;
