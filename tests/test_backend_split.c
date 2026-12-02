@@ -32,9 +32,12 @@
  * (DvPartSpec.host_ffn, engine/host_ffn) on the Vulkan device, the FFN of
  * every routed-expert layer on the host (--cpu-moe) and of the first half
  * (--n-cpu-moe n/2), against the whole model on the GPU: the median row's
- * logits within 2e-2 (trace_match), the same greedy 32 tokens, less device
- * memory, and the host ran each of its layers once per step. Then the
- * split with every step streamed (DvHostFfn.stream_rows 1: the host layers'
+ * logits within 2e-2 (trace_match), the same picks wherever the whole
+ * model's are not near ties, less device memory, and the host ran each of
+ * its layers once per step. Both slots decode (two rows a step) on the
+ * whole model's tokens, each slot is compared alone, and every row the
+ * host returns has the bits of that row's FFN run alone (RowCheck).
+ * Then the split with every step streamed (DvHostFfn.stream_rows 1: the host layers'
  * experts copied to the GPU each step and run there): the GPU's own
  * kernels on the same weights, so the logits equal the whole model's bit
  * for bit and the host runs no layer.
@@ -48,8 +51,10 @@
 #include "kv_cache/kv_quant_ops.h"
 #include "kv_cache/kv_strategy.h"
 #include "math/simd_dispatch.h"
+#include "speculative/spec_scratch.h"
 #include "threading/thread_pool.h"
 #include "transformer/dense_matmul_dispatch.h"
+#include "transformer/ffn.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -134,22 +139,31 @@ static double rel_l2(const float *a, const float *b, int n) {
 
 /* The trace of a placement: the prefill step's two logits rows (slot 0's
  * 6 tokens, slot 1's 3, mixed in one step) and DECODE greedy tokens of
- * slot 0 after it, with their logits. */
+ * slot 0 after it, with their logits. With `both`, each decode step holds
+ * slot 1's next token too (two rows), and decode1 and tokens1 are slot
+ * 1's. */
 typedef struct {
     float *prefill;            /* [2][V] */
     float *decode;             /* [DECODE][V] */
+    float *decode1;            /* [DECODE][V], with both */
     int    tokens[DECODE];
+    int    tokens1[DECODE];
     int    ok;
 } Trace;
 
-static void trace_free(Trace *t) { free(t->prefill); free(t->decode); }
+static void trace_free(Trace *t) { free(t->prefill); free(t->decode); free(t->decode1); }
 
-static Trace trace(const Placement *pl) {
+/* With force, each decode step feeds force's tokens (its greedy picks)
+ * instead of the placement's own, so both traces see the same contexts and
+ * a near tie cannot send them down different text; tokens and tokens1 are
+ * still the placement's own picks. */
+static Trace trace_rows(const Placement *pl, int both, const Trace *force) {
     Trace t;
     memset(&t, 0, sizeof(t));
     t.prefill = (float *)malloc((size_t)2 * V * sizeof(float));
     t.decode = (float *)malloc((size_t)DECODE * V * sizeof(float));
-    if (!t.prefill || !t.decode) return t;
+    t.decode1 = both ? (float *)malloc((size_t)DECODE * V * sizeof(float)) : NULL;
+    if (!t.prefill || !t.decode || (both && !t.decode1)) return t;
     static const int tk[9] = { 1, 504, 3458, 314, 260, 3575, 1, 9690, 314 };
     static const int ps[9] = { 0, 1, 2, 3, 4, 5, 0, 1, 2 }, sl[9] = { 0, 0, 0, 0, 0, 0, 1, 1, 1 };
     static const unsigned char wt[9] = { 0, 0, 0, 0, 0, 1, 0, 0, 1 };
@@ -157,19 +171,29 @@ static Trace trace(const Placement *pl) {
     float *l = run(pl, &s);
     if (!l) return t;
     memcpy(t.prefill, l, (size_t)2 * V * sizeof(float));
-    int tok = argmax(l, V);
+    const float *fp = force ? force->prefill : l;
+    int tok[2] = { argmax(fp, V), argmax(fp + V, V) };
     for (int i = 0; i < DECODE; i++) {
-        int pos = 6 + i, slot = 0;
-        DvStep d = { 1, &tok, NULL, &pos, &slot, NULL };
+        int pos[2] = { 6 + i, 3 + i }, slot[2] = { 0, 1 };
+        DvStep d = { both ? 2 : 1, tok, NULL, pos, slot, NULL };
         l = run(pl, &d);
         if (!l) return t;
         memcpy(t.decode + (size_t)i * V, l, (size_t)V * sizeof(float));
-        tok = argmax(l, V);
-        t.tokens[i] = tok;
+        tok[0] = t.tokens[i] = argmax(l, V);
+        if (both) {
+            memcpy(t.decode1 + (size_t)i * V, l + V, (size_t)V * sizeof(float));
+            tok[1] = t.tokens1[i] = argmax(l + V, V);
+        }
+        if (force) {
+            tok[0] = force->tokens[i];
+            tok[1] = force->tokens1[i];
+        }
     }
     t.ok = 1;
     return t;
 }
+
+static Trace trace(const Placement *pl) { return trace_rows(pl, 0, NULL); }
 
 static void test_cpu_split(int k) {
     const DvBackendOps *cpu = dv_backend_cpu();
@@ -250,30 +274,116 @@ static int cmp_double(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
-/* The MoE split's logits against the whole model on the GPU: the median
- * row's relative L2 within 2e-2 and the same greedy tokens. Not every row:
- * the host's experts run on 8-bit activations (Q8_K) and the GPU's on f32,
- * so a near-tied router pick flips now and then and moves that row's
- * logits by 1e-1 (TinyMixtral: 1 to 6 of the 34 rows above 1e-2, the
- * median 7e-3). A segment wired wrong moves every row. */
-static void trace_match(const Trace *a, const Trace *b, const char *what) {
-    TEST_ASSERT(a->ok && b->ok, "both placements ran");
-    if (!a->ok || !b->ok) return;
-    double e[2 + DECODE];
-    for (int r = 0; r < 2; r++)
-        e[r] = rel_l2(b->prefill + (size_t)r * V, a->prefill + (size_t)r * V, V);
-    for (int i = 0; i < DECODE; i++)
-        e[2 + i] = rel_l2(b->decode + (size_t)i * V, a->decode + (size_t)i * V, V);
-    qsort(e, 2 + DECODE, sizeof(e[0]), cmp_double);
-    double median = e[(2 + DECODE) / 2];
-    printf("  %s: relative L2 median %.2e, worst %.2e\n", what, median, e[1 + DECODE]);
+/* A pick a placement may make differently: the reference's top two
+ * logits within this many nats (TinyMixtral on the RTX 3070 Ti: 0.12 at
+ * slot 1's second decode step with --n-cpu-moe n/2). */
+#define TIE_MARGIN 0.5
+
+/* The gap between x's two largest values. */
+static double top2_gap(const float *x, int n) {
+    float a = x[0] > x[1] ? x[0] : x[1], b = x[0] > x[1] ? x[1] : x[0];
+    for (int i = 2; i < n; i++) {
+        if (x[i] > a) { b = a; a = x[i]; }
+        else if (x[i] > b) b = x[i];
+    }
+    return (double)a - b;
+}
+
+/* The MoE split's logits against the whole model on the GPU, each slot
+ * alone, on the whole model's tokens (trace_rows' force): the median
+ * row's relative L2 within 2e-2, and the same pick wherever the whole
+ * model's top two are more than TIE_MARGIN apart. Not every row within
+ * 2e-2: the host's experts run on 8-bit activations (Q8_K) and the GPU's
+ * on f32, so a near-tied router pick flips now and then and moves that
+ * row's logits by 1e-1 (TinyMixtral: 1 to 6 of the 34 rows above 1e-2,
+ * the median 7e-3). A segment wired wrong moves every row; a row handed
+ * over wrong moves that slot's rows (both slots decode, so the second row
+ * of each step is one). The host's rows are checked bit for bit apart
+ * (RowCheck). */
+static void slot_match(const Trace *a, const Trace *b, int k, const char *what) {
+    const float *da = k ? a->decode1 : a->decode, *db = k ? b->decode1 : b->decode;
+    double e[1 + DECODE];
+    int ties = 0, clear = 0;
+    for (int i = 0; i <= DECODE; i++) {
+        const float *ra = i ? da + (size_t)(i - 1) * V : a->prefill + (size_t)k * V;
+        const float *rb = i ? db + (size_t)(i - 1) * V : b->prefill + (size_t)k * V;
+        e[i] = rel_l2(rb, ra, V);
+        if (argmax(ra, V) == argmax(rb, V)) continue;
+        double gap = top2_gap(ra, V);
+        if (gap < TIE_MARGIN) { ties++; continue; }
+        if (clear++ < 3)
+            printf("  row %d picks %d against %d, a margin of %.3f\n", i, argmax(rb, V),
+                   argmax(ra, V), gap);
+    }
+    qsort(e, 1 + DECODE, sizeof(e[0]), cmp_double);
+    double median = e[(1 + DECODE) / 2];
+    printf("  %s, slot %d: relative L2 median %.2e, worst %.2e; %d other pick%s at a near tie\n",
+           what, k, median, e[DECODE], ties, ties == 1 ? "" : "s");
     TEST_ASSERT(median < 2e-2, "the median row's logits within 2e-2 of the whole model on the GPU");
-    for (int i = 0; i < DECODE; i++)
-        if (a->tokens[i] != b->tokens[i]) {
-            printf("  diverged at decode step %d: %d against %d\n", i, b->tokens[i], a->tokens[i]);
-            break;
-        }
-    TEST_ASSERT(memcmp(a->tokens, b->tokens, sizeof(a->tokens)) == 0, "the same greedy 32 tokens");
+    TEST_ASSERT(clear == 0, "the whole model's picks wherever its top two are TIE_MARGIN apart");
+}
+
+static void trace_match(const Trace *a, const Trace *b, const char *what) {
+    TEST_ASSERT(a->ok && b->ok && a->decode1 && b->decode1, "both placements ran");
+    if (!a->ok || !b->ok || !a->decode1 || !b->decode1) return;
+    slot_match(a, b, 0, what);
+    slot_match(a, b, 1, what);
+}
+
+/* The host's half row by row: wraps the split's DvHostFfn.run and checks
+ * each row it returns against ffn_forward_batch on that row alone, which
+ * engine/host_ffn.h promises gives the same bits whatever the step's other
+ * rows. That covers every row of every step without a tolerance. */
+typedef struct {
+    DvHostFfn         ffn;      /* what the part gets */
+    const DvHostFfn  *inner;    /* the HostFfn's own */
+    SpecBatchScratch  sb;       /* one row */
+    RunState          rs;
+    float            *in;       /* [ROWS][dim] the rows as the device handed them */
+    unsigned long long rows, bad;
+} RowCheck;
+
+static int rowcheck_run(void *ud, int layer, float *x, int n) {
+    RowCheck *c = (RowCheck *)ud;
+    const int dim = M.config.dim;
+    const size_t row = (size_t)dim * sizeof(float);
+    if (n < 1 || n > ROWS) return -1;
+    memcpy(c->in, x, (size_t)n * row);
+    if (c->inner->run(c->inner->ud, layer, x, n) != 0) return -1;
+    for (int r = 0; r < n; r++) {
+        memcpy(c->sb.x, c->in + (size_t)r * dim, row);
+        if (ffn_forward_batch(&c->rs, &c->sb, &M.weights, &M.config, &M.moe_config, layer, 1, TP) !=
+            TN_OK)
+            return -1;
+        c->rows++;
+        c->bad += memcmp(c->sb.x, x + (size_t)r * dim, row) != 0;
+    }
+    return 0;
+}
+
+static void rowcheck_par(void *ud, void (*fn)(void *arg, int i0, int i1), void *arg, int n) {
+    RowCheck *c = (RowCheck *)ud;
+    c->inner->par(c->inner->ud, fn, arg, n);
+}
+
+static int rowcheck_init(RowCheck *c, const DvHostFfn *inner) {
+    memset(c, 0, sizeof(*c));
+    c->ffn = *inner;
+    c->ffn.run = rowcheck_run;
+    c->ffn.par = rowcheck_par;
+    c->ffn.ud = c;
+    c->inner = inner;
+    c->in = (float *)malloc((size_t)ROWS * M.config.dim * sizeof(float));
+    if (!c->in || spec_batch_scratch_alloc(&c->sb, &M.config, 1) != TN_OK ||
+        run_state_alloc_ex(&c->rs, &M.config, 1, true) != TN_OK)
+        return -1;
+    return 0;
+}
+
+static void rowcheck_free(RowCheck *c) {
+    free(c->in);
+    spec_batch_scratch_free(&c->sb);
+    run_state_free(&c->rs);
 }
 
 /* Part 5, the MoE split: the model on vk with the FFN of the routed-expert
@@ -282,19 +392,22 @@ static void trace_match(const Trace *a, const Trace *b, const char *what) {
 static void moe_split_case(const DvBackendOps *vk, const Trace *a, size_t whole_b, int n_first,
                            int stream) {
     HostFfn h;
+    RowCheck rc;
     int n = M.config.n_layers;
     TEST_ASSERT(host_ffn_init(&h, &M.config, &M.weights, &M.moe_config, TP, ROWS, n_first) == 0,
                 "the host FFN of the split");
+    TEST_ASSERT(rowcheck_init(&rc, &h.ffn) == 0, "the row check's scratch");
     h.stream_rows = stream;
     char err[256] = "";
     DvDevice *d = vk->open(dev_index(vk), err, sizeof(err));
-    DvPartSpec spec = { 0, n, 2, SEQ, ROWS, &M.moe_config, &h.ffn };
+    DvPartSpec spec = { 0, n, 2, SEQ, ROWS, &M.moe_config, &rc.ffn };
     Placement split = { 0 };
     split.part[0] = d ? vk->part_create(d, &M.config, &M.weights, &spec, err, sizeof(err)) : NULL;
     TEST_ASSERT(split.part[0] != NULL, "a GPU part with its experts on the host");
     if (!split.part[0]) {
         printf("  (%s)\n", err);
         if (d) (vk->close)(d);
+        rowcheck_free(&rc);
         host_ffn_free(&h);
         return;
     }
@@ -307,17 +420,20 @@ static void moe_split_case(const DvBackendOps *vk, const Trace *a, size_t whole_
            "%.1f MB)\n", nh, n, split_b / 1e6, whole_b / 1e6);
     TEST_ASSERT(nh > 0 && split_b < whole_b,
                 "the split's GPU part holds less than the whole model");
-    Trace b = trace(&split);
+    Trace b = trace_rows(&split, 1, a);
     char what[64];
     if (stream) {
+        const size_t dv = (size_t)DECODE * V * sizeof(float);
         TEST_ASSERT(h.stream_rows == stream, "the part streams the steps it was asked to");
         TEST_ASSERT(a->ok && b.ok, "both placements ran");
         if (a->ok && b.ok) {
             TEST_ASSERT(memcmp(a->prefill, b.prefill, (size_t)2 * V * sizeof(float)) == 0 &&
-                        memcmp(a->decode, b.decode, (size_t)DECODE * V * sizeof(float)) == 0,
+                        memcmp(a->decode, b.decode, dv) == 0 &&
+                        memcmp(a->decode1, b.decode1, dv) == 0,
                         "streamed MoE split: logits bit-identical to the whole model on the GPU");
-            TEST_ASSERT(memcmp(a->tokens, b.tokens, sizeof(a->tokens)) == 0,
-                        "streamed MoE split: same 32 tokens");
+            TEST_ASSERT(memcmp(a->tokens, b.tokens, sizeof(a->tokens)) == 0 &&
+                        memcmp(a->tokens1, b.tokens1, sizeof(a->tokens1)) == 0,
+                        "streamed MoE split: same 32 tokens on both slots");
         }
         TEST_ASSERT(h.calls == 0, "streamed: the host ran no layer's FFN");
     } else {
@@ -326,9 +442,14 @@ static void moe_split_case(const DvBackendOps *vk, const Trace *a, size_t whole_
         /* One host run per host layer per step: the prefill and DECODE steps. */
         TEST_ASSERT(h.calls == (unsigned long long)(1 + DECODE) * (unsigned long long)nh,
                     "the host ran each of its layers' FFN once per step");
+        printf("  host rows checked alone: %llu, %llu with other bits\n", rc.rows, rc.bad);
+        TEST_ASSERT(rc.rows == (unsigned long long)(9 + 2 * DECODE) * (unsigned long long)nh &&
+                        rc.bad == 0,
+                    "every row the host returns has the bits of its FFN run alone");
     }
     trace_free(&b);
     placement_free(&split);
+    rowcheck_free(&rc);
     host_ffn_free(&h);
 }
 
@@ -349,7 +470,7 @@ static void test_moe_split(const DvBackendOps *vk) {
     }
     printf("  GPU: %s\n", vk->device_name(whole.dev[0]));
     size_t whole_b = vk->part_memory(whole.part[0]);
-    Trace a = trace(&whole);
+    Trace a = trace_rows(&whole, 1, NULL);
     placement_free(&whole);
     moe_split_case(vk, &a, whole_b, n, 0);
     moe_split_case(vk, &a, whole_b, n / 2, 0);
