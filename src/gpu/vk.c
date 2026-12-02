@@ -109,6 +109,7 @@ struct VkCtx {
     int              coopmat;       /* 16x16x16 f16 x f16 -> f32 subgroup matrices, subgroups of 32 */
     int              coopmat_s8;    /* also 16x16x32 s8 x s8 -> s32 (matmul_q8_cm.comp) */
     int              idot;          /* 4x8-bit packed integer dot products (matvec_q8.comp) */
+    int              rte16;         /* pipelines ask for round-to-nearest-even f16 (spirv_rte16) */
     /* VK_EXT_subgroup_size_control with full compute subgroups (and
      * subgroup shuffles): the range a pipeline can require (vk_pipe_new_sg);
      * 0, 0 without. */
@@ -527,6 +528,23 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
         c->idot = ie && ie[0] == '0' ? 0 : ie && ie[0] == '1' ? 1
                 : pid.integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE;
     }
+    /* f16 rounding (2026-12-02): a shader's f32 -> f16 conversions round as
+     * the driver likes unless the module asks for round-to-nearest-even, and
+     * NVIDIA's (a T4, driver 595) truncate: test_vk_ops' f16 matmul_cm
+     * checks fail on it at rel L2 4-9e-4, and pass against a reference that
+     * truncates. spirv_rte16() asks, where the device can set the f16 mode
+     * alone; with INDEPENDENCE_NONE (ANV) it would have to set every width
+     * together, which this leaves alone. */
+    VkPhysicalDeviceFloatControlsProperties fcp;
+    memset(&fcp, 0, sizeof(fcp));
+    fcp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
+    VkPhysicalDeviceProperties2 fp2;
+    memset(&fp2, 0, sizeof(fp2));
+    fp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    fp2.pNext = &fcp;
+    vkGetPhysicalDeviceProperties2(c->phys, &fp2);
+    c->rte16 = fcp.shaderRoundingModeRTEFloat16 &&
+               fcp.roundingModeIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL;
     /* Subgroup size control (2026-11-15): without it a driver may run a
      * compute pipeline in subgroups narrower than gl_SubgroupSize says (ANV
      * on an Iris Xe: 16 live lanes of a reported 32), which breaks kernels
@@ -1174,6 +1192,60 @@ int vk_download(VkCtx *c, const VkBuf *src, size_t src_off, void *dst, size_t by
     return 0;
 }
 
+/* A copy of SPIR-V module m (n words) that asks for round-to-nearest-even
+ * f16 conversions: the RoundingModeRTE capability, the SPV_KHR_float_controls
+ * extension (core in Vulkan 1.2, declared all the same), and the execution
+ * mode RoundingModeRTE 16 on its first entry point (each davros shader has
+ * one), as llama.cpp patches its
+ * shaders where the device allows it. The module's layout fixes where each
+ * goes: capabilities first, then extensions, then (after the imports and
+ * the memory model) the entry point and its execution modes. *out_words is
+ * the copy's length; NULL on a module it cannot read (no entry point) or
+ * without memory, and the caller then uses m as it is. Words are counted,
+ * never trusted past n. */
+static uint32_t *spirv_rte16(const uint32_t *m, size_t n, size_t *out_words) {
+    enum { OP_EXTENSION = 10, OP_ENTRY_POINT = 15, OP_EXECUTION_MODE = 16, OP_CAPABILITY = 17,
+           CAP_RTE = 4467, MODE_RTE = 4462 };
+    static const char ext[] = "SPV_KHR_float_controls";   /* 23 bytes with its NUL: 6 words */
+    enum { EXT_WORDS = 1 + (sizeof(ext) + 3) / 4 };
+    size_t cap_end = 5, ext_end = 0, entry_end = 0, entry_id = 0;
+    for (size_t i = 5; i < n; ) {
+        uint32_t op = m[i] & 0xffffu, len = m[i] >> 16;
+        if (len == 0 || i + len > n) return NULL;
+        if (op == OP_CAPABILITY) cap_end = i + len;
+        if (op == OP_EXTENSION) ext_end = i + len;
+        if (op == OP_ENTRY_POINT && len >= 3) {
+            if (!entry_end) entry_id = m[i + 2];
+            entry_end = i + len;
+        } else if (entry_end) {
+            break;   /* the execution modes follow the last entry point */
+        }
+        i += len;
+    }
+    if (!entry_end) return NULL;
+    if (!ext_end) ext_end = cap_end;
+    size_t add = 2 + EXT_WORDS + 4;
+    uint32_t *o = (uint32_t *)malloc((n + add) * sizeof(uint32_t));
+    if (!o) return NULL;
+    uint32_t ext_op[EXT_WORDS];
+    memset(ext_op, 0, sizeof(ext_op));
+    ext_op[0] = (uint32_t)EXT_WORDS << 16 | OP_EXTENSION;
+    memcpy(&ext_op[1], ext, sizeof(ext));
+    const uint32_t cap_op[2] = { 2u << 16 | OP_CAPABILITY, CAP_RTE };
+    const uint32_t mode_op[4] = { 4u << 16 | OP_EXECUTION_MODE, (uint32_t)entry_id, MODE_RTE, 16 };
+    /* Copy in order, each insertion at its place (cap_end <= ext_end < entry_end). */
+    size_t w = 0;
+    memcpy(o + w, m, cap_end * 4); w += cap_end;
+    memcpy(o + w, cap_op, sizeof(cap_op)); w += 2;
+    memcpy(o + w, m + cap_end, (ext_end - cap_end) * 4); w += ext_end - cap_end;
+    memcpy(o + w, ext_op, sizeof(ext_op)); w += EXT_WORDS;
+    memcpy(o + w, m + ext_end, (entry_end - ext_end) * 4); w += entry_end - ext_end;
+    memcpy(o + w, mode_op, sizeof(mode_op)); w += 4;
+    memcpy(o + w, m + entry_end, (n - entry_end) * 4); w += n - entry_end;
+    *out_words = w;
+    return o;
+}
+
 VkPipe *vk_pipe_new(VkCtx *c, const uint32_t *spirv, size_t spirv_bytes, uint32_t push_bytes,
                     const uint32_t *spec, uint32_t n_spec) {
     return vk_pipe_new_sg(c, spirv, spirv_bytes, push_bytes, spec, n_spec, 0);
@@ -1185,8 +1257,13 @@ VkPipe *vk_pipe_new_sg(VkCtx *c, const uint32_t *spirv, size_t spirv_bytes, uint
     VkPipe *p = (VkPipe *)calloc(1, sizeof(*p));
     if (!p) return NULL;
     p->push_bytes = push_bytes;
-    VkShaderModuleCreateInfo smi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, spirv_bytes, spirv };
-    if (vkCreateShaderModule(c->dev, &smi, NULL, &p->mod) != VK_SUCCESS) { free(p); return NULL; }
+    size_t rte_words = 0;
+    uint32_t *rte = c->rte16 ? spirv_rte16(spirv, spirv_bytes / 4, &rte_words) : NULL;
+    VkShaderModuleCreateInfo smi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0,
+                                     rte ? rte_words * 4 : spirv_bytes, rte ? rte : spirv };
+    VkResult mr = vkCreateShaderModule(c->dev, &smi, NULL, &p->mod);
+    free(rte);
+    if (mr != VK_SUCCESS) { free(p); return NULL; }
     VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes };
     VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 0, NULL,
                                        push_bytes ? 1u : 0u, push_bytes ? &pcr : NULL };
