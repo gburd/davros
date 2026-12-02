@@ -3584,6 +3584,175 @@ static void test_olmo2_matches_reference(void) {
 }
 
 
+/* A command-r (layers 1) or cohere2 (layers 2, sliding_window_pattern 2:
+ * layer 0 windowed over 2 positions with RoPE, layer 1 full and without
+ * RoPE) fixture: dim D (8), 2 heads of 4, one KV head; LayerNorm without a
+ * bias, a parallel SwiGLU FFN, the tied head, logit_scale 0.25. */
+static GGUFHeader *build_cohere(int c2) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), c2 ? "cohere2" : "command-r");
+    const int nl = c2 ? 2 : 1, kw = KVH * (D / H);
+    meta_arch_u32(h, "embedding_length", D);
+    meta_arch_u32(h, "block_count", (uint32_t)nl);
+    meta_arch_u32(h, "attention.head_count", H);
+    meta_arch_u32(h, "attention.head_count_kv", KVH);
+    meta_arch_u32(h, "feed_forward_length", FF);
+    meta_f32(h, "attention.layer_norm_epsilon", 1e-5f);
+    meta_f32(h, "logit_scale", 0.25f);
+    if (c2) {
+        meta_arch_u32(h, "attention.sliding_window", 2);
+        meta_arch_u32(h, "attention.sliding_window_pattern", 2);
+    }
+    tensor_f32(h, "token_embd.weight", D, V);
+    tensor_f32(h, "output_norm.weight", D, 0);
+    char n[64];
+    for (int l = 0; l < nl; l++) {
+#define CT(sfx, a, b) (snprintf(n, sizeof(n), "blk.%d." sfx, l), tensor_f32(h, n, (a), (b)))
+        CT("attn_norm.weight", D, 0);
+        CT("attn_q.weight", D, D);
+        CT("attn_k.weight", D, (uint64_t)kw);
+        CT("attn_v.weight", D, (uint64_t)kw);
+        CT("attn_output.weight", D, D);
+        CT("ffn_gate.weight", D, FF);
+        CT("ffn_up.weight", D, FF);
+        CT("ffn_down.weight", FF, D);
+#undef CT
+    }
+    for (uint64_t i = 0; i < h->n_tensors; i++) {
+        GGUFTensor *ts = &h->tensors[i];
+        float *d = (float *)ts->data;
+        const int qk = strstr(ts->name, "attn_q.") || strstr(ts->name, "attn_k.");
+        float base = strstr(ts->name, "norm") ? 1.0f : 0.0f, amp = qk ? 3.0f : 0.3f;
+        for (size_t k = 0; k < ts->size_bytes / sizeof(float); k++)
+            d[k] = base + amp * sinf(0.7f * (float)k + 1.3f * (float)i);
+    }
+    return h;
+}
+
+/* Scalar Command-R / Cohere2 forward written from llama.cpp's command-r.cpp
+ * and cohere2.cpp: per layer LayerNorm (no bias), Q/K/V, NORM rotation of
+ * the whole head on the RoPE layers, attention over the window on the
+ * windowed ones, output projection; SwiGLU of the same normed input; both
+ * outputs added to the residual; final LayerNorm, the tied head, times
+ * logit_scale. Logits of the last of n_pos tokens 1, 2, ... */
+static void ref_cohere(GGUFHeader *h, int c2, int n_pos, float *logits) {
+    enum { MAXP = 8, ML = 2 };
+    static float kc[ML][MAXP][DMAX], vc[ML][MAXP][DMAX];
+    float x[DMAX], xb[DMAX], q[DMAX], o[DMAX], a[DMAX], fa[FF], fb[FF], tmp[DMAX];
+    static const float zero[DMAX];
+    const int nl = c2 ? 2 : 1, HD = D / H, kw = KVH * HD;
+    char n[64];
+#define CW(l, sfx) (snprintf(n, sizeof(n), "blk.%d." sfx, (l)), tdata(h, n))
+    for (int pos = 0; pos < n_pos; pos++) {
+        for (int i = 0; i < D; i++) x[i] = tdata(h, "token_embd.weight")[(pos + 1) * D + i];
+        for (int l = 0; l < nl; l++) {
+            const int swa = c2 && l == 0, rope = !c2 || l == 0;
+            ref_layernorm(xb, x, CW(l, "attn_norm.weight"), zero, D);
+            ref_matvec(q, xb, CW(l, "attn_q.weight"), D, D);
+            ref_matvec(kc[l][pos], xb, CW(l, "attn_k.weight"), D, kw);
+            ref_matvec(vc[l][pos], xb, CW(l, "attn_v.weight"), D, kw);
+            for (int hh = 0; rope && hh < H + KVH; hh++) {
+                float *r = hh < H ? q + hh * HD : kc[l][pos] + (hh - H) * HD;
+                for (int i = 0; i < HD / 2; i++) {
+                    float th = (float)pos / powf(10000.0f, (float)(2 * i) / (float)HD);
+                    float c = cosf(th), sn = sinf(th), p0 = r[2 * i], p1 = r[2 * i + 1];
+                    r[2 * i] = p0 * c - p1 * sn;
+                    r[2 * i + 1] = p0 * sn + p1 * c;
+                }
+            }
+            const int t0 = swa && pos >= 2 ? pos - 1 : 0;
+            for (int hh = 0; hh < H; hh++) {
+                const int kh = hh / (H / KVH);
+                float att[MAXP], mx = -1e30f, sum = 0.0f;
+                for (int tt = t0; tt <= pos; tt++) {
+                    float sc = 0.0f;
+                    for (int i = 0; i < HD; i++) sc += q[hh * HD + i] * kc[l][tt][kh * HD + i];
+                    att[tt] = sc / sqrtf((float)HD);
+                    if (att[tt] > mx) mx = att[tt];
+                }
+                for (int tt = t0; tt <= pos; tt++) { att[tt] = expf(att[tt] - mx); sum += att[tt]; }
+                for (int i = 0; i < HD; i++) {
+                    float acc = 0.0f;
+                    for (int tt = t0; tt <= pos; tt++) acc += att[tt] / sum * vc[l][tt][kh * HD + i];
+                    o[hh * HD + i] = acc;
+                }
+            }
+            ref_matvec(a, o, CW(l, "attn_output.weight"), D, D);
+            ref_matvec(fa, xb, CW(l, "ffn_gate.weight"), D, FF);
+            ref_matvec(fb, xb, CW(l, "ffn_up.weight"), D, FF);
+            for (int i = 0; i < FF; i++) fa[i] = fa[i] / (1.0f + expf(-fa[i])) * fb[i];
+            ref_matvec(tmp, fa, CW(l, "ffn_down.weight"), FF, D);
+            for (int i = 0; i < D; i++) x[i] += a[i] + tmp[i];
+        }
+    }
+#undef CW
+    ref_layernorm(xb, x, tdata(h, "output_norm.weight"), zero, D);
+    for (int v = 0; v < V; v++) {
+        float acc = 0.0f;
+        for (int i = 0; i < D; i++) acc += bf16_trunc(tdata(h, "token_embd.weight")[v * D + i]) * xb[i];
+        logits[v] = 0.25f * acc;
+    }
+}
+
+/* Command-R and Cohere2 match the reference one token at a time and
+ * batched; Cohere2's second layer has no RoPE and its first a window. */
+static void test_cohere_matches_reference(void) {
+    for (int c2 = 0; c2 < 2; c2++) {
+        const int NP = 4;
+        GGUFHeader *h = build_cohere(c2);
+        Loaded L;
+        TernaryError le = load(h, &L);
+        TEST_ASSERT(le == TN_OK && weights_gguf_last_unused_count() == 0,
+                    c2 ? "cohere2 fixture loads, every tensor used"
+                       : "command-r fixture loads, every tensor used");
+        if (le != TN_OK) { unload(&L, h); continue; }
+        TEST_ASSERT(L.cfg.layer_norm && L.cfg.parallel_ffn && L.cfg.logit_scale == 0.25f &&
+                    (!c2 || (config_layer_is_swa(&L.cfg, 0) && !config_layer_is_swa(&L.cfg, 1) &&
+                             !config_layer_is_nope(&L.cfg, 0) && config_layer_is_nope(&L.cfg, 1))),
+                    "LayerNorm, parallel SwiGLU, logit scale; cohere2: window and RoPE on layer 0");
+        float ref[V], maxr = 0.0f, d1 = INFINITY, d2 = INFINITY;
+        ref_cohere(h, c2, NP, ref);
+        for (int v = 0; v < V; v++) if (fabsf(ref[v]) > maxr) maxr = fabsf(ref[v]);
+        L.cfg.seq_len = 8;
+        RunState s;
+        if (run_state_alloc_model(&s, &L.cfg, &L.mc, 8) == TN_OK) {
+            float *lg = NULL;
+            for (int pos = 0; pos < NP; pos++)
+                lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+            d1 = 0.0f;
+            for (int v = 0; lg && v < V; v++) d1 = fmaxf(d1, fabsf(lg[v] - ref[v]));
+            if (!lg) d1 = INFINITY;
+            run_state_free_model(&s, &L.cfg, &L.mc);
+        }
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s matches the reference (%.3g of %.3g)", h->arch, (double)d1,
+                 (double)maxr);
+        TEST_ASSERT(maxr > 0.0f && d1 <= 1e-4f * maxr + 1e-6f, msg);
+        SpecBatchScratch sb;
+        memset(&sb, 0, sizeof(sb));
+        if (run_state_alloc_model(&s, &L.cfg, &L.mc, 8) == TN_OK &&
+            spec_batch_scratch_alloc(&sb, &L.cfg, NP) == TN_OK) {
+            int toks[4] = { 1, 2, 3, 4 }, pos[4] = { 0, 1, 2, 3 };
+            RunState *st[4] = { &s, &s, &s, &s };
+            unsigned char want[4] = { 0, 0, 0, 1 };
+            float lg[V];
+            if (transformer_forward_multi_ex(toks, pos, st, NP, want, &L.cfg, &L.w, &sb, &L.mc,
+                                             NULL, lg) == TN_OK) {
+                d2 = 0.0f;
+                for (int v = 0; v < V; v++) d2 = fmaxf(d2, fabsf(lg[v] - ref[v]));
+            }
+            run_state_free_model(&s, &L.cfg, &L.mc);
+        }
+        spec_batch_scratch_free(&sb);
+        snprintf(msg, sizeof(msg), "%s batched prefill matches the reference (%.3g)", h->arch,
+                 (double)d2);
+        TEST_ASSERT(d2 <= 1e-4f * maxr + 1e-6f, msg);
+        unload(&L, h);
+    }
+}
+
+
 /* ── BERT encoder ─────────────────────────────────────────────────────── */
 
 #include "transformer/encoder.h"
@@ -4225,6 +4394,7 @@ int main(void) {
     RUN_TEST(test_starcoder2_matches_reference);
     RUN_TEST(test_granite_multipliers);
     RUN_TEST(test_olmo2_matches_reference);
+    RUN_TEST(test_cohere_matches_reference);
     RUN_TEST(test_bert_encoder_matches_reference);
     RUN_TEST(test_modern_bert_matches_reference);
     RUN_TEST(test_qwen3_reranker);

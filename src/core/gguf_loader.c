@@ -296,8 +296,8 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
 static const char *const k_supported_archs[] = {
     "llama", "llama4", "qwen2", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba",
     "nemotron_h_moe", "gemma2", "gemma3", "phi2", "phi3", "gpt-oss", "smollm3",
-    "starcoder2", "granite", "olmo2", "falcon", "bert", "nomic-bert", "modern-bert", "bitnet*",
-    NULL
+    "starcoder2", "granite", "olmo2", "falcon", "command-r", "cohere2", "bert", "nomic-bert",
+    "modern-bert", "bitnet*", NULL
 };
 
 /* Families whose names the generic path would accept but whose models it
@@ -315,6 +315,12 @@ static int arch_is_gemma(const char *arch) {
     return strcmp(arch, "gemma2") == 0 || strcmp(arch, "gemma3") == 0;
 }
 
+/* Command-R and Cohere2 (Command R7B): LayerNorm without a bias, a parallel
+ * block with a SwiGLU FFN, a logit scale. */
+static int arch_is_cohere(const char *arch) {
+    return strcmp(arch, "command-r") == 0 || strcmp(arch, "cohere2") == 0;
+}
+
 /* Phi-2 and Phi-3/3.5/4: partial rotary embedding. */
 static int arch_is_phi(const char *arch) {
     return strcmp(arch, "phi2") == 0 || strcmp(arch, "phi3") == 0;
@@ -328,7 +334,7 @@ static int arch_wide_attention(const char *arch) {
     return arch_is_gemma(arch) || arch_is_phi(arch) || strcmp(arch, "gpt-oss") == 0 ||
            strcmp(arch, "llama4") == 0 || strcmp(arch, "smollm3") == 0 ||
            strcmp(arch, "granite") == 0 || strcmp(arch, "olmo2") == 0 ||
-           strcmp(arch, "falcon") == 0;
+           strcmp(arch, "falcon") == 0 || arch_is_cohere(arch);
 }
 
 /* Bidirectional encoders (embedding models only, transformer/encoder.h). */
@@ -351,10 +357,11 @@ static int arch_gelu_layernorm(const char *arch) {
            strcmp(arch, "falcon") == 0;
 }
 
-/* Phi-2 and Falcon: one pre-norm feeds the attention and the FFN, their
- * outputs added to the residual together (Config.parallel_ffn). */
+/* Phi-2, Falcon, Command-R and Cohere2: one pre-norm feeds the attention
+ * and the FFN, their outputs added to the residual together
+ * (Config.parallel_ffn). */
 static int arch_parallel_block(const char *arch) {
-    return strcmp(arch, "phi2") == 0 || strcmp(arch, "falcon") == 0;
+    return strcmp(arch, "phi2") == 0 || strcmp(arch, "falcon") == 0 || arch_is_cohere(arch);
 }
 
 static int arch_supported(const char *arch) {
@@ -530,6 +537,53 @@ static TernaryError phi3_config(Config *cfg, const GGUFHeader *hdr) {
         cfg->rope_n_freq_factors = rd / 2;
         cfg->rope_factors_long = lf;
     }
+    return TN_OK;
+}
+
+/* Command-R and Cohere2 (2026-12-02), as llama.cpp's command-r.cpp and
+ * cohere2.cpp: LayerNorm without a bias, the attention and a SwiGLU FFN
+ * fed from it in parallel, the tied head's logits times logit_scale.
+ * Cohere2 (Command R7B) slides three of every four layers over
+ * attention.sliding_window positions with RoPE and gives the fourth full
+ * attention without RoPE. Command R+'s per-head QK LayerNorms are refused. */
+static TernaryError cohere_config(Config *cfg, const GGUFHeader *hdr) {
+    char k[128];
+    const int c2 = strcmp(hdr->arch, "cohere2") == 0;
+    if (gguf_find_tensor(hdr, "blk.0.attn_q_norm.weight")) {
+        fprintf(stderr, "[gguf_loader] %s: per-head query and key LayerNorms (Command R+) are "
+                        "not supported\n", hdr->arch);
+        return TN_ERR_UNSUPPORTED;
+    }
+    cfg->layer_norm   = 1;
+    cfg->parallel_ffn = 1;
+    snprintf(k, sizeof(k), "%s.attention.layer_norm_epsilon", hdr->arch);
+    cfg->rms_norm_eps = gguf_meta_f32(hdr, k, 1e-5f);
+    snprintf(k, sizeof(k), "%s.logit_scale", hdr->arch);
+    const GGUFMeta *ls = gguf_meta_find(hdr, k);
+    if ((c2 && !ls) || (ls && (ls->val_type != GGUF_VAL_FLOAT32 || !(ls->val.f32 > 0.0f)))) {
+        fprintf(stderr, "[gguf_loader] %s: logit_scale must be a positive float\n", hdr->arch);
+        return TN_ERR_INVALID_CONFIG;
+    }
+    cfg->logit_scale = ls ? ls->val.f32 : 0.0f;
+    if (!(cfg->rms_norm_eps > 0.0f && cfg->rms_norm_eps <= 1e-3f)) {
+        fprintf(stderr, "[gguf_loader] %s: attention.layer_norm_epsilon out of range\n", hdr->arch);
+        return TN_ERR_INVALID_CONFIG;
+    }
+    if (!c2) return TN_OK;
+    snprintf(k, sizeof(k), "%s.attention.sliding_window", hdr->arch);
+    const uint32_t win = gguf_meta_u32(hdr, k, 0);
+    snprintf(k, sizeof(k), "%s.attention.sliding_window_pattern", hdr->arch);
+    const uint32_t pat = gguf_meta_u32(hdr, k, 4);
+    if (win == 0 || win > (uint32_t)INT32_MAX || pat < 2) {
+        fprintf(stderr, "[gguf_loader] cohere2: attention.sliding_window must be positive and "
+                        "the pattern at least 2\n");
+        return TN_ERR_INVALID_CONFIG;
+    }
+    /* The windowed layers rotate with the global base and scale (llama.cpp
+     * cohere2.cpp get_rope_params), so rope_theta_swa stays 0. */
+    cfg->swa_window  = (int)win;
+    cfg->swa_pattern = (int)pat;
+    cfg->nope_step   = (int)pat;
     return TN_OK;
 }
 
@@ -781,6 +835,10 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
     if (strcmp(hdr->arch, "granite") == 0) {
         TernaryError ge = granite_config(cfg, hdr);
         if (ge != TN_OK) return ge;
+    }
+    if (arch_is_cohere(hdr->arch)) {
+        TernaryError ce = cohere_config(cfg, hdr);
+        if (ce != TN_OK) return ce;
     }
     if (strcmp(hdr->arch, "olmo2") == 0) {
         /* llama.cpp olmo2.cpp: QK-norm over all of Q and of K. OLMo 3's
@@ -3534,7 +3592,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         /* FFN norm (rms_ffn_weight); GPT-OSS names it post_attention_norm.
          * Phi-2 has none (a parallel FFN reads the attention's norm), and
          * LayerNorm biases. */
-        if (cfg->layer_norm) {
+        if (cfg->layer_norm && !arch_is_cohere(hdr->arch)) {
             snprintf(name_buf, sizeof(name_buf), "blk.%d.attn_norm.bias", l);
             w->att_norm_b[l] = f32_exact(hdr, name_buf, (size_t)dim);
             if (!w->att_norm_b[l]) return TN_ERR_INVALID_WEIGHTS;
