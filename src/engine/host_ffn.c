@@ -46,6 +46,22 @@ static void host_ffn_par(void *ud, void (*fn)(void *arg, int i0, int i1), void *
     threadpool_dispatch_chunked(h->tp, par_task, &j, n, 1);
 }
 
+/* DAVROS_MOE_STREAM_ROWS (a tuning variable): 0 never streams, N >= 1
+ * streams prompt steps of N rows or more; unset, or a value that is not a
+ * row count (warned), leaves it to the device's measurement (-1). */
+static int stream_rows_env(void) {
+    const char *sr = getenv("DAVROS_MOE_STREAM_ROWS");
+    if (!sr || !*sr) return -1;
+    char *end = NULL;
+    long v = strtol(sr, &end, 10);
+    if (end == sr || *end != '\0' || v < 0 || v > 1000000) {
+        DLOG_WARN("[moe-split] DAVROS_MOE_STREAM_ROWS={} is not a row count (0 or more); the "
+                  "device measures where streaming pays", sr);
+        return -1;
+    }
+    return (int)v;
+}
+
 const char *host_ffn_model_ok(const TransformerWeights *w, const MoEConfig *mc) {
     if (!mc || !mc->is_moe) return "not a routed-expert (MoE) model";
     if (!transformer_forward_multi_supported(w, mc) || moe_is_recurrent(mc))
@@ -76,9 +92,7 @@ int host_ffn_init(HostFfn *h, const Config *cfg, const TransformerWeights *w, co
     h->ffn.run = host_ffn_run;
     h->ffn.ud = h;
     h->ffn.par = host_ffn_par;
-    const char *sr = getenv("DAVROS_MOE_STREAM_ROWS");
-    h->stream_rows = sr && *sr ? atoi(sr) : -1;
-    if (h->stream_rows < -1) h->stream_rows = -1;
+    h->stream_rows = stream_rows_env();
     h->ffn.stream_rows = &h->stream_rows;
     return 0;
 }
