@@ -254,7 +254,10 @@ or more of these, depending on what the file holds:
   `convert_hf_to_gguf.py`) runs too: each pair goes through the file's rerank template and the
   score is the probability of "yes" at its end, between 0 and 1 (Qwen3-Reranker-0.6B within
   1.1e-6 of transformers in float32). It runs on the CPU, one document after another, and does
-  not generate text (chat requests get `501`).
+  not generate text (chat requests get `501`). Each document costs a whole causal pass over
+  its pair: on an i7-8850H a 1679-token pair took about twice llama.cpp's time, and a pair of
+  several thousand tokens can run for minutes, so raise `--step-timeout` (the request stops
+  with `503` past half of it) or lower `--encoder-max-tokens` for long documents.
 
 The questions, pairs or inputs of one request run together as one job that holds the engine.
 `--encoder-max-tokens` (default 8192, 0 = no limit; `/v1/config` `encoder_max_tokens`) caps

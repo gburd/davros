@@ -70,7 +70,9 @@
   `rank_head_out` (cls_out then softmax; `encoder_rank` ends in it too). `api/rerank.c` renders
   each pair through the template (query and document neutralized first) and runs the pairs one
   by one on the server's RunState. Chat routes answer 501, a CLI prompt is refused, and
-  `--serve-model` refuses a reranker.
+  `--serve-model` refuses a reranker. `davros batch` sends a causal reranker's lines one at a
+  time, as an encoder's (its requests are exclusive jobs; with `--parallel 4` all but one
+  line got 429 before, review of 865c4751 F5).
 - Why: ROADMAP 3.21 names Qwen3-Reranker; no support existed.
 - Verified (arnold): test_gguf_loader_checks 222/222 with a qwen3 reranker fixture (score =
   p(yes) of the last token; mean pooling and a missing softmax planted each fail it);

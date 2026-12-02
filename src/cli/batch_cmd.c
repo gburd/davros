@@ -9,6 +9,7 @@
 #include "core/text_file.h"
 #include "distributed/tensor_rpc.h"
 #include "runtime/xtc_rt.h"
+#include "transformer/encoder.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -257,13 +258,18 @@ int batch_cmd_run(ApiContext *ctx, const char *in_path, const char *out_path, in
     ctx->server_config.auth.api_key = strdup(key);
     ctx->server_config.allow_config_write = 0;
     ctx->server_config.batch_routes_only = 1;
-    /* An encoder runs one exclusive job at a time: a second line in flight
-     * would get 429 (no queue), or 503 after --queue-timeout behind a long
-     * one (a queue), and gains nothing. So its lines go one at a time. */
+    /* An encoder, and a causal reranker (whose /v1/rerank is its only
+     * route), run each request as an exclusive job, one at a time: a second
+     * line in flight would get 429 (no queue), or 503 after --queue-timeout
+     * behind a long one (a queue), and gains nothing. So their lines go one
+     * at a time. */
     int senders = parallel > 0 ? parallel : 1;
-    if (ctx->cfg && ctx->cfg->is_encoder && senders > 1) {
-        fprintf(stderr, "[batch] an encoder answers one request at a time: sending the lines "
-                        "one by one (--parallel %d ignored)\n", senders);
+    const char *kind = !ctx->cfg ? NULL
+                     : ctx->cfg->is_encoder ? "an encoder"
+                     : ctx->cfg->pooling == ENC_POOL_RANK ? "a causal reranker" : NULL;
+    if (kind && senders > 1) {
+        fprintf(stderr, "[batch] %s answers one request at a time: sending the lines "
+                        "one by one (--parallel %d ignored)\n", kind, senders);
         senders = 1;
     }
     r.key = key;

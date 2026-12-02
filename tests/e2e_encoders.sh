@@ -43,7 +43,8 @@
 #     probabilities within 1e-5; options past max_len answer 400;
 #   - Qwen3-Reranker: order and usage equal llama.cpp's in both shapes,
 #     scores (p("yes")) within 1e-5 of transformers float32 and 1e-3 of
-#     llama.cpp; chat completions 501, and a CLI prompt refused.
+#     llama.cpp; chat completions 501, a CLI prompt refused, and davros
+#     batch --parallel 4 answers every /v1/rerank line 200.
 # E2E_DEVICE (e.g. vulkan or vulkan:1): every server runs with --device
 # $E2E_DEVICE and must say the encoder is on the device; the same checks
 # and tolerances then hold for the GPU's layers (but XLM-R rerank against
@@ -317,6 +318,26 @@ PY
         && pass "qwen3-reranker: chat completions 501" \
         || fail "qwen3-reranker chat ($code $(head -c 200 "$TMP/bad.out"))"
     stop
+    # davros batch --parallel 4: every /v1/rerank line answered 200, as with
+    # an encoder (its requests run one at a time; the extra lines got 429).
+    "$PY" - "$REF" "$TMP/rr-in.jsonl" <<'PY'
+import json, sys
+req = json.load(open(f"{sys.argv[1]}/rerank_requests.json"))[0]
+with open(sys.argv[2], "w") as f:
+    for i in range(4):
+        f.write(json.dumps({"custom_id": "r%d" % i, "method": "POST", "url": "/v1/rerank",
+                            "body": req}) + "\n")
+PY
+    timeout 600 $BIN batch "$TMP/rr-in.jsonl" "$TMP/rr-out.jsonl" --model "$DAVROS_QWEN3_RERANK" \
+        --no-update-check --parallel 4 > "$TMP/rr-batch.log" 2>&1
+    rc=$?
+    n200=$("$PY" -c 'import json, sys
+L = [json.loads(l)["response"] or {} for l in open(sys.argv[1])]
+print(sum(1 for r in L if r.get("status_code") == 200))' "$TMP/rr-out.jsonl" 2>/dev/null)
+    [ "$rc" = 0 ] && [ "$n200" = 4 ] && grep -q "causal reranker answers one" "$TMP/rr-batch.log" \
+        && pass "qwen3-reranker: davros batch --parallel 4 answers every line 200" \
+        || { fail "qwen3-reranker davros batch: rc $rc, $n200 of 4 answered 200"
+             tail -2 "$TMP/rr-batch.log"; }
     $BIN --model "$DAVROS_QWEN3_RERANK" --prompt hi --max-tokens 1 --no-update-check \
         > "$TMP/gen.log" 2>&1
     rc=$?
