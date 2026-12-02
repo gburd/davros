@@ -59,9 +59,10 @@
  *      (cu_model_create_split) is counted by cu_model_fixed_bytes with its
  *      host layers, which have no FFN projections (no device needed); with
  *      a device the part is made without F16 copies, its count plus the
- *      KV covers it as in part 12, and a 4-row step and a 1-row step
- *      through its segments call the host once per host layer and return
- *      finite logits.
+ *      KV covers it as in part 12, and 8 single rows through its segments
+ *      (the host's own experts, engine/host_ffn) call the host once per
+ *      host layer, the median row's logits within SPLIT_MAX_REL of the
+ *      CPU's.
  * Parts 1-6 run F32 activations (cu_model_set_q8_activations(0)), so they
  * compare kernels at the CPU reference's precision.
  */
@@ -73,6 +74,7 @@
 #include "core/gguf_quant.h"
 #include "core/gguf_reader.h"
 #include "core/run_state.h"
+#include "engine/host_ffn.h"
 #include "math/simd_dispatch.h"
 #include "threading/thread_pool.h"
 #include "transformer/dense_matmul_dispatch.h"
@@ -107,6 +109,14 @@ const char *__asan_default_options(void) { return "protect_shadow_gap=0"; }
 /* Relative L2 bound for steps on cuBLAS (activations rounded to F16 on
  * the way in, as test_vk_model's cooperative-matrix steps). */
 #define GEMM_MAX_REL 1e-2
+/* Relative L2 bound on the median row of the MoE split against the CPU.
+ * The split runs the GPU's attention and the CPU's experts. On
+ * Qwen3-0.9B-A0.6B (RTX 3070 Ti) a row at position 0 is within 3e-3 of
+ * the CPU, later rows 4e-2 to 6e-2 (median 5.0e-2): the GPU's attention
+ * over several positions. Vulkan's whole model sits as far from the CPU
+ * on that model, so it is not the split's. A row handed over wrong or the
+ * wrong layer's FFN puts the median above 2. */
+#define SPLIT_MAX_REL 1e-1
 
 static int argmax(const float *x, int n) {
     int b = 0;
@@ -123,6 +133,11 @@ static double max_diff(const float *a, const float *b, int n) {
         if (b[i] > hi) hi = b[i];
     }
     return m / (hi > lo ? hi - lo : 1);
+}
+
+static int cmp_double(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
 }
 
 static double rel_l2(const float *a, const float *b, int n) {
@@ -787,82 +802,85 @@ static void long_steps(CuModel *gm, LoadedModel *M, ThreadPool *tp, const int *s
     TEST_ASSERT(e <= KV16_MAX_DIFF && argmax(gl, V) == argmax(cl, V), "split attention matches the CPU");
 }
 
-/* Part 14's host side: counts the rows each host layer is handed and
- * leaves them as they are (the FFN's numbers are test_backend_split's). */
-typedef struct { int n_layers; unsigned long long calls; int bad; } SplitHost;
-
-static int split_host_run(void *ud, int layer, float *x, int n) {
-    SplitHost *h = (SplitHost *)ud;
-    (void)x;
-    if (layer < 0 || layer >= h->n_layers || n < 1) h->bad = 1;
-    h->calls++;
-    return 0;
-}
-
 /* Part 14: the MoE split's part, every routed-expert layer's FFN on the
- * host. d may be NULL (no device): only the count is checked. */
-static void moe_split(CuDev *d, const LoadedModel *M) {
+ * host (engine/host_ffn, the CPU's own experts). d may be NULL (no
+ * device): only the count is checked. */
+static void moe_split(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     const Config *c = &M->config;
     const MoEConfig *mc = &M->moe_config;
-    int L = c->n_layers, nh = 0;
-    unsigned char *host = (unsigned char *)calloc((size_t)L, 1);
-    if (!host) return;
-    for (int l = 0; l < L; l++) nh += host[l] = moe_layer_is_moe(mc, l);
-    const char *why = cu_model_supported_split(c, &M->weights, mc, host);
-    if (why) {
-        printf("  (the MoE split on " CU_API ": %s) skipped\n", why);
-        free(host);
+    int L = c->n_layers, V = c->vocab_size;
+    HostFfn h;
+    if (host_ffn_init(&h, c, &M->weights, mc, tp, 24, L) != 0) {
+        printf("  (the host cannot run this model's experts) MoE split skipped\n");
         return;
     }
-    size_t want = cu_model_fixed_bytes(c, &M->weights, mc, 0, L, 320, 24, host);
+    const int nh = host_ffn_count(&h);
+    const char *why = cu_model_supported_split(c, &M->weights, mc, h.layers);
+    if (why) {
+        printf("  (the MoE split on " CU_API ": %s) skipped\n", why);
+        host_ffn_free(&h);
+        return;
+    }
+    size_t want = cu_model_fixed_bytes(c, &M->weights, mc, 0, L, 320, 24, h.layers);
     printf("  MoE split, the FFN of %d of %d layers on the host: %.1f MB counted\n", nh, L,
            (double)want / 1e6);
     TEST_ASSERT(want > 0, "the MoE split's part is counted without its host layers' FFN weights");
     if (!d) {
         printf("  (no " CU_API " device) the MoE split's part skipped\n");
-        free(host);
+        host_ffn_free(&h);
         return;
     }
     const char *old = getenv("DAVROS_CU_F16_COPIES_MB");
     char keep[32] = "", err[256] = "";
     if (old) snprintf(keep, sizeof(keep), "%s", old);
     setenv("DAVROS_CU_F16_COPIES_MB", "0", 1);
-    SplitHost sh = { L, 0, 0 };
-    DvHostFfn hf = { host, split_host_run, &sh, NULL, NULL };
     const size_t f0 = free_now();
-    CuModel *p = cu_model_create_split(d, c, &M->weights, mc, 0, L, 2, 320, 24, &hf, err,
+    CuModel *p = cu_model_create_split(d, c, &M->weights, mc, 0, L, 2, 320, 24, &h.ffn, err,
                                        sizeof(err));
     const size_t f1 = free_now();
     TEST_ASSERT(p != NULL, "the MoE split's part is made");
     if (!p) printf("  %s\n", err);
-    if (p) {
+    float *gl = (float *)malloc((size_t)V * sizeof(float));
+    if (p && gl) {
         want += (size_t)2 * 320 * cu_model_kv_bytes_per_pos(c, mc, 0, L);
         check_part_bytes("MoE split", want, cu_model_device_bytes(p), f0 > f1 ? f0 - f1 : 0,
                          cu_model_arena_unused(p));
-        /* One prompt step of 4 rows over two slots, then a decode row. */
-        static const int tk[4] = { 1, 504, 3458, 314 };
-        static const int ps[4] = { 0, 1, 0, 1 }, sl[4] = { 0, 0, 1, 1 };
-        static const unsigned char wt[4] = { 0, 1, 0, 1 };
-        int V = c->vocab_size, fin = 1, ok = 0;
-        float *out = (float *)malloc((size_t)2 * V * sizeof(float));
-        if (out && fwd(p, tk, ps, sl, wt, 4, out) == 0) {
-            for (int i = 0; i < 2 * V; i++) fin &= isfinite(out[i]) != 0;
-            int t = argmax(out, V), pos = 2, slot = 0;
+        cu_model_set_q8_activations(p, 0);
+        /* Single rows of slot 0 against the CPU's forward pass: the
+         * host's experts are the CPU's, attention is the GPU's, so a near
+         * tie in the router may move a row (test_backend_split's median
+         * bound); the argmax holds at every position. */
+        static const int toks[8] = { 1, 504, 3458, 314, 260, 3575, 282, 4649 };
+        double e[8];
+        int same_top = 0;
+        unsigned long long calls0 = h.calls;
+        M->state->current_pos = 0;
+        printf("  MoE split rows (relative L2 / max diff of the range):");
+        for (int pos = 0; pos < 8; pos++) {
+            int slot = 0;
             unsigned char w1 = 1;
-            ok = fwd(p, &t, &pos, &slot, &w1, 1, out) == 0;
-            for (int i = 0; ok && i < V; i++) fin &= isfinite(out[i]) != 0;
+            e[pos] = 1;
+            TEST_ASSERT(fwd(p, &toks[pos], &pos, &slot, &w1, 1, gl) == 0, "a MoE split step");
+            const float *cl = cpu_step(M, tp, toks[pos], pos);
+            e[pos] = rel_l2(gl, cl, V);
+            printf(" %.1e/%.1e", e[pos], max_diff(gl, cl, V));
+            same_top += argmax(gl, V) == argmax(cl, V);
         }
-        printf("  MoE split steps: host called %llu times (%d host layers, 2 steps)\n", sh.calls,
-               nh);
-        TEST_ASSERT(ok && fin, "the MoE split's part runs a prompt and a decode step");
-        TEST_ASSERT(sh.calls == 2ULL * (unsigned long long)nh && !sh.bad,
+        printf("\n");
+        qsort(e, 8, sizeof(e[0]), cmp_double);
+        printf("  MoE split single rows vs the CPU: relative L2 median %.2e, worst %.2e; argmax "
+               "the same at %d of 8; host called %llu times\n", e[4], e[7], same_top,
+               h.calls - calls0);
+        TEST_ASSERT(h.calls - calls0 == 8ULL * (unsigned long long)nh,
                     "each step hands each host layer's rows to the host once");
-        free(out);
-        cu_model_free(p);
+        TEST_ASSERT(e[4] < SPLIT_MAX_REL,
+                    "MoE split single rows: the median row's logits within SPLIT_MAX_REL of the CPU");
     }
+    free(gl);
+    cu_model_free(p);
     if (old) setenv("DAVROS_CU_F16_COPIES_MB", keep, 1);
     else unsetenv("DAVROS_CU_F16_COPIES_MB");
-    free(host);
+    host_ffn_free(&h);
 }
 #endif
 
@@ -887,7 +905,7 @@ int main(void) {
     /* A MoE model takes part 14 alone, whose count needs no device. */
     if (!d) {
         int moe = load_gguf_model(&M, path, true, 0, tp, false) == TN_OK && M.moe_config.is_moe;
-        if (moe) moe_split(NULL, &M);
+        if (moe) moe_split(NULL, &M, tp);
         printf("  (no " CU_API " device: %s) skipped\n", err);
         if (M.state) loaded_model_free(&M);
         threadpool_destroy(tp);
@@ -898,7 +916,8 @@ int main(void) {
     TEST_ASSERT(loaded, "load model");
     if (!loaded) { threadpool_destroy(tp); cu_dev_close(d); TEST_SUMMARY(); }
     if (M.moe_config.is_moe) {
-        moe_split(d, &M);
+        (void)cpu_weights(&M);   /* before the upload: it changes a K-quant head */
+        moe_split(d, &M, tp);
         loaded_model_free(&M); threadpool_destroy(tp); cu_dev_close(d);
         TEST_SUMMARY();
     }
