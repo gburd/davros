@@ -715,7 +715,10 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     Cohere's request shapes; batched with other encoder work. Needs 5.13 for ModernBERT ones. (M) (**done 2026-11-25 for ModernBERT
     rerankers**: `/v1/rerank` (also `/rerank`, `/v1/reranking`) in the Jina/Cohere and TEI shapes,
     gte-reranker-modernbert-base within 2e-6 of llama.cpp. XLM-R rerankers (bge-reranker-v2-m3)
-    done 2026-11-26.)
+    done 2026-11-26.) (**2026-12-02**: Qwen3-Reranker, a causal reranker scored from the yes/no
+    logits at the last position, within 1e-6 of transformers fp32 including 6k-token documents;
+    one causal pass a document, about twice llama.cpp's time, one document at a time. Open:
+    batching rerank and embeddings with other work (5.9); jina (licences, owner).)
 22. **Decision models and `/v1/systemone`** (laya, the owner's typed-decisions fine-tune; llama.cpp
     `tools/server/server-decision.cpp`, TypeSafe API): the decision head on the encoder (5.13),
     the `systemone` chat template, the typed-question request (choice, score, noul), refusal of
@@ -730,14 +733,19 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     takes encoder lines; `tools/convert_laya.sh` writes F32/F16/Q8_0 files. A laya fine-tune's F32
     and F16 GGUFs match laya 0.4.15 under PyTorch fp32 within 2.4e-6 on 300 states (Q8_0 does
     not meet a 1e-3 bar); 16-state batches run at or above PyTorch fp32 on 4 cores with gcc
-    builds. Open: laya cuts a state at its checkpoint's `max_len` (1024) and davros does not, which
-    needs a converter key.)
+    builds.) (**2026-12-02**: a file from `tools/convert_laya.sh` carries the checkpoint's
+    `max_len`, and a state is cut to it as laya's `build_sequence` cuts it. Open: laya clamps
+    fitted temperatures to [0.5, 5] and llama.cpp and davros do not, so questions with 11 or
+    more options differ from laya by up to 0.34 (row 3-43 in wave 8).)
 23. **More structured output:** regex and choice constraints, and grammar compilation at the
     speed of XGrammar's adaptive token masks for large vocabularies. (M)
     (**2026-11-30**: regex, choice and GBNF under vLLM's `structured_outputs` and `guided_*`
-    names; unsupported regex features are a 400 by name; compile 50 to 257 µs. Open:
-    XGrammar-style precompiled masks; nullable repeats like `(a*)*` are refused with a
-    GBNF-internal message; `(.?){1000}` costs about 0.5 s of mask per token.)
+    names; unsupported regex features are a 400 by name; compile 50 to 257 µs. **2026-12-02**:
+    repeats of an item that can match nothing (`(a*)*`, `(a?){0,200}`, `(.?){0,1000}`) compile and
+    match: `(.?){0,1000}` takes 0.1 ms to compile and 1.0 ms a mask. Open: XGrammar-style
+    precompiled masks, pending a measurement of cold time to first token and mask-prefetch misses;
+    a required count of a nullable item (`(.?){1000}`) is still refused as too much work per
+    token; the rewrite S{m,n} to S'{0,n} for a nullable S is in progress.)
 24. **Audio endpoints:** `/v1/audio/transcriptions` on Whisper (5.9, B22), then speech output if
     a model family is added. (M, after B22)
 25. **An external KV-cache router interface:** KV block events (3.17 open) and a prefix-hash

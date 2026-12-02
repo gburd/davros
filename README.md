@@ -101,6 +101,7 @@ Tested end to end:
 | GPT-OSS 20B | MXFP4 GGUF |
 | bge-small-en-v1.5, nomic-embed-text-v1.5, Qwen3-Embedding-0.6B, bge-m3 | F16 / Q8_0 GGUF, for `/v1/embeddings` and `--embed` |
 | gte-reranker-modernbert-base, bge-reranker-v2-m3 | F32 / F16 / Q8_0 GGUF, for `/v1/rerank` |
+| Qwen3-Reranker-0.6B | F32 / F16 / Q8_0 GGUF (llama.cpp's converter), for `/v1/rerank` |
 | NVIDIA Nemotron-3.5-Bolt-74B-A9B-24GB (Nemotron-H: Mamba-2, attention and latent MoE) | NVIDIA's GGUF (NVFP4, IQ2_XXS, Q8_0); CPU, one request at a time |
 
 Other models with these architectures load the same way; Qwen3-30B-A3B (Qwen3-MoE) was checked
