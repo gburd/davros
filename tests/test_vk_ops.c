@@ -183,6 +183,62 @@ static double run(VkCtx *vk, VkPipe *pipe, int kind, int wt, int n, int d, int r
     return sqrt(num / (den > 0 ? den : 1));
 }
 
+typedef struct { uint64_t x, xq; uint32_t n, rows; } PQuant;
+
+/* rms_q8.comp (2026-12-02): one dispatch that norms rows of x and
+ * quantizes them, against rmsnorm.comp then quant_q8.comp, the two
+ * dispatches it replaces in vk_model.c. Both its outputs, the normed rows
+ * and the 8-bit blocks with their scales, must have the bits of theirs:
+ * a model's logits on the 8-bit path then do not change. n: SmolLM2-135M's
+ * 576 (18 blocks, fewer than the workgroup), 896, and 2048 (64 blocks, a
+ * workgroup's 256 invocations with some idle). */
+static void test_rms_q8(VkCtx *vk, VkPipe *pq) {
+    typedef struct { uint64_t x, w, out; uint32_t n, rows; float eps; } PRms;
+    typedef struct { uint64_t x, w, out, xq; uint32_t n, rows; float eps; } PRmsQ8;
+    const uint32_t loc[1] = { 256 };
+    VkPipe *pr = vk_pipe_new(vk, VKS_RMSNORM, VKS_RMSNORM_LEN, sizeof(PRms), loc, 1);
+    VkPipe *pf = vk_pipe_new(vk, VKS_RMS_Q8, VKS_RMS_Q8_LEN, sizeof(PRmsQ8), loc, 1);
+    TEST_ASSERT(pr && pf, "rmsnorm and rms_q8 pipelines");
+    static const int ns[3] = { 576, 896, 2048 };
+    for (int s = 0; pr && pf && s < 3; s++) {
+        int n = ns[s], rows = 7;
+        size_t xb = (size_t)rows * n * 4, qb = (size_t)rows * n + (size_t)rows * (n / 32) * 4;
+        float *x = (float *)malloc(xb), *w = (float *)malloc((size_t)n * 4);
+        for (int i = 0; i < rows * n; i++) x[i] = 4.0f * frand();
+        for (int i = 0; i < n; i++) w[i] = 0.5f + frand();
+        for (int i = 0; i < 32; i++) x[2 * n + 32 + i] = 0.0f;   /* a zero block: scale 0 */
+        VkBuf *bx = vk_buf_new(vk, xb, 0), *bw = vk_buf_new(vk, (size_t)n * 4, 0);
+        VkBuf *o1 = vk_buf_new(vk, xb, 0), *o2 = vk_buf_new(vk, xb, 0);
+        VkBuf *q1 = vk_buf_new(vk, qb, 0), *q2 = vk_buf_new(vk, qb, 0);
+        vk_upload(vk, bx, 0, x, xb);
+        vk_upload(vk, bw, 0, w, (size_t)n * 4);
+        PRms p1 = { vk_buf_addr(bx), vk_buf_addr(bw), vk_buf_addr(o1), (uint32_t)n, (uint32_t)rows,
+                    1e-5f };
+        PQuant p2 = { vk_buf_addr(o1), vk_buf_addr(q1), (uint32_t)n, (uint32_t)rows };
+        PRmsQ8 p3 = { vk_buf_addr(bx), vk_buf_addr(bw), vk_buf_addr(o2), vk_buf_addr(q2),
+                      (uint32_t)n, (uint32_t)rows, 1e-5f };
+        vk_begin(vk);
+        vk_dispatch(vk, pr, &p1, (uint32_t)rows, 1, 1);
+        vk_barrier(vk);
+        vk_dispatch(vk, pq, &p2, ((uint32_t)(rows * n / 32) + 255) / 256, 1, 1);
+        vk_dispatch(vk, pf, &p3, (uint32_t)rows, 1, 1);
+        vk_submit_wait(vk);
+        unsigned char *a = (unsigned char *)malloc(2 * (xb + qb)), *b = a + xb + qb;
+        vk_download(vk, o1, 0, a, xb); vk_download(vk, q1, 0, a + xb, qb);
+        vk_download(vk, o2, 0, b, xb); vk_download(vk, q2, 0, b + xb, qb);
+        char what[96];
+        snprintf(what, sizeof(what), "rms_q8 n=%d: normed rows have rmsnorm's bits", n);
+        TEST_ASSERT(memcmp(a, b, xb) == 0, what);
+        snprintf(what, sizeof(what), "rms_q8 n=%d: 8-bit blocks and scales have quant_q8's bits",
+                 n);
+        TEST_ASSERT(memcmp(a + xb, b + xb, qb) == 0, what);
+        VkBuf *bs[6] = { bx, bw, o1, o2, q1, q2 };
+        for (int i = 0; i < 6; i++) vk_buf_free(vk, bs[i]);
+        free(a); free(x); free(w);
+    }
+    vk_pipe_free(vk, pr); vk_pipe_free(vk, pf);
+}
+
 /* The last part's classifier step at one row, as vk_model.c records it
  * (2026-12-02): matvec on a Q6_K head into a device buffer of exactly one
  * row of logits, a barrier, and a copy into a host-readback buffer read
@@ -230,8 +286,6 @@ static void test_head_copy(VkCtx *vk, VkPipe *pv, uint32_t rpw) {
         free(wdev); free(w); free(x); free(ref);
     }
 }
-
-typedef struct { uint64_t x, xq; uint32_t n, rows; } PQuant;
 
 /* quant_q8 then matvec_q8 (bn 0: workgroups of per_wg weight rows) or
  * matmul_q8 (bn > 0: tiles of per_wg weight rows by bn input rows) on Q8_0
@@ -870,6 +924,7 @@ int main(void) {
             test_matvec_kq(vk, pq, sg);
         }
         if (pq) test_matmul_q8(vk, pq);
+        if (pq) test_rms_q8(vk, pq);
         if (pq && vk_has_coopmat_s8(vk)) test_matmul_q8_cm(vk, pq);
         else printf("  (no int8 cooperative matrices on this device) matmul_q8_cm skipped\n");
         vk_pipe_free(vk, pq);

@@ -1,0 +1,52 @@
+#version 450
+// rmsnorm.comp and quant_q8.comp in one dispatch (2026-12-02, ROADMAP 5.2 "fused norm and
+// matvec"): out[r] = x[r] * rsqrt(mean(x[r]^2) + eps) * w as rmsnorm.comp writes it, and the
+// same row as 8-bit blocks of 32 at xq as quant_q8.comp writes them ([rows][n] int8 quants,
+// then [rows][n / 32] f32 scales). One workgroup per row. The sum of squares and each output
+// value are computed as rmsnorm.comp computes them, and each block is quantized from those
+// values as quant_q8.comp quantizes what rmsnorm.comp stored, so both outputs have the bits of
+// the two dispatches; the 8-bit path saves a dispatch and a barrier per norm. n % 32 == 0.
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(push_constant, scalar) uniform P { uint64_t x, w, out_, xq; uint n, rows; float eps; } p;
+
+uint pack4(vec4 v, float id) {
+    ivec4 q = clamp(ivec4(roundEven(v * id)), ivec4(-127), ivec4(127));
+    return uint(q.x & 0xff) | (uint(q.y & 0xff) << 8) | (uint(q.z & 0xff) << 16) |
+           (uint(q.w & 0xff) << 24);
+}
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= p.rows) return;
+    F32Buf X = F32Buf(p.x);
+    // The norm: rmsnorm.comp's loop and reduction, so sc has its bits.
+    float ss = 0.0;
+    for (uint i = gl_LocalInvocationID.x; i < p.n; i += LOCAL) {
+        float v = X.v[r * p.n + i];
+        ss += v * v;
+    }
+    ss = wg_sum(ss);
+    float sc = 1.0 / sqrt(ss / float(p.n) + p.eps);
+    // Each invocation takes whole blocks of 32: the normed values, stored, then quantized.
+    uint nb = p.n / 32u;
+    for (uint b = gl_LocalInvocationID.x; b < nb; b += LOCAL) {
+        V4Buf XV = V4Buf(p.x + (uint64_t(r) * p.n + b * 32u) * 4u);
+        V4Buf WV = V4Buf(p.w + uint64_t(b) * 128u);
+        V4Buf OV = V4Buf(p.out_ + (uint64_t(r) * p.n + b * 32u) * 4u);
+        vec4 v[8];
+        float amax = 0.0;
+        [[unroll]] for (uint i = 0; i < 8; i++) {
+            v[i] = XV.v[i] * sc * WV.v[i];
+            OV.v[i] = v[i];
+            vec4 a = abs(v[i]);
+            amax = max(amax, max(max(a.x, a.y), max(a.z, a.w)));
+        }
+        float id = amax > 0.0 ? 127.0 / amax : 0.0;
+        uint qb = r * nb + b;
+        U4Buf Q = U4Buf(p.xq + uint64_t(qb) * 32u);
+        Q.v[0] = uvec4(pack4(v[0], id), pack4(v[1], id), pack4(v[2], id), pack4(v[3], id));
+        Q.v[1] = uvec4(pack4(v[4], id), pack4(v[5], id), pack4(v[6], id), pack4(v[7], id));
+        F32Buf(p.xq + uint64_t(p.rows) * p.n).v[qb] = amax / 127.0;
+    }
+}

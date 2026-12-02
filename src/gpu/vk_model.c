@@ -63,6 +63,7 @@ typedef struct { uint64_t x, y, wgt; uint32_t rows, dim, k; } PMoeCombine;
 #define MOE_MAXE 512    /* cnt[] in moe_sort.comp */
 typedef struct { uint64_t x, y; uint32_t n, m; } PAdd;
 typedef struct { uint64_t x, xq; uint32_t n, rows; } PQuant;
+typedef struct { uint64_t x, w, out, xq; uint32_t n, rows; float eps; } PRmsQ8;
 typedef struct { uint64_t x, out, signs, bt; uint32_t n, a, p, pad; float norm; } PTrRht;
 typedef struct { uint64_t codes, x, out, scales, rowmap, table; uint32_t n, d, rows, k, grows, accumulate; } PTrMv;
 typedef struct { uint64_t codes, out, scales, rowmap, table; uint32_t n, k, grows, f32; } PTrDq;
@@ -223,6 +224,7 @@ struct VkModel {
     VkBuf *meta;                          /* host-visible: pos, slot, x rows */
     VkPipe *p_matvec, *p_matmul, *p_matmul_cm, *p_matmul_cm_s, *p_rms, *p_rope, *p_kv, *p_attn, *p_attn_gqa, *p_attn_reduce, *p_silu, *p_add;
     VkPipe *p_matvec_q8[MVQ_N], *p_quant; /* NULL without integer dot products */
+    VkPipe *p_rms_q8;                     /* rmsnorm + quant_q8 in one dispatch (norm_x) */
     VkPipe *p_matvec_kq[MVQ_N];           /* Q4_K and Q6_K on 8-bit activations, as matvec_q8 */
     /* Q8_0 steps past mv_rows_q8 (matmul_q8 or matmul_q8_cm); NULL: the f16/f32 matmuls. */
     VkPipe *p_matmul_q8;
@@ -876,7 +878,7 @@ void vk_model_free(VkModel *m) {
     free(m->st_lay);
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm,
                      m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine,
-                     m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8,
+                     m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8, m->p_rms_q8,
                      m->p_matmul_kq_cm[0], m->p_matmul_kq_cm[1], m->p_matmul_kq_cm[2] };
     for (size_t i = 0; i < sizeof(ps) / sizeof(*ps); i++) vk_pipe_free(c, ps[i]);
     for (int i = 0; i < MVQ_N; i++) vk_pipe_free(c, m->p_matvec_q8[i]);
@@ -1020,6 +1022,10 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         m->p_quant = vk_pipe_new(vk, VKS_QUANT_Q8, VKS_QUANT_Q8_LEN, (uint32_t)sizeof(PQuant), local, 1);
         vk_pipe_set_name(m->p_quant, "quant_q8");
         if (!m->p_quant) FAIL("could not create the integer-dot pipelines");
+        m->p_rms_q8 = vk_pipe_new(vk, VKS_RMS_Q8, VKS_RMS_Q8_LEN, (uint32_t)sizeof(PRmsQ8),
+                                  local, 1);
+        vk_pipe_set_name(m->p_rms_q8, "rms_q8");
+        if (!m->p_rms_q8) FAIL("could not create the integer-dot pipelines");
         const char *eq = getenv("DAVROS_VK_Q8MM");
         if (vk_has_coopmat_s8(vk) && (eq ? strcmp(eq, "cm") == 0 : 1)) {
             /* "WM,WN,TM,TN,KB", for tuning: each at least 1, at most 32
@@ -1415,7 +1421,7 @@ void vk_model_profile_report(VkModel *m, FILE *f) {
     if (!m) return;
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm,
                      m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine,
-                     m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8,
+                     m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8, m->p_rms_q8,
                      m->p_matmul_kq_cm[0], m->p_matmul_kq_cm[1], m->p_matmul_kq_cm[2],
                      m->p_matvec_q8[0], m->p_matvec_q8[1], m->p_matvec_q8[2], m->p_matvec_q8[3],
                      m->p_matvec_q8[4],
@@ -1436,6 +1442,28 @@ static void quant_x(VkModel *m, const VkBuf *x, int n, int rows, int need) {
     vk_dispatch(m->vk, m->p_quant, &p, (blocks + LOCAL - 1) / LOCAL, 1, 1);
     vk_barrier(m->vk);
     m->xq_of = x;
+}
+
+/* m->xb = rmsnorm(m->x) * w for rows rows of m->dim, then a barrier, and
+ * with need (reads_xq of the matmuls that read xb next) xb quantized into
+ * xq as quant_x() does. Where the device has the 8-bit path the two run
+ * as one dispatch, rms_q8.comp, whose outputs have the bits of rmsnorm's
+ * and quant_q8's; otherwise rmsnorm, then quant_x(). */
+static void norm_x(VkModel *m, const VkBuf *w, int rows, int need) {
+    float eps = m->cfg->rms_norm_eps;
+    if (need && m->p_rms_q8) {
+        PRmsQ8 p = { vk_buf_addr(m->x), vk_buf_addr(w), vk_buf_addr(m->xb), vk_buf_addr(m->xq),
+                     (uint32_t)m->dim, (uint32_t)rows, eps };
+        vk_dispatch(m->vk, m->p_rms_q8, &p, (uint32_t)rows, 1, 1);
+        vk_barrier(m->vk);
+        m->xq_of = m->xb;
+        return;
+    }
+    PRms p = { vk_buf_addr(m->x), vk_buf_addr(w), vk_buf_addr(m->xb), (uint32_t)m->dim,
+               (uint32_t)rows, eps };
+    vk_dispatch(m->vk, m->p_rms, &p, (uint32_t)rows, 1, 1);
+    vk_barrier(m->vk);
+    quant_x(m, m->xb, m->dim, rows, need);
 }
 
 /* The kernel mm() runs for a step of `rows` rows with weights of type wt
@@ -1746,11 +1774,8 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
     static const int QKV[3] = { 0, 1, 2 }, O[1] = { 3 }, GU[2] = { 4, 6 }, DOWN[1] = { 5 };
     for (int l = from; l < m->n_layers; l++) {
         Layer *y = &m->L[l];
-        PRms pr = { vk_buf_addr(m->x), vk_buf_addr(y->rms_att), vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)n, cfg->rms_norm_eps };
-        vk_dispatch(m->vk, m->p_rms, &pr, (uint32_t)n, 1, 1);
-        vk_barrier(m->vk);
-        quant_x(m, m->xb, dim, n,
-                reads_xq(m, y->tq, n) || reads_xq(m, y->tk, n) || reads_xq(m, y->tv, n));
+        norm_x(m, y->rms_att, n,
+               reads_xq(m, y->tq, n) || reads_xq(m, y->tk, n) || reads_xq(m, y->tv, n));
         tr_rotate(m, y, QKV, 3, m->xb, dim, n);
         mmw(m, y, 0, y->wq, y->tq, m->xb, m->q, dim, qd, n, 0);
         mmw(m, y, 1, y->wk, y->tk, m->xb, m->k, dim, kvd, n, 0);
@@ -1830,14 +1855,11 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
             *stop = l;
             return n;
         }
-        PRms pf = { vk_buf_addr(m->x), vk_buf_addr(y->rms_ffn), vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)n, cfg->rms_norm_eps };
-        vk_dispatch(m->vk, m->p_rms, &pf, (uint32_t)n, 1, 1);
-        vk_barrier(m->vk);
+        norm_x(m, y->rms_ffn, n, m->ne == 0 && (reads_xq(m, y->t1, n) || reads_xq(m, y->t3, n)));
         if (m->ne > 0) {
             record_moe(m, y, n);
             continue;
         }
-        quant_x(m, m->xb, dim, n, reads_xq(m, y->t1, n) || reads_xq(m, y->t3, n));
         tr_rotate(m, y, GU, 2, m->xb, dim, n);
         mmw(m, y, 4, y->w1, y->t1, m->xb, m->hb, dim, hid, n, 0);
         mmw(m, y, 6, y->w3, y->t3, m->xb, m->hb2, dim, hid, n, 0);
