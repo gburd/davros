@@ -52,8 +52,8 @@ MMLU_TEMPLATE = ("The following is a multiple choice question about {subject}.\n
                  "A. {A}\nB. {B}\nC. {C}\nD. {D}\n\n"
                  "Reply with the letter of the correct answer on the first line, as \"Answer: X\".")
 GSM_SYSTEM = "You are a careful maths tutor."
-GSM_TEMPLATE = ("Solve the problem. Work it out step by step, then give the final answer on its own "
-                "last line as \"#### <number>\".\n\n{question}")
+GSM_TEMPLATE = ("Solve the problem. Work it out step by step, then give the final answer on its "
+                "own last line as \"#### <number>\".\n\n{question}")
 MAX_TOKENS = {"mmlu": 16, "gsm8k": 384}
 
 
@@ -70,8 +70,8 @@ def load_set(name):
 def messages_for(kind, item):
     if kind == "mmlu":
         c = item["choices"]
-        text = MMLU_TEMPLATE.format(subject=item["subject"].replace("_", " "), question=item["question"],
-                                    A=c[0], B=c[1], C=c[2], D=c[3])
+        text = MMLU_TEMPLATE.format(subject=item["subject"].replace("_", " "),
+                                    question=item["question"], A=c[0], B=c[1], C=c[2], D=c[3])
         return [{"role": "system", "content": MMLU_SYSTEM}, {"role": "user", "content": text}]
     return [{"role": "system", "content": GSM_SYSTEM},
             {"role": "user", "content": GSM_TEMPLATE.format(question=item["question"])}]
@@ -118,7 +118,8 @@ def ask(base, kind, item, key=None):
     with urllib.request.urlopen(req, timeout=1800) as r:
         d = json.loads(r.read())
     msg = d["choices"][0]["message"]
-    return (msg.get("content") or ""), d["choices"][0].get("finish_reason"), d.get("usage", {}), time.time() - t0
+    return ((msg.get("content") or ""), d["choices"][0].get("finish_reason"), d.get("usage", {}),
+            time.time() - t0)
 
 
 def run_set(base, name, out_path, parallel, key=None, part=""):
@@ -135,8 +136,8 @@ def run_set(base, name, out_path, parallel, key=None, part=""):
             return {"id": item["id"], "error": str(e), "correct": False}
         got, ok = grade(kind, item, answer)
         return {"id": item["id"], "answer": answer, "extracted": got, "reference": item["answer"],
-                "correct": ok, "finish_reason": finish, "completion_tokens": usage.get("completion_tokens"),
-                "seconds": round(secs, 3)}
+                "correct": ok, "finish_reason": finish,
+                "completion_tokens": usage.get("completion_tokens"), "seconds": round(secs, 3)}
 
     t0 = time.time()
     with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as ex:
@@ -264,10 +265,12 @@ def write_summary(out, model):
             rows.append((fn[: -len(s["set"]) - 7], s))
     with open(os.path.join(out, "summary.md"), "w") as f:
         f.write(f"model: {model}\n\n")
-        f.write("| engine | set | correct | accuracy | unparsed | errors | seconds |\n|---|---|---|---|---|---|---|\n")
+        f.write("| engine | set | correct | accuracy | unparsed | errors | seconds |\n"
+                "|---|---|---|---|---|---|---|\n")
         for engine, s in rows:
-            f.write(f"| {engine} | {s['set']} | {s['correct']}/{s['items']} | {s['accuracy'] * 100:.1f}% "
-                    f"| {s['unparsed']} | {s['errors']} | {s['seconds']} |\n")
+            f.write(f"| {engine} | {s['set']} | {s['correct']}/{s['items']} | "
+                    f"{s['accuracy'] * 100:.1f}% | {s['unparsed']} | {s['errors']} | "
+                    f"{s['seconds']} |\n")
 
 
 def free_port():
@@ -296,11 +299,13 @@ def wait_health(base, proc, timeout=900):
 def start(kind, binary, model, port, a):
     """The server's command, pinned with taskset when --cpus is given."""
     if kind == "davros":
-        cmd = [binary, "--model", model, "--server", "--port", str(port), "--threads", str(a.threads),
-               "--parallel", str(a.parallel), "--ctx-size", str(a.ctx), "--web-ui", "off", "--no-update-check"]
+        cmd = [binary, "--model", model, "--server", "--port", str(port),
+               "--threads", str(a.threads), "--parallel", str(a.parallel), "--ctx-size", str(a.ctx),
+               "--web-ui", "off", "--no-update-check"]
     else:
-        cmd = [binary, "-m", model, "--port", str(port), "--host", "127.0.0.1", "-t", str(a.threads),
-               "-np", str(a.parallel), "-c", str(a.ctx * a.parallel), "--no-webui"] + a.llama_arg
+        cmd = [binary, "-m", model, "--port", str(port), "--host", "127.0.0.1",
+               "-t", str(a.threads), "-np", str(a.parallel), "-c", str(a.ctx * a.parallel),
+               "--no-webui"] + a.llama_arg
     if a.cpus:
         cmd = ["taskset", "-c", a.cpus] + cmd
     return cmd
@@ -341,7 +346,8 @@ def stop_on_signal():
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--set", action="append", default=[], help="mmlu-100, gsm8k-100 (repeatable)")
     ap.add_argument("--out", help="output directory")
     ap.add_argument("--server", help="URL of a running OpenAI-compatible server")
@@ -356,7 +362,8 @@ def main():
     ap.add_argument("--ctx", type=int, default=2048, help="context per slot")
     ap.add_argument("--part", default="", help="i/n: run the i-th of n slices of each set (trace "
                     "<engine>-<set>.part<i>of<n>.jsonl; --merge joins them)")
-    ap.add_argument("--merge", action="store_true", help="join each engine's part traces in --out into one")
+    ap.add_argument("--merge", action="store_true",
+                    help="join each engine's part traces in --out into one")
     ap.add_argument("--regrade", help="grade a trace again and print its score")
     ap.add_argument("--compare", nargs=2, metavar=("A", "B"),
                     help="two traces of one set: the questions they disagree on and McNemar's p")
@@ -398,10 +405,11 @@ def main():
                 wait_health(base, proc)
             for name in a.set:
                 tag = f".part{a.part.replace('/', 'of')}" if a.part else ""
-                s = run_set(base, name, os.path.join(a.out, f"{engine}-{name}{tag}.jsonl"), a.parallel,
-                            a.api_key, a.part)
-                print(f"{engine} {name}: {s['correct']}/{s['items']} ({s['accuracy'] * 100:.1f}%), "
-                      f"unparsed {s['unparsed']}, errors {s['errors']}, {s['seconds']} s", flush=True)
+                s = run_set(base, name, os.path.join(a.out, f"{engine}-{name}{tag}.jsonl"),
+                            a.parallel, a.api_key, a.part)
+                print(f"{engine} {name}: {s['correct']}/{s['items']} "
+                      f"({s['accuracy'] * 100:.1f}%), unparsed {s['unparsed']}, "
+                      f"errors {s['errors']}, {s['seconds']} s", flush=True)
         finally:
             if proc:
                 stop_server(proc)

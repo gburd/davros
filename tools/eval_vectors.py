@@ -12,8 +12,9 @@ tests/eval/cases.json records what llama.cpp makes of it:
   - its greedy continuation (`generate` tokens, temperature 0);
   - the top-k log-probabilities of the next token after chosen positions:
     every `every`-th prompt position (one /completion request with
-    n_predict 1 per prefix; the prompt cache makes each a one-token
-    forward) and every generated position. llama.cpp's n_probs are the
+    n_predict 1 for every prefix, each one token longer than the last, so
+    the prompt cache makes each a one-token forward) and every generated
+    position. llama.cpp's n_probs are the
     softmax of the raw logits over the whole vocabulary, before sampling.
 
 The fixture goes to --out (tests/eval/<name>.json); its format is
@@ -127,10 +128,16 @@ def build_case(base, case, k):
     rows = []
     # llama-server sends no probabilities for a token whose text ends inside
     # a UTF-8 character (a CJK character's first byte token); such a row is
-    # left out, here and in the continuation below.
-    for p in range(0, n - 1, case.get("every", 1)):
+    # left out, here and in the continuation below. Every prefix is asked
+    # for, one token longer than the last, and every `every`-th row is kept:
+    # the prompt cache then extends by one token a request, as a decode step
+    # does, and a row is the same whichever rows are kept (extending by 4
+    # tokens a request moves SmolLM2-135M's rows past position 256 by a mean
+    # KL of 0.0017, as far as davros is from llama.cpp).
+    every = case.get("every", 1)
+    for p in range(0, n - 1):
         probs = completion(base, ids[:p + 1], 1, k).get("completion_probabilities") or []
-        if probs:
+        if probs and p % every == 0:
             rows.append([p] + top_row(probs[0], k))
     gen = completion(base, ids, case["generate"], k)
     out_ids = gen["tokens"]

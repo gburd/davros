@@ -54,7 +54,8 @@ import urllib.error
 import urllib.request
 
 CODE_WORD = "MAGNOLIA-7341"
-PROBE = "\n\nQuestion: What is the code word given at the very start of this document?\nAnswer: The code word is"
+PROBE = ("\n\nQuestion: What is the code word given at the very start of this document?\n"
+         "Answer: The code word is")
 FIELDS = ["engine", "frontier", "added_tokens", "cached_tokens", "prefill_ms", "prefill_tok_s",
           "decode_tokens", "decode_ms", "decode_tok_s", "probe_answer", "probe_ok"]
 
@@ -62,9 +63,11 @@ FIELDS = ["engine", "frontier", "added_tokens", "cached_tokens", "prefill_ms", "
 def document(n_words, seed=0):
     """Deterministic filler text of about n_words words, the code word first."""
     rng = random.Random(seed)
-    subj = "the keeper the harbour master the clerk the historian the pilot the fisherman".split(" the ")
+    subj = ("the keeper the harbour master the clerk the historian the pilot "
+            "the fisherman").split(" the ")
     verbs = ["wrote down", "counted", "noted", "measured", "reported", "checked"]
-    objs = ["the tide", "the wind", "the fog bell", "the lamp", "the ledger", "the boats", "the storm"]
+    objs = ["the tide", "the wind", "the fog bell", "the lamp", "the ledger", "the boats",
+            "the storm"]
     words = [f"The code word is {CODE_WORD}. Remember it.", "\n"]
     n = 10
     i = 0
@@ -134,7 +137,8 @@ def sweep(base, kind, name, a, out, csv_file):
     # "max" in --only names the last frontier (the context less the probe's room).
     only = {all_f[-1] if x == "max" else int(x) for x in a.only.split(",") if x}
     if only - set(all_f):
-        raise SystemExit(f"--only {sorted(only - set(all_f))}: not frontiers of this sweep ({all_f})")
+        raise SystemExit(f"--only {sorted(only - set(all_f))}: not frontiers of this sweep "
+                         f"({all_f})")
     for f in all_f:
         if only and f not in only:
             continue
@@ -162,7 +166,8 @@ def sweep(base, kind, name, a, out, csv_file):
         save_context(base, kind, a)
         print(f"{name} frontier {f}: +{added} tokens (cache {rows[-1]['cached_tokens']}) prefill "
               f"{rows[-1]['prefill_tok_s']} tok/s, decode {rows[-1]['decode_tok_s']} tok/s, probe "
-              f"{'ok' if rows[-1]['probe_ok'] else 'MISS'} ({rows[-1]['probe_answer']!r})", flush=True)
+              f"{'ok' if rows[-1]['probe_ok'] else 'MISS'} ({rows[-1]['probe_answer']!r})",
+              flush=True)
     return rows
 
 
@@ -214,13 +219,14 @@ def save_context(base, kind, a):
 
 def server_cmd(kind, binary, a, port):
     if kind == "davros":
-        cmd = [binary, "--model", a.model, "--server", "--port", str(port), "--threads", str(a.threads),
-               "--ctx-size", str(a.max_ctx), "--web-ui", "off", "--no-update-check"]
+        cmd = [binary, "--model", a.model, "--server", "--port", str(port),
+               "--threads", str(a.threads), "--ctx-size", str(a.max_ctx), "--web-ui", "off",
+               "--no-update-check"]
         if a.state_dir:
             cmd += ["--kv-disk-dir", state_path(a, kind), "--kv-disk-mb", "65536"]
     else:
-        cmd = [binary, "-m", a.model, "--port", str(port), "--host", "127.0.0.1", "-t", str(a.threads),
-               "-np", "1", "-c", str(a.max_ctx), "--no-webui"] + a.llama_arg
+        cmd = [binary, "-m", a.model, "--port", str(port), "--host", "127.0.0.1",
+               "-t", str(a.threads), "-np", "1", "-c", str(a.max_ctx), "--no-webui"] + a.llama_arg
         if a.state_dir:
             cmd += ["--slot-save-path", state_path(a, kind)]
     return (["taskset", "-c", a.cpus] if a.cpus else []) + cmd + a.server_arg
@@ -243,7 +249,8 @@ def write_md(out, model):
             for e in engines:
                 r = by[fr].get(e)
                 f.write(" - | - | - |" if not r else
-                        f" {r['prefill_tok_s']} | {r['decode_tok_s']} | {'ok' if r['probe_ok'] == '1' else 'miss'} |")
+                        f" {r['prefill_tok_s']} | {r['decode_tok_s']} | "
+                        f"{'ok' if r['probe_ok'] == '1' else 'miss'} |")
             f.write("\n")
 
 
@@ -282,27 +289,33 @@ def stop_on_signal():
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", required=True)
     ap.add_argument("--model")
     ap.add_argument("--davros")
     ap.add_argument("--llama")
     ap.add_argument("--llama-arg", action="append", default=[])
-    ap.add_argument("--server-arg", action="append", default=[], help="extra argument for every started server")
+    ap.add_argument("--server-arg", action="append", default=[],
+                    help="extra argument for every started server")
     ap.add_argument("--server", help="URL of a running server (one slot, cache on)")
-    ap.add_argument("--kind", default="davros", choices=("davros", "llama"), help="--server's tokenize API")
+    ap.add_argument("--kind", default="davros", choices=("davros", "llama"),
+                    help="--server's tokenize API")
     ap.add_argument("--name", default="server")
     ap.add_argument("--max-ctx", type=int, default=8192)
     ap.add_argument("--start", type=int, default=1024)
     ap.add_argument("--mul", type=int, default=2)
-    ap.add_argument("--step", type=int, default=0, help="add this many tokens a frontier instead of --mul")
+    ap.add_argument("--step", type=int, default=0,
+                    help="add this many tokens a frontier instead of --mul")
     ap.add_argument("--decode", type=int, default=32)
-    ap.add_argument("--only", default="", help="comma-separated frontiers to run, 'max' for the last one (default: all); a split run's "
-                    "first frontier prefills from 0, so its prefill time is not an interval's: it is "
-                    "recorded and marked cold (cached_tokens 0),")
-    ap.add_argument("--state-dir", default="", help="keep each server's context between runs here, so a "
-                    "sweep can be split (--only) and a later part starts from the previous part's last "
-                    "frontier: davros --kv-disk-dir DIR/davros, llama-server --slot-save-path DIR/llama "
+    ap.add_argument("--only", default="",
+                    help="comma-separated frontiers to run, 'max' for the last one (default: all); "
+                    "a split run's first frontier prefills from 0, so its prefill time is not an "
+                    "interval's: it is recorded and marked cold (cached_tokens 0),")
+    ap.add_argument("--state-dir", default="",
+                    help="keep each server's context between runs here, so a sweep can be split "
+                    "(--only) and a later part starts from the previous part's last frontier: "
+                    "davros --kv-disk-dir DIR/davros, llama-server --slot-save-path DIR/llama "
                     "(the slot saved after each frontier, restored at the start)")
     ap.add_argument("--threads", type=int, default=6)
     ap.add_argument("--cpus", default="")

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Unit tests for tools/eval_sets.py's graders and set files (run: python3 tools/test_eval_sets.py)."""
+"""Unit tests for tools/eval_sets.py's graders and set files (run: python3 \
+tools/test_eval_sets.py)."""
 import os
 import sys
 import unittest
@@ -15,7 +16,8 @@ class MmluGrade(unittest.TestCase):
         return eval_sets.grade("mmlu", self.item, text)
 
     def test_first_line_forms(self):
-        for text in ("Answer: C", "C", "C. Paris", "**Answer: C**", "(C)", "answer - c", "C\nbecause"):
+        for text in ("Answer: C", "C", "C. Paris", "**Answer: C**", "(C)", "answer - c",
+                     "C\nbecause"):
             self.assertEqual(self.grade(text), ("C", True), text)
 
     def test_answer_is_anywhere(self):

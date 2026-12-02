@@ -59,7 +59,8 @@ def gsm8k(path, n=100):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--mmlu", required=True)
     ap.add_argument("--gsm8k", required=True)
     ap.add_argument("--out", required=True)
