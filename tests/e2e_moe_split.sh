@@ -2,29 +2,34 @@
 # tests/e2e_moe_split.sh: a server with a MoE model split between a GPU and
 # the CPU (--cpu-moe / --n-cpu-moe N, 2026-11-29: attention and the rest on
 # the GPU, the routed experts of the first N layers on the CPU from the
-# mapped file) answers like the model on that GPU alone. Checks:
-#   - --cpu-moe: the golden prompt's reply names Paris and equals the
-#     all-GPU server's reply token for token (greedy);
+# mapped file). Checks:
+#   - --cpu-moe: the golden prompt's reply names Paris;
 #   - /v1/config features.placement.moe_cpu_layers is the layer count, and
 #     the [GPU] line announces the split;
-#   - --n-cpu-moe N (half the layers): the same reply, moe_cpu_layers N;
+#   - --n-cpu-moe N (half the layers): moe_cpu_layers N;
 #   - without --parallel-batch the split picks its step rows from where its
 #     prompt steps stream (a [moe-split] line, /v1/config parallel_batch);
 #     --parallel-batch 48 keeps 48;
 #   - --cpu-moe without a GPU --device is refused at start.
-# The reference is the GPU alone, not the CPU: the split runs the GPU's
-# attention kernels, so on a near tie its text follows the GPU's (the
-# host's experts give each row the CPU's bits whatever else is in the
-# step). Skips (exit 0) when ./davros has no module or device for
-# E2E_DEVICE (default vulkan), or the device cannot run the whole model
-# for the reference.
-# Usage: tests/e2e_moe_split.sh <moe-model.gguf> (TinyMixtral-4x248M-MoE.Q4_K_M)
+# Where the GPU runs the whole model (Vulkan), the split's next-token
+# log-probabilities after 8 prompts are within LP_TOL of the GPU-alone
+# server's (the mean absolute difference over the tokens both top-5 lists
+# hold). Not its text: the split runs the CPU's experts after the GPU's
+# attention, so its greedy text can differ from both the GPU alone and the
+# CPU (TinyMixtral on an RTX 3070 Ti: the same 32 tokens as the GPU alone
+# on 13 of 24 prompts, as the CPU on 9). The rows themselves are checked
+# in test_backend_split and test_cu_model. A device that runs no experts
+# (CUDA) has no whole-model reference and runs the rest. Skips (exit 0)
+# when ./davros has no module or device for E2E_DEVICE (default vulkan),
+# or the device cannot run the model's attention.
+# Usage: tests/e2e_moe_split.sh <moe-model.gguf> (Vulkan: TinyMixtral-4x248M-MoE.Q4_K_M; CUDA,
+# which takes head widths 64, 128 and 256 only: Qwen3-0.9B-A0.6B.Q4_K_M)
 set -u
 MODEL="${1:?usage: e2e_moe_split.sh <moe-model.gguf>}"
 BIN="./davros"
 DEV="${E2E_DEVICE:-vulkan}"
 KIND=${DEV%%:*}
-PORT=$((24000 + $$ % 10000))
+PORT=${E2E_PORT:-$((24000 + $$ % 10000))}
 TMP=$(mktemp -d)
 n_pass=0; n_fail=0
 pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
@@ -74,6 +79,43 @@ batch() {   # -> /v1/config features.parallel.batch_tokens
 print(json.load(sys.stdin)["features"]["parallel"]["batch_tokens"])'
 }
 
+LP_TOL=0.25
+lp_probe() {   # out.json: the first token's top-5 log-probabilities after each of 8 prompts
+    python3 - "$PORT" "$1" <<'PY'
+import json, sys, urllib.request
+port, out = sys.argv[1], sys.argv[2]
+prompts = ["The capital of France is", "Water boils at a temperature of",
+           "Once upon a time, in a small village,", "The three primary colors are",
+           "def fibonacci(n):", "The opposite of hot is", "List three fruits: apple,",
+           "Photosynthesis is the process by which"]
+res = []
+for p in prompts:
+    body = json.dumps({"prompt": p, "max_tokens": 1, "temperature": 0, "logprobs": 5}).encode()
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/completions", body,
+                                 {"Content-Type": "application/json"})
+    res.append(json.load(urllib.request.urlopen(req, timeout=120))["choices"][0]["logprobs"]
+               ["top_logprobs"][0])
+json.dump(res, open(out, "w"))
+PY
+}
+lp_close() {   # what got.json -> pass/fail against the reference's
+    local r
+    r=$(python3 - "$TMP/ref_lp.json" "$2" "$LP_TOL" <<'PY'
+import json, sys
+a, b, tol = json.load(open(sys.argv[1])), json.load(open(sys.argv[2])), float(sys.argv[3])
+d = [abs(x[t] - y[t]) for x, y in zip(a, b) for t in x if t in y]
+shared = len(d) / max(len(a), 1)
+mean = sum(d) / max(len(d), 1)
+print(f"{'ok' if len(a) == len(b) == 8 and shared >= 3 and mean < tol else 'far'} "
+      f"mean |dlogprob| {mean:.4f} over {len(d)} tokens ({shared:.1f} of 5 shared a prompt)")
+PY
+)
+    case "$r" in
+        ok*) pass "$1: next-token log-probabilities within $LP_TOL of the GPU alone's: ${r#ok }" ;;
+        *) fail "$1: next-token log-probabilities against the GPU alone's: $r" ;;
+    esac
+}
+
 placement() {   # -> "moe_cpu_layers gpu_layers"
     curl -s "http://127.0.0.1:$PORT/v1/config" |
         python3 -c 'import json,sys
@@ -81,14 +123,15 @@ p = json.load(sys.stdin)["features"]["placement"]
 print(p["moe_cpu_layers"], p["gpu_layers"])'
 }
 
-# Reference: the whole model on the GPU (CUDA runs no experts, so the
-# script skips there).
-if ! start_server --device "$DEV" --placement single; then
-    echo "  (skipped: the model does not run whole on $DEV: $(grep -m1 -i error "$TMP/server.log"))"
-    exit 0
+# Reference: the whole model on the GPU; a device that runs no experts
+# (CUDA) refuses it, and the reply checks below then skip.
+ref=
+if start_server --device "$DEV" --placement single; then
+    lp_probe "$TMP/ref_lp.json" && ref=1
+    stop_server
+else
+    echo "  (no GPU-alone reference on $DEV: $(grep -m1 -i error "$TMP/server.log"))"
 fi
-ref=$(ask)
-stop_server
 n_layers=$(sed -n 's/^ *n_layers: *\([0-9]*\).*/\1/p' "$TMP/server.log" | head -1)
 half=$((n_layers / 2))
 
@@ -96,6 +139,7 @@ if start_server --device "$DEV" --cpu-moe; then
     got=$(ask)
     pl=$(placement)
     pb=$(batch)
+    [ -z "$ref" ] || lp_probe "$TMP/got_lp.json"
     stop_server
     rows=$(sed -n 's/^\[moe-split\] steps of up to \([0-9]*\) rows.*/\1/p' "$TMP/server.log")
     if [ -n "$rows" ] && [ "$rows" = "$pb" ] && [ "$rows" -ge 256 ] && [ "$rows" -le 512 ]; then
@@ -107,8 +151,7 @@ if start_server --device "$DEV" --cpu-moe; then
         *Paris*) pass "--cpu-moe: the golden prompt names Paris" ;;
         *) fail "--cpu-moe reply: $got" ;;
     esac
-    if [ "$got" = "$ref" ]; then pass "--cpu-moe: the reply equals the GPU server's"
-    else fail "--cpu-moe reply differs"; echo "    gpu:   $ref"; echo "    split: $got"; fi
+    [ -z "$ref" ] || lp_close --cpu-moe "$TMP/got_lp.json"
     if [ "$pl" = "$n_layers $n_layers" ]; then pass "/v1/config placement: moe_cpu_layers $n_layers"
     else fail "/v1/config placement (moe_cpu_layers gpu_layers): $pl"; fi
     if grep -q "^\[GPU\] .*routed experts of $n_layers of $n_layers layers" "$TMP/server.log"; then
@@ -116,22 +159,28 @@ if start_server --device "$DEV" --cpu-moe; then
     else
         fail "no [GPU] MoE split line: $(grep -m1 '^\[GPU\]' "$TMP/server.log")"
     fi
+elif [ -z "$ref" ] && grep -q -- "^Error: --device .*: --cpu-moe: " "$TMP/server.log"; then
+    echo "  (skipped: $DEV refuses the model: $(grep -m1 -- "--cpu-moe: " "$TMP/server.log"))"
+    exit 0
 else
     fail "--cpu-moe server never became ready: $(tail -3 "$TMP/server.log")"
 fi
 
-if start_server --device "$DEV" --n-cpu-moe "$half" --parallel-batch 48; then
-    got=$(ask)
+# --n-cpu-moe N short of every layer needs a device that runs the other
+# layers' experts (no reference: CUDA refuses it at start).
+if [ -z "$ref" ]; then
+    :
+elif start_server --device "$DEV" --n-cpu-moe "$half" --parallel-batch 48; then
     pl=$(placement)
     pb=$(batch)
+    lp_probe "$TMP/got_lp.json"
     stop_server
     if [ "$pb" = 48 ] && ! grep -q "^\[moe-split\] steps of up to" "$TMP/server.log"; then
         pass "--parallel-batch 48 is kept"
     else
         fail "--parallel-batch 48: /v1/config '$pb'"
     fi
-    if [ "$got" = "$ref" ]; then pass "--n-cpu-moe $half: the reply equals the GPU server's"
-    else fail "--n-cpu-moe $half reply differs"; echo "    gpu:   $ref"; echo "    split: $got"; fi
+    lp_close "--n-cpu-moe $half" "$TMP/got_lp.json"
     if [ "$pl" = "$half $n_layers" ]; then pass "--n-cpu-moe $half: moe_cpu_layers $half"
     else fail "--n-cpu-moe $half placement: $pl"; fi
 else

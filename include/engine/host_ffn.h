@@ -17,8 +17,9 @@
  * part on another thread (the CLI makes the split a single GPU part).
  *
  * Each row gets the bits the CPU's batched FFN gives it whatever the
- * step's other rows (moe_ffn_forward_rows), so the split's text depends on
- * the GPU's attention kernels only.
+ * step's other rows (moe_ffn_forward_rows). Its input is the GPU's
+ * attention output, so the split's text is neither the CPU's nor the GPU
+ * alone's.
  */
 
 #include "backend/backend.h"

@@ -208,14 +208,36 @@ that the attention arithmetic differs. The CPU runs Q4_K attention on 8-bit acti
 the GPU on f32 activations with F16 tiles for prompt steps of 5 and more rows, and in a model
 with 48 routing decisions per token a small difference in a layer's output flips a near-tied
 expert pick. The f32 GPU kernels move the first divergence later on 6 prompts, but on others it
-stays at the same token. So, as for the CPU and GPU in ROADMAP 3.18: one request at a time,
-the split gives the GPU's attention text with the CPU's routing. Requests do not get the
-all-CPU server's text, and greedy output from a split server and a CPU server differs on most
-prompts within 32 tokens.
+stays at the same token. So, as for the CPU and GPU in ROADMAP 3.18, the split is a third set
+of numerics, the GPU's attention with the CPU's experts, and its greedy text matches neither
+the CPU's nor the GPU alone's on about half the prompts.
 
-The tests compare the split with the whole model on the same GPU (TinyMixtral-4x248M, which
-fits): the same 32 greedy tokens, the median row's logits within 2e-2
-(`test_backend_split`), and the same greedy reply from the server (`tests/e2e_moe_split.sh`).
+The review (2026-12-02) added the GPU-alone column. Same 24 prompts, 32 greedy tokens, one
+request at a time, the pair agreeing on all 32 (TinyMixtral-4x248M Q4_K_M, the RTX's Vulkan, and
+Qwen3-0.9B-A0.6B Q4_K_M with Vulkan and CUDA on the same host; `agree2.py`, which also gives
+the mean absolute difference of the chosen tokens' log-probabilities over each pair's common
+prefix):
+
+| pair | TinyMixtral | Qwen3-0.9B-A0.6B (mean \|dlogprob\|) |
+|---|---|---|
+| split (Vulkan) vs GPU alone (Vulkan) | 13 of 24 | 12 of 24 (0.032) |
+| split (Vulkan) vs CPU | 9 of 24 | 10 of 24 (0.041) |
+| GPU alone (Vulkan) vs CPU | 12 of 24 | 12 of 24 (0.039) |
+| split (CUDA) vs CPU | | 9 of 24 (0.042) |
+| split (CUDA) vs split (Vulkan) | | 10 of 24 (0.034) |
+
+The GPU alone differs from the CPU about as often as the split does, so the CPU difference is
+the GPU's, not the split's.
+
+The tests compare the split's logits, not its text. `test_backend_split` (Vulkan; TinyMixtral,
+which the GPU holds whole) runs a 9-row prefill over two slots and decodes both for 32 steps:
+each slot's median row within 2e-2 of the whole model on the GPU and the same 32 greedy tokens,
+and every row the host's experts return has the bits of that row's FFN run alone. A streamed
+split equals the whole model bit for bit. `test_cu_model` part 14 (CUDA; Qwen3-0.9B-A0.6B, as
+CUDA's attention refuses TinyMixtral's head width) counts the split's part and checks its rows
+against the CPU: the median within 1e-1. The server test (`tests/e2e_moe_split.sh`) checks the
+golden prompt names Paris and, where the GPU runs the whole model, that this one prompt's reply,
+chosen without a near tie, equals the GPU alone's.
 
 ## Auto
 
