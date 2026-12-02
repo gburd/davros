@@ -421,7 +421,8 @@ static int backlog_refuse(Engine *e, EngineJob *job) {
     long long cap = e->sh->max_queued_tokens;
     if (cap <= 0 || job->prompt_tokens <= 0 || e->backlog_tokens < cap) return 0;
     int s = backlog_retry_after(e);
-    double rate = e->backlog_busy_ns > 0 ? (double)e->drained_tokens * 1e9 / (double)e->backlog_busy_ns : 0;
+    double rate = e->backlog_busy_ns > 0
+                ? (double)e->drained_tokens * 1e9 / (double)e->backlog_busy_ns : 0;
     snprintf(job->reject_buf, sizeof(job->reject_buf),
              "The prompt backlog is full (%lld queued prompt tokens, --max-queued-tokens %lld, "
              "about %.0f tokens/s); retry the request in %d s", e->backlog_tokens, cap, rate, s);
@@ -791,7 +792,8 @@ static void flush_core_pieces(Engine *e) {
         int g = atomic_load(&j->core.group);
         if (g < 0 || (e->grp_busy[g] && !DAVROS_DST_BUG(DST_BUG_FLUSH_RUNNING))) continue;   /* not started, or running */
         /* The group is between steps: its sessions may be read. */
-        if (j->backlog && j->core.g.started && j->core.g.step >= j->core.g.n_prompt) backlog_leave(e, j, 1);
+        if (j->backlog && j->core.g.started && j->core.g.step >= j->core.g.n_prompt)
+            backlog_leave(e, j, 1);
         flush_job_pieces(j);
     }
 }

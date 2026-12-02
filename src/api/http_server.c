@@ -983,7 +983,8 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             "# HELP davros_queue_waiting Chat requests waiting for a slot.\n"
             "# TYPE davros_queue_waiting gauge\n"
             "davros_queue_waiting %d\n"
-            "# HELP davros_queued_prompt_tokens Prompt tokens of requests that have not run their prompt yet (--max-queued-tokens).\n"
+            "# HELP davros_queued_prompt_tokens Prompt tokens of requests that have not run their "
+            "prompt yet (--max-queued-tokens).\n"
             "# TYPE davros_queued_prompt_tokens gauge\n"
             "davros_queued_prompt_tokens %lld\n"
             "# HELP davros_parallel_kv_tokens KV-cache positions held by parallel slots.\n"
@@ -1474,7 +1475,9 @@ static int prompt_token_estimate(const EngineJob *job) {
     if (gp->prompt_ids) return gp->n_prompt_ids;
     size_t bytes = 0;
     if (gp->messages_json) bytes += strlen(gp->messages_json);
-    else for (int i = 0; i < gp->n_messages; i++) bytes += gp->contents[i] ? strlen(gp->contents[i]) : 0;
+    else
+        for (int i = 0; i < gp->n_messages; i++)
+            bytes += gp->contents[i] ? strlen(gp->contents[i]) : 0;
     if (gp->tools_json) bytes += strlen(gp->tools_json);
     if (gp->system_prompt) bytes += strlen(gp->system_prompt);
     if (!gp->n_messages && !gp->messages_json && job->prompt) bytes += strlen(job->prompt);
@@ -3402,7 +3405,8 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     XTC_INJECTION_POINT("davros.request.done");   /* tests: fault once the job is ours again */
     if (fail_status) {
         if (!o->client_gone) {
-            if (!o->headers_sent) send_error_retry(c, fail_status, fail_why, extra_headers, fail_retry);
+            if (!o->headers_sent)
+                send_error_retry(c, fail_status, fail_why, extra_headers, fail_retry);
             else if (!dialect_stream_error(o, fail_why, NULL, NULL)) send_sse_error(c, fail_why);
         }
         return;

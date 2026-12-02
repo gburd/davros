@@ -124,7 +124,8 @@ typedef struct {
     int              kv_disk_mb;              /* --kv-disk-mb: their budget */
     unsigned long long kv_disk_weights_id;    /* the model file's kv_disk_file_id (main.c) */
     int              queue_size;      /* --queue-size: requests that may wait for the slot (0 = 429) */
-    long long        max_queued_tokens; /* --max-queued-tokens: prompt backlog per engine (0 = off) */
+    long long        max_queued_tokens; /* --max-queued-tokens: prompt backlog per engine
+                                         * (0 = off) */
 #define DAVROS_MAX_QUEUED_TOKENS_MAX (1LL << 40)
     int              queue_timeout_s; /* --queue-timeout: seconds a queued request waits */
     int              client_timeout_s; /* --client-timeout: seconds a client may stall a read or write */
