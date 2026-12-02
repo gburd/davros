@@ -186,12 +186,14 @@ static void fill_q6k(uint8_t *blk, unsigned long long *r) {
     memcpy(blk + 208, &d, 2);
 }
 
-/* One K-quant row against 1..9 activation vectors at once == each vector
- * through the single-row dot, bit for bit; vector 2 has an all-zero block
- * (the row dot skips a block whose activation scale is 0). */
+/* One K-quant row against 1..16 activation vectors at once == each vector
+ * through the single-row dot, bit for bit, with the AVX2 and (where it
+ * runs) the VNNI Q4_K kernels; 16 reaches each grouping of the VNNI multi
+ * dot (8, 4 and a tail). Vector 2 has an all-zero block (the row dot skips
+ * a block whose activation scale is 0). */
 static void test_kquant_multi_dots(void) {
     unsigned long long r; rng_seed(&r, 1117);
-    enum { NB = 3, NV = 9 };
+    enum { NB = 3, NV = 16 };
     uint8_t q4[NB * 144], q6[NB * TN_Q6K_BYTES];
     for (int b = 0; b < NB; b++) { fill_q4k(q4 + b * 144, &r); fill_q6k(q6 + b * TN_Q6K_BYTES, &r); }
     static TnQ8KActBlock a[NV][NB];
@@ -206,12 +208,16 @@ static void test_kquant_multi_dots(void) {
     int ok4 = 1, ok6 = 1;
     for (int n = 1; n <= NV; n++) {
         float m4[NV], m6[NV];
-        tn_dot_q4k_row_q8k_multi(q4, ap, n, NB, tn_q4k_vnni_ok(), m4);
         tn_dot_q6k_row_q8k_multi(q6, ap, n, NB, m6);
+        for (int vq = 0; vq <= tn_q4k_vnni_ok(); vq++) {
+            tn_dot_q4k_row_q8k_multi(q4, ap, n, NB, vq, m4);
+            for (int v = 0; v < n; v++) {
+                float s4 = tn_dot_q4k_row_q8k(q4, ap[v], NB, vq);
+                if (memcmp(&s4, &m4[v], sizeof s4) != 0) ok4 = 0;
+            }
+        }
         for (int v = 0; v < n; v++) {
-            float s4 = tn_dot_q4k_row_q8k(q4, ap[v], NB, tn_q4k_vnni_ok());
             float s6 = tn_dot_q6k_row_q8k(q6, ap[v], NB);
-            if (memcmp(&s4, &m4[v], sizeof s4) != 0) ok4 = 0;
             if (memcmp(&s6, &m6[v], sizeof s6) != 0) ok6 = 0;
         }
     }

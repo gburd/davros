@@ -245,6 +245,24 @@
   p(yes) of the last token; mean pooling and a missing softmax planted each fail it);
   e2e_encoders 27/27 with Qwen3-Reranker-0.6B F32 (order and usage equal llama.cpp 7d7f028,
   scores 1.06e-6 from transformers 5.5 fp32, llama.cpp 1.2e-4 away); F16 2.9e-6, Q8_0 8.7e-3.
+### 2026-12-02: shared-decode VNNI Q4_K multi dot (wip/w8-cpuk, ROADMAP 3.1)
+
+- What: `dot_q4k_row_q8k_vnni_multi` (math/matmul_q4k.c): one Q4_K row against up to 8
+  activation vectors, the scale decode, nibble unpack and scale broadcasts once per block,
+  per token dot_q4k_row_q8k_vnni's vpdpwssd sums and float steps, so each result has that
+  kernel's bits. `tn_dot_q4k_row_q8k_multi` with `vnni` runs it in groups of 8, then 4, then
+  the tail (one vector: the row dot); without the VNNI kernel compiled in, the AVX2 multi4.
+  Callers: the MoE expert dots (moe_experts.c `kq_multidot`) and `parallel_matmul_q4k_tokens`.
+- Why: the VNNI path looped the row dot per vector, so on AVX-512 VNNI hosts it lost to the
+  AVX2 multi4 (w8-batch, c7i, DeepSeek-V2-Lite Q4_K_S: pp256 64.6 VNNI against 80.8 with
+  `DAVROS_Q4K_VNNI=0`; perf 58% in dot_q4k_row_q8k_vnni, 44% of it from the multi call).
+- Measured: probe (/scratch/davros/w8-cpuk/probe/q4k_multi.c, 1 core, 2048 x 1408): 8 vectors
+  100 GOP/s against 63 for the row dot per vector and 82 for the AVX2 multi4. bench_pp c7i 8
+  threads, 6 rounds: DeepSeek-V2-Lite Q4_K_S pp256 73.5 -> 86.0 tok/s (AVX2 72.5), tg level;
+  SmolLM2-1.7B Q4_K_M level (no multi call); logits hash equal.
+- Affected: src/math/matmul_q4k.c, tests/test_moe_experts.c (test_kquant_multi_dots: 1-16
+  vectors, the AVX2 and the VNNI kernels).
+
 ### 2026-11-30: MoE experts streamed from the model file (wip/w7-ssd, ROADMAP 5.8)
 
 - What: `--expert-stream` reads each layer's picked routed experts from the GGUF into a
