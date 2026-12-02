@@ -244,6 +244,65 @@ spec=$(spec_text ',"speculative":true') d1=$(drafts)
     || fail "served drafts: drafts ${d0:-?} -> ${d1:-?}, plain '${plain:0:40}' spec '${spec:0:40}'"
 stop_server
 
+# 1d. Whole-engine requests on a served model run on its own slot 0:
+#     best_of 2 picks between two of its texts, and echo with logprobs
+#     scores its prompt with its own tokenizer; the greedy best_of text is
+#     the served model's plain text.
+start_server --serve-model "second=$TMP/dir/second.gguf" || exit 1
+cmpl() {   # extra: "status|text|best_of.n|echoed"
+    curl -s -w '\n%{http_code}' "$URL/v1/completions" -H "Content-Type: application/json" \
+        -d "{\"model\":\"second\",\"prompt\":\"The capital of France is\",\"max_tokens\":8,
+        \"temperature\":0$1}" | $PY -c 'import json,sys
+b, code = sys.stdin.read().rsplit("\n", 1)
+r = json.loads(b) if code == "200" else {}
+c = r.get("choices", [{}])[0]
+print(code, c.get("text", ""), r.get("best_of", {}).get("n", ""),
+      c.get("text", "").startswith("The capital of France is"), sep="|")'
+}
+IFS='|' read -r c0 t0 _ _ <<<"$(cmpl '')"
+IFS='|' read -r c1 t1 n1 _ <<<"$(cmpl ',"best_of":2')"
+IFS='|' read -r c2 _ _ e2 <<<"$(cmpl ',"echo":true,"logprobs":1')"
+[ "$c0 $c1 $c2" = "200 200 200" ] && [ "$n1" = 2 ] && [ "$t1" = "$t0" ] && [ "$e2" = True ] \
+    && pass "best_of and echo with logprobs run on a served model (its own slot 0)" \
+    || fail "served exclusive jobs: codes $c0 $c1 $c2, best_of.n '$n1', text '$t0' vs '$t1'," \
+            "echoed '$e2'"
+stop_server
+
+# mcts on a served model while the primary serves other clients, with --prm
+# (the primary's own file as the judge): the PRM's forward runs on the
+# primary's SIMD pool, which one caller may use at a time, so a served model
+# self-scores and nothing hangs; the primary's mcts uses the PRM.
+start_server --serve-model "second=$TMP/dir/second.gguf" --prm "$MODEL" || exit 1
+r=$($PY - "$PORT" <<'PY'
+import json, sys, threading, urllib.request
+U = f"http://127.0.0.1:{sys.argv[1]}/v1/chat/completions"
+primary = json.load(urllib.request.urlopen(U.replace("chat/completions", "models")))["data"][0]["id"]
+res = []
+def req(model, mcts):
+    b = {"model": model, "messages": [{"role": "user", "content": "What is 17 * 23?"}],
+         "max_tokens": 48, "temperature": 0}
+    if mcts: b["mcts"] = {"simulations": 4, "expand": 2, "step_tokens": 16}
+    try:
+        r = json.load(urllib.request.urlopen(urllib.request.Request(U, json.dumps(b).encode(),
+            {"Content-Type": "application/json"}), timeout=120))
+        res.append((model, mcts, 200, r.get("mcts", {}).get("scorer")))
+    except Exception as e:
+        res.append((model, mcts, repr(e)[:60], None))
+th = [threading.Thread(target=req, args=("second", True), daemon=True) for _ in range(2)]
+th += [threading.Thread(target=req, args=(primary, False), daemon=True) for _ in range(4)]
+for t in th: t.start()
+for t in th: t.join(150)
+req(primary, True)
+ok = (len(res) == 7 and all(x[2] == 200 for x in res)
+      and [x[3] for x in res if x[1] and x[0] == "second"] == ["self", "self"]
+      and [x[3] for x in res if x[1] and x[0] == primary] == ["prm"])
+print("ok" if ok else "bad %s" % res)
+PY
+)
+[ "$r" = ok ] && pass "mcts on a served model beside primary traffic, with --prm: it self-scores, nothing hangs" \
+    || fail "mcts on a served model with --prm: $r"
+stop_server
+
 start_server || exit 1
 p=$(run 1 '[["gpt-4o",1]]' | $PY -c 'import json,sys; print(list(json.load(sys.stdin).values())[0].split("::")[0])')
 [ "$p" = "$want" ] && pass "a one-model server runs any \"model\" on --model ($p)" || fail "one-model server answered '$p'"

@@ -1572,13 +1572,20 @@ static void run_exclusive(EngineJob *job, void *ud) {
     ChatJob *cj = (ChatJob *)job;
     ChatRequest *req = &cj->req;
     GenerationParams *gp = &job->gp;
+    /* The model of the engine the job runs on: the primary's (engine 0,
+     * since engine_for_job sends every exclusive job there) or a served
+     * model's (its own weights, slot 0 and caches). */
+    const EngineShared *sh = job->eng;
+    const Config *cfg = sh->cfg;
+    const TransformerWeights *w = sh->w;
+    RunState *rs = sh->slot0;
 
     /* Every request is a fresh conversation rendered from its full message
      * history, so start from KV position 0. (2026-10-18: current_pos was
      * never reset — after one image request (vision prefill advances it) every
      * later text request silently started after the stale image prefix.) */
-    ctx->run_state->current_pos = 0;
-    ctx->run_state->active_lora = gp->lora;
+    rs->current_pos = 0;
+    rs->active_lora = gp->lora;
 
     /* Phase 22.2: image upload via the web UI's image_url content parts —
      * inject the vision pipeline into the KV cache before generating. An image
@@ -1641,12 +1648,12 @@ static void run_exclusive(EngineJob *job, void *ud) {
     }
 
     /* Phase 21.5: reuse the KV prefix shared with the previous request. */
-    if (had_image) prefix_cache_reset(&ctx->prefix_cache);   /* vision prefill rewrote KV */
-    if (job->use_cache && ctx->prefix_cache.tokens) {
-        gp->prefix_cache = &ctx->prefix_cache;
-        gp->prompt_store = &ctx->prompt_store;
+    if (had_image) prefix_cache_reset(sh->slot0_cache);   /* vision prefill rewrote KV */
+    if (job->use_cache && sh->slot0_cache->tokens) {
+        gp->prefix_cache = sh->slot0_cache;
+        gp->prompt_store = sh->pstore;
     } else {
-        prefix_cache_reset(&ctx->prefix_cache);   /* KV is about to be overwritten */
+        prefix_cache_reset(sh->slot0_cache);   /* KV is about to be overwritten */
     }
 
     /* Best-of and tree search run sessions of their own and hand back
@@ -1660,20 +1667,23 @@ static void run_exclusive(EngineJob *job, void *ud) {
                 question = req->messages[i].content;
                 break;
             }
-        if (generate_mcts(ctx->cfg, ctx->weights, ctx->run_state, ctx->moe_cfg, ctx->tok, ctx->tp,
-                          job->prompt, question, &plain, &job->mcts, ctx->prm, exclusive_plain_piece, job,
+        /* NB: --prm's forward runs on the primary's SIMD pool, which one
+         * caller may use at a time; a served model's exclusive job runs while
+         * the primary's batched steps use that pool, so it self-scores. */
+        PrmModel *prm = sh == &ctx->engine ? ctx->prm : NULL;
+        if (generate_mcts(cfg, w, rs, sh->mc, sh->tok, sh->tp,
+                          job->prompt, question, &plain, &job->mcts, prm, exclusive_plain_piece, job,
                           exclusive_abort, &job->mcts_result) != TN_OK &&
             job->stats.completion_tokens == 0)
             job->stats.finish_reason = GEN_FINISH_ERROR;
     } else if (job->best_of > 1) {
-        generate_best_of(ctx->cfg, ctx->weights, ctx->run_state, ctx->moe_cfg,
-                         ctx->tok, ctx->tp, job->prompt, &plain, job->best_of, BEST_OF_SCORE_MEAN_LOGPROB,
+        generate_best_of(cfg, w, rs, sh->mc, sh->tok, sh->tp, job->prompt, &plain, job->best_of,
+                         BEST_OF_SCORE_MEAN_LOGPROB,
                          exclusive_plain_piece, job, exclusive_abort, &job->best_of_result);
     } else {
-        generate_ex(ctx->cfg, ctx->weights, ctx->run_state, ctx->moe_cfg,
-                    ctx->tok, ctx->tp, job->prompt, gp, exclusive_piece, job);
+        generate_ex(cfg, w, rs, sh->mc, sh->tok, sh->tp, job->prompt, gp, exclusive_piece, job);
     }
-    ctx->run_state->active_lora = NULL;   /* the reference ends with the job */
+    rs->active_lora = NULL;   /* the reference ends with the job */
 }
 
 /* Tools on the template path: the tools are checked and offered to the
@@ -1907,8 +1917,10 @@ static int chat_job_build(ChatJob *cj, const char **why) {
      * batch core (one unit each); the rest need all of it. */
     job->kind = (cj->mv.engine->core && best_of <= 1 && job->mcts.simulations <= 0 && !(has_image && vision))
                 ? ENGINE_JOB_BATCHED : ENGINE_JOB_EXCLUSIVE;
-    if (cj->mref && job->kind != ENGINE_JOB_BATCHED) {
-        *why = "best_of, mcts and images run on the primary model only";
+    /* An image's projector (--vision, --proj) is the primary's, sized to its
+     * width. */
+    if (cj->mref && has_image && vision) {
+        *why = "images run on the primary model only";
         cj->why_param = "model";
         return 400;
     }
@@ -2062,11 +2074,6 @@ static int chat_job_build(ChatJob *cj, const char **why) {
     job->priority = req->priority;
     if (cj->mref) {
         job->gp.steer.v = NULL;   /* the server's default vector has the primary's width */
-        if (job->kind != ENGINE_JOB_BATCHED) {   /* echo with logprobs runs exclusive */
-            *why = "echo with logprobs runs on the primary model only";
-            cj->why_param = "model";
-            return 400;
-        }
     } else if (chat_job_steering(cj, ctx, why) != 0) {
         return 400;
     }

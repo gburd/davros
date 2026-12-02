@@ -458,6 +458,24 @@
   with no exposition scale (only a histogram has one): draft gap
   `/scratch/davros/w8-xtc8/libxtc-gap-1.md`.
 
+### 2026-12-02: best_of, mcts and echo with logprobs on served models (wip/w8-api8, ROADMAP 3.14)
+
+- What: `run_exclusive` (http_server.c) reads the model from the job's engine (`job->eng`:
+  cfg, w, mc, tok, tp, slot0, slot0_cache, pstore) instead of the primary's ApiContext
+  fields, and a served model's engine gets the primary's `run_exclusive` when it starts
+  (served_model_start). `chat_job_build` drops the "best_of, mcts and images" and "echo with
+  logprobs" 400s for served models; images stay the primary's (the projector is sized to its
+  width).
+- Why: ROADMAP 3.14's scope line ("batched only"). Every engine's EngineShared already named
+  its model; only the exclusive path read the primary's. engine_for_job sends exclusive jobs
+  to engine 0, so `--engines N` was unaffected.
+- Scope: mcts on a served model scores steps with the server's `--prm` (its own tokenizer), or
+  self-scores without one; the vision pipeline in run_exclusive still names the primary, which
+  is right because images are refused on served models.
+- Tests: e2e_models section 1d: best_of 2 and echo with logprobs answer 200 on a served model,
+  best_of's greedy text is the served model's plain text; reading the primary's engine there
+  (the planted bug) gives the primary's text and fails.
+
 ### 2026-12-02: prompt-lookup drafts on served models (wip/w8-api8, ROADMAP 3.14)
 
 - What: a served model's batch core gets `o.spec_tokens` (--spec-tokens), so a request that

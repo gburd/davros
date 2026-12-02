@@ -461,9 +461,9 @@ void print_usage(const char *prog_name) {
     printf("  --serve-model <name>=<path> Repeatable (up to %d): also serve this GGUF or HF\n",
            CLI_MAX_SERVED_MODELS);
     printf("                      directory under name, on its own CPU engine of\n");
-    printf("                      --parallel slots (2 or more); never unloaded. Batched\n");
-    printf("                      requests only: no best_of, mcts, images, steering or\n");
-    printf("                      --draft-model on it (--spec ngram drafts). Its LoRA\n");
+    printf("                      --parallel slots (2 or more); never unloaded. No images,\n");
+    printf("                      steering or --draft-model on it (--spec ngram drafts,\n");
+    printf("                      best_of and mcts run on its slot 0). Its LoRA\n");
     printf("                      adapters load from --lora-dir with\n");
     printf("                      POST /v1/lora/load {\"model\": \"<name>\", ...}.\n");
     printf("  --models-dir <dir>  A request for \"model\": \"<name>\" loads <dir>/<name>.gguf\n");

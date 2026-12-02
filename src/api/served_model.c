@@ -171,11 +171,6 @@ static void *served_model_load(void *ud, const char *path, size_t *bytes, char *
     snprintf(m->reg_name, sizeof(m->reg_name), "model.%.*s.%d", blen, path + bstart, seq);
     sh->cfg = cfg; sh->w = &m->lm.weights; sh->mc = mc; sh->tok = &m->tok;
     sh->tp = m->tp; sh->slot0 = m->lm.state; sh->slot0_cache = &m->cache; sh->pstore = &m->store;
-    sh->max_waiting = ctx->engine.max_waiting;
-    sh->max_queued_tokens = ctx->engine.max_queued_tokens;
-    sh->queue_timeout_s = ctx->engine.queue_timeout_s;
-    sh->step_timeout_s = ctx->engine.step_timeout_s;
-    sh->on_hang = ctx->engine.on_hang;
     sh->capacity = slots;
     sh->reg_name = m->reg_name;
     /* The weights' files: a GGUF, or every shard of an HF directory. */
@@ -299,8 +294,19 @@ int served_model_start(ApiContext *ctx, const ModelEntry *e) {
                XTC_OK ? 0 : -1;
     }
     /* The app's loop and registry exist only now (a --serve-model model
-     * loads before the server starts). */
+     * loads before the server starts), and so does the primary's
+     * run_exclusive, which runs best_of, mcts and echo with logprobs on
+     * this model's slot 0 as well. So do the primary's queue and watchdog
+     * settings: a --serve-model model copied zeros at load (no queue, so a
+     * second request while one ran got 429; no step timeout). */
     EngineShared *sh = &m->sh;
+    sh->max_waiting = ctx->engine.max_waiting;
+    sh->max_queued_tokens = ctx->engine.max_queued_tokens;
+    sh->queue_timeout_s = ctx->engine.queue_timeout_s;
+    sh->step_timeout_s = ctx->engine.step_timeout_s;
+    sh->on_hang = ctx->engine.on_hang;
+    sh->run_exclusive = ctx->engine.run_exclusive;
+    sh->run_exclusive_ud = ctx->engine.run_exclusive_ud;
     sh->loop = ctx->engine.loop;
     sh->sched_class = ctx->engine.sched_class;
     sh->reg = ctx->engine.reg;

@@ -33,9 +33,10 @@
  *
  * Limits, each refused with a clear message: the model must be one the
  * batch core serves (batch_core_supported) and runs on the CPU, with
- * --parallel 2 or more; requests to it run batched only (no best_of,
- * mcts, images or echo with logprobs) and without steering or a draft
- * model; prompt-lookup drafts (--spec ngram, "speculative") run on them.
+ * --parallel 2 or more; requests to it run without images, steering or
+ * a draft model. best_of, mcts and echo with logprobs run exclusive on
+ * its slot 0 (run_exclusive reads the model from the job's engine);
+ * prompt-lookup drafts (--spec ngram, "speculative") run on its core.
  */
 
 #include "api/api_server.h"
