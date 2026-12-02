@@ -136,15 +136,20 @@ static void test_parse_limits(void) {
     for (int i = 0; i < 200; i++) nest[o++] = ')';
     nest[o] = '\0';
     TEST_ASSERT(gbnf_compile(nest, err, sizeof(err)) == NULL && strstr(err, "nested"), "nesting limit");
-    /* Rule chains (llama.cpp's chain(1000) case; chain(100) compiles). */
-    for (int n = 100; n <= 1000; n += 900) {
+    /* Rule chains: llama.cpp refuses chain(1000) (its recursive check's
+     * depth); the left-recursion check here keeps its own stack, so a
+     * chain as long as the rule limit allows compiles and matches. */
+    static const int chain_len[] = { 100, 1000, 20000 };
+    for (size_t k = 0; k < sizeof(chain_len) / sizeof(chain_len[0]); k++) {
+        const int n = chain_len[k];
         size_t cap = (size_t)n * 32 + 64;
         char *c = (char *)malloc(cap);
         size_t w = (size_t)snprintf(c, cap, "root ::= r0\n");
         for (int i = 0; i < n; i++) w += (size_t)snprintf(c + w, cap - w, "r%d ::= r%d\n", i, i + 1);
         snprintf(c + w, cap - w, "r%d ::= \"a\"\n", n);
         GbnfGrammar *g = gbnf_compile(c, err, sizeof(err));
-        TEST_ASSERT(n == 100 ? g != NULL : (g == NULL && strstr(err, "chained") != NULL), "rule chain limit");
+        TEST_ASSERT(g != NULL && matches(g, "a") && !matches(g, "b"), "a long rule chain compiles");
+        if (!g) printf("    chain(%d): %s\n", n, err);
         gbnf_free(g);
         free(c);
     }

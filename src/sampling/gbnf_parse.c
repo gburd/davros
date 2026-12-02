@@ -498,43 +498,69 @@ static int left_ref_next(const Parser *P, const uint8_t *nullable, uint32_t r, u
     return 0;
 }
 
-/* Tarjan's strongly connected components of the left references. */
+/* Tarjan's strongly connected components of the left references, with an
+ * explicit stack of frames instead of recursion: a chain of left
+ * references is as long as a repeat of a nullable item has copies
+ * (`(a?){0,200}`: r_i ::= A r_(i-1) | "", every r_(i-1) a left reference),
+ * so its depth is bounded only by the rule count. */
+typedef struct {
+    uint32_t r, i;       /* the rule and where left_ref_next resumes in it */
+    int      descend;
+    uint32_t child;      /* the reference being visited, UINT32_MAX none */
+} SccFrame;
+
 typedef struct {
     Parser        *P;
     const uint8_t *nullable;
     uint32_t      *index, *low, *comp, *stack;   /* index 0: not visited yet */
     uint8_t       *on_stack;
+    SccFrame      *frames;                       /* at most one per rule */
     uint32_t       next, sp, n_comp;
 } LeftScc;
 
-static int scc_visit(LeftScc *s, uint32_t r, int depth) {
-    if (depth > GBNF_MAX_NESTING) {
-        fail(s->P, NULL, "rules are chained more than %d deep", GBNF_MAX_NESTING);
-        return -1;
-    }
+/* Enters rule r: numbers it and pushes it and its frame. */
+static void scc_enter(LeftScc *s, SccFrame *f, uint32_t r) {
     s->index[r] = s->low[r] = ++s->next;
     s->stack[s->sp++] = r;
     s->on_stack[r] = 1;
-    uint32_t i = 0, q = 0;
-    int descend = 1, pushes = 0;
-    while (left_ref_next(s->P, s->nullable, r, &i, &descend, &q, &pushes)) {
-        if (!s->index[q]) {
-            if (scc_visit(s, q, depth + 1) < 0) return -1;
-            if (s->low[q] < s->low[r]) s->low[r] = s->low[q];
-        } else if (s->on_stack[q] && s->index[q] < s->low[r]) {
-            s->low[r] = s->index[q];
+    *f = (SccFrame){ r, 0, 1, UINT32_MAX };
+}
+
+/* Pops r's component when r is its root. */
+static void scc_close(LeftScc *s, uint32_t r) {
+    if (s->low[r] != s->index[r]) return;
+    uint32_t w;
+    do {
+        w = s->stack[--s->sp];
+        s->on_stack[w] = 0;
+        s->comp[w] = s->n_comp;
+    } while (w != r);
+    s->n_comp++;
+}
+
+static void scc_visit(LeftScc *s, uint32_t root) {
+    uint32_t n = 0;
+    scc_enter(s, &s->frames[n++], root);
+    while (n > 0) {
+        SccFrame *f = &s->frames[n - 1];
+        /* A child just finished: fold its low link into this rule's. */
+        if (f->child != UINT32_MAX && s->low[f->child] < s->low[f->r])
+            s->low[f->r] = s->low[f->child];
+        f->child = UINT32_MAX;
+        uint32_t q = 0;
+        int pushes = 0, more = 0;
+        while (left_ref_next(s->P, s->nullable, f->r, &f->i, &f->descend, &q, &pushes)) {
+            if (!s->index[q]) { more = 1; break; }
+            if (s->on_stack[q] && s->index[q] < s->low[f->r]) s->low[f->r] = s->index[q];
         }
+        if (more) {
+            f->child = q;
+            scc_enter(s, &s->frames[n++], q);   /* n <= rules: each is entered once */
+            continue;
+        }
+        scc_close(s, f->r);
+        n--;
     }
-    if (s->low[r] == s->index[r]) {
-        uint32_t w;
-        do {
-            w = s->stack[--s->sp];
-            s->on_stack[w] = 0;
-            s->comp[w] = s->n_comp;
-        } while (w != r);
-        s->n_comp++;
-    }
-    return 0;
 }
 
 /* Left recursion the run time cannot expand. It expands a left reference
@@ -549,16 +575,17 @@ static int scc_visit(LeftScc *s, uint32_t r, int depth) {
  * the grammar passes, 0 after fail(). */
 static int check_left_recursion(Parser *P, const uint8_t *nullable) {
     const uint32_t nr = P->n_rules ? P->n_rules : 1;
-    LeftScc s = { P, nullable, NULL, NULL, NULL, NULL, NULL, 0, 0, 0 };
+    LeftScc s = { P, nullable, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, 0 };
     s.index = (uint32_t *)calloc(nr, sizeof(uint32_t));
     s.low = (uint32_t *)calloc(nr, sizeof(uint32_t));
     s.comp = (uint32_t *)calloc(nr, sizeof(uint32_t));
     s.stack = (uint32_t *)calloc(nr, sizeof(uint32_t));
     s.on_stack = (uint8_t *)calloc(nr, 1);
-    int ok = s.index && s.low && s.comp && s.stack && s.on_stack;
+    s.frames = (SccFrame *)malloc(nr * sizeof(SccFrame));
+    int ok = s.index && s.low && s.comp && s.stack && s.on_stack && s.frames;
     if (!ok) fail(P, NULL, "out of memory");
     for (uint32_t r = 0; ok && r < P->n_rules; r++)
-        if (!s.index[r]) ok = scc_visit(&s, r, 0) == 0;
+        if (!s.index[r]) scc_visit(&s, r);
     for (uint32_t r = 0; ok && r < P->n_rules; r++) {
         uint32_t i = 0, q = 0;
         int descend = 1, pushes = 0;
@@ -570,7 +597,7 @@ static int check_left_recursion(Parser *P, const uint8_t *nullable) {
             ok = 0;
         }
     }
-    free(s.index); free(s.low); free(s.comp); free(s.stack); free(s.on_stack);
+    free(s.index); free(s.low); free(s.comp); free(s.stack); free(s.on_stack); free(s.frames);
     return ok;
 }
 

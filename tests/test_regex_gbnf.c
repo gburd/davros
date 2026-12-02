@@ -74,6 +74,14 @@ static void regex_matches(void) {
     check("(a|)+b", L("b", "aab"), L("", "a"));
     check("(?:a?b?)*c", L("c", "abbac"), L("", "abba"));
     check("(a{0,2}){2,}", L("", "aaaaa"), L("b"));
+    /* More optional copies of a nullable item than the 128 the left
+     * references were once chained to (review of 865c4751, finding 1). */
+    check("(a?){0,200}", L("", "a", "aaaaaaaaaa"), L("b", "ab"));
+    check("(a*){0,130}", L("", "aaa"), L("b"));
+    check("(a|){2,200}", L("", "aa"), L("b"));
+    check("(a?){3,140}", L("", "aaaa"), L("ba"));
+    check("(\\w*,?){0,200}", L("", "ab,cd,", "x,,y"), L(" ", "a b"));
+    check("(.?){0,1000}", L("", "anything at all"), L("a\nb"));
 }
 
 static void refused(const char *pattern, const char *want) {

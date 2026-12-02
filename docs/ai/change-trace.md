@@ -27,12 +27,19 @@
   references (`left_ref_next`), refusing only a left reference that pushes elements (more of
   its alternative follows it) and whose ends share a component. A cycle that pushes nothing
   is what a repeat of a nullable item makes (`(a*)*` is R ::= A R | "" with A nullable), and
-  `advance` meets the same interned stack again and stops there. The depth limit stays.
-- Why: `(a*)*`, `(a|)+`, `(a?b?)*c` were refused with "left recursion in rule '(generated)'".
+  `advance` meets the same interned stack again and stops there. The component search keeps
+  an explicit frame stack (one frame per rule at most), so a chain of left references may be
+  as long as the rule count: `(a?){0,200}` makes one 200 references long, and the old
+  128-deep refusal ("rules are chained more than 128 deep") is gone (review of 865c4751, F1).
+- Why: `(a*)*`, `(a|)+`, `(a?b?)*c` were refused with "left recursion in rule '(generated)'",
+  and `(a?){0,200}`, `(.?){0,1000}` with the chain depth.
 - Verified (arnold, clang): test_gbnf 1053/1053, test_regex_gbnf 187/187, test_grammar_json
   71/71. Accepting every cycle fails test_parse_bad (3 left-recursion grammars), refusing
   every cycle fails the new nullable-repeat cases in both suites; `((a?b?)*c?)*` over 20,000
-  characters accepts in under 1 ms.
+  characters accepts in under 1 ms. After F1: test_gbnf 1054/1054 (chains of 1000 and 20,000
+  rules compile and match), test_regex_gbnf 221/221; the 865c4751 file fails 6 of the new
+  regex cases and both long chains. `(.?){0,1000}` on a c7i: 0.1 ms to compile, the first mask
+  190 ms and then 1.0 ms mean over 200 positions on Qwen3's 151,936-token vocabulary.
 
 ### 2026-12-01: laya's max_len on /v1/systemone (wip/w8-api8, ROADMAP 3.22)
 
