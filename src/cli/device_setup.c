@@ -9,6 +9,7 @@
 
 #include "backend/cpu_backend.h"
 #include "distributed/dist_plan.h"
+#include "cli/tensor_override.h"
 #include "engine/host_ffn.h"
 #include "engine/prefill_dev.h"
 #include "kv_cache/kv_quant_ops.h"
@@ -1222,7 +1223,8 @@ static int moe_split_fit(const DvBackendOps *ops, DvDevice *gd, const Config *cf
  * with the reason printed and nothing left open (gd closed). */
 static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *gd, Config *cfg,
                            const TransformerWeights *w, const MoEConfig *mc, ThreadPool *tp,
-                           int max_seq, const DeviceSetupOptions *o, int cpu, int grow) {
+                           int max_seq, const DeviceSetupOptions *o, int cpu, int grow,
+                           const unsigned char *mask) {
     int n = cfg->n_layers, ctx_len = 0;
     /* Without --parallel-batch the part takes steps of up to
      * PLACEMENT_SPLIT_ROWS_MAX rows, and the server's step rows are set
@@ -1252,7 +1254,8 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
                    "routed experts of the first %d layers on the CPU\n", ops->device_name(gd), cpu);
     }
     for (;;) {
-        if (host_ffn_init(&ctx->moe_split, cfg, w, mc, tp, rows, cpu) != 0) {
+        if ((mask ? host_ffn_init_mask(&ctx->moe_split, cfg, w, mc, tp, rows, mask)
+                  : host_ffn_init(&ctx->moe_split, cfg, w, mc, tp, rows, cpu)) != 0) {
             snprintf(err, sizeof(err), "out of memory for the MoE split's scratch");
             break;
         }
@@ -1320,6 +1323,52 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
     return 0;
 }
 
+/* Why the MoE split cannot run this model on gd, or NULL. */
+static const char *moe_split_why(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
+                                 const TransformerWeights *w, const MoEConfig *mc,
+                                 const DeviceSetupOptions *o) {
+    const char *why = host_ffn_model_ok(w, mc);
+    if (!why && o->isolate)
+        why = "the device process cannot call the host's experts (--isolate-engine)";
+    if (!why)
+        why = dv_op_has(ops, host_ffn_supported)
+                  ? ops->host_ffn_supported(gd, cfg, w, mc)
+                  : "the module predates the MoE split (no host_ffn_supported op)";
+    return why;
+}
+
+/* --override-tensor's layers into mask[0..n_layers): 1 when the split
+ * takes the start (the overrides send some layer's experts to the CPU), 0
+ * when they send none (no split; the overrides keep every tensor on the
+ * device), -1 refused (printed). why: moe_split_wanted's reason the
+ * split cannot run, or NULL. */
+static int override_mask(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
+                         const TransformerWeights *w, const MoEConfig *mc,
+                         const DeviceSetupOptions *o, const char *why, unsigned char *mask) {
+    char err[512] = "the model is not a GGUF file: --override-tensor matches GGUF tensor names";
+    int n = !o->gguf_hdr ? -1
+          : tensor_override_cpu_experts(o->override_tensor, o->n_override_tensor, o->gguf_hdr,
+                                        cfg->n_layers, mask, err, sizeof(err));
+    if (n < 0 || (n > 0 && why)) {
+        fprintf(stderr, "Error: --device %s (%s): %s\n", o->device, ops->device_name(gd),
+                n < 0 ? err : why);
+        return -1;
+    }
+    if (n == 0) return 0;
+    int gpu_experts = 0;
+    for (int l = 0; l < cfg->n_layers; l++) gpu_experts |= !mask[l] && moe_layer_is_moe(mc, l);
+    const char *no = gpu_experts ? ops->supported(gd, cfg, w, mc) : NULL;
+    if (no) {
+        fprintf(stderr, "Error: --device %s (%s): --override-tensor leaves experts on the device, "
+                "which cannot run them (%s); send every layer's experts to the CPU\n", o->device,
+                ops->device_name(gd), no);
+        return -1;
+    }
+    printf("[placement] --override-tensor: the routed experts of %d layer%s on the CPU\n", n,
+           n == 1 ? "" : "s");
+    return 1;
+}
+
 /* Whether this start takes the MoE split, and with how many leading MoE
  * layers' experts on the CPU (*cpu; CPU_MOE_ALL: every one; -1: auto, the
  * fit in moe_split_setup decides): --cpu-moe or
@@ -1329,13 +1378,7 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
 static int moe_split_wanted(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
                             const TransformerWeights *w, const MoEConfig *mc, int max_seq,
                             const DeviceSetupOptions *o, int *cpu) {
-    const char *why = host_ffn_model_ok(w, mc);
-    if (!why && o->isolate)
-        why = "the device process cannot call the host's experts (--isolate-engine)";
-    if (!why)
-        why = dv_op_has(ops, host_ffn_supported)
-                  ? ops->host_ffn_supported(gd, cfg, w, mc)
-                  : "the module predates the MoE split (no host_ffn_supported op)";
+    const char *why = moe_split_why(ops, gd, cfg, w, mc, o);
     int is_auto = !o->placement || strcmp(o->placement, "auto") == 0;
     /* --n-cpu-moe 0, or N short of the first MoE layer, leaves every
      * expert on the GPU: no split, as llama.cpp. */
@@ -1426,6 +1469,23 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
         fprintf(stderr, "Error: --cpu-moe and --n-cpu-moe: not a routed-expert (MoE) model\n");
         return -1;
     }
+    /* -ngl 99 -ot exps=CPU (llama.cpp's recipe): a count of every layer or
+     * more is the split's own shape; fewer would leave layers off the GPU. */
+    if ((o->cpu_moe != CPU_MOE_UNSET || o->n_override_tensor > 0) && o->gpu_layers >= 0 &&
+        o->gpu_layers < cfg->n_layers) {
+        fprintf(stderr, "Error: --cpu-moe, --n-cpu-moe and --override-tensor keep every layer's "
+                "attention on the GPU; --gpu-layers %d is fewer than the model's %d layers (give "
+                "%d or more, or drop it)\n", o->gpu_layers, cfg->n_layers, cfg->n_layers);
+        return -1;
+    }
+    if (o->n_override_tensor > 0 && (cfg->is_encoder || !(mc && mc->is_moe) ||
+                                     dv_op_has(ops, prefill_begin))) {
+        fprintf(stderr, "Error: --override-tensor moves a MoE model's routed experts to the CPU "
+                "beside a GPU --device: %s\n", dv_op_has(ops, prefill_begin)
+                ? "this --device runs prompt chunks only" : "not a routed-expert (MoE) model; use "
+                "--gpu-layers for a split by layers");
+        return -1;
+    }
     if (o->cpu_moe != CPU_MOE_UNSET && dv_op_has(ops, prefill_begin)) {
         fprintf(stderr, "Error: --cpu-moe and --n-cpu-moe need a GPU --device; --device %s runs "
                 "prompt chunks only\n", o->device);
@@ -1456,15 +1516,23 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
             fprintf(stderr, "Error: --device %s: %s\n", o->device, err);
             return -1;
         }
-        int cpu_moe = 0, split = moe_split_wanted(ops, gd, cfg, w, mc, max_seq, o, &cpu_moe);
-        if (split < 0) {
-            ops->close(gd);
-            return -1;
+        int cpu_moe = 0, split;
+        unsigned char *mask = NULL;
+        if (o->n_override_tensor > 0) {
+            mask = (unsigned char *)calloc((size_t)n_layers, 1);
+            const char *why = moe_split_why(ops, gd, cfg, w, mc, o);
+            split = !mask ? -1 : override_mask(ops, gd, cfg, w, mc, o, why, mask);
+        } else {
+            split = moe_split_wanted(ops, gd, cfg, w, mc, max_seq, o, &cpu_moe);
         }
-        if (split)
-            return moe_split_setup(ctx, ops, gd, cfg, w, mc, tp, max_seq, o, cpu_moe,
-                                   o->cpu_moe == CPU_MOE_UNSET);
-        ops->close(gd);
+        int rc = 0;
+        if (split > 0)
+            rc = moe_split_setup(ctx, ops, gd, cfg, w, mc, tp, max_seq, o, cpu_moe,
+                                 o->cpu_moe == CPU_MOE_UNSET && !mask, mask);
+        else
+            ops->close(gd);
+        free(mask);
+        if (split != 0) return split < 0 ? -1 : rc;
     }
 
     /* Step 1: open the GPU and check it can run the model; choose the mode

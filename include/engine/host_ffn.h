@@ -58,6 +58,11 @@ typedef struct {
  * host_ffn_free is safe). The model and tp must outlive h. */
 int  host_ffn_init(HostFfn *h, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                    ThreadPool *tp, int max_rows, int n_first);
+/* host_ffn_init for the routed-expert layers l with layers[l] set
+ * (--override-tensor), whatever their position. */
+int  host_ffn_init_mask(HostFfn *h, const Config *cfg, const TransformerWeights *w,
+                        const MoEConfig *mc, ThreadPool *tp, int max_rows,
+                        const unsigned char *layers);
 void host_ffn_free(HostFfn *h);
 
 /* The layers whose FFN h runs. */

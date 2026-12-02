@@ -70,8 +70,11 @@ const char *host_ffn_model_ok(const TransformerWeights *w, const MoEConfig *mc) 
     return NULL;
 }
 
-int host_ffn_init(HostFfn *h, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                  ThreadPool *tp, int max_rows, int n_first) {
+/* host_ffn_init and host_ffn_init_mask: the layers from mask when it is
+ * not NULL, else the first n_first. */
+static int init_layers(HostFfn *h, const Config *cfg, const TransformerWeights *w,
+                       const MoEConfig *mc, ThreadPool *tp, int max_rows, int n_first,
+                       const unsigned char *mask) {
     memset(h, 0, sizeof(*h));
     if (!cfg || !w || max_rows < 1 || host_ffn_model_ok(w, mc)) return -1;
     h->cfg = cfg;
@@ -87,7 +90,8 @@ int host_ffn_init(HostFfn *h, const Config *cfg, const TransformerWeights *w, co
         host_ffn_free(h);
         return -1;
     }
-    for (int l = 0; l < cfg->n_layers && l < n_first; l++) h->layers[l] = moe_layer_is_moe(mc, l);
+    for (int l = 0; l < cfg->n_layers; l++)
+        h->layers[l] = (mask ? mask[l] != 0 : l < n_first) && moe_layer_is_moe(mc, l);
     h->ffn.layers = h->layers;
     h->ffn.run = host_ffn_run;
     h->ffn.ud = h;
@@ -95,6 +99,18 @@ int host_ffn_init(HostFfn *h, const Config *cfg, const TransformerWeights *w, co
     h->stream_rows = stream_rows_env();
     h->ffn.stream_rows = &h->stream_rows;
     return 0;
+}
+
+int host_ffn_init(HostFfn *h, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                  ThreadPool *tp, int max_rows, int n_first) {
+    return init_layers(h, cfg, w, mc, tp, max_rows, n_first, NULL);
+}
+
+int host_ffn_init_mask(HostFfn *h, const Config *cfg, const TransformerWeights *w,
+                       const MoEConfig *mc, ThreadPool *tp, int max_rows,
+                       const unsigned char *layers) {
+    if (!layers) return -1;
+    return init_layers(h, cfg, w, mc, tp, max_rows, 0, layers);
 }
 
 void host_ffn_free(HostFfn *h) {

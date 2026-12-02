@@ -11,6 +11,7 @@
 
 #include "api/api_server.h"
 #include "cli/args.h"
+#include "core/gguf_reader.h"
 
 typedef struct {
     const char *device;         /* --device: "vulkan" or "vulkan:N" */
@@ -40,6 +41,11 @@ typedef struct {
      * a --device list is taken in runs of this many, one part each. */
     int         tp;
     int         cpu_moe;        /* --cpu-moe / --n-cpu-moe (CPU_MOE_*, cli/args.h) */
+    /* --override-tensor specs (checked by parse_args) and the GGUF names
+     * they match (NULL without a GGUF header: overrides are refused). */
+    const char *const *override_tensor;
+    int                n_override_tensor;
+    const GGUFHeader  *gguf_hdr;
 } DeviceSetupOptions;
 
 /* The most devices of one --device list (ROADMAP 5.6). */

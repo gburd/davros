@@ -1,4 +1,5 @@
 #include "cli/args.h"
+#include "cli/tensor_override.h"
 #include "backend/backend.h"   /* DV_TP_MAX */
 #include "transformer/attn_tiled.h"
 #include "kv_cache/kv_quant_ops.h"
@@ -160,8 +161,9 @@ void print_usage(const char *prog_name) {
     printf("                      OpenVINO).\n");
     printf("  --gpu-layers <n>    With a GPU --device: put the last n layers (and the output\n");
     printf("                      layer) on the GPU and the rest on the CPU; all puts the\n");
-    printf("                      whole model on the GPU, 0 none (llama.cpp's -ngl). Not\n");
-    printf("                      given: the whole model, unless --placement auto splits it.\n");
+    printf("                      whole model on the GPU, 0 none. Not given, or auto: the\n");
+    printf("                      whole model, unless --placement auto splits it. Also\n");
+    printf("                      spelled --n-gpu-layers and -ngl (llama.cpp's names).\n");
     printf("                      With a --device list: n1,n2,... layers per device, in\n");
     printf("                      order (not given: from free memory and a speed probe).\n");
     printf("                      An encoder model runs whole on the GPU with any n but 0,\n");
@@ -196,6 +198,14 @@ void print_usage(const char *prog_name) {
     printf("  --n-cpu-moe <n>     The same for the experts of the first n layers only; the\n");
     printf("                      other layers' experts go on the GPU (Vulkan only); 0: no\n");
     printf("                      split. With --cpu-moe, the later of the two wins.\n");
+    printf("  --override-tensor <p> PATTERN=TARGET,... (also -ot; repeatable; llama.cpp's):\n");
+    printf("                      tensors whose GGUF name matches the regular expression\n");
+    printf("                      go to TARGET, CPU or the --device (CUDA0, Vulkan0); the\n");
+    printf("                      first match wins. CPU takes a MoE layer's routed experts\n");
+    printf("                      (all of a layer's _exps tensors, with its other FFN\n");
+    printf("                      tensors), as the MoE split; other tensors stay on the\n");
+    printf("                      device (--gpu-layers moves whole layers). For example\n");
+    printf("                      -ot 'blk\\.(1[0-9])\\.ffn_.*_exps=CPU' (layers 10-19).\n");
     printf("  --list-devices      List the Vulkan, CUDA, HIP and OpenVINO devices and exit.\n");
     printf("  --gpu-attention <k> GPU attention kernel: head (default; one workgroup per\n");
     printf("                      query head) | gqa (one per KV head: K/V read once per\n");
@@ -899,19 +909,22 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                         "openvino[:NPU|GPU|CPU|N] alone\n");
                 return TN_ERR_INVALID_CONFIG;
             }
-        } else if (strcmp(argv[i], "--gpu-layers") == 0 && i + 1 < argc) {
+        } else if ((strcmp(argv[i], "--gpu-layers") == 0 ||
+                    strcmp(argv[i], "--n-gpu-layers") == 0 || strcmp(argv[i], "-ngl") == 0) &&
+                   i + 1 < argc) {
             const char *v = argv[++i];
             char *end = NULL;
             long n = strtol(v, &end, 10);
             args->gpu_layer_n = 0;
             args->gpu_layers_str = v;
             if (strcmp(v, "all") == 0) args->gpu_layers = GPU_LAYERS_ALL;
+            else if (strcmp(v, "auto") == 0) args->gpu_layers = GPU_LAYERS_UNSET;
             else if (end != v && *end == '\0' && n >= 0 && n <= 1000000) args->gpu_layers = (int)n;
             else if (strchr(v, ',') && (args->gpu_layer_n = layer_list_parse(v, args->gpu_layer_list, 16)) > 1)
                 args->gpu_layers = GPU_LAYERS_UNSET;
             else {
-                fprintf(stderr, "Error: --gpu-layers must be a number of layers (0 or more), all, or one "
-                        "count per --device list entry (n1,n2,...)\n");
+                fprintf(stderr, "Error: --gpu-layers must be a number of layers (0 or more), "
+                        "all, auto, or one count per --device list entry (n1,n2,...)\n");
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--tensor-parallel") == 0 && i + 1 < argc) {
@@ -926,6 +939,14 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->tensor_parallel = (int)n;
         } else if (strcmp(argv[i], "--placement-reprobe") == 0) {
             args->placement_reprobe = true;
+        } else if ((strcmp(argv[i], "--override-tensor") == 0 || strcmp(argv[i], "-ot") == 0) &&
+                   i + 1 < argc) {
+            if (args->n_override_tensor >= 16) {
+                fprintf(stderr, "Error: --override-tensor: at most 16 of them (each may hold a "
+                        "comma list)\n");
+                return TN_ERR_INVALID_CONFIG;
+            }
+            args->override_tensor[args->n_override_tensor++] = argv[++i];
         } else if (strcmp(argv[i], "--cpu-moe") == 0) {
             args->cpu_moe = CPU_MOE_ALL;
         } else if (strcmp(argv[i], "--n-cpu-moe") == 0 && i + 1 < argc) {
@@ -1570,11 +1591,34 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                 "--isolate-engine: the device process cannot call the host's experts\n");
         return TN_ERR_INVALID_CONFIG;
     }
-    if (args->cpu_moe != CPU_MOE_UNSET && args->gpu_layers != GPU_LAYERS_UNSET &&
-        args->gpu_layers != GPU_LAYERS_ALL) {
-        fprintf(stderr, "Error: --cpu-moe and --n-cpu-moe keep every layer's attention on the GPU; "
-                "drop --gpu-layers\n");
-        return TN_ERR_INVALID_CONFIG;
+    if (args->n_override_tensor > 0) {
+        char err[512];
+        if (!args->device || strcmp(args->device, "cpu") == 0 || strchr(args->device, ',')) {
+            fprintf(stderr, "Error: --override-tensor places tensors between the CPU and one GPU "
+                    "--device; give --device vulkan or cuda\n");
+            return TN_ERR_INVALID_CONFIG;
+        }
+        if (tensor_override_check(args->override_tensor, args->n_override_tensor, args->device,
+                                  err, sizeof(err)) != 0) {
+            fprintf(stderr, "Error: %s\n", err);
+            return TN_ERR_INVALID_CONFIG;
+        }
+        if (args->cpu_moe != CPU_MOE_UNSET) {
+            fprintf(stderr, "Error: --override-tensor and --cpu-moe / --n-cpu-moe both say which "
+                    "layers' experts run on the CPU; give one\n");
+            return TN_ERR_INVALID_CONFIG;
+        }
+        if (args->isolate_engine) {
+            fprintf(stderr, "Error: --override-tensor cannot be combined with --isolate-engine: "
+                    "the device process cannot call the host's experts\n");
+            return TN_ERR_INVALID_CONFIG;
+        }
+        if (args->placement && strcmp(args->placement, "auto") != 0 &&
+            strcmp(args->placement, "single") != 0) {
+            fprintf(stderr, "Error: --override-tensor runs the model as one GPU part; --placement "
+                    "%s does not apply\n", args->placement);
+            return TN_ERR_INVALID_CONFIG;
+        }
     }
 
     /* Only warn about missing tokenizer for non-GGUF models.

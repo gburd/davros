@@ -227,6 +227,10 @@ typedef struct {
      * model on the GPU --device (the MoE split, ROADMAP 5.4). CPU_MOE_UNSET:
      * not given (auto may choose the split). */
     int   cpu_moe;
+    /* --override-tensor / -ot PATTERN=TARGET,... (llama.cpp's; repeatable):
+     * the specs as given, checked against --device (cli/tensor_override.h). */
+    const char *override_tensor[16];
+    int         n_override_tensor;
     char  *kv_offload_dir;     /* --kv-offload <dir>: disk-backed KV (Phase 31) */
     float  kv_ram_fraction;    /* --kv-ram-fraction <f>: KV RAM budget (0=0.60) */
     int    prompt_cache_mb;    /* --prompt-cache-mb <N>: Phase 26 store (256)   */

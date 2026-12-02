@@ -1687,7 +1687,9 @@ int main(int argc, char **argv) {
                                        model_id, tp->num_threads,
                                        args.gpu_layer_list, args.gpu_layer_n, args.gpu_layers_str,
                                        args.isolate_engine, &loaded_cfg, simd_forced,
-                                       args.tensor_parallel, args.cpu_moe };
+                                       args.tensor_parallel, args.cpu_moe,
+                                       args.override_tensor, args.n_override_tensor,
+                                       src_kind == SRC_KIND_GGUF ? &gguf_hdr : NULL };
             if (device_setup(&api_ctx, &p, &w, &mc, tp, s->max_seq_len, &dso) != 0) return 1;
             device_note_kv_types(&api_ctx, &p, &mc);
         }

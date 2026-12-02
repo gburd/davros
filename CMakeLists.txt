@@ -509,6 +509,7 @@ set(CLI_SOURCES
     src/cli/model_load.c
     src/cli/device_setup.c
     src/cli/device_multi.c
+    src/cli/tensor_override.c
 )
 
 set(API_SOURCES

@@ -237,6 +237,51 @@ static void test_gpu_layers(void) {
                 "unset and all are distinct, and neither is a layer count");
 }
 
+/* llama.cpp's spellings: --n-gpu-layers and -ngl take --gpu-layers'
+ * values, and auto is "not given". */
+static void test_n_gpu_layers(void) {
+    char *a1[] = {"prog", "--model", "m.gguf", "--n-gpu-layers", "7"};
+    char *a2[] = {"prog", "--model", "m.gguf", "-ngl", "all"};
+    char *a3[] = {"prog", "--model", "m.gguf", "--gpu-layers", "12", "--n-gpu-layers", "auto"};
+    CliArgs args;
+    TEST_ASSERT(parse_args(&args, 5, a1) == TN_OK && args.gpu_layers == 7, "--n-gpu-layers 7");
+    TEST_ASSERT(parse_args(&args, 5, a2) == TN_OK && args.gpu_layers == GPU_LAYERS_ALL, "-ngl all");
+    TEST_ASSERT(parse_args(&args, 7, a3) == TN_OK && args.gpu_layers == GPU_LAYERS_UNSET,
+                "auto after a count: not given (auto may split)");
+}
+
+/* --override-tensor / -ot: checked against --device at parse time. */
+static void test_override_tensor(void) {
+    char *ok[] = {"prog", "--model", "m.gguf", "--server", "--device", "vulkan", "-ot",
+                  "blk\\.[0-9]\\.ffn_.*_exps=CPU", "--override-tensor", "attn=Vulkan0"};
+    char *nodev[] = {"prog", "--model", "m.gguf", "--server", "-ot", "exps=CPU"};
+    char *wrong[] = {"prog", "--model", "m.gguf", "--server", "--device", "vulkan", "-ot",
+                     "exps=CUDA0"};
+    char *bad[] = {"prog", "--model", "m.gguf", "--server", "--device", "cuda", "-ot",
+                   "(exps=CPU"};
+    char *noeq[] = {"prog", "--model", "m.gguf", "--server", "--device", "cuda", "-ot", "exps"};
+    char *moe[] = {"prog", "--model", "m.gguf", "--server", "--device", "cuda", "-ot",
+                   "exps=CPU", "--cpu-moe"};
+    char *gl[] = {"prog", "--model", "m.gguf", "--server", "--device", "cuda:0", "-ot",
+                  "exps=cuda:0", "-ngl", "99"};
+    char *data[] = {"prog", "--model", "m.gguf", "--server", "--device", "vulkan", "-ot",
+                    "exps=CPU", "--placement", "data"};
+    char *lay[] = {"prog", "--model", "m.gguf", "--server", "--device", "vulkan", "-ot",
+                   "exps=CPU", "--placement", "layers"};
+    CliArgs args;
+    TEST_ASSERT(parse_args(&args, 10, ok) == TN_OK && args.n_override_tensor == 2,
+                "two overrides, CPU and the device by its llama.cpp name");
+    TEST_ASSERT(parse_args(&args, 6, nodev) != TN_OK, "refused without a GPU --device");
+    TEST_ASSERT(parse_args(&args, 8, wrong) != TN_OK, "refused: a target that is not the device");
+    TEST_ASSERT(parse_args(&args, 8, bad) != TN_OK, "refused: a pattern that does not compile");
+    TEST_ASSERT(parse_args(&args, 8, noeq) != TN_OK, "refused: no =TARGET");
+    TEST_ASSERT(parse_args(&args, 9, moe) != TN_OK, "refused with --cpu-moe");
+    TEST_ASSERT(parse_args(&args, 10, gl) == TN_OK && args.gpu_layers == 99,
+                "-ngl 99 -ot (llama.cpp's recipe): the layer count is checked at load");
+    TEST_ASSERT(parse_args(&args, 10, data) != TN_OK, "refused with --placement data");
+    TEST_ASSERT(parse_args(&args, 10, lay) != TN_OK, "refused with --placement layers");
+}
+
 /* A --device list and --gpu-layers counts per entry (ROADMAP 5.6). */
 static void test_device_list(void) {
     char *a1[] = {"prog", "--model", "m.gguf", "--server", "--device", "vulkan:0,vulkan:1", "--gpu-layers", "20,10"};
@@ -350,6 +395,8 @@ int main(void) {
     RUN_TEST(test_isolate_placement);
     RUN_TEST(test_served_models);
     RUN_TEST(test_gpu_layers);
+    RUN_TEST(test_n_gpu_layers);
+    RUN_TEST(test_override_tensor);
     RUN_TEST(test_placement);
     RUN_TEST(test_device_list);
     RUN_TEST(test_draft_model_flag_sets_path);

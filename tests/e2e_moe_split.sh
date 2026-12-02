@@ -8,6 +8,8 @@
 #     the [GPU] line announces the split;
 #   - --n-cpu-moe N (half the layers): moe_cpu_layers N;
 #   - --n-cpu-moe 0 is no split (moe_cpu_layers 0, the GPU's own step rows);
+#   - -ot (--override-tensor) with the last layers' experts on the CPU, and
+#     an attention tensor to the CPU refused;
 #   - without --parallel-batch the split picks its step rows from where its
 #     prompt steps stream (a [moe-split] line, /v1/config parallel_batch);
 #     --parallel-batch 48 keeps 48;
@@ -203,6 +205,39 @@ if [ -n "$ref" ] && start_server --device "$DEV" --n-cpu-moe 0 --placement singl
     fi
 elif [ -n "$ref" ]; then
     fail "--n-cpu-moe 0 server never became ready: $(tail -3 "$TMP/server.log")"
+fi
+
+# --override-tensor (llama.cpp's -ot) with the experts of the last layers on
+# the CPU: a set --n-cpu-moe cannot name. Its placement, and the
+# log-probabilities against the GPU alone; an attention tensor to the CPU is
+# refused at start.
+if [ -n "$ref" ]; then
+    last=$((n_layers - 1))
+    pat="blk\\.($(seq -s'|' "$half" "$last"))\\.ffn_.*_exps=CPU"
+    if start_server --device "$DEV" -ot "$pat" --parallel-batch 48; then
+        pl=$(placement)
+        lp_probe "$TMP/got_lp.json"
+        stop_server
+        lp_close "-ot layers $half-$last" "$TMP/got_lp.json"
+        if [ "$pl" = "$((n_layers - half)) $n_layers" ] &&
+            grep -q "^\[placement\] --override-tensor: the routed experts of $((n_layers - half))" \
+                "$TMP/server.log"; then
+            pass "-ot layers $half-$last: moe_cpu_layers $((n_layers - half))"
+        else
+            fail "-ot placement: '$pl' $(grep -m1 'override-tensor' "$TMP/server.log")"
+        fi
+    else
+        fail "-ot server never became ready: $(tail -3 "$TMP/server.log")"
+    fi
+    timeout 120 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check \
+        --device "$DEV" -ot 'blk\.0\.attn_q=CPU' > "$TMP/ot.log" 2>&1
+    rc=$?
+    if [ "$rc" != 0 ] && grep -q -- "davros moves only a MoE layer's routed experts" "$TMP/ot.log"
+    then
+        pass "-ot with an attention tensor to the CPU is refused"
+    else
+        fail "-ot attention to the CPU: rc=$rc $(tail -2 "$TMP/ot.log")"
+    fi
 fi
 
 DENSE=${E2E_DENSE_MODEL:-models/smollm2-q8_0.gguf}
