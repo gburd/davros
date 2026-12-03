@@ -908,7 +908,9 @@ and a placement planner decides which device runs which layers and which rows.
      (`tests/vk_barrier_audit.sh`) leaves out each `vk_barrier()` in turn and finds 28 of 34
      caught by a test on a T4, the rest named in its
      [report](reports/vk-barrier-audit-2026-12-02.md));
-   - TTFT under load (the 3.6 step budget); attention that splits long contexts; F16 KV;
+   - TTFT under load (the 3.6 step budget); F16 KV; (attention that splits long contexts done
+     2026-12-02: decode's attn_gqa and the prompt rows' attn_rows split a context of 1,024+
+     positions in 512-position chunks; T4 16-row chunk after 7,900 tokens -10.4%, RTX -20%);
      fused norm and matvec; overlap of the next step's sampling with the GPU;
    - every other GGUF quant natively; ternary I2_S; QK-norm, sliding windows;
      MoE with expert gather; the paged KV of 3.3 (YaRN done 2026-12-02: rope.comp computes
