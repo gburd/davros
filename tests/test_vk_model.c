@@ -118,8 +118,11 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
     if (built) return built > 0 ? &R : w;
     built = -1;
     const Config *c = &M->config;
-    int L = c->n_layers, dim = c->dim, hid = c->hidden_dim, kvd = dim / c->n_heads * c->n_kv_heads;
+    int L = c->n_layers, dim = c->dim, hid = c->hidden_dim;
     const MoEConfig *mc = &M->moe_config;
+    /* A Qwen3 with its own head width (vk_model.c's head_width()). */
+    int hd = mc->has_qk_norm && mc->attn_head_dim > 0 ? mc->attn_head_dim : dim / c->n_heads;
+    int kvd = hd * c->n_kv_heads, qd = hd * c->n_heads;
     int moe = mc->is_moe && w->has_expert_quant && w->expert_w13_quant_per_layer;
     int kq = 0;
     for (int l = 0; moe && l < L; l++) {
@@ -136,7 +139,8 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
     R = *w;
     tn_i8 ***fs[7] = { &R.wq, &R.wk, &R.wv, &R.wo, &R.w1, &R.w2, &R.w3 };
     int **ts[7] = { &R.wq_type, &R.wk_type, &R.wv_type, &R.wo_type, &R.w1_type, &R.w2_type, &R.w3_type };
-    const int ns[7] = { dim, dim, dim, dim, dim, hid, dim }, ds[7] = { dim, kvd, kvd, dim, hid, dim, hid };
+    const int ns[7] = { dim, dim, dim, qd, dim, hid, dim };
+    const int ds[7] = { qd, kvd, kvd, dim, hid, dim, hid };
     if (moe) {
         /* Routed experts: every expert dequantized to F32, so the CPU's
          * expert path takes F32 weights (moe_ffn.c's sequential path). */

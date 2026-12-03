@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-03: test_vk_model sizes a wide-head model's projections (wip/w8-vk8-q3m, row 5-118)
+
+- What: `cpu_weights()` in `tests/test_vk_model.c` takes the head width from
+  `attn_head_dim` when the model has QK-norm (as `head_width()` in vk_model.c and
+  test_cu_model.c do), so wq is dim x n_heads*hd and wo n_heads*hd x dim.
+- Why: Qwen3-0.9B-A0.6B Q4_K_M has 16 heads of 128 on a width of 1024, so its wq holds 2048 rows.
+  The reference dequantized only the first 1024 of them (and wo as 1024 x 1024), and the CPU ran
+  on a half-garbage wq: single rows 1.54 relative L2, 6 failures, on the UHD 630 and llvmpipe.
+  The GPU was right. With the fix: 6.1e-5, 391/391.
+- Affected: tests/test_vk_model.c only.
+
 ### 2026-12-03: CUDA's f32-activation GEMV stages its activations (wip/w8-cu8, ROADMAP 5.5, 5-112)
 
 - What: `gemv_kernel` (F16, BF16 converted at upload, and K-quant weights below 8 rows) stages a
