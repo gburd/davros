@@ -298,6 +298,7 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
     "llama", "llama4", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba",
+    "mamba2",
     "nemotron_h_moe", "gemma", "gemma2", "gemma3", "gemma4", "phi2", "phi3", "phimoe", "gpt-oss",
     "smollm3", "starcoder2", "granite", "granitemoe", "olmo2", "olmoe", "minimax-m2", "falcon",
     "command-r", "cohere2",
@@ -314,6 +315,13 @@ static const struct { const char *prefix; const char *why; } k_refused_archs[] =
     { "phi",   "only Phi-2, Phi-3/3.5/4 and Phi-3.5-MoE (phi2, phi3, phimoe) are implemented" },
     { NULL, NULL }
 };
+
+/* The hybrid stack of transformer/nemotron_h.h: Nemotron-H (Mamba-2,
+ * attention and latent MoE layers) and Mamba-2 alone (every layer a Mamba-2
+ * mixer, llama.cpp mamba.cpp's LLM_ARCH_MAMBA2). */
+static int arch_is_nemo_stack(const char *arch) {
+    return strcmp(arch, "nemotron_h_moe") == 0 || strcmp(arch, "mamba2") == 0;
+}
 
 /* Gemma 1, 2 and 3: the generic loader, post-norms on Gemma 2 and 3, and
  * always the independent-head-width attention (their key_length is rarely
@@ -886,7 +894,7 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         const int shff = (int)gguf_meta_u32(hdr, sk, 0);
         if (shff > cfg->hidden_dim) cfg->hidden_dim = shff;
     }
-    if (strcmp(arch, "mamba") == 0) {
+    if (strcmp(arch, "mamba") == 0 || strcmp(arch, "mamba2") == 0) {
         char ik[128];
         snprintf(ik, sizeof(ik), "%s.ssm.inner_size", arch);
         if (cfg->n_heads <= 0) cfg->n_heads = 1;
@@ -904,7 +912,8 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
 
     if (strcmp(arch, "nemotron_h_moe") != 0)
         cfg->n_kv_heads = (int)gguf_meta_u32(hdr, kv_head_key, (uint32_t)cfg->n_heads);
-    if (strcmp(arch, "mamba") == 0 && cfg->n_kv_heads <= 0) cfg->n_kv_heads = cfg->n_heads;
+    if ((strcmp(arch, "mamba") == 0 || strcmp(arch, "mamba2") == 0) && cfg->n_kv_heads <= 0)
+        cfg->n_kv_heads = cfg->n_heads;
     /* 2026-11-10: attention divides n_heads by n_kv_heads and maps head h to
      * KV head h / (n_heads / n_kv_heads); 0 raised SIGFPE and a count that
      * does not divide n_heads indexed past the KV cache. */
@@ -1592,7 +1601,7 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
         return TN_OK;
     }
 
-    if (strcmp(hdr->arch, "nemotron_h_moe") == 0) {
+    if (arch_is_nemo_stack(hdr->arch)) {
         /* Nemotron-H (2026-11-17): Mamba-2 + attention + latent MoE, the
          * layer kinds from the per-layer arrays (weights_from_gguf_nemotron_h).
          * Key names per llama.cpp's nemotron-h.cpp load_arch_hparams. */
@@ -2895,6 +2904,7 @@ static TernaryError nemo_proj(const GGUFHeader *hdr, const char *name, int rows,
     case GGUF_TYPE_Q8_0: if (cols % 32) goto bad; *type = WEIGHT_TYPE_Q8_0; break;
     case GGUF_TYPE_F16:  *type = WEIGHT_TYPE_F16; break;
     case GGUF_TYPE_F32:  *type = WEIGHT_TYPE_F32; break;
+    case GGUF_TYPE_BF16: if ((uintptr_t)t->data % 2) goto bad; *type = WEIGHT_TYPE_BF16; break;
     case GGUF_TYPE_NVFP4: {
         if (!scale || cols % 64) goto bad;
         char sn[160];
@@ -3073,10 +3083,13 @@ static TernaryError weights_from_gguf_nemotron_h(TransformerWeights *w, const Co
     const int sh_ff = (int)gguf_meta_u32(hdr, MK("expert_shared_feed_forward_length"), 0);
     const int latent = (int)gguf_meta_u32(hdr, MK("moe_latent_size"), 0);
 
-    /* Step 1: the kind of every layer, from the per-layer arrays. */
+    /* Step 1: the kind of every layer, from the per-layer arrays; Mamba-2
+     * alone has none (every layer a Mamba-2 mixer). */
+    const int all_mamba = strcmp(hdr->arch, "mamba2") == 0;
     for (int l = 0; l < cfg->n_layers; l++) {
-        const int kv = meta_array_at(hdr, MK("attention.head_count_kv"), l);
-        const int ff = meta_array_at(hdr, MK("feed_forward_length"), l);
+        const int kv = all_mamba ? 0
+                                 : meta_array_at(hdr, MK("attention.head_count_kv"), l);
+        const int ff = all_mamba ? 0 : meta_array_at(hdr, MK("feed_forward_length"), l);
         if (kv < 0 || ff < 0) {
             fprintf(stderr, "[gguf_loader] nemotron_h_moe: attention.head_count_kv and "
                             "feed_forward_length need an entry for layer %d\n", l);
@@ -3121,25 +3134,16 @@ static TernaryError weights_from_gguf_nemotron_h(TransformerWeights *w, const Co
     }
 #undef MK
 
-    /* Step 3: embedding (Q8_0 rows decoded per token) and the output head. */
+    /* Step 3: the embedding (rows decoded per token) and the output head:
+     * Q8_0, Q4_K or Q6_K as it is, any other type widened to BF16. */
     const GGUFTensor *temb = gguf_find_tensor(hdr, "token_embd.weight");
-    if (!temb || !tensor_table_ok(temb, (uint64_t)cfg->dim, (uint64_t)cfg->vocab_size))
-        return TN_ERR_INVALID_WEIGHTS;
-    const GGUFTensor *tout = gguf_find_tensor(hdr, "output.weight");
-    if (!tout) tout = temb;   /* tied */
-    if (!tensor_table_ok(tout, (uint64_t)cfg->dim, (uint64_t)cfg->vocab_size) ||
-        !classifier_keep_raw(w, cfg, tout)) {
-        fprintf(stderr, "[gguf_loader] nemotron_h_moe: the output head must be Q8_0, Q4_K or Q6_K\n");
+    if (!temb || gguf_row_bytes(temb->type, (size_t)cfg->dim) == 0) {
+        fprintf(stderr, "[gguf_loader] %s: token_embd of type %s is not supported\n", hdr->arch,
+                temb ? gguf_type_name(temb->type) : "(missing)");
         return TN_ERR_UNSUPPORTED;
     }
-    if (temb->type != GGUF_TYPE_Q8_0 && temb->type != GGUF_TYPE_F32 && temb->type != GGUF_TYPE_F16 &&
-        temb->type != GGUF_TYPE_BF16) {
-        fprintf(stderr, "[gguf_loader] nemotron_h_moe: token_embd of type %s is not supported\n",
-                gguf_type_name(temb->type));
-        return TN_ERR_UNSUPPORTED;
-    }
-    w->embd_raw = temb->data;
-    w->embd_raw_type = (int)temb->type;
+    TernaryError ee = load_bf16_embedding_and_output(w, cfg, hdr, store, 1);
+    if (ee != TN_OK) return ee;
     w->rms_final_weight = norm_to_f32(hdr, "output_norm.weight", (size_t)cfg->dim, store);
     if (!w->rms_final_weight) return TN_ERR_INVALID_WEIGHTS;
     return TN_OK;
@@ -3681,7 +3685,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         return TN_OK;
     }
 
-    if (strcmp(hdr->arch, "nemotron_h_moe") == 0) {
+    if (arch_is_nemo_stack(hdr->arch)) {
         MoEConfig mc;
         TernaryError e = moe_config_from_gguf(&mc, hdr);
         if (e != TN_OK) return e;

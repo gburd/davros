@@ -2707,6 +2707,79 @@ static void nemotron_multi_check(Loaded *L) {
     threadpool_destroy(tp2);
 }
 
+/* Mamba-2 alone (llama.cpp mamba.cpp, LLM_ARCH_MAMBA2): two layers, each
+ * x += mamba2(RMSNorm(x) * attn_norm), the Nemotron-H fixture's mixer shape
+ * and no per-layer arrays (the converter writes head_count 0 and
+ * feed_forward_length 0). The stack loads as two Mamba-2 layers with no KV,
+ * and a 3-row prompt chunk ends on the logits of the token-by-token run. */
+static void test_mamba2_alone(void) {
+    int saved = D;
+    D = NH_D;
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "mamba2");
+    meta_arch_u32(h, "embedding_length", NH_D);
+    meta_arch_u32(h, "block_count", 2);
+    meta_arch_u32(h, "attention.head_count", 0);
+    meta_arch_u32(h, "feed_forward_length", 0);
+    meta_arch_u32(h, "ssm.conv_kernel", 4);
+    meta_arch_u32(h, "ssm.inner_size", 512);
+    meta_arch_u32(h, "ssm.state_size", 16);
+    meta_arch_u32(h, "ssm.time_step_rank", 8);
+    meta_arch_u32(h, "ssm.group_count", 2);
+    meta_arch_u32(h, "vocab_size", V);
+    tensor_f32(h, "token_embd.weight", NH_D, V);
+    tensor_f32(h, "output_norm.weight", NH_D, 0);
+    const int conv_dim = 512 + 2 * 2 * 16, d_in = 2 * 512 + 2 * 2 * 16 + 8;
+    for (int l = 0; l < 2; l++) {
+        char n[96];
+#define M2T(suffix, a, b) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tensor_f32(h, n, a, b))
+        M2T("attn_norm.weight", NH_D, 0);
+        M2T("ssm_in.weight", NH_D, d_in);
+        M2T("ssm_out.weight", 512, NH_D);
+        M2T("ssm_conv1d.weight", 4, conv_dim);
+        M2T("ssm_conv1d.bias", conv_dim, 0);
+        M2T("ssm_dt.bias", 8, 0);
+        M2T("ssm_a", 1, 8);
+        M2T("ssm_d", 1, 8);
+        M2T("ssm_norm.weight", 256, 2);
+#undef M2T
+    }
+    to_q8_0(h, "token_embd.weight");   /* tied head: Q8_0, as the stack's head must be */
+    Loaded L;
+    TernaryError e = load(h, &L);
+    TEST_ASSERT(e == TN_OK && weights_gguf_last_unused_count() == 0,
+                "mamba2 fixture loads, every tensor used");
+    if (e == TN_OK) {
+        const NemotronHWeights *nw = L.w.nemo;
+        TEST_ASSERT(L.mc.is_nemotron_h && nw && nw->n_ssm == 2 && nw->n_attn == 0 &&
+                        nw->layers[0].kind == NEMO_MAMBA && nw->layers[1].kind == NEMO_MAMBA &&
+                        L.mc.n_attn_layers == 0,
+                    "mamba2: two Mamba-2 layers, no attention, no KV");
+        RunState s;
+        L.cfg.seq_len = 8;
+        if (run_state_alloc_ex(&s, &L.cfg, 8, 1) == TN_OK &&
+            nemotron_h_state_alloc(&s.nemo, L.w.nemo, &L.cfg, 8, 4) == TN_OK) {
+            float l2[V], c2[V];
+            (void)transformer_forward(1, 0, &L.cfg, &L.w, &s, &L.mc, NULL);
+            (void)transformer_forward(2, 1, &L.cfg, &L.w, &s, &L.mc, NULL);
+            memcpy(l2, transformer_forward(3, 2, &L.cfg, &L.w, &s, &L.mc, NULL), sizeof(l2));
+            const int toks[3] = { 1, 2, 3 };
+            TEST_ASSERT(transformer_forward_nemotron_rows(toks, 0, 3, &L.cfg, &L.w, &s, NULL, c2) ==
+                            TN_OK, "mamba2 prompt chunk runs");
+            int close = 1, finite = 1;
+            for (int v = 0; v < V; v++) {
+                close &= fabsf(c2[v] - l2[v]) <= 1e-4f * (1.0f + fabsf(l2[v]));
+                finite &= isfinite(l2[v]);
+            }
+            TEST_ASSERT(finite && close, "mamba2 chunk's last-row logits == token by token");
+            run_state_free(&s);
+        }
+    }
+    unload(&L, h);
+    D = saved;
+}
+
 static void test_nemotron_h_layer_kinds(void) {
     int saved = D;
     D = NH_D;
@@ -5176,6 +5249,7 @@ int main(void) {
     RUN_TEST(test_deepseek3_split_mla_bf16);
     RUN_TEST(test_moe_family_embedding_in_file);
     RUN_TEST(test_nemotron_h_layer_kinds);
+    RUN_TEST(test_mamba2_alone);
     RUN_TEST(test_gemma_matches_reference);
     RUN_TEST(test_gemma4_matches_reference);
     RUN_TEST(test_gemma4_variants_refused);

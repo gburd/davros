@@ -33,7 +33,7 @@ enum { NEMO_MAMBA = 0, NEMO_ATTN = 1, NEMO_MOE = 2 };
 #define NEMOTRON_PREFILL_ROWS 64
 
 typedef struct {
-    const uint8_t *wq, *wk, *wv, *wo;   /* Q8_0 (or F16/F32) projections */
+    const uint8_t *wq, *wk, *wv, *wo;   /* Q8_0 (or F16/BF16/F32) projections */
     int wq_type, wk_type, wv_type, wo_type;
 } NemoAttnLayer;
 

@@ -40,7 +40,8 @@ static int proj(float *out, const float *x, const uint8_t *w, int type, float sc
                 int n, int d, int n_rows, ThreadPool *tp) {
     if (type == MAMBA2_W_NVFP4)
         return parallel_matmul_nvfp4(out, x, w, scale, n, d, n_rows, tp);
-    if (type != WEIGHT_TYPE_F32 && type != WEIGHT_TYPE_F16 && type != WEIGHT_TYPE_Q8_0)
+    if (type != WEIGHT_TYPE_F32 && type != WEIGHT_TYPE_F16 && type != WEIGHT_TYPE_BF16 &&
+        type != WEIGHT_TYPE_Q8_0)
         return -1;
     tn_dense_matmul_dispatch_batch(out, x, (const tn_i8 *)w, type, n, d, n_rows, tp);
     if (scale != 1.0f)
