@@ -909,7 +909,8 @@ and a placement planner decides which device runs which layers and which rows.
      (`tests/vk_barrier_audit.sh`) leaves out each `vk_barrier()` in turn and finds 28 of 34
      caught by a test on a T4, the rest named in its
      [report](reports/vk-barrier-audit-2026-12-02.md));
-   - TTFT under load (the 3.6 step budget); F16 KV; (attention that splits long contexts done
+   - TTFT under load (the 3.6 step budget); (F16 KV is the default since 2026-11-30, `--kv-type`
+     picks f32 or i8;) (attention that splits long contexts done
      2026-12-02: decode's attn_gqa and the prompt rows' attn_rows split a context of 1,024+
      positions in 512-position chunks; T4 16-row chunk after 7,900 tokens -10.4%, RTX -20%);
      fused norm and matvec (norm and quantize in one dispatch done 2026-12-03: decode 1.5-3.7%
