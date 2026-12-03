@@ -208,6 +208,11 @@ void print_usage(const char *prog_name) {
     printf("                      tensors), as the MoE split; other tensors stay on the\n");
     printf("                      device (--gpu-layers moves whole layers). For example\n");
     printf("                      -ot 'blk\\.(1[0-9])\\.ffn_.*_exps=CPU' (layers 10-19).\n");
+    printf("  --moe-cache-mib <n> With the MoE split on Vulkan: n MiB of the GPU for its most\n");
+    printf("                      used routed experts, which the GPU then runs in place of\n");
+    printf("                      the CPU (llama.cpp's --moe-cache-mib); auto: what is left\n");
+    printf("                      after the weights and the KV of the full context. Never\n");
+    printf("                      shortens the context. Default 0 (none).\n");
     printf("  --list-devices      List the Vulkan, CUDA, HIP and OpenVINO devices and exit.\n");
     printf("  --gpu-attention <k> GPU attention kernel: head (default; one workgroup per\n");
     printf("                      query head) | gqa (one per KV head: K/V read once per\n");
@@ -949,6 +954,19 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                 return TN_ERR_INVALID_CONFIG;
             }
             args->override_tensor[args->n_override_tensor++] = argv[++i];
+        } else if (strcmp(argv[i], "--moe-cache-mib") == 0 && i + 1 < argc) {
+            const char *v = argv[++i];
+            char *end = NULL;
+            long n = strtol(v, &end, 10);
+            if (strcmp(v, "auto") == 0) {
+                args->moe_cache_mib = MOE_CACHE_AUTO;
+            } else if (end == v || *end != '\0' || n < 0 || n > 16L * 1024 * 1024) {
+                fprintf(stderr, "Error: --moe-cache-mib must be a size in MiB (0 or more) or "
+                        "auto\n");
+                return TN_ERR_INVALID_CONFIG;
+            } else {
+                args->moe_cache_mib = n;
+            }
         } else if (strcmp(argv[i], "--cpu-moe") == 0) {
             args->cpu_moe = CPU_MOE_ALL;
         } else if (strcmp(argv[i], "--n-cpu-moe") == 0 && i + 1 < argc) {
@@ -1586,6 +1604,12 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                                            strchr(args->device, ','))) {
         fprintf(stderr, "Error: --cpu-moe and --n-cpu-moe split a MoE model between the CPU and "
                 "one GPU --device; give --device vulkan or cuda\n");
+        return TN_ERR_INVALID_CONFIG;
+    }
+    if (args->moe_cache_mib != 0 && (!args->device || strncmp(args->device, "vulkan", 6) != 0 ||
+                                     strchr(args->device, ','))) {
+        fprintf(stderr, "Error: --moe-cache-mib caches the MoE split's experts on one GPU "
+                "--device; give --device vulkan\n");
         return TN_ERR_INVALID_CONFIG;
     }
     if (args->cpu_moe != CPU_MOE_UNSET && args->isolate_engine) {

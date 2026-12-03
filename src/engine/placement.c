@@ -402,3 +402,11 @@ int placement_pipe_min_n(const int *rows, const double *t, int n, int k, double 
     }
     return min;
 }
+
+double placement_cache_bytes(double room, double weights, double kv_per_pos, int slots, int want,
+                             double asked) {
+    if (asked == 0 || room <= 0 || slots < 1 || want < 1) return 0;
+    double left = room - weights - (double)slots * want * kv_per_pos;
+    double b = asked < 0 || asked > left ? left : asked;
+    return b >= PLACEMENT_CACHE_MIN ? b : 0;
+}

@@ -55,6 +55,9 @@ static const DavrosCfgKey g_schema[] = {
       "Layers on the GPU with a GPU --device (a number, all, or auto; with a --device list, one "
       "count per device: n1,n2,...; the flag is also --n-gpu-layers and -ngl)", NULL, 0, 0, 0 },
     { "gpu-attention",   DAVROS_CFG_STRING, "hardware", "GPU attention kernel", "head|gqa", 0, 0, 0 },
+    { "moe-cache-mib",   DAVROS_CFG_STRING, "hardware",
+      "With the MoE split on Vulkan: MiB of the GPU for its most used routed experts (a number, "
+      "or auto: what is left after the weights and the KV); 0, the default: none", NULL, 0, 0, 0 },
     { "override-tensor", DAVROS_CFG_LIST,   "hardware",
       "With a GPU --device and a MoE model: PATTERN=TARGET,... (llama.cpp's -ot): GGUF tensors "
       "matching the regular expression go to CPU or the device; CPU takes whole layers' routed "

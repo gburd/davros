@@ -23,6 +23,7 @@
 #define GPU_LAYERS_ALL   (-2)
 #define CPU_MOE_UNSET    (-1)
 #define CPU_MOE_ALL      (1 << 30)
+#define MOE_CACHE_AUTO   (-1L)
 
 // CLI Arguments Structure
 typedef struct {
@@ -231,6 +232,10 @@ typedef struct {
      * the specs as given, checked against --device (cli/tensor_override.h). */
     const char *override_tensor[16];
     int         n_override_tensor;
+    /* --moe-cache-mib N|auto: device memory for the MoE split's cache of
+     * hot experts, in MiB (0, the default: none; MOE_CACHE_AUTO: what is
+     * left after the weights and the KV). */
+    long        moe_cache_mib;
     char  *kv_offload_dir;     /* --kv-offload <dir>: disk-backed KV (Phase 31) */
     float  kv_ram_fraction;    /* --kv-ram-fraction <f>: KV RAM budget (0=0.60) */
     int    prompt_cache_mb;    /* --prompt-cache-mb <N>: Phase 26 store (256)   */

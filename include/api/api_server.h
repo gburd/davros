@@ -197,6 +197,7 @@ typedef struct {
      * the SIMD pool from the GPU's device thread. moe_split_n 0: no split. */
     HostFfn          moe_split;
     int              moe_split_n;    /* layers whose experts run on the CPU */
+    size_t           moe_cache_bytes; /* the GPU's hot-expert cache (--moe-cache-mib); 0: none */
     /* --placement auto with a model that fits the GPU (ROADMAP 3.18): the
      * stable rule's decision, for /v1/config. auto_decided 0: auto made no
      * such decision (a fixed --placement, a split, or no GPU). */

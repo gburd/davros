@@ -10,6 +10,8 @@
 #   - --n-cpu-moe 0 is no split (moe_cpu_layers 0, the GPU's own step rows);
 #   - -ot (--override-tensor) with the last layers' experts on the CPU, and
 #     an attention tensor to the CPU refused;
+#   - --moe-cache-mib auto (Vulkan): the cached split's log-probabilities
+#     within LP_TOL of the uncached split's, its greedy text compared;
 #   - without --parallel-batch the split picks its step rows from where its
 #     prompt steps stream (a [moe-split] line, /v1/config parallel_batch);
 #     --parallel-batch 48 keeps 48;
@@ -102,9 +104,26 @@ for p in prompts:
 json.dump(res, open(out, "w"))
 PY
 }
-lp_close() {   # what got.json -> pass/fail against the reference's
+texts() {   # out.txt: greedy 24 tokens after each of lp_probe's 8 prompts, one a line
+    python3 - "$PORT" "$1" <<'PY'
+import json, sys, urllib.request
+port, out = sys.argv[1], sys.argv[2]
+prompts = ["The capital of France is", "Water boils at a temperature of",
+           "Once upon a time, in a small village,", "The three primary colors are",
+           "def fibonacci(n):", "The opposite of hot is", "List three fruits: apple,",
+           "Photosynthesis is the process by which"]
+with open(out, "w") as f:
+    for p in prompts:
+        body = json.dumps({"prompt": p, "max_tokens": 24, "temperature": 0}).encode()
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/completions", body,
+                                     {"Content-Type": "application/json"})
+        t = json.load(urllib.request.urlopen(req, timeout=120))["choices"][0]["text"]
+        f.write(t.replace("\n", " ") + "\n")
+PY
+}
+lp_close() {   # what got.json [ref.json [ref name]] -> pass/fail against the reference's
     local r
-    r=$(python3 - "$TMP/ref_lp.json" "$2" "$LP_TOL" <<'PY'
+    r=$(python3 - "${3:-$TMP/ref_lp.json}" "$2" "$LP_TOL" <<'PY'
 import json, sys
 a, b, tol = json.load(open(sys.argv[1])), json.load(open(sys.argv[2])), float(sys.argv[3])
 d = [abs(x[t] - y[t]) for x, y in zip(a, b) for t in x if t in y]
@@ -115,8 +134,9 @@ print(f"{'ok' if len(a) == len(b) == 8 and shared >= 3 and mean < tol else 'far'
 PY
 )
     case "$r" in
-        ok*) pass "$1: next-token log-probabilities within $LP_TOL of the GPU alone's: ${r#ok }" ;;
-        *) fail "$1: next-token log-probabilities against the GPU alone's: $r" ;;
+        ok*) pass "$1: next-token log-probabilities within $LP_TOL of ${4:-the GPU alone}'s:\
+ ${r#ok }" ;;
+        *) fail "$1: next-token log-probabilities against ${4:-the GPU alone}'s: $r" ;;
     esac
 }
 
@@ -237,6 +257,54 @@ if [ -n "$ref" ]; then
         pass "-ot with an attention tensor to the CPU is refused"
     else
         fail "-ot attention to the CPU: rc=$rc $(tail -2 "$TMP/ot.log")"
+    fi
+fi
+
+# --moe-cache-mib (the GPU's hot-expert cache, Vulkan): the cached split
+# against the uncached one (--cpu-moe), next-token log-probabilities within
+# LP_TOL, and the greedy text of the same 8 prompts compared (reported:
+# the cached picks' outputs come from the GPU's kernels and their sum runs
+# in another order, so a near tie may go the other way). /v1/config names
+# the cache's size. A device without expert kernels (CUDA) has no cache.
+# (No whole-model reference is needed: the uncached split is the reference.)
+if [ "$KIND" = vulkan ] && start_server --device "$DEV" --cpu-moe; then
+    lp_probe "$TMP/nocache_lp.json"
+    texts "$TMP/nocache.txt"
+    stop_server
+    if start_server --device "$DEV" --cpu-moe --moe-cache-mib auto; then
+        mib=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys
+print(json.load(sys.stdin)["features"]["placement"]["moe_cache_mib"])')
+        lp_probe "$TMP/cache_lp.json"
+        texts "$TMP/cache.txt"
+        stop_server
+        lp_close "--moe-cache-mib auto" "$TMP/cache_lp.json" "$TMP/nocache_lp.json" \
+            "the uncached split"
+        same=$(paste -d '\t' "$TMP/cache.txt" "$TMP/nocache.txt" | awk -F '\t' '$1 == $2' | wc -l)
+        echo "  (cached split's greedy text equals the uncached split's on $same of 8 prompts)"
+        if [ "${mib:-0}" -gt 0 ] &&
+           grep -q '^\[moe-split\] a cache of hot experts: ' "$TMP/server.log"; then
+            pass "--moe-cache-mib auto: a cache of $mib MiB, announced"
+        else
+            fail "--moe-cache-mib auto: /v1/config moe_cache_mib '$mib',\
+ $(grep -m1 'moe-cache-mib\|hot experts' "$TMP/server.log")"
+        fi
+    else
+        fail "--moe-cache-mib server never became ready: $(tail -3 "$TMP/server.log")"
+    fi
+    # Without the host's fused expert kernels (DAVROS_MOE_FUSED=0) no layer
+    # reports its picks: no cache, and requests are served.
+    if DAVROS_MOE_FUSED=0 start_server --device "$DEV" --cpu-moe --moe-cache-mib auto; then
+        reply=$(ask)
+        mib=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys
+print(json.load(sys.stdin)["features"]["placement"]["moe_cache_mib"])')
+        stop_server
+        if [ -n "$reply" ] && [ "${mib:-1}" = 0 ]; then
+            pass "--moe-cache-mib auto, DAVROS_MOE_FUSED=0: no cache, a reply"
+        else
+            fail "--moe-cache-mib auto, DAVROS_MOE_FUSED=0: reply '$reply', moe_cache_mib '$mib'"
+        fi
+    else
+        fail "DAVROS_MOE_FUSED=0 --moe-cache-mib server never became ready"
     fi
 fi
 

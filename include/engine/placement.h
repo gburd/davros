@@ -220,6 +220,18 @@ double placement_heap_room(PlacementHeap h);
  * mode that needs the part is refused. */
 int placement_fit_positions(double room, double weights, double kv_per_pos, int slots, int want, int least);
 
+/* The MoE split's hot-expert cache (2026-12-03): the device bytes it may
+ * take beside weights (the part's bytes without a cache) and the KV of
+ * slots requests of want positions each (kv_per_pos bytes a position), in
+ * room. asked: --moe-cache-mib in bytes, or PLACEMENT_CACHE_AUTO (what is
+ * left), or 0 (none). The KV of want positions always comes first, so
+ * the cache never shortens the context; asked beyond what is left gets
+ * what is left. Under PLACEMENT_CACHE_MIN, 0 (not worth its buffers). */
+#define PLACEMENT_CACHE_AUTO ((double)-1)
+#define PLACEMENT_CACHE_MIN (64.0 * 1024 * 1024)
+double placement_cache_bytes(double room, double weights, double kv_per_pos, int slots, int want,
+                             double asked);
+
 /* One device of a layer split, for placement_fit_ctx (2026-11-29): the
  * bytes its part may take (room), what the part takes besides its KV
  * (fixed), and its KV bytes a position a request (kv_per_pos); max_pos > 0

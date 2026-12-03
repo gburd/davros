@@ -459,6 +459,9 @@ char *api_config_json(const ApiContext *ctx) {
     /* The MoE split (--cpu-moe, --n-cpu-moe, auto): the layers whose routed
      * experts run on the CPU beside the GPU part; 0 without it. */
     jb_raw(&jb, ","); jb_key(&jb, "moe_cpu_layers"); jb_int(&jb, ctx ? ctx->moe_split_n : 0);
+    /* Its cache of hot experts on the GPU (--moe-cache-mib), in MiB; 0: none. */
+    jb_raw(&jb, ","); jb_key(&jb, "moe_cache_mib");
+    jb_int(&jb, ctx ? (int)(ctx->moe_cache_bytes >> 20) : 0);
     jb_raw(&jb, ","); jb_key(&jb, "devices"); jb_raw(&jb, "[");
     if (!gpu) jb_str(&jb, "cpu0");
     if (enc_gpu) jb_str(&jb, "gpu0");

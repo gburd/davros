@@ -677,6 +677,28 @@ static void test_cache(void) {
     unsetenv("DAVROS_CACHE_DIR");
 }
 
+/* The hot-expert cache's bytes (placement_cache_bytes): floki's RTX 3070
+ * Ti (7.6 GB room) with Qwen3-30B-A3B's split part (1.9 GB without
+ * experts), 16 requests of 1024 positions at 98 KB a position (1.6 GB of
+ * KV). auto takes what is left, a number is capped by it, and nothing is
+ * taken from the KV: with the context's KV filling the room, no cache. */
+static void test_cache_bytes(void) {
+    const double room = 7.6e9, part = 1.9e9, kvp = 98304;
+    const double kv = 16.0 * 1024 * kvp, left = room - part - kv;
+    TEST_ASSERT(fabs(placement_cache_bytes(room, part, kvp, 16, 1024, PLACEMENT_CACHE_AUTO) -
+                     left) < 1,
+                "auto: the room left after the weights and every request's KV");
+    TEST_ASSERT(placement_cache_bytes(room, part, kvp, 16, 1024, 1e9) == 1e9, "1 GB asked: 1 GB");
+    TEST_ASSERT(fabs(placement_cache_bytes(room, part, kvp, 16, 1024, 9e9) - left) < 1,
+                "more than is left: what is left, never the KV's");
+    TEST_ASSERT(placement_cache_bytes(room, part, kvp, 16, 1024, 0) == 0, "0: none");
+    const double tight = part + kv + 32e6;
+    TEST_ASSERT(placement_cache_bytes(tight, part, kvp, 16, 1024, PLACEMENT_CACHE_AUTO) == 0,
+                "32 MB left: under the minimum, none");
+    TEST_ASSERT(placement_cache_bytes(part + kv - 1e6, part, kvp, 16, 1024, 1e9) == 0,
+                "the KV does not fit: no cache (the context is cut first, by the caller)");
+}
+
 /* A mode's parts on a device's free memory (2026-11-25): nuc's RX Vega M
  * (4.3 GB heap) went down under SmolLM2-1.7B Q8_0 with 16 requests; the
  * device heap's free size bounds weights plus every request's KV, and a
@@ -858,6 +880,7 @@ int main(void) {
     RUN_TEST(test_pick_pipeline_n);
     RUN_TEST(test_heap_room);
     RUN_TEST(test_cache);
+    RUN_TEST(test_cache_bytes);
     RUN_TEST(test_pick_stable);
     RUN_TEST(test_pick_stable_paired);
     RUN_TEST(test_pick_stable_tie);

@@ -46,6 +46,7 @@ typedef struct {
     const char *const *override_tensor;
     int                n_override_tensor;
     const GGUFHeader  *gguf_hdr;
+    long               moe_cache_mib;   /* --moe-cache-mib (MOE_CACHE_AUTO: auto) */
 } DeviceSetupOptions;
 
 /* The most devices of one --device list (ROADMAP 5.6). */

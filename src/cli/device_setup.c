@@ -1267,6 +1267,61 @@ static int moe_split_fit(const DvBackendOps *ops, DvDevice *gd, const Config *cf
     return cpu;
 }
 
+/* --moe-cache-mib for the split's part p (made without a cache, its KV
+ * for ctx_len positions a request): the device bytes left past p's own
+ * and the free room's MOE_SPLIT_ROOM (placement_cache_bytes: never the
+ * KV's), and p made again with them (DvHostFfn.cache_bytes). Returns the
+ * part to keep: the cached one, or p when there is no cache (none asked,
+ * nothing left, a module of an older ABI), or p made again without a
+ * cache when the cached one failed (logged; NULL if that fails too). The
+ * old part is freed before the new one is made: both would not fit. */
+static DvPart *moe_cache_part(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
+                              const TransformerWeights *w, const DeviceSetupOptions *o,
+                              const DvPartSpec *gs, DvPart *p, DvHostFfn *ffn, int ctx_len,
+                              size_t *cache_bytes) {
+    *cache_bytes = 0;
+    if (o->moe_cache_mib == 0) return p;
+    if (ops->abi < DV_ABI_HOST_FFN_CACHE) {
+        printf("[moe-split] --moe-cache-mib: the %s module predates the cache (backend ABI %u); "
+               "no cache\n", ops->name, ops->abi);
+        return p;
+    }
+    /* The part exists: the free room now is what is left past it (its
+     * weights, step buffers and KV are allocated). */
+    double room = (double)device_room(ops, gd) * MOE_SPLIT_ROOM;
+    double asked = o->moe_cache_mib < 0 ? PLACEMENT_CACHE_AUTO : (double)o->moe_cache_mib * 1048576;
+    double bytes = placement_cache_bytes(room, 0, 0, gs->n_slots, ctx_len, asked);
+    if (bytes <= 0 && asked > 0 && asked < PLACEMENT_CACHE_MIN) {
+        printf("[moe-split] --moe-cache-mib %ld: below the %.0f MiB minimum; no cache\n",
+               o->moe_cache_mib, PLACEMENT_CACHE_MIN / 1048576);
+        return p;
+    }
+    if (bytes <= 0) {
+        printf("[moe-split] --moe-cache-mib: no room left for a cache (%.0f MB free beside the "
+               "part)\n", room / 1e6);
+        return p;
+    }
+    size_t used = 0;
+    ffn->cache_bytes = (size_t)bytes;
+    ffn->cache_used = &used;
+    char err[256] = "";
+    ops->part_free(p);
+    DvPart *c = ops->part_create(gd, cfg, w, gs, err, sizeof(err));
+    if (!c) {
+        fprintf(stderr, "Warning: [moe-split] the part with a %.0f MB expert cache failed (%s); "
+                "without one\n", bytes / 1e6, err);
+        ffn->cache_bytes = 0;
+        ffn->cache_used = NULL;
+        c = ops->part_create(gd, cfg, w, gs, err, sizeof(err));
+        return c;
+    }
+    printf("[moe-split] a cache of hot experts: %.0f MB on %s (--moe-cache-mib %s)\n",
+           (double)used / 1e6, ops->device_name(gd), o->moe_cache_mib < 0 ? "auto" : "set");
+    ffn->cache_used = NULL;
+    *cache_bytes = used;
+    return c;
+}
+
 /* The MoE split (ROADMAP 5.4, docs/design/moe-split.md): one GPU part
  * holding every layer, the routed experts of the first `cpu` layers left
  * to the host (ctx->moe_split runs them on the SIMD pool from the GPU
@@ -1347,6 +1402,16 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
         return -1;
     }
     DvPartSpec gs = { 0, n, o->slots, ctx_len, rows, mc, &ctx->moe_split.ffn };
+    p = moe_cache_part(ops, gd, cfg, w, o, &gs, p, &ctx->moe_split.ffn, ctx_len,
+                       &ctx->moe_cache_bytes);
+    if (!p) {
+        fprintf(stderr, "Error: --device %s (%s): the MoE split's part could not be made again "
+                "after its cache failed\n", o->device, ops->device_name(gd));
+        host_ffn_free(&ctx->moe_split);
+        ctx->moe_split_n = 0;
+        ops->close(gd);
+        return -1;
+    }
     register_part(ctx, ops, gd, &gs, p);
     if (!o->rows_given) {
         ctx->server_config.parallel_batch =
@@ -1563,6 +1628,11 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
                 "%d or more, or drop it)\n", o->gpu_layers, cfg->n_layers, cfg->n_layers);
         return -1;
     }
+    if (o->moe_cache_mib != 0 && (cfg->is_encoder || !(mc && mc->is_moe))) {
+        fprintf(stderr, "Error: --moe-cache-mib caches the MoE split's experts: not a "
+                "routed-expert (MoE) model\n");
+        return -1;
+    }
     if (o->n_override_tensor > 0 && (cfg->is_encoder || !(mc && mc->is_moe) ||
                                      dv_op_has(ops, prefill_begin))) {
         fprintf(stderr, "Error: --override-tensor moves a MoE model's routed experts to the CPU "
@@ -1618,6 +1688,9 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
             ops->close(gd);
         free(mask);
         if (split != 0) return split < 0 ? -1 : rc;
+        if (o->moe_cache_mib != 0)
+            printf("[moe-split] --moe-cache-mib: no MoE split (the GPU holds every expert): no "
+                   "expert cache\n");
     }
 
     /* Step 1: open the GPU and check it can run the model; choose the mode
