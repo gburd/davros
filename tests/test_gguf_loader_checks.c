@@ -2451,6 +2451,39 @@ static void to_f16(GGUFHeader *h, const char *name) {
  * values: 1 + 3 * 2^-9 has its low half above the midpoint and rounds up
  * to 1 + 2^-7 (0x3F81; truncated, 0x3F80); 1 + 2^-8 is a tie that stays at
  * the even 1.0. A tied F32 embedding and an F16 output round the same. */
+/* An F16 router (ffn_gate_inp of Qwen1.5-MoE's F16 conversion) loads as
+ * F32 with its F16 values, and routes as the F32 one: the router of
+ * test_mixtral_loads_and_routes is exact in F16. It was refused ("must be
+ * F32") before 2026-12-03. */
+static void test_f16_router_loads(void) {
+    GGUFHeader *h = build_mixtral(4, 2);
+    float *router = (float *)find_mut(h, "blk.0.ffn_gate_inp.weight")->data;
+    static const float c[4] = { 0.125f, 0.5f, -0.375f, 0.25f };
+    for (int e = 0; e < 4; e++)
+        for (int i = 0; i < D; i++) router[e * D + i] = c[e];
+    to_f16(h, "blk.0.ffn_gate_inp.weight");
+    Loaded L;
+    TEST_ASSERT(load(h, &L) == TN_OK, "a Mixtral-shaped llama with an F16 router loads");
+    if (!L.w.moe_gate_w || !L.w.moe_gate_w[0]) {
+        TEST_ASSERT(0, "F16 router loaded");
+        unload(&L, h);
+        return;
+    }
+    const float *r = (const float *)L.w.moe_gate_w[0];
+    int same = 1;
+    for (int e = 0; e < 4; e++)
+        for (int i = 0; i < D; i++) same &= r[e * D + i] == c[e];
+    TEST_ASSERT(same, "the router is decoded to F32 with its F16 values");
+    float x[D], scores[4], sel_sc[2];
+    int sel[2];
+    for (int i = 0; i < D; i++) x[i] = 1.0f;
+    const MoERouterOpts o = { L.mc.expert_gating_func, L.mc.expert_weights_norm,
+                              L.mc.expert_weights_scale, NULL, NULL, 0, 0 };
+    moe_router_forward_opts(scores, sel, sel_sc, x, r, D, 4, 2, &o, NULL);
+    TEST_ASSERT(sel[0] == 1 && sel[1] == 3, "the F16 router picks experts 1 and 3");
+    unload(&L, h);
+}
+
 static void test_bf16_head_rounds_to_nearest(void) {
     for (int c = 0; c < 3; c++) {
         GGUFHeader *h = build_llama("llama", 0);
@@ -6382,6 +6415,7 @@ int main(void) {
     RUN_TEST(test_moe_shape_limits);
     RUN_TEST(test_default_head_matches_reference);
     RUN_TEST(test_bf16_head_rounds_to_nearest);
+    RUN_TEST(test_f16_router_loads);
     RUN_TEST(test_mixtral_matches_reference);
     RUN_TEST(test_olmoe_matches_reference);
     RUN_TEST(test_granitemoe_matches_reference);

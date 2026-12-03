@@ -2079,7 +2079,8 @@ static int expert_gate_up_types_ok(const GGUFTensor *tg, const GGUFTensor *tu) {
 
 /* ── Routed experts of one layer (deepseek2, qwen3moe, generic llama) ────
  * Points w->moe_gate_w[l] at the F32 router blk.l.ffn_gate_inp.weight
- * ([dim, num_experts]) and w->moe_w{1,3,2}[l][e] at expert e's slice of the
+ * ([dim, num_experts]; an F16 or BF16 one decoded into store) and
+ * w->moe_w{1,3,2}[l][e] at expert e's slice of the
  * stacked blk.l.ffn_{gate,up,down}_exps.weight tensors, which stay in the
  * mapped file in their own type; records the layer's gate/up and down types
  * in expert_w13/w2_quant_per_layer.
@@ -2087,26 +2088,34 @@ static int expert_gate_up_types_ok(const GGUFTensor *tg, const GGUFTensor *tu) {
  * NB: the caller has run moe_weights_alloc() and allocated the two
  * per-layer type arrays. The stacked tensors are checked by element count
  * (converters split their dimensions differently), the router by shape. */
-static TernaryError load_routed_experts(TransformerWeights *w, const GGUFHeader *hdr, int l,
-                                        int dim, int num_experts, int exp_hid) {
+static TernaryError load_routed_experts(TransformerWeights *w, const GGUFHeader *hdr,
+                                        GGUFWeightStore *store, int l, int dim,
+                                        int num_experts, int exp_hid) {
     char name_buf[128];
 
-    /* Router: F32, zero-copy. A smaller tensor was read past its end before
-     * 2026-11-16 (only the type was checked). */
+    /* Router: F32 zero-copy; F16 or BF16 (the F16 conversion of
+     * Qwen1.5-MoE) decoded once. A smaller tensor was read past its end
+     * before 2026-11-16 (only the type was checked). */
     snprintf(name_buf, sizeof(name_buf), "blk.%d.ffn_gate_inp.weight", l);
     const GGUFTensor *tgate = gguf_find_tensor(hdr, name_buf);
     if (!tgate) {
         fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name_buf);
         return TN_ERR_INVALID_WEIGHTS;
     }
-    if (tgate->type != GGUF_TYPE_F32) {
-        fprintf(stderr, "[gguf_loader] ffn_gate_inp.weight must be F32 (got %s)\n",
+    if (tgate->type != GGUF_TYPE_F32 && tgate->type != GGUF_TYPE_F16 &&
+        tgate->type != GGUF_TYPE_BF16) {
+        fprintf(stderr, "[gguf_loader] ffn_gate_inp.weight must be F32, F16 or BF16 (got %s)\n",
                 gguf_type_name(tgate->type));
         return TN_ERR_INVALID_WEIGHTS;
     }
     if (!tensor_shape_ok(tgate, (uint64_t)dim, (uint64_t)num_experts))
         return TN_ERR_INVALID_WEIGHTS;
     w->moe_gate_w[l] = (tn_i8 *)tgate->data;
+    if (tgate->type != GGUF_TYPE_F32) {
+        float *r = tensor_decode_f32(tgate, (size_t)dim * (size_t)num_experts, store);
+        if (!r) return TN_ERR_OOM;
+        w->moe_gate_w[l] = (tn_i8 *)r;
+    }
     w->moe_gate_s[l] = 1.0f;
 
     /* Stacked experts: expert e starts e x (one expert's bytes) in. */
@@ -2629,7 +2638,7 @@ static TernaryError weights_from_gguf_deepseek2(
         } else {
             /* MoE FFN layer: router and routed experts, and the DeepSeek-V3
              * selection bias when the file has one. */
-            TernaryError re = load_routed_experts(w, hdr, l, dim, num_experts, exp_hid);
+            TernaryError re = load_routed_experts(w, hdr, store, l, dim, num_experts, exp_hid);
             if (re != TN_OK) return re;
             snprintf(name_buf, sizeof(name_buf), "blk.%d.exp_probs_b.bias", l);
             if (gguf_find_tensor(hdr, name_buf)) {
@@ -2950,7 +2959,7 @@ static TernaryError weights_from_gguf_qwen3moe(
         w->sq[l] = w->sk[l] = w->sv[l] = w->so[l] = 1.0f;
 
         /* Router and routed experts (no shared experts for this arch) */
-        TernaryError re = load_routed_experts(w, hdr, l, dim, num_experts, exp_hid);
+        TernaryError re = load_routed_experts(w, hdr, store, l, dim, num_experts, exp_hid);
         if (re != TN_OK) return re;
     }
 
@@ -4497,7 +4506,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
 
         /* FFN projections, or the router and routed experts */
         if (moe_layer_is_moe(&gmc, l)) {
-            TernaryError re = load_routed_experts(w, hdr, l, dim, gmc.num_experts,
+            TernaryError re = load_routed_experts(w, hdr, store, l, dim, gmc.num_experts,
                                                   gmc.expert_hidden_dim);
             if (re == TN_OK && gmc.weight_before_ffn)
                 re = fused_expert_types_ok(w, l, dim, gmc.expert_hidden_dim);
