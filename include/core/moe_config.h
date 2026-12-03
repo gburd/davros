@@ -53,6 +53,8 @@ typedef struct {
      * reached, same convention as has_mla above. Populated by
      * moe_config_from_gguf() for arch=="qwen35" (see gguf_loader.c). */
     int  has_linear_attn;        /* 1 for Qwen3.5/3.6-style hybrid attention, 0 otherwise */
+    int  q35_block_heads;        /* Qwen3-Next: a q/k-head serves a block of v-heads, not a
+                                     cycle (qwen35_attention.c q35_head_repeat_index) */
     int  full_attention_interval;/* every Nth layer (1-indexed) is full-attention, rest linear */
     int  attn_head_dim;          /* full-attention per-head dim (key_length/value_length),
                                      NOT dim/n_heads — this arch's Q/K/V shapes don't factor evenly */

@@ -423,8 +423,8 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
  * Qwen2 biases and Qwen3 QK-norm, the BitNet ReLU² branch, and the README
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
-    "llama", "llama4", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen35", "qwen35moe", "deepseek2",
-    "mamba", "mamba2", "granitehybrid", "falcon-h1", "jamba", "lfm2", "rwkv7",
+    "llama", "llama4", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen35", "qwen35moe", "qwen3next",
+    "deepseek2", "mamba", "mamba2", "granitehybrid", "falcon-h1", "jamba", "lfm2", "rwkv7",
     "nemotron_h_moe", "gemma", "gemma2", "gemma3", "gemma4", "phi2", "phi3", "phimoe", "gpt-oss",
     "smollm3", "starcoder2", "granite", "granitemoe", "olmo2", "olmoe", "minimax-m2", "falcon",
     "command-r", "cohere2",
@@ -591,14 +591,15 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
         strcmp(arch, "olmoe") != 0 && strcmp(arch, "granitemoe") != 0 &&
         strcmp(arch, "phimoe") != 0 && strcmp(arch, "minimax-m2") != 0 &&
         strcmp(arch, "qwen2moe") != 0 && strcmp(arch, "jamba") != 0 &&
-        strcmp(arch, "qwen35moe") != 0) {
+        strcmp(arch, "qwen35moe") != 0 && strcmp(arch, "qwen3next") != 0) {
         char k[128];
         snprintf(k, sizeof(k), "%s.expert_count", arch);
         if (gguf_meta_u32(hdr, k, 0) > 0 || gguf_find_tensor(hdr, "blk.0.ffn_gate_inp.weight") ||
             gguf_find_tensor(hdr, "blk.0.ffn_up_exps.weight"))
             return arch_refuse(arch, "mixture-of-experts layers are only supported for llama "
                                      "(Mixtral), llama4, olmoe, granitemoe, phimoe, "
-                                     "minimax-m2, qwen2moe, qwen35moe, deepseek2, qwen3moe and "
+                                     "minimax-m2, qwen2moe, qwen35moe, qwen3next, deepseek2, "
+                                     "qwen3moe and "
                                      "nemotron_h_moe");
     }
     /* DeepSeek: the split layout of current conversions (key_length_mla,
@@ -1017,7 +1018,8 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
      * (llama.cpp n_layer()); davros runs the trunk only, and those tensors
      * stay unused. MiniMax-M2 (use_mtp) is read the same way. */
     if (strcmp(arch, "deepseek2") == 0 || strcmp(arch, "qwen35") == 0 ||
-        strcmp(arch, "qwen35moe") == 0 || strcmp(arch, "minimax-m2") == 0) {
+        strcmp(arch, "qwen35moe") == 0 || strcmp(arch, "qwen3next") == 0 ||
+        strcmp(arch, "minimax-m2") == 0) {
         char nk[128];
         snprintf(nk, sizeof(nk), "%s.nextn_predict_layers", arch);
         const int nextn = (int)gguf_meta_u32(hdr, nk, 0);
@@ -1065,7 +1067,7 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
     }
     /* Qwen3.5-MoE writes no feed_forward_length: the FFN buffers take the
      * wider of an expert and the shared expert. */
-    if (strcmp(arch, "qwen35moe") == 0) {
+    if (strcmp(arch, "qwen35moe") == 0 || strcmp(arch, "qwen3next") == 0) {
         char ek[128], sk[128];
         snprintf(ek, sizeof(ek), "%s.expert_feed_forward_length", arch);
         snprintf(sk, sizeof(sk), "%s.expert_shared_feed_forward_length", arch);
@@ -1523,7 +1525,7 @@ static TernaryError moe_shape_check(const GGUFHeader *hdr, const MoEConfig *mc) 
     /* The FFN buffers' width (config_from_gguf): Qwen2-MoE's is the wider
      * of feed_forward_length and the shared expert's; Qwen3.5-MoE has no
      * feed_forward_length, so an expert's and the shared expert's. */
-    const int q35m = strcmp(hdr->arch, "qwen35moe") == 0;
+    const int q35m = strcmp(hdr->arch, "qwen35moe") == 0 || strcmp(hdr->arch, "qwen3next") == 0;
     const uint64_t shff = strcmp(hdr->arch, "qwen2moe") == 0 || q35m
                         ? MV("expert_shared_feed_forward_length", 0) : 0;
     const uint64_t eff = q35m ? MV("expert_feed_forward_length", 0) : 0;
@@ -1862,7 +1864,8 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
         return TN_OK;
     }
 
-    if (strcmp(hdr->arch, "qwen35") == 0 || strcmp(hdr->arch, "qwen35moe") == 0) {
+    if (strcmp(hdr->arch, "qwen35") == 0 || strcmp(hdr->arch, "qwen35moe") == 0 ||
+        strcmp(hdr->arch, "qwen3next") == 0) {
         /* Qwen3.5/3.6 hybrid Gated-DeltaNet + Gated-Attention.
          * Not MoE (is_moe/has_mla stay 0) — a distinct 3rd attention family,
          * gated purely by has_linear_attn. Key names verified against
@@ -1892,7 +1895,16 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
         TernaryError se = qwen35_shape_check(hdr, mc);
         if (se != TN_OK) return se;
         mc->has_linear_attn = 1;
-        if (strcmp(hdr->arch, "qwen35moe") == 0) return qwen35moe_config(mc, hdr);
+        /* Qwen3-Next (llama.cpp qwen3next.cpp): Qwen3.5-MoE's layers with a
+         * q/k-head repeated over a block of v-heads, and beta and alpha in
+         * one ssm_ba tensor grouped by q/k-head (weights_from_gguf_qwen35). */
+        mc->q35_block_heads = strcmp(hdr->arch, "qwen3next") == 0;
+        if (mc->q35_block_heads && mc->ssm_time_step_rank % mc->ssm_group_count != 0) {
+            fprintf(stderr, "[gguf_loader] qwen3next: ssm.time_step_rank %d is not a multiple of "
+                            "ssm.group_count %d\n", mc->ssm_time_step_rank, mc->ssm_group_count);
+            return TN_ERR_INVALID_CONFIG;
+        }
+        if (strcmp(hdr->arch, "qwen35") != 0) return qwen35moe_config(mc, hdr);
         return TN_OK;
     }
 
@@ -2802,6 +2814,49 @@ static int q35_fused_pair(const GGUFHeader *hdr, GGUFWeightStore *store, int l, 
     return *err == TN_OK ? 0 : -1;
 }
 
+/* Qwen3-Next's ssm_ba of layer l (llama.cpp qwen3next.cpp): [dim, 2 * n_v]
+ * rows grouped by q/k-head, each group r = n_v / n_k beta rows then r alpha
+ * rows. Its rows are copied, in the file's type, into a beta and an alpha
+ * tensor of n_v rows each (v-head order), so the forward pass reads them as
+ * Qwen3.5's ssm_beta and ssm_alpha. Returns 1 when the file has no ssm_ba,
+ * 0 when both loaded, -1 on an error (message printed, *err set). */
+static int q3next_ba(const GGUFHeader *hdr, GGUFWeightStore *store, int l, int n_k, int n_v,
+                     int dim, tn_i8 **beta, int *type_b, tn_i8 **alpha, int *type_a,
+                     TernaryError *err) {
+    char nb[128];
+    snprintf(nb, sizeof(nb), "blk.%d.ssm_ba.weight", l);
+    const GGUFTensor *t = gguf_find_tensor(hdr, nb);
+    if (!t) return 1;
+    *err = TN_ERR_INVALID_WEIGHTS;
+    const size_t rb = quant_bytes_for_elems(t->type, (size_t)dim);
+    if (!tensor_shape_ok(t, (uint64_t)dim, 2u * (uint64_t)n_v) || rb == 0 || n_k <= 0 ||
+        n_v % n_k != 0 || t->size_bytes < 2 * (size_t)n_v * rb)
+        return -1;
+    const int r = n_v / n_k;
+    unsigned char *buf = (unsigned char *)malloc(2 * (size_t)n_v * rb);
+    if (!buf || store_add(store, buf) != 0) {
+        free(buf);
+        *err = TN_ERR_OOM;
+        return -1;
+    }
+    const unsigned char *src = (const unsigned char *)t->data;
+    for (int g = 0; g < n_k; g++)
+        for (int i = 0; i < r; i++) {
+            const size_t v = (size_t)g * r + (size_t)i;
+            const size_t row = (size_t)g * 2 * r + (size_t)i;   /* beta; alpha r rows on */
+            memcpy(buf + v * rb, src + row * rb, rb);
+            memcpy(buf + ((size_t)n_v + v) * rb, src + (row + (size_t)r) * rb, rb);
+        }
+    GGUFTensor vb = *t, va = *t;
+    vb.data = buf;
+    va.data = buf + (size_t)n_v * rb;
+    vb.dims[1] = va.dims[1] = (uint64_t)n_v;
+    vb.size_bytes = va.size_bytes = (size_t)n_v * rb;
+    *err = q35_proj_t(&vb, store, n_v, dim, beta, type_b);
+    if (*err == TN_OK) *err = q35_proj_t(&va, store, n_v, dim, alpha, type_a);
+    return *err == TN_OK ? 0 : -1;
+}
+
 #define Q35_PROJ(field, types, tname, d_rows, n_inner) do {                \
     snprintf(name_buf, sizeof(name_buf), "blk.%d." tname, l);             \
     TernaryError _e = q35_proj(hdr, store, name_buf, (d_rows), (n_inner), \
@@ -2939,6 +2994,11 @@ static TernaryError weights_from_gguf_qwen35(
             r = q35_fused_pair(hdr, store, l, "ssm_beta_alpha.weight", n_v_heads, n_v_heads, dim,
                                &w->q35_ssm_beta[l], &w->q35_ssm_type[3][l],
                                &w->q35_ssm_alpha[l], &w->q35_ssm_type[2][l], &fe);
+            if (r < 0) return fe;
+            if (r > 0 && mc->q35_block_heads)
+                r = q3next_ba(hdr, store, l, mc->ssm_group_count, n_v_heads, dim,
+                              &w->q35_ssm_beta[l], &w->q35_ssm_type[3][l],
+                              &w->q35_ssm_alpha[l], &w->q35_ssm_type[2][l], &fe);
             if (r < 0) return fe;
             if (r > 0) {
                 Q35_PROJ(w->q35_ssm_alpha, w->q35_ssm_type[2], "ssm_alpha.weight", n_v_heads, dim);
@@ -4183,7 +4243,8 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
      * No classifier-quant build here: the LM head stays zero-copy Q2_0
      * (see weights_from_gguf_qwen35 / forward.c's q35_is_q2_0_model branch),
      * not the BF16 table weights_build_classifier_quant() expects. */
-    if (strcmp(hdr->arch, "qwen35") == 0 || strcmp(hdr->arch, "qwen35moe") == 0) {
+    if (strcmp(hdr->arch, "qwen35") == 0 || strcmp(hdr->arch, "qwen35moe") == 0 ||
+        strcmp(hdr->arch, "qwen3next") == 0) {
         MoEConfig mc;
         TernaryError e = moe_config_from_gguf(&mc, hdr);
         if (e != TN_OK) return e;

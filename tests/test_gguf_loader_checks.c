@@ -2138,8 +2138,14 @@ static float q35_value(const char *suffix, int layer, size_t k) {
     return 0.05f * sinf(0.37f * (float)k + 0.001f * (float)(hsh % 10007u));
 }
 
-static GGUFHeader *build_qwen35(int fused) {
-    const int key_dim = QG * QS, value_dim = QT * QS, conv_dim = 2 * key_dim + value_dim;
+/* The qwen35 fixture with nt value heads (QT for the tests before
+ * Qwen3-Next, which needs more value heads than q/k heads). */
+static GGUFHeader *build_qwen35_nt(int fused, int nt);
+
+static GGUFHeader *build_qwen35(int fused) { return build_qwen35_nt(fused, QT); }
+
+static GGUFHeader *build_qwen35_nt(int fused, int nt) {
+    const int key_dim = QG * QS, value_dim = nt * QS, conv_dim = 2 * key_dim + value_dim;
     GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
     h->version = 3;
     snprintf(h->arch, sizeof(h->arch), "qwen35");
@@ -2156,7 +2162,7 @@ static GGUFHeader *build_qwen35(int fused) {
     meta_arch_u32(h, "ssm.conv_kernel", 4);
     meta_arch_u32(h, "ssm.state_size", QS);
     meta_arch_u32(h, "ssm.group_count", QG);
-    meta_arch_u32(h, "ssm.time_step_rank", QT);
+    meta_arch_u32(h, "ssm.time_step_rank", (uint32_t)nt);
     meta_arch_u32(h, "ssm.inner_size", value_dim);
     meta_arch_u32(h, "full_attention_interval", 4);
     tensor_f32(h, "token_embd.weight", QD, V);
@@ -2180,16 +2186,16 @@ static GGUFHeader *build_qwen35(int fused) {
         }
         if (fused) {
             QT2("attn_qkv_gate.weight", QD, conv_dim + value_dim);
-            QT2("ssm_beta_alpha.weight", QD, 2 * QT);
+            QT2("ssm_beta_alpha.weight", QD, 2 * nt);
         } else {
             QT2("attn_qkv.weight", QD, conv_dim);
             QT2("attn_gate.weight", QD, value_dim);
-            QT2("ssm_beta.weight", QD, QT);
-            QT2("ssm_alpha.weight", QD, QT);
+            QT2("ssm_beta.weight", QD, nt);
+            QT2("ssm_alpha.weight", QD, nt);
         }
         QT2("ssm_conv1d.weight", 4, conv_dim);
-        QT2("ssm_dt.bias", QT, 0);
-        QT2("ssm_a", QT, 0);
+        QT2("ssm_dt.bias", nt, 0);
+        QT2("ssm_a", nt, 0);
         QT2("ssm_norm.weight", QS, 0);
         QT2("ssm_out.weight", value_dim, QD);
     }
@@ -2215,7 +2221,7 @@ static GGUFHeader *build_qwen35(int fused) {
         if (strcmp(a, "attn_qkv_gate.weight") == 0) {
             a = "attn_qkv.weight", b = "attn_gate.weight", na = (size_t)QD * conv_dim;
         } else if (strcmp(a, "ssm_beta_alpha.weight") == 0) {
-            a = "ssm_beta.weight", b = "ssm_alpha.weight", na = (size_t)QD * QT;
+            a = "ssm_beta.weight", b = "ssm_alpha.weight", na = (size_t)QD * nt;
         }
         const float base = strstr(ts->name, "norm") ? 1.0f : 0.0f;
         for (size_t k = 0; k < n_el; k++)
@@ -2292,8 +2298,8 @@ static void test_qwen35_any_type_and_state_reset(void) {
  * projections are scaled by that, with every tensor used. Without the
  * renormalization the routed sum is p1 + p2 < 1 times the dense FFN;
  * without the gate the shared expert counts once. */
-static GGUFHeader *build_qwen35moe(int shared) {
-    GGUFHeader *h = build_qwen35(0);
+static GGUFHeader *build_qwen35moe_nt(int shared, int nt) {
+    GGUFHeader *h = build_qwen35_nt(0, nt);
     snprintf(h->arch, sizeof(h->arch), "qwen35moe");
     for (uint64_t i = 0; i < h->n_meta; i++)
         if (strncmp(h->meta[i].key, "qwen35.", 7) == 0) {
@@ -2400,7 +2406,7 @@ static void test_qwen35moe_matches_dense(void) {
         float ref[V], dec[V], rows[V];
         const int dense_ok = load(hd, &Ld) == TN_OK && q35_decode_logits(&Ld, ref);
         unload(&Ld, hd);
-        GGUFHeader *h = build_qwen35moe(shared);
+        GGUFHeader *h = build_qwen35moe_nt(shared, QT);
         Loaded L;
         TernaryError le = load(h, &L);
         TEST_ASSERT(dense_ok, "the dense qwen35 reference runs");
@@ -2429,6 +2435,128 @@ static void test_qwen35moe_matches_dense(void) {
         TEST_ASSERT(d2 <= 1e-4f * maxr, msg);
         unload(&L, h);
     }
+}
+
+/* Qwen3-Next (qwen3next): a q/k-head serves a block of n_v / n_k
+ * v-heads (v-head j reads q/k-head j / r, r = 2 here), where Qwen3.5's
+ * repeat is cyclic (j % n_k); and beta and alpha come as one ssm_ba
+ * grouped by q/k-head, r beta rows then r alpha rows. With n_k 2 and n_v 4,
+ * Qwen3-Next's v-head j is the qwen35moe fixture's v-head p[j] =
+ * {0, 2, 1, 3} (both read q/k-head j / 2 = p[j] % 2), so the qwen35moe file
+ * with every per-v-head tensor permuted by p, and beta and alpha
+ * interleaved into ssm_ba, is the same model. */
+enum { Q3N_T = 4 };
+static const int k_q3n_perm[Q3N_T] = { 0, 2, 1, 3 };
+
+/* Rows [off + p[j] * per, + per) of src into rows [off + j * per, + per) of
+ * dst, for j < Q3N_T; a row is `row` floats, off and per count rows. */
+static void q3n_permute_rows(float *dst, const float *src, int off, int per, int row) {
+    for (int j = 0; j < Q3N_T; j++)
+        memcpy(dst + ((size_t)off + (size_t)j * per) * row,
+               src + ((size_t)off + (size_t)k_q3n_perm[j] * per) * row,
+               (size_t)per * row * sizeof(float));
+}
+
+static GGUFHeader *build_qwen3next(void) {
+    const int key_dim = QG * QS, value_dim = Q3N_T * QS;
+    GGUFHeader *h = build_qwen35moe_nt(1, Q3N_T);
+    snprintf(h->arch, sizeof(h->arch), "qwen3next");
+    for (uint64_t i = 0; i < h->n_meta; i++)
+        if (strncmp(h->meta[i].key, "qwen35moe.", 10) == 0) {
+            char k[GGUF_MAX_KEY_LEN];
+            snprintf(k, sizeof(k), "qwen3next.%s", h->meta[i].key + 10);
+            snprintf(h->meta[i].key, sizeof(h->meta[i].key), "%s", k);
+        }
+    char n[96];
+    for (int l = 0; l < QL; l++) {
+        if (l == 3) continue;   /* the full-attention layer has no v-heads of its own */
+        GGUFTensor *t;
+        float *src, *dst;
+        /* attn_qkv: q and k rows stay; the v rows ([QS] each, after 2 * key_dim). */
+#define Q3N_TAKE(suffix) (snprintf(n, sizeof(n), "blk.%d." suffix, l), t = find_mut(h, n), \
+                          src = (float *)malloc(t->size_bytes), \
+                          memcpy(src, t->data, t->size_bytes), dst = (float *)t->data)
+        Q3N_TAKE("attn_qkv.weight");
+        q3n_permute_rows(dst, src, 2 * key_dim, QS, QD);
+        free(src);
+        Q3N_TAKE("attn_gate.weight");
+        q3n_permute_rows(dst, src, 0, QS, QD);
+        free(src);
+        Q3N_TAKE("ssm_dt.bias");
+        q3n_permute_rows(dst, src, 0, 1, 1);
+        free(src);
+        Q3N_TAKE("ssm_a");
+        q3n_permute_rows(dst, src, 0, 1, 1);
+        free(src);
+        /* conv1d: [conv_k, conv_dim], a channel's taps contiguous; the v channels. */
+        Q3N_TAKE("ssm_conv1d.weight");
+        q3n_permute_rows(dst, src, 2 * key_dim, QS, 4);
+        free(src);
+        /* ssm_out: [value_dim, QD], row o's columns are the v-heads' outputs. */
+        Q3N_TAKE("ssm_out.weight");
+        for (int o = 0; o < QD; o++)
+            q3n_permute_rows(dst + (size_t)o * value_dim, src + (size_t)o * value_dim, 0, QS, 1);
+        free(src);
+        /* ssm_beta and ssm_alpha ([QD, Q3N_T] each) into one ssm_ba [QD, 2 * Q3N_T],
+         * per q/k-head g the r = 2 beta rows of v-heads 2g, 2g + 1, then their alphas. */
+        snprintf(n, sizeof(n), "blk.%d.ssm_beta.weight", l);
+        GGUFTensor *tb = find_mut(h, n);
+        snprintf(n, sizeof(n), "blk.%d.ssm_alpha.weight", l);
+        GGUFTensor *ta = find_mut(h, n);
+        float *ba = (float *)malloc(2 * Q3N_T * QD * sizeof(float));
+        g_bufs[g_nbufs++] = ba;
+        for (int g = 0; g < QG; g++)
+            for (int i = 0; i < Q3N_T / QG; i++) {
+                const int j = g * (Q3N_T / QG) + i, pj = k_q3n_perm[j];
+                memcpy(ba + (size_t)(g * Q3N_T + i) * QD,
+                       (const float *)tb->data + (size_t)pj * QD, QD * sizeof(float));
+                memcpy(ba + (size_t)(g * Q3N_T + Q3N_T / QG + i) * QD,
+                       (const float *)ta->data + (size_t)pj * QD, QD * sizeof(float));
+            }
+        snprintf(tb->name, sizeof(tb->name), "blk.%d.ssm_ba.weight", l);
+        tb->data = ba;
+        tb->dims[1] = 2 * Q3N_T;
+        tb->size_bytes = 2 * Q3N_T * QD * sizeof(float);
+        snprintf(ta->name, sizeof(ta->name), "blk.%d.unused_alpha", l);
+#undef Q3N_TAKE
+    }
+    return h;
+}
+
+/* The qwen3next file gives the qwen35moe file's logits, decoding and
+ * batched; every tensor used but the renamed alpha. */
+static void test_qwen3next_matches_qwen35moe(void) {
+    float ref[V], dec[V], rows[V];
+    GGUFHeader *hr = build_qwen35moe_nt(1, Q3N_T);
+    Loaded Lr;
+    const int ref_ok = load(hr, &Lr) == TN_OK && q35_decode_logits(&Lr, ref);
+    unload(&Lr, hr);
+    TEST_ASSERT(ref_ok, "the qwen35moe reference with 4 value heads runs");
+    GGUFHeader *h = build_qwen3next();
+    Loaded L;
+    TernaryError le = load(h, &L);
+    TEST_ASSERT(le == TN_OK && L.mc.q35_block_heads && L.mc.is_moe &&
+                    weights_gguf_last_unused_count() == 3,
+                "qwen3next loads (block heads, ssm_ba), all used but the 3 renamed alphas");
+    if (le != TN_OK) { unload(&L, h); return; }
+    float maxr = 0.0f, d1 = INFINITY, d2 = INFINITY;
+    for (int v = 0; v < V; v++) maxr = fmaxf(maxr, fabsf(ref[v]));
+    if (q35_decode_logits(&L, dec)) {
+        d1 = 0.0f;
+        for (int v = 0; v < V; v++) d1 = fmaxf(d1, fabsf(dec[v] - ref[v]));
+    }
+    if (q35_rows_logits(&L, rows)) {
+        d2 = 0.0f;
+        for (int v = 0; v < V; v++) d2 = fmaxf(d2, fabsf(rows[v] - ref[v]));
+    }
+    char msg[160];
+    snprintf(msg, sizeof(msg), "qwen3next decode matches the permuted qwen35moe (%.3g of %.3g)",
+             (double)d1, (double)maxr);
+    TEST_ASSERT(maxr > 0.0f && d1 <= 1e-4f * maxr, msg);
+    snprintf(msg, sizeof(msg), "qwen3next batched prefill matches the permuted qwen35moe (%.3g)",
+             (double)d2);
+    TEST_ASSERT(d2 <= 1e-4f * maxr, msg);
+    unload(&L, h);
 }
 
 /* Writes h's metadata and F32 tensors as a GGUF file at path, for a test
@@ -6609,6 +6737,7 @@ int main(void) {
     RUN_TEST(test_qwen35_shape_limits);
     RUN_TEST(test_qwen35_any_type_and_state_reset);
     RUN_TEST(test_qwen35moe_matches_dense);
+    RUN_TEST(test_qwen3next_matches_qwen35moe);
     RUN_TEST(test_qwen35_context_is_the_state);
     RUN_TEST(test_q8_0_projections_zero_copy);
     RUN_TEST(test_bf16_projections_zero_copy);

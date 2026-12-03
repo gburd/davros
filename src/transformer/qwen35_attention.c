@@ -222,10 +222,14 @@ static void q35_full_attn_forward(RunState *s, const TransformerWeights *w,
 }
 
 /* ── Linear attention: Gated DeltaNet ────────────────────────────────────
- * Cyclic (NOT block) head-repeat: ggml_repeat tiles its source periodically
- * (dst[j] = src[j % src_len]), unlike the block-style repeat_kv used by
- * ordinary GQA elsewhere in this codebase. v-head hv reads q/k-head hv%n_k. */
-static inline int q35_head_repeat_index(int v_head, int n_k_heads) {
+ * Qwen3.5's head repeat is cyclic (NOT block): ggml_repeat tiles its source
+ * periodically (dst[j] = src[j % src_len]), unlike the block-style
+ * repeat_kv used by ordinary GQA elsewhere in this codebase, so v-head hv
+ * reads q/k-head hv % n_k. Qwen3-Next (q35_block_heads) repeats each
+ * q/k-head over a block of n_v / n_k v-heads (qwen3next.cpp's
+ * ggml_repeat_4d over [head, 1, n_k]): v-head hv reads hv / (n_v / n_k). */
+static inline int q35_head_repeat_index(const MoEConfig *mc, int v_head, int n_k_heads) {
+    if (mc->q35_block_heads) return v_head / (mc->ssm_time_step_rank / n_k_heads);
     return v_head % n_k_heads;
 }
 
@@ -309,10 +313,9 @@ static void q35_linear_qk_norm(float *conv_out, int n_k_heads, int state_sz, flo
 /* Step 6, v-head hv of one token: the gated delta-rule recurrence on its
  * persistent state S ([state_sz][state_sz], [i][d]) and the read-out into
  * out_h. conv_out is the token's normalized [q | k | v]. */
-static void q35_delta_head(float *S, const float *conv_out, int hv, int n_k_heads, int state_sz,
-                           float gamma, float bh, float *out_h) {
+static void q35_delta_head(float *S, const float *conv_out, int hv, int kh, int n_k_heads,
+                           int state_sz, float gamma, float bh, float *out_h) {
     const int key_dim = n_k_heads * state_sz;
-    const int kh = q35_head_repeat_index(hv, n_k_heads);
     const float *q_h = conv_out + (size_t)kh * state_sz;
     const float *k_h = conv_out + key_dim + (size_t)kh * state_sz;
     const float *v_h = conv_out + 2 * key_dim + (size_t)hv * state_sz;
@@ -425,7 +428,8 @@ static void q35_linear_attn_forward(RunState *s, const TransformerWeights *w,
     q35_linear_qk_norm(conv_out, n_k_heads, state_sz, eps);
     for (int hv = 0; hv < n_v_heads; hv++)
         q35_delta_head(s->q35_recur_state[layer] + (size_t)hv * state_sz * state_sz, conv_out, hv,
-                       n_k_heads, state_sz, g_exp[hv], beta[hv],
+                       q35_head_repeat_index(mc, hv, n_k_heads), n_k_heads, state_sz,
+                       g_exp[hv], beta[hv],
                        core_out + (size_t)hv * state_sz);
     if (t_step)
         tn_step_timing_add(TN_STEP_23_DELTANET_RECURRENCE, tn_step_timing_now_ns() - t_step);
@@ -507,7 +511,8 @@ static void q35_rows_delta_task(void *arg, int thread_id, int start, int end) {
     for (int hv = start; hv < end; hv++)
         for (int k = 0; k < a->n; k++) {
             float *S = a->states[k]->q35_recur_state[a->layer] + (size_t)hv * ss * ss;
-            q35_delta_head(S, a->conv_all + (size_t)k * a->conv_dim, hv, a->n_k_heads, ss,
+            q35_delta_head(S, a->conv_all + (size_t)k * a->conv_dim, hv,
+                           q35_head_repeat_index(a->mc, hv, a->n_k_heads), a->n_k_heads, ss,
                            a->g_all[(size_t)k * nv + hv], a->beta_all[(size_t)k * nv + hv],
                            a->core_all + (size_t)k * a->value_dim + (size_t)hv * ss);
         }
