@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <xtc.h>
 #if !defined(_WIN32)
+#include <signal.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
