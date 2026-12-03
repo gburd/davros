@@ -5704,10 +5704,10 @@ static int engine_device_cpu(const ApiContext *ctx, int k) {
 }
 
 /* Engine k's SIMD pool, pinned as planned. A plan the OS refuses (a CPU
- * outside the process's cpuset: libxtc's topology on FreeBSD lists every
- * online CPU) drops the plan for every engine, so none is pinned and the
- * server starts as it would unpinned; engines already made keep their
- * pins, which the OS accepted. */
+ * gone offline since the plan; on Windows a CPU outside the process's
+ * affinity mask, which libxtc's topology lists there) drops the plan for
+ * every engine, so none is pinned and the server starts as it would
+ * unpinned; engines already made keep their pins, which the OS accepted. */
 static ThreadPool *engine_pool(ApiContext *ctx, int k) {
     ThreadPool *tp = threadpool_create_ex(ctx->engine_threads, engine_pool_cpus(ctx, k));
     if (tp || !ctx->engine_cpus) return tp;

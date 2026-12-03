@@ -14,6 +14,10 @@
 #if TN_POSIX
 #include <unistd.h>
 #endif
+#if defined(__FreeBSD__)
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#endif
 
 /* The physical cores (one usable CPU each), fastest perf class first, then
  * node, then CPU number. */
@@ -210,6 +214,11 @@ int tn_cpu_host_cores(void) {
     if (v > 0) return v;
 #if defined(__linux__)
     v = linux_host_cores();
+#elif defined(__FreeBSD__)
+    /* The machine's cores: libxtc's topology honours the cpuset (2.6). */
+    int cores = 0;
+    size_t len = sizeof(cores);
+    if (sysctlbyname("kern.smp.cores", &cores, &len, NULL, 0) == 0 && cores > 0) v = cores;
 #endif
     if (v < tn_cpu_physical_cores()) v = tn_cpu_physical_cores();
     atomic_store(&cached, v);
