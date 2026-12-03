@@ -1042,9 +1042,11 @@ and a placement planner decides which device runs which layers and which rows.
    depends on the chunk a row falls in; `/v1/config` reports the KV type each GPU part holds; GPU
    encoders checked on CUDA. On a T4 against vLLM 0.34.0 FP16, SmolLM2-1.7B F16 60.4 / 104.8 /
    388.9 tok/s at 1 / 4 / 16 requests against 54.4 / 135.4 / 225.9
-   ([report](reports/serve-t4-vllm-2026-12-02.md)). Open: the F16 GEMV at 2-7 rows (wave 8 row
-   5-112), an int8 Q8_0 prompt GEMM with block scales (5-119), MoE experts on CUDA (5-18), FP8 on
-   sm_89.)
+   ([report](reports/serve-t4-vllm-2026-12-02.md)). The F16 and K-quant GEMV at 2-7 rows stages
+   each input row's activations for several weight rows, with the same bits: an F16 decode step at
+   4 rows 35.1 to 18.6 ms, Q4_K_M 34.3 to 15.7, so F16 serving at 4 requests rises from 105 to
+   180 tok/s, ahead of vLLM's 135.4. Open: an int8 Q8_0 prompt GEMM with block scales (5-119), MoE
+   experts on CUDA (5-18), FP8 on sm_89.)
 6. **Several GPUs:** layers placed over up to 16 devices from free memory, then tensor
    parallel inside pairs of GPUs with pipeline across pairs (ds4 §4.7, vLLM/SGLang TP). Later,
    tensor parallel between two hosts over RDMA with TCP fallback, the verbs library loaded with
