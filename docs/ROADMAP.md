@@ -259,9 +259,9 @@ After it, the order follows the measured gaps.
    Messages. (`logprobs`, `n`, `logit_bias` done 2026-11-16; tools and JSON schema done
    2026-11-17.)
 7. **CPU kernels** (3.2): Q8_0 decode from weights repacked for AMX/VNNI (the remaining
-   short-context gap on the Xeon), tiled prompt attention (40% of prefill at 2048 tokens), the
-   pool's idle time between 128-row dispatches (an xtc_par A/B), and NEON for the quants not yet
-   covered (Q4_0, Q5_0, IQ*).
+   short-context gap on the Xeon), the pool's idle time between 128-row dispatches (an xtc_par
+   A/B), and NEON for the IQ formats. (Tiled prompt attention and NEON Q4_0/Q5_0 done
+   2026-12-02.)
 8. **Platforms** (Stage 4), starting with CI on Codeberg.
 9. **Encrypted inference** (Stage 6, owner 2026-12-01): starts only once every planned item of
    Stages 1 to 5 is finished (owner, 2026-12-01). Then the design note and the FHE library choice
@@ -344,7 +344,8 @@ reference.
    long-context decay is measured. (S) (**done 2026-12-02**: `tools/frontier.py`. It found the
    CPU's prompt attention reading each row's whole KV: Qwen2.5-7B Q8_0 prefill falls from 34.7
    tok/s at 1k to 9.4 at 16k and 4.8 at 24k, against llama.cpp's 33.1, 19.3 and 16.2; the tiled
-   prompt attention of 3.2 is the fix.)
+   prompt attention of 3.2 is the fix.) (**2026-12-02**: tiled prompt attention is in (3.2);
+   re-run the sweep on Qwen2.5-7B to replace these figures.)
 
 Status 2026-12-02: items 1–9 merged.
 
@@ -541,6 +542,14 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    tiles came from w7-formats. Open: Q4_0, Q5_0 and the IQ formats on NEON; Q8_0 repacked for the
    AMX/VNNI decode GEMV; tiled prompt attention with the row path's bits; the AVX-512 VNNI Q4_K
    tile.)
+   (**2026-12-02**, w8-cpuk, each with the bits of the path it replaces: tiled CPU prompt
+   attention on AVX2 and AVX-512 (each key and value row read once for a block of up to 64 query
+   rows; c7i 8 threads, 6 rounds, SmolLM2-1.7B Q8_0 pp2048 374.0 to 508.4 tok/s, pp4096 248.7 to
+   388.5, pp8192 119 to 265 against llama-bench's 234); an AVX-512 VNNI Q4_K prompt unit for
+   CPUs without AMX (Q4_K_M pp512 238.0 to 392.1 with `DAVROS_AMX=0`); a Q4_K row decoded once for
+   up to 8 vectors on the VNNI path (DeepSeek-V2-Lite Q4_K_S pp256 73.5 to 86.0); NEON lane tiles
+   for Q4_0 and Q5_0 prompt GEMMs (wixa, SmolLM2-1.7B Q4_0 29.6 to 129.5, Q5_0 26.9 to 99.3).
+   Open: Q8_0 repacked for the AMX/VNNI decode GEMV (wave 8 row 3-10); the IQ formats on NEON.)
 3. a. Paged KV pool: fixed-size blocks, per-sequence block table, on-demand growth, attention
    kernels reading through the table (dense, GQA, MLA, int8/int4 KV). Greedy text identical to
    contiguous KV. (L)
