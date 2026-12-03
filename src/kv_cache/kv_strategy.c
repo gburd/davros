@@ -267,6 +267,13 @@ static tn_i64 kv_bytes_per_token(const Config *cfg, const MoEConfig *mc, int kv_
   /* Absorbed MLA keeps one F32 [latent | k_pe] row per layer (mla_attention.c). */
   if (mc && mc->has_mla && mc->mla_absorbed)
     return (tn_i64)cfg->n_layers * (tn_i64)(mc->kv_lora_rank + mc->qk_rope_head_dim) * 4;
+  /* Split MLA: F32 k_nope and v rows, and a rope key per position, which
+   * the batch core's pool keeps in one K/V head more (kv_pool_shape_for);
+   * a contiguous state's k_rope_cache holds a little less. */
+  if (mc && mc->has_mla) {
+    tn_i64 hd = head_dim > mc->qk_rope_head_dim ? head_dim : mc->qk_rope_head_dim;
+    return (tn_i64)cfg->n_layers * (tn_i64)(cfg->n_kv_heads + 1) * hd * 4 * 2;
+  }
   /* Nemotron-H keeps F32 K/V for its attention layers only (nemotron_h.c),
    * and so does Qwen3.5 (q35_run_state_alloc): its linear-attention layers
    * hold a fixed-size state instead. */
@@ -371,11 +378,8 @@ KVStrategyResult select_kv_strategy_ex(const Config *cfg, tn_i64 free_ram, const
    * the real 128 for Qwen3-30B-A3B, which under-clamps max_seq_len and can
    * still OOM on constrained hosts — GitHub issue #32, confirmed still
    * broken after the qwen3moe loader fix because this cap never saw the
-   * true head_dim before). MLA (mc->has_mla) intentionally keeps the naive
-   * formula — its real cache is a smaller low-rank latent, not
-   * n_kv_heads*head_dim, so the naive formula over-clamps (conservative,
-   * not unsafe) rather than under-clamps; see kv_strategy.h for why that's
-   * left as a separate follow-up.
+   * true head_dim before). MLA counts its own rows (kv_bytes_per_token):
+   * the absorbed latent, or the split layout's K/V and rope key.
    */
   {
     tn_i64 per_token = kv_bytes_per_token(cfg, mc, opt ? opt->kv_type : KV_TYPE_F32);

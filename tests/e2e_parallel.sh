@@ -12,7 +12,7 @@
 # prompt seen twice in the block cache past one-off prompts.
 #
 # Usage: tests/e2e_parallel.sh <dense-model.gguf> [contiguous-slot-model.gguf]
-# (the second: an MLA, Qwen3.5, Mamba or Nemotron-H file, for the --admission checks)
+# (the second: a Qwen3.5, Mamba or Nemotron-H file, for the --admission checks)
 # Requires real downloaded models; not part of `make test`.
 # E2E_PARALLEL_ARGS: extra flags for the parallel server only, e.g.
 # "--device vulkan" (the sequential reference stays on the CPU, so the GPU
@@ -73,8 +73,8 @@ stop_server
 # shellcheck disable=SC2086  # E2E_PARALLEL_ARGS is a flag list
 start_server "$MODEL" --parallel $N --queue-size 8 ${E2E_PARALLEL_ARGS:-} || exit 1
 slots=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["parallel"]["slots"])')
-# The paged-pool checks need slots that share the KV pool; MLA and Mamba
-# slots keep their own KV (kv_block_tokens 0) and skip them.
+# The paged-pool checks need slots that share the KV pool; recurrent
+# models' slots keep their own state (kv_block_tokens 0) and skip them.
 paged=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["parallel"].get("kv_block_tokens", 0))')
 [ "$slots" = "$N" ] && pass "/v1/config features.parallel.slots = $N" || fail "/v1/config parallel slots = $slots, want $N"
 curl -s "http://127.0.0.1:$PORT/metrics" | grep -q "^davros_generation_slots $N$" \
@@ -540,7 +540,7 @@ else
     echo "  (skipped: --engines 2 KV refusal needs /proc/meminfo)"
 fi
 
-# --- A model whose batched slots keep contiguous KV (MLA, Qwen3.5, Mamba,
+# --- A model whose batched slots keep contiguous KV (Qwen3.5, Mamba,
 # Nemotron-H): it refuses --admission estimate by name, and serves --parallel
 # batched with reserve in effect and no block pool. ---
 if [ -n "$FALLBACK_MODEL" ]; then

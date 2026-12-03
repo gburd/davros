@@ -554,7 +554,7 @@ static void test_paged_matches_contiguous_i8(void) { paged_matches_contiguous(KV
 
 #define M_DIM 16
 #define M_HIDDEN 32
-#define M_LAYERS 1
+#define M_LAYERS 2
 #define M_HEADS 2
 #define M_KV_HEADS 2
 #define M_NOPE 4
@@ -733,6 +733,69 @@ static void test_mla_split_kv_type_i8(void) {
     }
     TEST_ASSERT(memcmp(want, got, sizeof(want)) == 0, "--kv-type i8 gives the F32 logits");
     kv_strategy_set_options(NULL);
+    free_mla_ternary_model(&w, &mc);
+}
+
+/* Split-layout MLA on the batch core's block pool (2026-12-03, ROADMAP
+ * 3.3): k_nope, v and the rope key (the pool's extra head) through two
+ * scrambled block tables give the contiguous caches' bits, token by token
+ * across a block boundary and in a multi-row step. A rope key written into
+ * a model head's row, or read through the contiguous index, changes them. */
+static void test_mla_paged_matches_contiguous(void) {
+    tn_simd_init();
+    Config cfg;
+    TransformerWeights w;
+    MoEConfig mc;
+    build_mla_ternary_model(&cfg, &w, &mc);
+    KvPool pool;
+    KvPoolSpec ps = { 0, 8, 4, KV_TYPE_I8, NULL };
+    KvPoolShape shape = { 0, 0, 0 };
+    kv_pool_shape_for(&cfg, &mc, &ps, &shape);
+    TEST_ASSERT(ps.kv_type == KV_TYPE_F32 && shape.n_kv_heads == M_KV_HEADS + 1 &&
+                    kv_pool_create_shaped(&pool, &cfg, &ps, &shape) == TN_OK,
+                "F32 pool of 8 blocks of 4, a head more for the rope key");
+    TEST_ASSERT_EQ((long long)kv_pool_bytes_per_pos(&pool),
+                   (long long)kv_strategy_bytes_per_token(&cfg, &mc),
+                   "the KV budget counts the pool's bytes per position");
+    static const int tab[2][4] = { { 6, 1, 3, 0 }, { 2, 7, 5, 4 } };
+    RunState ref[2], pg[2];
+    for (int i = 0; i < 2; i++) {
+        TEST_ASSERT(run_state_alloc_model(&ref[i], &cfg, &mc, cfg.seq_len) == TN_OK, "ref state");
+        TEST_ASSERT(run_state_alloc_ex(&pg[i], &cfg, cfg.seq_len, true) == TN_OK &&
+                    mla_run_state_alloc_ex(&pg[i], &cfg, &mc, cfg.seq_len, 0) == TN_OK &&
+                    !pg[i].k_rope_cache,
+                    "paged state without caches of its own");
+        kv_pool_attach(&pool, &pg[i], tab[i]);
+        sw_init(&ref[i].sw, cfg.seq_len, 0);
+        sw_init(&pg[i].sw, cfg.seq_len, 0);
+    }
+    int same = 1;
+    for (int p = 0; p < 6; p++)
+        for (int i = 0; i < 2; i++) {
+            int t = (p * 3 + i) % M_VOCAB;
+            float a[M_VOCAB], b[M_VOCAB];
+            memcpy(a, transformer_forward(t, p, &cfg, &w, &ref[i], &mc, NULL), sizeof(a));
+            memcpy(b, transformer_forward(t, p, &cfg, &w, &pg[i], &mc, NULL), sizeof(b));
+            if (memcmp(a, b, sizeof(a)) != 0) same = 0;
+        }
+    TEST_ASSERT(same, "MLA single-token forward through a block table: same bits");
+    SpecBatchScratch sb;
+    TEST_ASSERT(spec_batch_scratch_alloc(&sb, &cfg, 4) == TN_OK, "scratch for 4 rows");
+    int tokens[4] = { 5, 0, 1, 2 }, pos[4] = { 6, 7, 8, 6 };
+    RunState *sr[4] = { &ref[0], &ref[0], &ref[0], &ref[1] };
+    RunState *sp[4] = { &pg[0], &pg[0], &pg[0], &pg[1] };
+    float a[4][M_VOCAB], b[4][M_VOCAB];
+    TEST_ASSERT(transformer_forward_multi(tokens, pos, sr, 4, &cfg, &w, &sb, &mc, NULL,
+                                          (float *)a) == TN_OK, "contiguous MLA multi step");
+    TEST_ASSERT(transformer_forward_multi(tokens, pos, sp, 4, &cfg, &w, &sb, &mc, NULL,
+                                          (float *)b) == TN_OK, "paged MLA multi step");
+    TEST_ASSERT(memcmp(a, b, sizeof(a)) == 0, "MLA multi-row forward through block tables: same bits");
+    spec_batch_scratch_free(&sb);
+    for (int i = 0; i < 2; i++) {
+        run_state_free_model(&ref[i], &cfg, &mc);
+        run_state_free_model(&pg[i], &cfg, &mc);
+    }
+    kv_pool_free(&pool);
     free_mla_ternary_model(&w, &mc);
 }
 
@@ -1339,6 +1402,7 @@ int main(void) {
     RUN_TEST(test_mla_batch_matches_sequential);
     RUN_TEST(test_mla_split_kv_type_i8);
     RUN_TEST(test_mla_multi_matches_sequential);
+    RUN_TEST(test_mla_paged_matches_contiguous);
     RUN_TEST(test_qwen3moe_batch_matches_sequential);
     RUN_TEST(test_qwen3moe_multi_matches_sequential);
     RUN_TEST(test_qwen3moe_paged_matches_contiguous);

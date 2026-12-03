@@ -49,14 +49,9 @@ typedef struct {
  *                  small for Qwen3-30B-A3B, 64 vs the real 128 — GitHub
  *                  issue #32, still segfaulting after the qwen3moe loader
  *                  fix because this safety cap couldn't see the real
- *                  head_dim). MLA (has_mla) is a different, smaller-than-
- *                  naive cache shape (a low-rank latent, not
- *                  n_kv_heads*head_dim) and is intentionally NOT covered by
- *                  this parameter — the naive formula over-estimates its
- *                  cost, which is conservative (smaller max_seq_len than
- *                  necessary) rather than unsafe, and fixing that precisely
- *                  needs MLA-specific accounting, flagged as a separate
- *                  follow-up rather than solved here.
+ *                  head_dim). MLA (has_mla) counts its own rows: the
+ *                  absorbed latent, or the split layout's K/V rows and
+ *                  rope key (kv_pool_shape_for's shape).
  * @return          Strategy result with chosen strategy and max_seq_len
  */
 KVStrategyResult select_kv_strategy(const Config *cfg, tn_i64 free_ram, const MoEConfig *mc);

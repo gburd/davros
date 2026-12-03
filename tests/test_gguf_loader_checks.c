@@ -1203,10 +1203,12 @@ static void test_deepseek2_widened_shared_expert(void) {
 }
 
 /* ── DeepSeek-V3 split MLA layout (2026-11-29, B14b) ─────────────────────
- * One layer of a current llama.cpp deepseek2 conversion in miniature: dim
+ * Two layers of a current llama.cpp deepseek2 conversion in miniature: dim
  * 32, 2 heads, query LoRA 16, KV latent 16, nope 8, rope 4 (YaRN off),
  * value 8, attn_k_b [nope, lora, heads] and attn_v_b [lora, v, heads],
- * one dense FFN layer (leading_dense_block_count 1), F32 everywhere. */
+ * dense FFN layers (leading_dense_block_count 2), F32 everywhere. Two
+ * layers, so a KV row's layer index is checked. */
+#define MDS3_LAYERS 2
 enum { MD = 32, MH = 2, MQL = 16, MLR = 16, MNO = 8, MRO = 4, MVD = 8, MFF = 64, MV = 8 };
 
 static void tensor_f32_3d(GGUFHeader *h, const char *name, uint64_t a, uint64_t b, uint64_t c) {
@@ -1222,7 +1224,7 @@ static GGUFHeader *build_ds3_split(void) {
     h->version = 3;
     snprintf(h->arch, sizeof(h->arch), "deepseek2");
     meta_arch_u32(h, "embedding_length", MD);
-    meta_arch_u32(h, "block_count", 1);
+    meta_arch_u32(h, "block_count", MDS3_LAYERS);
     meta_arch_u32(h, "attention.head_count", MH);
     meta_arch_u32(h, "attention.head_count_kv", 1);
     meta_arch_u32(h, "feed_forward_length", MFF);
@@ -1231,7 +1233,7 @@ static GGUFHeader *build_ds3_split(void) {
     meta_arch_u32(h, "expert_used_count", 1);
     meta_arch_u32(h, "expert_feed_forward_length", 16);
     meta_arch_u32(h, "expert_shared_count", 1);
-    meta_arch_u32(h, "leading_dense_block_count", 1);
+    meta_arch_u32(h, "leading_dense_block_count", MDS3_LAYERS);
     meta_arch_u32(h, "attention.q_lora_rank", MQL);
     meta_arch_u32(h, "attention.kv_lora_rank", MLR);
     meta_arch_u32(h, "attention.key_length", MLR + MRO);
@@ -1241,19 +1243,24 @@ static GGUFHeader *build_ds3_split(void) {
     meta_arch_u32(h, "rope.dimension_count", MRO);
     tensor_f32(h, "token_embd.weight", MD, MV);
     tensor_f32(h, "output_norm.weight", MD, 0);
-    tensor_f32(h, "blk.0.attn_norm.weight", MD, 0);
-    tensor_f32(h, "blk.0.ffn_norm.weight", MD, 0);
-    tensor_f32(h, "blk.0.attn_q_a.weight", MD, MQL);
-    tensor_f32(h, "blk.0.attn_q_a_norm.weight", MQL, 0);
-    tensor_f32(h, "blk.0.attn_q_b.weight", MQL, MH * (MNO + MRO));
-    tensor_f32(h, "blk.0.attn_kv_a_mqa.weight", MD, MLR + MRO);
-    tensor_f32(h, "blk.0.attn_kv_a_norm.weight", MLR, 0);
-    tensor_f32_3d(h, "blk.0.attn_k_b.weight", MNO, MLR, MH);
-    tensor_f32_3d(h, "blk.0.attn_v_b.weight", MLR, MVD, MH);
-    tensor_f32(h, "blk.0.attn_output.weight", MH * MVD, MD);
-    tensor_f32(h, "blk.0.ffn_gate.weight", MD, MFF);
-    tensor_f32(h, "blk.0.ffn_up.weight", MD, MFF);
-    tensor_f32(h, "blk.0.ffn_down.weight", MFF, MD);
+    for (int l = 0; l < MDS3_LAYERS; l++) {
+        char n[64];
+#define DS3_T(suffix) (snprintf(n, sizeof(n), "blk.%d." suffix, l), n)
+        tensor_f32(h, DS3_T("attn_norm.weight"), MD, 0);
+        tensor_f32(h, DS3_T("ffn_norm.weight"), MD, 0);
+        tensor_f32(h, DS3_T("attn_q_a.weight"), MD, MQL);
+        tensor_f32(h, DS3_T("attn_q_a_norm.weight"), MQL, 0);
+        tensor_f32(h, DS3_T("attn_q_b.weight"), MQL, MH * (MNO + MRO));
+        tensor_f32(h, DS3_T("attn_kv_a_mqa.weight"), MD, MLR + MRO);
+        tensor_f32(h, DS3_T("attn_kv_a_norm.weight"), MLR, 0);
+        tensor_f32_3d(h, DS3_T("attn_k_b.weight"), MNO, MLR, MH);
+        tensor_f32_3d(h, DS3_T("attn_v_b.weight"), MLR, MVD, MH);
+        tensor_f32(h, DS3_T("attn_output.weight"), MH * MVD, MD);
+        tensor_f32(h, DS3_T("ffn_gate.weight"), MD, MFF);
+        tensor_f32(h, DS3_T("ffn_up.weight"), MD, MFF);
+        tensor_f32(h, DS3_T("ffn_down.weight"), MFF, MD);
+#undef DS3_T
+    }
     /* Distinct values per tensor (tensor_f32's fill repeats every 11), so a
      * head or a row read from the wrong place changes the logits. */
     for (uint64_t i = 0; i < h->n_tensors; i++) {
@@ -1277,61 +1284,67 @@ static GGUFHeader *build_ds3_split(void) {
  * n_pos tokens 1, 2, ... */
 static void ref_ds3_forward(GGUFHeader *h, int n_pos, float *logits) {
     enum { MAXP = 4 };
-    static float cache[MAXP][MLR + MRO];
+    static float caches[MDS3_LAYERS][MAXP][MLR + MRO];
     float x[MD], xb[MD], qa[MQL], q[MH * (MNO + MRO)], o[MH * MVD], tmp[MD], ffa[MFF], ffb[MFF];
-    const float *k_b = tdata(h, "blk.0.attn_k_b.weight"), *v_b = tdata(h, "blk.0.attn_v_b.weight");
+    char n[64];
+#define DS3_W(suffix) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tdata(h, n))
     for (int pos = 0; pos < n_pos; pos++) {
         for (int i = 0; i < MD; i++) x[i] = tdata(h, "token_embd.weight")[(pos + 1) * MD + i];
-        ref_rmsnorm(xb, x, tdata(h, "blk.0.attn_norm.weight"), MD);
-        ref_matvec(qa, xb, tdata(h, "blk.0.attn_q_a.weight"), MD, MQL);
-        ref_rmsnorm(qa, qa, tdata(h, "blk.0.attn_q_a_norm.weight"), MQL);
-        ref_matvec(q, qa, tdata(h, "blk.0.attn_q_b.weight"), MQL, MH * (MNO + MRO));
-        ref_matvec(cache[pos], xb, tdata(h, "blk.0.attn_kv_a_mqa.weight"), MD, MLR + MRO);
-        ref_rmsnorm(cache[pos], cache[pos], tdata(h, "blk.0.attn_kv_a_norm.weight"), MLR);
-        for (int r = 0; r <= MH; r++) {      /* the heads' q_pe, then the shared k_pe */
-            float *v = r < MH ? q + r * (MNO + MRO) + MNO : cache[pos] + MLR;
-            for (int i = 0; i < MRO / 2; i++) {
-                float th = (float)pos / powf(10000.0f, (float)(2 * i) / (float)MRO);
-                float c = cosf(th), sn = sinf(th), a = v[2 * i], b = v[2 * i + 1];
-                v[2 * i] = a * c - b * sn;
-                v[2 * i + 1] = a * sn + b * c;
-            }
-        }
-        for (int hh = 0; hh < MH; hh++) {
-            const float *qh = q + hh * (MNO + MRO);
-            const float *kb = k_b + (size_t)hh * MLR * MNO, *vb = v_b + (size_t)hh * MVD * MLR;
-            float att[MAXP], mx = -1e30f, sum = 0.0f;
-            for (int t = 0; t <= pos; t++) {
-                float sc = 0.0f;
-                for (int d = 0; d < MNO; d++) {     /* k_nope[d] = sum_r k_b[r][d] c[r] */
-                    float kn = 0.0f;
-                    for (int r = 0; r < MLR; r++) kn += kb[r * MNO + d] * cache[t][r];
-                    sc += qh[d] * kn;
+        for (int l = 0; l < MDS3_LAYERS; l++) {
+            float (*cache)[MLR + MRO] = caches[l];
+            const float *k_b = DS3_W("attn_k_b.weight"), *v_b = DS3_W("attn_v_b.weight");
+            ref_rmsnorm(xb, x, DS3_W("attn_norm.weight"), MD);
+            ref_matvec(qa, xb, DS3_W("attn_q_a.weight"), MD, MQL);
+            ref_rmsnorm(qa, qa, DS3_W("attn_q_a_norm.weight"), MQL);
+            ref_matvec(q, qa, DS3_W("attn_q_b.weight"), MQL, MH * (MNO + MRO));
+            ref_matvec(cache[pos], xb, DS3_W("attn_kv_a_mqa.weight"), MD, MLR + MRO);
+            ref_rmsnorm(cache[pos], cache[pos], DS3_W("attn_kv_a_norm.weight"), MLR);
+            for (int r = 0; r <= MH; r++) {      /* the heads' q_pe, then the shared k_pe */
+                float *v = r < MH ? q + r * (MNO + MRO) + MNO : cache[pos] + MLR;
+                for (int i = 0; i < MRO / 2; i++) {
+                    float th = (float)pos / powf(10000.0f, (float)(2 * i) / (float)MRO);
+                    float c = cosf(th), sn = sinf(th), a = v[2 * i], b = v[2 * i + 1];
+                    v[2 * i] = a * c - b * sn;
+                    v[2 * i + 1] = a * sn + b * c;
                 }
-                for (int d = 0; d < MRO; d++) sc += qh[MNO + d] * cache[t][MLR + d];
-                att[t] = sc / sqrtf((float)(MNO + MRO));
-                if (att[t] > mx) mx = att[t];
             }
-            for (int t = 0; t <= pos; t++) { att[t] = expf(att[t] - mx); sum += att[t]; }
-            for (int d = 0; d < MVD; d++) {
-                float acc = 0.0f;
+            for (int hh = 0; hh < MH; hh++) {
+                const float *qh = q + hh * (MNO + MRO);
+                const float *kb = k_b + (size_t)hh * MLR * MNO, *vb = v_b + (size_t)hh * MVD * MLR;
+                float att[MAXP], mx = -1e30f, sum = 0.0f;
                 for (int t = 0; t <= pos; t++) {
-                    float vv = 0.0f;
-                    for (int r = 0; r < MLR; r++) vv += vb[d * MLR + r] * cache[t][r];
-                    acc += att[t] / sum * vv;
+                    float sc = 0.0f;
+                    for (int d = 0; d < MNO; d++) {     /* k_nope[d] = sum_r k_b[r][d] c[r] */
+                        float kn = 0.0f;
+                        for (int r = 0; r < MLR; r++) kn += kb[r * MNO + d] * cache[t][r];
+                        sc += qh[d] * kn;
+                    }
+                    for (int d = 0; d < MRO; d++) sc += qh[MNO + d] * cache[t][MLR + d];
+                    att[t] = sc / sqrtf((float)(MNO + MRO));
+                    if (att[t] > mx) mx = att[t];
                 }
-                o[hh * MVD + d] = acc;
+                for (int t = 0; t <= pos; t++) { att[t] = expf(att[t] - mx); sum += att[t]; }
+                for (int d = 0; d < MVD; d++) {
+                    float acc = 0.0f;
+                    for (int t = 0; t <= pos; t++) {
+                        float vv = 0.0f;
+                        for (int r = 0; r < MLR; r++) vv += vb[d * MLR + r] * cache[t][r];
+                        acc += att[t] / sum * vv;
+                    }
+                    o[hh * MVD + d] = acc;
+                }
             }
+            ref_matvec(tmp, o, DS3_W("attn_output.weight"), MH * MVD, MD);
+            for (int i = 0; i < MD; i++) x[i] += tmp[i];
+            ref_rmsnorm(xb, x, DS3_W("ffn_norm.weight"), MD);
+            ref_matvec(ffa, xb, DS3_W("ffn_gate.weight"), MD, MFF);
+            ref_matvec(ffb, xb, DS3_W("ffn_up.weight"), MD, MFF);
+            for (int i = 0; i < MFF; i++) ffa[i] = ffa[i] / (1.0f + expf(-ffa[i])) * ffb[i];
+            ref_matvec(tmp, ffa, DS3_W("ffn_down.weight"), MFF, MD);
+            for (int i = 0; i < MD; i++) x[i] += tmp[i];
         }
-        ref_matvec(tmp, o, tdata(h, "blk.0.attn_output.weight"), MH * MVD, MD);
-        for (int i = 0; i < MD; i++) x[i] += tmp[i];
-        ref_rmsnorm(xb, x, tdata(h, "blk.0.ffn_norm.weight"), MD);
-        ref_matvec(ffa, xb, tdata(h, "blk.0.ffn_gate.weight"), MD, MFF);
-        ref_matvec(ffb, xb, tdata(h, "blk.0.ffn_up.weight"), MD, MFF);
-        for (int i = 0; i < MFF; i++) ffa[i] = ffa[i] / (1.0f + expf(-ffa[i])) * ffb[i];
-        ref_matvec(tmp, ffa, tdata(h, "blk.0.ffn_down.weight"), MFF, MD);
-        for (int i = 0; i < MD; i++) x[i] += tmp[i];
     }
+#undef DS3_W
     ref_rmsnorm(xb, x, tdata(h, "output_norm.weight"), MD);
     for (int v = 0; v < MV; v++) {
         float acc = 0.0f;
@@ -1389,6 +1402,34 @@ static void test_deepseek3_split_mla_matches_reference(void) {
            (double)d3, (double)maxr);
     TEST_ASSERT(maxr > 0.0f && d1 < 1e-4f * maxr + 1e-6f, "token by token matches the reference");
     TEST_ASSERT(d3 < 1e-4f * maxr + 1e-6f, "a 3-row step on a pool matches the reference");
+    /* ROADMAP 3.3: the latent rows in the batch core's block pool (2-position
+     * blocks, out of order) give the contiguous cache's bits. */
+    KvPool pool;
+    KvPoolSpec ps = { 0, 4, 2, KV_TYPE_F32, NULL };
+    KvPoolShape shape = { 0, 0, 0 };
+    kv_pool_shape_for(&L.cfg, &L.mc, &ps, &shape);
+    static const int tab[4] = { 3, 0, 2, 1 };
+    RunState sp;
+    memset(&sp, 0, sizeof(sp));
+    TEST_ASSERT(kv_pool_create_shaped(&pool, &L.cfg, &ps, &shape) == TN_OK && !pool.v &&
+                    run_state_alloc_ex(&sp, &L.cfg, 8, true) == TN_OK &&
+                    mla_run_state_alloc_ex(&sp, &L.cfg, &L.mc, 8, 0) == TN_OK && !sp.mla_kv_cache,
+                "absorbed MLA state on a K-only block pool");
+    TEST_ASSERT(kv_pool_bytes_per_pos(&pool) == (size_t)kv_strategy_bytes_per_token(&L.cfg, &L.mc),
+                "the KV budget counts the pool's bytes per position");
+    kv_pool_attach(&pool, &sp, tab);
+    sw_init(&sp.sw, 8, 0);
+    float gp[3][MV];
+    TEST_ASSERT(transformer_forward_multi(toks, pos3, (RunState *[3]){ &sp, &sp, &sp }, 3, &L.cfg,
+                                          &L.w, &sb, &L.mc, tp, (float *)gp) == TN_OK &&
+                    memcmp(gp, got, sizeof(gp)) == 0,
+                "paged: a 3-row step gives the contiguous cache's bits");
+    memcpy(gp[0], transformer_forward(4, 3, &L.cfg, &L.w, &sp, &L.mc, NULL), sizeof(gp[0]));
+    memcpy(gp[1], transformer_forward(4, 3, &L.cfg, &L.w, &sm, &L.mc, NULL), sizeof(gp[1]));
+    TEST_ASSERT(memcmp(gp[0], gp[1], sizeof(gp[0])) == 0,
+                "paged: the next token, crossing a block, gives the same bits");
+    run_state_free_model(&sp, &L.cfg, &L.mc);
+    kv_pool_free(&pool);
     spec_batch_scratch_free(&sb);
     threadpool_destroy(tp);
     run_state_free_model(&s, &L.cfg, &L.mc);

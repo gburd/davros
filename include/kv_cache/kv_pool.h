@@ -58,6 +58,7 @@
 
 #include "core/config.h"
 #include "core/error.h"
+#include "core/moe_config.h"
 #include "core/run_state.h"
 #include "kv_cache/kv_key.h"
 #include "memory/file_backed.h"
@@ -148,6 +149,14 @@ TernaryError kv_pool_create(KvPool *p, const Config *cfg, const KvPoolSpec *spec
 /* The same, of the given shape (NULL: cfg's). */
 TernaryError kv_pool_create_shaped(KvPool *p, const Config *cfg, const KvPoolSpec *spec,
                                    const KvPoolShape *shape);
+
+/* The row shape a model's cache takes in the pool, as its attention code
+ * addresses it through kv_row(): cfg's layers and heads (spec and shape
+ * unchanged) unless mc keeps another. Absorbed MLA: one F32 [latent |
+ * rope key] row per layer and position, K only; split MLA: a head more
+ * than the model, whose K row holds the shared rope key; both F32. */
+void kv_pool_shape_for(const Config *cfg, const MoEConfig *mc, KvPoolSpec *spec,
+                       KvPoolShape *shape);
 void kv_pool_free(KvPool *p);
 
 /* Takes a free block (reference count 1, its pages committed), or -1 when

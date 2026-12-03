@@ -55,6 +55,11 @@ static TernaryError latent_cache_alloc(RunState *s, const MoEConfig *mc, int n_l
 
 TernaryError mla_run_state_alloc(RunState *s, const Config *cfg,
                                   const MoEConfig *mc, int max_seq_len) {
+    return mla_run_state_alloc_ex(s, cfg, mc, max_seq_len, 1);
+}
+
+TernaryError mla_run_state_alloc_ex(RunState *s, const Config *cfg, const MoEConfig *mc,
+                                    int max_seq_len, int with_kv) {
     if (!mc || !mc->has_mla) return TN_OK;   /* dense or non-MLA model — no-op */
 
     int n_layers = cfg->n_layers;
@@ -62,12 +67,15 @@ TernaryError mla_run_state_alloc(RunState *s, const Config *cfg,
 
     if (n_layers <= 0 || rope_dim <= 0 || max_seq_len <= 0) return TN_ERR_INVALID_WEIGHTS;
 
-    /* The split layout writes F32 K/V rows whatever --kv-type says, as
+    /* The caches, unless a paged slot keeps them in the batch core's pool.
+     * The split layout writes F32 K/V rows whatever --kv-type says, as
      * kv_strategy_bytes_per_token counts them. */
-    TernaryError e = mc->mla_absorbed ? latent_cache_alloc(s, mc, n_layers, max_seq_len)
-                                      : run_state_kv_f32(s, cfg);
-    if (e == TN_OK && !mc->mla_absorbed)
-        e = k_rope_cache_alloc(s, n_layers, rope_dim, max_seq_len);
+    TernaryError e = TN_OK;
+    if (with_kv && mc->mla_absorbed) e = latent_cache_alloc(s, mc, n_layers, max_seq_len);
+    else if (with_kv) {
+        e = run_state_kv_f32(s, cfg);
+        if (e == TN_OK) e = k_rope_cache_alloc(s, n_layers, rope_dim, max_seq_len);
+    }
     if (e != TN_OK) return e;
 
     /* Allocate and fill MLA RoPE frequency table.

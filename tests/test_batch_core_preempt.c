@@ -444,6 +444,11 @@ int main(void) {
                     "estimate on a recurrent model is refused with the reason");
         TEST_ASSERT(batch_core_admission_refusal(&M.moe_config, &o) == NULL,
                     "estimate on a paged model is accepted");
+        MoEConfig mla;
+        memset(&mla, 0, sizeof(mla));
+        mla.has_mla = 1;
+        TEST_ASSERT(batch_core_paged(&mla, &o) && batch_core_admission_refusal(&mla, &o) == NULL,
+                    "MLA pages its KV, so estimate is accepted (ROADMAP 3.3)");
         o.admission = BATCH_CORE_ADMIT_RESERVE;
         TEST_ASSERT(batch_core_admission_refusal(&ssm, &o) == NULL,
                     "reserve on a recurrent model is accepted");

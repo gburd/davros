@@ -129,20 +129,46 @@ typedef struct {
     float iscale;
 } MlaDims;
 
+/* The split layout's rows at (layer, kv_h, physical position p): k_nope
+ * and v in the generic K/V cache, the shared rope key in k_rope_cache.
+ * Paged (s->kv_table, ROADMAP 3.3), the pool keeps one head more than the
+ * model (n_kv_h + 1), and the rope key is that extra head's K row; the
+ * pool's rows are kv_row_floats wide (kv_pool_shape_for). */
+static float *mla_k_row(const RunState *s, int layer, int kv_h, int p, const MlaDims *d) {
+    if (!s->kv_table)
+        return s->key_cache + KV_CACHE_IDX(layer, kv_h, p, 0, d->n_kv_h, s->max_seq_len, d->head_dim);
+    return s->key_cache + kv_row(s, layer, kv_h, p, d->n_kv_h + 1) * (size_t)s->kv_row_floats;
+}
+
+static float *mla_v_row(const RunState *s, int layer, int kv_h, int p, const MlaDims *d) {
+    if (!s->kv_table)
+        return s->value_cache + KV_CACHE_IDX(layer, kv_h, p, 0, d->n_kv_h, s->max_seq_len, d->head_dim);
+    return s->value_cache + kv_row(s, layer, kv_h, p, d->n_kv_h + 1) * (size_t)s->kv_row_floats;
+}
+
+static float *mla_rope_row(const RunState *s, int layer, int p, const MlaDims *d) {
+    if (!s->kv_table) return s->k_rope_cache[layer] + (size_t)p * d->rope;
+    return mla_k_row(s, layer, d->n_kv_h, p, d);
+}
+
+/* The absorbed layout's [latent | rope key] row at (layer, physical
+ * position p): mla_kv_cache, or paged the K row of the pool's one head. */
+static float *mla_latent_row(const RunState *s, int layer, int p, int row_w) {
+    if (!s->kv_table) return s->mla_kv_cache + ((size_t)layer * s->max_seq_len + p) * row_w;
+    return s->key_cache + kv_row(s, layer, 0, p, 1) * (size_t)s->kv_row_floats;
+}
+
 /* q . K scores of one head for query position pos over its valid_ctx
  * positions: att[t] = (q_nope . k_nope[t] + q_rope . k_rope[t]) * iscale.
  * The single-token and the rows path both call this (and mla_head_values),
  * so a row gets the same bits whichever path computes it. */
 static void mla_head_scores(float *att, const float *q_h, const RunState *s, int layer,
                             int kv_h, int pos, int valid_ctx, const MlaDims *d) {
-    const int max_seq = s->max_seq_len;
     for (int t = 0; t < valid_ctx; t++) {
         int hist     = (pos >= valid_ctx) ? (pos - valid_ctx + 1 + t) : t;
         int mapped_t = sw_map_position(&s->sw, hist);
-        size_t k_off = KV_CACHE_IDX(layer, kv_h, mapped_t, 0, d->n_kv_h, max_seq, d->head_dim);
-        float score  = tn_vec_dot(q_h, &s->key_cache[k_off], d->nope);
-        score += tn_vec_dot(q_h + d->nope, &s->k_rope_cache[layer][(size_t)mapped_t * d->rope],
-                            d->rope);
+        float score  = tn_vec_dot(q_h, mla_k_row(s, layer, kv_h, mapped_t, d), d->nope);
+        score += tn_vec_dot(q_h + d->nope, mla_rope_row(s, layer, mapped_t, d), d->rope);
         att[t] = score * d->iscale;
     }
 }
@@ -150,13 +176,11 @@ static void mla_head_scores(float *att, const float *q_h, const RunState *s, int
 /* out_h += sum_t att[t] * V[t] over the same positions (out_h zeroed by the caller). */
 static void mla_head_values(float *out_h, const float *att, const RunState *s, int layer,
                             int kv_h, int pos, int valid_ctx, const MlaDims *d) {
-    const int max_seq = s->max_seq_len;
     for (int t = 0; t < valid_ctx; t++) {
         int hist     = (pos >= valid_ctx) ? (pos - valid_ctx + 1 + t) : t;
         int mapped_t = sw_map_position(&s->sw, hist);
-        size_t v_off = KV_CACHE_IDX(layer, kv_h, mapped_t, 0, d->n_kv_h, max_seq, d->head_dim);
         float  a     = att[t];
-        const float *v_vec = &s->value_cache[v_off];
+        const float *v_vec = mla_v_row(s, layer, kv_h, mapped_t, d);
         for (int i = 0; i < d->v_dim; i++) out_h[i] += a * v_vec[i];
     }
 }
@@ -215,6 +239,7 @@ void mla_attention_forward(RunState *s, const TransformerWeights *w,
     const int q_rows   = n_heads * (nope + rope);  /* 3072 */
     const int kva_rows = lora + rope;               /*  576 */
     const int kvb_rows = n_kv_h * (nope + v_dim);  /* 4096 */
+    const MlaDims dims = { nope, rope, v_dim, n_kv_h, head_dim, iscale };
 
     /* Dispatch to float32 or ternary matmul */
     const bool is_float = !w->layers_are_ternary;
@@ -274,10 +299,8 @@ void mla_attention_forward(RunState *s, const TransformerWeights *w,
     for (int kv_h = 0; kv_h < n_kv_h; kv_h++) {
         float *k_nope_src = s->hb + kv_h * (nope + v_dim);
         float *v_src      = k_nope_src + nope;
-        size_t k_off = KV_CACHE_IDX(layer, kv_h, mapped_pos, 0, n_kv_h, max_seq, head_dim);
-        size_t v_off = KV_CACHE_IDX(layer, kv_h, mapped_pos, 0, n_kv_h, max_seq, head_dim);
-        memcpy(&s->key_cache[k_off],   k_nope_src, (size_t)nope  * sizeof(float));
-        memcpy(&s->value_cache[v_off], v_src,       (size_t)v_dim * sizeof(float));
+        memcpy(mla_k_row(s, layer, kv_h, mapped_pos, &dims), k_nope_src, (size_t)nope * sizeof(float));
+        memcpy(mla_v_row(s, layer, kv_h, mapped_pos, &dims), v_src, (size_t)v_dim * sizeof(float));
     }
     if (t_step) {
         tn_step_timing_add(TN_STEP_10_KV_CACHE_WRITE,
@@ -316,7 +339,7 @@ void mla_attention_forward(RunState *s, const TransformerWeights *w,
 
     /* Step 6: Store k_rope_cur to k_rope_cache */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    memcpy(&s->k_rope_cache[layer][mapped_pos * rope], k_rope_cur, (size_t)rope * sizeof(float));
+    memcpy(mla_rope_row(s, layer, mapped_pos, &dims), k_rope_cur, (size_t)rope * sizeof(float));
     if (t_step) {
         tn_step_timing_add(TN_STEP_10_KV_CACHE_WRITE,
                            tn_step_timing_now_ns() - t_step);
@@ -327,7 +350,6 @@ void mla_attention_forward(RunState *s, const TransformerWeights *w,
     int valid_ctx = sw_valid_count(&s->sw, pos);
 
     memset(s->xb2, 0, (size_t)(n_heads * v_dim) * sizeof(float));
-    const MlaDims dims = { nope, rope, v_dim, n_kv_h, head_dim, iscale };
 
     for (int h = 0; h < n_heads; h++) {
         float *q_nope_h   = q_full + h * (nope + rope);
@@ -459,12 +481,12 @@ TernaryError mla_attention_forward_rows(RunState *const *states, const int *pos_
     const int kvb_rows = n_kv_h * (nope + v_dim);
     const int out_w    = n_heads * v_dim;
 
-    /* Every row's state needs the MLA caches (mla_run_state_alloc) and an F32
-     * generic cache addressed by KV_CACHE_IDX: no block table, no --kv-type. */
+    /* Every row's state needs the MLA caches (mla_run_state_alloc, or the
+     * batch core's pool: kv_table) as F32 rows, no --kv-type. */
     for (int k = 0; k < n_tokens; k++) {
         const RunState *s = states[k];
-        if (!s->k_rope_cache || !s->mla_rope_freq || !s->key_cache || !s->value_cache ||
-            s->kv_table || s->kv_type != KV_TYPE_F32)
+        if ((!s->kv_table && !s->k_rope_cache) || !s->mla_rope_freq || !s->key_cache ||
+            !s->value_cache || s->kv_type != KV_TYPE_F32)
             return TN_ERR_UNSUPPORTED;
     }
     float iscale;
@@ -548,12 +570,13 @@ TernaryError mla_attention_forward_rows(RunState *const *states, const int *pos_
         const float *kv_k = kvb + (size_t)k * kvb_rows;
         for (int kv_h = 0; kv_h < n_kv_h; kv_h++) {
             const float *k_nope_src = kv_k + (size_t)kv_h * (nope + v_dim);
-            size_t off = KV_CACHE_IDX(layer, kv_h, mapped_pos, 0, n_kv_h, s->max_seq_len, head_dim);
-            memcpy(&s->key_cache[off],   k_nope_src,        (size_t)nope  * sizeof(float));
-            memcpy(&s->value_cache[off], k_nope_src + nope, (size_t)v_dim * sizeof(float));
+            memcpy(mla_k_row(s, layer, kv_h, mapped_pos, &dims), k_nope_src,
+                   (size_t)nope * sizeof(float));
+            memcpy(mla_v_row(s, layer, kv_h, mapped_pos, &dims), k_nope_src + nope,
+                   (size_t)v_dim * sizeof(float));
         }
-        memcpy(&s->k_rope_cache[layer][(size_t)mapped_pos * rope],
-               kva + (size_t)k * kva_rows + lora, (size_t)rope * sizeof(float));
+        memcpy(mla_rope_row(s, layer, mapped_pos, &dims), kva + (size_t)k * kva_rows + lora,
+               (size_t)rope * sizeof(float));
         sw_advance(&s->sw);   /* kept for parity; see attention_forward_rows()'s comment */
     }
     if (t_step) tn_step_timing_add(TN_STEP_10_KV_CACHE_WRITE, tn_step_timing_now_ns() - t_step);
@@ -640,12 +663,11 @@ static void mla_absorbed_items(void *arg, int thread_id, int start, int end) {
         const RunState *s = a->states[k];
         const int pos = a->pos_arr[k], valid = sw_valid_count(&s->sw, pos);
         const float *q_h = a->q + ((size_t)k * a->n_heads + h) * (size_t)qw;
-        const float *cache = s->mla_kv_cache + (size_t)a->layer * (size_t)s->max_seq_len * row_w;
         tn_dense_matmul_dispatch(q_abs, q_h, a->k_b + (size_t)h * a->k_b_head, a->k_b_type,
                                  a->nope, a->lora, NULL);
         for (int t = 0; t < valid; t++) {
             const int hist = pos >= valid ? pos - valid + 1 + t : t;
-            const float *r = cache + (size_t)sw_map_position(&s->sw, hist) * row_w;
+            const float *r = mla_latent_row(s, a->layer, sw_map_position(&s->sw, hist), row_w);
             att[t] = (tn_vec_dot(q_abs, r, a->lora) + tn_vec_dot(q_h + a->nope, r + a->lora,
                                                                  a->rope)) * a->scale;
         }
@@ -653,7 +675,8 @@ static void mla_absorbed_items(void *arg, int thread_id, int start, int end) {
         memset(lat, 0, (size_t)a->lora * sizeof(float));
         for (int t = 0; t < valid; t++) {
             const int hist = pos >= valid ? pos - valid + 1 + t : t;
-            tn_vec_saxpy(lat, att[t], cache + (size_t)sw_map_position(&s->sw, hist) * row_w,
+            tn_vec_saxpy(lat, att[t], mla_latent_row(s, a->layer, sw_map_position(&s->sw, hist),
+                                                     row_w),
                          a->lora);
         }
         tn_dense_matmul_dispatch(a->out + ((size_t)k * a->n_heads + h) * (size_t)a->v_dim, lat,
@@ -707,7 +730,7 @@ static void mla_absorbed_write(RunState *const *states, const int *pos_arr, floa
                             pos_arr[k], cfg->rope_freq_scale, cfg->rope_yarn_ext_factor,
                             cfg->rope_yarn_attn_factor, corr);
         const int mapped = sw_map_position(&s->sw, pos_arr[k]);
-        memcpy(s->mla_kv_cache + ((size_t)layer * s->max_seq_len + mapped) * row_w, kv_k,
+        memcpy(mla_latent_row(s, layer, mapped, row_w), kv_k,
                (size_t)row_w * sizeof(float));
         sw_advance(&s->sw);   /* kept for parity with the legacy path */
     }
@@ -732,7 +755,9 @@ static TernaryError mla_absorbed_forward_rows(RunState *const *states, const int
     const int q_rows = n_heads * (nope + rope), kva_rows = lora + rope, out_w = n_heads * v_dim;
     const int ql = mc->q_lora_rank > 0 ? mc->q_lora_rank : 0;
     for (int k = 0; k < n_tokens; k++)
-        if (!states[k]->mla_kv_cache || !states[k]->mla_rope_freq) return TN_ERR_UNSUPPORTED;
+        if ((!states[k]->mla_kv_cache && !(states[k]->kv_table && states[k]->key_cache)) ||
+            !states[k]->mla_rope_freq)
+            return TN_ERR_UNSUPPORTED;
 
     /* Scratch: [rows][kva | q_lora | q | out] floats. */
     const size_t nt = (size_t)n_tokens;

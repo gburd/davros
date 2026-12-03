@@ -167,6 +167,7 @@ typedef struct {
   const int *kv_table;
   int    kv_block_shift;
   size_t kv_rows_per_block;
+  int    kv_row_floats;   /* paged F32: floats per pool row (KvPool.head_dim) */
   /* MoE FFN scratch (moe_ffn.c), grown on first use rather than sized at
    * allocation: run_state_alloc() has no MoEConfig, and the decoded-expert
    * matrix (dim x expert_hidden_dim floats, 11.5 MB on DeepSeek-V2-Lite) is
@@ -279,6 +280,10 @@ void run_state_kv_prefetch_layer(const RunState *s, const Config *cfg, int layer
  */
 TernaryError mla_run_state_alloc(RunState *s, const Config *cfg,
                                   const MoEConfig *mc, int max_seq_len);
+/* The same; with_kv 0 allocates the rope table only (a paged slot: its
+ * caches are the batch core's pool, kv_pool_attach). */
+TernaryError mla_run_state_alloc_ex(RunState *s, const Config *cfg, const MoEConfig *mc,
+                                    int max_seq_len, int with_kv);
 
 /**
  * Free k_rope_cache per-layer buffers.

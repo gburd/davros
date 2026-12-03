@@ -78,6 +78,23 @@ TernaryError kv_pool_create(KvPool *p, const Config *cfg, const KvPoolSpec *spec
     return kv_pool_create_shaped(p, cfg, spec, NULL);
 }
 
+void kv_pool_shape_for(const Config *cfg, const MoEConfig *mc, KvPoolSpec *spec,
+                       KvPoolShape *shape) {
+    if (!mc || !mc->has_mla) return;
+    spec->kv_type = KV_TYPE_F32;
+    if (mc->mla_absorbed) {
+        spec->head_dim = mc->kv_lora_rank + mc->qk_rope_head_dim;
+        shape->n_kv_heads = 1;
+        shape->k_only = 1;
+    } else {
+        /* The rope key takes a K/V row (mla_rope_row): rows of dim / n_heads
+         * floats, or of the rope key's width when it is wider. */
+        const int hd = config_head_dim(cfg);
+        spec->head_dim = mc->qk_rope_head_dim > hd ? mc->qk_rope_head_dim : hd;
+        shape->n_kv_heads = cfg->n_kv_heads + 1;
+    }
+}
+
 TernaryError kv_pool_create_shaped(KvPool *p, const Config *cfg, const KvPoolSpec *spec,
                                    const KvPoolShape *shape) {
     memset(p, 0, sizeof(*p));
@@ -461,6 +478,7 @@ void kv_pool_attach(const KvPool *p, RunState *s, const int *table) {
     s->kv_table = table;
     s->kv_block_shift = p->block_shift;
     s->kv_rows_per_block = p->rows_per_block;
+    s->kv_row_floats = p->head_dim;
 }
 
 int kv_pool_each_block(const KvPool *p, KvPoolBlockFn fn, void *ud) {

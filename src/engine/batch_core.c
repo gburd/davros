@@ -183,12 +183,11 @@ int batch_core_supported(const TransformerWeights *w, const MoEConfig *mc) {
     return transformer_forward_multi_supported(w, mc);
 }
 
-/* Paged KV: device parts keep their own KV; MLA and the recurrent models
- * keep contiguous slots (their caches have their own layouts, and a
- * recurrent state cannot be recomputed from a prefix of blocks). */
+/* Paged KV: device parts keep their own KV; the recurrent models keep
+ * contiguous slots (a recurrent state cannot be recomputed from a prefix
+ * of blocks). MLA pages its own row shapes (kv_pool_shape_for). */
 int batch_core_paged(const MoEConfig *mc, const BatchCoreOptions *opt) {
-    return opt && opt->kv_block_size >= 0 && !opt->n_parts && !(mc && mc->has_mla) &&
-           !moe_is_recurrent(mc);
+    return opt && opt->kv_block_size >= 0 && !opt->n_parts && !moe_is_recurrent(mc);
 }
 
 /* ── Output ───────────────────────────────────────────────────────────── */
@@ -277,8 +276,6 @@ const char *batch_core_admission_refusal(const MoEConfig *mc, const BatchCoreOpt
         return NULL;
     if (opt->n_parts) return "--admission estimate: --device parts keep their own KV and cannot be "
                              "preempted; use --admission reserve";
-    if (mc && mc->has_mla) return "--admission estimate: MLA models keep contiguous KV per request "
-                                  "and cannot be preempted; use --admission reserve";
     if (moe_is_recurrent(mc)) return "--admission estimate: recurrent models (Qwen3.5, Mamba, "
                                      "Nemotron-H) keep their state per request and cannot be "
                                      "preempted; use --admission reserve";
@@ -1932,7 +1929,9 @@ static TernaryError pool_create(BatchCore *bc, int max_seq) {
     int wide = bc->mc && bc->mc->has_qk_norm;
     KvPoolSpec ps = { wide ? bc->mc->attn_head_dim : 0, (int)n_blocks, bs,
                       wide ? KV_TYPE_F32 : kv_strategy_kv_type(), kv_strategy_offload_dir() };
-    return kv_pool_create(&bc->pool, bc->cfg, &ps);
+    KvPoolShape shape = { 0, 0, 0 };
+    kv_pool_shape_for(bc->cfg, bc->mc, &ps, &shape);
+    return kv_pool_create_shaped(&bc->pool, bc->cfg, &ps, &shape);
 }
 
 /* Paged: slot sl's RunState without KV of its own, reading the pool
@@ -1945,6 +1944,7 @@ static TernaryError slot_attach(BatchCore *bc, Slot *sl, int max_seq) {
     if (!sl->table || !sl->bhash) return TN_ERR_OOM;
     TernaryError e = run_state_alloc_ex(sl->s, bc->cfg, max_seq, true);
     if (e == TN_OK) e = qwen3moe_run_state_alloc_ex(sl->s, bc->cfg, bc->mc, max_seq, 0);
+    if (e == TN_OK) e = mla_run_state_alloc_ex(sl->s, bc->cfg, bc->mc, max_seq, 0);
     if (e != TN_OK) return e;
     kv_pool_attach(&bc->pool, sl->s, sl->table);
     return TN_OK;
