@@ -62,8 +62,12 @@ TernaryError mla_run_state_alloc(RunState *s, const Config *cfg,
 
     if (n_layers <= 0 || rope_dim <= 0 || max_seq_len <= 0) return TN_ERR_INVALID_WEIGHTS;
 
+    /* The split layout writes F32 K/V rows whatever --kv-type says, as
+     * kv_strategy_bytes_per_token counts them. */
     TernaryError e = mc->mla_absorbed ? latent_cache_alloc(s, mc, n_layers, max_seq_len)
-                                      : k_rope_cache_alloc(s, n_layers, rope_dim, max_seq_len);
+                                      : run_state_kv_f32(s, cfg);
+    if (e == TN_OK && !mc->mla_absorbed)
+        e = k_rope_cache_alloc(s, n_layers, rope_dim, max_seq_len);
     if (e != TN_OK) return e;
 
     /* Allocate and fill MLA RoPE frequency table.

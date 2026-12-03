@@ -43,6 +43,50 @@ static TernaryError kv_offload_carve(RunState *s, const char *dir, const size_t 
   return TN_OK;
 }
 
+/* The F32 generic K/V cache of kv_cache_size floats each, in RAM or carved
+ * out of a --kv-offload mapping. Frees nothing on failure. */
+static TernaryError kv_alloc_f32(RunState *s, size_t kv_cache_size, const char *offload_dir) {
+  size_t kv_bytes;
+  if (tn_size_mul_overflow(kv_cache_size, sizeof(float), &kv_bytes) ||
+      (!offload_dir && tn_alloc_too_large(kv_cache_size, sizeof(float))))
+    return TN_ERR_OOM;
+  if (offload_dir) {
+    size_t sz[2] = { kv_bytes, kv_bytes };
+    void *pp[2] = { NULL, NULL };
+    TernaryError e = kv_offload_carve(s, offload_dir, sz, pp, 2);
+    if (e != TN_OK) return e;
+    s->key_cache = (float *)pp[0];
+    s->value_cache = (float *)pp[1];
+  } else {
+    s->key_cache = (float *)tn_aligned_calloc(kv_cache_size, sizeof(float), TN_SIMD_ALIGN);
+    s->value_cache = (float *)tn_aligned_calloc(kv_cache_size, sizeof(float), TN_SIMD_ALIGN);
+  }
+  return s->key_cache && s->value_cache ? TN_OK : TN_ERR_OOM;
+}
+
+TernaryError run_state_kv_f32(RunState *s, const Config *cfg) {
+  if (s->kv_type == KV_TYPE_F32 || s->kv_table) return TN_OK;
+  if (s->kv_offload_base) {
+    FileBacked fb = { s->kv_offload_base, s->kv_offload_bytes };
+    file_backed_free(&fb);
+    s->kv_offload_base = NULL;
+  } else {
+    tn_aligned_free(s->key_cache_q);
+    tn_aligned_free(s->value_cache_q);
+    tn_aligned_free(s->key_scale);
+    tn_aligned_free(s->value_scale);
+  }
+  s->key_cache_q = s->value_cache_q = NULL;
+  s->key_scale = s->value_scale = NULL;
+  s->kv_type = KV_TYPE_F32;
+  s->kv_row_bytes = s->kv_row_scales = 0;
+  size_t kv_cache_size;
+  if (tn_size_mul4((size_t)cfg->n_layers, (size_t)cfg->n_kv_heads, (size_t)s->max_seq_len,
+                   (size_t)config_head_dim(cfg), &kv_cache_size))
+    return TN_ERR_OOM;
+  return kv_alloc_f32(s, kv_cache_size, kv_strategy_offload_dir());
+}
+
 TernaryError run_state_alloc(RunState *s, const Config *cfg, int max_seq_len) {
   return run_state_alloc_ex(s, cfg, max_seq_len, false);
 }
@@ -145,30 +189,8 @@ TernaryError run_state_alloc_ex(RunState *s, const Config *cfg, int max_seq_len,
         return TN_ERR_OOM;
       }
     } else {
-      size_t kv_bytes;
-      if (tn_size_mul_overflow(kv_cache_size, sizeof(float), &kv_bytes) ||
-          (!offload_dir && tn_alloc_too_large(kv_cache_size, sizeof(float)))) {
-        run_state_free(s);
-        return TN_ERR_OOM;
-      }
-      if (offload_dir) {
-        size_t sz[2] = { kv_bytes, kv_bytes };
-        void *pp[2] = { NULL, NULL };
-        TernaryError e = kv_offload_carve(s, offload_dir, sz, pp, 2);
-        if (e != TN_OK) { run_state_free(s); return e; }
-        s->key_cache = (float *)pp[0];
-        s->value_cache = (float *)pp[1];
-      } else {
-        s->key_cache =
-            (float *)tn_aligned_calloc(kv_cache_size, sizeof(float), TN_SIMD_ALIGN);
-        s->value_cache =
-            (float *)tn_aligned_calloc(kv_cache_size, sizeof(float), TN_SIMD_ALIGN);
-      }
-
-      if (!s->key_cache || !s->value_cache) {
-        run_state_free(s);
-        return TN_ERR_OOM;
-      }
+      TernaryError e = kv_alloc_f32(s, kv_cache_size, offload_dir);
+      if (e != TN_OK) { run_state_free(s); return e; }
     }
   }
 

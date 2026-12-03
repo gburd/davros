@@ -701,6 +701,41 @@ static void test_mla_batch_matches_sequential(void) {
     free_mla_ternary_model(&w, &mc);
 }
 
+/* The split MLA layout under --kv-type i8 (2026-12-03): its forward writes
+ * F32 rows through key_cache, so the state keeps an F32 cache whatever
+ * --kv-type says, as kv_strategy_bytes_per_token counts it. A quantized
+ * generic cache left key_cache NULL, and the first forward crashed. The
+ * logits equal an F32 state's. */
+static void test_mla_split_kv_type_i8(void) {
+    tn_simd_init();
+    Config cfg;
+    TransformerWeights w;
+    MoEConfig mc;
+    build_mla_ternary_model(&cfg, &w, &mc);
+    const int tokens[3] = {1, 4, 2};
+    float want[3][M_VOCAB], got[3][M_VOCAB];
+    for (int pass = 0; pass < 2; pass++) {
+        KVStrategyOptions ko;
+        memset(&ko, 0, sizeof(ko));
+        ko.kv_type = pass ? KV_TYPE_I8 : KV_TYPE_F32;
+        kv_strategy_set_options(&ko);
+        RunState s;
+        TEST_ASSERT(run_state_alloc_model(&s, &cfg, &mc, cfg.seq_len) == TN_OK,
+                    "split MLA state");
+        TEST_ASSERT(s.key_cache && s.value_cache && s.kv_type == KV_TYPE_F32,
+                    "split MLA keeps an F32 cache whatever --kv-type says");
+        sw_init(&s.sw, cfg.seq_len, 0);
+        for (int k = 0; k < 3 && s.key_cache; k++)
+            memcpy(pass ? got[k] : want[k],
+                   transformer_forward(tokens[k], k, &cfg, &w, &s, &mc, NULL),
+                   M_VOCAB * sizeof(float));
+        run_state_free_model(&s, &cfg, &mc);
+    }
+    TEST_ASSERT(memcmp(want, got, sizeof(want)) == 0, "--kv-type i8 gives the F32 logits");
+    kv_strategy_set_options(NULL);
+    free_mla_ternary_model(&w, &mc);
+}
+
 /* MLA rows from several sequences in one step (2026-11-17, ROADMAP 3.1):
  * A and B decode one row each on their own histories while C prefills two
  * tokens in the same step. Against each sequence's own sequential forward
@@ -1302,6 +1337,7 @@ int main(void) {
     RUN_TEST(test_paged_matches_contiguous);
     RUN_TEST(test_paged_matches_contiguous_i8);
     RUN_TEST(test_mla_batch_matches_sequential);
+    RUN_TEST(test_mla_split_kv_type_i8);
     RUN_TEST(test_mla_multi_matches_sequential);
     RUN_TEST(test_qwen3moe_batch_matches_sequential);
     RUN_TEST(test_qwen3moe_multi_matches_sequential);

@@ -229,6 +229,12 @@ TernaryError run_state_alloc(RunState *s, const Config *cfg, int max_seq_len);
 TernaryError run_state_alloc_ex(RunState *s, const Config *cfg, int max_seq_len,
                                  bool skip_kv_cache);
 
+/* Gives s an F32 generic K/V cache in place of a --kv-type i8/i4 one, for
+ * a layout whose forward writes F32 rows through key_cache (split MLA).
+ * A no-op on an F32 cache, no cache, or a paged state. On failure the
+ * caller frees s (run_state_free). */
+TernaryError run_state_kv_f32(RunState *s, const Config *cfg);
+
 /**
  * Free all RunState buffers.
  */
