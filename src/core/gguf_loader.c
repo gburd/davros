@@ -2844,7 +2844,19 @@ static TernaryError enc_decision_load(const GGUFHeader *hdr, GGUFWeightStore *st
             return TN_ERR_INVALID_CONFIG;
         }
         snprintf(d->temp_name[d->n_temps], sizeof(d->temp_name[0]), "%s", m->key + pl);
-        d->temp[d->n_temps++] = t;
+        /* laya mode (a file from tools/convert_laya.sh, which writes
+         * max_len): laya confines every fitted temperature to [0.5, 5]
+         * (common.py clamp_temperature, TEMP_MIN and TEMP_MAX), so answer
+         * as laya-serve does. llama.cpp uses the fitted value as is. */
+        const float lo = 0.5f, hi = 5.0f;
+        float used = t;
+        if (d->max_len > 0 && (t < lo || t > hi)) {
+            used = t < lo ? lo : hi;
+            fprintf(stderr, "[gguf_loader] decision temperature %s %g outside laya's "
+                    "[%g, %g]; using %g, as laya does\n", m->key + pl, (double)t,
+                    (double)lo, (double)hi, (double)used);
+        }
+        d->temp[d->n_temps++] = used;
     }
     TernaryError e;
     for (int i = 0; i < n_dec; i++) {

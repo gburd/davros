@@ -3233,6 +3233,28 @@ static void test_modern_bert_matches_reference(void) {
     TEST_ASSERT(load(h, &L) == TN_ERR_INVALID_WEIGHTS, "two token_types rows refused");
     unload(&L, h);
 
+    /* Step 3b: fitted temperatures. A laya file (decision.max_len, from
+     * convert_laya.sh) clamps them to laya's [0.5, 5]; without max_len
+     * they stay as fitted, as llama.cpp uses them. */
+    for (int laya = 0; laya < 2; laya++) {
+        h = build_modern(1);
+        meta_f32(h, "decision.temperature.choice.11", 0.1006f);
+        meta_f32(h, "decision.temperature.score", 7.5f);
+        meta_f32(h, "decision.temperature.noul", 1.25f);
+        if (laya) meta_arch_u32(h, "decision.max_len", 512);
+        le = load(h, &L);
+        const EncDecisionHead *dh = le == TN_OK && L.w.enc ? L.w.enc->decision : NULL;
+        TEST_ASSERT(dh && dh->n_temps == 3, "decision temperatures load");
+        if (dh && dh->n_temps == 3) {
+            const float want[2][3] = { { 0.1006f, 7.5f, 1.25f }, { 0.5f, 5.0f, 1.25f } };
+            int same = 1;
+            for (int i = 0; i < 3; i++) same &= dh->temp[i] == want[laya][i];
+            TEST_ASSERT(same, laya ? "laya file: temperatures clamped to [0.5, 5]"
+                                   : "no max_len: temperatures as fitted");
+        }
+        unload(&L, h);
+    }
+
     /* Step 4: the mistakes of a hand-converted fine-tune are refused with
      * a message naming the cause: no decision.block_count (the head read
      * as an encoder block), or a fused QKV missing in a head block. */

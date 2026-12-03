@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-03: laya files clamp their fitted temperatures to [0.5, 5] (wip/w8-api8b, row 3-43)
+
+- What: `enc_decision_load()` confines each `decision.temperature.*` to [0.5, 5] when the file
+  has `decision.max_len` (written only by tools/convert_laya.sh) and logs each value it changes.
+- Why: review w8-api8-1 finding 4. laya 0.4.15's Agent clamps every fitted temperature
+  (common.py clamp_temperature, TEMP_MIN 0.5, TEMP_MAX 5.0, agent.py:722); llama.cpp
+  (server-decision.cpp) refuses only `<= 0`. typed-decisions' choice.11 is 0.1006, so davros's
+  probabilities for 11+ option questions sat 0.11 (40 options) and 0.34 (12 options) from laya's.
+  davros follows laya for a laya-mode file and llama.cpp otherwise, the same split as max_len.
+- Verified: test_gguf_loader_checks 248/248 (planted, clamp off: the laya-file check fails);
+  the reviewer's somax2.py on arnold against laya 0.4.15 fp32, typed-decisions F32: 40 options
+  8.5e-8, 12 options 1.5e-7 (0.109 and 0.340 before).
+
 ### 2026-12-03: old Gemma 1 GGUFs read with today's converter metadata (wip/w8-api8b, row 3-46)
 
 - What: for `general.architecture` "gemma", `tokenizer_load_from_gguf()` types `<start_of_turn>` and
