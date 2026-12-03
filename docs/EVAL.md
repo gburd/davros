@@ -105,6 +105,7 @@ lowest, rounded up to two digits:
 | DeepSeek-V2-Lite-Chat Q4_K_S | 0.0132 / 1.015 | 0.04 / 3.1 |
 | GPT-OSS-20B MXFP4 | 0.0066 / 0.166 | 0.02 / 0.5 |
 | Qwen3-30B-A3B Q4_K_M | 0.0093 / 0.469 | 0.028 / 1.41 |
+| Phi-2, SmolLM3-3B, Qwen3.5-0.8B, StarCoder2-3B, OLMo-2-1B, Gemma-1.1-2B, Falcon-7B, Granite-3.3-2B, Granite-4.0-H-Micro, Falcon-H1-0.5B (Q8_0) | 0 (no Q8_0 repack on x86) | 0.01 / 0.1 |
 
 (`-`: the fixture predates the noise-floor field.) What davros measures against each, and the
 one that failed on one host at an older base (Qwen3-30B-A3B on floki), is in
@@ -200,6 +201,7 @@ The format (`"format": "davros-logprob-vectors/1"`):
 | `reference` | the engine and build the vectors came from |
 | `vocab`, `ctx`, `top_k` | the vocabulary size (a model with another is refused), the reference's context size, the alternatives per row |
 | `limits` | `mean_kl`, `max_kl`, `top1` (share of rows) |
+| `note` | optional: why the fixture leaves cases out or renders them differently |
 | `noise_floor` | optional: `mean_kl`, `max_kl`, `top1` between two reference builds, and which (`between`) |
 | `host_spread` | optional: what davros measured against the fixture on each host (`hosts`: mean, largest KL, top-1 share, and the long case's mean), and on the planted bugs (`plants`) |
 | `cases[]` | `name`; `text` or `messages`; `prompt_tokens` (how many of `tokens` are the prompt); `tokens`; `rows`; optional `mean_kl`, the case's own mean limit |
