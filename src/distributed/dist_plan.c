@@ -90,6 +90,7 @@ static TernaryError connect_node(DistPlan *dp, RemoteNode *nd, int64_t deadline_
         return e;
     }
     RpcInfo info;
+    memset(&info, 0, sizeof(info));
     RpcHeader h;
     TernaryError re = rpc_send_by(nd->fd, RPC_INFO, dp->wire, NULL, 0, deadline_ns);
     if (re == TN_OK) re = rpc_recv_by(nd->fd, &h, &info, sizeof(info) / 4, deadline_ns);
@@ -120,6 +121,10 @@ static TernaryError connect_node(DistPlan *dp, RemoteNode *nd, int64_t deadline_
                  "2026-12-02 takes f32 only)", nd->host, nd->port,
                  dp->wire == RPC_WIRE_F16 ? "f16" : "q8");
         e = TN_ERR_INVALID_CONFIG;
+    } else if (!(info.caps & RPC_CAP_ROWS)) {
+        /* A worker without FORWARD_ROWS. Never back on, as one that refused a
+         * FORWARD_ROWS: rows is set once, at dist_plan_connect. */
+        nd->rows = 0;
     }
     /* Non-blocking when FORWARDs have a deadline (conn_io waits with
      * poll(2) only after a read or write returns EAGAIN), else blocking. */
@@ -167,6 +172,7 @@ TernaryError dist_plan_connect(DistPlan *dp, const Config *cfg, const Transforme
         RemoteNode *nd = &dp->nodes[i];
         nd->scratch = (float *)malloc(((size_t)cfg->dim + 1) * sizeof(float));
         if (!nd->scratch) return TN_ERR_OOM;
+        nd->rows = 1;   /* until the worker's INFO says otherwise (connect_node) */
         char why[256];
         /* One deadline bounds the node's whole start-up, the first attempt
          * included: without one, a host that drops SYNs held it for the
@@ -225,6 +231,13 @@ RemoteNode *dist_plan_node_starting_at(DistPlan *dp, int layer) {
     if (!dp) return NULL;
     for (int i = 0; i < dp->n; i++) if (dp->nodes[i].start == layer) return &dp->nodes[i];
     return NULL;
+}
+
+int dist_plan_overlaps(const DistPlan *dp, int l0, int l1) {
+    if (!dp || l0 >= l1) return 0;
+    for (int i = 0; i < dp->n; i++)
+        if (l0 < dp->nodes[i].end && dp->nodes[i].start < l1) return 1;
+    return 0;
 }
 
 /* One FORWARD round trip: x[dim] in, the node's output in place. On an

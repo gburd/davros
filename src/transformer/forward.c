@@ -461,8 +461,8 @@ TernaryError transformer_forward_batch(const int *tokens, int pos, int n_tokens,
  * sequences (see forward.h). Embedding, every weight matmul, the final norm
  * and the classifier are batched across rows; attention runs per row against
  * states[k]'s own KV. */
-int transformer_forward_multi_supported(const TransformerWeights *w, const MoEConfig *mc) {
-  if (!w || dist_plan_active() || w->q35_is_q2_0_model) return 0;
+int transformer_rows_supported(const TransformerWeights *w, const MoEConfig *mc) {
+  if (!w || w->q35_is_q2_0_model) return 0;
   /* Mamba, Qwen3.5's linear attention and the Nemotron-H hybrid stack run
    * their rows per sequence in order (mamba_block_forward_rows,
    * qwen35_attention_forward_rows, nemotron_h_forward_multi); the PrismML
@@ -471,6 +471,10 @@ int transformer_forward_multi_supported(const TransformerWeights *w, const MoECo
   if (w->rwkv7) return 0;   /* RWKV-7 runs one position at a time */
   if (mc && mc->is_ssm && !w->mamba) return 0;
   return 1;
+}
+
+int transformer_forward_multi_supported(const TransformerWeights *w, const MoEConfig *mc) {
+  return !dist_plan_active() && transformer_rows_supported(w, mc);
 }
 
 TernaryError transformer_forward_multi(const int *tokens, const int *pos_arr,
@@ -531,7 +535,9 @@ TernaryError transformer_forward_layers(const int *tokens, const float *x_in,
       (head && !logits_out) || l0 < 0 || l1 < l0 || l1 > cfg->n_layers || (tokens && l0 != 0))
     return TN_ERR_INVALID_ARGS;
   if (n_tokens > sb->n_tokens) return TN_ERR_INVALID_ARGS;
-  if (!transformer_forward_multi_supported(w, mc)) return TN_ERR_UNSUPPORTED;
+  /* Under --remote-layers only local ranges run here (dist_prefill). */
+  if (!transformer_rows_supported(w, mc) || dist_plan_overlaps(dist_plan_active(), l0, l1))
+    return TN_ERR_UNSUPPORTED;
   int dim = cfg->dim;
   sb->any_lora = 0;
   for (int k = 0; k < n_tokens; k++) {

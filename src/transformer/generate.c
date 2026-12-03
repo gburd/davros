@@ -2,6 +2,7 @@
 #include "transformer/gen_session.h"
 #include "transformer/forward.h"
 #include "transformer/nemotron_h.h"
+#include "distributed/dist_plan.h"
 #include "core/run_state.h"
 #include "speculative/spec_scratch.h"
 #include "math/q8_0_amx.h"
@@ -107,6 +108,68 @@ out:
     return rc;
 }
 
+/* dist_prefill's report: the chunk's rows go to the session in order, the
+ * last prompt row with its logits. */
+static int dist_rows_done(void *ud, int first, int n, float *logits) {
+    GenSession *g = (GenSession *)ud;
+    (void)first;
+    note_progress(g);
+    for (int k = 0; k < n; k++) gen_session_consume(g, k == n - 1 ? logits : NULL);
+    return g->done || aborted(g);
+}
+
+/* The rows still to run through dist_prefill from the session's position,
+ * the head on the last prompt row. Returns dist_prefill's result, or
+ * TN_ERR_UNSUPPORTED when the session cannot take a batch (fewer than two
+ * rows, echo with logprobs, the KV not at the session's step). */
+static TernaryError prefill_remote_rows(GenSession *g, RunState *s, DistPlan *dp) {
+    /* Echo with logprobs wants every prompt row's logits: token by token. */
+    if (g->n_prompt - g->step < 2 || g->kv_pos != g->step || gen_session_needs_logits(g))
+        return TN_ERR_UNSUPPORTED;
+    int n = g->n_prompt - g->step;
+    int *tok = (int *)malloc((size_t)n * sizeof(int));
+    int *pos = (int *)malloc((size_t)n * sizeof(int));
+    /* gen_session_input_rows gives the rows still to run (clamped to the
+     * context) with their positions, which are consecutive. */
+    int m = tok && pos ? gen_session_input_rows(g, tok, pos, n) : 0;
+    TernaryError e = m < 2 ? TN_ERR_UNSUPPORTED
+                   : dist_prefill(dp, s, tok, pos[0], m, g->step + m == g->n_prompt,
+                                  dist_rows_done, g);
+    free(tok);
+    free(pos);
+    return e;
+}
+
+/* --remote-layers: the prompt rows through dist_prefill, every stage
+ * batched per chunk instead of one round trip per row (ROADMAP 3.13). A
+ * transport failure (a worker that dropped an idle connection, or a lost
+ * link) closes the node's connection: one row then goes as a FORWARD,
+ * which reconnects and replays, and the rest goes by frames again.
+ * Returns 0, or -1 when the plan or the session does not allow it (the
+ * caller then goes token by token from wherever it stopped). */
+static int prefill_remote(GenSession *g, const Config *cfg, const TransformerWeights *w,
+                          RunState *s, const MoEConfig *mc, ThreadPool *tp) {
+    DistPlan *dp = dist_plan_active();
+    if (!dp) return -1;
+    for (;;) {
+        TernaryError e = prefill_remote_rows(g, s, dp);
+        if (e == TN_OK) return 0;
+        /* Only a transport failure, which closed a node's connection, is
+         * retried by frames; anything else (an ERROR answer turns that
+         * node's rows off, a local layer failed, the plan failed) leaves
+         * the rest to the token loop. */
+        int closed = 0;
+        for (int i = 0; i < dp->n; i++) closed |= dp->nodes[i].fd < 0;
+        if (!closed || dp->failed || g->done) return -1;
+        int token, pos;
+        if (aborted(g) || !gen_session_input(g, &token, &pos)) return -1;
+        float *logits = transformer_forward(token, pos, cfg, w, s, mc, tp);
+        note_progress(g);
+        if (!logits || dp->failed) return -1;   /* the reconnect failed: the loop reports it */
+        gen_session_consume(g, logits);
+    }
+}
+
 /* Nemotron-H: the prompt rows in chunks through the hybrid stack (one
  * sequence, positions in order). Echo with logprobs wants every row's
  * logits; it goes token by token. Returns 0, or -1 to fall back. */
@@ -135,8 +198,9 @@ void generate_ex(const Config *cfg, const TransformerWeights *w,
                  TokenCallback callback, void *userdata) {
     GenSession g;
     if (gen_session_begin(&g, cfg, w, s, mc, tok, tp, prompt, gp, callback, userdata) == 0) {
-        if (w->nemo) (void)prefill_nemotron(&g, cfg, w, s, tp);
-        else         (void)prefill_chunked(&g, cfg, w, s, mc, tp);
+        if (w->nemo)                 (void)prefill_nemotron(&g, cfg, w, s, tp);
+        else if (dist_plan_active()) (void)prefill_remote(&g, cfg, w, s, mc, tp);
+        else                         (void)prefill_chunked(&g, cfg, w, s, mc, tp);
         int token, pos;
         while (!aborted(&g) && gen_session_input(&g, &token, &pos)) {
             float *logits = transformer_forward(token, pos, cfg, w, s, mc, tp);

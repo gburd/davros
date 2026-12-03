@@ -19,6 +19,14 @@
  * RpcInfo.wire (a bit per format; 0 from a worker before 2026-12-02, which
  * then takes f32 only), and the coordinator picks one in its INFO request's
  * arg.
+ * FORWARD_ROWS (ROADMAP 3.13, 2026-12-03) carries k prompt rows at once:
+ * arg = the first row's position (the rows are consecutive), payload = one
+ * u32 word k (1..RPC_ROWS_MAX), the k hidden states in the wire format
+ * (rpc_wire_words words each), then the pinned length as in FORWARD. The
+ * worker runs them through its layers batched (each weight read once for
+ * the k rows) and answers FORWARD_ROWS with k and the k rows. It takes them
+ * when RpcInfo.caps has RPC_CAP_ROWS (0 from a worker before 2026-12-03,
+ * which then gets one-row frames).
  * One request is outstanding per connection. The coordinator uses blocking
  * sockets (rpc_connect); the worker's are libxtc's non-blocking ones, read and
  * written with a deadline on a fiber (distributed/dist_worker.c).
@@ -33,7 +41,8 @@ typedef enum {
     RPC_INFO    = 1,
     RPC_FORWARD = 2,
     RPC_ERROR   = 3,
-    RPC_BYE     = 4
+    RPC_BYE     = 4,
+    RPC_FORWARD_ROWS = 5
 } RpcType;
 
 typedef struct {
@@ -43,10 +52,14 @@ typedef struct {
 } RpcHeader;
 
 /* INFO payload (as floats would lose precision — sent as 8 int32 in place of floats).
- * wire: the RPC_WIRE_* formats the worker decodes beyond f32, a bit each. */
+ * wire: the RPC_WIRE_* formats the worker decodes beyond f32, a bit each.
+ * caps: RPC_CAP_* bits. */
 typedef struct {
-    int32_t n_layers, dim, vocab_size, layer_start, layer_end, is_ssm, wire, reserved1;
+    int32_t n_layers, dim, vocab_size, layer_start, layer_end, is_ssm, wire, caps;
 } RpcInfo;
+
+#define RPC_CAP_ROWS 1     /* takes FORWARD_ROWS */
+#define RPC_ROWS_MAX 64    /* rows a FORWARD_ROWS frame may carry */
 
 /* Activation formats on the wire. f32 is exact; f16 keeps 11 bits of
  * mantissa; q8 one byte a value and a scale per 32 (dim % 32 == 0). */

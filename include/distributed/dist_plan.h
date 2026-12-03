@@ -35,6 +35,7 @@ typedef struct {
     int  port;
     int  start, end;   /* layers [start, end) */
     int  fd;           /* -1 until connected */
+    int  rows;         /* takes FORWARD_ROWS (RpcInfo.caps); cleared when one is refused */
     float *scratch;    /* dim + 1 words: outgoing FORWARD payload, then the reply's */
 } RemoteNode;
 
@@ -93,6 +94,8 @@ int       dist_plan_failed(void);
 
 /* Node whose range starts at `layer`, else NULL. */
 RemoteNode *dist_plan_node_starting_at(DistPlan *dp, int layer);
+/* 1 when a node of dp (NULL: none) runs a layer of [l0, l1). */
+int         dist_plan_overlaps(const DistPlan *dp, int l0, int l1);
 
 /* Ships s->x through the node's layers at position pos (in place). token is
  * the token embedded at pos (-1 for an injected embedding, which cannot be
@@ -101,6 +104,27 @@ RemoteNode *dist_plan_node_starting_at(DistPlan *dp, int layer);
  * it reconnects and replays (see above); an error return means the node is
  * gone for good and dp->failed is set. */
 TernaryError dist_forward_remote(DistPlan *dp, RemoteNode *node, RunState *s, int token, int pos);
+
+/* dist_prefill's report of one chunk that has passed every layer: rows
+ * [first, first + n) of the call, in order. logits holds the call's last
+ * row's logits (vocab floats) in the chunk that has it when the call asked
+ * for them, else NULL. Returns 0 to go on, nonzero to stop. */
+typedef int (*DistRowsDone)(void *ud, int first, int n, float *logits);
+
+/* Prompt rows tokens[0..n) at positions pos0, pos0 + 1, ... of s through
+ * every layer, RPC_ROWS_MAX at a time: the local ranges batched here,
+ * the remote ones as FORWARD_ROWS frames (each weight read once per chunk
+ * on each host instead of once per row). With want_last, the head runs on
+ * the last row. Returns TN_OK once every chunk was reported or done
+ * stopped it; TN_ERR_UNSUPPORTED, before anything ran, when a node does
+ * not take FORWARD_ROWS or the model has no batched forward or has
+ * recurrent state; or the error of a node or local layer that failed. The
+ * rows not reported are then left to the token-by-token path: a node that
+ * answered with an ERROR gets one-row frames from then on, and the first
+ * FORWARD to one whose connection failed reconnects and replays
+ * (dist_forward_remote). */
+TernaryError dist_prefill(DistPlan *dp, RunState *s, const int *tokens, int pos0, int n,
+                          int want_last, DistRowsDone done, void *ud);
 
 /* The worker side (--rpc-worker) is distributed/dist_worker.h. */
 

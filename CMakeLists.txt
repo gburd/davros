@@ -604,6 +604,7 @@ set(RAG_SOURCES
 set(DISTRIBUTED_SOURCES
     src/distributed/tensor_rpc.c
     src/distributed/dist_plan.c
+    src/distributed/dist_prefill.c
     src/distributed/dist_worker.c
 )
 

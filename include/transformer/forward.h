@@ -136,6 +136,9 @@ TernaryError transformer_forward_layers(const int *tokens, const float *x_in,
  * FFN, local), 0 when callers must stay sequential (Nemotron-H, Q2_0
  * Qwen3.5, --remote-layers). The states come from run_state_alloc_model(). */
 int transformer_forward_multi_supported(const TransformerWeights *w, const MoEConfig *mc);
+/* transformer_forward_multi_supported's model check alone: under
+ * --remote-layers, dist_prefill runs the local layer ranges batched. */
+int transformer_rows_supported(const TransformerWeights *w, const MoEConfig *mc);
 
 /* Nemotron-H prompt chunk: tokens at positions pos..pos+n_tokens-1 of the
  * single sequence in s (pos must be the next position s holds), the last

@@ -568,7 +568,7 @@ With `--isolate-engine`, the device process ends instead and a new one starts on
 as after a crash. A step that fails while its device still works ends only that step's
 requests, with `500`. A server started with `--remote-layers` (Phase 28) shows a
 `dist N nodes` tag in the header; hover it for each node's layer range. `/v1/config` lists
-each node's `retry_s`, the seconds a lost worker is reconnected for, or a worker that is down or still busy is waited for at start-up (`--remote-retry-s`), and its `wire`, the activations' format between the stages (`--remote-wire f32|f16|q8`). `--kv-offload <dir>` (Phase 31)
+each node's `retry_s`, the seconds a lost worker is reconnected for, or a worker that is down or still busy is waited for at start-up (`--remote-retry-s`), and its `wire`, the activations' format between the stages (`--remote-wire f32|f16|q8`). A prompt crosses the stages up to 64 rows to a frame (about 2 s of compute each), and each host runs its layers on the frame's rows together. A worker from before 2026-12-03 gets one row to a frame. `--kv-offload <dir>` (Phase 31)
 shows a `KV on disk` tag.
 
 **MoE experts from disk.** `--expert-stream` keeps a mixture-of-experts model's routed

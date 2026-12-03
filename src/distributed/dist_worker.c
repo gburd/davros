@@ -8,6 +8,7 @@
 #include "core/run_state.h"
 #include "engine/device_worker.h"
 #include "kv_cache/sliding_window.h"
+#include "speculative/spec_scratch.h"
 #include "transformer/forward.h"
 
 #include <xtc.h>
@@ -42,12 +43,15 @@ enum { MSG_FORWARD = 'F', MSG_FORWARDED = 'f' };
 typedef struct {
     uint8_t   kind;      /* MSG_FORWARD, then MSG_FORWARDED in the reply */
     xtc_pid_t from;      /* the connection proc */
-    int32_t   pos;
+    int32_t   pos;       /* the first row's */
+    int32_t   n;         /* rows of a FORWARD_ROWS; 0 for a FORWARD */
     int32_t   status;    /* reply: TernaryError of the reply frame's write */
     int       fd;        /* the coordinator's socket */
     int       timeout_s; /* --client-timeout, for that write */
     int       wire;      /* RpcWire of the reply (the coordinator's choice) */
-    float    *x;         /* dim + 1 floats: hidden state, pinned length; the encoded reply after */
+    /* max(n, 1) * dim + 1 floats: the hidden states, then the pinned
+     * length; the encoded reply after. */
+    float    *x;
 } ForwardMsg;
 
 typedef struct {
@@ -59,32 +63,73 @@ typedef struct {
     atomic_int      serving;       /* a coordinator holds the worker */
     int             sw_pinned;     /* last pinned length (compute proc only) */
     ForwardMsg      job;           /* the FORWARD on the device (compute proc only) */
+    /* FORWARD_ROWS: the batched pass's scratch for RPC_ROWS_MAX rows, and
+     * its positions and states. rows_ok 0 when the model or the scratch
+     * does not allow it (RpcInfo.caps then lacks RPC_CAP_ROWS). */
+    int             rows_ok;
+    SpecBatchScratch sb;
+    int             rows_pos[RPC_ROWS_MAX];
+    RunState       *rows_st[RPC_ROWS_MAX];
 } Worker;
 
 /* ── Compute: the layer range, on the device thread ───────────────────── */
+
+/* A FORWARD_ROWS job: m->n rows from m->pos through the layer range in one
+ * batched pass, encoded into m->x as the reply's payload (the row count,
+ * then the rows). Returns the payload's words, or 0 after *e is set. */
+static uint32_t run_rows(Worker *wk, ForwardMsg *m, TernaryError *e) {
+    const DistWorkerOpts *o = &wk->o;
+    const int dim = o->cfg->dim;
+    for (int k = 0; k < m->n; k++) {
+        wk->rows_pos[k] = m->pos + k;
+        wk->rows_st[k] = o->s;
+    }
+    *e = transformer_forward_layers(NULL, m->x, wk->rows_pos, wk->rows_st, m->n, o->start,
+                                    o->end, 0, NULL, o->cfg, o->w, &wk->sb, o->mc, o->tp, NULL);
+    if (*e != TN_OK) return 0;
+    /* The output is in sb.x, so m->x takes the encoded reply. */
+    const RpcWire wire = (RpcWire)m->wire;
+    const uint32_t words = rpc_wire_words(wire, dim);
+    uint32_t k = (uint32_t)m->n;
+    memcpy(m->x, &k, sizeof(k));
+    for (int r = 0; r < m->n; r++)
+        rpc_wire_encode(wire, wk->sb.x + (size_t)r * dim, dim, m->x + 1 + (size_t)r * words);
+    return 1 + k * words;
+}
 
 static void run_layers(void *arg) {
     Worker *wk = (Worker *)arg;
     const DistWorkerOpts *o = &wk->o;
     ForwardMsg *m = &wk->job;
-    int pinned = (int)m->x[o->cfg->dim];
+    const int rows = m->n > 0 ? m->n : 1;
+    int pinned = (int)m->x[(size_t)rows * o->cfg->dim];
     if (m->pos == 0 || pinned != wk->sw_pinned) {
         sw_init(&o->s->sw, o->s->max_seq_len, pinned);
         wk->sw_pinned = pinned;
     }
-    memcpy(o->s->x, m->x, (size_t)o->cfg->dim * sizeof(float));
+    /* Off a fiber, conn_io waits with poll(2): the socket is non-blocking.
+     * A layer that could not run answers with its error, not its output.
+     * The reply's deadline starts once the layers have run: it times the
+     * coordinator's reading, not this host's compute. */
+    const RpcWire wire = (RpcWire)m->wire;
     TernaryError e = TN_OK;
+    if (m->n > 0) {
+        uint32_t words = run_rows(wk, m, &e);
+        const int64_t dl = conn_deadline(m->timeout_s);
+        m->status = e != TN_OK ? rpc_send_by(m->fd, RPC_ERROR, e, NULL, 0, dl)
+                               : rpc_send_by(m->fd, RPC_FORWARD_ROWS, m->pos, m->x, words, dl);
+        return;
+    }
+    memcpy(o->s->x, m->x, (size_t)o->cfg->dim * sizeof(float));
     for (int l = o->start; l < o->end && e == TN_OK; l++)
         e = transformer_layer_forward(o->s, o->w, o->cfg, o->mc, l, m->pos, o->tp);
-    /* Off a fiber, conn_io waits with poll(2): the socket is non-blocking.
-     * A layer that could not run answers with its error, not its output. */
-    const RpcWire wire = (RpcWire)m->wire;
+    const int64_t dl = conn_deadline(m->timeout_s);
     if (e != TN_OK) {
-        m->status = rpc_send_by(m->fd, RPC_ERROR, e, NULL, 0, conn_deadline(m->timeout_s));
+        m->status = rpc_send_by(m->fd, RPC_ERROR, e, NULL, 0, dl);
     } else {
         rpc_wire_encode(wire, o->s->x, o->cfg->dim, m->x);   /* m->x is free once copied in */
         m->status = rpc_send_by(m->fd, RPC_FORWARD, m->pos, m->x,
-                                rpc_wire_words(wire, o->cfg->dim), conn_deadline(m->timeout_s));
+                                rpc_wire_words(wire, o->cfg->dim), dl);
     }
 }
 
@@ -128,8 +173,8 @@ static void compute_main(void *arg) {
 typedef struct {
     Worker *wk;
     int     fd;
-    float  *x;      /* dim + 1 words: the frame read, then the state as floats */
-    float  *xd;     /* dim floats: a narrow frame's decoded state */
+    float  *x;      /* frame_max words: the frame read, then a FORWARD's state as floats */
+    float  *xd;     /* frame_max floats: a narrow FORWARD's decoded state, or decoded rows */
     int     wire;   /* RpcWire the coordinator asked for in INFO (f32 before one) */
 } Conn;
 
@@ -140,10 +185,10 @@ typedef struct {
  * and the compute proc ends only after answering its step); a forward
  * that reaches a compute proc already stopping is dropped, and the app's
  * drain then stops the loop with this proc parked. */
-static TernaryError forward(Conn *c, int pos) {
+static TernaryError forward(Conn *c, int pos, int n, float *x) {
     xtc_pid_t to = xtc_atomic_pid_load(&c->wk->compute);
-    ForwardMsg m = { MSG_FORWARD, xtc_self(), pos, 0, c->fd, c->wk->o.client_timeout_s, c->wire,
-                     c->x };
+    ForwardMsg m = { MSG_FORWARD, xtc_self(), pos, n, 0, c->fd, c->wk->o.client_timeout_s,
+                     c->wire, x };
     if (xtc_pid_is_none(to) || xtc_send(to, &m, sizeof(m)) != XTC_OK) return TN_ERR_THREAD_CREATE;
     for (;;) {
         void *msg = NULL;
@@ -156,13 +201,56 @@ static TernaryError forward(Conn *c, int pos) {
     }
 }
 
+/* Words a connection's frame buffer holds: a FORWARD_ROWS of RPC_ROWS_MAX
+ * f32 rows when the worker takes them, else a FORWARD. */
+static uint32_t frame_max(const Worker *wk) {
+    const uint32_t dim = (uint32_t)wk->o.cfg->dim;
+    return wk->rows_ok ? 2 + RPC_ROWS_MAX * dim : dim + 1;
+}
+
+/* Answers a frame this worker does not take with an ERROR the coordinator
+ * reads as "refused". Returns serve_frame's result. */
+static int refuse_frame(Conn *c, int64_t dl) {
+    return rpc_send_by(c->fd, RPC_ERROR, TN_ERR_DIMENSION_MISMATCH, NULL, 0, dl) == TN_OK ? 0 : -1;
+}
+
+/* Runs the job and answers a never-started one (the compute proc gone)
+ * itself; the device thread wrote every other reply. */
+static int forward_and_answer(Conn *c, int pos, int n, float *x, int64_t dl) {
+    TernaryError e = forward(c, pos, n, x);
+    if (e == TN_ERR_THREAD_CREATE) {           /* never ran: no reply was written */
+        DLOG_ERROR("[dist-worker] forward at position {} failed: {}", pos, tn_error_str(e));
+        (void)rpc_send_by(c->fd, RPC_ERROR, e, NULL, 0, dl);
+    }
+    return e == TN_OK ? 0 : -1;
+}
+
+/* A FORWARD_ROWS frame in c->x: k, the k rows in the wire format, the
+ * pinned length. The rows are decoded into c->xd, the pinned length after
+ * them, which is what run_layers reads. */
+static int serve_rows(Conn *c, const RpcHeader *h, int64_t dl) {
+    const Config *cfg = c->wk->o.cfg;
+    const int dim = cfg->dim;
+    const RpcWire wire = (RpcWire)c->wire;
+    const uint32_t words = rpc_wire_words(wire, dim);
+    uint32_t k = 0;
+    if (h->count >= 1) memcpy(&k, c->x, sizeof(k));
+    if (!c->wk->rows_ok || k < 1 || k > RPC_ROWS_MAX || h->count != 2 + k * words ||
+        h->arg < 0 || h->arg > cfg->seq_len - (int)k)
+        return refuse_frame(c, dl);
+    for (uint32_t r = 0; r < k; r++)
+        rpc_wire_decode(wire, c->x + 1 + (size_t)r * words, dim, c->xd + (size_t)r * dim);
+    c->xd[(size_t)k * dim] = c->x[1 + (size_t)k * words];
+    return forward_and_answer(c, h->arg, (int)k, c->xd, dl);
+}
+
 /* One frame and its answer. Returns 0 to keep the connection, -1 to close it. */
 static int serve_frame(Conn *c) {
     const DistWorkerOpts *o = &c->wk->o;
     const Config *cfg = o->cfg;
     int64_t dl = conn_deadline(o->client_timeout_s);
     RpcHeader h;
-    if (rpc_recv_by(c->fd, &h, c->x, (uint32_t)cfg->dim + 1, dl) != TN_OK) return -1;
+    if (rpc_recv_by(c->fd, &h, c->x, frame_max(c->wk), dl) != TN_OK) return -1;
     dl = conn_deadline(o->client_timeout_s);
     if (h.type == RPC_INFO) {
         /* The coordinator names its wire format in arg (0, f32, from one
@@ -173,13 +261,14 @@ static int serve_frame(Conn *c) {
             if (rpc_wire_words((RpcWire)f, cfg->dim)) wire |= RPC_WIRE_BIT(f);
         c->wire = h.arg > 0 && (wire & RPC_WIRE_BIT(h.arg)) ? h.arg : RPC_WIRE_F32;
         RpcInfo info = { cfg->n_layers, cfg->dim, cfg->vocab_size, o->start, o->end,
-                         o->mc && o->mc->is_ssm ? 1 : 0, wire, 0 };
+                         o->mc && o->mc->is_ssm ? 1 : 0, wire,
+                         c->wk->rows_ok ? RPC_CAP_ROWS : 0 };
         return rpc_send_by(c->fd, RPC_INFO, 0, &info, sizeof(info) / 4, dl) == TN_OK ? 0 : -1;
     }
+    if (h.type == RPC_FORWARD_ROWS) return serve_rows(c, &h, dl);
     if (h.type != RPC_FORWARD) return -1;   /* BYE or unknown */
     const uint32_t words = rpc_wire_words((RpcWire)c->wire, cfg->dim);
-    if (h.count != words + 1 || h.arg < 0 || h.arg >= cfg->seq_len)
-        return rpc_send_by(c->fd, RPC_ERROR, TN_ERR_DIMENSION_MISMATCH, NULL, 0, dl) == TN_OK ? 0 : -1;
+    if (h.count != words + 1 || h.arg < 0 || h.arg >= cfg->seq_len) return refuse_frame(c, dl);
     /* run_layers reads dim floats and then the pinned length: decode the
      * hidden state in place (f16 and q8 are no longer than f32), behind
      * the pinned word, which moves to its f32 slot. */
@@ -189,12 +278,7 @@ static int serve_frame(Conn *c) {
         memcpy(c->x, c->xd, (size_t)cfg->dim * sizeof(float));
         c->x[cfg->dim] = pinned;
     }
-    TernaryError e = forward(c, h.arg);   /* the device thread sent the reply frame */
-    if (e == TN_ERR_THREAD_CREATE) {           /* never ran: no reply was written */
-        DLOG_ERROR("[dist-worker] forward at position {} failed: {}", h.arg, tn_error_str(e));
-        (void)rpc_send_by(c->fd, RPC_ERROR, e, NULL, 0, dl);
-    }
-    return e == TN_OK ? 0 : -1;
+    return forward_and_answer(c, h.arg, 0, c->x, dl);
 }
 
 /* Releases the connection, after a normal return or a contained fault. */
@@ -231,8 +315,8 @@ static void refuse(int fd) {
 static void accept_one(Worker *wk, int fd) {
     if (atomic_exchange(&wk->serving, 1)) { refuse(fd); return; }
     Conn *c = (Conn *)calloc(1, sizeof(*c));
-    float *x = (float *)malloc(((size_t)wk->o.cfg->dim + 1) * sizeof(float));
-    float *xd = (float *)malloc((size_t)wk->o.cfg->dim * sizeof(float));
+    float *x = (float *)malloc((size_t)frame_max(wk) * sizeof(float));
+    float *xd = (float *)malloc((size_t)frame_max(wk) * sizeof(float));
     xtc_proc_opts_t po = XTC_PROC_OPTS_INIT;
     po.name = "coordinator";
     xtc_pid_t pid;
@@ -284,10 +368,11 @@ static void listener_main(void *arg) {
          * still answers keepalive; --client-timeout drops that one. Note
          * that the user timeout (Linux only) also drops a live coordinator
          * that stops reading its reply for WORKER_PEER_DEAD_S, once the
-         * reply fills its receive window (a zero window). A reply frame
-         * (16 + 4 * dim bytes) fits a default socket buffer, so a busy but
-         * healthy coordinator's kernel ACKs it in full; this needs revisiting
-         * if FORWARD ever carries more than one frame. */
+         * reply fills its receive window (a zero window). A FORWARD reply
+         * (16 + 4 * dim bytes) fits a default socket buffer; a FORWARD_ROWS
+         * reply may not, but the coordinator reads each reply before it
+         * runs anything else (dist_prefill.c), so its window reopens within
+         * the reply's own transfer time. */
         co.keepalive = 1;
         co.keepidle_s = WORKER_KEEPIDLE_S;
         co.keepintvl_s = WORKER_KEEPINTVL_S;
@@ -337,6 +422,11 @@ TernaryError dist_worker_run(const DistWorkerOpts *o) {
         fprintf(stderr, "[dist-worker] cannot listen on port %d: %s\n", o->port, xtc_strerror(rc));
         return TN_ERR_SOCKET_BIND;
     }
+    /* DAVROS_TEST_NO_ROWS: a worker from before FORWARD_ROWS, for the e2e
+     * check that a coordinator still gets one-row frames through. */
+    wk.rows_ok = transformer_rows_supported(o->w, o->mc) && !moe_is_recurrent(o->mc) &&
+                 !getenv("DAVROS_TEST_NO_ROWS") &&
+                 spec_batch_scratch_alloc(&wk.sb, o->cfg, RPC_ROWS_MAX) == TN_OK;
     wk.device = device_worker_start("rpc0");
     TernaryError e = TN_OK;
     if (!wk.device || start_app(&wk) != 0) {
@@ -353,5 +443,6 @@ TernaryError dist_worker_run(const DistWorkerOpts *o) {
     if (wk.app) xtc_app_destroy(wk.app);
     device_worker_stop_join(wk.device);
     xtc_net_close(wk.listen_fd);
+    spec_batch_scratch_free(&wk.sb);
     return e;
 }

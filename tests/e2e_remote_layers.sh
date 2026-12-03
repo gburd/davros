@@ -7,6 +7,11 @@
 #     or 8-bit blocks; the greedy golden answer stays Paris, f16's and
 #     f32's texts agree up to the shorter one's end, and an unknown
 #     format is refused;
+#   - prompt rows per frame (FORWARD_ROWS, 2026-12-03): a long prompt goes
+#     as several batched frames and gives the greedy text of one-row frames
+#     (a worker without them) and of the run without the plan; after a
+#     worker dropped an idle coordinator, one row reconnects and the rest
+#     of the prompt goes by frames again;
 #   - the worker killed with SIGKILL mid-run: --perplexity prints no result
 #     and exits 1, a generation exits 1, and the transport error has a
 #     message (2026-11-13: both exited 0, the PPL came from stale logits, and
@@ -235,6 +240,80 @@ if [ "$rc" != 0 ] && grep -q "remote-wire must be f32, f16 or q8" "$TMP/wire_bad
 else
     fail "--remote-wire bf8: rc=$rc $(tail -c 200 "$TMP/wire_bad.out")"
 fi
+
+# Prompt rows per frame (FORWARD_ROWS, 2026-12-03): a prompt of more than
+# 64 rows crosses as several frames, each stage batched; the greedy text
+# equals the run without the plan and the run with a worker that takes
+# one-row frames only (DAVROS_TEST_NO_ROWS, as one from before them).
+LONG=(--prompt "$(printf 'The lighthouse on the northern cape has stood through many storms. %.0s' \
+      $(seq 1 12))Summarise it." --max-tokens 24 --temperature 0)
+$BIN "${COMMON[@]}" "${LONG[@]}" > "$TMP/long_local.out" 2> "$TMP/long_local.err"
+$BIN "${COMMON[@]}" "${REMOTE[@]}" "${LONG[@]}" --log-level debug > "$TMP/long_rows.out" \
+    2> "$TMP/long_rows.err"
+rc=$?
+kill_worker
+export DAVROS_TEST_NO_ROWS=1
+start_worker || { echo "worker did not restart"; exit 1; }
+unset DAVROS_TEST_NO_ROWS
+$BIN "${COMMON[@]}" "${REMOTE[@]}" "${LONG[@]}" --log-level debug > "$TMP/long_one.out" \
+    2> "$TMP/long_one.err"
+rc1=$?
+kill_worker
+start_worker || { echo "worker did not restart"; exit 1; }
+t_local=$(cat "$TMP/long_local.out")   # the banner, then the same text
+t_rows=$(gen_text "$TMP/long_rows.out") t_one=$(gen_text "$TMP/long_one.out")
+frames=$(grep -o 'prefill: [0-9]* rows from position 0 in [0-9]* frames per stage: Success' \
+         "$TMP/long_rows.err")
+n_frames=$(echo "$frames" | sed -n 's/.* in \([0-9]*\) frames.*/\1/p')
+if [ "$rc" = 0 ] && [ "$rc1" = 0 ] && [ -n "$t_rows" ] && [ "$t_rows" = "$t_one" ] &&
+   ! grep -q 'prefill:' "$TMP/long_one.err" && [ "${n_frames:-0}" -ge 2 ]; then
+    pass "prompt rows per frame: same greedy text as one-row frames ($frames)"
+else
+    fail "rows per frame: rc=$rc rc1=$rc1 '$frames' |${t_rows:0:80}| vs |${t_one:0:80}|"
+fi
+if [ -n "$t_rows" ] && [ "${t_local%"$t_rows"}" != "$t_local" ]; then
+    pass "prompt rows per frame: the text equals the run without --remote-layers"
+else
+    fail "rows per frame vs local: |${t_rows:0:80}| vs |$(tail -c 200 "$TMP/long_local.out")|"
+fi
+
+# A worker that drops an idle coordinator (--client-timeout 1, then 3 s of
+# silence): the next long prompt reconnects with one row and sends the rest
+# by frames again, instead of one row a frame to its end (review
+# w8-api8c-1 F1). The server keeps one connection for its requests.
+kill_worker
+start_worker --client-timeout 1 || { echo "worker did not restart"; exit 1; }
+IPORT=$((PORT + 3))
+$BIN "${COMMON[@]}" "${REMOTE[@]}" --server --port "$IPORT" --web-ui off --log-level debug \
+    > "$TMP/idle_srv.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 240); do
+    curl -s -o /dev/null "http://127.0.0.1:$IPORT/health" 2>/dev/null && break
+    sleep 0.5
+done
+# Two different prompts, and cache_prompt off, so the second one's rows all
+# run (none come from the first request's cached prefix).
+ibody() {
+    printf '{"prompt":"%s","max_tokens":2,"temperature":0,"cache_prompt":false}' \
+        "$(printf "$1 lighthouse on the northern cape has stood through many storms. %.0s" \
+           $(seq 1 12))"
+}
+curl -s --max-time 120 -o /dev/null -H "Content-Type: application/json" -d "$(ibody The)" \
+    "http://127.0.0.1:$IPORT/v1/completions"
+sleep 3
+curl -s --max-time 120 -o "$TMP/idle2.json" -H "Content-Type: application/json" -d "$(ibody A)" \
+    "http://127.0.0.1:$IPORT/v1/completions"
+after=$(sed -n '/reconnected to/,$p' "$TMP/idle_srv.log" |
+        grep -o 'prefill: [0-9]* rows from position 1 in [0-9]* frames per stage: Succ' | head -1)
+af=$(echo "$after" | sed -n 's/.* in \([0-9]*\) frames.*/\1/p')
+if grep -q '"choices"' "$TMP/idle2.json" && [ "${af:-0}" -ge 2 ]; then
+    pass "after an idle drop: one row reconnects, the rest by frames ($after)"
+else
+    fail "after an idle drop: '$after' $(grep -m2 -E 'reconnected|failed at' "$TMP/idle_srv.log")"
+fi
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+kill_worker
+start_worker || { echo "worker did not restart"; exit 1; }
 
 # A coordinator holds the worker (a long generation) while a second tries.
 $BIN "${COMMON[@]}" "${REMOTE[@]}" --prompt "Tell me a long story." --max-tokens 200 \
