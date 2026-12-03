@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-03: the Q4_K prompt matmul's shape by a probe at load (wip/w8-vk8-kqcm, row 5-122)
+
+- What: `kq_shape_probe()` in src/gpu/vk_model.c times matmul_kq_cm's Q4_K pipeline in three
+  tile shapes on the part's first Q4_K projection when the part is created, and keeps the
+  fastest; one line on stderr gives the times and the pick. A shape named with
+  `DAVROS_VK_Q8CM_SHAPE` (other than matmul_q8_cm's own) skips it.
+- Why: the one shape (4,2,2,2,4, from an RTX 3070 Ti sweep) is the slowest of those tried on a
+  T4, whose 64 KB SM holds one of its 41 KB workgroups: SmolLM2-1.7B Q4_K_M's 512-row prompt
+  step took 181 ms of GPU time, 167 with the probe; Mistral-7B 688 and 642. On the RTX the
+  order is reversed (the probe keeps its shape there), so a table by GPU would be a guess per
+  device. The probe reads GPU timestamps, in interleaved rounds: host-side times had a 2.5 ms
+  floor on the RTX, and back-to-back bursts saw the clock still rising.
+- Not done: the probe closes only the shape's share of the gap to matmul_q8_cm. On the T4 the
+  rest is the Q4_K min term (about 10 of 98 ms): moving it into the dot loop's epilogue, or
+  folding the activation scale into its code sums, made the kernel slower. Q5_K (5-07) waits.
+- Affected: src/gpu/vk_model.c, tests/test_vk_ops.c (Q4_K in every probe shape).
+
 ### 2026-12-03: StarCoder2's window, F16 routers (wip/w8-models8, ROADMAP 5.9; rows 5-108, 5-117)
 
 - What: StarCoder2 reads `starcoder2.attention.sliding_window`, and a
