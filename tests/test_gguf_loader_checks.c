@@ -2284,6 +2284,153 @@ static void test_qwen35_any_type_and_state_reset(void) {
     TEST_ASSERT(mx > 0.0f && d == 0.0f, msg);
 }
 
+/* Qwen3.5-MoE (qwen35moe): build_qwen35(0) with each layer's dense FFN
+ * turned into 3 routed experts (top 2, renormalized) that are all the dense
+ * FFN, so the routed sum is the dense FFN; with shared, also a shared
+ * expert that is the dense FFN under a zero gate (sigmoid 0.5), so the FFN
+ * is 1.5 times the dense one. Each runs as the qwen35 file whose down
+ * projections are scaled by that, with every tensor used. Without the
+ * renormalization the routed sum is p1 + p2 < 1 times the dense FFN;
+ * without the gate the shared expert counts once. */
+static GGUFHeader *build_qwen35moe(int shared) {
+    GGUFHeader *h = build_qwen35(0);
+    snprintf(h->arch, sizeof(h->arch), "qwen35moe");
+    for (uint64_t i = 0; i < h->n_meta; i++)
+        if (strncmp(h->meta[i].key, "qwen35.", 7) == 0) {
+            char k[GGUF_MAX_KEY_LEN];
+            snprintf(k, sizeof(k), "qwen35moe.%s", h->meta[i].key + 7);
+            snprintf(h->meta[i].key, sizeof(h->meta[i].key), "%s", k);
+        }
+    meta_arch_u32(h, "expert_count", 3);
+    meta_arch_u32(h, "expert_used_count", 2);
+    meta_arch_u32(h, "expert_feed_forward_length", QFF);
+    if (shared) meta_arch_u32(h, "expert_shared_feed_forward_length", QFF);
+    static const char *const from[3] = { "ffn_gate.weight", "ffn_up.weight",
+                                          "ffn_down.weight" };
+    static const char *const to[3] = { "ffn_gate_exps.weight", "ffn_up_exps.weight",
+                                        "ffn_down_exps.weight" };
+    static const char *const sh[3] = { "ffn_gate_shexp.weight", "ffn_up_shexp.weight",
+                                        "ffn_down_shexp.weight" };
+    char n[96];
+    for (int l = 0; l < QL; l++) {
+        for (int i = 0; i < 3; i++) {
+            snprintf(n, sizeof(n), "blk.%d.%s", l, from[i]);
+            GGUFTensor *t = find_mut(h, n);
+            const size_t ne = t->size_bytes / sizeof(float);
+            const float *src = (const float *)t->data;
+            if (shared) {   /* h->tensors is a fixed array: t stays valid */
+                snprintf(n, sizeof(n), "blk.%d.%s", l, sh[i]);
+                tensor_f32(h, n, t->dims[0], t->dims[1]);
+                memcpy((void *)find_mut(h, n)->data, src, ne * sizeof(float));
+            }
+            float *buf = (float *)malloc(3 * ne * sizeof(float));
+            for (int e = 0; e < 3; e++) memcpy(buf + (size_t)e * ne, src, ne * sizeof(float));
+            g_bufs[g_nbufs++] = buf;
+            snprintf(t->name, sizeof(t->name), "blk.%d.%s", l, to[i]);
+            t->data = buf;
+            t->size_bytes = 3 * ne * sizeof(float);
+            t->n_dims = 3;
+            t->dims[2] = 3;
+        }
+        snprintf(n, sizeof(n), "blk.%d.ffn_gate_inp.weight", l);
+        tensor_f32(h, n, QD, 3);
+        if (shared) {
+            snprintf(n, sizeof(n), "blk.%d.ffn_gate_inp_shexp.weight", l);
+            tensor_f32(h, n, QD, 0);
+            memset((void *)find_mut(h, n)->data, 0, QD * sizeof(float));
+        }
+    }
+    return h;
+}
+
+/* Last logits of 3 tokens through the batched forward (rows 0-2, the last
+ * wanted) on L's qwen35 state; 0 when it did not run. */
+static int q35_rows_logits(Loaded *L, float *lg) {
+    RunState s;
+    SpecBatchScratch sb;
+    memset(&sb, 0, sizeof(sb));
+    int ok = 0;
+    L->cfg.seq_len = 8;
+    if (run_state_alloc_ex(&s, &L->cfg, 8, true) == TN_OK) {
+        if (q35_run_state_alloc(&s, &L->cfg, &L->mc, 8) == TN_OK &&
+            spec_batch_scratch_alloc(&sb, &L->cfg, 3) == TN_OK) {
+            int toks[3] = { 1, 2, 3 }, pos[3] = { 0, 1, 2 };
+            RunState *st[3] = { &s, &s, &s };
+            unsigned char want[3] = { 0, 0, 1 };
+            ok = transformer_forward_multi_ex(toks, pos, st, 3, want, &L->cfg, &L->w, &sb, &L->mc,
+                                              NULL, lg) == TN_OK;
+            q35_run_state_free(&s, &L->cfg, &L->mc);
+        }
+        spec_batch_scratch_free(&sb);
+        run_state_free(&s);
+    }
+    return ok;
+}
+
+/* Last logits of 3 tokens one at a time on L; 0 when it did not run. */
+static int q35_decode_logits(Loaded *L, float *lg) {
+    RunState s;
+    int ok = 0;
+    L->cfg.seq_len = 8;
+    if (run_state_alloc_ex(&s, &L->cfg, 8, true) == TN_OK) {
+        if (q35_run_state_alloc(&s, &L->cfg, &L->mc, 8) == TN_OK) {
+            const float *o = NULL;
+            for (int pos = 0; pos < 3; pos++)
+                o = transformer_forward(pos + 1, pos, &L->cfg, &L->w, &s, &L->mc, NULL);
+            if (o) memcpy(lg, o, V * sizeof(float));
+            ok = o != NULL;
+            q35_run_state_free(&s, &L->cfg, &L->mc);
+        }
+        run_state_free(&s);
+    }
+    return ok;
+}
+
+static void test_qwen35moe_matches_dense(void) {
+    for (int shared = 0; shared < 2; shared++) {
+        GGUFHeader *hd = build_qwen35(0);
+        char n[96];
+        for (int l = 0; l < QL; l++) {   /* the dense FFN times 1 or 1.5 */
+            snprintf(n, sizeof(n), "blk.%d.ffn_down.weight", l);
+            GGUFTensor *t = find_mut(hd, n);
+            for (size_t k = 0; k < t->size_bytes / sizeof(float); k++)
+                ((float *)t->data)[k] *= shared ? 1.5f : 1.0f;
+        }
+        Loaded Ld;
+        float ref[V], dec[V], rows[V];
+        const int dense_ok = load(hd, &Ld) == TN_OK && q35_decode_logits(&Ld, ref);
+        unload(&Ld, hd);
+        GGUFHeader *h = build_qwen35moe(shared);
+        Loaded L;
+        TernaryError le = load(h, &L);
+        TEST_ASSERT(dense_ok, "the dense qwen35 reference runs");
+        TEST_ASSERT(le == TN_OK && L.mc.is_moe && L.mc.has_linear_attn &&
+                        L.mc.expert_weights_norm && L.mc.n_shared_experts == shared &&
+                        weights_gguf_last_unused_count() == 0,
+                    shared ? "qwen35moe with a shared expert loads, every tensor used"
+                           : "qwen35moe loads (renormalized top 2 of 3), every tensor used");
+        if (le != TN_OK) { unload(&L, h); continue; }
+        float maxr = 0.0f, d1 = INFINITY, d2 = INFINITY;
+        for (int v = 0; v < V; v++) maxr = fmaxf(maxr, fabsf(ref[v]));
+        if (q35_decode_logits(&L, dec)) {
+            d1 = 0.0f;
+            for (int v = 0; v < V; v++) d1 = fmaxf(d1, fabsf(dec[v] - ref[v]));
+        }
+        if (q35_rows_logits(&L, rows)) {
+            d2 = 0.0f;
+            for (int v = 0; v < V; v++) d2 = fmaxf(d2, fabsf(rows[v] - ref[v]));
+        }
+        char msg[160];
+        snprintf(msg, sizeof(msg), "qwen35moe%s decode matches the dense model (%.3g of %.3g)",
+                 shared ? " (shared)" : "", (double)d1, (double)maxr);
+        TEST_ASSERT(maxr > 0.0f && d1 <= 1e-4f * maxr, msg);
+        snprintf(msg, sizeof(msg), "qwen35moe%s batched prefill matches the dense model (%.3g)",
+                 shared ? " (shared)" : "", (double)d2);
+        TEST_ASSERT(d2 <= 1e-4f * maxr, msg);
+        unload(&L, h);
+    }
+}
+
 /* Writes h's metadata and F32 tensors as a GGUF file at path, for a test
  * that loads through load_gguf_model(). Returns 0 on success. */
 static int write_header(const GGUFHeader *h, const char *path) {
@@ -6461,6 +6608,7 @@ int main(void) {
     RUN_TEST(test_qwen3moe_head_limits);
     RUN_TEST(test_qwen35_shape_limits);
     RUN_TEST(test_qwen35_any_type_and_state_reset);
+    RUN_TEST(test_qwen35moe_matches_dense);
     RUN_TEST(test_qwen35_context_is_the_state);
     RUN_TEST(test_q8_0_projections_zero_copy);
     RUN_TEST(test_bf16_projections_zero_copy);

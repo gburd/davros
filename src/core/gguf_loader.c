@@ -423,8 +423,8 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
  * Qwen2 biases and Qwen3 QK-norm, the BitNet ReLU² branch, and the README
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
-    "llama", "llama4", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba",
-    "mamba2", "granitehybrid", "falcon-h1", "jamba", "lfm2", "rwkv7",
+    "llama", "llama4", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen35", "qwen35moe", "deepseek2",
+    "mamba", "mamba2", "granitehybrid", "falcon-h1", "jamba", "lfm2", "rwkv7",
     "nemotron_h_moe", "gemma", "gemma2", "gemma3", "gemma4", "phi2", "phi3", "phimoe", "gpt-oss",
     "smollm3", "starcoder2", "granite", "granitemoe", "olmo2", "olmoe", "minimax-m2", "falcon",
     "command-r", "cohere2",
@@ -590,14 +590,15 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
         strcmp(arch, "gpt-oss") != 0 && strcmp(arch, "llama4") != 0 &&
         strcmp(arch, "olmoe") != 0 && strcmp(arch, "granitemoe") != 0 &&
         strcmp(arch, "phimoe") != 0 && strcmp(arch, "minimax-m2") != 0 &&
-        strcmp(arch, "qwen2moe") != 0 && strcmp(arch, "jamba") != 0) {
+        strcmp(arch, "qwen2moe") != 0 && strcmp(arch, "jamba") != 0 &&
+        strcmp(arch, "qwen35moe") != 0) {
         char k[128];
         snprintf(k, sizeof(k), "%s.expert_count", arch);
         if (gguf_meta_u32(hdr, k, 0) > 0 || gguf_find_tensor(hdr, "blk.0.ffn_gate_inp.weight") ||
             gguf_find_tensor(hdr, "blk.0.ffn_up_exps.weight"))
             return arch_refuse(arch, "mixture-of-experts layers are only supported for llama "
                                      "(Mixtral), llama4, olmoe, granitemoe, phimoe, "
-                                     "minimax-m2, qwen2moe, deepseek2, qwen3moe and "
+                                     "minimax-m2, qwen2moe, qwen35moe, deepseek2, qwen3moe and "
                                      "nemotron_h_moe");
     }
     /* DeepSeek: the split layout of current conversions (key_length_mla,
@@ -1016,7 +1017,7 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
      * (llama.cpp n_layer()); davros runs the trunk only, and those tensors
      * stay unused. MiniMax-M2 (use_mtp) is read the same way. */
     if (strcmp(arch, "deepseek2") == 0 || strcmp(arch, "qwen35") == 0 ||
-        strcmp(arch, "minimax-m2") == 0) {
+        strcmp(arch, "qwen35moe") == 0 || strcmp(arch, "minimax-m2") == 0) {
         char nk[128];
         snprintf(nk, sizeof(nk), "%s.nextn_predict_layers", arch);
         const int nextn = (int)gguf_meta_u32(hdr, nk, 0);
@@ -1060,6 +1061,16 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         char sk[128];
         snprintf(sk, sizeof(sk), "%s.expert_shared_feed_forward_length", arch);
         const int shff = (int)gguf_meta_u32(hdr, sk, 0);
+        if (shff > cfg->hidden_dim) cfg->hidden_dim = shff;
+    }
+    /* Qwen3.5-MoE writes no feed_forward_length: the FFN buffers take the
+     * wider of an expert and the shared expert. */
+    if (strcmp(arch, "qwen35moe") == 0) {
+        char ek[128], sk[128];
+        snprintf(ek, sizeof(ek), "%s.expert_feed_forward_length", arch);
+        snprintf(sk, sizeof(sk), "%s.expert_shared_feed_forward_length", arch);
+        const int eff = (int)gguf_meta_u32(hdr, ek, 0), shff = (int)gguf_meta_u32(hdr, sk, 0);
+        if (eff > cfg->hidden_dim) cfg->hidden_dim = eff;
         if (shff > cfg->hidden_dim) cfg->hidden_dim = shff;
     }
     /* RWKV-7 has no attention heads (head_count 0): one notional head, as
@@ -1510,10 +1521,14 @@ static TernaryError moe_shape_check(const GGUFHeader *hdr, const MoEConfig *mc) 
     const uint64_t heads = MV("attention.head_count", 0);
     const uint64_t kv = MV("attention.head_count_kv", (uint32_t)heads);
     /* The FFN buffers' width (config_from_gguf): Qwen2-MoE's is the wider
-     * of feed_forward_length and the shared expert's. */
-    const uint64_t shff = strcmp(hdr->arch, "qwen2moe") == 0
+     * of feed_forward_length and the shared expert's; Qwen3.5-MoE has no
+     * feed_forward_length, so an expert's and the shared expert's. */
+    const int q35m = strcmp(hdr->arch, "qwen35moe") == 0;
+    const uint64_t shff = strcmp(hdr->arch, "qwen2moe") == 0 || q35m
                         ? MV("expert_shared_feed_forward_length", 0) : 0;
-    const uint64_t hid = shff > ff ? shff : ff;
+    const uint64_t eff = q35m ? MV("expert_feed_forward_length", 0) : 0;
+    uint64_t hid = shff > ff ? shff : ff;
+    if (eff > hid) hid = eff;
 #undef MV
     const uint64_t eh = (uint64_t)(mc->expert_hidden_dim > 0 ? mc->expert_hidden_dim : 0);
     const uint64_t sh = mc->n_shared_experts <= 0 ? 0
@@ -1602,6 +1617,40 @@ static TernaryError llama4_moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
     mc->weight_before_ffn   = 1;
     mc->n_shared_experts    = 1;
     mc->shared_expert_hidden_dim = mc->expert_hidden_dim;
+    mc->first_k_dense_replace = 0;
+    mc->is_moe = true;
+    return moe_shape_check(hdr, mc);
+}
+
+/* Qwen3.5-MoE's experts (llama.cpp qwen35moe.cpp), on top of the qwen35
+ * hybrid config: every layer routed, softmax top-k renormalized (times
+ * expert_weights_scale when given), and a shared SwiGLU expert of
+ * expert_shared_feed_forward_length rows scaled by
+ * sigmoid(ffn_gate_inp_shexp . x) when the file has one. */
+static TernaryError qwen35moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
+    char k[128];
+#define MK(suffix) (snprintf(k, sizeof(k), "%s." suffix, hdr->arch), k)
+    mc->num_experts         = (int)gguf_meta_u32(hdr, MK("expert_count"), 0);
+    mc->num_experts_per_tok = (int)gguf_meta_u32(hdr, MK("expert_used_count"), 0);
+    mc->expert_hidden_dim   = (int)gguf_meta_u32(hdr, MK("expert_feed_forward_length"), 0);
+    const uint32_t shff = gguf_meta_u32(hdr, MK("expert_shared_feed_forward_length"), 0);
+#undef MK
+    if (mc->num_experts <= 0 || mc->num_experts_per_tok <= 0 ||
+        mc->num_experts_per_tok > mc->num_experts || mc->expert_hidden_dim <= 0) {
+        fprintf(stderr, "[gguf_loader] qwen35moe: missing/invalid expert_count, "
+                        "expert_used_count or expert_feed_forward_length\n");
+        return TN_ERR_INVALID_CONFIG;
+    }
+    if (gguf_find_tensor(hdr, "blk.0.ffn_gate_up_exps.weight")) {
+        fprintf(stderr, "[gguf_loader] qwen35moe: fused gate+up expert tensors "
+                        "(ffn_gate_up_exps) are not supported\n");
+        return TN_ERR_UNSUPPORTED;
+    }
+    moe_config_read_gating(mc, hdr, MOE_GATING_SOFTMAX, 1);
+    if (shff > 0 && gguf_find_tensor(hdr, "blk.0.ffn_up_shexp.weight")) {
+        mc->n_shared_experts = 1;
+        mc->shared_expert_hidden_dim = (int)shff;
+    }
     mc->first_k_dense_replace = 0;
     mc->is_moe = true;
     return moe_shape_check(hdr, mc);
@@ -1813,12 +1862,15 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
         return TN_OK;
     }
 
-    if (strcmp(hdr->arch, "qwen35") == 0) {
+    if (strcmp(hdr->arch, "qwen35") == 0 || strcmp(hdr->arch, "qwen35moe") == 0) {
         /* Qwen3.5/3.6 hybrid Gated-DeltaNet + Gated-Attention.
          * Not MoE (is_moe/has_mla stay 0) — a distinct 3rd attention family,
          * gated purely by has_linear_attn. Key names verified against
          * llama.cpp src/models/qwen35.cpp + a real Ternary-Bonsai-27B-Q2_0.gguf
-         * header dump (see docs/ai/decision-log.md). */
+         * header dump (see docs/ai/decision-log.md). Qwen3.5-MoE (qwen35moe,
+         * llama.cpp qwen35moe.cpp) has the same layers with a routed FFN in
+         * every one: softmax top-k renormalized, plus a shared SwiGLU expert
+         * scaled by sigmoid(ffn_gate_inp_shexp . x), as Qwen2-MoE's. */
         char k[128];
 #define MK(suffix) (snprintf(k, sizeof(k), "%s." suffix, hdr->arch), k)
         mc->full_attention_interval = (int)gguf_meta_u32(hdr, MK("full_attention_interval"), 4);
@@ -1840,6 +1892,7 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
         TernaryError se = qwen35_shape_check(hdr, mc);
         if (se != TN_OK) return se;
         mc->has_linear_attn = 1;
+        if (strcmp(hdr->arch, "qwen35moe") == 0) return qwen35moe_config(mc, hdr);
         return TN_OK;
     }
 
@@ -2814,15 +2867,49 @@ static TernaryError weights_from_gguf_qwen35(
     int n_v_heads  = mc->ssm_time_step_rank;
     char name_buf[128];
 
+    /* Qwen3.5-MoE: the per-layer expert and shared-expert type arrays that
+     * load_routed_experts and load_shared_expert_raw fill (as the generic
+     * loader allocates them). */
+    if (mc->is_moe) {
+        w->expert_w2_quant_per_layer  = (int *)calloc((size_t)nl, sizeof(int));
+        w->expert_w13_quant_per_layer = (int *)calloc((size_t)nl, sizeof(int));
+        if (!w->expert_w2_quant_per_layer || !w->expert_w13_quant_per_layer) return TN_ERR_OOM;
+    }
+    if (mc->n_shared_experts > 0) {
+        w->shared_w1_type_per_layer = (int *)calloc((size_t)nl, sizeof(int));
+        w->shared_w2_type_per_layer = (int *)calloc((size_t)nl, sizeof(int));
+        w->shared_w3_type_per_layer = (int *)calloc((size_t)nl, sizeof(int));
+        if (!w->shared_w1_type_per_layer || !w->shared_w2_type_per_layer ||
+            !w->shared_w3_type_per_layer)
+            return TN_ERR_OOM;
+    }
+
     for (int l = 0; l < nl; l++) {
         Q35_LOAD_NORM(w->rms_att_weight, "attn_norm.weight", dim);
         Q35_LOAD_NORM(w->rms_ffn_weight, "post_attention_norm.weight", dim);
 
-        /* Dense SwiGLU FFN — shared by both layer types, same as generic path */
-        Q35_PROJ(w->w1, w->w1_type, "ffn_gate.weight", hidden_dim, dim);
-        Q35_PROJ(w->w3, w->w3_type, "ffn_up.weight", hidden_dim, dim);
-        Q35_PROJ(w->w2, w->w2_type, "ffn_down.weight", dim, hidden_dim);
-        w->s1[l] = w->s2[l] = w->s3[l] = 1.0f;
+        if (mc->is_moe) {
+            /* Qwen3.5-MoE: the router and routed experts, and the shared
+             * expert with its sigmoid gate, in place of the dense FFN. */
+            TernaryError re = load_routed_experts(w, hdr, store, l, dim, mc->num_experts,
+                                                  mc->expert_hidden_dim);
+            if (re == TN_OK && mc->n_shared_experts > 0) {
+                re = load_shared_expert_raw(w, hdr, l, dim, mc->shared_expert_hidden_dim);
+                if (re == TN_OK) {
+                    /* F32 as bartowski's files store it; F16/BF16 decoded. */
+                    snprintf(name_buf, sizeof(name_buf), "blk.%d.ffn_gate_inp_shexp.weight", l);
+                    w->moe_shared_gate[l] = norm_to_f32(hdr, name_buf, (size_t)dim, store);
+                    if (!w->moe_shared_gate[l]) re = TN_ERR_INVALID_WEIGHTS;
+                }
+            }
+            if (re != TN_OK) return re;
+        } else {
+            /* Dense SwiGLU FFN, shared by both layer types, as the generic path's */
+            Q35_PROJ(w->w1, w->w1_type, "ffn_gate.weight", hidden_dim, dim);
+            Q35_PROJ(w->w3, w->w3_type, "ffn_up.weight", hidden_dim, dim);
+            Q35_PROJ(w->w2, w->w2_type, "ffn_down.weight", dim, hidden_dim);
+            w->s1[l] = w->s2[l] = w->s3[l] = 1.0f;
+        }
 
         if (q35_layer_is_full_attn(mc, l)) {
             /* Full attention: GQA + QK-norm + partial rotary + gated output.
@@ -4096,7 +4183,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
      * No classifier-quant build here: the LM head stays zero-copy Q2_0
      * (see weights_from_gguf_qwen35 / forward.c's q35_is_q2_0_model branch),
      * not the BF16 table weights_build_classifier_quant() expects. */
-    if (strcmp(hdr->arch, "qwen35") == 0) {
+    if (strcmp(hdr->arch, "qwen35") == 0 || strcmp(hdr->arch, "qwen35moe") == 0) {
         MoEConfig mc;
         TernaryError e = moe_config_from_gguf(&mc, hdr);
         if (e != TN_OK) return e;
