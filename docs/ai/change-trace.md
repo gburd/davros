@@ -204,6 +204,36 @@
 - Open: Qwen3.8, the IQ expert dots (5-106), MiniMax-M2's 83 GB split file (needs more than
   64 GB of RAM).
 
+### 2026-12-03: placement rows 5-39, 5-40, 5-42 (part 3), 2-27 (wip/w8-place, ROADMAP 5.4, 5.6)
+
+- What: `--placement auto` times a one-row decode step of its fitted MoE split against every layer's
+  experts on the host and keeps the second when 10% faster (up to 4 slots; `device_setup.c`
+  `moe_host_all`). CUDA tensor parallel sums the ranks' partials with NCCL, loaded by dlopen like
+  the CUDA runtime (`cuda/cu_nccl.c`; `DAVROS_NCCL=0` off, mapped host memory otherwise), and splits
+  the classifier by vocabulary across the ranks of the last part. After a `--device` list's parts
+  exist, the server times one step on the first device alone and warns when that is 5% faster
+  (`device_multi.c`). `/metrics` counts a MoE split's host experts as cpu0's busy time (row 2-27).
+- Why: auto kept 11 of Qwen3-30B's 48 expert layers on floki's RTX, where the GPU's grouped expert
+  matmul is latency-bound at one row (48 against 35 ms a token); the mapped-host all-reduce cost
+  about 220 us a sync point on four T4s; rank 0 held the whole head; 5.6 asks for the warning; a
+  split's busy shares read cpu0 0% (the L4 run).
+- Measured: Qwen2.5-72B Q4_K_M TP 4 on 4 T4s: NCCL 1.13/1.20/1.33x tok/s at c1/c4/c16 (3 rounds),
+  the vocabulary split another 1.03/1.04/1.07x (2 rounds); UHD 630 one-row probe 166 against 37 ms.
+- Verified: c7i matrices p16/p17 (gcc+clang, check-dst, VULKAN=1 on Ubuntu glslc), arnold UHD 630
+  test_backend_split 144/144, test_vk_ops 415/415, test_vk_model 585/585, e2e_moe_split 19/19,
+  e2e_gpu_split 21/21; the CUDA leg on g4dn.12xlarge and floki.
+- Review w8-place-2 (2026-12-04): NCCL above 2 ranks caps same_kernel_rows at the step's rows
+  (its ring's order follows the element count); a step under NCCL has a 30 s deadline, past which
+  every comm is aborted and the group continues on the mapped path; NCCL below 2.9 and
+  `NCCL_LAUNCH_MODE=GROUP` keep the mapped path. The all-host shape takes the freed VRAM as
+  context, needs its experts to fit 90% of free RAM, and is not probed with `--moe-cache-mib`.
+  5-42's pipelined estimate is the planner's round. Tests: test_cu_nccl (stand-in libnccl),
+  test_cu_model's TP batch-invariance and NCCL fault checks (DAVROS_CU_TP4=1 over 4 GPUs),
+  e2e_moe_split and e2e_multi_gpu checks, each with a failing plant. On 4 x T4 (NCCL 2.28.9):
+  TP 4 under NCCL 6/6 rows bit-identical with the cap, 0/12 with the old rule; a rank missing
+  fails the step after 2.6 s (budget 2 s) and NCCL is aborted, where without the deadline the
+  step never returns.
+
 ### 2026-12-04: the TLS ticket key rotates (wip/w8-xtc8d, row 2-29)
 
 - What: with `--tls-session-tickets <s>`, server_setup loads a random ticket key
