@@ -184,6 +184,45 @@ static void test_spm(void) {
     tokenizer_free(&t);
 }
 
+/* An old Gemma 1 GGUF: no add_space_prefix, turn markers typed NORMAL. They
+ * load as today's converter writes them (no dummy prefix, markers control),
+ * which gives transformers' ids; another SPM architecture keeps the file's
+ * types and the SPM default prefix. */
+static int load_old_gemma1(Tokenizer *t, const char *arch) {
+    const char *toks[] = { "<pad>", "<eos>", "<bos>", "<unk>", "<start_of_turn>", "<end_of_turn>",
+                           "\n", SP, "h", "i", "hi", SP "hi" };
+    const float sc[] = { 0, 0, 0, 0, 0, 0, 0, -1, -2, -2, -1, -1 };
+    const int32_t ty[] = { 3, 3, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1 };
+    Buf b = { 0 };
+    kv_str(&b, "general.architecture", arch);
+    kv_str(&b, "tokenizer.ggml.model", "llama");
+    kv_strs(&b, "tokenizer.ggml.tokens", toks, 12);
+    kv_f32s(&b, "tokenizer.ggml.scores", sc, 12);
+    kv_i32s(&b, "tokenizer.ggml.token_type", ty, 12);
+    kv_u32(&b, "tokenizer.ggml.bos_token_id", 2);
+    kv_u32(&b, "tokenizer.ggml.eos_token_id", 1);
+    return load(t, &b);
+}
+
+static void test_old_gemma1_metadata(void) {
+    Tokenizer t;
+    TEST_ASSERT(load_old_gemma1(&t, "gemma"), "load old Gemma 1 vocab");
+    TEST_ASSERT(t.add_space_prefix == 0, "gemma: no dummy prefix");
+    EXPECT_IDS(&t, "<start_of_turn>hi<end_of_turn>\nhi", 4, 10, 5, 6, 10);
+    int control = 0;
+    for (int i = 0; i < t.n_special; i++)
+        control |= t.special_token_ids[i] == 5 && t.special_is_control[i];
+    TEST_ASSERT(control, "gemma: <end_of_turn> is control (user text cannot write it)");
+    tokenizer_free(&t);
+
+    TEST_ASSERT(load_old_gemma1(&t, "llama"), "load the same vocab as llama");
+    TEST_ASSERT(t.add_space_prefix == 1, "llama: the SPM default prefix");
+    int special = 0;
+    for (int i = 0; i < t.n_special; i++) special |= t.special_token_ids[i] == 5;
+    TEST_ASSERT(!special, "llama: a NORMAL <end_of_turn> is not special");
+    tokenizer_free(&t);
+}
+
 /* ── WordPiece ─────────────────────────────────────────────────────────── */
 
 enum { W_PAD, W_UNK, W_CLS, W_SEP, W_HELLO, W_WOR, W_LD, W_BANG, W_CAFE, W_X, W_CH };
@@ -492,6 +531,7 @@ static void test_max_tokens(void) {
 int main(void) {
     printf("=== GGUF tokenizer types (synthetic vocabularies) ===\n");
     RUN_TEST(test_spm);
+    RUN_TEST(test_old_gemma1_metadata);
     RUN_TEST(test_wpm);
     RUN_TEST(test_ugm);
     RUN_TEST(test_bpe_gemma4);

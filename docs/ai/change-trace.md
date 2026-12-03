@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-03: old Gemma 1 GGUFs read with today's converter metadata (wip/w8-api8b, row 3-46)
+
+- What: for `general.architecture` "gemma", `tokenizer_load_from_gguf()` types `<start_of_turn>` and
+  `<end_of_turn>` CONTROL when the file says NORMAL and defaults `add_space_prefix` to false
+  when the key is absent.
+- Why: models8's fixture found davros's Gemma 1.1 chat prompt differing from llama.cpp's at
+  index 14. Three tokenizers on chat-turns, arnold (gemma-1.1-2b-it Q8_0 from ggml-org; bartowski's
+  and lmstudio's files have the same metadata): transformers (google's tokenizer.json via the
+  unsloth mirror; its SentencePiece model has add_dummy_prefix 0, both markers special) gives
+  `[2, 106, 1645, 108, ...]` and "The capital" as 651 "The"; llama.cpp gives text pieces for
+  `<start_of_turn>`, 107 (its EOT auto-detection forces that one to control) then 235248 "▁", and
+  714 "▁The"; davros gave text pieces for both and 714. llama.cpp's converter now writes
+  add_space_prefix false and the markers CONTROL (conversion/gemma.py:37, base.py:2631); on the
+  same weights with that metadata (scratch patch of the header) llama-server's ids equal
+  transformers' exactly, and so do davros's after this change. So transformers is right and the
+  old files' metadata is the bug; davros follows transformers, not llama.cpp on the old file.
+- Verified: test_tokenizer_types 79/79 (planted, gemma1 forced off: 3 checks fail); the probe
+  on the real file gives transformers' 30 chat-turns ids and `[2, 651, 6037, 576, 6081, 603]`.
+
 ### 2026-12-03: the official BitNet GGUF's chat template replaced at load (wip/w8-api8b, row 3-49)
 
 - What: `tokenizer_load_from_gguf()` replaces a `tokenizer.chat_template` that contains

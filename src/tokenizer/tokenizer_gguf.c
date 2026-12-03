@@ -167,6 +167,17 @@ TernaryError tokenizer_load_from_gguf(Tokenizer *t, const GGUFHeader *hdr) {
     }
     t->unk_token_id = -1;
 
+    /* Gemma 1 GGUFs converted before mid-2024 (ggml-org's, bartowski's and
+     * lmstudio's gemma-1.1-2b-it among them) carry no add_space_prefix and
+     * type <start_of_turn> and <end_of_turn> NORMAL, so the turn markers
+     * encode as text and every text gets a leading U+2581. transformers'
+     * tokenizer for the same model has no dummy prefix and both markers
+     * special, and llama.cpp's converter now writes add_space_prefix false and
+     * the markers CONTROL (conversion/gemma.py, base.py); read the old files
+     * as it writes them now. */
+    const char *arch = gguf_meta_str(hdr, "general.architecture");
+    const int gemma1 = arch && strcmp(arch, "gemma") == 0;
+
     /* 2. Load vocab tokens array */
     GGUFValType elem_type = GGUF_VAL_STRING;
     const void *tokens_data = gguf_meta_array_data(hdr, "tokenizer.ggml.tokens", &elem_type);
@@ -319,6 +330,10 @@ TernaryError tokenizer_load_from_gguf(Tokenizer *t, const GGUFHeader *hdr) {
                 for (int i = 0; i < t->vocab_size && (uint64_t)i < tt_count; i++) {
                     int32_t ttype;
                     memcpy(&ttype, tt_bytes + (size_t)i * sizeof(int32_t), sizeof(int32_t));
+                    if (gemma1 && ttype == 1 && t->vocab[i] &&
+                        (strcmp(t->vocab[i], "<start_of_turn>") == 0 ||
+                         strcmp(t->vocab[i], "<end_of_turn>") == 0))
+                        ttype = 3;
                     /* Include: UNKNOWN(2), CONTROL(3), USER_DEFINED(4), as
                      * llama.cpp's special-token cache (<unk> in text is id 0
                      * for Llama 2). Exclude: NORMAL(1), BYTE(6), UNUSED(5). */
@@ -376,7 +391,7 @@ TernaryError tokenizer_load_from_gguf(Tokenizer *t, const GGUFHeader *hdr) {
     {
         const GGUFMeta *m = gguf_meta_find(hdr, "tokenizer.ggml.add_space_prefix");
         t->add_space_prefix = (m && m->val_type == GGUF_VAL_BOOL) ? m->val.boolean != 0
-                            : t->vocab_type == TN_VOCAB_SPM;
+                            : t->vocab_type == TN_VOCAB_SPM && !gemma1;
         m = gguf_meta_find(hdr, "tokenizer.ggml.normalizer.lowercase");
         t->wpm_lowercase = (m && m->val_type == GGUF_VAL_BOOL) ? m->val.boolean != 0 : 1;
         m = gguf_meta_find(hdr, "tokenizer.ggml.normalizer.strip_accents");
