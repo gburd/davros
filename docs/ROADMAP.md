@@ -815,7 +815,9 @@ to follow.
    so ARM is not limited to ternary models. (M) (**2026-12-03**: `make dist` on AArch64 builds a
    portable binary with a dotprod kernel copy chosen at start; the CPUID cache probe gives each CPU
    200 ms and walks every CPU only on hybrid parts, so a CPU that never runs no longer hangs every
-   start. musl is in review.)
+   start. musl: gcc and clang on Alpine 3.22 pass every test binary under trapping UBSan (musl has no
+   sanitizer runtimes), with 8 MiB thread stacks; the e2e scripts pass in a container with a 2 GB
+   /dev/shm.)
 2. FreeBSD and Solnix x86-64: feature macros, `gmake`, `-lsocket -lnsl`, the kqueue and event
    ports backends of libxtc. Hosts: nuc (FreeBSD, Radeon Vega M) and lixi (illumos, i9-12900H). (M)
    (**done 2026-11-25**: plain `gmake` on both; `gmake test` passes 139 binaries on FreeBSD 15.1
