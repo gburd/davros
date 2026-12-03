@@ -474,6 +474,18 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
         unused_all += cu_model_arena_unused(cu_tp_rank(g, r));
         cu_model_set_q8_activations(cu_tp_rank(g, r), 0);
     }
+    /* The classifier split by vocabulary: rank 0 holds about 1/n of the
+     * head, so its bytes sit within a head's share of the other ranks'. */
+    {
+        const MoEConfig *mc = &M->moe_config;
+        size_t b0 = cu_tp_fixed_bytes(&M->config, &M->weights, mc, 0, L, 320, 16, 0, n);
+        size_t b1 = cu_tp_fixed_bytes(&M->config, &M->weights, mc, 0, L, 320, 16, 1, n);
+        size_t cls = (size_t)M->config.vocab_size * (size_t)M->config.dim;   /* >= its bytes */
+        printf("  tensor parallel x%d: rank 0 %.1f MB, rank 1 %.1f MB (the head %.1f MB whole)\n",
+               n, b0 / 1e6, b1 / 1e6, cls / 1e6);
+        TEST_ASSERT(b0 < b1 + cls / (size_t)n + ((size_t)8 << 20),
+                    "tensor parallel: rank 0 holds a vocabulary share of the head, not all of it");
+    }
     if (i0 >= 0 && i0 == i1) {
         char what[64];
         snprintf(what, sizeof(what), "tensor parallel x%d, every rank", n);

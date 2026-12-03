@@ -547,6 +547,13 @@ struct CuModel {
     /* The group's NCCL communicators (cu_tp_create; NULL: the mapped-host
      * all-reduce): tp_out sums tp_part over the ranks there, in place. */
     CuNcclGroup *tp_nccl;
+    /* The classifier split by vocabulary (ROADMAP 5.6, row 5-40): every
+     * rank of the last part holds rows [cls_v0, cls_v0 + cls_vn) of the
+     * head (head 1) and writes those logits into rank 0's out_h, whose
+     * address and pitch out_all names (rank 0's own out_h, the group's
+     * host view). tp_n 1: the whole vocabulary, out_all = out_h. */
+    int head, cls_v0, cls_vn;
+    float *out_all;
 };
 
 static int head_width(const Config *cfg, const MoEConfig *mc) {
@@ -1204,29 +1211,56 @@ void cu_dev_add_busy(CuDev *d, unsigned long long ns) {
 
 /* The classifier: the loader's raw Q8_0 / K-quant head as stored, else
  * F16 from the BF16 or F32 table. */
+/* The classifier's loader type as upload_cls stores it: the raw form
+ * (Q8_0, Q6_K, Q4_K), else F16 from the BF16 or F32 copy. */
+static int cls_type(const TransformerWeights *w) {
+    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q8_0) return WEIGHT_TYPE_Q8_0;
+    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q6_K) return WEIGHT_TYPE_Q6K;
+    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q4_K) return WEIGHT_TYPE_Q4K;
+    return WEIGHT_TYPE_F16;
+}
+
+/* Rank r of n's rows of the classifier (row slices: a vocabulary entry is
+ * one row, whole, so any type slices): vn rows from v0, in 64s with the
+ * remainder on the last rank. n 1: the whole vocabulary. */
+typedef struct { int v0, vn; } TpVocab;
+
+static TpVocab tp_vocab(const TransformerWeights *w, int vocab, int r, int n) {
+    (void)w;
+    TpVocab v = { 0, vocab };
+    if (n <= 1) return v;
+    const int per = (vocab / n) / 64 * 64;
+    v.v0 = per * r;
+    v.vn = r == n - 1 ? vocab - v.v0 : per;
+    return v;
+}
+
+/* The head's rows [cls_v0, cls_v0 + cls_vn) on the device. */
 static int upload_cls(CuModel *m) {
     const TransformerWeights *w = m->w;
-    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q8_0)
-        return upload_weight(m, &m->cls, w->wcls_raw, WEIGHT_TYPE_Q8_0, m->dim, m->vocab);
-    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q6_K)
-        return upload_weight(m, &m->cls, w->wcls_raw, WEIGHT_TYPE_Q6K, m->dim, m->vocab);
-    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q4_K)
-        return upload_weight(m, &m->cls, w->wcls_raw, WEIGHT_TYPE_Q4K, m->dim, m->vocab);
-    size_t e = (size_t)m->vocab * (size_t)m->dim;
+    const int t = cls_type(w);
+    if (t != WEIGHT_TYPE_F16) {
+        const size_t rb = tp_row_bytes(t, m->dim);
+        const unsigned char *rows = (const unsigned char *)w->wcls_raw + (size_t)m->cls_v0 * rb;
+        return upload_weight(m, &m->cls, rows, t, m->dim, m->cls_vn);
+    }
+    size_t e = (size_t)m->cls_vn * (size_t)m->dim, off = (size_t)m->cls_v0 * (size_t)m->dim;
     uint16_t *h = (uint16_t *)malloc(e * sizeof(uint16_t));
     if (!h) return -1;
     const uint16_t *bf = w->wcls ? w->wcls : w->token_embedding_table;
+    if (bf) bf += off;
+    const float *ef = w->embd_f32 ? w->embd_f32 + off : NULL;
     for (size_t i = 0; i < e; i++) {
         float f;
         if (bf) {
             uint32_t u = (uint32_t)bf[i] << 16;
             memcpy(&f, &u, 4);
         } else {
-            f = w->embd_f32[i];
+            f = ef[i];
         }
         h[i] = dv_float_to_half(f);
     }
-    int rc = upload_weight(m, &m->cls, h, WEIGHT_TYPE_F16, m->dim, m->vocab);
+    int rc = upload_weight(m, &m->cls, h, WEIGHT_TYPE_F16, m->dim, m->cls_vn);
     free(h);
     return rc;
 }
@@ -1271,7 +1305,7 @@ static void make_f16_copies(CuModel *m) {
             CuW *t[7] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3 };
             memcpy(ws, t, sizeof(t));
             k = 7;
-        } else if (m->last) {
+        } else if (m->head) {
             ws[0] = &m->cls;
             k = 1;
         }
@@ -1441,7 +1475,7 @@ static int alloc_buffers(CuModel *m) {
     if (qd > wide) wide = qd;
     m->xh = dev_take(m, R * wide * 2);
     m->xq = dev_take(m, R * wide + R * (wide / 32) * 4);
-    if (m->last) m->logits = (float *)dev_take(m, R * (size_t)m->vocab * 4);
+    if (m->head) m->logits = (float *)dev_take(m, R * (size_t)m->cls_vn * 4);
     if (m->tr_wide > 0) m->xr = (float *)dev_take(m, R * (size_t)m->tr_wide * 4);
     m->attn_chunk = (m->max_seq + CU_ATTN_MAX_SPLIT - 1) / CU_ATTN_MAX_SPLIT;
     if (m->attn_chunk < CU_ATTN_MIN_CHUNK) m->attn_chunk = CU_ATTN_MIN_CHUNK;
@@ -1469,9 +1503,15 @@ static int alloc_buffers(CuModel *m) {
     /* x rows, then pos, slot, idx (R each), run blocks (2R), the rest (R). */
     m->meta_bytes = R * dim * 4 + 6 * R * 4;
     m->meta_d = (char *)dev_take(m, m->meta_bytes);
+    /* Rank 0 of the last part holds every rank's logits (out_all); the
+     * other ranks' heads write into it and need no output of their own. */
     size_t out = R * (m->last ? (size_t)m->vocab : dim) * 4;
+    if (m->head && !m->last) out = 16;
     if (cudaMallocHost((void **)&m->meta_h, m->meta_bytes) != cudaSuccess) m->meta_h = NULL;
-    if (cudaMallocHost((void **)&m->out_h, out) != cudaSuccess) m->out_h = NULL;
+    /* Portable: other devices' ranks copy their logits into rank 0's. */
+    if (cudaHostAlloc((void **)&m->out_h, out, cudaHostAllocPortable) != cudaSuccess)
+        m->out_h = NULL;
+    m->out_all = m->out_h;
     if (m->tp_n > 1) {
         m->tp_part = (float *)dev_take(m, R * dim * 4);
         m->tp_counter = (unsigned *)dev_take(m, 16);
@@ -1486,7 +1526,7 @@ static int alloc_buffers(CuModel *m) {
     if (m->host && !m->hx_h) return -1;
     return m->kc && m->vc && m->x && m->xb && m->q && m->k && m->v && m->att && m->hb && m->hb2 && m->xh && m->xq &&
            (m->tr_wide == 0 || m->xr) &&
-           (!m->last || m->logits) && (m->attn_split == 1 || m->attn_part) && m->meta_d && m->meta_h &&
+           (!m->head || m->logits) && (m->attn_split == 1 || m->attn_part) && m->meta_d && m->meta_h &&
            m->out_h ? 0 : -1;
 }
 
@@ -1593,6 +1633,12 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     m->kv_q8 = cu_kv_q8(m->hd);
     m->l0 = l0; m->n_layers = l1 - l0; m->first = l0 == 0;
     m->last = l1 == cfg->n_layers && m->tp_rank == 0;
+    m->head = l1 == cfg->n_layers;
+    {
+        const TpVocab tv = tp_vocab(w, cfg->vocab_size, m->tp_rank, m->tp_n);
+        m->cls_v0 = tv.v0;
+        m->cls_vn = tv.vn;
+    }
     m->gemm_rows = CU_GEMM_ROWS;
     if (getenv("DAVROS_CU_GEMM_ROWS")) m->gemm_rows = atoi(getenv("DAVROS_CU_GEMM_ROWS"));   /* tuning */
     if (m->gemm_rows < 1) m->gemm_rows = CU_GEMM_ROWS;
@@ -1615,7 +1661,7 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     m->device_bytes = alloc_cost(m->arena_cap);
     for (int i = 0; i < m->n_layers; i++)
         if (upload_layer(m, &m->L[i], mc, l0 + i) != 0) FAIL("out of device memory uploading the weights");
-    if (m->last) {
+    if (m->head) {
         m->rms_final = (float *)dev_upload(m, w->rms_final_weight, (size_t)m->dim * 4);
         if (!m->rms_final || upload_cls(m) != 0) FAIL("out of device memory uploading the classifier");
     }
@@ -1671,13 +1717,12 @@ static size_t weight_bytes(const void *src, int t, int n, int d) {
 
 /* The classifier's bytes as upload_cls stores it. */
 static size_t cls_bytes(const TransformerWeights *w, int dim, int vocab) {
-    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q8_0)
-        return plain_bytes(CU_WT_Q8_0, dim, vocab);
-    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q6_K)
-        return plain_bytes(CU_WT_Q6K, dim, vocab);
-    if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q4_K)
-        return plain_bytes(CU_WT_Q4K, dim, vocab);
-    return plain_bytes(CU_WT_F16, dim, vocab);
+    switch (cls_type(w)) {
+    case WEIGHT_TYPE_Q8_0: return plain_bytes(CU_WT_Q8_0, dim, vocab);
+    case WEIGHT_TYPE_Q6K: return plain_bytes(CU_WT_Q6K, dim, vocab);
+    case WEIGHT_TYPE_Q4K: return plain_bytes(CU_WT_Q4K, dim, vocab);
+    default: return plain_bytes(CU_WT_F16, dim, vocab);
+    }
 }
 
 /* The device bytes of projection i of layer l (loader type *t) as rank r
@@ -1723,7 +1768,8 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
     const size_t fqd = hd * (size_t)cfg->n_heads, fkvd = hd * (size_t)cfg->n_kv_heads,
                  fhid = (size_t)cfg->hidden_dim;
     const size_t kvd = hd * (size_t)sh.nk, qd = hd * (size_t)sh.nq, hid = (size_t)sh.hid;
-    const int last = l1 == cfg->n_layers && rank == 0;
+    const int head = l1 == cfg->n_layers;
+    const TpVocab tv = tp_vocab(w, cfg->vocab_size, rank, n);
     size_t total = 0, tr_wide = 0;
 #define PIECE(bytes) (total += arena_round(bytes))
     /* Step 1: the layers, as upload_layer (upload_proj's shares). */
@@ -1770,9 +1816,9 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
         }
     }
     /* Step 2: the head and the RoPE table. */
-    if (last) {
+    if (head) {
         PIECE(dim * 4);
-        PIECE(cls_bytes(w, (int)dim, cfg->vocab_size));
+        PIECE(cls_bytes(w, (int)dim, tv.vn));
     }
     PIECE(hd / 2 * 4);
     /* Step 3: alloc_buffers' scratch (the KV is its own allocation). */
@@ -1782,7 +1828,7 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
     for (int k = 0; k < 8; k++) PIECE(rows[k] * 4);
     PIECE(R * wide * 2);
     PIECE(R * wide + R * (wide / 32) * 4);
-    if (last) PIECE(R * (size_t)cfg->vocab_size * 4);
+    if (head) PIECE(R * (size_t)tv.vn * 4);
     if (tr_wide > 0) PIECE(R * tr_wide * 4);
     size_t chunk = ((size_t)max_seq + CU_ATTN_MAX_SPLIT - 1) / CU_ATTN_MAX_SPLIT;
     if (chunk < CU_ATTN_MIN_CHUNK) chunk = CU_ATTN_MIN_CHUNK;
@@ -2139,9 +2185,10 @@ static void record_out(CuModel *m, int n, int nw) {
     if (m->tp_n > 1 && cudaMemcpyAsync(m->tp_err_h, m->tp_err, sizeof(int), cudaMemcpyDeviceToHost,
                                        s) != cudaSuccess)
         m->failed = 1;
-    if (m->tp_rank > 0) return;   /* the classifier and the hidden rows out are rank 0's */
-    if (!m->last) {
-        if (cudaMemcpyAsync(m->out_h, m->x, (size_t)n * dim * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess)
+    if (!m->head) {
+        /* The hidden rows out are rank 0's (every rank's x is the same). */
+        if (m->tp_rank == 0 && cudaMemcpyAsync(m->out_h, m->x, (size_t)n * dim * 4,
+                                               cudaMemcpyDeviceToHost, s) != cudaSuccess)
             m->failed = 1;
         return;
     }
@@ -2150,7 +2197,11 @@ static void record_out(CuModel *m, int n, int nw) {
     CHK(cu_rmsnorm(st, m->xb, m->rms_final, m->xb, dim, nw, m->cfg->rms_norm_eps));
     m->xh_of = m->xq_of = NULL;
     mm(m, &m->cls, m->xb, m->logits, nw, 0);
-    if (cudaMemcpyAsync(m->out_h, m->logits, (size_t)nw * m->vocab * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess)
+    /* This rank's vocabulary columns of every wanted row, into rank 0's
+     * logits (pitch vocab): the group's end waits for every rank's copy. */
+    if (cudaMemcpy2DAsync(m->out_all + m->cls_v0, (size_t)m->vocab * 4, m->logits,
+                          (size_t)m->cls_vn * 4, (size_t)m->cls_vn * 4, (size_t)nw,
+                          cudaMemcpyDeviceToHost, s) != cudaSuccess)
         m->failed = 1;
 }
 
@@ -2302,7 +2353,7 @@ static int same_rows_w(const CuModel *m, const CuW *wt, int rows, int lim) {
 int cu_model_same_kernel_rows(const CuModel *m, int rows) {
     if (!m || rows < 1) return rows;
     int lim = m->max_rows;
-    if (m->last) lim = same_rows_w(m, &m->cls, rows, lim);
+    if (m->head) lim = same_rows_w(m, &m->cls, rows, lim);
     for (int l = 0; l < m->n_layers; l++) {
         const CuLayer *y = &m->L[l];
         const CuW *ws[7] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3 };
@@ -2339,7 +2390,7 @@ static int stage_meta(CuModel *m, const DvStep *st) {
         }
         posb[r] = st->pos[r];
         slotb[r] = st->slot[r];
-        if (m->last && (!st->want || st->want[r])) idx[nw++] = r;
+        if (m->head && (!st->want || st->want[r])) idx[nw++] = r;
     }
     plan_attn_rows(m, st->pos, st->slot, st->want, n, idx + R);
     m->run_blocks += (unsigned long long)m->n_blocks;
@@ -2584,6 +2635,8 @@ CuTp *cu_tp_create(CuDev *const *d, int n, const Config *cfg, const TransformerW
         }
         g->rank[r]->tp_nccl = g->nccl;
     }
+    /* Every rank's head slice writes rank 0's logits. */
+    for (int r = 1; r < n; r++) g->rank[r]->out_all = g->rank[0]->out_h;
     /* A first all-reduce of every rank together (an NCCL group), so the
      * steps' calls, one rank after another, never start a connection. */
     if (g->nccl) {
@@ -2704,7 +2757,7 @@ int cu_tp_begin(CuTp *g, const DvStep *st, int *fence_fd) {
     for (int r = 0; r < g->n; r++) {
         CuModel *m = g->rank[r];
         cudaSetDevice(m->dev->index);
-        gx[r] = graph_for(m, st->n, r == 0 ? nw : 0);
+        gx[r] = graph_for(m, st->n, m->head ? nw : 0);   /* every head rank its vocab slice */
         all &= gx[r] != NULL;
     }
     for (int r = g->n - 1; r >= 0; r--) {
@@ -2734,7 +2787,7 @@ int cu_tp_begin(CuTp *g, const DvStep *st, int *fence_fd) {
         for (int r = g->n - 1; r >= 0; r--) {
             if (r == g->drop) continue;
             cudaSetDevice(g->rank[r]->dev->index);
-            record_out(g->rank[r], st->n, r == 0 ? nw : 0);
+            record_out(g->rank[r], st->n, g->rank[r]->head ? nw : 0);
         }
     }
     g->drop = -1;

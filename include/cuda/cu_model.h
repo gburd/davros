@@ -166,14 +166,15 @@ int cu_model_forward(CuModel *m, const DvStep *s, float *out);
  * their query heads, FFN rows in the same shares (multiples of 32), and
  * the matching columns of the attention output and FFN down projections;
  * after each of those two projections the ranks' partial sums are added
- * by cu_tp_allreduce through host memory every rank maps (no peer access
- * needed), so every rank's hidden rows hold the same bits. Rank 0 runs
- * the classifier on the whole vocabulary. A step queues every rank's
- * work on its own stream; rank 0's end waits for the others', and its
- * fence is the group's. The ranks' KV is a share of each layer's, so the
- * group holds n times the context one GPU would at the same memory. The
- * devices must outlive the group; each stays usable by one thread at a
- * time (the group's caller). */
+ * (through NCCL where it loads, cuda/cu_nccl.h; else by cu_tp_allreduce
+ * through host memory every rank maps, no peer access needed), so every
+ * rank's hidden rows hold the same bits. Each head rank runs the
+ * classifier on its slice of the vocabulary, written into rank 0's
+ * logits. A step queues every rank's work on its own stream; rank 0's
+ * end waits for the others', and its fence is the group's. The ranks'
+ * KV is a share of each layer's, so the group holds n times the context
+ * one GPU would at the same memory. The devices must outlive the group;
+ * each stays usable by one thread at a time (the group's caller). */
 #define CU_TP_MAX DV_TP_MAX
 #define CU_TP_MAX_STR DV_TP_MAX_STR
 typedef struct CuTp CuTp;

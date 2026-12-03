@@ -242,7 +242,7 @@ static void size_rooms(MultiDev *d, int n) {
  * fails (a type it does not take: supported() refused it already). */
 static size_t part_fixed(const MultiDev *di, const Config *cfg, const TransformerWeights *w,
                          const MoEConfig *mc, size_t file, int l0, int l1, int max_seq, int rows) {
-    if (di->tp > 1) {   /* a run: its largest rank's share (rank 0 holds the classifier) */
+    if (di->tp > 1) {   /* a run: its largest rank's share */
         DvPartSpec s = { l0, l1, 1, max_seq, rows, mc, NULL };
         size_t most = 0;
         for (int r = 0; r < di->tp; r++) {
