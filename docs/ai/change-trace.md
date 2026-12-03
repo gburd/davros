@@ -184,6 +184,25 @@
   `ternary_matmul_packed_vnni_quant()`. `TN_CALIB_VERSION` 4: old caches timed one kernel under
   several names. test_threading checks the forced kernel's bits on both pool paths.
 
+### 2026-12-03: the SIMD pool turns on xtc_par's contended window (wip/w8-xtc8c, report 33)
+
+- What: `threadpool_create_ex` sets `xtc_par_opts_t.contended_ns` to 1 s (`TP_CONTENDED_MS`;
+  `DAVROS_POOL_CONTENDED_MS` overrides it, 0 turns it off): when a pool thread loses its core
+  twice 5-50 ms apart, every thread polls `spin_ns / 6` (50 us) for the next second.
+- Why: decode lost about 5% to davros's old pool on a shared core because `xtc_par` polled
+  300 us there too. c7i.4xlarge, 8 threads on CPUs 0-7, SmolLM2-1.7B Q8_0, busy loop on CPU 3,
+  6 interleaved rounds: off 26.06, 20 ms 26.67, 100 ms 27.57, 1 s 28.54 tok/s (+9.5%, every
+  round; a confirmation run of the committed default 26.07 against 28.55). Quiet host, 6 rounds:
+  every arm 35.25-35.28 (A/A 35.25/35.26). libxtc's own worry, a stray burst opening the window
+  for nothing: 2 ms on CPU 3 every 1.1 s, 8 rounds, 1 s read 35.17 against 35.26 off, inside
+  the quiet rounds' 34.89-35.35. libxtc keeps it off by default because a 1 s window lost 14.6%
+  on 19 of 50 stray-fired runs of its 100-200 us dispatch benchmark; davros's decode
+  dispatches did not show that.
+- No unit test: the window changes only poll lengths, so a test that fails without it is a
+  timing test on a shared core; the A/B above (the window-off arm is the plant) is the evidence.
+- Not measured: floki (hybrid P/E cores) and wixa (ARM); a pool sharing a core with another
+  davros engine (`--engines N` pins them apart).
+
 ### 2026-12-03: /metrics device and pool counters in libxtc's registry (wip/w8-xtc8c, report 31)
 
 - What: the hand-written blocks of `handle_get_metrics` (device threads' busy, jobs and

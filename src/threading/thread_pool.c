@@ -28,6 +28,17 @@
  * poll parked and woke the workers for each: 1.4-2.4% of decode). When the
  * pool uses every hardware thread (both SMT siblings of each core), a poll
  * steals a slot a sibling is computing on: it does not poll.
+ *
+ * Shared cores. A poller that keeps losing its core to another process
+ * opens xtc_par's contended window (libxtc 2.6, report 33): for
+ * TP_CONTENDED_MS every thread polls spin / 6 instead. A c7i.4xlarge
+ * (8 pool threads on CPUs 0-7, SmolLM2-1.7B Q8_0 decode, 6 interleaved
+ * rounds) with a busy loop on CPU 3: 26.06 tok/s with the window off,
+ * 26.67 with 20 ms, 27.57 with 100 ms, 28.54 with 1 s (+9.5%, every
+ * round). On the quiet host every arm read 35.25-35.28 (the A/A 35.25
+ * against 35.26), and with a 2 ms burst on CPU 3 every 1.1 s (the stray
+ * libxtc's trigger can mistake for a competitor) 1 s read 35.17 against
+ * 35.26, inside the quiet rounds' spread.
  */
 
 /* Chunks per participant: more lets the others absorb a slow thread's
@@ -36,6 +47,9 @@
 /* Poll budget before sleeping while the threads keep their cores.
  * Overridable with DAVROS_POOL_SPIN_US (A/B aid). */
 #define TP_SPIN_US 300
+/* The contended window's length. Overridable with DAVROS_POOL_CONTENDED_MS
+ * (A/B aid; 0 turns it off). */
+#define TP_CONTENDED_MS 1000
 
 /* A positive integer from the environment, else `def`. */
 static int env_int(const char *name, int def) {
@@ -71,6 +85,7 @@ ThreadPool *threadpool_create_ex(int n, const int *cpus) {
     o.spin_ns = n >= tn_cpu_physical_cores() * 2
                     ? 0 : (int64_t)env_int("DAVROS_POOL_SPIN_US", TP_SPIN_US) * 1000;
     o.chunks_per_worker = tp_chunks_per_thread();
+    o.contended_ns = (int64_t)env_int("DAVROS_POOL_CONTENDED_MS", TP_CONTENDED_MS) * 1000000;
     o.name = "simd";
     if (xtc_par_create(&o, &tp->par) != XTC_OK) {
         free(tp);
