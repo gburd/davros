@@ -1062,8 +1062,12 @@ and a placement planner decides which device runs which layers and which rows.
    to 32 rows on the F16 tensor cores, decoding each tile in shared memory, with the same bits at
    every row count (so drafts keep up to 32 rows): SmolLM2-1.7B Q4_K_M at 8 / 32 rows 50.2 / 65.8 to
    21.5 / 45.0 ms on the T4, 25.3 / 39.2 to 14.1 / 28.7 on the L4, faster than its F16 copies there;
-   sm_89 checked on the L4. Open: an int8 Q8_0 prompt GEMM with block scales (5-119), MoE experts on
-   CUDA (5-18), FP8 on sm_89.)
+   sm_89 checked on the L4. Routed MoE experts run on the GPU (router, picks grouped by expert, an
+   expert GEMV with the same bits at every row count): Qwen3-0.9B-A0.6B Q4_K_M on the T4 serves
+   161 / 239 / 317 tok/s at 1 / 4 / 16 requests against 18 / 22 / 23 with the experts on the CPU;
+   shared experts, leading dense layers, biased routers, tensor parallel and HIP refuse device
+   experts by name. Open: an int8 Q8_0 prompt GEMM with block scales (5-119), tensor-core prefill
+   for the experts (a 512-row prefill spends 94% in the expert GEMV), FP8 on sm_89.)
 6. **Several GPUs:** layers placed over up to 16 devices from free memory, then tensor
    parallel inside pairs of GPUs with pipeline across pairs (ds4 §4.7, vLLM/SGLang TP). Later,
    tensor parallel between two hosts over RDMA with TCP fallback, the verbs library loaded with
