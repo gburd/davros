@@ -40,11 +40,10 @@ TernaryError chat_compile_prompt(const ChatRequest *req,
 
 /*
  * Format for models WITHOUT an embedded Jinja template, chosen from what the
- * tokenizer can actually encode: ChatML if <|im_start|>/<|im_end|> are in the
- * vocabulary, Llama-3 / Mistral by their markers, else plain "role: text"
- * (base models). Model-name guessing (chat_template_detect) picked ChatML for
- * any client "model" string, which the tokenizer's injection guard then
- * rejects on vocabularies without those tokens (2026-10-18, Mamba).
+ * tokenizer can actually encode: Llama-3 / Mistral by their markers, else
+ * ChatML, which is llama-server's fallback (its markers encode as text on a
+ * vocabulary without them). "plain" ("role: text") stays available by name.
+ * Model-name guessing (chat_template_detect) is not used for this.
  */
 #include "tokenizer/tokenizer.h"
 ChatTemplateType chat_template_detect_vocab(const Tokenizer *t);

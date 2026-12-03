@@ -2,6 +2,7 @@
  * cli/eval_cmd.c — see cli/eval_cmd.h.
  */
 #include "cli/eval_cmd.h"
+#include "api/chat_compile.h"
 #include "core/sha256.h"
 #include "eval/logprob_vectors.h"
 #include "transformer/gen_session.h"
@@ -21,20 +22,56 @@ static void emitf(EngineJob *job, const char *fmt, ...) {
     (void)cli_job_emit(line, job);
 }
 
+/* The case's messages in the server's built-in format, for a model without a
+ * chat template: the format --chat-format names, else the one the vocabulary
+ * picks, and the message text neutralised as the server does. NULL on OOM or
+ * a conversation the server would refuse (more messages or a longer prompt
+ * than it takes). The caller frees the result. */
+static char *compile_builtin(const EvalVectorsRun *r, const EvalCase *c) {
+    if (c->n_messages > CHAT_MAX_MESSAGES) return NULL;
+    ChatRequest req;
+    chat_request_init(&req);
+    int ok = 1;
+    for (int i = 0; ok && i < c->n_messages; i++) {
+        snprintf(req.messages[i].role, sizeof(req.messages[i].role), "%s", c->roles[i]);
+        req.messages[i].content = tokenizer_neutralize_control(r->t, c->contents[i]);
+        req.num_messages = i + 1;
+        ok = req.messages[i].content != NULL;
+    }
+    const ChatTemplateType fmt = r->args->chat_format >= 0
+                               ? (ChatTemplateType)r->args->chat_format
+                               : chat_template_detect_vocab(r->t);
+    enum { CAP = 65536 };   /* the server's HTTP_MAX_PROMPT_BYTES */
+    char *out = ok ? (char *)malloc(CAP) : NULL;
+    if (out && chat_compile_prompt(&req, fmt, out, CAP) != TN_OK) {
+        free(out);
+        out = NULL;
+    }
+    chat_request_free(&req);
+    return out;
+}
+
 /* The case's prompt as davros renders and tokenizes it for its server:
  * a text case as /v1/completions feeds a string prompt (BOS by the GGUF's
  * add_bos_token, no template), a chat case through the model's chat
- * template as /v1/chat/completions does. Returns 1 when the ids equal the
- * reference's prompt ids, 0 when they differ (*at = first differing index,
- * *n_out = davros's count), -1 when nothing could be rendered. */
+ * template as /v1/chat/completions does, or, for a model without one, in the
+ * server's built-in format (--chat-format, else chosen by the vocabulary).
+ * Returns 1 when the ids equal the reference's prompt ids, 0 when they
+ * differ (*at = first differing index, *n_out = davros's count), -1 when
+ * nothing could be rendered. */
 static int tokens_match(const EvalVectorsRun *r, const EvalCase *c, int *at, int *mine,
                         int *n_out) {
     GenerationParams gp;
     gen_params_default(&gp);
     gp.max_tokens = 1;
     const char *prompt = c->text;
+    char *compiled = NULL;
     if (c->text) {
         gp.raw_prompt = true;
+    } else if (!r->t->chat_template) {
+        compiled = compile_builtin(r, c);
+        if (!compiled) return -1;
+        prompt = compiled;
     } else {
         gp.roles = (const char *const *)c->roles;
         gp.contents = (const char *const *)c->contents;
@@ -54,6 +91,7 @@ static int tokens_match(const EvalVectorsRun *r, const EvalCase *c, int *at, int
         *n_out = n;
     }
     gen_session_end(&g);
+    free(compiled);
     return rc;
 }
 

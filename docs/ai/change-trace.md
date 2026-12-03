@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-03: chatml fallback for GGUFs without a chat template (wip/w8-api8b, row 3-47)
+
+- What: `chat_template_detect_vocab()` returns chatml where it returned "plain" (llama3 and
+  mistral by their markers stay); `davros --eval-vectors` renders a template-less model's chat
+  case with `chat_compile_prompt()` in that format (neutralised, as the server) instead of the
+  last message as a raw prompt. `--help` says what auto picks.
+- Why: models8's fixtures for Phi-2, StarCoder2 and Falcon-7B carried text cases only (chat
+  DIFF@0). Evidence (arnold, llama.cpp 7d7f028, vLLM main): llama-server falls back to its
+  built-in chatml Jinja (common/chat.cpp:907-911), as text on Phi-2's vocabulary; vLLM refuses
+  with ChatTemplateResolutionError, a 4xx (renderers/hf.py:910). davros matches llama-server, so
+  its fixtures carry chat cases and a client sees what llama-server would give. The old reason
+  for "plain" (a ChatML prompt on a vocabulary without the markers was rejected by an injection
+  guard, 2026-10-18) went with that guard on 2026-10-22.
+- Verified: test_request_params 70/70, test_api_info 43/43, test_api_server; mamba-130m-hf F16
+  on arnold, a 4-message chat: llama-server and davros both 84 prompt tokens and
+  'Spain.<|im_end|>\n<|im_' (davros before: 32 tokens, the plain format); a llama-server fixture
+  of capital, chat and chat-turns: davros's tokens ok on all three (master: chat and chat-turns
+  DIFF@0).
+
 ### 2026-12-03: laya files clamp their fitted temperatures to [0.5, 5] (wip/w8-api8b, row 3-43)
 
 - What: `enc_decision_load()` confines each `decision.temperature.*` to [0.5, 5] when the file

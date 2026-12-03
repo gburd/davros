@@ -197,7 +197,8 @@ static void test_chat_format_choice(void) {
     TEST_ASSERT_EQ(chat_template_parse("plain"), CHAT_TMPL_RAW, "plain");
     TEST_ASSERT_EQ(chat_template_parse("llama3"), CHAT_TMPL_LLAMA3, "llama3");
     TEST_ASSERT_EQ(chat_template_parse("bogus"), -2, "unknown rejected");
-    TEST_ASSERT_EQ(chat_template_detect_vocab(NULL), CHAT_TMPL_RAW, "no tokenizer -> plain");
+    TEST_ASSERT_EQ(chat_template_detect_vocab(NULL), CHAT_TMPL_CHATML,
+                   "no tokenizer -> chatml, llama-server's fallback");
     TEST_ASSERT(strcmp(chat_template_name(CHAT_TMPL_RAW), "plain") == 0, "name");
     ChatRequest r; chat_request_init(&r);
     chat_request_parse("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", &r);

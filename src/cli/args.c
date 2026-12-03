@@ -358,8 +358,9 @@ void print_usage(const char *prog_name) {
     printf("  --ui-logo <m>       ascii (default: the block wordmark of --ui-title, as in the\n");
     printf("                      terminal banner; falls back to text for other letters) | text\n");
     printf("  --chat-format <f>   Prompt format for models without an embedded chat\n");
-    printf("                      template: auto (default: from the vocabulary), chatml,\n");
-    printf("                      llama3, deepseek, mistral, plain\n");
+    printf("                      template: auto (default: llama3 or mistral when the\n");
+    printf("                      vocabulary has their markers, else chatml, as\n");
+    printf("                      llama-server), chatml, llama3, deepseek, mistral, plain\n");
     printf("  --prompt-cache <m>  on (default) | off: reuse the KV cache for the prompt\n");
     printf("                      prefix shared with the previous request (multi-turn\n");
     printf("                      chat skips re-reading the history). Per request:\n");

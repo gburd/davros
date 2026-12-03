@@ -189,13 +189,17 @@ TernaryError chat_compile_prompt(const ChatRequest *req,
 
 /* ── Vocabulary-driven format choice ─────────────────────────────────────── */
 
+/* A vocabulary with Llama 3's or Mistral's turn tokens gets that format;
+ * anything else gets chatml, as llama-server formats chat for a GGUF without
+ * a template (common_chat_templates_init), even when the chatml markers are
+ * not tokens of the vocabulary and so encode as text. */
 ChatTemplateType chat_template_detect_vocab(const Tokenizer *t) {
-    if (!t) return CHAT_TMPL_RAW;
+    if (!t) return CHAT_TMPL_CHATML;
     if (tokenizer_find_id(t, "<|im_start|>") >= 0 && tokenizer_find_id(t, "<|im_end|>") >= 0)
         return CHAT_TMPL_CHATML;
     if (tokenizer_find_id(t, "<|start_header_id|>") >= 0) return CHAT_TMPL_LLAMA3;
     if (tokenizer_find_id(t, "[INST]") >= 0) return CHAT_TMPL_MISTRAL;
-    return CHAT_TMPL_RAW;
+    return CHAT_TMPL_CHATML;
 }
 
 int chat_template_parse(const char *name) {

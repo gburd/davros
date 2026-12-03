@@ -51,7 +51,9 @@ RESULT: PASS
 
 - **tokens**: davros renders and tokenizes the case as its server does (a `text` case as
   `/v1/completions` feeds a string prompt: BOS when the GGUF's `add_bos_token` says so, no
-  template; a `messages` case through the model's chat template, as `/v1/chat/completions`) and
+  template; a `messages` case through the model's chat template, as `/v1/chat/completions`, or
+  for a GGUF without one in the server's built-in format: chatml unless the vocabulary has
+  Llama 3's or Mistral's markers, as llama-server falls back) and
   must produce the prompt ids llama.cpp produced. `DIFF@i` names the first differing index.
   `ok-bos`: the ids match after llama.cpp's first one, a BOS that `llama-server` puts before a
   chat prompt whose template writes none (it tokenizes the rendered text with `add_special`;
