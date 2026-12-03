@@ -550,7 +550,8 @@ done
 if curl -s "http://127.0.0.1:$SPORT/v1/config" | grep -q '"retry_s":0,"wire":"f32"'; then
     pass "/v1/config shows the node's --remote-retry-s and --remote-wire"
 else
-    fail "/v1/config: no retry_s or wire: $(curl -s "http://127.0.0.1:$SPORT/v1/config" | head -c 300)"
+    fail "/v1/config: no retry_s or wire: $(curl -s \
+        "http://127.0.0.1:$SPORT/v1/config" | head -c 300)"
 fi
 kill_worker
 for s in false true; do
