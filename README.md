@@ -166,7 +166,8 @@ against master's greedy text and with 4 concurrent requests, nothing more. The o
   `--grammar-memory-mb` bounds the memory all requests' grammars use
 - Disk KV checkpoints (`--kv-disk-dir`, `--kv-disk-mb`) that survive restarts, so a long
   conversation's next turn skips its prefill; the REPL keeps the conversation, with `/clear`,
-  `/save NAME` and `/load NAME`
+  `/save NAME` and `/load NAME`, and `/agent --save NAME` / `--resume NAME` keep and continue an
+  agent session
 - `--model` takes a Hugging Face directory (safetensors + `config.json` + `tokenizer.json`),
   including AWQ, GPTQ and FP8 checkpoints, as well as a GGUF; it loads as the GGUF llama.cpp's
   converter writes, with identical output

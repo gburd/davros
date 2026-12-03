@@ -179,8 +179,6 @@ it. "Not planned" is a decision, not a gap in this list.
 | LoRA, steering, MLA, Qwen3.5, Mamba, encoders on the GPU; MoE on CUDA | 5.14 |
 | Audio endpoints (`/v1/rerank` and `/v1/systemone` done 2026-11-25) | 3.24 |
 | HTTP keep-alive; a bind address for HTTPS off-host | 3.20 |
-| Regex/choice structured output; XGrammar-speed grammars | 3.23 |
-| An external KV-cache router; KV block events | 3.25 |
 | OTLP traces | 3.26 |
 | `davros eval` (capability regression harness); context-length speed sweep | 1.8, 1.9 |
 | A routing-fixed MoE measurement; MoE priors fitted per model (`--fit-measure` and MoE in `--fit` done 2026-11-26) | 5.17 |
@@ -660,7 +658,11 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
 14. **Multi-model serving.** Several models in one server, loaded on demand and unloaded after
     a keep-alive (Ollama, llama.cpp router mode). The `model` field picks the engine. Each
     model is a supervised engine with its own device placement (5.4), and memory is shared
-    between them by one budget. Swapping uses `xtc_rcu` (2.13). (M)
+    between them by one budget. Swapping uses `xtc_rcu` (2.13). (M) (**2026-12-03**: served
+    models take their own LoRA adapters (`/v1/lora/load` "model"), prompt-lookup drafts, best_of,
+    mcts and echo with logprobs (on their own slot 0; mcts scores itself, as `--prm` runs on the
+    primary's pool), and the `--control-vector` files that fit their width. Open: their own device
+    placement (after 5.4's placement work), a draft model each, images (5.9's vision rework).)
 15. **Disk KV checkpoints** (ds4 §4.3–§4.4). One file per checkpoint, keyed by a hash of the
     rendered prefix, with a byte budget, hit counts that decay, and a payload ABI version;
     checkpoints are written on cold prefill, eviction and shutdown. On a miss of the token
@@ -677,7 +679,8 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     the REPL is multi-turn with `/save` and `/load` (`--repl-single-turn` for scripts). The
     rendered-text match was dropped: it could only find what the token match finds. Off with
     `--device`, since the KV lives in the device parts. Open: device KV read back for
-    checkpoints, loading and writing off the device thread, `/agent` save and resume.)
+    checkpoints, loading and writing off the device thread. (`/agent --save NAME` and `--resume
+    NAME` done 2026-12-03: a session is tied to its model and refused on another.))
 16. **Activation steering:** llama.cpp-style control vectors and ds4's per-layer direction
     (`y -= scale * d * dot(d, y)`), per request, without rebuilding the KV. (S) (**done
     2026-11-22 on the CPU**: `--control-vector`, `--control-vector-scaled`, a layer range, add and
@@ -778,10 +781,12 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     (**2026-11-30**: regex, choice and GBNF under vLLM's `structured_outputs` and `guided_*`
     names; unsupported regex features are a 400 by name; compile 50 to 257 µs. **2026-12-02**:
     repeats of an item that can match nothing (`(a*)*`, `(a?){0,200}`, `(.?){0,1000}`) compile and
-    match: `(.?){0,1000}` takes 0.1 ms to compile and 1.0 ms a mask. Open: XGrammar-style
-    precompiled masks, pending a measurement of cold time to first token and mask-prefetch misses;
-    a required count of a nullable item (`(.?){1000}`) is still refused as too much work per
-    token; the rewrite S{m,n} to S'{0,n} for a nullable S is in progress.)
+    match: `(.?){0,1000}` takes 0.1 ms to compile and 1.0 ms a mask. **2026-12-03**: `(.?){1000}`
+    and other repeats of one character or nothing compile without their empty match, so masks
+    are 6 to 11 times cheaper ((.?){100} 50.2 to 5.9 ms a mask on Qwen3's vocabulary); repeats of
+    longer nullable items keep llama.cpp's form, which costs less for them. XGrammar-style
+    precompiled masks are not planned: a state's first visit stalls a batch by about 20 ms at most
+    on a 150k vocabulary, 0.07% of mask calls, and cold time to first token grows 15 ms.)
 24. **Audio endpoints:** `/v1/audio/transcriptions` on Whisper (5.9, B22), then speech output if
     a model family is added. (M, after B22)
 25. **An external KV-cache router interface:** KV block events (3.17 open) and a prefix-hash
@@ -792,6 +797,12 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     so a resume id from another run gets a gap; after a `lost` batch the snapshot is rebuilt from
     the pool; at most 8 subscribers and 16 MiB kept. The stream carries prompt token ids to every
     API key holder. Open: contiguous-KV paths, disk checkpoints, `medium` beyond CPU.)
+    (**2026-12-03**: events without the paged cache (`--parallel 1`, device parts, MLA, recurrent
+    models: each slot's KV and each prompt snapshot as chained full blocks, hashed as the pool's),
+    medium GPU for an engine on device parts, and the disk checkpoints as medium STORAGE
+    (`data_parallel_rank` 0, `/v1/kv_blocks` "storage", the in-memory hashes; losing the last one
+    removes its blocks one by one, never clearing engine 0's). Open: a checkpoint another server
+    wrote under an adapter or cache_salt is not published, since its key is unknown here.)
 26. **OTLP export** of request traces (2.15). (S) (**2026-11-30**: request spans for the four
     generation routes. **Done 2026-12-02**: spans for the encoder routes (embeddings, rerank,
     systemone, systemone/batch) and each request's libxtc tail events as span events; the
