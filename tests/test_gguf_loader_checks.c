@@ -2929,6 +2929,100 @@ static void test_granite_hybrid(void) {
     D = saved;
 }
 
+/* Falcon-H1 (falcon-h1, llama.cpp falcon-h1.cpp): two layers, each with
+ * attention (NEOX RoPE, GQA) and Mamba-2 on the same normed input, then a
+ * dense SwiGLU FFN (its norm named blk.N.ffn_norm). Every layer loads as
+ * NEMO_PARALLEL with both mixers, an FFN and RoPE frequencies; a 3-row
+ * chunk ends on the token-by-token logits; without RoPE, without the
+ * Mamba-2 half, and without the attention half the logits differ. */
+static GGUFHeader *build_falcon_h1(void) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "falcon-h1");
+    meta_arch_u32(h, "embedding_length", NH_D);
+    meta_arch_u32(h, "block_count", 2);
+    meta_arch_u32(h, "attention.head_count", 4);
+    meta_arch_u32(h, "attention.head_count_kv", 2);
+    meta_arch_u32(h, "attention.key_length", 64);
+    meta_arch_u32(h, "attention.value_length", 64);
+    meta_arch_u32(h, "feed_forward_length", 128);
+    meta_arch_u32(h, "ssm.conv_kernel", 4);
+    meta_arch_u32(h, "ssm.inner_size", 512);
+    meta_arch_u32(h, "ssm.state_size", 16);
+    meta_arch_u32(h, "ssm.time_step_rank", 8);
+    meta_arch_u32(h, "ssm.group_count", 2);
+    meta_arch_u32(h, "vocab_size", V);
+    tensor_f32(h, "token_embd.weight", NH_D, V);
+    tensor_f32(h, "output.weight", NH_D, V);
+    tensor_f32(h, "output_norm.weight", NH_D, 0);
+    const int conv_dim = 512 + 2 * 2 * 16, d_in = 2 * 512 + 2 * 2 * 16 + 8;
+    for (int l = 0; l < 2; l++) {
+        char n[96];
+#define FHT(suffix, a, b) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tensor_f32(h, n, a, b))
+        FHT("attn_norm.weight", NH_D, 0);
+        FHT("ffn_norm", NH_D, 0);
+        FHT("ffn_gate.weight", NH_D, 128);
+        FHT("ffn_up.weight", NH_D, 128);
+        FHT("ffn_down.weight", 128, NH_D);
+        FHT("attn_q.weight", NH_D, 256);
+        FHT("attn_k.weight", NH_D, 128);
+        FHT("attn_v.weight", NH_D, 128);
+        FHT("attn_output.weight", 256, NH_D);
+        FHT("ssm_in.weight", NH_D, d_in);
+        FHT("ssm_out.weight", 512, NH_D);
+        FHT("ssm_conv1d.weight", 4, conv_dim);
+        FHT("ssm_conv1d.bias", conv_dim, 0);
+        FHT("ssm_dt.bias", 8, 0);
+        FHT("ssm_a", 1, 8);
+        FHT("ssm_d", 1, 8);
+#undef FHT
+    }
+    to_q8_0(h, "token_embd.weight");
+    to_q8_0(h, "output.weight");
+    return h;
+}
+
+static void test_falcon_h1(void) {
+    int saved = D;
+    D = NH_D;
+    GGUFHeader *h = build_falcon_h1();
+    Loaded L;
+    TernaryError e = load(h, &L);
+    TEST_ASSERT(e == TN_OK && weights_gguf_last_unused_count() == 0,
+                "falcon-h1 fixture loads, every tensor used");
+    if (e == TN_OK) {
+        NemotronHWeights *nw = L.w.nemo;
+        TEST_ASSERT(nw && nw->layers[0].kind == NEMO_PARALLEL &&
+                        nw->layers[1].kind == NEMO_PARALLEL && nw->n_attn == 2 && nw->n_ssm == 2 &&
+                        nw->layers[0].ffn.gate && nw->rope_freq && nw->head_dim == 64,
+                    "falcon-h1: attention and Mamba-2 in every layer, an FFN, RoPE");
+        float dec[V], chunk[V], base[V];
+        const int ran = granite_hybrid_run(&L, dec, chunk);
+        int close = 1, finite = 1;
+        for (int v = 0; v < V; v++) {
+            close &= fabsf(chunk[v] - dec[v]) <= 1e-4f * (1.0f + fabsf(dec[v]));
+            finite &= isfinite(dec[v]);
+        }
+        TEST_ASSERT(ran && finite && close, "falcon-h1 chunk's last-row logits == decode");
+        memcpy(base, dec, sizeof(base));
+        float d[3] = { 0.0f, 0.0f, 0.0f };
+        for (int c = 0; c < 3; c++) {
+            float *rf = nw->rope_freq;
+            if (c == 0) nw->rope_freq = NULL;
+            if (c == 1) nw->layers[1].kind = NEMO_ATTN;
+            if (c == 2) nw->layers[1].kind = NEMO_MAMBA;
+            if (granite_hybrid_run(&L, dec, chunk))
+                for (int v = 0; v < V; v++) d[c] = fmaxf(d[c], fabsf(dec[v] - base[v]));
+            nw->rope_freq = rf;
+            nw->layers[1].kind = NEMO_PARALLEL;
+        }
+        TEST_ASSERT(d[0] > 1e-4f && d[1] > 1e-4f && d[2] > 1e-4f,
+                    "falcon-h1: RoPE, the Mamba-2 half and the attention half each change it");
+    }
+    unload(&L, h);
+    D = saved;
+}
+
 static void test_nemotron_h_layer_kinds(void) {
     int saved = D;
     D = NH_D;
@@ -5400,6 +5494,7 @@ int main(void) {
     RUN_TEST(test_nemotron_h_layer_kinds);
     RUN_TEST(test_mamba2_alone);
     RUN_TEST(test_granite_hybrid);
+    RUN_TEST(test_falcon_h1);
     RUN_TEST(test_gemma_matches_reference);
     RUN_TEST(test_gemma4_matches_reference);
     RUN_TEST(test_gemma4_variants_refused);

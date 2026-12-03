@@ -12,6 +12,7 @@
 
 #include "transformer/nemotron_h.h"
 #include "core/weights.h"
+#include "math/rope.h"
 #include "math/simd_dispatch.h"
 #include "memory/aligned_alloc.h"
 #include "memory/safe_alloc.h"
@@ -28,6 +29,7 @@ int nemotron_h_arch(const char *arch) {
 void nemotron_h_weights_free(NemotronHWeights *nw) {
     if (!nw) return;
     free(nw->layers);
+    free(nw->rope_freq);
     free(nw);
 }
 
@@ -177,6 +179,15 @@ static TernaryError attn_rows(float *out, const float *xn, int n_rows, const Nem
                                    tp);
     tn_dense_matmul_dispatch_batch(sc->vb, xn, (const tn_i8 *)A->wv, A->wv_type, dim, kvd, n_rows,
                                    tp);
+    /* Falcon-H1: NEOX RoPE on each row's Q and K at the row's position. */
+    for (int ri = 0; nw->rope_freq && ri < n_runs; ri++) {
+        const NemoRun *R = &runs[ri];
+        static const float corr[2] = { 0.0f, 0.0f };
+        for (int r = R->r0; r < R->r0 + R->n; r++)
+            apply_rope_ex(sc->q + (size_t)r * qd, sc->kb + (size_t)r * kvd, nw->rope_freq, hd,
+                          R->pos + r - R->r0, nw->n_heads, nw->n_kv_heads, 1.0f, 0.0f, 1.0f,
+                          corr, ROPE_LAYOUT_NEOX);
+    }
     /* Every row's K/V into its own sequence's cache before any row reads. */
     for (int ri = 0; ri < n_runs; ri++) {
         const NemoRun *R = &runs[ri];
@@ -261,6 +272,20 @@ static TernaryError stack_runs(float *x, int n_rows, const NemoRun *runs, int n_
                                     n_runs, tp);
         } else if (L->kind == NEMO_ATTN) {
             e = attn_rows(sc->tmp, sc->xn, n_rows, L, nw, runs, n_runs, sc, dim, tp);
+        } else if (L->kind == NEMO_PARALLEL) {
+            /* Falcon-H1: the Mamba-2 output into x first, then attention's
+             * into tmp (added below): both read the same xn. */
+            for (int ri = 0; ri < n_runs; ri++) {
+                NemotronHState *st = runs[ri].st;
+                sc->m2[ri] = (Mamba2Run){ runs[ri].r0, runs[ri].n,
+                                          st->conv + (size_t)L->ssm_index * (size_t)conv_len,
+                                          st->ssm + (size_t)L->ssm_index * (size_t)ssm_len };
+            }
+            e = mamba2_forward_runs(sc->tmp, sc->xn, n_rows, dim, &L->mamba, &nw->ssm, sc->m2,
+                                    n_runs, tp);
+            for (size_t i = 0; e == TN_OK && i < row_n; i++) x[i] += sc->tmp[i];
+            if (e == TN_OK)
+                e = attn_rows(sc->tmp, sc->xn, n_rows, L, nw, runs, n_runs, sc, dim, tp);
         } else {
             e = latent_moe_forward_rows(sc->tmp, sc->xn, n_rows, dim, &L->moe, tp);
         }

@@ -18,6 +18,10 @@
  *   x += residual_scale * FFN(RMSNorm(x) * ffn_norm)    (SwiGLU)
  * with the mixer's output also times residual_scale, and attention
  * scores times attention.scale (no RoPE: rope.scaling.finetuned false).
+ * Falcon-H1 (falcon-h1, llama.cpp falcon-h1.cpp) runs both mixers in every
+ * layer on the same normed input (NEMO_PARALLEL), attention with NEOX RoPE,
+ *   x += attn(xn) + mamba2(xn);  x += FFN(RMSNorm(x) * ffn_norm)
+ * its multipliers folded into the weights by the converter.
  *
  * The state of one sequence (attention KV for the attention layers, conv
  * and SSM state for the Mamba layers) lives in a NemotronHState hung off
@@ -33,7 +37,9 @@
 #include "transformer/mamba2.h"
 #include <stdint.h>
 
-enum { NEMO_MAMBA = 0, NEMO_ATTN = 1, NEMO_MOE = 2 };
+/* NEMO_PARALLEL: Falcon-H1's layer, attention and Mamba-2 on the same
+ * normed input, their outputs added. */
+enum { NEMO_MAMBA = 0, NEMO_ATTN = 1, NEMO_MOE = 2, NEMO_PARALLEL = 3 };
 
 /* Rows per prompt chunk the CLI and server allocate state for. */
 #define NEMOTRON_PREFILL_ROWS 64
@@ -71,6 +77,10 @@ typedef struct NemotronHWeights {
      * attn_scale; 0 = 1 and 1/sqrt(head_dim). ffn_hidden: the widest FFN. */
     float residual_scale, attn_scale;
     int ffn_hidden;
+    /* Falcon-H1's attention rotates NEOX pairs over the whole head:
+     * rope_freq [head_dim / 2] (NULL: no RoPE, Nemotron-H and
+     * Granite-4.0-H). */
+    float *rope_freq;
     Mamba2Shape ssm;
     NemoLayer *layers;         /* [n_layers] */
 } NemotronHWeights;

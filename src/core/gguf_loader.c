@@ -298,7 +298,7 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
     "llama", "llama4", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba",
-    "mamba2", "granitehybrid",
+    "mamba2", "granitehybrid", "falcon-h1",
     "nemotron_h_moe", "gemma", "gemma2", "gemma3", "gemma4", "phi2", "phi3", "phimoe", "gpt-oss",
     "smollm3", "starcoder2", "granite", "granitemoe", "olmo2", "olmoe", "minimax-m2", "falcon",
     "command-r", "cohere2",
@@ -318,11 +318,12 @@ static const struct { const char *prefix; const char *why; } k_refused_archs[] =
 
 /* The hybrid stack of transformer/nemotron_h.h: Nemotron-H (Mamba-2,
  * attention and latent MoE layers), Mamba-2 alone (every layer a Mamba-2
- * mixer, llama.cpp mamba.cpp's LLM_ARCH_MAMBA2) and Granite-4.0-H
- * (granitehybrid: a Mamba-2 or attention mixer, then a dense FFN). */
+ * mixer, llama.cpp mamba.cpp's LLM_ARCH_MAMBA2), Granite-4.0-H
+ * (granitehybrid: a Mamba-2 or attention mixer, then a dense FFN) and
+ * Falcon-H1 (falcon-h1: both mixers in parallel, then a dense FFN). */
 static int arch_is_nemo_stack(const char *arch) {
     return strcmp(arch, "nemotron_h_moe") == 0 || strcmp(arch, "mamba2") == 0 ||
-           strcmp(arch, "granitehybrid") == 0;
+           strcmp(arch, "granitehybrid") == 0 || strcmp(arch, "falcon-h1") == 0;
 }
 
 /* Gemma 1, 2 and 3: the generic loader, post-norms on Gemma 2 and 3, and
@@ -2988,7 +2989,7 @@ static TernaryError nemo_layer(const GGUFHeader *hdr, const Config *cfg, Nemotro
 #define TRY(x) do { TernaryError te_ = (x); if (te_ != TN_OK) return te_; } while (0)
     L->norm = norm_to_f32(hdr, NM("attn_norm.weight"), (size_t)dim, store);
     if (!L->norm) return TN_ERR_INVALID_WEIGHTS;
-    if (L->kind == NEMO_ATTN) {
+    if (L->kind == NEMO_ATTN || L->kind == NEMO_PARALLEL) {
         const int qd = nw->n_heads * nw->head_dim, kvd = nw->n_kv_heads * nw->head_dim;
         NemoAttnLayer *A = &L->attn;
         TRY(nemo_proj(hdr, NM("attn_q.weight"), qd, dim, &A->wq, &A->wq_type, NULL));
@@ -2999,7 +3000,8 @@ static TernaryError nemo_layer(const GGUFHeader *hdr, const Config *cfg, Nemotro
             fprintf(stderr, "[gguf_loader] nemotron_h_moe: attention biases are not supported\n");
             return TN_ERR_UNSUPPORTED;
         }
-    } else if (L->kind == NEMO_MAMBA) {
+    }
+    if (L->kind == NEMO_MAMBA || L->kind == NEMO_PARALLEL) {
         const Mamba2Shape *sh = &nw->ssm;
         const int di = sh->d_inner, conv_dim = di + 2 * sh->n_group * sh->d_state;
         const int d_in = 2 * di + 2 * sh->n_group * sh->d_state + sh->n_head;
@@ -3018,7 +3020,8 @@ static TernaryError nemo_layer(const GGUFHeader *hdr, const Config *cfg, Nemotro
         if ((gguf_find_tensor(hdr, NM("ssm_conv1d.bias")) && !M->conv_b) ||
             (gguf_find_tensor(hdr, NM("ssm_norm.weight")) && !M->ssm_norm))
             return TN_ERR_INVALID_WEIGHTS;
-    } else {
+    }
+    if (L->kind == NEMO_MOE) {
         LatentMoELayer *E = &L->moe;
         const GGUFTensor *router = gguf_find_tensor(hdr, NM("ffn_gate_inp.weight"));
         if (!router || router->n_dims != 2 || router->dims[0] != (uint64_t)dim ||
@@ -3076,10 +3079,12 @@ static TernaryError nemo_layer(const GGUFHeader *hdr, const Config *cfg, Nemotro
         }
     }
     /* Granite-4.0-H: every layer's dense SwiGLU FFN after the mixer. */
-    if (strcmp(hdr->arch, "granitehybrid") == 0) {
+    if (strcmp(hdr->arch, "granitehybrid") == 0 || strcmp(hdr->arch, "falcon-h1") == 0) {
         NemoFfn *F = &L->ffn;
         const int hid = nw->ffn_hidden;
-        F->norm = norm_to_f32(hdr, NM("ffn_norm.weight"), (size_t)dim, store);
+        /* Falcon-H1 GGUFs name it blk.N.ffn_norm, without .weight. */
+        F->norm = norm_to_f32(hdr, gguf_find_tensor(hdr, NM("ffn_norm.weight"))
+                                   ? nm : NM("ffn_norm"), (size_t)dim, store);
         if (!F->norm) return TN_ERR_INVALID_WEIGHTS;
         TRY(nemo_proj(hdr, NM("ffn_gate.weight"), hid, dim, &F->gate, &F->gate_type, NULL));
         TRY(nemo_proj(hdr, NM("ffn_up.weight"), hid, dim, &F->up, &F->up_type, NULL));
@@ -3121,15 +3126,16 @@ static TernaryError weights_from_gguf_nemotron_h(TransformerWeights *w, const Co
      * is the dense FFN every layer has after the mixer (granite-hybrid.cpp);
      * gguf_arch_check refused routed experts. */
     const int granite = strcmp(hdr->arch, "granitehybrid") == 0;
-    if (granite) {
+    const int falcon_h1 = strcmp(hdr->arch, "falcon-h1") == 0;
+    if (granite || falcon_h1) {
         nw->residual_scale = cfg->residual_scale;
         nw->attn_scale = cfg->attn_scale;
         nw->ffn_hidden = cfg->hidden_dim;
     }
     for (int l = 0; l < cfg->n_layers; l++) {
-        const int kv = all_mamba ? 0
-                                 : meta_array_at(hdr, MK("attention.head_count_kv"), l);
-        const int ff = all_mamba || granite ? 0
+        const int kv = all_mamba || falcon_h1
+                     ? 0 : meta_array_at(hdr, MK("attention.head_count_kv"), l);
+        const int ff = all_mamba || granite || falcon_h1 ? 0
                                             : meta_array_at(hdr, MK("feed_forward_length"), l);
         if (kv < 0 || ff < 0) {
             fprintf(stderr, "[gguf_loader] nemotron_h_moe: attention.head_count_kv and "
@@ -3137,7 +3143,11 @@ static TernaryError weights_from_gguf_nemotron_h(TransformerWeights *w, const Co
             return TN_ERR_INVALID_CONFIG;
         }
         NemoLayer *L = &nw->layers[l];
-        if (kv > 0) {
+        if (falcon_h1) {
+            L->kind = NEMO_PARALLEL;
+            L->attn_index = nw->n_attn++;
+            L->ssm_index = nw->n_ssm++;
+        } else if (kv > 0) {
             if (kv != nw->n_kv_heads) {
                 fprintf(stderr, "[gguf_loader] nemotron_h_moe: attention layers with different "
                                 "KV head counts are not supported\n");
@@ -3164,6 +3174,13 @@ static TernaryError weights_from_gguf_nemotron_h(TransformerWeights *w, const Co
         return TN_ERR_INVALID_CONFIG;
     }
 
+    /* Falcon-H1 rotates NEOX pairs over the whole head (llama.cpp:
+     * LLAMA_ROPE_TYPE_NEOX, no frequency factors). */
+    if (falcon_h1) {
+        nw->rope_freq = (float *)malloc((size_t)(nw->head_dim / 2) * sizeof(float));
+        if (!nw->rope_freq) return TN_ERR_OOM;
+        rope_precompute_freqs(nw->rope_freq, nw->head_dim, cfg->rope_theta);
+    }
     /* Step 2: the tensors of every layer. */
     for (int l = 0; l < cfg->n_layers; l++) {
         const int ff = meta_array_at(hdr, MK("feed_forward_length"), l);
