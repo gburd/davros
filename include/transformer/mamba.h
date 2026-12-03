@@ -82,4 +82,47 @@ TernaryError mamba_block_forward_rows(SpecBatchScratch *sb, RunState *const *sta
                                       const int *pos_arr, int n_rows, const MambaWeights *mw,
                                       const Config *cfg, int layer, ThreadPool *tp);
 
+/*
+ * The Mamba-1 mixer of a hybrid stack's layer (Jamba, transformer/
+ * nemotron_h.h), 2026-12-03: mamba_block_forward's block without the norm
+ * and the residual add, over runs of rows, each run consecutive positions
+ * of one sequence on its own state, as mamba2_forward_runs. Jamba's
+ * optional RMSNorms on dt, B and C (ssm_dt_norm, ssm_b_norm, ssm_c_norm,
+ * llama.cpp build_mamba_layer) run when the layer has them.
+ */
+typedef struct {
+    int d_inner, d_state, d_conv, dt_rank;
+    float norm_eps;            /* the dt/B/C norms' epsilon */
+} Mamba1Shape;
+
+typedef struct {
+    const tn_i8 *in_proj, *x_proj, *dt_proj, *out_proj;
+    int in_type, x_type, dt_type, out_type;            /* WEIGHT_TYPE_* */
+    const float *conv_w, *conv_b;   /* [d_inner][d_conv], [d_inner] or NULL */
+    const float *dt_b, *A, *D;      /* [d_inner], [d_inner][d_state], [d_inner] */
+    const float *dt_norm, *b_norm, *c_norm;   /* [dt_rank], [d_state], [d_state], or NULL */
+} Mamba1Layer;
+
+/* Rows [r0, r0 + n) and the state they advance: conv [d_inner][d_conv - 1],
+ * ssm [d_inner][d_state]. */
+typedef struct {
+    int    r0, n;
+    float *conv_state, *ssm_state;
+} Mamba1Run;
+
+/* Floats of one layer's state. */
+static inline long long mamba1_conv_state_len(const Mamba1Shape *sh) {
+    return (long long)sh->d_inner * (sh->d_conv > 1 ? sh->d_conv - 1 : 1);
+}
+static inline long long mamba1_ssm_state_len(const Mamba1Shape *sh) {
+    return (long long)sh->d_inner * sh->d_state;
+}
+
+/* out[r] = the mixer's output for row r of xn ([n_rows][dim], already
+ * normed). A run starting at position 0 is the caller's to reset. Returns
+ * TN_OK or TN_ERR_OOM. */
+TernaryError mamba1_forward_runs(float *out, const float *xn, int n_rows, int dim,
+                                 const Mamba1Layer *L, const Mamba1Shape *sh,
+                                 const Mamba1Run *runs, int n_runs, ThreadPool *tp);
+
 #endif /* TN_MAMBA_H */

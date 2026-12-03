@@ -258,3 +258,97 @@ TernaryError mamba_block_forward_rows(SpecBatchScratch *sb, RunState *const *sta
     tn_vec_add(sb->x, sb->x, sb->xb2, n_rows * dim);
     return TN_OK;
 }
+
+/* ── Mamba-1 mixer of a hybrid stack (Jamba, 2026-12-03) ────────────────── */
+
+/* Scratch of mamba1_forward_runs, per calling thread: xz [n][2 d_inner],
+ * xc [n][d_inner], xdb [n][dt_rank + 2 d_state], dt [n][d_inner],
+ * y [n][d_inner]. */
+static TN_THREAD_LOCAL TnThreadBuf s_m1_xz, s_m1_xc, s_m1_xdb, s_m1_dt, s_m1_y;
+
+typedef struct {
+    const Mamba1Layer *L;
+    const Mamba1Shape *sh;
+    const Mamba1Run   *runs;
+    int n_runs;
+    float *xz, *xc, *xdb, *dt, *y;
+} Mamba1RowsArgs;
+
+/* Channels [start, end): each run's rows in order through the conv. */
+static void m1_conv_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const Mamba1RowsArgs *a = (const Mamba1RowsArgs *)arg;
+    const int di = a->sh->d_inner, dc = a->sh->d_conv, cw = dc > 1 ? dc - 1 : 1;
+    for (int ri = 0; ri < a->n_runs; ri++) {
+        const Mamba1Run *R = &a->runs[ri];
+        for (int c = start; c < end; c++) {
+            float *st = R->conv_state + (size_t)c * cw;
+            for (int r = R->r0; r < R->r0 + R->n; r++)
+                a->xc[(size_t)r * di + c] = conv_step(st, a->L->conv_w + (size_t)c * dc,
+                                                      a->L->conv_b ? a->L->conv_b[c] : 0.0f,
+                                                      a->xz[(size_t)r * 2 * di + c], dc);
+        }
+    }
+}
+
+/* Channels [start, end): each run's rows in order through the scan, the
+ * output gated by SiLU(z). */
+static void m1_scan_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const Mamba1RowsArgs *a = (const Mamba1RowsArgs *)arg;
+    const int di = a->sh->d_inner, ds = a->sh->d_state, dr = a->sh->dt_rank;
+    const size_t xw = (size_t)dr + 2u * (size_t)ds;
+    for (int ri = 0; ri < a->n_runs; ri++) {
+        const Mamba1Run *R = &a->runs[ri];
+        for (int c = start; c < end; c++) {
+            float *st = R->ssm_state + (size_t)c * ds;
+            for (int r = R->r0; r < R->r0 + R->n; r++) {
+                const float *B = a->xdb + (size_t)r * xw + dr, *C = B + ds;
+                const float dt = softplus(a->dt[(size_t)r * di + c] +
+                                          (a->L->dt_b ? a->L->dt_b[c] : 0.0f));
+                const float yc = scan_step(st, a->L->A + (size_t)c * ds, B, C, ds, dt,
+                                           a->xc[(size_t)r * di + c], a->L->D[c]);
+                a->y[(size_t)r * di + c] = yc * silu(a->xz[(size_t)r * 2 * di + di + c]);
+            }
+        }
+    }
+}
+
+TernaryError mamba1_forward_runs(float *out, const float *xn, int n_rows, int dim,
+                                 const Mamba1Layer *L, const Mamba1Shape *sh,
+                                 const Mamba1Run *runs, int n_runs, ThreadPool *tp) {
+    const int di = sh->d_inner, ds = sh->d_state, dr = sh->dt_rank;
+    const size_t n = (size_t)n_rows, xw = (size_t)dr + 2u * (size_t)ds;
+    float *xz = (float *)tn_thread_buf(&s_m1_xz, n * 2u * (size_t)di * sizeof(float));
+    float *xc = (float *)tn_thread_buf(&s_m1_xc, n * (size_t)di * sizeof(float));
+    float *xdb = (float *)tn_thread_buf(&s_m1_xdb, n * xw * sizeof(float));
+    float *dt = (float *)tn_thread_buf(&s_m1_dt, n * (size_t)di * sizeof(float));
+    float *y = (float *)tn_thread_buf(&s_m1_y, n * (size_t)di * sizeof(float));
+    if (!xz || !xc || !xdb || !dt || !y) return TN_ERR_OOM;
+    Mamba1RowsArgs a = { L, sh, runs, n_runs, xz, xc, xdb, dt, y };
+
+    /* Step 1: [u | z] = W_in xn, then the causal conv and SiLU per channel. */
+    tn_dense_matmul_dispatch_batch(xz, xn, L->in_proj, L->in_type, dim, 2 * di, n_rows, tp);
+    if (tp) threadpool_dispatch(tp, m1_conv_task, &a, di);
+    else    m1_conv_task(&a, 0, 0, di);
+
+    /* Step 2: [dt_r | B | C] = W_x u, Jamba's RMSNorms on each, then
+     * dt = W_dt dt_r (softplus with its bias in the scan). */
+    tn_dense_matmul_dispatch_batch(xdb, xc, L->x_proj, L->x_type, di, (int)xw, n_rows, tp);
+    for (size_t r = 0; r < n; r++) {
+        float *row = xdb + r * xw;
+        if (L->dt_norm) tn_rmsnorm(row, row, L->dt_norm, dr, sh->norm_eps);
+        if (L->b_norm) tn_rmsnorm(row + dr, row + dr, L->b_norm, ds, sh->norm_eps);
+        if (L->c_norm) tn_rmsnorm(row + dr + ds, row + dr + ds, L->c_norm, ds, sh->norm_eps);
+    }
+    /* dt_r rows are xw apart in xdb; the projection reads them packed. */
+    float *dtr = y;   /* free until the scan */
+    for (size_t r = 0; r < n; r++) memcpy(dtr + r * dr, xdb + r * xw, (size_t)dr * sizeof(float));
+    tn_dense_matmul_dispatch_batch(dt, dtr, L->dt_proj, L->dt_type, dr, di, n_rows, tp);
+
+    /* Step 3: the selective scan, gated by SiLU(z), then the out projection. */
+    if (tp) threadpool_dispatch(tp, m1_scan_task, &a, di);
+    else    m1_scan_task(&a, 0, 0, di);
+    tn_dense_matmul_dispatch_batch(out, y, L->out_proj, L->out_type, di, dim, n_rows, tp);
+    return TN_OK;
+}

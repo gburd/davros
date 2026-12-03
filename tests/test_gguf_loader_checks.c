@@ -3023,6 +3023,183 @@ static void test_falcon_h1(void) {
     D = saved;
 }
 
+/* Jamba (jamba, llama.cpp jamba.cpp): a Mamba-1 layer with the dt/B/C
+ * RMSNorms and an attention layer (head_count_kv [0, 2], no RoPE), each
+ * followed by a dense SwiGLU FFN; expert_count 1 (Jamba Reasoning 3B). The
+ * Mamba-1 rows are checked against a scalar step-by-step reference of the
+ * mixer (the conv, the scan, the norms, the gate); a 3-row chunk ends on
+ * the token-by-token logits; without the dt/B/C norms the logits differ.
+ * Routed experts (expert_count 16) are refused. */
+enum { JD = NH_D, JDI = 64, JDS = 4, JDR = 8, JDC = 4 };
+static GGUFHeader *build_jamba(int experts) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "jamba");
+    static const int32_t kv[2] = { 0, 2 };
+    meta_arch_u32(h, "embedding_length", JD);
+    meta_arch_u32(h, "block_count", 2);
+    meta_arch_u32(h, "attention.head_count", 4);
+    meta_arch_i32_array(h, "attention.head_count_kv", kv, 2);
+    meta_arch_u32(h, "feed_forward_length", 128);
+    meta_arch_u32(h, "ssm.conv_kernel", JDC);
+    meta_arch_u32(h, "ssm.inner_size", JDI);
+    meta_arch_u32(h, "ssm.state_size", JDS);
+    meta_arch_u32(h, "ssm.time_step_rank", JDR);
+    meta_arch_u32(h, "expert_count", (uint32_t)experts);
+    meta_arch_u32(h, "expert_used_count", 1);
+    meta_arch_u32(h, "vocab_size", V);
+    tensor_f32(h, "token_embd.weight", JD, V);
+    tensor_f32(h, "output.weight", JD, V);
+    tensor_f32(h, "output_norm.weight", JD, 0);
+    for (int l = 0; l < 2; l++) {
+        char n[96];
+#define JT(suffix, a, b) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tensor_f32(h, n, a, b))
+        JT("attn_norm.weight", JD, 0);
+        JT("ffn_norm.weight", JD, 0);
+        JT("ffn_gate.weight", JD, 128);
+        JT("ffn_up.weight", JD, 128);
+        JT("ffn_down.weight", 128, JD);
+#undef JT
+    }
+    tensor_f32(h, "blk.0.ssm_in.weight", JD, 2 * JDI);
+    tensor_f32(h, "blk.0.ssm_x.weight", JDI, JDR + 2 * JDS);
+    tensor_f32(h, "blk.0.ssm_dt.weight", JDR, JDI);
+    tensor_f32(h, "blk.0.ssm_dt.bias", JDI, 0);
+    tensor_f32(h, "blk.0.ssm_out.weight", JDI, JD);
+    tensor_f32(h, "blk.0.ssm_conv1d.weight", JDC, JDI);
+    tensor_f32(h, "blk.0.ssm_conv1d.bias", JDI, 0);
+    tensor_f32(h, "blk.0.ssm_a", JDS, JDI);
+    tensor_f32(h, "blk.0.ssm_d", JDI, 0);
+    tensor_f32(h, "blk.0.ssm_dt_norm.weight", JDR, 0);
+    tensor_f32(h, "blk.0.ssm_b_norm.weight", JDS, 0);
+    tensor_f32(h, "blk.0.ssm_c_norm.weight", JDS, 0);
+    float *A = (float *)find_mut(h, "blk.0.ssm_a")->data;   /* negative, as -exp(A_log) */
+    for (int i = 0; i < JDI * JDS; i++) A[i] = -0.5f - 0.1f * (float)(i % 7);
+    /* Weights large enough for the mixer, and its norms, to show in the
+     * logits (tensor_f32's values are within 0.1; the gated scan's output
+     * is small, so ssm_out is large). */
+    static const char *const big[] = { "blk.0.ssm_in.weight", "blk.0.ssm_x.weight",
+                                        "blk.0.ssm_dt.weight", "blk.0.ssm_out.weight" };
+    for (int b = 0; b < 4; b++) {
+        GGUFTensor *t = find_mut(h, big[b]);
+        for (size_t i = 0; i < t->size_bytes / sizeof(float); i++)
+            ((float *)t->data)[i] = (b == 3 ? 40.0f : 0.6f) * sinf(0.9f * (float)i + (float)b);
+    }
+    tensor_f32(h, "blk.1.attn_q.weight", JD, 256);
+    tensor_f32(h, "blk.1.attn_k.weight", JD, 128);
+    tensor_f32(h, "blk.1.attn_v.weight", JD, 128);
+    tensor_f32(h, "blk.1.attn_output.weight", 256, JD);
+    to_q8_0(h, "token_embd.weight");
+    to_q8_0(h, "output.weight");
+    return h;
+}
+
+static float jm_silu(float v) { return v / (1.0f + expf(-v)); }
+
+/* The Mamba-1 mixer of layer 0 for n rows of xn ([n][JD]) from a zero state,
+ * step by step (llama.cpp build_mamba_layer with the dt/B/C norms). */
+static void ref_jamba_mixer(GGUFHeader *h, const float *xn, int n, float *out) {
+    float cst[JDI][JDC - 1], sst[JDI][JDS];
+    memset(cst, 0, sizeof(cst));
+    memset(sst, 0, sizeof(sst));
+    for (int t = 0; t < n; t++) {
+        float xz[2 * JDI], xc[JDI], xdb[JDR + 2 * JDS], dt[JDI], y[JDI];
+        ref_matvec(xz, xn + (size_t)t * JD, tdata(h, "blk.0.ssm_in.weight"), JD, 2 * JDI);
+        const float *cw = tdata(h, "blk.0.ssm_conv1d.weight");
+        const float *cb = tdata(h, "blk.0.ssm_conv1d.bias");
+        for (int c = 0; c < JDI; c++) {
+            float acc = cb[c];
+            for (int k = 0; k < JDC - 1; k++) acc += cw[c * JDC + k] * cst[c][k];
+            acc += cw[c * JDC + JDC - 1] * xz[c];
+            for (int k = 0; k < JDC - 2; k++) cst[c][k] = cst[c][k + 1];
+            cst[c][JDC - 2] = xz[c];
+            xc[c] = jm_silu(acc);
+        }
+        ref_matvec(xdb, xc, tdata(h, "blk.0.ssm_x.weight"), JDI, JDR + 2 * JDS);
+        ref_rmsnorm(xdb, xdb, tdata(h, "blk.0.ssm_dt_norm.weight"), JDR);
+        ref_rmsnorm(xdb + JDR, xdb + JDR, tdata(h, "blk.0.ssm_b_norm.weight"), JDS);
+        ref_rmsnorm(xdb + JDR + JDS, xdb + JDR + JDS, tdata(h, "blk.0.ssm_c_norm.weight"), JDS);
+        ref_matvec(dt, xdb, tdata(h, "blk.0.ssm_dt.weight"), JDR, JDI);
+        const float *A = tdata(h, "blk.0.ssm_a"), *Dv = tdata(h, "blk.0.ssm_d");
+        const float *dtb = tdata(h, "blk.0.ssm_dt.bias");
+        for (int c = 0; c < JDI; c++) {
+            const float v = dt[c] + dtb[c], d = v > 20.0f ? v : log1pf(expf(v));
+            float yc = 0.0f;
+            for (int k = 0; k < JDS; k++) {
+                sst[c][k] = sst[c][k] * expf(d * A[c * JDS + k]) + d * xdb[JDR + k] * xc[c];
+                yc += sst[c][k] * xdb[JDR + JDS + k];
+            }
+            y[c] = (yc + Dv[c] * xc[c]) * jm_silu(xz[JDI + c]);
+        }
+        ref_matvec(out + (size_t)t * JD, y, tdata(h, "blk.0.ssm_out.weight"), JDI, JD);
+    }
+}
+
+static void test_jamba(void) {
+    int saved = D;
+    D = JD;
+    GGUFHeader *h = build_jamba(1);
+    Loaded L;
+    TernaryError e = load(h, &L);
+    TEST_ASSERT(e == TN_OK && weights_gguf_last_unused_count() == 0,
+                "jamba fixture loads, every tensor used");
+    if (e == TN_OK) {
+        NemotronHWeights *nw = L.w.nemo;
+        TEST_ASSERT(nw && nw->layers[0].kind == NEMO_MAMBA1 && nw->layers[1].kind == NEMO_ATTN &&
+                        nw->n_ssm1 == 1 && nw->n_attn == 1 && nw->layers[0].ffn.gate &&
+                        nw->layers[0].mamba1.dt_norm && !nw->rope_freq,
+                    "jamba: Mamba-1 then attention, a dense FFN on each, the dt/B/C norms");
+        /* The mixer on 3 rows against the scalar reference. */
+        float xn[3 * JD], got[3 * JD], ref[3 * JD];
+        for (int i = 0; i < 3 * JD; i++) xn[i] = 0.5f * sinf(0.37f * (float)i + 0.2f);
+        float conv[JDI * (JDC - 1)], ssm[JDI * JDS];
+        memset(conv, 0, sizeof(conv));
+        memset(ssm, 0, sizeof(ssm));
+        const Mamba1Run run = { 0, 3, conv, ssm };
+        TernaryError me = mamba1_forward_runs(got, xn, 3, JD, &nw->layers[0].mamba1, &nw->ssm1,
+                                              &run, 1, NULL);
+        ref_jamba_mixer(h, xn, 3, ref);
+        float d = 0.0f, mx = 0.0f;
+        for (int i = 0; i < 3 * JD; i++) {
+            d = fmaxf(d, fabsf(got[i] - ref[i]));
+            mx = fmaxf(mx, fabsf(ref[i]));
+        }
+        char msg[128];
+        snprintf(msg, sizeof(msg), "jamba Mamba-1 mixer matches the reference (%.3g of %.3g)",
+                 (double)d, (double)mx);
+        TEST_ASSERT(me == TN_OK && mx > 0.0f && d <= 1e-4f * mx, msg);
+        float dec[V], chunk[V], base[V];
+        const int ran = granite_hybrid_run(&L, dec, chunk);
+        int close = 1, finite = 1;
+        for (int v = 0; v < V; v++) {
+            close &= fabsf(chunk[v] - dec[v]) <= 1e-4f * (1.0f + fabsf(dec[v]));
+            finite &= isfinite(dec[v]);
+        }
+        TEST_ASSERT(ran && finite && close, "jamba chunk's last-row logits == decode");
+        memcpy(base, dec, sizeof(base));
+        Mamba1Layer keep = nw->layers[0].mamba1;
+        nw->layers[0].mamba1.dt_norm = nw->layers[0].mamba1.b_norm = NULL;
+        nw->layers[0].mamba1.c_norm = NULL;
+        float dn = 0.0f;
+        if (granite_hybrid_run(&L, dec, chunk))
+            for (int v = 0; v < V; v++) dn = fmaxf(dn, fabsf(dec[v] - base[v]));
+        nw->layers[0].mamba1 = keep;
+        float bmx = 0.0f;
+        for (int v = 0; v < V; v++) bmx = fmaxf(bmx, fabsf(base[v]));
+        snprintf(msg, sizeof(msg), "jamba: the dt/B/C norms change the logits (%.3g of %.3g)",
+                 (double)dn, (double)bmx);
+        TEST_ASSERT(dn > 1e-3f * bmx, msg);
+    }
+    unload(&L, h);
+    h = build_jamba(16);
+    char why[512];
+    e = load_capture(h, &L, why, sizeof(why));
+    TEST_ASSERT(e == TN_ERR_UNSUPPORTED && strstr(why, "routed experts") != NULL,
+                "jamba with 16 experts refused with the reason");
+    unload(&L, h);
+    D = saved;
+}
+
 static void test_nemotron_h_layer_kinds(void) {
     int saved = D;
     D = NH_D;
@@ -5495,6 +5672,7 @@ int main(void) {
     RUN_TEST(test_mamba2_alone);
     RUN_TEST(test_granite_hybrid);
     RUN_TEST(test_falcon_h1);
+    RUN_TEST(test_jamba);
     RUN_TEST(test_gemma_matches_reference);
     RUN_TEST(test_gemma4_matches_reference);
     RUN_TEST(test_gemma4_variants_refused);

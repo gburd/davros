@@ -41,7 +41,8 @@ long long nemotron_h_state_bytes(const NemotronHWeights *nw, const Config *cfg, 
     (void)cfg;
     long long f = 2 * kv_floats(nw, max_seq) +
                   (long long)nw->n_ssm * (mamba2_conv_state_len(&nw->ssm) + mamba2_ssm_state_len(&nw->ssm)) +
-                  0;
+                  (long long)nw->n_ssm1 * (mamba1_conv_state_len(&nw->ssm1) +
+                                           mamba1_ssm_state_len(&nw->ssm1));
     return f * (long long)sizeof(float);
 }
 
@@ -49,6 +50,7 @@ void nemotron_h_state_free(NemotronHState *st) {
     if (!st) return;
     tn_aligned_free(st->k); tn_aligned_free(st->v);
     tn_aligned_free(st->conv); tn_aligned_free(st->ssm);
+    tn_aligned_free(st->conv1); tn_aligned_free(st->ssm1);
     tn_aligned_free(st->x); tn_aligned_free(st->xn); tn_aligned_free(st->tmp);
     tn_aligned_free(st->q); tn_aligned_free(st->kb); tn_aligned_free(st->vb); tn_aligned_free(st->ao);
     free(st);
@@ -77,6 +79,8 @@ TernaryError nemotron_h_state_alloc(NemotronHState **out, const NemotronHWeights
     st->v = fbuf(kv_floats(nw, max_seq));
     st->conv = fbuf((long long)nw->n_ssm * mamba2_conv_state_len(&nw->ssm));
     st->ssm = fbuf((long long)nw->n_ssm * mamba2_ssm_state_len(&nw->ssm));
+    st->conv1 = fbuf((long long)nw->n_ssm1 * mamba1_conv_state_len(&nw->ssm1));
+    st->ssm1 = fbuf((long long)nw->n_ssm1 * mamba1_ssm_state_len(&nw->ssm1));
     st->x = fbuf(R * cfg->dim);
     st->xn = fbuf(R * cfg->dim);
     st->tmp = fbuf(R * cfg->dim);
@@ -84,7 +88,7 @@ TernaryError nemotron_h_state_alloc(NemotronHState **out, const NemotronHWeights
     st->kb = fbuf(R * kvd);
     st->vb = fbuf(R * kvd);
     st->ao = fbuf(R * qd);
-    if (!st->k || !st->v || !st->conv || !st->ssm || !st->x || !st->xn ||
+    if (!st->k || !st->v || !st->conv || !st->ssm || !st->conv1 || !st->ssm1 || !st->x || !st->xn ||
         !st->tmp || !st->q || !st->kb || !st->vb || !st->ao) {
         nemotron_h_state_free(st);
         return TN_ERR_OOM;
@@ -108,6 +112,7 @@ typedef struct {
     float *xn, *tmp, *q, *kb, *vb, *ao;
     int   *row_run;            /* [n_rows]: each row's run; NULL: all run 0 */
     Mamba2Run *m2;             /* [n_runs] */
+    Mamba1Run *m1;             /* [n_runs]: Jamba's Mamba-1 runs */
 } NemoScratch;
 
 /* ── attention (no rotary embedding) ─────────────────────────────────── */
@@ -242,6 +247,10 @@ static TernaryError ffn_rows(float *x, float *xn, int n_rows, int dim, const Nem
 static void state_reset(const NemotronHWeights *nw, NemotronHState *st) {
     memset(st->conv, 0, (size_t)nw->n_ssm * (size_t)mamba2_conv_state_len(&nw->ssm) * sizeof(float));
     memset(st->ssm, 0, (size_t)nw->n_ssm * (size_t)mamba2_ssm_state_len(&nw->ssm) * sizeof(float));
+    memset(st->conv1, 0, (size_t)nw->n_ssm1 * (size_t)mamba1_conv_state_len(&nw->ssm1) *
+                         sizeof(float));
+    memset(st->ssm1, 0, (size_t)nw->n_ssm1 * (size_t)mamba1_ssm_state_len(&nw->ssm1) *
+                        sizeof(float));
     st->pos = 0;
 }
 
@@ -269,6 +278,19 @@ static TernaryError stack_runs(float *x, int n_rows, const NemoRun *runs, int n_
                                           st->ssm + (size_t)L->ssm_index * (size_t)ssm_len };
             }
             e = mamba2_forward_runs(sc->tmp, sc->xn, n_rows, dim, &L->mamba, &nw->ssm, sc->m2,
+                                    n_runs, tp);
+        } else if (L->kind == NEMO_MAMBA1) {
+            /* Jamba: the Mamba-1 mixer. */
+            Mamba1Run *m1 = sc->m1;
+            const long long c1 = mamba1_conv_state_len(&nw->ssm1);
+            const long long s1 = mamba1_ssm_state_len(&nw->ssm1);
+            for (int ri = 0; ri < n_runs; ri++) {
+                NemotronHState *st = runs[ri].st;
+                m1[ri] = (Mamba1Run){ runs[ri].r0, runs[ri].n,
+                                      st->conv1 + (size_t)L->ssm_index * (size_t)c1,
+                                      st->ssm1 + (size_t)L->ssm_index * (size_t)s1 };
+            }
+            e = mamba1_forward_runs(sc->tmp, sc->xn, n_rows, dim, &L->mamba1, &nw->ssm1, m1,
                                     n_runs, tp);
         } else if (L->kind == NEMO_ATTN) {
             e = attn_rows(sc->tmp, sc->xn, n_rows, L, nw, runs, n_runs, sc, dim, tp);
@@ -317,7 +339,9 @@ TernaryError nemotron_h_forward_rows(float *x, int pos, int n_rows, const Nemotr
     if (!run_ok(&run)) return TN_ERR_INVALID_ARGS;
     if (pos == 0) state_reset(nw, st);
     Mamba2Run m2;
-    const NemoScratch sc = { st->xn, st->tmp, st->q, st->kb, st->vb, st->ao, NULL, &m2 };
+    Mamba1Run m1;
+    const NemoScratch sc = { st->xn, st->tmp, st->q, st->kb, st->vb, st->ao, NULL, &m2,
+                             &m1 };
     return stack_runs(x, n_rows, &run, 1, &sc, nw, cfg, tp);
 }
 
@@ -336,14 +360,17 @@ TernaryError nemotron_h_forward_multi(float *x, NemotronHState *const *states, c
     const size_t per_row = 2 * (size_t)cfg->dim + 2 * qd + 2 * kvd;
     size_t fbytes, ibytes;
     if (tn_size_mul3((size_t)n_rows, per_row, sizeof(float), &fbytes) ||
-        tn_size_mul3((size_t)n_rows, sizeof(int) + sizeof(NemoRun) + sizeof(Mamba2Run), 1, &ibytes))
+        tn_size_mul3((size_t)n_rows,
+                     sizeof(int) + sizeof(NemoRun) + sizeof(Mamba2Run) + sizeof(Mamba1Run), 1,
+                     &ibytes))
         return TN_ERR_OOM;
     float *f = (float *)tn_thread_buf(&s_multi_f, fbytes);
     unsigned char *ib = (unsigned char *)tn_thread_buf(&s_multi_i, ibytes);
     if (!f || !ib) return TN_ERR_OOM;
     NemoRun *runs = (NemoRun *)ib;
     Mamba2Run *m2 = (Mamba2Run *)(runs + n_rows);
-    int *row_run = (int *)(m2 + n_rows);
+    Mamba1Run *m1 = (Mamba1Run *)(m2 + n_rows);
+    int *row_run = (int *)(m1 + n_rows);
     int n_runs = 0;
     for (int r = 0; r < n_rows; r++) {
         NemoRun *last = n_runs ? &runs[n_runs - 1] : NULL;
@@ -365,6 +392,6 @@ TernaryError nemotron_h_forward_multi(float *x, NemotronHState *const *states, c
     const size_t n = (size_t)n_rows, d = (size_t)cfg->dim;
     const NemoScratch sc = { f, f + n * d, f + 2 * n * d, f + 2 * n * d + n * qd,
                              f + 2 * n * d + n * qd + n * kvd, f + 2 * n * d + n * qd + 2 * n * kvd,
-                             row_run, m2 };
+                             row_run, m2, m1 };
     return stack_runs(x, n_rows, runs, n_runs, &sc, nw, cfg, tp);
 }

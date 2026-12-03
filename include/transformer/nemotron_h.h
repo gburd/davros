@@ -22,6 +22,8 @@
  * layer on the same normed input (NEMO_PARALLEL), attention with NEOX RoPE,
  *   x += attn(xn) + mamba2(xn);  x += FFN(RMSNorm(x) * ffn_norm)
  * its multipliers folded into the weights by the converter.
+ * Jamba (jamba, llama.cpp jamba.cpp): a Mamba-1 mixer (NEMO_MAMBA1) or
+ * attention (no RoPE) by head_count_kv[l], then the dense FFN.
  *
  * The state of one sequence (attention KV for the attention layers, conv
  * and SSM state for the Mamba layers) lives in a NemotronHState hung off
@@ -34,18 +36,20 @@
 #include "core/moe_config.h"
 #include "threading/thread_pool.h"
 #include "transformer/latent_moe.h"
+#include "transformer/mamba.h"
 #include "transformer/mamba2.h"
 #include <stdint.h>
 
 /* NEMO_PARALLEL: Falcon-H1's layer, attention and Mamba-2 on the same
  * normed input, their outputs added. */
-enum { NEMO_MAMBA = 0, NEMO_ATTN = 1, NEMO_MOE = 2, NEMO_PARALLEL = 3 };
+/* NEMO_MAMBA1: Jamba's Mamba-1 mixer (transformer/mamba.h). */
+enum { NEMO_MAMBA = 0, NEMO_ATTN = 1, NEMO_MOE = 2, NEMO_PARALLEL = 3, NEMO_MAMBA1 = 4 };
 
 /* Rows per prompt chunk the CLI and server allocate state for. */
 #define NEMOTRON_PREFILL_ROWS 64
 
 typedef struct {
-    const uint8_t *wq, *wk, *wv, *wo;   /* Q8_0 (or F16/BF16/F32) projections */
+    const uint8_t *wq, *wk, *wv, *wo;   /* WEIGHT_TYPE_* (Nemotron-H: Q8_0, F16, BF16, F32) */
     int wq_type, wk_type, wv_type, wo_type;
 } NemoAttnLayer;
 
@@ -62,6 +66,7 @@ typedef struct {
     int kind;                  /* NEMO_* */
     const float *norm;         /* [dim] attn_norm */
     Mamba2Layer mamba;
+    Mamba1Layer mamba1;        /* NEMO_MAMBA1 */
     NemoAttnLayer attn;
     LatentMoELayer moe;
     NemoFfn ffn;               /* Granite-4.0-H: after the mixer; ffn.gate NULL elsewhere */
@@ -82,6 +87,8 @@ typedef struct NemotronHWeights {
      * Granite-4.0-H). */
     float *rope_freq;
     Mamba2Shape ssm;
+    Mamba1Shape ssm1;          /* Jamba's Mamba-1 layers (n_ssm1 of them) */
+    int n_ssm1;
     NemoLayer *layers;         /* [n_layers] */
 } NemotronHWeights;
 
@@ -89,6 +96,7 @@ typedef struct NemotronHState {
     int max_seq, pos;          /* positions held: [0, pos) */
     float *k, *v;              /* [n_attn][n_kv_heads][max_seq][head_dim] */
     float *conv, *ssm;         /* [n_ssm][...] */
+    float *conv1, *ssm1;       /* [n_ssm1][...]: Mamba-1 state (Jamba) */
     float *x, *xn, *tmp;       /* [rows][dim] scratch, rows = max_rows */
     float *q, *kb, *vb, *ao;   /* attention scratch, [rows][...] */
     int max_rows, dim;
