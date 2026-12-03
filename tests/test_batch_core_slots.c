@@ -26,6 +26,7 @@
 #include "test_harness.h"
 #include "cli/model_load.h"
 #include "engine/batch_core.h"
+#include "kv_cache/kv_strategy.h"
 #include "math/simd_dispatch.h"
 #include "threading/thread_pool.h"
 #include "tokenizer/tokenizer_gguf.h"
@@ -48,6 +49,7 @@ static void run_pass(BatchCore *bc, char prompts[N][2048], GenerationParams *gp,
         memset(&jobs[i], 0, sizeof(jobs[i]));
         gen_params_default(&gp[i]);
         gp[i].max_tokens = MAX_TOK;
+        gp[i].raw_prompt = true;
         gp[i].sampler.temperature = 0.0f;
         memset(&st[i], 0, sizeof(st[i]));
         gp[i].stats = &st[i];
@@ -88,6 +90,12 @@ int main(void) {
     FILE *f = fopen(path, "rb");
     if (!f) { printf("  (no model at %s; set DAVROS_TEST_MODEL) skipped\n", path); TEST_SUMMARY(); }
     fclose(f);
+    /* Each slot's whole context comes out of one pool: a large model's
+     * full context in 4 slots would not fit in memory. */
+    KVStrategyOptions ko;
+    memset(&ko, 0, sizeof(ko));
+    ko.ctx_size = 2048;
+    kv_strategy_set_options(&ko);
     TP = threadpool_create(4);
     memset(&M, 0, sizeof(M));
     if (load_gguf_model(&M, path, true, 0, TP, false) != TN_OK ||
@@ -105,7 +113,13 @@ int main(void) {
                                          "ship", "wave", "rock", "night", "tide", "fog", "bell" };
     unsigned seed = 7;
     for (int i = 0; i < N; i++) {
-        int n = snprintf(prompts[i], sizeof(prompts[i]), "Request %d:", i);
+        /* Raw prompts behind a shared preamble of more than one 16-token
+         * block: the head the prompts share is the test's, not the chat
+         * template's (GigaChat's template adds a 1093-token system prompt,
+         * DeepSeek's shares no full block). */
+        int n = snprintf(prompts[i], sizeof(prompts[i]),
+                         "Every request starts with this shared preamble, which runs past the "
+                         "first block of the cache on any tokenizer. Request %d:", i);
         for (int w = 0; w < 120; w++) {
             seed = seed * 1103515245u + 12345u;
             n += snprintf(prompts[i] + n, sizeof(prompts[i]) - (size_t)n, " %s", words[(seed >> 16) % 12]);
@@ -134,8 +148,8 @@ int main(void) {
             int reused = 1, same = 1;
             for (int i = 0; i < N; i++) {
                 int want = blocks ? (st2[i].prompt_tokens - 1) / 16 * 16 : st2[i].prompt_tokens - 1;
-                /* Paged, the first pass already shares the chat template's
-                 * first block between the different prompts. */
+                /* Paged, the first pass already shares the preamble's first
+                 * block between the different prompts. */
                 if (reuse && ((i == 0 && st1[i].cached_tokens != 0) || st2[i].cached_tokens < want ||
                               (blocks && i > 0 && st1[i].cached_tokens == 0))) {
                     printf("    request %d: %d then %d of %d prompt tokens reused\n", i,
