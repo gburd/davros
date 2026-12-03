@@ -96,6 +96,8 @@ static int tensor_elems_ok(const GGUFTensor *t, size_t n_elems) {
 static inline tn_u16 f32_to_bf16_round(float f) {
     tn_u32 bits;
     memcpy(&bits, &f, sizeof(bits));
+    /* A NaN stays a (quiet) NaN: the bias would carry some into Inf or 0. */
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) return (tn_u16)((bits >> 16) | 0x0040u);
     tn_u32 rounding_bias = ((bits >> 16) & 1u) + 0x7FFFu;
     bits += rounding_bias;
     return (tn_u16)(bits >> 16);
@@ -2042,8 +2044,7 @@ static tn_u16 *bf16_table(const float *f32, const GGUFTensor *t, size_t n, int d
         const float *src = f32 ? f32 + r * (size_t)dim : row;
         if (!f32) gguf_dequant(row, (const uint8_t *)t->data + r * rb, (int)t->type, (size_t)dim);
         for (int i = 0; i < dim; i++) {
-            uint32_t bits; memcpy(&bits, &src[i], 4);
-            b[r * (size_t)dim + (size_t)i] = (tn_u16)(bits >> 16);
+            b[r * (size_t)dim + (size_t)i] = f32_to_bf16_round(src[i]);
         }
     }
     free(row);
@@ -2093,8 +2094,7 @@ static TernaryError load_bf16_embedding_and_output(
         tn_u16 *obuf = (tn_u16 *)malloc(n_emb * sizeof(tn_u16));
         if (!obuf) return TN_ERR_OOM;
         for (size_t i = 0; i < n_emb; i++) {
-            uint32_t bits; memcpy(&bits, &fout[i], 4);
-            obuf[i] = (tn_u16)(bits >> 16);
+            obuf[i] = f32_to_bf16_round(fout[i]);
         }
         if (store_add(store, obuf) != 0) { free(obuf); return TN_ERR_OOM; }
         w->wcls = obuf;
@@ -3806,8 +3806,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
                 tn_u16 *buf = (tn_u16 *)malloc(n * sizeof(tn_u16));
                 if (!buf) return TN_ERR_OOM;
                 for (size_t i = 0; i < n; i++) {
-                    uint32_t bits; memcpy(&bits, &src[i], 4);
-                    buf[i] = (tn_u16)(bits >> 16);
+                    buf[i] = f32_to_bf16_round(src[i]);
                 }
                 if (store_add(store, buf) != 0) { free(buf); return TN_ERR_OOM; }
                 w->token_embedding_table = buf;
@@ -3820,8 +3819,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             const uint16_t *src = (const uint16_t *)t->data;
             for (size_t i = 0; i < n; i++) {
                 float f = f16_to_f32(src[i]);
-                uint32_t bits; memcpy(&bits, &f, 4);
-                buf[i] = (tn_u16)(bits >> 16);
+                buf[i] = f32_to_bf16_round(f);
             }
             if (store_add(store, buf) != 0) { free(buf); return TN_ERR_OOM; }
             w->token_embedding_table = buf;
@@ -3860,8 +3858,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
                 tn_u16 *buf = (tn_u16 *)malloc(n * sizeof(tn_u16));
                 if (!buf) return TN_ERR_OOM;
                 for (size_t i = 0; i < n; i++) {
-                    uint32_t bits; memcpy(&bits, &ftmp[i], 4);
-                    buf[i] = (tn_u16)(bits >> 16);
+                    buf[i] = f32_to_bf16_round(ftmp[i]);
                 }
                 if (store_add(store, buf) != 0) { free(buf); return TN_ERR_OOM; }
                 w->token_embedding_table = buf;
@@ -4267,8 +4264,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
                 if (!buf) return TN_ERR_OOM;
                 const float *src = (const float *)t->data;
                 for (size_t i = 0; i < n; i++) {
-                    uint32_t bits; memcpy(&bits, &src[i], 4);
-                    buf[i] = (tn_u16)(bits >> 16);
+                    buf[i] = f32_to_bf16_round(src[i]);
                 }
                 if (store_add(store, buf) != 0) { free(buf); return TN_ERR_OOM; }
                 w->wcls = buf;
@@ -4279,8 +4275,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
                 const uint16_t *src = (const uint16_t *)t->data;
                 for (size_t i = 0; i < n; i++) {
                     float f = f16_to_f32(src[i]);
-                    uint32_t bits; memcpy(&bits, &f, 4);
-                    buf[i] = (tn_u16)(bits >> 16);
+                    buf[i] = f32_to_bf16_round(f);
                 }
                 if (store_add(store, buf) != 0) { free(buf); return TN_ERR_OOM; }
                 w->wcls = buf;
@@ -4292,8 +4287,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
                 tn_u16 *buf = (tn_u16 *)malloc(n * sizeof(tn_u16));
                 if (!buf) return TN_ERR_OOM;
                 for (size_t i = 0; i < n; i++) {
-                    uint32_t bits; memcpy(&bits, &ftmp[i], 4);
-                    buf[i] = (tn_u16)(bits >> 16);
+                    buf[i] = f32_to_bf16_round(ftmp[i]);
                 }
                 if (store_add(store, buf) != 0) { free(buf); return TN_ERR_OOM; }
                 w->wcls = buf;

@@ -770,6 +770,16 @@ static void ref_matvec(float *o, const float *x, const float *w, int n, int d) {
     }
 }
 
+/* f rounded to BF16, to nearest even, as the loader widens an F32/F16 head
+   (gguf_loader.c f32_to_bf16_round; fixtures hold no NaN). */
+static float bf16_round(float f) {
+    uint32_t u; memcpy(&u, &f, 4);
+    u += ((u >> 16) & 1u) + 0x7FFFu;
+    u &= 0xFFFF0000u; memcpy(&f, &u, 4); return f;
+}
+
+/* f with its low 16 bits cleared (a BF16 value exactly, for the BF16
+ * fixtures' data). */
 static float bf16_trunc(float f) {
     uint32_t u; memcpy(&u, &f, 4); u &= 0xFFFF0000u; memcpy(&f, &u, 4); return f;
 }
@@ -968,7 +978,7 @@ static void ref_forward(GGUFHeader *h, int hd, int n_pos, float *logits) {
                                                      : tdata(h, "token_embd.weight");
     for (int v = 0; v < V; v++) {
         float acc = 0.0f;
-        for (int i = 0; i < D; i++) acc += bf16_trunc(head[v * D + i]) * xb[i];
+        for (int i = 0; i < D; i++) acc += bf16_round(head[v * D + i]) * xb[i];
         const GGUFTensor *ob = find_mut(h, "output.bias");
         if (ob) acc += ((const float *)ob->data)[v];
         logits[v] = g_ref_gr[3] > 0.0f ? acc / g_ref_gr[3] : acc;
@@ -1326,7 +1336,7 @@ static void ref_ds3_forward(GGUFHeader *h, int n_pos, float *logits) {
     for (int v = 0; v < MV; v++) {
         float acc = 0.0f;
         for (int i = 0; i < MD; i++)
-            acc += bf16_trunc(tdata(h, "token_embd.weight")[v * MD + i]) * xb[i];
+            acc += bf16_round(tdata(h, "token_embd.weight")[v * MD + i]) * xb[i];
         logits[v] = acc;
     }
 }
@@ -1540,7 +1550,7 @@ static void ref_llama4_forward(GGUFHeader *h, int n_pos, float *logits) {
     for (int v = 0; v < L4V; v++) {
         float acc = 0.0f;
         for (int i = 0; i < L4D; i++)
-            acc += bf16_trunc(tdata(h, "token_embd.weight")[v * L4D + i]) * xb[i];
+            acc += bf16_round(tdata(h, "token_embd.weight")[v * L4D + i]) * xb[i];
         logits[v] = acc;
     }
 }
@@ -2300,6 +2310,46 @@ static uint16_t f32_to_f16(float f) {   /* round to nearest, normal range only *
     return (uint16_t)h;
 }
 
+/* Re-encode an F32 tensor as F16. */
+static void to_f16(GGUFHeader *h, const char *name) {
+    GGUFTensor *t = find_mut(h, name);
+    const float *f = (const float *)t->data;
+    size_t n = t->size_bytes / sizeof(float);
+    uint16_t *b = (uint16_t *)malloc(n * 2);
+    g_bufs[g_nbufs++] = b;
+    for (size_t i = 0; i < n; i++) b[i] = f32_to_f16(f[i]);
+    t->type = GGUF_TYPE_F16;
+    t->data = b;
+    t->size_bytes = n * 2;
+}
+
+/* An F32 or F16 head widened to BF16 rounds to nearest even, not by
+ * truncation (2026-12-03: truncated, mamba2-130m F32 scored +0.19% PPL
+ * against llama.cpp and flipped greedy tokens). output.weight's first
+ * values: 1 + 3 * 2^-9 has its low half above the midpoint and rounds up
+ * to 1 + 2^-7 (0x3F81; truncated, 0x3F80); 1 + 2^-8 is a tie that stays at
+ * the even 1.0. A tied F32 embedding and an F16 output round the same. */
+static void test_bf16_head_rounds_to_nearest(void) {
+    for (int c = 0; c < 3; c++) {
+        GGUFHeader *h = build_llama("llama", 0);
+        const char *name = c == 1 ? "token_embd.weight" : "output.weight";
+        if (c != 1) tensor_f32(h, "output.weight", D, V);
+        float *f = (float *)find_mut(h, name)->data;
+        f[0] = 1.0f + 3.0f / 512.0f;
+        f[1] = 1.0f + 1.0f / 256.0f;
+        if (c == 2) to_f16(h, name);
+        Loaded L;
+        const int loaded = load(h, &L) == TN_OK;
+        const uint16_t *b = loaded ? (L.w.wcls ? L.w.wcls : L.w.token_embedding_table) : NULL;
+        /* F16 holds 1 + 3 * 2^-9 exactly too, so the same words come out. */
+        TEST_ASSERT(b && b[0] == 0x3F81 && b[1] == 0x3F80,
+                    c == 0 ? "an F32 output head rounds to nearest even in BF16"
+                    : c == 1 ? "a tied F32 embedding head rounds to nearest even in BF16"
+                             : "an F16 output head rounds to nearest even in BF16");
+        unload(&L, h);
+    }
+}
+
 /* Re-encode an F32 tensor as Q8_0 and store the decoded values back into
  * its F32 buffer (the reference then uses exactly the quantized weights). */
 static void to_q8_0(GGUFHeader *h, const char *name) {
@@ -2912,7 +2962,8 @@ static void ref_gemma(GGUFHeader *h, int g3, int n_pos, const float *sinks, floa
     ref_rmsnorm(xb, x, tdata(h, "output_norm.weight"), D);
     for (int v = 0; v < V; v++) {
         float acc = 0.0f;
-        for (int i = 0; i < D; i++) acc += bf16_trunc(tdata(h, "token_embd.weight")[v * D + i]) * xb[i];
+        for (int i = 0; i < D; i++)
+            acc += bf16_round(tdata(h, "token_embd.weight")[v * D + i]) * xb[i];
         logits[v] = g3 || g1 ? acc : 0.5f * tanhf(acc / 0.5f);
     }
 }
@@ -3176,7 +3227,7 @@ static void ref_gemma4(GGUFHeader *h, int n_pos, float *logits) {
     for (int v = 0; v < V; v++) {
         float acc = 0.0f;
         const float *er = tdata(h, "token_embd.weight") + v * D;
-        for (int i = 0; i < D; i++) acc += bf16_trunc(er[i]) * xb[i];
+        for (int i = 0; i < D; i++) acc += bf16_round(er[i]) * xb[i];
         logits[v] = 0.5f * tanhf(acc / 0.5f);
     }
 }
@@ -3704,7 +3755,8 @@ static void ref_phi3(GGUFHeader *h, int n_pos, int long_ctx, float *logits) {
     ref_rmsnorm(xb, x, tdata(h, "output_norm.weight"), D);
     for (int v = 0; v < V; v++) {
         float acc = 0.0f;
-        for (int i = 0; i < D; i++) acc += bf16_trunc(tdata(h, "token_embd.weight")[v * D + i]) * xb[i];
+        for (int i = 0; i < D; i++)
+            acc += bf16_round(tdata(h, "token_embd.weight")[v * D + i]) * xb[i];
         logits[v] = acc;
     }
 }
@@ -3921,7 +3973,7 @@ static void ref_phi2(GGUFHeader *h, int fused, int n_pos, float *logits) {
     ref_layernorm(xb, x, tdata(h, "output_norm.weight"), tdata(h, "output_norm.bias"), D);
     for (int v = 0; v < V; v++) {
         float acc = PB("output.bias")[v];
-        for (int i = 0; i < D; i++) acc += bf16_trunc(tdata(h, "output.weight")[v * D + i]) * xb[i];
+        for (int i = 0; i < D; i++) acc += bf16_round(tdata(h, "output.weight")[v * D + i]) * xb[i];
         logits[v] = acc;
     }
 #undef PB
@@ -4098,7 +4150,7 @@ static void ref_starcoder2(GGUFHeader *h, int n_pos, float *logits) {
     for (int v = 0; v < V; v++) {
         float acc = 0.0f;
         for (int i = 0; i < D; i++)
-            acc += bf16_trunc(tdata(h, "token_embd.weight")[v * D + i]) * xb[i];
+            acc += bf16_round(tdata(h, "token_embd.weight")[v * D + i]) * xb[i];
         logits[v] = acc;
     }
 }
@@ -4249,7 +4301,7 @@ static void ref_olmo2(GGUFHeader *h, int n_pos, float *logits) {
     ref_rmsnorm(x, x, tdata(h, "output_norm.weight"), D);
     for (int v = 0; v < V; v++) {
         float acc = 0.0f;
-        for (int i = 0; i < D; i++) acc += bf16_trunc(tdata(h, "output.weight")[v * D + i]) * x[i];
+        for (int i = 0; i < D; i++) acc += bf16_round(tdata(h, "output.weight")[v * D + i]) * x[i];
         logits[v] = acc;
     }
 }
@@ -4422,7 +4474,7 @@ static void ref_cohere(GGUFHeader *h, int c2, int n_pos, float *logits) {
     for (int v = 0; v < V; v++) {
         float acc = 0.0f;
         for (int i = 0; i < D; i++)
-            acc += bf16_trunc(tdata(h, "token_embd.weight")[v * D + i]) * xb[i];
+            acc += bf16_round(tdata(h, "token_embd.weight")[v * D + i]) * xb[i];
         logits[v] = 0.25f * acc;
     }
 }
@@ -5017,8 +5069,8 @@ static GGUFHeader *build_qwen3_reranker(void) {
     float *co = (float *)find_mut(h, "cls.output.weight")->data;
     const float *te = tdata(h, "token_embd.weight");
     for (int i = 0; i < D; i++) {
-        co[i] = bf16_trunc(te[2 * D + i]);
-        co[D + i] = bf16_trunc(te[4 * D + i]);
+        co[i] = bf16_round(te[2 * D + i]);
+        co[D + i] = bf16_round(te[4 * D + i]);
     }
     return h;
 }
@@ -5097,6 +5149,7 @@ int main(void) {
     RUN_TEST(test_deepseek2_expert_groups);
     RUN_TEST(test_moe_shape_limits);
     RUN_TEST(test_default_head_matches_reference);
+    RUN_TEST(test_bf16_head_rounds_to_nearest);
     RUN_TEST(test_mixtral_matches_reference);
     RUN_TEST(test_olmoe_matches_reference);
     RUN_TEST(test_granitemoe_matches_reference);
