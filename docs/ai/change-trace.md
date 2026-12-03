@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-03: hybrid and recurrent families, IQ2_XXS prefill (wip/w8-models8, ROADMAP 5.9; rows 5-70, 5-71, 5-72, 5-111)
+
+- What: Mamba-2 alone, Granite-4.0-H, Falcon-H1, Jamba (dense) and LFM2 run on the Nemotron-H
+  stack (`nemotron_h.c`: new layer kinds NEMO_PARALLEL, NEMO_MAMBA1, NEMO_SHORTCONV, a dense FFN
+  after the mixer, per-head Q/K norms and NEOX RoPE in its attention); RWKV-7 runs as its own
+  module (`transformer/rwkv7.c`) with RWKV's tokenizer (`tokenizer_rwkv.c`); an F32/F16 head is
+  rounded to BF16 to nearest even (it was truncated); IQ2_XXS experts take a multi-vector row dot.
+- Checked: each family a scalar reference in `test_gguf_loader_checks.c` with plants, and real
+  files against llama.cpp (PPL within 0.3%; RWKV-7 F16 equal). Bolt-74B prefill +36.5% with the
+  same bits. Llama 4 Scout Q2_K checked: greedy 4/4, PPL +0.20%.
+- Open: Zamba2 (no llama.cpp arch), RWKV-6, Jamba with routed experts, Granite-4.0-H Tiny/Small,
+  LFM2 decision models; Llama 4's Q4_0, Q4_1 and IQ routed experts.
+
 ### 2026-12-03: IQ1_S and TQ1_0 MoE experts; TQ1_0 loads (wip/w8-cpuk, ROADMAP 5.15, row 5-106)
 
 - What: `tn_dot_iq1s_q8k` (math/matmul_iq2xxs.c; llama.cpp's ggml_vec_dot_iq1_s_q8_K on Q8K
