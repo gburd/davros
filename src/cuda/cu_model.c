@@ -81,6 +81,7 @@ struct CuDev {
     int              sms;
     unsigned         attn_rows;      /* head widths cu_attention_rows fits (cu_attn_rows_setup) */
     int              q8_mma;         /* runs the int8 tensor-core GEMV (cu_gemv_q8_mma_usable) */
+    int              kq_gemm;        /* runs cu_kq_gemm (cu_kq_gemm_usable) */
     cudaStream_t     stream;
     cublasHandle_t   blas;
     void            *blas_ws;
@@ -244,6 +245,7 @@ CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
     if (lim && *lim && atoi(lim) < optin) optin = atoi(lim);
     d->attn_rows = cu_attn_rows_setup(optin);
     d->q8_mma = cu_gemv_q8_mma_usable();
+    d->kq_gemm = cu_kq_gemm_usable();
     if (CU_TENSOR_CORES && d->attn_rows != (CU_ATTN_ROWS_HD64 | CU_ATTN_ROWS_HD128))
         fprintf(stderr, CU_TAG " %s: %d KiB of shared memory per block; prompts at head width %s run on the "
                 "one-row attention kernel\n", p.name, optin / 1024,
@@ -450,6 +452,7 @@ struct CuModel {
     size_t meta_bytes;
     float *out_h;             /* pinned: the step's logits (last part) or hidden rows */
     int gemm_rows, graphs_on;
+    int kq_off;               /* DAVROS_CU_KQ=0: no cu_kq_gemm (tests, A/B) */
     CuGraph graph[CU_GRAPH_CACHE];
     unsigned long graph_tick;
     unsigned long long graph_replays, graph_captures;
@@ -1331,6 +1334,7 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     m->gemm_rows = CU_GEMM_ROWS;
     if (getenv("DAVROS_CU_GEMM_ROWS")) m->gemm_rows = atoi(getenv("DAVROS_CU_GEMM_ROWS"));   /* tuning */
     if (m->gemm_rows < 1) m->gemm_rows = CU_GEMM_ROWS;
+    m->kq_off = getenv("DAVROS_CU_KQ") && atoi(getenv("DAVROS_CU_KQ")) == 0;
     m->graphs_on = 1;
     m->q8_act = !getenv("DAVROS_CU_Q8_F32");   /* tuning: F32 activations for Q8_0 */
     m->attn_rows_min = getenv("DAVROS_CU_ATTN_ROWS") ? atoi(getenv("DAVROS_CU_ATTN_ROWS")) : CU_ATTN_ROWS_MIN;
@@ -1587,6 +1591,18 @@ void cu_model_wait_stats(const CuModel *m, unsigned *queued, unsigned *ran) {
  * to F16 once per input buffer: m->xh_of) from gemm_rows rows on, else the
  * GEMV over the stored weights; for Q8_0 weights on 8-bit activations
  * (quantized once per input buffer: m->xq_of), as the CPU's Q8_0 path. */
+/* The most rows of a step that cu_kq_gemm runs for weight wt (0: none): a
+ * Q4_K, Q6_K or Q8_0 weight without an F16 copy, on a device that runs it.
+ * It takes the steps from gemm_from's rows on, where cuBLAS would first
+ * dequantize the weight into wtmp: that pass alone costs more than the
+ * GEMM through CU_KQ_MAX_ROWS rows (T4, SmolLM2-1.7B Q4_K_M: a 16-row step
+ * 56 ms with it, 28 without). */
+static int kq_rows(const CuModel *m, const CuW *wt) {
+    if (!m->dev->kq_gemm || wt->h || m->kq_off) return 0;
+    int t = wt->wt == CU_WT_Q4K || wt->wt == CU_WT_Q6K || wt->wt == CU_WT_Q8_0;
+    return t && wt->n % 32 == 0 ? CU_KQ_MAX_ROWS : 0;
+}
+
 /* The fewest rows at which mm() takes cuBLAS for weight wt; INT_MAX: never
  * (no F16 copy and no wtmp room for it). */
 static int gemm_from(const CuModel *m, const CuW *wt) {
@@ -1644,6 +1660,10 @@ static void mm(CuModel *m, const CuW *wt, const float *x, float *out, int rows, 
     if (m->xh_of != x) {
         CHK(cu_f32_to_f16(st, x, m->xh, (size_t)rows * wt->n));
         m->xh_of = x;
+    }
+    if (rows <= kq_rows(m, wt)) {
+        CHK(cu_kq_gemm(st, wt->q, wt->wt, m->xh, out, wt->n, wt->d, rows, acc));
+        return;
     }
     if (!wh) {
         CHK(dequant_w(st, wt, m->wtmp));
@@ -1893,6 +1913,16 @@ static void plan_attn_split(CuModel *m, const int *pos, const int *rest) {
     m->n_split = k < m->attn_split ? k : m->attn_split;
 }
 
+/* lim, lowered to the most rows a step may have and still run weight wt's
+ * kernel of a step of rows rows: the GEMV up to its switch, cu_kq_gemm up
+ * to kq_rows (neither's bits depend on the other rows), and cuBLAS not
+ * past rows (its bits depend on the shape). */
+static int same_rows_w(const CuModel *m, const CuW *wt, int rows, int lim) {
+    int g = gemm_from(m, wt), k = kq_rows(m, wt);
+    int w = rows < g ? g - 1 : rows <= k ? k : rows;
+    return w < lim ? w : lim;
+}
+
 /* The most rows (rows .. max_rows) a step may have and still run every
  * kernel a step of `rows` decode rows runs (DvBackendOps.same_kernel_rows):
  * the GEMVs are batch invariant up to the first weight that switches to
@@ -1901,18 +1931,16 @@ static void plan_attn_split(CuModel *m, const int *pos, const int *rest) {
  * CU_GEMV_MAX_ROWS rows for cu_attention. */
 int cu_model_same_kernel_rows(const CuModel *m, int rows) {
     if (!m || rows < 1) return rows;
-    int g = m->last ? gemm_from(m, &m->cls) : INT_MAX;
+    int lim = m->max_rows;
+    if (m->last) lim = same_rows_w(m, &m->cls, rows, lim);
     for (int l = 0; l < m->n_layers; l++) {
         const CuLayer *y = &m->L[l];
         const CuW *ws[7] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3 };
         for (int j = 0; j < 7; j++) {
             if (!ws[j]->q && !ws[j]->tr) continue;   /* the host's FFN (MoE split) */
-            int f = gemm_from(m, ws[j]);
-            if (f < g) g = f;
+            lim = same_rows_w(m, ws[j], rows, lim);
         }
     }
-    if (rows >= g) return rows;
-    int lim = g - 1 < m->max_rows ? g - 1 : m->max_rows;
     if (m->attn_split > 1 && rows <= CU_GEMV_MAX_ROWS && lim > CU_GEMV_MAX_ROWS) lim = CU_GEMV_MAX_ROWS;
     return lim > rows ? lim : rows;
 }

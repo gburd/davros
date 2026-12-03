@@ -55,6 +55,18 @@ int cu_gemv_q8_mma_usable(void);
  * leaves it) and returns the previous setting (-1: not set yet). It applies
  * only where cu_gemv_q8 gets mma set. */
 int cu_gemv_q8_mma_rows(int min_rows);
+/* Most rows cu_kq_gemm takes. */
+#define CU_KQ_MAX_ROWS 32
+/* out[r][j] (+)= sum_i w[j][i] xh[r][i] for rows r < rows (at most
+ * CU_KQ_MAX_ROWS), on F16 tensor cores, decoding weight type wt in the
+ * kernel (no F16 copy); xh is [rows][n] half, n a multiple of 32. A row's
+ * output does not depend on the other rows of the step. -1: rows or n out
+ * of range. Only where cu_kq_gemm_usable says the device runs it. */
+int cu_kq_gemm(void *st, const void *w, int wt, const void *xh, float *out, int n, int d, int rows,
+               int acc);
+/* Whether this build holds the code cu_kq_gemm needs for the current
+ * device (mma.sync and ldmatrix: compute 7.5 on; never on HIP). */
+int cu_kq_gemm_usable(void);
 /* Rows [j0, j0 + nrows) of weight w as [nrows][n] half into dst. */
 int cu_dequant_f16(void *st, const void *w, int wt, int n, int d, int j0, int nrows, void *dst);
 /* f32 [count] -> half [count] (activations for cuBLAS), saturated to

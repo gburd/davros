@@ -29,7 +29,12 @@
  *      weights in the module's device layouts: every row count 1..16 has
  *      the one-row bits (the counts take 1, 2 and 4 weight rows a warp),
  *      with acc set too, and one row is within float rounding of a double
- *      reference on the dequantized weights.
+ *      reference on the dequantized weights;
+ *   6. the K-quant GEMM on F16 tensor cores (cu_kq_gemm) over Q4_K, Q6_K
+ *      and Q8_0 weights: every row count 1..CU_KQ_MAX_ROWS has the one-row
+ *      bits, acc adds, one row is within float rounding of a double
+ *      reference on the F16-rounded weights and activations, and a step
+ *      past CU_KQ_MAX_ROWS rows is refused.
  * The KV cache has two slots and two layers and the rows use slot 1,
  * layer 1, so the cache offsets are exercised.
  */
@@ -701,6 +706,81 @@ static void fgemv_parts(void) {
     cudaFree(x_d); cudaFree(out_d);
     free(wf); free(x); free(one); free(out);
 }
+
+/* ── Part 6: the fused K-quant GEMM (cu_kq_gemm) ──────────────────────────── */
+
+enum { KR = CU_KQ_MAX_ROWS };
+
+/* One weight type: rows 1..KR against the one-row bits, acc, and one
+ * step's rows against a double reference on the F16-rounded weights and
+ * activations (what the tensor cores multiply). */
+static void kq_type(int wt, const char *name, const uint16_t *xh, const void *xh_d, float *out_d,
+                    float *wf, float *one, float *out) {
+    void *w_d = NULL;
+    int ok = fw_make(wt, &w_d, wf) == 0;
+    for (int k = 0; ok && k < KR; k++)
+        ok = cu_kq_gemm(NULL, w_d, wt, (const uint16_t *)xh_d + (size_t)k * GN, out_d, GN, FD, 1,
+                        0) == 0 &&
+             cudaMemcpy(one + (size_t)k * FD, out_d, FD * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+    TEST_ASSERT(ok, "K-quant GEMM: weights on the device and the one-row baseline");
+    if (!ok) { cudaFree(w_d); return; }
+    double worst = 0, ref[FD];
+    for (int k = 0; k < KR; k++) {
+        for (int j = 0; j < FD; j++) {
+            double s = 0;
+            for (int i = 0; i < GN; i++) {
+                float wh = half_bits_to_float(dv_float_to_half(wf[(size_t)j * GN + i]));
+                s += (double)wh * half_bits_to_float(xh[(size_t)k * GN + i]);
+            }
+            ref[j] = s;
+        }
+        double e = rel_l2(one + (size_t)k * FD, ref, FD);
+        if (e > worst) worst = e;
+    }
+    int same = 0, total = 0;
+    for (int r = 1; r <= KR; r++) {
+        int st = cu_kq_gemm(NULL, w_d, wt, xh_d, out_d, GN, FD, r, 0) == 0 &&
+                 cudaMemcpy(out, out_d, (size_t)r * FD * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        TEST_ASSERT(st, "K-quant GEMM step");
+        for (int k = 0; k < r; k++, total++)
+            same += memcmp(out + (size_t)k * FD, one + (size_t)k * FD, FD * 4) == 0;
+    }
+    int acc = cudaMemcpy(out_d, one, (size_t)KR * FD * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+              cu_kq_gemm(NULL, w_d, wt, xh_d, out_d, GN, FD, KR, 1) == 0 &&
+              cudaMemcpy(out, out_d, (size_t)KR * FD * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+    for (size_t i = 0; acc && i < (size_t)KR * FD; i++) acc = out[i] == one[i] + one[i];
+    printf("  %s K-quant GEMM: one row vs the double reference %.2e; 1..%d rows: %d/%d rows "
+           "bit-identical to one row\n", name, worst, KR, same, total);
+    TEST_ASSERT(worst < 1e-5, "K-quant GEMM matches the double reference");
+    TEST_ASSERT(same == total, "K-quant GEMM: the one-row bits at every row count");
+    TEST_ASSERT(acc, "K-quant GEMM adds into out (acc)");
+    TEST_ASSERT(cu_kq_gemm(NULL, w_d, wt, xh_d, out_d, GN, FD, KR + 1, 0) == -1,
+                "K-quant GEMM refuses more than CU_KQ_MAX_ROWS rows");
+    cudaFree(w_d);
+}
+
+static void kq_parts(void) {
+    if (!cu_kq_gemm_usable()) {
+        printf("  (no K-quant tensor-core GEMM on this device) skipped\n");
+        return;
+    }
+    float *wf = (float *)malloc((size_t)FD * GN * 4);
+    float *one = (float *)malloc((size_t)KR * FD * 4), *out = (float *)malloc((size_t)KR * FD * 4);
+    uint16_t *xh = (uint16_t *)malloc((size_t)KR * GN * 2);
+    for (size_t i = 0; xh && i < (size_t)KR * GN; i++)
+        xh[i] = dv_float_to_half(frand() * (1.0f + (float)(i % 7)));
+    void *xh_d = xh ? dev_copy(xh, (size_t)KR * GN * 2) : NULL;
+    float *out_d = (float *)dev_copy(NULL, (size_t)(KR + 1) * FD * 4);
+    int ok = wf && one && out && xh && xh_d && out_d;
+    TEST_ASSERT(ok, "K-quant GEMM buffers");
+    if (ok) {
+        kq_type(CU_WT_Q4K, "Q4_K", xh, xh_d, out_d, wf, one, out);
+        kq_type(CU_WT_Q6K, "Q6_K", xh, xh_d, out_d, wf, one, out);
+        kq_type(CU_WT_Q8_0, "Q8_0", xh, xh_d, out_d, wf, one, out);
+    }
+    cudaFree(xh_d); cudaFree(out_d);
+    free(wf); free(one); free(out); free(xh);
+}
 #endif
 
 int main(void) {
@@ -735,6 +815,7 @@ int main(void) {
         TEST_ASSERT(major >= 8 || !mma, "a device below compute 8.0 never runs the int8 tensor-core GEMV");
     gemv_parts();
     fgemv_parts();
+    kq_parts();
     attn_parts(mask);
     allreduce_parts();
     TEST_SUMMARY();

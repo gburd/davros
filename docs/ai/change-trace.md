@@ -4,6 +4,31 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-03: K-quant tensor-core GEMM on CUDA without F16 copies (wip/w8-cu8, ROADMAP 5.6, 5-41)
+
+- What: `cu_kq_gemm` (cu_kernels.cu) runs Q4_K, Q6_K and Q8_0 weights in their device layouts
+  on F16 tensor cores for steps of 8 to CU_KQ_MAX_ROWS (32) rows: a block owns 16 weight rows
+  and 8, 16 or 32 input rows, its 4 warps split K, each warp decodes its 16 x 32 weights
+  (`load16`) into shared memory as F16 and runs m16n8k16 (two m16n8k8 on Turing) against the
+  staged F16 activations, and the warps' partials meet in a fixed order. `mm()` takes it for a
+  weight without an F16 copy in place of dequantizing into wtmp and calling cuBLAS
+  (`kq_rows`); `same_kernel_rows` lets a step on it grow to 32 rows (`same_rows_w`, per
+  weight). `DAVROS_CU_KQ=0` turns it off; never on HIP or below compute 7.5.
+- Why: F16 copies take 1.7 to 3x a quantized model's weight bytes and stop at half the free
+  memory (make_f16_copies), so on a big model most layers have none, and then every step of 8+
+  rows dequantized each weight first: 28 of 56 ms of a 16-row step of SmolLM2-1.7B Q4_K_M on a
+  T4 (nsys). T4, 6 interleaved rounds, no copies: 8 / 16 / 24 / 32 rows 50.2 / 56.4 / 61.3 /
+  65.8 -> 21.5 / 28.1 / 38.7 / 45.0 ms (with copies: 21.0 / 26.4 / - / 34.4); Q8_0 24 and 32
+  rows -42% and -37%. L4: 25.3 / 30.4 / 35.6 / 39.2 -> 14.1 / 18.7 / 24.2 / 28.7 (copies 18.4 /
+  22.2 / - / 30.0). Prefill (512 rows) keeps cuBLAS.
+- Exactness: a row's sums depend on n only (the K split and the warps' order), not on the
+  step's rows or the n tile count: test_cu_ops part 6 (1..32 rows against one row, 3 types)
+  and test_cu_model part 17 (32-row and 8-row steps, the same hidden rows); a plant summing the
+  warps in another order for 16+ rows fails both.
+- Not done: K-quant prefill without copies (dequant + cuBLAS is still faster from about 64
+  rows); Q4_0, Q4_1, Q5_0, Q5_1, Q5_K, Q3_K and Q2_K weights convert to Q8_0 at upload
+  (dv_q8_0_source_type) and so take the Q8_0 path.
+
 ### 2026-12-03: int8 activations rounded to nearest (wip/w8-cpuk-5115, row 5-115)
 
 - What: `quantize_row_to_i8()` and its AVX2 and AVX-512 copies (`src/math/quantize_i8.c`) round

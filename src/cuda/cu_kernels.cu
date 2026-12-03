@@ -1331,6 +1331,132 @@ extern "C" int cu_attention_rows(void *st, const float *q, const void *kc, const
     return LAUNCHED();
 }
 
+/*
+ * Quantized weights on F16 activations, for steps of 8 to CU_KQ_MAX_ROWS
+ * rows (row 5-41): a GEMM that decodes the weights itself, where cuBLAS
+ * needs an F16 copy of them (1.7 to 3x a K-quant model's weight bytes) or a
+ * dequant pass into wtmp before every GEMM. A block owns 16 weight rows
+ * and 8 NT input rows; its KQ_WARPS warps split K into contiguous ranges.
+ * Each 32-element step a warp decodes its 16 x 32 weights (load16, two
+ * lanes a row) and stages its rows' 32 activations in shared memory, then
+ * runs two m16n8k16 per n tile. The warps' partials meet in a fixed order,
+ * so an output's bits depend on n, not on the step's other rows or how
+ * many there are: within one NT the same element sequence reaches every
+ * row, and the NT a row count takes changes only which rows share a
+ * block, never a row's own sums.
+ */
+#define KQ_WARPS 4
+#define KQ_K 32            /* k elements a warp stages a step */
+#define KQ_LD (KQ_K + 8)   /* halves a staged row: rows start in different banks, 16-byte aligned */
+
+#if CU_TENSOR_CORES   /* HIP compiles kq_gemm_kernel as a trap only */
+static __device__ __forceinline__ void ldsm_x4(uint32_t r[4], const void *p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= AR_MMA_ARCH * 10
+    uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a));
+#else
+    (void)r; (void)p;
+    cu_trap();   /* as mma_s8 */
+#endif
+}
+#endif
+
+template <int NT>
+__global__ void __launch_bounds__(KQ_WARPS * 32)
+kq_gemm_kernel(const uint8_t *__restrict__ w, int wt, const __half *__restrict__ xh,
+               float *__restrict__ out, int n, int d, int rows, int acc) {
+#if !CU_TENSOR_CORES
+    (void)w; (void)wt; (void)xh; (void)out; (void)n; (void)d; (void)rows; (void)acc;
+    cu_trap();   /* HIP: cu_kq_gemm_usable is 0 */
+#else
+    constexpr int BN = 8 * (NT < 2 ? 2 : NT);   /* staged rows: an x4 ldmatrix takes two n tiles */
+    __shared__ __align__(16) __half as[KQ_WARPS][16][KQ_LD];
+    __shared__ __align__(16) __half bs[KQ_WARPS][BN][KQ_LD];
+    __shared__ float red[KQ_WARPS][16][8 * NT];
+    int lane = threadIdx.x & 31, wi = threadIdx.x >> 5, g = lane >> 2, q = lane & 3;
+    int j0 = blockIdx.x * 16, r0 = blockIdx.y * 8 * NT;
+    int steps = n / KQ_K, per = (steps + KQ_WARPS - 1) / KQ_WARPS;
+    int s0 = wi * per, s1 = min(steps, s0 + per);
+    float v[NT][4];
+#pragma unroll
+    for (int t = 0; t < NT; t++) v[t][0] = v[t][1] = v[t][2] = v[t][3] = 0.0f;
+    for (int s = s0; s < s1; s++) {
+        /* Lane l decodes 16 elements of weight row l / 2. */
+        float4 f[4];
+        int jr = lane >> 1;
+        load16(w, wt, n, d, min(j0 + jr, d - 1), s * 2 + (lane & 1), f);
+        uint4 *dst = (uint4 *)&as[wi][jr][(lane & 1) * 16];
+        dst[0] = make_uint4(pack_h2(f[0].x, f[0].y), pack_h2(f[0].z, f[0].w),
+                            pack_h2(f[1].x, f[1].y), pack_h2(f[1].z, f[1].w));
+        dst[1] = make_uint4(pack_h2(f[2].x, f[2].y), pack_h2(f[2].z, f[2].w),
+                            pack_h2(f[3].x, f[3].y), pack_h2(f[3].z, f[3].w));
+        /* The input rows' 32 halves, four 16-byte pieces a row (zeros past rows). */
+        for (int e = lane; e < BN * 4; e += 32) {
+            int rr = e >> 2, c = e & 3, r = r0 + rr;
+            uint4 x = make_uint4(0, 0, 0, 0);
+            if (rr < 8 * NT && r < rows)
+                x = __ldg((const uint4 *)(xh + (size_t)r * n + (size_t)s * KQ_K + c * 8));
+            *(uint4 *)&bs[wi][rr][c * 8] = x;
+        }
+        __syncwarp();
+#pragma unroll
+        for (int kk = 0; kk < KQ_K; kk += 16) {
+            uint32_t a[4];
+            ldsm_x4(a, &as[wi][(lane & 7) + ((lane >> 3) & 1) * 8][kk + (lane >> 4) * 8]);
+#pragma unroll
+            for (int t = 0; t < NT; t += 2) {
+                uint32_t b[4];
+                int br = t * 8 + (lane & 7) + (lane >> 4) * 8;
+                ldsm_x4(b, &bs[wi][br][kk + ((lane >> 3) & 1) * 8]);
+                mma16816(v[t], a, b[0], b[1]);
+                if (t + 1 < NT) mma16816(v[t + 1], a, b[2], b[3]);
+            }
+        }
+        __syncwarp();   /* the next step overwrites as and bs */
+    }
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+        red[wi][g][t * 8 + 2 * q] = v[t][0];
+        red[wi][g][t * 8 + 2 * q + 1] = v[t][1];
+        red[wi][g + 8][t * 8 + 2 * q] = v[t][2];
+        red[wi][g + 8][t * 8 + 2 * q + 1] = v[t][3];
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < 16 * 8 * NT; e += blockDim.x) {
+        int jr = e % 16, rc = e / 16, j = j0 + jr, r = r0 + rc;
+        if (j >= d || r >= rows) continue;
+        float x = (red[0][jr][rc] + red[1][jr][rc]) + (red[2][jr][rc] + red[3][jr][rc]);
+        float *o = out + (size_t)r * d + j;
+        *o = acc ? *o + x : x;
+    }
+#endif
+}
+
+extern "C" int cu_kq_gemm_usable(void) {
+    if (!CU_TENSOR_CORES) return 0;   /* as cu_gemv_q8_mma_usable */
+    cudaFuncAttributes fa;
+    int ok = cudaFuncGetAttributes(&fa, kq_gemm_kernel<1>) == cudaSuccess &&
+             code_arch(&fa) >= AR_MMA_ARCH;
+    (void)cudaGetLastError();
+    return ok;
+}
+
+extern "C" int cu_kq_gemm(void *st, const void *w, int wt, const void *xh, float *out, int n, int d,
+                          int rows, int acc) {
+    if (rows <= 0) return 0;
+    if (rows > CU_KQ_MAX_ROWS || n % KQ_K) return -1;
+    int nt = rows <= 8 ? 1 : rows <= 16 ? 2 : 4;
+    dim3 g((unsigned)((d + 15) / 16), (unsigned)((rows + 8 * nt - 1) / (8 * nt))), b(KQ_WARPS * 32);
+    const uint8_t *wb = (const uint8_t *)w;
+    const __half *x = (const __half *)xh;
+    if (nt == 1) kq_gemm_kernel<1><<<g, b, 0, ST(st)>>>(wb, wt, x, out, n, d, rows, acc);
+    else if (nt == 2) kq_gemm_kernel<2><<<g, b, 0, ST(st)>>>(wb, wt, x, out, n, d, rows, acc);
+    else kq_gemm_kernel<4><<<g, b, 0, ST(st)>>>(wb, wt, x, out, n, d, rows, acc);
+    return LAUNCHED();
+}
+
 __global__ void gather_rows_kernel(const float *src, float *dst, const int *idx, int width) {
     const float *s = src + (size_t)idx[blockIdx.x] * width;
     float *d = dst + (size_t)blockIdx.x * width;
