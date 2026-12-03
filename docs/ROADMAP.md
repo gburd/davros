@@ -914,7 +914,9 @@ and a placement planner decides which device runs which layers and which rows.
      positions in 512-position chunks; T4 16-row chunk after 7,900 tokens -10.4%, RTX -20%);
      fused norm and matvec (norm and quantize in one dispatch done 2026-12-03: decode 1.5-3.7%
      faster on the RTX); overlap of the next step's sampling with the GPU;
-   - every other GGUF quant natively; ternary I2_S; QK-norm, sliding windows;
+   - every other GGUF quant natively; QK-norm, sliding windows; (ternary I2_S done 2026-12-03:
+     BitNet b1.58 2B4T's projections at 2 bits on the device, RTX decode 94 tok/s at 1 sequence
+     and 678 at 16; a ternary output head of its own stays on the CPU);
      MoE with expert gather; the paged KV of 3.3 (YaRN done 2026-12-02: rope.comp computes
      rope.c's ramp and amplitude, relative L2 4.6e-6 against the CPU; LongRoPE and partial RoPE
      still refused);
