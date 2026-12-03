@@ -12,6 +12,33 @@
 #include <time.h>
 #include <xtc_stats.h>
 
+/* Counters whose totals another object keeps: a device thread's busy
+ * time, a GPU module's submits (a module links no libxtc), the SIMD pool's
+ * dispatch time. Each is a libxtc counter that metrics_mirror brings up to
+ * the owner's total before a scrape; the _seconds_total ones hold
+ * nanoseconds and render as seconds (an exposition scale of 1e-9). */
+typedef enum {
+    MX_DEVICE_BUSY,           /* {device} seconds */
+    MX_DEVICE_JOBS,           /* {device} */
+    MX_DEVICE_IDLE_WITH_WORK, /* {device} seconds */
+    MX_POOL_DISPATCH,         /* seconds */
+    MX_POOL_BARRIER,          /* seconds */
+    MX_POOL_DISPATCHES,
+    MX_GPU_BUSY,              /* {device,name} seconds */
+    MX_GPU_SUBMITS,           /* {device} */
+    MX_PREFILL_BUSY,          /* {name} seconds */
+    MX_PREFILL_CHUNKS,
+    MX_PREFILL_ROWS,
+    MX_PREFILL_DECLINED,
+    MX_PART_BUSY,             /* {device,layers} seconds */
+    MX_PLACEMENT_REQUESTS,    /* {device} */
+    MX_N
+} MetricsMirror;
+
+/* Series per mirror: the most is every GPU of a --device list, 16 parts
+ * of up to 8 tensor-parallel GPUs each. */
+#define METRICS_MIRROR_SERIES 128
+
 /* Counters, the connection gauge and the histograms are libxtc
  * xtc_counter / xtc_gauge / xtc_hist (per-CPU sharded adds; summed when
  * /metrics reads them), 2026-11-12, in libxtc's registry with their help
@@ -45,6 +72,12 @@ typedef struct {
     xtc_counter_t *prefix_cache_hits_total;      /* of those, read from the cache */
     xtc_metric_family_t *rejections_fam;   /* davros_admission_rejections_total{code} */
     xtc_counter_t        *rejections[2];   /* its 429, 503 children */
+    /* The mirrors (metrics_mirror): a family, or a plain counter for one
+     * without labels, each made at its first call, and each series' owner
+     * total at the last call. */
+    xtc_metric_family_t *mirror_fam[MX_N];
+    xtc_counter_t        *mirror_ctr[MX_N];
+    struct { xtc_counter_t *c; long long last; } mirror_seen[MX_N][METRICS_MIRROR_SERIES];
 } MetricsState;
 
 /* One finished generation, as the request proc saw it (seconds, tokens). */
@@ -64,6 +97,16 @@ void metrics_record_cancel(MetricsState *m);
 void metrics_record_generation(MetricsState *m, const MetricsRequest *r);
 void metrics_record_itl(MetricsState *m, double seconds);
 void metrics_record_rejection(MetricsState *m, int status);
+
+
+/* Brings mirror id's series for these label values (NULL for one without
+ * labels) up to total, the owner's own count: adds what the owner gained
+ * since the last call, or all of total when it is below the last (the
+ * owner started again from zero), so the counter never goes down. Makes
+ * the family or counter, and the child, on first use; one that cannot be
+ * made is not shown. Safe from concurrent scrapes. */
+void metrics_mirror(MetricsState *m, MetricsMirror id, const char *const *labels,
+                    long long total);
 
 /* Renders the one family davros writes itself here (uptime) in Prometheus
  * text-exposition format into buf (truncates safely, always NUL-terminated

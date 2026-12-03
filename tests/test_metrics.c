@@ -252,6 +252,37 @@ static void test_libxtc_registry(void) {
     }
 }
 
+/* A mirror renders the owner's total, nanoseconds as seconds to the
+ * nanosecond, each label tuple its own series; it follows the owner up
+ * and, when the owner starts again from zero, keeps counting from where
+ * it was instead of going down. fini takes the mirrors out. */
+static void test_mirror(void) {
+    MetricsState *m = new_metrics();
+    const char *cpu0[1] = { "cpu0" }, *gpu0[1] = { "gpu0" };
+    metrics_mirror(m, MX_DEVICE_BUSY, cpu0, 1500000001LL);
+    metrics_mirror(m, MX_DEVICE_BUSY, gpu0, 7);
+    metrics_mirror(m, MX_DEVICE_JOBS, cpu0, 3);
+    metrics_mirror(m, MX_POOL_DISPATCHES, NULL, 10);
+    metrics_mirror(m, MX_POOL_DISPATCHES, NULL, 25);
+    metrics_mirror(m, MX_POOL_DISPATCHES, NULL, 4);   /* the owner restarted */
+    char *page = registry_page();
+    int ok = page &&
+        strstr(page, "# TYPE davros_device_busy_seconds_total counter\n") &&
+        strstr(page, "davros_device_busy_seconds_total{device=\"cpu0\"} 1.500000001\n") &&
+        strstr(page, "davros_device_busy_seconds_total{device=\"gpu0\"} 7e-09\n") &&
+        strstr(page, "davros_device_jobs_total{device=\"cpu0\"} 3\n") &&
+        strstr(page, "davros_simd_pool_dispatches_total 29\n") &&
+        !strstr(page, "davros_gpu_busy_seconds_total");   /* never mirrored: not shown */
+    free(page);
+    fini_all();
+    page = registry_page();   /* NULL: the registry renders nothing at all */
+    ok = ok && (!page || (!strstr(page, "davros_device_busy_seconds_total") &&
+                          !strstr(page, "davros_simd_pool_dispatches_total")));
+    free(page);
+    if (ok) PASS("mirror");
+    else FAIL("mirror", "see above");
+}
+
 int main(void) {
     printf("=== Phase 22 Metrics Tests ===\n");
     test_serving_render();
@@ -261,6 +292,7 @@ int main(void) {
     test_many_increments_no_overflow();
     test_tiny_buffer_stays_terminated();
     test_libxtc_registry();
+    test_mirror();
 
     fini_all();
     printf("\n");

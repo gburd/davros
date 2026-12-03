@@ -184,6 +184,21 @@
   `ternary_matmul_packed_vnni_quant()`. `TN_CALIB_VERSION` 4: old caches timed one kernel under
   several names. test_threading checks the forced kernel's bits on both pool paths.
 
+### 2026-12-03: /metrics device and pool counters in libxtc's registry (wip/w8-xtc8c, report 31)
+
+- What: the hand-written blocks of `handle_get_metrics` (device threads' busy, jobs and
+  idle-with-work time, the SIMD pools, GPU busy time and submits, the prefill device, split
+  parts, `--placement data`) are gone. `metrics_mirror` (api/metrics.c) keeps a libxtc counter
+  per series, a family with `scale = 1e-9` for the `_seconds_total` ones (libxtc 2.6), and
+  before each scrape `devices_metrics_mirror` adds what each owner's total gained since the last
+  scrape (a total below the last one, an owner that started again, is added whole). The page's
+  names, labels and help are unchanged; seconds now carry every nanosecond.
+- Why: report 31's scale was the only reason these stayed hand-written. The owners (device
+  threads, backend modules that link no libxtc) keep their own totals and libxtc has no counter
+  "set" (deferred to 3.x, KNOWN_ISSUES), so the per-scrape delta is libxtc's recommended shape.
+- Test: test_metrics `mirror` (scaled render, a second label tuple, a restart, fini removes them);
+  plants (no scale; a restart's total ignored) fail it.
+
 ### 2026-12-03: libxtc v2026.12.03 (wip/w8-xtc8c)
 
 - What: the submodule moves from v2026.11.29 (`f51a282c`, ABI 2.4.0) to v2026.12.03

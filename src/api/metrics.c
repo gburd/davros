@@ -6,6 +6,7 @@
 #include "api/metrics.h"
 #include "runtime/rt_stats.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -130,6 +131,13 @@ void metrics_fini(MetricsState *m) {
     m->active_connections = NULL;
     m->ttft = m->itl = m->e2e = m->queue_time = m->prefill_time = m->tpot = NULL;
     m->prompt_tokens = m->generation_tokens = NULL;
+    for (int i = 0; i < MX_N; i++) {
+        xtc_metric_family_destroy(m->mirror_fam[i]);   /* and its children */
+        xtc_counter_destroy(m->mirror_ctr[i]);
+        m->mirror_fam[i] = NULL;
+        m->mirror_ctr[i] = NULL;
+    }
+    memset(m->mirror_seen, 0, sizeof(m->mirror_seen));
 }
 
 void metrics_record_request(MetricsState *m, int status_code) {
@@ -185,6 +193,119 @@ void metrics_record_rejection(MetricsState *m, int status) {
     if (!m) return;
     if (status == 429) xtc_counter_inc(m->rejections[0]);
     else if (status == 503) xtc_counter_inc(m->rejections[1]);
+}
+
+/* ── mirrors of totals another object keeps ───────────────────────────────
+ * One row per MetricsMirror: the name, help, labels (NULL: a plain
+ * counter) and whether it holds nanoseconds shown as seconds. */
+typedef struct {
+    const char *name, *help;
+    const char *const *labels;
+    int n_labels, ns;
+} MirrorDef;
+
+static const char *const L_DEVICE[] = { "device" };
+static const char *const L_DEVICE_NAME[] = { "device", "name" };
+static const char *const L_NAME[] = { "name" };
+static const char *const L_DEVICE_LAYERS[] = { "device", "layers" };
+
+static const MirrorDef MIRRORS[MX_N] = {
+    [MX_DEVICE_BUSY] = { "davros_device_busy_seconds_total",
+        "Seconds each device thread spent running device jobs (a GPU step's submit and "
+        "collect, or a CPU forward pass).", L_DEVICE, 1, 1 },
+    [MX_DEVICE_JOBS] = { "davros_device_jobs_total", "Device jobs each device thread ran.",
+        L_DEVICE, 1, 0 },
+    [MX_DEVICE_IDLE_WITH_WORK] = { "davros_device_idle_with_work_seconds_total",
+        "Seconds from the engine learning a device's step finished to its next submit, while "
+        "requests waited or ran: the engine's own scheduling latency. On the GPU fence path it "
+        "starts after the fence wake and the collect; davros_gpu_step_gap_seconds is the GPU's "
+        "idle time.", L_DEVICE, 1, 1 },
+    [MX_POOL_DISPATCH] = { "davros_simd_pool_dispatch_seconds_total",
+        "Seconds inside SIMD-pool dispatches (matmuls and other parallel kernels on the CPU), "
+        "every engine's pool.", NULL, 0, 1 },
+    [MX_POOL_BARRIER] = { "davros_simd_pool_barrier_seconds_total",
+        "Of those, seconds the dispatching thread waited for the other workers after its own "
+        "slice (load imbalance, a preempted worker).", NULL, 0, 1 },
+    [MX_POOL_DISPATCHES] = { "davros_simd_pool_dispatches_total", "SIMD-pool dispatches.",
+        NULL, 0, 0 },
+    [MX_GPU_BUSY] = { "davros_gpu_busy_seconds_total",
+        "GPU time of the device's command buffers (timestamps at each submit's start and end).",
+        L_DEVICE_NAME, 2, 1 },
+    [MX_GPU_SUBMITS] = { "davros_gpu_submits_total", "GPU command buffers timed.",
+        L_DEVICE, 1, 0 },
+    [MX_PREFILL_BUSY] = { "davros_prefill_device_seconds_total",
+        "Time the prefill device ran prompt chunks (start to finish).", L_NAME, 1, 1 },
+    [MX_PREFILL_CHUNKS] = { "davros_prefill_device_chunks_total",
+        "Prompt chunks the prefill device ran.", NULL, 0, 0 },
+    [MX_PREFILL_ROWS] = { "davros_prefill_device_rows_total",
+        "Prompt rows the prefill device ran.", NULL, 0, 0 },
+    [MX_PREFILL_DECLINED] = { "davros_prefill_device_declined_rows_total",
+        "Prompt rows the CPU ran because the device had no graph ready for them.", NULL, 0, 0 },
+    [MX_PART_BUSY] = { "davros_part_busy_seconds_total",
+        "Seconds each part of a split model (--gpu-layers) spent in its steps: the CPU part's "
+        "forward pass, the GPU part's command buffers (GPU clock).", L_DEVICE_LAYERS, 2, 1 },
+    [MX_PLACEMENT_REQUESTS] = { "davros_placement_requests_total",
+        "Requests each device's copy of the model started (--placement data).", L_DEVICE, 1, 0 },
+};
+
+/* Serializes metrics_mirror's calls (concurrent scrapes); one
+ * MetricsState at a time, as for the families' names. */
+static pthread_mutex_t g_mirror_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* Mirror id's counter for labels, made on first use; NULL when it cannot
+ * be made. Under g_mirror_mu. */
+static xtc_counter_t *mirror_counter(MetricsState *m, MetricsMirror id,
+                                     const char *const *labels) {
+    const MirrorDef *d = &MIRRORS[id];
+    const double scale = d->ns ? 1e-9 : 0.0;
+    if (d->n_labels == 0) {
+        if (!m->mirror_ctr[id]) {
+            m->mirror_ctr[id] = counter(d->name, d->help);
+            if (m->mirror_ctr[id] && d->ns &&
+                xtc_metrics_set_scale(m->mirror_ctr[id], scale) != XTC_OK) {
+                xtc_counter_destroy(m->mirror_ctr[id]);
+                m->mirror_ctr[id] = NULL;
+            }
+        }
+        return m->mirror_ctr[id];
+    }
+    if (!m->mirror_fam[id]) {
+        xtc_metric_family_opts_t o = XTC_METRIC_FAMILY_OPTS_INIT;
+        o.kind = XTC_METRIC_COUNTER;
+        o.name = d->name;
+        o.help = d->help;
+        o.label_names = d->labels;
+        o.n_labels = d->n_labels;
+        o.max_children = METRICS_MIRROR_SERIES;
+        o.scale = scale;
+        if (xtc_metric_family_create(&o, &m->mirror_fam[id]) != XTC_OK) {
+            m->mirror_fam[id] = NULL;
+            return NULL;
+        }
+    }
+    xtc_counter_t *c = NULL;
+    return labels && xtc_metric_family_counter(m->mirror_fam[id], labels, &c) == XTC_OK ? c : NULL;
+}
+
+void metrics_mirror(MetricsState *m, MetricsMirror id, const char *const *labels,
+                    long long total) {
+    if (!m || id < 0 || id >= MX_N) return;
+    pthread_mutex_lock(&g_mirror_mu);
+    xtc_counter_t *c = mirror_counter(m, id, labels);
+    /* The series' slot: its counter, or the first free one. The family's
+     * bound is the table's, so a series that has a counter has a slot. */
+    int k = 0;
+    while (c && k < METRICS_MIRROR_SERIES && m->mirror_seen[id][k].c &&
+           m->mirror_seen[id][k].c != c)
+        k++;
+    if (c && k < METRICS_MIRROR_SERIES) {
+        const long long last = m->mirror_seen[id][k].c ? m->mirror_seen[id][k].last : 0;
+        const long long gained = total >= last ? total - last : total;
+        if (gained > 0) xtc_counter_add(c, gained);
+        m->mirror_seen[id][k].c = c;
+        m->mirror_seen[id][k].last = total;
+    }
+    pthread_mutex_unlock(&g_mirror_mu);
 }
 
 size_t metrics_render(const MetricsState *m, char *buf, size_t cap) {

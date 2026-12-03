@@ -968,6 +968,137 @@ static int handle_load(Conn *c, ApiContext *ctx, const char *query, const char *
     return code;
 }
 
+/* /metrics: each device thread's busy time, jobs and idle-with-work time
+ * (device_worker_busy): divided by wall time, the share of time the device
+ * ran a job. cpu0 runs exclusive jobs and a CPU batch core; gpu<k>, when
+ * there is one, the batch core of a model whose last part is on a GPU;
+ * cpu<k> engine k's device thread under --engines N. */
+static void device_threads_mirror(ApiContext *ctx) {
+    MetricsState *m = &ctx->metrics;
+    for (int d = 0; d < ENGINE_MAX_DEVICES + engines_n(ctx) - 1; d++) {
+        char name[24];
+        DeviceWorker *dw = NULL;
+        long long idle = 0;
+        if (d < ENGINE_MAX_DEVICES) {
+            if (d > 0 && !ctx->engine.device[d]) continue;
+            snprintf(name, sizeof(name), d ? "gpu%d" : "cpu0", d - 1);
+            dw = ctx->engine.device[d];
+            idle = atomic_load(&ctx->engine.idle_with_work_ns[d]);
+        } else {
+            ApiEngine *x = &ctx->xeng[d - ENGINE_MAX_DEVICES];
+            snprintf(name, sizeof(name), "%s", x->dev);
+            dw = x->sh.device[0];
+            idle = atomic_load(&x->sh.idle_with_work_ns[0]);
+        }
+        int64_t busy_ns = 0, jobs = 0;
+        device_worker_busy(dw, &busy_ns, &jobs);
+        const char *lv[1] = { name };
+        metrics_mirror(m, MX_DEVICE_BUSY, lv, busy_ns);
+        metrics_mirror(m, MX_DEVICE_JOBS, lv, jobs);
+        metrics_mirror(m, MX_DEVICE_IDLE_WITH_WORK, lv, idle);
+    }
+}
+
+/* /metrics: the SIMD pools' dispatch and barrier time, summed over every
+ * engine's pool, where a CPU part runs. */
+static void simd_pools_mirror(ApiContext *ctx) {
+    long long pool_ns = 0, pool_barrier_ns = 0, pool_n = 0;
+    for (int e = 0; e < engines_n(ctx); e++) {
+        long long a = 0, b = 0, d = 0;
+        threadpool_load(e == 0 ? ctx->engine.tp : ctx->xeng[e - 1].tp, &a, &b, &d);
+        if (e == 0 && ctx->engine0_tp) {   /* batched work; exclusive jobs ran on ctx->tp */
+            long long a0 = 0, b0 = 0, d0 = 0;
+            threadpool_load(ctx->engine0_tp, &a0, &b0, &d0);
+            a += a0; b += b0; d += d0;
+        }
+        pool_ns += a; pool_barrier_ns += b; pool_n += d;
+    }
+    if ((ctx->gpu_part && ctx->n_parts <= 1) || pool_n == 0) return;
+    metrics_mirror(&ctx->metrics, MX_POOL_DISPATCH, NULL, pool_ns);
+    metrics_mirror(&ctx->metrics, MX_POOL_BARRIER, NULL, pool_barrier_ns);
+    metrics_mirror(&ctx->metrics, MX_POOL_DISPATCHES, NULL, pool_n);
+}
+
+/* /metrics: each GPU's command-buffer time (the module's busy op): the one
+ * GPU of a single-device model or an encoder, or every GPU of a --device
+ * list in layer order, a tensor-parallel part's GPUs in group order. */
+static void gpus_mirror(ApiContext *ctx) {
+    MetricsState *m = &ctx->metrics;
+    /* An encoder on the device holds no parts. */
+    const int gpu_on = (ctx->gpu_part && !ctx->multi_device) || ctx->enc_dev.enc;
+    unsigned long long gpu_ns = 0, gpu_steps = 0;
+    if (gpu_on) ctx->gpu_ops->busy(ctx->gpu_dev, &gpu_ns, &gpu_steps);
+    if (gpu_on && gpu_steps > 0) {
+        const char *lv[2] = { "gpu0", ctx->gpu_name ? ctx->gpu_name : "" };
+        metrics_mirror(m, MX_GPU_BUSY, lv, (long long)gpu_ns);
+        metrics_mirror(m, MX_GPU_SUBMITS, lv, (long long)gpu_steps);
+    }
+    if (!ctx->multi_device) return;
+    for (int i = 0, k = 0; i < ctx->n_parts; i++) {
+        if (strcmp(ctx->part_ops[i]->name, "cpu") == 0) continue;
+        for (int r = 0; r < (ctx->part_tp[i] > 1 ? ctx->part_tp[i] : 1); r++) {
+            DvDevice *dv = r == 0 ? ctx->part_dev[i] : ctx->part_tp_dev[i][r - 1];
+            unsigned long long ns = 0, steps = 0;
+            ctx->part_ops[i]->busy(dv, &ns, &steps);
+            char dev[16];
+            snprintf(dev, sizeof(dev), "gpu%d", k++);
+            const char *lv[2] = { dev, ctx->part_ops[i]->device_name(dv) };
+            metrics_mirror(m, MX_GPU_BUSY, lv, (long long)ns);
+        }
+    }
+}
+
+/* /metrics: the prefill device's chunks (--device openvino, ROADMAP 5.7),
+ * and each part's own time in a split model, so the CPU/GPU balance of
+ * --gpu-layers shows (the device thread's busy time is both). */
+static void parts_mirror(ApiContext *ctx) {
+    MetricsState *m = &ctx->metrics;
+    if (ctx->prefill_part) {
+        unsigned long long pf_ns = 0, pf_chunks = 0;
+        ctx->prefill_ops->busy(ctx->prefill_dev, &pf_ns, &pf_chunks);
+        const char *lv[1] = { ctx->prefill_name ? ctx->prefill_name : "" };
+        metrics_mirror(m, MX_PREFILL_BUSY, lv, (long long)pf_ns);
+        metrics_mirror(m, MX_PREFILL_CHUNKS, NULL, (long long)pf_chunks);
+        metrics_mirror(m, MX_PREFILL_ROWS, NULL, batch_core_prefill_rows(ctx->engine.core));
+        metrics_mirror(m, MX_PREFILL_DECLINED, NULL,
+                       batch_core_prefill_declined(ctx->engine.core));
+    }
+    if (ctx->n_parts <= 1) return;
+    const int data = ctx->placement && strcmp(ctx->placement, "data") == 0;
+    int n_cpu = 0, n_gpu = 0;
+    for (int i = 0; i < ctx->n_parts; i++) {
+        unsigned long long ns = 0, steps = 0;
+        ctx->part_ops[i]->busy(ctx->part_dev[i], &ns, &steps);
+        const int cpu = strcmp(ctx->part_ops[i]->name, "cpu") == 0;
+        /* Each part's range from its first layer to the next part's; in
+         * data mode every part the whole model. */
+        const int l0 = data ? 0 : ctx->part_l0[i];
+        const int l1 = data || i == ctx->n_parts - 1 ? ctx->cfg->n_layers : ctx->part_l0[i + 1];
+        char dev[16], layers[32];
+        snprintf(dev, sizeof(dev), "%s%d", cpu ? "cpu" : "gpu", cpu ? n_cpu++ : n_gpu++);
+        snprintf(layers, sizeof(layers), "%d-%d", l0, l1 - 1);
+        const char *lv[2] = { dev, layers };
+        metrics_mirror(m, MX_PART_BUSY, lv, (long long)ns);
+    }
+}
+
+/* /metrics, before the registry renders: every mirrored total brought up
+ * to date, and --placement data's requests per device copy. */
+static void devices_metrics_mirror(ApiContext *ctx) {
+    device_threads_mirror(ctx);
+    simd_pools_mirror(ctx);
+    gpus_mirror(ctx);
+    parts_mirror(ctx);
+    if (ctx->engine.core && batch_core_groups(ctx->engine.core) > 1 && ctx->placement &&
+        strcmp(ctx->placement, "data") == 0) {
+        for (int g = 0; g < batch_core_groups(ctx->engine.core); g++) {
+            const char *lv[1] = { ctx->part_device[g] ? "gpu0" : "cpu0" };
+            metrics_mirror(&ctx->metrics, MX_PLACEMENT_REQUESTS, lv,
+                           batch_core_started(ctx->engine.core, g));
+        }
+    }
+}
+
 static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_headers) {
     /* Heap, not the 256 KiB fiber stack, and not static: sending can park
      * this proc on a slow client while another scrape runs. */
@@ -1065,177 +1196,11 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
                  "davros_otlp_batches_failed_total %lld\n", ex, dr, fb);
     }
     if (engines_n(ctx) > 1) engines_metrics_set(ctx);   /* libxtc renders them, below */
-    /* Each device thread's busy time (device_worker_busy): divided by wall
-     * time, the share of time the device ran a job. cpu0 runs exclusive
-     * jobs and a CPU batch core; gpu0, when there is one, the batch core of
-     * a model whose last part is on the GPU. */
+    /* Totals other objects keep (device threads, the SIMD pools, the GPU
+     * modules, the parts of a split model): mirrored into libxtc counters,
+     * which render with the registry below. */
+    devices_metrics_mirror(ctx);
     len = strlen(buf);
-    {
-        static const char *const help[3] = {
-            "# HELP davros_device_busy_seconds_total Seconds each device thread spent running device jobs (a GPU step's submit and collect, or a CPU forward pass).\n"
-            "# TYPE davros_device_busy_seconds_total counter\n",
-            "# HELP davros_device_jobs_total Device jobs each device thread ran.\n"
-            "# TYPE davros_device_jobs_total counter\n",
-            "# HELP davros_device_idle_with_work_seconds_total Seconds from the engine learning a device's step finished to its next submit, while requests waited or ran: the engine's own scheduling latency. On the GPU fence path it starts after the fence wake and the collect; davros_gpu_step_gap_seconds is the GPU's idle time.\n"
-            "# TYPE davros_device_idle_with_work_seconds_total counter\n" };
-        char name[ENGINE_MAX_DEVICES][16];
-        for (int d = 0; d < ENGINE_MAX_DEVICES; d++)
-            snprintf(name[d], sizeof(name[d]), d ? "gpu%d" : "cpu0", d - 1);
-        for (int k = 0; k < 3; k++) {
-            if (len < METRICS_CAP) snprintf(buf + len, METRICS_CAP - len, "%s", help[k]);
-            len = strlen(buf);
-            for (int d = 0; d < ENGINE_MAX_DEVICES && len < METRICS_CAP; d++) {
-                if (d > 0 && !ctx->engine.device[d]) continue;
-                int64_t busy_ns = 0, jobs = 0;
-                device_worker_busy(ctx->engine.device[d], &busy_ns, &jobs);
-                if (k == 0)
-                    snprintf(buf + len, METRICS_CAP - len, "davros_device_busy_seconds_total{device=\"%s\"} %.6f\n",
-                             name[d], (double)busy_ns / 1e9);
-                else if (k == 1)
-                    snprintf(buf + len, METRICS_CAP - len, "davros_device_jobs_total{device=\"%s\"} %lld\n",
-                             name[d], (long long)jobs);
-                else
-                    snprintf(buf + len, METRICS_CAP - len,
-                             "davros_device_idle_with_work_seconds_total{device=\"%s\"} %.6f\n", name[d],
-                             (double)atomic_load(&ctx->engine.idle_with_work_ns[d]) / 1e9);
-                len = strlen(buf);
-            }
-            /* --engines N: engine k's device thread, cpu<k>. */
-            for (int e = 1; e < engines_n(ctx) && len < METRICS_CAP; e++) {
-                ApiEngine *x = &ctx->xeng[e - 1];
-                int64_t busy_ns = 0, jobs = 0;
-                device_worker_busy(x->sh.device[0], &busy_ns, &jobs);
-                if (k == 0)
-                    snprintf(buf + len, METRICS_CAP - len, "davros_device_busy_seconds_total{device=\"%s\"} %.6f\n",
-                             x->dev, (double)busy_ns / 1e9);
-                else if (k == 1)
-                    snprintf(buf + len, METRICS_CAP - len, "davros_device_jobs_total{device=\"%s\"} %lld\n",
-                             x->dev, (long long)jobs);
-                else
-                    snprintf(buf + len, METRICS_CAP - len,
-                             "davros_device_idle_with_work_seconds_total{device=\"%s\"} %.6f\n", x->dev,
-                             (double)atomic_load(&x->sh.idle_with_work_ns[0]) / 1e9);
-                len = strlen(buf);
-            }
-        }
-        len = strlen(buf);
-        long long pool_ns = 0, pool_barrier_ns = 0, pool_n = 0;
-        for (int e = 0; e < engines_n(ctx); e++) {
-            long long a = 0, b = 0, d = 0;
-            threadpool_load(e == 0 ? ctx->engine.tp : ctx->xeng[e - 1].tp, &a, &b, &d);
-            if (e == 0 && ctx->engine0_tp) {   /* batched work; exclusive jobs ran on ctx->tp */
-                long long a0 = 0, b0 = 0, d0 = 0;
-                threadpool_load(ctx->engine0_tp, &a0, &b0, &d0);
-                a += a0; b += b0; d += d0;
-            }
-            pool_ns += a; pool_barrier_ns += b; pool_n += d;
-        }
-        if ((!ctx->gpu_part || ctx->n_parts > 1) && pool_n > 0 && len < METRICS_CAP)
-            snprintf(buf + len, METRICS_CAP - len,
-                "# HELP davros_simd_pool_dispatch_seconds_total Seconds inside SIMD-pool dispatches (matmuls and other parallel kernels on the CPU), every engine's pool.\n"
-                "# TYPE davros_simd_pool_dispatch_seconds_total counter\n"
-                "davros_simd_pool_dispatch_seconds_total %.6f\n"
-                "# HELP davros_simd_pool_barrier_seconds_total Of those, seconds the dispatching thread waited for the other workers after its own slice (load imbalance, a preempted worker).\n"
-                "# TYPE davros_simd_pool_barrier_seconds_total counter\n"
-                "davros_simd_pool_barrier_seconds_total %.6f\n"
-                "# HELP davros_simd_pool_dispatches_total SIMD-pool dispatches.\n"
-                "# TYPE davros_simd_pool_dispatches_total counter\n"
-                "davros_simd_pool_dispatches_total %lld\n",
-                (double)pool_ns / 1e9, (double)pool_barrier_ns / 1e9, pool_n);
-        len = strlen(buf);
-        unsigned long long gpu_ns = 0, gpu_steps = 0;
-        /* An encoder on the device holds no parts. */
-        const int gpu_on = (ctx->gpu_part && !ctx->multi_device) || ctx->enc_dev.enc;
-        if (gpu_on) ctx->gpu_ops->busy(ctx->gpu_dev, &gpu_ns, &gpu_steps);
-        if (gpu_on && gpu_steps > 0 && len < METRICS_CAP)
-            snprintf(buf + len, METRICS_CAP - len,
-                "# HELP davros_gpu_busy_seconds_total GPU time of the device's command buffers (timestamps at each submit's start and end).\n"
-                "# TYPE davros_gpu_busy_seconds_total counter\n"
-                "davros_gpu_busy_seconds_total{device=\"gpu0\",name=\"%s\"} %.6f\n"
-                "# HELP davros_gpu_submits_total GPU command buffers timed.\n"
-                "# TYPE davros_gpu_submits_total counter\n"
-                "davros_gpu_submits_total{device=\"gpu0\"} %llu\n",
-                ctx->gpu_name ? ctx->gpu_name : "", (double)gpu_ns / 1e9, gpu_steps);
-        /* A --device list: every GPU's own time, gpu0 .. in layer order. */
-        if (ctx->multi_device && len < METRICS_CAP) {
-            snprintf(buf + len, METRICS_CAP - len,
-                "# HELP davros_gpu_busy_seconds_total GPU time of the device's command buffers (timestamps at each submit's start and end).\n"
-                "# TYPE davros_gpu_busy_seconds_total counter\n");
-            len = strlen(buf);
-            /* A tensor-parallel part's GPUs each get a line, in group order. */
-            for (int i = 0, k = 0; i < ctx->n_parts && len < METRICS_CAP; i++) {
-                if (strcmp(ctx->part_ops[i]->name, "cpu") == 0) continue;
-                for (int r = 0;
-                     r < (ctx->part_tp[i] > 1 ? ctx->part_tp[i] : 1) && len < METRICS_CAP; r++) {
-                    DvDevice *dv = r == 0 ? ctx->part_dev[i] : ctx->part_tp_dev[i][r - 1];
-                    unsigned long long ns = 0, steps = 0;
-                    ctx->part_ops[i]->busy(dv, &ns, &steps);
-                    snprintf(buf + len, METRICS_CAP - len,
-                             "davros_gpu_busy_seconds_total{device=\"gpu%d\",name=\"%s\"} %.6f\n",
-                             k++, ctx->part_ops[i]->device_name(dv), (double)ns / 1e9);
-                    len = strlen(buf);
-                }
-            }
-        }
-        len = strlen(buf);
-        /* --device openvino: the prefill device's chunks (ROADMAP 5.7). */
-        if (ctx->prefill_part && len < METRICS_CAP) {
-            unsigned long long pf_ns = 0, pf_chunks = 0;
-            ctx->prefill_ops->busy(ctx->prefill_dev, &pf_ns, &pf_chunks);
-            snprintf(buf + len, METRICS_CAP - len,
-                "# HELP davros_prefill_device_seconds_total Time the prefill device ran prompt chunks (start to finish).\n"
-                "# TYPE davros_prefill_device_seconds_total counter\n"
-                "davros_prefill_device_seconds_total{name=\"%s\"} %.6f\n"
-                "# HELP davros_prefill_device_chunks_total Prompt chunks the prefill device ran.\n"
-                "# TYPE davros_prefill_device_chunks_total counter\n"
-                "davros_prefill_device_chunks_total %llu\n"
-                "# HELP davros_prefill_device_rows_total Prompt rows the prefill device ran.\n"
-                "# TYPE davros_prefill_device_rows_total counter\n"
-                "davros_prefill_device_rows_total %lld\n"
-                "# HELP davros_prefill_device_declined_rows_total Prompt rows the CPU ran because the device had no graph ready for them.\n"
-                "# TYPE davros_prefill_device_declined_rows_total counter\n"
-                "davros_prefill_device_declined_rows_total %lld\n",
-                ctx->prefill_name ? ctx->prefill_name : "", (double)pf_ns / 1e9, pf_chunks,
-                batch_core_prefill_rows(ctx->engine.core), batch_core_prefill_declined(ctx->engine.core));
-            len = strlen(buf);
-        }
-        /* A split model: each part's own time, so the CPU/GPU balance of
-         * --gpu-layers shows (the device thread's busy time above is both). */
-        if (ctx->n_parts > 1 && len < METRICS_CAP) {
-            snprintf(buf + len, METRICS_CAP - len,
-                "# HELP davros_part_busy_seconds_total Seconds each part of a split model (--gpu-layers) spent in its steps: the CPU part's forward pass, the GPU part's command buffers (GPU clock).\n"
-                "# TYPE davros_part_busy_seconds_total counter\n");
-            len = strlen(buf);
-            int n_cpu = 0, n_gpu = 0;
-            for (int i = 0; i < ctx->n_parts && len < METRICS_CAP; i++) {
-                unsigned long long ns = 0, steps = 0;
-                ctx->part_ops[i]->busy(ctx->part_dev[i], &ns, &steps);
-                int cpu = strcmp(ctx->part_ops[i]->name, "cpu") == 0;
-                /* Each part's range from its first layer to the next
-                 * part's; in data mode every part the whole model. */
-                int data = ctx->placement && strcmp(ctx->placement, "data") == 0;
-                int l0 = data ? 0 : ctx->part_l0[i];
-                int l1 = data || i == ctx->n_parts - 1 ? ctx->cfg->n_layers : ctx->part_l0[i + 1];
-                snprintf(buf + len, METRICS_CAP - len,
-                         "davros_part_busy_seconds_total{device=\"%s%d\",layers=\"%d-%d\"} %.6f\n",
-                         cpu ? "cpu" : "gpu", cpu ? n_cpu++ : n_gpu++, l0, l1 - 1, (double)ns / 1e9);
-                len = strlen(buf);
-            }
-        }
-    }
-    /* --placement data: requests each device's copy of the model started. */
-    if (ctx->engine.core && batch_core_groups(ctx->engine.core) > 1 && ctx->placement &&
-        strcmp(ctx->placement, "data") == 0 && len < METRICS_CAP) {
-        snprintf(buf + len, METRICS_CAP - len,
-                 "# HELP davros_placement_requests_total Requests each device's copy of the model started (--placement data).\n"
-                 "# TYPE davros_placement_requests_total counter\n");
-        len = strlen(buf);
-        for (int g = 0; g < batch_core_groups(ctx->engine.core) && len < METRICS_CAP; g++) {
-            snprintf(buf + len, METRICS_CAP - len, "davros_placement_requests_total{device=\"%s\"} %lld\n",
-                     ctx->part_device[g] ? "gpu0" : "cpu0", batch_core_started(ctx->engine.core, g));
-            len = strlen(buf);
-        }
-    }
     xtc_mailbox_stats_t mb = XTC_MAILBOX_STATS_INIT;
     if (len < METRICS_CAP &&
         xtc_proc_mailbox_stats(engine_pid(ctx), &mb) == XTC_OK)
