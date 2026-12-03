@@ -54,7 +54,8 @@ static int cfg_bool_true(const JsonValue *cfg, const char *key) {
 
 /* ── Architectures ───────────────────────────────────────────────────────── */
 
-enum { FAM_DENSE = 0, FAM_GEMMA2, FAM_GEMMA3, FAM_PHI3, FAM_GPT_OSS, FAM_BERT, FAM_NOMIC };
+enum { FAM_DENSE = 0, FAM_GEMMA2, FAM_GEMMA3, FAM_PHI3, FAM_GPT_OSS, FAM_BERT, FAM_NOMIC,
+       FAM_STARCODER2 };
 
 typedef struct {
     const char *model_type; /* config.json "model_type" */
@@ -72,6 +73,7 @@ static const HfArch k_archs[] = { { "llama", "llama", 1, FAM_DENSE },
                                   { "gemma2", "gemma2", 0, FAM_GEMMA2 },
                                   { "gemma3_text", "gemma3", 0, FAM_GEMMA3 },
                                   { "phi3", "phi3", 0, FAM_PHI3 },
+                                  { "starcoder2", "starcoder2", 0, FAM_STARCODER2 },
                                   { "gpt_oss", "gpt-oss", 0, FAM_GPT_OSS },
                                   { "bert", "bert", 0, FAM_BERT },
                                   { "nomic_bert", "nomic-bert", 0, FAM_NOMIC },
@@ -214,6 +216,16 @@ static int hf_tensor_name(const char *hf, int family, char *out, size_t cap) {
         { "mlp.router.bias", "ffn_gate_inp.bias" },
         { "mlp.experts.down_proj_bias", "ffn_down_exps.bias" },
     };
+    static const struct {
+        const char *hf, *gguf;
+    } starcoder2[] = {
+        { "input_layernorm.bias", "attn_norm.bias" },
+        { "post_attention_layernorm.bias", "ffn_norm.bias" },
+        { "mlp.c_fc.weight", "ffn_up.weight" },
+        { "mlp.c_fc.bias", "ffn_up.bias" },
+        { "mlp.c_proj.weight", "ffn_down.weight" },
+        { "mlp.c_proj.bias", "ffn_down.bias" },
+    };
     if (family == FAM_BERT || family == FAM_NOMIC) return bert_tensor_name(hf, out, cap);
     if (family == FAM_GEMMA2 && strcmp(hf, "lm_head.weight") == 0) return 0;
     const char *dot = strncmp(hf, "model.layers.", 13) == 0 ? strchr(hf + 13, '.') : NULL;
@@ -235,6 +247,17 @@ static int hf_tensor_name(const char *hf, int family, char *out, size_t cap) {
             snprintf(out, cap, "blk.%ld.%s", strtol(hf + 13, NULL, 10), phi3[i].gguf);
             return 1;
         }
+    for (size_t i = 0; dot && family == FAM_STARCODER2 &&
+                       i < sizeof(starcoder2) / sizeof(starcoder2[0]);
+         i++)
+        if (strcmp(dot + 1, starcoder2[i].hf) == 0) {
+            snprintf(out, cap, "blk.%ld.%s", strtol(hf + 13, NULL, 10), starcoder2[i].gguf);
+            return 1;
+        }
+    if (family == FAM_STARCODER2 && strcmp(hf, "model.norm.bias") == 0) {
+        snprintf(out, cap, "output_norm.bias");
+        return 1;
+    }
     static const struct {
         const char *hf, *gguf;
     } top[] = {
@@ -490,17 +513,20 @@ static int meta_common(SrcModel *m, const JsonValue *cfg, const HfShape *s, int 
     bad |= src_meta_u32(m, KEY("attention.head_count"), (uint32_t)s->n_head);
     bad |= src_meta_u32(m, KEY("attention.head_count_kv"), (uint32_t)s->n_head_kv);
     /* Gemma2Model writes no RoPE base (the loader's default, 10000, is
-     * Gemma 2's) and Phi3MiniModel no head width (dim / heads). */
+     * Gemma 2's) and Phi3MiniModel no head width (dim / heads); a
+     * LayerNorm model (StarCoder2) no RMS epsilon. */
     const int fam = s->arch->family;
     if (fam != FAM_GEMMA2)
         bad |= src_meta_f32(m, KEY("rope.freq_base"), (float)rope_theta(cfg, 10000.0));
-    bad |= src_meta_f32(m, KEY("attention.layer_norm_rms_epsilon"),
-                        (float)cfg_num(cfg, "rms_norm_eps", 1e-5));
+    if (fam != FAM_STARCODER2)
+        bad |= src_meta_f32(m, KEY("attention.layer_norm_rms_epsilon"),
+                            (float)cfg_num(cfg, "rms_norm_eps", 1e-5));
     /* TextModel writes the head width when the hparams have head_dim:
      * transformers' LlamaConfig/MistralConfig default it, Qwen2Config does
      * not (so qwen2 files get it only from config.json), Gemma always has
-     * it, Phi-3 never writes it. */
-    if (fam != FAM_PHI3 && (fam != FAM_DENSE || s->arch->permute_qk || cfg_get(cfg, "head_dim"))) {
+     * it, Phi-3 and StarCoder2 never write it. */
+    if (fam != FAM_PHI3 && fam != FAM_STARCODER2 &&
+        (fam != FAM_DENSE || s->arch->permute_qk || cfg_get(cfg, "head_dim"))) {
         bad |= src_meta_u32(m, KEY("attention.key_length"), (uint32_t)s->head_dim);
         bad |= src_meta_u32(m, KEY("attention.value_length"), (uint32_t)s->head_dim);
     }
@@ -756,6 +782,35 @@ static int meta_mistral_window(SrcModel *m, const JsonValue *cfg, const HfShape 
     return win > 0 ? src_meta_u32(m, "llama.attention.sliding_window", (uint32_t)win) : 0;
 }
 
+/* StarCoder2: LayerNorm (norm_epsilon) with biases everywhere, as
+ * Starcoder2Config's use_bias default; and config.json's sliding_window
+ * (4096 in every bigcode checkpoint, none when absent or null), which
+ * transformers applies to every layer. llama.cpp's converter writes
+ * attention.layer_norm_epsilon but no window, so a StarCoder2 directory's
+ * header has one key more than the GGUF llama.cpp makes of it. */
+static int meta_starcoder2(SrcModel *m, const JsonValue *cfg) {
+    const JsonValue *ub = json_value_get(cfg, "use_bias");
+    if (ub && ub->type != JV_NULL && !cfg_bool_true(cfg, "use_bias")) {
+        fprintf(stderr, "[hf] starcoder2: use_bias false (no projection biases) is not "
+                        "supported\n");
+        return 1;
+    }
+    int bad = src_meta_f32(m, "starcoder2.attention.layer_norm_epsilon",
+                           (float)cfg_num(cfg, "norm_epsilon", 1e-5));
+    const JsonValue *v = json_value_get(cfg, "sliding_window");
+    if (v && v->type != JV_NULL && v->type != JV_NUM) {
+        fprintf(stderr, "[hf] config.json: sliding_window must be a number or null\n");
+        return 1;
+    }
+    long win = v ? cfg_int(cfg, "sliding_window", 0) : 0;
+    if (win < 0 || win > (1L << 30)) {
+        fprintf(stderr, "[hf] config.json: sliding_window %ld is out of range\n", win);
+        return 1;
+    }
+    if (win > 0) bad |= src_meta_u32(m, "starcoder2.attention.sliding_window", (uint32_t)win);
+    return bad;
+}
+
 static TernaryError write_meta(SrcModel *m, const JsonValue *cfg, const HfShape *s,
                                const char *dir) {
     int bad = src_meta_str(m, "general.architecture", s->arch->arch);
@@ -770,6 +825,7 @@ static TernaryError write_meta(SrcModel *m, const JsonValue *cfg, const HfShape 
     if (fam == FAM_PHI3) bad |= meta_phi3(m, cfg, s);
     if (fam == FAM_GPT_OSS) bad |= meta_gpt_oss(m, cfg);
     if (fam == FAM_DENSE) bad |= meta_mistral_window(m, cfg, s);
+    if (fam == FAM_STARCODER2) bad |= meta_starcoder2(m, cfg);
     return bad ? TN_ERR_INVALID_CONFIG : TN_OK;
 }
 
@@ -1263,7 +1319,7 @@ static TernaryError read_shape(HfShape *s, const JsonValue *cfg) {
         fprintf(stderr,
                 "[hf] model_type '%s' is not supported from safetensors yet (supported: "
                 "llama, mistral, mixtral, qwen2, qwen3, qwen3_moe, gemma2, gemma3_text, phi3, "
-                "gpt_oss, bert, nomic_bert); convert it to GGUF "
+                "starcoder2, gpt_oss, bert, nomic_bert); convert it to GGUF "
                 "with llama.cpp's convert_hf_to_gguf.py\n",
                 mt->s);
         return TN_ERR_UNSUPPORTED;

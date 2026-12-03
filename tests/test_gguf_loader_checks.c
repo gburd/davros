@@ -5382,17 +5382,18 @@ static void ref_starcoder2(GGUFHeader *h, int n_pos, float *logits) {
         }
         for (int hh = 0; hh < H; hh++) {
             const int kh = hh / (H / KVH);
+            const int t0 = g_ref_window > 0 && pos >= g_ref_window ? pos - g_ref_window + 1 : 0;
             float att[MAXP], mx = -1e30f, sum = 0.0f;
-            for (int tt = 0; tt <= pos; tt++) {
+            for (int tt = t0; tt <= pos; tt++) {
                 float sc = 0.0f;
                 for (int i = 0; i < HD; i++) sc += q[hh * HD + i] * kc[tt][kh * HD + i];
                 att[tt] = sc / sqrtf((float)HD);
                 if (att[tt] > mx) mx = att[tt];
             }
-            for (int tt = 0; tt <= pos; tt++) { att[tt] = expf(att[tt] - mx); sum += att[tt]; }
+            for (int tt = t0; tt <= pos; tt++) { att[tt] = expf(att[tt] - mx); sum += att[tt]; }
             for (int i = 0; i < HD; i++) {
                 float acc = 0.0f;
-                for (int tt = 0; tt <= pos; tt++) acc += att[tt] / sum * vc[tt][kh * HD + i];
+                for (int tt = t0; tt <= pos; tt++) acc += att[tt] / sum * vc[tt][kh * HD + i];
                 o[hh * HD + i] = acc;
             }
         }
@@ -5416,10 +5417,14 @@ static void ref_starcoder2(GGUFHeader *h, int n_pos, float *logits) {
     }
 }
 
-/* StarCoder2 matches the reference one token at a time and batched. */
-static void test_starcoder2_matches_reference(void) {
-    const int NP = 3;
+/* StarCoder2 matches the reference one token at a time and batched; with
+ * attention.sliding_window (win > 0, as every bigcode checkpoint's 4096),
+ * each position attends to its last win, and over 5 positions full
+ * attention differs from that. */
+static void check_starcoder2(int win) {
+    const int NP = win > 0 ? 5 : 3;
     GGUFHeader *h = build_starcoder2();
+    if (win > 0) meta_arch_u32(h, "attention.sliding_window", (uint32_t)win);
     Loaded L;
     TernaryError le = load(h, &L);
     TEST_ASSERT(le == TN_OK && weights_gguf_last_unused_count() == 0,
@@ -5428,8 +5433,21 @@ static void test_starcoder2_matches_reference(void) {
     TEST_ASSERT(L.cfg.layer_norm && !L.cfg.parallel_ffn && L.cfg.act_type == 2 && !L.w.w3[0] &&
                 L.cfg.rope_layout == ROPE_LAYOUT_NEOX,
                 "LayerNorm, sequential gateless GELU FFN, NEOX rotation");
+    TEST_ASSERT(L.cfg.swa_window == win && (win == 0 || config_layer_is_swa(&L.cfg, 0)),
+                "starcoder2 attention.sliding_window: every layer slides");
     float ref[V], maxr = 0.0f, d1 = INFINITY, d2 = INFINITY;
+    g_ref_window = win;
     ref_starcoder2(h, NP, ref);
+    g_ref_window = 0;
+    if (win > 0) {
+        float full[V], dfull = 0.0f;
+        ref_starcoder2(h, NP, full);
+        for (int v = 0; v < V; v++) {
+            maxr = fmaxf(maxr, fabsf(ref[v]));
+            dfull = fmaxf(dfull, fabsf(full[v] - ref[v]));
+        }
+        TEST_ASSERT(dfull > 1e-3f * maxr, "the window changes starcoder2's reference");
+    }
     for (int v = 0; v < V; v++) if (fabsf(ref[v]) > maxr) maxr = fabsf(ref[v]);
     L.cfg.seq_len = 8;
     RunState s;
@@ -5443,16 +5461,17 @@ static void test_starcoder2_matches_reference(void) {
         run_state_free_model(&s, &L.cfg, &L.mc);
     }
     char msg[128];
-    snprintf(msg, sizeof(msg), "starcoder2 matches the reference (%.3g of %.3g)", (double)d1,
-             (double)maxr);
+    snprintf(msg, sizeof(msg), "starcoder2 (window %d) matches the reference (%.3g of %.3g)", win,
+             (double)d1, (double)maxr);
     TEST_ASSERT(maxr > 0.0f && d1 <= 1e-4f * maxr + 1e-6f, msg);
     SpecBatchScratch sb;
     memset(&sb, 0, sizeof(sb));
     if (run_state_alloc_model(&s, &L.cfg, &L.mc, 8) == TN_OK &&
         spec_batch_scratch_alloc(&sb, &L.cfg, NP) == TN_OK) {
-        int toks[3] = { 1, 2, 3 }, pos[3] = { 0, 1, 2 };
-        RunState *st[3] = { &s, &s, &s };
-        unsigned char want[3] = { 0, 0, 1 };
+        int toks[5] = { 1, 2, 3, 4, 5 }, pos[5] = { 0, 1, 2, 3, 4 };
+        RunState *st[5] = { &s, &s, &s, &s, &s };
+        unsigned char want[5] = { 0 };
+        want[NP - 1] = 1;
         float lg[V];
         if (transformer_forward_multi_ex(toks, pos, st, NP, want, &L.cfg, &L.w, &sb, &L.mc, NULL,
                                          lg) == TN_OK) {
@@ -5462,10 +5481,15 @@ static void test_starcoder2_matches_reference(void) {
         run_state_free_model(&s, &L.cfg, &L.mc);
     }
     spec_batch_scratch_free(&sb);
-    snprintf(msg, sizeof(msg), "starcoder2 batched prefill matches the reference (%.3g)",
-             (double)d2);
+    snprintf(msg, sizeof(msg), "starcoder2 (window %d) batched prefill matches the reference "
+             "(%.3g)", win, (double)d2);
     TEST_ASSERT(d2 <= 1e-4f * maxr + 1e-6f, msg);
     unload(&L, h);
+}
+
+static void test_starcoder2_matches_reference(void) {
+    check_starcoder2(0);
+    check_starcoder2(2);
 }
 
 

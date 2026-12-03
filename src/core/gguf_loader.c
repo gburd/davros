@@ -1219,24 +1219,26 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
             return TN_ERR_UNSUPPORTED;
         }
     }
-    if (strcmp(hdr->arch, "llama") == 0) {
-        /* Mistral 7B v0.1 (config.json sliding_window 4096): every layer
-         * attends to its last attention.sliding_window positions, as
-         * transformers and vLLM run it. llama.cpp's converter writes no
-         * such key for MistralForCausalLM and its llama arch reads none, so
-         * the GGUFs it makes run with full attention here as there; a
-         * Hugging Face directory gets the key from config.json. */
+    if (strcmp(hdr->arch, "llama") == 0 || strcmp(hdr->arch, "starcoder2") == 0) {
+        /* Mistral 7B v0.1 (config.json sliding_window 4096) and StarCoder2
+         * (4096 in every bigcode checkpoint): every layer attends to its
+         * last attention.sliding_window positions, as transformers and vLLM
+         * run them. llama.cpp's converter writes no such key for
+         * MistralForCausalLM or Starcoder2ForCausalLM and its llama and
+         * starcoder2 graphs read none, so the GGUFs it makes run with full
+         * attention here as there; a Hugging Face directory gets the key
+         * from config.json. */
         char k[128];
         snprintf(k, sizeof(k), "%s.attention.sliding_window", hdr->arch);
         const GGUFMeta *sw = gguf_meta_find(hdr, k);
         if (sw && sw->val_type != GGUF_VAL_UINT32 && sw->val_type != GGUF_VAL_INT32) {
-            fprintf(stderr, "[gguf_loader] llama: attention.sliding_window must be an "
-                            "integer\n");
+            fprintf(stderr, "[gguf_loader] %s: attention.sliding_window must be an "
+                            "integer\n", hdr->arch);
             return TN_ERR_INVALID_CONFIG;
         }
         const int32_t win = sw ? (int32_t)gguf_meta_u32(hdr, k, 0) : 0;
         if (win < 0) {
-            fprintf(stderr, "[gguf_loader] llama: negative attention.sliding_window\n");
+            fprintf(stderr, "[gguf_loader] %s: negative attention.sliding_window\n", hdr->arch);
             return TN_ERR_INVALID_CONFIG;
         }
         cfg->swa_window  = win;

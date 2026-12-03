@@ -320,6 +320,102 @@ static void test_mistral_sliding_window(void) {
     }
 }
 
+/* A StarCoder2 directory (bigcode's names: LayerNorm biases, mlp.c_fc and
+ * mlp.c_proj, model.norm.bias) maps to the names and keys llama.cpp's
+ * converter writes, plus config.json's sliding_window as
+ * starcoder2.attention.sliding_window (none when absent or null); a window
+ * that is not a number, and use_bias false, are refused. */
+static void test_starcoder2_directory(void) {
+    static const char *const names[] = {
+        "model.embed_tokens.weight", "model.norm.weight", "model.norm.bias",
+        "model.layers.0.input_layernorm.weight", "model.layers.0.input_layernorm.bias",
+        "model.layers.0.post_attention_layernorm.weight",
+        "model.layers.0.post_attention_layernorm.bias", "model.layers.0.self_attn.q_proj.weight",
+        "model.layers.0.self_attn.q_proj.bias", "model.layers.0.self_attn.k_proj.weight",
+        "model.layers.0.self_attn.k_proj.bias", "model.layers.0.self_attn.v_proj.weight",
+        "model.layers.0.self_attn.v_proj.bias", "model.layers.0.self_attn.o_proj.weight",
+        "model.layers.0.self_attn.o_proj.bias", "model.layers.0.mlp.c_fc.weight",
+        "model.layers.0.mlp.c_fc.bias", "model.layers.0.mlp.c_proj.weight",
+        "model.layers.0.mlp.c_proj.bias",
+    };
+    static const int rows[] = { 8, 4, 4, 4, 4, 4, 4, 4, 4, 2, 2, 2, 2, 4, 4, 8, 8, 4, 4 };
+    static const int cols[] = { 4, 0, 0, 0, 0, 0, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 8, 0 };
+    enum { NT = sizeof(names) / sizeof(names[0]) };
+    char json[4096] = "{";
+    static uint16_t data[1024];
+    size_t off = 0;
+    for (int t = 0; t < NT; t++) {
+        int n = rows[t] * (cols[t] ? cols[t] : 1);
+        for (int i = 0; i < n; i++) data[off / 2 + (size_t)i] = bf16((float)(i % 7));
+        char e[256];
+        if (cols[t])
+            snprintf(e, sizeof(e), "%s\"%s\":{\"dtype\":\"BF16\",\"shape\":[%d,%d],"
+                     "\"data_offsets\":[%zu,%zu]}", t ? "," : "", names[t], rows[t], cols[t],
+                     off, off + 2 * (size_t)n);
+        else
+            snprintf(e, sizeof(e), "%s\"%s\":{\"dtype\":\"BF16\",\"shape\":[%d],"
+                     "\"data_offsets\":[%zu,%zu]}", t ? "," : "", names[t], rows[t], off,
+                     off + 2 * (size_t)n);
+        strcat(json, e);
+        off += 2 * (size_t)n;
+    }
+    strcat(json, "}");
+    const char *dir = make_dir("davros_st_starcoder2");
+    size_t nb;
+    uint8_t *b = st_bytes(json, data, off, &nb);
+    write_file(dir, "model.safetensors", b, nb);
+    free(b);
+    static const struct {
+        const char *extra;
+        uint32_t want; /* 0: no key */
+        int ok;
+    } cases[] = {
+        { ",\"sliding_window\":4096", 4096, 1 },
+        { ",\"sliding_window\":null", 0, 1 },
+        { "", 0, 1 },
+        { ",\"sliding_window\":\"4096\"", 0, 0 },
+        { ",\"sliding_window\":4096,\"use_bias\":false", 0, 0 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char cfg[1024], msg[160];
+        snprintf(cfg, sizeof(cfg),
+                 "{\"architectures\":[\"Starcoder2ForCausalLM\"],\"model_type\":\"starcoder2\","
+                 "\"hidden_size\":4,\"intermediate_size\":8,\"num_hidden_layers\":1,"
+                 "\"num_attention_heads\":2,\"num_key_value_heads\":1,\"vocab_size\":8,"
+                 "\"norm_epsilon\":1e-05,\"rope_theta\":100000,\"max_position_embeddings\":64,"
+                 "\"hidden_act\":\"gelu_pytorch_tanh\"%s%s}",
+                 strstr(cases[i].extra, "use_bias") ? "" : ",\"use_bias\":true", cases[i].extra);
+        write_text(dir, "config.json", cfg);
+        SrcModel *m = NULL;
+        TernaryError e = src_model_open(&m, dir);
+        snprintf(msg, sizeof(msg), "starcoder2%s: %s", cases[i].extra,
+                 cases[i].ok ? "opens" : "refused");
+        TEST_ASSERT(cases[i].ok ? e == TN_OK : e != TN_OK && !m, msg);
+        if (!m) continue;
+        const GGUFHeader *h = src_model_header(m);
+        const char *const want[] = { "output_norm.bias", "blk.0.attn_norm.bias",
+                                     "blk.0.ffn_norm.bias", "blk.0.ffn_up.weight",
+                                     "blk.0.ffn_up.bias", "blk.0.ffn_down.weight",
+                                     "blk.0.ffn_down.bias", "blk.0.attn_output.bias" };
+        int all = 1;
+        for (size_t k = 0; k < sizeof(want) / sizeof(want[0]); k++)
+            all &= gguf_find_tensor(h, want[k]) != NULL;
+        TEST_ASSERT(all && strcmp(h->arch, "starcoder2") == 0,
+                    "starcoder2 tensors as the converter names them");
+        TEST_ASSERT(gguf_meta_find(h, "starcoder2.attention.layer_norm_epsilon") &&
+                        !gguf_meta_find(h, "starcoder2.attention.layer_norm_rms_epsilon") &&
+                        !gguf_meta_find(h, "starcoder2.attention.key_length"),
+                    "starcoder2: the LayerNorm epsilon, no RMS epsilon, no head width");
+        const int has = gguf_meta_find(h, "starcoder2.attention.sliding_window") != NULL;
+        snprintf(msg, sizeof(msg), "starcoder2%s: window %u", cases[i].extra, cases[i].want);
+        TEST_ASSERT(has == (cases[i].want != 0) &&
+                        gguf_meta_u32(h, "starcoder2.attention.sliding_window", 0) ==
+                            cases[i].want,
+                    msg);
+        src_model_close(m);
+    }
+}
+
 /* attn_q of 1 head of 4 rows: GGUF row 2i+j is HF row j*2+i, i.e. HF rows
  * [0,1,2,3] become [0,2,1,3]. */
 static void test_llama_permute(void) {
@@ -1139,6 +1235,7 @@ int main(void) {
     RUN_TEST(test_hf_directory);
     RUN_TEST(test_llama_permute);
     RUN_TEST(test_mistral_sliding_window);
+    RUN_TEST(test_starcoder2_directory);
     RUN_TEST(test_shards);
     RUN_TEST(test_sentencepiece);
     RUN_TEST(test_gpt_oss_mxfp4);
