@@ -1047,8 +1047,12 @@ and a placement planner decides which device runs which layers and which rows.
    ([report](reports/serve-t4-vllm-2026-12-02.md)). The F16 and K-quant GEMV at 2-7 rows stages
    each input row's activations for several weight rows, with the same bits: an F16 decode step at
    4 rows 35.1 to 18.6 ms, Q4_K_M 34.3 to 15.7, so F16 serving at 4 requests rises from 105 to
-   180 tok/s, ahead of vLLM's 135.4. Open: an int8 Q8_0 prompt GEMM with block scales (5-119), MoE
-   experts on CUDA (5-18), FP8 on sm_89.)
+   180 tok/s, ahead of vLLM's 135.4. Q4_K, Q6_K and Q8_0 weights without an F16 copy run steps of 8
+   to 32 rows on the F16 tensor cores, decoding each tile in shared memory, with the same bits at
+   every row count (so drafts keep up to 32 rows): SmolLM2-1.7B Q4_K_M at 8 / 32 rows 50.2 / 65.8 to
+   21.5 / 45.0 ms on the T4, 25.3 / 39.2 to 14.1 / 28.7 on the L4, faster than its F16 copies there;
+   sm_89 checked on the L4. Open: an int8 Q8_0 prompt GEMM with block scales (5-119), MoE experts on
+   CUDA (5-18), FP8 on sm_89.)
 6. **Several GPUs:** layers placed over up to 16 devices from free memory, then tensor
    parallel inside pairs of GPUs with pipeline across pairs (ds4 §4.7, vLLM/SGLang TP). Later,
    tensor parallel between two hosts over RDMA with TCP fallback, the verbs library loaded with
