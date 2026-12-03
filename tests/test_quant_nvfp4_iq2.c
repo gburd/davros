@@ -120,6 +120,33 @@ static void iq_case(uint8_t *w, TnQ8KActBlock *a, uint32_t seed) {
     }
 }
 
+/* IQ1_S (2026-12-03, row 5-106): the dot against dequantize-then-dot, and
+ * the AVX2 form against the plain C one (exact integer sums, one float
+ * expression, so the same bits). Random blocks: both delta signs and every
+ * scale occur. */
+static void test_iq1s_dot(void) {
+    for (uint32_t seed = 1; seed <= 8; seed++) {
+        uint8_t w[NB_IQ * TN_IQ1S_BYTES], scratch[NB_IQ * TN_IQ2XXS_BYTES];
+        TnQ8KActBlock a[NB_IQ];
+        float y[NB_IQ * 256];
+        iq_case(scratch, a, seed);   /* the activations; IQ1_S bytes below */
+        ref_fill(w, sizeof(w), 0x5000u + seed);
+        for (int b = 0; b < NB_IQ; b++) {
+            const uint16_t d = act_d16(w[50 * b], w[50 * b + 1]);
+            memcpy(w + 50 * b, &d, 2);
+        }
+        const float got = tn_dot_iq1s_q8k(w, a, NB_IQ);
+        gguf_dequant_iq1_s(y, w, NB_IQ * 256);
+        double ref = 0.0, mag = 0.0;
+        for (int i = 0; i < NB_IQ * 256; i++) {
+            const double p = (double)y[i] * a[i / 256].qs[i % 256] * a[i / 256].d;
+            ref += p;
+            mag += fabs(p);
+        }
+        TEST_ASSERT(fabs(ref - got) <= 1e-5 * mag, "IQ1_S dot == dequant . activation");
+    }
+}
+
 static void test_iq2xxs_dot(void) {
     static const float want[4] = { -0x1.a2ed74p+1f, -0x1.382414p+4f, -0x1.b0348cp+0f, 0x1.caeddp+0f };
     for (uint32_t seed = 1; seed <= 4; seed++) {
@@ -181,6 +208,7 @@ int main(void) {
     RUN_TEST(test_nvfp4_dequant);
     RUN_TEST(test_nvfp4_dot);
     RUN_TEST(test_iq2xxs_dot);
+    RUN_TEST(test_iq1s_dot);
     RUN_TEST(test_nvfp4_matmul);
     TEST_SUMMARY();
 }

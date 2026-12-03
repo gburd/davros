@@ -1611,7 +1611,7 @@ void gguf_dequant_iq3_s(float *out, const void *data, size_t n_elems) {
  * Shared by both IQ1_S and IQ1_M. Entries are viewed as int8_t (values in
  * roughly {-1,0,1}), unlike the IQ2/IQ3 grids above which are unsigned.
  */
-static const uint64_t iq1s_grid[2048] = {
+const uint64_t tn_iq1s_grid[2048] = {
 0xffffffffffffffff, 0xffffffffffffff01, 0xffffffffffff0000, 0xffffffffffff01ff,
     0xffffffffffff0101, 0xffffffffff00ff00, 0xffffffffff000000, 0xffffffffff01ffff,
     0xffffffffff01ff01, 0xffffffffff0101ff, 0xffffffffff010101, 0xffffffff00ff0000,
@@ -2162,7 +2162,7 @@ void gguf_dequant_iq1_s(float *out, const void *data, size_t n_elems) {
             float delta = (qh_val & 0x8000) ? -IQ1S_DELTA : IQ1S_DELTA;
             for (int l = 0; l < 4; l++) {
                 unsigned idx = (unsigned)qs[l] | (((unsigned)(qh_val >> (3 * l)) & 7u) << 8);
-                const int8_t *grid = (const int8_t *)(iq1s_grid + idx);
+                const int8_t *grid = (const int8_t *)(tn_iq1s_grid + idx);
                 for (int j = 0; j < 8; j++)
                     dst[j] = dl * ((float)grid[j] + delta);
                 dst += 8;
@@ -2224,12 +2224,12 @@ void gguf_dequant_iq1_m(float *out, const void *data, size_t n_elems) {
             delta[2] = (qh[1] & 0x08) ? -IQ1S_DELTA : IQ1S_DELTA;
             delta[3] = (qh[1] & 0x80) ? -IQ1S_DELTA : IQ1S_DELTA;
             for (int l = 0; l < 2; l++) {
-                const int8_t *grid = (const int8_t *)(iq1s_grid + idx[l]);
+                const int8_t *grid = (const int8_t *)(tn_iq1s_grid + idx[l]);
                 for (int j = 0; j < 8; j++) dst[j] = dl1 * ((float)grid[j] + delta[l]);
                 dst += 8;
             }
             for (int l = 2; l < 4; l++) {
-                const int8_t *grid = (const int8_t *)(iq1s_grid + idx[l]);
+                const int8_t *grid = (const int8_t *)(tn_iq1s_grid + idx[l]);
                 for (int j = 0; j < 8; j++) dst[j] = dl2 * ((float)grid[j] + delta[l]);
                 dst += 8;
             }

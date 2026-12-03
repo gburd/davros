@@ -61,6 +61,7 @@ const char *tn_kernel_copy_name(void);
 
 #define parallel_matmul_f16 TN_KCOPY(parallel_matmul_f16)
 #define tn_dot_iq2xxs_q8k TN_KCOPY(tn_dot_iq2xxs_q8k)
+#define tn_dot_iq1s_q8k TN_KCOPY(tn_dot_iq1s_q8k)
 #define tn_dot_iq2xxs_q8k_scalar TN_KCOPY(tn_dot_iq2xxs_q8k_scalar)
 #define parallel_matmul_kq_tokens TN_KCOPY(parallel_matmul_kq_tokens)
 #define tn_dot_q2k_row_q8k TN_KCOPY(tn_dot_q2k_row_q8k)

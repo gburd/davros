@@ -688,9 +688,10 @@ static void test_router_opts(void) {
                 "selection bias does not enter the weight");
 }
 
-/* rows x n weights of IQ4_XS (bb 136, 256 a block) or IQ4_NL (bb 18, 32
- * a block) as random indices and scales, f16 d at offset 0 small enough
- * that a 512-wide dot stays near 1 (there is no IQ quantizer here). */
+/* rows x n weights of IQ4_XS (bb 136, 256 a block), IQ1_S (bb 50, 256) or
+ * IQ4_NL (bb 18, 32) as random indices and scales, f16 d at offset 0 small
+ * enough that a 512-wide dot stays near 1 (there is no IQ quantizer
+ * here). */
 static void make_iq4(uint8_t *w, int rows, int n, size_t bb, int per, unsigned long long *r) {
     const size_t bytes = (size_t)rows * (size_t)(n / per) * bb;
     for (size_t i = 0; i < bytes; i++) w[i] = (uint8_t)(rng_float(r) * 256.0f);
@@ -707,17 +708,17 @@ static void make_iq4(uint8_t *w, int rows, int n, size_t bb, int per, unsigned l
  * row. Against the F32 reference of the dequantized weights, and n rows at
  * once against each row alone. */
 static void test_kq_experts(void) {
-    enum { KD = 512, KH = 256, KE = 3, KR = 4, KP = 2, NT = 5 };
+    enum { KD = 512, KH = 256, KE = 3, KR = 4, KP = 2, NT = 6 };
     static const int types[NT] = { GGUF_TYPE_Q5_K, GGUF_TYPE_Q3_K, GGUF_TYPE_Q2_K,
-                                   GGUF_TYPE_IQ4_XS, GGUF_TYPE_IQ4_NL };
+                                   GGUF_TYPE_IQ4_XS, GGUF_TYPE_IQ4_NL, GGUF_TYPE_IQ1_S };
     unsigned long long r; rng_seed(&r, 4141);
     float *wf = (float *)malloc(sizeof(float) * KD * KH * KE * 3);
     float *wd = (float *)malloc(sizeof(float) * KD * KH * KE * 3);
     for (int t = 0; t < NT; t++) {
         const int ty = types[t];
-        const int iq = ty == GGUF_TYPE_IQ4_XS || ty == GGUF_TYPE_IQ4_NL;
+        const int iq = ty == GGUF_TYPE_IQ4_XS || ty == GGUF_TYPE_IQ4_NL || ty == GGUF_TYPE_IQ1_S;
         const int per = ty == GGUF_TYPE_IQ4_NL ? 32 : 256;
-        const size_t bb = ty == GGUF_TYPE_IQ4_XS ? 136 : 18;
+        const size_t bb = ty == GGUF_TYPE_IQ4_XS ? 136 : ty == GGUF_TYPE_IQ1_S ? 50 : 18;
         const size_t gr = iq ? (size_t)KD / per * bb : kq_row_size(ty, KD);
         const size_t dr = iq ? (size_t)KH / per * bb : kq_row_size(ty, KH);
         uint8_t *g = (uint8_t *)malloc(gr * KH * KE), *u = (uint8_t *)malloc(gr * KH * KE);
@@ -744,7 +745,7 @@ static void test_kq_experts(void) {
             ok &= moe_experts_job_ok(&j, KD);
             ex[e] = j;
         }
-        TEST_ASSERT(ok, "Q5_K / Q3_K / Q2_K / IQ4_XS / IQ4_NL expert jobs supported");
+        TEST_ASSERT(ok, "Q5_K / Q3_K / Q2_K / IQ4_XS / IQ4_NL / IQ1_S expert jobs supported");
         static float x[KR][KD], out[KR][KD], one[KD], ref[KD];
         const int pick[KR][KP] = { { 0, 2 }, { 1, 0 }, { 2, 1 }, { 0, 1 } };
         const float wgt[KR][KP] = { { 0.7f, 0.3f }, { 0.6f, 0.4f }, { 0.55f, 0.45f }, { 0.5f, 0.5f } };

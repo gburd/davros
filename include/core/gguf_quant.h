@@ -37,6 +37,9 @@ void gguf_dequant_iq4_xs(float *out, const void *data, size_t n_elems);
 void gguf_dequant_iq2_xxs(float *out, const void *data, size_t n_elems);
 /* IQ2_XXS codebook (llama.cpp iq2xxs_grid): 8 unsigned magnitudes per entry. */
 extern const uint64_t tn_iq2xxs_grid[256];
+/* IQ1_S / IQ1_M codebook (llama.cpp iq1s_grid): 8 signed bytes (-1, 0, 1)
+ * per entry. */
+extern const uint64_t tn_iq1s_grid[2048];
 void gguf_dequant_iq2_xs(float *out, const void *data, size_t n_elems);
 void gguf_dequant_iq2_s(float *out, const void *data, size_t n_elems);
 void gguf_dequant_iq3_xxs(float *out, const void *data, size_t n_elems);

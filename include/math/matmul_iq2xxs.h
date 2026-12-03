@@ -26,6 +26,17 @@
 
 #define TN_IQ2XXS_BYTES 66
 
+/* IQ1_S (2026-12-03, for MoE experts: MiniMax-M2's small quants, row
+ * 5-106): 50 bytes a 256-weight super-block, an fp16 d, 32 grid-index low
+ * bytes and 8 u16 qh (per 32-weight sub-block: bits 3l..3l+2 the high bits
+ * of group l's 11-bit index into tn_iq1s_grid, 12-14 a scale ls, 15 the
+ * sign of the shared delta 0.125). Weight value: d (2 ls + 1) (grid +-
+ * 0.125). The dot is llama.cpp's ggml_vec_dot_iq1_s_q8_K: per sub-block
+ * the exact int32 sum of grid * q8 and the q8 sum (two bsums), each times
+ * (2 ls + 1); per super-block d * d_act * (isum + delta * qsum). */
+#define TN_IQ1S_BYTES 50
+float tn_dot_iq1s_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_blocks);
+
 /* One row of n_blocks super-blocks dotted with n_blocks Q8K blocks. */
 float tn_dot_iq2xxs_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_blocks);
 /* The scalar reference of the same dot (tests). */

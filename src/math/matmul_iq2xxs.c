@@ -137,3 +137,61 @@ float tn_dot_iq2xxs_q8k(const uint8_t *row, const TnQ8KActBlock *a, int nb) {
     return tn_dot_iq2xxs_q8k_scalar(row, a, nb);
 #endif
 }
+
+/* ── IQ1_S (2026-12-03) ───────────────────────────────────────────────────── */
+
+/* Super-block b's exact sums: *isum = sum over sub-blocks of (2 ls + 1)
+ * * sum(grid * q8), *qsum = sum over sub-blocks of +-(2 ls + 1) * sum(q8),
+ * the sign the sub-block's delta's. */
+static void iq1s_block_sums(const uint8_t *blk, const TnQ8KActBlock *a, int32_t *isum,
+                            int32_t *qsum) {
+    const uint8_t *qs = blk + 2;
+    int32_t si = 0, sq = 0;
+    for (int ib = 0; ib < 8; ib++) {
+        uint16_t qh;
+        memcpy(&qh, blk + 34 + 2 * ib, 2);
+        const int ls = 2 * ((qh >> 12) & 7) + 1;
+        const int8_t *q8 = a->qs + 32 * ib;
+        int32_t s = 0;
+#if TN_HAS_AVX2
+        /* Group l's index: qs[l] | ((qh >> 3l) & 7) << 8. */
+        const __m256i g = _mm256_set_epi64x(
+            (long long)tn_iq1s_grid[qs[3] | (((unsigned)qh >> 1) & 0x700u)],
+            (long long)tn_iq1s_grid[qs[2] | (((unsigned)qh << 2) & 0x700u)],
+            (long long)tn_iq1s_grid[qs[1] | (((unsigned)qh << 5) & 0x700u)],
+            (long long)tn_iq1s_grid[qs[0] | (((unsigned)qh << 8) & 0x700u)]);
+        const __m256i qv = _mm256_loadu_si256((const __m256i *)q8);
+        /* grid values are -1, 0, 1: sign_epi8 applies them to q8 exactly. */
+        const __m256i p = _mm256_sign_epi8(qv, g);
+        const __m256i s16 = _mm256_maddubs_epi16(_mm256_set1_epi8(1), p);
+        const __m256i s32 = _mm256_madd_epi16(s16, _mm256_set1_epi16(1));
+        __m128i r = _mm_add_epi32(_mm256_castsi256_si128(s32), _mm256_extracti128_si256(s32, 1));
+        r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0x4E));
+        r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0xB1));
+        s = _mm_cvtsi128_si32(r);
+#else
+        for (int l = 0; l < 4; l++) {
+            const unsigned idx = qs[l] | ((((unsigned)qh >> (3 * l)) & 7u) << 8);
+            const int8_t *g = (const int8_t *)(tn_iq1s_grid + idx);
+            for (int j = 0; j < 8; j++) s += g[j] * q8[8 * l + j];
+        }
+#endif
+        const int32_t qs16 = a->bsums[2 * ib] + a->bsums[2 * ib + 1];
+        si += ls * s;
+        sq += (qh & 0x8000 ? -ls : ls) * qs16;
+        qs += 4;
+    }
+    *isum = si;
+    *qsum = sq;
+}
+
+float tn_dot_iq1s_q8k(const uint8_t *row, const TnQ8KActBlock *a, int nb) {
+    float sumf = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * TN_IQ1S_BYTES;
+        int32_t isum, qsum;
+        iq1s_block_sums(blk, a + b, &isum, &qsum);
+        sumf += iq2_f16(blk) * a[b].d * ((float)isum + 0.125f * (float)qsum);
+    }
+    return sumf;
+}
