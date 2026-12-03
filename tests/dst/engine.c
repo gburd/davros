@@ -495,6 +495,16 @@ static int reserve_admission(uint64_t seed) {
     return (int)((h >> 13) & 1);
 }
 
+/* Seeds that found engine bugs, replayed in their shape before every
+ * default sweep (2026-12-03), beyond the sweep's 200 seeds.
+ *   0x674de43e241bda38, 2x2: every ENGINE_ADMIT wake to the second engine
+ *     refused (libxtc's proc.mbox.spurious_full), its jobs never admitted.
+ */
+static const struct { uint64_t seed; const char *shape; } REPLAYS[] = {
+    { 0x674de43e241bda38ULL, "2x2" },
+};
+static const char *g_shape_force;   /* a replay's shape, over DST_SHAPE */
+
 /* The layer pipeline's shape (2026-11-29, ROADMAP 5.6: as many groups as
  * stages): half the runs keep two parts and two groups, as before; the
  * others take 3 or 4 parts (devices cpu0, gpu0, gpu1, ...) and 2 up to
@@ -503,7 +513,7 @@ static int reserve_admission(uint64_t seed) {
  * were (those seeds keep 2 x 2 when the hash says so: replay them with
  * DST_SHAPE=2x2). DST_SHAPE=PxG forces a shape. */
 static void pipe_shape(uint64_t seed, int *parts, int *groups) {
-    const char *f = getenv("DST_SHAPE");
+    const char *f = g_shape_force ? g_shape_force : getenv("DST_SHAPE");
     if (f && sscanf(f, "%dx%d", parts, groups) == 2 && *parts >= 2 && *parts <= MAX_DEV &&
         *groups >= 2 && *groups <= *parts)
         return;
@@ -792,6 +802,19 @@ int main(int argc, char **argv) {
     int n = argc > 1 ? atoi(argv[1]) : 200;
     uint64_t base = argc > 2 ? strtoull(argv[2], NULL, 0) : 0xDA7505ULL;
     setvbuf(stdout, NULL, _IONBF, 0);
+    /* The default sweep first replays the seeds that found engine bugs,
+     * in the shapes that found them. */
+    for (int k = 0; argc <= 2 && k < (int)(sizeof(REPLAYS) / sizeof(REPLAYS[0])); k++) {
+        g_shape_force = REPLAYS[k].shape;
+        RunResult a = run_one(REPLAYS[k].seed);
+        g_shape_force = NULL;
+        if (!a.ok) {
+            printf("FAIL seed 0x%llx: %s\n  replay: DST_SHAPE=%s dst_engine 1 0x%llx\n",
+                   (unsigned long long)REPLAYS[k].seed, a.why, REPLAYS[k].shape,
+                   (unsigned long long)REPLAYS[k].seed);
+            return 1;
+        }
+    }
     printf("=== engine under deterministic simulation: %d seeds from 0x%llx ===\n", n,
            (unsigned long long)base);
     int distinct = 0;

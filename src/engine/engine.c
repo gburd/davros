@@ -72,6 +72,9 @@ static int decision_site(const char *name, unsigned *flip) {
 /* An unsent backlog above this cancels the job: the client is not reading. */
 #define ENGINE_SLOW_CLIENT_BYTES (1u << 20)
 
+/* How long engine_admit waits for room to send its wake (see there). */
+#define ENGINE_ADMIT_WAIT_NS (1000LL * 1000 * 1000)
+
 /* Lives in EngineShared.state, so it survives an engine restart. */
 /* A batch core job (device thread d): batch_core_run for group g. With
  * may_fence, a GPU stage it begins is left in flight and its fence fd comes
@@ -1342,8 +1345,18 @@ int engine_admit(EngineShared *sh, EngineJob *job) {
     uintptr_t head = atomic_load(&sh->inbox);
     do job->inbox_next = (EngineJob *)head;
     while (!atomic_compare_exchange_weak(&sh->inbox, &head, (uintptr_t)job));
+    /* The wake must arrive: an idle engine blocks in xtc_recv and reads
+     * the inbox only when a message comes. xtc_send may refuse with
+     * XTC_E_AGAIN while the mailbox has room (libxtc's cap is a soft
+     * limit; the simulator's proc.mbox.spurious_full does it on a seeded
+     * coin), and the job then waited forever (tests/dst seed
+     * 0x674de43e241bda38, DST_SHAPE=2x2). So wait for room, a bounded
+     * while: a mailbox that stays full belongs to an engine that drains
+     * the inbox after its next message anyway. A dead engine (XTC_E_INVAL
+     * at once) leaves the job to its successor, which drains the inbox
+     * when it starts. */
     uint8_t wake = ENGINE_ADMIT;
-    (void)xtc_send(engine_lookup(sh), &wake, 1);   /* lost if this engine dies: its successor drains the inbox */
+    (void)xtc_send_wait(engine_lookup(sh), &wake, 1, ENGINE_ADMIT_WAIT_NS);
     return 0;
 }
 
