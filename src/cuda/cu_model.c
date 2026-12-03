@@ -1840,8 +1840,9 @@ void cu_model_wait_stats(const CuModel *m, unsigned *queued, unsigned *ran) {
  * to F16 once per input buffer: m->xh_of) from gemm_rows rows on, else the
  * GEMV over the stored weights; for Q8_0 weights on 8-bit activations
  * (quantized once per input buffer: m->xq_of), as the CPU's Q8_0 path. */
-/* The most rows of a step that cu_kq_gemm runs for weight wt (0: none): a
- * Q4_K, Q6_K or Q8_0 weight without an F16 copy, on a device that runs it.
+/* The most rows of a step that cu_kq_gemm (cu_tr_gemm for trellis) runs for
+ * weight wt (0: none): a Q4_K, Q6_K, Q8_0, Q4_0, Q5_0 or trellis weight
+ * without an F16 copy, on a device that runs it.
  * It takes the steps from gemm_from's rows on, where cuBLAS would first
  * dequantize the weight into wtmp: that pass alone costs more than the
  * GEMM through CU_KQ_MAX_ROWS rows (T4, SmolLM2-1.7B Q4_K_M: a 16-row step
@@ -1849,7 +1850,7 @@ void cu_model_wait_stats(const CuModel *m, unsigned *queued, unsigned *ran) {
 static int kq_rows(const CuModel *m, const CuW *wt) {
     if (!m->dev->kq_gemm || wt->h || m->kq_off) return 0;
     int t = wt->wt == CU_WT_Q4K || wt->wt == CU_WT_Q6K || wt->wt == CU_WT_Q8_0 ||
-            wt->wt == CU_WT_Q4_0 || wt->wt == CU_WT_Q5_0;
+            wt->wt == CU_WT_Q4_0 || wt->wt == CU_WT_Q5_0 || wt->wt == CU_WT_TR;
     return t && wt->n % 32 == 0 ? CU_KQ_MAX_ROWS : 0;
 }
 
@@ -1919,6 +1920,17 @@ static void mm(CuModel *m, const CuW *wt, const float *x, float *out, int rows, 
     if (m->xh_of != x) {
         CHK(cu_f32_to_f16(st, x, m->xh, (size_t)rows * wt->n));
         m->xh_of = x;
+    }
+    if (rows <= kq_rows(m, wt) && wt->wt == CU_WT_TR) {   /* x: the rotated input (tr_input) */
+        const CuTr *t = wt->tr;
+        const char *b = (const char *)wt->q;
+        for (int g = 0; g < t->n_groups; g++)
+            CHK(cu_tr_gemm(st, (const uint32_t *)(const void *)(b + t->g[g].codes),
+                           (const float *)(const void *)(b + t->g[g].scales),
+                           t->g[g].has_map ? (const int *)(const void *)(b + t->g[g].map) : NULL,
+                           (const float *)(const void *)(b + t->g[g].table), m->xh, out, wt->n,
+                           wt->d, t->g[g].k, t->g[g].rows, rows, acc));
+        return;
     }
     if (rows <= kq_rows(m, wt)) {
         CHK(cu_kq_gemm(st, wt->q, wt->wt, m->xh, out, wt->n, wt->d, rows, acc));

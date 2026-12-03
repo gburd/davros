@@ -72,7 +72,9 @@
  *      of one-row steps, 17/32 of the F16 cache's bytes;
  *  17. without F16 copies, a K-quant model's 8-row steps run cu_kq_gemm
  *      and may grow to CU_KQ_MAX_ROWS (same_kernel_rows of a part without
- *      the classifier): 32-row and 8-row steps give the same hidden rows;
+ *      the classifier): 32-row and 8-row steps give the same hidden rows,
+ *      within GEMM_MAX_REL of a part with copies (cuBLAS); trellis models
+ *      too (cu_tr_gemm);
  *  18. with a MoE model, after part 14: the model on the device alone, its
  *      routed experts on the expert kernels: the count covers the part,
  *      single rows near the CPU's, and S-row steps (same_kernel_rows) the
@@ -854,6 +856,29 @@ static void kq_invariance(CuDev *d, const LoadedModel *M) {
            S / B * B * P);
     TEST_ASSERT(exact == S / B * B * P,
                 "without F16 copies: S-row and 8-row steps give the same bits");
+    /* The values: the same 8-row steps on a part with its copies (cuBLAS),
+     * within GEMM_MAX_REL. */
+    CuModel *gc = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, L - 1, S_MAX, P,
+                                  S_MAX, err, sizeof(err));
+    TEST_ASSERT(gc != NULL, "upload the layers with F16 copies");
+    if (gc) {
+        cu_model_set_q8_activations(gc, 0);
+        double worst = 0;
+        for (int p = 0; p < P; p++) {
+            for (int i = 0; i < B; i++) {
+                tk[i] = 1 + (37 * i + 11 * p) % 1000; ps[i] = p; sl[i] = i; wt[i] = 1;
+            }
+            TEST_ASSERT(fwd(gc, tk, ps, sl, wt, B, eight) == 0, "gpu 8-row step with copies");
+            for (int i = 0; i < B; i++) {
+                double e = rel_l2(all + ((size_t)p * S + i) * dim, eight + (size_t)i * dim, dim);
+                if (e > worst) worst = e;
+            }
+        }
+        printf("  K-quant GEMM against cuBLAS on the copies: hidden rows' relative L2 %.2e\n",
+               worst);
+        TEST_ASSERT(worst < GEMM_MAX_REL, "without F16 copies: within GEMM_MAX_REL of cuBLAS");
+        cu_model_free(gc);
+    }
     free(all); free(eight);
     cu_model_free(g);
 }

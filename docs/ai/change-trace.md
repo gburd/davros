@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-04. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-03: trellis weights on tensor cores without F16 copies (wip/w8-cu8, ROADMAP 5.12, 5-82)
+
+- What: `kq_gemm_kernel` takes its weights from a source type (`KqPlain`: load16;
+  `KqTrellis`: one trellis row group, two 8-element `tr_window`s a chunk times the row's
+  scale, the 4096-entry table staged in shared memory once a block, outputs at map[j]).
+  `cu_tr_gemm` runs a group; `mm()` takes it for a trellis weight without an F16 copy from
+  gemm_rows rows through CU_KQ_MAX_ROWS (kq_rows), where it dequantized the weight into
+  wtmp and called cuBLAS. Prefill past 32 rows keeps that path.
+- Why: trellis copies take nearly 5x the codes (SmolLM2-1.7B TR3: 3.42 GB of copies for 0.72
+  GB of weights), so they are the first to be missing on a model that fills the GPU. T4, no
+  copies, 6 interleaved rounds: 8 / 16 / 32 rows 53.26 / 59.11 / 68.03 -> 33.03 / 38.74 / 54.97
+  ms (copies 23.02 / 28.48 / 37.08); 1 row (the trellis GEMV) and the prefill unchanged.
+- Exactness: test_cu_model part 17 now runs trellis models too (32-row and 8-row steps the
+  same bits) and checks the fused GEMM's hidden rows within GEMM_MAX_REL of cuBLAS on the
+  copies (3.6e-3 TR3, 3.9e-3 Q4_K_M); a plant that swaps a chunk's two windows gives 3.0.
+- Not done: copies stay the default for trellis (with them an 8-row step is 23.0 ms); a
+  trellis prefill without copies.
+
 ### 2026-12-03: Q4_0 and Q5_0 in 4 and 5 bits on CUDA (wip/w8-cu8, ROADMAP 5.10, 5-77)
 
 - What: CU_WT_Q4_0 and CU_WT_Q5_0 keep GGUF Q4_0 and Q5_0 projections (and the AWQ and GPTQ

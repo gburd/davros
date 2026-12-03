@@ -1648,18 +1648,34 @@ static __device__ __forceinline__ void ldsm_x4(uint32_t r[4], const void *p) {
 }
 #endif
 
-template <int NT>
+/* kq_gemm_kernel's weight source: 16 elements, chunk c of weight row j
+ * (j < d), and the output row j writes (map: a trellis group's rows). */
+struct KqPlain {
+    const uint8_t *w;
+    int wt, d;
+    static constexpr int SMEM = 1;   /* floats of shared memory the source stages (prepare) */
+    __device__ void prepare(float *) const {}
+    __device__ void load(int n, int j, int c, float4 f[4], const float *) const {
+        load16(w, wt, n, d, j, c, f);
+    }
+    __device__ int out_row(int j) const { return j; }
+};
+
+template <int NT, class W>
 __global__ void __launch_bounds__(KQ_WARPS * 32)
-kq_gemm_kernel(const uint8_t *__restrict__ w, int wt, const __half *__restrict__ xh,
-               float *__restrict__ out, int n, int d, int rows, int acc) {
+kq_gemm_kernel(W src, const __half *__restrict__ xh, float *__restrict__ out, int n, int d,
+               int rows, int dout, int acc) {
 #if !CU_TENSOR_CORES
-    (void)w; (void)wt; (void)xh; (void)out; (void)n; (void)d; (void)rows; (void)acc;
+    (void)src; (void)xh; (void)out; (void)n; (void)d; (void)rows; (void)dout; (void)acc;
     cu_trap();   /* HIP: cu_kq_gemm_usable is 0 */
 #else
     constexpr int BN = 8 * (NT < 2 ? 2 : NT);   /* staged rows: an x4 ldmatrix takes two n tiles */
     __shared__ __align__(16) __half as[KQ_WARPS][16][KQ_LD];
     __shared__ __align__(16) __half bs[KQ_WARPS][BN][KQ_LD];
     __shared__ float red[KQ_WARPS][16][8 * NT];
+    __shared__ float wsm[W::SMEM];
+    src.prepare(wsm);
+    __syncthreads();
     int lane = threadIdx.x & 31, wi = threadIdx.x >> 5, g = lane >> 2, q = lane & 3;
     int j0 = blockIdx.x * 16, r0 = blockIdx.y * 8 * NT;
     int steps = n / KQ_K, per = (steps + KQ_WARPS - 1) / KQ_WARPS;
@@ -1671,7 +1687,7 @@ kq_gemm_kernel(const uint8_t *__restrict__ w, int wt, const __half *__restrict__
         /* Lane l decodes 16 elements of weight row l / 2. */
         float4 f[4];
         int jr = lane >> 1;
-        load16(w, wt, n, d, min(j0 + jr, d - 1), s * 2 + (lane & 1), f);
+        src.load(n, min(j0 + jr, d - 1), s * 2 + (lane & 1), f, wsm);
         uint4 *dst = (uint4 *)&as[wi][jr][(lane & 1) * 16];
         dst[0] = make_uint4(pack_h2(f[0].x, f[0].y), pack_h2(f[0].z, f[0].w),
                             pack_h2(f[1].x, f[1].y), pack_h2(f[1].z, f[1].w));
@@ -1713,7 +1729,7 @@ kq_gemm_kernel(const uint8_t *__restrict__ w, int wt, const __half *__restrict__
         int jr = e % 16, rc = e / 16, j = j0 + jr, r = r0 + rc;
         if (j >= d || r >= rows) continue;
         float x = (red[0][jr][rc] + red[1][jr][rc]) + (red[2][jr][rc] + red[3][jr][rc]);
-        float *o = out + (size_t)r * d + j;
+        float *o = out + (size_t)r * dout + src.out_row(j);
         *o = acc ? *o + x : x;
     }
 #endif
@@ -1722,8 +1738,9 @@ kq_gemm_kernel(const uint8_t *__restrict__ w, int wt, const __half *__restrict__
 extern "C" int cu_kq_gemm_usable(void) {
     if (!CU_TENSOR_CORES) return 0;   /* as cu_gemv_q8_mma_usable */
     cudaFuncAttributes fa;
-    int ok = cudaFuncGetAttributes(&fa, kq_gemm_kernel<1>) == cudaSuccess &&
-             code_arch(&fa) >= AR_MMA_ARCH;
+    /* Named, so the HIP name mapping's macros see one argument. */
+    auto *const k = kq_gemm_kernel<1, KqPlain>;
+    int ok = cudaFuncGetAttributes(&fa, k) == cudaSuccess && code_arch(&fa) >= AR_MMA_ARCH;
     (void)cudaGetLastError();
     return ok;
 }
@@ -1734,11 +1751,11 @@ extern "C" int cu_kq_gemm(void *st, const void *w, int wt, const void *xh, float
     if (rows > CU_KQ_MAX_ROWS || n % KQ_K) return -1;
     int nt = rows <= 8 ? 1 : rows <= 16 ? 2 : 4;
     dim3 g((unsigned)((d + 15) / 16), (unsigned)((rows + 8 * nt - 1) / (8 * nt))), b(KQ_WARPS * 32);
-    const uint8_t *wb = (const uint8_t *)w;
+    const KqPlain src = { (const uint8_t *)w, wt, d };
     const __half *x = (const __half *)xh;
-    if (nt == 1) kq_gemm_kernel<1><<<g, b, 0, ST(st)>>>(wb, wt, x, out, n, d, rows, acc);
-    else if (nt == 2) kq_gemm_kernel<2><<<g, b, 0, ST(st)>>>(wb, wt, x, out, n, d, rows, acc);
-    else kq_gemm_kernel<4><<<g, b, 0, ST(st)>>>(wb, wt, x, out, n, d, rows, acc);
+    if (nt == 1) kq_gemm_kernel<1><<<g, b, 0, ST(st)>>>(src, x, out, n, d, rows, d, acc);
+    else if (nt == 2) kq_gemm_kernel<2><<<g, b, 0, ST(st)>>>(src, x, out, n, d, rows, d, acc);
+    else kq_gemm_kernel<4><<<g, b, 0, ST(st)>>>(src, x, out, n, d, rows, d, acc);
     return LAUNCHED();
 }
 
@@ -1929,6 +1946,58 @@ extern "C" int cu_tr_dequant_f16(void *st, const uint32_t *codes, const float *s
     size_t total = (size_t)grows * (size_t)(n / 8);
     tr_dequant_kernel<<<(unsigned)((total + 255) / 256), 256, 0, ST(st)>>>(codes, scales, map, table, n, k, grows,
                                                                           (__half *)dst);
+    return LAUNCHED();
+}
+
+/* kq_gemm_kernel's source for one trellis row group (row 5-82): elements
+ * 16c .. 16c + 15 of group row j as tr_dequant_kernel decodes them (two
+ * 8-element windows, times the row's scale), written at matrix row
+ * map[j]. The 4096-entry table goes to shared memory once a block: from
+ * global memory its gathers made the 8-row step of SmolLM2-1.7B TR3 47.8
+ * ms (T4); staged, 32.7. */
+struct KqTrellis {
+    const uint32_t *codes;
+    const float *scales, *table;
+    const int *map;
+    int k;
+    static constexpr int SMEM = 4096;   /* the 12-bit trellis table, staged once a block */
+    __device__ void prepare(float *t) const {
+        for (int i = threadIdx.x; i < 4096; i += blockDim.x) t[i] = __ldg(table + i);
+    }
+    __device__ void load(int n, int j, int c, float4 f[4], const float *t) const {
+        const uint32_t P = ((uint32_t)n + 31u) / 32u * 32u, words = P / 32u * (uint32_t)k;
+        const float s = __ldg(scales + j);
+        float v[16];
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            const uint32_t c8 = 2u * (uint32_t)c + (uint32_t)h;
+            const uint32_t bit = (P - 8u - 8u * c8) * (uint32_t)k;
+            unsigned long long win = tr_window(codes + (size_t)j * words, words, bit);
+#pragma unroll
+            for (int i = 0; i < 8; i++)
+                v[h * 8 + i] = t[(uint32_t)(win >> ((7 - i) * k)) & 4095u] * s;
+        }
+        f[0] = make_float4(v[0], v[1], v[2], v[3]);
+        f[1] = make_float4(v[4], v[5], v[6], v[7]);
+        f[2] = make_float4(v[8], v[9], v[10], v[11]);
+        f[3] = make_float4(v[12], v[13], v[14], v[15]);
+    }
+    __device__ int out_row(int j) const { return map ? map[j] : j; }
+};
+
+extern "C" int cu_tr_gemm(void *st, const uint32_t *codes, const float *scales, const int *map,
+                          const float *table, const void *xh, float *out, int n, int d, int k,
+                          int grows, int rows, int acc) {
+    if (rows <= 0) return 0;
+    if (rows > CU_KQ_MAX_ROWS || n % KQ_K) return -1;
+    int nt = rows <= 8 ? 1 : rows <= 16 ? 2 : 4;
+    dim3 g((unsigned)((grows + 15) / 16), (unsigned)((rows + 8 * nt - 1) / (8 * nt)));
+    dim3 b(KQ_WARPS * 32);
+    const KqTrellis src = { codes, scales, table, map, k };
+    const __half *x = (const __half *)xh;
+    if (nt == 1) kq_gemm_kernel<1><<<g, b, 0, ST(st)>>>(src, x, out, n, grows, rows, d, acc);
+    else if (nt == 2) kq_gemm_kernel<2><<<g, b, 0, ST(st)>>>(src, x, out, n, grows, rows, d, acc);
+    else kq_gemm_kernel<4><<<g, b, 0, ST(st)>>>(src, x, out, n, grows, rows, d, acc);
     return LAUNCHED();
 }
 

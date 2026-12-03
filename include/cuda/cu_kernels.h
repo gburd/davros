@@ -176,6 +176,15 @@ int cu_tr_gemv(void *st, const uint32_t *codes, const float *scales, const int *
 /* One row group's rows as F16, dst[map(j)][c] = half(table[state] scale[j]). */
 int cu_tr_dequant_f16(void *st, const uint32_t *codes, const float *scales, const int *map, const float *table,
                       int n, int k, int grows, void *dst);
+/* One row group through cu_kq_gemm's kernel (row 5-82): out[r][map(j)] (+)=
+ * sum_c W_j[c] xh[r][c] for the group's grows rows, W_j its rows decoded as
+ * cu_tr_dequant_f16 does, xh [rows][n] half (the rotated input), rows at
+ * most CU_KQ_MAX_ROWS, n a multiple of 32; out has d columns. A row's
+ * output does not depend on the step's other rows. Only where
+ * cu_kq_gemm_usable says the device runs it. */
+int cu_tr_gemm(void *st, const uint32_t *codes, const float *scales, const int *map,
+               const float *table, const void *xh, float *out, int n, int d, int k, int grows,
+               int rows, int acc);
 
 /* dst[i] = src[idx[i]] for i < count, rows of width floats. */
 int cu_gather_rows(void *st, const float *src, float *dst, const int *idx, int count, int width);
