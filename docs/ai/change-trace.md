@@ -489,6 +489,28 @@
 - Affected: src/cuda/cu_model.c, src/cuda/cu_backend.c, CMakeLists.txt, tests/test_cu_model.c,
   tests/test_cu_prefill.c, tests/e2e_gpu_split.sh.
 
+### 2026-12-03: MLA and Qwen3.5 KV on the paged pool (wip/w8-batch2, ROADMAP 3.3)
+
+- What: `KvPoolShape` (kv_pool_create_shaped): a pool of other layers and heads than cfg's,
+  optionally K only; `kv_pool_shape_for` picks a model's shape: absorbed MLA one F32 [latent |
+  rope key] row per layer and position (K only), split MLA cfg's K/V heads plus one whose K row
+  holds the rope key, Qwen3.5 F32 rows of attn_head_dim for its full-attention layers only
+  (pool layer = layer / interval). `RunState.kv_row_floats` is the pool's row width. The
+  attention code reads and writes through accessors (mla_k_row/v_row/rope_row/latent_row,
+  q35_k_row/v_row) that take the contiguous layout without a block table. Paged slots allocate
+  no caches of their own (`mla_run_state_alloc_ex`, `q35_run_state_alloc_ex` with_kv 0).
+  `batch_core_paged` takes MLA and Qwen3.5; Mamba and Nemotron-H stay contiguous.
+  `BatchCore.recurrent`: a recurrent model on the pool reuses and registers no prompt blocks
+  (job_cache), so a preempted job recomputes from position 0. `kv_bytes_per_token` counts
+  split MLA's extra head, so the pool matches the budget.
+- Why: ROADMAP 3.3 "the remaining paths on the pool": block reuse (MLA), estimate admission
+  and preemption (both) for these models.
+- Affected: kv_cache/{kv_pool,kv_strategy}.c, include/kv_cache/{kv_pool,kv_strategy}.h,
+  include/core/{run_state,moe_config}.h, core/{mla_run_state,qwen35_run_state}.c,
+  transformer/{mla_attention,qwen35_attention}.c, engine/batch_core.c,
+  tests/{test_kv_pool,test_forward_batch,test_gguf_loader_checks,test_batch_core_slots,
+  test_batch_core_preempt}.c, tests/e2e_parallel.sh.
+
 ### 2026-12-02: `--max-queued-tokens` (wip/w8-batch, ROADMAP 3.6)
 
 - What: `EngineJob.prompt_tokens` (http_server.c `prompt_token_estimate`: token ids exactly,
