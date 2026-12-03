@@ -35,7 +35,7 @@
  */
 
 #define TN_CALIB_MAGIC    0x41435644  /* "DVCA" as little-endian bytes */
-#define TN_CALIB_VERSION  3           /* 3: "auto" candidate + override margin (2026-10-18) */
+#define TN_CALIB_VERSION  4           /* 4: forced backends reach the pool (5-115) */
 
 #define TN_CALIB_MAX_THREADS 16       /* max thread counts tracked in sweep */
 

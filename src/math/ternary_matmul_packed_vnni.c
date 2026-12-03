@@ -301,4 +301,13 @@ void ternary_matmul_packed_vnni_preq(float *out,
     }
 }
 
+/* x to int8 for ternary_matmul_packed_vnni_preq(): returns the scale (0 for a zero x) and
+ * sets *sum_qx, the bias correction. n <= TN_VNNI_MAX_N. */
+float ternary_matmul_packed_vnni_quant(const float *x, int8_t *q_x, int n, int32_t *sum_qx)
+{
+    float act_scale = quantize_row_to_i8_avx512(x, q_x, n);
+    *sum_qx = act_scale != 0.0f ? sum_i8_avx512(q_x, n) : 0;
+    return act_scale;
+}
+
 #endif /* TN_HAS_AVX512VNNI */

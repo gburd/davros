@@ -17,6 +17,13 @@
   (floki's) gives the same numbers as the AVX-512 one. bitnet.cpp's `quantize_row_i8_s` rounds.
 - Verified: test_simd_vnni's scale test now bounds the error by half a step (the truncating
   quantizer fails it).
+- Part 2: `parallel_ternary_matmul_packed()`, `tn_preq_prepare()` and
+  `parallel_ternary_matmul_packed_preq()` chose the AVX-512 VNNI kernel at compile time
+  (`#if TN_HAS_AVX512VNNI`), so on such a build `TN_FORCE_BACKEND`/`--simd` reached only the
+  one-thread path (and test_vk_model's AVX2 CPU reference was int8 VNNI on a c7i). They now use
+  the backend's `tn_ternary_packed_quant`/`_preq` pair; the AVX-512 VNNI tier gets
+  `ternary_matmul_packed_vnni_quant()`. `TN_CALIB_VERSION` 4: old caches timed one kernel under
+  several names. test_threading checks the forced kernel's bits on both pool paths.
 
 ### 2026-12-02: the placement probe's concurrent steps on the blocking pool (wip/w8-xtc8, ROADMAP 2.8)
 

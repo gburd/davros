@@ -500,6 +500,45 @@ static void test_threadpool_refused_dispatch_aborts(void) {
 }
 #endif
 
+/*
+ * Row 5-115: the pool runs the ternary kernel tn_simd_init() picked, so TN_FORCE_BACKEND=avx2
+ * on an int8 VNNI CPU gives the float kernel's bits, on both the plain and the layer-level
+ * pre-quantized paths. (Both chose the AVX-512 VNNI kernel at compile time before.)
+ */
+static void test_parallel_packed_follows_forced_backend(void) {
+    enum { N = 512, D = 256 };
+    float scale = 0.5f;
+    static float x[N], ref[D], par[D], pre[D];
+    static tn_u8 w[D * (N / 4)];
+    static int8_t qbuf[N];
+    for (int i = 0; i < N; i++) x[i] = (float)((i * 29) % 31) / 7.0f - 2.0f;
+    for (int i = 0; i < D * (N / 4); i++) {   /* four 2-bit codes in 0..2 */
+        unsigned v = (unsigned)i * 2246822519u;
+        w[i] = (tn_u8)(((v >> 3) % 3) | ((v >> 9) % 3) << 2 | ((v >> 15) % 3) << 4 |
+                       ((v >> 21) % 3) << 6);
+    }
+    ThreadPool *tp = threadpool_create(4);
+    TEST_ASSERT(tp != NULL, "forced backend: pool created");
+    if (!tp) return;
+    const char *names[] = { "avx2", "scalar" };
+    for (int k = 0; k < 2; k++) {
+        setenv("TN_FORCE_BACKEND", names[k], 1);
+        tn_simd_init();
+        tn_ternary_matmul_packed(ref, x, w, N, D, &scale, 0);
+        parallel_ternary_matmul_packed(par, x, w, N, D, scale, tp);
+        TnPreqActivation preq;
+        tn_preq_prepare(&preq, qbuf, x, N);
+        parallel_ternary_matmul_packed_preq(pre, x, w, N, D, scale, &preq, tp);
+        TEST_ASSERT(memcmp(ref, par, sizeof(ref)) == 0,
+                    "forced backend: the pool runs the forced kernel");
+        TEST_ASSERT(memcmp(ref, pre, sizeof(ref)) == 0,
+                    "forced backend: the pre-quantized path runs the forced kernel");
+    }
+    unsetenv("TN_FORCE_BACKEND");
+    tn_simd_init();
+    threadpool_destroy(tp);
+}
+
 int main(void) {
     /* Initialize SIMD dispatch (needed for parallel_matmul) */
     tn_simd_init();
@@ -521,6 +560,7 @@ int main(void) {
     RUN_TEST(test_parallel_matmul_repeated);
     RUN_TEST(test_threadpool_slow_thread_sheds_work);
     RUN_TEST(test_parallel_packed_quantizes_once);
+    RUN_TEST(test_parallel_packed_follows_forced_backend);
 
     TEST_SUMMARY();
 }

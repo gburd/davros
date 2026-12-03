@@ -65,6 +65,8 @@ void ternary_matmul_packed_vnni_preq(float *out,
                                       const tn_u8 *packed_w,
                                       int n, int d,
                                       const float *scales, int group_size);
+/* Its quantizing half (simd_dispatch.h tn_matmul_packed_quant_fn). */
+float ternary_matmul_packed_vnni_quant(const float *x, int8_t *q_x, int n, int32_t *sum_qx);
 
 /**
  * AVX-VNNI 256-bit variant: int8 VNNI, 32 MACs/cycle (K-1b).

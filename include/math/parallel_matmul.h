@@ -45,8 +45,9 @@ void parallel_ternary_matmul_packed(float *out, const float *x, const tn_u8 *w,
  *   parallel_ternary_matmul_packed_preq(out_k, wk, dim, kv_dim, sk, &preq, tp);
  *   parallel_ternary_matmul_packed_preq(out_v, wv, dim, kv_dim, sv, &preq, tp);
  *
- * On non-AVX-512VNNI platforms valid=0; _preq functions fall back to
- * the standard quantise-per-call path transparently.
+ * With a float ternary backend (tn_simd_init() picked no int8 kernel, or
+ * TN_FORCE_BACKEND chose a float one) valid=0; _preq functions fall back to
+ * the standard path transparently.
  */
 typedef struct {
     const int8_t *q_x;       /* points into caller's buffer (not owned) */
@@ -57,7 +58,8 @@ typedef struct {
 
 /**
  * Quantise x[n] into buf[n] (caller-allocated int8 array, must hold n bytes).
- * Fills preq. Returns 1 on success, 0 if vector is zero or platform lacks VNNI.
+ * Fills preq. Returns 1 on success, 0 if the vector is zero or the ternary
+ * backend is a float one.
  * buf must remain live until all _preq matmul calls using it are complete.
  */
 int tn_preq_prepare(TnPreqActivation *preq, int8_t *buf, const float *x, int n);

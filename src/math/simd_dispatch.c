@@ -263,6 +263,8 @@ const char *tn_simd_init(void) {
 #if TN_HAS_AVX512VNNI
     if (!force_scalar && !force_avx2 && !force_avx512f && !force_vnni256 && cpu->avx512vnni) {
         tn_ternary_matmul_packed = ternary_matmul_packed_vnni;
+        tn_ternary_packed_quant = ternary_matmul_packed_vnni_quant;
+        tn_ternary_packed_preq = ternary_matmul_packed_vnni_preq;
         g_backend_name = "AVX-512 VNNI";
         return g_backend_name;
     }
