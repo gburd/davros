@@ -691,8 +691,9 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     (**2026-11-30**: KV block events (`--kv-events`, 3.25) and `session_id` (body or
     `X-Session-ID`; named on stored blocks, routes `--engines`) done.)
 18. **Batch invariance as a contract:** output identical whatever else is in the batch, on
-    every kernel and device (the Q8_0 kernels are block-exact since 2026-11-14; Q5_0/Q5_1 and
-    the GPU are not yet). A test runs each request alone and mixed. (M)
+    every kernel and device (the Q8_0 kernels are block-exact since 2026-11-14; Q5_0/Q5_1 give
+    each row the row dot's bits at any batch size within a kernel family, checked 2026-12-02, though
+    the VNNI and AVX2 families differ from each other; the GPU is not yet). A test runs each request alone and mixed. (M)
     (**2026-11-21**, w2-spec review: on Vulkan a step's row count picks the attention kernel and
     the GQA split-K, and non-Q8_0 weight kernels switch at 5 rows, so a request's text depends on
     what else is in the step; the w2-spec fix branch works on it. `--placement auto` may also
@@ -1151,7 +1152,10 @@ and a placement planner decides which device runs which layers and which rows.
     serves 80% (Vulkan) and 89% (CUDA) of Q3_K_M at c16; a 512-token prefill takes 93/65 ms against
     74/57; CUDA and Vulkan correct on sm_89, Qwen3 included. Open: the NVK trap on the GTX 1050 Ti,
     CUDA's F16 copies of trellis weights (up to 5x the weight bytes), AVX-512, and LookAtMyQuant's
-    published files.))
+    published files.) (**2026-12-02**: an AVX-512 decode with 16-lane gathers gave no gain on a
+    Xeon 8488C (tg128 17.2 to 17.1 tok/s, 6 rounds): the gather is 28% of decode and a 16-lane one
+    costs two 8-lane ones there. A gather-free decode (a two-level table, or VBMI2 shifts that pull
+    all 8 states at once) is what could help; not started.))
     (**2026-11-24, step 2 done**: `--fit auto|SIZE` quantizes a GGUF or Hugging Face source at
     load to fit RAM or VRAM after KV, scratch and a 10% margin, caches the result (keyed on a
     budget step, the source, codes, sensitivity files and the quantizer version; checked before
@@ -1179,8 +1183,9 @@ and a placement planner decides which device runs which layers and which rows.
     is the closer to F32). On a T4 the encoder is 6-32x faster than its 48-vCPU host; on a UHD 630
     F32 is 2.8x faster than the CPU and Q8_0 1.6x slower. Owed on CUDA: the final tree's
     test_enc_device and e2e runs and a real out-of-memory. Open: the scratch stays at its peak, no
-    CPU fallback on a GPU out-of-memory, `--placement auto` ignores encoders, and on the CPU a Q8_0
-    document's score depends on its position in a rerank batch (up to 2.2e-2).)
+    CPU fallback on a GPU out-of-memory, `--placement auto` ignores encoders. (A Q8_0 document's
+    score depending on its position in a rerank batch, up to 2.2e-2, no longer reproduces: 07c7ec4a
+    lays the encoder's key tiles per sequence; checked 2026-12-02 at 1-8 threads.))
     (**2026-11-26: tiled F16/F32 GEMM** from 8 rows on AVX2, AVX-512 and NEON, in the released
     (dist) binary too, each output bit-identical to `tn_vec_dot`'s order; `/v1/embeddings` runs an
     encoder's inputs in one pass, and a batched input is bit-identical to the same input alone
