@@ -1,0 +1,48 @@
+{
+ "date_utc": "2026-12-03T08:40:58Z",
+ "host": "ip-172-31-44-90",
+ "kernel": "7.0.0-1017-aws",
+ "python": "3.12.3",
+ "model": "/home/ubuntu/w/models/smollm2-1.7b-f16.gguf",
+ "model_sha256_first16MiB": "d62cd5432511cd26a6af308dd0db4bc947626ef2688cbebe67130da379eabae2",
+ "args": {
+  "vllm": "/home/ubuntu/w/vllm",
+  "model": "/home/ubuntu/w/models/smollm2-1.7b-f16.gguf",
+  "out": "/home/ubuntu/w/serve/t4f16-5112/f16-r2",
+  "server": [
+   "davros-cuda:./davros"
+  ],
+  "cpus": "",
+  "threads": 4,
+  "parallel": 16,
+  "ctx": 2048,
+  "concurrency": "1,4,16",
+  "requests": 32,
+  "input_len": 512,
+  "output_len": 128,
+  "rounds": 1,
+  "seed": 202,
+  "gpu": true,
+  "hf_model": "",
+  "davros_args": "",
+  "llama_args": "",
+  "prompt_set": "random",
+  "extra_body": "",
+  "prefix_len": 0
+ },
+ "client": "vllm/benchmarks/lib/endpoint_request_func.py (openai backend)",
+ "servers": {
+  "davros-cuda": {
+   "binary": "/home/ubuntu/w/wt/w8-cu8/davros",
+   "version": [
+    "davros v0.2.0-1369-geca8e8ee",
+    "SIMD backend (this CPU): AVX-512 VNNI",
+    "Built for: SSE3, SSSE3, SSE4.1, SSE4.2, POPCNT, AVX, F16C, FMA, BMI1, BMI2, AVX2, AVX512F, AVX512DQ, AVX512CD, AVX512BW, AVX512VL, AVX512VNNI"
+   ]
+  }
+ },
+ "lscpu": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           46 bits physical, 48 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  4\nOn-line CPU(s) list:                     0-3\nVendor ID:                               GenuineIntel\nModel name:                              Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz\nCPU family:                              6\nModel:                                   85\nThread(s) per core:                      2\nCore(s) per socket:                      2\nSocket(s):                               1\nStepping:                                7\nBogoMIPS:                                4999.99\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch cpuid_fault pti fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid mpx avx512f avx512dq rdseed adx smap clflushopt clwb avx512cd avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves ida arat pku ospke avx512_vnni\nHypervisor vendor:                       KVM\nVirtualization type:                     full\nL1d cache:                               64 KiB (2 instances)\nL1i cache:                               64 KiB (2 instances)\nL2 cache:                                2 MiB (2 instances)\nL3 cache:                                35.8 MiB (1 instance)\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0-3\nVulnerability Gather data sampling:      Unknown: Dependent on hypervisor status\nVulnerability Ghostwrite:                Not affected\nVulnerability Indirect target selection: Mitigation; Aligned branch/return thunks\nVulnerability Itlb multihit:             KVM: Mitigation: VMX unsupported\nVulnerability L1tf:                      Mitigation; PTE Inversion\nVulnerability Mds:                       Vulnerable: Clear CPU buffers attempted, no microcode; SMT Host state unknown\nVulnerability Meltdown:                  Mitigation; PTI\nVulnerability Mmio stale data:           Vulnerable: Clear CPU buffers attempted, no microcode; SMT Host state unknown\nVulnerability Old microcode:             Not affected\nVulnerability Reg file data sampling:    Not affected\nVulnerability Retbleed:                  Vulnerable\nVulnerability Spec rstack overflow:      Not affected\nVulnerability Spec store bypass:         Vulnerable\nVulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization\nVulnerability Spectre v2:                Mitigation; Retpolines; STIBP disabled; RSB filling; PBRSB-eIBRS Not affected; BHI Retpoline\nVulnerability Srbds:                     Not affected\nVulnerability Tsa:                       Not affected\nVulnerability Tsx async abort:           Not affected\nVulnerability Vmscape:                   Not affected\n",
+ "loadavg_start": "1.04 1.29 1.16 1/224 43455",
+ "gpu": "Tesla T4, 595.112.07, 15360 MiB, 1590 MHz",
+ "loadavg_end": "0.54 1.01 1.07 1/224 44976"
+}

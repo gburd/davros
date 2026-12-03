@@ -26,13 +26,15 @@ Mean over the rounds, the rounds' values in brackets.
 |---|---|---|---|---|---|---|
 | davros CUDA, Q8_0 | 99.7 [98.3, 100.7, 100.1] | 263.8 [263.5, 265.4, 262.6] | 415.4 [416.6, 415.1, 414.4] | 121 | 1925 | 9.3 / 34.5 |
 | davros CUDA, F16 | 60.4 [60.7, 60.3, 60.3] | 104.8 [105.2, 104.7, 104.6] | 388.9 [391.8, 390.1, 384.9] | 131 | 1863 | 15.6 / 35.6 |
+| davros CUDA, F16, staged GEMV (`eca8e8ee`, 2026-12-03) | 64.5 [63.4, 65.0, 65.1] | 179.9 [180.0, 179.7, 180.1] | 400.1 [402.3, 399.5, 398.6] | 118 | 1837 | 15.0 / 35.5 |
 | vLLM, FP16 | 54.4 [54.4, 54.4, 54.4] | 135.4 [135.4, 135.4, 135.4] | 225.9 [225.9, 225.8, 226.1] | 117 | 1709 | 17.6 / 61.5 |
 
 davros on Q8_0 serves 1.8x vLLM's output tokens at every level on the T4 (1.83x, 1.95x, 1.84x).
 That compares 8-bit weights with 16-bit ones. At the same weight format, davros F16 against vLLM
 FP16, davros is 1.1x at one request, 0.77x at four (vLLM wins) and 1.7x at sixteen. So the c1 and
 c4 margins come from Q8_0 reading half the bytes, while the c16 margin holds at F16 (TPOT 35.6
-against 61.5 ms). vLLM gets the first token out slightly sooner at one request (117 against 121
+against 61.5 ms). The four-request loss was davros's GEMV, fixed the next day (the staged-GEMV
+row and the next section): 1.3x vLLM at four requests on F16 since. vLLM gets the first token out slightly sooner at one request (117 against 121
 ms on Q8_0, 131 on F16) and at the tail of 16 (p99 1709 against 1925 and 1863 ms); davros's median
 at 16 is far lower (303 against 1128 ms).
 
@@ -55,7 +57,10 @@ lose its draft rows. The fix is a GEMV that reads each activation chunk once for
 rows. It landed after this run (2026-12-03): the block stages a tile of each input row in shared
 memory and a warp takes 2 or 4 weight rows, with the same bits. The same T4's decode step at
 1 / 2 / 4 / 7 rows went from 15.2 / 20.7 / 35.1 / 58.0 ms to 14.7 / 15.5 / 18.6 / 24.1 (6
-interleaved rounds). The serving rows above predate it.
+interleaved rounds). The serving rows above predate it except the staged-GEMV row: the same
+workload, 3 rounds of davros F16 alone on the same T4 (`t4-serve-5112.sh`), 180 tok/s at four
+requests against 105 before and vLLM's 135, so davros F16 is ahead of vLLM FP16 at all three
+levels (1.2x, 1.3x, 1.8x).
 
 ## What to keep in mind when reading these numbers
 
