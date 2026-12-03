@@ -34,7 +34,8 @@ float tn_dot_q2k_row_q8k(const uint8_t *row, const TnQ8KActBlock *acts, int n_bl
 float tn_dot_iq4xs_row_q8k(const uint8_t *row, const TnQ8KActBlock *acts, int n_blocks);
 
 /* x [n_tokens][n] -> out [n_tokens][d] for a d x n weight of GGUF type
- * gguf_type (GGUF_TYPE_Q5_K, Q3_K, Q2_K or IQ4_XS; n % 256 == 0).  Each weight row
+ * gguf_type (GGUF_TYPE_Q5_K, Q3_K, Q2_K, IQ4_XS, or IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_M of
+ * math/matmul_iq23.h; n % 256 == 0).  Each weight row
  * is read once for all tokens.  Returns 0, or -1 for an unsupported type,
  * a bad shape or OOM (out untouched). */
 int parallel_matmul_kq_tokens(float *out, const float *x, const uint8_t *w, int gguf_type,

@@ -40,6 +40,12 @@ extern const uint64_t tn_iq2xxs_grid[256];
 /* IQ1_S / IQ1_M codebook (llama.cpp iq1s_grid): 8 signed bytes (-1, 0, 1)
  * per entry. */
 extern const uint64_t tn_iq1s_grid[2048];
+/* IQ2_XS, IQ2_S (8 unsigned magnitudes an entry) and IQ3_XXS, IQ3_S (4) codebooks
+ * (llama.cpp iq2xs_grid, iq2s_grid, iq3xxs_grid, iq3s_grid). */
+extern const uint64_t tn_iq2xs_grid[512];
+extern const uint64_t tn_iq2s_grid[1024];
+extern const uint32_t tn_iq3xxs_grid[256];
+extern const uint32_t tn_iq3s_grid[512];
 /* TQ1_0 (ternary, 54 bytes a 256-weight block): digit n (0..4) of base-3
  * byte q as -1, 0 or 1, llama.cpp's ((uint8_t)(q * 3^n) * 3 >> 8) - 1. */
 int tn_tq1_0_digit(uint8_t q, int n);

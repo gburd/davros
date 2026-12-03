@@ -59,6 +59,14 @@
 /* 2026-12-02: IQ4_NL mmap zero-copy on the Q8_0-activation dots
  * (math/q8_0_act.c); likewise an F32 copy before, Q8_0 on devices. */
 #define WEIGHT_TYPE_IQ4NL 20
+/* 2026-12-03 (row 5-95 part 2): IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ1_M mmap zero-copy,
+ * integer row dots on Q8K activations (math/matmul_iq23.c); F32 copies before. Q8_0 on
+ * devices, as IQ4_XS. */
+#define WEIGHT_TYPE_IQ2XS 21
+#define WEIGHT_TYPE_IQ2S 22
+#define WEIGHT_TYPE_IQ3XXS 23
+#define WEIGHT_TYPE_IQ3S 24
+#define WEIGHT_TYPE_IQ1M 25
 
 /* Block size for the classifier INT8/INT4 quantization scale granularity
  * (weights_build_classifier_quant in weights.c, consumed by

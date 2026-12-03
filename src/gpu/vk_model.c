@@ -533,6 +533,11 @@ int vk_q8_0_source_type(int weight_type) {
     case WEIGHT_TYPE_Q2K:  return GGUF_TYPE_Q2_K;
     case WEIGHT_TYPE_IQ4XS: return GGUF_TYPE_IQ4_XS;
     case WEIGHT_TYPE_IQ4NL: return GGUF_TYPE_IQ4_NL;
+    case WEIGHT_TYPE_IQ2XS: return GGUF_TYPE_IQ2_XS;
+    case WEIGHT_TYPE_IQ2S: return GGUF_TYPE_IQ2_S;
+    case WEIGHT_TYPE_IQ3XXS: return GGUF_TYPE_IQ3_XXS;
+    case WEIGHT_TYPE_IQ3S: return GGUF_TYPE_IQ3_S;
+    case WEIGHT_TYPE_IQ1M: return GGUF_TYPE_IQ1_M;
     default: return -1;
     }
 }
@@ -759,6 +764,11 @@ int vk_to_q8_0(unsigned char *dst, const void *src, int gguf_type, int n, int d)
     case GGUF_TYPE_Q2_K: row_src = (size_t)n / 256 * 84; break;
     case GGUF_TYPE_IQ4_XS: row_src = (size_t)n / 256 * 136; break;
     case GGUF_TYPE_IQ4_NL: row_src = nb * 18; break;
+    case GGUF_TYPE_IQ2_XS: row_src = (size_t)n / 256 * 74; break;
+    case GGUF_TYPE_IQ2_S: row_src = (size_t)n / 256 * 82; break;
+    case GGUF_TYPE_IQ3_XXS: row_src = (size_t)n / 256 * 98; break;
+    case GGUF_TYPE_IQ3_S: row_src = (size_t)n / 256 * 110; break;
+    case GGUF_TYPE_IQ1_M: row_src = (size_t)n / 256 * 56; break;
     default: return -1;
     }
     float *row = (float *)malloc((size_t)n * sizeof(float));

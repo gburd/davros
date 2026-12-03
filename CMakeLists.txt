@@ -233,11 +233,12 @@ else()
     endif()
     # quant/kquant.c rounds like llama.cpp's quantizers, and the trellis code
     # matches LookAtMyQuant bit for bit and gives a row the same bits at any
-    # batch size: no FMA contraction (gnu99 would allow it). Applied per
+    # batch size, as the IQ and K-quant prompt units (matmul_iq23.c,
+    # matmul_kq.c) must too: no FMA contraction (gnu99 would allow it). Applied per
     # target below, so the dist build's per-file ISA options are kept.
     set(DAVROS_NO_FMA_CONTRACT_SRCS src/quant/kquant.c src/math/matmul_trellis.c src/quant/rht.c
         src/quant/trellis_enc.c src/quant/trellis_ldlq.c src/quant/trellis.c
-        src/quant/trellis_hessian.c)
+        src/quant/trellis_hessian.c src/math/matmul_iq23.c src/math/matmul_kq.c)
     set(CMAKE_C_FLAGS_DEBUG "-g -O0 -fsanitize=address -fsanitize=undefined")
     set(CMAKE_EXE_LINKER_FLAGS_DEBUG "-fsanitize=address -fsanitize=undefined")
     if(ENABLE_AVX2)
@@ -334,6 +335,7 @@ set(MATH_SOURCES
     src/math/q6k_amx.c
     src/math/matmul_nvfp4.c
     src/math/matmul_iq2xxs.c
+    src/math/matmul_iq23.c
     src/math/matmul_trellis.c
     src/math/matmul_q2_0.c
     src/math/matmul_q2_0_vnni.c
@@ -812,7 +814,8 @@ set(DAVROS_KERNEL_SRCS
     src/math/matmul_q4k.c src/math/matmul_q4k_x8.c src/math/matmul_q2k.c src/math/matmul_q8_0.c
     src/math/matmul_q5_0.c src/math/matmul_q5_1.c src/math/matmul_q2_0.c src/math/matmul_f16.c
     src/math/quantize_i8.c src/math/parallel_matmul.c src/math/matmul_q6k.c src/math/q8_0_act.c
-    src/math/matmul_nvfp4.c src/math/matmul_iq2xxs.c src/math/matmul_kq.c src/math/matmul_trellis.c
+    src/math/matmul_nvfp4.c src/math/matmul_iq2xxs.c src/math/matmul_iq23.c src/math/matmul_kq.c
+    src/math/matmul_trellis.c
     src/quant/rht.c src/quant/trellis_enc.c src/quant/trellis_ldlq.c)
 set(DAVROS_KCOPY_OBJS "")
 set(DAVROS_KCOPY_ARM OFF)
@@ -991,6 +994,10 @@ if(ENABLE_TESTS)
     foreach(TEST_SRC ${TEST_SOURCES})
         get_filename_component(TEST_NAME ${TEST_SRC} NAME_WE)
         add_executable(${TEST_NAME} ${TEST_SRC} $<TARGET_OBJECTS:davros_testlib> ${DAVROS_KCOPY_OBJS})
+        if(TEST_NAME STREQUAL "test_ov_graph")
+            # The OpenVINO module's graph builder, which needs no OpenVINO runtime.
+            target_sources(${TEST_NAME} PRIVATE src/ov/ov_graph.c src/ov/ov_ir.c)
+        endif()
         target_link_libraries(${TEST_NAME} PRIVATE $<IF:$<C_COMPILER_ID:MSVC>,xtc,xtc_asan> Threads::Threads ${DAVROS_LIBM} ${CMAKE_DL_LIBS})
         target_compile_options(${TEST_NAME} PRIVATE ${TEST_COPTS})
         target_link_options(${TEST_NAME} PRIVATE

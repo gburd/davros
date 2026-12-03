@@ -37,6 +37,7 @@ int tn_kernel_copy_level(void) { return 0; }
 #include "math/cpu_features.h"
 #include "math/matmul_f16.h"
 #include "math/matmul_iq2xxs.h"
+#include "math/matmul_iq23.h"
 #include "math/matmul_kq.h"
 #include "math/matmul_nvfp4.h"
 #include "math/matmul_q2_0.h"
@@ -119,6 +120,48 @@ KCOPY_DECL(tn_dot_iq2xxs_q8k_multi);
 void tn_dot_iq2xxs_q8k_multi(const uint8_t *row, const TnQ8KActBlock *const *acts, int n_acts,
                              int n_blocks, float *out) {
     KCOPY_PICK(tn_dot_iq2xxs_q8k_multi)(row, acts, n_acts, n_blocks, out);
+}
+
+/* ── matmul_iq23 ── */
+KCOPY_DECL(tn_dot_iq2xs_q8k);
+float tn_dot_iq2xs_q8k(const uint8_t *row, const TnQ8KActBlock *a, int nb) {
+    return KCOPY_PICK(tn_dot_iq2xs_q8k)(row, a, nb);
+}
+
+KCOPY_DECL(tn_dot_iq2s_q8k);
+float tn_dot_iq2s_q8k(const uint8_t *row, const TnQ8KActBlock *a, int nb) {
+    return KCOPY_PICK(tn_dot_iq2s_q8k)(row, a, nb);
+}
+
+KCOPY_DECL(tn_dot_iq3xxs_q8k);
+float tn_dot_iq3xxs_q8k(const uint8_t *row, const TnQ8KActBlock *a, int nb) {
+    return KCOPY_PICK(tn_dot_iq3xxs_q8k)(row, a, nb);
+}
+
+KCOPY_DECL(tn_dot_iq3s_q8k);
+float tn_dot_iq3s_q8k(const uint8_t *row, const TnQ8KActBlock *a, int nb) {
+    return KCOPY_PICK(tn_dot_iq3s_q8k)(row, a, nb);
+}
+
+KCOPY_DECL(tn_dot_iq1m_q8k);
+float tn_dot_iq1m_q8k(const uint8_t *row, const TnQ8KActBlock *a, int nb) {
+    return KCOPY_PICK(tn_dot_iq1m_q8k)(row, a, nb);
+}
+
+KCOPY_DECL(tn_iq23_unit_scratch_bytes);
+size_t tn_iq23_unit_scratch_bytes(int nb) {
+    return KCOPY_PICK(tn_iq23_unit_scratch_bytes)(nb);
+}
+
+KCOPY_DECL(tn_iq23_unit);
+void tn_iq23_unit(int type, const uint8_t *w, size_t row_bytes, int nr, const TnQ8KActBlock *acts,
+                  int nb, int nt, float *out, size_t out_stride, void *scratch) {
+    KCOPY_PICK(tn_iq23_unit)(type, w, row_bytes, nr, acts, nb, nt, out, out_stride, scratch);
+}
+
+KCOPY_DECL(tn_dot_iq23_q8k_scalar);
+float tn_dot_iq23_q8k_scalar(int type, const uint8_t *row, const TnQ8KActBlock *a, int nb) {
+    return KCOPY_PICK(tn_dot_iq23_q8k_scalar)(type, row, a, nb);
 }
 
 KCOPY_DECL(tn_dot_iq2xxs_q8k_scalar);

@@ -900,7 +900,7 @@ void gguf_dequant_iq2_xxs(float *out, const void *data, size_t n_elems) {
  * IQ2_XS; IQ2_S encodes its sign bits directly in its qs[] field (no ksigns
  * lookup) but still uses kmask_iq2xs for the per-bit mask.
  */
-static const uint64_t iq2xs_grid[512] = {
+const uint64_t tn_iq2xs_grid[512] = {
 0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,
     0x0808080808082b2b, 0x0808080808190819, 0x0808080808191908, 0x080808080819192b,
     0x0808080808192b19, 0x08080808082b0808, 0x08080808082b082b, 0x08080808082b1919,
@@ -1031,7 +1031,7 @@ static const uint64_t iq2xs_grid[512] = {
     0x2b2b2b2b082b2b08, 0x2b2b2b2b082b2b2b, 0x2b2b2b2b2b190819, 0x2b2b2b2b2b2b2b2b,
 };
 
-static const uint64_t iq2s_grid[1024] = {
+const uint64_t tn_iq2s_grid[1024] = {
 0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,
     0x0808080808082b2b, 0x0808080808190819, 0x0808080808191908, 0x080808080819192b,
     0x0808080808192b19, 0x08080808082b0808, 0x08080808082b082b, 0x08080808082b1919,
@@ -1323,7 +1323,7 @@ void gguf_dequant_iq2_xs(float *out, const void *data, size_t n_elems) {
             db[1] = d * (0.5f + (float)(scales[ib32] >>  4)) * 0.25f;
             for (int l = 0; l < 4; l++) {
                 uint16_t word = qs[4 * ib32 + l];
-                const uint8_t *grid = (const uint8_t *)(iq2xs_grid + (word & 511));
+                const uint8_t *grid = (const uint8_t *)(tn_iq2xs_grid + (word & 511));
                 uint8_t signs = ksigns_iq2xs[word >> 9];
                 float dl = db[l / 2];
                 for (int j = 0; j < 8; j++)
@@ -1344,7 +1344,7 @@ void gguf_dequant_iq2_xs(float *out, const void *data, size_t n_elems) {
  * per (ib32,l), the second 32 bytes are one raw sign-mask byte per (ib32,l)
  * (not looked up via ksigns_iq2xs -- IQ2_S stores signs directly). qh[ib32]
  * supplies the missing 2 high bits (bits 8-9) of each 10-bit grid index into
- * the 1024-entry iq2s_grid. Verified against llama.cpp's dequantize_row_iq2_s.
+ * the 1024-entry tn_iq2s_grid. Verified against llama.cpp's dequantize_row_iq2_s.
  */
 #define IQ2_S_SUPER 256
 #define IQ2_S_BYTES 82
@@ -1372,7 +1372,7 @@ void gguf_dequant_iq2_s(float *out, const void *data, size_t n_elems) {
             for (int l = 0; l < 4; l++) {
                 float dl = db[l / 2];
                 unsigned idx = (unsigned)qs[l] | (((unsigned)qh[ib32] << (8 - 2 * l)) & 0x300u);
-                const uint8_t *grid = (const uint8_t *)(iq2s_grid + idx);
+                const uint8_t *grid = (const uint8_t *)(tn_iq2s_grid + idx);
                 for (int j = 0; j < 8; j++)
                     dst[j] = dl * (float)grid[j] * ((signs[l] & kmask_iq2xs[j]) ? -1.0f : 1.0f);
                 dst += 8;
@@ -1390,7 +1390,7 @@ void gguf_dequant_iq2_s(float *out, const void *data, size_t n_elems) {
  * Entries are uint32_t (4 packed int8 values each), unlike the uint64_t IQ2
  * grids above.
  */
-static const uint32_t iq3xxs_grid[256] = {
+const uint32_t tn_iq3xxs_grid[256] = {
 0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414,
     0x04041c0c, 0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14,
     0x040c140c, 0x040c142c, 0x040c1c04, 0x040c1c14, 0x040c240c, 0x040c2c24, 0x040c3e04, 0x04140404,
@@ -1425,7 +1425,7 @@ static const uint32_t iq3xxs_grid[256] = {
     0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
 };
 
-static const uint32_t iq3s_grid[512] = {
+const uint32_t tn_iq3s_grid[512] = {
 0x01010101, 0x01010103, 0x01010105, 0x0101010b, 0x0101010f, 0x01010301, 0x01010303, 0x01010305,
     0x01010309, 0x0101030d, 0x01010501, 0x01010503, 0x0101050b, 0x01010707, 0x01010901, 0x01010905,
     0x0101090b, 0x0101090f, 0x01010b03, 0x01010b07, 0x01010d01, 0x01010d05, 0x01010f03, 0x01010f09,
@@ -1526,8 +1526,8 @@ void gguf_dequant_iq3_xxs(float *out, const void *data, size_t n_elems) {
             float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
             for (int l = 0; l < 4; l++) {
                 uint8_t signs = ksigns_iq2xs[(aux32 >> (7 * l)) & 127];
-                const uint8_t *grid1 = (const uint8_t *)(iq3xxs_grid + qs[2 * l + 0]);
-                const uint8_t *grid2 = (const uint8_t *)(iq3xxs_grid + qs[2 * l + 1]);
+                const uint8_t *grid1 = (const uint8_t *)(tn_iq3xxs_grid + qs[2 * l + 0]);
+                const uint8_t *grid2 = (const uint8_t *)(tn_iq3xxs_grid + qs[2 * l + 1]);
                 for (int j = 0; j < 4; j++) {
                     dst[j + 0] = db * (float)grid1[j] * ((signs & kmask_iq2xs[j + 0]) ? -1.0f : 1.0f);
                     dst[j + 4] = db * (float)grid2[j] * ((signs & kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
@@ -1549,7 +1549,7 @@ void gguf_dequant_iq3_xxs(float *out, const void *data, size_t n_elems) {
  * Processes 2 ib32 sub-blocks per outer iteration (scales[ib32/2]'s two
  * nibbles give db1/db2 = d*(1+2*nibble)). Each grid entry is 4 bytes;
  * qh supplies the missing high bit (bit 8) of each 9-bit grid index into the
- * 512-entry iq3s_grid. Verified against llama.cpp's dequantize_row_iq3_s.
+ * 512-entry tn_iq3s_grid. Verified against llama.cpp's dequantize_row_iq3_s.
  */
 #define IQ3_S_SUPER 256
 #define IQ3_S_BYTES 110
@@ -1577,8 +1577,8 @@ void gguf_dequant_iq3_s(float *out, const void *data, size_t n_elems) {
             for (int l = 0; l < 4; l++) {
                 unsigned idx1 = (unsigned)qs[2 * l + 0] | (((unsigned)qh[0] << (8 - 2 * l)) & 256u);
                 unsigned idx2 = (unsigned)qs[2 * l + 1] | (((unsigned)qh[0] << (7 - 2 * l)) & 256u);
-                const uint8_t *grid1 = (const uint8_t *)(iq3s_grid + idx1);
-                const uint8_t *grid2 = (const uint8_t *)(iq3s_grid + idx2);
+                const uint8_t *grid1 = (const uint8_t *)(tn_iq3s_grid + idx1);
+                const uint8_t *grid2 = (const uint8_t *)(tn_iq3s_grid + idx2);
                 for (int j = 0; j < 4; j++) {
                     dst[j + 0] = db1 * (float)grid1[j] * ((signs[l] & kmask_iq2xs[j + 0]) ? -1.0f : 1.0f);
                     dst[j + 4] = db1 * (float)grid2[j] * ((signs[l] & kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
@@ -1590,8 +1590,8 @@ void gguf_dequant_iq3_s(float *out, const void *data, size_t n_elems) {
             for (int l = 0; l < 4; l++) {
                 unsigned idx1 = (unsigned)qs[2 * l + 0] | (((unsigned)qh[1] << (8 - 2 * l)) & 256u);
                 unsigned idx2 = (unsigned)qs[2 * l + 1] | (((unsigned)qh[1] << (7 - 2 * l)) & 256u);
-                const uint8_t *grid1 = (const uint8_t *)(iq3s_grid + idx1);
-                const uint8_t *grid2 = (const uint8_t *)(iq3s_grid + idx2);
+                const uint8_t *grid1 = (const uint8_t *)(tn_iq3s_grid + idx1);
+                const uint8_t *grid2 = (const uint8_t *)(tn_iq3s_grid + idx2);
                 for (int j = 0; j < 4; j++) {
                     dst[j + 0] = db2 * (float)grid1[j] * ((signs[l] & kmask_iq2xs[j + 0]) ? -1.0f : 1.0f);
                     dst[j + 4] = db2 * (float)grid2[j] * ((signs[l] & kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);

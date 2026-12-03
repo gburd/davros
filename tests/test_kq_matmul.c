@@ -7,6 +7,7 @@
  */
 #include "test_harness.h"
 #include "math/matmul_kq.h"
+#include "math/matmul_iq23.h"
 #include "math/matmul_rvv.h"
 #include "math/cpu_features.h"
 #include "core/f16.h"
@@ -37,13 +38,33 @@ static void make_block(int type, uint8_t *blk, size_t bytes, unsigned long long 
     case GGUF_TYPE_Q5_K: memcpy(blk, &d, 2); memcpy(blk + 2, &m, 2); break;
     case GGUF_TYPE_Q3_K: memcpy(blk + 108, &d, 2); break;
     case GGUF_TYPE_IQ4_XS: memcpy(blk, &d, 2); break;
+    case GGUF_TYPE_IQ2_XS: case GGUF_TYPE_IQ2_S: case GGUF_TYPE_IQ3_XXS: case GGUF_TYPE_IQ3_S:
+        memcpy(blk, &d, 2);
+        break;
+    case GGUF_TYPE_IQ1_M: {   /* d sits in the top nibbles of the four scale u16s */
+        uint16_t sc[4];
+        memcpy(sc, blk + 48, 8);
+        for (int k = 0; k < 4; k++)
+            sc[k] = (uint16_t)((sc[k] & 0x0FFFu) | (((d >> (4 * k)) & 0xFu) << 12));
+        memcpy(blk + 48, sc, 8);
+        break;
+    }
     default:             memcpy(blk + 80, &d, 2); memcpy(blk + 82, &m, 2); break;
     }
 }
 
 static size_t type_bytes(int type) {
-    return type == GGUF_TYPE_Q5_K ? TN_Q5K_BYTES : type == GGUF_TYPE_Q3_K ? TN_Q3K_BYTES
-         : type == GGUF_TYPE_IQ4_XS ? TN_IQ4XS_BYTES : TN_Q2K_BYTES;
+    switch (type) {
+    case GGUF_TYPE_Q5_K: return TN_Q5K_BYTES;
+    case GGUF_TYPE_Q3_K: return TN_Q3K_BYTES;
+    case GGUF_TYPE_IQ4_XS: return TN_IQ4XS_BYTES;
+    case GGUF_TYPE_IQ2_XS: return TN_IQ2XS_BYTES;
+    case GGUF_TYPE_IQ2_S: return TN_IQ2S_BYTES;
+    case GGUF_TYPE_IQ3_XXS: return TN_IQ3XXS_BYTES;
+    case GGUF_TYPE_IQ3_S: return TN_IQ3S_BYTES;
+    case GGUF_TYPE_IQ1_M: return TN_IQ1M_BYTES;
+    default: return TN_Q2K_BYTES;
+    }
 }
 
 static float row_dot(int type, const uint8_t *row, const TnQ8KActBlock *a, int nb) {
@@ -51,6 +72,11 @@ static float row_dot(int type, const uint8_t *row, const TnQ8KActBlock *a, int n
     case GGUF_TYPE_Q5_K: return tn_dot_q5k_row_q8k(row, a, nb);
     case GGUF_TYPE_Q3_K: return tn_dot_q3k_row_q8k(row, a, nb);
     case GGUF_TYPE_IQ4_XS: return tn_dot_iq4xs_row_q8k(row, a, nb);
+    case GGUF_TYPE_IQ2_XS: return tn_dot_iq2xs_q8k(row, a, nb);
+    case GGUF_TYPE_IQ2_S: return tn_dot_iq2s_q8k(row, a, nb);
+    case GGUF_TYPE_IQ3_XXS: return tn_dot_iq3xxs_q8k(row, a, nb);
+    case GGUF_TYPE_IQ3_S: return tn_dot_iq3s_q8k(row, a, nb);
+    case GGUF_TYPE_IQ1_M: return tn_dot_iq1m_q8k(row, a, nb);
     default:             return tn_dot_q2k_row_q8k(row, a, nb);
     }
 }
@@ -60,6 +86,11 @@ static void dequant(int type, float *out, const uint8_t *row, size_t n) {
     case GGUF_TYPE_Q5_K: gguf_dequant_q5_k(out, row, n); break;
     case GGUF_TYPE_Q3_K: gguf_dequant_q3_k(out, row, n); break;
     case GGUF_TYPE_IQ4_XS: gguf_dequant_iq4_xs(out, row, n); break;
+    case GGUF_TYPE_IQ2_XS: gguf_dequant_iq2_xs(out, row, n); break;
+    case GGUF_TYPE_IQ2_S: gguf_dequant_iq2_s(out, row, n); break;
+    case GGUF_TYPE_IQ3_XXS: gguf_dequant_iq3_xxs(out, row, n); break;
+    case GGUF_TYPE_IQ3_S: gguf_dequant_iq3_s(out, row, n); break;
+    case GGUF_TYPE_IQ1_M: gguf_dequant_iq1_m(out, row, n); break;
     default:             gguf_dequant_q2_k(out, row, n); break;
     }
 }
@@ -95,12 +126,17 @@ static void test_row_dots_match_dequant(void) {
     TEST_ASSERT(check_type(GGUF_TYPE_Q3_K), "Q3_K row dot == dequantize-then-dot");
     TEST_ASSERT(check_type(GGUF_TYPE_Q2_K), "Q2_K row dot == dequantize-then-dot");
     TEST_ASSERT(check_type(GGUF_TYPE_IQ4_XS), "IQ4_XS row dot == dequantize-then-dot");
+    TEST_ASSERT(check_type(GGUF_TYPE_IQ2_XS), "IQ2_XS row dot == dequantize-then-dot");
+    TEST_ASSERT(check_type(GGUF_TYPE_IQ2_S), "IQ2_S row dot == dequantize-then-dot");
+    TEST_ASSERT(check_type(GGUF_TYPE_IQ3_XXS), "IQ3_XXS row dot == dequantize-then-dot");
+    TEST_ASSERT(check_type(GGUF_TYPE_IQ3_S), "IQ3_S row dot == dequantize-then-dot");
+    TEST_ASSERT(check_type(GGUF_TYPE_IQ1_M), "IQ1_M row dot == dequantize-then-dot");
 }
 
 /* IQ4_XS (2026-12-02): the row dot equals its definition bit for bit, the
  * exact int32 block sum of (6-bit scale - 32) * kvalues_iq4nl[index] *
- * activation, then dot += da * dw * (float)isum per block, so every ISA's
- * form gives these bits. */
+ * activation, then dot += (dw * da) * (float)isum per block (unfused), so
+ * every ISA's form gives these bits. */
 static void test_iq4xs_row_dot_bits(void) {
     static const int8_t kv[16] = { -127, -104, -83, -65, -49, -35, -22, -10,
                                    1,    13,   25,  38,  53,  69,  89,  113 };
@@ -133,7 +169,9 @@ static void test_iq4xs_row_dot_bits(void) {
                 }
                 isum += ls * s;
             }
-            want += acts[b].d * tn_f16_to_f32(dh) * (float)isum;
+            /* The product, then the add, never fused (a row dot's fixed float step). */
+            const float prod = (tn_f16_to_f32(dh) * acts[b].d) * (float)isum;
+            want += prod;
         }
         const float got = tn_dot_iq4xs_row_q8k(row, acts, nb);
         if (memcmp(&got, &want, sizeof(got)) != 0) {
@@ -144,13 +182,47 @@ static void test_iq4xs_row_dot_bits(void) {
     TEST_ASSERT(ok, "IQ4_XS row dot == its definition, bit for bit");
 }
 
-static void test_tokens_equal_row_dot(void) {
-    static const int types[] = { GGUF_TYPE_Q5_K, GGUF_TYPE_Q3_K, GGUF_TYPE_Q2_K, GGUF_TYPE_IQ4_XS };
-    ThreadPool *tp = threadpool_create(3);
+/* Row 5-95 part 2: the SIMD row dots of the matmul_iq23.h types give the plain C path's bits
+ * (the same exact integers, the same float steps). */
+static void test_iq23_simd_equals_scalar(void) {
+    static const int types[] = { GGUF_TYPE_IQ2_XS, GGUF_TYPE_IQ2_S, GGUF_TYPE_IQ3_XXS,
+                                 GGUF_TYPE_IQ3_S, GGUF_TYPE_IQ1_M };
     int ok = 1;
     for (size_t ti = 0; ti < sizeof types / sizeof *types; ti++) {
-        unsigned long long r; rng_seed(&r, 77);
-        const int type = types[ti], nb = 2, n = nb * 256, d = 7, nt = 5;
+        unsigned long long r; rng_seed(&r, 313 + (unsigned)ti);
+        const int type = types[ti], nb = 3;
+        const size_t bb = type_bytes(type);
+        uint8_t row[3 * 110];
+        for (int b = 0; b < nb; b++) make_block(type, row + (size_t)b * bb, bb, &r);
+        float x[3 * 256];
+        for (int i = 0; i < nb * 256; i++) x[i] = rng_float(&r) * 6.0f - 3.0f;
+        TnQ8KActBlock acts[3];
+        tn_quantize_q8k(acts, x, nb);
+        const float want = tn_dot_iq23_q8k_scalar(type, row, acts, nb);
+        const float got = row_dot(type, row, acts, nb);
+        if (memcmp(&want, &got, sizeof(float)) != 0) {
+            printf("    type %d: %.9g vs scalar %.9g\n", type, got, want);
+            ok = 0;
+        }
+    }
+    TEST_ASSERT(ok, "IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ1_M SIMD row dot == scalar, bit for bit");
+}
+
+static void test_tokens_equal_row_dot(void) {
+    static const int types[] = { GGUF_TYPE_Q5_K, GGUF_TYPE_Q3_K, GGUF_TYPE_Q2_K, GGUF_TYPE_IQ4_XS,
+                                 GGUF_TYPE_IQ2_XS, GGUF_TYPE_IQ2_S, GGUF_TYPE_IQ3_XXS,
+                                 GGUF_TYPE_IQ3_S, GGUF_TYPE_IQ1_M };
+    ThreadPool *tp = threadpool_create(3);
+    int ok = 1;
+    /* Shapes: one unit with partial tiles; then several units (the IQ types' 16 rows) with
+     * whole tiles, a partial last unit, and tokens past the last tile of 4. */
+    static const int shapes[][2] = { { 7, 5 }, { 37, 9 }, { 33, 2 } };
+    for (size_t si = 0; si < 3 * sizeof types / sizeof *types; si++) {
+        const size_t ti = si % (sizeof types / sizeof *types);
+        unsigned long long r; rng_seed(&r, 77 + (unsigned)si);
+        const int type = types[ti], nb = 2, n = nb * 256;
+        const int d = shapes[si / (sizeof types / sizeof *types)][0];
+        const int nt = shapes[si / (sizeof types / sizeof *types)][1];
         const size_t bb = type_bytes(type);
         uint8_t *w = (uint8_t *)malloc((size_t)d * nb * bb);
         for (int i = 0; i < d * nb; i++) make_block(type, w + (size_t)i * bb, bb, &r);
@@ -280,6 +352,7 @@ int main(void) {
 #endif
     RUN_TEST(test_row_dots_match_dequant);
     RUN_TEST(test_iq4xs_row_dot_bits);
+    RUN_TEST(test_iq23_simd_equals_scalar);
     RUN_TEST(test_tokens_equal_row_dot);
     TEST_SUMMARY();
 }

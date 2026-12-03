@@ -689,9 +689,10 @@ static void test_router_opts(void) {
 }
 
 /* rows x n weights of IQ4_XS (bb 136, 256 a block), IQ1_S (bb 50, 256),
- * TQ1_0 (bb 54, 256, d last) or IQ4_NL (bb 18, 32) as random indices and
- * scales, an f16 d small enough that a 512-wide dot stays near 1 (there is
- * no IQ quantizer here). */
+ * TQ1_0 (bb 54, 256, d last), IQ3_XXS (bb 98, 256), IQ1_M (bb 56, 256, d in
+ * the top nibbles of the last four u16s) or IQ4_NL (bb 18, 32) as random
+ * indices and scales, an f16 d small enough that a 512-wide dot stays near 1
+ * (there is no IQ quantizer here). */
 static void make_iq4(uint8_t *w, int rows, int n, size_t bb, int per, unsigned long long *r) {
     const size_t d_at = bb == 54 ? 52 : 0;
     const size_t bytes = (size_t)rows * (size_t)(n / per) * bb;
@@ -699,30 +700,39 @@ static void make_iq4(uint8_t *w, int rows, int n, size_t bb, int per, unsigned l
     for (size_t b = 0; b < bytes / bb; b++) {
         const uint16_t d = (uint16_t)(per == 256 ? 0x0C00 + (uint16_t)(rng_float(r) * 512.0f)
                                                  : 0x1C00 + (uint16_t)(rng_float(r) * 512.0f));
-        memcpy(w + b * bb + d_at, &d, 2);
+        if (bb == 56) {
+            uint16_t sc[4];
+            memcpy(sc, w + b * bb + 48, 8);
+            for (int k = 0; k < 4; k++)
+                sc[k] = (uint16_t)((sc[k] & 0x0FFFu) | (((d >> (4 * k)) & 0xFu) << 12));
+            memcpy(w + b * bb + 48, sc, 8);
+        } else {
+            memcpy(w + b * bb + d_at, &d, 2);
+        }
     }
 }
 
-/* Q5_K, Q3_K, Q2_K, IQ4_XS and IQ4_NL experts: three experts of one type
+/* Q5_K, Q3_K, Q2_K, IQ4_XS, IQ4_NL, IQ1_S, TQ1_0, IQ3_XXS and IQ1_M experts: three of one type
  * (gate, up and down), the K-quants quantized from random floats by
  * quant/kquant.h, the IQ4 types random blocks (make_iq4), two picks a
  * row. Against the F32 reference of the dequantized weights, and n rows at
  * once against each row alone. */
 static void test_kq_experts(void) {
-    enum { KD = 512, KH = 256, KE = 3, KR = 4, KP = 2, NT = 7 };
+    enum { KD = 512, KH = 256, KE = 3, KR = 4, KP = 2, NT = 9 };
     static const int types[NT] = { GGUF_TYPE_Q5_K, GGUF_TYPE_Q3_K, GGUF_TYPE_Q2_K,
                                    GGUF_TYPE_IQ4_XS, GGUF_TYPE_IQ4_NL, GGUF_TYPE_IQ1_S,
-                                   GGUF_TYPE_TQ1_0 };
+                                   GGUF_TYPE_TQ1_0, GGUF_TYPE_IQ3_XXS, GGUF_TYPE_IQ1_M };
     unsigned long long r; rng_seed(&r, 4141);
     float *wf = (float *)malloc(sizeof(float) * KD * KH * KE * 3);
     float *wd = (float *)malloc(sizeof(float) * KD * KH * KE * 3);
     for (int t = 0; t < NT; t++) {
         const int ty = types[t];
         const int iq = ty == GGUF_TYPE_IQ4_XS || ty == GGUF_TYPE_IQ4_NL || ty == GGUF_TYPE_IQ1_S ||
-                       ty == GGUF_TYPE_TQ1_0;
+                       ty == GGUF_TYPE_TQ1_0 || ty == GGUF_TYPE_IQ3_XXS || ty == GGUF_TYPE_IQ1_M;
         const int per = ty == GGUF_TYPE_IQ4_NL ? 32 : 256;
         const size_t bb = ty == GGUF_TYPE_IQ4_XS ? 136 : ty == GGUF_TYPE_IQ1_S ? 50 :
-                          ty == GGUF_TYPE_TQ1_0  ? 54  : 18;
+                          ty == GGUF_TYPE_TQ1_0  ? 54  : ty == GGUF_TYPE_IQ3_XXS ? 98 :
+                          ty == GGUF_TYPE_IQ1_M  ? 56  : 18;
         const size_t gr = iq ? (size_t)KD / per * bb : kq_row_size(ty, KD);
         const size_t dr = iq ? (size_t)KH / per * bb : kq_row_size(ty, KH);
         uint8_t *g = (uint8_t *)malloc(gr * KH * KE), *u = (uint8_t *)malloc(gr * KH * KE);

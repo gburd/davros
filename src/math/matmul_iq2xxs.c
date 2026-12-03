@@ -18,9 +18,12 @@
 
 #if TN_HAS_AVX2
 #  include <immintrin.h>
+#endif
 
-/* Sign index i -> eight bytes, 0x01 or 0xFF (-1), byte j for weight j. */
-static const uint64_t k_even_signs[128] = {
+#include "math/kernel_copies.h"
+#if TN_KERNEL_OWNS_DATA
+/* Sign index i -> eight bytes, 0x01 or 0xFF (-1), byte j for weight j (matmul_iq2xxs.h). */
+const uint64_t tn_iq_even_signs[128] = {
     0x0101010101010101ull, 0xff010101010101ffull, 0xff0101010101ff01ull, 0x010101010101ffffull,
     0xff01010101ff0101ull, 0x0101010101ff01ffull, 0x0101010101ffff01ull, 0xff01010101ffffffull,
     0xff010101ff010101ull, 0x01010101ff0101ffull, 0x01010101ff01ff01ull, 0xff010101ff01ffffull,
@@ -55,6 +58,7 @@ static const uint64_t k_even_signs[128] = {
     0xffffffffffff0101ull, 0x01ffffffffff01ffull, 0x01ffffffffffff01ull, 0xffffffffffffffffull,
 };
 #endif
+
 
 static inline float iq2_f16(const uint8_t *p) {
     uint16_t h;
@@ -115,14 +119,14 @@ float tn_dot_iq2xxs_q8k(const uint8_t *row, const TnQ8KActBlock *a, int nb) {
                                                  (long long)tn_iq2xxs_grid[i8[1]], (long long)tn_iq2xxs_grid[i8[0]]);
             const __m256i gb = _mm256_set_epi64x((long long)tn_iq2xxs_grid[i8[11]], (long long)tn_iq2xxs_grid[i8[10]],
                                                  (long long)tn_iq2xxs_grid[i8[9]], (long long)tn_iq2xxs_grid[i8[8]]);
-            const __m256i sa = _mm256_set_epi64x((long long)k_even_signs[(aux[1] >> 21) & 127],
-                                                 (long long)k_even_signs[(aux[1] >> 14) & 127],
-                                                 (long long)k_even_signs[(aux[1] >> 7) & 127],
-                                                 (long long)k_even_signs[aux[1] & 127]);
-            const __m256i sb = _mm256_set_epi64x((long long)k_even_signs[(aux[3] >> 21) & 127],
-                                                 (long long)k_even_signs[(aux[3] >> 14) & 127],
-                                                 (long long)k_even_signs[(aux[3] >> 7) & 127],
-                                                 (long long)k_even_signs[aux[3] & 127]);
+            const __m256i sa = _mm256_set_epi64x((long long)tn_iq_even_signs[(aux[1] >> 21) & 127],
+                                                 (long long)tn_iq_even_signs[(aux[1] >> 14) & 127],
+                                                 (long long)tn_iq_even_signs[(aux[1] >> 7) & 127],
+                                                 (long long)tn_iq_even_signs[aux[1] & 127]);
+            const __m256i sb = _mm256_set_epi64x((long long)tn_iq_even_signs[(aux[3] >> 21) & 127],
+                                                 (long long)tn_iq_even_signs[(aux[3] >> 14) & 127],
+                                                 (long long)tn_iq_even_signs[(aux[3] >> 7) & 127],
+                                                 (long long)tn_iq_even_signs[aux[3] & 127]);
             const __m256i da = _mm256_maddubs_epi16(ga, _mm256_sign_epi8(q8a, sa));
             const __m256i db = _mm256_maddubs_epi16(gb, _mm256_sign_epi8(q8b, sb));
             s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(da, _mm256_set1_epi16((short)(2 * (aux[1] >> 28) + 1))));
@@ -261,14 +265,14 @@ IQ2_MULTI_INLINE void iq2xxs_multi4(const uint8_t *row, const TnQ8KActBlock *con
                                                  (long long)tn_iq2xxs_grid[i8[10]],
                                                  (long long)tn_iq2xxs_grid[i8[9]],
                                                  (long long)tn_iq2xxs_grid[i8[8]]);
-            const __m256i sa = _mm256_set_epi64x((long long)k_even_signs[(aux[1] >> 21) & 127],
-                                                 (long long)k_even_signs[(aux[1] >> 14) & 127],
-                                                 (long long)k_even_signs[(aux[1] >> 7) & 127],
-                                                 (long long)k_even_signs[aux[1] & 127]);
-            const __m256i sb = _mm256_set_epi64x((long long)k_even_signs[(aux[3] >> 21) & 127],
-                                                 (long long)k_even_signs[(aux[3] >> 14) & 127],
-                                                 (long long)k_even_signs[(aux[3] >> 7) & 127],
-                                                 (long long)k_even_signs[aux[3] & 127]);
+            const __m256i sa = _mm256_set_epi64x((long long)tn_iq_even_signs[(aux[1] >> 21) & 127],
+                                                 (long long)tn_iq_even_signs[(aux[1] >> 14) & 127],
+                                                 (long long)tn_iq_even_signs[(aux[1] >> 7) & 127],
+                                                 (long long)tn_iq_even_signs[aux[1] & 127]);
+            const __m256i sb = _mm256_set_epi64x((long long)tn_iq_even_signs[(aux[3] >> 21) & 127],
+                                                 (long long)tn_iq_even_signs[(aux[3] >> 14) & 127],
+                                                 (long long)tn_iq_even_signs[(aux[3] >> 7) & 127],
+                                                 (long long)tn_iq_even_signs[aux[3] & 127]);
             const __m256i la = _mm256_set1_epi16((short)(2 * (aux[1] >> 28) + 1));
             const __m256i lb = _mm256_set1_epi16((short)(2 * (aux[3] >> 28) + 1));
             for (int t = 0; t < nt; t++) {

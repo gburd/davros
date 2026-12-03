@@ -2431,6 +2431,19 @@ static TernaryError load_proj_typed(const GGUFHeader *hdr, GGUFWeightStore *stor
     return tensor_typed(t, d_rows, n_inner, store, out, type_out);
 }
 
+/* The WEIGHT_TYPE_* a GGUF IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S or IQ1_M projection runs as
+ * (zero-copy, math/matmul_iq23.h), or -1 for another type. */
+static int iq23_weight_type(int gguf_type) {
+    switch (gguf_type) {
+    case GGUF_TYPE_IQ2_XS:  return WEIGHT_TYPE_IQ2XS;
+    case GGUF_TYPE_IQ2_S:   return WEIGHT_TYPE_IQ2S;
+    case GGUF_TYPE_IQ3_XXS: return WEIGHT_TYPE_IQ3XXS;
+    case GGUF_TYPE_IQ3_S:   return WEIGHT_TYPE_IQ3S;
+    case GGUF_TYPE_IQ1_M:   return WEIGHT_TYPE_IQ1M;
+    default:                return -1;
+    }
+}
+
 /* t's d_rows rows of n_inner weights, zero-copy in a type a dense kernel
  * runs (WEIGHT_TYPE_*), or decoded to F32 into the store. The shape is the
  * caller's to check. */
@@ -2459,6 +2472,9 @@ static TernaryError tensor_typed(const GGUFTensor *t, int d_rows, int n_inner,
     } else if (t->type == GGUF_TYPE_IQ4_NL && l_ok) {
         *out = (tn_i8 *)t->data;
         *type_out = WEIGHT_TYPE_IQ4NL;
+    } else if (iq23_weight_type(t->type) >= 0 && k_ok) {
+        *out = (tn_i8 *)t->data;
+        *type_out = iq23_weight_type(t->type);
     }
     else {
         float *f = tensor_to_f32(t, n, store);
@@ -4694,6 +4710,11 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
                       : _t->type == GGUF_TYPE_Q3_K ? WEIGHT_TYPE_Q3K        \
                       : _t->type == GGUF_TYPE_IQ4_XS ? WEIGHT_TYPE_IQ4XS    \
                       : WEIGHT_TYPE_Q2K;                                    \
+    } else if (iq23_weight_type(_t->type) >= 0 && (size_t)(n_inner) % 256 == 0) { \
+        /* Zero-copy IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ1_M (math/matmul_iq23.c), \
+         * 2026-12-03; these were dequantized to F32. */                     \
+        (field)[l] = (tn_i8 *)_t->data;                                    \
+        (type_out)[l] = iq23_weight_type(_t->type);                          \
     } else if (_t->type == GGUF_TYPE_Q6_K && (size_t)(n_inner) % 256 == 0) { \
         /* Zero-copy Q6_K, fused kernel (matmul_q6k.c) — 2026-10-18 */      \
         (field)[l] = (tn_i8 *)_t->data;                                    \

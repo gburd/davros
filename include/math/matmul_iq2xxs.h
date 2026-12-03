@@ -26,6 +26,11 @@
 
 #define TN_IQ2XXS_BYTES 66
 
+/* A 7-bit sign index (IQ2_XXS, IQ2_XS, IQ3_XXS) as eight +1/-1 bytes, byte j for weight j:
+ * bit j of the index, or the parity of the index for j = 7, selects -1 (llama.cpp's
+ * keven_signs_q2xs). For _mm256_sign_epi8 on the activations. */
+extern const uint64_t tn_iq_even_signs[128];
+
 /* IQ1_S (2026-12-03, for MoE experts: MiniMax-M2's small quants, row
  * 5-106): 50 bytes a 256-weight super-block, an fp16 d, 32 grid-index low
  * bytes and 8 u16 qh (per 32-weight sub-block: bits 3l..3l+2 the high bits

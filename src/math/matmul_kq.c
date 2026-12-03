@@ -27,6 +27,7 @@
  */
 
 #include "math/matmul_kq.h"
+#include "math/matmul_iq23.h"
 #include "core/f16.h"
 #include "core/gguf_reader.h"
 #include "core/platform.h"
@@ -326,71 +327,11 @@ float tn_dot_iq4xs_row_q8k(const uint8_t *row, const TnQ8KActBlock *acts, int n_
     float dot = 0.0f;
     for (int b = 0; b < n_blocks; b++) {
         const uint8_t *blk = row + (size_t)b * TN_IQ4XS_BYTES;
-        dot += acts[b].d * kq_f16(blk) * (float)iq4xs_block_dot(blk, acts[b].qs);
+        /* Two statements, never fused: tn_iq23_unit's prompt tiles take these steps. */
+        const float p = (kq_f16(blk) * acts[b].d) * (float)iq4xs_block_dot(blk, acts[b].qs);
+        dot += p;
     }
     return dot;
-}
-
-/* Tokens per decode in the multi-token IQ4_XS dot. */
-#define IQ4XS_MT 4
-
-/* One IQ4_XS row against nt <= IQ4XS_MT tokens (token t's blocks at
- * acts[t * stride]), each block's values decoded once for all of them; each
- * out[t] has tn_dot_iq4xs_row_q8k's bits (the same exact int32 block sums,
- * then the same float step per block, in order). */
-static void iq4xs_row_multi(const uint8_t *row, const TnQ8KActBlock *acts, size_t stride, int nb,
-                            int nt, float *out, size_t out_stride) {
-    float dot[IQ4XS_MT] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    for (int b = 0; b < nb; b++) {
-        const uint8_t *blk = row + (size_t)b * TN_IQ4XS_BYTES;
-        int32_t isum[IQ4XS_MT] = { 0, 0, 0, 0 };
-#if TN_HAS_AVX2
-        const uint8_t *qs = blk + 8;
-        const __m128i tab = _mm_loadu_si128((const __m128i *)kq_iq4nl), m4 = _mm_set1_epi8(0x0F);
-        __m256i acc[IQ4XS_MT];
-        for (int t = 0; t < nt; t++) acc[t] = _mm256_setzero_si256();
-        for (int ib = 0; ib < 8; ib++) {
-            const __m128i q = _mm_loadu_si128((const __m128i *)(qs + 16 * ib));
-            const __m256i v = _mm256_set_m128i(
-                _mm_shuffle_epi8(tab, _mm_and_si128(_mm_srli_epi16(q, 4), m4)),
-                _mm_shuffle_epi8(tab, _mm_and_si128(q, m4)));
-            const __m256i av = _mm256_sign_epi8(v, v), ls = _mm256_set1_epi32(iq4xs_scale(blk, ib));
-            for (int t = 0; t < nt; t++) {
-                const __m256i a = _mm256_loadu_si256(
-                    (const __m256i *)(acts[(size_t)t * stride + b].qs + 32 * ib));
-                const __m256i p16 = _mm256_maddubs_epi16(av, _mm256_sign_epi8(a, v));
-                const __m256i p32 = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
-                acc[t] = _mm256_add_epi32(acc[t], _mm256_mullo_epi32(p32, ls));
-            }
-        }
-        for (int t = 0; t < nt; t++) isum[t] = kq_hsum_i32(acc[t]);
-#elif TN_HAS_NEON
-        const uint8_t *qs = blk + 8;
-        const int8x16_t tab = vld1q_s8(kq_iq4nl);
-        const uint8x16_t m4 = vdupq_n_u8(0x0F);
-        int32x4_t acc[IQ4XS_MT];
-        for (int t = 0; t < nt; t++) acc[t] = vdupq_n_s32(0);
-        for (int ib = 0; ib < 8; ib++) {
-            const uint8x16_t q = vld1q_u8(qs + 16 * ib);
-            const int8x16_t lo = vqtbl1q_s8(tab, vandq_u8(q, m4));
-            const int8x16_t hi = vqtbl1q_s8(tab, vshrq_n_u8(q, 4));
-            const int ls = iq4xs_scale(blk, ib);
-            for (int t = 0; t < nt; t++) {
-                const int8_t *a = acts[(size_t)t * stride + b].qs + 32 * ib;
-                int32x4_t d = tn_neon_dot_s8(vdupq_n_s32(0), lo, vld1q_s8(a));
-                d = tn_neon_dot_s8(d, hi, vld1q_s8(a + 16));
-                acc[t] = vmlaq_n_s32(acc[t], d, ls);
-            }
-        }
-        for (int t = 0; t < nt; t++) isum[t] = vaddvq_s32(acc[t]);
-#else
-        for (int t = 0; t < nt; t++)
-            isum[t] = iq4xs_block_dot(blk, acts[(size_t)t * stride + b].qs);
-#endif
-        const float dw = kq_f16(blk);
-        for (int t = 0; t < nt; t++) dot[t] += acts[(size_t)t * stride + b].d * dw * (float)isum[t];
-    }
-    for (int t = 0; t < nt; t++) out[(size_t)t * out_stride] = dot[t];
 }
 
 /* ── Multi-token GEMM over the thread pool ───────────────────────────────── */
@@ -401,40 +342,79 @@ typedef struct {
     const TnQ8KActBlock *acts;    /* [n_tokens][n_blocks] */
     size_t row_bytes;
     int n_blocks, d, n_tokens, type;
+    uint8_t *scratch;             /* IQ units: one scratch_bytes slice per participant */
+    size_t scratch_bytes;
 } KqTokensArgs;
 
 /* shortcut: Q5_K, Q3_K and Q2_K run one row dot per (row, token), the row
- * re-decoded for each token; a shared-decode multi form (as IQ4_XS, Q4_K
- * and Q6_K have) when these types carry prefill-heavy load. */
+ * re-decoded for each token; a shared-decode form (as the IQ types, Q4_K and
+ * Q6_K have) when these types carry prefill-heavy load. */
+static float kq_row_dot(int type, const uint8_t *row, const TnQ8KActBlock *at, int nb) {
+    switch (type) {
+    case GGUF_TYPE_Q5_K: return tn_dot_q5k_row_q8k(row, at, nb);
+    case GGUF_TYPE_Q3_K: return tn_dot_q3k_row_q8k(row, at, nb);
+    case GGUF_TYPE_Q2_K: return tn_dot_q2k_row_q8k(row, at, nb);
+    case GGUF_TYPE_IQ4_XS: return tn_dot_iq4xs_row_q8k(row, at, nb);
+    case GGUF_TYPE_IQ2_XS: return tn_dot_iq2xs_q8k(row, at, nb);
+    case GGUF_TYPE_IQ2_S: return tn_dot_iq2s_q8k(row, at, nb);
+    case GGUF_TYPE_IQ3_XXS: return tn_dot_iq3xxs_q8k(row, at, nb);
+    case GGUF_TYPE_IQ3_S: return tn_dot_iq3s_q8k(row, at, nb);
+    default: return tn_dot_iq1m_q8k(row, at, nb);
+    }
+}
+
 static void kq_tokens_task(void *arg, int thread_id, int start, int end) {
     (void)thread_id;
     const KqTokensArgs *a = (const KqTokensArgs *)arg;
     for (int r = start; r < end; r++) {
         const uint8_t *row = a->w + (size_t)r * a->row_bytes;
-        if (a->type == GGUF_TYPE_IQ4_XS) {
-            for (int t0 = 0; t0 < a->n_tokens; t0 += IQ4XS_MT) {
-                const int nt = a->n_tokens - t0 < IQ4XS_MT ? a->n_tokens - t0 : IQ4XS_MT;
-                iq4xs_row_multi(row, a->acts + (size_t)t0 * a->n_blocks, (size_t)a->n_blocks,
-                                a->n_blocks, nt, a->out + (size_t)t0 * a->d + r, (size_t)a->d);
-            }
-            continue;
-        }
-        for (int t = 0; t < a->n_tokens; t++) {
-            const TnQ8KActBlock *at = a->acts + (size_t)t * a->n_blocks;
-            float v;
-            switch (a->type) {
-            case GGUF_TYPE_Q5_K: v = tn_dot_q5k_row_q8k(row, at, a->n_blocks); break;
-            case GGUF_TYPE_Q3_K: v = tn_dot_q3k_row_q8k(row, at, a->n_blocks); break;
-            case GGUF_TYPE_IQ4_XS: v = tn_dot_iq4xs_row_q8k(row, at, a->n_blocks); break;
-            default:             v = tn_dot_q2k_row_q8k(row, at, a->n_blocks); break;
-            }
-            a->out[(size_t)t * a->d + r] = v;
-        }
+        for (int t = 0; t < a->n_tokens; t++)
+            a->out[(size_t)t * a->d + r] =
+                kq_row_dot(a->type, row, a->acts + (size_t)t * a->n_blocks, a->n_blocks);
     }
 }
 
-/* The tokens quantized to Q8K, one buffer per dispatching thread. */
+/* The IQ types' prompt GEMM: units of TN_IQ23_UNIT_ROWS rows x every token, each decoded
+ * once into this participant's scratch (tn_iq23_unit). */
+static void kq_iq_unit_task(void *arg, int thread_id, int start, int end) {
+    const KqTokensArgs *a = (const KqTokensArgs *)arg;
+    void *scratch = a->scratch + (size_t)thread_id * a->scratch_bytes;
+    for (int u = start; u < end; u++) {
+        const int r0 = u * TN_IQ23_UNIT_ROWS;
+        const int nr = a->d - r0 < TN_IQ23_UNIT_ROWS ? a->d - r0 : TN_IQ23_UNIT_ROWS;
+        tn_iq23_unit(a->type, a->w + (size_t)r0 * a->row_bytes, a->row_bytes, nr, a->acts,
+                     a->n_blocks, a->n_tokens, a->out + r0, (size_t)a->d, scratch);
+    }
+}
+
+/* Tokens from which the IQ types run on decoded units (below, the row dots per token cost
+ * less than a unit's decode). */
+#define KQ_IQ_UNIT_MIN_TOKENS 2
+
+static int kq_is_iq(int type) {
+    return type == GGUF_TYPE_IQ4_XS || type == GGUF_TYPE_IQ2_XS || type == GGUF_TYPE_IQ2_S ||
+           type == GGUF_TYPE_IQ3_XXS || type == GGUF_TYPE_IQ3_S || type == GGUF_TYPE_IQ1_M;
+}
+
+/* The tokens quantized to Q8K, and the IQ units' scratch, per dispatching thread. */
 static TN_THREAD_LOCAL TnThreadBuf s_kq_acts;
+static TN_THREAD_LOCAL TnThreadBuf s_kq_unit;
+
+/* The IQ unit run of a GEMM, or 0 when it does not apply (too few tokens, no scratch: the
+ * row dots run). */
+static int kq_iq_unit_run(KqTokensArgs *a, ThreadPool *tp) {
+    if (!kq_is_iq(a->type) || a->n_tokens < KQ_IQ_UNIT_MIN_TOKENS) return 0;
+    const int parts = tp && tp->num_threads > 1 ? tp->num_threads : 1;
+    size_t bytes;
+    a->scratch_bytes = (tn_iq23_unit_scratch_bytes(a->n_blocks) + 63) & ~(size_t)63;
+    if (tn_size_mul_overflow((size_t)parts, a->scratch_bytes, &bytes)) return 0;
+    a->scratch = (uint8_t *)tn_thread_buf(&s_kq_unit, bytes);
+    if (!a->scratch) return 0;
+    const int units = (a->d + TN_IQ23_UNIT_ROWS - 1) / TN_IQ23_UNIT_ROWS;
+    if (tp) threadpool_dispatch_chunked(tp, kq_iq_unit_task, a, units, 1);
+    else    kq_iq_unit_task(a, 0, 0, units);
+    return 1;
+}
 
 int parallel_matmul_kq_tokens(float *out, const float *x, const uint8_t *w, int gguf_type,
                               int n, int d, int n_tokens, ThreadPool *tp) {
@@ -444,6 +424,11 @@ int parallel_matmul_kq_tokens(float *out, const float *x, const uint8_t *w, int 
     case GGUF_TYPE_Q3_K: blk = TN_Q3K_BYTES; break;
     case GGUF_TYPE_Q2_K: blk = TN_Q2K_BYTES; break;
     case GGUF_TYPE_IQ4_XS: blk = TN_IQ4XS_BYTES; break;
+    case GGUF_TYPE_IQ2_XS: blk = TN_IQ2XS_BYTES; break;
+    case GGUF_TYPE_IQ2_S: blk = TN_IQ2S_BYTES; break;
+    case GGUF_TYPE_IQ3_XXS: blk = TN_IQ3XXS_BYTES; break;
+    case GGUF_TYPE_IQ3_S: blk = TN_IQ3S_BYTES; break;
+    case GGUF_TYPE_IQ1_M: blk = TN_IQ1M_BYTES; break;
     default: return -1;
     }
     if (n <= 0 || n % 256 != 0 || d <= 0 || n_tokens <= 0) return -1;
@@ -454,7 +439,8 @@ int parallel_matmul_kq_tokens(float *out, const float *x, const uint8_t *w, int 
     if (!acts) return -1;
     for (int t = 0; t < n_tokens; t++)
         tn_quantize_q8k(acts + (size_t)t * nb, x + (size_t)t * n, nb);
-    KqTokensArgs a = { out, w, acts, (size_t)nb * blk, nb, d, n_tokens, gguf_type };
+    KqTokensArgs a = { out, w, acts, (size_t)nb * blk, nb, d, n_tokens, gguf_type, NULL, 0 };
+    if (kq_iq_unit_run(&a, tp)) return 0;
     if (tp) threadpool_dispatch(tp, kq_tokens_task, &a, d);
     else    kq_tokens_task(&a, 0, 0, d);
     return 0;

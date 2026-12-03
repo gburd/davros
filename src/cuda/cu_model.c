@@ -922,6 +922,11 @@ static size_t tp_row_bytes(int t, int n) {
     case WEIGHT_TYPE_Q2K: return e / 256 * 84;
     case WEIGHT_TYPE_IQ4XS: return e / 256 * 136;
     case WEIGHT_TYPE_IQ4NL: return e / 32 * 18;
+    case WEIGHT_TYPE_IQ2XS: return e / 256 * 74;
+    case WEIGHT_TYPE_IQ2S: return e / 256 * 82;
+    case WEIGHT_TYPE_IQ3XXS: return e / 256 * 98;
+    case WEIGHT_TYPE_IQ3S: return e / 256 * 110;
+    case WEIGHT_TYPE_IQ1M: return e / 256 * 56;
     default: return 0;
     }
 }
@@ -935,7 +940,8 @@ static int tp_block(int t) {
     case WEIGHT_TYPE_Q8_0: case WEIGHT_TYPE_Q4_0: case WEIGHT_TYPE_Q4_1: case WEIGHT_TYPE_Q5_0:
     case WEIGHT_TYPE_Q5_1: case WEIGHT_TYPE_IQ4NL: return 32;
     case WEIGHT_TYPE_Q4K: case WEIGHT_TYPE_Q5K: case WEIGHT_TYPE_Q6K: case WEIGHT_TYPE_Q3K:
-    case WEIGHT_TYPE_Q2K: case WEIGHT_TYPE_IQ4XS: return 256;
+    case WEIGHT_TYPE_Q2K: case WEIGHT_TYPE_IQ4XS: case WEIGHT_TYPE_IQ2XS: case WEIGHT_TYPE_IQ2S:
+    case WEIGHT_TYPE_IQ3XXS: case WEIGHT_TYPE_IQ3S: case WEIGHT_TYPE_IQ1M: return 256;
     default: return 0;
     }
 }
@@ -949,6 +955,11 @@ static int tp_gguf_type(int t) {
     case WEIGHT_TYPE_Q2K: return GGUF_TYPE_Q2_K;
     case WEIGHT_TYPE_IQ4XS: return GGUF_TYPE_IQ4_XS;
     case WEIGHT_TYPE_IQ4NL: return GGUF_TYPE_IQ4_NL;
+    case WEIGHT_TYPE_IQ2XS: return GGUF_TYPE_IQ2_XS;
+    case WEIGHT_TYPE_IQ2S: return GGUF_TYPE_IQ2_S;
+    case WEIGHT_TYPE_IQ3XXS: return GGUF_TYPE_IQ3_XXS;
+    case WEIGHT_TYPE_IQ3S: return GGUF_TYPE_IQ3_S;
+    case WEIGHT_TYPE_IQ1M: return GGUF_TYPE_IQ1_M;
     default: return -1;
     }
 }

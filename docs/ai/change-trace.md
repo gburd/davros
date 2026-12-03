@@ -90,6 +90,35 @@
   (vkhang probe, arnold, 2026-12-04), and Vulkan offers no status to read there. After a reset
   ANV leaves the device lost, so every later step fails until the server restarts; a retryable
   503 and device recovery are a separate row.
+
+### 2026-12-04: IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ1_M on native CPU kernels; IQ prompt tiles (wip/w8-cpuk3, ROADMAP 5.15 part 2 of 5-95, row 5-120)
+
+- What: `WEIGHT_TYPE_IQ2XS` (21), `IQ2S` (22), `IQ3XXS` (23), `IQ3S` (24), `IQ1M` (25),
+  zero-copy from the mapping. `math/matmul_iq23.c`: per type llama.cpp's
+  ggml_vec_dot_<type>_q8_K on Q8K activations: each super-block decoded once (`IqBlock`:
+  256 signed bytes, a scale per 16 weights; IQ1_M's delta folded in as 8 g + s and its 1/8
+  into the row constant), an exact int32 block sum, a fixed unfused float step per block,
+  the row times the type's constant. IQ4_XS decodes into the same block. Prompts
+  (`tn_iq23_unit`, from 2 tokens, through `parallel_matmul_kq_tokens`) decode 16 rows once
+  and run register tiles over them: AVX-512 VNNI (16 rows in the lanes, vpdpbusd on +128
+  weights, the -128 bias from Q8K's bsums), else a 2 x 4 tile on AVX2 or NEON; the C path
+  takes the row dots. Every form gives the row dot's bits. IQ4_NL prompts (q8_0_act.c)
+  decode 16-row panels to Q8_0 and run the Q8_0 tiles (AMX, VNNI, AVX2, NEON lane, i8mm).
+  The grids are exported from core/gguf_quant.c. Loader (`tensor_typed`, `LOAD_PROJ_T`, via
+  `iq23_weight_type`), row bytes, fit_measure, MoE experts (moe_experts.c), and the device
+  modules' Q8_0 conversion at upload (to_q8_0.h, vk_model.c, cu_model.c's TP slicing).
+- Why: ROADMAP 5.15 "native kernels for the IQ types": these loaded as F32 copies (4-8x);
+  review w8-cpuk-3 F5: IQ4_XS and IQ4_NL prompts ran 34-61% slower than the F32 copy.
+- Not covered: RVV forms (C there); an AMX form of the Q8K unit (the VNNI unit runs on AMX
+  CPUs); DAVROS_IQ_VNNI=0 turns the VNNI unit off for an A/B.
+- Affected: include/core/weights.h, include/core/gguf_quant.h, include/math/matmul_iq23.h,
+  include/math/matmul_kq.h, include/math/kernel_copies.h,
+  include/transformer/dense_matmul_dispatch.h, include/backend/to_q8_0.h,
+  src/math/matmul_iq23.c, src/math/matmul_kq.c, src/math/kernel_dispatch.c,
+  src/math/q8_0_act.c, src/core/gguf_quant.c, src/core/gguf_loader.c, src/gpu/vk_model.c,
+  src/cuda/cu_model.c, src/quant/fit_measure.c, src/transformer/moe_experts.c, Makefile,
+  CMakeLists.txt, tests/test_kq_matmul.c, tests/test_moe_experts.c.
+
 ### 2026-12-04: device encoders give a coalesced request its bits alone (wip/w8-vk8-encfix, row 3-54)
 
 - What: `include/backend/enc_blocks.h`'s `dv_enc_blocks()` cuts a device encoder step's

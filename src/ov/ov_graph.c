@@ -154,22 +154,10 @@ static int gguf_of(int t) {
     }
 }
 
-/* Bytes of one row of K elements of GGUF type q. */
+/* Bytes of one row of K elements of GGUF type q, as the file's block table
+ * sizes it; 0 for a type gguf_dequant() does not decode. */
 static size_t row_bytes(int q, int64_t K) {
-    switch (q) {
-    case GGUF_TYPE_F32:  return (size_t)K * 4;
-    case GGUF_TYPE_F16:  case GGUF_TYPE_BF16: return (size_t)K * 2;
-    case GGUF_TYPE_Q4_0: return (size_t)K / 32 * 18;
-    case GGUF_TYPE_Q4_1: return (size_t)K / 32 * 20;
-    case GGUF_TYPE_Q5_0: return (size_t)K / 32 * 22;
-    case GGUF_TYPE_Q5_1: return (size_t)K / 32 * 24;
-    case GGUF_TYPE_Q2_K: return (size_t)K / 256 * 84;
-    case GGUF_TYPE_Q3_K: return (size_t)K / 256 * 110;
-    case GGUF_TYPE_Q4_K: return (size_t)K / 256 * 144;
-    case GGUF_TYPE_Q5_K: return (size_t)K / 256 * 176;
-    case GGUF_TYPE_Q6_K: return (size_t)K / 256 * 210;
-    default: return 0;
-    }
+    return q < 0 ? 0 : gguf_row_bytes((GGUFType)q, (size_t)K);
 }
 
 /* Any other type: dequantized row by row, then i8 blocks of 32 with an f16
@@ -351,10 +339,14 @@ const char *ov_graph_supported(const Config *cfg, const TransformerWeights *w, c
             return "sub-norms or post-norms";
         const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                            w->w1_type[l], w->w2_type[l], w->w3_type[l] };
-        for (int i = 0; i < 7; i++)
+        /* Each projection's row width, as layer() builds it: the down
+         * projection's rows are hidden_dim wide, the rest dim. */
+        for (int i = 0; i < 7; i++) {
+            const int64_t K = i == 5 ? cfg->hidden_dim : cfg->dim;
             if (t[i] != WEIGHT_TYPE_Q8_0 && t[i] != WEIGHT_TYPE_Q8_0_R16 &&
-                t[i] != WEIGHT_TYPE_Q4_0 && gguf_of(t[i]) < 0)
+                t[i] != WEIGHT_TYPE_Q4_0 && row_bytes(gguf_of(t[i]), K) == 0)
                 return "a projection type the graph does not read (trellis, Q2_0)";
+        }
     }
     return NULL;
 }

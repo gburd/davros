@@ -175,7 +175,8 @@ CXX_SRCS := $(shell find src -name '*.cpp' 2>/dev/null)
 KERNEL_TUS := math/matmul_q4k math/matmul_q4k_x8 math/matmul_q2k math/matmul_q8_0 \
               math/matmul_q5_0 math/matmul_q5_1 math/matmul_q2_0 math/matmul_f16 \
               math/quantize_i8 math/parallel_matmul math/matmul_q6k math/q8_0_act \
-              math/matmul_nvfp4 math/matmul_iq2xxs math/matmul_kq math/matmul_trellis \
+              math/matmul_nvfp4 math/matmul_iq2xxs math/matmul_iq23 math/matmul_kq \
+              math/matmul_trellis \
               quant/rht quant/trellis_enc quant/trellis_ldlq
 KERNEL_OBJS := $(addprefix build/,$(addsuffix .o,$(KERNEL_TUS)))
 # KERNEL_COPIES=1 (set by `make dist` on x86-64 and Linux AArch64): three
@@ -640,10 +641,11 @@ build/math/simd_dispatch.o: src/math/simd_dispatch.c
 # files): no a*b+c fused into an FMA, which -march=native would allow.
 # The trellis encoder and decoder must too: the encoder matches
 # LookAtMyQuant's Viterbi and LDLQ bit for bit, and the decoder gives a row
-# the same bits at any batch size (speculation and --parallel rely on it).
+# the same bits at any batch size (speculation and --parallel rely on it), as
+# the IQ and K-quant prompt units (matmul_iq23, matmul_kq) must.
 # -std=c99 already forbids contraction in gcc; -std=gnu99 (CMake) does not.
 NO_FMA_CONTRACT_TUS := math/matmul_trellis quant/rht quant/trellis_enc quant/trellis_ldlq \
-                       quant/trellis quant/trellis_hessian
+                       quant/trellis quant/trellis_hessian math/matmul_iq23 math/matmul_kq
 build/quant/trellis.o build/quant/trellis_hessian.o: CFLAGS += -ffp-contract=off
 build/quant/kquant.o: src/quant/kquant.c
 	@mkdir -p $(dir $@)
@@ -699,6 +701,14 @@ build/tests/test_simd_vnni: tests/test_simd_vnni.c $(LIB_OBJS) $(XTC_LIB)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_DEBUG) $(SIMD_TEST_FLAGS) -MF $@.d -c -o $@.o $<
 	$(CXX) $(filter-out -std=% -MMD -MP,$(CFLAGS_DEBUG)) $(SIMD_TEST_FLAGS) -o $@ $@.o $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS)
+
+# The OpenVINO module's graph builder needs no OpenVINO runtime: the test
+# links its two sources into the test alone (the module is a CMake build).
+OV_GRAPH_OBJS := build/ov/ov_graph.o build/ov/ov_ir.o
+build/tests/test_ov_graph: tests/test_ov_graph.c $(LIB_OBJS) $(XTC_LIB) $(OV_GRAPH_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS_DEBUG) -MF $@.d -c -o $@.o $<
+	$(CXX) $(filter-out -std=% -MMD -MP,$(CFLAGS_DEBUG)) -o $@ $@.o $(LIB_OBJS) $(OV_GRAPH_OBJS) $(LDFLAGS_XTC) $(LDFLAGS)
 
 # When the library objects are a sanitizer build (last variant was `debug`),
 # links that don't use CFLAGS_DEBUG still need the ASan/UBSan runtime.
