@@ -70,7 +70,8 @@ typedef struct {
 /* Types whose dots take Q8K activations (256-element blocks). */
 static int is_kquant(int type) {
     return type == GGUF_TYPE_Q4_K || type == GGUF_TYPE_Q6_K || type == GGUF_TYPE_IQ2_XXS ||
-           type == GGUF_TYPE_Q5_K || type == GGUF_TYPE_Q3_K || type == GGUF_TYPE_Q2_K;
+           type == GGUF_TYPE_Q5_K || type == GGUF_TYPE_Q3_K || type == GGUF_TYPE_Q2_K ||
+           type == GGUF_TYPE_IQ4_XS;
 }
 
 /* Weights kept in a float format (a high-precision source, as --fit and
@@ -91,6 +92,8 @@ static size_t row_bytes(int type, int n_inner) {
     case GGUF_TYPE_Q5_K: return (size_t)(n_inner / 256) * TN_Q5K_BYTES;
     case GGUF_TYPE_Q3_K: return (size_t)(n_inner / 256) * TN_Q3K_BYTES;
     case GGUF_TYPE_Q2_K: return (size_t)(n_inner / 256) * TN_Q2K_BYTES;
+    case GGUF_TYPE_IQ4_XS: return (size_t)(n_inner / 256) * TN_IQ4XS_BYTES;
+    case GGUF_TYPE_IQ4_NL: return (size_t)(n_inner / 32) * 18;
     case GGUF_TYPE_Q5_0: return (size_t)(n_inner / 32) * 22;
     case GGUF_TYPE_Q5_1: return (size_t)(n_inner / 32) * 24;
     case GGUF_TYPE_Q8_0: return (size_t)(n_inner / 32) * 34;
@@ -111,7 +114,7 @@ int moe_experts_type_ok(int type, int n_inner) {
     if (is_float(type)) return 1;
     if (is_kquant(type)) return n_inner % 256 == 0;
     if (type == GGUF_TYPE_Q5_0 || type == GGUF_TYPE_Q5_1 || type == GGUF_TYPE_Q8_0 ||
-        type == GGUF_TYPE_MXFP4)
+        type == GGUF_TYPE_MXFP4 || type == GGUF_TYPE_IQ4_NL)
         return n_inner % 32 == 0;
     return 0;
 }
@@ -147,6 +150,10 @@ static inline float rowdot(int type, const uint8_t *row, const void *acts,
     case GGUF_TYPE_Q5_K: return tn_dot_q5k_row_q8k(row, (const TnQ8KActBlock *)acts, n_inner / 256);
     case GGUF_TYPE_Q3_K: return tn_dot_q3k_row_q8k(row, (const TnQ8KActBlock *)acts, n_inner / 256);
     case GGUF_TYPE_Q2_K: return tn_dot_q2k_row_q8k(row, (const TnQ8KActBlock *)acts, n_inner / 256);
+    case GGUF_TYPE_IQ4_XS:
+        return tn_dot_iq4xs_row_q8k(row, (const TnQ8KActBlock *)acts, n_inner / 256);
+    case GGUF_TYPE_IQ4_NL:
+        return tn_dot_iq4nl_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32);
     case GGUF_TYPE_Q5_0: return tn_dot_q5_0_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32, vq8);
     case GGUF_TYPE_Q5_1: return tn_dot_q5_1_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32, vq8);
     case GGUF_TYPE_Q8_0: return tn_dot_q8_0_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32, vq8);

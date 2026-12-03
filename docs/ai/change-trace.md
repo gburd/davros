@@ -1033,6 +1033,32 @@
   src/transformer/attention.c, Makefile, CMakeLists.txt, tests/test_batched_matmul.c,
   tests/test_forward_batch.c.
 
+### 2026-12-02: IQ4_XS and IQ4_NL on native CPU kernels (wip/w8-cpuk, ROADMAP 5.15, part 1 of 5-95)
+
+- What: `WEIGHT_TYPE_IQ4XS` (19) and `WEIGHT_TYPE_IQ4NL` (20), zero-copy from the mapping.
+  IQ4_XS: `tn_dot_iq4xs_row_q8k` (math/matmul_kq.c) on Q8K activations, kvalues_iq4nl looked
+  up by pshufb (AVX2) or tbl (NEON), the exact int32 sum per sub-block times (6-bit scale - 32),
+  `dot += da * d * isum` per block; `iq4xs_row_multi` decodes a row once for 4 prompt tokens.
+  IQ4_NL: `tn_dot_iq4nl_q8_0` (math/q8_0_act.c), block-exact on the Q8_0-activation path
+  (`fmaf(dw * da, isum, acc)`), on the q8a single and tokens paths. Both: loader (LOAD_PROJ_T,
+  tensor_typed), dense dispatch, `tn_dense_row_bytes`, fit_measure, MoE experts (moe_experts.c
+  rowdot, row bytes, type check), and the device modules' Q8_0 conversion at upload
+  (backend/to_q8_0.h `dv_q8_0_source_type`/`dv_to_q8_0`, vk_model.c `vk_q8_0_source_type`/
+  `vk_to_q8_0`) with the host's dequantizers.
+- Why: ROADMAP 5.15 "native kernels for the IQ types": they loaded as F32 copies (4-8x).
+- Measured: c7i 8 threads, SmolLM2-1.7B IQ4_XS, 6 interleaved rounds against 5a1fae53 (the F32
+  copy on the tiled GEMM): tg32 12.45 -> 38.6 tok/s, pp128 178.5 -> 117.1; server RssAnon 6548
+  -> 404 MiB (evidence/iq4e2e3.log, iqrss). llama-server (7d7f028) decodes the file at 45.9.
+  IQ4XS_MT 8 instead of 4: pp 114.8 (no gain; evidence/iq4mt.log).
+- Not covered: IQ3_XXS, IQ3_S, IQ2_XS, IQ2_S, IQ1_S, IQ1_M (still F32 copies; part 2), a prompt
+  tile for IQ4_XS, RVV forms (the plain C path runs there).
+- Affected: include/core/weights.h, include/math/matmul_kq.h, include/math/q8_0_act.h,
+  include/math/kernel_copies.h, include/transformer/dense_matmul_dispatch.h,
+  include/backend/to_q8_0.h, src/math/matmul_kq.c, src/math/q8_0_act.c, src/math/kernel_dispatch.c,
+  src/core/gguf_loader.c, src/gpu/vk_model.c, src/quant/fit_measure.c,
+  src/transformer/moe_experts.c, tests/test_kq_matmul.c, tests/test_q8a_tokens.c,
+  tests/test_moe_experts.c.
+
 ### 2026-12-02: DeepSeek-V2 fused-layout MLA projections in the file's type (wip/w8-cpuk, ROADMAP 5.15)
 
 - What: gguf_loader.c `weights_from_gguf_deepseek2` loads attn_q, attn_kv_a_mqa, attn_kv_b and

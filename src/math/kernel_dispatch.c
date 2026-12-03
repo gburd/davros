@@ -132,6 +132,11 @@ float tn_dot_q5k_row_q8k(const uint8_t *row, const TnQ8KActBlock *acts, int n_bl
     return KCOPY_PICK(tn_dot_q5k_row_q8k)(row, acts, n_blocks);
 }
 
+KCOPY_DECL(tn_dot_iq4xs_row_q8k);
+float tn_dot_iq4xs_row_q8k(const uint8_t *row, const TnQ8KActBlock *acts, int n_blocks) {
+    return KCOPY_PICK(tn_dot_iq4xs_row_q8k)(row, acts, n_blocks);
+}
+
 /* ── matmul_nvfp4 ── */
 KCOPY_DECL(parallel_matmul_nvfp4);
 int parallel_matmul_nvfp4(float *out, const float *x, const uint8_t *w, float scale, int n, int d,
@@ -414,6 +419,11 @@ float tn_dot_q4_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
 KCOPY_DECL(tn_dot_q4_1_q8_0);
 float tn_dot_q4_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int vnni) {
     return KCOPY_PICK(tn_dot_q4_1_q8_0)(row, a, nb, vnni);
+}
+
+KCOPY_DECL(tn_dot_iq4nl_q8_0);
+float tn_dot_iq4nl_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb) {
+    return KCOPY_PICK(tn_dot_iq4nl_q8_0)(row, a, nb);
 }
 
 KCOPY_DECL(tn_dot_q5_0_q8_0);

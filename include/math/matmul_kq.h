@@ -21,14 +21,20 @@
 #define TN_Q5K_BYTES 176
 #define TN_Q3K_BYTES 110
 #define TN_Q2K_BYTES 84
+#define TN_IQ4XS_BYTES 136
+
+/* IQ4_XS (2026-12-02): 256 elements as 8 sub-blocks of 32 4-bit indices
+ * into llama.cpp's kvalues_iq4nl codebook, each sub-block scaled by a
+ * 6-bit (scale - 32), the block by an f16 d. It loaded as an F32 copy. */
 
 /* Row dots: row = n_blocks 256-element blocks of the named type. */
 float tn_dot_q5k_row_q8k(const uint8_t *row, const TnQ8KActBlock *acts, int n_blocks);
 float tn_dot_q3k_row_q8k(const uint8_t *row, const TnQ8KActBlock *acts, int n_blocks);
 float tn_dot_q2k_row_q8k(const uint8_t *row, const TnQ8KActBlock *acts, int n_blocks);
+float tn_dot_iq4xs_row_q8k(const uint8_t *row, const TnQ8KActBlock *acts, int n_blocks);
 
 /* x [n_tokens][n] -> out [n_tokens][d] for a d x n weight of GGUF type
- * gguf_type (GGUF_TYPE_Q5_K, Q3_K or Q2_K; n % 256 == 0).  Each weight row
+ * gguf_type (GGUF_TYPE_Q5_K, Q3_K, Q2_K or IQ4_XS; n % 256 == 0).  Each weight row
  * is read once for all tokens.  Returns 0, or -1 for an unsupported type,
  * a bad shape or OOM (out untouched). */
 int parallel_matmul_kq_tokens(float *out, const float *x, const uint8_t *w, int gguf_type,

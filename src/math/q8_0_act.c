@@ -41,6 +41,7 @@
 #include "math/neon_dot.h"
 
 #define Q4_0_BYTES 18
+#define IQ4_NL_BYTES 18
 #define Q4_1_BYTES 20
 #define Q5_0_BYTES 22
 #define Q5_1_BYTES 24
@@ -456,6 +457,48 @@ float tn_dot_q4_1_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int 
     return sum + mins;
 }
 
+/* ── IQ4_NL (2026-12-02) ─────────────────────────────────────────────────── */
+/* 32 weights a block, an f16 d and 16 bytes of 4-bit indices into
+ * llama.cpp's kvalues_iq4nl (element j the low nibble of byte j, j + 16
+ * the high one). Block-exact, as Q8_0: fmaf(dw * da, isum, acc) per block
+ * with isum the exact int32 dot, so every form gives the same bits. */
+static const int8_t q8a_iq4nl[16] = { -127, -104, -83, -65, -49, -35, -22, -10,
+                                      1,    13,   25,  38,  53,  69,  89,  113 };
+
+float tn_dot_iq4nl_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb) {
+    float acc = 0.0f;
+#if TN_HAS_AVX2
+    const __m128i tab = _mm_loadu_si128((const __m128i *)q8a_iq4nl), m4 = _mm_set1_epi8(0x0F);
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * IQ4_NL_BYTES;
+        const __m128i q = _mm_loadu_si128((const __m128i *)(blk + 2));
+        const __m256i v = _mm256_set_m128i(
+            _mm_shuffle_epi8(tab, _mm_and_si128(_mm_srli_epi16(q, 4), m4)),
+            _mm_shuffle_epi8(tab, _mm_and_si128(q, m4)));
+        const __m256i qa = _mm256_loadu_si256((const __m256i *)a[b].qs);
+        const __m256i p = q8a_dot_us(_mm256_sign_epi8(v, v), _mm256_sign_epi8(qa, v));
+        acc = fmaf(q8a_f16(blk) * a[b].d, (float)q8a_hsum_i32(p), acc);
+    }
+#else
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * IQ4_NL_BYTES;
+#  if TN_HAS_NEON
+        const int8x16_t tab = vld1q_s8(q8a_iq4nl);
+        const uint8x16_t q = vld1q_u8(blk + 2);
+        const int32_t si = q8a_neon_dot32(vqtbl1q_s8(tab, vandq_u8(q, vdupq_n_u8(0x0F))),
+                                          vqtbl1q_s8(tab, vshrq_n_u8(q, 4)), a[b].qs);
+#  else
+        int32_t si = 0;
+        for (int j = 0; j < 16; j++)
+            si += q8a_iq4nl[blk[2 + j] & 0x0F] * a[b].qs[j] +
+                  q8a_iq4nl[blk[2 + j] >> 4] * a[b].qs[j + 16];
+#  endif
+        acc = q8a_fmaf(q8a_f16(blk) * a[b].d, (float)si, acc);
+    }
+#endif
+    return acc;
+}
+
 /* ── Q5_0 ─────────────────────────────────────────────────────────────────── */
 float tn_dot_q5_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int vnni) {
 #if TN_HAS_AVX2
@@ -693,6 +736,7 @@ static void q8a_task(void *arg, int thread_id, int start, int end) {
         switch (a->type) {
         case GGUF_TYPE_Q4_0: v = tn_dot_q4_0_q8_0(row, a->acts, a->n_blocks, a->vnni); break;
         case GGUF_TYPE_Q4_1: v = tn_dot_q4_1_q8_0(row, a->acts, a->n_blocks, a->vnni); break;
+        case GGUF_TYPE_IQ4_NL: v = tn_dot_iq4nl_q8_0(row, a->acts, a->n_blocks); break;
         case GGUF_TYPE_Q5_0: v = tn_dot_q5_0_q8_0(row, a->acts, a->n_blocks, a->vnni); break;
         case GGUF_TYPE_Q5_1: v = tn_dot_q5_1_q8_0(row, a->acts, a->n_blocks, a->vnni); break;
         default:             v = tn_dot_q8_0_q8_0(row, a->acts, a->n_blocks, a->vnni); break;
@@ -710,6 +754,7 @@ int parallel_matmul_q8a(float *out, const float *x, const uint8_t *w,
     switch (gguf_type) {
     case GGUF_TYPE_Q4_0: blk = Q4_0_BYTES; break;
     case GGUF_TYPE_Q4_1: blk = Q4_1_BYTES; break;
+    case GGUF_TYPE_IQ4_NL: blk = IQ4_NL_BYTES; break;
     case GGUF_TYPE_Q5_0: blk = Q5_0_BYTES; break;
     case GGUF_TYPE_Q5_1: blk = Q5_1_BYTES; break;
     case GGUF_TYPE_Q8_0: blk = Q8_0_BYTES; break;
@@ -1197,6 +1242,7 @@ static void q8a_tokens_task(void *arg, int thread_id, int start, int end) {
             switch (a->type) {
             case GGUF_TYPE_Q4_0: v = tn_dot_q4_0_q8_0(row, ak, a->n_blocks, a->vnni); break;
             case GGUF_TYPE_Q4_1: v = tn_dot_q4_1_q8_0(row, ak, a->n_blocks, a->vnni); break;
+            case GGUF_TYPE_IQ4_NL: v = tn_dot_iq4nl_q8_0(row, ak, a->n_blocks); break;
             case GGUF_TYPE_Q5_0: v = tn_dot_q5_0_q8_0(row, ak, a->n_blocks, a->vnni); break;
             case GGUF_TYPE_Q5_1: v = tn_dot_q5_1_q8_0(row, ak, a->n_blocks, a->vnni); break;
             default:             v = tn_dot_q8_0_q8_0(row, ak, a->n_blocks, a->vnni); break;
@@ -1250,6 +1296,7 @@ int parallel_matmul_q8a_tokens(float *out, const float *x, const uint8_t *w,
     switch (gguf_type) {
     case GGUF_TYPE_Q4_0: blk = Q4_0_BYTES; break;
     case GGUF_TYPE_Q4_1: blk = Q4_1_BYTES; break;
+    case GGUF_TYPE_IQ4_NL: blk = IQ4_NL_BYTES; break;
     case GGUF_TYPE_Q5_0: blk = Q5_0_BYTES; break;
     case GGUF_TYPE_Q5_1: blk = Q5_1_BYTES; break;
     case GGUF_TYPE_Q8_0: blk = Q8_0_BYTES; break;

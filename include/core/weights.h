@@ -52,6 +52,13 @@
  * math/q8_0_r16.c with the bits of the Q8_0 kernels. Device modules turn
  * it back into GGUF rows (dv_q8_0_unpack_r16). */
 #define WEIGHT_TYPE_Q8_0_R16 18
+/* 2026-12-02: IQ4_XS mmap zero-copy, integer row dots on Q8K activations
+ * (math/matmul_kq.c); it was an F32 heap copy (7.5x the bytes). Device
+ * modules convert it to Q8_0 at upload (backend/to_q8_0.h). */
+#define WEIGHT_TYPE_IQ4XS 19
+/* 2026-12-02: IQ4_NL mmap zero-copy on the Q8_0-activation dots
+ * (math/q8_0_act.c); likewise an F32 copy before, Q8_0 on devices. */
+#define WEIGHT_TYPE_IQ4NL 20
 
 /* Block size for the classifier INT8/INT4 quantization scale granularity
  * (weights_build_classifier_quant in weights.c, consumed by

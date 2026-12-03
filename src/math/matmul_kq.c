@@ -261,6 +261,136 @@ float tn_dot_q2k_row_q8k(const uint8_t *row, const TnQ8KActBlock *acts, int n_bl
     return dot;
 }
 
+/* ── IQ4_XS (2026-12-02) ─────────────────────────────────────────────────── */
+
+/* llama.cpp's kvalues_iq4nl (ggml-common.h), the codebook core/gguf_quant.c
+ * dequantizes IQ4_NL and IQ4_XS with. */
+static const int8_t kq_iq4nl[16] = { -127, -104, -83, -65, -49, -35, -22, -10,
+                                     1,    13,   25,  38,  53,  69,  89,  113 };
+
+/* Sub-block ib's 6-bit scale minus 32. */
+static inline int iq4xs_scale(const uint8_t *blk, int ib) {
+    uint16_t h;
+    memcpy(&h, blk + 2, 2);
+    return (((blk[4 + ib / 2] >> (4 * (ib % 2))) & 0x0F) | (((h >> (2 * ib)) & 3) << 4)) - 32;
+}
+
+/* Exact sum over the block of ls[sub] * kvalues[q] * a. Sub-block ib holds
+ * its 32 indices in 16 bytes: element j the low nibble of byte j, element
+ * j + 16 the high nibble. */
+static int32_t iq4xs_block_dot(const uint8_t *blk, const int8_t *a) {
+    const uint8_t *qs = blk + 8;
+#if TN_HAS_AVX2
+    const __m128i tab = _mm_loadu_si128((const __m128i *)kq_iq4nl), m4 = _mm_set1_epi8(0x0F);
+    __m256i acc = _mm256_setzero_si256();
+    for (int ib = 0; ib < 8; ib++) {
+        const __m128i q = _mm_loadu_si128((const __m128i *)(qs + 16 * ib));
+        const __m128i lo = _mm_shuffle_epi8(tab, _mm_and_si128(q, m4));
+        const __m128i hi = _mm_shuffle_epi8(tab, _mm_and_si128(_mm_srli_epi16(q, 4), m4));
+        const __m256i v = _mm256_set_m128i(hi, lo);   /* signed values, element order */
+        const __m256i av = _mm256_loadu_si256((const __m256i *)(a + 32 * ib));
+        /* sign(v) moves to a, so maddubs sees |v| (<= 127) unsigned */
+        const __m256i p16 = _mm256_maddubs_epi16(_mm256_sign_epi8(v, v), _mm256_sign_epi8(av, v));
+        const __m256i p32 = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
+        const __m256i ls = _mm256_set1_epi32(iq4xs_scale(blk, ib));
+        acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(p32, ls));
+    }
+    return kq_hsum_i32(acc);
+#elif TN_HAS_NEON
+    const int8x16_t tab = vld1q_s8(kq_iq4nl);
+    const uint8x16_t m4 = vdupq_n_u8(0x0F);
+    int32x4_t acc = vdupq_n_s32(0);
+    for (int ib = 0; ib < 8; ib++) {
+        const uint8x16_t q = vld1q_u8(qs + 16 * ib);
+        const int8x16_t lo = vqtbl1q_s8(tab, vandq_u8(q, m4));
+        const int8x16_t hi = vqtbl1q_s8(tab, vshrq_n_u8(q, 4));
+        int32x4_t d = tn_neon_dot_s8(vdupq_n_s32(0), lo, vld1q_s8(a + 32 * ib));
+        d = tn_neon_dot_s8(d, hi, vld1q_s8(a + 32 * ib + 16));
+        acc = vmlaq_n_s32(acc, d, iq4xs_scale(blk, ib));
+    }
+    return vaddvq_s32(acc);
+#else
+    int32_t sum = 0;
+    for (int ib = 0; ib < 8; ib++) {
+        int32_t s = 0;
+        for (int j = 0; j < 16; j++)
+            s += kq_iq4nl[qs[16 * ib + j] & 0x0F] * a[32 * ib + j] +
+                 kq_iq4nl[qs[16 * ib + j] >> 4] * a[32 * ib + j + 16];
+        sum += iq4xs_scale(blk, ib) * s;
+    }
+    return sum;
+#endif
+}
+
+float tn_dot_iq4xs_row_q8k(const uint8_t *row, const TnQ8KActBlock *acts, int n_blocks) {
+    float dot = 0.0f;
+    for (int b = 0; b < n_blocks; b++) {
+        const uint8_t *blk = row + (size_t)b * TN_IQ4XS_BYTES;
+        dot += acts[b].d * kq_f16(blk) * (float)iq4xs_block_dot(blk, acts[b].qs);
+    }
+    return dot;
+}
+
+/* Tokens per decode in the multi-token IQ4_XS dot. */
+#define IQ4XS_MT 4
+
+/* One IQ4_XS row against nt <= IQ4XS_MT tokens (token t's blocks at
+ * acts[t * stride]), each block's values decoded once for all of them; each
+ * out[t] has tn_dot_iq4xs_row_q8k's bits (the same exact int32 block sums,
+ * then the same float step per block, in order). */
+static void iq4xs_row_multi(const uint8_t *row, const TnQ8KActBlock *acts, size_t stride, int nb,
+                            int nt, float *out, size_t out_stride) {
+    float dot[IQ4XS_MT] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * TN_IQ4XS_BYTES, *qs = blk + 8;
+        int32_t isum[IQ4XS_MT] = { 0, 0, 0, 0 };
+#if TN_HAS_AVX2
+        const __m128i tab = _mm_loadu_si128((const __m128i *)kq_iq4nl), m4 = _mm_set1_epi8(0x0F);
+        __m256i acc[IQ4XS_MT];
+        for (int t = 0; t < nt; t++) acc[t] = _mm256_setzero_si256();
+        for (int ib = 0; ib < 8; ib++) {
+            const __m128i q = _mm_loadu_si128((const __m128i *)(qs + 16 * ib));
+            const __m256i v = _mm256_set_m128i(
+                _mm_shuffle_epi8(tab, _mm_and_si128(_mm_srli_epi16(q, 4), m4)),
+                _mm_shuffle_epi8(tab, _mm_and_si128(q, m4)));
+            const __m256i av = _mm256_sign_epi8(v, v), ls = _mm256_set1_epi32(iq4xs_scale(blk, ib));
+            for (int t = 0; t < nt; t++) {
+                const __m256i a = _mm256_loadu_si256(
+                    (const __m256i *)(acts[(size_t)t * stride + b].qs + 32 * ib));
+                const __m256i p16 = _mm256_maddubs_epi16(av, _mm256_sign_epi8(a, v));
+                const __m256i p32 = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
+                acc[t] = _mm256_add_epi32(acc[t], _mm256_mullo_epi32(p32, ls));
+            }
+        }
+        for (int t = 0; t < nt; t++) isum[t] = kq_hsum_i32(acc[t]);
+#elif TN_HAS_NEON
+        const int8x16_t tab = vld1q_s8(kq_iq4nl);
+        const uint8x16_t m4 = vdupq_n_u8(0x0F);
+        int32x4_t acc[IQ4XS_MT];
+        for (int t = 0; t < nt; t++) acc[t] = vdupq_n_s32(0);
+        for (int ib = 0; ib < 8; ib++) {
+            const uint8x16_t q = vld1q_u8(qs + 16 * ib);
+            const int8x16_t lo = vqtbl1q_s8(tab, vandq_u8(q, m4));
+            const int8x16_t hi = vqtbl1q_s8(tab, vshrq_n_u8(q, 4));
+            const int ls = iq4xs_scale(blk, ib);
+            for (int t = 0; t < nt; t++) {
+                const int8_t *a = acts[(size_t)t * stride + b].qs + 32 * ib;
+                int32x4_t d = tn_neon_dot_s8(vdupq_n_s32(0), lo, vld1q_s8(a));
+                d = tn_neon_dot_s8(d, hi, vld1q_s8(a + 16));
+                acc[t] = vmlaq_n_s32(acc[t], d, ls);
+            }
+        }
+        for (int t = 0; t < nt; t++) isum[t] = vaddvq_s32(acc[t]);
+#else
+        for (int t = 0; t < nt; t++)
+            isum[t] = iq4xs_block_dot(blk, acts[(size_t)t * stride + b].qs);
+#endif
+        const float dw = kq_f16(blk);
+        for (int t = 0; t < nt; t++) dot[t] += acts[(size_t)t * stride + b].d * dw * (float)isum[t];
+    }
+    for (int t = 0; t < nt; t++) out[(size_t)t * out_stride] = dot[t];
+}
+
 /* ── Multi-token GEMM over the thread pool ───────────────────────────────── */
 
 typedef struct {
@@ -271,20 +401,29 @@ typedef struct {
     int n_blocks, d, n_tokens, type;
 } KqTokensArgs;
 
-/* shortcut: one row dot per (row, token), the row re-decoded for each
- * token; a shared-decode multi form (as Q4_K / Q6_K have) when these types
- * carry prefill-heavy load. */
+/* shortcut: Q5_K, Q3_K and Q2_K run one row dot per (row, token), the row
+ * re-decoded for each token; a shared-decode multi form (as IQ4_XS, Q4_K
+ * and Q6_K have) when these types carry prefill-heavy load. */
 static void kq_tokens_task(void *arg, int thread_id, int start, int end) {
     (void)thread_id;
     const KqTokensArgs *a = (const KqTokensArgs *)arg;
     for (int r = start; r < end; r++) {
         const uint8_t *row = a->w + (size_t)r * a->row_bytes;
+        if (a->type == GGUF_TYPE_IQ4_XS) {
+            for (int t0 = 0; t0 < a->n_tokens; t0 += IQ4XS_MT) {
+                const int nt = a->n_tokens - t0 < IQ4XS_MT ? a->n_tokens - t0 : IQ4XS_MT;
+                iq4xs_row_multi(row, a->acts + (size_t)t0 * a->n_blocks, (size_t)a->n_blocks,
+                                a->n_blocks, nt, a->out + (size_t)t0 * a->d + r, (size_t)a->d);
+            }
+            continue;
+        }
         for (int t = 0; t < a->n_tokens; t++) {
             const TnQ8KActBlock *at = a->acts + (size_t)t * a->n_blocks;
             float v;
             switch (a->type) {
             case GGUF_TYPE_Q5_K: v = tn_dot_q5k_row_q8k(row, at, a->n_blocks); break;
             case GGUF_TYPE_Q3_K: v = tn_dot_q3k_row_q8k(row, at, a->n_blocks); break;
+            case GGUF_TYPE_IQ4_XS: v = tn_dot_iq4xs_row_q8k(row, at, a->n_blocks); break;
             default:             v = tn_dot_q2k_row_q8k(row, at, a->n_blocks); break;
             }
             a->out[(size_t)t * a->d + r] = v;
@@ -302,6 +441,7 @@ int parallel_matmul_kq_tokens(float *out, const float *x, const uint8_t *w, int 
     case GGUF_TYPE_Q5_K: blk = TN_Q5K_BYTES; break;
     case GGUF_TYPE_Q3_K: blk = TN_Q3K_BYTES; break;
     case GGUF_TYPE_Q2_K: blk = TN_Q2K_BYTES; break;
+    case GGUF_TYPE_IQ4_XS: blk = TN_IQ4XS_BYTES; break;
     default: return -1;
     }
     if (n <= 0 || n % 256 != 0 || d <= 0 || n_tokens <= 0) return -1;

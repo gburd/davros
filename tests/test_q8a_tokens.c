@@ -34,6 +34,7 @@ static size_t block_bytes(int type) {
     case GGUF_TYPE_Q5_0: return 22;
     case GGUF_TYPE_Q5_1: return 24;
     case GGUF_TYPE_Q4_0: return 18;
+    case GGUF_TYPE_IQ4_NL: return 18;
     default:             return 20;   /* Q4_1 */
     }
 }
@@ -116,6 +117,7 @@ static void test_q5_tokens_bit_identical(void) {
     run_shapes(GGUF_TYPE_Q5_1, tp, "Q5_1 tokens == single token, bit for bit");
     run_shapes(GGUF_TYPE_Q4_0, tp, "Q4_0 tokens == single token, bit for bit");
     run_shapes(GGUF_TYPE_Q4_1, tp, "Q4_1 tokens == single token, bit for bit");
+    run_shapes(GGUF_TYPE_IQ4_NL, tp, "IQ4_NL tokens == single token, bit for bit");
     threadpool_destroy(tp);
 }
 
@@ -167,6 +169,10 @@ static double ref_dot(int type, const uint8_t *row, const TnQ8_0ActBlock *a, int
             int q;
             if (type == GGUF_TYPE_Q8_0) {
                 q = (int8_t)blk[2 + j];
+            } else if (type == GGUF_TYPE_IQ4_NL) {
+                static const int8_t kv[16] = { -127, -104, -83, -65, -49, -35, -22, -10,
+                                               1,    13,   25,  38,  53,  69,  89,  113 };
+                q = kv[j < 16 ? (blk[2 + j] & 0x0F) : (blk[2 + j - 16] >> 4)];
             } else if (type == GGUF_TYPE_Q4_0 || type == GGUF_TYPE_Q4_1) {
                 const uint8_t *qs = blk + (type == GGUF_TYPE_Q4_0 ? 2 : 4);
                 q = j < 16 ? (qs[j] & 0x0F) : (qs[j - 16] >> 4);
@@ -229,6 +235,47 @@ static void test_q8_0_dot_is_block_fmaf(void) {
     free(x);
     free(w);
     TEST_ASSERT(!bad, "Q8_0 row dot == per-block fmaf, bit for bit");
+}
+
+/* IQ4_NL (2026-12-02) is block-exact on every ISA: per block fmaf(dw *
+ * da, isum, acc) with isum the exact dot of kvalues_iq4nl[index] and the
+ * activations. */
+static void test_iq4nl_dot_is_block_fmaf(void) {
+    static const int8_t kv[16] = { -127, -104, -83, -65, -49, -35, -22, -10,
+                                   1,    13,   25,  38,  53,  69,  89,  113 };
+    const int n = 4096, d = 16, nb = n / 32;
+    size_t rb;
+    uint8_t *w = make_weights(GGUF_TYPE_IQ4_NL, n, d, 0, &rb);
+    float *x = (float *)malloc(sizeof(float) * (size_t)n);
+    TnQ8_0ActBlock *acts = (TnQ8_0ActBlock *)malloc(sizeof(TnQ8_0ActBlock) * (size_t)nb);
+    int bad = 0;
+    for (int trial = 0; trial < 4 && !bad; trial++) {
+        for (int i = 0; i < n; i++)
+            x[i] = (float)((int)(rnd() % 20001) - 10000) / (i % 7 == 0 ? 3.0f : 977.0f);
+        tn_quantize_q8_0_act(acts, x, nb);
+        for (int r = 0; r < d && !bad; r++) {
+            const uint8_t *row = w + (size_t)r * rb;
+            float want = 0.0f;
+            for (int b = 0; b < nb; b++) {
+                const uint8_t *blk = row + (size_t)b * 18;
+                uint16_t h; memcpy(&h, blk, 2);
+                int32_t si = 0;
+                for (int j = 0; j < 16; j++)
+                    si += kv[blk[2 + j] & 15] * acts[b].qs[j] +
+                          kv[blk[2 + j] >> 4] * acts[b].qs[j + 16];
+                want = fmaf(tn_f16_to_f32(h) * acts[b].d, (float)si, want);
+            }
+            const float got = tn_dot_iq4nl_q8_0(row, acts, nb);
+            if (memcmp(&got, &want, sizeof(got)) != 0) {
+                printf("    row %d: %.9g, block fmaf %.9g\n", r, got, want);
+                bad = 1;
+            }
+        }
+    }
+    free(acts);
+    free(x);
+    free(w);
+    TEST_ASSERT(!bad, "IQ4_NL row dot == per-block fmaf, bit for bit");
 }
 
 #if TN_HAS_NEON && !defined(__AVX2__)
@@ -335,7 +382,7 @@ static void test_quantize_act_matches_scalar(void) {
 
 static void test_row_dots_match_reference(void) {
     static const int types[] = { GGUF_TYPE_Q8_0, GGUF_TYPE_Q5_0, GGUF_TYPE_Q5_1,
-                                 GGUF_TYPE_Q4_0, GGUF_TYPE_Q4_1 };
+                                 GGUF_TYPE_Q4_0, GGUF_TYPE_Q4_1, GGUF_TYPE_IQ4_NL };
     const int n = 512, d = 8, nb = n / 32;
     const int vnni = tn_q8_0_act_vnni_ok();
     int ok = 1;
@@ -353,6 +400,7 @@ static void test_row_dots_match_reference(void) {
                       : types[ti] == GGUF_TYPE_Q5_0 ? tn_dot_q5_0_q8_0(row, acts, nb, vnni)
                       : types[ti] == GGUF_TYPE_Q5_1 ? tn_dot_q5_1_q8_0(row, acts, nb, vnni)
                       : types[ti] == GGUF_TYPE_Q4_0 ? tn_dot_q4_0_q8_0(row, acts, nb, vnni)
+                      : types[ti] == GGUF_TYPE_IQ4_NL ? tn_dot_iq4nl_q8_0(row, acts, nb)
                       : tn_dot_q4_1_q8_0(row, acts, nb, vnni);
             if (fabs((double)got - want) > 1e-4 * (1.0 + fabs(want))) {
                 printf("    type %d row %d: %.9g vs reference %.9g\n", types[ti], r, got, want);
@@ -365,6 +413,7 @@ static void test_row_dots_match_reference(void) {
                      : types[ti] == GGUF_TYPE_Q5_0 ? tn_dot_q5_0_q8_0(row, acts, nb, 0)
                      : types[ti] == GGUF_TYPE_Q5_1 ? tn_dot_q5_1_q8_0(row, acts, nb, 0)
                      : types[ti] == GGUF_TYPE_Q4_0 ? tn_dot_q4_0_q8_0(row, acts, nb, 0)
+                     : types[ti] == GGUF_TYPE_IQ4_NL ? tn_dot_iq4nl_q8_0(row, acts, nb)
                      : tn_dot_q4_1_q8_0(row, acts, nb, 0);
             if (memcmp(&sc, &got, sizeof sc) != 0) {
                 printf("    type %d row %d: vector %.9g vs scalar %.9g\n", types[ti], r, got, sc);
@@ -374,13 +423,14 @@ static void test_row_dots_match_reference(void) {
         }
         free(w);
     }
-    TEST_ASSERT(ok, "Q8_0/Q5_0/Q5_1/Q4_0/Q4_1 row dots == scalar reference");
+    TEST_ASSERT(ok, "Q8_0/Q5_0/Q5_1/Q4_0/Q4_1/IQ4_NL row dots == scalar reference");
 }
 
 int main(void) {
     RUN_TEST(test_row_dots_match_reference);
     RUN_TEST(test_quantize_act_matches_scalar);
     RUN_TEST(test_q8_0_dot_is_block_fmaf);
+    RUN_TEST(test_iq4nl_dot_is_block_fmaf);
     RUN_TEST(test_q45_dot_is_block_fmaf_neon);
     RUN_TEST(test_q8_0_tokens_bit_identical);
     RUN_TEST(test_q8_0_multi_bit_identical);

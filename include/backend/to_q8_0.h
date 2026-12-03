@@ -18,7 +18,8 @@
 #include <string.h>
 
 /* The GGUF type of a projection of loader type weight_type that converts
- * to Q8_0 (Q4_0, Q4_1, Q5_0, Q5_1, Q5_K, Q3_K, Q2_K), else -1. */
+ * to Q8_0 (Q4_0, Q4_1, Q5_0, Q5_1, Q5_K, Q3_K, Q2_K, IQ4_XS, IQ4_NL), else
+ * -1. */
 static inline int dv_q8_0_source_type(int weight_type) {
     switch (weight_type) {
     case WEIGHT_TYPE_Q4_0: return GGUF_TYPE_Q4_0;
@@ -28,6 +29,8 @@ static inline int dv_q8_0_source_type(int weight_type) {
     case WEIGHT_TYPE_Q5K:  return GGUF_TYPE_Q5_K;
     case WEIGHT_TYPE_Q3K:  return GGUF_TYPE_Q3_K;
     case WEIGHT_TYPE_Q2K:  return GGUF_TYPE_Q2_K;
+    case WEIGHT_TYPE_IQ4XS: return GGUF_TYPE_IQ4_XS;
+    case WEIGHT_TYPE_IQ4NL: return GGUF_TYPE_IQ4_NL;
     default: return -1;
     }
 }
@@ -114,6 +117,8 @@ static inline int dv_to_q8_0(unsigned char *dst, const void *src, int gguf_type,
     case GGUF_TYPE_Q5_K: row_src = (size_t)n / 256 * 176; break;
     case GGUF_TYPE_Q3_K: row_src = (size_t)n / 256 * 110; break;
     case GGUF_TYPE_Q2_K: row_src = (size_t)n / 256 * 84; break;
+    case GGUF_TYPE_IQ4_XS: row_src = (size_t)n / 256 * 136; break;
+    case GGUF_TYPE_IQ4_NL: row_src = nb * 18; break;
     default: return -1;
     }
     float *row = (float *)malloc((size_t)n * sizeof(float));

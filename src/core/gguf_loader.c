@@ -2342,6 +2342,13 @@ static TernaryError tensor_typed(const GGUFTensor *t, int d_rows, int n_inner,
     else if (t->type == GGUF_TYPE_Q5_K && k_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q5K; }
     else if (t->type == GGUF_TYPE_Q3_K && k_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q3K; }
     else if (t->type == GGUF_TYPE_Q2_K && k_ok) { *out = (tn_i8 *)t->data; *type_out = WEIGHT_TYPE_Q2K; }
+    else if (t->type == GGUF_TYPE_IQ4_XS && k_ok) {
+        *out = (tn_i8 *)t->data;
+        *type_out = WEIGHT_TYPE_IQ4XS;
+    } else if (t->type == GGUF_TYPE_IQ4_NL && l_ok) {
+        *out = (tn_i8 *)t->data;
+        *type_out = WEIGHT_TYPE_IQ4NL;
+    }
     else {
         float *f = tensor_to_f32(t, n, store);
         if (!f) return TN_ERR_INVALID_WEIGHTS;
@@ -4265,12 +4272,14 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         (field)[l] = (tn_i8 *)_t->data;                                    \
         (type_out)[l] = WEIGHT_TYPE_Q4K;                                    \
     } else if ((_t->type == GGUF_TYPE_Q5_K || _t->type == GGUF_TYPE_Q3_K || \
-                _t->type == GGUF_TYPE_Q2_K) && (size_t)(n_inner) % 256 == 0) { \
-        /* Zero-copy, integer row dots (math/matmul_kq.c) — 2026-11-20;   \
-         * these were dequantized to F32 (5.8-12x the RAM). */              \
+                _t->type == GGUF_TYPE_Q2_K || _t->type == GGUF_TYPE_IQ4_XS) && \
+               (size_t)(n_inner) % 256 == 0) {                              \
+        /* Zero-copy, integer row dots (math/matmul_kq.c) — 2026-11-20,   \
+         * IQ4_XS 2026-12-02; these were dequantized to F32 (5.8-12x). */   \
         (field)[l] = (tn_i8 *)_t->data;                                    \
         (type_out)[l] = _t->type == GGUF_TYPE_Q5_K ? WEIGHT_TYPE_Q5K        \
                       : _t->type == GGUF_TYPE_Q3_K ? WEIGHT_TYPE_Q3K        \
+                      : _t->type == GGUF_TYPE_IQ4_XS ? WEIGHT_TYPE_IQ4XS    \
                       : WEIGHT_TYPE_Q2K;                                    \
     } else if (_t->type == GGUF_TYPE_Q6_K && (size_t)(n_inner) % 256 == 0) { \
         /* Zero-copy Q6_K, fused kernel (matmul_q6k.c) — 2026-10-18 */      \
@@ -4289,14 +4298,17 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         if (_re != TN_OK) return _re;                                       \
     } else if ((_t->type == GGUF_TYPE_Q8_0 || _t->type == GGUF_TYPE_Q5_0 || \
                 _t->type == GGUF_TYPE_Q5_1 || _t->type == GGUF_TYPE_Q4_0 || \
-                _t->type == GGUF_TYPE_Q4_1) && (size_t)(n_inner) % 32 == 0) { \
+                _t->type == GGUF_TYPE_Q4_1 || _t->type == GGUF_TYPE_IQ4_NL) && \
+               (size_t)(n_inner) % 32 == 0) {                               \
         /* Zero-copy, Q8_0-activation integer kernels (math/q8_0_act.c) —  \
-         * 2026-11-10; these were dequantized to F32 (4-8x the RAM). */     \
+         * 2026-11-10, IQ4_NL 2026-12-02; these were dequantized to F32    \
+         * (4-8x the RAM). */                                              \
         (field)[l] = (tn_i8 *)_t->data;                                    \
         (type_out)[l] = _t->type == GGUF_TYPE_Q8_0 ? WEIGHT_TYPE_Q8_0       \
                       : _t->type == GGUF_TYPE_Q5_0 ? WEIGHT_TYPE_Q5_0       \
                       : _t->type == GGUF_TYPE_Q5_1 ? WEIGHT_TYPE_Q5_1       \
                       : _t->type == GGUF_TYPE_Q4_0 ? WEIGHT_TYPE_Q4_0       \
+                      : _t->type == GGUF_TYPE_IQ4_NL ? WEIGHT_TYPE_IQ4NL    \
                       : WEIGHT_TYPE_Q4_1;                                   \
     } else {                                                                \
         float *_f = tensor_to_f32(_t, _n_elems, store);                    \

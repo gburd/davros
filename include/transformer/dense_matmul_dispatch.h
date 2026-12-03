@@ -38,10 +38,12 @@
  * tests/test_backend_split.c). Defined in parallel_matmul.c. */
 extern int tn_q8_0_f32_activations;
 
-/* GGUF type of a WEIGHT_TYPE_Q5K / Q3K / Q2K projection (matmul_kq.h). */
+/* GGUF type of a WEIGHT_TYPE_Q5K / Q3K / Q2K / IQ4XS projection
+ * (matmul_kq.h). */
 static inline int tn_kq_gguf_type(int wtype) {
     return wtype == WEIGHT_TYPE_Q5K ? GGUF_TYPE_Q5_K
-         : wtype == WEIGHT_TYPE_Q3K ? GGUF_TYPE_Q3_K : GGUF_TYPE_Q2_K;
+         : wtype == WEIGHT_TYPE_Q3K ? GGUF_TYPE_Q3_K
+         : wtype == WEIGHT_TYPE_IQ4XS ? GGUF_TYPE_IQ4_XS : GGUF_TYPE_Q2_K;
 }
 
 /* Bytes of one row of n_inner weights of a WEIGHT_TYPE_* projection, so a
@@ -59,6 +61,8 @@ static inline size_t tn_dense_row_bytes(int wtype, int n_inner) {
     case WEIGHT_TYPE_Q5K:  return n / 256 * 176;
     case WEIGHT_TYPE_Q3K:  return n / 256 * 110;
     case WEIGHT_TYPE_Q2K:  return n / 256 * 84;
+    case WEIGHT_TYPE_IQ4XS: return n / 256 * 136;
+    case WEIGHT_TYPE_IQ4NL: return n / 32 * 18;
     case WEIGHT_TYPE_Q8_0: return n / 32 * 34;
     case WEIGHT_TYPE_Q5_0: return n / 32 * 22;
     case WEIGHT_TYPE_Q5_1: return n / 32 * 24;
@@ -104,6 +108,9 @@ static inline void tn_dense_matmul_dispatch(float *out, const float *x,
     case WEIGHT_TYPE_Q5_1:
         parallel_matmul_q8a(out, x, (const uint8_t *)w, GGUF_TYPE_Q5_1, n, d, tp);
         break;
+    case WEIGHT_TYPE_IQ4NL:
+        parallel_matmul_q8a(out, x, (const uint8_t *)w, GGUF_TYPE_IQ4_NL, n, d, tp);
+        break;
     case WEIGHT_TYPE_Q4_0:
         parallel_matmul_q8a(out, x, (const uint8_t *)w, GGUF_TYPE_Q4_0, n, d, tp);
         break;
@@ -123,6 +130,7 @@ static inline void tn_dense_matmul_dispatch(float *out, const float *x,
     case WEIGHT_TYPE_Q5K:
     case WEIGHT_TYPE_Q3K:
     case WEIGHT_TYPE_Q2K:
+    case WEIGHT_TYPE_IQ4XS:
         parallel_matmul_kq_tokens(out, x, (const uint8_t *)w, tn_kq_gguf_type(wtype), n, d, 1, tp);
         break;
     case WEIGHT_TYPE_TRELLIS:
@@ -224,18 +232,20 @@ static inline void tn_dense_matmul_dispatch_batch(float *out, const float *x,
      * row once per batch as well. */
     if ((wtype == WEIGHT_TYPE_Q8_0 && !tn_q8_0_f32_activations) ||
         wtype == WEIGHT_TYPE_Q5_0 || wtype == WEIGHT_TYPE_Q5_1 ||
-        wtype == WEIGHT_TYPE_Q4_0 || wtype == WEIGHT_TYPE_Q4_1) {
+        wtype == WEIGHT_TYPE_Q4_0 || wtype == WEIGHT_TYPE_Q4_1 || wtype == WEIGHT_TYPE_IQ4NL) {
         int gt = wtype == WEIGHT_TYPE_Q8_0 ? GGUF_TYPE_Q8_0
                : wtype == WEIGHT_TYPE_Q5_0 ? GGUF_TYPE_Q5_0
                : wtype == WEIGHT_TYPE_Q5_1 ? GGUF_TYPE_Q5_1
-               : wtype == WEIGHT_TYPE_Q4_0 ? GGUF_TYPE_Q4_0 : GGUF_TYPE_Q4_1;
+               : wtype == WEIGHT_TYPE_Q4_0 ? GGUF_TYPE_Q4_0
+               : wtype == WEIGHT_TYPE_IQ4NL ? GGUF_TYPE_IQ4_NL : GGUF_TYPE_Q4_1;
         if (parallel_matmul_q8a_tokens(out, x, (const uint8_t *)w, gt, n, d, n_tokens, tp) == 0)
             return;
     }
     if (wtype == WEIGHT_TYPE_Q8_0_R16 && !tn_q8_0_f32_activations &&
         parallel_matmul_q8_0_r16_tokens(out, x, (const uint8_t *)w, n, d, n_tokens, tp) == 0)
         return;
-    if ((wtype == WEIGHT_TYPE_Q5K || wtype == WEIGHT_TYPE_Q3K || wtype == WEIGHT_TYPE_Q2K) &&
+    if ((wtype == WEIGHT_TYPE_Q5K || wtype == WEIGHT_TYPE_Q3K || wtype == WEIGHT_TYPE_Q2K ||
+         wtype == WEIGHT_TYPE_IQ4XS) &&
         parallel_matmul_kq_tokens(out, x, (const uint8_t *)w, tn_kq_gguf_type(wtype), n, d,
                                   n_tokens, tp) == 0)
         return;
