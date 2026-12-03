@@ -184,6 +184,16 @@ typedef struct {
     const int *prompt_ids;
     int        n_prompt_ids;
 
+    /* Prompt only (2026-12-03, ROADMAP 3.21/5.9: decoder embeddings and
+     * causal rerank beside generation in the batch core): pool_out set,
+     * the session runs its prompt rows and samples nothing; the batch core
+     * writes each prompt row's final-norm hidden state it needs to
+     * pool_out (cfg->dim floats): their sum over the rows (pool_mode
+     * ENC_POOL_MEAN; the caller divides), the first row (ENC_POOL_CLS) or
+     * the last (ENC_POOL_LAST). Borrowed. */
+    float     *pool_out;
+    int        pool_mode;
+
     /* Speculative decoding in the batch core (ROADMAP 3.7): draft tokens
      * proposed per step after the decode row (prompt lookup, engine/
      * spec_ngram.h), each kept only when it is the token the session

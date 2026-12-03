@@ -97,10 +97,14 @@ TernaryError embed_rank_decoder(const Config *cfg, const TransformerWeights *w, 
     float *x = (float *)malloc((size_t)cfg->dim * sizeof(float));
     if (!x) return TN_ERR_OOM;
     TernaryError e = embed_decoder(cfg, w, mc, s, ids, n, ENC_POOL_LAST, x, tp, aborted, abort_arg);
-    const EncRun run = { tp, aborted, abort_arg, NULL };
-    if (e == TN_OK) rank_head_out(w->rank, x, 1, out, &run);
+    if (e == TN_OK) embed_rank_finish(w, x, out, tp);
     free(x);
     return e;
+}
+
+void embed_rank_finish(const TransformerWeights *w, const float *x, float *out, ThreadPool *tp) {
+    const EncRun run = { tp, NULL, NULL, NULL };
+    rank_head_out(w->rank, x, 1, out, &run);
 }
 
 /* Rows and sequences of one encoder pass, at most (the rerank batch's).
@@ -140,6 +144,11 @@ TernaryError embed_ids_batch(const Config *cfg, const TransformerWeights *w, con
         i += k;
     }
     return e;
+}
+
+void embed_pool_finish(const Config *cfg, float *v, int n) {
+    if (cfg->pooling == ENC_POOL_MEAN) tn_vec_scale(v, 1.0f / (float)n, cfg->dim);
+    l2_normalize(v, cfg->dim);
 }
 
 TernaryError embed_ids(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,

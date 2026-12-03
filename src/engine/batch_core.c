@@ -9,6 +9,8 @@
 #include "engine/prefill_dev.h"
 #include "engine/spec_ngram.h"
 #include "engine/spec_policy.h"
+#include "math/simd_dispatch.h"
+#include "transformer/encoder.h"
 #include "transformer/forward.h"
 #include "transformer/nemotron_h.h"
 #include "transformer/rwkv7.h"
@@ -78,6 +80,10 @@ typedef struct {
     int       *row_slot;                   /* core slot of each row */
     int       *part_slot;                  /* the slot as the route's parts number it */
     unsigned char *row_want;
+    /* Prompt-only rows (gp->pool_out) whose final-norm hidden state the
+     * job's pooling takes, and those states, packed in row order. */
+    unsigned char *row_pool;
+    float         *pool_x;      /* [rows][dim] */
     unsigned char *row_spec;               /* a draft row: consumed only while the drafts hold */
     int       *order, *count;
     int       *row0, *out0;                /* per order[] entry: its first row, first logits row */
@@ -820,6 +826,20 @@ static void consume_session(BatchCore *bc, Group *gr, int o, int r, int out, Ter
     int accepted = 0, proposed = 0;
     for (int k = 0; k < gr->count[gr->order[o]]; k++) proposed += gr->row_spec[r + k];
     if (proposed) atomic_fetch_add_explicit(&bc->spec_proposed, proposed, memory_order_relaxed);
+    /* Prompt only: the session's pooled rows' hidden states into pool_out
+     * (the rows before r hold the earlier sessions' pooled states). */
+    float *pool = g->gp->pool_out;
+    if (pool && err == TN_OK) {
+        const int dim = bc->cfg->dim;
+        int h = 0;
+        for (int k = 0; k < r; k++) h += gr->row_pool[k];
+        for (int k = 0; k < gr->count[gr->order[o]]; k++) {
+            if (!gr->row_pool[r + k]) continue;
+            const float *x = gr->pool_x + (size_t)(h++) * dim;
+            if (g->gp->pool_mode == ENC_POOL_MEAN) tn_vec_add(pool, pool, x, dim);
+            else memcpy(pool, x, (size_t)dim * sizeof(float));
+        }
+    }
     for (int k = 0; k < gr->count[gr->order[o]]; k++, r++) {
         float *lg = !gr->row_want[r] ? NULL
                   : single ? single : rows + (size_t)(out++) * bc->cfg->vocab_size;
@@ -1188,6 +1208,13 @@ static int plan(BatchCore *bc, int gi) {
     }
     if (decoders > max_seqs) decoders = max_seqs;
     if (drafters > decoders) drafters = decoders;
+    /* Prompt-only rows (embeddings, rerank: gp->pool_out) beside decode
+     * rows: at most as many as the step's decode rows, so a stream of them
+     * keeps the decode steps short. Measured (3-36 B, Qwen3-Embedding on a
+     * c7i: 4 streams, 2 embeddings clients): this cap kept TPOT within the
+     * exclusive path's and served more embeddings; a cap of 16 rows put
+     * TPOT ~50% over. A step without decode rows takes them uncapped. */
+    int pool_left = decoders > 0 ? decoders : INT_MAX;
     int lim = spec_row_limit(bc, gr, decoders, prefill);
     /* No room for a draft row: the policy is not asked (nor its exploring
      * paid for). */
@@ -1209,7 +1236,10 @@ static int plan(BatchCore *bc, int gi) {
             }
             if (pick < 0 || rows >= cap || n_order >= max_seqs) break;
             const GenSession *g = &bc->slots[pick].job->g;
-            int n = gen_session_input_rows(g, gr->row_tok + rows, gr->row_pos + rows, cap - rows);
+            const int pool = g->gp->pool_out != NULL;
+            if (pool && pool_left <= 0) { count[pick] = -1; continue; }
+            int room = pool && pool_left < cap - rows ? pool_left : cap - rows;
+            int n = gen_session_input_rows(g, gr->row_tok + rows, gr->row_pos + rows, room);
             if (n > 0 && bc->paged) {
                 /* The rows' positions are consecutive: blocks up to the last. */
                 int replan;
@@ -1227,8 +1257,10 @@ static int plan(BatchCore *bc, int gi) {
                 gr->row_slot[rows + k] = pick;
                 gr->part_slot[rows + k] = pick - (bc->routes > 1 ? gr->s0 : 0);
                 gr->row_want[rows + k] = (unsigned char)(k >= n || gen_session_row_wants(g, k));
+                gr->row_pool[rows + k] = (unsigned char)(k < n && gen_session_row_pools(g, k));
                 gr->row_spec[rows + k] = (unsigned char)(k >= n);
             }
+            if (pool) pool_left -= n;
             n += d;
             count[pick] = n;
             order[n_order++] = pick;
@@ -1286,7 +1318,7 @@ static int device_chunk(BatchCore *bc, int idx, int take) {
     const RunState *st = sl->s;
     const int pos = g->kv_pos;
     if (pos >= g->n_prompt - 1 || st->active_lora || (st->steer.v && st->steer.scale != 0.0f) ||
-        gen_session_needs_logits(g))
+        gen_session_needs_logits(g) || g->gp->pool_out)
         return 0;
     const int c = bc->opt.prefill_max_rows, left = g->n_prompt - pos;
     int n = left < c ? left : c;
@@ -1397,14 +1429,19 @@ static void step_cpu(BatchCore *bc) {
     float *single = NULL;
     /* A row left alone by the device's chunk keeps the batched kernels it
      * would have had beside the chunk: the device changes no row's bits. */
-    if (gr->rows == 1 && pf < 0) {
+    if (gr->rows == 1 && pf < 0 && !gr->row_pool[0]) {
         single = transformer_forward(gr->row_tok[0], gr->row_pos[0], bc->cfg, bc->w,
                                      gr->row_state[0], bc->mc, bc->tp);
         if (!single) err = TN_ERR_UNSUPPORTED;
-    } else if (gr->rows > 0)
+    } else if (gr->rows > 0) {
+        bc->sb.row_hidden = gr->row_pool;
+        bc->sb.hidden_out = gr->pool_x;
         err = transformer_forward_multi_ex(gr->row_tok, gr->row_pos, gr->row_state, gr->rows,
                                            gr->row_want, bc->cfg, bc->w, &bc->sb, bc->mc,
                                            bc->tp, bc->logits);
+        bc->sb.row_hidden = NULL;
+        bc->sb.hidden_out = NULL;
+    }
     if (err != TN_OK)
         DLOG_ERROR("[parallel] batched forward failed: {}", tn_error_str(err));
     /* The CPU's rows first: the device chunk's head reuses the scratch. */
@@ -1918,6 +1955,7 @@ static void free_all(BatchCore *bc) {
         Group *gr = &bc->grp[g];
         free(gr->row_tok); free(gr->row_pos); free(gr->row_state); free(gr->row_slot);
         free(gr->part_slot); free(gr->row_want); free(gr->row_spec); free(gr->order); free(gr->count); free(gr->x);
+        free(gr->row_pool); free(gr->pool_x);
         free(gr->row0); free(gr->out0);
     }
     if (bc->mu) xtc_amutex_destroy(bc->mu);
@@ -1982,6 +2020,8 @@ static int group_alloc(BatchCore *bc, int gi, int rows, int n) {
     gr->row_slot = (int *)malloc((size_t)rows * sizeof(int));
     gr->part_slot = (int *)malloc((size_t)rows * sizeof(int));
     gr->row_want = (unsigned char *)malloc((size_t)rows);
+    gr->row_pool = (unsigned char *)calloc((size_t)rows, 1);
+    gr->pool_x = (float *)malloc((size_t)rows * (size_t)bc->cfg->dim * sizeof(float));
     gr->row_spec = (unsigned char *)calloc((size_t)rows, 1);
     gr->order = (int *)malloc((size_t)n * sizeof(int));
     gr->count = (int *)malloc((size_t)n * sizeof(int));
@@ -1993,7 +2033,8 @@ static int group_alloc(BatchCore *bc, int gi, int rows, int n) {
     scale_set(&gr->scale, 1.0);
     spec_policy_init(&gr->spec);
     return gr->row_tok && gr->row_pos && gr->row_state && gr->row_slot && gr->part_slot &&
-           gr->row_want && gr->row_spec && gr->order && gr->count && gr->row0 && gr->out0 &&
+           gr->row_want && gr->row_pool && gr->pool_x && gr->row_spec && gr->order && gr->count &&
+           gr->row0 && gr->out0 &&
            (gr->p1 - gr->p0 <= 1 || gr->x);
 }
 

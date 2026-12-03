@@ -38,6 +38,13 @@ typedef struct {
      * layers run; any_lora 0 when every row is NULL. */
     const struct LoRAWeights **row_lora;   /* [n_tokens] */
     int any_lora;
+    /* Prompt-only rows of embedding and rerank jobs (ROADMAP 3.21/5.9): when
+     * row_hidden is set, transformer_forward_multi_rows (head 1) writes the
+     * final-norm hidden state of each row with row_hidden[k] != 0 to
+     * hidden_out, packed in row order ([dim] floats each), before the
+     * classifier; the caller sets both for one step and clears them. */
+    const unsigned char *row_hidden;   /* [n_tokens], or NULL */
+    float               *hidden_out;
     /* No logits buffer here: transformer_forward_batch() always writes the
      * classifier output to its own explicit `logits_out` parameter (a
      * separate caller-owned [n_tokens][vocab_size] buffer, per

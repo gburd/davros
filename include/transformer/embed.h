@@ -43,6 +43,12 @@ TernaryError embed_ids(const Config *cfg, const TransformerWeights *w, const MoE
                        RunState *s, const int *ids, int n, float *out, ThreadPool *tp,
                        EmbedAbortFn aborted, void *abort_arg);
 
+/* A decoder embedding pooled from n rows by the batch core (gp->pool_out:
+ * the sum of the rows' final-norm hidden states for a mean, else the one
+ * row), finished as embed_ids finishes it: divided by n for a mean, then
+ * L2-normalized. */
+void embed_pool_finish(const Config *cfg, float *v, int n);
+
 /* embed_ids of n inputs (ids[i][0..lens[i])) into out + i * cfg->dim. An
  * encoder runs up to 64 inputs of up to 4096 rows in total through one
  * pass, each attending only to itself; a decoder runs them one by one.
@@ -65,5 +71,9 @@ int embed_rank_decoder_supported(const Config *cfg, const TransformerWeights *w,
 TernaryError embed_rank_decoder(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                                 RunState *s, const int *ids, int n, float *out, ThreadPool *tp,
                                 EmbedAbortFn aborted, void *abort_arg);
+
+/* A causal reranker's scores (as embed_rank_decoder) from x, the last row's
+ * final-norm hidden state (cfg->dim floats) the batch core pooled. */
+void embed_rank_finish(const TransformerWeights *w, const float *x, float *out, ThreadPool *tp);
 
 #endif /* TN_EMBED_H */

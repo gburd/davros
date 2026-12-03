@@ -7,6 +7,7 @@
  * unchanged from generate_ex; comments carried over.
  */
 #include "transformer/gen_session.h"
+#include "transformer/encoder.h"
 #include "core/log.h"
 #include "transformer/moe_ffn.h"
 #include "sampling/sampling.h"
@@ -415,6 +416,7 @@ int gen_session_start(GenSession *g, RunState *s, PrefixCache *pcache, PromptSto
      * n_prompt + max_tokens - 1 (2026-09-24 off-by-one, see mistakes.md). */
     g->total_steps = n_prompt + g->max_tokens - 1;
     if (gp->echo && g->max_tokens <= 0) g->total_steps = n_prompt;   /* the prompt rows, for the echo */
+    if (gp->pool_out) g->total_steps = n_prompt;   /* prompt only: the rows' hidden states */
     g->started = 1;
     g->done = !(g->step < g->total_steps && g->step + g->pos_offset < cfg->seq_len);
     return 0;
@@ -463,10 +465,25 @@ static int wants_prompt_logprobs(const GenSession *g) {
 }
 
 int gen_session_needs_logits(const GenSession *g) {
+    if (g->gp->pool_out) return 0;   /* prompt only: hidden states, no logits */
     return !g->done && g->kv_pos == g->step && (g->step >= g->n_prompt - 1 || wants_prompt_logprobs(g));
 }
 
+/* Prompt only: whether row k from the session's step is one whose hidden
+ * state the pooling takes (every row for a mean, the first for CLS, the
+ * last for LAST). */
+int gen_session_row_pools(const GenSession *g, int k) {
+    if (!g->gp->pool_out || g->kv_pos != g->step) return 0;
+    const int p = g->step + k;
+    switch (g->gp->pool_mode) {
+    case ENC_POOL_MEAN: return 1;
+    case ENC_POOL_CLS:  return p == 0;
+    default:            return p == g->n_prompt - 1;
+    }
+}
+
 int gen_session_row_wants(const GenSession *g, int k) {
+    if (g->gp->pool_out) return 0;
     return g->kv_pos == g->step && g->step + k >= g->n_prompt - 1;
 }
 
@@ -677,6 +694,14 @@ int gen_session_consume(GenSession *g, float *logits) {
         if (g->pcache && g->pos_offset == 0) prefix_cache_set(g->pcache, g->kv_pos + g->pos_offset,
                                                               g->prompt_tokens[g->kv_pos]);
         g->kv_pos++;
+        return 1;
+    }
+    /* Prompt only: the batch core took the row's hidden state; the last
+     * row ends the session, with nothing sampled. */
+    if (gp->pool_out) {
+        g->step++;
+        g->kv_pos = g->step;
+        if (g->step >= n_prompt) { g->finish = GEN_FINISH_STOP; g->done = 1; }
         return 1;
     }
     if ((!logits && step >= n_prompt - 1) || dist_plan_failed()) {

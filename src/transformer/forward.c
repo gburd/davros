@@ -579,6 +579,18 @@ TernaryError transformer_forward_layers(const int *tokens, const float *x_in,
     for (int k = 0; k < n_tokens; k++) steer_apply(&states[k]->steer, l, sb->x + (size_t)k * dim, 1);
   }
   if (!head) return TN_OK;
+  /* Embedding and rerank rows: their final-norm hidden state, as the head
+   * would normalize it (embed_decoder's pooling input). */
+  if (sb->row_hidden && sb->hidden_out) {
+    int h = 0;
+    for (int k = 0; k < n_tokens; k++) {
+      if (!sb->row_hidden[k]) continue;
+      float *o = sb->hidden_out + (size_t)(h++) * dim;
+      const float *xk = sb->x + (size_t)k * dim;
+      if (w->rms_final_weight) tn_rmsnorm(o, xk, w->rms_final_weight, dim, cfg->rms_norm_eps);
+      else memcpy(o, xk, (size_t)dim * sizeof(float));
+    }
+  }
   /* 2026-10-22: rows that only feed the KV cache (all but the last row of a
    * prefill chunk) skip the final norm and classifier — move the wanted
    * rows' hidden states to the front, in order, and run the head on those. */

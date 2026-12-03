@@ -135,6 +135,9 @@ int gen_session_consume(GenSession *g, float *logits);
 
 /* 1 when row k of the next gen_session_input_rows run needs logits. */
 int gen_session_row_wants(const GenSession *g, int k);
+/* Prompt only (gp->pool_out): 1 when row k of the session's next rows is one
+ * whose final-norm hidden state its pooling takes (gp->pool_mode). */
+int gen_session_row_pools(const GenSession *g, int k);
 
 /* Preemption by recompute (ROADMAP 3.3c, 2026-11-17). The session's KV is
  * gone: bind it to RunState s (prefix record pcache, may be NULL), whose
