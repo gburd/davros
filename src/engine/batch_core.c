@@ -154,6 +154,10 @@ struct BatchCore {
      * as F32 rows of its head width; on disk with --kv-offload). Off with
      * device parts (they keep their own KV). */
     int    paged;
+    /* A recurrent model (Qwen3.5's linear attention) on the pool: its
+     * state cannot be rebuilt from cached blocks, so it reuses and caches
+     * none, and a preempted job recomputes from its first position. */
+    int    recurrent;
     KvPool pool;
     /* Preemption by recompute (ROADMAP 3.3c): started jobs whose blocks
      * were taken back, oldest preempted first, ahead of every waiting job;
@@ -183,11 +187,13 @@ int batch_core_supported(const TransformerWeights *w, const MoEConfig *mc) {
     return transformer_forward_multi_supported(w, mc);
 }
 
-/* Paged KV: device parts keep their own KV; the recurrent models keep
- * contiguous slots (a recurrent state cannot be recomputed from a prefix
- * of blocks). MLA pages its own row shapes (kv_pool_shape_for). */
+/* Paged KV: device parts keep their own KV. MLA and Qwen3.5 page their
+ * own row shapes (kv_pool_shape_for); Mamba and Nemotron-H keep
+ * contiguous slots (Mamba's state does not grow with the context;
+ * Nemotron-H's attention cache lives in its own state). */
 int batch_core_paged(const MoEConfig *mc, const BatchCoreOptions *opt) {
-    return opt && opt->kv_block_size >= 0 && !opt->n_parts && !moe_is_recurrent(mc);
+    return opt && opt->kv_block_size >= 0 && !opt->n_parts &&
+           !(mc && (mc->is_ssm || mc->is_nemotron_h));
 }
 
 /* ── Output ───────────────────────────────────────────────────────────── */
@@ -276,7 +282,7 @@ const char *batch_core_admission_refusal(const MoEConfig *mc, const BatchCoreOpt
         return NULL;
     if (opt->n_parts) return "--admission estimate: --device parts keep their own KV and cannot be "
                              "preempted; use --admission reserve";
-    if (moe_is_recurrent(mc)) return "--admission estimate: recurrent models (Qwen3.5, Mamba, "
+    if (moe_is_recurrent(mc)) return "--admission estimate: these recurrent models (Mamba, "
                                      "Nemotron-H) keep their state per request and cannot be "
                                      "preempted; use --admission reserve";
     return "--admission estimate: these slots keep contiguous KV; use --admission reserve";
@@ -335,7 +341,7 @@ static int dev_cold_end(const BatchCore *bc, const GenSession *g) {
  * prefill device reuses none (gen_session_start's own match would need
  * dev_align too); the server's prefill device always runs paged. */
 static int job_cache(const BatchCore *bc, const BatchCoreJob *job) {
-    return job->use_cache && (bc->paged || !dev_chunk(bc));
+    return job->use_cache && !bc->recurrent && (bc->paged || !dev_chunk(bc));
 }
 
 /* How much of job's prompt slot sl's prefix record can give it: none when
@@ -400,7 +406,7 @@ static long long blocks_at_end(const BatchCore *bc, const BatchCoreJob *job) {
  * parent is not cached (another slot registered the same prefix first)
  * stays private, and so do the blocks after it. */
 static void slot_register_blocks(BatchCore *bc, Slot *sl) {
-    if (!sl->job || !sl->job->use_cache || !sl->job->g.pcache) return;
+    if (!sl->job || !job_cache(bc, sl->job) || !sl->job->g.pcache) return;
     const int bs = bc->pool.block_size;
     /* Stored events name the session. */
     bc->pool.ev_session = sl->job->gp ? sl->job->gp->session_id : NULL;
@@ -694,7 +700,7 @@ static double route_drag(const BatchCore *bc, int g) {
  * Reads the slot table: under the core mutex. */
 static int route_match(const BatchCore *bc, int g, const BatchCoreJob *job) {
     int match = 0;
-    if (!job || !job->use_cache) return 0;
+    if (!job || !job_cache(bc, job)) return 0;
     if (pick_slot(bc, bc->grp[g].s0, bc->grp[g].s1, job, &match) < 0) return 0;
     return match;
 }
@@ -1945,6 +1951,7 @@ static TernaryError slot_attach(BatchCore *bc, Slot *sl, int max_seq) {
     TernaryError e = run_state_alloc_ex(sl->s, bc->cfg, max_seq, true);
     if (e == TN_OK) e = qwen3moe_run_state_alloc_ex(sl->s, bc->cfg, bc->mc, max_seq, 0);
     if (e == TN_OK) e = mla_run_state_alloc_ex(sl->s, bc->cfg, bc->mc, max_seq, 0);
+    if (e == TN_OK) e = q35_run_state_alloc_ex(sl->s, bc->cfg, bc->mc, max_seq, 0);
     if (e != TN_OK) return e;
     kv_pool_attach(&bc->pool, sl->s, sl->table);
     return TN_OK;
@@ -2074,6 +2081,7 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     if (opt->n_parts) bc->pstore = NULL;   /* snapshots copy host KV; the parts hold their own */
     bc->spec_ok = !moe_is_recurrent(mc);   /* a rejected row would advance a recurrent state */
     bc->paged = batch_core_paged(mc, opt);
+    bc->recurrent = moe_is_recurrent(mc);
     if (bc->paged && !opt->kv_block_size) bc->opt.kv_block_size = BATCH_CORE_KV_BLOCK_DEFAULT;
     /* Snapshots copy contiguous KV rows; the block cache replaces them,
      * holding at most the snapshot store's budget in blocks no request

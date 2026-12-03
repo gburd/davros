@@ -1173,10 +1173,12 @@ static void test_qwen3moe_paged_matches_contiguous(void) {
 
 /* ── Qwen3.5/3.6 hybrid (Gated DeltaNet + gated attention) ───────────── */
 
-/* A tiny hybrid with F32 projections: layers 0-2 linear attention, layer 3
- * full attention (full_attention_interval 4), a dense FFN. The F32 batched
- * kernel gives a row the one-row bits, so the rows path is held to bits. */
-enum { H_DIM = 32, H_HID = 48, H_LAYERS = 4, H_VOCAB = 10, H_SEQ = 16, H_HEADS = 2, H_KV = 1,
+/* A tiny hybrid with F32 projections: layers 3 and 7 full attention, the
+ * rest linear attention (full_attention_interval 4), a dense FFN. Two
+ * full-attention layers, so a pool row's layer index is checked. The F32
+ * batched kernel gives a row the one-row bits, so the rows path is held to
+ * bits. */
+enum { H_DIM = 32, H_HID = 48, H_LAYERS = 8, H_VOCAB = 10, H_SEQ = 16, H_HEADS = 2, H_KV = 1,
        H_HD = 16, H_G = 2, H_S = 8, H_T = 4 };
 #define H_KEY (H_G * H_S)
 #define H_VAL (H_T * H_S)
@@ -1246,6 +1248,72 @@ static void free_hybrid_model(TransformerWeights *w, HybridBufs *b) {
     weights_free_pointers(w);
 }
 
+/* Qwen3.5's full-attention K/V on the batch core's block pool (2026-12-03,
+ * ROADMAP 3.3): the pool holds the full-attention layers only (layers 3
+ * and 7 are its layers 0 and 1), and two sequences through scrambled block tables give the
+ * contiguous caches' bits, token by token across a block and in a
+ * multi-row step; the pool's bytes per position equal the KV budget's.
+ * The linear-attention state stays each slot's own. */
+static void test_qwen35_paged_matches_contiguous(void) {
+    tn_simd_init();
+    Config cfg;
+    TransformerWeights w;
+    MoEConfig mc;
+    HybridBufs hb;
+    build_hybrid_model(&cfg, &w, &mc, &hb);
+    KvPool pool;
+    KvPoolSpec ps = { 0, 8, 4, KV_TYPE_I8, NULL };
+    KvPoolShape shape = { 0, 0, 0 };
+    kv_pool_shape_for(&cfg, &mc, &ps, &shape);
+    TEST_ASSERT(ps.kv_type == KV_TYPE_F32 && ps.head_dim == H_HD && shape.n_layers == 2 &&
+                    kv_pool_create_shaped(&pool, &cfg, &ps, &shape) == TN_OK,
+                "F32 pool of the two full-attention layers");
+    TEST_ASSERT_EQ((long long)kv_pool_bytes_per_pos(&pool),
+                   (long long)kv_strategy_bytes_per_token(&cfg, &mc),
+                   "the KV budget counts the pool's bytes per position");
+    static const int tab[2][4] = { { 6, 1, 3, 0 }, { 2, 7, 5, 4 } };
+    RunState ref[2], pg[2];
+    for (int i = 0; i < 2; i++) {
+        TEST_ASSERT(run_state_alloc_model(&ref[i], &cfg, &mc, cfg.seq_len) == TN_OK, "ref state");
+        TEST_ASSERT(run_state_alloc_ex(&pg[i], &cfg, cfg.seq_len, true) == TN_OK &&
+                    q35_run_state_alloc_ex(&pg[i], &cfg, &mc, cfg.seq_len, 0) == TN_OK &&
+                    !pg[i].q35_key_cache[H_LAYERS - 1] && pg[i].q35_conv_state[0],
+                    "paged state: its own linear state, no full-attention cache");
+        kv_pool_attach(&pool, &pg[i], tab[i]);
+        sw_init(&ref[i].sw, cfg.seq_len, 0);
+        sw_init(&pg[i].sw, cfg.seq_len, 0);
+    }
+    int same = 1;
+    for (int p = 0; p < 6; p++)
+        for (int i = 0; i < 2; i++) {
+            int t = (p * 3 + i) % H_VOCAB;
+            float a[H_VOCAB], b[H_VOCAB];
+            memcpy(a, transformer_forward(t, p, &cfg, &w, &ref[i], &mc, NULL), sizeof(a));
+            memcpy(b, transformer_forward(t, p, &cfg, &w, &pg[i], &mc, NULL), sizeof(b));
+            if (memcmp(a, b, sizeof(a)) != 0) same = 0;
+        }
+    TEST_ASSERT(same, "Qwen3.5 single-token forward through a block table: same bits");
+    SpecBatchScratch sb;
+    TEST_ASSERT(spec_batch_scratch_alloc(&sb, &cfg, 4) == TN_OK, "scratch for 4 rows");
+    int tokens[4] = { 5, 0, 1, 2 }, pos[4] = { 6, 7, 8, 6 };
+    RunState *sr[4] = { &ref[0], &ref[0], &ref[0], &ref[1] };
+    RunState *sp[4] = { &pg[0], &pg[0], &pg[0], &pg[1] };
+    float a[4][H_VOCAB], b[4][H_VOCAB];
+    TEST_ASSERT(transformer_forward_multi(tokens, pos, sr, 4, &cfg, &w, &sb, &mc, NULL,
+                                          (float *)a) == TN_OK, "contiguous Qwen3.5 multi step");
+    TEST_ASSERT(transformer_forward_multi(tokens, pos, sp, 4, &cfg, &w, &sb, &mc, NULL,
+                                          (float *)b) == TN_OK, "paged Qwen3.5 multi step");
+    TEST_ASSERT(memcmp(a, b, sizeof(a)) == 0,
+                "Qwen3.5 multi-row forward through block tables: same bits");
+    spec_batch_scratch_free(&sb);
+    for (int i = 0; i < 2; i++) {
+        run_state_free_model(&ref[i], &cfg, &mc);
+        run_state_free_model(&pg[i], &cfg, &mc);
+    }
+    kv_pool_free(&pool);
+    free_hybrid_model(&w, &hb);
+}
+
 /* Qwen3.5 rows from several sequences in one step equal each sequence
  * stepped alone (2026-12-01, ROADMAP 3.1). A and B decode one row each on
  * their own histories while C, whose state ran an earlier request, prefills
@@ -1253,7 +1321,7 @@ static void free_hybrid_model(TransformerWeights *w, HybridBufs *b) {
  * recurrence or cache, C's position-0 row not clearing its state (C's
  * reference is a fresh state), or C's second row not seeing its first
  * changes the logits. The hidden states
- * after all four layers are compared bit for bit (F32 projections), the
+ * after all eight layers are compared bit for bit (F32 projections), the
  * logits within TOL (the BF16 head's batched kernel rounds differently),
  * on no pool and on a 2-thread pool with the head loop pooled from 1
  * position. Then one more single step on every sequence: the states the
@@ -1407,5 +1475,6 @@ int main(void) {
     RUN_TEST(test_qwen3moe_multi_matches_sequential);
     RUN_TEST(test_qwen3moe_paged_matches_contiguous);
     RUN_TEST(test_qwen35_multi_matches_sequential);
+    RUN_TEST(test_qwen35_paged_matches_contiguous);
     TEST_SUMMARY();
 }

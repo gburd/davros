@@ -424,9 +424,11 @@ reuses the blocks it shares with any earlier request, and when the pool runs out
 started request is paused and recomputed later (`davros_preemptions_total` in `/metrics`).
 `--admission reserve` starts a request only once the pool also holds its `max_tokens` beside
 what the running requests may still grow to, so none is ever paused, at the cost of starting
-fewer at once (the default, `estimate`, starts one once its prompt fits). MLA, Qwen3.5, Mamba
-and Nemotron-H models and `--device` parts keep a whole context per request and always reserve;
-`--admission estimate` is refused for them. `/v1/config` reports the mode under
+fewer at once (the default, `estimate`, starts one once its prompt fits). Mamba and Nemotron-H
+models and `--device` parts keep a whole context per request and always reserve;
+`--admission estimate` is refused for them. Qwen3.5 pages its full-attention layers but reuses
+no cached blocks (its recurrent state cannot be rewound), and a preempted Qwen3.5 request is
+recomputed from its first token. `/v1/config` reports the mode under
 `features.parallel.admission`.
 Blocks no request holds stay cached up to `--prompt-cache-mb`, and the least recently used go
 first; with `--prompt-cache-admit second` a block no second request has read yet goes before any

@@ -361,8 +361,8 @@ void print_usage(const char *prog_name) {
     printf("                      the newest is recomputed later if the pool runs out.\n");
     printf("                      reserve: only once the pool also holds its max_tokens beside\n");
     printf("                      what the running requests may grow to; none is recomputed.\n");
-    printf("                      MLA, Qwen3.5, Mamba and Nemotron-H models and --device parts\n");
-    printf("                      keep contiguous KV and always reserve (estimate is refused)\n");
+    printf("                      Mamba and Nemotron-H models and --device parts keep\n");
+    printf("                      contiguous KV and always reserve (estimate is refused)\n");
     printf("  --engines <N>       Run N engines, each with its own scheduler, device thread,\n");
     printf("                      SIMD pool and 1/N of the KV budget, restarted on its own; a\n");
     printf("                      request goes to the engine its first user message hashes to\n");

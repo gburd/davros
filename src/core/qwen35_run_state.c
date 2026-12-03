@@ -24,6 +24,11 @@
 
 TernaryError q35_run_state_alloc(RunState *s, const Config *cfg,
                                   const MoEConfig *mc, int max_seq_len) {
+    return q35_run_state_alloc_ex(s, cfg, mc, max_seq_len, 1);
+}
+
+TernaryError q35_run_state_alloc_ex(RunState *s, const Config *cfg, const MoEConfig *mc,
+                                    int max_seq_len, int with_kv) {
     if (!mc || !mc->has_linear_attn) return TN_OK; /* not a hybrid model — no-op */
 
     /* s->key_cache/value_cache should already be NULL here: main.c calls
@@ -77,7 +82,7 @@ TernaryError q35_run_state_alloc(RunState *s, const Config *cfg,
      * verification — see docs/ai/mistakes.md. A fixed, conservative
      * absolute ceiling sidesteps that self-referential accounting problem
      * entirely instead of trying to out-guess it. */
-    {
+    if (with_kv) {
         int n_full_layers = 0;
         for (int l = 0; l < n_layers; l++)
             if (q35_layer_is_full_attn(mc, l)) n_full_layers++;
@@ -133,6 +138,7 @@ TernaryError q35_run_state_alloc(RunState *s, const Config *cfg,
 
     for (int l = 0; l < n_layers; l++) {
         if (q35_layer_is_full_attn(mc, l)) {
+            if (!with_kv) continue;   /* a paged slot: the batch core's pool */
             size_t kv_elems = (size_t)n_kv_h * (size_t)max_seq_len * (size_t)head_dim;
             kc[l] = (float *)tn_aligned_calloc(kv_elems, sizeof(float), 64);
             vc[l] = (float *)tn_aligned_calloc(kv_elems, sizeof(float), 64);

@@ -87,15 +87,33 @@ static void q35_full_qk(float *q_full, float *k_buf, const TransformerWeights *w
     }
 }
 
+/* K and V of (layer, KV head kh, physical position p): the full-attention
+ * layer's own [kv_head][pos][head_dim] buffers, or, for a slot on the
+ * batch core's KV pool (s->kv_table, ROADMAP 3.3), the pool's F32 rows,
+ * which hold the full-attention layers only (layer / interval:
+ * kv_pool_shape_for). */
+static float *q35_k_row(const RunState *s, const MoEConfig *mc, int layer, int kh, int p,
+                        int n_kv_h, int head_dim) {
+    if (!s->kv_table)
+        return s->q35_key_cache[layer] + ((size_t)kh * s->max_seq_len + (size_t)p) * head_dim;
+    return s->key_cache + kv_row(s, q35_full_index(mc, layer), kh, p, n_kv_h) * (size_t)head_dim;
+}
+
+static float *q35_v_row(const RunState *s, const MoEConfig *mc, int layer, int kh, int p,
+                        int n_kv_h, int head_dim) {
+    if (!s->kv_table)
+        return s->q35_value_cache[layer] + ((size_t)kh * s->max_seq_len + (size_t)p) * head_dim;
+    return s->value_cache + kv_row(s, q35_full_index(mc, layer), kh, p, n_kv_h) * (size_t)head_dim;
+}
+
 /* One token's K/V into s's cache of this layer at pos. */
-static void q35_full_store(RunState *s, int layer, const float *k_buf, const float *v_buf,
-                           int n_kv_h, int head_dim, int pos) {
+static void q35_full_store(RunState *s, const MoEConfig *mc, int layer, const float *k_buf,
+                           const float *v_buf, int n_kv_h, int head_dim, int pos) {
     int mapped_pos = sw_map_position(&s->sw, pos);
     for (int kh = 0; kh < n_kv_h; kh++) {
-        size_t off = ((size_t)kh * s->max_seq_len + (size_t)mapped_pos) * head_dim;
-        memcpy(&s->q35_key_cache[layer][off],   &k_buf[(size_t)kh * head_dim],
+        memcpy(q35_k_row(s, mc, layer, kh, mapped_pos, n_kv_h, head_dim), &k_buf[(size_t)kh * head_dim],
                (size_t)head_dim * sizeof(float));
-        memcpy(&s->q35_value_cache[layer][off], &v_buf[(size_t)kh * head_dim],
+        memcpy(q35_v_row(s, mc, layer, kh, mapped_pos, n_kv_h, head_dim), &v_buf[(size_t)kh * head_dim],
                (size_t)head_dim * sizeof(float));
     }
     sw_advance(&s->sw);
@@ -103,8 +121,8 @@ static void q35_full_store(RunState *s, int layer, const float *k_buf, const flo
 
 /* Head h of one token at pos against s's cache (scores, softmax, weighted
  * sum, sigmoid output gate) into out_h; s->att's row h is its scratch. */
-static void q35_full_head(RunState *s, int layer, int h, int kv_mul, int head_dim,
-                          const float *q_full, float *out_h, int pos) {
+static void q35_full_head(RunState *s, const MoEConfig *mc, int layer, int h, int kv_mul,
+                          int n_kv_h, int head_dim, const float *q_full, float *out_h, int pos) {
     const int max_seq = s->max_seq_len;
     const int valid_ctx = sw_valid_count(&s->sw, pos);
     const float inv_sqrt_hd = 1.0f / sqrtf((float)head_dim);
@@ -116,8 +134,8 @@ static void q35_full_head(RunState *s, int layer, int h, int kv_mul, int head_di
     for (int t = 0; t < valid_ctx; t++) {
         int hist     = (pos >= valid_ctx) ? (pos - valid_ctx + 1 + t) : t;
         int mapped_t = sw_map_position(&s->sw, hist);
-        size_t off = ((size_t)kh * max_seq + (size_t)mapped_t) * head_dim;
-        att[t] = tn_vec_dot(q_h, &s->q35_key_cache[layer][off], head_dim) * inv_sqrt_hd;
+        att[t] = tn_vec_dot(q_h, q35_k_row(s, mc, layer, kh, mapped_t, n_kv_h, head_dim), head_dim) *
+                 inv_sqrt_hd;
     }
     tn_softmax(att, valid_ctx);
 
@@ -125,8 +143,8 @@ static void q35_full_head(RunState *s, int layer, int h, int kv_mul, int head_di
     for (int t = 0; t < valid_ctx; t++) {
         int hist     = (pos >= valid_ctx) ? (pos - valid_ctx + 1 + t) : t;
         int mapped_t = sw_map_position(&s->sw, hist);
-        size_t off = ((size_t)kh * max_seq + (size_t)mapped_t) * head_dim;
-        tn_vec_saxpy(out_h, att[t], &s->q35_value_cache[layer][off], head_dim);
+        tn_vec_saxpy(out_h, att[t], q35_v_row(s, mc, layer, kh, mapped_t, n_kv_h, head_dim),
+                     head_dim);
     }
     /* Step 6: sigmoid output gate (per-element, matches build_layer_attn) */
     for (int d = 0; d < head_dim; d++) {
@@ -178,7 +196,7 @@ static void q35_full_attn_forward(RunState *s, const TransformerWeights *w,
 
     /* Step 4: write K/V into this layer's own correctly-sized cache */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    q35_full_store(s, layer, k_buf, v_buf, n_kv_h, head_dim, pos);
+    q35_full_store(s, mc, layer, k_buf, v_buf, n_kv_h, head_dim, pos);
     if (t_step)
         tn_step_timing_add(TN_STEP_10_KV_CACHE_WRITE, tn_step_timing_now_ns() - t_step);
 
@@ -187,8 +205,8 @@ static void q35_full_attn_forward(RunState *s, const TransformerWeights *w,
      * a per-head granularity for little attribution value) */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     for (int h = 0; h < n_head; h++)
-        q35_full_head(s, layer, h, kv_mul, head_dim, q_full, attn_concat + (size_t)h * head_dim,
-                      pos);
+        q35_full_head(s, mc, layer, h, kv_mul, n_kv_h, head_dim, q_full,
+                      attn_concat + (size_t)h * head_dim, pos);
     if (t_step)
         tn_step_timing_add(TN_STEP_11_ATTN_SCORE, tn_step_timing_now_ns() - t_step);
 
@@ -444,7 +462,7 @@ typedef struct {
     const TransformerWeights *w;
     const MoEConfig *mc;
     int layer, n, n_k_heads, n_v_heads, state_sz, conv_dim, conv_k, value_dim;
-    int head_dim, kv_mul, q_width, out_width;
+    int head_dim, kv_mul, n_kv_h, q_width, out_width;
     const float *q_all, *qkv_all, *g_all, *beta_all;
     float *conv_all, *core_all, *out_all;
 } Q35RowsArgs;
@@ -457,7 +475,7 @@ static void q35_rows_heads_task(void *arg, int thread_id, int start, int end) {
     const Q35RowsArgs *a = (const Q35RowsArgs *)arg;
     for (int h = start; h < end; h++)
         for (int k = 0; k < a->n; k++)
-            q35_full_head(a->states[k], a->layer, h, a->kv_mul, a->head_dim,
+            q35_full_head(a->states[k], a->mc, a->layer, h, a->kv_mul, a->n_kv_h, a->head_dim,
                           a->q_all + (size_t)k * a->q_width,
                           a->out_all + (size_t)k * a->out_width + (size_t)h * a->head_dim,
                           a->pos_arr[k]);
@@ -534,7 +552,7 @@ static void q35_full_rows(RunState *const *states, const int *pos_arr, SpecBatch
         float *kk = k_all + (size_t)k * kv_width;
         q35_full_qk(q_all + (size_t)k * q_width, kk, w, cfg, mc, states[k]->q35_rope_freq, layer,
                     pos_arr[k]);
-        q35_full_store(states[k], layer, kk, v_all + (size_t)k * kv_width, n_kv_h, head_dim,
+        q35_full_store(states[k], mc, layer, kk, v_all + (size_t)k * kv_width, n_kv_h, head_dim,
                        pos_arr[k]);
     }
 
@@ -542,7 +560,7 @@ static void q35_full_rows(RunState *const *states, const int *pos_arr, SpecBatch
     Q35RowsArgs a;
     memset(&a, 0, sizeof(a));
     a.states = states; a.pos_arr = pos_arr; a.w = w; a.mc = mc; a.layer = layer; a.n = n;
-    a.head_dim = head_dim; a.kv_mul = n_head / n_kv_h; a.q_width = q_width;
+    a.head_dim = head_dim; a.kv_mul = n_head / n_kv_h; a.n_kv_h = n_kv_h; a.q_width = q_width;
     a.out_width = out_width; a.q_all = q_all; a.out_all = out_all;
     int work = 0;
     for (int k = 0; k < n; k++) work += sw_valid_count(&states[k]->sw, pos_arr[k]);

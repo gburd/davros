@@ -154,7 +154,8 @@ TernaryError kv_pool_create_shaped(KvPool *p, const Config *cfg, const KvPoolSpe
  * addresses it through kv_row(): cfg's layers and heads (spec and shape
  * unchanged) unless mc keeps another. Absorbed MLA: one F32 [latent |
  * rope key] row per layer and position, K only; split MLA: a head more
- * than the model, whose K row holds the shared rope key; both F32. */
+ * than the model, whose K row holds the shared rope key; Qwen3.5: F32
+ * rows of attn_head_dim for the full-attention layers only. */
 void kv_pool_shape_for(const Config *cfg, const MoEConfig *mc, KvPoolSpec *spec,
                        KvPoolShape *shape);
 void kv_pool_free(KvPool *p);

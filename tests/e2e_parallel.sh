@@ -12,7 +12,7 @@
 # prompt seen twice in the block cache past one-off prompts.
 #
 # Usage: tests/e2e_parallel.sh <dense-model.gguf> [contiguous-slot-model.gguf]
-# (the second: a Qwen3.5, Mamba or Nemotron-H file, for the --admission checks)
+# (the second: a Mamba or Nemotron-H file, for the --admission checks)
 # Requires real downloaded models; not part of `make test`.
 # E2E_PARALLEL_ARGS: extra flags for the parallel server only, e.g.
 # "--device vulkan" (the sequential reference stays on the CPU, so the GPU
@@ -540,7 +540,7 @@ else
     echo "  (skipped: --engines 2 KV refusal needs /proc/meminfo)"
 fi
 
-# --- A model whose batched slots keep contiguous KV (Qwen3.5, Mamba,
+# --- A model whose batched slots keep contiguous KV (Mamba,
 # Nemotron-H): it refuses --admission estimate by name, and serves --parallel
 # batched with reserve in effect and no block pool. ---
 if [ -n "$FALLBACK_MODEL" ]; then

@@ -153,6 +153,12 @@ static BatchCore *core(long long budget) {
  * preemption); and drafts were proposed and some accepted. The prompts
  * repeat themselves, so lookup finds continuations to propose. */
 static void test_spec_ngram(char (*sref)[N][2048]) {
+    /* A rejected draft row would have advanced a recurrent state, so the
+     * core drafts nothing for those models (BatchCore.spec_ok). */
+    if (moe_is_recurrent(&M.moe_config)) {
+        printf("  (recurrent model: no speculative decoding) spec checks skipped\n");
+        return;
+    }
     static char save[N][512], gref[N][2048], got[N][2048];
     memcpy(save, g_prompt, sizeof(save));
     for (int i = 0; i < N; i++)
@@ -401,7 +407,9 @@ int main(void) {
         TEST_ASSERT_EQ(run(bc, use_cache, 0, got), N, "every admitted request finishes");
         long long pre = batch_core_preemptions(bc);
         printf("    block cache %s: %lld preemptions\n", use_cache ? "on" : "off", pre);
-        TEST_ASSERT(pre >= 3, "running requests were preempted, several times");
+        /* How often depends on the model's tokenizer and prompt lengths
+         * (SmolLM2-135M: 4, DeepSeek-V2-Lite: 4, Qwen3.5-0.8B: 2). */
+        TEST_ASSERT(pre >= 2, "running requests were preempted, several times");
         int same = 1;
         for (int i = 0; i < N; i++)
             if (strcmp(ref[i], got[i]) != 0) {

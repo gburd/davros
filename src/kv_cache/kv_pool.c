@@ -80,6 +80,14 @@ TernaryError kv_pool_create(KvPool *p, const Config *cfg, const KvPoolSpec *spec
 
 void kv_pool_shape_for(const Config *cfg, const MoEConfig *mc, KvPoolSpec *spec,
                        KvPoolShape *shape) {
+    if (mc && mc->has_linear_attn) {
+        /* Qwen3.5: F32 rows of attn_head_dim for its full-attention layers
+         * (q35_k_row; the linear-attention state stays per slot). */
+        spec->kv_type = KV_TYPE_F32;
+        spec->head_dim = mc->attn_head_dim;
+        shape->n_layers = q35_full_layers(mc, cfg->n_layers);
+        return;
+    }
     if (!mc || !mc->has_mla) return;
     spec->kv_type = KV_TYPE_F32;
     if (mc->mla_absorbed) {

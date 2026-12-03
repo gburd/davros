@@ -5154,8 +5154,8 @@ static int handle_kv_blocks(Conn *c, ApiContext *ctx, const char *extra_headers)
 }
 
 /* --kv-events: one hub for every engine. A paged engine's pool records
- * its block events; any other (--parallel 1, device parts, MLA,
- * recurrent models) gets a tracker of its prefix records. KV on device
+ * its block events; any other (--parallel 1, device parts, Mamba,
+ * Nemotron-H) gets a tracker of its prefix records. KV on device
  * parts is named "GPU". */
 /* The hub and the trackers go (every engine that published to them is
  * gone, or never ran). */

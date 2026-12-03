@@ -301,6 +301,11 @@ void mla_run_state_free(RunState *s, int n_layers);
  */
 TernaryError q35_run_state_alloc(RunState *s, const Config *cfg,
                                   const MoEConfig *mc, int max_seq_len);
+/* The same; with_kv 0 skips the full-attention layers' K/V and their
+ * 600 MB ceiling (a paged slot: its K/V are the batch core's pool,
+ * kv_pool_attach). */
+TernaryError q35_run_state_alloc_ex(RunState *s, const Config *cfg, const MoEConfig *mc,
+                                    int max_seq_len, int with_kv);
 
 /**
  * Free q35_key_cache/q35_value_cache/q35_conv_state/q35_recur_state/q35_rope_freq.

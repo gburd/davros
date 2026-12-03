@@ -200,4 +200,18 @@ static inline bool q35_layer_is_full_attn(const MoEConfig *mc, int layer) {
     return ((layer + 1) % interval) == 0;
 }
 
+/* Full-attention layer `layer`'s index among the full-attention layers
+ * (0, 1, ...): the batch core's KV pool keeps rows for those only. */
+static inline int q35_full_index(const MoEConfig *mc, int layer) {
+    int interval = mc->full_attention_interval > 0 ? mc->full_attention_interval : 4;
+    return layer / interval;
+}
+
+/* How many layers of n_layers are full-attention. */
+static inline int q35_full_layers(const MoEConfig *mc, int n_layers) {
+    int n = 0;
+    for (int l = 0; l < n_layers; l++) n += q35_layer_is_full_attn(mc, l);
+    return n;
+}
+
 #endif /* TN_MOE_CONFIG_H */
