@@ -105,8 +105,8 @@ Tested end to end:
 | NVIDIA Nemotron-3.5-Bolt-74B-A9B-24GB (Nemotron-H: Mamba-2, attention and latent MoE) | NVIDIA's GGUF (NVFP4, IQ2_XXS, Q8_0); CPU, one request at a time |
 
 Other models with these architectures load the same way; Qwen3-30B-A3B (Qwen3-MoE) was checked
-against master's greedy text and with 4 concurrent requests, nothing more. The official BitNet GGUF ships a broken chat template; pass
-`--chat-template-file docs/templates/bitnet-b1.58.jinja`.
+against master's greedy text and with 4 concurrent requests, nothing more. The official BitNet GGUF ships a broken chat
+template; davros replaces it at load with the model card's.
 
 ## Features
 
