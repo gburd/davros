@@ -900,11 +900,15 @@ int main(int argc, char **argv) {
                                        args.server_mode ? args.engines : 1,
                                        args.server_mode && args.parallel > 1
                                            ? args_batch_tokens(&args) : 1 };
-            if (src_kind != SRC_KIND_GGUF ||
+            /* The stream reads experts by offset from one file. */
+            const int one_file = src_kind == SRC_KIND_GGUF && src_model_n_files(src) == 1;
+            if (!one_file ||
                 moe_stream_attach(&lm.weights, &p, &mc, &lm.gguf_hdr, args.model_path,
                                   src_model_data_offset(src), &so) != 0) {
-                if (src_kind != SRC_KIND_GGUF)
-                    fprintf(stderr, "Error: --expert-stream needs a GGUF file\n");
+                if (!one_file)
+                    fprintf(stderr, "Error: --expert-stream needs a GGUF in one file (not a "
+                                    "directory or a split GGUF; llama.cpp's gguf-split --merge "
+                                    "joins one)\n");
                 loaded_model_free(&lm);
                 threadpool_destroy(tp);
                 return 1;

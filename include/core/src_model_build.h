@@ -19,6 +19,8 @@ struct SrcModel {
     GGUFHeader *hdr;          /* heap (it is large) */
     int         hdr_taken;    /* src_model_take_header() moved its strings out */
     MappedFile  mf;           /* SRC_KIND_GGUF */
+    MappedFile *splits;       /* a split GGUF's files after the first (-00002-of-N on) */
+    int         n_splits;
     StFile     *shards;       /* SRC_KIND_SAFETENSORS */
     int         n_shards;
     void      **owned;        /* buffers the header points at: arrays, converted tensors */

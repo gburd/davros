@@ -266,16 +266,137 @@ static TernaryError add_file_size(void *ud, const char *path) {
     return TN_OK;
 }
 
+static int split_path(char *out, size_t cap, const char *path, int k, int n);
+
+/* The split count in a gguf-split first file's name (<prefix>-00001-of-
+ * NNNNN.gguf, the only name open_splits() opens a split model at), or 1
+ * for any other name. */
+static int split_count_of_name(const char *path) {
+    const size_t lp = strlen(path), lt = strlen("-00001-of-00000.gguf");
+    if (lp <= lt || strncmp(path + lp - lt, "-00001-of-", 10) != 0 ||
+        strcmp(path + lp - 5, ".gguf") != 0)
+        return 1;
+    int n = 0;
+    for (const char *c = path + lp - lt + 10; c < path + lp - 5; c++) {
+        if (*c < '0' || *c > '9') return 1;
+        n = n * 10 + (*c - '0');
+    }
+    return n > 1 && n <= 512 ? n : 1;
+}
+
 size_t src_path_bytes(const char *path) {
     xtc_fs_stat_t st = XTC_FS_STAT_INIT;
     if (!path || xtc_fs_stat(path, &st) != XTC_OK) return 0;
-    if (!st.is_dir) return (size_t)st.bytes;
+    if (!st.is_dir) {
+        /* A split model's first file: every split beside it, as
+         * open_splits() maps them. */
+        size_t total = (size_t)st.bytes;
+        const int n = split_count_of_name(path);
+        char p[4096];
+        for (int k = 1; k < n; k++)
+            if (split_path(p, sizeof(p), path, k, n)) (void)add_file_size(&total, p);
+        return total;
+    }
     size_t total = 0;
     (void)src_hf_shards(path, add_file_size, &total);
     return total;
 }
 
 /* ── Open / close ────────────────────────────────────────────────────────── */
+
+/* An integer metadata value of any of GGUF's integer types (gguf-split
+ * writes split.no and split.count as u16, split.tensors.count as i32), or
+ * def when the key is absent or another type. */
+static long meta_int(const GGUFHeader *h, const char *key, long def) {
+    const GGUFMeta *m = gguf_meta_find(h, key);
+    if (!m) return def;
+    switch (m->val_type) {
+    case GGUF_VAL_UINT8:  return m->val.u8;
+    case GGUF_VAL_INT8:   return m->val.i8;
+    case GGUF_VAL_UINT16: return m->val.u16;
+    case GGUF_VAL_INT16:  return m->val.i16;
+    case GGUF_VAL_UINT32: return (long)m->val.u32;
+    case GGUF_VAL_INT32:  return m->val.i32;
+    default:              return def;
+    }
+}
+
+/* The name of split k (0-based) of n beside path, a -00001-of-0000N.gguf
+ * (llama.cpp's gguf-split names); 0 when path is not such a name. */
+static int split_path(char *out, size_t cap, const char *path, int k, int n) {
+    char tail[32];
+    snprintf(tail, sizeof(tail), "-%05d-of-%05d.gguf", 1, n);
+    const size_t lp = strlen(path), lt = strlen(tail);
+    if (lp <= lt || strcmp(path + lp - lt, tail) != 0) return 0;
+    snprintf(out, cap, "%.*s-%05d-of-%05d.gguf", (int)(lp - lt), path, k + 1, n);
+    return 1;
+}
+
+/* A split GGUF (llama.cpp's gguf-split: split.count files, each a GGUF of
+ * its own tensors, the first with the model's metadata): maps files 2..N
+ * and adds their tensors, whose data points into their own mappings, to
+ * m->hdr after the first file's. Checks each file's split.no, that no
+ * tensor name repeats and that the total is split.tensors.count. */
+static TernaryError open_splits(SrcModel *m, const char *path, int n) {
+    const long want = meta_int(m->hdr, "split.tensors.count", -1);
+    if (n > 512 || meta_int(m->hdr, "split.no", 0) != 0) {
+        fprintf(stderr, "[src] %s: a split GGUF must be opened at its first file "
+                        "(-00001-of-%05d.gguf)\n", path, n);
+        return TN_ERR_INVALID_CONFIG;
+    }
+    m->splits = (MappedFile *)calloc((size_t)n - 1, sizeof(MappedFile));
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    if (!m->splits || !h) {
+        free(h);
+        return TN_ERR_OOM;
+    }
+    TernaryError e = TN_OK;
+    char p[4096];
+    if (!split_path(p, sizeof(p), path, 0, n)) {
+        fprintf(stderr, "[src] %s: split.count is %d, but the name is not "
+                        "<prefix>-00001-of-%05d.gguf\n", path, n, n);
+        e = TN_ERR_INVALID_CONFIG;
+    }
+    for (int k = 1; e == TN_OK && k < n; k++) {
+        split_path(p, sizeof(p), path, k, n);
+        if ((e = mapped_file_open(&m->splits[k - 1], p)) != TN_OK) {
+            fprintf(stderr, "[src] cannot map split %d of %d: %s\n", k + 1, n, p);
+            break;
+        }
+        m->n_splits = k;
+        m->bytes += m->splits[k - 1].size;
+        memset(h, 0, sizeof(*h));
+        if ((e = gguf_read_header(h, m->splits[k - 1].data, m->splits[k - 1].size)) != TN_OK) {
+            fprintf(stderr, "[src] %s: not a GGUF\n", p);
+            break;
+        }
+        if (meta_int(h, "split.no", -1) != k || meta_int(h, "split.count", -1) != n) {
+            fprintf(stderr, "[src] %s: split.no / split.count say it is not split %d of %d\n",
+                    p, k + 1, n);
+            e = TN_ERR_INVALID_CONFIG;
+        }
+        for (uint64_t i = 0; e == TN_OK && i < h->n_tensors; i++) {
+            if (gguf_find_tensor(m->hdr, h->tensors[i].name)) {
+                fprintf(stderr, "[src] %s: tensor '%s' is also in an earlier split\n", p,
+                        h->tensors[i].name);
+                e = TN_ERR_INVALID_WEIGHTS;
+            } else if (m->hdr->n_tensors >= GGUF_MAX_TENSORS) {
+                fprintf(stderr, "[src] %s: more than %d tensors\n", p, GGUF_MAX_TENSORS);
+                e = TN_ERR_INVALID_WEIGHTS;
+            } else {
+                m->hdr->tensors[m->hdr->n_tensors++] = h->tensors[i];
+            }
+        }
+        gguf_header_free(h);
+    }
+    free(h);
+    if (e == TN_OK && want >= 0 && (uint64_t)want != m->hdr->n_tensors) {
+        fprintf(stderr, "[src] %s: the %d splits hold %llu tensors, split.tensors.count says "
+                        "%ld\n", path, n, (unsigned long long)m->hdr->n_tensors, want);
+        e = TN_ERR_INVALID_WEIGHTS;
+    }
+    return e;
+}
 
 static TernaryError open_gguf(SrcModel *m, const char *path) {
     TernaryError e = mapped_file_open(&m->mf, path);
@@ -286,9 +407,15 @@ static TernaryError open_gguf(SrcModel *m, const char *path) {
     m->bytes = m->mf.size;
     e = gguf_read_header(m->hdr, m->mf.data, m->mf.size);
     if (e != TN_OK) return e;
+    const long n_split = meta_int(m->hdr, "split.count", 1);
+    if (n_split > 1 && (e = open_splits(m, path, (int)n_split)) != TN_OK) return e;
     size_t head = m->hdr->data_region
                 ? (size_t)((const char *)m->hdr->data_region - (const char *)m->mf.data) : 4096;
     m->id = kv_disk_file_id(m->mf.data, m->mf.size, head);
+    /* Every split's sampled pages change the identity. */
+    for (int k = 0; k < m->n_splits; k++)
+        m->id = m->id * 1099511628211ull ^
+                kv_disk_file_id(m->splits[k].data, m->splits[k].size, 4096);
     return TN_OK;
 }
 
@@ -377,6 +504,8 @@ void src_model_close(SrcModel *m) {
     free(m->shards);
     for (size_t i = 0; i < m->n_owned; i++) free(m->owned[i]);
     free(m->owned);
+    for (int k = 0; k < m->n_splits; k++) mapped_file_close(&m->splits[k]);
+    free(m->splits);
     mapped_file_close(&m->mf);
     free(m);
 }
@@ -392,11 +521,15 @@ const GGUFHeader *src_model_header(const SrcModel *m) { return m->hdr; }
 size_t src_model_bytes(const SrcModel *m) { return m->bytes; }
 
 uint64_t src_model_data_offset(const SrcModel *m) {
-    if (m->kind != SRC_KIND_GGUF || !m->hdr->data_region || !m->mf.data) return 0;
+    /* A split file's tensors are in several files: no one offset. */
+    if (m->kind != SRC_KIND_GGUF || !m->hdr->data_region || !m->mf.data || m->n_splits > 0)
+        return 0;
     return (uint64_t)((const char *)m->hdr->data_region - (const char *)m->mf.data);
 }
 
 uint64_t src_model_id(const SrcModel *m) { return m->id; }
+
+int src_model_n_files(const SrcModel *m) { return 1 + m->n_splits; }
 
 size_t src_model_n_tensors(const SrcModel *m) { return (size_t)m->hdr->n_tensors; }
 

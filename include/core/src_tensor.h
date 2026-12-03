@@ -71,8 +71,11 @@ size_t src_model_n_tensors(const SrcModel *m);
 int src_model_tensor(const SrcModel *m, size_t i, SrcTensor *out);
 
 /* File offset of a GGUF's tensor data region (the tensors' offsets count
- * from it); 0 for a Hugging Face directory. */
+ * from it); 0 for a Hugging Face directory or a split GGUF (several files). */
 uint64_t src_model_data_offset(const SrcModel *m);
+
+/* The number of files of a split GGUF (split.count), 1 otherwise. */
+int src_model_n_files(const SrcModel *m);
 
 /* Bytes of the files the model was read from (every shard). */
 size_t src_model_bytes(const SrcModel *m);
@@ -93,10 +96,12 @@ void src_model_take_header(SrcModel *m, GGUFHeader *out);
 /* 1 when path names a directory (the --model test for an HF checkpoint). */
 int src_path_is_dir(const char *path);
 
-/* Bytes a model path holds: the file's size, or for a directory the sum of
+/* Bytes a model path holds: the file's size, with every other split's for
+ * a gguf-split model's -00001-of-NNNNN.gguf; or for a directory the sum of
  * the shard files the loader reads (model.safetensors.index.json's
  * weight_map, else model.safetensors; a consolidated.safetensors beside
- * them is not counted); 0 when unreadable. */
+ * them is not counted); 0 when unreadable. Device sizing (device_setup.c,
+ * device_multi.c) and --models-dir's budget estimate read it. */
 size_t src_path_bytes(const char *path);
 
 #endif /* TN_SRC_TENSOR_H */

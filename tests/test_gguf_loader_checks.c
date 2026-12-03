@@ -37,6 +37,7 @@
 #include "math/q8_0_r16.h"
 #include "backend/q8_0_r16.h"
 #include "memory/mapped_file.h"
+#include "engine/placement.h"
 #include <math.h>
 #include "test_harness.h"
 
@@ -2627,6 +2628,111 @@ static int write_header(const GGUFHeader *h, const char *path) {
     for (uint64_t i = 0; i < h->n_tensors; i++)
         gw_tensor_data(&w, h->tensors[i].data, h->tensors[i].size_bytes);
     return gw_finish(&w);
+}
+
+/* Writes h's tensors [t0, t1) as split k (0-based) of n of a gguf-split
+ * file at path: split.no, split.count and split.tensors.count as
+ * llama.cpp's gguf-split writes them (u16, u16, i32 in the first file), the
+ * model metadata in the first split only. Returns 0 on success. */
+static int write_split(const GGUFHeader *h, const char *path, int k, int n, uint64_t t0,
+                       uint64_t t1) {
+    GgufWriter w;
+    if (gw_init(&w, path) != 0) return -1;
+    if (k == 0) {
+        gw_kv_str(&w, "general.architecture", h->arch);
+        for (uint64_t i = 0; i < h->n_meta; i++) gw_kv_copy(&w, &h->meta[i]);
+    }
+    GGUFMeta m;
+    memset(&m, 0, sizeof(m));
+    m.val_type = GGUF_VAL_UINT16;
+    snprintf(m.key, sizeof(m.key), "split.no");
+    m.val.u16 = (uint16_t)k;
+    gw_kv_copy(&w, &m);
+    snprintf(m.key, sizeof(m.key), "split.count");
+    m.val.u16 = (uint16_t)n;
+    gw_kv_copy(&w, &m);
+    gw_kv_i32(&w, "split.tensors.count", (int32_t)h->n_tensors);
+    for (uint64_t i = t0; i < t1; i++) {
+        const GGUFTensor *t = &h->tensors[i];
+        gw_tensor(&w, t->name, t->n_dims, t->dims, (int)t->type, t->size_bytes);
+    }
+    gw_begin(&w);
+    for (uint64_t i = t0; i < t1; i++)
+        gw_tensor_data(&w, h->tensors[i].data, h->tensors[i].size_bytes);
+    return gw_finish(&w);
+}
+
+/* A file's size in bytes, 0 when it cannot be read. */
+static size_t file_bytes(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    const long n = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    fclose(f);
+    return n > 0 ? (size_t)n : 0;
+}
+
+/* A model in two gguf-split files (row 5-105: llama.cpp's -00001-of-00002
+ * naming) loads from its first file with every tensor of both and gives
+ * the one-file model's logits and its path's size counts both files; the
+ * second file missing, or opening the second file, is refused with the
+ * reason. */
+static void test_split_gguf(void) {
+    GGUFHeader *h = build_llama("llama", 0);
+    const char *one = tn_test_tmp("split_one.gguf");
+    char p1[512], p2[512];
+    snprintf(p1, sizeof(p1), "%s", tn_test_tmp("split_m-00001-of-00002.gguf"));
+    snprintf(p2, sizeof(p2), "%s", tn_test_tmp("split_m-00002-of-00002.gguf"));
+    const uint64_t half = h->n_tensors / 2;
+    const int written = write_header(h, one) == 0 && write_split(h, p1, 0, 2, 0, half) == 0 &&
+                        write_split(h, p2, 1, 2, half, h->n_tensors) == 0;
+    const uint64_t n_all = h->n_tensors;
+    free_bufs();
+    free(h);
+    TEST_ASSERT(written, "one-file and two-split fixtures written");
+    if (!written) return;
+    static LoadedModel A, B;
+    memset(&A, 0, sizeof(A));
+    memset(&B, 0, sizeof(B));
+    const int la = load_gguf_model(&A, one, false, 8, NULL, false) == TN_OK;
+    const int lb = load_gguf_model(&B, p1, false, 8, NULL, false) == TN_OK;
+    TEST_ASSERT(la && lb && B.gguf_hdr.n_tensors == n_all && src_model_n_files(B.src) == 2 &&
+                    src_model_bytes(B.src) > src_model_bytes(A.src) / 2,
+                "the split model loads from its first file with both files' tensors");
+    float d = INFINITY;
+    if (la && lb) {
+        float ra[V];
+        const float *lg = NULL;
+        for (int pos = 0; pos < 3; pos++)
+            lg = transformer_forward(pos + 1, pos, &A.config, &A.weights, A.state, &A.moe_config,
+                                     NULL);
+        memcpy(ra, lg, sizeof(ra));
+        for (int pos = 0; pos < 3; pos++)
+            lg = transformer_forward(pos + 1, pos, &B.config, &B.weights, B.state, &B.moe_config,
+                                     NULL);
+        d = 0.0f;
+        for (int v = 0; v < V; v++) d = fmaxf(d, fabsf(lg[v] - ra[v]));
+    }
+    TEST_ASSERT(d == 0.0f, "the split model gives the one-file model's logits");
+    /* Device sizing reads the model's bytes from its path (src_path_bytes):
+     * a device with room for split 1 but not both must not fit it, as when
+     * only the first file was counted (review w8-models8-3 F7). */
+    const size_t s1 = file_bytes(p1), s2 = file_bytes(p2), all = src_path_bytes(p1);
+    const double room = (double)s1 + (double)s2 / 2.0;
+    TEST_ASSERT(s1 > 0 && s2 > 0 && all == s1 + s2 &&
+                    placement_fit_positions(room, (double)s1, 0.0, 1, 256, 256) == 256 &&
+                    placement_fit_positions(room, (double)all, 0.0, 1, 256, 256) == 0,
+                "the split model's path counts both files: it does not fit room for split 1");
+    if (la) loaded_model_free(&A);
+    if (lb) loaded_model_free(&B);
+    SrcModel *m = NULL;
+    TEST_ASSERT(src_model_open(&m, p2) != TN_OK && !m, "the second split alone is refused");
+    src_model_close(m);
+    m = NULL;
+    unlink(p2);
+    TEST_ASSERT(src_model_open(&m, p1) != TN_OK && !m, "a split model missing a file is refused");
+    src_model_close(m);
+    unlink(p1);
+    unlink(one);
 }
 
 static int ignore_piece(const char *piece, void *ud) {
@@ -6791,6 +6897,7 @@ int main(void) {
     RUN_TEST(test_qwen35_any_type_and_state_reset);
     RUN_TEST(test_qwen35moe_matches_dense);
     RUN_TEST(test_qwen3next_matches_qwen35moe);
+    RUN_TEST(test_split_gguf);
     RUN_TEST(test_qwen35_context_is_the_state);
     RUN_TEST(test_q8_0_projections_zero_copy);
     RUN_TEST(test_bf16_projections_zero_copy);
