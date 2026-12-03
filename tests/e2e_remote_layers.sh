@@ -4,8 +4,9 @@
 # coordinator runs the rest.
 #   - the split answers the golden prompt ("Paris");
 #   - --remote-wire f16 and q8 (2026-12-02): the activations cross as halves
-#     or 8-bit blocks; the greedy golden answer stays Paris, f16's first
-#     16 tokens equal f32's, and an unknown format is refused;
+#     or 8-bit blocks; the greedy golden answer stays Paris, f16's and
+#     f32's texts agree up to the shorter one's end, and an unknown
+#     format is refused;
 #   - the worker killed with SIGKILL mid-run: --perplexity prints no result
 #     and exits 1, a generation exits 1, and the transport error has a
 #     message (2026-11-13: both exited 0, the PPL came from stale logits, and
@@ -204,7 +205,9 @@ else
 fi
 
 # Narrow activations on the wire: f16 keeps the greedy text of f32 here;
-# q8 (about a quarter of the bytes) still answers the golden prompt.
+# q8 (about a quarter of the bytes) still answers the golden prompt. f16's
+# rounding may move where the answer ends (on arnold, AVX2, f32 stops after
+# "Paris." and f16 goes on), so one text need only start with the other.
 # Text on stdout only (stderr has the run's timings).
 GOLDEN=(--prompt "What is the capital of France?" --max-tokens 16 --temperature 0)
 for wf in f32 f16 q8; do
@@ -218,8 +221,9 @@ for wf in f32 f16 q8; do
     fi
 done
 t16=$(gen_text "$TMP/wire_f16.out") t32=$(gen_text "$TMP/wire_f32.out")
-if [ "$t16" = "$t32" ]; then
-    pass "--remote-wire f16: the greedy text equals f32's"
+if [ -n "$t32" ] && [ -n "$t16" ] &&
+   { [ "${t16#"$t32"}" != "$t16" ] || [ "${t32#"$t16"}" != "$t32" ]; }; then
+    pass "--remote-wire f16: the greedy text and f32's agree up to the shorter one's end"
 else
     fail "f16 text '${t16:0:80}' vs f32 '${t32:0:80}'"
 fi
