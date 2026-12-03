@@ -9,6 +9,7 @@
  */
 #include "test_harness.h"
 #include "core/gguf_reader.h"
+#include "core/text_file.h"
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/tokenizer_gguf.h"
 #include <stdint.h>
@@ -348,6 +349,45 @@ static void test_bpe_byte_level(void) {
     tokenizer_free(&t);
 }
 
+/* The official BitNet GGUF's template (eos_token after the generation prompt)
+ * is replaced at load by the model card's, which docs/templates keeps as a
+ * file; any other template is kept as the file has it. */
+static Tokenizer *load_with_template(Tokenizer *t, const char *tmpl) {
+    const char *toks[] = { "<|begin_of_text|>", "<|end_of_text|>", "a" };
+    int32_t ty[] = { 3, 3, 1 };
+    Buf b = { 0 };
+    kv_str(&b, "tokenizer.ggml.model", "gpt2");
+    kv_str(&b, "tokenizer.ggml.pre", "gpt-2");
+    kv_strs(&b, "tokenizer.ggml.tokens", toks, 3);
+    kv_i32s(&b, "tokenizer.ggml.token_type", ty, 3);
+    kv_str(&b, "tokenizer.chat_template", tmpl);
+    return load(t, &b) ? t : NULL;
+}
+
+static void test_broken_bitnet_template(void) {
+    static const char broken[] =
+        "{% for message in messages %}{% if loop.first %}{{ bos_token }}{% endif %}"
+        "{% if message['role'] == 'user' %}{{ 'Human: ' + message['content'] + "
+        "'\\n\\nBITNETAssistant: ' + eos_token }}{% elif message['role'] == 'assistant' %}"
+        "{{ message['content'] + eos_token }}{% endif %}{% endfor %}";
+    Tokenizer t;
+    TEST_ASSERT(load_with_template(&t, broken) != NULL, "load BitNet-style vocab");
+    size_t len = 0;
+    char *card = tn_read_text_file("docs/templates/bitnet-b1.58.jinja", 1 << 16, &len);
+    TEST_ASSERT(card != NULL, "read docs/templates/bitnet-b1.58.jinja");
+    TEST_ASSERT(t.chat_template && card && strcmp(t.chat_template, card) == 0,
+                "the broken template is replaced by the model card's");
+    free(card);
+    tokenizer_free(&t);
+
+    static const char good[] =
+        "{{ bos_token }}{% for m in messages %}{{ m['content'] }}{% endfor %}";
+    TEST_ASSERT(load_with_template(&t, good) != NULL, "load vocab with a working template");
+    TEST_ASSERT(t.chat_template && strcmp(t.chat_template, good) == 0,
+                "a working template is kept");
+    tokenizer_free(&t);
+}
+
 static void test_unknown_pre_tokenizer(void) {
     const char *toks[] = { "a", "b" };
     const char *merges[] = { "a b" };
@@ -459,5 +499,6 @@ int main(void) {
     RUN_TEST(test_unknown_pre_tokenizer);
     RUN_TEST(test_bpe_malformed_utf8);
     RUN_TEST(test_max_tokens);
+    RUN_TEST(test_broken_bitnet_template);
     TEST_SUMMARY();
 }

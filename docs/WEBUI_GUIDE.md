@@ -45,8 +45,9 @@ after a change).
     The reply arrives once the search has chosen a path.
   - *Chat template*: the model's Jinja template as the server uses it (source: `gguf` or `file`).
     Edit it and every request carries your copy as `chat_template`; *Restore model template*
-    undoes it. Needed for GGUFs that ship a broken template (official BitNet b1.58 2B-4T — start
-    from `docs/templates/bitnet-b1.58.jinja`, or launch with `--chat-template-file`). Read-only
+    undoes it. Use it, or launch with `--chat-template-file`, for a GGUF that ships a broken
+    template (davros already replaces the official BitNet b1.58 2B-4T file's with
+    `docs/templates/bitnet-b1.58.jinja` at load). Read-only
     when the server runs `--no-request-template`.
   Your changes are remembered in this browser; the badge on **Settings** counts how many differ
   from the server defaults, and **Reset to server defaults** discards them.

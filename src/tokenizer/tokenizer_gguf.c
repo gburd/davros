@@ -105,6 +105,42 @@ static char *str_cursor_next(StrArrayCursor *c) {
     return s;
 }
 
+/* The model card's chat template for BitNet b1.58 2B-4T (the HF repo's
+ * tokenizer_config.json, the same text as docs/templates/bitnet-b1.58.jinja;
+ * test_tokenizer_types checks that the two stay equal). */
+static const char BITNET_CHAT_TEMPLATE[] =
+    "{%- for message in messages -%}\n"
+    "{%- if loop.first -%}{{ bos_token }}{%- endif -%}\n"
+    "{%- if message['role'] == 'system' -%}{{ 'System: ' + message['content'] | trim"
+    " + '<|eot_id|>' }}\n"
+    "{%- elif message['role'] == 'user' -%}{{ 'User: ' + message['content'] | trim"
+    " + '<|eot_id|>' }}\n"
+    "{%- elif message['role'] == 'assistant' -%}{{ 'Assistant: '"
+    " + message['content'] | trim + '<|eot_id|>' }}\n"
+    "{%- endif -%}\n"
+    "{%- endfor -%}\n"
+    "{%- if add_generation_prompt -%}{{ 'Assistant: ' }}{%- endif -%}\n";
+
+/* Replaces a GGUF chat template known to be broken with a working one.
+ *
+ * The official BitNet b1.58 2B-4T GGUF's template writes eos_token right
+ * after the generation prompt "BITNETAssistant: ", so the model starts a new
+ * document: its first token is BOS, which ends the turn, and every chat answer
+ * comes back empty. bitnet.cpp's built-in "bitnet" format and transformers
+ * (the HF repo's template) both write "User: ...<|eot_id|>Assistant: "
+ * instead; use that. An explicit --chat-template-file still wins, since it
+ * replaces t->chat_template after this loader runs. */
+static void replace_broken_template(Tokenizer *t) {
+    if (!t->chat_template || !strstr(t->chat_template, "BITNETAssistant: ' + eos_token"))
+        return;
+    char *fixed = strdup(BITNET_CHAT_TEMPLATE);
+    if (!fixed) return;
+    free(t->chat_template);
+    t->chat_template = fixed;
+    fprintf(stderr, "[gguf-tok] the GGUF's BitNet chat template ends the prompt with "
+            "eos_token; using the model card's template instead\n");
+}
+
 /* ── Main loader ─────────────────────────────────────────────────────────── */
 
 TernaryError tokenizer_load_from_gguf(Tokenizer *t, const GGUFHeader *hdr) {
@@ -244,6 +280,7 @@ TernaryError tokenizer_load_from_gguf(Tokenizer *t, const GGUFHeader *hdr) {
                 t->chat_template[m->val.string.len] = '\0';
             }
         }
+        replace_broken_template(t);
     }
 
     /* BOS / EOS token IDs — prefer tokenizer.ggml.*_token_id; fall back to

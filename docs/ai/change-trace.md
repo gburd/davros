@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-03: the official BitNet GGUF's chat template replaced at load (wip/w8-api8b, row 3-49)
+
+- What: `tokenizer_load_from_gguf()` replaces a `tokenizer.chat_template` that contains
+  `BITNETAssistant: ' + eos_token` with the model card's template (the text of
+  `docs/templates/bitnet-b1.58.jinja`, kept in tokenizer_gguf.c; test_tokenizer_types checks the
+  two are equal) and logs that it did. `--chat-template-file` still wins (main.c applies it
+  after the loader).
+- Why: the GGUF's template ends the prompt with `<|end_of_text|>`, so the model starts a new
+  document. Measured on arnold (master 1be6938f, ids through /v1/completions, greedy): after
+  BOS + "Human: q\n\nBITNETAssistant: " + EOS the top token is BOS at logprob -5e-9, which
+  `tokenizer_chat_stops_new()` counts as end of turn: 0 tokens, finish "stop". With
+  BOS + "User: q" + `<|eot_id|>` + "Assistant: " (HF tokenizer_config.json, bitnet.cpp's "bitnet"
+  format) the answer is "The capital of France is Paris.". The same ids without the EOS also
+  answer, but no reference writes that prompt.
+- Alternatives: dropping BOS from the chat stops would let the model ramble on a new document;
+  documenting `--chat-template-file` (what master did) left the API returning empty answers.
+- Verified: test_tokenizer_types 72/72 (planted: without the call, 71/72); server on arnold:
+  /v1/chat/completions "The capital of France is Paris.", /v1/config source "gguf".
+
 ### 2026-12-03: K-quant tensor-core GEMM on CUDA without F16 copies (wip/w8-cu8, ROADMAP 5.6, 5-41)
 
 - What: `cu_kq_gemm` (cu_kernels.cu) runs Q4_K, Q6_K and Q8_0 weights in their device layouts
