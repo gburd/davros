@@ -72,7 +72,11 @@
  *      of one-row steps, 17/32 of the F16 cache's bytes;
  *  17. without F16 copies, a K-quant model's 8-row steps run cu_kq_gemm
  *      and may grow to CU_KQ_MAX_ROWS (same_kernel_rows of a part without
- *      the classifier): 32-row and 8-row steps give the same hidden rows.
+ *      the classifier): 32-row and 8-row steps give the same hidden rows;
+ *  18. with a MoE model, after part 14: the model on the device alone, its
+ *      routed experts on the expert kernels: the count covers the part,
+ *      single rows near the CPU's, and S-row steps (same_kernel_rows) the
+ *      bits of 1-row ones.
  * Parts 1-6 run F32 activations (cu_model_set_q8_activations(0)), so they
  * compare kernels at the CPU reference's precision.
  */
@@ -1200,6 +1204,89 @@ static void moe_split(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     else unsetenv("DAVROS_CU_F16_COPIES_MB");
     host_ffn_free(&h);
 }
+
+/* Part 18: a MoE model on the device alone, its routed experts on the
+ * expert kernels (row 5-18): cu_model_fixed_bytes plus the KV covers the
+ * part as in part 12 (without copies); 8 single rows of slot 0 against the
+ * CPU's forward pass, the median within SPLIT_MAX_REL (a near tie in the
+ * router may move a row, as part 14) and the argmax at 6 of 8 or more; then
+ * S = cu_model_same_kernel_rows(1) slots in S-row steps against each slot in
+ * 1-row steps, the same bits: an entry's expert result does not depend on
+ * the step's other rows, and the router stays on the GEMV through 16 rows,
+ * so the experts add no bound of their own to same_kernel_rows. */
+static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
+    enum { S_MAX = 16, P = 6 };
+    const Config *c = &M->config;
+    const MoEConfig *mc = &M->moe_config;
+    int L = c->n_layers, V = c->vocab_size;
+    const char *why = cu_model_supported(c, &M->weights, mc);
+    if (why) {
+        printf("  (the experts on " CU_API ": %s) part 18 skipped\n", why);
+        return;
+    }
+    const char *old = getenv("DAVROS_CU_F16_COPIES_MB");
+    char keep[32] = "", err[256] = "";
+    if (old) snprintf(keep, sizeof(keep), "%s", old);
+    setenv("DAVROS_CU_F16_COPIES_MB", "0", 1);
+    size_t want = cu_model_fixed_bytes(c, &M->weights, mc, 0, L, 320, S_MAX, NULL);
+    const size_t f0 = free_now();
+    CuModel *p = cu_model_create(d, c, &M->weights, mc, 0, L, S_MAX, 320, S_MAX, err, sizeof(err));
+    const size_t f1 = free_now();
+    if (old) setenv("DAVROS_CU_F16_COPIES_MB", keep, 1);
+    else unsetenv("DAVROS_CU_F16_COPIES_MB");
+    TEST_ASSERT(p != NULL, "a MoE model's part with its experts on the device");
+    float *gl = (float *)malloc((size_t)S_MAX * P * V * sizeof(float));
+    float *one = (float *)malloc((size_t)V * sizeof(float));
+    if (!p || !gl || !one) {
+        printf("  %s\n", err);
+        free(gl); free(one); cu_model_free(p);
+        return;
+    }
+    want += (size_t)S_MAX * 320 * cu_model_kv_bytes_per_pos(c, mc, 0, L);
+    check_part_bytes("MoE on the device", want, cu_model_device_bytes(p), f0 > f1 ? f0 - f1 : 0,
+                     cu_model_arena_unused(p));
+    cu_model_set_q8_activations(p, 0);
+    static const int toks[8] = { 1, 504, 3458, 314, 260, 3575, 282, 4649 };
+    double e[8];
+    int same_top = 0;
+    M->state->current_pos = 0;
+    for (int pos = 0; pos < 8; pos++) {
+        int slot = 0;
+        unsigned char w1 = 1;
+        TEST_ASSERT(fwd(p, &toks[pos], &pos, &slot, &w1, 1, one) == 0,
+                    "a MoE step on the device");
+        const float *cl = cpu_step(M, tp, toks[pos], pos);
+        e[pos] = rel_l2(one, cl, V);
+        same_top += argmax(one, V) == argmax(cl, V);
+    }
+    qsort(e, 8, sizeof(e[0]), cmp_double);
+    printf("  MoE on the device, single rows vs the CPU: relative L2 median %.2e, worst %.2e; "
+           "argmax the same at %d of 8\n", e[4], e[7], same_top);
+    TEST_ASSERT(e[4] < SPLIT_MAX_REL, "MoE on the device: the median row within SPLIT_MAX_REL");
+    TEST_ASSERT(same_top >= 6, "MoE on the device: the CPU's argmax at 6 of 8 rows or more");
+    const int S = cu_model_same_kernel_rows(p, 1);
+    TEST_ASSERT(S >= 1 && S <= S_MAX, "MoE on the device: same_kernel_rows within the part's rows");
+    int tk[S_MAX], ps[S_MAX], sl[S_MAX];
+    unsigned char wt[S_MAX];
+    for (int q = 0; q < P; q++) {
+        for (int s = 0; s < S; s++) {
+            tk[s] = 1 + (37 * s + 11 * q) % 1000; ps[s] = q; sl[s] = s; wt[s] = 1;
+        }
+        TEST_ASSERT(fwd(p, tk, ps, sl, wt, S, gl + (size_t)q * S * V) == 0, "an S-row MoE step");
+    }
+    int exact = 0;
+    for (int s = 0; s < S; s++)
+        for (int q = 0; q < P; q++) {
+            int t = 1 + (37 * s + 11 * q) % 1000;
+            unsigned char w1 = 1;
+            TEST_ASSERT(fwd(p, &t, &q, &s, &w1, 1, one) == 0, "a 1-row MoE step");
+            exact += memcmp(one, gl + ((size_t)q * S + s) * V, (size_t)V * sizeof(float)) == 0;
+        }
+    printf("  MoE on the device: %d-row vs 1-row steps, %d/%d bit-identical\n", S, exact, S * P);
+    TEST_ASSERT(exact == S * P, "MoE on the device: S-row and 1-row steps give the same bits");
+    free(gl); free(one);
+    cu_model_free(p);
+}
 #endif
 
 int main(void) {
@@ -1236,6 +1323,7 @@ int main(void) {
     if (M.moe_config.is_moe) {
         (void)cpu_weights(&M);   /* before the upload: it changes a K-quant head */
         moe_split(d, &M, tp);
+        moe_device(d, &M, tp);
         loaded_model_free(&M); threadpool_destroy(tp); cu_dev_close(d);
         TEST_SUMMARY();
     }

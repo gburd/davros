@@ -409,9 +409,20 @@ typedef struct {
     CuTr *tr;
 } CuW;
 
+/* A layer's routed experts on the device (row 5-18): the F32 router
+ * [ne][dim], and gate (e1), up (e3) and down (e2) of every expert in the
+ * GEMV's device layout at strides s13 and s2. */
 typedef struct {
-    CuW    wq, wk, wv, wo, w1, w2, w3;
-    float *rms_att, *rms_ffn, *bq, *bk, *bv, *qn, *kn;
+    float *router;
+    void  *e1, *e3, *e2;
+    int    t13, t2;
+    size_t s13, s2;
+} CuExperts;
+
+typedef struct {
+    CuW       wq, wk, wv, wo, w1, w2, w3;
+    float    *rms_att, *rms_ffn, *bq, *bk, *bv, *qn, *kn;
+    CuExperts ex;   /* ex.router NULL: no device experts (dense, or the MoE split's host layer) */
 } CuLayer;
 
 typedef struct {
@@ -442,6 +453,12 @@ struct CuModel {
     int q8_act;               /* Q8_0 GEMVs read 8-bit activations (default; tests turn it off) */
     void *wtmp;               /* F16 dequant scratch for a weight without a copy (NULL: none) */
     size_t wtmp_bytes;
+    /* Routed experts (some layer's ex.router set): ne experts, top_k picks a
+     * row, ehid wide; scratch for E = max_rows x top_k entries. */
+    int ne, top_k, ehid, moe_sigmoid, moe_norm;
+    float moe_scale;
+    float *rlog, *wgt, *eh, *eh2, *ey;   /* [R][ne], [E], [E][ehid] x 2, [E][dim] */
+    int *pick, *eid, *eer, *eofs;        /* [E] x 3, [ne + 1] */
     int attn_split, attn_chunk;   /* split attention's chunks per row and their length */
     int attn_rows_min;            /* shortest run for cu_attention_rows (0: never) */
     int n_blocks, n_rest;         /* this step: run blocks, rows left to cu_attention (meta) */
@@ -538,9 +555,9 @@ static int map_type(int t) {
     }
 }
 
-/* Why a model's layer l cannot run here, or NULL. host_ffn: the host runs
- * the layer's FFN (the MoE split), so only its attention projections are
- * the device's. */
+/* Why a model's layer l cannot run here, or NULL. host_ffn: the layer has
+ * no dense FFN projections (routed experts, on the host or the device), so
+ * only its attention projections are checked. */
 static const char *layer_unsupported(const TransformerWeights *w, int l, int host_ffn) {
     const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                        w->w1_type[l], w->w2_type[l], w->w3_type[l] };
@@ -566,6 +583,68 @@ static const char *layer_unsupported(const TransformerWeights *w, int l, int hos
     return NULL;
 }
 
+/* A GGUF expert type as a cu_moe_gemv weight type, or -1. */
+static int expert_type(int gguf) {
+    switch (gguf) {
+    case GGUF_TYPE_F16: return CU_WT_F16;
+    case GGUF_TYPE_Q8_0: return CU_WT_Q8_0;
+    case GGUF_TYPE_Q4_K: return CU_WT_Q4K;
+    case GGUF_TYPE_Q6_K: return CU_WT_Q6K;
+    default: return -1;
+    }
+}
+
+/* A layer whose experts the device runs: neither the MoE split's host
+ * layer nor a dense one. */
+static int device_moe(const MoEConfig *mc, const unsigned char *host, int l) {
+    return mc && mc->is_moe && moe_layer_is_moe(mc, l) && !(host && host[l]);
+}
+
+/* Why the device cannot run a MoE model's routed experts (the layers that
+ * are not host's), or NULL; vk_model.c's moe_supported, for the GEMV's
+ * weight types. */
+static const char *moe_unsupported(const Config *cfg, const TransformerWeights *w,
+                                   const MoEConfig *mc, const unsigned char *host) {
+    int dev = 0;
+    for (int l = 0; l < cfg->n_layers; l++) dev += device_moe(mc, host, l);
+    if (!dev) return NULL;
+#if defined(DAVROS_HIP)
+    /* Not run on an AMD GPU yet (none in reach), as the MoE split. */
+    return "routed experts are not tested on HIP yet";
+#endif
+    if (mc->first_k_dense_replace > 0 || mc->moe_layer_step > 0)
+        return "dense layers among the MoE layers are not on the " CU_API " expert path yet";
+    if (mc->n_shared_experts > 0) return "shared experts are not on the " CU_API " path yet";
+    if (mc->num_experts_per_tok < 1 || mc->num_experts_per_tok > CU_MOE_MAXK ||
+        mc->num_experts > CU_MOE_MAXE)
+        return "more experts per token than the " CU_API " router takes";
+    if (mc->expert_gating_func != 0 && mc->expert_gating_func != MOE_GATING_SOFTMAX &&
+        mc->expert_gating_func != MOE_GATING_SIGMOID)
+        return "only softmax and sigmoid expert gating run on " CU_API;
+    if (mc->n_expert_groups > 1 || mc->weight_before_ffn)
+        return "group-limited routing and routing weights before the FFN are not on the " CU_API
+               " path yet";
+    if (!w->has_expert_quant || !w->moe_gate_w || !w->expert_w13_quant_per_layer ||
+        !w->expert_w2_quant_per_layer)
+        return "experts not in the GGUF stacked layout";
+    if (mc->expert_hidden_dim % 32) return "expert width not a multiple of 32";
+    for (int l = 0; l < cfg->n_layers; l++) {
+        if (!device_moe(mc, host, l)) continue;
+        if ((w->moe_probs_b && w->moe_probs_b[l]) || (w->moe_gate_b && w->moe_gate_b[l]) ||
+            (w->moe_b1 && w->moe_b1[l]) || (w->moe_b2 && w->moe_b2[l]) ||
+            (w->moe_b3 && w->moe_b3[l]))
+            return "router and expert biases are not on the " CU_API " path yet";
+        int a = expert_type(w->expert_w13_quant_per_layer[l]);
+        int b = expert_type(w->expert_w2_quant_per_layer[l]);
+        if (a < 0 || b < 0)
+            return "only F16, Q8_0, Q4_K and Q6_K expert weights run on " CU_API " so far";
+        if (((a == CU_WT_Q4K || a == CU_WT_Q6K) && cfg->dim % 256) ||
+            ((b == CU_WT_Q4K || b == CU_WT_Q6K) && mc->expert_hidden_dim % 256))
+            return "K-quant experts need widths that are multiples of 256";
+    }
+    return NULL;
+}
+
 const char *cu_model_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc) {
     return cu_model_supported_split(cfg, w, mc, NULL);
 }
@@ -576,12 +655,12 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
     if (!g_host || !g_host->dequant) return "the " CU_API " module was not given the host's helpers";
     if (w->q35_is_q2_0_model || (mc && (moe_is_recurrent(mc) || mc->has_mla || mc->has_linear_attn || mc->is_ssm)))
         return "only dense attention models run on " CU_API " so far";
-    /* The device runs no experts: a MoE model runs here only with the FFN
-     * of every routed-expert layer on the host (the MoE split). */
-    for (int l = 0; mc && mc->is_moe && l < cfg->n_layers; l++)
-        if (moe_layer_is_moe(mc, l) && !(host && host[l]))
-            return "routed experts run on the host only (--cpu-moe); " CU_API
-                   " has no expert kernels yet";
+    /* Routed experts run on the device (record_moe) or, the MoE split, on
+     * the host. */
+    if (mc && mc->is_moe) {
+        const char *why = moe_unsupported(cfg, w, mc, host);
+        if (why) return why;
+    }
     if (host && !(mc && mc->is_moe)) return "the host runs only routed-expert FFNs";
 #if defined(DAVROS_HIP)
     /* Not run on an AMD GPU yet (none in reach), as tensor parallel. */
@@ -603,7 +682,7 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
         return CU_API " attention takes head widths 64, 128 and 256 with at most 8 query heads per KV head";
     if (cfg->dim % 32 || cfg->hidden_dim % 32) return "model width not a multiple of 32";
     for (int l = 0; l < cfg->n_layers; l++) {
-        const char *why = layer_unsupported(w, l, host && host[l]);
+        const char *why = layer_unsupported(w, l, (host && host[l]) || device_moe(mc, host, l));
         if (why) return why;
     }
     if (!w->embd_f32 && !w->token_embedding_table) return "no embedding table";
@@ -875,13 +954,13 @@ static size_t tp_slice_bytes(int t, int n, int d, int cols, int dj, int c0, int 
 }
 
 /* A weight of loader type t (not trellis), d rows of n, in the device
- * layout of shader type wt: a piece of m's arena, or (m NULL) an
- * allocation of its own whose bytes are added to *total. NULL on failure. */
-static void *upload_plain(CuModel *m, const void *src, int t, int wt, int n, int d, size_t *total) {
+ * layout of shader type wt, on the host: *h a buffer to free (NULL when
+ * src is that layout already); returns what to copy, NULL on failure. */
+static const void *plain_host(const void *src, int t, int wt, int n, int d, unsigned char **hp) {
     size_t e = (size_t)n * (size_t)d;
     unsigned char *h = NULL;
     size_t bytes = plain_bytes(wt, n, d);
-    const void *from = src;
+    *hp = NULL;
     if (wt == CU_WT_F16) {
         if (t == WEIGHT_TYPE_BF16) {
             h = (unsigned char *)malloc(bytes);
@@ -927,7 +1006,17 @@ static void *upload_plain(CuModel *m, const void *src, int t, int wt, int n, int
             memcpy(tl + 16, &f, 4);
         }
     }
-    if (h) from = h;
+    *hp = h;
+    return h ? (const void *)h : src;
+}
+
+/* plain_host's weight on the device: a piece of m's arena, or (m NULL) an
+ * allocation of its own whose bytes are added to *total. NULL on failure. */
+static void *upload_plain(CuModel *m, const void *src, int t, int wt, int n, int d, size_t *total) {
+    size_t bytes = plain_bytes(wt, n, d);
+    unsigned char *h;
+    const void *from = plain_host(src, t, wt, n, d, &h);
+    if (!from) return NULL;
     void *p = NULL;
     if (m) {
         p = dev_upload(m, from, bytes);
@@ -939,6 +1028,37 @@ static void *upload_plain(CuModel *m, const void *src, int t, int wt, int n, int
     free(h);
     if (p && !m) *total += bytes;
     return p;
+}
+
+/* The loader type of a GGUF expert type (expert_type's). */
+static int expert_loader_type(int gguf) {
+    switch (gguf) {
+    case GGUF_TYPE_F16: return WEIGHT_TYPE_F16;
+    case GGUF_TYPE_Q8_0: return WEIGHT_TYPE_Q8_0;
+    case GGUF_TYPE_Q4_K: return WEIGHT_TYPE_Q4K;
+    default: return WEIGHT_TYPE_Q6K;
+    }
+}
+
+/* ne experts of d rows of n (the loader's per-expert pointers ex, GGUF type
+ * gt) as one piece of m's arena, expert e at e x *stride, each in the
+ * GEMV's device layout. NULL on failure. */
+static void *upload_experts(CuModel *m, tn_i8 *const *ex, int gt, int ne, int n, int d,
+                            size_t *stride) {
+    const int wt = expert_type(gt), t = expert_loader_type(gt);
+    const size_t one = plain_bytes(wt, n, d);
+    *stride = one;
+    unsigned char *dst = (unsigned char *)dev_take(m, one * (size_t)ne);
+    if (!dst) return NULL;
+    for (int e = 0; e < ne; e++) {
+        unsigned char *h;
+        const void *from = plain_host(ex[e], t, wt, n, d, &h);
+        int ok = from && cudaMemcpy(dst + (size_t)e * one, from, one, cudaMemcpyHostToDevice) ==
+                             cudaSuccess;
+        free(h);
+        if (!ok) return NULL;
+    }
+    return dst;
 }
 
 static int upload_weight_tr(CuModel *m, CuW *o, const void *src, int t, int n, int d, CuW *const *prev,
@@ -1146,6 +1266,20 @@ static int upload_proj(CuModel *m, CuW *const *ws, int i, const void *src, int t
     return rc;
 }
 
+/* Layer l's router and experts (CuExperts) into m's arena, in
+ * part_layout's order. */
+static int upload_moe(CuModel *m, CuExperts *x, int l) {
+    const TransformerWeights *w = m->w;
+    const int g13 = w->expert_w13_quant_per_layer[l], g2 = w->expert_w2_quant_per_layer[l];
+    x->t13 = expert_type(g13);
+    x->t2 = expert_type(g2);
+    x->router = (float *)dev_upload(m, w->moe_gate_w[l], (size_t)m->ne * (size_t)m->dim * 4);
+    x->e1 = upload_experts(m, w->moe_w1[l], g13, m->ne, m->dim, m->ehid, &x->s13);
+    x->e3 = upload_experts(m, w->moe_w3[l], g13, m->ne, m->dim, m->ehid, &x->s13);
+    x->e2 = upload_experts(m, w->moe_w2[l], g2, m->ne, m->ehid, m->dim, &x->s2);
+    return x->router && x->e1 && x->e3 && x->e2 ? 0 : -1;
+}
+
 /* Uploads layer l of the model into y. Returns 0 or -1. */
 static int upload_layer(CuModel *m, CuLayer *y, const MoEConfig *mc, int l) {
     const TransformerWeights *w = m->w;
@@ -1156,11 +1290,14 @@ static int upload_layer(CuModel *m, CuLayer *y, const MoEConfig *mc, int l) {
     const int ty[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l], w->w1_type[l],
                         w->w2_type[l], w->w3_type[l] };
     /* The model's shapes; a rank takes its share (upload_proj). The MoE
-     * split: a host layer's FFN stays in the host's mmap. */
+     * split: a host layer's FFN stays in the host's mmap; a device MoE
+     * layer's experts follow (upload_moe). */
     const int nn[7] = { dim, dim, dim, fq, dim, fh, dim }, dd[7] = { fq, fk, fk, dim, fh, dim, fh };
-    const int np = m->host && m->host->layers[l] ? 4 : 7;
+    const int host_l = m->host && m->host->layers[l];
+    const int np = host_l || device_moe(mc, NULL, l) ? 4 : 7;
     for (int i = 0; i < np; i++)
         if (upload_proj(m, ws, i, src[i], ty[i], nn[i], dd[i]) != 0) return -1;
+    if (!host_l && device_moe(mc, NULL, l) && upload_moe(m, &y->ex, l) != 0) return -1;
     y->rms_att = (float *)dev_upload(m, w->rms_att_weight[l], (size_t)dim * 4);
     y->rms_ffn = (float *)dev_upload(m, w->rms_ffn_weight[l], (size_t)dim * 4);
     if (!y->rms_att || !y->rms_ffn) return -1;
@@ -1214,6 +1351,21 @@ static int alloc_buffers(CuModel *m) {
         size_t rows = R < CU_GEMV_MAX_ROWS ? R : CU_GEMV_MAX_ROWS;
         m->attn_part = (float *)dev_take(m, rows * (size_t)m->nq * (size_t)m->attn_split *
                                                 (size_t)(m->hd + 2) * 4);
+    }
+    if (m->ne > 0) {   /* routed experts on the device: E = R x top_k entries */
+        const size_t E = R * (size_t)m->top_k, ne = (size_t)m->ne, eh = (size_t)m->ehid;
+        m->rlog = (float *)dev_take(m, R * ne * 4);
+        m->pick = (int *)dev_take(m, E * 4);
+        m->wgt = (float *)dev_take(m, E * 4);
+        m->eid = (int *)dev_take(m, E * 4);
+        m->eer = (int *)dev_take(m, E * 4);
+        m->eofs = (int *)dev_take(m, (ne + 1) * 4);
+        m->eh = (float *)dev_take(m, E * eh * 4);
+        m->eh2 = (float *)dev_take(m, E * eh * 4);
+        m->ey = (float *)dev_take(m, E * dim * 4);
+        if (!m->rlog || !m->pick || !m->wgt || !m->eid || !m->eer || !m->eofs || !m->eh ||
+            !m->eh2 || !m->ey)
+            return -1;
     }
     /* x rows, then pos, slot, idx (R each), run blocks (2R), the rest (R). */
     m->meta_bytes = R * dim * 4 + 6 * R * 4;
@@ -1304,6 +1456,8 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
         return NULL;
     }
     const char *why = cu_model_supported_split(cfg, w, mc, host ? host->layers : NULL);
+    for (int l = l0; !why && tp && l < l1; l++)
+        if (device_moe(mc, NULL, l)) why = "tensor parallel does not split routed experts yet";
     if (why) {
         if (err && err_cap) snprintf(err, err_cap, "%s", why);
         return NULL;
@@ -1317,6 +1471,15 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     m->dim = cfg->dim; m->hidden = cfg->hidden_dim; m->nq = cfg->n_heads; m->nk = cfg->n_kv_heads;
     m->hd = head_width(cfg, mc); m->vocab = cfg->vocab_size;
     m->full_qd = m->hd * m->nq; m->full_hidden = m->hidden;
+    for (int l = l0; l < l1; l++)
+        if (!(host && host->layers[l]) && device_moe(mc, NULL, l)) {
+            m->ne = mc->num_experts; m->top_k = mc->num_experts_per_tok;
+            m->ehid = mc->expert_hidden_dim;
+            m->moe_sigmoid = mc->expert_gating_func == MOE_GATING_SIGMOID;
+            m->moe_norm = mc->expert_weights_norm != 0;
+            m->moe_scale = mc->expert_weights_scale;
+            break;
+        }
     m->tp_n = 1;
     if (tp) {
         /* KV heads split over the ranks, each rank the query heads of its
@@ -1473,7 +1636,8 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
         const int nn[7] = { (int)dim, (int)dim, (int)dim, (int)fqd, (int)dim, (int)fhid, (int)dim };
         const int dd[7] = { (int)fqd, (int)fkvd, (int)fkvd, (int)dim, (int)fhid, (int)dim,
                             (int)fhid };
-        const int np = host && host[l] ? 4 : 7;
+        const int moe_l = !(host && host[l]) && device_moe(mc, NULL, l);
+        const int np = (host && host[l]) || moe_l ? 4 : 7;
         for (int i = 0; i < np; i++) {
             int pn, pd, ts = ty[i];
             size_t b = proj_bytes(i, src[i], &ts, nn[i], dd[i], &sh, (int)hd, n, &pn, &pd);
@@ -1483,6 +1647,16 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
             size_t h = (size_t)pn * (size_t)pd * 2;
             if (wt != CU_WT_F16 && h > *tmp) *tmp = h;
             if (wt == CU_WT_TR && (size_t)pn > tr_wide) tr_wide = (size_t)pn;
+        }
+        if (moe_l) {   /* upload_moe: the router, then gate, up and down of every expert */
+            const size_t ne = (size_t)mc->num_experts, eh = (size_t)mc->expert_hidden_dim;
+            const int a = expert_type(w->expert_w13_quant_per_layer[l]);
+            const int c = expert_type(w->expert_w2_quant_per_layer[l]);
+            if (a < 0 || c < 0) return 0;
+            PIECE(ne * dim * 4);
+            PIECE(ne * plain_bytes(a, (int)dim, (int)eh));
+            PIECE(ne * plain_bytes(a, (int)dim, (int)eh));
+            PIECE(ne * plain_bytes(c, (int)eh, (int)dim));
         }
         PIECE(dim * 4);
         PIECE(dim * 4);
@@ -1516,6 +1690,18 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
     size_t split = ((size_t)max_seq + chunk - 1) / chunk;
     if (split > 1)
         PIECE((R < CU_GEMV_MAX_ROWS ? R : CU_GEMV_MAX_ROWS) * (size_t)sh.nq * split * (hd + 2) * 4);
+    int moe_dev = 0;
+    for (int l = l0; l < l1; l++) moe_dev += !(host && host[l]) && device_moe(mc, NULL, l);
+    if (moe_dev) {   /* alloc_buffers' routed-expert scratch */
+        const size_t E = R * (size_t)mc->num_experts_per_tok, ne = (size_t)mc->num_experts;
+        const size_t eh = (size_t)mc->expert_hidden_dim;
+        PIECE(R * ne * 4);
+        for (int k = 0; k < 4; k++) PIECE(E * 4);
+        PIECE((ne + 1) * 4);
+        PIECE(E * eh * 4);
+        PIECE(E * eh * 4);
+        PIECE(E * dim * 4);
+    }
     PIECE(R * dim * 4 + 6 * R * 4);
     if (n > 1) {   /* tp_part, tp_counter, tp_err */
         PIECE(R * dim * 4);
@@ -1745,11 +1931,47 @@ static void record_attn(CuModel *m, int l, int n) {
     tp_out(m, &y->wo, m->att, n);
 }
 
+/* Layer y's routed experts for n rows of m->xb into the residual m->x, as
+ * vk_model.c's record_moe_set: the router's logits in f32 (the GEMV, or
+ * cuBLAS's F32 GEMM past CU_GEMV_MAX_ROWS rows, never F16 inputs: a
+ * rounded logit can change a row's picks), top-k picks and weights, the
+ * (row, pick) entries grouped by expert, gate and up for every entry from
+ * its row of xb, the gate, down, and the picks' outputs weighted into x in
+ * pick order. Every expert's weights are read once a step for all the
+ * entries that picked it. */
+static void record_moe(CuModel *m, const CuExperts *ex, int n) {
+    void *st = (void *)m->dev->stream;
+    const int dim = m->dim, k = m->top_k, E = n * k;
+    if (n <= CU_GEMV_MAX_ROWS) {
+        CHK(cu_gemv(st, ex->router, CU_WT_F32, m->xb, m->rlog, dim, m->ne, n, 0));
+    } else {
+        const float one = 1.0f, zero = 0.0f;
+        if (cublasGemmEx(m->dev->blas, CUBLAS_OP_T, CUBLAS_OP_N, m->ne, n, dim, &one, ex->router,
+                         CUDA_R_32F, dim, m->xb, CUDA_R_32F, dim, &zero, m->rlog, CUDA_R_32F, m->ne,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
+            m->failed = 1;
+    }
+    CHK(cu_moe_route(st, m->rlog, m->pick, m->wgt, n, m->ne, k, m->moe_sigmoid, m->moe_norm,
+                     m->moe_scale));
+    CHK(cu_moe_sort(st, m->pick, m->eid, m->eer, m->eofs, E, m->ne));
+    const int *o = m->eofs, *er = m->eer;
+    const int eh = m->ehid, ne = m->ne;
+    CHK(cu_moe_gemv(st, ex->e1, ex->s13, ex->t13, m->xb, m->eh, o, er, dim, eh, ne, k, E, 1, 0));
+    CHK(cu_moe_gemv(st, ex->e3, ex->s13, ex->t13, m->xb, m->eh2, o, er, dim, eh, ne, k, E, 1, 0));
+    CHK(cu_act_mul(st, m->eh, m->eh2, (size_t)E * m->ehid, m->cfg->act_type));
+    CHK(cu_moe_gemv(st, ex->e2, ex->s2, ex->t2, m->eh, m->ey, o, er, eh, dim, ne, k, E, 0, 1));
+    CHK(cu_moe_combine(st, m->x, m->ey, m->wgt, n, dim, k));
+}
+
 static void record_ffn(CuModel *m, int l, int n) {
     void *st = (void *)m->dev->stream;
     const CuLayer *y = &m->L[l];
     CHK(cu_rmsnorm(st, m->x, y->rms_ffn, m->xb, m->dim, n, m->cfg->rms_norm_eps));
     m->xh_of = m->xq_of = m->xr_of = NULL;
+    if (y->ex.router) {
+        record_moe(m, &y->ex, n);
+        return;
+    }
     mm(m, &y->w1, m->xb, m->hb, n, 0);
     mm(m, &y->w3, m->xb, m->hb2, n, 0);
     CHK(cu_act_mul(st, m->hb, m->hb2, (size_t)n * m->hidden, m->cfg->act_type));

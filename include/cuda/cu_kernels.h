@@ -31,7 +31,8 @@ extern "C" {
  * sm_89 cannot run on sm_86): NULL, or the runtime's reason. */
 const char *cu_kernels_check(void);
 
-enum { CU_WT_F16 = 1, CU_WT_Q8_0 = 2, CU_WT_Q4K = 3, CU_WT_Q6K = 4 };
+/* Weight types; F32 is only for MoE routers. */
+enum { CU_WT_F16 = 1, CU_WT_Q8_0 = 2, CU_WT_Q4K = 3, CU_WT_Q6K = 4, CU_WT_F32 = 5 };
 
 /* Most rows one GEMV launch takes (cu_gemv loops over chunks of this). */
 #define CU_GEMV_MAX_ROWS 16
@@ -85,6 +86,27 @@ int cu_rope(void *st, float *q, float *k, const int *pos, const float *freq, int
 int cu_add_bias(void *st, float *x, const float *b, int rows, int width);
 /* g = act(g) * u over n elements; act 0 SiLU, 1 ReLU^2. */
 int cu_act_mul(void *st, float *g, const float *u, size_t n, int act);
+/* Routed experts (row 5-18). The most picks a row and experts a layer. */
+#define CU_MOE_MAXK 16
+#define CU_MOE_MAXE 512
+/* logits [rows][ne] to pick and wgt [rows][k]: softmax (or sigmoid), the
+ * top k (lowest index on a tie), renormalised to sum 1 if norm, times
+ * scale (0: 1). -1: k or ne out of range. */
+int cu_moe_route(void *st, const float *logits, int *pick, float *wgt, int rows, int ne, int k,
+                 int sigmoid, int norm, float scale);
+/* The entries pick [entries] grouped by expert in expert, then entry,
+ * order: sorted entry i is entry er[i] of expert eid[i]; ofs[e] ..
+ * ofs[e + 1] are expert e's (ofs: ne + 1 ints). */
+int cu_moe_sort(void *st, const int *pick, int *eid, int *er, int *ofs, int entries, int ne);
+/* For every expert e and sorted entry i of it (entries of them in all),
+ * out[scatter ? er[i] : i] = W_e . in[gather ? er[i] / k : i], W_e [d][n]
+ * of type wt at w + e * stride; an entry's result does not depend on the
+ * other entries. */
+int cu_moe_gemv(void *st, const void *w, size_t stride, int wt, const float *in, float *out,
+                const int *ofs, const int *er, int n, int d, int ne, int k, int entries,
+                int gather, int scatter);
+/* x [rows][dim] += sum over c < k of wgt[r][c] y[r k + c], in pick order. */
+int cu_moe_combine(void *st, float *x, const float *y, const float *wgt, int rows, int dim, int k);
 /* The scales of an 8-bit KV cache (--kv-type i8, 2026-12-02): one F16
  * per 32 elements of a head's row, at the element's offset / 32. NULL in
  * the calls below: the cache's elements are F16. */

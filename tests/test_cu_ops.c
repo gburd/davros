@@ -34,7 +34,12 @@
  *      and Q8_0 weights: every row count 1..CU_KQ_MAX_ROWS has the one-row
  *      bits, acc adds, one row is within float rounding of a double
  *      reference on the F16-rounded weights and activations, and a step
- *      past CU_KQ_MAX_ROWS rows is refused.
+ *      past CU_KQ_MAX_ROWS rows is refused;
+ *   7. routed experts (cu_moe_route, cu_moe_sort, cu_moe_gemv) for 16 rows
+ *      of 6 experts, top 2: the picks are the host's top-k, every entry's
+ *      output is within float rounding of a double reference through its
+ *      expert's dequantized Q4_K weights, and each row count 1..16 gives
+ *      its entries the 16-row step's bits.
  * The KV cache has two slots and two layers and the rows use slot 1,
  * layer 1, so the cache offsets are exercised.
  */
@@ -781,6 +786,122 @@ static void kq_parts(void) {
     cudaFree(xh_d); cudaFree(out_d);
     free(wf); free(one); free(out); free(xh);
 }
+
+/* ── Part 7: routed experts (cu_moe_*) ─────────────────────────────────── */
+
+enum { ME = 6, MK = 2, MR = 16, MN = 256, MD = 72 };
+
+/* Rows' picks and weights on the host, as moe_route_kernel (softmax). */
+static void route_ref(const float *lg, int rows, int *pick, float *wgt) {
+    for (int r = 0; r < rows; r++) {
+        const float *L = lg + (size_t)r * ME;
+        float mx = -3.402823e38f, z = 0.0f, sum = 0.0f;
+        for (int e = 0; e < ME; e++) mx = fmaxf(mx, L[e]);
+        for (int e = 0; e < ME; e++) z += expf(L[e] - mx);
+        for (int i = 0; i < MK; i++) {
+            int best = -1;
+            float bv = -3.402823e38f;
+            for (int e = 0; e < ME; e++) {
+                int taken = 0;
+                for (int j = 0; j < i; j++) taken |= pick[r * MK + j] == e;
+                float v = expf(L[e] - mx) / z;
+                if (!taken && v > bv) { bv = v; best = e; }
+            }
+            pick[r * MK + i] = best;
+            wgt[r * MK + i] = bv;
+            sum += bv;
+        }
+        for (int i = 0; i < MK; i++) wgt[r * MK + i] /= sum;
+    }
+}
+
+/* rows rows of x [MR][MN] through the device's route, sort and gather
+ * GEMV (expert weights [ME] x [MD][MN] Q4_K, F32 logits): out [rows x MK]
+ * [MD] by entry, and pick. 0 or -1. */
+static int moe_run(const void *w_d, size_t stride, const float *lg_d, const float *x_d, int rows,
+                   int *pick_d, float *wgt_d, int *eid_d, int *er_d, int *ofs_d, float *out_d,
+                   float *out, int *pick) {
+    int E = rows * MK;
+    if (cu_moe_route(NULL, lg_d, pick_d, wgt_d, rows, ME, MK, 0, 1, 0.0f) != 0 ||
+        cu_moe_sort(NULL, pick_d, eid_d, er_d, ofs_d, E, ME) != 0 ||
+        cu_moe_gemv(NULL, w_d, stride, CU_WT_Q4K, x_d, out_d, ofs_d, er_d, MN, MD, ME, MK, E, 1,
+                    1) != 0)
+        return -1;
+    return cudaMemcpy(out, out_d, (size_t)E * MD * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                   cudaMemcpy(pick, pick_d, (size_t)E * 4, cudaMemcpyDeviceToHost) == cudaSuccess
+               ? 0 : -1;
+}
+
+static void moe_parts(void) {
+    const size_t one = (size_t)MD * MN / 256 * 144;
+    float *wf = (float *)malloc((size_t)ME * MD * MN * 4);
+    float *x = (float *)malloc((size_t)MR * MN * 4), *lg = (float *)malloc((size_t)MR * ME * 4);
+    float *out = (float *)malloc((size_t)MR * MK * MD * 4);
+    float *all = (float *)malloc((size_t)MR * MK * MD * 4);
+    float *wgt = (float *)malloc((size_t)MR * MK * 4);
+    int pick[MR * MK], pr[MR * MK];
+    unsigned char *wq = (unsigned char *)malloc(one * ME);
+    int ok = wf && x && lg && out && all && wgt && wq;
+    for (int e = 0; ok && e < ME; e++) {
+        unsigned char *g = wq + e * one;
+        for (size_t i = 0; i < one; i++) g[i] = (unsigned char)(int)((frand() + 1.0f) * 127.5f);
+        for (size_t b = 0; b < one / 144; b++) {
+            put_half(g + b * 144, 0.002f + 0.001f * frand());
+            put_half(g + b * 144 + 2, 0.001f + 0.0005f * frand());
+        }
+        gguf_dequant_q4_k(wf + (size_t)e * MD * MN, g, (size_t)MD * MN);
+    }
+    for (int i = 0; ok && i < MR * MN; i++) x[i] = frand();
+    for (int i = 0; ok && i < MR * ME; i++) lg[i] = 2.0f * frand();
+    void *w_d = ok ? dev_copy(wq, one * ME) : NULL;
+    float *x_d = ok ? (float *)dev_copy(x, (size_t)MR * MN * 4) : NULL;
+    float *lg_d = ok ? (float *)dev_copy(lg, (size_t)MR * ME * 4) : NULL;
+    float *out_d = (float *)dev_copy(NULL, (size_t)MR * MK * MD * 4);
+    float *wgt_d = (float *)dev_copy(NULL, MR * MK * 4);
+    int *pick_d = (int *)dev_copy(NULL, MR * MK * 4), *eid_d = (int *)dev_copy(NULL, MR * MK * 4);
+    int *er_d = (int *)dev_copy(NULL, MR * MK * 4), *ofs_d = (int *)dev_copy(NULL, (ME + 1) * 4);
+    ok = ok && w_d && x_d && lg_d && out_d && wgt_d && pick_d && eid_d && er_d && ofs_d;
+    TEST_ASSERT(ok, "expert buffers on the device");
+    if (ok) {
+        /* All MR rows against the host: the picks, then each entry's row
+         * through its expert in double. */
+        TEST_ASSERT(moe_run(w_d, one, lg_d, x_d, MR, pick_d, wgt_d, eid_d, er_d, ofs_d, out_d, all,
+                            pick) == 0, "expert step");
+        float wr[MR * MK];
+        route_ref(lg, MR, pr, wr);
+        int same_pick = memcmp(pick, pr, sizeof(pick)) == 0;
+        double worst = 0;
+        for (int i = 0; i < MR * MK; i++) {
+            double ref[MD];
+            const float *we = wf + (size_t)pr[i] * MD * MN, *xr = x + (size_t)(i / MK) * MN;
+            for (int j = 0; j < MD; j++) {
+                double s = 0;
+                for (int c = 0; c < MN; c++) s += (double)we[(size_t)j * MN + c] * xr[c];
+                ref[j] = s;
+            }
+            double e = rel_l2(all + (size_t)i * MD, ref, MD);
+            if (e > worst) worst = e;
+        }
+        /* Each row count 1..MR: the first rows' entries have the bits of
+         * the MR-row step's. */
+        int same = 0, total = 0;
+        for (int r = 1; r <= MR; r++) {
+            TEST_ASSERT(moe_run(w_d, one, lg_d, x_d, r, pick_d, wgt_d, eid_d, er_d, ofs_d, out_d,
+                                out, pick) == 0, "expert step");
+            for (int i = 0; i < r * MK; i++, total++)
+                same += memcmp(out + (size_t)i * MD, all + (size_t)i * MD, MD * 4) == 0;
+        }
+        printf("  routed experts: picks %s the host's; entries vs the double reference %.2e; "
+               "1..%d rows: %d/%d entries bit-identical to the %d-row step\n",
+               same_pick ? "equal" : "differ from", worst, MR, same, total, MR);
+        TEST_ASSERT(same_pick, "cu_moe_route picks as the host's top-k");
+        TEST_ASSERT(worst < 1e-5, "cu_moe_gemv matches the double reference");
+        TEST_ASSERT(same == total, "cu_moe_gemv: an entry's bits do not depend on the step's rows");
+    }
+    cudaFree(w_d); cudaFree(x_d); cudaFree(lg_d); cudaFree(out_d); cudaFree(wgt_d);
+    cudaFree(pick_d); cudaFree(eid_d); cudaFree(er_d); cudaFree(ofs_d);
+    free(wf); free(x); free(lg); free(out); free(all); free(wgt); free(wq);
+}
 #endif
 
 int main(void) {
@@ -816,6 +937,7 @@ int main(void) {
     gemv_parts();
     fgemv_parts();
     kq_parts();
+    moe_parts();
     attn_parts(mask);
     allreduce_parts();
     TEST_SUMMARY();

@@ -4,6 +4,30 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-03: routed experts on CUDA (wip/w8-cu8, ROADMAP 5.4 / 5.5, 5-18)
+
+- What: a MoE layer's FFN runs on the GPU: the router's logits in f32 (the GEMV with the new
+  CU_WT_F32 type, cuBLAS F32 past 16 rows), `cu_moe_route` (softmax or sigmoid, top k, the
+  lowest index on a tie, renormalised and scaled), `cu_moe_sort` (entries by expert, then by
+  entry), `cu_moe_gemv` for gate and up (gathering each entry's row) and down (scattering to the
+  entry), `act_mul`, `cu_moe_combine` (in pick order). `CuExperts` holds a layer's router and
+  its stacked experts in the GEMV's device layouts; `part_layout` and `alloc_buffers` count
+  them and their scratch. `moe_unsupported` (vk_model.c's moe_supported for the GEMV's types)
+  replaces the refusal of every MoE model without `--cpu-moe`; HIP and tensor parallel still
+  refuse device experts.
+- Why: CUDA ran MoE models only as the MoE split, the experts on the CPU, which on a model that
+  fits the GPU is the slow half: on a T4, Qwen3-0.9B-A0.6B Q4_K_M serves 161 / 239 / 317 tok/s
+  at 1 / 4 / 16 requests (256 in / 128 out) against 18 / 22 / 23 with `--cpu-moe`; decode step
+  1 / 4 / 16 rows 6.0 / 9.4 / 21.2 ms.
+- Exactness: `cu_moe_gemv` stages each tile of an expert's entries' rows in shared memory and
+  sums each output as gemv_kernel does (the lane's chunks in order, then warp_sum), so an
+  entry's bits do not depend on the step's other rows or on the kernel instance (1, 2, 4, 8 or
+  16 entries a pass): test_cu_ops part 7, test_cu_model part 18 (S-row and 1-row steps); a plant
+  with another warp-sum order in the 16-entry instance fails part 7.
+- Not done: shared experts, leading dense layers, biased routers and the gating of GPT-OSS and
+  Llama 4 (refused, as on Vulkan); experts on tensor cores for prefill (the GEMV reads each
+  expert's weights once per 16 entries).
+
 ### 2026-12-03: chatml fallback for GGUFs without a chat template (wip/w8-api8b, row 3-47)
 
 - What: `chat_template_detect_vocab()` returns chatml where it returned "plain" (llama3 and

@@ -1357,7 +1357,7 @@ static int moe_split_wanted(const DvBackendOps *ops, DvDevice *gd, const Config 
         }
         *cpu = o->cpu_moe;
         /* --n-cpu-moe N short of every layer keeps the other experts on the
-         * GPU: the device must run them (Vulkan; CUDA has no expert kernels). */
+         * GPU: the device must run them. */
         int all = 1;
         for (int l = o->cpu_moe; l < cfg->n_layers && all; l++) all = !moe_layer_is_moe(mc, l);
         if (!all && ops->supported(gd, cfg, w, mc)) {

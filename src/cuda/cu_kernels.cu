@@ -78,7 +78,10 @@ static __device__ __forceinline__ uint32_t q4k_byte(uint4 h, uint32_t i) {
  * layouts are the header's. */
 static __device__ __forceinline__ void load16(const uint8_t *w, int wt, int n, int d, int j, int c,
                                               float4 o[4]) {
-    if (wt == CU_WT_F16) {
+    if (wt == CU_WT_F32) {
+        const float4 *p = (const float4 *)(w + ((size_t)j * n + (size_t)c * 16) * 4);
+        o[0] = __ldg(p); o[1] = __ldg(p + 1); o[2] = __ldg(p + 2); o[3] = __ldg(p + 3);
+    } else if (wt == CU_WT_F16) {
         const uint4 *p = (const uint4 *)(w + ((size_t)j * n + (size_t)c * 16) * 2);
         uint4 a = __ldg(p), b = __ldg(p + 1);
         o[0] = h2x2(a.x, a.y); o[1] = h2x2(a.z, a.w); o[2] = h2x2(b.x, b.y); o[3] = h2x2(b.z, b.w);
@@ -691,6 +694,198 @@ __global__ void act_mul_kernel(float *g, const float *u, size_t n, int act) {
 
 extern "C" int cu_act_mul(void *st, float *g, const float *u, size_t n, int act) {
     act_mul_kernel<<<(unsigned)((n + 255) / 256), 256, 0, ST(st)>>>(g, u, n, act);
+    return LAUNCHED();
+}
+
+/* ── Routed experts (row 5-18) ─────────────────────────────────────────────
+ * The Vulkan module's MoE path (moe_route, moe_sort, moe_mm, moe_combine)
+ * on CUDA: a step's rows pick k experts each from the router's logits, the
+ * (row, pick) entries are grouped by expert, each expert's gate, up and
+ * down run once for every entry that picked it, and the picks' outputs are
+ * weighted into the residual in pick order. */
+
+/* Thread per row, as moe_router_select on the CPU: softmax (or sigmoid)
+ * over the row's ne logits, the top k by probability (the lowest index
+ * wins a tie), optionally renormalised to sum 1, then scaled. */
+__global__ void moe_route_kernel(const float *logits, int *pick, float *wgt, int rows, int ne,
+                                 int k, int sigmoid, int norm, float scale) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const float *L = logits + (size_t)r * ne;
+    float mx = -3.402823e38f, z = 0.0f;
+    if (!sigmoid) {
+        for (int e = 0; e < ne; e++) mx = fmaxf(mx, L[e]);
+        for (int e = 0; e < ne; e++) z += expf(L[e] - mx);
+    }
+    int sel[CU_MOE_MAXK];
+    float sw[CU_MOE_MAXK], sum = 0.0f;
+    for (int i = 0; i < k; i++) {
+        int best = -1;
+        float bv = -3.402823e38f;
+        for (int e = 0; e < ne; e++) {
+            bool taken = false;
+            for (int j = 0; j < i; j++) taken = taken || sel[j] == e;
+            float v = sigmoid ? 1.0f / (1.0f + expf(-L[e])) : expf(L[e] - mx) / z;
+            if (!taken && v > bv) { bv = v; best = e; }
+        }
+        sel[i] = best;
+        sw[i] = bv;
+        sum += bv;
+    }
+    sum = norm ? fmaxf(sum, 6.103515625e-5f) : 1.0f;
+    float sc = scale != 0.0f ? scale : 1.0f;
+    for (int i = 0; i < k; i++) {
+        pick[(size_t)r * k + i] = sel[i];
+        wgt[(size_t)r * k + i] = sw[i] / sum * sc;
+    }
+}
+
+/* One block: entries r * k + c grouped by expert, in expert order and in
+ * entry order within an expert (so the result does not depend on the
+ * schedule): sorted entry i has expert eid[i] and entry er[i]; ofs[e] ..
+ * ofs[e + 1] are expert e's. A counting sort over at most CU_MOE_MAXE
+ * experts, its scan and scatter in one thread (E is a step's rows x k). */
+__global__ void moe_sort_kernel(const int *pick, int *eid, int *er, int *ofs, int E, int ne) {
+    __shared__ int cnt[CU_MOE_MAXE + 1];
+    for (int e = threadIdx.x; e <= ne; e += blockDim.x) cnt[e] = 0;
+    __syncthreads();
+    for (int i = threadIdx.x; i < E; i += blockDim.x) atomicAdd(&cnt[pick[i] + 1], 1);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int e = 0; e < ne; e++) cnt[e + 1] += cnt[e];
+        for (int e = 0; e <= ne; e++) ofs[e] = cnt[e];
+        for (int i = 0; i < E; i++) {
+            int e = pick[i], at = cnt[e]++;
+            eid[at] = e;
+            er[at] = i;
+        }
+    }
+}
+
+/* The expert GEMV over sorted entries: block (j tile, expert e) runs the
+ * entries ofs[e] .. ofs[e + 1] through expert e's weights (at w + e *
+ * stride, the GEMV's device layout), as gemv_kernel does a step: its
+ * GEMV_WARPS warps own MOE_WR weight rows each, and MOE_R entries at a
+ * time have their rows staged a 32-chunk tile at a time in shared memory,
+ * so each weight chunk is read once for them and each staged chunk serves
+ * every warp. in: entry i's row is in[gather ? er[i] / k : i]; out: row
+ * (scatter ? er[i] : i). Each output is its lane's chunks in order, then
+ * warp_sum, so an entry's result does not depend on the other entries of
+ * its expert, how many there are, or MOE_R and MOE_WR. */
+template <int MOE_R, int MOE_WR>
+__global__ void __launch_bounds__(GEMV_WARPS * 32)
+moe_gemv_kernel(const uint8_t *__restrict__ w, size_t stride, int wt,
+                const float *__restrict__ in, float *__restrict__ out,
+                const int *__restrict__ ofs, const int *__restrict__ er, int n, int d, int k,
+                int gather, int scatter) {
+    __shared__ float4 xs[MOE_R][4][GEMV_KT];
+    __shared__ int rows_of[MOE_R];
+    int lane = threadIdx.x & 31, e = blockIdx.y;
+    int j0 = (blockIdx.x * GEMV_WARPS + (threadIdx.x >> 5)) * MOE_WR;
+    const uint8_t *we = w + (size_t)e * stride;
+    const int i0 = ofs[e], i1 = ofs[e + 1], nc = n / 16;
+    for (int b = i0; b < i1; b += MOE_R) {
+        const int nr = min(MOE_R, i1 - b);
+        __syncthreads();   /* the previous entries' tiles and rows_of are read */
+        const int t = (int)threadIdx.x;
+        if (t < MOE_R) rows_of[t] = gather ? er[b + (t < nr ? t : 0)] / k : b + (t < nr ? t : 0);
+        float s[MOE_WR][MOE_R];
+#pragma unroll
+        for (int q = 0; q < MOE_WR; q++)
+#pragma unroll
+            for (int r = 0; r < MOE_R; r++) s[q][r] = 0.0f;
+        for (int c0 = 0; c0 < nc; c0 += GEMV_KT) {
+            const int kn = min(GEMV_KT, nc - c0), c = c0 + (lane < kn ? lane : 0);
+            float4 wv[MOE_WR][4];
+#pragma unroll
+            for (int q = 0; q < MOE_WR; q++) load16(we, wt, n, d, min(j0 + q, d - 1), c, wv[q]);
+            __syncthreads();   /* rows_of written; the previous tile read */
+            for (int t = threadIdx.x; t < MOE_R * GEMV_KT * 4; t += blockDim.x) {
+                int r = t / (GEMV_KT * 4), cc = (t / 4) % GEMV_KT, qq = t % 4;
+                float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (r < nr && cc < kn) {
+                    const float *src = in + (size_t)rows_of[r] * n + (size_t)(c0 + cc) * 16;
+                    v = *(const float4 *)(src + qq * 4);
+                }
+                xs[r][qq][cc] = v;
+            }
+            __syncthreads();
+            if (lane >= kn) continue;
+#pragma unroll
+            for (int r = 0; r < MOE_R; r++) {
+                if (r >= nr) continue;
+                float4 x0 = xs[r][0][lane], x1 = xs[r][1][lane];
+                float4 x2 = xs[r][2][lane], x3 = xs[r][3][lane];
+#pragma unroll
+                for (int q = 0; q < MOE_WR; q++) s[q][r] += dot16(wv[q], x0, x1, x2, x3);
+            }
+        }
+#pragma unroll
+        for (int q = 0; q < MOE_WR; q++)
+#pragma unroll
+            for (int r = 0; r < MOE_R; r++) {
+                float v = warp_sum(s[q][r]);
+                if (((q * MOE_R + r) & 31) == lane && r < nr && j0 + q < d) {
+                    int i = b + r;
+                    out[(size_t)(scatter ? er[i] : i) * d + j0 + q] = v;
+                }
+            }
+    }
+}
+
+/* x[r][j] += sum over c < k of wgt[r][c] y[r k + c][j], in pick order. */
+__global__ void moe_combine_kernel(float *x, const float *y, const float *wgt, int rows, int dim,
+                                   int k) {
+    size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (size_t)rows * dim) return;
+    int r = (int)(t / dim), j = (int)(t % dim);
+    float s = x[t];
+    for (int c = 0; c < k; c++) s += wgt[(size_t)r * k + c] * y[((size_t)r * k + c) * dim + j];
+    x[t] = s;
+}
+
+extern "C" int cu_moe_route(void *st, const float *logits, int *pick, float *wgt, int rows, int ne,
+                            int k, int sigmoid, int norm, float scale) {
+    if (k < 1 || k > CU_MOE_MAXK || ne < k || ne > CU_MOE_MAXE) return -1;
+    unsigned g = (unsigned)((rows + 127) / 128);
+    moe_route_kernel<<<g, 128, 0, ST(st)>>>(logits, pick, wgt, rows, ne, k, sigmoid, norm, scale);
+    return LAUNCHED();
+}
+
+extern "C" int cu_moe_sort(void *st, const int *pick, int *eid, int *er, int *ofs, int entries,
+                           int ne) {
+    if (ne > CU_MOE_MAXE) return -1;
+    moe_sort_kernel<<<1, 256, 0, ST(st)>>>(pick, eid, er, ofs, entries, ne);
+    return LAUNCHED();
+}
+
+extern "C" int cu_moe_gemv(void *st, const void *w, size_t stride, int wt, const float *in,
+                           float *out, const int *ofs, const int *er, int n, int d, int ne, int k,
+                           int entries, int gather, int scatter) {
+    /* An expert holds at most the step's rows (each row picks it once), so
+     * R covers a step's entries for an expert in one pass up to 16 rows. */
+    const int rows = entries / k;
+    const uint8_t *wb = (const uint8_t *)w;
+    dim3 b(GEMV_WARPS * 32);
+#define MOE_LAUNCH(R, WR)                                                                  \
+    moe_gemv_kernel<R, WR><<<dim3((unsigned)((d + GEMV_WARPS * WR - 1) / (GEMV_WARPS * WR)), \
+                                  (unsigned)ne),                                           \
+                             b, 0, ST(st)>>>(wb, stride, wt, in, out, ofs, er, n, d, k, gather,   \
+                                             scatter)
+    /* T4 sweep, Qwen3-0.9B-A0.6B Q4_K_M (2026-12-03): weight rows a warp by rows. */
+    if (rows <= 1) MOE_LAUNCH(1, 1);
+    else if (rows <= 2) MOE_LAUNCH(2, 1);
+    else if (rows <= 4) MOE_LAUNCH(4, 4);
+    else if (rows <= 8) MOE_LAUNCH(8, 2);
+    else MOE_LAUNCH(16, 4);
+#undef MOE_LAUNCH
+    return LAUNCHED();
+}
+
+extern "C" int cu_moe_combine(void *st, float *x, const float *y, const float *wgt, int rows,
+                              int dim, int k) {
+    size_t t = (size_t)rows * dim;
+    moe_combine_kernel<<<(unsigned)((t + 255) / 256), 256, 0, ST(st)>>>(x, y, wgt, rows, dim, k);
     return LAUNCHED();
 }
 
