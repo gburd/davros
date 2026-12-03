@@ -808,7 +808,8 @@ run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS) $(if $(filter 1,$(VULKAN)),$(VK_M
 # ROOM message resends nothing, so a hand-back to a full mailbox waits forever; bug 9: a GPU
 # stage is collected without waiting for its fence; bug 10: kick_device rotates its first
 # group per call, which starves a group in the runs without fences, with two groups only
-# (three or more rotate through every group), so it runs with DST_SHAPE=2x2; bug 11: the queue
+# (three or more rotate through every group), so it runs with DST_SHAPE=2x2, and the
+# sweep's replays (tests/dst/engine.c REPLAYS) catch it at 3x2 and 4x2; bug 11: the queue
 # ignores "priority"; bug 12: kick_device tries the first two groups only, so a third group's
 # jobs never finish; bug 13: the hang watchdog times an exclusive job
 # from its submit and ignores its progress); bugs 7 and 14 are in

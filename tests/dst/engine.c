@@ -501,10 +501,16 @@ static int reserve_admission(uint64_t seed) {
  *     refused (libxtc's proc.mbox.spurious_full), its jobs never admitted.
  *   0xf1ce27fb0ed664ae, 3x2 (its own shape): the engine restarted with no
  *     GPU stage in flight never monitored the fence waiter again, and the
- *     waiter's later death left a stage nobody collected. */
+ *     waiter's later death left a stage nobody collected.
+ * And two that catch planted bug 10 (kick_device rotating its first group
+ * per call starves a group of two), whose catch at 0x8441b84bf696f904
+ * (DST_SHAPE=2x2) went with the fixes for the two above: index 3281 and
+ * 4490 of the default stream. */
 static const struct { uint64_t seed; const char *shape; } REPLAYS[] = {
     { 0x674de43e241bda38ULL, "2x2" },
     { 0xf1ce27fb0ed664aeULL, "3x2" },
+    { 0xc4ff12686a7abe2aULL, "3x2" },
+    { 0xf8fcef72913ebd57ULL, "4x2" },
 };
 static const char *g_shape_force;   /* a replay's shape, over DST_SHAPE */
 
