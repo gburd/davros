@@ -425,7 +425,10 @@ grep -h 'reconnected to' "$TMP/prec.err"
 # fresh worker (2026-11-15 review: it waited forever).
 $BIN "${COMMON[@]}" "${REMOTE[@]}" --remote-retry-s 20 --client-timeout 2 "${GEN[@]}" > "$TMP/hang.out" 2> "$TMP/hang.err" &
 rec_pid=$!
-for _ in $(seq 1 600); do [ "$(gen_text "$TMP/hang.out" | wc -c)" -gt 33 ] && break; sleep 0.05; done
+for _ in $(seq 1 600); do
+    [ "$(gen_text "$TMP/hang.out" | wc -c)" -gt 33 ] && break
+    sleep 0.05
+done
 HUNG_PID=$WORKER_PID
 kill -STOP "$HUNG_PID"
 t0=$(date +%s%N)
