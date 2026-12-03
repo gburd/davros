@@ -130,7 +130,9 @@ int main(void) {
     vk_model_set_host(dv_backend_host());
     ThreadPool *tp = threadpool_create(4);
     static LoadedModel M;
-    TEST_ASSERT(load_gguf_model(&M, path, true, 0, tp, false) == TN_OK, "load model");
+    const int loaded = load_gguf_model(&M, path, true, 0, tp, false) == TN_OK;
+    TEST_ASSERT(loaded, "load model");
+    if (!loaded) { threadpool_destroy(tp); vk_close(vk); TEST_SUMMARY(); }
     {
         /* Which projection formats the model has (layer 0 and its FFN down). */
         const TransformerWeights *w = &M.weights;
