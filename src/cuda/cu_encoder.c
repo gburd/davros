@@ -375,7 +375,9 @@ static int ensure_scratch(CuEnc *e, int n) {
         if (cudaMalloc(&p, (size_t)1 << 60) == cudaSuccess) cudaFree(p);
         return -1;
     }
-    if (n <= e->cap) return 0;
+    /* A run under a quarter of the scratch gives it back for its own size, so one large
+     * request does not hold its scratch for the model's lifetime (row 5-90). */
+    if (n <= e->cap && 4 * (size_t)n >= (size_t)e->cap) return 0;
     free_scratch(e);
     const size_t nd = (size_t)n * e->dim * 4, nf = (size_t)n * e->ff_max * 4;
     const size_t wide = (size_t)(e->ff_max > e->dim ? e->ff_max : e->dim);

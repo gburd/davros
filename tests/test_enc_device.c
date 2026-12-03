@@ -200,6 +200,8 @@ static void one_model(const DvBackendOps *ops, DvDevice *dv, const char *path, T
     float *a = (float *)malloc((size_t)dim * 3 * sizeof(float)), *b = (float *)malloc((size_t)dim * 3 * sizeof(float));
     /* Step 1: pooled embeddings, one sequence of 9 rows and one of max_n. */
     const int lens[2] = { 9, max_n };
+    const size_t mem0 = ops->enc_memory(ge);   /* the weights, before any scratch */
+    size_t mem_big = 0;
     for (int k = 0; k < 2; k++) {
         fill_ids(ids, lens[k], ew->vocab, 7 + k);
         int okc = encoder_embed(cw, ids, lens[k], ENC_POOL_MEAN, a, &cpu) == TN_OK;
@@ -208,6 +210,18 @@ static void one_model(const DvBackendOps *ops, DvDevice *dv, const char *path, T
         snprintf(msg, sizeof(msg), "%d rows: the GPU's embedding is the CPU's (rel L2 %.3g, tol %.0e)", lens[k],
                  d, tol);
         TEST_ASSERT(okc && okg && d < tol, msg);
+        if (k == 1) mem_big = ops->enc_memory(ge);
+    }
+    /* Step 1b (row 5-90): after the max_n-row run, a 9-row run gives most of that scratch
+     * back (it keeps what 9 rows need). */
+    if (max_n >= 64) {
+        fill_ids(ids, 9, ew->vocab, 11);
+        TEST_ASSERT(encoder_embed(ew, ids, 9, ENC_POOL_MEAN, b, &gpu) == TN_OK, "9 rows after it");
+        const size_t mem_small = ops->enc_memory(ge);
+        snprintf(msg, sizeof(msg), "device memory: weights %.1f MB, after %d rows %.1f MB, after 9 "
+                 "rows %.1f MB", (double)mem0 / 1e6, max_n, (double)mem_big / 1e6,
+                 (double)mem_small / 1e6);
+        TEST_ASSERT(mem_big > mem0 && mem_small - mem0 < (mem_big - mem0) / 8, msg);
     }
     /* Step 2: three sequences in one batch; the middle one alone. */
     const int n3[3] = { 5, 70, 33 };
