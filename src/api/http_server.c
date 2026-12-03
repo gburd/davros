@@ -1672,7 +1672,8 @@ static void run_exclusive(EngineJob *job, void *ud) {
          * the primary's batched steps use that pool, so it self-scores. */
         PrmModel *prm = sh == &ctx->engine ? ctx->prm : NULL;
         if (generate_mcts(cfg, w, rs, sh->mc, sh->tok, sh->tp,
-                          job->prompt, question, &plain, &job->mcts, prm, exclusive_plain_piece, job,
+                          job->prompt, question, &plain, &job->mcts, prm,
+                          exclusive_plain_piece, job,
                           exclusive_abort, &job->mcts_result) != TN_OK &&
             job->stats.completion_tokens == 0)
             job->stats.finish_reason = GEN_FINISH_ERROR;

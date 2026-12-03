@@ -287,7 +287,8 @@ start_server --serve-model "second=$TMP/dir/second.gguf" --prm "$MODEL" || exit 
 r=$($PY - "$PORT" <<'PY'
 import json, sys, threading, urllib.request
 U = f"http://127.0.0.1:{sys.argv[1]}/v1/chat/completions"
-primary = json.load(urllib.request.urlopen(U.replace("chat/completions", "models")))["data"][0]["id"]
+M = U.replace("chat/completions", "models")
+primary = json.load(urllib.request.urlopen(M))["data"][0]["id"]
 res = []
 def req(model, mcts):
     b = {"model": model, "messages": [{"role": "user", "content": "What is 17 * 23?"}],
@@ -310,7 +311,8 @@ ok = (len(res) == 7 and all(x[2] == 200 for x in res)
 print("ok" if ok else "bad %s" % res)
 PY
 )
-[ "$r" = ok ] && pass "mcts on a served model beside primary traffic, with --prm: it self-scores, nothing hangs" \
+[ "$r" = ok ] \
+    && pass "mcts on a served model beside primary traffic, with --prm: it self-scores, no hang" \
     || fail "mcts on a served model with --prm: $r"
 stop_server
 
@@ -450,7 +452,8 @@ run 1 '[["first",1]]' > /dev/null   # loaded before the long request holds it
 # first on a fast host, and the budget then evicts the idle model: 200). The
 # client hangs up once the 409 is in, which stops the request.
 curl -s -o /dev/null "$URL/v1/chat/completions" -H "Content-Type: application/json" \
-    -d '{"model":"first","messages":[{"role":"user","content":"Tell a long story."}],"max_tokens":2000,"ignore_eos":true}' &
+    -d '{"model":"first","messages":[{"role":"user","content":"Tell a long story."}],
+        "max_tokens":2000,"ignore_eos":true}' &
 LP=$!
 sleep 1
 b=$(errof second)
