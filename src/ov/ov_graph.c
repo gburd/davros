@@ -327,7 +327,8 @@ static int attention(G *g, int q, int kc, int vc, int kp, int vp, int mask) {
 const char *ov_graph_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc) {
     if (!cfg || !w) return "no model";
     if (w->layers_are_ternary || w->wcls_is_ternary) return "ternary weights";
-    if (mc && (mc->is_moe || mc->has_mla || mc->has_linear_attn || mc->is_ssm || mc->is_nemotron_h))
+    if (mc && (mc->is_moe || mc->has_mla || mc->has_linear_attn || mc->is_ssm ||
+               mc->is_nemotron_h || mc->is_rwkv7))
         return "only dense attention models";
     if (mc && mc->has_qk_norm) return "QK-norm attention (Qwen3) is not in the graph yet";
     if (mc && mc->attn_head_dim && mc->attn_head_dim != cfg->dim / cfg->n_heads)

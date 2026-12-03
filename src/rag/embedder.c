@@ -12,7 +12,7 @@
  * KV caches and head widths these models do not have. */
 static int needs_moe_config(const MoEConfig *mc) {
     return mc && (mc->is_moe || mc->has_mla || mc->has_linear_attn || mc->has_qk_norm ||
-                  mc->is_ssm || mc->is_nemotron_h);
+                  mc->is_ssm || mc->is_nemotron_h || mc->is_rwkv7);
 }
 
 TernaryError embedder_init(Embedder *emb, const Config *cfg, const MoEConfig *mc) {

@@ -119,7 +119,7 @@ TernaryError run_state_alloc_model(RunState *s, const Config *cfg, const MoEConf
     int wide = mc && mc->has_qk_norm, ssm = mc && mc->is_ssm;
     int latent = mc && mc->has_mla && mc->mla_absorbed;   /* own cache, mla_run_state_alloc */
     int hybrid = mc && mc->has_linear_attn;               /* own caches, q35_run_state_alloc */
-    int nemo = mc && mc->is_nemotron_h;                   /* own state, nemotron_h_state_alloc */
+    int nemo = mc && (mc->is_nemotron_h || mc->is_rwkv7); /* own state, *_state_alloc */
     TernaryError e = run_state_alloc_ex(s, cfg, max_seq_len,
                                         wide || ssm || latent || hybrid || nemo);
     if (e != TN_OK) return e;

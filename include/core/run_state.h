@@ -139,6 +139,7 @@ typedef struct {
    * Allocated by nemotron_h_state_alloc() after run_state_alloc*();
    * released by run_state_free(). */
   struct NemotronHState *nemo;
+  struct Rwkv7State *rwkv7;          /* RWKV-7's recurrent state (transformer/rwkv7.h) */
   /* Plan 8.5: int8 KV storage for the generic dense/GQA cache (--kv-type i8).
    * When kv_type == KV_TYPE_I8, key_cache/value_cache are NULL and these hold
    * the same KV_CACHE_IDX layout as int8, plus one absmax scale per

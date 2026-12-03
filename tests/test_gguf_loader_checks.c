@@ -20,6 +20,7 @@
 #include "transformer/qwen35_attention.h"
 #include "transformer/moe_router.h"
 #include "transformer/nemotron_h.h"
+#include "transformer/rwkv7.h"
 #include "kv_cache/kv_pool.h"
 #include "kv_cache/kv_quant_ops.h"
 #include "kv_cache/kv_strategy.h"
@@ -3717,6 +3718,223 @@ static void test_lfm2(void) {
     D = saved;
 }
 
+/* RWKV-7 (rwkv7, llama.cpp rwkv7.cpp): 2 layers, dim RD, heads of RHS,
+ * LoRA ranks RR, FFN RF. */
+enum { RD = 16, RHS = 8, RR = 4, RF = 32 };
+static GGUFHeader *build_rwkv7(void) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "rwkv7");
+    meta_arch_u32(h, "embedding_length", RD);
+    meta_arch_u32(h, "block_count", 2);
+    meta_arch_u32(h, "attention.head_count", 0);
+    meta_arch_u32(h, "feed_forward_length", RF);
+    meta_arch_u32(h, "wkv.head_size", RHS);
+    meta_arch_u32(h, "attention.decay_lora_rank", RR);
+    meta_arch_u32(h, "attention.iclr_lora_rank", RR);
+    meta_arch_u32(h, "attention.value_residual_mix_lora_rank", RR);
+    meta_arch_u32(h, "attention.gate_lora_rank", RR);
+    meta_f32(h, "attention.layer_norm_epsilon", 1e-5f);
+    meta_arch_u32(h, "vocab_size", V);
+    tensor_f32(h, "token_embd.weight", RD, V);
+    tensor_f32(h, "output.weight", RD, V);
+    static const char *const vecs[] = { "token_embd_norm.weight", "token_embd_norm.bias",
+                                         "output_norm.weight", "output_norm.bias" };
+    for (int i = 0; i < 4; i++) tensor_f32(h, vecs[i], RD, 0);
+    for (int l = 0; l < 2; l++) {
+        char n[96];
+#define RT(suffix, a, b) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tensor_f32(h, n, a, b))
+        static const char *const lv[] = {
+            "attn_norm.weight", "attn_norm.bias", "attn_norm_2.weight", "attn_norm_2.bias",
+            "time_mix_w0.weight", "time_mix_a0.weight", "time_mix_v0.weight",
+            "time_mix_k_k.weight", "time_mix_k_a.weight", "time_mix_r_k.weight",
+            "time_mix_ln.weight", "time_mix_ln.bias", "channel_mix_lerp_k.weight" };
+        for (int i = 0; i < 13; i++) {
+            snprintf(n, sizeof(n), "blk.%d.%s", l, lv[i]);
+            tensor_f32(h, n, RD, 0);
+        }
+        RT("time_mix_lerp_fused.weight", RD, 6);
+        static const char *const sq[] = { "time_mix_receptance.weight", "time_mix_key.weight",
+                                           "time_mix_value.weight", "time_mix_output.weight" };
+        for (int i = 0; i < 4; i++) {
+            snprintf(n, sizeof(n), "blk.%d.%s", l, sq[i]);
+            tensor_f32(h, n, RD, RD);
+        }
+        static const char *const lo[] = { "time_mix_w", "time_mix_a", "time_mix_v", "time_mix_g" };
+        for (int i = 0; i < 4; i++) {
+            snprintf(n, sizeof(n), "blk.%d.%s1.weight", l, lo[i]);
+            tensor_f32(h, n, RD, RR);
+            snprintf(n, sizeof(n), "blk.%d.%s2.weight", l, lo[i]);
+            tensor_f32(h, n, RR, RD);
+        }
+        RT("channel_mix_key.weight", RD, RF);
+        RT("channel_mix_value.weight", RF, RD);
+#undef RT
+    }
+    /* Values varied per tensor (tensor_f32's repeat every 11 and sit within
+     * 0.1): norms near 1, the rest larger so every term shows. */
+    for (uint64_t t = 0; t < h->n_tensors; t++) {
+        GGUFTensor *g = &h->tensors[t];
+        const int norm = strstr(g->name, "norm") != NULL || strstr(g->name, "_ln.weight") != NULL;
+        const int bias = strstr(g->name, ".bias") != NULL;
+        float *d = (float *)g->data;
+        for (size_t i = 0; i < g->size_bytes / sizeof(float); i++)
+            d[i] = (norm && !bias ? 1.0f : 0.0f) +
+                   (norm ? 0.3f : 0.5f) * sinf(0.37f * (float)i + 0.71f * (float)t);
+    }
+    return h;
+}
+
+static float r7_sig(float v) { return 1.0f / (1.0f + expf(-v)); }
+
+/* LayerNorm of x[n] with w and b at eps, as llama.cpp's ggml_norm + mul + add. */
+static void r7_ln(float *o, const float *x, const float *w, const float *b, int n, float eps) {
+    float m = 0.0f, v = 0.0f;
+    for (int i = 0; i < n; i++) m += x[i];
+    m /= (float)n;
+    for (int i = 0; i < n; i++) v += (x[i] - m) * (x[i] - m);
+    v /= (float)n;
+    const float inv = 1.0f / sqrtf(v + eps);
+    for (int i = 0; i < n; i++) o[i] = (x[i] - m) * inv * w[i] + b[i];
+}
+
+/* Scalar RWKV-7 forward of tokens 1 .. n_pos, written from llama.cpp's
+ * rwkv7.cpp and rwkv7-base.cpp graphs and ggml's wkv7 kernel: logits of
+ * the last. */
+static void ref_rwkv7(GGUFHeader *h, int n_pos, float *logits) {
+    float ap[2][RD], fp[2][RD], S[2][RD / RHS][RHS][RHS], x[RD], vfirst[RD];
+    memset(ap, 0, sizeof(ap));
+    memset(fp, 0, sizeof(fp));
+    memset(S, 0, sizeof(S));
+    char n[96];
+#define RW(suffix) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tdata(h, n))
+    for (int t = 0; t < n_pos; t++) {
+        r7_ln(x, tdata(h, "token_embd.weight") + (size_t)(t + 1) * RD,
+              tdata(h, "token_embd_norm.weight"), tdata(h, "token_embd_norm.bias"), RD, 1e-5f);
+        for (int l = 0; l < 2; l++) {
+            float a[RD], xx[6][RD], r[RD], w[RD], k[RD], v[RD], g[RD], aa[RD], kk[RD], y[RD];
+            float lo[RR], tmp[RD], o[RD];
+            r7_ln(a, x, RW("attn_norm.weight"), RW("attn_norm.bias"), RD, 1e-5f);
+            const float *mu = RW("time_mix_lerp_fused.weight");
+            for (int m = 0; m < 6; m++)
+                for (int i = 0; i < RD; i++) xx[m][i] = a[i] + (ap[l][i] - a[i]) * mu[m * RD + i];
+            memcpy(ap[l], a, sizeof(a));
+            ref_matvec(r, xx[0], RW("time_mix_receptance.weight"), RD, RD);
+            ref_matvec(lo, xx[1], RW("time_mix_w1.weight"), RD, RR);
+            for (int i = 0; i < RR; i++) lo[i] = tanhf(lo[i]);
+            ref_matvec(w, lo, RW("time_mix_w2.weight"), RR, RD);
+            for (int i = 0; i < RD; i++)
+                w[i] = expf(-0.606531f * r7_sig(w[i] + RW("time_mix_w0.weight")[i]));
+            ref_matvec(k, xx[2], RW("time_mix_key.weight"), RD, RD);
+            ref_matvec(v, xx[3], RW("time_mix_value.weight"), RD, RD);
+            if (l == 0) {
+                memcpy(vfirst, v, sizeof(v));
+            } else {
+                ref_matvec(lo, xx[3], RW("time_mix_v1.weight"), RD, RR);
+                ref_matvec(tmp, lo, RW("time_mix_v2.weight"), RR, RD);
+                for (int i = 0; i < RD; i++)
+                    v[i] += (vfirst[i] - v[i]) * r7_sig(tmp[i] + RW("time_mix_v0.weight")[i]);
+            }
+            ref_matvec(lo, xx[5], RW("time_mix_g1.weight"), RD, RR);
+            for (int i = 0; i < RR; i++) lo[i] = r7_sig(lo[i]);
+            ref_matvec(g, lo, RW("time_mix_g2.weight"), RR, RD);
+            ref_matvec(lo, xx[4], RW("time_mix_a1.weight"), RD, RR);
+            ref_matvec(aa, lo, RW("time_mix_a2.weight"), RR, RD);
+            for (int i = 0; i < RD; i++) aa[i] = r7_sig(aa[i] + RW("time_mix_a0.weight")[i]);
+            for (int hh = 0; hh < RD / RHS; hh++) {
+                float ss = 0.0f;
+                for (int j = 0; j < RHS; j++) {
+                    kk[hh * RHS + j] = k[hh * RHS + j] * RW("time_mix_k_k.weight")[hh * RHS + j];
+                    ss += kk[hh * RHS + j] * kk[hh * RHS + j];
+                }
+                for (int j = 0; j < RHS; j++) kk[hh * RHS + j] /= fmaxf(sqrtf(ss), 1e-12f);
+            }
+            for (int i = 0; i < RD; i++) {   /* ggml: k + a * ka - ka, ka = k * k_a */
+                const float ka = k[i] * RW("time_mix_k_a.weight")[i];
+                k[i] = k[i] + aa[i] * ka - ka;
+            }
+            for (int hh = 0; hh < RD / RHS; hh++) {
+                const int b0 = hh * RHS;
+                for (int i = 0; i < RHS; i++) {
+                    float sa = 0.0f, acc = 0.0f;
+                    for (int j = 0; j < RHS; j++) sa += -kk[b0 + j] * S[l][hh][i][j];
+                    for (int j = 0; j < RHS; j++) {
+                        S[l][hh][i][j] = S[l][hh][i][j] * w[b0 + j] + v[b0 + i] * k[b0 + j] +
+                                         sa * kk[b0 + j] * aa[b0 + j];
+                        acc += S[l][hh][i][j] * r[b0 + j];
+                    }
+                    y[b0 + i] = acc;
+                }
+                r7_ln(y + b0, y + b0, RW("time_mix_ln.weight") + b0, RW("time_mix_ln.bias") + b0,
+                      RHS, 64e-5f);
+                float rk = 0.0f;
+                for (int j = 0; j < RHS; j++)
+                    rk += k[b0 + j] * r[b0 + j] * RW("time_mix_r_k.weight")[b0 + j];
+                for (int i = 0; i < RHS; i++) y[b0 + i] = (y[b0 + i] + v[b0 + i] * rk) * g[b0 + i];
+            }
+            ref_matvec(o, y, RW("time_mix_output.weight"), RD, RD);
+            for (int i = 0; i < RD; i++) x[i] += o[i];
+            float f[RD], xk[RD], hid[RF];
+            r7_ln(f, x, RW("attn_norm_2.weight"), RW("attn_norm_2.bias"), RD, 1e-5f);
+            for (int i = 0; i < RD; i++)
+                xk[i] = f[i] + (fp[l][i] - f[i]) * RW("channel_mix_lerp_k.weight")[i];
+            memcpy(fp[l], f, sizeof(f));
+            ref_matvec(hid, xk, RW("channel_mix_key.weight"), RD, RF);
+            for (int i = 0; i < RF; i++) hid[i] = hid[i] > 0.0f ? hid[i] * hid[i] : 0.0f;
+            ref_matvec(o, hid, RW("channel_mix_value.weight"), RF, RD);
+            for (int i = 0; i < RD; i++) x[i] += o[i];
+        }
+    }
+#undef RW
+    float xo[RD];
+    r7_ln(xo, x, tdata(h, "output_norm.weight"), tdata(h, "output_norm.bias"), RD, 1e-5f);
+    const float *head = tdata(h, "output.weight");
+    for (int v = 0; v < V; v++) {
+        float acc = 0.0f;
+        for (int i = 0; i < RD; i++) acc += bf16_round(head[v * RD + i]) * xo[i];
+        logits[v] = acc;
+    }
+}
+
+static void test_rwkv7(void) {
+    int saved = D;
+    D = RD;
+    GGUFHeader *h = build_rwkv7();
+    Loaded L;
+    TernaryError e = load(h, &L);
+    TEST_ASSERT(e == TN_OK && weights_gguf_last_unused_count() == 2,
+                "rwkv7 fixture loads, every tensor used but layer 0's value-residual LoRA");
+    if (e == TN_OK) {
+        TEST_ASSERT(L.w.rwkv7 && L.mc.is_rwkv7 && moe_is_recurrent(&L.mc) &&
+                        L.w.rwkv7->head_size == RHS && L.w.rwkv7->layers[1].v1 &&
+                        !L.w.rwkv7->layers[0].v1,
+                    "rwkv7: recurrent, heads of 8, the value residual from layer 1");
+        float ref[V], mx = 0.0f, d = INFINITY;
+        ref_rwkv7(h, 3, ref);
+        RunState s;
+        L.cfg.seq_len = 8;
+        if (run_state_alloc_model(&s, &L.cfg, &L.mc, 8) == TN_OK) {
+            if (rwkv7_state_alloc(&s.rwkv7, L.w.rwkv7) == TN_OK) {
+                const float *lg = NULL;
+                for (int pos = 0; pos < 3; pos++)
+                    lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+                d = 0.0f;
+                for (int v = 0; v < V; v++) {
+                    mx = fmaxf(mx, fabsf(ref[v]));
+                    d = fmaxf(d, fabsf(lg[v] - ref[v]));
+                }
+            }
+            run_state_free_model(&s, &L.cfg, &L.mc);
+        }
+        char msg[128];
+        snprintf(msg, sizeof(msg), "rwkv7 decode matches the reference (%.3g of %.3g)",
+                 (double)d, (double)mx);
+        TEST_ASSERT(mx > 0.0f && d <= 1e-4f * mx + 1e-5f, msg);
+    }
+    unload(&L, h);
+    D = saved;
+}
+
 static void test_nemotron_h_layer_kinds(void) {
     int saved = D;
     D = NH_D;
@@ -6196,6 +6414,7 @@ int main(void) {
     RUN_TEST(test_falcon_h1);
     RUN_TEST(test_jamba);
     RUN_TEST(test_lfm2);
+    RUN_TEST(test_rwkv7);
     RUN_TEST(test_gemma_matches_reference);
     RUN_TEST(test_gemma4_matches_reference);
     RUN_TEST(test_gemma4_variants_refused);

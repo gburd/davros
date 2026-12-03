@@ -352,6 +352,7 @@ typedef struct {
     /* Nemotron-H hybrid stack (MoEConfig.is_nemotron_h), NULL otherwise;
      * owned here, freed by weights_free_pointers(). */
     struct NemotronHWeights *nemo;
+    struct Rwkv7Weights *rwkv7;      /* RWKV-7 (transformer/rwkv7.h), NULL otherwise */
     /* Gemma 4 (Config.ple_dim, layer_output_scale): per-layer embeddings
      * and output scales, NULL otherwise; owned here, freed by
      * weights_free_pointers(). */

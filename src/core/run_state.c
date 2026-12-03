@@ -2,6 +2,7 @@
 #include "core/log.h"
 #include "transformer/mamba.h"
 #include "transformer/nemotron_h.h"
+#include "transformer/rwkv7.h"
 #include "kv_cache/kv_quant_ops.h"
 #include "core/platform.h"
 #include "math/rope.h"
@@ -213,6 +214,7 @@ TernaryError run_state_alloc_ex(RunState *s, const Config *cfg, int max_seq_len,
 void run_state_free(RunState *s) {
   if (s->mamba) { mamba_state_free(s->mamba); s->mamba = NULL; }
   if (s->nemo) { nemotron_h_state_free(s->nemo); s->nemo = NULL; }
+  if (s->rwkv7) { rwkv7_state_free(s->rwkv7); s->rwkv7 = NULL; }
   if (s->kv_table) {
     /* Paged: the KV buffers are the pool's (kv_pool_attach). */
     s->key_cache = s->value_cache = NULL;

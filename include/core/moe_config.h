@@ -87,6 +87,9 @@ typedef struct {
      * ssm_conv_kernel = d_conv, ssm_time_step_rank = heads,
      * ssm_group_count = groups. 0 for every other model. */
     int  is_nemotron_h;
+    /* RWKV-7 (GGUF arch rwkv7, 2026-12-03): its own stack and recurrent
+     * state (transformer/rwkv7.h); no KV cache. 0 for every other model. */
+    int  is_rwkv7;
     int  n_attn_layers;          /* Nemotron-H: layers with a KV cache (the rest have none) */
 
     /* Router weighting (2026-10-21), GGUF keys "<arch>.expert_weights_scale",
@@ -137,7 +140,7 @@ typedef struct {
  * linear attention and pure SSMs. Gates prefix caching, prompt snapshots,
  * batched forward and speculative decoding. */
 static inline int moe_is_recurrent(const MoEConfig *mc) {
-    return mc && (mc->has_linear_attn || mc->is_ssm || mc->is_nemotron_h);
+    return mc && (mc->has_linear_attn || mc->is_ssm || mc->is_nemotron_h || mc->is_rwkv7);
 }
 
 /**

@@ -8,6 +8,7 @@
 #include "kv_cache/sliding_window.h"
 #include "transformer/mamba.h"
 #include "transformer/nemotron_h.h"
+#include "transformer/rwkv7.h"
 #include "memory/thread_buf.h"
 #include "transformer/gemma4.h"
 #include "distributed/dist_plan.h"
@@ -147,7 +148,10 @@ float *transformer_forward(int token, int pos, const Config *cfg,
       if (!s->nemo || nemotron_h_forward_rows(s->x, pos, 1, w->nemo, s->nemo, cfg, tp) != TN_OK)
         return s->logits;
     }
-    for (int l = 0; !w->nemo && l < cfg->n_layers; l++) {
+    /* RWKV-7: its own stack and recurrent state (rwkv7.h), as Nemotron-H. */
+    if (w->rwkv7 && (!s->rwkv7 || rwkv7_forward(s->x, pos, w->rwkv7, s->rwkv7, tp) != TN_OK))
+      return s->logits;
+    for (int l = 0; !w->nemo && !w->rwkv7 && l < cfg->n_layers; l++) {
       /* Phase 28: a contiguous range assigned to a remote worker runs there. */
       RemoteNode *rn = dist ? dist_plan_node_starting_at(dist, l) : NULL;
       if (rn) {
@@ -462,6 +466,7 @@ int transformer_forward_multi_supported(const TransformerWeights *w, const MoECo
    * qwen35_attention_forward_rows, nemotron_h_forward_multi); the PrismML
    * Q2_0 Bonsai files have no batched head. */
   if (mc && mc->is_nemotron_h && !w->nemo) return 0;
+  if (w->rwkv7) return 0;   /* RWKV-7 runs one position at a time */
   if (mc && mc->is_ssm && !w->mamba) return 0;
   return 1;
 }

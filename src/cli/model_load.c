@@ -1,6 +1,7 @@
 #include "cli/model_load.h"
 #include "transformer/mamba.h"
 #include "transformer/nemotron_h.h"
+#include "transformer/rwkv7.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,7 +69,8 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
         }
         if (is_primary && (out->moe_config.is_moe || out->moe_config.has_mla ||
                            out->moe_config.has_linear_attn || out->moe_config.has_qk_norm ||
-                           out->moe_config.is_ssm || out->moe_config.is_nemotron_h))
+                           out->moe_config.is_ssm || out->moe_config.is_nemotron_h ||
+                           out->moe_config.is_rwkv7))
             moe_config_print(&out->moe_config);
     }
 
@@ -206,7 +208,7 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
     if (run_state_alloc_ex(out->state, &out->config, out->config.seq_len,
                             out->moe_config.has_linear_attn || out->moe_config.has_qk_norm ||
                             out->moe_config.is_ssm || out->moe_config.is_nemotron_h ||
-                            out->moe_config.mla_absorbed) != TN_OK) {
+                            out->moe_config.is_rwkv7 || out->moe_config.mla_absorbed) != TN_OK) {
         fprintf(stderr, "Failed to allocate RunState buffers.\n");
         free(out->state);
         out->state = NULL;
@@ -268,6 +270,20 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
             out->src = NULL;
             return TN_ERR_OOM;
         }
+    }
+    /* RWKV-7's sequence state: token shifts and WKV state per layer. */
+    if (out->moe_config.is_rwkv7 &&
+        rwkv7_state_alloc(&out->state->rwkv7, out->weights.rwkv7) != TN_OK) {
+        fprintf(stderr, "Failed to allocate the RWKV-7 sequence state.\n");
+        run_state_free(out->state);
+        free(out->state);
+        out->state = NULL;
+        weights_free_pointers(&out->weights);
+        if (out->gguf_store) weights_free_gguf(out->gguf_store);
+        gguf_header_free(&out->gguf_hdr);
+        src_model_close(out->src);
+        out->src = NULL;
+        return TN_ERR_OOM;
     }
 
     /* Qwen3.5/3.6 hybrid attention state (allocated only when has_linear_attn=1) */

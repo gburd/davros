@@ -2,6 +2,7 @@
 #include "transformer/encoder.h"
 #include "transformer/mamba.h"
 #include "transformer/nemotron_h.h"
+#include "transformer/rwkv7.h"
 #include "transformer/gemma4.h"
 #include "core/moe_config.h"
 #include "core/moe_weights.h"
@@ -114,6 +115,7 @@ void weights_free_pointers(TransformerWeights *w) {
     moe_stream_detach(w);
     if (w->mamba) { mamba_weights_free(w->mamba); w->mamba = NULL; }
     if (w->nemo) { nemotron_h_weights_free(w->nemo); w->nemo = NULL; }
+    if (w->rwkv7) { rwkv7_weights_free(w->rwkv7); w->rwkv7 = NULL; }
     gemma4_weights_free(w->g4);
     w->g4 = NULL;
     free(w->ffn_dim);
