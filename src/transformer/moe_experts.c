@@ -96,6 +96,8 @@ static size_t row_bytes(int type, int n_inner) {
     case GGUF_TYPE_IQ1_S: return (size_t)(n_inner / 256) * TN_IQ1S_BYTES;
     case GGUF_TYPE_TQ1_0: return (size_t)(n_inner / 256) * TN_TQ1_0_BYTES;
     case GGUF_TYPE_IQ4_NL: return (size_t)(n_inner / 32) * 18;
+    case GGUF_TYPE_Q4_0: return (size_t)(n_inner / 32) * 18;
+    case GGUF_TYPE_Q4_1: return (size_t)(n_inner / 32) * 20;
     case GGUF_TYPE_Q5_0: return (size_t)(n_inner / 32) * 22;
     case GGUF_TYPE_Q5_1: return (size_t)(n_inner / 32) * 24;
     case GGUF_TYPE_Q8_0: return (size_t)(n_inner / 32) * 34;
@@ -115,8 +117,9 @@ int moe_experts_type_ok(int type, int n_inner) {
     if (n_inner <= 0) return 0;
     if (is_float(type)) return 1;
     if (is_kquant(type)) return n_inner % 256 == 0;
-    if (type == GGUF_TYPE_Q5_0 || type == GGUF_TYPE_Q5_1 || type == GGUF_TYPE_Q8_0 ||
-        type == GGUF_TYPE_MXFP4 || type == GGUF_TYPE_IQ4_NL)
+    if (type == GGUF_TYPE_Q4_0 || type == GGUF_TYPE_Q4_1 || type == GGUF_TYPE_Q5_0 ||
+        type == GGUF_TYPE_Q5_1 || type == GGUF_TYPE_Q8_0 || type == GGUF_TYPE_MXFP4 ||
+        type == GGUF_TYPE_IQ4_NL)
         return n_inner % 32 == 0;
     return 0;
 }
@@ -158,6 +161,10 @@ static inline float rowdot(int type, const uint8_t *row, const void *acts,
     case GGUF_TYPE_TQ1_0: return tn_dot_tq1_0_q8k(row, (const TnQ8KActBlock *)acts, n_inner / 256);
     case GGUF_TYPE_IQ4_NL:
         return tn_dot_iq4nl_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32);
+    case GGUF_TYPE_Q4_0:
+        return tn_dot_q4_0_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32, vq8);
+    case GGUF_TYPE_Q4_1:
+        return tn_dot_q4_1_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32, vq8);
     case GGUF_TYPE_Q5_0: return tn_dot_q5_0_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32, vq8);
     case GGUF_TYPE_Q5_1: return tn_dot_q5_1_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32, vq8);
     case GGUF_TYPE_Q8_0: return tn_dot_q8_0_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32, vq8);

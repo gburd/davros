@@ -2231,7 +2231,7 @@ static TernaryError load_routed_experts(TransformerWeights *w, const GGUFHeader 
 
 /* Llama 4's routed experts (MoEConfig.weight_before_ffn) run only on the
  * fused expert executor, which has no dot for some types load_routed_experts()
- * accepts (Q4_0, Q4_1, the IQ types): such a layer is refused here, by
+ * accepts (IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_M): such a layer is refused here, by
  * tensor and type, instead of contributing nothing at every token. */
 static TernaryError fused_expert_types_ok(const TransformerWeights *w, int l, int dim,
                                           int hdim) {

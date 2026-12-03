@@ -1721,20 +1721,73 @@ static void test_llama4_matches_reference(void) {
     unload(&L, h);
 }
 
-/* Llama 4's experts run only on the fused expert executor: a Q4_0 expert
- * stack (what llama-quantize Q4_0 writes), which it has no dot for, is
- * refused at load with the tensor and the type, not run as a layer that
- * adds nothing. The data is not read: only the type and size change. */
-static void test_llama4_unfused_expert_type_refused(void) {
+/* Llama 4's experts run only on the fused expert executor, which runs
+ * Q4_0 and Q4_1 experts (what llama-quantize Q4_0 / Q4_1 write; refused at
+ * load before 2026-12-03). The fixture's gate and up stacks quantized to
+ * each type match a reference built from the same values dequantized; a
+ * type the executor has no dot for (IQ2_XS here) is refused at load with
+ * the tensor and the type. */
+static void test_llama4_q4_experts(void) {
+    static const int types[2] = { GGUF_TYPE_Q4_0, GGUF_TYPE_Q4_1 };
+    static const char *const names[2] = { "blk.1.ffn_gate_exps.weight",
+                                          "blk.1.ffn_up_exps.weight" };
+    for (int c = 0; c < 2; c++) {
+        GGUFHeader *h = build_llama4();
+        GGUFHeader *href = build_llama4();
+        for (int i = 0; i < 2; i++) {
+            GGUFTensor *t = find_mut(h, names[i]);
+            const size_t n = t->size_bytes / sizeof(float);
+            const int64_t rows = (int64_t)(n / (size_t)L4D);
+            const size_t qb = kq_row_size(types[c], L4D) * (size_t)rows;
+            void *q = malloc(qb);
+            g_bufs[g_nbufs++] = q;
+            kq_quantize_rows(types[c], (const float *)t->data, q, rows, L4D, NULL);
+            gguf_dequant((float *)find_mut(href, names[i])->data, q, types[c], n);
+            t->type = (GGUFType)types[c];
+            t->data = q;
+            t->size_bytes = qb;
+        }
+        float ref[L4V];
+        ref_llama4_forward(href, 4, ref);
+        free(href);
+        float maxr = 0.0f;
+        for (int v = 0; v < L4V; v++) maxr = fmaxf(maxr, fabsf(ref[v]));
+        Loaded L;
+        const int loaded = load(h, &L) == TN_OK;
+        TEST_ASSERT(loaded, c ? "llama4 with Q4_1 gate/up experts loads"
+                              : "llama4 with Q4_0 gate/up experts loads");
+        if (!loaded) { unload(&L, h); continue; }
+        L.cfg.nope_step = 2;
+        L.cfg.attn_chunk = L4C;
+        L.cfg.attn_temp_floor = L4C;
+        RunState s;
+        float d = INFINITY;
+        if (run_state_alloc_model(&s, &L.cfg, &L.mc, 8) == TN_OK) {
+            sw_init(&s.sw, 8, 0);
+            const float *lg = NULL;
+            for (int pos = 0; pos < 4; pos++)
+                lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+            d = 0.0f;
+            for (int v = 0; lg && v < L4V; v++) d = fmaxf(d, fabsf(lg[v] - ref[v]));
+            if (!lg) d = INFINITY;
+            run_state_free_model(&s, &L.cfg, &L.mc);
+        }
+        char msg[128];
+        snprintf(msg, sizeof(msg), "llama4 %s experts match the dequantized reference "
+                 "(%.3g of %.3g)", c ? "Q4_1" : "Q4_0", (double)d, (double)maxr);
+        /* The Q8_0 activations' rounding: the same bound as the Q8_0 fixtures. */
+        TEST_ASSERT(maxr > 0.0f && d < 2e-2f * maxr, msg);
+        unload(&L, h);
+    }
     GGUFHeader *h = build_llama4();
-    GGUFTensor *t = find_mut(h, "blk.1.ffn_down_exps.weight");
-    t->type = GGUF_TYPE_Q4_0;
-    t->size_bytes = (size_t)L4EF * L4D * L4E / 32 * 18;
+    GGUFTensor *t = find_mut(h, "blk.1.ffn_gate_exps.weight");
+    t->type = GGUF_TYPE_IQ2_XS;
+    find_mut(h, "blk.1.ffn_up_exps.weight")->type = GGUF_TYPE_IQ2_XS;
     Loaded L;
     char out[512];
     TEST_ASSERT(load_capture(h, &L, out, sizeof(out)) == TN_ERR_UNSUPPORTED &&
-                    strstr(out, "'blk.1.ffn_down_exps.weight' has type Q4_0"),
-                "a llama4 Q4_0 expert stack is refused at load, named");
+                    strstr(out, "'blk.1.ffn_gate_exps.weight' has type IQ2_XS"),
+                "a llama4 IQ2_XS expert stack is refused at load, named");
     unload(&L, h);
 }
 
@@ -1748,7 +1801,7 @@ static void test_llama4_refused_layer_fails_the_step(void) {
     const int loaded = load(h, &L) == TN_OK;
     TEST_ASSERT(loaded, "llama4 fixture loads");
     if (!loaded) { unload(&L, h); return; }
-    L.w.expert_w2_quant_per_layer[1] = GGUF_TYPE_Q4_0;
+    L.w.expert_w2_quant_per_layer[1] = GGUF_TYPE_IQ4_NL;
     RunState s;
     SpecBatchScratch sb;
     TEST_ASSERT(run_state_alloc_model(&s, &L.cfg, &L.mc, 8) == TN_OK &&
@@ -6726,7 +6779,7 @@ int main(void) {
     RUN_TEST(test_deepseek2_bf16_attention_kept);
     RUN_TEST(test_deepseek3_split_mla_matches_reference);
     RUN_TEST(test_llama4_matches_reference);
-    RUN_TEST(test_llama4_unfused_expert_type_refused);
+    RUN_TEST(test_llama4_q4_experts);
     RUN_TEST(test_llama4_refused_layer_fails_the_step);
     RUN_TEST(test_key_length_head_matches_reference);
     RUN_TEST(test_llama_sliding_window);
