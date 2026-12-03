@@ -136,13 +136,15 @@ typedef struct {
  * pool's rows are kv_row_floats wide (kv_pool_shape_for). */
 static float *mla_k_row(const RunState *s, int layer, int kv_h, int p, const MlaDims *d) {
     if (!s->kv_table)
-        return s->key_cache + KV_CACHE_IDX(layer, kv_h, p, 0, d->n_kv_h, s->max_seq_len, d->head_dim);
+        return s->key_cache +
+               KV_CACHE_IDX(layer, kv_h, p, 0, d->n_kv_h, s->max_seq_len, d->head_dim);
     return s->key_cache + kv_row(s, layer, kv_h, p, d->n_kv_h + 1) * (size_t)s->kv_row_floats;
 }
 
 static float *mla_v_row(const RunState *s, int layer, int kv_h, int p, const MlaDims *d) {
     if (!s->kv_table)
-        return s->value_cache + KV_CACHE_IDX(layer, kv_h, p, 0, d->n_kv_h, s->max_seq_len, d->head_dim);
+        return s->value_cache +
+               KV_CACHE_IDX(layer, kv_h, p, 0, d->n_kv_h, s->max_seq_len, d->head_dim);
     return s->value_cache + kv_row(s, layer, kv_h, p, d->n_kv_h + 1) * (size_t)s->kv_row_floats;
 }
 
@@ -299,7 +301,8 @@ void mla_attention_forward(RunState *s, const TransformerWeights *w,
     for (int kv_h = 0; kv_h < n_kv_h; kv_h++) {
         float *k_nope_src = s->hb + kv_h * (nope + v_dim);
         float *v_src      = k_nope_src + nope;
-        memcpy(mla_k_row(s, layer, kv_h, mapped_pos, &dims), k_nope_src, (size_t)nope * sizeof(float));
+        memcpy(mla_k_row(s, layer, kv_h, mapped_pos, &dims), k_nope_src,
+               (size_t)nope * sizeof(float));
         memcpy(mla_v_row(s, layer, kv_h, mapped_pos, &dims), v_src, (size_t)v_dim * sizeof(float));
     }
     if (t_step) {

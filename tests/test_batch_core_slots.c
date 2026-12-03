@@ -106,7 +106,8 @@ int main(void) {
         TEST_SUMMARY();
     }
     const int reuse = !moe_is_recurrent(&M.moe_config);
-    if (!reuse) printf("  (model %s is recurrent and reuses no prefix) reuse checks skipped\n", path);
+    if (!reuse)
+        printf("  (model %s is recurrent and reuses no prefix) reuse checks skipped\n", path);
 
     static char prompts[N][2048];
     static const char *const words[] = { "lighthouse", "keeper", "storm", "harbour", "lantern",
@@ -150,7 +151,8 @@ int main(void) {
                 int want = blocks ? (st2[i].prompt_tokens - 1) / 16 * 16 : st2[i].prompt_tokens - 1;
                 /* Paged, the first pass already shares the preamble's first
                  * block between the different prompts. */
-                if (reuse && ((i == 0 && st1[i].cached_tokens != 0) || st2[i].cached_tokens < want ||
+                if (reuse && ((i == 0 && st1[i].cached_tokens != 0) ||
+                              st2[i].cached_tokens < want ||
                               (blocks && i > 0 && st1[i].cached_tokens == 0))) {
                     printf("    request %d: %d then %d of %d prompt tokens reused\n", i,
                            st1[i].cached_tokens, st2[i].cached_tokens, st2[i].prompt_tokens);
@@ -160,8 +162,10 @@ int main(void) {
                 if (paged && strcmp(t0[i], t2[i]) != 0) { printf("    request %d paged text differs\n", i); same = 0; }
                 if (!paged) memcpy(t0[i], t1[i], sizeof(t0[i]));
             }
-            TEST_ASSERT(reused, blocks ? "paged: a repeated prompt reuses every full block, from any slot"
-                                      : "a repeated prompt reuses its whole prefix when prompts share only a short head");
+            TEST_ASSERT(reused, blocks ? "paged: a repeated prompt reuses every full block, "
+                                         "from any slot"
+                                       : "a repeated prompt reuses its whole prefix when "
+                                         "prompts share only a short head");
             TEST_ASSERT(same, paged ? "paged: text equals the contiguous slots' text, cached or not"
                                     : "text from cached prefixes == text computed fresh");
             batch_core_destroy(bc);

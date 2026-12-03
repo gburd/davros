@@ -111,9 +111,11 @@ static void q35_full_store(RunState *s, const MoEConfig *mc, int layer, const fl
                            const float *v_buf, int n_kv_h, int head_dim, int pos) {
     int mapped_pos = sw_map_position(&s->sw, pos);
     for (int kh = 0; kh < n_kv_h; kh++) {
-        memcpy(q35_k_row(s, mc, layer, kh, mapped_pos, n_kv_h, head_dim), &k_buf[(size_t)kh * head_dim],
+        memcpy(q35_k_row(s, mc, layer, kh, mapped_pos, n_kv_h, head_dim),
+               &k_buf[(size_t)kh * head_dim],
                (size_t)head_dim * sizeof(float));
-        memcpy(q35_v_row(s, mc, layer, kh, mapped_pos, n_kv_h, head_dim), &v_buf[(size_t)kh * head_dim],
+        memcpy(q35_v_row(s, mc, layer, kh, mapped_pos, n_kv_h, head_dim),
+               &v_buf[(size_t)kh * head_dim],
                (size_t)head_dim * sizeof(float));
     }
     sw_advance(&s->sw);
@@ -134,8 +136,8 @@ static void q35_full_head(RunState *s, const MoEConfig *mc, int layer, int h, in
     for (int t = 0; t < valid_ctx; t++) {
         int hist     = (pos >= valid_ctx) ? (pos - valid_ctx + 1 + t) : t;
         int mapped_t = sw_map_position(&s->sw, hist);
-        att[t] = tn_vec_dot(q_h, q35_k_row(s, mc, layer, kh, mapped_t, n_kv_h, head_dim), head_dim) *
-                 inv_sqrt_hd;
+        att[t] = tn_vec_dot(q_h, q35_k_row(s, mc, layer, kh, mapped_t, n_kv_h, head_dim),
+                            head_dim) * inv_sqrt_hd;
     }
     tn_softmax(att, valid_ctx);
 

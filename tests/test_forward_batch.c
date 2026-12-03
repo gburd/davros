@@ -789,7 +789,8 @@ static void test_mla_paged_matches_contiguous(void) {
                                           (float *)a) == TN_OK, "contiguous MLA multi step");
     TEST_ASSERT(transformer_forward_multi(tokens, pos, sp, 4, &cfg, &w, &sb, &mc, NULL,
                                           (float *)b) == TN_OK, "paged MLA multi step");
-    TEST_ASSERT(memcmp(a, b, sizeof(a)) == 0, "MLA multi-row forward through block tables: same bits");
+    TEST_ASSERT(memcmp(a, b, sizeof(a)) == 0,
+                "MLA multi-row forward through block tables: same bits");
     spec_batch_scratch_free(&sb);
     for (int i = 0; i < 2; i++) {
         run_state_free_model(&ref[i], &cfg, &mc);
