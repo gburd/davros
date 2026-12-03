@@ -88,6 +88,13 @@ def tokenize(base, text, add_special=True):
     return [t if isinstance(t, int) else t["id"] for t in r["tokens"]]
 
 
+# chat_template_kwargs for the chat cases (--template-kwargs): what the
+# template should see where llama-server's own default differs from the
+# template's (Qwen3.5: llama-server sets enable_thinking true; the template,
+# transformers, vLLM and davros leave it undefined, which means off).
+TEMPLATE_KWARGS = {}
+
+
 def prompt_ids(base, case):
     """The case's prompt ids as llama-server tokenizes them for its endpoint,
     and 1 when llama-server put a BOS before a chat prompt whose template
@@ -95,10 +102,12 @@ def prompt_ids(base, case):
     vLLM and transformers do not, and neither does davros)."""
     if "text" in case:
         return tokenize(base, case["text"]), 0
-    rendered = post(base, "/apply-template", {"messages": case["messages"]})["prompt"]
+    body = {"messages": case["messages"]}
+    if TEMPLATE_KWARGS:
+        body["chat_template_kwargs"] = TEMPLATE_KWARGS
+    rendered = post(base, "/apply-template", body)["prompt"]
     ids = tokenize(base, rendered)
-    usage = post(base, "/v1/chat/completions", {"messages": case["messages"], "max_tokens": 1,
-                                                "temperature": 0})["usage"]
+    usage = post(base, "/v1/chat/completions", dict(body, max_tokens=1, temperature=0))["usage"]
     if usage["prompt_tokens"] != len(ids):
         raise SystemExit(f"case {case['name']}: /apply-template + /tokenize gave {len(ids)} ids, "
                          f"/v1/chat/completions counted {usage['prompt_tokens']}")
@@ -271,7 +280,12 @@ def main():
     ap.add_argument("--reference-commit", default="",
                     help="llama.cpp commit to record when the build tree is not a git checkout")
     ap.add_argument("--server-arg", action="append", default=[], help="extra llama-server argument")
+    ap.add_argument("--template-kwargs", default="",
+                    help="JSON object sent as chat_template_kwargs for chat cases, e.g. "
+                         "'{\"enable_thinking\": false}' (recorded in the fixture)")
     a = ap.parse_args()
+    global TEMPLATE_KWARGS
+    TEMPLATE_KWARGS = json.loads(a.template_kwargs) if a.template_kwargs else {}
     stop_on_signal()
 
     family = a.family or gguf_architecture(a.model)
@@ -316,7 +330,9 @@ def main():
         "model_sha256_16MiB": sha256_head(a.model),
         "reference": f"llama.cpp llama-server "
                      f"({server_version(a.llama_server, a.reference_commit)}, CPU, "
-                     f"{a.threads} threads)",
+                     f"{a.threads} threads"
+                     + (f", chat_template_kwargs {json.dumps(TEMPLATE_KWARGS)}"
+                        if TEMPLATE_KWARGS else "") + ")",
         "vocab": vocab,
         "ctx": a.ctx,
         "top_k": a.top_k,

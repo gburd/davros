@@ -176,6 +176,11 @@ python3 tools/eval_vectors.py --llama-server /path/to/llama-server \
     --server-arg=--no-repack        # writes tests/eval/smollm2-135m-instruct-q8_0.json
 ```
 
+`--template-kwargs '{"enable_thinking": false}'` sends those `chat_template_kwargs` with the chat
+cases, for a model whose template default differs from llama-server's: Qwen3.5's template turns
+thinking on only when `enable_thinking` is defined and true, as transformers, vLLM and davros
+render it, while llama-server sets it true. The fixture's `reference` records the kwargs.
+
 The script starts `llama-server` (CPU), tokenizes each case with `/tokenize` (chat cases are
 rendered by `/apply-template` first, and the count is checked against `/v1/chat/completions`'
 `prompt_tokens`), and reads each prompt row from a one-token `/completion` with `n_probs`, which
