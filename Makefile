@@ -26,10 +26,12 @@ ifneq ($(RISCV64),)
 else
     MARCH_NATIVE = -march=native
 endif
-# Sanitizers for `make debug`/`make test`/check-dst.  illumos gcc has no
-# ASan and no UBSan runtime: UBSan traps (SIGILL at the faulting
-# instruction, no runtime needed) and memory errors go unchecked there.
-ifeq ($(UNAME_S),SunOS)
+# Sanitizers for `make debug`/`make test`/check-dst.  illumos gcc and the
+# musl toolchains (Alpine's gcc and clang) have no ASan and no UBSan
+# runtime: UBSan traps (SIGILL at the faulting instruction, no runtime
+# needed) and memory errors go unchecked there.
+CC_MUSL := $(findstring musl,$(shell $(CC) -dumpmachine 2>/dev/null))
+ifneq ($(filter SunOS,$(UNAME_S))$(CC_MUSL),)
     SAN = -fsanitize=undefined -fsanitize-trap=undefined
 else
     SAN = -fsanitize=address -fsanitize=undefined
@@ -99,6 +101,13 @@ ifeq ($(UNAME_S),FreeBSD)
 LDFLAGS += -lrt
 else ifeq ($(UNAME_S),SunOS)
 LDFLAGS += -lrt -lsocket -lnsl -lkstat -llgrp
+endif
+# musl gives a new thread 128 KiB of stack unless the executable asks for
+# more (PT_GNU_STACK's size); glibc gives RLIMIT_STACK, 8 MiB by default.
+# The forward pass on a plain thread (the thread pool, a device thread) needs
+# more than 128 KiB in a debug build: ask for glibc's default.
+ifneq ($(CC_MUSL),)
+LDFLAGS += -Wl,-z,stack-size=8388608
 endif
 
 # ── Portable distribution build (`make dist`) ──────────────────────────────
