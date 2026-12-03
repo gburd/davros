@@ -1201,6 +1201,33 @@ int main(void) {
             printf("  (GQA-grouped attention: more than 8 query heads per KV head) skipped\n");
         }
         free(g5);
+        /* 6b (2026-12-02): the same 300 positions on a model whose attn_rows splits each
+         * 32-row run's context into chunks of 64 (DAVROS_VK_ROWS_SPLIT, a model's own
+         * setting): position 299 against the CPU, as above, with the split's 5 chunks. */
+        setenv("DAVROS_VK_ROWS_SPLIT", "64,64", 1);
+        char es[256] = "";
+        VkModel *gs = vk_model_create(vk, &M.config, &M.weights, &M.moe_config, 1, 320, 32, es,
+                                      sizeof(es));
+        unsetenv("DAVROS_VK_ROWS_SPLIT");
+        TEST_ASSERT(gs != NULL, "upload the model (attn_rows split)");
+        float *g6 = (float *)malloc((size_t)V * sizeof(float));
+        for (int p0 = 0; gs && g6 && p0 < 300; p0 += 32) {
+            int n = 300 - p0 < 32 ? 300 - p0 : 32;
+            for (int i = 0; i < n; i++) {
+                tk[i] = p0 + i < 24 ? seq[p0 + i] : 100 + (p0 + i) % 500;
+                ps[i] = p0 + i; s0[i] = 0; wt[i] = i == n - 1;
+            }
+            TEST_ASSERT(vk_model_forward(gs, tk, ps, s0, wt, n, g6) == 0, "gpu split-K step");
+        }
+        if (gs && g6) {
+            double e7 = rel_l2(g6, cl5, V);
+            printf("  attn_rows split-K (chunks of 64), position 299: relative L2 %.2e vs the "
+                   "CPU\n", e7);
+            TEST_ASSERT(e7 < bound && argmax(g6, V) == argmax(cl5, V),
+                        "attn_rows split-K matches the CPU");
+        }
+        free(g6);
+        vk_model_free(gs);
     }
 
     /* 7. 8-bit activations: a second context with integer dots runs the 24

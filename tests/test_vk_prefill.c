@@ -11,6 +11,8 @@
  * DAVROS_VK_BENCH_CTX (default 512) after a prefill of that context, as
  * a batched server step at concurrency S; DAVROS_VK_BENCH_CHUNK=c puts a
  * c-row prompt chunk in place of the last slot's row (a mixed step).
+ * DAVROS_VK_BENCH_TAIL=c with DAVROS_VK_BENCH_DECODE=1 times one slot's
+ * c-row chunk at positions ctx onward, after its history (2026-12-02).
  */
 #include "test_harness.h"
 #include "backend/backend.h"
@@ -41,7 +43,9 @@ static int cmp_d(const void *a, const void *b) {
  * each slot prefilled to ctx first. */
 static void bench(VkCtx *vk, LoadedModel *M, int n, int slots, int ctx) {
     char err[256] = "";
-    int ns = slots > 0 ? slots : 1, seq = slots > 0 ? ctx + 1 : n, rows = slots > 0 ? (ctx > ns ? ctx : ns) : n;
+    const char *tl = getenv("DAVROS_VK_BENCH_TAIL");
+    int ns = slots > 0 ? slots : 1, seq = slots > 0 ? ctx + 1 + (tl ? atoi(tl) : 0) : n;
+    int rows = slots > 0 ? (ctx > ns ? ctx : ns) : n;
     VkModel *g = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, ns, seq, rows, err, sizeof(err));
     TEST_ASSERT(g != NULL, "upload the model");
     if (!g) { printf("  %s\n", err); return; }
@@ -69,6 +73,17 @@ static void bench(VkCtx *vk, LoadedModel *M, int n, int slots, int ctx) {
         if (chunk > 0 && ns > 1 && n + chunk <= rows) {
             n = ns - 1;
             for (int i = 0; i < chunk; i++) { tk[n] = 1 + i; ps[n] = i; sl[n] = ns - 1; wt[n] = i == chunk - 1; n++; }
+        }
+        /* DAVROS_VK_BENCH_TAIL=c (2026-12-02): one slot, a c-row prompt chunk at positions
+         * ctx .. ctx + c - 1 after its ctx-token history, as a long prompt's last chunk (the
+         * case attn_rows' split-K is for). The model holds ctx + c positions. */
+        const char *ts = getenv("DAVROS_VK_BENCH_TAIL");
+        int tail = ts ? atoi(ts) : 0;
+        if (tail > 0 && ns == 1 && tail <= rows) {
+            n = 0;
+            for (int i = 0; i < tail; i++) {
+                tk[n] = 3 + i; ps[n] = ctx + i; sl[n] = 0; wt[n] = i == tail - 1; n++;
+            }
         }
         free(lg);
         lg = (float *)malloc((size_t)ns * M->config.vocab_size * sizeof(float));

@@ -22,6 +22,12 @@
 #define LOCAL 256
 #define ATTN_GQA_MAXG 8   /* MAXG in attn_gqa.comp */
 #define ATTN_MAX_SPLIT 32 /* split-K chunks per row (partials buffer size) */
+/* attn_rows split-K (2026-12-02): a block step whose context reaches ROWS_SPLIT_CTX positions
+ * cuts it into chunks of ROWS_CHUNK positions, at most ROWS_MAX_SPLIT (a fixed chunk, so a
+ * row's partials do not depend on the step's other rows). */
+static int ROWS_SPLIT_CTX = 1024, ROWS_CHUNK = 512;   /* DAVROS_VK_ROWS_SPLIT=ctx,chunk (tests) */
+static int ROWS_SPLIT_WGS = 512;   /* no split from this many (block, head) workgroups */
+#define ROWS_MAX_SPLIT 16
 /* The classifier runs on at most this many rows at a time, so the device
  * logits buffer holds LOGIT_ROWS rows rather than a step's: 512 rows of
  * Qwen2.5's 152k vocabulary are 297 MiB, which kept Qwen2.5-7B Q8_0 (7.2
@@ -46,7 +52,7 @@ typedef struct { uint64_t k, v, kc, vc, pos, slot; uint32_t rows, nk, hd, max_se
 /* map: attn's rowmap, attn_rows' blocks. */
 typedef struct { uint64_t q, kc, vc, pos, slot, out; uint32_t rows, nq, nk, hd, max_seq, layer, n_layers; float scale;
                  uint32_t chunk, n_split; uint64_t part, map; uint64_t kcs, vcs; } PAttn;
-typedef struct { uint64_t part, out; uint32_t rows, nq, hd, n_split; } PAttnReduce;
+typedef struct { uint64_t part, out; uint32_t rows, nq, hd, n_split; uint64_t blocks; } PAttnReduce;
 typedef struct { uint64_t g, u; uint32_t n, act; } PSilu;
 typedef struct { uint64_t q, k, qn, kn; uint32_t rows, nq, nk, hd; float eps; } PQkNorm;
 typedef struct { uint64_t logits, pick, wgt; uint32_t rows, ne, k, sigmoid, norm; float scale; } PMoeRoute;
@@ -233,6 +239,8 @@ struct VkModel {
     float wscale;
     VkBuf *rlog, *pick, *wgt, *eid, *exr, *eer, *eofs, *eh, *eh2, *ey;   /* MoE scratch */
     int n_blocks, n_rest;                 /* this step: attn_rows blocks, rows left to attn (meta) */
+    int rows_split;                       /* this step: attn_rows chunks (0: none) */
+    VkBuf *rows_part;                     /* their partials [rows][nq][ROWS_MAX_SPLIT][hd + 2] */
     uint32_t mvq_wr[MVQ_N];               /* weight rows per subgroup of each */
     uint32_t mvq_sg;                      /* their (required) subgroup size */
     int mv_rows_q8;                       /* Q8_0 steps of up to this many rows take them */
@@ -859,7 +867,8 @@ void vk_model_free(VkModel *m) {
     }
     free(m->L);
     VkBuf *bs[] = { m->rms_final, m->wcls, m->freq, m->kc, m->vc, m->x, m->xb, m->q, m->k, m->v,
-                    m->att, m->attn_part, m->hb, m->hb2, m->logits, m->logits_host, m->hidden_host,
+                    m->att, m->attn_part, m->rows_part, m->hb, m->hb2, m->logits, m->logits_host,
+                    m->hidden_host,
                     m->meta, m->xq, m->rlog, m->pick, m->wgt, m->eid, m->exr, m->eer, m->eofs,
                     m->eh, m->eh2, m->ey, m->xr, m->trh, m->kcs, m->vcs, m->st_host[0],
                     m->st_host[1], m->st_dev[0], m->st_dev[1] };
@@ -1127,6 +1136,20 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         m->p_attn_rows = vk_pipe_new(vk, VKS_ATTN_ROWS, VKS_ATTN_ROWS_LEN, (uint32_t)sizeof(PAttn), rows_spec, 3);
         vk_pipe_set_name(m->p_attn_rows, "attn_rows");
         if (!m->p_attn_rows) FAIL("could not create the compute pipelines");
+        /* Split-K partials for long prompt runs, when the context can reach the split; without
+         * room the runs stay unsplit. DAVROS_VK_ROWS_SPLIT=0 turns it off (A/B); "ctx,chunk"
+         * moves the threshold and the chunk (a multiple of 32), for the tests. */
+        const char *rs = getenv("DAVROS_VK_ROWS_SPLIT");
+        int c0 = 0, c1 = 0;
+        ROWS_SPLIT_CTX = 1024; ROWS_CHUNK = 512; ROWS_SPLIT_WGS = 512;   /* each model's own */
+        if (rs && sscanf(rs, "%d,%d", &c0, &c1) == 2 && c0 > 0 && c1 >= 32 && c1 % 32 == 0) {
+            ROWS_SPLIT_CTX = c0;   /* chunks in whole tiles (attn_rows' TK) */
+            ROWS_CHUNK = c1;
+            ROWS_SPLIT_WGS = 1 << 30;
+        }
+        if (max_seq >= ROWS_SPLIT_CTX && !(rs && rs[0] == '0'))
+            m->rows_part = scratch(m, (size_t)m->max_rows * (size_t)m->nq * ROWS_MAX_SPLIT *
+                                      (size_t)(m->hd + 2) * 4);
     }
     m->attn_split = -1;   /* auto */
     /* Auto split-K cuts every row's context at the same positions, chunks
@@ -1763,7 +1786,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
             vk_dispatch(m->vk, m->p_attn_gqa, &pa, (uint32_t)n, (uint32_t)m->nk, (uint32_t)split);
             vk_barrier(m->vk);
             PAttnReduce pr2 = { vk_buf_addr(m->attn_part), vk_buf_addr(m->att), (uint32_t)n, (uint32_t)m->nq,
-                                (uint32_t)m->hd, (uint32_t)split };
+                                (uint32_t)m->hd, (uint32_t)split, 0 };
             vk_dispatch(m->vk, m->p_attn_reduce, &pr2, (uint32_t)n, (uint32_t)m->nq, 1);
         } else if (m->attn_kind == VK_ATTN_GQA) {   /* one workgroup per KV head, K/V read once per group */
             vk_dispatch(m->vk, m->p_attn_gqa, &pa, (uint32_t)n, (uint32_t)m->nk, 1);
@@ -1772,7 +1795,24 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
              * through the row map (meta, written by begin). */
             uint64_t blocks = slot_addr + (uint64_t)m->max_rows * 4;
             pa.map = blocks;
-            vk_dispatch(m->vk, m->p_attn_rows, &pa, (uint32_t)m->n_blocks, (uint32_t)m->nq, 1);
+            if (m->rows_split > 0) {
+                /* Chunks of the context across workgroups, then attn_reduce over the
+                 * blocks' rows (the rest rows go to attn below, untouched by it). */
+                PAttn pb = pa;
+                pb.chunk = (uint32_t)ROWS_CHUNK;
+                pb.n_split = (uint32_t)m->rows_split;
+                pb.part = vk_buf_addr(m->rows_part);
+                vk_dispatch(m->vk, m->p_attn_rows, &pb, (uint32_t)m->n_blocks, (uint32_t)m->nq,
+                            (uint32_t)m->rows_split);
+                vk_barrier(m->vk);
+                PAttnReduce pr2 = { vk_buf_addr(m->rows_part), vk_buf_addr(m->att), (uint32_t)n,
+                                    (uint32_t)m->nq, (uint32_t)m->hd, (uint32_t)m->rows_split,
+                                    blocks };
+                vk_dispatch(m->vk, m->p_attn_reduce, &pr2, (uint32_t)m->n_blocks * ROWS_QB,
+                            (uint32_t)m->nq, 1);
+            } else {
+                vk_dispatch(m->vk, m->p_attn_rows, &pa, (uint32_t)m->n_blocks, (uint32_t)m->nq, 1);
+            }
             if (m->n_rest > 0) {
                 pa.map = blocks + (uint64_t)m->max_rows * 8;
                 vk_dispatch(m->vk, m->p_attn, &pa, (uint32_t)m->n_rest, (uint32_t)m->nq, 1);
@@ -1880,11 +1920,20 @@ static void plan_attn_rows(VkModel *m, const int *pos, const int *slot, const un
     int *rest = map + 2 * m->max_rows;
     m->n_blocks = 0;
     m->n_rest = 0;
+    m->rows_split = 0;
+    int rows_wgs = 0;
     if (!m->p_attn_rows || m->attn_kind != VK_ATTN_HEAD || m->attn_rows_min <= 0 || !want) return;
     for (int r = 0; r < n;) {
         int e = r + 1;
         while (e < n && slot[e] == slot[r] && pos[e] == pos[e - 1] + 1 && !want[e - 1]) e++;
         if (e - r >= m->attn_rows_min) {
+            int ctx = pos[e - 1] + 1;
+            int sp = (ctx + ROWS_CHUNK - 1) / ROWS_CHUNK;
+            /* shortcut: contexts past ROWS_MAX_SPLIT chunks run unsplit; size the partials
+             * from max_seq if long prompts at 8k+ need it. */
+            if (m->rows_part && ctx >= ROWS_SPLIT_CTX && sp <= ROWS_MAX_SPLIT && sp > m->rows_split)
+                m->rows_split = sp;
+            rows_wgs += ((e - r + ROWS_QB - 1) / ROWS_QB) * m->nq;
             for (int b = r; b < e; b += ROWS_QB) {
                 map[2 * m->n_blocks] = b;
                 map[2 * m->n_blocks + 1] = e - b < ROWS_QB ? e - b : ROWS_QB;
@@ -1895,6 +1944,9 @@ static void plan_attn_rows(VkModel *m, const int *pos, const int *slot, const un
         }
         r = e;
     }
+    /* The split pays where the blocks' workgroups leave the GPU idle (a short chunk after a long
+     * history); a whole 2048-row prompt has thousands and runs 3% slower split (T4). */
+    if (rows_wgs >= ROWS_SPLIT_WGS) m->rows_split = 0;
 }
 
 int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const int *slot,

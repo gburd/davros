@@ -9,10 +9,20 @@ layout(local_size_x_id = 0) in;
 layout(push_constant, scalar) uniform P {
     uint64_t part_, out_;
     uint rows, nq, hd, n_split;
+    uint64_t blocks;   // 0: rows 0..rows-1; else attn_rows' block table, workgroup x = (block, i)
 } p;
 void main() {
     uint r = gl_WorkGroupID.x, h = gl_WorkGroupID.y, d = gl_LocalInvocationID.x;
-    if (r >= p.rows || h >= p.nq) return;
+    if (h >= p.nq) return;
+    if (p.blocks != 0ul) {
+        // x = block * 16 + i (attn_rows' QB): row first + i of a block of count rows.
+        I32Buf BT = I32Buf(p.blocks);
+        uint b = r / 16u, i = r % 16u;
+        if (i >= uint(BT.v[2u * b + 1u])) return;
+        r = uint(BT.v[2u * b]) + i;
+    } else if (r >= p.rows) {
+        return;
+    }
     uint stride = p.hd + 2u;
     uint64_t base = (uint64_t(r) * p.nq + h) * p.n_split;
     F32Buf PR = F32Buf(p.part_ + base * uint64_t(stride) * 4ul);

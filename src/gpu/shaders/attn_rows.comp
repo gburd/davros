@@ -18,7 +18,7 @@ layout(push_constant, scalar) uniform P {
     uint64_t q, kc, vc, pos, slot, out_;
     uint rows, nq, nk, hd, max_seq, layer, n_layers;
     float scale;
-    uint chunk_, n_split_;  // attn_gqa.comp's (unused here)
+    uint chunk_, n_split_;  // split-K: positions per chunk, chunks (0: no split)
     uint64_t part_;
     uint64_t blocks;        // [2 x blocks]: first row, row count
     uint64_t kcs, vcs;      // Q8: the KV scales
@@ -60,8 +60,13 @@ void main() {
     vec4 acc[NI];
     [[unroll]] for (uint k = 0; k < NI; k++) acc[k] = vec4(0.0);
     barrier();
-    for (uint t0 = 0; t0 < n_ctx; t0 += TK) {
-        uint nt = min(TK, n_ctx - t0);
+    // Split-K (2026-12-02): with n_split_ > 0, workgroup z takes positions [z * chunk_,
+    // (z + 1) * chunk_) of the context (chunk_ a multiple of TK) and writes a partial record per
+    // (row, head, z) for attn_reduce.comp; without, z is 0 and the range is the whole context.
+    uint c_lo = p.n_split_ > 0u ? gl_WorkGroupID.z * p.chunk_ : 0u;
+    uint c_hi = p.n_split_ > 0u ? min(n_ctx, c_lo + p.chunk_) : n_ctx;
+    for (uint t0 = c_lo; t0 < c_hi; t0 += TK) {
+        uint nt = min(TK, c_hi - t0);
         for (uint e = lid; e < H4 * TK; e += LOCAL) {
             uint d = e / TK, t = e % TK;
             Ks[e] = t < nt ? kv_k4(kb, ksb, d, t0 + t, p.max_seq, KVT) : vec4(0.0);
@@ -87,7 +92,11 @@ void main() {
         barrier();
         [[unroll]] for (uint k = 0; k < SPT; k++) {
             uint i = si + k * (LOCAL / TK);
-            S[i * TK + st] = exp(S[i * TK + st] - Ms[i]);
+            // A masked score weighs 0. Unsplit, every row's max is finite after position 0, so
+            // exp(-huge - max) is 0 already; in a later chunk a row whose positions all lie
+            // before it keeps the -huge max, and exp(0) would weigh them 1.
+            float sv = S[i * TK + st];
+            S[i * TK + st] = sv > -3.0e38 ? exp(sv - Ms[i]) : 0.0;
         }
         barrier();
         if (lid < QB) {
@@ -105,6 +114,16 @@ void main() {
     }
     [[unroll]] for (uint k = 0; k < NI; k++) {
         uint i = oi + k * (LOCAL / H4);
-        if (i < nr) V4Buf(p.out_ + (uint64_t(r0 + i) * p.nq * HD + h * HD) * 4ul).v[od] = acc[k] / Ls[i];
+        if (i >= nr) continue;
+        if (p.n_split_ == 0u) {
+            V4Buf(p.out_ + (uint64_t(r0 + i) * p.nq * HD + h * HD) * 4ul).v[od] = acc[k] / Ls[i];
+        } else {
+            // attn_gqa.comp's partial record: m, l, then hd floats (record stride hd + 2).
+            uint64_t rec = (uint64_t(r0 + i) * p.nq + h) * p.n_split_ + gl_WorkGroupID.z;
+            F32Buf PR = F32Buf(p.part_ + rec * uint64_t(HD + 2u) * 4ul);
+            if (od == 0u) { PR.v[0] = Ms[i]; PR.v[1] = Ls[i]; }
+            PR.v[2u + od * 4u] = acc[k].x; PR.v[3u + od * 4u] = acc[k].y;
+            PR.v[4u + od * 4u] = acc[k].z; PR.v[5u + od * 4u] = acc[k].w;
+        }
     }
 }
