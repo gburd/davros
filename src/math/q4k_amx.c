@@ -13,6 +13,7 @@
 #include "core/isa_check.h"
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(__x86_64__) && defined(__linux__) && \
@@ -214,7 +215,14 @@ AMX_TARGET void tn_q4k_amx_unit(const TnQ4KX8Block *g0, const TnQ4KX8Block *g1, 
 int tn_q4k_vnni_unit_ok(void) {
     const uint32_t need = TN_ISA_AVX2 | TN_ISA_FMA | TN_ISA_F16C | TN_ISA_AVX512F |
                           TN_ISA_AVX512BW | TN_ISA_AVX512VL | TN_ISA_AVX512VNNI;
-    return (tn_isa_cpu() & need) == need;
+    /* DAVROS_Q4K_VNNI=0 turns it off with the VNNI row dot, for an A/B
+     * against the AVX2 kernel (read once, on the dispatching thread). */
+    static int env = -1;
+    if (env < 0) {
+        const char *e = getenv("DAVROS_Q4K_VNNI");
+        env = e && e[0] == '0' ? 0 : 1;
+    }
+    return env && (tn_isa_cpu() & need) == need;
 }
 
 /* Block b's 8 sub-block products for nt <= 16 tokens into C buffer c, in

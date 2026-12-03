@@ -6,6 +6,7 @@
  */
 #include "math/attn_tile.h"
 #include "math/simd_dispatch.h"
+#include <stdlib.h>
 
 /* The portable dist build compiles this file at the baseline ISA and
  * defines TN_FORCE_DISPATCH_ALL, so the AVX-512 form below is present;
@@ -41,7 +42,14 @@ static int at_form(void) {
 }
 
 int tn_attn_tile_ok(int hd) {
-    return hd > 0 && hd % 16 == 0 && at_form() != AT_NONE;
+    /* DAVROS_ATTN_TILES=0 keeps the row path, for an A/B (read once, on the
+     * dispatching thread). */
+    static int env = -1;
+    if (env < 0) {
+        const char *e = getenv("DAVROS_ATTN_TILES");
+        env = e && e[0] == '0' ? 0 : 1;
+    }
+    return env && hd > 0 && hd % 16 == 0 && at_form() != AT_NONE;
 }
 
 void tn_attn_tile_scores(float *S, size_t ld, const float *Q, int nq, const float *K, int nk,

@@ -379,6 +379,13 @@ static void test_attn_tiles_same_bits(void) {
         fill_floats(V, NK * hd, 79u + (unsigned)hd);
         memset(Q + 3 * hd, 0, (size_t)hd * sizeof(float));   /* query 3: -0 * x sums */
         for (int i = 0; i < hd; i++) K[5 * hd + i] = -0.0f;
+        /* Query 4 x key 6: every product underflows to -0 in the FMA, so
+         * the 16-lane sums are -0, and tn_vec_dot's empty 8-lane step adds
+         * +0 (review w8-cpuk-2 F4: the tiles must too). */
+        for (int i = 0; i < hd; i++) {
+            Q[4 * hd + i] = 1e-30f;
+            K[6 * hd + i] = -1e-30f;
+        }
         tn_attn_tile_scores(S, 48, Q, NQ, K, NK, hd, 0.125f);
         for (int q = 0; q < NQ; q++)
             for (int j = 0; j < NK; j++) {
