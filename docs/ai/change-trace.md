@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-03: StarCoder2's window, F16 routers (wip/w8-models8, ROADMAP 5.9; rows 5-108, 5-117)
+
+- What: StarCoder2 reads `starcoder2.attention.sliding_window`, and a
+  StarCoder2 Hugging Face directory loads with the window from `config.json`. An F16 or BF16 MoE
+  router is decoded to F32 at load (it was refused).
+- Checked: real StarCoder2-3B from its directory against transformers fp32 with the 4096 window
+  past 4096 tokens (mean KL 4e-5); fixture tests with plants. Row 5-117, Qwen1.5-MoE Q4_K_M's
+  +0.35% PPL: a per-layer comparison against llama.cpp found no op that differs
+  (`docs/reports/qwen2moe-layers-2026-12-03.md`); the F16 file agrees to 0.01%.
+- Note that the past-window prompt rows take `rows_one_head` with the fix on
+  wip/w8-models8-swafix, which this stack sits on; StarCoder2 reaches it past 4096 tokens.
+- Open: windowing the tiles themselves (prompt rows past a window run the per-row path).
+
 ### 2026-12-03: hybrid and recurrent families, IQ2_XXS prefill (wip/w8-models8, ROADMAP 5.9; rows 5-70, 5-71, 5-72, 5-111)
 
 - What: Mamba-2 alone, Granite-4.0-H, Falcon-H1, Jamba (dense) and LFM2 run on the Nemotron-H
