@@ -259,10 +259,12 @@ for t in ts: t.start()
 for t in ts + [long_t]: t.join()
 n = jobs() - j0
 same = sum(got[i] == alone[i] for i in range(12))
-print("ok" if same == 12 and n < 13 else f"bad: {same}/12 equal, {n:.0f} device jobs for 13 requests")
+print("ok" if same == 12 and n < 13
+      else f"bad: {same}/12 equal, {n:.0f} device jobs for 13 requests")
 PY
 )
-    [ "$r" = ok ] && pass "rerank: 12 concurrent requests share passes, each reply equals the request alone" \
+    [ "$r" = ok ] \
+        && pass "rerank: 12 concurrent requests share passes, each reply equals the request alone" \
         || fail "rerank concurrent ($r)"
     stop
     # A long request past half of --step-timeout stops with 503; one whose
