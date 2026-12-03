@@ -620,11 +620,13 @@ static void nemotron_head_rows(float *x, int n, const Config *cfg, const Transfo
     tn_rmsnorm(x + (size_t)k * dim, x + (size_t)k * dim, w->rms_final_weight, dim, cfg->rms_norm_eps);
   if (!w->wcls_raw) {   /* an F32, F16 or BF16 head, widened to BF16 at load */
     tn_matmul_bf16_batch(logits, x, w->wcls, dim, cfg->vocab_size, n, tp);
-    return;
+  } else {
+    const int wt = w->wcls_raw_type == GGUF_TYPE_Q6_K ? WEIGHT_TYPE_Q6K
+                 : w->wcls_raw_type == GGUF_TYPE_Q4_K ? WEIGHT_TYPE_Q4K : WEIGHT_TYPE_Q8_0;
+    tn_dense_matmul_dispatch_batch(logits, x, (const tn_i8 *)w->wcls_raw, wt, dim, cfg->vocab_size,
+                                   n, tp);
   }
-  const int wt = w->wcls_raw_type == GGUF_TYPE_Q6_K ? WEIGHT_TYPE_Q6K
-               : w->wcls_raw_type == GGUF_TYPE_Q4_K ? WEIGHT_TYPE_Q4K : WEIGHT_TYPE_Q8_0;
-  tn_dense_matmul_dispatch_batch(logits, x, (const tn_i8 *)w->wcls_raw, wt, dim, cfg->vocab_size, n, tp);
+  logits_finish(logits, cfg, w, n);   /* Granite-4.0-H's logit scale */
 }
 
 TernaryError transformer_forward_nemotron_rows(const int *tokens, int pos, int n_tokens,
@@ -642,7 +644,7 @@ TernaryError transformer_forward_nemotron_rows_ex(const int *tokens, int pos, in
   float *x = s->nemo->x;
   for (int k = 0; k < n_tokens; k++) {
     if (tokens[k] < 0 || tokens[k] >= cfg->vocab_size) return TN_ERR_INVALID_ARGS;
-    embed_token_raw(x + (size_t)k * dim, tokens[k], w->embd_raw, w->embd_raw_type, dim);
+    transformer_embed_token(x + (size_t)k * dim, tokens[k], cfg, w);
   }
   TernaryError e = nemotron_h_forward_rows(x, pos, n_tokens, w->nemo, s->nemo, cfg, tp);
   if (e != TN_OK || !logits_out) return e;

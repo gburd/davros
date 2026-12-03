@@ -2780,6 +2780,155 @@ static void test_mamba2_alone(void) {
     D = saved;
 }
 
+/* Granite-4.0-H (granitehybrid, llama.cpp granite-hybrid.cpp): a Mamba-2
+ * layer and an attention layer (head_count_kv [0, 2]), each followed by a
+ * dense SwiGLU FFN, Granite's four scales, no RoPE. The stack loads with
+ * those kinds, an FFN on both layers and the scales; the FFN and the
+ * residual scale change the logits (each removed in turn differs), and a
+ * 3-row chunk ends on the token-by-token logits. RoPE on and routed experts
+ * are refused. */
+static void meta_f32(GGUFHeader *h, const char *suffix, float v);
+static GGUFHeader *build_granite_hybrid(void) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "granitehybrid");
+    static const int32_t kv[2] = { 0, 2 };
+    meta_arch_u32(h, "embedding_length", NH_D);
+    meta_arch_u32(h, "block_count", 2);
+    meta_arch_u32(h, "attention.head_count", 4);
+    meta_arch_i32_array(h, "attention.head_count_kv", kv, 2);
+    meta_arch_u32(h, "feed_forward_length", 128);
+    meta_arch_u32(h, "ssm.conv_kernel", 4);
+    meta_arch_u32(h, "ssm.inner_size", 512);
+    meta_arch_u32(h, "ssm.state_size", 16);
+    meta_arch_u32(h, "ssm.time_step_rank", 8);
+    meta_arch_u32(h, "ssm.group_count", 2);
+    meta_arch_u32(h, "vocab_size", V);
+    meta_f32(h, "embedding_scale", 1.5f);
+    meta_f32(h, "attention.scale", 0.1f);
+    meta_f32(h, "residual_scale", 0.5f);
+    meta_f32(h, "logit_scale", 4.0f);
+    char k[96];
+    snprintf(k, sizeof(k), "%s.rope.scaling.finetuned", h->arch);
+    GGUFMeta *m = &h->meta[h->n_meta++];
+    memset(m, 0, sizeof(*m));
+    snprintf(m->key, sizeof(m->key), "%s", k);
+    m->val_type = GGUF_VAL_BOOL;
+    m->val.boolean = 0;
+    tensor_f32(h, "token_embd.weight", NH_D, V);
+    tensor_f32(h, "output_norm.weight", NH_D, 0);
+    const int conv_dim = 512 + 2 * 2 * 16, d_in = 2 * 512 + 2 * 2 * 16 + 8;
+    for (int l = 0; l < 2; l++) {
+        char n[96];
+#define GHT(suffix, a, b) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tensor_f32(h, n, a, b))
+        GHT("attn_norm.weight", NH_D, 0);
+        GHT("ffn_norm.weight", NH_D, 0);
+        GHT("ffn_gate.weight", NH_D, 128);
+        GHT("ffn_up.weight", NH_D, 128);
+        GHT("ffn_down.weight", 128, NH_D);
+#undef GHT
+    }
+    tensor_f32(h, "blk.0.ssm_in.weight", NH_D, d_in);
+    tensor_f32(h, "blk.0.ssm_out.weight", 512, NH_D);
+    tensor_f32(h, "blk.0.ssm_conv1d.weight", 4, conv_dim);
+    tensor_f32(h, "blk.0.ssm_conv1d.bias", conv_dim, 0);
+    tensor_f32(h, "blk.0.ssm_dt.bias", 8, 0);
+    tensor_f32(h, "blk.0.ssm_a", 1, 8);
+    tensor_f32(h, "blk.0.ssm_d", 1, 8);
+    tensor_f32(h, "blk.0.ssm_norm.weight", 256, 2);
+    tensor_f32(h, "blk.1.attn_q.weight", NH_D, 256);
+    tensor_f32(h, "blk.1.attn_k.weight", NH_D, 128);
+    tensor_f32(h, "blk.1.attn_v.weight", NH_D, 128);
+    tensor_f32(h, "blk.1.attn_output.weight", 256, NH_D);
+    to_q8_0(h, "token_embd.weight");
+    return h;
+}
+
+/* The last-row logits of tokens 1, 2, 3 one at a time (decode) and as one
+ * chunk; 0 when the state could not be made. */
+static int granite_hybrid_run(Loaded *L, float *dec, float *chunk) {
+    RunState s;
+    L->cfg.seq_len = 8;
+    if (run_state_alloc_ex(&s, &L->cfg, 8, 1) != TN_OK) return 0;
+    if (nemotron_h_state_alloc(&s.nemo, L->w.nemo, &L->cfg, 8, 4) != TN_OK) {
+        run_state_free(&s);
+        return 0;
+    }
+    (void)transformer_forward(1, 0, &L->cfg, &L->w, &s, &L->mc, NULL);
+    (void)transformer_forward(2, 1, &L->cfg, &L->w, &s, &L->mc, NULL);
+    memcpy(dec, transformer_forward(3, 2, &L->cfg, &L->w, &s, &L->mc, NULL), V * sizeof(float));
+    const int toks[3] = { 1, 2, 3 };
+    const int ok = transformer_forward_nemotron_rows(toks, 0, 3, &L->cfg, &L->w, &s, NULL,
+                                                     chunk) == TN_OK;
+    run_state_free(&s);
+    return ok;
+}
+
+static void test_granite_hybrid(void) {
+    int saved = D;
+    D = NH_D;
+    GGUFHeader *h = build_granite_hybrid();
+    Loaded L;
+    TernaryError e = load(h, &L);
+    TEST_ASSERT(e == TN_OK && weights_gguf_last_unused_count() == 0,
+                "granitehybrid fixture loads, every tensor used");
+    if (e == TN_OK) {
+        const NemotronHWeights *nw = L.w.nemo;
+        TEST_ASSERT(nw && nw->layers[0].kind == NEMO_MAMBA && nw->layers[1].kind == NEMO_ATTN &&
+                        nw->layers[0].ffn.gate && nw->layers[1].ffn.gate &&
+                        nw->layers[0].ffn.hidden == 128 && nw->residual_scale == 0.5f &&
+                        nw->attn_scale == 0.1f && L.cfg.embd_scale == 1.5f &&
+                        L.cfg.logit_scale == 0.25f,
+                    "granitehybrid: Mamba-2 then attention, a dense FFN on each, the scales");
+        float dec[V], chunk[V], base[V];
+        const int ran = granite_hybrid_run(&L, dec, chunk);
+        int close = 1, finite = 1;
+        for (int v = 0; v < V; v++) {
+            close &= fabsf(chunk[v] - dec[v]) <= 1e-4f * (1.0f + fabsf(dec[v]));
+            finite &= isfinite(dec[v]);
+        }
+        TEST_ASSERT(ran && finite && close, "granitehybrid chunk's last-row logits == decode");
+        memcpy(base, dec, sizeof(base));
+        /* Each part changes the logits: without it the run differs. */
+        NemoFfn keep = nw->layers[1].ffn;
+        L.w.nemo->layers[1].ffn.gate = NULL;
+        float d1 = 0.0f, d2 = 0.0f;
+        if (granite_hybrid_run(&L, dec, chunk))
+            for (int v = 0; v < V; v++) d1 = fmaxf(d1, fabsf(dec[v] - base[v]));
+        L.w.nemo->layers[1].ffn = keep;
+        L.w.nemo->residual_scale = 0.0f;
+        if (granite_hybrid_run(&L, dec, chunk))
+            for (int v = 0; v < V; v++) d2 = fmaxf(d2, fabsf(dec[v] - base[v]));
+        L.w.nemo->residual_scale = 0.5f;
+        float d3 = 0.0f;
+        L.w.nemo->attn_scale = 0.0f;
+        if (granite_hybrid_run(&L, dec, chunk))
+            for (int v = 0; v < V; v++) d3 = fmaxf(d3, fabsf(dec[v] - base[v]));
+        L.w.nemo->attn_scale = 0.1f;
+        TEST_ASSERT(d1 > 1e-4f && d2 > 1e-4f && d3 > 1e-4f,
+                    "granitehybrid: the FFN, the residual and the attention scale each change it");
+    }
+    unload(&L, h);
+    /* RoPE on, and routed experts, are refused with the reason. */
+    for (int c = 0; c < 2; c++) {
+        h = build_granite_hybrid();
+        if (c == 0) {
+            for (uint64_t i = 0; i < h->n_meta; i++)
+                if (h->meta[i].val_type == GGUF_VAL_BOOL) h->meta[i].val.boolean = 1;
+        } else {
+            meta_arch_u32(h, "expert_count", 4);
+        }
+        char why[512];
+        e = load_capture(h, &L, why, sizeof(why));
+        TEST_ASSERT(e == TN_ERR_UNSUPPORTED &&
+                        strstr(why, c == 0 ? "RoPE" : "routed experts") != NULL,
+                    c == 0 ? "granitehybrid with RoPE refused with the reason"
+                           : "granitehybrid with routed experts refused with the reason");
+        unload(&L, h);
+    }
+    D = saved;
+}
+
 static void test_nemotron_h_layer_kinds(void) {
     int saved = D;
     D = NH_D;
@@ -5250,6 +5399,7 @@ int main(void) {
     RUN_TEST(test_moe_family_embedding_in_file);
     RUN_TEST(test_nemotron_h_layer_kinds);
     RUN_TEST(test_mamba2_alone);
+    RUN_TEST(test_granite_hybrid);
     RUN_TEST(test_gemma_matches_reference);
     RUN_TEST(test_gemma4_matches_reference);
     RUN_TEST(test_gemma4_variants_refused);

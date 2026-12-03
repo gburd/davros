@@ -298,7 +298,7 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
     "llama", "llama4", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen35", "deepseek2", "mamba",
-    "mamba2",
+    "mamba2", "granitehybrid",
     "nemotron_h_moe", "gemma", "gemma2", "gemma3", "gemma4", "phi2", "phi3", "phimoe", "gpt-oss",
     "smollm3", "starcoder2", "granite", "granitemoe", "olmo2", "olmoe", "minimax-m2", "falcon",
     "command-r", "cohere2",
@@ -317,10 +317,12 @@ static const struct { const char *prefix; const char *why; } k_refused_archs[] =
 };
 
 /* The hybrid stack of transformer/nemotron_h.h: Nemotron-H (Mamba-2,
- * attention and latent MoE layers) and Mamba-2 alone (every layer a Mamba-2
- * mixer, llama.cpp mamba.cpp's LLM_ARCH_MAMBA2). */
+ * attention and latent MoE layers), Mamba-2 alone (every layer a Mamba-2
+ * mixer, llama.cpp mamba.cpp's LLM_ARCH_MAMBA2) and Granite-4.0-H
+ * (granitehybrid: a Mamba-2 or attention mixer, then a dense FFN). */
 static int arch_is_nemo_stack(const char *arch) {
-    return strcmp(arch, "nemotron_h_moe") == 0 || strcmp(arch, "mamba2") == 0;
+    return strcmp(arch, "nemotron_h_moe") == 0 || strcmp(arch, "mamba2") == 0 ||
+           strcmp(arch, "granitehybrid") == 0;
 }
 
 /* Gemma 1, 2 and 3: the generic loader, post-norms on Gemma 2 and 3, and
@@ -421,6 +423,15 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
         if (gguf_meta_u32(hdr, k, 0) > 0 || gguf_find_tensor(hdr, "blk.0.ffn_gate_inp.weight"))
             return arch_refuse(arch, "the routed experts of Gemma 4 26B-A4B (the parallel shared "
                                      "FFN, the router's scale and norms) are not implemented");
+    }
+    /* Granite-4.0-H Tiny and Small route experts beside the shared FFN
+     * (granite-hybrid.cpp); only the dense Micro is implemented. */
+    if (strcmp(arch, "granitehybrid") == 0) {
+        char k[128];
+        snprintf(k, sizeof(k), "%s.expert_count", arch);
+        if (gguf_meta_u32(hdr, k, 0) > 0 || gguf_find_tensor(hdr, "blk.0.ffn_gate_inp.weight"))
+            return arch_refuse(arch, "the routed experts of Granite-4.0-H Tiny and Small are not "
+                                     "implemented");
     }
     /* Routed experts in a dense architecture: llama (Mixtral, converted as
      * "llama" plus *_exps tensors) runs them through the generic loader
@@ -774,7 +785,15 @@ static TernaryError granite_config(Config *cfg, const GGUFHeader *hdr) {
     }
     snprintf(k, sizeof(k), "%s.rope.scaling.finetuned", hdr->arch);
     const GGUFMeta *ft = gguf_meta_find(hdr, k);
-    if (ft && ft->val_type == GGUF_VAL_BOOL && !ft->val.boolean) {
+    /* Granite-4.0-H's attention has no RoPE (finetuned false), the only
+     * kind the hybrid stack runs; the other Granites need it. */
+    const int no_rope = ft && ft->val_type == GGUF_VAL_BOOL && !ft->val.boolean;
+    if (strcmp(hdr->arch, "granitehybrid") == 0 && !no_rope) {
+        fprintf(stderr, "[gguf_loader] granitehybrid: attention with RoPE "
+                        "(rope.scaling.finetuned true) is not supported\n");
+        return TN_ERR_UNSUPPORTED;
+    }
+    if (strcmp(hdr->arch, "granitehybrid") != 0 && no_rope) {
         fprintf(stderr, "[gguf_loader] %s: rope.scaling.finetuned false (no RoPE) is not "
                         "supported\n", hdr->arch);
         return TN_ERR_UNSUPPORTED;
@@ -867,7 +886,7 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
      * (0 marks a layer without attention / without an FFN); the generic
      * RunState gets the widest of them. The hybrid stack keeps its own
      * per-layer view (transformer/nemotron_h.h). */
-    if (strcmp(arch, "nemotron_h_moe") == 0) {
+    if (strcmp(arch, "nemotron_h_moe") == 0 || strcmp(arch, "granitehybrid") == 0) {
         cfg->hidden_dim = meta_array_max(hdr, ffn_key);
         cfg->n_kv_heads = meta_array_max(hdr, kv_head_key);
         if (cfg->hidden_dim <= 0) {
@@ -910,7 +929,7 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         return TN_ERR_INVALID_CONFIG;
     }
 
-    if (strcmp(arch, "nemotron_h_moe") != 0)
+    if (strcmp(arch, "nemotron_h_moe") != 0 && strcmp(arch, "granitehybrid") != 0)
         cfg->n_kv_heads = (int)gguf_meta_u32(hdr, kv_head_key, (uint32_t)cfg->n_heads);
     if ((strcmp(arch, "mamba") == 0 || strcmp(arch, "mamba2") == 0) && cfg->n_kv_heads <= 0)
         cfg->n_kv_heads = cfg->n_heads;
@@ -1014,7 +1033,8 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
     /* SmolLM3 (llama.cpp smollm3.cpp): every fourth layer, from layer 3,
      * has no RoPE; with attn_temp_scale 0 its queries keep their scale. */
     if (strcmp(hdr->arch, "smollm3") == 0) cfg->nope_step = 4;
-    if (strcmp(hdr->arch, "granite") == 0 || strcmp(hdr->arch, "granitemoe") == 0) {
+    if (strcmp(hdr->arch, "granite") == 0 || strcmp(hdr->arch, "granitemoe") == 0 ||
+        strcmp(hdr->arch, "granitehybrid") == 0) {
         TernaryError ge = granite_config(cfg, hdr);
         if (ge != TN_OK) return ge;
     }
@@ -3055,6 +3075,17 @@ static TernaryError nemo_layer(const GGUFHeader *hdr, const Config *cfg, Nemotro
             return TN_ERR_UNSUPPORTED;
         }
     }
+    /* Granite-4.0-H: every layer's dense SwiGLU FFN after the mixer. */
+    if (strcmp(hdr->arch, "granitehybrid") == 0) {
+        NemoFfn *F = &L->ffn;
+        const int hid = nw->ffn_hidden;
+        F->norm = norm_to_f32(hdr, NM("ffn_norm.weight"), (size_t)dim, store);
+        if (!F->norm) return TN_ERR_INVALID_WEIGHTS;
+        TRY(nemo_proj(hdr, NM("ffn_gate.weight"), hid, dim, &F->gate, &F->gate_type, NULL));
+        TRY(nemo_proj(hdr, NM("ffn_up.weight"), hid, dim, &F->up, &F->up_type, NULL));
+        TRY(nemo_proj(hdr, NM("ffn_down.weight"), dim, hid, &F->down, &F->down_type, NULL));
+        F->hidden = hid;
+    }
 #undef NM
 #undef TRY
     return TN_OK;
@@ -3086,10 +3117,20 @@ static TernaryError weights_from_gguf_nemotron_h(TransformerWeights *w, const Co
     /* Step 1: the kind of every layer, from the per-layer arrays; Mamba-2
      * alone has none (every layer a Mamba-2 mixer). */
     const int all_mamba = strcmp(hdr->arch, "mamba2") == 0;
+    /* Granite-4.0-H: the mixer by head_count_kv[l]; its feed_forward_length
+     * is the dense FFN every layer has after the mixer (granite-hybrid.cpp);
+     * gguf_arch_check refused routed experts. */
+    const int granite = strcmp(hdr->arch, "granitehybrid") == 0;
+    if (granite) {
+        nw->residual_scale = cfg->residual_scale;
+        nw->attn_scale = cfg->attn_scale;
+        nw->ffn_hidden = cfg->hidden_dim;
+    }
     for (int l = 0; l < cfg->n_layers; l++) {
         const int kv = all_mamba ? 0
                                  : meta_array_at(hdr, MK("attention.head_count_kv"), l);
-        const int ff = all_mamba ? 0 : meta_array_at(hdr, MK("feed_forward_length"), l);
+        const int ff = all_mamba || granite ? 0
+                                            : meta_array_at(hdr, MK("feed_forward_length"), l);
         if (kv < 0 || ff < 0) {
             fprintf(stderr, "[gguf_loader] nemotron_h_moe: attention.head_count_kv and "
                             "feed_forward_length need an entry for layer %d\n", l);

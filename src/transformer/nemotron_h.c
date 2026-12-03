@@ -128,7 +128,7 @@ static void attn_task(void *arg, int thread_id, int start, int end) {
     const NemotronHWeights *nw = a->nw;
     const int nh = nw->n_heads, hd = nw->head_dim;
     const int kv_mul = nh / nw->n_kv_heads;
-    const float scale = 1.0f / sqrtf((float)hd);
+    const float scale = nw->attn_scale > 0.0f ? nw->attn_scale : 1.0f / sqrtf((float)hd);
     float sc[NEMO_ATTN_TILE];
     for (int it = start; it < end; it++) {
         const int r = it / nh, h = it % nh, kvh = h / kv_mul;
@@ -202,6 +202,32 @@ static TernaryError attn_rows(float *out, const float *xn, int n_rows, const Nem
 
 /* ── the stack ───────────────────────────────────────────────────────── */
 
+/* Scratch of the Granite-4.0-H FFN, [rows][hidden] each, per thread. */
+static TN_THREAD_LOCAL TnThreadBuf s_ffn_g, s_ffn_u;
+
+/* x[r] += rs * down(SiLU(gate xn) * up xn), xn = RMSNorm(x[r]) * ffn_norm,
+ * over n_rows rows of x ([n_rows][dim]); xn is scratch of the same shape. */
+static TernaryError ffn_rows(float *x, float *xn, int n_rows, int dim, const NemoFfn *F,
+                             float eps, float rs, float *tmp, ThreadPool *tp) {
+    const size_t nh = (size_t)n_rows * (size_t)F->hidden;
+    float *g = (float *)tn_thread_buf(&s_ffn_g, nh * sizeof(float));
+    float *u = (float *)tn_thread_buf(&s_ffn_u, nh * sizeof(float));
+    if (!g || !u) return TN_ERR_OOM;
+    for (int r = 0; r < n_rows; r++)
+        tn_rmsnorm(xn + (size_t)r * dim, x + (size_t)r * dim, F->norm, dim, eps);
+    tn_dense_matmul_dispatch_batch(g, xn, (const tn_i8 *)F->gate, F->gate_type, dim, F->hidden,
+                                   n_rows, tp);
+    tn_dense_matmul_dispatch_batch(u, xn, (const tn_i8 *)F->up, F->up_type, dim, F->hidden,
+                                   n_rows, tp);
+    tn_silu(g, (int)nh);   /* rows * hidden: under 64 x the loader's width bound */
+    tn_vec_mul(g, g, u, (int)nh);
+    tn_dense_matmul_dispatch_batch(tmp, g, (const tn_i8 *)F->down, F->down_type, F->hidden, dim,
+                                   n_rows, tp);
+    const size_t n = (size_t)n_rows * (size_t)dim;
+    for (size_t i = 0; i < n; i++) x[i] += rs * tmp[i];
+    return TN_OK;
+}
+
 static void state_reset(const NemotronHWeights *nw, NemotronHState *st) {
     memset(st->conv, 0, (size_t)nw->n_ssm * (size_t)mamba2_conv_state_len(&nw->ssm) * sizeof(float));
     memset(st->ssm, 0, (size_t)nw->n_ssm * (size_t)mamba2_ssm_state_len(&nw->ssm) * sizeof(float));
@@ -239,7 +265,12 @@ static TernaryError stack_runs(float *x, int n_rows, const NemoRun *runs, int n_
             e = latent_moe_forward_rows(sc->tmp, sc->xn, n_rows, dim, &L->moe, tp);
         }
         if (e != TN_OK) return e;
-        for (size_t i = 0; i < row_n; i++) x[i] += sc->tmp[i];
+        const float rs = nw->residual_scale > 0.0f ? nw->residual_scale : 1.0f;
+        for (size_t i = 0; i < row_n; i++) x[i] += rs * sc->tmp[i];
+        if (L->ffn.gate) {
+            e = ffn_rows(x, sc->xn, n_rows, dim, &L->ffn, cfg->rms_norm_eps, rs, sc->tmp, tp);
+            if (e != TN_OK) return e;
+        }
     }
     for (int ri = 0; ri < n_runs; ri++) runs[ri].st->pos = runs[ri].pos + runs[ri].n;
     return TN_OK;

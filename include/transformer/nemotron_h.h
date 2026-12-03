@@ -12,6 +12,12 @@
  *   feed_forward_length[l] > 0    the latent MoE FFN (transformer/latent_moe.h)
  *   otherwise                     a Mamba-2 mixer (transformer/mamba2.h)
  * then output_norm and the output projection (forward.c's classifier).
+ * The same stack runs Mamba-2 alone (arch mamba2: every layer a Mamba-2
+ * mixer) and Granite-4.0-H (granitehybrid, llama.cpp granite-hybrid.cpp):
+ * a Mamba-2 or attention mixer by head_count_kv[l], then in every layer
+ *   x += residual_scale * FFN(RMSNorm(x) * ffn_norm)    (SwiGLU)
+ * with the mixer's output also times residual_scale, and attention
+ * scores times attention.scale (no RoPE: rope.scaling.finetuned false).
  *
  * The state of one sequence (attention KV for the attention layers, conv
  * and SSM state for the Mamba layers) lives in a NemotronHState hung off
@@ -37,12 +43,22 @@ typedef struct {
     int wq_type, wk_type, wv_type, wo_type;
 } NemoAttnLayer;
 
+/* Granite-4.0-H's dense SwiGLU FFN after a layer's mixer (ffn_norm,
+ * ffn_gate/up/down), NULL gate where a layer has none. */
+typedef struct {
+    const float *norm;                  /* [dim] ffn_norm */
+    const uint8_t *gate, *up, *down;    /* WEIGHT_TYPE_* projections */
+    int gate_type, up_type, down_type;
+    int hidden;                         /* rows of gate and up */
+} NemoFfn;
+
 typedef struct {
     int kind;                  /* NEMO_* */
     const float *norm;         /* [dim] attn_norm */
     Mamba2Layer mamba;
     NemoAttnLayer attn;
     LatentMoELayer moe;
+    NemoFfn ffn;               /* Granite-4.0-H: after the mixer; ffn.gate NULL elsewhere */
     int attn_index;            /* attention layers: slot in the KV cache */
     int ssm_index;             /* Mamba layers: slot in the conv/SSM state */
 } NemoLayer;
@@ -50,6 +66,11 @@ typedef struct {
 typedef struct NemotronHWeights {
     int n_layers, n_attn, n_ssm;
     int n_heads, n_kv_heads, head_dim;
+    /* Granite-4.0-H (granitehybrid): each block's output times
+     * residual_scale before its residual add, attention scores times
+     * attn_scale; 0 = 1 and 1/sqrt(head_dim). ffn_hidden: the widest FFN. */
+    float residual_scale, attn_scale;
+    int ffn_hidden;
     Mamba2Shape ssm;
     NemoLayer *layers;         /* [n_layers] */
 } NemotronHWeights;
