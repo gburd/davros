@@ -24,6 +24,10 @@
  * its multipliers folded into the weights by the converter.
  * Jamba (jamba, llama.cpp jamba.cpp): a Mamba-1 mixer (NEMO_MAMBA1) or
  * attention (no RoPE) by head_count_kv[l], then the dense FFN.
+ * LFM2 (lfm2, llama.cpp lfm2.cpp and lfm-base.cpp): a short convolution
+ * (NEMO_SHORTCONV) or attention with per-head Q and K RMSNorms and NEOX
+ * RoPE by head_count_kv[l], then the dense FFN; its final norm is
+ * token_embd_norm.
  *
  * The state of one sequence (attention KV for the attention layers, conv
  * and SSM state for the Mamba layers) lives in a NemotronHState hung off
@@ -43,7 +47,9 @@
 /* NEMO_PARALLEL: Falcon-H1's layer, attention and Mamba-2 on the same
  * normed input, their outputs added. */
 /* NEMO_MAMBA1: Jamba's Mamba-1 mixer (transformer/mamba.h). */
-enum { NEMO_MAMBA = 0, NEMO_ATTN = 1, NEMO_MOE = 2, NEMO_PARALLEL = 3, NEMO_MAMBA1 = 4 };
+/* NEMO_SHORTCONV: LFM2's gated short convolution (NemoShortConv). */
+enum { NEMO_MAMBA = 0, NEMO_ATTN = 1, NEMO_MOE = 2, NEMO_PARALLEL = 3, NEMO_MAMBA1 = 4,
+       NEMO_SHORTCONV = 5 };
 
 /* Rows per prompt chunk the CLI and server allocate state for. */
 #define NEMOTRON_PREFILL_ROWS 64
@@ -51,7 +57,18 @@ enum { NEMO_MAMBA = 0, NEMO_ATTN = 1, NEMO_MOE = 2, NEMO_PARALLEL = 3, NEMO_MAMB
 typedef struct {
     const uint8_t *wq, *wk, *wv, *wo;   /* WEIGHT_TYPE_* (Nemotron-H: Q8_0, F16, BF16, F32) */
     int wq_type, wk_type, wv_type, wo_type;
+    const float *q_norm, *k_norm;       /* [head_dim] per-head RMSNorms (LFM2), or NULL */
 } NemoAttnLayer;
+
+/* LFM2's short convolution: [b | c | x] = in_proj xn (3 x dim rows), then
+ * y = c * conv(b * x) with a causal depthwise conv of l_cache taps per
+ * channel (no bias, no activation), then out_proj y. Its state is the
+ * last l_cache - 1 values of b * x per channel. */
+typedef struct {
+    const uint8_t *in_proj, *out_proj;   /* WEIGHT_TYPE_* */
+    int in_type, out_type;
+    const float *conv;                   /* [dim][l_cache] */
+} NemoShortConv;
 
 /* Granite-4.0-H's dense SwiGLU FFN after a layer's mixer (ffn_norm,
  * ffn_gate/up/down), NULL gate where a layer has none. */
@@ -67,11 +84,12 @@ typedef struct {
     const float *norm;         /* [dim] attn_norm */
     Mamba2Layer mamba;
     Mamba1Layer mamba1;        /* NEMO_MAMBA1 */
+    NemoShortConv conv;        /* NEMO_SHORTCONV */
     NemoAttnLayer attn;
     LatentMoELayer moe;
     NemoFfn ffn;               /* Granite-4.0-H: after the mixer; ffn.gate NULL elsewhere */
     int attn_index;            /* attention layers: slot in the KV cache */
-    int ssm_index;             /* Mamba layers: slot in the conv/SSM state */
+    int ssm_index;             /* Mamba and short-conv layers: slot in their state */
 } NemoLayer;
 
 typedef struct NemotronHWeights {
@@ -89,6 +107,8 @@ typedef struct NemotronHWeights {
     Mamba2Shape ssm;
     Mamba1Shape ssm1;          /* Jamba's Mamba-1 layers (n_ssm1 of them) */
     int n_ssm1;
+    int n_conv, conv_len;      /* LFM2's short-conv layers and their taps (l_cache) */
+    float qk_norm_eps;         /* LFM2's Q/K norms' epsilon */
     NemoLayer *layers;         /* [n_layers] */
 } NemotronHWeights;
 
@@ -97,6 +117,7 @@ typedef struct NemotronHState {
     float *k, *v;              /* [n_attn][n_kv_heads][max_seq][head_dim] */
     float *conv, *ssm;         /* [n_ssm][...] */
     float *conv1, *ssm1;       /* [n_ssm1][...]: Mamba-1 state (Jamba) */
+    float *sconv;              /* [n_conv][dim][conv_len - 1]: LFM2's short-conv state */
     float *x, *xn, *tmp;       /* [rows][dim] scratch, rows = max_rows */
     float *q, *kb, *vb, *ao;   /* attention scratch, [rows][...] */
     int max_rows, dim;

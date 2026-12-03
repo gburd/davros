@@ -3528,6 +3528,195 @@ static void test_jamba(void) {
     D = saved;
 }
 
+/* LFM2 (lfm2, llama.cpp lfm2.cpp and lfm-base.cpp): a short-conv layer,
+ * then an attention layer with per-head Q/K RMSNorms and NEOX RoPE, each
+ * followed by a SwiGLU FFN; the final norm is token_embd_norm. LD wide, 4
+ * heads of 16 (2 KV heads), 3 taps. */
+enum { LD = NH_D, LH = 4, LKV = 2, LHD = NH_D / 4, LK = 3, LF = 128 };
+static void ref_rope_neox(float *v, int hd, int pos, float theta);
+static GGUFHeader *build_lfm2(int decision) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "lfm2");
+    static const int32_t kv[2] = { 0, LKV };
+    meta_arch_u32(h, "embedding_length", LD);
+    meta_arch_u32(h, "block_count", 2);
+    meta_arch_u32(h, "attention.head_count", LH);
+    meta_arch_i32_array(h, "attention.head_count_kv", kv, 2);
+    meta_arch_u32(h, "feed_forward_length", LF);
+    meta_arch_u32(h, "shortconv.l_cache", LK);
+    meta_arch_u32(h, "vocab_size", V);
+    meta_f32(h, "rope.freq_base", 10000.0f);
+    if (decision) meta_arch_u32(h, "decision.block_count", 1);
+    tensor_f32(h, "token_embd.weight", LD, V);
+    tensor_f32(h, "output.weight", LD, V);
+    tensor_f32(h, "token_embd_norm.weight", LD, 0);
+    for (int l = 0; l < 2; l++) {
+        char n[96];
+#define LT(suffix, a, b) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tensor_f32(h, n, a, b))
+        LT("attn_norm.weight", LD, 0);
+        LT("ffn_norm.weight", LD, 0);
+        LT("ffn_gate.weight", LD, LF);
+        LT("ffn_up.weight", LD, LF);
+        LT("ffn_down.weight", LF, LD);
+#undef LT
+    }
+    tensor_f32(h, "blk.0.shortconv.in_proj.weight", LD, 3 * LD);
+    tensor_f32(h, "blk.0.shortconv.out_proj.weight", LD, LD);
+    tensor_f32(h, "blk.0.shortconv.conv.weight", LK, LD);
+    tensor_f32(h, "blk.1.attn_q.weight", LD, LH * LHD);
+    tensor_f32(h, "blk.1.attn_k.weight", LD, LKV * LHD);
+    tensor_f32(h, "blk.1.attn_v.weight", LD, LKV * LHD);
+    tensor_f32(h, "blk.1.attn_output.weight", LH * LHD, LD);
+    tensor_f32(h, "blk.1.attn_q_norm.weight", LHD, 0);
+    tensor_f32(h, "blk.1.attn_k_norm.weight", LHD, 0);
+    /* Values that make each piece show in the logits: tensor_f32's are
+     * within 0.1 and repeat every 11; the norms vary per element, the conv
+     * and its projections are large. */
+    static const char *const big[] = { "blk.0.shortconv.in_proj.weight",
+                                        "blk.0.shortconv.out_proj.weight",
+                                        "blk.0.shortconv.conv.weight", "blk.1.attn_q_norm.weight",
+                                        "blk.1.attn_k_norm.weight", "blk.1.attn_q.weight",
+                                        "blk.1.attn_k.weight" };
+    for (int b = 0; b < 7; b++) {
+        GGUFTensor *t = find_mut(h, big[b]);
+        const float a = b < 2 ? 0.5f : b == 2 ? 1.5f : b < 5 ? 0.8f : 0.4f;
+        for (size_t i = 0; i < t->size_bytes / sizeof(float); i++)
+            ((float *)t->data)[i] = (b == 3 || b == 4 ? 1.0f : 0.0f) +
+                                    a * sinf(0.7f * (float)i + 0.3f * (float)b);
+    }
+    return h;
+}
+
+/* Layer l's FFN on row x in place: x += down(SiLU(gate xn) * up xn), xn =
+ * RMSNorm(x) * ffn_norm. */
+static void ref_lfm2_ffn(GGUFHeader *h, int l, float *x) {
+    char n[96];
+    float xn[LD], g[LF], u[LF], o[LD];
+#define LN(suffix) (snprintf(n, sizeof(n), "blk.%d." suffix, l), n)
+    ref_rmsnorm(xn, x, tdata(h, LN("ffn_norm.weight")), LD);
+    ref_matvec(g, xn, tdata(h, LN("ffn_gate.weight")), LD, LF);
+    ref_matvec(u, xn, tdata(h, LN("ffn_up.weight")), LD, LF);
+    for (int i = 0; i < LF; i++) g[i] = g[i] / (1.0f + expf(-g[i])) * u[i];
+    ref_matvec(o, g, tdata(h, LN("ffn_down.weight")), LF, LD);
+#undef LN
+    for (int i = 0; i < LD; i++) x[i] += o[i];
+}
+
+/* Scalar LFM2 forward of tokens 1 .. n_pos (llama.cpp lfm2.cpp graph):
+ * logits of the last. */
+static void ref_lfm2(GGUFHeader *h, int n_pos, float *logits) {
+    enum { NP = 8 };
+    static float x[NP][LD], bx[NP][LD], K[NP][LKV * LHD], Vv[NP][LKV * LHD];
+    const float *emb = tdata(h, "token_embd.weight");
+    for (int t = 0; t < n_pos; t++) memcpy(x[t], emb + (size_t)(t + 1) * LD, sizeof(x[t]));
+    /* Layer 0: the short convolution over the sequence, then the FFN. */
+    for (int t = 0; t < n_pos; t++) {
+        float xn[LD], bcx[3 * LD];
+        ref_rmsnorm(xn, x[t], tdata(h, "blk.0.attn_norm.weight"), LD);
+        ref_matvec(bcx, xn, tdata(h, "blk.0.shortconv.in_proj.weight"), LD, 3 * LD);
+        for (int i = 0; i < LD; i++) bx[t][i] = bcx[i] * bcx[2 * LD + i];
+        const float *cw = tdata(h, "blk.0.shortconv.conv.weight");
+        float y[LD], o[LD];
+        for (int i = 0; i < LD; i++) {
+            float acc = 0.0f;
+            for (int k = 0; k < LK; k++) {
+                const int tt = t - (LK - 1) + k;
+                if (tt >= 0) acc += cw[i * LK + k] * bx[tt][i];
+            }
+            y[i] = bcx[LD + i] * acc;
+        }
+        ref_matvec(o, y, tdata(h, "blk.0.shortconv.out_proj.weight"), LD, LD);
+        for (int i = 0; i < LD; i++) x[t][i] += o[i];
+        ref_lfm2_ffn(h, 0, x[t]);
+    }
+    /* Layer 1: attention (QK norms, NEOX RoPE, GQA, 1/sqrt), then the FFN. */
+    float q[LH * LHD];
+    for (int t = 0; t < n_pos; t++) {
+        float xn[LD];
+        ref_rmsnorm(xn, x[t], tdata(h, "blk.1.attn_norm.weight"), LD);
+        ref_matvec(K[t], xn, tdata(h, "blk.1.attn_k.weight"), LD, LKV * LHD);
+        ref_matvec(Vv[t], xn, tdata(h, "blk.1.attn_v.weight"), LD, LKV * LHD);
+        for (int kh = 0; kh < LKV; kh++) {
+            float *kr = K[t] + kh * LHD;
+            ref_rmsnorm(kr, kr, tdata(h, "blk.1.attn_k_norm.weight"), LHD);
+            ref_rope_neox(kr, LHD, t, 10000.0f);
+        }
+    }
+    for (int t = 0; t < n_pos; t++) {
+        float xn[LD], ao[LH * LHD], o[LD];
+        ref_rmsnorm(xn, x[t], tdata(h, "blk.1.attn_norm.weight"), LD);
+        ref_matvec(q, xn, tdata(h, "blk.1.attn_q.weight"), LD, LH * LHD);
+        for (int hh = 0; hh < LH; hh++) {
+            float *qh = q + hh * LHD;
+            ref_rmsnorm(qh, qh, tdata(h, "blk.1.attn_q_norm.weight"), LHD);
+            ref_rope_neox(qh, LHD, t, 10000.0f);
+            const int kh = hh / (LH / LKV);
+            float sc[NP], mx = -INFINITY, sum = 0.0f;
+            for (int j = 0; j <= t; j++) {
+                float d = 0.0f;
+                for (int i = 0; i < LHD; i++) d += qh[i] * K[j][kh * LHD + i];
+                sc[j] = d / sqrtf((float)LHD);
+                if (sc[j] > mx) mx = sc[j];
+            }
+            for (int j = 0; j <= t; j++) { sc[j] = expf(sc[j] - mx); sum += sc[j]; }
+            for (int i = 0; i < LHD; i++) {
+                float acc = 0.0f;
+                for (int j = 0; j <= t; j++) acc += sc[j] / sum * Vv[j][kh * LHD + i];
+                ao[hh * LHD + i] = acc;
+            }
+        }
+        ref_matvec(o, ao, tdata(h, "blk.1.attn_output.weight"), LH * LHD, LD);
+        for (int i = 0; i < LD; i++) x[t][i] += o[i];
+        ref_lfm2_ffn(h, 1, x[t]);
+    }
+    float xn[LD];
+    ref_rmsnorm(xn, x[n_pos - 1], tdata(h, "token_embd_norm.weight"), LD);
+    const float *head = tdata(h, "output.weight");
+    for (int v = 0; v < V; v++) {
+        float acc = 0.0f;
+        for (int i = 0; i < LD; i++) acc += bf16_round(head[v * LD + i]) * xn[i];
+        logits[v] = acc;
+    }
+}
+
+static void test_lfm2(void) {
+    int saved = D;
+    D = LD;
+    GGUFHeader *h = build_lfm2(0);
+    Loaded L;
+    TernaryError e = load(h, &L);
+    TEST_ASSERT(e == TN_OK && weights_gguf_last_unused_count() == 0,
+                "lfm2 fixture loads, every tensor used");
+    if (e == TN_OK) {
+        const NemotronHWeights *nw = L.w.nemo;
+        TEST_ASSERT(nw && nw->layers[0].kind == NEMO_SHORTCONV && nw->layers[1].kind == NEMO_ATTN &&
+                        nw->n_conv == 1 && nw->conv_len == LK && nw->layers[1].attn.q_norm &&
+                        nw->rope_freq && nw->layers[0].ffn.gate,
+                    "lfm2: a short conv, then attention with QK norms and RoPE, an FFN on each");
+        float ref[V], dec[V], chunk[V], mx = 0.0f, d1 = 0.0f, d2 = 0.0f;
+        ref_lfm2(h, 3, ref);
+        const int ran = granite_hybrid_run(&L, dec, chunk);
+        for (int v = 0; v < V; v++) {
+            mx = fmaxf(mx, fabsf(ref[v]));
+            d1 = fmaxf(d1, fabsf(dec[v] - ref[v]));
+            d2 = fmaxf(d2, fabsf(chunk[v] - ref[v]));
+        }
+        char msg[160];
+        snprintf(msg, sizeof(msg), "lfm2 decode and prompt chunk match the reference (%.3g, %.3g "
+                 "of %.3g)", (double)d1, (double)d2, (double)mx);
+        TEST_ASSERT(ran && mx > 0.0f && d1 <= 1e-4f * mx + 1e-5f && d2 <= 1e-4f * mx + 1e-5f, msg);
+    }
+    unload(&L, h);
+    h = build_lfm2(1);
+    char why[512];
+    e = load_capture(h, &L, why, sizeof(why));
+    TEST_ASSERT(e == TN_ERR_UNSUPPORTED && strstr(why, "decision") != NULL,
+                "an lfm2 decision model is refused with the reason");
+    unload(&L, h);
+    D = saved;
+}
+
 static void test_nemotron_h_layer_kinds(void) {
     int saved = D;
     D = NH_D;
@@ -6006,6 +6195,7 @@ int main(void) {
     RUN_TEST(test_granite_hybrid);
     RUN_TEST(test_falcon_h1);
     RUN_TEST(test_jamba);
+    RUN_TEST(test_lfm2);
     RUN_TEST(test_gemma_matches_reference);
     RUN_TEST(test_gemma4_matches_reference);
     RUN_TEST(test_gemma4_variants_refused);

@@ -37,12 +37,17 @@ static long long kv_floats(const NemotronHWeights *nw, int max_seq) {
     return (long long)nw->n_attn * nw->n_kv_heads * max_seq * nw->head_dim;
 }
 
+/* LFM2's short-conv state: the last conv_len - 1 inputs of every channel. */
+static long long sconv_floats(const NemotronHWeights *nw, int dim) {
+    return nw->n_conv > 0 ? (long long)nw->n_conv * dim * (nw->conv_len - 1) : 0;
+}
+
 long long nemotron_h_state_bytes(const NemotronHWeights *nw, const Config *cfg, int max_seq) {
-    (void)cfg;
     long long f = 2 * kv_floats(nw, max_seq) +
                   (long long)nw->n_ssm * (mamba2_conv_state_len(&nw->ssm) + mamba2_ssm_state_len(&nw->ssm)) +
                   (long long)nw->n_ssm1 * (mamba1_conv_state_len(&nw->ssm1) +
-                                           mamba1_ssm_state_len(&nw->ssm1));
+                                           mamba1_ssm_state_len(&nw->ssm1)) +
+                  sconv_floats(nw, cfg->dim);
     return f * (long long)sizeof(float);
 }
 
@@ -50,7 +55,7 @@ void nemotron_h_state_free(NemotronHState *st) {
     if (!st) return;
     tn_aligned_free(st->k); tn_aligned_free(st->v);
     tn_aligned_free(st->conv); tn_aligned_free(st->ssm);
-    tn_aligned_free(st->conv1); tn_aligned_free(st->ssm1);
+    tn_aligned_free(st->conv1); tn_aligned_free(st->ssm1); tn_aligned_free(st->sconv);
     tn_aligned_free(st->x); tn_aligned_free(st->xn); tn_aligned_free(st->tmp);
     tn_aligned_free(st->q); tn_aligned_free(st->kb); tn_aligned_free(st->vb); tn_aligned_free(st->ao);
     free(st);
@@ -81,6 +86,7 @@ TernaryError nemotron_h_state_alloc(NemotronHState **out, const NemotronHWeights
     st->ssm = fbuf((long long)nw->n_ssm * mamba2_ssm_state_len(&nw->ssm));
     st->conv1 = fbuf((long long)nw->n_ssm1 * mamba1_conv_state_len(&nw->ssm1));
     st->ssm1 = fbuf((long long)nw->n_ssm1 * mamba1_ssm_state_len(&nw->ssm1));
+    st->sconv = fbuf(sconv_floats(nw, cfg->dim));
     st->x = fbuf(R * cfg->dim);
     st->xn = fbuf(R * cfg->dim);
     st->tmp = fbuf(R * cfg->dim);
@@ -88,7 +94,8 @@ TernaryError nemotron_h_state_alloc(NemotronHState **out, const NemotronHWeights
     st->kb = fbuf(R * kvd);
     st->vb = fbuf(R * kvd);
     st->ao = fbuf(R * qd);
-    if (!st->k || !st->v || !st->conv || !st->ssm || !st->conv1 || !st->ssm1 || !st->x || !st->xn ||
+    if (!st->k || !st->v || !st->conv || !st->ssm || !st->conv1 || !st->ssm1 || !st->sconv ||
+        !st->x || !st->xn ||
         !st->tmp || !st->q || !st->kb || !st->vb || !st->ao) {
         nemotron_h_state_free(st);
         return TN_ERR_OOM;
@@ -184,7 +191,19 @@ static TernaryError attn_rows(float *out, const float *xn, int n_rows, const Nem
                                    tp);
     tn_dense_matmul_dispatch_batch(sc->vb, xn, (const tn_i8 *)A->wv, A->wv_type, dim, kvd, n_rows,
                                    tp);
-    /* Falcon-H1: NEOX RoPE on each row's Q and K at the row's position. */
+    /* LFM2: each head's Q and K RMSNormed before the rotation. */
+    for (int r = 0; A->q_norm && r < n_rows; r++) {
+        for (int h = 0; h < nw->n_heads; h++) {
+            float *qh = sc->q + (size_t)r * qd + (size_t)h * hd;
+            tn_rmsnorm(qh, qh, A->q_norm, hd, nw->qk_norm_eps);
+        }
+        for (int h = 0; h < nw->n_kv_heads; h++) {
+            float *kh = sc->kb + (size_t)r * kvd + (size_t)h * hd;
+            tn_rmsnorm(kh, kh, A->k_norm, hd, nw->qk_norm_eps);
+        }
+    }
+    /* Falcon-H1 and LFM2: NEOX RoPE on each row's Q and K at the row's
+     * position. */
     for (int ri = 0; nw->rope_freq && ri < n_runs; ri++) {
         const NemoRun *R = &runs[ri];
         static const float corr[2] = { 0.0f, 0.0f };
@@ -213,6 +232,63 @@ static TernaryError attn_rows(float *out, const float *xn, int n_rows, const Nem
     else    attn_task(&aa, 0, 0, items);
     tn_dense_matmul_dispatch_batch(out, sc->ao, (const tn_i8 *)A->wo, A->wo_type, qd, dim, n_rows,
                                    tp);
+    return TN_OK;
+}
+
+/* ── LFM2's short convolution ────────────────────────────────────────── */
+
+/* Scratch of shortconv_rows, [rows][3 dim] per thread. */
+static TN_THREAD_LOCAL TnThreadBuf s_sconv_bcx;
+
+/*
+ * out[r] = out_proj(c * conv(b * x)) for row r of xn ([n_rows][dim],
+ * normed), [b | c | x] = in_proj xn (llama.cpp build_lfm_shortconv). The
+ * conv is causal and depthwise: channel i of a row sums taps 0 .. K-2 over
+ * the K-1 previous b * x values (its run's state, then the run's own
+ * earlier rows) and tap K-1 over the row's own, K = nw->conv_len. Each run
+ * advances its state. Returns TN_OK or TN_ERR_OOM.
+ */
+static TernaryError shortconv_rows(float *out, const float *xn, int n_rows, const NemoLayer *L,
+                                   const NemotronHWeights *nw, const NemoRun *runs, int n_runs,
+                                   int dim, ThreadPool *tp) {
+    const NemoShortConv *C = &L->conv;
+    const int K = nw->conv_len, d3 = 3 * dim;
+    float *bcx = (float *)tn_thread_buf(&s_sconv_bcx,
+                                        (size_t)n_rows * (size_t)d3 * sizeof(float));
+    if (!bcx) return TN_ERR_OOM;
+    tn_dense_matmul_dispatch_batch(bcx, xn, (const tn_i8 *)C->in_proj, C->in_type, dim, d3,
+                                   n_rows, tp);
+    /* Step 1: bx = b * x in the x third of each row, in place. */
+    for (int r = 0; r < n_rows; r++) {
+        float *row = bcx + (size_t)r * d3;
+        for (int i = 0; i < dim; i++) row[2 * dim + i] *= row[i];
+    }
+    /* Step 2: per run, per channel, the conv over the state and the run's
+     * rows, y = c * conv into the b third (free now), then the state keeps
+     * the run's last K - 1 values of bx. */
+    for (int ri = 0; ri < n_runs; ri++) {
+        const NemoRun *R = &runs[ri];
+        float *st = R->st->sconv + (size_t)L->ssm_index * (size_t)dim * (size_t)(K - 1);
+        for (int i = 0; i < dim; i++) {
+            float *si = st + (size_t)i * (size_t)(K - 1);
+            const float *w = C->conv + (size_t)i * (size_t)K;
+            for (int r = R->r0; r < R->r0 + R->n; r++) {
+                float *row = bcx + (size_t)r * d3;
+                const float u = row[2 * dim + i];
+                float acc = w[K - 1] * u;
+                for (int k = 0; k < K - 1; k++) acc += w[k] * si[k];
+                for (int k = 0; k < K - 2; k++) si[k] = si[k + 1];
+                if (K > 1) si[K - 2] = u;
+                row[i] = row[dim + i] * acc;
+            }
+        }
+    }
+    /* Step 3: the out projection of y (each row's first third). */
+    float *y = bcx;   /* compact the y thirds into [rows][dim] at the front */
+    for (int r = 1; r < n_rows; r++)
+        memmove(y + (size_t)r * dim, bcx + (size_t)r * d3, (size_t)dim * sizeof(float));
+    tn_dense_matmul_dispatch_batch(out, y, (const tn_i8 *)C->out_proj, C->out_type, dim, dim,
+                                   n_rows, tp);
     return TN_OK;
 }
 
@@ -251,6 +327,7 @@ static void state_reset(const NemotronHWeights *nw, NemotronHState *st) {
                          sizeof(float));
     memset(st->ssm1, 0, (size_t)nw->n_ssm1 * (size_t)mamba1_ssm_state_len(&nw->ssm1) *
                         sizeof(float));
+    memset(st->sconv, 0, (size_t)sconv_floats(nw, st->dim) * sizeof(float));
     st->pos = 0;
 }
 
@@ -292,6 +369,8 @@ static TernaryError stack_runs(float *x, int n_rows, const NemoRun *runs, int n_
             }
             e = mamba1_forward_runs(sc->tmp, sc->xn, n_rows, dim, &L->mamba1, &nw->ssm1, m1,
                                     n_runs, tp);
+        } else if (L->kind == NEMO_SHORTCONV) {
+            e = shortconv_rows(sc->tmp, sc->xn, n_rows, L, nw, runs, n_runs, dim, tp);
         } else if (L->kind == NEMO_ATTN) {
             e = attn_rows(sc->tmp, sc->xn, n_rows, L, nw, runs, n_runs, sc, dim, tp);
         } else if (L->kind == NEMO_PARALLEL) {
