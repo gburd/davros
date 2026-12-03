@@ -124,10 +124,10 @@ static void test_quantize_scale_consistency(void) {
         float err = fabsf((float)q[i] * scale - x[i]);
         if (err > max_err) max_err = err;
     }
-    /* Max quantization error ≤ scale (truncation toward zero loses at most 1 ULP).
-     * scale = max_abs / 127, so error is bounded by the quantization step size. */
-    TEST_ASSERT(max_err <= scale + 1e-5f,
-                "quantize: scale*q[i] ≈ x[i] within rounding");
+    /* Rounding to nearest loses at most half a step (scale = max_abs / 127): row 5-115,
+     * where truncation toward zero (a whole step) put BitNet's logits 0.37 from float. */
+    TEST_ASSERT(max_err <= 0.5f * scale + 1e-6f,
+                "quantize: scale*q[i] within half a step of x[i]");
 }
 
 #if TN_HAS_AVX512

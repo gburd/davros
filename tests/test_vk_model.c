@@ -974,12 +974,12 @@ static void q8_0_conversion(void) {
 #endif
 
 int main(void) {
-    /* The same for ternary projections (BitNet, 2026-12-02): the VNNI kernels quantize the
-     * activation row to int8, which on an AVX-VNNI host (i7-12800H) moved BitNet 2B4T's
-     * logits 0.36 relative L2 from the float kernels' while the GPU matched those at 1.6e-6
-     * (row 5-115: whether that kernel's int8 path is precise enough, or wrong, on BitNet).
-     * On x86, cap the CPU at AVX2 (float) unless the caller set a backend; ARM's dotprod
-     * path (int8 too) is left as it is: no ARM host runs this test with a GPU yet. */
+    /* The same for ternary projections (BitNet, 2026-12-02): the int8 ternary kernels
+     * quantize the activation row, which keeps BitNet 2B4T's logits about 0.04 relative L2
+     * from the float kernels' (0.37 before row 5-115's fix, when it truncated), while the GPU
+     * matches the float kernels at 1.6e-6. On x86, cap the CPU at AVX2 (float) unless the
+     * caller set a backend; ARM's dotprod path (int8 too) is left as it is: no ARM host
+     * runs this test with a GPU yet. */
     if (!getenv("TN_FORCE_BACKEND")) setenv("TN_FORCE_BACKEND", "avx2", 1);
     tn_simd_init();
     /* The CPU's Q8_0 integer dots round activations to 8 bits (as llama.cpp

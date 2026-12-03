@@ -26,7 +26,7 @@ float quantize_row_to_i8(const float *x, int8_t *q, int n) {
         /* Clamp to [-127, 127] — avoids -128 which would overflow on multiply */
         if      (v >  127.0f) v =  127.0f;
         else if (v < -127.0f) v = -127.0f;
-        q[i] = (int8_t)(int)v;  /* truncation toward zero (same as llama.cpp) */
+        q[i] = (int8_t)(int)nearbyintf(v);  /* nearest even, as the SIMD copies round */
     }
 
     return scale;
@@ -82,8 +82,8 @@ float quantize_row_to_i8_avx512(const float *x, int8_t *q, int n) {
         v = _mm512_min_ps(v, vpos127);
         v = _mm512_max_ps(v, vneg127);
 
-        /* float → int32 (rounding toward zero) → pack to int8 */
-        __m512i i32 = _mm512_cvttps_epi32(v);
+        /* float → int32 (nearest even, the default MXCSR mode) → pack to int8 */
+        __m512i i32 = _mm512_cvtps_epi32(v);
 
         /* Pack 16 int32 → 16 int8 (values in [-127,127], safe truncation) */
         __m128i i8  = _mm512_cvtepi32_epi8(i32);
@@ -95,7 +95,7 @@ float quantize_row_to_i8_avx512(const float *x, int8_t *q, int n) {
         float v = x[i] * inv_scale;
         if      (v >  127.0f) v =  127.0f;
         else if (v < -127.0f) v = -127.0f;
-        q[i] = (int8_t)(int)v;
+        q[i] = (int8_t)(int)nearbyintf(v);
     }
 
     return scale;
@@ -194,8 +194,8 @@ float quantize_row_to_i8_avx2(const float *x, int8_t *q, int n) {
         v = _mm256_min_ps(v, vpos127);
         v = _mm256_max_ps(v, vneg127);
 
-        /* Pack float→int32→int8: float→i32 then two pack steps */
-        __m256i i32 = _mm256_cvttps_epi32(v);
+        /* float→int32 (nearest even), then two saturating pack steps */
+        __m256i i32 = _mm256_cvtps_epi32(v);
         /* Pack int32→int16 (saturating signed) */
         __m128i lo_i32 = _mm256_castsi256_si128(i32);
         __m128i hi_i32 = _mm256_extracti128_si256(i32, 1);
@@ -210,7 +210,7 @@ float quantize_row_to_i8_avx2(const float *x, int8_t *q, int n) {
         float v = x[i] * inv_scale;
         if      (v >  127.0f) v =  127.0f;
         else if (v < -127.0f) v = -127.0f;
-        q[i] = (int8_t)(int)v;
+        q[i] = (int8_t)(int)nearbyintf(v);
     }
 
     return scale;

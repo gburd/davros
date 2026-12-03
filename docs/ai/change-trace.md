@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-03: int8 activations rounded to nearest (wip/w8-cpuk-5115, row 5-115)
+
+- What: `quantize_row_to_i8()` and its AVX2 and AVX-512 copies (`src/math/quantize_i8.c`) round
+  to nearest even (`nearbyintf`, `cvtps` under the default MXCSR) instead of truncating. They
+  feed the AVX-512 VNNI, VNNI-256 and AVX-VNNI ternary kernels, the NEON dotprod ternary
+  kernel, and the Q2_0 VNNI kernels.
+- Why: truncation shifts every activation toward zero by half a step on average, a bias that
+  adds up over a whole row instead of cancelling. BitNet 2B4T on c7i, one thread, 330 positions:
+  relative L2 against the float kernel 0.208 mean, 1.03 worst, 291/330 argmax; rounded 0.039,
+  0.246, 317/330; perplexity float 38.395, truncated 39.905, rounded 38.413. The AVX-VNNI tier
+  (floki's) gives the same numbers as the AVX-512 one. bitnet.cpp's `quantize_row_i8_s` rounds.
+- Verified: test_simd_vnni's scale test now bounds the error by half a step (the truncating
+  quantizer fails it).
+
 ### 2026-12-02: the placement probe's concurrent steps on the blocking pool (wip/w8-xtc8, ROADMAP 2.8)
 
 - What: `cli/device_setup.c probe_concurrent` (data mode's drag, `--placement auto`'s rounds)
