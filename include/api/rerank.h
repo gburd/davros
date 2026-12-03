@@ -44,6 +44,9 @@ int api_rerank_is_job(const EngineJob *job);
 
 /* Device thread: scores every pair. */
 void api_rerank_run(EngineJob *job, ApiContext *ctx);
+/* Device thread: n encoder rerank jobs that started together
+ * (ENGINE_JOB_ENCODER), their pairs sharing encoder passes. */
+void api_rerank_run_group(EngineJob *const *jobs, int n, ApiContext *ctx);
 
 /* The reply body once the job is DONE (heap), *status 200 or 500. */
 char *api_rerank_reply(const ApiContext *ctx, RerankJob *rj, int *status);

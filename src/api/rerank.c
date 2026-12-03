@@ -280,7 +280,8 @@ RerankJob *api_rerank_parse(const ApiContext *ctx, const char *body, size_t len,
     }
     rj->step_timeout_s = ctx->server_config.step_timeout_s;
     for (int i = 0; i < rj->n; i++) rj->job.stats.prompt_tokens += rj->d[i].n_ids;   /* the span */
-    rj->job.kind = ENGINE_JOB_EXCLUSIVE;
+    /* An encoder reranker's jobs share passes with those queued beside them. */
+    rj->job.kind = rr_decoder(ctx) ? ENGINE_JOB_EXCLUSIVE : ENGINE_JOB_ENCODER;
     rj->job.request = (void *)&k_rerank_tag;
     rj->job.free_fn = rr_free_fn;
     rj->err = TN_ERR_UNSUPPORTED;
@@ -344,6 +345,56 @@ void api_rerank_run(EngineJob *job, ApiContext *ctx) {
     /* A pass the poll cut short says why; one that finished keeps its result. */
     if (rj->err != TN_OK) rj->stopped = engine_job_should_stop(job);
     job->stats.finish_reason = rj->err == TN_OK ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
+}
+
+/* Stops a group's passes once every job in it asked to stop. */
+typedef struct { EngineJob *const *jobs; int n; } RrGroup;
+
+static int rr_group_aborted(void *arg) {
+    const RrGroup *g = (const RrGroup *)arg;
+    for (int i = 0; i < g->n; i++)
+        if (!engine_job_should_stop(g->jobs[i])) return 0;
+    return 1;
+}
+
+void api_rerank_run_group(EngineJob *const *jobs, int n, ApiContext *ctx) {
+    /* Every pair of every job in order: passes take pairs across jobs. */
+    int total = 0;
+    for (int i = 0; i < n; i++) total += ((RerankJob *)jobs[i])->n;
+    RrDoc **all = (RrDoc **)malloc((size_t)total * sizeof(RrDoc *));
+    const EncoderWeights *ew = ctx->weights->enc;
+    const int n_out = ew->rank->n_out;
+    float *o = (float *)malloc((size_t)RR_BATCH_SEQS * (size_t)n_out * sizeof(float));
+    TernaryError err = all && o ? TN_OK : TN_ERR_OOM;
+    for (int i = 0, k = 0; err == TN_OK && i < n; i++) {
+        RerankJob *rj = (RerankJob *)jobs[i];
+        engine_job_limit_run(jobs[i], rj->step_timeout_s);
+        for (int j = 0; j < rj->n; j++) all[k++] = &rj->d[j];
+    }
+    RrGroup g = { jobs, n };
+    const EncRun run = { ctx->tp, rr_group_aborted, &g, &ctx->enc_dev };
+    EncSeq seqs[RR_BATCH_SEQS];
+    for (int i = 0; i < total && err == TN_OK;) {
+        if (rr_group_aborted(&g)) { err = TN_ERR_INVALID_ARGS; break; }
+        int k = 0, rows = 0;
+        while (i + k < total && k < RR_BATCH_SEQS &&
+               (k == 0 || rows + all[i + k]->n_ids <= RR_BATCH_ROWS)) {
+            seqs[k] = (EncSeq){ all[i + k]->ids, all[i + k]->n_ids };
+            rows += all[i + k]->n_ids;
+            k++;
+        }
+        err = encoder_rank(ew, seqs, k, o, &run);
+        for (int j = 0; err == TN_OK && j < k; j++) all[i + j]->score = o[(size_t)j * n_out];
+        i += k;
+    }
+    free(o);
+    free(all);
+    for (int i = 0; i < n; i++) {
+        RerankJob *rj = (RerankJob *)jobs[i];
+        rj->stopped = engine_job_should_stop(jobs[i]);
+        rj->err = err != TN_OK ? err : rj->stopped ? TN_ERR_INVALID_ARGS : TN_OK;
+        jobs[i]->stats.finish_reason = rj->err == TN_OK ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
+    }
 }
 
 static int by_score(const void *a, const void *b) {

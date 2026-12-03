@@ -255,6 +255,8 @@ static void req_free(EngineJob *job) {
 /* Exclusive jobs run, and stopped by a cancel after some of their pieces
  * (device threads; read after the workers are joined). */
 static long long g_excl_runs, g_excl_mid_stops;
+static long long g_enc_groups, g_enc_riders;   /* ENGINE_JOB_ENCODER groups, their riders */
+static int g_enc_runs;                          /* runs whose exclusive jobs are encoder jobs */
 
 /* Watchdog runs: virtual time each exclusive piece takes, and the hangs the
  * engines reported (their on_hang). */
@@ -285,8 +287,7 @@ static int watchdog_run(uint64_t seed) {
  * stopping when the engine cancels it. At piece cancel_at the request's
  * cancel lands: job->cancel is set as cancel_job() sets it for a running
  * job, so the engine's path from there is the server's. */
-static void run_exclusive(EngineJob *job, void *ud) {
-    (void)ud;
+static void run_one_exclusive(EngineJob *job) {
     Req *r = (Req *)job;
     if (atomic_load(&r->answered)) atomic_store(&r->ran_after_answer, 1);
     g_excl_runs++;
@@ -303,6 +304,17 @@ static void run_exclusive(EngineJob *job, void *ud) {
             xtc_sim_clock_advance(WATCHDOG_PIECE_NS);   /* the forward pass this piece stands for */
             engine_job_progress(job);
         }
+    }
+}
+
+/* An encoder job runs its group (EngineJob.ride: the jobs that started
+ * with it) in this one call, each job its own pieces and cancels. */
+static void run_exclusive(EngineJob *job, void *ud) {
+    (void)ud;
+    if (job->ride) g_enc_groups++;
+    for (EngineJob *j = job; j; j = j->kind == ENGINE_JOB_ENCODER ? j->ride : NULL) {
+        if (j != job) g_enc_riders++;
+        run_one_exclusive(j);
     }
 }
 
@@ -492,6 +504,15 @@ static int engine_count(uint64_t seed) {
  * went uncaught in 1000 seeds: the one seed of the first 2000 that catches
  * it with DST_SHAPE=2x2, 0x8441b84bf696f904, is a paged run, and the bit
  * taken here keeps it on estimate admission. */
+/* Encoder jobs (ENGINE_JOB_ENCODER, 2026-12-03, ROADMAP 3.21) in a third
+ * of the runs: their exclusive jobs start in groups. A hash of the seed, so
+ * the APP draws and every other run's schedule stay as they were. */
+static int encoder_run(uint64_t seed) {
+    uint64_t h = (seed ^ 0xE4C0DEULL) * 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 31;
+    return (int)((h >> 17) % 3 == 0);
+}
+
 static int reserve_admission(uint64_t seed) {
     uint64_t h = (seed ^ 0x5E5EULL) * 0x94D049BB133111EBULL;
     h ^= h >> 31;
@@ -588,11 +609,14 @@ static RunResult run_one(uint64_t seed) {
      * a pool for 3 of them at their longest. */
     int paged = (int)draw(2);
     int reserve = paged && reserve_admission(seed);
+    const int encoder = encoder_run(seed);   /* exclusive jobs are encoder jobs */
+    g_enc_runs += encoder;
     for (int i = 0; i < g_n_req; i++) {
         Req *r = &g_req[i];
         r->idx = i;
         r->sh = &E[i % g_n_eng];
-        r->job.kind = draw(paged ? 8 : 2) ? ENGINE_JOB_BATCHED : ENGINE_JOB_EXCLUSIVE;
+        r->job.kind = draw(paged ? 8 : 2) ? ENGINE_JOB_BATCHED
+                      : encoder ? ENGINE_JOB_ENCODER : ENGINE_JOB_EXCLUSIVE;
         snprintf(r->job.public_id, sizeof(r->job.public_id), "r%d", i);
         gen_params_default(&r->job.gp);
         r->job.free_fn = req_free;
@@ -601,7 +625,8 @@ static RunResult run_one(uint64_t seed) {
         r->pieces = paged ? 16 + (int)draw(15) : 1 + (int)draw(30);
         r->job.gp.max_tokens = r->pieces;   /* batched: the fake core's tokens */
         r->delay_ns = (int64_t)(1 + draw(200)) * MS;
-        if ((r->script == SCRIPT_CANCEL || r->script == SCRIPT_EXIT) && r->job.kind == ENGINE_JOB_EXCLUSIVE)
+        if ((r->script == SCRIPT_CANCEL || r->script == SCRIPT_EXIT) &&
+            r->job.kind != ENGINE_JOB_BATCHED)
             r->cancel_at = cancel_piece(seed, i, r->pieces);
         r->job.priority = request_priority(seed, i);
     }
@@ -860,6 +885,8 @@ int main(int argc, char **argv) {
            g_fenced_runs, n, g_wait_fn_runs, fake_core_wait_slices, fake_core_fences,
            g_waiter_kills);
     printf("  exclusive jobs: %lld run, %lld stopped by a cancel mid-run\n", g_excl_runs, g_excl_mid_stops);
+    printf("  encoder jobs: %d runs, %lld groups of two or more, %lld riders\n", g_enc_runs,
+           g_enc_groups, g_enc_riders);
     printf("  --engines 2: %d of %d runs\n", g_two_engine_runs, n);
     printf("  pipeline shapes (parts x groups):");
     for (int p = 2; p <= MAX_DEV; p++)

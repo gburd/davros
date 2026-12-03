@@ -42,6 +42,9 @@ int api_embeddings_is_job(const EngineJob *job);
 
 /* Device thread: computes every input's vector. */
 void api_embeddings_run(EngineJob *job, ApiContext *ctx);
+/* Device thread: the same for n embeddings jobs that started together
+ * (ENGINE_JOB_ENCODER), their inputs sharing encoder passes. */
+void api_embeddings_run_group(EngineJob *const *jobs, int n, ApiContext *ctx);
 
 /* The reply body once the job is DONE (heap), *status 200, or an error
  * body with *status 400/500. */

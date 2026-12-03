@@ -179,7 +179,7 @@ fi
 if ! have "${DAVROS_MODERNBERT_RERANK:-}"; then
     echo "  (DAVROS_MODERNBERT_RERANK not set: rerank checks skipped)"
 else
-    start "$DAVROS_MODERNBERT_RERANK" || fail "rerank server starts"
+    start "$DAVROS_MODERNBERT_RERANK" --metrics --queue-size 32 || fail "rerank server starts"
     r=$("$PY" - "$PORT" "$REF" <<'PY'
 import json, sys, urllib.request
 port, ref = sys.argv[1], sys.argv[2]
@@ -233,6 +233,37 @@ PY
 )
     [ "$r" = ok ] && pass "rerank: over the token budget 400, a 1 MB query too long, U+0000 400, a repeated key counts once" \
         || fail "rerank limits ($r)"
+    # Concurrent requests (ENGINE_JOB_ENCODER, ROADMAP 3.21): 12 at once, while
+    # a long one runs, share encoder passes (fewer device jobs than requests),
+    # and each reply equals the request alone.
+    r=$("$PY" - "$PORT" <<'PY'
+import json, sys, threading, urllib.request
+port = sys.argv[1]
+def post(body):
+    r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/rerank", data=json.dumps(body).encode(),
+                               headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(r, timeout=300) as f: return json.loads(f.read())["results"]
+def jobs():
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=30) as f:
+        return sum(float(l.split()[-1]) for l in f.read().decode().splitlines()
+                   if l.startswith("davros_device_jobs_total{"))
+bodies = [{"query": f"question {i}", "documents": [f"doc {i} {j} " * (3 + j) for j in range(3)]}
+          for i in range(12)]
+alone = [post(b) for b in bodies]
+j0 = jobs()
+got = [None] * 12
+long_t = threading.Thread(target=post, args=({"query": "q", "documents": ["word " * 900] * 8},))
+long_t.start()
+ts = [threading.Thread(target=lambda i=i: got.__setitem__(i, post(bodies[i]))) for i in range(12)]
+for t in ts: t.start()
+for t in ts + [long_t]: t.join()
+n = jobs() - j0
+same = sum(got[i] == alone[i] for i in range(12))
+print("ok" if same == 12 and n < 13 else f"bad: {same}/12 equal, {n:.0f} device jobs for 13 requests")
+PY
+)
+    [ "$r" = ok ] && pass "rerank: 12 concurrent requests share passes, each reply equals the request alone" \
+        || fail "rerank concurrent ($r)"
     stop
     # A long request past half of --step-timeout stops with 503; one whose
     # client hangs up frees the engine; the server stays up either way.

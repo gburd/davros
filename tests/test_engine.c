@@ -80,11 +80,23 @@ static void sleep_ms(int ms) {
     nanosleep(&ts, NULL);
 }
 
+/* ENGINE_JOB_ENCODER: run_exclusive calls, and jobs those calls ran. */
+static int g_enc_calls, g_enc_seen;
+
 /* Fake exclusive runner: emits job->stop_after pieces ("p0 p1 ...") 2 ms
  * apart, stopping early when cancelled. */
 static void fake_exclusive(EngineJob *job, void *ud) {
     (void)ud;
     TestJob *t = (TestJob *)job;
+    if (job->kind == ENGINE_JOB_ENCODER) {   /* the group runs in this one call */
+        g_enc_calls++;
+        for (EngineJob *r = job; r; r = r->ride) {
+            g_enc_seen++;
+            r->stats.finish_reason = GEN_FINISH_STOP;
+        }
+        sleep_ms(5);
+        return;
+    }
     job->stats.finish_reason = GEN_FINISH_LENGTH;
     for (int i = 0; i < t->stop_after; i++) {
         char piece[16];
@@ -266,6 +278,40 @@ static void queue_tests(void) {
     wait_done(all, 1, 5000);
     SH.queue_timeout_s = 120;
     TEST_ASSERT(atomic_load(&SH.in_use) == 0 && atomic_load(&SH.waiting) == 0, "engine idle afterwards");
+}
+
+/* ENGINE_JOB_ENCODER (ROADMAP 3.21): encoder jobs queued behind a running
+ * job start together when it finishes, in one run_exclusive call that sees
+ * them all (head and riders), and each gets its own STARTED and DONE; an
+ * exclusive job behind them waits for the group, and an encoder job behind
+ * that exclusive one starts a group of its own. */
+static void encoder_group_test(void) {
+    TestJob a, e[4], x, f;
+    TestJob *all[7] = { &a, &e[0], &e[1], &e[2], &e[3], &x, &f };
+    SH.max_waiting = 8;
+    g_enc_calls = g_enc_seen = 0;
+    tj_init(&a, ENGINE_JOB_EXCLUSIVE, "long", 30);
+    admit(&a);
+    for (int i = 0; i < 50 && !a.started; i++) pump_one(10LL * 1000000LL);
+    char id[8];
+    for (int i = 0; i < 4; i++) {
+        snprintf(id, sizeof(id), "e%d", i);
+        tj_init(&e[i], ENGINE_JOB_ENCODER, id, 0);
+        admit(&e[i]);
+    }
+    tj_init(&x, ENGINE_JOB_EXCLUSIVE, "x", 1);
+    admit(&x);
+    tj_init(&f, ENGINE_JOB_ENCODER, "f", 0);
+    admit(&f);
+    wait_done(all, 7, 5000);
+    int done = 1, started = 1;
+    for (int i = 0; i < 7; i++) { done &= all[i]->done == 1; started &= all[i]->started; }
+    TEST_ASSERT(done && started, "encoder group: every job STARTED and DONE");
+    TEST_ASSERT_EQ(g_enc_calls, 2,
+                   "encoder group: the four queued together ran in one call, f alone");
+    TEST_ASSERT_EQ(g_enc_seen, 5, "encoder group: the calls saw every encoder job once");
+    TEST_ASSERT(atomic_load(&SH.in_use) == 0 && atomic_load(&SH.waiting) == 0,
+                "encoder group: engine idle afterwards");
 }
 
 /* --max-queued-tokens (ROADMAP 3.6): a request whose prompt would join a
@@ -670,6 +716,7 @@ static void driver(void *arg) {
         xtc_proc_sleep(5LL * 1000000LL);
     if (g_phase_rc == 0) {
         RUN_TEST(queue_tests);
+        RUN_TEST(encoder_group_test);
         RUN_TEST(backlog_tests);
         RUN_TEST(orphan_test);
         RUN_TEST(full_mailbox_test);

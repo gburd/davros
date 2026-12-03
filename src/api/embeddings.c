@@ -148,7 +148,8 @@ EmbedJob *api_embeddings_parse(const ApiContext *ctx, const char *body, size_t l
     }
     ej->step_timeout_s = ctx->server_config.step_timeout_s;
     ej->job.stats.prompt_tokens = ej->total_tokens;   /* the request's span */
-    ej->job.kind = ENGINE_JOB_EXCLUSIVE;
+    /* An encoder model's jobs share passes with those queued beside them. */
+    ej->job.kind = ctx->cfg->is_encoder ? ENGINE_JOB_ENCODER : ENGINE_JOB_EXCLUSIVE;
     ej->job.request = (void *)&k_embed_tag;
     ej->job.free_fn = embed_free_fn;
     ej->err = TN_ERR_UNSUPPORTED;
@@ -157,6 +158,50 @@ EmbedJob *api_embeddings_parse(const ApiContext *ctx, const char *body, size_t l
 }
 
 static int job_aborted(void *job) { return engine_job_should_stop((EngineJob *)job) != 0; }
+
+/* A group of embeddings jobs (ENGINE_JOB_ENCODER riders): every input of
+ * every job in one embed_ids_batch call, so the encoder passes take inputs
+ * from several requests (64 sequences, 4096 rows a pass). The passes stop
+ * only once every job in the group asked to stop; a job that asked earlier
+ * gets its stop reason, and its vectors are not sent (the reply is an
+ * error). Each job's deadline is its own (engine_job_limit_run). */
+typedef struct { EngineJob *const *jobs; int n; } EmbedGroup;
+
+static int group_aborted(void *arg) {
+    const EmbedGroup *g = (const EmbedGroup *)arg;
+    for (int i = 0; i < g->n; i++)
+        if (!engine_job_should_stop(g->jobs[i])) return 0;
+    return 1;
+}
+
+void api_embeddings_run_group(EngineJob *const *jobs, int n, ApiContext *ctx) {
+    int total = 0;
+    for (int i = 0; i < n; i++) total += ((EmbedJob *)jobs[i])->n;
+    const int **ids = (const int **)calloc((size_t)total, sizeof(int *));
+    int *lens = (int *)calloc((size_t)total, sizeof(int));
+    const int dim = ctx->cfg->dim;
+    float *vecs = (float *)malloc((size_t)total * (size_t)dim * sizeof(float));
+    TernaryError err = ids && lens && vecs ? TN_OK : TN_ERR_OOM;
+    for (int i = 0, k = 0; err == TN_OK && i < n; i++) {
+        EmbedJob *ej = (EmbedJob *)jobs[i];
+        engine_job_limit_run(jobs[i], ej->step_timeout_s);
+        for (int j = 0; j < ej->n; j++, k++) { ids[k] = ej->ids[j]; lens[k] = ej->lens[j]; }
+    }
+    EmbedGroup g = { jobs, n };
+    if (err == TN_OK)
+        err = embed_ids_batch(ctx->cfg, ctx->weights, ctx->moe_cfg, ctx->run_state, ids, lens,
+                              total, vecs, ctx->tp, group_aborted, &g, &ctx->enc_dev);
+    for (int i = 0, k = 0; i < n; i++) {
+        EmbedJob *ej = (EmbedJob *)jobs[i];
+        ej->stopped = engine_job_should_stop(jobs[i]);
+        ej->err = err != TN_OK ? err : ej->stopped ? TN_ERR_INVALID_ARGS : TN_OK;
+        if (ej->err == TN_OK)
+            memcpy(ej->vecs, vecs + (size_t)k * dim, (size_t)ej->n * (size_t)dim * sizeof(float));
+        k += ej->n;
+        jobs[i]->stats.finish_reason = ej->err == TN_OK ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
+    }
+    free(ids); free(lens); free(vecs);
+}
 
 void api_embeddings_run(EngineJob *job, ApiContext *ctx) {
     EmbedJob *ej = (EmbedJob *)job;

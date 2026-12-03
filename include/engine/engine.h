@@ -71,7 +71,12 @@ enum {
 
 typedef enum {
     ENGINE_JOB_EXCLUSIVE = 0,   /* takes every unit; runs whole on the device thread */
-    ENGINE_JOB_BATCHED          /* takes one unit; runs in the batch core */
+    ENGINE_JOB_BATCHED,         /* takes one unit; runs in the batch core */
+    /* Exclusive, and one of a group: when it starts, the encoder jobs
+     * queued right behind it start with it as riders (EngineJob.ride), and
+     * the run_exclusive call of the first runs them all in shared passes
+     * (embeddings, rerank and decisions of an encoder model). */
+    ENGINE_JOB_ENCODER
 } EngineJobKind;
 
 typedef struct EngineJob EngineJob;
@@ -141,6 +146,10 @@ struct EngineJob {
     EngineJob        *inbox_next;        /* EngineShared.inbox link (engine_admit) */
     EngineJob        *next;              /* engine's job list */
     EngineJob        *qnext;             /* queue: by priority, then admission */
+    /* ENGINE_JOB_ENCODER: the next job of the group that started with this
+     * one and runs in the first one's run_exclusive call (a NULL-terminated
+     * list from the first; read by the device thread while it runs). */
+    EngineJob        *ride;
 };
 
 typedef struct { uint8_t kind; EngineJob *job; } EngineJobMsg;

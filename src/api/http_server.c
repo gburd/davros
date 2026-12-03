@@ -1535,8 +1535,36 @@ static int exclusive_abort(void *ud) {
     return engine_job_cancelled((EngineJob *)ud);
 }
 
+/* An encoder job and its riders (ENGINE_JOB_ENCODER): each API's jobs
+ * of the group in one group run, in the group's order of APIs met. */
+static void run_encoder_group(EngineJob *head, ApiContext *ctx) {
+    int n = 0;
+    for (EngineJob *j = head; j; j = j->ride) n++;
+    EngineJob **all = (EngineJob **)malloc((size_t)n * sizeof(EngineJob *));
+    EngineJob **one = (EngineJob **)malloc((size_t)n * sizeof(EngineJob *));
+    if (!all || !one) {
+        for (EngineJob *j = head; j; j = j->ride) j->stats.finish_reason = GEN_FINISH_ERROR;
+        free(all); free(one);
+        return;
+    }
+    n = 0;
+    for (EngineJob *j = head; j; j = j->ride) all[n++] = j;
+    int (*const is[3])(const EngineJob *) = { api_embeddings_is_job, api_rerank_is_job,
+                                              api_systemone_is_job };
+    void (*const run[3])(EngineJob *const *, int, ApiContext *) = {
+        api_embeddings_run_group, api_rerank_run_group, api_systemone_run_group };
+    for (int t = 0; t < 3; t++) {
+        int m = 0;
+        for (int i = 0; i < n; i++) if (is[t](all[i])) one[m++] = all[i];
+        if (m) run[t](one, m, ctx);
+    }
+    free(all);
+    free(one);
+}
+
 static void run_exclusive(EngineJob *job, void *ud) {
     ApiContext *ctx = (ApiContext *)ud;
+    if (job->kind == ENGINE_JOB_ENCODER) { run_encoder_group(job, ctx); return; }
     if (api_embeddings_is_job(job)) { api_embeddings_run(job, ctx); return; }
     if (api_systemone_is_job(job)) { api_systemone_run(job, ctx); return; }
     if (api_rerank_is_job(job)) { api_rerank_run(job, ctx); return; }

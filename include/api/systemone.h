@@ -95,6 +95,9 @@ int api_systemone_is_job(const EngineJob *job);
 
 /* Device thread: runs every question through the decision head. */
 void api_systemone_run(EngineJob *job, ApiContext *ctx);
+/* Device thread: n systemone jobs that started together (ENGINE_JOB_ENCODER),
+ * their questions sharing encoder passes. */
+void api_systemone_run_group(EngineJob *const *jobs, int n, ApiContext *ctx);
 
 /* The reply body once the job is DONE (heap), *status 200 or 500. */
 char *api_systemone_reply(const ApiContext *ctx, SystemOneJob *sj, int *status);

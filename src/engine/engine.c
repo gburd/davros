@@ -77,6 +77,8 @@ static int decision_site(const char *name, unsigned *flip) {
 #define ENGINE_ADMIT_WAIT_NS (1000LL * 1000 * 1000)
 /* An engine_admit wait longer than this is counted (EngineShared.admit_waits). */
 #define ENGINE_ADMIT_SLOW_NS (10LL * 1000 * 1000)
+/* Encoder jobs that start together, at most (gather_riders). */
+#define ENGINE_ENCODER_GROUP 64
 
 /* Lives in EngineShared.state, so it survives an engine restart. */
 /* A batch core job (device thread d): batch_core_run for group g. With
@@ -451,12 +453,37 @@ static void report_positions(Engine *e) {
  * the engines of --engines N share it (each engine's order stays monotonic). */
 static atomic_llong g_job_seq;
 
+/* An encoder job starts with the encoder jobs queued right behind it, at
+ * most ENGINE_ENCODER_GROUP in all (ROADMAP 3.21): they leave the queue in
+ * order, each is told STARTED, and they ride on head's run_exclusive call,
+ * which runs their sequences in shared encoder passes. A rider holds no
+ * units (head holds them all, as an exclusive job does) and finishes with
+ * head's DONE. The queue's order is kept: the group is the queue's head. */
+static void gather_riders(Engine *e, EngineJob *head) {
+    EngineJob **tail = &head->ride;
+    int n = 1;
+    while (e->q_head && e->q_head->kind == ENGINE_JOB_ENCODER && n < ENGINE_ENCODER_GROUP) {
+        EngineJob *r = e->q_head;
+        queue_remove(e, r);
+        r->started = 1;
+        r->units = 0;
+        r->grant_seq = atomic_fetch_add(&g_job_seq, 1) + 1;
+        r->ride = NULL;
+        (void)send_job_msg(r->requester, ENGINE_STARTED, r);
+        *tail = r;
+        tail = &r->ride;
+        n++;
+    }
+}
+
 static void start_job(Engine *e, EngineJob *job) {
     job->started = 1;
     job->grant_seq = atomic_fetch_add(&g_job_seq, 1) + 1;
     e->in_use += job->units;
     (void)send_job_msg(job->requester, ENGINE_STARTED, job);
-    if (job->kind == ENGINE_JOB_EXCLUSIVE) {
+    job->ride = NULL;
+    if (job->kind == ENGINE_JOB_ENCODER) gather_riders(e, job);
+    if (job->kind != ENGINE_JOB_BATCHED) {
         e->exclusive = job;
     } else {
         CRIT_BEGIN();
@@ -777,6 +804,10 @@ static void kick_device(Engine *e) {
              * forward pass there (the hang watchdog's clock). */
             atomic_store(&e->exclusive->progress_ns, 0);
             e->exclusive->gp.progress = &e->exclusive->progress_ns;
+            for (EngineJob *r = e->exclusive->ride; r; r = r->ride) {
+                atomic_store(&r->progress_ns, 0);
+                r->gp.progress = &r->progress_ns;
+            }
             if (dev_submit(e, 0, DJ_EXCLUSIVE, -1, device_run_exclusive, e->exclusive) == 0)
                 e->running_exclusive = e->exclusive;
         }
@@ -919,7 +950,15 @@ static void on_device_done(Engine *e, int d) {
         /* The job changed slot 0's KV (and the prompt store); no device
          * job runs now. */
         if (e->sh->on_kv_events) e->sh->on_kv_events(e->sh);
+        /* Its riders finish with it; the list is read before any hand-back
+         * (after DONE a job is its request's). */
+        EngineJob *riders = job ? job->ride : NULL;
         if (job) finish_job(e, job);
+        while (riders) {
+            EngineJob *nx = riders->ride;
+            finish_job(e, riders);
+            riders = nx;
+        }
     } else if (kind == DJ_CORE) {
         collect_core(e, g);
     }
@@ -1195,8 +1234,12 @@ static int64_t device_work_since(const Engine *e, int d) {
     int64_t since = e->dev[d].since;
     if (since && e->dev[d].kind == DJ_EXCLUSIVE && e->running_exclusive &&
         !DAVROS_DST_BUG(DST_BUG_PROGRESS_IGNORED)) {
-        int64_t p = (int64_t)atomic_load(&e->running_exclusive->progress_ns);
-        if (p > since) since = p;
+        /* An encoder group's jobs report on their own jobs: any of them. */
+        for (const EngineJob *j = e->running_exclusive; j;
+             j = j->kind == ENGINE_JOB_ENCODER ? j->ride : NULL) {
+            int64_t p = (int64_t)atomic_load(&j->progress_ns);
+            if (p > since) since = p;
+        }
     }
     return since;
 }

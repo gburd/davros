@@ -552,7 +552,7 @@ SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_
     }
     sj->step_timeout_s = ctx->server_config.step_timeout_s;
     for (int i = 0; i < sj->n; i++) sj->job.stats.prompt_tokens += sj->q[i].n_ids;   /* the span */
-    sj->job.kind = ENGINE_JOB_EXCLUSIVE;
+    sj->job.kind = ENGINE_JOB_ENCODER;   /* shares passes with the jobs queued beside it */
     sj->job.request = (void *)&k_systemone_tag;
     sj->job.free_fn = so_free_fn;
     sj->err = TN_ERR_UNSUPPORTED;
@@ -589,6 +589,53 @@ void api_systemone_run(EngineJob *job, ApiContext *ctx) {
     /* A pass the poll cut short says why; one that finished keeps its result. */
     if (sj->err != TN_OK) sj->stopped = engine_job_should_stop(job);
     job->stats.finish_reason = sj->err == TN_OK ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
+}
+
+/* Stops a group's passes once every job in it asked to stop. */
+typedef struct { EngineJob *const *jobs; int n; } SoGroup;
+
+static int so_group_aborted(void *arg) {
+    const SoGroup *g = (const SoGroup *)arg;
+    for (int i = 0; i < g->n; i++)
+        if (!engine_job_should_stop(g->jobs[i])) return 0;
+    return 1;
+}
+
+void api_systemone_run_group(EngineJob *const *jobs, int n, ApiContext *ctx) {
+    /* Every question of every job in order: passes take questions across jobs. */
+    int total = 0;
+    for (int i = 0; i < n; i++) total += ((SystemOneJob *)jobs[i])->n;
+    SoQuestion **all = (SoQuestion **)malloc((size_t)total * sizeof(SoQuestion *));
+    TernaryError err = all ? TN_OK : TN_ERR_OOM;
+    for (int i = 0, k = 0; err == TN_OK && i < n; i++) {
+        SystemOneJob *sj = (SystemOneJob *)jobs[i];
+        engine_job_limit_run(jobs[i], sj->step_timeout_s);
+        for (int j = 0; j < sj->n; j++) all[k++] = &sj->q[j];
+    }
+    SoGroup g = { jobs, n };
+    const EncRun run = { ctx->tp, so_group_aborted, &g, &ctx->enc_dev };
+    EncDecideSeq seqs[ENC_MAX_SEQS];
+    for (int i = 0; i < total && err == TN_OK;) {
+        if (so_group_aborted(&g)) { err = TN_ERR_INVALID_ARGS; break; }
+        int k = 0, rows = 0;
+        while (i + k < total && k < ENC_MAX_SEQS &&
+               (k == 0 || rows + all[i + k]->n_ids <= SO_BATCH_ROWS)) {
+            const SoQuestion *q = all[i + k];
+            seqs[k] = (EncDecideSeq){ { q->ids, q->n_ids }, q->type, q->markers, q->n_opt,
+                                      q->scores };
+            rows += q->n_ids;
+            k++;
+        }
+        err = encoder_decide(ctx->weights->enc, seqs, k, &run);
+        i += k;
+    }
+    free(all);
+    for (int i = 0; i < n; i++) {
+        SystemOneJob *sj = (SystemOneJob *)jobs[i];
+        sj->stopped = engine_job_should_stop(jobs[i]);
+        sj->err = err != TN_OK ? err : sj->stopped ? TN_ERR_INVALID_ARGS : TN_OK;
+        jobs[i]->stats.finish_reason = sj->err == TN_OK ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
+    }
 }
 
 /* llama.cpp get_temperature: "<type>.<bucket>", then "<type>", then 1. */
