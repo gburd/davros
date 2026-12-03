@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-02. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-02: e2e_gpu_split refuses a non-F16 model (wip/w8-vk8-p110, row 5-110)
+
+- What: `tests/e2e_gpu_split.sh` reads general.file_type from the GGUF header and exits 2 unless
+  it is 1 (mostly F16); CI's Vulkan job downloads SmolLM2-135M-Instruct-f16.gguf for it instead
+  of passing the Q8_0 file.
+- Why: with SmolLM2-135M Q8_0 the script failed 3 checks on every run (arnold, UHD 630 + llvmpipe,
+  and llvmpipe alone as on CI). (1) "split reply differs from the CPU's": the CPU runs Q8_0
+  projections on 8-bit activations (q8_0_act), the GPU on f32 ones wherever its integer dots are
+  not "accelerated" (UHD 630 and llvmpipe report integerDotProduct4x8BitPackedSignedAccelerated
+  false), and the golden reply's token 11 is a near tie (CPU " that" -1.188 against " known"
+  -1.301; the split -1.315 against -1.223). Not a bug: every --gpu-layers count (1, 4, 12, 30),
+  DAVROS_VK_KV=f32 and DAVROS_VK_IDOT=0 give the GPU's text; DAVROS_VK_IDOT=1 (8-bit activations
+  on the GPU too) gives the CPU's at 1 and 12 layers. (2, 3) the llvmpipe check pins 1.5 GB of
+  free RAM so that the F16 part (1.09 GB on llvmpipe) leaves too little for data mode's CPU copy
+  (0.37 GB needed, 0.36 free); the Q8_0 part is smaller, data fits, auto picks ['cpu0', 'gpu0']
+  and caches it. Both checks assume the F16 file, as the header comment already said.
+- Verified: arnold, master 82d367a8 + this: the Q8_0 file exits 2 with the reason; the F16 file
+  18/18 twice. shellcheck: no new findings (6 before and after). The CI YAML parses.
+
 ### 2026-12-02: CUDA on Windows (wip/w8-plat8, ROADMAP 4.6)
 
 - What: `src/cuda/cu_model.c` builds without its step waiter on Windows (`CU_WAITER` 0: no eventfd

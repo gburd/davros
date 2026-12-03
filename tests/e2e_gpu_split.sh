@@ -3,8 +3,10 @@
 # and the GPU (--device vulkan or cuda, --gpu-layers N, 2026-11-15) answers like a
 # CPU server. Checks:
 #   - the golden prompt's reply names Paris;
-#   - the reply equals a CPU-only server's, token for token (greedy; use an
-#     F16 model, whose CPU path has no 8-bit activation rounding);
+#   - the reply equals a CPU-only server's, token for token (greedy, so the
+#     model must be F16: the CPU runs Q8_0 projections on 8-bit activations,
+#     a GPU without fast integer dots on f32 ones, and SmolLM2-135M Q8_0's
+#     golden reply then flips a near tie at token 11, 2026-12-02);
 #   - /v1/config features.device says vulkan with gpu_layers N;
 #   - /metrics reports GPU busy time, and each part's busy time
 #     (davros_part_busy_seconds_total, device cpu0 and gpu0);
@@ -30,6 +32,9 @@
 # E2E_DEVICE=hip on davros-hip.so (the same sources); the llvmpipe checks
 # are Vulkan's only.
 # Usage: tests/e2e_gpu_split.sh <model.gguf> [gpu-layers, default 12]
+# The model must be F16 (general.file_type 1); any other file is refused
+# (exit 2): the token-for-token checks, and the RAM figure the llvmpipe
+# check pins (sized for SmolLM2-135M F16's part), assume it.
 set -u
 MODEL="${1:?usage: e2e_gpu_split.sh <model.gguf> [gpu-layers]}"
 GL="${2:-12}"
@@ -49,6 +54,41 @@ stop_server() {
 trap 'stop_server; rm -rf "$TMP"' EXIT
 
 [ -x "$BIN" ] || { echo "FAIL: $BIN not found (run 'make release VULKAN=1' first)" >&2; exit 1; }
+# general.file_type from the GGUF header (1: mostly F16).
+ftype=$(python3 - "$MODEL" <<'PY'
+import struct, sys
+f = open(sys.argv[1], "rb")
+if f.read(4) != b"GGUF":
+    sys.exit("not a GGUF file")
+_, _, n_kv = struct.unpack("<IQQ", f.read(20))
+def s():
+    n, = struct.unpack("<Q", f.read(8))
+    return f.read(n)
+size = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+def skip(t):
+    if t == 8:
+        s()
+    elif t == 9:
+        et, n = struct.unpack("<IQ", f.read(12))
+        for _ in range(n):
+            skip(et)
+    else:
+        f.read(size[t])
+for _ in range(n_kv):
+    k = s()
+    t, = struct.unpack("<I", f.read(4))
+    if k == b"general.file_type" and t in (4, 5):
+        print(struct.unpack("<I", f.read(4))[0])
+        sys.exit(0)
+    skip(t)
+print("none")
+PY
+)
+if [ "$ftype" != 1 ]; then
+    echo "FAIL: $MODEL is not an F16 model (general.file_type $ftype); this test needs one" \
+         "(models/smollm2.gguf, SmolLM2-135M-Instruct-f16.gguf)" >&2
+    exit 2
+fi
 "$BIN" --list-devices > "$TMP/devices.txt" 2>&1
 want=$(case $KIND in cuda) echo CUDA;; hip) echo HIP;; *) echo Vulkan;; esac)
 if ! grep -q "^[0-9]* $want device" "$TMP/devices.txt"; then

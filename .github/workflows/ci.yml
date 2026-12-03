@@ -221,11 +221,27 @@ jobs:
           build/tests/test_vk_ops
           DAVROS_TEST_MODEL=models/smollm2-q8_0.gguf build/tests/test_vk_model
 
+      # e2e_gpu_split compares the split's greedy text with the CPU's token for token, which
+      # needs an F16 model (the CPU runs Q8_0 on 8-bit activations, llvmpipe on f32 ones).
+      - name: Cache the F16 test model
+        id: model-cache-f16
+        uses: actions/cache@v6
+        with:
+          path: models/smollm2.gguf
+          key: smollm2-135m-instruct-f16-gguf  # gitleaks:allow (cache key, the model file name)
+
+      - name: Download the F16 test model
+        if: steps.model-cache-f16.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p models
+          curl -fL --retry 3 -o models/smollm2.gguf \
+            "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-f16.gguf"
+
       - name: Model split between the CPU and the GPU (--gpu-layers, llvmpipe)
         run: |
           make build/tests/test_backend_split CC=gcc VULKAN=1
           DAVROS_TEST_MODEL=models/smollm2-q8_0.gguf build/tests/test_backend_split
-          tests/e2e_gpu_split.sh models/smollm2-q8_0.gguf
+          tests/e2e_gpu_split.sh models/smollm2.gguf
 
   coverage:
     name: Coverage (TS-5.5)
