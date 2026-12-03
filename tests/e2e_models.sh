@@ -50,11 +50,21 @@ ln -s "$(realpath "$SECOND")" "$TMP/dir/second.gguf"
 ln -s "$(realpath "$MODEL")" "$TMP/dir/first.gguf"
 
 start_server() {   # extra args...
+    # Another process on the port would answer /health while ours dies at bind.
+    if curl -s -o /dev/null "$URL/health" 2>/dev/null; then
+        fail "port $PORT is taken by another process before the server starts"
+        return 1
+    fi
     $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check --threads 4 \
         --parallel 4 --queue-size 32 "$@" > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
-        curl -s -o /dev/null "$URL/health" 2>/dev/null && return 0
+        if curl -s -o /dev/null "$URL/health" 2>/dev/null; then
+            kill -0 "$SERVER_PID" 2>/dev/null && ! grep -q 'Failed to start API server' \
+                "$TMP/server.log" && return 0
+            fail "port $PORT is taken by another process: $(tail -2 "$TMP/server.log")"
+            return 1
+        fi
         kill -0 "$SERVER_PID" 2>/dev/null || break
         sleep 0.5
     done
@@ -269,7 +279,6 @@ IFS='|' read -r c2 _ _ e2 <<<"$(cmpl ',"echo":true,"logprobs":1')"
     || fail "served exclusive jobs: codes $c0 $c1 $c2, best_of.n '$n1', text '$t0' vs '$t1'," \
             "echoed '$e2'"
 stop_server
-
 # mcts on a served model while the primary serves other clients, with --prm
 # (the primary's own file as the judge): the PRM's forward runs on the
 # primary's SIMD pool, which one caller may use at a time, so a served model
@@ -437,12 +446,16 @@ print(c, json.loads(b).get("error", {}).get("param"))'
 }
 j=$(errof junk)
 run 1 '[["first",1]]' > /dev/null   # loaded before the long request holds it
+# The holder must outlast the load of "second" (a 300-token reply could end
+# first on a fast host, and the budget then evicts the idle model: 200). The
+# client hangs up once the 409 is in, which stops the request.
 curl -s -o /dev/null "$URL/v1/chat/completions" -H "Content-Type: application/json" \
-    -d '{"model":"first","messages":[{"role":"user","content":"Tell a long story."}],"max_tokens":300,"ignore_eos":true}' &
+    -d '{"model":"first","messages":[{"role":"user","content":"Tell a long story."}],"max_tokens":2000,"ignore_eos":true}' &
 LP=$!
 sleep 1
 b=$(errof second)
-wait $LP
+kill "$LP" 2>/dev/null
+wait $LP 2>/dev/null
 [ "$j" = "422 model" ] && [ "$b" = "409 model" ] && pass "a model in --models-dir that fails to load: 422 (bad file), 409 (budget), naming model" \
     || fail "failed loads answered '$j' (junk), '$b' (over budget)"
 cat > "$TMP/evict.py" <<'PY'
@@ -455,9 +468,13 @@ def rss():
 stop, worst = False, [0.0]
 def poll():
     while not stop:
-        t = time.monotonic(); urllib.request.urlopen(U + "/health", timeout=30).read()
+        t = time.monotonic()
+        try: urllib.request.urlopen(U + "/health", timeout=30).read()
+        except Exception as e: errs.append(f"health: {e!r}"[:120]); return
         worst[0] = max(worst[0], time.monotonic() - t); time.sleep(0.02)
-th = threading.Thread(target=poll); th.start()
+errs = []
+# A daemon, so a dead server reports below instead of leaving this thread to hang the script.
+th = threading.Thread(target=poll, daemon=True); th.start()
 bad, rs = [], []
 for k in range(20):
     model, i = ("first", "second")[k % 2], k % 4 + 1
@@ -469,10 +486,14 @@ for k in range(20):
         got = r["model"] + "::" + r["choices"][0]["message"]["content"]
     except urllib.error.HTTPError as e:
         got = f"HTTP {e.code}"
+    except Exception as e:   # a reset or a dead server: report it, do not hang
+        got = f"error {e!r}"
     if got != ref[f"{model}|{i}"]: bad.append((model, i, got[:60]))
-    rs.append(rss())
-stop = True; th.join()
-print(json.dumps({"bad": bad, "health_max": worst[0], "rss_first": max(rs[:2]), "rss_last": rs[-1]}))
+    try: rs.append(rss())
+    except OSError as e: errs.append(f"rss: {e!r}"[:120]); break
+stop = True; th.join(timeout=35)
+print(json.dumps({"bad": bad, "errors": errs, "health_max": worst[0],
+                  "rss_first": max(rs[:2] or [0]), "rss_last": rs[-1] if rs else 0}))
 PY
 res=$($PY "$TMP/evict.py" "$PORT" "$SERVER_PID" "$TMP/seq.json")
 echo "    $res"
@@ -480,7 +501,8 @@ $PY - "$res" "$MODEL_BYTES" <<'PY' && pass "a budget for one model, 20 alternati
     || fail "evicting under a budget for one model"
 import json, sys
 r, mb = json.loads(sys.argv[1]), int(sys.argv[2])
-sys.exit(0 if not r["bad"] and r["health_max"] < 0.1 and r["rss_last"] < r["rss_first"] + mb else 1)
+sys.exit(0 if not r["bad"] and not r["errors"] and r["health_max"] < 0.1
+         and r["rss_last"] < r["rss_first"] + mb else 1)
 PY
 # The last request ran "second" (k = 19); one more for "first" evicts it.
 run 1 '[["first",1]]' > /dev/null
