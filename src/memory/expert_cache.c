@@ -59,8 +59,8 @@ enum { SLOT_FREE = 0, SLOT_LOADING, SLOT_READY, SLOT_FAILED };
 typedef struct {
     int      layer, expert;   /* what the slot holds (-1: nothing) */
     int      state;
-    int      pending;         /* LOADING: matrix reads not finished */
-    int      failed;          /* LOADING: one of them failed */
+    int      pending;         /* LOADING: 1 while its reads are in flight */
+    int      failed;          /* LOADING: a read failed */
     int64_t  t_start;         /* LOADING: when the reads were handed to the loop */
     int      pins;            /* acquires using it now */
     int      uses;            /* CLOCK's count */
@@ -69,15 +69,15 @@ typedef struct {
     size_t   at[3];           /* offsets of gate, up and down inside mem */
 } Slot;
 
-/* One read: one matrix of an expert, into its place in a slot. Owned by
- * the fiber that runs it. */
+/* One expert's reads: its three matrices, each into its place in a slot.
+ * Owned by the fiber that runs it. */
 typedef struct {
     ExpertCache *c;
     int          slot;
-    uint64_t     lo;      /* aligned file offset the read starts at */
-    size_t       span;    /* aligned length */
-    size_t       need;    /* bytes from lo the matrix needs (the rest is padding) */
-    size_t       pos;     /* where the read lands inside the slot */
+    uint64_t     lo[3];      /* aligned file offset each matrix's read starts at */
+    size_t       span[3];    /* aligned length */
+    size_t       need[3];    /* bytes from lo the matrix needs (the rest is padding) */
+    size_t       pos[3];     /* where the read lands inside the slot */
 } ReadJob;
 
 struct ExpertCache {
@@ -110,20 +110,45 @@ int expert_cache_slots_for(size_t budget_bytes, size_t slot_bytes) {
 
 /* ── the read loop ──────────────────────────────────────────────────── */
 
-/* Reads [lo, lo + span) of the file into buf, in chunks. A read that ends
- * at the end of the file comes back short: that is fine once the `need`
- * bytes the matrix uses are in. Returns 0, or -1 on an error or a short read
- * before `need`. */
-static int read_span(ExpertCache *c, uint8_t *buf, uint64_t lo, size_t span, size_t need) {
-    size_t done = 0;
-    while (done < span) {
-        size_t want = span - done < EC_IO_CHUNK ? span - done : EC_IO_CHUNK;
-        int r = xtc_aio_pread(c->fd, buf + done, (uint32_t)want, (int64_t)(lo + done));
-        if (r < 0) return -1;
-        done += (size_t)r;
-        if ((size_t)r < want) break;
+/* The chunks of one read, at most EC_IO_CHUNK each (a uint32 length). */
+#define EC_REQS_MAX 16
+
+/* Reads the expert's three matrices into the slot with one xtc_aio_preadn,
+ * so they are in flight together from one fiber; a matrix larger than
+ * EC_IO_CHUNK is several requests. A read that ends at the end of the file
+ * comes back short: that is fine once the `need` bytes the matrix uses are
+ * in. Returns 0, or -1 on an error, a matrix larger than the requests
+ * allow, or a short read before `need`. */
+static int read_expert(ExpertCache *c, const ReadJob *j) {
+    uint8_t *mem = c->slots[j->slot].mem;
+    xtc_aio_req_t req[EC_REQS_MAX];
+    int mat[EC_REQS_MAX], n = 0;
+    for (int m = 0; m < 3; m++) {
+        for (size_t done = 0; done < j->span[m]; done += EC_IO_CHUNK) {
+            if (n == EC_REQS_MAX) return -1;
+            const size_t left = j->span[m] - done;
+            req[n] = (xtc_aio_req_t)XTC_AIO_REQ_INIT;
+            req[n].fd = c->fd;
+            req[n].len = (uint32_t)(left < EC_IO_CHUNK ? left : EC_IO_CHUNK);
+            req[n].buf = mem + j->pos[m] + done;
+            req[n].off = (int64_t)(j->lo[m] + done);
+            mat[n++] = m;
+        }
     }
-    return done >= need ? 0 : -1;
+    if (xtc_aio_preadn(req, n) != XTC_OK) return -1;
+    /* Each matrix's bytes, counted up to its first short or failed chunk. */
+    size_t got[3] = { 0, 0, 0 };
+    int stopped[3] = { 0, 0, 0 };
+    for (int i = 0; i < n; i++) {
+        const int m = mat[i];
+        if (stopped[m]) continue;
+        if (req[i].res < 0) return -1;
+        got[m] += (size_t)req[i].res;
+        if (req[i].res < (int64_t)req[i].len) stopped[m] = 1;
+    }
+    for (int m = 0; m < 3; m++)
+        if (got[m] < j->need[m]) return -1;
+    return 0;
 }
 
 /* The slot layout of an expert: each matrix's read, widened to the
@@ -149,13 +174,13 @@ static void read_fiber(void *arg) {
     ReadJob *j = (ReadJob *)arg;
     ExpertCache *c = j->c;
     Slot *sl = &c->slots[j->slot];
-    int ok = read_span(c, sl->mem + j->pos, j->lo, j->span, j->need) == 0;
-    /* tests: a matrix read just finished (an attached test fails it) */
+    int ok = read_expert(c, j) == 0;
+    /* tests: an expert's reads just finished (an attached test fails them) */
     XTC_INJECTION_POINT("davros.expert_cache.read_done");
     if (ok && xtc_inject_check("davros.expert_cache.fail_read")) ok = 0;
     pthread_mutex_lock(&c->mu);
     if (!ok) sl->failed = 1;
-    else c->st.read_bytes += j->span;
+    else c->st.read_bytes += j->span[0] + j->span[1] + j->span[2];
     const int last = --sl->pending == 0;
     if (last) {
         sl->state = sl->failed ? SLOT_FAILED : SLOT_READY;
@@ -180,42 +205,38 @@ static void *loop_main(void *arg) {
     return NULL;
 }
 
-/* Hands the three matrix reads of slot `slot` to the loop: one fiber per
- * matrix, so a layer's picks are all in flight at once. Under mu. Returns
- * 0, or -1 when the expert does not fit a slot or no fiber could start (the
- * caller then serves the expert from the mapping). When only some fibers
- * start, the others count as failed reads and the slot ends FAILED. */
+/* Hands the reads of slot `slot` to the loop: one fiber per expert,
+ * issuing its three matrices together (xtc_aio_preadn), so a layer's picks
+ * are all in flight at once. Under mu. Returns 0, or -1 when the expert
+ * does not fit a slot or no fiber could start (the caller then serves the
+ * expert from the mapping). */
 static int start_read(ExpertCache *c, int slot, const ExpertSrc *src) {
     Slot *sl = &c->slots[slot];
     uint64_t lo[3];
     size_t span[3], pos[3];
     if (slot_layout(c, src, sl->at, lo, span, pos) > c->slot_cap) return -1;
-    /* Before any fiber can run (see the top of the file). A gate that is
+    ReadJob *j = (ReadJob *)malloc(sizeof(*j));
+    if (!j) return -1;
+    j->c = c;
+    j->slot = slot;
+    for (int m = 0; m < 3; m++) {
+        j->lo[m] = lo[m];
+        j->span[m] = span[m];
+        j->need[m] = (size_t)(src->off[m] + src->bytes[m] - lo[m]);
+        j->pos[m] = pos[m];
+    }
+    /* Before the fiber can run (see the top of the file). A gate that is
      * never shut down always admits. */
     (void)xtc_gate_enter(sl->gate);
-    sl->pending = 3;
+    sl->pending = 1;
     sl->failed = 0;
     sl->t_start = now_ns();
-    int started = 0;
-    for (int m = 0; m < 3; m++) {
-        ReadJob *j = (ReadJob *)malloc(sizeof(*j));
-        xtc_proc_opts_t po = XTC_PROC_OPTS_INIT;
-        po.name = "expert-read";
-        xtc_pid_t pid;
-        if (j) {
-            *j = (ReadJob){ c, slot, lo[m], span[m], (size_t)(src->off[m] + src->bytes[m] - lo[m]),
-                            pos[m] };
-            if (xtc_proc_spawn(c->loop, read_fiber, j, &po, &pid) == XTC_OK) {
-                started++;
-                continue;
-            }
-            free(j);
-        }
-        /* The matrices that never started count as failed reads. */
-        sl->failed = 1;
-        sl->pending--;
-    }
-    if (started == 0) {
+    xtc_proc_opts_t po = XTC_PROC_OPTS_INIT;
+    po.name = "expert-read";
+    xtc_pid_t pid;
+    if (xtc_proc_spawn(c->loop, read_fiber, j, &po, &pid) != XTC_OK) {
+        free(j);
+        sl->pending = 0;
         (void)xtc_gate_leave(sl->gate);
         return -1;
     }

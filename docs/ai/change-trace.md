@@ -184,6 +184,19 @@
   `ternary_matmul_packed_vnni_quant()`. `TN_CALIB_VERSION` 4: old caches timed one kernel under
   several names. test_threading checks the forced kernel's bits on both pool paths.
 
+### 2026-12-03: --expert-stream reads an expert with one xtc_aio_preadn (wip/w8-xtc8c, row 5-58 part)
+
+- What: `start_read` (memory/expert_cache.c) spawns one `expert-read` fiber per expert, which
+  issues the expert's three matrix reads (each cut at 64 MiB) with one `xtc_aio_preadn` and
+  parks once; before, a fiber per matrix each parked in `xtc_aio_pread`. ReadJob holds the three
+  matrices; `pending` is 1 while the fiber runs.
+- Why: libxtc 2.5 added `xtc_aio_preadn` for exactly this (report 29.8): a third of the
+  spawns, stacks and allocations per miss.
+- Test: test_expert_cache's hung-read case counts live `expert-read` procs while the read is
+  held: 1 (the old code: 3, fails). e2e_expert_stream 15/15 (arnold, TinyMixtral).
+- Not done (rest of 5-58): a whole layer's reads in one batch sorted in file order, and the
+  prefill's layer N+1 prefetch on that proc; and the floki figures for both.
+
 ### 2026-12-03: --tls-session-tickets, TLS session resumption (wip/w8-xtc8c, row 3-33)
 
 - What: `--tls-session-tickets <s>` (args, `--help`, davros_config.c, `/v1/config`

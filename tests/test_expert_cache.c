@@ -36,6 +36,7 @@
 
 #include <xtc_fs.h>
 #include <xtc_inject.h>
+#include <xtc_inspect.h>
 
 #include <fcntl.h>
 #if TN_POSIX
@@ -238,6 +239,12 @@ static void cache_case(int direct) {
     free(file);
 }
 
+/* xtc_inspect_procs callback: counts the live "expert-read" fibers. */
+static int count_readers(const xtc_proc_info_t *info, void *user) {
+    if (info->alive && strcmp(info->name, "expert-read") == 0) ++*(int *)user;
+    return 0;
+}
+
 /* A read that does not finish: the wait gives up after EXPERT_CACHE_WAIT_NS
  * and serves the expert from the mapping; the read, once let go, fills the
  * slot for the next acquire. The read fibers are held at the
@@ -263,6 +270,10 @@ static void hung_read_case(void) {
     (void)expert_cache_acquire(c, 0, &e, 1, &r);
     expert_cache_wait(c, 0, &e, 1, &r);
     const int64_t waited = xtc_clock_mono() - t0;
+    /* One fiber reads the expert's three matrices (xtc_aio_preadn). */
+    int readers = 0;
+    (void)xtc_inspect_procs(count_readers, &readers);
+    TEST_ASSERT_EQ(readers, 1, "one read fiber for the expert");
     TEST_ASSERT(r.slot < 0 && r.p[1] == file + fc_off(0, 2, 1), "hung read: the mapping");
     TEST_ASSERT(waited >= EXPERT_CACHE_WAIT_NS / 2 && waited < 4 * EXPERT_CACHE_WAIT_NS,
                 "the wait is bounded");

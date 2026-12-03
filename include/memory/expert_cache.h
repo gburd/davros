@@ -18,8 +18,9 @@
  * leaves a second copy of the expert there.
  *
  * Reads run on libxtc: a private loop on one thread ("expert-io") runs one
- * fiber per expert being read, each parked in xtc_aio_pread, so the reads of
- * a layer's picks are in flight together (io_uring when davros is built with
+ * fiber per expert being read, each parked in one xtc_aio_preadn for its
+ * three matrices (libxtc 2.5), so the reads of a layer's picks are in flight
+ * together (io_uring when davros is built with
  * XTC_IO_BACKEND=uring, the blocking pool otherwise). The forward pass asks
  * for a layer's picks, waits until they are in, computes, and releases them.
  *
