@@ -258,6 +258,34 @@ static void test_wpm(void) {
     tokenizer_free(&t);
 }
 
+/* ── RWKV world (rwkv) ─────────────────────────────────────────────────── */
+
+/* Escaped entries as RWKV GGUFs store them: "\n" is the newline byte,
+ * "\x41" is 'A', "\\" a backslash, "\t\t" two tabs. */
+enum { R_S, R_NL, R_A, R_B, R_AB, R_ABC, R_BS, R_TT, R_HI, R_SPACE };
+static const char *const RWKV_TOKS[] = { "<s>", "\\n", "\\x41", "b", "Ab", "Abc", "\\\\",
+                                         "\\t\\t", "hi", " " };
+
+static void test_rwkv(void) {
+    int32_t ty[] = { 3, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    Buf b = { 0 };
+    kv_str(&b, "tokenizer.ggml.model", "rwkv");
+    kv_strs(&b, "tokenizer.ggml.tokens", RWKV_TOKS, 10);
+    kv_i32s(&b, "tokenizer.ggml.token_type", ty, 10);
+    Tokenizer t;
+    TEST_ASSERT(load(&t, &b), "load RWKV vocab");
+    TEST_ASSERT(t.vocab_type == TN_VOCAB_RWKV && !t.add_bos_token, "rwkv model: no BOS added");
+    /* the longest unescaped match at each position */
+    EXPECT_IDS(&t, "Abc\nAb hi", R_ABC, R_NL, R_AB, R_SPACE, R_HI);
+    EXPECT_IDS(&t, "A\\\t\tb", R_A, R_BS, R_TT, R_B);
+    /* a byte no entry starts with is skipped (no unknown token) */
+    EXPECT_IDS(&t, "AzA", R_A, R_A);
+    int ids[256];
+    int n = encode(&t, "Abc\nhi\\", ids);
+    TEST_ASSERT(strcmp(decode(&t, ids, n), "Abc\nhi\\") == 0, "RWKV decode: the unescaped bytes");
+    tokenizer_free(&t);
+}
+
 /* ── SentencePiece Unigram (t5) ────────────────────────────────────────── */
 
 enum { U_BOS, U_PAD, U_EOS, U_UNK, U_SP, U_HELLO, U_HE, U_LLO, U_WORLD, U_A, U_B, U_H, U_E, U_L, U_O, U_X };
@@ -329,7 +357,7 @@ static void test_ugm(void) {
     tokenizer_free(&t);
     TEST_ASSERT(!load_ugm(&t, "t5", 1, 2), "an unknown token id outside the vocab is refused");
     tokenizer_free(&t);
-    TEST_ASSERT(!load_ugm(&t, "rwkv", 1, 0), "an unknown tokenizer model is refused");
+    TEST_ASSERT(!load_ugm(&t, "plamo2", 1, 0), "an unknown tokenizer model is refused");
     tokenizer_free(&t);
 }
 
@@ -534,6 +562,7 @@ int main(void) {
     RUN_TEST(test_old_gemma1_metadata);
     RUN_TEST(test_wpm);
     RUN_TEST(test_ugm);
+    RUN_TEST(test_rwkv);
     RUN_TEST(test_bpe_gemma4);
     RUN_TEST(test_bpe_byte_level);
     RUN_TEST(test_unknown_pre_tokenizer);

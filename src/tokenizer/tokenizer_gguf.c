@@ -10,7 +10,8 @@
  *   "llama"  → SPM: scores array gives log-prob weights
  *   "bert"   → WPM: greedy longest match, BERT normalization
  *   "t5"     → UGM: Viterbi over piece scores (tokenizer_ugm.c)
- *   others   → ("rwkv", ...) refused
+ *   "rwkv"   → escaped byte strings, greedy longest match (tokenizer_rwkv.c)
+ *   others   → refused
  *
  * BPE merges go into a (left, right) -> rank table (tokenizer_index.c); the
  * encoders in tokenizer_encode.c follow llama.cpp's llama-vocab.cpp.
@@ -26,6 +27,7 @@
 #include "tokenizer/pretokenize.h"
 #include "tokenizer/tokenizer_index.h"
 #include "tokenizer/tokenizer_ugm.h"
+#include "tokenizer/tokenizer_rwkv.h"
 #include "core/gguf_reader.h"
 #include <stdlib.h>
 #include <string.h>
@@ -160,6 +162,7 @@ TernaryError tokenizer_load_from_gguf(Tokenizer *t, const GGUFHeader *hdr) {
     else if (strcmp(tok_model, "bert") == 0)   t->vocab_type = TN_VOCAB_WPM;
     else if (strcmp(tok_model, "llama") == 0)  t->vocab_type = TN_VOCAB_SPM;
     else if (strcmp(tok_model, "t5") == 0)     t->vocab_type = TN_VOCAB_UGM;
+    else if (strcmp(tok_model, "rwkv") == 0)   t->vocab_type = TN_VOCAB_RWKV;
     else {
         /* rwkv, plamo2, ...: another algorithm would give other ids. */
         fprintf(stderr, "[gguf-tok] ERROR: tokenizer '%s' is not supported\n", tok_model);
@@ -409,6 +412,13 @@ TernaryError tokenizer_load_from_gguf(Tokenizer *t, const GGUFHeader *hdr) {
     if (t->vocab_type == TN_VOCAB_UGM) {
         TernaryError ue = tn_ugm_build(t, hdr);
         if (ue != TN_OK) { tokenizer_free(t); return ue; }
+    }
+    /* RWKV (llama.cpp llama_vocab::impl::load): no BOS added, no space
+     * prefix, no special ids but the file's own. */
+    if (t->vocab_type == TN_VOCAB_RWKV) {
+        t->add_bos_token = 0;
+        t->add_space_prefix = 0;
+        if (tn_rwkv_build(t) != TN_OK) { tokenizer_free(t); return TN_ERR_OOM; }
     }
 
     tn_tables_build_bytes(t);

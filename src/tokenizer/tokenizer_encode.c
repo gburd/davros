@@ -2,6 +2,7 @@
 #include "tokenizer/pretokenize.h"
 #include "tokenizer/tokenizer_index.h"
 #include "tokenizer/tokenizer_ugm.h"
+#include "tokenizer/tokenizer_rwkv.h"
 #include "tokenizer/unicode.h"
 #include "core/platform.h"
 #include "memory/aligned_alloc.h"
@@ -799,7 +800,9 @@ static int char_has_token(const Tokenizer *t, const char *s, size_t n) {
 static size_t kept_bytes(const Tokenizer *t, const char *text, size_t len) {
     static const char SP[] = "\xE2\x96\x81", FFFD[] = "\xEF\xBF\xBD";
     const struct TnTokTables *tb = t->tables;
-    if (t->vocab_type == TN_VOCAB_WPM || t->vocab_type == TN_VOCAB_UGM || tb->merge_partial) return 0;
+    if (t->vocab_type == TN_VOCAB_WPM || t->vocab_type == TN_VOCAB_UGM ||
+        t->vocab_type == TN_VOCAB_RWKV || tb->merge_partial)
+        return 0;
     int spm = t->vocab_type == TN_VOCAB_SPM, bytelevel = !spm && t->byte_encode;
     unsigned char keep[256];
     for (int b = 0; b < 256; b++) {
@@ -847,6 +850,10 @@ static int encode_fragment(Tokenizer *t, Work *w, const char *text, size_t len, 
         if (k > 0) o->n += k;
         break;
     }
+    case TN_VOCAB_RWKV:
+        o->n += tn_rwkv_encode(t, text, len, o->ids + o->n, o->max - o->n, &o->overflow);
+        rc = 0;
+        break;
     default:           rc = encode_bpe(t, w, text, len, o); break;
     }
     *prev_special = 0;

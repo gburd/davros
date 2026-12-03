@@ -12,12 +12,14 @@ typedef enum {
     TN_VOCAB_SPM,        /* "llama": SentencePiece BPE by score, <0xHH> byte fallback */
     TN_VOCAB_BPE,        /* "gpt2", "gemma4": pre-tokenizer + merges by rank */
     TN_VOCAB_WPM,        /* "bert": WordPiece, greedy longest match */
-    TN_VOCAB_UGM         /* "t5": SentencePiece Unigram, Viterbi over piece scores */
+    TN_VOCAB_UGM,        /* "t5": SentencePiece Unigram, Viterbi over piece scores */
+    TN_VOCAB_RWKV        /* "rwkv": escaped byte strings, greedy longest match */
 } TnVocabType;
 
 struct TnTokTables;      /* lookup tables (tokenizer_index.c) */
 struct TnVocabTrie;      /* byte trie for grammar masks (vocab_trie.h) */
 struct TnUgm;            /* Unigram pieces and normalizer (tokenizer_ugm.h) */
+struct TnRwkv;           /* RWKV's unescaped entries (tokenizer_rwkv.h) */
 
 typedef struct {
     /* Core vocabulary (BPE) */
@@ -65,6 +67,7 @@ typedef struct {
     struct TnTokTables *tables; /* NULL for .bin tokenizers; owned, freed by tokenizer_free */
     struct TnVocabTrie *trie;   /* built on first use (tokenizer_vocab_trie); owned */
     struct TnUgm *ugm;          /* TN_VOCAB_UGM only; owned */
+    struct TnRwkv *rwkv;        /* TN_VOCAB_RWKV only; owned */
 } Tokenizer;
 
 /**

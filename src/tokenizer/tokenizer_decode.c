@@ -1,5 +1,6 @@
 #include "core/platform.h"
 #include "tokenizer/tokenizer.h"
+#include "tokenizer/tokenizer_rwkv.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -113,6 +114,18 @@ const char *tokenizer_decode(Tokenizer *t, int prev_token, int token) {
 
   const char *piece = t->vocab[token];
   if (piece == NULL) return "";
+
+  /* RWKV: the entry's unescaped bytes (llama.cpp token_to_piece); a NUL
+   * among them ends the C string, as for any other vocabulary. */
+  if (t->vocab_type == TN_VOCAB_RWKV) {
+    size_t n = 0;
+    const char *b = tn_rwkv_piece(t, token, &n);
+    if (!b) return "";
+    if (n >= sizeof(decode_buf)) n = sizeof(decode_buf) - 1;
+    memcpy(decode_buf, b, n);
+    decode_buf[n] = '\0';
+    return decode_buf;
+  }
 
   /* Handle raw byte tokens: <0xHH> pattern (exactly 6 bytes; 2026-11-10:
    * any longer piece starting "<0xHH>" was cut to one byte) */
