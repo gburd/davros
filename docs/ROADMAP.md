@@ -812,7 +812,10 @@ to follow.
    (`~/w/matrix.sh` on EC2). (S)
 1. Linux aarch64 and musl, then macOS: CI jobs, ARM per-file dotprod flags, one topology
    module replacing the five `/proc/cpuinfo` parsers. NEON kernels for every GGUF quant (B23),
-   so ARM is not limited to ternary models. (M)
+   so ARM is not limited to ternary models. (M) (**2026-12-03**: `make dist` on AArch64 builds a
+   portable binary with a dotprod kernel copy chosen at start; the CPUID cache probe gives each CPU
+   200 ms and walks every CPU only on hybrid parts, so a CPU that never runs no longer hangs every
+   start. musl is in review.)
 2. FreeBSD and Solnix x86-64: feature macros, `gmake`, `-lsocket -lnsl`, the kqueue and event
    ports backends of libxtc. Hosts: nuc (FreeBSD, Radeon Vega M) and lixi (illumos, i9-12900H). (M)
    (**done 2026-11-25**: plain `gmake` on both; `gmake test` passes 139 binaries on FreeBSD 15.1
@@ -838,6 +841,10 @@ to follow.
    (**2026-12-02**: Q3_K's scale decode and offset run in the vector code (SmolLM2-1.7B Q3_K_M
    1.15 to 1.58 tok/s on rv). Open: vector detection off Linux; RISC-V multi-token dots for
    prefill and batched decode.)
+   (**2026-12-03**: RVV detected on FreeBSD riscv64 (AT_HWCAP; a cross-built davros answers on
+   RVV in the FreeBSD qemu guest, and on the scalar path with V off); four-token Q4_K and Q6_K dots
+   for batched decode, about 1.2-1.35x; matmul_rvv.c builds with gcc 13. Open: RISC-V multi-token
+   dots for prefill.)
 5. macOS (arm64 and x86-64): the kqueue backend, the Accelerate-free CPU path, then Metal
    (5.3, 5.14). (M)
    (**2026-11-27, arm64**: on an EC2 `mac-m4.metal` (M4, 4 P + 6 E cores, 24 GB, macOS 15.8)
