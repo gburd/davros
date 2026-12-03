@@ -14,9 +14,10 @@
 #   - (once, with the relay held 0.5 s after the death) the queued request
 #     still runs on the next device process;
 #   - SIGTERM drains and the process exits 0;
-#   - no shared step buffer is left in /dev/shm under the server's pid, while
-#     it serves (so a SIGKILL leaves none either), after SIGTERM and after
-#     the give-up below; one a dead server left is removed at start-up.
+#   - the device process maps its step buffers from a memfd, with no name
+#     (Linux), and no step buffer is named in /dev/shm under the server's
+#     pid while it serves, after SIGTERM and after the give-up below; one
+#     an earlier server left is removed at start-up.
 # The device process also answers a step wrongly or not at all:
 #   - child-drop: it runs the step and never sends the reply. The hang
 #     watchdog kills it at --step-timeout, the step fails, the device
@@ -134,6 +135,15 @@ one_fault() {  # one_fault <fault> <log pattern> [extra flags]
         && pass "$f: --isolate-engine runs placement single" \
         || fail "$f: /v1/config placement is not single under --isolate-engine"
     local spid=$SERVER_PID
+    # The step buffers have no name at any time: a memfd (Linux), passed
+    # to the device process with the part's create request.
+    local kid; kid=$(pgrep -P "$spid" | head -1)
+    if [ -r "/proc/${kid:-0}/maps" ]; then
+        local maps=/proc/$kid/maps
+        grep -q '/memfd:davros-iso' "$maps" && ! grep -q '/dev/shm/davros-iso' "$maps" \
+            && pass "$f: the device process maps unnamed step buffers (memfd)" \
+            || fail "$f: step buffers in the device process: $(grep davros-iso "$maps" | head -2)"
+    fi
     chat 'Tell a long story. @@davros-crash-engine@@' 64 "$TMP/a" ',"ignore_eos":true' &
     local A=$!
     sleep 0.3

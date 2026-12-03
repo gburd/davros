@@ -184,6 +184,21 @@
   `ternary_matmul_packed_vnni_quant()`. `TN_CALIB_VERSION` 4: old caches timed one kernel under
   several names. test_threading checks the forced kernel's bits on both pool paths.
 
+### 2026-12-03: --isolate-engine step buffers are unnamed memfds (wip/w8-xtc8c, row 2-25)
+
+- What: `iso_shm_*` (backend/isolate.c) make each part's step buffers with `memfd_create`
+  (FreeBSD `SHM_ANON`; elsewhere a POSIX object unlinked the moment it is made) and send the fd
+  with ISO_PART_CREATE through `xtc_xproc_send_fd`; the child takes it with
+  `xtc_recv_match_ex` and an `out_info` (any other receive closes it), maps it and closes it.
+  The name in IsoPartReq, and the unlink-after-create dance, are gone; a restart's renew sends
+  the new object's fd the same way.
+- Why: report 27 (fd passing) shipped in libxtc 2.5. The named objects lived from create to the
+  child's open, so a server killed in that window left one (the start-up sweep covered Linux).
+- Test: e2e_isolate_engine checks `/proc/<child>/maps` names `/memfd:davros-iso`, not
+  `/dev/shm/davros-iso-*` (4 cases); the previous isolate.c fails all 4.
+- Not changed: `xtc_slab` `SHARED_MEMORY` (the ROADMAP's other option) opens by name, which is
+  what this removes; the sweep stays for objects an older server left.
+
 ### 2026-12-03: the SIMD pool turns on xtc_par's contended window (wip/w8-xtc8c, report 33)
 
 - What: `threadpool_create_ex` sets `xtc_par_opts_t.contended_ns` to 1 s (`TP_CONTENDED_MS`;

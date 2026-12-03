@@ -28,6 +28,11 @@
  * the next step runs on the new child with empty KV. The engine restarts
  * (the relay kills it), which empties its slots to match.
  */
+/* memfd_create (the step buffers) is declared by glibc only under
+ * _GNU_SOURCE, which must come before the first system header. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "backend/isolate.h"
 
 #include "core/gguf_loader.h"
@@ -223,69 +228,69 @@ static size_t iso_shm_layout(IsoShm *s, int max_rows, int dim, int vocab) {
     return off;
 }
 
-/* A POSIX shared-memory object both processes map. The child is already
- * running when a part is created, and the xproc channel passes no fds
- * (libxtc gap G2), so the child opens it by name. A name lives only until
- * that child has the object mapped: the child unlinks it right after it
- * opens it, and the parent once the child's create has answered (the
- * child may have died before it opened it). The next child gets a new
- * object under a new name (iso_shm_renew). So nothing stays in /dev/shm
- * when the server dies, whichever way. */
+/* A shared-memory object both processes map, with no name: its fd goes to
+ * the child with the part's create request (xtc_xproc_send_fd, libxtc
+ * 2.5), so nothing is ever left in /dev/shm, whichever way the server
+ * dies. Linux: a memfd; FreeBSD: SHM_ANON; elsewhere a POSIX object
+ * unlinked the moment it is made. The next child gets a new object
+ * (iso_shm_renew). */
 
-/* A new object of `bytes` under a fresh name (into name); its fd, or -1. */
-static int iso_shm_open_new(size_t bytes, char *name, size_t name_cap) {
+/* A new object of `bytes`: its fd (close-on-exec), or -1. */
+static int iso_shm_fd_new(size_t bytes) {
+#if defined(__linux__)
+    int fd = memfd_create("davros-iso", MFD_CLOEXEC);
+#elif defined(__FreeBSD__)
+    int fd = shm_open(SHM_ANON, O_RDWR | O_CLOEXEC, 0600);
+#else
     static atomic_int seq;
-    snprintf(name, name_cap, "/davros-iso-%ld-%d", (long)getpid(), atomic_fetch_add(&seq, 1));
+    char name[64];
+    snprintf(name, sizeof(name), "/davros-iso-%ld-%d", (long)getpid(), atomic_fetch_add(&seq, 1));
     int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
-    if (fd < 0) {
-        name[0] = '\0';
-        return -1;
-    }
+    if (fd >= 0) (void)shm_unlink(name);
+    if (fd >= 0) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+    if (fd < 0) return -1;
     if (ftruncate(fd, (off_t)bytes) != 0) {
         close(fd);
-        shm_unlink(name);
-        name[0] = '\0';
         return -1;
     }
     return fd;
 }
 
-static int iso_shm_create(IsoShm *s, size_t bytes, char *name, size_t name_cap) {
-    int fd = iso_shm_open_new(bytes, name, name_cap);
+/* Maps a new object of `bytes` into s. Returns its fd, for the child's
+ * create request (the caller closes it once sent), or -1. */
+static int iso_shm_create(IsoShm *s, size_t bytes) {
+    int fd = iso_shm_fd_new(bytes);
     if (fd < 0) return -1;
     void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
     if (p == MAP_FAILED) {
-        shm_unlink(name);
-        name[0] = '\0';
+        close(fd);
         return -1;
     }
     s->base = p;
     s->bytes = bytes;
-    return 0;
+    return fd;
 }
 
-/* For the next child: a new object under a new name, holding what s's
- * old one held, mapped where the old one was (MAP_FIXED swaps the pages in
- * one step), so every view into s->base stays valid and reads the same.
- * The copy matters for the output: the batch core may still be reading
- * the last step's logits when a restart gets here; and for the inputs a
- * step wrote just before the death, which the new child then runs. NB:
- * hold g_iso.shm_mu, which px_begin holds while it writes the inputs. */
-static int iso_shm_renew(IsoShm *s, char *name, size_t name_cap) {
-    int fd = iso_shm_open_new(s->bytes, name, name_cap);
+/* For the next child: a new object holding what s's old one held, mapped
+ * where the old one was (MAP_FIXED swaps the pages in one step), so every
+ * view into s->base stays valid and reads the same. The copy matters for
+ * the output: the batch core may still be reading the last step's logits
+ * when a restart gets here; and for the inputs a step wrote just before
+ * the death, which the new child then runs. Returns the new object's fd
+ * (the caller closes it once sent), or -1. NB: hold g_iso.shm_mu, which
+ * px_begin holds while it writes the inputs. */
+static int iso_shm_renew(IsoShm *s) {
+    int fd = iso_shm_fd_new(s->bytes);
     if (fd < 0) return -1;
     void *tmp = mmap(NULL, s->bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (tmp == MAP_FAILED) {
         close(fd);
-        shm_unlink(name);
-        name[0] = '\0';
         return -1;
     }
     memcpy(tmp, s->base, s->bytes);
     munmap(tmp, s->bytes);
     void *p = mmap(s->base, s->bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
-    close(fd);
     if (p == MAP_FAILED) {
         /* The same fd mapped a moment ago; if it fails now, what is left
          * at s->base is unknown, and the batch core reads it. */
@@ -293,16 +298,13 @@ static int iso_shm_renew(IsoShm *s, char *name, size_t name_cap) {
         davros_log_flush();
         _exit(70);
     }
-    return 0;
+    return fd;
 }
 
-/* The child's side: maps the object and unlinks its name. */
-static int iso_shm_attach(IsoShm *s, const char *name, size_t bytes) {
-    int fd = shm_open(name, O_RDWR, 0600);
+/* The child's side: maps the object the create request carried. */
+static int iso_shm_attach(IsoShm *s, int fd, size_t bytes) {
     if (fd < 0) return -1;
-    (void)shm_unlink(name);
     void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
     if (p == MAP_FAILED) return -1;
     s->base = p;
     s->bytes = bytes;
@@ -314,10 +316,10 @@ static void iso_shm_free(IsoShm *s) {
     memset(s, 0, sizeof(*s));
 }
 
-/* Removes the objects a server killed between a create and its child's
- * open left behind: /davros-iso-<pid>-<n> whose pid is gone. Only where
- * shared memory is a directory (Linux /dev/shm); elsewhere nothing lists
- * the objects. */
+/* Removes the objects a server of an earlier davros (which named them
+ * until the child had mapped them) left behind when it was killed between
+ * a create and its child's open: /davros-iso-<pid>-<n> whose pid is gone.
+ * Only where shared memory is a directory (Linux /dev/shm). */
 static void iso_shm_sweep(void) {
     DIR *dir = opendir("/dev/shm");
     if (!dir) return;
@@ -360,12 +362,12 @@ static const char *iso_text(const void *msg, size_t n, char *out, size_t cap) {
 }
 
 /* A part's create request: the spec (minus the MoEConfig pointer, which
- * the child has from its own load), and the shared mapping's name. */
+ * the child has from its own load), and the shared mapping's size (its fd
+ * travels with the request). */
 typedef struct {
     int32_t l0, l1, n_slots, max_seq, max_rows, has_mc;
     /* The parent's Config at create: device_setup may change them. */
     int32_t seq_len, rope_layout;
-    char    shm_name[64];
     int64_t shm_bytes;
 } IsoPartReq;
 
@@ -393,6 +395,7 @@ typedef struct {
     xtc_notify_t       *go, *done;
     const void         *req;               /* the request, while the thread has it */
     size_t              req_n;
+    int                 req_fd;            /* the fd it carried (-1: none); the thread owns it */
     char                reply[sizeof(IsoHdr) + ISO_LIST_MAX];
     size_t              reply_n;
 } IsoChild;
@@ -477,7 +480,11 @@ static void child_part_create(IsoChild *c, const IsoHdr *req, const IsoPartReq *
         return;
     }
     IsoShm *s = &c->shm[h];
-    if (iso_shm_attach(s, pr->shm_name, (size_t)pr->shm_bytes) != 0) {
+    const int fd = c->req_fd;
+    c->req_fd = -1;
+    const int mapped = iso_shm_attach(s, fd, (size_t)pr->shm_bytes);
+    if (fd >= 0) close(fd);   /* the mapping keeps the object */
+    if (mapped != 0) {
         child_reply(c, req, -1, NULL, 0, "cannot map the step buffers");
         return;
     }
@@ -568,7 +575,6 @@ static void child_handle(IsoChild *c, const void *msg, size_t n) {
         {
             IsoPartReq pr;
             memcpy(&pr, (const char *)msg + sizeof(req), sizeof(pr));
-            pr.shm_name[sizeof(pr.shm_name) - 1] = '\0';
             child_part_create(c, &req, &pr);
         }
         break;
@@ -641,6 +647,7 @@ static void child_wait_done(IsoChild *c) {
 static void child_root(void *arg) {
     static IsoChild c;
     if (!arg) return;
+    c.req_fd = -1;
     memcpy(&c.spawn, arg, sizeof(c.spawn));
     c.spawn.model_path[sizeof(c.spawn.model_path) - 1] = '\0';
     c.spawn.module[sizeof(c.spawn.module) - 1] = '\0';
@@ -655,8 +662,15 @@ static void child_root(void *arg) {
     for (;;) {
         void *m = NULL;
         size_t n = 0;
-        if (xtc_recv(&m, &n, -1) != XTC_OK) continue;
-        if (xtc_app_is_shutdown_msg(m, n)) { xtc_free(m); break; }
+        /* Through out_info, so the fd a part's create request carries is
+         * ours (taken any other way, libxtc closes it). */
+        xtc_msg_info_t info = XTC_MSG_INFO_INIT;
+        if (xtc_recv_match_ex(0, NULL, NULL, &m, &n, &info, -1) != XTC_OK) continue;
+        if (xtc_app_is_shutdown_msg(m, n)) {
+            if (info.fd >= 0) close(info.fd);
+            xtc_free(m);
+            break;
+        }
         IsoHdr rq;
         int drop = 0;
         if (n >= sizeof(rq)) {
@@ -665,8 +679,11 @@ static void child_root(void *arg) {
         }
         c.req = m;
         c.req_n = n;
+        c.req_fd = info.fd;
         (void)xtc_notify_signal(c.go);
         child_wait_done(&c);
+        if (c.req_fd >= 0) close(c.req_fd);   /* a request that did not use it */
+        c.req_fd = -1;
         xtc_free(m);
         if (drop) continue;   /* test only: the reply is lost */
         if (xtc_xproc_parent_send(c.reply, c.reply_n) != XTC_OK) break;   /* the parent is gone */
@@ -773,7 +790,8 @@ static void relay_unpublish(void) {
  * or the child's death), from any thread but the relay's loop. Returns
  * the reply (the caller frees it with free(); its frame is ->data), or
  * NULL when there is no child, the child died, or it did not answer. */
-static void *iso_call(IsoHdr *h, const void *payload, size_t n, int64_t wait_ns, size_t *reply_n) {
+static void *iso_call(IsoHdr *h, const void *payload, size_t n, int fd, int64_t wait_ns,
+                      size_t *reply_n) {
     IsoCall *c = &g_iso.call;
     /* Between a death and the next child's set-up (a fraction of a second
      * for the model load and the replay, plus the restart backoff) the
@@ -808,7 +826,9 @@ static void *iso_call(IsoHdr *h, const void *payload, size_t n, int64_t wait_ns,
         h->seq = atomic_fetch_add(&c->seq, 1) + 1;
         char buf[sizeof(IsoHdr) + sizeof(IsoPartReq) + 64];
         size_t len = iso_frame(buf, sizeof(buf), h, payload, n);
-        if (xtc_xproc_send(child, buf, len) == XTC_OK) {
+        const int sent = fd >= 0 ? xtc_xproc_send_fd(child, buf, len, fd)
+                                 : xtc_xproc_send(child, buf, len);
+        if (sent == XTC_OK) {
             int64_t end = wait_ns < 0 ? 0 : xtc_clock_mono() + wait_ns;
             for (;;) {
                 int64_t left = wait_ns < 0 ? -1 : end - xtc_clock_mono();
@@ -857,7 +877,7 @@ static int iso_simple(uint32_t op, int handle, const int64_t *val, int n_val, Is
     h->handle = handle;
     for (int i = 0; i < n_val; i++) h->val[i] = val[i];
     size_t rn = 0;
-    void *r = iso_call(h, NULL, 0, ISO_SETUP_WAIT_NS, &rn);
+    void *r = iso_call(h, NULL, 0, -1, ISO_SETUP_WAIT_NS, &rn);
     return iso_result(r, rn, h, err, cap);
 }
 
@@ -905,12 +925,14 @@ static int relay_wait_hello(char *err, size_t cap) {
 
 /* A request from the relay itself, on its fiber (the replay after a
  * restart): send, then take the reply from the mailbox. */
-static int relay_request(xtc_xproc_t *child, IsoHdr *h, const void *payload, size_t n, char *err,
-                         size_t cap) {
+static int relay_request(xtc_xproc_t *child, IsoHdr *h, const void *payload, size_t n, int fd,
+                         char *err, size_t cap) {
     char buf[sizeof(IsoHdr) + sizeof(IsoPartReq) + 64];
     h->seq = atomic_fetch_add(&g_iso.call.seq, 1) + 1;
     size_t len = iso_frame(buf, sizeof(buf), h, payload, n);
-    if (xtc_xproc_send(child, buf, len) != XTC_OK) return -1;
+    const int sent = fd >= 0 ? xtc_xproc_send_fd(child, buf, len, fd)
+                             : xtc_xproc_send(child, buf, len);
+    if (sent != XTC_OK) return -1;
     for (;;) {
         void *m = NULL;
         size_t mn = 0;
@@ -943,7 +965,7 @@ static int relay_replay(xtc_xproc_t *child) {
         h.op = ISO_OPEN;
         h.handle = d;
         h.val[0] = g_iso.dev[d].index;
-        rc = relay_request(child, &h, NULL, 0, err, sizeof(err));
+        rc = relay_request(child, &h, NULL, 0, -1, err, sizeof(err));
     }
     for (int p = 0; rc == 0 && p < ISO_MAX_PARTS; p++) {
         DvPart *pt = &g_iso.part[p];
@@ -954,22 +976,21 @@ static int relay_replay(xtc_xproc_t *child) {
         h.handle = p;
         h.val[0] = pt->dev;
         pthread_mutex_lock(&g_iso.shm_mu);
-        int sr = iso_shm_renew(&pt->shm, pt->req.shm_name, sizeof(pt->req.shm_name));
+        int fd = iso_shm_renew(&pt->shm);
         pthread_mutex_unlock(&g_iso.shm_mu);
-        if (sr != 0) {
-            snprintf(err, sizeof(err), "cannot create the step buffers again (shm_open)");
+        if (fd < 0) {
+            snprintf(err, sizeof(err), "cannot create the step buffers again");
             rc = -1;
             break;
         }
-        rc = relay_request(child, &h, &pt->req, sizeof(pt->req), err, sizeof(err));
-        (void)shm_unlink(pt->req.shm_name);   /* the child has it mapped, or never will */
-        pt->req.shm_name[0] = '\0';
+        rc = relay_request(child, &h, &pt->req, sizeof(pt->req), fd, err, sizeof(err));
+        close(fd);   /* the child has its own, mapped, or never will */
         if (rc == 0 && pt->attn != DV_ATTN_HEAD) {
             memset(&h, 0, sizeof(h));
             h.op = ISO_SET_ATTN;
             h.handle = p;
             h.val[0] = pt->attn;
-            rc = relay_request(child, &h, NULL, 0, err, sizeof(err));
+            rc = relay_request(child, &h, NULL, 0, -1, err, sizeof(err));
         }
     }
     pthread_mutex_unlock(&g_iso.table_mu);
@@ -1179,14 +1200,14 @@ static size_t px_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, const Mo
 
 /* Creates the part on the current child; the part's request and mapping
  * stay in the parent, for the next child. */
-static int px_part_send(DvPart *p, char *err, size_t err_cap) {
+static int px_part_send(DvPart *p, int shm_fd, char *err, size_t err_cap) {
     IsoHdr h;
     memset(&h, 0, sizeof(h));
     h.op = ISO_PART_CREATE;
     h.handle = p->handle;
     h.val[0] = p->dev;
     size_t rn = 0;
-    void *r = iso_call(&h, &p->req, sizeof(p->req), ISO_SETUP_WAIT_NS, &rn);
+    void *r = iso_call(&h, &p->req, sizeof(p->req), shm_fd, ISO_SETUP_WAIT_NS, &rn);
     char text[ISO_ERR_MAX] = "";
     if (iso_result(r, rn, &h, text, sizeof(text)) != 0) {
         set_err(err, err_cap, text);
@@ -1240,20 +1261,20 @@ static DvPart *px_part_create(DvDevice *d, const Config *cfg, const TransformerW
     p->dev = d->handle;
     IsoPartReq *pr = &p->req;
     *pr = (IsoPartReq){ spec->l0, spec->l1, spec->n_slots, spec->max_seq, spec->max_rows,
-                        spec->mc != NULL, cfg->seq_len, cfg->rope_layout, "", 0 };
+                        spec->mc != NULL, cfg->seq_len, cfg->rope_layout, 0 };
     size_t bytes = iso_shm_layout(&p->shm, spec->max_rows, cfg->dim, cfg->vocab_size);
-    if (iso_shm_create(&p->shm, bytes, pr->shm_name, sizeof(pr->shm_name)) != 0) {
+    const int shm_fd = iso_shm_create(&p->shm, bytes);
+    if (shm_fd < 0) {
         p->used = 0;
-        set_err(err, err_cap, "cannot create the step buffers (shm_open)");
+        set_err(err, err_cap, "cannot create the step buffers");
         return NULL;
     }
     (void)iso_shm_layout(&p->shm, spec->max_rows, cfg->dim, cfg->vocab_size);
     pr->shm_bytes = (int64_t)bytes;
     p->last = spec->l1 == cfg->n_layers;
     p->n_rows = 0;
-    int rc = px_part_send(p, err, err_cap);
-    (void)shm_unlink(pr->shm_name);   /* the child has it mapped, or never will */
-    pr->shm_name[0] = '\0';
+    int rc = px_part_send(p, shm_fd, err, err_cap);
+    close(shm_fd);   /* the child has its own, mapped, or never will */
     if (rc == 0 && px_same_rows_copy(p) != 0) {
         set_err(err, err_cap, "--isolate-engine: out of memory");
         IsoHdr fh;
@@ -1354,7 +1375,7 @@ static int px_begin(DvPart *p, const DvStep *s, int *fence_fd) {
     size_t rn = 0;
     /* --step-timeout 0 (no step limit) waits for ever, as a step without
      * the flag does. */
-    void *r = iso_call(&h, NULL, 0, g_iso.step_wait_ns, &rn);
+    void *r = iso_call(&h, NULL, 0, -1, g_iso.step_wait_ns, &rn);
     if (!r && atomic_load(&g_iso.child) && !atomic_load(&g_iso.call.dead))
         px_kill_failed_child("no reply to a step within --step-timeout and the slack");
     int rc = iso_result(r, rn, &h, NULL, 0);
