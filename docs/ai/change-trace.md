@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-03: the GPU's hot-expert cache for the MoE split (wip/w8-place, ROADMAP 5.4, row 5-17)
+
+- What: `--moe-cache-mib N|auto` (default 0) gives the Vulkan MoE split a cache of each host layer's
+  most picked experts in VRAM: the host routes every row and skips the cached picks
+  (`moe_ffn_forward_rows_partial`, `DvHostFfn.run_partial` and `cache_bytes`, backend ABI 15
+  provisional in `DV_ABI_HOST_FFN_CACHE`), the next segment adds them on the GPU from slots refilled
+  only at a step's start (`vk_model.c cache_*`); moe_sort and moe_combine tolerate unused picks.
+  Sized after the full context's KV (`placement_cache_bytes`).
+- Why: llama.cpp's `--moe-cache-mib`; on a 256-token Qwen3-30B-A3B run the 8 hottest of 128 experts
+  a layer take 36% of its picks, about 5-6x what the same VRAM serves as whole expert layers.
+- Not measured: serving speed with the cache against without; at c1 it waits on a small-row expert
+  kernel on the GPU (moe_mm is latency-bound at a few rows; passed to the Vulkan stream).
+- Verified: test_backend_split 118/118 (UHD 630 and RTX), e2e_moe_split: next-token
+  log-probabilities against the uncached split 0.031 (UHD, TinyMixtral), 0.067 (RTX, TinyMixtral),
+  0.107 (RTX, Qwen3-30B-A3B, 2044 MiB cache), bound 0.25; greedy text equal on 8/8, 4/8, 2/8.
+
 ### 2026-12-03: placement rows 5-21, 3-28, 5-16 (wip/w8-place, ROADMAP 5.4, 3.18)
 
 - What: `--override-tensor`/`-ot` (llama.cpp's) moves chosen MoE layers' routed experts to the CPU
