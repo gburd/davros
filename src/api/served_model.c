@@ -186,7 +186,9 @@ static void *served_model_load(void *ud, const char *path, size_t *bytes, char *
     sh->capacity = slots;
     sh->reg_name = m->reg_name;
     /* The weights' files: a GGUF, or every shard of an HF directory. */
-    *bytes = m->lm.src_bytes + (size_t)kv * (size_t)prompt_store_bytes_per_token(cfg);
+    /* The KV at the bytes per position the core's KV takes (MLA, Qwen3.5 and
+     * --kv-type rows each their own). */
+    *bytes = m->lm.src_bytes + (size_t)kv * (size_t)kv_strategy_bytes_per_token(cfg, mc);
     m->bytes = *bytes;
     return m;
 }
