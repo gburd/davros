@@ -183,6 +183,13 @@ const char *cu_tp_supported(const Config *cfg, const TransformerWeights *w, cons
 CuTp *cu_tp_create(CuDev *const *d, int n, const Config *cfg, const TransformerWeights *w,
                    const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq, int max_rows,
                    char *err, size_t err_cap);
+/* The NCCL version a group's all-reduce runs on (e.g. 22809), or 0 when it
+ * runs through mapped host memory (no libnccl.so.2, DAVROS_NCCL=0, ranks
+ * sharing a device). */
+int cu_tp_nccl(const CuTp *g);
+/* same_kernel_rows of the group: the least of its ranks', and under NCCL
+ * above 2 ranks the step's own rows (cu_nccl_same_kernel_rows). */
+int cu_tp_same_kernel_rows(CuTp *g, int rows);
 void cu_tp_free(CuTp *g);
 /* cu_model_device_lost for a group: any rank's device. */
 int cu_tp_device_lost(CuTp *g);
@@ -199,6 +206,9 @@ size_t cu_tp_device_bytes(const CuTp *g, int rank);
  * after budget_s seconds (steps and graphs recorded after the call). A
  * failed step resets the group's sync state, so the step after it runs. */
 void cu_tp_test_fault(CuTp *g, int rank, double budget_s);
+/* Tests: rank's next step starts late_s seconds late on its stream, as a
+ * slow but healthy rank's would (-1: none). */
+void cu_tp_test_slow(CuTp *g, int rank, double late_s);
 /* Tests: 1 when every rank's residual rows x[0..rows) after the last step
  * hold rank 0's bits (the all-reduce's promise), else 0. */
 int cu_tp_test_same_x(CuTp *g, int rows);

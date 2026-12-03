@@ -9,6 +9,7 @@
 #include "core/gguf_reader.h"
 #include "cuda/cu_compat.h"
 #include "cuda/cu_kernels.h"
+#include "cuda/cu_nccl.h"
 #include "quant/rht.h"
 #include "quant/trellis.h"
 
@@ -108,6 +109,7 @@ struct CuDev {
         struct CuDev *d;
         cudaEvent_t   ev;            /* the waited step's end event */
         unsigned      seq;           /* its wseq */
+        CuTp         *tp;            /* NCCL's group, whose stall fails the wait (NULL: none) */
     } wait;
 };
 
@@ -171,13 +173,24 @@ static void wait_clock_now(struct timespec *ts) {
 #endif
 }
 
+/* wait_clock_now in nanoseconds. */
+static long long mono_ns(void) {
+    struct timespec t;
+    wait_clock_now(&t);
+    return (long long)t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+static int tp_nccl_overdue(CuTp *g);
+
 /* The host's wait for one step (a DvWaitFn, through DvHost.wait_offload;
  * arg is its CuWait, filled at arm): at most timeout_ns (-1: no limit) for
  * its host function, then its end event's status. 0 done, 1 not yet, -1
- * failed. It reads only what arm_wait captured and the counter, so a begin
- * on the device meanwhile does not change what it waits for. A host
- * function is not called once the context has failed, so a wait that
- * times out asks the event too: an error ends the wait at once. */
+ * failed. It reads only what arm_wait captured, the counter and, under
+ * NCCL, the group's ranks, so a begin on the device meanwhile does not
+ * change what it waits for. A host function is not called once the
+ * context has failed, so a wait that times out asks the event too: an
+ * error ends the wait at once, as does an NCCL step tp_nccl_overdue gives
+ * up on. */
 static int step_wait(void *arg, int64_t timeout_ns) {
     const struct CuWait *w = (const struct CuWait *)arg;
     CuDev *d = w->d;
@@ -199,6 +212,7 @@ static int step_wait(void *arg, int64_t timeout_ns) {
     cudaSetDevice(d->index);
     cudaError_t q = cudaEventQuery(w->ev);
     if (q == cudaSuccess) return 0;
+    if (!done && q == cudaErrorNotReady && w->tp && tp_nccl_overdue(w->tp)) return -1;
     return !done && q == cudaErrorNotReady ? 1 : -1;
 }
 
@@ -362,9 +376,10 @@ void cu_dev_busy(const CuDev *d, unsigned long long *busy_ns, unsigned long long
 }
 
 /* Queues the step's host function after its end event and offers the host
- * its wait (DvHost.wait_offload): 0, or -1 when the function could not be
+ * its wait (DvHost.wait_offload), which fails when tp (NCCL's group, NULL
+ * for none) gives the step up: 0, or -1 when the function could not be
  * queued (end then synchronizes on the event). */
-static int arm_wait(CuDev *d) {
+static int arm_wait(CuDev *d, CuTp *tp) {
     /* After the graph launch or the recorded kernels and the end event,
      * never inside a capture: a captured host function would become a host
      * node that runs again on every replay. */
@@ -381,7 +396,7 @@ static int arm_wait(CuDev *d) {
     }
     /* The slot is the device's own: one step in flight, and the host's
      * wait for it returns before end, which comes before the next begin. */
-    d->wait = (struct CuWait){ d, d->ev_end[d->cur], d->wseq };
+    d->wait = (struct CuWait){ d, d->ev_end[d->cur], d->wseq, tp };
     if (g_host && g_host->wait_offload) (void)g_host->wait_offload(step_wait, &d->wait);
     return 0;
 }
@@ -529,6 +544,9 @@ struct CuModel {
     int *tp_err;              /* device: a wait ran past its budget */
     int *tp_err_h;            /* pinned twin of tp_err, copied out at the step's end */
     long long tp_budget;      /* nanoseconds a wait may spin (30 s) */
+    /* The group's NCCL communicators (cu_tp_create; NULL: the mapped-host
+     * all-reduce): tp_out sums tp_part over the ranks there, in place. */
+    CuNcclGroup *tp_nccl;
 };
 
 static int head_width(const Config *cfg, const MoEConfig *mc) {
@@ -1979,9 +1997,16 @@ static void tp_out(CuModel *m, const CuW *wt, const float *in, int n) {
         return;
     }
     mm(m, wt, in, m->tp_part, n, 0);
+    const size_t count = (size_t)n * (size_t)m->dim;
+    if (m->tp_nccl) {
+        /* NCCL's sum is one result every rank gets, so the ranks stay in
+         * step; its order is NCCL's, not rank order. */
+        CHK(cu_nccl_allreduce(m->tp_nccl, m->tp_rank, m->tp_part, count, (void *)m->dev->stream));
+        CHK(cu_add_bias((void *)m->dev->stream, m->x, m->tp_part, 1, (int)count));
+        return;
+    }
     CHK(cu_tp_allreduce((void *)m->dev->stream, m->x, m->tp_part, m->tp_hbuf, m->tp_flags,
-                        m->tp_counter, m->tp_err, m->tp_rank, m->tp_n, (size_t)n * (size_t)m->dim,
-                        m->tp_budget));
+                        m->tp_counter, m->tp_err, m->tp_rank, m->tp_n, count, m->tp_budget));
 }
 
 /* A step's pieces, queued on m's stream: the meta copy in (record_in),
@@ -2382,7 +2407,7 @@ int cu_model_begin(CuModel *m, const DvStep *st, int *fence_fd) {
     }
     m->pending = 1;
     m->pending_n = m->last ? nw : n;
-    (void)arm_wait(m->dev);   /* not armed: end waits itself */
+    (void)arm_wait(m->dev, NULL);   /* not armed: end waits itself */
     return 0;
 }
 
@@ -2407,12 +2432,19 @@ float *cu_model_end(CuModel *m) {
 
 struct CuTp {
     int       n;
+    CuNcclGroup *nccl;             /* NULL: the all-reduce through mapped host memory */
     CuModel  *rank[CU_TP_MAX];
     CuDev    *dev[CU_TP_MAX];
     void     *hbuf_h, *flags_h;    /* host-mapped, portable: every rank's device maps them */
     size_t    flags_bytes;
-    cudaEvent_t done[CU_TP_MAX];   /* rank r's step end (r > 0), rank 0's stream waits on it */
+    cudaEvent_t done[CU_TP_MAX];   /* rank r's own step end; rank 0's stream waits on r > 0's */
     int       drop;                /* tests: the rank whose next step queues nothing, -1 none */
+    int       slow;                /* tests: the rank whose next step starts late, -1 none */
+    long long slow_ns;             /* tests: how late */
+    /* Under NCCL: mono_ns() a rank was first seen past the step in flight
+     * (0: not yet), for tp_nccl_overdue. */
+    atomic_llong left_ns;
+    int       armed;               /* the step's host function is queued (arm_wait) */
 };
 
 /* After a failed step: every rank's stream drained (a wait past its
@@ -2447,6 +2479,7 @@ void cu_tp_free(CuTp *g) {
     }
     cudaFreeHost(g->hbuf_h);
     cudaFreeHost(g->flags_h);
+    cu_nccl_group_free(g->nccl);
     free(g);
 }
 
@@ -2511,6 +2544,24 @@ CuTp *cu_tp_create(CuDev *const *d, int n, const Config *cfg, const TransformerW
     memset(g->flags_h, 0, fb);
     g->flags_bytes = fb;
     g->drop = -1;
+    g->slow = -1;
+    /* NCCL where it loads (cuda/cu_nccl.h): the mapped buffers stay for
+     * the fallback and the tests. */
+    int idx[CU_TP_MAX], distinct = 1;
+    for (int r = 0; r < n; r++) {
+        idx[r] = d[r]->index;
+        for (int q = 0; q < r; q++) distinct &= idx[q] != idx[r];
+    }
+    /* NCCL takes one rank a device: ranks sharing one (the tests) keep
+     * the mapped-host all-reduce. */
+    const char *nwhy = distinct ? NULL : "two ranks on one device";
+    if (distinct) g->nccl = cu_nccl_group_create(idx, n, &nwhy);
+    if (g->nccl)
+        fprintf(stderr, CU_TAG " tensor parallel over %d GPUs: the all-reduce through NCCL %d\n",
+                n, cu_nccl_version(g->nccl));
+    else
+        fprintf(stderr, CU_TAG " tensor parallel over %d GPUs: the all-reduce through mapped "
+                "host memory (NCCL: %s)\n", n, nwhy ? nwhy : "off, DAVROS_NCCL=0");
     /* Step 2: each rank on its device, with its device's view of them. */
     for (int r = 0; r < n; r++) {
         g->dev[r] = d[r];
@@ -2519,8 +2570,7 @@ CuTp *cu_tp_create(CuDev *const *d, int n, const Config *cfg, const TransformerW
         if (cu_tp_kernels_load() != 0 ||
             cudaHostGetDevicePointer((void **)&tr.hbuf, g->hbuf_h, 0) != cudaSuccess ||
             cudaHostGetDevicePointer((void **)&tr.flags, g->flags_h, 0) != cudaSuccess ||
-            (r > 0 &&
-             cudaEventCreateWithFlags(&g->done[r], cudaEventDisableTiming) != cudaSuccess)) {
+            cudaEventCreateWithFlags(&g->done[r], cudaEventDisableTiming) != cudaSuccess) {
             if (err && err_cap)
                 snprintf(err, err_cap, "%s cannot map the all-reduce buffers", d[r]->name);
             cu_tp_free(g);
@@ -2532,8 +2582,102 @@ CuTp *cu_tp_create(CuDev *const *d, int n, const Config *cfg, const TransformerW
             cu_tp_free(g);
             return NULL;
         }
+        g->rank[r]->tp_nccl = g->nccl;
+    }
+    /* A first all-reduce of every rank together (an NCCL group), so the
+     * steps' calls, one rank after another, never start a connection. */
+    if (g->nccl) {
+        float *buf[CU_TP_MAX];
+        void *st[CU_TP_MAX];
+        for (int r = 0; r < n; r++) {
+            buf[r] = g->rank[r]->tp_part;
+            st[r] = (void *)g->rank[r]->dev->stream;
+        }
+        int ok = cu_nccl_allreduce_all(g->nccl, buf, 16, st) == 0;
+        for (int r = 0; r < n; r++) {
+            cudaSetDevice(d[r]->index);
+            ok &= cudaStreamSynchronize(d[r]->stream) == cudaSuccess;
+        }
+        if (!ok) {
+            fprintf(stderr, CU_TAG " NCCL's first all-reduce failed; the mapped-host one\n");
+            for (int r = 0; r < n; r++) g->rank[r]->tp_nccl = NULL;
+            cu_nccl_group_free(g->nccl);
+            g->nccl = NULL;
+        }
     }
     return g;
+}
+
+/* NCCL's collectives have no budget: a rank whose step never queued, or
+ * that faulted, leaves the others' NCCL kernels spinning, and end's
+ * synchronize would never return (review F2). A healthy step's ranks leave
+ * it together, at the last all-reduce, give or take the head's slice and
+ * the copy out. So the step is given up once some rank has left it (its
+ * done event completed, or failed) and rank 0's end is still not done
+ * tp_budget (30 s) later: the mapped path's budget for one sync point,
+ * applied to the group's end, which never bounds a long step (review
+ * w8-place-3, F15). A rank that hangs inside a kernel holds every rank in
+ * the step and trips nothing here; the server's --step-timeout bounds
+ * that. Called from the host's wait (step_wait) and from end. */
+static int tp_nccl_overdue(CuTp *g) {
+    const long long now = mono_ns();
+    long long t = atomic_load(&g->left_ns);
+    for (int r = 0; t == 0 && r < g->n; r++) {
+        cudaSetDevice(g->rank[r]->dev->index);
+        if (cudaEventQuery(g->done[r]) != cudaErrorNotReady) t = now;
+    }
+    if (t == 0) return 0;
+    long long none = 0;
+    if (!atomic_compare_exchange_strong(&g->left_ns, &none, t)) t = none;
+    return now - t > g->rank[0]->tp_budget;
+}
+
+/* End's wait for rank 0's end (queued after every rank's) under NCCL: 1
+ * when tp_nccl_overdue gave the step up first. */
+static int tp_nccl_stalled(CuTp *g) {
+    CuDev *d = g->rank[0]->dev;
+    /* Armed, the wait sleeps on the step's host function; else on a seq
+     * never reached, asking the event after each 1 ms slice. */
+    struct CuWait w = { d, d->ev_end[d->cur], g->armed ? d->wait.seq : d->wseq + 1, NULL };
+    const int64_t slice = g->armed ? 100000000LL : 1000000LL;
+    for (;;) {
+        /* 0 done, -1 an error (collect() reports it), 1 not yet. */
+        if (step_wait(&w, slice) != 1) return 0;
+        if (tp_nccl_overdue(g)) return 1;
+    }
+}
+
+/* After tp_nccl_stalled: aborts every rank's communicator, so the spinning
+ * NCCL kernels quit, and turns the group over to the mapped-host
+ * all-reduce for good (its steps recapture graphs without NCCL). The
+ * graphs holding the captured all-reduces go first: NCCL's reclaim waits
+ * for them. */
+static void tp_drop_nccl(CuTp *g) {
+    fprintf(stderr, CU_TAG " tensor-parallel step: the group did not finish within %.0f s of "
+            "a rank leaving the step under NCCL (a rank failed or never queued); aborting NCCL, "
+            "the step fails and the group continues through mapped host memory\n",
+            (double)g->rank[0]->tp_budget / 1e9);
+    for (int r = 0; r < g->n; r++) {
+        CuModel *m = g->rank[r];
+        cudaSetDevice(m->dev->index);
+        for (int i = 0; i < CU_GRAPH_CACHE; i++) {
+            if (m->graph[i].exec) cudaGraphExecDestroy(m->graph[i].exec);
+            m->graph[i].exec = NULL;
+        }
+        m->tp_nccl = NULL;
+    }
+    if (cu_nccl_abort(g->nccl) != 0)
+        fprintf(stderr, CU_TAG " ncclCommAbort failed on a rank\n");
+    cu_nccl_group_free(g->nccl);
+    g->nccl = NULL;
+}
+
+/* Tests (cu_tp_test_slow): holds a rank's stream before its step, as a
+ * slow but healthy rank would. A host function blocks its stream only;
+ * it spins on the clock (test-only, and portable to the Windows build). */
+static void CUDART_CB tp_test_late(void *arg) {
+    const long long until = mono_ns() + *(const long long *)arg;
+    while (mono_ns() < until) {}
 }
 
 int cu_tp_begin(CuTp *g, const DvStep *st, int *fence_fd) {
@@ -2571,6 +2715,8 @@ int cu_tp_begin(CuTp *g, const DvStep *st, int *fence_fd) {
         d->chained = d->collected;
         d->collected = 0;
         m->failed = cudaEventRecord(d->ev_start[d->cur], d->stream) != cudaSuccess;
+        if (r == g->slow && cudaLaunchHostFunc(d->stream, tp_test_late, &g->slow_ns) != cudaSuccess)
+            m->failed = 1;
         if (all && r != g->drop && cudaGraphLaunch(gx[r], d->stream) != cudaSuccess) m->failed = 1;
     }
     if (!all) {
@@ -2592,12 +2738,15 @@ int cu_tp_begin(CuTp *g, const DvStep *st, int *fence_fd) {
         }
     }
     g->drop = -1;
-    /* Rank 0's end, the group's fence, after every rank's end. */
+    g->slow = -1;
+    /* Rank 0's end, the group's fence, after every rank's end. Rank 0's
+     * done event comes before its waits: tp_nccl_overdue sees any rank,
+     * rank 0 included, leave the step. */
     for (int r = g->n - 1; r >= 0; r--) {
         CuModel *m = g->rank[r];
         CuDev *d = m->dev;
         cudaSetDevice(d->index);
-        if (r > 0 && cudaEventRecord(g->done[r], d->stream) != cudaSuccess) m->failed = 1;
+        if (cudaEventRecord(g->done[r], d->stream) != cudaSuccess) m->failed = 1;
         for (int k = 1; r == 0 && k < g->n; k++)
             if (cudaStreamWaitEvent(d->stream, g->done[k], 0) != cudaSuccess) m->failed = 1;
         if (cudaEventRecord(d->ev_end[d->cur], d->stream) != cudaSuccess) m->failed = 1;
@@ -2611,7 +2760,8 @@ int cu_tp_begin(CuTp *g, const DvStep *st, int *fence_fd) {
     }
     for (int r = 0; r < g->n; r++) g->rank[r]->pending = 1;
     m0->pending_n = m0->last ? nw : st->n;
-    (void)arm_wait(m0->dev);
+    atomic_store(&g->left_ns, 0);
+    g->armed = arm_wait(m0->dev, g->nccl ? g : NULL) == 0;
     return 0;
 }
 
@@ -2624,6 +2774,12 @@ int cu_tp_device_lost(CuTp *g) {
 float *cu_tp_end(CuTp *g) {
     CuModel *m0 = g ? g->rank[0] : NULL;
     if (!m0 || !m0->pending) return NULL;
+    if (g->nccl && tp_nccl_stalled(g)) {
+        for (int r = 0; r < g->n; r++) g->rank[r]->pending = 0;
+        tp_drop_nccl(g);
+        tp_reset(g);
+        return NULL;
+    }
     int bad = collect(m0->dev) != 0;
     /* Rank 0's end came after every other rank's: their events are done. */
     for (int r = 0; r < g->n; r++) {
@@ -2660,6 +2816,12 @@ void cu_tp_test_fault(CuTp *g, int rank, double budget_s) {
         g->rank[r]->tp_budget = (long long)(budget_s * 1e9);
 }
 
+void cu_tp_test_slow(CuTp *g, int rank, double late_s) {
+    if (!g) return;
+    g->slow = rank;
+    g->slow_ns = (long long)(late_s * 1e9);
+}
+
 int cu_tp_test_same_x(CuTp *g, int rows) {
     if (!g || rows < 1 || rows > g->rank[0]->max_rows) return 0;
     const size_t b = (size_t)rows * (size_t)g->rank[0]->dim * sizeof(float);
@@ -2682,6 +2844,18 @@ size_t cu_tp_device_bytes(const CuTp *g, int rank) {
 }
 
 int cu_tp_ranks(const CuTp *g) { return g ? g->n : 0; }
+
+int cu_tp_nccl(const CuTp *g) { return g && g->nccl ? cu_nccl_version(g->nccl) : 0; }
+
+int cu_tp_same_kernel_rows(CuTp *g, int rows) {
+    if (!g) return rows;
+    int lim = cu_model_same_kernel_rows(g->rank[0], rows);
+    for (int r = 1; r < g->n; r++) {
+        int k = cu_model_same_kernel_rows(g->rank[r], rows);
+        if (k < lim) lim = k;
+    }
+    return g->nccl ? cu_nccl_same_kernel_rows(g->n, rows, lim) : lim;
+}
 
 CuModel *cu_tp_rank(CuTp *g, int rank) {
     return g && rank >= 0 && rank < g->n ? g->rank[rank] : NULL;

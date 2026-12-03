@@ -733,6 +733,20 @@ build/tests/davros-fake%.so: tests/modules/backend_fake_module.c include/backend
 	    -D_POSIX_C_SOURCE=200809L -fPIC -shared -o $@ $< -pthread
 build/tests/test_backend_load: $(FAKE_MODS)
 
+# test_cu_nccl drives cuda/cu_nccl.c (plain C, no CUDA) against stand-in
+# NCCL libraries beside it, without a GPU.
+NCCL_FAKES := $(patsubst %,build/tests/libnccl-fake-%.so,ok old noabort fail)
+build/tests/libnccl-fake-%.so: tests/modules/nccl_fake.c
+	@mkdir -p $(dir $@)
+	$(CC) -std=c99 -Wall -Wextra -DFAKE_NCCL=FAKE_$* -fPIC -shared -o $@ $<
+build/tests/test_cu_nccl: tests/test_cu_nccl.c src/cuda/cu_nccl.c include/cuda/cu_nccl.h \
+                          $(NCCL_FAKES) $(LIB_OBJS) $(XTC_LIB)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS_DEBUG) -MF $@.d -c -o $@.o $<
+	$(CC) $(CFLAGS_DEBUG) -MF $@.nccl.d -c -o $@.nccl.o src/cuda/cu_nccl.c
+	$(CXX) $(filter-out -std=% -MMD -MP,$(CFLAGS_DEBUG)) -o $@ $@.o $@.nccl.o $(LIB_OBJS) \
+	    $(LDFLAGS_XTC) $(LDFLAGS)
+
 # The Vulkan tests drive vk/vk_model directly: with VULKAN=1 they link the
 # module's objects (and libvulkan) instead of loading the module; without
 # it they build from the generic rule and skip.

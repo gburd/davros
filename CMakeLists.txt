@@ -737,6 +737,7 @@ if(DAVROS_CUDA)
     set_target_properties(davros-cuda-kernels PROPERTIES CUDA_VISIBILITY_PRESET hidden
                           POSITION_INDEPENDENT_CODE ON CUDA_STANDARD 17)
     add_library(davros-cuda MODULE src/cuda/cu_backend.c src/cuda/cu_model.c src/cuda/cu_encoder.c
+                src/cuda/cu_nccl.c
                 $<TARGET_OBJECTS:davros-cuda-kernels>)
     # davros-cuda.so; davros-cuda.dll on Windows (backend.c loads either).
     set_target_properties(davros-cuda PROPERTIES PREFIX ""
@@ -781,6 +782,7 @@ if(DAVROS_HIP)
     target_compile_options(davros-hip-kernels PRIVATE -O3)
     target_link_libraries(davros-hip-kernels PRIVATE hip::device)
     add_library(davros-hip MODULE src/cuda/cu_backend.c src/cuda/cu_model.c src/cuda/cu_encoder.c
+                src/cuda/cu_nccl.c
                 $<TARGET_OBJECTS:davros-hip-kernels>)
     set_target_properties(davros-hip PROPERTIES PREFIX "" SUFFIX ".so"
                           C_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON
@@ -1026,6 +1028,19 @@ if(ENABLE_TESTS)
     endforeach()
     set_tests_properties(test_backend_load PROPERTIES
                          ENVIRONMENT DAVROS_BACKEND_PATH=${CMAKE_BINARY_DIR}/test-modules)
+    # test_cu_nccl: cuda/cu_nccl.c (plain C) against stand-in NCCL libraries
+    # beside the test binary (the Windows build has the stub and skips).
+    target_sources(test_cu_nccl PRIVATE src/cuda/cu_nccl.c)
+    if(NOT WIN32)
+        foreach(FK ok old noabort fail)
+            add_library(nccl-fake-${FK} MODULE tests/modules/nccl_fake.c)
+            target_compile_definitions(nccl-fake-${FK} PRIVATE FAKE_NCCL=FAKE_${FK})
+            set_target_properties(nccl-fake-${FK} PROPERTIES PREFIX "lib" SUFFIX ".so"
+                                  OUTPUT_NAME nccl-fake-${FK}
+                                  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+            add_dependencies(test_cu_nccl nccl-fake-${FK})
+        endforeach()
+    endif()
     # The Vulkan tests drive vk/vk_model directly: they link the module's
     # sources and libvulkan (without DAVROS_VULKAN they build and skip).
     if(DAVROS_VULKAN)
@@ -1040,6 +1055,7 @@ if(ENABLE_TESTS)
     if(DAVROS_CUDA)
         foreach(CU_TEST test_cu_model test_cu_ops test_cu_prefill)
             target_sources(${CU_TEST} PRIVATE src/cuda/cu_backend.c src/cuda/cu_model.c src/cuda/cu_encoder.c
+                src/cuda/cu_nccl.c
                            $<TARGET_OBJECTS:davros-cuda-kernels>)
             target_compile_definitions(${CU_TEST} PRIVATE DAVROS_HAS_CUDA)
             target_link_libraries(${CU_TEST} PRIVATE CUDA::cudart CUDA::cublas)
@@ -1047,6 +1063,7 @@ if(ENABLE_TESTS)
     elseif(DAVROS_HIP)
         foreach(CU_TEST test_cu_model test_cu_ops test_cu_prefill)
             target_sources(${CU_TEST} PRIVATE src/cuda/cu_backend.c src/cuda/cu_model.c src/cuda/cu_encoder.c
+                src/cuda/cu_nccl.c
                            $<TARGET_OBJECTS:davros-hip-kernels>)
             target_compile_definitions(${CU_TEST} PRIVATE DAVROS_HAS_CUDA DAVROS_HIP __HIP_PLATFORM_AMD__)
             target_link_libraries(${CU_TEST} PRIVATE hip::host roc::hipblas)

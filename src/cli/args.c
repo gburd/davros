@@ -186,8 +186,9 @@ void print_usage(const char *prog_name) {
     printf("  --tensor-parallel <n> With a --device list of CUDA GPUs: split each layer's\n");
     printf("                      attention heads and FFN over n GPUs (tensor parallel,\n");
     printf("                      vLLM's --tensor-parallel-size), the partial sums added\n");
-    printf("                      through host memory after the attention output and the\n");
-    printf("                      FFN down projections. The list is taken in runs of n,\n");
+    printf("                      after the attention output and the FFN down projections\n");
+    printf("                      (through NCCL where libnccl.so.2 loads, else through host\n");
+    printf("                      memory). The list is taken in runs of n,\n");
     printf("                      each run one part of the layer split (all of the list:\n");
     printf("                      one part; cuda:0,..,cuda:3 with 2: two runs of two, run\n");
     printf("                      as the pipeline). Default 1 (layers only).\n");

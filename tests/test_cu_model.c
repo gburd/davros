@@ -410,8 +410,11 @@ static void fixed_bytes(CuDev *d, const LoadedModel *M) {
 
 /* Part 13: the model as a tensor-parallel group of n ranks, each on a
  * device of its own opening (a stream each) of CUDA device i0 or i1
- * (alternating), against gm, the one-part model, on the same steps. */
-static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const int *seq, int n) {
+ * (alternating; i0 -1: rank r on device r), against gm, the one-part
+ * model, on the same steps. */
+static void tp_invariance(CuTp *g, const int *seq, int V, int n);
+static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const int *seq, int n,
+                            int nccl) {
     char err[256] = "";
     int L = M->config.n_layers, V = M->config.vocab_size;
     const char *why = cu_tp_supported(&M->config, &M->weights, &M->moe_config, n);
@@ -431,7 +434,7 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
     CuDev *dv[CU_TP_MAX] = { NULL };
     int opened = 1;
     for (int r = 0; r < n; r++)
-        opened &= (dv[r] = cu_dev_open(r % 2 ? i1 : i0, err, sizeof(err))) != NULL;
+        opened &= (dv[r] = cu_dev_open(i0 < 0 ? r : r % 2 ? i1 : i0, err, sizeof(err))) != NULL;
     TEST_ASSERT(opened, "tensor parallel: a device opening per rank");
     if (!opened) {
         printf("  %s\n", err);
@@ -442,10 +445,10 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
     char keep[32] = "";
     if (old) snprintf(keep, sizeof(keep), "%s", old);
     setenv("DAVROS_CU_F16_COPIES_MB", "0", 1);   /* the byte count below is without copies */
-    const size_t f0 = i0 == i1 ? free_now() : 0;
+    const size_t f0 = i0 >= 0 && i0 == i1 ? free_now() : 0;
     CuTp *g = cu_tp_create(dv, n, &M->config, &M->weights, &M->moe_config, 0, L, 2, 320, 16, err,
                            sizeof(err));
-    const size_t f1 = i0 == i1 ? free_now() : 0;
+    const size_t f1 = i0 >= 0 && i0 == i1 ? free_now() : 0;
     if (old) setenv("DAVROS_CU_F16_COPIES_MB", keep, 1);
     else unsetenv("DAVROS_CU_F16_COPIES_MB");
     TEST_ASSERT(g != NULL, "a tensor-parallel group");
@@ -471,7 +474,7 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
         unused_all += cu_model_arena_unused(cu_tp_rank(g, r));
         cu_model_set_q8_activations(cu_tp_rank(g, r), 0);
     }
-    if (i0 == i1) {
+    if (i0 >= 0 && i0 == i1) {
         char what[64];
         snprintf(what, sizeof(what), "tensor parallel x%d, every rank", n);
         const size_t fell = f0 > f1 ? f0 - f1 : 0;
@@ -482,6 +485,16 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
                         unused_all == 0,
                     "tensor parallel: the ranks' counts cover what the device lost, within "
                     "their granules a rank");
+    }
+    printf("  tensor parallel x%d: the all-reduce through %s\n", n,
+           cu_tp_nccl(g) ? "NCCL" : "mapped host memory");
+    TEST_ASSERT(!nccl || cu_tp_nccl(g) || !getenv("DAVROS_TEST_NCCL"),
+                "tensor parallel: NCCL in use where the test asks for it");
+    if (nccl && !cu_tp_nccl(g)) {
+        printf("  (no libnccl.so.2) tensor parallel through NCCL skipped\n");
+        cu_tp_free(g);
+        for (int r = 0; r < n; r++) cu_dev_close(dv[r]);
+        return;
     }
     float *a = (float *)malloc((size_t)8 * V * sizeof(float)),
           *b = (float *)malloc((size_t)8 * V * sizeof(float));
@@ -531,10 +544,51 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
     TEST_ASSERT(cu_tp_forward(g, &s1, b) == 0, "tensor parallel: direct step");
     TEST_ASSERT(memcmp(a, b, (size_t)V * sizeof(float)) == 0,
                 "tensor parallel: replayed and direct: same logits");
+    /* Batch invariance on a group of its own (the same devices), while the
+     * all-reduce is the one this group uses: the fault checks below may
+     * turn NCCL off, and they need slot 1's prompt as it is. */
+    {
+        CuTp *gi = cu_tp_create(dv, n, &M->config, &M->weights, &M->moe_config, 0, L, 2, 320, 16,
+                                err, sizeof(err));
+        TEST_ASSERT(gi != NULL && cu_tp_nccl(gi) == cu_tp_nccl(g),
+                    "tensor parallel: a second group on the same all-reduce");
+        if (gi) tp_invariance(gi, seq, V, n);
+        cu_tp_free(gi);
+    }
     /* A rank that queues nothing for a step: the others' waits give up
      * (0.2 s budget, direct launches), the step fails, and the next one
-     * gets position 23's bits again. */
-    if (n == 2) {
+     * gets position 23's bits again. Under NCCL (review F2) the step's
+     * deadline aborts the comms and the group goes on through mapped host
+     * memory, which sums in another order: there the next step is checked
+     * within tensor parallel's bound. */
+    if (nccl && cu_tp_nccl(g)) {
+        /* Review w8-place-3, F15: a healthy step longer than the budget
+         * passes (the budget counts from the first rank to leave the step,
+         * and a late rank holds every rank in it), with NCCL kept. */
+        cu_tp_test_fault(g, -1, 2.0);
+        cu_tp_test_slow(g, n - 1, 3.0);
+        int64_t t0 = timer_now_us();
+        TEST_ASSERT(cu_tp_forward(g, &s1, a) == 0 && cu_tp_nccl(g) &&
+                        memcmp(a, b, (size_t)V * sizeof(float)) == 0,
+                    "tensor parallel (NCCL): a slow healthy step past the budget passes");
+        double took = (double)(timer_now_us() - t0) * 1e-6;
+        printf("  tensor parallel x%d (NCCL): a step with a rank 3 s late took %.3f s "
+               "(budget 2 s); NCCL %s\n", n, took, cu_tp_nccl(g) ? "still on" : "aborted");
+        TEST_ASSERT(took >= 2.9, "tensor parallel (NCCL): the late rank held the step");
+        cu_tp_test_fault(g, n - 1, 2.0);
+        t0 = timer_now_us();
+        TEST_ASSERT(cu_tp_forward(g, &s1, a) != 0,
+                    "tensor parallel (NCCL): a step with a rank missing fails");
+        took = (double)(timer_now_us() - t0) * 1e-6;
+        printf("  tensor parallel x%d (NCCL): the step with a rank missing failed after %.3f s "
+               "(budget 2 s); NCCL now %s\n", n, took, cu_tp_nccl(g) ? "still on" : "aborted");
+        TEST_ASSERT(took >= 1.9 && took < 30.0 && !cu_tp_nccl(g),
+                    "tensor parallel (NCCL): the deadline aborts NCCL instead of hanging");
+        TEST_ASSERT(cu_tp_forward(g, &s1, a) == 0 && max_diff(a, b, V) <= bound &&
+                        argmax(a, V) == argmax(b, V),
+                    "tensor parallel (NCCL): the group goes on through mapped host memory");
+    }
+    if (n == 2 && !nccl) {
         cu_tp_test_fault(g, 1, 0.2);
         const int64_t t0 = timer_now_us();
         TEST_ASSERT(cu_tp_forward(g, &s1, a) != 0,
@@ -735,6 +789,67 @@ static int all_q8(const TransformerWeights *w, int n_layers) {
                 return 0;
     }
     return 1;
+}
+
+/* Part 13b (review w8-place-2 F1): batch invariance of a tensor-parallel
+ * group as far as cu_tp_same_kernel_rows promises it, what speculative
+ * drafts rely on. S slots (S = cu_tp_same_kernel_rows(g, 1), at most 8)
+ * each run P tokens of their own in S-row steps, then each slot alone in
+ * 1-row steps: the same bits. Under NCCL above 2 ranks S is 1: the ring
+ * adds an element in an order that follows the step's element count.
+ * Slots 0 and 1 of g from position 0 (g: a group of 2 slots of its own). */
+static void tp_invariance(CuTp *g, const int *seq, int V, int n) {
+    enum { S_MAX = 2, P = 6 };
+    int S = cu_tp_same_kernel_rows(g, 1);
+    if (S > S_MAX) S = S_MAX;
+    printf("  tensor parallel x%d: same kernels from 1 row up to %d rows (%s)\n", n,
+           cu_tp_same_kernel_rows(g, 1), cu_tp_nccl(g) ? "NCCL" : "mapped host memory");
+    if (cu_tp_nccl(g) && n > 2)
+        TEST_ASSERT(cu_tp_same_kernel_rows(g, 1) == 1,
+                    "tensor parallel: NCCL above 2 ranks grows no step");
+    float *all = (float *)malloc((size_t)S_MAX * P * V * sizeof(float));
+    float *one = (float *)malloc((size_t)V * sizeof(float));
+    int ok = all && one;
+    int tk[S_MAX], ps[S_MAX], sl[S_MAX];
+    unsigned char wt[S_MAX];
+    for (int p = 0; ok && p < P; p++) {
+        for (int s = 0; s < S; s++) {
+            tk[s] = seq[(3 * s + p) % 24];
+            ps[s] = p;
+            sl[s] = s;
+            wt[s] = 1;
+        }
+        DvStep st = { S, tk, NULL, ps, sl, wt };
+        ok &= cu_tp_forward(g, &st, all + (size_t)p * S * V) == 0;
+    }
+    int exact = 0;
+    for (int s = 0; ok && s < S; s++)
+        for (int p = 0; p < P; p++) {
+            int t = seq[(3 * s + p) % 24], pos = p, slot = s;
+            unsigned char w1 = 1;
+            DvStep st = { 1, &t, NULL, &pos, &slot, &w1 };
+            ok &= cu_tp_forward(g, &st, one) == 0;
+            const float *ref = all + ((size_t)p * S + s) * V;
+            exact += ok && memcmp(one, ref, (size_t)V * sizeof(float)) == 0;
+        }
+    printf("  tensor parallel x%d: %d-row vs 1-row steps, %d/%d bit-identical\n", n, S, exact,
+           S * P);
+    TEST_ASSERT(ok && exact == S * P,
+                "tensor parallel: steps up to same_kernel_rows rows give each row its 1-row bits");
+    free(all);
+    free(one);
+}
+
+/* DAVROS_CU_TP4: tensor_parallel through NCCL over devices 0..3. */
+static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const int *seq, int n,
+                            int nccl);
+static void tp4_nccl(LoadedModel *M, CuModel *gm, const int *seq) {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n < 4) {
+        printf("  (DAVROS_CU_TP4: %d devices) tensor parallel x4 through NCCL skipped\n", n);
+        return;
+    }
+    tensor_parallel(-1, -1, M, gm, seq, 4, 1);
 }
 
 /* Part 9: batch invariance as far as the module promises it
@@ -1150,7 +1265,7 @@ static void kv8(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *toks) {
         fixed_bytes(d, M);
         const char *dv2 = getenv("DAVROS_CU_DEVICE2");
         const int i0 = cu_dev_index(d);
-        tensor_parallel(i0, dv2 ? atoi(dv2) : i0, M, g, seq, 2);
+        tensor_parallel(i0, dv2 ? atoi(dv2) : i0, M, g, seq, 2, 0);
         unsetenv("DAVROS_CU_KV");
     }
     free(ref); free(gl);
@@ -1673,8 +1788,19 @@ int main(void) {
         const char *dv2 = getenv("DAVROS_CU_DEVICE2");
         int i0 = cu_dev_index(d), i1 = dv2 ? atoi(dv2) : i0;
         if (room_for_copy(gm, "tensor parallel")) {
-            tensor_parallel(i0, i1, &M, gm, seq, 2);
-            tensor_parallel(i0, i1, &M, gm, seq, 3);
+            /* The mapped-host all-reduce, then (on two distinct devices,
+             * where libnccl.so.2 loads) NCCL's: the same checks. */
+            setenv("DAVROS_NCCL", "0", 1);
+            tensor_parallel(i0, i1, &M, gm, seq, 2, 0);
+            tensor_parallel(i0, i1, &M, gm, seq, 3, 0);
+            unsetenv("DAVROS_NCCL");
+            if (i0 != i1) tensor_parallel(i0, i1, &M, gm, seq, 2, 1);
+            else printf("  (one device) tensor parallel through NCCL skipped\n");
+            /* DAVROS_CU_TP4=1 on a host of 4 GPUs (review F1, F2): NCCL over 4
+             * ranks, one a GPU (devices 0..3), where the ring's order follows
+             * the step's rows. */
+            const char *tp4 = getenv("DAVROS_CU_TP4");
+            if (tp4 && *tp4 == '1') tp4_nccl(&M, gm, seq);
         }
     }
     free(gl);

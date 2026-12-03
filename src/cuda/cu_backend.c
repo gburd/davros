@@ -179,13 +179,7 @@ static void cb_busy(const DvDevice *d, unsigned long long *busy_ns, unsigned lon
  * weights are shares, so their switch points may differ). */
 static int cb_same_kernel_rows(const DvPart *dp, int rows) {
     CbPart *p = part(dp);
-    if (!p->tp) return cu_model_same_kernel_rows(p->m, rows);
-    int lim = cu_model_same_kernel_rows(cu_tp_rank(p->tp, 0), rows);
-    for (int r = 1; r < cu_tp_ranks(p->tp); r++) {
-        int k = cu_model_same_kernel_rows(cu_tp_rank(p->tp, r), rows);
-        if (k < lim) lim = k;
-    }
-    return lim;
+    return p->tp ? cu_tp_same_kernel_rows(p->tp, rows) : cu_model_same_kernel_rows(p->m, rows);
 }
 
 static DvEnc *cb_enc_create(DvDevice *d, const EncoderWeights *ew, char *err, size_t err_cap) {
