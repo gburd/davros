@@ -143,6 +143,14 @@ typedef uint64_t tn_u64;
     #define TN_HAS_ARM_DOTPROD 0
 #endif
 
+/* ARM: i8mm, the int8 matrix multiply (vmmlaq_s32: Neoverse V1/V2/N2,
+ * Cortex-X2+, Apple M2+) */
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+    #define TN_HAS_ARM_I8MM 1
+#else
+    #define TN_HAS_ARM_I8MM 0
+#endif
+
 /* ARM: SVE2 — scalable vectors (Cortex-X4+, Apple M4+) */
 #if defined(__ARM_FEATURE_SVE2)
     #define TN_HAS_ARM_SVE2 1

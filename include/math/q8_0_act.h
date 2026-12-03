@@ -52,6 +52,11 @@ float tn_dot_q8_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks
  * them (the value names the encoding); 0 otherwise. */
 int tn_q8_0_act_vnni_ok(void);
 
+/* Nonzero when the NEON prompt tile of Q8_0, Q4_0 and Q5_0 runs on i8mm
+ * (vmmlaq_s32): built with it and not turned off by DAVROS_I8MM=0, read
+ * once on the dispatching thread. */
+int tn_q8_0_i8mm_ok(void);
+
 /* out[d] = W x for a d x n weight of GGUF type gguf_type (GGUF_TYPE_Q4_0,
  * Q4_1, Q5_0, Q5_1 or Q8_0; n % 32 == 0). x is quantized to Q8_0
  * once, then rows are split across the pool. Any thread may call it (the

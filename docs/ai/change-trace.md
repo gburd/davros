@@ -4,6 +4,169 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-03: IQ1_S and TQ1_0 MoE experts; TQ1_0 loads (wip/w8-cpuk, ROADMAP 5.15, row 5-106)
+
+- What: `tn_dot_iq1s_q8k` (math/matmul_iq2xxs.c; llama.cpp's ggml_vec_dot_iq1_s_q8_K on Q8K
+  activations: exact int32 grid * q8 per sub-block, the delta from the bsums; the AVX2 form
+  applies the -1/0/1 grid by sign_epi8) with `tn_iq1s_grid` exported from gguf_quant.c.
+  GGUF type 34 TQ1_0: reader block size, alignment, block elems and name;
+  `gguf_dequant_tq1_0` as llama.cpp's dequantize_row_tq1_0 (dense projections load as F32);
+  `tn_dot_tq1_0_q8k` (scalar, exact int32 per block). moe_experts.c takes both as Q8K types.
+- Why: MiniMax-M2's small quants (47-56 GB) keep experts in IQ1_S, IQ2_XXS and TQ1_0; IQ2_XXS
+  had an expert dot, IQ1_S fell back to per-expert F32 decode, and a TQ1_0 tensor was refused.
+- Measured: fixtures only (MiniMax-M2's architecture is refused, row B13). TinyMixtral-4x248M
+  requantized to TQ1_0 by llama-quantize: davros loads and serves it, its text the same as
+  llama-server's on the file for nine words.
+- Not covered: SIMD for TQ1_0, dense IQ1_S/TQ1_0 kernels (F32 copies), an IQ1_S end-to-end model
+  (llama-quantize needs an imatrix for it).
+- Affected: include/core/gguf_quant.h, include/core/gguf_reader.h, include/math/matmul_iq2xxs.h,
+  include/math/kernel_copies.h, src/core/gguf_quant.c, src/core/gguf_reader.c,
+  src/core/gguf_loader.c, src/math/matmul_iq2xxs.c, src/math/kernel_dispatch.c,
+  src/transformer/moe_experts.c, tests/test_quant_nvfp4_iq2.c, tests/test_moe_experts.c.
+
+### 2026-12-03: i8mm prompt tiles for Q8_0, Q4_0 and Q5_0 on NEON (wip/w8-cpuk, ROADMAP 4.1)
+
+- What: with `__ARM_FEATURE_MATMUL_INT8` (`TN_HAS_ARM_I8MM`, include/core/platform.h) the NEON
+  lane tile of `parallel_matmul_q8a_tokens` (math/q8_0_act.c) runs on `vmmlaq_s32`:
+  `q8a_mm8_tile_t` 4 rows x 8 tokens, then `q8a_mm_tile_t` 8 x 4 for a 4-token rest, each 2 x 2
+  sub-tile the exact int32 block sums of two rows (64-bit zip, or two 8-byte loads for Q8_0) by
+  two tokens (Q8aLanePack in an i8mm layout), then the row dot's `fma(dw * da, isum, acc)`
+  per block, so the bits are unchanged. `tn_q8_0_i8mm_ok()`; `DAVROS_I8MM=0` turns it off;
+  test_q8a_tokens prints which tile ran and fails under `DAVROS_REQUIRE_I8MM=1` without it.
+- Why: ROADMAP 4.1's cannot-run table lists i8mm/SVE for ARM; Graviton3/4 and Cortex-X2+ have it.
+- Measured: c8g.4xlarge (Neoverse V2, gcc 13), 8 threads, 6 interleaved rounds of the same
+  binary, i8mm on against off, logits hash equal: Qwen2.5-0.5B Q4_0 pp512 714.9 -> 907.7 tok/s
+  (+27%), SmolLM2-1.7B Q8_0 247.4 -> 267.0 (+8%); 16 threads 1146 -> 1425 and 410.5 -> 438.2.
+  llama-bench (7d7f028) on the same host, 8 threads: 658.9 and 242.8 (evidence/ab405.txt).
+- Not covered: SVE (V2's vectors are 128 bits, the NEON width); clang's -march=native does not
+  enable i8mm on that host (its -mcpu=native does), so a clang build there keeps the sdot tile;
+  K-quant prompt tiles on i8mm.
+- Affected: include/core/platform.h, include/math/q8_0_act.h, include/math/kernel_copies.h,
+  src/math/q8_0_act.c, src/math/kernel_dispatch.c, tests/test_q8a_tokens.c.
+
+### 2026-12-02: IQ4_XS and IQ4_NL on native CPU kernels (wip/w8-cpuk, ROADMAP 5.15, part 1 of 5-95)
+
+- What: `WEIGHT_TYPE_IQ4XS` (19) and `WEIGHT_TYPE_IQ4NL` (20), zero-copy from the mapping.
+  IQ4_XS: `tn_dot_iq4xs_row_q8k` (math/matmul_kq.c) on Q8K activations, kvalues_iq4nl looked
+  up by pshufb (AVX2) or tbl (NEON), the exact int32 sum per sub-block times (6-bit scale - 32),
+  `dot += da * d * isum` per block; `iq4xs_row_multi` decodes a row once for 4 prompt tokens.
+  IQ4_NL: `tn_dot_iq4nl_q8_0` (math/q8_0_act.c), block-exact on the Q8_0-activation path
+  (`fmaf(dw * da, isum, acc)`), on the q8a single and tokens paths. Both: loader (LOAD_PROJ_T,
+  tensor_typed), dense dispatch, `tn_dense_row_bytes`, fit_measure, MoE experts (moe_experts.c
+  rowdot, row bytes, type check), and the device modules' Q8_0 conversion at upload
+  (backend/to_q8_0.h `dv_q8_0_source_type`/`dv_to_q8_0`, vk_model.c `vk_q8_0_source_type`/
+  `vk_to_q8_0`) with the host's dequantizers.
+- Why: ROADMAP 5.15 "native kernels for the IQ types": they loaded as F32 copies (4-8x).
+- Measured: c7i 8 threads, SmolLM2-1.7B IQ4_XS, 6 interleaved rounds against 5a1fae53 (the F32
+  copy on the tiled GEMM): tg32 12.45 -> 38.6 tok/s, pp128 178.5 -> 117.1; server RssAnon 6548
+  -> 404 MiB (evidence/iq4e2e3.log, iqrss). llama-server (7d7f028) decodes the file at 45.9.
+  IQ4XS_MT 8 instead of 4: pp 114.8 (no gain; evidence/iq4mt.log).
+- Not covered: IQ3_XXS, IQ3_S, IQ2_XS, IQ2_S, IQ1_S, IQ1_M (still F32 copies; part 2), a prompt
+  tile for IQ4_XS, RVV forms (the plain C path runs there).
+- Affected: include/core/weights.h, include/math/matmul_kq.h, include/math/q8_0_act.h,
+  include/math/kernel_copies.h, include/transformer/dense_matmul_dispatch.h,
+  include/backend/to_q8_0.h, src/math/matmul_kq.c, src/math/q8_0_act.c, src/math/kernel_dispatch.c,
+  src/core/gguf_loader.c, src/gpu/vk_model.c, src/quant/fit_measure.c,
+  src/transformer/moe_experts.c, tests/test_kq_matmul.c, tests/test_q8a_tokens.c,
+  tests/test_moe_experts.c.
+
+### 2026-12-02: DeepSeek-V2 fused-layout MLA projections in the file's type (wip/w8-cpuk, ROADMAP 5.15)
+
+- What: gguf_loader.c `weights_from_gguf_deepseek2` loads attn_q, attn_kv_a_mqa, attn_kv_b and
+  attn_output of the fused (non-absorbed) MLA layout with `load_proj_typed` (zero-copy where a
+  dense kernel runs the type, F32 copy otherwise), types in `mla_wq_type`, `mla_wkv_a_type`, the
+  new `mla_wkv_b_type` (include/core/weights.h, core/moe_weights.c) and `wo_type`.
+  mla_attention.c `MLA_MATMUL` and `mla_matmul_rows` run `tn_dense_matmul_dispatch(_batch)` on
+  those types (packed ternary for .bin models as before). Removed: `has_mla_quant` and the
+  `DS_LOAD_MLA_PROJ`/`DS_LOAD_MLA_PROJ_HEAP` macros (Q4_K heap copy, else F32).
+- Why: ROADMAP 5.15 table: "BF16 stays BF16 since 2026-11-30 (DeepSeek-V2 attention still
+  widens it)". Every non-Q4_K type was widened to F32; the Q4_K heap copy duplicated file pages.
+- Measured: c7i, DeepSeek-V2-Lite Q4_K_S, 3 interleaved rounds against 586f5815: logits hash
+  equal (6386988c), pp64 92.6 -> 92.4, tg16 35.5 -> 35.8; server RssAnon 508 -> 309 MiB
+  (RssFile equal), text " Paris.\n\nThe official" both (evidence/ab597.log).
+- Affected: src/core/gguf_loader.c, src/core/moe_weights.c, include/core/weights.h,
+  src/transformer/mla_attention.c, tests/test_gguf_loader_checks.c
+  (test_deepseek2_bf16_attention_kept).
+
+### 2026-12-02: one-row F16/BF16 projections in tn_vec_dot order (wip/w8-cpuk, ROADMAP 3.18)
+
+- What: `tn_gemv_tiled_f16` (math/gemm_tiled.c, include/math/gemm_tiled.h): one token against F16
+  or BF16 weights, each row with `tn_vec_dot`'s bits, the weights widened in registers
+  (`gt_rows1` per ISA in gemm_tiled_avx512.c, _avx2.c, _neon.c; pool tasks `GT_GEMV_F16/BF16`
+  from gemm_tiled_task.inc). Rows go in groups of `GT_RM1` (8 on x86, 1 on NEON) with
+  `gt_prefetch_next` fetching the next group's rows. `tn_dense_matmul_dispatch` runs it for
+  WEIGHT_TYPE_F16/BF16 and falls back to parallel_matmul_f16/bf16 where no tile matches
+  (RVV, x86 below AVX2, a forced scalar backend). cpu_backend.c's `same_kernel_rows` note updated.
+- Why: ROADMAP 3.18 (w7-formats review): a 1-row step ran the 4-chain kernels and a batched
+  step `tn_vec_dot` order, so F16/BF16 last bits depended on whether a request shared its step.
+- Measured: c7i 8488C, 6 interleaved rounds against dc77ced1: SmolLM2-1.7B F16 t8 tg 20.7 ->
+  23.8, SmolLM2-135M F16 t1 38.6 -> 42.0, t8 214.9 -> 215.3; one logits hash per case per tree.
+  Without the prefetch the 8-row groups lost 20% at one thread (interleaved row streams defeat
+  the hardware prefetcher). wixa Cortex-X1C, 135M F16 t1, quiet host: base 59.5-60.1, 1 row
+  with the prefetch 61.0-62.5; 2, 4 and 8 rows 44-50 with or without it.
+- Affected: src/math/gemm_tiled.c, gemm_tiled_task.inc, gemm_tiled_avx2.c, gemm_tiled_avx512.c,
+  gemm_tiled_neon.c, include/math/gemm_tiled.h, gemm_tiled_kernels.h,
+  include/transformer/dense_matmul_dispatch.h, src/backend/cpu_backend.c,
+  tests/test_batched_matmul.c (test_one_row_f16_matches_batch).
+
+### 2026-12-02: tiled F16/F32 GEMM over column panels (wip/w8-cpuk, ROADMAP 5.13)
+
+- What: the tiled GEMM's tile pass (`gt_tile`, AVX-512, AVX2, NEON) takes a `GtTile` with a column
+  range [j0, j1) and a carried-accumulator buffer; `gt_panels` (math/gemm_tiled_task.inc) runs a
+  row block's token blocks panel by panel, F16/BF16 panels converted per token block. gemm_tiled.c
+  `gt_shape`: panels of 1024 columns (`GT_PANEL`) when n > 4096 and the tokens' x exceeds 60% of
+  the L3 (`tn_cache_info`; `DAVROS_TEST_GEMM_PANELS` forces it), with 32-row blocks (128 KiB of a
+  panel) and 96 KiB token blocks. Panel bounds are multiples of 16, so each lane's chain runs in
+  one pass's order and the result keeps `tn_vec_dot`'s bits.
+- Why: ROADMAP 5.13 "blocking over n for rows wider than 8192": from n = 4096 a row block was 4
+  rows, so x streamed from memory once per 4 rows once it outgrew L3.
+- Measured: probe (/scratch/davros/w8-cpuk/probe/gemm_kb.c, c7i 8488C, 16 threads, F16, d 2048, 3
+  interleaved rounds): 2048 tokens n = 16384 282 -> 626 GFLOP/s, 28672 280 -> 647; 1024 tokens
+  n = 16384 581 -> 637; 512 tokens (x in L3, no panels) unchanged. Sweeps: panels of 512 or 2048
+  columns, or 192 KiB token blocks, were slower; panels with x in L3 cost up to 20%.
+- Affected: src/math/gemm_tiled.c, gemm_tiled_task.inc, gemm_tiled_avx2.c, gemm_tiled_avx512.c,
+  gemm_tiled_neon.c, include/math/gemm_tiled_kernels.h, tests/test_batched_matmul.c.
+
+### 2026-12-02: Q8_0 weights in a 16-row form for AVX-512 VNNI (wip/w8-cpuk, ROADMAP 3.2)
+
+- What: `WEIGHT_TYPE_Q8_0_R16` (include/core/weights.h). The generic dense loader
+  (LOAD_PROJ_T) repacks a Q8_0 projection whose row count is a multiple of 16 into groups of
+  16 rows (`include/backend/q8_0_r16.h`: per block 8 lines of 64 bytes, line k holding
+  weights 4k..4k+3 of all 16 rows as w + 128, then the 16 f16 scales) when
+  `tn_q8_0_r16_wanted()` (AVX-512 F/BW/VL/VNNI per `tn_isa_cpu`, `DAVROS_Q8_R16` not 0) and
+  the model is resident and fits (`!mapped_file_hints_wanted()`: every mapping read in at open
+  and within 90% of xtc_mem_avail), and drops the file's pages (`release_converted`). The copy
+  is anonymous memory, so where the CPU does not run a layer it is not made: under `--device`
+  main.c defers the repack (`weights_gguf_set_r16_defer`) and realizes it after device_setup for
+  the layer ranges of CPU parts (`weights_gguf_r16_realize`); the `--isolate-engine` child of a
+  GPU module defers and never realizes. `moe_stream_keeps` skips a dense projection that no slot
+  of its layer points into (R16 and Q4_K_X8 copies), so `--expert-stream` neither pins nor
+  budgets the file's copy. `math/q8_0_r16.c`: the decode GEMV in runs
+  of 4 groups per claimed chunk (one activation broadcast per block for 64 rows), a 16-row x
+  4-token tile for 2-15 tokens, AMX TDPBSUD (tokens as A in place, the 512-byte block as B,
+  which is its layout) from 16 tokens; the multi-matrix GEMV for Q/K/V and gate/up
+  (`tn_q8_0_multi` in dense_matmul_dispatch.h). Every kernel starts each block's int32 dot
+  at -128 * sum(a) and applies fma(dw * da, isum, acc) per block, so it has
+  tn_dot_q8_0_q8_0's bits on the GGUF rows. Vulkan, CUDA (and its TP slicing) and OpenVINO
+  turn R16 back into GGUF rows at upload (`dv_q8_0_unpack_r16`).
+- Why: decode over GGUF rows streamed four 34-byte-strided rows per core and read about 65
+  GB/s on 8 cores of a Xeon 8488C; llama.cpp reads Q8_0 repacked for its VNNI/AMX GEMV
+  (ggml-cpu/amx/mmq.cpp) and decoded 26% faster at short context. Probe
+  (/scratch/davros/w8-cpuk/probe/q8r_probe.c): 2048 x 8192 at 67.6 -> 96.5 GB/s; runs of 4
+  groups beat 1 (72 GB/s) and software prefetch made it 2-9% slower. The GEMM gains up to 2.2x
+  without AMX at 4-16 tokens; AMX only from 16 tokens (below that the 4-token tile wins).
+- Measured: c7i.4xlarge (Xeon 8488C), 8 threads, SmolLM2-1.7B Q8_0, bench_pp, 6 interleaved
+  rounds: tg128 after a 16-token prompt 33.80 -> 44.17 tok/s (llama-bench tg128 42.4), tg32
+  after 512 tokens 31.43 -> 40.68; pp512 chunk 512 1.7-2% slower (the review's 8 rounds); Q4_K_M
+  and Q4_0 unchanged; logits hash equal in every round.
+- Not covered: MLA, Qwen3.5, Qwen3-MoE, Mamba, Nemotron-H and the MoE expert stacks load their own way
+  and keep GGUF rows; the classifier (wcls_raw) too.
+- Affected: include/backend/q8_0_r16.h, include/math/q8_0_r16.h, src/math/q8_0_r16.c,
+  include/core/weights.h, include/transformer/dense_matmul_dispatch.h,
+  src/core/gguf_loader.c, src/transformer/{attention,ffn,qwen3moe_attention}.c,
+  src/gpu/vk_model.c, src/cuda/cu_model.c, src/ov/ov_graph.c, CMakeLists.txt,
+  tests/{test_q8_0_r16.c,test_gguf_loader_checks.c,test_vk_model.c,test_cu_model.c}.
+
 ### 2026-12-03: the GPU's hot-expert cache for the MoE split (wip/w8-place, ROADMAP 5.4, row 5-17)
 
 - What: `--moe-cache-mib N|auto` (default 0) gives the Vulkan MoE split a cache of each host layer's
@@ -620,25 +783,6 @@
   qwen3moe_run_state,run_state}.c, kv_cache/kv_strategy.c, engine/batch_core.c,
   backend/cpu_backend.c, quant/{fit_measure,imatrix_collect,trellis_hessian}.c, api/{http_server,
   served_model}.c, tests/{test_forward_batch,test_gguf_loader_checks}.c.
-### 2026-12-03: IQ1_S and TQ1_0 MoE experts; TQ1_0 loads (wip/w8-cpuk, ROADMAP 5.15, row 5-106)
-
-- What: `tn_dot_iq1s_q8k` (math/matmul_iq2xxs.c; llama.cpp's ggml_vec_dot_iq1_s_q8_K on Q8K
-  activations: exact int32 grid * q8 per sub-block, the delta from the bsums; the AVX2 form
-  applies the -1/0/1 grid by sign_epi8) with `tn_iq1s_grid` exported from gguf_quant.c.
-  GGUF type 34 TQ1_0: reader block size, alignment, block elems and name;
-  `gguf_dequant_tq1_0` as llama.cpp's dequantize_row_tq1_0 (dense projections load as F32);
-  `tn_dot_tq1_0_q8k` (scalar, exact int32 per block). moe_experts.c takes both as Q8K types.
-- Why: MiniMax-M2's small quants (47-56 GB) keep experts in IQ1_S, IQ2_XXS and TQ1_0; IQ2_XXS
-  had an expert dot, IQ1_S fell back to per-expert F32 decode, and a TQ1_0 tensor was refused.
-- Measured: fixtures only (MiniMax-M2's architecture is refused, row B13). TinyMixtral-4x248M
-  requantized to TQ1_0 by llama-quantize: davros loads and serves it, its text the same as
-  llama-server's on the file for nine words.
-- Not covered: SIMD for TQ1_0, dense IQ1_S/TQ1_0 kernels (F32 copies), an IQ1_S end-to-end model
-  (llama-quantize needs an imatrix for it).
-- Affected: include/core/gguf_quant.h, include/core/gguf_reader.h, include/math/matmul_iq2xxs.h,
-  include/math/kernel_copies.h, src/core/gguf_quant.c, src/core/gguf_reader.c,
-  src/core/gguf_loader.c, src/math/matmul_iq2xxs.c, src/math/kernel_dispatch.c,
-  src/transformer/moe_experts.c, tests/test_quant_nvfp4_iq2.c, tests/test_moe_experts.c.
 
 ### 2026-12-02: 8-bit KV cache on CUDA (wip/w8-cu8, ROADMAP 5.5, 5-96)
 
@@ -1052,89 +1196,6 @@
   src/transformer/attention.c, Makefile, CMakeLists.txt, tests/test_batched_matmul.c,
   tests/test_forward_batch.c.
 
-### 2026-12-02: IQ4_XS and IQ4_NL on native CPU kernels (wip/w8-cpuk, ROADMAP 5.15, part 1 of 5-95)
-
-- What: `WEIGHT_TYPE_IQ4XS` (19) and `WEIGHT_TYPE_IQ4NL` (20), zero-copy from the mapping.
-  IQ4_XS: `tn_dot_iq4xs_row_q8k` (math/matmul_kq.c) on Q8K activations, kvalues_iq4nl looked
-  up by pshufb (AVX2) or tbl (NEON), the exact int32 sum per sub-block times (6-bit scale - 32),
-  `dot += da * d * isum` per block; `iq4xs_row_multi` decodes a row once for 4 prompt tokens.
-  IQ4_NL: `tn_dot_iq4nl_q8_0` (math/q8_0_act.c), block-exact on the Q8_0-activation path
-  (`fmaf(dw * da, isum, acc)`), on the q8a single and tokens paths. Both: loader (LOAD_PROJ_T,
-  tensor_typed), dense dispatch, `tn_dense_row_bytes`, fit_measure, MoE experts (moe_experts.c
-  rowdot, row bytes, type check), and the device modules' Q8_0 conversion at upload
-  (backend/to_q8_0.h `dv_q8_0_source_type`/`dv_to_q8_0`, vk_model.c `vk_q8_0_source_type`/
-  `vk_to_q8_0`) with the host's dequantizers.
-- Why: ROADMAP 5.15 "native kernels for the IQ types": they loaded as F32 copies (4-8x).
-- Measured: c7i 8 threads, SmolLM2-1.7B IQ4_XS, 6 interleaved rounds against 5a1fae53 (the F32
-  copy on the tiled GEMM): tg32 12.45 -> 38.6 tok/s, pp128 178.5 -> 117.1; server RssAnon 6548
-  -> 404 MiB (evidence/iq4e2e3.log, iqrss). llama-server (7d7f028) decodes the file at 45.9.
-  IQ4XS_MT 8 instead of 4: pp 114.8 (no gain; evidence/iq4mt.log).
-- Not covered: IQ3_XXS, IQ3_S, IQ2_XS, IQ2_S, IQ1_S, IQ1_M (still F32 copies; part 2), a prompt
-  tile for IQ4_XS, RVV forms (the plain C path runs there).
-- Affected: include/core/weights.h, include/math/matmul_kq.h, include/math/q8_0_act.h,
-  include/math/kernel_copies.h, include/transformer/dense_matmul_dispatch.h,
-  include/backend/to_q8_0.h, src/math/matmul_kq.c, src/math/q8_0_act.c, src/math/kernel_dispatch.c,
-  src/core/gguf_loader.c, src/gpu/vk_model.c, src/quant/fit_measure.c,
-  src/transformer/moe_experts.c, tests/test_kq_matmul.c, tests/test_q8a_tokens.c,
-  tests/test_moe_experts.c.
-
-### 2026-12-02: DeepSeek-V2 fused-layout MLA projections in the file's type (wip/w8-cpuk, ROADMAP 5.15)
-
-- What: gguf_loader.c `weights_from_gguf_deepseek2` loads attn_q, attn_kv_a_mqa, attn_kv_b and
-  attn_output of the fused (non-absorbed) MLA layout with `load_proj_typed` (zero-copy where a
-  dense kernel runs the type, F32 copy otherwise), types in `mla_wq_type`, `mla_wkv_a_type`, the
-  new `mla_wkv_b_type` (include/core/weights.h, core/moe_weights.c) and `wo_type`.
-  mla_attention.c `MLA_MATMUL` and `mla_matmul_rows` run `tn_dense_matmul_dispatch(_batch)` on
-  those types (packed ternary for .bin models as before). Removed: `has_mla_quant` and the
-  `DS_LOAD_MLA_PROJ`/`DS_LOAD_MLA_PROJ_HEAP` macros (Q4_K heap copy, else F32).
-- Why: ROADMAP 5.15 table: "BF16 stays BF16 since 2026-11-30 (DeepSeek-V2 attention still
-  widens it)". Every non-Q4_K type was widened to F32; the Q4_K heap copy duplicated file pages.
-- Measured: c7i, DeepSeek-V2-Lite Q4_K_S, 3 interleaved rounds against 586f5815: logits hash
-  equal (6386988c), pp64 92.6 -> 92.4, tg16 35.5 -> 35.8; server RssAnon 508 -> 309 MiB
-  (RssFile equal), text " Paris.\n\nThe official" both (evidence/ab597.log).
-- Affected: src/core/gguf_loader.c, src/core/moe_weights.c, include/core/weights.h,
-  src/transformer/mla_attention.c, tests/test_gguf_loader_checks.c
-  (test_deepseek2_bf16_attention_kept).
-
-### 2026-12-02: one-row F16/BF16 projections in tn_vec_dot order (wip/w8-cpuk, ROADMAP 3.18)
-
-- What: `tn_gemv_tiled_f16` (math/gemm_tiled.c, include/math/gemm_tiled.h): one token against F16
-  or BF16 weights, each row with `tn_vec_dot`'s bits, the weights widened in registers
-  (`gt_rows1` per ISA in gemm_tiled_avx512.c, _avx2.c, _neon.c; pool tasks `GT_GEMV_F16/BF16`
-  from gemm_tiled_task.inc). Rows go in groups of `GT_RM1` (8 on x86, 1 on NEON) with
-  `gt_prefetch_next` fetching the next group's rows. `tn_dense_matmul_dispatch` runs it for
-  WEIGHT_TYPE_F16/BF16 and falls back to parallel_matmul_f16/bf16 where no tile matches
-  (RVV, x86 below AVX2, a forced scalar backend). cpu_backend.c's `same_kernel_rows` note updated.
-- Why: ROADMAP 3.18 (w7-formats review): a 1-row step ran the 4-chain kernels and a batched
-  step `tn_vec_dot` order, so F16/BF16 last bits depended on whether a request shared its step.
-- Measured: c7i 8488C, 6 interleaved rounds against dc77ced1: SmolLM2-1.7B F16 t8 tg 20.7 ->
-  23.8, SmolLM2-135M F16 t1 38.6 -> 42.0, t8 214.9 -> 215.3; one logits hash per case per tree.
-  Without the prefetch the 8-row groups lost 20% at one thread (interleaved row streams defeat
-  the hardware prefetcher). wixa Cortex-X1C, 135M F16 t1, quiet host: base 59.5-60.1, 1 row
-  with the prefetch 61.0-62.5; 2, 4 and 8 rows 44-50 with or without it.
-- Affected: src/math/gemm_tiled.c, gemm_tiled_task.inc, gemm_tiled_avx2.c, gemm_tiled_avx512.c,
-  gemm_tiled_neon.c, include/math/gemm_tiled.h, gemm_tiled_kernels.h,
-  include/transformer/dense_matmul_dispatch.h, src/backend/cpu_backend.c,
-  tests/test_batched_matmul.c (test_one_row_f16_matches_batch).
-
-### 2026-12-02: tiled F16/F32 GEMM over column panels (wip/w8-cpuk, ROADMAP 5.13)
-
-- What: the tiled GEMM's tile pass (`gt_tile`, AVX-512, AVX2, NEON) takes a `GtTile` with a column
-  range [j0, j1) and a carried-accumulator buffer; `gt_panels` (math/gemm_tiled_task.inc) runs a
-  row block's token blocks panel by panel, F16/BF16 panels converted per token block. gemm_tiled.c
-  `gt_shape`: panels of 1024 columns (`GT_PANEL`) when n > 4096 and the tokens' x exceeds 60% of
-  the L3 (`tn_cache_info`; `DAVROS_TEST_GEMM_PANELS` forces it), with 32-row blocks (128 KiB of a
-  panel) and 96 KiB token blocks. Panel bounds are multiples of 16, so each lane's chain runs in
-  one pass's order and the result keeps `tn_vec_dot`'s bits.
-- Why: ROADMAP 5.13 "blocking over n for rows wider than 8192": from n = 4096 a row block was 4
-  rows, so x streamed from memory once per 4 rows once it outgrew L3.
-- Measured: probe (/scratch/davros/w8-cpuk/probe/gemm_kb.c, c7i 8488C, 16 threads, F16, d 2048, 3
-  interleaved rounds): 2048 tokens n = 16384 282 -> 626 GFLOP/s, 28672 280 -> 647; 1024 tokens
-  n = 16384 581 -> 637; 512 tokens (x in L3, no panels) unchanged. Sweeps: panels of 512 or 2048
-  columns, or 192 KiB token blocks, were slower; panels with x in L3 cost up to 20%.
-- Affected: src/math/gemm_tiled.c, gemm_tiled_task.inc, gemm_tiled_avx2.c, gemm_tiled_avx512.c,
-  gemm_tiled_neon.c, include/math/gemm_tiled_kernels.h, tests/test_batched_matmul.c.
-
 ### 2026-12-02: NEON lane tiles for Q4_0 and Q5_0 prompt GEMMs (wip/w8-cpuk, ROADMAP 3.2)
 
 - What: the NEON dotprod lane tile of math/q8_0_act.c (`q8a_lane_tile_t`, 8 rows x 4 tokens
@@ -1192,46 +1253,6 @@
   SmolLM2-1.7B Q4_K_M level (no multi call); logits hash equal.
 - Affected: src/math/matmul_q4k.c, tests/test_moe_experts.c (test_kquant_multi_dots: 1-16
   vectors, the AVX2 and the VNNI kernels).
-
-### 2026-12-02: Q8_0 weights in a 16-row form for AVX-512 VNNI (wip/w8-cpuk, ROADMAP 3.2)
-
-- What: `WEIGHT_TYPE_Q8_0_R16` (include/core/weights.h). The generic dense loader
-  (LOAD_PROJ_T) repacks a Q8_0 projection whose row count is a multiple of 16 into groups of
-  16 rows (`include/backend/q8_0_r16.h`: per block 8 lines of 64 bytes, line k holding
-  weights 4k..4k+3 of all 16 rows as w + 128, then the 16 f16 scales) when
-  `tn_q8_0_r16_wanted()` (AVX-512 F/BW/VL/VNNI per `tn_isa_cpu`, `DAVROS_Q8_R16` not 0) and
-  the model is resident and fits (`!mapped_file_hints_wanted()`: every mapping read in at open
-  and within 90% of xtc_mem_avail), and drops the file's pages (`release_converted`). The copy
-  is anonymous memory, so where the CPU does not run a layer it is not made: under `--device`
-  main.c defers the repack (`weights_gguf_set_r16_defer`) and realizes it after device_setup for
-  the layer ranges of CPU parts (`weights_gguf_r16_realize`); the `--isolate-engine` child of a
-  GPU module defers and never realizes. `moe_stream_keeps` skips a dense projection that no slot
-  of its layer points into (R16 and Q4_K_X8 copies), so `--expert-stream` neither pins nor
-  budgets the file's copy. `math/q8_0_r16.c`: the decode GEMV in runs
-  of 4 groups per claimed chunk (one activation broadcast per block for 64 rows), a 16-row x
-  4-token tile for 2-15 tokens, AMX TDPBSUD (tokens as A in place, the 512-byte block as B,
-  which is its layout) from 16 tokens; the multi-matrix GEMV for Q/K/V and gate/up
-  (`tn_q8_0_multi` in dense_matmul_dispatch.h). Every kernel starts each block's int32 dot
-  at -128 * sum(a) and applies fma(dw * da, isum, acc) per block, so it has
-  tn_dot_q8_0_q8_0's bits on the GGUF rows. Vulkan, CUDA (and its TP slicing) and OpenVINO
-  turn R16 back into GGUF rows at upload (`dv_q8_0_unpack_r16`).
-- Why: decode over GGUF rows streamed four 34-byte-strided rows per core and read about 65
-  GB/s on 8 cores of a Xeon 8488C; llama.cpp reads Q8_0 repacked for its VNNI/AMX GEMV
-  (ggml-cpu/amx/mmq.cpp) and decoded 26% faster at short context. Probe
-  (/scratch/davros/w8-cpuk/probe/q8r_probe.c): 2048 x 8192 at 67.6 -> 96.5 GB/s; runs of 4
-  groups beat 1 (72 GB/s) and software prefetch made it 2-9% slower. The GEMM gains up to 2.2x
-  without AMX at 4-16 tokens; AMX only from 16 tokens (below that the 4-token tile wins).
-- Measured: c7i.4xlarge (Xeon 8488C), 8 threads, SmolLM2-1.7B Q8_0, bench_pp, 6 interleaved
-  rounds: tg128 after a 16-token prompt 33.80 -> 44.17 tok/s (llama-bench tg128 42.4), tg32
-  after 512 tokens 31.43 -> 40.68; pp512 chunk 512 1.7-2% slower (the review's 8 rounds); Q4_K_M
-  and Q4_0 unchanged; logits hash equal in every round.
-- Not covered: MLA, Qwen3.5, Qwen3-MoE, Mamba, Nemotron-H and the MoE expert stacks load their own way
-  and keep GGUF rows; the classifier (wcls_raw) too.
-- Affected: include/backend/q8_0_r16.h, include/math/q8_0_r16.h, src/math/q8_0_r16.c,
-  include/core/weights.h, include/transformer/dense_matmul_dispatch.h,
-  src/core/gguf_loader.c, src/transformer/{attention,ffn,qwen3moe_attention}.c,
-  src/gpu/vk_model.c, src/cuda/cu_model.c, src/ov/ov_graph.c, CMakeLists.txt,
-  tests/{test_q8_0_r16.c,test_gguf_loader_checks.c,test_vk_model.c,test_cu_model.c}.
 
 ### 2026-11-30: MoE experts streamed from the model file (wip/w7-ssd, ROADMAP 5.8)
 

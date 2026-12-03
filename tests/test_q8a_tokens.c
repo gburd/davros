@@ -15,6 +15,7 @@
 #include "test_harness.h"
 #include "math/q8_0_act.h"
 #include "math/q8_0_amx.h"
+#include "math/cpu_features.h"
 #include "core/gguf_reader.h"
 #include "threading/thread_pool.h"
 
@@ -104,6 +105,13 @@ static void test_q8_0_tokens_bit_identical(void) {
         const char *req = getenv("DAVROS_REQUIRE_AMX");
         TEST_ASSERT(tn_q8_0_amx_ok() || !req || strcmp(req, "1") != 0,
                     "DAVROS_REQUIRE_AMX=1: the AMX tiles are in use");
+        printf("    NEON i8mm tile: %s\n", tn_q8_0_i8mm_ok() ? "yes" : "no");
+        req = getenv("DAVROS_REQUIRE_I8MM");
+        TEST_ASSERT(tn_q8_0_i8mm_ok() || !req || strcmp(req, "1") != 0,
+                    "DAVROS_REQUIRE_I8MM=1: the i8mm tile is in use");
+        /* Review w8-cpuk-3 F3: an i8mm build on a CPU without it must take the sdot tile. */
+        TEST_ASSERT(!tn_q8_0_i8mm_ok() || tn_cpu_features_detect()->arm_i8mm,
+                    "the i8mm tile runs only where the CPU reports i8mm");
     }
     ThreadPool *tp = threadpool_create(4);
     run_shapes(GGUF_TYPE_Q8_0, NULL, "Q8_0 tokens == single token, bit for bit (no pool)");

@@ -204,6 +204,9 @@ static bool verify_avx512vnni_executable(void) {
 #ifndef HWCAP2_BF16
     #define HWCAP2_BF16   (1 << 14)
 #endif
+#ifndef HWCAP2_I8MM
+    #define HWCAP2_I8MM   (1 << 13)
+#endif
 
 static void detect_arm_linux(TnCpuFeatures *f) {
     unsigned long hwcap  = getauxval(AT_HWCAP);
@@ -213,6 +216,7 @@ static void detect_arm_linux(TnCpuFeatures *f) {
     f->arm_dotprod = (hwcap & HWCAP_ASIMDDP) != 0;
     f->arm_sve2    = (hwcap2 & HWCAP2_SVE2)  != 0;
     f->arm_bf16    = (hwcap2 & HWCAP2_BF16)  != 0;
+    f->arm_i8mm    = (hwcap2 & HWCAP2_I8MM)  != 0;
 }
 #endif /* TN_POSIX && !TN_APPLE */
 
@@ -231,6 +235,7 @@ static void detect_arm_apple(TnCpuFeatures *f) {
     f->arm_dotprod   = sysctl_bool("hw.optional.arm.FEAT_DotProd");
     f->arm_sve2      = false;  /* Apple does not expose SVE2 */
     f->arm_bf16      = sysctl_bool("hw.optional.arm.FEAT_BF16");
+    f->arm_i8mm      = sysctl_bool("hw.optional.arm.FEAT_I8MM");
 }
 #endif /* TN_APPLE */
 
@@ -242,10 +247,14 @@ static void detect_arm_apple(TnCpuFeatures *f) {
 #ifndef PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE
 #define PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE 43
 #endif
+#ifndef PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE
+#define PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE 66   /* as llama.cpp ggml-feats.h defines it */
+#endif
 
 static void detect_arm_windows(TnCpuFeatures *f) {
     f->neon        = true;   /* mandatory on ARM64 */
     f->arm_dotprod = IsProcessorFeaturePresent(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE) != 0;
+    f->arm_i8mm    = IsProcessorFeaturePresent(PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE) != 0;
 }
 #endif /* TN_WIN32 */
 
@@ -416,6 +425,7 @@ void tn_cpu_features_report(const TnCpuFeatures *f) {
            f->arm_dotprod  ? "YES" : "no");
     printf("  SVE2         : %s\n", f->arm_sve2     ? "YES" : "no");
     printf("  BF16         : %s\n", f->arm_bf16     ? "YES" : "no");
+    printf("  I8MM         : %s\n", f->arm_i8mm     ? "YES" : "no");
     printf("  Apple Silicon: %s\n", f->apple_silicon? "YES" : "no");
 #endif
 #if TN_ARCH_RISCV

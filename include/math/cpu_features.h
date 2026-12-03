@@ -37,6 +37,7 @@ typedef struct {
     bool arm_dotprod;    /* SDOT/UDOT int8 — Cortex-A75+ 2017+, Apple M1+ */
     bool arm_sve2;       /* SVE2 scalable vectors — Cortex-X4+, Apple M4+ */
     bool arm_bf16;       /* ARM BF16 — Cortex-A78+, Apple M2+ */
+    bool arm_i8mm;       /* SMMLA int8 matrix multiply: Neoverse V1/V2/N2, Cortex-X2+, Apple M2+ */
 
     /* RISC-V features */
     bool rvv;            /* V: RVV 1.0 vectors (VLEN >= 128) */

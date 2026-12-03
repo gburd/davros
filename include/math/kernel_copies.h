@@ -121,6 +121,7 @@ const char *tn_kernel_copy_name(void);
 #define tn_dot_q5_1_q8_0 TN_KCOPY(tn_dot_q5_1_q8_0)
 #define tn_dot_q8_0_q8_0 TN_KCOPY(tn_dot_q8_0_q8_0)
 #define tn_q8_0_act_vnni_ok TN_KCOPY(tn_q8_0_act_vnni_ok)
+#define tn_q8_0_i8mm_ok TN_KCOPY(tn_q8_0_i8mm_ok)
 #define tn_quantize_q8_0_act TN_KCOPY(tn_quantize_q8_0_act)
 #define quantize_row_to_i8 TN_KCOPY(quantize_row_to_i8)
 #define quantize_row_to_i8_avx2 TN_KCOPY(quantize_row_to_i8_avx2)

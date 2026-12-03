@@ -456,6 +456,11 @@ int tn_q8_0_act_vnni_ok(void) {
     return KCOPY_PICK(tn_q8_0_act_vnni_ok)();
 }
 
+KCOPY_DECL(tn_q8_0_i8mm_ok);
+int tn_q8_0_i8mm_ok(void) {
+    return KCOPY_PICK(tn_q8_0_i8mm_ok)();
+}
+
 KCOPY_DECL(tn_quantize_q8_0_act);
 void tn_quantize_q8_0_act(TnQ8_0ActBlock *out, const float *x, int n_blocks) {
     KCOPY_PICK(tn_quantize_q8_0_act)(out, x, n_blocks);

@@ -836,6 +836,7 @@ typedef struct {
     const uint8_t *amx;           /* AMX-packed token groups (q8_0_amx.h), or NULL */
     size_t amx_group_bytes;
     const void *lane;             /* Q8aLanePack groups of 4 tokens (NEON dotprod), or NULL */
+    int i8mm;                     /* lane is in the i8mm layout: q8a_mm_tile_t runs */
 } Q8ATokensArgs;
 
 /* Tokens from which a Q8_0 multi-token GEMM runs on AMX. At 4 tokens the
@@ -1064,12 +1065,18 @@ typedef struct {
  * core, 4 x 4 137, 12 x 4 135, the q8_0_tile above 108 (2026-11-29). */
 #define Q8L_R 8
 
-/* Tokens act0[0..3] (each nb blocks) into nb Q8aLanePack blocks. */
-static void q8a_lane_pack(Q8aLanePack *p, const TnQ8_0ActBlock *act0, int nb) {
+/* Tokens act0[0..3] (each nb blocks) into nb Q8aLanePack blocks. With
+ * i8mm, q[4 p + c] instead holds bytes 8c..8c+7 of token 2p, then of token
+ * 2p + 1: the right operand of vmmlaq_s32 for token pair p. */
+static void q8a_lane_pack(Q8aLanePack *p, const TnQ8_0ActBlock *act0, int nb, int i8mm) {
     for (int b = 0; b < nb; b++)
         for (int t = 0; t < 4; t++) {
             const TnQ8_0ActBlock *a = act0 + (size_t)t * (size_t)nb + b;
-            for (int g = 0; g < 8; g++) memcpy(p[b].q[g] + 4 * t, a->qs + 4 * g, 4);
+            if (i8mm)
+                for (int c = 0; c < 4; c++)
+                    memcpy(p[b].q[4 * (t / 2) + c] + 8 * (t % 2), a->qs + 8 * c, 8);
+            else
+                for (int g = 0; g < 8; g++) memcpy(p[b].q[g] + 4 * t, a->qs + 4 * g, 4);
             p[b].d[t] = a->d;
         }
 }
@@ -1136,6 +1143,117 @@ static inline __attribute__((always_inline)) void q8a_lane_tile_t(
     }
 }
 
+#if TN_HAS_ARM_I8MM && Q8A_LANE
+/* The lane tile on i8mm (2026-12-03, row 4-05). vmmlaq_s32 multiplies a
+ * 2 x 8 int8 block by an 8 x 2 one into a 2 x 2 int32 tile: here two weight
+ * rows' 8 bytes (the halves of a 64-bit zip of the rows) by two tokens' same
+ * 8 bytes (Q8aLanePack in its i8mm layout), so four of them give rows r,
+ * r + 1 by tokens t, t + 1 the exact block sums, lanes [r t, r t+1, r+1 t,
+ * r+1 t+1], at half the instructions of the sdot-by-lane tile. The float
+ * update is the same fma(dw * da, isum, acc) per block, in order, so every
+ * result keeps the row dot's bits. */
+/* Block blk of rows r and r + 1 (row_bytes apart) as vmmlaq_s32's left
+ * operands: w[c] = bytes 8c..8c+7 of row r, then of row r + 1. */
+static inline void q8a_mm_weights(int type, const uint8_t *blk, size_t row_bytes,
+                                  int8x16_t w[4]) {
+    if (type == GGUF_TYPE_Q8_0) {
+        /* The rows' bytes as they lie: two 8-byte loads a register. */
+        const int8_t *q0 = (const int8_t *)(blk + 2), *q1 = q0 + row_bytes;
+        for (int c = 0; c < 4; c++)
+            w[c] = vcombine_s8(vld1_s8(q0 + 8 * c), vld1_s8(q1 + 8 * c));
+        return;
+    }
+    int8x16_t u0, u1, v0, v1;
+    q8a_lane_weights(type, blk, &u0, &u1);
+    q8a_lane_weights(type, blk + row_bytes, &v0, &v1);
+    w[0] = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(u0), vreinterpretq_s64_s8(v0)));
+    w[1] = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(u0), vreinterpretq_s64_s8(v0)));
+    w[2] = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(u1), vreinterpretq_s64_s8(v1)));
+    w[3] = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(u1), vreinterpretq_s64_s8(v1)));
+}
+
+/* Rows' scales as the 2 x 2 tile's lanes need them: [dr, dr, dr+1, dr+1]. */
+static inline float32x4_t q8a_mm_dw(const uint8_t *blk, size_t row_bytes) {
+    return vcombine_f32(vdup_n_f32(q8a_f16(blk)), vdup_n_f32(q8a_f16(blk + row_bytes)));
+}
+
+/* Tokens' scales for token pair p of a pack: [dt, dt+1, dt, dt+1]. */
+static inline float32x4_t q8a_mm_da(const Q8aLanePack *pk, int p) {
+    return vcombine_f32(vld1_f32(pk->d + 2 * p), vld1_f32(pk->d + 2 * p));
+}
+
+/* Store the 2 x 2 tile acc (lanes [r t, r t+1, r+1 t, r+1 t+1]) of rows
+ * r, r + 1 and tokens t, t + 1 at out (row r, token t). */
+static inline void q8a_mm_store(float32x4_t acc, float *out, size_t out_stride) {
+    float o[4];
+    vst1q_f32(o, acc);
+    for (int e = 0; e < 4; e++) out[(size_t)(e % 2) * out_stride + e / 2] = o[e];
+}
+
+static inline __attribute__((always_inline)) void q8a_mm_tile_t(
+    int type, size_t blk_bytes, const uint8_t *row0, size_t row_bytes, const Q8aLanePack *pk,
+    int nb, float *out, size_t out_stride) {
+    float32x4_t acc[Q8L_R / 2][2];   /* acc[row pair][token pair] */
+    for (int i = 0; i < Q8L_R / 2; i++) acc[i][0] = acc[i][1] = vdupq_n_f32(0.0f);
+    for (int b = 0; b < nb; b++) {
+        int8x16_t a[8];
+        for (int g = 0; g < 8; g++) a[g] = vld1q_s8(pk[b].q[g]);
+        const float32x4_t da0 = q8a_mm_da(pk + b, 0), da1 = q8a_mm_da(pk + b, 1);
+        for (int i = 0; i < Q8L_R / 2; i++) {
+            const uint8_t *blk = row0 + (size_t)(2 * i) * row_bytes + (size_t)b * blk_bytes;
+            int8x16_t w[4];
+            q8a_mm_weights(type, blk, row_bytes, w);
+            const float32x4_t dw = q8a_mm_dw(blk, row_bytes);
+            int32x4_t s0 = vdupq_n_s32(0), s1 = vdupq_n_s32(0);
+            for (int c = 0; c < 4; c++) {
+                s0 = vmmlaq_s32(s0, w[c], a[c]);
+                s1 = vmmlaq_s32(s1, w[c], a[4 + c]);
+            }
+            acc[i][0] = vfmaq_f32(acc[i][0], vmulq_f32(da0, dw), vcvtq_f32_s32(s0));
+            acc[i][1] = vfmaq_f32(acc[i][1], vmulq_f32(da1, dw), vcvtq_f32_s32(s1));
+        }
+    }
+    for (int i = 0; i < Q8L_R / 2; i++)
+        for (int p = 0; p < 2; p++)
+            q8a_mm_store(acc[i][p], out + (size_t)(2 * p) * out_stride + 2 * i, out_stride);
+}
+
+/* 4 rows x 8 tokens (two packs, pk0 and pk1) on i8mm: each pair of rows'
+ * weights, built once a block, meets four token pairs, where the 8 x 4
+ * tile above builds two rows' for two. The same per-block float update,
+ * so the same bits. */
+static inline __attribute__((always_inline)) void q8a_mm8_tile_t(
+    int type, size_t blk_bytes, const uint8_t *row0, size_t row_bytes, const Q8aLanePack *pk0,
+    const Q8aLanePack *pk1, int nb, float *out, size_t out_stride) {
+    float32x4_t acc[2][4];   /* acc[row pair][token pair] */
+    for (int i = 0; i < 2; i++)
+        for (int p = 0; p < 4; p++) acc[i][p] = vdupq_n_f32(0.0f);
+    for (int b = 0; b < nb; b++) {
+        int8x16_t a[16];
+        for (int g = 0; g < 8; g++) {
+            a[g] = vld1q_s8(pk0[b].q[g]);
+            a[8 + g] = vld1q_s8(pk1[b].q[g]);
+        }
+        const float32x4_t da[4] = { q8a_mm_da(pk0 + b, 0), q8a_mm_da(pk0 + b, 1),
+                                    q8a_mm_da(pk1 + b, 0), q8a_mm_da(pk1 + b, 1) };
+        for (int i = 0; i < 2; i++) {
+            const uint8_t *blk = row0 + (size_t)(2 * i) * row_bytes + (size_t)b * blk_bytes;
+            int8x16_t w[4];
+            q8a_mm_weights(type, blk, row_bytes, w);
+            const float32x4_t dw = q8a_mm_dw(blk, row_bytes);
+            for (int p = 0; p < 4; p++) {
+                int32x4_t s = vdupq_n_s32(0);
+                for (int c = 0; c < 4; c++) s = vmmlaq_s32(s, w[c], a[4 * p + c]);
+                acc[i][p] = vfmaq_f32(acc[i][p], vmulq_f32(da[p], dw), vcvtq_f32_s32(s));
+            }
+        }
+    }
+    for (int i = 0; i < 2; i++)
+        for (int p = 0; p < 4; p++)
+            q8a_mm_store(acc[i][p], out + (size_t)(2 * p) * out_stride + 2 * i, out_stride);
+}
+#endif
+
 /* One row of the lane task's tail: the row dot of the GEMM's type. */
 static float q8a_lane_row_dot(const Q8ATokensArgs *a, int r, int k) {
     const uint8_t *row = a->w + (size_t)r * a->row_bytes;
@@ -1158,11 +1276,31 @@ static inline __attribute__((always_inline)) void q8a_lane_run(
     const int r_end = end * Q8L_R < a->d ? end * Q8L_R : a->d;
     for (int r0 = start * Q8L_R; r0 < r_end; r0 += Q8L_R) {
         int k0 = 0;
+#if TN_HAS_ARM_I8MM && Q8A_LANE
+        if (r0 + Q8L_R <= a->d && a->i8mm)
+            for (; k0 + 8 <= a->n_tokens; k0 += 8)
+                for (int h = 0; h < Q8L_R; h += 4) {
+                    const Q8aLanePack *p0 = pk + (size_t)(k0 / 4) * a->n_blocks;
+                    q8a_mm8_tile_t(type, blk_bytes, a->w + (size_t)(r0 + h) * a->row_bytes,
+                                   a->row_bytes, p0, p0 + a->n_blocks, a->n_blocks,
+                                   a->out + (size_t)k0 * a->d + r0 + h, (size_t)a->d);
+                }
+#endif
         if (r0 + Q8L_R <= a->d)
-            for (; k0 + 4 <= a->n_tokens; k0 += 4)
-                q8a_lane_tile_t(type, blk_bytes, a->w + (size_t)r0 * a->row_bytes, a->row_bytes,
-                                pk + (size_t)(k0 / 4) * a->n_blocks, a->n_blocks,
-                                a->out + (size_t)k0 * a->d + r0, (size_t)a->d);
+            for (; k0 + 4 <= a->n_tokens; k0 += 4) {
+                const uint8_t *w0 = a->w + (size_t)r0 * a->row_bytes;
+                const Q8aLanePack *p0 = pk + (size_t)(k0 / 4) * a->n_blocks;
+                float *o0 = a->out + (size_t)k0 * a->d + r0;
+#if TN_HAS_ARM_I8MM && Q8A_LANE
+                if (a->i8mm) {
+                    q8a_mm_tile_t(type, blk_bytes, w0, a->row_bytes, p0, a->n_blocks, o0,
+                                  (size_t)a->d);
+                    continue;
+                }
+#endif
+                q8a_lane_tile_t(type, blk_bytes, w0, a->row_bytes, p0, a->n_blocks, o0,
+                                (size_t)a->d);
+            }
         const int r1 = r0 + Q8L_R < a->d ? r0 + Q8L_R : a->d;
         for (int r = r0; r < r1; r++)
             for (int k = k0; k < a->n_tokens; k++)
@@ -1187,6 +1325,21 @@ static void q8a_lane_task_q5_0(void *arg, int thread_id, int start, int end) {
 #else
 #define Q8A_LANE 0
 #endif
+
+int tn_q8_0_i8mm_ok(void) {
+#if TN_HAS_ARM_I8MM && Q8A_LANE
+    static int ok = -1;
+    if (ok < 0) {
+        /* Built with i8mm is not run with it: a binary for armv8.6-a on a Cortex-X1C (no
+         * i8mm) would end in SIGILL at the first SMMLA (review w8-cpuk-3 F3). */
+        const char *e = getenv("DAVROS_I8MM");
+        ok = tn_cpu_features_detect()->arm_i8mm && !(e && strcmp(e, "0") == 0);
+    }
+    return ok;
+#else
+    return 0;
+#endif
+}
 
 /* Work units are tiles of Q8T_R rows (Q8_0), of Q4T_R rows (Q4_0 and Q5_0
  * on AVX2) or single rows (the rest). */
@@ -1261,14 +1414,15 @@ static TN_THREAD_LOCAL TnThreadBuf s_q8a_lane;
 
 /* The whole groups of 4 tokens in lane form, or NULL (fewer than 4 tokens,
  * OOM: the q8_0_tile runs). */
-static const void *lane_pack_tokens(const TnQ8_0ActBlock *acts, int nb, int n_tokens) {
+static const void *lane_pack_tokens(const TnQ8_0ActBlock *acts, int nb, int n_tokens,
+                                    int i8mm) {
     const int groups = n_tokens / 4;
     if (groups == 0) return NULL;
     Q8aLanePack *pk = (Q8aLanePack *)tn_thread_buf(
         &s_q8a_lane, (size_t)groups * (size_t)nb * sizeof(Q8aLanePack));
     if (!pk) return NULL;
     for (int g = 0; g < groups; g++)
-        q8a_lane_pack(pk + (size_t)g * nb, acts + (size_t)g * 4 * nb, nb);
+        q8a_lane_pack(pk + (size_t)g * nb, acts + (size_t)g * 4 * nb, nb, i8mm);
     return pk;
 }
 #endif
@@ -1312,7 +1466,7 @@ int parallel_matmul_q8a_tokens(float *out, const float *x, const uint8_t *w,
     for (int k = 0; k < n_tokens; k++)
         tn_quantize_q8_0_act(acts + (size_t)k * nb, x + (size_t)k * n, nb);
     Q8ATokensArgs a = { out, w, acts, (size_t)nb * blk, nb, gguf_type,
-                        tn_q8_0_act_vnni_ok(), n_tokens, d, NULL, 0, NULL };
+                        tn_q8_0_act_vnni_ok(), n_tokens, d, NULL, 0, NULL, 0 };
     if (gguf_type == GGUF_TYPE_Q8_0)
         a.amx = amx_pack_tokens(acts, nb, n_tokens, &a.amx_group_bytes);
     if (a.amx) {
@@ -1326,7 +1480,7 @@ int parallel_matmul_q8a_tokens(float *out, const float *x, const uint8_t *w,
 #if Q8A_LANE
     if ((gguf_type == GGUF_TYPE_Q8_0 || gguf_type == GGUF_TYPE_Q4_0 ||
          gguf_type == GGUF_TYPE_Q5_0) &&
-        (a.lane = lane_pack_tokens(acts, nb, n_tokens)) != NULL) {
+        (a.lane = lane_pack_tokens(acts, nb, n_tokens, (a.i8mm = tn_q8_0_i8mm_ok()))) != NULL) {
         const int units = (d + Q8L_R - 1) / Q8L_R;
         void (*task)(void *, int, int, int) = gguf_type == GGUF_TYPE_Q4_0 ? q8a_lane_task_q4_0
                                             : gguf_type == GGUF_TYPE_Q5_0 ? q8a_lane_task_q5_0
