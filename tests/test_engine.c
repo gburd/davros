@@ -288,7 +288,10 @@ static void backlog_tests(void) {
     admit(&a);
     for (int i = 0; i < 50 && !a.started; i++) pump_one(10LL * 1000000LL);
     admit(&b);
-    pump_one(20LL * 1000000LL);
+    /* The engine publishes b's join on its own fiber: wait for it (a runs
+     * 30 pieces of 2 ms, so it is still running), not one fixed pump. */
+    for (int i = 0; i < 50 && atomic_load(&SH.queued_tokens) < 120 && !a.done; i++)
+        pump_one(2LL * 1000000LL);
     TEST_ASSERT_EQ(atomic_load(&SH.queued_tokens), 120, "two requests' prompts in the backlog");
     admit(&c);
     wait_done(all, 3, 5000);
