@@ -5268,6 +5268,12 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
         topts.key_file = ctx->server_config.tls_key;
         topts.min_version = XTC_TLS_VER_12;
         topts.alpn_protos = "\x08http/1.1";
+        /* --tls-session-tickets: TLS 1.3 resumes by ticket, 1.2 also by the
+         * server's session-ID cache. libxtc makes the ticket key per
+         * process when none is loaded. */
+        topts.session_tickets = ctx->server_config.tls_session_tickets;
+        topts.session_cache_size = ctx->server_config.tls_session_tickets > 0
+                                       ? DAVROS_TLS_SESSION_CACHE : 0;
         int trc = xtc_tls_ctx_create(XTC_TLS_SERVER, &topts, &ctx->tls);
         if (trc != XTC_OK) {
             fprintf(stderr, "Error: --tls-cert %s / --tls-key %s: %s (want a PEM certificate "

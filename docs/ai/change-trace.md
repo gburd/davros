@@ -184,6 +184,19 @@
   `ternary_matmul_packed_vnni_quant()`. `TN_CALIB_VERSION` 4: old caches timed one kernel under
   several names. test_threading checks the forced kernel's bits on both pool paths.
 
+### 2026-12-03: --tls-session-tickets, TLS session resumption (wip/w8-xtc8c, row 3-33)
+
+- What: `--tls-session-tickets <s>` (args, `--help`, davros_config.c, `/v1/config`
+  `features.tls_session_tickets_s`, WEBUI_GUIDE) sets `xtc_tls_opts_t.session_tickets` and a
+  1024-entry `session_cache_size` (TLS 1.2) on the server context. 0, the default, is off.
+  Needs `--tls-cert`; at most 604800 (RFC 8446's ticket lifetime cap).
+- Why: libxtc 2.5 (report 29.5) made resumption possible; through 2.4 it was off with no knob.
+- Key: none loaded, so libxtc's backend makes a per-process key; a restart ends every session.
+  Loading a shared key (`xtc_tls_ctx_set_ticket_keys`, for several servers behind one address)
+  and rotating it are not done: no one has asked for a fleet behind one name.
+- Test: e2e_tls reconnects with `openssl s_client -sess_out`/`-sess_in`: New without the flag,
+  Reused for TLS 1.3 and 1.2 with it; a tree that never sets the options fails the second check.
+
 ### 2026-12-03: --isolate-engine step buffers are unnamed memfds (wip/w8-xtc8c, row 2-25)
 
 - What: `iso_shm_*` (backend/isolate.c) make each part's step buffers with `memfd_create`

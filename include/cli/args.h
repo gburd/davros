@@ -95,6 +95,7 @@ typedef struct {
     char     *static_dir;      /* --static-dir <path>: serve UI from disk (dev mode)   */
     char     *tls_cert;        /* --tls-cert <pem>: serve HTTPS with this certificate  */
     char     *tls_key;         /* --tls-key <pem>: the certificate's private key       */
+    int       tls_session_tickets; /* --tls-session-tickets <s>: resumption, 0 = off  */
     WebUiMode web_ui_mode;     /* --web-ui <auto|on|off>: default auto                 */
     /* Phase 22.3: CLI/REPL polish */
     TnColorMode color_mode;    /* --color <auto|always|never>: default auto            */

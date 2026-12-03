@@ -307,6 +307,8 @@ char *api_config_json(const ApiContext *ctx) {
     jb_int(&jb, ctx ? ctx->server_config.grammar_memory_mb : DAVROS_GRAMMAR_MEMORY_MB_DEFAULT);
     jb_raw(&jb, ","); jb_key(&jb, "grammar_memory_used_bytes"); jb_int(&jb, (long long)gbnf_memory_used());
     jb_raw(&jb, ","); jb_key(&jb, "tls"); jb_bool(&jb, ctx && ctx->tls);
+    jb_raw(&jb, ","); jb_key(&jb, "tls_session_tickets_s");
+    jb_int(&jb, ctx && ctx->tls ? ctx->server_config.tls_session_tickets : 0);
     jb_raw(&jb, ","); jb_key(&jb, "host");
     jb_str(&jb, ctx && ctx->server_config.host ? ctx->server_config.host : "127.0.0.1");
     jb_raw(&jb, ","); jb_key(&jb, "tls_available"); jb_bool(&jb, conn_tls_available());

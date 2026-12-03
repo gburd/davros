@@ -1662,6 +1662,7 @@ int main(int argc, char **argv) {
         if (args.tls_cert) {
             api_ctx.server_config.tls_cert = strdup(args.tls_cert);
             api_ctx.server_config.tls_key = strdup(args.tls_key);
+            api_ctx.server_config.tls_session_tickets = args.tls_session_tickets;
         }
         if (args.vision_path && args.proj_path) {
             api_ctx.server_config.vision_path = strdup(args.vision_path);

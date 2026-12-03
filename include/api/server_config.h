@@ -38,6 +38,10 @@
  * cpp-httplib uses the same 5). --keep-alive-requests: requests one
  * connection may carry (cpp-httplib's 100). */
 #define DAVROS_KEEPALIVE_TIMEOUT_DEFAULT  5
+/* --tls-session-tickets: at most a week, RFC 8446 4.6.1's ticket_lifetime cap. */
+#define DAVROS_TLS_SESSION_TICKETS_MAX    604800
+/* The TLS 1.2 session-ID cache's entries with --tls-session-tickets. */
+#define DAVROS_TLS_SESSION_CACHE          1024
 #define DAVROS_KEEPALIVE_REQUESTS_DEFAULT 100
 #define DAVROS_KEEPALIVE_REQUESTS_MAX     (1 << 30)
 /* --grammar-memory-mb: the run-time memory of every request's grammar
@@ -91,6 +95,7 @@ typedef struct {
     char         *host;        /* --host: bind address (NULL: 127.0.0.1; api/bind_addr.h) */
     char         *tls_cert;    /* --tls-cert: PEM certificate chain; set = HTTPS only */
     char         *tls_key;     /* --tls-key: PEM private key of tls_cert */
+    int           tls_session_tickets;   /* --tls-session-tickets: ticket life in s, 0 off */
     char         *lora_dir;    /* --lora-dir: POST /v1/lora/load reads adapters from here (NULL: refused) */
     /* Phase 22.2: image uploads via the web UI's image_url content parts.
      * Mirrors CliArgs.vision_path/proj_path — NULL means vision is disabled

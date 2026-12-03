@@ -13,6 +13,8 @@
 #   - a client that connects and sends nothing is closed after
 #     --client-timeout (the handshake has the read deadline);
 #   - a shutdown while a client is mid-handshake leaks no session;
+#   - --tls-session-tickets: a reconnecting client resumes its session
+#     (TLS 1.3 and 1.2); without it, it does not;
 #   - a certificate that does not match its key, and a missing file, stop
 #     the server at start with an error naming the files.
 # Skips (exit 0) when the binary has no TLS (`make TLS=0`, or no OpenSSL).
@@ -212,6 +214,42 @@ kill "$HALF" 2>/dev/null; wait "$HALF" 2>/dev/null
 [ "$rc" = 0 ] && ! grep -q "LeakSanitizer" "$TMP/server.log" \
     && pass "SIGTERM mid-handshake: exits 0, no leaked session" \
     || { fail "SIGTERM mid-handshake: exit $rc"; grep -A12 "LeakSanitizer" "$TMP/server.log" | head -20; }
+
+# 4c. --tls-session-tickets: a client that reconnects with the session of
+#     its last connection resumes it (TLS 1.3 by ticket, 1.2 by the session
+#     cache); without the flag (the servers above) it never does.
+# reconnect <tls flag>: two s_client connections, the second offering the
+# first's session; prints "Reused" or "New" for the second ("New" too when
+# the first got no session to offer: a TLS 1.2 server with no cache).
+reconnect() {
+    rm -f "$TMP/sess"
+    echo | timeout 10 openssl s_client -connect "127.0.0.1:$PORT" "$1" -CAfile "$TMP/a.crt" \
+        -sess_out "$TMP/sess" -ign_eof > /dev/null 2>&1
+    [ -s "$TMP/sess" ] || { echo New; return; }
+    echo | timeout 10 openssl s_client -connect "127.0.0.1:$PORT" "$1" -CAfile "$TMP/a.crt" \
+        -sess_in "$TMP/sess" 2>/dev/null | grep -m1 -oE '^(Reused|New)'
+}
+start_server --tls-cert "$TMP/a.crt" --tls-key "$TMP/a.key" \
+    || fail "the TLS server did not start (off)"
+r13=$(reconnect -tls1_3); r12=$(reconnect -tls1_2)
+[ "$r13" = New ] && [ "$r12" = New ] \
+    && pass "no --tls-session-tickets: a reconnect is a full handshake" \
+    || fail "resumption off: TLS 1.3 '$r13', 1.2 '$r12'"
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+start_server --tls-cert "$TMP/a.crt" --tls-key "$TMP/a.key" --tls-session-tickets 300 \
+    || fail "the TLS server did not start (tickets)"
+r13=$(reconnect -tls1_3); r12=$(reconnect -tls1_2)
+[ "$r13" = Reused ] && [ "$r12" = Reused ] \
+    && pass "--tls-session-tickets 300: a reconnect resumes (TLS 1.3 and 1.2)" \
+    || fail "resumption on: TLS 1.3 '$r13', 1.2 '$r12'"
+curl -s "${CA[@]}" "$H/v1/config" | grep -q '"tls_session_tickets_s":300' \
+    && pass "/v1/config: tls_session_tickets_s 300" || fail "/v1/config tls_session_tickets_s"
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+$BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check \
+    --tls-session-tickets 300 > "$TMP/nocert.log" 2>&1
+rc=$?
+[ "$rc" != 0 ] && grep -q -- "--tls-session-tickets needs --tls-cert" "$TMP/nocert.log" \
+    && pass "--tls-session-tickets without --tls-cert is refused" || fail "tickets alone: exit $rc"
 
 # 5. A certificate that does not match its key, and a missing key, stop the
 #    start with an error that names the files.

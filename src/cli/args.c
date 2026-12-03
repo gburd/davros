@@ -381,6 +381,10 @@ void print_usage(const char *prog_name) {
     printf("                      chain instead of plain HTTP; needs --tls-key.\n");
     printf("  --tls-key <pem>     PEM private key of --tls-cert (unencrypted). Read at start;\n");
     printf("                      restart to rotate. --host makes HTTPS reachable off-host.\n");
+    printf("  --tls-session-tickets <s> Let an HTTPS client that reconnects resume its TLS\n");
+    printf("                      session for this many seconds instead of a full handshake\n");
+    printf("                      (TLS 1.3 tickets; a session cache for TLS 1.2). Default 0:\n");
+    printf("                      off. The ticket key is this process's own, made at start.\n");
     printf("  --kv-disk-dir <dir> Keep prompt KV checkpoints in DIR, one file each, so a\n");
     printf("                      restarted server (or another one on the same DIR)\n");
     printf("                      skips re-reading prompts it has seen (default: off)\n");
@@ -1354,6 +1358,14 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->tls_cert = argv[++i];
         } else if (strcmp(argv[i], "--tls-key") == 0 && i + 1 < argc) {
             args->tls_key = argv[++i];
+        } else if (strcmp(argv[i], "--tls-session-tickets") == 0 && i + 1 < argc) {
+            args->tls_session_tickets = atoi(argv[++i]);
+            if (args->tls_session_tickets < 0 ||
+                args->tls_session_tickets > DAVROS_TLS_SESSION_TICKETS_MAX) {
+                fprintf(stderr, "Error: --tls-session-tickets must be 0..%d seconds\n",
+                        DAVROS_TLS_SESSION_TICKETS_MAX);
+                return TN_ERR_INVALID_CONFIG;
+            }
         } else if (strcmp(argv[i], "--static-dir") == 0 && i + 1 < argc) {
             args->static_dir = argv[++i];
         } else if (strcmp(argv[i], "--web-ui") == 0 && i + 1 < argc) {
@@ -1509,6 +1521,10 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     }
     if (!args->tls_cert != !args->tls_key) {
         fprintf(stderr, "Error: --tls-cert and --tls-key go together\n");
+        return TN_ERR_INVALID_CONFIG;
+    }
+    if (args->tls_session_tickets > 0 && !args->tls_cert) {
+        fprintf(stderr, "Error: --tls-session-tickets needs --tls-cert\n");
         return TN_ERR_INVALID_CONFIG;
     }
     if (args->device && strcmp(args->device, "cpu") != 0 && !args->server_mode) {
