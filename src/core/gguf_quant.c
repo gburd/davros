@@ -2174,6 +2174,41 @@ void gguf_dequant_iq1_s(float *out, const void *data, size_t n_elems) {
     for (size_t i = done; i < n_elems; i++) out[i] = 0.0f;
 }
 
+/* ── TQ1_0 (2026-12-03) ───────────────────────────────────────────────────── */
+/*
+ * Ternary, 1.6875 bpw (256 elements, 54 bytes): qs[48] holds 5 weights a
+ * byte in base 3 (weights 0-159 from bytes 0-31, 32 a step of the digit,
+ * then 160-239 from bytes 32-47, 16 a step), qh[4] 4 weights a byte (240-255,
+ * 4 a step), then an fp16 d. Digit n of byte q is ((uint8_t)(q * 3^n) * 3)
+ * >> 8; the weight is d * (digit - 1). As llama.cpp's dequantize_row_tq1_0.
+ */
+#define TQ1_0_BYTES 54
+
+int tn_tq1_0_digit(uint8_t q, int n) {
+    static const uint8_t pow3[6] = { 1, 3, 9, 27, 81, 243 };
+    const uint8_t r = (uint8_t)(q * pow3[n]);
+    return (((uint16_t)r * 3) >> 8) - 1;
+}
+
+void gguf_dequant_tq1_0(float *out, const void *data, size_t n_elems) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t b = 0; b < n_elems / 256; b++) {
+        const uint8_t *blk = p + b * TQ1_0_BYTES, *qs = blk, *qh = blk + 48;
+        uint16_t d_bits;
+        memcpy(&d_bits, blk + 52, 2);
+        float d = fp16_to_f32(d_bits);
+        if (!(d == d)) d = 0.0f;  /* NaN guard */
+        float *y = out + b * 256;
+        for (int n = 0; n < 5; n++)
+            for (int m = 0; m < 32; m++) *y++ = d * (float)tn_tq1_0_digit(qs[m], n);
+        for (int n = 0; n < 5; n++)
+            for (int m = 0; m < 16; m++) *y++ = d * (float)tn_tq1_0_digit(qs[32 + m], n);
+        for (int n = 0; n < 4; n++)
+            for (int j = 0; j < 4; j++) *y++ = d * (float)tn_tq1_0_digit(qh[j], n);
+    }
+    for (size_t i = n_elems / 256 * 256; i < n_elems; i++) out[i] = 0.0f;
+}
+
 /* ── IQ1_M ────────────────────────────────────────────────────────────────── */
 /*
  * 1.75 bpw (256 elements, 56 bytes per super-block, no top-level `d` field):
@@ -2307,6 +2342,7 @@ int gguf_dequant(float *out, const void *data, int type, size_t n_elems) {
     case GGUF_TYPE_IQ3_S:   gguf_dequant_iq3_s(out, data, n_elems); return 0;
     case GGUF_TYPE_IQ1_S:   gguf_dequant_iq1_s(out, data, n_elems); return 0;
     case GGUF_TYPE_IQ1_M:   gguf_dequant_iq1_m(out, data, n_elems); return 0;
+    case GGUF_TYPE_TQ1_0:   gguf_dequant_tq1_0(out, data, n_elems); return 0;
     case GGUF_TYPE_IQ4_NL:  gguf_dequant_iq4_nl(out, data, n_elems); return 0;
     case GGUF_TYPE_IQ4_XS:  gguf_dequant_iq4_xs(out, data, n_elems); return 0;
     case GGUF_TYPE_NVFP4:   gguf_dequant_nvfp4(out, data, n_elems); return 0;

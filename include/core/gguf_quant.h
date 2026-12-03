@@ -40,6 +40,10 @@ extern const uint64_t tn_iq2xxs_grid[256];
 /* IQ1_S / IQ1_M codebook (llama.cpp iq1s_grid): 8 signed bytes (-1, 0, 1)
  * per entry. */
 extern const uint64_t tn_iq1s_grid[2048];
+/* TQ1_0 (ternary, 54 bytes a 256-weight block): digit n (0..4) of base-3
+ * byte q as -1, 0 or 1, llama.cpp's ((uint8_t)(q * 3^n) * 3 >> 8) - 1. */
+int tn_tq1_0_digit(uint8_t q, int n);
+void gguf_dequant_tq1_0(float *out, const void *data, size_t n_elems);
 void gguf_dequant_iq2_xs(float *out, const void *data, size_t n_elems);
 void gguf_dequant_iq2_s(float *out, const void *data, size_t n_elems);
 void gguf_dequant_iq3_xxs(float *out, const void *data, size_t n_elems);

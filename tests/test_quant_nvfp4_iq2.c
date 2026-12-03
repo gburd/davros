@@ -147,6 +147,49 @@ static void test_iq1s_dot(void) {
     }
 }
 
+/* Pack digits t[k] (0, 1, 2 for -1, 0, 1) as llama.cpp's
+ * quantize_row_tq1_0_ref does: weight m + 32 n of the first 160 in byte m,
+ * 160 + m + 16 n in byte 32 + m, 240 + j + 4 n in qh byte j; digit n first
+ * (most significant), then ceil(q * 256 / 243). */
+static uint8_t tq1_pack(const uint8_t *t, int n_digits, int stride) {
+    unsigned q = 0;
+    for (int n = 0; n < n_digits; n++) q = q * 3 + t[n * stride];
+    for (int n = n_digits; n < 5; n++) q *= 3;
+    return (uint8_t)((q * 256 + 242) / 243);
+}
+
+/* TQ1_0 (2026-12-03, row 5-106): dequant recovers llama.cpp-packed
+ * ternary weights exactly, and the dot equals dequant . activation. */
+static void test_tq1_0(void) {
+    for (uint32_t seed = 1; seed <= 4; seed++) {
+        uint8_t w[NB_IQ * TN_TQ1_0_BYTES], scratch[NB_IQ * TN_IQ2XXS_BYTES], t[256];
+        TnQ8KActBlock a[NB_IQ];
+        float y[NB_IQ * 256];
+        int exact = 1;
+        iq_case(scratch, a, seed);
+        for (int b = 0; b < NB_IQ; b++) {
+            uint8_t *blk = w + TN_TQ1_0_BYTES * b;
+            ref_fill(t, sizeof(t), 0x6000u + 16 * seed + (uint32_t)b);
+            for (int k = 0; k < 256; k++) t[k] %= 3;
+            for (int m = 0; m < 32; m++) blk[m] = tq1_pack(t + m, 5, 32);
+            for (int m = 0; m < 16; m++) blk[32 + m] = tq1_pack(t + 160 + m, 5, 16);
+            for (int j = 0; j < 4; j++) blk[48 + j] = tq1_pack(t + 240 + j, 4, 4);
+            const uint16_t d = 0x3c00 - (uint16_t)(0x400 * b);   /* 1, 0.5, 0.25, ... */
+            memcpy(blk + 52, &d, 2);
+            gguf_dequant_tq1_0(y + 256 * b, blk, 256);
+            for (int k = 0; k < 256; k++)
+                exact &= y[256 * b + k] == (float)(t[k] - 1) / (float)(1 << b);
+        }
+        TEST_ASSERT(exact, "TQ1_0 dequant == llama.cpp-packed ternary weights");
+        const float got = tn_dot_tq1_0_q8k(w, a, NB_IQ);
+        double ref = 0.0;
+        for (int i = 0; i < NB_IQ * 256; i++)
+            ref += (double)y[i] * a[i / 256].qs[i % 256] * a[i / 256].d;
+        TEST_ASSERT(fabs(ref - got) <= 1e-5 * fabs(ref) + 1e-6,
+                    "TQ1_0 dot == dequant . activation");
+    }
+}
+
 static void test_iq2xxs_dot(void) {
     static const float want[4] = { -0x1.a2ed74p+1f, -0x1.382414p+4f, -0x1.b0348cp+0f, 0x1.caeddp+0f };
     for (uint32_t seed = 1; seed <= 4; seed++) {
@@ -209,6 +252,7 @@ int main(void) {
     RUN_TEST(test_nvfp4_dot);
     RUN_TEST(test_iq2xxs_dot);
     RUN_TEST(test_iq1s_dot);
+    RUN_TEST(test_tq1_0);
     RUN_TEST(test_nvfp4_matmul);
     TEST_SUMMARY();
 }

@@ -182,6 +182,7 @@ static size_t gguf_block_size(GGUFType t) {
         case GGUF_TYPE_IQ3_XXS: return 98;  /* d(2) + qs[96] */
         case GGUF_TYPE_IQ3_S:   return 110; /* d(2) + qs[64] + qh[8] + signs[32] + scales[4] */
         case GGUF_TYPE_IQ1_S:   return 50;  /* d(2) + qs[32] + qh[8]*u16(16) */
+        case GGUF_TYPE_TQ1_0:   return 54;  /* qs[48] + qh[4] + d(2) */
         case GGUF_TYPE_IQ1_M:   return 56;  /* qs[32] + qh[16] + scales[8], no top-level d */
         case GGUF_TYPE_IQ4_XS:  return 136; /* d(2) + scales_h(2) + scales_l[4] + qs[128] */
         /* PrismML's group-128 packing (see gguf_quant.c's gguf_dequant_q2_0
@@ -214,7 +215,7 @@ static size_t gguf_type_align(GGUFType t) {
         case GGUF_TYPE_Q2_0: case GGUF_TYPE_Q3_K: case GGUF_TYPE_Q6_K:
         case GGUF_TYPE_IQ2_XXS: case GGUF_TYPE_IQ2_XS: case GGUF_TYPE_IQ2_S:
         case GGUF_TYPE_IQ3_XXS: case GGUF_TYPE_IQ3_S:  case GGUF_TYPE_IQ1_S:
-        case GGUF_TYPE_IQ4_NL:  case GGUF_TYPE_IQ4_XS: return 2;
+        case GGUF_TYPE_IQ4_NL:  case GGUF_TYPE_IQ4_XS: case GGUF_TYPE_TQ1_0: return 2;
         default:             return 1;   /* I8, IQ1_M (bytes only), I2_S, unknown */
     }
 }
@@ -233,7 +234,7 @@ static size_t gguf_block_elems(GGUFType t) {
         case GGUF_TYPE_IQ2_XXS: case GGUF_TYPE_IQ2_XS: case GGUF_TYPE_IQ2_S:
         case GGUF_TYPE_IQ3_XXS: case GGUF_TYPE_IQ3_S:
         case GGUF_TYPE_IQ1_S: case GGUF_TYPE_IQ1_M:
-        case GGUF_TYPE_IQ4_XS: return 256;
+        case GGUF_TYPE_IQ4_XS: case GGUF_TYPE_TQ1_0: return 256;
         default: return 1;
     }
 }
@@ -609,6 +610,7 @@ const char *gguf_type_name(GGUFType t) {
         case GGUF_TYPE_IQ3_S:   return "IQ3_S";
         case GGUF_TYPE_IQ1_S:   return "IQ1_S";
         case GGUF_TYPE_IQ1_M:   return "IQ1_M";
+        case GGUF_TYPE_TQ1_0:   return "TQ1_0";
         case GGUF_TYPE_IQ4_XS:  return "IQ4_XS";
         case GGUF_TYPE_IQ4_NL: return "IQ4_NL";
         case GGUF_TYPE_Q2_0: return "Q2_0";

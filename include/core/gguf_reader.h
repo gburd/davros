@@ -55,6 +55,8 @@ typedef enum {
     GGUF_TYPE_F64    = 28,
     GGUF_TYPE_IQ1_M   = 29,
     GGUF_TYPE_BF16   = 30,
+    GGUF_TYPE_TQ1_0  = 34, /* 256 weights / 54 B: ternary, 5 a byte base 3 (48 B), 4 a byte
+                               (4 B), an f16 d (llama.cpp block_tq1_0) */
     GGUF_TYPE_MXFP4  = 39, /* 32 weights / 17 B: one E8M0 scale + 16 B E2M1 codes (GPT-OSS
                                experts; transformer/mxfp4_dot.h) */
     GGUF_TYPE_I2_S   = 36, /* Microsoft BitNet (bitnet.cpp) ternary: 4 weights/byte, 128-weight

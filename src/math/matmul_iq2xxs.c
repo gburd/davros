@@ -195,3 +195,30 @@ float tn_dot_iq1s_q8k(const uint8_t *row, const TnQ8KActBlock *a, int nb) {
     }
     return sumf;
 }
+
+/* ── TQ1_0 (2026-12-03) ───────────────────────────────────────────────────── */
+
+/* Block blk's exact sum of digit * q8 (the weight order of
+ * gguf_dequant_tq1_0). */
+static int32_t tq1_0_block_sum(const uint8_t *blk, const int8_t *q8) {
+    int32_t s = 0;
+    for (int n = 0; n < 5; n++)
+        for (int m = 0; m < 32; m++) s += tn_tq1_0_digit(blk[m], n) * q8[32 * n + m];
+    for (int n = 0; n < 5; n++)
+        for (int m = 0; m < 16; m++) s += tn_tq1_0_digit(blk[32 + m], n) * q8[160 + 16 * n + m];
+    for (int n = 0; n < 4; n++)
+        for (int j = 0; j < 4; j++) s += tn_tq1_0_digit(blk[48 + j], n) * q8[240 + 4 * n + j];
+    return s;
+}
+
+/* shortcut: a scalar digit decode per weight; a SIMD form (llama.cpp's
+ * vec_dot_tq1_0_q8_K multiplies by 3^n in 8-bit lanes) when a TQ1_0 model
+ * is run for speed rather than to load at all. */
+float tn_dot_tq1_0_q8k(const uint8_t *row, const TnQ8KActBlock *a, int nb) {
+    float sumf = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * TN_TQ1_0_BYTES;
+        sumf += iq2_f16(blk + 52) * a[b].d * (float)tq1_0_block_sum(blk, a[b].qs);
+    }
+    return sumf;
+}

@@ -620,6 +620,25 @@
   qwen3moe_run_state,run_state}.c, kv_cache/kv_strategy.c, engine/batch_core.c,
   backend/cpu_backend.c, quant/{fit_measure,imatrix_collect,trellis_hessian}.c, api/{http_server,
   served_model}.c, tests/{test_forward_batch,test_gguf_loader_checks}.c.
+### 2026-12-03: IQ1_S and TQ1_0 MoE experts; TQ1_0 loads (wip/w8-cpuk, ROADMAP 5.15, row 5-106)
+
+- What: `tn_dot_iq1s_q8k` (math/matmul_iq2xxs.c; llama.cpp's ggml_vec_dot_iq1_s_q8_K on Q8K
+  activations: exact int32 grid * q8 per sub-block, the delta from the bsums; the AVX2 form
+  applies the -1/0/1 grid by sign_epi8) with `tn_iq1s_grid` exported from gguf_quant.c.
+  GGUF type 34 TQ1_0: reader block size, alignment, block elems and name;
+  `gguf_dequant_tq1_0` as llama.cpp's dequantize_row_tq1_0 (dense projections load as F32);
+  `tn_dot_tq1_0_q8k` (scalar, exact int32 per block). moe_experts.c takes both as Q8K types.
+- Why: MiniMax-M2's small quants (47-56 GB) keep experts in IQ1_S, IQ2_XXS and TQ1_0; IQ2_XXS
+  had an expert dot, IQ1_S fell back to per-expert F32 decode, and a TQ1_0 tensor was refused.
+- Measured: fixtures only (MiniMax-M2's architecture is refused, row B13). TinyMixtral-4x248M
+  requantized to TQ1_0 by llama-quantize: davros loads and serves it, its text the same as
+  llama-server's on the file for nine words.
+- Not covered: SIMD for TQ1_0, dense IQ1_S/TQ1_0 kernels (F32 copies), an IQ1_S end-to-end model
+  (llama-quantize needs an imatrix for it).
+- Affected: include/core/gguf_quant.h, include/core/gguf_reader.h, include/math/matmul_iq2xxs.h,
+  include/math/kernel_copies.h, src/core/gguf_quant.c, src/core/gguf_reader.c,
+  src/core/gguf_loader.c, src/math/matmul_iq2xxs.c, src/math/kernel_dispatch.c,
+  src/transformer/moe_experts.c, tests/test_quant_nvfp4_iq2.c, tests/test_moe_experts.c.
 
 ### 2026-12-02: 8-bit KV cache on CUDA (wip/w8-cu8, ROADMAP 5.5, 5-96)
 

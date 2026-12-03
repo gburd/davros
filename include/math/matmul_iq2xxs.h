@@ -37,6 +37,12 @@
 #define TN_IQ1S_BYTES 50
 float tn_dot_iq1s_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_blocks);
 
+/* TQ1_0 (2026-12-03, also row 5-106): ternary, 54 bytes a 256-weight block
+ * (core/gguf_quant.h tn_tq1_0_digit has the layout). Per block the exact
+ * int32 sum of digit * q8, times d * d_act, summed in block order. */
+#define TN_TQ1_0_BYTES 54
+float tn_dot_tq1_0_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_blocks);
+
 /* One row of n_blocks super-blocks dotted with n_blocks Q8K blocks. */
 float tn_dot_iq2xxs_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_blocks);
 /* The scalar reference of the same dot (tests). */

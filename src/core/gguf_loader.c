@@ -362,6 +362,9 @@ static float *tensor_decode_f32(const GGUFTensor *t, size_t n_elems,
     case GGUF_TYPE_IQ1_M:
         gguf_dequant_iq1_m(buf, t->data, n_elems);
         break;
+    case GGUF_TYPE_TQ1_0:
+        gguf_dequant_tq1_0(buf, t->data, n_elems);
+        break;
     default:
         fprintf(stderr,
             "[gguf_loader] unsupported quant type %d ('%s') for tensor '%s'\n"
@@ -2008,6 +2011,7 @@ static size_t quant_bytes_for_elems(GGUFType type, size_t n_elems) {
     case GGUF_TYPE_IQ3_S: return (n_elems / 256) * 110;
     case GGUF_TYPE_IQ1_S: return (n_elems / 256) * 50;
     case GGUF_TYPE_IQ1_M: return (n_elems / 256) * 56;
+    case GGUF_TYPE_TQ1_0: return (n_elems / 256) * 54;
     case GGUF_TYPE_MXFP4: return (n_elems / 32) * 17;
     default: return 0;
     }
