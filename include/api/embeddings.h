@@ -52,4 +52,18 @@ char *api_embeddings_reply(const ApiContext *ctx, EmbedJob *ej, int *status);
 
 void api_embeddings_free(EmbedJob *ej);
 
+/* 1 when a decoder model's embeddings run in the batch core beside
+ * generation (--parallel N > 1 on the CPU), one prompt-only job per input
+ * (api_embeddings_rows), instead of as one exclusive job. */
+int api_embeddings_batched(const ApiContext *ctx);
+
+/* The per-input ENGINE_JOB_BATCHED jobs of ej (ej keeps them; n of them),
+ * each pooling its input's rows into its vector. NULL out of memory. The
+ * caller frees the returned list (not the jobs). */
+EngineJob **api_embeddings_rows(EmbedJob *ej, int *n);
+
+/* After every row job finished (ok) or the request failed (!ok): the
+ * vectors' mean and normalization, and ej's error for the reply. */
+void api_embeddings_rows_done(const ApiContext *ctx, EmbedJob *ej, int ok);
+
 #endif /* DAVROS_API_EMBEDDINGS_H */

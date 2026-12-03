@@ -53,4 +53,17 @@ char *api_rerank_reply(const ApiContext *ctx, RerankJob *rj, int *status);
 
 void api_rerank_free(RerankJob *rj);
 
+/* 1 when a causal reranker's pairs run in the batch core beside generation
+ * (--parallel N > 1 on the CPU), one prompt-only job per document. */
+int api_rerank_batched(const ApiContext *ctx);
+
+/* The per-document ENGINE_JOB_BATCHED jobs of rj (rj keeps them; n of
+ * them), each pooling its pair's last row. NULL out of memory. The caller
+ * frees the returned list (not the jobs). */
+EngineJob **api_rerank_rows(const ApiContext *ctx, RerankJob *rj, int *n);
+
+/* After every document job finished: the rank head over each pooled row,
+ * the scores, and rj's error for the reply. */
+void api_rerank_rows_done(const ApiContext *ctx, RerankJob *rj);
+
 #endif /* DAVROS_API_RERANK_H */

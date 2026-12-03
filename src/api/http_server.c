@@ -3874,6 +3874,121 @@ static void handle_connection(Conn *c) {
  * no engine: an error was sent; with no engine the job is leaked, since
  * the process is stopping: -503, the caller must not free it); a 503
  * before admission leaves the job to the caller. */
+/* Prompt-only jobs (decoder embeddings and causal rerank, ROADMAP 3.21/
+ * 5.9): jobs[0..n) are ENGINE_JOB_BATCHED, one per input, each pooling
+ * into its own gp.pool_out; they run in the batch core beside generation.
+ * At most the engine's slots are admitted at a time, the rest as each one
+ * finishes; a hang-up cancels every admitted job. Returns 1 when every job
+ * was DONE, 2 when one was REJECTED (its status in *status), 499 on a
+ * hang-up, or -503 when no engine came back (the jobs are leaked, the
+ * process is stopping: the caller must not free them). The first job's
+ * public_id names the request. */
+static int batched_wait(Conn *c, ApiContext *ctx, EngineJob *const *jobs, int n,
+                        const char *id_prefix, int *status, const char *extra_headers) {
+    const int64_t t_arrival = xtc_clock_mono();
+    for (int i = 0; i < n; i++) {
+        jobs[i]->requester = xtc_self();
+        snprintf(jobs[i]->public_id, sizeof(jobs[i]->public_id), "%s-%llx-%d", id_prefix,
+                 (unsigned long long)t_arrival, i);
+    }
+    snprintf(c->id, sizeof(c->id), "%s", jobs[0]->public_id);
+    (void)xtc_proc_set_label(c->id);
+    (void)xtc_tail_app(DV_TAIL_REQUEST, req_trace_key(c->id));
+    EngineShared *esh = engine_at(ctx, 0);
+    xtc_pid_t eng = engine_lookup(esh);
+    uint64_t eref = 0;
+    if (xtc_pid_is_none(eng) && atomic_load(&ctx->running))
+        eng = engine_wait_restart(esh, XTC_PID_NONE, ENGINE_RESTART_WAIT_NS);
+    else if (!xtc_pid_is_none(eng) && xtc_monitor(eng, &eref) != XTC_OK)
+        eng = XTC_PID_NONE;
+    const int cap = esh->capacity > 1 ? esh->capacity : 1;
+    int admitted = 0, done = 0, rc = 1, gone = 0;
+    while (done < admitted || (admitted < n && rc == 1 && !gone)) {
+        while (admitted < n && admitted - done < cap && rc == 1 && !gone) {
+            if (!atomic_load(&ctx->running) || xtc_pid_is_none(eng) ||
+                engine_admit(esh, jobs[admitted]) != 0) {
+                rc = admitted == 0 ? -503 : 2;
+                *status = 503;
+                break;
+            }
+            admitted++;
+        }
+        if (done >= admitted) break;
+        uint32_t rev = 0;
+        const uint32_t ev = XTC_IO_READABLE | XTC_IO_HUP | XTC_IO_ERR;
+        if (!gone && xtc_proc_wait_fd(c->fd, ev, -1, &rev) == XTC_OK && (rev & ev)) {
+            char tmp[256];
+            long nr = conn_probe(c->fd, tmp, sizeof(tmp));
+            if (nr > 0) keep_extra(c, tmp, (size_t)nr);
+            if ((nr != CONN_NO_DATA && nr <= 0) || (rev & (XTC_IO_HUP | XTC_IO_ERR))) {
+                gone = 1;
+                rc = 499;
+                for (int i = 0; i < admitted; i++) {
+                    atomic_store(&jobs[i]->cancel, 1);
+                    EngineCancelMsg cm;
+                    memset(&cm, 0, sizeof(cm));
+                    cm.kind = ENGINE_CANCEL;
+                    cm.reply_to = xtc_self();
+                    snprintf(cm.public_id, sizeof(cm.public_id), "%s", jobs[i]->public_id);
+                    cm.job = jobs[i];
+                    (void)xtc_send(eng, &cm, sizeof(cm));
+                }
+            }
+        }
+        void *m = NULL;
+        size_t sz = 0;
+        while (done < admitted && xtc_recv(&m, &sz, gone ? -1 : 0) == XTC_OK) {
+            xtc_down_info_t di = XTC_DOWN_INFO_INIT;
+            const uint8_t kind = sz ? ((uint8_t *)m)[0] : 0;
+            if (xtc_down_decode_ex(m, sz, &di) == XTC_OK) {
+                if (xtc_pid_eq(di.pid, eng)) {
+                    eng = engine_wait_restart(esh, eng, ENGINE_RESTART_WAIT_NS);
+                    if (xtc_pid_is_none(eng)) { xtc_free(m); rc = -503; goto out; }
+                }
+            } else if ((kind == ENGINE_DONE || kind == ENGINE_REJECTED) &&
+                       sz >= sizeof(EngineJobMsg)) {
+                const EngineJob *j = ((EngineJobMsg *)m)->job;
+                for (int i = 0; i < admitted; i++)
+                    if (jobs[i] == j) {
+                        done++;
+                        if (kind == ENGINE_REJECTED && rc == 1) {
+                            rc = 2;
+                            *status = j->reject_status ? j->reject_status : 503;
+                        }
+                    }
+            }
+            xtc_free(m);
+        }
+    }
+out:
+    if (eref) (void)xtc_demonitor(eref, XTC_DEMONITOR_FLUSH);
+    c->span.queue_s = (double)(xtc_clock_mono() - t_arrival) / 1e9;
+    if (rc == -503) {
+        c->keep = 0;
+        send_error_ex(c, 503, "Engine unavailable", extra_headers);
+    }
+    return rc;
+}
+
+/* batched_wait over rows[0..n) (NULL: out of memory), which it frees; on
+ * anything but 1 the error went out (or the client left) and *status says
+ * which, except -503, where the jobs are leaked with the stopping engine. */
+static int run_rows(Conn *c, ApiContext *ctx, EngineJob **rows, int n, const char *id_prefix,
+                    int *status, const char *extra_headers) {
+    if (!rows) {
+        *status = 500;
+        send_error_ex(c, 500, "out of memory", extra_headers);
+        return 500;
+    }
+    *status = 500;
+    const int r = batched_wait(c, ctx, rows, n, id_prefix, status, extra_headers);
+    free(rows);
+    if (r == 2) send_error_ex(c, *status, "The engine refused the request", extra_headers);
+    else if (r == 499) *status = 499;
+    else if (r == -503) *status = 503;
+    return r;
+}
+
 static int exclusive_wait(Conn *c, ApiContext *ctx, EngineJob *job, const char *id_prefix,
                           const char *extra_headers) {
     job->requester = xtc_self();
@@ -3885,8 +4000,9 @@ static int exclusive_wait(Conn *c, ApiContext *ctx, EngineJob *job, const char *
     (void)xtc_tail_app(DV_TAIL_REQUEST, req_trace_key(c->id));
     c->span.prompt_tokens = job->stats.prompt_tokens;   /* the parse counted them */
     gen_params_default(&job->gp);
-    int units = 0;
-    EngineShared *esh = engine_at(ctx, engine_for_job(ctx, job, &units));
+    int units = job->kind == ENGINE_JOB_BATCHED ? 1 : 0;
+    const int eng_k = engine_for_job(ctx, job, &units);
+    EngineShared *esh = engine_at(ctx, eng_k);
     xtc_pid_t eng = engine_lookup(esh);
     uint64_t eref = 0;
     if (xtc_pid_is_none(eng) && atomic_load(&ctx->running))
@@ -3945,6 +4061,7 @@ static int exclusive_wait(Conn *c, ApiContext *ctx, EngineJob *job, const char *
         if (gone && !got) break;   /* xtc_recv failed: not in a proc, nothing more to wait for */
     }
     if (eref) (void)xtc_demonitor(eref, XTC_DEMONITOR_FLUSH);
+    engine_unroute(ctx, eng_k, job->priority, units);
     if (got <= 0) {   /* shortcut: no engine came back; its job is leaked, the process is stopping */
         c->keep = 0;
         send_error_ex(c, 503, "Engine unavailable", extra_headers);
@@ -3972,6 +4089,22 @@ static int handle_embeddings(Conn *c, const char *body, size_t body_len, ApiCont
         return status;
     }
     EngineJob *job = api_embeddings_job(ej);
+    if (api_embeddings_batched(ctx)) {
+        /* Beside generation: a prompt-only batched job per input. */
+        int n = 0;
+        EngineJob **rows = api_embeddings_rows(ej, &n);
+        const int r = run_rows(c, ctx, rows, n, "embd", &status, extra_headers);
+        if (r == -503) return 503;   /* leaked with the stopping engine */
+        if (r != 1) {
+            api_embeddings_free(ej);
+            return status;
+        }
+        api_embeddings_rows_done(ctx, ej, 1);
+        char *json = api_embeddings_reply(ctx, ej, &status);
+        api_embeddings_free(ej);
+        send_json_heap(c, status, json, extra_headers);
+        return status;
+    }
     const int r = exclusive_wait(c, ctx, job, "embd", extra_headers);
     if (r == -503) return 503;   /* leaked with the stopping engine */
     if (r != 1) {
@@ -4062,6 +4195,22 @@ static int handle_rerank(Conn *c, const char *body, size_t body_len, ApiContext 
         return status;
     }
     EngineJob *job = api_rerank_job(rj);
+    if (api_rerank_batched(ctx)) {
+        /* Beside generation: a prompt-only batched job per document. */
+        int n = 0;
+        EngineJob **rows = api_rerank_rows(ctx, rj, &n);
+        const int r = run_rows(c, ctx, rows, n, "rr", &status, extra_headers);
+        if (r == -503) return 503;   /* leaked with the stopping engine */
+        if (r != 1) {
+            api_rerank_free(rj);
+            return status;
+        }
+        api_rerank_rows_done(ctx, rj);
+        char *json = api_rerank_reply(ctx, rj, &status);
+        api_rerank_free(rj);
+        send_json_heap(c, status, json, extra_headers);
+        return status;
+    }
     const int r = exclusive_wait(c, ctx, job, "rr", extra_headers);
     if (r == -503) return 503;
     if (r != 1) {

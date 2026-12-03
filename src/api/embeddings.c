@@ -17,11 +17,13 @@ static const char k_embed_tag = 'E';
 
 struct EmbedJob {
     EngineJob    job;        /* first: the engine hands back &job */
+    EngineJob   *rows;       /* [n] the per-input batched jobs (api_embeddings_rows), or NULL */
     int          n;          /* inputs */
     int        **ids;        /* [n] token ids of each input */
     int         *lens;       /* [n] */
     float       *vecs;       /* [n][dim], filled on the device thread */
     int          dim, out_dim, base64, total_tokens;
+    int          pooling;          /* the model's (cfg->pooling) */
     int          step_timeout_s;   /* the server's, for engine_job_limit_run */
     TernaryError err;
     int          stopped;          /* ENGINE_STOP_* when the run was cut short */
@@ -37,6 +39,7 @@ void api_embeddings_free(EmbedJob *ej) {
     free(ej->ids);
     free(ej->lens);
     free(ej->vecs);
+    free(ej->rows);
     free(ej);
 }
 
@@ -147,6 +150,7 @@ EmbedJob *api_embeddings_parse(const ApiContext *ctx, const char *body, size_t l
         return NULL;
     }
     ej->step_timeout_s = ctx->server_config.step_timeout_s;
+    ej->pooling = ctx->cfg->pooling;
     ej->job.stats.prompt_tokens = ej->total_tokens;   /* the request's span */
     /* An encoder model's jobs share passes with those queued beside them. */
     ej->job.kind = ctx->cfg->is_encoder ? ENGINE_JOB_ENCODER : ENGINE_JOB_EXCLUSIVE;
@@ -155,6 +159,45 @@ EmbedJob *api_embeddings_parse(const ApiContext *ctx, const char *body, size_t l
     ej->err = TN_ERR_UNSUPPORTED;
     *status = 200;
     return ej;
+}
+
+int api_embeddings_batched(const ApiContext *ctx) {
+    return ctx && !ctx->cfg->is_encoder && ctx->engine.core && ctx->parallel_slots > 1 &&
+           !ctx->n_parts;
+}
+
+EngineJob **api_embeddings_rows(EmbedJob *ej, int *n) {
+    *n = 0;
+    ej->rows = (EngineJob *)calloc((size_t)ej->n, sizeof(EngineJob));
+    EngineJob **list = (EngineJob **)malloc((size_t)ej->n * sizeof(EngineJob *));
+    if (!ej->rows || !list) { free(list); return NULL; }
+    for (int i = 0; i < ej->n; i++) {
+        EngineJob *j = &ej->rows[i];
+        j->kind = ENGINE_JOB_BATCHED;
+        gen_params_default(&j->gp);
+        j->gp.prompt_ids = ej->ids[i];
+        j->gp.n_prompt_ids = ej->lens[i];
+        j->gp.max_tokens = 0;
+        j->gp.pool_out = ej->vecs + (size_t)i * ej->dim;
+        j->gp.pool_mode = ej->pooling;
+        memset(j->gp.pool_out, 0, (size_t)ej->dim * sizeof(float));
+        j->prompt_tokens = ej->lens[i];
+        j->stats.prompt_tokens = ej->lens[i];
+        list[i] = j;
+    }
+    *n = ej->n;
+    return list;
+}
+
+void api_embeddings_rows_done(const ApiContext *ctx, EmbedJob *ej, int ok) {
+    ej->err = ok ? TN_OK : TN_ERR_INVALID_ARGS;
+    for (int i = 0; ok && i < ej->n; i++) {
+        if (ej->rows[i].stats.finish_reason != GEN_FINISH_STOP) {
+            ej->err = TN_ERR_INVALID_ARGS;
+            break;
+        }
+        embed_pool_finish(ctx->cfg, ej->vecs + (size_t)i * ej->dim, ej->lens[i]);
+    }
 }
 
 static int job_aborted(void *job) { return engine_job_should_stop((EngineJob *)job) != 0; }

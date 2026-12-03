@@ -35,6 +35,8 @@ struct RerankJob {
     TernaryError err;
     int          stopped;          /* ENGINE_STOP_* when the run was cut short */
     char         why[256];
+    EngineJob   *rows;             /* [n] the per-document batched jobs, or NULL */
+    float       *hidden;           /* [n][dim] their last rows' hidden states */
 };
 
 /* A causal reranker (Qwen3-Reranker): a decoder with a rank head. */
@@ -57,6 +59,8 @@ void api_rerank_free(RerankJob *rj) {
     for (int i = 0; rj->d && i < rj->n; i++) { free(rj->d[i].ids); free(rj->d[i].text); }
     free(rj->d);
     free(rj->model);
+    free(rj->rows);
+    free(rj->hidden);
     free(rj);
 }
 
@@ -293,6 +297,49 @@ RerankJob *api_rerank_parse(const ApiContext *ctx, const char *body, size_t len,
  * this many rows (llama.cpp batches its rerank sequences the same way). */
 #define RR_BATCH_ROWS 4096
 #define RR_BATCH_SEQS 64
+
+int api_rerank_batched(const ApiContext *ctx) {
+    return rr_decoder(ctx) && ctx->engine.core && ctx->parallel_slots > 1 && !ctx->n_parts;
+}
+
+EngineJob **api_rerank_rows(const ApiContext *ctx, RerankJob *rj, int *n) {
+    const int dim = ctx->cfg->dim;
+    *n = 0;
+    rj->rows = (EngineJob *)calloc((size_t)rj->n, sizeof(EngineJob));
+    rj->hidden = (float *)calloc((size_t)rj->n * (size_t)dim, sizeof(float));
+    EngineJob **list = (EngineJob **)malloc((size_t)rj->n * sizeof(EngineJob *));
+    if (!rj->rows || !rj->hidden || !list) { free(list); return NULL; }
+    for (int i = 0; i < rj->n; i++) {
+        EngineJob *j = &rj->rows[i];
+        j->kind = ENGINE_JOB_BATCHED;
+        gen_params_default(&j->gp);
+        j->gp.prompt_ids = rj->d[i].ids;
+        j->gp.n_prompt_ids = rj->d[i].n_ids;
+        j->gp.max_tokens = 0;
+        j->gp.pool_out = rj->hidden + (size_t)i * dim;
+        j->gp.pool_mode = ENC_POOL_LAST;
+        j->prompt_tokens = rj->d[i].n_ids;
+        j->stats.prompt_tokens = rj->d[i].n_ids;
+        list[i] = j;
+    }
+    *n = rj->n;
+    return list;
+}
+
+void api_rerank_rows_done(const ApiContext *ctx, RerankJob *rj) {
+    const int n_out = ctx->weights->rank->n_out;
+    float *o = (float *)malloc((size_t)n_out * sizeof(float));
+    rj->err = o ? TN_OK : TN_ERR_OOM;
+    for (int i = 0; i < rj->n && rj->err == TN_OK; i++) {
+        if (rj->rows[i].stats.finish_reason != GEN_FINISH_STOP) {
+            rj->err = TN_ERR_INVALID_ARGS;
+            break;
+        }
+        embed_rank_finish(ctx->weights, rj->hidden + (size_t)i * ctx->cfg->dim, o, ctx->tp);
+        rj->d[i].score = o[0];
+    }
+    free(o);
+}
 
 static int rr_aborted(void *job) { return engine_job_should_stop((EngineJob *)job) != 0; }
 

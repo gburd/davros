@@ -742,6 +742,24 @@
 - Affected: src/cuda/cu_model.c, src/cuda/cu_backend.c, CMakeLists.txt, tests/test_cu_model.c,
   tests/test_cu_prefill.c, tests/e2e_gpu_split.sh.
 
+### 2026-12-03: decoder embeddings and causal rerank as batch-core rows (wip/w8-batch2-emb, ROADMAP 3.21, 5.9)
+
+- What: `GenerationParams.pool_out/pool_mode` make a job prompt-only: gen_session runs its
+  prompt and samples nothing (`gen_session_row_pools` names the rows to pool), and the batch
+  core passes those rows to `transformer_forward_multi_rows` (`SpecBatchScratch.row_hidden/
+  hidden_out`), which writes their final-norm hidden states before the head; `consume_session`
+  sums (mean) or copies (first, last) them into `pool_out`. The prefill device takes no such job.
+  The server (`api_embeddings_batched`, `api_rerank_batched`: a decoder model, `--parallel` > 1,
+  no device parts) admits one ENGINE_JOB_BATCHED job per input or document through
+  `batched_wait` (at most the engine's slots at a time, every message drained per wake), then
+  `embed_pool_finish` (mean, L2) or `embed_rank_finish` (rank head) finishes each.
+- Why: an embeddings or rerank request on a chat-capable model was one exclusive job and stopped
+  every generating stream until it finished.
+- Affected: transformer/{forward,gen_session,embed}.c, engine/batch_core.c, api/{embeddings,
+  rerank,http_server}.c, include/{transformer/{gen_params,gen_session,embed}.h,
+  speculative/spec_scratch.h, api/{embeddings,rerank}.h}, tests/{test_batch_core_pool.c,
+  e2e_rows_beside_gen.sh}.
+
 ### 2026-12-03: encoder requests share encoder passes (wip/w8-batch2-enc, ROADMAP 3.21)
 
 - What: `ENGINE_JOB_ENCODER` (engine.h): exclusive, started as a group. `gather_riders`
