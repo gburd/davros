@@ -489,6 +489,21 @@
 - Affected: src/cuda/cu_model.c, src/cuda/cu_backend.c, CMakeLists.txt, tests/test_cu_model.c,
   tests/test_cu_prefill.c, tests/e2e_gpu_split.sh.
 
+### 2026-12-03: encoder requests share encoder passes (wip/w8-batch2-enc, ROADMAP 3.21)
+
+- What: `ENGINE_JOB_ENCODER` (engine.h): exclusive, started as a group. `gather_riders`
+  (engine.c) takes the encoder jobs at the queue head when one starts (at most 64), links them
+  through `EngineJob.ride`, sends each STARTED; riders hold no units and finish at the device
+  job's DONE. The hang watchdog reads progress from any job of the group. The server's
+  `run_exclusive` runs a group by API (`api_{embeddings,rerank,systemone}_run_group`): every
+  input of the group's jobs end to end through the encoder passes; the passes stop once every
+  job asked to stop. Encoder models only; decoder embeddings and causal rerank stay exclusive.
+  The DST makes a third of its runs' exclusive jobs encoder jobs (encoder_run).
+- Why: ROADMAP 3.21 "batched with other encoder work": concurrent requests ran one at a time.
+- Affected: engine/engine.c, include/engine/engine.h, api/{embeddings,rerank,systemone,
+  http_server}.c, include/api/{embeddings,rerank,systemone}.h, tests/{test_engine.c,
+  dst/engine.c,e2e_encoders.sh}.
+
 ### 2026-12-03: MLA and Qwen3.5 KV on the paged pool (wip/w8-batch2, ROADMAP 3.3)
 
 - What: `KvPoolShape` (kv_pool_create_shaped): a pool of other layers and heads than cfg's,
