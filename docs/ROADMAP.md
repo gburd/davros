@@ -910,8 +910,10 @@ and a placement planner decides which device runs which layers and which rows.
      [report](reports/vk-barrier-audit-2026-12-02.md));
    - TTFT under load (the 3.6 step budget); attention that splits long contexts; F16 KV;
      fused norm and matvec; overlap of the next step's sampling with the GPU;
-   - every other GGUF quant natively; ternary I2_S; QK-norm, YaRN, sliding windows;
-     MoE with expert gather; the paged KV of 3.3;
+   - every other GGUF quant natively; ternary I2_S; QK-norm, sliding windows;
+     MoE with expert gather; the paged KV of 3.3 (YaRN done 2026-12-02: rope.comp computes
+     rope.c's ramp and amplitude, relative L2 4.6e-6 against the CPU; LongRoPE and partial RoPE
+     still refused);
    - the CLI and REPL on the GPU (they refuse `--device` today);
    - `--gpu-attention gqa` as the default once measured on a G = 7 model in serving.
    (L)
