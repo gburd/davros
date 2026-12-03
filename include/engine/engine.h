@@ -255,6 +255,7 @@ typedef struct EngineShared {
     atomic_int                recovering;    /* 1 between a restart and the device going idle */
     atomic_int                hung;          /* a device job passed step_timeout_s */
     atomic_int                pressure_drops; /* prompt stores dropped for memory pressure */
+    atomic_llong              admit_waits;    /* engine_admit wake sends that waited > 10 ms */
     /* Device idle while the engine had work for it, from a step's
      * completion to the next submit (davros_device_idle_with_work_*):
      * running total. Each gap, and each batched step's duration and rows,

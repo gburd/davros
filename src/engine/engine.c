@@ -75,6 +75,8 @@ static int decision_site(const char *name, unsigned *flip) {
 
 /* How long engine_admit waits for room to send its wake (see there). */
 #define ENGINE_ADMIT_WAIT_NS (1000LL * 1000 * 1000)
+/* An engine_admit wait longer than this is counted (EngineShared.admit_waits). */
+#define ENGINE_ADMIT_SLOW_NS (10LL * 1000 * 1000)
 
 /* Lives in EngineShared.state, so it survives an engine restart. */
 /* A batch core job (device thread d): batch_core_run for group g. With
@@ -1411,7 +1413,11 @@ int engine_admit(EngineShared *sh, EngineJob *job) {
      * at once) leaves the job to its successor, which drains the inbox
      * when it starts. */
     uint8_t wake = ENGINE_ADMIT;
+    const int64_t t0 = xtc_clock_mono();
     (void)xtc_send_wait(engine_lookup(sh), &wake, 1, ENGINE_ADMIT_WAIT_NS);
+    /* A wait this long means the engine's mailbox was refusing sends: counted
+     * (davros_engine_admit_waits_total), as it delays the admission. */
+    if (xtc_clock_mono() - t0 > ENGINE_ADMIT_SLOW_NS) atomic_fetch_add(&sh->admit_waits, 1);
     return 0;
 }
 

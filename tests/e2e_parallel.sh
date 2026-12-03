@@ -97,6 +97,9 @@ for i in $(seq 1 $N); do
 done
 [ $ok = 1 ] && pass "$N concurrent requests all answered 200 (none rejected)" || fail "a concurrent request was not 200"
 [ $same = 1 ] && pass "parallel text is identical to the sequential server's" || fail "parallel text differs from sequential"
+aw=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_engine_admit_waits_total /{print $2}')
+[ "$aw" = 0 ] && pass "no admission waited for room in the engine's mailbox" \
+    || fail "davros_engine_admit_waits_total '${aw:-missing}' after $N concurrent requests (want 0)"
 
 # Whole-engine request (best_of) among batched ones: it waits, nobody fails.
 for i in 1 2; do

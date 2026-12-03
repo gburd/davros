@@ -807,6 +807,7 @@ static void handle_health(Conn *c, const char *extra_headers) {
 typedef struct {
     int       slots, in_use, waiting, pressure_drops;
     long long kv_committed, preemptions, spec_proposed, spec_accepted, queued_tokens;
+    long long admit_waits;
 } EngineTotals;
 
 static EngineTotals engine_totals(ApiContext *ctx) {
@@ -818,6 +819,7 @@ static EngineTotals engine_totals(ApiContext *ctx) {
         t.waiting += atomic_load(&sh->waiting);
         t.queued_tokens += atomic_load(&sh->queued_tokens);
         t.pressure_drops += atomic_load(&sh->pressure_drops);
+        t.admit_waits += atomic_load(&sh->admit_waits);
         t.kv_committed += (long long)atomic_load(&sh->kv_committed);
         t.preemptions += batch_core_preemptions(sh->core);
         t.spec_proposed += batch_core_spec_proposed(sh->core);
@@ -1166,7 +1168,11 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             "davros_log_dropped_total %d\n"
             "# HELP davros_gpu_fence_waits_total GPU steps whose completion a proc waited for on the step's fence (libxtc xtc_accel_wait_fence).\n"
             "# TYPE davros_gpu_fence_waits_total counter\n"
-            "davros_gpu_fence_waits_total %llu\n",
+            "davros_gpu_fence_waits_total %llu\n"
+            "# HELP davros_engine_admit_waits_total Admissions whose wake to the engine waited more"
+            " than 10 ms for room in its mailbox.\n"
+            "# TYPE davros_engine_admit_waits_total counter\n"
+            "davros_engine_admit_waits_total %lld\n",
             et.slots, et.in_use, et.waiting, et.queued_tokens, et.kv_committed, et.preemptions,
             et.spec_proposed, et.spec_accepted,
             (int)(xtc_res_used(&ctx->net_res, XTC_RES_FDS) > 0 ? xtc_res_used(&ctx->net_res, XTC_RES_FDS) - 1 : 0),
@@ -1176,7 +1182,7 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             atomic_load(&ctx->services_up), atomic_load(&ctx->services_crashes),
             ctx->app ? (long long)xtc_loop_stall_count(xtc_app_loop(ctx->app)) : 0LL,
             davros_log_dropped(),
-            (unsigned long long)atomic_load(&ctx->engine.fence_waits));
+            (unsigned long long)atomic_load(&ctx->engine.fence_waits), et.admit_waits);
     size_t len = strlen(buf);
     if (otlp_enabled() && len < METRICS_CAP) {
         long long ex = 0, dr = 0, fb = 0;
