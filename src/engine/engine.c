@@ -1238,23 +1238,30 @@ static void begin_recovery(Engine *e) {
         if (e->dev[d].kind == DJ_CORE) (void)adopt_submitted_step(e, d);
         e->dev[d].busy = 0;
     }
-    /* A GPU stage was in flight. The waiter is not linked to the engine: it
-     * still parks on the fence and reports to the engine's name, now ours.
-     * Monitor it again (the old engine's monitor died with it); a dead
+    /* The fence waiter outlives the engine (it is not linked to it): it
+     * parks on fences and reports to the engine's name, now ours. Monitor
+     * it again whether or not a stage is in flight now: the old engine's
+     * monitor died with it, and without one a waiter killed later, with
+     * a stage in flight, sends no DOWN, so nothing starts a new one and
+     * the group never collects its stage (tests/dst seed
+     * 0xf1ce27fb0ed664ae: the engine was killed between stages). A dead
      * waiter answers with an immediate DOWN, and on_down starts a new one
-     * on the same fd. Not sent yet: send it now. Already reported: the
-     * report died in the old engine's mailbox (tests/dst seed
-     * 0x81af155174ccb26a waited for it forever). A signalled fence means
-     * the GPU is done. A wait that timed out or failed says nothing about
-     * the GPU, so the fence goes to a new waiter: this one is killed and
-     * on_down sends it again. Its report may still be in its retry loop:
-     * killed, it never sends; sent first, on_fence_done takes it as the
-     * old engine would have, and the DOWN then finds no fence. */
+     * when a fence needs it.
+     * A GPU stage was in flight. Not sent yet: send it now. Already
+     * reported: the report died in the old engine's mailbox (tests/dst
+     * seed 0x81af155174ccb26a waited for it forever). A signalled fence
+     * means the GPU is done. A wait that timed out or failed says nothing
+     * about the GPU, so the fence goes to a new waiter: this one is killed
+     * and on_down sends it again. Its report may still be in its retry
+     * loop: killed, it never sends; sent first, on_fence_done takes it as
+     * the old engine would have, and the DOWN then finds no fence. */
+    if (!xtc_pid_is_none(e->waiter)) {
+        uint64_t ref;
+        (void)xtc_monitor(e->waiter, &ref);
+    }
     if (e->fence_pending && e->fence_sent && atomic_load(&sh->fence_signalled) == e->fence_tag) {
         close_fence(e);
     } else if (e->fence_pending) {
-        uint64_t ref;
-        if (!xtc_pid_is_none(e->waiter)) (void)xtc_monitor(e->waiter, &ref);
         if (e->fence_sent && atomic_load(&sh->fence_failed) == e->fence_tag && !xtc_pid_is_none(e->waiter))
             (void)xtc_exit_pid(e->waiter, 1);
         if (!e->fence_sent && send_fence(e) != 0) {

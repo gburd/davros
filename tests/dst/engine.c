@@ -496,12 +496,15 @@ static int reserve_admission(uint64_t seed) {
 }
 
 /* Seeds that found engine bugs, replayed in their shape before every
- * default sweep (2026-12-03), beyond the sweep's 200 seeds.
+ * default sweep (2026-12-03): both lay beyond the sweep's 200 seeds.
  *   0x674de43e241bda38, 2x2: every ENGINE_ADMIT wake to the second engine
  *     refused (libxtc's proc.mbox.spurious_full), its jobs never admitted.
- */
+ *   0xf1ce27fb0ed664ae, 3x2 (its own shape): the engine restarted with no
+ *     GPU stage in flight never monitored the fence waiter again, and the
+ *     waiter's later death left a stage nobody collected. */
 static const struct { uint64_t seed; const char *shape; } REPLAYS[] = {
     { 0x674de43e241bda38ULL, "2x2" },
+    { 0xf1ce27fb0ed664aeULL, "3x2" },
 };
 static const char *g_shape_force;   /* a replay's shape, over DST_SHAPE */
 
