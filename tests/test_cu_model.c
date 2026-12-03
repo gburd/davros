@@ -77,8 +77,9 @@
  *      too (cu_tr_gemm);
  *  18. with a MoE model, after part 14: the model on the device alone, its
  *      routed experts on the expert kernels: the count covers the part,
- *      single rows near the CPU's, and S-row steps (same_kernel_rows) the
- *      bits of 1-row ones.
+ *      single rows near the CPU's, S-row steps (same_kernel_rows) the bits
+ *      of 1-row ones, and a 24-row prompt step (the experts on tensor cores,
+ *      cu_moe_gemm) within GEMM_MAX_REL of one-row steps.
  * Parts 1-6 run F32 activations (cu_model_set_q8_activations(0)), so they
  * compare kernels at the CPU reference's precision.
  */
@@ -1256,9 +1257,10 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     char keep[32] = "", err[256] = "";
     if (old) snprintf(keep, sizeof(keep), "%s", old);
     setenv("DAVROS_CU_F16_COPIES_MB", "0", 1);
-    size_t want = cu_model_fixed_bytes(c, &M->weights, mc, 0, L, 320, S_MAX, NULL);
+    /* 32 rows a step: part 18's 24-row prompt step. */
+    size_t want = cu_model_fixed_bytes(c, &M->weights, mc, 0, L, 320, 32, NULL);
     const size_t f0 = free_now();
-    CuModel *p = cu_model_create(d, c, &M->weights, mc, 0, L, S_MAX, 320, S_MAX, err, sizeof(err));
+    CuModel *p = cu_model_create(d, c, &M->weights, mc, 0, L, S_MAX, 320, 32, err, sizeof(err));
     const size_t f1 = free_now();
     if (old) setenv("DAVROS_CU_F16_COPIES_MB", keep, 1);
     else unsetenv("DAVROS_CU_F16_COPIES_MB");
@@ -1292,7 +1294,8 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
            "argmax the same at %d of 8\n", e[4], e[7], same_top);
     TEST_ASSERT(e[4] < SPLIT_MAX_REL, "MoE on the device: the median row within SPLIT_MAX_REL");
     TEST_ASSERT(same_top >= 6, "MoE on the device: the CPU's argmax at 6 of 8 rows or more");
-    const int S = cu_model_same_kernel_rows(p, 1);
+    int S = cu_model_same_kernel_rows(p, 1);
+    if (S > S_MAX) S = S_MAX;   /* the slots */
     TEST_ASSERT(S >= 1 && S <= S_MAX, "MoE on the device: same_kernel_rows within the part's rows");
     int tk[S_MAX], ps[S_MAX], sl[S_MAX];
     unsigned char wt[S_MAX];
@@ -1312,6 +1315,27 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
         }
     printf("  MoE on the device: %d-row vs 1-row steps, %d/%d bit-identical\n", S, exact, S * P);
     TEST_ASSERT(exact == S * P, "MoE on the device: S-row and 1-row steps give the same bits");
+    /* A 24-row prompt step takes the experts on tensor cores (cu_moe_gemm)
+     * where it can: its last row within GEMM_MAX_REL of 24 one-row steps
+     * (cu_moe_gemv) of the same prompt into another slot. */
+    {
+        enum { PR = 24 };
+        int pt[PR], pp[PR], psl[PR];
+        unsigned char pw[PR] = { 0 };
+        float *lp = (float *)malloc((size_t)V * sizeof(float));
+        for (int i = 0; i < PR; i++) { pt[i] = 1 + (53 * i) % 1000; pp[i] = i; psl[i] = 0; }
+        pw[PR - 1] = 1;
+        TEST_ASSERT(lp && fwd(p, pt, pp, psl, pw, PR, lp) == 0, "a 24-row MoE prompt step");
+        for (int i = 0; lp && i < PR; i++) {
+            int sl1 = 1;
+            unsigned char w1 = i == PR - 1;
+            TEST_ASSERT(fwd(p, &pt[i], &pp[i], &sl1, &w1, 1, one) == 0, "a 1-row MoE prompt step");
+        }
+        double e = lp ? rel_l2(lp, one, V) : 1.0;
+        printf("  MoE on the device: 24-row prompt step vs one-row steps, relative L2 %.2e\n", e);
+        TEST_ASSERT(e < GEMM_MAX_REL, "MoE prompt step: within GEMM_MAX_REL of one-row steps");
+        free(lp);
+    }
     free(gl); free(one);
     cu_model_free(p);
 }

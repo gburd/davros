@@ -2041,10 +2041,28 @@ static void record_moe(CuModel *m, const CuExperts *ex, int n) {
     CHK(cu_moe_sort(st, m->pick, m->eid, m->eer, m->eofs, E, m->ne));
     const int *o = m->eofs, *er = m->eer;
     const int eh = m->ehid, ne = m->ne;
-    CHK(cu_moe_gemv(st, ex->e1, ex->s13, ex->t13, m->xb, m->eh, o, er, dim, eh, ne, k, E, 1, 0));
-    CHK(cu_moe_gemv(st, ex->e3, ex->s13, ex->t13, m->xb, m->eh2, o, er, dim, eh, ne, k, E, 1, 0));
-    CHK(cu_act_mul(st, m->eh, m->eh2, (size_t)E * m->ehid, m->cfg->act_type));
-    CHK(cu_moe_gemv(st, ex->e2, ex->s2, ex->t2, m->eh, m->ey, o, er, eh, dim, ne, k, E, 0, 1));
+    if (n > CU_GEMV_MAX_ROWS && m->dev->kq_gemm && !m->kq_off) {
+        /* Prefill (row 5-123): each expert's entries in tiles of 32 on the F16
+         * tensor cores (cu_moe_gemm), the GEMV's 16-entry passes reading every
+         * expert's weights again per 16 entries. Down reads the activated
+         * gate as F16, converted into eh2's buffer, which act_mul is done
+         * with. */
+        CHK(cu_f32_to_f16(st, m->xb, m->xh, (size_t)n * dim));
+        m->xh_of = m->xb;
+        const int t13 = ex->t13;
+        CHK(cu_moe_gemm(st, ex->e1, ex->s13, t13, m->xh, m->eh, o, er, dim, eh, ne, k, n, 1, 0));
+        CHK(cu_moe_gemm(st, ex->e3, ex->s13, t13, m->xh, m->eh2, o, er, dim, eh, ne, k, n, 1, 0));
+        CHK(cu_act_mul(st, m->eh, m->eh2, (size_t)E * m->ehid, m->cfg->act_type));
+        CHK(cu_f32_to_f16(st, m->eh, m->eh2, (size_t)E * eh));
+        CHK(cu_moe_gemm(st, ex->e2, ex->s2, ex->t2, m->eh2, m->ey, o, er, eh, dim, ne, k, n, 0, 1));
+    } else {
+        CHK(cu_moe_gemv(st, ex->e1, ex->s13, ex->t13, m->xb, m->eh, o, er, dim, eh, ne, k, E, 1,
+                        0));
+        CHK(cu_moe_gemv(st, ex->e3, ex->s13, ex->t13, m->xb, m->eh2, o, er, dim, eh, ne, k, E, 1,
+                        0));
+        CHK(cu_act_mul(st, m->eh, m->eh2, (size_t)E * m->ehid, m->cfg->act_type));
+        CHK(cu_moe_gemv(st, ex->e2, ex->s2, ex->t2, m->eh, m->ey, o, er, eh, dim, ne, k, E, 0, 1));
+    }
     CHK(cu_moe_combine(st, m->x, m->ey, m->wgt, n, dim, k));
 }
 

@@ -1654,11 +1654,15 @@ struct KqPlain {
     const uint8_t *w;
     int wt, d;
     static constexpr int SMEM = 1;   /* floats of shared memory the source stages (prepare) */
+    static constexpr bool ENTRIES = false;   /* rows: the step's (KqExpert: an expert's entries) */
     __device__ void prepare(float *) const {}
     __device__ void load(int n, int j, int c, float4 f[4], const float *) const {
         load16(w, wt, n, d, j, c, f);
     }
     __device__ int out_row(int j) const { return j; }
+    __device__ int first(int) const { return 0; }   /* KqExpert only */
+    __device__ int in_row(int i) const { return i; }
+    __device__ int out_entry(int i) const { return i; }
 };
 
 template <int NT, class W>
@@ -1678,6 +1682,10 @@ kq_gemm_kernel(W src, const __half *__restrict__ xh, float *__restrict__ out, in
     __syncthreads();
     int lane = threadIdx.x & 31, wi = threadIdx.x >> 5, g = lane >> 2, q = lane & 3;
     int j0 = blockIdx.x * 16, r0 = blockIdx.y * 8 * NT;
+    /* KqExpert: block z is expert z, its rows the entries ofs[z] .. ofs[z + 1]. */
+    const int i0 = W::ENTRIES ? src.first(blockIdx.z) : 0;
+    if (W::ENTRIES) rows = src.first(blockIdx.z + 1) - i0;
+    if (r0 >= rows) return;   /* block-uniform: no barrier is skipped by part of a block */
     int steps = n / KQ_K, per = (steps + KQ_WARPS - 1) / KQ_WARPS;
     int s0 = wi * per, s1 = min(steps, s0 + per);
     float v[NT][4];
@@ -1697,8 +1705,10 @@ kq_gemm_kernel(W src, const __half *__restrict__ xh, float *__restrict__ out, in
         for (int e = lane; e < BN * 4; e += 32) {
             int rr = e >> 2, c = e & 3, r = r0 + rr;
             uint4 x = make_uint4(0, 0, 0, 0);
-            if (rr < 8 * NT && r < rows)
-                x = __ldg((const uint4 *)(xh + (size_t)r * n + (size_t)s * KQ_K + c * 8));
+            if (rr < 8 * NT && r < rows) {
+                const size_t xr = W::ENTRIES ? (size_t)src.in_row(i0 + r) : (size_t)r;
+                x = __ldg((const uint4 *)(xh + xr * n + (size_t)s * KQ_K + c * 8));
+            }
             *(uint4 *)&bs[wi][rr][c * 8] = x;
         }
         __syncwarp();
@@ -1729,10 +1739,46 @@ kq_gemm_kernel(W src, const __half *__restrict__ xh, float *__restrict__ out, in
         int jr = e % 16, rc = e / 16, j = j0 + jr, r = r0 + rc;
         if (j >= d || r >= rows) continue;
         float x = (red[0][jr][rc] + red[1][jr][rc]) + (red[2][jr][rc] + red[3][jr][rc]);
-        float *o = out + (size_t)r * dout + src.out_row(j);
+        const size_t orow = W::ENTRIES ? (size_t)src.out_entry(i0 + r) : (size_t)r;
+        float *o = out + orow * dout + src.out_row(j);
         *o = acc ? *o + x : x;
     }
 #endif
+}
+
+/* kq_gemm_kernel's source for routed experts (row 5-123): block z is
+ * expert z, weights at w + z stride in the GEMV's layout, its rows the
+ * sorted entries ofs[z] .. ofs[z + 1]: entry i reads row er[i] / k of the
+ * input (gather) or row i, and writes row er[i] (scatter) or row i. */
+struct KqExpert {
+    const uint8_t *w;
+    size_t stride;
+    int wt, d, k, gather, scatter;
+    const int *ofs, *er;
+    static constexpr int SMEM = 1;
+    static constexpr bool ENTRIES = true;
+    __device__ void prepare(float *) const {}
+    __device__ void load(int n, int j, int c, float4 f[4], const float *) const {
+        load16(w + (size_t)blockIdx.z * stride, wt, n, d, j, c, f);
+    }
+    __device__ int out_row(int j) const { return j; }
+    __device__ int first(int e) const { return __ldg(ofs + e); }
+    __device__ int in_row(int i) const { return gather ? __ldg(er + i) / k : i; }
+    __device__ int out_entry(int i) const { return scatter ? __ldg(er + i) : i; }
+};
+
+extern "C" int cu_moe_gemm(void *st, const void *w, size_t stride, int wt, const void *xh,
+                           float *out, const int *ofs, const int *er, int n, int d, int ne, int k,
+                           int max_entries, int gather, int scatter) {
+    if (max_entries <= 0) return 0;
+    if (n % KQ_K) return -1;
+    /* Each expert's entries in tiles of 32: the grid covers the most an
+     * expert can hold (every row picks it), blocks past its count return. */
+    dim3 g((unsigned)((d + 15) / 16), (unsigned)((max_entries + 31) / 32), (unsigned)ne);
+    dim3 b(KQ_WARPS * 32);
+    const KqExpert src = { (const uint8_t *)w, stride, wt, d, k, gather, scatter, ofs, er };
+    kq_gemm_kernel<4><<<g, b, 0, ST(st)>>>(src, (const __half *)xh, out, n, d, 0, d, 0);
+    return LAUNCHED();
 }
 
 extern "C" int cu_kq_gemm_usable(void) {
@@ -1961,6 +2007,7 @@ struct KqTrellis {
     const int *map;
     int k;
     static constexpr int SMEM = 4096;   /* the 12-bit trellis table, staged once a block */
+    static constexpr bool ENTRIES = false;
     __device__ void prepare(float *t) const {
         for (int i = threadIdx.x; i < 4096; i += blockDim.x) t[i] = __ldg(table + i);
     }
@@ -1983,6 +2030,9 @@ struct KqTrellis {
         f[3] = make_float4(v[12], v[13], v[14], v[15]);
     }
     __device__ int out_row(int j) const { return map ? map[j] : j; }
+    __device__ int first(int) const { return 0; }   /* KqExpert only */
+    __device__ int in_row(int i) const { return i; }
+    __device__ int out_entry(int i) const { return i; }
 };
 
 extern "C" int cu_tr_gemm(void *st, const uint32_t *codes, const float *scales, const int *map,

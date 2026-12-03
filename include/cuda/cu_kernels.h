@@ -114,6 +114,14 @@ int cu_moe_sort(void *st, const int *pick, int *eid, int *er, int *ofs, int entr
 int cu_moe_gemv(void *st, const void *w, size_t stride, int wt, const float *in, float *out,
                 const int *ofs, const int *er, int n, int d, int ne, int k, int entries,
                 int gather, int scatter);
+/* cu_moe_gemv on F16 tensor cores for prefill-sized steps (row 5-123): xh
+ * is the input as half ([rows][n], gathered by er[i] / k when gather, or
+ * [entries][n]), max_entries the most entries one expert can hold (the
+ * step's rows). Each expert's weights are read once a tile of 32 of its
+ * entries. -1: n not a multiple of 32. Only where cu_kq_gemm_usable. */
+int cu_moe_gemm(void *st, const void *w, size_t stride, int wt, const void *xh, float *out,
+                const int *ofs, const int *er, int n, int d, int ne, int k, int max_entries,
+                int gather, int scatter);
 /* x [rows][dim] += sum over c < k of wgt[r][c] y[r k + c], in pick order. */
 int cu_moe_combine(void *st, float *x, const float *y, const float *wgt, int rows, int dim, int k);
 /* The scales of an 8-bit KV cache (--kv-type i8, 2026-12-02): one F16

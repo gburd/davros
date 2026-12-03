@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-04. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-03: routed experts on tensor cores for prefill on CUDA (wip/w8-cu8, ROADMAP 5.4, 5-123)
+
+- What: `cu_moe_gemm` runs a MoE layer's gate, up and down for steps past CU_GEMV_MAX_ROWS rows
+  through `kq_gemm_kernel` with a `KqExpert` source: grid z is the expert, its rows the sorted
+  entries ofs[z] .. ofs[z + 1] in tiles of 32, inputs gathered by er[i] / k (gate, up) and
+  outputs scattered to er[i] (down); the input goes to F16 first (xh for the layer's rows, eh2's
+  buffer for the activated gate). Blocks past an expert's entries return before any barrier.
+  `DAVROS_CU_KQ=0` keeps `cu_moe_gemv`; HIP never takes it (cu_kq_gemm_usable).
+- Why: `cu_moe_gemv` reads each expert's weights once per 16 entries, so a 512-row prefill of
+  Qwen3-0.9B-A0.6B Q4_K_M on a T4 spent 94% of 390 ms in it. T4, 6 interleaved rounds: the
+  512-row prefill 395.7 -> 173.7 ms, a 32-row step 36.0 -> 22.9; 16 rows (the GEMV) unchanged.
+- Exactness: steps through 16 rows keep the GEMV, so same_kernel_rows and the 1-row bits are
+  unchanged; past 16 rows the experts' sums are F16 tensor-core sums. test_cu_model part 18's
+  24-row prompt step is within GEMM_MAX_REL of one-row steps (7.5e-4); a plant gathering the
+  wrong input row fails it (8.2).
+
 ### 2026-12-03: trellis weights on tensor cores without F16 copies (wip/w8-cu8, ROADMAP 5.12, 5-82)
 
 - What: `kq_gemm_kernel` takes its weights from a source type (`KqPlain`: load16;
