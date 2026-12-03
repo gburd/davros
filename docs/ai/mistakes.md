@@ -3,7 +3,18 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-12-02.
+> Last updated: 2026-12-03.
+
+### 2026-12-03 — A rebase that kept both sides of a conflict dropped a closing brace (w8-vk8)
+
+- **Two new functions at the same spot conflict without their shared tail.** Rebasing the BitNet
+  branch onto a master that had added test_rms_q8 where it had added test_tern, git put both
+  functions inside the markers but left the `}` they share after them. Keeping both sides as
+  they stood gave test_rms_q8 no end, and `make test_vk_ops` failed on the next host to build it
+  ("invalid storage class for function").
+- **Rule:** after resolving a conflict by taking both sides, build the file (or `gcc
+  -fsyntax-only` it) before `git rebase --continue`; a resolution that looks right in the
+  markers can still be wrong at their edges.
 
 ### 2026-12-02 — Qwen3.5's KV ceiling was invisible to every length check (wip/w8-batch review)
 
