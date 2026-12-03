@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-03: placement rows 5-21, 3-28, 5-16 (wip/w8-place, ROADMAP 5.4, 3.18)
+
+- What: `--override-tensor`/`-ot` (llama.cpp's) moves chosen MoE layers' routed experts to the CPU
+  by regex over GGUF names (`cli/tensor_override.c`, patterns through `sampling/regex_gbnf`, so C);
+  `--n-gpu-layers`/`-ngl` and `--gpu-layers auto`. `--placement auto` caps its extra probe rounds at
+  10 s (a cut decision is not cached) and caches its layer split and pipeline count
+  (`placement_split_*`). The MoE split runs steps of 2 or more rows from several slots in two
+  overlapped row groups only where a startup probe of whole steps finds them 5% faster and each
+  group stays on the step's kernels (`vk_model.c forward_groups`, `group_cut`).
+- Why: ROADMAP 5.4's per-tensor override, `--n-gpu-layers N|auto` and the two-group overlap; 3.18's
+  probe budget and split cache.
+- Measured: the overlap pays on a UHD 630 (2-row steps 236 to 189 ms) and not on floki's RTX 3070
+  Ti + i7-12800H, where a first piecewise probe chose it and serving ran 6-8% slower at c2-c8 (6
+  rounds); the whole-step probe there says never (45.6 against 48.8 ms). floki's c1 TPOT of 52 ms
+  is auto's GPU-resident expert layers (moe_mm latency-bound at one row), and `--cpu-moe` serves
+  c1 at 32-35 ms against llama.cpp's 28-36; perf: davros's pool workers idle a third of the cycles.
+- Verified: c7i matrices (gcc+clang, check-dst, VULKAN=1 on Ubuntu glslc), arnold UHD 630 and
+  floki RTX test_backend_split 118/118, e2e_moe_split, e2e_gpu_split 20/20, test_vk_model 510/510,
+  the CUDA leg on floki.
+
 ### 2026-12-02: model families (wip/w8-models8, ROADMAP 5.9; rows 5-61, 5-64, 5-101, 5-65, 5-62, 5-63)
 
 - What: Mistral 7B v0.1's sliding window applied when the GGUF key or config.json gives one
