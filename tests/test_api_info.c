@@ -69,7 +69,8 @@ static void test_config_reflects_defaults_and_limits(void) {
                           "\"gpu_layers\":0,\"kv_type\":null,\"prefill\":null}") != NULL,
                 "device: cpu by default");
     TEST_ASSERT(strstr(j, "\"placement\":{\"mode\":\"single\",\"gpu_layers\":0,"
-                          "\"moe_cpu_layers\":0,\"moe_cache_mib\":0,\"devices\":[\"cpu0\"]}") != NULL,
+                          "\"moe_cpu_layers\":0,\"moe_cache_mib\":0,"
+                          "\"devices\":[\"cpu0\"]}") != NULL,
                 "placement: single on cpu0 by default");
     TEST_ASSERT(strstr(j, "\"accel\":[") != NULL, "accel: libxtc's accelerator nodes listed");
     ctx.server_config.parallel = 4;
