@@ -110,6 +110,21 @@ static void test_prompt_cache_admit(void) {
     TEST_ASSERT_EQ(parse_args(&args, 5, a2), TN_ERR_INVALID_CONFIG, "another mode is rejected");
 }
 
+/* --tls-session-tickets: a number of seconds; a typo is refused, never
+ * read as 0 (off). */
+static void test_tls_session_tickets(void) {
+    CliArgs args;
+    char *a1[] = {"prog", "--model", "m.gguf", "--tls-cert", "c.pem", "--tls-key", "k.pem",
+                  "--tls-session-tickets", "3600"};
+    char *a2[] = {"prog", "--model", "m.gguf", "--tls-cert", "c.pem", "--tls-key", "k.pem",
+                  "--tls-session-tickets", "x"};
+    char *a3[] = {"prog", "--model", "m.gguf", "--tls-cert", "c.pem", "--tls-key", "k.pem",
+                  "--tls-session-tickets", "60s"};
+    TEST_ASSERT(parse_args(&args, 9, a1) == TN_OK && args.tls_session_tickets == 3600, "3600");
+    TEST_ASSERT_EQ(parse_args(&args, 9, a2), TN_ERR_INVALID_CONFIG, "a word is refused");
+    TEST_ASSERT_EQ(parse_args(&args, 9, a3), TN_ERR_INVALID_CONFIG, "a unit suffix is refused");
+}
+
 /* --log-level: info by default, the four names, anything else refused. */
 static void test_log_level(void) {
     CliArgs args;
@@ -349,6 +364,7 @@ int main(void) {
     RUN_TEST(test_max_n);
     RUN_TEST(test_max_batched_tokens_and_max_seqs);
     RUN_TEST(test_prompt_cache_admit);
+    RUN_TEST(test_tls_session_tickets);
     RUN_TEST(test_log_level);
     RUN_TEST(test_repl_single_turn);
     TEST_SUMMARY();

@@ -466,7 +466,8 @@ is only waiting for its next request is closed to make room for a new client. Wi
 a plain-HTTP client on that port is closed without an answer. `--tls-session-tickets 3600` lets a
 client that reconnects within the hour resume its TLS session (a TLS 1.3 ticket, or the TLS 1.2
 session cache) instead of a full handshake; it is off by default, and the ticket key is the
-process's own, made at start, so a restart ends every session. The server listens on 127.0.0.1
+process's own, made at start and kept for the life of the process (it is not rotated), so a
+restart ends every session and is the way to change the key. The server listens on 127.0.0.1
 by default. `--host ADDR` binds another address: an IPv4 or IPv6 address (`::1`, `[::]`,
 `0.0.0.0`, a LAN address) or a name. An address other machines can reach needs `--api-key`:
 without one the server refuses to start, because every route but `/health`, `/ready` and `/load`

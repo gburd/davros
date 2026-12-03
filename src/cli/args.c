@@ -384,7 +384,8 @@ void print_usage(const char *prog_name) {
     printf("  --tls-session-tickets <s> Let an HTTPS client that reconnects resume its TLS\n");
     printf("                      session for this many seconds instead of a full handshake\n");
     printf("                      (TLS 1.3 tickets; a session cache for TLS 1.2). Default 0:\n");
-    printf("                      off. The ticket key is this process's own, made at start.\n");
+    printf("                      off. The ticket key is this process's own, made at start\n");
+    printf("                      and never rotated: restart the server to change it.\n");
     printf("  --kv-disk-dir <dir> Keep prompt KV checkpoints in DIR, one file each, so a\n");
     printf("                      restarted server (or another one on the same DIR)\n");
     printf("                      skips re-reading prompts it has seen (default: off)\n");
@@ -1359,9 +1360,11 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
         } else if (strcmp(argv[i], "--tls-key") == 0 && i + 1 < argc) {
             args->tls_key = argv[++i];
         } else if (strcmp(argv[i], "--tls-session-tickets") == 0 && i + 1 < argc) {
-            args->tls_session_tickets = atoi(argv[++i]);
-            if (args->tls_session_tickets < 0 ||
-                args->tls_session_tickets > DAVROS_TLS_SESSION_TICKETS_MAX) {
+            const char *v = argv[++i];
+            char *end = NULL;
+            long n = strtol(v, &end, 10);
+            args->tls_session_tickets = (end != v && *end == '\0') ? (int)n : -1;
+            if (n < 0 || n > DAVROS_TLS_SESSION_TICKETS_MAX || args->tls_session_tickets < 0) {
                 fprintf(stderr, "Error: --tls-session-tickets must be 0..%d seconds\n",
                         DAVROS_TLS_SESSION_TICKETS_MAX);
                 return TN_ERR_INVALID_CONFIG;
