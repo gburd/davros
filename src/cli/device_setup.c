@@ -18,6 +18,7 @@
 #include "core/hardware_profile.h"
 #include "core/src_tensor.h"
 #include "math/simd_dispatch.h"
+#include "transformer/moe_stream.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -1526,9 +1527,14 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
     if (!o->rows_given) {
         ctx->server_config.parallel_batch =
             placement_split_rows(ctx->moe_split.stream_rows, o->slots);
-        printf("[moe-split] steps of up to %d rows (prompt steps stream from %d rows; "
-               "--parallel-batch sets it)\n", ctx->server_config.parallel_batch,
-               ctx->moe_split.stream_rows);
+        if (ctx->moe_split.stream_rows > 0)
+            printf("[moe-split] steps of up to %d rows (prompt steps stream from %d rows; "
+                   "--parallel-batch sets it)\n", ctx->server_config.parallel_batch,
+                   ctx->moe_split.stream_rows);
+        else
+            printf("[moe-split] steps of up to %d rows (prompt steps never stream%s; "
+                   "--parallel-batch sets it)\n", ctx->server_config.parallel_batch,
+                   moe_stream_cache(w) ? ": --expert-stream" : "");
     }
     if (ctx_len < cfg->seq_len) cfg->seq_len = ctx_len;
     if (ctx->server_config.max_tokens_limit > ctx_len)
@@ -1547,8 +1553,10 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
     for (int l = 0; l < n; l++)
         if (ctx->moe_split.layers[l]) host += expert_bytes(cfg, w, mc, l);
     printf("[GPU] %s: the model on the device (%.2f GB) but the routed experts of %d of %d "
-           "layers, which run on the CPU from the mapped file (%.2f GB; the MoE split)\n",
-           ctx->gpu_name, (double)ops->part_memory(p) / 1e9, ctx->moe_split_n, n, host / 1e9);
+           "layers, which run on the CPU from %s (%.2f GB; the MoE split)\n",
+           ctx->gpu_name, (double)ops->part_memory(p) / 1e9, ctx->moe_split_n, n,
+           moe_stream_cache(w) ? "the expert cache (--expert-stream)" : "the mapped file",
+           host / 1e9);
     if (ctx_len < max_seq)
         printf("[GPU] context per request %d tokens (device memory free %.1f GB for %d "
                "request%s)\n", ctx_len, (double)dev / 1e9, o->slots, o->slots == 1 ? "" : "s");
@@ -1759,6 +1767,14 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
         return -1;
     }
     if (cfg->is_encoder) return encoder_setup(ctx, ops, index, w, o);
+    /* --expert-stream: the GPU serves beside the streamed experts only as
+     * the MoE split, whose host layers read them through the cache. */
+    const int streamed = moe_stream_cache(w) != NULL;
+    if (streamed && dv_op_has(ops, prefill_begin)) {
+        fprintf(stderr, "Error: --expert-stream needs a GPU --device for the MoE split; "
+                "--device %s runs prompt chunks only\n", o->device);
+        return -1;
+    }
     if (dv_op_has(ops, prefill_begin) && dv_op_has(ops, prefill_end))
         return prefill_setup(ctx, ops, device_index(ops, o->device, index), cfg, w, mc, max_seq, o);
     int n_layers = cfg->n_layers;
@@ -1800,6 +1816,12 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
             ops->close(gd);
         free(mask);
         if (split != 0) return split < 0 ? -1 : rc;
+        if (streamed) {
+            fprintf(stderr, "Error: --expert-stream with --device %s runs the MoE split only, "
+                    "and this start is not one (the GPU would hold every expert); add "
+                    "--cpu-moe or drop --expert-stream\n", o->device);
+            return -1;
+        }
         if (o->moe_cache_mib != 0)
             printf("[moe-split] --moe-cache-mib: no MoE split (the GPU holds every expert): no "
                    "expert cache\n");

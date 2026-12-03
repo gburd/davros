@@ -574,6 +574,12 @@ first; when it does, the server reads those experts into the cache at start, in 
 until the cache is full, before it answers (`runtime.expert_stream.preloaded` counts them). A
 file made for another model is refused at start; delete it to record a new one. A model file
 truncated or rewritten while the server runs kills it with SIGBUS, with or without the flag.
+With one GPU `--device` the flag runs as the MoE split only (`--cpu-moe`, `--n-cpu-moe`,
+`-ot`, or `--placement auto` picking it): the GPU holds attention and the rest, and the host's
+expert layers read through the cache; then only the host's FFN tensors and the token
+embedding are kept in RAM, prompt steps run the host's experts instead of streaming them to
+the GPU, and a start where the GPU would hold every expert is refused, as are a `--device`
+list and `--isolate-engine`.
 
 **Server log.** The server writes its diagnostics to stderr, one line each:
 `[<seconds since boot>] LEVEL [engine] ...`. `--log-level error|warn|info|debug` (default

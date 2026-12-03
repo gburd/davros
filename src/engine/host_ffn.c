@@ -7,6 +7,7 @@
 #include "core/log.h"
 #include "transformer/ffn.h"
 #include "transformer/forward.h"
+#include "transformer/moe_stream.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -126,7 +127,9 @@ static int init_layers(HostFfn *h, const Config *cfg, const TransformerWeights *
     h->ffn.run = host_ffn_run;
     h->ffn.ud = h;
     h->ffn.par = host_ffn_par;
-    h->stream_rows = stream_rows_env();
+    /* --expert-stream: a streamed prompt step would copy every expert of
+     * a layer from the mapping, past the RAM cache the host reads. */
+    h->stream_rows = moe_stream_cache(w) ? 0 : stream_rows_env();
     h->ffn.stream_rows = &h->stream_rows;
     h->ffn.run_partial = host_ffn_run_partial;
     h->ffn.partial_ok = h->partial_ok;

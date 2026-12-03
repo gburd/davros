@@ -785,17 +785,22 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* --expert-stream: what it cannot run beside, refused before the load. */
+    /* --expert-stream: what it cannot run beside, refused before the load.
+     * A GPU --device serves the MoE split only (device_setup checks that):
+     * the host's experts come through the cache, the rest is on the GPU. */
     {
+        const int es_gpu = args.expert_stream && args.device && strcmp(args.device, "cpu") != 0;
         const char *es_no = !args.expert_stream ? NULL
-                          : (args.device && strcmp(args.device, "cpu") != 0) ? "--device"
+                          : es_gpu && strchr(args.device, ',') ? "a --device list"
+                          : es_gpu && args.isolate_engine ? "--isolate-engine"
                           : args.imatrix_collect ? "--imatrix-collect"
                           : args.fit ? "--fit"
                           : args.remote_layers ? "--remote-layers"
                           : args.rpc_worker_port > 0 ? "--rpc-worker" : NULL;
         if (es_no) {
-            fprintf(stderr, "Error: --expert-stream does not run with %s yet (it is a CPU path "
-                            "on one GGUF file)\n", es_no);
+            fprintf(stderr, "Error: --expert-stream does not run with %s yet (it runs on the CPU "
+                            "or beside one GPU --device as the MoE split, from one GGUF "
+                            "file)\n", es_no);
             threadpool_destroy(tp);
             return 1;
         }
@@ -900,7 +905,8 @@ int main(int argc, char **argv) {
                                        args.server_mode ? args.engines : 1,
                                        args.server_mode && args.parallel > 1
                                            ? args_batch_tokens(&args) : 1,
-                                       args.expert_hotlist };
+                                       args.expert_hotlist,
+                                       args.device && strcmp(args.device, "cpu") != 0 };
             /* The stream reads experts by offset from one file. */
             const int one_file = src_kind == SRC_KIND_GGUF && src_model_n_files(src) == 1;
             if (!one_file ||

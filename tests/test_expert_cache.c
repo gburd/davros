@@ -606,12 +606,12 @@ static void test_model(void) {
      * the name (MLA's mla_wq, review w8-cpuk-2 F6) keeps it: a q slot that
      * does not read the tensor at all is not a reason to drop it. */
     if (aq) {
-        const size_t kept = moe_stream_kept_bytes(&m.weights, &m.gguf_hdr);
+        const size_t kept = moe_stream_kept_bytes(&m.weights, &m.gguf_hdr, 0);
         const int was_type = m.weights.wq_type[0];
         tn_i8 *const was = m.weights.wq[0];
         m.weights.wq_type[0] = WEIGHT_TYPE_Q8_0_R16;
         TEST_ASSERT(!moe_stream_keeps(&m.weights, aq) &&
-                    moe_stream_kept_bytes(&m.weights, &m.gguf_hdr) == kept - aq->size_bytes,
+                    moe_stream_kept_bytes(&m.weights, &m.gguf_hdr, 0) == kept - aq->size_bytes,
                     "a repacked projection is not kept: kept bytes less its tensor");
         m.weights.wq_type[0] = was_type;
         m.weights.wq[0] = NULL;
@@ -619,6 +619,12 @@ static void test_model(void) {
                     "a projection its dense slot does not read (an MLA attn_q) is kept");
         m.weights.wq[0] = was;
     }
+    /* Beside a GPU only the host's FFN tensors: less, but the FFN norm. */
+    const GGUFTensor *fn = gguf_find_tensor(&m.gguf_hdr, "blk.0.ffn_norm.weight");
+    const size_t kept_all = moe_stream_kept_bytes(&m.weights, &m.gguf_hdr, 0);
+    const size_t kept_ffn = moe_stream_kept_bytes(&m.weights, &m.gguf_hdr, 1);
+    TEST_ASSERT(fn && aq && kept_ffn >= fn->size_bytes && kept_ffn + aq->size_bytes <= kept_all,
+                "beside a GPU: the FFN norm kept, attention not");
 
     size_t one = 0;
     (void)moe_stream_routed_bytes(&m.gguf_hdr, m.config.n_layers, &one);
@@ -626,7 +632,7 @@ static void test_model(void) {
      * refused at attach (DAVROS_TEST_FREE_RAM stands in for that memory),
      * and the same budget is taken when there is room. */
     {
-        MoeStreamOpts big = { (M_TOPK + 1) * (one + 6 * 4096) + 1, 0, 0, 1, 1, NULL };
+        MoeStreamOpts big = { (M_TOPK + 1) * (one + 6 * 4096) + 1, 0, 0, 1, 1, NULL, 0 };
         setenv("DAVROS_TEST_FREE_RAM", "4096", 1);
         TEST_ASSERT(moe_stream_attach(&m.weights, &m.config, &m.moe_config, &m.gguf_hdr, path,
                                       src_model_data_offset(m.src), &big) != 0 &&
@@ -640,8 +646,8 @@ static void test_model(void) {
         unsetenv("DAVROS_TEST_FREE_RAM");
     }
     /* top-k + 1 slots: the least the cache accepts; every layer evicts. */
-    const MoeStreamOpts cases[3] = { { 0, 1, 0, 1, 1, NULL }, { 0, 1, 1, 1, 1, NULL },
-                                       { 0, 0, 0, 1, 1, NULL } };
+    const MoeStreamOpts cases[3] = { { 0, 1, 0, 1, 1, NULL, 0 }, { 0, 1, 1, 1, 1, NULL, 0 },
+                                     { 0, 0, 0, 1, 1, NULL, 0 } };
     const char *what[3] = { "streamed, direct", "streamed, read ahead", "streamed, buffered" };
     for (int k = 0; k < 4; k++) {
         MoeStreamOpts o = cases[k < 3 ? k : 0];

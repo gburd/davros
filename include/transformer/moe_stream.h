@@ -31,6 +31,10 @@ typedef struct {
     int    engines;       /* forward passes that share the cache (--engines; 0: 1) */
     int    step_rows;     /* rows one pass may carry (--max-batched-tokens; 0: 1) */
     const char *hotlist;  /* --expert-hotlist: preload from it, or write it at detach */
+    /* Beside a GPU --device (the MoE split): keep resident only what the
+     * host reads, its layers' FFN tensors and the token embedding; the
+     * GPU holds the rest after it read them once at its upload. */
+    int    host_ffn_only;
 } MoeStreamOpts;
 
 /* Why `w` cannot stream its experts (a message for the user), or NULL when
@@ -86,8 +90,9 @@ void moe_stream_report(const TransformerWeights *w, const char *what);
  * an embedding or output table the loader decoded into its own buffers. */
 int moe_stream_keeps(const TransformerWeights *w, const GGUFTensor *t);
 
-/* The bytes of the tensors moe_stream_keeps. */
-size_t moe_stream_kept_bytes(const TransformerWeights *w, const GGUFHeader *hdr);
+/* The bytes of the tensors moe_stream_keeps; host_ffn 1: only those the
+ * host reads beside a GPU (MoeStreamOpts.host_ffn_only). */
+size_t moe_stream_kept_bytes(const TransformerWeights *w, const GGUFHeader *hdr, int host_ffn);
 
 /* Bytes of the routed experts of every layer (what streaming keeps out of
  * RAM), and of the largest one expert's three matrices. */

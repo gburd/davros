@@ -161,12 +161,24 @@ int moe_stream_keeps(const TransformerWeights *w, const GGUFTensor *t) {
     return 1;
 }
 
-/* The bytes of the tensors moe_stream_keeps: what pin_others will copy into
- * anonymous memory, on top of the expert cache. */
-size_t moe_stream_kept_bytes(const TransformerWeights *w, const GGUFHeader *hdr) {
+/* Beside a GPU (MoeStreamOpts.host_ffn_only) the host reads only its MoE
+ * layers' FFN tensors (blk.N.ffn_*: norm, router, shared expert) and the
+ * token embedding (the device's step embeds on the host); the GPU read
+ * everything else once at its upload and holds it. */
+static int keeps(const TransformerWeights *w, const GGUFTensor *t, int host_ffn) {
+    if (!moe_stream_keeps(w, t)) return 0;
+    if (!host_ffn) return 1;
+    return strcmp(t->name, "token_embd.weight") == 0 ||
+           (strncmp(t->name, "blk.", 4) == 0 && strstr(t->name, ".ffn_") != NULL);
+}
+
+/* The bytes of the tensors moe_stream_keeps (host_ffn: of those, what the
+ * host reads beside a GPU): what pin_others will copy into anonymous
+ * memory, on top of the expert cache. */
+size_t moe_stream_kept_bytes(const TransformerWeights *w, const GGUFHeader *hdr, int host_ffn) {
     size_t kept = 0;
     for (uint64_t i = 0; i < hdr->n_tensors; i++)
-        if (moe_stream_keeps(w, &hdr->tensors[i])) kept += hdr->tensors[i].size_bytes;
+        if (keeps(w, &hdr->tensors[i], host_ffn)) kept += hdr->tensors[i].size_bytes;
     return kept;
 }
 
@@ -175,11 +187,11 @@ size_t moe_stream_kept_bytes(const TransformerWeights *w, const GGUFHeader *hdr)
  * drops them under the memory the expert cache takes and faults them back
  * 4 KiB at a time (Qwen3-30B-A3B in 5 GiB: 53 GB read for 23 GB of
  * experts). Returns the bytes made resident. */
-static size_t pin_others(const TransformerWeights *w, const GGUFHeader *hdr) {
+static size_t pin_others(const TransformerWeights *w, const GGUFHeader *hdr, int host_ffn) {
     size_t pinned = 0;
     for (uint64_t i = 0; i < hdr->n_tensors; i++) {
         const GGUFTensor *t = &hdr->tensors[i];
-        if (!moe_stream_keeps(w, t)) continue;
+        if (!keeps(w, t, host_ffn)) continue;
         if (mapped_file_make_resident(t->data, t->size_bytes)) pinned += t->size_bytes;
         else mapped_file_willneed(t->data, t->size_bytes);
     }
@@ -422,8 +434,9 @@ int moe_stream_attach(TransformerWeights *w, const Config *cfg, const MoEConfig 
     size_t max_expert = 0;
     const size_t routed = moe_stream_routed_bytes(hdr, cfg->n_layers, &max_expert);
     const tn_i64 kv_tok = kv_strategy_bytes_per_token(cfg, mc);
-    const size_t kv = kv_tok > 0 ? (size_t)kv_tok * (size_t)cfg->seq_len : 0;
-    const size_t kept = moe_stream_kept_bytes(w, hdr);
+    /* Beside a GPU the KV cache is the device's. */
+    const size_t kv = kv_tok > 0 && !o->host_ffn_only ? (size_t)kv_tok * (size_t)cfg->seq_len : 0;
+    const size_t kept = moe_stream_kept_bytes(w, hdr, o->host_ffn_only);
     const size_t room = mem_room();
     const size_t budget = plan_budget(o, routed, kept + kv, room);
     if (o->cache_bytes && budget_too_big(o->cache_bytes, budget, kept, room)) {
@@ -441,7 +454,7 @@ int moe_stream_attach(TransformerWeights *w, const Config *cfg, const MoEConfig 
         free(ms);
         return -1;
     }
-    const size_t resident = pin_others(w, hdr);
+    const size_t resident = pin_others(w, hdr, o->host_ffn_only);
     ExpertCacheStats st;
     expert_cache_stats(ms->cache, &st);
     printf("[expert-stream] routed experts %.1f GiB; cache %d experts of %.1f MiB (%.1f GiB, "

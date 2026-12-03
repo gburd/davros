@@ -11,7 +11,8 @@
 #     GET /v1/config reports runtime.expert_stream (on, slots, direct);
 #   - a --serve-model model beside the streamed one is read in at open as
 #     usual (only the streamed model maps lazily);
-#   - refusals: a dense model, --device, --fit and DAVROS_MOE_FUSED=0.
+#   - refusals: a dense model, a --device list, --isolate-engine, --fit and
+#     DAVROS_MOE_FUSED=0.
 # Usage: tests/e2e_expert_stream.sh <moe-model.gguf>   (e.g. TinyMixtral-4x248M Q4_K_M)
 set -u
 MODEL="${1:?usage: e2e_expert_stream.sh <moe-model.gguf>}"
@@ -177,11 +178,16 @@ if [ -f "$DENSE" ]; then
     [ $rc -ne 0 ] && grep -q "mixture-of-experts" "$TMP/dense.txt" && pass "dense model refused" \
         || fail "dense model refused (rc $rc)"
 fi
-timeout 60 "$BIN" --model "$MODEL" --server --port "$PORT" --no-update-check --expert-stream \
-    --device vulkan > "$TMP/dev.txt" 2>&1 < /dev/null
-rc=$?
-[ $rc -ne 0 ] && grep -q "does not run with --device" "$TMP/dev.txt" && pass "--device refused" \
-    || fail "--device refused (rc $rc)"
+# Beside a GPU --device it runs as the MoE split only (e2e_moe_split); what
+# it cannot run beside is refused before any device opens.
+for bad in "--device vulkan:0,vulkan:1" "--device vulkan --isolate-engine"; do
+    # shellcheck disable=SC2086  # $bad is two or three words on purpose
+    timeout 60 "$BIN" --model "$MODEL" --server --port "$PORT" --no-update-check --expert-stream \
+        $bad > "$TMP/dev.txt" 2>&1 < /dev/null
+    rc=$?
+    [ $rc -ne 0 ] && grep -q "does not run with" "$TMP/dev.txt" && pass "$bad refused" \
+        || fail "$bad refused (rc $rc)"
+done
 timeout 60 "$BIN" "${ARGS[@]}" --expert-stream --fit auto > "$TMP/fit.txt" 2>&1 < /dev/null
 rc=$?
 [ $rc -ne 0 ] && grep -q "does not run with --fit" "$TMP/fit.txt" && pass "--fit refused" \

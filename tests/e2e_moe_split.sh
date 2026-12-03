@@ -326,6 +326,54 @@ print(json.load(sys.stdin)["features"]["placement"]["moe_cache_mib"])')
     fi
 fi
 
+# --expert-stream beside the GPU (5-56): the split's host layers read their
+# experts through the RAM cache of a few slots instead of the mapping. The
+# bytes are the same, so the greedy text is the split's own (on Vulkan
+# also with the cache of hot experts). A start that is not a MoE split is
+# refused. DAVROS_MOE_STREAM_ROWS=1 would stream every prompt step to the
+# device; with the cache the host runs them instead.
+if DAVROS_MOE_STREAM_ROWS=1 start_server --device "$DEV" --cpu-moe --expert-stream \
+       --expert-cache-mb 64; then
+    texts "$TMP/stream.txt"
+    stop_server
+    cp "$TMP/server.log" "$TMP/stream.log"
+    if ! [ -s "$TMP/nocache.txt" ] && start_server --device "$DEV" --cpu-moe; then
+        texts "$TMP/nocache.txt"
+        stop_server
+    fi
+    same=$(paste -d '\t' "$TMP/stream.txt" "$TMP/nocache.txt" | awk -F '\t' '$1 == $2' | wc -l)
+    if [ "$same" = 8 ] && grep -q '^\[expert-stream\] routed experts' "$TMP/stream.log" &&
+       grep -q 'prompt steps never stream: --expert-stream' "$TMP/stream.log"; then
+        pass "--expert-stream beside the GPU: the split's greedy text on 8 of 8 prompts"
+    else
+        fail "--expert-stream beside the GPU: text the same on $same of 8;\
+ $(grep -m1 'expert-stream' "$TMP/stream.log")"
+    fi
+    if [ "$KIND" = vulkan ] &&
+       start_server --device "$DEV" --cpu-moe --expert-stream --expert-cache-mb 64 \
+           --moe-cache-mib auto; then
+        texts "$TMP/stream_cache.txt"
+        stop_server
+        same=$(paste -d '\t' "$TMP/stream_cache.txt" "$TMP/cache.txt" |
+            awk -F '\t' '$1 == $2' | wc -l)
+        if [ "$same" = 8 ]; then
+            pass "--expert-stream with --moe-cache-mib auto: the cached split's text, 8 of 8"
+        else
+            fail "--expert-stream with --moe-cache-mib auto: the cached split's text on $same of 8"
+        fi
+    fi
+else
+    fail "--expert-stream --cpu-moe server never became ready: $(tail -3 "$TMP/server.log")"
+fi
+if start_server --device "$DEV" --n-cpu-moe 0 --expert-stream; then
+    stop_server
+    fail "--expert-stream with no MoE split started"
+elif grep -q -- "--expert-stream with --device .* runs the MoE split only" "$TMP/server.log"; then
+    pass "--expert-stream without a MoE split is refused"
+else
+    fail "--expert-stream without a MoE split: $(tail -2 "$TMP/server.log")"
+fi
+
 # auto's one-row probe (2026-12-03): with the model too large for the
 # device (free RAM pinned for a device whose memory is the host's) and one
 # request, auto times its fitted split against every layer's experts on

@@ -226,10 +226,12 @@ void print_usage(const char *prog_name) {
     printf("                      half of F16.\n");
     printf("  --expert-stream     MoE models: keep the routed experts on disk and read the\n");
     printf("                      ones each token picks into a bounded RAM cache, so a model\n");
-    printf("                      larger than RAM runs. Text is the same as without it. CPU\n");
-    printf("                      only. The reads bypass the page cache where the file system\n");
-    printf("                      takes direct I/O; /v1/config's runtime.expert_stream.direct\n");
-    printf("                      says.\n");
+    printf("                      larger than RAM runs. Text is the same as without it. On\n");
+    printf("                      the CPU, or with one GPU --device in --server as the MoE\n");
+    printf("                      split (--cpu-moe, --n-cpu-moe, -ot or auto), whose host\n");
+    printf("                      layers read through the cache. The reads bypass the page\n");
+    printf("                      cache where the file system takes direct I/O;\n");
+    printf("                      /v1/config's runtime.expert_stream.direct says.\n");
     printf("  --expert-cache-mb <N> RAM for --expert-stream's cache in MiB (default 0: what\n");
     printf("                      is free after the load, less 20%%, at most the experts).\n");
     printf("                      On top of it the other tensors are kept in RAM; a size\n");
