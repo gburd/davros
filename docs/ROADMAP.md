@@ -1012,6 +1012,19 @@ and a placement planner decides which device runs which layers and which rows.
    the GPU path, expert kernels on CUDA (5-18), a GPU cache of hot experts, prefill and decode on
    different devices, re-picking the split as the load changes. Still not met: both devices above
    80% busy (not measured for the split).
+   (**2026-12-03**, w8-place: `--override-tensor`/`-ot` (llama.cpp's flag: regular expressions
+   over tensor names move chosen MoE layers' experts to the CPU; a CPU pattern that matches no
+   tensor is refused) and `--n-gpu-layers`/`-ngl N|auto`; `--placement auto` stops its extra probe
+   rounds after 10 s and caches its layer split, so a restart is ready in 1.7 s instead of 9.2 on
+   the UHD 630; MoE split steps of a few rows run in two overlapped row groups where a whole-step
+   probe measures them faster (on for the UHD 630, 2-row steps 236 to 189 ms; off on the RTX,
+   where two groups lose); a GPU cache of hot experts beside the split's host layers,
+   `--moe-cache-mib N|auto` (opt-in; log-probabilities within 0.11 of the uncached split on
+   Qwen3-30B; its serving speed is not measured yet). An EC2 L4 serves Qwen3-30B-A3B Q8_0,
+   larger than its memory, 1.45x/1.41x/1.48x the CPU alone at 1/4/16 requests; the L4 was busy 4%
+   because CUDA then had no expert kernels (they landed the same day, 5.5). Open: caching the
+   overlap probe's decision (wave 8 row 5-124), the dense split re-picked as load changes (5-114),
+   both devices above 80% busy.)
 5. **CUDA, then HIP from the same sources.** cuBLAS for prefill, FP8 and FP4 on the hardware
    that has them. Completion through a waiter thread and `xtc_future` (CUDA has no pollable
    fence). (L) (**2026-11-22**: `davros-cuda.so`, `make CUDA=1`, `--device cuda`: dense Llama-family
