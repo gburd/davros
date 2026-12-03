@@ -89,7 +89,7 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 
 | Feature | vLLM | SGLang | TRT-LLM | llama.cpp | ds4 | davros | Plan |
 |---|---|---|---|---|---|---|---|
-| Paged KV shared across requests | Y | Y | Y | P | N | Y (CPU, dense/GQA; not QK-norm, MLA, device parts) | 3.3a |
+| Paged KV shared across requests | Y | Y | Y | P | N | Y (CPU: dense/GQA, QK-norm, MLA, Qwen3.5; not device parts) | 3.3a |
 | Block prefix cache, preemption | Y | Y | Y | P | N | Y (same scope as paged KV) | 3.3b, 3.3c |
 | Disk KV checkpoints that survive restarts | P (connectors) | Y (HiCache) | P | P (`--slot-save-path`) | Y | Y (`--kv-disk-dir`; CPU KV only) | 3.15 |
 | Continuous batching, chunked prefill | Y | Y | Y | Y | P (fixed slots) | Y (dense, Qwen3, Mixtral, Qwen3-MoE) | 3.1 for the rest |
@@ -565,8 +565,12 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    under a chained hash of parent, generation, tokens and LoRA, idle ones in LRU order bounded
    by `--prompt-cache-mb`; a request starts once its prompt fits, and the newest unplanned
    running job is preempted and recomputed when a block runs out, with the same output.
-   PromptStore stays for sequential serving and contiguous slots. Contiguous still: MLA,
-   Qwen3.5, Mamba, device parts (Vulkan, `--gpu-layers`). (**2026-11-18**: Qwen3's QK-norm
+   PromptStore stays for sequential serving and contiguous slots. Contiguous still: Mamba,
+   Nemotron-H, device parts (Vulkan, `--gpu-layers`). (**2026-12-03**, w8-batch2: DeepSeek MLA
+   and Qwen3.5's full-attention layers on the pool, with `--admission estimate` and preemption;
+   MLA reuses cached prefix blocks, Qwen3.5 reuses none because its recurrent state cannot be
+   rewound. `davros_engine_admit_waits_total` counts requests that waited for a slot.)
+   (**2026-11-18**: Qwen3's QK-norm
    cache and `--kv-offload` moved onto the pool; preemption takes the newest running job even
    once planned, and a preempted job resumes ahead of the staged one; the block cache key uses
    the LoRA adapter's id.)
@@ -1251,6 +1255,10 @@ and a placement planner decides which device runs which layers and which rows.
     documents 23.9 to 4.07 s (llama.cpp 4.40), bge-small F16 16 inputs 0.34 to 0.17 s (llama.cpp
     0.20). Open: blocking over n for rows wider than 8192 (286 GFLOP/s at n = 28672 against 600 at
     8192 on 16 Xeon threads).)
+    (**2026-12-03**, w8-batch2: concurrent `/v1/embeddings` and `/v1/rerank` requests to an
+    encoder share encoder passes, each reply bit-identical to the request alone; bge-small F32 on
+    8 c7i threads, one input a request: c4 144-155 to 156-167 inputs/s, p50 15.6-15.9 to
+    13.4-13.9 ms; c16 p50 45-53 to 31-42 ms, p99 unchanged; c1 unchanged.)
     (**2026-11-26: XLM-R done**: the SentencePiece Unigram tokenizer (GGUF `t5`, token ids equal
     to llama.cpp's on 97 texts) and XLM-RoBERTa on the bert path, for bge-m3 embeddings and
     bge-reranker-v2-m3 rerank; bert-family GELU is now exact erf, so values follow transformers
