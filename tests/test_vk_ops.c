@@ -305,6 +305,100 @@ static void test_tern(VkCtx *vk, VkPipe *const pipes[4]) {
     }
 }
 
+/* moe_mv.comp against moe_mm.comp (2026-12-03, 5-113): E sorted entries of a MoE layer (expert
+ * ids ascending, as moe_sort.comp writes them, several entries of one expert), gathered from
+ * rows of x and scattered to rows of out, through both kernels; each output must be the CPU's
+ * sum, and moe_mm's within 1e-5 (vk_model.c switches between them by entry count, a kernel
+ * boundary: their last bits may differ).
+ * Weights of each type the expert path takes (F32, F16, Q8_0, Q4_K, Q6_K), n 256 (Q6_K: 512),
+ * d 200 (a partial 64-row slice), E 8 and 16 over 6 experts. */
+static void test_moe_mv(VkCtx *vk) {
+    typedef struct { uint64_t w, x, out, eid, xr, er, wstride; uint32_t n, d, rows, wtype, gather,
+                     scatter; } PMoeMm;
+    VkPipe *pmm = vk_pipe_new(vk, VKS_MOE_MM, VKS_MOE_MM_LEN, sizeof(PMoeMm), NULL, 0);
+    VkPipe *pmv = vk_pipe_new(vk, VKS_MOE_MV, VKS_MOE_MV_LEN, sizeof(PMoeMm), NULL, 0);
+    TEST_ASSERT(pmm && pmv, "moe_mm and moe_mv pipelines");
+    static const int wts[5] = { 0, 1, 2, WT_Q4K, WT_Q6K };
+    static const char *wn[5] = { "f32", "f16", "q8_0", "q4_k", "q6_k" };
+    enum { NE = 6, XROWS = 4 };
+    for (int ti = 0; pmm && pmv && ti < 5; ti++)
+        for (int ei = 0; ei < 2; ei++) {
+            int wt = wts[ti], n = wt == WT_Q6K ? 512 : 256, d = 200, E = ei ? 16 : 8;
+            /* Every expert's matrix: make_w draws one (and kq_deq for K-quants), kept apart. */
+            size_t wb = wt == WT_Q6K ? (size_t)n * d / 256 * 212 : wbytes(wt, n, d);
+            unsigned char *wall = (unsigned char *)malloc(wb * NE);
+            float *ref = (float *)malloc((size_t)NE * n * d * sizeof(float));
+            for (int e = 0; e < NE; e++) {
+                void *w = make_w(wt, n, d);
+                void *wdev = wt == WT_Q6K ? q6k_planes(w, n, d) : w;
+                memcpy(wall + (size_t)e * wb, wdev, wb);
+                for (int j = 0; j < d; j++)
+                    for (int k = 0; k < n; k++)
+                        ref[((size_t)e * d + j) * n + k] = wval(wt, w, n, d, j, k);
+                if (wdev != w) free(wdev);
+                free(w);
+            }
+            /* Sorted entries: expert ids ascending, rows and output slots spread. */
+            int eid[16], xr[16], er[16];
+            for (int i = 0; i < E; i++) {
+                eid[i] = (i * NE) / E;
+                xr[i] = (i * 3) % XROWS;
+                er[i] = (i * 5 + 1) % E;
+            }
+            float *x = (float *)malloc((size_t)XROWS * n * 4);
+            for (int i = 0; i < XROWS * n; i++) x[i] = frand();
+            VkBuf *bw = vk_buf_new(vk, wb * NE, 0), *bx = vk_buf_new(vk, (size_t)XROWS * n * 4, 0);
+            VkBuf *bi = vk_buf_new(vk, 3 * 16 * 4, 0);
+            VkBuf *o1 = vk_buf_new(vk, (size_t)E * d * 4, 0);
+            VkBuf *o2 = vk_buf_new(vk, (size_t)E * d * 4, 0);
+            vk_upload(vk, bw, 0, wall, wb * NE);
+            vk_upload(vk, bx, 0, x, (size_t)XROWS * n * 4);
+            vk_upload(vk, bi, 0, eid, 64);
+            vk_upload(vk, bi, 64, xr, 64);
+            vk_upload(vk, bi, 128, er, 64);
+            uint64_t ia = vk_buf_addr(bi);
+            PMoeMm p = { vk_buf_addr(bw), vk_buf_addr(bx), vk_buf_addr(o1), ia, ia + 64, ia + 128,
+                         (uint64_t)wb, (uint32_t)n, (uint32_t)d, (uint32_t)E, (uint32_t)wt, 1, 1 };
+            vk_begin(vk);
+            vk_dispatch(vk, pmm, &p, ((uint32_t)d + 63) / 64, ((uint32_t)E + 31) / 32, 1);
+            p.out = vk_buf_addr(o2);
+            vk_dispatch(vk, pmv, &p, ((uint32_t)d + 63) / 64, (uint32_t)E, 1);
+            vk_submit_wait(vk);
+            float *a = (float *)malloc((size_t)E * d * 4), *b = (float *)malloc((size_t)E * d * 4);
+            vk_download(vk, o1, 0, a, (size_t)E * d * 4);
+            vk_download(vk, o2, 0, b, (size_t)E * d * 4);
+            double num = 0, den = 0;
+            for (int i = 0; i < E; i++)
+                for (int j = 0; j < d; j++) {
+                    double s = 0;
+                    const float *wr = ref + ((size_t)eid[i] * d + j) * n;
+                    for (int k = 0; k < n; k++) s += (double)wr[k] * x[(size_t)xr[i] * n + k];
+                    double e = b[(size_t)er[i] * d + j] - s;
+                    num += e * e; den += s * s;
+                }
+            double e = sqrt(num / (den > 0 ? den : 1));
+            char what[112];
+            snprintf(what, sizeof(what), "moe_mv %s, %d entries: rel L2 %.1e against the CPU",
+                     wn[ti], E, e);
+            TEST_ASSERT(e < 1e-5, what);
+            /* moe_mm may contract differently (it is not `precise`, 2026-12-04): its outputs
+             * within the same bound of moe_mv's, not its bits. */
+            double nd = 0, dd = 0;
+            for (size_t i = 0; i < (size_t)E * d; i++) {
+                nd += ((double)a[i] - b[i]) * ((double)a[i] - b[i]);
+                dd += (double)b[i] * b[i];
+            }
+            const double emm = sqrt(nd / (dd > 0 ? dd : 1));
+            snprintf(what, sizeof(what), "moe_mv %s, %d entries: rel L2 %.1e against moe_mm",
+                     wn[ti], E, emm);
+            TEST_ASSERT(emm < 1e-5, what);
+            VkBuf *bs[5] = { bw, bx, bi, o1, o2 };
+            for (int q = 0; q < 5; q++) vk_buf_free(vk, bs[q]);
+            free(wall); free(ref); free(x); free(a); free(b);
+        }
+    vk_pipe_free(vk, pmm); vk_pipe_free(vk, pmv);
+}
+
 /* The last part's classifier step at one row, as vk_model.c records it
  * (2026-12-02): matvec on a Q6_K head into a device buffer of exactly one
  * row of logits, a barrier, and a copy into a host-readback buffer read
@@ -1001,6 +1095,7 @@ int main(void) {
     test_head_copy(vk, pv, rpw);
     VkPipe *const tp4[4] = { pv, pm, pc, ps };
     test_tern(vk, tp4);
+    test_moe_mv(vk);
     vk_pipe_free(vk, pv); vk_pipe_free(vk, pm); vk_pipe_free(vk, pc); vk_pipe_free(vk, ps);
     free(kq_deq);
     vk_close(vk);

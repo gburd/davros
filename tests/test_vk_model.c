@@ -657,6 +657,56 @@ static void part10_mixed_runs(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const i
     free(ref0); free(ref1); free(gl);
     vk_model_free(g);
 }
+/* Part 15 (2026-12-04, row 5-113): a MoE model's decode rows run the experts on moe_mv and its
+ * prompt rows on moe_mm, two kernels whose sums may differ in their last bits (moe_mm is not
+ * `precise`). same_kernel_rows must stop a 1-row step's run before the step size where the
+ * experts move to moe_mm, and one slot's logits at one position, from a 1-row step and from
+ * the last row of a 24-row prompt step, must still agree within part 2's bound for a prompt
+ * step against one-row steps (1e-2 with cooperative matrices, whose 24-row step also runs the
+ * dense matmuls on f16 inputs; 1e-3 without), with the same argmax. */
+static void part15_moe_boundary(LoadedModel *M) {
+    enum { P = 24 };
+    const MoEConfig *mc = &M->moe_config;
+    if (!mc->is_moe) return;
+    char err[256] = "";
+    const char *dv = getenv("DAVROS_VK_DEVICE");
+    int V = M->config.vocab_size;
+    VkCtx *vk = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
+    VkModel *g = vk ? vk_model_create(vk, &M->config, &M->weights, mc, 2, 64, P, err, sizeof(err))
+                    : NULL;
+    TEST_ASSERT(g != NULL, "upload the model (MoE boundary)");
+    if (!g) { vk_close(vk); return; }
+    /* moe_mv takes up to 16 entries (vk_model.c's MOE_MV_ENTRIES): rows x top-k. */
+    int mv_rows = 16 / mc->num_experts_per_tok;
+    int lim = vk_model_same_kernel_rows(g, 1);
+    char what[160];
+    snprintf(what, sizeof(what), "MoE boundary: a 1-row step's kernel run ends at %d rows, "
+             "within moe_mv's %d", lim, mv_rows);
+    TEST_ASSERT(lim <= mv_rows, what);
+    float *a = (float *)malloc((size_t)V * sizeof(float));   /* the one wanted row */
+    float *b = (float *)malloc((size_t)V * sizeof(float));
+    int tk[P], ps[P], sl[P];
+    unsigned char wt[P];
+    for (int i = 0; i < P; i++) {
+        tk[i] = 1 + (i * 37) % 1000; ps[i] = i; sl[i] = 0; wt[i] = i == P - 1;
+    }
+    int ok = a && b && vk_model_forward(g, tk, ps, sl, wt, P, a) == 0;
+    /* Slot 1: the same tokens one row a step; its last step's logits. */
+    for (int i = 0; ok && i < P; i++) {
+        unsigned char w1 = i == P - 1;
+        int s1 = 1;
+        ok = vk_model_forward(g, &tk[i], &ps[i], &s1, &w1, 1, b) == 0;
+    }
+    double e = ok ? rel_l2(b, a, V) : 1.0, bound = vk_has_coopmat(vk) ? 1e-2 : 1e-3;
+    snprintf(what, sizeof(what), "MoE boundary: position %d's logits from a 1-row step (moe_mv) "
+             "and a %d-row step (moe_mm): rel L2 %.1e (bound %.0e), argmax", P - 1, P, e, bound);
+    TEST_ASSERT(ok && e < bound && argmax(a, V) == argmax(b, V), what);
+    printf("  MoE boundary: a 1-row step's run ends at %d rows (moe_mv to %d); 1-row against "
+           "%d-row logits rel L2 %.1e\n", lim, mv_rows, P, e);
+    free(a); free(b);
+    vk_model_free(g); vk_close(vk);
+}
+
 /* Part 12: draft rows do not change other rows (ROADMAP 3.7/3.18,
  * 2026-11-21). On the server's default kernels (integer dots where the
  * device has them, F16 KV), k decode rows (k slots at one position) run
@@ -1503,6 +1553,7 @@ int main(void) {
         part13_kv8(vk, &M, tp, toks);
         part14_yarn(vk, &M, tp, toks);
         part9_batch_invariance(&M);
+        part15_moe_boundary(&M);
         part12_drafts(&M);
         part12b_wide_drafts(&M, 0);
         part12b_wide_drafts(&M, 1);

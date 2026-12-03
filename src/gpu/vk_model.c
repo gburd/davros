@@ -24,6 +24,7 @@
 #define LOCAL 256
 #define ATTN_GQA_MAXG 8   /* MAXG in attn_gqa.comp */
 #define ATTN_MAX_SPLIT 32 /* split-K chunks per row (partials buffer size) */
+#define MOE_MV_ENTRIES 16 /* moe_mv.comp up to this many entries (2 rows at top-8), moe_mm past */
 /* attn_rows split-K (2026-12-02): a block step whose context reaches ROWS_SPLIT_CTX positions
  * cuts it into chunks of ROWS_CHUNK positions, at most ROWS_MAX_SPLIT (a fixed chunk, so a
  * row's partials do not depend on the step's other rows). */
@@ -252,6 +253,8 @@ struct VkModel {
     VkPipe *p_attn_rows;                  /* NULL for head widths other than 64 and 128 */
     VkPipe *p_qk_norm;
     VkPipe *p_moe_route, *p_moe_sort, *p_moe_mm, *p_moe_combine;   /* MoE models only */
+    VkPipe *p_moe_mv;                     /* moe_mm's work for up to MOE_MV_ENTRIES entries */
+    int moe_mv_on;                        /* 0: DAVROS_VK_MOE_MV=0, moe_mm for every step */
     int ne, top_k, ehid;                  /* experts, picks per row, expert hidden width (MoE) */
     int gating_sigmoid, norm_topk;
     float wscale;
@@ -985,7 +988,7 @@ void vk_model_free(VkModel *m) {
     free(m->c_hpick);
     free(m->c_hwgt);
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm,
-                     m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine,
+                     m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine, m->p_moe_mv,
                      m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8, m->p_rms_q8,
                      m->p_matmul_kq_cm[0], m->p_matmul_kq_cm[1], m->p_matmul_kq_cm[2] };
     for (size_t i = 0; i < sizeof(ps) / sizeof(*ps); i++) vk_pipe_free(c, ps[i]);
@@ -1300,7 +1303,12 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         m->p_moe_combine = vk_pipe_new(vk, VKS_MOE_COMBINE, VKS_MOE_COMBINE_LEN, (uint32_t)sizeof(PMoeCombine), local, 1);
         vk_pipe_set_name(m->p_moe_route, "moe_route"); vk_pipe_set_name(m->p_moe_sort, "moe_sort");
         vk_pipe_set_name(m->p_moe_mm, "moe_mm"); vk_pipe_set_name(m->p_moe_combine, "moe_combine");
-        if (!m->p_moe_route || !m->p_moe_sort || !m->p_moe_mm || !m->p_moe_combine)
+        m->p_moe_mv = vk_pipe_new(vk, VKS_MOE_MV, VKS_MOE_MV_LEN, (uint32_t)sizeof(PMoeMm),
+                                  NULL, 0);
+        const char *mv = getenv("DAVROS_VK_MOE_MV");
+        m->moe_mv_on = !(mv && mv[0] == '0');
+        vk_pipe_set_name(m->p_moe_mv, "moe_mv");
+        if (!m->p_moe_route || !m->p_moe_sort || !m->p_moe_mm || !m->p_moe_combine || !m->p_moe_mv)
             FAIL("could not create the MoE pipelines");
     }
     m->p_add    = vk_pipe_new(vk, VKS_ADD, VKS_ADD_LEN, 24, local, 1);
@@ -1542,7 +1550,7 @@ int vk_model_attention(const VkModel *m) { return m ? m->attn_kind : VK_ATTN_HEA
 void vk_model_profile_report(VkModel *m, FILE *f) {
     if (!m) return;
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm,
-                     m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine,
+                     m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine, m->p_moe_mv,
                      m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8, m->p_rms_q8,
                      m->p_matmul_kq_cm[0], m->p_matmul_kq_cm[1], m->p_matmul_kq_cm[2],
                      m->p_matvec_q8[0], m->p_matvec_q8[1], m->p_matvec_q8[2], m->p_matvec_q8[3],
@@ -1671,9 +1679,9 @@ static void mm(VkModel *m, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d,
 }
 
 /* Whether every matmul of the part runs the same kernel at a and at b
- * rows: the weight types it holds (wt_mask), and the MoE router's f32
- * matvec up to 16 rows when the GPU routes. The host's experts give a row
- * the same bits at any row count. */
+ * rows: the weight types it holds (wt_mask), and when the GPU routes, the
+ * MoE router's f32 matvec up to 16 rows and the experts' moe_mv against
+ * moe_mm. The host's experts give a row the same bits at any row count. */
 static int same_kernels(const VkModel *m, int a, int b) {
     for (int wt = WT_F32; wt <= WT_TERN; wt++)
         if ((m->wt_mask >> wt & 1u) && mm_kernel(m, wt, a) != mm_kernel(m, wt, b)) return 0;
@@ -1681,7 +1689,13 @@ static int same_kernels(const VkModel *m, int a, int b) {
     int sr = stream_at(m);
     if (sr > 0 && (a >= sr) != (b >= sr)) return 0;
     int gpu_routes = m->gpu_moe || (sr > 0 && a >= sr);
-    return !gpu_routes || (a <= 16) == (b <= 16);
+    if (!gpu_routes) return 1;
+    /* The router's f32 matvec up to 16 rows, and the experts on moe_mv up to MOE_MV_ENTRIES
+     * entries (rows x top-k), moe_mm past: decode rows and prompt rows of one MoE layer then
+     * differ in their last bits, as Q8_0's matvec and matmul rows do. */
+    int mv_a = m->moe_mv_on && a * m->top_k <= MOE_MV_ENTRIES;
+    int mv_b = m->moe_mv_on && b * m->top_k <= MOE_MV_ENTRIES;
+    return (a <= 16) == (b <= 16) && mv_a == mv_b;
 }
 
 int vk_model_same_kernel_rows(const VkModel *m, int rows) {
@@ -1809,7 +1823,13 @@ static void moe_mm(VkModel *m, uint64_t w, int wt, size_t stride, const VkBuf *x
     PMoeMm p = { w, vk_buf_addr(x), vk_buf_addr(out), vk_buf_addr(m->eid), vk_buf_addr(m->exr),
                  vk_buf_addr(m->eer), (uint64_t)stride, (uint32_t)n, (uint32_t)d, (uint32_t)E, (uint32_t)wt,
                  (uint32_t)gather, (uint32_t)scatter };
-    vk_dispatch(m->vk, m->p_moe_mm, &p, (uint32_t)(d + 63) / 64, (uint32_t)(E + 31) / 32, 1);
+    /* A few entries (decode: rows x top-k), each its own workgroup row on moe_mv; more on
+     * moe_mm's 32-entry tiles. The two can differ in a pick's last bits (moe_mv.comp), a kernel
+     * boundary for same_kernels(). DAVROS_VK_MOE_MV=0: moe_mm only. */
+    if (E <= MOE_MV_ENTRIES && m->moe_mv_on)
+        vk_dispatch(m->vk, m->p_moe_mv, &p, (uint32_t)(d + 63) / 64, (uint32_t)E, 1);
+    else
+        vk_dispatch(m->vk, m->p_moe_mm, &p, (uint32_t)(d + 63) / 64, (uint32_t)(E + 31) / 32, 1);
 }
 
 /* A MoE layer's FFN for n rows of xb (normed), added into x (2026-11-19):

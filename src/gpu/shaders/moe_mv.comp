@@ -1,0 +1,63 @@
+#version 450
+// A MoE layer's expert mat-vec for few entries (2026-12-03, 5-113): the decode-sized case of
+// moe_mm.comp. Workgroup x takes 64 weight rows, workgroup y one sorted entry i (moe_sort.comp)
+// of expert e = eid[i]:
+//   out[orow(i)][j] = sum_k W_e[j][k] * x[xrow(i)][k]
+// with xrow / orow as in moe_mm. moe_mm gives a tile of 32 entries one workgroup and walks its
+// experts in turn, so at one row (8 entries of 8 experts) a decode step had d / 64 workgroups
+// each running up to 8 experts one after another; here every (rows, entry) pair is its own
+// workgroup. Each sum is moe_mm's: the same weights (moe_w.glsl's load_w8, the same 8-element
+// groups), the same products in the same order (k0 by BK = 32, then kk = 0 .. 31), one thread a
+// sum. The compiler may contract moe_mm's multiply-adds otherwise (it is not `precise`: that
+// cost its prompt steps 9% on an RTX 3070 Ti, 2026-12-04), so a pick's output can differ from
+// moe_mm's in its last bits, and same_kernels() counts the switch between them as a kernel
+// boundary.
+// n % 32 == 0.
+#include "common.glsl"
+#include "kquant.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t w, x, out_, eid, xr, er;
+    uint64_t wstride;    // bytes per expert
+    uint n, d, rows, wtype, gather, scatter;
+} p;
+#define BM 64
+#define BK 32
+shared float Ws[BK][BM + 4];
+shared float Xs[BK];
+
+#include "moe_w.glsl"
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint j0 = gl_WorkGroupID.x * BM, i = gl_WorkGroupID.y;
+    if (i >= p.rows) return;
+    I32Buf EID = I32Buf(p.eid), XR = I32Buf(p.xr), ER = I32Buf(p.er);
+    int e = EID.v[i];
+    if (e < 0) return;
+    uint64_t w = p.w + uint64_t(e) * p.wstride;
+    uint xrow = p.gather != 0u ? uint(XR.v[i]) : i;
+    precise float acc = 0.0;
+    for (uint k0 = 0; k0 < p.n; k0 += BK) {
+        // W: 64 rows x 32 elements, as moe_mm stages them (four 8-element loads a thread here,
+        // one there: the same load_w8 calls, so the same values).
+        [[unroll]] for (uint g = 0; g < 4; g++) {
+            uint lr = (lid * 4u + g) / 4u, lp = (lid * 4u + g) % 4u, j = j0 + lr;
+            vec4 wa = vec4(0.0), wb = vec4(0.0);
+            if (j < p.d) load_w8(w, j, k0 + lp * 8u, wa, wb);
+            [[unroll]] for (uint c = 0; c < 4; c++) {
+                Ws[lp * 8u + c][lr] = wa[c];
+                Ws[lp * 8u + 4u + c][lr] = wb[c];
+            }
+        }
+        if (lid < BK) Xs[lid] = F32Buf(p.x + (uint64_t(xrow) * p.n + k0) * 4u).v[lid];
+        barrier();
+        [[unroll]] for (uint kk = 0; kk < BK; kk++) acc += Ws[kk][lid] * Xs[kk];
+        barrier();
+    }
+    uint j = j0 + lid;
+    if (j < p.d) {
+        uint orow = p.scatter != 0u ? uint(ER.v[i]) : i;
+        F32Buf(p.out_).v[orow * p.d + j] = acc;
+    }
+}

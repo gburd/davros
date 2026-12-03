@@ -681,6 +681,7 @@ elseif(DAVROS_VULKAN)
     find_program(GLSLC glslc REQUIRED)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     file(GLOB DAVROS_SHADERS CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/gpu/shaders/*.comp")
+    file(GLOB DAVROS_SHADER_INCLUDES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/gpu/shaders/*.glsl")
     set(DAVROS_SPVS)
     foreach(SH ${DAVROS_SHADERS})
         get_filename_component(SH_NAME ${SH} NAME_WE)
@@ -692,8 +693,7 @@ elseif(DAVROS_VULKAN)
         add_custom_command(OUTPUT ${SPV}
             COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/gpu
             COMMAND ${GLSLC} --target-env=vulkan1.2 ${SH_OPT} -I${CMAKE_SOURCE_DIR}/src/gpu/shaders -o ${SPV} ${SH}
-            DEPENDS ${SH} ${CMAKE_SOURCE_DIR}/src/gpu/shaders/common.glsl
-                    ${CMAKE_SOURCE_DIR}/src/gpu/shaders/kquant.glsl)
+            DEPENDS ${SH} ${DAVROS_SHADER_INCLUDES})
         list(APPEND DAVROS_SPVS ${SPV})
     endforeach()
     add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/gpu/vk_shaders.c ${CMAKE_BINARY_DIR}/gpu/gpu/vk_shaders.h

@@ -24,24 +24,7 @@ shared float Ws[BK][BM + 4];
 shared float Xs[BK][BN + 1];
 shared int Es[BN];
 
-void load_w8(uint64_t w, uint j, uint e0, out vec4 wa, out vec4 wb) {
-    if (p.wtype >= 3) {
-        vec4 o[4];
-        kq_load16(w, p.wtype, p.n, p.d, j, e0 & ~15u, o);
-        wa = (e0 & 8u) != 0u ? o[2] : o[0]; wb = (e0 & 8u) != 0u ? o[3] : o[1];
-    } else if (p.wtype == 2) {
-        uvec2 q = U2Buf(w + uint64_t(j) * p.n + e0).v[0];
-        float s = float(F16Buf(w + uint64_t(p.d) * p.n + (uint64_t(j) * (p.n / 32u) + e0 / 32u) * 2u).v[0]);
-        wa = s * i8x4(q.x); wb = s * i8x4(q.y);
-    } else if (p.wtype == 1) {
-        uvec4 q = U4Buf(w + (uint64_t(j) * p.n + e0) * 2u).v[0];
-        wa = vec4(unpackHalf2x16(q.x), unpackHalf2x16(q.y));
-        wb = vec4(unpackHalf2x16(q.z), unpackHalf2x16(q.w));
-    } else {
-        V4Buf W = V4Buf(w + (uint64_t(j) * p.n + e0) * 4u);
-        wa = W.v[0]; wb = W.v[1];
-    }
-}
+#include "moe_w.glsl"
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
