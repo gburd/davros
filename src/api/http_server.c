@@ -994,6 +994,9 @@ static void device_threads_mirror(ApiContext *ctx) {
         }
         int64_t busy_ns = 0, jobs = 0;
         device_worker_busy(dw, &busy_ns, &jobs);
+        /* A MoE split's host experts run on the GPU's device thread and
+         * the SIMD pool, so they count as cpu0's busy time too. */
+        if (d == 0 && ctx->moe_split_n > 0) busy_ns += atomic_load(&ctx->moe_split.busy_ns);
         const char *lv[1] = { name };
         metrics_mirror(m, MX_DEVICE_BUSY, lv, busy_ns);
         metrics_mirror(m, MX_DEVICE_JOBS, lv, jobs);

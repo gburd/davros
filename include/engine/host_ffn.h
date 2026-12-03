@@ -30,6 +30,8 @@
 #include "speculative/spec_scratch.h"
 #include "threading/thread_pool.h"
 
+#include <stdatomic.h>
+
 typedef struct {
     DvHostFfn                 ffn;      /* what DvPartSpec.host_ffn points at */
     unsigned char            *layers;   /* [n_layers] ffn.layers */
@@ -44,10 +46,11 @@ typedef struct {
     /* ffn.stream_rows points here: -1 (measure) unless DAVROS_MOE_STREAM_ROWS
      * says otherwise (0: never); the device part writes what it uses. */
     int                       stream_rows;
-    /* Layer runs and the seconds inside them, since init: the device
-     * thread writes them, others read them as a rough figure (logs). */
+    /* Layer runs since init (the device thread writes it; logs read it as
+     * a rough figure), and the nanoseconds inside them, which /metrics
+     * reads from another thread as cpu0's busy time in a MoE split. */
     unsigned long long        calls;
-    double                    secs;
+    atomic_llong              busy_ns;
 } HostFfn;
 
 /* Sets up h to run the FFN of the routed-expert layers among the model's

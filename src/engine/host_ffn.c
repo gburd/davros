@@ -27,7 +27,7 @@ static int host_ffn_run(void *ud, int layer, float *x, int n) {
     }
     memcpy(x, h->sb.x, bytes);
     h->calls++;
-    h->secs += (double)(xtc_clock_mono() - t0) * 1e-9;
+    atomic_fetch_add(&h->busy_ns, (long long)(xtc_clock_mono() - t0));
     return 0;
 }
 
@@ -52,7 +52,7 @@ static int host_ffn_run_partial(void *ud, int layer, float *x, int n, const unsi
     }
     memcpy(x, h->sb.x, bytes);
     h->calls++;
-    h->secs += (double)(xtc_clock_mono() - t0) * 1e-9;
+    atomic_fetch_add(&h->busy_ns, (long long)(xtc_clock_mono() - t0));
     return 0;
 }
 

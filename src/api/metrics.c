@@ -212,7 +212,8 @@ static const char *const L_DEVICE_LAYERS[] = { "device", "layers" };
 static const MirrorDef MIRRORS[MX_N] = {
     [MX_DEVICE_BUSY] = { "davros_device_busy_seconds_total",
         "Seconds each device thread spent running device jobs (a GPU step's submit and "
-        "collect, or a CPU forward pass).", L_DEVICE, 1, 1 },
+        "collect, or a CPU forward pass); in a MoE split, cpu0 also counts the host's "
+        "expert layers, which run inside the GPU's steps.", L_DEVICE, 1, 1 },
     [MX_DEVICE_JOBS] = { "davros_device_jobs_total", "Device jobs each device thread ran.",
         L_DEVICE, 1, 0 },
     [MX_DEVICE_IDLE_WITH_WORK] = { "davros_device_idle_with_work_seconds_total",

@@ -5,7 +5,8 @@
 # mapped file). Checks:
 #   - --cpu-moe: the golden prompt's reply names Paris;
 #   - /v1/config features.placement.moe_cpu_layers is the layer count, and
-#     the [GPU] line announces the split;
+#     the [GPU] line announces the split; /metrics counts the host experts'
+#     time as cpu0's busy seconds;
 #   - --n-cpu-moe N (half the layers): moe_cpu_layers N;
 #   - --n-cpu-moe 0 is no split (moe_cpu_layers 0, the GPU's own step rows);
 #   - -ot (--override-tensor) with the last layers' experts on the CPU, and
@@ -159,12 +160,28 @@ fi
 n_layers=$(sed -n 's/^ *n_layers: *\([0-9]*\).*/\1/p' "$TMP/server.log" | head -1)
 half=$((n_layers / 2))
 
-if start_server --device "$DEV" --cpu-moe; then
+if start_server --device "$DEV" --cpu-moe --metrics; then
+    # Before any request: the startup probes' host experts do not count
+    # (review w8-place-3, F20: they read 2.13 s on arnold).
+    idle_busy=$(curl -s --max-time 10 "http://127.0.0.1:$PORT/metrics" |
+        sed -n 's/^davros_device_busy_seconds_total{device="cpu0"} //p')
     got=$(ask)
     pl=$(placement)
     pb=$(batch)
+    cpu_busy=$(curl -s --max-time 10 "http://127.0.0.1:$PORT/metrics" |
+        sed -n 's/^davros_device_busy_seconds_total{device="cpu0"} //p')
     [ -z "$ref" ] || lp_probe "$TMP/got_lp.json"
     stop_server
+    if python3 -c "import sys; sys.exit(0 if float('${idle_busy:-0}') == 0 else 1)"; then
+        pass "/metrics: cpu0 busy ${idle_busy:-0}s before the first request"
+    else
+        fail "/metrics: cpu0 busy '${idle_busy}' before any request (the startup probes)"
+    fi
+    if python3 -c "import sys; sys.exit(0 if float('${cpu_busy:-0}') > 0 else 1)"; then
+        pass "/metrics: cpu0 busy ${cpu_busy}s, the host experts' time"
+    else
+        fail "/metrics: cpu0 busy '${cpu_busy}' after a --cpu-moe request"
+    fi
     rows=$(sed -n 's/^\[moe-split\] steps of up to \([0-9]*\) rows.*/\1/p' "$TMP/server.log")
     if [ -n "$rows" ] && [ "$rows" = "$pb" ] && [ "$rows" -ge 256 ] && [ "$rows" -le 512 ]; then
         pass "--cpu-moe without --parallel-batch: steps of $rows rows (/v1/config $pb)"

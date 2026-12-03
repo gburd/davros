@@ -1519,6 +1519,10 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
         return -1;
     }
     register_part(ctx, ops, gd, &gs, p);
+    /* cpu0's busy time starts with the first request: the probes above ran
+     * host experts, and the GPU side resets its own counter after them
+     * (review w8-place-3, F20). */
+    atomic_store(&ctx->moe_split.busy_ns, 0);
     if (!o->rows_given) {
         ctx->server_config.parallel_batch =
             placement_split_rows(ctx->moe_split.stream_rows, o->slots);
