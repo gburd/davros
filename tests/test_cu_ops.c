@@ -8,7 +8,9 @@
  *      the dp4a kernel's one-row result, with acc set too, and the
  *      one-row result is within float rounding of a double reference;
  *      d = 200 and 40 blocks per row are not multiples of the kernels'
- *      tiles;
+ *      tiles; and Q4_0 and Q5_0 kept in 4 and 5 bits (cu_gemv_q4_0) have
+ *      the bits of the Q8_0 GEMV on the same weights converted to Q8_0 at
+ *      every row count;
  *   2. prompt attention on tensor cores (cu_attention_rows) at head
  *      widths 64 and 128 against a double reference and against the
  *      one-row kernel (cu_attention), for runs whose context is not a
@@ -25,13 +27,13 @@
  *      and 1, rotated over the elements) and x starting at 1, so every
  *      rank's x must have the bits of x + the rank-order sum, computed on
  *      the host, and no wait may give up;
- *   5. the GEMV on f32 activations (cu_gemv) over F16, Q8_0, Q4_K and Q6_K
+ *   5. the GEMV on f32 activations (cu_gemv) over F16, Q8_0, Q4_K, Q6_K, Q4_0, Q5_0
  *      weights in the module's device layouts: every row count 1..16 has
  *      the one-row bits (the counts take 1, 2 and 4 weight rows a warp),
  *      with acc set too, and one row is within float rounding of a double
  *      reference on the dequantized weights;
- *   6. the K-quant GEMM on F16 tensor cores (cu_kq_gemm) over Q4_K, Q6_K
- *      and Q8_0 weights: every row count 1..CU_KQ_MAX_ROWS has the one-row
+ *   6. the K-quant GEMM on F16 tensor cores (cu_kq_gemm) over Q4_K, Q6_K,
+ *      Q8_0, Q4_0 and Q5_0 weights: every row count 1..CU_KQ_MAX_ROWS has the one-row
  *      bits, acc adds, one row is within float rounding of a double
  *      reference on the F16-rounded weights and activations, and a step
  *      past CU_KQ_MAX_ROWS rows is refused;
@@ -204,6 +206,52 @@ static void gemv_parts(void) {
     }
     if (!have_mma) printf("  (no int8 tensor-core GEMV on this device) skipped\n");
     cu_gemv_q8_mma_rows(prev > 0 ? prev : 0);
+    /* Q4_0 and Q5_0 kept in 4 and 5 bits (cu_gemv_q4_0) against cu_gemv_q8 on
+     * the same weights as Q8_0 (codes nibble - 8, or with the fifth bit - 16,
+     * the scales): the same bits at every row count, as the exact Q4_0- and
+     * Q5_0-to-Q8_0 conversions promise. */
+    for (int q5 = 0; q5 < 2; q5++) {
+        const size_t e = (size_t)GD * GN, nb = e / 32;
+        size_t w4b = e / 2 + nb * (q5 ? 6 : 2);
+        unsigned char *w4 = (unsigned char *)malloc(w4b);
+        void *w4_d = NULL;
+        float *q8o = (float *)malloc((size_t)GR * GD * 4);
+        int same4 = 0, total4 = 0, ok4 = w4 && q8o;
+        for (size_t i = 0; ok4 && i < e / 2 + (q5 ? nb * 4 : 0); i++)
+            w4[i] = (unsigned char)(int)((frand() + 1.0f) * 127.5f);
+        /* The Q8_0 form in wh: block b's codes at element b * 32, its scale kept. */
+        for (size_t b = 0; ok4 && b < nb; b++) {
+            uint32_t qh = 0;
+            if (q5) memcpy(&qh, w4 + e / 2 + b * 4, 4);
+            memcpy(w4 + e / 2 + (q5 ? nb * 4 : 0) + b * 2, ws + b, 2);
+            for (int i = 0; i < 16; i++) {
+                int lo = (w4[b * 16 + i] & 15) | (int)(((qh >> i) & 1u) << 4);
+                int hi = (w4[b * 16 + i] >> 4) | (int)(((qh >> (i + 16)) & 1u) << 4);
+                wq[b * 32 + i] = (int8_t)(lo - (q5 ? 16 : 8));
+                wq[b * 32 + 16 + i] = (int8_t)(hi - (q5 ? 16 : 8));
+            }
+        }
+        ok4 = ok4 && (w4_d = dev_copy(w4, w4b)) != NULL &&
+              cudaMemcpy(w_d, wh, wbytes, cudaMemcpyHostToDevice) == cudaSuccess;
+        for (int r = 1; ok4 && r <= GR; r++) {
+            ok4 = cu_quant_q8(NULL, x_d, xq_d, GN, r) == 0 &&
+                  cu_gemv_q8(NULL, w_d, xq_d, out_d, GN, GD, r, 0, 0) == 0 &&
+                  cudaMemcpy(q8o, out_d, (size_t)r * GD * 4, cudaMemcpyDeviceToHost) ==
+                      cudaSuccess &&
+                  cu_gemv_q4_0(NULL, w4_d, q5 ? CU_WT_Q5_0 : CU_WT_Q4_0, xq_d, out_d, GN, GD, r,
+                               0) == 0 &&
+                  cudaMemcpy(out, out_d, (size_t)r * GD * 4, cudaMemcpyDeviceToHost) ==
+                      cudaSuccess;
+            for (int k = 0; ok4 && k < r; k++, total4++)
+                same4 += memcmp(out + (size_t)k * GD, q8o + (size_t)k * GD, GD * 4) == 0;
+        }
+        printf("  %s GEMV in %d bits, 1..16 rows: %d/%d rows bit-identical to Q8_0 on the "
+               "converted weights\n", q5 ? "Q5_0" : "Q4_0", q5 ? 5 : 4, same4, total4);
+        TEST_ASSERT(ok4 && same4 == total4 && total4 == GR * (GR + 1) / 2,
+                    "Q4_0 and Q5_0 GEMV: the bits of the Q8_0 GEMV on the converted weights");
+        cudaFree(w4_d);
+        free(w4); free(q8o);
+    }
 done:
     cudaFree(w_d); cudaFree(x_d); cudaFree(out_d); cudaFree(xq_d);
     free(wh); free(x); free(one); free(out); free(ref);
@@ -625,6 +673,30 @@ static int fw_make(int wt, void **dev, float *wf) {
                 wf[i] = (float)(int8_t)h[i] * s;
             }
         }
+    } else if (wt == CU_WT_Q4_0 || wt == CU_WT_Q5_0) {
+        /* Device layout: nibbles [FD][GN / 2], (Q5_0: the fifth bits u32 a
+         * block,) then F16 scales. */
+        const int q5 = wt == CU_WT_Q5_0;
+        const size_t nb = e / 32;
+        bytes = e / 2 + nb * (q5 ? 6 : 2);
+        h = (unsigned char *)malloc(bytes);
+        for (size_t b = 0; h && b < nb; b++) {
+            float s = 0.002f + 0.001f * frand();
+            put_half(h + e / 2 + (q5 ? nb * 4 : 0) + b * 2, s);
+            s = half_bits_to_float(dv_float_to_half(s));
+            uint32_t qh = 0;
+            for (int k = 0; q5 && k < 32; k++) qh |= (uint32_t)(frand() > 0.0f) << k;
+            if (q5) memcpy(h + e / 2 + b * 4, &qh, 4);
+            const int off = q5 ? 16 : 8;
+            for (int i = 0; i < 16; i++) {
+                unsigned char q = (unsigned char)(int)((frand() + 1.0f) * 127.5f);
+                h[b * 16 + i] = q;
+                int lo = (q & 15) | (int)(((qh >> i) & 1u) << 4);
+                int hi = (q >> 4) | (int)(((qh >> (i + 16)) & 1u) << 4);
+                wf[b * 32 + i] = (float)(lo - off) * s;
+                wf[b * 32 + 16 + i] = (float)(hi - off) * s;
+            }
+        }
     } else if (wt == CU_WT_Q4K) {
         bytes = nb * 144;
         h = kq_make(1, wf);
@@ -707,6 +779,8 @@ static void fgemv_parts(void) {
         fgemv_type(CU_WT_Q8_0, "Q8_0", x, x_d, out_d, wf, one, out);
         fgemv_type(CU_WT_Q4K, "Q4_K", x, x_d, out_d, wf, one, out);
         fgemv_type(CU_WT_Q6K, "Q6_K", x, x_d, out_d, wf, one, out);
+        fgemv_type(CU_WT_Q4_0, "Q4_0", x, x_d, out_d, wf, one, out);
+        fgemv_type(CU_WT_Q5_0, "Q5_0", x, x_d, out_d, wf, one, out);
     }
     cudaFree(x_d); cudaFree(out_d);
     free(wf); free(x); free(one); free(out);
@@ -782,6 +856,8 @@ static void kq_parts(void) {
         kq_type(CU_WT_Q4K, "Q4_K", xh, xh_d, out_d, wf, one, out);
         kq_type(CU_WT_Q6K, "Q6_K", xh, xh_d, out_d, wf, one, out);
         kq_type(CU_WT_Q8_0, "Q8_0", xh, xh_d, out_d, wf, one, out);
+        kq_type(CU_WT_Q4_0, "Q4_0", xh, xh_d, out_d, wf, one, out);
+        kq_type(CU_WT_Q5_0, "Q5_0", xh, xh_d, out_d, wf, one, out);
     }
     cudaFree(xh_d); cudaFree(out_d);
     free(wf); free(one); free(out); free(xh);

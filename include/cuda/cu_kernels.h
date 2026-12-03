@@ -31,8 +31,10 @@ extern "C" {
  * sm_89 cannot run on sm_86): NULL, or the runtime's reason. */
 const char *cu_kernels_check(void);
 
-/* Weight types; F32 is only for MoE routers. */
-enum { CU_WT_F16 = 1, CU_WT_Q8_0 = 2, CU_WT_Q4K = 3, CU_WT_Q6K = 4, CU_WT_F32 = 5 };
+/* Weight types; F32 is only for MoE routers. Q4_0 and Q5_0 (AWQ, GPTQ) stay in 4 and 5 bits
+ * (cu_gemv_q4_0 and load16) with the codes of their exact Q8_0 conversion. */
+enum { CU_WT_F16 = 1, CU_WT_Q8_0 = 2, CU_WT_Q4K = 3, CU_WT_Q6K = 4, CU_WT_F32 = 5, CU_WT_Q4_0 = 6,
+       CU_WT_Q5_0 = 7 };
 
 /* Most rows one GEMV launch takes (cu_gemv loops over chunks of this). */
 #define CU_GEMV_MAX_ROWS 16
@@ -49,6 +51,13 @@ int cu_quant_q8(void *st, const float *x, void *xq, int n, int rows);
  * when mma is set (the device's cu_gemv_q8_mma_usable). Both give the same
  * bits, so a row's output does not depend on the step's row count. */
 int cu_gemv_q8(void *st, const void *w, const void *xq, float *out, int n, int d, int rows, int acc, int mma);
+/* cu_gemv_q8 for Q4_0 or Q5_0 weights (wt CU_WT_Q4_0 or CU_WT_Q5_0) kept in
+ * 4 or 5 bits: nibbles [d][n / 2] in GGUF's block order, then (Q5_0) the
+ * fifth bits [d][n / 32] as u32, then F16 scales [d][n / 32]. The bits of
+ * cu_gemv_q8 on the same weights converted to Q8_0 (code - 8 or - 16), at
+ * about half the bytes; dp4a only. */
+int cu_gemv_q4_0(void *st, const void *w, int wt, const void *xq, float *out, int n, int d,
+                 int rows, int acc);
 /* Whether the current device runs the int8 tensor-core GEMV: this build
  * holds code for it compiled for compute 8.0 or newer. */
 int cu_gemv_q8_mma_usable(void);

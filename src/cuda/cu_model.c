@@ -545,6 +545,8 @@ static const float *qk_norm_w(const TransformerWeights *w, const MoEConfig *mc, 
 #define CU_WT_TR 16
 
 static int map_type(int t) {
+    if (t == WEIGHT_TYPE_Q4_0) return CU_WT_Q4_0;          /* 4 and 5 bits on the device (5-77) */
+    if (t == WEIGHT_TYPE_Q5_0) return CU_WT_Q5_0;
     if (dv_q8_0_source_type(t) >= 0) return CU_WT_Q8_0;   /* converted at upload (dv_to_q8_0) */
     switch (t) {
     case WEIGHT_TYPE_TRELLIS: return CU_WT_TR;
@@ -851,6 +853,8 @@ static size_t plain_bytes(int wt, int n, int d) {
     switch (wt) {
     case CU_WT_F16: return e * 2;
     case CU_WT_Q8_0: return e + (size_t)d * ((size_t)n / 32) * 2;
+    case CU_WT_Q4_0: return e / 2 + (size_t)d * ((size_t)n / 32) * 2;
+    case CU_WT_Q5_0: return e / 2 + (size_t)d * ((size_t)n / 32) * 6;
     case CU_WT_Q4K: return e / 256 * 144;
     default: return e / 256 * 212;   /* CU_WT_Q6K */
     }
@@ -1008,6 +1012,19 @@ static const void *plain_host(const void *src, int t, int wt, int n, int d, unsi
             h = (unsigned char *)malloc(bytes);
             if (!h) return NULL;
             dv_bf16_to_f16((uint16_t *)(void *)h, (const uint16_t *)src, e);
+        }
+    } else if (wt == CU_WT_Q4_0 || wt == CU_WT_Q5_0) {
+        /* GGUF blocks [scale f16, (Q5_0: qh u32,) 16 nibble bytes] split into
+         * nibbles, (Q5_0: qh,) then scales. */
+        const size_t nb = (size_t)n / 32, bb = wt == CU_WT_Q4_0 ? 18 : 22;
+        h = (unsigned char *)malloc(bytes);
+        if (!h) return NULL;
+        unsigned char *qh = h + e / 2, *sc = wt == CU_WT_Q4_0 ? qh : qh + (size_t)d * nb * 4;
+        for (size_t i = 0; i < (size_t)d * nb; i++) {
+            const unsigned char *blk = (const unsigned char *)src + i * bb;
+            memcpy(sc + i * 2, blk, 2);
+            if (wt == CU_WT_Q5_0) memcpy(qh + i * 4, blk + 2, 4);
+            memcpy(h + i * 16, blk + bb - 16, 16);
         }
     } else if (wt == CU_WT_Q8_0) {
         size_t nb = (size_t)n / 32;
@@ -1831,7 +1848,8 @@ void cu_model_wait_stats(const CuModel *m, unsigned *queued, unsigned *ran) {
  * 56 ms with it, 28 without). */
 static int kq_rows(const CuModel *m, const CuW *wt) {
     if (!m->dev->kq_gemm || wt->h || m->kq_off) return 0;
-    int t = wt->wt == CU_WT_Q4K || wt->wt == CU_WT_Q6K || wt->wt == CU_WT_Q8_0;
+    int t = wt->wt == CU_WT_Q4K || wt->wt == CU_WT_Q6K || wt->wt == CU_WT_Q8_0 ||
+            wt->wt == CU_WT_Q4_0 || wt->wt == CU_WT_Q5_0;
     return t && wt->n % 32 == 0 ? CU_KQ_MAX_ROWS : 0;
 }
 
@@ -1841,7 +1859,8 @@ static int gemm_from(const CuModel *m, const CuW *wt) {
     if (!wt->h && !(m->wtmp && (size_t)wt->n * wt->d * 2 <= m->wtmp_bytes)) return INT_MAX;
     /* Q8_0 on 8-bit activations runs integer dots, which beat cuBLAS
      * through CU_GEMV_MAX_ROWS rows. */
-    if (wt->wt == CU_WT_Q8_0 && m->q8_act && m->gemm_rows < CU_GEMV_MAX_ROWS + 1) return CU_GEMV_MAX_ROWS + 1;
+    const int q8_dots = wt->wt == CU_WT_Q8_0 || wt->wt == CU_WT_Q4_0 || wt->wt == CU_WT_Q5_0;
+    if (q8_dots && m->q8_act && m->gemm_rows < CU_GEMV_MAX_ROWS + 1) return CU_GEMV_MAX_ROWS + 1;
     return m->gemm_rows;
 }
 
@@ -1883,6 +1902,14 @@ static void mm(CuModel *m, const CuW *wt, const float *x, float *out, int rows, 
             m->xq_of = x;
         }
         CHK(cu_gemv_q8(st, wt->q, m->xq, out, wt->n, wt->d, rows, acc, m->dev->q8_mma));
+        return;
+    }
+    if (!gemm && (wt->wt == CU_WT_Q4_0 || wt->wt == CU_WT_Q5_0) && m->q8_act) {
+        if (m->xq_of != x) {
+            CHK(cu_quant_q8(st, x, m->xq, wt->n, rows));
+            m->xq_of = x;
+        }
+        CHK(cu_gemv_q4_0(st, wt->q, wt->wt, m->xq, out, wt->n, wt->d, rows, acc));
         return;
     }
     if (!gemm) {

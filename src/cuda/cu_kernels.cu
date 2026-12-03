@@ -74,6 +74,40 @@ static __device__ __forceinline__ uint32_t q4k_byte(uint4 h, uint32_t i) {
     return (w >> (8u * (i & 3u))) & 0xffu;
 }
 
+/* Q4_0's 32 nibbles of a block (16 bytes: element i low nibble of byte i,
+ * element i + 16 its high nibble, GGUF's order) as the 32 int8 codes
+ * nibble - 8 a Q8_0 block holds: Q4_0 converts to Q8_0 exactly, so the
+ * kernel's sums are the converted weights'. */
+static __device__ __forceinline__ void q4_0_codes(uint4 q, int4 *lo, int4 *hi) {
+    const uint32_t m = 0x0f0f0f0fu;
+    /* Per byte, 0x78 + nibble (no carry: at most 0x87), xor 0x80: nibble - 8
+     * as int8 (0xf8 .. 0x07). */
+#define C4(x) (int)((((x) & m) + 0x78787878u) ^ 0x80808080u)
+    lo->x = C4(q.x); lo->y = C4(q.y); lo->z = C4(q.z); lo->w = C4(q.w);
+    hi->x = C4(q.x >> 4); hi->y = C4(q.y >> 4); hi->z = C4(q.z >> 4); hi->w = C4(q.w >> 4);
+#undef C4
+}
+
+/* Q5_0's 32 codes (the nibbles q as Q4_0's, the fifth bits qh: bit i of
+ * element i) as the int8 codes - 16 a Q8_0 conversion holds. Four
+ * elements a byte lane: the bits of qh that land on byte k of word w are
+ * qh >> (4w + k), spread to bit 4 of each byte. */
+static __device__ __forceinline__ uint32_t q5_hi4(uint32_t qh4) {
+    /* Bits 0..3 of qh4 to bit 4 of bytes 0..3. */
+    return ((qh4 & 1u) << 4) | ((qh4 & 2u) << 11) | ((qh4 & 4u) << 18) | ((qh4 & 8u) << 25);
+}
+
+static __device__ __forceinline__ void q5_0_codes(uint4 q, uint32_t qh, int4 *lo, int4 *hi) {
+    const uint32_t m = 0x0f0f0f0fu;
+    /* Per byte, 0x70 + code (code <= 31: no carry), xor 0x80: code - 16. */
+#define C5(x, h) (int)(((((x) & m) | q5_hi4(h)) + 0x70707070u) ^ 0x80808080u)
+    lo->x = C5(q.x, qh); lo->y = C5(q.y, qh >> 4);
+    lo->z = C5(q.z, qh >> 8); lo->w = C5(q.w, qh >> 12);
+    hi->x = C5(q.x >> 4, qh >> 16); hi->y = C5(q.y >> 4, qh >> 20);
+    hi->z = C5(q.z >> 4, qh >> 24); hi->w = C5(q.w >> 4, qh >> 28);
+#undef C5
+}
+
 /* Elements 16c .. 16c + 15 of weight row j, dequantized into o[4]. The
  * layouts are the header's. */
 static __device__ __forceinline__ void load16(const uint8_t *w, int wt, int n, int d, int j, int c,
@@ -91,6 +125,21 @@ static __device__ __forceinline__ void load16(const uint8_t *w, int wt, int n, i
         float s = __half2float(sc[(size_t)j * (n / 32) + (c >> 1)]);
         o[0] = scale4(s, i8x4(q.x), 0.0f); o[1] = scale4(s, i8x4(q.y), 0.0f);
         o[2] = scale4(s, i8x4(q.z), 0.0f); o[3] = scale4(s, i8x4(q.w), 0.0f);
+    } else if (wt == CU_WT_Q4_0 || wt == CU_WT_Q5_0) {
+        /* Chunk c is half h = c & 1 of block c / 2: elements 16h .. 16h + 15,
+         * the low (h 0) or high (h 1) nibbles of its 16 bytes, minus 8
+         * (Q5_0: with the fifth bits, minus 16). */
+        const size_t nb = (size_t)n / 32, b = (size_t)j * nb + (c >> 1);
+        uint4 q = __ldg((const uint4 *)(w + (size_t)j * (n / 2) + (size_t)(c >> 1) * 16));
+        const int q5 = wt == CU_WT_Q5_0;
+        const __half *sc = (const __half *)(w + (size_t)d * n / 2 + (q5 ? (size_t)d * n / 8 : 0));
+        float s = __half2float(sc[b]);
+        int4 lo, hi;   /* the codes a Q8_0 conversion holds, as Q8_0's */
+        if (q5) q5_0_codes(q, __ldg((const uint32_t *)(w + (size_t)d * n / 2) + b), &lo, &hi);
+        else q4_0_codes(q, &lo, &hi);
+        int4 h = (c & 1) ? hi : lo;
+        o[0] = scale4(s, i8x4((uint32_t)h.x), 0.0f); o[1] = scale4(s, i8x4((uint32_t)h.y), 0.0f);
+        o[2] = scale4(s, i8x4((uint32_t)h.z), 0.0f); o[3] = scale4(s, i8x4((uint32_t)h.w), 0.0f);
     } else if (wt == CU_WT_Q4K) {
         uint32_t e = (uint32_t)c * 16u, nb = (uint32_t)n / 256u, b = e / 256u, r = e % 256u;
         const uint8_t *a = w + ((size_t)j * nb + b) * 144u;
@@ -293,7 +342,9 @@ extern "C" int cu_quant_q8(void *st, const float *x, void *xq, int n, int rows) 
 #ifndef Q8_WARPS
 #define Q8_WARPS 8   /* warps per block: they share the staged activations */
 #endif
-template <int R, int WR>
+
+/* Q: 0 Q8_0, 4 Q4_0, 5 Q5_0 (cu_gemv_q4_0's layouts). */
+template <int R, int WR, int Q>
 __global__ void __launch_bounds__(Q8_WARPS * 32)
 gemv_q8_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq, float *__restrict__ out, int n,
                int d, int rows, int rows_all, int r0, int acc) {
@@ -302,7 +353,12 @@ gemv_q8_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq, flo
     __shared__ float xss[R][Q8_KC];
     int lane = threadIdx.x & 31;
     int j0 = (blockIdx.x * Q8_WARPS + (threadIdx.x >> 5)) * WR;
-    const __half *wsc = (const __half *)(w + (size_t)d * n);
+    /* Codes [d][n] (Q4_0, Q5_0: nibbles [d][n / 2], Q5_0's fifth bits [d][n /
+     * 32] u32), then F16 scales [d][n / 32]. */
+    const uint32_t *wqh = (const uint32_t *)(w + (size_t)d * n / 2);
+    const size_t sc_at = Q == 0 ? (size_t)d * n
+                                : (size_t)d * n / 2 + (Q == 5 ? (size_t)d * n / 8 : 0);
+    const __half *wsc = (const __half *)(w + sc_at);
     const float *xsc = (const float *)(xq + (size_t)rows_all * n) + (size_t)r0 * (n / 32);
     const int8_t *xr = xq + (size_t)r0 * n;
     int nb = n / 32;
@@ -319,9 +375,17 @@ gemv_q8_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq, flo
 #pragma unroll
         for (int k = 0; k < WR; k++) {
             int j = j0 + k < d ? j0 + k : d - 1;
-            const int4 *wp = (const int4 *)(w + (size_t)j * n + (size_t)b * 32);
-            w0[k] = __ldg(wp);
-            w1[k] = __ldg(wp + 1);
+            if (Q == 4) {
+                uint4 q = __ldg((const uint4 *)(w + (size_t)j * (n / 2) + (size_t)b * 16));
+                q4_0_codes(q, &w0[k], &w1[k]);
+            } else if (Q == 5) {
+                uint4 q = __ldg((const uint4 *)(w + (size_t)j * (n / 2) + (size_t)b * 16));
+                q5_0_codes(q, __ldg(wqh + (size_t)j * nb + b), &w0[k], &w1[k]);
+            } else {
+                const int4 *wp = (const int4 *)(w + (size_t)j * n + (size_t)b * 32);
+                w0[k] = __ldg(wp);
+                w1[k] = __ldg(wp + 1);
+            }
             sw[k] = __half2float(__ldg(wsc + (size_t)j * nb + b));
         }
         __syncthreads();
@@ -506,16 +570,26 @@ static int g_q8_wr[5] = { 1, 4, 4, 1, 2 };   /* L4 sweep, SmolLM2-1.7B, 2026-11-
 
 static void q8_wr_read(void) { wr_read("DAVROS_CU_Q8_WR", g_q8_wr); }
 
-template <int R>
-static void gemv_q8_launch(int wr, cudaStream_t st, const uint8_t *w, const int8_t *x, float *out, int n, int d,
-                           int nr, int rows, int r0, int acc) {
+template <int R, int Q4>
+static void gemv_q8_launch_t(int wr, cudaStream_t st, const uint8_t *w, const int8_t *x, float *out,
+                             int n, int d, int nr, int rows, int r0, int acc) {
     dim3 b(Q8_WARPS * 32);
     unsigned g = (unsigned)((d + Q8_WARPS * wr - 1) / (Q8_WARPS * wr));
     /* HIP: 16 rows by 2 spills (g_q8_wr), so it is not built and 2 means 4. */
     constexpr bool by2 = CU_TENSOR_CORES || R < 16;
-    if (wr == 1) gemv_q8_kernel<R, 1><<<g, b, 0, st>>>(w, x, out, n, d, nr, rows, r0, acc);
-    else if (wr == 2 && by2) gemv_q8_kernel<R, by2 ? 2 : 4><<<g, b, 0, st>>>(w, x, out, n, d, nr, rows, r0, acc);
-    else gemv_q8_kernel<R, 4><<<g, b, 0, st>>>(w, x, out, n, d, nr, rows, r0, acc);
+    constexpr int W2 = by2 ? 2 : 4;
+    if (wr == 1) gemv_q8_kernel<R, 1, Q4><<<g, b, 0, st>>>(w, x, out, n, d, nr, rows, r0, acc);
+    else if (wr == 2 && by2)
+        gemv_q8_kernel<R, W2, Q4><<<g, b, 0, st>>>(w, x, out, n, d, nr, rows, r0, acc);
+    else gemv_q8_kernel<R, 4, Q4><<<g, b, 0, st>>>(w, x, out, n, d, nr, rows, r0, acc);
+}
+
+template <int R>
+static void gemv_q8_launch(int wr, cudaStream_t st, const uint8_t *w, const int8_t *x, float *out,
+                           int n, int d, int nr, int rows, int r0, int acc, int q4) {
+    if (q4 == 4) gemv_q8_launch_t<R, 4>(wr, st, w, x, out, n, d, nr, rows, r0, acc);
+    else if (q4 == 5) gemv_q8_launch_t<R, 5>(wr, st, w, x, out, n, d, nr, rows, r0, acc);
+    else gemv_q8_launch_t<R, 0>(wr, st, w, x, out, n, d, nr, rows, r0, acc);
 }
 
 /* Fewest rows of a chunk that take gemv_q8_mma_kernel (0: never) on a
@@ -557,13 +631,13 @@ static void q8_once(void) {
     g_q8_mma_rows.compare_exchange_strong(expect, v > 0 ? v : 0);
 }
 
-extern "C" int cu_gemv_q8(void *st, const void *w, const void *xq, float *out, int n, int d, int rows, int acc,
-                          int mma) {
+static int gemv_q8_any(void *st, const void *w, const void *xq, float *out, int n, int d, int rows,
+                       int acc, int mma, int q4) {
     static std::once_flag once;   /* two devices' threads may get here at once */
     std::call_once(once, q8_once);
     const uint8_t *wb = (const uint8_t *)w;
     const int8_t *x = (const int8_t *)xq;
-    int mma_from = mma ? g_q8_mma_rows.load() : 0;
+    int mma_from = mma && !q4 ? g_q8_mma_rows.load() : 0;
     for (int r0 = 0; r0 < rows; r0 += CU_GEMV_MAX_ROWS) {
         int nr = rows - r0 < CU_GEMV_MAX_ROWS ? rows - r0 : CU_GEMV_MAX_ROWS;
         cudaStream_t s = ST(st);
@@ -571,13 +645,29 @@ extern "C" int cu_gemv_q8(void *st, const void *w, const void *xq, float *out, i
             dim3 g((unsigned)((d + 15) / 16)), b(Q8M_WARPS * 32);
             if (nr <= 8) gemv_q8_mma_kernel<1><<<g, b, 0, s>>>(wb, x, out, n, d, nr, rows, r0, acc);
             else gemv_q8_mma_kernel<2><<<g, b, 0, s>>>(wb, x, out, n, d, nr, rows, r0, acc);
-        } else if (nr == 1) gemv_q8_launch<1>(g_q8_wr[0], s, wb, x, out, n, d, nr, rows, r0, acc);
-        else if (nr == 2) gemv_q8_launch<2>(g_q8_wr[1], s, wb, x, out, n, d, nr, rows, r0, acc);
-        else if (nr <= 4) gemv_q8_launch<4>(g_q8_wr[2], s, wb, x, out, n, d, nr, rows, r0, acc);
-        else if (nr <= 8) gemv_q8_launch<8>(g_q8_wr[3], s, wb, x, out, n, d, nr, rows, r0, acc);
-        else gemv_q8_launch<16>(g_q8_wr[4], s, wb, x, out, n, d, nr, rows, r0, acc);
+        } else if (nr == 1) gemv_q8_launch<1>(g_q8_wr[0], s, wb, x, out, n, d, nr, rows, r0, acc,
+                                              q4);
+        else if (nr == 2) gemv_q8_launch<2>(g_q8_wr[1], s, wb, x, out, n, d, nr, rows, r0, acc,
+                                            q4);
+        else if (nr <= 4) gemv_q8_launch<4>(g_q8_wr[2], s, wb, x, out, n, d, nr, rows, r0, acc,
+                                            q4);
+        else if (nr <= 8) gemv_q8_launch<8>(g_q8_wr[3], s, wb, x, out, n, d, nr, rows, r0, acc,
+                                            q4);
+        else gemv_q8_launch<16>(g_q8_wr[4], s, wb, x, out, n, d, nr, rows, r0, acc,
+                                q4);
     }
     return LAUNCHED();
+}
+
+extern "C" int cu_gemv_q8(void *st, const void *w, const void *xq, float *out, int n, int d,
+                          int rows, int acc, int mma) {
+    return gemv_q8_any(st, w, xq, out, n, d, rows, acc, mma, 0);
+}
+
+extern "C" int cu_gemv_q4_0(void *st, const void *w, int wt, const void *xq, float *out, int n,
+                            int d, int rows, int acc) {
+    if (wt != CU_WT_Q4_0 && wt != CU_WT_Q5_0) return -1;
+    return gemv_q8_any(st, w, xq, out, n, d, rows, acc, 0, wt == CU_WT_Q4_0 ? 4 : 5);
 }
 
 /* Thread per 16-element chunk of rows [j0, j0 + nrows). */

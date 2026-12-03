@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-04. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-03: Q4_0 and Q5_0 in 4 and 5 bits on CUDA (wip/w8-cu8, ROADMAP 5.10, 5-77)
+
+- What: CU_WT_Q4_0 and CU_WT_Q5_0 keep GGUF Q4_0 and Q5_0 projections (and the AWQ and GPTQ
+  linears hf_quant.c loads as them) in their own bits on the device, split as nibbles [d][n /
+  2], Q5_0's fifth bits [d][n / 32] u32, then F16 scales. `gemv_q8_kernel<R, WR, Q>` unpacks a
+  block to the int8 codes the exact Q8_0 conversion holds (code - 8, code - 16) in registers
+  and runs the same dp4a sums (`cu_gemv_q4_0`); `load16` decodes them for the f32 GEMV,
+  cu_kq_gemm and the F16 copies. The int8 tensor-core GEMV (sm_80+, from 9 rows) stays
+  Q8_0-only: Q4_0 and Q5_0 take dp4a at every row count through 16.
+- Why: they were converted to Q8_0 at upload (dv_to_q8_0), so a 4-bit file held and read 8
+  bits: SmolLM2-1.7B Q4_0 1.80 GB of weights (now 1.13) and the decode of Q8_0. T4, 6
+  interleaved rounds: 1 / 4 / 8 / 16 rows 8.86 / 11.18 / 16.20 / 25.12 -> 6.44 / 9.14 / 15.37 /
+  23.29 ms; Qwen2.5-0.5B-Instruct-AWQ (Q5_0) 4.42 / 5.41 / 9.73 -> 4.06 / 5.22 / 9.54 (its step
+  is mostly the F16 classifier).
+- Exactness: the codes are the Q8_0 conversion's, so every output has its bits: test_cu_ops
+  part 1 (cu_gemv_q4_0 against cu_gemv_q8 on the converted weights, 1..16 rows, both types),
+  parts 5 and 6 (load16).
+- Not done: Q4_1 and Q5_1 (scale and min) still convert to Q8_0; the int8 tensor-core path
+  for 4-bit weights.
+
 ### 2026-12-04: Qwen3.5-MoE, Qwen3-Next, Q4_0/Q4_1 routed experts, split GGUF (wip/w8-models8, ROADMAP 5.9; rows 5-69, 5-73, 5-105)
 
 - What: `qwen35moe` and `qwen3next` load on Qwen3.5's hybrid layers with routed experts and a
