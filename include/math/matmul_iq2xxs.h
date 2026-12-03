@@ -45,6 +45,13 @@ float tn_dot_tq1_0_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_blocks)
 
 /* One row of n_blocks super-blocks dotted with n_blocks Q8K blocks. */
 float tn_dot_iq2xxs_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_blocks);
+/* The same dot of one row against n_acts activation vectors, out[t] for
+ * acts[t] (2026-12-03, row 5-72: prefill of the routed experts): the grid
+ * and sign gathers, which depend on the row only, run once per group pair
+ * for up to four vectors. Each out[t] has the bits of
+ * tn_dot_iq2xxs_q8k(row, acts[t], n_blocks). */
+void tn_dot_iq2xxs_q8k_multi(const uint8_t *row, const TnQ8KActBlock *const *acts, int n_acts,
+                             int n_blocks, float *out);
 /* The scalar reference of the same dot (tests). */
 float tn_dot_iq2xxs_q8k_scalar(const uint8_t *row, const TnQ8KActBlock *a, int n_blocks);
 

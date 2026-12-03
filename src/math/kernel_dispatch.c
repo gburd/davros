@@ -115,6 +115,12 @@ float tn_dot_tq1_0_q8k(const uint8_t *row, const TnQ8KActBlock *a, int nb) {
     return KCOPY_PICK(tn_dot_tq1_0_q8k)(row, a, nb);
 }
 
+KCOPY_DECL(tn_dot_iq2xxs_q8k_multi);
+void tn_dot_iq2xxs_q8k_multi(const uint8_t *row, const TnQ8KActBlock *const *acts, int n_acts,
+                             int n_blocks, float *out) {
+    KCOPY_PICK(tn_dot_iq2xxs_q8k_multi)(row, acts, n_acts, n_blocks, out);
+}
+
 KCOPY_DECL(tn_dot_iq2xxs_q8k_scalar);
 float tn_dot_iq2xxs_q8k_scalar(const uint8_t *row, const TnQ8KActBlock *a, int nb) {
     return KCOPY_PICK(tn_dot_iq2xxs_q8k_scalar)(row, a, nb);

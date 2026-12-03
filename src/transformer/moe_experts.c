@@ -184,11 +184,10 @@ static inline void prefetch_row(const uint8_t *p, size_t bytes) {
 /* Uses taken per call of the K-quant multi-vector row dots below. */
 #define MOE_KQ_CHUNK 16
 
-/* Weight types with a multi-vector row dot (kq_multidot). IQ2_XXS also
- * reads Q8K activations (is_kquant) but has no multi kernel: it keeps the
- * per-vector rowdot. */
+/* Weight types with a multi-vector row dot (kq_multidot): the K-quants
+ * and IQ2_XXS (Nemotron-H's experts, 2026-12-03). */
 static int has_kq_multi(int type) {
-    return type == GGUF_TYPE_Q4_K || type == GGUF_TYPE_Q6_K;
+    return type == GGUF_TYPE_Q4_K || type == GGUF_TYPE_Q6_K || type == GGUF_TYPE_IQ2_XXS;
 }
 
 /* out[k] = row . acts[k] for k < n, a K-quant row decoded once for several
@@ -196,6 +195,7 @@ static int has_kq_multi(int type) {
 static inline void kq_multidot(int type, const uint8_t *row, const TnQ8KActBlock *const *acts,
                                int n, int n_inner, int vq4, float *out) {
     if (type == GGUF_TYPE_Q4_K) tn_dot_q4k_row_q8k_multi(row, acts, n, n_inner / 256, vq4, out);
+    else if (type == GGUF_TYPE_IQ2_XXS) tn_dot_iq2xxs_q8k_multi(row, acts, n, n_inner / 256, out);
     else                        tn_dot_q6k_row_q8k_multi(row, acts, n, n_inner / 256, out);
 }
 
@@ -236,7 +236,18 @@ static void phase1_task(void *arg, int thread_id, int start, int end) {
                 const size_t li = (size_t)(rr - base);
                 if (rr + MOE_PF_ROWS < aend) prefetch_row(jb->w_up + (li + MOE_PF_ROWS) * ub, ub);
                 const uint8_t *urow = jb->w_up + li * ub;
-                for (int i = m->act_uses[a]; i < m->act_uses[a + 1]; i++) {
+                const int i0 = m->act_uses[a], i1 = m->act_uses[a + 1];
+                if (i1 - i0 > 1 && has_kq_multi(jb->up_type)) {
+                    for (int i = i0; i < i1; i += MOE_KQ_CHUNK) {
+                        const int n = i1 - i < MOE_KQ_CHUNK ? i1 - i : MOE_KQ_CHUNK;
+                        float du[MOE_KQ_CHUNK];
+                        kq_multidot(jb->up_type, urow, m->xk_of + i, n, m->dim, m->vq4, du);
+                        for (int k = 0; k < n; k++)
+                            m->g[(size_t)m->use_off[m->use_of[i + k]] + li] = du[k];
+                    }
+                    continue;
+                }
+                for (int i = i0; i < i1; i++) {
                     const int us = m->use_of[i], row = m->use_row[us];
                     m->g[(size_t)m->use_off[us] + li] =
                         rowdot(jb->up_type, urow, x_acts_for(m, jb->up_type, row), m->dim, m->vq4, m->vq8);

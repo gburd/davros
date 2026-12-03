@@ -210,6 +210,21 @@ static void test_iq2xxs_dot(void) {
         TEST_ASSERT(fabsf(sc - got) <= 1e-6f * fabsf(got), "IQ2_XXS scalar dot == SIMD dot");
         TEST_ASSERT(fabs(ref - got) <= 1e-5 * fabs(ref), "IQ2_XXS dot == dequant . activation");
     }
+    /* The multi-vector dot (5-72): one row against 1 to 7 vectors (a tile
+     * of 4 and each rest), every result the single dot's bits. */
+    uint8_t w[NB_IQ * TN_IQ2XXS_BYTES];
+    static TnQ8KActBlock acts[7][NB_IQ];
+    for (uint32_t v = 0; v < 7; v++) iq_case(w, acts[v], 11 + v);
+    iq_case(w, acts[0], 11);   /* the row of seed 11; acts[v] from seed 11 + v */
+    const TnQ8KActBlock *ap[7];
+    for (int v = 0; v < 7; v++) ap[v] = acts[v];
+    int same = 1;
+    for (int n = 1; n <= 7; n++) {
+        float out[7];
+        tn_dot_iq2xxs_q8k_multi(w, ap, n, NB_IQ, out);
+        for (int v = 0; v < n; v++) same &= out[v] == tn_dot_iq2xxs_q8k(w, ap[v], NB_IQ);
+    }
+    TEST_ASSERT(same, "IQ2_XXS multi-vector dot: each vector the single dot's bits");
 }
 
 static void test_nvfp4_matmul(void) {

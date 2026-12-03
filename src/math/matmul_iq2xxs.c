@@ -222,3 +222,87 @@ float tn_dot_tq1_0_q8k(const uint8_t *row, const TnQ8KActBlock *a, int nb) {
     }
     return sumf;
 }
+
+#if TN_HAS_AVX2
+/* Vectors per row decode in tn_dot_iq2xxs_q8k_multi (16 ymm registers:
+ * the four gathered vectors, a sum and an accumulator per vector). */
+#define IQ2_MULTI_T 4
+
+#if defined(__GNUC__)
+#  define IQ2_MULTI_INLINE static inline __attribute__((always_inline))
+#else
+#  define IQ2_MULTI_INLINE static inline
+#endif
+
+/* tn_dot_iq2xxs_q8k for nt <= IQ2_MULTI_T vectors at once. Per vector the
+ * group-pair integer sums go into one accumulator instead of two (exact
+ * int32 additions, so the same lanes), then the same float update per
+ * block and the same horizontal sum. */
+IQ2_MULTI_INLINE void iq2xxs_multi4(const uint8_t *row, const TnQ8KActBlock *const *acts,
+                                    const int nt, int nb, float *out) {
+    __m256 acc[IQ2_MULTI_T];
+    for (int t = 0; t < nt; t++) acc[t] = _mm256_setzero_ps();
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * TN_IQ2XXS_BYTES;
+        const float dw = iq2_f16(blk);
+        const uint8_t *q2 = blk + 2;
+        __m256i s[IQ2_MULTI_T];
+        for (int t = 0; t < nt; t++) s[t] = _mm256_setzero_si256();
+        for (int g = 0; g < 8; g += 2) {
+            uint32_t aux[4];
+            memcpy(aux, q2, 16);
+            q2 += 16;
+            const uint8_t *i8 = (const uint8_t *)aux;
+            const __m256i ga = _mm256_set_epi64x((long long)tn_iq2xxs_grid[i8[3]],
+                                                 (long long)tn_iq2xxs_grid[i8[2]],
+                                                 (long long)tn_iq2xxs_grid[i8[1]],
+                                                 (long long)tn_iq2xxs_grid[i8[0]]);
+            const __m256i gb = _mm256_set_epi64x((long long)tn_iq2xxs_grid[i8[11]],
+                                                 (long long)tn_iq2xxs_grid[i8[10]],
+                                                 (long long)tn_iq2xxs_grid[i8[9]],
+                                                 (long long)tn_iq2xxs_grid[i8[8]]);
+            const __m256i sa = _mm256_set_epi64x((long long)k_even_signs[(aux[1] >> 21) & 127],
+                                                 (long long)k_even_signs[(aux[1] >> 14) & 127],
+                                                 (long long)k_even_signs[(aux[1] >> 7) & 127],
+                                                 (long long)k_even_signs[aux[1] & 127]);
+            const __m256i sb = _mm256_set_epi64x((long long)k_even_signs[(aux[3] >> 21) & 127],
+                                                 (long long)k_even_signs[(aux[3] >> 14) & 127],
+                                                 (long long)k_even_signs[(aux[3] >> 7) & 127],
+                                                 (long long)k_even_signs[aux[3] & 127]);
+            const __m256i la = _mm256_set1_epi16((short)(2 * (aux[1] >> 28) + 1));
+            const __m256i lb = _mm256_set1_epi16((short)(2 * (aux[3] >> 28) + 1));
+            for (int t = 0; t < nt; t++) {
+                const int8_t *q8 = acts[t][b].qs + 32 * g;
+                const __m256i q8a = _mm256_loadu_si256((const __m256i *)q8);
+                const __m256i q8b = _mm256_loadu_si256((const __m256i *)(q8 + 32));
+                const __m256i da = _mm256_maddubs_epi16(ga, _mm256_sign_epi8(q8a, sa));
+                const __m256i db = _mm256_maddubs_epi16(gb, _mm256_sign_epi8(q8b, sb));
+                s[t] = _mm256_add_epi32(s[t], _mm256_add_epi32(_mm256_madd_epi16(da, la),
+                                                               _mm256_madd_epi16(db, lb)));
+            }
+        }
+        for (int t = 0; t < nt; t++)
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dw * acts[t][b].d), _mm256_cvtepi32_ps(s[t]),
+                                     acc[t]);
+    }
+    for (int t = 0; t < nt; t++) {
+        __m128 v = _mm_add_ps(_mm256_castps256_ps128(acc[t]), _mm256_extractf128_ps(acc[t], 1));
+        v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+        out[t] = 0.125f * _mm_cvtss_f32(_mm_add_ss(v, _mm_movehdup_ps(v)));
+    }
+}
+#endif
+
+void tn_dot_iq2xxs_q8k_multi(const uint8_t *row, const TnQ8KActBlock *const *acts, int n_acts,
+                             int n_blocks, float *out) {
+    int t = 0;
+#if TN_HAS_AVX2
+    for (; t + 4 <= n_acts; t += 4) iq2xxs_multi4(row, acts + t, 4, n_blocks, out + t);
+    switch (n_acts - t) {
+    case 3: iq2xxs_multi4(row, acts + t, 3, n_blocks, out + t); return;
+    case 2: iq2xxs_multi4(row, acts + t, 2, n_blocks, out + t); return;
+    default: break;
+    }
+#endif
+    for (; t < n_acts; t++) out[t] = tn_dot_iq2xxs_q8k(row, acts[t], n_blocks);
+}
