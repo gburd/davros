@@ -34,8 +34,9 @@
 #endif
 
 /* cuBLAS takes projections of at least this many rows by default: from 8
- * rows its tensor-core GEMM over F16 weights beats the GEMV, which reads
- * the activations once per weight row (brief and L4 sweep, 2026-11-21). */
+ * rows its tensor-core GEMM over F16 weights beats the GEMV (L4 sweep,
+ * 2026-11-21; on a T4 with the staged GEMV, 2026-12-03: SmolLM2-1.7B F16
+ * 21 ms at 8 rows on cuBLAS against 25 on the GEMV). */
 #define CU_GEMM_ROWS 8
 /* Steps of at most this many rows replay a CUDA graph per shape (decode
  * steps recur; larger mixed and prefill steps vary and launch directly). */

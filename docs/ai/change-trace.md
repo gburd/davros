@@ -1,8 +1,24 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-02. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-03: CUDA's f32-activation GEMV stages its activations (wip/w8-cu8, ROADMAP 5.5, 5-112)
+
+- What: `gemv_kernel` (F16, BF16 converted at upload, and K-quant weights below 8 rows) stages a
+  32-chunk tile of each input row in shared memory for the block's 8 warps (was 4), and a warp
+  owns 1, 2 or 4 weight rows by input rows (`g_gemv_wr` {1, 2, 2, 4, 4} for R 1, 2, 4, 8, 16;
+  `DAVROS_CU_GEMV_WR` tunes it, as `DAVROS_CU_Q8_WR` does for the Q8_0 kernel, which now shares
+  the parser). CU_GEMM_ROWS stays 8: cuBLAS still wins from 8 rows on a T4.
+- Why: each warp read every input row's f32 activations from global memory for its one weight
+  row, so at 2-7 rows the step read R x n floats per weight row and was bound by those reads, not
+  the weights (T4 F16: 34 ms at 4 rows, against 21 at 8 on cuBLAS; Q4_K_M took the same time
+  with a third of the bytes). T4, 6 interleaved rounds: SmolLM2-1.7B F16 4 rows 35.09 -> 18.63
+  ms (-46.9%), 7 rows -58.4%, 1 row -3.4%; Q4_K_M 4 rows -54.3%, 1 row -15.9%; 8 rows, the
+  512-row prefill and Llama-3.2-1B Q8_0 (dp4a GEMV) within 0.4%.
+- Exactness: each output is still the lane's chunks in chunk order, then `warp_sum`; the outputs
+  of test_cu_ops part 5 (4 weight types, rows 1..16) equal the old kernel's byte for byte.
 
 ### 2026-12-02: the CPUID cache probe gives each CPU 200 ms (wip/w8-plat8, row 4-28)
 

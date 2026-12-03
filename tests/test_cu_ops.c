@@ -24,7 +24,12 @@
  *      reuse): partials whose float sum depends on the order (1e8, -1e8
  *      and 1, rotated over the elements) and x starting at 1, so every
  *      rank's x must have the bits of x + the rank-order sum, computed on
- *      the host, and no wait may give up.
+ *      the host, and no wait may give up;
+ *   5. the GEMV on f32 activations (cu_gemv) over F16, Q8_0, Q4_K and Q6_K
+ *      weights in the module's device layouts: every row count 1..16 has
+ *      the one-row bits (the counts take 1, 2 and 4 weight rows a warp),
+ *      with acc set too, and one row is within float rounding of a double
+ *      reference on the dequantized weights.
  * The KV cache has two slots and two layers and the rows use slot 1,
  * layer 1, so the cache offsets are exercised.
  */
@@ -38,6 +43,7 @@
 
 #if defined(DAVROS_HAS_CUDA)
 #include "backend/to_q8_0.h"
+#include "core/gguf_quant.h"
 #include "cuda/cu_compat.h"
 #include "cuda/cu_kernels.h"
 
@@ -554,6 +560,147 @@ static void attn_parts(unsigned mask) {
             attn_case_free(&c);
         }
 }
+
+/* ── Part 5: the GEMV on f32 activations ───────────────────────────────── */
+
+enum { FD = 201 };   /* weight rows: odd, so warps of 2 and 4 weight rows end part-filled */
+
+static void put_half(unsigned char *p, float f) {
+    uint16_t h = dv_float_to_half(f);
+    memcpy(p, &h, 2);
+}
+
+/* A K-quant matrix [FD][GN] as GGUF blocks (bs bytes each) of random
+ * bytes, then its f16 fields set to small scales (Q4_K: d and dmin at
+ * bytes 0 and 2; Q6_K: d at byte 208); wf gets the dequantized values. */
+static unsigned char *kq_make(int q4, float *wf) {
+    const size_t e = (size_t)FD * GN, nb = e / 256, bs = q4 ? 144 : 210;
+    unsigned char *g = (unsigned char *)malloc(nb * bs);
+    if (!g) return NULL;
+    for (size_t i = 0; i < nb * bs; i++) g[i] = (unsigned char)(int)((frand() + 1.0f) * 127.5f);
+    for (size_t b = 0; b < nb; b++) {
+        unsigned char *blk = g + b * bs;
+        put_half(blk + (q4 ? 0 : 208), 0.002f + 0.001f * frand());
+        if (q4) put_half(blk + 2, 0.001f + 0.0005f * frand());
+    }
+    if (q4) gguf_dequant_q4_k(wf, g, e);
+    else gguf_dequant_q6_k(wf, g, e);
+    return g;
+}
+
+/* Weights [FD][GN] of type wt in the module's device layout (cu_model.c's
+ * upload_plain) into *dev, their dequantized values into wf. 0 or -1. */
+static int fw_make(int wt, void **dev, float *wf) {
+    const size_t e = (size_t)FD * GN, nb = e / 256;
+    size_t bytes;
+    unsigned char *h;
+    if (wt == CU_WT_F16) {
+        bytes = e * 2;
+        h = (unsigned char *)malloc(bytes);
+        for (size_t i = 0; h && i < e; i++) {
+            put_half(h + i * 2, 0.05f * frand());
+            uint16_t v;
+            memcpy(&v, h + i * 2, 2);
+            wf[i] = half_bits_to_float(v);
+        }
+    } else if (wt == CU_WT_Q8_0) {
+        bytes = e + e / 32 * 2;
+        h = (unsigned char *)malloc(bytes);
+        for (size_t b = 0; h && b < e / 32; b++) {
+            float s = 0.002f + 0.001f * frand();
+            put_half(h + e + b * 2, s);
+            s = half_bits_to_float(dv_float_to_half(s));
+            for (size_t i = b * 32; i < b * 32 + 32; i++) {
+                h[i] = (unsigned char)(int8_t)(int)(frand() * 127.0f);
+                wf[i] = (float)(int8_t)h[i] * s;
+            }
+        }
+    } else if (wt == CU_WT_Q4K) {
+        bytes = nb * 144;
+        h = kq_make(1, wf);
+    } else {   /* Q6_K: 192 bytes of codes a block, then 16 scales and an f32 d a block */
+        bytes = nb * 212;
+        unsigned char *g = kq_make(0, wf);
+        h = g ? (unsigned char *)malloc(bytes) : NULL;
+        for (size_t i = 0; h && i < nb; i++) {
+            const unsigned char *b = g + i * 210;
+            memcpy(h + i * 192, b, 192);
+            memcpy(h + nb * 192 + i * 20, b + 192, 16);
+            uint16_t f16;
+            memcpy(&f16, b + 208, 2);
+            float f = half_bits_to_float(f16);
+            memcpy(h + nb * 192 + i * 20 + 16, &f, 4);
+        }
+        free(g);
+    }
+    *dev = h ? dev_copy(h, bytes) : NULL;
+    free(h);
+    return *dev ? 0 : -1;
+}
+
+static int fgemv(const void *w_d, int wt, const float *x_d, float *out_d, float *out, int rows,
+                 int acc) {
+    if (cu_gemv(NULL, w_d, wt, x_d, out_d, GN, FD, rows, acc) != 0) return -1;
+    return cudaMemcpy(out, out_d, (size_t)rows * FD * 4, cudaMemcpyDeviceToHost) == cudaSuccess
+               ? 0 : -1;
+}
+
+/* One weight type: the one-row baseline against the double reference,
+ * every row count against the baseline's bits, and acc. */
+static void fgemv_type(int wt, const char *name, const float *x, const float *x_d, float *out_d,
+                       float *wf, float *one, float *out) {
+    void *w_d = NULL;
+    int ok = fw_make(wt, &w_d, wf) == 0;
+    for (int k = 0; ok && k < GR; k++)
+        ok = fgemv(w_d, wt, x_d + (size_t)k * GN, out_d, one + (size_t)k * FD, 1, 0) == 0;
+    TEST_ASSERT(ok, "f32 GEMV: weights on the device and the one-row baseline");
+    if (!ok) { cudaFree(w_d); return; }
+    double worst = 0, ref[FD];
+    for (int k = 0; k < GR; k++) {
+        for (int j = 0; j < FD; j++) {
+            double s = 0;
+            for (int i = 0; i < GN; i++)
+                s += (double)wf[(size_t)j * GN + i] * x[(size_t)k * GN + i];
+            ref[j] = s;
+        }
+        double e = rel_l2(one + (size_t)k * FD, ref, FD);
+        if (e > worst) worst = e;
+    }
+    int same = 0, total = 0;
+    for (int r = 1; r <= GR; r++) {
+        TEST_ASSERT(fgemv(w_d, wt, x_d, out_d, out, r, 0) == 0, "f32 GEMV step");
+        for (int k = 0; k < r; k++, total++)
+            same += memcmp(out + (size_t)k * FD, one + (size_t)k * FD, FD * 4) == 0;
+    }
+    /* acc: out = out + W x, from the baseline itself (exactly 2x). */
+    int acc = cudaMemcpy(out_d, one, (size_t)GR * FD * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+              fgemv(w_d, wt, x_d, out_d, out, GR, 1) == 0;
+    for (size_t i = 0; acc && i < (size_t)GR * FD; i++) acc = out[i] == one[i] + one[i];
+    printf("  %s GEMV on f32 activations: one row vs the double reference %.2e; 1..16 rows: "
+           "%d/%d rows bit-identical to one row\n", name, worst, same, total);
+    TEST_ASSERT(worst < 1e-5, "f32 GEMV matches the double reference");
+    TEST_ASSERT(same == total, "f32 GEMV: the one-row bits at every row count");
+    TEST_ASSERT(acc, "f32 GEMV adds into out (acc)");
+    cudaFree(w_d);
+}
+
+static void fgemv_parts(void) {
+    float *wf = (float *)malloc((size_t)FD * GN * 4), *x = (float *)malloc((size_t)GR * GN * 4);
+    float *one = (float *)malloc((size_t)GR * FD * 4), *out = (float *)malloc((size_t)GR * FD * 4);
+    for (size_t i = 0; x && i < (size_t)GR * GN; i++) x[i] = frand() * (1.0f + (float)(i % 7));
+    float *x_d = x ? (float *)dev_copy(x, (size_t)GR * GN * 4) : NULL;
+    float *out_d = (float *)dev_copy(NULL, (size_t)GR * FD * 4);
+    int ok = wf && x && one && out && x_d && out_d;
+    TEST_ASSERT(ok, "f32 GEMV buffers");
+    if (ok) {
+        fgemv_type(CU_WT_F16, "F16", x, x_d, out_d, wf, one, out);
+        fgemv_type(CU_WT_Q8_0, "Q8_0", x, x_d, out_d, wf, one, out);
+        fgemv_type(CU_WT_Q4K, "Q4_K", x, x_d, out_d, wf, one, out);
+        fgemv_type(CU_WT_Q6K, "Q6_K", x, x_d, out_d, wf, one, out);
+    }
+    cudaFree(x_d); cudaFree(out_d);
+    free(wf); free(x); free(one); free(out);
+}
 #endif
 
 int main(void) {
@@ -587,6 +734,7 @@ int main(void) {
     if (CU_TENSOR_CORES)
         TEST_ASSERT(major >= 8 || !mma, "a device below compute 8.0 never runs the int8 tensor-core GEMV");
     gemv_parts();
+    fgemv_parts();
     attn_parts(mask);
     allreduce_parts();
     TEST_SUMMARY();

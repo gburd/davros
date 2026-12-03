@@ -124,59 +124,122 @@ static __device__ __forceinline__ void load16(const uint8_t *w, int wt, int n, i
     }
 }
 
-static __device__ __forceinline__ float dot16(const float4 w[4], const float *x) {
-    const float4 *v = (const float4 *)x;
-    float4 a = v[0], b = v[1], c = v[2], e = v[3];
+static __device__ __forceinline__ float dot16(const float4 w[4], float4 a, float4 b, float4 c,
+                                              float4 e) {
     return w[0].x * a.x + w[0].y * a.y + w[0].z * a.z + w[0].w * a.w +
            w[1].x * b.x + w[1].y * b.y + w[1].z * b.z + w[1].w * b.w +
            w[2].x * c.x + w[2].y * c.y + w[2].z * c.z + w[2].w * c.w +
            w[3].x * e.x + w[3].y * e.y + w[3].z * e.z + w[3].w * e.w;
 }
 
-/* GEMV: one warp per weight row j, lanes over 16-element chunks, R input
- * rows per pass (the weights are read once for all of them). */
-#define GEMV_WARPS 4
-template <int R>
+/* GEMV: a warp owns WR adjacent weight rows, its lanes over 16-element
+ * chunks, R input rows per pass. The weights are read once for all R input
+ * rows, and each input row's chunk once for all WR weight rows, from a
+ * tile of 32 chunks a row that the block stages in shared memory for its
+ * warps. Re-reading the f32 activations from global memory for every
+ * weight row left a step of 2 to 7 rows bound by those reads (T4,
+ * SmolLM2-1.7B F16: 34 ms at 4 rows against 21 at 8 on cuBLAS). Each
+ * output is the lane's chunks summed in chunk order, then warp_sum, so
+ * neither WR nor R changes a bit of any output. */
+#ifndef GEMV_WARPS
+#define GEMV_WARPS 8   /* warps per block: they share the staged activations (T4 sweep) */
+#endif
+#define GEMV_KT 32   /* chunks of a staged tile: one per lane */
+template <int R, int WR>
 __global__ void __launch_bounds__(GEMV_WARPS * 32)
 gemv_kernel(const uint8_t *__restrict__ w, int wt, const float *__restrict__ x, float *__restrict__ out,
             int n, int d, int rows, int acc) {
+    __shared__ float4 xs[R][4][GEMV_KT];   /* [row][quarter][chunk]: lane-consecutive reads */
     int lane = threadIdx.x & 31;
-    int j = blockIdx.x * GEMV_WARPS + (threadIdx.x >> 5);
-    if (j >= d) return;
-    float s[R];
+    int j0 = (blockIdx.x * GEMV_WARPS + (threadIdx.x >> 5)) * WR;
+    int nc = n / 16;
+    float s[WR][R];
 #pragma unroll
-    for (int r = 0; r < R; r++) s[r] = 0.0f;
-    for (int c = lane; c < n / 16; c += 32) {
-        float4 wv[4];
-        load16(w, wt, n, d, j, c, wv);
+    for (int k = 0; k < WR; k++)
 #pragma unroll
-        for (int r = 0; r < R; r++)
-            if (r < rows) s[r] += dot16(wv, x + (size_t)r * n + (size_t)c * 16);
+        for (int r = 0; r < R; r++) s[k][r] = 0.0f;
+    for (int c0 = 0; c0 < nc; c0 += GEMV_KT) {
+        int kn = min(GEMV_KT, nc - c0);
+        /* This lane's weights first: their loads are in flight while the
+         * block stages the activations. */
+        int c = c0 + (lane < kn ? lane : 0);
+        float4 wv[WR][4];
+#pragma unroll
+        for (int k = 0; k < WR; k++) load16(w, wt, n, d, j0 + k < d ? j0 + k : d - 1, c, wv[k]);
+        __syncthreads();   /* the previous tile's reads are done */
+        for (int e = threadIdx.x; e < R * GEMV_KT * 4; e += blockDim.x) {
+            int r = e / (GEMV_KT * 4), cc = (e / 4) % GEMV_KT, q = e % 4;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (r < rows && cc < kn)
+                v = *(const float4 *)(x + (size_t)r * n + (size_t)(c0 + cc) * 16 + q * 4);
+            xs[r][q][cc] = v;
+        }
+        __syncthreads();
+        if (lane >= kn) continue;
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            if (r >= rows) continue;
+            float4 a = xs[r][0][lane], b = xs[r][1][lane], e = xs[r][2][lane], f = xs[r][3][lane];
+#pragma unroll
+            for (int k = 0; k < WR; k++) s[k][r] += dot16(wv[k], a, b, e, f);
+        }
     }
+    if (j0 >= d) return;
+    /* Every lane ends with every sum; lane i % 32 writes output i. */
 #pragma unroll
-    for (int r = 0; r < R; r++) s[r] = warp_sum(s[r]);
-    if (lane < rows && lane < R) {
-        float v = 0.0f;
+    for (int k = 0; k < WR; k++)
 #pragma unroll
-        for (int r = 0; r < R; r++) if (r == lane) v = s[r];
-        float *o = out + (size_t)lane * d + j;
-        *o = acc ? *o + v : v;
+        for (int r = 0; r < R; r++) {
+            float v = warp_sum(s[k][r]);
+            if (((k * R + r) & 31) == lane && r < rows && j0 + k < d) {
+                float *o = out + (size_t)r * d + j0 + k;
+                *o = acc ? *o + v : v;
+            }
+        }
+}
+
+/* Weight rows per warp by input rows (R = 1, 2, 4, 8, 16), for the GEMV
+ * above (g_gemv_wr) and the Q8_0 one below (g_q8_wr). */
+static void wr_read(const char *name, int tab[5]) {
+    const char *e = getenv(name);
+    for (int i = 0; e && *e && i < 5; i++) {
+        int v = atoi(e);
+        if (v == 1 || v == 2 || v == 4) tab[i] = v;
+        e = strchr(e, ',');
+        e = e ? e + 1 : "";
     }
 }
 
+/* DAVROS_CU_GEMV_WR="a,b,c,d,e" overrides (each 1, 2 or 4: tuning). */
+static int g_gemv_wr[5] = { 1, 2, 2, 4, 4 };   /* T4 sweep, SmolLM2-1.7B F16, Q4_K_M, 2026-12-03 */
+
+template <int R>
+static void gemv_launch(int wr, cudaStream_t st, const uint8_t *w, int wt, const float *x,
+                        float *out, int n, int d, int rows, int acc) {
+    dim3 b(GEMV_WARPS * 32);
+    unsigned g = (unsigned)((d + GEMV_WARPS * wr - 1) / (GEMV_WARPS * wr));
+    if (wr == 1) gemv_kernel<R, 1><<<g, b, 0, st>>>(w, wt, x, out, n, d, rows, acc);
+    else if (wr == 2) gemv_kernel<R, 2><<<g, b, 0, st>>>(w, wt, x, out, n, d, rows, acc);
+    else gemv_kernel<R, 4><<<g, b, 0, st>>>(w, wt, x, out, n, d, rows, acc);
+}
+
+static void gemv_once(void) { wr_read("DAVROS_CU_GEMV_WR", g_gemv_wr); }
+
 extern "C" int cu_gemv(void *st, const void *w, int wt, const float *x, float *out, int n, int d, int rows,
                        int acc) {
-    dim3 g((unsigned)((d + GEMV_WARPS - 1) / GEMV_WARPS)), b(GEMV_WARPS * 32);
+    static std::once_flag once;   /* two devices' threads may get here at once */
+    std::call_once(once, gemv_once);
     for (int r0 = 0; r0 < rows; r0 += CU_GEMV_MAX_ROWS) {
         int nr = rows - r0 < CU_GEMV_MAX_ROWS ? rows - r0 : CU_GEMV_MAX_ROWS;
         const float *xr = x + (size_t)r0 * n;
         float *o = out + (size_t)r0 * d;
         const uint8_t *wb = (const uint8_t *)w;
-        if (nr == 1) gemv_kernel<1><<<g, b, 0, ST(st)>>>(wb, wt, xr, o, n, d, nr, acc);
-        else if (nr == 2) gemv_kernel<2><<<g, b, 0, ST(st)>>>(wb, wt, xr, o, n, d, nr, acc);
-        else if (nr <= 4) gemv_kernel<4><<<g, b, 0, ST(st)>>>(wb, wt, xr, o, n, d, nr, acc);
-        else if (nr <= 8) gemv_kernel<8><<<g, b, 0, ST(st)>>>(wb, wt, xr, o, n, d, nr, acc);
-        else gemv_kernel<16><<<g, b, 0, ST(st)>>>(wb, wt, xr, o, n, d, nr, acc);
+        cudaStream_t s = ST(st);
+        if (nr == 1) gemv_launch<1>(g_gemv_wr[0], s, wb, wt, xr, o, n, d, nr, acc);
+        else if (nr == 2) gemv_launch<2>(g_gemv_wr[1], s, wb, wt, xr, o, n, d, nr, acc);
+        else if (nr <= 4) gemv_launch<4>(g_gemv_wr[2], s, wb, wt, xr, o, n, d, nr, acc);
+        else if (nr <= 8) gemv_launch<8>(g_gemv_wr[3], s, wb, wt, xr, o, n, d, nr, acc);
+        else gemv_launch<16>(g_gemv_wr[4], s, wb, wt, xr, o, n, d, nr, acc);
     }
     return LAUNCHED();
 }
@@ -438,15 +501,7 @@ static int g_q8_wr[5] = { 1, 4, 4, 1, 4 };
 static int g_q8_wr[5] = { 1, 4, 4, 1, 2 };   /* L4 sweep, SmolLM2-1.7B, 2026-11-21 */
 #endif
 
-static void q8_wr_read(void) {
-    const char *e = getenv("DAVROS_CU_Q8_WR");
-    for (int i = 0; e && *e && i < 5; i++) {
-        int v = atoi(e);
-        if (v == 1 || v == 2 || v == 4) g_q8_wr[i] = v;
-        e = strchr(e, ',');
-        e = e ? e + 1 : "";
-    }
-}
+static void q8_wr_read(void) { wr_read("DAVROS_CU_Q8_WR", g_q8_wr); }
 
 template <int R>
 static void gemv_q8_launch(int wr, cudaStream_t st, const uint8_t *w, const int8_t *x, float *out, int n, int d,

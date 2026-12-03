@@ -52,7 +52,10 @@ warps a block (8 or 16 instead of 4) changes nothing (34.2 to 35.9 ms). cuBLAS f
 (`DAVROS_CU_GEMM_ROWS=2`) gives 17.5 / 18.8 / 20.2 ms at 2 / 4 / 6 rows. It is not the fix,
 because a step on cuBLAS cannot grow and keep its bits (`same_kernel_rows`), so speculation would
 lose its draft rows. The fix is a GEMV that reads each activation chunk once for several weight
-rows; it is not built yet.
+rows. It landed after this run (2026-12-03): the block stages a tile of each input row in shared
+memory and a warp takes 2 or 4 weight rows, with the same bits. The same T4's decode step at
+1 / 2 / 4 / 7 rows went from 15.2 / 20.7 / 35.1 / 58.0 ms to 14.7 / 15.5 / 18.6 / 24.1 (6
+interleaved rounds). The serving rows above predate it.
 
 ## What to keep in mind when reading these numbers
 
