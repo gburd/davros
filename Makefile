@@ -21,10 +21,22 @@ endif
 # kernels (their own -march below) be chosen at run time.  FreeBSD's
 # uname -m says riscv (its hw.machine; uname -p says riscv64).
 RISCV64 := $(filter riscv64 riscv,$(UNAME_M))
+# AArch64 with clang: its -march=native leaves out extensions the host has
+# (clang 18 on a Graviton4: no i8mm; clang 21 on a Cortex-X1C: no dotprod), so
+# TN_HAS_ARM_I8MM and TN_HAS_ARM_DOTPROD kernels were left out; -mcpu=native
+# turns them on. gcc's -march=native does (gcc 14's -mcpu=native,
+# alone, does not), so gcc keeps it (row 4-29). Apple clang (macOS arm64) takes
+# the same branch; not run on a Mac.
+CC_IS_CLANG := $(if $(findstring clang,$(shell $(CC) --version 2>/dev/null | head -1)),1)
+ARM64 := $(filter aarch64 arm64,$(UNAME_M))
+MARCH_NATIVE = -march=native
 ifneq ($(RISCV64),)
     MARCH_NATIVE = -march=rv64gc
-else
-    MARCH_NATIVE = -march=native
+endif
+ifneq ($(ARM64),)
+ifeq ($(CC_IS_CLANG),1)
+    MARCH_NATIVE = -mcpu=native
+endif
 endif
 # Sanitizers for `make debug`/`make test`/check-dst.  illumos gcc and the
 # musl toolchains (Alpine's gcc and clang) have no ASan and no UBSan

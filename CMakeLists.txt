@@ -221,8 +221,13 @@ else()
     endif()
 
     # gcc and clang have no -march=native on RISC-V: RV64GC, as the Makefile.
+    # clang on AArch64: -mcpu=native, as the Makefile (its -march=native enables no dotprod
+    # or i8mm, row 4-29).
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
         set(CMAKE_C_FLAGS_RELEASE "-O3 -march=rv64gc -DNDEBUG -D_FORTIFY_SOURCE=2")
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$"
+           AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+        set(CMAKE_C_FLAGS_RELEASE "-O3 -mcpu=native -DNDEBUG -D_FORTIFY_SOURCE=2")
     else()
         set(CMAKE_C_FLAGS_RELEASE "-O3 -march=native -DNDEBUG -D_FORTIFY_SOURCE=2")
     endif()
