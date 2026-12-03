@@ -2754,6 +2754,51 @@ static void test_segv_cb(const char *name, void *user) {
     if (atomic_exchange(&g_fault_armed, 0)) *g_bad_ptr = 1;
 }
 
+/* DAVROS_TEST_FAULT=pool-segv: the marked step first runs a dispatch on
+ * the SIMD pool whose chunks fault on the pool's own threads (xtc_par
+ * workers, where most kernel work runs). The dispatcher holds its own
+ * chunk for 0.5 s so the pool's threads claim the others, and only the
+ * first of them faults: a second fault during the dump ends the process
+ * before the dump is written. Needs a pool of 2 or more threads. */
+static atomic_int g_pool_fault_taken;
+
+static void pool_fault_task(void *arg, int thread_id, int start, int end) {
+    (void)arg; (void)start; (void)end;
+    if (thread_id == 0) (void)xtc_thrd_sleep_ns(500LL * 1000000LL);
+    else if (!atomic_exchange(&g_pool_fault_taken, 1)) *g_bad_ptr = 1;
+}
+
+static void test_pool_segv_cb(const char *name, void *user) {
+    (void)name; (void)user;
+    if (!atomic_exchange(&g_fault_armed, 0)) return;
+    ThreadPool *tp = g_fault_ctx->tp;
+    threadpool_dispatch_chunked(tp, pool_fault_task, NULL, tp->num_threads, 1);
+}
+
+/* DAVROS_TEST_FAULT=blocking-segv: the fault runs on a thread of libxtc's
+ * blocking pool, where a GPU step's wait runs (DvHost.wait_offload). */
+static int blocking_fault_fn(void *arg) {
+    (void)arg;
+    *g_bad_ptr = 1;
+    return 0;
+}
+
+static void test_blocking_segv_cb(const char *name, void *user) {
+    (void)name; (void)user;
+    if (atomic_exchange(&g_fault_armed, 0)) (void)xtc_blocking_submit(blocking_fault_fn, NULL);
+}
+
+/* The before_run callback of a DAVROS_TEST_FAULT that faults a device
+ * step, or NULL. */
+static xtc_inject_fn test_step_fault_cb(const char *tf) {
+    if (!tf) return NULL;
+    if (strcmp(tf, "abort") == 0) return test_abort_cb;
+    if (strcmp(tf, "segv") == 0) return test_segv_cb;
+    if (strcmp(tf, "pool-segv") == 0) return test_pool_segv_cb;
+    if (strcmp(tf, "blocking-segv") == 0) return test_blocking_segv_cb;
+    return NULL;
+}
+
 /* DAVROS_TEST_FAULT=update: the update server faults in init on every
  * start (contained: its services subtree restarts it after a delay that
  * doubles to 30 s, and never gives up). For tests/e2e_engine_restart.sh
@@ -4497,9 +4542,8 @@ static void guard_main(void *arg) {
     /* engine: the fault fires at a device completion; fence: right after a
      * GPU step's fence went to the waiter (the step still in flight). */
     const char *tf = getenv("DAVROS_TEST_FAULT");
-    if (tf && (strcmp(tf, "abort") == 0 || strcmp(tf, "segv") == 0) &&
-        xtc_inject_attach("davros.device.before_run", strcmp(tf, "abort") == 0 ? test_abort_cb : test_segv_cb,
-                          NULL) == XTC_OK) {
+    const xtc_inject_fn step_fault = test_step_fault_cb(tf);
+    if (step_fault && xtc_inject_attach("davros.device.before_run", step_fault, NULL) == XTC_OK) {
         g_fault_ctx = ctx;
         DLOG_INFO("[API] DAVROS_TEST_FAULT={}: test fault armed by marked requests", tf);
     } else if (tf && (strcmp(tf, "engine") == 0 || strcmp(tf, "fence") == 0) &&

@@ -285,13 +285,12 @@ static int curl_fetch(const char *url, int timeout_s, const char *ua, char **bod
     posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
     posix_spawn_file_actions_addclose(&fa, fds[0]);
     posix_spawn_file_actions_addclose(&fa, fds[1]);
-    /* The child keeps stdin, stdout and stderr only: the server's files
-     * (config saves, KV checkpoints, the model) come from libxtc without
-     * close-on-exec (libxtc report 32), and a descriptor another thread
-     * opens without O_CLOEXEC would leak the same way.
-     * shortcut: glibc 2.34+ only; elsewhere curl inherits them until
-     * libxtc's opens are close-on-exec (or FreeBSD 13's closefrom_np is
-     * wired in, with a test run there). */
+    /* The child keeps stdin, stdout and stderr only. libxtc's files are
+     * close-on-exec (2026.12.03), but a descriptor another thread opens
+     * without O_CLOEXEC (a driver, a library) would leak into curl.
+     * shortcut: glibc 2.34+ only; elsewhere curl inherits such a
+     * descriptor until FreeBSD 13's closefrom_np is wired in, with a test
+     * run there. */
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
     posix_spawn_file_actions_addclosefrom_np(&fa, 3);
 #endif

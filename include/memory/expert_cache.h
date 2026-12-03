@@ -12,10 +12,10 @@
  * it, a fixed set of slots, each one expert's gate, up and down matrices,
  * holds the experts recently used; a miss is read from the file in one
  * positioned read per matrix, into the slot. The file is opened for direct
- * I/O so the reads bypass the page cache, but that takes effect only where
- * the fd reports it (expert_cache_fd_direct): on Linux with glibc, libxtc
- * v2026.11.29 opens it buffered (libxtc report 30), so today every read
- * goes through the page cache and leaves a second copy of the expert there.
+ * I/O so the reads bypass the page cache, which takes effect only where
+ * the fd reports it (expert_cache_fd_direct); where the file system
+ * refuses direct I/O (tmpfs) every read goes through the page cache and
+ * leaves a second copy of the expert there.
  *
  * Reads run on libxtc: a private loop on one thread ("expert-io") runs one
  * fiber per expert being read, each parked in xtc_aio_pread, so the reads of

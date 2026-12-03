@@ -144,6 +144,23 @@
   `ternary_matmul_packed_vnni_quant()`. `TN_CALIB_VERSION` 4: old caches timed one kernel under
   several names. test_threading checks the forced kernel's bits on both pool paths.
 
+### 2026-12-03: libxtc v2026.12.03 (wip/w8-xtc8c)
+
+- What: the submodule moves from v2026.11.29 (`f51a282c`, ABI 2.4.0) to v2026.12.03
+  (`39e010bb`, ABI 2.6.0), which answers reports 26-35. No davros API change is forced: gcc and
+  clang build with 0 warnings, and every test passes. `tests/e2e_crash_dump.sh` gains two cases:
+  `DAVROS_TEST_FAULT=pool-segv` faults on an `xtc_par` worker (the SIMD pool) and
+  `blocking-segv` on a blocking-pool thread (where a GPU step's wait runs); both now write the
+  crash dump (report 34). The CHANGELOG lines that said those crashes leave no dump are gone,
+  and the ones that said `--expert-stream`'s reads are buffered (report 30) and libxtc's files
+  are inherited (report 32) are corrected.
+- Why: the release fixes defects davros reported (30, 32, 34, 35) and adds what the next rows
+  use (fd passing, `forward`, `xtc_aio_preadn`, TLS resumption, counter scale, the contended
+  window).
+- Caveat: when two pool threads fault at once, libxtc's handler re-raises the second fault with
+  the default action while the first is still writing, so the dump stops after its banner
+  (libxtc gap draft in /scratch/davros/w8-xtc8c). The test makes one thread fault.
+
 ### 2026-12-02: the placement probe's concurrent steps on the blocking pool (wip/w8-xtc8, ROADMAP 2.8)
 
 - What: `cli/device_setup.c probe_concurrent` (data mode's drag, `--placement auto`'s rounds)

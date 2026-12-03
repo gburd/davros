@@ -181,9 +181,8 @@ static void cache_case(int direct) {
     expert_cache_stats(c, &st);
     TEST_ASSERT(st.misses == 2 && st.hits == 1, "two misses, one hit");
     /* The cache reads direct exactly when an fd libxtc opens for direct
-     * I/O on this file reads past the page cache: not on Linux with
-     * libxtc v2026.11.29 (report 30), nor where the file system refuses
-     * O_DIRECT. */
+     * I/O on this file reads past the page cache: not where the file
+     * system refuses O_DIRECT. */
     TEST_ASSERT_EQ(st.direct, direct ? xtc_direct_open_works(path) : 0,
                    "direct only when the fd is direct");
 

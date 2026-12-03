@@ -4,7 +4,11 @@
 # containing "@@davros-crash-engine@@" makes the device thread call abort()
 # before its next step; with DAVROS_TEST_FAULT=segv, the device thread
 # faults on a bad store there instead (no proc runs on that thread, so the
-# fault guard hands it to the crash handler, libxtc report 02). Checks, for
+# fault guard hands it to the crash handler, libxtc report 02). With
+# DAVROS_TEST_FAULT=pool-segv the fault runs on the SIMD pool's own threads
+# (xtc_par workers), and with blocking-segv on libxtc's blocking pool, where
+# a GPU step's wait runs: libxtc 2026.12.03 opens the fault signals there
+# (report 34), so those faults reach the crash handler too. Checks, for
 # each:
 #   - the process ends by the signal (exit status 134 / 139), not a hang;
 #   - stderr has libxtc's dump: the "xtc fatal signal N" banner, a thread
@@ -55,6 +59,8 @@ crash_case() {  # crash_case <fault> <signal number>
 
 crash_case abort 6
 crash_case segv 11
+crash_case pool-segv 11
+crash_case blocking-segv 11
 echo
 echo "=== $n_pass passed, $n_fail failed ==="
 [ "$n_fail" = 0 ]

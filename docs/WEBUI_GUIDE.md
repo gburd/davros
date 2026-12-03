@@ -548,8 +548,8 @@ experts in the GGUF and reads the ones each token picks into a RAM cache of
 every token uses are kept in RAM on top of the cache, and a size that does not fit beside
 them is refused at start with the numbers. `GET /v1/config` shows `runtime.expert_stream`:
 `on`, `slots` (experts the cache holds) and `direct` (whether the reads bypass the page
-cache: `false` on Linux until libxtc report 30 is fixed, so each read also leaves its
-bytes in the page cache). With `--parallel` or `--engines`, a step can pin more experts
+cache: `false` where the file system refuses direct I/O, such as tmpfs, and then each read
+also leaves its bytes in the page cache). With `--parallel` or `--engines`, a step can pin more experts
 than a small cache holds; those come from the mapping (same text, more reads), and the
 server says so at start. A model file truncated or rewritten while the server runs kills
 it with SIGBUS, with or without the flag.

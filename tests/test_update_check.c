@@ -208,9 +208,9 @@ static void test_check_and_cache(void) {
 
 #if defined(__linux__)
 /* The update check's curl inherits no descriptor beyond stdin, stdout and
- * stderr (libxtc report 32: a libxtc file fd is not close-on-exec). A
- * fake curl first on PATH lists /proc/self/fd while this process holds a
- * file open through xtc_fs_open, then answers an empty release list. */
+ * stderr. A fake curl first on PATH lists /proc/self/fd while this
+ * process holds a file open through xtc_fs_open, then answers an empty
+ * release list. */
 static void test_curl_inherits_no_fd(void) {
     char bin[300], curl[320], seen[320], held[320], path_env[4096];
     snprintf(bin, sizeof(bin), "%s/bin", g_dir);
