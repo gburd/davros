@@ -5,6 +5,7 @@
  * while a node has room, and no plan when there are too few cores.
  */
 #include "test_harness.h"
+#include "core/calibration.h"
 #include "threading/cpu_plan.h"
 #include "threading/thread_pool.h"
 
@@ -114,6 +115,22 @@ static void test_topology(void) {
     free(h);
 }
 
+/* A cached sweep's best runs as it was found while the process may use
+ * that many CPUs, SMT siblings included (a 16-vCPU c7i's best is 15
+ * threads on 8 cores), and is capped at the CPUs it may use under a mask:
+ * capping at physical cores ran an unmasked c7i 15-17% slower. */
+static void test_calibration_threads(void) {
+    TnCalibrationResult r;
+    memset(&r, 0, sizeof(r));
+    r.valid = 1;
+    r.best_threads = xtc_ncpus();
+    TEST_ASSERT_EQ(tn_calibration_threads(&r), xtc_ncpus(), "a best of every usable CPU is kept");
+    r.best_threads = xtc_ncpus() + 8;
+    TEST_ASSERT_EQ(tn_calibration_threads(&r), xtc_ncpus(), "capped at the usable CPUs");
+    r.valid = 0;
+    TEST_ASSERT_EQ(tn_calibration_threads(&r), 0, "no thread count from an invalid calibration");
+}
+
 /* Each pool participant's view of its own CPUs: the only CPU xtc_topology
  * lists for it (its affinity mask), or -1 when it may run on several. */
 typedef struct { atomic_int cpu[8]; } SeenCpus;
@@ -161,6 +178,7 @@ int main(void) {
     RUN_TEST(test_odd_siblings);
     RUN_TEST(test_hybrid);
     RUN_TEST(test_topology);
+    RUN_TEST(test_calibration_threads);
     RUN_TEST(test_pool_pinned);
     TEST_SUMMARY();
 }

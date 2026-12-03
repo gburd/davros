@@ -102,9 +102,10 @@ void tn_calibration_save(const TnCalibrationResult *result);
 
 /*
  * The thread count to run with from a calibration: its sweep's best, capped
- * at the physical cores this process may use (tn_cpu_physical_cores), since
- * a calibration made without a CPU mask is kept under one. 0 when it has
- * no thread count.
+ * at the CPUs this process may use (xtc_ncpus: the mask and the cgroup
+ * quota), since a calibration made without a CPU mask is kept under one.
+ * Not the physical cores: a sweep's best may use SMT siblings (15 on a
+ * 16-vCPU c7i). 0 when it has no thread count.
  */
 int tn_calibration_threads(const TnCalibrationResult *result);
 

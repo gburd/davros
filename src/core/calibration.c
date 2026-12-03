@@ -539,7 +539,7 @@ void tn_calibration_save(const TnCalibrationResult *result) {
 
 int tn_calibration_threads(const TnCalibrationResult *result) {
     if (!result || !result->valid || result->best_threads <= 0) return 0;
-    int usable = tn_cpu_physical_cores();
+    int usable = xtc_ncpus();
     return result->best_threads > usable ? usable : result->best_threads;
 }
 

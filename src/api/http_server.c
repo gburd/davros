@@ -5575,7 +5575,7 @@ static void engines_pin_plan(ApiContext *ctx) {
     int *cpus = nh > 0 ? (int *)malloc((size_t)n * (size_t)per * sizeof(int)) : NULL;
     if (cpus && cpu_plan_engines(host, nh, n, per, cpus) == 0) {
         ctx->engine_cpus = cpus;
-        printf("[API] Engines: each on %d cores of its own (engine 0 from CPU %d, engine %d from "
+        printf("[API] Engines: planned on %d cores each (engine 0 from CPU %d, engine %d from "
                "CPU %d)\n", per, cpus[0], n - 1, cpus[(n - 1) * per]);
     } else {
         free(cpus);
