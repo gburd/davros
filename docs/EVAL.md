@@ -98,6 +98,7 @@ lowest, rounded up to two digits:
 | Llama-3.2-1B, Mistral-7B Q4_K_M, Qwen2.5-1.5B, Qwen3-0.6B, Gemma-2-2B | - | 0.01 / 0.1 |
 | Qwen2.5-0.5B-Instruct Q4_0 | 0.0018 / 0.146 | 0.01 / 0.44 |
 | Gemma-3-1B-it Q8_0 | 0 / 0 | 0.01 / 0.1 |
+| Mamba-130M F16 (no chat template: chat cases in llama-server's chatml) | - | 0.01 / 0.1 |
 | Phi-3.5-mini-instruct Q4_K_M | 0.0021 / 0.044 | 0.01 / 0.14 |
 | Phi-4-mini-instruct Q4_K_M | 0.0039 / 0.092 | 0.012 / 0.28 |
 | TinyMixtral-4x248M Q4_K_M | - | 0.03 / 0.6 (top-1 80%) |
