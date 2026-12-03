@@ -19,6 +19,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -571,7 +572,9 @@ static void enc_layer_pre(const EncoderWeights *ew, const EncLayer *L, int act, 
 
 /* Layers [l0, l1) of the encoder (head 0) or the decision head (head 1)
  * on run's device, in place on s->x. TN_OK, TN_ERR_INVALID_ARGS when the
- * abort poll stopped it, TN_ERR_UNSUPPORTED when the device failed. */
+ * abort poll stopped it, TN_ERR_UNSUPPORTED when the device failed (then
+ * s->x may hold anything: vk_enc_run writes it only from a finished run,
+ * but cu_enc_run's last copy can fail part way). */
 static TernaryError enc_dev_layers(const EncRun *run, EncScratch *s, int head, int l0, int l1) {
     const EncDevice *d = run->dev;
     DvEncStep st = { s->n, s->x, s->lo, s->hi, s->pos, head, l0, l1, run->aborted, run->abort_arg };
@@ -579,7 +582,27 @@ static TernaryError enc_dev_layers(const EncRun *run, EncScratch *s, int head, i
     return rc == 0 ? TN_OK : rc == 1 ? TN_ERR_INVALID_ARGS : TN_ERR_UNSUPPORTED;
 }
 
-static int enc_on_dev(const EncRun *run) { return run && run->dev && run->dev->enc; }
+/* Whether a request's layers run on the CPU: no device, or the device's
+ * run failed (out of device memory, a lost device) and the CPU takes them
+ * over, which the module has already logged, from a copy of the rows made
+ * before the device run. An abort is not a failure. TN_ERR_OOM in *e when
+ * that copy cannot be made. */
+static int enc_on_cpu(const EncRun *run, EncScratch *s, int dim, int head, int nl,
+                      TernaryError *e) {
+    *e = TN_OK;
+    if (!run || !run->dev || !run->dev->enc) return 1;
+    const size_t bytes = (size_t)s->n * (size_t)dim * sizeof(float);
+    float *keep = (float *)malloc(bytes);
+    if (!keep) { *e = TN_ERR_OOM; return 0; }
+    memcpy(keep, s->x, bytes);
+    *e = enc_dev_layers(run, s, head, 0, nl);
+    if (*e != TN_ERR_UNSUPPORTED) { free(keep); return 0; }
+    fprintf(stderr, "[encoder] %d rows: the device failed, running them on the CPU\n", s->n);
+    memcpy(s->x, keep, bytes);
+    free(keep);
+    *e = TN_OK;
+    return 1;
+}
 
 /* The widest FFN of the encoder layers and of the decision head. */
 static int enc_max_ff(const EncoderWeights *ew) {
@@ -617,11 +640,9 @@ static TernaryError encoder_hidden(const EncoderWeights *ew, const EncSeq *seqs,
         }
 
     /* Step 2: the layers, then ModernBERT's final norm. */
-    if (enc_on_dev(run)) {
-        e = enc_dev_layers(run, s, 0, 0, ew->n_layers);
-        if (e != TN_OK) return e;
-    }
-    for (int l = 0; !enc_on_dev(run) && l < ew->n_layers; l++) {
+    const int cpu_layers = enc_on_cpu(run, s, dim, 0, ew->n_layers, &e);
+    if (e != TN_OK) return e;
+    for (int l = 0; cpu_layers && l < ew->n_layers; l++) {
         if (enc_aborted(run)) return TN_ERR_INVALID_ARGS;
         if (ew->kind == ENC_KIND_MODERN) enc_layer_pre(ew, &ew->layers[l], ew->act, 1, n, s, run);
         else enc_layer_post(ew, &ew->layers[l], n, s, run);
@@ -731,11 +752,9 @@ TernaryError encoder_decide(const EncoderWeights *ew, const EncDecideSeq *seqs, 
         for (int k = 0; k < ss[q].n; k++)
             tn_vec_add(s.x + (size_t)(r0 + k) * dim, s.x + (size_t)(r0 + k) * dim,
                        d->type_rows + (size_t)seqs[q].qtype * dim, dim);
-    if (enc_on_dev(run)) {
-        e = enc_dev_layers(run, &s, 1, 0, d->n_layers);
-        if (e != TN_OK) return e;
-    }
-    for (int l = 0; !enc_on_dev(run) && l < d->n_layers; l++) {
+    const int cpu_head = enc_on_cpu(run, &s, dim, 1, d->n_layers, &e);
+    if (e != TN_OK) return e;
+    for (int l = 0; cpu_head && l < d->n_layers; l++) {
         enc_layer_pre(ew, &d->layers[l], ENC_ACT_RELU, 0, s.n, &s, run);
         if (enc_aborted(run)) return TN_ERR_INVALID_ARGS;
     }

@@ -22,8 +22,8 @@
  *     the rows as they were;
  *   - a run whose scratch allocation fails (DAVROS_TEST_ENC_OOM, which on
  *     CUDA also leaves the runtime's last error set, as a real out of
- *     memory does) fails, and the 9-row run after it gives the CPU's
- *     embedding again.
+ *     memory does) runs on the CPU instead and gives the CPU's embedding
+ *     (2026-12-03), and the 9-row run after it, on the device again, too.
  * Tolerances: 2e-4 relative for a file whose projections are all F32
  * (every device keeps them in f32), and for the others, which a device
  * may run on f16 inputs (cooperative matrices, cuBLAS), three times what
@@ -274,12 +274,22 @@ static void one_model(const DvBackendOps *ops, DvDevice *dv, const char *path, T
         TEST_ASSERT(ops->enc_run(ge, &bad) == -1, "a layer range past the model fails");
         free(x); free(x0);
     }
-    /* Step 4: one failed allocation does not fail the runs after it. */
+    /* Step 4: a failed allocation runs the request on the CPU, and does not
+     * fail the runs after it. */
     fill_ids(ids, 9, ew->vocab, 7);
-    setenv("DAVROS_TEST_ENC_OOM", "1", 1);
-    const int failed = encoder_embed(ew, ids, 9, ENC_POOL_MEAN, b, &gpu) != TN_OK;
-    unsetenv("DAVROS_TEST_ENC_OOM");
-    TEST_ASSERT(failed, "a run whose scratch cannot be allocated fails");
+    {
+        /* The fallback runs the file's own weights on the CPU (ew, not the F32 reference
+         * cw, which a K-quant file's CPU path differs from by more than tol): the same
+         * result as the CPU on ew, up to the thread split's rounding. */
+        setenv("DAVROS_TEST_ENC_OOM", "1", 1);
+        int okg = encoder_embed(ew, ids, 9, ENC_POOL_MEAN, b, &gpu) == TN_OK;
+        unsetenv("DAVROS_TEST_ENC_OOM");
+        int okc = encoder_embed(ew, ids, 9, ENC_POOL_MEAN, a, &cpu) == TN_OK;
+        const double d = okc && okg ? rel_l2(b, a, dim) : 1.0;
+        snprintf(msg, sizeof(msg), "a run whose device scratch cannot be allocated runs on the "
+                 "CPU (rel L2 %.3g against the CPU on the same weights)", d);
+        TEST_ASSERT(okc && okg && d < ENC_TOL_F32, msg);
+    }
     {
         int okc = encoder_embed(cw, ids, 9, ENC_POOL_MEAN, a, &cpu) == TN_OK;
         int okg = encoder_embed(ew, ids, 9, ENC_POOL_MEAN, b, &gpu) == TN_OK;
