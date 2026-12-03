@@ -505,6 +505,73 @@ static void plan_pipeline_n(ApiContext *ctx, const Config *cfg, const DeviceSetu
     }
 }
 
+/* After the list's parts exist: when the whole model fits the first
+ * device by itself (part_fixed + the KV of every request's context, in
+ * its room), one step of `rows` rows on a one-slot part of the whole model
+ * there, against the list's step for the same rows (the parts in turn,
+ * or in the pipeline, as the server runs them: without it the stages'
+ * sum at `rows`; with it the planner's round, placement_pick_pipeline_n:
+ * each of G groups runs rows / G rows through every stage, so a round is
+ * the larger of G x the slowest stage and the stages' sum, both at rows
+ * / G). A one device faster by
+ * MULTI_ALONE_MARGIN gets a warning with both times (ROADMAP 5.6: "a
+ * warning when one device alone beats the list"); the list still serves.
+ * The probe part is freed before the server starts. */
+#define MULTI_ALONE_MARGIN 0.05
+static void warn_if_one_beats(ApiContext *ctx, const MultiDev *d0, const Config *cfg,
+                              const TransformerWeights *w, const MoEConfig *mc,
+                              const DeviceSetupOptions *o, int ctx_len) {
+    int n = cfg->n_layers, rows = o->rows < 16 ? o->rows : 16, k = ctx->n_parts;
+    if (rows > o->slots) rows = o->slots;
+    if (rows < 1 || d0->is_cpu || d0->tp > 1 || k < 2) return;
+    size_t file = src_path_bytes(o->model_path);
+    size_t need = part_fixed(d0, cfg, w, mc, file, 0, n, ctx_len, o->rows) +
+                  (size_t)o->slots * (size_t)ctx_len * kv_per_pos(d0, cfg, mc, 0, n);
+    /* The whole model and every request's KV must fit the device's room
+     * at open (size_rooms): else one device alone is no option. The probe
+     * part (one slot, at most 1024 positions) sits beside the device's
+     * list part, so it needs that much free now. */
+    if (need == 0 || need > d0->room) {
+        printf("[placement] %s alone cannot hold the model with %d request%s of %d positions "
+               "(%.2f GB of %.2f): the list it is\n", d0->ops->device_name(d0->dev), o->slots,
+               o->slots == 1 ? "" : "s", ctx_len, (double)need / 1e9, (double)d0->room / 1e9);
+        return;
+    }
+    int probe_ctx = ctx_len < 1024 ? ctx_len : 1024;
+    size_t probe = part_fixed(d0, cfg, w, mc, file, 0, n, probe_ctx, rows) +
+                   (size_t)probe_ctx * kv_per_pos(d0, cfg, mc, 0, n);
+    size_t free_now = dv_device_free(d0->ops, d0->dev);
+    if (free_now < probe + MULTI_RESERVE) {
+        printf("[placement] %s alone would hold the model (%.2f GB with every request's KV); "
+               "not compared: no room beside the list's part for a probe\n",
+               d0->ops->device_name(d0->dev), (double)need / 1e9);
+        return;
+    }
+    int piped = strcmp(ctx->placement, "layers") == 0 && o->slots >= ctx->pipe_min_jobs;
+    int groups = piped && ctx->pipe_groups > 0 ? ctx->pipe_groups : 1;
+    int stage_rows = rows / groups > 0 ? rows / groups : 1;
+    double t[DEVICE_MULTI_MAX];
+    if (probe_stages(ctx, cfg, stage_rows, t) != 0) return;
+    double list = 0, slowest = 0;
+    for (int p = 0; p < k; p++) {
+        list += t[p];
+        if (t[p] > slowest) slowest = t[p];
+    }
+    if (piped && groups * slowest > list) list = groups * slowest;
+    char err[256] = "";
+    DvPartSpec s = { 0, n, 1, probe_ctx, rows, mc, NULL };
+    DvPart *one = part_on(d0, cfg, w, &s, err, sizeof(err));
+    double alone = one ? step_best(d0->ops, one, rows, cfg, 1) : 0;
+    if (one) d0->ops->part_free(one);
+    if (alone <= 0) return;
+    printf("[placement] %d rows a step: %.1f ms on the list, %.1f ms on %s alone\n", rows,
+           list * 1e3, alone * 1e3, d0->ops->device_name(d0->dev));
+    if (alone < list * (1.0 - MULTI_ALONE_MARGIN))
+        fprintf(stderr, "Warning: [placement] --device %s: %s alone holds the model and runs a "
+                "%d-row step in %.1f ms against the list's %.1f ms; --device %s serves faster\n",
+                o->device, d0->ops->device_name(d0->dev), rows, alone * 1e3, list * 1e3, d0->spec);
+}
+
 /* Creates the parts in layer order; devices with no layers are closed.
  * Returns 0, or -1 with everything closed. */
 static int make_parts(ApiContext *ctx, MultiDev *d, int nd, const int *layers, const Config *cfg,
@@ -600,6 +667,7 @@ int device_setup_multi(ApiContext *ctx, Config *cfg, const TransformerWeights *w
                o->slots, o->slots == 1 ? "" : "s");
     if (ctx_len < cfg->seq_len) cfg->seq_len = ctx_len;
     if (ctx->server_config.max_tokens_limit > ctx_len) ctx->server_config.max_tokens_limit = ctx_len;
+    MultiDev first = d[0];   /* make_parts may close devices it gives no layers */
     if (make_parts(ctx, d, nd, layers, cfg, w, mc, o, ctx_len) != 0) return -1;
     /* Step 3: the mode. single runs the parts in turn; layers and auto
      * use the pipeline (auto from the probed request count). */
@@ -607,6 +675,7 @@ int device_setup_multi(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     if (ctx->n_parts < 2) ctx->placement = "single";
     else if (is_single || o->slots < 2) ctx->placement = "single";
     else plan_pipeline_n(ctx, cfg, o);
+    if (ctx->n_parts >= 2 && layers[0] > 0) warn_if_one_beats(ctx, &first, cfg, w, mc, o, ctx_len);
     int g = ctx->n_parts - 1;
     ctx->gpu_ops = ctx->part_ops[g];
     ctx->gpu_dev = ctx->part_dev[g];

@@ -214,6 +214,16 @@ fi
 [ "$DEV" = vulkan ] &&
     same_as "measured split, defaults: 8 concurrent replies equal $FIRST alone ($mode)" \
         "$one8" "$def8"
+# The one-device check (ROADMAP 5.6, review F14): a measured split's start
+# ends with exactly one of its three outcomes in the log.
+one='^\[placement\] ([0-9]+ rows a step: .* on the list, .* alone|.* alone cannot hold the model'
+one="$one|.* not compared: )"
+outcomes=$(grep -cE "$one" "$TMP/server.log")
+if [ "$outcomes" = 1 ]; then
+    pass "one device against the list: $(grep -m1 -E "$one" "$TMP/server.log" | cut -c13-120)"
+else
+    fail "one device against the list: $outcomes outcome lines (want 1)"
+fi
 
 # The kernel-controlled check: the pipeline against the parts in turn,
 # with every step inside the rows the kernels give the same bits for. 16
