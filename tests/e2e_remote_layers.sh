@@ -65,10 +65,13 @@ start_worker() {
 }
 kill_worker() { kill -9 "$WORKER_PID" 2>/dev/null; wait "$WORKER_PID" 2>/dev/null; WORKER_PID=; }
 
-# Kills the worker once $1 has grown past $2 bytes, while the coordinator runs.
+# Kills the worker once $1's generated text (after its "[dist] layers" line)
+# has grown past $2 bytes, while the coordinator runs.  Not the file's size:
+# its start-up lines alone pass 60 bytes, and where stdio flushes them at
+# once (musl's smaller buffer) the worker died before the generation began.
 kill_worker_after() {
     for _ in $(seq 1 600); do
-        [ "$(wc -c < "$1")" -gt "$2" ] && break
+        [ "$(gen_text "$1" | wc -c)" -gt "$2" ] && break
         sleep 0.1
     done
     kill_worker
@@ -422,7 +425,7 @@ grep -h 'reconnected to' "$TMP/prec.err"
 # fresh worker (2026-11-15 review: it waited forever).
 $BIN "${COMMON[@]}" "${REMOTE[@]}" --remote-retry-s 20 --client-timeout 2 "${GEN[@]}" > "$TMP/hang.out" 2> "$TMP/hang.err" &
 rec_pid=$!
-for _ in $(seq 1 600); do [ "$(wc -c < "$TMP/hang.out")" -gt 33 ] && break; sleep 0.05; done
+for _ in $(seq 1 600); do [ "$(gen_text "$TMP/hang.out" | wc -c)" -gt 33 ] && break; sleep 0.05; done
 HUNG_PID=$WORKER_PID
 kill -STOP "$HUNG_PID"
 t0=$(date +%s%N)
