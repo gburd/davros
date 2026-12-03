@@ -1269,6 +1269,94 @@ static int moe_split_fit(const DvBackendOps *ops, DvDevice *gd, const Config *cf
     return cpu;
 }
 
+/* auto's split with some layers' experts on the GPU (p, cpu < n of
+ * them on the host): the same part with every layer's experts on the host
+ * instead, when that decodes one row faster (2026-12-03: on floki's RTX
+ * 3070 Ti a GPU-resident MoE layer at one row took about 1.9 ms against
+ * the host's 0.7, so auto's 11 GPU expert layers cost 13 ms a token at
+ * c1). Times a one-row decode step of each (the best of 5 after 2
+ * warm-ups); the faster part stays, with ctx->moe_split and *cpu to
+ * match. At more rows the GPU's experts gain (one read for many rows),
+ * so the rule takes the host shape only when it is faster at one row by
+ * MOE_HOST_ALL_MARGIN, and the caller runs it only with up to
+ * MOE_HOST_ALL_SLOTS slots and no --moe-cache-mib (a cache would put the
+ * GPU expert kernels this probe times back into the served part). The
+ * host shape is tried only when every layer's experts fit the free RAM
+ * (within 90%: they are read from the mapped file, and a probe that
+ * decodes one token on warm pages would not see a page-cache miss), and
+ * it takes the VRAM the experts freed as context: fit (the fitted split's
+ * fit inputs) sizes its KV again without them, and gs->max_seq gets the
+ * part's context. Returns the part to keep, or NULL when neither could be
+ * made again (ctx->moe_split then holds the fitted layers). */
+#define MOE_HOST_ALL_MARGIN 0.10
+/* The fitted split's fit inputs (moe_split_setup): the device room for
+ * the part, its bytes without experts, the KV bytes a position, and the
+ * context wanted. */
+typedef struct {
+    double room, fixed, per_pos;
+    int    max_seq;
+} MoeHostFit;
+/* The most --parallel slots at which the probe runs: above, the
+ * fitted split is kept (its GPU experts gain with rows). */
+#define MOE_HOST_ALL_SLOTS 4
+static DvPart *moe_host_all_if_faster(ApiContext *ctx, const DvBackendOps *ops, DvDevice *gd,
+                                      const Config *cfg, const TransformerWeights *w,
+                                      const MoEConfig *mc, ThreadPool *tp, DvPartSpec *gs,
+                                      DvPart *p, const MoeHostFit *fit, int *cpu) {
+    const int n = cfg->n_layers, fit_cpu = *cpu, fit_n = ctx->moe_split_n, rows = gs->max_rows;
+    double all_host = 0;
+    for (int l = 0; l < n; l++)
+        if (moe_layer_is_moe(mc, l)) all_host += expert_bytes(cfg, w, mc, l);
+    long long ram = free_ram();
+    if (ram > 0 && all_host > (double)ram * 0.9) {
+        printf("[placement] auto: not every layer's experts on the CPU: they need %.2f GB and "
+               "%.2f GB of RAM is free\n", all_host / 1e9, (double)ram / 1e9);
+        return p;
+    }
+    double t0 = secs_now();
+    double t_fit = probe_best(ops, p, gs->n_slots, 1, cfg, 1);
+    if (t_fit <= 0) return p;
+    /* The host shape's context: the fit again without any GPU experts. */
+    int all_len = placement_fit_positions(fit->room, fit->fixed, fit->per_pos, gs->n_slots,
+                                          fit->max_seq, 256);
+    DvPartSpec as = *gs;
+    if (all_len > as.max_seq) as.max_seq = all_len;
+    char err[256] = "";
+    /* The host shape on ctx->moe_split itself (the part keeps the
+     * DvHostFfn's address): the fitted one is made again from fit if the
+     * host shape loses. */
+    ops->part_free(p);
+    host_ffn_free(&ctx->moe_split);
+    DvPart *q = NULL;
+    double t_all = 0;
+    if (host_ffn_init(&ctx->moe_split, cfg, w, mc, tp, rows, n) == 0) {
+        q = ops->part_create(gd, cfg, w, &as, err, sizeof(err));
+        t_all = q ? probe_best(ops, q, as.n_slots, 1, cfg, 1) : 0;
+    }
+    printf("[placement] auto: the MoE split's one-row decode step: %.1f ms with %d layers' "
+           "experts on the CPU, %.1f ms with every layer's (probe %.1f s)\n", t_fit * 1e3,
+           fit_n, t_all * 1e3, secs_now() - t0);
+    /* DAVROS_TEST_MOE_HOST_ALL (e2e_moe_split): 1 takes the host shape, 0
+     * the fitted one, whatever the times. */
+    const char *force = getenv("DAVROS_TEST_MOE_HOST_ALL");
+    int take = force && *force ? atoi(force) != 0
+                               : t_all > 0 && t_all < t_fit * (1.0 - MOE_HOST_ALL_MARGIN);
+    if (q && take) {
+        ctx->moe_split_n = host_ffn_count(&ctx->moe_split);
+        *cpu = n;
+        printf("[placement] auto: every layer's routed experts on the CPU (one row %+.0f%%), "
+               "%d positions a request (the fitted split: %d of %d)\n",
+               (t_all / t_fit - 1.0) * 100, as.max_seq, gs->max_seq, fit->max_seq);
+        *gs = as;
+        return q;
+    }
+    if (q) ops->part_free(q);
+    host_ffn_free(&ctx->moe_split);
+    if (host_ffn_init(&ctx->moe_split, cfg, w, mc, tp, rows, fit_cpu) != 0) return NULL;
+    ctx->moe_split_n = host_ffn_count(&ctx->moe_split);
+    return ops->part_create(gd, cfg, w, gs, err, sizeof(err));
+}
+
 /* --moe-cache-mib for the split's part p (made without a cache, its KV
  * for ctx_len positions a request): the device bytes left past p's own
  * and the free room's MOE_SPLIT_ROOM (placement_cache_bytes: never the
@@ -1404,6 +1492,22 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
         return -1;
     }
     DvPartSpec gs = { 0, n, o->slots, ctx_len, rows, mc, &ctx->moe_split.ffn };
+    /* auto's fitted split with GPU expert layers, one request a slot: the
+     * shape with every layer's experts on the host instead, if faster. */
+    if (grow && !mask && ctx->moe_split_n < n && o->slots <= MOE_HOST_ALL_SLOTS &&
+        o->moe_cache_mib == 0) {
+        const MoeHostFit fit = { (double)dev * MOE_SPLIT_ROOM, fixed, (double)per_pos, max_seq };
+        p = moe_host_all_if_faster(ctx, ops, gd, cfg, w, mc, tp, &gs, p, &fit, &cpu);
+        ctx_len = gs.max_seq;
+    }
+    if (!p) {
+        fprintf(stderr, "Error: --device %s (%s): the MoE split's part could not be made "
+                "again after the one-row probe\n", o->device, ops->device_name(gd));
+        host_ffn_free(&ctx->moe_split);
+        ctx->moe_split_n = 0;
+        ops->close(gd);
+        return -1;
+    }
     p = moe_cache_part(ops, gd, cfg, w, o, &gs, p, &ctx->moe_split.ffn, ctx_len,
                        &ctx->moe_cache_bytes);
     if (!p) {
@@ -1435,6 +1539,9 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
         ops->set_attention(p, DV_ATTN_GQA) != 0)
         fprintf(stderr, "Warning: --gpu-attention gqa needs at most 8 query heads per KV head; "
                 "using head\n");
+    host = 0;   /* the final layer set's (the one-row probe may have changed it) */
+    for (int l = 0; l < n; l++)
+        if (ctx->moe_split.layers[l]) host += expert_bytes(cfg, w, mc, l);
     printf("[GPU] %s: the model on the device (%.2f GB) but the routed experts of %d of %d "
            "layers, which run on the CPU from the mapped file (%.2f GB; the MoE split)\n",
            ctx->gpu_name, (double)ops->part_memory(p) / 1e9, ctx->moe_split_n, n, host / 1e9);

@@ -309,6 +309,91 @@ print(json.load(sys.stdin)["features"]["placement"]["moe_cache_mib"])')
     fi
 fi
 
+# auto's one-row probe (2026-12-03): with the model too large for the
+# device (free RAM pinned for a device whose memory is the host's) and one
+# request, auto times its fitted split against every layer's experts on
+# the CPU and keeps the faster. The log names both; the kept shape serves.
+# Skipped where auto keeps the whole model (a discrete GPU with room) or
+# fits every layer's experts on the CPU anyway.
+export DAVROS_TEST_FREE_RAM=${E2E_MOE_FREE_RAM:-500000000}
+if [ "$KIND" = vulkan ] && start_server --device "$DEV" --parallel 1; then
+    unset DAVROS_TEST_FREE_RAM
+    got=$(ask)
+    pl=$(placement)
+    stop_server
+    line=$(grep -m1 "^\[placement\] auto: the MoE split's one-row decode step: " "$TMP/server.log")
+    if [ -n "$line" ]; then
+        # The shape kept must be the faster one: every layer (moe_cpu_layers
+        # = n_layers) when the all-host time is lower by the 10% margin.
+        want=$(echo "$line" | python3 -c 'import re,sys
+a, b = map(float, re.findall(r"([0-9.]+) ms", sys.stdin.read())[:2])
+print("all" if b < a * 0.9 else "fit")')
+        kept=fit; [ "${pl%% *}" = "$n_layers" ] && kept=all
+        case "$got" in
+            *Paris*) if [ "$kept" = "$want" ]; then
+                         pass "auto's one-row probe: ${line#*step: }; kept the faster ($kept)"
+                     else
+                         fail "auto's one-row probe: ${line#*step: }; kept $kept, want $want"
+                     fi ;;
+            *) fail "auto's one-row probe: reply $got" ;;
+        esac
+    else
+        echo "  (auto's one-row probe skipped: $(grep -m1 '^\[placement\] auto' "$TMP/server.log"))"
+    fi
+fi
+# The host shape takes the VRAM its experts freed as context (review F5):
+# taken by force (DAVROS_TEST_MOE_HOST_ALL=1), its context is at least the
+# fitted split's, and more when the fit had cut that short of the context
+# wanted.
+export DAVROS_TEST_FREE_RAM=${E2E_MOE_FREE_RAM:-500000000}
+if [ "$KIND" = vulkan ] &&
+   DAVROS_TEST_MOE_HOST_ALL=1 start_server --device "$DEV" --parallel 1; then
+    unset DAVROS_TEST_FREE_RAM
+    got=$(ask)
+    ctx=$(curl -s --max-time 10 "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys
+print(json.load(sys.stdin)["model"]["context_length"])')
+    stop_server
+    pat="^\[placement\] auto: every layer's routed experts on the CPU"
+    line=$(grep -m1 "$pat" "$TMP/server.log")
+    n3='\([0-9]*\)'
+    re="s/.*, $n3 positions a request (the fitted split: $n3 of $n3).*/\\1 \\2 \\3/p"
+    read -r all fitted wanted <<< "$(echo "$line" | sed -n "$re")"
+    if [ -z "$line" ]; then
+        why=$(grep -m1 '^\[placement\] auto' "$TMP/server.log")
+        echo "  (the host shape's context skipped: $why)"
+    elif [ -n "$wanted" ] && [ "$all" -ge "$fitted" ] && [ "$ctx" = "$all" ] &&
+         { [ "$fitted" -ge "$wanted" ] || [ "$all" -gt "$fitted" ]; } &&
+         [[ "$got" == *Paris* ]]; then
+        pass "the host shape's context: $all positions (the fitted split's $fitted of $wanted)"
+    else
+        fail "the host shape's context: line '${line#*CPU }', context $ctx, reply $got"
+    fi
+fi
+# The host shape only when every layer's experts fit the free RAM (review
+# F6): with 350 MB free the split still fits the UHD 630 (its memory is the
+# host's), TinyMixtral's experts (0.37 GB) do not fit the RAM, and the probe
+# does not run. With --moe-cache-mib the probe does not run either (F8: the
+# cache would put back the GPU expert kernels it times).
+for case in "ram:350000000:" "cache:${E2E_MOE_FREE_RAM:-500000000}:--moe-cache-mib 64"; do
+    what=${case%%:*} rest=${case#*:}
+    # shellcheck disable=SC2086 # the flags split on purpose
+    if [ "$KIND" = vulkan ] &&
+       DAVROS_TEST_FREE_RAM=${rest%%:*} start_server --device "$DEV" --parallel 1 ${rest#*:}; then
+        got=$(ask)
+        stop_server
+        probe=$(grep -c "^\[placement\] auto: the MoE split's one-row decode" "$TMP/server.log")
+        ram=$(grep -c "^\[placement\] auto: not every layer's experts on the CPU: " \
+            "$TMP/server.log")
+        want_ram=0; [ "$what" = ram ] && want_ram=1
+        if [ "$probe" = 0 ] && [ "$ram" = "$want_ram" ] && [[ "$got" == *Paris* ]]; then
+            pass "no one-row probe ($what): $(grep -m1 '^\[GPU\]' "$TMP/server.log" | cut -c7-90)"
+        else
+            fail "the one-row probe ($what): $probe probe lines, $ram RAM lines, reply $got"
+        fi
+    fi
+done
+unset DAVROS_TEST_FREE_RAM
+
 DENSE=${E2E_DENSE_MODEL:-models/smollm2-q8_0.gguf}
 if [ -f "$DENSE" ]; then
     timeout 120 $BIN --model "$DENSE" --port "$PORT" --server --web-ui off \
