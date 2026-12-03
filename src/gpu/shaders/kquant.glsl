@@ -8,6 +8,10 @@
 //   WT_Q6K (4): Q6_K split in two planes, so every load is aligned: first
 //     [d][n / 256] blocks of 192 bytes (ql 128, qh 64, as in GGUF), then
 //     [d][n / 256] blocks of 20 bytes (16 int8 scales, f32 d).
+//   WT_TERN (6, 2026-12-02): BitNet ternary rows (core/unpack.h's packing: 2 bits a
+//     weight, weight k of a row at bits 2 (k % 4) of byte k / 4, codes 0 = -1,
+//     1 = 0, 2 = +1), each row padded to n / 4 bytes rounded up to 16, then
+//     the tensor's f32 scale. n % 16 == 0.
 // e is a multiple of 16.
 
 vec4 u8x4(uint u) {
@@ -20,7 +24,21 @@ uint q4k_byte(uvec4 h, uint i) {
     return (w >> (8u * (i & 3u))) & 0xffu;
 }
 
+// A ternary code's value: 0, 1, 2 -> -1, 0, +1 (3, never written, reads as +2).
+vec4 tern4(uint b) {
+    uvec4 c = (uvec4(b) >> uvec4(0u, 2u, 4u, 6u)) & 3u;
+    return vec4(c) - 1.0;
+}
+
 void kq_load16(uint64_t w, uint wtype, uint n, uint d, uint j, uint e, out vec4 o[4]) {
+    if (wtype == 6u) {
+        uint64_t rb = uint64_t((n / 4u + 15u) & ~15u);
+        uint q = U32Buf(w + uint64_t(j) * rb + e / 4u).v[0];
+        float s = F32Buf(w + uint64_t(d) * rb).v[0];
+        o[0] = s * tern4(q & 0xffu); o[1] = s * tern4((q >> 8) & 0xffu);
+        o[2] = s * tern4((q >> 16) & 0xffu); o[3] = s * tern4(q >> 24);
+        return;
+    }
     uint nb = n / 256u, b = e / 256u, r = e % 256u;
     uint64_t blk = uint64_t(j) * nb + b;
     if (wtype == 3u) {

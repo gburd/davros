@@ -7,6 +7,7 @@
 #include "core/gguf_reader.h"
 #include "quant/rht.h"
 #include "quant/trellis.h"
+#include "core/unpack.h"
 
 #include <errno.h>
 #include <math.h>
@@ -143,7 +144,7 @@ static const uint32_t MVQ_WR[MVQ_N] = { 2, 1, 1, 4, 4 };
 /* The shaders' weight types (PMatmul.wtype; kquant.glsl for 3 and 4).
  * WT_TR, trellis codes, has kernels of its own (trellis_*.comp): it never
  * reaches the matmul shaders' wtype. */
-enum { WT_F32 = 0, WT_F16 = 1, WT_Q8_0 = 2, WT_Q4K = 3, WT_Q6K = 4, WT_TR = 5 };
+enum { WT_F32 = 0, WT_F16 = 1, WT_Q8_0 = 2, WT_Q4K = 3, WT_Q6K = 4, WT_TR = 5, WT_TERN = 6 };
 
 /* matmul_kq_cm's shared arrays for weight type t in shape ks {LOCAL, WM,
  * WN, TM, TN, KB}: the quants of BM input rows and of NH copies of BN
@@ -192,6 +193,7 @@ typedef struct {
     VkBuf *wq, *wk, *wv, *wo, *w1, *w2, *w3;
     int    tq, tk, tv, to, t1, t2, t3;
     VkBuf *rms_att, *rms_ffn;
+    VkBuf *sub_att, *sub_ffn;             /* BitNet sub-norms before wo and w2, or NULL */
     VkBuf *bq, *bk, *bv;      /* NULL when the model has no bias */
     VkBuf *qn, *kn;           /* per-head QK-norm weights [hd] (Qwen3); NULL: none */
     /* A MoE layer (w1, w2, w3 NULL): the F32 router [ne][dim] and every
@@ -390,7 +392,9 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
         if (why) return why;
     }
     if (host && !(mc && mc->is_moe)) return "the host runs only routed-expert FFNs";
-    if (w->layers_are_ternary || w->wcls_is_ternary) return "ternary weights run on the CPU only";
+    /* BitNet's ternary projections run as WT_TERN (2026-12-02); a ternary output head
+     * of its own (wcls_is_ternary, packed rows in wcls) does not. */
+    if (w->wcls_is_ternary) return "a ternary output head runs on the CPU only";
     if (cfg->is_encoder) return "encoder models run through vk_enc_create, not as parts";
     /* An independent head width comes with the QK-norm attention (Qwen3:
      * has_qk_norm, the norms in qwen3moe_attn_*_norm); any other model with
@@ -413,9 +417,6 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
     if (w->embd_raw)
         return "a quantized embedding table kept in the file is not on the GPU path yet";
     for (int l = 0; l < cfg->n_layers; l++) {
-        if ((w->rms_attn_sub_norm && w->rms_attn_sub_norm[l]) ||
-            (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l]))
-            return "sub-norms are not on the GPU path yet";
         if ((w->rms_post_att_weight && w->rms_post_att_weight[l]) ||
             (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l]))
             return "post-norms (Gemma) are not on the GPU path yet";
@@ -433,8 +434,9 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
             if (t[i] != WEIGHT_TYPE_F32 && t[i] != WEIGHT_TYPE_F16 && t[i] != WEIGHT_TYPE_BF16 &&
                 t[i] != WEIGHT_TYPE_Q8_0 &&
                 t[i] != WEIGHT_TYPE_Q4K && t[i] != WEIGHT_TYPE_Q4K_X8 && t[i] != WEIGHT_TYPE_Q6K &&
-                t[i] != WEIGHT_TYPE_TRELLIS && vk_q8_0_source_type(t[i]) < 0)
-                return "only F32, F16, BF16, Q8_0, Q4_0/1, Q5_0/1, Q2_K-Q6_K and trellis "
+                t[i] != WEIGHT_TYPE_TRELLIS && t[i] != WEIGHT_TYPE_TERNARY &&
+                vk_q8_0_source_type(t[i]) < 0)
+                return "only F32, F16, BF16, Q8_0, Q4_0/1, Q5_0/1, Q2_K-Q6_K, trellis and ternary "
                        "projection weights run on the GPU so far";
         const void *ws[7] = { w->wq[l], w->wk[l], w->wv[l], w->wo[l], w->w1[l], w->w2[l], w->w3[l] };
         for (int i = 0; i < (mc && mc->is_moe ? 4 : 7); i++) {
@@ -470,6 +472,7 @@ static int map_type(int t) {
     case WEIGHT_TYPE_Q4K: case WEIGHT_TYPE_Q4K_X8: return WT_Q4K;
     case WEIGHT_TYPE_Q6K: return WT_Q6K;
     case WEIGHT_TYPE_TRELLIS: return WT_TR;
+    case WEIGHT_TYPE_TERNARY: return WT_TERN;
     default: return WT_F32;
     }
 }
@@ -827,7 +830,27 @@ static VkBuf *upload_experts(VkModel *m, tn_i8 *const *ex, int gt, int ne, int n
 
 /* Projection i of layer y (q, k, v, o, 1, 2, 3): a trellis matrix keeps
  * its VkTr in y->tr[i] and returns its buffer; the rest as upload_w. */
-static VkBuf *upload_proj(VkModel *m, Layer *y, int i, const void *src, int t, int wt, int n, int d) {
+/* A ternary projection's scale for layer l (weights.h's per-layer scales), 1 where the
+ * model has none. */
+static float tscale(const float *s, int l) { return s ? s[l] : 1.0f; }
+
+/* BitNet ternary rows (WT_TERN, kquant.glsl): each of the d rows of packed_bytes(n) bytes
+ * padded to a multiple of 16, then the tensor's scale. */
+static VkBuf *upload_tern(VkModel *m, const void *src, float scale, int n, int d) {
+    size_t pb = packed_bytes((size_t)n), rb = (pb + 15) & ~(size_t)15;
+    unsigned char *h = (unsigned char *)calloc((size_t)d * rb + 16, 1);
+    if (!h) return NULL;
+    for (int j = 0; j < d; j++)
+        memcpy(h + (size_t)j * rb, (const unsigned char *)src + (size_t)j * pb, pb);
+    memcpy(h + (size_t)d * rb, &scale, sizeof(scale));
+    VkBuf *b = upload(m, h, (size_t)d * rb + 16);
+    free(h);
+    return b;
+}
+
+static VkBuf *upload_proj(VkModel *m, Layer *y, int i, const void *src, int t, int wt, int n, int d,
+                          float scale) {
+    if (wt == WT_TERN) return upload_tern(m, src, scale, n, d);
     if (wt != WT_TR) return upload_w(m, src, t, wt, n, d);
     y->tr[i] = upload_tr(m, (const TrMatrix *)src, y->tr, i);
     return y->tr[i] ? y->tr[i]->buf : NULL;
@@ -863,7 +886,7 @@ void vk_model_free(VkModel *m) {
     for (int l = 0; m->L && l < m->n_layers; l++) {
         Layer *y = &m->L[l];
         VkBuf *bs[] = { y->wq, y->wk, y->wv, y->wo, y->w1, y->w2, y->w3, y->rms_att, y->rms_ffn, y->bq, y->bk, y->bv,
-                        y->qn, y->kn, y->router, y->e1, y->e2, y->e3 };
+                        y->qn, y->kn, y->router, y->e1, y->e2, y->e3, y->sub_att, y->sub_ffn };
         for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
         for (int i = 0; i < 7; i++) free(y->tr[i]);   /* their buffers are wq .. w3 */
     }
@@ -1239,10 +1262,10 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         y->tq = map_type(w->wq_type[l]); y->tk = map_type(w->wk_type[l]); y->tv = map_type(w->wv_type[l]);
         y->to = map_type(w->wo_type[l]); y->t1 = map_type(w->w1_type[l]); y->t2 = map_type(w->w2_type[l]);
         y->t3 = map_type(w->w3_type[l]);
-        y->wq = upload_proj(m, y, 0, w->wq[l], w->wq_type[l], y->tq, dim, qd);
-        y->wk = upload_proj(m, y, 1, w->wk[l], w->wk_type[l], y->tk, dim, kvd);
-        y->wv = upload_proj(m, y, 2, w->wv[l], w->wv_type[l], y->tv, dim, kvd);
-        y->wo = upload_proj(m, y, 3, w->wo[l], w->wo_type[l], y->to, qd, dim);
+        y->wq = upload_proj(m, y, 0, w->wq[l], w->wq_type[l], y->tq, dim, qd, tscale(w->sq, l));
+        y->wk = upload_proj(m, y, 1, w->wk[l], w->wk_type[l], y->tk, dim, kvd, tscale(w->sk, l));
+        y->wv = upload_proj(m, y, 2, w->wv[l], w->wv_type[l], y->tv, dim, kvd, tscale(w->sv, l));
+        y->wo = upload_proj(m, y, 3, w->wo[l], w->wo_type[l], y->to, qd, dim, tscale(w->so, l));
         if (m->ne > 0 && host_layer(m->host ? m->host->layers : NULL, l)) {
             /* The MoE split: the host runs this layer's FFN from the mmap. */
         } else if (m->ne > 0) {
@@ -1255,12 +1278,19 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             y->e2 = upload_experts(m, w->moe_w2[l], g2, m->ne, m->ehid, dim, &y->s2);
             if (!y->router || !y->e1 || !y->e2 || !y->e3) FAIL("out of device memory uploading the experts");
         } else {
-            y->w1 = upload_proj(m, y, 4, w->w1[l], w->w1_type[l], y->t1, dim, hid);
-            y->w2 = upload_proj(m, y, 5, w->w2[l], w->w2_type[l], y->t2, hid, dim);
-            y->w3 = upload_proj(m, y, 6, w->w3[l], w->w3_type[l], y->t3, dim, hid);
+            y->w1 = upload_proj(m, y, 4, w->w1[l], w->w1_type[l], y->t1, dim, hid,
+                                 tscale(w->s1, l));
+            y->w2 = upload_proj(m, y, 5, w->w2[l], w->w2_type[l], y->t2, hid, dim,
+                                 tscale(w->s2, l));
+            y->w3 = upload_proj(m, y, 6, w->w3[l], w->w3_type[l], y->t3, dim, hid,
+                                 tscale(w->s3, l));
         }
         y->rms_att = upload(m, w->rms_att_weight[l], (size_t)dim * 4);
         y->rms_ffn = upload(m, w->rms_ffn_weight[l], (size_t)dim * 4);
+        if (w->rms_attn_sub_norm && w->rms_attn_sub_norm[l])
+            y->sub_att = upload(m, w->rms_attn_sub_norm[l], (size_t)qd * 4);
+        if (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l])
+            y->sub_ffn = upload(m, w->rms_ffn_sub_norm[l], (size_t)hid * 4);
         if (w->bq && w->bq[l]) y->bq = upload(m, w->bq[l], (size_t)qd * 4);
         const float *qn = qk_norm(w, mc, l, 0), *kn = qk_norm(w, mc, l, 1);
         if (qn) y->qn = upload(m, qn, (size_t)m->hd * 4);
@@ -1430,6 +1460,15 @@ void vk_model_profile_report(VkModel *m, FILE *f) {
     vk_profile_report(m->vk, ps, (int)(sizeof(ps) / sizeof(ps[0])), f);
 }
 
+/* x = rmsnorm(x) * w in place for rows rows of n (BitNet's attention and FFN sub-norms, as
+ * attention.c and ffn.c apply them), then a barrier. */
+static void sub_norm(VkModel *m, VkBuf *x, const VkBuf *w, int n, int rows) {
+    PRms p = { vk_buf_addr(x), vk_buf_addr(w), vk_buf_addr(x), (uint32_t)n, (uint32_t)rows,
+               m->cfg->rms_norm_eps };
+    vk_dispatch(m->vk, m->p_rms, &p, (uint32_t)rows, 1, 1);
+    vk_barrier(m->vk);
+}
+
 /* Quantizes rows x n of x into xq for the matmuls that read x next, when
  * one of them runs on 8-bit activations (need: reads_xq of their weight
  * types), then a barrier. Call it after x is written and before those
@@ -1544,7 +1583,7 @@ static void mm(VkModel *m, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d,
  * matvec up to 16 rows when the GPU routes. The host's experts give a row
  * the same bits at any row count. */
 static int same_kernels(const VkModel *m, int a, int b) {
-    for (int wt = WT_F32; wt <= WT_TR; wt++)
+    for (int wt = WT_F32; wt <= WT_TERN; wt++)
         if ((m->wt_mask >> wt & 1u) && mm_kernel(m, wt, a) != mm_kernel(m, wt, b)) return 0;
     /* A streamed step runs the host layers' experts on the GPU. */
     int sr = stream_at(m);
@@ -1846,6 +1885,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
             vk_dispatch(m->vk, m->p_attn, &pa, (uint32_t)n, (uint32_t)m->nq, 1);
         }
         vk_barrier(m->vk);
+        if (y->sub_att) sub_norm(m, m->att, y->sub_att, qd, n);
         quant_x(m, m->att, qd, n, reads_xq(m, y->to, n));
         tr_rotate(m, y, O, 1, m->att, qd, n);
         mmw(m, y, 3, y->wo, y->to, m->att, m->x, qd, dim, n, 1);    /* x += wo . att */
@@ -1867,6 +1907,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         PSilu ps = { vk_buf_addr(m->hb), vk_buf_addr(m->hb2), (uint32_t)(n * hid), (uint32_t)cfg->act_type };
         vk_dispatch(m->vk, m->p_silu, &ps, (uint32_t)((n * hid + LOCAL - 1) / LOCAL), 1, 1);
         vk_barrier(m->vk);
+        if (y->sub_ffn) sub_norm(m, m->hb, y->sub_ffn, hid, n);
         quant_x(m, m->hb, hid, n, reads_xq(m, y->t2, n));
         tr_rotate(m, y, DOWN, 1, m->hb, hid, n);
         mmw(m, y, 5, y->w2, y->t2, m->hb, m->x, hid, dim, n, 1);     /* x += w2 . h */

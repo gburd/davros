@@ -849,6 +849,15 @@ static void supported_refusals(void) {
     Config cy = c0;   /* YaRN (rope.comp, 2026-12-02), with its amplitude */
     cy.rope_yarn_ext_factor = 1.0f; cy.rope_freq_scale = 0.25f; cy.rope_yarn_attn_factor = 1.19f;
     TEST_ASSERT(vk_model_supported(&cy, &w0, &mc) == NULL, "vk_model_supported takes YaRN RoPE");
+    TransformerWeights wt = w0;   /* BitNet: ternary projections and both sub-norms */
+    static int tern_types[SR_L];
+    for (int l = 0; l < SR_L; l++) tern_types[l] = WEIGHT_TYPE_TERNARY;
+    wt.wq_type = wt.wk_type = wt.wv_type = wt.wo_type = tern_types;
+    wt.w1_type = wt.w2_type = wt.w3_type = tern_types;
+    wt.layers_are_ternary = true;
+    wt.rms_attn_sub_norm = wt.rms_ffn_sub_norm = sr_norms;
+    TEST_ASSERT(vk_model_supported(&c0, &wt, &mc) == NULL,
+                "vk_model_supported takes ternary projections with sub-norms (BitNet)");
     static const char *const what[] = {
         "GeGLU (act_type 2)", "an embedding scale", "an attention soft-cap", "a final soft-cap",
         "an attention scale", "a sliding window", "partial RoPE (rope_dim)", "LongRoPE factors",
@@ -857,12 +866,12 @@ static void supported_refusals(void) {
         "an attention output bias", "attention sinks", "a quantized embedding kept in the file",
         "an encoder", "GPT-OSS's gating (softmax of the picks)", "Llama 4's gating",
         "group-limited routing", "interleaved MoE layers", "routing weights before the FFN",
-        "an expert selection bias", "a router bias", "expert biases",
+        "an expert selection bias", "a router bias", "expert biases", "a ternary output head",
     };
     for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
         Config c = c0;
-        TransformerWeights w = i >= 17 ? wm : w0;
-        MoEConfig m = i >= 17 ? moe : mc;
+        TransformerWeights w = i >= 17 && i <= 24 ? wm : w0;
+        MoEConfig m = i >= 17 && i <= 24 ? moe : mc;
         switch (i) {
         case 0: c.act_type = 2; break;
         case 1: c.embd_scale = 8.0f; break;
@@ -888,7 +897,8 @@ static void supported_refusals(void) {
         case 21: m.weight_before_ffn = 1; break;
         case 22: w.moe_probs_b = sr_biases; break;
         case 23: w.moe_gate_b = sr_biases; break;
-        default: w.moe_b1 = w.moe_b2 = w.moe_b3 = sr_biases; break;
+        case 24: w.moe_b1 = w.moe_b2 = w.moe_b3 = sr_biases; break;
+        default: w.wcls_is_ternary = true; break;
         }
         char msg[160];
         why = vk_model_supported(&c, &w, &m);
@@ -953,6 +963,13 @@ static void q8_0_conversion(void) {
 #endif
 
 int main(void) {
+    /* The same for ternary projections (BitNet, 2026-12-02): the VNNI kernels quantize the
+     * activation row to int8, which on an AVX-VNNI host (i7-12800H) moved BitNet 2B4T's
+     * logits 0.36 relative L2 from the float kernels' while the GPU matched those at 1.6e-6
+     * (row 5-115: whether that kernel's int8 path is precise enough, or wrong, on BitNet).
+     * On x86, cap the CPU at AVX2 (float) unless the caller set a backend; ARM's dotprod
+     * path (int8 too) is left as it is: no ARM host runs this test with a GPU yet. */
+    if (!getenv("TN_FORCE_BACKEND")) setenv("TN_FORCE_BACKEND", "avx2", 1);
     tn_simd_init();
     /* The CPU's Q8_0 integer dots round activations to 8 bits (as llama.cpp
      * does); the GPU uses F32 activations. Compare against the CPU's

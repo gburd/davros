@@ -239,6 +239,72 @@ static void test_rms_q8(VkCtx *vk, VkPipe *pq) {
     vk_pipe_free(vk, pr); vk_pipe_free(vk, pf);
 }
 
+/* BitNet ternary weights (shader type 6, kquant.glsl, 2026-12-02): rows of packed 2-bit
+ * codes as core/unpack.h packs them, padded to 16 bytes, and the tensor's scale after the
+ * last row, as vk_model.c's upload_tern lays them out. Through matvec, matmul and the two
+ * cooperative-matrix shapes (pipes[0..3], kinds 0..3 as run()), against the CPU sum. n:
+ * 2560 (BitNet 2B's width) and 160 (rows of 40 bytes, padded to 48: the padding is read
+ * past). Codes 0..2 at random, with code 1 (zero) as often as the others. */
+static void test_tern(VkCtx *vk, VkPipe *const pipes[4]) {
+    static const int sh[2][3] = { { 2560, 70, 5 }, { 160, 33, 17 } };
+    for (int s = 0; s < 2; s++) {
+        int n = sh[s][0], d = sh[s][1], rows = sh[s][2];
+        size_t pb = (size_t)n / 4, rb = (pb + 15) & ~(size_t)15;
+        unsigned char *w = (unsigned char *)calloc((size_t)d * rb + 16, 1);
+        int8_t *v = (int8_t *)malloc((size_t)n * d);
+        float scale = 0.37f;
+        for (int j = 0; j < d; j++)
+            for (int k = 0; k < n; k++) {
+                rng = rng * 1664525u + 1013904223u;
+                int c = (int)((rng >> 16) % 3u);
+                v[(size_t)j * n + k] = (int8_t)(c - 1);
+                w[(size_t)j * rb + k / 4] |= (unsigned char)(c << (2 * (k % 4)));
+            }
+        memcpy(w + (size_t)d * rb, &scale, sizeof(scale));
+        float *x = (float *)malloc((size_t)rows * n * 4);
+        float *o = (float *)malloc((size_t)rows * d * 4);
+        for (int i = 0; i < rows * n; i++) x[i] = frand();
+        VkBuf *bw = vk_buf_new(vk, (size_t)d * rb + 16, 0);
+        VkBuf *bx = vk_buf_new(vk, (size_t)rows * n * 4, 0);
+        VkBuf *bo = vk_buf_new(vk, (size_t)rows * d * 4, 0);
+        vk_upload(vk, bw, 0, w, (size_t)d * rb + 16);
+        vk_upload(vk, bx, 0, x, (size_t)rows * n * 4);
+        for (int kind = 0; kind < 4; kind++) {
+            if (!pipes[kind]) continue;
+            PMatmul p = { vk_buf_addr(bw), vk_buf_addr(bx), vk_buf_addr(bo), (uint32_t)n,
+                          (uint32_t)d, (uint32_t)rows, 6, 0, 0 };
+            uint32_t gx = kind == 0 ? ((uint32_t)d + 7) / 8 : kind == 2 ? ((uint32_t)d + 127) / 128
+                                                             : ((uint32_t)d + 63) / 64;
+            uint32_t gy = kind == 0 ? 1 : kind == 1 ? ((uint32_t)rows + 63) / 64
+                        : kind == 2 ? ((uint32_t)rows + 127) / 128 : ((uint32_t)rows + 15) / 16;
+            vk_begin(vk);
+            vk_dispatch(vk, pipes[kind], &p, gx, gy, 1);
+            vk_submit_wait(vk);
+            vk_download(vk, bo, 0, o, (size_t)rows * d * 4);
+            double num = 0, den = 0;
+            for (int r = 0; r < rows; r++)
+                for (int j = 0; j < d; j++) {
+                    double sum = 0;
+                    for (int k = 0; k < n; k++) {
+                        float a = x[(size_t)r * n + k], b = scale * v[(size_t)j * n + k];
+                        if (kind >= 2) { a = r16(a); b = r16(b); }
+                        sum += (double)a * b;
+                    }
+                    double e = o[(size_t)r * d + j] - sum;
+                    num += e * e; den += sum * sum;
+                }
+            double e = sqrt(num / (den > 0 ? den : 1));
+            static const char *kn[4] = { "matvec", "matmul", "matmul_cm", "matmul_cm small" };
+            char what[96];
+            snprintf(what, sizeof(what), "%s ternary n=%d d=%d rows=%d: rel L2 %.1e", kn[kind],
+                     n, d, rows, e);
+            TEST_ASSERT(e < 1e-5, what);
+        }
+        vk_buf_free(vk, bw); vk_buf_free(vk, bx); vk_buf_free(vk, bo);
+        free(w); free(v); free(x); free(o);
+    }
+}
+
 /* The last part's classifier step at one row, as vk_model.c records it
  * (2026-12-02): matvec on a Q6_K head into a device buffer of exactly one
  * row of logits, a barrier, and a copy into a host-readback buffer read
@@ -933,6 +999,8 @@ int main(void) {
     }
     test_trellis(vk);
     test_head_copy(vk, pv, rpw);
+    VkPipe *const tp4[4] = { pv, pm, pc, ps };
+    test_tern(vk, tp4);
     vk_pipe_free(vk, pv); vk_pipe_free(vk, pm); vk_pipe_free(vk, pc); vk_pipe_free(vk, ps);
     free(kq_deq);
     vk_close(vk);
