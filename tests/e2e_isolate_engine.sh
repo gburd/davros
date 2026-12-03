@@ -258,7 +258,8 @@ else
         || fail "child-stuck: the step's wait did not end at --step-timeout + 5 s"
 fi
 # Its device process is parked in the marked step (it was never sent the
-# kill); it sees its parent gone within a second and exits.
+# kill); libxtc ends it once its parent is gone (the channel's close kills
+# the parked root, and a watch thread _exits it 2 s after the parent).
 for _ in $(seq 1 20); do kill -0 "${kid:-0}" 2>/dev/null || break; sleep 0.25; done
 if [ -n "$kid" ] && ! kill -0 "$kid" 2>/dev/null; then
     pass "child-stuck: the orphaned device process exits by itself"

@@ -79,8 +79,6 @@
 #define ISO_SETUP_WAIT_NS (600LL * 1000 * 1000 * 1000)
 /* The start-up wait: the child loads the model (seconds for gigabytes). */
 #define ISO_START_WAIT_NS (600LL * 1000 * 1000 * 1000)
-/* How often the child checks that its parent is alive while it waits. */
-#define ISO_PARENT_CHECK_NS (1000LL * 1000 * 1000)
 /* A step's reply waits --step-timeout plus this. The hang watchdog acts
  * at --step-timeout (it kills the child, and the death ends the wait), so
  * the bound only ends a wait the kill did not: the step then fails and
@@ -626,14 +624,14 @@ static void *child_device_main(void *arg) {
     return NULL;
 }
 
-/* Waits for the device thread's reply. Every ISO_PARENT_CHECK_NS it
- * checks that the parent is still there: libxtc's pump stops when the
- * channel closes, but the child process ends only when this root returns,
- * and a step that hangs in a driver never lets the device thread answer
- * (libxtc gap G3). A dead parent ends the child at once. */
-static void child_wait_done(IsoChild *c, pid_t parent) {
-    while (xtc_notify_wait(c->done, ISO_PARENT_CHECK_NS) != XTC_OK)
-        if (getppid() != parent) _exit(0);
+/* Waits for the device thread's reply. A parent that dies meanwhile ends
+ * the child even when the step hangs in a driver and never answers:
+ * libxtc's pump exits when the channel closes and its link kills this
+ * root where it is parked, and libxtc's watch thread _exits the process
+ * 2 s after the parent is gone if anything still holds it (2.5, report
+ * 28). */
+static void child_wait_done(IsoChild *c) {
+    (void)xtc_notify_wait(c->done, -1);
 }
 
 /* The child's root proc: starts the device thread, sends its HELLO, then
@@ -642,7 +640,6 @@ static void child_wait_done(IsoChild *c, pid_t parent) {
  * after the HELLO, which carries the reason. */
 static void child_root(void *arg) {
     static IsoChild c;
-    pid_t parent = getppid();
     if (!arg) return;
     memcpy(&c.spawn, arg, sizeof(c.spawn));
     c.spawn.model_path[sizeof(c.spawn.model_path) - 1] = '\0';
@@ -652,16 +649,13 @@ static void child_root(void *arg) {
     if (xtc_notify_create(&c.go) != XTC_OK || xtc_notify_create(&c.done) != XTC_OK ||
         davros_rt_thread_create(&th, child_device_main, &c) != 0)
         return;
-    child_wait_done(&c, parent);
+    child_wait_done(&c);
     (void)xtc_xproc_parent_send(c.reply, c.reply_n);
     if (!c.ops) return;
     for (;;) {
         void *m = NULL;
         size_t n = 0;
-        if (xtc_recv(&m, &n, ISO_PARENT_CHECK_NS) != XTC_OK) {
-            if (getppid() != parent) break;
-            continue;
-        }
+        if (xtc_recv(&m, &n, -1) != XTC_OK) continue;
         if (xtc_app_is_shutdown_msg(m, n)) { xtc_free(m); break; }
         IsoHdr rq;
         int drop = 0;
@@ -672,7 +666,7 @@ static void child_root(void *arg) {
         c.req = m;
         c.req_n = n;
         (void)xtc_notify_signal(c.go);
-        child_wait_done(&c, parent);
+        child_wait_done(&c);
         xtc_free(m);
         if (drop) continue;   /* test only: the reply is lost */
         if (xtc_xproc_parent_send(c.reply, c.reply_n) != XTC_OK) break;   /* the parent is gone */
