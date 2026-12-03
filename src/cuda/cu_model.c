@@ -1526,7 +1526,8 @@ static int alloc_buffers(CuModel *m) {
     if (m->host && !m->hx_h) return -1;
     return m->kc && m->vc && m->x && m->xb && m->q && m->k && m->v && m->att && m->hb && m->hb2 && m->xh && m->xq &&
            (m->tr_wide == 0 || m->xr) &&
-           (!m->head || m->logits) && (m->attn_split == 1 || m->attn_part) && m->meta_d && m->meta_h &&
+           (!m->head || m->logits) && (m->attn_split == 1 || m->attn_part) &&
+           m->meta_d && m->meta_h &&
            m->out_h ? 0 : -1;
 }
 
