@@ -1,0 +1,19 @@
+engine,frontier,added_tokens,cached_tokens,prefill_ms,prefill_tok_s,decode_tokens,decode_ms,decode_tok_s,probe_answer,probe_ok
+llama,1024,1024,0,10432.3,98.2,33,2905.0,11.02,"MAGNOLIA-7341. Remember it. 
+
+This code",1
+llama,2048,1024,1024,11584.8,88.4,33,2995.3,10.68,"MAGNOLIA-7341. Remember it. 
+
+This code",1
+llama,4096,2048,2048,26411.1,77.5,33,3521.3,9.09,"MAGNOLIA-7341. Remember it. 
+
+This code",1
+llama,8192,4096,4096,66523.3,61.6,33,3729.7,8.58,"MAGNOLIA-7341. Remember it. 
+
+This code",1
+llama,16384,8192,8192,188567.7,43.4,33,5429.8,5.89,"MAGNOLIA-7341. Remember it. 
+
+This is",1
+llama,32721,16337,16384,604584.9,27.0,33,8513.8,3.76,"MAGNOLIA-7341. Remember it. 
+
+This is",1

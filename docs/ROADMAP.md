@@ -347,8 +347,12 @@ reference.
    long-context decay is measured. (S) (**done 2026-12-02**: `tools/frontier.py`. It found the
    CPU's prompt attention reading each row's whole KV: Qwen2.5-7B Q8_0 prefill falls from 34.7
    tok/s at 1k to 9.4 at 16k and 4.8 at 24k, against llama.cpp's 33.1, 19.3 and 16.2; the tiled
-   prompt attention of 3.2 is the fix.) (**2026-12-02**: tiled prompt attention is in (3.2);
-   re-run the sweep on Qwen2.5-7B to replace these figures.)
+   prompt attention of 3.2 is the fix.) (**2026-12-04 re-run**, after the tiled prompt attention
+   (3.2), on an EC2 c7i 8488C at 8 threads against llama.cpp 7d7f028, both on cpus 0-7: Qwen2.5-7B
+   Q8_0 prefill 162 tok/s at 1k, 46 at 16k and 20 at 32k, against llama.cpp's 98, 43 and 27; davros
+   leads to 16k and trails at 32k, where decode is 2.4 against 3.8 tok/s;
+   [report](reports/frontier-qwen7b-2026-12-04.md). The 2026-12-02 figures were taken on floki at 6
+   threads, so this is a new baseline, not an A/B. Open: the 32k gap, wave 8 row 1-07.)
 
 Status 2026-12-02: items 1–9 merged.
 

@@ -1,0 +1,19 @@
+engine,frontier,added_tokens,cached_tokens,prefill_ms,prefill_tok_s,decode_tokens,decode_ms,decode_tok_s,probe_answer,probe_ok
+davros,1024,1024,0,6328.7,161.8,33,2800.6,11.43,"MAGNOLIA-7341. Remember it. 
+
+This code",1
+davros,2048,1021,1027,7115.9,143.5,33,3022.3,10.59,"MAGNOLIA-7341. Remember it. 
+
+This code",1
+davros,4096,2048,2048,17523.9,116.9,33,3578.7,8.94,"MAGNOLIA-7341. Remember it. 
+
+This code",1
+davros,8192,4096,4096,50542.2,81.0,33,4324.5,7.4,"MAGNOLIA-7341. Remember it. 
+
+This code",1
+davros,16384,8192,8192,177579,46.1,33,6516.8,4.91,"MAGNOLIA-7341. Remember it. 
+
+This is",1
+davros,32721,16337,16384,800544,20.4,33,13105.3,2.44,"MAGNOLIA-7341. Remember it. 
+
+This is",1
