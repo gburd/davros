@@ -327,8 +327,8 @@ static int table_put(ModelRegistry *r, ModelEntry *e, int old) {
     return 0;
 }
 
-int model_registry_load(ModelRegistry *r, const char *name, const char *path, unsigned flags,
-                        char *why, size_t why_cap) {
+int model_registry_load(ModelRegistry *r, const char *name, const char *path, const char *draft,
+                        unsigned flags, char *why, size_t why_cap) {
     char dummy[8];
     if (!why) { why = dummy; why_cap = sizeof(dummy); }
     why[0] = '\0';
@@ -348,7 +348,7 @@ int model_registry_load(ModelRegistry *r, const char *name, const char *path, un
         rc = MODEL_REG_E_TAKEN;
         goto out;
     }
-    size_t est = r->ops.estimate ? r->ops.estimate(r->ops.ud, path) : 0;
+    size_t est = r->ops.estimate ? r->ops.estimate(r->ops.ud, path, draft) : 0;
     if (!make_room(r, est, name)) {
         snprintf(why, why_cap, "not enough room in the model memory budget (%zu MiB) for %s",
                  r->budget_bytes >> 20, name);
@@ -358,7 +358,7 @@ int model_registry_load(ModelRegistry *r, const char *name, const char *path, un
     /* Step 2: load it, then check its real cost. */
     ModelEntry *e = (ModelEntry *)calloc(1, sizeof(*e));
     if (!e) { rc = MODEL_REG_E_NOMEM; goto out; }
-    e->model = r->ops.load(r->ops.ud, path, &e->bytes, why, why_cap);
+    e->model = r->ops.load(r->ops.ud, path, draft, &e->bytes, why, why_cap);
     if (!e->model) {
         free(e);
         if (!why[0]) snprintf(why, why_cap, "could not load %s", path);

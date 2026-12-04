@@ -277,6 +277,29 @@ static int server_loras(ApiContext *ctx, const CliArgs *a, const Config *p, cons
 /* --serve-model, --models-dir, --keep-alive, --models-memory-mb: the
  * served-model registry, and the --serve-model models loaded (pinned).
  * Returns 0, or -1 after an error message. */
+/* --serve-model name=path[,draft=path]: the name and the path into name and
+ * path, and *draft at the draft's path inside spec (NULL: none). Returns 0,
+ * or -1 with why (a name too long, an unknown key, an empty value). */
+static int serve_model_split(const char *spec, char *name, size_t name_cap, char *path,
+                             size_t path_cap, const char **draft, char *why, size_t why_cap) {
+    const char *eq = strchr(spec, '=');
+    size_t n = (size_t)(eq - spec);
+    if (n >= name_cap) { snprintf(why, why_cap, "name too long"); return -1; }
+    snprintf(name, name_cap, "%.*s", (int)n, spec);
+    const char *rest = eq + 1, *comma = strchr(rest, ',');
+    size_t pl = comma ? (size_t)(comma - rest) : strlen(rest);
+    if (pl == 0 || pl >= path_cap) { snprintf(why, why_cap, "expected <name>=<path>"); return -1; }
+    snprintf(path, path_cap, "%.*s", (int)pl, rest);
+    *draft = NULL;
+    if (!comma) return 0;
+    if (strncmp(comma + 1, "draft=", 6) != 0 || !comma[7] || strchr(comma + 7, ',')) {
+        snprintf(why, why_cap, "after the path only ,draft=<path> is known (got \"%s\")", comma);
+        return -1;
+    }
+    *draft = comma + 7;
+    return 0;
+}
+
 static int server_models(ApiContext *ctx, const CliArgs *a) {
     if (!a->num_serve_models && !a->models_dir) return 0;
     if (a->parallel < 2) {
@@ -295,16 +318,17 @@ static int server_models(ApiContext *ctx, const CliArgs *a) {
     ctx->keep_alive_ns = (long long)a->keep_alive_s * 1000000000LL;
     if (a->models_dir) ctx->models_dir = strdup(a->models_dir);
     for (int i = 0; i < a->num_serve_models; i++) {
-        char name[MODEL_NAME_MAX], why[256];
-        const char *eq = strchr(a->serve_model[i], '=');
-        size_t n = (size_t)(eq - a->serve_model[i]);
-        snprintf(name, sizeof(name), "%.*s", (int)(n < sizeof(name) ? n : sizeof(name) - 1), a->serve_model[i]);
-        if (n >= sizeof(name) ||
-            model_registry_load(&ctx->models, name, eq + 1, MODEL_REG_PINNED, why, sizeof(why)) != MODEL_REG_OK) {
-            fprintf(stderr, "Error: --serve-model %s: %s\n", a->serve_model[i], n >= sizeof(name) ? "name too long" : why);
+        char name[MODEL_NAME_MAX], path[4096], why[256];
+        const char *draft = NULL;
+        if (serve_model_split(a->serve_model[i], name, sizeof(name), path, sizeof(path), &draft,
+                              why, sizeof(why)) != 0 ||
+            model_registry_load(&ctx->models, name, path, draft, MODEL_REG_PINNED, why,
+                                sizeof(why)) != MODEL_REG_OK) {
+            fprintf(stderr, "Error: --serve-model %s: %s\n", a->serve_model[i], why);
             return -1;
         }
-        printf("[models] %s: %s\n", name, eq + 1);
+        if (draft) printf("[models] %s: %s (draft %s)\n", name, path, draft);
+        else printf("[models] %s: %s\n", name, path);
     }
     return 0;
 }

@@ -505,11 +505,13 @@ void print_usage(const char *prog_name) {
 
     printf("\nSeveral models (--server; a request's \"model\" picks one; with these flags a name\n");
     printf("that is not served, not in --models-dir and not --model's answers 404):\n");
-    printf("  --serve-model <name>=<path> Repeatable (up to %d): also serve this GGUF or HF\n",
+    printf("  --serve-model <name>=<path>[,draft=<path>] Repeatable (up to %d): also\n",
            CLI_MAX_SERVED_MODELS);
-    printf("                      directory under name, on its own CPU engine of\n");
-    printf("                      --parallel slots (2 or more); never unloaded. No images\n");
-    printf("                      or --draft-model on it (--spec ngram drafts, best_of\n");
+    printf("                      serve this GGUF or HF directory under name, on its own\n");
+    printf("                      CPU engine of --parallel slots (2 or more); never\n");
+    printf("                      unloaded. draft=: its own draft model (same vocabulary),\n");
+    printf("                      as --draft-model is the primary's. No images on it\n");
+    printf("                      (--spec ngram drafts without draft=, best_of\n");
     printf("                      and mcts run on its slot 0; --control-vector files that\n");
     printf("                      fit it steer it by name). Its LoRA\n");
     printf("                      adapters load from --lora-dir with\n");
@@ -1509,8 +1511,9 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
         } else if (strcmp(argv[i], "--serve-model") == 0 && i + 1 < argc) {
             const char *v = argv[++i];
             const char *eq = strchr(v, '=');
-            if (!eq || eq == v || eq[1] == '\0') {
-                fprintf(stderr, "Error: --serve-model %s: expected <name>=<path>\n", v);
+            if (!eq || eq == v || eq[1] == '\0' || eq[1] == ',') {
+                fprintf(stderr, "Error: --serve-model %s: expected <name>=<path>[,draft=<path>]\n",
+                        v);
                 return TN_ERR_INVALID_CONFIG;
             }
             if (args->num_serve_models >= CLI_MAX_SERVED_MODELS) {

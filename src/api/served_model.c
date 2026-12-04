@@ -11,6 +11,7 @@
 #include "kv_cache/kv_strategy.h"
 #include "kv_cache/prefix_cache.h"
 #include "kv_cache/prompt_store.h"
+#include "speculative/draft_model.h"
 #include "transformer/encoder.h"
 #include "tokenizer/tokenizer_gguf.h"
 
@@ -44,6 +45,9 @@ struct ServedModel {
     PromptStore   store;
     LoraRegistry  loras;        /* its adapters, loaded at run time from --lora-dir */
     SteerSet      steer;        /* --control-vector files at its width (n 0: none fit) */
+    DraftModel    draft;        /* its draft model (,draft= / "draft"); draft_on 0: none */
+    int           draft_on;
+    char          draft_file[256];   /* the draft's file name, for /v1/models */
     ThreadPool   *tp;
     EngineShared  sh;
     char          reg_name[MODEL_NAME_MAX + 32];   /* "model.<file>.<seq>" */
@@ -70,6 +74,7 @@ static void served_free(ServedModel *m) {
     prompt_store_free(&m->store);
     lora_registry_fini(&m->loras);   /* no request holds the model, so none holds an adapter */
     steer_set_free(&m->steer);
+    if (m->draft_on) draft_model_free(&m->draft);
     if (m->tok_ok) tokenizer_free(&m->tok);
     loaded_model_free(&m->lm);
     free(m);
@@ -81,7 +86,8 @@ static void served_free(ServedModel *m) {
  * (served_model_start), since this runs on the blocking pool. *bytes is the
  * weights' file bytes plus the KV the core may hold. NULL with why on failure.
  */
-static void *served_model_load(void *ud, const char *path, size_t *bytes, char *why, size_t why_cap) {
+static void *served_model_load(void *ud, const char *path, const char *draft, size_t *bytes,
+                               char *why, size_t why_cap) {
     ApiContext *ctx = (ApiContext *)ud;
     ServedModel *m = (ServedModel *)calloc(1, sizeof(*m));
     if (!m) { snprintf(why, why_cap, "out of memory"); return NULL; }
@@ -136,6 +142,21 @@ static void *served_model_load(void *ud, const char *path, size_t *bytes, char *
     /* Step 4: one batch core of --parallel slots on a pool of its own and a
      * device thread. */
     int slots = ctx->server_config.parallel;
+    /* Its draft model, whose token ids must be this model's (draft_model_load
+     * checks the vocabulary), at this model's context: a slot drafts whole
+     * requests, as the primary's --draft-model does. */
+    if (draft) {
+        if (draft_model_load(&m->draft, draft, cfg->vocab_size, m->lm.state->max_seq_len,
+                             ctx->tp) != TN_OK) {
+            snprintf(why, why_cap, "%s: could not load its draft model %s (a GGUF of the same "
+                     "vocabulary, %d tokens)", path, draft, cfg->vocab_size);
+            served_free(m);
+            return NULL;
+        }
+        m->draft_on = 1;
+        const char *base = strrchr(draft, '/');
+        snprintf(m->draft_file, sizeof(m->draft_file), "%s", base ? base + 1 : draft);
+    }
     int rows = ctx->server_config.parallel_batch > slots ? ctx->server_config.parallel_batch : slots;
     int threads = ctx->engine_threads > 0 ? ctx->engine_threads : ctx->tp->num_threads;
     m->tp = threadpool_create(threads);
@@ -160,9 +181,14 @@ static void *served_model_load(void *ud, const char *path, size_t *bytes, char *
             served_free(m);
             return NULL;
         }
-        /* Prompt-lookup drafts only: --draft-model is the primary's (its
-         * vocabulary checked against the primary's). */
+        /* Its own draft model when it has one (,draft=), else prompt-lookup
+         * drafts: --draft-model is the primary's. */
         o.spec_tokens = ctx->server_config.spec_tokens;
+        if (m->draft_on) {
+            o.draft_cfg = &m->draft.config;
+            o.draft_w = &m->draft.weights;
+            o.draft_mc = &m->draft.moe_config;
+        }
         m->sh.core = batch_core_create(cfg, &m->lm.weights, m->lm.state, &m->cache, &m->store, mc,
                                        &m->tok, m->tp, &o);
     }
@@ -192,6 +218,16 @@ static void *served_model_load(void *ud, const char *path, size_t *bytes, char *
     /* The KV at the bytes per position the core's KV takes (MLA, Qwen3.5 and
      * --kv-type rows each their own). */
     *bytes = m->lm.src_bytes + (size_t)kv * (size_t)kv_strategy_bytes_per_token(cfg, mc);
+    /* The draft's files and its slots' KV: what --draft-model adds for the
+     * primary. Each slot's draft KV holds at most the draft's own context
+     * (batch_core.c's draft slots) at the draft's bytes per position. */
+    if (m->draft_on) {
+        const int dseq = m->draft.config.seq_len < m->lm.state->max_seq_len
+                       ? m->draft.config.seq_len : m->lm.state->max_seq_len;
+        *bytes += src_path_bytes(draft) +
+                  (size_t)slots * (size_t)dseq *
+                  (size_t)kv_strategy_bytes_per_token(&m->draft.config, &m->draft.moe_config);
+    }
     m->bytes = *bytes;
     return m;
 }
@@ -282,9 +318,9 @@ int served_models_collect(void *ud) {
     return atomic_load(&ctx->running);
 }
 
-static size_t served_model_estimate(void *ud, const char *path) {
+static size_t served_model_estimate(void *ud, const char *path, const char *draft) {
     (void)ud;
-    return src_path_bytes(path);
+    return src_path_bytes(path) + (draft ? src_path_bytes(draft) : 0);
 }
 
 ModelLoaderOps served_model_ops(ApiContext *ctx) {
@@ -380,24 +416,29 @@ static int models_dir_path(const char *dir, const char *name, const char *file, 
     return -1;
 }
 
-int api_models_load_named(ApiContext *ctx, const char *name, const char *file, char *why, size_t why_cap) {
+int api_models_load_named(ApiContext *ctx, const char *name, const char *file, const char *draft,
+                          char *why, size_t why_cap) {
     char dummy[8];
     if (!why) { why = dummy; why_cap = sizeof(dummy); }
     if (!ctx->models_dir) {
         snprintf(why, why_cap, "loading models at run time needs --models-dir");
         return 403;
     }
-    if (!bare_file(name) || (file && !bare_file(file))) {
-        snprintf(why, why_cap, "a model name and file are bare names in --models-dir (no '/')");
+    if (!bare_file(name) || (file && !bare_file(file)) || (draft && !bare_file(draft))) {
+        snprintf(why, why_cap, "a model name, file and draft are bare names in --models-dir");
         return 400;
     }
-    char path[4096];
+    char path[4096], dpath[4096];
     if (models_dir_path(ctx->models_dir, name, file, path, sizeof(path)) != 0) {
         snprintf(why, why_cap, "no model %s in --models-dir (%s.gguf or a Hugging Face directory %s/)",
                  file ? file : name, file ? file : name, file ? file : name);
         return 404;
     }
-    int rc = model_registry_load(&ctx->models, name, path, 0, why, why_cap);
+    if (draft && models_dir_path(ctx->models_dir, draft, draft, dpath, sizeof(dpath)) != 0) {
+        snprintf(why, why_cap, "no draft model %s in --models-dir", draft);
+        return 404;
+    }
+    int rc = model_registry_load(&ctx->models, name, path, draft ? dpath : NULL, 0, why, why_cap);
     if (rc == MODEL_REG_E_TAKEN) return 0;   /* another request loaded it first */
     return rc == MODEL_REG_OK ? 0 : rc == MODEL_REG_E_BUDGET ? 409 : rc == MODEL_REG_E_NAME ? 400 : 422;
 }
@@ -423,6 +464,7 @@ static char *models_ok(const char *name) {
 char *api_models_load(ApiContext *ctx, const char *body, int *status) {
     char *name = json_field_string(body, "name");
     char *file = json_field_string(body, "path");
+    char *draft = json_field_string(body, "draft");
     int replace = 0;
     (void)json_field_bool(body, "replace", &replace);
     char why[256] = "";
@@ -433,13 +475,19 @@ char *api_models_load(ApiContext *ctx, const char *body, int *status) {
     } else if (replace) {
         /* A swap: the new model under the same name; requests holding the
          * old one finish with it (model_registry.h). */
-        char path[4096];
-        *status = !ctx->models_dir ? 403 : !bare_file(file ? file : name) ? 400 : 0;
+        char path[4096], dpath[4096];
+        *status = !ctx->models_dir ? 403
+                : !bare_file(file ? file : name) || (draft && !bare_file(draft)) ? 400 : 0;
         if (*status == 0 && models_dir_path(ctx->models_dir, name, file, path, sizeof(path)) != 0) {
             *status = 404;
             snprintf(why, sizeof(why), "no model %s in --models-dir", file ? file : name);
+        } else if (*status == 0 && draft &&
+                   models_dir_path(ctx->models_dir, draft, draft, dpath, sizeof(dpath)) != 0) {
+            *status = 404;
+            snprintf(why, sizeof(why), "no draft model %s in --models-dir", draft);
         } else if (*status == 0) {
-            int rc = model_registry_load(&ctx->models, name, path, MODEL_REG_REPLACE, why, sizeof(why));
+            int rc = model_registry_load(&ctx->models, name, path, draft ? dpath : NULL,
+                                         MODEL_REG_REPLACE, why, sizeof(why));
             *status = rc == MODEL_REG_OK ? 200 : rc == MODEL_REG_E_BUDGET ? 409 : 422;
         } else {
             snprintf(why, sizeof(why), "%s", *status == 403 ? "loading models at run time needs --models-dir"
@@ -449,13 +497,14 @@ char *api_models_load(ApiContext *ctx, const char *body, int *status) {
     } else {
         ModelEntry *had = model_registry_acquire(&ctx->models, name);
         model_registry_release(had);
-        int st = had ? 409 : api_models_load_named(ctx, name, file, why, sizeof(why));
+        int st = had ? 409 : api_models_load_named(ctx, name, file, draft, why, sizeof(why));
         if (had) snprintf(why, sizeof(why), "a model named %s is loaded (\"replace\": true swaps it)", name);
         *status = st == 0 ? 200 : st;
         out = st == 0 ? models_ok(name) : models_error(why);
     }
     free(name);
     free(file);
+    free(draft);
     return out;
 }
 
@@ -496,6 +545,9 @@ void served_models_list(ApiContext *ctx, JsonBuf *jb) {
             ModelView v = served_model_view(e);
             jb_raw(jb, ","); jb_key(jb, "context_length"); jb_int(jb, v.cfg->seq_len);
             jb_raw(jb, ","); jb_key(jb, "vocab_size"); jb_int(jb, v.cfg->vocab_size);
+            const ServedModel *sm = (const ServedModel *)model_registry_model(e);
+            jb_raw(jb, ","); jb_key(jb, "draft_model");
+            jb_str(jb, sm->draft_on ? sm->draft_file : NULL);
         }
         jb_raw(jb, "}");
         /* Its adapters, as "<model>:<adapter>" (a bare adapter name runs

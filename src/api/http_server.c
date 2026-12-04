@@ -1828,7 +1828,7 @@ static int pool_load_named(void *arg) {
         snprintf(nl->why, sizeof(nl->why), "Server is shutting down");
         return 0;
     }
-    nl->status = api_models_load_named(nl->ctx, nl->name, NULL, nl->why, sizeof(nl->why));
+    nl->status = api_models_load_named(nl->ctx, nl->name, NULL, NULL, nl->why, sizeof(nl->why));
     (void)xtc_gate_leave(nl->ctx->models_gate);
     return 0;
 }

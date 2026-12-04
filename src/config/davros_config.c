@@ -30,7 +30,7 @@ static const DavrosCfgKey g_schema[] = {
     { "control-vector",  DAVROS_CFG_LIST,   "model", "Control vector GGUF files added after their layers (scale 1)", NULL, 0, 0, 0 },
     { "control-vector-scaled", DAVROS_CFG_LIST, "model", "Control vectors as FILE:SCALE", NULL, 0, 0, 0 },
     { "lora",            DAVROS_CFG_LIST,   "model", "LoRA adapters: a path every request runs, or name=path (the server loads each; requests pick one)", NULL, 0, 0, 0 },
-    { "serve-model",     DAVROS_CFG_LIST,   "model", "Models served beside model, as name=path (a request's model field picks one)", NULL, 0, 0, 0 },
+    { "serve-model",     DAVROS_CFG_LIST,   "model", "Models served beside model, as name=path[,draft=path] (a request's model field picks one)", NULL, 0, 0, 0 },
     { "models-dir",      DAVROS_CFG_STRING, "model", "Directory of GGUF models and Hugging Face model directories loaded by name on first request and by POST /v1/models/load", NULL, 0, 0, 0 },
     { "keep-alive",      DAVROS_CFG_INT,    "model", "Seconds an idle run-time model stays loaded (0 = never unload)", NULL, 0, 100000000, 0 },
     { "models-memory-mb", DAVROS_CFG_INT,   "model", "Memory for served models together, MiB (0 = free RAM at start)", NULL, 0, 100000000, 0 },

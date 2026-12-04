@@ -258,6 +258,56 @@ spec=$(spec_text ',"speculative":true') d1=$(drafts)
     || fail "served drafts: drafts ${d0:-?} -> ${d1:-?}, plain '${plain:0:40}' spec '${spec:0:40}'"
 stop_server
 
+# 1c'. A served model's own draft model (,draft=): the file itself as its
+#     draft, so its drafts are accepted even on a prompt without repeats
+#     (where prompt lookup proposes none), and the text stays the text
+#     without drafts; /v1/models names the draft. A draft of another
+#     vocabulary (the primary, when the two differ) is refused at load.
+start_server --serve-model "second=$TMP/dir/second.gguf,draft=$TMP/dir/second.gguf" \
+    --models-dir "$TMP/dir" --metrics || exit 1
+accepted() { curl -s "$URL/metrics" | awk '/^davros_spec_accepted_total /{print $2}'; }
+# A prompt with no repeats: prompt lookup finds nothing to propose there,
+# so accepted drafts come from the draft model.
+free_text() {
+    curl -s "$URL/v1/completions" -H "Content-Type: application/json" -d "{\"model\":\"second\",
+        \"prompt\":\"Write a short note about the sea.\",\"max_tokens\":24,
+        \"temperature\":0$1}" | $PY -c 'import json,sys
+print(json.load(sys.stdin)["choices"][0]["text"])'
+}
+plain=$(free_text ',"speculative":false') a0=$(accepted)
+dspec=$(free_text ',"speculative":true') a1=$(accepted)
+served() {   # field: the "second" entry's field in /v1/models
+    curl -s "$URL/v1/models" | $PY -c 'import json,sys
+print([m.get(sys.argv[1]) for m in json.load(sys.stdin)["data"] if m["id"] == "second"][0])' "$1"
+}
+dname=$(served draft_model)
+[ -n "$dspec" ] && [ "$dspec" = "$plain" ] && [ "${a1:-0}" -gt "${a0:-0}" ] &&
+    [ "$dname" = second.gguf ] \
+    && pass "a served model drafts with its own draft model ($((a1 - a0)) accepted), same text" \
+    || fail "served draft model: accepted ${a0:-?} -> ${a1:-?}, draft '$dname', '${dspec:0:40}'"
+# The draft's charge in --models-memory-mb: with the model as its own draft,
+# the bytes double (its file again, and its own KV again: a Qwen3 draft
+# counted at dim / n_heads was half its KV, review w8-api8c-2 F4).
+curl -s -o /dev/null -X POST "$URL/v1/models/load" -d '{"name":"alone","path":"second.gguf"}'
+read -r dbytes abytes <<<"$(curl -s "$URL/v1/models" | $PY -c 'import json,sys
+d = {m["id"]: m.get("bytes") for m in json.load(sys.stdin)["data"]}
+print(d.get("second"), d.get("alone"))')"
+[ "$abytes" != None ] && [ "$dbytes" = $((2 * abytes)) ] \
+    && pass "its draft is charged its file and its own KV ($dbytes = 2 * $abytes)" \
+    || fail "draft charge: with the draft $dbytes, alone $abytes"
+pvocab=$(curl -s "$URL/v1/config" | $PY -c 'import json,sys
+print(json.load(sys.stdin)["model"]["vocab_size"])')
+if [ "$pvocab" != "$(served vocab_size)" ]; then
+    code=$(curl -s -o "$TMP/dload.json" -w '%{http_code}' -X POST "$URL/v1/models/load" \
+           -d '{"name":"d2","path":"second.gguf","draft":"first.gguf"}')
+    [ "$code" = 422 ] && grep -q 'draft model' "$TMP/dload.json" \
+        && pass "a draft of another vocabulary is refused at load (422)" \
+        || fail "draft of another vocabulary: $code $(head -c 200 "$TMP/dload.json")"
+else
+    skip "a draft of another vocabulary: both models have the same vocabulary"
+fi
+stop_server
+
 # 1d. Whole-engine requests on a served model run on its own slot 0:
 #     best_of 2 picks between two of its texts, and echo with logprobs
 #     scores its prompt with its own tokenizer; the greedy best_of text is

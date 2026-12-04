@@ -38,8 +38,9 @@
  *
  * Limits, each refused with a clear message: the model must be one the
  * batch core serves (batch_core_supported) and runs on the CPU, with
- * --parallel 2 or more; requests to it run without images or a draft
- * model. best_of, mcts and echo with logprobs run exclusive on
+ * --parallel 2 or more; requests to it run without images, and its draft
+ * model is the one ,draft= or "draft" named (not --draft-model, the
+ * primary's). best_of, mcts and echo with logprobs run exclusive on
  * its slot 0 (run_exclusive reads the model from the job's engine);
  * prompt-lookup drafts (--spec ngram, "speculative") run on its core.
  */
@@ -86,15 +87,18 @@ LoraRegistry *served_model_loras(ApiContext *ctx, const char *name, ModelEntry *
 int served_model_start(ApiContext *ctx, const ModelEntry *e);
 
 /* Loads DIR/<name>.gguf (--models-dir) under name, or path when given
- * (POST /v1/models/load: a bare file name in DIR). Blocking: call it on
- * the blocking pool. Returns 0 (loaded, or loaded already), or an HTTP
- * status with why: 403 without --models-dir, 400 for a bad name or file,
- * 404 for a missing file, 409 for a name that is loaded or a model that
- * does not fit the memory budget, 422 for a file the server cannot run. */
-int api_models_load_named(ApiContext *ctx, const char *name, const char *file, char *why, size_t why_cap);
+ * (POST /v1/models/load: a bare file name in DIR), with the draft model
+ * draft (a bare file name in DIR; NULL: none). Blocking: call it on the
+ * blocking pool. Returns 0 (loaded, or loaded already), or an HTTP status
+ * with why: 403 without --models-dir, 400 for a bad name or file, 404 for a
+ * missing file, 409 for a name that is loaded or a model that does not fit
+ * the memory budget, 422 for a file the server cannot run (or a draft of
+ * another vocabulary). */
+int api_models_load_named(ApiContext *ctx, const char *name, const char *file, const char *draft,
+                          char *why, size_t why_cap);
 
 /* The endpoints, as heap JSON bodies (caller frees) with *status set:
- * POST /v1/models/load {"name", "path"?, "replace"?} and
+ * POST /v1/models/load {"name", "path"?, "draft"?, "replace"?} and
  * POST /v1/models/unload {"name"}. Load runs on the blocking pool. */
 char *api_models_load(ApiContext *ctx, const char *body, int *status);
 char *api_models_unload(ApiContext *ctx, const char *body, int *status);
