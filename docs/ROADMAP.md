@@ -937,7 +937,10 @@ and a placement planner decides which device runs which layers and which rows.
      Q4_K_M 512-row step 399.9 to 370.6 ms on the RTX, 6 rounds, Q8_0 unchanged; a barrier audit
      (`tests/vk_barrier_audit.sh`) leaves out each `vk_barrier()` in turn and finds 28 of 34
      caught by a test on a T4, the rest named in its
-     [report](reports/vk-barrier-audit-2026-12-02.md));
+     [report](reports/vk-barrier-audit-2026-12-02.md); 2026-12-04: the Q4_K prompt tile shape picked
+     by timing it on GPU timestamps at load, and its scales applied per element on NVIDIA's
+     accumulator layout: T4 SmolLM2-1.7B Q4_K_M 512-row step 180.6 to 160.7 ms, Mistral-7B 687.8
+     to 642.6);
    - TTFT under load (the 3.6 step budget); (F16 KV is the default since 2026-11-30, `--kv-type`
      picks f32 or i8;) (attention that splits long contexts done
      2026-12-02: decode's attn_gqa and the prompt rows' attn_rows split a context of 1,024+
@@ -947,7 +950,9 @@ and a placement planner decides which device runs which layers and which rows.
    - every other GGUF quant natively; QK-norm, sliding windows; (ternary I2_S done 2026-12-03:
      BitNet b1.58 2B4T's projections at 2 bits on the device, RTX decode 94 tok/s at 1 sequence
      and 678 at 16; a ternary output head of its own stays on the CPU);
-     MoE with expert gather; the paged KV of 3.3 (YaRN done 2026-12-02: rope.comp computes
+     MoE with expert gather (a mat-vec for decode-sized MoE steps done 2026-12-04: one-sequence
+     decode -45% TinyMixtral and -51% Qwen3-0.9B-A0.6B on the RTX, prompt steps unchanged); the
+     paged KV of 3.3 (YaRN done 2026-12-02: rope.comp computes
      rope.c's ramp and amplitude, relative L2 4.6e-6 against the CPU; LongRoPE and partial RoPE
      still refused);
    - the CLI and REPL on the GPU (they refuse `--device` today);
