@@ -219,6 +219,17 @@ measurement reruns only the layers from the tensor's own. The run prints
 the KL floor (the KL of a rerun with nothing quantized; it is 0 to rounding
 on the CPU) and its progress.
 
+On a MoE model the routing is fixed, as LookAtMyQuant's `--fix-routing`
+does: a reference pass with nothing quantized records every position's
+chosen experts in every layer, and each measurement pass runs those
+experts again. Only the choice is fixed: the experts' weights come from
+that pass's own router logits, normalized as the model does, so a tensor
+that moves a router still pays for the changed mix. Without it, a tensor
+upstream of a router would also be charged for the experts the router
+then switches to, which is not its own error. The progress line says what
+share of the experts each item's passes would have chosen differently
+(`routing fixed: 6.64% of picks would differ`).
+
 The result is a measurement file in LookAtMyQuant's record format
 (`davros-sens-<source>-<codes>-<imatrix>-<text>-<chunks>x<ctx>-m<version>.json`,
 the text by its content) next to the source (inside a Hugging Face

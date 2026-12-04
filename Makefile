@@ -862,6 +862,9 @@ run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS) $(if $(filter 1,$(VULKAN)),$(VK_M
 	@echo "=== Running tests ==="
 	@for t in $(TEST_BINS); do echo "--- $$t ---"; \
 	    LSAN_OPTIONS="suppressions=$(CURDIR)/tests/lsan.supp:$$LSAN_OPTIONS" $$t || exit 1; done
+	@echo "--- build/tests/test_fit_measure (DAVROS_MOE_FUSED=0: the per-row MoE fallback) ---"; \
+	    DAVROS_MOE_FUSED=0 LSAN_OPTIONS="suppressions=$(CURDIR)/tests/lsan.supp:$$LSAN_OPTIONS" \
+	    build/tests/test_fit_measure || exit 1
 	@echo "--- tools/test_eval_sets.py ---"; python3 tools/test_eval_sets.py
 	@echo "=== All tests passed ==="
 

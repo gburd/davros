@@ -773,11 +773,16 @@ static int save_partial(const FitMeasureSet *set, double floor, void *user) {
 }
 
 static void measure_progress(int done, int total, const char *item, double seconds, double floor,
-                             void *user) {
+                             double differ, void *user) {
     (void)user;
     const double left = done > 0 ? seconds / done * (total - done) : 0;
     if (done == 1) printf("[fit-measure] KL floor (nothing quantized): %.3g\n", floor);
-    printf("[fit-measure] %d/%d %s (%.0f s, about %.0f s left)\n", done, total, item, seconds, left);
+    char routed[64] = "";
+    if (differ >= 0)
+        snprintf(routed, sizeof(routed), ", routing fixed: %.2f%% of picks would differ",
+                 100.0 * differ);
+    printf("[fit-measure] %d/%d %s (%.0f s, about %.0f s left%s)\n", done, total, item, seconds,
+           left, routed);
     fflush(stdout);
 }
 

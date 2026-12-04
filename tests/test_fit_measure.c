@@ -53,6 +53,14 @@ static double rec(const FitMeasureSet *s, const char *name, int type) {
 }
 
 static int g_saves;
+
+/* The last progress call's share of would-differ picks. */
+static double g_differ;
+static void note_differ(int done, int total, const char *item, double seconds, double floor,
+                        double differ, void *user) {
+    (void)done; (void)total; (void)item; (void)seconds; (void)floor; (void)user;
+    g_differ = differ;
+}
 static int count_save(const FitMeasureSet *set, double floor, void *user) {
     (void)set;
     *(double *)user = floor;
@@ -303,6 +311,37 @@ static void test_measure_moe(void) {
     printf("  gate+up experts Q2_K %.4g Q8_0 %.4g; down experts Q2_K %.4g Q8_0 %.4g\n", g2, g8,
            d2, d8);
     TEST_ASSERT(g2 > g8 && g8 > 0 && d2 > d8 && d8 > 0, "the experts' KL falls as the type widens");
+    /* Fixed routing (ROADMAP 5.17, LookAtMyQuant's FixedRouting): layer 1's
+     * router sits after layer 0's experts, so quantizing them to Q2_K moves
+     * some of its picks; the measurement runs the reference's experts with
+     * this pass's weights and reports the share that would have differed.
+     * The same measurement with the router left free gives another KL. */
+    FitItems g0;
+    memset(&g0, 0, sizeof(g0));
+    FitItem gi = it.items[0];
+    gi.n_opt = 1;
+    gi.type[0] = GGUF_TYPE_Q2_K;
+    g0.items = &gi;
+    g0.n = 1;
+    FitMeasureSet fixed;
+    memset(&fixed, 0, sizeof(fixed));
+    g_differ = -2;
+    TEST_ASSERT(fit_measure_run(&src, &g0, &fixed, NULL, note_differ, NULL, tp) == TN_OK,
+                "measured with fixed routing");
+    const double gf = rec(&fixed, "blk.0.ffn_gate_exps.weight", GGUF_TYPE_Q2_K);
+    char msg[160];
+    snprintf(msg, sizeof(msg), "routing fixed: %.2f%% of later picks would differ (Q2_K gate+up)",
+             100.0 * g_differ);
+    TEST_ASSERT(g_differ > 0 && g_differ < 1, msg);
+    printf("  fixed routing: gate+up Q2_K KL %.6g, %.4f of picks would differ\n", gf, g_differ);
+    /* The KL with the reference's experts. With a replay that ignores the
+     * kept ids (the experts follow the quantized router) this fixture gives
+     * 4.0599; with them, 3.7305. Both runs are deterministic on the CPU;
+     * the bound sits well inside the gap. */
+    snprintf(msg, sizeof(msg), "the gate+up Q2_K KL with fixed routing is 3.7305 (%.6g)", gf);
+    TEST_ASSERT(fabs(gf - 3.7305) < 0.05, msg);
+    TEST_ASSERT(gf == g2, "a rerun with fixed routing gives the same KL");
+    fit_measure_set_free(&fixed);
     TEST_ASSERT(M.weights.moe_w1[0][1] == w1 && M.weights.moe_w3[0][1] == w3 &&
                     M.weights.expert_w13_quant_per_layer[0] == t13,
                 "the experts' pointers and type are restored");

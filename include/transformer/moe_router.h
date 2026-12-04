@@ -63,6 +63,41 @@ void moe_router_forward_opts(float       *expert_scores,
 void moe_router_select(float *expert_scores, int *selected_experts, float *selected_scores,
                        int num_experts, int top_k, const MoERouterOpts *opts);
 
+/*
+ * Fixed routing (2026-12-04, ROADMAP 5.17's routing-fixed measurement, as
+ * LookAtMyQuant's FixedRouting): a measurement records each row's top-k
+ * expert ids in a reference pass, then, in a pass with one tensor
+ * quantized, makes every row choose those experts again. Only the choice
+ * is fixed: the weights still come from that pass's own router logits,
+ * gathered at the kept ids and normalized as the model does, so a
+ * tensor's effect on the mix among the chosen experts stays in its cost.
+ * REPLAY also counts, per row, the experts this pass's own router would
+ * have chosen that the kept set lacks (LookAtMyQuant's same_choices, from
+ * the same pass instead of a separate free one). The context is per
+ * thread, set by --fit-measure around its own passes only; every other
+ * path sees none.
+ */
+enum { MOE_ROUTE_FREE = 0, MOE_ROUTE_RECORD, MOE_ROUTE_REPLAY };
+typedef struct {
+    int mode;            /* MOE_ROUTE_* */
+    int top_k;
+    int *ids;            /* [n_slots][top_k]: kept ids, slot = layer * rows_total + row */
+    long long rows_total;
+    long long n_slots;
+    long long row0;      /* the measurement's row of the current batch's first row */
+    int layer;           /* the current layer (moe_route_fix_layer) */
+    long long row;       /* the next row's index within the layer */
+    long long differ, chosen;   /* REPLAY: would-be picks not in the kept set, and all picks */
+} MoERouteFix;
+
+/* The calling thread's context (NULL: free routing). A pass calls
+ * moe_route_fix_layer() once per layer before that layer's per-row
+ * moe_router_select() calls (the rows path, or ffn.c's per-row fallback),
+ * which then take rows row0, row0 + 1, ... of that layer. */
+void moe_route_fix_set(MoERouteFix *f);
+MoERouteFix *moe_route_fix_get(void);
+void moe_route_fix_layer(int layer);
+
 void moe_router_forward(float       *expert_scores,
                         int         *selected_experts,
                         float       *selected_scores,

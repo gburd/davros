@@ -48,7 +48,7 @@
  * ones stop matching.  It is not FIT_QUANT_VERSION, which also moves with
  * the planner and the floors: a measurement takes hours, and a planner
  * change leaves it valid. */
-#define FIT_MEASURE_VERSION 1
+#define FIT_MEASURE_VERSION 2   /* 2: MoE measurements with fixed routing (2026-12-04) */
 
 /* The model to measure, as loaded from its source (BF16/F16/F32), and the
  * calibration text.  Borrowed. */
@@ -101,10 +101,13 @@ int fit_measure_load(FitMeasureSet *out, const char *path);
 int fit_measure_save(const FitMeasureSet *s, const char *path, const char *model,
                      const FitMeasureSource *src, double floor);
 
-/* Progress after each item: done of total items, seconds so far, and the
- * floor (see fit_measure_save). */
+/* Progress after each item: done of total items, seconds so far, the
+ * floor (see fit_measure_save), and for a MoE model the largest share, over
+ * the item's options, of experts the quantized pass's routers would have
+ * chosen that the reference pass did not (they ran the reference's: the
+ * routing is fixed); -1 for a dense model. */
 typedef void (*FitMeasureProgress)(int done, int total, const char *item, double seconds,
-                                   double floor, void *user);
+                                   double floor, double differ, void *user);
 
 /* Measures every option of every item of it that has no record in *set yet
  * (measurable items only: see the header comment and fit_measure_item_ok;

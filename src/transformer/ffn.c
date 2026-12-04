@@ -1,5 +1,6 @@
 #include "transformer/ffn.h"
 #include "transformer/moe_ffn.h"
+#include "transformer/moe_router.h"
 #include "math/parallel_matmul.h"
 #include "math/simd_dispatch.h"
 #include "math/batched_matmul.h"
@@ -82,7 +83,10 @@ TernaryError ffn_forward(RunState *s, const TransformerWeights *w,
     /* Phase 17: Route MoE layers to their specialist handler.
      * Dense layers (and all BitNet/Llama models) fall through to the
      * standard SwiGLU path below — zero overhead for dense models. */
-    if (moe_layer_is_moe(mc, layer)) return moe_ffn_forward(s, w, cfg, mc, layer, tp);
+    if (moe_layer_is_moe(mc, layer)) {
+        moe_route_fix_layer(layer);   /* one row: row0 (--fit-measure only) */
+        return moe_ffn_forward(s, w, cfg, mc, layer, tp);
+    }
 
     int dim        = cfg->dim;
     int hidden_dim = w->ffn_dim ? w->ffn_dim[layer] : cfg->hidden_dim;   /* Gemma 4 */
@@ -204,6 +208,9 @@ TernaryError ffn_forward_batch(RunState *s, SpecBatchScratch *sb,
 
     if (moe_layer_is_moe(mc, layer)) {
         if (moe_ffn_forward_rows(sb, n_tokens, w, cfg, mc, layer, tp) == 0) return TN_OK;
+        /* The per-row fallback: rows row0, row0 + 1, ... of the layer for
+         * --fit-measure's fixed routing, so the reset is once, here. */
+        moe_route_fix_layer(layer);
         for (int k = 0; k < n_tokens; k++) {
             memcpy(s->x, sb->x + (size_t)k * dim, (size_t)dim * sizeof(float));
             TernaryError e = moe_ffn_forward(s, w, cfg, mc, layer, tp);

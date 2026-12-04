@@ -242,7 +242,11 @@ static void stream_acquire(const TransformerWeights *w, const Config *cfg, const
         tn_matmul_f32_batch(logits, xb, (const float *)w->moe_gate_w[layer + 1], cfg->dim, ne, 1,
                             tp);
         const MoERouterOpts ro = layer_router_opts(w, mc, layer + 1);
+        /* A guess, not a row: it must not take a fixed-routing row. */
+        MoERouteFix *fix = moe_route_fix_get();
+        moe_route_fix_set(NULL);
         moe_router_select(logits, guess, wsel, ne, k, &ro);
+        moe_route_fix_set(fix);
         expert_cache_prefetch(c, layer + 1, guess, k);
     }
     expert_cache_wait(c, layer, picks, n, refs);
@@ -459,6 +463,7 @@ int moe_ffn_forward_rows_partial(SpecBatchScratch *sb, int n_rows, const Transfo
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     tn_matmul_f32_batch(logits, sb->xb, (const float *)w->moe_gate_w[layer], dim, ne, n_rows, tp);
     const MoERouterOpts ropts = layer_router_opts(w, mc, layer);
+    moe_route_fix_layer(layer);   /* --fit-measure's fixed routing; no-op otherwise */
     memset(used, 0, (size_t)ne);
     for (int k = 0; k < n_rows; k++) {
         int *pk = pick + (size_t)k * n_pick;

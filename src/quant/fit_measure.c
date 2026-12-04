@@ -19,6 +19,7 @@
 #include "sampling/logprob.h"
 #include "speculative/spec_scratch.h"
 #include "transformer/forward.h"
+#include "transformer/moe_router.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -263,9 +264,14 @@ typedef struct {
     int pass_row0;     /* the pass's first position, for the row tasks */
     SpecBatchScratch sb;
     float *logits;     /* [FM_ROWS * vocab] */
+    /* MoE models: the reference pass's expert ids per (layer, position),
+     * replayed in every quantized pass (fixed routing, moe_router.h), and
+     * the pass's would-be picks counted against them (WATCH). */
+    MoERouteFix fix;
 } FmRun;
 
 static void run_free(FmRun *r, int n_layers) {
+    free(r->fix.ids);
     for (int l = 0; r->x_in && l < n_layers; l++) free(r->x_in[l]);
     free(r->x_in);
     free(r->p);
@@ -293,6 +299,7 @@ static TernaryError run_rows(FmRun *r, int c, int j0, int m, int l0, int keep, T
         st[k] = s->s;
     }
     const size_t at = ((size_t)c * s->n_ctx + (size_t)j0) * (size_t)dim;
+    r->fix.row0 = (long long)c * s->n_ctx + j0;
     TernaryError e = TN_OK;
     if (keep) {
         for (int l = 0; l < L && e == TN_OK; l++) {
@@ -408,7 +415,22 @@ static TernaryError run_init(FmRun *r, const FitMeasureSource *s, ThreadPool *tp
     }
     if (spec_batch_scratch_alloc(&r->sb, cfg, FM_ROWS) != TN_OK) return TN_ERR_OOM;
     run_state_kv_reserve(s->s, cfg, s->n_ctx);
+    /* MoE: the reference pass records each position's experts. The passes
+     * run on this thread (the router selects per row on the caller's
+     * thread), so a thread-local context reaches them. */
+    if (s->mc && s->mc->is_moe) {
+        MoERouteFix *f = &r->fix;
+        f->top_k = s->mc->num_experts_per_tok;
+        f->rows_total = r->n_pos;
+        f->n_slots = (long long)L * r->n_pos;
+        f->ids = malloc(sizeof(int) * (size_t)f->n_slots * (size_t)f->top_k);
+        if (!f->ids) return TN_ERR_OOM;
+        for (long long i = 0; i < f->n_slots * f->top_k; i++) f->ids[i] = -1;
+        f->mode = MOE_ROUTE_RECORD;
+        moe_route_fix_set(f);
+    }
     e = run_all(r, 0, 1, tp, NULL);
+    r->fix.mode = MOE_ROUTE_REPLAY;
     if (e != TN_OK) return e;
     /* The floor: the whole model again with nothing quantized.  0 when the
      * forward pass gives the same bits a second time (it does on the CPU);
@@ -618,7 +640,7 @@ static int find_src(const SrcModel *m, const char *name, SrcTensor *t, size_t *i
  * back.  For a gate item that carries its layer's up tensor (FitItem.also),
  * both at once, as the plan gives them.  *kl the mean KL. */
 static TernaryError measure_option(FmRun *r, const FitItem *x, int type, ThreadPool *tp,
-                                   double *kl) {
+                                   double *kl, double *differ) {
     const FitMeasureSource *s = r->src;
     const int ne = s->mc && s->mc->is_moe ? s->mc->num_experts : 0;
     const char *names[2] = { x->name, x->also };
@@ -646,8 +668,12 @@ static TernaryError measure_option(FmRun *r, const FitItem *x, int type, ThreadP
         }
         layer = sl[n].layer;
     }
+    r->fix.differ = r->fix.chosen = 0;
     if (e == TN_OK) e = run_all(r, layer, 0, tp, kl);
     if (e == TN_OK) *kl = *kl > r->floor ? *kl - r->floor : 0;
+    /* MoE: the share of the experts this pass's routers would have chosen
+     * that the reference did not (they ran the reference's instead). */
+    *differ = r->fix.chosen ? (double)r->fix.differ / (double)r->fix.chosen : -1;
     for (int k = n - 1; k >= 0; k--) {
         swap_back(&sl[k], &sv[k], ne);
         quant_free(&q[k]);
@@ -669,18 +695,22 @@ TernaryError fit_measure_run(const FitMeasureSource *src, const FitItems *it, Fi
     for (int i = 0; e == TN_OK && i < it->n; i++) {
         const FitItem *x = &it->items[i];
         if (!item_measured(it, x) || set_has_item(set, x->name)) continue;
-        double kl[FIT_MAX_OPTIONS];
+        double kl[FIT_MAX_OPTIONS], differ = -1;
         for (int o = 0; e == TN_OK && o < x->n_opt; o++) {
             kl[o] = 0;
-            if (x->type[o] != GGUF_TYPE_F16) e = measure_option(&r, x, x->type[o], tp, &kl[o]);
+            double d = -1;
+            if (x->type[o] != GGUF_TYPE_F16) e = measure_option(&r, x, x->type[o], tp, &kl[o], &d);
+            if (d > differ) differ = d;
         }
         for (int o = 0; e == TN_OK && o < x->n_opt; o++)
             if (set_add(set, x->name, x->type[o], kl[o]) != 0) e = TN_ERR_OOM;
         if (e == TN_OK && save && save(set, r.floor, user) != 0) e = TN_ERR_DB_WRITE;
         done++;
         if (e == TN_OK && progress)
-            progress(done, total, x->name, (double)xtc_clock_mono() / 1e9 - t0, r.floor, user);
+            progress(done, total, x->name, (double)xtc_clock_mono() / 1e9 - t0, r.floor, differ,
+                     user);
     }
+    moe_route_fix_set(NULL);
     run_free(&r, src->cfg->n_layers);
     return e;
 }

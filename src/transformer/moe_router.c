@@ -164,6 +164,42 @@ static void sparsemixer_select(const float *logits, int n, int *sel, float *w) {
     }
 }
 
+static TN_THREAD_LOCAL MoERouteFix *s_fix;
+
+void moe_route_fix_set(MoERouteFix *f) { s_fix = f; }
+MoERouteFix *moe_route_fix_get(void) { return s_fix; }
+void moe_route_fix_layer(int layer) {
+    if (!s_fix) return;
+    s_fix->layer = layer;
+    s_fix->row = s_fix->row0;
+}
+
+/* The top-k choice under the thread's fixed-routing context: free,
+ * recorded (RECORD), or the kept ids with the free choice counted against
+ * them (REPLAY). The slot is the context's (layer, row); each call takes
+ * the next row. */
+static void route_choose(const float *scores, int num_experts, int top_k, int *selected) {
+    MoERouteFix *f = s_fix;
+    const long long slot = f ? (long long)f->layer * f->rows_total + f->row : -1;
+    const int fixed = f && f->mode != MOE_ROUTE_FREE && f->top_k == top_k && f->row >= 0 &&
+                      f->row < f->rows_total && slot >= 0 && slot < f->n_slots;
+    if (f) f->row++;
+    int *kept = fixed ? f->ids + slot * top_k : NULL;
+    top_k_select(scores, num_experts, top_k, selected);
+    if (!fixed) return;
+    if (f->mode == MOE_ROUTE_RECORD) {
+        memcpy(kept, selected, (size_t)top_k * sizeof(int));
+        return;
+    }
+    for (int i = 0; i < top_k; i++) {
+        int in = 0;
+        for (int j = 0; j < top_k; j++) in |= selected[i] == kept[j];
+        f->differ += !in;
+    }
+    f->chosen += top_k;
+    memcpy(selected, kept, (size_t)top_k * sizeof(int));
+}
+
 void moe_router_select(float *expert_scores, int *selected_experts, float *selected_scores,
                        int num_experts, int top_k, const MoERouterOpts *opts) {
     const int gating = (opts && opts->gating_func) ? opts->gating_func : MOE_GATING_SOFTMAX;
@@ -190,14 +226,14 @@ void moe_router_select(float *expert_scores, int *selected_experts, float *selec
      * selection bias (llama.cpp build_moe_ffn's selection_probs), within
      * the best expert groups when the model has groups. */
     const int grouped = opts && opts->n_groups > 1;
-    if ((opts && opts->sel_bias) || grouped) {
+    if (((opts && opts->sel_bias) || grouped) && num_experts > 0) {
         float biased[MOE_MAX_EXPERTS];
         for (int e = 0; e < num_experts; e++)
             biased[e] = expert_scores[e] + (opts->sel_bias ? opts->sel_bias[e] : 0.0f);
         if (grouped) mask_expert_groups(biased, num_experts, opts->n_groups, opts->n_group_used);
-        top_k_select(biased, num_experts, top_k, selected_experts);
+        route_choose(biased, num_experts, top_k, selected_experts);
     } else {
-        top_k_select(expert_scores, num_experts, top_k, selected_experts);
+        route_choose(expert_scores, num_experts, top_k, selected_experts);
     }
 
     /* Step 4: Copy softmax scores for selected experts (no renormalisation —
