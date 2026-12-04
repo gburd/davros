@@ -4,6 +4,35 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-04. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-04: a cancelled Vulkan step fails instead of returning unwritten logits (wip/w8-vk8-fence, row 5-131)
+
+- What: `vk_submit_async()` keeps a copy of the step's exported sync_file, and
+  `vk_submit_collect()` reads its status (`SYNC_IOC_FILE_INFO`) through `fence_failed()`: a
+  negative status fails the step, so `vk_model_forward_end()` returns -1 and the engine logs
+  "the device step failed". `vk_test_fail_next_wait()` also covers sync_file contexts, and
+  test_vk_model part 11b checks a failed sync_file step fails at end and the next step runs.
+- Why: row 5-131's Gemma 3 1B Q8_0 "KL 9.85" on arnold's UHD 630 was not a shader error. With
+  integer dots forced (the test forces them; the UHD 630 does not report them accelerated) the
+  24-row step took 14.5 s of GPU time when it completed, more on a busier host; i915 cancels a request after 20 s (CONFIG_DRM_I915_REQUEST_TIMEOUT) and resets rcs0, and
+  the cancelled fence's sync_file still polls readable. davros took that as success and read
+  all-zero logits. Each bad run matches a "Fence expiration time out" / "GPU HANG" line in the
+  kernel log; the tile change only shortened the step under the limit (bits are identical at
+  both tiles when no reset happens).
+- Reach: every sync_file consumer (the gpu-fence waiter, batch_core's earlier parts,
+  `dv_parts_begin`, isolate's child, the placement probes, `vk_model_forward`) ends in
+  `ops->end`, which reaches `vk_submit_collect`. `DAVROS_TEST_VK_FAIL_FILE` fails the first
+  collect that finds the file (it removes it), on either wait path; tests/e2e_gpu_step_fail.sh
+  uses it for the 500, the SSE error event, the log line and the next request's 200. The wait offload and CUDA (`collect()` on
+  `cudaEventSynchronize`) already failed such a step. A failed step ends its requests with
+  `GEN_FINISH_ERROR`: a 500 "Generation failed on the server", not a retryable 503 and no
+  engine restart (as for a CUDA error or a dead remote worker; e2e_remote_layers checks that 500).
+- Not done: FreeBSD's sync_file (kqueue) is read without its status (no sync_file ioctl
+  header there, no FreeBSD GPU host to test). The `vkWaitForFences` paths (no SYNC_FD export,
+  `DAVROS_VK_FENCE_WAITER`, `vk_wait_spin`, uploads) see a cancel only when it reset the
+  context (`VK_ERROR_DEVICE_LOST`); a cancel without a reset waits as `VK_SUCCESS` on ANV
+  (vkhang probe, arnold, 2026-12-04), and Vulkan offers no status to read there. After a reset
+  ANV leaves the device lost, so every later step fails until the server restarts; a retryable
+  503 and device recovery are a separate row.
 ### 2026-12-04: device encoders give a coalesced request its bits alone (wip/w8-vk8-encfix, row 3-54)
 
 - What: `include/backend/enc_blocks.h`'s `dv_enc_blocks()` cuts a device encoder step's

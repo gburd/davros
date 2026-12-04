@@ -181,11 +181,13 @@ int  vk_submit_async(VkCtx *c, int *fence_fd);
  * left running on a wait-offload context: 0 done, 1 not yet, -1 the fence
  * wait failed (device lost). A DvWaitFn (backend/backend.h). */
 int  vk_fence_wait(VkCtx *c, int64_t timeout_ns);
-/* Returns 0, or -1 when the step's fence wait failed (device lost): its
- * outputs are not valid. */
+/* Returns 0, or -1 when the step's fence wait failed (device lost) or its
+ * sync_file signalled with an error (the kernel cancelled it): its outputs
+ * are not valid. */
 int  vk_submit_collect(VkCtx *c);
-/* Tests: the next fence wait of a wait-offload context reports failure
- * (no-op on others). */
+/* Tests: the next fence wait of a wait-offload context reports failure,
+ * or on a sync_file context the next collect (as a fence that signalled
+ * with an error does); a no-op on others. */
 void vk_test_fail_next_wait(VkCtx *c);
 
 /* DAVROS_VK_PROFILE=1 at vk_open: every dispatch is timed with GPU

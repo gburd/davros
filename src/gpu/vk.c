@@ -16,6 +16,11 @@
 #else
 #include <unistd.h>
 #endif
+#if defined(__linux__)
+#include <fcntl.h>
+#include <linux/sync_file.h>
+#include <sys/ioctl.h>
+#endif
 
 #define VK_PROF_MAX 4096
 #define VK_CMD_CACHE 16
@@ -80,6 +85,15 @@ struct VkCtx {
      * fiber on it: xtc_accel_wait_fence). */
     int              fence_fd_ok;
     PFN_vkGetFenceFdKHR get_fence_fd;
+    /* A copy of the submitted step's sync_file (-1: none), so collect can
+     * read how its fence signalled: a step the kernel cancelled (i915's
+     * request watchdog, a GPU reset) signals with an error, and polling
+     * the caller's copy readable cannot tell that from success. */
+    int              fence_dup;
+    /* DAVROS_TEST_VK_FAIL_FILE (tests/e2e_gpu_step_fail.sh), NULL: none.
+     * The first vk_submit_collect that finds this file removes it and
+     * fails, as a step whose fence signalled with an error does. */
+    char            *test_fail_file;
     /* Without SYNC_FD export (NVIDIA's datacenter driver on an L4 offers
      * OPAQUE_FD only, which is not pollable; 2026-11-20) the host waits on
      * the fence off the device thread (vk_fence_wait, through DvHost.
@@ -88,7 +102,7 @@ struct VkCtx {
     int              wait_offload;
     int              wait_armed;    /* a submitted step's fence is the host's to wait on */
     int              wfailed;       /* its wait failed (device lost): collect fails the step */
-    int              wfail_next;    /* vk_test_fail_next_wait: report the next wait as failed */
+    int              wfail_next;    /* the next wait or collect fails (tests; no sync_file copy) */
     VkPhysicalDeviceMemoryProperties mem;
     VkPhysicalDeviceProperties props;
     uint32_t         subgroup;
@@ -300,6 +314,7 @@ static void warn_runtime_pm(VkCtx *c) {
 VkCtx *vk_open(int index, char *err, size_t err_cap) {
     VkCtx *c = (VkCtx *)calloc(1, sizeof(*c));
     if (!c) return NULL;
+    c->fence_dup = -1;
     VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "davros", 1, "davros", 1, VK_API_VERSION_1_2 };
     VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, 0, NULL };
     VkResult r = vkCreateInstance(&ici, NULL, &c->inst);
@@ -542,6 +557,11 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
         if (c->bar_skip) strcpy(c->bar_skip, bs);
     }
 #endif
+    const char *tf = getenv("DAVROS_TEST_VK_FAIL_FILE");
+    if (tf && tf[0]) {
+        c->test_fail_file = (char *)malloc(strlen(tf) + 1);
+        if (c->test_fail_file) strcpy(c->test_fail_file, tf);
+    }
     const char *cc = getenv("DAVROS_VK_CMD_CACHE");
     c->cache_off = cc && cc[0] == '0';
     for (int i = 0; i < VK_CMD_CACHE; i++) vkAllocateCommandBuffers(c->dev, &cai, &c->cache[i].cmd);
@@ -578,9 +598,13 @@ void vk_close(VkCtx *c) {
         fprintf(stderr, "[vk] barrier audit: %lu barrier(s) left out (DAVROS_VK_BARRIER_SKIP=%s)\n",
                 c->bar_skipped, c->bar_skip);
     free(c->bar_skip);
+    free(c->test_fail_file);
     if (c->dev) vkDeviceWaitIdle(c->dev);
     if (c->staging) vk_buf_free(c, c->staging);
     if (c->fence) vkDestroyFence(c->dev, c->fence, NULL);
+#if !defined(_WIN32)
+    if (c->fence_dup >= 0) close(c->fence_dup);
+#endif
     if (c->xsem) vkDestroySemaphore(c->dev, c->xsem, NULL);
     if (c->xpool) vkDestroyCommandPool(c->dev, c->xpool, NULL);
     if (c->qp) vkDestroyQueryPool(c->dev, c->qp, NULL);
@@ -1042,11 +1066,39 @@ int vk_submit_async(VkCtx *c, int *fence_fd) {
     }
     *fence_fd = fd;
     if (fd < 0) collect_profile(c);
+#if defined(__linux__)
+    else if ((c->fence_dup = fcntl(fd, F_DUPFD_CLOEXEC, 0)) < 0) c->wfail_next = 1;
+#endif
     return 0;
+}
+
+/* Whether the step whose sync_file copy collect holds ended in an error,
+ * and drops the copy. A fence the kernel cancelled signals with a negative
+ * status (i915 cancels a request still running after its request timeout,
+ * 20 s in Fedora's kernel, and resets the engine; a GPU hang does the
+ * same): the sync_file polls readable as on success, and the step's
+ * outputs were never written (2026-12-04, arnold's UHD 630: Gemma 3's
+ * prompt steps returned all-zero logits). A copy that could not be made or
+ * read counts as failed. */
+static int fence_failed(VkCtx *c) {
+    if (!c->fence_fd_ok) return 0;   /* wait-offload contexts: vk_fence_wait has the status */
+    int failed = c->wfail_next;
+    c->wfail_next = 0;
+#if defined(__linux__)
+    if (c->fence_dup >= 0) {
+        struct sync_file_info info;
+        memset(&info, 0, sizeof(info));
+        failed |= ioctl(c->fence_dup, SYNC_IOC_FILE_INFO, &info) != 0 || info.status < 0;
+        close(c->fence_dup);
+        c->fence_dup = -1;
+    }
+#endif
+    return failed;
 }
 
 int vk_submit_collect(VkCtx *c) {
     c->collected = 1;
+    if (fence_failed(c)) return -1;
     if (c->wait_offload) {
         /* Nobody took the wait (begin's caller was not the engine): the
          * step is waited for here, as a synchronous one is. */
@@ -1055,12 +1107,13 @@ int vk_submit_collect(VkCtx *c) {
         c->wfailed = 0;
         if (failed) return -1;
     }
+    if (c->test_fail_file && unlink(c->test_fail_file) == 0) return -1;
     collect_profile(c);
     return 0;
 }
 
 void vk_test_fail_next_wait(VkCtx *c) {
-    if (c->wait_offload) c->wfail_next = 1;
+    if (c->wait_offload || c->fence_fd_ok) c->wfail_next = 1;
 }
 
 int vk_upload(VkCtx *c, VkBuf *dst, size_t dst_off, const void *src, size_t bytes) {

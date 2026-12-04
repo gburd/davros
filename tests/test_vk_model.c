@@ -61,6 +61,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #if defined(DAVROS_HAS_VULKAN)
 /* Part 11's begin as DvBackendOps.begin, so dv_part_begin takes the step's
@@ -1545,6 +1548,30 @@ int main(void) {
         vk_model_free(gw); vk_model_free(gs); vk_close(vw);
     }
 
+    /* 11b. The same on the sync_file path (2026-12-04): a step whose fence
+     * signalled with an error (a cancelled request, a GPU reset) fails at
+     * end though its fd polls readable, and the next step runs. A sync_file
+     * is Linux's (vk.c exports none elsewhere). */
+#if !defined(_WIN32)
+    if (same && vk_has_fence_fd(vk)) {
+        int p = 0, slot = 0, fd = -1;
+        unsigned char want = 1;
+        TEST_ASSERT(vk_model_forward_begin(gm, &seq[p], &p, &slot, &want, 1, &fd) == 0,
+                    "sync_file step begin");
+        if (fd >= 0) {   /* -1: done before the export, no sync_file to fail */
+            vk_test_fail_next_wait(vk);
+            TEST_ASSERT(dv_fence_wait(fd) == 0, "the failed step's sync_file polls readable");
+            close(fd);
+            TEST_ASSERT(vk_model_forward_end(gm, gl) != 0,
+                        "a sync_file step that failed fails at end");
+        } else {
+            printf("  (the step finished before its export) sync_file failure skipped\n");
+            TEST_ASSERT(vk_model_forward_end(gm, gl) == 0, "sync_file step end");
+        }
+        TEST_ASSERT(vk_model_forward(gm, &seq[p], &p, &slot, &want, 1, gl) == 0,
+                    "the step after a failed sync_file step runs");
+    }
+#endif
     /* Parts 8 and 9 upload the model again: free this copy first. */
     vk_model_free(gm);
     if (same) {

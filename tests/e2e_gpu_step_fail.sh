@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# tests/e2e_gpu_step_fail.sh — a GPU step whose fence signals with an error
+# fails its request (row 5-131, 2026-12-04). A step the kernel cancelled
+# (i915 after its request timeout, a GPU reset) polls readable as on
+# success; before the fix the server sampled logits the GPU never wrote and
+# answered 200. DAVROS_TEST_VK_FAIL_FILE=<path> makes the Vulkan module's
+# first collect of a step (vk_submit_collect, on the sync_file path or the
+# host's fence wait) that finds <path> remove it and fail, as such a fence
+# does. Checks, on a server with the whole model on one Vulkan device
+# (--placement single):
+#   - a request answered before the file exists: 200 naming Paris;
+#   - with the file created, the next request (non-streamed): 500 with
+#     "Generation failed on the server", never a 200; the log has
+#     "the device step failed"; the file is gone (the step consumed it);
+#   - the same for a streamed request: an SSE error event, no [DONE];
+#   - a request after them (the device itself is fine): 200 naming Paris.
+# Skips (exit 0) without a Vulkan module or device, and where a failing
+# request's steps all finish before their fence is exported (arnold's
+# llvmpipe): no step is collected, so the hook never fires.
+# Usage: tests/e2e_gpu_step_fail.sh <model.gguf> [device index]
+set -u
+MODEL="${1:?usage: e2e_gpu_step_fail.sh <model.gguf> [device]}"
+DEV="${2:-}"
+BIN="./davros"
+PORT="${E2E_PORT:-8099}"
+TMP=$(mktemp -d)
+FAILF="$TMP/fail-next-step"
+n_pass=0; n_fail=0
+pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
+fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
+SERVER_PID=
+stop_server() {
+    [ -n "$SERVER_PID" ] && { kill -TERM "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID"; }
+    SERVER_PID=
+}
+trap 'stop_server; rm -rf "$TMP"' EXIT
+[ -x "$BIN" ] || { echo "FAIL: $BIN not found (run 'make release VULKAN=1' first)" >&2; exit 1; }
+"$BIN" --list-devices > "$TMP/devices.txt" 2>&1
+if ! grep -q "^[0-9]* Vulkan device" "$TMP/devices.txt"; then
+    echo "  (skipped: $(grep -m1 "^No Vulkan" "$TMP/devices.txt" || echo "no Vulkan device"))"
+    exit 0
+fi
+
+DAVROS_TEST_VK_FAIL_FILE="$FAILF" timeout 900 "$BIN" --model "$MODEL" --port "$PORT" --server \
+    --web-ui off --metrics --no-update-check --device "vulkan${DEV:+:$DEV}" --gpu-layers all \
+    --placement single > "$TMP/server.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 240); do
+    curl -s -m 5 -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
+    kill -0 "$SERVER_PID" 2>/dev/null || break
+    sleep 0.5
+done
+if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    fail "server did not start"; tail -5 "$TMP/server.log"; exit 1
+fi
+
+ask() {  # ask <out-prefix> <stream true|false> [question]: the golden question by default
+    local q=${3:-What is the capital of France?}
+    local m="\"messages\":[{\"role\":\"user\",\"content\":\"$q\"}]"
+    curl -s -m 120 -o "$1.out" -w '%{http_code}' -H "Content-Type: application/json" \
+        -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
+        -d "{$m,\"max_tokens\":16,\"temperature\":0,\"stream\":$2}" > "$1.code"
+}
+fence_waits() {
+    curl -s -m 10 "http://127.0.0.1:$PORT/metrics" | awk '/^davros_gpu_fence_waits_total/{print $2}'
+}
+# A failing request's own prompt (not in the prefix cache), so it runs a
+# prompt step: on a fast device a one-row decode step finishes before its
+# fence is exported, and the hook then never fires (Ubuntu's llvmpipe on a
+# c7i, 2026-12-04). LONG is 1 to 2 sentences per case.
+LONG="Describe the harbour, the boats, the gulls and the weather on a long summer day"
+# fail_case <out-prefix> <stream> <n>: the request with the hook armed. Exits 0
+# (skipped) when none of its steps was waited on through a sync_file.
+fail_case() {
+    local before after
+    before=$(fence_waits)
+    touch "$FAILF"
+    ask "$1" "$2" "$LONG, case $3."
+    after=$(fence_waits)
+    if [ -e "$FAILF" ] && [ "${after:-0}" = "${before:-0}" ]; then
+        echo "  (skipped: no step of request $3 was waited on through its fence)"
+        exit 0
+    fi
+}
+
+ask "$TMP/before" false
+if [ "$(cat "$TMP/before.code")" = 200 ] && grep -q Paris "$TMP/before.out"; then
+    pass "a request before the failure: 200 naming Paris"
+else
+    fail "request before the failure: [$(cat "$TMP/before.code")] $(head -c 200 "$TMP/before.out")"
+fi
+fw=$(fence_waits)
+if [ "${fw:-0}" = 0 ]; then
+    echo "  (skipped: this device finishes each step before its fence is exported; no fence waits)"
+    exit 0
+fi
+
+fail_case "$TMP/plain" false 1
+code=$(cat "$TMP/plain.code")
+if [ "$code" = 500 ] && grep -q 'Generation failed on the server' "$TMP/plain.out"; then
+    pass "a failed GPU step: 500 'Generation failed on the server' (not a 200)"
+else
+    fail "a failed GPU step: [$code] $(head -c 200 "$TMP/plain.out")"
+fi
+if [ ! -e "$FAILF" ]; then pass "the failed step consumed the test hook"
+else fail "the hook file is still there"; fi
+
+fail_case "$TMP/stream" true 2
+if grep -q '"error"' "$TMP/stream.out" && ! grep -q '\[DONE\]' "$TMP/stream.out"; then
+    pass "a failed GPU step, streamed: an SSE error event and no [DONE]"
+else
+    fail "a failed GPU step, streamed: [$(cat "$TMP/stream.code")] $(tail -c 300 "$TMP/stream.out")"
+fi
+n=$(grep -c 'the device step failed' "$TMP/server.log")
+if [ "$n" -ge 2 ]; then pass "the server logged 'the device step failed' ($n)"
+else fail "the server logged 'the device step failed' $n times, wanted 2 or more"; fi
+
+ask "$TMP/after" false
+if [ "$(cat "$TMP/after.code")" = 200 ] && grep -q Paris "$TMP/after.out"; then
+    pass "a request after the failures: 200 naming Paris"
+else
+    fail "request after the failures: [$(cat "$TMP/after.code")] $(head -c 200 "$TMP/after.out")"
+fi
+stop_server
+if grep -q 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|runtime error:' "$TMP/server.log"; then
+    fail "sanitizer report in the server log"
+fi
+echo
+echo "=== $n_pass passed, $n_fail failed ==="
+[ "$n_fail" = 0 ]
