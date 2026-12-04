@@ -47,6 +47,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+/* _GNU_SOURCE (above) lets glibc 2.43 define strstr as a C23 _Generic
+ * macro, which clang -std=c99 -Wpedantic reports as a C11 extension; the
+ * plain function is what this file means (as in isolate.c). */
+#undef strstr
 
 /* ── the cache alone ───────────────────────────────────────────────────── */
 
