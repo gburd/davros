@@ -251,6 +251,7 @@ struct VkModel {
      * matmul_q8_cm's tile; NULL: matmul_cm. */
     VkPipe *p_matmul_kq_cm[3];
     int kq_probe;                         /* Q4_K's prompt shape is the probe's to pick */
+    uint32_t kq_epi;                      /* matmul_kq_cm's EPI: vk_kq_epi() */
     uint32_t q8mm_bm, q8mm_bn;            /* its tile: weight rows x input rows */
     VkPipe *p_attn_rows;                  /* NULL for head widths other than 64 and 128 */
     VkPipe *p_qk_norm;
@@ -585,6 +586,48 @@ void vk_q4k_unpack_x8(unsigned char *dst, const unsigned char *src, int n, int d
             }
         }
 }
+
+int vk_acc_layout(VkCtx *vk, int map[256]) {
+    uint32_t lo = 0, hi = 0;
+    vk_subgroup_range(vk, &lo, &hi);
+    if (!vk_has_coopmat(vk) || (lo && (32 < lo || 32 > hi))) return 0;
+    VkPipe *pp = lo ? vk_pipe_new_sg(vk, VKS_ACC_LAYOUT, VKS_ACC_LAYOUT_LEN, 8, NULL, 0, 32)
+                    : vk_pipe_new(vk, VKS_ACC_LAYOUT, VKS_ACC_LAYOUT_LEN, 8, NULL, 0);
+    VkBuf *out = vk_buf_new(vk, 257 * 4, VK_BUF_READBACK);
+    int n = 0;
+    if (pp && out && vk_begin(vk) == 0) {
+        uint64_t addr = vk_buf_addr(out);
+        vk_dispatch(vk, pp, &addr, 1, 1, 1);
+        int got[257];
+        if (vk_submit_wait(vk) == 0 && vk_download(vk, out, 0, got, sizeof(got)) == 0 &&
+            got[0] == 8) {
+            memcpy(map, got + 1, 256 * sizeof(int));
+            n = 8;
+        }
+    }
+    vk_buf_free(vk, out);
+    vk_pipe_free(vk, pp);
+    return n;
+}
+
+/* matmul_kq_cm's EPI for this device (row 5-122; vk_model.h): 1, the per-element epilogue,
+ * only when vk_acc_layout's map is the one that epilogue indexes (lane l, element i at row
+ * l / 4 + 8 (i >> 2), column 2 (l % 4) + (i & 1) + 8 ((i >> 1) & 1); NVIDIA's) at every
+ * element; otherwise 0, the fragment epilogue, whose results do not depend on the layout.
+ * DAVROS_VK_KQ_EPI=0 keeps 0 (for A/B). */
+uint32_t vk_kq_epi(VkCtx *vk) {
+    const char *e = getenv("DAVROS_VK_KQ_EPI");
+    if (e && e[0] == '0') return 0;
+    int map[256];
+    if (vk_acc_layout(vk, map) != 8) return 0;
+    for (int l = 0; l < 32; l++)
+        for (int i = 0; i < 8; i++) {
+            int r = l / 4 + 8 * (i >> 2), c = 2 * (l % 4) + (i & 1) + 8 * ((i >> 1) & 1);
+            if (map[l * 8 + i] != r * 16 + c) return 0;
+        }
+    return 1;
+}
+
 
 /* An f16's value (the module links nothing of davros). */
 static float half_to_float(uint16_t h) {
@@ -1070,20 +1113,24 @@ static void kq_shape_probe(VkModel *m) {
     }
     int rows = m->max_rows < 512 ? m->max_rows : 512;
     if (!w || rows <= m->mv_rows_q8) return;
+    /* Candidates: each shape, and with the per-element epilogue (kq_epi) each also with the
+     * dots read through the bias and converted (EPI_BIAS 1, 0): nv of them a shape. */
     enum { NS = sizeof(KQ_PROBE_SHAPES) / sizeof(KQ_PROBE_SHAPES[0]) };
-    VkPipe *pp[NS] = { NULL };
-    double best[NS] = { 0 };
+    const int nv = m->kq_epi ? 2 : 1, nc = NS * nv;
+    VkPipe *pp[2 * NS] = { NULL };
+    double best[2 * NS] = { 0 };
     int pick = -1;
     PMatmul p = { vk_buf_addr(w), vk_buf_addr(m->xq), vk_buf_addr(out), (uint32_t)n, (uint32_t)d,
                   (uint32_t)rows, (uint32_t)WT_Q4K, 0, 0 };
     uint32_t gx = ((uint32_t)d + m->q8mm_bm - 1) / m->q8mm_bm;
     uint32_t gy = ((uint32_t)rows + m->q8mm_bn - 1) / m->q8mm_bn;
-    for (int s = 0; s < NS; s++) {
-        const uint32_t *ks = KQ_PROBE_SHAPES[s];
+    for (int c = 0; c < nc; c++) {
+        const uint32_t *ks = KQ_PROBE_SHAPES[c / nv];
         if (kq_shared_bytes(ks, WT_Q4K) > vk_shared_bytes(m->vk)) continue;
-        const uint32_t spec[7] = { ks[0], ks[1], ks[2], ks[3], ks[4], ks[5], WT_Q4K };
-        pp[s] = vk_pipe_new(m->vk, VKS_MATMUL_KQ_CM, VKS_MATMUL_KQ_CM_LEN, 48, spec, 7);
-        if (!pp[s]) continue;
+        const uint32_t spec[9] = { ks[0], ks[1], ks[2], ks[3], ks[4], ks[5], WT_Q4K, m->kq_epi,
+                                   c % nv == 0 };
+        pp[c] = vk_pipe_new(m->vk, VKS_MATMUL_KQ_CM, VKS_MATMUL_KQ_CM_LEN, 48, spec, 9);
+        if (!pp[c]) continue;
     }
     /* Timed on the GPU's clock (the submits' timestamps, vk_busy; a host-side time had a floor
      * of about 2.5 ms on an RTX 3070 Ti that hid every shape's difference), four dispatches a
@@ -1091,41 +1138,44 @@ static void kq_shape_probe(VkModel *m) {
      * that is still rising when the model loads favours none of them (2026-12-04): each
      * candidate's best of 5 rounds. */
     for (int k = 0; k < 8; k++) {
-        for (int s = 0; s < NS; s++) {
-            if (!pp[s] || vk_begin(m->vk) != 0) continue;
+        for (int c = 0; c < nc; c++) {
+            if (!pp[c] || vk_begin(m->vk) != 0) continue;
             unsigned long long b0, b1, n0, n1;
             vk_busy(m->vk, &b0, &n0);
             for (int i = 0; i < 4; i++) {
-                vk_dispatch(m->vk, pp[s], &p, gx, gy, 1);
+                vk_dispatch(m->vk, pp[c], &p, gx, gy, 1);
                 vk_barrier(m->vk);
             }
             if (vk_submit_wait(m->vk) != 0) continue;
             vk_busy(m->vk, &b1, &n1);
             if (n1 != n0 + 1) continue;   /* no timestamps on this queue */
             double t = (double)(b1 - b0) / 4;
-            if (k >= 3 && (best[s] == 0 || t < best[s])) best[s] = t;
+            if (k >= 3 && (best[c] == 0 || t < best[c])) best[c] = t;
         }
     }
-    for (int s = 0; s < NS; s++)
-        if (best[s] > 0 && (pick < 0 || best[s] < best[pick])) pick = s;
+    for (int c = 0; c < nc; c++)
+        if (best[c] > 0 && (pick < 0 || best[c] < best[pick])) pick = c;
     if (pick >= 0) {
         vk_pipe_free(m->vk, m->p_matmul_kq_cm[0]);
         m->p_matmul_kq_cm[0] = pp[pick];
         vk_pipe_set_name(pp[pick], "matmul_kq_cm_q4k");
         pp[pick] = NULL;
     }
-    char line[256];
+    char line[384];
     int len = snprintf(line, sizeof(line), "[GPU] Q4_K prompt shape, ms for %d rows:", rows);
-    for (int s = 0; s < NS; s++) {
-        if (len > 0 && (size_t)len < sizeof(line) && best[s] > 0)
-            len += snprintf(line + len, sizeof(line) - (size_t)len, " %u,%u,%u,%u,%u %.2f",
-                            KQ_PROBE_SHAPES[s][1], KQ_PROBE_SHAPES[s][2], KQ_PROBE_SHAPES[s][3],
-                            KQ_PROBE_SHAPES[s][4], KQ_PROBE_SHAPES[s][5], best[s] * 1e-6);
-        vk_pipe_free(m->vk, pp[s]);
+    for (int c = 0; c < nc; c++) {
+        const uint32_t *ks = KQ_PROBE_SHAPES[c / nv];
+        if (len > 0 && (size_t)len < sizeof(line) && best[c] > 0)
+            len += snprintf(line + len, sizeof(line) - (size_t)len, " %u,%u,%u,%u,%u%s %.2f",
+                            ks[1], ks[2], ks[3], ks[4], ks[5],
+                            nv == 1 ? "" : c % nv == 0 ? "/bias" : "/i2f", best[c] * 1e-6);
+        vk_pipe_free(m->vk, pp[c]);
     }
-    if (pick >= 0) fprintf(stderr, "%s; takes %u,%u,%u,%u,%u\n", line, KQ_PROBE_SHAPES[pick][1],
-                           KQ_PROBE_SHAPES[pick][2], KQ_PROBE_SHAPES[pick][3],
-                           KQ_PROBE_SHAPES[pick][4], KQ_PROBE_SHAPES[pick][5]);
+    if (pick >= 0) {
+        const uint32_t *ks = KQ_PROBE_SHAPES[pick / nv];
+        fprintf(stderr, "%s; takes %u,%u,%u,%u,%u%s\n", line, ks[1], ks[2], ks[3], ks[4], ks[5],
+                nv == 1 ? "" : pick % nv == 0 ? "/bias" : "/i2f");
+    }
 }
 
 VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWeights *w,
@@ -1260,14 +1310,16 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
              * without it. */
             static const char *const kq_names[3] = { "matmul_kq_cm_q4k", "matmul_kq_cm_q6k",
                                                      "matmul_kq_cm_q6w" };
+            m->kq_epi = m->p_matmul_q8 ? vk_kq_epi(vk) : 0;
             int own = memcmp(sh, Q8CM_SHAPE, sizeof(sh)) == 0;
             for (int i = 0; m->p_matmul_q8 && i < 3; i++) {
                 uint32_t t = i == 0 ? WT_Q4K : WT_Q6K;
                 const uint32_t *ks = own ? KQCM_SHAPE[i] : sh;
                 if (kq_shared_bytes(ks, t) > vk_shared_bytes(vk)) ks = sh;
                 if ((i == 2 && ks == sh) || kq_shared_bytes(ks, t) > vk_shared_bytes(vk)) continue;
-                const uint32_t spec[7] = { ks[0], ks[1], ks[2], ks[3], ks[4], ks[5], t };
-                VkPipe *pp = vk_pipe_new(vk, VKS_MATMUL_KQ_CM, VKS_MATMUL_KQ_CM_LEN, 48, spec, 7);
+                const uint32_t spec[9] = { ks[0], ks[1], ks[2], ks[3], ks[4], ks[5], t, m->kq_epi,
+                                           1 };
+                VkPipe *pp = vk_pipe_new(vk, VKS_MATMUL_KQ_CM, VKS_MATMUL_KQ_CM_LEN, 48, spec, 9);
                 vk_pipe_set_name(pp, kq_names[i]);
                 m->p_matmul_kq_cm[i] = pp;
                 if (!pp) FAIL("could not create the int8 cooperative-matrix pipeline");
@@ -1578,7 +1630,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         size_t wide = (size_t)(hid > dim ? hid : dim);
         size_t rq = m->p_matmul_q8 || R < (size_t)m->mv_rows_q8 ? R : (size_t)m->mv_rows_q8;
         if ((size_t)qd > wide) wide = (size_t)qd;   /* att, Qwen3's wide heads */
-        m->xq = scratch(m, rq * wide + rq * (wide / 32) * 4);
+        m->xq = scratch(m, rq * wide + rq * (wide / 32) * 8);   /* codes, scales, sums */
         if (!m->xq) FAIL("out of device memory (KV cache or scratch)");
     }
     /* Logits are written to device memory and copied out in one transfer:

@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-04: matmul_kq_cm's per-element epilogue (wip/w8-vk8-kqcm3, row 5-122 part 2)
+
+- What: `acc_layout.comp` and `vk_acc_layout()` find where the device keeps each element of a
+  16 x 16 f32 accumulator; `vk_kq_epi()` turns on matmul_kq_cm's EPI 1 only when that map is
+  NVIDIA's mma layout at all 256 elements. EPI 1 applies the scales and the Q4_K min term to
+  each lane's own elements from scalars in shared memory (EPI 0, the fragment products, stays
+  for every other device). quant_q8 and rms_q8 write each block's code sum after the scales,
+  which matmul_kq_cm stages instead of summing the codes. The shape probe also picks the
+  dots' integer-to-float path (the bias trick or a conversion) under EPI 1.
+- Why: ablations on a T4 showed the Q4_K kernel without its min term (82 ms for SmolLM2-1.7B's
+  512-row step) faster than Q8_0's (86): the min term was the gap to Q8_0. This takes 4% of
+  the step on the T4 and 3% of the Q4_K matmuls on an RTX 3070 Ti; the rest of the min term
+  (about 16 ms of 98 on the T4) is a float FMA per element per block and its staging, which
+  the rewrites tried (fused into the dot epilogue, a deferred product, fewer loads) did not
+  remove.
+- Affected: src/gpu/shaders/{matmul_kq_cm,quant_q8,rms_q8,acc_layout}.comp, src/gpu/vk_model.c,
+  include/gpu/vk_model.h, tests/test_vk_ops.c.
+
 ### 2026-12-03: the Q4_K prompt matmul's shape by a probe at load (wip/w8-vk8-kqcm, row 5-122)
 
 - What: `kq_shape_probe()` in src/gpu/vk_model.c times matmul_kq_cm's Q4_K pipeline in three

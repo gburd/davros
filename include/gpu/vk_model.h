@@ -48,6 +48,15 @@ const DvHost *vk_model_host(void);
  * the tests too. */
 void vk_q4k_unpack_x8(unsigned char *dst, const unsigned char *src, int n, int d);
 
+/* The element layout of the device's 16 x 16 f32 accumulator cooperative matrix on a
+ * subgroup of 32 (acc_layout.comp, 2026-12-03): fills map[32 * 8] with each lane's element
+ * i as row * 16 + col and returns 8, the elements a lane holds; 0 when the device has no
+ * cooperative matrices, the shader does not run, or a lane holds other than 8 elements. */
+int vk_acc_layout(VkCtx *vk, int map[256]);
+/* matmul_kq_cm's EPI spec constant for vk's device (1: the per-element epilogue, whose
+ * layout vk_acc_layout confirmed; 0: the fragment one). DAVROS_VK_KQ_EPI=0 forces 0. */
+uint32_t vk_kq_epi(VkCtx *vk);
+
 /* The GGUF type of a projection the upload converts to Q8_0 (WEIGHT_TYPE_Q4_0,
  * Q4_1, Q5_0, Q5_1, Q5K, Q3K, Q2K: the shaders read none of them), else -1. */
 int vk_q8_0_source_type(int weight_type);

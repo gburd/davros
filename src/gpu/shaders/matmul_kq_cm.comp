@@ -34,7 +34,6 @@
 // and weight rows past the matrix stage as zeros and add nothing.
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
-#extension GL_EXT_spirv_intrinsics : require
 #include "common.glsl"
 layout(local_size_x_id = 0) in;               // LOCAL = WM * WN * 32
 layout(constant_id = 1) const uint WM = 4;
@@ -54,6 +53,15 @@ const uint BM = WM * TM * 16u, BN = WN * TN * 16u;
 // stage's two per block, so the rows a matrix load reads together start in
 // different banks.
 layout(constant_id = 6) const uint WT = 3;    // 3 Q4_K, 4 Q6_K
+// EPI (2026-12-03, row 5-122): 0, the scales and the min term as cooperative-matrix products
+// (any device); 1, per element on each lane's own accumulator elements, for the layout
+// vk_acc_layout finds on NVIDIA (lane l, element i at row l / 4 + 8 (i >> 2), column
+// 2 (l % 4) + (i & 1) + 8 ((i >> 1) & 1)): vk_model.c sets 1 only when the probed map is that.
+layout(constant_id = 7) const uint EPI = 0;
+// EPI_BIAS (EPI 1 only): read the integer dots through the 1.5 * 2^23 bias (no int to
+// float conversion; GA10x converts at an eighth of the FMA rate) or convert them (cheaper
+// where the conversion is fast: a T4, 2026-12-03). vk_model.c's probe picks.
+layout(constant_id = 8) const bool EPI_BIAS = true;
 // NH: weight copies per block (2 for Q6_K's two scale groups). MK: 1 for
 // Q4_K, whose min term needs two more arrays, four floats otherwise. Every
 // shared array stays a multiple of 16 bytes: with one float more in Mw and
@@ -69,15 +77,6 @@ shared float Sw[KB * NH * BN];     // [block][copy][weight row] scales
 shared float Mw[MWN];              // [block][weight row] Q4_K min scale (dmin * mn)
 shared float Xsum[XSN];            // [block][input row] sum of the codes (Q4_K)
 
-// OpSDot (4450) with PackedVectorFormat4x8Bit, as matvec_q8.comp.
-spirv_instruction(extensions = ["SPV_KHR_integer_dot_product"], capabilities = [6019, 6018],
-                  id = 4450)
-int sdot4x8(int a, int b, spirv_literal int packed_format);
-int sum16(uvec4 a) {
-    const int ONES = 0x01010101;
-    return sdot4x8(int(a.x), ONES, 0) + sdot4x8(int(a.y), ONES, 0) + sdot4x8(int(a.z), ONES, 0) +
-           sdot4x8(int(a.w), ONES, 0);
-}
 
 // Byte i (0..11) of a Q4_K block's scales, held in words 1..3 of its header.
 uint q4k_byte(uvec4 h, uint i) {
@@ -144,7 +143,7 @@ void main() {
     uint r0 = gl_WorkGroupID.y * BM, j0 = gl_WorkGroupID.x * BN;
     uint wm = sg % WM, wn = sg / WM;
     uint nb = p.n / 32u;
-    uint64_t xsc = p.x + uint64_t(p.rows) * p.n;
+    uint64_t xsc = p.x + uint64_t(p.rows) * p.n, xss = xsc + uint64_t(p.rows) * nb * 4u;
     ACC acc[TM][TN];
     [[unroll]] for (uint a = 0; a < TM; a++)
         [[unroll]] for (uint b = 0; b < TN; b++) acc[a][b] = ACC(0.0);
@@ -177,20 +176,16 @@ void main() {
             }
             if (MK != 0u) Mw[kb * BN + j] = mw;
         }
+        // The input rows' scales, and for Q4_K's and Q5_K's min term the blocks' code sums,
+        // which quant_q8 writes after the scales (2026-12-03, row 5-122).
         for (uint e = lid; e < BM * KB; e += LOCAL) {
             uint kb = e % KB, r = e / KB;
-            Sx[kb * BM + r] = r0 + r < p.rows && kb0 + kb < nb
-                            ? F32Buf(xsc + (uint64_t(r0 + r) * nb + kb0 + kb) * 4u).v[0] : 0.0;
+            bool inb = r0 + r < p.rows && kb0 + kb < nb;
+            uint64_t o = (uint64_t(r0 + r) * nb + kb0 + kb) * 4u;
+            Sx[kb * BM + r] = inb ? F32Buf(xsc + o).v[0] : 0.0;
+            if (MK != 0u) Xsum[kb * BM + r] = inb ? F32Buf(xss + o).v[0] : 0.0;
         }
         barrier();
-        if (MK != 0u) {   // the code sums Q4_K's min term needs
-            for (uint e = lid; e < BM * KB; e += LOCAL) {
-                uint kb = e % KB, r = e / KB;
-                Xsum[kb * BM + r] = float(sum16(Aq[r * QP + kb * 2u]) +
-                                          sum16(Aq[r * QP + kb * 2u + 1u]));
-            }
-            barrier();
-        }
         [[unroll]] for (uint kb = 0; kb < KB; kb++) {
             coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> ma[TM];
             coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> mb[TN];
@@ -201,6 +196,45 @@ void main() {
                 [[unroll]] for (uint b = 0; b < TN; b++)   // B = W^T: W rows are B's columns
                     coopMatLoad(mb[b], Bq, (wn * TN * 16u + b * 16u) * QPW + (kb * NH + c) * 2u,
                                 QPW, gl_CooperativeMatrixLayoutColumnMajor);
+                if (EPI == 1u) {
+                    // Per element: this lane's elements sit in rows lr, lr + 8 and columns
+                    // lc, lc + 1, lc + 8, lc + 9 of each 16 x 16 fragment (EPI's layout), so
+                    // it reads its input rows' and weight rows' scales once per block as
+                    // scalars (sx, and sum(qx) for the min term, per row; sw and mw per
+                    // column), and the integer dot's element i becomes
+                    // sx * (dot * sw - sum(qx) * mw).
+                    uint lr = lane / 4u, lc = 2u * (lane % 4u);
+                    vec2 sxr[TM], xsr[TM];
+                    vec4 swc[TN], mwc[TN];
+                    [[unroll]] for (uint a = 0; a < TM; a++) {
+                        uint ra = kb * BM + wm * TM * 16u + a * 16u + lr;
+                        sxr[a] = vec2(Sx[ra], Sx[ra + 8u]);
+                        xsr[a] = MK != 0u ? vec2(Xsum[ra], Xsum[ra + 8u]) : vec2(0.0);
+                    }
+                    [[unroll]] for (uint b = 0; b < TN; b++) {
+                        uint cb = (kb * NH + c) * BN + wn * TN * 16u + b * 16u + lc;
+                        swc[b] = vec4(Sw[cb], Sw[cb + 1u], Sw[cb + 8u], Sw[cb + 9u]);
+                        uint cm = kb * BN + wn * TN * 16u + b * 16u + lc;
+                        mwc[b] = vec4(0.0);
+                        if (MK != 0u) mwc[b] = vec4(Mw[cm], Mw[cm + 1u], Mw[cm + 8u], Mw[cm + 9u]);
+                    }
+                    [[unroll]] for (uint a = 0; a < TM; a++) {
+                        [[unroll]] for (uint b = 0; b < TN; b++) {
+                            const int b0 = EPI_BIAS ? BIAS_BITS : 0;
+                            IACC dots = coopMatMulAdd(ma[a], mb[b], IACC(b0));
+                            [[unroll]] for (uint i = 0; i < 8u; i++) {
+                                float d = EPI_BIAS ? intBitsToFloat(dots[i]) - BIAS
+                                                   : float(dots[i]);
+                                // Column lc + (i & 1) + 8 ((i >> 1) & 1): swc's index.
+                                uint wi = (i & 1u) | (i & 2u), ri = i >> 2;
+                                float t = d * swc[b][wi];
+                                if (MK != 0u) t = fma(-xsr[a][ri], mwc[b][wi], t);
+                                acc[a][b][i] = fma(t, sxr[a][ri], acc[a][b][i]);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 ACC sw[TN];   // element (r, j) = sw[j]: each row holds the 16 weight rows' scales
                 [[unroll]] for (uint b = 0; b < TN; b++)
                     coopMatLoad(sw[b], Sw, (kb * NH + c) * BN + wn * TN * 16u + b * 16u, 0,
@@ -217,7 +251,7 @@ void main() {
                     }
                 }
             }
-            if (MK != 0u) {   // Q4_K: less sx * sum(qx) * dmin * mn
+            if (MK != 0u && EPI == 0u) {   // Q4_K: less sx * sum(qx) * dmin * mn
                 [[unroll]] for (uint a = 0; a < TM; a++) {
                     // One matrix a declaration (the glslc floor, Makefile).
                     ACC sx;

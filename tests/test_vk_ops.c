@@ -29,6 +29,7 @@
 #include "test_harness.h"
 #include "core/gguf_quant.h"
 #include "gpu/vk.h"
+#include "gpu/vk_model.h"
 #include "math/matmul_trellis.h"
 #include "quant/rht.h"
 #include "quant/trellis.h"
@@ -202,7 +203,8 @@ static void test_rms_q8(VkCtx *vk, VkPipe *pq) {
     static const int ns[3] = { 576, 896, 2048 };
     for (int s = 0; pr && pf && s < 3; s++) {
         int n = ns[s], rows = 7;
-        size_t xb = (size_t)rows * n * 4, qb = (size_t)rows * n + (size_t)rows * (n / 32) * 4;
+        /* xq: the codes, the scales and (2026-12-03) the blocks' code sums. */
+        size_t xb = (size_t)rows * n * 4, qb = (size_t)rows * n + (size_t)rows * (n / 32) * 8;
         float *x = (float *)malloc(xb), *w = (float *)malloc((size_t)n * 4);
         for (int i = 0; i < rows * n; i++) x[i] = 4.0f * frand();
         for (int i = 0; i < n; i++) w[i] = 0.5f + frand();
@@ -470,7 +472,7 @@ static double run_q8_wt(VkCtx *vk, VkPipe *pq, VkPipe *pv, int wt, uint32_t per_
         float id = amax > 0 ? 127.0f / amax : 0.0f;
         for (int i = 0; i < 32; i++) xr[b * 32 + i] = nearbyintf(x[b * 32 + i] * id);
     }
-    size_t xq_bytes = (size_t)rows * n + (size_t)rows * (n / 32) * 4;
+    size_t xq_bytes = (size_t)rows * n + (size_t)rows * (n / 32) * 8;   /* codes, scales, sums */
     size_t wb = wt == WT_Q6K ? (size_t)n * d / 256 * 212 : wbytes(wt, n, d);
     void *wdev = wt == WT_Q6K ? q6k_planes(w, n, d) : w;
     VkBuf *bw = vk_buf_new(vk, wb, 0), *bx = vk_buf_new(vk, (size_t)rows * n * 4, 0);
@@ -497,12 +499,17 @@ static double run_q8_wt(VkCtx *vk, VkPipe *pq, VkPipe *pv, int wt, uint32_t per_
     int8_t *xq = (int8_t *)malloc(xq_bytes);
     vk_download(vk, bq, 0, xq, xq_bytes);
     const float *xs = (const float *)(const void *)(xq + (size_t)rows * n);
+    const float *xsum = xs + (size_t)rows * (n / 32);   /* each block's code sum */
     int far = 0;
-    for (int b = 0; b < rows * n / 32; b++)
+    for (int b = 0; b < rows * n / 32; b++) {
+        int sum = 0;
         for (int i = 0; i < 32; i++) {
             far += fabsf(xr[b * 32 + i] - (float)xq[b * 32 + i]) > 1.0f;
             xr[b * 32 + i] = xs[b] * (float)xq[b * 32 + i];   /* x as matvec_q8 sees it */
+            sum += xq[b * 32 + i];
         }
+        far += xsum[b] != (float)sum;
+    }
     free(xq);
     if (far) {
         vk_buf_free(vk, bw); vk_buf_free(vk, bx); vk_buf_free(vk, bq); vk_buf_free(vk, bo);
@@ -717,15 +724,24 @@ static void test_matmul_kq_cm(VkCtx *vk, VkPipe *pq) {
           { 128, 4, 1, 2, 4, 2 } },                                /* Q4_K */
         { { 256, 8, 1, 1, 4, 2 }, { 128, 4, 1, 2, 4, 2 } } };   /* Q6_K */
     char what[128];
+    /* Each check for the fragment epilogue (EPI 0) and, where vk_kq_epi takes it, the
+     * per-element one (EPI 1, 2026-12-03) with the dots read through the bias (EPI_BIAS 1)
+     * and converted (0). */
+    const uint32_t epi_hi = vk_kq_epi(vk) ? 2 : 0;
+    for (uint32_t ev = 0; ev <= epi_hi; ev++)
     for (int wt = WT_Q4K; wt <= WT_Q6K; wt++) {
-        const char *tn = wt == WT_Q4K ? "q4_k" : "q6_k";
+        const uint32_t epi = ev != 0, bias = ev != 2;
+        char tn[24];
+        snprintf(tn, sizeof(tn), "%s%s", wt == WT_Q4K ? "q4_k" : "q6_k",
+                 ev == 0 ? "" : ev == 1 ? " epi1" : " epi1 i2f");
         int nk = wt == WT_Q4K ? NK : 2, ok = 1;
         VkPipe *pm[NK] = { NULL };
         for (int k = 0; k < nk; k++) {
             const uint32_t *q = shapes[wt - WT_Q4K][k];
-            const uint32_t spec[7] = { q[0], q[1], q[2], q[3], q[4], q[5], (uint32_t)wt };
+            const uint32_t spec[9] = { q[0], q[1], q[2], q[3], q[4], q[5], (uint32_t)wt, epi,
+                                       bias };
             pm[k] = vk_pipe_new(vk, VKS_MATMUL_KQ_CM, VKS_MATMUL_KQ_CM_LEN, sizeof(PMatmul),
-                                spec, 7);
+                                spec, 9);
             snprintf(what, sizeof(what), "matmul_kq_cm %s pipeline, shape %u,%u,%u,%u,%u", tn,
                      q[1], q[2], q[3], q[4], q[5]);
             TEST_ASSERT(pm[k] != NULL, what);
@@ -757,6 +773,26 @@ static void test_matmul_kq_cm(VkCtx *vk, VkPipe *pq) {
         free(o70); free(o200);
         for (int k = 0; k < nk; k++) vk_pipe_free(vk, pm[k]);
     }
+}
+
+/* vk_acc_layout (2026-12-03, row 5-122): where the device keeps each element of a 16 x 16 f32
+ * accumulator. Each of the 256 elements is held exactly once; the map is printed (lane 0 and
+ * lane 1 in full, the rest as a checksum) for the epilogue's design. */
+static void test_acc_layout(VkCtx *vk) {
+    int map[256], seen[256] = { 0 };
+    int n = vk_acc_layout(vk, map);
+    if (!n) { printf("  (no 8-element f32 accumulator layout) acc_layout skipped\n"); return; }
+    int ok = 1;
+    for (int i = 0; i < 256; i++) ok &= map[i] >= 0 && map[i] < 256 && !seen[map[i]]++;
+    TEST_ASSERT(ok, "acc_layout: every accumulator element is held by exactly one lane");
+    for (int l = 0; l < 4; l++) {
+        printf("  acc_layout lane %d:", l);
+        for (int i = 0; i < 8; i++) printf(" (%d,%d)", map[l * 8 + i] / 16, map[l * 8 + i] % 16);
+        printf("\n");
+    }
+    printf("  acc_layout lane 31:");
+    for (int i = 0; i < 8; i++) printf(" (%d,%d)", map[248 + i] / 16, map[248 + i] % 16);
+    printf("\n");
 }
 
 static void test_matmul_q8_cm(VkCtx *vk, VkPipe *pq) {
@@ -1091,6 +1127,7 @@ int main(void) {
         if (pq) test_rms_q8(vk, pq);
         if (pq && vk_has_coopmat_s8(vk)) test_matmul_q8_cm(vk, pq);
         else printf("  (no int8 cooperative matrices on this device) matmul_q8_cm skipped\n");
+        test_acc_layout(vk);
         vk_pipe_free(vk, pq);
     } else {
         printf("  (no integer dot products or subgroup size control on this device) matvec_q8 skipped\n");

@@ -2,13 +2,16 @@
 // Rows of f32 activations to 8-bit blocks of 32 for matvec_q8.comp, the way
 // the CPU's tn_quantize_q8_0_act does it: per block d = amax / 127 and
 // q = round-to-even(x * 127 / amax). One invocation per block. Output at
-// p.xq: [rows][n] int8 quants, then [rows][n / 32] f32 scales. n % 32 == 0.
+// p.xq: [rows][n] int8 quants, then [rows][n / 32] f32 scales, then (2026-12-03, row 5-122)
+// [rows][n / 32] f32 sums of each block's codes (matmul_kq_cm's Q4_K min term). n % 32 == 0.
 #include "common.glsl"
 layout(local_size_x_id = 0) in;
 layout(push_constant, scalar) uniform P { uint64_t x, xq; uint n, rows; } p;
 
-uint pack4(vec4 v, float id) {
+// Four codes packed, and their sum added to sum.
+uint pack4(vec4 v, float id, inout int sum) {
     ivec4 q = clamp(ivec4(roundEven(v * id)), ivec4(-127), ivec4(127));
+    sum += q.x + q.y + q.z + q.w;
     return uint(q.x & 0xff) | (uint(q.y & 0xff) << 8) | (uint(q.z & 0xff) << 16) | (uint(q.w & 0xff) << 24);
 }
 
@@ -25,7 +28,12 @@ void main() {
     }
     float id = amax > 0.0 ? 127.0 / amax : 0.0;
     U4Buf Q = U4Buf(p.xq + uint64_t(b) * 32u);
-    Q.v[0] = uvec4(pack4(v[0], id), pack4(v[1], id), pack4(v[2], id), pack4(v[3], id));
-    Q.v[1] = uvec4(pack4(v[4], id), pack4(v[5], id), pack4(v[6], id), pack4(v[7], id));
-    F32Buf(p.xq + uint64_t(p.rows) * p.n).v[b] = amax / 127.0;
+    int sum = 0;
+    Q.v[0] = uvec4(pack4(v[0], id, sum), pack4(v[1], id, sum), pack4(v[2], id, sum),
+                   pack4(v[3], id, sum));
+    Q.v[1] = uvec4(pack4(v[4], id, sum), pack4(v[5], id, sum), pack4(v[6], id, sum),
+                   pack4(v[7], id, sum));
+    uint64_t sc = p.xq + uint64_t(p.rows) * p.n;
+    F32Buf(sc).v[b] = amax / 127.0;
+    F32Buf(sc + uint64_t(p.rows) * (p.n / 32u) * 4u).v[b] = float(sum);
 }

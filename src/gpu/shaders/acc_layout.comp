@@ -1,0 +1,25 @@
+#version 450
+// The element layout of a 16 x 16 f32 accumulator cooperative matrix (2026-12-03, row 5-122):
+// one subgroup loads a matrix whose element (r, c) holds r * 16 + c from shared memory; out[0]
+// gets N, the matrix's length() per lane, and lane l writes its element i, as r * 16 + c, to
+// out[1 + l * N + i]. vk_model.c's acc_layout_probe() reads the map back and
+// turns it into matmul_kq_cm's per-element epilogue indices, or keeps the fragment epilogue
+// when the map is not one that shader takes. One workgroup of one subgroup.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#include "common.glsl"
+layout(local_size_x = 32) in;
+layout(push_constant, scalar) uniform P { uint64_t out_; } p;
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+shared float M[256];
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    for (uint e = lane; e < 256u; e += gl_SubgroupSize) M[e] = float(e);
+    barrier();
+    ACC m;
+    coopMatLoad(m, M, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    I32Buf O = I32Buf(p.out_);
+    uint n = uint(m.length());
+    if (lane == 0u) O.v[0] = int(n);
+    for (uint i = 0; i < n; i++) O.v[1u + lane * n + i] = int(m[i]);
+}
