@@ -1,7 +1,12 @@
 #version 450
 // Encoders (2026-11-25): bidirectional attention over the rows of one
-// step, one workgroup per (block of QB query rows, head), blocks blk0 on
-// (the host splits a long step's blocks over several submits). q, k, v and out
+// step, one workgroup per (block of up to QB query rows of one sequence,
+// head), blocks blk0 on (the host splits a long step's blocks over several
+// submits). blk[b] is block b's first row; it holds the rows from there to
+// QB or its sequence's end (hi), whichever comes first, so a row's blocks
+// and key tiles fall where they do with its sequence alone in the step
+// (row 3-54: a block across two sequences walked their union's tiles, and
+// a reply depended on its neighbours in the pass). q, k, v and out
 // are [n][nh * HD] f32. Query row i sees key row j when lo[i] <= j < hi[i]
 // (its own sequence) and, with half_window > 0, |i - j| <= half_window
 // (ModernBERT's windowed layers). A block walks the union of its rows'
@@ -13,7 +18,7 @@
 layout(local_size_x_id = 0) in;                      // LOCAL = 256
 layout(constant_id = 1) const uint HD = 64;
 layout(push_constant, scalar) uniform P {
-    uint64_t q, k, v, out_, lo, hi;
+    uint64_t q, k, v, out_, lo, hi, blk;
     uint n, nh, half_window, blk0;
     float scale;
 } p;
@@ -32,9 +37,10 @@ shared int R0[QB], R1[QB];
 shared int U0, U1;
 
 void main() {
-    uint i0 = (p.blk0 + gl_WorkGroupID.x) * QB, h = gl_WorkGroupID.y, lid = gl_LocalInvocationID.x;
-    uint nr = min(QB, p.n - i0), dim = p.nh * HD;
     I32Buf LO = I32Buf(p.lo), HI = I32Buf(p.hi);
+    uint i0 = uint(I32Buf(p.blk).v[p.blk0 + gl_WorkGroupID.x]), h = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.x;
+    uint nr = min(QB, uint(HI.v[i0]) - i0), dim = p.nh * HD;
     // Step 1: each row's key range, their union, the block's queries.
     if (lid < QB) {
         int a = 0, b = 0;

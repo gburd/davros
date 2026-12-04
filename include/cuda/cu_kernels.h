@@ -210,13 +210,15 @@ int cu_enc_ew(void *st, float *x, const float *y, size_t n, int m, int op, int s
 /* NEOX RoPE of q, k [rows][nh][hd] at pos[r] from cs [position][hd / 2]
  * (cos, sin) pairs. */
 int cu_enc_rope(void *st, float *q, float *k, const int *pos, const float *cs, int rows, int nh, int hd);
-/* Bidirectional attention of query blocks [blk0, blk0 + n_blk) (16 rows
- * each) of n rows into out, rows [n][nh][hd]: row i sees keys j in
- * [lo[i], hi[i]) and, with half_window > 0, |i - j| <= half_window.
+/* Bidirectional attention of query blocks [blk0, blk0 + n_blk) into out,
+ * rows [n][nh][hd]: block b is the rows from blk[b] to 16 rows or its
+ * sequence's end (dv_enc_blocks, backend/enc_blocks.h); row i sees keys j
+ * in [lo[i], hi[i]) and, with half_window > 0, |i - j| <= half_window.
  * hd 32, 64 or 128 (cu_enc_attn_ok). */
 int cu_enc_attn_ok(int hd);
-int cu_enc_attention(void *st, const float *q, const float *k, const float *v, float *out, const int *lo,
-                     const int *hi, int n, int nh, int hd, int half_window, int blk0, int n_blk, float scale);
+int cu_enc_attention(void *st, const float *q, const float *k, const float *v, float *out,
+                     const int *lo, const int *hi, const int *blk, int nh, int hd, int half_window,
+                     int blk0, int n_blk, float scale);
 
 /* Tensor parallel (2026-11-30, ROADMAP 5.6). The all-reduce of count
  * floats of partial sums over n_ranks ranks, each on its own stream (and

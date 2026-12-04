@@ -12,8 +12,9 @@
  * has, CPU and GPU take the same token rows:
  *   - one sequence and a batch of three of different lengths (each
  *     attends only to itself; ModernBERT's windowed layers see +-64):
- *     pooled embeddings within ENC_TOL (relative L2) of the CPU's, and the
- *     batch's middle sequence equal to it run alone within the same;
+ *     pooled embeddings within ENC_TOL (relative L2) of the CPU's, and
+ *     each sequence of the batch run alone equal to it bit for bit (a
+ *     server pass coalesces requests, row 3-54), its rank scores too;
  *   - a rank head's scores and a decision head's scores within ENC_TOL of
  *     the CPU's (absolute);
  *   - a 600-row sequence (several attention tiles and query blocks);
@@ -213,6 +214,22 @@ static void one_model(const DvBackendOps *ops, DvDevice *dv, const char *path, T
     int *s3[3] = { ids, ids + 100, ids + 200 };
     for (int q = 0; q < 3; q++) fill_ids(s3[q], n3[q], ew->vocab, 20 + q);
     const EncSeq seqs[3] = { { s3[0], n3[0] }, { s3[1], n3[1] }, { s3[2], n3[2] } };
+    /* Each sequence alone pools to the bits it gets in the batch (row 3-54: the server
+     * coalesces concurrent requests into one pass, and a reply must equal the request
+     * alone). The batch puts the 70-row sequence at row 5 and the 33-row one at row 75,
+     * off any 16-row block of the step, and their rows past the 16 and 64 rows at which
+     * a kernel picked by the pass's size would change. */
+    {
+        float *pb = (float *)malloc((size_t)dim * 3 * sizeof(float));
+        int same = 0, ok = pb && encoder_embed_seqs(ew, seqs, 3, ENC_POOL_MEAN, pb, &gpu) == TN_OK;
+        for (int q = 0; ok && q < 3; q++)
+            same += encoder_embed_seqs(ew, &seqs[q], 1, ENC_POOL_MEAN, a, &gpu) == TN_OK &&
+                    memcmp(a, pb + (size_t)q * dim, (size_t)dim * sizeof(float)) == 0;
+        snprintf(msg, sizeof(msg), "each sequence alone pools to its bits in the batch (%d of 3)",
+                 same);
+        TEST_ASSERT(ok && same == 3, msg);
+        free(pb);
+    }
     if (ew->rank && ew->rank->cls_out.w) {
         const int no = ew->rank->n_out;
         float rc[3 * 4], rg[3 * 4], r1[4];
@@ -222,8 +239,9 @@ static void one_model(const DvBackendOps *ops, DvDevice *dv, const char *path, T
         for (int q = 0; ok && q < 3; q++) worst = fmax(worst, fabs(rg[q * no] - rc[q * no]));
         snprintf(msg, sizeof(msg), "rank scores of a 3-sequence batch are the CPU's (max diff %.3g)", worst);
         TEST_ASSERT(ok && worst < score_tol, msg);
-        snprintf(msg, sizeof(msg), "a sequence alone scores as in the batch (%.3g)", ok ? fabs(r1[0] - rg[no]) : 1.0);
-        TEST_ASSERT(ok && fabs(r1[0] - rg[no]) < score_tol, msg);
+        snprintf(msg, sizeof(msg), "a sequence alone scores as in the batch, bit for bit (%.3g)",
+                 ok ? fabs(r1[0] - rg[no]) : 1.0);
+        TEST_ASSERT(ok && memcmp(r1, rg + no, (size_t)no * sizeof(float)) == 0, msg);
     }
     if (ew->decision) {
         const int rows[3][2] = { { 1, 4 }, { 3, 60 }, { 0, 32 } };

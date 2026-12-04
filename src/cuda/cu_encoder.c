@@ -4,6 +4,7 @@
  */
 #include "cuda/cu_encoder.h"
 
+#include "backend/enc_blocks.h"
 #include "cuda/cu_compat.h"
 #include "cuda/cu_kernels.h"
 
@@ -38,11 +39,13 @@ struct CuEnc {
     int n_l, n_d;
     /* Scratch for cap rows: x, t, q, k, v, ao [cap][dim]; hu [cap][2 ff];
      * hg [cap][ff]; xh, f16 inputs [cap][max(dim, ff)]; meta: lo, hi,
-     * pos [cap] ints. */
-    int cap;
+     * pos [cap] ints, then the attention's query blocks (each one's first
+     * row, at most cap). */
+    int cap, n_blk;
     float *x, *t, *q, *k, *v, *ao, *hu, *hg;
     void *xh;
     int *meta;
+    int *blk_host;                         /* the query blocks' host copy [cap] */
     /* RoPE (cos, sin) tables [pos][hd / 2] for positions < cs_n. */
     float *cs, *cs_swa, *freq, *freq_swa;
     int cs_n;
@@ -88,9 +91,12 @@ static void ew(Rec *r, float *x, const float *y, size_t n, int m, int op, int su
     chk(r, cu_enc_ew(stream(r->e), x, y, n, m, op, sub));
 }
 
-/* out[rows][L->d] = in[rows][L->n] W^T (+ b), in row chunks of at most
- * CU_ENC_SUBMIT_FLOPS: cuBLAS in f32 for F32 weights, else over the F16
- * copy with the input rounded to f16 (f32 accumulation). */
+/* out[rows][L->d] = in[rows][L->n] W^T (+ b), a call per sequence in row chunks of at most
+ * CU_ENC_SUBMIT_FLOPS: cuBLAS in f32 for F32 weights, else over the F16 copy with the input
+ * rounded to f16 (f32 accumulation). cuBLAS picks its algorithm by the call's shape, and a
+ * row's bits change with m (a T4, CUDA 13.0: at every m of 1 to 512 tried, row 3-54), so
+ * each sequence is a call of its own: a request coalesced with others gets the bits it
+ * gets alone. */
 static void lin(Rec *r, const ELin *L, const float *in, float *out, int rows) {
     CuEnc *e = r->e;
     cublasHandle_t h = (cublasHandle_t)cu_dev_blas(e->dev);
@@ -98,21 +104,25 @@ static void lin(Rec *r, const ELin *L, const float *in, float *out, int rows) {
     const double per_row = 2.0 * L->n * L->d;
     int chunk = (int)(CU_ENC_SUBMIT_FLOPS / per_row);
     chunk = chunk < 256 ? 256 : chunk - chunk % 64;
-    for (int r0 = 0; r0 < rows; r0 += chunk) {
-        const int m = rows - r0 < chunk ? rows - r0 : chunk;
-        if (rec_spend(r, per_row * m) != 0) return;
-        const float *x = in + (size_t)r0 * L->n;
-        float *o = out + (size_t)r0 * L->d;
-        cublasStatus_t st;
-        if (L->f32) {
-            st = cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, L->d, m, L->n, &one, (const float *)L->w, L->n, x, L->n,
-                             &zero, o, L->d);
-        } else {
-            chk(r, cu_f32_to_f16(stream(e), x, e->xh, (size_t)m * L->n));
-            st = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, L->d, m, L->n, &one, L->w, CUDA_R_16F, L->n, e->xh,
-                              CUDA_R_16F, L->n, &zero, o, CUDA_R_32F, L->d, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    for (int a = 0; a < rows; a = r->s->hi[a]) {
+        const int end = r->s->hi[a];
+        for (int r0 = a; r0 < end; r0 += chunk) {
+            const int m = end - r0 < chunk ? end - r0 : chunk;
+            if (rec_spend(r, per_row * m) != 0) return;
+            const float *x = in + (size_t)r0 * L->n;
+            float *o = out + (size_t)r0 * L->d;
+            cublasStatus_t st;
+            if (L->f32) {
+                st = cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, L->d, m, L->n, &one,
+                                 (const float *)L->w, L->n, x, L->n, &zero, o, L->d);
+            } else {
+                chk(r, cu_f32_to_f16(stream(e), x, e->xh, (size_t)m * L->n));
+                st = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, L->d, m, L->n, &one, L->w,
+                                  CUDA_R_16F, L->n, e->xh, CUDA_R_16F, L->n, &zero, o, CUDA_R_32F,
+                                  L->d, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            }
+            if (st != CUBLAS_STATUS_SUCCESS && r->rc == 0) r->rc = -1;
         }
-        if (st != CUBLAS_STATUS_SUCCESS && r->rc == 0) r->rc = -1;
     }
     if (L->b) ew(r, out, L->b, (size_t)rows * L->d, L->d, CU_ENC_EW_BIAS, 0);
 }
@@ -128,11 +138,12 @@ static void attention(Rec *r, const ELayer *L, const float *in, int n, const flo
                       double keys) {
     CuEnc *e = r->e;
     const int *lo = e->meta, *hi = e->meta + e->cap, *pos = e->meta + 2 * e->cap;
+    const int *blk = e->meta + 3 * e->cap;
     lin(r, &L->q, in, e->q, n);
     lin(r, &L->k, in, e->k, n);
     lin(r, &L->v, in, e->v, n);
     if (cs && rec_spend(r, 6.0 * n * e->dim) == 0) chk(r, cu_enc_rope(stream(e), e->q, e->k, pos, cs, n, e->nh, e->hd));
-    const int blocks = (n + ENC_QB - 1) / ENC_QB;
+    const int blocks = e->n_blk;
     const double total = 4.0 * keys * e->dim;
     int pieces = (int)ceil(total / CU_ENC_SUBMIT_FLOPS);
     if (pieces < 1) pieces = 1;
@@ -141,8 +152,8 @@ static void attention(Rec *r, const ELayer *L, const float *in, int n, const flo
     for (int b0 = 0; b0 < blocks; b0 += per) {
         const int nb = blocks - b0 < per ? blocks - b0 : per;
         if (rec_spend(r, total * nb / blocks) != 0) return;
-        chk(r, cu_enc_attention(stream(e), e->q, e->k, e->v, e->ao, lo, hi, n, e->nh, e->hd, half_window, b0, nb,
-                                1.0f / sqrtf((float)e->hd)));
+        chk(r, cu_enc_attention(stream(e), e->q, e->k, e->v, e->ao, lo, hi, blk, e->nh, e->hd,
+                                half_window, b0, nb, 1.0f / sqrtf((float)e->hd)));
     }
 }
 
@@ -265,6 +276,8 @@ static void free_scratch(CuEnc *e) {
     e->x = e->t = e->q = e->k = e->v = e->ao = e->hu = e->hg = NULL;
     e->xh = NULL;
     e->meta = NULL;
+    free(e->blk_host);
+    e->blk_host = NULL;
     e->cap = 0;
     e->scratch_bytes = 0;
 }
@@ -370,13 +383,14 @@ static int ensure_scratch(CuEnc *e, int n) {
     int bad = 0;
     for (int i = 0; i < 6; i++) bad |= dmalloc(six[i], nd);
     bad |= dmalloc(&e->hu, 2 * nf) | dmalloc(&e->hg, nf) | dmalloc(&e->xh, (size_t)n * wide * 2) |
-           dmalloc(&e->meta, (size_t)n * 12);
-    if (bad) {
+           dmalloc(&e->meta, (size_t)n * 16);
+    e->blk_host = (int *)malloc((size_t)n * sizeof(int));
+    if (bad || !e->blk_host) {
         free_scratch(e);
         return -1;
     }
     e->cap = n;
-    e->scratch_bytes = 6 * nd + 3 * nf + (size_t)n * wide * 2 + (size_t)n * 12;
+    e->scratch_bytes = 6 * nd + 3 * nf + (size_t)n * wide * 2 + (size_t)n * 16;
     return 0;
 }
 
@@ -454,10 +468,15 @@ int cu_enc_run(CuEnc *e, const DvEncStep *s) {
      * copies. */
     cudaStream_t st = (cudaStream_t)stream(e);
     const size_t nd = (size_t)n * e->dim * 4;
-    if (cudaMemcpyAsync(e->x, s->x, nd, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+    e->n_blk = dv_enc_blocks(s->hi, n, ENC_QB, e->blk_host);
+    if (e->n_blk <= 0 ||
+        cudaMemcpyAsync(e->x, s->x, nd, cudaMemcpyHostToDevice, st) != cudaSuccess ||
         cudaMemcpyAsync(e->meta, s->lo, (size_t)n * 4, cudaMemcpyHostToDevice, st) != cudaSuccess ||
         cudaMemcpyAsync(e->meta + e->cap, s->hi, (size_t)n * 4, cudaMemcpyHostToDevice, st) != cudaSuccess ||
-        cudaMemcpyAsync(e->meta + 2 * e->cap, s->pos, (size_t)n * 4, cudaMemcpyHostToDevice, st) != cudaSuccess)
+        cudaMemcpyAsync(e->meta + 2 * e->cap, s->pos, (size_t)n * 4, cudaMemcpyHostToDevice,
+                        st) != cudaSuccess ||
+        cudaMemcpyAsync(e->meta + 3 * e->cap, e->blk_host, (size_t)e->n_blk * 4,
+                        cudaMemcpyHostToDevice, st) != cudaSuccess)
         return run_failed(e, n, "the rows' upload");
     double keys, keys_swa;
     count_keys(e, s, &keys, &keys_swa);

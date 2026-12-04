@@ -2164,8 +2164,9 @@ extern "C" int cu_enc_rope(void *st, float *q, float *k, const int *pos, const f
     return LAUNCHED();
 }
 
-/* Bidirectional attention, one block per (QB query rows, head), as
- * enc_attn.comp: each row's key range from lo, hi and the window, the
+/* Bidirectional attention, one block per (up to QB query rows of one
+ * sequence from blk[], head), as enc_attn.comp: each row's key range from
+ * lo, hi and the window, the
  * block walking their union in tiles of TK keys staged in shared memory,
  * an online softmax per row in f32. q, k, v, out [n][nh * HD]. */
 #define ENC_QB 16
@@ -2175,15 +2176,15 @@ extern "C" int cu_enc_rope(void *st, float *q, float *k, const int *pos, const f
 template <int HD>
 __global__ void __launch_bounds__(ENC_THREADS)
 enc_attn_kernel(const float *__restrict__ q, const float *__restrict__ k, const float *__restrict__ v,
-                float *__restrict__ out, const int *__restrict__ lo, const int *__restrict__ hi, int n, int nh,
-                int half_window, int blk0, float scale) {
+                float *__restrict__ out, const int *__restrict__ lo, const int *__restrict__ hi,
+                const int *__restrict__ blk, int nh, int half_window, int blk0, float scale) {
     constexpr int H4 = HD / 4, NO = (ENC_QB * H4 + ENC_THREADS - 1) / ENC_THREADS;
     constexpr int SPT = ENC_QB * ENC_TK / ENC_THREADS;
     __shared__ float4 Qs[ENC_QB * H4], Ks[H4 * ENC_TK], Vs[ENC_TK * H4];
     __shared__ float S[ENC_QB * ENC_TK], Ms[ENC_QB], Cs[ENC_QB], Ls[ENC_QB];
     __shared__ int R0[ENC_QB], R1[ENC_QB], U[2];
-    const int i0 = (blk0 + (int)blockIdx.x) * ENC_QB, h = blockIdx.y, tid = threadIdx.x;
-    const int nr = min(ENC_QB, n - i0), dim = nh * HD;
+    const int i0 = blk[blk0 + (int)blockIdx.x], h = blockIdx.y, tid = threadIdx.x;
+    const int nr = min(ENC_QB, hi[i0] - i0), dim = nh * HD;
     if (tid < ENC_QB) {
         int a = 0, b = 0;
         if (tid < nr) {
@@ -2287,17 +2288,20 @@ enc_attn_kernel(const float *__restrict__ q, const float *__restrict__ k, const 
 
 extern "C" int cu_enc_attn_ok(int hd) { return hd == 32 || hd == 64 || hd == 128; }
 
-extern "C" int cu_enc_attention(void *st, const float *q, const float *k, const float *v, float *out, const int *lo,
-                                const int *hi, int n, int nh, int hd, int half_window, int blk0, int n_blk,
-                                float scale) {
+extern "C" int cu_enc_attention(void *st, const float *q, const float *k, const float *v,
+                                float *out, const int *lo, const int *hi, const int *blk, int nh,
+                                int hd, int half_window, int blk0, int n_blk, float scale) {
     if (n_blk <= 0) return 0;
     dim3 g((unsigned)n_blk, (unsigned)nh);
     if (hd == 32)
-        enc_attn_kernel<32><<<g, ENC_THREADS, 0, ST(st)>>>(q, k, v, out, lo, hi, n, nh, half_window, blk0, scale);
+        enc_attn_kernel<32><<<g, ENC_THREADS, 0, ST(st)>>>(q, k, v, out, lo, hi, blk, nh,
+                                                           half_window, blk0, scale);
     else if (hd == 64)
-        enc_attn_kernel<64><<<g, ENC_THREADS, 0, ST(st)>>>(q, k, v, out, lo, hi, n, nh, half_window, blk0, scale);
+        enc_attn_kernel<64><<<g, ENC_THREADS, 0, ST(st)>>>(q, k, v, out, lo, hi, blk, nh,
+                                                           half_window, blk0, scale);
     else if (hd == 128)
-        enc_attn_kernel<128><<<g, ENC_THREADS, 0, ST(st)>>>(q, k, v, out, lo, hi, n, nh, half_window, blk0, scale);
+        enc_attn_kernel<128><<<g, ENC_THREADS, 0, ST(st)>>>(q, k, v, out, lo, hi, blk, nh,
+                                                            half_window, blk0, scale);
     else
         return -1;
     return LAUNCHED();

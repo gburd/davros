@@ -5,6 +5,7 @@
  */
 #include "gpu/vk_encoder.h"
 
+#include "backend/enc_blocks.h"
 #include "gpu/vk_model.h"
 #include "gpu/vk_shaders.h"
 
@@ -33,7 +34,11 @@ typedef struct { uint64_t w, x, out; uint32_t n, d, rows, wtype, accumulate, pad
 typedef struct { uint64_t x, w, b, out; uint32_t n, rows; float eps; } PLn;
 typedef struct { uint64_t x, y; uint32_t n, m, op, sub; } PEw;
 typedef struct { uint64_t q, k, pos, cs; uint32_t rows, nh, hd; } PRope;
-typedef struct { uint64_t q, k, v, out, lo, hi; uint32_t n, nh, half_window, blk0; float scale; } PAttn;
+typedef struct {
+    uint64_t q, k, v, out, lo, hi, blk;
+    uint32_t n, nh, half_window, blk0;
+    float scale;
+} PAttn;
 
 enum { EW_ADD = 0, EW_BIAS = 1, EW_GELU = 2, EW_RELU = 3, EW_MUL_SILU = 4, EW_GLU = 5 };
 
@@ -59,8 +64,9 @@ struct VkEnc {
     VkPipe *p_mv, *p_mm, *p_cm, *p_cm_s, *p_ln, *p_ew, *p_rope, *p_attn;
     uint32_t cm_bm, cm_bn;
     /* Scratch for cap rows: x, t, q, k, v, ao [cap][dim]; hu [cap][2 ff];
-     * hg [cap][ff]; meta: lo, hi, pos [cap] ints. */
-    int cap;
+     * hg [cap][ff]; meta: lo, hi, pos [cap] ints, then the attention's
+     * query blocks (each one's first row, at most cap). */
+    int cap, n_blk;
     VkBuf *x, *t, *q, *k, *v, *ao, *hu, *hg, *meta;
     /* RoPE (cos, sin) tables [pos][hd / 2] for positions < cs_n: the
      * global layers' base and the windowed layers'. */
@@ -120,34 +126,55 @@ static void ew(Rec *r, VkBuf *x, VkBuf *y, size_t n, int m, int op, int sub) {
     rec_barrier(r);
 }
 
+/* The projection kernels: matvec, the small and the large cooperative-matrix shapes, the
+ * tiled matmul. */
+enum { LIN_MV, LIN_CM_S, LIN_CM, LIN_MM };
+
+/* The kernel lin() runs for a sequence of `rows` rows of L. Each kernel gives a row the
+ * same bits whichever rows share its dispatch, but the kernels sum a row's products in
+ * different orders, so the pick follows the row's own sequence (row 3-54): a request
+ * coalesced with others takes the kernel it takes alone. */
+static int lin_kind(const VkEnc *e, const ELin *L, int rows) {
+    const int cm = e->p_cm && L->wt != 0;
+    if (rows <= (cm ? MV_ROWS_CM : MV_ROWS)) return LIN_MV;
+    if (cm) return rows <= CM_SMALL_ROWS ? LIN_CM_S : LIN_CM;
+    return LIN_MM;
+}
+
 /* out[rows][L->d] = in[rows][L->n] W^T (+ b), then a barrier. F32 weights
  * stay on the f32 kernels; the others take cooperative matrices (inputs
  * rounded to f16, as the decoder's prompt steps) where the device has
- * them. The kernel follows from all the rows, so a row gets the same bits
- * in any chunk; rows go in chunks of at most ENC_SUBMIT_FLOPS of work, so
- * no single dispatch holds a submit (and the abort poll) much longer. */
+ * them. Each run of whole sequences that take one kernel (lin_kind) is a
+ * dispatch, so a row gets the same bits in any pass; rows go in chunks of
+ * at most ENC_SUBMIT_FLOPS of work, so no single dispatch holds a submit
+ * (and the abort poll) much longer. */
 static void lin(Rec *r, const ELin *L, VkBuf *in, VkBuf *out, int rows) {
     VkEnc *e = r->e;
-    const int cm = e->p_cm && L->wt != 0;
-    const int vec = rows <= (cm ? MV_ROWS_CM : MV_ROWS), cm_s = cm && rows <= CM_SMALL_ROWS;
     const double per_row = 2.0 * L->n * L->d;
     int chunk = (int)(ENC_SUBMIT_FLOPS / per_row);
     chunk = chunk < 256 ? 256 : chunk - chunk % 64;
-    for (int r0 = 0; r0 < rows; r0 += chunk) {
-        const int m = rows - r0 < chunk ? rows - r0 : chunk;
-        if (rec_spend(r, per_row * m) != 0) return;
-        PMatmul p = { vk_buf_addr(L->w), vk_buf_addr(in) + (uint64_t)r0 * L->n * 4,
-                      vk_buf_addr(out) + (uint64_t)r0 * L->d * 4, (uint32_t)L->n, (uint32_t)L->d, (uint32_t)m,
-                      (uint32_t)L->wt, 0, 0 };
-        if (vec)
-            vk_dispatch(e->vk, e->p_mv, &p, (uint32_t)(L->d + 7) / 8, 1, 1);
-        else if (cm_s)
-            vk_dispatch(e->vk, e->p_cm_s, &p, (uint32_t)(L->d + 63) / 64, (uint32_t)(m + 15) / 16, 1);
-        else if (cm)
-            vk_dispatch(e->vk, e->p_cm, &p, ((uint32_t)L->d + e->cm_bn - 1) / e->cm_bn,
-                        ((uint32_t)m + e->cm_bm - 1) / e->cm_bm, 1);
-        else
-            vk_dispatch(e->vk, e->p_mm, &p, (uint32_t)(L->d + 63) / 64, (uint32_t)(m + 63) / 64, 1);
+    /* Runs of whole sequences that take one kernel, each in chunks of rows. */
+    for (int a = 0, b; a < rows; a = b) {
+        const int kind = lin_kind(e, L, r->s->hi[a] - a);
+        for (b = r->s->hi[a]; b < rows && lin_kind(e, L, r->s->hi[b] - b) == kind;) b = r->s->hi[b];
+        for (int r0 = a; r0 < b; r0 += chunk) {
+            const int m = b - r0 < chunk ? b - r0 : chunk;
+            if (rec_spend(r, per_row * m) != 0) return;
+            const uint64_t xa = vk_buf_addr(in) + (uint64_t)r0 * L->n * 4;
+            const uint64_t oa = vk_buf_addr(out) + (uint64_t)r0 * L->d * 4;
+            PMatmul p = { vk_buf_addr(L->w), xa, oa, (uint32_t)L->n, (uint32_t)L->d, (uint32_t)m,
+                          (uint32_t)L->wt, 0, 0 };
+            const uint32_t gm = (uint32_t)m, gd = (uint32_t)L->d;
+            if (kind == LIN_MV)
+                vk_dispatch(e->vk, e->p_mv, &p, (gd + 7) / 8, 1, 1);
+            else if (kind == LIN_CM_S)
+                vk_dispatch(e->vk, e->p_cm_s, &p, (gd + 63) / 64, (gm + 15) / 16, 1);
+            else if (kind == LIN_CM)
+                vk_dispatch(e->vk, e->p_cm, &p, (gd + e->cm_bn - 1) / e->cm_bn,
+                            (gm + e->cm_bm - 1) / e->cm_bm, 1);
+            else
+                vk_dispatch(e->vk, e->p_mm, &p, (gd + 63) / 64, (gm + 63) / 64, 1);
+        }
     }
     rec_barrier(r);
     if (L->b) ew(r, out, L->b, (size_t)rows * L->d, L->d, EW_BIAS, 0);
@@ -179,7 +206,7 @@ static void attention(Rec *r, const ELayer *L, VkBuf *in, int n, VkBuf *cs, int 
     }
     /* Each submit takes a share of the blocks (rows of a block see about
      * the same keys, so the work splits about evenly). */
-    const int blocks = (n + ENC_QB - 1) / ENC_QB;
+    const int blocks = e->n_blk;
     const double total = 4.0 * keys * e->dim;
     int pieces = (int)ceil(total / ENC_SUBMIT_FLOPS);
     if (pieces < 1) pieces = 1;
@@ -188,8 +215,9 @@ static void attention(Rec *r, const ELayer *L, VkBuf *in, int n, VkBuf *cs, int 
     for (int b0 = 0; b0 < blocks; b0 += per) {
         const int nb = blocks - b0 < per ? blocks - b0 : per;
         if (rec_spend(r, total * nb / blocks) != 0) return;
+        const uint64_t meta = vk_buf_addr(e->meta);
         PAttn p = { vk_buf_addr(e->q), vk_buf_addr(e->k), vk_buf_addr(e->v), vk_buf_addr(e->ao),
-                    vk_buf_addr(e->meta), vk_buf_addr(e->meta) + (uint64_t)e->cap * 4, (uint32_t)n,
+                    meta, meta + (uint64_t)e->cap * 4, meta + (uint64_t)e->cap * 12, (uint32_t)n,
                     (uint32_t)e->nh, (uint32_t)half_window, (uint32_t)b0, 1.0f / sqrtf((float)e->hd) };
         vk_dispatch(e->vk, e->p_attn, &p, (uint32_t)nb, (uint32_t)e->nh, 1);
     }
@@ -430,13 +458,13 @@ static int ensure_scratch(VkEnc *e, int n) {
     for (int i = 0; i < 6; i++) *six[i] = vk_buf_new(e->vk, nd, 0);
     e->hu = vk_buf_new(e->vk, 2 * nf, 0);
     e->hg = vk_buf_new(e->vk, nf, 0);
-    e->meta = vk_buf_new(e->vk, (size_t)n * 12, 0);
+    e->meta = vk_buf_new(e->vk, (size_t)n * 16, 0);
     if (!e->x || !e->t || !e->q || !e->k || !e->v || !e->ao || !e->hu || !e->hg || !e->meta) {
         free_scratch(e);
         return -1;
     }
     e->cap = n;
-    e->scratch_bytes = 6 * nd + 3 * nf + (size_t)n * 12;
+    e->scratch_bytes = 6 * nd + 3 * nf + (size_t)n * 16;
     return 0;
 }
 
@@ -502,11 +530,18 @@ int vk_enc_run(VkEnc *e, const DvEncStep *s) {
     if (ensure_scratch(e, n) != 0 || (e->ew->rope && !head && ensure_rope(e, max_pos) != 0))
         return run_failed(e, n, "the scratch (out of device memory)");
     const size_t nd = (size_t)n * e->dim * 4;
-    if (vk_upload(e->vk, e->x, 0, s->x, nd) != 0 ||
-        vk_upload(e->vk, e->meta, 0, s->lo, (size_t)n * 4) != 0 ||
-        vk_upload(e->vk, e->meta, (size_t)e->cap * 4, s->hi, (size_t)n * 4) != 0 ||
-        vk_upload(e->vk, e->meta, (size_t)e->cap * 8, s->pos, (size_t)n * 4) != 0)
-        return run_failed(e, n, "the rows' upload");
+    /* lo, hi, pos and the query blocks in meta's layout, one upload (each is a submit). */
+    int *mh = (int *)malloc((size_t)e->cap * 4 * sizeof(int));
+    e->n_blk = mh ? dv_enc_blocks(s->hi, n, ENC_QB, mh + 3 * (size_t)e->cap) : -1;
+    if (mh) {
+        memcpy(mh, s->lo, (size_t)n * sizeof(int));
+        memcpy(mh + e->cap, s->hi, (size_t)n * sizeof(int));
+        memcpy(mh + 2 * (size_t)e->cap, s->pos, (size_t)n * sizeof(int));
+    }
+    const int up = e->n_blk > 0 && vk_upload(e->vk, e->x, 0, s->x, nd) == 0 &&
+                   vk_upload(e->vk, e->meta, 0, mh, ((size_t)e->cap * 3 + (size_t)e->n_blk) * 4) == 0;
+    free(mh);
+    if (!up) return run_failed(e, n, "the rows' upload");
     double keys, keys_swa;
     count_keys(e, s, &keys, &keys_swa);
     /* Step 2: the layers, submitted in pieces. */
