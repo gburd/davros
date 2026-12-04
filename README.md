@@ -100,7 +100,8 @@ Tested end to end:
 | Phi-2, StarCoder2, Granite 3.x, OLMo 2, SmolLM3, Command R7B, Falcon-7B | GGUF (llama.cpp's converter); CPU |
 | OLMoE, Granite 3.x MoE, Phi-3.5-MoE, Qwen1.5-MoE, Qwen2-57B-A14B | GGUF; CPU |
 | Mamba-2, Granite-4.0-H, Falcon-H1, Jamba Reasoning 3B | GGUF; CPU, one request at a time |
-| LFM2, RWKV-7 (RWKV's own tokenizer) | GGUF; CPU |
+| LFM2 | GGUF; CPU |
+| RWKV-7 (RWKV's own tokenizer) | GGUF; CPU, one request at a time |
 | Qwen3.5-MoE (Qwen3.5-35B-A3B) | Q2_K GGUF; CPU |
 | Phi-3.5-mini, Phi-4-mini | Q4_K_M GGUF (pass `--ctx-size 4096` or less for LongRoPE's short factors) |
 | GPT-OSS 20B | MXFP4 GGUF |
