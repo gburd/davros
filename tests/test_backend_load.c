@@ -149,6 +149,23 @@ static void test_loader(void) {
     TEST_ASSERT(a13 != NULL && a13->abi == 13 && dv_op_has(a13, host_ffn_supported),
                 "an ABI 13 module loads, with its MoE split op");
     if (!a13) printf("  ABI 13: %s\n", err);
+    /* Modules of ABI 16 (device_lost) and 17 (the KV ops), before
+     * DvHostFfn's expert_get, expert_put and groups_rows (ABI 18): those
+     * are host-owned fields at the end of DvHostFfn that neither reads, so
+     * each loads with its ops; neither writes groups_rows, so the host
+     * caches no decision for them (cli/device_setup.c, moe_groups_save
+     * skips -1). ABI 16's table ends before the KV ops. */
+    err[0] = '\0';
+    const DvBackendOps *a16 = dv_backend_load("fakeabi16", err, sizeof(err));
+    TEST_ASSERT(a16 != NULL && a16->abi == 16 && dv_op_has(a16, device_lost) &&
+                    a16->device_lost(NULL) == 1 && !dv_op_has(a16, kv_io_info),
+                "an ABI 16 module loads, with device_lost and without the KV ops");
+    if (!a16) printf("  ABI 16: %s\n", err);
+    err[0] = '\0';
+    const DvBackendOps *a17 = dv_backend_load("fakeabi17", err, sizeof(err));
+    TEST_ASSERT(a17 != NULL && a17->abi == 17 && dv_op_has(a17, kv_io_info),
+                "an ABI 17 module loads, with its KV ops");
+    if (!a17) printf("  ABI 17: %s\n", err);
     TEST_ASSERT(ok && dv_op_has(ok, host_ffn_supported), "an ABI 14 table has the MoE split op");
     /* One of that ABI from another build refuses both offers; the reason
      * reported is the build, not "built for backend ABI <min>". */

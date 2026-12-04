@@ -51,6 +51,7 @@ typedef struct {
      * reads from another thread as cpu0's busy time in a MoE split. */
     unsigned long long        calls;
     atomic_llong              busy_ns;
+    atomic_llong              stream_gets;   /* experts the device read through ffn.expert_get */
 } HostFfn;
 
 /* Sets up h to run the FFN of the routed-expert layers among the model's

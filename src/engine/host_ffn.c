@@ -73,6 +73,28 @@ static void host_ffn_par(void *ud, void (*fn)(void *arg, int i0, int i1), void *
     threadpool_dispatch_chunked(h->tp, par_task, &j, n, 1);
 }
 
+/* DvHostFfn.expert_get (--expert-stream): expert e of layer l pinned in
+ * the RAM cache, its matrices in mats; the ref is the slot (-1: the
+ * mapping served it). Each call pins on its own, so the device's refill
+ * threads may ask at once. */
+static int host_ffn_expert_get(void *ud, int layer, int expert, const void *mats[3]) {
+    HostFfn *h = (HostFfn *)ud;
+    ExpertCache *c = moe_stream_cache(h->w);
+    ExpertRef ref;
+    if (!c || expert_cache_acquire(c, layer, &expert, 1, &ref) != 0) return -2;
+    expert_cache_wait(c, layer, &expert, 1, &ref);
+    for (int m = 0; m < 3; m++) mats[m] = ref.p[m];
+    atomic_fetch_add(&h->stream_gets, 1);
+    return ref.slot;
+}
+
+/* DvHostFfn.expert_put: unpins what expert_get pinned. */
+static void host_ffn_expert_put(void *ud, int slot) {
+    HostFfn *h = (HostFfn *)ud;
+    ExpertRef ref = { { NULL, NULL, NULL }, slot };
+    expert_cache_release(moe_stream_cache(h->w), &ref, 1);
+}
+
 /* DAVROS_MOE_STREAM_ROWS (a tuning variable): 0 never streams, N >= 1
  * streams prompt steps of N rows or more; unset, or a value that is not a
  * row count (warned), leaves it to the device's measurement (-1). */
@@ -133,6 +155,10 @@ static int init_layers(HostFfn *h, const Config *cfg, const TransformerWeights *
     h->ffn.stream_rows = &h->stream_rows;
     h->ffn.run_partial = host_ffn_run_partial;
     h->ffn.partial_ok = h->partial_ok;
+    if (moe_stream_cache(w)) {
+        h->ffn.expert_get = host_ffn_expert_get;
+        h->ffn.expert_put = host_ffn_expert_put;
+    }
     return 0;
 }
 

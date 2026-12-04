@@ -60,7 +60,10 @@
  * position: disk checkpoints, ROADMAP 3.15; moving a slot between
  * devices, 5.4). */
 #define DV_ABI_KV_IO 17
-#define DV_BACKEND_ABI DV_ABI_KV_IO
+/* The ABI that added DvHostFfn.expert_get and expert_put (--expert-stream
+ * beside the device): a module of an older ABI reads the mapping. */
+#define DV_ABI_HOST_FFN_STREAM 18
+#define DV_BACKEND_ABI DV_ABI_HOST_FFN_STREAM
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -195,6 +198,15 @@ typedef struct {
      * batched path takes it); the device caches no experts of a layer
      * without it, whose run_partial would fail. */
     const unsigned char *partial_ok;
+    /* --expert-stream beside the device (ABI 18): expert_get(ud, l, e,
+     * mats) points mats[0..2] at expert e of layer l's gate, up and down
+     * matrices as the host holds them (its RAM cache's slot, pinned until
+     * expert_put(ud, ref), or the mapping), and returns ref (>= -1), or
+     * returns -2 when it cannot (the device then reads w's mapping). NULL
+     * without --expert-stream: the device reads the mapping. Called from
+     * par's threads. */
+    int  (*expert_get)(void *ud, int layer, int expert, const void *mats[3]);
+    void (*expert_put)(void *ud, int ref);
 } DvHostFfn;
 
 /* The layer range a DvPart holds and the batch shape it serves. */

@@ -29,8 +29,15 @@
  *         eventfd their waiter thread wrote): a pipe a thread of the module
  *         writes 50 ms after begin;
  *   abi13: an ABI 13 module (the MoE split op, before DvHost.wait_offload):
- *         a full ABI 13 table, so wait_offload is not something it calls.
- * The ok module's table is this ABI's (14).
+ *         a full ABI 13 table, so wait_offload is not something it calls;
+ *   abi16: an ABI 16 module (device_lost, before the KV ops and
+ *         DvHostFfn's expert_get, expert_put and groups_rows): a table
+ *         that ends at device_lost; the host must load it, with
+ *         device_lost and without kv_io_info;
+ *   abi17: an ABI 17 module (the KV ops, before DvHostFfn's three): a
+ *         full table it reads none of the three from; the host must load
+ *         it, with kv_io_info.
+ * The ok module's table is this ABI's.
  * The size, id and ok modules check the host the way a real module does
  * (dv_host_refused).
  */
@@ -47,6 +54,8 @@
 #define FAKE_abi11 8
 #define FAKE_abi12 9
 #define FAKE_abi13 10
+#define FAKE_abi16 11
+#define FAKE_abi17 12
 
 #if FAKE_KIND == FAKE_abi
 static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI + 1, .name = "fakeabi" };
@@ -160,6 +169,23 @@ static const char *a13_host_ffn(const DvDevice *d, const Config *c, const Transf
 }
 static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = 13, .name = "fakeabi13",
                                     .host_ffn_supported = a13_host_ffn };
+#elif FAKE_KIND == FAKE_abi16
+static int a16_lost(const DvPart *p) {
+    (void)p;
+    return 1;
+}
+static const DvBackendOps g_ops = {
+    .size = (uint32_t)(offsetof(DvBackendOps, device_lost) + sizeof(void (*)(void))), .abi = 16,
+    .name = "fakeabi16", .device_lost = a16_lost
+};
+#elif FAKE_KIND == FAKE_abi17
+static int a17_kv_info(const DvPart *p, DvKvIo *info) {
+    (void)p;
+    (void)info;
+    return 0;
+}
+static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = 17, .name = "fakeabi17",
+                                    .kv_io_info = a17_kv_info };
 #else
 static const char *ok_host_ffn(const DvDevice *d, const Config *c, const TransformerWeights *w,
                                const MoEConfig *mc) {
@@ -223,6 +249,22 @@ const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi, char 
     /* ABI 13's dv_host_refused: its own ABI or a newer host. */
     if (abi < 13 || !host || host->abi < 13) {
         snprintf(err, err_cap, "built for backend ABI 13, this davros has %u", (unsigned)abi);
+        return NULL;
+    }
+    (void)mine;
+    return &g_ops;
+#elif FAKE_KIND == FAKE_abi16
+    /* ABI 16's dv_host_refused: its own ABI or a newer host. */
+    if (abi < 16 || !host || host->abi < 16) {
+        snprintf(err, err_cap, "built for backend ABI 16, this davros has %u", (unsigned)abi);
+        return NULL;
+    }
+    (void)mine;
+    return &g_ops;
+#elif FAKE_KIND == FAKE_abi17
+    /* ABI 17's dv_host_refused: its own ABI or a newer host. */
+    if (abi < 17 || !host || host->abi < 17) {
+        snprintf(err, err_cap, "built for backend ABI 17, this davros has %u", (unsigned)abi);
         return NULL;
     }
     (void)mine;

@@ -2837,15 +2837,22 @@ static void cache_fill_task(void *arg, int i0, int i1) {
     const CacheFill *f = (const CacheFill *)arg;
     const VkModel *m = f->m;
     const TransformerWeights *w = m->w;
+    const DvHostFfn *h = m->host;
     for (int r = i0; r < i1; r++) {
         const Layer *y = &m->L[m->c_ref_l[r]];
         int l = m->l0 + m->c_ref_l[r], e = y->ex_of[m->c_ref_s[r]];
         unsigned char *d = f->st + (size_t)r * f->big;
-        expert_to_device(d, (const unsigned char *)w->moe_w1[l][e], y->te13, m->dim, m->ehid);
-        expert_to_device(d + y->s13, (const unsigned char *)w->moe_w3[l][e], y->te13, m->dim,
-                         m->ehid);
-        expert_to_device(d + 2 * y->s13, (const unsigned char *)w->moe_w2[l][e], y->te2, m->ehid,
-                         m->dim);
+        /* --expert-stream: the expert through the host's RAM cache (the
+         * host just ran it: a hit), not the mapping it keeps cold. */
+        const void *mt[3] = { w->moe_w1[l][e], w->moe_w3[l][e], w->moe_w2[l][e] };
+        int ref = h->expert_get ? h->expert_get(h->ud, l, e, mt) : -2;
+        if (ref == -2) {
+            mt[0] = w->moe_w1[l][e]; mt[1] = w->moe_w3[l][e]; mt[2] = w->moe_w2[l][e];
+        }
+        expert_to_device(d, (const unsigned char *)mt[0], y->te13, m->dim, m->ehid);
+        expert_to_device(d + y->s13, (const unsigned char *)mt[1], y->te13, m->dim, m->ehid);
+        expert_to_device(d + 2 * y->s13, (const unsigned char *)mt[2], y->te2, m->ehid, m->dim);
+        if (ref != -2) h->expert_put(h->ud, ref);
     }
 }
 

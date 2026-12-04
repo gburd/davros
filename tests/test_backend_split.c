@@ -61,6 +61,7 @@
 #include "threading/thread_pool.h"
 #include "transformer/dense_matmul_dispatch.h"
 #include "transformer/ffn.h"
+#include "transformer/moe_stream.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -72,6 +73,7 @@
 enum { SEQ = 128, ROWS = 16, DECODE = 32 };
 
 static LoadedModel M;
+static const char *M_PATH;   /* the model file (--expert-stream attaches to it) */
 static ThreadPool *TP;
 static int V;
 
@@ -385,12 +387,27 @@ static void rowcheck_par(void *ud, void (*fn)(void *arg, int i0, int i1), void *
     c->inner->par(c->inner->ud, fn, arg, n);
 }
 
+/* --expert-stream's expert reads pass through to the host. */
+static int rowcheck_get(void *ud, int layer, int expert, const void *mats[3]) {
+    RowCheck *c = (RowCheck *)ud;
+    return c->inner->expert_get(c->inner->ud, layer, expert, mats);
+}
+
+static void rowcheck_put(void *ud, int ref) {
+    RowCheck *c = (RowCheck *)ud;
+    c->inner->expert_put(c->inner->ud, ref);
+}
+
 static int rowcheck_init(RowCheck *c, const DvHostFfn *inner) {
     memset(c, 0, sizeof(*c));
     c->ffn = *inner;
     c->ffn.run = rowcheck_run;
     c->ffn.par = rowcheck_par;
     if (inner->run_partial) c->ffn.run_partial = rowcheck_partial;
+    if (inner->expert_get) {
+        c->ffn.expert_get = rowcheck_get;
+        c->ffn.expert_put = rowcheck_put;
+    }
     c->ffn.ud = c;
     c->inner = inner;
     c->in = (float *)malloc((size_t)ROWS * M.config.dim * sizeof(float));
@@ -429,6 +446,8 @@ static Trace moe_split_case_c(const DvBackendOps *vk, const Trace *a, size_t who
 /* Clears the host's partial_ok for every layer (test hook): what a model
  * whose experts have no fused kernels (DAVROS_MOE_FUSED=0) gives. */
 static int g_no_partial;
+/* The experts the device read through expert_get, summed (moe_split_case_c). */
+static long long g_stream_gets;
 
 static Trace moe_split_case(const DvBackendOps *vk, const Trace *a, size_t whole_b, int n_first,
                             int stream) {
@@ -480,6 +499,7 @@ static Trace moe_split_case_c(const DvBackendOps *vk, const Trace *a, size_t who
     Trace b = trace_rows(&split, 1, a);
     if (cache_used) *cache_used = used;
     if (partial) *partial = rc.partial;
+    g_stream_gets += atomic_load(&h.stream_gets);
     char what[64];
     if (stream) {
         const size_t dv = (size_t)DECODE * V * sizeof(float);
@@ -581,6 +601,28 @@ static void moe_cache_cases(const DvBackendOps *vk, const Trace *a, size_t whole
         TEST_ASSERT(memcmp(ref.decode1, c.decode1, (size_t)DECODE * V * sizeof(float)) == 0,
                     "no layer runs partially on the host: the uncached split's logits");
     trace_free(&c);
+    /* --expert-stream (5-56): the cache's refills read through the host's
+     * RAM cache (DvHostFfn.expert_get) instead of the mapping: the same
+     * bytes, so the cached split's logits bit for bit, and every refill
+     * asked the host. */
+    Trace d0 = moe_split_case_c(vk, a, whole_b, n, 0, want, NULL, NULL);
+    const MoeStreamOpts so = { 64u << 20, 0, 0, 1, ROWS, NULL, 1 };
+    if (moe_stream_attach(&M.weights, &M.config, &M.moe_config, &M.gguf_hdr, M_PATH,
+                          src_model_data_offset(M.src), &so) == 0) {
+        g_stream_gets = 0;
+        Trace d = moe_split_case_c(vk, a, whole_b, n, 0, want, NULL, NULL);
+        moe_stream_detach(&M.weights);
+        printf("  --expert-stream: %lld experts the device read through the host's cache\n",
+               g_stream_gets);
+        TEST_ASSERT(g_stream_gets > 0, "--expert-stream: the refills read through expert_get");
+        if (d0.ok && d.ok && d0.decode1 && d.decode1)
+            TEST_ASSERT(memcmp(d0.decode1, d.decode1, (size_t)DECODE * V * sizeof(float)) == 0,
+                        "--expert-stream: the cached split's logits bit for bit");
+        trace_free(&d);
+    } else {
+        TEST_ASSERT(0, "--expert-stream attached to the test model");
+    }
+    trace_free(&d0);
     setenv("DAVROS_VK_MOE_GROUPS", "0", 1);
     trace_free(&ref);
 }
@@ -792,6 +834,7 @@ int main(void) {
     TP = threadpool_create(getenv("DAVROS_SPLIT_THREADS") ? atoi(getenv("DAVROS_SPLIT_THREADS")) : 4);
     memset(&M, 0, sizeof(M));
     TEST_ASSERT(load_gguf_model(&M, path, true, 0, TP, false) == TN_OK, "load model");
+    M_PATH = path;
     V = M.config.vocab_size;
     cpu_backend_set_pool(TP);
     int k = getenv("DAVROS_SPLIT_K") ? atoi(getenv("DAVROS_SPLIT_K")) : M.config.n_layers / 2;
