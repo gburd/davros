@@ -315,6 +315,70 @@ kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 kill_worker
 start_worker || { echo "worker did not restart"; exit 1; }
 
+# A slow coordinator (reviews w8-api8c-2 F1, w8-api8c-3 F5/F6): pinned to
+# one CPU beside 47 busy loops, it runs a row in about 0.25 s. The same
+# prompt goes once by one-row frames (a worker with DAVROS_TEST_NO_ROWS) and
+# once by rows, the loops running for both. Each chunk's flight (the frame
+# sent to its reply read) is what the worker waits for its next frame, or
+# what its reply waits unread: every one must stay inside the worker's
+# 10 s TCP user timeout (the sizing caps a frame at 5 s). The sizes: from
+# the third chunk on, none (but the last, the remainder) under a quarter
+# of the one before (sizing by the step's time over the wrong chunk swung
+# 44 then 3), and at most a quarter as many chunks as rows (sizing by the
+# average cost per row ratcheted to one row a chunk). And the rows must
+# come through at least 1.5 times as fast as one-row frames: a 135M model's
+# chunk costs mostly per row here, so rows buy about 2x (arnold: 73 s
+# against 152 s), and a fall back to one row a chunk is about 1x. The
+# weight-bound case (review w8-api8c-3 F6, where t / k sizing ratchets to
+# one row) is test_tensor_rpc's test_rows_fixed_plus_per_row, with
+# simulated hosts, so it does not depend on this host's speed.
+if command -v taskset > /dev/null; then
+    CPU=$(( $(nproc) - 1 ))
+    slow_run() {   # tag: the prompt on the pinned coordinator; sets $secs
+        local t0 t1
+        HOGS=()
+        for _ in $(seq 1 47); do taskset -c "$CPU" bash -c 'while :; do :; done' & HOGS+=($!); done
+        t0=$(date +%s%N)
+        taskset -c "$CPU" $BIN --model "$MODEL" --threads 1 --no-update-check "${REMOTE[@]}" \
+            "${LONG[@]:0:2}" --max-tokens 1 --temperature 0 --log-level debug \
+            > "$TMP/slow-$1.out" 2> "$TMP/slow-$1.err"
+        rc=$?
+        t1=$(date +%s%N)
+        secs=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.1f", (b - a) / 1e9 }')
+        kill "${HOGS[@]}" 2>/dev/null; wait "${HOGS[@]}" 2>/dev/null
+    }
+    kill_worker
+    export DAVROS_TEST_NO_ROWS=1
+    start_worker || { echo "worker did not restart"; exit 1; }
+    unset DAVROS_TEST_NO_ROWS
+    slow_run one; rc_one=$rc t_one=$secs
+    kill_worker
+    start_worker || { echo "worker did not restart"; exit 1; }
+    slow_run rows; t_rows=$secs
+    flights=$(grep -o 'rows at [0-9]*: flight [0-9.]*' "$TMP/slow-rows.err" | sed 's/.* //')
+    # Each chunk once: the first (run alone, "...: N s; then"), then each
+    # chunk's pipeline step ("...: flight").
+    sizes=$(grep -oE 'chunk [0-9]+ rows at [0-9]+: ([0-9.]+ s; then|flight)' "$TMP/slow-rows.err" |
+            awk '{print $2}')
+    worst=$(echo "$flights" | sort -g | tail -1)
+    n_ch=$(echo "$sizes" | grep -c .)
+    rows=$(grep -o 'prefill: [0-9]* rows' "$TMP/slow-rows.err" | head -1 | awk '{print $2}')
+    bad_drop=$(echo "$sizes" | awk 'NR > 2 && p > 0 && $1 * 4 < p { b++ } { p = $1 } END { print b + 0 }')
+    last_drop=$(echo "$sizes" | awk '{ v[NR] = $1 } END { print (NR > 2 && v[NR] * 4 < v[NR - 1]) ? 1 : 0 }')
+    if [ "$rc" = 0 ] && [ "$rc_one" = 0 ] && grep -q 'prefill: .* Success (pipelined)' "$TMP/slow-rows.err" &&
+       [ "$n_ch" -ge 4 ] && [ "$((n_ch * 4))" -le "${rows:-0}" ] &&
+       [ "$((bad_drop - last_drop))" -le 0 ] &&
+       awk -v w="$worst" 'BEGIN { exit !(w < 8.0) }' &&
+       awk -v a="$t_rows" -v b="$t_one" 'BEGIN { exit !(a * 1.5 <= b) }'; then
+        pass "a slow coordinator: $rows rows in $n_ch chunks, longest flight $worst s, $t_rows s against $t_one s by one-row frames"
+    else
+        fail "a slow coordinator: rc=$rc/$rc_one $n_ch chunks for ${rows:-?} rows (drops $bad_drop), longest flight '$worst' s, rows $t_rows s, one-row $t_one s"
+        echo "    sizes: $(echo "$sizes" | tr '\n' ' ')"
+    fi
+else
+    skip "a slow coordinator: no taskset"
+fi
+
 # A coordinator holds the worker (a long generation) while a second tries.
 $BIN "${COMMON[@]}" "${REMOTE[@]}" --prompt "Tell me a long story." --max-tokens 200 \
     --ignore-eos --temperature 0 > "$TMP/hold.out" 2>&1 &

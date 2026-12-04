@@ -370,9 +370,11 @@ static void listener_main(void *arg) {
          * that stops reading its reply for WORKER_PEER_DEAD_S, once the
          * reply fills its receive window (a zero window). A FORWARD reply
          * (16 + 4 * dim bytes) fits a default socket buffer; a FORWARD_ROWS
-         * reply may not, but the coordinator reads each reply before it
-         * runs anything else (dist_prefill.c), so its window reopens within
-         * the reply's own transfer time. */
+         * reply may not, and the coordinator reads it only after it ran the
+         * next chunk's layers below this range (dist_prefill.c's pipeline).
+         * dist_prefill sizes each chunk to about DIST_CHUNK_BUDGET_S of
+         * compute, well inside WORKER_PEER_DEAD_S, so the window reopens
+         * in time. */
         co.keepalive = 1;
         co.keepidle_s = WORKER_KEEPIDLE_S;
         co.keepintvl_s = WORKER_KEEPINTVL_S;

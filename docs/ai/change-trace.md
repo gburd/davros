@@ -4,6 +4,67 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-04: prompt rows per frame, then chunks overlapped, across --remote-layers stages (wip/w8-api8c, ROADMAP 3.13, row 3-20)
+
+- What: a new frame FORWARD_ROWS (tensor_rpc.h) carries 1 to 64 prompt rows; a worker that takes
+  them says so in `RpcInfo.caps` (was `reserved1`) and runs the rows batched through
+  `transformer_forward_layers`. `dist_prefill()` (distributed/dist_prefill.c, new) is the
+  coordinator's chunked prefill under a plan: the local ranges batched, each remote range one
+  frame per chunk, the head on the last row; `generate.c`'s `prefill_remote()` calls it. With one
+  remote range it pipelines: while the worker runs chunk c, the coordinator runs chunk c + 1's
+  layers below the range, reads c's reply, sends c + 1, and runs c's layers above. One frame is in
+  flight at a time, so no duplex socket I/O and no deadlock; a reply waits unread while the
+  coordinator runs the next chunk's lower layers. The first two chunks run alone (4 rows, then as
+  sized), so every side has two sizes before the pipeline (review w8-api8c-3 F12: the worker's
+  side is measured in the pipeline only when the coordinator waits, never when the coordinator
+  is the slower host); then distributed/chunk_cost.c sizes each chunk from three sides' fitted
+  costs, t = w + k r (w one
+  pass over the side's weights, r a row's compute; the slope between the newest point and the
+  held one furthest from it in rows, w from the newest): the coordinator's lower layers of the
+  next chunk and upper layers of this one together, and the worker's from the reply's flight
+  only when the coordinator waited for it. A frame aims at 2 s, or at up to 2 w where w is most
+  of that, never over 5 s (half the worker's 10 s TCP user timeout for an unread reply), at
+  least a quarter budget of rows beyond w, at most 4 times the chunk before (reviews w8-api8c-1
+  F2, w8-api8c-2 F1, w8-api8c-3 F6: sizing by t / k settles at (budget - w) / r, one row on a
+  one-thread 7B coordinator). When the side that sets the size would take k again and cannot
+  read a slope from it (none yet, or k under 4 with all 6 held points at k), the next chunk takes
+  k + ceil(k / 3) rows, if the slower host's chunk of them stays under 1.5 caps, estimated from
+  each side's newest chunk plus its slope per added row (its newest time scaled when it has no
+  slope) (review w8-api8c-3 F11: a first chunk 1.7x slow put the slope too high and held 61 of
+  62 chunks at one row; a 4-row chunk that fills the budget never read a slope; review
+  w8-api8c-4 F13: scaling the newest time counts a weight pass again per k rows, so a one-row
+  chunk of 3.75 s or more never took two). Every wait on the other host
+  (the worker's --client-timeout for
+  the next frame, its TCP user timeout, the reply deadlines, which start after the compute)
+  stays under that cap. Plans with several remote ranges run the chunks one after another.
+- Why: one FORWARD per prompt row cost one round trip and one pass over the worker's weights per
+  token. Measured on two c7i.4xlarge (Llama-3.2-1B Q8_0 split 8/8, 6 interleaved rounds, TTFT
+  medians, fixed 64-row chunks, back-to-back requests): 512 tokens 10543 ms one row a frame,
+  509 ms rows per frame, 293 ms pipelined;
+  2048 tokens 44218 / 2463 / 1287 ms. One host alone: 438 / 2100 ms.
+- Compatibility: an older worker (caps 0) gets one-row frames. A worker that answers a
+  FORWARD_ROWS with an ERROR keeps its connection and gets one-row frames from then on. A
+  transport failure (a worker dropped an idle connection, a lost link) closes the connection;
+  prefill_remote runs one row as a FORWARD, which reconnects and replays, then the rest by frames
+  (review F1). The caps bit is read only from a handshake that succeeded (F3). A cancel during
+  the prompt waits for the chunk the worker is running. Recurrent
+  models (Mamba, Qwen3.5, Nemotron-H) and Echo-with-logprobs requests keep one row a frame.
+- Tests: test_tensor_rpc test_rows_prefill (two chained workers see every row in order),
+  test_rows_fallback, test_rows_drop, test_rows_pipelined_stop (a caller that stops after the
+  second chunk leaves the third's reply read), test_rows_after_busy (Busy at the first handshake,
+  then frames), test_rows_sized_by_time (a 100 ms/row worker gets ~2 s chunks),
+  test_rows_fixed_plus_per_row (simulated hosts whose chunk costs w + k r through the real
+  sizing: review 3's g and s coordinators and a weight-bound worker keep 8 rows a chunk or more
+  and run 4.6-6x faster than one-row frames with every frame under 5 s; the t / k rule planted
+  ratchets them to 1-2 rows).
+  e2e_remote_layers: a 190-row prompt's greedy text equals the one-row path's and the run
+  without the plan; after an idle drop, one row reconnects and the rest goes by frames; a slow
+  coordinator (one CPU beside 47 busy loops) keeps every chunk's flight under 8 s, no chunk
+  under a quarter of the one before, at most rows / 4 chunks, and the prompt at least twice as
+  fast as by one-row frames on the same pinned CPU (the old sizing, by the step's time over the
+  wrong chunk, swung 1 and 64 rows and ran 9.8 s).
+
+
 ### 2026-12-06: e2e_models' served exclusive jobs check reads a text with a newline (wip/w8-api8c-363, row 3-63)
 
 - What: tests/e2e_models.sh section 1d's cmpl() prints the completion's text JSON-quoted, so the
@@ -554,47 +615,6 @@
   `<tool_response|><|channel>thought\n`); test_startup_paths (`<|tool_response>` ends the turn);
   e2e_tools.py's reasoning checks take `<|channel>` and ask with enable_thinking true, and its
   follow-up after a tool result with thinking on finds no tag in content or reasoning_content.
-
-### 2026-12-04: prompt rows per frame, then chunks overlapped, across --remote-layers stages (wip/w8-api8c, ROADMAP 3.13, row 3-20)
-
-- What: a new frame FORWARD_ROWS (tensor_rpc.h) carries 1 to 64 prompt rows; a worker that takes
-  them says so in `RpcInfo.caps` (was `reserved1`) and runs the rows batched through
-  `transformer_forward_layers`. `dist_prefill()` (distributed/dist_prefill.c, new) is the
-  coordinator's chunked prefill under a plan: the local ranges batched, each remote range one
-  frame per chunk, the head on the last row; `generate.c`'s `prefill_remote()` calls it. With one
-  remote range it pipelines: while the worker runs chunk c, the coordinator runs chunk c + 1's
-  layers below the range, reads c's reply, sends c + 1, and runs c's layers above. One frame is in
-  flight at a time, so no duplex socket I/O and no deadlock; a reply waits unread while the
-  coordinator runs the next chunk's lower layers. The first chunk is 4 rows and runs alone; then
-  each chunk holds about 2 s of compute at the slower host's measured cost per row, at most 4
-  times the chunk before (reviews w8-api8c-1 F2 and w8-api8c-2 F1). In the pipeline each host's
-  cost is timed on its own share: the coordinator's lower layers of the next chunk and upper
-  layers of this one, and the worker's from the reply's flight only when the coordinator
-  waited for it. Every wait on the other host (the worker's --client-timeout for the next
-  frame, its 10 s TCP user timeout for an unread reply, the reply deadlines, which now start
-  after the compute) stays near that budget. Plans with several remote ranges run the chunks
-  one after another.
-- Why: one FORWARD per prompt row cost one round trip and one pass over the worker's weights per
-  token. Measured on two c7i.4xlarge (Llama-3.2-1B Q8_0 split 8/8, 6 interleaved rounds, TTFT
-  medians, fixed 64-row chunks, back-to-back requests): 512 tokens 10543 ms one row a frame,
-  509 ms rows per frame, 293 ms pipelined;
-  2048 tokens 44218 / 2463 / 1287 ms. One host alone: 438 / 2100 ms.
-- Compatibility: an older worker (caps 0) gets one-row frames. A worker that answers a
-  FORWARD_ROWS with an ERROR keeps its connection and gets one-row frames from then on. A
-  transport failure (a worker dropped an idle connection, a lost link) closes the connection;
-  prefill_remote runs one row as a FORWARD, which reconnects and replays, then the rest by frames
-  (review F1). The caps bit is read only from a handshake that succeeded (F3). A cancel during
-  the prompt waits for the chunk the worker is running. Recurrent
-  models (Mamba, Qwen3.5, Nemotron-H) and Echo-with-logprobs requests keep one row a frame.
-- Tests: test_tensor_rpc test_rows_prefill (two chained workers see every row in order),
-  test_rows_fallback, test_rows_drop, test_rows_pipelined_stop (a caller that stops after the
-  second chunk leaves the third's reply read), test_rows_after_busy (Busy at the first handshake,
-  then frames), test_rows_sized_by_time (a 100 ms/row worker gets ~2 s chunks).
-  e2e_remote_layers: a 190-row prompt's greedy text equals the one-row path's and the run
-  without the plan; after an idle drop, one row reconnects and the rest goes by frames; a slow
-  coordinator (one CPU beside 47 busy loops) keeps every chunk's flight under 8 s (the old
-  sizing, by the step's time over the wrong chunk, swung 1 and 64 rows and ran 9.8 s).
-
 
 ### 2026-12-04: device encoders give a coalesced request its bits alone (wip/w8-vk8-encfix, row 3-54)
 
