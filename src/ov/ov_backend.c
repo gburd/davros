@@ -904,6 +904,7 @@ static const DvBackendOps g_ops = {
     NULL,                            /* part_fixed_bytes: a prefill device keeps no KV */
     NULL, NULL, NULL, NULL,          /* no tensor parallel */
     NULL,                            /* no MoE split */
+    NULL,                            /* device_lost: none reported yet */
 };
 
 #if defined(_WIN32)

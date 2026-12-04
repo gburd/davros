@@ -90,6 +90,8 @@ static int vb_begin(DvPart *p, const DvStep *s, int *fence_fd) {
 
 static float *vb_end(DvPart *p) { return vk_model_forward_end_view(model(p)); }
 
+static int vb_device_lost(const DvPart *p) { return vk_model_device_lost(model(p)); }
+
 static int vb_set_attention(DvPart *p, DvAttention kind) {
     return vk_model_set_attention(model(p), kind == DV_ATTN_GQA ? VK_ATTN_GQA : VK_ATTN_HEAD);
 }
@@ -126,6 +128,7 @@ static const DvBackendOps g_ops = {
     NULL,         /* part_fixed_bytes: not counted yet, the caller estimates */
     NULL, NULL, NULL, NULL,   /* no tensor parallel yet */
     vb_host_ffn_supported,
+    vb_device_lost,
 };
 
 #if defined(_WIN32)

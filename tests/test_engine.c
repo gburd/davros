@@ -710,6 +710,8 @@ static void pipeline_tests(void) {
                       : g_pipe_run ? "pipeline: 8 concurrent requests finish" : "one group: 8 concurrent requests finish");
 }
 
+static void lost_tests(void);
+
 static void driver(void *arg) {
     (void)arg;
     for (int i = 0; i < 200 && xtc_pid_is_none(xtc_atomic_pid_load(&SH.pid)); i++)
@@ -723,6 +725,8 @@ static void driver(void *arg) {
         RUN_TEST(pressure_test);
     } else if (g_phase_rc == 1) {
         RUN_TEST(batched_tests);
+    } else if (g_phase_rc == 3) {
+        RUN_TEST(lost_tests);
     } else {
         RUN_TEST(pipeline_tests);
     }
@@ -1205,6 +1209,140 @@ static void three_part_phase(PrefixCache *pc) {
     threadpool_destroy(pools[2]);
 }
 
+/* ── A lost GPU device (row 5-132) ───────────────────────────────────────── */
+
+/* The CPU backend whose g_fail_at-th end (counting from 1, 0: never) fails
+ * as a GPU step does, with device_lost answering g_lost_answer; g_lost_asks
+ * counts the questions (asked only after a failure). */
+static DvBackendOps g_lost_ops;
+static atomic_int g_ends, g_fail_at, g_lost_answer, g_lost_asks, g_on_lost;
+
+static float *lost_end(DvPart *p) {
+    float *o = dv_backend_cpu()->end(p);
+    int k = atomic_fetch_add(&g_ends, 1) + 1;
+    return k == atomic_load(&g_fail_at) ? NULL : o;
+}
+
+static int lost_device_lost(const DvPart *p) {
+    (void)p;
+    atomic_fetch_add(&g_lost_asks, 1);
+    return atomic_load(&g_lost_answer);
+}
+
+static void lost_on_lost(EngineShared *sh) {
+    (void)sh;
+    atomic_fetch_add(&g_on_lost, 1);
+}
+
+static void lost_tests(void) {
+    static BatchReq req[2];
+    for (int i = 0; i < 2; i++) {
+        memset(&req[i], 0, sizeof(req[i]));
+        req[i].i = i;
+        xtc_proc_spawn(xtc_app_loop(APP), pipe_request, &req[i], NULL, NULL);
+    }
+    wait_requests(req, 2, "requests on a part that fails");
+    int lost = atomic_load(&g_lost_answer);
+    if (lost) {
+        int all_503 = 1;
+        for (int i = 0; i < 2; i++)
+            all_503 &= req[i].t.done == 2 && req[i].t.job.reject_status == 503 &&
+                       strstr(req[i].t.job.reject_why, "lost; retry the request") != NULL;
+        TEST_ASSERT(all_503, "a lost device: every running request gets the retryable 503");
+        TEST_ASSERT(atomic_load(&g_on_lost) == 1, "a lost device: on_lost runs once");
+        /* After it: the engine refuses at once. */
+        static BatchReq late;
+        memset(&late, 0, sizeof(late));
+        late.i = 2;
+        xtc_proc_spawn(xtc_app_loop(APP), pipe_request, &late, NULL, NULL);
+        wait_requests(&late, 1, "a request after the device was lost");
+        TEST_ASSERT(late.t.done == 2 && late.t.job.reject_status == 503,
+                    "a lost device: a later request gets the 503 too");
+    } else {
+        int failed = 0, done = 0;
+        for (int i = 0; i < 2; i++) {
+            failed += req[i].t.done == 1 && req[i].t.job.stats.finish_reason == GEN_FINISH_ERROR;
+            done += req[i].t.done == 1;
+        }
+        TEST_ASSERT(done == 2 && failed >= 1,
+                    "a step error: the step's requests finish with an error (the 500), no 503");
+        TEST_ASSERT(atomic_load(&g_on_lost) == 0, "a step error: no on_lost");
+        static BatchReq next;
+        memset(&next, 0, sizeof(next));
+        next.i = 3;
+        xtc_proc_spawn(xtc_app_loop(APP), pipe_request, &next, NULL, NULL);
+        wait_requests(&next, 1, "a request after a step error");
+        TEST_ASSERT(next.t.done == 1 && next.t.job.stats.finish_reason != GEN_FINISH_ERROR &&
+                    next.out.pieces > 0, "a step error: the next request is served");
+    }
+    TEST_ASSERT(atomic_load(&g_lost_asks) >= 1 && atomic_load(&g_lost_asks) <= 2,
+                "device_lost is asked only after the failed step");
+}
+
+/* Two CPU parts, the second's g_fail_at-th step failing; lost: what its
+ * device_lost answers. */
+static void lost_run(PrefixCache *pc, const DvBackendOps *const *ops, DvPart *const *part,
+                     int lost) {
+    const int device[2] = { 0, 1 };
+    prefix_cache_init(pc, M.state->max_seq_len);
+    BatchCoreOptions o;
+    memset(&o, 0, sizeof(o));
+    o.n_slots = 2; o.max_batch_rows = 16; o.ops = ops; o.part = part; o.n_parts = 2;
+    o.device = device; o.groups = 1;
+    memset(&SH, 0, sizeof(SH));
+    SH.cfg = &M.config; SH.w = &M.weights; SH.mc = &M.moe_config; SH.tok = &T; SH.tp = TP;
+    SH.slot0 = M.state; SH.slot0_cache = pc;
+    SH.core = batch_core_create(&M.config, &M.weights, M.state, pc, NULL, &M.moe_config, &T, TP,
+                                &o);
+    SH.capacity = 2;
+    SH.max_waiting = 16;
+    SH.queue_timeout_s = 120;
+    SH.run_exclusive = fake_exclusive;
+    SH.on_lost = lost_on_lost;
+    SH.device[0] = device_worker_start("cpu0");
+    SH.device[1] = device_worker_start("gpu0");
+    atomic_store(&g_ends, 0);
+    atomic_store(&g_fail_at, 3);   /* the prompt step and a decode step ran */
+    atomic_store(&g_lost_answer, lost);
+    atomic_store(&g_lost_asks, 0);
+    atomic_store(&g_on_lost, 0);
+    TEST_ASSERT(SH.core != NULL, "a lost device: a two-part core");
+    if (SH.core) { g_phase_rc = 3; run_app(); }
+    for (int d = 0; d < 2; d++) device_worker_stop_join(SH.device[d]);
+    engine_shared_fini(&SH);
+    batch_core_destroy(SH.core);
+    prefix_cache_free(pc);
+}
+
+static void lost_phase(PrefixCache *pc) {
+    const DvBackendOps *cpu = dv_backend_cpu();
+    g_lost_ops = *cpu;
+    g_lost_ops.end = lost_end;
+    g_lost_ops.device_lost = lost_device_lost;
+    const DvBackendOps *ops[2] = { cpu, &g_lost_ops };
+    DvDevice *dev[2] = { NULL, NULL };
+    DvPart *part[2] = { NULL, NULL };
+    ThreadPool *tp1 = threadpool_create(2);
+    int n = M.config.n_layers, b[3] = { 0, n / 2, n };
+    char err[256] = "";
+    for (int i = 0; i < 2; i++) {
+        DvPartSpec spec = { b[i], b[i + 1], 2, 256, 16, NULL, NULL };
+        cpu_backend_set_pool(i == 0 ? TP : tp1);
+        dev[i] = cpu->open(0, err, sizeof(err));
+        part[i] = dev[i] ? cpu->part_create(dev[i], &M.config, &M.weights, &spec, err,
+                                            sizeof(err))
+                         : NULL;
+    }
+    TEST_ASSERT(part[0] && part[1], "the model as two CPU parts, the second failing");
+    for (int lost = 0; part[0] && part[1] && lost < 2; lost++) lost_run(pc, ops, part, lost);
+    for (int i = 1; i >= 0; i--) {
+        if (part[i]) cpu->part_free(part[i]);
+        if (dev[i]) (cpu->close)(dev[i]);
+    }
+    cpu_backend_set_pool(NULL);
+    threadpool_destroy(tp1);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== engine (libxtc) ===\n");
@@ -1264,6 +1402,7 @@ int main(void) {
             prefix_cache_free(&pc);
             pipeline_phase(&pc);
             three_part_phase(&pc);
+            lost_phase(&pc);
         }
         if (T.vocab_size) tokenizer_free(&T);
         loaded_model_free(&M);

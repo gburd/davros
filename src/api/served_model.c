@@ -319,6 +319,7 @@ int served_model_start(ApiContext *ctx, const ModelEntry *e) {
     sh->queue_timeout_s = ctx->engine.queue_timeout_s;
     sh->step_timeout_s = ctx->engine.step_timeout_s;
     sh->on_hang = ctx->engine.on_hang;
+    sh->on_lost = ctx->engine.on_lost;
     sh->run_exclusive = ctx->engine.run_exclusive;
     sh->run_exclusive_ud = ctx->engine.run_exclusive_ud;
     sh->loop = ctx->engine.loop;

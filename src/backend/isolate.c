@@ -455,6 +455,17 @@ static void child_test_fault(int marked) {
  * for its fence itself (no fd crosses the channel: libxtc gap G2) and
  * copies the output into the mapping. Returns 0 with the output's rows in
  * *out_rows, or -1. */
+/* A step of part h failed: -1 for the parent (a step error, the 500), or,
+ * when the part's device is lost (DvBackendOps.device_lost, 5-132), the
+ * child ends here, so the relay starts a new one on a fresh device and the
+ * restarted engine answers the step's requests with its retryable 503. */
+static int child_step_failed(IsoChild *c, int h) {
+    if (!dv_op_has(c->ops, device_lost) || !c->ops->device_lost(c->part[h])) return -1;
+    DLOG_ERROR("[isolate] the GPU device was lost: ending the device process for a new one");
+    davros_log_flush();
+    _exit(70);
+}
+
 static int child_step(IsoChild *c, const IsoHdr *req, int64_t *out_rows) {
     int h = req->handle;
     if (h < 0 || h >= ISO_MAX_PARTS || !c->part[h]) return -1;
@@ -465,8 +476,8 @@ static int child_step(IsoChild *c, const IsoHdr *req, int64_t *out_rows) {
                   req->val[3] ? s->want : NULL };
     child_test_fault((int)req->val[7]);
     int fd = -1;
-    if (c->ops->begin(c->part[h], &st, &fd) != 0) return -1;
-    if (fd >= 0 && dv_fence_wait_ms(fd, -1) != 0) return -1;
+    if (c->ops->begin(c->part[h], &st, &fd) != 0) return child_step_failed(c, h);
+    if (fd >= 0 && dv_fence_wait_ms(fd, -1) != 0) return child_step_failed(c, h);
     const float *o = c->ops->end(c->part[h]);
     int rows = n;
     if (last) {
@@ -475,7 +486,8 @@ static int child_step(IsoChild *c, const IsoHdr *req, int64_t *out_rows) {
     }
     if (!o) {
         *out_rows = 0;
-        return rows > 0 ? -1 : 0;   /* the last part returns NULL when no row wants logits */
+        /* the last part returns NULL when no row wants logits */
+        return rows > 0 ? child_step_failed(c, h) : 0;
     }
     size_t per_row = (size_t)(last ? c->model.cfg.vocab_size : c->model.cfg.dim);
     memcpy(s->out, o, (size_t)rows * per_row * sizeof(float));
@@ -1508,6 +1520,7 @@ static const DvBackendOps g_px_ops = {
     NULL,         /* part_fixed_bytes: one isolated GPU is sized as before */
     NULL, NULL, NULL, NULL,   /* no tensor parallel: --isolate-engine takes one GPU */
     NULL,   /* no MoE split across the process boundary */
+    NULL,   /* device_lost: the child ends on a lost device and is started again */
 };
 
 const DvBackendOps *dv_isolate_start(const char *name, const DvIsolateModel *m, char *err,

@@ -4,6 +4,28 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-04. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-04: a lost GPU device: a retryable 503 and exit 70, or a new device process (wip/w8-vk8-lost, row 5-132)
+
+- What: `DvBackendOps.device_lost(part)` (ABI 16, `DV_ABI_DEVICE_LOST`) says whether
+  a failed step's device is lost. Vulkan: `vk_device_lost()` waits for the queue and reads
+  `VK_ERROR_DEVICE_LOST` (after an i915 reset ANV's exported fence reads `VK_NOT_READY` but its
+  queue answers device lost). CUDA: clear the last error, synchronize, and a device that still
+  fails holds a sticky error. batch_core asks it only in `stage_failed()` and a failed
+  `stage_collect()` and keeps a sticky flag (`batch_core_device_lost()`). The engine, at that
+  core job's DONE, refuses everything with a retryable 503 "The GPU device was lost; retry the
+  request" (queued jobs now, running ones through `finish_recovery()`, new ones in
+  `on_admit()`), logs the advice, and calls `EngineShared.on_lost`; the server's drains as
+  SIGTERM does, and main exits 70. Under `--isolate-engine` the child `_exit(70)`s on a lost
+  device (`child_step_failed()`), so the relay's existing restart runs. A module older than
+  ABI 16 has no op: its failed step stays a step error (500).
+- Why: before, a lost device failed every later request with a 500 until a hand restart.
+- Not planned: (a) re-creating the device and its parts in process (300-400 lines, an ABI op,
+  DST work, and the core reset still gives every in-flight request a 503); see the 5-132 row.
+- Tests: test_engine's lost phase (a CPU part whose step fails and reports lost or not: 503 and
+  on_lost, or a 500 and the next request served; device_lost asked only after the failure);
+  e2e_gpu_step_fail's lost cases (`DAVROS_TEST_VK_LOST_FILE`: in process 503, the advice, exit
+  70; `--isolate-engine` 503 then 200).
+
 ### 2026-12-04: a cancelled Vulkan step fails instead of returning unwritten logits (wip/w8-vk8-fence, row 5-131)
 
 - What: `vk_submit_async()` keeps a copy of the step's exported sync_file, and

@@ -223,6 +223,11 @@ typedef struct EngineShared {
      * after each on_hang; the server's on_hang exits 70 when a killed
      * process stays (dv_isolate_kill_child). */
     int                       isolated;
+    /* Called on the engine proc once, when a failed step found its GPU
+     * device lost (DvBackendOps.device_lost), after every request it ended
+     * was handed its 503 (NULL: nothing more; the engine refuses every
+     * request from then on). The server drains and exits 70. */
+    void                    (*on_lost)(struct EngineShared *sh);
     /* Called on the engine proc once a drain has finished every job and
      * the devices are idle, before the engine returns (NULL: nothing). The
      * server writes its shutdown KV checkpoints here (ROADMAP 3.15). */
@@ -263,6 +268,7 @@ typedef struct EngineShared {
     atomic_ullong             fence_failed;     /* tag of the last fence wait that timed out or failed, likewise */
     atomic_int                recovering;    /* 1 between a restart and the device going idle */
     atomic_int                hung;          /* a device job passed step_timeout_s */
+    atomic_int                lost;          /* a GPU device was lost (sticky; 5-132) */
     atomic_int                pressure_drops; /* prompt stores dropped for memory pressure */
     atomic_llong              admit_waits;    /* engine_admit wake sends that waited > 10 ms */
     /* Device idle while the engine had work for it, from a step's

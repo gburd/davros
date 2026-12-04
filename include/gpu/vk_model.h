@@ -156,6 +156,8 @@ int vk_model_same_kernel_rows(const VkModel *m, int rows);
 
 /* Bytes of device memory the model holds (weights + KV + scratch). */
 size_t vk_model_device_bytes(const VkModel *m);
+/* After a failed step: whether m's device is lost (vk_device_lost). */
+int vk_model_device_lost(VkModel *m);
 /* Bytes the KV cache of layers [l0, l1) takes per position per slot, at the
  * elements vk_model_create_range picks for kv (VK_KV_*, DAVROS_VK_KV), scales
  * included. */

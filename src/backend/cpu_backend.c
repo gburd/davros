@@ -240,6 +240,7 @@ static const DvBackendOps g_cpu_ops = {
     NULL,         /* part_fixed_bytes: the CPU sizes its KV by the host budget */
     NULL, NULL, NULL, NULL,   /* no tensor parallel */
     NULL,         /* no MoE split: the CPU runs its experts itself */
+    NULL,         /* device_lost: the CPU is never lost */
 };
 
 const DvBackendOps *dv_backend_cpu(void) { return &g_cpu_ops; }

@@ -338,8 +338,9 @@ void print_usage(const char *prog_name) {
     printf("                      restarted instead, and the server keeps serving.\n");
     printf("  --isolate-engine    With a GPU --device and --server: run the device module\n");
     printf("                      (Vulkan, CUDA, HIP) in a child process, so a driver\n");
-    printf("                      crash or a hung step restarts that process, not the\n");
-    printf("                      server; running requests get a retryable 503, queued\n");
+    printf("                      crash, a hung step or a lost GPU restarts that process,\n");
+    printf("                      not the server (without it a lost GPU exits 70);\n");
+    printf("                      running requests get a retryable 503, queued\n");
     printf("                      ones are kept. Each step waits for the device in the\n");
     printf("                      child, so the CPU does not prepare the next step while\n");
     printf("                      the GPU runs (see CHANGELOG for the cost). Up to 5\n");

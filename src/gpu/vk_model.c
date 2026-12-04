@@ -1665,6 +1665,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
 
 size_t vk_model_device_bytes(const VkModel *m) { return m ? m->device_bytes : 0; }
 
+int vk_model_device_lost(VkModel *m) { return m ? vk_device_lost(m->vk) : 0; }
+
 size_t vk_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1, int kv) {
     if (!cfg || l0 < 0 || l1 <= l0) return 0;
     int hd = head_width(cfg, mc);

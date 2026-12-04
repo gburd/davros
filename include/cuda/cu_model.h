@@ -137,6 +137,13 @@ size_t cu_model_fixed_bytes(const Config *cfg, const TransformerWeights *w, cons
  * a device error. */
 int cu_model_begin(CuModel *m, const DvStep *s, int *fence_fd);
 float *cu_model_end(CuModel *m);
+/* After a failed step: 1 when m's device (any rank's, for a group) holds a
+ * sticky error, which leaves its context unusable for the process
+ * (cudaErrorIllegalAddress, cudaErrorLaunchFailure, ...): the error is
+ * cleared and the device synchronized, and a device whose synchronize still
+ * fails is lost (DvBackendOps.device_lost). Waits for the device: call it
+ * only after a failure. cu_tp_device_lost (below) is the same for a group. */
+int cu_model_device_lost(CuModel *m);
 /* How far a step of `rows` decode rows may grow and run the same kernels
  * (DvBackendOps.same_kernel_rows, backend/backend.h). */
 int cu_model_same_kernel_rows(const CuModel *m, int rows);
@@ -167,6 +174,8 @@ CuTp *cu_tp_create(CuDev *const *d, int n, const Config *cfg, const TransformerW
                    const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq, int max_rows,
                    char *err, size_t err_cap);
 void cu_tp_free(CuTp *g);
+/* cu_model_device_lost for a group: any rank's device. */
+int cu_tp_device_lost(CuTp *g);
 /* As cu_model_begin / cu_model_end / cu_model_forward for the group. */
 int cu_tp_begin(CuTp *g, const DvStep *s, int *fence_fd);
 float *cu_tp_end(CuTp *g);

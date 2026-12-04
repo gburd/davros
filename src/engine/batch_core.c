@@ -175,6 +175,9 @@ struct BatchCore {
      * rows planned and accepted, for /metrics. */
     int    spec_ok;
     atomic_llong spec_proposed, spec_accepted;
+    /* A failed step's part reported its device lost (DvBackendOps.
+     * device_lost): sticky, read by the engine (batch_core_device_lost). */
+    atomic_int device_lost;
     /* Draft model passes (opt.draft_cfg): rows [max_batch_rows], the slot
      * of each, the drafting slots, scratch and logits [n_slots][vocab]. */
     int       *d_tok, *d_pos, *d_slot, *d_who;
@@ -840,8 +843,10 @@ static void consume_session(BatchCore *bc, Group *gr, int o, int r, int out, Ter
         }
     }
     for (int k = 0; k < gr->count[gr->order[o]]; k++, r++) {
+        /* rows is NULL after a failed step (err set: every session ends below). */
         float *lg = !gr->row_want[r] ? NULL
-                  : single ? single : rows + (size_t)(out++) * bc->cfg->vocab_size;
+                  : single ? single
+                  : rows ? rows + (size_t)(out++) * bc->cfg->vocab_size : NULL;
         if (err != TN_OK) { g->finish = GEN_FINISH_ERROR; g->done = 1; }
         if (g->done) continue;
         /* A draft row counts only when it is what the session forwards
@@ -1457,11 +1462,21 @@ static void step_cpu(BatchCore *bc) {
     if (err == TN_OK && pf < 0) spec_learn(bc, gr);
 }
 
-/* A part failed for group gi: the step stops, and the group's boundary
+/* After part p's step failed: whether its device is lost, asked only now
+ * (the op waits for the device), and remembered for the engine. */
+static void note_device_lost(BatchCore *bc, int p) {
+    const DvBackendOps *ops = bc->opt.ops[p];
+    if (!dv_op_has(ops, device_lost) || !ops->device_lost(bc->opt.part[p])) return;
+    if (!atomic_exchange(&bc->device_lost, 1))
+        DLOG_ERROR("[parallel] the GPU device was lost ({} part {})", ops->name, p);
+}
+
+/* Part p failed for group gi: the step stops, and the group's boundary
  * (on the last part's device, where sessions are touched) ends its rows. */
-static void stage_failed(BatchCore *bc, int gi) {
+static void stage_failed(BatchCore *bc, int gi, int p) {
     Group *gr = &bc->grp[gi];
     DLOG_ERROR("[parallel] batched forward failed: {}", tn_error_str(TN_ERR_UNSUPPORTED));
+    note_device_lost(bc, p);
     gr->failed = 1;
     gr->stage = gr->p1;
 }
@@ -1485,7 +1500,10 @@ static void stage_collect(BatchCore *bc, int gi) {
         int any_want = 0;
         for (int r = 0; r < gr->rows; r++) any_want |= gr->row_want[r];
         TernaryError err = any_want && !out ? TN_ERR_UNSUPPORTED : TN_OK;
-        if (err != TN_OK) DLOG_ERROR("[parallel] the device step failed");
+        if (err != TN_OK) {
+            DLOG_ERROR("[parallel] the device step failed");
+            note_device_lost(bc, p);
+        }
         double t1 = g_st.on ? now_s() : 0;
         consume(bc, gr, err, NULL, out);
         if (g_st.on) {
@@ -1513,7 +1531,7 @@ static void stage_collect(BatchCore *bc, int gi) {
         }
         return;
     }
-    if (!out) stage_failed(bc, gi);
+    if (!out) stage_failed(bc, gi, p);
 }
 
 /* Begins part gr->stage for group gi. Returns 1 with the part's fence in
@@ -1525,7 +1543,7 @@ static int stage_begin(BatchCore *bc, int gi, DvFence *f) {
     DvStep st = { gr->rows, p == gr->p0 ? gr->row_tok : NULL, p == gr->p0 ? NULL : gr->x, gr->row_pos,
                   gr->part_slot, gr->row_want };
     if (dv_part_begin(bc->opt.ops[p], bc->opt.part[p], &st, f) != 0) {
-        stage_failed(bc, gi);
+        stage_failed(bc, gi, p);
         return 0;
     }
     atomic_store(&bc->holder[p], gi);
@@ -1870,6 +1888,10 @@ int batch_core_each_cached(BatchCore *bc, BatchCoreKvFn fn, void *ud) {
 void batch_core_reset_caches(BatchCore *bc) {
     for (int i = 0; bc && i < bc->opt.n_slots; i++) slot_forget(bc, &bc->slots[i]);
     if (bc && bc->paged) kv_pool_forget_all(&bc->pool);
+}
+
+int batch_core_device_lost(const BatchCore *bc) {
+    return bc && atomic_load(&bc->device_lost);
 }
 
 void batch_core_reset(BatchCore *bc) {

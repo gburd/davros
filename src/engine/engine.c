@@ -90,6 +90,7 @@ typedef struct EngineState {
     EngineShared *sh;
     int           incarnation;     /* engine_main runs so far */
     int           recovering;      /* restarted; waiting for the device to go idle */
+    int           lost;            /* a GPU device was lost: refuse everything (5-132) */
     void         *cur_msg;         /* being handled; freed by the next incarnation if we die */
     EngineJob    *jobs;            /* every admitted job (queued, running, finishing) */
     EngineJob    *q_head, *q_tail; /* queued jobs: by priority, FIFO within one */
@@ -914,6 +915,33 @@ static void collect_core(Engine *e, int g) {
 
 static void finish_recovery(Engine *e);
 
+/* The 503 of every request a lost GPU device ends ("retry the request":
+ * error_type calls it retryable). */
+#define LOST_WHY "The GPU device was lost; retry the request"
+
+/* A failed core step found its GPU device lost (batch_core_device_lost):
+ * no step can succeed on it again, so the engine refuses everything from
+ * here on. The queued jobs get the 503 now; the recovery path, run once
+ * every device is idle (this job's device is: its DONE is here), gives it
+ * to the running ones (the failed step's included, which would otherwise
+ * finish with a 500), and on_lost (the server: drain and exit 70) ends the
+ * process, which only a new one can bring the device back from. */
+static void device_lost(Engine *e) {
+    EngineShared *sh = e->sh;
+    e->lost = 1;
+    atomic_store(&sh->lost, 1);
+    DLOG_ERROR("[engine] the GPU device was lost; restart the server, or run it with "
+               "--isolate-engine to recover on its own");
+    while (e->q_head) {
+        EngineJob *j = e->q_head;
+        queue_remove(e, j);
+        reject(e, j, 503, LOST_WHY);
+    }
+    e->recovering = 1;
+    if (dev_idle(sh)) finish_recovery(e);
+    if (sh->on_lost) sh->on_lost(sh);
+}
+
 static void on_fence_done(Engine *e, int rc);
 static int64_t oldest_device_work(const Engine *e);
 
@@ -960,7 +988,8 @@ static void on_device_done(Engine *e, int d) {
             riders = nx;
         }
     } else if (kind == DJ_CORE) {
-        collect_core(e, g);
+        if (!e->lost && batch_core_device_lost(e->sh->core)) device_lost(e);
+        else collect_core(e, g);
     }
     /* With a stage on the GPU, that device is not idle. */
     if (!in_flight) note_device_done(e, d, done_at);
@@ -1032,6 +1061,7 @@ static void on_admit(Engine *e, EngineJob *job) {
     list_push(e, job);
     job->retry_after_s = 0;
     if (e->shutdown) { reject(e, job, 503, "Server is shutting down"); return; }
+    if (e->lost) { reject(e, job, 503, LOST_WHY); return; }
     if (backlog_refuse(e, job)) return;
     backlog_join(e, job);
     job->admit_seq = atomic_fetch_add(&g_job_seq, 1) + 1;
@@ -1404,7 +1434,7 @@ static void finish_recovery(Engine *e) {
         if (j->started && !j->finishing && !DAVROS_DST_BUG(DST_BUG_RESTART_DROPS_RUN)) {
             j->started = 0;
             release_out(j);
-            reject(e, j, 503, "The engine restarted; retry the request");
+            reject(e, j, 503, e->lost ? LOST_WHY : "The engine restarted; retry the request");
         } else if (!j->started && !j->queued && !j->finishing) {
             /* 2026-11-11 (test_engine_restart call_dies_test, an injection
              * point holding the engine inside on_admit): the old engine died

@@ -155,6 +155,11 @@ static float *cb_end(DvPart *dp) {
     return p->tp ? cu_tp_end(p->tp) : cu_model_end(p->m);
 }
 
+static int cb_device_lost(const DvPart *dp) {
+    CbPart *p = part(dp);
+    return p->tp ? cu_tp_device_lost(p->tp) : cu_model_device_lost(p->m);
+}
+
 /* One attention kernel, grouped by KV head (K and V read once per group). */
 static int cb_set_attention(DvPart *p, DvAttention kind) {
     (void)p;
@@ -203,6 +208,7 @@ static const DvBackendOps g_ops = {
     cb_part_fixed_bytes,
     cb_tp_supported, cb_part_create_tp, cb_tp_fixed_bytes, cb_tp_kv_bytes_per_pos,
     cb_host_ffn_supported,
+    cb_device_lost,
 };
 
 #if defined(_WIN32)

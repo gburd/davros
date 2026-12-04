@@ -13,7 +13,12 @@
 #     "Generation failed on the server", never a 200; the log has
 #     "the device step failed"; the file is gone (the step consumed it);
 #   - the same for a streamed request: an SSE error event, no [DONE];
-#   - a request after them (the device itself is fine): 200 naming Paris.
+#   - a request after them (the device itself is fine): 200 naming Paris;
+#   - DAVROS_TEST_VK_LOST_FILE (the same, and the device marked lost, as a
+#     GPU reset leaves it; row 5-132): the request gets a retryable 503,
+#     the log says to restart or use --isolate-engine, and the server exits
+#     70; under --isolate-engine the request gets the 503 and, once a new
+#     device process is up, the next request a 200 naming Paris.
 # Skips (exit 0) without a Vulkan module or device, and where a failing
 # request's steps all finish before their fence is exported (arnold's
 # llvmpipe): no step is collected, so the hook never fires.
@@ -25,6 +30,7 @@ BIN="./davros"
 PORT="${E2E_PORT:-8099}"
 TMP=$(mktemp -d)
 FAILF="$TMP/fail-next-step"
+LOSTF="$TMP/lose-the-device"
 n_pass=0; n_fail=0
 pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
 fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
@@ -41,18 +47,20 @@ if ! grep -q "^[0-9]* Vulkan device" "$TMP/devices.txt"; then
     exit 0
 fi
 
-DAVROS_TEST_VK_FAIL_FILE="$FAILF" timeout 900 "$BIN" --model "$MODEL" --port "$PORT" --server \
-    --web-ui off --metrics --no-update-check --device "vulkan${DEV:+:$DEV}" --gpu-layers all \
-    --placement single > "$TMP/server.log" 2>&1 &
-SERVER_PID=$!
-for _ in $(seq 1 240); do
-    curl -s -m 5 -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
-    kill -0 "$SERVER_PID" 2>/dev/null || break
-    sleep 0.5
-done
-if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-    fail "server did not start"; tail -5 "$TMP/server.log"; exit 1
-fi
+start_server() {  # start_server <log> [flags...]: the hooks' files in $TMP
+    local log=$1; shift
+    DAVROS_TEST_VK_FAIL_FILE="$FAILF" DAVROS_TEST_VK_LOST_FILE="$LOSTF" timeout 900 "$BIN" \
+        --model "$MODEL" --port "$PORT" --server --web-ui off --metrics --no-update-check \
+        --device "vulkan${DEV:+:$DEV}" --gpu-layers all --placement single "$@" > "$log" 2>&1 &
+    SERVER_PID=$!
+    for _ in $(seq 1 240); do
+        curl -s -m 5 -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
+        kill -0 "$SERVER_PID" 2>/dev/null || break
+        sleep 0.5
+    done
+    fail "server ($*) did not start"; tail -5 "$log"; exit 1
+}
+start_server "$TMP/server.log"
 
 ask() {  # ask <out-prefix> <stream true|false> [question]: the golden question by default
     local q=${3:-What is the capital of France?}
@@ -71,13 +79,13 @@ fence_waits() {
 LONG="Describe the harbour, the boats, the gulls and the weather on a long summer day"
 # fail_case <out-prefix> <stream> <n>: the request with the hook armed. Exits 0
 # (skipped) when none of its steps was waited on through a sync_file.
-fail_case() {
-    local before after
+fail_case() {  # fail_case <out-prefix> <stream> <n> [hook file, default the step error's]
+    local before after hook=${4:-$FAILF}
     before=$(fence_waits)
-    touch "$FAILF"
+    touch "$hook"
     ask "$1" "$2" "$LONG, case $3."
     after=$(fence_waits)
-    if [ -e "$FAILF" ] && [ "${after:-0}" = "${before:-0}" ]; then
+    if [ -e "$hook" ] && [ "${after:-0}" = "${before:-0}" ]; then
         echo "  (skipped: no step of request $3 was waited on through its fence)"
         exit 0
     fi
@@ -122,8 +130,64 @@ else
     fail "request after the failures: [$(cat "$TMP/after.code")] $(head -c 200 "$TMP/after.out")"
 fi
 stop_server
-if grep -q 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|runtime error:' "$TMP/server.log"; then
-    fail "sanitizer report in the server log"
+
+# A lost device (row 5-132): the hook also marks the device lost, as a GPU
+# reset does. In this process nothing can bring it back: the request gets a
+# retryable 503, the log says why and what to do, and the server drains and
+# exits 70 (EX_SOFTWARE) for a service manager to restart it.
+start_server "$TMP/lost.log"
+ask "$TMP/lost-before" false
+fail_case "$TMP/lost" false 3 "$LOSTF"
+if [ "$(cat "$TMP/lost.code")" = 503 ] && grep -q '"retryable":true' "$TMP/lost.out" &&
+   grep -q 'device was lost' "$TMP/lost.out"; then
+    pass "a lost device: 503, retryable, naming the lost device"
+else
+    fail "a lost device: [$(cat "$TMP/lost.code")] $(head -c 300 "$TMP/lost.out")"
+fi
+for _ in $(seq 1 120); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.25; done
+if kill -0 "$SERVER_PID" 2>/dev/null; then
+    fail "a lost device: the server still runs 30 s later"
+else
+    wait "$SERVER_PID"; rc=$?; SERVER_PID=
+    if [ "$rc" = 70 ]; then pass "a lost device: the server exits 70"
+    else fail "a lost device: exit code $rc, wanted 70"; fi
+fi
+if grep -q 'restart the server, or run it with --isolate-engine' "$TMP/lost.log"; then
+    pass "a lost device: the log says to restart or use --isolate-engine"
+else
+    fail "a lost device: no restart advice in the log"
+fi
+
+# The same under --isolate-engine: the device process ends on a lost
+# device, a new one starts on a fresh device, and the server stays up.
+start_server "$TMP/iso.log" --isolate-engine
+ask "$TMP/iso-before" false
+fail_case "$TMP/iso" false 4 "$LOSTF"
+if [ "$(cat "$TMP/iso.code")" = 503 ] && grep -q '"retryable":true' "$TMP/iso.out"; then
+    pass "--isolate-engine, a lost device: 503, retryable"
+else
+    fail "--isolate-engine, a lost device: [$(cat "$TMP/iso.code")] $(head -c 300 "$TMP/iso.out")"
+fi
+got=
+for _ in $(seq 1 120); do
+    ask "$TMP/iso-after" false
+    [ "$(cat "$TMP/iso-after.code")" = 200 ] && { got=1; break; }
+    sleep 0.5
+done
+if [ -n "$got" ] && grep -q Paris "$TMP/iso-after.out"; then
+    pass "--isolate-engine, after a lost device: a new device process serves 200 naming Paris"
+else
+    fail "--isolate-engine, after a lost device: [$(cat "$TMP/iso-after.code")]"
+    head -c 200 "$TMP/iso-after.out"
+fi
+if grep -q 'ending the device process for a new one' "$TMP/iso.log"; then
+    pass "--isolate-engine: the device process logged its end"
+else
+    fail "--isolate-engine: no device-process end in the log"
+fi
+stop_server
+if grep -q 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|runtime error:' "$TMP"/*.log; then
+    fail "sanitizer report in a server log"
 fi
 echo
 echo "=== $n_pass passed, $n_fail failed ==="

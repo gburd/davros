@@ -274,6 +274,10 @@ void batch_core_reset_caches(BatchCore *bc);
  * caller owns those jobs and answers them. */
 void batch_core_reset(BatchCore *bc);
 
+/* 1 once a part's failed step reported its device lost (DvBackendOps.
+ * device_lost): no later step on that device can succeed. Sticky. */
+int batch_core_device_lost(const BatchCore *bc);
+
 /* Rows (tokens) group g's last step ran through the forward pass; 0 when it
  * ran none. Engine side, no job running for g. */
 int batch_core_last_rows(const BatchCore *bc, int g);

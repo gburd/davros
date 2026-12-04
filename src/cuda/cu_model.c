@@ -2386,6 +2386,16 @@ int cu_model_begin(CuModel *m, const DvStep *st, int *fence_fd) {
     return 0;
 }
 
+/* A device whose synchronize fails after the last error was cleared: a
+ * sticky error (a cleared ordinary one would not repeat). */
+static int dev_lost(CuDev *d) {
+    cudaSetDevice(d->index);
+    (void)cudaGetLastError();
+    return cudaDeviceSynchronize() != cudaSuccess;
+}
+
+int cu_model_device_lost(CuModel *m) { return m ? dev_lost(m->dev) : 0; }
+
 float *cu_model_end(CuModel *m) {
     if (!m || !m->pending) return NULL;
     m->pending = 0;
@@ -2603,6 +2613,12 @@ int cu_tp_begin(CuTp *g, const DvStep *st, int *fence_fd) {
     m0->pending_n = m0->last ? nw : st->n;
     (void)arm_wait(m0->dev);
     return 0;
+}
+
+int cu_tp_device_lost(CuTp *g) {
+    int lost = 0;
+    for (int r = 0; g && r < g->n; r++) lost |= dev_lost(g->dev[r]);
+    return lost;
 }
 
 float *cu_tp_end(CuTp *g) {

@@ -541,6 +541,8 @@ void batch_core_reset(BatchCore *bc) {
 }
 
 int batch_core_last_rows(const BatchCore *bc, int g) { return bc ? bc->grp[g].last_rows : 0; }
+/* The fake's steps never fail, so its device is never lost. */
+int batch_core_device_lost(const BatchCore *bc) { (void)bc; return 0; }
 
 unsigned batch_core_steps(const BatchCore *bc, int g, double *last_secs) {
     *last_secs = 0.001;

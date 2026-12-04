@@ -53,7 +53,10 @@
  * cache of hot experts): a module of an older ABI never reads them, so the
  * host sizes no cache for it (ops->abi). */
 #define DV_ABI_HOST_FFN_CACHE 15
-#define DV_BACKEND_ABI DV_ABI_HOST_FFN_CACHE
+/* The ABI that added DvBackendOps.device_lost (row 5-132): a module of an
+ * older ABI has none, so a failed step of its parts is a step error. */
+#define DV_ABI_DEVICE_LOST 16
+#define DV_BACKEND_ABI DV_ABI_DEVICE_LOST
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -390,6 +393,14 @@ typedef struct DvBackendOps {
      * part may leave some MoE layers' FFN on the device. */
     const char *(*host_ffn_supported)(const DvDevice *d, const Config *cfg,
                                       const TransformerWeights *w, const MoEConfig *mc);
+
+    /* After a step of p failed (begin -1, or end NULL where output was
+     * due): 1 when p's device is lost (a GPU reset, VK_ERROR_DEVICE_LOST, a
+     * sticky CUDA error), so no later step on it can succeed and only a new
+     * process brings the device back; 0 for a step error the next step may
+     * not repeat. Asked only after a failure. ABI 16 (DV_ABI_DEVICE_LOST);
+     * NULL: never lost. */
+    int (*device_lost)(const DvPart *p);
 } DvBackendOps;
 
 /* 1 when ops' table (a module of an older ABI may have a shorter one)

@@ -185,6 +185,13 @@ int  vk_fence_wait(VkCtx *c, int64_t timeout_ns);
  * sync_file signalled with an error (the kernel cancelled it): its outputs
  * are not valid. */
 int  vk_submit_collect(VkCtx *c);
+/* After a failed step: 1 when the device is lost (VK_ERROR_DEVICE_LOST,
+ * sticky: no later step on it succeeds), 0 when the failure was the
+ * step's alone. It waits for the queue, so call it only after a failure,
+ * with no step in flight. DAVROS_TEST_VK_LOST_FILE=<path>: the first
+ * collect that finds <path> removes it, fails, and marks the device lost
+ * (tests/e2e_gpu_step_fail.sh). */
+int  vk_device_lost(VkCtx *c);
 /* Tests: the next fence wait of a wait-offload context reports failure,
  * or on a sync_file context the next collect (as a fence that signalled
  * with an error does); a no-op on others. */

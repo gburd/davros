@@ -4665,6 +4665,16 @@ static int fault_guard_wanted(void) {
 #define wake_owner(ctx) ((void)pthread_kill((ctx)->owner_thread, SIGTERM))
 #endif
 
+/* A GPU device was lost (EngineShared.on_lost, 5-132): the requests it
+ * ended have their 503s; drain the server as SIGTERM does, so those are
+ * written, and exit 70 (EX_SOFTWARE, as the hang watchdog) for a service
+ * manager to start a new process with a fresh device. */
+static void on_engine_lost(EngineShared *sh) {
+    ApiContext *ctx = (ApiContext *)sh->run_exclusive_ud;
+    if (atomic_exchange(&ctx->device_lost, 1)) return;
+    wake_owner(ctx);
+}
+
 /* First proc on the loop: installs the fault guard on the loop thread (the
  * handler's alternate stack is per thread), then exits.
  *
@@ -5629,6 +5639,7 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
     if (sh->isolated) dv_isolate_set_engine(&sh->pid, sh->step_timeout_s);
     if (!sh->run_exclusive) { sh->run_exclusive = run_exclusive; sh->run_exclusive_ud = ctx; }
     if (!sh->on_hang) sh->on_hang = on_engine_hang;
+    if (!sh->on_lost) sh->on_lost = on_engine_lost;
     if (kvstore_enabled(&ctx->kv_store)) sh->on_drained = on_engine_drained;
     TernaryError pe = admission_check(ctx);
     if (pe == TN_OK) pe = engines_plan(ctx);
@@ -5679,6 +5690,7 @@ TernaryError api_server_run(int port, ApiContext *ctx) {
     TernaryError e = server_setup(port, ctx);
     if (e != TN_OK) return e;
     atomic_store(&ctx->running, 1);
+    ctx->owner_thread = pthread_self();   /* on_engine_lost's SIGTERM: the drain below */
     /* SIGINT/SIGTERM drain the app (libxtc's self-pipe handler and watcher
      * proc), so no thread waits for signals. */
     xtc_app_drain_report_t rep = XTC_APP_DRAIN_REPORT_INIT;

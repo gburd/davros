@@ -94,6 +94,8 @@ struct VkCtx {
      * The first vk_submit_collect that finds this file removes it and
      * fails, as a step whose fence signalled with an error does. */
     char            *test_fail_file;
+    char            *test_lost_file;  /* DAVROS_TEST_VK_LOST_FILE: the same, and the device lost */
+    int              lost;          /* vk_device_lost found the device lost (sticky) */
     /* Without SYNC_FD export (NVIDIA's datacenter driver on an L4 offers
      * OPAQUE_FD only, which is not pollable; 2026-11-20) the host waits on
      * the fence off the device thread (vk_fence_wait, through DvHost.
@@ -562,6 +564,11 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
         c->test_fail_file = (char *)malloc(strlen(tf) + 1);
         if (c->test_fail_file) strcpy(c->test_fail_file, tf);
     }
+    const char *tl = getenv("DAVROS_TEST_VK_LOST_FILE");
+    if (tl && tl[0]) {
+        c->test_lost_file = (char *)malloc(strlen(tl) + 1);
+        if (c->test_lost_file) strcpy(c->test_lost_file, tl);
+    }
     const char *cc = getenv("DAVROS_VK_CMD_CACHE");
     c->cache_off = cc && cc[0] == '0';
     for (int i = 0; i < VK_CMD_CACHE; i++) vkAllocateCommandBuffers(c->dev, &cai, &c->cache[i].cmd);
@@ -599,6 +606,7 @@ void vk_close(VkCtx *c) {
                 c->bar_skipped, c->bar_skip);
     free(c->bar_skip);
     free(c->test_fail_file);
+    free(c->test_lost_file);
     if (c->dev) vkDeviceWaitIdle(c->dev);
     if (c->staging) vk_buf_free(c, c->staging);
     if (c->fence) vkDestroyFence(c->dev, c->fence, NULL);
@@ -1108,8 +1116,22 @@ int vk_submit_collect(VkCtx *c) {
         if (failed) return -1;
     }
     if (c->test_fail_file && unlink(c->test_fail_file) == 0) return -1;
+    if (c->test_lost_file && unlink(c->test_lost_file) == 0) {
+        c->lost = 1;
+        return -1;
+    }
     collect_profile(c);
     return 0;
+}
+
+/* After a failed step only (it waits for the queue): a device the driver
+ * lost (an i915 reset leaves ANV's queue answering VK_ERROR_DEVICE_LOST,
+ * while the step's exported fence reads VK_NOT_READY; arnold's UHD 630,
+ * 2026-12-04) stays lost, and every later submit fails. */
+int vk_device_lost(VkCtx *c) {
+    if (!c) return 0;
+    if (!c->lost) c->lost = vkQueueWaitIdle(c->queue) == VK_ERROR_DEVICE_LOST;
+    return c->lost;
 }
 
 void vk_test_fail_next_wait(VkCtx *c) {

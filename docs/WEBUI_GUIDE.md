@@ -547,7 +547,14 @@ the scheduler restarts or the server shuts down; `GET /health` only says the pro
 generation step that runs longer than `--step-timeout` seconds (default 300) means the device
 is hung: the server logs its process state and exits with code 70 for the service manager to
 restart it (with `--isolate-engine`, the device process is killed and restarted instead, as
-above). A server started with `--remote-layers` (Phase 28) shows a
+above). A GPU that the driver loses (a GPU reset, `VK_ERROR_DEVICE_LOST`, a CUDA error that
+leaves the device unusable for the process) cannot come back in the same process: the
+requests that were generating, the queued ones and any new one get a retryable `503`
+(`"retryable": true`, "The GPU device was lost; retry the request"), the log says to restart
+the server or run it with `--isolate-engine`, and the server drains and exits with code 70.
+With `--isolate-engine`, the device process ends instead and a new one starts on a fresh device,
+as after a crash. A step that fails while its device still works ends only that step's
+requests, with `500`. A server started with `--remote-layers` (Phase 28) shows a
 `dist N nodes` tag in the header; hover it for each node's layer range. `/v1/config` lists
 each node's `retry_s`, the seconds a lost worker is reconnected for, or a worker that is down or still busy is waited for at start-up (`--remote-retry-s`), and its `wire`, the activations' format between the stages (`--remote-wire f32|f16|q8`). `--kv-offload <dir>` (Phase 31)
 shows a `KV on disk` tag.

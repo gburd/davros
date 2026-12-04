@@ -1732,6 +1732,7 @@ int main(int argc, char **argv) {
             wait_for_shutdown();
             printf("\nShutting down...\n");
             if (atomic_load(&api_ctx.app_failed)) exit_code = 1;   /* not a requested stop */
+            if (atomic_load(&api_ctx.device_lost)) exit_code = 70;   /* a lost GPU */
             api_server_stop(&api_ctx);
         }
 #else
@@ -1742,6 +1743,8 @@ int main(int argc, char **argv) {
         else
             api_err = api_server_run(args.server_port, &api_ctx);
         if (api_err == TN_OK && atomic_load(&api_ctx.app_failed)) exit_code = 1;   /* not a requested stop */
+        /* A lost GPU: the drain ran; 70 (EX_SOFTWARE) for a service manager. */
+        if (api_err == TN_OK && atomic_load(&api_ctx.device_lost)) exit_code = 70;
 #endif
         if (api_err != TN_OK) {
             fprintf(stderr, "Error: Failed to start API server on port %d: %s\n",
