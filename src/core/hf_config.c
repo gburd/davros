@@ -1416,6 +1416,41 @@ static TernaryError fp8_weight(SrcModel *m, const StEntry *e, const HfShape *s, 
     return TN_OK;
 }
 
+/* An NVFP4 checkpoint's linear parts: 1 when e is one, with the
+ * "<base>.weight_packed" as an F16 copy (owned by m) in *e2, which then
+ * stands for a "<base>.weight" in add_tensor (*use set); the scales are
+ * consumed (*use 0). 0 otherwise, *err set on failure. */
+static int nvfp4_tensor(SrcModel *m, const StEntry *e, const HfShape *s, StEntry *e2, int *use,
+                        TernaryError *err) {
+    char base[ST_MAX_NAME];
+    *err = TN_OK;
+    *use = 0;
+    if (s->quant.method != HF_QUANT_NVFP4) return 0;
+    if (quant_base(e, ".weight_scale", base, sizeof(base)) ||
+        quant_base(e, ".weight_global_scale", base, sizeof(base)) ||
+        quant_base(e, ".input_global_scale", base, sizeof(base)))
+        return quant_part(m, base, ".weight_packed") != NULL;
+    if (!quant_base(e, ".weight_packed", base, sizeof(base))) return 0;
+    uint16_t *f16 = NULL;
+    *err = hf_nvfp4_to_f16(e, quant_part(m, base, ".weight_scale"),
+                           quant_part(m, base, ".weight_global_scale"), base, &f16);
+    if (*err != TN_OK) return 1;
+    if (!src_own(m, f16)) {
+        *err = TN_ERR_OOM;
+        return 1;
+    }
+    mapped_file_release(e->data, e->size_bytes);
+    *e2 = *e;
+    /* "<base>.weight_packed" -> "<base>.weight": the name only gets shorter. */
+    e2->name[strlen(e->name) - strlen("_packed")] = '\0';
+    e2->dtype = GGUF_TYPE_F16;
+    e2->shape[1] = e->shape[1] * 2;
+    e2->data = f16;
+    e2->size_bytes = e->size_bytes * 4;
+    *use = 1;
+    return 1;
+}
+
 /* One shard entry as a GGUF tensor (experts go to x). */
 static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, Experts *x) {
     char name[GGUF_MAX_KEY_LEN];
@@ -1425,6 +1460,17 @@ static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, 
     if (s->arch->family == FAM_GPT_OSS && gpt_oss_expert(m, e, &ge)) return ge;
     if (quant_tensor(m, e, s, x, &ge)) return ge;
     if (fp8_scale_tensor(m, e, s)) return TN_OK;
+    StEntry nv;
+    int use;
+    if (nvfp4_tensor(m, e, s, &nv, &use, &ge)) {
+        if (ge != TN_OK || !use) return ge;
+        /* expert_slot keeps the entry's address, which nv is not. */
+        if (hf_expert_name(nv.name, &el, &ee, &ew)) {
+            fprintf(stderr, "[hf] %s: NVFP4 MoE experts are not read yet\n", e->name);
+            return TN_ERR_UNSUPPORTED;
+        }
+        e = &nv;
+    }
     StEntry fp8;
     if (e->dtype == ST_DTYPE_F8_E4M3) {
         /* expert_slot keeps the entry's address, which fp8 is not. */

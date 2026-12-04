@@ -11,6 +11,7 @@
 #include "core/src_model_build.h" /* n_owned: what a SrcModel keeps resident */
 #include "core/gguf_reader.h"
 #include "core/gguf_quant.h"
+#include "core/f16.h"
 #include "test_harness.h"
 #include <xtc_fs.h>
 
@@ -1195,6 +1196,91 @@ static void test_fp8(void) {
 /* src_model_id: the same directory twice gives one id; another model, a
  * changed shard byte, a changed config.json or tokenizer.json each give
  * another (the disk KV store keys checkpoints on it). */
+/* compressed-tensors NVFP4 (nvfp4-pack-quantized): weight_packed U8
+ * [out, in/2] with input 2i in the low nibble, weight_scale F8_E4M3
+ * [out, in/16], weight_global_scale F32. The linear opens as one F16
+ * "blk.0.ffn_down.weight" whose every value is code * (scale / global)
+ * rounded once to F16 (within half an F16 ulp of the exact product), the
+ * three scale tensors consumed; a weight_scale of the wrong shape is
+ * refused. */
+static void test_nvfp4(void) {
+    const char *dir = make_dir("davros_st_nvfp4");
+    static const float e2m1[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
+    static uint8_t pk[QL_N * QL_N / 2], sc[QL_N * QL_N / 16];
+    static double want[QL_N][QL_N];
+    const float glob = 3.0f;   /* 1/3 is not a power of two: every product rounds */
+    for (int i = 0; i < QL_N * QL_N / 2; i++) pk[i] = (uint8_t)((i * 29 + 7) % 256);
+    float e4m3[256];
+    for (int c = 0; c < 256; c++) {
+        const int e = (c >> 3) & 15, mm = c & 7;
+        float v = e ? (1.0f + mm / 8.0f) * ldexpf(1.0f, e - 7) : mm * ldexpf(1.0f, -9);
+        e4m3[c] = (c & 0x80) ? -v : v;
+    }
+    for (int i = 0; i < QL_N * QL_N / 16; i++) {
+        sc[i] = (uint8_t)(0x30 + (i * 11) % 40);   /* E4M3 0.5 .. 30, finite */
+        if (i % 7 == 0) sc[i] |= 0x80;             /* and some negative */
+    }
+    for (int j = 0; j < QL_N; j++)
+        for (int k = 0; k < QL_N; k++) {
+            const uint8_t b = pk[(j * QL_N + k) / 2], nib = (uint8_t)(k % 2 ? b >> 4 : b & 15);
+            const double code = (nib & 8 ? -1.0 : 1.0) * e2m1[nib & 7];
+            want[j][k] = code * ((double)e4m3[sc[j * (QL_N / 16) + k / 16]] / glob);
+        }
+    write_quant_config(dir, "{\"quant_method\":\"compressed-tensors\",\"format\":"
+                            "\"nvfp4-pack-quantized\",\"config_groups\":{\"group_0\":{\"weights\":"
+                            "{\"num_bits\":4,\"group_size\":16,\"type\":\"float\",\"strategy\":"
+                            "\"tensor_group\",\"symmetric\":true},\"targets\":[\"Linear\"]}}}");
+    static float gs[1], is[1];
+    gs[0] = glob;
+    is[0] = 2.0f;
+    StT t[4] = {
+        { "model.layers.0.mlp.down_proj.weight_packed", "U8", 2, { QL_N, QL_N / 2 }, pk,
+          sizeof(pk) },
+        { "model.layers.0.mlp.down_proj.weight_scale", "F8_E4M3", 2, { QL_N, QL_N / 16 }, sc,
+          sizeof(sc) },
+        { "model.layers.0.mlp.down_proj.weight_global_scale", "F32", 1, { 1, 0 }, gs, sizeof(gs) },
+        { "model.layers.0.mlp.down_proj.input_global_scale", "F32", 1, { 1, 0 }, is, sizeof(is) },
+    };
+    write_tensors(dir, t, 4);
+    SrcModel *m = NULL;
+    TEST_ASSERT_EQ(src_model_open(&m, dir), TN_OK, "NVFP4 directory opens");
+    if (m) {
+        const GGUFTensor *d = gguf_find_tensor(src_model_header(m), "blk.0.ffn_down.weight");
+        TEST_ASSERT(d && d->type == GGUF_TYPE_F16 && d->dims[0] == QL_N && d->dims[1] == QL_N,
+                    "NVFP4 down_proj: F16 [64 in, 64 out]");
+        int ok = d != NULL, nonzero = 0;
+        for (int j = 0; ok && j < QL_N; j++)
+            for (int k = 0; k < QL_N; k++) {
+                const double got = tn_f16_to_f32(((const uint16_t *)d->data)[j * QL_N + k]);
+                const double w = want[j][k];
+                /* half an F16 ulp of w (2^-11 relative; 2^-25 absolute below 2^-14) */
+                const double tol = fabs(w) >= 0x1p-14 ? fabs(w) * 0x1p-11 : 0x1p-25;
+                ok &= fabs(got - w) <= tol;
+                nonzero += got != 0.0;
+            }
+        TEST_ASSERT(ok && nonzero > QL_N * QL_N / 2,
+                    "NVFP4: each F16 is code * scale / global, rounded once");
+        TEST_ASSERT_EQ(src_model_n_tensors(m), (size_t)1, "the three scales consumed");
+    }
+    src_model_close(m);
+    t[1].shape[1] = QL_N / 32;
+    t[1].bytes = sizeof(sc) / 2;
+    write_tensors(dir, t, 4);
+    m = NULL;
+    TEST_ASSERT(src_model_open(&m, dir) != TN_OK && !m,
+                "an NVFP4 scale of the wrong shape refused");
+    src_model_close(m);
+    write_quant_config(dir, "{\"quant_method\":\"modelopt\",\"quant_algo\":\"NVFP4\"}");
+    char msg[2048];
+    m = NULL;
+    TEST_ASSERT(open_capture(&m, dir, msg, sizeof(msg)) != TN_OK && !m,
+                "a ModelOpt checkpoint refused");
+#if !defined(_WIN32)
+    TEST_ASSERT(strstr(msg, "ModelOpt") != NULL, "the refusal names ModelOpt");
+#endif
+    src_model_close(m);
+}
+
 static uint64_t dir_id(const char *dir) {
     SrcModel *m = NULL;
     uint64_t id = 0;
@@ -1432,6 +1518,7 @@ int main(void) {
     RUN_TEST(test_gptq);
     RUN_TEST(test_gptq_act_order);
     RUN_TEST(test_fp8);
+    RUN_TEST(test_nvfp4);
     RUN_TEST(test_model_id);
     RUN_TEST(test_pretokenizer_pipeline);
     RUN_TEST(test_refusals);

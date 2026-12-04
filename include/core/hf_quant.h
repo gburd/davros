@@ -16,7 +16,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef enum { HF_QUANT_NONE = 0, HF_QUANT_AWQ, HF_QUANT_GPTQ, HF_QUANT_FP8 } HfQuantMethod;
+typedef enum {
+    HF_QUANT_NONE = 0, HF_QUANT_AWQ, HF_QUANT_GPTQ, HF_QUANT_FP8,
+    HF_QUANT_NVFP4   /* compressed-tensors nvfp4-pack-quantized */
+} HfQuantMethod;
 
 /* config.json's quantization_config, as far as the repack needs it. */
 typedef struct {
@@ -65,5 +68,16 @@ TernaryError hf_quant_repack(const HfQuant *q, const HfQuantParts *p, const char
  * TN_OK, or an error with a message for a wrong shape or dtype. */
 TernaryError hf_fp8_to_f16(const HfQuant *q, const StEntry *w, const StEntry *scale,
                            const char *label, uint16_t **f16);
+
+/* A compressed-tensors NVFP4 linear (llm-compressor's nvfp4-pack-quantized)
+ * as F16: packed U8 [out, in / 2], two E2M1 codes a byte (input 2i in the
+ * low nibble, 2i + 1 in the high; bit 3 the sign, bits 0..2 index 0, 0.5,
+ * 1, 1.5, 2, 3, 4, 6), scale F8_E4M3 [out, in / 16], global F32 [1]. Each
+ * weight is code * (scale / global), as compressed_tensors' _dequantize
+ * computes it in float32, rounded once to F16; out * in values into a
+ * malloc'd *f16. TN_OK, or an error with a message for a wrong shape or
+ * dtype or a non-finite or zero global scale. */
+TernaryError hf_nvfp4_to_f16(const StEntry *packed, const StEntry *scale, const StEntry *global,
+                             const char *label, uint16_t **f16);
 
 #endif /* TN_CORE_HF_QUANT_H */

@@ -51,6 +51,7 @@
 #include "core/gguf_reader.h"
 #include "quant/kquant.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -133,6 +134,33 @@ static TernaryError fp8_config(HfQuant *q, const JsonValue *qc, int ct) {
     return TN_OK;
 }
 
+/* compressed-tensors nvfp4-pack-quantized: every group 4-bit float weights,
+ * tensor_group strategy, groups of 16 (llm-compressor's NVFP4 and
+ * NVFP4A16 schemes). Input activations, when quantized, are dropped:
+ * davros quantizes its own. */
+static TernaryError nvfp4_config(HfQuant *q, const JsonValue *qc) {
+    q->method = HF_QUANT_NVFP4;
+    q->bits = 4;
+    q->group_size = 16;
+    const JsonValue *groups = json_value_get(qc, "config_groups");
+    if (!groups || groups->type != JV_OBJ || groups->n == 0) {
+        fprintf(stderr, "[hf] quantization_config: nvfp4-pack-quantized needs config_groups\n");
+        return TN_ERR_INVALID_CONFIG;
+    }
+    for (int i = 0; i < groups->n; i++) {
+        const JsonValue *w = json_value_get(&groups->v[i], "weights");
+        if (!w || qc_int(w, "num_bits", 0) != 4 || qc_int(w, "group_size", 0) != 16 ||
+            !str_eq_nocase(json_value_get(w, "type"), "float") ||
+            !str_eq_nocase(json_value_get(w, "strategy"), "tensor_group")) {
+            fprintf(stderr, "[hf] quantization_config: compressed-tensors group '%s' is not "
+                            "NVFP4 weights (4-bit float, tensor_group, groups of 16)\n",
+                    groups->keys[i]);
+            return TN_ERR_UNSUPPORTED;
+        }
+    }
+    return TN_OK;
+}
+
 TernaryError hf_quant_config(HfQuant *q, const JsonValue *cfg) {
     memset(q, 0, sizeof(*q));
     const JsonValue *qc = json_value_get(cfg, "quantization_config");
@@ -140,7 +168,15 @@ TernaryError hf_quant_config(HfQuant *q, const JsonValue *cfg) {
     const JsonValue *m = json_value_get(qc, "quant_method");
     const int awq = str_eq_nocase(m, "awq"), gptq = str_eq_nocase(m, "gptq");
     if (str_eq_nocase(m, "fp8")) return fp8_config(q, qc, 0);
+    if (str_eq_nocase(m, "compressed-tensors") &&
+        str_eq_nocase(json_value_get(qc, "format"), "nvfp4-pack-quantized"))
+        return nvfp4_config(q, qc);
     if (str_eq_nocase(m, "compressed-tensors")) return fp8_config(q, qc, 1);
+    if (str_eq_nocase(m, "modelopt")) {
+        fprintf(stderr, "[hf] quantization_config: NVIDIA ModelOpt checkpoints (NVFP4, FP8) are "
+                        "not read; compressed-tensors NVFP4 and FP8 are\n");
+        return TN_ERR_UNSUPPORTED;
+    }
     /* Other methods (GPT-OSS's mxfp4) are read from their tensors' dtypes. */
     if (!awq && !gptq) return TN_OK;
     q->method = awq ? HF_QUANT_AWQ : HF_QUANT_GPTQ;
@@ -484,6 +520,52 @@ TernaryError hf_fp8_to_f16(const HfQuant *q, const StEntry *w, const StEntry *sc
             const uint64_t c1 = c0 + run < cols ? c0 + run : cols;
             for (uint64_t c = c0; c < c1; c++)
                 o[r * cols + c] = dv_float_to_half(lut[src[r * cols + c]] * sc);
+        }
+    *f16 = o;
+    return TN_OK;
+}
+
+/* ── NVFP4 (compressed-tensors) ──────────────────────────────────────────── */
+
+TernaryError hf_nvfp4_to_f16(const StEntry *packed, const StEntry *scale, const StEntry *global,
+                             const char *label, uint16_t **f16) {
+    static const float e2m1[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
+    *f16 = NULL;
+    if (packed->n_dims != 2 || packed->dtype != GGUF_TYPE_I8 || !scale || scale->n_dims != 2 ||
+        scale->dtype != ST_DTYPE_F8_E4M3 || !global || global->dtype != GGUF_TYPE_F32 ||
+        global->size_bytes != 4) {
+        fprintf(stderr, "[hf] %s: an NVFP4 linear needs a 2-dim U8 weight_packed, an F8_E4M3 "
+                        "weight_scale and one F32 weight_global_scale\n", label);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    const uint64_t rows = packed->shape[0], cols = packed->shape[1] * 2;
+    if (rows == 0 || cols % 16 != 0 || scale->shape[0] != rows || scale->shape[1] != cols / 16) {
+        fprintf(stderr, "[hf] %s: NVFP4 weight_scale [%llu, %llu] does not match %llu x %llu "
+                        "weights in groups of 16\n", label,
+                (unsigned long long)scale->shape[0], (unsigned long long)scale->shape[1],
+                (unsigned long long)rows, (unsigned long long)cols);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    float g;
+    memcpy(&g, global->data, 4);
+    if (!(g > 0.0f) || !isfinite(g)) {
+        fprintf(stderr, "[hf] %s: NVFP4 weight_global_scale %g is not a positive number\n",
+                label, (double)g);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    uint16_t *o = (uint16_t *)malloc((size_t)(rows * cols) * sizeof(uint16_t));
+    if (!o) return TN_ERR_OOM;
+    const uint8_t *pk = (const uint8_t *)packed->data, *sc = (const uint8_t *)scale->data;
+    for (uint64_t r = 0; r < rows; r++)
+        for (uint64_t c0 = 0; c0 < cols; c0 += 16) {
+            /* scale / global in float32, as _dequantize divides before it
+             * multiplies the codes. */
+            const float s = tn_e4m3_to_f32(sc[r * (cols / 16) + c0 / 16]) / g;
+            for (uint64_t c = c0; c < c0 + 16; c++) {
+                const uint8_t b = pk[(r * cols + c) / 2], nib = (uint8_t)(c % 2 ? b >> 4 : b & 15);
+                const float v = (nib & 8 ? -e2m1[nib & 7] : e2m1[nib & 7]) * s;
+                o[r * cols + c] = dv_float_to_half(v);
+            }
         }
     *f16 = o;
     return TN_OK;
