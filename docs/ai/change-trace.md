@@ -4,6 +4,45 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-05: disk KV checkpoints read and written off the device thread (wip/w8-kvstore-off, ROADMAP 3.15, row 3-24)
+
+- What: a paged batched job that may load a checkpoint leaves the batch core at admission
+  (`fetch_leaves`, `batch_core_take_fetch`); the engine reads it on a proc of its own
+  (`start_fetches`, `fetch_main`: `kvstore_fetch`), the read comes back through
+  `EngineShared.kv_loaded` and `ENGINE_KV_LOADED`, and the engine adds the job back
+  (`drain_loaded`, `batch_core_readd`); its slot only copies the rows in (`kvstore_place`).
+  The write side casts every checkpoint and the kvstore server decides whether it adds enough to
+  write (`worth_writing`); the device thread's `'C'` call is gone. The `'L'` reply carries the
+  longest prefix held (`KvLoadRep.held`), so a loaded prompt skips its checkpoint copy
+  (`kvstore_worth`).
+- Measured (c7i, SmolLM2-135M f16, 6082-token checkpoint, 2 streams, 4 interleaved rounds,
+  `/scratch/davros/w8-batch2/evidence/3-24-tpot-final.txt`): the streams' longest gap during
+  the load 1298-1306 ms on master 67fff265, 144-149 ms on the branch (51 ms committing 380
+  pool blocks, 53 ms copying 276 MB); stream TPOT p50 6.1-6.3 ms on both.
+- Why: both sides made an `xtc_svr_call` to the kvstore proc on the device thread at the
+  boundary, so every other slot's next step waited for the disk.
+- Restart: jobs out for reads go back without them before `batch_core_reset`; a read that comes
+  back to no job is freed. Shutdown waits for reads out.
+- Review w8-batch2-3 fixes (2026-12-06):
+  - F2: a `KV_DISK_SHUTDOWN` put asks the server first again (the `'C'` call, `held_prefix`),
+    so the shutdown pass skips chains on disk and waits for earlier puts instead of filling
+    `inflight_cap` with copies the server would skip. `DAVROS_TEST_KV_INFLIGHT_MB`; e2e 11c.
+  - F3: read buffers count against `KvStore.read_cap` (`KVSTORE_READ_CAP` 1 GiB,
+    `kvstore_read_reserve`, `BatchCoreFetch.charge`, `batch_core_fetch_reserve`) from the read's
+    start until its job starts or ends; `start_fetches` starts reads oldest first while they fit,
+    the rest wait on `Engine.fetch_wait` (retried every iteration, 1 ms poll while any wait).
+    `DAVROS_TEST_KV_READ_MB`; e2e 4c (8 loads at --parallel 8: peak RSS growth +407 MB capped
+    at one read, +580 MB with the default cap, one read 203 MB); DST fake core caps 2 reads.
+  - Re-measured after the fixes (c7i, `evidence/3-24-tpot-7c7edd91.txt`, master 1a13264a, A/A
+    1326-1331 ms both sides, 6 interleaved rounds): longest gap 1320-1331 ms on master, 160-169
+    ms on the branch; stream TPOT p50 6.9-7.6 ms on both.
+  - F1: the `'L'` reply's `held` is taken after the load, so a checkpoint the load dropped as
+    corrupt is rewritten by that request (e2e 5b). The window where the held copy is evicted
+    between the read and the skip is a `shortcut:` at `prompt_checkpoint`.
+- Tests: `e2e_kv_disk.sh` 4b (`DAVROS_TEST_KV_LOAD_MS`, injection point `davros.kvstore.load`);
+  DST fake core reads in half the runs (`load_run`), planted bug 15 `DST_BUG_LOAD_DROPPED`,
+  caught by I1.
+
 ### 2026-12-05: auto sizes a GPU part as the device stores it (wip/w8-place-137, ROADMAP 5.4, row 5-135)
 
 - What: the Vulkan module counts its parts (`vk_model_fixed_bytes`, gpu/vk_model.c, the
