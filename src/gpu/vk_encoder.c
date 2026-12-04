@@ -538,8 +538,9 @@ int vk_enc_run(VkEnc *e, const DvEncStep *s) {
         memcpy(mh + e->cap, s->hi, (size_t)n * sizeof(int));
         memcpy(mh + 2 * (size_t)e->cap, s->pos, (size_t)n * sizeof(int));
     }
+    const size_t meta_bytes = ((size_t)e->cap * 3 + (size_t)e->n_blk) * 4;
     const int up = e->n_blk > 0 && vk_upload(e->vk, e->x, 0, s->x, nd) == 0 &&
-                   vk_upload(e->vk, e->meta, 0, mh, ((size_t)e->cap * 3 + (size_t)e->n_blk) * 4) == 0;
+                   vk_upload(e->vk, e->meta, 0, mh, meta_bytes) == 0;
     free(mh);
     if (!up) return run_failed(e, n, "the rows' upload");
     double keys, keys_swa;
