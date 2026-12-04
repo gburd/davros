@@ -5,6 +5,29 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-12-04.
 
+### 2026-12-04 — An approved instance type was swapped without asking (w8-place)
+
+- **The lead approved a g6.4xlarge; with no capacity in three regions I launched a g6.8xlarge**,
+  citing the brief's "try the next size up". That rule covers the pre-approved list; an approval
+  that names a type is for that type.
+- **Rule:** when capacity forces a type other than the one approved (even the next size up),
+  stop and ask the lead before launching it; tear down the failed attempts' keys and SGs first.
+
+### 2026-12-04 — arnold tests started without ec2run.sh ran on the wrong GPU (w8-place)
+
+- **A bare `ssh arnold 'setsid nohup bash t.sh'` does not get ec2run.sh's environment.** That
+  wrapper sets VK_DRIVER_FILES to the Intel and llvmpipe ICDs (and GLSLC, VK_HEADERS). Without it
+  the first job failed to build (`vulkan/vulkan.h` not found), and later ones ran with Vulkan
+  device 0 = the GTX 1050 Ti on NVK, which is off limits this wave: e2e_moe_split failed two cases
+  there that pass on the UHD 630. Another run lost 19 of 22 cases to HTTP 429 from a server some
+  other job had on E2E_PORT 8806.
+- **Rule:** start every arnold job through `HOST=arnold /scratch/davros/aws/ec2run.sh <wt>
+  'setsid nohup bash <script> > <log> 2>&1 < /dev/null &'`, and pick a free E2E_PORT in the script
+  (`while ss -ltn | grep -q ":$P "; do P=$((P+1)); done`).
+- **The rule alone did not hold:** a fourth worker launched a plant job by bare ssh again
+  (2026-12-05) and caught it only before the job's first build. A GPU script for arnold now checks
+  `[ -n "${VK_DRIVER_FILES:-}" ] || { echo "run me through ec2run.sh"; exit 2; }` first.
+
 ### 2026-12-04 — A gate script gave each GPU e2e its own port and took another worker's (w8-vk8)
 
 - **Ports next to yours are someone else's.** vk8's arnold gate ran e2e_gpu_split, e2e_gpu_spec
