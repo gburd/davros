@@ -1368,6 +1368,20 @@ static void supported_refusals(void) {
                  why ? why : "accepted");
         TEST_ASSERT(why != NULL, msg);
     }
+    /* A MoE layer has no dense FFN (w3 NULL: its experts are moe_w*): as
+     * the split's host layers, not a gateless FFN. */
+    {
+        TransformerWeights w = w0;
+        MoEConfig m = mc;
+        static unsigned char host[SR_L];
+        memset(host, 1, sizeof(host));
+        w.w3 = sr_none_w;
+        m.is_moe = true; m.num_experts = 4; m.num_experts_per_tok = 2;
+        why = cu_model_supported_split(&c0, &w, &m, host);
+        snprintf(msg, sizeof(msg), "a MoE model's host layers (no dense w3) are taken (%s)",
+                 why ? why : "taken");
+        TEST_ASSERT(why == NULL, msg);
+    }
 }
 
 #endif

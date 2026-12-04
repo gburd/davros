@@ -582,7 +582,7 @@ static const char *layer_unsupported(const TransformerWeights *w, int l, int hos
         return "attention output bias and sinks (GPT-OSS) are not on the " CU_API " path yet";
     if ((w->b1 && w->b1[l]) || (w->b2 && w->b2[l]) || (w->att_norm_b && w->att_norm_b[l]))
         return "FFN and attention-norm biases (Phi-2) are not on the " CU_API " path yet";
-    if (!w->w3[l]) return "a gateless FFN (Phi-2) is not on the " CU_API " path yet";
+    if (!host_ffn && !w->w3[l]) return "a gateless FFN (Phi-2) is not on the " CU_API " path yet";
     if (w->ffn_norm_b && w->ffn_norm_b[l])
         return "FFN-norm biases (StarCoder2) are not on the " CU_API " path yet";
     return NULL;
