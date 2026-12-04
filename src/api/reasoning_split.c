@@ -2,7 +2,7 @@
  * api/reasoning_split.c — see api/reasoning_split.h.
  *
  * Modes: RS_START (nothing but whitespace yet: the reply may still open
- * with <think>), RS_REASON_LEAD and RS_CONTENT_LEAD (inside a side,
+ * with the block's tag), RS_REASON_LEAD and RS_CONTENT_LEAD (inside a side,
  * dropping the whitespace after its tag), RS_REASON, RS_CONTENT.
  */
 #include "api/reasoning_split.h"
@@ -11,10 +11,6 @@
 
 enum { RS_START = 0, RS_REASON_LEAD, RS_REASON, RS_CONTENT_LEAD, RS_CONTENT };
 
-static const char OPEN_TAG[] = "<think>";
-static const char CLOSE_TAG[] = "</think>";
-#define OPEN_LEN  (sizeof(OPEN_TAG) - 1)
-#define CLOSE_LEN (sizeof(CLOSE_TAG) - 1)
 
 static int is_ws(char c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t'; }
 
@@ -51,8 +47,12 @@ static size_t lead_ws(const char *s, size_t n) {
  * goes out once more reasoning follows; before the tag it is dropped). */
 static size_t reason_ready(const ReasonSplit *rs) {
     size_t k = rs->hlen;
-    for (size_t m = CLOSE_LEN - 1; m > 0; m--)
-        if (m <= rs->hlen && memcmp(rs->hold + rs->hlen - m, CLOSE_TAG, m) == 0) { k = rs->hlen - m; break; }
+    const size_t cl = strlen(rs->close);
+    for (size_t m = cl - 1; m > 0; m--)
+        if (m <= rs->hlen && memcmp(rs->hold + rs->hlen - m, rs->close, m) == 0) {
+            k = rs->hlen - m;
+            break;
+        }
     while (k > 0 && is_ws(rs->hold[k - 1])) k--;
     return k;
 }
@@ -60,13 +60,14 @@ static size_t reason_ready(const ReasonSplit *rs) {
 /* One pass over the held text in the current mode. Returns 1 when the mode
  * changed (run again), 0 when the rest waits for more text. */
 static int step(ReasonSplit *rs) {
+    const size_t ol = strlen(rs->open), cl = strlen(rs->close);
     switch (rs->mode) {
     case RS_START: {
         size_t w = lead_ws(rs->hold, rs->hlen), rest = rs->hlen - w;
         if (rest == 0) return 0;
-        if (rest < OPEN_LEN && memcmp(rs->hold + w, OPEN_TAG, rest) == 0) return 0;
-        if (rest >= OPEN_LEN && memcmp(rs->hold + w, OPEN_TAG, OPEN_LEN) == 0) {
-            hold_drop(rs, w + OPEN_LEN);
+        if (rest < ol && memcmp(rs->hold + w, rs->open, rest) == 0) return 0;
+        if (rest >= ol && memcmp(rs->hold + w, rs->open, ol) == 0) {
+            hold_drop(rs, w + ol);
             rs->mode = RS_REASON_LEAD;
         } else {
             rs->mode = RS_CONTENT;
@@ -82,14 +83,14 @@ static int step(ReasonSplit *rs) {
     }
     case RS_REASON: {
         char *end = NULL;
-        for (size_t i = 0; i + CLOSE_LEN <= rs->hlen && !end; i++)
-            if (memcmp(rs->hold + i, CLOSE_TAG, CLOSE_LEN) == 0) end = rs->hold + i;
+        for (size_t i = 0; i + cl <= rs->hlen && !end; i++)
+            if (memcmp(rs->hold + i, rs->close, cl) == 0) end = rs->hold + i;
         if (end) {
             size_t k = (size_t)(end - rs->hold);
             size_t t = k;
             while (t > 0 && is_ws(rs->hold[t - 1])) t--;
             buf_add(rs, &rs->reason, &rs->rlen, &rs->rcap, rs->hold, t);
-            hold_drop(rs, k + CLOSE_LEN);
+            hold_drop(rs, k + cl);
             rs->mode = RS_CONTENT_LEAD;
             return 1;
         }
@@ -116,9 +117,23 @@ const char *reasoning_format_name(int f) {
     return f == REASONING_FORMAT_NONE ? "none" : "deepseek";
 }
 
-void reason_split_init(ReasonSplit *rs, int open) {
+void reason_split_init_tags(ReasonSplit *rs, int open, const char *open_tag,
+                            const char *close_tag) {
     memset(rs, 0, sizeof(*rs));
     rs->mode = open ? RS_REASON_LEAD : RS_START;
+    rs->open = open_tag;
+    rs->close = close_tag;
+}
+
+void reason_split_init(ReasonSplit *rs, int open) {
+    reason_split_init_tags(rs, open, "<think>", "</think>");
+}
+
+int reason_split_template_tags(const char *tmpl, const char **open_tag, const char **close_tag) {
+    if (!tmpl || !strstr(tmpl, "<|channel>thought")) return 0;
+    *open_tag = "<|channel>thought";
+    *close_tag = "<channel|>";
+    return 1;
 }
 
 void reason_split_feed(ReasonSplit *rs, const char *text, size_t n) {

@@ -183,6 +183,74 @@
   src/math/q8_0_act.c, src/core/gguf_quant.c, src/core/gguf_loader.c, src/gpu/vk_model.c,
   src/cuda/cu_model.c, src/quant/fit_measure.c, src/transformer/moe_experts.c, Makefile,
   CMakeLists.txt, tests/test_kq_matmul.c, tests/test_moe_experts.c.
+### 2026-12-04: Gemma 4's tool calls and thinking (wip/w8-api8c, ROADMAP 3.10, row 3-45)
+
+- What: `TOOL_FMT_GEMMA4` (api/tool_calls.c), chosen when the template names `<|tool_call>`. The
+  reply splitter takes `<|tool_call>call:N{...}<tool_call|>` and turns Gemma's argument syntax
+  (bare keys, strings between `<|"|>` marks, JSON numbers and literals, nested dicts and arrays)
+  into JSON; a call that does not parse goes back as content. `tool_choice` required and named
+  get a grammar in that syntax that holds each top-level required key, sorted as the template's
+  dictsort writes them; values are any Gemma value (llama.cpp's gemma4.cpp constrains none).
+  ReasonSplit takes its tags from the template (`reason_split_template_tags`): Gemma 4 thinks
+  between `<|channel>thought` and `<channel|>`. A prompt that ends in an open `<|channel>thought`
+  (the template opens one after a tool result when thinking is on) starts the reply inside the
+  block, as R1's `<think>` does (`think_prompt_open` returns which tag; review w8-api8c-2 F2).
+  `<|tool_response>` joins the end-of-turn names (llama.cpp has it). Tool replay does not keep
+  Gemma 4 turns.
+- Why: review w8-models8-2 N3: davros fell back to the Hermes format and knew only `<think>`, so
+  Gemma 4's calls stayed in the text and its thinking in the content.
+- Caveats: tool replay off for Gemma 4: its template attaches role:tool results to the assistant
+  turn by scanning that turn's tool_calls, which a replayed turn (content only) lacks, so the
+  result vanished from the prompt (seen on E2B: "I do not have real-time access"). The reasoning
+  budget writes `</think>` and so does nothing for Gemma 4 (not done).
+- Tests: test_tool_calls test_gemma4 (content then two calls, nested values, an unterminated
+  string and a bare word come back as content), the grammar cases (either tool, the named one
+  only, a missing required key refused, a reasoning block then parallel calls), detect;
+  test_reasoning test_reason_split_gemma4 and test_think_prompt_open (a prompt ending
+  `<tool_response|><|channel>thought\n`); test_startup_paths (`<|tool_response>` ends the turn);
+  e2e_tools.py's reasoning checks take `<|channel>` and ask with enable_thinking true, and its
+  follow-up after a tool result with thinking on finds no tag in content or reasoning_content.
+
+### 2026-12-04: prompt rows per frame, then chunks overlapped, across --remote-layers stages (wip/w8-api8c, ROADMAP 3.13, row 3-20)
+
+- What: a new frame FORWARD_ROWS (tensor_rpc.h) carries 1 to 64 prompt rows; a worker that takes
+  them says so in `RpcInfo.caps` (was `reserved1`) and runs the rows batched through
+  `transformer_forward_layers`. `dist_prefill()` (distributed/dist_prefill.c, new) is the
+  coordinator's chunked prefill under a plan: the local ranges batched, each remote range one
+  frame per chunk, the head on the last row; `generate.c`'s `prefill_remote()` calls it. With one
+  remote range it pipelines: while the worker runs chunk c, the coordinator runs chunk c + 1's
+  layers below the range, reads c's reply, sends c + 1, and runs c's layers above. One frame is in
+  flight at a time, so no duplex socket I/O and no deadlock; a reply waits unread while the
+  coordinator runs the next chunk's lower layers. The first chunk is 4 rows and runs alone; then
+  each chunk holds about 2 s of compute at the slower host's measured cost per row, at most 4
+  times the chunk before (reviews w8-api8c-1 F2 and w8-api8c-2 F1). In the pipeline each host's
+  cost is timed on its own share: the coordinator's lower layers of the next chunk and upper
+  layers of this one, and the worker's from the reply's flight only when the coordinator
+  waited for it. Every wait on the other host (the worker's --client-timeout for the next
+  frame, its 10 s TCP user timeout for an unread reply, the reply deadlines, which now start
+  after the compute) stays near that budget. Plans with several remote ranges run the chunks
+  one after another.
+- Why: one FORWARD per prompt row cost one round trip and one pass over the worker's weights per
+  token. Measured on two c7i.4xlarge (Llama-3.2-1B Q8_0 split 8/8, 6 interleaved rounds, TTFT
+  medians, fixed 64-row chunks, back-to-back requests): 512 tokens 10543 ms one row a frame,
+  509 ms rows per frame, 293 ms pipelined;
+  2048 tokens 44218 / 2463 / 1287 ms. One host alone: 438 / 2100 ms.
+- Compatibility: an older worker (caps 0) gets one-row frames. A worker that answers a
+  FORWARD_ROWS with an ERROR keeps its connection and gets one-row frames from then on. A
+  transport failure (a worker dropped an idle connection, a lost link) closes the connection;
+  prefill_remote runs one row as a FORWARD, which reconnects and replays, then the rest by frames
+  (review F1). The caps bit is read only from a handshake that succeeded (F3). A cancel during
+  the prompt waits for the chunk the worker is running. Recurrent
+  models (Mamba, Qwen3.5, Nemotron-H) and Echo-with-logprobs requests keep one row a frame.
+- Tests: test_tensor_rpc test_rows_prefill (two chained workers see every row in order),
+  test_rows_fallback, test_rows_drop, test_rows_pipelined_stop (a caller that stops after the
+  second chunk leaves the third's reply read), test_rows_after_busy (Busy at the first handshake,
+  then frames), test_rows_sized_by_time (a 100 ms/row worker gets ~2 s chunks).
+  e2e_remote_layers: a 190-row prompt's greedy text equals the one-row path's and the run
+  without the plan; after an idle drop, one row reconnects and the rest goes by frames; a slow
+  coordinator (one CPU beside 47 busy loops) keeps every chunk's flight under 8 s (the old
+  sizing, by the step's time over the wrong chunk, swung 1 and 64 rows and ran 9.8 s).
+
 
 ### 2026-12-04: device encoders give a coalesced request its bits alone (wip/w8-vk8-encfix, row 3-54)
 

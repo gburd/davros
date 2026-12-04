@@ -6,7 +6,8 @@
  * (2026-11-17, ROADMAP 3.10; llama.cpp's --reasoning-format deepseek).
  *
  * Models that think in <think>...</think> (Qwen3, DeepSeek-R1 distills,
- * Nemotron) write the block first, then the answer. The splitter is fed the
+ * Nemotron), or in <|channel>thought...<channel|> (Gemma 4), write the
+ * block first, then the answer. The splitter is fed the
  * reply piece by piece and hands out two texts: what is inside the block
  * (reasoning) and what follows it (content), each without the tags and
  * without the whitespace next to them. A reply that does not open with
@@ -39,10 +40,19 @@ typedef struct {
     char  *content;           /* content ready to send */
     size_t clen, ccap;
     int    oom;
+    const char *open, *close;   /* the block's tags */
 } ReasonSplit;
 
 /* open: the prompt ended inside a <think> block. */
 void reason_split_init(ReasonSplit *rs, int open);
+/* The same for a block between other tags (static strings, kept). */
+void reason_split_init_tags(ReasonSplit *rs, int open, const char *open_tag,
+                            const char *close_tag);
+/* The tags a chat template's model thinks between, when they are not
+ * <think> and </think>: Gemma 4's <|channel>thought ... <channel|>.
+ * Returns 1 and sets both, or 0. */
+int reason_split_template_tags(const char *chat_template, const char **open_tag,
+                               const char **close_tag);
 void reason_split_feed(ReasonSplit *rs, const char *text, size_t n);
 /* The end of the reply: held text goes to the side it was on. */
 void reason_split_finish(ReasonSplit *rs);

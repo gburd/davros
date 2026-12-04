@@ -17,6 +17,9 @@
  *                          "arguments": {...}, "id": "abcdefghi"}, ...]
  *   TOOL_FMT_MISTRAL_ARGS  newer Mistral templates: [TOOL_CALLS]N[ARGS]{...}
  *                          (and [CALL_ID]id before [ARGS]), repeated
+ *   TOOL_FMT_GEMMA4        Gemma 4: <|tool_call>call:N{key:value,...}<tool_call|>,
+ *                          one per call; keys bare, strings in <|"|>...<|"|>
+ *                          (llama.cpp's common/parsers/gemma4.cpp)
  *
  * A template that names none of these markers gets TOOL_FMT_HERMES when its
  * vocabulary has the <tool_call> token, likewise for <|python_tag|> and
@@ -41,7 +44,8 @@ typedef enum {
     TOOL_FMT_HERMES = 1,
     TOOL_FMT_LLAMA3,
     TOOL_FMT_MISTRAL,
-    TOOL_FMT_MISTRAL_ARGS
+    TOOL_FMT_MISTRAL_ARGS,
+    TOOL_FMT_GEMMA4
 } ToolFormat;
 
 ToolFormat tool_format_detect(const char *chat_template, const Tokenizer *tok);
@@ -68,8 +72,9 @@ char *tool_messages_json(const char *messages_json, const char *system_prompt, c
 
 /* GBNF for tool_choice "required" (only = NULL: any tool) or a named tool
  * (only = its name): one call, or one or more with `parallel` where the
- * format has them. With `think` (the template writes <think>), a reasoning
- * block <think>...</think> may come first. NULL with the reason in err. */
+ * format has them. With `think` (the template writes <think>, or Gemma 4's
+ * <|channel>thought), a reasoning block <think>...</think> (Gemma 4:
+ * <|channel>thought...<channel|>) may come first. NULL with the reason in err. */
 char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int parallel, int think,
                    char *err, size_t err_size);
 

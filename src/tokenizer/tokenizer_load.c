@@ -214,7 +214,7 @@ void tokenizer_collect_eog(Tokenizer *t, const int *ids, int n_ids, int require_
     static const char *const EOG_NAMES[] = {
         "<|eot_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>", "<|end|>",
         "<end_of_turn>", "<|eom_id|>", "<EOT>", "_<EOT>", "</s>", "<eos>", "[EOS]",
-        "<end_of_utterance>", "<turn|>", NULL
+        "<end_of_utterance>", "<turn|>", "<|tool_response>", NULL
     };
     t->n_eos = 0;
     for (int i = 0; ids && i < n_ids; i++) eog_add(t, ids[i]);

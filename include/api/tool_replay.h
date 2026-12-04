@@ -22,7 +22,9 @@
  * text holds a reasoning block (`</think>`) is not kept: templates differ
  * on earlier reasoning (Qwen3 renders it only after the last user turn and
  * only when the client sends it back; DeepSeek drops it), so the template
- * renders such a turn. The store is a ring of TOOL_REPLAY_MAX turns and
+ * renders such a turn; so does a Gemma 4 turn (the server does not keep
+ * it: its template writes the tool results inside the model turn, through
+ * the turn's tool_calls). The store is a ring of TOOL_REPLAY_MAX turns and
  * TOOL_REPLAY_MAX_BYTES, oldest dropped first. Thread-safe.
  */
 

@@ -1765,7 +1765,7 @@ static int chat_job_tool_grammar(ChatJob *cj, char *err, size_t err_size) {
         return 0;
     const char *only = req->tool_choice == TOOL_CHOICE_NAMED ? req->tool_choice_name : NULL;
     const char *tmpl = cj->job.gp.chat_template ? cj->job.gp.chat_template : cj->mv.tok->chat_template;
-    int think = tmpl && strstr(tmpl, "<think>") != NULL;
+    int think = tmpl && (strstr(tmpl, "<think>") || strstr(tmpl, "<|channel>thought"));
     char *text = tool_grammar((ToolFormat)cj->tool_fmt, cj->tools_json, only,
                               req->parallel_tool_calls && !only, think, err, err_size);
     if (!text) return -1;
@@ -2518,7 +2518,7 @@ static void chat_out_pieces(ChatOut *o, const char *p, size_t len) {
             continue;
         }
         if (piece[0] == 'R') {   /* the prompt opened a <think> block */
-            if (ch->rs) reason_split_init(ch->rs, 1);
+            if (ch->rs) reason_split_init_tags(ch->rs, 1, ch->rs->open, ch->rs->close);
             continue;
         }
         if (piece[0] == 'T' && ch->ts && !ch->raw_over) chat_out_keep(&ch->raw, &ch->raw_over, piece + 2, n - 2);
@@ -2545,8 +2545,10 @@ static void chat_out_choice_done(ChatOut *o, int idx) {
         tool_stream_finish(ch->ts);
         chat_out_tool_flush(o, idx);
         /* The reply called tools: keep what was sampled, so the client's
-         * next turn can carry it back byte for byte. */
-        if (ch->ts->n_calls > 0 && !ch->raw_over && ch->raw.buf)
+         * next turn can carry it back byte for byte. Not Gemma 4's: its
+         * template writes the role:tool results inside the model turn, found
+         * through that turn's tool_calls, which a replayed turn has not. */
+        if (ch->ts->n_calls > 0 && !ch->raw_over && ch->raw.buf && ch->ts->fmt != TOOL_FMT_GEMMA4)
             tool_replay_put(o->c->owner, ch->raw.buf, ch->tcontent.buf ? ch->tcontent.buf : "", ch->ts->calls,
                             ch->ts->n_calls);
     }
@@ -3323,12 +3325,16 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     }
     o->want_lp = cj->job.gp.token_logprobs;
     int rfmt = cj->req.reasoning_format >= 0 ? cj->req.reasoning_format : ctx->server_config.reasoning_format;
+    const char *think_open = "<think>", *think_close = "</think>";
+    const char *tmpl = cj->job.gp.chat_template ? cj->job.gp.chat_template
+                     : cj->mv.tok ? cj->mv.tok->chat_template : NULL;
+    (void)reason_split_template_tags(tmpl, &think_open, &think_close);
     for (int i = 0; i < o->n; i++) {
         o->ch[i].lp.stride = 1 + cj->job.gp.top_logprobs;
         if (!completions && rfmt == REASONING_FORMAT_DEEPSEEK) {
             o->ch[i].rs = (ReasonSplit *)malloc(sizeof(ReasonSplit));
             if (!o->ch[i].rs) { send_error_ex(c, 500, "OOM", extra_headers); return; }
-            reason_split_init(o->ch[i].rs, 0);
+            reason_split_init_tags(o->ch[i].rs, 0, think_open, think_close);
         }
         if (!cj->tool_fmt) continue;
         o->ch[i].ts = (ToolStream *)malloc(sizeof(ToolStream));

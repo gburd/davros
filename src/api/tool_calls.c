@@ -26,6 +26,7 @@ static void set_err(char *err, size_t err_size, const char *fmt, ...) {
 /* ── Formats ────────────────────────────────────────────────────────────── */
 
 ToolFormat tool_format_detect(const char *tmpl, const Tokenizer *tok) {
+    if (tmpl && strstr(tmpl, "<|tool_call>")) return TOOL_FMT_GEMMA4;
     if (tmpl && strstr(tmpl, "<tool_call>")) return TOOL_FMT_HERMES;
     if (tmpl && strstr(tmpl, "[TOOL_CALLS]"))
         return strstr(tmpl, "[ARGS]") ? TOOL_FMT_MISTRAL_ARGS : TOOL_FMT_MISTRAL;
@@ -51,6 +52,7 @@ const char *tool_format_name(ToolFormat f) {
     case TOOL_FMT_LLAMA3:       return "llama3";
     case TOOL_FMT_MISTRAL:      return "mistral";
     case TOOL_FMT_MISTRAL_ARGS: return "mistral-args";
+    case TOOL_FMT_GEMMA4:       return "gemma4";
     case TOOL_FMT_HERMES:
     default:                    return "hermes";
     }
@@ -195,6 +197,63 @@ char *tool_messages_json(const char *messages_json, const char *system_prompt, c
 
 /* ── Grammars for tool_choice required / named ──────────────────────────── */
 
+/* Gemma 4's argument syntax (llama.cpp's gemma4-* rules): a dict of bare
+ * keys, strings between <|"|> marks, JSON numbers, true, false, null, and
+ * nested dicts and arrays. Returns 0, or -1 with the grammar's error. */
+static int gemma4_value_rules(SchemaGbnf *sg) {
+    static const char *const rules[][2] = {
+        { "g4-string", "\"<|\\\"|>\" ([^<] | \"<\" [^|] | \"<|\" [^\\\"])* \"<|\\\"|>\"" },
+        { "g4-number", "\"-\"? [0-9]+ (\".\" [0-9]+)? ([eE] [-+]? [0-9]+)?" },
+        { "g4-value",
+          "g4-string | g4-dict | g4-array | g4-number | \"true\" | \"false\" | \"null\"" },
+        { "g4-kv", "[^:}<,]+ \":\" g4-value" },
+        { "g4-dict", "\"{\" (g4-kv (\",\" g4-kv)*)? \"}\"" },
+        { "g4-array", "\"[\" (g4-value (\",\" g4-value)*)? \"]\"" },
+    };
+    for (size_t i = 0; i < sizeof(rules) / sizeof(rules[0]); i++)
+        if (schema_gbnf_rule(sg, rules[i][0], rules[i][1]) != 0) return -1;
+    return 0;
+}
+
+/* A Gemma 4 call's arguments for a tool's parameters schema: a dict that
+ * holds each top-level "required" key, in the sorted order the template
+ * writes keys (dictsort), with any other keys around them. Returns 0, or
+ * -1 for more than 32 required keys or out of memory.
+ * shortcut: values are any Gemma value, not the schema's types (llama.cpp's
+ * gemma4.cpp constrains none of them); map types onto g4-value when a model
+ * is seen to call with wrongly typed arguments. */
+static int gemma4_args(JsonBuf *body, const JsonValue *params) {
+    const JsonValue *req = json_value_get(params, "required");
+    const char *keys[32];
+    int n = 0;
+    for (int k = 0; req && req->type == JV_ARR && k < req->n; k++) {
+        if (req->v[k].type != JV_STR) continue;
+        if (n == 32) return -1;
+        keys[n++] = req->v[k].s;
+    }
+    if (n == 0) {
+        jb_raw(body, " g4-dict");
+        return 0;
+    }
+    for (int a = 1; a < n; a++)
+        for (int b = a; b > 0 && strcmp(keys[b - 1], keys[b]) > 0; b--) {
+            const char *t = keys[b];
+            keys[b] = keys[b - 1];
+            keys[b - 1] = t;
+        }
+    jb_raw(body, " \"{\" (g4-kv \",\")*");
+    for (int k = 0; k < n; k++) {
+        char *lit = schema_gbnf_literal(keys[k], strlen(keys[k]));
+        if (!lit) return -1;
+        jb_raw(body, k ? " \",\" (g4-kv \",\")* " : " ");
+        jb_raw(body, lit);
+        jb_raw(body, " \":\" g4-value");
+        free(lit);
+    }
+    jb_raw(body, " (\",\" g4-kv)* \"}\"");
+    return 0;
+}
+
 /* One alternative per tool: the call in the format's JSON shape, the
  * arguments constrained by the tool's parameters schema; root repeats it
  * the way the format writes several calls. */
@@ -236,6 +295,18 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
             break;
         case TOOL_FMT_MISTRAL_ARGS:
             jb_raw(&body, "\"[TOOL_CALLS]\" "); jb_raw(&body, plain); jb_raw(&body, " \"[ARGS]\" "); jb_raw(&body, args);
+            break;
+        case TOOL_FMT_GEMMA4:
+            jb_raw(&body, "\"<|tool_call>call:\" "); jb_raw(&body, plain);
+            if (gemma4_args(&body, params) != 0) {
+                free(nlit);
+                free(plain);
+                jb_free(&body);
+                set_err(err, err_size,
+                        "tools[%d].function.parameters: over 32 required keys or no memory", i);
+                goto done;
+            }
+            jb_raw(&body, " \"<tool_call|>\"");
             break;
         case TOOL_FMT_MISTRAL:
         case TOOL_FMT_HERMES:
@@ -279,6 +350,13 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
     case TOOL_FMT_MISTRAL_ARGS:
         root = parallel ? "tool-call+" : "tool-call";
         break;
+    case TOOL_FMT_GEMMA4:
+        root = parallel ? "tool-call+" : "tool-call";
+        if (gemma4_value_rules(sg) != 0) {
+            set_err(err, err_size, "%s", schema_gbnf_error(sg));
+            goto done;
+        }
+        break;
     case TOOL_FMT_HERMES:
     default:
         root = parallel ? "hermes-call (\"\\n\" hermes-call)*" : "hermes-call";
@@ -288,10 +366,14 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
         }
         break;
     }
-    /* "</" inside the reasoning only as its end, so the block is unambiguous. */
+    /* "</" inside the reasoning only as its end, so the block is unambiguous;
+     * Gemma 4's block ends at its first "<channel|>". */
     char root_buf[256];
     if (think) {
-        if (schema_gbnf_rule(sg, "think", "\"<think>\" ([^<] | \"<\" [^/])* \"</think>\" space") != 0) {
+        const char *block = f == TOOL_FMT_GEMMA4
+            ? "\"<|channel>thought\" ([^<] | \"<\" [^c])* \"<channel|>\""
+            : "\"<think>\" ([^<] | \"<\" [^/])* \"</think>\" space";
+        if (schema_gbnf_rule(sg, "think", block) != 0) {
             set_err(err, err_size, "%s", schema_gbnf_error(sg));
             goto done;
         }
@@ -563,7 +645,137 @@ static int llama3_try(ToolStream *ts, int final) {
     return 1;
 }
 
-/* Hermes and Mistral: content until a marker. */
+/* Gemma 4: buf starts at "<|tool_call>", the call is "call:" N, a Gemma
+ * dict, then "<tool_call|>". G4_STR marks a string's two ends. */
+static const char *const G4_OPEN = "<|tool_call>";
+static const char *const G4_CLOSE = "<tool_call|>";
+static const char *const G4_STR = "<|\"|>";
+
+static int g4_value(JsonBuf *jb, const char **p, const char *e, int depth);
+
+/* s[0..n) as a NUL-terminated heap string (NULL out of memory). */
+static char *dup_n(const char *s, size_t n) {
+    char *d = (char *)malloc(n + 1);
+    if (!d) return NULL;
+    memcpy(d, s, n);
+    d[n] = '\0';
+    return d;
+}
+
+/* A Gemma dict at *p ("{" key ":" value, ... "}", keys bare) as a JSON
+ * object into jb. Returns 1 and moves *p past it, or 0. */
+static int g4_dict(JsonBuf *jb, const char **p, const char *e, int depth) {
+    const char *s = *p + 1;
+    jb_raw(jb, "{");
+    skip_ws(&s, e);
+    for (int first = 1; s < e && *s != '}'; first = 0) {
+        if (!first) {
+            if (*s != ',') return 0;
+            s++;
+            skip_ws(&s, e);
+        }
+        const char *k = s;
+        while (s < e && *s != ':' && *s != '}' && *s != ',') s++;
+        if (s == e || *s != ':' || s == k) return 0;
+        char *key = dup_n(k, (size_t)(s - k));
+        if (!key) return 0;
+        if (!first) jb_raw(jb, ",");
+        jb_key(jb, key);
+        free(key);
+        s++;
+        skip_ws(&s, e);
+        if (!g4_value(jb, &s, e, depth + 1)) return 0;
+        skip_ws(&s, e);
+    }
+    if (s == e) return 0;
+    jb_raw(jb, "}");
+    *p = s + 1;
+    return 1;
+}
+
+/* A Gemma array at *p as a JSON array into jb. Returns 1 and moves *p
+ * past it, or 0. */
+static int g4_array(JsonBuf *jb, const char **p, const char *e, int depth) {
+    const char *s = *p + 1;
+    jb_raw(jb, "[");
+    skip_ws(&s, e);
+    for (int first = 1; s < e && *s != ']'; first = 0) {
+        if (!first) {
+            if (*s != ',') return 0;
+            s++;
+            skip_ws(&s, e);
+            jb_raw(jb, ",");
+        }
+        if (!g4_value(jb, &s, e, depth + 1)) return 0;
+        skip_ws(&s, e);
+    }
+    if (s == e) return 0;
+    jb_raw(jb, "]");
+    *p = s + 1;
+    return 1;
+}
+
+/* One Gemma value at *p as JSON into jb: a <|"|>string<|"|>, a dict, an
+ * array, or a bare literal (number, true, false, null) checked as JSON.
+ * Returns 1 and moves *p past it, or 0. */
+static int g4_value(JsonBuf *jb, const char **p, const char *e, int depth) {
+    const char *s = *p;
+    const size_t sl = strlen(G4_STR);
+    if (depth > 32 || s >= e) return 0;
+    if (*s == '{') return g4_dict(jb, p, e, depth);
+    if (*s == '[') return g4_array(jb, p, e, depth);
+    if ((size_t)(e - s) >= sl && memcmp(s, G4_STR, sl) == 0) {
+        const char *b = s + sl, *q = b;
+        while ((size_t)(e - q) >= sl && memcmp(q, G4_STR, sl) != 0) q++;
+        if ((size_t)(e - q) < sl) return 0;
+        char *str = dup_n(b, (size_t)(q - b));
+        if (!str) return 0;
+        jb_str(jb, str);
+        free(str);
+        *p = q + sl;
+        return 1;
+    }
+    const char *q = s;
+    while (q < e && *q != ',' && *q != '}' && *q != ']' && !isspace((unsigned char)*q)) q++;
+    JsonValue *v = q > s ? json_value_parse(s, (size_t)(q - s), NULL, NULL, 0) : NULL;
+    int ok = v && (v->type == JV_NUM || v->type == JV_BOOL || v->type == JV_NULL);
+    json_value_free(v);
+    if (!ok) return 0;
+    char *lit = dup_n(s, (size_t)(q - s));
+    if (!lit) return 0;
+    jb_raw(jb, lit);
+    free(lit);
+    *p = q;
+    return 1;
+}
+
+/* Gemma 4: one <|tool_call>call:N{...}<tool_call|>. Returns 1 when a call
+ * was taken off buf, 0 when more text is needed. A call that does not
+ * parse goes back as content. */
+static int gemma4_try(ToolStream *ts, int final) {
+    const char *close = strstr(ts->buf, G4_CLOSE);
+    if (!close && !final) return 0;
+    const char *s = ts->buf + strlen(G4_OPEN), *e = close ? close : ts->buf + ts->len;
+    int ok = (size_t)(e - s) > 5 && memcmp(s, "call:", 5) == 0;
+    const char *name = s + 5, *brace = ok ? memchr(name, '{', (size_t)(e - name)) : NULL;
+    ok = brace && brace > name;
+    JsonBuf jb;
+    jb_init(&jb);
+    const char *p = brace;
+    if (ok) ok = g4_dict(&jb, &p, e, 0) && p == e;
+    char *args = jb_finish(&jb);
+    JsonValue *v = ok && args ? json_value_parse(args, strlen(args), NULL, NULL, 0) : NULL;
+    ok = v && add_call(ts, name, (size_t)(brace - name), v, NULL);
+    json_value_free(v);
+    free(args);
+    size_t used = close ? (size_t)(close - ts->buf) + strlen(G4_CLOSE) : ts->len;
+    if (!ok) put_content(ts, ts->buf, used);
+    buf_drop(ts, used);
+    ts->mode = TS_TEXT;
+    return 1;
+}
+
+/* Hermes, Mistral and Gemma 4: content until a marker. */
 static void scan_text(ToolStream *ts, const char *marker) {
     const char *m = strstr(ts->buf, marker);
     if (m) {
@@ -605,7 +817,8 @@ static void step(ToolStream *ts, int final) {
         }
         if (ts->mode == TS_TEXT) {
             if (ts->fmt == TOOL_FMT_LLAMA3) scan_llama3(ts);
-            else scan_text(ts, ts->fmt == TOOL_FMT_HERMES ? HERMES_OPEN : MS_TAG);
+            else scan_text(ts, ts->fmt == TOOL_FMT_HERMES ? HERMES_OPEN
+                               : ts->fmt == TOOL_FMT_GEMMA4 ? G4_OPEN : MS_TAG);
             if (ts->mode == TS_TEXT) {
                 if (final) { put_content(ts, ts->buf, ts->len); buf_drop(ts, ts->len); }
                 return;
@@ -619,6 +832,7 @@ static void step(ToolStream *ts, int final) {
             return;
         }
         int took = ts->fmt == TOOL_FMT_HERMES ? hermes_try(ts, final)
+                 : ts->fmt == TOOL_FMT_GEMMA4 ? gemma4_try(ts, final)
                  : ts->fmt == TOOL_FMT_LLAMA3 ? llama3_try(ts, final) : mistral_try(ts, final);
         if (!took || ts->len == 0) return;
     }

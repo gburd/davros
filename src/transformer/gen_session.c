@@ -295,8 +295,14 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
         return -1;
     }
     int n_prompt = g->n_prompt;
-    g->think = prompt_think_open(g);
-    if (gp->reasoning_budget >= 0 && reasoning_budget_prepare(g) != 0) return -1;
+    const int open = prompt_think_open(g);
+    g->think = open ? 1 : 0;
+    /* shortcut: --reasoning-budget writes "</think>", so a Gemma 4 channel
+     * block gets no budget; give the session the template's tags when one
+     * is wanted there. */
+    if (gp->reasoning_budget >= 0 && open != THINK_OPEN_CHANNEL &&
+        reasoning_budget_prepare(g) != 0)
+        return -1;
 
     /* Debug: print prompt token IDs when verbose */
     if (g_tn_verbose) {
@@ -594,9 +600,10 @@ static int emit_echo(GenSession *g) {
     return rc;
 }
 
-/* 1 when the prompt ends inside a <think> block (DeepSeek-R1's template
- * opens it for the model). The tag and the whitespace after it fit in the
- * last few tokens, so only those are decoded. */
+/* think_prompt_open() of the prompt's end (DeepSeek-R1's template opens a
+ * <think> block for the model, Gemma 4's a <|channel>thought one). The tag
+ * and the whitespace after it fit in the last few tokens, so only those
+ * are decoded. */
 static int prompt_think_open(const GenSession *g) {
     char text[256];
     size_t len = 0;

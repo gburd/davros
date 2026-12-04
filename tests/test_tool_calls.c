@@ -118,6 +118,24 @@ static void test_mistral(void) {
     tool_stream_free(&ts);
 }
 
+/* Gemma 4 writes call:N{key:value} with bare keys and <|"|> strings. */
+static void test_gemma4(void) {
+    static const Want G[] = { { "get_weather", "{\"location\":\"Paris\",\"days\":[1,2.5],"
+                                               "\"opts\":{\"metric\":true,\"x\":null}}" },
+                              { "get_time", "{\"tz\":\"CET, \\\"summer\\\"\"}" } };
+    check_all_steps(TOOL_FMT_GEMMA4,
+                    "Checking.<|tool_call>call:get_weather{location:<|\"|>Paris<|\"|>,days:[1,2.5],"
+                    "opts:{metric:true,x:null}}<tool_call|><|tool_call>call:get_time"
+                    "{tz:<|\"|>CET, \"summer\"<|\"|>}<tool_call|>",
+                    "Checking.", G, 2, "gemma4: content, then two calls");
+    check_all_steps(TOOL_FMT_GEMMA4, "<|tool_call>call:f{a:<|\"|>x}<tool_call|>",
+                    "<|tool_call>call:f{a:<|\"|>x}<tool_call|>", NULL, 0,
+                    "gemma4: an unterminated string is content");
+    check_all_steps(TOOL_FMT_GEMMA4, "<|tool_call>call:f{a:maybe}<tool_call|>",
+                    "<|tool_call>call:f{a:maybe}<tool_call|>", NULL, 0,
+                    "gemma4: a bare word is not a value");
+}
+
 static void test_ids_and_json(void) {
     ToolStream ts;
     tool_stream_init(&ts, TOOL_FMT_HERMES, 99);
@@ -208,6 +226,8 @@ static void test_grammars(void) {
           "[TOOL_CALLS][{\"name\": \"get_time\", \"arguments\": {\"tz\": \"CET\"}}]" },
         { TOOL_FMT_MISTRAL_ARGS, "[TOOL_CALLS]get_weather[ARGS]{\"location\": \"Paris\"}",
           "[TOOL_CALLS]get_time[ARGS]{\"tz\": \"CET\"}" },
+        { TOOL_FMT_GEMMA4, "<|tool_call>call:get_weather{location:<|\"|>Paris<|\"|>,n:[1,{a:true}]}"
+          "<tool_call|>", "<|tool_call>call:get_time{tz:<|\"|>CET<|\"|>}<tool_call|>" },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         char *any = tool_grammar(cases[i].f, TOOLS, NULL, 0, 0, err, sizeof(err));
@@ -228,6 +248,22 @@ static void test_grammars(void) {
                                        "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"tz\": \"CET\"}}\n</tool_call>") == 1,
                 "hermes: reasoning block and parallel calls");
     free(par);
+    par = tool_grammar(TOOL_FMT_GEMMA4, TOOLS, NULL, 1, 1, err, sizeof(err));
+    TEST_ASSERT(par && grammar_matches(par, "<|channel>thought\nParis, then the time.<channel|>"
+                                       "<|tool_call>call:get_weather{location:<|\"|>Paris<|\"|>}"
+                                       "<tool_call|><|tool_call>call:get_time{tz:<|\"|>CET<|\"|>}"
+                                       "<tool_call|>") == 1,
+                "gemma4: reasoning block and parallel calls");
+    free(par);
+    char *g4 = tool_grammar(TOOL_FMT_GEMMA4, TOOLS, NULL, 0, 0, err, sizeof(err));
+    TEST_ASSERT(g4 && grammar_matches(g4, "<|tool_call>call:get_time{}<tool_call|>") == 0 &&
+                grammar_matches(g4, "<|tool_call>call:get_weather{unit:<|\"|>celsius<|\"|>}"
+                                    "<tool_call|>") == 0,
+                "gemma4: a call without a required key is refused");
+    TEST_ASSERT(g4 && grammar_matches(g4, "<|tool_call>call:get_weather{location:<|\"|>Paris<|\"|>,"
+                                          "unit:<|\"|>celsius<|\"|>}<tool_call|>") == 1,
+                "gemma4: other keys around the required ones");
+    free(g4);
     char *bad = tool_grammar(TOOL_FMT_HERMES, TOOLS, "missing", 0, 0, err, sizeof(err));
     TEST_ASSERT(bad == NULL && strstr(err, "missing"), "named tool not in tools");
     free(bad);
@@ -245,6 +281,8 @@ static void test_detect(void) {
     TEST_ASSERT(tool_format_detect("[AVAILABLE_TOOLS][TOOL_CALLS][", NULL) == TOOL_FMT_MISTRAL, "detect mistral");
     TEST_ASSERT(tool_format_detect("[TOOL_CALLS]{{ name }}[ARGS]", NULL) == TOOL_FMT_MISTRAL_ARGS,
                 "detect mistral args");
+    TEST_ASSERT(tool_format_detect("{{- '<|tool_call>call:' + function['name'] + '{' -}}", NULL) ==
+                TOOL_FMT_GEMMA4, "detect gemma4");
     /* Mistral-7B v0.3's GGUF template (bartowski) never reads tools. */
     TEST_ASSERT(!tool_template_reads_tools("{{ bos_token }}{% for message in messages %}[INST] "
                                            "{{ message['content'] }} [/INST]{% endfor %}"),
@@ -260,6 +298,7 @@ int main(void) {
     RUN_TEST(test_hermes);
     RUN_TEST(test_llama3);
     RUN_TEST(test_mistral);
+    RUN_TEST(test_gemma4);
     RUN_TEST(test_ids_and_json);
     RUN_TEST(test_normalize);
     RUN_TEST(test_grammars);

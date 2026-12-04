@@ -51,10 +51,15 @@ bool thought_filter_process(ThoughtFilter *f, const char *token_str,
 int thought_filter_think_count(const ThoughtFilter *f);
 
 /**
- * 1 when a rendered prompt ends inside a <think> block: its last "<think>"
- * comes after its last "</think>" and only whitespace follows (DeepSeek-R1's
- * template opens the block for the model, 2026-11-17).
+ * Whether a rendered prompt ends inside a thinking block: its last opening
+ * tag comes after its last closing tag and only whitespace follows. 0 when
+ * it does not; THINK_OPEN_THINK for "<think>" (DeepSeek-R1's template opens
+ * the block for the model, 2026-11-17); THINK_OPEN_CHANNEL for Gemma 4's
+ * "<|channel>thought" (its template opens one after a tool result when
+ * thinking is on, review w8-api8c-2 F2).
  */
+#define THINK_OPEN_THINK   1
+#define THINK_OPEN_CHANNEL 2
 int think_prompt_open(const char *prompt);
 
 #endif /* TN_THOUGHT_FILTER_H */

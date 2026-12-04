@@ -209,9 +209,12 @@ static void test_inject_zero_buffer(void) {
 
 /* Feeds `reply` cut into pieces of `step` bytes (0: whole) and collects
  * both sides; checks them against the expected texts. */
-static void check_split(const char *reply, int open, size_t step, const char *want_r, const char *want_c) {
+static void check_split_tags(const char *tmpl, const char *reply, int open, size_t step,
+                             const char *want_r, const char *want_c) {
   ReasonSplit rs;
-  reason_split_init(&rs, open);
+  const char *ot = "<think>", *ct = "</think>";
+  (void)reason_split_template_tags(tmpl, &ot, &ct);
+  reason_split_init_tags(&rs, open, ot, ct);
   char r[512] = "", c[512] = "";
   size_t n = strlen(reply), at = 0;
   while (at < n) {
@@ -232,6 +235,31 @@ static void check_split(const char *reply, int open, size_t step, const char *wa
   if (!ok) printf("    step %zu reply '%s': reasoning '%s' content '%s'\n", step, reply, r, c);
   TEST_ASSERT(ok, reply);
   reason_split_free(&rs);
+}
+
+static void check_split(const char *reply, int open, size_t step, const char *want_r,
+                        const char *want_c) {
+  check_split_tags(NULL, reply, open, step, want_r, want_c);
+}
+
+/* Gemma 4 thinks between <|channel>thought and <channel|>; with thinking
+ * off its template writes an empty block itself. */
+static void test_reason_split_gemma4(void) {
+  static const char *const tmpl =
+      "{{- '<|channel>thought\\n' + thinking_text + '\\n<channel|>' -}}";
+  static const struct { const char *reply; const char *r, *c; } cases[] = {
+    { "<|channel>thought\nThe user wants Paris.\n<channel|>It is sunny.", "The user wants Paris.",
+      "It is sunny." },
+    { "It is sunny.", "", "It is sunny." },
+    { "<|channel>thought\ncut off", "cut off", "" },
+    { "<think>x</think>y", "", "<think>x</think>y" },
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    for (size_t step = 0; step <= 3; step++)
+      check_split_tags(tmpl, cases[i].reply, 0, step, cases[i].r, cases[i].c);
+  const char *ot = NULL, *ct = NULL;
+  TEST_ASSERT(!reason_split_template_tags("{{ '<think>' }}", &ot, &ct) && !ot,
+              "a <think> template keeps the default tags");
 }
 
 static void test_reason_split(void) {
@@ -259,6 +287,11 @@ static void test_think_prompt_open(void) {
   TEST_ASSERT(!think_prompt_open("<|im_start|>assistant\n"), "Qwen3 prompt does not");
   TEST_ASSERT(!think_prompt_open("<|im_start|>assistant\n<think>\n\n</think>\n\n"), "closed block");
   TEST_ASSERT(!think_prompt_open("say <think> then more text"), "text after the tag");
+  TEST_ASSERT_EQ(think_prompt_open("<|Assistant|><think>\n"), THINK_OPEN_THINK, "R1: <think>");
+  TEST_ASSERT_EQ(think_prompt_open("<tool_response|><|channel>thought\n"), THINK_OPEN_CHANNEL,
+                 "Gemma 4 after a tool result, thinking on: an open channel block");
+  TEST_ASSERT(!think_prompt_open("<|channel>thought\nhm<channel|>\n<|turn>model\n"),
+              "a closed channel block");
 }
 
 /* The reasoning budget forces the ids tokenizer_encode gives "</think>"
@@ -313,6 +346,7 @@ int main(void) {
   RUN_TEST(test_inject_preserves_original);
   RUN_TEST(test_inject_zero_buffer);
   RUN_TEST(test_reason_split);
+  RUN_TEST(test_reason_split_gemma4);
   RUN_TEST(test_think_prompt_open);
   RUN_TEST(test_budget_close_tag_ids);
 

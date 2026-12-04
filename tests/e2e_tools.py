@@ -12,10 +12,12 @@ E2E_BASE). Checks, for the model the server runs:
            none; the call validates against the tool's schema, whole and
            streamed (delta.tool_calls); the follow-up turn with the tool's
            result renders and answers in text.
-  reasoning  for a model that thinks in <think> (Qwen3): reasoning_content
-           whole and streamed (delta.reasoning_content) with no tags in
-           either text, reasoning_format none, chat_template_kwargs
-           enable_thinking false, and a reasoning budget.
+  reasoning  for a model that thinks in <think> (Qwen3) or in
+           <|channel>thought...<channel|> (Gemma 4, asked with enable_thinking
+           true): reasoning_content whole and streamed
+           (delta.reasoning_content) with no tags in either text,
+           reasoning_format none, chat_template_kwargs enable_thinking false,
+           and a reasoning budget (<think> models only).
 
 Prints one "[PASS]"/"[FAIL]" line per check and exits 1 on any failure.
 """
@@ -33,6 +35,8 @@ client = openai.OpenAI(base_url=BASE, api_key="none", timeout=600, max_retries=0
 n_pass = 0
 n_fail = 0
 NO_THINK = {"chat_template_kwargs": {"enable_thinking": False}}
+THINK = {"chat_template_kwargs": {"enable_thinking": True}}
+TAGS = ("<think>", "</think>", "<|channel>", "<channel|>")
 
 
 def check(ok, label, detail=""):
@@ -185,6 +189,18 @@ def tool_checks():
         else:
             check(bool(m3.content) and "21" in m3.content,
                   "follow-up (auto): a text answer naming the temperature", repr(m3))
+        # With thinking on, Gemma 4's template opens a <|channel>thought block
+        # after a tool result: the reply starts inside it, so its reasoning
+        # must go to reasoning_content, not into content with a raw
+        # <channel|> (review w8-api8c-2 F2). Other templates think in the
+        # reply or not at all; no tag may reach either field.
+        r4 = client.chat.completions.create(model="m", messages=follow, tools=[WEATHER],
+                                            tool_choice="none", max_tokens=300, temperature=0,
+                                            seed=SEED, extra_body=THINK)
+        m4 = r4.choices[0].message
+        r4_reason = getattr(m4, "reasoning_content", None) or ""
+        check((m4.content or r4_reason) and not has_tag(m4.content) and not has_tag(r4_reason),
+              "follow-up with thinking: no tag in content or reasoning_content", repr(m4))
 
     # required: a call is forced, either tool; named: that tool.
     r = client.chat.completions.create(model="m", messages=ASK, tools=[WEATHER, TIME], tool_choice="required",
@@ -235,21 +251,27 @@ def tool_checks():
         check("nope" in str(e), "named tool not in tools: 400 naming it", str(e))
 
 
+def has_tag(text):
+    return any(t in (text or "") for t in TAGS)
+
+
 def reasoning_checks():
     ask = [{"role": "user", "content": "What is 2+3? Answer briefly."}]
-    r = client.chat.completions.create(model="m", messages=ask, max_tokens=300, temperature=0, seed=SEED)
+    r = client.chat.completions.create(model="m", messages=ask, max_tokens=300, temperature=0,
+                                       seed=SEED, extra_body=THINK)
     m = r.choices[0].message
     reason = getattr(m, "reasoning_content", None) or ""
-    if not reason and m.content and "<think>" not in m.content:
-        print("  (the model does not think in <think>: only the plain reply is checked)")
+    if not reason and m.content and not has_tag(m.content):
+        print("  (the model does not think in <think> or <|channel>: only the plain reply "
+              "is checked)")
         check("5" in m.content and not getattr(m, "reasoning_content", None),
               "a model that does not think: content only", repr(m))
         return
-    check(reason and "<think>" not in reason and "</think>" not in reason and m.content and "<think>" not in
-          m.content and "5" in m.content, "whole: reasoning_content and content, no tags", repr(m))
+    check(reason and not has_tag(reason) and m.content and not has_tag(m.content) and
+          "5" in m.content, "whole: reasoning_content and content, no tags", repr(m))
     parts, rparts = [], []
     for chunk in client.chat.completions.create(model="m", messages=ask, max_tokens=300, temperature=0,
-                                                seed=SEED, stream=True):
+                                                seed=SEED, stream=True, extra_body=THINK):
         if not chunk.choices:
             continue
         d = chunk.choices[0].delta
@@ -260,22 +282,24 @@ def reasoning_checks():
     check("".join(rparts) == reason and "".join(parts) == m.content,
           "streamed: delta.reasoning_content and delta.content add up to the whole reply",
           repr(("".join(rparts), "".join(parts))))
-    r = client.chat.completions.create(model="m", messages=ask, max_tokens=300, temperature=0, seed=SEED,
-                                       extra_body={"reasoning_format": "none"})
+    r = client.chat.completions.create(model="m", messages=ask, max_tokens=300, temperature=0,
+                                       seed=SEED, extra_body={"reasoning_format": "none", **THINK})
     m2 = r.choices[0].message
-    check(m2.content.startswith("<think>") and not getattr(m2, "reasoning_content", None),
+    check(m2.content.startswith(("<think>", "<|channel>thought")) and
+          not getattr(m2, "reasoning_content", None),
           "reasoning_format none: the block stays in the content", repr(m2))
     r = client.chat.completions.create(model="m", messages=ask, max_tokens=100, temperature=0, seed=SEED,
                                        extra_body={"chat_template_kwargs": {"enable_thinking": False}})
     m3 = r.choices[0].message
     check(not getattr(m3, "reasoning_content", None) and m3.content and "5" in m3.content,
           "enable_thinking false: no reasoning, an answer", repr(m3))
-    r = client.chat.completions.create(model="m", messages=ask, max_tokens=300, temperature=0, seed=SEED,
-                                       extra_body={"reasoning_budget_tokens": 8})
-    m4 = r.choices[0].message
-    rb = getattr(m4, "reasoning_content", None) or ""
-    check(0 < len(rb) < len(reason) and m4.content, "reasoning budget 8: shorter reasoning, then an answer",
-          repr(m4))
+    if m2.content.startswith("<think>"):   # the budget writes "</think>" (gen_session.c)
+        r = client.chat.completions.create(model="m", messages=ask, max_tokens=300, temperature=0,
+                                           seed=SEED, extra_body={"reasoning_budget_tokens": 8})
+        m4 = r.choices[0].message
+        rb = getattr(m4, "reasoning_content", None) or ""
+        check(0 < len(rb) < len(reason) and m4.content,
+              "reasoning budget 8: shorter reasoning, then an answer", repr(m4))
     try:
         client.chat.completions.create(model="m", messages=ask, max_tokens=8,
                                        extra_body={"reasoning_format": "auto"})

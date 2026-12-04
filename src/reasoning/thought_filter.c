@@ -120,12 +120,19 @@ bool thought_filter_process(ThoughtFilter *f, const char *token_str,
   return output_buf[0] != '\0';
 }
 
-int think_prompt_open(const char *prompt) {
+/* 1 when prompt's last open_tag comes after its last close_tag and only
+ * whitespace follows it. */
+static int ends_open(const char *prompt, const char *open_tag, const char *close_tag) {
   const char *open = NULL, *close = NULL;
-  for (const char *p = strstr(prompt, OPEN_TAG); p; p = strstr(p + 1, OPEN_TAG)) open = p;
-  for (const char *p = strstr(prompt, CLOSE_TAG); p; p = strstr(p + 1, CLOSE_TAG)) close = p;
+  for (const char *p = strstr(prompt, open_tag); p; p = strstr(p + 1, open_tag)) open = p;
+  for (const char *p = strstr(prompt, close_tag); p; p = strstr(p + 1, close_tag)) close = p;
   if (!open || (close && close > open)) return 0;
-  for (const char *p = open + sizeof(OPEN_TAG) - 1; *p; p++)
+  for (const char *p = open + strlen(open_tag); *p; p++)
     if (*p != ' ' && *p != '\n' && *p != '\r' && *p != '\t') return 0;
   return 1;
+}
+
+int think_prompt_open(const char *prompt) {
+  if (ends_open(prompt, OPEN_TAG, CLOSE_TAG)) return THINK_OPEN_THINK;
+  return ends_open(prompt, "<|channel>thought", "<channel|>") ? THINK_OPEN_CHANNEL : 0;
 }

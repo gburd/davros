@@ -193,35 +193,36 @@ static int cmp_idx(const void *a, const void *b) {
 
 static void test_collect_eog(void) {
     char *vocab[] = { "a", "<|eot_id|>", "<|end_of_text|>", "<|im_end|>", "b", "<end_of_turn>",
-                      "<turn|>" };
-    int sorted[7] = { 0, 1, 2, 3, 4, 5, 6 };
-    int special[] = { 1, 2, 5, 6 };                      /* <|im_end|> is a NORMAL token here */
+                      "<turn|>", "<|tool_response>" };
+    int sorted[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    int special[] = { 1, 2, 5, 6, 7 };                   /* <|im_end|> is a NORMAL token here */
     g_vocab = vocab;
-    qsort(sorted, 7, sizeof(int), cmp_idx);
+    qsort(sorted, 8, sizeof(int), cmp_idx);
     Tokenizer t;
     memset(&t, 0, sizeof(t));
     t.vocab = vocab;
-    t.vocab_size = 7;
+    t.vocab_size = 8;
     t.sorted_vocab_indices = sorted;
     t.sorted = 1;
     t.special_token_ids = special;
-    t.n_special = 4;
+    t.n_special = 5;
 
     int ids[3] = { 2, -1, 99 };                          /* eos, absent eot, out of range */
     tokenizer_collect_eog(&t, ids, 3, 1);
-    TEST_ASSERT_EQ(t.n_eos, 4, "eos + <|eot_id|> + <end_of_turn> + <turn|>");
+    TEST_ASSERT_EQ(t.n_eos, 5, "eos + <|eot_id|> + <end_of_turn> + <turn|> + <|tool_response>");
     TEST_ASSERT_EQ(t.eos_list[0], 2, "declared EOS first");
-    int has1 = 0, has3 = 0, has5 = 0, has6 = 0;
+    int has1 = 0, has3 = 0, has5 = 0, has6 = 0, has7 = 0;
     for (int i = 0; i < t.n_eos; i++) {
         has1 |= t.eos_list[i] == 1; has3 |= t.eos_list[i] == 3; has5 |= t.eos_list[i] == 5;
-        has6 |= t.eos_list[i] == 6;
+        has6 |= t.eos_list[i] == 6; has7 |= t.eos_list[i] == 7;
     }
     TEST_ASSERT(has1 && has5, "end-of-turn control tokens stop generation");
-    TEST_ASSERT(has6, "Gemma 4's <turn|> stops generation (llama.cpp's EOG list)");
+    TEST_ASSERT(has6 && has7, "Gemma 4's <turn|> and <|tool_response> stop generation (llama.cpp's "
+                "EOG list)");
     TEST_ASSERT(!has3, "a NORMAL token spelled like a marker does not (require_special)");
 
     tokenizer_collect_eog(&t, NULL, 0, 0);
-    TEST_ASSERT_EQ(t.n_eos, 5, "without require_special: names only, no duplicates");
+    TEST_ASSERT_EQ(t.n_eos, 6, "without require_special: names only, no duplicates");
 }
 
 int main(void) {
