@@ -15,9 +15,11 @@
 #     still runs on the next device process;
 #   - SIGTERM drains and the process exits 0;
 #   - the device process maps its step buffers from a memfd, with no name
-#     (Linux), and no step buffer is named in /dev/shm under the server's
-#     pid while it serves, after SIGTERM and after the give-up below; one
-#     an earlier server left is removed at start-up.
+#     (Linux; on FreeBSD an SHM_ANON object, made with shm_open2(SHM_ANON)
+#     over the restart, under ktrace), and no step buffer is named in
+#     /dev/shm under the server's pid while it serves, after SIGTERM and
+#     after the give-up below; one an earlier server left is removed at
+#     start-up.
 # The device process also answers a step wrongly or not at all:
 #   - child-drop: it runs the step and never sends the reply. The hang
 #     watchdog kills it at --step-timeout, the step fails, the device
@@ -138,11 +140,22 @@ one_fault() {  # one_fault <fault> <log pattern> [extra flags]
     # The step buffers have no name at any time: a memfd (Linux), passed
     # to the device process with the part's create request.
     local kid; kid=$(pgrep -P "$spid" | head -1)
+    local kt=
     if [ -r "/proc/${kid:-0}/maps" ]; then
         local maps=/proc/$kid/maps
         grep -q '/memfd:davros-iso' "$maps" && ! grep -q '/dev/shm/davros-iso' "$maps" \
             && pass "$f: the device process maps unnamed step buffers (memfd)" \
             || fail "$f: step buffers in the device process: $(grep davros-iso "$maps" | head -2)"
+    elif command -v procstat > /dev/null; then
+        # FreeBSD: an object with no name maps as posixshm@ or posixshm@anon.
+        # That holds for SHM_ANON and for a named object already unlinked, so
+        # the server's calls over the restart below (it makes the step
+        # buffers again) tell which: shm_open2(SHM_ANON, ...), no shm_unlink.
+        local vm; vm=$(procstat -v "$kid" 2>&1)
+        echo "$vm" | grep -q 'posixshm@' && ! echo "$vm" | grep -q 'posixshm@/' \
+            && pass "$f: the device process maps unnamed step buffers" \
+            || fail "$f: step buffers in the device process: $(echo "$vm" | grep posixshm)"
+        ktrace -t c -p "$spid" -f "$TMP/ktrace.out" && kt=$TMP/ktrace.out
     fi
     chat 'Tell a long story. @@davros-crash-engine@@' 64 "$TMP/a" ',"ignore_eos":true' &
     local A=$!
@@ -159,6 +172,13 @@ one_fault() {  # one_fault <fault> <log pattern> [extra flags]
     [ "$(cat "$TMP/b.code")" = 200 ] && grep -q Paris "$TMP/b.json" \
         && pass "$f: the queued request was served after the restart" \
         || fail "$f: queued request: code '$(cat "$TMP/b.code")' $(head -c 200 "$TMP/b.json")"
+    if [ -n "$kt" ]; then
+        ktrace -c -p "$spid"
+        local calls; calls=$(kdump -f "$kt" | grep -E 'CALL +shm_(open2|unlink)')
+        echo "$calls" | grep -q 'shm_open2(SHM_ANON' && ! echo "$calls" | grep -q shm_unlink \
+            && pass "$f: the restart made its step buffers with SHM_ANON" \
+            || fail "$f: step buffers made by: $(echo "$calls" | head -3)"
+    fi
     chat 'What is the capital of France?' 16 "$TMP/c"
     [ "$(cat "$TMP/c.code")" = 200 ] && grep -q Paris "$TMP/c.json" \
         && pass "$f: a new request is answered (Paris)" \
