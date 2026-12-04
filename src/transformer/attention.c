@@ -588,8 +588,9 @@ static int rows_tile_blocks(const RowsHeadArgs *ra, int rb, int *blk) {
 }
 
 /* The tiled read phase for ra's rows when it applies (F32 KV, no wrapped
- * window); 0 when rows_one_head must run instead (that, or no memory for
- * the scratch). */
+ * cache, no row past the layer's sliding window: the tiles read every key
+ * from position 0); 0 when rows_one_head must run instead (that, or no
+ * memory for the scratch). */
 static int rows_read_tiled(const RowsHeadArgs *ra, ThreadPool *tp, int pooled) {
   static TN_THREAD_LOCAL TnThreadBuf s_blk, s_scr;
   const int n_tokens = ra->n_tokens, hd = ra->head_dim;
@@ -598,6 +599,7 @@ static int rows_read_tiled(const RowsHeadArgs *ra, ThreadPool *tp, int pooled) {
   for (int k = 0; k < n_tokens; k++) {
     const RunState *s = ra->states[k];
     if (s->kv_type != KV_TYPE_F32 || ra->pos_arr[k] >= s->sw.window_size) return 0;
+    if (ra->window > 0 && ra->pos_arr[k] + 1 > ra->window) return 0;
     if (ra->pos_arr[k] + 1 > vmax) vmax = ra->pos_arr[k] + 1;
   }
   /* A whole KV group per item reads each K and V row once for all its

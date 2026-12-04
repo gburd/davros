@@ -1759,9 +1759,13 @@ static void test_key_length_head_matches_reference(void) {
 /* Mistral 7B v0.1's sliding window (attention.sliding_window on a llama
  * file): every layer attends to its last 2 positions, one token at a time
  * (standard and tiled kernels) and as a batched prefill, against the
- * scalar reference; full attention differs from it at 5 positions. */
-static void test_llama_sliding_window(void) {
+ * scalar reference; full attention differs from it at 5 positions. At dim
+ * 32 (heads of 16) the prefill reaches the x86 tiled prompt attention,
+ * which read every key from position 0 before 2026-12-04. */
+static void check_llama_sliding_window(int dim) {
     enum { NP = 5 };
+    D = dim;
+    const int hd = D / H;
     GGUFHeader *h = build_llama("llama", 0);
     meta_arch_u32(h, "attention.sliding_window", 2);
     Loaded L;
@@ -1769,9 +1773,9 @@ static void test_llama_sliding_window(void) {
                 "llama attention.sliding_window: every layer slides");
     float ref[V], full[V], maxr = 0.0f, dfull = 0.0f;
     g_ref_window = 2;
-    ref_forward(h, D / H, NP, ref);
+    ref_forward(h, hd, NP, ref);
     g_ref_window = 0;
-    ref_forward(h, D / H, NP, full);
+    ref_forward(h, hd, NP, full);
     for (int v = 0; v < V; v++) {
         maxr = fmaxf(maxr, fabsf(ref[v]));
         dfull = fmaxf(dfull, fabsf(full[v] - ref[v]));
@@ -1779,7 +1783,7 @@ static void test_llama_sliding_window(void) {
     TEST_ASSERT(dfull > 1e-3f * maxr, "the window changes the reference's logits");
     L.cfg.seq_len = 8;
     for (int tiled = 0; tiled < 2; tiled++) {
-        attn_kernel_configure(tiled ? ATTN_KERNEL_TILED : ATTN_KERNEL_STANDARD, 0, D / H);
+        attn_kernel_configure(tiled ? ATTN_KERNEL_TILED : ATTN_KERNEL_STANDARD, 0, hd);
         RunState s;
         float d = INFINITY;
         if (run_state_alloc_model(&s, &L.cfg, &L.mc, L.cfg.seq_len) == TN_OK) {
@@ -1794,7 +1798,7 @@ static void test_llama_sliding_window(void) {
         TEST_ASSERT(d < 1e-4f * maxr, tiled ? "windowed decode (tiled) matches the reference"
                                             : "windowed decode matches the reference");
     }
-    attn_kernel_configure(ATTN_KERNEL_STANDARD, 0, D / H);
+    attn_kernel_configure(ATTN_KERNEL_STANDARD, 0, hd);
     /* The same decode with its KV in a paged pool (the batch core's), in
      * blocks of 2 out of order, so the window starts mid-table. */
     {
@@ -1838,6 +1842,12 @@ static void test_llama_sliding_window(void) {
     spec_batch_scratch_free(&sb);
     TEST_ASSERT(d2 < 1e-4f * maxr, "windowed batched prefill matches the reference");
     unload(&L, h);
+}
+
+static void test_llama_sliding_window(void) {
+    check_llama_sliding_window(8);
+    check_llama_sliding_window(32);
+    D = 8;
 }
 
 /* SmolLM3: every fourth layer (3, 7, ...) has no RoPE. The fixture's one
