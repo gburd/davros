@@ -68,7 +68,7 @@ static void test_max_batched_tokens_and_max_seqs(void) {
     TEST_ASSERT(parse_args(&args, 3, a0) == TN_OK && args_batch_tokens(&args) == DAVROS_PARALLEL_BATCH_DEFAULT &&
                 args.max_seqs == 0, "defaults: 128 tokens per pass, every sequence");
     TEST_ASSERT(parse_args(&args, 6, a4) == TN_OK && args_batch_tokens(&args) == DAVROS_PARALLEL_BATCH_GPU_DEFAULT,
-                "a GPU device: 256 tokens per pass");
+                "a GPU device: 512 tokens per pass");
     TEST_ASSERT(parse_args(&args, 8, a5) == TN_OK && args_batch_tokens(&args) == 64,
                 "an explicit --max-batched-tokens wins on a GPU");
     TEST_ASSERT(parse_args(&args, 5, a6) == TN_OK && args_batch_tokens(&args) == DAVROS_PARALLEL_BATCH_DEFAULT,

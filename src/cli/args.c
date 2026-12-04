@@ -352,8 +352,9 @@ void print_usage(const char *prog_name) {
            DAVROS_PARALLEL_BATCH_DEFAULT, DAVROS_PARALLEL_BATCH_GPU_DEFAULT);
     printf("                      rows from which the MoE split's prompt steps stream, %d\n",
            PLACEMENT_SPLIT_ROWS_MIN);
-    printf("                      to %d, for the split; --parallel-batch is the same)\n",
+    printf("                      to %d, for the split; --parallel-batch is the same;\n",
            PLACEMENT_SPLIT_ROWS_MAX);
+    printf("                      256 on a GPU keeps a stream's token gaps shorter)\n");
     printf("  --max-seqs <N>      Requests that get tokens in one batched pass, at most;\n");
     printf("                      oldest first, the others wait (default: 0 = all of --parallel)\n");
     printf("  --admission <mode>  When a --parallel request starts: estimate (the default)\n");
@@ -741,7 +742,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->isolate_engine = false;
     args->encoder_max_tokens = DAVROS_ENCODER_MAX_TOKENS_DEFAULT;
     args->parallel = 1;
-    args->parallel_batch = 0;   /* unset: 128, or 256 with a GPU device (main.c) */
+    args->parallel_batch = 0;   /* unset: 128, or 512 with a GPU device (main.c) */
     args->max_seqs = 0;
     args->admission = -1;   /* unset: estimate where the KV is paged */
     args->engines = 1;

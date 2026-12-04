@@ -410,7 +410,7 @@ CORS (`--cors`, `--cors-origin <origin>`, repeatable or `*`) and API-key auth (`
 explicitly for anything beyond loopback experimentation. By default one chat completion runs at
 a time; `--parallel N` lets up to N run together, batched into one forward pass per token
 (`--max-batched-tokens`, also spelled `--parallel-batch`, sets how many tokens that pass may carry,
-default 128, or 256 when `--device` names a GPU: every replying request's next token first, then chunks of waiting prompts, so a long
+default 128, or 512 when `--device` names a GPU (256 keeps a streaming reply's gaps between tokens shorter while prompts arrive): every replying request's next token first, then chunks of waiting prompts, so a long
 prompt never makes one pass larger; `--max-seqs N` caps the requests one pass serves, oldest
 first). `--engines N` runs N such schedulers side by side, each with its own pool of
 `--engine-threads` threads, prompt cache and 1/N of the KV budget, restarted on its own; a

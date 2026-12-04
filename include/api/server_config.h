@@ -20,10 +20,12 @@
  * defaults. */
 #define DAVROS_PARALLEL_MAX            64
 #define DAVROS_PARALLEL_BATCH_DEFAULT  128
-/* With a GPU device: 2026-11-17 on the RTX 3070 Ti, 16 requests, 256 cut the
- * TTFT p99 from 3.5-4.5 s to 2.7 s and the TPOT too, for 100-311 MB of VRAM
- * (owner decision 2026-11-19). */
-#define DAVROS_PARALLEL_BATCH_GPU_DEFAULT 256
+/* With a GPU device: 512 (row 5-32, 2026-12-04, T4, 16 requests of 512
+ * prompt tokens): against 256, TTFT p99 -16% (SmolLM2-1.7B Q8_0) and -27%
+ * (Qwen2.5-7B Q4_K_M), throughput level or up, for 44-220 MiB more VRAM;
+ * the cost is the inter-token p99 (+40-65%: more prompt rows beside each
+ * decode step). docs/reports/serve-t4-batch-2026-12-04.md. */
+#define DAVROS_PARALLEL_BATCH_GPU_DEFAULT 512
 #define DAVROS_PARALLEL_BATCH_MAX      4096
 /* --spec-tokens bound (ROADMAP 3.7): draft tokens per step or round. */
 #define SPEC_TOKENS_MAX                64
