@@ -197,6 +197,25 @@ static void cb_enc_free(DvEnc *e) { cu_enc_free(enc(e)); }
 static size_t cb_enc_memory(const DvEnc *e) { return cu_enc_device_bytes(enc(e)); }
 static int cb_enc_run(DvEnc *e, const DvEncStep *s) { return cu_enc_run(enc(e), s); }
 
+/* KV by position (ABI DV_ABI_KV_IO): cu_model_kv_read's canonical
+ * layout; a tensor-parallel group has none. */
+static int cb_kv_io_info(const DvPart *p, DvKvIo *info) {
+    const CbPart *cp = part(p);
+    int q8;
+    size_t bpp;
+    if (!info || cp->tp || cu_model_kv_info(cp->m, &q8, &bpp) != 0) return -1;
+    memset(info, 0, sizeof(*info));
+    info->type = q8 ? DV_KV_Q8 : DV_KV_F16;
+    info->bytes_per_pos = bpp;
+    return cu_model_kv_shape(cp->m, &info->l0, &info->l1, &info->n_kv_heads, &info->head_dim);
+}
+static int cb_kv_read(DvPart *p, int slot, int p0, int p1, void *dst) {
+    return part(p)->tp ? -1 : cu_model_kv_read(part(p)->m, slot, p0, p1, dst);
+}
+static int cb_kv_write(DvPart *p, int slot, int p0, int p1, const void *src) {
+    return part(p)->tp ? -1 : cu_model_kv_write(part(p)->m, slot, p0, p1, src);
+}
+
 static const DvBackendOps g_ops = {
     sizeof(DvBackendOps), DV_BACKEND_ABI, CU_BACKEND_NAME,
     cb_list, cb_open, cb_close, cb_device_name, cb_device_memory,
@@ -209,6 +228,7 @@ static const DvBackendOps g_ops = {
     cb_tp_supported, cb_part_create_tp, cb_tp_fixed_bytes, cb_tp_kv_bytes_per_pos,
     cb_host_ffn_supported,
     cb_device_lost,
+    cb_kv_io_info, cb_kv_read, cb_kv_write,
 };
 
 #if defined(_WIN32)

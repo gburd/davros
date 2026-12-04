@@ -21,6 +21,26 @@
 
 ### 2026-12-04: a lost GPU device: a retryable 503 and exit 70, or a new device process (wip/w8-vk8-lost, row 5-132)
 
+### 2026-12-04: a part's KV by position, DV_ABI_KV_IO (wip/w8-api8c, ROADMAP 3.15 / 5.4, row 3-23 part 1)
+
+- What: backend ABI 17 appends `kv_io_info`, `kv_read` and `kv_write` to
+  DvBackendOps: positions [p0, p1) of one slot, every layer the part holds, in a canonical layout
+  (per position, per layer, K then V, [kv_head][head_dim]) and the part's own element type
+  (DvKvType: F32, F16, or Q8 as an F16 scale then 32 codes); `dv_kv_to_f32` / `dv_kv_from_f32`
+  convert. CPU (the F32 cache through kv_row; a quantized CPU cache has none), Vulkan (each head
+  region down, reordered on the host from K's [hd/4][pos][4] and the Q8 word and scale layout,
+  back up), CUDA ([slot][layer][head][pos][hd] spans by cudaMemcpy; a tensor-parallel group has
+  none). isolate.c's proxy and OpenVINO have none (NULL).
+- Why: disk checkpoints with `--device` (3-23; the engine side is row 3-56, a device job ordered
+  with steps) and moving a live slot between devices when a dense split is re-picked (5-114).
+- Tests: test_backend_split test_kv_io: slot 0's prompt KV read from one placement and written
+  into slot 1 of another; the next decode step's logits are bit-equal (CPU; Vulkan F16, F32 and
+  8-bit on a UHD 630; CUDA F16 and 8-bit on a T4); out-of-range calls refused; test_kv_convert.
+  Planted layout bugs (Vulkan K as [pos][hd], Vulkan Q8 K words at V's index, CUDA K from V's
+  region) fail it.
+
+### 2026-12-04: prompt rows per frame, then chunks overlapped, across --remote-layers stages (wip/w8-api8c, ROADMAP 3.13, row 3-20)
+
 - What: `DvBackendOps.device_lost(part)` (ABI 16, `DV_ABI_DEVICE_LOST`) says whether
   a failed step's device is lost. Vulkan: `vk_device_lost()` waits for the queue and reads
   `VK_ERROR_DEVICE_LOST` (after an i915 reset ANV's exported fence reads `VK_NOT_READY` but its

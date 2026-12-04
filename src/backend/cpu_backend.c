@@ -5,6 +5,7 @@
 #include "backend/cpu_backend.h"
 
 #include "core/run_state.h"
+#include "kv_cache/kv_quant_ops.h"
 #include "kv_cache/kv_strategy.h"
 #include "memory/aligned_alloc.h"
 #include "speculative/spec_scratch.h"
@@ -229,6 +230,68 @@ static size_t cpu_device_free(const DvDevice *d) {
     return r > 0 ? (size_t)r : 0;
 }
 
+/* ── KV by position (ABI DV_ABI_KV_IO) ──────────────────────────────────
+ * The slots' F32 cache (--kv-type f32) through kv_row; a quantized cache
+ * keeps another layout and has no kv_io (-1). */
+static int cpu_kv_io_info(const DvPart *p, DvKvIo *info) {
+    if (!p || !info || p->spec.n_slots < 1 || p->slots[0].kv_type != KV_TYPE_F32 ||
+        !p->slots[0].key_cache)
+        return -1;
+    memset(info, 0, sizeof(*info));
+    info->type = DV_KV_F32;
+    info->l0 = p->spec.l0;
+    info->l1 = p->spec.l1;
+    info->n_kv_heads = p->cfg.n_kv_heads > 0 ? p->cfg.n_kv_heads : p->cfg.n_heads;
+    info->head_dim = config_head_dim(&p->cfg);
+    info->bytes_per_pos = 2u * (size_t)(info->l1 - info->l0) * (size_t)info->n_kv_heads *
+                          (size_t)info->head_dim * sizeof(float);
+    return 0;
+}
+
+/* Checks slot and [p0, p1) against p; fills io. Returns 0 or -1. */
+static int cpu_kv_range(const DvPart *p, int slot, int p0, int p1, DvKvIo *io) {
+    if (cpu_kv_io_info(p, io) != 0 || slot < 0 || slot >= p->spec.n_slots || p0 < 0 ||
+        p1 <= p0 || p1 > p->spec.max_seq)
+        return -1;
+    return 0;
+}
+
+static int cpu_kv_read(DvPart *p, int slot, int p0, int p1, void *dst) {
+    DvKvIo io;
+    if (cpu_kv_range(p, slot, p0, p1, &io) != 0) return -1;
+    const RunState *s = &p->slots[slot];
+    const int nh = io.n_kv_heads, hd = io.head_dim, nl = io.l1 - io.l0;
+    const size_t half = (size_t)nl * nh * hd, row = (size_t)hd * sizeof(float);
+    float *out = (float *)dst;
+    for (int pos = p0; pos < p1; pos++)
+        for (int l = 0; l < nl; l++)
+            for (int h = 0; h < nh; h++) {
+                const size_t r = kv_row(s, l, h, pos, nh) * (size_t)hd;
+                float *k = out + (size_t)(pos - p0) * 2 * half + ((size_t)l * nh + h) * hd;
+                memcpy(k, s->key_cache + r, row);
+                memcpy(k + half, s->value_cache + r, row);
+            }
+    return 0;
+}
+
+static int cpu_kv_write(DvPart *p, int slot, int p0, int p1, const void *src) {
+    DvKvIo io;
+    if (cpu_kv_range(p, slot, p0, p1, &io) != 0) return -1;
+    RunState *s = &p->slots[slot];
+    const int nh = io.n_kv_heads, hd = io.head_dim, nl = io.l1 - io.l0;
+    const size_t half = (size_t)nl * nh * hd, row = (size_t)hd * sizeof(float);
+    const float *in = (const float *)src;
+    for (int pos = p0; pos < p1; pos++)
+        for (int l = 0; l < nl; l++)
+            for (int h = 0; h < nh; h++) {
+                const size_t r = kv_row(s, l, h, pos, nh) * (size_t)hd;
+                const float *k = in + (size_t)(pos - p0) * 2 * half + ((size_t)l * nh + h) * hd;
+                memcpy(s->key_cache + r, k, row);
+                memcpy(s->value_cache + r, k + half, row);
+            }
+    return 0;
+}
+
 static const DvBackendOps g_cpu_ops = {
     sizeof(DvBackendOps), DV_BACKEND_ABI, "cpu",
     cpu_list, cpu_open, cpu_close, cpu_device_name, cpu_device_memory,
@@ -241,6 +304,7 @@ static const DvBackendOps g_cpu_ops = {
     NULL, NULL, NULL, NULL,   /* no tensor parallel */
     NULL,         /* no MoE split: the CPU runs its experts itself */
     NULL,         /* device_lost: the CPU is never lost */
+    cpu_kv_io_info, cpu_kv_read, cpu_kv_write,
 };
 
 const DvBackendOps *dv_backend_cpu(void) { return &g_cpu_ops; }

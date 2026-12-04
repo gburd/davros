@@ -56,7 +56,11 @@
 /* The ABI that added DvBackendOps.device_lost (row 5-132): a module of an
  * older ABI has none, so a failed step of its parts is a step error. */
 #define DV_ABI_DEVICE_LOST 16
-#define DV_BACKEND_ABI DV_ABI_DEVICE_LOST
+/* The ABI that added kv_io_info, kv_read and kv_write (a part's KV by
+ * position: disk checkpoints, ROADMAP 3.15; moving a slot between
+ * devices, 5.4). */
+#define DV_ABI_KV_IO 17
+#define DV_BACKEND_ABI DV_ABI_KV_IO
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -223,6 +227,25 @@ typedef struct {
 } DvStep;
 
 typedef enum { DV_ATTN_HEAD = 0, DV_ATTN_GQA = 1 } DvAttention;
+
+/* A part's KV as kv_read and kv_write move it (ABI DV_ABI_KV_IO): per
+ * position, for each of its layers l0..l1-1, K then V, each n_kv_heads x
+ * head_dim elements in head order, in the part's own element type, whatever
+ * layout the device keeps them in:
+ *   DV_KV_F32  4-byte floats
+ *   DV_KV_F16  IEEE halves
+ *   DV_KV_Q8   per 32 elements an F16 scale then 32 int8 codes (34 bytes),
+ *              the value code * scale; head_dim is a multiple of 32
+ * A move between parts of one type copies bytes; dv_kv_to_f32 and
+ * dv_kv_from_f32 convert for everything else (a disk checkpoint is F32). */
+typedef enum { DV_KV_F32 = 0, DV_KV_F16 = 1, DV_KV_Q8 = 2 } DvKvType;
+
+typedef struct {
+    int    type;            /* DvKvType */
+    int    l0, l1;          /* the part's layers */
+    int    n_kv_heads, head_dim;
+    size_t bytes_per_pos;   /* (l1 - l0) x 2 x n_kv_heads x head_dim elements in type */
+} DvKvIo;
 
 /* One prompt chunk for a prefill device (ABI 10, docs/design/npu-openvino.md):
  * n rows of one sequence at positions pos0 .. pos0 + n - 1 through every
@@ -401,6 +424,16 @@ typedef struct DvBackendOps {
      * not repeat. Asked only after a failure. ABI 16 (DV_ABI_DEVICE_LOST);
      * NULL: never lost. */
     int (*device_lost)(const DvPart *p);
+    /* A slot's KV by position (ABI DV_ABI_KV_IO; NULL where the backend
+     * has none): kv_io_info describes it (DvKvIo); kv_read copies
+     * positions [p0, p1) of slot `slot` out to dst ((p1 - p0) x
+     * bytes_per_pos bytes), kv_write copies them in from src. 0 <= p0 <
+     * p1 <= max_seq. On the part's device thread, between steps (no step
+     * in flight). Return 0, or -1 (an argument out of range, a device
+     * error); a failed write leaves those positions undefined. */
+    int (*kv_io_info)(const DvPart *p, DvKvIo *info);
+    int (*kv_read)(DvPart *p, int slot, int p0, int p1, void *dst);
+    int (*kv_write)(DvPart *p, int slot, int p0, int p1, const void *src);
 } DvBackendOps;
 
 /* 1 when ops' table (a module of an older ABI may have a shorter one)
@@ -522,5 +555,15 @@ int dv_fence_wait_any(DvFence *f, int timeout_ms);
 /* The host table dv_backend_load hands a module (for tests that link a
  * backend's objects instead of loading it). */
 const DvHost *dv_backend_host(void);
+
+/* Bytes n elements of DvKvType type take (Q8: n a multiple of 32), and
+ * the conversions to and from F32 for KV that kv_read and kv_write move
+ * (DvKvIo): to_f32 reads n elements of src into dst, from_f32 writes n
+ * floats as type (F16 and Q8 round to nearest; Q8's scale is amax / 127).
+ * Return 0, or -1 for an unknown type or a Q8 n that is not a multiple of
+ * 32. */
+size_t dv_kv_bytes(int type, size_t n);
+int    dv_kv_to_f32(int type, const void *src, size_t n, float *dst);
+int    dv_kv_from_f32(int type, const float *src, size_t n, void *dst);
 
 #endif /* DAVROS_BACKEND_BACKEND_H */

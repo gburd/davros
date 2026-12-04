@@ -2707,3 +2707,117 @@ int cu_model_forward(CuModel *m, const DvStep *s, float *out) {
     if (o && out) memcpy(out, o, (size_t)rows * (m->last ? m->vocab : m->dim) * sizeof(float));
     return 0;
 }
+
+/* ── KV by position (DvBackendOps kv_read / kv_write, ABI DV_ABI_KV_IO) ──
+ * The device keeps K and V alike as [slot][layer][kv_head][pos][hd] (F16,
+ * or int8 codes with an F16 scale per 32 elements at offset / 32,
+ * cu_kernels.cu kv_store_kernel); the canonical layout (backend.h DvKvIo)
+ * is per position, per layer, K then V, [kv_head][hd]. One copy per
+ * (layer, head, K or V) moves the positions' span to or from a host
+ * buffer, reordered here. A tensor-parallel rank holds some heads only:
+ * shortcut: no kv_io there (-1); gather the ranks when 5-114 moves a
+ * tensor-parallel slot. */
+
+int cu_model_kv_info(const CuModel *m, int *q8, size_t *bytes_per_pos) {
+    if (!m || m->tp_n > 1) return -1;
+    const size_t row = (size_t)m->nk * (size_t)m->hd;
+    *q8 = m->kv_q8;
+    *bytes_per_pos = 2u * (size_t)m->n_layers * (m->kv_q8 ? row / 32u * 34u : row * 2u);
+    return 0;
+}
+
+int cu_model_kv_shape(const CuModel *m, int *l0, int *l1, int *n_kv_heads, int *head_dim) {
+    if (!m) return -1;
+    *l0 = m->l0;
+    *l1 = m->l0 + m->n_layers;
+    *n_kv_heads = m->nk;
+    *head_dim = m->hd;
+    return 0;
+}
+
+/* Moves positions [p0, p1) of one (slot, layer, head) region of K or V
+ * between the device and span (n x hd codes, then n x hd / 32 scales for
+ * Q8), into span (out) or from it. Returns 0 or -1. */
+static int kv_span_io(CuModel *m, int is_k, int slot, int l, int h, int p0, int n,
+                      unsigned char *span, int out) {
+    const size_t es = m->kv_q8 ? 1 : 2, hd = (size_t)m->hd;
+    const size_t e0 = ((((size_t)slot * (size_t)m->n_layers + (size_t)l) * (size_t)m->nk +
+                        (size_t)h) * (size_t)m->max_seq + (size_t)p0) * hd;
+    const size_t codes = (size_t)n * hd * es, scales = (size_t)n * hd / 32u * 2u;
+    unsigned char *dc = (unsigned char *)(is_k ? m->kc : m->vc) + e0 * es;
+    const enum cudaMemcpyKind dir = out ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
+    if (cudaMemcpy(out ? (void *)span : (void *)dc, out ? (void *)dc : (void *)span, codes, dir) !=
+        cudaSuccess)
+        return -1;
+    if (!m->kv_q8) return 0;
+    unsigned char *ds = (unsigned char *)(is_k ? m->kv_sc.k : m->kv_sc.v) + e0 / 32u * 2u;
+    return cudaMemcpy(out ? (void *)(span + codes) : (void *)ds,
+                      out ? (void *)ds : (void *)(span + codes), scales, dir) == cudaSuccess
+               ? 0 : -1;
+}
+
+/* Reorders one region's span to the canonical buffer (out) or from it
+ * (in): row r (position p0 + r) of head h, layer l, K or V. */
+static void kv_span_canon(const CuModel *m, int is_k, int l, int h, int n, unsigned char *span,
+                          unsigned char *out, const unsigned char *in, size_t bpp) {
+    const size_t hd = (size_t)m->hd;
+    const size_t row = m->kv_q8 ? hd / 32u * 34u : hd * 2u, half = (size_t)m->nk * row;
+    const size_t codes = (size_t)n * hd * (m->kv_q8 ? 1 : 2);
+    for (int r = 0; r < n; r++) {
+        const size_t c = (size_t)r * bpp + (size_t)l * 2u * half + (is_k ? 0 : half) +
+                         (size_t)h * row;
+        if (!m->kv_q8) {
+            if (out) memcpy(out + c, span + (size_t)r * hd * 2u, hd * 2u);
+            else memcpy(span + (size_t)r * hd * 2u, in + c, hd * 2u);
+            continue;
+        }
+        for (size_t b = 0; b < hd / 32u; b++) {
+            unsigned char *sc = span + codes + ((size_t)r * hd / 32u + b) * 2u;
+            unsigned char *q = span + (size_t)r * hd + b * 32u;
+            if (out) {
+                memcpy(out + c + b * 34u, sc, 2);
+                memcpy(out + c + b * 34u + 2u, q, 32);
+            } else {
+                memcpy(sc, in + c + b * 34u, 2);
+                memcpy(q, in + c + b * 34u + 2u, 32);
+            }
+        }
+    }
+}
+
+/* Both directions: the device's KV into out, or in into the device. */
+static int kv_io(CuModel *m, int slot, int p0, int p1, unsigned char *out,
+                 const unsigned char *in) {
+    int q8;
+    size_t bpp;
+    if (cu_model_kv_info(m, &q8, &bpp) != 0 || slot < 0 || slot >= m->n_slots || p0 < 0 ||
+        p1 <= p0 || p1 > m->max_seq || (!out && !in))
+        return -1;
+    const int n = p1 - p0;
+    const size_t hd = (size_t)m->hd;
+    unsigned char *span = (unsigned char *)malloc((size_t)n * hd * (q8 ? 1 : 2) +
+                                                  (q8 ? (size_t)n * hd / 32u * 2u : 0));
+    if (!span) return -1;
+    int rc = cudaSetDevice(m->dev->index) == cudaSuccess ? 0 : -1;
+    for (int l = 0; l < m->n_layers && rc == 0; l++)
+        for (int h = 0; h < m->nk && rc == 0; h++)
+            for (int is_k = 1; is_k >= 0 && rc == 0; is_k--) {
+                if (out) {
+                    rc = kv_span_io(m, is_k, slot, l, h, p0, n, span, 1);
+                    if (rc == 0) kv_span_canon(m, is_k, l, h, n, span, out, NULL, bpp);
+                } else {
+                    kv_span_canon(m, is_k, l, h, n, span, NULL, in, bpp);
+                    rc = kv_span_io(m, is_k, slot, l, h, p0, n, span, 0);
+                }
+            }
+    free(span);
+    return rc;
+}
+
+int cu_model_kv_read(CuModel *m, int slot, int p0, int p1, void *dst) {
+    return kv_io(m, slot, p0, p1, (unsigned char *)dst, NULL);
+}
+
+int cu_model_kv_write(CuModel *m, int slot, int p0, int p1, const void *src) {
+    return kv_io(m, slot, p0, p1, NULL, (const unsigned char *)src);
+}

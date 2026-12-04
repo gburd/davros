@@ -164,6 +164,16 @@ int vk_model_device_lost(VkModel *m);
 size_t vk_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1, int kv);
 /* The KV elements the model holds (VK_KV_F32, VK_KV_F16 or VK_KV_Q8). */
 int vk_model_kv_kind(const VkModel *m);
+/* The part's KV by position for DvBackendOps kv_io_info / kv_read /
+ * kv_write (backend.h DvKvIo): kv_info gives the element type (VK_KV_*,
+ * the same numbers as DvKvType) and bytes per position, kv_shape the
+ * layers and heads; kv_read and kv_write copy positions [p0, p1) of slot
+ * between the device and a buffer in the canonical layout. No step may be
+ * in flight. Return 0 or -1. */
+int vk_model_kv_info(const VkModel *m, int *type, size_t *bytes_per_pos);
+int vk_model_kv_shape(const VkModel *m, int *l0, int *l1, int *n_kv_heads, int *head_dim);
+int vk_model_kv_read(VkModel *m, int slot, int p0, int p1, void *dst);
+int vk_model_kv_write(VkModel *m, int slot, int p0, int p1, const void *src);
 /* The context the model runs on (for vk_busy and the device name). */
 VkCtx *vk_model_ctx(const VkModel *m);
 

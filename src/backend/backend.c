@@ -19,6 +19,8 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 #include "backend/backend.h"
+#include "backend/to_q8_0.h"
+#include "core/f16.h"
 #include "core/gguf_quant.h"
 
 #include "kv_cache/kv_strategy.h"
@@ -27,6 +29,7 @@
 #include "transformer/embedding.h"
 
 #include <errno.h>
+#include <math.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -370,4 +373,68 @@ int dv_parts_begin(const DvBackendOps *const *ops, DvPart *const *part, int n, c
         st.x = h;
     }
     return -1;
+}
+
+/* ── KV by position (DvKvIo, ABI DV_ABI_KV_IO) ─────────────────────────── */
+
+size_t dv_kv_bytes(int type, size_t n) {
+    switch (type) {
+    case DV_KV_F32: return n * 4;
+    case DV_KV_F16: return n * 2;
+    case DV_KV_Q8:  return n / 32 * 34;
+    default:        return 0;
+    }
+}
+
+int dv_kv_to_f32(int type, const void *src, size_t n, float *dst) {
+    const unsigned char *b = (const unsigned char *)src;
+    if (type == DV_KV_F32) {
+        memcpy(dst, src, n * sizeof(float));
+        return 0;
+    }
+    if (type == DV_KV_F16) {
+        for (size_t i = 0; i < n; i++) {
+            uint16_t h;
+            memcpy(&h, b + 2 * i, 2);
+            dst[i] = tn_f16_to_f32(h);
+        }
+        return 0;
+    }
+    if (type != DV_KV_Q8 || n % 32) return -1;
+    for (size_t blk = 0; blk < n / 32; blk++, b += 34) {
+        uint16_t h;
+        memcpy(&h, b, 2);
+        const float sc = tn_f16_to_f32(h);
+        for (int i = 0; i < 32; i++) dst[blk * 32 + (size_t)i] = (float)(int8_t)b[2 + i] * sc;
+    }
+    return 0;
+}
+
+int dv_kv_from_f32(int type, const float *src, size_t n, void *dst) {
+    unsigned char *b = (unsigned char *)dst;
+    if (type == DV_KV_F32) {
+        memcpy(dst, src, n * sizeof(float));
+        return 0;
+    }
+    if (type == DV_KV_F16) {
+        for (size_t i = 0; i < n; i++) {
+            uint16_t h = dv_float_to_half(src[i]);
+            memcpy(b + 2 * i, &h, 2);
+        }
+        return 0;
+    }
+    if (type != DV_KV_Q8 || n % 32) return -1;
+    for (size_t blk = 0; blk < n / 32; blk++, b += 34) {
+        const float *x = src + blk * 32;
+        float amax = 0.0f;
+        for (int i = 0; i < 32; i++) amax = fabsf(x[i]) > amax ? fabsf(x[i]) : amax;
+        const uint16_t h = dv_float_to_half(amax / 127.0f);
+        const float sc = tn_f16_to_f32(h), inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+        memcpy(b, &h, 2);
+        for (int i = 0; i < 32; i++) {
+            float q = roundf(x[i] * inv);
+            b[2 + i] = (unsigned char)(int8_t)(q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q);
+        }
+    }
+    return 0;
 }

@@ -114,6 +114,16 @@ size_t cu_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0,
 int cu_kv_q8(int hd);
 /* Whether m's KV cache is 8-bit. */
 int cu_model_kv_q8(const CuModel *m);
+/* The part's KV by position for DvBackendOps kv_io_info / kv_read /
+ * kv_write (backend.h DvKvIo): kv_info gives whether it is 8-bit (else
+ * F16) and the bytes per position, kv_shape the layers and heads;
+ * kv_read and kv_write copy positions [p0, p1) of slot between the device
+ * and a buffer in the canonical layout. No step may be in flight. Return
+ * 0, or -1 (also for a tensor-parallel rank, which holds some heads only). */
+int cu_model_kv_info(const CuModel *m, int *q8, size_t *bytes_per_pos);
+int cu_model_kv_shape(const CuModel *m, int *l0, int *l1, int *n_kv_heads, int *head_dim);
+int cu_model_kv_read(CuModel *m, int slot, int p0, int p1, void *dst);
+int cu_model_kv_write(CuModel *m, int slot, int p0, int p1, const void *src);
 /* The device memory cu_model_create(l0, l1, ..., max_seq, max_rows) takes
  * besides the KV and the F16 copies (DvBackendOps.part_fixed_bytes): one
  * allocation holding the weights as stored, norms, biases, RoPE table,

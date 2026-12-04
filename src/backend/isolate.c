@@ -1521,6 +1521,7 @@ static const DvBackendOps g_px_ops = {
     NULL, NULL, NULL, NULL,   /* no tensor parallel: --isolate-engine takes one GPU */
     NULL,   /* no MoE split across the process boundary */
     NULL,   /* device_lost: the child ends on a lost device and is started again */
+    NULL, NULL, NULL,   /* no KV by position: disk checkpoints stay off with the isolated GPU */
 };
 
 const DvBackendOps *dv_isolate_start(const char *name, const DvIsolateModel *m, char *err,

@@ -3238,3 +3238,145 @@ int vk_model_forward_end(VkModel *m, float *logits) {
     m->pending_nw = 0;
     return 0;
 }
+
+/* ── KV by position (DvBackendOps kv_read / kv_write, ABI DV_ABI_KV_IO) ──
+ * The canonical layout (backend.h DvKvIo): per position, per layer, K then
+ * V, each [nk][hd] in the cache's type, Q8 as an f16 scale then 32 codes
+ * per 32 elements. The device keeps per (slot, layer, head) V as
+ * [pos][hd] and K as [hd / 4][pos][4] (kv_store.comp), Q8 with its scales
+ * apart. vk_model_kv_io moves one (slot, layer, head) region at a time
+ * through a host copy of all max_seq positions and reorders it here: plain
+ * C, no shader (shortcut: one transfer per head and layer; a gather
+ * shader when a checkpoint of a long context is seen to stall the step). */
+
+/* Bytes of one element of the cache's type (Q8: its code). */
+static size_t kv_code_bytes(int kvt) { return kvt == VK_KV_F32 ? 4 : kvt == VK_KV_F16 ? 2 : 1; }
+
+/* The element offset of K's (d, pos) in a head's region ([hd / 4][pos][4]). */
+static size_t k_at(const VkModel *m, int d, int pos) {
+    return ((size_t)(d / 4) * (size_t)m->max_seq + (size_t)pos) * 4u + (size_t)(d % 4);
+}
+
+/* Head region h of layer l of slot sl: the element offset in kc / vc. */
+static size_t head_base(const VkModel *m, int sl, int l, int h) {
+    return (((size_t)sl * (size_t)m->n_layers + (size_t)l) * (size_t)m->nk + (size_t)h) *
+           (size_t)m->max_seq * (size_t)m->hd;
+}
+
+int vk_model_kv_info(const VkModel *m, int *type, size_t *bytes_per_pos) {
+    if (!m) return -1;
+    const size_t row = (size_t)m->nk * (size_t)m->hd;
+    *type = m->kvt;
+    *bytes_per_pos = 2u * (size_t)m->n_layers *
+                     (m->kvt == VK_KV_Q8 ? row / 32u * 34u : row * kv_code_bytes(m->kvt));
+    return 0;
+}
+
+/* Copies one canonical row (hd elements of one head at pos, K or V)
+ * between the host copy of the head's region (reg: codes, sc: Q8 scales)
+ * and the canonical buffer: to out when out is set, else from in. */
+static void kv_row_copy(const VkModel *m, int is_k, int pos, unsigned char *reg, uint16_t *sc,
+                        unsigned char *out, const unsigned char *in) {
+    const size_t es = kv_code_bytes(m->kvt);
+    const int hd = m->hd;
+    if (m->kvt != VK_KV_Q8) {
+        for (int d = 0; d < hd; d++) {
+            size_t at = is_k ? k_at(m, d, pos) : (size_t)pos * (size_t)hd + (size_t)d;
+            if (out) memcpy(out + (size_t)d * es, reg + at * es, es);
+            else memcpy(reg + at * es, in + (size_t)d * es, es);
+        }
+        return;
+    }
+    /* Q8 words hold four codes: K's word (8b + g) of a head at (8b + g) x
+     * max_seq + pos, V's at pos x hd / 4 + 8b + g; scales K (b, pos) at
+     * b x max_seq + pos, V at pos x hd / 32 + b. */
+    for (int b = 0; b < hd / 32; b++) {
+        const size_t blk = (size_t)b * 34u;
+        size_t si = is_k ? (size_t)b * (size_t)m->max_seq + (size_t)pos
+                         : (size_t)pos * (size_t)(hd / 32) + (size_t)b;
+        if (out) memcpy(out + blk, &sc[si], 2);
+        else memcpy(&sc[si], in + blk, 2);
+        for (int g = 0; g < 8; g++) {
+            size_t w = is_k ? ((size_t)(8 * b + g)) * (size_t)m->max_seq + (size_t)pos
+                            : (size_t)pos * (size_t)(hd / 4) + (size_t)(8 * b + g);
+            if (out) memcpy(out + blk + 2 + 4 * g, reg + 4 * w, 4);
+            else memcpy(reg + 4 * w, in + blk + 2 + 4 * g, 4);
+        }
+    }
+}
+
+/* Scratch for kv_head_io: one head region's codes and Q8 scales. */
+typedef struct {
+    unsigned char *reg;
+    uint16_t      *sc;
+} KvScratch;
+
+/* One (slot, layer, head) region of K or V between the device and the
+ * canonical buffer for positions [p0, p1): into out, or from in. Returns
+ * 0 or -1. */
+static int kv_head_io(VkModel *m, int is_k, int sl, int l, int h, int p0, int p1,
+                      const KvScratch *ks, unsigned char *out, const unsigned char *in) {
+    unsigned char *reg = ks->reg;
+    uint16_t *sc = ks->sc;
+    int type;
+    size_t bpp;
+    (void)vk_model_kv_info(m, &type, &bpp);
+    const size_t elems = (size_t)m->max_seq * (size_t)m->hd, base = head_base(m, sl, l, h);
+    const size_t es = kv_code_bytes(m->kvt), sc_n = elems / 32u;
+    VkBuf *codes = is_k ? m->kc : m->vc, *scales = is_k ? m->kcs : m->vcs;
+    /* The whole region comes down first, also for a write: positions
+     * outside [p0, p1) go back unchanged. */
+    if (vk_download(m->vk, codes, base * es, reg, elems * es) != 0) return -1;
+    if (m->kvt == VK_KV_Q8 && vk_download(m->vk, scales, base / 16u, sc, sc_n * 2u) != 0)
+        return -1;
+    const size_t row = m->kvt == VK_KV_Q8 ? (size_t)m->hd / 32u * 34u : (size_t)m->hd * es;
+    const size_t half = (size_t)m->nk * row;
+    for (int pos = p0; pos < p1; pos++) {
+        const size_t at = (size_t)(pos - p0) * bpp + (size_t)l * 2u * half + (is_k ? 0 : half) +
+                          (size_t)h * row;
+        kv_row_copy(m, is_k, pos, reg, sc, out ? out + at : NULL, in ? in + at : NULL);
+    }
+    if (out) return 0;
+    if (vk_upload(m->vk, codes, base * es, reg, elems * es) != 0) return -1;
+    if (m->kvt == VK_KV_Q8 && vk_upload(m->vk, scales, base / 16u, sc, sc_n * 2u) != 0) return -1;
+    return 0;
+}
+
+int vk_model_kv_shape(const VkModel *m, int *l0, int *l1, int *n_kv_heads, int *head_dim) {
+    if (!m) return -1;
+    *l0 = m->l0;
+    *l1 = m->l0 + m->n_layers;
+    *n_kv_heads = m->nk;
+    *head_dim = m->hd;
+    return 0;
+}
+
+/* Both directions: into out (device to host), or from in. */
+static int kv_io(VkModel *m, int slot, int p0, int p1, unsigned char *out,
+                 const unsigned char *in) {
+    int type;
+    size_t bpp;
+    if (vk_model_kv_info(m, &type, &bpp) != 0 || slot < 0 || slot >= m->n_slots || p0 < 0 ||
+        p1 <= p0 || p1 > m->max_seq || (!out && !in))
+        return -1;
+    const size_t elems = (size_t)m->max_seq * (size_t)m->hd;
+    KvScratch ks;
+    ks.reg = (unsigned char *)malloc(elems * kv_code_bytes(m->kvt));
+    ks.sc = m->kvt == VK_KV_Q8 ? (uint16_t *)malloc(elems / 32u * 2u) : NULL;
+    int rc = ks.reg && (m->kvt != VK_KV_Q8 || ks.sc) ? 0 : -1;
+    for (int l = 0; l < m->n_layers && rc == 0; l++)
+        for (int h = 0; h < m->nk && rc == 0; h++)
+            for (int is_k = 1; is_k >= 0 && rc == 0; is_k--)
+                rc = kv_head_io(m, is_k, slot, l, h, p0, p1, &ks, out, in);
+    free(ks.reg);
+    free(ks.sc);
+    return rc;
+}
+
+int vk_model_kv_read(VkModel *m, int slot, int p0, int p1, void *dst) {
+    return kv_io(m, slot, p0, p1, (unsigned char *)dst, NULL);
+}
+
+int vk_model_kv_write(VkModel *m, int slot, int p0, int p1, const void *src) {
+    return kv_io(m, slot, p0, p1, NULL, (const unsigned char *)src);
+}

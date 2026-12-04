@@ -117,6 +117,24 @@ static void vb_enc_free(DvEnc *e) { vk_enc_free(enc(e)); }
 static size_t vb_enc_memory(const DvEnc *e) { return vk_enc_device_bytes(enc(e)); }
 static int vb_enc_run(DvEnc *e, const DvEncStep *s) { return vk_enc_run(enc(e), s); }
 
+/* KV by position (ABI DV_ABI_KV_IO): vk_model_kv_read's canonical layout. */
+static int vb_kv_io_info(const DvPart *p, DvKvIo *info) {
+    const VkModel *m = model(p);
+    int type;
+    size_t bpp;
+    if (!info || vk_model_kv_info(m, &type, &bpp) != 0) return -1;
+    memset(info, 0, sizeof(*info));
+    info->type = type == VK_KV_F32 ? DV_KV_F32 : type == VK_KV_F16 ? DV_KV_F16 : DV_KV_Q8;
+    info->bytes_per_pos = bpp;
+    return vk_model_kv_shape(m, &info->l0, &info->l1, &info->n_kv_heads, &info->head_dim);
+}
+static int vb_kv_read(DvPart *p, int slot, int p0, int p1, void *dst) {
+    return vk_model_kv_read(model(p), slot, p0, p1, dst);
+}
+static int vb_kv_write(DvPart *p, int slot, int p0, int p1, const void *src) {
+    return vk_model_kv_write(model(p), slot, p0, p1, src);
+}
+
 static const DvBackendOps g_ops = {
     sizeof(DvBackendOps), DV_BACKEND_ABI, "vulkan",
     vb_list, vb_open, vb_close, vb_device_name, vb_device_memory,
@@ -129,6 +147,7 @@ static const DvBackendOps g_ops = {
     NULL, NULL, NULL, NULL,   /* no tensor parallel yet */
     vb_host_ffn_supported,
     vb_device_lost,
+    vb_kv_io_info, vb_kv_read, vb_kv_write,
 };
 
 #if defined(_WIN32)

@@ -630,6 +630,79 @@ static void test_moe_split(const DvBackendOps *vk) {
  * what part_create allocates. Layers [l0, l1) are placed with SEQ and then
  * 2 x SEQ positions for 2 slots; the part's memory must grow by exactly
  * 2 x SEQ x kv_bytes_per_pos. */
+/* kv_read and kv_write (ABI DV_ABI_KV_IO): slot 0's KV of a prompt, read
+ * from each part of one placement and written into slot 1 of a fresh one
+ * of the same parts, then one decode step there gives the logits of the
+ * same step on slot 0 of the first. tol: the relative L2 allowed (0: bit
+ * equal); the KV crosses in the part's own type, so a device's step is
+ * the same arithmetic on the same bits. */
+static void test_kv_io(const DvBackendOps *ops, int k, double tol, const char *what) {
+    Placement a = { 0 }, b = { 0 };
+    int n = M.config.n_layers;
+    if (!dv_op_has(ops, kv_read) || place(&a, ops, 0, k) != 0 || place(&a, ops, k, n) != 0 ||
+        place(&b, ops, 0, k) != 0 || place(&b, ops, k, n) != 0) {
+        printf("  (%s: no kv_read, or no placement) kv_io skipped\n", what);
+        placement_free(&a);
+        placement_free(&b);
+        return;
+    }
+    static const int tk[6] = { 1, 504, 3458, 314, 260, 3575 }, ps[6] = { 0, 1, 2, 3, 4, 5 };
+    static const int s0[6] = { 0 };
+    DvStep pre = { 6, tk, NULL, ps, s0, NULL };
+    int ok = run(&a, &pre) != NULL;
+    for (int i = 0; i < a.n && ok; i++) {
+        DvKvIo io;
+        ok = ops->kv_io_info(a.part[i], &io) == 0 && io.bytes_per_pos > 0;
+        void *buf = ok ? malloc(6 * io.bytes_per_pos) : NULL;
+        ok = buf && ops->kv_read(a.part[i], 0, 0, 6, buf) == 0 &&
+             ops->kv_write(b.part[i], 1, 0, 6, buf) == 0;
+        free(buf);
+    }
+    TEST_ASSERT(ok, "kv_io: slot 0's prompt KV read from one placement, written to slot 1 of "
+                    "another");
+    int tok = 9690, pa = 6, sa = 0, sb = 1;
+    DvStep da = { 1, &tok, NULL, &pa, &sa, NULL }, db = { 1, &tok, NULL, &pa, &sb, NULL };
+    float *la = ok ? run(&a, &da) : NULL, *ka = la ? malloc((size_t)V * sizeof(float)) : NULL;
+    if (ka) memcpy(ka, la, (size_t)V * sizeof(float));
+    float *lb = ka ? run(&b, &db) : NULL;
+    double d = lb ? rel_l2(ka, lb, V) : 1.0;
+    printf("  kv_io %s: decode after the moved KV, relative L2 %.3g\n", what, d);
+    TEST_ASSERT(lb && (tol == 0.0 ? memcmp(ka, lb, (size_t)V * sizeof(float)) == 0 : d <= tol),
+                "kv_io: the next step on the moved KV gives the source slot's logits");
+    free(ka);
+    DvKvIo io;
+    void *one = ops->kv_io_info(a.part[0], &io) == 0 ? malloc(io.bytes_per_pos) : NULL;
+    int refused = one && ops->kv_read(a.part[0], 0, SEQ, SEQ + 1, one) == -1 &&
+                  ops->kv_read(a.part[0], 2, 0, 1, one) == -1 &&
+                  ops->kv_write(a.part[0], 0, 1, 1, one) == -1;
+    TEST_ASSERT(refused && io.l0 == 0 && io.l1 == k,
+                "kv_io: the part's layers; a range or slot out of bounds is refused");
+    free(one);
+    placement_free(&a);
+    placement_free(&b);
+}
+
+/* dv_kv_to_f32 / dv_kv_from_f32: F32 exact, F16 and Q8 within their
+ * rounding, and a Q8 count that is not a multiple of 32 refused. */
+static void test_kv_convert(void) {
+    float x[64], y[64];
+    unsigned char b[64 * 4];
+    for (int i = 0; i < 64; i++) x[i] = (float)((i * 37) % 64 - 32) / 7.0f;
+    int ok = 1;
+    for (int t = DV_KV_F32; t <= DV_KV_Q8 && ok; t++) {
+        ok = dv_kv_from_f32(t, x, 64, b) == 0 && dv_kv_to_f32(t, b, 64, y) == 0;
+        double err = 0.0, amax = 0.0;
+        for (int i = 0; i < 64 && ok; i++) {
+            err = fabs(y[i] - x[i]) > err ? fabs(y[i] - x[i]) : err;
+            amax = fabs(x[i]) > amax ? fabs(x[i]) : amax;
+        }
+        ok = ok && err <= (t == DV_KV_F32 ? 0.0 : t == DV_KV_F16 ? amax / 1024.0 : amax / 127.0);
+    }
+    TEST_ASSERT(ok, "dv_kv_to_f32 / from_f32 round trips within each type's rounding");
+    TEST_ASSERT(dv_kv_bytes(DV_KV_Q8, 64) == 68 && dv_kv_from_f32(DV_KV_Q8, x, 40, b) == -1 &&
+                dv_kv_from_f32(7, x, 4, b) == -1, "Q8 sizes; a bad count or type refused");
+}
+
 static void test_kv_bytes(const DvBackendOps *ops, int l0, int l1, const char *what) {
     char err[256] = "";
     DvDevice *d = ops->open(dev_index(ops), err, sizeof(err));
@@ -733,6 +806,8 @@ int main(void) {
     } else {
         test_cpu_split(k);
         test_kv_bytes(dv_backend_cpu(), 0, k, "--kv-type");
+        test_kv_io(dv_backend_cpu(), k, 0.0, "CPU");
+        test_kv_convert();
         char err[512] = "";
         const DvBackendOps *vk = dv_backend_load("vulkan", err, sizeof(err));
         if (!vk) printf("  (%s) GPU split skipped\n", err);
@@ -745,16 +820,31 @@ int main(void) {
             if (getenv("DAVROS_VK_KV")) snprintf(kv_env, sizeof(kv_env), "%s", getenv("DAVROS_VK_KV"));
             unsetenv("DAVROS_VK_KV");
             test_kv_bytes(vk, k, M.config.n_layers, "F16 KV");
+            test_kv_io(vk, k, 0.0, "Vulkan F16 KV");
             setenv("DAVROS_VK_KV", "f32", 1);
             test_kv_bytes(vk, k, M.config.n_layers, "F32 KV");
+            test_kv_io(vk, k, 0.0, "Vulkan F32 KV");
             unsetenv("DAVROS_VK_KV");
             /* --kv-type i8 reaches the module through DvHost.kv_type. */
             KVStrategyOptions ko = { 0, 0.0f, KV_TYPE_I8, NULL };
             kv_strategy_set_options(&ko);
             test_kv_bytes(vk, k, M.config.n_layers, "8-bit KV (--kv-type i8)");
+            test_kv_io(vk, k, 0.0, "Vulkan 8-bit KV");
             kv_strategy_set_options(NULL);
             if (kv_env[0]) setenv("DAVROS_VK_KV", kv_env, 1);
             else unsetenv("DAVROS_VK_KV");
+        }
+        /* The CUDA module's kv_io (DAVROS_BACKEND_PATH holding davros-cuda.so),
+         * F16 KV and 8-bit KV. */
+        const DvBackendOps *cu = dv_backend_load("cuda", err, sizeof(err));
+        if (!cu) {
+            printf("  (%s) CUDA kv_io skipped\n", err);
+        } else {
+            test_kv_io(cu, k, 0.0, "CUDA F16 KV");
+            KVStrategyOptions ko = { 0, 0.0f, KV_TYPE_I8, NULL };
+            kv_strategy_set_options(&ko);
+            test_kv_io(cu, k, 0.0, "CUDA 8-bit KV");
+            kv_strategy_set_options(NULL);
         }
         if (getenv("DAVROS_SPLIT_BENCH")) {
             if (idot_set) setenv("DAVROS_VK_IDOT", idot_saved, 1);
