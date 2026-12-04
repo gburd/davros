@@ -251,6 +251,12 @@ void tn_calibrate(TnCalibrationResult *result, const TnHardwareProfile *hw) {
 
     int phys  = hw->physical_cores > 0 ? hw->physical_cores : 1;
     int logi  = hw->logical_cores  > 0 ? hw->logical_cores  : phys;
+    /* The sweep goes up to the CPUs this process may use, not the machine's:
+     * in a cpuset of 4 CPUs, 5..8 threads would only measure oversubscription.
+     * tn_calibration_threads keeps the pick only while the process may use
+     * no more CPUs than this sweep could. */
+    result->sweep_cpus = xtc_ncpus();
+    if (logi > result->sweep_cpus) logi = result->sweep_cpus;
     int max_t = logi < TN_CALIB_MAX_THREADS ? logi : TN_CALIB_MAX_THREADS;
 
     printf("┌──────────────────────────────────────────────────────────────────┐\n");
@@ -513,6 +519,10 @@ bool tn_calibration_load(TnCalibrationResult *result, const TnHardwareProfile *h
         printf("[Calibration] Hardware changed — re-calibration needed.\n");
         return false;
     }
+    if (xtc_ncpus() > result->sweep_cpus)
+        printf("[Calibration] The cached thread sweep ran on %d CPUs and this process may use %d: "
+               "its thread count is not used (--calibrate sweeps them all).\n",
+               result->sweep_cpus, xtc_ncpus());
 
     return true;
 }
@@ -540,6 +550,7 @@ void tn_calibration_save(const TnCalibrationResult *result) {
 int tn_calibration_threads(const TnCalibrationResult *result) {
     if (!result || !result->valid || result->best_threads <= 0) return 0;
     int usable = xtc_ncpus();
+    if (usable > result->sweep_cpus) return 0;
     return result->best_threads > usable ? usable : result->best_threads;
 }
 

@@ -35,7 +35,7 @@
  */
 
 #define TN_CALIB_MAGIC    0x41435644  /* "DVCA" as little-endian bytes */
-#define TN_CALIB_VERSION  4           /* 4: forced backends reach the pool (5-115) */
+#define TN_CALIB_VERSION  5           /* 5: sweep_cpus, the sweep's usable CPUs (2-28) */
 
 #define TN_CALIB_MAX_THREADS 16       /* max thread counts tracked in sweep */
 
@@ -67,6 +67,7 @@ typedef struct {
 
     /* Thread count sweep: per-T min/median/max tok/s and background load */
     int    thread_sweep_n;                       /* number of T values tested */
+    int    sweep_cpus;                           /* CPUs the sweep could use (xtc_ncpus) */
     double thread_tokps_min[TN_CALIB_MAX_THREADS];
     double thread_tokps_med[TN_CALIB_MAX_THREADS];
     double thread_tokps_max[TN_CALIB_MAX_THREADS];
@@ -105,7 +106,9 @@ void tn_calibration_save(const TnCalibrationResult *result);
  * at the CPUs this process may use (xtc_ncpus: the mask and the cgroup
  * quota), since a calibration made without a CPU mask is kept under one.
  * Not the physical cores: a sweep's best may use SMT siblings (15 on a
- * 16-vCPU c7i). 0 when it has no thread count.
+ * 16-vCPU c7i). 0 when it has no thread count, or when this process may
+ * use more CPUs than the sweep could (a calibration made in a cpuset says
+ * nothing of the CPUs outside it).
  */
 int tn_calibration_threads(const TnCalibrationResult *result);
 

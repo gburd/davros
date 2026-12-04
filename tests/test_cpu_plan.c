@@ -118,15 +118,23 @@ static void test_topology(void) {
 /* A cached sweep's best runs as it was found while the process may use
  * that many CPUs, SMT siblings included (a 16-vCPU c7i's best is 15
  * threads on 8 cores), and is capped at the CPUs it may use under a mask:
- * capping at physical cores ran an unmasked c7i 15-17% slower. */
+ * capping at physical cores ran an unmasked c7i 15-17% slower. A sweep
+ * made in a smaller cpuset than the process now has gives no count. */
 static void test_calibration_threads(void) {
     TnCalibrationResult r;
     memset(&r, 0, sizeof(r));
     r.valid = 1;
+    r.sweep_cpus = xtc_ncpus();
     r.best_threads = xtc_ncpus();
     TEST_ASSERT_EQ(tn_calibration_threads(&r), xtc_ncpus(), "a best of every usable CPU is kept");
     r.best_threads = xtc_ncpus() + 8;
     TEST_ASSERT_EQ(tn_calibration_threads(&r), xtc_ncpus(), "capped at the usable CPUs");
+    r.sweep_cpus = xtc_ncpus() + 8;
+    TEST_ASSERT_EQ(tn_calibration_threads(&r), xtc_ncpus(), "a wider sweep is capped too");
+    r.sweep_cpus = xtc_ncpus() - 1;
+    r.best_threads = r.sweep_cpus > 0 ? r.sweep_cpus : 1;
+    TEST_ASSERT_EQ(tn_calibration_threads(&r), 0, "a sweep over fewer CPUs gives no count");
+    r.sweep_cpus = xtc_ncpus();
     r.valid = 0;
     TEST_ASSERT_EQ(tn_calibration_threads(&r), 0, "no thread count from an invalid calibration");
 }
