@@ -436,7 +436,8 @@ that one has, so a system prompt many requests share outlasts a stream of one-of
 With a GPU `--device` (`--spec auto`, the default) or `--spec ngram`, each request also drafts
 a few tokens from its own text and keeps those the model would have chosen: same text, faster
 when the reply repeats the prompt (code edits, quoting). `--draft-model PATH` drafts with a
-small model instead (model on the CPU); `--spec-tokens N` caps the drafts per step (at most 8), and a
+small model instead, on the CPU's threads (also beside a GPU `--device`, but not beside a CPU part of a
+`--gpu-layers` split or `--placement data`); `--spec-tokens N` caps the drafts per step (at most 8), and a
 request's `"speculative": false` turns it off.
 Settings → Server defaults shows how many requests the server answers at once (and why fewer, for
 models that cannot batch) and saves these values for the next start. Requests that need the whole engine (an image,

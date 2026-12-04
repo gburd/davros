@@ -1802,6 +1802,8 @@ long long batch_core_started(const BatchCore *bc, int g) {
 
 int batch_core_gpu(const BatchCore *bc) { return bc && bc->opt.n_parts > 0; }
 
+int batch_core_drafts(const BatchCore *bc) { return bc && bc->opt.draft_cfg != NULL; }
+
 void batch_core_add(BatchCore *bc, BatchCoreJob *job) {
     job->prepared = 0;
     atomic_store(&job->group, -1);
@@ -2125,6 +2127,17 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     int cpu_parts = 0;
     for (int p = 0; p < opt->n_parts; p++) cpu_parts += strcmp(opt->ops[p]->name, "cpu") == 0;
     if (opt->n_parts > 0 && cpu_parts == 0 && bc->routes == 1) bc->pool_free = 1;
+    /* Note that with GPU parts only and two groups, one group's plan runs
+     * while the other's step is in flight: that is safe only because no
+     * GPU part's step dispatches on the pool. The MoE split's host experts
+     * do, but the split never has two groups of parts. */
+    /* A draft model runs on the SIMD pool from this thread: without the
+     * pool to itself (a CPU part beside the GPU's), no draft. */
+    if (!bc->pool_free) {
+        bc->opt.draft_cfg = NULL;
+        bc->opt.draft_w = NULL;
+        bc->opt.draft_mc = NULL;
+    }
     int n = opt->n_slots, rows = opt->max_batch_rows;
     for (int g = 0; g < bc->n_groups; g++) {
         Group *gr = &bc->grp[g];
@@ -2187,7 +2200,7 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
      * (run_state_alloc_model: an extra engine's) gets it here. */
     if (ok && !bc->paged) ok = slot_nemo(bc, slot0) == TN_OK;
     for (int i = 0; ok && i < n; i++) bc->slots[i].chain = -1;
-    if (ok && opt->draft_cfg) ok = draft_alloc(bc, slot0->max_seq_len) == TN_OK;
+    if (ok && bc->opt.draft_cfg) ok = draft_alloc(bc, slot0->max_seq_len) == TN_OK;
     if (ok && opt->prefill_ops) {
         if (opt->n_parts || opt->prefill_min_rows < 1 || opt->prefill_max_rows < opt->prefill_min_rows)
             ok = 0;

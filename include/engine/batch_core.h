@@ -228,6 +228,9 @@ int  batch_core_run(BatchCore *bc, int g, int d, int may_fence, DvFence *fence);
 int  batch_core_next(const BatchCore *bc, int g, int *collect);
 int  batch_core_groups(const BatchCore *bc);
 int  batch_core_gpu(const BatchCore *bc);       /* the core steps on device parts */
+/* 1 when the core drafts with opt.draft_cfg: it was given one and its
+ * plan thread has the SIMD pool to itself (no CPU part beside a GPU's). */
+int  batch_core_drafts(const BatchCore *bc);
 
 /* 1 while any job is queued, staged or running. */
 int batch_core_busy(const BatchCore *bc);

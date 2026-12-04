@@ -9,6 +9,7 @@
 # probe, 2026-11-21): greedy with repetition, presence and frequency
 # penalties, and a CJK and emoji prompt (multibyte characters across token
 # boundaries, the streamed text held back to whole characters).
+# --draft-model (the model as its own draft) gives the same text too.
 # reasoning_content (a thinking model's <think> block, e.g. Qwen3) must be
 # the same too, not only content. One CJK case turns thinking off
 # (chat_template_kwargs), so a thinking model, whose other replies spend
@@ -138,6 +139,23 @@ else
     fail "no reply had content: only reasoning was compared"
 fi
 if [ "${kept:-0}" -gt 0 ] 2>/dev/null; then pass "drafts kept: $kept"; else fail "no drafts kept ('${kept:-}')"; fi
+
+# A draft model beside the GPU part (ROADMAP 3.7, the model as its own
+# draft): it drafts on the SIMD pool, which a GPU-only start leaves to the
+# core's plan thread, and gives the --spec off text.
+start_server --draft-model "$MODEL" --spec-tokens 4 || exit 1
+dm=$(curl -s "http://127.0.0.1:$PORT/v1/config" |
+     python3 -c 'import json,sys; p=json.load(sys.stdin)["features"]["parallel"]; print(p["spec"])')
+run_cases "$TMP/draft.txt"
+dkept=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_spec_accepted_total /{print $2}')
+stop_server
+if [ "$dm" = draft ] && [ "${dkept:-0}" -gt 0 ] 2>/dev/null &&
+   cmp -s "$TMP/off.txt" "$TMP/draft.txt"; then
+    pass "--draft-model beside the GPU: the --spec off text, $dkept draft tokens kept"
+else
+    fail "--draft-model beside the GPU: /v1/config spec '$dm', kept '${dkept:-}',\
+ text $(cmp -s "$TMP/off.txt" "$TMP/draft.txt" && echo same || echo differs)"
+fi
 
 echo ""
 echo "=== $n_pass passed, $n_fail failed ==="

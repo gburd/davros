@@ -5859,13 +5859,12 @@ static void start_parallel(ApiContext *ctx) {
         o.admission = core_admission(ctx, ctx->moe_cfg, ctx->n_parts);
         o.admit_second = ctx->server_config.prompt_cache_admit_second;
         o.spec_tokens = ctx->server_config.spec_tokens;
-        /* A draft model runs on the CPU core's device thread only: with
-         * device parts the CPU pool belongs to another thread. */
-        if (!ctx->n_parts) {
-            o.draft_cfg = ctx->draft_cfg;
-            o.draft_w = ctx->draft_w;
-            o.draft_mc = ctx->draft_mc;
-        }
+        /* A draft model runs on the SIMD pool from the core's plan thread:
+         * the core keeps it only where no CPU part shares the pool
+         * (batch_core_drafts). */
+        o.draft_cfg = ctx->draft_cfg;
+        o.draft_w = ctx->draft_w;
+        o.draft_mc = ctx->draft_mc;
         static int route_part[3], route_slot[3];
         if (ctx->prefill_part) {
             o.prefill_ops = ctx->prefill_ops;
@@ -5928,7 +5927,7 @@ static void start_parallel(ApiContext *ctx) {
             long long pool = batch_core_kv_budget(ctx->engine.core);
             ctx->parallel_kv_budget = pool > 0 ? pool : budget;
             ctx->parallel_kv_block = batch_core_kv_block(ctx->engine.core);
-            ctx->spec_draft = o.draft_cfg != NULL;
+            ctx->spec_draft = batch_core_drafts(ctx->engine.core);
         } else {
             ctx->parallel_note = "could not allocate the parallel slots (out of memory?)";
         }
@@ -5940,7 +5939,8 @@ static void start_parallel(ApiContext *ctx) {
     if (ctx->server_config.spec_ngram < 0) ctx->server_config.spec_ngram = ctx->engine.core && ctx->n_parts > 0;
     if (ctx->draft_cfg && !ctx->spec_draft)
         DLOG_WARN("[spec] --draft-model drafts in the batched server only (--parallel 2 or more, "
-                  "model on the CPU); requests run without it");
+                  "or a GPU --device), and not beside a CPU part (a layer split, data mode); "
+                  "requests run without it");
     if (want > 1)
         printf("[API] Parallel: %d request%s at once%s%s%s\n", ctx->parallel_slots,
                ctx->parallel_slots == 1 ? "" : "s", ctx->parallel_note ? " — " : "",

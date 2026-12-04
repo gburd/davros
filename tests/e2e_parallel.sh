@@ -317,8 +317,9 @@ case " ${E2E_PARALLEL_ARGS:-} " in *" --device "*) want=ngram;; esac
 stop_server
 
 # A draft model (--draft-model, here the model itself): drafts by default,
-# /v1/config names it, the text is the sequential server's. It drafts on
-# the CPU core only, so this runs without E2E_PARALLEL_ARGS.
+# /v1/config names it, the text is the sequential server's. It drafts where
+# the core has the SIMD pool to itself (e2e_gpu_spec covers a GPU part), so
+# this runs without E2E_PARALLEL_ARGS.
 start_server "$MODEL" --parallel "$N" --queue-size 8 --draft-model "$MODEL" --spec-tokens 4 || exit 1
 cfg=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; p=json.load(sys.stdin)["features"]["parallel"]; print(p["spec"], p["draft_model"] is not None)')
 res=$(run_all draft seq "$N")
