@@ -78,11 +78,16 @@ static void test_names_and_unload_while_held(void) {
     ModelRegistry r;
     TEST_ASSERT(model_registry_init(&r, &k_ops, 0) == MODEL_REG_OK, "init");
     char why[160];
-    TEST_ASSERT(model_registry_load(&r, "a", "m:10", NULL, 0, why, sizeof(why)) == MODEL_REG_OK, "load a");
-    TEST_ASSERT(model_registry_load(&r, "b", "m:20", NULL, 0, why, sizeof(why)) == MODEL_REG_OK, "load b");
-    TEST_ASSERT(model_registry_load(&r, "a", "m:10", NULL, 0, why, sizeof(why)) == MODEL_REG_E_TAKEN, "taken");
-    TEST_ASSERT(model_registry_load(&r, "x/y", "m:1", NULL, 0, why, sizeof(why)) == MODEL_REG_E_NAME, "bad name");
-    TEST_ASSERT(model_registry_load(&r, "c", "nofile", NULL, 0, why, sizeof(why)) == MODEL_REG_E_LOAD, "load error");
+    TEST_ASSERT(model_registry_load(&r, "a", "m:10", NULL, 0,
+                                    why, sizeof(why)) == MODEL_REG_OK, "load a");
+    TEST_ASSERT(model_registry_load(&r, "b", "m:20", NULL, 0,
+                                    why, sizeof(why)) == MODEL_REG_OK, "load b");
+    TEST_ASSERT(model_registry_load(&r, "a", "m:10", NULL, 0,
+                                    why, sizeof(why)) == MODEL_REG_E_TAKEN, "taken");
+    TEST_ASSERT(model_registry_load(&r, "x/y", "m:1", NULL, 0,
+                                    why, sizeof(why)) == MODEL_REG_E_NAME, "bad name");
+    TEST_ASSERT(model_registry_load(&r, "c", "nofile", NULL, 0,
+                                    why, sizeof(why)) == MODEL_REG_E_LOAD, "load error");
     TEST_ASSERT(atomic_load(&r.used_bytes) == 30, "30 bytes in use");
 
     ModelEntry *a = model_registry_acquire(&r, "a");
@@ -115,22 +120,26 @@ static void test_budget_lru_pinned(void) {
     ModelRegistry r;
     TEST_ASSERT(model_registry_init(&r, &k_ops, 100) == MODEL_REG_OK, "init with budget 100");
     char why[160];
-    TEST_ASSERT(model_registry_load(&r, "p", "m:40", NULL, MODEL_REG_PINNED, why, sizeof(why)) == 0, "pinned p");
+    TEST_ASSERT(model_registry_load(&r, "p", "m:40", NULL, MODEL_REG_PINNED,
+                                    why, sizeof(why)) == 0, "pinned p");
     TEST_ASSERT(model_registry_load(&r, "a", "m:30", NULL, 0, why, sizeof(why)) == 0, "a");
     TEST_ASSERT(model_registry_load(&r, "b", "m:30", NULL, 0, why, sizeof(why)) == 0, "b");
     model_registry_release(model_registry_acquire(&r, "a"));   /* a used after b: b is the LRU */
-    TEST_ASSERT(model_registry_load(&r, "c", "m:30", NULL, 0, why, sizeof(why)) == 0, "c evicts one");
+    TEST_ASSERT(model_registry_load(&r, "c", "m:30", NULL, 0,
+                                    why, sizeof(why)) == 0, "c evicts one");
     ModelEntry *b = model_registry_acquire(&r, "b"), *a = model_registry_acquire(&r, "a");
     TEST_ASSERT(!b && a, "the least recently used (b) went, a stayed");
     TEST_ASSERT(atomic_load(&r.used_bytes) <= 100 && atomic_load(&r.evictions) == 1, "within budget");
     /* a held, p pinned: only c may go; 60 does not fit even then. */
-    TEST_ASSERT(model_registry_load(&r, "d", "m:60", NULL, 0, why, sizeof(why)) == MODEL_REG_E_BUDGET,
+    TEST_ASSERT(model_registry_load(&r, "d", "m:60", NULL, 0,
+                                    why, sizeof(why)) == MODEL_REG_E_BUDGET,
                 "too big while the others are held or pinned: refused");
     ModelEntry *p = model_registry_acquire(&r, "p");
     TEST_ASSERT(p != NULL, "pinned model never evicted");
     model_registry_release(p);
     model_registry_release(a);
-    TEST_ASSERT(model_registry_load(&r, "d", "m:60", NULL, 0, why, sizeof(why)) == 0, "fits once a is idle");
+    TEST_ASSERT(model_registry_load(&r, "d", "m:60", NULL, 0,
+                                    why, sizeof(why)) == 0, "fits once a is idle");
     TEST_ASSERT(atomic_load(&r.used_bytes) <= 100, "within budget after eviction");
     model_registry_fini(&r);
     TEST_ASSERT(atomic_load(&g_live) == 0, "all unloaded");
@@ -142,7 +151,8 @@ static void test_swap_and_expire(void) {
     char why[160];
     TEST_ASSERT(model_registry_load(&r, "m", "m:1", NULL, 0, why, sizeof(why)) == 0, "load m v1");
     ModelEntry *old = model_registry_acquire(&r, "m");
-    TEST_ASSERT(model_registry_load(&r, "m", "m:2", NULL, MODEL_REG_REPLACE, why, sizeof(why)) == 0, "swap to v2");
+    TEST_ASSERT(model_registry_load(&r, "m", "m:2", NULL, MODEL_REG_REPLACE,
+                                    why, sizeof(why)) == 0, "swap to v2");
     ModelEntry *nw = model_registry_acquire(&r, "m");
     TEST_ASSERT(strcmp(fm(old)->path, "m:1") == 0 && strcmp(fm(nw)->path, "m:2") == 0,
                 "the holder keeps v1, new lookups get v2");
@@ -244,7 +254,10 @@ static void test_evict_under_readers(void) {
     for (int i = 0; i < NR; i++) pthread_create(&th[i], NULL, hammer, &ha);
     for (int i = 0; i < ROUNDS; i++) {
         long long ev = atomic_load(&r.evictions);
-        if (model_registry_load(&r, "c", "m:10", NULL, 0, why, sizeof(why)) != 0) { refused++; continue; }
+        if (model_registry_load(&r, "c", "m:10", NULL, 0, why, sizeof(why)) != 0) {
+            refused++;
+            continue;
+        }
         if (atomic_load(&r.evictions) - ev > 1) extra++;
         /* Put the evicted one back (c goes first to make room). */
         (void)model_registry_unload(&r, "c");
@@ -325,12 +338,14 @@ static void test_deferred_unload(void) {
     TEST_ASSERT(atomic_load(&r.evictions) == 1 && atomic_load(&g_live) == 1, "one eviction, a freed");
     /* Now collect never frees: the next load must not overcommit. */
     r.ops.ud = NULL;
-    TEST_ASSERT(model_registry_load(&r, "c", "m:30", NULL, 0, why, sizeof(why)) == MODEL_REG_E_BUDGET,
+    TEST_ASSERT(model_registry_load(&r, "c", "m:30", NULL, 0,
+                                    why, sizeof(why)) == MODEL_REG_E_BUDGET,
                 "refused while the evicted model's bytes are not back");
     TEST_ASSERT(atomic_load(&r.used_bytes) == 30 && atomic_load(&r.pending_bytes) == 30,
                 "b's bytes still counted, as pending");
     r.ops.ud = &r;
-    TEST_ASSERT(model_registry_load(&r, "c", "m:30", NULL, 0, why, sizeof(why)) == 0, "fits once b is freed");
+    TEST_ASSERT(model_registry_load(&r, "c", "m:30", NULL, 0,
+                                    why, sizeof(why)) == 0, "fits once b is freed");
     r.ops.unload = fake_unload;
     model_registry_fini(&r);
     TEST_ASSERT(atomic_load(&g_live) == 0, "all unloaded");
