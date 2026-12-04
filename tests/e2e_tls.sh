@@ -251,6 +251,48 @@ rc=$?
 [ "$rc" != 0 ] && grep -q -- "--tls-session-tickets needs --tls-cert" "$TMP/nocert.log" \
     && pass "--tls-session-tickets without --tls-cert is refused" || fail "tickets alone: exit $rc"
 
+# 4d. The ticket key rotates every period (DAVROS_TEST_TLS_ROTATE_MS: 3 s
+#     here, --tls-session-tickets seconds otherwise), the one before kept
+#     for decryption: a ticket from the previous period resumes, one from
+#     two periods back does not. The rotations are counted in the debug
+#     log, so each step runs inside a known period.
+rotations() { grep -c 'ticket key rotated' "$TMP/server.log"; }
+wait_rotation() {  # wait_rotation <count>: until the log shows that many rotations
+    for _ in $(seq 1 100); do [ "$(rotations)" -ge "$1" ] && return 0; sleep 0.1; done
+    return 1
+}
+resume() {  # resume <tls flag> <session file>: "Reused" or "New"
+    echo | timeout 10 openssl s_client -connect "127.0.0.1:$PORT" "$1" -CAfile "$TMP/a.crt" \
+        -sess_in "$2" 2>/dev/null | grep -m1 -oE '^(Reused|New)'
+}
+DAVROS_TEST_TLS_ROTATE_MS=3000 start_server --tls-cert "$TMP/a.crt" --tls-key "$TMP/a.key" \
+    --tls-session-tickets 300 --log-level debug || fail "the TLS server did not start (rotation)"
+if wait_rotation 1; then
+    # A request with Connection: close ends the connection once the server
+    # answers, after the TLS 1.3 ticket arrives (an idle -ign_eof client
+    # waits for the server's idle close, which spans rotation periods).
+    n=$(rotations)
+    for v in 1_3 1_2; do
+        printf 'GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' |
+            timeout 10 openssl s_client -connect "127.0.0.1:$PORT" "-tls$v" -quiet \
+            -CAfile "$TMP/a.crt" -sess_out "$TMP/rot$v" -ign_eof > /dev/null 2>&1
+    done
+    [ "$(rotations)" = "$n" ] || fail "rotation: the key rotated while the tickets were issued"
+    wait_rotation $((n + 1))
+    r13=$(resume -tls1_3 "$TMP/rot1_3"); r12=$(resume -tls1_2 "$TMP/rot1_2")
+    [ "$r13" = Reused ] && [ "$r12" = Reused ] \
+        && pass "a ticket from the previous key period resumes (TLS 1.3 and 1.2)" \
+        || fail "previous period: TLS 1.3 '$r13', 1.2 '$r12'"
+    wait_rotation $((n + 2))
+    r13=$(resume -tls1_3 "$TMP/rot1_3"); r12=$(resume -tls1_2 "$TMP/rot1_2")
+    [ "$r13" = New ] && [ "$r12" = New ] \
+        && pass "a ticket from two key periods back is a full handshake" \
+        || fail "two periods back: TLS 1.3 '$r13', 1.2 '$r12'"
+else
+    fail "no ticket key rotation in 10 s: $(grep -m2 '\[TLS\]' "$TMP/server.log")"
+fi
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+
 # 5. A certificate that does not match its key, and a missing key, stop the
 #    start with an error that names the files.
 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check \

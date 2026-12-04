@@ -4730,6 +4730,59 @@ static void services_main(void *arg) {
     xtc_sup_child_main(&ctx->svc);
 }
 
+/* Zeroes secret key bytes through a volatile pointer, so the compiler
+ * cannot drop the stores as dead. */
+static void tls_key_wipe(void *p, size_t n) {
+    volatile unsigned char *b = (volatile unsigned char *)p;
+    while (n--) *b++ = 0;
+}
+
+/* --tls-session-tickets: loads a new random ticket key into ctx->tls, with
+ * the current one (ctx->tls_ticket_key) second for decryption only when
+ * keep_old is set. A ticket then resumes for one to two rotation periods,
+ * and a key learned from the process opens at most those two periods'
+ * sessions. Returns XTC_OK, XTC_E_IO when the OS has no random bytes, or
+ * what xtc_tls_ctx_set_ticket_keys returns (XTC_E_NOSYS: the TLS library
+ * keeps its own key, LibreSSL and BoringSSL). */
+static int tls_ticket_key_new(ApiContext *ctx, int keep_old) {
+    unsigned char keys[2 * XTC_TLS_TICKET_KEY_LEN];
+    memcpy(keys + XTC_TLS_TICKET_KEY_LEN, ctx->tls_ticket_key, XTC_TLS_TICKET_KEY_LEN);
+    int rc = XTC_E_IO;
+    if (tn_os_random(keys, XTC_TLS_TICKET_KEY_LEN) == 0)
+        rc = xtc_tls_ctx_set_ticket_keys(ctx->tls, keys,
+                                         (keep_old ? 2 : 1) * XTC_TLS_TICKET_KEY_LEN);
+    if (rc == XTC_OK) memcpy(ctx->tls_ticket_key, keys, XTC_TLS_TICKET_KEY_LEN);
+    tls_key_wipe(keys, sizeof(keys));
+    return rc;
+}
+
+/* The "tls-keys" child (--tls-session-tickets): rotates the ticket key
+ * every tls_session_tickets seconds, as libxtc's xtc_tls.h asks (at least
+ * as often as a ticket's life), until the drain. DAVROS_TEST_TLS_ROTATE_MS
+ * sets a shorter period for tests, which must tell a rotated key from an
+ * expired ticket. */
+static void tls_keys_main(void *arg) {
+    ApiContext *ctx = (ApiContext *)arg;
+    int64_t period = (int64_t)ctx->server_config.tls_session_tickets * 1000000000LL;
+    const char *t = getenv("DAVROS_TEST_TLS_ROTATE_MS");
+    if (t && atoi(t) > 0) period = (int64_t)atoi(t) * 1000000LL;
+    for (;;) {
+        void *msg = NULL;
+        size_t sz = 0;
+        int rc = xtc_recv(&msg, &sz, period);
+        int stop = rc == XTC_OK && xtc_app_is_shutdown_msg(msg, sz);
+        if (rc == XTC_OK) xtc_free(msg);
+        if (stop || (rc != XTC_OK && rc != XTC_E_AGAIN)) return;
+        if (rc != XTC_E_AGAIN) continue;
+        rc = tls_ticket_key_new(ctx, 1);
+        if (rc == XTC_OK)
+            DLOG_DEBUG("[TLS] ticket key rotated");
+        else
+            DLOG_WARN("[TLS] cannot rotate the ticket key ({}); the current one stays in use",
+                      xtc_strerror(rc));
+    }
+}
+
 /* The "services" child: a nested supervisor (xtc_sup_child_main) whose
  * children are the update server (when the server has one) and the config
  * writer, each an xtc_svr as the child itself (xtc_svr_child_main), named
@@ -4798,8 +4851,8 @@ static int app_prepare(ApiContext *ctx) {
      * supervisor names every incarnation of the engine and the listener in
      * the app registry (reg_name) and drops the name when it dies; the
      * app's own reaper drops the names procs put with XTC_REG_MONITOR. */
-    /* engine, listener, models keeper, services, kvstore */
-    xtc_child_spec_t kids[5 + DAVROS_ENGINES_MAX];
+    /* engine, listener, models keeper, services, kvstore, tls-keys */
+    xtc_child_spec_t kids[6 + DAVROS_ENGINES_MAX];
     for (int i = 0; i < (int)(sizeof(kids) / sizeof(kids[0])); i++) kids[i] = (xtc_child_spec_t)XTC_CHILD_SPEC_INIT;
     int n_kids = 2;
     kids[KID_ENGINE].name = kids[KID_ENGINE].reg_name = "engine";
@@ -4863,6 +4916,14 @@ static int app_prepare(ApiContext *ctx) {
             kids[n_kids].name = kids[n_kids].reg_name = "kvstore";
             kids[n_kids].fn = xtc_svr_child_main;
             kids[n_kids].arg = &ctx->kv_store.child;
+            kids[n_kids].policy = XTC_RESTART_TRANSIENT;
+            kids[n_kids].sched_class = ctx->cls_background;
+            n_kids++;
+        }
+        if (ctx->tls_rotate) {
+            kids[n_kids].name = kids[n_kids].reg_name = "tls-keys";
+            kids[n_kids].fn = tls_keys_main;
+            kids[n_kids].arg = ctx;
             kids[n_kids].policy = XTC_RESTART_TRANSIENT;
             kids[n_kids].sched_class = ctx->cls_background;
             n_kids++;
@@ -4940,6 +5001,8 @@ static TernaryError admission_check(const ApiContext *ctx);
 static void tls_ctx_free(ApiContext *ctx) {
     xtc_tls_ctx_destroy(ctx->tls);
     ctx->tls = NULL;
+    tls_key_wipe(ctx->tls_ticket_key, sizeof(ctx->tls_ticket_key));
+    ctx->tls_rotate = 0;
 }
 
 /* Everything before the app: the socket, the gate, caches, the engine's
@@ -5303,8 +5366,8 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
         topts.min_version = XTC_TLS_VER_12;
         topts.alpn_protos = "\x08http/1.1";
         /* --tls-session-tickets: TLS 1.3 resumes by ticket, 1.2 also by the
-         * server's session-ID cache. libxtc makes the ticket key per
-         * process when none is loaded. */
+         * server's session-ID cache. The ticket key is ours, so the
+         * tls-keys child can rotate it (tls_keys_main). */
         topts.session_tickets = ctx->server_config.tls_session_tickets;
         topts.session_cache_size = ctx->server_config.tls_session_tickets > 0
                                        ? DAVROS_TLS_SESSION_CACHE : 0;
@@ -5316,6 +5379,20 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
             ctx->tls = NULL;
             (void)xtc_res_attach_net(NULL);
             return TN_ERR_INVALID_ARGS;
+        }
+        if (topts.session_tickets > 0) {
+            trc = tls_ticket_key_new(ctx, 0);
+            ctx->tls_rotate = trc == XTC_OK;
+            if (trc == XTC_E_NOSYS) {
+                DLOG_WARN("[TLS] this TLS library keeps its own ticket key: it is not rotated, "
+                          "and a restart is the way to change it");
+            } else if (trc != XTC_OK) {
+                fprintf(stderr, "Error: --tls-session-tickets: cannot make a ticket key (%s)\n",
+                        xtc_strerror(trc));
+                tls_ctx_free(ctx);
+                (void)xtc_res_attach_net(NULL);
+                return TN_ERR_INVALID_ARGS;
+            }
         }
     }
 

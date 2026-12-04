@@ -467,9 +467,12 @@ is only waiting for its next request is closed to make room for a new client. Wi
 (TLS 1.2+) on the same port instead of HTTP; the handshake has the same `--client-timeout`, and
 a plain-HTTP client on that port is closed without an answer. `--tls-session-tickets 3600` lets a
 client that reconnects within the hour resume its TLS session (a TLS 1.3 ticket, or the TLS 1.2
-session cache) instead of a full handshake; it is off by default, and the ticket key is the
-process's own, made at start and kept for the life of the process (it is not rotated), so a
-restart ends every session and is the way to change the key. The server listens on 127.0.0.1
+session cache) instead of a full handshake; it is off by default. The ticket key is the process's
+own and changes every 3600 s (the same number): new tickets use the new key, and the one before
+is kept for decryption one period more, so every ticket resumes for its full life and a key
+learned from the process opens at most two periods' sessions. A restart ends every session.
+Built against LibreSSL or BoringSSL, which keep their own key, davros says at start that the key
+is not rotated. The server listens on 127.0.0.1
 by default. `--host ADDR` binds another address: an IPv4 or IPv6 address (`::1`, `[::]`,
 `0.0.0.0`, a LAN address) or a name. An address other machines can reach needs `--api-key`:
 without one the server refuses to start, because every route but `/health`, `/ready` and `/load`

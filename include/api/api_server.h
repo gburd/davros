@@ -49,6 +49,7 @@
 #include <xtc_res.h>
 #include <xtc_stats.h>
 #include <xtc_sync.h>
+#include <xtc_tls.h>
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -124,6 +125,11 @@ typedef struct {
     /* Server state (filled by api_server_start) */
     int   server_fd;            /* listening socket fd, -1 when stopped */
     struct xtc_tls_ctx *tls;    /* --tls-cert: every connection is TLS; NULL = plain HTTP */
+    /* --tls-session-tickets: the current ticket key (secret; the tls-keys
+     * child rotates it, tls_ctx_free wipes it). tls_rotate: it is ours to
+     * rotate (0 where the TLS library keeps its own key). */
+    unsigned char tls_ticket_key[XTC_TLS_TICKET_KEY_LEN];
+    int   tls_rotate;
     struct xtc_app *app;        /* the server's xtc_app (on app_thread) */
     pthread_t app_thread;
     pthread_t owner_thread;     /* called api_server_start; woken if the app fails */

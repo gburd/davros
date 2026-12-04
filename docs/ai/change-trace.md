@@ -1,8 +1,23 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-03. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-04. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-04: the TLS ticket key rotates (wip/w8-xtc8d, row 2-29)
+
+- What: with `--tls-session-tickets <s>`, server_setup loads a random ticket key
+  (`tn_os_random`, `xtc_tls_ctx_set_ticket_keys`) and a "tls-keys" child of the app replaces it
+  every `<s>` seconds, keeping the outgoing key second for decryption only. The current key
+  lives in `ApiContext.tls_ticket_key`; tls_ctx_free zeroes it.
+- Why: libxtc's xtc_tls.h says the key must be rotated at least as often as a ticket's life
+  (review w8-xtc8c-1, finding 5). With one key for the process's life, a key learned from it
+  opens every ticketed session since start; now at most two periods'.
+- Caveat: the pair is OpenSSL 3 only; LibreSSL and BoringSSL return XTC_E_NOSYS, so there the
+  library's own key stays and a start-up warning says it is not rotated.
+- Test: e2e_tls with `DAVROS_TEST_TLS_ROTATE_MS=3000`, counting rotations in the debug log: a
+  ticket from the previous period resumes (1.3 and 1.2), one from two periods back does not.
+  Loading one key (no previous) fails the first check.
 
 ### 2026-12-04: matmul_kq_cm's per-element epilogue (wip/w8-vk8-kqcm3, row 5-122 part 2)
 

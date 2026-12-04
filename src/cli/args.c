@@ -401,8 +401,8 @@ void print_usage(const char *prog_name) {
     printf("  --tls-session-tickets <s> Let an HTTPS client that reconnects resume its TLS\n");
     printf("                      session for this many seconds instead of a full handshake\n");
     printf("                      (TLS 1.3 tickets; a session cache for TLS 1.2). Default 0:\n");
-    printf("                      off. The ticket key is this process's own, made at start\n");
-    printf("                      and never rotated: restart the server to change it.\n");
+    printf("                      off. The ticket key is this process's own and changes every\n");
+    printf("                      <s> seconds; a ticket under the one before still resumes.\n");
     printf("  --kv-disk-dir <dir> Keep prompt KV checkpoints in DIR, one file each, so a\n");
     printf("                      restarted server (or another one on the same DIR)\n");
     printf("                      skips re-reading prompts it has seen (default: off)\n");
