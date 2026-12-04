@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-04. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-04: CUDA's GEMM kernel per weight no longer follows its F16 copy (wip/w8-cu8d, 5-125)
+
+- What: `kq_rows` (cu_model.c) ignores a weight's F16 copy; each device's cu_kq_gemm limit is set
+  once at open (`kq_rows_limit`: 32 rows, `DAVROS_CU_KQ_ROWS`), steps past it run cuBLAS on F16
+  values from the copy or wtmp. test_cu_model part 19 (copies vs none, same
+  bits at 8/16/24/32 rows). test_enc_device's f16 tolerance 1e-2 -> 2e-2, justified in its header.
+- Why: since 5-41 the copies (half the free memory at create) chose the kernel, so output bits
+  depended on what held the GPU's memory at load; two_parts failed on the 8 GB RTX. The encoder
+  failure is f16 input rounding (CPU with f16 inputs alone: 6.8e-3), not a device error.
+- Measured: T4 with every copy, Q4_K_M 8/16/24/32 rows +4.6/+4.2/+21.3/+23.8%, Q8_0 24/32
+  +15.7/+17.9%; without copies unchanged. A 16-row limit on sm_75 (not taken) would cost weights
+  without a copy +53% to +78% at 24/32 rows. Row 5-128: a Turing tile for 24-32 rows.
+
 ### 2026-12-03: routed experts on tensor cores for prefill on CUDA (wip/w8-cu8, ROADMAP 5.4, 5-123)
 
 - What: `cu_moe_gemm` runs a MoE layer's gate, up and down for steps past CU_GEMV_MAX_ROWS rows
@@ -86,6 +99,7 @@
 - Test: e2e_tls with `DAVROS_TEST_TLS_ROTATE_MS=3000`, counting rotations in the debug log: a
   ticket from the previous period resumes (1.3 and 1.2), one from two periods back does not.
   Loading one key (no previous) fails the first check.
+
 
 ### 2026-12-04: matmul_kq_cm's per-element epilogue (wip/w8-vk8-kqcm3, row 5-122 part 2)
 
