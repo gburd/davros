@@ -3,7 +3,17 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-12-03.
+> Last updated: 2026-12-04.
+
+### 2026-12-04 — A gate script gave each GPU e2e its own port and took another worker's (w8-vk8)
+
+- **Ports next to yours are someone else's.** vk8's arnold gate ran e2e_gpu_split, e2e_gpu_spec
+  and e2e_multi_gpu on E2E_PORT, E2E_PORT + 1 and E2E_PORT + 2 (8804, 8805, 8806), so its
+  multi-GPU servers listened on w8-place's 8806 while w8-place's own runs used arnold. A port
+  collision earlier cost batch2 two c7i runs and a false hang report.
+- **Rule:** a worker's scripts use its own E2E_PORT and nothing derived from it; scripts that
+  run in turn share it, and an ad-hoc server takes 8823 (or the worker's own range). A gate
+  script refuses a port argument that is not its stream's.
 
 ### 2026-12-03 — A rebase that kept both sides of a conflict dropped a closing brace (w8-vk8)
 
