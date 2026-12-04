@@ -217,7 +217,8 @@ if [ -n "$ref" ] && start_server --device "$DEV" --n-cpu-moe 0 --placement singl
     pl=$(placement)
     pb=$(batch)
     stop_server
-    if [ "$pl" = "0 $n_layers" ] && ! grep -q "MoE split" "$TMP/server.log" && [ "$pb" = 256 ]; then
+    # The GPU's default step (DAVROS_PARALLEL_BATCH_GPU_DEFAULT, server_config.h).
+    if [ "$pl" = "0 $n_layers" ] && ! grep -q "MoE split" "$TMP/server.log" && [ "$pb" = 512 ]; then
         pass "--n-cpu-moe 0: no split (moe_cpu_layers 0, the GPU's $pb-row steps)"
     else
         fail "--n-cpu-moe 0: placement '$pl', batch '$pb'," \
