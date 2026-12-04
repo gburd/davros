@@ -163,6 +163,7 @@ static tn_task_fn gt_gemv_task(int bf16) {
 #elif TN_HAS_NEON
     if (tn_vec_dot == vec_dot) return bf16 ? tn_gemv_tiled_bf16_neon : tn_gemv_tiled_f16_neon;
 #endif
+    (void)bf16;   /* no AVX2 or NEON kernels in this build */
     return NULL;
 }
 

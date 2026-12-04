@@ -342,9 +342,10 @@ static void iq4xs_row_multi(const uint8_t *row, const TnQ8KActBlock *acts, size_
                             int nt, float *out, size_t out_stride) {
     float dot[IQ4XS_MT] = { 0.0f, 0.0f, 0.0f, 0.0f };
     for (int b = 0; b < nb; b++) {
-        const uint8_t *blk = row + (size_t)b * TN_IQ4XS_BYTES, *qs = blk + 8;
+        const uint8_t *blk = row + (size_t)b * TN_IQ4XS_BYTES;
         int32_t isum[IQ4XS_MT] = { 0, 0, 0, 0 };
 #if TN_HAS_AVX2
+        const uint8_t *qs = blk + 8;
         const __m128i tab = _mm_loadu_si128((const __m128i *)kq_iq4nl), m4 = _mm_set1_epi8(0x0F);
         __m256i acc[IQ4XS_MT];
         for (int t = 0; t < nt; t++) acc[t] = _mm256_setzero_si256();
@@ -364,6 +365,7 @@ static void iq4xs_row_multi(const uint8_t *row, const TnQ8KActBlock *acts, size_
         }
         for (int t = 0; t < nt; t++) isum[t] = kq_hsum_i32(acc[t]);
 #elif TN_HAS_NEON
+        const uint8_t *qs = blk + 8;
         const int8x16_t tab = vld1q_s8(kq_iq4nl);
         const uint8x16_t m4 = vdupq_n_u8(0x0F);
         int32x4_t acc[IQ4XS_MT];
