@@ -61,6 +61,7 @@ start() {
         sleep 0.5
     done
     fail "server on $port did not start"
+    stop "$SPID"   # a slow start would hold the port for the next server
     return 1
 }
 stop() {

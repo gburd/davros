@@ -32,7 +32,9 @@ start_server() {
         curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
         sleep 0.5
     done
-    fail "server did not start"; return 1
+    fail "server did not start"
+    kill -TERM "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+    return 1
 }
 
 body() { printf '{"messages":[{"role":"user","content":"%s"}],"max_tokens":%s,"temperature":0%s}' "$1" "$2" "${3:-}"; }
@@ -130,7 +132,9 @@ start_server_upd() {
         curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
         sleep 0.5
     done
-    fail "server did not start"; return 1
+    fail "server did not start"
+    kill -TERM "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+    return 1
 }
 start_server_upd || exit 1
 t=$(curl -s -o "$TMP/u.json" -w '%{time_total}' "http://127.0.0.1:$PORT/v1/update")

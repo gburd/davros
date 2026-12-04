@@ -36,7 +36,9 @@ start_server() {
         kill -0 "$SERVER_PID" 2>/dev/null || break
         sleep 0.5
     done
-    fail "server did not start ($*)"; tail -3 "$TMP/server.log"; return 1
+    fail "server did not start ($*)"; tail -3 "$TMP/server.log"
+    stop_server   # a slow start would hold the port for the next server
+    return 1
 }
 stop_server() { kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=; }
 

@@ -68,7 +68,7 @@ start_server() {   # extra args...
         kill -0 "$SERVER_PID" 2>/dev/null || break
         sleep 0.5
     done
-    SERVER_PID=
+    stop_server   # a slow start would hold the port for the next server
     return 1
 }
 

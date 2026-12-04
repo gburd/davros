@@ -69,6 +69,7 @@ start_server() {   # extra args...
         sleep 0.5
     done
     fail "server never became ready: $(tail -3 "$TMP/server.log")"
+    stop_server   # a slow start would hold the port for the next server
     return 1
 }
 

@@ -52,6 +52,7 @@ start_server() {   # model; 0 when /health answers
         kill -0 "$SERVER_PID" 2>/dev/null || break
         sleep 0.5
     done
+    stop_server   # a slow start would hold the port for the next server
     return 1
 }
 chat() {   # -> reasoning (a thinking model's, e.g. Qwen3) and assistant content

@@ -65,6 +65,7 @@ start_worker() {
         grep -q 'serving layers' "$TMP/worker.log" && return 0
         sleep 0.25
     done
+    kill_worker   # a slow start would hold the port for the next worker
     return 1
 }
 kill_worker() { kill -9 "$WORKER_PID" 2>/dev/null; wait "$WORKER_PID" 2>/dev/null; WORKER_PID=; }

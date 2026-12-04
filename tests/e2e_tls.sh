@@ -48,6 +48,8 @@ start_server() {
         kill -0 "$SERVER_PID" 2>/dev/null || return 1
         sleep 0.5
     done
+    # A slow start would hold the port for the next server.
+    kill -TERM "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
     return 1
 }
 

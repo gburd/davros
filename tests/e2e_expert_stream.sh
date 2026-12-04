@@ -68,6 +68,7 @@ serve() {
         curl -sf "$URL/health" > /dev/null 2>&1 && return 0
         sleep 0.2
     done
+    stop   # a slow start would hold the port for the next server
     return 1
 }
 stop() { kill "$SPID" 2>/dev/null; wait "$SPID" 2>/dev/null; SPID=""; }

@@ -92,6 +92,7 @@ start() {
         fi
         sleep 0.5
     done
+    stop   # a slow start would hold the port for the next server
     return 1
 }
 stop() { kill "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=; }
