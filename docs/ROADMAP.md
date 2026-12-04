@@ -77,8 +77,10 @@ threads it is level with llama.cpp on Qwen2.5-1.5B Q4_K_M (107 against 109; it w
 0.85x on SmolLM2-1.7B Q8_0 (121 against 143). Results are unchanged bit for bit. Decode after a
 512-token prompt is level with or ahead of llama.cpp on both hosts (Xeon Q8_0 57.9 against 54.9,
 Q4_K_M 72.2 against 60.3; X1C 14.9 against 14.3, 25.4 against 25.6). At a short context the
-Xeon's Q8_0 decode still trails, 60.7 against 73.5, because llama.cpp reads weights repacked for
-AMX/VNNI. On the 258V the prompt gap (Q4_K_M 147 against 202) was not re-measured. See
+Xeon's Q8_0 decode trailed, 60.7 against 73.5, because llama.cpp reads weights repacked for
+AMX/VNNI; since 2026-12-04 davros repacks Q8_0 projections into a 16-row form on AVX-512 VNNI
+hosts when the copy does not shrink the KV context (8 threads on a c7i: tg128 34.85 to 45.65
+tok/s, llama-bench 43.17). On the 258V the prompt gap (Q4_K_M 147 against 202) was not re-measured. See
 [cpu-prefill-2026-11-29](reports/cpu-prefill-2026-11-29.md). No comparison has run against ds4: its smallest model holds 42 GiB resident
 (Qwen3.8 Q2), and none of the hosts used so far had both that memory and a backend ds4 runs on.
 
@@ -154,8 +156,8 @@ report §2.1) or plan item that adds it.
 | Vision-language (Qwen2.5/3-VL, Gemma 3, Pixtral, LLaVA via `mmproj`) | only the old vision path, which has to be rewritten | B21 |
 | Whisper and audio models | no | B22 |
 | NVFP4 checkpoints; FP8 and 4-bit kernels (FP8 loads as F16, AWQ/GPTQ as Q4_0/Q5_0/Q8_0); AWQ/GPTQ MoE experts | no (Hugging Face directories, FP8, AWQ and GPTQ load since 2026-11-30) | 5.10 |
-| GGUF quants without a fused kernel (IQ* except IQ2_XXS) | load as F32 copies (4–8× the memory); BF16 stays BF16 since 2026-11-30 (DeepSeek-V2 attention still widens it); Q4_0, Q4_1, Q5_K, Q3_K and Q2_K run natively since 2026-11-21 (Qwen2.5-0.5B Q4_0 on floki 38 → 134 tok/s) | B23 |
-| ARM | NEON dotprod kernels for every legacy and k-quant since 2026-11-21 (wixa Qwen2.5-0.5B Q4_0 11 → 63 tok/s) | i8mm/SVE |
+| GGUF quants without a fused kernel (IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_M; IQ4_XS, IQ4_NL, IQ1_S experts and TQ1_0 have native kernels since 2026-12-04) | load as F32 copies (4–8× the memory); BF16 stays BF16 since 2026-11-30 (DeepSeek-V2 attention still widens it); Q4_0, Q4_1, Q5_K, Q3_K and Q2_K run natively since 2026-11-21 (Qwen2.5-0.5B Q4_0 on floki 38 → 134 tok/s) | B23 |
+| ARM | NEON dotprod kernels for every legacy and k-quant since 2026-11-21 (wixa Qwen2.5-0.5B Q4_0 11 → 63 tok/s); i8mm prompt tiles for Q8_0, Q4_0 and Q5_0 since 2026-12-04, checked at run time; clang builds take `-mcpu=native` | SVE |
 | On the GPU: shared-expert MoE (DeepSeek), MLA, Qwen3.5, Mamba, IQ quants, the 2026-11-20 families (Gemma, Phi, GPT-OSS) | refused by `vk_model_supported` (dense F32/F16/Q8_0/Q4_K/Q6_K, and Q4_0/Q4_1/Q5_x/Q3_K/Q2_K converted to Q8_0 at upload; Qwen3 and routed-expert MoE run) | 5.2 |
 
 ds4 runs four families in seven fixed shapes, all MoE models with 42 GiB or more of resident
@@ -1254,7 +1256,8 @@ and a placement planner decides which device runs which layers and which rows.
     (per-sequence key tiles, rerank too). On a Cortex-X1C (4 threads) gte-reranker F16 on 64
     documents 23.9 to 4.07 s (llama.cpp 4.40), bge-small F16 16 inputs 0.34 to 0.17 s (llama.cpp
     0.20). Open: blocking over n for rows wider than 8192 (286 GFLOP/s at n = 28672 against 600 at
-    8192 on 16 Xeon threads).)
+    8192 on 16 Xeon threads).) (**2026-12-04**: column panels for wide rows, 293 to 526 GFLOP/s at
+    2048 tokens x 28672 on 16 c7i threads, bits unchanged.)
     (**2026-12-03**, w8-batch2: concurrent `/v1/embeddings` and `/v1/rerank` requests to an
     encoder share encoder passes, each reply bit-identical to the request alone; bge-small F32 on
     8 c7i threads, one input a request: c4 144-155 to 156-167 inputs/s, p50 15.6-15.9 to
