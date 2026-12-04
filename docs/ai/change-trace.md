@@ -148,6 +148,35 @@
   --placement single); e2e_embeddings with E2E_DEVICE runs its device cases under --placement
   single and checks auto's reported placement.
 
+### 2026-12-04: --isolate-engine overlaps the CPU with the device (wip/w8-xtc8e, row 2-19 part A)
+
+- What: px_begin (backend/isolate.c) sends ISO_BEGIN without waiting for the reply and returns
+  a dup of the part's step fence, a pipe the parent makes at part create (both ends, close-on-
+  exec, nothing passed to the child). The relay routes ISO_BEGIN replies to their part (by
+  handle and seq) and writes the pipe; on a child death it marks every part with a step out and
+  writes theirs. px_end takes the reply (or waits on the pipe up to --step-timeout plus slack)
+  and checks rc and rows as px_begin used to. The engine's fence path does the rest: its waiter
+  proc parks on the pipe, and the device thread plans the next step meanwhile.
+- Why: the step ran inside px_begin, so the device thread was blocked for the whole GPU step
+  under the flag; that was the 5-9% serving cost the CHANGELOG quotes.
+- Watchdog: unchanged. check_hang arms on a pending fence from the device job's start
+  (fence_since), so a step stays covered until its fence fires; a dying child's fence fires
+  from the relay. engine.c is untouched and the DST (isolate.c stubbed out) needs no new case.
+- Seqs: a step's reply matches its part's step_seq, and 0 means no step, so request seqs skip
+  0 at the 32-bit wrap (iso_next_seq). A dying relay marks the step it fails by its seq
+  (step_dead), so a mark it stores late cannot fail the next child's step.
+- Without fence waits (libxtc --with-accel=no, macOS by default) the engine's fence wait has no
+  limit, so px_begin returns no fence there and px_end waits for the reply within
+  --step-timeout plus slack, as master's px_begin did; the start line says which applies.
+- Test: e2e_isolate_engine checks that a device process's steps end on their fence (/metrics
+  davros_gpu_fence_waits_total > 0; skipped where the start line says there are no fence
+  waits); master's isolate.c fails it. A request across the seq wrap
+  (DAVROS_TEST_ISOLATE_SEQ_FROM) is served with no restart. Every fault case unchanged.
+- Not this row: on arnold's UHD 630 (Vulkan, load 15-19) the fault cases flake alike on master
+  and the branch (x20: child-drop 4/4, child-bad-rows 3/4, child-hang 2/0 failures, master /
+  branch): a request submitted while the device process restarts times the new child's start
+  against --step-timeout, and the watchdog kills the fresh child.
+
 ### 2026-12-04: kTLS for --tls-cert connections (wip/w8-api8c, ROADMAP 3.19, row 3-32)
 
 - What: `conn_tls_accept()` (api/conn_io.c) calls `xtc_tls_enable_ktls()` before the handshake.
@@ -344,6 +373,7 @@
 - Affected: include/backend/enc_blocks.h, src/gpu/vk_encoder.c, src/gpu/shaders/enc_attn.comp,
   src/cuda/cu_encoder.c, src/cuda/cu_kernels.cu, include/cuda/cu_kernels.h,
   tests/test_enc_device.c.
+
 ### 2026-12-04: --expert-hotlist, a routing profile preloads the expert cache (wip/w8-xtc8d, row 5-57)
 
 - What: `--expert-hotlist <file>` with `--expert-stream`. A missing file: the cache counts every

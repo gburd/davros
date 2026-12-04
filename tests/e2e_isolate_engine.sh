@@ -76,6 +76,7 @@ if [ "$DEV" != cpu-isolated ]; then
 fi
 
 ISO=--isolate-engine   # start_server's mode; empty: the device in this process
+FENCE_CHECKED=         # set once the fence-path check ran (one_fault child-abort)
 start_server() {  # start_server <fault> [extra flags]
     local fault=$1; shift
     # --isolate-engine implies --placement single, so the device process runs
@@ -178,6 +179,21 @@ one_fault() {  # one_fault <fault> <log pattern> [extra flags]
     [ "$(cat "$TMP/b.code")" = 200 ] && grep -q Paris "$TMP/b.json" \
         && pass "$f: the queued request was served after the restart" \
         || fail "$f: queued request: code '$(cat "$TMP/b.code")' $(head -c 200 "$TMP/b.json")"
+    # The device process's steps end on their fence (2-19: the engine waits
+    # for it on its waiter proc, the device thread free meanwhile), where
+    # the platform's libxtc has fence waits; the start line says which.
+    local fw; fw=$(curl -s "http://127.0.0.1:$PORT/metrics" |
+        awk '$1 == "davros_gpu_fence_waits_total" { print $2 }')
+    if [ "$f" = child-abort ] && [ -z "$FENCE_CHECKED" ]; then
+        FENCE_CHECKED=1
+        if grep -q 'no fence waits: the device thread waits for each step' "$TMP/server.log"; then
+            echo "  (skipped: the fence check: this libxtc has no fence waits)"
+        else
+            [ "${fw:-0}" -gt 0 ] \
+                && pass "$f: the device process's steps end on their fence ($fw fence waits)" \
+                || fail "$f: davros_gpu_fence_waits_total ${fw:-none}: steps finished inside begin"
+        fi
+    fi
     if [ -n "$kt" ]; then
         ktrace -c -p "$spid"
         local calls; calls=$(kdump -f "$kt" | grep -E 'CALL +shm_(open2|unlink)')
@@ -326,6 +342,17 @@ print(c["model"]["context_length"], c["runtime"]["kv_type"], c["features"]["devi
 }
 kv_run default
 kv_run i8 --kv-type i8
+# The request seq crosses its 32-bit wrap (DAVROS_TEST_ISOLATE_SEQ_FROM puts
+# it just below): seq 0 means no step in flight, so a step that drew it
+# would hang until --step-timeout (5 s here) restarted the device process.
+DAVROS_TEST_ISOLATE_SEQ_FROM=0xfffffff0 start_server none --step-timeout 5 ||
+    fail "seq wrap: server did not start"
+chat 'What is the capital of France?' 32 "$TMP/wrap"
+r=$(restarts)
+[ "$(cat "$TMP/wrap.code")" = 200 ] && grep -q Paris "$TMP/wrap.json" && [ "$r" = 0 ] \
+    && pass "seq wrap: a request across the request seq's wrap is served, no restart" \
+    || fail "seq wrap: code $(cat "$TMP/wrap.code"), restarts '$r'"
+stop_server "seq wrap"
 d=$(cat "$TMP/kv-default.gb"); q=$(cat "$TMP/kv-i8.gb")
 if [ -n "$d" ] && [ -n "$q" ] && awk -v d="$d" -v q="$q" 'BEGIN { exit !(q < d) }'; then
     pass "kv: --kv-type i8 shrinks the device process's part ($d -> $q GB)"

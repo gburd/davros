@@ -7,8 +7,12 @@
  * which hands it to the caller waiting on an xtc_notify. One request is in
  * flight at a time (a mutex), so the reply needs no id beyond a sequence
  * number that tells a stale reply (from a child that died) from the
- * current one. A frame starts with IsoHdr; strings and small arrays follow
- * it. A step's rows and outputs go through the part's shared mapping:
+ * current one. A step is the exception: its ISO_BEGIN is sent without
+ * waiting, and the relay hands its reply to the part and makes the part's
+ * step fence (a pipe in the parent) readable, so the engine's device
+ * thread is free while the device runs (2-19). A frame starts with IsoHdr;
+ * strings and small arrays follow it. A step's rows and outputs go
+ * through the part's shared mapping:
  *
  *   [in]  tokens [max_rows] int, x [max_rows][dim] float, pos, slot
  *         [max_rows] int, want [max_rows] byte
@@ -49,6 +53,7 @@
 #include "runtime/xtc_rt.h"
 
 #include <xtc.h>
+#include <xtc_accel.h>
 #include <xtc_app.h>
 #include <xtc_inject.h>
 #include <xtc_loop.h>
@@ -71,6 +76,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -451,10 +457,6 @@ static void child_test_fault(int marked) {
         for (;;) (void)xtc_thrd_sleep_ns(1000LL * 1000 * 1000);
 }
 
-/* One step on part h: the rows are in the part's mapping; the child waits
- * for its fence itself (no fd crosses the channel: libxtc gap G2) and
- * copies the output into the mapping. Returns 0 with the output's rows in
- * *out_rows, or -1. */
 /* A step of part h failed: -1 for the parent (a step error, the 500), or,
  * when the part's device is lost (DvBackendOps.device_lost, 5-132), the
  * child ends here, so the relay starts a new one on a fresh device and the
@@ -466,6 +468,10 @@ static int child_step_failed(IsoChild *c, int h) {
     _exit(70);
 }
 
+/* One step on part h: the rows are in the part's mapping; the child waits
+ * for its device's fence itself and copies the output into the mapping
+ * (the parent waits on the part's own step fence, made readable when this
+ * reply arrives). Returns 0 with the output's rows in *out_rows, or -1. */
 static int child_step(IsoChild *c, const IsoHdr *req, int64_t *out_rows) {
     int h = req->handle;
     if (h < 0 || h >= ISO_MAX_PARTS || !c->part[h]) return -1;
@@ -744,7 +750,19 @@ struct DvPart {
     int          out_rows;
     int         *same_rows;      /* [max_rows + 1]: the child's same_kernel_rows, clamped */
     int          gen;            /* the child it lives on (g_iso.gen) */
-    int          failed;         /* the begun step failed */
+    /* The step in flight (CPU/GPU overlap, 2-19): px_begin sends ISO_BEGIN
+     * and returns a dup of done_fd[0] as the step's fence; the relay puts
+     * the child's reply in `done` and writes done_fd[1], as it also does
+     * when the child dies with the step out. px_end takes the reply. A pipe
+     * (both ends in the parent, close-on-exec) works on every POSIX host
+     * libxtc's xproc runs on. */
+    int          done_fd[2];
+    int          fence_ok;       /* done_fd is open */
+    atomic_uint  step_seq;       /* the ISO_BEGIN in flight's seq; 0: none */
+    atomic_uintptr_t done;       /* IsoReply *: its reply, taken by px_end */
+    atomic_uint  step_dead;      /* the seq of a step the child died with out; 0: none */
+    int64_t      step_t0;        /* when it was sent (busy time) */
+    int          want_rows;      /* the rows its reply must carry */
 };
 
 /* A reply as the relay hands it over: the frame and its length. */
@@ -761,6 +779,16 @@ typedef struct {
     atomic_uintptr_t reply;       /* IsoReply *: the latest reply, taken by the caller */
     atomic_int      dead;         /* the child died with the request out */
 } IsoCall;
+
+/* The next request seq. Never 0: a part's step_seq of 0 means no step in
+ * flight, and relay_deliver hands a reply with seq 0 to no one. */
+static unsigned iso_next_seq(atomic_uint *seq) {
+    unsigned s;
+    do {
+        s = atomic_fetch_add(seq, 1) + 1;
+    } while (s == 0);
+    return s;
+}
 
 static atomic_int g_iso_fault_armed;   /* a marked request's step runs the test fault */
 
@@ -846,7 +874,7 @@ static void *iso_call(IsoHdr *h, const void *payload, size_t n, int fd, int64_t 
     if (child) {
         /* The relay takes call.mu before it destroys the child, so the
          * handle stays valid while this holds the mutex. */
-        h->seq = atomic_fetch_add(&c->seq, 1) + 1;
+        h->seq = iso_next_seq(&c->seq);
         char buf[sizeof(IsoHdr) + sizeof(IsoPartReq) + 64];
         size_t len = iso_frame(buf, sizeof(buf), h, payload, n);
         const int sent = fd >= 0 ? xtc_xproc_send_fd(child, buf, len, fd)
@@ -871,6 +899,37 @@ static void *iso_call(IsoHdr *h, const void *payload, size_t n, int fd, int64_t 
     }
     pthread_mutex_unlock(&c->mu);
     return r;
+}
+
+/* Sends request h without waiting for its reply (an ISO_BEGIN: the relay
+ * hands the reply to the part). Sets h->seq before the send, through
+ * *seq_out, so a reply that comes back at once finds it. Returns 0, or -1
+ * when no child runs (none came up within ISO_START_WAIT_NS) or the send
+ * failed. */
+static int iso_send(IsoHdr *h, atomic_uint *seq_out) {
+    IsoCall *c = &g_iso.call;
+    int64_t up_end = xtc_clock_mono() + ISO_START_WAIT_NS;
+    while (!atomic_load(&g_iso.child) && !atomic_load(&g_iso.down) &&
+           !atomic_load(&g_iso.stopping) && xtc_clock_mono() < up_end)
+        (void)xtc_notify_wait(g_iso.up, 100LL * 1000 * 1000);
+    /* call.mu keeps the handle alive across the send (the relay takes it
+     * before it destroys the child) and orders this frame's seq. The seq
+     * is published before the child is read: the relay clears the child
+     * before it marks the parts with a step out (step_dead), so a step
+     * sent to a child that is dying is always marked (both sides seq_cst). */
+    pthread_mutex_lock(&c->mu);
+    h->seq = iso_next_seq(&c->seq);
+    atomic_store(seq_out, h->seq);
+    xtc_xproc_t *child = (xtc_xproc_t *)atomic_load(&g_iso.child);
+    int rc = -1;
+    if (child) {
+        char buf[sizeof(IsoHdr) + 64];
+        size_t len = iso_frame(buf, sizeof(buf), h, NULL, 0);
+        rc = xtc_xproc_send(child, buf, len) == XTC_OK ? 0 : -1;
+    }
+    if (rc != 0) atomic_store(seq_out, 0u);
+    pthread_mutex_unlock(&c->mu);
+    return rc;
 }
 
 /* The reply's header into h; returns its rc, with the text in err. -1
@@ -906,12 +965,47 @@ static int iso_simple(uint32_t op, int handle, const int64_t *val, int n_val, Is
 
 /* ── The relay ───────────────────────────────────────────────────────── */
 
-/* Hands a reply to the caller waiting in iso_call. */
+/* Closes a part's step fence (both pipe ends). */
+static void part_fence_close(DvPart *p) {
+    if (!p->fence_ok) return;
+    p->fence_ok = 0;
+    close(p->done_fd[0]);
+    close(p->done_fd[1]);
+}
+
+/* Makes a part's step fence readable: one byte into its pipe (a second
+ * byte for one step is harmless: px_end drains it). Any thread. */
+static void part_step_signal(DvPart *p) {
+    const char b = 1;
+    if (p->fence_ok) {
+        ssize_t w;
+        do w = write(p->done_fd[1], &b, 1);
+        while (w < 0 && errno == EINTR);
+    }
+}
+
+/* Hands a reply to its part (a step's) or to the caller waiting in iso_call. */
 static void relay_deliver(const void *m, size_t n) {
     IsoReply *r = (IsoReply *)malloc(sizeof(IsoReply) + n);
     if (!r) return;
     r->n = n;
     memcpy(r->data, m, n);
+    /* A step's reply goes to its part (px_end takes it): the step's
+     * caller is not waiting in iso_call. */
+    IsoHdr h;
+    if (n >= sizeof(h)) {
+        memcpy(&h, m, sizeof(h));
+        if (h.op == ISO_BEGIN && h.handle >= 0 && h.handle < ISO_MAX_PARTS) {
+            DvPart *p = &g_iso.part[h.handle];
+            if (h.seq != 0 && atomic_load(&p->step_seq) == h.seq) {
+                free((void *)atomic_exchange(&p->done, (uintptr_t)r));
+                part_step_signal(p);
+            } else {
+                free(r);   /* a step whose part already gave up on it */
+            }
+            return;
+        }
+    }
     free((void *)atomic_exchange(&g_iso.call.reply, (uintptr_t)r));
     (void)xtc_notify_signal(g_iso.call.done);
 }
@@ -951,7 +1045,7 @@ static int relay_wait_hello(char *err, size_t cap) {
 static int relay_request(xtc_xproc_t *child, IsoHdr *h, const void *payload, size_t n, int fd,
                          char *err, size_t cap) {
     char buf[sizeof(IsoHdr) + sizeof(IsoPartReq) + 64];
-    h->seq = atomic_fetch_add(&g_iso.call.seq, 1) + 1;
+    h->seq = iso_next_seq(&g_iso.call.seq);
     size_t len = iso_frame(buf, sizeof(buf), h, payload, n);
     const int sent = fd >= 0 ? xtc_xproc_send_fd(child, buf, len, fd)
                              : xtc_xproc_send(child, buf, len);
@@ -1094,6 +1188,17 @@ static void relay_main(void *arg) {
         pthread_mutex_unlock(&g_iso.kill_mu);
         atomic_store(&g_iso.call.dead, 1);
         (void)xtc_notify_signal(g_iso.call.done);
+        /* A step in flight has no reply coming: its fence fires, and its
+         * end fails the step. The mark names the step (its seq), so a
+         * relay slow to get here cannot fail a later step that px_begin
+         * has meanwhile sent to the next child. */
+        for (int p = 0; p < ISO_MAX_PARTS; p++) {
+            const unsigned s = atomic_load(&g_iso.part[p].step_seq);
+            if (s) {
+                atomic_store(&g_iso.part[p].step_dead, s);
+                part_step_signal(&g_iso.part[p]);
+            }
+        }
         /* The death is announced (the step failed, the engine restarts) and
          * the relay has not let go of the child yet: the window in which
          * the restarted engine's next step arrives. A test may hold or
@@ -1282,12 +1387,23 @@ static DvPart *px_part_create(DvDevice *d, const Config *cfg, const TransformerW
     pthread_mutex_unlock(&g_iso.table_mu);
     p->handle = i;
     p->dev = d->handle;
+    if (pipe(p->done_fd) != 0) {
+        p->used = 0;
+        set_err(err, err_cap, "cannot create the step fence");
+        return NULL;
+    }
+    for (int k = 0; k < 2; k++) {
+        (void)fcntl(p->done_fd[k], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(p->done_fd[k], F_SETFL, fcntl(p->done_fd[k], F_GETFL) | O_NONBLOCK);
+    }
+    p->fence_ok = 1;
     IsoPartReq *pr = &p->req;
     *pr = (IsoPartReq){ spec->l0, spec->l1, spec->n_slots, spec->max_seq, spec->max_rows,
                         spec->mc != NULL, cfg->seq_len, cfg->rope_layout, 0 };
     size_t bytes = iso_shm_layout(&p->shm, spec->max_rows, cfg->dim, cfg->vocab_size);
     const int shm_fd = iso_shm_create(&p->shm, bytes);
     if (shm_fd < 0) {
+        part_fence_close(p);
         p->used = 0;
         set_err(err, err_cap, "cannot create the step buffers");
         return NULL;
@@ -1306,6 +1422,7 @@ static DvPart *px_part_create(DvDevice *d, const Config *cfg, const TransformerW
     }
     if (rc != 0) {
         iso_shm_free(&p->shm);
+        part_fence_close(p);
         p->used = 0;
         return NULL;
     }
@@ -1323,6 +1440,8 @@ static void px_part_free(DvPart *p) {
     pthread_mutex_unlock(&g_iso.table_mu);
     (void)iso_simple(ISO_PART_FREE, p->handle, NULL, 0, &h, NULL, 0);
     iso_shm_free(&p->shm);
+    free((void *)atomic_exchange(&p->done, (uintptr_t)0));
+    part_fence_close(p);
     free(p->same_rows);
     p->same_rows = NULL;
     pthread_mutex_lock(&g_iso.table_mu);
@@ -1360,15 +1479,31 @@ static void px_kill_failed_child(const char *why) {
     _exit(70);
 }
 
-/* Starts a step: the rows go into the part's mapping, the child runs the
- * step to its end (it waits for the device), and the output is in the
- * mapping when this returns. So begin returns with *fence_fd -1 ("already
- * finished"), and end only points at the output. */
+/* Whether the engine can park on a step's fence: libxtc built with accel
+ * support (xtc_accel_wait_fence is XTC_E_NOSYS otherwise), probed once as
+ * engine.c's fence_path does. */
+static int iso_fence_waits(void) {
+    static atomic_int waits = -1;
+    int w = atomic_load(&waits);
+    if (w < 0) {
+        w = xtc_accel_wait_fence(-1, 0) != XTC_E_NOSYS;
+        atomic_store(&waits, w);
+    }
+    return w;
+}
+
+/* Starts a step: the rows go into the part's mapping and ISO_BEGIN goes to
+ * the child, which runs the step to its end and copies the output into the
+ * mapping. begin returns at once with *fence_fd a dup of the part's step
+ * fence, which the relay makes readable when the child's reply arrives or
+ * the child dies, so the caller's device thread is free while the device
+ * runs (2-19). end takes the reply. The engine's hang watchdog covers the
+ * step from the device job's start until the fence fires (fence_since). */
 static int px_begin(DvPart *p, const DvStep *s, int *fence_fd) {
     *fence_fd = -1;
-    p->failed = 1;
     if (!s || s->n < 1 || s->n > p->req.max_rows) return -1;
     if (!s->tokens && !s->x) return -1;
+    if (atomic_load(&p->step_seq)) return -1;   /* one step in flight: end comes first */
     int n = s->n;
     IsoShm *m = &p->shm;
     pthread_mutex_lock(&g_iso.shm_mu);
@@ -1385,6 +1520,21 @@ static int px_begin(DvPart *p, const DvStep *s, int *fence_fd) {
         want_rows = 0;
         for (int r = 0; r < n; r++) want_rows += s->want[r] != 0;
     }
+    char drain[16];
+    while (read(p->done_fd[0], drain, sizeof(drain)) > 0) {}   /* a stale byte */
+    free((void *)atomic_exchange(&p->done, (uintptr_t)0));
+    atomic_store(&p->step_dead, 0u);
+    /* Where libxtc has no fence waits (macOS by default) the engine waits
+     * for a fence with no limit, and a hung child would lose
+     * --step-timeout's bound: there the step is returned with no fence,
+     * and end waits for its reply, bounded, as a step did before the
+     * overlap (2-19). */
+    int fd = -1;
+    if (iso_fence_waits()) {
+        fd = dup(p->done_fd[0]);
+        if (fd < 0) return -1;
+        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
     IsoHdr h;
     memset(&h, 0, sizeof(h));
     h.op = ISO_BEGIN;
@@ -1394,31 +1544,69 @@ static int px_begin(DvPart *p, const DvStep *s, int *fence_fd) {
     h.val[2] = p->last;
     h.val[3] = s->want != NULL;
     h.val[7] = atomic_exchange(&g_iso_fault_armed, 0);
-    int64_t t0 = xtc_clock_mono();
-    size_t rn = 0;
-    /* --step-timeout 0 (no step limit) waits for ever, as a step without
-     * the flag does. */
-    void *r = iso_call(&h, NULL, 0, -1, g_iso.step_wait_ns, &rn);
-    if (!r && atomic_load(&g_iso.child) && !atomic_load(&g_iso.call.dead))
-        px_kill_failed_child("no reply to a step within --step-timeout and the slack");
-    int rc = iso_result(r, rn, &h, NULL, 0);
-    DvDevice *d = &g_iso.dev[p->dev];
-    atomic_fetch_add(&d->busy_ns, (unsigned long long)(xtc_clock_mono() - t0));
-    atomic_fetch_add(&d->steps, 1);
-    if (rc != 0) return -1;
-    if (h.val[0] != want_rows) {
-        DLOG_ERROR("[isolate] the device process returned {} output rows for a step that wants {}",
-                   (long long)h.val[0], want_rows);
-        px_kill_failed_child("a malformed step reply");
+    p->want_rows = want_rows;
+    p->step_t0 = xtc_clock_mono();
+    if (iso_send(&h, &p->step_seq) != 0) {
+        if (fd >= 0) close(fd);
         return -1;
     }
-    p->out_rows = want_rows;
-    p->failed = 0;
+    *fence_fd = fd;
     return 0;
 }
 
+/* Takes the part's reply if it is the step `seq`'s; a stale one (a step an
+ * earlier end gave up on, delivered late) is dropped. */
+static IsoReply *part_take_reply(DvPart *p, unsigned seq) {
+    IsoReply *r = (IsoReply *)atomic_exchange(&p->done, (uintptr_t)0);
+    if (!r) return NULL;
+    IsoHdr h;
+    if (r->n >= sizeof(h)) {
+        memcpy(&h, r->data, sizeof(h));
+        if (h.seq == seq) return r;
+    }
+    free(r);
+    return NULL;
+}
+
+/* Waits for the step's reply after its fence (at once when the fence
+ * fired; up to --step-timeout plus slack for a caller that did not wait,
+ * or a fence waiter that gave up), then checks it as a step's reply. */
 static float *px_end(DvPart *p) {
-    if (p->failed || (p->last && p->out_rows == 0)) return NULL;
+    const unsigned seq = atomic_load(&p->step_seq);
+    if (!seq) return NULL;   /* no step in flight (a failed begin) */
+    IsoReply *r = part_take_reply(p, seq);
+    if (!r && atomic_load(&p->step_dead) != seq) {
+        struct pollfd pf = { p->done_fd[0], POLLIN, 0 };
+        int ms = g_iso.step_wait_ns < 0 ? -1 : (int)(g_iso.step_wait_ns / 1000000);
+        int64_t end = xtc_clock_mono() + (int64_t)ms * 1000000;
+        while (!(r = part_take_reply(p, seq)) && atomic_load(&p->step_dead) != seq) {
+            int left = ms < 0 ? -1 : (int)((end - xtc_clock_mono()) / 1000000);
+            if (ms >= 0 && left <= 0) break;
+            (void)poll(&pf, 1, left);
+            char drain[16];
+            while (read(p->done_fd[0], drain, sizeof(drain)) > 0) {}
+        }
+    }
+    const int dead = atomic_load(&p->step_dead) == seq;
+    atomic_store(&p->step_seq, 0u);   /* a reply that comes later is dropped */
+    DvDevice *d = &g_iso.dev[p->dev];
+    atomic_fetch_add(&d->busy_ns, (unsigned long long)(xtc_clock_mono() - p->step_t0));
+    atomic_fetch_add(&d->steps, 1);
+    if (!r) {
+        if (!dead && atomic_load(&g_iso.child))
+            px_kill_failed_child("no reply to a step within --step-timeout and the slack");
+        return NULL;
+    }
+    IsoHdr h;
+    if (iso_result(r, r->n, &h, NULL, 0) != 0) return NULL;
+    if (h.val[0] != p->want_rows) {
+        DLOG_ERROR("[isolate] the device process returned {} output rows for a step that wants {}",
+                   (long long)h.val[0], p->want_rows);
+        px_kill_failed_child("a malformed step reply");
+        return NULL;
+    }
+    p->out_rows = p->want_rows;
+    if (p->last && p->out_rows == 0) return NULL;
     return p->shm.out;
 }
 
@@ -1563,6 +1751,10 @@ const DvBackendOps *dv_isolate_start(const char *name, const DvIsolateModel *m, 
     sp->n_layers = m->cfg->n_layers;
     sp->vocab_size = m->cfg->vocab_size;
     g_iso.step_wait_ns = -1;   /* until dv_isolate_set_engine */
+    /* tests: DAVROS_TEST_ISOLATE_SEQ_FROM starts the request seq there, so a
+     * short run crosses the 32-bit wrap (iso_next_seq). */
+    const char *seq_from = getenv("DAVROS_TEST_ISOLATE_SEQ_FROM");
+    if (seq_from) atomic_store(&g_iso.call.seq, (unsigned)strtoul(seq_from, NULL, 0));
     if (xtc_notify_create(&g_iso.call.done) != XTC_OK ||
         xtc_notify_create(&g_iso.hello) != XTC_OK ||
         xtc_notify_create(&g_iso.up) != XTC_OK || xtc_loop_create(&g_iso.loop) != XTC_OK) {
@@ -1609,8 +1801,10 @@ const DvBackendOps *dv_isolate_start(const char *name, const DvIsolateModel *m, 
         snprintf(g_iso.module, sizeof(g_iso.module), "cpu-isolated");
     g_iso.ops.name = g_iso.module;
     xtc_xproc_t *child = (xtc_xproc_t *)atomic_load(&g_iso.child);
-    printf("[isolate] the %s device runs in process %ld (--isolate-engine)\n", g_iso.ops.name,
-           child ? xtc_xproc_os_pid(child) : -1L);
+    printf("[isolate] the %s device runs in process %ld (--isolate-engine; %s)\n",
+           g_iso.ops.name, child ? xtc_xproc_os_pid(child) : -1L,
+           iso_fence_waits() ? "steps end on their fence"
+                             : "no fence waits: the device thread waits for each step");
     return &g_iso.ops;
 }
 
