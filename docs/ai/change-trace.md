@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-04. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-04: kTLS for --tls-cert connections (wip/w8-api8c, ROADMAP 3.19, row 3-32)
+
+- What: `conn_tls_accept()` (api/conn_io.c) calls `xtc_tls_enable_ktls()` before the handshake.
+  The kernel takes the record layer where it can (tls.ko, AES-GCM or ChaCha20-Poly1305, OpenSSL
+  built with kTLS); the receive side too where OpenSSL can (TLS 1.3 needs OpenSSL 3.2).
+  Elsewhere, and on backends without kTLS (XTC_E_NOSYS), the connection is user-space TLS as before.
+- Why: ROADMAP 3.19's open item; libxtc v2026.11.29 has the call and davros never made it.
+- Caveat: the server closes connections with xtc_net_close, which holds off the SIGPIPE a kTLS
+  close can raise when the peer is gone (libxtc io_net.c); a raw close(2) would not.
+- Tests: e2e_tls: where /proc/net/tls_stat exists, TlsTxSw grows across an HTTPS chat (c7i,
+  Ubuntu 24.04, Linux 7.0, OpenSSL 3.0.13: TX on, RX off for TLS 1.3); without the call it does
+  not. No throughput measurement: the server's replies are small.
+
+### 2026-12-04: Gemma 4's tool calls and thinking (wip/w8-api8c, ROADMAP 3.10, row 3-45)
+
 ### 2026-12-04: a lost GPU device: a retryable 503 and exit 70, or a new device process (wip/w8-vk8-lost, row 5-132)
 
 - What: `DvBackendOps.device_lost(part)` (ABI 16, `DV_ABI_DEVICE_LOST`) says whether

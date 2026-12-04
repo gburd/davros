@@ -2,7 +2,8 @@
 # tests/e2e_tls.sh — HTTPS with --tls-cert/--tls-key (ROADMAP 3.19,
 # 2026-11-21): libxtc's xtc_tls on the same listener and request procs.
 #   - a self-signed certificate made here: curl --cacert gets /health and a
-#     chat answer ("Paris") over HTTPS;
+#     chat answer ("Paris") over HTTPS; where the kernel has TLS, it sends
+#     the connection's records (kTLS; /proc/net/tls_stat counts it);
 #   - a streamed chat over TLS: SSE chunks and [DONE];
 #   - a client that sends part of a TLS record mid-stream (the rest 3 s
 #     later) still gets the whole stream;
@@ -27,6 +28,7 @@ TMP=$(mktemp -d)
 n_pass=0; n_fail=0
 pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
 fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
+skip() { echo "  [SKIP] $1"; }
 SERVER_PID=
 cleanup() { [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; rm -rf "$TMP"; }
 trap cleanup EXIT
@@ -72,12 +74,25 @@ curl -s "${CA[@]}" "$H/v1/config" | python3 -c '
 import json, sys; f = json.load(sys.stdin)["features"]; sys.exit(0 if f["tls"] and f["tls_available"] else 1)' \
     && pass "/v1/config: tls and tls_available" || fail "/v1/config tls fields"
 
-# 1. A chat over HTTPS, verified against the test's CA.
+# 1. A chat over HTTPS, verified against the test's CA. Where the kernel
+#    has TLS (Linux with tls.ko: /proc/net/tls_stat), the server hands each
+#    connection's sending side to it (kTLS), so TlsTxSw counts it. The
+#    receiving side too where OpenSSL can (TLS 1.3 needs OpenSSL 3.2), so
+#    TlsRxSw is only reported.
+ktls() { awk -v k="$1" '$1 == k { print $2 }' /proc/net/tls_stat 2>/dev/null; }
+tx0=$(ktls TlsTxSw) rx0=$(ktls TlsRxSw)
 body='{"messages":[{"role":"user","content":"What is the capital of France?"}],"max_tokens":16,"temperature":0}'
 code=$(curl -s "${CA[@]}" -o "$TMP/chat.json" -w '%{http_code}' -X POST "$H/v1/chat/completions" \
     -H "Content-Type: application/json" -d "$body")
 [ "$code" = 200 ] && grep -q Paris "$TMP/chat.json" && pass "chat over HTTPS: 200, Paris" \
     || fail "chat over HTTPS: $code $(head -c 200 "$TMP/chat.json")"
+if [ -z "$tx0" ]; then
+    skip "kTLS: no /proc/net/tls_stat (no tls.ko, or not Linux)"
+elif [ "$(ktls TlsTxSw)" -gt "$tx0" ]; then
+    pass "kTLS: the kernel sends (TlsTxSw $tx0 -> $(ktls TlsTxSw), TlsRxSw $rx0 -> $(ktls TlsRxSw))"
+else
+    fail "kTLS: TlsTxSw $tx0 -> $(ktls TlsTxSw), TlsRxSw $rx0 -> $(ktls TlsRxSw)"
+fi
 
 # 2. A streamed chat over TLS.
 sbody='{"messages":[{"role":"user","content":"Count to five."}],"max_tokens":24,"temperature":0,"stream":true}'

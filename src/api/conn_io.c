@@ -119,6 +119,11 @@ int conn_tls_accept(struct xtc_tls_ctx *ctx, int fd, int64_t deadline_ns) {
      * handshake parks frees it through conn_tls_close (the request proc's
      * recovery hook). */
     if (xtc_tls_create(ctx, fd, &t) != XTC_OK) return -1;
+    /* kTLS: the kernel takes the record layer after the handshake where it
+     * can (tls.ko loaded, an AES-GCM or ChaCha20-Poly1305 cipher), and the
+     * connection stays user-space TLS where it cannot; XTC_E_NOSYS (no
+     * kTLS in this OpenSSL or OS) changes nothing either. */
+    (void)xtc_tls_enable_ktls(t);
     if (xtc_tls_handshake_deadline(t, deadline_ns > 0 ? deadline_ns : -1) != XTC_OK) {
         xtc_tls_destroy(t);
         return -1;
