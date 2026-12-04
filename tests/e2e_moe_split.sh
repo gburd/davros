@@ -326,6 +326,86 @@ print(json.load(sys.stdin)["features"]["placement"]["moe_cache_mib"])')
     fi
 fi
 
+# The two-group decision is cached (5-124): a second start with the same
+# host shape reads it instead of probing again (Vulkan: CUDA has no probe).
+if [ "$KIND" = vulkan ]; then
+    export DAVROS_CACHE_DIR="$TMP/gcache"
+    if start_server --device "$DEV" --cpu-moe --parallel 4; then
+        stop_server
+        probed=$(grep -c '^\[moe-split\] a step, ms in one group / two:' "$TMP/server.log")
+        if start_server --device "$DEV" --cpu-moe --parallel 4; then
+            got=$(ask)
+            stop_server
+            if [ "$probed" = 1 ] && [ -n "$got" ] &&
+               grep -q '^\[moe-split\] two row groups from the cache' "$TMP/server.log" &&
+               ! grep -q '^\[moe-split\] a step, ms in one group' "$TMP/server.log"; then
+                pass "the two-group decision from the cache: $(grep -m1 'from the cache' \
+                    "$TMP/server.log" | sed 's/.*: //')"
+            else
+                fail "the two-group cache: probed '$probed', second start\
+ '$(grep -m1 'two row groups\|one group / two' "$TMP/server.log")'"
+            fi
+        else
+            fail "the second --cpu-moe server never became ready"
+        fi
+    else
+        fail "the --cpu-moe --parallel 4 server never became ready"
+    fi
+    # A tuning override is not a measurement (review w8-place-3, F18): a
+    # start under DAVROS_VK_MOE_GROUPS=0 caches nothing, so the next plain
+    # start probes.
+    export DAVROS_CACHE_DIR="$TMP/gcache-env"
+    if DAVROS_VK_MOE_GROUPS=0 start_server --device "$DEV" --cpu-moe --parallel 4; then
+        stop_server
+        if start_server --device "$DEV" --cpu-moe --parallel 4; then
+            stop_server
+            if grep -q '^\[moe-split\] a step, ms in one group / two:' "$TMP/server.log" &&
+               ! grep -q '^\[moe-split\] two row groups from the cache' "$TMP/server.log"; then
+                pass "a DAVROS_VK_MOE_GROUPS=0 start caches nothing: the next start probes"
+            else
+                fail "after a DAVROS_VK_MOE_GROUPS=0 start: \
+'$(grep -m1 'two row groups\|one group / two' "$TMP/server.log")'"
+            fi
+        else
+            fail "the plain start after DAVROS_VK_MOE_GROUPS=0 never became ready"
+        fi
+    else
+        fail "the DAVROS_VK_MOE_GROUPS=0 --cpu-moe server never became ready"
+    fi
+    unset DAVROS_CACHE_DIR
+fi
+# The host shape's two-group decision is cached under its own layer set
+# (review F7): a start that takes it (DAVROS_TEST_MOE_HOST_ALL=1, the free
+# RAM pinned so auto splits) probes both parts it makes, the fitted one
+# and the host shape, and saves each; the next start probes neither.
+if [ "$KIND" = vulkan ]; then
+    export DAVROS_CACHE_DIR="$TMP/hcache" DAVROS_TEST_MOE_HOST_ALL=1
+    export DAVROS_TEST_FREE_RAM=${E2E_MOE_FREE_RAM:-500000000}
+    probe='^\[moe-split\] a step, ms in one group / two:'
+    if start_server --device "$DEV" --parallel 2; then
+        stop_server
+        took=$(grep -c "^\[placement\] auto: every layer's routed experts on the CPU" \
+            "$TMP/server.log")
+        probed=$(grep -c "$probe" "$TMP/server.log")
+        if [ "$took" = 1 ] && start_server --device "$DEV" --parallel 2; then
+            got=$(ask)
+            stop_server
+            cached=$(grep -c '^\[moe-split\] two row groups from the cache' "$TMP/server.log")
+            again=$(grep -c "$probe" "$TMP/server.log")
+            if [ "$probed" = 2 ] && [ "$cached" = 2 ] && [ "$again" = 0 ] &&
+               [[ "$got" == *Paris* ]]; then
+                pass "the host shape's and the fitted split's two-group decisions from the cache"
+            else
+                fail "the host shape's two-group cache: probed $probed, then $cached cached and" \
+                     "$again probed"
+            fi
+        else
+            echo "  (the host shape's two-group cache skipped: took $took)"
+        fi
+    fi
+    unset DAVROS_CACHE_DIR DAVROS_TEST_MOE_HOST_ALL DAVROS_TEST_FREE_RAM
+fi
+
 # --expert-stream beside the GPU (5-56): the split's host layers read their
 # experts through the RAM cache of a few slots instead of the mapping. The
 # bytes are the same, so the greedy text is the split's own (on Vulkan

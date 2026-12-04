@@ -153,6 +153,8 @@ static int init_layers(HostFfn *h, const Config *cfg, const TransformerWeights *
      * a layer from the mapping, past the RAM cache the host reads. */
     h->stream_rows = moe_stream_cache(w) ? 0 : stream_rows_env();
     h->ffn.stream_rows = &h->stream_rows;
+    h->groups_rows = -1;
+    h->ffn.groups_rows = &h->groups_rows;
     h->ffn.run_partial = host_ffn_run_partial;
     h->ffn.partial_ok = h->partial_ok;
     if (moe_stream_cache(w)) {

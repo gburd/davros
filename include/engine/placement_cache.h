@@ -90,4 +90,18 @@ uint64_t placement_split_key(const PlacementKey *k, const char *gpu_attention);
 int placement_split_load(const char *dir, uint64_t key, int n_layers, PlacementSplit *e);
 int placement_split_save(const char *dir, uint64_t key, const PlacementSplit *e);
 
+/* The MoE split's two-group decision (2026-12-04, Vulkan's overlap probe:
+ * about 12 whole steps where two groups lose, 72 where they win to 64
+ * rows), cached under its own key (the PlacementKey's with "moe-split",
+ * --gpu-attention, the host layers' mask and --expert-stream, which
+ * changes the probe's row limit) in a file of its own:
+ *   davros-placement-moe 1 <key> <groups_rows>
+ * groups_rows: 0 (one group) or 2 .. PLACEMENT_MOE_ROWS_MAX. */
+#define PLACEMENT_MOE_ROWS_MAX 4096
+uint64_t placement_moe_key(const PlacementKey *k, const char *gpu_attention,
+                           const unsigned char *host_layers, int n_layers, int streamed);
+/* 1 with *rows set when dir holds a well-formed entry for key, else 0. */
+int placement_moe_load(const char *dir, uint64_t key, int *rows);
+int placement_moe_save(const char *dir, uint64_t key, int rows);
+
 #endif /* DAVROS_ENGINE_PLACEMENT_CACHE_H */

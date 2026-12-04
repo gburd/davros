@@ -46,6 +46,9 @@ typedef struct {
     /* ffn.stream_rows points here: -1 (measure) unless DAVROS_MOE_STREAM_ROWS
      * says otherwise (0: never); the device part writes what it uses. */
     int                       stream_rows;
+    /* ffn.groups_rows points here: -1 (the device measures) unless the
+     * caller set a cached decision; the device writes what it uses. */
+    int                       groups_rows;
     /* Layer runs since init (the device thread writes it; logs read it as
      * a rough figure), and the nanoseconds inside them, which /metrics
      * reads from another thread as cpu0's busy time in a MoE split. */

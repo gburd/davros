@@ -193,7 +193,8 @@ void print_usage(const char *prog_name) {
     printf("                      one part; cuda:0,..,cuda:3 with 2: two runs of two, run\n");
     printf("                      as the pipeline). Default 1 (layers only).\n");
     printf("  --placement-reprobe With --placement auto: measure the devices again instead\n");
-    printf("                      of using the cached choice, and cache the new one.\n");
+    printf("                      of using the cached choice, and cache the new one (also\n");
+    printf("                      the MoE split's two-row-group decision).\n");
     printf("  --cpu-moe           With a GPU --device and a MoE model: the routed experts of\n");
     printf("                      every layer run on the CPU from the mapped file, attention\n");
     printf("                      and everything else on the GPU (the MoE split; auto picks\n");

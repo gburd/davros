@@ -674,6 +674,36 @@ static void test_cache(void) {
                     placement_split_load(got_dir, sk, 28, &sb) == 0,
                 "a negative pipeline count: a miss");
     remove(path);
+
+    /* The MoE split's two-group entry: keyed on the host layers' mask, the
+     * row bound back as saved, 1 (not a group count) neither saved nor
+     * read. */
+    unsigned char mask[28], mask2[28];
+    memset(mask, 1, sizeof(mask));
+    memcpy(mask2, mask, sizeof(mask));
+    mask2[27] = 0;
+    uint64_t mk = placement_moe_key(&k, NULL, mask, 28, 0);
+    TEST_ASSERT(mk != sk && mk != key,
+                "the MoE split's key is neither the split's nor the decision's");
+    TEST_ASSERT(placement_moe_key(&k, NULL, mask2, 28, 0) != mk,
+                "another host-layer mask: another key");
+    TEST_ASSERT(placement_moe_key(&k, "gqa", mask, 28, 0) != mk,
+                "another --gpu-attention: another key");
+    TEST_ASSERT(placement_moe_key(&k, NULL, mask, 28, 1) != mk,
+                "--expert-stream (the probe's row limit): another key");
+    int mr = -1;
+    snprintf(path, sizeof(path), "%s/%016llx", got_dir, (unsigned long long)mk);
+    remove(path);
+    TEST_ASSERT(placement_moe_load(got_dir, mk, &mr) == 0, "no two-group entry: a miss");
+    TEST_ASSERT(placement_moe_save(got_dir, mk, 1) != 0, "1 row is not a group bound: not saved");
+    TEST_ASSERT(placement_moe_save(got_dir, mk, 16) == 0 && placement_moe_load(got_dir, mk, &mr) &&
+                    mr == 16,
+                "two groups up to 16 rows come back");
+    TEST_ASSERT(placement_moe_save(got_dir, mk, 0) == 0 && placement_moe_load(got_dir, mk, &mr) &&
+                    mr == 0,
+                "never two groups (0) comes back");
+    TEST_ASSERT(placement_split_load(got_dir, mk, 28, &sb) == 0, "a two-group file is not a split");
+    remove(path);
     unsetenv("DAVROS_CACHE_DIR");
 }
 

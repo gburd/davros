@@ -461,9 +461,11 @@ static int probe_round(const DvBackendOps *ops, DvPart *gp, int gs, DvPart *cp, 
 
 /* The placement cache's key for this start (engine/placement_cache.h):
  * plan_fit's decision, or with split the layer split's (gpu_layers then
- * the GPU's layer bound). */
+ * the GPU's layer bound), or with moe_host (the MoE split's host layers,
+ * gpu_layers the layer count) its two-group decision's, split then
+ * saying --expert-stream. */
 static uint64_t fit_key(const DvBackendOps *ops, DvDevice *gd, const DeviceSetupOptions *o,
-                        int gpu_layers, int split) {
+                        int gpu_layers, int split, const unsigned char *moe_host) {
     char cpu[256], model[128], driver[512];
     tn_bw_cache_cpu_model(model, sizeof(model));
     const TnHardwareProfile *hw = tn_hardware_profile_get();
@@ -473,6 +475,7 @@ static uint64_t fit_key(const DvBackendOps *ops, DvDevice *gd, const DeviceSetup
     dv_device_driver(ops, gd, driver, sizeof(driver));
     PlacementKey k = { o->model_id, cpu, ops->device_name(gd), driver, ops->name, o->threads, o->slots,
                        o->rows, gpu_layers };
+    if (moe_host) return placement_moe_key(&k, o->gpu_attention, moe_host, gpu_layers, split);
     return split ? placement_split_key(&k, o->gpu_attention) : placement_cache_key(&k);
 }
 
@@ -622,7 +625,7 @@ static int plan_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const Tran
                "positions, %.2f GB of RAM is free\n", need / 1e9, o->slots, room / 1e9);
     char dir[1024];
     int have_dir = o->model_id != 0 && placement_cache_dir(dir, sizeof(dir)) == 0;
-    uint64_t key = have_dir ? fit_key(ops, ctx->part_dev[0], o, o->gpu_layers, 0) : 0;
+    uint64_t key = have_dir ? fit_key(ops, ctx->part_dev[0], o, o->gpu_layers, 0, NULL) : 0;
     PlacementEntry e;
     double t0 = secs_now();
     int cached = have_dir && !o->reprobe && placement_cache_load(dir, key, o->slots, &e), cut = 0;
@@ -1287,8 +1290,10 @@ static int moe_split_fit(const DvBackendOps *ops, DvDevice *gd, const Config *cf
  * decodes one token on warm pages would not see a page-cache miss), and
  * it takes the VRAM the experts freed as context: fit (the fitted split's
  * fit inputs) sizes its KV again without them, and gs->max_seq gets the
- * part's context. Returns the part to keep, or NULL when neither could be
- * made again (ctx->moe_split then holds the fitted layers). */
+ * part's context. *gkey holds the fitted layer set's two-group cache
+ * key (moe_groups_cached) and gets the kept set's, so each part's
+ * decision is saved under its own shape. Returns the part to keep, or NULL when neither
+ * could be made again (ctx->moe_split then holds the fitted layers). */
 #define MOE_HOST_ALL_MARGIN 0.10
 /* The fitted split's fit inputs (moe_split_setup): the device room for
  * the part, its bytes without experts, the KV bytes a position, and the
@@ -1300,10 +1305,14 @@ typedef struct {
 /* The most --parallel slots at which the probe runs: above, the
  * fitted split is kept (its GPU experts gain with rows). */
 #define MOE_HOST_ALL_SLOTS 4
+static uint64_t moe_groups_cached(HostFfn *h, const DvBackendOps *ops, DvDevice *gd,
+                                  const Config *cfg, const DeviceSetupOptions *o);
+static void moe_groups_save(const HostFfn *h, uint64_t key);
 static DvPart *moe_host_all_if_faster(ApiContext *ctx, const DvBackendOps *ops, DvDevice *gd,
                                       const Config *cfg, const TransformerWeights *w,
                                       const MoEConfig *mc, ThreadPool *tp, DvPartSpec *gs,
-                                      DvPart *p, const MoeHostFit *fit, int *cpu) {
+                                      DvPart *p, const MoeHostFit *fit, int *cpu,
+                                      const DeviceSetupOptions *o, uint64_t *gkey) {
     const int n = cfg->n_layers, fit_cpu = *cpu, fit_n = ctx->moe_split_n, rows = gs->max_rows;
     double all_host = 0;
     for (int l = 0; l < n; l++)
@@ -1325,12 +1334,15 @@ static DvPart *moe_host_all_if_faster(ApiContext *ctx, const DvBackendOps *ops, 
     char err[256] = "";
     /* The host shape on ctx->moe_split itself (the part keeps the
      * DvHostFfn's address): the fitted one is made again from fit if the
-     * host shape loses. */
+     * host shape loses. The fitted part's two-group decision is saved
+     * first, so its next start's part skips that probe too. */
+    moe_groups_save(&ctx->moe_split, *gkey);
     ops->part_free(p);
     host_ffn_free(&ctx->moe_split);
     DvPart *q = NULL;
     double t_all = 0;
     if (host_ffn_init(&ctx->moe_split, cfg, w, mc, tp, rows, n) == 0) {
+        *gkey = moe_groups_cached(&ctx->moe_split, ops, gd, cfg, o);
         q = ops->part_create(gd, cfg, w, &as, err, sizeof(err));
         t_all = q ? probe_best(ops, q, as.n_slots, 1, cfg, 1) : 0;
     }
@@ -1354,6 +1366,7 @@ static DvPart *moe_host_all_if_faster(ApiContext *ctx, const DvBackendOps *ops, 
     if (q) ops->part_free(q);
     host_ffn_free(&ctx->moe_split);
     if (host_ffn_init(&ctx->moe_split, cfg, w, mc, tp, rows, fit_cpu) != 0) return NULL;
+    *gkey = moe_groups_cached(&ctx->moe_split, ops, gd, cfg, o);
     ctx->moe_split_n = host_ffn_count(&ctx->moe_split);
     return ops->part_create(gd, cfg, w, gs, err, sizeof(err));
 }
@@ -1413,6 +1426,34 @@ static DvPart *moe_cache_part(const DvBackendOps *ops, DvDevice *gd, const Confi
     return c;
 }
 
+/* The MoE split's two-group decision for this host shape from the
+ * placement cache (DvHostFfn.groups_rows; unless --placement-reprobe):
+ * h's groups_rows is set when an entry exists, so the part skips its
+ * probe. Returns the key (0: no cache directory). */
+static uint64_t moe_groups_cached(HostFfn *h, const DvBackendOps *ops, DvDevice *gd,
+                                  const Config *cfg, const DeviceSetupOptions *o) {
+    char dir[1024];
+    if (o->model_id == 0 || placement_cache_dir(dir, sizeof(dir)) != 0) return 0;
+    uint64_t key = fit_key(ops, gd, o, cfg->n_layers, h->ffn.expert_get != NULL, h->layers);
+    int rows = -1;
+    if (!o->reprobe && placement_moe_load(dir, key, &rows)) {
+        h->groups_rows = rows;
+        printf("[moe-split] two row groups from the cache (%s/%016llx; --placement-reprobe "
+               "measures again): up to %d rows%s\n", dir, (unsigned long long)key, rows,
+               rows ? "" : " (never)");
+    }
+    return key;
+}
+
+/* Saves what the part used (h->groups_rows) under key. */
+static void moe_groups_save(const HostFfn *h, uint64_t key) {
+    char dir[1024];
+    if (!key || h->groups_rows < 0 || placement_cache_dir(dir, sizeof(dir)) != 0) return;
+    if (placement_moe_save(dir, key, h->groups_rows) != 0)
+        fprintf(stderr, "Warning: [moe-split] could not cache the two-group decision in %s\n",
+                dir);
+}
+
 /* The MoE split (ROADMAP 5.4, docs/design/moe-split.md): one GPU part
  * holding every layer, the routed experts of the first `cpu` layers left
  * to the host (ctx->moe_split runs them on the SIMD pool from the GPU
@@ -1426,6 +1467,7 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
                            int max_seq, const DeviceSetupOptions *o, int cpu, int grow,
                            const unsigned char *mask) {
     int n = cfg->n_layers, ctx_len = 0;
+    uint64_t gkey = 0;   /* the two-group decision's cache key (moe_groups_cached) */
     /* Without --parallel-batch the part takes steps of up to
      * PLACEMENT_SPLIT_ROWS_MAX rows, and the server's step rows are set
      * below from where its prompt steps start to stream. */
@@ -1460,6 +1502,7 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
             break;
         }
         ctx->moe_split_n = host_ffn_count(&ctx->moe_split);
+        gkey = moe_groups_cached(&ctx->moe_split, ops, gd, cfg, o);
         host = 0;
         double weights = fixed;
         for (int l = 0; l < n; l++) {
@@ -1498,7 +1541,7 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
     if (grow && !mask && ctx->moe_split_n < n && o->slots <= MOE_HOST_ALL_SLOTS &&
         o->moe_cache_mib == 0) {
         const MoeHostFit fit = { (double)dev * MOE_SPLIT_ROOM, fixed, (double)per_pos, max_seq };
-        p = moe_host_all_if_faster(ctx, ops, gd, cfg, w, mc, tp, &gs, p, &fit, &cpu);
+        p = moe_host_all_if_faster(ctx, ops, gd, cfg, w, mc, tp, &gs, p, &fit, &cpu, o, &gkey);
         ctx_len = gs.max_seq;
     }
     if (!p) {
@@ -1520,6 +1563,7 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
         return -1;
     }
     register_part(ctx, ops, gd, &gs, p);
+    moe_groups_save(&ctx->moe_split, gkey);
     /* cpu0's busy time starts with the first request: the probes above ran
      * host experts, and the GPU side resets its own counter after them
      * (review w8-place-3, F20). */
@@ -1679,7 +1723,7 @@ static int split_cached(PartPlan *pp, const DvBackendOps *cpu, const Config *cfg
     PlacementSplit e;
     int have_dir = o->model_id != 0 && placement_cache_dir(dir, sizeof(dir)) == 0;
     /* The VRAM bound is in the key: another bound, another split. */
-    if (have_dir) pp->split_key = fit_key(pp->ops, pp->gd, o, pp->gl, 1);
+    if (have_dir) pp->split_key = fit_key(pp->ops, pp->gd, o, pp->gl, 1, NULL);
     if (have_dir && !o->reprobe &&
         placement_split_load(dir, pp->split_key, cfg->n_layers, &e) &&
         e.gpu_layers <= pp->gl) {

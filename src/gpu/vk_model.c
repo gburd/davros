@@ -3150,8 +3150,10 @@ static int overlap_probe(VkModel *m) {
 }
 
 /* DAVROS_VK_MOE_GROUPS (tuning and tests): 0 runs every step in one
- * group, N >= 2 steps of 2 to N rows in two; unset, measured
- * (overlap_probe). */
+ * group, N >= 2 steps of 2 to N rows in two; unset, the host's cached
+ * decision (DvHostFfn.groups_rows) or else measured (overlap_probe), and
+ * only a measurement is written back for the host to cache (review
+ * w8-place-3, F18: an override cached as one decided every later start). */
 static int overlap_setup(VkModel *m) {
     const char *e = getenv("DAVROS_VK_MOE_GROUPS");
     if (e && *e) {
@@ -3161,7 +3163,11 @@ static int overlap_setup(VkModel *m) {
         fprintf(stderr, "[moe-split] DAVROS_VK_MOE_GROUPS=%s is not a row count from 0 to %d: "
                 "measuring instead\n", e, m->max_rows);
     }
-    return overlap_probe(m);
+    int *g = m->host->groups_rows;
+    if (g && *g >= 0 && *g <= m->max_rows && *g != 1) return *g;
+    int r = overlap_probe(m);
+    if (g) *g = r;
+    return r;
 }
 
 int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, const int *pos,

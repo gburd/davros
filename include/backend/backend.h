@@ -61,7 +61,8 @@
  * devices, 5.4). */
 #define DV_ABI_KV_IO 17
 /* The ABI that added DvHostFfn.expert_get and expert_put (--expert-stream
- * beside the device): a module of an older ABI reads the mapping. */
+ * beside the device: a module of an older ABI reads the mapping) and
+ * groups_rows (an older one measures every start). */
 #define DV_ABI_HOST_FFN_STREAM 18
 #define DV_BACKEND_ABI DV_ABI_HOST_FFN_STREAM
 /* The oldest ops table this host still loads. From it on an ABI only
@@ -207,6 +208,12 @@ typedef struct {
      * par's threads. */
     int  (*expert_get)(void *ud, int layer, int expert, const void *mats[3]);
     void (*expert_put)(void *ud, int ref);
+    /* Steps of 2 to N rows in two overlapped row groups (ABI 18; Vulkan's
+     * probe, forward_groups). NULL or -1 in: the part measures N; 0 or
+     * N >= 2 in: it takes that. part_create writes N only when it
+     * measured it (0: one group), so the host caches measurements and
+     * never a tuning override (DAVROS_VK_MOE_GROUPS) in their place. */
+    int   *groups_rows;
 } DvHostFfn;
 
 /* The layer range a DvPart holds and the batch shape it serves. */

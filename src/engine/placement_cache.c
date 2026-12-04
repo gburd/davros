@@ -177,3 +177,44 @@ int placement_split_load(const char *dir, uint64_t key, int n_layers, PlacementS
     *e = x;
     return 1;
 }
+
+/* NB: bump when the overlap probe's measurement or rule changes. */
+#define PLACEMENT_MOE_TAG "davros-placement-moe 1"
+
+uint64_t placement_moe_key(const PlacementKey *k, const char *gpu_attention,
+                           const unsigned char *host_layers, int n_layers, int streamed) {
+    /* The host layers' mask by its hash: another mask, another part. */
+    uint64_t mask = host_layers && n_layers > 0
+                        ? kv_disk_file_id(host_layers, (size_t)n_layers, (size_t)n_layers) : 0;
+    char tag[96];
+    snprintf(tag, sizeof(tag), "moe-split|%s|%d|%016" PRIx64 "%s",
+             gpu_attention ? gpu_attention : "", n_layers, mask, streamed ? "|stream" : "");
+    return key_hash(k, tag);
+}
+
+int placement_moe_save(const char *dir, uint64_t key, int rows) {
+    char path[1024], line[96];
+    if (rows < 0 || rows == 1 || rows > PLACEMENT_MOE_ROWS_MAX ||
+        entry_path(path, sizeof(path), dir, key) != 0)
+        return -1;
+    int w = snprintf(line, sizeof(line), "%s %016" PRIx64 " %d\n", PLACEMENT_MOE_TAG, key, rows);
+    if (w < 0 || (size_t)w >= sizeof(line)) return -1;
+    return davros_file_replace(path, line, (size_t)w);
+}
+
+int placement_moe_load(const char *dir, uint64_t key, int *rows) {
+    char path[1024], *text = NULL;
+    if (entry_path(path, sizeof(path), dir, key) != 0) return 0;
+    if (davros_file_read(path, 256, &text, NULL) != 0) return 0;
+    char tag[32] = "", ver[8] = "", got[48];
+    uint64_t k = 0;
+    int r = -1;
+    int n = sscanf(text, "%31s %7s %" SCNx64 " %d", tag, ver, &k, &r);
+    free(text);
+    snprintf(got, sizeof(got), "%s %s", tag, ver);
+    if (n != 4 || strcmp(got, PLACEMENT_MOE_TAG) != 0 || k != key || r < 0 || r == 1 ||
+        r > PLACEMENT_MOE_ROWS_MAX)
+        return 0;
+    *rows = r;
+    return 1;
+}
