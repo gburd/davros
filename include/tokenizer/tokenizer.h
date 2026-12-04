@@ -60,6 +60,7 @@ typedef struct {
     int add_space_prefix;      /* SPM: a space before text at the start or after a special token */
     int byte_encode;           /* BPE: 1 = GPT-2 byte-to-unicode pieces, 0 = raw UTF-8 (gemma4) */
     int escape_whitespace;     /* BPE: spaces become U+2581 before merging (gemma4) */
+    int prepend_space;         /* BPE: and a U+2581 before each fragment (davros-spm-bpe) */
     int ignore_merges;         /* BPE: a pre-token that is itself a vocab entry is emitted whole */
     int wpm_lowercase;         /* WPM normalizer */
     int wpm_strip_accents;

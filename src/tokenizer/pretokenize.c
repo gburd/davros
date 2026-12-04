@@ -563,6 +563,9 @@ static const struct { const char *name; PretokType type; int flags; } NAMES[] = 
     { "granite-embed-multi-311m", PRETOK_NEWLINES, PRETOK_F_SPM_STYLE | PRETOK_F_GEMMA4 | PRETOK_F_ADD_BOS },
     { "sarvam-moe", PRETOK_NEWLINES, PRETOK_F_SPM_STYLE },
     { "domyn-small", PRETOK_NEWLINES, PRETOK_F_SPM_STYLE },
+    /* davros's name for a tokenizer.json with no pre-tokenizer and a
+     * Prepend + Replace normalizer (hf_tokenizer.c): one word per fragment. */
+    { "davros-spm-bpe", PRETOK_NONE, PRETOK_F_SPM_STYLE | PRETOK_F_PREPEND | PRETOK_F_ADD_BOS },
 };
 
 PretokType pretok_lookup(const char *pre, int *flags) {

@@ -388,13 +388,14 @@ TernaryError tokenizer_load_from_gguf(Tokenizer *t, const GGUFHeader *hdr) {
                     pretok_type_name((PretokType)t->pretok_type));
         t->byte_encode = !(pre_flags & PRETOK_F_SPM_STYLE);
         t->escape_whitespace = (pre_flags & PRETOK_F_SPM_STYLE) != 0;
+        t->prepend_space = (pre_flags & PRETOK_F_PREPEND) != 0;
         t->ignore_merges = (pre_flags & PRETOK_F_IGNORE_MERGES) != 0;
         t->tables->newline_whole = (pre_flags & PRETOK_F_GEMMA4) != 0;
     }
     {
         const GGUFMeta *m = gguf_meta_find(hdr, "tokenizer.ggml.add_space_prefix");
         t->add_space_prefix = (m && m->val_type == GGUF_VAL_BOOL) ? m->val.boolean != 0
-                            : t->vocab_type == TN_VOCAB_SPM && !gemma1;
+                            : (t->vocab_type == TN_VOCAB_SPM && !gemma1) || t->prepend_space;
         m = gguf_meta_find(hdr, "tokenizer.ggml.normalizer.lowercase");
         t->wpm_lowercase = (m && m->val_type == GGUF_VAL_BOOL) ? m->val.boolean != 0 : 1;
         m = gguf_meta_find(hdr, "tokenizer.ggml.normalizer.strip_accents");

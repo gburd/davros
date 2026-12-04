@@ -686,11 +686,14 @@ static int put_pretoken(const Tokenizer *t, Work *w, const char *p, size_t len, 
     return 0;
 }
 
-static int encode_bpe(const Tokenizer *t, Work *w, const char *text, size_t len, Out *o) {
+/* prefix: a U+2581 before the text (davros-spm-bpe, at the start and after
+ * a special, as an HF Prepend normalizer runs per segment). */
+static int encode_bpe(const Tokenizer *t, Work *w, const char *text, size_t len, int prefix,
+                      Out *o) {
     char *esc = NULL;
     if (t->escape_whitespace) {   /* gemma4: escape first, split the escaped text */
         size_t n;
-        if (escape_spaces(w, text, len, 0, &n)) return -1;
+        if (escape_spaces(w, text, len, prefix, &n)) return -1;
         esc = (char *)malloc(n + 1);
         if (!esc) return -1;
         memcpy(esc, w->buf, n);
@@ -854,7 +857,7 @@ static int encode_fragment(Tokenizer *t, Work *w, const char *text, size_t len, 
         o->n += tn_rwkv_encode(t, text, len, o->ids + o->n, o->max - o->n, &o->overflow);
         rc = 0;
         break;
-    default:           rc = encode_bpe(t, w, text, len, o); break;
+    default: rc = encode_bpe(t, w, text, len, t->prepend_space && *prev_special, o); break;
     }
     *prev_special = 0;
     return (rc < 0 || o->overflow) ? -1 : 0;

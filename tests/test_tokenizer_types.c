@@ -402,6 +402,51 @@ static void test_bpe_gemma4(void) {
     tokenizer_free(&t);
 }
 
+/* "davros-spm-bpe": a tokenizer.json with no pre-tokenizer and a Prepend +
+ * Replace normalizer (Zamba2's Llama-2 BPE). The whole fragment is one
+ * word, U+2581 before it and for every space; after a special token the
+ * next fragment gets its own U+2581, as HF tokenizers' per-segment
+ * normalizer gives it. */
+static void test_bpe_prepend(void) {
+    static char hex[256][7];
+    const char *toks[3 + 256 + 9];
+    int32_t ty[3 + 256 + 9];
+    int n = 0;
+    toks[n] = "<unk>"; ty[n++] = 3;
+    toks[n] = "<s>"; ty[n++] = 3;
+    toks[n] = "</s>"; ty[n++] = 3;
+    for (int c = 0; c < 256; c++) { snprintf(hex[c], sizeof(hex[c]), "<0x%02X>", c); toks[n] = hex[c]; ty[n++] = 6; }
+    const int P = n;
+    const char *pieces[] = { SP, "a", "b", SP "a", SP "ab", "ab", "\n", "b\n", "b\na" };
+    for (int i = 0; i < 9; i++) { toks[n] = pieces[i]; ty[n++] = 1; }
+    const char *merges[] = { SP " a", SP "a b", "a b", "b \n", "b\n a" };
+    Buf b = { 0 };
+    kv_str(&b, "tokenizer.ggml.model", "gpt2");
+    kv_str(&b, "tokenizer.ggml.pre", "davros-spm-bpe");
+    kv_strs(&b, "tokenizer.ggml.tokens", toks, n);
+    kv_i32s(&b, "tokenizer.ggml.token_type", ty, n);
+    kv_strs(&b, "tokenizer.ggml.merges", merges, 5);
+    kv_u32(&b, "tokenizer.ggml.bos_token_id", 1);
+    kv_u32(&b, "tokenizer.ggml.eos_token_id", 2);
+    Tokenizer t;
+    TEST_ASSERT(load(&t, &b), "load davros-spm-bpe vocab");
+    TEST_ASSERT(t.vocab_type == TN_VOCAB_BPE && !t.byte_encode && t.escape_whitespace &&
+                    t.prepend_space && t.add_space_prefix,
+                "davros-spm-bpe: raw UTF-8 BPE, U+2581 spaces and a U+2581 prefix");
+    /* "ab ab" -> "_ab_ab": one word, no split at the space */
+    EXPECT_IDS(&t, "ab ab", P + 4, P + 4);
+    /* no newline split either: "b\na" merges across it */
+    EXPECT_IDS(&t, "b\na", P + 0, P + 8);
+    /* a leading space: "__ab" -> "_" "_ab" */
+    EXPECT_IDS(&t, " ab", P + 0, P + 4);
+    /* after </s> the fragment is prefixed again */
+    EXPECT_IDS(&t, "ab</s>ab", P + 4, 2, P + 4);
+    /* bytes with no piece: <0xHH> */
+    EXPECT_IDS(&t, "a\xC3\xA9", P + 3, 3 + 0xC3, 3 + 0xA9);
+    EXPECT_ROUNDTRIP(&t, "ab ab b");
+    tokenizer_free(&t);
+}
+
 static void test_bpe_byte_level(void) {
     /* GPT-2 byte-level vocabulary: "Ġ" is the space byte */
     const char *toks[] = { "<|endoftext|>", "h", "i", "\xC4\xA0", "hi", "\xC4\xA0hi", "!", "\xC3\xA2" };
@@ -570,6 +615,7 @@ int main(void) {
     RUN_TEST(test_ugm);
     RUN_TEST(test_rwkv);
     RUN_TEST(test_bpe_gemma4);
+    RUN_TEST(test_bpe_prepend);
     RUN_TEST(test_bpe_byte_level);
     RUN_TEST(test_unknown_pre_tokenizer);
     RUN_TEST(test_bpe_malformed_utf8);

@@ -42,7 +42,8 @@ enum {
     PRETOK_F_SPM_STYLE     = 4, /* spaces -> U+2581, raw UTF-8 pieces, <0xHH> bytes */
     PRETOK_F_UNKNOWN       = 8, /* name not known to davros: DEFAULT used */
     PRETOK_F_APPROX        = 16,/* known name, pipeline only approximated */
-    PRETOK_F_GEMMA4        = 32 /* llama.cpp GEMMA4 quirks: newline runs whole, BOS forced on */
+    PRETOK_F_GEMMA4        = 32,/* llama.cpp GEMMA4 quirks: newline runs whole, BOS forced on */
+    PRETOK_F_PREPEND       = 64 /* a U+2581 before each text fragment (an HF Prepend normalizer) */
 };
 
 /* tokenizer.ggml.pre value (NULL or "" = key absent) -> type and PRETOK_F_*

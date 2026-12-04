@@ -1143,6 +1143,18 @@ static void test_pretokenizer_pipeline(void) {
                         SEQ("{\"type\":\"Digits\",\"individual_digits\":true,\"x\":1},"
                             BL("false", "true"))) == '\0',
                 "an unknown field refused");
+#define PREPEND_NORM(rep) "{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"Prepend\"," \
+    "\"prepend\":\"\u2581\"}," rep "]}"
+#define SPACE_REP "{\"type\":\"Replace\",\"pattern\":{\"String\":\" \"},\"content\":\"\u2581\"}"
+    TEST_ASSERT(strcmp(pre_of(dir, PREPEND_NORM(SPACE_REP), "null"), "davros-spm-bpe") == 0,
+                "no pre-tokenizer, Prepend + Replace normalizer (Zamba2): davros-spm-bpe");
+    TEST_ASSERT(*pre_of(dir, "{\"type\":\"Sequence\",\"normalizers\":[" SPACE_REP "]}", "null") ==
+                    '\0',
+                "the Replace without the Prepend refused");
+    TEST_ASSERT(*pre_of(dir, PREPEND_NORM(SPACE_REP), BL("false", "true")) == '\0',
+                "the Prepend normalizer before a ByteLevel pre-tokenizer refused");
+#undef PREPEND_NORM
+#undef SPACE_REP
 }
 
 static void test_refusals(void) {

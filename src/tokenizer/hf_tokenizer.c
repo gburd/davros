@@ -95,6 +95,12 @@ static const struct {
      * normalizer, <0xHH> byte fallback. llama.cpp's hash names it gemma4
      * (or a vocabulary-specific alias with the same pipeline). */
     { "Split(String= ,MergedWithPrevious,invert=0)", "Replace( =\xe2\x96\x81)", "gemma4" },
+    /* SentencePiece-style BPE with no pre-tokenizer (Llama 2's tokenizer as
+     * tokenizer.json alone, e.g. Zamba2): the whole text one word, U+2581
+     * put before it and for every space by the normalizer. llama.cpp has no
+     * name for it (its converter turns such a file into an SPM vocabulary
+     * with equal scores), so the name is davros's own. */
+    { "", "Prepend(\xe2\x96\x81) Replace( =\xe2\x96\x81)", "davros-spm-bpe" },
 };
 
 /* A growing signature string; full is set when it no longer fits. */
@@ -141,7 +147,8 @@ static const char *bool_field(const JsonValue *o, const char *key, int def) {
  * An unknown type or field goes in as its name, so it matches nothing and
  * the message shows it. HF's defaults stand for absent fields. */
 static void pre_sig(Sig *g, const JsonValue *p) {
-    const JsonValue *t = p && p->type == JV_OBJ ? json_value_get(p, "type") : NULL;
+    if (!p || p->type == JV_NULL) return;   /* no pre-tokenizer: "" */
+    const JsonValue *t = p->type == JV_OBJ ? json_value_get(p, "type") : NULL;
     if (!t || t->type != JV_STR) {
         sig_add(g, g->n ? " ?" : "?");
         return;
@@ -206,7 +213,24 @@ static void pre_sig(Sig *g, const JsonValue *p) {
 static void norm_sig(Sig *g, const JsonValue *n) {
     if (!n || n->type == JV_NULL) return;
     const JsonValue *t = n->type == JV_OBJ ? json_value_get(n, "type") : NULL;
+    if (json_value_is_str(t, "Sequence")) {
+        static const char *const k[] = { "type", "normalizers", NULL };
+        const JsonValue *seq = json_value_get(n, "normalizers");
+        if (!keys_known(g, n, k) || !seq || seq->type != JV_ARR) return;
+        for (int i = 0; i < seq->n; i++) norm_sig(g, &seq->v[i]);
+        return;
+    }
+    if (g->n) sig_add(g, " ");
     sig_add(g, t && t->type == JV_STR ? t->s : "?");
+    if (json_value_is_str(t, "Prepend")) {
+        static const char *const k[] = { "type", "prepend", NULL };
+        const JsonValue *pp = json_value_get(n, "prepend");
+        if (!keys_known(g, n, k)) return;
+        sig_add(g, "(");
+        sig_add(g, pp && pp->type == JV_STR ? pp->s : "?");
+        sig_add(g, ")");
+        return;
+    }
     if (!json_value_is_str(t, "Replace")) return;
     static const char *const k[] = { "type", "pattern", "content", NULL };
     if (!keys_known(g, n, k)) return;
