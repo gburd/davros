@@ -1321,6 +1321,48 @@ static void moe_split(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     host_ffn_free(&h);
 }
 
+/* Part 18, the promise itself (review w8-cu8c-1 F1): a first part of a MoE
+ * model without the classifier (whose cuBLAS switch at 8 rows would bound
+ * it first), without copies (every dense weight on cu_kq_gemm through 32
+ * rows) and with a short context (no attention split), so only the MoE
+ * layers bound cu_model_same_kernel_rows(8). Each of its rows 0..7 in a
+ * step of every size up to that bound has the bits of an 8-row step. */
+static void moe_same_rows(CuDev *d, const LoadedModel *M) {
+    enum { R = 32 };
+    const Config *c = &M->config;
+    const int dim = c->dim;
+    const char *old = getenv("DAVROS_CU_F16_COPIES_MB");
+    char keep[32] = "", err[256] = "";
+    if (old) snprintf(keep, sizeof(keep), "%s", old);
+    setenv("DAVROS_CU_F16_COPIES_MB", "0", 1);
+    const MoEConfig *mc = &M->moe_config;
+    const int L = c->n_layers;
+    CuModel *p = cu_model_create(d, c, &M->weights, mc, 0, L - 1, R, 256, R, err, sizeof(err));
+    if (old) setenv("DAVROS_CU_F16_COPIES_MB", keep, 1);
+    else unsetenv("DAVROS_CU_F16_COPIES_MB");
+    float *h8 = (float *)malloc((size_t)8 * dim * sizeof(float));
+    float *hn = (float *)malloc((size_t)R * dim * sizeof(float));
+    TEST_ASSERT(p && h8 && hn, "MoE: a headless part without copies (32 slots)");
+    if (!p || !h8 || !hn) { printf("  %s\n", err); free(h8); free(hn); cu_model_free(p); return; }
+    const int S = cu_model_same_kernel_rows(p, 8);
+    int tk[R], ps[R], sl[R];
+    unsigned char wt[R];
+    for (int i = 0; i < R; i++) { tk[i] = 1 + (29 * i) % 1000; ps[i] = 0; sl[i] = i; wt[i] = 1; }
+    int ok = fwd(p, tk, ps, sl, wt, 8, h8) == 0, worst = 8;
+    for (int n = 9; ok && n <= S && n <= R; n++) {
+        ok = fwd(p, tk, ps, sl, wt, n, hn) == 0;
+        int same = 0;
+        for (int i = 0; ok && i < 8; i++)
+            same += memcmp(h8 + (size_t)i * dim, hn + (size_t)i * dim, dim * sizeof(float)) == 0;
+        if (same < worst) worst = same;
+    }
+    printf("  MoE, no head, no copies: same_kernel_rows(8) = %d; rows 0..7 of every step up to it: "
+           "at worst %d/8 the 8-row step's bits\n", S, worst);
+    TEST_ASSERT(ok && worst == 8, "MoE: steps within same_kernel_rows(8) keep the 8-row bits");
+    free(h8); free(hn);
+    cu_model_free(p);
+}
+
 /* Part 18: a MoE model on the device alone, its routed experts on the
  * expert kernels (row 5-18): cu_model_fixed_bytes plus the KV covers the
  * part as in part 12 (without copies); 8 single rows of slot 0 against the
@@ -1425,6 +1467,7 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     }
     free(gl); free(one);
     cu_model_free(p);
+    moe_same_rows(d, M);
 }
 
 /* cu_model_supported refuses every Config and weight feature the kernels do

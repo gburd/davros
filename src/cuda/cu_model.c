@@ -2285,6 +2285,10 @@ int cu_model_same_kernel_rows(const CuModel *m, int rows) {
             if (!ws[j]->q && !ws[j]->tr) continue;   /* the host's FFN (MoE split) */
             lim = same_rows_w(m, ws[j], rows, lim);
         }
+        /* A device MoE layer's router and experts switch kernels past
+         * CU_GEMV_MAX_ROWS rows (record_moe: cuBLAS, cu_moe_gemm). */
+        if (y->ex.router && rows <= CU_GEMV_MAX_ROWS && lim > CU_GEMV_MAX_ROWS)
+            lim = CU_GEMV_MAX_ROWS;
     }
     if (m->attn_split > 1 && rows <= CU_GEMV_MAX_ROWS && lim > CU_GEMV_MAX_ROWS) lim = CU_GEMV_MAX_ROWS;
     return lim > rows ? lim : rows;
