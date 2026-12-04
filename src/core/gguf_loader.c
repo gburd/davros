@@ -3,6 +3,7 @@
 #include "transformer/mamba.h"
 #include "transformer/nemotron_h.h"
 #include "transformer/rwkv7.h"
+#include "transformer/rwkv6.h"
 #include "transformer/gemma4.h"
 #include "core/gguf_quant.h"
 #include "core/moe_config.h"
@@ -424,7 +425,7 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
     "llama", "llama4", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen35", "qwen35moe", "qwen3next",
-    "deepseek2", "mamba", "mamba2", "granitehybrid", "falcon-h1", "jamba", "lfm2", "rwkv7",
+    "deepseek2", "mamba", "mamba2", "granitehybrid", "falcon-h1", "jamba", "lfm2", "rwkv6", "rwkv7",
     "nemotron_h_moe", "gemma", "gemma2", "gemma3", "gemma4", "phi2", "phi3", "phimoe", "gpt-oss",
     "smollm3", "starcoder2", "granite", "granitemoe", "olmo2", "olmoe", "minimax-m2", "falcon",
     "command-r", "cohere2",
@@ -1078,7 +1079,8 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
     /* RWKV-7 has no attention heads (head_count 0): one notional head, as
      * Mamba's, for the generic RunState; its LayerNorms take
      * attention.layer_norm_epsilon. */
-    if (strcmp(arch, "rwkv7") == 0 && cfg->n_heads <= 0) cfg->n_heads = 1;
+    if ((strcmp(arch, "rwkv7") == 0 || strcmp(arch, "rwkv6") == 0) && cfg->n_heads <= 0)
+        cfg->n_heads = 1;
     if (strcmp(arch, "mamba") == 0 || strcmp(arch, "mamba2") == 0) {
         char ik[128];
         snprintf(ik, sizeof(ik), "%s.ssm.inner_size", arch);
@@ -1099,7 +1101,7 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         strcmp(arch, "jamba") != 0 && strcmp(arch, "lfm2") != 0)
         cfg->n_kv_heads = (int)gguf_meta_u32(hdr, kv_head_key, (uint32_t)cfg->n_heads);
     if ((strcmp(arch, "mamba") == 0 || strcmp(arch, "mamba2") == 0 ||
-         strcmp(arch, "rwkv7") == 0) && cfg->n_kv_heads <= 0)
+         strcmp(arch, "rwkv7") == 0 || strcmp(arch, "rwkv6") == 0) && cfg->n_kv_heads <= 0)
         cfg->n_kv_heads = cfg->n_heads;
     /* 2026-11-10: attention divides n_heads by n_kv_heads and maps head h to
      * KV head h / (n_heads / n_kv_heads); 0 raised SIGFPE and a count that
@@ -1268,9 +1270,10 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         if (cfg->rms_norm_eps <= 0.0f || cfg->rms_norm_eps > 1e-3f)
             cfg->rms_norm_eps = 1e-5f; /* sanity clamp */
     }
-    /* RWKV-7: LayerNorms everywhere (output_norm with a bias, its other
-     * norms in rwkv7.c), their epsilon attention.layer_norm_epsilon. */
-    if (strcmp(hdr->arch, "rwkv7") == 0) {
+    /* RWKV-7 and RWKV-6: LayerNorms everywhere (output_norm with a bias,
+     * the other norms in rwkv7.c / rwkv6.c), their epsilon
+     * attention.layer_norm_epsilon. */
+    if (strcmp(hdr->arch, "rwkv7") == 0 || strcmp(hdr->arch, "rwkv6") == 0) {
         char ek[128];
         snprintf(ek, sizeof(ek), "%s.attention.layer_norm_epsilon", hdr->arch);
         cfg->layer_norm = 1;   /* output_norm is a LayerNorm with a bias */
@@ -1818,8 +1821,8 @@ static TernaryError gemma4_moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
 TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
     moe_config_init_dense(mc);
 
-    if (strcmp(hdr->arch, "rwkv7") == 0) {
-        mc->is_rwkv7 = 1;
+    if (strcmp(hdr->arch, "rwkv7") == 0 || strcmp(hdr->arch, "rwkv6") == 0) {
+        mc->is_rwkv7 = 1;   /* the RWKV stack and its recurrent state, either version */
         return TN_OK;
     }
     if (strcmp(hdr->arch, "mamba") == 0) {
@@ -3235,6 +3238,97 @@ static TernaryError weights_from_gguf_rwkv7(TransformerWeights *w, const Config 
     return load_bf16_embedding_and_output(w, cfg, hdr, store, 1);
 }
 
+/* RWKV-6 (llama.cpp rwkv6.cpp load_arch_tensors): every layer's LayerNorms,
+ * lerps, the token-shift and decay LoRAs and the projections
+ * (transformer/rwkv6.h), held in an Rwkv7Weights whose v6 member is them
+ * (the RWKV stack's recurrent state and refusals cover both versions). The
+ * projections in any type the dense kernels run; time_mix_w2 decoded to F32
+ * (its five [dim][extra] matrices are read row by row). */
+static TernaryError weights_from_gguf_rwkv6(TransformerWeights *w, const Config *cfg,
+                                            const GGUFHeader *hdr, GGUFWeightStore *store) {
+    char k[128], nm[128];
+#define MK(suffix) (snprintf(k, sizeof(k), "%s." suffix, hdr->arch), k)
+    Rwkv7Weights *r7 = (Rwkv7Weights *)calloc(1, sizeof(*r7));
+    Rwkv6Weights *rw = (Rwkv6Weights *)calloc(1, sizeof(*rw));
+    if (!r7 || !rw) {
+        free(r7);
+        free(rw);
+        return TN_ERR_OOM;
+    }
+    r7->v6 = rw;
+    w->rwkv7 = r7;   /* owned by w from here on (weights_free_pointers) */
+    const int D = cfg->dim;
+    rw->n_layers = r7->n_layers = cfg->n_layers;
+    rw->dim = r7->dim = D;
+    rw->ffn = r7->ffn = cfg->hidden_dim;
+    rw->head_size = r7->head_size = (int)gguf_meta_u32(hdr, MK("wkv.head_size"), 0);
+    rw->n_extra = (int)gguf_meta_u32(hdr, MK("time_mix_extra_dim"), 0);
+    rw->n_decay = (int)gguf_meta_u32(hdr, MK("time_decay_extra_dim"), 0);
+    rw->rescale_every = (int)gguf_meta_u32(hdr, MK("rescale_every_n_layers"), 0);
+    rw->norm_eps = gguf_meta_f32(hdr, MK("attention.layer_norm_epsilon"), 1e-5f);
+    const uint32_t kv = gguf_meta_u32(hdr, MK("attention.head_count_kv"), 0);
+#undef MK
+    if (rw->head_size <= 0 || D % rw->head_size != 0 || rw->head_size > 1024 ||
+        rw->n_extra <= 0 || rw->n_decay <= 0 || 5 * rw->n_extra > D || rw->n_decay > D ||
+        rw->ffn <= 0 || rw->rescale_every < 0) {
+        fprintf(stderr, "[gguf_loader] rwkv6: missing or unsupported wkv.head_size, LoRA ranks "
+                        "or feed_forward_length\n");
+        return TN_ERR_INVALID_CONFIG;
+    }
+    /* QRWKV-6 (rwkv6qwen2) and grouped K/V heads are another layout. */
+    if (kv != 0 && kv != (uint32_t)(D / rw->head_size)) {
+        fprintf(stderr, "[gguf_loader] rwkv6: grouped key/value heads (head_count_kv %u) are "
+                        "not supported\n", kv);
+        return TN_ERR_UNSUPPORTED;
+    }
+    rw->layers = (Rwkv6Layer *)calloc((size_t)cfg->n_layers, sizeof(Rwkv6Layer));
+    if (!rw->layers) return TN_ERR_OOM;
+    rw->emb_norm = norm_to_f32(hdr, "token_embd_norm.weight", (size_t)D, store);
+    rw->emb_norm_b = norm_to_f32(hdr, "token_embd_norm.bias", (size_t)D, store);
+    w->rms_final_weight = norm_to_f32(hdr, "output_norm.weight", (size_t)D, store);
+    w->final_norm_b = norm_to_f32(hdr, "output_norm.bias", (size_t)D, store);
+    if (!rw->emb_norm || !rw->emb_norm_b || !w->rms_final_weight || !w->final_norm_b)
+        return TN_ERR_INVALID_WEIGHTS;
+#define RN(dst, suffix, n) do { snprintf(nm, sizeof(nm), "blk.%d." suffix, l);              \
+        if (!((dst) = norm_to_f32(hdr, nm, (size_t)(n), store))) return TN_ERR_INVALID_WEIGHTS; \
+    } while (0)
+#define RP(dst, type, suffix, rows, cols) do { tn_i8 *p_;                                    \
+        snprintf(nm, sizeof(nm), "blk.%d." suffix, l);                                       \
+        TernaryError pe_ = load_proj_typed(hdr, store, nm, (rows), (cols), &p_, &(type));   \
+        if (pe_ != TN_OK) return pe_;                                                        \
+        (dst) = (const uint8_t *)p_; } while (0)
+    for (int l = 0; l < cfg->n_layers; l++) {
+        Rwkv6Layer *L = &rw->layers[l];
+        RN(L->att_norm, "attn_norm.weight", D);
+        RN(L->att_norm_b, "attn_norm.bias", D);
+        RN(L->ffn_norm, "attn_norm_2.weight", D);
+        RN(L->ffn_norm_b, "attn_norm_2.bias", D);
+        RN(L->lerp_x, "time_mix_lerp_x.weight", D);
+        RN(L->lerp, "time_mix_lerp_fused.weight", (size_t)5 * D);
+        RN(L->decay, "time_mix_decay.weight", D);
+        RN(L->first, "time_mix_first.weight", D);
+        RN(L->ln, "time_mix_ln.weight", D);
+        RN(L->ln_b, "time_mix_ln.bias", D);
+        RN(L->cm_lerp_k, "channel_mix_lerp_k.weight", D);
+        RN(L->cm_lerp_r, "channel_mix_lerp_r.weight", D);
+        RN(L->w2, "time_mix_w2.weight", (size_t)5 * D * rw->n_extra);
+        RP(L->wr, L->wr_t, "time_mix_receptance.weight", D, D);
+        RP(L->wk, L->wk_t, "time_mix_key.weight", D, D);
+        RP(L->wv, L->wv_t, "time_mix_value.weight", D, D);
+        RP(L->wg, L->wg_t, "time_mix_gate.weight", D, D);
+        RP(L->wo, L->wo_t, "time_mix_output.weight", D, D);
+        RP(L->w1, L->w1_t, "time_mix_w1.weight", 5 * rw->n_extra, D);
+        RP(L->d1, L->d1_t, "time_mix_decay_w1.weight", rw->n_decay, D);
+        RP(L->d2, L->d2_t, "time_mix_decay_w2.weight", D, rw->n_decay);
+        RP(L->ck, L->ck_t, "channel_mix_key.weight", rw->ffn, D);
+        RP(L->cv, L->cv_t, "channel_mix_value.weight", D, rw->ffn);
+        RP(L->cr, L->cr_t, "channel_mix_receptance.weight", D, D);
+    }
+#undef RN
+#undef RP
+    return load_bf16_embedding_and_output(w, cfg, hdr, store, 1);
+}
+
 static TernaryError weights_from_gguf_mamba(TransformerWeights *w, const Config *cfg,
                                             const GGUFHeader *hdr, const MoEConfig *mc,
                                             GGUFWeightStore *store) {
@@ -4230,6 +4324,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
     if (arch_is_encoder(hdr->arch)) return weights_from_gguf_encoder(w, cfg, hdr, store);
 
     if (strcmp(hdr->arch, "rwkv7") == 0) return weights_from_gguf_rwkv7(w, cfg, hdr, store);
+    if (strcmp(hdr->arch, "rwkv6") == 0) return weights_from_gguf_rwkv6(w, cfg, hdr, store);
 
     /* Phase 22-SSM: Mamba (pure state-space model). */
     if (strcmp(hdr->arch, "mamba") == 0) {

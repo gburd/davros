@@ -61,7 +61,8 @@ typedef struct Rwkv7Weights {
     int n_decay, n_iclr, n_vres, n_gate;     /* the LoRA ranks */
     float norm_eps;                          /* the LayerNorms' epsilon */
     const float *emb_norm, *emb_norm_b;      /* token_embd_norm [dim] */
-    Rwkv7Layer *layers;                      /* [n_layers] */
+    Rwkv7Layer *layers;                      /* [n_layers]; NULL for RWKV-6 */
+    struct Rwkv6Weights *v6;                 /* RWKV-6 (rwkv6.h): its layers, else NULL */
 } Rwkv7Weights;
 
 typedef struct Rwkv7State {

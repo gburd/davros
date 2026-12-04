@@ -21,6 +21,7 @@
 #include "transformer/moe_router.h"
 #include "transformer/nemotron_h.h"
 #include "transformer/rwkv7.h"
+#include "transformer/rwkv6.h"
 #include "kv_cache/kv_pool.h"
 #include "kv_cache/kv_quant_ops.h"
 #include "kv_cache/kv_strategy.h"
@@ -4406,6 +4407,192 @@ static void test_rwkv7(void) {
     D = saved;
 }
 
+/* RWKV-6 (rwkv6, llama.cpp rwkv6.cpp): 2 layers of dim RD with heads of
+ * RHS (as the RWKV-7 fixture), token-shift LoRA rank R6E (x 5), decay
+ * LoRA rank RR, FFN RF, rescale_every_n_layers 1 (every layer's output is
+ * halved: the first layer's halving shows in the second's input, where the
+ * last one's would vanish in output_norm). */
+enum { R6E = 2 };
+static GGUFHeader *build_rwkv6(void) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "rwkv6");
+    meta_arch_u32(h, "embedding_length", RD);
+    meta_arch_u32(h, "block_count", 2);
+    meta_arch_u32(h, "attention.head_count", 0);
+    meta_arch_u32(h, "feed_forward_length", RF);
+    meta_arch_u32(h, "wkv.head_size", RHS);
+    meta_arch_u32(h, "time_mix_extra_dim", R6E);
+    meta_arch_u32(h, "time_decay_extra_dim", RR);
+    meta_arch_u32(h, "rescale_every_n_layers", 1);
+    meta_f32(h, "attention.layer_norm_epsilon", 1e-5f);
+    meta_arch_u32(h, "vocab_size", V);
+    tensor_f32(h, "token_embd.weight", RD, V);
+    tensor_f32(h, "output.weight", RD, V);
+    static const char *const vecs[] = { "token_embd_norm.weight", "token_embd_norm.bias",
+                                         "output_norm.weight", "output_norm.bias" };
+    for (int i = 0; i < 4; i++) tensor_f32(h, vecs[i], RD, 0);
+    for (int l = 0; l < 2; l++) {
+        char n[96];
+#define RT(suffix, a, b) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tensor_f32(h, n, a, b))
+        static const char *const lv[] = {
+            "attn_norm.weight", "attn_norm.bias", "attn_norm_2.weight", "attn_norm_2.bias",
+            "time_mix_lerp_x.weight", "time_mix_decay.weight", "time_mix_ln.weight",
+            "time_mix_ln.bias", "channel_mix_lerp_k.weight", "channel_mix_lerp_r.weight" };
+        for (int i = 0; i < 10; i++) {
+            snprintf(n, sizeof(n), "blk.%d.%s", l, lv[i]);
+            tensor_f32(h, n, RD, 0);
+        }
+        RT("time_mix_lerp_fused.weight", RD, 5);
+        RT("time_mix_first.weight", RHS, RD / RHS);
+        static const char *const sq[] = { "time_mix_receptance.weight", "time_mix_key.weight",
+                                           "time_mix_value.weight", "time_mix_gate.weight",
+                                           "time_mix_output.weight",
+                                           "channel_mix_receptance.weight" };
+        for (int i = 0; i < 6; i++) {
+            snprintf(n, sizeof(n), "blk.%d.%s", l, sq[i]);
+            tensor_f32(h, n, RD, RD);
+        }
+        RT("time_mix_w1.weight", RD, 5 * R6E);
+        RT("time_mix_w2.weight", R6E, (uint64_t)RD * 5);
+        RT("time_mix_decay_w1.weight", RD, RR);
+        RT("time_mix_decay_w2.weight", RR, RD);
+        RT("channel_mix_key.weight", RD, RF);
+        RT("channel_mix_value.weight", RF, RD);
+#undef RT
+    }
+    for (uint64_t t = 0; t < h->n_tensors; t++) {
+        GGUFTensor *g = &h->tensors[t];
+        const int norm = strstr(g->name, "norm") != NULL || strstr(g->name, "_ln.weight") != NULL;
+        const int bias = strstr(g->name, ".bias") != NULL;
+        float *d = (float *)g->data;
+        for (size_t i = 0; i < g->size_bytes / sizeof(float); i++)
+            d[i] = (norm && !bias ? 1.0f : 0.0f) +
+                   (norm ? 0.3f : 0.5f) * sinf(0.41f * (float)i + 0.67f * (float)t);
+    }
+    return h;
+}
+
+/* Scalar RWKV-6 forward of tokens 1 .. n_pos, written from llama.cpp's
+ * rwkv6.cpp and rwkv6-base.cpp graphs and ggml's wkv6 kernel (S[i][j], i
+ * the key channel): logits of the last. */
+static void ref_rwkv6(GGUFHeader *h, int n_pos, float *logits) {
+    float ap[2][RD], fp[2][RD], S[2][RD / RHS][RHS][RHS], x[RD];
+    memset(ap, 0, sizeof(ap));
+    memset(fp, 0, sizeof(fp));
+    memset(S, 0, sizeof(S));
+    char n[96];
+#define RW(suffix) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tdata(h, n))
+    for (int t = 0; t < n_pos; t++) {
+        r7_ln(x, tdata(h, "token_embd.weight") + (size_t)(t + 1) * RD,
+              tdata(h, "token_embd_norm.weight"), tdata(h, "token_embd_norm.bias"), RD, 1e-5f);
+        for (int l = 0; l < 2; l++) {
+            float a[RD], sx[RD], xxx[RD], lo[5 * R6E], xx[5][RD], r[RD], k[RD], v[RD], g[RD];
+            float w[RD], dl[RR], y[RD], o[RD];
+            r7_ln(a, x, RW("attn_norm.weight"), RW("attn_norm.bias"), RD, 1e-5f);
+            for (int i = 0; i < RD; i++) sx[i] = ap[l][i] - a[i];
+            for (int i = 0; i < RD; i++) xxx[i] = a[i] + sx[i] * RW("time_mix_lerp_x.weight")[i];
+            ref_matvec(lo, xxx, RW("time_mix_w1.weight"), RD, 5 * R6E);
+            for (int i = 0; i < 5 * R6E; i++) lo[i] = tanhf(lo[i]);
+            const float *w2 = RW("time_mix_w2.weight"), *mu = RW("time_mix_lerp_fused.weight");
+            for (int m = 0; m < 5; m++) {   /* w, k, v, r, g */
+                float mm[RD];
+                ref_matvec(mm, lo + m * R6E, w2 + (size_t)m * RD * R6E, R6E, RD);
+                for (int i = 0; i < RD; i++) xx[m][i] = a[i] + sx[i] * (mm[i] + mu[m * RD + i]);
+            }
+            memcpy(ap[l], a, sizeof(a));
+            ref_matvec(r, xx[3], RW("time_mix_receptance.weight"), RD, RD);
+            ref_matvec(k, xx[1], RW("time_mix_key.weight"), RD, RD);
+            ref_matvec(v, xx[2], RW("time_mix_value.weight"), RD, RD);
+            ref_matvec(g, xx[4], RW("time_mix_gate.weight"), RD, RD);
+            for (int i = 0; i < RD; i++) g[i] = g[i] * r7_sig(g[i]);
+            ref_matvec(dl, xx[0], RW("time_mix_decay_w1.weight"), RD, RR);
+            for (int i = 0; i < RR; i++) dl[i] = tanhf(dl[i]);
+            ref_matvec(w, dl, RW("time_mix_decay_w2.weight"), RR, RD);
+            for (int i = 0; i < RD; i++) w[i] = expf(-expf(w[i] + RW("time_mix_decay.weight")[i]));
+            const float *u = RW("time_mix_first.weight");
+            for (int hh = 0; hh < RD / RHS; hh++) {
+                const int b0 = hh * RHS;
+                for (int j = 0; j < RHS; j++) y[b0 + j] = 0.0f;
+                for (int i = 0; i < RHS; i++)
+                    for (int j = 0; j < RHS; j++) {
+                        const float kv = k[b0 + i] * v[b0 + j];
+                        y[b0 + j] += r[b0 + i] * (u[b0 + i] * kv + S[l][hh][i][j]);
+                        S[l][hh][i][j] = S[l][hh][i][j] * w[b0 + i] + kv;
+                    }
+                r7_ln(y + b0, y + b0, RW("time_mix_ln.weight") + b0, RW("time_mix_ln.bias") + b0,
+                      RHS, 64e-5f);
+            }
+            for (int i = 0; i < RD; i++) y[i] *= g[i];
+            ref_matvec(o, y, RW("time_mix_output.weight"), RD, RD);
+            for (int i = 0; i < RD; i++) x[i] += o[i];
+            float f[RD], xk[RD], xr[RD], hid[RF], rr[RD];
+            r7_ln(f, x, RW("attn_norm_2.weight"), RW("attn_norm_2.bias"), RD, 1e-5f);
+            for (int i = 0; i < RD; i++) {
+                xk[i] = f[i] + (fp[l][i] - f[i]) * RW("channel_mix_lerp_k.weight")[i];
+                xr[i] = f[i] + (fp[l][i] - f[i]) * RW("channel_mix_lerp_r.weight")[i];
+            }
+            memcpy(fp[l], f, sizeof(f));
+            ref_matvec(hid, xk, RW("channel_mix_key.weight"), RD, RF);
+            for (int i = 0; i < RF; i++) hid[i] = hid[i] > 0.0f ? hid[i] * hid[i] : 0.0f;
+            ref_matvec(o, hid, RW("channel_mix_value.weight"), RF, RD);
+            ref_matvec(rr, xr, RW("channel_mix_receptance.weight"), RD, RD);
+            for (int i = 0; i < RD; i++) x[i] += r7_sig(rr[i]) * o[i];
+            for (int i = 0; i < RD; i++) x[i] *= 0.5f;   /* rescale_every_n_layers 1 */
+        }
+    }
+#undef RW
+    float xo[RD];
+    r7_ln(xo, x, tdata(h, "output_norm.weight"), tdata(h, "output_norm.bias"), RD, 1e-5f);
+    const float *head = tdata(h, "output.weight");
+    for (int v = 0; v < V; v++) {
+        float acc = 0.0f;
+        for (int i = 0; i < RD; i++) acc += bf16_round(head[v * RD + i]) * xo[i];
+        logits[v] = acc;
+    }
+}
+
+/* RWKV-6 loads with every tensor used and decodes 3 tokens as the scalar
+ * reference does; it was refused as an unknown architecture. */
+static void test_rwkv6(void) {
+    int saved = D;
+    D = RD;
+    GGUFHeader *h = build_rwkv6();
+    Loaded L;
+    TernaryError e = load(h, &L);
+    TEST_ASSERT(e == TN_OK && weights_gguf_last_unused_count() == 0,
+                "rwkv6 fixture loads, every tensor used");
+    if (e == TN_OK) {
+        TEST_ASSERT(L.w.rwkv7 && L.w.rwkv7->v6 && L.mc.is_rwkv7 && moe_is_recurrent(&L.mc) &&
+                        L.w.rwkv7->v6->rescale_every == 1,
+                    "rwkv6: on the RWKV stack, recurrent, rescaled every layer");
+        float ref[V], mx = 0.0f, d = INFINITY;
+        ref_rwkv6(h, 3, ref);
+        RunState s;
+        L.cfg.seq_len = 8;
+        if (run_state_alloc_model(&s, &L.cfg, &L.mc, 8) == TN_OK) {
+            if (rwkv7_state_alloc(&s.rwkv7, L.w.rwkv7) == TN_OK) {
+                const float *lg = NULL;
+                for (int pos = 0; pos < 3; pos++)
+                    lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &s, &L.mc, NULL);
+                d = 0.0f;
+                for (int v = 0; lg && v < V; v++) {
+                    mx = fmaxf(mx, fabsf(ref[v]));
+                    d = fmaxf(d, fabsf(lg[v] - ref[v]));
+                }
+                if (!lg) d = INFINITY;
+            }
+            run_state_free_model(&s, &L.cfg, &L.mc);
+        }
+        char msg[128];
+        snprintf(msg, sizeof(msg), "rwkv6 decode matches the reference (%.3g of %.3g)",
+                 (double)d, (double)mx);
+        TEST_ASSERT(mx > 0.0f && d <= 1e-4f * mx + 1e-5f, msg);
+    }
+    unload(&L, h);
+    D = saved;
+}
+
 static void test_nemotron_h_layer_kinds(void) {
     int saved = D;
     D = NH_D;
@@ -6914,6 +7101,7 @@ int main(void) {
     RUN_TEST(test_jamba);
     RUN_TEST(test_lfm2);
     RUN_TEST(test_rwkv7);
+    RUN_TEST(test_rwkv6);
     RUN_TEST(test_gemma_matches_reference);
     RUN_TEST(test_gemma4_matches_reference);
     RUN_TEST(test_gemma4_variants_refused);

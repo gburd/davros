@@ -4,6 +4,7 @@
  */
 
 #include "transformer/rwkv7.h"
+#include "transformer/rwkv6.h"
 #include "memory/aligned_alloc.h"
 #include "memory/safe_alloc.h"
 #include "memory/thread_buf.h"
@@ -15,6 +16,7 @@
 
 void rwkv7_weights_free(Rwkv7Weights *rw) {
     if (!rw) return;
+    rwkv6_weights_free(rw->v6);
     free(rw->layers);
     free(rw);
 }
@@ -164,6 +166,7 @@ static void channel_mix(float *out, const float *f, float *prev, const Rwkv7Laye
 
 TernaryError rwkv7_forward(float *x, int pos, const Rwkv7Weights *rw, Rwkv7State *st,
                            ThreadPool *tp) {
+    if (rw && rw->v6) return rwkv6_forward(x, pos, rw->v6, st, tp);
     if (!x || !rw || !st || pos < 0 || (pos != 0 && pos != st->pos)) return TN_ERR_INVALID_ARGS;
     if (pos == 0) state_reset(rw, st);
     const int D = rw->dim;
