@@ -415,7 +415,11 @@ static void test_bpe_prepend(void) {
     toks[n] = "<unk>"; ty[n++] = 3;
     toks[n] = "<s>"; ty[n++] = 3;
     toks[n] = "</s>"; ty[n++] = 3;
-    for (int c = 0; c < 256; c++) { snprintf(hex[c], sizeof(hex[c]), "<0x%02X>", c); toks[n] = hex[c]; ty[n++] = 6; }
+    for (int c = 0; c < 256; c++) {
+        snprintf(hex[c], sizeof(hex[c]), "<0x%02X>", c);
+        toks[n] = hex[c];
+        ty[n++] = 6;
+    }
     const int P = n;
     const char *pieces[] = { SP, "a", "b", SP "a", SP "ab", "ab", "\n", "b\n", "b\na" };
     for (int i = 0; i < 9; i++) { toks[n] = pieces[i]; ty[n++] = 1; }

@@ -474,7 +474,8 @@ static void test_zamba2_directory(void) {
         snprintf(cfg, sizeof(cfg),
                  "{\"model_type\":\"zamba2\",\"hidden_size\":4,\"num_hidden_layers\":2,"
                  "\"num_attention_heads\":1,\"num_key_value_heads\":1,\"vocab_size\":8,"
-                 "\"layers_block_type\":[\"mamba\",\"hybrid\"],\"use_shared_attention_adapter\":true,"
+                 "\"layers_block_type\":[\"mamba\",\"hybrid\"],"
+                 "\"use_shared_attention_adapter\":true,"
                  "\"adapter_rank\":2,\"n_mamba_heads\":2,\"mamba_d_state\":4,"
                  "\"time_step_min\":0.001%s%s%s}",
                  strstr(cases[i].extra, "use_mem_rope") ? "" : ",\"use_mem_rope\":true",

@@ -236,7 +236,8 @@ static int zamba2_tensor_name(const char *hf, const int *hybrid, int n_hybrid, c
         { "self_attn.linear_v_adapter_list.", "zamba_v_lora" },
         { "feed_forward.gate_up_proj_adapter_list.", "zamba_gate_up_lora" },
     };
-    if (strcmp(hf, "model.embed_tokens.weight") == 0) return snprintf(out, cap, "token_embd.weight"), 1;
+    if (strcmp(hf, "model.embed_tokens.weight") == 0)
+        return snprintf(out, cap, "token_embd.weight"), 1;
     if (strcmp(hf, "model.final_layernorm.weight") == 0)
         return snprintf(out, cap, "output_norm.weight"), 1;
     if (strcmp(hf, "lm_head.weight") == 0) return snprintf(out, cap, "output.weight"), 1;
@@ -248,7 +249,8 @@ static int zamba2_tensor_name(const char *hf, const int *hybrid, int n_hybrid, c
     const char *rest = end + 1;
     if (strncmp(rest, "mamba_decoder.", 14) == 0) rest += 14;
     for (size_t i = 0; i < sizeof(mamba) / sizeof(mamba[0]); i++)
-        if (strcmp(rest, mamba[i].hf) == 0) return snprintf(out, cap, "blk.%ld.%s", l, mamba[i].gguf), 1;
+        if (strcmp(rest, mamba[i].hf) == 0)
+            return snprintf(out, cap, "blk.%ld.%s", l, mamba[i].gguf), 1;
     if (strcmp(rest, "linear.weight") == 0)
         return snprintf(out, cap, "blk.%ld.zamba_linear.weight", l), 1;
     if (strncmp(rest, "shared_transformer.", 19) != 0) return -1;
@@ -265,7 +267,9 @@ static int zamba2_tensor_name(const char *hf, const int *hybrid, int n_hybrid, c
         const long k = strtol(rest + n, &end, 10);
         if (end == rest + n || k < 0 || k >= n_hybrid) return -1;
         if (!first) return 0;
-        const char *ab = strcmp(end, ".0.weight") == 0 ? "a" : strcmp(end, ".1.weight") == 0 ? "b" : NULL;
+        const char *ab = strcmp(end, ".0.weight") == 0   ? "a"
+                         : strcmp(end, ".1.weight") == 0 ? "b"
+                                                         : NULL;
         if (!ab) return -1;
         return snprintf(out, cap, "blk.%d.%s_%s.weight", hybrid[k], adapter[i].gguf, ab), 1;
     }

@@ -3911,7 +3911,8 @@ static GGUFHeader *build_zamba2(void) {
      * (with the fill's weights one score dominates, and a change to Q or
      * to the rotation would not show). */
     static const char *const qk[] = { "shared.attn_q.weight", "shared.attn_k.weight",
-                                      "blk.1.zamba_q_lora_b.weight", "blk.1.zamba_k_lora_b.weight" };
+                                      "blk.1.zamba_q_lora_b.weight",
+                                      "blk.1.zamba_k_lora_b.weight" };
     for (int k = 0; k < 4; k++) {
         GGUFTensor *t = find_mut(h, qk[k]);
         float *w = (float *)t->data;
@@ -4006,7 +4007,10 @@ static void ref_zamba2(GGUFHeader *h, float *logits) {
                     }
                 }
                 for (int j = 0; j < ZKV; j++)
-                    for (int i = 0; i < ZHD; i++) { kc[p][j][i] = k[j * ZHD + i]; vc[p][j][i] = v[j * ZHD + i]; }
+                    for (int i = 0; i < ZHD; i++) {
+                        kc[p][j][i] = k[j * ZHD + i];
+                        vc[p][j][i] = v[j * ZHD + i];
+                    }
                 for (int hh = 0; hh < ZH; hh++) {
                     const int kv = hh / (ZH / ZKV);
                     double sc[NP], mx = -1e300, sum = 0.0;
