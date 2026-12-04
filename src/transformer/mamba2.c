@@ -74,7 +74,8 @@ static void scan_run(const ScanArgs *a, const Mamba2Run *run, int h) {
         const float *B = row + sh->d_inner + (size_t)g * (size_t)ds;
         const float *C = B + (size_t)sh->n_group * (size_t)ds;
         const size_t dt_at = (size_t)t * (size_t)a->d_in_proj + (size_t)a->dt_off + (size_t)h;
-        const float dt = softplus(a->zxbcdt[dt_at] + a->L->dt_b[h]);
+        float dt = softplus(a->zxbcdt[dt_at] + a->L->dt_b[h]);
+        if (dt < sh->dt_min) dt = sh->dt_min;
         const float dA = expf(dt * a->L->A[h]);
         float *y = a->y + (size_t)t * (size_t)sh->d_inner + (size_t)h * (size_t)hd;
         for (int i = 0; i < hd; i++) {

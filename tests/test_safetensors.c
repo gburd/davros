@@ -418,6 +418,105 @@ static void test_starcoder2_directory(void) {
 
 /* attn_q of 1 head of 4 rows: GGUF row 2i+j is HF row j*2+i, i.e. HF rows
  * [0,1,2,3] become [0,2,1,3]. */
+/* Zamba2 (modeling_zamba2.py): layer 1 hybrid of 2. Its tensors take
+ * davros's zamba2 names (the shared block as shared.*, adapter list entry
+ * 0 on the first hybrid layer), A_log becomes -exp(A_log), head_count_kv
+ * is per layer (0 on the Mamba layer), and the shapes davros does not run
+ * are refused by name. */
+static void test_zamba2_directory(void) {
+    static const char *const names[] = {
+        "model.embed_tokens.weight", "model.final_layernorm.weight",
+        "model.layers.0.mamba.A_log", "model.layers.1.mamba_decoder.mamba.A_log",
+        "model.layers.1.mamba_decoder.input_layernorm.weight", "model.layers.1.linear.weight",
+        "model.layers.1.shared_transformer.self_attn.q_proj.weight",
+        "model.layers.1.shared_transformer.self_attn.linear_q_adapter_list.0.0.weight",
+        "model.layers.1.shared_transformer.feed_forward.gate_up_proj_adapter_list.0.1.weight",
+    };
+    static const int rows[] = { 8, 4, 2, 2, 4, 4, 8, 2, 16 };
+    static const int cols[] = { 4, 0, 0, 0, 0, 4, 8, 8, 2 };
+    enum { NT = sizeof(names) / sizeof(names[0]) };
+    char json[4096] = "{";
+    static uint16_t data[1024];
+    size_t off = 0;
+    for (int t = 0; t < NT; t++) {
+        int n = rows[t] * (cols[t] ? cols[t] : 1);
+        for (int i = 0; i < n; i++) data[off / 2 + (size_t)i] = bf16((float)(i % 3));
+        char e[256];
+        if (cols[t])
+            snprintf(e, sizeof(e), "%s\"%s\":{\"dtype\":\"BF16\",\"shape\":[%d,%d],"
+                     "\"data_offsets\":[%zu,%zu]}", t ? "," : "", names[t], rows[t], cols[t],
+                     off, off + 2 * (size_t)n);
+        else
+            snprintf(e, sizeof(e), "%s\"%s\":{\"dtype\":\"BF16\",\"shape\":[%d],"
+                     "\"data_offsets\":[%zu,%zu]}", t ? "," : "", names[t], rows[t], off,
+                     off + 2 * (size_t)n);
+        strcat(json, e);
+        off += 2 * (size_t)n;
+    }
+    strcat(json, "}");
+    const char *dir = make_dir("davros_st_zamba2");
+    size_t nb;
+    uint8_t *b = st_bytes(json, data, off, &nb);
+    write_file(dir, "model.safetensors", b, nb);
+    free(b);
+    static const struct {
+        const char *extra, *why;
+    } cases[] = {
+        { "", NULL },
+        { ",\"num_mem_blocks\":2", "several shared blocks refused" },
+        { ",\"use_mem_rope\":false", "the shared block without RoPE refused" },
+        { ",\"time_step_limit\":[0.0,1.0]", "time_step_limit refused" },
+        { ",\"hidden_act\":\"silu\"", "an activation other than GELU refused" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char cfg[1024];
+        snprintf(cfg, sizeof(cfg),
+                 "{\"model_type\":\"zamba2\",\"hidden_size\":4,\"num_hidden_layers\":2,"
+                 "\"num_attention_heads\":1,\"num_key_value_heads\":1,\"vocab_size\":8,"
+                 "\"layers_block_type\":[\"mamba\",\"hybrid\"],\"use_shared_attention_adapter\":true,"
+                 "\"adapter_rank\":2,\"n_mamba_heads\":2,\"mamba_d_state\":4,"
+                 "\"time_step_min\":0.001%s%s%s}",
+                 strstr(cases[i].extra, "use_mem_rope") ? "" : ",\"use_mem_rope\":true",
+                 strstr(cases[i].extra, "hidden_act") ? "" : ",\"hidden_act\":\"gelu\"",
+                 cases[i].extra);
+        write_text(dir, "config.json", cfg);
+        SrcModel *m = NULL;
+        TernaryError e = src_model_open(&m, dir);
+        if (cases[i].why) {
+            TEST_ASSERT(e != TN_OK && !m, cases[i].why);
+            continue;
+        }
+        TEST_ASSERT(e == TN_OK && m, "zamba2 directory opens");
+        if (!m) continue;
+        const GGUFHeader *h = src_model_header(m);
+        const char *const want[] = { "token_embd.weight", "output_norm.weight", "blk.0.ssm_a",
+                                     "blk.1.ssm_a", "blk.1.attn_norm.weight",
+                                     "blk.1.zamba_linear.weight", "shared.attn_q.weight",
+                                     "blk.1.zamba_q_lora_a.weight",
+                                     "blk.1.zamba_gate_up_lora_b.weight" };
+        int all = 1;
+        for (size_t k = 0; k < sizeof(want) / sizeof(want[0]); k++)
+            all &= gguf_find_tensor(h, want[k]) != NULL;
+        TEST_ASSERT(all && strcmp(h->arch, "zamba2") == 0, "zamba2 tensors take davros's names");
+        /* bf16 of i % 3: A_log 0, 1 -> A -1, -e */
+        const GGUFTensor *a = gguf_find_tensor(h, "blk.0.ssm_a");
+        const float *av = a ? (const float *)a->data : NULL;
+        TEST_ASSERT(a && a->type == GGUF_TYPE_F32 && fabsf(av[0] + 1.0f) < 1e-6f &&
+                        fabsf(av[1] + expf(1.0f)) < 1e-5f,
+                    "zamba2: A = -exp(A_log), F32");
+        GGUFValType et;
+        const int32_t *kv = (const int32_t *)gguf_meta_array_data(
+            h, "zamba2.attention.head_count_kv", &et);
+        TEST_ASSERT(kv && et == GGUF_VAL_INT32 && kv[0] == 0 && kv[1] == 1 &&
+                        gguf_meta_u32(h, "zamba2.attention.key_length", 0) == 8 &&
+                        gguf_meta_u32(h, "zamba2.ssm.inner_size", 0) == 8 &&
+                        gguf_meta_u32(h, "zamba2.adapter_rank", 0) == 2 &&
+                        fabsf(gguf_meta_f32(h, "zamba2.ssm.dt_min", 0.0f) - 0.001f) < 1e-9f,
+                    "zamba2: per-layer KV heads, the 2-hidden head, the Mamba-2 shape, dt_min");
+        src_model_close(m);
+    }
+}
+
 static void test_llama_permute(void) {
     const char *dir = make_dir("davros_st_perm");
     char cfg[1024];
@@ -1248,6 +1347,7 @@ int main(void) {
     RUN_TEST(test_llama_permute);
     RUN_TEST(test_mistral_sliding_window);
     RUN_TEST(test_starcoder2_directory);
+    RUN_TEST(test_zamba2_directory);
     RUN_TEST(test_shards);
     RUN_TEST(test_sentencepiece);
     RUN_TEST(test_gpt_oss_mxfp4);

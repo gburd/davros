@@ -28,6 +28,14 @@
  * (NEMO_SHORTCONV) or attention with per-head Q and K RMSNorms and NEOX
  * RoPE by head_count_kv[l], then the dense FFN; its final norm is
  * token_embd_norm.
+ * Zamba2 (zamba2, from its Hugging Face directory: llama.cpp has no
+ * arch): Mamba-2 layers, and in every hybrid layer (NEMO_ZAMBA) one shared
+ * transformer block first runs on concat(x, e) with e the token's
+ * embedding, its own LoRA adapters per hybrid layer (NemoZamba), and its
+ * output t enters the layer's Mamba-2 mixer:
+ *   x += mamba2(RMSNorm(x + t) * attn_norm)
+ * The Mamba-2 dt is clamped below at ssm.dt_min (transformers'
+ * time_step_min); the other archs have no clamp.
  *
  * The state of one sequence (attention KV for the attention layers, conv
  * and SSM state for the Mamba layers) lives in a NemotronHState hung off
@@ -48,8 +56,9 @@
  * normed input, their outputs added. */
 /* NEMO_MAMBA1: Jamba's Mamba-1 mixer (transformer/mamba.h). */
 /* NEMO_SHORTCONV: LFM2's gated short convolution (NemoShortConv). */
+/* NEMO_ZAMBA: Zamba2's hybrid layer, the shared block then Mamba-2. */
 enum { NEMO_MAMBA = 0, NEMO_ATTN = 1, NEMO_MOE = 2, NEMO_PARALLEL = 3, NEMO_MAMBA1 = 4,
-       NEMO_SHORTCONV = 5 };
+       NEMO_SHORTCONV = 5, NEMO_ZAMBA = 6 };
 
 /* Rows per prompt chunk the CLI and server allocate state for. */
 #define NEMOTRON_PREFILL_ROWS 64
@@ -70,6 +79,34 @@ typedef struct {
     const float *conv;                   /* [dim][l_cache] */
 } NemoShortConv;
 
+/* A rank-r adapter added to a projection's output: y += up (down xn),
+ * down [r][in], up [out][r] (WEIGHT_TYPE_*). */
+typedef struct {
+    const uint8_t *down, *up;
+    int down_type, up_type;
+} NemoLora;
+
+/* Zamba2's shared transformer block, as one hybrid layer runs it. The
+ * projections, norms and widths are the shared block's (every hybrid
+ * layer points at the same ones); the adapters and the output linear are
+ * the layer's own. On h = concat(x, e) ([2 dim]):
+ *   hn = RMSNorm(h) * in_norm
+ *   q, k, v = W hn + lora(hn), each [n_heads][head_dim]; NEOX RoPE on q, k
+ *   a = Wo softmax(q k^T * attn_scale) v         ([dim])
+ *   an = RMSNorm(a) * ffn_norm
+ *   [g | u] = Wgu an + lora(an);  m = down(GELU(g) * u)   (exact erf GELU)
+ *   t = linear m                                  ([dim], into the Mamba-2 input)
+ * There is no residual around the block. */
+typedef struct {
+    const float *in_norm;               /* [2 dim] */
+    const float *ffn_norm;              /* [dim] */
+    const uint8_t *gate_up, *down;      /* [2 hidden][dim], [dim][hidden] */
+    int gate_up_type, down_type;
+    NemoLora q, k, v, gate_up_lora;     /* this layer's adapters */
+    const uint8_t *linear;              /* [dim][dim], this layer's */
+    int linear_type;
+} NemoZamba;
+
 /* Granite-4.0-H's dense SwiGLU FFN after a layer's mixer (ffn_norm,
  * ffn_gate/up/down), NULL gate where a layer has none. */
 typedef struct {
@@ -85,6 +122,7 @@ typedef struct {
     Mamba2Layer mamba;
     Mamba1Layer mamba1;        /* NEMO_MAMBA1 */
     NemoShortConv conv;        /* NEMO_SHORTCONV */
+    NemoZamba zamba;           /* NEMO_ZAMBA (attn holds the shared Q/K/V/O) */
     NemoAttnLayer attn;
     LatentMoELayer moe;
     NemoFfn ffn;               /* Granite-4.0-H: after the mixer; ffn.gate NULL elsewhere */
@@ -109,6 +147,8 @@ typedef struct NemotronHWeights {
     int n_ssm1;
     int n_conv, conv_len;      /* LFM2's short-conv layers and their taps (l_cache) */
     float qk_norm_eps;         /* LFM2's Q/K norms' epsilon */
+    int zamba_hidden;          /* Zamba2: the shared block's FFN width; 0 elsewhere */
+    int lora_rank;             /* Zamba2: the adapters' rank */
     NemoLayer *layers;         /* [n_layers] */
 } NemotronHWeights;
 

@@ -180,17 +180,48 @@ static void attn_task(void *arg, int thread_id, int start, int end) {
     }
 }
 
+/* ── Zamba2's adapters ────────────────────────────────────────────────── */
+
+static TN_THREAD_LOCAL TnThreadBuf s_lora, s_lora_out;
+
+/* y[r] += up (down x[r]) over n_rows rows: x [n_rows][in], y
+ * [n_rows][out], rank nw->lora_rank. */
+static TernaryError lora_add(float *y, const float *x, int n_rows, int in, int out,
+                             const NemoLora *A, int rank, ThreadPool *tp) {
+    float *mid = (float *)tn_thread_buf(&s_lora, (size_t)n_rows * (size_t)rank * sizeof(float));
+    float *add = (float *)tn_thread_buf(&s_lora_out, (size_t)n_rows * (size_t)out * sizeof(float));
+    if (!mid || !add) return TN_ERR_OOM;
+    tn_dense_matmul_dispatch_batch(mid, x, (const tn_i8 *)A->down, A->down_type, in, rank,
+                                   n_rows, tp);
+    tn_dense_matmul_dispatch_batch(add, mid, (const tn_i8 *)A->up, A->up_type, rank, out,
+                                   n_rows, tp);
+    const size_t n = (size_t)n_rows * (size_t)out;
+    for (size_t i = 0; i < n; i++) y[i] += add[i];
+    return TN_OK;
+}
+
+/* Attention over n_rows rows of xn ([n_rows][in], in = dim, or 2 dim for
+ * Zamba2's shared block, whose adapters add into Q, K and V before the
+ * rotation) into out ([n_rows][dim]). */
 static TernaryError attn_rows(float *out, const float *xn, int n_rows, const NemoLayer *L,
                               const NemotronHWeights *nw, const NemoRun *runs, int n_runs,
-                              const NemoScratch *sc, int dim, ThreadPool *tp) {
+                              const NemoScratch *sc, int in, ThreadPool *tp) {
     const int hd = nw->head_dim, qd = nw->n_heads * hd, kvd = nw->n_kv_heads * hd;
+    const int dim = L->kind == NEMO_ZAMBA ? in / 2 : in;
     const NemoAttnLayer *A = &L->attn;
-    tn_dense_matmul_dispatch_batch(sc->q, xn, (const tn_i8 *)A->wq, A->wq_type, dim, qd, n_rows,
+    tn_dense_matmul_dispatch_batch(sc->q, xn, (const tn_i8 *)A->wq, A->wq_type, in, qd, n_rows,
                                    tp);
-    tn_dense_matmul_dispatch_batch(sc->kb, xn, (const tn_i8 *)A->wk, A->wk_type, dim, kvd, n_rows,
+    tn_dense_matmul_dispatch_batch(sc->kb, xn, (const tn_i8 *)A->wk, A->wk_type, in, kvd, n_rows,
                                    tp);
-    tn_dense_matmul_dispatch_batch(sc->vb, xn, (const tn_i8 *)A->wv, A->wv_type, dim, kvd, n_rows,
+    tn_dense_matmul_dispatch_batch(sc->vb, xn, (const tn_i8 *)A->wv, A->wv_type, in, kvd, n_rows,
                                    tp);
+    if (L->kind == NEMO_ZAMBA) {
+        const NemoZamba *Z = &L->zamba;
+        TernaryError e = lora_add(sc->q, xn, n_rows, in, qd, &Z->q, nw->lora_rank, tp);
+        if (e == TN_OK) e = lora_add(sc->kb, xn, n_rows, in, kvd, &Z->k, nw->lora_rank, tp);
+        if (e == TN_OK) e = lora_add(sc->vb, xn, n_rows, in, kvd, &Z->v, nw->lora_rank, tp);
+        if (e != TN_OK) return e;
+    }
     /* LFM2: each head's Q and K RMSNormed before the rotation. */
     for (int r = 0; A->q_norm && r < n_rows; r++) {
         for (int h = 0; h < nw->n_heads; h++) {
@@ -320,6 +351,59 @@ static TernaryError ffn_rows(float *x, float *xn, int n_rows, int dim, const Nem
     return TN_OK;
 }
 
+/* ── Zamba2's shared block ────────────────────────────────────────────── */
+
+static TN_THREAD_LOCAL TnThreadBuf s_zh, s_zgu, s_zemb;
+
+/* GELU with the exact erf (transformers' "gelu"), in place over n values. */
+static void gelu_erf(float *v, size_t n) {
+    for (size_t i = 0; i < n; i++) v[i] = 0.5f * v[i] * (1.0f + erff(v[i] * 0.70710678118654752f));
+}
+
+/* t[r] = the shared block's output for row r (NemoZamba), from x[r] and
+ * emb[r] ([n_rows][dim] each), into sc->tmp. Uses sc->xn as scratch. */
+static TernaryError zamba_block(const float *x, const float *emb, int n_rows, const NemoLayer *L,
+                                const NemotronHWeights *nw, const NemoRun *runs, int n_runs,
+                                const NemoScratch *sc, const Config *cfg, ThreadPool *tp) {
+    const NemoZamba *Z = &L->zamba;
+    const int dim = cfg->dim, hid = nw->zamba_hidden;
+    const size_t rows = (size_t)n_rows;
+    float *h = (float *)tn_thread_buf(&s_zh, rows * 2 * (size_t)dim * sizeof(float));
+    float *gu = (float *)tn_thread_buf(&s_zgu, rows * 2 * (size_t)hid * sizeof(float));
+    if (!h || !gu) return TN_ERR_OOM;
+    /* Step 1: hn = RMSNorm(concat(x, e)) * in_norm, in place in h. */
+    for (size_t r = 0; r < rows; r++) {
+        float *hr = h + r * 2 * (size_t)dim;
+        memcpy(hr, x + r * (size_t)dim, (size_t)dim * sizeof(float));
+        memcpy(hr + dim, emb + r * (size_t)dim, (size_t)dim * sizeof(float));
+        tn_rmsnorm(hr, hr, Z->in_norm, 2 * dim, cfg->rms_norm_eps);
+    }
+    /* Step 2: attention on the 2 dim rows, its output in tmp, then
+     * an = RMSNorm(a) * ffn_norm into xn. */
+    TernaryError e = attn_rows(sc->tmp, h, n_rows, L, nw, runs, n_runs, sc, 2 * dim, tp);
+    if (e != TN_OK) return e;
+    for (size_t r = 0; r < rows; r++)
+        tn_rmsnorm(sc->xn + r * (size_t)dim, sc->tmp + r * (size_t)dim, Z->ffn_norm, dim,
+                   cfg->rms_norm_eps);
+    /* Step 3: [g | u] = Wgu an + lora(an), m = GELU(g) * u into the first
+     * half of each row, then down m into h (as [rows][dim]), then the
+     * layer's linear into tmp. */
+    tn_dense_matmul_dispatch_batch(gu, sc->xn, (const tn_i8 *)Z->gate_up, Z->gate_up_type, dim,
+                                   2 * hid, n_rows, tp);
+    e = lora_add(gu, sc->xn, n_rows, dim, 2 * hid, &Z->gate_up_lora, nw->lora_rank, tp);
+    if (e != TN_OK) return e;
+    for (size_t r = 0; r < rows; r++) {
+        float *g = gu + r * 2 * (size_t)hid;
+        gelu_erf(g, (size_t)hid);
+        tn_vec_mul(gu + r * (size_t)hid, g, g + hid, hid);
+    }
+    tn_dense_matmul_dispatch_batch(h, gu, (const tn_i8 *)Z->down, Z->down_type, hid, dim, n_rows,
+                                   tp);
+    tn_dense_matmul_dispatch_batch(sc->tmp, h, (const tn_i8 *)Z->linear, Z->linear_type, dim, dim,
+                                   n_rows, tp);
+    return TN_OK;
+}
+
 static void state_reset(const NemotronHWeights *nw, NemotronHState *st) {
     memset(st->conv, 0, (size_t)nw->n_ssm * (size_t)mamba2_conv_state_len(&nw->ssm) * sizeof(float));
     memset(st->ssm, 0, (size_t)nw->n_ssm * (size_t)mamba2_ssm_state_len(&nw->ssm) * sizeof(float));
@@ -341,13 +425,30 @@ static TernaryError stack_runs(float *x, int n_rows, const NemoRun *runs, int n_
     const size_t row_n = (size_t)n_rows * (size_t)dim;
     const long long conv_len = mamba2_conv_state_len(&nw->ssm);
     const long long ssm_len = mamba2_ssm_state_len(&nw->ssm);
+    /* Zamba2: the rows' embeddings, which every shared block reads. */
+    float *emb = NULL;
+    if (nw->zamba_hidden > 0) {
+        emb = (float *)tn_thread_buf(&s_zemb, row_n * sizeof(float));
+        if (!emb) return TN_ERR_OOM;
+        memcpy(emb, x, row_n * sizeof(float));
+    }
     for (int l = 0; l < nw->n_layers; l++) {
         const NemoLayer *L = &nw->layers[l];
         for (int r = 0; r < n_rows; r++)
             tn_rmsnorm(sc->xn + (size_t)r * dim, x + (size_t)r * dim, L->norm, dim,
                        cfg->rms_norm_eps);
-        TernaryError e;
-        if (L->kind == NEMO_MAMBA) {
+        TernaryError e = TN_OK;
+        if (L->kind == NEMO_ZAMBA) {
+            /* Zamba2: the shared block's t, then xn = RMSNorm(x + t) for
+             * the Mamba-2 mixer below; the residual stays x. */
+            e = zamba_block(x, emb, n_rows, L, nw, runs, n_runs, sc, cfg, tp);
+            for (size_t i = 0; e == TN_OK && i < row_n; i++) sc->xn[i] = x[i] + sc->tmp[i];
+            for (int r = 0; e == TN_OK && r < n_rows; r++)
+                tn_rmsnorm(sc->xn + (size_t)r * dim, sc->xn + (size_t)r * dim, L->norm, dim,
+                           cfg->rms_norm_eps);
+        }
+        if (e != TN_OK) return e;
+        if (L->kind == NEMO_MAMBA || L->kind == NEMO_ZAMBA) {
             for (int ri = 0; ri < n_runs; ri++) {
                 NemotronHState *st = runs[ri].st;
                 sc->m2[ri] = (Mamba2Run){ runs[ri].r0, runs[ri].n,

@@ -425,7 +425,8 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
     "llama", "llama4", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen35", "qwen35moe", "qwen3next",
-    "deepseek2", "mamba", "mamba2", "granitehybrid", "falcon-h1", "jamba", "lfm2", "rwkv6", "rwkv7",
+    "deepseek2", "mamba", "mamba2", "granitehybrid", "falcon-h1", "jamba", "lfm2", "zamba2",
+    "rwkv6", "rwkv7",
     "nemotron_h_moe", "gemma", "gemma2", "gemma3", "gemma4", "phi2", "phi3", "phimoe", "gpt-oss",
     "smollm3", "starcoder2", "granite", "granitemoe", "olmo2", "olmoe", "minimax-m2", "falcon",
     "command-r", "cohere2",
@@ -449,11 +450,13 @@ static const struct { const char *prefix; const char *why; } k_refused_archs[] =
  * (granitehybrid: a Mamba-2 or attention mixer, then a dense FFN),
  * Falcon-H1 (falcon-h1: both mixers in parallel, then a dense FFN) and
  * Jamba (jamba: a Mamba-1 or attention mixer, then a dense FFN) and LFM2
- * (lfm2: a short convolution or attention, then a dense FFN). */
+ * (lfm2: a short convolution or attention, then a dense FFN) and Zamba2
+ * (zamba2: Mamba-2 layers, some after a shared transformer block). */
 static int arch_is_nemo_stack(const char *arch) {
     return strcmp(arch, "nemotron_h_moe") == 0 || strcmp(arch, "mamba2") == 0 ||
            strcmp(arch, "granitehybrid") == 0 || strcmp(arch, "falcon-h1") == 0 ||
-           strcmp(arch, "jamba") == 0 || strcmp(arch, "lfm2") == 0;
+           strcmp(arch, "jamba") == 0 || strcmp(arch, "lfm2") == 0 ||
+           strcmp(arch, "zamba2") == 0;
 }
 
 /* Gemma 1, 2 and 3: the generic loader, post-norms on Gemma 2 and 3, and
@@ -1039,7 +1042,7 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
      * RunState gets the widest of them. The hybrid stack keeps its own
      * per-layer view (transformer/nemotron_h.h). */
     if (strcmp(arch, "nemotron_h_moe") == 0 || strcmp(arch, "granitehybrid") == 0 ||
-        strcmp(arch, "jamba") == 0 || strcmp(arch, "lfm2") == 0) {
+        strcmp(arch, "jamba") == 0 || strcmp(arch, "lfm2") == 0 || strcmp(arch, "zamba2") == 0) {
         cfg->hidden_dim = meta_array_max(hdr, ffn_key);
         cfg->n_kv_heads = meta_array_max(hdr, kv_head_key);
         if (cfg->hidden_dim <= 0) {
@@ -1098,7 +1101,7 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
     }
 
     if (strcmp(arch, "nemotron_h_moe") != 0 && strcmp(arch, "granitehybrid") != 0 &&
-        strcmp(arch, "jamba") != 0 && strcmp(arch, "lfm2") != 0)
+        strcmp(arch, "jamba") != 0 && strcmp(arch, "lfm2") != 0 && strcmp(arch, "zamba2") != 0)
         cfg->n_kv_heads = (int)gguf_meta_u32(hdr, kv_head_key, (uint32_t)cfg->n_heads);
     if ((strcmp(arch, "mamba") == 0 || strcmp(arch, "mamba2") == 0 ||
          strcmp(arch, "rwkv7") == 0 || strcmp(arch, "rwkv6") == 0) && cfg->n_kv_heads <= 0)
@@ -3466,6 +3469,58 @@ static TernaryError nemo_experts(const GGUFHeader *hdr, const char *name, int co
 }
 
 /* One layer's tensors, by kind. */
+/* One adapter "blk.<l>.<base>_a/_b.weight": down [rank][in], up
+ * [out][rank]. */
+static TernaryError zamba_lora(const GGUFHeader *hdr, GGUFWeightStore *store, int l,
+                               const char *base, int in, int out, int rank, NemoLora *A) {
+    char nm[128];
+    tn_i8 *pd, *pu;
+    snprintf(nm, sizeof(nm), "blk.%d.%s_a.weight", l, base);
+    TernaryError e = load_proj_typed(hdr, store, nm, rank, in, &pd, &A->down_type);
+    if (e != TN_OK) return e;
+    snprintf(nm, sizeof(nm), "blk.%d.%s_b.weight", l, base);
+    e = load_proj_typed(hdr, store, nm, out, rank, &pu, &A->up_type);
+    A->down = (const uint8_t *)pd, A->up = (const uint8_t *)pu;
+    return e;
+}
+
+/* Zamba2's hybrid layer l: the shared block's tensors (shared.*, the same
+ * for every hybrid layer) and the layer's own adapters and linear
+ * (hf_config.c's zamba2 names). */
+static TernaryError zamba_layer(const GGUFHeader *hdr, NemotronHWeights *nw, int l, int dim,
+                                GGUFWeightStore *store) {
+    NemoLayer *L = &nw->layers[l];
+    NemoAttnLayer *A = &L->attn;
+    NemoZamba *Z = &L->zamba;
+    const int in = 2 * dim, qd = nw->n_heads * nw->head_dim, kvd = nw->n_kv_heads * nw->head_dim;
+    const int hid = nw->zamba_hidden, rk = nw->lora_rank;
+    tn_i8 *pq, *pk, *pv, *po, *pgu, *pd, *pl;
+#define TRY(x) do { TernaryError te_ = (x); if (te_ != TN_OK) return te_; } while (0)
+    TRY(load_proj_typed(hdr, store, "shared.attn_q.weight", qd, in, &pq, &A->wq_type));
+    TRY(load_proj_typed(hdr, store, "shared.attn_k.weight", kvd, in, &pk, &A->wk_type));
+    TRY(load_proj_typed(hdr, store, "shared.attn_v.weight", kvd, in, &pv, &A->wv_type));
+    TRY(load_proj_typed(hdr, store, "shared.attn_output.weight", dim, qd, &po, &A->wo_type));
+    TRY(load_proj_typed(hdr, store, "shared.ffn_gate_up.weight", 2 * hid, dim, &pgu,
+                        &Z->gate_up_type));
+    TRY(load_proj_typed(hdr, store, "shared.ffn_down.weight", dim, hid, &pd, &Z->down_type));
+    char nm[128];
+    snprintf(nm, sizeof(nm), "blk.%d.zamba_linear.weight", l);
+    TRY(load_proj_typed(hdr, store, nm, dim, dim, &pl, &Z->linear_type));
+    A->wq = (const uint8_t *)pq, A->wk = (const uint8_t *)pk;
+    A->wv = (const uint8_t *)pv, A->wo = (const uint8_t *)po;
+    Z->gate_up = (const uint8_t *)pgu, Z->down = (const uint8_t *)pd;
+    Z->linear = (const uint8_t *)pl;
+    Z->in_norm = norm_to_f32(hdr, "shared.attn_norm.weight", (size_t)in, store);
+    Z->ffn_norm = norm_to_f32(hdr, "shared.ffn_norm.weight", (size_t)dim, store);
+    if (!Z->in_norm || !Z->ffn_norm) return TN_ERR_INVALID_WEIGHTS;
+    TRY(zamba_lora(hdr, store, l, "zamba_q_lora", in, qd, rk, &Z->q));
+    TRY(zamba_lora(hdr, store, l, "zamba_k_lora", in, kvd, rk, &Z->k));
+    TRY(zamba_lora(hdr, store, l, "zamba_v_lora", in, kvd, rk, &Z->v));
+    TRY(zamba_lora(hdr, store, l, "zamba_gate_up_lora", dim, 2 * hid, rk, &Z->gate_up_lora));
+#undef TRY
+    return TN_OK;
+}
+
 static TernaryError nemo_layer(const GGUFHeader *hdr, const Config *cfg, NemotronHWeights *nw,
                                int l, int ff, int n_used, int sh_ff, int latent,
                                const MoEConfig *mc, GGUFWeightStore *store) {
@@ -3504,7 +3559,8 @@ static TernaryError nemo_layer(const GGUFHeader *hdr, const Config *cfg, Nemotro
             return TN_ERR_UNSUPPORTED;
         }
     }
-    if (L->kind == NEMO_MAMBA || L->kind == NEMO_PARALLEL) {
+    if (L->kind == NEMO_ZAMBA) TRY(zamba_layer(hdr, nw, l, dim, store));
+    if (L->kind == NEMO_MAMBA || L->kind == NEMO_PARALLEL || L->kind == NEMO_ZAMBA) {
         const Mamba2Shape *sh = &nw->ssm;
         const int di = sh->d_inner, conv_dim = di + 2 * sh->n_group * sh->d_state;
         const int d_in = 2 * di + 2 * sh->n_group * sh->d_state + sh->n_head;
@@ -3683,6 +3739,25 @@ static TernaryError weights_from_gguf_nemotron_h(TransformerWeights *w, const Co
     /* LFM2: a short convolution of shortconv.l_cache taps or attention by
      * head_count_kv[l], then the FFN (feed_forward_length, one width). */
     const int lfm2 = strcmp(hdr->arch, "lfm2") == 0;
+    /* Zamba2: Mamba-2 in every layer, the shared block before it in the
+     * layers with head_count_kv[l] > 0 (the hybrid layers, hf_config.c). */
+    const int zamba2 = strcmp(hdr->arch, "zamba2") == 0;
+    if (zamba2) {
+        nw->ssm.dt_min = gguf_meta_f32(hdr, MK("ssm.dt_min"), 0.0f);
+        /* Zamba2Attention.scaling: (head_dim / 2)^-0.5, the head being
+         * twice as wide as the hidden state it came from. */
+        nw->attn_scale = 1.0f / sqrtf((float)nw->head_dim / 2.0f);
+        nw->lora_rank = (int)gguf_meta_u32(hdr, MK("adapter_rank"), 0);
+        const GGUFTensor *gu = gguf_find_tensor(hdr, "shared.ffn_gate_up.weight");
+        nw->zamba_hidden = gu && gu->n_dims == 2 ? (int)(gu->dims[1] / 2) : 0;
+        if (nw->lora_rank <= 0 || nw->lora_rank > 4096 || nw->zamba_hidden <= 0 ||
+            nw->zamba_hidden > MAMBA2_MAX_WIDTH || !(nw->ssm.dt_min >= 0.0f)) {
+            fprintf(stderr, "[gguf_loader] zamba2: adapter_rank, ssm.dt_min or the shared "
+                            "block's FFN (shared.ffn_gate_up.weight) is missing or out of "
+                            "range\n");
+            return TN_ERR_INVALID_CONFIG;
+        }
+    }
     if (lfm2) {
         nw->conv_len = (int)gguf_meta_u32(hdr, MK("shortconv.l_cache"), 0);
         nw->qk_norm_eps = cfg->rms_norm_eps;
@@ -3704,15 +3779,19 @@ static TernaryError weights_from_gguf_nemotron_h(TransformerWeights *w, const Co
     for (int l = 0; l < cfg->n_layers; l++) {
         const int kv = all_mamba || falcon_h1
                      ? 0 : meta_array_at(hdr, MK("attention.head_count_kv"), l);
-        const int ff = all_mamba || granite || falcon_h1 || jamba || lfm2 ? 0
-                                            : meta_array_at(hdr, MK("feed_forward_length"), l);
+        const int ff = all_mamba || granite || falcon_h1 || jamba || lfm2 || zamba2
+                     ? 0 : meta_array_at(hdr, MK("feed_forward_length"), l);
         if (kv < 0 || ff < 0) {
             fprintf(stderr, "[gguf_loader] nemotron_h_moe: attention.head_count_kv and "
                             "feed_forward_length need an entry for layer %d\n", l);
             return TN_ERR_INVALID_CONFIG;
         }
         NemoLayer *L = &nw->layers[l];
-        if (falcon_h1) {
+        if (zamba2) {
+            L->kind = kv > 0 ? NEMO_ZAMBA : NEMO_MAMBA;
+            if (kv > 0) L->attn_index = nw->n_attn++;
+            L->ssm_index = nw->n_ssm++;
+        } else if (falcon_h1) {
             L->kind = NEMO_PARALLEL;
             L->attn_index = nw->n_attn++;
             L->ssm_index = nw->n_ssm++;
@@ -3758,8 +3837,9 @@ static TernaryError weights_from_gguf_nemotron_h(TransformerWeights *w, const Co
     }
 
     /* Falcon-H1 and LFM2 rotate NEOX pairs over the whole head (llama.cpp:
-     * LLAMA_ROPE_TYPE_NEOX, no frequency factors). */
-    if (falcon_h1 || lfm2) {
+     * LLAMA_ROPE_TYPE_NEOX, no frequency factors); so does Zamba2's shared
+     * block (transformers' rotate_half over attention_head_dim). */
+    if (falcon_h1 || lfm2 || zamba2) {
         nw->rope_freq = (float *)malloc((size_t)(nw->head_dim / 2) * sizeof(float));
         if (!nw->rope_freq) return TN_ERR_OOM;
         rope_precompute_freqs(nw->rope_freq, nw->head_dim, cfg->rope_theta);

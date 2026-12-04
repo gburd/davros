@@ -46,7 +46,7 @@ static Mamba2Layer tiny_layer(const Tiny *t) {
                       t->D, t->norm, (const uint8_t *)t->out, WEIGHT_TYPE_F32, 1.0f };
     return L;
 }
-static const Mamba2Shape SH = { DI, DS, NG, NH, DC, 1e-5f };
+static const Mamba2Shape SH = { DI, DS, NG, NH, DC, 1e-5f, 0.0f };
 
 static double sp(double v) { return v > 20.0 ? v : log1p(exp(v)); }
 static double silu(double v) { return v / (1.0 + exp(-v)); }

@@ -3824,6 +3824,332 @@ static void test_falcon_h1(void) {
     D = saved;
 }
 
+/* Zamba2 (zamba2, the names hf_config.c gives a Hugging Face directory):
+ * a Mamba-2 layer, then a hybrid layer (head_count_kv [0, 2]) whose shared
+ * block reads concat(x, embedding) through LoRA adapters, NEOX RoPE and a
+ * GELU FFN, and adds its linear output into the layer's Mamba-2 input. It
+ * loads as NEMO_MAMBA then NEMO_ZAMBA with the shared weights and the dt
+ * floor; the token-by-token logits match a scalar reference of
+ * transformers' Zamba2 (ref_zamba2) and a 3-row chunk ends on them; without
+ * the shared block, without the dt floor and with the embedding half
+ * zeroed the logits differ. */
+static GGUFHeader *build_zamba2(void) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "zamba2");
+    static const int32_t kv[2] = { 0, 2 };
+    enum { ZH = 4, ZHD = 2 * NH_D / ZH, ZR = 8, ZF = 128 };
+    meta_arch_u32(h, "embedding_length", NH_D);
+    meta_arch_u32(h, "block_count", 2);
+    meta_arch_u32(h, "attention.head_count", ZH);
+    meta_arch_i32_array(h, "attention.head_count_kv", kv, 2);
+    meta_arch_u32(h, "attention.key_length", ZHD);
+    meta_arch_u32(h, "attention.value_length", ZHD);
+    meta_arch_u32(h, "ssm.conv_kernel", 4);
+    meta_arch_u32(h, "ssm.inner_size", 512);
+    meta_arch_u32(h, "ssm.state_size", 16);
+    meta_arch_u32(h, "ssm.time_step_rank", 8);
+    meta_arch_u32(h, "ssm.group_count", 1);
+    meta_f32(h, "ssm.dt_min", 0.5f);
+    meta_arch_u32(h, "adapter_rank", ZR);
+    meta_arch_u32(h, "vocab_size", V);
+    tensor_f32(h, "token_embd.weight", NH_D, V);
+    tensor_f32(h, "output_norm.weight", NH_D, 0);
+    tensor_f32(h, "shared.attn_norm.weight", 2 * NH_D, 0);
+    tensor_f32(h, "shared.ffn_norm.weight", NH_D, 0);
+    tensor_f32(h, "shared.attn_q.weight", 2 * NH_D, ZH * ZHD);
+    tensor_f32(h, "shared.attn_k.weight", 2 * NH_D, 2 * ZHD);
+    tensor_f32(h, "shared.attn_v.weight", 2 * NH_D, 2 * ZHD);
+    tensor_f32(h, "shared.attn_output.weight", ZH * ZHD, NH_D);
+    tensor_f32(h, "shared.ffn_gate_up.weight", NH_D, 2 * ZF);
+    tensor_f32(h, "shared.ffn_down.weight", ZF, NH_D);
+    const int conv_dim = 512 + 2 * 16, d_in = 2 * 512 + 2 * 16 + 8;
+    for (int l = 0; l < 2; l++) {
+        char n[96];
+#define ZT(suffix, a, b) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tensor_f32(h, n, a, b))
+        ZT("attn_norm.weight", NH_D, 0);
+        ZT("ssm_in.weight", NH_D, d_in);
+        ZT("ssm_out.weight", 512, NH_D);
+        ZT("ssm_conv1d.weight", 4, conv_dim);
+        ZT("ssm_conv1d.bias", conv_dim, 0);
+        ZT("ssm_dt.bias", 8, 0);
+        ZT("ssm_a", 1, 8);
+        ZT("ssm_d", 1, 8);
+        ZT("ssm_norm.weight", 512, 0);
+        if (l == 1) {
+            ZT("zamba_linear.weight", NH_D, NH_D);
+            ZT("zamba_q_lora_a.weight", 2 * NH_D, ZR);
+            ZT("zamba_q_lora_b.weight", ZR, ZH * ZHD);
+            ZT("zamba_k_lora_a.weight", 2 * NH_D, ZR);
+            ZT("zamba_k_lora_b.weight", ZR, 2 * ZHD);
+            ZT("zamba_v_lora_a.weight", 2 * NH_D, ZR);
+            ZT("zamba_v_lora_b.weight", ZR, 2 * ZHD);
+            ZT("zamba_gate_up_lora_a.weight", NH_D, ZR);
+            ZT("zamba_gate_up_lora_b.weight", ZR, 2 * ZF);
+        }
+#undef ZT
+    }
+    /* A = -exp(A_log) is negative; the fixture's values straddle 0. The
+     * embedding stays F32 (the tied head is its BF16 copy). */
+    for (int l = 0; l < 2; l++) {
+        char n[96];
+        snprintf(n, sizeof(n), "blk.%d.ssm_a", l);
+        float *a = (float *)find_mut(h, n)->data;
+        for (int i = 0; i < 8; i++) a[i] = -0.5f - 0.1f * (float)i;
+    }
+    /* Norm weights near 1 and distinct per tensor, so a norm read from
+     * the wrong tensor shows. */
+    static const char *const norms[] = { "output_norm.weight", "shared.attn_norm.weight",
+                                         "shared.ffn_norm.weight", "blk.0.attn_norm.weight",
+                                         "blk.1.attn_norm.weight" };
+    for (int k = 0; k < 5; k++) {
+        GGUFTensor *t = find_mut(h, norms[k]);
+        float *w = (float *)t->data;
+        for (uint64_t i = 0; i < t->dims[0]; i++) w[i] = 1.0f + 0.05f * (float)((i * (k + 3)) % 7);
+    }
+    /* Q and K scaled down so the softmax over three positions spreads
+     * (with the fill's weights one score dominates, and a change to Q or
+     * to the rotation would not show). */
+    static const char *const qk[] = { "shared.attn_q.weight", "shared.attn_k.weight",
+                                      "blk.1.zamba_q_lora_b.weight", "blk.1.zamba_k_lora_b.weight" };
+    for (int k = 0; k < 4; k++) {
+        GGUFTensor *t = find_mut(h, qk[k]);
+        float *w = (float *)t->data;
+        for (uint64_t i = 0; i < t->dims[0] * t->dims[1]; i++) w[i] *= 0.1f;
+    }
+    /* The Q, K and V adapters' down matrices differ too. */
+    static const char *const downs[] = { "blk.1.zamba_q_lora_a.weight",
+                                         "blk.1.zamba_k_lora_a.weight",
+                                         "blk.1.zamba_v_lora_a.weight" };
+    for (int k = 0; k < 3; k++) {
+        GGUFTensor *t = find_mut(h, downs[k]);
+        float *w = (float *)t->data;
+        for (uint64_t i = 0; i < t->dims[0] * t->dims[1]; i++)
+            w[i] = 0.02f * (float)((i * (5 + 2 * k)) % 13) - 0.12f;
+    }
+    return h;
+}
+
+/* The fixture's F32 tensor by name. */
+static const float *zt(GGUFHeader *h, const char *name) {
+    const GGUFTensor *t = gguf_find_tensor(h, name);
+    return t ? (const float *)t->data : NULL;
+}
+
+/* y[0..rows) = W x in double, W [rows][n] F32. */
+static void zmv(double *y, const float *w, const double *x, int n, int rows) {
+    for (int r = 0; r < rows; r++) {
+        double a = 0.0;
+        for (int i = 0; i < n; i++) a += (double)w[(size_t)r * n + i] * x[i];
+        y[r] = a;
+    }
+}
+
+static void zrms(double *x, const float *w, int n) {
+    double ss = 0.0;
+    for (int i = 0; i < n; i++) ss += x[i] * x[i];
+    const double inv = 1.0 / sqrt(ss / n + 1e-5);
+    for (int i = 0; i < n; i++) x[i] *= inv * w[i];
+}
+
+/* The zamba2 fixture's last-row logits for tokens 1, 2, 3, as
+ * transformers' Zamba2 computes them (modeling_zamba2.py), in double,
+ * position by position: the Mamba-2 mixer with its dt floor, then the
+ * hybrid layer's shared block (concat with the embedding, adapters on Q,
+ * K, V and gate_up, rotate_half RoPE, scale (head_dim/2)^-1/2, GELU) whose
+ * linear output joins the Mamba-2 input, residual x. */
+static void ref_zamba2(GGUFHeader *h, float *logits) {
+    enum { ZD = NH_D, ZH = 4, ZHD = 2 * NH_D / 4, ZKV = 2, ZR = 8, ZF = 128, ZI = 512,
+           ZS = 16, ZNH = 8, ZC = 4, ZCD = 512 + 32, ZP = 2 * 512 + 32 + 8, NP = 3 };
+    static double emb[NP][ZD], x[NP][ZD], kc[NP][ZKV][ZHD], vc[NP][ZKV][ZHD];
+    static double conv_in[2][NP][ZCD], S[2][ZNH][ZI / ZNH][ZS];
+    static float ef[V * ZD];
+    const GGUFTensor *te = gguf_find_tensor(h, "token_embd.weight");
+    gguf_dequant(ef, te->data, te->type, (size_t)V * ZD);
+    memset(S, 0, sizeof(S));
+    const double dt_min = 0.5;
+    char n[96];
+#define ZW(l, suffix) (snprintf(n, sizeof(n), "blk.%d." suffix, l), zt(h, n))
+    for (int p = 0; p < NP; p++) {
+        for (int i = 0; i < ZD; i++) x[p][i] = emb[p][i] = ef[(size_t)(p + 1) * ZD + i];
+        for (int l = 0; l < 2; l++) {
+            static double xin[ZD], proj[ZP], y[ZI], out[ZD];
+            for (int i = 0; i < ZD; i++) xin[i] = x[p][i];
+            if (l == 1) {
+                /* The shared block on concat(x, e). */
+                static double hc[2 * ZD], q[ZH * ZHD], k[ZKV * ZHD], v[ZKV * ZHD], mid[ZR];
+                static double add[ZH * ZHD + 2 * ZF], a[ZH * ZHD], o[ZD], gu[2 * ZF], m[ZF];
+                static double t[ZD];
+                for (int i = 0; i < ZD; i++) { hc[i] = x[p][i]; hc[ZD + i] = emb[p][i]; }
+                zrms(hc, zt(h, "shared.attn_norm.weight"), 2 * ZD);
+                static const char *const qkv[3] = { "q", "k", "v" };
+                double *dst[3] = { q, k, v };
+                const int width[3] = { ZH * ZHD, ZKV * ZHD, ZKV * ZHD };
+                for (int j = 0; j < 3; j++) {
+                    char base[48];
+                    snprintf(base, sizeof(base), "shared.attn_%s.weight", qkv[j]);
+                    zmv(dst[j], zt(h, base), hc, 2 * ZD, width[j]);
+                    snprintf(base, sizeof(base), "blk.1.zamba_%s_lora_a.weight", qkv[j]);
+                    zmv(mid, zt(h, base), hc, 2 * ZD, ZR);
+                    snprintf(base, sizeof(base), "blk.1.zamba_%s_lora_b.weight", qkv[j]);
+                    zmv(add, zt(h, base), mid, ZR, width[j]);
+                    for (int i = 0; i < width[j]; i++) dst[j][i] += add[i];
+                }
+                /* rotate_half RoPE over the whole head, theta 10000. */
+                for (int hh = 0; hh < ZH + ZKV; hh++) {
+                    double *vh = hh < ZH ? q + hh * ZHD : k + (hh - ZH) * ZHD;
+                    for (int i = 0; i < ZHD / 2; i++) {
+                        const double f = (double)p * pow(10000.0, -2.0 * i / ZHD);
+                        const double c = cos(f), sn = sin(f), a0 = vh[i], a1 = vh[i + ZHD / 2];
+                        vh[i] = a0 * c - a1 * sn;
+                        vh[i + ZHD / 2] = a1 * c + a0 * sn;
+                    }
+                }
+                for (int j = 0; j < ZKV; j++)
+                    for (int i = 0; i < ZHD; i++) { kc[p][j][i] = k[j * ZHD + i]; vc[p][j][i] = v[j * ZHD + i]; }
+                for (int hh = 0; hh < ZH; hh++) {
+                    const int kv = hh / (ZH / ZKV);
+                    double sc[NP], mx = -1e300, sum = 0.0;
+                    for (int t0 = 0; t0 <= p; t0++) {
+                        double d = 0.0;
+                        for (int i = 0; i < ZHD; i++) d += q[hh * ZHD + i] * kc[t0][kv][i];
+                        sc[t0] = d / sqrt(ZHD / 2.0);
+                        if (sc[t0] > mx) mx = sc[t0];
+                    }
+                    for (int t0 = 0; t0 <= p; t0++) sum += sc[t0] = exp(sc[t0] - mx);
+                    for (int i = 0; i < ZHD; i++) {
+                        double acc = 0.0;
+                        for (int t0 = 0; t0 <= p; t0++) acc += sc[t0] / sum * vc[t0][kv][i];
+                        a[hh * ZHD + i] = acc;
+                    }
+                }
+                zmv(o, zt(h, "shared.attn_output.weight"), a, ZH * ZHD, ZD);
+                zrms(o, zt(h, "shared.ffn_norm.weight"), ZD);
+                zmv(gu, zt(h, "shared.ffn_gate_up.weight"), o, ZD, 2 * ZF);
+                zmv(mid, ZW(1, "zamba_gate_up_lora_a.weight"), o, ZD, ZR);
+                zmv(add, ZW(1, "zamba_gate_up_lora_b.weight"), mid, ZR, 2 * ZF);
+                for (int i = 0; i < 2 * ZF; i++) gu[i] += add[i];
+                for (int i = 0; i < ZF; i++)
+                    m[i] = 0.5 * gu[i] * (1.0 + erf(gu[i] / sqrt(2.0))) * gu[ZF + i];
+                zmv(o, zt(h, "shared.ffn_down.weight"), m, ZF, ZD);
+                zmv(t, ZW(1, "zamba_linear.weight"), o, ZD, ZD);
+                for (int i = 0; i < ZD; i++) xin[i] += t[i];
+            }
+            /* The Mamba-2 mixer on RMSNorm(xin), residual x. */
+            zrms(xin, ZW(l, "attn_norm.weight"), ZD);
+            zmv(proj, ZW(l, "ssm_in.weight"), xin, ZD, ZP);
+            const float *cw = ZW(l, "ssm_conv1d.weight"), *cb = ZW(l, "ssm_conv1d.bias");
+            const float *dtb = ZW(l, "ssm_dt.bias"), *A = ZW(l, "ssm_a"), *Dd = ZW(l, "ssm_d");
+            for (int c = 0; c < ZCD; c++) conv_in[l][p][c] = proj[ZI + c];
+            static double xbc[ZCD];
+            for (int c = 0; c < ZCD; c++) {
+                double acc = cb[c];
+                for (int k2 = 0; k2 < ZC; k2++) {
+                    const int qp = p - (ZC - 1) + k2;
+                    if (qp >= 0) acc += (double)cw[c * ZC + k2] * conv_in[l][qp][c];
+                }
+                xbc[c] = acc / (1.0 + exp(-acc));
+            }
+            for (int hh = 0; hh < ZNH; hh++) {
+                double dt = proj[2 * ZI + 32 + hh] + dtb[hh];
+                dt = dt > 20.0 ? dt : log(1.0 + exp(dt));
+                if (dt < dt_min) dt = dt_min;
+                const double dA = exp(dt * A[hh]);
+                for (int i = 0; i < ZI / ZNH; i++) {
+                    const double xv = xbc[hh * (ZI / ZNH) + i];
+                    double acc = 0.0;
+                    for (int k2 = 0; k2 < ZS; k2++) {
+                        S[l][hh][i][k2] = S[l][hh][i][k2] * dA + xbc[ZI + k2] * xv * dt;
+                        acc += S[l][hh][i][k2] * xbc[ZI + ZS + k2];
+                    }
+                    const double z = proj[hh * (ZI / ZNH) + i];
+                    y[hh * (ZI / ZNH) + i] = (acc + Dd[hh] * xv) * (z / (1.0 + exp(-z)));
+                }
+            }
+            double ss = 0.0;
+            for (int i = 0; i < ZI; i++) ss += y[i] * y[i];
+            const float *nw = ZW(l, "ssm_norm.weight");
+            for (int i = 0; i < ZI; i++) y[i] *= nw[i] / sqrt(ss / ZI + 1e-5);
+            zmv(out, ZW(l, "ssm_out.weight"), y, ZI, ZD);
+            for (int i = 0; i < ZD; i++) x[p][i] += out[i];
+        }
+    }
+#undef ZW
+    static double fin[ZD], lg[V];
+    for (int i = 0; i < ZD; i++) fin[i] = x[NP - 1][i];
+    zrms(fin, zt(h, "output_norm.weight"), ZD);
+    for (int r = 0; r < V; r++) {
+        double a = 0.0;
+        for (int i = 0; i < ZD; i++) a += (double)bf16_round(ef[(size_t)r * ZD + i]) * fin[i];
+        lg[r] = a;
+    }
+    for (int r = 0; r < V; r++) logits[r] = (float)lg[r];
+}
+
+static void test_zamba2(void) {
+    int saved = D;
+    D = NH_D;
+    GGUFHeader *h = build_zamba2();
+    Loaded L;
+    TernaryError e = load(h, &L);
+    char lm[128];
+    snprintf(lm, sizeof(lm), "zamba2 fixture loads, every tensor used (e %d, unused %d)", (int)e,
+             (int)weights_gguf_last_unused_count());
+    TEST_ASSERT(e == TN_OK && weights_gguf_last_unused_count() == 0, lm);
+    if (e == TN_OK) {
+        NemotronHWeights *nw = L.w.nemo;
+        NemoLayer *Z = &nw->layers[1];
+        TEST_ASSERT(nw && nw->layers[0].kind == NEMO_MAMBA && Z->kind == NEMO_ZAMBA &&
+                        nw->n_attn == 1 && nw->n_ssm == 2 && nw->rope_freq &&
+                        nw->head_dim == 2 * NH_D / 4 && nw->zamba_hidden == 128 &&
+                        nw->lora_rank == 8 && nw->ssm.dt_min == 0.5f &&
+                        fabsf(nw->attn_scale - 1.0f / sqrtf(64.0f)) < 1e-6f,
+                    "zamba2: Mamba-2 then the shared block, 2 dim heads, the dt floor");
+        float dec[V], chunk[V], base[V];
+        const int ran = granite_hybrid_run(&L, dec, chunk);
+        int close = 1, finite = 1;
+        for (int v = 0; v < V; v++) {
+            close &= fabsf(chunk[v] - dec[v]) <= 1e-4f * (1.0f + fabsf(dec[v]));
+            finite &= isfinite(dec[v]);
+        }
+        TEST_ASSERT(ran && finite && close, "zamba2 chunk's last-row logits == decode");
+        float ref[V], dr = 0.0f, mr = 0.0f;
+        ref_zamba2(h, ref);
+        for (int v = 0; v < V; v++) {
+            dr = fmaxf(dr, fabsf(dec[v] - ref[v]));
+            mr = fmaxf(mr, fabsf(ref[v]));
+        }
+        snprintf(lm, sizeof(lm), "zamba2 matches the scalar reference (%.3g of %.3g)", (double)dr,
+                 (double)mr);
+        TEST_ASSERT(dr <= 1e-4f * (1.0f + mr), lm);
+        memcpy(base, dec, sizeof(base));
+        float d[3] = { 0.0f, 0.0f, 0.0f };
+        for (int c = 0; c < 3; c++) {
+            const float dt_min = nw->ssm.dt_min;
+            const float *in_norm = Z->zamba.in_norm;
+            static float half[2 * NH_D];
+            if (c == 0) Z->kind = NEMO_MAMBA;
+            if (c == 1) nw->ssm.dt_min = 0.0f;
+            if (c == 2) {   /* the embedding half's norm weights zeroed */
+                memcpy(half, in_norm, sizeof(half));
+                memset(half + NH_D, 0, NH_D * sizeof(float));
+                Z->zamba.in_norm = half;
+            }
+            if (granite_hybrid_run(&L, dec, chunk))
+                for (int v = 0; v < V; v++) d[c] = fmaxf(d[c], fabsf(dec[v] - base[v]));
+            Z->kind = NEMO_ZAMBA;
+            nw->ssm.dt_min = dt_min;
+            Z->zamba.in_norm = in_norm;
+        }
+        char msg[160];
+        snprintf(msg, sizeof(msg), "zamba2: the shared block, the dt floor and the embedding half "
+                 "each change it (%.2g %.2g %.2g)", (double)d[0], (double)d[1], (double)d[2]);
+        TEST_ASSERT(d[0] > 1e-4f && d[1] > 1e-4f && d[2] > 1e-4f, msg);
+    }
+    unload(&L, h);
+    D = saved;
+}
+
 /* Jamba (jamba, llama.cpp jamba.cpp): a Mamba-1 layer with the dt/B/C
  * RMSNorms and an attention layer (head_count_kv [0, 2], no RoPE), each
  * followed by a dense SwiGLU FFN; expert_count 1 (Jamba Reasoning 3B). The
@@ -7098,6 +7424,7 @@ int main(void) {
     RUN_TEST(test_mamba2_alone);
     RUN_TEST(test_granite_hybrid);
     RUN_TEST(test_falcon_h1);
+    RUN_TEST(test_zamba2);
     RUN_TEST(test_jamba);
     RUN_TEST(test_lfm2);
     RUN_TEST(test_rwkv7);

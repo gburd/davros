@@ -14,7 +14,7 @@
  *                                              last d_conv - 1 inputs per channel
  *   x = xBC[0, d_inner), B = next n_group * d_state, C = the last n_group * d_state
  *   per head h (group g = h / (n_head / n_group)):
- *     dt_h = softplus(dt[h] + dt_b[h]);  dA = exp(dt_h * A[h])
+ *     dt_h = max(softplus(dt[h] + dt_b[h]), dt_min);  dA = exp(dt_h * A[h])
  *     S_h = S_h * dA + (dt_h * x_h) B_g^T      S_h is head_dim x d_state
  *     y_h = S_h C_g + D[h] * x_h
  *   y = SiLU(z) * y, then RMSNorm over each of the n_group groups of
@@ -33,6 +33,7 @@
 typedef struct {
     int d_inner, d_state, n_group, n_head, d_conv;
     float norm_eps;   /* the grouped RMSNorm's epsilon */
+    float dt_min;     /* dt_h clamped below at this (Zamba2's time_step_min); 0: none */
 } Mamba2Shape;
 
 /* One layer's weights. Projections are WEIGHT_TYPE_* (core/weights.h) or

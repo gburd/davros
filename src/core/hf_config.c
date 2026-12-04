@@ -55,7 +55,7 @@ static int cfg_bool_true(const JsonValue *cfg, const char *key) {
 /* ── Architectures ───────────────────────────────────────────────────────── */
 
 enum { FAM_DENSE = 0, FAM_GEMMA2, FAM_GEMMA3, FAM_PHI3, FAM_GPT_OSS, FAM_BERT, FAM_NOMIC,
-       FAM_STARCODER2 };
+       FAM_STARCODER2, FAM_ZAMBA2 };
 
 typedef struct {
     const char *model_type; /* config.json "model_type" */
@@ -74,6 +74,7 @@ static const HfArch k_archs[] = { { "llama", "llama", 1, FAM_DENSE },
                                   { "gemma3_text", "gemma3", 0, FAM_GEMMA3 },
                                   { "phi3", "phi3", 0, FAM_PHI3 },
                                   { "starcoder2", "starcoder2", 0, FAM_STARCODER2 },
+                                  { "zamba2", "zamba2", 0, FAM_ZAMBA2 },
                                   { "gpt_oss", "gpt-oss", 0, FAM_GPT_OSS },
                                   { "bert", "bert", 0, FAM_BERT },
                                   { "nomic_bert", "nomic-bert", 0, FAM_NOMIC },
@@ -192,6 +193,85 @@ static int bert_tensor_name(const char *hf, char *out, size_t cap) {
  * is one the converter drops (rotary_emb.inv_freq; Gemma 2's lm_head), -1
  * when unknown. Gemma's four norms per layer and Phi-3's fused projections
  * have names of their own (tensor_mapping.py). */
+/* Zamba2 (transformers modeling_zamba2.py): davros's own GGUF names, since
+ * llama.cpp has no zamba2 arch. Every layer has a Mamba-2 mixer
+ * ("model.layers.L.mamba." or, in a hybrid layer, ".mamba_decoder.mamba.")
+ * named as llama.cpp's mamba2; a hybrid layer adds zamba_linear and its
+ * adapters, list entry k of the shared block's adapter lists belonging to
+ * the k-th hybrid layer (hybrid[k]). The shared block itself is
+ * "shared.*" (num_mem_blocks 1: every hybrid layer's shared_transformer is
+ * one tensor set). 1 with out set, 0 to drop the tensor, -1 unknown. */
+static int zamba2_tensor_name(const char *hf, const int *hybrid, int n_hybrid, char *out,
+                              size_t cap) {
+    static const struct {
+        const char *hf, *gguf;
+    } mamba[] = {
+        { "input_layernorm.weight", "attn_norm.weight" },
+        { "mamba.in_proj.weight", "ssm_in.weight" },
+        { "mamba.out_proj.weight", "ssm_out.weight" },
+        { "mamba.conv1d.weight", "ssm_conv1d.weight" },
+        { "mamba.conv1d.bias", "ssm_conv1d.bias" },
+        { "mamba.dt_bias", "ssm_dt.bias" },
+        { "mamba.A_log", "ssm_a" },
+        { "mamba.D", "ssm_d" },
+        { "mamba.norm.weight", "ssm_norm.weight" },
+    };
+    static const struct {
+        const char *hf, *gguf;
+    } shared[] = {
+        { "input_layernorm.weight", "attn_norm.weight" },
+        { "pre_ff_layernorm.weight", "ffn_norm.weight" },
+        { "self_attn.q_proj.weight", "attn_q.weight" },
+        { "self_attn.k_proj.weight", "attn_k.weight" },
+        { "self_attn.v_proj.weight", "attn_v.weight" },
+        { "self_attn.o_proj.weight", "attn_output.weight" },
+        { "feed_forward.gate_up_proj.weight", "ffn_gate_up.weight" },
+        { "feed_forward.down_proj.weight", "ffn_down.weight" },
+    };
+    static const struct {
+        const char *hf, *gguf;
+    } adapter[] = {
+        { "self_attn.linear_q_adapter_list.", "zamba_q_lora" },
+        { "self_attn.linear_k_adapter_list.", "zamba_k_lora" },
+        { "self_attn.linear_v_adapter_list.", "zamba_v_lora" },
+        { "feed_forward.gate_up_proj_adapter_list.", "zamba_gate_up_lora" },
+    };
+    if (strcmp(hf, "model.embed_tokens.weight") == 0) return snprintf(out, cap, "token_embd.weight"), 1;
+    if (strcmp(hf, "model.final_layernorm.weight") == 0)
+        return snprintf(out, cap, "output_norm.weight"), 1;
+    if (strcmp(hf, "lm_head.weight") == 0) return snprintf(out, cap, "output.weight"), 1;
+    const char *pre = "model.layers.";
+    if (strncmp(hf, pre, strlen(pre)) != 0) return -1;
+    char *end = NULL;
+    const long l = strtol(hf + strlen(pre), &end, 10);
+    if (end == hf + strlen(pre) || *end != '.' || l < 0 || l > 100000) return -1;
+    const char *rest = end + 1;
+    if (strncmp(rest, "mamba_decoder.", 14) == 0) rest += 14;
+    for (size_t i = 0; i < sizeof(mamba) / sizeof(mamba[0]); i++)
+        if (strcmp(rest, mamba[i].hf) == 0) return snprintf(out, cap, "blk.%ld.%s", l, mamba[i].gguf), 1;
+    if (strcmp(rest, "linear.weight") == 0)
+        return snprintf(out, cap, "blk.%ld.zamba_linear.weight", l), 1;
+    if (strncmp(rest, "shared_transformer.", 19) != 0) return -1;
+    rest += 19;
+    /* Only the first hybrid layer's copy names the shared block; a file
+     * that stores the tied copies under later layers too drops them. */
+    const int first = n_hybrid > 0 && l == hybrid[0];
+    for (size_t i = 0; i < sizeof(shared) / sizeof(shared[0]); i++)
+        if (strcmp(rest, shared[i].hf) == 0)
+            return first ? (snprintf(out, cap, "shared.%s", shared[i].gguf), 1) : 0;
+    for (size_t i = 0; i < sizeof(adapter) / sizeof(adapter[0]); i++) {
+        const size_t n = strlen(adapter[i].hf);
+        if (strncmp(rest, adapter[i].hf, n) != 0) continue;
+        const long k = strtol(rest + n, &end, 10);
+        if (end == rest + n || k < 0 || k >= n_hybrid) return -1;
+        if (!first) return 0;
+        const char *ab = strcmp(end, ".0.weight") == 0 ? "a" : strcmp(end, ".1.weight") == 0 ? "b" : NULL;
+        if (!ab) return -1;
+        return snprintf(out, cap, "blk.%d.%s_%s.weight", hybrid[k], adapter[i].gguf, ab), 1;
+    }
+    return -1;
+}
+
 static int hf_tensor_name(const char *hf, int family, char *out, size_t cap) {
     static const struct {
         const char *hf, *gguf;
@@ -434,6 +514,8 @@ typedef struct {
     long vocab; /* GGUF vocab rows: config.json vocab_size, or Gemma 3's
                                       tokenizer.json count when that is smaller */
     HfQuant quant; /* quantization_config: AWQ or GPTQ linears (core/hf_quant.h) */
+    int *hybrid; /* Zamba2: the hybrid layers, in order (layers_block_type); owned */
+    int n_hybrid;
 } HfShape;
 
 /* rope_scaling (or rope_parameters): linear and yarn as rope.scaling.*,
@@ -511,7 +593,8 @@ static int meta_common(SrcModel *m, const JsonValue *cfg, const HfShape *s, int 
     bad |=
         src_meta_u32(m, KEY("feed_forward_length"), (uint32_t)cfg_int(cfg, "intermediate_size", 0));
     bad |= src_meta_u32(m, KEY("attention.head_count"), (uint32_t)s->n_head);
-    bad |= src_meta_u32(m, KEY("attention.head_count_kv"), (uint32_t)s->n_head_kv);
+    if (s->arch->family != FAM_ZAMBA2)
+        bad |= src_meta_u32(m, KEY("attention.head_count_kv"), (uint32_t)s->n_head_kv);
     /* Gemma2Model writes no RoPE base (the loader's default, 10000, is
      * Gemma 2's) and Phi3MiniModel no head width (dim / heads); a
      * LayerNorm model (StarCoder2) no RMS epsilon. */
@@ -811,6 +894,34 @@ static int meta_starcoder2(SrcModel *m, const JsonValue *cfg) {
     return bad;
 }
 
+/* Zamba2's Mamba-2 shape as llama.cpp's mamba2 keys (Zamba2Config:
+ * d_inner = mamba_expand * hidden, n_mamba_heads heads), and the dt floor
+ * transformers' CPU path applies (time_step_min). */
+static int meta_zamba2(SrcModel *m, const JsonValue *cfg, const HfShape *s) {
+    const long expand = cfg_int(cfg, "mamba_expand", 2);
+    const long di = expand * s->n_embd;
+    if (expand <= 0 || di > (1L << 20)) {
+        fprintf(stderr, "[hf] zamba2: mamba_expand %ld is out of range\n", expand);
+        return 1;
+    }
+    int bad = src_meta_u32(m, "zamba2.ssm.conv_kernel", (uint32_t)cfg_int(cfg, "mamba_d_conv", 4));
+    bad |= src_meta_u32(m, "zamba2.ssm.inner_size", (uint32_t)di);
+    bad |= src_meta_u32(m, "zamba2.ssm.state_size", (uint32_t)cfg_int(cfg, "mamba_d_state", 64));
+    bad |= src_meta_u32(m, "zamba2.ssm.time_step_rank",
+                        (uint32_t)cfg_int(cfg, "n_mamba_heads", 8));
+    bad |= src_meta_u32(m, "zamba2.ssm.group_count", (uint32_t)cfg_int(cfg, "mamba_ngroups", 1));
+    bad |= src_meta_f32(m, "zamba2.ssm.dt_min", (float)cfg_num(cfg, "time_step_min", 0.001));
+    /* head_count_kv per layer, 0 on the Mamba layers (the Nemotron-H
+     * stack's convention): it sizes the KV cache by the hybrid layers. */
+    int32_t *kv = (int32_t *)src_own(m, calloc((size_t)s->n_layer, sizeof(int32_t)));
+    if (!kv) return 1;
+    for (int k = 0; k < s->n_hybrid; k++) kv[s->hybrid[k]] = s->n_head_kv;
+    bad |= src_meta_array(m, "zamba2.attention.head_count_kv", GGUF_VAL_INT32, kv,
+                          (uint64_t)s->n_layer);
+    bad |= src_meta_u32(m, "zamba2.adapter_rank", (uint32_t)cfg_int(cfg, "adapter_rank", 128));
+    return bad;
+}
+
 static TernaryError write_meta(SrcModel *m, const JsonValue *cfg, const HfShape *s,
                                const char *dir) {
     int bad = src_meta_str(m, "general.architecture", s->arch->arch);
@@ -826,6 +937,7 @@ static TernaryError write_meta(SrcModel *m, const JsonValue *cfg, const HfShape 
     if (fam == FAM_GPT_OSS) bad |= meta_gpt_oss(m, cfg);
     if (fam == FAM_DENSE) bad |= meta_mistral_window(m, cfg, s);
     if (fam == FAM_STARCODER2) bad |= meta_starcoder2(m, cfg);
+    if (fam == FAM_ZAMBA2) bad |= meta_zamba2(m, cfg, s);
     return bad ? TN_ERR_INVALID_CONFIG : TN_OK;
 }
 
@@ -1222,7 +1334,9 @@ static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, 
         *expert_slot(x, el, ew, ee) = e;
         return TN_OK;
     }
-    int r = hf_tensor_name(e->name, s->arch->family, name, sizeof(name));
+    int r = s->arch->family == FAM_ZAMBA2
+                ? zamba2_tensor_name(e->name, s->hybrid, s->n_hybrid, name, sizeof(name))
+                : hf_tensor_name(e->name, s->arch->family, name, sizeof(name));
     if (r == 0) return TN_OK;
     if (r < 0) {
         fprintf(stderr, "[hf] tensor '%s' has no GGUF mapping for %s\n", e->name,
@@ -1254,6 +1368,16 @@ static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, 
      * biases as F32; Gemma's
      * norms hold w where the model multiplies by 1 + w, so it adds 1 (in the
      * source dtype, as torch does, then to F32). */
+    /* Zamba2's A_log becomes the A the Mamba-2 mixer reads, -exp(A_log) in
+     * F32 (llama.cpp's mamba2 converter does the same). */
+    if (s->arch->family == FAM_ZAMBA2 && ends_with(name, ".ssm_a")) {
+        float *a = to_f32(m, e->data, e->dtype, n);
+        if (!a) return TN_ERR_OOM;
+        for (size_t i = 0; i < n; i++) a[i] = -expf(a[i]);
+        return src_tensor_add(m, name, GGUF_TYPE_F32, e->n_dims, dims, a, n * sizeof(float))
+                   ? TN_ERR_INVALID_WEIGHTS
+                   : TN_OK;
+    }
     if (e->n_dims == 1 || ends_with(name, "_norm.weight") ||
         ends_with(name, ".ffn_gate_inp.weight") || !strcmp(name, "position_embd.weight") ||
         !strcmp(name, "token_types.weight") || ends_with(name, "_exps.bias")) {
@@ -1308,6 +1432,56 @@ static uint32_t file_type(const SrcModel *m) {
 
 /* ── Entry ───────────────────────────────────────────────────────────────── */
 
+/* Zamba2's shape (Zamba2Config.__post_init__): the attention head is
+ * 2 hidden / heads wide (it reads concat(x, embedding)), and the hybrid
+ * layers are the "hybrid" entries of layers_block_type. Refuses what the
+ * stack does not run: several shared blocks (Zamba2-7B's num_mem_blocks 2),
+ * no RoPE or the long-context RoPE, a dt limit (the CUDA kernels' clamp),
+ * biases, an activation other than GELU, or no attention adapters. */
+static TernaryError zamba2_shape(HfShape *s, const JsonValue *cfg) {
+    const JsonValue *bt = cfg_get(cfg, "layers_block_type");
+    const JsonValue *lim = cfg_get(cfg, "time_step_limit");
+    const JsonValue *act = cfg_get(cfg, "hidden_act");
+    const char *why = NULL;
+    if (cfg_int(cfg, "num_mem_blocks", 1) != 1)
+        why = "num_mem_blocks other than 1 (several alternating shared blocks)";
+    else if (!cfg_bool_true(cfg, "use_mem_rope") || cfg_bool_true(cfg, "use_long_context"))
+        why = "the shared block without RoPE, or with use_long_context";
+    else if (lim && lim->type != JV_NULL)
+        why = "time_step_limit";
+    else if (cfg_bool_true(cfg, "add_bias_linear"))
+        why = "add_bias_linear (projection biases)";
+    else if (!act || act->type != JV_STR || strcmp(act->s, "gelu") != 0)
+        why = "a hidden_act other than gelu";
+    else if (!cfg_bool_true(cfg, "use_shared_attention_adapter"))
+        why = "use_shared_attention_adapter false";
+    if (why) {
+        fprintf(stderr, "[hf] zamba2: %s is not supported\n", why);
+        return TN_ERR_UNSUPPORTED;
+    }
+    if (!bt || bt->type != JV_ARR || bt->n != s->n_layer) {
+        fprintf(stderr, "[hf] zamba2: layers_block_type needs one entry per layer\n");
+        return TN_ERR_INVALID_CONFIG;
+    }
+    s->head_dim = (int)cfg_int(cfg, "attention_head_dim", 2L * s->n_embd / s->n_head);
+    s->hybrid = (int *)calloc((size_t)s->n_layer, sizeof(int));
+    if (!s->hybrid) return TN_ERR_OOM;
+    for (int l = 0; l < s->n_layer; l++) {
+        const JsonValue *t = &bt->v[l];
+        if (t->type != JV_STR || (strcmp(t->s, "mamba") != 0 && strcmp(t->s, "hybrid") != 0)) {
+            fprintf(stderr, "[hf] zamba2: layers_block_type[%d] is not mamba or hybrid\n", l);
+            return TN_ERR_INVALID_CONFIG;
+        }
+        if (strcmp(t->s, "hybrid") == 0) s->hybrid[s->n_hybrid++] = l;
+    }
+    if (s->n_hybrid == 0 || s->head_dim * s->n_head != 2 * s->n_embd) {
+        fprintf(stderr, "[hf] zamba2: no hybrid layer, or attention_head_dim * heads is not "
+                        "2 hidden_size\n");
+        return TN_ERR_INVALID_CONFIG;
+    }
+    return TN_OK;
+}
+
 static TernaryError read_shape(HfShape *s, const JsonValue *cfg) {
     const JsonValue *mt = cfg_get(cfg, "model_type");
     if (!mt || mt->type != JV_STR) {
@@ -1350,6 +1524,10 @@ static TernaryError read_shape(HfShape *s, const JsonValue *cfg) {
                         "num_attention_heads, num_key_value_heads and vocab_size\n");
         return TN_ERR_INVALID_CONFIG;
     }
+    if (s->arch->family == FAM_ZAMBA2) {
+        TernaryError ze = zamba2_shape(s, cfg);
+        if (ze != TN_OK) return ze;
+    }
     if (s->vocab > HF_MAX_VOCAB) {
         fprintf(stderr, "[hf] config.json: vocab_size %ld is larger than davros reads (%ld)\n",
                 s->vocab, HF_MAX_VOCAB);
@@ -1391,5 +1569,6 @@ TernaryError hf_config_build(SrcModel *m, const char *dir, const JsonValue *cfg)
     if (e == TN_OK) e = add_rope_freqs(m, cfg, &s);
     if (e == TN_OK) e = write_meta(m, cfg, &s, dir);
     if (e == TN_OK && src_meta_u32(m, "general.file_type", file_type(m))) e = TN_ERR_INVALID_CONFIG;
+    free(s.hybrid);
     return e;
 }
