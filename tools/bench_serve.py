@@ -393,7 +393,9 @@ def main():
     ap.add_argument("--vllm", required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--server", action="append", required=True, help="kind:binary (davros|davros-cuda|llama|vllm|sglang|trtllm)")
+    ap.add_argument("--server", action="append", required=True,
+                    help="kind:binary (davros|davros-cuda|llama|vllm|sglang|trtllm); kind#tag:binary "
+                         "names a second server of one kind (davros#a, davros#b: an A/A run)")
     ap.add_argument("--cpus", default="")
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--parallel", type=int, default=4)
@@ -419,6 +421,8 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     erf = load_erf(a.vllm)
     levels = [int(x) for x in a.concurrency.split(",")]
+    # name:binary, the name a kind or kind#tag (two of one kind side by side:
+    # davros#a and davros#b on one binary give the A/A noise floor).
     servers = [s.split(":", 1) for s in a.server]
 
     meta = {
@@ -428,19 +432,20 @@ def main():
         "args": vars(a), "client": "vllm/benchmarks/lib/endpoint_request_func.py (openai backend)",
         "servers": {},
     }
-    for kind, binary in servers:
+    for name, binary in servers:
+        kind = name.split("#", 1)[0]
         try:
             if kind in DOCKER_KINDS:
                 v = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}} {{.Created}}", binary],
                                    capture_output=True, text=True, timeout=30)
-                meta["servers"][kind] = {"image": binary, "version": v.stdout.strip().splitlines()[:1],
+                meta["servers"][name] = {"image": binary, "version": v.stdout.strip().splitlines()[:1],
                                          "hf_model": os.path.abspath(a.hf_model) if a.hf_model else ""}
                 continue
             v = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=30)
-            meta["servers"][kind] = {"binary": os.path.abspath(binary),
+            meta["servers"][name] = {"binary": os.path.abspath(binary),
                                      "version": (v.stdout + v.stderr).strip().splitlines()[:3]}
         except Exception as e:
-            meta["servers"][kind] = {"binary": binary, "version": str(e)}
+            meta["servers"][name] = {"binary": binary, "version": str(e)}
     try:
         meta["lscpu"] = subprocess.run(["lscpu"], capture_output=True, text=True).stdout
         meta["loadavg_start"] = open("/proc/loadavg").read().strip()
@@ -456,21 +461,22 @@ def main():
     results = []
     for rnd in range(a.rounds):
         order = servers if rnd % 2 == 0 else list(reversed(servers))
-        for kind, binary in order:
+        for name, binary in order:
+            kind = name.split("#", 1)[0]
             port = free_port()
             cmd = server_cmd(kind, binary, a.model, port, a.threads, a.parallel, a.ctx, a.gpu, a.hf_model,
                              a.davros_args.split() if kind.startswith("davros") else
                              a.llama_args.split() if kind == "llama" else None)
             if a.cpus and kind not in DOCKER_KINDS:
                 cmd = ["taskset", "-c", a.cpus] + cmd
-            log = open(os.path.join(a.out, f"{kind}.log"), "a")
+            log = open(os.path.join(a.out, f"{name}.log"), "a")
             log.write(f"\n=== round {rnd}: {' '.join(cmd)}\n")
             log.flush()
             proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
             try:
                 # Docker engines load, compile and capture CUDA graphs first.
                 if not wait_health(port, timeout=1800 if kind in DOCKER_KINDS else 600):
-                    raise SystemExit(f"{kind} did not become healthy; see {kind}.log")
+                    raise SystemExit(f"{name} did not become healthy; see {name}.log")
                 base = f"http://127.0.0.1:{port}"
                 prefix = shared_prefix(a.prefix_len, a.seed) if a.prefix_len else ""
                 warm = make_prompts(4, a.input_len, a.seed, "warm")
@@ -513,9 +519,9 @@ def main():
                         if d.get("davros_simd_pool_dispatch_seconds_total"):
                             r["util"]["davros_simd_barrier_frac"] = round(
                                 d["davros_simd_pool_barrier_seconds_total"] / d["davros_simd_pool_dispatch_seconds_total"], 3)
-                    r.update({"server": kind, "round": rnd, "peak_rss_mib": peak_rss_mib(proc.pid)})
+                    r.update({"server": name, "round": rnd, "peak_rss_mib": peak_rss_mib(proc.pid)})
                     results.append(r)
-                    print(f"[{kind} r{rnd} c{conc}] {r['completed']}/{r['requests']} ok, "
+                    print(f"[{name} r{rnd} c{conc}] {r['completed']}/{r['requests']} ok, "
                           f"{r['output_tok_s']:.1f} tok/s, TTFT p50 {r['ttft_ms']['median']:.0f} ms, "
                           f"TPOT p50 {r['tpot_ms']['median']:.1f} ms", flush=True)
             finally:
@@ -539,15 +545,15 @@ def main():
         json.dump(meta, f, indent=1)
     lines = ["| server | concurrency | ok | output tok/s | req/s | TTFT p50 / p99 ms | TPOT p50 / p99 ms | ITL p50 / p99 ms | peak RSS MiB | util |",
              "|---|---|---|---|---|---|---|---|---|---|"]
-    for kind, _ in servers:
+    for name, _ in servers:
         for conc in levels:
-            rs = [r for r in results if r["server"] == kind and r["concurrency"] == conc]
+            rs = [r for r in results if r["server"] == name and r["concurrency"] == conc]
             if not rs:
                 continue
             def m(key, sub=None, rs=rs):
                 return statistics.mean([(r[key][sub] if sub else r[key]) for r in rs])
             sd = statistics.stdev([r["output_tok_s"] for r in rs]) if len(rs) > 1 else 0.0
-            lines.append(f"| {kind} | {conc} | {sum(r['completed'] for r in rs)}/{sum(r['requests'] for r in rs)} | "
+            lines.append(f"| {name} | {conc} | {sum(r['completed'] for r in rs)}/{sum(r['requests'] for r in rs)} | "
                          f"{m('output_tok_s'):.1f}{' ± %.1f' % sd if len(rs) > 1 else ''} | {m('request_s'):.2f} | "
                          f"{m('ttft_ms', 'median'):.0f} / {m('ttft_ms', 'p99'):.0f} | "
                          f"{m('tpot_ms', 'median'):.1f} / {m('tpot_ms', 'p99'):.1f} | "
