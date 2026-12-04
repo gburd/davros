@@ -101,8 +101,8 @@ Tested end to end:
 | OLMoE, Granite 3.x MoE, Phi-3.5-MoE, Qwen1.5-MoE, Qwen2-57B-A14B | GGUF; CPU |
 | Mamba-2, Granite-4.0-H, Falcon-H1, Jamba Reasoning 3B | GGUF; CPU, one request at a time |
 | LFM2 | GGUF; CPU |
-| RWKV-7 (RWKV's own tokenizer) | GGUF; CPU, one request at a time |
-| Qwen3.5-MoE (Qwen3.5-35B-A3B) | Q2_K GGUF; CPU |
+| RWKV-6, RWKV-7 (RWKV's own tokenizer) | GGUF; CPU, one request at a time |
+| Qwen3.5-MoE (Qwen3.5-35B-A3B), Qwen3-Next (80B-A3B) | Q2_K GGUF; CPU |
 | Phi-3.5-mini, Phi-4-mini | Q4_K_M GGUF (pass `--ctx-size 4096` or less for LongRoPE's short factors) |
 | GPT-OSS 20B | MXFP4 GGUF |
 | bge-small-en-v1.5, nomic-embed-text-v1.5, Qwen3-Embedding-0.6B, bge-m3 | F16 / Q8_0 GGUF, for `/v1/embeddings` and `--embed` |
@@ -110,6 +110,7 @@ Tested end to end:
 | Qwen3-Reranker-0.6B | F32 / F16 / Q8_0 GGUF (llama.cpp's converter), for `/v1/rerank` |
 | NVIDIA Nemotron-3.5-Bolt-74B-A9B-24GB (Nemotron-H: Mamba-2, attention and latent MoE) | NVIDIA's GGUF (NVFP4, IQ2_XXS, Q8_0); CPU, one request at a time |
 
+A model split over several files by llama.cpp's gguf-split loads from its first file (`-00001-of-N`).
 Other models with these architectures load the same way; Qwen3-30B-A3B (Qwen3-MoE) was checked
 against master's greedy text and with 4 concurrent requests, nothing more. The official BitNet GGUF ships a broken chat
 template; davros replaces it at load with the model card's.
