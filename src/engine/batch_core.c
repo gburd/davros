@@ -13,7 +13,6 @@
 #include "transformer/encoder.h"
 #include "transformer/forward.h"
 #include "transformer/nemotron_h.h"
-#include "transformer/rwkv7.h"
 #include "speculative/spec_scratch.h"
 #include "core/run_state.h"
 #include "kv_cache/kv_pool.h"
@@ -2002,11 +2001,6 @@ static TernaryError slot_attach(BatchCore *bc, Slot *sl, int max_seq) {
  * scratch: a step of several rows runs on the rows path's own). Freed with
  * the RunState (run_state_free). */
 static TernaryError slot_nemo(BatchCore *bc, RunState *s) {
-    /* RWKV-7's state the same way (transformer/rwkv7.h). */
-    if (bc->w->rwkv7 && !s->rwkv7) {
-        TernaryError e = rwkv7_state_alloc(&s->rwkv7, bc->w->rwkv7);
-        if (e != TN_OK) return e;
-    }
     if (!bc->w->nemo || s->nemo) return TN_OK;
     return nemotron_h_state_alloc(&s->nemo, bc->w->nemo, bc->cfg, s->max_seq_len, 1);
 }
