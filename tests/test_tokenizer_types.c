@@ -261,25 +261,31 @@ static void test_wpm(void) {
 /* ── RWKV world (rwkv) ─────────────────────────────────────────────────── */
 
 /* Escaped entries as RWKV GGUFs store them: "\n" is the newline byte,
- * "\x41" is 'A', "\\" a backslash, "\t\t" two tabs. */
-enum { R_S, R_NL, R_A, R_B, R_AB, R_ABC, R_BS, R_TT, R_HI, R_SPACE };
+ * "\x41" is 'A', "\\" a backslash, "\t\t" two tabs. "\x62" repeats "b"
+ * (the later id wins), and R_LONG holds 80 bytes. */
+#define RQ10 "qqqqqqqqqq"
+enum { R_S, R_NL, R_A, R_B, R_AB, R_ABC, R_BS, R_TT, R_HI, R_SPACE, R_HIPPO, R_B2, R_LONG };
 static const char *const RWKV_TOKS[] = { "<s>", "\\n", "\\x41", "b", "Ab", "Abc", "\\\\",
-                                         "\\t\\t", "hi", " " };
+                                         "\\t\\t", "hi", " ", "hippo", "\\x62",
+                                         RQ10 RQ10 RQ10 RQ10 RQ10 RQ10 RQ10 RQ10 };
 
 static void test_rwkv(void) {
-    int32_t ty[] = { 3, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    int32_t ty[] = { 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
     Buf b = { 0 };
     kv_str(&b, "tokenizer.ggml.model", "rwkv");
-    kv_strs(&b, "tokenizer.ggml.tokens", RWKV_TOKS, 10);
-    kv_i32s(&b, "tokenizer.ggml.token_type", ty, 10);
+    kv_strs(&b, "tokenizer.ggml.tokens", RWKV_TOKS, 13);
+    kv_i32s(&b, "tokenizer.ggml.token_type", ty, 13);
     Tokenizer t;
     TEST_ASSERT(load(&t, &b), "load RWKV vocab");
     TEST_ASSERT(t.vocab_type == TN_VOCAB_RWKV && !t.add_bos_token, "rwkv model: no BOS added");
     /* the longest unescaped match at each position */
     EXPECT_IDS(&t, "Abc\nAb hi", R_ABC, R_NL, R_AB, R_SPACE, R_HI);
-    EXPECT_IDS(&t, "A\\\t\tb", R_A, R_BS, R_TT, R_B);
+    EXPECT_IDS(&t, "A\\\t\tb", R_A, R_BS, R_TT, R_B2);
     /* a byte no entry starts with is skipped (no unknown token) */
     EXPECT_IDS(&t, "AzA", R_A, R_A);
+    /* the match backs off to the last entry passed: "hi" of "hipp", whose "p"s start none */
+    EXPECT_IDS(&t, "hipphippo", R_HI, R_HIPPO);
+    EXPECT_IDS(&t, RQ10 RQ10 RQ10 RQ10 RQ10 RQ10 RQ10 RQ10 "qA", R_LONG, R_A);
     int ids[256];
     int n = encode(&t, "Abc\nhi\\", ids);
     TEST_ASSERT(strcmp(decode(&t, ids, n), "Abc\nhi\\") == 0, "RWKV decode: the unescaped bytes");
