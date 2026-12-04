@@ -126,7 +126,11 @@ static uint64_t file_bytes(const SrcTensor *t, int type) {
 }
 
 /* The GPU modules run Q4_K, Q6_K, Q8_0 and F16 as they are and convert
- * the other block types to Q8_0 at upload (vk_model.c map_type). */
+ * the other block types to Q8_0 at upload (vk_model.c map_type).
+ * shortcut: CUDA keeps Q4_0 and Q5_0 in their own bits (row 5-77), so for a
+ * CUDA target this prices them high (safe: --fit-target vram picks fewer or
+ * cheaper types, never an overrun); take a device kind when CUDA's fit
+ * matters. */
 static int gpu_resident_type(int type) {
     switch (type) {
     case GGUF_TYPE_Q4_K:
