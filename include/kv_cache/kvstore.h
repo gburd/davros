@@ -94,11 +94,13 @@ void kvstore_release(KvStore *k, uint64_t bytes);
 int  kvstore_key(KvKey k, uint64_t *out);
 
 /* Builds a checkpoint of s's positions [0, n), computed under key (tokens
- * copied) and puts it, unless it adds fewer than min_tokens positions to
- * the longest prefix a checkpoint already holds, or (KV_DISK_COLD) less
- * than a quarter of n (asked first, so no copy is made). Dropped (-1, a
- * put_drop) when the checkpoints waiting for the disk already hold
- * inflight_cap bytes. Returns 0 (put or not needed) or -1. */
+ * copied) and casts it to the server, which writes it unless it adds fewer
+ * than min_tokens positions to the longest prefix a checkpoint already
+ * holds, or (KV_DISK_COLD) less than a quarter of n. The
+ * caller never waits for the server, except a KV_DISK_SHUTDOWN put, which
+ * asks the server first and so waits for the puts before it. Dropped (-1,
+ * a put_drop) when the checkpoints waiting for the disk already hold
+ * inflight_cap bytes. Returns 0 (put, or not worth one) or -1. */
 int  kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *tokens, int n,
                        int reason);
 
@@ -108,6 +110,12 @@ int  kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *toke
  * positions [0, have) of tokens already). Returns m, or have when nothing
  * longer was loaded. */
 int  kvstore_load(KvStore *k, KvKey key, RunState *s, const int *tokens, int n, int have, int max);
+
+/* Whether a checkpoint of n positions is worth a write (the server's rule,
+ * for a caller that can skip the copy): it adds at least min_tokens
+ * positions to the held the store holds already and, for reason
+ * KV_DISK_COLD, at least a quarter of n. */
+int  kvstore_worth(const KvStore *k, int n, int held, int reason);
 
 /* --kv-events: publish the checkpoints of this model, each as the chain
  * of its full blocks of block_size tokens hashed as the paged pool hashes

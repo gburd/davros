@@ -5202,6 +5202,11 @@ static void kv_store_setup(ApiContext *ctx) {
     (void)kvstore_init(&ctx->kv_store, ok ? sc->kv_disk_dir : NULL,
                        (uint64_t)(sc->kv_disk_mb > 0 ? sc->kv_disk_mb : 0) << 20, &m,
                        sc->prompt_cache_min_tokens);
+    /* DAVROS_TEST_KV_INFLIGHT_MB=N: N MiB of puts may wait for the disk, not
+     * KVSTORE_INFLIGHT_CAP, so a small model reaches the cap. For
+     * tests/e2e_kv_disk.sh. */
+    const char *cap = getenv("DAVROS_TEST_KV_INFLIGHT_MB");
+    if (cap && atoi(cap) > 0) ctx->kv_store.inflight_cap = (uint64_t)atoi(cap) << 20;
     ctx->prompt_store.spill = kvstore_enabled(&ctx->kv_store) ? &ctx->kv_store : NULL;
 }
 

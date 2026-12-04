@@ -14,10 +14,11 @@
 #include <string.h>
 
 /* Requests (the first byte):
- *   'P' cast: KvDiskCkpt * (the server owns it)
+ *   'P' cast: KvDiskCkpt * (the server owns it), written when it adds
+ *       enough to what the store holds (worth_writing)
  *   'L' call: KvLoadReq, reply KvLoadRep
- *   'C' call: KvLoadReq (have, max unused), reply int: the longest prefix
- *       of tokens[0..n) a checkpoint holds
+ *   'C' call: KvLoadReq, reply the longest prefix held (an int); the
+ *       shutdown pass's puts ask it first
  * Pointers travel in the messages: client and server share the process,
  * and every call waits for its reply (no timeout), so what a request
  * points at outlives its handling. */
@@ -143,6 +144,24 @@ static void on_terminate(void *state, int reason) {
 }
 
 /* A checkpoint to write. Masked: a kill waits for the rename. */
+/* In the server: a checkpoint is worth a write when it adds at least
+ * min_tokens positions to the longest prefix a checkpoint already holds;
+ * a cold prompt's also only when that is a quarter of it, so a
+ * conversation's checkpoint is rewritten each time it grows by a quarter,
+ * not every turn (the rewrites cost O(conversation) in total). Asked here,
+ * where the index is, so the caller's thread never waits for the answer. */
+static int worth_writing(KvStore *k, const KvDiskCkpt *c) {
+    int id = -1;
+    const int n = c->n_tokens;
+    const int held = k->disk ? kv_disk_match_tokens(k->disk, c->kv_key, c->tokens, n, n, &id) : 0;
+    return kvstore_worth(k, n, held, c->reason);
+}
+
+int kvstore_worth(const KvStore *k, int n, int held, int reason) {
+    const int fresh = n - held;
+    return fresh >= k->min_tokens && !(reason == KV_DISK_COLD && fresh * 4 < n);
+}
+
 static int on_cast(void *state, const void *msg, size_t sz) {
     KvStore *k = (KvStore *)state;
     if (sz == 1 && ((const char *)msg)[0] == 'Z') return XTC_SVR_STOP;   /* on_info: the drain ends */
@@ -151,8 +170,13 @@ static int on_cast(void *state, const void *msg, size_t sz) {
     memcpy(&m, msg, sizeof(m));
     (void)xtc_mask_enter();
     keys_note(k, m.c->kv_key, m.key);
-    if (k->disk && kv_disk_put(k->disk, m.c, now_s()) == 0) atomic_fetch_add(&k->puts, 1);
-    else atomic_fetch_add(&k->put_drops, 1);
+    if (!worth_writing(k, m.c)) {
+        /* adds too little: not written, not a drop */
+    } else if (k->disk && kv_disk_put(k->disk, m.c, now_s()) == 0) {
+        atomic_fetch_add(&k->puts, 1);
+    } else {
+        atomic_fetch_add(&k->put_drops, 1);
+    }
     kvstore_release(k, (uint64_t)m.c->n_tokens * kv_disk_bytes_per_pos(&k->model));
     ckpt_free(m.c);
     if (k->disk) publish(k);
@@ -276,17 +300,19 @@ int kvstore_key(KvKey k, uint64_t *out) {
     return 0;
 }
 
-/* The longest prefix of tokens[0..n) a checkpoint under key holds. */
-static int held_prefix(KvStore *k, xtc_pid_t pid, uint64_t key, const int *tokens, int n) {
+/* The longest prefix of tokens a checkpoint under key holds, asked of the
+ * server pid. The call queues behind every put cast before it, so it
+ * returns only once those are written and their bytes released: the caller
+ * parks until then (a proc, never the device thread). */
+static int held_prefix(xtc_pid_t pid, uint64_t key, const int *tokens, int n) {
     KvLoadReq r = { 'C', key, tokens, n, 0, n };
     void *rep = NULL;
     size_t sz = 0;
-    int c = 0;
+    int held = 0;
     if (xtc_svr_call(pid, &r, sizeof(r), &rep, &sz, -1) == XTC_OK && rep && sz == sizeof(int))
-        memcpy(&c, rep, sizeof(c));
+        memcpy(&held, rep, sizeof(held));
     xtc_free(rep);
-    (void)k;
-    return c;
+    return held;
 }
 
 int kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *tokens, int n,
@@ -296,14 +322,16 @@ int kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *token
     if (!s || !s->key_cache || s->kv_type != KV_TYPE_F32 || !tokens || !kvstore_enabled(k) ||
         n < k->min_tokens || kvstore_key(key, &dk) != 0 || !server(k, &pid))
         return -1;
-    /* Worth a write only when it adds enough to what the store holds; a
-     * prompt also only when that is a quarter of it, so a conversation's
-     * checkpoint is rewritten each time it grows by a quarter, not every
-     * turn (the rewrites cost O(conversation) in total). */
-    int held = held_prefix(k, pid, dk, tokens, n), fresh = n - held;
-    if (fresh < k->min_tokens || (reason == KV_DISK_COLD && fresh * 4 < n)) return 0;
-    /* A burst of cold prompts would otherwise hold a heap copy of each
-     * one's KV until the disk catches up. */
+    /* The shutdown pass (KV_DISK_SHUTDOWN, on the engine proc as it drains)
+     * puts every cached conversation in a row, faster than the server can
+     * take them, and may wait: it asks first, which both skips the copy of
+     * a chain already on disk and waits until the puts before it are
+     * written, so the pass never fills inflight_cap (review w8-batch2-3 F2). */
+    if (reason == KV_DISK_SHUTDOWN && !kvstore_worth(k, n, held_prefix(pid, dk, tokens, n), reason))
+        return 0;
+    /* The server decides whether it adds enough to write (worth_writing),
+     * so this thread never waits for it. A burst of cold prompts would
+     * otherwise hold a heap copy of each one's KV until the disk catches up. */
     const uint64_t bytes = (uint64_t)n * kv_disk_bytes_per_pos(&k->model);
     if (kvstore_reserve(k, bytes) != 0) return -1;
     KvDiskCkpt *c = (KvDiskCkpt *)calloc(1, sizeof(*c));

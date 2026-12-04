@@ -134,6 +134,11 @@ lt=$(disk "$PORT" loaded_tokens)
 [ "$warm_sha" = "$cold_sha" ] && pass "the reply is identical ($warm_sha)" || fail "reply differs: $cold_sha vs $warm_sha"
 [ "$warm_ms" -lt "$cold_ms" ] && pass "TTFT drops: ${cold_ms} ms cold, ${warm_ms} ms from disk" ||
     fail "TTFT ${cold_ms} ms cold, ${warm_ms} ms from disk"
+# The same prompt adds nothing to the checkpoint it loaded: the store
+# (which decides, not the engine) writes no second one.
+w2=$(disk "$PORT" writes)
+[ "$w2" = 0 ] && pass "a prompt the store already holds is not written again" ||
+    fail "the store wrote $w2 checkpoints for a prompt it held"
 stop "$SPID"
 
 # 3. The next turn in a third server, against the reply of a server that
@@ -336,6 +341,39 @@ PY
 )
 [ "$nt" -ge $((np + 64)) ] && pass "--parallel 4 shutdown checkpoints the reply too ($nt positions, prompt $np)" ||
     fail "--parallel 4 shutdown: longest checkpoint $nt positions, prompt $np"
+
+# 11c. More shutdown checkpoints than the puts that may wait for the disk: with that
+# cap at 64 MiB (DAVROS_TEST_KV_INFLIGHT_MB) about 3 of these 8 conversations' KV
+# fit at once, and the shutdown pass puts all 8 in a row. Each must be written with
+# its reply, none dropped at the cap.
+clear_dir
+DAVROS_TEST_KV_INFLIGHT_MB=64 start "$PORT" "$TMP/p8.log" --parallel 4 || exit 1
+pr=$(python3 - "$PORT" <<'PY'
+import json, sys, urllib.request
+port = sys.argv[1]
+lens = []
+for k in range(8):
+    text = f"Conversation {k}. " + " ".join(f"Item {k}-{i}: keep the {i}th note short."
+                                           for i in range(24))
+    body = {"messages": [{"role": "user", "content": text}], "temperature": 0,
+            "max_tokens": 64, "ignore_eos": True}
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions",
+                                 json.dumps(body).encode(), {"Content-Type": "application/json"})
+    lens.append(json.load(urllib.request.urlopen(req))["usage"]["prompt_tokens"])
+print(min(lens))
+PY
+)
+stop "$SPID"
+read -r nf short < <(python3 - "$DIR" "$pr" <<'PY'
+import glob, struct, sys
+v = [struct.unpack_from("<i", open(f, "rb").read(48), 44)[0]
+     for f in glob.glob(sys.argv[1] + "/*.dvkv")]
+print(len(v), sum(1 for n in v if n < int(sys.argv[2]) + 32))
+PY
+)
+[ "$nf" = 8 ] && [ "$short" = 0 ] &&
+    pass "8 shutdown checkpoints past a 64 MiB put cap, each with its reply" ||
+    fail "shutdown past the put cap: $nf files, $short without their reply (prompt >= $pr)"
 
 # 11b. One request at a time (the snapshot store, --prompt-cache-mb): a
 # conversation the live cache no longer holds (another came after it) is
