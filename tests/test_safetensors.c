@@ -8,6 +8,7 @@
  */
 #include "core/safetensors.h"
 #include "core/src_tensor.h"
+#include "core/src_model_build.h" /* n_owned: what a SrcModel keeps resident */
 #include "core/gguf_reader.h"
 #include "core/gguf_quant.h"
 #include "test_harness.h"
@@ -854,27 +855,102 @@ static void test_awq(void) {
     TEST_ASSERT_EQ(src_model_n_tensors(m), (size_t)1, "qzeros and scales consumed");
     src_model_close(m);
 
-    /* The same linear as a qwen3_moe expert is refused, and the message says why. */
+    /* The same linear as two qwen3_moe experts' gate, the first with every
+     * zero 8 (so Q4_0 on its own): both stack into one ffn_gate_exps of the
+     * wider Q5_0, each slice holding its expert's (q - z) * s exactly. The
+     * up and down experts are float, a third expert's gate float: refused. */
     write_text(dir, "config.json",
                "{\"model_type\":\"qwen3_moe\",\"hidden_size\":64,\"intermediate_size\":64,"
                "\"moe_intermediate_size\":64,\"num_hidden_layers\":1,\"num_attention_heads\":2,"
                "\"num_key_value_heads\":2,\"vocab_size\":8,\"rms_norm_eps\":1e-05,"
                "\"num_experts\":2,\"num_experts_per_tok\":1,\"quantization_config\":"
                "{\"quant_method\":\"awq\",\"bits\":4,\"group_size\":32,\"version\":\"gemm\"}}");
-    const StT x[3] = {
+    static uint32_t qz8[2][QL_N / 8];
+    static float want8[QL_N][QL_N];
+    for (int g = 0; g < 2; g++)
+        for (int c = 0; c < QL_N / 8; c++) qz8[g][c] = 0x88888888u;
+    for (int j = 0; j < QL_N; j++)
+        for (int k = 0; k < QL_N; k++)
+            want8[j][k] = (float)(ql_code(j, k, 4) - 8) * ql_scale(k / 32, j);
+    const StT x[6] = {
         { "model.layers.0.mlp.experts.0.gate_proj.qweight", "I32", 2, { QL_N, QL_N / 8 }, qw,
           sizeof(qw) },
-        { "model.layers.0.mlp.experts.0.gate_proj.qzeros", "I32", 2, { 2, QL_N / 8 }, qz,
-          sizeof(qz) },
+        { "model.layers.0.mlp.experts.0.gate_proj.qzeros", "I32", 2, { 2, QL_N / 8 }, qz8,
+          sizeof(qz8) },
         { "model.layers.0.mlp.experts.0.gate_proj.scales", "F16", 2, { 2, QL_N }, sc, sizeof(sc) },
+        { "model.layers.0.mlp.experts.1.gate_proj.qweight", "I32", 2, { QL_N, QL_N / 8 }, qw,
+          sizeof(qw) },
+        { "model.layers.0.mlp.experts.1.gate_proj.qzeros", "I32", 2, { 2, QL_N / 8 }, qz,
+          sizeof(qz) },
+        { "model.layers.0.mlp.experts.1.gate_proj.scales", "F16", 2, { 2, QL_N }, sc, sizeof(sc) },
     };
-    write_tensors(dir, x, 3);
+    write_tensors(dir, x, 6);
+    m = NULL;
+    TEST_ASSERT_EQ(src_model_open(&m, dir), TN_OK, "AWQ MoE experts open");
+    if (m) {
+        const GGUFTensor *g = gguf_find_tensor(src_model_header(m), "blk.0.ffn_gate_exps.weight");
+        TEST_ASSERT(g && g->type == GGUF_TYPE_Q5_0 && g->n_dims == 3 && g->dims[0] == QL_N &&
+                        g->dims[1] == QL_N && g->dims[2] == 2,
+                    "AWQ experts: one Q5_0 [64 in, 64 out, 2 experts]");
+        GGUFTensor slice = g ? *g : (GGUFTensor){ 0 };
+        const size_t one = (size_t)QL_N * (QL_N / 32) * 22;
+        TEST_ASSERT(g && ql_diff(&slice, want8) == 0.0f,
+                    "AWQ expert 0 (Q4_0 alone), widened to Q5_0: (q - 8) * s exactly");
+        slice.data = g ? (const uint8_t *)g->data + one : NULL;
+        TEST_ASSERT(g && ql_diff(&slice, want) == 0.0f, "AWQ expert 1: (q - z) * s exactly");
+        TEST_ASSERT_EQ(src_model_n_tensors(m), (size_t)1, "the experts' parts consumed");
+    }
+    const size_t owned2 = m ? m->n_owned : 0;
+    src_model_close(m);
+    /* Four experts in place of two: the model keeps one stacked buffer per
+     * tensor, not a repacked copy of each expert beside it (Qwen3-30B-A3B
+     * GPTQ held its experts twice, 36 GB against 19). */
+    write_text(dir, "config.json",
+               "{\"model_type\":\"qwen3_moe\",\"hidden_size\":64,\"intermediate_size\":64,"
+               "\"moe_intermediate_size\":64,\"num_hidden_layers\":1,\"num_attention_heads\":2,"
+               "\"num_key_value_heads\":2,\"vocab_size\":8,\"rms_norm_eps\":1e-05,"
+               "\"num_experts\":4,\"num_experts_per_tok\":1,\"quantization_config\":"
+               "{\"quant_method\":\"awq\",\"bits\":4,\"group_size\":32,\"version\":\"gemm\"}}");
+    const StT x4[12] = {
+        x[0], x[1], x[2], x[3], x[4], x[5],
+        { "model.layers.0.mlp.experts.2.gate_proj.qweight", "I32", 2, { QL_N, QL_N / 8 }, qw,
+          sizeof(qw) },
+        { "model.layers.0.mlp.experts.2.gate_proj.qzeros", "I32", 2, { 2, QL_N / 8 }, qz,
+          sizeof(qz) },
+        { "model.layers.0.mlp.experts.2.gate_proj.scales", "F16", 2, { 2, QL_N }, sc, sizeof(sc) },
+        { "model.layers.0.mlp.experts.3.gate_proj.qweight", "I32", 2, { QL_N, QL_N / 8 }, qw,
+          sizeof(qw) },
+        { "model.layers.0.mlp.experts.3.gate_proj.qzeros", "I32", 2, { 2, QL_N / 8 }, qz,
+          sizeof(qz) },
+        { "model.layers.0.mlp.experts.3.gate_proj.scales", "F16", 2, { 2, QL_N }, sc, sizeof(sc) },
+    };
+    write_tensors(dir, x4, 12);
+    m = NULL;
+    TEST_ASSERT_EQ(src_model_open(&m, dir), TN_OK, "four AWQ MoE experts open");
+    TEST_ASSERT(m && m->n_owned == owned2,
+                "the repacked experts are freed once stacked (owned buffers do not grow with "
+                "the expert count)");
+    src_model_close(m);
+    write_text(dir, "config.json",
+               "{\"model_type\":\"qwen3_moe\",\"hidden_size\":64,\"intermediate_size\":64,"
+               "\"moe_intermediate_size\":64,\"num_hidden_layers\":1,\"num_attention_heads\":2,"
+               "\"num_key_value_heads\":2,\"vocab_size\":8,\"rms_norm_eps\":1e-05,"
+               "\"num_experts\":3,\"num_experts_per_tok\":1,\"quantization_config\":"
+               "{\"quant_method\":\"awq\",\"bits\":4,\"group_size\":32,\"version\":\"gemm\"}}");
+    static uint16_t fl[QL_N * QL_N];
+    const StT xm[7] = {
+        x[0], x[1], x[2], x[3], x[4], x[5],
+        { "model.layers.0.mlp.experts.2.gate_proj.weight", "BF16", 2, { QL_N, QL_N }, fl,
+          sizeof(fl) },
+    };
+    write_tensors(dir, xm, 7);
     char msg[2048];
     m = NULL;
-    TEST_ASSERT(open_capture(&m, dir, msg, sizeof(msg)) != TN_OK && !m, "AWQ MoE expert refused");
+    TEST_ASSERT(open_capture(&m, dir, msg, sizeof(msg)) != TN_OK && !m,
+                "quantized and float experts of one layer refused");
 #if !defined(_WIN32)
-    TEST_ASSERT(strstr(msg, "AWQ/GPTQ MoE experts are not read yet") != NULL,
-                "the refusal names quantized MoE experts");
+    TEST_ASSERT(strstr(msg, "mixes quantized and float experts") != NULL,
+                "the refusal names the mix");
 #endif
     src_model_close(m);
 }

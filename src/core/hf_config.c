@@ -993,9 +993,11 @@ static int ends_with(const char *s, const char *suf) {
 
 /* The per-expert tensors of a model, gathered by (layer, which, expert),
  * then stacked into blk.L.ffn_{gate,up,down}_exps.weight as the converter's
- * torch.stack does: expert e's matrix is slice e of the outermost dim. */
+ * torch.stack does: expert e's matrix is slice e of the outermost dim. An
+ * AWQ/GPTQ expert is repacked first (q, same index; e stays NULL for it). */
 typedef struct {
     const StEntry **e; /* [n_layer][3][n_expert] */
+    HfQuantOut *q;     /* [n_layer][3][n_expert]: repacked experts (data ours until stacked) */
     int n_layer, n_expert;
 } Experts;
 
@@ -1003,11 +1005,113 @@ static const StEntry **expert_slot(Experts *x, long l, int w, long e) {
     return &x->e[((size_t)l * 3 + (size_t)w) * (size_t)x->n_expert + (size_t)e];
 }
 
+static HfQuantOut *expert_q(Experts *x, long l, int w, long e) {
+    return &x->q[((size_t)l * 3 + (size_t)w) * (size_t)x->n_expert + (size_t)e];
+}
+
+/* Bytes of a 32-weight block of a repacked type. */
+static size_t q_block_bytes(int type) {
+    return type == GGUF_TYPE_Q4_0 ? 18 : type == GGUF_TYPE_Q5_0 ? 22 : 34;
+}
+
+/* The codes of a Q4_0 or Q5_0 block, signed (code - 8, code - 16), and its
+ * scale bits. */
+static void q_block_codes(int type, const uint8_t *b, int8_t *c, uint16_t *d) {
+    memcpy(d, b, 2);
+    uint32_t qh = 0;
+    const uint8_t *qs = b + (type == GGUF_TYPE_Q5_0 ? 6 : 2);
+    if (type == GGUF_TYPE_Q5_0) memcpy(&qh, b + 2, 4);
+    for (int i = 0; i < 32; i++) {
+        const int lo = i < 16 ? qs[i] & 15 : qs[i - 16] >> 4;
+        c[i] = type == GGUF_TYPE_Q5_0 ? (int8_t)((lo | (int)((qh >> i) & 1) << 4) - 16)
+                                      : (int8_t)(lo - 8);
+    }
+}
+
+/* Block b (Q4_0 or Q5_0) as one of the wider type to (Q5_0 or Q8_0): the
+ * same scale and the same signed codes, so the weights are unchanged. */
+static void q_block_widen(int from, int to, const uint8_t *b, uint8_t *o) {
+    int8_t c[32];
+    uint16_t d;
+    q_block_codes(from, b, c, &d);
+    memcpy(o, &d, 2);
+    if (to == GGUF_TYPE_Q8_0) {
+        memcpy(o + 2, c, 32);
+        return;
+    }
+    uint32_t qh = 0;
+    uint8_t *qs = o + 6;
+    memset(qs, 0, 16);
+    for (int i = 0; i < 32; i++) {
+        const int v = c[i] + 16;
+        qs[i % 16] = (uint8_t)(qs[i % 16] | ((v & 15) << (i < 16 ? 0 : 4)));
+        qh |= (uint32_t)((v >> 4) & 1) << i;
+    }
+    memcpy(o + 2, &qh, 4);
+}
+
+/* A layer's repacked experts of one kind (w) stacked into one tensor. The
+ * experts may have come out as different types (an AWQ expert whose zeros
+ * are all 8 is Q4_0, another Q5_0; an act-order one Q8_0): all take the
+ * widest, which holds the others' codes exactly. */
+static TernaryError stack_quant_experts(SrcModel *m, Experts *x, int l, int w, const char *name) {
+    const HfQuantOut *q0 = expert_q(x, l, w, 0);
+    int type = GGUF_TYPE_Q4_0;
+    for (int e = 0; e < x->n_expert; e++) {
+        const HfQuantOut *q = expert_q(x, l, w, e);
+        if (!q->data || q->rows != q0->rows || q->cols != q0->cols) {
+            fprintf(stderr, "[hf] layer %d: quantized expert %d of %s is missing or differs in "
+                            "shape\n", l, e, name);
+            return TN_ERR_INVALID_WEIGHTS;
+        }
+        if (q->type == GGUF_TYPE_Q8_0 || (q->type == GGUF_TYPE_Q5_0 && type == GGUF_TYPE_Q4_0))
+            type = q->type;
+    }
+    const size_t one = (size_t)(q0->rows * (q0->cols / 32)) * q_block_bytes(type);
+    uint8_t *buf = (uint8_t *)src_own(m, malloc(one * (size_t)x->n_expert));
+    if (!buf) return TN_ERR_OOM;
+    for (int e = 0; e < x->n_expert; e++) {
+        HfQuantOut *q = expert_q(x, l, w, e);
+        uint8_t *dst = buf + (size_t)e * one;
+        if (q->type == type) {
+            memcpy(dst, q->data, one);
+        } else {
+            const size_t nb = (size_t)(q->rows * (q->cols / 32));
+            for (size_t b = 0; b < nb; b++)
+                q_block_widen(q->type, type,
+                              (const uint8_t *)q->data + b * q_block_bytes(q->type),
+                              dst + b * q_block_bytes(type));
+        }
+        /* The stack holds the expert now: its repacked copy goes, so the
+         * experts are not resident twice. */
+        free(q->data);
+        q->data = NULL;
+    }
+    uint64_t dims[3] = { q0->cols, q0->rows, (uint64_t)x->n_expert };
+    return src_tensor_add(m, name, type, 3, dims, buf, one * (size_t)x->n_expert)
+               ? TN_ERR_INVALID_WEIGHTS
+               : TN_OK;
+}
+
 static TernaryError stack_experts(SrcModel *m, Experts *x) {
     static const char *const gguf[3] = { "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps" };
     for (int l = 0; l < x->n_layer; l++)
         for (int w = 0; w < 3; w++) {
             const StEntry *e0 = *expert_slot(x, l, w, 0);
+            char qname[64];
+            snprintf(qname, sizeof(qname), "blk.%d.%s.weight", l, gguf[w]);
+            int nq = 0;
+            for (int e = 0; e < x->n_expert; e++) nq += expert_q(x, l, w, e)->data != NULL;
+            if (nq > 0 && (nq < x->n_expert || e0)) {
+                fprintf(stderr, "[hf] layer %d: %s mixes quantized and float experts\n", l,
+                        gguf[w]);
+                return TN_ERR_UNSUPPORTED;
+            }
+            if (nq > 0) {
+                TernaryError qe = stack_quant_experts(m, x, l, w, qname);
+                if (qe != TN_OK) return qe;
+                continue;
+            }
             if (!e0) continue;
             /* Every expert of the layer: same dtype and shape, all present. */
             for (int e = 1; e < x->n_expert; e++) {
@@ -1194,12 +1298,22 @@ static int all_zero(const StEntry *e) {
     return 1;
 }
 
+/* The packed parts are read only by the repack: drop their pages (the
+ * shards are mapped with MAP_POPULATE), or the checkpoint stays resident
+ * beside the repacked copy. */
+static void quant_release(const HfQuantParts *p) {
+    const StEntry *parts[4] = { p->qweight, p->qzeros, p->scales, p->g_idx };
+    for (int i = 0; i < 4; i++)
+        if (parts[i]) mapped_file_release(parts[i]->data, parts[i]->size_bytes);
+}
+
 /* A tensor of a quantized linear (AWQ, GPTQ): 1 when e is one, with the
- * repacked "<base>.weight" added at its qweight and the other parts
- * consumed; 0 otherwise. AutoGPTQ writes a zero bias for every linear that
- * had none, which is dropped (davros has no slot for an FFN bias). *err is
- * set on failure. */
-static int quant_tensor(SrcModel *m, const StEntry *e, const HfShape *s, TernaryError *err) {
+ * repacked "<base>.weight" added at its qweight (an expert's kept in x
+ * for stack_experts) and the other parts consumed; 0 otherwise. AutoGPTQ
+ * writes a zero bias for every linear that had none, which is dropped
+ * (davros has no slot for an FFN bias). *err is set on failure. */
+static int quant_tensor(SrcModel *m, const StEntry *e, const HfShape *s, Experts *x,
+                        TernaryError *err) {
     char base[ST_MAX_NAME], gname[GGUF_MAX_KEY_LEN], hname[ST_MAX_NAME + 8];
     *err = TN_OK;
     if (s->quant.method != HF_QUANT_AWQ && s->quant.method != HF_QUANT_GPTQ) return 0;
@@ -1212,12 +1326,15 @@ static int quant_tensor(SrcModel *m, const StEntry *e, const HfShape *s, Ternary
     snprintf(hname, sizeof(hname), "%s.weight", base);
     long el, ee;
     int ew;
-    if (hf_expert_name(hname, &el, &ee, &ew)) {
-        fprintf(stderr, "[hf] %s: AWQ/GPTQ MoE experts are not read yet\n", base);
-        *err = TN_ERR_UNSUPPORTED;
+    const int expert = hf_expert_name(hname, &el, &ee, &ew);
+    if (expert && (!x->q || el >= x->n_layer || ee >= x->n_expert ||
+                   expert_q(x, el, ew, ee)->data)) {
+        fprintf(stderr, "[hf] quantized expert '%s' is outside num_hidden_layers / num_experts, "
+                        "or appears twice\n", base);
+        *err = TN_ERR_INVALID_WEIGHTS;
         return 1;
     }
-    if (hf_tensor_name(hname, s->arch->family, gname, sizeof(gname)) != 1) {
+    if (!expert && hf_tensor_name(hname, s->arch->family, gname, sizeof(gname)) != 1) {
         fprintf(stderr, "[hf] quantized linear '%s' has no GGUF mapping for %s\n", base,
                 s->arch->model_type);
         *err = TN_ERR_UNSUPPORTED;
@@ -1228,6 +1345,13 @@ static int quant_tensor(SrcModel *m, const StEntry *e, const HfShape *s, Ternary
     HfQuantOut q;
     *err = hf_quant_repack(&s->quant, &p, base, &q);
     if (*err != TN_OK) return 1;
+    if (expert) {
+        /* Stacked with the layer's other experts at the end (stack_experts),
+         * which frees this buffer once it is copied into the stack. */
+        *expert_q(x, el, ew, ee) = q;
+        quant_release(&p);
+        return 1;
+    }
     void *data = q.data;
     const size_t row_bytes = q.bytes / (size_t)q.rows;
     if (s->arch->permute_qk &&
@@ -1246,12 +1370,7 @@ static int quant_tensor(SrcModel *m, const StEntry *e, const HfShape *s, Ternary
         *err = TN_ERR_INVALID_WEIGHTS;
         return 1;
     }
-    /* The packed parts are read only here: drop their pages (the shards are
-     * mapped with MAP_POPULATE), or the checkpoint stays resident beside the
-     * repacked copy. */
-    const StEntry *parts[4] = { p.qweight, p.qzeros, p.scales, p.g_idx };
-    for (int i = 0; i < 4; i++)
-        if (parts[i]) mapped_file_release(parts[i]->data, parts[i]->size_bytes);
+    quant_release(&p);
     return 1;
 }
 
@@ -1300,7 +1419,7 @@ static TernaryError add_tensor(SrcModel *m, const StEntry *e, const HfShape *s, 
     int ew;
     TernaryError ge;
     if (s->arch->family == FAM_GPT_OSS && gpt_oss_expert(m, e, &ge)) return ge;
-    if (quant_tensor(m, e, s, &ge)) return ge;
+    if (quant_tensor(m, e, s, x, &ge)) return ge;
     if (fp8_scale_tensor(m, e, s)) return TN_OK;
     StEntry fp8;
     if (e->dtype == ST_DTYPE_F8_E4M3) {
@@ -1557,14 +1676,19 @@ TernaryError hf_config_build(SrcModel *m, const char *dir, const JsonValue *cfg)
         x.n_layer = s.n_layer;
         x.n_expert = s.n_expert;
         x.e = (const StEntry **)calloc((size_t)s.n_layer * 3 * (size_t)s.n_expert, sizeof(*x.e));
-        if (!x.e) e = TN_ERR_OOM;
+        x.q = (HfQuantOut *)calloc((size_t)s.n_layer * 3 * (size_t)s.n_expert, sizeof(*x.q));
+        if (!x.e || !x.q) e = TN_ERR_OOM;
     }
     if (e == TN_OK) e = open_shards(m, dir);
     for (int i = 0; e == TN_OK && i < m->n_shards; i++)
         for (int j = 0; e == TN_OK && j < m->shards[i].n; j++)
             e = add_tensor(m, &m->shards[i].e[j], &s, &x);
     if (e == TN_OK && x.e) e = stack_experts(m, &x);
+    /* On an error some repacked experts were never stacked (and freed). */
+    for (size_t i = 0; x.q && i < (size_t)x.n_layer * 3 * (size_t)x.n_expert; i++)
+        free(x.q[i].data);
     free(x.e);
+    free(x.q);
     if (e == TN_OK) e = check_vocab_rows(m, &s);
     if (e == TN_OK) e = add_rope_freqs(m, cfg, &s);
     if (e == TN_OK) e = write_meta(m, cfg, &s, dir);

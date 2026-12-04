@@ -6,7 +6,8 @@
  * the files that assemble one from a Hugging Face directory:
  * core/src_model.c (the plumbing), core/hf_config.c (config.json and the
  * tensor names) and tokenizer/hf_tokenizer.c (tokenizer.json). Nothing else
- * includes this.
+ * includes this but tests/test_safetensors.c, which counts the buffers a model
+ * keeps.
  */
 
 #include "core/safetensors.h"
