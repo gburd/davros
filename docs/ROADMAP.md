@@ -1151,16 +1151,16 @@ and a placement planner decides which device runs which layers and which rows.
    slot that the forward pass waits on for at most 2 s before it serves the expert from the
    mapping; the tensors every token reads are kept resident (mremap). `--expert-cache-mb`,
    `--expert-prefetch on` (the next layer's router on this layer's input). Greedy text
-   unchanged. The reads are buffered until libxtc report 30 (O_DIRECT never set on
-   Linux/glibc) is fixed. With buffered reads, Qwen3-30B-A3B Q4_K_M in 5/7/11 GiB on floki:
+   unchanged. With buffered reads (libxtc before v2026.12.03), Qwen3-30B-A3B Q4_K_M in 5/7/11 GiB on floki:
    5.5/7.5/13.8 tok/s against 2.8/5.5/7.0 mapped and 0.3/0.2/2.9 for llama.cpp `--repack 0`
-   (its default repack is OOM-killed below the model's size); a scratch libxtc with direct
-   reads was 13-29% faster again. Qwen3-235B-A22B Q2_K (85.7 GB on 62 GB RAM): 1.8 tok/s with
+   (its default repack is OOM-killed below the model's size); with libxtc v2026.12.03 the reads
+   are direct, and 2/4/8/12 GiB caches decode at 7.1/10.1/17.7/17.1 tok/s against
+   5.4/7.8/15.5/16.9 buffered (+33/+30/+14/+1%, 2026-12-04). Qwen3-235B-A22B Q2_K (85.7 GB on 62 GB RAM): 1.8 tok/s with
    a 16 GiB cache and read-ahead, against 0.7-1.6 mapped and 0.4-0.5 for llama.cpp. CPU only,
    one GGUF file: `--device` (and so `--isolate-engine`), `--fit`, `--imatrix-collect`,
    `--remote-layers`, `--rpc-worker`, Hugging Face directories, Nemotron-H, a dense model and
    `DAVROS_MOE_FUSED=0` are refused at start.
-   Open: direct reads (libxtc report 30) and the figures again with them; a VRAM cache beside
+   Open: a VRAM cache beside
    a GPU (ds4's CUDA path) and `--expert-stream` with `--device`; hotlists (a routing profile
    preloads the cache); prefill reads sorted in file order; io_uring slower than the blocking
    pool on btrfs over dm-crypt (libxtc gap); the ds4 comparison (ds4 streams only on Metal,
