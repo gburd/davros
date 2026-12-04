@@ -8,12 +8,13 @@ Linux 6.18). Every number here is decode tok/s after a short prompt, greedy, und
 and the matrix log: [ssd-experts-2026-11-30/](ssd-experts-2026-11-30/); per-run logs on
 werk in `/scratch/davros/w7-ssd/results/runs/`.
 
-**Every streamed figure here is of buffered reads.** The cache opens the file with
-`XTC_FS_DIRECT`, but libxtc v2026.11.29 never sets O_DIRECT on Linux with glibc (libxtc
-report 30: its `os_file.c` tests `O_DIRECT`, which glibc defines only under `_GNU_SOURCE`),
-so every expert read went through the page cache and left its bytes there too. The cache
-now checks the fd's flags and says "buffered reads" when O_DIRECT is not set. What direct
-reads would give, measured with a scratch libxtc, is in its own section below.
+**The streamed figures in the tables up to the io_uring section are of buffered reads.** The
+cache opens the file with `XTC_FS_DIRECT`, but libxtc v2026.11.29 never set O_DIRECT on Linux
+with glibc (libxtc report 30: its `os_file.c` tested `O_DIRECT`, which glibc defines only under
+`_GNU_SOURCE`), so every expert read went through the page cache and left its bytes there too.
+The cache checks the fd's flags and says "buffered reads" when O_DIRECT is not set. libxtc
+v2026.12.03 fixed report 30, so the reads are direct now; the section "Direct reads" below has
+the figures with them.
 
 ## What it does
 
@@ -142,25 +143,35 @@ io-wq workers at 4 per ring; raising the cap to 32 for the expert loop's ring
 extra bytes are not explained yet: the inblock count includes the punted reads' readahead.
 The default build stays on epoll. Both builds need measuring again once direct reads work.
 
-## What direct reads would give (libxtc report 30's fix)
+## Direct reads (libxtc v2026.12.03, measured 2026-12-04)
 
-Measured by the branch's review, not by the branch: a scratch twin of the branch binary
-whose libxtc `os_file.c` defines `_GNU_SOURCE` and tests `STATX_DIOALIGN` (the fix report 30
-asks for), against the branch binary as built (buffered). floki under the bench lock,
-Qwen3-30B-A3B Q4_K_M, `--expert-stream`, a cgroup of cache + 3 GiB, cold file, 64 tokens,
-12 threads on CPUs 0-11, 3 interleaved rounds with the arm order alternating, others' CPU
-47-127% before each run. Raw rows: floki `/scratch/davros/w7-ssd-review/ab-dio.tsv`.
+master `63aa365a` (libxtc v2026.12.03: the expert fd carries O_DIRECT and `xtc_fs_dio_align`
+reports the kernel's alignment) against a twin whose only change is `MoeStreamOpts.direct = 0`
+in `src/cli/main.c`, so it opens the file buffered. Both arms read each expert's three matrices
+in one `xtc_aio_preadn`. floki under the bench lock, Qwen3-30B-A3B Q4_K_M, `--expert-stream`,
+a cgroup of cache + 3 GiB, cold file, 64 tokens, 12 threads on CPUs 0-11, 15 s quiet wait, 3
+rounds with the arm order alternating, others' CPU 62-143% before each run, the backup not
+running. Raw rows: [ssd-experts-2026-11-30/ab555.tsv](ssd-experts-2026-11-30/ab555.tsv) and
+`ab555.tsv.detail`, script `ab555.sh`.
 
-| Cache (cap) | buffered (as built), tok/s | direct (libxtc fixed), tok/s | per read, buffered / direct | rate while waiting, buffered / direct |
+| Cache (cap) | buffered, tok/s | direct, tok/s | per read, buffered / direct | rate while waiting, buffered / direct |
 |---|---:|---:|---:|---:|
-| 2 GiB (5 GiB) | 5.51, 5.48, 5.52 | 7.14, 7.11, 7.13 (+29%) | 7.3-7.5 / 5.7-5.8 ms | 3.69-3.72 / 4.88-4.92 GiB/s |
-| 8 GiB (11 GiB) | 15.42, 15.40, 15.46 | 17.24, 17.52, 17.55 (+13%) | 16.9-18.8 / 16.2-16.9 ms | 3.86-3.97 / 4.56-4.79 GiB/s |
+| 2 GiB (5 GiB) | 5.33, 5.40, 5.39 | 7.10, 7.15, 7.16 (+33%) | 7.4-7.5 / 5.6-5.7 ms | 3.45-3.50 / 4.77-4.79 GiB/s |
+| 4 GiB (7 GiB) | 7.80, 7.73, 7.76 | 10.17, 10.12, 10.10 (+30%) | 9.6-9.8 / 8.1 ms | 3.25-3.27 / 4.44-4.46 GiB/s |
+| 8 GiB (11 GiB) | 15.55, 15.72, 15.49 | 17.72, 17.60, 17.72 (+14%) | 17.8-18.0 / 17.0-17.3 ms | 3.50-3.52 / 4.17-4.28 GiB/s |
+| 12 GiB (15 GiB) | 16.99, 15.97, 16.86 | 16.99, 17.06, 17.22 (+1%) | 18.0-18.2 / 18.0-18.1 ms | 3.38-3.45 / 3.52-3.56 GiB/s |
 
-Both arms read the same experts and the same bytes from disk; the spread within each arm
-is under 1%. A direct read skips the page-cache copy and the cgroup's reclaim of the pages
-it fills. With the fix on arnold the expert fds carry O_DIRECT, and 43 of 348 MiB of
-TinyMixtral's experts are left in the page cache after a run against all 348 buffered.
-The rows above should be measured again once libxtc ships the fix.
+The percentages compare medians. Both arms read the same experts (hits 48, 67, 84 and 86% at
+the four sizes, within 0.3 points) and about the same bytes from disk (direct 0-3% fewer).
+The gain is largest where the cache is small and the run waits on reads; at 12 GiB the cache
+holds most of what a token picks, and the two arms are within their spread. A direct read
+skips the page-cache copy and the cgroup's reclaim of the pages it fills, and leaves no second
+copy of the expert behind: with direct reads on arnold, 43 of TinyMixtral's 348 MiB of experts
+were left in the page cache after a run, against all 348 buffered. Before v2026.12.03 a scratch
+libxtc with the report 30 fix gave 7.11-7.14 and 17.24-17.55 tok/s at 2 and 8 GiB (raw rows on
+floki in `/scratch/davros/w7-ssd-review/ab-dio.tsv`), the same as the release. The mapped and
+llama.cpp columns of the first table do not depend on how the cache reads and were not
+measured again; io_uring with direct reads was not measured.
 
 ## Tests
 
@@ -248,6 +259,14 @@ ROADMAP feature matrix row "MoE experts streamed from SSD": davros column N → 
 README (features list): "Mixture-of-experts models larger than RAM run with
 `--expert-stream`: the routed experts are read from the GGUF into a bounded cache
 (`--expert-cache-mb`) as each token picks them."
+
+ROADMAP 5.8, 2026-12-04 (row 5-55, direct reads measured): in the paragraph above, replace
+"The reads are buffered until libxtc report 30 (O_DIRECT never set on Linux/glibc) is fixed.
+With buffered reads," by "With buffered reads (libxtc before v2026.12.03),", replace "a
+scratch libxtc with direct reads was 13-29% faster again" by "with libxtc v2026.12.03 the
+reads are direct, and 2/4/8/12 GiB caches decode at 7.1/10.1/17.7/17.1 tok/s against
+5.4/7.8/15.5/16.9 buffered (+33/+30/+14/+1%)", and drop "direct reads (libxtc report 30) and
+the figures again with them;" from Open.
 
 ## libxtc gaps
 
