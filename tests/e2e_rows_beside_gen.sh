@@ -113,8 +113,9 @@ stop
 
 # 3. Causal rerank, when given.
 if [ -n "$RR" ] && [ -f "$RR" ]; then
-    RR_BODY='{"query":"What is the capital of France?","documents":["Paris is the capital of France.",
-"The Eiffel Tower is in Paris.","Berlin is the capital of Germany.","Bananas are yellow."]}'
+    RR_BODY='{"query":"What is the capital of France?","documents":[
+"Paris is the capital of France.","The Eiffel Tower is in Paris.",
+"Berlin is the capital of Germany.","Bananas are yellow."]}'
     rr() {
         curl -s --max-time 60 -o "$1" -w '%{http_code}' "$URL/v1/rerank" \
             -H 'Content-Type: application/json' -d "$RR_BODY"
