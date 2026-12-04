@@ -1,0 +1,21 @@
+  rec-c2048:  | 27115 experts asked, 48.8% hits, 13872 read
+  rec-c4096:  | 27115 experts asked, 67.6% hits, 8778 read
+  rec-c8192:  | 27115 experts asked, 84.1% hits, 4319 read
+  r1-cold-c2048:  | 27081 experts asked, 48.0% hits, 14071 read
+  r1-hot-c2048: preloaded 696 of its 3693 experts into 696 slots in 0.4 s | 27081 experts asked, 48.3% hits, 13988 read
+  r1-cold-c4096:  | 27081 experts asked, 67.4% hits, 8836 read
+  r1-hot-c4096: preloaded 1392 of its 3693 experts into 1392 slots in 0.8 s | 27081 experts asked, 68.4% hits, 8552 read
+  r1-cold-c8192:  | 27081 experts asked, 84.1% hits, 4295 read
+  r1-hot-c8192: preloaded 2785 of its 3693 experts into 2785 slots in 1.6 s | 27081 experts asked, 88.8% hits, 3041 read
+  r2-hot-c2048: preloaded 696 of its 3693 experts into 696 slots in 0.4 s | 27081 experts asked, 48.3% hits, 13988 read
+  r2-cold-c2048:  | 27081 experts asked, 48.0% hits, 14071 read
+  r2-hot-c4096: preloaded 1392 of its 3693 experts into 1392 slots in 0.8 s | 27081 experts asked, 68.4% hits, 8552 read
+  r2-cold-c4096:  | 27081 experts asked, 67.4% hits, 8836 read
+  r2-hot-c8192: preloaded 2785 of its 3693 experts into 2785 slots in 1.6 s | 27081 experts asked, 88.8% hits, 3041 read
+  r2-cold-c8192:  | 27081 experts asked, 84.1% hits, 4295 read
+  r3-cold-c2048:  | 27081 experts asked, 48.0% hits, 14071 read
+  r3-hot-c2048: preloaded 696 of its 3693 experts into 696 slots in 0.4 s | 27081 experts asked, 48.3% hits, 13988 read
+  r3-cold-c4096:  | 27081 experts asked, 67.4% hits, 8836 read
+  r3-hot-c4096: preloaded 1392 of its 3693 experts into 1392 slots in 0.8 s | 27081 experts asked, 68.4% hits, 8552 read
+  r3-cold-c8192:  | 27081 experts asked, 84.1% hits, 4295 read
+  r3-hot-c8192: preloaded 2785 of its 3693 experts into 2785 slots in 1.6 s | 27081 experts asked, 88.8% hits, 3041 read

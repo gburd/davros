@@ -4,10 +4,12 @@
 #include "transformer/moe_stream.h"
 #include "kv_cache/kv_strategy.h"
 #include "memory/mapped_file.h"
+#include "runtime/file_io.h"
 #include "transformer/moe_experts.h"
 #include "transformer/moe_ffn.h"
 
 #include <xtc.h>
+#include <xtc_fs.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +35,7 @@ struct MoeStream {
     uint64_t      data_off;   /* file offset of the GGUF data region */
     LayerTensors *layers;
     int           prefetch;
+    char         *hotlist_out;   /* --expert-hotlist file to write at detach, or NULL */
 };
 
 static const char *const k_suffix[3] = { "ffn_gate_exps.weight", "ffn_up_exps.weight",
@@ -239,6 +242,163 @@ static void note_overflow(const MoeStreamOpts *o, const MoEConfig *mc, int n_slo
            engines, rows, want, n_slots);
 }
 
+/* ── hotlists (--expert-hotlist) ────────────────────────────────────── */
+
+/* The largest hotlist file read: a line per expert of a model of up to
+ * 2^20 experts in all, at most 40 bytes each, and the header. */
+#define HOTLIST_MAX_BYTES ((size_t)40 << 20)
+
+typedef struct {
+    int      layer, expert;
+    uint64_t picks;
+} HotEntry;
+
+/* Most picked first; ties in file order (layer, then expert). */
+static int hot_cmp(const void *a, const void *b) {
+    const HotEntry *x = (const HotEntry *)a, *y = (const HotEntry *)b;
+    if (x->picks != y->picks) return x->picks > y->picks ? -1 : 1;
+    if (x->layer != y->layer) return x->layer < y->layer ? -1 : 1;
+    return x->expert < y->expert ? -1 : x->expert > y->expert;
+}
+
+int moe_stream_hotlist_write(const char *path, int n_layers, int n_experts,
+                             const uint64_t *counts) {
+    if (!path || !counts || n_layers <= 0 || n_experts <= 0) return -1;
+    const size_t total = (size_t)n_layers * (size_t)n_experts;
+    HotEntry *e = (HotEntry *)malloc(total * sizeof(*e));
+    char *text = (char *)malloc(64 + total * 44);
+    if (!e || !text) {
+        free(e);
+        free(text);
+        return -1;
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < total; i++)
+        if (counts[i]) e[n++] = (HotEntry){ (int)(i / (size_t)n_experts),
+                                            (int)(i % (size_t)n_experts), counts[i] };
+    qsort(e, n, sizeof(*e), hot_cmp);
+    size_t len = (size_t)sprintf(text, "davros-hotlist 1 %d %d\n", n_layers, n_experts);
+    for (size_t i = 0; i < n; i++)
+        len += (size_t)sprintf(text + len, "%d %d %llu\n", e[i].layer, e[i].expert,
+                               (unsigned long long)e[i].picks);
+    const int rc = davros_file_replace(path, text, len);
+    free(e);
+    free(text);
+    return rc;
+}
+
+/* Parses hotlist text (NUL-terminated) for an n_layers x n_experts model
+ * into layers[]/experts[] (room for n_layers * n_experts). Returns the
+ * count, or -1 with err set. */
+static int hotlist_parse(const char *text, int n_layers, int n_experts, int *layers,
+                         int *experts, char *err, size_t err_cap) {
+    int v = 0, nl = 0, ne = 0, used = 0;
+    if (sscanf(text, "davros-hotlist %d %d %d%n", &v, &nl, &ne, &used) != 3 || v != 1) {
+        snprintf(err, err_cap, "not a davros-hotlist 1 file");
+        return -1;
+    }
+    if (nl != n_layers || ne != n_experts) {
+        snprintf(err, err_cap, "made for %d layers of %d experts; this model has %d of %d", nl,
+                 ne, n_layers, n_experts);
+        return -1;
+    }
+    const size_t total = (size_t)n_layers * (size_t)n_experts;
+    const char *p = text + used;
+    int n = 0, line = 1;
+    for (;;) {
+        while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+        if (*p == '\n') {
+            p++;
+            line++;
+            continue;
+        }
+        if (*p == '\0') break;
+        int l = -1, e = -1;
+        unsigned long long picks = 0;
+        if (sscanf(p, "%d %d %llu%n", &l, &e, &picks, &used) != 3 || l < 0 || l >= n_layers ||
+            e < 0 || e >= n_experts || (size_t)n >= total) {
+            snprintf(err, err_cap, "line %d is not \"<layer> <expert> <picks>\" for this model",
+                     line);
+            return -1;
+        }
+        layers[n] = l;
+        experts[n++] = e;
+        p += used;
+    }
+    return n;
+}
+
+int moe_stream_hotlist_read(const char *path, int n_layers, int n_experts, int **layers,
+                            int **experts, char *err, size_t err_cap) {
+    *layers = *experts = NULL;
+    char *text = NULL;
+    const int rd = davros_file_read(path, HOTLIST_MAX_BYTES, &text, NULL);
+    if (rd != 0) {
+        snprintf(err, err_cap, rd == 1 ? "no such file" : "cannot read it (or over 40 MiB)");
+        return -1;
+    }
+    const size_t total = (size_t)n_layers * (size_t)n_experts;
+    int *l = (int *)malloc(total * sizeof(int)), *e = (int *)malloc(total * sizeof(int));
+    int n = -1;
+    if (l && e) n = hotlist_parse(text, n_layers, n_experts, l, e, err, err_cap);
+    else snprintf(err, err_cap, "out of memory");
+    free(text);
+    if (n < 0) {
+        free(l);
+        free(e);
+        return -1;
+    }
+    *layers = l;
+    *experts = e;
+    return n;
+}
+
+/* --expert-hotlist at attach: an existing file preloads the cache in its
+ * order; a missing one is written at detach from this run's picks. Returns
+ * 0, or -1 after printing why the file cannot be used. */
+static int hotlist_attach(MoeStream *ms, const char *path) {
+    if (!xtc_fs_exists(path)) {
+        ms->hotlist_out = strdup(path);
+        if (!ms->hotlist_out) return -1;
+        printf("[expert-stream] hotlist %s: none yet; this run's picks are written there at "
+               "exit\n", path);
+        return 0;
+    }
+    int *layers = NULL, *experts = NULL;
+    char err[160];
+    const int n = moe_stream_hotlist_read(path, ms->n_layers, ms->n_experts, &layers, &experts,
+                                          err, sizeof(err));
+    if (n < 0) {
+        fprintf(stderr, "Error: --expert-hotlist %s: %s\n", path, err);
+        return -1;
+    }
+    const int64_t t0 = xtc_clock_mono();
+    const int got = expert_cache_preload(ms->cache, layers, experts, n);
+    ExpertCacheStats st;
+    expert_cache_stats(ms->cache, &st);
+    printf("[expert-stream] hotlist %s: preloaded %d of its %d experts into %d slots in "
+           "%.1f s\n", path, got, n, st.n_slots, (double)(xtc_clock_mono() - t0) / 1e9);
+    free(layers);
+    free(experts);
+    return 0;
+}
+
+/* At detach: this run's picks into the file --expert-hotlist named. */
+static void hotlist_save(MoeStream *ms) {
+    const size_t total = (size_t)ms->n_layers * (size_t)ms->n_experts;
+    uint64_t *counts = (uint64_t *)calloc(total, sizeof(*counts));
+    int rc = -1;
+    if (counts) {
+        expert_cache_picks(ms->cache, counts);
+        rc = moe_stream_hotlist_write(ms->hotlist_out, ms->n_layers, ms->n_experts, counts);
+    }
+    if (rc == 0)
+        fprintf(stderr, "[expert-stream] hotlist written to %s\n", ms->hotlist_out);
+    else
+        fprintf(stderr, "[expert-stream] cannot write the hotlist %s\n", ms->hotlist_out);
+    free(counts);
+}
+
 int moe_stream_attach(TransformerWeights *w, const Config *cfg, const MoEConfig *mc,
                       const GGUFHeader *hdr, const char *path, uint64_t data_off,
                       const MoeStreamOpts *o) {
@@ -292,6 +452,12 @@ int moe_stream_attach(TransformerWeights *w, const Config *cfg, const MoEConfig 
            st.direct ? "direct" : "buffered", ms->prefetch ? ", next layer read ahead" : "",
            (double)resident / (1u << 30));
     note_overflow(o, mc, st.n_slots);
+    if (o->hotlist && hotlist_attach(ms, o->hotlist) != 0) {
+        expert_cache_destroy(ms->cache);
+        free(ms->layers);
+        free(ms);
+        return -1;
+    }
     w->expert_stream = ms;
     return 0;
 }
@@ -299,6 +465,8 @@ int moe_stream_attach(TransformerWeights *w, const Config *cfg, const MoEConfig 
 void moe_stream_detach(TransformerWeights *w) {
     MoeStream *ms = w ? (MoeStream *)w->expert_stream : NULL;
     if (!ms) return;
+    if (ms->hotlist_out) hotlist_save(ms);
+    free(ms->hotlist_out);
     expert_cache_destroy(ms->cache);
     free(ms->layers);
     free(ms);

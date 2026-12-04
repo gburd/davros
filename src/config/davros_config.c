@@ -87,6 +87,8 @@ static const DavrosCfgKey g_schema[] = {
       "RAM for the expert cache in MiB (0 = auto)", NULL, 0, 16777216, 0 },
     { "expert-prefetch", DAVROS_CFG_STRING, "memory",
       "Read the next layer's predicted experts ahead", "on|off", 0, 0, 0 },
+    { "expert-hotlist",  DAVROS_CFG_STRING, "memory",
+      "Expert hotlist file: preload the cache from it, or write it at exit", NULL, 0, 0, 0 },
     { "prompt-cache-mb", DAVROS_CFG_INT,    "memory", "Prompt snapshot cache budget in MiB", NULL, 0, 1048576, 0 },
     { "prompt-cache-admit", DAVROS_CFG_STRING, "memory",
       "Idle KV blocks dropped first with --parallel: least recently used, or not yet reused",

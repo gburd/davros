@@ -1,0 +1,9 @@
+d0-hl	others%=80	psi10=0.00	load=0.96	rc=0	tok/s=17.86	wall=7.5	disk_MiB=13738	rss_MiB=9815	hits=84.1% hits	calib=0
+d0-hot	others%=89	psi10=0.83	load=1.58	rc=0	tok/s=17.53	wall=8.2	disk_MiB=18245	rss_MiB=9973	hits=88.8% hits	calib=0
+d0-hot0	others%=98	psi10=0.80	load=2.00	rc=0	tok/s=17.32	wall=8.4	disk_MiB=18330	rss_MiB=9964	hits=88.7% hits	calib=0
+d1-hot	others%=159	psi10=0.98	load=4.45	rc=0	tok/s=16.18	wall=8.5	disk_MiB=18217	rss_MiB=9973	hits=88.8% hits	calib=0
+d1-hot0	others%=74	psi10=0.92	load=5.86	rc=0	tok/s=16.84	wall=8.4	disk_MiB=18300	rss_MiB=9964	hits=88.7% hits	calib=0
+d1-hl	others%=157	psi10=0.85	load=4.71	rc=0	tok/s=16.54	wall=7.8	disk_MiB=13737	rss_MiB=9815	hits=84.1% hits	calib=0
+d2-hot0	others%=130	psi10=1.07	load=4.13	rc=0	tok/s=16.39	wall=8.5	disk_MiB=18317	rss_MiB=9964	hits=88.7% hits	calib=0
+d2-hl	others%=91	psi10=0.73	load=7.74	rc=0	tok/s=17.83	wall=7.6	disk_MiB=13808	rss_MiB=9815	hits=84.1% hits	calib=0
+d2-hot	others%=151	psi10=0.92	load=6.25	rc=0	tok/s=16.80	wall=8.4	disk_MiB=18234	rss_MiB=9973	hits=88.8% hits	calib=0

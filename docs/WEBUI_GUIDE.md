@@ -561,8 +561,12 @@ them is refused at start with the numbers. `GET /v1/config` shows `runtime.exper
 cache: `false` where the file system refuses direct I/O, such as tmpfs, and then each read
 also leaves its bytes in the page cache). With `--parallel` or `--engines`, a step can pin more experts
 than a small cache holds; those come from the mapping (same text, more reads), and the
-server says so at start. A model file truncated or rewritten while the server runs kills
-it with SIGBUS, with or without the flag.
+server says so at start. `--expert-hotlist FILE` warms the cache across restarts: when FILE
+does not exist, the server writes there at exit how often each expert was picked, most picked
+first; when it does, the server reads those experts into the cache at start, in that order
+until the cache is full, before it answers (`runtime.expert_stream.preloaded` counts them). A
+file made for another model is refused at start; delete it to record a new one. A model file
+truncated or rewritten while the server runs kills it with SIGBUS, with or without the flag.
 
 **Server log.** The server writes its diagnostics to stderr, one line each:
 `[<seconds since boot>] LEVEL [engine] ...`. `--log-level error|warn|info|debug` (default

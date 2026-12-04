@@ -1,0 +1,12 @@
+  p0-hl: 2889 experts asked, 0.0% hits, 2889 read and 0 read ahead (7942 MiB; 25.3 ms per expert read, 5041 MiB/s while waiting), 0 from the mapping, 104 evicted, 1.58 s waiting
+  p0-hot: 2889 experts asked, 47.5% hits, 1517 read and 0 read ahead (11822 MiB; 59.8 ms per expert read, 17106 MiB/s while waiting), 0 from the mapping, 1517 evicted, 0.69 s waiting
+  p0-quarter: 2889 experts asked, 14.4% hits, 2474 read and 0 read ahead (8706 MiB; 27.5 ms per expert read, 6239 MiB/s while waiting), 0 from the mapping, 385 evicted, 1.40 s waiting
+  p1-hl: 2889 experts asked, 0.0% hits, 2889 read and 0 read ahead (7942 MiB; 25.4 ms per expert read, 5152 MiB/s while waiting), 0 from the mapping, 104 evicted, 1.54 s waiting
+  p1-hot: 2889 experts asked, 47.5% hits, 1517 read and 0 read ahead (11822 MiB; 59.9 ms per expert read, 17126 MiB/s while waiting), 0 from the mapping, 1517 evicted, 0.69 s waiting
+  p1-quarter: 2889 experts asked, 14.4% hits, 2474 read and 0 read ahead (8706 MiB; 27.5 ms per expert read, 6172 MiB/s while waiting), 0 from the mapping, 385 evicted, 1.41 s waiting
+  r0-hl: 27081 experts asked, 84.1% hits, 4295 read and 0 read ahead (11830 MiB; 17.3 ms per expert read, 4362 MiB/s while waiting), 0 from the mapping, 1510 evicted, 2.71 s waiting
+  r0-hot: 27081 experts asked, 88.8% hits, 3041 read and 0 read ahead (16008 MiB; 30.8 ms per expert read, 8130 MiB/s while waiting), 0 from the mapping, 3041 evicted, 1.97 s waiting
+  r0-quarter: 27081 experts asked, 84.9% hits, 4082 read and 0 read ahead (13128 MiB; 17.6 ms per expert read, 4795 MiB/s while waiting), 0 from the mapping, 1993 evicted, 2.74 s waiting
+  r1-hl: 27081 experts asked, 84.1% hits, 4295 read and 0 read ahead (11830 MiB; 17.5 ms per expert read, 4258 MiB/s while waiting), 0 from the mapping, 1510 evicted, 2.78 s waiting
+  r1-hot: 27081 experts asked, 88.8% hits, 3041 read and 0 read ahead (16008 MiB; 30.4 ms per expert read, 8260 MiB/s while waiting), 0 from the mapping, 3041 evicted, 1.94 s waiting
+  r1-quarter: 27081 experts asked, 84.9% hits, 4082 read and 0 read ahead (13128 MiB; 17.4 ms per expert read, 4779 MiB/s while waiting), 0 from the mapping, 1993 evicted, 2.75 s waiting

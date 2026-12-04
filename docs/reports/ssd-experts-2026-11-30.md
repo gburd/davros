@@ -173,6 +173,52 @@ floki in `/scratch/davros/w7-ssd-review/ab-dio.tsv`), the same as the release. T
 llama.cpp columns of the first table do not depend on how the cache reads and were not
 measured again; io_uring with direct reads was not measured.
 
+## Hotlists (`--expert-hotlist`, measured 2026-12-04)
+
+A run with `--expert-hotlist FILE` and no FILE writes how often each expert was picked; a run
+with the file reads those experts into the cache at start, most picked first, until it is full.
+floki under the bench lock, Qwen3-30B-A3B Q4_K_M, direct reads, cgroups of cache + 3 GiB, cold
+file, 12 threads on CPUs 0-11, 3 rounds with the arm order alternating. Each size's hotlist was
+recorded on another prompt ("Explain how a refrigerator keeps food cold, step by step.", 64
+tokens, 3693 experts picked) than the measured one (the lighthouse story). Raw rows and scripts:
+[ab557.tsv](ssd-experts-2026-11-30/ab557.tsv) (CLI runs) and
+[ttft557.tsv](ssd-experts-2026-11-30/ttft557.tsv) (the first request after a server start).
+
+| Cache (cap) | preloaded | start, cold / hot | first prompt (25 tokens), cold / hot | decode tok/s, cold / hot | hits, cold / hot |
+|---|---:|---:|---:|---:|---:|
+| 2 GiB (5 GiB) | 696 in 0.4 s | 1.4-1.6 / 1.9 s | 1.72-1.74 / 1.60-1.62 s | 7.16-7.17 / 7.14-7.20 | 48.0 / 48.3% |
+| 4 GiB (7 GiB) | 1392 in 0.8 s | 1.4 / 2.2-2.3 s | 1.81-1.82 / 1.49-1.51 s | 10.04-10.19 / 10.13-10.21 | 67.4 / 68.4% |
+| 8 GiB (11 GiB) | 2785 in 1.6 s | 1.4-1.5 / 3.1 s | 2.02 / 1.06-1.09 s | 17.62-17.88 / 17.04-17.46 | 84.1 / 88.8% |
+
+The hotlist moves the reads a cold cache makes during the first prompt to the start, where they
+run 64 at a time (2785 experts, 7.9 GiB, in 1.6 s: about 5 GiB/s). A server answers its first
+request 7-48% sooner; a CLI run that starts, answers one prompt and exits saves about what the
+preload costs (ab557: 12.4 against 12.5 s wall at 2 GiB, 7.5 against 8.4 s at 8 GiB). Decode
+speed is the same within the spread at 2 and 4 GiB and 1-3% lower at 8 GiB. The hot 8 GiB runs
+miss less (3041 reads against 4295 after the preload) but read 4.4 GiB more from disk in all
+(18.2 against 13.8 GiB, the preload included). Hits over a whole run rise by 0.3-4.7 points.
+
+Why decode is slower at 8 GiB, measured afterwards (ab557b, ab557c, ab557d, same setup, 8 GiB):
+
+| Arm | decode-run tok/s (3 rounds) | reads in the 1-token run | reads in the 64-token run | decode's reads |
+|---|---:|---:|---:|---:|
+| master 420f27d9, no flag | 17.67, 17.00, 17.69 | | 4295 | |
+| this branch, no flag | 17.77, 17.71, 17.65 | 2889 | 4295 | 1406 |
+| hotlist, 2785 preloaded | 17.31, 17.45, 16.84 | 1517 | 3041 | 1524 |
+| hotlist cut to 696 | 16.95, 16.78, 16.89 | 2474 | 4082 | 1608 |
+
+The 1-token runs give the prompt's reads; the decode's are the difference. Without the flag the
+branch reads exactly what master reads and decodes as fast. With a hotlist, the prompt reads
+fewer experts, and the decode reads 8-14% more: the cache holds preloaded experts the prompt
+never used, CLOCK takes free slots first and those preloaded ones only after their sweep, so
+experts this prompt does use get evicted sooner. Starting the preloaded experts at a CLOCK count
+of 0 instead of 1 (ab557d) did not change it (3066 reads against 3041), and a smaller preload
+(the 696 arm) was worse, so the change is left as is and stated in the CHANGELOG. Raw
+rows: [ab557b.tsv](ssd-experts-2026-11-30/ab557b.tsv),
+[ab557c.tsv](ssd-experts-2026-11-30/ab557c.tsv),
+[ab557d.tsv](ssd-experts-2026-11-30/ab557d.tsv); the ab557d rounds ran with others' CPU at
+74-159% and their spread is wider (16.2-17.9).
+
 ## Tests
 
 - `tests/test_expert_cache.c` (77 checks). The cache alone over a file of known bytes:

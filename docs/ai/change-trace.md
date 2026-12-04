@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-04. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-04: --expert-hotlist, a routing profile preloads the expert cache (wip/w8-xtc8d, row 5-57)
+
+- What: `--expert-hotlist <file>` with `--expert-stream`. A missing file: the cache counts every
+  acquire per (layer, expert) (`expert_cache_picks`) and moe_stream_detach writes them, most
+  picked first, as `davros-hotlist 1 <layers> <experts>` then `<layer> <expert> <picks>` lines
+  (davros_file_replace). An existing file: moe_stream_attach reads it (refusing another shape or a
+  bad line, with the line number) and `expert_cache_preload` reads the experts into free slots in
+  order, 64 at a time, waiting up to 30 s per batch, never evicting. `/v1/config`
+  `runtime.expert_stream.preloaded`; config key `expert-hotlist`.
+- Why: ds4 §4.1 preloads its cache at start from compiled-in hotlists; davros records its own
+  instead, so any model gets one.
+- Test: test_expert_cache preload_case (order, stop when full without evicting, hits after, the
+  pick counts, write/read round trip, shape and line refusals); e2e_expert_stream records a
+  hotlist, preloads it (same text, more hits than a cold run of the same cache), refuses another
+  model's file and the flag without the stream. Planted: no preload, no pick counting; each fails.
+
 ### 2026-12-04: CUDA's GEMM kernel per weight no longer follows its F16 copy (wip/w8-cu8d, 5-125)
 
 - What: `kq_rows` (cu_model.c) ignores a weight's F16 copy; each device's cu_kq_gemm limit is set

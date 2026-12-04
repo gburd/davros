@@ -899,7 +899,8 @@ int main(int argc, char **argv) {
                                        args.expert_prefetch ? 1 : 0,
                                        args.server_mode ? args.engines : 1,
                                        args.server_mode && args.parallel > 1
-                                           ? args_batch_tokens(&args) : 1 };
+                                           ? args_batch_tokens(&args) : 1,
+                                       args.expert_hotlist };
             /* The stream reads experts by offset from one file. */
             const int one_file = src_kind == SRC_KIND_GGUF && src_model_n_files(src) == 1;
             if (!one_file ||

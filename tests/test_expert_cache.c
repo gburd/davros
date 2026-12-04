@@ -344,11 +344,86 @@ static void chunk_case(int direct, uint64_t end) {
     free(file);
 }
 
+/* expert_cache_preload fills free slots in the list's order and stops when
+ * none is free, without evicting; the preloaded experts then hit. The
+ * picks count every acquire. A hotlist written from counts reads back
+ * most picked first, and a file for another shape, or a malformed line,
+ * is refused with a reason. */
+static void preload_case(void) {
+    const char *path = tn_test_tmp("expert_cache_preload.bin");
+    size_t len = 0;
+    uint8_t *file = write_file(path, &len);
+    TEST_ASSERT(file != NULL, "test file written");
+    if (!file) return;
+    FileSrc fs = { file };
+    ExpertCacheOpts o = { path, FC_LAYERS, FC_EXPERTS, 0, 3 * FC_MAT, 2, fc_src, &fs, 0, 0 };
+    o.budget_bytes = 4 * (3 * FC_MAT) + 100;   /* 4 slots, buffered */
+    ExpertCache *c = expert_cache_create(&o);
+    TEST_ASSERT(c != NULL, "cache created");
+    if (!c) { free(file); return; }
+    const int ls[6] = { 1, 0, 1, 1, 0, 0 }, es[6] = { 5, 2, 0, 5, 4, 1 };
+    /* (1, 5) twice: the second is skipped, so the four are (1,5) (0,2) (1,0) (0,4). */
+    TEST_ASSERT_EQ(expert_cache_preload(c, ls, es, 6), 4, "four slots: the list's first four");
+    ExpertRef r[2];
+    const int pa[2] = { 5, 0 };
+    (void)expert_cache_acquire(c, 1, pa, 2, r);
+    expert_cache_wait(c, 1, pa, 2, r);
+    TEST_ASSERT(holds(&r[0], file, 1, 5) && holds(&r[1], file, 1, 0), "preloaded bytes");
+    expert_cache_release(c, r, 2);
+    const int pb[1] = { 1 };
+    (void)expert_cache_acquire(c, 0, pb, 1, r);
+    expert_cache_wait(c, 0, pb, 1, r);
+    TEST_ASSERT(holds(&r[0], file, 0, 1), "the one past the four is read");
+    expert_cache_release(c, r, 1);
+    ExpertCacheStats st;
+    expert_cache_stats(c, &st);
+    TEST_ASSERT(st.preloaded == 4 && st.hits == 2 && st.misses == 1 && st.evictions == 1,
+                "preloaded four; two hits; the one past them a miss that evicts");
+    uint64_t picks[FC_LAYERS * FC_EXPERTS];
+    expert_cache_picks(c, picks);
+    TEST_ASSERT(picks[1 * FC_EXPERTS + 5] == 1 && picks[0 * FC_EXPERTS + 1] == 1 &&
+                picks[0 * FC_EXPERTS + 2] == 0, "picks count the acquires, not the preload");
+    expert_cache_destroy(c);
+    remove(path);
+    free(file);
+
+    const char *hl = tn_test_tmp("expert_cache.hotlist");
+    uint64_t counts[FC_LAYERS * FC_EXPERTS] = { 0 };
+    counts[0 * FC_EXPERTS + 3] = 7;
+    counts[1 * FC_EXPERTS + 1] = 9;
+    counts[1 * FC_EXPERTS + 4] = 7;
+    TEST_ASSERT_EQ(moe_stream_hotlist_write(hl, FC_LAYERS, FC_EXPERTS, counts), 0, "written");
+    int *hl_l = NULL, *hl_e = NULL;
+    char err[160] = "";
+    const int n = moe_stream_hotlist_read(hl, FC_LAYERS, FC_EXPERTS, &hl_l, &hl_e, err,
+                                          sizeof(err));
+    TEST_ASSERT(n == 3 && hl_l[0] == 1 && hl_e[0] == 1 && hl_l[1] == 0 && hl_e[1] == 3 &&
+                hl_l[2] == 1 && hl_e[2] == 4, "read back most picked first, ties by layer");
+    free(hl_l);
+    free(hl_e);
+    TEST_ASSERT(moe_stream_hotlist_read(hl, FC_LAYERS, FC_EXPERTS + 1, &hl_l, &hl_e, err,
+                                        sizeof(err)) == -1 && strstr(err, "made for 2 layers"),
+                "another model's shape is refused");
+    FILE *f = fopen(hl, "w");
+    if (f) {
+        fputs("davros-hotlist 1 2 6\n1 1 9\n1 6 2\n", f);
+        fclose(f);
+    }
+    TEST_ASSERT(moe_stream_hotlist_read(hl, FC_LAYERS, FC_EXPERTS, &hl_l, &hl_e, err,
+                                        sizeof(err)) == -1 && strstr(err, "line 3"),
+                "an expert out of range is refused with its line");
+    remove(hl);
+    TEST_ASSERT(moe_stream_hotlist_read(hl, FC_LAYERS, FC_EXPERTS, &hl_l, &hl_e, err,
+                                        sizeof(err)) == -1 && strstr(err, "no such file"),
+                "a missing file");
+}
+
 static void test_cache(void) {
     test_fd_direct();
     hung_read_case();
     cache_case(1);
     cache_case(0);
+    preload_case();
     for (int direct = 1; direct >= 0; direct--) {
         chunk_case(direct, 0);
         chunk_case(direct, fc_off(1, 5, 2) + FC_MAT + 10);
@@ -547,7 +622,7 @@ static void test_model(void) {
      * refused at attach (DAVROS_TEST_FREE_RAM stands in for that memory),
      * and the same budget is taken when there is room. */
     {
-        MoeStreamOpts big = { (M_TOPK + 1) * (one + 6 * 4096) + 1, 0, 0, 1, 1 };
+        MoeStreamOpts big = { (M_TOPK + 1) * (one + 6 * 4096) + 1, 0, 0, 1, 1, NULL };
         setenv("DAVROS_TEST_FREE_RAM", "4096", 1);
         TEST_ASSERT(moe_stream_attach(&m.weights, &m.config, &m.moe_config, &m.gguf_hdr, path,
                                       src_model_data_offset(m.src), &big) != 0 &&
@@ -561,7 +636,8 @@ static void test_model(void) {
         unsetenv("DAVROS_TEST_FREE_RAM");
     }
     /* top-k + 1 slots: the least the cache accepts; every layer evicts. */
-    const MoeStreamOpts cases[3] = { { 0, 1, 0, 1, 1 }, { 0, 1, 1, 1, 1 }, { 0, 0, 0, 1, 1 } };
+    const MoeStreamOpts cases[3] = { { 0, 1, 0, 1, 1, NULL }, { 0, 1, 1, 1, 1, NULL },
+                                       { 0, 0, 0, 1, 1, NULL } };
     const char *what[3] = { "streamed, direct", "streamed, read ahead", "streamed, buffered" };
     for (int k = 0; k < 4; k++) {
         MoeStreamOpts o = cases[k < 3 ? k : 0];

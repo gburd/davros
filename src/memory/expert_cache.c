@@ -90,6 +90,7 @@ struct ExpertCache {
     int             n_slots;
     Slot           *slots;
     int            *index;          /* [n_layers][n_experts]: slot or -1 */
+    uint64_t       *picks;          /* [n_layers][n_experts]: acquires (expert_cache_picks) */
     int             hand;           /* CLOCK */
     pthread_mutex_t mu;
     /* The read loop: one OS thread runs it; a keeper fiber parks on `stop`
@@ -392,7 +393,8 @@ ExpertCache *expert_cache_create(const ExpertCacheOpts *o) {
     }
     c->slots = (Slot *)calloc((size_t)c->n_slots, sizeof(Slot));
     c->index = (int *)malloc(n_index * sizeof(int));
-    if (!c->slots || !c->index) {
+    c->picks = (uint64_t *)calloc(n_index, sizeof(uint64_t));
+    if (!c->slots || !c->index || !c->picks) {
         expert_cache_destroy(c);
         return NULL;
     }
@@ -434,6 +436,7 @@ void expert_cache_destroy(ExpertCache *c) {
         }
     free(c->slots);
     free(c->index);
+    free(c->picks);
     if (c->fd >= 0) (void)xtc_fs_close(c->fd);
     pthread_mutex_destroy(&c->mu);
     free(c);
@@ -443,6 +446,7 @@ void expert_cache_destroy(ExpertCache *c) {
  * slot, or -1 when it will be served from the mapping. Under mu. */
 static int pin_one(ExpertCache *c, int layer, int e) {
     int *ix = index_at(c, layer, e);
+    c->picks[ix - c->index]++;
     /* A read that failed with nobody waiting on it (a read-ahead) is tried
      * again. */
     if (*ix >= 0 && c->slots[*ix].state == SLOT_FAILED && c->slots[*ix].pins == 0)
@@ -590,4 +594,89 @@ void expert_cache_stats(const ExpertCache *c, ExpertCacheStats *out) {
     pthread_mutex_lock((pthread_mutex_t *)&c->mu);
     *out = c->st;
     pthread_mutex_unlock((pthread_mutex_t *)&c->mu);
+}
+
+void expert_cache_picks(const ExpertCache *c, uint64_t *out) {
+    if (!c || !out) return;
+    pthread_mutex_lock((pthread_mutex_t *)&c->mu);
+    memcpy(out, c->picks, (size_t)c->opts.n_layers * (size_t)c->opts.n_experts * sizeof(*out));
+    pthread_mutex_unlock((pthread_mutex_t *)&c->mu);
+}
+
+/* Experts expert_cache_preload reads before it waits for them: enough to
+ * keep the disk busy. Each batch waits at most EC_PRELOAD_WAIT_NS: at start
+ * no forward pass is waiting, so the bound is only for a read that hangs. */
+#define EC_PRELOAD_BATCH 64
+#define EC_PRELOAD_WAIT_NS ((int64_t)30000000000)
+
+/* The next free, unpinned slot at or after *from (advancing it), or -1.
+ * Under mu. */
+static int next_free_slot(ExpertCache *c, int *from) {
+    for (; *from < c->n_slots; ++*from) {
+        const Slot *s = &c->slots[*from];
+        if (s->state == SLOT_FREE && s->pins == 0) return (*from)++;
+    }
+    return -1;
+}
+
+/* One batch of expert_cache_preload: claims a free slot for each expert not
+ * cached yet, from *next on, pins it and starts its read, until the batch
+ * is full, the list ends or no slot is free (*full set). The slots go into
+ * got[] (at most EC_PRELOAD_BATCH). Under mu. Returns how many. */
+static int preload_start(ExpertCache *c, const int *layers, const int *experts, int n, int *next,
+                         int *cursor, int *full, int *got) {
+    int k = 0;
+    for (; *next < n && k < EC_PRELOAD_BATCH; ++*next) {
+        const int l = layers[*next], e = experts[*next];
+        if (l < 0 || l >= c->opts.n_layers || e < 0 || e >= c->opts.n_experts) continue;
+        if (*index_at(c, l, e) >= 0) continue;
+        ExpertSrc src;
+        if (c->opts.src(c->opts.src_user, l, e, &src) != 0) continue;
+        const int v = next_free_slot(c, cursor);
+        if (v < 0) {
+            *full = 1;
+            break;
+        }
+        claim(c, v, l, e);
+        c->slots[v].pins = 1;
+        if (start_read(c, v, &src) != 0) {
+            unclaim(c, v);
+            c->slots[v].pins = 0;
+            continue;
+        }
+        got[k++] = v;
+    }
+    return k;
+}
+
+int expert_cache_preload(ExpertCache *c, const int *layers, const int *experts, int n) {
+    if (!c || !layers || !experts || n <= 0) return 0;
+    int next = 0, cursor = 0, full = 0, done = 0;
+    int got[EC_PRELOAD_BATCH];
+    while (next < n && !full) {
+        /* Start a batch, then wait for it with the mutex dropped: each slot
+         * is pinned and LOADING, so nobody else takes it meanwhile. */
+        pthread_mutex_lock(&c->mu);
+        const int k = preload_start(c, layers, experts, n, &next, &cursor, &full, got);
+        pthread_mutex_unlock(&c->mu);
+        const int64_t deadline = now_ns() + EC_PRELOAD_WAIT_NS;
+        for (int i = 0; i < k; i++) {
+            const int64_t left = deadline - now_ns();
+            (void)xtc_gate_drain(c->slots[got[i]].gate, left > 0 ? left : 0);
+        }
+        /* A read still running at the bound keeps its slot and lands later
+         * (it is not counted); a failed one gives the slot back. */
+        pthread_mutex_lock(&c->mu);
+        for (int i = 0; i < k; i++) {
+            Slot *s = &c->slots[got[i]];
+            s->pins--;
+            if (s->state == SLOT_FAILED && s->pins == 0) unclaim(c, got[i]);
+            if (s->state == SLOT_READY) {
+                c->st.preloaded++;
+                done++;
+            }
+        }
+        pthread_mutex_unlock(&c->mu);
+    }
+    return done;
 }

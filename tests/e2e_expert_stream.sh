@@ -4,6 +4,8 @@
 #   - CLI: greedy text with the routed experts streamed through a cache of a
 #     few experts (every layer evicts) equals the text from the mapping, with
 #     and without --expert-prefetch, and the run reports its reads;
+#   - --expert-hotlist: written at exit, then preloaded (same text, more
+#     hits); another model's file and a hotlist without the stream refused;
 #   - server: a chat request gets the same text with --expert-stream as
 #     without it, 4 requests at once (--parallel 4) each get their text, and
 #     GET /v1/config reports runtime.expert_stream (on, slots, direct);
@@ -58,6 +60,41 @@ reads=$(grep -o '\] run: [0-9]* experts asked, [0-9.]*% hits, [0-9]* read' "$TMP
 [ "${reads:-0}" -gt 32 ] && pass "small cache reads experts ($reads)" \
     || fail "small cache reads ($reads)"
 grep -q "read ahead (" "$TMP/ahead.txt" && pass "read-ahead reported" || fail "read-ahead reported"
+
+# --expert-hotlist: a run with no file writes one at exit; the next run
+# with the file preloads the cache from it before the prompt, gives the
+# same text, and has more hits than a cold run of the same cache (a cache
+# of 24 experts, half of TinyMixtral's 48). A file for another model is
+# refused.
+HL=$TMP/tiny.hotlist
+mb24=$(echo "$one" | awk '{ printf "%d", $1 * 24 + 1 }')
+HARGS=("${ARGS[@]}" --expert-stream --expert-cache-mb "$mb24")
+"$BIN" "${HARGS[@]}" > "$TMP/cold.txt" 2>&1
+"$BIN" "${HARGS[@]}" --expert-hotlist "$HL" > "$TMP/rec.txt" 2>&1
+head -1 "$HL" 2>/dev/null | grep -q '^davros-hotlist 1 ' &&
+    grep -q 'hotlist written to' "$TMP/rec.txt" \
+    && pass "hotlist: written at exit ($(($(wc -l < "$HL") - 1)) experts)" \
+    || fail "hotlist: not written ($(grep -m1 hotlist "$TMP/rec.txt"))"
+"$BIN" "${HARGS[@]}" --expert-hotlist "$HL" > "$TMP/pre.txt" 2>&1
+hits() { grep -o '\] run: [0-9]* experts asked, [0-9.]*% hits' "$1" | awk '{ print $6 }' |
+         tr -d '%'; }
+loaded=$(grep -o 'preloaded [0-9]* of its [0-9]*' "$TMP/pre.txt")
+grep -q 'hotlist .*: preloaded [1-9][0-9]* of its' "$TMP/pre.txt" \
+    && [ "$(text "$TMP/ref.txt")" = "$(text "$TMP/pre.txt")" ] \
+    && pass "hotlist: $loaded, same text" \
+    || fail "hotlist: preload ($(grep -m1 hotlist "$TMP/pre.txt"))"
+awk -v a="$(hits "$TMP/cold.txt")" -v b="$(hits "$TMP/pre.txt")" 'BEGIN { exit !(b > a) }' \
+    && pass "hotlist: more hits than cold ($(hits "$TMP/cold.txt")% -> $(hits "$TMP/pre.txt")%)" \
+    || fail "hotlist: hits $(hits "$TMP/cold.txt")% -> $(hits "$TMP/pre.txt")%"
+printf 'davros-hotlist 1 3 5\n' > "$TMP/other.hotlist"
+"$BIN" "${ARGS[@]}" --expert-stream --expert-hotlist "$TMP/other.hotlist" > "$TMP/oth.txt" 2>&1
+rc=$?
+[ $rc -ne 0 ] && grep -q 'expert-hotlist .*: made for 3 layers' "$TMP/oth.txt" \
+    && pass "hotlist: another model's file refused" || fail "hotlist: other shape (rc $rc)"
+"$BIN" "${ARGS[@]}" --expert-hotlist "$HL" > "$TMP/nost.txt" 2>&1
+rc=$?
+[ $rc -ne 0 ] && grep -q -- '--expert-hotlist needs --expert-stream' "$TMP/nost.txt" \
+    && pass "hotlist: refused without --expert-stream" || fail "hotlist alone (rc $rc)"
 
 echo "=== 2. server: the same text, 4 at once, /v1/config ==="
 serve() {

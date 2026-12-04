@@ -236,6 +236,9 @@ void print_usage(const char *prog_name) {
     printf("  --expert-prefetch on|off  With --expert-stream, read the experts the next\n");
     printf("                      layer's router would pick from this layer's input while\n");
     printf("                      this layer runs (default off)\n");
+    printf("  --expert-hotlist <file>  With --expert-stream: when FILE exists, fill the cache\n");
+    printf("                      at start with the experts it lists, most picked first;\n");
+    printf("                      when it does not, write this run's picks there at exit\n");
     printf("  --kv-offload <dir>  Keep the KV cache in a disk-backed file in <dir> (NVMe/SSD):\n");
     printf("                      the OS keeps hot pages in RAM, so context is bounded by\n");
     printf("                      free disk (x --kv-ram-fraction), not RAM.\n");
@@ -767,6 +770,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->expert_stream = false;
     args->expert_cache_mb = 0;
     args->expert_prefetch = false;
+    args->expert_hotlist = NULL;
     args->ctx_size = 0;
     args->kv_type = 0;
     args->kv_offload_dir = NULL;
@@ -1015,6 +1019,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                 fprintf(stderr, "Error: --expert-prefetch must be on or off\n");
                 return TN_ERR_INVALID_CONFIG;
             }
+        } else if (strcmp(argv[i], "--expert-hotlist") == 0 && i + 1 < argc) {
+            args->expert_hotlist = argv[++i];
         } else if (strcmp(argv[i], "--kv-offload") == 0 && i + 1 < argc) {
             args->kv_offload_dir = argv[++i];
         } else if (strcmp(argv[i], "--ctx-size") == 0 && i + 1 < argc) {
@@ -1571,6 +1577,10 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     }
     if (args->tls_session_tickets > 0 && !args->tls_cert) {
         fprintf(stderr, "Error: --tls-session-tickets needs --tls-cert\n");
+        return TN_ERR_INVALID_CONFIG;
+    }
+    if (args->expert_hotlist && !args->expert_stream) {
+        fprintf(stderr, "Error: --expert-hotlist needs --expert-stream\n");
         return TN_ERR_INVALID_CONFIG;
     }
     if (args->device && strcmp(args->device, "cpu") != 0 && !args->server_mode) {

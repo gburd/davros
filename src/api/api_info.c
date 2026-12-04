@@ -232,8 +232,8 @@ char *api_config_json(const ApiContext *ctx) {
         jb_raw(&jb, ","); jb_key(&jb, "kv_offload");
         jb_raw(&jb, ctx && ctx->run_state && ctx->run_state->kv_offload_base ? "true" : "false");
         /* --expert-stream: whether the routed experts come from a bounded
-         * cache, its size in experts (0 when off), and whether its reads
-         * bypass the page cache. */
+         * cache, its size in experts (0 when off), whether its reads
+         * bypass the page cache, and how many experts a hotlist preloaded. */
         {
             ExpertCacheStats es;
             expert_cache_stats(ctx ? moe_stream_cache(ctx->weights) : NULL, &es);
@@ -241,6 +241,7 @@ char *api_config_json(const ApiContext *ctx) {
             jb_key(&jb, "on"); jb_bool(&jb, es.n_slots > 0);
             jb_raw(&jb, ","); jb_key(&jb, "slots"); jb_int(&jb, es.n_slots);
             jb_raw(&jb, ","); jb_key(&jb, "direct"); jb_bool(&jb, es.direct);
+            jb_raw(&jb, ","); jb_key(&jb, "preloaded"); jb_int(&jb, (long long)es.preloaded);
             jb_raw(&jb, "}");
         }
         jb_raw(&jb, ","); jb_key(&jb, "attention_kernel"); jb_str(&jb, attn_kernel_name(attn_kernel_get()));

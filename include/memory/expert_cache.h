@@ -75,6 +75,7 @@ typedef struct {
     uint64_t fallbacks;   /* acquires served from the mmap (no slot, or a failed read) */
     uint64_t evictions;   /* slots given to another expert */
     uint64_t prefetched;  /* reads started by expert_cache_prefetch */
+    uint64_t preloaded;   /* experts expert_cache_preload read in */
     uint64_t read_bytes;  /* bytes read from the file */
     int64_t  read_ns;     /* summed time of the reads (submit to done, per expert) */
     int64_t  wait_ns;     /* time callers spent waiting for reads */
@@ -121,6 +122,18 @@ void expert_cache_release(ExpertCache *c, const ExpertRef *refs, int n);
  * cached or being read are skipped, and so is the rest when no slot can be
  * taken without evicting an expert used since the last sweep. */
 void expert_cache_prefetch(ExpertCache *c, int layer, const int *experts, int n);
+
+/* Reads experts (layers[i], experts[i]), i in [0, n), in that order into
+ * free slots, and waits for them: a list's hottest first (a hotlist). It
+ * stops at the first that finds no free slot, so it never evicts, and each
+ * expert it reads counts as used once for CLOCK. Waits at most 30 s per
+ * batch of 64 reads (a read still running then lands later, uncounted).
+ * Returns how many it read in. */
+int expert_cache_preload(ExpertCache *c, const int *layers, const int *experts, int n);
+
+/* Copies how many times each expert was acquired since expert_cache_create
+ * into out[layer * n_experts + expert] (n_layers * n_experts counts). */
+void expert_cache_picks(const ExpertCache *c, uint64_t *out);
 
 void expert_cache_stats(const ExpertCache *c, ExpertCacheStats *out);
 
