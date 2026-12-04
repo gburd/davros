@@ -157,7 +157,13 @@ layer only when the two match). The router (`ffn_gate_inp`) stays F32 and a
 shared expert (`ffn_*_shexp`) keeps at least Q6_K. The proxy scores each
 expert on its own rows and importance weights and weighs it by how often
 the router picked it on the calibration text, so a rarely used expert
-counts for less.
+counts for less. The routed experts take their own prior, by projection and
+depth, fitted on Qwen3-MOE-4x0.6B's routing-fixed `--fit-measure`
+(`tools/fit_priors.py --moe`) and put on the dense prior's scale by that
+model's attention tensors. On TinyMixtral-4x248M, which the fit did not
+see, it moves bytes from the experts to attention at the Q2_K size: KL to
+the F32 model 0.117, against 0.136 with the dense prior and 0.168 for
+llama.cpp's Q2_K mix.
 
 Sensitivity, best first: davros's own measurement (`--fit-measure`, below)
 when the source has one; with `--fit-sens`, each tensor's KL from

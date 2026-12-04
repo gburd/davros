@@ -14,3 +14,15 @@ static const double k_role_prior_other = 0.0212989;
 static const double k_depth_prior[8] = { 1.30271, 1.01685, 0.91941, 0.801534, 0.589411, 0.862708, 1.31914, 1.86993 };
 static const double k_embed_prior = 2.92436;
 static const double k_trellis_prior[5] = { 1, 1, 0.710227, 0.685379, 0.530641 };
+/* Routed experts (blk.N.ffn_{gate,up,down}_exps): fitted by tools/fit_priors.py --moe
+ * from davros's routing-fixed --fit-measure of
+ * Qwen3-MOE-4x0.6B (DavidAU/Qwen3-MOE-4x0.6B-2.4B-Writing-Thunder)
+ * and its proxy (336 pairs, 28 layers); the gate and up experts share one factor
+ * (measured as a pair).  KL per unit of rel, per depth eighth, over the model's
+ * measured / dense-estimated KL on its other tensors (15.65, 18 pairs).
+ * 0 = no pair in that eighth (the dense prior). */
+static const double k_moe_prior[3][8] = {
+    { 0.0205576, 0.0112958, 0.00689829, 0.00440716, 0.00660701, 0.00801693, 0.00717701, 0.0132916 },
+    { 0.0205576, 0.0112958, 0.00689829, 0.00440716, 0.00660701, 0.00801693, 0.00717701, 0.0132916 },
+    { 0.017509, 0.0121247, 0.00605528, 0.00402316, 0.00556324, 0.00826451, 0.0102434, 0.0148993 },
+};

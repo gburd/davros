@@ -26,6 +26,16 @@ double fit_proxy_prior_of(const char *name, int type, int n_layers) {
 double fit_proxy_prior(const char *name, int n_layers) {
     if (strcmp(name, "token_embd.weight") == 0 || strcmp(name, "output.weight") == 0)
         return k_embed_prior;
+    /* Routed experts: their own prior per depth eighth, fitted on a MoE
+     * model's routing-fixed measurement (fit_priors.inc), where it has one. */
+    static const char *const exps[3] = { ".ffn_gate_exps.", ".ffn_up_exps.", ".ffn_down_exps." };
+    int el = -1;
+    for (int r = 0; r < 3; r++)
+        if (strstr(name, exps[r]) && sscanf(name, "blk.%d.", &el) == 1 && n_layers > 0 && el >= 0) {
+            const int b = el * 8 / n_layers;
+            const double k = k_moe_prior[r][b < 8 ? b : 7];
+            if (k > 0) return k;
+        }
     /* A MoE layer's routed (ffn_down_exps) and shared (ffn_down_shexp)
      * experts take the prior of the projection they hold. */
     static const char *const suffix[] = { ".", "_exps.", "_shexp." };

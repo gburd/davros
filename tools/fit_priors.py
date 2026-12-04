@@ -136,5 +136,69 @@ def main():
     print("static const double k_trellis_prior[5] = { " + ", ".join(f"{x:.6g}" for x in tr) + " };")
 
 
+EXPERT_ROLES = ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"]
+
+
+def moe_main(meas, dump, model):
+    """--moe <davros --fit-measure file> <fit_proxy_dump of the same model, priors 1>:
+    the routed experts' prior per role and depth eighth, KL / rel, the median over the
+    measurement's K-quant options.  The gate item's KL holds the gate and up tensors
+    together (they share a type); the dump gives each its own rel, so the pair's rel is
+    the sum, and the gate and up roles both take the pair's factor.  The factors are put on
+    the dense prior's scale: each is divided by the model's own measured KL over the dense
+    prior's estimate (the dump's loss), the median over its measured non-expert tensors, so
+    the experts move against this model's attention as the measurement says, not by how far
+    this model's KL sits from SmolLM2-360M's.  Prints the k_moe_prior lines of
+    fit_priors.inc."""
+    rel, est = {}, {}
+    for line in open(dump):
+        name, t, r, loss, _ = line.split()
+        rel[(name, t)] = float(r)
+        est[(name, t)] = float(loss)
+    recs = json.load(open(meas))["records"]
+    dense = [r["dkl"] / est[(r["item"], r["option"])] for r in recs
+             if r["dkl"] > 0 and r["option"] not in ("F16", "F32") and "_exps." not in r["item"]
+             and est.get((r["item"], r["option"]), 0) > 0]
+    if not dense:
+        sys.exit("--moe: the measurement has no non-expert tensor to set the scale")
+    scale = statistics.median(dense)
+    n_layers = 1 + max(int(r["item"].split(".")[1]) for r in recs)
+    by = {(b, w): [] for b in range(BINS) for w in ("gate", "down")}
+    for r in recs:
+        name, t, d = r["item"], r["option"], r["dkl"]
+        if d <= 0 or t in ("F16", "F32") or "_exps." not in name:
+            continue
+        layer = int(name.split(".")[1])
+        b = min(BINS - 1, layer * BINS // n_layers)
+        if name.endswith(".ffn_gate_exps.weight"):
+            up = name.replace("ffn_gate_exps", "ffn_up_exps")
+            x = rel.get((name, t), 0) + rel.get((up, t), 0)
+            w = "gate"
+        elif name.endswith(".ffn_down_exps.weight"):
+            x, w = rel.get((name, t), 0), "down"
+        else:
+            continue
+        if x > 0:
+            by[(b, w)].append(d / x)
+    def med(b, w):
+        v = by[(b, w)]
+        return statistics.median(v) / scale if v else 0.0
+    n = sum(len(v) for v in by.values())
+    print("/* Routed experts (blk.N.ffn_{gate,up,down}_exps): fitted by tools/fit_priors.py --moe")
+    print(" * from davros's routing-fixed --fit-measure of")
+    print(f" * {model}")
+    print(f" * and its proxy ({n} pairs, {n_layers} layers); the gate and up experts share one factor")
+    print(" * (measured as a pair).  KL per unit of rel, per depth eighth, over the model's")
+    print(f" * measured / dense-estimated KL on its other tensors ({scale:.4g}, {len(dense)} pairs).")
+    print(" * 0 = no pair in that eighth (the dense prior). */")
+    print(f"static const double k_moe_prior[3][{BINS}] = {{")
+    for w in ("gate", "gate", "down"):
+        print("    { " + ", ".join(f"{med(b, w):.6g}" for b in range(BINS)) + " },")
+    print("};")
+
+
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 1 and sys.argv[1] == "--moe":
+        moe_main(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "the model")
+    else:
+        main()

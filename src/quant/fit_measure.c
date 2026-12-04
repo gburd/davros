@@ -62,6 +62,13 @@ int fit_measure_item_ok(const char *name) {
  * whole into the up slot would measure the wrong rows). */
 static int item_measured(const FitItems *it, const FitItem *x) {
     if (!fit_measure_item_ok(x->name)) return 0;
+    /* DAVROS_FIT_MEASURE_EXPERTS=1 measures the routed experts only, what
+     * tools/fit_priors.py --moe reads (Qwen3-MOE-4x0.6B: 56 items, 3.8 h on
+     * arnold, against about 29 h for all 168).
+     * shortcut: an environment knob, not a --fit-measure argument; make it
+     * one if users need a partial measurement. */
+    const char *only = getenv("DAVROS_FIT_MEASURE_EXPERTS");
+    if (only && *only == '1' && !strstr(x->name, "_exps.")) return 0;
     const char *s = strstr(x->name, ".ffn_up.weight");
     if (!s) return 1;
     char gate[GGUF_MAX_KEY_LEN];
@@ -243,6 +250,64 @@ void fit_measure_apply(FitItems *it, const FitMeasureSet *set, int *n_mapped) {
         x->measured = 1;
         (*n_mapped)++;
     }
+}
+
+static int cmp_double(const void *a, const void *b) {
+    const double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* The measured KL of item name at type in set, or 0 when it has none. */
+static double measured_kl(const FitMeasureSet *set, const char *name, int type) {
+    for (int k = 0; k < set->n; k++)
+        if (set->r[k].type == type && strcmp(set->r[k].item, name) == 0) return set->r[k].dkl;
+    return 0;
+}
+
+/* The median of measured KL over the prior's estimate for the items of
+ * one role (want: ".attn_q.weight" ...), over their K-quant options with
+ * both a measurement and an estimate; 0 when there is none, -1 when out
+ * of memory. */
+static double role_ratio(const FitItems *it, const FitMeasureSet *set, const char *want) {
+    double *v = malloc(sizeof(double) * (size_t)(set->n > 0 ? set->n : 1));
+    if (!v) return -1;
+    int n = 0;
+    for (int i = 0; i < it->n && n < set->n; i++) {
+        const FitItem *x = &it->items[i];
+        if (!strstr(x->name, want)) continue;
+        for (int o = 0; o < x->n_opt && n < set->n; o++) {
+            const int t = x->type[o];
+            const double d = measured_kl(set, x->name, t);
+            if (t != GGUF_TYPE_F16 && !qmix_trellis_k(t) && x->opt[o].loss > 0 && d > 0)
+                v[n++] = d / x->opt[o].loss;
+        }
+    }
+    double r = 0;
+    if (n > 0) {
+        qsort(v, (size_t)n, sizeof(double), cmp_double);
+        r = n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+    }
+    free(v);
+    return r;
+}
+
+int fit_measure_prior_check(const FitItems *it, const FitMeasureSet *set,
+                            double ratio[FIT_MEASURE_ROLES],
+                            const char *role_name[FIT_MEASURE_ROLES]) {
+    static const char *const roles[FIT_MEASURE_ROLES] = {
+        "attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down",
+        "ffn_gate_exps", "ffn_down_exps",
+    };
+    int filled = 0;
+    for (int r = 0; r < FIT_MEASURE_ROLES; r++) {
+        char want[40];
+        snprintf(want, sizeof(want), ".%s.weight", roles[r]);
+        role_name[r] = roles[r];
+        ratio[r] = role_ratio(it, set, want);
+        if (ratio[r] < 0) ratio[r] = 0;
+        filled += ratio[r] > 0;
+    }
+    return filled;
 }
 
 /* ── The measurement ─────────────────────────────────────────────────── */

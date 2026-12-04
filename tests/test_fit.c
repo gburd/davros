@@ -141,11 +141,18 @@ static void test_proxy_rel(void) {
     TEST_ASSERT(fit_proxy_prior("blk.0.attn_k.weight", 32) >
                     fit_proxy_prior("blk.0.attn_output.weight", 32),
                 "attn_k matters more than attn_output (the fitted priors)");
-    TEST_ASSERT(fit_proxy_prior("blk.0.ffn_down_exps.weight", 32) ==
-                        fit_proxy_prior("blk.0.ffn_down.weight", 32) &&
-                    fit_proxy_prior("blk.0.ffn_gate_shexp.weight", 32) ==
-                        fit_proxy_prior("blk.0.ffn_gate.weight", 32),
-                "routed and shared experts take their projection's prior");
+    TEST_ASSERT(fit_proxy_prior("blk.0.ffn_gate_shexp.weight", 32) ==
+                    fit_proxy_prior("blk.0.ffn_gate.weight", 32),
+                "a shared expert takes its projection's prior");
+    /* Routed experts take the MoE table (fit_priors.inc k_moe_prior), by
+     * depth eighth: layer 31 of 32 is the last eighth. */
+    TEST_ASSERT(fit_proxy_prior("blk.0.ffn_down_exps.weight", 32) == 0.017509 &&
+                    fit_proxy_prior("blk.0.ffn_gate_exps.weight", 32) == 0.0205576 &&
+                    fit_proxy_prior("blk.0.ffn_up_exps.weight", 32) == 0.0205576 &&
+                    fit_proxy_prior("blk.31.ffn_down_exps.weight", 32) == 0.0148993 &&
+                    fit_proxy_prior("blk.0.ffn_down_exps.weight", 32) !=
+                        fit_proxy_prior("blk.0.ffn_down.weight", 32),
+                "routed experts take the MoE prior of their role and depth");
     /* Qwen2.5-1.5B's blk.1.ffn_down: Q2_K 3.5e-5 below Q3_K 1.3e-3. */
     FitItem it;
     memset(&it, 0, sizeof(it));

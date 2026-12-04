@@ -132,6 +132,19 @@ int fit_measure_item_ok(const char *name);
  * quant/fit_sens.h does.  The number of items set, through *n_mapped. */
 void fit_measure_apply(FitItems *it, const FitMeasureSet *set, int *n_mapped);
 
+/* The prior's check against a measurement of this model (ROADMAP 5.17):
+ * for each role (attn_q .. ffn_down, the routed experts' gate+up pair and
+ * down), the median over the measured K-quant options of measured KL over
+ * the proxy's estimate, into ratio[role] (0 when no option of the role was
+ * measured), names into role_name. Call it before fit_measure_apply, which
+ * replaces the proxy's estimates. Returns the number of roles filled. A
+ * report, not a correction: --fit plans from the measurement where it has
+ * one and from the prior elsewhere. */
+#define FIT_MEASURE_ROLES 9
+int fit_measure_prior_check(const FitItems *it, const FitMeasureSet *set,
+                            double ratio[FIT_MEASURE_ROLES],
+                            const char *role_name[FIT_MEASURE_ROLES]);
+
 /* KL(p || q) of two rows of logits (natural log), computed as
  * LookAtMyQuant's kl(): sum p (log p - log q).  Exposed for tests. */
 double fit_measure_kl(const float *ref_logits, const float *q_logits, int vocab);

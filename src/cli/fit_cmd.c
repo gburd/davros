@@ -381,6 +381,16 @@ static int plan_and_write(const CliArgs *a, SrcModel *m, const FitKey *k, const 
         FitMeasureSet ms;
         int mapped = 0;
         if (fit_measure_load(&ms, fp->measured) == 0) {
+            /* The prior against this model's measurement, per role: a
+             * check printed for the user, not applied. */
+            double ratio[FIT_MEASURE_ROLES];
+            const char *role[FIT_MEASURE_ROLES];
+            if (fit_measure_prior_check(it, &ms, ratio, role) > 0) {
+                printf("[fit] measured KL / prior's estimate, median per role:");
+                for (int r = 0; r < FIT_MEASURE_ROLES; r++)
+                    if (ratio[r] > 0) printf(" %s %.2g", role[r], ratio[r]);
+                printf("\n");
+            }
             fit_measure_apply(it, &ms, &mapped);
             fit_measure_set_free(&ms);
         }

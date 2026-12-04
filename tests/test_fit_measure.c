@@ -373,6 +373,47 @@ static void test_measure_moe(void) {
 }
 
 /* The reference pass's bytes, checked: an overflowing text is refused. */
+/* The prior's check: per role, the median of measured KL over the
+ * estimate across items and options; F16 and roles with no measurement
+ * give nothing. */
+static void test_prior_check(void) {
+    FitItem x[2];
+    memset(x, 0, sizeof(x));
+    x[0].name = "blk.0.attn_k.weight";
+    x[1].name = "blk.1.attn_k.weight";
+    for (int i = 0; i < 2; i++) {
+        x[i].n_opt = 2;
+        x[i].type[0] = GGUF_TYPE_Q4_K;
+        x[i].type[1] = GGUF_TYPE_F16;
+        x[i].opt[0].loss = 0.01;
+        x[i].opt[1].loss = 0.001;
+    }
+    FitItems it;
+    memset(&it, 0, sizeof(it));
+    it.items = x;
+    it.n = 2;
+    FitMeasureRec r[3];
+    memset(r, 0, sizeof(r));
+    snprintf(r[0].item, sizeof(r[0].item), "blk.0.attn_k.weight");
+    snprintf(r[1].item, sizeof(r[1].item), "blk.1.attn_k.weight");
+    snprintf(r[2].item, sizeof(r[2].item), "blk.1.attn_k.weight");
+    r[0].type = r[1].type = GGUF_TYPE_Q4_K;
+    r[2].type = GGUF_TYPE_F16;
+    r[0].dkl = 0.02;
+    r[1].dkl = 0.04;
+    r[2].dkl = 0.5;
+    FitMeasureSet set;
+    memset(&set, 0, sizeof(set));
+    set.r = r;
+    set.n = 3;
+    double ratio[FIT_MEASURE_ROLES];
+    const char *role[FIT_MEASURE_ROLES];
+    const int n = fit_measure_prior_check(&it, &set, ratio, role);
+    TEST_ASSERT(n == 1 && strcmp(role[1], "attn_k") == 0 && fabs(ratio[1] - 3.0) < 1e-12 &&
+                    ratio[0] == 0 && ratio[7] == 0,
+                "attn_k: the median of 2 and 4, F16 left out, the other roles empty");
+}
+
 static void test_measure_bytes(void) {
     Config cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -399,5 +440,6 @@ int main(void) {
     RUN_TEST(test_measure_model);
     RUN_TEST(test_measure_moe);
     RUN_TEST(test_measure_bytes);
+    RUN_TEST(test_prior_check);
     TEST_SUMMARY();
 }
