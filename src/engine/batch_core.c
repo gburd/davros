@@ -1173,9 +1173,11 @@ static int plan(BatchCore *bc, int gi) {
     int decoders = 0, drafters = 0, prefill = 0;
     for (int i = gr->s0; i < gr->s1; i++) {
         Slot *sl = &bc->slots[i];
+        /* Only this group's slots: the other group's flags are its step's,
+         * which spec_learn reads when that step ends. */
+        if (!sl->job || atomic_load(&sl->job->group) != gi || sl->job->g.done) continue;
         sl->sp_kept = 0;
         sl->sp_draft = 0;
-        if (!sl->job || atomic_load(&sl->job->group) != gi || sl->job->g.done) continue;
         if (gen_session_needs_logits(&sl->job->g)) {
             decoders++;
             sl->sp_draft = bc->spec_ok && sl->job->g.gp->spec_tokens > 0;

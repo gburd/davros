@@ -19,7 +19,7 @@
 #     one group beside the GPU part of the other): 8 concurrent greedy
 #     requests give the same replies as with --placement single (the parts
 #     one after the other), and both device threads (cpu0, gpu0) report busy
-#     time;
+#     time; with --spec ngram it keeps drafts;
 #   - --placement data (the whole model on the CPU and on the GPU, each
 #     serving its own requests): the startup probe is logged, 8 concurrent
 #     greedy replies are the CPU server's or the all-GPU server's for that
@@ -214,13 +214,16 @@ ROWS16="--max-batched-tokens 16"
 # kernels, inside their invariant rows. The engine promises invariance
 # only for draft rows (ROADMAP 3.18), not across groupings.
 [ "$KIND" = cuda ] || [ "$KIND" = hip ] && ROWS16="--max-batched-tokens 7"
-ask8() {   # -> 8 replies, one per line, in request order (sent at once)
-    python3 - "$PORT" <<'PY'
+ask8() {   # [rep] -> 8 replies, one per line, in request order (sent at once); rep: prompts
+    # that ask for a repeat, which prompt lookup can draft
+    python3 - "$PORT" "${1:-}" <<'PY'
 import json, sys, threading, urllib.request
 port = sys.argv[1]
 qs = ["What is the capital of France?", "Write one sentence about the sea.", "List three colours.",
       "Explain gravity to a child in one sentence.", "Name a large animal.", "What is 2 + 2?",
       "Say hello in Spanish.", "Describe the sky."]
+if sys.argv[2] == "rep":
+    qs = ["Repeat exactly: alpha beta gamma delta alpha beta gamma delta %d" % i for i in range(8)]
 out = [None] * len(qs)
 def go(i):
     body = json.dumps({"messages": [{"role": "user", "content": qs[i]}], "max_tokens": 32,
@@ -245,6 +248,18 @@ start_server --device "$DEV" --gpu-layers "$GL" --parallel 8 $ROWS16 --placement
 piped=$(ask8)
 curl -s "http://127.0.0.1:$PORT/metrics" > "$TMP/metrics8.txt"
 stop_server
+# The pipeline drafts too (--spec ngram, prompt lookup): each group keeps
+# its own slots' draft flags while the other group plans.
+start_server --device "$DEV" --gpu-layers "$GL" --parallel 8 $ROWS16 --placement layers \
+    --spec ngram --spec-tokens 4 || exit 1
+specd=$(ask8 rep)
+pkept=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_spec_accepted_total /{print $2}')
+stop_server
+if [ "${pkept:-0}" -gt 0 ] 2>/dev/null && ! grep -q '<no reply>' <<< "$specd"; then
+    pass "pipeline with --spec ngram: $pkept draft tokens kept"
+else
+    fail "pipeline with --spec ngram: kept '${pkept:-}'"
+fi
 if [ "$piped" = "$serial" ] && ! grep -q '<no reply>' <<< "$piped"; then
     pass "pipeline: 8 concurrent replies equal the serial split's"
 else
