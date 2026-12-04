@@ -945,6 +945,7 @@ static void supported_refusals(void) {
         "a shared expert's gate (Qwen2-MoE)",
         "layers reading an earlier layer's KV (Gemma 4)", "a V norm", "per-layer embeddings",
         "per-layer output scales", "per-layer FFN widths", "a sliding layers' head width",
+        "an RWKV-6/RWKV-7 recurrent state", "LFM2's short convolutions (the Nemotron-H stack)",
     };
     for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
         Config c = c0;
@@ -997,6 +998,8 @@ static void supported_refusals(void) {
         case 42: w.g4 = &sr_g4; break;
         case 43: w.ffn_dim = sr_ffn_dim; break;
         case 44: m.attn_head_dim_swa = 8; break;
+        case 45: m.is_rwkv7 = 1; break;
+        case 46: m.is_nemotron_h = 1; break;
         default: break;
         }
         char msg[160];
