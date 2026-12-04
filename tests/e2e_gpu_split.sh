@@ -20,6 +20,7 @@
 #     requests give the same replies as with --placement single (the parts
 #     one after the other), and both device threads (cpu0, gpu0) report busy
 #     time; with --spec ngram it keeps drafts;
+#   - --draft-model with --draft-threads 2 beside the pipeline: its replies;
 #   - --placement data (the whole model on the CPU and on the GPU, each
 #     serving its own requests): the startup probe is logged, 8 concurrent
 #     greedy replies are the CPU server's or the all-GPU server's for that
@@ -272,6 +273,29 @@ if python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) > 0 and float(sys.ar
     pass "pipeline: both device threads busy: $(grep '^davros_device_busy_seconds_total' "$TMP/metrics8.txt" | tr '\n' ' ')"
 else
     fail "pipeline device busy: $(grep '^davros_device_busy' "$TMP/metrics8.txt")"
+fi
+# A draft model beside the pipeline's CPU part (ROADMAP 3.7): only with a
+# pool of its own (--draft-threads) on cores the main pool leaves free
+# (--threads 2 leaves them on any host this runs on); without, undrafted.
+# The model is its own draft; the replies are those of the same server
+# without it.
+start_server --device "$DEV" --gpu-layers "$GL" --parallel 8 $ROWS16 --placement layers \
+    --threads 2 --spec off || exit 1
+undrafted=$(ask8)
+stop_server
+start_server --device "$DEV" --gpu-layers "$GL" --parallel 8 $ROWS16 --placement layers \
+    --draft-model "$MODEL" --spec-tokens 4 --threads 2 --draft-threads 2 || exit 1
+drafted=$(ask8)
+dcfg=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys
+p = json.load(sys.stdin)["features"]["parallel"]; print(p["spec"], p["draft_threads"])')
+dkept=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_spec_accepted_total /{print $2}')
+stop_server
+if [ "$dcfg" = "draft 2" ] && [ "${dkept:-0}" -gt 0 ] 2>/dev/null &&
+   [ "$drafted" = "$undrafted" ] && ! grep -q '<no reply>' <<< "$drafted"; then
+    pass "--draft-model --draft-threads 2 beside the CPU part: the undrafted replies, $dkept kept"
+else
+    fail "--draft-model beside the CPU part: /v1/config '$dcfg', kept '${dkept:-}', replies\
+ $([ "$drafted" = "$undrafted" ] && echo same || echo differ)"
 fi
 
 start_server --device "$DEV" --parallel 8 $ROWS16 --placement single || exit 1

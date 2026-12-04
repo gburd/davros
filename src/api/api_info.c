@@ -391,6 +391,8 @@ char *api_config_json(const ApiContext *ctx) {
     jb_str(&jb, ctx && ctx->spec_draft ? "draft" : ctx && ctx->server_config.spec_ngram ? "ngram" : "off");
     jb_raw(&jb, ","); jb_key(&jb, "draft_model"); jb_str(&jb, ctx && ctx->spec_draft ? ctx->draft_name : NULL);
     jb_raw(&jb, ","); jb_key(&jb, "spec_tokens"); jb_int(&jb, ctx ? ctx->server_config.spec_tokens : 0);
+    jb_raw(&jb, ","); jb_key(&jb, "draft_threads");   /* the draft's own pool, 0: none */
+    jb_int(&jb, ctx && ctx->draft_tp ? ctx->draft_tp->num_threads : 0);
     jb_raw(&jb, ","); jb_key(&jb, "engines"); jb_int(&jb, ctx && ctx->xeng ? ctx->n_engines : 1);
     jb_raw(&jb, ","); jb_key(&jb, "engine_threads");   /* each engine's batch pool */
     jb_int(&jb, ctx && ctx->engine0_tp ? ctx->engine0_tp->num_threads : ctx && ctx->tp ? ctx->tp->num_threads : 1);

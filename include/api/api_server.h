@@ -84,6 +84,7 @@ typedef struct {
     int             engine_threads;
     struct ApiEngine *xeng;           /* [n_engines - 1], made by api_server_start */
     ThreadPool     *engine0_tp;       /* engine 0's batch core pool with N engines, else NULL */
+    ThreadPool     *draft_tp;         /* --draft-threads: the draft model's own pool, else NULL */
     /* --engines N: engine k's CPUs at engine_cpus[k * engine_threads ..
      * + engine_threads) (threading/cpu_plan.h): its device thread on the
      * first, its pool's threads on the rest. NULL: not pinned (the host

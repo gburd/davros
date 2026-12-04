@@ -106,6 +106,8 @@ typedef struct {
                                   decoding; never a default/embedded path.         */
     int   spec_length;        /* --spec-length / --spec-tokens <N>: tokens drafted per
                                   round or step. Default 5. */
+    int   draft_threads;      /* --draft-threads <N>: a SIMD pool of its own for the
+                                  --draft-model beside a CPU part (0: none, default) */
     int   spec_ngram;         /* --spec auto|ngram|off: -1 (auto, default), 1, 0:
                                   whether the server's requests draft by prompt lookup */
     /* Phase 19: LoRA adapters */

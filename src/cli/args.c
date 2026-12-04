@@ -463,6 +463,11 @@ void print_usage(const char *prog_name) {
     printf("                      vocab_size) and be GGUF (native .bin models cannot be\n");
     printf("                      used as a draft). Not supported for linear-attention\n");
     printf("                      models (Qwen3.5/3.6 hybrid) -- refused at startup.\n");
+    printf("  --draft-threads <N> With --draft-model beside a --gpu-layers split or\n");
+    printf("                      --placement data: a pool of N threads of its own for the\n");
+    printf("                      draft, since the CPU part holds the main one; only when N\n");
+    printf("                      cores are left beside --threads (default 0: no draft\n");
+    printf("                      beside a CPU part)\n");
     printf("  --spec-length <int> Tokens drafted per round (--draft-model) or per step\n");
     printf("                      (--spec ngram, at most 8 in the server); --spec-tokens is\n");
     printf("                      the same (default: 5)\n");
@@ -1436,6 +1441,14 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--draft-model") == 0 && i + 1 < argc) {
             args->draft_model_path = argv[++i];
+        } else if (strcmp(argv[i], "--draft-threads") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0' || v < 0 || v > 256) {
+                fprintf(stderr, "Error: --draft-threads must be 0..256\n");
+                return TN_ERR_INVALID_CONFIG;
+            }
+            args->draft_threads = (int)v;
         } else if ((strcmp(argv[i], "--spec-length") == 0 ||
                     strcmp(argv[i], "--spec-tokens") == 0) && i + 1 < argc) {
             const char *flag = argv[i];

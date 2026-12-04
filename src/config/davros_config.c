@@ -45,6 +45,8 @@ static const DavrosCfgKey g_schema[] = {
     { "fit-codes",       DAVROS_CFG_STRING, "model", "Types the fit chooses from", "kquant|trellis|all", 0, 0, 0 },
     { "fit-calib",       DAVROS_CFG_STRING, "model", "Text the fit's trellis tensors are encoded on (block LDLQ)", NULL, 0, 0, 0 },
     { "draft-model",     DAVROS_CFG_STRING, "model", "Draft model for speculative decoding", NULL, 0, 0, 0 },
+    { "draft-threads",   DAVROS_CFG_INT,    "model",
+      "Threads of the draft model's own pool beside a CPU part (0: no draft there)", NULL, 0, 256, 0 },
     { "spec-length",     DAVROS_CFG_INT,    "model", "Draft tokens per speculative step", NULL, 1, SPEC_TOKENS_MAX, 0 },
     /* hardware */
     { "threads",         DAVROS_CFG_INT,    "hardware", "Worker threads (0 = auto)", NULL, 0, 1024, 0 },

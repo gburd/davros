@@ -156,6 +156,7 @@ typedef struct {
     int              spec_ngram;      /* --spec: 1 ngram, 0 off, -1 auto (ngram on device parts); requests
                                          draft by prompt lookup unless they say not to */
     int              spec_tokens;     /* --spec-tokens: draft tokens per step, for any request that drafts */
+    int              draft_threads;   /* --draft-threads: the draft's own pool beside a CPU part (0: none) */
     int              best_of;     /* --best-of: default candidates per request (1 = off) */
     int              best_of_max; /* --best-of-max: per-request cap */
     int              max_n;       /* --max-n: most choices ("n") per request */

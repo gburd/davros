@@ -1058,14 +1058,15 @@ static int plan_drafts(BatchCore *bc, Group *gr, int pick, int at, int room) {
  * KV now holds it). Returns 0, or -1 when the pass failed (no proposals). */
 static int draft_pass(BatchCore *bc, int n) {
     const Config *dc = bc->opt.draft_cfg;
+    ThreadPool *tp = bc->opt.draft_tp ? bc->opt.draft_tp : bc->tp;
     float *single = NULL;
     TernaryError err = TN_OK;
     if (n == 1)
         single = transformer_forward(bc->d_tok[0], bc->d_pos[0], dc, bc->opt.draft_w, bc->d_state[0],
-                                     bc->opt.draft_mc, bc->tp);
+                                     bc->opt.draft_mc, tp);
     else
         err = transformer_forward_multi_ex(bc->d_tok, bc->d_pos, bc->d_state, n, bc->d_want, dc,
-                                           bc->opt.draft_w, &bc->dsb, bc->opt.draft_mc, bc->tp,
+                                           bc->opt.draft_w, &bc->dsb, bc->opt.draft_mc, tp,
                                            bc->d_logits);
     if (err != TN_OK || (n == 1 && !single)) return -1;
     for (int r = 0, out = 0; r < n; r++) {
@@ -1086,7 +1087,8 @@ static int draft_pass(BatchCore *bc, int n) {
  * row per slot and pass for the rest. Greedy: a proposal only has to be
  * likely, since a draft row counts only when it is the token sampled. The
  * draft runs on the SIMD pool, so only where this thread has it to itself
- * (pool_free). */
+ * (pool_free) or on a pool of its own (opt.draft_tp): batch_core_create
+ * drops the draft otherwise. */
 static void draft_propose(BatchCore *bc, int gi) {
     const Group *gr = &bc->grp[gi];
     const int cap = bc->opt.max_batch_rows;
@@ -1094,7 +1096,7 @@ static void draft_propose(BatchCore *bc, int gi) {
     for (int i = gr->s0; i < gr->s1; i++) {
         Slot *sl = &bc->slots[i];
         sl->n_dprop = 0;
-        if (!bc->pool_free || !sl->job || atomic_load(&sl->job->group) != gi || sl->job->g.done ||
+        if (!sl->job || atomic_load(&sl->job->group) != gi || sl->job->g.done ||
             !gen_session_needs_logits(&sl->job->g)) continue;
         int tok, pos;
         (void)gen_session_input(&sl->job->g, &tok, &pos);
@@ -2132,8 +2134,9 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
      * GPU part's step dispatches on the pool. The MoE split's host experts
      * do, but the split never has two groups of parts. */
     /* A draft model runs on the SIMD pool from this thread: without the
-     * pool to itself (a CPU part beside the GPU's), no draft. */
-    if (!bc->pool_free) {
+     * pool to itself (a CPU part beside the GPU's) or a pool of its own,
+     * no draft. */
+    if (!bc->pool_free && !opt->draft_tp) {
         bc->opt.draft_cfg = NULL;
         bc->opt.draft_w = NULL;
         bc->opt.draft_mc = NULL;

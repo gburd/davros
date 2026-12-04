@@ -5659,6 +5659,8 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
         sh->core = NULL;
         threadpool_destroy(ctx->engine0_tp);
         ctx->engine0_tp = NULL;
+        threadpool_destroy(ctx->draft_tp);
+        ctx->draft_tp = NULL;
         free(ctx->engine_cpus);
         ctx->engine_cpus = NULL;
         xtc_gate_destroy(ctx->req_gate);
@@ -5865,6 +5867,22 @@ static void start_parallel(ApiContext *ctx) {
         o.draft_cfg = ctx->draft_cfg;
         o.draft_w = ctx->draft_w;
         o.draft_mc = ctx->draft_mc;
+        /* --draft-threads: a pool for the draft beside a CPU part, whose
+         * forward pass holds the main pool on cpu0's thread. Only on cores
+         * the main pool leaves free: sharing them would slow the CPU part
+         * by more than the draft saves. Unpinned, as the main pool is. */
+        if (ctx->draft_cfg && ctx->server_config.draft_threads > 0 && ctx->n_parts > 0 &&
+            !ctx->draft_tp) {
+            const int want = ctx->server_config.draft_threads, cores = tn_cpu_physical_cores();
+            const int spare = cores - ctx->tp->num_threads;
+            if (want > spare)
+                DLOG_WARN("[spec] --draft-threads {}: only {} of the {} cores are free beside "
+                          "the {} threads of the main pool; no draft beside the CPU part",
+                          want, spare > 0 ? spare : 0, cores, ctx->tp->num_threads);
+            else if (!(ctx->draft_tp = threadpool_create(want)))
+                DLOG_WARN("[spec] --draft-threads {}: the draft's pool could not start", want);
+        }
+        o.draft_tp = ctx->draft_tp;
         static int route_part[3], route_slot[3];
         if (ctx->prefill_part) {
             o.prefill_ops = ctx->prefill_ops;
@@ -5939,8 +5957,8 @@ static void start_parallel(ApiContext *ctx) {
     if (ctx->server_config.spec_ngram < 0) ctx->server_config.spec_ngram = ctx->engine.core && ctx->n_parts > 0;
     if (ctx->draft_cfg && !ctx->spec_draft)
         DLOG_WARN("[spec] --draft-model drafts in the batched server only (--parallel 2 or more, "
-                  "or a GPU --device), and not beside a CPU part (a layer split, data mode); "
-                  "requests run without it");
+                  "or a GPU --device), and beside a CPU part (a layer split, data mode) only "
+                  "with --draft-threads; requests run without it");
     if (want > 1)
         printf("[API] Parallel: %d request%s at once%s%s%s\n", ctx->parallel_slots,
                ctx->parallel_slots == 1 ? "" : "s", ctx->parallel_note ? " — " : "",
@@ -6181,6 +6199,8 @@ static void server_teardown(ApiContext *ctx) {
     ctx->engine.core = NULL;
     threadpool_destroy(ctx->engine0_tp);   /* after the core that ran on it */
     ctx->engine0_tp = NULL;
+    threadpool_destroy(ctx->draft_tp);
+    ctx->draft_tp = NULL;
     free(ctx->engine_cpus);
     ctx->engine_cpus = NULL;
     engine_shared_fini(&ctx->engine);

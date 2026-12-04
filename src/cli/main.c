@@ -1643,6 +1643,7 @@ int main(int argc, char **argv) {
         api_ctx.server_config.admission = args.admission;
         api_ctx.server_config.spec_ngram = args.spec_ngram;
         api_ctx.server_config.spec_tokens = args.spec_length;
+        api_ctx.server_config.draft_threads = args.draft_threads;
         if (draft_active) {
             api_ctx.draft_cfg = &draft_model.config;
             api_ctx.draft_w = &draft_model.weights;

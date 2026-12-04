@@ -142,6 +142,11 @@ typedef struct {
     const Config             *draft_cfg;
     const TransformerWeights *draft_w;
     const MoEConfig          *draft_mc;
+    /* The draft's own SIMD pool (--draft-threads): with it the draft also
+     * runs beside a CPU part, whose forward pass holds the core's pool
+     * on another thread. NULL: the draft runs only where the plan thread
+     * has the core's pool to itself. Must outlive the core. */
+    ThreadPool               *draft_tp;
     /* A prefill device (ROADMAP 5.7, engine/prefill_dev.h): with no device
      * parts (the CPU forward pass), a step's prompt chunk of at least
      * prefill_min_rows rows (one sequence, at most prefill_max_rows) runs
@@ -228,8 +233,9 @@ int  batch_core_run(BatchCore *bc, int g, int d, int may_fence, DvFence *fence);
 int  batch_core_next(const BatchCore *bc, int g, int *collect);
 int  batch_core_groups(const BatchCore *bc);
 int  batch_core_gpu(const BatchCore *bc);       /* the core steps on device parts */
-/* 1 when the core drafts with opt.draft_cfg: it was given one and its
- * plan thread has the SIMD pool to itself (no CPU part beside a GPU's). */
+/* 1 when the core drafts with opt.draft_cfg: it was given one and either
+ * its plan thread has the SIMD pool to itself (no CPU part beside a
+ * GPU's) or the draft has a pool of its own (opt.draft_tp). */
 int  batch_core_drafts(const BatchCore *bc);
 
 /* 1 while any job is queued, staged or running. */
