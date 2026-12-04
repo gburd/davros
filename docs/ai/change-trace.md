@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-04. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-04: device encoders give a coalesced request its bits alone (wip/w8-vk8-encfix, row 3-54)
+
+- What: `include/backend/enc_blocks.h`'s `dv_enc_blocks()` cuts a device encoder step's
+  attention into query blocks per sequence (as the CPU's enc_scratch), and both modules' attention
+  kernels read the block table from their meta buffer. vk_encoder.c's `lin_kind()` picks a
+  projection's kernel by each sequence's own length and `lin()` dispatches runs of whole
+  sequences that take one kernel; cu_encoder.c calls cuBLAS once per sequence.
+  test_enc_device checks the batch against each sequence alone bit for bit.
+- Why: since 3-36 A the server coalesces concurrent encoder requests into one pass and promises
+  each the reply it gets alone; on a GPU the per-pass query blocks and the row-count kernel pick
+  (cuBLAS's algorithm by m on CUDA) broke that (e2e_encoders "rerank concurrent" 2/12 equal on a
+  UHD 630, 0/12 on a T4). One kernel at every row count was measured and rejected (UHD one-row
+  passes 2x to 5x slower); per-sequence cuBLAS calls cost CUDA most of coalescing's gain (T4 12 x
+  33 rows of bge-small 6.2 to 16.9 ms) but still beat 12 passes (23.7 ms).
+- Affected: include/backend/enc_blocks.h, src/gpu/vk_encoder.c, src/gpu/shaders/enc_attn.comp,
+  src/cuda/cu_encoder.c, src/cuda/cu_kernels.cu, include/cuda/cu_kernels.h,
+  tests/test_enc_device.c.
 ### 2026-12-04: --expert-hotlist, a routing profile preloads the expert cache (wip/w8-xtc8d, row 5-57)
 
 - What: `--expert-hotlist <file>` with `--expert-stream`. A missing file: the cache counts every
