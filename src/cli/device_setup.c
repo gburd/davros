@@ -1158,8 +1158,10 @@ static int prefill_setup(ApiContext *ctx, const DvBackendOps *ops, int index, co
 
 /* --isolate-engine: the module `name` in a child process (backend/isolate.h).
  * "cpu-isolated" (tests) puts the CPU backend there, so the matrix runs
- * the whole path without a GPU; the parts then count as GPU parts. */
-static const DvBackendOps *isolate_load(const char *name, const DeviceSetupOptions *o,
+ * the whole path without a GPU; the parts then count as GPU parts. A
+ * --device list loads it once, for its first entry, and its other entries
+ * open their devices in the same child (device_isolate_ops). */
+const DvBackendOps *device_isolate_load(const char *name, const DeviceSetupOptions *o,
                                         ThreadPool *tp, char *err, size_t cap) {
     const char *mod = strcmp(name, "cpu-isolated") == 0 ? "cpu" : name;
     if (strcmp(mod, "cpu") == 0 && strcmp(name, "cpu-isolated") != 0) {
@@ -1590,9 +1592,8 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
         fprintf(stderr, "Error: --device %s: --lora adapters run on the CPU only so far\n", o->device);
         return -1;
     }
-    if (o->isolate && (strchr(o->device, ',') || cfg->is_encoder)) {
-        fprintf(stderr, "Error: --isolate-engine runs one GPU --device for a decoder model; not a "
-                "--device list or an encoder yet\n");
+    if (o->isolate && cfg->is_encoder) {
+        fprintf(stderr, "Error: --isolate-engine runs a decoder model; not an encoder yet\n");
         return -1;
     }
     /* A device list: layers over several devices (ROADMAP 5.6). */
@@ -1609,7 +1610,7 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
     char name[32], err[512] = "";
     int index;
     parse_device(o->device, name, sizeof(name), &index);
-    const DvBackendOps *ops = o->isolate ? isolate_load(name, o, tp, err, sizeof(err))
+    const DvBackendOps *ops = o->isolate ? device_isolate_load(name, o, tp, err, sizeof(err))
                                          : dv_backend_load(name, err, sizeof(err));
     if (!ops) {
         fprintf(stderr, "Error: --device %s: %s\n", o->device, err);

@@ -20,6 +20,10 @@
 #     /dev/shm under the server's pid while it serves, after SIGTERM and
 #     after the give-up below; one an earlier server left is removed at
 #     start-up.
+#   - a --device list: a cpu entry and entries of two backends are refused;
+#     with E2E_DEVICE_LIST and E2E_LIST_SPLIT (two GPUs of one backend and
+#     layers per device), the list runs in one device process with a part
+#     per device, replies as in one process, and serves after a crash.
 # The device process also answers a step wrongly or not at all:
 #   - child-drop: it runs the step and never sends the reply. The hang
 #     watchdog kills it at --step-timeout, the step fails, the device
@@ -342,6 +346,63 @@ if [ "$DEV" != cpu-isolated ]; then
                 "'$(cat "$TMP/kv-inproc.$k")'"
         fi
     done
+fi
+
+# A --device list under isolation: every entry's device opens in the one
+# device process. A cpu entry, or entries of two backends, are refused (the
+# process runs one module). With E2E_DEVICE_LIST (two GPUs of one backend,
+# e.g. vulkan:0,vulkan:1), the list serves with an even split, its greedy
+# replies equal the same list's in one process, /v1/config lists a part per
+# device, and a crash restart brings both back.
+list_refused() {  # list_refused <device list> <what>
+    timeout 120 "$BIN" --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check \
+        --device "$1" --isolate-engine > "$TMP/list.log" 2>&1 < /dev/null
+    local rc=$?
+    [ "$rc" != 0 ] && grep -q 'with --isolate-engine: every entry a GPU of one backend' \
+        "$TMP/list.log" && pass "list: $2 refused under --isolate-engine" \
+        || fail "list: $2: exit $rc, $(grep -m1 Error "$TMP/list.log")"
+}
+list_refused "cpu,vulkan:0" "a cpu entry"
+list_refused "vulkan:0,cuda:0" "two backends"
+if [ -n "${E2E_DEVICE_LIST:-}" ]; then
+    list_run() {  # list_run <name> [flags]: two greedy replies and the parts
+        local name=$1; shift
+        DEV=$E2E_DEVICE_LIST start_server none --gpu-layers "$LIST_SPLIT" "$@" ||
+            { fail "list $name: server did not start"; tail -5 "$TMP/server.log"; return; }
+        : > "$TMP/list-$name.txt"
+        for q in 'What is the capital of France?' 'Name three colours.'; do
+            chat "$q" 32 "$TMP/lq"
+            head -c 400 "$TMP/lq.json" | grep -o '"content":"[^"]*"' >> "$TMP/list-$name.txt"
+        done
+        curl -s "http://127.0.0.1:$PORT/v1/config" |
+            grep -o '"layers":[0-9]*,"first_layer":[0-9]*' > "$TMP/list-$name.parts"
+    }
+    LIST_SPLIT=${E2E_LIST_SPLIT:-}
+    if [ -n "$LIST_SPLIT" ]; then
+        ISO=
+        list_run inproc
+        stop_server "list inproc"
+        ISO=--isolate-engine
+        list_run iso
+        grep -q 'runs in process' "$TMP/server.log" && [ "$(wc -l < "$TMP/list-iso.parts")" = 2 ] \
+            && pass "list: $E2E_DEVICE_LIST in one device process, a part per device" \
+            || fail "list: parts $(tr '\n' ' ' < "$TMP/list-iso.parts")"
+        [ -s "$TMP/list-iso.txt" ] && cmp -s "$TMP/list-iso.txt" "$TMP/list-inproc.txt" \
+            && pass "list: isolated replies = in one process (2 x 32 tokens)" \
+            || fail "list: isolated '$(head -c 80 "$TMP/list-iso.txt")' in-process" \
+                "'$(head -c 80 "$TMP/list-inproc.txt")'"
+        stop_server "list iso"
+        DEV=$E2E_DEVICE_LIST start_server child-abort --gpu-layers "$LIST_SPLIT" ||
+            fail "list crash: server did not start"
+        chat 'Say hi. @@davros-crash-engine@@' 8 "$TMP/lc" > /dev/null 2>&1
+        chat 'What is the capital of France?' 16 "$TMP/ld"
+        [ "$(cat "$TMP/ld.code")" = 200 ] && grep -q Paris "$TMP/ld.json" && [ "$(restarts)" = 1 ] \
+            && pass "list: after a device process crash both devices serve again (Paris)" \
+            || fail "list crash: code $(cat "$TMP/ld.code"), restarts $(restarts)"
+        stop_server "list crash"
+    else
+        fail "list: E2E_DEVICE_LIST needs E2E_LIST_SPLIT (layers per device, e.g. 15,15)"
+    fi
 fi
 
 # A device process that crashes at every step: each restart re-arms the

@@ -340,9 +340,10 @@ void print_usage(const char *prog_name) {
     printf("                      ones are kept. Each step waits for the device in the\n");
     printf("                      child, so the CPU does not prepare the next step while\n");
     printf("                      the GPU runs (see CHANGELOG for the cost). Up to 5\n");
-    printf("                      restarts a minute; a 6th failure exits 70. One device,\n");
-    printf("                      decoder models; Linux, macOS and the BSDs. Implies\n");
-    printf("                      --placement single (any other placement is refused).\n");
+    printf("                      restarts a minute; a 6th failure exits 70. A device\n");
+    printf("                      list runs every GPU in the one child (one backend, no\n");
+    printf("                      cpu entry); decoder models; Linux, macOS and the BSDs.\n");
+    printf("                      Implies --placement single (any other is refused).\n");
     printf("  --parallel <N>      Serve up to N chat requests at once, batched into one\n");
     printf("                      forward pass per token (default: 1 = one at a time;\n");
     printf("                      max %d). Dense models only; others stay sequential.\n", DAVROS_PARALLEL_MAX);

@@ -519,7 +519,8 @@ API key, `cache_salt` requests included: give `--kv-events` only to a server who
 each other's prompts, or keep the router the only key holder. Models served with `--serve-model` or
 `--models-dir` publish no events; only `--model`'s engines do.
 
-`--isolate-engine` (with `--server` and one GPU `--device`: vulkan, cuda or hip; Linux, macOS
+`--isolate-engine` (with `--server` and a GPU `--device`: vulkan, cuda or hip, or a list of GPUs
+of one backend such as `vulkan:0,vulkan:1`, which all run in the one child; Linux, macOS
 and the BSDs) runs the device module in a child process, so a driver crash in a step (an abort, a
 segmentation fault) or a step past `--step-timeout` ends that process, not the server. The
 requests that were generating get the same retryable `503` (`engine_restarted`) as after a
