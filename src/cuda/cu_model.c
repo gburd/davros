@@ -503,7 +503,7 @@ struct CuModel {
     size_t arena_cap, arena_used;
     size_t weight_bytes;      /* weights, norms, head and RoPE table: the arena's first pieces */
     size_t copies_bytes;      /* their F16 copies for cuBLAS (make_f16_copies), at alloc_cost */
-    size_t copies_want;       /* the copies of every quantized weight */
+    size_t copies_want;       /* the copies of every quantized weight, at alloc_cost */
     /* Trellis projections: their rotated input [max_rows][tr_wide] (one
      * buffer: the stream orders each rotation after the matmuls that read
      * the one before), which buffer and rotation it holds in this step
@@ -1262,7 +1262,7 @@ static void make_f16_copies(CuModel *m) {
             /* A copy already, or not on the device (the MoE split's host FFN). */
             if (o->h || (!o->q && !o->tr)) continue;
             size_t bytes = (size_t)o->n * (size_t)o->d * 2;
-            m->copies_want += bytes;
+            m->copies_want += alloc_cost(bytes);   /* as copies_bytes, so have <= want */
             void *p = NULL;
             if (all && m->copies_bytes + alloc_cost(bytes) <= budget &&
                 cudaMalloc(&p, bytes) == cudaSuccess) {
