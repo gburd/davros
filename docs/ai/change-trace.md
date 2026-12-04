@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-04. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-04: Qwen3.5-MoE, Qwen3-Next, Q4_0/Q4_1 routed experts, split GGUF (wip/w8-models8, ROADMAP 5.9; rows 5-69, 5-73, 5-105)
+
+- What: `qwen35moe` and `qwen3next` load on Qwen3.5's hybrid layers with routed experts and a
+  gated shared expert (`weights_from_gguf_qwen35`, `qwen35moe_config`); Qwen3-Next's Gated
+  DeltaNet repeats a q/k head over a block of value heads (`MoEConfig.q35_block_heads`) and its
+  `ssm_ba` is split into beta and alpha at load. The fused expert executor runs Q4_0 and Q4_1
+  experts (Llama 4 needs it). A gguf-split model loads from its first file (`src_model.c`
+  `open_splits`). A Q4_1 token embedding is decoded.
+- Checked: fixture tests with plants for each; real files against llama.cpp: Qwen3.5-35B-A3B and
+  Qwen3-Next-80B-A3B Q2_K (PPL within 0.8%, every layer equal teacher-forced), TinyMixtral Q4_0
+  and Q4_1, a 3-way gguf-split Qwen1.5-MoE (bit-equal to the one file).
+- Open: Qwen3.8, the IQ expert dots (5-106), MiniMax-M2's 83 GB split file (needs more than
+  64 GB of RAM).
+
 ### 2026-12-04: the TLS ticket key rotates (wip/w8-xtc8d, row 2-29)
 
 - What: with `--tls-session-tickets <s>`, server_setup loads a random ticket key
