@@ -64,6 +64,7 @@ typedef struct {
     ExpertSrcFn src;
     void       *src_user;
     int         direct;       /* 1: open for direct I/O (used when the fd reports it) */
+    size_t      io_chunk;     /* bytes per read request; 0 = 64 MiB (tests set less) */
 } ExpertCacheOpts;
 
 /* Counters since expert_cache_create (expert_cache_stats). */

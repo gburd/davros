@@ -85,6 +85,7 @@ struct ExpertCache {
     int             fd;
     int             direct;
     size_t          align;          /* direct I/O alignment (1 when buffered) */
+    size_t          io_chunk;       /* bytes per read request (opts.io_chunk, aligned) */
     size_t          slot_cap;       /* bytes of each slot's buffer */
     int             n_slots;
     Slot           *slots;
@@ -115,7 +116,7 @@ int expert_cache_slots_for(size_t budget_bytes, size_t slot_bytes) {
 
 /* Reads the expert's three matrices into the slot with one xtc_aio_preadn,
  * so they are in flight together from one fiber; a matrix larger than
- * EC_IO_CHUNK is several requests. A read that ends at the end of the file
+ * io_chunk is several requests. A read that ends at the end of the file
  * comes back short: that is fine once the `need` bytes the matrix uses are
  * in. Returns 0, or -1 on an error, a matrix larger than the requests
  * allow, or a short read before `need`. */
@@ -124,12 +125,12 @@ static int read_expert(ExpertCache *c, const ReadJob *j) {
     xtc_aio_req_t req[EC_REQS_MAX];
     int mat[EC_REQS_MAX], n = 0;
     for (int m = 0; m < 3; m++) {
-        for (size_t done = 0; done < j->span[m]; done += EC_IO_CHUNK) {
+        for (size_t done = 0; done < j->span[m]; done += c->io_chunk) {
             if (n == EC_REQS_MAX) return -1;
             const size_t left = j->span[m] - done;
             req[n] = (xtc_aio_req_t)XTC_AIO_REQ_INIT;
             req[n].fd = c->fd;
-            req[n].len = (uint32_t)(left < EC_IO_CHUNK ? left : EC_IO_CHUNK);
+            req[n].len = (uint32_t)(left < c->io_chunk ? left : c->io_chunk);
             req[n].buf = mem + j->pos[m] + done;
             req[n].off = (int64_t)(j->lo[m] + done);
             mat[n++] = m;
@@ -367,12 +368,15 @@ ExpertCache *expert_cache_create(const ExpertCacheOpts *o) {
     if (!c) return NULL;
     c->opts = *o;
     c->fd = -1;
+    c->io_chunk = o->io_chunk && o->io_chunk < EC_IO_CHUNK ? o->io_chunk : EC_IO_CHUNK;
     pthread_mutex_init(&c->mu, NULL);
     if (open_file(c) != 0) {
         fprintf(stderr, "[expert-stream] cannot open %s\n", o->path);
         expert_cache_destroy(c);
         return NULL;
     }
+    /* A direct read's requests start on the alignment. */
+    c->io_chunk = (c->io_chunk + c->align - 1) / c->align * c->align;
     /* Each matrix's read is widened to the alignment on both ends. */
     const size_t per_slot = o->slot_bytes + 3 * 2 * c->align;
     c->slot_cap = per_slot;

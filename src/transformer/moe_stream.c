@@ -272,7 +272,7 @@ int moe_stream_attach(TransformerWeights *w, const Config *cfg, const MoEConfig 
         return -1;
     }
     ExpertCacheOpts co = { path, cfg->n_layers, mc->num_experts, budget, max_expert,
-                           mc->num_experts_per_tok + 1, expert_src, ms, o->direct };
+                           mc->num_experts_per_tok + 1, expert_src, ms, o->direct, 0 };
     ms->cache = routed && max_expert ? expert_cache_create(&co) : NULL;
     if (!ms->cache) {
         fprintf(stderr, "Error: --expert-stream: no expert cache (budget %zu MiB, routed experts "

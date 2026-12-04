@@ -154,7 +154,7 @@ static void cache_case(int direct) {
     if (!file) return;
     FileSrc fs = { file };
     /* Room for 3 slots, whatever the alignment padding. */
-    ExpertCacheOpts o = { path, FC_LAYERS, FC_EXPERTS, 0, 3 * FC_MAT, 2, fc_src, &fs, direct };
+    ExpertCacheOpts o = { path, FC_LAYERS, FC_EXPERTS, 0, 3 * FC_MAT, 2, fc_src, &fs, direct, 0 };
     o.budget_bytes = 3 * (3 * FC_MAT + 6 * 4096) + 100;
     ExpertCache *c = expert_cache_create(&o);
     TEST_ASSERT(c != NULL, "cache created");
@@ -258,7 +258,7 @@ static void hung_read_case(void) {
     if (!file) return;
     FileSrc fs = { file };
     ExpertCacheOpts o = { path, FC_LAYERS, FC_EXPERTS, 4 * 3 * FC_MAT, 3 * FC_MAT, 2, fc_src, &fs,
-                          0 };
+                          0, 0 };
     ExpertCache *c = expert_cache_create(&o);
     TEST_ASSERT(c != NULL, "cache created");
     if (!c) { free(file); return; }
@@ -301,11 +301,59 @@ static void hung_read_case(void) {
     free(file);
 }
 
+/* Reads in requests of 4096 bytes (opts.io_chunk), so each 5000-byte
+ * matrix spans two or three, of a file cut at `end` (0: not cut) inside
+ * the last matrix of expert (1, 5), the file's last. A cut after the bytes
+ * the matrix needs leaves only padding short (a direct read's last
+ * request): the expert comes from a slot. A cut before them is a short
+ * read the expert cannot use: it comes from the mapping. */
+static void chunk_case(int direct, uint64_t end) {
+    const char *path = tn_test_tmp("expert_cache_chunk.bin");
+    size_t len = 0;
+    uint8_t *file = write_file(path, &len);
+    TEST_ASSERT(file != NULL, "test file written");
+    if (!file) return;
+    if (end) {
+        int fd = -1;
+        int cut = xtc_fs_open(path, XTC_FS_WRITE, &fd) == XTC_OK &&
+                  xtc_fs_ftruncate(fd, (int64_t)end) == XTC_OK;
+        if (fd >= 0) (void)xtc_fs_close(fd);
+        TEST_ASSERT(cut, "test file cut");
+    }
+    FileSrc fs = { file };
+    ExpertCacheOpts o = { path, FC_LAYERS, FC_EXPERTS, 0, 3 * FC_MAT, 2, fc_src, &fs, direct,
+                          4096 };
+    o.budget_bytes = 3 * (3 * FC_MAT + 6 * 4096) + 100;
+    ExpertCache *c = expert_cache_create(&o);
+    TEST_ASSERT(c != NULL, "cache created");
+    if (!c) { free(file); return; }
+    int picks[2] = { 5, 4 };
+    ExpertRef r[2];
+    (void)expert_cache_acquire(c, 1, picks, 2, r);
+    expert_cache_wait(c, 1, picks, 2, r);
+    TEST_ASSERT(r[1].slot >= 0 && holds(&r[1], file, 1, 4), "matrices of several requests");
+    if (end == 0 || end >= fc_off(1, 5, 2) + FC_MAT)
+        TEST_ASSERT(r[0].slot >= 0 && holds(&r[0], file, 1, 5),
+                    "the file's last expert, cut after its bytes: a slot");
+    else
+        TEST_ASSERT(r[0].slot < 0 && r[0].p[2] == file + fc_off(1, 5, 2),
+                    "cut inside the bytes the expert needs: the mapping");
+    expert_cache_release(c, r, 2);
+    expert_cache_destroy(c);
+    remove(path);
+    free(file);
+}
+
 static void test_cache(void) {
     test_fd_direct();
     hung_read_case();
     cache_case(1);
     cache_case(0);
+    for (int direct = 1; direct >= 0; direct--) {
+        chunk_case(direct, 0);
+        chunk_case(direct, fc_off(1, 5, 2) + FC_MAT + 10);
+        chunk_case(direct, fc_off(1, 5, 2) + FC_MAT - 100);
+    }
     TEST_ASSERT(expert_cache_slots_for(100, 30) == 3 && expert_cache_slots_for(1, 0) == 0,
                 "slots_for");
 }
