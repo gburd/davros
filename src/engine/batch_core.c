@@ -485,6 +485,7 @@ static int slot_load_disk(BatchCore *bc, Slot *sl, BatchCoreJob *job, int matche
     BatchCoreFetch *f = job->fetch;
     job->fetch = NULL;
     if (!f->kv || f->m <= matched) {
+        (void)gen_session_kv_place(&job->g, sl->s, sl->pc, NULL, 0, matched, 0, f->held);
         batch_core_fetch_free(f);
         return matched;
     }
@@ -493,7 +494,7 @@ static int slot_load_disk(BatchCore *bc, Slot *sl, BatchCoreJob *job, int matche
     const int bs = bc->pool.block_size;
     int have_blocks = sl->n_blocks;
     int room = slot_grow(bc, sl, n_known - 1);
-    int m = gen_session_kv_place(&job->g, sl->s, sl->pc, f->kv, f->m, matched, room);
+    int m = gen_session_kv_place(&job->g, sl->s, sl->pc, f->kv, f->m, matched, room, f->held);
     batch_core_fetch_free(f);
     if (dev_align(bc, m) < m) {   /* a prefill device: up to a chunk boundary (dev_chunk) */
         m = dev_align(bc, m);
@@ -522,16 +523,19 @@ static int cached_prefix(const BatchCore *bc, const BatchCoreJob *job) {
     return i * bs;
 }
 
-/* Paged, a job just prepared: when the disk KV store may hold more of its
- * prompt than the block cache does, the job leaves the core for the read
- * (batch_core_take_fetch), so the boundary never waits for the store, and
- * comes back with it (batch_core_readd). Returns 1 when it left; without
- * memory for the read it stays and starts without a load. */
+/* Paged, a job just prepared: when the disk KV store applies to it, the
+ * job leaves the core for a read (batch_core_take_fetch), so the boundary
+ * never waits for the store, and comes back with it (batch_core_readd):
+ * the KV of a longer prefix than the block cache holds, if the store has
+ * one, and in any case the longest prefix the store holds, so the
+ * prompt's checkpoint is copied only when it is worth a write. Returns 1
+ * when it left; without memory for the read it stays and starts without a
+ * load. */
 static int fetch_leaves(BatchCore *bc, BatchCoreJob *j) {
     if (!bc->paged || !job_cache(bc, j)) return 0;
     const int max = gen_session_kv_wants(&j->g, bc->slots[0].s, bc->slots[0].pc);
-    const int have = max > 0 ? cached_prefix(bc, j) : 0;
-    if (have >= max) return 0;   /* the cache holds all a load could give */
+    if (max <= 0) return 0;
+    const int have = cached_prefix(bc, j);
     const int n = j->g.n_prompt;
     BatchCoreFetch *f = (BatchCoreFetch *)calloc(1, sizeof(*f));
     int *tok = (int *)malloc((size_t)n * sizeof(int));
@@ -548,6 +552,7 @@ static int fetch_leaves(BatchCore *bc, BatchCoreJob *j) {
     f->n = n;
     f->have = have;
     f->max = max;
+    f->held = -1;
     j->fetch = f;
     atomic_fetch_sub(&bc->n_waiting, 1);
     uintptr_t head = atomic_load(&bc->fetching);
@@ -1903,9 +1908,13 @@ BatchCoreJob *batch_core_take_fetch(BatchCore *bc) {
 }
 
 void batch_core_fetch(BatchCoreFetch *f) {
-    f->m = kvstore_fetch(f->store, f->key, f->tokens, f->n, f->have, f->max, &f->kv);
+    KvFetch r = { f->key, f->tokens, f->n, f->have, f->max, NULL, f->have, -1 };
+    kvstore_fetch(f->store, &r);
+    f->kv = r.kv;
+    f->m = r.m;
+    f->held = r.held;
     /* The buffer's size is known now: a miss holds nothing. */
-    const uint64_t holds = f->kv ? kvstore_read_bytes(f->store, f->m) : 0;
+    const uint64_t holds = r.kv ? kvstore_read_bytes(f->store, r.m) : 0;
     if (f->charge > holds) {
         kvstore_read_release(f->store, f->charge - holds);
         f->charge = holds;

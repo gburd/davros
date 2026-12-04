@@ -131,11 +131,21 @@ int  kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *toke
  * wait (the batch core's device thread). */
 int  kvstore_load(KvStore *k, KvKey key, RunState *s, const int *tokens, int n, int have, int max);
 
-/* The read half of kvstore_load: the checkpoint's positions [0, m) as one
- * heap buffer of kv_disk_bytes_per_pos(&k->model) * m bytes in *kv (the
- * caller frees it), m > have, or have with *kv NULL when nothing longer is
- * held. Waits for the server: from a proc it parks only that proc. */
-int  kvstore_fetch(KvStore *k, KvKey key, const int *tokens, int n, int have, int max, float **kv);
+/* The read half of kvstore_load. In f: key, tokens[0..n), have and max;
+ * out: kv, positions [0, m) of the checkpoint sharing the longest prefix
+ * m of tokens (at most max), one heap buffer of
+ * kv_disk_bytes_per_pos(&k->model) * m bytes the caller frees, when
+ * m > have (else NULL, m = have); and held, the longest prefix of tokens
+ * any checkpoint holds (-1: no server asked), which kvstore_worth takes.
+ * Waits for the server: from a proc it parks only that proc. */
+typedef struct KvFetch {
+    KvKey      key;
+    const int *tokens;
+    int        n, have, max;
+    float     *kv;
+    int        m, held;
+} KvFetch;
+void kvstore_fetch(KvStore *k, KvFetch *f);
 
 /* The copy half: positions [have, m) of a kvstore_fetch buffer into s, a
  * memcpy per layer and head (kv_disk_scatter), counted as a load. */

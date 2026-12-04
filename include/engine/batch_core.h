@@ -176,15 +176,15 @@ enum { BATCH_CORE_ADMIT_ESTIMATE = 0, BATCH_CORE_ADMIT_RESERVE = 1 };
  * slot, so its read never waits on the device thread: the engine takes it
  * (batch_core_take_fetch), runs batch_core_fetch(job->fetch) on a proc of
  * its own, and adds the job back with the read done (batch_core_readd);
- * the slot it starts on then only copies the KV in. The read holds copies
- * of what it needs, so it outlives the job. */
+ * the slot it starts on then only copies the KV in. The read holds a copy
+ * of the prompt, so it outlives the job. */
 typedef struct BatchCoreFetch {
     struct KvStore *store;
     KvKey           key;
     int            *tokens;   /* the prompt, copied */
     int             n, have, max;
-    float          *kv;       /* the result: positions [0, m) (kvstore_fetch), NULL none */
-    int             m;
+    float          *kv;       /* the result (kvstore_fetch): positions [0, m), NULL none */
+    int             m, held;
     /* Bytes it holds against the store's read_cap (batch_core_fetch_reserve):
      * a bound on its buffer, lowered once the read is done (a miss holds
      * none) and given back when the read is freed. */
@@ -241,7 +241,7 @@ void batch_core_add(BatchCore *bc, BatchCoreJob *job);
  * nor running until it is added back. */
 BatchCoreJob *batch_core_take_fetch(BatchCore *bc);
 
-/* The read: f->kv and f->m (kvstore_fetch). Any thread or proc but a
+/* The read: kvstore_fetch's kv, m and held. Any thread or proc but a
  * device thread: it waits for the store. */
 void batch_core_fetch(BatchCoreFetch *f);
 

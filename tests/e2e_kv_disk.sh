@@ -292,6 +292,32 @@ lt=$(disk "$PORT" loaded_tokens)
 grep -q "removed .*not a valid checkpoint" "$TMP/e.log" && pass "the removal is logged" || fail "no log line"
 stop "$SPID"
 
+# 5b. A checkpoint whose payload fails its checksum (the header is valid, so the startup
+# scan keeps it): the request that finds it corrupt removes it and writes its own
+# checkpoint before shutdown, so the prompt is on disk again.
+clear_dir
+start "$PORT" "$TMP/e1.log" || exit 1
+chat "$PORT" 1 >/dev/null
+stop "$SPID"
+only=$(find "$DIR" -name '*.dvkv' | head -1)
+python3 - "$only" <<'PY'
+import struct, sys
+p = sys.argv[1]
+b = bytearray(open(p, "rb").read())
+off = struct.unpack_from("<Q", b, 64)[0]   # the first payload chunk's offset
+b[off + 1000] ^= 0xff
+open(p, "wb").write(b)
+PY
+start "$PORT" "$TMP/e2.log" || exit 1
+chat "$PORT" 1 >/dev/null
+sleep 1
+cr=$(disk "$PORT" corrupt_removed)
+w=$(disk "$PORT" writes)
+[ "$cr" = 1 ] && [ "$w" -ge 1 ] &&
+    pass "a request that finds its checkpoint corrupt writes a new one (writes=$w)" ||
+    fail "after a corrupt checkpoint: corrupt_removed=$cr writes=$w"
+stop "$SPID"
+
 # 6. Two servers on one directory: B loads what A wrote while both run.
 clear_dir
 start "$PORT" "$TMP/f.log" || exit 1

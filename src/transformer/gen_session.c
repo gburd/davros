@@ -233,6 +233,7 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
                         const char *prompt, const GenerationParams *gp,
                         TokenCallback callback, void *userdata) {
     memset(g, 0, sizeof(*g));
+    g->kv_held = -1;   /* no read asked the store yet */
     if (!prompt) prompt = "";
     if (!gp) { gen_params_default(&g->gp_default); gp = &g->gp_default; }
     g->cfg = cfg; g->w = w; g->mc = mc; g->tok = tok; g->tp = tp;
@@ -362,8 +363,10 @@ int gen_session_kv_wants(const GenSession *g, const RunState *s, const PrefixCac
 }
 
 int gen_session_kv_place(GenSession *g, RunState *s, PrefixCache *pcache, const float *kv, int m,
-                         int have, int max) {
-    if (g->started || g->n_prompt < 2 || !kv || !kv_disk_applies(g, s, pcache)) return have;
+                         int have, int max, int held) {
+    if (g->started) return have;
+    g->kv_held = held;
+    if (g->n_prompt < 2 || !kv || !kv_disk_applies(g, s, pcache)) return have;
     max = kv_load_max(g, s, pcache, max);
     if (m > max) m = max;
     if (m <= have) return have;
@@ -378,11 +381,11 @@ int gen_session_kv_place(GenSession *g, RunState *s, PrefixCache *pcache, const 
 static int kv_load(GenSession *g, RunState *s, PrefixCache *pcache, int have, int max) {
     if (g->started || g->n_prompt < 2 || !kv_disk_applies(g, s, pcache)) return have;
     max = kv_load_max(g, s, pcache, max);
-    float *kv = NULL;
-    const int got = kvstore_fetch(g->gp->kv_store, gen_params_kv_key(g->gp), g->prompt_tokens,
-                                  g->n_prompt, have, max, &kv);
-    const int m = gen_session_kv_place(g, s, pcache, kv, got, have, max);
-    free(kv);
+    KvFetch f = { gen_params_kv_key(g->gp), g->prompt_tokens, g->n_prompt, have, max,
+                  NULL, have, -1 };
+    kvstore_fetch(g->gp->kv_store, &f);
+    const int m = gen_session_kv_place(g, s, pcache, f.kv, f.m, have, max, f.held);
+    free(f.kv);
     return m;
 }
 
@@ -714,6 +717,10 @@ static int sampling_writes_logits(const GenSession *g, int below_min) {
  * finds it when retried. */
 static void prompt_checkpoint(GenSession *g) {
     if (g->pcache->n != g->n_prompt) return;
+    /* shortcut: kv_held is the store's index at this job's read; a checkpoint
+     * evicted or removed since then is not rewritten by this request, only by
+     * the next one of the prompt. Re-ask the store here if that ever matters. */
+    if (g->kv_held >= 0 && !kvstore_worth(g->kvs, g->n_prompt, g->kv_held, KV_DISK_COLD)) return;
     (void)kvstore_put_state(g->kvs, g->pcache->key, g->s, g->pcache->tokens, g->n_prompt,
                             KV_DISK_COLD);
 }

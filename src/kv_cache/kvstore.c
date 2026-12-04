@@ -17,7 +17,8 @@
 /* Requests (the first byte):
  *   'P' cast: KvDiskCkpt * (the server owns it), written when it adds
  *       enough to what the store holds (worth_writing)
- *   'L' call: KvLoadReq, reply KvLoadRep
+ *   'L' call: KvLoadReq, reply KvLoadRep (the KV loaded, and the longest
+ *       prefix held, which the caller's next write is judged against)
  *   'C' call: KvLoadReq, reply the longest prefix held (an int); the
  *       shutdown pass's puts ask it first
  * Pointers travel in the messages: client and server share the process,
@@ -25,7 +26,7 @@
  * points at outlives its handling. */
 typedef struct { char kind; KvDiskCkpt *c; KvKey key; } KvPutMsg;
 typedef struct { char kind; uint64_t key; const int *tokens; int n, have, max; } KvLoadReq;
-typedef struct { int m; float *kv; } KvLoadRep;
+typedef struct { int m, held; float *kv; } KvLoadRep;
 
 static void ckpt_free(KvDiskCkpt *c) {
     if (!c) return;
@@ -194,9 +195,13 @@ static int on_call(void *state, const void *req, size_t sz, xtc_svr_call_t *call
         KvLoadReq r;
         memcpy(&r, req, sizeof(r));
         XTC_INJECTION_POINT("davros.kvstore.load");   /* tests: a slow store */
-        KvLoadRep rep = { r.have, NULL };
+        KvLoadRep rep = { r.have, 0, NULL };
         int id = -1, m = k->disk ? kv_disk_match_tokens(k->disk, r.key, r.tokens, r.n, r.max, &id) : 0;
         if (m > r.have && kv_disk_load(k->disk, id, m, &rep.kv, now_s()) == 0) rep.m = m;
+        /* After the load: a checkpoint it dropped (a bad checksum, a file gone)
+         * is not held, so this request's own checkpoint replaces it. */
+        int any = -1;
+        rep.held = k->disk ? kv_disk_match_tokens(k->disk, r.key, r.tokens, r.n, r.n, &any) : 0;
         if (k->disk) publish(k);
         events_publish(k);   /* a scan or a corrupt file's removal changes the index too */
         (void)xtc_svr_reply(call, &rep, sizeof(rep));
@@ -371,27 +376,28 @@ int kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *token
     return put_ckpt(k, pid, c, key, bytes);
 }
 
-int kvstore_fetch(KvStore *k, KvKey key, const int *tokens, int n, int have, int max, float **kv) {
+void kvstore_fetch(KvStore *k, KvFetch *f) {
     xtc_pid_t pid;
     uint64_t dk;
-    *kv = NULL;
-    if (!tokens || n <= have + 1 || kvstore_key(key, &dk) != 0 || !server(k, &pid)) return have;
-    KvLoadReq r = { 'L', dk, tokens, n, have, max };
+    f->kv = NULL;
+    f->m = f->have;
+    f->held = -1;
+    if (!f->tokens || f->n < 2 || kvstore_key(f->key, &dk) != 0 || !server(k, &pid)) return;
+    KvLoadReq r = { 'L', dk, f->tokens, f->n, f->have, f->max };
     void *rep = NULL;
     size_t sz = 0;
-    int m = have;
     if (xtc_svr_call(pid, &r, sizeof(r), &rep, &sz, -1) == XTC_OK && rep && sz == sizeof(KvLoadRep)) {
         KvLoadRep l;
         memcpy(&l, rep, sizeof(l));
-        if (l.kv && l.m > have) {
-            *kv = l.kv;
-            m = l.m;
+        f->held = l.held;
+        if (l.kv && l.m > f->have) {
+            f->kv = l.kv;
+            f->m = l.m;
         } else {
             free(l.kv);
         }
     }
     xtc_free(rep);
-    return m;
 }
 
 void kvstore_place(KvStore *k, RunState *s, const float *kv, int have, int m) {
@@ -404,12 +410,12 @@ void kvstore_place(KvStore *k, RunState *s, const float *kv, int have, int m) {
 }
 
 int kvstore_load(KvStore *k, KvKey key, RunState *s, const int *tokens, int n, int have, int max) {
-    if (!s || !s->key_cache) return have;
-    float *kv = NULL;
-    const int m = kvstore_fetch(k, key, tokens, n, have, max, &kv);
-    if (kv) kvstore_place(k, s, kv, have, m);
-    free(kv);
-    return m;
+    if (!s || !s->key_cache || n <= have + 1) return have;
+    KvFetch f = { key, tokens, n, have, max, NULL, have, -1 };
+    kvstore_fetch(k, &f);
+    if (f.kv) kvstore_place(k, s, f.kv, have, f.m);
+    free(f.kv);
+    return f.m;
 }
 
 int kvstore_events(KvStore *k, int block_size, KvPoolEventFn fn, void (*commit)(void *ud),

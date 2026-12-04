@@ -63,6 +63,7 @@ typedef struct {
     PromptStore *pstore;
     struct KvStore *kvs;           /* gp->kv_store where it applies (gen_session_start) */
     int kv_loaded;                 /* positions loaded from the disk store */
+    int kv_held;                   /* the store's longest prefix of the prompt, -1 unknown */
     int kv_saved;                  /* the prompt's checkpoint was offered */
     int cache_eligible;
 
@@ -113,11 +114,14 @@ int gen_session_start(GenSession *g, RunState *s, PrefixCache *pcache, PromptSto
  * checkpoint off its device thread (kvstore_fetch) and, once a slot holds
  * blocks for it, gen_session_kv_place copies positions [have, m) of the
  * fetched buffer kv (at most max positions) into s and pcache and returns
- * how many s now holds, have when it gave nothing. gen_session_start loads
- * a contiguous state itself, waiting for the read. */
+ * how many s now holds, have when it gave nothing. held is the read's
+ * longest prefix the store holds (-1 unknown): the prompt's checkpoint is
+ * not offered when it would add too little to it (kvstore_worth), which
+ * spares the device thread the copy. gen_session_start loads a contiguous
+ * state itself, waiting for the read. */
 int gen_session_kv_wants(const GenSession *g, const RunState *s, const PrefixCache *pcache);
 int gen_session_kv_place(GenSession *g, RunState *s, PrefixCache *pcache, const float *kv, int m,
-                         int have, int max);
+                         int have, int max, int held);
 
 /* 1 and the token/position to forward next, or 0 when the session is done. */
 int gen_session_input(const GenSession *g, int *token, int *pos);
