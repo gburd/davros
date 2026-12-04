@@ -24,9 +24,15 @@
  *     memory does) fails, and the 9-row run after it gives the CPU's
  *     embedding again.
  * Tolerances: 2e-4 relative for a file whose projections are all F32
- * (every device keeps them in f32), 1e-2 for the others, which a device
- * may run on f16 inputs (cooperative matrices, cuBLAS); scores ten times
- * that, absolute.
+ * (every device keeps them in f32), and for the others, which a device
+ * may run on f16 inputs (cooperative matrices, cuBLAS), three times what
+ * that rounding alone costs the most sensitive file tested: laya's
+ * typed-decisions F16 (28 layers, activations past 1000). On the CPU its
+ * F16 file and its F32 file give the same embedding bit for bit, and
+ * rounding every projection input to f16 moves the 9-row one by 6.8e-3
+ * (600 rows: 1.7e-4), so ENC_TOL_F16 is 2e-2. Measured devices: CUDA on
+ * f16 inputs 1.1e-2 from the CPU, Vulkan on f32 1.8e-5 (row 5-125).
+ * Scores take 2e-3 and 1e-1, absolute.
  * The CPU reference takes F32 activations everywhere, so the difference is
  * the GPU's own rounding: Q8_0 through tn_q8_0_f32_activations, and the
  * types whose CPU kernels quantize activations (Q4_K, Q6_K, Q5_0, ...)
@@ -63,7 +69,7 @@ const char *__asan_default_options(void);
 const char *__asan_default_options(void) { return "protect_shadow_gap=0"; }
 
 #define ENC_TOL_F32 2e-4
-#define ENC_TOL_F16 1e-2
+#define ENC_TOL_F16 2e-2
 
 static int stop_now(void *arg) { (void)arg; return 1; }
 
@@ -185,6 +191,7 @@ static void one_model(const DvBackendOps *ops, DvDevice *dv, const char *path, T
     printf("  %s: %d layers, dim %d, device %.1f MB\n", path, ew->n_layers, ew->dim,
            (double)ops->enc_memory(ge) / 1e6);
     const double tol = all_f32(ew) ? ENC_TOL_F32 : ENC_TOL_F16;
+    const double score_tol = all_f32(ew) ? 2e-3 : 1e-1;
     const EncDevice dev = { ops, ge };
     const EncRun cpu = { tp, NULL, NULL, NULL }, gpu = { tp, NULL, NULL, &dev };
     const int dim = ew->dim, max_n = ew->rope ? 600 : (ew->n_pos < 600 ? ew->n_pos : 600);
@@ -214,9 +221,9 @@ static void one_model(const DvBackendOps *ops, DvDevice *dv, const char *path, T
         double worst = 0;
         for (int q = 0; ok && q < 3; q++) worst = fmax(worst, fabs(rg[q * no] - rc[q * no]));
         snprintf(msg, sizeof(msg), "rank scores of a 3-sequence batch are the CPU's (max diff %.3g)", worst);
-        TEST_ASSERT(ok && worst < tol * 10, msg);
+        TEST_ASSERT(ok && worst < score_tol, msg);
         snprintf(msg, sizeof(msg), "a sequence alone scores as in the batch (%.3g)", ok ? fabs(r1[0] - rg[no]) : 1.0);
-        TEST_ASSERT(ok && fabs(r1[0] - rg[no]) < tol * 10, msg);
+        TEST_ASSERT(ok && fabs(r1[0] - rg[no]) < score_tol, msg);
     }
     if (ew->decision) {
         const int rows[3][2] = { { 1, 4 }, { 3, 60 }, { 0, 32 } };
@@ -231,7 +238,7 @@ static void one_model(const DvBackendOps *ops, DvDevice *dv, const char *path, T
         double worst = 0;
         for (int q = 0; ok && q < 3; q++) for (int i = 0; i < 2; i++) worst = fmax(worst, fabs(og[q][i] - oc[q][i]));
         snprintf(msg, sizeof(msg), "decision scores of a 3-question batch are the CPU's (max diff %.3g)", worst);
-        TEST_ASSERT(ok && worst < tol * 10, msg);
+        TEST_ASSERT(ok && worst < score_tol, msg);
     }
     /* Step 3: a stop at the first poll leaves the rows untouched. */
     {
