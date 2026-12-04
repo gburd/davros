@@ -36,6 +36,7 @@ n_pass=0
 n_fail=0
 pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
 fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
+skip() { echo "  [SKIP] $1"; }
 
 [ -x "$BIN" ] || { echo "FAIL: $BIN not found (run 'make release' first)" >&2; exit 1; }
 TMP=$(mktemp -d)
@@ -356,13 +357,19 @@ plain=$(steer second '') steered=$(steer second "$SV") prim=$(steer "$PS" "$SV")
             "primary '${prim:0:30}'"
 stop_server
 MODEL=$SAVE_MODEL
-start_server "${SERVE2[@]}" --control-vector-scaled "$TMP/cv_p.gguf:0" || exit 1
-s=$(steer second ',"steering":{"vector":"cv_p","scale":8}')
-p=$(steer "$P" ',"steering":{"vector":"cv_p","scale":8}')
-[ "$s" = "HTTP 400" ] && [ "${p#HTTP}" = "$p" ] \
-    && pass "a vector that fits only the primary: 400 on the served model, the primary steers" \
-    || fail "primary-only vector: served '$s' (want HTTP 400), primary '${p:0:40}'"
-stop_server
+# A vector of the primary's shape fits a served model of the same width and
+# depth too (SmolLM2 Q8_0 with SmolLM2 F16), so that pair cannot show it.
+if [ "$PD" = "$SD" ] && [ "$PL" = "$SL" ]; then
+    skip "a vector that fits only the primary: both models are $PD wide with $PL layers"
+else
+    start_server "${SERVE2[@]}" --control-vector-scaled "$TMP/cv_p.gguf:0" || exit 1
+    s=$(steer second ',"steering":{"vector":"cv_p","scale":8}')
+    p=$(steer "$P" ',"steering":{"vector":"cv_p","scale":8}')
+    [ "$s" = "HTTP 400" ] && [ "${p#HTTP}" = "$p" ] \
+        && pass "a vector that fits only the primary: 400 on the served model, the primary steers" \
+        || fail "primary-only vector: served '$s' (want HTTP 400), primary '${p:0:40}'"
+    stop_server
+fi
 
 start_server || exit 1
 p=$(run 1 '[["gpt-4o",1]]' | $PY -c 'import json,sys; print(list(json.load(sys.stdin).values())[0].split("::")[0])')
