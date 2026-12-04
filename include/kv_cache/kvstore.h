@@ -18,7 +18,9 @@
  *     the server frees it after the write;
  *   - kvstore_load: the K/V of the checkpoint sharing the longest token
  *     prefix, read in the server and copied into the caller's RunState by
- *     the caller (it owns the state).
+ *     the caller (it owns the state); in two halves, kvstore_fetch (on a
+ *     proc of the engine's, for the batch core) and kvstore_place (the
+ *     copy, on the device thread).
  * With no server running (no --kv-disk-dir, or between incarnations) the
  * calls do nothing and report a miss. On the app's drain the server stays
  * until the engine proc is gone, so the engine's shutdown checkpoints are
@@ -48,6 +50,10 @@ typedef struct KvStore {
     /* Bytes of checkpoints handed over and not yet written (kvstore_reserve). */
     atomic_llong    inflight;
     uint64_t        inflight_cap;   /* KVSTORE_INFLIGHT_CAP; tests may lower it */
+    /* Bytes of read buffers the batch core's jobs hold, from the read's
+     * start until the job starts or ends (kvstore_read_reserve). */
+    atomic_llong    reading;
+    uint64_t        read_cap;       /* KVSTORE_READ_CAP; tests may lower it */
     atomic_int      entries;
     atomic_llong    bytes, evictions, corrupt;
     /* --kv-events (ROADMAP 3.25): the checkpoints as KV block events,
@@ -68,6 +74,11 @@ typedef struct KvStore {
  * put is always taken when none waits. */
 #define KVSTORE_INFLIGHT_CAP ((uint64_t)1 << 30)
 
+/* Reads beyond this many bytes held wait for one to be freed (each holds
+ * its checkpoint's KV on the heap until its job takes a slot), except that
+ * one read is always taken when none is held. */
+#define KVSTORE_READ_CAP ((uint64_t)1 << 30)
+
 /* Before the app starts; dir NULL or "" leaves the store off (every call a
  * no-op). Returns 0. */
 int  kvstore_init(KvStore *k, const char *dir, uint64_t budget_bytes, const KvDiskModel *m,
@@ -86,6 +97,13 @@ void kvstore_prepare(KvStore *k, xtc_reg_t *reg);
  * calls both. */
 int  kvstore_reserve(KvStore *k, uint64_t bytes);
 void kvstore_release(KvStore *k, uint64_t bytes);
+
+/* The same for a read's buffer under read_cap, with no drop counted: a
+ * caller refused waits and asks again. kvstore_read_bytes is the most a
+ * kvstore_fetch of at most max positions returns. Any thread. */
+int      kvstore_read_reserve(KvStore *k, uint64_t bytes);
+void     kvstore_read_release(KvStore *k, uint64_t bytes);
+uint64_t kvstore_read_bytes(const KvStore *k, int max);
 
 /* The disk key of KV computed under key k (the adapter's file hash, the
  * cache_salt and the prefill device), in *out. Returns 0, or -1 when such KV must not be
@@ -108,8 +126,20 @@ int  kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *toke
 /* Loads, into s's positions [have, m), the checkpoint under key sharing
  * the longest prefix m of tokens[0..n) when m > have (at most max positions; s holds
  * positions [0, have) of tokens already). Returns m, or have when nothing
- * longer was loaded. */
+ * longer was loaded. Waits for the server's read: kvstore_fetch and
+ * kvstore_place are the same in two halves, for a caller that must not
+ * wait (the batch core's device thread). */
 int  kvstore_load(KvStore *k, KvKey key, RunState *s, const int *tokens, int n, int have, int max);
+
+/* The read half of kvstore_load: the checkpoint's positions [0, m) as one
+ * heap buffer of kv_disk_bytes_per_pos(&k->model) * m bytes in *kv (the
+ * caller frees it), m > have, or have with *kv NULL when nothing longer is
+ * held. Waits for the server: from a proc it parks only that proc. */
+int  kvstore_fetch(KvStore *k, KvKey key, const int *tokens, int n, int have, int max, float **kv);
+
+/* The copy half: positions [have, m) of a kvstore_fetch buffer into s, a
+ * memcpy per layer and head (kv_disk_scatter), counted as a load. */
+void kvstore_place(KvStore *k, RunState *s, const float *kv, int have, int m);
 
 /* Whether a checkpoint of n positions is worth a write (the server's rule,
  * for a caller that can skip the copy): it adds at least min_tokens

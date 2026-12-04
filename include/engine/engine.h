@@ -61,6 +61,7 @@ enum {
     ENGINE_MEM_PRESSURE,      /* libxtc PSI listener -> engine: drop the prompt-snapshot store (no reply) */
     ENGINE_FENCE_WAIT,        /* engine -> fence waiter: EngineFenceMsg (wait on fence) */
     ENGINE_FENCE_DONE,        /* fence waiter -> engine: EngineFenceMsg (fence done; rc) */
+    ENGINE_KV_LOADED,         /* checkpoint read -> engine: wake-up (reads in sh->kv_loaded) */
     ENGINE_QUEUED = 0x20,     /* engine -> request: EngineQueuedMsg */
     ENGINE_STARTED,           /* engine -> request: EngineJobMsg */
     ENGINE_PIECES,            /* engine/device -> request: kind byte, then NUL-separated pieces */
@@ -260,6 +261,9 @@ typedef struct EngineShared {
      * ENGINE_ADMIT message in the mailbox of an engine that was killed was
      * lost, and its request waited forever.) */
     atomic_uintptr_t          inbox;   /* EngineJob * (the -std=c99 build has no _Atomic(T *)) */
+    /* Checkpoint reads done (EngineFetch, engine.c), likewise: a read that
+     * finishes while the engine restarts reaches its successor. */
+    atomic_uintptr_t          kv_loaded;
 
     /* Published by the engine (read anywhere). pid: the engine's, kept for
      * readers without the registry (tests); a killed engine's stays here

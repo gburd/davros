@@ -2824,6 +2824,15 @@ static void test_stall_cb(const char *name, void *user) {
         (void)xtc_thrd_sleep_ns((int64_t)g_stall_ms * 1000000LL);
 }
 
+/* DAVROS_TEST_KV_LOAD_MS=N: the disk KV store's every read takes N ms more
+ * (the kvstore proc parks), as a slow disk would. For tests/e2e_kv_disk.sh. */
+static int g_kv_load_ms;
+
+static void test_kv_load_cb(const char *name, void *user) {
+    (void)name; (void)user;
+    (void)xtc_proc_sleep((int64_t)g_kv_load_ms * 1000000LL);
+}
+
 static void api_test_fault_arm_if_marked(const char *body) {
     if (g_fault_ctx && body && strstr(body, "@@davros-crash-engine@@"))
         atomic_store(&g_fault_armed, 1);
@@ -4727,6 +4736,12 @@ static void guard_main(void *arg) {
                xtc_inject_attach("davros.update.init", test_crash_cb, NULL) == XTC_OK) {
         DLOG_INFO("[API] DAVROS_TEST_FAULT=update: the update server crashes on every start");
     }
+    if (getenv("DAVROS_TEST_KV_LOAD_MS") && atoi(getenv("DAVROS_TEST_KV_LOAD_MS")) > 0 &&
+        xtc_inject_attach("davros.kvstore.load", test_kv_load_cb, NULL) == XTC_OK) {
+        g_kv_load_ms = atoi(getenv("DAVROS_TEST_KV_LOAD_MS"));
+        DLOG_INFO("[API] DAVROS_TEST_KV_LOAD_MS={}: every disk KV read takes that much longer",
+                  g_kv_load_ms);
+    }
 }
 
 /* Served models (--serve-model, --models-dir): every 5 s, or the
@@ -5207,6 +5222,9 @@ static void kv_store_setup(ApiContext *ctx) {
      * tests/e2e_kv_disk.sh. */
     const char *cap = getenv("DAVROS_TEST_KV_INFLIGHT_MB");
     if (cap && atoi(cap) > 0) ctx->kv_store.inflight_cap = (uint64_t)atoi(cap) << 20;
+    /* DAVROS_TEST_KV_READ_MB=N: likewise for the reads' buffers (read_cap). */
+    const char *rcap = getenv("DAVROS_TEST_KV_READ_MB");
+    if (rcap && atoi(rcap) > 0) ctx->kv_store.read_cap = (uint64_t)atoi(rcap) << 20;
     ctx->prompt_store.spill = kvstore_enabled(&ctx->kv_store) ? &ctx->kv_store : NULL;
 }
 

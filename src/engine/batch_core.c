@@ -16,6 +16,7 @@
 #include "speculative/spec_scratch.h"
 #include "core/run_state.h"
 #include "kv_cache/kv_pool.h"
+#include "kv_cache/kvstore.h"
 #include "kv_cache/kv_quant_ops.h"
 #include "kv_cache/kv_strategy.h"
 #include "runtime/tail_kinds.h"
@@ -149,6 +150,9 @@ struct BatchCore {
      * and the FIFO batch_core_take_done serves from (engine only). */
     atomic_uintptr_t done;
     BatchCoreJob *done_head;
+    /* Left for a checkpoint read (BatchCoreFetch): a lock-free LIFO for the
+     * engine (batch_core_take_fetch). */
+    atomic_uintptr_t fetching;
     atomic_int n_active;
     atomic_int n_waiting;                  /* added, not started or finished yet */
     /* The group whose step is in flight on each part (begun, not yet
@@ -469,25 +473,28 @@ static int slot_grow(BatchCore *bc, Slot *sl, int n_pos) {
     return sl->n_blocks * bs;
 }
 
-/* Paged, a new job with use_cache: when the disk KV store holds more of
- * its prompt than the block cache gave (`matched` positions), the slot
- * takes blocks for that much (as many as are free), the checkpoint's rows
- * are copied in after the cached ones, and the slot's prefix record says
- * so (gen_session_kv_load). Returns the positions the slot now holds; the
- * blocks it took and did not fill go back. Runs on the boundary thread and
- * blocks it for the read: shortcut: the other slots' next step waits for
- * it; upgrade by fetching from the engine proc before the job is added.
- * The write side does the same: a cold prompt's checkpoint
- * (kvstore_put_state from gen_session_consume) copies the prompt's KV and
- * asks the store what it holds on this thread too. */
+/* Paged, a new job back from its checkpoint read (fetch_leaves): when the
+ * read holds more of its prompt than the block cache gave (`matched`
+ * positions), the slot takes blocks for that much (as many as are free),
+ * the checkpoint's rows are copied in after the cached ones, and the
+ * slot's prefix record says so (gen_session_kv_place). Returns the
+ * positions the slot now holds; the blocks it took and did not fill go
+ * back. A copy on the boundary thread: the read ran off it. Frees the
+ * read. */
 static int slot_load_disk(BatchCore *bc, Slot *sl, BatchCoreJob *job, int matched) {
-    if (!job->gp || !job->gp->kv_store) return matched;
+    BatchCoreFetch *f = job->fetch;
+    job->fetch = NULL;
+    if (!f->kv || f->m <= matched) {
+        batch_core_fetch_free(f);
+        return matched;
+    }
     int n_known;
     (void)gen_session_known_tokens(&job->g, &n_known);
     const int bs = bc->pool.block_size;
     int have_blocks = sl->n_blocks;
     int room = slot_grow(bc, sl, n_known - 1);
-    int m = gen_session_kv_load(&job->g, sl->s, sl->pc, matched, room);
+    int m = gen_session_kv_place(&job->g, sl->s, sl->pc, f->kv, f->m, matched, room);
+    batch_core_fetch_free(f);
     if (dev_align(bc, m) < m) {   /* a prefill device: up to a chunk boundary (dev_chunk) */
         m = dev_align(bc, m);
         prefix_cache_truncate(sl->pc, m);
@@ -496,6 +503,65 @@ static int slot_load_disk(BatchCore *bc, Slot *sl, BatchCoreJob *job, int matche
     if (keep < have_blocks) keep = have_blocks;
     while (sl->n_blocks > keep) (void)kv_pool_unref(&bc->pool, sl->table[--sl->n_blocks]);
     return m;
+}
+
+/* Paged: the positions of job's prompt the block cache holds now (the
+ * chain slot_match_blocks would take for a job that has not started),
+ * without taking them. */
+static int cached_prefix(const BatchCore *bc, const BatchCoreJob *job) {
+    const int bs = bc->pool.block_size, max = dev_align(bc, job->g.n_prompt - 1) / bs;
+    const int *tok = job->g.prompt_tokens;
+    const KvKey key = gen_params_kv_key(job->gp);
+    uint64_t h = 0;
+    int b = -1, i = 0;
+    for (; i < max; i++) {
+        h = kv_pool_hash(h, tok + (size_t)i * bs, bs, key);
+        b = kv_pool_lookup(&bc->pool, b, h, tok + (size_t)i * bs, key);
+        if (b < 0) break;
+    }
+    return i * bs;
+}
+
+/* Paged, a job just prepared: when the disk KV store may hold more of its
+ * prompt than the block cache does, the job leaves the core for the read
+ * (batch_core_take_fetch), so the boundary never waits for the store, and
+ * comes back with it (batch_core_readd). Returns 1 when it left; without
+ * memory for the read it stays and starts without a load. */
+static int fetch_leaves(BatchCore *bc, BatchCoreJob *j) {
+    if (!bc->paged || !job_cache(bc, j)) return 0;
+    const int max = gen_session_kv_wants(&j->g, bc->slots[0].s, bc->slots[0].pc);
+    const int have = max > 0 ? cached_prefix(bc, j) : 0;
+    if (have >= max) return 0;   /* the cache holds all a load could give */
+    const int n = j->g.n_prompt;
+    BatchCoreFetch *f = (BatchCoreFetch *)calloc(1, sizeof(*f));
+    int *tok = (int *)malloc((size_t)n * sizeof(int));
+    if (!f || !tok) {
+        free(f);
+        free(tok);
+        return 0;
+    }
+    /* The read's own copy: a restart ends the session while it runs. */
+    memcpy(tok, j->g.prompt_tokens, (size_t)n * sizeof(int));
+    f->store = j->gp->kv_store;
+    f->key = gen_params_kv_key(j->gp);
+    f->tokens = tok;
+    f->n = n;
+    f->have = have;
+    f->max = max;
+    j->fetch = f;
+    atomic_fetch_sub(&bc->n_waiting, 1);
+    uintptr_t head = atomic_load(&bc->fetching);
+    do j->next = (BatchCoreJob *)head;
+    while (!atomic_compare_exchange_weak(&bc->fetching, &head, (uintptr_t)j));
+    return 1;
+}
+
+/* A job that was prepared and never started ends: its session and its
+ * read go. */
+static void end_unstarted(BatchCoreJob *j) {
+    if (j->prepared) gen_session_end(&j->g);
+    batch_core_fetch_free(j->fetch);
+    j->fetch = NULL;
 }
 
 /* KV positions all slots would reserve if job started on slot idx. */
@@ -623,7 +689,7 @@ static void start_job(BatchCore *bc, int idx, BatchCoreJob *job) {
     const int uc = job_cache(bc, job);
     if (!uc) prefix_cache_reset(sl->pc);   /* KV is about to be overwritten */
     int matched = bc->paged && uc ? slot_match_blocks(bc, sl, job) : 0;
-    if (bc->paged && uc && !job->g.started) matched = slot_load_disk(bc, sl, job, matched);
+    if (job->fetch) matched = slot_load_disk(bc, sl, job, matched);   /* paged, use_cache, new */
     sl->canon = matched;
     if (job->g.started) {   /* preempted: recompute what the cache does not hold */
         gen_session_rebind(&job->g, sl->s, uc ? sl->pc : NULL, matched);
@@ -765,18 +831,22 @@ static void admit(BatchCore *bc) {
             if (!bc->pend_head) bc->pend_tail = NULL;
             j->next = NULL;
             if (atomic_load(j->abort)) {          /* gone before it started */
+                end_unstarted(j);
                 if (j->gp && j->gp->stats) j->gp->stats->finish_reason = GEN_FINISH_CANCELLED;
                 atomic_fetch_sub(&bc->n_waiting, 1);
                 push_done(bc, j);
                 continue;
             }
-            j->prepared = 1;
-            if (gen_session_prepare(&j->g, bc->cfg, bc->w, bc->mc, bc->tok, bc->tp,
-                                    j->prompt, j->gp, job_piece, j) != 0) {
-                gen_session_end(&j->g);
-                atomic_fetch_sub(&bc->n_waiting, 1);
-                push_done(bc, j);
-                continue;
+            if (!j->fetched) {   /* one back from its read is prepared already */
+                j->prepared = 1;
+                if (gen_session_prepare(&j->g, bc->cfg, bc->w, bc->mc, bc->tok, bc->tp,
+                                        j->prompt, j->gp, job_piece, j) != 0) {
+                    gen_session_end(&j->g);
+                    atomic_fetch_sub(&bc->n_waiting, 1);
+                    push_done(bc, j);
+                    continue;
+                }
+                if (fetch_leaves(bc, j)) continue;
             }
             bc->staged = j;
         }
@@ -1659,7 +1729,7 @@ static int boundary(BatchCore *bc, int gi) {
     if (bc->staged && atomic_load(bc->staged->abort)) {   /* prepared but never started */
         BatchCoreJob *j = bc->staged;
         bc->staged = NULL;
-        gen_session_end(&j->g);
+        end_unstarted(j);
         if (j->gp && j->gp->stats) j->gp->stats->finish_reason = GEN_FINISH_CANCELLED;
         atomic_fetch_sub(&bc->n_waiting, 1);
         push_done(bc, j);
@@ -1808,11 +1878,58 @@ int batch_core_drafts(const BatchCore *bc) { return bc && bc->opt.draft_cfg != N
 
 void batch_core_add(BatchCore *bc, BatchCoreJob *job) {
     job->prepared = 0;
+    job->fetched = 0;
+    job->fetch = NULL;
     atomic_store(&job->group, -1);
     if (job->gp && job->gp->stats) {
         memset(job->gp->stats, 0, sizeof(*job->gp->stats));
         job->gp->stats->finish_reason = GEN_FINISH_CANCELLED;  /* until the session reports */
     }
+    atomic_fetch_add(&bc->n_waiting, 1);
+    uintptr_t head = atomic_load(&bc->inbox);
+    do job->next = (BatchCoreJob *)head;
+    while (!atomic_compare_exchange_weak(&bc->inbox, &head, (uintptr_t)job));
+}
+
+BatchCoreJob *batch_core_take_fetch(BatchCore *bc) {
+    BatchCoreJob *lifo = (BatchCoreJob *)atomic_exchange(&bc->fetching, (uintptr_t)0), *fifo = NULL;
+    while (lifo) {
+        BatchCoreJob *nx = lifo->next;
+        lifo->next = fifo;
+        fifo = lifo;
+        lifo = nx;
+    }
+    return fifo;
+}
+
+void batch_core_fetch(BatchCoreFetch *f) {
+    f->m = kvstore_fetch(f->store, f->key, f->tokens, f->n, f->have, f->max, &f->kv);
+    /* The buffer's size is known now: a miss holds nothing. */
+    const uint64_t holds = f->kv ? kvstore_read_bytes(f->store, f->m) : 0;
+    if (f->charge > holds) {
+        kvstore_read_release(f->store, f->charge - holds);
+        f->charge = holds;
+    }
+}
+
+int batch_core_fetch_reserve(BatchCoreFetch *f) {
+    const uint64_t bytes = kvstore_read_bytes(f->store, f->max);
+    if (kvstore_read_reserve(f->store, bytes) != 0) return -1;
+    f->charge = bytes;
+    return 0;
+}
+
+void batch_core_fetch_free(BatchCoreFetch *f) {
+    if (!f) return;
+    if (f->charge) kvstore_read_release(f->store, f->charge);
+    free(f->tokens);
+    free(f->kv);
+    free(f);
+}
+
+void batch_core_readd(BatchCore *bc, BatchCoreJob *job, BatchCoreFetch *f) {
+    job->fetch = f;
+    job->fetched = 1;   /* prepared already; it does not leave again */
     atomic_fetch_add(&bc->n_waiting, 1);
     uintptr_t head = atomic_load(&bc->inbox);
     do job->next = (BatchCoreJob *)head;
@@ -1900,13 +2017,24 @@ int batch_core_device_lost(const BatchCore *bc) {
 
 void batch_core_reset(BatchCore *bc) {
     if (!bc) return;
-    /* Pending jobs were never prepared; the staged one and the active ones
-     * hold sessions. A session ended here would snapshot into the prompt
+    /* Pending jobs were never prepared, except those back from their
+     * checkpoint reads (and those still out: the engine's, but their
+     * sessions are the core's); the staged one and the active ones hold
+     * sessions. A session ended here would snapshot into the prompt
      * store, so drop the store link first: the caches are being discarded. */
+    BatchCoreJob *lists[3] = { (BatchCoreJob *)atomic_exchange(&bc->inbox, (uintptr_t)0),
+                               bc->pend_head, batch_core_take_fetch(bc) };
+    for (int l = 0; l < 3; l++) {
+        for (BatchCoreJob *j = lists[l]; j; j = j->next) {
+            j->g.pstore = NULL;
+            j->g.kvs = NULL;
+            end_unstarted(j);
+        }
+    }
     if (bc->staged) {
         bc->staged->g.pstore = NULL;
         bc->staged->g.kvs = NULL;
-        gen_session_end(&bc->staged->g);
+        end_unstarted(bc->staged);
         bc->staged = NULL;
     }
     for (BatchCoreJob *j = bc->pre_head; j; j = j->next) {   /* preempted: sessions open */

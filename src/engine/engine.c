@@ -50,6 +50,7 @@
 #define DST_BUG_PRIORITY_IGNORED  11   /* queue_push appends at the tail whatever the priority */
 #define DST_BUG_TWO_GROUPS        12   /* kick_device tries groups 0 and 1 only (N groups, 5.6) */
 #define DST_BUG_PROGRESS_IGNORED  13   /* the hang watchdog times an exclusive job from submit */
+#define DST_BUG_LOAD_DROPPED      15   /* a checkpoint read is dropped: its job never re-added */
 
 /* Decision sites (ROADMAP Stage 2.6, 2026-11-11). Each is an xtc_inject
  * point (tests attach a callback: a fault, a delay, a kill of this proc) and
@@ -151,6 +152,14 @@ typedef struct EngineState {
      * file-scope array, because every engine of --engines N has its own
      * cpu0. */
     CoreSubmit    core_submit[ENGINE_MAX_DEVICES];
+    /* Batched jobs out for their checkpoint reads (batch_core_take_fetch),
+     * linked by qnext, and the reads not yet delivered (fetch_main); the
+     * shutdown waits for the reads. */
+    EngineJob    *fetching;
+    int           fetches_out;
+    /* Jobs whose reads wait for room under the store's read_cap
+     * (start_fetches), oldest first, linked by qnext. */
+    EngineJob    *fetch_wait, *fetch_wait_tail;
 } Engine;
 
 /* A device job's tag: a sequence number and the device it ran on, so a
@@ -852,6 +861,125 @@ static EngineJob *job_of_core(BatchCoreJob *cj) {
     return (EngineJob *)((char *)cj - offsetof(EngineJob, core));
 }
 
+/* ── Checkpoint reads (ROADMAP 3.15) ──────────────────────────────────── */
+
+/* A batched job's checkpoint read (batch_core_take_fetch), on a proc of its
+ * own (fetch_main), so neither a device thread nor the engine waits for
+ * the store. The job waits on e->fetching meanwhile. The finished read
+ * comes back through sh->kv_loaded, a lock-free stack that outlives an
+ * engine incarnation, and the engine adds the job back to the core with
+ * it (drain_loaded). */
+typedef struct EngineFetch {
+    EngineShared       *sh;
+    BatchCoreFetch     *f;
+    struct EngineFetch *next;
+} EngineFetch;
+
+static void fetch_main(void *arg) {
+    EngineFetch *ef = (EngineFetch *)arg;
+    EngineShared *sh = ef->sh;
+    batch_core_fetch(ef->f);
+    uintptr_t head = atomic_load(&sh->kv_loaded);
+    do ef->next = (EngineFetch *)head;
+    while (!atomic_compare_exchange_weak(&sh->kv_loaded, &head, (uintptr_t)ef));
+    /* As engine_admit's wake: an idle engine reads the stack only when a
+     * message comes, and a restarted one reads it when it starts. */
+    uint8_t wake = ENGINE_KV_LOADED;
+    (void)xtc_send_wait(engine_lookup(sh), &wake, 1, ENGINE_ADMIT_WAIT_NS);
+}
+
+/* Starts the read of job j, charged against the store's read_cap. A job
+ * whose read cannot start goes back without it and computes its whole
+ * prompt.
+ * shortcut: the read's proc is not monitored, so one that faulted would
+ * leave its job waiting and its charge held; monitor it if the read ever
+ * does more than the store call and a list push. */
+static void start_fetch(Engine *e, EngineJob *j) {
+    EngineShared *sh = e->sh;
+    EngineFetch *ef = (EngineFetch *)calloc(1, sizeof(*ef));
+    xtc_proc_opts_t po = XTC_PROC_OPTS_INIT;
+    po.name = "kv-load";
+    po.sched_class = sh->sched_class;
+    if (ef) {
+        ef->sh = sh;
+        ef->f = j->core.fetch;
+    }
+    xtc_pid_t pid;
+    if (ef && sh->loop && xtc_proc_spawn(sh->loop, fetch_main, ef, &po, &pid) == XTC_OK) {
+        j->qnext = e->fetching;   /* qnext is free: the job is not queued */
+        e->fetching = j;
+        e->fetches_out++;
+        return;
+    }
+    free(ef);
+    batch_core_fetch_free(j->core.fetch);
+    batch_core_readd(sh->core, &j->core, NULL);
+}
+
+/* Takes the jobs the core sent out for their checkpoint reads into
+ * e->fetch_wait and starts the oldest ones' reads while their buffers fit
+ * under the store's read_cap (batch_core_fetch_reserve): each read's
+ * buffer lives until its job takes a slot, so a burst of loads would
+ * otherwise hold one per --parallel slot at once (review w8-batch2-3 F3).
+ * The rest wait, in order, for a charged read to be freed; the engine
+ * tries again every iteration while any wait (engine_main). */
+static void start_fetches(Engine *e) {
+    EngineShared *sh = e->sh;
+    CRIT_BEGIN();
+    for (BatchCoreJob *cj = batch_core_take_fetch(sh->core), *nx; cj; cj = nx) {
+        nx = cj->next;
+        cj->next = NULL;
+        EngineJob *j = job_of_core(cj);
+        j->qnext = NULL;
+        if (e->fetch_wait_tail) e->fetch_wait_tail->qnext = j; else e->fetch_wait = j;
+        e->fetch_wait_tail = j;
+    }
+    /* A job whose client went needs no read: it goes back now, and the
+     * core ends it at admission. */
+    for (EngineJob **link = &e->fetch_wait, *prev = NULL; *link; ) {
+        EngineJob *j = *link;
+        if (!atomic_load(j->core.abort)) { prev = j; link = &j->qnext; continue; }
+        *link = j->qnext;
+        if (e->fetch_wait_tail == j) e->fetch_wait_tail = prev;
+        j->qnext = NULL;
+        batch_core_fetch_free(j->core.fetch);
+        batch_core_readd(sh->core, &j->core, NULL);
+    }
+    while (e->fetch_wait && batch_core_fetch_reserve(e->fetch_wait->core.fetch) == 0) {
+        EngineJob *j = e->fetch_wait;
+        e->fetch_wait = j->qnext;
+        if (!e->fetch_wait) e->fetch_wait_tail = NULL;
+        j->qnext = NULL;
+        start_fetch(e, j);
+    }
+    CRIT_END();
+}
+
+/* Adds each job whose read came back to the core with it. A read whose job
+ * is not waiting for it any more (an engine restart failed the job) is
+ * freed. */
+static void drain_loaded(Engine *e) {
+    EngineShared *sh = e->sh;
+    CRIT_BEGIN();
+    EngineFetch *ef = (EngineFetch *)atomic_exchange(&sh->kv_loaded, (uintptr_t)0);
+    while (ef) {
+        EngineFetch *nx = ef->next;
+        EngineJob **link = &e->fetching;
+        while (*link && (*link)->core.fetch != ef->f) link = &(*link)->qnext;
+        EngineJob *j = *link;
+        if (j) {
+            *link = j->qnext;
+            j->qnext = NULL;
+        }
+        e->fetches_out--;
+        if (j && !DAVROS_DST_BUG(DST_BUG_LOAD_DROPPED)) batch_core_readd(sh->core, &j->core, ef->f);
+        else batch_core_fetch_free(ef->f);
+        free(ef);
+        ef = nx;
+    }
+    CRIT_END();
+}
+
 /* Moves a batched job's new pieces to its send buffer and sends them;
  * cancels a job whose client is not reading. */
 static void flush_job_pieces(EngineJob *j) {
@@ -900,6 +1028,7 @@ static void collect_core(Engine *e, int g) {
         if (rows > 0) xtc_hist_record_value(davros_stats.step_rows, rows);
     }
     flush_core_pieces(e);
+    start_fetches(e);   /* jobs the boundary sent out for their checkpoints */
     if (sh->on_kv_events && device_quiet(e)) sh->on_kv_events(sh);   /* the pool is not stepping */
     for (;;) {
         CRIT_BEGIN();
@@ -1238,6 +1367,8 @@ static void handle(Engine *e, void *msg, size_t sz) {
          * the device is idle: now, or after the current step. */
         e->pressure = 1;
         break;
+    case ENGINE_KV_LOADED:
+        break;   /* a wake-up: the reads are in sh->kv_loaded, drained every iteration */
     default:
         break;
     }
@@ -1427,6 +1558,24 @@ static void finish_recovery(Engine *e) {
     CRIT_BEGIN();
     e->core_pending = NULL;
     e->core_jobs = 0;
+    /* Jobs out for their checkpoint reads go back without them, so the
+     * reset ends their sessions; each read is freed when it comes back
+     * (drain_loaded finds no job for it). */
+    while (e->fetching) {
+        EngineJob *j = e->fetching;
+        e->fetching = j->qnext;
+        j->qnext = NULL;
+        batch_core_readd(sh->core, &j->core, NULL);
+    }
+    /* Those whose reads never started: their reads go here. */
+    while (e->fetch_wait) {
+        EngineJob *j = e->fetch_wait;
+        e->fetch_wait = j->qnext;
+        j->qnext = NULL;
+        batch_core_fetch_free(j->core.fetch);
+        batch_core_readd(sh->core, &j->core, NULL);
+    }
+    e->fetch_wait_tail = NULL;
     batch_core_reset(sh->core);    /* ends every session, empties the slots */
     if (sh->on_kv_events) sh->on_kv_events(sh);
     CRIT_END();
@@ -1616,7 +1765,10 @@ void engine_main(void *arg) {
     publish(e);
     for (;;) {
         drain_inbox(e);
-        if (e->shutdown && !e->jobs && !e->admitting && device_quiet(e) && !atomic_load(&sh->inbox)) {
+        drain_loaded(e);
+        if (e->fetch_wait && !e->recovering) start_fetches(e);   /* a charged read was freed? */
+        if (e->shutdown && !e->jobs && !e->admitting && device_quiet(e) &&
+            !atomic_load(&sh->inbox) && !e->fetches_out) {
             if (sh->on_drained) sh->on_drained(sh);
             break;
         }
@@ -1640,6 +1792,10 @@ void engine_main(void *arg) {
         }
         if (e->room_retry && (timeout < 0 || timeout > 1000000LL)) timeout = 1000000LL;
         if (e->grant_skipped && (timeout < 0 || timeout > 1000000LL)) timeout = 1000000LL;
+        /* Reads waiting for room: with --engines N the store's read_cap is
+         * shared, and another engine's core frees a charge without telling
+         * this one. */
+        if (e->fetch_wait && (timeout < 0 || timeout > 1000000LL)) timeout = 1000000LL;
         /* 2026-11-11 (tests/dst, libxtc's proc.mbox.spurious_full buggify): a
          * refused submit was retried only when the next message arrived, so a
          * granted job with nothing else in flight waited forever. */
@@ -1662,6 +1818,7 @@ void engine_main(void *arg) {
             e->cur_msg = NULL;
             xtc_free(msg);
             drain_inbox(e);   /* an ENGINE_ADMIT wake-up: admit before the next wait */
+            drain_loaded(e);
         }
         if (e->recovering && dev_idle(sh)) finish_recovery(e);
         check_hang(e);

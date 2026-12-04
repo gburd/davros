@@ -333,27 +333,56 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
     return 0;
 }
 
-/* 1 when the disk store applies to a session on s with pcache: the
- * generic F32 KV (what a checkpoint holds), all layers local. */
-static int kv_disk_applies(const GenSession *g, const RunState *s, const PrefixCache *pcache) {
+/* 1 when the disk store applies to a session on states like s with pcache:
+ * the generic F32 KV (what a checkpoint holds), all layers local. */
+static int kv_disk_fits(const GenSession *g, const RunState *s, const PrefixCache *pcache) {
     return g->gp->kv_store && pcache && pcache->tokens && s && s->key_cache &&
            s->kv_type == KV_TYPE_F32 && prompt_store_supported(g->mc) && !moe_is_recurrent(g->mc) &&
-           s->current_pos == 0 && !dist_plan_active();
+           !dist_plan_active();
 }
 
-int gen_session_kv_load(GenSession *g, RunState *s, PrefixCache *pcache, int have, int max) {
-    if (g->started || g->n_prompt < 2 || !kv_disk_applies(g, s, pcache)) return have;
-    /* The last prompt token is always computed (its logits seed the first
-     * sample), and positions must fit the state and its prefix record. */
+/* ... and to this session on s itself, a fresh conversation. */
+static int kv_disk_applies(const GenSession *g, const RunState *s, const PrefixCache *pcache) {
+    return kv_disk_fits(g, s, pcache) && s->current_pos == 0;
+}
+
+/* The most positions a load into s and pcache may give: the last prompt
+ * token is always computed (its logits seed the first sample), and
+ * positions must fit the state and its prefix record. */
+static int kv_load_max(const GenSession *g, const RunState *s, const PrefixCache *pcache, int max) {
     if (max > g->n_prompt - 1) max = g->n_prompt - 1;
     if (max > s->max_seq_len) max = s->max_seq_len;
     if (max > pcache->capacity) max = pcache->capacity;
-    int m = kvstore_load(g->gp->kv_store, gen_params_kv_key(g->gp), s, g->prompt_tokens, g->n_prompt,
-                         have, max);
+    return max;
+}
+
+int gen_session_kv_wants(const GenSession *g, const RunState *s, const PrefixCache *pcache) {
+    if (g->started || g->n_prompt < 2 || !kv_disk_fits(g, s, pcache)) return 0;
+    return kv_load_max(g, s, pcache, s->max_seq_len);
+}
+
+int gen_session_kv_place(GenSession *g, RunState *s, PrefixCache *pcache, const float *kv, int m,
+                         int have, int max) {
+    if (g->started || g->n_prompt < 2 || !kv || !kv_disk_applies(g, s, pcache)) return have;
+    max = kv_load_max(g, s, pcache, max);
+    if (m > max) m = max;
     if (m <= have) return have;
+    kvstore_place(g->gp->kv_store, s, kv, have, m);
     prefix_cache_reset(pcache);
     for (int p = 0; p < m; p++) prefix_cache_set(pcache, p, g->prompt_tokens[p]);
     g->kv_loaded = m;
+    return m;
+}
+
+/* gen_session_start's load for a contiguous state: the read waits here. */
+static int kv_load(GenSession *g, RunState *s, PrefixCache *pcache, int have, int max) {
+    if (g->started || g->n_prompt < 2 || !kv_disk_applies(g, s, pcache)) return have;
+    max = kv_load_max(g, s, pcache, max);
+    float *kv = NULL;
+    const int got = kvstore_fetch(g->gp->kv_store, gen_params_kv_key(g->gp), g->prompt_tokens,
+                                  g->n_prompt, have, max, &kv);
+    const int m = gen_session_kv_place(g, s, pcache, kv, got, have, max);
+    free(kv);
     return m;
 }
 
@@ -403,7 +432,7 @@ int gen_session_start(GenSession *g, RunState *s, PrefixCache *pcache, PromptSto
                 lcp = prompt_store_restore(g->pstore, cfg, s, g->pcache, g->prompt_tokens, n_prompt, lcp);
             /* ROADMAP 3.15: and a disk checkpoint more than either. A paged
              * state's caller loads before start, into blocks it holds. */
-            if (g->kvs && !s->kv_table) lcp = gen_session_kv_load(g, s, g->pcache, lcp, s->max_seq_len);
+            if (g->kvs && !s->kv_table) lcp = kv_load(g, s, g->pcache, lcp, s->max_seq_len);
             start_step = lcp < n_prompt - 1 ? lcp : n_prompt - 1;
             prefix_cache_truncate(g->pcache, start_step);
         } else {

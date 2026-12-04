@@ -87,6 +87,13 @@ atomic_int fake_core_violations, fake_core_early_fences;
 long long fake_core_fences;   /* GPU stages left in flight */
 int fake_core_fence_on;       /* this run's GPU stages fence */
 int fake_core_wait_fn;        /* ... through a module's wait, not an fd */
+int fake_core_loads;          /* this run's jobs of odd length leave for a checkpoint read */
+long long fake_core_fetches;  /* jobs that left for one */
+/* Reads charged at once (batch_core_fetch_reserve), at most FAKE_READ_CAP,
+ * so a burst of them waits in the engine for room; and the refusals. */
+#define FAKE_READ_CAP 2
+static atomic_int fake_core_reads;
+long long fake_core_read_waits;
 long long fake_core_wait_slices;   /* calls of that wait that said "not yet" */
 /* The engine's device workers, set by tests/dst/engine.c for each run. */
 
@@ -119,7 +126,7 @@ struct BatchCore {
     /* The group whose stage holds part p: begun, not yet collected (the
      * last part's stage while its fence is out), -1 none. */
     int              holder[FAKE_MAX_PARTS];
-    atomic_uintptr_t inbox, done;
+    atomic_uintptr_t inbox, done, fetching;
     BatchCoreJob    *pend_head, *pend_tail, *done_head;
     atomic_int       n_waiting, n_active;
     int              pool, pool_free;  /* blocks; pool 0: no paged KV */
@@ -145,6 +152,7 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w, Run
     (void)cfg; (void)w; (void)slot0; (void)slot0_cache; (void)pstore; (void)mc; (void)tok; (void)tp;
     BatchCore *bc = (BatchCore *)calloc(1, sizeof(*bc));
     if (!bc) return NULL;
+    atomic_store(&fake_core_reads, 0);   /* a run's reads end with it */
     bc->n_slots = opt && opt->n_slots > 0 && opt->n_slots <= FAKE_SLOTS ? opt->n_slots : FAKE_SLOTS;
     bc->pool = bc->pool_free = opt && opt->kv_budget_tokens > 0 ? (int)opt->kv_budget_tokens : 0;
     bc->reserve = opt && opt->admission == BATCH_CORE_ADMIT_RESERVE &&
@@ -263,6 +271,45 @@ void batch_core_add(BatchCore *bc, BatchCoreJob *job) {
     push(&bc->inbox, job);
 }
 
+BatchCoreJob *batch_core_take_fetch(BatchCore *bc) {
+    BatchCoreJob *lifo = (BatchCoreJob *)atomic_exchange(&bc->fetching, (uintptr_t)0), *fifo = NULL;
+    while (lifo) { BatchCoreJob *nx = lifo->next; lifo->next = fifo; fifo = lifo; lifo = nx; }
+    return fifo;
+}
+
+/* The stub read: a seeded 1-20 ms of virtual time, as a store's disk read
+ * parks its caller's proc, and nothing found. */
+void batch_core_fetch(BatchCoreFetch *f) {
+    (void)xtc_proc_sleep((int64_t)(1 + xtc_sim_rand(20)) * MS);
+    f->kv = NULL;
+    f->m = 0;
+}
+
+void batch_core_fetch_free(BatchCoreFetch *f) {
+    if (f && f->charge) atomic_fetch_sub(&fake_core_reads, 1);
+    free(f);
+}
+
+/* As the real one, in reads rather than bytes: the charge lives until the
+ * read is freed (batch_core_readd here, the slot's copy in the real core). */
+int batch_core_fetch_reserve(BatchCoreFetch *f) {
+    if (atomic_fetch_add(&fake_core_reads, 1) >= FAKE_READ_CAP) {
+        atomic_fetch_sub(&fake_core_reads, 1);
+        fake_core_read_waits++;
+        return -1;
+    }
+    f->charge = 1;
+    return 0;
+}
+
+void batch_core_readd(BatchCore *bc, BatchCoreJob *job, BatchCoreFetch *f) {
+    batch_core_fetch_free(f);   /* nothing to copy: no model */
+    job->fetch = NULL;
+    job->fetched = 1;
+    atomic_fetch_add(&bc->n_waiting, 1);
+    push(&bc->inbox, job);
+}
+
 /* One piece into the job's buffer, as batch_core.c job_piece does. */
 static void emit(BatchCoreJob *j) {
     if (j->out_len + 3 > j->out_cap) {
@@ -306,6 +353,29 @@ static int admit_fits(const BatchCore *bc, const BatchCoreJob *j, int need) {
     return blocks_at_end(j) + spoken <= bc->pool_free;
 }
 
+/* In the runs with reads (fake_core_loads), every new job of odd length
+ * waiting to start leaves for its checkpoint read, as the real core's
+ * fetch_leaves sends a job the disk store may hold more of, and comes
+ * back through batch_core_readd. Without memory for the read it stays. */
+static void send_fetches(BatchCore *bc) {
+    BatchCoreJob **link = &bc->pend_head, *prev = NULL;
+    while (fake_core_loads && *link) {
+        BatchCoreJob *j = *link;
+        int leaves = !j->fetched && j->prepared != 2 && j->gp && (j->gp->max_tokens & 1);
+        if (leaves) j->fetch = (BatchCoreFetch *)calloc(1, sizeof(*j->fetch));
+        if (!leaves || !j->fetch) {
+            prev = j;
+            link = &j->next;
+            continue;
+        }
+        *link = j->next;
+        if (bc->pend_tail == j) bc->pend_tail = prev;
+        fake_core_fetches++;
+        atomic_fetch_sub(&bc->n_waiting, 1);
+        push(&bc->fetching, j);
+    }
+}
+
 /* The boundary of group g: finish its done jobs, then admit waiting ones
  * (each into the group with the fewest jobs). Returns g's job count. */
 static int boundary(BatchCore *bc, int g) {
@@ -334,6 +404,7 @@ static int boundary(BatchCore *bc, int g) {
         while (fifo->next) fifo = fifo->next;
         bc->pend_tail = fifo;
     }
+    send_fetches(bc);
     for (int i = 0; i < bc->n_slots && bc->pend_head; i++) {
         if (bc->slot[i].job) continue;
         BatchCoreJob *j = bc->pend_head;
@@ -535,6 +606,10 @@ void batch_core_reset(BatchCore *bc) {
     }
     atomic_store(&bc->inbox, (uintptr_t)0);
     atomic_store(&bc->done, (uintptr_t)0);
+    for (BatchCoreJob *j = batch_core_take_fetch(bc); j; j = j->next) {   /* not taken yet */
+        batch_core_fetch_free(j->fetch);
+        j->fetch = NULL;
+    }
     bc->pend_head = bc->pend_tail = bc->done_head = NULL;
     atomic_store(&bc->n_waiting, 0);
     atomic_store(&bc->n_active, 0);

@@ -106,14 +106,18 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
                         TokenCallback callback, void *userdata);
 int gen_session_start(GenSession *g, RunState *s, PrefixCache *pcache, PromptStore *pstore);
 
-/* ROADMAP 3.15, between prepare and start: when the disk KV store
- * (gp->kv_store) holds a longer prefix of the prompt than the `have`
- * positions s already holds (at most max positions), loads it into s and
- * pcache and returns its length; else returns have. gen_session_start
- * calls it for a contiguous state; a paged state's owner (the batch core)
- * calls it once the slot holds blocks for max positions. Blocks the
- * calling thread for the read. */
-int gen_session_kv_load(GenSession *g, RunState *s, PrefixCache *pcache, int have, int max);
+/* ROADMAP 3.15, between prepare and start: the most positions the disk KV
+ * store (gp->kv_store) may give this session on states like s with pcache,
+ * or 0 when it does not apply (the batch core asks before it has a slot: s
+ * and pcache are any of its slots'). The batch core then fetches the
+ * checkpoint off its device thread (kvstore_fetch) and, once a slot holds
+ * blocks for it, gen_session_kv_place copies positions [have, m) of the
+ * fetched buffer kv (at most max positions) into s and pcache and returns
+ * how many s now holds, have when it gave nothing. gen_session_start loads
+ * a contiguous state itself, waiting for the read. */
+int gen_session_kv_wants(const GenSession *g, const RunState *s, const PrefixCache *pcache);
+int gen_session_kv_place(GenSession *g, RunState *s, PrefixCache *pcache, const float *kv, int m,
+                         int have, int max);
 
 /* 1 and the token/position to forward next, or 0 when the session is done. */
 int gen_session_input(const GenSession *g, int *token, int *pos);

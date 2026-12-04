@@ -171,6 +171,26 @@ enum { BATCH_CORE_ADMIT_ESTIMATE = 0, BATCH_CORE_ADMIT_RESERVE = 1 };
 #define BATCH_CORE_KV_BLOCK_DEFAULT 16
 #endif
 
+/* ROADMAP 3.15: a paged job whose prompt the disk KV store may hold more
+ * of than the block cache leaves the core at admission, before it takes a
+ * slot, so its read never waits on the device thread: the engine takes it
+ * (batch_core_take_fetch), runs batch_core_fetch(job->fetch) on a proc of
+ * its own, and adds the job back with the read done (batch_core_readd);
+ * the slot it starts on then only copies the KV in. The read holds copies
+ * of what it needs, so it outlives the job. */
+typedef struct BatchCoreFetch {
+    struct KvStore *store;
+    KvKey           key;
+    int            *tokens;   /* the prompt, copied */
+    int             n, have, max;
+    float          *kv;       /* the result: positions [0, m) (kvstore_fetch), NULL none */
+    int             m;
+    /* Bytes it holds against the store's read_cap (batch_core_fetch_reserve):
+     * a bound on its buffer, lowered once the read is done (a miss holds
+     * none) and given back when the read is freed. */
+    uint64_t        charge;
+} BatchCoreFetch;
+
 typedef struct BatchCoreJob {
     /* Set by the engine before batch_core_add; read-only afterwards. */
     const char             *prompt;
@@ -186,6 +206,8 @@ typedef struct BatchCoreJob {
     /* Core-private. */
     GenSession g;
     int        prepared;
+    int        fetched;          /* back from its checkpoint read (batch_core_readd) */
+    BatchCoreFetch *fetch;       /* that read: out with the job, then its result */
     atomic_int group;            /* the group it runs in, -1 until it starts */
     struct BatchCoreJob *next;
 } BatchCoreJob;
@@ -213,8 +235,34 @@ long long batch_core_prefill_declined(const BatchCore *bc);
 /* Queues a job (FIFO). Engine side, any time. */
 void batch_core_add(BatchCore *bc, BatchCoreJob *job);
 
+/* The jobs that left for their checkpoint reads (BatchCoreFetch above),
+ * oldest first, linked by next, or NULL; each one's job->fetch is its
+ * read. Engine side, any time. The core counts such a job neither waiting
+ * nor running until it is added back. */
+BatchCoreJob *batch_core_take_fetch(BatchCore *bc);
+
+/* The read: f->kv and f->m (kvstore_fetch). Any thread or proc but a
+ * device thread: it waits for the store. */
+void batch_core_fetch(BatchCoreFetch *f);
+
+/* Charges read f, before it starts, against its store's read_cap (the
+ * bytes of reads out or back and waiting for a slot: each buffer lives
+ * until its job starts or ends). Returns 0, or -1 when the reads charged
+ * already hold too much: the read waits until one is freed or comes back
+ * with less. Engine side. */
+int batch_core_fetch_reserve(BatchCoreFetch *f);
+
+/* Adds back a job batch_core_take_fetch gave, with its read done (f, which
+ * the core then owns), or with f NULL when the read is lost or still out
+ * (the job starts without it; whoever holds the read frees it with
+ * batch_core_fetch_free). Engine side, any time. */
+void batch_core_readd(BatchCore *bc, BatchCoreJob *job, BatchCoreFetch *f);
+void batch_core_fetch_free(BatchCoreFetch *f);
+
 /* One iteration over every group, on the calling thread (device parts'
- * fences waited for here). Tests and the all-CPU path. */
+ * fences waited for here). Tests and the all-CPU path. A job that leaves
+ * for its checkpoint read waits for the caller (batch_core_take_fetch):
+ * give such callers no gp->kv_store. */
 void batch_core_iterate(BatchCore *bc);
 
 /* Device thread d, for group g: runs g's stages while they are on device d.

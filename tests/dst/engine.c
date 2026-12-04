@@ -160,8 +160,8 @@ static void fp_add(uint64_t a, uint64_t b) {
 
 extern atomic_int fake_core_violations, fake_core_early_fences;   /* tests/dst/fake_core.c */
 extern long long fake_core_fences;
-extern int fake_core_fence_on, fake_core_wait_fn;
-extern long long fake_core_wait_slices;
+extern int fake_core_fence_on, fake_core_wait_fn, fake_core_loads;
+extern long long fake_core_wait_slices, fake_core_fetches, fake_core_read_waits;
 void fake_core_bind(BatchCore *bc, DeviceWorker *const *dev);   /* tests/dst/fake_core.c */
 
 /* Device jobs submitted (engine fiber) and run with their completion
@@ -257,6 +257,7 @@ static void req_free(EngineJob *job) {
 static long long g_excl_runs, g_excl_mid_stops;
 static long long g_enc_groups, g_enc_riders;   /* ENGINE_JOB_ENCODER groups, their riders */
 static int g_enc_runs;                          /* runs whose exclusive jobs are encoder jobs */
+static int g_load_runs;                         /* runs whose jobs leave for checkpoint reads */
 
 /* Watchdog runs: virtual time each exclusive piece takes, and the hangs the
  * engines reported (their on_hang). */
@@ -519,6 +520,20 @@ static int reserve_admission(uint64_t seed) {
     return (int)((h >> 13) & 1);
 }
 
+/* Checkpoint reads (2026-12-04, ROADMAP 3.15) in half the runs: the fake
+ * core sends each new batched job of odd length out for one at admission
+ * (fake_core_loads), the engine runs the stub read on a proc of its own and
+ * adds the job back when it returns; at most 2 reads at once (the read
+ * budget), so the others wait in the engine for room. A hash of the seed, like
+ * reserve_admission, so the APP draws stay where they were. I1 and I3
+ * cover the read: a job whose read is lost, or whose wait for room never
+ * ends, is never answered (planted bug 15). */
+static int load_run(uint64_t seed) {
+    uint64_t h = (seed ^ 0x10ADULL) * 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 31;
+    return (int)((h >> 23) & 1);
+}
+
 /* Seeds that found engine bugs, replayed in their shape before every
  * default sweep (2026-12-03): both lay beyond the sweep's 200 seeds.
  *   0x674de43e241bda38, 2x2: every ENGINE_ADMIT wake to the second engine
@@ -632,6 +647,8 @@ static RunResult run_one(uint64_t seed) {
     }
     fake_core_fence_on = (int)draw(2);
     fake_core_wait_fn = fake_core_fence_on && draw(2);
+    fake_core_loads = load_run(seed);
+    g_load_runs += fake_core_loads;
     /* The fake batch core (tests/dst/fake_core.c): g_n_dev parts, part p
      * on device p, g_n_grp groups. The engine's capacity is its slots.
      * Paged: 8 slots, blocks for 3 requests of 30 pieces (31 blocks each). */
@@ -896,6 +913,8 @@ int main(int argc, char **argv) {
            g_watchdog_runs, n);
     printf("  paged KV: %d runs with a pool for 3 of 8 requests (%d with --admission reserve), "
            "%lld preemptions\n", g_paged_runs, g_reserve_runs, g_preemptions);
+    printf("  checkpoint reads: %d runs, %lld jobs out for one and back, %lld waits for room\n",
+           g_load_runs, fake_core_fetches, fake_core_read_waits);
     for (int k = 0; k < N_SITES; k++)
         printf("  buggify %-24s reached %d times, taken %d\n", SITES[k], g_site_reached[k], g_site_taken[k]);
     return 0;

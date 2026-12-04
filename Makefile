@@ -892,7 +892,8 @@ run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS) $(if $(filter 1,$(VULKAN)),$(VK_M
 # sweep's replays (tests/dst/engine.c REPLAYS) catch it at 3x2 and 4x2; bug 11: the queue
 # ignores "priority"; bug 12: kick_device tries the first two groups only, so a third group's
 # jobs never finish; bug 13: the hang watchdog times an exclusive job
-# from its submit and ignores its progress); bugs 7 and 14 are in
+# from its submit and ignores its progress; bug 15: a batched job's checkpoint read comes back
+# and the engine drops it, so the job is never added back to the core); bugs 7 and 14 are in
 # tests/dst/fake_core.c (a preempted job is dropped; --admission reserve admits as estimate).
 DST_SEEDS   ?= 200
 # Outside build/: ensure_variant wipes build/ on a variant switch, and the
@@ -972,7 +973,7 @@ check-dst: $(DST_BUILD)/engine_bug0
 check-eval: release
 	bash tests/check_eval.sh $(EVAL)
 
-DST_BUGS := 1 2 3 4 5 6 7 8 9 10 11 12 13 14
+DST_BUGS := 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
 check-dst-bugs: $(XTC_SIM_LIB)
 	@for b in $(DST_BUGS); do \
 	    $(MAKE) --no-print-directory $(DST_BUILD)/engine_bug$$b >/dev/null || exit 1; \

@@ -8,6 +8,7 @@
 
 #include <xtc.h>
 #include <xtc_app.h>
+#include <xtc_inject.h>
 #include <xtc_proc.h>
 
 #include <stdlib.h>
@@ -192,6 +193,7 @@ static int on_call(void *state, const void *req, size_t sz, xtc_svr_call_t *call
     if (kind == 'L' && sz == sizeof(KvLoadReq)) {
         KvLoadReq r;
         memcpy(&r, req, sizeof(r));
+        XTC_INJECTION_POINT("davros.kvstore.load");   /* tests: a slow store */
         KvLoadRep rep = { r.have, NULL };
         int id = -1, m = k->disk ? kv_disk_match_tokens(k->disk, r.key, r.tokens, r.n, r.max, &id) : 0;
         if (m > r.have && kv_disk_load(k->disk, id, m, &rep.kv, now_s()) == 0) rep.m = m;
@@ -249,6 +251,7 @@ int kvstore_init(KvStore *k, const char *dir, uint64_t budget_bytes, const KvDis
     if (m) k->model = *m;
     k->min_tokens = min_tokens > 0 ? min_tokens : 1;
     k->inflight_cap = KVSTORE_INFLIGHT_CAP;
+    k->read_cap = KVSTORE_READ_CAP;
     k->child.size = sizeof(k->child);
     k->child.cb = &g_cb;
     k->child.state = k;
@@ -263,15 +266,36 @@ static int server(KvStore *k, xtc_pid_t *pid) {
     return kvstore_enabled(k) && k->reg && xtc_reg_get(k->reg, "kvstore", pid) == XTC_OK;
 }
 
+/* Adds bytes to *used when the sum stays within cap, or when nothing was
+ * used before (one is always taken). Returns 0, or -1 with *used as it was. */
+static int cap_take(atomic_llong *used, uint64_t cap, uint64_t bytes) {
+    long long before = atomic_fetch_add(used, (long long)bytes);
+    if (before <= 0 || (uint64_t)before + bytes <= cap) return 0;
+    atomic_fetch_sub(used, (long long)bytes);
+    return -1;
+}
+
 int kvstore_reserve(KvStore *k, uint64_t bytes) {
-    long long before = atomic_fetch_add(&k->inflight, (long long)bytes);
-    if (before <= 0 || (uint64_t)before + bytes <= k->inflight_cap) return 0;
-    atomic_fetch_sub(&k->inflight, (long long)bytes);
+    if (cap_take(&k->inflight, k->inflight_cap, bytes) == 0) return 0;
     atomic_fetch_add(&k->put_drops, 1);
     return -1;
 }
 
 void kvstore_release(KvStore *k, uint64_t bytes) { atomic_fetch_sub(&k->inflight, (long long)bytes); }
+
+int kvstore_read_reserve(KvStore *k, uint64_t bytes) {
+    return cap_take(&k->reading, k->read_cap, bytes);
+}
+
+void kvstore_read_release(KvStore *k, uint64_t bytes) {
+    atomic_fetch_sub(&k->reading, (long long)bytes);
+}
+
+uint64_t kvstore_read_bytes(const KvStore *k, int max) {
+    /* kv_disk_load reads whole chunks, up to the one holding position max. */
+    const uint64_t pos = (uint64_t)(max + KV_DISK_CHUNK - 1) / KV_DISK_CHUNK * KV_DISK_CHUNK;
+    return max > 0 ? pos * kv_disk_bytes_per_pos(&k->model) : 0;
+}
 
 /* Hands checkpoint c, whose bytes are reserved, to the server pid, which
  * owns it from here (writes it, frees it, releases the bytes). Returns 0,
@@ -347,12 +371,11 @@ int kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *token
     return put_ckpt(k, pid, c, key, bytes);
 }
 
-int kvstore_load(KvStore *k, KvKey key, RunState *s, const int *tokens, int n, int have, int max) {
+int kvstore_fetch(KvStore *k, KvKey key, const int *tokens, int n, int have, int max, float **kv) {
     xtc_pid_t pid;
     uint64_t dk;
-    if (!s || !s->key_cache || !tokens || n <= have + 1 || kvstore_key(key, &dk) != 0 ||
-        !server(k, &pid))
-        return have;
+    *kv = NULL;
+    if (!tokens || n <= have + 1 || kvstore_key(key, &dk) != 0 || !server(k, &pid)) return have;
     KvLoadReq r = { 'L', dk, tokens, n, have, max };
     void *rep = NULL;
     size_t sz = 0;
@@ -361,17 +384,31 @@ int kvstore_load(KvStore *k, KvKey key, RunState *s, const int *tokens, int n, i
         KvLoadRep l;
         memcpy(&l, rep, sizeof(l));
         if (l.kv && l.m > have) {
-            /* Positions below have already hold these tokens' KV (and may
-             * be blocks other sequences share): only the rest is copied. */
-            const size_t per = kv_disk_bytes_per_pos(&k->model) / sizeof(float);
-            kv_disk_scatter(&k->model, s, have, l.m, l.kv + (size_t)have * per);
+            *kv = l.kv;
             m = l.m;
-            atomic_fetch_add(&k->loads, 1);
-            atomic_fetch_add(&k->load_tokens, m);
+        } else {
+            free(l.kv);
         }
-        free(l.kv);
     }
     xtc_free(rep);
+    return m;
+}
+
+void kvstore_place(KvStore *k, RunState *s, const float *kv, int have, int m) {
+    /* Positions below have already hold these tokens' KV (and may be
+     * blocks other sequences share): only the rest is copied. */
+    const size_t per = kv_disk_bytes_per_pos(&k->model) / sizeof(float);
+    kv_disk_scatter(&k->model, s, have, m, kv + (size_t)have * per);
+    atomic_fetch_add(&k->loads, 1);
+    atomic_fetch_add(&k->load_tokens, m);
+}
+
+int kvstore_load(KvStore *k, KvKey key, RunState *s, const int *tokens, int n, int have, int max) {
+    if (!s || !s->key_cache) return have;
+    float *kv = NULL;
+    const int m = kvstore_fetch(k, key, tokens, n, have, max, &kv);
+    if (kv) kvstore_place(k, s, kv, have, m);
+    free(kv);
     return m;
 }
 

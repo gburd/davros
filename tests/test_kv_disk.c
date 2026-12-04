@@ -19,7 +19,8 @@
  *   - a checkpoint matches only under its request key (adapter, salt), and
  *     only a model of the same file identity and RoPE settings; steered KV
  *     has no disk key;
- *   - puts waiting for the disk are capped in bytes (kvstore_reserve).
+ *   - puts waiting for the disk are capped in bytes (kvstore_reserve), and
+ *     so are the batch core's read buffers (kvstore_read_reserve).
  */
 #include "test_harness.h"
 #include "kv_cache/kv_disk.h"
@@ -643,6 +644,29 @@ static void test_inflight_cap(void) {
     kvstore_fini(&k);
 }
 
+static void test_read_cap(void) {
+    KvStore k;
+    KvDiskModel m = model(7);
+    kvstore_init(&k, g_dir, 1 << 20, &m, 1);
+    TEST_ASSERT(k.read_cap == KVSTORE_READ_CAP, "the default read cap");
+    const uint64_t chunk = (uint64_t)KV_DISK_CHUNK * kv_disk_bytes_per_pos(&m);
+    TEST_ASSERT(kvstore_read_bytes(&k, 1) == chunk && kvstore_read_bytes(&k, KV_DISK_CHUNK + 1) ==
+                2 * chunk && kvstore_read_bytes(&k, 0) == 0, "a read's bound is its whole chunks");
+    k.read_cap = 100;
+    TEST_ASSERT(kvstore_read_reserve(&k, 500) == 0,
+                "with none held one read is taken, whatever its size");
+    TEST_ASSERT(kvstore_read_reserve(&k, 10) != 0, "beyond the cap a read waits");
+    kvstore_read_release(&k, 500);
+    TEST_ASSERT(kvstore_read_reserve(&k, 60) == 0 && kvstore_read_reserve(&k, 40) == 0,
+                "up to the cap");
+    TEST_ASSERT(kvstore_read_reserve(&k, 1) != 0, "one byte over");
+    kvstore_read_release(&k, 60);
+    TEST_ASSERT(kvstore_read_reserve(&k, 60) == 0, "a freed read makes room");
+    TEST_ASSERT(atomic_load(&k.put_drops) == 0 && atomic_load(&k.inflight) == 0,
+                "reads count no put drops and no puts' bytes");
+    kvstore_fini(&k);
+}
+
 /* What --kv-events reads (kvstore_events): kv_disk_each lists this
  * model's checkpoints, and the generation moves whenever that list may
  * change (a put, an eviction, a rescan), not on a load. */
@@ -698,6 +722,7 @@ int main(void) {
     test_concurrent_writers();
     test_keys();
     test_inflight_cap();
+    test_read_cap();
     test_dir_synced();
     test_each_and_generation();
     (void)xtc_fs_rmdir(g_dir);

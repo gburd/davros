@@ -8,6 +8,10 @@
 #     text starts with "\n\n" (BPE merges it with the template's "\n" across
 #     the end of the first prompt);
 #   - with --parallel 4 (the paged pool) the restarted server loads it too;
+#   - with --parallel 2 and a read made 1.5 s slow, another request's
+#     stream keeps its pace while the checkpoint loads (the read is off the
+#     device thread);
+#   - 8 loads at once hold at most the reads' cap of read buffers (peak RSS);
 #   - a corrupt and a wrong-ABI file are removed at startup; the rest load;
 #   - two servers on one directory at once: one loads the other's checkpoint;
 #   - --kv-disk-mb holds the directory under its budget;
@@ -165,6 +169,112 @@ lt=$(disk "$PORT" loaded_tokens)
 [ "$lt" -ge 400 ] && [ "$p_sha" = "$cold_sha" ] && pass "--parallel 4 loads it into pool blocks, same reply ($lt tokens)" ||
     fail "--parallel: loaded=$lt sha=$p_sha"
 stop "$SPID"
+
+# 4b. --parallel 2, a slow store: while the checkpoint's read takes 1.5 s
+# more (DAVROS_TEST_KV_LOAD_MS), another request's stream keeps going. The
+# read runs off the device thread, so the stream, running from before the
+# load until after it, has no gap near 1.5 s, and the loaded request's
+# reply is still the cold one.
+DAVROS_TEST_KV_LOAD_MS=1500 start "$PORT" "$TMP/d2.log" --parallel 2 || exit 1
+python3 - "$PORT" "$TMP/stop" > "$TMP/gap.txt" 2>&1 <<'PY' &
+import json, os, sys, time, urllib.request
+port, stop = sys.argv[1], sys.argv[2]
+req = {"messages": [{"role": "user", "content": "Count from one upward in words."}],
+       "temperature": 0, "max_tokens": 4000, "ignore_eos": True, "stream": True}
+r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions",
+                           json.dumps(req).encode(), {"Content-Type": "application/json"})
+with urllib.request.urlopen(r, timeout=120) as resp:
+    for line in resp:
+        if line.startswith(b"data: {"):
+            print(time.time(), flush=True)
+        if os.path.exists(stop):   # the load is over: hang up (the server cancels)
+            break
+PY
+gpid=$!
+for _ in $(seq 1 100); do [ "$(wc -l < "$TMP/gap.txt")" -ge 5 ] && break; sleep 0.1; done
+t0=$(date +%s.%N)
+read -r _ slow_sha < <(chat "$PORT" 1)
+t1=$(date +%s.%N)
+touch "$TMP/stop"
+wait "$gpid"
+lt=$(disk "$PORT" loaded_tokens)
+# The stream's longest gap between pieces while the load ran, in ms; -1
+# when the stream did not span the load.
+gap_ms=$(python3 - "$TMP/gap.txt" "$t0" "$t1" <<'PY'
+import sys
+ts = [float(x) for x in open(sys.argv[1]) if x.strip()]
+t0, t1 = float(sys.argv[2]), float(sys.argv[3])
+if len(ts) < 10 or ts[0] > t0 or ts[-1] < t1:
+    print(-1)
+else:
+    print(int(max(b - a for a, b in zip(ts, ts[1:]) if b >= t0 and a <= t1) * 1000))
+PY
+)
+slow_ms=$(python3 -c "print(int(($t1 - $t0) * 1000))")
+[ "$lt" -ge 400 ] && [ "$slow_sha" = "$cold_sha" ] && [ "$slow_ms" -ge 1500 ] &&
+    [ "$gap_ms" -ge 0 ] && [ "$gap_ms" -lt 1000 ] &&
+    pass "a 1.5 s read stalls no other stream (longest gap $gap_ms ms, load $slow_ms ms)" ||
+    fail "slow store: loaded=$lt sha=$slow_sha load=${slow_ms}ms gap=${gap_ms}ms"
+stop "$SPID"
+
+# 4c. A burst of loads holds a bounded amount of memory: 8 concurrent requests of
+# one ~1500-token prompt at --parallel 8 each read its checkpoint, and each read's
+# buffer lives until its job takes a slot. With the reads' cap below one buffer
+# (DAVROS_TEST_KV_READ_MB=1: one read held at a time) the server's peak RSS grows
+# by at most that read and the prompt's blocks in the pool (2.25 buffers); under
+# the default cap reads pile up (the store serves them one after another, so about
+# 3 at once), at least half a buffer more. The replies are the cold one either way.
+DIR_MAIN=$DIR
+DIR="$TMP/kv4c"
+mkdir -p "$DIR"
+# burst <port> <n>: n concurrent requests of the prompt; prints "distinct sha".
+burst() {
+    python3 - "$1" "$2" <<'PY'
+import hashlib, json, sys, threading, urllib.request
+port, n = sys.argv[1], int(sys.argv[2])
+text = "Notes. " + " ".join(f"Item {i}: keep the {i}th note short." for i in range(300))
+out = [None] * n
+def one(k):
+    b = {"messages": [{"role": "user", "content": text}], "temperature": 0, "max_tokens": 4}
+    r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions",
+                               json.dumps(b).encode(), {"Content-Type": "application/json"})
+    out[k] = json.load(urllib.request.urlopen(r, timeout=600))["choices"][0]["message"]["content"]
+th = [threading.Thread(target=one, args=(k,)) for k in range(n)]
+[t.start() for t in th]
+[t.join() for t in th]
+print(len(set(out)), hashlib.sha1(out[0].encode()).hexdigest()[:12])
+PY
+}
+# kb <pid> <field>: a /proc status field of the server under start's timeout.
+kb() { awk -v k="$2:" '$1 == k { print $2 }' "/proc/$(pgrep -P "$1" | head -1)/status"; }
+# peak <log>: a server on the directory takes the burst of 8; prints
+# "peak_growth_kb loads distinct sha". The caller sets the environment.
+peak() {
+    start "$PORT" "$1" --parallel 8 --ctx-size 8192 || return 1
+    sleep 1
+    local r0 rs
+    r0=$(kb "$SPID" VmRSS)
+    rs=$(burst "$PORT" 8)
+    echo "$(($(kb "$SPID" VmHWM) - r0)) $(disk "$PORT" loads) $rs"
+    stop "$SPID"
+}
+start "$PORT" "$TMP/r0.log" --parallel 8 --ctx-size 8192 || exit 1
+read -r _ cold4c < <(burst "$PORT" 1)
+stop "$SPID"
+# One read's buffer is about the checkpoint file's size.
+buf_kb=$(($(find "$DIR" -name '*.dvkv' -printf '%s\n' | head -1) / 1024))
+read -r g_def l_def d_def s_def < <(peak "$TMP/r1.log")
+read -r g_cap l_cap d_cap s_cap < <(DAVROS_TEST_KV_READ_MB=1 peak "$TMP/r2.log")
+[ "$l_def" -ge 1 ] && [ "$l_cap" -ge 1 ] && [ "$d_def" = 1 ] && [ "$d_cap" = 1 ] &&
+    [ "$s_def" = "$cold4c" ] && [ "$s_cap" = "$cold4c" ] &&
+    [ "$g_cap" -le $((buf_kb * 9 / 4)) ] && [ "$g_def" -ge $((g_cap + buf_kb / 2)) ] &&
+    pass "8 loads at once: peak +$((g_cap / 1024)) MB capped, +$((g_def / 1024)) MB not" ||
+    fail "read cap: peak +$g_cap KB capped, +$g_def KB not, a read $buf_kb KB, loads $l_cap $l_def"
+[ "$d_cap $s_cap $d_def $s_def" = "1 $cold4c 1 $cold4c" ] ||
+    echo "  (replies: $d_cap $s_cap / $d_def $s_def)"
+find "$DIR" -mindepth 1 -delete
+rmdir "$DIR"
+DIR=$DIR_MAIN
 
 # 5. Corrupt and wrong-ABI files are removed; the good ones still load.
 first=$(find "$DIR" -name '*.dvkv' | head -1)
