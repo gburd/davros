@@ -83,6 +83,7 @@ struct CuDev {
     unsigned         attn_rows;      /* head widths cu_attention_rows fits (cu_attn_rows_setup) */
     int              q8_mma;         /* runs the int8 tensor-core GEMV (cu_gemv_q8_mma_usable) */
     int              kq_gemm;        /* runs cu_kq_gemm (cu_kq_gemm_usable) */
+    int              kq_max;         /* most rows kq_rows gives it (kq_rows_limit), 0: none */
     cudaStream_t     stream;
     cublasHandle_t   blas;
     void            *blas_ws;
@@ -201,6 +202,21 @@ static int step_wait(void *arg, int64_t timeout_ns) {
     return !done && q == cudaErrorNotReady ? 1 : -1;
 }
 
+/* The most rows a step runs on cu_kq_gemm: CU_KQ_MAX_ROWS on every device,
+ * or DAVROS_CU_KQ_ROWS=n (0 to CU_KQ_MAX_ROWS; tests, A/B). It is fixed at
+ * open and never follows free memory, so a weight's kernel never depends
+ * on whether its F16 copy fit. On Turing this costs a model whose copies
+ * all fit: cuBLAS on the copies is faster from 8 rows (T4, SmolLM2-1.7B
+ * Q4_K_M, 8 / 16 / 24 / 32 rows 20.9 / 26.4 / 30.7 / 34.4 ms against
+ * 21.9 / 27.5 / 37.3 / 42.6; row 5-128 is a Turing tile for 24-32 rows),
+ * while a 16-row limit there would send every weight without a copy back
+ * to dequantizing (24 / 32 rows 38.6 / 44.8 ms against 64.1 / 68.7). */
+static int kq_rows_limit(void) {
+    const char *e = getenv("DAVROS_CU_KQ_ROWS");
+    int r = e && *e ? atoi(e) : CU_KQ_MAX_ROWS;
+    return r < 0 ? 0 : r > CU_KQ_MAX_ROWS ? CU_KQ_MAX_ROWS : r;
+}
+
 CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
     int n = 0;
     cudaError_t e = cudaGetDeviceCount(&n);
@@ -247,6 +263,7 @@ CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
     d->attn_rows = cu_attn_rows_setup(optin);
     d->q8_mma = cu_gemv_q8_mma_usable();
     d->kq_gemm = cu_kq_gemm_usable();
+    d->kq_max = d->kq_gemm ? kq_rows_limit() : 0;
     if (CU_TENSOR_CORES && d->attn_rows != (CU_ATTN_ROWS_HD64 | CU_ATTN_ROWS_HD128))
         fprintf(stderr, CU_TAG " %s: %d KiB of shared memory per block; prompts at head width %s run on the "
                 "one-row attention kernel\n", p.name, optin / 1024,
@@ -1160,6 +1177,7 @@ void *cu_weight_upload_f16(const void *src, int weight_type, int n, int d, size_
 void *cu_dev_stream(const CuDev *d) { return d ? (void *)d->stream : NULL; }
 void *cu_dev_blas(const CuDev *d) { return d ? (void *)d->blas : NULL; }
 int cu_dev_index(const CuDev *d) { return d ? d->index : -1; }
+int cu_dev_kq_rows(const CuDev *d) { return d ? d->kq_max : 0; }
 
 void cu_dev_add_busy(CuDev *d, unsigned long long ns) {
     atomic_fetch_add(&d->busy_ns, ns);
@@ -1841,17 +1859,19 @@ void cu_model_wait_stats(const CuModel *m, unsigned *queued, unsigned *ran) {
  * GEMV over the stored weights; for Q8_0 weights on 8-bit activations
  * (quantized once per input buffer: m->xq_of), as the CPU's Q8_0 path. */
 /* The most rows of a step that cu_kq_gemm (cu_tr_gemm for trellis) runs for
- * weight wt (0: none): a Q4_K, Q6_K, Q8_0, Q4_0, Q5_0 or trellis weight
- * without an F16 copy, on a device that runs it.
- * It takes the steps from gemm_from's rows on, where cuBLAS would first
- * dequantize the weight into wtmp: that pass alone costs more than the
+ * weight wt (0: none): a Q4_K, Q6_K, Q8_0, Q4_0, Q5_0 or trellis weight on
+ * a device that runs it, whether or not it has an F16 copy, so a weight's
+ * kernel at a row count follows from the device, its type and the rows
+ * alone and the copies only make the steps past it faster. It takes the
+ * steps from gemm_from's rows on, where cuBLAS would first dequantize a
+ * weight without a copy into wtmp: that pass alone costs more than the
  * GEMM through CU_KQ_MAX_ROWS rows (T4, SmolLM2-1.7B Q4_K_M: a 16-row step
  * 56 ms with it, 28 without). */
 static int kq_rows(const CuModel *m, const CuW *wt) {
-    if (!m->dev->kq_gemm || wt->h || m->kq_off) return 0;
+    if (!m->dev->kq_max || m->kq_off) return 0;
     int t = wt->wt == CU_WT_Q4K || wt->wt == CU_WT_Q6K || wt->wt == CU_WT_Q8_0 ||
             wt->wt == CU_WT_Q4_0 || wt->wt == CU_WT_Q5_0 || wt->wt == CU_WT_TR;
-    return t && wt->n % 32 == 0 ? CU_KQ_MAX_ROWS : 0;
+    return t && wt->n % 32 == 0 ? m->dev->kq_max : 0;
 }
 
 /* The fewest rows at which mm() takes cuBLAS for weight wt; INT_MAX: never

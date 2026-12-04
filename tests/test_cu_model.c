@@ -71,10 +71,14 @@
  *      than the CPU's own 8-bit cache, a prompt step within KV8_STEP_L2
  *      of one-row steps, 17/32 of the F16 cache's bytes;
  *  17. without F16 copies, a K-quant model's 8-row steps run cu_kq_gemm
- *      and may grow to CU_KQ_MAX_ROWS (same_kernel_rows of a part without
- *      the classifier): 32-row and 8-row steps give the same hidden rows,
+ *      and may grow to the device's cu_kq_gemm rows (cu_dev_kq_rows,
+ *      CU_KQ_MAX_ROWS unless DAVROS_CU_KQ_ROWS; same_kernel_rows of a part
+ *      without the classifier): those and 8-row steps give the same rows,
  *      within GEMM_MAX_REL of a part with copies (cuBLAS); trellis models
  *      too (cu_tr_gemm);
+ *  19. a K-quant model made with every F16 copy and with none: 8, 16, 24
+ *      and 32-row steps give the same hidden rows, so a weight's kernel
+ *      does not depend on whether its copy fit;
  *  18. with a MoE model, after part 14: the model on the device alone, its
  *      routed experts on the expert kernels: the count covers the part,
  *      single rows near the CPU's, S-row steps (same_kernel_rows) the bits
@@ -828,8 +832,10 @@ static void kq_invariance(CuDev *d, const LoadedModel *M) {
     }
     cu_model_set_q8_activations(g, 0);   /* Q8_0 shares of K-quant files: the f32 path, as part 9 */
     int S = cu_model_same_kernel_rows(g, B);
-    printf("  without F16 copies: the same kernels from %d rows up to %d rows\n", B, S);
-    TEST_ASSERT(S == S_MAX, "without F16 copies: 8-row steps may grow to CU_KQ_MAX_ROWS rows");
+    const int K = cu_dev_kq_rows(d);
+    printf("  without F16 copies: the same kernels from %d rows up to %d (cu_kq_gemm to %d)\n",
+           B, S, K);
+    TEST_ASSERT(S == K, "without F16 copies: 8-row steps may grow to the device's cu_kq_gemm rows");
     if (S > S_MAX) S = S_MAX;
     int tk[S_MAX], ps[S_MAX], sl[S_MAX];
     unsigned char wt[S_MAX];
@@ -857,10 +863,13 @@ static void kq_invariance(CuDev *d, const LoadedModel *M) {
            S / B * B * P);
     TEST_ASSERT(exact == S / B * B * P,
                 "without F16 copies: S-row and 8-row steps give the same bits");
-    /* The values: the same 8-row steps on a part with its copies (cuBLAS),
-     * within GEMM_MAX_REL. */
+    /* The values: the same 8-row steps on a part with its copies and
+     * cu_kq_gemm off (DAVROS_CU_KQ=0, read at create: cuBLAS), within
+     * GEMM_MAX_REL. */
+    setenv("DAVROS_CU_KQ", "0", 1);
     CuModel *gc = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, L - 1, S_MAX, P,
                                   S_MAX, err, sizeof(err));
+    unsetenv("DAVROS_CU_KQ");
     TEST_ASSERT(gc != NULL, "upload the layers with F16 copies");
     if (gc) {
         cu_model_set_q8_activations(gc, 0);
@@ -882,6 +891,84 @@ static void kq_invariance(CuDev *d, const LoadedModel *M) {
     }
     free(all); free(eight);
     cu_model_free(g);
+}
+
+/* Layers [0, L - 1) of M (no classifier: hidden rows out) with F16 copies
+ * capped at cap MiB ("": no cap), for part 19. */
+static CuModel *part_with_copies(CuDev *d, const LoadedModel *M, const char *cap, int slots,
+                                 char *err, size_t err_cap) {
+    const char *old = getenv("DAVROS_CU_F16_COPIES_MB");
+    char keep[32] = "";
+    if (old) snprintf(keep, sizeof(keep), "%s", old);
+    if (*cap) setenv("DAVROS_CU_F16_COPIES_MB", cap, 1);
+    else unsetenv("DAVROS_CU_F16_COPIES_MB");
+    const int L = M->config.n_layers;
+    CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, L - 1, slots, 4,
+                                 slots, err, err_cap);
+    if (old) setenv("DAVROS_CU_F16_COPIES_MB", keep, 1);
+    else unsetenv("DAVROS_CU_F16_COPIES_MB");
+    cu_model_set_q8_activations(g, 0);   /* the f32 path, as parts 9 and 17 */
+    return g;
+}
+
+/* Part 19: a weight's kernel at a row count follows from the device, its
+ * type and the rows, never from whether its F16 copy fit (copies make the
+ * steps past cu_dev_kq_rows faster, nothing else). The layers of a K-quant
+ * model with every copy and with none take the same steps of 8, 16, 24
+ * and 32 rows: every hidden row has the same bits. Skipped where the
+ * device lacks the kernel, the model's projections are not K-quants or
+ * Q8_0, or the copies do not all fit. */
+static void copies_invariance(CuDev *d, const LoadedModel *M) {
+    enum { S_MAX = 32, NR = 4 };
+    static const int rows[NR] = { 8, 16, 24, 32 };
+    if (!cu_dev_kq_rows(d) || M->weights.wq_type[0] == WEIGHT_TYPE_F16) {
+        printf("  (no K-quant GEMM here, or an F16 model) part 19 skipped\n");
+        return;
+    }
+    char err[256] = "";
+    const int dim = M->config.dim;
+    CuModel *with = part_with_copies(d, M, "", S_MAX, err, sizeof(err));
+    size_t weights = 0, copies = 0, want = 0;
+    cu_model_memory(with, &weights, &copies, &want);
+    if (!with || copies == 0 || copies < want) {
+        printf("  (copies %.2f of %.2f GB: not all fit) part 19 skipped\n", (double)copies / 1e9,
+               (double)want / 1e9);
+        cu_model_free(with);
+        return;
+    }
+    CuModel *none = part_with_copies(d, M, "0", S_MAX, err, sizeof(err));
+    cu_model_memory(none, &weights, &copies, &want);
+    TEST_ASSERT(none && copies == 0, "part 19: the same layers without F16 copies");
+    float *a = (float *)malloc((size_t)S_MAX * dim * sizeof(float));
+    float *b = (float *)malloc((size_t)S_MAX * dim * sizeof(float));
+    if (!none || !a || !b) {
+        printf("  %s\n", err);
+        free(a); free(b); cu_model_free(with); cu_model_free(none);
+        return;
+    }
+    /* Every row is position 0 of its own slot, so a step's attention reads
+     * only the KV that step wrote. */
+    int tk[S_MAX], ps[S_MAX], sl[S_MAX];
+    unsigned char wt[S_MAX];
+    for (int k = 0; k < NR; k++) {
+        const int n = rows[k];
+        for (int s = 0; s < n; s++) {
+            tk[s] = 1 + (29 * s + 13 * k) % 1000; ps[s] = 0; sl[s] = s; wt[s] = 1;
+        }
+        int ok = fwd(with, tk, ps, sl, wt, n, a) == 0 && fwd(none, tk, ps, sl, wt, n, b) == 0;
+        int same = 0;
+        for (int s = 0; ok && s < n; s++)
+            same += memcmp(a + (size_t)s * dim, b + (size_t)s * dim, dim * sizeof(float)) == 0;
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "%d-row step: every F16 copy and none give the same bits (%d/%d rows, max %.2e)",
+                 n, same, n, ok ? max_diff(a, b, n * dim) : 1.0);
+        printf("  %s\n", msg);
+        TEST_ASSERT(ok && same == n, msg);
+    }
+    free(a); free(b);
+    cu_model_free(none);
+    cu_model_free(with);
 }
 
 /* Runs a P-row prompt into slot s of g in chunks: chunk k holds size(k)
@@ -1534,6 +1621,7 @@ int main(void) {
             q8_activations(d, &M, tp, seq);
         if (room_for_copy(gm, "batch invariance")) batch_invariance(d, &M);
         if (room_for_copy(gm, "K-quant batch invariance")) kq_invariance(d, &M);
+        if (room_for_copy(gm, "copies and none")) copies_invariance(d, &M);
         if (room_for_copy(gm, "prompt chunks")) prompt_chunks(d, &M);
         if (room_for_copy(gm, "8-bit KV")) kv8(d, &M, tp, toks);
         const char *dv2 = getenv("DAVROS_CU_DEVICE2");

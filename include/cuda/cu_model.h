@@ -66,6 +66,8 @@ void cu_dev_busy(const CuDev *d, unsigned long long *busy_ns, unsigned long long
 void *cu_dev_stream(const CuDev *d);
 void *cu_dev_blas(const CuDev *d);
 int   cu_dev_index(const CuDev *d);
+/* The most rows a step runs on cu_kq_gemm on d (0: none), fixed at open. */
+int   cu_dev_kq_rows(const CuDev *d);
 void  cu_dev_add_busy(CuDev *d, unsigned long long ns);
 /* A projection of loader type weight_type (F16, Q8_0, Q4_K, Q6_K or a type
  * converted to Q8_0; not trellis or F32), d rows of n, as [d][n] F16 on
