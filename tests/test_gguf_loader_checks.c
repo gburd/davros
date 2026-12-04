@@ -302,14 +302,16 @@ static void test_missing_data_fails(void) {
     unload(&L, h);
 }
 
-/* A Q2_K or Q3_K token embedding beside its own output.weight (what
- * --quantize --type Q2_K and Q3_K_M write for an untied llama model) loads,
- * and the lookup table holds the decoded rows.  Before 2026-11-26 the
- * generic loader refused both ("unsupported embedding type"). */
+/* A Q2_K, Q3_K or Q4_1 token embedding beside its own output.weight (what
+ * --quantize --type Q2_K and Q3_K_M, and llama-quantize Q4_1, write for an
+ * untied llama model) loads, and the lookup table holds the decoded rows.
+ * The generic loader refused Q2_K and Q3_K before 2026-11-26, and Q4_1
+ * (TinyMixtral-4x248M Q4_1) before 2026-12-04 ("unsupported embedding
+ * type"). */
 static void test_k_quant_embedding_loads(void) {
-    static const int types[2] = { GGUF_TYPE_Q2_K, GGUF_TYPE_Q3_K };
+    static const int types[3] = { GGUF_TYPE_Q2_K, GGUF_TYPE_Q3_K, GGUF_TYPE_Q4_1 };
     D = 256;
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         GGUFHeader *h = build_llama("llama", 0);
         tensor_f32(h, "output.weight", D, V);
         GGUFTensor *t = find_mut(h, "token_embd.weight");
@@ -325,8 +327,10 @@ static void test_k_quant_embedding_loads(void) {
         t->size_bytes = bytes;
         Loaded L;
         const int loaded = load(h, &L) == TN_OK;
-        TEST_ASSERT(loaded, types[i] == GGUF_TYPE_Q2_K ? "an untied Q2_K embedding loads"
-                                                       : "an untied Q3_K embedding loads");
+        char msg[64];
+        snprintf(msg, sizeof(msg), "an untied %s embedding loads",
+                 gguf_type_name((GGUFType)types[i]));
+        TEST_ASSERT(loaded, msg);
         TEST_ASSERT(loaded && L.w.embd_f32 && memcmp(L.w.embd_f32, want, n * sizeof(float)) == 0,
                     "the lookup table holds the decoded rows");
         unload(&L, h);
