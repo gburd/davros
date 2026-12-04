@@ -1,0 +1,56 @@
+{
+ "date_utc": "2026-12-04T11:40:54Z",
+ "host": "meh",
+ "kernel": "6.18.65",
+ "python": "3.12.13",
+ "model": "/scratch/davros/models/smollm2-q8_0.gguf",
+ "model_sha256_first16MiB": "c0b7b8f052470a7c210b40a59029a540ec0c7488f0d03d916d5b2e3baf43f627",
+ "args": {
+  "vllm": "/scratch/davros/w8-api8c/vv/lib/python3.12/site-packages",
+  "model": "/scratch/davros/models/smollm2-q8_0.gguf",
+  "out": "/scratch/davros/w8-api8c/bench/aa",
+  "server": [
+   "davros#a:./davros",
+   "davros#b:./davros"
+  ],
+  "cpus": "0-7",
+  "threads": 8,
+  "parallel": 4,
+  "ctx": 2048,
+  "concurrency": "1,4",
+  "requests": 32,
+  "input_len": 128,
+  "output_len": 128,
+  "rounds": 6,
+  "seed": 7,
+  "gpu": false,
+  "hf_model": "",
+  "davros_args": "",
+  "llama_args": "",
+  "prompt_set": "random",
+  "extra_body": "",
+  "prefix_len": 0
+ },
+ "client": "vllm/benchmarks/lib/endpoint_request_func.py (openai backend)",
+ "servers": {
+  "davros#a": {
+   "binary": "/scratch/davros/wt/w8-api8c/davros",
+   "version": [
+    "davros v0.2.0-1561-g93158175",
+    "SIMD backend (this CPU): Scalar",
+    "Built for: SSE3, SSSE3, SSE4.1, SSE4.2, POPCNT, AVX, F16C"
+   ]
+  },
+  "davros#b": {
+   "binary": "/scratch/davros/wt/w8-api8c/davros",
+   "version": [
+    "davros v0.2.0-1561-g93158175",
+    "SIMD backend (this CPU): Scalar",
+    "Built for: SSE3, SSSE3, SSE4.1, SSE4.2, POPCNT, AVX, F16C"
+   ]
+  }
+ },
+ "lscpu": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           46 bits physical, 48 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  24\nOn-line CPU(s) list:                     0-23\nVendor ID:                               GenuineIntel\nModel name:                              Intel(R) Xeon(R) CPU E5-2697 v2 @ 2.70GHz\nCPU family:                              6\nModel:                                   62\nThread(s) per core:                      2\nCore(s) per socket:                      12\nSocket(s):                               1\nStepping:                                4\nMicrocode version:                       0x42e\nCPU(s) scaling MHz:                      50%\nCPU max MHz:                             3500.0000\nCPU min MHz:                             1200.0000\nBogoMIPS:                                5400.22\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts acpi mmx fxsr sse sse2 ss ht tm pbe syscall nx pdpe1gb rdtscp lm constant_tsc arch_perfmon pebs bts rep_good nopl xtopology nonstop_tsc cpuid aperfmperf pni pclmulqdq dtes64 monitor ds_cpl vmx smx est tm2 ssse3 cx16 xtpr pdcm pcid dca sse4_1 sse4_2 x2apic popcnt tsc_deadline_timer aes xsave avx f16c rdrand lahf_lm cpuid_fault epb pti intel_ppin ssbd ibrs ibpb stibp tpr_shadow flexpriority ept vpid fsgsbase smep erms xsaveopt dtherm ida arat pln pts vnmi md_clear flush_l1d\nVirtualization:                          VT-x\nL1d cache:                               384 KiB (12 instances)\nL1i cache:                               384 KiB (12 instances)\nL2 cache:                                3 MiB (12 instances)\nL3 cache:                                30 MiB (1 instance)\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0-23\nVulnerability Gather data sampling:      Not affected\nVulnerability Ghostwrite:                Not affected\nVulnerability Indirect target selection: Not affected\nVulnerability Itlb multihit:             KVM: Mitigation: Split huge pages\nVulnerability L1tf:                      Mitigation; PTE Inversion; VMX conditional cache flushes, SMT vulnerable\nVulnerability Mds:                       Mitigation; Clear CPU buffers; SMT vulnerable\nVulnerability Meltdown:                  Mitigation; PTI\nVulnerability Mmio stale data:           Not affected\nVulnerability Old microcode:             Not affected\nVulnerability Reg file data sampling:    Not affected\nVulnerability Retbleed:                  Not affected\nVulnerability Spec rstack overflow:      Not affected\nVulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl\nVulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization\nVulnerability Spectre v2:                Mitigation; Retpolines; IBPB conditional; IBRS_FW; STIBP conditional; RSB filling; PBRSB-eIBRS Not affected; BHI Not affected\nVulnerability Srbds:                     Not affected\nVulnerability Tsa:                       Not affected\nVulnerability Tsx async abort:           Not affected\nVulnerability Vmscape:                   Mitigation; IBPB before exit to userspace\n",
+ "loadavg_start": "9.08 7.86 5.35 1/621 1830825",
+ "loadavg_end": "7.35 7.62 7.62 1/623 2006019"
+}

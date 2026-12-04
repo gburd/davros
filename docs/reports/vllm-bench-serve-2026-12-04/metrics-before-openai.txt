@@ -1,0 +1,466 @@
+# HELP davros_uptime_seconds Seconds since the API server started.
+# TYPE davros_uptime_seconds gauge
+davros_uptime_seconds 0
+# HELP davros_generation_slots Requests the server generates at once (--parallel, times --engines).
+# TYPE davros_generation_slots gauge
+davros_generation_slots 4
+# HELP davros_generation_slots_busy Generation slots in use.
+# TYPE davros_generation_slots_busy gauge
+davros_generation_slots_busy 0
+# HELP davros_queue_waiting Chat requests waiting for a slot.
+# TYPE davros_queue_waiting gauge
+davros_queue_waiting 0
+# HELP davros_queued_prompt_tokens Prompt tokens of requests that have not run their prompt yet (--max-queued-tokens).
+# TYPE davros_queued_prompt_tokens gauge
+davros_queued_prompt_tokens 0
+# HELP davros_parallel_kv_tokens KV-cache positions held by parallel slots.
+# TYPE davros_parallel_kv_tokens gauge
+davros_parallel_kv_tokens 0
+# HELP davros_preemptions_total Running requests whose KV blocks were taken back for another request's next token and recomputed later.
+# TYPE davros_preemptions_total counter
+davros_preemptions_total 0
+# HELP davros_spec_proposed_total Draft tokens speculative decoding added to batched steps (--spec ngram, "speculative": true).
+# TYPE davros_spec_proposed_total counter
+davros_spec_proposed_total 0
+# HELP davros_spec_accepted_total Draft tokens that were the token the model chose, each a step saved.
+# TYPE davros_spec_accepted_total counter
+davros_spec_accepted_total 0
+# HELP davros_connections Client connections open (--max-connections caps it).
+# TYPE davros_connections gauge
+davros_connections 1
+# HELP davros_prompt_cache_pressure_drops_total Prompt-snapshot stores dropped for host memory pressure (Linux PSI).
+# TYPE davros_prompt_cache_pressure_drops_total counter
+davros_prompt_cache_pressure_drops_total 0
+# HELP davros_memory_pressure_listener 1 while the Linux PSI memory-pressure listener runs (needs --prompt-cache-mb and PSI).
+# TYPE davros_memory_pressure_listener gauge
+davros_memory_pressure_listener 1
+# HELP davros_engine_restarts_total Times the scheduler was restarted after a crash.
+# TYPE davros_engine_restarts_total counter
+davros_engine_restarts_total 0
+# HELP davros_services_up 1 while the supervisor of the update checker and config writer runs; 0 while it waits to be restarted (GET /v1/update and POST /v1/config/defaults then answer 503).
+# TYPE davros_services_up gauge
+davros_services_up 1
+# HELP davros_services_crashes_total Crashes of the update checker and config writer (a fault or an error exit); each is restarted after a delay that doubles from 0.1 s to 30 s.
+# TYPE davros_services_crashes_total counter
+davros_services_crashes_total 0
+# HELP davros_loop_stalls_total Server event-loop runs over the 20 ms budget.
+# TYPE davros_loop_stalls_total counter
+davros_loop_stalls_total 0
+# HELP davros_log_dropped_total Log records dropped because the log ring was full (stderr could not keep up).
+# TYPE davros_log_dropped_total counter
+davros_log_dropped_total 0
+# HELP davros_gpu_fence_waits_total GPU steps whose completion a proc waited for on the step's fence (libxtc xtc_accel_wait_fence).
+# TYPE davros_gpu_fence_waits_total counter
+davros_gpu_fence_waits_total 0
+# HELP davros_engine_admit_waits_total Admissions whose wake to the engine waited more than 10 ms for room in its mailbox.
+# TYPE davros_engine_admit_waits_total counter
+davros_engine_admit_waits_total 0
+# HELP davros_engine_mailbox_depth Messages waiting in the engine's mailbox.
+# TYPE davros_engine_mailbox_depth gauge
+davros_engine_mailbox_depth 0
+# HELP davros_engine_mailbox_peak Highest engine mailbox depth since the engine started.
+# TYPE davros_engine_mailbox_peak gauge
+davros_engine_mailbox_peak 1
+# HELP davros_connections_peak Most client connections open at once (libxtc XTC_RES_FDS high-water).
+# TYPE davros_connections_peak gauge
+davros_connections_peak 2
+# HELP davros_connections_deferred_total Accepts deferred at --max-connections (libxtc XTC_RES_FDS rejects).
+# TYPE davros_connections_deferred_total counter
+davros_connections_deferred_total 0
+# HELP davros_request_buffer_bytes Bytes of request buffers held by connections (libxtc XTC_RES_MEM_BYTES of the request procs' memory contexts).
+# TYPE davros_request_buffer_bytes gauge
+davros_request_buffer_bytes 8224
+# HELP davros_request_buffer_bytes_peak Most request-buffer bytes held at once.
+# TYPE davros_request_buffer_bytes_peak gauge
+davros_request_buffer_bytes_peak 8287
+# HELP davros_blocking_pool_calls_in_flight Request blocking-pool calls holding a credit (libxtc xtc_credit).
+# TYPE davros_blocking_pool_calls_in_flight gauge
+davros_blocking_pool_calls_in_flight 0
+# HELP davros_blocking_pool_calls_peak Most request blocking-pool calls in flight at once.
+# TYPE davros_blocking_pool_calls_peak gauge
+davros_blocking_pool_calls_peak 0
+# HELP davros_blocking_pool_window Request blocking-pool calls allowed in flight (DAVROS_POOL_WINDOW).
+# TYPE davros_blocking_pool_window gauge
+davros_blocking_pool_window 48
+# HELP davros_simd_pool_dispatches_total SIMD-pool dispatches.
+# TYPE davros_simd_pool_dispatches_total counter
+davros_simd_pool_dispatches_total 121
+# HELP davros_simd_pool_barrier_seconds_total Of those, seconds the dispatching thread waited for the other workers after its own slice (load imbalance, a preempted worker).
+# TYPE davros_simd_pool_barrier_seconds_total counter
+davros_simd_pool_barrier_seconds_total 0.0020761
+# HELP davros_simd_pool_dispatch_seconds_total Seconds inside SIMD-pool dispatches (matmuls and other parallel kernels on the CPU), every engine's pool.
+# TYPE davros_simd_pool_dispatch_seconds_total counter
+davros_simd_pool_dispatch_seconds_total 0.016473397
+# HELP davros_device_idle_with_work_seconds_total Seconds from the engine learning a device's step finished to its next submit, while requests waited or ran: the engine's own scheduling latency. On the GPU fence path it starts after the fence wake and the collect; davros_gpu_step_gap_seconds is the GPU's idle time.
+# TYPE davros_device_idle_with_work_seconds_total counter
+davros_device_idle_with_work_seconds_total{device="cpu0"} 0.0
+# HELP davros_device_jobs_total Device jobs each device thread ran.
+# TYPE davros_device_jobs_total counter
+davros_device_jobs_total{device="cpu0"} 1
+# HELP davros_device_busy_seconds_total Seconds each device thread spent running device jobs (a GPU step's submit and collect, or a CPU forward pass).
+# TYPE davros_device_busy_seconds_total counter
+davros_device_busy_seconds_total{device="cpu0"} 0.019664368
+# HELP davros_prefix_cache_hits_total Of those, tokens read from the cache instead of computed.
+# TYPE davros_prefix_cache_hits_total counter
+davros_prefix_cache_hits_total 0
+# HELP davros_prefix_cache_queries_total Prompt tokens of requests that could reuse the prefix cache.
+# TYPE davros_prefix_cache_queries_total counter
+davros_prefix_cache_queries_total 1
+# HELP davros_prompt_tokens_total Prompt tokens processed, cached ones included.
+# TYPE davros_prompt_tokens_total counter
+davros_prompt_tokens_total 1
+# HELP davros_request_generation_tokens Generated tokens per request.
+# TYPE davros_request_generation_tokens histogram
+davros_request_generation_tokens_bucket{le="1.0"} 1
+davros_request_generation_tokens_bucket{le="2.0"} 1
+davros_request_generation_tokens_bucket{le="5.0"} 1
+davros_request_generation_tokens_bucket{le="10.0"} 1
+davros_request_generation_tokens_bucket{le="20.0"} 1
+davros_request_generation_tokens_bucket{le="50.0"} 1
+davros_request_generation_tokens_bucket{le="100.0"} 1
+davros_request_generation_tokens_bucket{le="200.0"} 1
+davros_request_generation_tokens_bucket{le="500.0"} 1
+davros_request_generation_tokens_bucket{le="1000.0"} 1
+davros_request_generation_tokens_bucket{le="2000.0"} 1
+davros_request_generation_tokens_bucket{le="5000.0"} 1
+davros_request_generation_tokens_bucket{le="10000.0"} 1
+davros_request_generation_tokens_bucket{le="20000.0"} 1
+davros_request_generation_tokens_bucket{le="50000.0"} 1
+davros_request_generation_tokens_bucket{le="100000.0"} 1
+davros_request_generation_tokens_bucket{le="200000.0"} 1
+davros_request_generation_tokens_bucket{le="500000.0"} 1
+davros_request_generation_tokens_bucket{le="1000000.0"} 1
+davros_request_generation_tokens_bucket{le="+Inf"} 1
+davros_request_generation_tokens_sum 1.0
+davros_request_generation_tokens_count 1
+# HELP davros_request_prompt_tokens Prompt tokens per generation request.
+# TYPE davros_request_prompt_tokens histogram
+davros_request_prompt_tokens_bucket{le="1.0"} 1
+davros_request_prompt_tokens_bucket{le="2.0"} 1
+davros_request_prompt_tokens_bucket{le="5.0"} 1
+davros_request_prompt_tokens_bucket{le="10.0"} 1
+davros_request_prompt_tokens_bucket{le="20.0"} 1
+davros_request_prompt_tokens_bucket{le="50.0"} 1
+davros_request_prompt_tokens_bucket{le="100.0"} 1
+davros_request_prompt_tokens_bucket{le="200.0"} 1
+davros_request_prompt_tokens_bucket{le="500.0"} 1
+davros_request_prompt_tokens_bucket{le="1000.0"} 1
+davros_request_prompt_tokens_bucket{le="2000.0"} 1
+davros_request_prompt_tokens_bucket{le="5000.0"} 1
+davros_request_prompt_tokens_bucket{le="10000.0"} 1
+davros_request_prompt_tokens_bucket{le="20000.0"} 1
+davros_request_prompt_tokens_bucket{le="50000.0"} 1
+davros_request_prompt_tokens_bucket{le="100000.0"} 1
+davros_request_prompt_tokens_bucket{le="200000.0"} 1
+davros_request_prompt_tokens_bucket{le="500000.0"} 1
+davros_request_prompt_tokens_bucket{le="1000000.0"} 1
+davros_request_prompt_tokens_bucket{le="+Inf"} 1
+davros_request_prompt_tokens_sum 1.0
+davros_request_prompt_tokens_count 1
+# HELP davros_request_time_per_output_token_seconds Per request: (end-to-end - time to first token) / (tokens - 1).
+# TYPE davros_request_time_per_output_token_seconds histogram
+davros_request_time_per_output_token_seconds_bucket{le="0.001"} 0
+davros_request_time_per_output_token_seconds_bucket{le="0.0025"} 0
+davros_request_time_per_output_token_seconds_bucket{le="0.005"} 0
+davros_request_time_per_output_token_seconds_bucket{le="0.0075"} 0
+davros_request_time_per_output_token_seconds_bucket{le="0.01"} 0
+davros_request_time_per_output_token_seconds_bucket{le="0.025"} 0
+davros_request_time_per_output_token_seconds_bucket{le="0.05"} 0
+davros_request_time_per_output_token_seconds_bucket{le="0.075"} 0
+davros_request_time_per_output_token_seconds_bucket{le="0.1"} 0
+davros_request_time_per_output_token_seconds_bucket{le="0.15"} 0
+davros_request_time_per_output_token_seconds_bucket{le="0.2"} 0
+davros_request_time_per_output_token_seconds_bucket{le="0.3"} 0
+davros_request_time_per_output_token_seconds_bucket{le="0.4"} 0
+davros_request_time_per_output_token_seconds_bucket{le="0.5"} 0
+davros_request_time_per_output_token_seconds_bucket{le="0.75"} 0
+davros_request_time_per_output_token_seconds_bucket{le="1.0"} 0
+davros_request_time_per_output_token_seconds_bucket{le="2.5"} 0
+davros_request_time_per_output_token_seconds_bucket{le="5.0"} 0
+davros_request_time_per_output_token_seconds_bucket{le="7.5"} 0
+davros_request_time_per_output_token_seconds_bucket{le="10.0"} 0
+davros_request_time_per_output_token_seconds_bucket{le="20.0"} 0
+davros_request_time_per_output_token_seconds_bucket{le="40.0"} 0
+davros_request_time_per_output_token_seconds_bucket{le="80.0"} 0
+davros_request_time_per_output_token_seconds_bucket{le="+Inf"} 0
+davros_request_time_per_output_token_seconds_sum 0.0
+davros_request_time_per_output_token_seconds_count 0
+# HELP davros_request_prefill_time_seconds Seconds from a generation request's start in the engine to its first token.
+# TYPE davros_request_prefill_time_seconds histogram
+davros_request_prefill_time_seconds_bucket{le="0.1"} 1
+davros_request_prefill_time_seconds_bucket{le="0.3"} 1
+davros_request_prefill_time_seconds_bucket{le="0.5"} 1
+davros_request_prefill_time_seconds_bucket{le="0.8"} 1
+davros_request_prefill_time_seconds_bucket{le="1.0"} 1
+davros_request_prefill_time_seconds_bucket{le="1.5"} 1
+davros_request_prefill_time_seconds_bucket{le="2.0"} 1
+davros_request_prefill_time_seconds_bucket{le="2.5"} 1
+davros_request_prefill_time_seconds_bucket{le="5.0"} 1
+davros_request_prefill_time_seconds_bucket{le="10.0"} 1
+davros_request_prefill_time_seconds_bucket{le="15.0"} 1
+davros_request_prefill_time_seconds_bucket{le="20.0"} 1
+davros_request_prefill_time_seconds_bucket{le="30.0"} 1
+davros_request_prefill_time_seconds_bucket{le="40.0"} 1
+davros_request_prefill_time_seconds_bucket{le="50.0"} 1
+davros_request_prefill_time_seconds_bucket{le="60.0"} 1
+davros_request_prefill_time_seconds_bucket{le="120.0"} 1
+davros_request_prefill_time_seconds_bucket{le="240.0"} 1
+davros_request_prefill_time_seconds_bucket{le="480.0"} 1
+davros_request_prefill_time_seconds_bucket{le="960.0"} 1
+davros_request_prefill_time_seconds_bucket{le="1920.0"} 1
+davros_request_prefill_time_seconds_bucket{le="7680.0"} 1
+davros_request_prefill_time_seconds_bucket{le="+Inf"} 1
+davros_request_prefill_time_seconds_sum 0.019949969
+davros_request_prefill_time_seconds_count 1
+# HELP davros_request_queue_time_seconds Seconds a generation request waited for an engine slot.
+# TYPE davros_request_queue_time_seconds histogram
+davros_request_queue_time_seconds_bucket{le="0.1"} 1
+davros_request_queue_time_seconds_bucket{le="0.3"} 1
+davros_request_queue_time_seconds_bucket{le="0.5"} 1
+davros_request_queue_time_seconds_bucket{le="0.8"} 1
+davros_request_queue_time_seconds_bucket{le="1.0"} 1
+davros_request_queue_time_seconds_bucket{le="1.5"} 1
+davros_request_queue_time_seconds_bucket{le="2.0"} 1
+davros_request_queue_time_seconds_bucket{le="2.5"} 1
+davros_request_queue_time_seconds_bucket{le="5.0"} 1
+davros_request_queue_time_seconds_bucket{le="10.0"} 1
+davros_request_queue_time_seconds_bucket{le="15.0"} 1
+davros_request_queue_time_seconds_bucket{le="20.0"} 1
+davros_request_queue_time_seconds_bucket{le="30.0"} 1
+davros_request_queue_time_seconds_bucket{le="40.0"} 1
+davros_request_queue_time_seconds_bucket{le="50.0"} 1
+davros_request_queue_time_seconds_bucket{le="60.0"} 1
+davros_request_queue_time_seconds_bucket{le="120.0"} 1
+davros_request_queue_time_seconds_bucket{le="240.0"} 1
+davros_request_queue_time_seconds_bucket{le="480.0"} 1
+davros_request_queue_time_seconds_bucket{le="960.0"} 1
+davros_request_queue_time_seconds_bucket{le="1920.0"} 1
+davros_request_queue_time_seconds_bucket{le="7680.0"} 1
+davros_request_queue_time_seconds_bucket{le="+Inf"} 1
+davros_request_queue_time_seconds_sum 0.000189439
+davros_request_queue_time_seconds_count 1
+# HELP davros_e2e_request_latency_seconds Seconds from a generation request's arrival to its last token.
+# TYPE davros_e2e_request_latency_seconds histogram
+davros_e2e_request_latency_seconds_bucket{le="0.1"} 1
+davros_e2e_request_latency_seconds_bucket{le="0.3"} 1
+davros_e2e_request_latency_seconds_bucket{le="0.5"} 1
+davros_e2e_request_latency_seconds_bucket{le="0.8"} 1
+davros_e2e_request_latency_seconds_bucket{le="1.0"} 1
+davros_e2e_request_latency_seconds_bucket{le="1.5"} 1
+davros_e2e_request_latency_seconds_bucket{le="2.0"} 1
+davros_e2e_request_latency_seconds_bucket{le="2.5"} 1
+davros_e2e_request_latency_seconds_bucket{le="5.0"} 1
+davros_e2e_request_latency_seconds_bucket{le="10.0"} 1
+davros_e2e_request_latency_seconds_bucket{le="15.0"} 1
+davros_e2e_request_latency_seconds_bucket{le="20.0"} 1
+davros_e2e_request_latency_seconds_bucket{le="30.0"} 1
+davros_e2e_request_latency_seconds_bucket{le="40.0"} 1
+davros_e2e_request_latency_seconds_bucket{le="50.0"} 1
+davros_e2e_request_latency_seconds_bucket{le="60.0"} 1
+davros_e2e_request_latency_seconds_bucket{le="120.0"} 1
+davros_e2e_request_latency_seconds_bucket{le="240.0"} 1
+davros_e2e_request_latency_seconds_bucket{le="480.0"} 1
+davros_e2e_request_latency_seconds_bucket{le="960.0"} 1
+davros_e2e_request_latency_seconds_bucket{le="1920.0"} 1
+davros_e2e_request_latency_seconds_bucket{le="7680.0"} 1
+davros_e2e_request_latency_seconds_bucket{le="+Inf"} 1
+davros_e2e_request_latency_seconds_sum 0.020139408
+davros_e2e_request_latency_seconds_count 1
+# HELP davros_inter_token_latency_seconds Seconds between consecutive tokens sent to one client.
+# TYPE davros_inter_token_latency_seconds histogram
+davros_inter_token_latency_seconds_bucket{le="0.001"} 0
+davros_inter_token_latency_seconds_bucket{le="0.0025"} 0
+davros_inter_token_latency_seconds_bucket{le="0.005"} 0
+davros_inter_token_latency_seconds_bucket{le="0.0075"} 0
+davros_inter_token_latency_seconds_bucket{le="0.01"} 0
+davros_inter_token_latency_seconds_bucket{le="0.025"} 0
+davros_inter_token_latency_seconds_bucket{le="0.05"} 0
+davros_inter_token_latency_seconds_bucket{le="0.075"} 0
+davros_inter_token_latency_seconds_bucket{le="0.1"} 0
+davros_inter_token_latency_seconds_bucket{le="0.15"} 0
+davros_inter_token_latency_seconds_bucket{le="0.2"} 0
+davros_inter_token_latency_seconds_bucket{le="0.3"} 0
+davros_inter_token_latency_seconds_bucket{le="0.4"} 0
+davros_inter_token_latency_seconds_bucket{le="0.5"} 0
+davros_inter_token_latency_seconds_bucket{le="0.75"} 0
+davros_inter_token_latency_seconds_bucket{le="1.0"} 0
+davros_inter_token_latency_seconds_bucket{le="2.5"} 0
+davros_inter_token_latency_seconds_bucket{le="5.0"} 0
+davros_inter_token_latency_seconds_bucket{le="7.5"} 0
+davros_inter_token_latency_seconds_bucket{le="10.0"} 0
+davros_inter_token_latency_seconds_bucket{le="20.0"} 0
+davros_inter_token_latency_seconds_bucket{le="40.0"} 0
+davros_inter_token_latency_seconds_bucket{le="80.0"} 0
+davros_inter_token_latency_seconds_bucket{le="+Inf"} 0
+davros_inter_token_latency_seconds_sum 0.0
+davros_inter_token_latency_seconds_count 0
+# HELP davros_time_to_first_token_seconds Seconds from a generation request's arrival to its first token.
+# TYPE davros_time_to_first_token_seconds histogram
+davros_time_to_first_token_seconds_bucket{le="0.001"} 0
+davros_time_to_first_token_seconds_bucket{le="0.005"} 0
+davros_time_to_first_token_seconds_bucket{le="0.01"} 0
+davros_time_to_first_token_seconds_bucket{le="0.02"} 0
+davros_time_to_first_token_seconds_bucket{le="0.04"} 1
+davros_time_to_first_token_seconds_bucket{le="0.06"} 1
+davros_time_to_first_token_seconds_bucket{le="0.08"} 1
+davros_time_to_first_token_seconds_bucket{le="0.1"} 1
+davros_time_to_first_token_seconds_bucket{le="0.25"} 1
+davros_time_to_first_token_seconds_bucket{le="0.5"} 1
+davros_time_to_first_token_seconds_bucket{le="0.75"} 1
+davros_time_to_first_token_seconds_bucket{le="1.0"} 1
+davros_time_to_first_token_seconds_bucket{le="2.5"} 1
+davros_time_to_first_token_seconds_bucket{le="5.0"} 1
+davros_time_to_first_token_seconds_bucket{le="7.5"} 1
+davros_time_to_first_token_seconds_bucket{le="10.0"} 1
+davros_time_to_first_token_seconds_bucket{le="20.0"} 1
+davros_time_to_first_token_seconds_bucket{le="40.0"} 1
+davros_time_to_first_token_seconds_bucket{le="80.0"} 1
+davros_time_to_first_token_seconds_bucket{le="160.0"} 1
+davros_time_to_first_token_seconds_bucket{le="640.0"} 1
+davros_time_to_first_token_seconds_bucket{le="2560.0"} 1
+davros_time_to_first_token_seconds_bucket{le="+Inf"} 1
+davros_time_to_first_token_seconds_sum 0.020139408
+davros_time_to_first_token_seconds_count 1
+# HELP davros_generations_cancelled_total Total generations stopped via the cancel endpoint.
+# TYPE davros_generations_cancelled_total counter
+davros_generations_cancelled_total 0
+# HELP davros_active_connections Currently open HTTP connections.
+# TYPE davros_active_connections gauge
+davros_active_connections 1
+# HELP davros_tokens_generated_total Total tokens generated across all requests.
+# TYPE davros_tokens_generated_total counter
+davros_tokens_generated_total 1
+# HELP davros_admission_rejections_total Generation requests refused: 429 busy/queue full/timeout, 503 shutdown/restart.
+# TYPE davros_admission_rejections_total counter
+davros_admission_rejections_total{code="429"} 0
+davros_admission_rejections_total{code="503"} 0
+# HELP davros_requests_total Total HTTP requests handled, by status class.
+# TYPE davros_requests_total counter
+davros_requests_total{status="2xx"} 2
+davros_requests_total{status="4xx"} 0
+davros_requests_total{status="5xx"} 0
+# HELP davros_gpu_step_gap_seconds Per GPU step that followed another: seconds the GPU sat idle from the previous step's end to this one's start (GPU clock): fence wake-up, collect, sampling, planning, submit.
+# TYPE davros_gpu_step_gap_seconds histogram
+davros_gpu_step_gap_seconds_bucket{le="1e-05"} 0
+davros_gpu_step_gap_seconds_bucket{le="2.5e-05"} 0
+davros_gpu_step_gap_seconds_bucket{le="5e-05"} 0
+davros_gpu_step_gap_seconds_bucket{le="0.0001"} 0
+davros_gpu_step_gap_seconds_bucket{le="0.00025"} 0
+davros_gpu_step_gap_seconds_bucket{le="0.0005"} 0
+davros_gpu_step_gap_seconds_bucket{le="0.001"} 0
+davros_gpu_step_gap_seconds_bucket{le="0.0025"} 0
+davros_gpu_step_gap_seconds_bucket{le="0.005"} 0
+davros_gpu_step_gap_seconds_bucket{le="0.01"} 0
+davros_gpu_step_gap_seconds_bucket{le="0.025"} 0
+davros_gpu_step_gap_seconds_bucket{le="0.05"} 0
+davros_gpu_step_gap_seconds_bucket{le="0.1"} 0
+davros_gpu_step_gap_seconds_bucket{le="+Inf"} 0
+davros_gpu_step_gap_seconds_sum 0.0
+davros_gpu_step_gap_seconds_count 0
+# HELP davros_device_idle_gap_seconds Per gap: seconds from the engine learning a step finished to the next submit, while requests waited or ran (the engine's scheduling latency; on the GPU fence path davros_gpu_step_gap_seconds is the device's idle time).
+# TYPE davros_device_idle_gap_seconds histogram
+davros_device_idle_gap_seconds_bucket{le="1e-05"} 0
+davros_device_idle_gap_seconds_bucket{le="2.5e-05"} 0
+davros_device_idle_gap_seconds_bucket{le="5e-05"} 0
+davros_device_idle_gap_seconds_bucket{le="0.0001"} 0
+davros_device_idle_gap_seconds_bucket{le="0.00025"} 0
+davros_device_idle_gap_seconds_bucket{le="0.0005"} 0
+davros_device_idle_gap_seconds_bucket{le="0.001"} 0
+davros_device_idle_gap_seconds_bucket{le="0.0025"} 0
+davros_device_idle_gap_seconds_bucket{le="0.005"} 0
+davros_device_idle_gap_seconds_bucket{le="0.01"} 0
+davros_device_idle_gap_seconds_bucket{le="0.025"} 0
+davros_device_idle_gap_seconds_bucket{le="0.05"} 0
+davros_device_idle_gap_seconds_bucket{le="0.1"} 0
+davros_device_idle_gap_seconds_bucket{le="+Inf"} 0
+davros_device_idle_gap_seconds_sum 0.0
+davros_device_idle_gap_seconds_count 0
+# HELP davros_iteration_tokens Tokens (rows) per batched engine step: decode rows plus prompt chunks.
+# TYPE davros_iteration_tokens histogram
+davros_iteration_tokens_bucket{le="1.0"} 1
+davros_iteration_tokens_bucket{le="2.0"} 1
+davros_iteration_tokens_bucket{le="4.0"} 1
+davros_iteration_tokens_bucket{le="8.0"} 1
+davros_iteration_tokens_bucket{le="16.0"} 1
+davros_iteration_tokens_bucket{le="32.0"} 1
+davros_iteration_tokens_bucket{le="64.0"} 1
+davros_iteration_tokens_bucket{le="128.0"} 1
+davros_iteration_tokens_bucket{le="256.0"} 1
+davros_iteration_tokens_bucket{le="512.0"} 1
+davros_iteration_tokens_bucket{le="1024.0"} 1
+davros_iteration_tokens_bucket{le="2048.0"} 1
+davros_iteration_tokens_bucket{le="4096.0"} 1
+davros_iteration_tokens_bucket{le="8192.0"} 1
+davros_iteration_tokens_bucket{le="16384.0"} 1
+davros_iteration_tokens_bucket{le="+Inf"} 1
+davros_iteration_tokens_sum 1.0
+davros_iteration_tokens_count 1
+# HELP davros_blocking_pool_wait_seconds Seconds from a server proc's blocking-pool call to a pool thread starting it.
+# TYPE davros_blocking_pool_wait_seconds histogram
+davros_blocking_pool_wait_seconds_bucket{le="1e-06"} 0
+davros_blocking_pool_wait_seconds_bucket{le="2.5e-06"} 0
+davros_blocking_pool_wait_seconds_bucket{le="5e-06"} 0
+davros_blocking_pool_wait_seconds_bucket{le="1e-05"} 0
+davros_blocking_pool_wait_seconds_bucket{le="2.5e-05"} 0
+davros_blocking_pool_wait_seconds_bucket{le="5e-05"} 0
+davros_blocking_pool_wait_seconds_bucket{le="0.0001"} 0
+davros_blocking_pool_wait_seconds_bucket{le="0.00025"} 0
+davros_blocking_pool_wait_seconds_bucket{le="0.0005"} 0
+davros_blocking_pool_wait_seconds_bucket{le="0.001"} 0
+davros_blocking_pool_wait_seconds_bucket{le="0.0025"} 0
+davros_blocking_pool_wait_seconds_bucket{le="0.005"} 0
+davros_blocking_pool_wait_seconds_bucket{le="0.01"} 0
+davros_blocking_pool_wait_seconds_bucket{le="0.025"} 0
+davros_blocking_pool_wait_seconds_bucket{le="0.05"} 0
+davros_blocking_pool_wait_seconds_bucket{le="0.1"} 0
+davros_blocking_pool_wait_seconds_bucket{le="0.25"} 0
+davros_blocking_pool_wait_seconds_bucket{le="0.5"} 0
+davros_blocking_pool_wait_seconds_bucket{le="1.0"} 0
+davros_blocking_pool_wait_seconds_bucket{le="+Inf"} 0
+davros_blocking_pool_wait_seconds_sum 0.0
+davros_blocking_pool_wait_seconds_count 0
+# HELP davros_device_handoff_seconds Seconds from the engine submitting a job to the device thread starting it.
+# TYPE davros_device_handoff_seconds histogram
+davros_device_handoff_seconds_bucket{le="1e-06"} 0
+davros_device_handoff_seconds_bucket{le="2.5e-06"} 0
+davros_device_handoff_seconds_bucket{le="5e-06"} 0
+davros_device_handoff_seconds_bucket{le="1e-05"} 0
+davros_device_handoff_seconds_bucket{le="2.5e-05"} 0
+davros_device_handoff_seconds_bucket{le="5e-05"} 0
+davros_device_handoff_seconds_bucket{le="0.0001"} 2
+davros_device_handoff_seconds_bucket{le="0.00025"} 2
+davros_device_handoff_seconds_bucket{le="0.0005"} 2
+davros_device_handoff_seconds_bucket{le="0.001"} 2
+davros_device_handoff_seconds_bucket{le="0.0025"} 2
+davros_device_handoff_seconds_bucket{le="0.005"} 2
+davros_device_handoff_seconds_bucket{le="0.01"} 2
+davros_device_handoff_seconds_bucket{le="0.025"} 2
+davros_device_handoff_seconds_bucket{le="0.05"} 2
+davros_device_handoff_seconds_bucket{le="0.1"} 2
+davros_device_handoff_seconds_bucket{le="0.25"} 2
+davros_device_handoff_seconds_bucket{le="0.5"} 2
+davros_device_handoff_seconds_bucket{le="1.0"} 2
+davros_device_handoff_seconds_bucket{le="+Inf"} 2
+davros_device_handoff_seconds_sum 0.000174182
+davros_device_handoff_seconds_count 2
+# HELP davros_step_seconds Seconds per batched engine step (one forward pass over every running request), engine submit to completion.
+# TYPE davros_step_seconds histogram
+davros_step_seconds_bucket{le="0.0005"} 0
+davros_step_seconds_bucket{le="0.001"} 0
+davros_step_seconds_bucket{le="0.0025"} 0
+davros_step_seconds_bucket{le="0.005"} 0
+davros_step_seconds_bucket{le="0.0075"} 0
+davros_step_seconds_bucket{le="0.01"} 0
+davros_step_seconds_bucket{le="0.025"} 1
+davros_step_seconds_bucket{le="0.05"} 1
+davros_step_seconds_bucket{le="0.075"} 1
+davros_step_seconds_bucket{le="0.1"} 1
+davros_step_seconds_bucket{le="0.25"} 1
+davros_step_seconds_bucket{le="0.5"} 1
+davros_step_seconds_bucket{le="1.0"} 1
+davros_step_seconds_bucket{le="2.5"} 1
+davros_step_seconds_bucket{le="5.0"} 1
+davros_step_seconds_bucket{le="10.0"} 1
+davros_step_seconds_bucket{le="+Inf"} 1
+davros_step_seconds_sum 0.01959732500836253
+davros_step_seconds_count 1
