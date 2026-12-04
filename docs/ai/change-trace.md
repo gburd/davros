@@ -204,6 +204,25 @@
 - Open: Qwen3.8, the IQ expert dots (5-106), MiniMax-M2's 83 GB split file (needs more than
   64 GB of RAM).
 
+### 2026-12-04: --expert-stream beside a GPU, a draft beside GPU parts (w8-place, 5-56, 3-17, 5-124)
+
+- What: `--expert-stream` with one GPU `--device` runs as the MoE split: the host layers read their
+  experts through the RAM cache (moe_ffn_forward_rows_partial already acquires from it), only the
+  host's FFN tensors and the embedding stay resident (`MoeStreamOpts.host_ffn_only`), prompt steps
+  never stream to the GPU, and a start that is not a split is refused. With `--moe-cache-mib` the
+  Vulkan cache's refills read through the host's cache (`DvHostFfn.expert_get/put`, backend ABI 18,
+  `DV_ABI_HOST_FFN_STREAM`). `--draft-model` drafts beside GPU-only parts: the core
+  keeps the draft where its plan thread has the SIMD pool (`pool_free`; `batch_core_drafts`).
+  The MoE split's two-group decision is cached (`DvHostFfn.groups_rows`, `placement_moe_*`,
+  review F9, row 5-124; only a measured decision is cached, keyed on `--expert-stream` too,
+  review w8-place-3 F18, F19).
+- Why: ROADMAP 5.8 "`--expert-stream` with `--device`" and 3.7 "a draft model beside device
+  parts".
+- Verified: e2e_moe_split (streamed split text = the split's 8/8, cached 8/8; plants caught) on
+  llvmpipe, UHD 630 and CUDA (RTX); test_backend_split 168/168 (30 refills through expert_get,
+  plant 167/168); e2e_gpu_spec 13/13 on llvmpipe, RTX Vulkan and CUDA (draft text = --spec off);
+  c7i matrices p19-p21.
+
 ### 2026-12-03: placement rows 5-39, 5-40, 5-42 (part 3), 2-27 (wip/w8-place, ROADMAP 5.4, 5.6)
 
 - What: `--placement auto` times a one-row decode step of its fitted MoE split against every layer's
