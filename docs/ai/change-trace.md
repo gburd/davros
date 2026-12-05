@@ -4,6 +4,36 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-05. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-05: CPU attention at long contexts: prompt blocks by query count, grouped GQA decode (wip/w8-cpuk4, ROADMAP 1.9 / 3.2, row 1-07)
+
+- What: rows_read_tiled (transformer/attention.c) sizes a prompt block by query vectors
+  (ROWS_TILE_QUERIES 96; the block's scratch at most 16 MiB a thread and 128 MiB a pool) instead
+  of a 512 KiB score budget, and with a pool splits rows so the items fill it (rows_tile_even: a
+  multiple of the threads, else two a thread, else the most blocks of 8 rows for a head an item
+  or 1 row for a whole group an item); the AVX-512 value
+  tile walks keys outermost. Decode with GQA runs attn_decode_grouped: scores by (KV head, 256
+  keys), softmax per head, values by (KV head, 16 columns), each K and V row read once a group.
+  The value tile (math/attn_tile.h) takes a row stride and a column count. Only the generic
+  attention path (Llama, Qwen2.5, Mistral, StarCoder2, and Qwen3 1.7B/8B/14B, whose head width is
+  dim/n_heads); the other QK-norm models (Qwen3 0.6B/4B/32B, Gemma, Phi), MLA and hybrid models
+  are untouched.
+- Why: 1-04's frontier sweep had davros behind llama.cpp from 16k (prefill) and 8k (decode) on
+  Qwen2.5-7B Q8_0; the profile showed blocks of one row at 16k (each row re-reading the whole
+  context) and decode reading each KV row 7 times (one per query head).
+- Bits: unchanged; every score is tn_vec_dot's, every output the same tn_vec_saxpy() chain in key
+  order. test_forward checks a pooled grouped decode against the serial one bit for bit, with
+  and without a sliding window; test_forward_batch checks the block plan on 1 to 192 threads.
+- Memory: the prompt scratch is grow-only, per dispatching thread, and outside the KV budget
+  (kv_strategy.c). Review w8-cpuk-5 measured 1.4 GiB at 192 threads with a per-thread cap only;
+  with the pool cap the branch adds 84 MiB at 8 threads and nothing at 96 or 192 (32k).
+- F5 (review w8-cpuk-5b): an 8-row floor on whole-group items made 8k at 96 threads fall back to
+  a head an item, 10% below master; the group floor of 1 row gives master's plan there
+  (evidence/r107c). 4k at 48 threads stays 3% below master.
+- Measured: see the two commits and evidence/r107 (c7i 8488C, 8 threads); end to end at 32k
+  prefill 20.2 -> 32.1 tok/s and decode 2.45 -> 4.79 (llama.cpp 26.5 and 3.73 on the same host).
+- Not done: softmax's scalar expf (about 30% of a 32k prompt step now); F16 KV (llama.cpp's
+  default) would halve the bytes decode reads.
+
 ### 2026-12-05: check-dst includes the sim libxtc -isystem (wip/w8-xtc8g, row 4-31)
 
 - What: Makefile DST_XTC_CFLAGS, the xtc-sim pkg-config cflags with -I turned into -isystem,

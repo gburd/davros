@@ -487,6 +487,32 @@ static void test_forward_parallel_and_tiled_attention(void) {
   attn_parallel_min_ctx_set(ATTN_PARALLEL_MIN_CTX_DEFAULT);
   threadpool_destroy(tp);
   free_synthetic_weights(&w, &cfg);
+
+  /* The grouped decode (heads of 32, two query heads a KV head, keys in
+   * more than one 256-key item): pooled equals serial bit for bit. */
+  cfg = tiny_config();
+  cfg.dim = 128;
+  cfg.hidden_dim = 64;
+  cfg.n_heads = 4;
+  cfg.n_kv_heads = 2;
+  cfg.seq_len = 600;
+  alloc_synthetic_weights(&w, &cfg);
+  float *gs = malloc((size_t)cfg.vocab_size * sizeof(float));
+  float *gp = malloc((size_t)cfg.vocab_size * sizeof(float));
+  run_positions(&cfg, &w, NULL, 590, gs);
+  tp = threadpool_create(4);
+  run_positions(&cfg, &w, tp, 590, gp);
+  TEST_ASSERT(memcmp(gs, gp, (size_t)cfg.vocab_size * sizeof(float)) == 0,
+              "grouped GQA decode is bit-identical to serial");
+  cfg.swa_window = 300;   /* every layer slides; past 512 the grouped decode runs */
+  run_positions(&cfg, &w, NULL, 590, gs);
+  run_positions(&cfg, &w, tp, 590, gp);
+  TEST_ASSERT(memcmp(gs, gp, (size_t)cfg.vocab_size * sizeof(float)) == 0,
+              "grouped GQA decode keeps the sliding window");
+  threadpool_destroy(tp);
+  free(gs);
+  free(gp);
+  free_synthetic_weights(&w, &cfg);
 }
 
 /* Plan 8.5: the int8 KV cache must track the F32 cache closely. */

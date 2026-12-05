@@ -32,10 +32,11 @@ void tn_attn_tile_scores(float *S, size_t ld, const float *Q, int nq, const floa
                          int hd, float scale);
 
 /* For each q < nq, for j = 0 .. nk - 1 in order:
- * tn_vec_saxpy(O + q * o_ld, P[q * p_ld + j], V + j * hd, hd), bit for bit.
- * Needs tn_attn_tile_ok(hd). */
+ * tn_vec_saxpy(O + q * o_ld, P[q * p_ld + j], V + j * v_ld, ncols), bit for
+ * bit: ncols columns of V's rows, v_ld floats apart, so a caller may split a
+ * head's columns between threads. Needs tn_attn_tile_ok(ncols). */
 void tn_attn_tile_values(float *O, size_t o_ld, const float *P, size_t p_ld, int nq,
-                         const float *V, int nk, int hd);
+                         const float *V, size_t v_ld, int nk, int ncols);
 
 /* The kernels behind the two calls above (attn_tile_avx512.c and
  * attn_tile_avx2.c, each in a build with its ISA). Call them through
@@ -43,10 +44,10 @@ void tn_attn_tile_values(float *O, size_t o_ld, const float *P, size_t p_ld, int
 void tn_attn_scores_avx512(float *S, size_t ld, const float *Q, int nq, const float *K, int nk,
                            int hd, float scale);
 void tn_attn_values_avx512(float *O, size_t o_ld, const float *P, size_t p_ld, int nq,
-                           const float *V, int nk, int hd);
+                           const float *V, size_t v_ld, int nk, int ncols);
 void tn_attn_scores_avx2(float *S, size_t ld, const float *Q, int nq, const float *K, int nk,
                          int hd, float scale);
 void tn_attn_values_avx2(float *O, size_t o_ld, const float *P, size_t p_ld, int nq,
-                         const float *V, int nk, int hd);
+                         const float *V, size_t v_ld, int nk, int ncols);
 
 #endif /* TN_ATTN_TILE_H */

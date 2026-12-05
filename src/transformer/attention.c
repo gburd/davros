@@ -162,6 +162,97 @@ static void attn_heads_task(void *arg, int thread_id, int start, int end) {
   for (int h = start; h < end; h++) attn_one_head((const AttnHeadArgs *)arg, h);
 }
 
+/* ── Grouped decode (2026-12-05, row 1-07) ──────────────────────────────────
+ *
+ * attn_one_head reads its KV head's K and V once per query head, so with
+ * GQA (kv_mul query heads a KV head) a decode step reads each row kv_mul
+ * times: 7 for Qwen2.5-7B, where attention was 3/4 of a decode step at 16k
+ * tokens. The grouped decode reads each row once for the group, in three
+ * passes over the pool:
+ *   scores: an item is one KV head and a run of ATTN_DEC_KEYS keys; the
+ *     group's query vectors through the score tile into each head's s->att
+ *     row (tn_vec_dot's bits, times the scale);
+ *   softmax: one item per query head, tn_softmax over its row;
+ *   values: an item is one KV head and 16 columns of its V rows; the value
+ *     tile adds every key's row in key order, which is attn_one_head's
+ *     tn_vec_saxpy() sequence column by column, so every output keeps its
+ *     bits.
+ * Used where the tiles run, the KV is F32, the step reads no wrapped
+ * window (as rows_read_tiled) and attends to ATTN_DEC_MIN_CTX positions or
+ * more (below that the three dispatches cost more than the reads they
+ * save: SmolLM2-135M at 100 tokens ran 5.8% slower, 2026-12-05); else
+ * attn_one_head runs per head. */
+#define ATTN_DEC_KEYS 256
+#define ATTN_DEC_MIN_CTX 512
+
+typedef struct {
+  const AttnHeadArgs *a;
+  int t0, valid_ctx, key_items, col_items;
+} AttnDecArgs;
+
+static void attn_dec_scores_task(void *arg, int thread_id, int start, int end) {
+  (void)thread_id;
+  const AttnDecArgs *d = (const AttnDecArgs *)arg;
+  const AttnHeadArgs *a = d->a;
+  RunState *s = a->s;
+  const int hd = a->head_dim;
+  for (int item = start; item < end; item++) {
+    const int kvh = item / d->key_items, k0 = d->t0 + (item % d->key_items) * ATTN_DEC_KEYS;
+    const int k1 = k0 + ATTN_DEC_KEYS < d->valid_ctx ? k0 + ATTN_DEC_KEYS : d->valid_ctx;
+    const int h0 = kvh * a->kv_mul;
+    float *S = s->att + (size_t)h0 * a->max_seq;
+    for (int t = k0, n; t < k1; t += n) {
+      size_t r = head_rows(s, a->layer, kvh, a->n_kv_heads, a->pos, d->valid_ctx, t, &n);
+      if (n > k1 - t) n = k1 - t;
+      tn_attn_tile_scores(S + t, (size_t)a->max_seq, s->q + (size_t)h0 * hd, a->kv_mul,
+                          s->key_cache + r * (size_t)hd, n, hd, a->inv_sqrt_head_dim);
+    }
+  }
+}
+
+static void attn_dec_softmax_task(void *arg, int thread_id, int start, int end) {
+  (void)thread_id;
+  const AttnDecArgs *d = (const AttnDecArgs *)arg;
+  for (int h = start; h < end; h++)
+    tn_softmax(d->a->s->att + (size_t)h * d->a->max_seq + d->t0, d->valid_ctx - d->t0);
+}
+
+static void attn_dec_values_task(void *arg, int thread_id, int start, int end) {
+  (void)thread_id;
+  const AttnDecArgs *d = (const AttnDecArgs *)arg;
+  const AttnHeadArgs *a = d->a;
+  RunState *s = a->s;
+  const int hd = a->head_dim;
+  for (int item = start; item < end; item++) {
+    const int kvh = item / d->col_items, c0 = (item % d->col_items) * 16, h0 = kvh * a->kv_mul;
+    float *O = s->xb + (size_t)h0 * hd + c0;
+    for (int q = 0; q < a->kv_mul; q++) memset(O + (size_t)q * hd, 0, 16 * sizeof(float));
+    for (int t = d->t0, n; t < d->valid_ctx; t += n) {
+      size_t r = head_rows(s, a->layer, kvh, a->n_kv_heads, a->pos, d->valid_ctx, t, &n);
+      tn_attn_tile_values(O, (size_t)hd, s->att + (size_t)h0 * a->max_seq + t,
+                          (size_t)a->max_seq, a->kv_mul, s->value_cache + r * (size_t)hd + c0,
+                          (size_t)hd, n, 16);
+    }
+  }
+}
+
+/* The grouped decode for a's step when it applies (see above); 0 when
+ * attn_one_head must run per head instead. */
+static int attn_decode_grouped(const AttnHeadArgs *a, int n_heads, ThreadPool *tp) {
+  RunState *s = a->s;
+  if (a->kv_mul < 2 || a->use_tiled || s->kv_type != KV_TYPE_F32 ||
+      a->pos >= s->sw.window_size || !tn_attn_tile_ok(a->head_dim))
+    return 0;
+  const int valid_ctx = sw_valid_count(&s->sw, a->pos);
+  if (valid_ctx < ATTN_DEC_MIN_CTX) return 0;
+  AttnDecArgs d = { a, attn_window_start(valid_ctx, a->window), valid_ctx, 0, a->head_dim / 16 };
+  d.key_items = (valid_ctx - d.t0 + ATTN_DEC_KEYS - 1) / ATTN_DEC_KEYS;
+  threadpool_dispatch(tp, attn_dec_scores_task, &d, a->n_kv_heads * d.key_items);
+  threadpool_dispatch(tp, attn_dec_softmax_task, &d, n_heads);
+  threadpool_dispatch(tp, attn_dec_values_task, &d, a->n_kv_heads * d.col_items);
+  return 1;
+}
+
 void attention_forward(RunState *s, const TransformerWeights *w,
                        const Config *cfg, const MoEConfig *mc,
                        int layer, int pos, ThreadPool *tp) {
@@ -355,10 +446,12 @@ void attention_forward(RunState *s, const TransformerWeights *w,
      * enough for the dispatch to pay off (--attn-parallel-min-ctx). */
     int valid_ctx = sw_valid_count(&s->sw, pos);
     int min_ctx = attn_parallel_min_ctx_get();
-    if (tp && n_heads > 1 && min_ctx > 0 && valid_ctx >= min_ctx)
-      threadpool_dispatch(tp, attn_heads_task, &ha, n_heads);
-    else
+    if (tp && n_heads > 1 && min_ctx > 0 && valid_ctx >= min_ctx) {
+      if (!attn_decode_grouped(&ha, n_heads, tp))
+        threadpool_dispatch(tp, attn_heads_task, &ha, n_heads);
+    } else {
       attn_heads_task(&ha, 0, 0, n_heads);
+    }
   }
   if (t_step) {
       tn_step_timing_add(TN_STEP_11_ATTN_SCORE,
@@ -554,7 +647,8 @@ static void rows_tile_item(const RowsTileArgs *a, int thread_id, int item) {
   for (int t = 0, n; t <= p0; t += n) {
     size_t r = head_rows(s, ra->layer, kvh, n_kv, vmax - 1, vmax, t, &n);
     if (n > p0 + 1 - t) n = p0 + 1 - t;
-    tn_attn_tile_values(O, (size_t)hd, S + t, ld, nq, s->value_cache + r * (size_t)hd, n, hd);
+    tn_attn_tile_values(O, (size_t)hd, S + t, ld, nq, s->value_cache + r * (size_t)hd,
+                        (size_t)hd, n, hd);
   }
   for (int t = p0 + 1, n; t < vmax; t += n) {
     size_t r = head_rows(s, ra->layer, kvh, n_kv, vmax - 1, vmax, t, &n);

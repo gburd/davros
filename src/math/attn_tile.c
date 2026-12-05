@@ -69,17 +69,18 @@ void tn_attn_tile_scores(float *S, size_t ld, const float *Q, int nq, const floa
 }
 
 void tn_attn_tile_values(float *O, size_t o_ld, const float *P, size_t p_ld, int nq,
-                         const float *V, int nk, int hd) {
+                         const float *V, size_t v_ld, int nk, int ncols) {
     switch (at_form()) {
 #if TN_HAS_AVX512
-    case AT_AVX512: tn_attn_values_avx512(O, o_ld, P, p_ld, nq, V, nk, hd); break;
+    case AT_AVX512: tn_attn_values_avx512(O, o_ld, P, p_ld, nq, V, v_ld, nk, ncols); break;
 #endif
 #if TN_HAS_AVX2
-    case AT_AVX2: tn_attn_values_avx2(O, o_ld, P, p_ld, nq, V, nk, hd); break;
+    case AT_AVX2: tn_attn_values_avx2(O, o_ld, P, p_ld, nq, V, v_ld, nk, ncols); break;
 #endif
     default: break;
     }
 #if !TN_HAS_AVX2 && !TN_HAS_AVX512
-    (void)O; (void)o_ld; (void)P; (void)p_ld; (void)nq; (void)V; (void)nk; (void)hd;
+    (void)O; (void)o_ld; (void)P; (void)p_ld; (void)nq; (void)V; (void)v_ld; (void)nk;
+    (void)ncols;
 #endif
 }

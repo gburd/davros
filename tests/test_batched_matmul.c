@@ -448,7 +448,7 @@ static void test_attn_tiles_same_bits(void) {
         fill_floats(O, NQ * hd, 80u + (unsigned)hd);
         float O0[NQ * 128];
         memcpy(O0, O, sizeof(O0));
-        tn_attn_tile_values(O, (size_t)hd, S, 48, NQ, V, NK, hd);
+        tn_attn_tile_values(O, (size_t)hd, S, 48, NQ, V, (size_t)hd, NK, hd);
         for (int q = 0; q < NQ; q++) {
             memcpy(R, O0 + q * hd, (size_t)hd * sizeof(float));
             for (int j = 0; j < NK; j++) tn_vec_saxpy(R, S[q * 48 + j], V + j * hd, hd);

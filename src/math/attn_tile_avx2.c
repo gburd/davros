@@ -95,10 +95,11 @@ AT_INLINE void at2_values_tile(float *O, size_t o_ld, const float *P, size_t p_l
 }
 
 void tn_attn_values_avx2(float *O, size_t o_ld, const float *P, size_t p_ld, int nq,
-                         const float *V, int nk, int hd) {
+                         const float *V, size_t v_ld, int nk, int ncols) {
+    const int hd = (int)v_ld;   /* the tile's row stride */
     for (int j0 = 0; j0 < nk; j0 += AT2_VK) {
         const int kn = nk - j0 < AT2_VK ? nk - j0 : AT2_VK;
-        for (int c0 = 0; c0 < hd; c0 += 16) {
+        for (int c0 = 0; c0 < ncols; c0 += 16) {
             const float *Vj = V + (size_t)j0 * hd + c0;
             for (int q0 = 0; q0 < nq; q0 += AT2_VQ) {
                 float *Oq = O + (size_t)q0 * o_ld + c0;
