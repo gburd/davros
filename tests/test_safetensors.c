@@ -932,6 +932,33 @@ static void test_awq(void) {
     TEST_ASSERT(m && m->n_owned == owned2,
                 "the repacked experts are freed once stacked (owned buffers do not grow with "
                 "the expert count)");
+    /* Each stack frees its experts before the next one is made: at most
+     * the repacked four plus one stack of four (eight experts' worth),
+     * never every stack beside every expert. */
+    TEST_ASSERT(m && m->experts_live == 4 && m->experts_peak == 8,
+                "one stack at a time beside the repacked experts");
+    src_model_close(m);
+    /* Two layers: a free deferred to the end of the load would hold both
+     * stacks beside both layers' experts (16); per stack it is 12. */
+    write_text(dir, "config.json",
+               "{\"model_type\":\"qwen3_moe\",\"hidden_size\":64,\"intermediate_size\":64,"
+               "\"moe_intermediate_size\":64,\"num_hidden_layers\":2,\"num_attention_heads\":2,"
+               "\"num_key_value_heads\":2,\"vocab_size\":8,\"rms_norm_eps\":1e-05,"
+               "\"num_experts\":4,\"num_experts_per_tok\":1,\"quantization_config\":"
+               "{\"quant_method\":\"awq\",\"bits\":4,\"group_size\":32,\"version\":\"gemm\"}}");
+    static char nm[12][64];
+    StT x8[24];
+    for (int i = 0; i < 12; i++) {
+        snprintf(nm[i], sizeof(nm[i]), "model.layers.1.%s", x4[i].name + strlen("model.layers.0."));
+        x8[i] = x4[i];
+        x8[12 + i] = x4[i];
+        x8[12 + i].name = nm[i];
+    }
+    write_tensors(dir, x8, 24);
+    m = NULL;
+    TEST_ASSERT_EQ(src_model_open(&m, dir), TN_OK, "two layers of four AWQ experts open");
+    TEST_ASSERT(m && m->experts_live == 8 && m->experts_peak == 12,
+                "two layers: each stack frees its experts as it is made (peak 12, not 16)");
     src_model_close(m);
     write_text(dir, "config.json",
                "{\"model_type\":\"qwen3_moe\",\"hidden_size\":64,\"intermediate_size\":64,"

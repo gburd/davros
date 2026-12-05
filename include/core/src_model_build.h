@@ -26,6 +26,10 @@ struct SrcModel {
     int         n_shards;
     void      **owned;        /* buffers the header points at: arrays, converted tensors */
     size_t      n_owned, cap_owned;
+    /* AWQ/GPTQ experts alive while loading, in experts' worth (a repacked
+     * expert 1, a layer's stack its expert count), and the most at once:
+     * tests check each stack frees its experts before the next one. */
+    int         experts_live, experts_peak;
     size_t      bytes;        /* the source's file bytes (all shards) */
     uint64_t    id;           /* src_model_id() */
 };

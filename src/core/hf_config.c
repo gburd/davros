@@ -1054,6 +1054,13 @@ static void q_block_widen(int from, int to, const uint8_t *b, uint8_t *o) {
     memcpy(o + 2, &qh, 4);
 }
 
+/* Counts d experts' worth of AWQ/GPTQ buffers in or out (SrcModel
+ * experts_live). */
+static void experts_count(SrcModel *m, int d) {
+    m->experts_live += d;
+    if (m->experts_live > m->experts_peak) m->experts_peak = m->experts_live;
+}
+
 /* A layer's repacked experts of one kind (w) stacked into one tensor. The
  * experts may have come out as different types (an AWQ expert whose zeros
  * are all 8 is Q4_0, another Q5_0; an act-order one Q8_0): all take the
@@ -1074,6 +1081,7 @@ static TernaryError stack_quant_experts(SrcModel *m, Experts *x, int l, int w, c
     const size_t one = (size_t)(q0->rows * (q0->cols / 32)) * q_block_bytes(type);
     uint8_t *buf = (uint8_t *)src_own(m, malloc(one * (size_t)x->n_expert));
     if (!buf) return TN_ERR_OOM;
+    experts_count(m, x->n_expert);
     for (int e = 0; e < x->n_expert; e++) {
         HfQuantOut *q = expert_q(x, l, w, e);
         uint8_t *dst = buf + (size_t)e * one;
@@ -1090,6 +1098,7 @@ static TernaryError stack_quant_experts(SrcModel *m, Experts *x, int l, int w, c
          * experts are not resident twice. */
         free(q->data);
         q->data = NULL;
+        experts_count(m, -1);
     }
     uint64_t dims[3] = { q0->cols, q0->rows, (uint64_t)x->n_expert };
     return src_tensor_add(m, name, type, 3, dims, buf, one * (size_t)x->n_expert)
@@ -1353,6 +1362,7 @@ static int quant_tensor(SrcModel *m, const StEntry *e, const HfShape *s, Experts
         /* Stacked with the layer's other experts at the end (stack_experts),
          * which frees this buffer once it is copied into the stack. */
         *expert_q(x, el, ew, ee) = q;
+        experts_count(m, 1);
         quant_release(&p);
         return 1;
     }
