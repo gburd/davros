@@ -80,8 +80,8 @@ void tn_attn_scores_avx512(float *S, size_t ld, const float *Q, int nq, const fl
 }
 
 /* Queries per value tile and keys per pass: AT_VQ queries x 64 columns
- * are 24 accumulators, and AT_VK rows of 64 columns (16 KiB) stay in L1
- * while every query tile reads them. */
+ * are 24 accumulators, and AT_VK rows (32 KiB at head_dim 128) stay in L1
+ * while every query tile and column piece reads them. */
 #define AT_VQ 6
 #define AT_VK 64
 
@@ -122,11 +122,13 @@ AT_INLINE void at_values_nc(float *O, size_t o_ld, const float *P, size_t p_ld, 
 
 void tn_attn_values_avx512(float *O, size_t o_ld, const float *P, size_t p_ld, int nq,
                            const float *V, int nk, int hd) {
-    /* Columns in pieces of 64, the last of 16 to 64 (hd is a multiple of 16). */
-    for (int c0 = 0; c0 < hd; c0 += 64) {
-        const int nc = hd - c0 < 64 ? (hd - c0) / 16 : 4;
-        for (int j0 = 0; j0 < nk; j0 += AT_VK) {
-            const int kn = nk - j0 < AT_VK ? nk - j0 : AT_VK;
+    /* Keys in passes of AT_VK, each pass's columns in pieces of 64, the last
+     * of 16 to 64 (hd is a multiple of 16): a pass's V rows are read once
+     * from memory and again from L1 for the other pieces. */
+    for (int j0 = 0; j0 < nk; j0 += AT_VK) {
+        const int kn = nk - j0 < AT_VK ? nk - j0 : AT_VK;
+        for (int c0 = 0; c0 < hd; c0 += 64) {
+            const int nc = hd - c0 < 64 ? (hd - c0) / 16 : 4;
             const float *Vj = V + (size_t)j0 * hd + c0;
             for (int q0 = 0; q0 < nq; q0 += AT_VQ) {
                 float *Oq = O + (size_t)q0 * o_ld + c0;

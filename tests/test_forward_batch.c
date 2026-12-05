@@ -25,6 +25,7 @@
 #include "kv_cache/kv_pool.h"
 #include "kv_cache/kv_quant_ops.h"
 #include "kv_cache/kv_strategy.h"
+#include "transformer/attention.h"
 #include "transformer/attn_tiled.h"
 #include "threading/thread_pool.h"
 
@@ -492,6 +493,38 @@ static void test_tiled_rows_match_one_row(void) {
     for (int a = 0; a < 3; a++)
         for (int i = 0; i < 3; i++) run_state_free(&all[a][i]);
     free_dense_ternary_model(&w);
+}
+
+/* The tiled prompt attention's block plan on every pool size up to 192
+ * threads (a c7i.48xlarge): a head per item fills the pool (or makes the
+ * most blocks of 8 rows), a whole group per item gives two items a thread
+ * whenever one-row blocks would (else rows_read_tiled falls back to a head
+ * per item, which reads K and V once a head: review w8-cpuk-5b, F5), and
+ * the pool's scratch stays within 128 MiB unless a block is one row.
+ * Qwen2.5-7B (28 heads, 7 a KV head, 128 wide) and SmolLM2-135M (9, 3,
+ * 64), a 128- and a 37-row run, 1k and 32k positions. */
+static void test_tile_rows_fill_the_pool(void) {
+    static const int shape[2][3] = { { 28, 7, 128 }, { 9, 3, 64 } };
+    static const int rows[2] = { 128, 37 }, pos[2] = { 1024, 32640 };
+    int bad_items = 0, bad_group = 0, bad_bytes = 0;
+    for (int m = 0; m < 2; m++)
+        for (int n = 0; n < 2; n++)
+            for (int p = 0; p < 2; p++)
+                for (int t = 1; t <= 192; t++)
+                    for (int g = 1; g <= shape[m][1]; g += shape[m][1] - 1) {
+                        const int H = shape[m][0], hd = shape[m][2], nr = rows[n];
+                        const size_t ld = (size_t)pos[p] + (size_t)nr + 16;
+                        const int r = attention_tile_rows(ld, hd, g, H, nr, t);
+                        const int items = (nr + r - 1) / r * (H / g);
+                        const double bytes = (double)t * r * g * (double)(ld + 2 * hd) * 4;
+                        if (g == 1 && items < t && items < H * (nr / 8)) bad_items++;
+                        if (g > 1 && t > 1 && items < 2 * t && nr * (H / g) >= 2 * t)
+                            bad_group++;
+                        if (r > 1 && bytes > 128.0 * 1024 * 1024) bad_bytes++;
+                    }
+    TEST_ASSERT(bad_items == 0, "a head per item fills every pool up to 192 threads");
+    TEST_ASSERT(bad_group == 0, "a group per item gives two items a thread where rows allow");
+    TEST_ASSERT(bad_bytes == 0, "the prompt attention's scratch stays within 128 MiB a pool");
 }
 
 
@@ -1465,6 +1498,7 @@ int main(void) {
     RUN_TEST(test_dense_batch_matches_sequential_with_lora);
     RUN_TEST(test_forward_multi_matches_sequential);
     RUN_TEST(test_tiled_rows_match_one_row);
+    RUN_TEST(test_tile_rows_fill_the_pool);
     RUN_TEST(test_forward_multi_mixed_lora);
     RUN_TEST(test_paged_matches_contiguous);
     RUN_TEST(test_paged_matches_contiguous_i8);

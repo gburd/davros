@@ -69,4 +69,12 @@ TernaryError attention_forward_multi(RunState *const *states, const int *pos_arr
                                      const Config *cfg, const MoEConfig *mc, int layer,
                                      int n_tokens, ThreadPool *tp);
 
+/*
+ * Rows per block of the tiled CPU prompt attention for a step of n_rows
+ * rows: score rows ld floats apart, head_dim hd, `group` of n_heads query
+ * heads an item, on `threads` threads (1 without a pool). Exposed for
+ * tests.
+ */
+int attention_tile_rows(size_t ld, int hd, int group, int n_heads, int n_rows, int threads);
+
 #endif /* TN_ATTENTION_H */

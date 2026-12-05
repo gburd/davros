@@ -489,9 +489,22 @@ static void rows_heads_task(void *arg, int thread_id, int start, int end) {
  * Used when the tiles run (AVX-512 or AVX2, head_dim a multiple of 16), the
  * step's KV is F32 and no row's window has wrapped; else rows_one_head runs. */
 
-/* Bytes of score rows per item, so the block's scores stay in L2 while the
- * softmax and the value pass read them back. */
-#define ROWS_TILE_SCORE_BYTES (512 * 1024)
+/* Query vectors per item. An item reads its KV head's K and V once for all
+ * its queries and writes, softmaxes and reads back a score row per query,
+ * so more queries share the K and V reads but spill more scores out of L2.
+ * At 4k to 32k tokens the best block on a Xeon 8488C held 13 rows of a
+ * 7-head group, about 96 queries, whatever the context (2026-12-05,
+ * Qwen2.5-7B, 8 threads; a 512 KiB score budget gave 1 row at 16k). A
+ * thread's scratch for its block (scores, Q and O) stays under
+ * ROWS_TILE_THREAD_MAX bytes and the pool's under ROWS_TILE_POOL_MAX, but
+ * holds at least one row of the group: at 32k tokens 128 MiB leaves 8
+ * threads their 13-row blocks and 192 threads blocks of one row, as the
+ * 512 KiB budget gave (review w8-cpuk-5: a per-thread cap alone kept
+ * 1.4 GiB at 192 threads). The scratch is kept for the dispatching
+ * thread's life and lies outside the KV budget (kv_strategy.c). */
+#define ROWS_TILE_QUERIES     96
+#define ROWS_TILE_THREAD_MAX  ((size_t)16 * 1024 * 1024)
+#define ROWS_TILE_POOL_MAX    ((size_t)128 * 1024 * 1024)
 #define ROWS_TILE_MAX_ROWS    64
 
 typedef struct {
@@ -559,29 +572,74 @@ static void rows_tile_task(void *arg, int thread_id, int start, int end) {
   for (int i = start; i < end; i++) rows_tile_item((const RowsTileArgs *)arg, thread_id, i);
 }
 
-/* Rows per block: the block's scores (group heads a row, ld floats each)
- * in ROWS_TILE_SCORE_BYTES, but at least 1 and at most ROWS_TILE_MAX_ROWS. */
-static int rows_tile_block_rows(size_t ld, int group) {
-  int rb = (int)(ROWS_TILE_SCORE_BYTES / (ld * sizeof(float) * (size_t)group));
+/* Most rows per block: ROWS_TILE_QUERIES query vectors (group a row),
+ * the block's scratch (ld score floats and 2 head_dim floats a query)
+ * within ROWS_TILE_THREAD_MAX and the pool's share of ROWS_TILE_POOL_MAX,
+ * at least 1 and at most ROWS_TILE_MAX_ROWS. */
+static int rows_tile_block_rows(size_t ld, int hd, int group, int threads) {
+  size_t room = ROWS_TILE_POOL_MAX / (size_t)threads;
+  if (room > ROWS_TILE_THREAD_MAX) room = ROWS_TILE_THREAD_MAX;
+  int rb = ROWS_TILE_QUERIES / group;
+  const size_t cap = room / ((ld + 2 * (size_t)hd) * sizeof(float) * (size_t)group);
+  if ((size_t)rb > cap) rb = (int)cap;
   if (rb < 1) rb = 1;
   return rb > ROWS_TILE_MAX_ROWS ? ROWS_TILE_MAX_ROWS : rb;
 }
 
+/* Rows per block for a step of n_rows rows whose blocks each make `units`
+ * items (KV groups or heads) on `threads` threads, at most rb: the fewest
+ * blocks whose items fill the pool evenly (a multiple of the thread count,
+ * two or more a thread), so no thread waits on a last short round; else
+ * the fewest that give two items a thread; else the most blocks of
+ * min_rows rows or more (rb itself when rb is under min_rows).
+ * SmolLM2-135M (3 KV heads) at 4096
+ * tokens and 8 threads: 4 blocks (12 items) took 0.20 s a 128-row chunk, 8
+ * blocks (24 items) 0.16 s (2026-12-05). With no even split, returning rb
+ * left Qwen2.5-7B 56 items for 192 threads and its chunk 12-23% slower
+ * than master (review w8-cpuk-5). */
+static int rows_tile_even(int n_rows, int rb, int units, int threads, int min_rows) {
+  int r = rb, fill = 0;
+  for (int nb = (n_rows + rb - 1) / rb; nb <= n_rows / min_rows; nb++) {
+    r = (n_rows + nb - 1) / nb;
+    const long long items = (long long)((n_rows + r - 1) / r) * units;
+    if (items >= 2LL * threads && items % threads == 0) return r;
+    if (!fill && items >= 2LL * threads) fill = r;
+  }
+  return fill ? fill : r;
+}
+
+int attention_tile_rows(size_t ld, int hd, int group, int n_heads, int n_rows, int threads) {
+  const int rb = rows_tile_block_rows(ld, hd, group, threads);
+  /* A head an item keeps blocks of 8 rows or more. A whole group an item
+   * may go down to one row: it still reads K and V once for the group's
+   * heads, where falling back to a head an item reads them once a head.
+   * With an 8-row floor on both, Qwen2.5-7B at 8k tokens and 96 threads
+   * fell back to a head an item and its chunk ran 10% slower than master
+   * (review w8-cpuk-5b, F5). */
+  const int min_rows = group > 1 ? 1 : 8;
+  return threads > 1 ? rows_tile_even(n_rows, rb, n_heads / group, threads, min_rows) : rb;
+}
+
 /* Splits ra's rows into blocks of at most rb consecutive rows of one
- * sequence at consecutive positions: block b starts at row blk[b] and holds
- * blk[n_tokens + b] rows. Returns the number of blocks. */
+ * sequence at consecutive positions, each run of such rows into blocks of
+ * near-equal size (so a pool's items come out even): block b starts at row
+ * blk[b] and holds blk[n_tokens + b] rows. Returns the number of blocks. */
 static int rows_tile_blocks(const RowsHeadArgs *ra, int rb, int *blk) {
   const int n_tokens = ra->n_tokens;
   int nb = 0;
   for (int k = 0; k < n_tokens; ) {
-    int n = 1;
-    while (k + n < n_tokens && n < rb && ra->states[k + n] == ra->states[k] &&
-           ra->pos_arr[k + n] == ra->pos_arr[k] + n)
-      n++;
-    blk[nb] = k;
-    blk[n_tokens + nb] = n;
-    nb++;
-    k += n;
+    int run = 1;
+    while (k + run < n_tokens && ra->states[k + run] == ra->states[k] &&
+           ra->pos_arr[k + run] == ra->pos_arr[k] + run)
+      run++;
+    const int parts = (run + rb - 1) / rb;
+    for (int p = 0; p < parts; p++) {
+      const int a = (int)((long long)run * p / parts), b = (int)((long long)run * (p + 1) / parts);
+      blk[nb] = k + a;
+      blk[n_tokens + nb] = b - a;
+      nb++;
+    }
+    k += run;
   }
   return nb;
 }
@@ -613,7 +671,7 @@ static int rows_read_tiled(const RowsHeadArgs *ra, ThreadPool *tp, int pooled) {
   if (!blk) return 0;
   int group = ra->kv_mul, rb = 1, nb = 0;
   for (int pass = 0; pass < 2; pass++) {
-    rb = rows_tile_block_rows(ld, group);
+    rb = attention_tile_rows(ld, hd, group, ra->n_kv_heads * ra->kv_mul, n_tokens, threads);
     nb = rows_tile_blocks(ra, rb, blk);
     if (group == 1 || (long long)nb * ra->n_kv_heads >= 2LL * threads) break;
     group = 1;
