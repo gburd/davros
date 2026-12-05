@@ -1454,6 +1454,38 @@ static void moe_groups_save(const HostFfn *h, uint64_t key) {
                 dir);
 }
 
+/* The MoE split's step rows when --parallel-batch is not given: up to the
+ * row count where prompt steps start streaming experts to the device
+ * (placement_split_rows), with a line saying so. streamed: --expert-stream,
+ * under which prompt steps never stream. */
+static void moe_split_rows(ApiContext *ctx, const DeviceSetupOptions *o, int streamed) {
+    const int rows = placement_split_rows(ctx->moe_split.stream_rows, o->slots);
+    ctx->server_config.parallel_batch = rows;
+    if (ctx->moe_split.stream_rows > 0)
+        printf("[moe-split] steps of up to %d rows (prompt steps stream from %d rows; "
+               "--parallel-batch sets it)\n", rows, ctx->moe_split.stream_rows);
+    else
+        printf("[moe-split] steps of up to %d rows (prompt steps never stream%s; "
+               "--parallel-batch sets it)\n", rows, streamed ? ": --expert-stream" : "");
+}
+
+/* The MoE split's [GPU] line, once ctx holds the part: the device's bytes
+ * and the experts of the final host layer set (the one-row probe may have
+ * changed it), with where they are read from. */
+static void moe_split_log(const ApiContext *ctx, const Config *cfg, const TransformerWeights *w,
+                          const MoEConfig *mc) {
+    const int n = cfg->n_layers;
+    double host = 0;
+    for (int l = 0; l < n; l++)
+        if (ctx->moe_split.layers[l]) host += expert_bytes(cfg, w, mc, l);
+    printf("[GPU] %s: the model on the device (%.2f GB) but the routed experts of %d of %d "
+           "layers, which run on the CPU from %s (%.2f GB; the MoE split)\n",
+           ctx->gpu_name, (double)ctx->gpu_ops->part_memory(ctx->gpu_part) / 1e9,
+           ctx->moe_split_n, n,
+           moe_stream_cache(w) ? "the expert cache (--expert-stream)" : "the mapped file",
+           host / 1e9);
+}
+
 /* The MoE split (ROADMAP 5.4, docs/design/moe-split.md): one GPU part
  * holding every layer, the routed experts of the first `cpu` layers left
  * to the host (ctx->moe_split runs them on the SIMD pool from the GPU
@@ -1461,7 +1493,9 @@ static void moe_groups_save(const HostFfn *h, uint64_t key) {
  * beside what the GPU holds. With `grow` (auto chose cpu from an estimate
  * of the device's bytes) a part that does not fit moves the experts of
  * n_layers / 8 more layers to the host and tries again. Returns 0, or -1
- * with the reason printed and nothing left open (gd closed). */
+ * with the reason printed and nothing left open (gd closed).
+ * shortcut: 126 lines, past the 100-line limit; split the fit-and-grow loop
+ * into its own function when this function next grows. */
 static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *gd, Config *cfg,
                            const TransformerWeights *w, const MoEConfig *mc, ThreadPool *tp,
                            int max_seq, const DeviceSetupOptions *o, int cpu, int grow,
@@ -1474,7 +1508,6 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
     int rows = o->rows_given ? o->rows : PLACEMENT_SPLIT_ROWS_MAX;
     if (rows < o->slots) rows = o->slots;
     size_t dev = device_room(ops, gd), per_pos = ops->kv_bytes_per_pos(gd, cfg, mc, 0, n);
-    double host = 0;
     DvPart *p = NULL;
     char err[256] = "";
     double fixed = moe_split_fixed(ops, gd, cfg, w, mc, tp, rows, err, sizeof(err));
@@ -1503,12 +1536,9 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
         }
         ctx->moe_split_n = host_ffn_count(&ctx->moe_split);
         gkey = moe_groups_cached(&ctx->moe_split, ops, gd, cfg, o);
-        host = 0;
         double weights = fixed;
-        for (int l = 0; l < n; l++) {
-            if (ctx->moe_split.layers[l]) host += expert_bytes(cfg, w, mc, l);
-            else weights += expert_dev_bytes(cfg, w, mc, l);
-        }
+        for (int l = 0; l < n; l++)
+            if (!ctx->moe_split.layers[l]) weights += expert_dev_bytes(cfg, w, mc, l);
         ctx_len = placement_fit_positions((double)dev * MOE_SPLIT_ROOM, weights, (double)per_pos,
                                           o->slots, max_seq, 256);
         if (ctx_len > 0) {
@@ -1568,18 +1598,7 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
      * host experts, and the GPU side resets its own counter after them
      * (review w8-place-3, F20). */
     atomic_store(&ctx->moe_split.busy_ns, 0);
-    if (!o->rows_given) {
-        ctx->server_config.parallel_batch =
-            placement_split_rows(ctx->moe_split.stream_rows, o->slots);
-        if (ctx->moe_split.stream_rows > 0)
-            printf("[moe-split] steps of up to %d rows (prompt steps stream from %d rows; "
-                   "--parallel-batch sets it)\n", ctx->server_config.parallel_batch,
-                   ctx->moe_split.stream_rows);
-        else
-            printf("[moe-split] steps of up to %d rows (prompt steps never stream%s; "
-                   "--parallel-batch sets it)\n", ctx->server_config.parallel_batch,
-                   moe_stream_cache(w) ? ": --expert-stream" : "");
-    }
+    if (!o->rows_given) moe_split_rows(ctx, o, moe_stream_cache(w) != NULL);
     if (ctx_len < cfg->seq_len) cfg->seq_len = ctx_len;
     if (ctx->server_config.max_tokens_limit > ctx_len)
         ctx->server_config.max_tokens_limit = ctx_len;
@@ -1593,14 +1612,7 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
         ops->set_attention(p, DV_ATTN_GQA) != 0)
         fprintf(stderr, "Warning: --gpu-attention gqa needs at most 8 query heads per KV head; "
                 "using head\n");
-    host = 0;   /* the final layer set's (the one-row probe may have changed it) */
-    for (int l = 0; l < n; l++)
-        if (ctx->moe_split.layers[l]) host += expert_bytes(cfg, w, mc, l);
-    printf("[GPU] %s: the model on the device (%.2f GB) but the routed experts of %d of %d "
-           "layers, which run on the CPU from %s (%.2f GB; the MoE split)\n",
-           ctx->gpu_name, (double)ops->part_memory(p) / 1e9, ctx->moe_split_n, n,
-           moe_stream_cache(w) ? "the expert cache (--expert-stream)" : "the mapped file",
-           host / 1e9);
+    moe_split_log(ctx, cfg, w, mc);
     if (ctx_len < max_seq)
         printf("[GPU] context per request %d tokens (device memory free %.1f GB for %d "
                "request%s)\n", ctx_len, (double)dev / 1e9, o->slots, o->slots == 1 ? "" : "s");
