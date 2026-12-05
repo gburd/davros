@@ -17,10 +17,6 @@
   Ubuntu 24.04, Linux 7.0, OpenSSL 3.0.13: TX on, RX off for TLS 1.3); without the call it does
   not. No throughput measurement: the server's replies are small.
 
-### 2026-12-04: Gemma 4's tool calls and thinking (wip/w8-api8c, ROADMAP 3.10, row 3-45)
-
-### 2026-12-04: a lost GPU device: a retryable 503 and exit 70, or a new device process (wip/w8-vk8-lost, row 5-132)
-
 ### 2026-12-04: a part's KV by position, DV_ABI_KV_IO (wip/w8-api8c, ROADMAP 3.15 / 5.4, row 3-23 part 1)
 
 - What: backend ABI 17 appends `kv_io_info`, `kv_read` and `kv_write` to
@@ -39,7 +35,7 @@
   Planted layout bugs (Vulkan K as [pos][hd], Vulkan Q8 K words at V's index, CUDA K from V's
   region) fail it.
 
-### 2026-12-04: prompt rows per frame, then chunks overlapped, across --remote-layers stages (wip/w8-api8c, ROADMAP 3.13, row 3-20)
+### 2026-12-04: a lost GPU device: a retryable 503 and exit 70, or a new device process (wip/w8-vk8-lost, row 5-132)
 
 - What: `DvBackendOps.device_lost(part)` (ABI 16, `DV_ABI_DEVICE_LOST`) says whether
   a failed step's device is lost. Vulkan: `vk_device_lost()` waits for the queue and reads
