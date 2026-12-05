@@ -1274,7 +1274,9 @@ static int64_t device_work_since(const Engine *e, int d) {
     return since;
 }
 
-/* The oldest device work's start (a GPU stage in flight included), or 0. */
+/* The oldest device work's start (a GPU stage in flight included), or 0.
+ * A start before the device process now running came up counts from its
+ * coming up (EngineShared.device_live_since). */
 static int64_t oldest_device_work(const Engine *e) {
     int64_t first = 0;
     for (int d = 0; d < ENGINE_MAX_DEVICES; d++) {
@@ -1282,6 +1284,10 @@ static int64_t oldest_device_work(const Engine *e) {
         if (s && (!first || s < first)) first = s;
     }
     if (e->fence_pending && e->fence_since && (!first || e->fence_since < first)) first = e->fence_since;
+    if (first && e->sh->device_live_since) {
+        const int64_t up = e->sh->device_live_since();
+        if (up > first) first = up;
+    }
     return first;
 }
 

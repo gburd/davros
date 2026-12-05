@@ -228,6 +228,13 @@ typedef struct EngineShared {
      * was handed its 503 (NULL: nothing more; the engine refuses every
      * request from then on). The server drains and exits 70. */
     void                    (*on_lost)(struct EngineShared *sh);
+    /* --isolate-engine: when the device process now running came up (an
+     * xtc_clock_mono time, 0 while none runs; NULL: always live). A device
+     * job submitted during a restart reaches the device only then, so the
+     * hang watchdog counts its time from the later of the two: the new
+     * process's start is not step time, and a step that hangs on the new
+     * process is still killed a --step-timeout after it reached it. */
+    int64_t                 (*device_live_since)(void);
     /* Called on the engine proc once a drain has finished every job and
      * the devices are idle, before the engine returns (NULL: nothing). The
      * server writes its shutdown KV checkpoints here (ROADMAP 3.15). */

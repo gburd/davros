@@ -141,6 +141,7 @@ typedef struct {
     /* The parent's Config as loaded, to check the child's load gives the
      * same model (a different file at the path between the two loads). */
     int32_t dim, n_layers, vocab_size;
+    int32_t gen;                  /* 0 for the first child, then each restart's number */
 } IsoSpawn;
 
 /* The model as the child holds it: the parts' weights point into it. */
@@ -468,6 +469,18 @@ static int child_step_failed(IsoChild *c, int h) {
     _exit(70);
 }
 
+/* tests: DAVROS_TEST_ISOLATE_FIRST_STEP_MS makes a restarted child's first
+ * step as slow as a GPU's first dispatch in a fresh process can be: with
+ * DAVROS_TEST_ISOLATE_START_MS, the restart window of a slow GPU (2-31).
+ * On the device thread, the only caller. */
+static void child_test_first_step(const IsoChild *c) {
+    static int done;
+    const char *ms = getenv("DAVROS_TEST_ISOLATE_FIRST_STEP_MS");
+    if (done || c->spawn.gen == 0 || !ms || atoi(ms) <= 0) return;
+    done = 1;
+    (void)xtc_thrd_sleep_ns((int64_t)atoi(ms) * 1000000LL);
+}
+
 /* One step on part h: the rows are in the part's mapping; the child waits
  * for its device's fence itself and copies the output into the mapping
  * (the parent waits on the part's own step fence, made readable when this
@@ -481,6 +494,7 @@ static int child_step(IsoChild *c, const IsoHdr *req, int64_t *out_rows) {
     DvStep st = { n, first ? s->tokens : NULL, first ? NULL : s->x, s->pos, s->slot,
                   req->val[3] ? s->want : NULL };
     child_test_fault((int)req->val[7]);
+    child_test_first_step(c);
     int fd = -1;
     if (c->ops->begin(c->part[h], &st, &fd) != 0) return child_step_failed(c, h);
     if (fd >= 0 && dv_fence_wait_ms(fd, -1) != 0) return child_step_failed(c, h);
@@ -808,6 +822,8 @@ static struct {
     atomic_int          stopping;
     xtc_atomic_pid_t    relay;    /* the current relay proc */
     atomic_int          gen;      /* child incarnations */
+    atomic_llong        up_at;    /* when the running child was published (mono ns), 0 none */
+    atomic_int          first_step_gen;   /* the last gen whose first step was logged */
     atomic_int          restarts;
     atomic_int          down;     /* the supervisor gave up */
     xtc_atomic_pid_t   *engine;   /* killed on a child death */
@@ -1116,6 +1132,18 @@ static int relay_replay(xtc_xproc_t *child) {
     return rc;
 }
 
+/* tests: DAVROS_TEST_ISOLATE_START_MS holds a restarted device process back
+ * until that long after its relay started (since), as a GPU's driver can take
+ * that long to come up (the restart window, 2-31). A target time, not a
+ * sleep: the real start (model load, replay) varies by seconds on a loaded
+ * host, and the case must know when the process comes up. */
+static void test_start_hold(int64_t since) {
+    const char *ms = getenv("DAVROS_TEST_ISOLATE_START_MS");
+    if (!ms || atoi(ms) <= 0) return;
+    const int64_t left = since + (int64_t)atoi(ms) * 1000000LL - xtc_clock_mono();
+    if (left > 0) (void)xtc_thrd_sleep_ns(left);
+}
+
 /* One incarnation: a fresh child process, its devices and parts set up
  * again (after the first), then the child's replies relayed to the caller
  * until it dies. A death fails the request in flight, kills the engine so
@@ -1123,10 +1151,12 @@ static int relay_replay(xtc_xproc_t *child) {
  * supervisor starts the next incarnation (TRANSIENT, with backoff). */
 static void relay_main(void *arg) {
     (void)arg;
+    const int64_t started = xtc_clock_mono();
     xtc_atomic_pid_store(&g_iso.relay, xtc_self());
     xtc_xproc_t *child = NULL;
     char err[ISO_ERR_MAX] = "";
     int first = atomic_load(&g_iso.gen) == 0;
+    g_iso.spawn.gen = atomic_load(&g_iso.gen);
     if (xtc_xproc_spawn_entry(g_iso.loop, "davros-device", ISO_ENTRY, &g_iso.spawn,
                               sizeof(g_iso.spawn), &child) != XTC_OK) {
         snprintf(err, sizeof(err), "cannot start the device process");
@@ -1145,8 +1175,10 @@ static void relay_main(void *arg) {
         xtc_xproc_destroy(child);
         goto failed;
     }
+    if (!first) test_start_hold(started);
     atomic_fetch_add(&g_iso.gen, 1);
     atomic_store(&g_iso.killed, 0L);
+    atomic_store(&g_iso.up_at, (long long)xtc_clock_mono());
     atomic_store(&g_iso.child, (uintptr_t)child);
     (void)xtc_notify_signal(g_iso.up);
     if (first) {
@@ -1606,6 +1638,17 @@ static float *px_end(DvPart *p) {
         return NULL;
     }
     p->out_rows = p->want_rows;
+    /* A device process's first step is its slowest (a GPU's first dispatch
+     * builds its pipelines): logged, to size --step-timeout against it.
+     * Timed from when the step reached the process. */
+    const int gen = atomic_load(&g_iso.gen);
+    if (atomic_exchange(&g_iso.first_step_gen, gen) != gen) {
+        int64_t from = p->step_t0;
+        const int64_t up = (int64_t)atomic_load(&g_iso.up_at);
+        if (up > from) from = up;
+        DLOG_INFO("[isolate] device process {}: its first step took {} ms", gen - 1,
+                  (long long)((xtc_clock_mono() - from) / 1000000));
+    }
     if (p->last && p->out_rows == 0) return NULL;
     return p->shm.out;
 }
@@ -1691,6 +1734,10 @@ int dv_isolate_kill_child(void) {
     int rc = isolate_kill_locked();
     pthread_mutex_unlock(&g_iso.kill_mu);
     return rc;
+}
+
+int64_t dv_isolate_live_since(void) {
+    return atomic_load(&g_iso.child) ? (int64_t)atomic_load(&g_iso.up_at) : 0;
 }
 
 void dv_isolate_stats(int *restarts, int *down) {
@@ -1839,6 +1886,7 @@ void dv_isolate_set_engine(xtc_atomic_pid_t *engine_pid, int step_timeout_s) {
     (void)step_timeout_s;
 }
 int dv_isolate_kill_child(void) { return 0; }
+int64_t dv_isolate_live_since(void) { return 0; }
 void dv_isolate_stats(int *restarts, int *down) { *restarts = 0; *down = 0; }
 void dv_isolate_test_fault_arm(void) {}
 void dv_isolate_stop(void) {}

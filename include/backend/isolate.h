@@ -77,6 +77,12 @@ void dv_isolate_set_engine(xtc_atomic_pid_t *engine_pid, int step_timeout_s);
  * without the flag. */
 int dv_isolate_kill_child(void);
 
+/* When the device process now running came up and was given its devices and
+ * parts again (xtc_clock_mono), or 0 while none runs. A step queued during a
+ * restart reaches the device only then, so the hang watchdog counts its
+ * time from here (EngineShared.device_live_since). Any thread. */
+int64_t dv_isolate_live_since(void);
+
 /* Child restarts after a crash or a kill since start, and 1 while the
  * relay has given up (the device is gone until the server restarts). Any
  * thread; for /metrics. */

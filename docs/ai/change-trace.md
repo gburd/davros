@@ -148,6 +148,33 @@
   --placement single); e2e_embeddings with E2E_DEVICE runs its device cases under --placement
   single and checks auto's reported placement.
 
+### 2026-12-05: the step watchdog times a step from the device process that runs it (wip/w8-xtc8f, row 2-31)
+
+- What: EngineShared.device_live_since (engine.h; NULL: always live) gives when the device
+  process now running came up (isolate.c dv_isolate_live_since: g_iso.up_at, set when the relay
+  publishes a child after its hello and replay; 0 while none runs). oldest_device_work
+  (engine.c) takes the later of a job's start and that time, so hang_deadline is
+  max(submit, up) + --step-timeout. http_server.c sets the hook where it sets sh->isolated.
+- Why: a request queued over a restart was timed from its submit, so on arnold's UHD 630 (a
+  2.5 s Vulkan start) a watchdog check fell inside its first step on the new process and killed
+  that process: a second restart and a 503 (the fault cases' flake on master and part A).
+- Not chosen: sparing a young child (the lead ruled it out: a child that hangs on its first
+  step would go unkilled for longer than the limit).
+- Test: e2e_isolate_engine restart_window, with two test knobs on a restart only:
+  DAVROS_TEST_ISOLATE_START_MS holds the restarted device process back (in its relay, after
+  the hello and replay) until that long after the relay started, a target time rather than a
+  sleep because the real start varies by seconds on a loaded host, and
+  DAVROS_TEST_ISOLATE_FIRST_STEP_MS sleeps in its first step. The case sizes them from the
+  device: a plain crash and restart first, whose log gives the cold first step C (isolate.c
+  now logs each device process's first step) and the restart time L; then --step-timeout
+  T = max(3 s + 4C, 1.5 s + 1.5 L), the process up at death + 1.5 T and its first step 0.75 T
+  long, so the old watchdog's check at death + 2T lands 0.25 T before the step ends and the
+  deadline from the new process's start 0.25 T after. A fixed 2 s / 3 s pair failed with the
+  fix on arnold's UHD 630 (cold first step 0.4-0.8 s at load 14-24), and a START sleep before
+  the model load let one planted run of 20 pass when the load took 3 s longer than measured.
+  The first knob alone missed the bug: with no child the watchdog rechecks only a timeout
+  later, and a CPU first step of a few ms ends between two checks. DST: the hook is NULL.
+
 ### 2026-12-04: --isolate-engine overlaps the CPU with the device (wip/w8-xtc8e, row 2-19 part A)
 
 - What: px_begin (backend/isolate.c) sends ISO_BEGIN without waiting for the reply and returns

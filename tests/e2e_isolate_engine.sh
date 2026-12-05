@@ -246,6 +246,62 @@ fi
 export DAVROS_TEST_ISOLATE_DOWN_HOLD_MS=500
 one_fault child-abort 'device process died of signal 6'
 unset DAVROS_TEST_ISOLATE_DOWN_HOLD_MS
+# A restart longer than --step-timeout, then a slow first step, as on a
+# slow GPU (row 2-31). The request queued behind a crash waits for the next
+# device process, and its step counts from when that process is up, not
+# from its submit. Note that while no process runs the watchdog only
+# rechecks a timeout T later (submit + T, + 2T): timed from the submit, the
+# step is killed at the check that falls inside its first step on the new
+# process, and the request gets a 503 after a second restart.
+#
+# The times come from the device itself: a plain crash and restart first,
+# whose log gives the cold first step C ("its first step took C ms": a
+# GPU's is hundreds of ms or more, the CPU's a few) and the restart time L
+# (the death to "device process 1 is up"). The watchdog's checks run from
+# the death D (the queued request's job starts there, or within 0.3 s), at
+# D + kT. With T = 3 s + 4C, and at least 1.5 s + 1.5 L, the restarted
+# process comes up at D + 1.5 T (DAVROS_TEST_ISOLATE_START_MS, a target time
+# from its relay's start, which follows D by the 0.1 s restart delay; the
+# real start, L, fits well inside it), and its first step runs 0.75 T
+# (FIRST_STEP_MS of sleep, then C). The check at D + 2T then falls 0.25 T
+# before the step ends, and the deadline T after the process came up falls
+# 0.25 T after it: 0.25 T is at least 0.75 s + C.
+restart_window() {
+    start_server child-abort || { fail "restart window: server did not start"; return; }
+    chat 'Tell a long story. @@davros-crash-engine@@' 64 "$TMP/rw-a" ',"ignore_eos":true'
+    chat 'What is the capital of France?' 16 "$TMP/rw-c"
+    stop_server "restart window (calibration)"
+    local cold load
+    cold=$(sed -n 's/.*device process 1: its first step took \([0-9]*\) ms.*/\1/p' \
+        "$TMP/server.log" | head -1)
+    load=$(awk '/died of signal 6/ { d = $1 } /device process 1 is up/ { u = $1 }
+        END { gsub(/\[|\]/, "", d); gsub(/\[|\]/, "", u)
+              if (d && u) printf "%d", (u - d) * 1000 }' "$TMP/server.log")
+    if [ -z "$cold" ] || [ -z "$load" ]; then
+        fail "restart window: no first-step time or restart in the log ('$cold' ms, '$load' ms)"
+        return
+    fi
+    local t=$(( 3000 + 4 * cold )) tl=$(( 1500 + 3 * load / 2 ))
+    [ "$tl" -gt "$t" ] && t=$tl
+    t=$(( (t + 999) / 1000 ))
+    local start=$(( 1500 * t - 100 )) first=$(( 750 * t - cold ))
+    echo "  (restart window: cold first step ${cold} ms, restart ${load} ms:" \
+        "--step-timeout $t, START_MS $start, FIRST_STEP_MS $first)"
+    DAVROS_TEST_ISOLATE_START_MS=$start DAVROS_TEST_ISOLATE_FIRST_STEP_MS=$first \
+        start_server child-abort --step-timeout "$t" ||
+        { fail "restart window: server did not start"; return; }
+    chat 'Tell a long story. @@davros-crash-engine@@' 64 "$TMP/rw-a" ',"ignore_eos":true' &
+    local A=$!
+    sleep 0.3
+    chat 'What is the capital of France?' 16 "$TMP/rw-b"
+    wait $A
+    local r; r=$(restarts)
+    [ "$(cat "$TMP/rw-b.code")" = 200 ] && grep -q Paris "$TMP/rw-b.json" && [ "$r" = 1 ] \
+        && pass "restart window: the request queued over a slow restart is served, one restart" \
+        || fail "restart window: queued request $(cat "$TMP/rw-b.code"), restarts '$r'"
+    stop_server "restart window"
+}
+restart_window
 one_fault child-segv 'device process died of signal 11'
 one_fault child-hang 'killing the device process' --step-timeout 3
 

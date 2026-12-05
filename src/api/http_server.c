@@ -5645,7 +5645,10 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
     sh->queue_timeout_s = ctx->server_config.queue_timeout_s;
     sh->step_timeout_s = ctx->server_config.step_timeout_s;
     sh->isolated = ctx->server_config.isolate_engine;
-    if (sh->isolated) dv_isolate_set_engine(&sh->pid, sh->step_timeout_s);
+    if (sh->isolated) {
+        dv_isolate_set_engine(&sh->pid, sh->step_timeout_s);
+        sh->device_live_since = dv_isolate_live_since;
+    }
     if (!sh->run_exclusive) { sh->run_exclusive = run_exclusive; sh->run_exclusive_ud = ctx; }
     if (!sh->on_hang) sh->on_hang = on_engine_hang;
     if (!sh->on_lost) sh->on_lost = on_engine_lost;
