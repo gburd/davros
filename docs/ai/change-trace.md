@@ -1,8 +1,39 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-04. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-05. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-05: --placement auto places encoders (wip/w8-place-enc, ROADMAP 5.13, row 5-90 part 3)
+
+- What: `DvBackendOps.enc_scratch_bytes(e, n)` (backend ABI 19, `DV_ABI_ENC_SCRATCH`) gives an
+  encoder pass's device scratch; Vulkan's and CUDA's `ensure_scratch` now count their buffers
+  into `scratch_bytes`, so test_enc_device holds the new size functions to the allocation (it
+  caught a 12-byte meta in the first draft, copied from a spec written before 3-54).
+  `encoder_setup` calls `enc_place` under auto: an explicit `--gpu-layers` keeps the device (a
+  warning when the largest pass does not fit); else the CPU when the weights and a
+  max(4096, seq_len)-row pass exceed 85% of `device_room`; else a 4 x 128-token probe on each
+  side by `placement_pick_stable`, cached under `placement_enc_key`. A device pass that the CPU
+  ran (`EncRun.dev_failed`, set by encoder.c's fallback) sends the encoder to the CPU, uncached.
+  `--placement single` keeps the encoder on the device.
+- Serving metrics: the server seeds every mirrored series (GPU busy and submits, the SIMD pools,
+  device threads, parts) from its owner's total once before it serves
+  (`MetricsState.mirror_seed`), so the startup probes, the encoder's and the decoder's, do not
+  count in /metrics (review w8-place-4 F2; row 5-138 for the decoder's).
+- Why: ROADMAP 5.13's open item "`--placement auto` ignores encoders"; parts 1 and 2 (CPU
+  fallback on a device failure, scratch given back) are vk8's.
+- Deferred: the room check leaves no `auto` object in /v1/config (F8; the decoder's room split
+  has the same gap); the probe's CPU passes leave the main thread's encoder buffers at the
+  probe's 512 rows (F9, about 20 MB for ModernBERT-base, kept for the process's life); a start
+  with no cached decision takes the probe's time first, up to a minute on llvmpipe, unbounded
+  (F6); the decoder probe's chained GPU steps still record 10 entries in
+  davros_gpu_step_gap_seconds before any request, a libxtc histogram with no reset (review
+  w8-place-4b R4, under 5-138; master has it too).
+- Tests: test_enc_device step 1a; test_backend_load's ABI 18 module loads without the op;
+  e2e_encoders' auto checks (probe and cache, the cache on restart, /metrics at zero before a
+  request, DAVROS_TEST_ENC_OOM: the CPU and nothing cached, no room on llvmpipe, llvmpipe loses,
+  --placement single); e2e_embeddings with E2E_DEVICE runs its device cases under --placement
+  single and checks auto's reported placement.
 
 ### 2026-12-04: kTLS for --tls-cert connections (wip/w8-api8c, ROADMAP 3.19, row 3-32)
 
