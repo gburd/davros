@@ -35,6 +35,8 @@ typedef struct CuEnc CuEnc;
 CuEnc *cu_enc_create(CuDev *d, const EncoderWeights *ew, char *err, size_t err_cap);
 void   cu_enc_free(CuEnc *e);
 size_t cu_enc_device_bytes(const CuEnc *e);
+/* DvBackendOps.enc_scratch_bytes: the scratch a run of n rows takes. */
+size_t cu_enc_scratch_bytes(const CuEnc *e, int n);
 /* DvBackendOps.enc_run: 0, 1 (stopped by s->aborted) or -1. */
 int    cu_enc_run(CuEnc *e, const DvEncStep *s);
 

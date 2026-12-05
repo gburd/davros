@@ -190,6 +190,9 @@ static CuEnc *enc(const DvEnc *e) { return (CuEnc *)(void *)(uintptr_t)e; }
 static void cb_enc_free(DvEnc *e) { cu_enc_free(enc(e)); }
 static size_t cb_enc_memory(const DvEnc *e) { return cu_enc_device_bytes(enc(e)); }
 static int cb_enc_run(DvEnc *e, const DvEncStep *s) { return cu_enc_run(enc(e), s); }
+static size_t cb_enc_scratch_bytes(const DvEnc *e, int n) {
+    return cu_enc_scratch_bytes(enc(e), n);
+}
 
 /* KV by position (ABI DV_ABI_KV_IO): cu_model_kv_read's canonical
  * layout; a tensor-parallel group has none. */
@@ -223,6 +226,7 @@ static const DvBackendOps g_ops = {
     cb_host_ffn_supported,
     cb_device_lost,
     cb_kv_io_info, cb_kv_read, cb_kv_write,
+    cb_enc_scratch_bytes,
 };
 
 #if defined(_WIN32)

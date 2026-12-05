@@ -36,6 +36,8 @@ typedef struct VkEnc VkEnc;
 VkEnc *vk_enc_create(VkCtx *vk, const EncoderWeights *ew, char *err, size_t err_cap);
 void   vk_enc_free(VkEnc *e);
 size_t vk_enc_device_bytes(const VkEnc *e);
+/* DvBackendOps.enc_scratch_bytes: the scratch a run of n rows takes. */
+size_t vk_enc_scratch_bytes(const VkEnc *e, int n);
 /* DvBackendOps.enc_run: 0, 1 (stopped by s->aborted) or -1. */
 int    vk_enc_run(VkEnc *e, const DvEncStep *s);
 

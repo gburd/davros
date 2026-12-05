@@ -442,6 +442,14 @@ VkEnc *vk_enc_create(VkCtx *vk, const EncoderWeights *ew, char *err, size_t err_
 
 size_t vk_enc_device_bytes(const VkEnc *e) { return e ? e->weight_bytes + e->scratch_bytes : 0; }
 
+/* The scratch ensure_scratch makes for n rows: six [n][dim] buffers, the
+ * FFN's up/gate pair and its output, and the rows' meta (16 bytes). */
+size_t vk_enc_scratch_bytes(const VkEnc *e, int n) {
+    if (!e || n <= 0) return 0;
+    const size_t nd = (size_t)n * e->dim * 4, nf = (size_t)n * e->ff_max * 4;
+    return 6 * nd + 3 * nf + (size_t)n * 16;
+}
+
 /* Scratch for n rows; 0, or -1 out of device memory. DAVROS_TEST_ENC_OOM
  * (test_enc_device) fails it as out of memory: the scratch goes and none
  * is made. */
@@ -466,7 +474,11 @@ static int ensure_scratch(VkEnc *e, int n) {
         return -1;
     }
     e->cap = n;
-    e->scratch_bytes = 6 * nd + 3 * nf + (size_t)n * 16;
+    /* The buffers' own sizes, not vk_enc_scratch_bytes: test_enc_device
+     * checks that function against this count. */
+    e->scratch_bytes = 0;
+    VkBuf *bs[] = { e->x, e->t, e->q, e->k, e->v, e->ao, e->hu, e->hg, e->meta };
+    for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) e->scratch_bytes += vk_buf_size(bs[i]);
     return 0;
 }
 

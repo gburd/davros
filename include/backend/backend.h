@@ -64,7 +64,11 @@
  * beside the device: a module of an older ABI reads the mapping) and
  * groups_rows (an older one measures every start). */
 #define DV_ABI_HOST_FFN_STREAM 18
-#define DV_BACKEND_ABI DV_ABI_HOST_FFN_STREAM
+/* The ABI that added enc_scratch_bytes (--placement auto sizes an
+ * encoder's largest pass against the device's room; for a module of an
+ * older ABI, which has none, auto skips that check). */
+#define DV_ABI_ENC_SCRATCH 19
+#define DV_BACKEND_ABI DV_ABI_ENC_SCRATCH
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -453,6 +457,11 @@ typedef struct DvBackendOps {
     int (*kv_io_info)(const DvPart *p, DvKvIo *info);
     int (*kv_read)(DvPart *p, int slot, int p0, int p1, void *dst);
     int (*kv_write)(DvPart *p, int slot, int p0, int p1, const void *src);
+    /* The device bytes enc_run takes beyond enc_memory's weights for a
+     * run of n rows (its scratch: what enc_memory grows by during such a
+     * run). ABI DV_ABI_ENC_SCRATCH; NULL where the backend has no
+     * encoder. */
+    size_t (*enc_scratch_bytes)(const DvEnc *e, int n);
 } DvBackendOps;
 
 /* 1 when ops' table (a module of an older ABI may have a shorter one)

@@ -212,6 +212,13 @@ static void one_model(const DvBackendOps *ops, DvDevice *dv, const char *path, T
         TEST_ASSERT(okc && okg && d < tol, msg);
         if (k == 1) mem_big = ops->enc_memory(ge);
     }
+    /* Step 1a (row 5-90): enc_scratch_bytes is what the max_n-row run's scratch took. */
+    if (dv_op_has(ops, enc_scratch_bytes)) {
+        const size_t want = ops->enc_scratch_bytes(ge, max_n);
+        snprintf(msg, sizeof(msg), "enc_scratch_bytes(%d) %zu is the run's scratch %zu", max_n,
+                 want, mem_big - mem0);
+        TEST_ASSERT(want > 0 && mem_big - mem0 == want, msg);
+    }
     /* Step 1b (row 5-90): after the max_n-row run, a 9-row run gives most of that scratch
      * back (it keeps what 9 rows need). */
     if (max_n >= 64) {

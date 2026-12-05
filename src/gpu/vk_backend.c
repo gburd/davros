@@ -116,6 +116,9 @@ static VkEnc *enc(const DvEnc *e) { return (VkEnc *)(void *)(uintptr_t)e; }
 static void vb_enc_free(DvEnc *e) { vk_enc_free(enc(e)); }
 static size_t vb_enc_memory(const DvEnc *e) { return vk_enc_device_bytes(enc(e)); }
 static int vb_enc_run(DvEnc *e, const DvEncStep *s) { return vk_enc_run(enc(e), s); }
+static size_t vb_enc_scratch_bytes(const DvEnc *e, int n) {
+    return vk_enc_scratch_bytes(enc(e), n);
+}
 
 /* KV by position (ABI DV_ABI_KV_IO): vk_model_kv_read's canonical layout. */
 static int vb_kv_io_info(const DvPart *p, DvKvIo *info) {
@@ -148,6 +151,7 @@ static const DvBackendOps g_ops = {
     vb_host_ffn_supported,
     vb_device_lost,
     vb_kv_io_info, vb_kv_read, vb_kv_write,
+    vb_enc_scratch_bytes,
 };
 
 #if defined(_WIN32)

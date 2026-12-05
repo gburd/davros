@@ -305,6 +305,7 @@ static const DvBackendOps g_cpu_ops = {
     NULL,         /* no MoE split: the CPU runs its experts itself */
     NULL,         /* device_lost: the CPU is never lost */
     cpu_kv_io_info, cpu_kv_read, cpu_kv_write,
+    NULL,         /* enc_scratch_bytes: no encoder part */
 };
 
 const DvBackendOps *dv_backend_cpu(void) { return &g_cpu_ops; }

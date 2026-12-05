@@ -1522,6 +1522,7 @@ static const DvBackendOps g_px_ops = {
     NULL,   /* no MoE split across the process boundary */
     NULL,   /* device_lost: the child ends on a lost device and is started again */
     NULL, NULL, NULL,   /* no KV by position: disk checkpoints stay off with the isolated GPU */
+    NULL,   /* enc_scratch_bytes: no encoder across it either */
 };
 
 const DvBackendOps *dv_isolate_start(const char *name, const DvIsolateModel *m, char *err,

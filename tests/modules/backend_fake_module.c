@@ -35,8 +35,11 @@
  *         that ends at device_lost; the host must load it, with
  *         device_lost and without kv_io_info;
  *   abi17: an ABI 17 module (the KV ops, before DvHostFfn's three): a
- *         full table it reads none of the three from; the host must load
- *         it, with kv_io_info.
+ *         table that ends at kv_write; the host must load it, with
+ *         kv_io_info and without enc_scratch_bytes;
+ *   abi18: an ABI 18 module (DvHostFfn's three, before enc_scratch_bytes):
+ *         the same table as 17's; the host must load it without
+ *         enc_scratch_bytes, which --placement auto then skips.
  * The ok module's table is this ABI's.
  * The size, id and ok modules check the host the way a real module does
  * (dv_host_refused).
@@ -56,6 +59,7 @@
 #define FAKE_abi13 10
 #define FAKE_abi16 11
 #define FAKE_abi17 12
+#define FAKE_abi18 13
 
 #if FAKE_KIND == FAKE_abi
 static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI + 1, .name = "fakeabi" };
@@ -178,14 +182,30 @@ static const DvBackendOps g_ops = {
     .size = (uint32_t)(offsetof(DvBackendOps, device_lost) + sizeof(void (*)(void))), .abi = 16,
     .name = "fakeabi16", .device_lost = a16_lost
 };
-#elif FAKE_KIND == FAKE_abi17
+#elif FAKE_KIND == FAKE_abi17 || FAKE_KIND == FAKE_abi18
 static int a17_kv_info(const DvPart *p, DvKvIo *info) {
     (void)p;
     (void)info;
     return 0;
 }
-static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = 17, .name = "fakeabi17",
-                                    .kv_io_info = a17_kv_info };
+static size_t past_enc_scratch(const DvEnc *e, int n) {
+    (void)e;
+    (void)n;
+    return 1;
+}
+#if FAKE_KIND == FAKE_abi17
+#define FAKE_ABI_N 17
+#define FAKE_NAME "fakeabi17"
+#else
+#define FAKE_ABI_N 18
+#define FAKE_NAME "fakeabi18"
+#endif
+/* enc_scratch_bytes sits past the table's size: the host must not see it. */
+static const DvBackendOps g_ops = {
+    .size = (uint32_t)(offsetof(DvBackendOps, kv_write) + sizeof(void (*)(void))),
+    .abi = FAKE_ABI_N, .name = FAKE_NAME, .kv_io_info = a17_kv_info,
+    .enc_scratch_bytes = past_enc_scratch
+};
 #else
 static const char *ok_host_ffn(const DvDevice *d, const Config *c, const TransformerWeights *w,
                                const MoEConfig *mc) {
@@ -265,6 +285,14 @@ const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi, char 
     /* ABI 17's dv_host_refused: its own ABI or a newer host. */
     if (abi < 17 || !host || host->abi < 17) {
         snprintf(err, err_cap, "built for backend ABI 17, this davros has %u", (unsigned)abi);
+        return NULL;
+    }
+    (void)mine;
+    return &g_ops;
+#elif FAKE_KIND == FAKE_abi18
+    /* ABI 18's dv_host_refused: its own ABI or a newer host. */
+    if (abi < 18 || !host || host->abi < 18) {
+        snprintf(err, err_cap, "built for backend ABI 18, this davros has %u", (unsigned)abi);
         return NULL;
     }
     (void)mine;

@@ -163,9 +163,19 @@ static void test_loader(void) {
     if (!a16) printf("  ABI 16: %s\n", err);
     err[0] = '\0';
     const DvBackendOps *a17 = dv_backend_load("fakeabi17", err, sizeof(err));
-    TEST_ASSERT(a17 != NULL && a17->abi == 17 && dv_op_has(a17, kv_io_info),
-                "an ABI 17 module loads, with its KV ops");
+    TEST_ASSERT(a17 != NULL && a17->abi == 17 && dv_op_has(a17, kv_io_info) &&
+                    !dv_op_has(a17, enc_scratch_bytes),
+                "an ABI 17 module loads, with its KV ops and without enc_scratch_bytes");
     if (!a17) printf("  ABI 17: %s\n", err);
+    /* An ABI 18 module (before enc_scratch_bytes, ABI 19): its table ends
+     * at kv_write, so the op past it reads as absent and --placement auto
+     * skips an encoder's room check for it (cli/device_setup.c). */
+    err[0] = '\0';
+    const DvBackendOps *a18 = dv_backend_load("fakeabi18", err, sizeof(err));
+    TEST_ASSERT(a18 != NULL && a18->abi == 18 && dv_op_has(a18, kv_io_info) &&
+                    !dv_op_has(a18, enc_scratch_bytes),
+                "an ABI 18 module loads, without enc_scratch_bytes");
+    if (!a18) printf("  ABI 18: %s\n", err);
     TEST_ASSERT(ok && dv_op_has(ok, host_ffn_supported), "an ABI 14 table has the MoE split op");
     /* One of that ABI from another build refuses both offers; the reason
      * reported is the build, not "built for backend ABI <min>". */

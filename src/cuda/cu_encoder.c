@@ -359,8 +359,21 @@ CuEnc *cu_enc_create(CuDev *d, const EncoderWeights *ew, char *err, size_t err_c
 
 size_t cu_enc_device_bytes(const CuEnc *e) { return e ? e->weight_bytes + e->scratch_bytes : 0; }
 
-static int dmalloc(void *pp, size_t bytes) {
-    return cudaMalloc((void **)pp, bytes) == cudaSuccess ? 0 : -1;
+/* The scratch ensure_scratch makes for n rows: six [n][dim] buffers, the
+ * FFN's up/gate pair and its output, the F16 copy of the widest input
+ * (cuBLAS), and the rows' meta (16 bytes). */
+size_t cu_enc_scratch_bytes(const CuEnc *e, int n) {
+    if (!e || n <= 0) return 0;
+    const size_t nd = (size_t)n * e->dim * 4, nf = (size_t)n * e->ff_max * 4;
+    const size_t wide = (size_t)(e->ff_max > e->dim ? e->ff_max : e->dim);
+    return 6 * nd + 3 * nf + (size_t)n * wide * 2 + (size_t)n * 16;
+}
+
+/* cudaMalloc into *pp, adding bytes to *sum on success. */
+static int dmalloc(void *pp, size_t bytes, size_t *sum) {
+    if (cudaMalloc((void **)pp, bytes) != cudaSuccess) return -1;
+    *sum += bytes;
+    return 0;
 }
 
 /* Scratch for n rows; 0, or -1 out of device memory. DAVROS_TEST_ENC_OOM
@@ -383,16 +396,17 @@ static int ensure_scratch(CuEnc *e, int n) {
     const size_t wide = (size_t)(e->ff_max > e->dim ? e->ff_max : e->dim);
     float **six[6] = { &e->x, &e->t, &e->q, &e->k, &e->v, &e->ao };
     int bad = 0;
-    for (int i = 0; i < 6; i++) bad |= dmalloc(six[i], nd);
-    bad |= dmalloc(&e->hu, 2 * nf) | dmalloc(&e->hg, nf) | dmalloc(&e->xh, (size_t)n * wide * 2) |
-           dmalloc(&e->meta, (size_t)n * 16);
+    size_t got = 0;   /* the allocations' own sizes: test_enc_device checks cu_enc_scratch_bytes */
+    for (int i = 0; i < 6; i++) bad |= dmalloc(six[i], nd, &got);
+    bad |= dmalloc(&e->hu, 2 * nf, &got) | dmalloc(&e->hg, nf, &got) |
+           dmalloc(&e->xh, (size_t)n * wide * 2, &got) | dmalloc(&e->meta, (size_t)n * 16, &got);
     e->blk_host = (int *)malloc((size_t)n * sizeof(int));
     if (bad || !e->blk_host) {
         free_scratch(e);
         return -1;
     }
     e->cap = n;
-    e->scratch_bytes = 6 * nd + 3 * nf + (size_t)n * wide * 2 + (size_t)n * 16;
+    e->scratch_bytes = got;
     return 0;
 }
 
@@ -419,7 +433,8 @@ static int ensure_rope(CuEnc *e, int n_pos) {
             }
         /* On the run's stream, which does not wait for the legacy one; a
          * pageable source is staged before the call returns, so t can go. */
-        if (dmalloc(dst[k], bytes) != 0 ||
+        size_t got = 0;   /* the RoPE tables are not in scratch_bytes */
+        if (dmalloc(dst[k], bytes, &got) != 0 ||
             cudaMemcpyAsync(*dst[k], t, bytes, cudaMemcpyHostToDevice, (cudaStream_t)stream(e)) != cudaSuccess) {
             free(t);
             return -1;
