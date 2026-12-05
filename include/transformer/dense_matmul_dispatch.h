@@ -108,10 +108,18 @@ static inline void tn_dense_matmul_dispatch(float *out, const float *x,
         parallel_matmul_q4k(out, x, (const uint8_t *)w, n, d, tp);
         break;
     case WEIGHT_TYPE_Q4K_X8: {
+        /* Inputs past the stack bound (Gemma 4 31B's ffn_down: 21504) take
+         * a heap buffer; on OOM out is left untouched, as
+         * parallel_matmul_q4k does. */
         int n_blocks = n / 256;
-        TnQ8KActBlock acts[TN_DENSE_DISPATCH_MAX_Q8K_BLOCKS];
+        TnQ8KActBlock stack_acts[TN_DENSE_DISPATCH_MAX_Q8K_BLOCKS];
+        TnQ8KActBlock *acts = n_blocks <= TN_DENSE_DISPATCH_MAX_Q8K_BLOCKS
+                            ? stack_acts
+                            : (TnQ8KActBlock *)malloc((size_t)n_blocks * sizeof(TnQ8KActBlock));
+        if (!acts) break;
         tn_quantize_q8k(acts, x, n_blocks);
         parallel_matmul_q4k_x8_preq(out, acts, (const TnQ4KX8Block *)w, n_blocks, d, tp);
+        if (acts != stack_acts) free(acts);
         break;
     }
     case WEIGHT_TYPE_Q2_0:

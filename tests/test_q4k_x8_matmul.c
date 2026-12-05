@@ -15,6 +15,7 @@
 
 #include "math/matmul_q4k_x8.h"
 #include "math/matmul_q4k.h"
+#include "transformer/dense_matmul_dispatch.h"
 #include "math/cpu_features.h"
 #include "test_harness.h"
 
@@ -239,6 +240,16 @@ static void run_random_case(int n_blocks, int d, unsigned seed) {
                  n_blocks, r, out[r], ref[r]);
         TEST_ASSERT(rel_err < 1e-3f, msg);
     }
+    /* The dense dispatch quantizes x itself and gives the x8 kernel's bits,
+     * past its stack buffer's 64 blocks too (Gemma 4 31B's ffn_down: 84). */
+    memset(ref, 0, (size_t)d * sizeof(float));
+    tn_dense_matmul_dispatch(ref, x, (const tn_i8 *)repacked, WEIGHT_TYPE_Q4K_X8,
+                             n_blocks * 256, d, NULL);
+    int same = memcmp(out, ref, (size_t)d * sizeof(float)) == 0;
+    char msg[160];
+    snprintf(msg, sizeof(msg), "random n_blocks=%d: the dense dispatch gives the x8 kernel's bits",
+             n_blocks);
+    TEST_ASSERT(same, msg);
     free(w); free(x); free(acts); free(repacked); free(out); free(ref);
 }
 
@@ -246,6 +257,7 @@ static void test_random_vs_row_kernel(void) {
     run_random_case(1, 8, 1u);
     run_random_case(6, 16, 2u);
     run_random_case(35, 8, 3u);
+    run_random_case(84, 8, 4u);
 }
 
 /* The loader repacks only when tn_q4k_x8_has_simd(); on x86-64 every build

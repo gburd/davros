@@ -1099,6 +1099,14 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
             "[gguf_loader] Architecture in file: '%s'\n", arch);
         return TN_ERR_INVALID_CONFIG;
     }
+    /* The single-row attention and FFN quantize the normed row into stack
+     * buffers of 16384 inputs (attention.c, ffn.c, qwen3moe_attention.c,
+     * the dense dispatch's Q8K blocks): a wider model would write past them. */
+    if (cfg->dim > TN_DENSE_DISPATCH_MAX_Q8K_BLOCKS * 256) {
+        fprintf(stderr, "[gguf_loader] %s: embedding_length %d is wider than the %d this build "
+                        "supports\n", arch, cfg->dim, TN_DENSE_DISPATCH_MAX_Q8K_BLOCKS * 256);
+        return TN_ERR_UNSUPPORTED;
+    }
 
     if (strcmp(arch, "nemotron_h_moe") != 0 && strcmp(arch, "granitehybrid") != 0 &&
         strcmp(arch, "jamba") != 0 && strcmp(arch, "lfm2") != 0 && strcmp(arch, "zamba2") != 0)

@@ -451,6 +451,25 @@ static void test_unknown_arch_refused(void) {
     unload(&L, h);
 }
 
+/* A model wider than the single-row paths' 16384-input stack buffers
+ * (attention.c, ffn.c, the dense dispatch) is refused with the width named;
+ * at the limit it loads its config. */
+static void test_dim_past_stack_buffers_refused(void) {
+    for (int c = 0; c < 2; c++) {
+        GGUFHeader *h = build_llama("llama", 0);
+        for (uint64_t i = 0; i < h->n_meta; i++)
+            if (strcmp(h->meta[i].key, "llama.embedding_length") == 0)
+                h->meta[i].val.u32 = c == 0 ? 16384 + 256 : 16384;
+        Config cfg;
+        TernaryError e = config_from_gguf(&cfg, h);
+        TEST_ASSERT(c == 0 ? e == TN_ERR_UNSUPPORTED : e == TN_OK,
+                    c == 0 ? "embedding_length 16640 refused (stack buffers hold 16384)"
+                           : "embedding_length 16384 accepted");
+        free_bufs();
+        free(h);
+    }
+}
+
 /* Experts in a generic arch other than llama (llama.cpp defines none). */
 static void test_experts_in_other_archs_refused(void) {
     GGUFHeader *h = build_llama("qwen2", 0);
@@ -7384,6 +7403,7 @@ int main(void) {
     RUN_TEST(test_rope_freqs_wrong_size_refused);
     RUN_TEST(test_supported_archs_load);
     RUN_TEST(test_unknown_arch_refused);
+    RUN_TEST(test_dim_past_stack_buffers_refused);
     RUN_TEST(test_experts_in_other_archs_refused);
     RUN_TEST(test_mixtral_loads_and_routes);
     RUN_TEST(test_mixtral_unsupported_refused);
