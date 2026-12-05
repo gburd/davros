@@ -4,6 +4,15 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-05. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-05: check-dst includes the sim libxtc -isystem (wip/w8-xtc8g, row 4-31)
+
+- What: Makefile DST_XTC_CFLAGS, the xtc-sim pkg-config cflags with -I turned into -isystem,
+  for the DST objects (tests/dst/engine.c and DST_XTC_SRCS) that include libxtc's headers.
+- Why: libxtc's headers are C11 (xtc_sync.h and xtc_thread.h both typedef xtc_notify_t) and the
+  DST builds at -std=c99 -Wpedantic: one warning per compiler in every check-dst build, which
+  the definition of done's 0-warnings count now covers. The main build and the CMake DST
+  target include libxtc as system headers already.
+
 ### 2026-12-05: dense IQ2_XXS and IQ1_S on native CPU kernels (wip/w8-cpuk5, ROADMAP 5.15, row 5-136)
 
 - What: WEIGHT_TYPE_IQ2XXS and WEIGHT_TYPE_IQ1S; the loader keeps such projections zero-copy

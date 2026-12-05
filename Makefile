@@ -908,6 +908,10 @@ XTC_SIM_LIB := $(XTC_SIM_PREFIX)/lib/libxtc-sim.a
 XTC_SIM_PC  := PKG_CONFIG_PATH=$(XTC_SIM_PREFIX)/lib/pkgconfig pkg-config --static
 DST_CFLAGS  := -std=c99 -Wall -Wextra -Wpedantic -Iinclude -D_POSIX_C_SOURCE=200809L $(OS_DEFS) -g -O1 \
                $(SAN)
+# The sim libxtc's headers, -isystem as the main build's XTC_INC: they are C11
+# (xtc_sync.h and xtc_thread.h both typedef xtc_notify_t), and the DST objects
+# build at -std=c99 -Wpedantic.
+DST_XTC_CFLAGS = $$($(XTC_SIM_PC) --cflags xtc-sim | sed 's/-I/-isystem /g')
 # The objects that include libxtc headers are rebuilt against the sim build
 # (engine) or left out (server, runtime, the --isolate-engine child, whose
 # callers link tests/dst/isolate_stub.c): the rest never see xtc_config.h.
@@ -943,7 +947,7 @@ DST_XTC_SRCS := src/engine/engine.c src/engine/device_worker.c src/api/conn_io.c
 $(DST_BUILD)/engine_bug%: tests/dst/engine.c $(DST_XTC_SRCS) $(XTC_SIM_LIB) FORCE_DST_OBJS
 	@mkdir -p $@.o.d
 	for src in tests/dst/engine.c $(DST_XTC_SRCS); do \
-	    $(CC) $(DST_CFLAGS) $$($(XTC_SIM_PC) --cflags xtc-sim) \
+	    $(CC) $(DST_CFLAGS) $(DST_XTC_CFLAGS) \
 	        $(if $(filter-out 0,$*),-DDAVROS_DST_INJECT_BUG=$*) \
 	        -c -o $@.o.d/$$(echo $$src | tr / _).o $$src || exit 1; \
 	done
