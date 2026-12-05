@@ -26,6 +26,9 @@
 #include <xtc_orc.h>
 #include <xtc_proc.h>
 #include <xtc_reg.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 /* Contexts a served model gets per slot at most: its trained length, or
  * this when the file names none longer (the primary sizes its own from
@@ -261,6 +264,7 @@ int served_models_collect(void *ud) {
         pp = &m->next;
     }
     pthread_mutex_unlock(&ctx->models_mu);
+    const int freed = done != NULL;
     while (done) {
         ServedModel *nx = done->next;
         size_t b = done->bytes;
@@ -268,6 +272,13 @@ int served_models_collect(void *ud) {
         model_registry_unloaded(&ctx->models, b);
         done = nx;
     }
+#ifdef __GLIBC__
+    /* glibc keeps a freed model's heap in the arena of the thread that
+     * allocated it, so each model loaded and evicted in turn added about
+     * its size to RSS (6.1 GB after 20 swaps of a 1.3 GB model). Give it
+     * back; this runs on the blocking pool, off the loop and device threads. */
+    if (freed) (void)malloc_trim(0);
+#endif
     return atomic_load(&ctx->running);
 }
 

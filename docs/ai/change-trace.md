@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-05. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-05: an evicted served model's heap goes back to the system (wip/w8-evict-trim, row 3-57)
+
+- What: `served_models_collect` calls glibc's `malloc_trim(0)` after it frees retired models
+  (`served_free`), on the blocking pool. Elsewhere than glibc nothing changes.
+- Why: e2e_models' eviction check failed on a c7i.4xlarge (rss_last 11.44 GB against
+  rss_first 2.87 + 3.47 GB). Split per request (`/scratch/davros/w8-batch2/evidence/
+  3-57-rss-split-c7i.txt`): RssFile stays at 313 MB and the evicted file is unmapped, but
+  RssAnon grows 2.27 to 5.84 GB over 20 alternations of SmolLM2-135M and Llama-3.2-1B Q8_0:
+  glibc keeps each freed model's heap in the arena of the blocking-pool thread that loaded it,
+  and a 16-vCPU host has more arenas than arnold. `MALLOC_ARENA_MAX=1` keeps it at 2.5 GB, and
+  a `malloc_trim(0)` from gdb at the end drops 4.6 to 2.6 GB.
+- Measured (c7i, cpus 12-15, 3 interleaved rounds, `evidence/3-57-evict-ab-c7i.txt`):
+  rss_last - rss_first +1.18 GB on master cf78fbfd every round, +3 to +6 MB with the trim.
+- Test: the check's bound is now a quarter of the larger model's cost, not the whole of it, so
+  one leaked load fails it (master's +1.18 GB fails it, the fix passes).
+- Not done: the allocator's arena count is left alone (`mallopt(M_ARENA_MAX)` would cost every
+  other allocation's contention for this one path).
+
 ### 2026-12-05: specialization constants past 8 reach the shader (wip/w8-vk8-spec)
 
 - What: `vk_pipe_new_sg()` (gpu/vk.c) keeps up to `VK_PIPE_MAX_SPEC` (16) specialization

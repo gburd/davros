@@ -512,8 +512,11 @@ $PY - "$res" "$MODEL_BYTES" <<'PY' && pass "a budget for one model, 20 alternati
     || fail "evicting under a budget for one model"
 import json, sys
 r, mb = json.loads(sys.argv[1]), int(sys.argv[2])
+# After nine more swaps nothing should stay behind: a quarter of a model's
+# cost leaves room for heap noise and still catches one leaked load (glibc's
+# arenas kept each evicted model's heap until served_models_collect trimmed).
 sys.exit(0 if not r["bad"] and not r["errors"] and r["health_max"] < 0.1
-         and r["rss_last"] < r["rss_first"] + mb else 1)
+         and r["rss_last"] < r["rss_first"] + mb // 4 else 1)
 PY
 # The last request ran "second" (k = 19); one more for "first" evicts it.
 run 1 '[["first",1]]' > /dev/null
