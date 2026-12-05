@@ -94,10 +94,14 @@ typedef struct {
      * Layers from kv_layers on (when > 0) compute only Q and read the KV of
      * the last earlier layer of their kind (config_kv_source()). v_norm
      * RMS-normalizes each V head without a weight. ple_dim is the width of
-     * the per-layer embeddings (transformer/gemma4.h). */
+     * the per-layer embeddings (transformer/gemma4.h). kv_heads_global is
+     * the global layers' KV head count when head_count_kv is an array (31B:
+     * 16 sliding, 4 global); n_kv_heads is then the sliding layers' count,
+     * the larger, and every KV buffer keeps that many heads per layer. */
     int   kv_layers;
     int   v_norm;
     int   ple_dim;
+    int   kv_heads_global;
 } Config;
 
 /* True for a layer without RoPE (Llama 4, with full attention; SmolLM3). */
@@ -119,6 +123,13 @@ static inline int config_layer_is_swa(const Config *cfg, int l) {
 static inline int config_kv_source(const Config *cfg, int l) {
     if (cfg->kv_layers <= 0 || l < cfg->kv_layers) return l;
     return cfg->kv_layers - (config_layer_is_swa(cfg, l) ? 2 : 1);
+}
+
+/* Layer l's own KV head count: n_kv_heads, or a Gemma 4 global layer's
+ * kv_heads_global. Its KV rows stay n_kv_heads apart (the cache's stride). */
+static inline int config_layer_kv_heads(const Config *cfg, int l) {
+    return cfg->kv_heads_global > 0 && !config_layer_is_swa(cfg, l) ? cfg->kv_heads_global
+                                                                     : cfg->n_kv_heads;
 }
 
 /**

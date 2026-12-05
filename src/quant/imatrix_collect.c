@@ -114,7 +114,7 @@ static int build_slots(ImatSet *s, const GGUFHeader *h, const Config *cfg,
         int qkv = has_tensor(h, l, "attn_qkv.weight");
         int rc = add_slot(s, &k, w->wq[l], l, qkv ? "attn_qkv.weight" : "attn_q.weight", dim) |
                  add_slot(s, &k, w->wk[l], l, qkv ? "" : "attn_k.weight", dim) |
-                 add_slot(s, &k, w->wv[l], l, qkv ? "" : "attn_v.weight", dim) |
+                 add_slot(s, &k, w->wv[l], l, qkv || !w->wv[l] ? "" : "attn_v.weight", dim) |
                  add_slot(s, &k, w->wo[l], l, "attn_output.weight", q_cols);
         if (moe_layer_is_moe(mc, l)) rc |= add_moe_slots(s, &k, w, mc, l, dim);
         if (!moe_layer_is_moe(mc, l)) {

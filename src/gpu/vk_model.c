@@ -489,6 +489,8 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
         return "per-layer embeddings and output scales (Gemma 4) are not on the GPU path yet";
     if (w->ffn_dim || (mc && mc->attn_head_dim_swa > 0))
         return "per-layer head and FFN widths (Gemma 4) are not on the GPU path yet";
+    if (cfg->kv_heads_global > 0)
+        return "per-layer KV head counts (Gemma 4) are not on the GPU path yet";
     if (w->embd_raw)
         return "a quantized embedding table kept in the file is not on the GPU path yet";
     for (int l = 0; l < cfg->n_layers; l++) {
@@ -501,6 +503,7 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
             return "FFN and attention-norm biases (Phi-2) are not on the GPU path yet";
         if (!w->w3[l] && !(mc && moe_layer_is_moe(mc, l)))
             return "a gateless FFN (Phi-2) is not on the GPU path yet";
+        if (!w->wv[l]) return "V from K's projection (Gemma 4) is not on the GPU path yet";
         if (w->ffn_norm_b && w->ffn_norm_b[l])
             return "FFN-norm biases (StarCoder2) are not on the GPU path yet";
     }

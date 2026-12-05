@@ -55,6 +55,25 @@
 - Not done: llama-server has no way to pin strftime_now's day, so eval_vectors.py records the
   day it ran rather than choosing one.
 
+### 2026-12-05: Gemma 4 31B, per-layer KV heads and V from K (wip/w8-models8c, ROADMAP 5.9; row 5-103 part 1)
+
+- What: a `gemma4` file whose `attention.head_count_kv` is an array loads when the sliding
+  layers share one count and the global layers another (`gemma4_kv_heads`): `n_kv_heads` is the
+  sliding count, `Config.kv_heads_global` the global one, and `config_layer_kv_heads()` gives a
+  layer's own. The Qwen3 wide-head attention takes each layer's count for its projections, norms,
+  RoPE and grouping; every KV buffer (the wide-head cache, the batch core's pool, the KV budget)
+  keeps `n_kv_heads` heads of the widest head's width on every layer, 2.2x what 31B's layers use
+  (16 x 512 per layer against 16 x 256 sliding and 4 x 512 global; 3840 against 1760 KiB a
+  token in F32). A
+  global layer without `attn_v` copies K's projection into V before K's norm, as llama.cpp's
+  gemma4.cpp. The GPU modules refuse `kv_heads_global` and a layer without `wv`.
+- Checked: test_gguf_loader_checks' Gemma 4 fixture in the 31B layout (2 KV heads sliding, 1
+  global, no `attn_v` there) against its scalar reference, one row, batched and paged; five
+  planted bugs each fail it. The real-file check is in the w8-models8 report.
+- Open: sizing each layer's cache by its own heads and head width (row 5-148): on a 64 GB host
+  31B gets about 6k tokens of F32 KV by default. The Q4_K x8 repack keeps the file's pages
+  resident beside its copies, so the Q4_K_M needs about 36 GB (row 5-149).
+
 ### 2026-12-05: CPU attention at long contexts: prompt blocks by query count, grouped GQA decode (wip/w8-cpuk4, ROADMAP 1.9 / 3.2, row 1-07)
 
 - What: rows_read_tiled (transformer/attention.c) sizes a prompt block by query vectors
@@ -128,7 +147,6 @@
   one leaked load fails it (master's +1.18 GB fails it, the fix passes).
 - Not done: the allocator's arena count is left alone (`mallopt(M_ARENA_MAX)` would cost every
   other allocation's contention for this one path).
-
 
 ### 2026-12-05: specialization constants past 8 reach the shader (wip/w8-vk8-spec)
 

@@ -5296,6 +5296,10 @@ static void meta_arch_bool_array(GGUFHeader *h, const char *suffix, const uint8_
 static int g4_swa(int l) { return l % 2 == 0; }
 static int g4_hd(int l) { return g4_swa(l) ? G4S : G4G; }
 static int g4_ff(int l) { return l < 2 ? G4F0 : G4F1; }
+/* The 31B layout: head_count_kv per layer, H on the sliding layers and 1 on
+ * the global ones, which have no attn_v (V is K's projection). */
+static int g_g4_kv;
+static int g4_kvh(int l) { return g_g4_kv && g4_swa(l) ? H : KVH; }
 
 static GGUFHeader *build_gemma4(void) {
     GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
@@ -5306,7 +5310,9 @@ static GGUFHeader *build_gemma4(void) {
     meta_arch_u32(h, "embedding_length", D);
     meta_arch_u32(h, "block_count", G4L);
     meta_arch_u32(h, "attention.head_count", H);
-    meta_arch_u32(h, "attention.head_count_kv", KVH);
+    static const int32_t kvh[G4L] = { H, KVH, H, KVH };
+    if (g_g4_kv) meta_arch_i32_array(h, "attention.head_count_kv", kvh, G4L);
+    else         meta_arch_u32(h, "attention.head_count_kv", KVH);
     meta_arch_i32_array(h, "feed_forward_length", ff, G4L);
     meta_arch_u32(h, "attention.key_length", G4G);
     meta_arch_u32(h, "attention.value_length", G4G);
@@ -5336,8 +5342,8 @@ static GGUFHeader *build_gemma4(void) {
         GT("post_attention_norm.weight", D, 0);
         GT("post_ffw_norm.weight", D, 0);
         GT("attn_q.weight", D, H * hd);
-        GT("attn_k.weight", D, KVH * hd);
-        GT("attn_v.weight", D, KVH * hd);
+        GT("attn_k.weight", D, g4_kvh(l) * hd);
+        if (!g_g4_kv || g4_swa(l)) GT("attn_v.weight", D, g4_kvh(l) * hd);
         GT("attn_output.weight", H * hd, D);
         GT("attn_q_norm.weight", hd, 0);
         GT("attn_k_norm.weight", hd, 0);
@@ -5386,7 +5392,7 @@ static void ref_rope_neox_ff(float *v, int hd, int pos, float theta, const float
  * tokens 1, 2, ... */
 static void ref_gemma4(GGUFHeader *h, int n_pos, float *logits) {
     enum { MAXP = 8 };
-    static float kc[G4L][MAXP][G4G], vc[G4L][MAXP][G4G];
+    static float kc[G4L][MAXP][H * G4G], vc[G4L][MAXP][H * G4G];
     float x[DMAX], xb[DMAX], q[H * G4G], o[H * G4G], fa[G4F1], fb[G4F1], tmp[DMAX];
     float ple[G4L * G4P], pj[G4L * G4P], gate[G4P];
     const float *rf = tdata(h, "rope_freqs.weight");
@@ -5414,27 +5420,35 @@ static void ref_gemma4(GGUFHeader *h, int n_pos, float *logits) {
                 ref_rope_neox_ff(q + hh * hd, hd, pos, swa ? 10000.0f : 1000000.0f,
                                  swa ? NULL : rf);
             }
+            const int nkv = g4_kvh(l);
             if (l == src) {
-                ref_matvec(kc[l][pos], xb, TD("attn_k.weight"), D, hd);
-                ref_matvec(vc[l][pos], xb, TD("attn_v.weight"), D, hd);
-                ref_rmsnorm(kc[l][pos], kc[l][pos], TD("attn_k_norm.weight"), hd);
-                ref_unit_rms(vc[l][pos], hd);
-                ref_rope_neox_ff(kc[l][pos], hd, pos, swa ? 10000.0f : 1000000.0f,
-                                 swa ? NULL : rf);
+                ref_matvec(kc[l][pos], xb, TD("attn_k.weight"), D, nkv * hd);
+                if (find_mut(h, (snprintf(n, sizeof(n), "blk.%d.attn_v.weight", l), n)))
+                    ref_matvec(vc[l][pos], xb, TD("attn_v.weight"), D, nkv * hd);
+                else
+                    memcpy(vc[l][pos], kc[l][pos], sizeof(float) * (size_t)(nkv * hd));
+                for (int kh = 0; kh < nkv; kh++) {
+                    float *kr = kc[l][pos] + kh * hd;
+                    ref_rmsnorm(kr, kr, TD("attn_k_norm.weight"), hd);
+                    ref_unit_rms(vc[l][pos] + kh * hd, hd);
+                    ref_rope_neox_ff(kr, hd, pos, swa ? 10000.0f : 1000000.0f, swa ? NULL : rf);
+                }
             }
             const int t0 = swa && pos + 1 > GWIN ? pos + 1 - GWIN : 0;
             for (int hh = 0; hh < H; hh++) {
                 float att[MAXP], mx = -1e30f, sum = 0.0f;
+                const int kh = hh / (H / nkv);
                 for (int tt = t0; tt <= pos; tt++) {
                     float sc = 0.0f;
-                    for (int i = 0; i < hd; i++) sc += q[hh * hd + i] * kc[src][tt][i];
+                    for (int i = 0; i < hd; i++) sc += q[hh * hd + i] * kc[src][tt][kh * hd + i];
                     att[tt] = sc;
                     if (sc > mx) mx = sc;
                 }
                 for (int tt = t0; tt <= pos; tt++) { att[tt] = expf(att[tt] - mx); sum += att[tt]; }
                 for (int i = 0; i < hd; i++) {
                     float acc = 0.0f;
-                    for (int tt = t0; tt <= pos; tt++) acc += att[tt] / sum * vc[src][tt][i];
+                    for (int tt = t0; tt <= pos; tt++)
+                        acc += att[tt] / sum * vc[src][tt][kh * hd + i];
                     o[hh * hd + i] = acc;
                 }
             }
@@ -5467,10 +5481,11 @@ static void ref_gemma4(GGUFHeader *h, int n_pos, float *logits) {
     }
 }
 
-/* Gemma 4 (dense, E2B-style): the fixture loads with every tensor used and
- * matches the scalar reference over 5 tokens one at a time and as one
- * batched prefill. */
-static void test_gemma4_matches_reference(void) {
+/* Gemma 4 (dense, E2B-style, or with g_g4_kv 31B's per-layer KV heads and
+ * V = K on the global layers): the fixture loads with every tensor used and
+ * matches the scalar reference over 5 tokens one at a time, as one batched
+ * prefill, and on a paged KV pool. */
+static void gemma4_check(void) {
     const int NP = 5;
     GGUFHeader *h = build_gemma4();
     Loaded L;
@@ -5483,6 +5498,10 @@ static void test_gemma4_matches_reference(void) {
                 L.mc.attn_head_dim_swa == G4S && L.w.ffn_dim && L.w.ffn_dim[3] == G4F1 &&
                 L.cfg.hidden_dim == G4F1 && L.cfg.ple_dim == G4P && L.cfg.v_norm,
                 "gemma4: shared KV sources, head widths, FFN widths, per-layer embeddings");
+    TEST_ASSERT(g_g4_kv ? L.cfg.n_kv_heads == H && L.cfg.kv_heads_global == KVH &&
+                              config_layer_kv_heads(&L.cfg, 1) == KVH && !L.w.wv[1] && L.w.wv[0]
+                        : L.cfg.n_kv_heads == KVH && L.cfg.kv_heads_global == 0 && L.w.wv[1],
+                "gemma4: KV heads per layer, attn_v only where the file has it");
     float ref[V], maxr = 0.0f, d1 = INFINITY, d2 = INFINITY;
     ref_gemma4(h, NP, ref);
     for (int v = 0; v < V; v++) maxr = fmaxf(maxr, fabsf(ref[v]));
@@ -5550,15 +5569,29 @@ static void test_gemma4_matches_reference(void) {
     unload(&L, h);
 }
 
-/* Gemma 4 26B-A4B (routed experts) and 31B (a per-layer KV head count) are
- * refused at load with the reason, until row 5-103 builds them. */
+static void test_gemma4_matches_reference(void) {
+    gemma4_check();
+}
+
+/* Gemma 4 31B's layout on the same fixture: 2 KV heads on the sliding
+ * layers, 1 on the global ones, which take V from K's projection. */
+static void test_gemma4_kv_heads_per_layer(void) {
+    g_g4_kv = 1;
+    gemma4_check();
+    g_g4_kv = 0;
+}
+
+/* Gemma 4 26B-A4B (routed experts) is refused at load with the reason
+ * until row 5-103 builds it, and so is a per-layer KV head count that is
+ * not one count per layer kind (here a sliding layer with a different
+ * count). */
 static void test_gemma4_variants_refused(void) {
     for (int c = 0; c < 2; c++) {
         GGUFHeader *h = build_gemma4();
         if (c == 0) {
             meta_arch_u32(h, "expert_count", 4);
         } else {
-            static const int32_t kv[G4L] = { 1, 1, 1, 1 };
+            static const int32_t kv[G4L] = { 2, 1, 1, 1 };
             for (uint64_t i = 0; i < h->n_meta; i++)
                 if (strcmp(h->meta[i].key, "gemma4.attention.head_count_kv") == 0)
                     snprintf(h->meta[i].key, sizeof(h->meta[i].key), "unused");
@@ -5570,7 +5603,7 @@ static void test_gemma4_variants_refused(void) {
         TEST_ASSERT(e == TN_ERR_UNSUPPORTED &&
                     strstr(msg, c == 0 ? "routed experts" : "per-layer KV head count") != NULL,
                     c == 0 ? "gemma4 with experts (26B-A4B) refused with the reason"
-                           : "gemma4 with per-layer KV heads (31B) refused with the reason");
+                           : "gemma4 with two KV head counts among its sliding layers refused");
         unload(&L, h);
     }
 }
@@ -7455,6 +7488,7 @@ int main(void) {
     RUN_TEST(test_rwkv6);
     RUN_TEST(test_gemma_matches_reference);
     RUN_TEST(test_gemma4_matches_reference);
+    RUN_TEST(test_gemma4_kv_heads_per_layer);
     RUN_TEST(test_gemma4_variants_refused);
     RUN_TEST(test_attention_sinks_per_head);
     RUN_TEST(test_phi3_matches_reference);

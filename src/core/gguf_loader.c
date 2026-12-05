@@ -781,6 +781,33 @@ static int gemma4_swa_period(const GGUFHeader *hdr, const char *key, int n_layer
     return period;
 }
 
+/* Gemma 4 31B's attention.head_count_kv, one count per layer: every
+ * sliding layer has one count and every global layer another, at most the
+ * sliding one, each dividing head_count. Sets n_kv_heads to the sliding
+ * count and kv_heads_global to the global one (0 when they are equal).
+ * Returns NULL, or why the array is not supported. A scalar key leaves
+ * config_from_gguf's n_kv_heads as it is. */
+static const char *gemma4_kv_heads(Config *cfg, const GGUFHeader *hdr) {
+    char k[128];
+    snprintf(k, sizeof(k), "%s.attention.head_count_kv", hdr->arch);
+    if (gguf_meta_array_count(hdr, k) == 0) return NULL;
+    if (gguf_meta_array_count(hdr, k) != (uint64_t)cfg->n_layers)
+        return "an attention.head_count_kv array whose length is not block_count";
+    int swa = -1, global = -1;
+    for (int l = 0; l < cfg->n_layers; l++) {
+        int *want = config_layer_is_swa(cfg, l) ? &swa : &global;
+        const int n = meta_array_at(hdr, k, l);
+        if (*want < 0) *want = n;
+        if (n != *want || n <= 0 || cfg->n_heads % n != 0)
+            return "a per-layer KV head count other than one count for the sliding layers "
+                   "and one for the global ones, each dividing head_count";
+    }
+    if (global > swa) return "global layers with more KV heads than the sliding ones";
+    cfg->n_kv_heads = swa;
+    cfg->kv_heads_global = global > 0 && global < swa ? global : 0;
+    return NULL;
+}
+
 /* Gemma 4 dense settings (2026-12-02), as llama.cpp's gemma4.cpp
  * load_arch_hparams: Gemma 3's layer with queries unscaled (scale 1),
  * V RMS-normed per head, sliding layers by a per-layer bool pattern with
@@ -819,6 +846,7 @@ static TernaryError gemma4_config(Config *cfg, const GGUFHeader *hdr) {
             !config_layer_is_swa(cfg, cfg->kv_layers - 2))
             why = "the last layers with their own KV are not a sliding then a global one";
     }
+    if (!why) why = gemma4_kv_heads(cfg, hdr);
     if (why) {
         fprintf(stderr, "[gguf_loader] gemma4: %s is not supported\n", why);
         return TN_ERR_UNSUPPORTED;
@@ -1467,7 +1495,9 @@ static TernaryError wide_head_shape_check(const GGUFHeader *hdr, uint32_t heads,
                                           uint32_t head_dim) {
     char k[128];
     snprintf(k, sizeof(k), "%s.attention.head_count_kv", hdr->arch);
-    uint64_t kv = gguf_meta_u32(hdr, k, heads);
+    /* Gemma 4 31B lists one count per layer: the largest bounds them all. */
+    uint64_t kv = gguf_meta_array_count(hdr, k) > 0 ? (uint64_t)meta_array_max(hdr, k)
+                                                    : gguf_meta_u32(hdr, k, heads);
     if (heads <= QWEN3MOE_MAX_HEADS && head_dim <= QWEN3MOE_MAX_HEAD_DIM &&
         (uint64_t)heads * head_dim <= QWEN3MOE_MAX_Q_WIDTH &&
         kv * head_dim <= QWEN3MOE_MAX_KV_WIDTH)
@@ -1802,8 +1832,8 @@ static TernaryError generic_moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
 
 /* Gemma 4's attention shape (2026-12-02): the sliding layers' own head
  * width (attention.key_length_swa, at most the global one, value and
- * rotary widths equal to it, as llama.cpp requires). A per-layer KV head
- * count (31B) is refused; the experts of 26B-A4B are refused by
+ * rotary widths equal to it, as llama.cpp requires). The per-layer KV head
+ * counts are gemma4_kv_heads'; the experts of 26B-A4B are refused by
  * gguf_arch_check. */
 static TernaryError gemma4_moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
     char k[128];
@@ -1812,13 +1842,10 @@ static TernaryError gemma4_moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
     const uint32_t vs = gguf_meta_u32(hdr, MK("attention.value_length_swa"), ks);
     const uint32_t rs = gguf_meta_u32(hdr, MK("rope.dimension_count_swa"), ks);
     const uint32_t rd = gguf_meta_u32(hdr, MK("rope.dimension_count"), (uint32_t)mc->attn_head_dim);
-    const int kv_arr = gguf_meta_array_count(hdr, MK("attention.head_count_kv")) > 0;
 #undef MK
     const char *why = NULL;
-    if (kv_arr)
-        why = "a per-layer KV head count (Gemma 4 31B) is not implemented";
-    else if (!mc->has_qk_norm || ks == 0 || (int)ks > mc->attn_head_dim || ks % 2 != 0 ||
-             vs != ks || rs != ks || rd != (uint32_t)mc->attn_head_dim)
+    if (!mc->has_qk_norm || ks == 0 || (int)ks > mc->attn_head_dim || ks % 2 != 0 ||
+        vs != ks || rs != ks || rd != (uint32_t)mc->attn_head_dim)
         why = "this head-width layout (key_length_swa, value and rotary widths) is not "
               "supported";
     if (why) {
@@ -4625,7 +4652,8 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
     /* Gemma 4: per-layer FFN widths (the model-wide hidden_dim is their
      * maximum) and the sliding layers' own head width. */
     const int model_head_dim = head_dim, model_hidden_dim = cfg->hidden_dim;
-    if (strcmp(hdr->arch, "gemma4") == 0) {
+    const int gemma4 = strcmp(hdr->arch, "gemma4") == 0;
+    if (gemma4) {
         TernaryError ge = gemma4_ffn_dims(w, cfg, hdr);
         if (ge == TN_OK) ge = gemma4_weights_alloc(w, cfg, hdr, store);
         if (ge != TN_OK) return ge;
@@ -4634,7 +4662,8 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         const int head_dim = gmc.attn_head_dim_swa > 0 && config_layer_is_swa(cfg, l)
                            ? gmc.attn_head_dim_swa : model_head_dim;
         const int q_rows = wide_heads ? cfg->n_heads * head_dim : dim;
-        const int kv_dim = wide_heads ? cfg->n_kv_heads * head_dim : config_kv_dim(cfg);
+        const int kv_dim = wide_heads ? config_layer_kv_heads(cfg, l) * head_dim
+                                      : config_kv_dim(cfg);
         const int hidden_dim = w->ffn_dim ? w->ffn_dim[l] : model_hidden_dim;
         /* Attention norm (rms_att_weight): F32 zero-copy or dequant */
         snprintf(name_buf, sizeof(name_buf), "blk.%d.attn_norm.weight", l);
@@ -4858,7 +4887,10 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         } else {
             LOAD_PROJ(w->wq, "attn_q.weight",      q_rows, dim,    w->wq_type, w->sq);
             LOAD_PROJ(w->wk, "attn_k.weight",      kv_dim, dim,    w->wk_type, w->sk);
-            LOAD_PROJ(w->wv, "attn_v.weight",      kv_dim, dim,    w->wv_type, w->sv);
+            /* Gemma 4 31B's global layers have no attn_v: V is K's
+             * projection (qwen3moe_attention.c). */
+            if (!gemma4 || gguf_find_tensor(hdr, name_with(name_buf, l, "attn_v.weight")))
+                LOAD_PROJ(w->wv, "attn_v.weight",  kv_dim, dim,    w->wv_type, w->sv);
         }
         LOAD_PROJ(w->wo, "attn_output.weight", dim,    q_rows, w->wo_type, w->so);
 

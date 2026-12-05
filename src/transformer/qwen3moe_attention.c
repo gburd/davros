@@ -242,8 +242,8 @@ static TN_THREAD_LOCAL TnThreadBuf s_q3_rot_buf;
  * through. The heads' rotated parts are packed so apply_rope_ex computes
  * the angles once for all of them. */
 static void q3_rope_partial(float *q, float *k, const float *freq, const Config *cfg,
-                            int head_dim, int rot, int pos, const float corr[2]) {
-    const int nq = cfg->n_heads, nk = cfg->n_kv_heads;
+                            int nk, int head_dim, int rot, int pos, const float corr[2]) {
+    const int nq = cfg->n_heads;
     float *pq = (float *)tn_thread_buf(&s_q3_rot_buf, (size_t)(nq + nk) * (size_t)rot * sizeof(float));
     /* shortcut: with no scratch the row keeps unrotated Q/K (wrong output, no
      * crash); the 1-2 KB per thread has not failed to allocate in practice. */
@@ -266,8 +266,9 @@ static void q3_rope_rotate(float *q, float *k, const float *freq, const Config *
     float freq_scale  = cfg->rope_freq_scale;
     float ext_factor  = cfg->rope_yarn_ext_factor;
     float attn_factor = cfg->rope_yarn_attn_factor;
+    const int nk = config_layer_kv_heads(cfg, layer);
     if (w->rope_freq_swa && config_layer_is_swa(cfg, layer)) {
-        apply_rope_ex(q, k, w->rope_freq_swa, head_dim, pos, cfg->n_heads, cfg->n_kv_heads,
+        apply_rope_ex(q, k, w->rope_freq_swa, head_dim, pos, cfg->n_heads, nk,
                       1.0f, 0.0f, 1.0f, corr, cfg->rope_layout);
         return;
     }
@@ -283,10 +284,10 @@ static void q3_rope_rotate(float *q, float *k, const float *freq, const Config *
         corr[1] = end   < 0.0f ? 0.0f : (end   > (float)(rd-1) ? (float)(rd-1) : end  );
     }
     if (cfg->rope_dim > 0 && cfg->rope_dim < head_dim) {
-        q3_rope_partial(q, k, freq, cfg, head_dim, cfg->rope_dim, pos, corr);
+        q3_rope_partial(q, k, freq, cfg, nk, head_dim, cfg->rope_dim, pos, corr);
         return;
     }
-    apply_rope_ex(q, k, freq, head_dim, pos, cfg->n_heads, cfg->n_kv_heads,
+    apply_rope_ex(q, k, freq, head_dim, pos, cfg->n_heads, nk,
                   freq_scale, ext_factor, attn_factor, corr, cfg->rope_layout);
 }
 
@@ -298,7 +299,7 @@ static void q3_qk_norm(float *q, float *k, const TransformerWeights *w, const Co
                        int layer, int head_dim) {
     const float *qn = w->qwen3moe_attn_q_norm[layer], *kn = w->qwen3moe_attn_k_norm[layer];
     const int nq = cfg->qk_norm_full ? 1 : cfg->n_heads;
-    const int nk = cfg->qk_norm_full ? 1 : cfg->n_kv_heads;
+    const int nk = cfg->qk_norm_full ? 1 : config_layer_kv_heads(cfg, layer);
     const int wq = cfg->qk_norm_full ? cfg->n_heads * head_dim : head_dim;
     const int wk = cfg->qk_norm_full ? cfg->n_kv_heads * head_dim : head_dim;
     for (int h = 0; qn && h < nq; h++)
@@ -326,7 +327,7 @@ static void q3_rope(float *q, float *k, const float *freq, const Config *cfg,
     if (!cfg->qk_l2_norm) return;
     for (int h = 0; h < cfg->n_heads; h++)
         rms_norm_unit(q + (size_t)h * head_dim, head_dim, cfg->rms_norm_eps);
-    for (int h = 0; h < cfg->n_kv_heads; h++)
+    for (int h = 0; h < config_layer_kv_heads(cfg, layer); h++)
         rms_norm_unit(k + (size_t)h * head_dim, head_dim, cfg->rms_norm_eps);
 }
 
@@ -335,11 +336,12 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
                                  int layer, int pos, ThreadPool *tp) {
     int dim      = cfg->dim;
     int n_heads  = cfg->n_heads;
-    int n_kv_h   = cfg->n_kv_heads;
+    int n_kv_h   = cfg->n_kv_heads;   /* the cache's KV head stride */
+    int layer_kv = config_layer_kv_heads(cfg, layer);
     int head_dim = q3_head_dim(cfg, mc, layer);
-    int kv_mul   = n_heads / n_kv_h;
+    int kv_mul   = n_heads / layer_kv;
     int q_width  = n_heads * head_dim;
-    int kv_width = n_kv_h  * head_dim;
+    int kv_width = layer_kv * head_dim;
     /* A Gemma 4 layer that reads an earlier layer's KV computes only Q. */
     const int own_kv = config_kv_source(cfg, layer) == layer;
 
@@ -374,7 +376,8 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
     } else if (!own_kv) {
         tn_dense_matmul_dispatch(q_buf, s->xb, w->wq[layer], w->wq_type[layer], dim, q_width, tp);
         memset(k_buf, 0, (size_t)kv_width * sizeof(float));
-    } else if (tn_q8_0_shared_input(w->wq_type[layer], w->wk_type[layer], w->wv_type[layer]) &&
+    } else if (w->wv[layer] &&
+               tn_q8_0_shared_input(w->wq_type[layer], w->wk_type[layer], w->wv_type[layer]) &&
                tn_q8_0_multi((float *const[]){ q_buf, k_buf, v_buf }, s->xb,
                              (const tn_i8 *const[]){ w->wq[layer], w->wk[layer], w->wv[layer] },
                              (const int[]){ q_width, kv_width, kv_width }, 3, dim,
@@ -383,7 +386,9 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
     } else {
         tn_dense_matmul_dispatch(q_buf, s->xb, w->wq[layer], w->wq_type[layer], dim, q_width,  tp);
         tn_dense_matmul_dispatch(k_buf, s->xb, w->wk[layer], w->wk_type[layer], dim, kv_width, tp);
-        tn_dense_matmul_dispatch(v_buf, s->xb, w->wv[layer], w->wv_type[layer], dim, kv_width, tp);
+        if (w->wv[layer])
+            tn_dense_matmul_dispatch(v_buf, s->xb, w->wv[layer], w->wv_type[layer], dim, kv_width,
+                                     tp);
     }
     /* Phase 19-B (2026-10-19): LoRA deltas on the wide Q (n_heads*head_dim)
      * and K/V, before QK-norm — Qwen3 adapters were silently ignored. */
@@ -392,7 +397,10 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
         lora_apply(k_buf, s->xb, lora_mod(s->active_lora->k, layer), dim, kv_width, tp);
         lora_apply(v_buf, s->xb, lora_mod(s->active_lora->v, layer), dim, kv_width, tp);
     }
-    for (int h = 0; cfg->v_norm && own_kv && h < n_kv_h; h++)   /* Gemma 4 */
+    /* A Gemma 4 global layer without attn_v takes V from K's projection,
+     * before K's norm (llama.cpp gemma4.cpp). */
+    if (own_kv && !w->wv[layer]) memcpy(v_buf, k_buf, (size_t)kv_width * sizeof(float));
+    for (int h = 0; cfg->v_norm && own_kv && h < layer_kv; h++)   /* Gemma 4 */
         rms_norm_unit(v_buf + (size_t)h * head_dim, head_dim, cfg->rms_norm_eps);
     q3_add_bias(q_buf, w->bq ? w->bq[layer] : NULL, q_width);   /* GPT-OSS */
     q3_add_bias(k_buf, w->bk ? w->bk[layer] : NULL, kv_width);
@@ -420,7 +428,7 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
      * (qwen3moe_run_state_alloc) — flat per-layer buffer, [kv_head][pos][d]. */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     int mapped_pos = sw_map_position(&s->sw, pos);
-    for (int kh = 0; own_kv && kh < n_kv_h; kh++) {
+    for (int kh = 0; own_kv && kh < layer_kv; kh++) {
         memcpy(q3_k(s, layer, kh, mapped_pos, n_kv_h), &k_buf[(size_t)kh * head_dim],
                (size_t)head_dim * sizeof(float));
         memcpy(q3_v(s, layer, kh, mapped_pos, n_kv_h), &v_buf[(size_t)kh * head_dim],
@@ -501,11 +509,12 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
                                               ThreadPool *tp) {
     int dim      = cfg->dim;
     int n_heads  = cfg->n_heads;
-    int n_kv_h   = cfg->n_kv_heads;
+    int n_kv_h   = cfg->n_kv_heads;   /* the cache's KV head stride */
+    int layer_kv = config_layer_kv_heads(cfg, layer);
     int head_dim = q3_head_dim(cfg, mc, layer);
-    int kv_mul   = n_heads / n_kv_h;
+    int kv_mul   = n_heads / layer_kv;
     int q_width  = n_heads * head_dim;
-    int kv_width = n_kv_h  * head_dim;
+    int kv_width = layer_kv * head_dim;
     const int own_kv = config_kv_source(cfg, layer) == layer;   /* as the one-row path */
 
     float *q_buf_all = (float *)malloc((size_t)n_tokens * q_width * sizeof(float));
@@ -551,15 +560,18 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
                                         dim, q_width, n_tokens, tp);
         tn_dense_matmul_dispatch_batch(k_buf_all, sb->xb, w->wk[layer], w->wk_type[layer],
                                         dim, kv_width, n_tokens, tp);
-        tn_dense_matmul_dispatch_batch(v_buf_all, sb->xb, w->wv[layer], w->wv_type[layer],
-                                        dim, kv_width, n_tokens, tp);
+        if (w->wv[layer])
+            tn_dense_matmul_dispatch_batch(v_buf_all, sb->xb, w->wv[layer], w->wv_type[layer],
+                                            dim, kv_width, n_tokens, tp);
     }
     if (sb->any_lora) {
         lora_apply_rows(q_buf_all, sb->xb, sb->row_lora, LORA_TARGET_Q, layer, dim, q_width,  n_tokens, tp);
         lora_apply_rows(k_buf_all, sb->xb, sb->row_lora, LORA_TARGET_K, layer, dim, kv_width, n_tokens, tp);
         lora_apply_rows(v_buf_all, sb->xb, sb->row_lora, LORA_TARGET_V, layer, dim, kv_width, n_tokens, tp);
     }
-    for (int r = 0; cfg->v_norm && own_kv && r < n_tokens * n_kv_h; r++)   /* Gemma 4 */
+    if (own_kv && !w->wv[layer])   /* V from K's projection, as the one-row path */
+        memcpy(v_buf_all, k_buf_all, (size_t)n_tokens * kv_width * sizeof(float));
+    for (int r = 0; cfg->v_norm && own_kv && r < n_tokens * layer_kv; r++)   /* Gemma 4 */
         rms_norm_unit(v_buf_all + (size_t)r * head_dim, head_dim, cfg->rms_norm_eps);
     for (int k = 0; w->bq && w->bq[layer] && k < n_tokens; k++) {
         q3_add_bias(q_buf_all + (size_t)k * q_width, w->bq[layer], q_width);
@@ -598,7 +610,7 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
         float *k_k = k_buf_all + (size_t)k * kv_width;
         float *v_k = v_buf_all + (size_t)k * kv_width;
         int mapped_pos = sw_map_position(&s->sw, pos_arr[k]);
-        for (int kh = 0; own_kv && kh < n_kv_h; kh++) {
+        for (int kh = 0; own_kv && kh < layer_kv; kh++) {
             memcpy(q3_k(s, layer, kh, mapped_pos, n_kv_h), &k_k[(size_t)kh * head_dim],
                    (size_t)head_dim * sizeof(float));
             memcpy(q3_v(s, layer, kh, mapped_pos, n_kv_h), &v_k[(size_t)kh * head_dim],

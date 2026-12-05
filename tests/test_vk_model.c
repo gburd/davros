@@ -947,6 +947,8 @@ static void supported_refusals(void) {
         "layers reading an earlier layer's KV (Gemma 4)", "a V norm", "per-layer embeddings",
         "per-layer output scales", "per-layer FFN widths", "a sliding layers' head width",
         "an RWKV-6/RWKV-7 recurrent state", "LFM2's short convolutions (the Nemotron-H stack)",
+        "a global layers' KV head count (Gemma 4 31B)",
+        "a layer without attn_v (V from K: Gemma 4 31B)",
     };
     for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
         Config c = c0;
@@ -1001,6 +1003,8 @@ static void supported_refusals(void) {
         case 44: m.attn_head_dim_swa = 8; break;
         case 45: m.is_rwkv7 = 1; break;
         case 46: m.is_nemotron_h = 1; break;
+        case 47: c.kv_heads_global = 1; break;
+        case 48: w.wv = sr_none_w; break;
         default: break;
         }
         char msg[160];
