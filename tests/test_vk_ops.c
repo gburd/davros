@@ -726,22 +726,26 @@ static void test_matmul_kq_cm(VkCtx *vk, VkPipe *pq) {
     char what[128];
     /* Each check for the fragment epilogue (EPI 0) and, where vk_kq_epi takes it, the
      * per-element one (EPI 1, 2026-12-03) with the dots read through the bias (EPI_BIAS 1)
-     * and converted (0). */
+     * and converted (0); each with the output staged in Aq (CS_ALIAS 1) and in its own array
+     * (0), so either form stays tested, and the two must give the same bits: vk_model.c picks
+     * Q6_K's wide pipeline's form per device (kq_cs_probe) while its narrow one keeps 0. */
     const uint32_t epi_hi = vk_kq_epi(vk) ? 2 : 0;
+    float *own_bits[3][2][NK] = { { { NULL } } };   /* cs 0's 70-row outputs */
     for (uint32_t ev = 0; ev <= epi_hi; ev++)
+    for (uint32_t cs = 0; cs < 2; cs++)
     for (int wt = WT_Q4K; wt <= WT_Q6K; wt++) {
         const uint32_t epi = ev != 0, bias = ev != 2;
-        char tn[24];
-        snprintf(tn, sizeof(tn), "%s%s", wt == WT_Q4K ? "q4_k" : "q6_k",
-                 ev == 0 ? "" : ev == 1 ? " epi1" : " epi1 i2f");
+        char tn[32];
+        snprintf(tn, sizeof(tn), "%s%s%s", wt == WT_Q4K ? "q4_k" : "q6_k",
+                 ev == 0 ? "" : ev == 1 ? " epi1" : " epi1 i2f", cs ? " cs-aq" : "");
         int nk = wt == WT_Q4K ? NK : 2, ok = 1;
         VkPipe *pm[NK] = { NULL };
         for (int k = 0; k < nk; k++) {
             const uint32_t *q = shapes[wt - WT_Q4K][k];
-            const uint32_t spec[9] = { q[0], q[1], q[2], q[3], q[4], q[5], (uint32_t)wt, epi,
-                                       bias };
+            const uint32_t spec[10] = { q[0], q[1], q[2], q[3], q[4], q[5], (uint32_t)wt, epi,
+                                        bias, cs };
             pm[k] = vk_pipe_new(vk, VKS_MATMUL_KQ_CM, VKS_MATMUL_KQ_CM_LEN, sizeof(PMatmul),
-                                spec, 9);
+                                spec, 10);
             snprintf(what, sizeof(what), "matmul_kq_cm %s pipeline, shape %u,%u,%u,%u,%u", tn,
                      q[1], q[2], q[3], q[4], q[5]);
             TEST_ASSERT(pm[k] != NULL, what);
@@ -756,7 +760,9 @@ static void test_matmul_kq_cm(VkCtx *vk, VkPipe *pq) {
                     snprintf(what, sizeof(what),
                              "matmul_kq_cm %s shape %d n=%d d=%d rows=%d%s: rel L2 %.1e", tn, k,
                              sh[s][0], sh[s][1], sh[s][2], acc ? " acc" : "", e);
-                    TEST_ASSERT(e < 1e-4, what);
+                    /* f32-like (T4: at most 1.3e-7): Q4_K's min term with only the high f16
+                     * half of its input side reaches 5.8e-5 (2026-12-05, row 5-130). */
+                    TEST_ASSERT(e < 1e-5, what);
                 }
         int n = 768, d = 130;
         float *o70 = (float *)malloc((size_t)70 * d * 4);
@@ -769,10 +775,21 @@ static void test_matmul_kq_cm(VkCtx *vk, VkPipe *pq) {
                      "matmul_kq_cm %s: a 70-row step in shape %d gives the bits of a 200-row "
                      "step in shape %d", tn, k, k2);
             TEST_ASSERT(memcmp(o70, o200, (size_t)70 * d * 4) == 0, what);
+            float **ob = &own_bits[ev][wt - WT_Q4K][k];
+            if (cs == 0 && (*ob = (float *)malloc((size_t)70 * d * 4)) != NULL) {
+                memcpy(*ob, o70, (size_t)70 * d * 4);
+            } else if (cs == 1 && *ob) {
+                snprintf(what, sizeof(what), "matmul_kq_cm %s shape %d: the bits of the output "
+                         "staged in its own array", tn, k);
+                TEST_ASSERT(memcmp(*ob, o70, (size_t)70 * d * 4) == 0, what);
+            }
         }
         free(o70); free(o200);
         for (int k = 0; k < nk; k++) vk_pipe_free(vk, pm[k]);
     }
+    for (int e = 0; e < 3; e++)
+        for (int w = 0; w < 2; w++)
+            for (int k = 0; k < NK; k++) free(own_bits[e][w][k]);
 }
 
 /* vk_acc_layout (2026-12-03, row 5-122): where the device keeps each element of a 16 x 16 f32

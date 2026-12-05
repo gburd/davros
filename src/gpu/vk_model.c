@@ -153,17 +153,28 @@ static const uint32_t MVQ_WR[MVQ_N] = { 2, 1, 1, 4, 4 };
  * reaches the matmul shaders' wtype. */
 enum { WT_F32 = 0, WT_F16 = 1, WT_Q8_0 = 2, WT_Q4K = 3, WT_Q6K = 4, WT_TR = 5, WT_TERN = 6 };
 
+/* matmul_kq_cm's CS_ALIAS (spec constant 9) for weight type t, before kq_cs_probe: stage the
+ * output in the input rows' quants (1) or its own array (0). On for Q4_K, where it saves the
+ * shared memory that keeps two workgroups an SM (T4 and RTX 3070 Ti both faster); off for Q6_K,
+ * master's form, which kq_cs_probe may change for the wide pipeline (Q6_K's wide pipeline with
+ * it: Mistral-7B -17% on a T4, SmolLM2-1.7B +48% on an RTX 3070 Ti, 2026-12-05). A constant of
+ * its own, not a test of WT in the shader: that form crashed NVIDIA 595's SPIR-V compiler. */
+static int kq_cs_alias(uint32_t t) { return t != WT_Q6K; }
+
 /* matmul_kq_cm's shared arrays for weight type t in shape ks {LOCAL, WM,
  * WN, TM, TN, KB}: the quants of BM input rows and of NH copies of BN
  * weight rows a block (2 for Q6_K's two scale groups; 16 bytes per block
- * half, one padding unit per row), their scales, Q4_K's min scales and
- * code sums (4 floats each otherwise), and a 16 x 16 f32 matrix per
- * subgroup. */
-static size_t kq_shared_bytes(const uint32_t *ks, uint32_t t) {
+ * half, one padding unit per row), their scales, Q4_K's min term (three
+ * 16-byte units and a float per input and per weight row; 16 bytes each of
+ * its four arrays otherwise), and a 16 x 16 f32 matrix per subgroup unless
+ * those fit in the input rows' quants and cs (CS_ALIAS) asks for that (16
+ * bytes then). */
+static size_t kq_shared_bytes(const uint32_t *ks, uint32_t t, int cs) {
     size_t bm = (size_t)ks[1] * ks[3] * 16, bn = (size_t)ks[2] * ks[4] * 16, kb = ks[5];
     size_t nh = t == WT_Q6K ? 2 : 1, mk = t == WT_Q4K;
+    int alias = cs && bm * (kb * 2 + 1) >= (size_t)ks[1] * ks[2] * 64;
     return 16 * ((kb * 2 + 1) * bm + (kb * nh * 2 + 1) * bn) + 4 * kb * (bm + nh * bn) +
-           4 * (mk ? kb * (bm + bn) : 8) + (size_t)ks[1] * ks[2] * 1024;
+           (mk ? 52 * (bm + bn) : 64) + (alias ? 16 : (size_t)ks[1] * ks[2] * 1024);
 }
 
 /* Trellis projections (2026-11-23): steps of up to TR_MV_ROWS rows run
@@ -1106,12 +1117,74 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
 static const uint32_t KQ_PROBE_SHAPES[][6] = {
     { 256, 4, 2, 2, 2, 4 }, { 256, 4, 2, 2, 2, 2 }, { 128, 4, 1, 2, 4, 2 } };
 
+/* GPU ns a dispatch of p on pp over gx x gy workgroups, four dispatches in one submit timed on
+ * the GPU's clock (the submit's timestamps, vk_busy: a host-side time had a floor of about 2.5 ms
+ * on an RTX 3070 Ti that hid every shape's difference); 0 when it could not be timed. */
+static double kq_once(VkModel *m, const VkPipe *pp, const PMatmul *p, uint32_t gx, uint32_t gy) {
+    unsigned long long b0, b1, n0, n1;
+    if (vk_begin(m->vk) != 0) return 0;
+    vk_busy(m->vk, &b0, &n0);
+    for (int i = 0; i < 4; i++) {
+        vk_dispatch(m->vk, pp, p, gx, gy, 1);
+        vk_barrier(m->vk);
+    }
+    if (vk_submit_wait(m->vk) != 0) return 0;
+    vk_busy(m->vk, &b1, &n1);
+    return n1 == n0 + 1 ? (double)(b1 - b0) / 4 : 0;   /* 0: no timestamps on this queue */
+}
+
+/* qsort's order for doubles. */
+static int cmp_dbl(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* The load-time probes' clock: each of the nc (at most KQ_MAXC) pipelines pp[c] (NULL ones
+ * skipped) runs the dispatch p, and best[c] gets its GPU ns a dispatch, 0 where it could not be
+ * timed. A laptop part's clock still steps up while the model loads, several times within one
+ * probe (an RTX 3070 Ti, 2026-12-05: one Q6_K dispatch 2.7, then 1.7, 1.2 and 0.8 ms over 24
+ * rounds), so a candidate's best round can come from a faster clock than its rival's, and a
+ * best-of-rounds pick flipped between loads. Instead each round times every candidate in turn
+ * (the order reversed every other round), and best[c] is the median over the rounds after
+ * KQ_WARM of c's time over the first candidate's in the same round, times the first candidate's
+ * fastest round: a step inside one round moves only that round's ratios. */
+enum { KQ_ROUNDS = 16, KQ_WARM = 3, KQ_MAXC = 8 };
+static void kq_time(VkModel *m, VkPipe *const *pp, int nc, const PMatmul *p, uint32_t gx,
+                    uint32_t gy, double *best) {
+    double t[KQ_ROUNDS][KQ_MAXC], r[KQ_ROUNDS];
+    int ref = -1, nr = 0;
+    for (int c = 0; c < nc; c++) {
+        best[c] = 0;
+        if (ref < 0 && pp[c]) ref = c;
+    }
+    if (ref < 0 || nc > KQ_MAXC) return;
+    for (int k = 0; k < KQ_ROUNDS; k++) {
+        int ok = 1;
+        for (int i = 0; i < nc; i++) {
+            int c = k % 2 ? nc - 1 - i : i;
+            t[nr][c] = pp[c] ? kq_once(m, pp[c], p, gx, gy) : 0;
+            if (pp[c] && t[nr][c] <= 0) ok = 0;
+        }
+        if (ok && k >= KQ_WARM) nr++;
+    }
+    if (nr == 0) return;
+    double fast = t[0][ref];
+    for (int k = 1; k < nr; k++)
+        if (t[k][ref] < fast) fast = t[k][ref];
+    for (int c = 0; c < nc; c++) {
+        if (!pp[c]) continue;
+        for (int k = 0; k < nr; k++) r[k] = t[k][c] / t[k][ref];
+        qsort(r, (size_t)nr, sizeof(double), cmp_dbl);
+        best[c] = fast * (nr % 2 ? r[nr / 2] : (r[nr / 2 - 1] + r[nr / 2]) / 2);
+    }
+}
+
 /* Q4_K's prompt matmul in each of KQ_PROBE_SHAPES that fits in shared memory, timed on the
  * part's first Q4_K projection at the largest step it takes (max_rows, at most 512) on the step's
- * own scratch (contents do not change the time), the best of 3 after a warm-up; the fastest
+ * own scratch (contents do not change the time), by kq_time; the fastest
  * becomes p_matmul_kq_cm[0] for the part's lifetime. Every shape gives a row the same bits
  * whatever the step's other rows, so one shape for every step keeps steps batch invariant.
- * Keeps the shape it has when anything fails. Prints one line. A few ms at load. */
+ * Keeps the shape it has when anything fails. Prints one line. */
 static void kq_shape_probe(VkModel *m) {
     const Layer *y = NULL;
     VkBuf *w = NULL, *out = NULL;
@@ -1126,46 +1199,27 @@ static void kq_shape_probe(VkModel *m) {
     }
     int rows = m->max_rows < 512 ? m->max_rows : 512;
     if (!w || rows <= m->mv_rows_q8) return;
-    /* Candidates: each shape that fits, with the device's epilogue (kq_epi) and the integer
-     * dots read through the bias (EPI_BIAS 1). */
+    /* Candidates: each shape that fits, with the device's epilogue (kq_epi); under EPI 1 each
+     * also with the integer dots read through the bias and converted (EPI_BIAS 1, 0): nv of
+     * them a shape. The two give the same bits (matmul_kq_cm.comp, EPI_BIAS), so the pick
+     * changes speed only. Q6_K's pipelines keep EPI_BIAS 1: this times Q4_K alone. */
     enum { NS = sizeof(KQ_PROBE_SHAPES) / sizeof(KQ_PROBE_SHAPES[0]) };
-    const int nc = NS;
-    VkPipe *pp[NS] = { NULL };
-    double best[NS] = { 0 };
+    const int nv = m->kq_epi ? 2 : 1, nc = NS * nv;
+    VkPipe *pp[2 * NS] = { NULL };
+    double best[2 * NS];
     int pick = -1;
     PMatmul p = { vk_buf_addr(w), vk_buf_addr(m->xq), vk_buf_addr(out), (uint32_t)n, (uint32_t)d,
                   (uint32_t)rows, (uint32_t)WT_Q4K, 0, 0 };
     uint32_t gx = ((uint32_t)d + m->q8mm_bm - 1) / m->q8mm_bm;
     uint32_t gy = ((uint32_t)rows + m->q8mm_bn - 1) / m->q8mm_bn;
     for (int c = 0; c < nc; c++) {
-        const uint32_t *ks = KQ_PROBE_SHAPES[c];
-        if (kq_shared_bytes(ks, WT_Q4K) > vk_shared_bytes(m->vk)) continue;
-        const uint32_t spec[9] = { ks[0], ks[1], ks[2], ks[3], ks[4], ks[5], WT_Q4K, m->kq_epi,
-                                   1 };
-        pp[c] = vk_pipe_new(m->vk, VKS_MATMUL_KQ_CM, VKS_MATMUL_KQ_CM_LEN, 48, spec, 9);
-        if (!pp[c]) continue;
+        const uint32_t *ks = KQ_PROBE_SHAPES[c / nv];
+        if (kq_shared_bytes(ks, WT_Q4K, kq_cs_alias(WT_Q4K)) > vk_shared_bytes(m->vk)) continue;
+        const uint32_t spec[10] = { ks[0], ks[1], ks[2], ks[3], ks[4], ks[5], WT_Q4K, m->kq_epi,
+                                    c % nv == 0, (uint32_t)kq_cs_alias(WT_Q4K) };
+        pp[c] = vk_pipe_new(m->vk, VKS_MATMUL_KQ_CM, VKS_MATMUL_KQ_CM_LEN, 48, spec, 10);
     }
-    /* Timed on the GPU's clock (the submits' timestamps, vk_busy; a host-side time had a floor
-     * of about 2.5 ms on an RTX 3070 Ti that hid every shape's difference), four dispatches a
-     * submit, after warm-up submits, in rounds that take every candidate in turn, so a clock
-     * that is still rising when the model loads favours none of them (2026-12-04): each
-     * candidate's best of 5 rounds. */
-    for (int k = 0; k < 8; k++) {
-        for (int c = 0; c < nc; c++) {
-            if (!pp[c] || vk_begin(m->vk) != 0) continue;
-            unsigned long long b0, b1, n0, n1;
-            vk_busy(m->vk, &b0, &n0);
-            for (int i = 0; i < 4; i++) {
-                vk_dispatch(m->vk, pp[c], &p, gx, gy, 1);
-                vk_barrier(m->vk);
-            }
-            if (vk_submit_wait(m->vk) != 0) continue;
-            vk_busy(m->vk, &b1, &n1);
-            if (n1 != n0 + 1) continue;   /* no timestamps on this queue */
-            double t = (double)(b1 - b0) / 4;
-            if (k >= 3 && (best[c] == 0 || t < best[c])) best[c] = t;
-        }
-    }
+    kq_time(m, pp, nc, &p, gx, gy, best);
     for (int c = 0; c < nc; c++)
         if (best[c] > 0 && (pick < 0 || best[c] < best[pick])) pick = c;
     if (pick >= 0) {
@@ -1177,16 +1231,73 @@ static void kq_shape_probe(VkModel *m) {
     char line[384];
     int len = snprintf(line, sizeof(line), "[GPU] Q4_K prompt shape, ms for %d rows:", rows);
     for (int c = 0; c < nc; c++) {
-        const uint32_t *ks = KQ_PROBE_SHAPES[c];
+        const uint32_t *ks = KQ_PROBE_SHAPES[c / nv];
         if (len > 0 && (size_t)len < sizeof(line) && best[c] > 0)
-            len += snprintf(line + len, sizeof(line) - (size_t)len, " %u,%u,%u,%u,%u %.2f",
-                            ks[1], ks[2], ks[3], ks[4], ks[5], best[c] * 1e-6);
+            len += snprintf(line + len, sizeof(line) - (size_t)len, " %u,%u,%u,%u,%u%s %.2f",
+                            ks[1], ks[2], ks[3], ks[4], ks[5],
+                            nv == 1 ? "" : c % nv == 0 ? "/bias" : "/i2f", best[c] * 1e-6);
         vk_pipe_free(m->vk, pp[c]);
     }
     if (pick >= 0) {
-        const uint32_t *ks = KQ_PROBE_SHAPES[pick];
-        fprintf(stderr, "%s; takes %u,%u,%u,%u,%u\n", line, ks[1], ks[2], ks[3], ks[4], ks[5]);
+        const uint32_t *ks = KQ_PROBE_SHAPES[pick / nv];
+        fprintf(stderr, "%s; takes %u,%u,%u,%u,%u%s\n", line, ks[1], ks[2], ks[3], ks[4], ks[5],
+                nv == 1 ? "" : pick % nv == 0 ? "/bias" : "/i2f");
     }
+}
+
+/* Q6_K's wide pipeline (p_matmul_kq_cm[2], built with CS_ALIAS 0) against the same pipeline with
+ * the output staged in the input rows' quants (CS_ALIAS 1), timed by kq_time on the part's
+ * largest Q6_K projection that takes the wide pipeline at the largest step (max_rows, at most
+ * 512), where most of its time goes, on the step's own scratch; the faster becomes
+ * p_matmul_kq_cm[2] for the part's lifetime. Staging
+ * in Aq frees shared memory for more workgroups an SM, which wins or loses by device and by grid
+ * (2026-12-05, 512-row steps: Mistral-7B 90 -> 75 ms on a T4, SmolLM2-1.7B 13.5 -> 20.2 ms on an
+ * RTX 3070 Ti), so no fixed rule serves both. The two forms give the same bits (test_vk_ops), so
+ * the pick changes speed only and depends on the device, the shape and the step, never on free
+ * memory. Keeps CS_ALIAS 0 when anything fails. Prints one line. */
+static void kq_cs_probe(VkModel *m) {
+    int rows = m->max_rows < 512 ? m->max_rows : 512;
+    if (!m->p_matmul_kq_cm[2] || rows <= m->mv_rows_q8) return;
+    const uint32_t gy = ((uint32_t)rows + m->q8mm_bn - 1) / m->q8mm_bn;
+    /* The part's dense projections, with their widths and output scratch. */
+    PMatmul p = { 0 };
+    for (int l = 0; l < m->n_layers; l++) {
+        const Layer *y = &m->L[l];
+        const int ffn = m->ne == 0;
+        const struct { VkBuf *w; int t, n, d; VkBuf *out; } pr[7] = {
+            { y->wq, y->tq, m->dim, m->qd, m->q }, { y->wk, y->tk, m->dim, m->kv_dim, m->k },
+            { y->wv, y->tv, m->dim, m->kv_dim, m->v }, { y->wo, y->to, m->qd, m->dim, m->xb },
+            { ffn ? y->w1 : NULL, y->t1, m->dim, m->hidden, m->hb },
+            { ffn ? y->w2 : NULL, y->t2, m->hidden, m->dim, m->xb },
+            { ffn ? y->w3 : NULL, y->t3, m->dim, m->hidden, m->hb2 } };
+        for (int i = 0; i < 7; i++) {
+            uint32_t gx = ((uint32_t)pr[i].d + m->q8mm_bm - 1) / m->q8mm_bm;
+            if (!pr[i].w || pr[i].t != WT_Q6K || gx * gy < KQ_WIDE_WGS ||
+                (uint64_t)pr[i].n * (uint32_t)pr[i].d <= (uint64_t)p.n * p.d)
+                continue;
+            p = (PMatmul){ vk_buf_addr(pr[i].w), vk_buf_addr(m->xq), vk_buf_addr(pr[i].out),
+                           (uint32_t)pr[i].n, (uint32_t)pr[i].d, (uint32_t)rows,
+                           (uint32_t)WT_Q6K, 0, 0 };
+        }
+    }
+    const uint32_t *ks = KQCM_SHAPE[2];
+    if (!p.w || kq_shared_bytes(ks, WT_Q6K, 1) > vk_shared_bytes(m->vk)) return;
+    const uint32_t spec[10] = { ks[0], ks[1], ks[2], ks[3], ks[4], ks[5], WT_Q6K, m->kq_epi, 1,
+                                1 };
+    VkPipe *pp[2] = { m->p_matmul_kq_cm[2],
+                      vk_pipe_new(m->vk, VKS_MATMUL_KQ_CM, VKS_MATMUL_KQ_CM_LEN, 48, spec, 10) };
+    double best[2];
+    const uint32_t gx = (p.d + m->q8mm_bm - 1) / m->q8mm_bm;
+    kq_time(m, pp, 2, &p, gx, gy, best);
+    const int aq = pp[1] && best[0] > 0 && best[1] > 0 && best[1] < best[0];
+    if (aq) {
+        m->p_matmul_kq_cm[2] = pp[1];
+        vk_pipe_set_name(pp[1], "matmul_kq_cm_q6w");
+        pp[1] = pp[0];
+    }
+    vk_pipe_free(m->vk, pp[1]);
+    fprintf(stderr, "[GPU] Q6_K wide staging, ms for %d rows of %u x %u: own %.2f, aq %.2f; "
+            "takes %s\n", rows, p.n, p.d, best[0] * 1e-6, best[1] * 1e-6, aq ? "aq" : "own");
 }
 
 VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWeights *w,
@@ -1326,11 +1437,16 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             for (int i = 0; m->p_matmul_q8 && i < 3; i++) {
                 uint32_t t = i == 0 ? WT_Q4K : WT_Q6K;
                 const uint32_t *ks = own ? KQCM_SHAPE[i] : sh;
-                if (kq_shared_bytes(ks, t) > vk_shared_bytes(vk)) ks = sh;
-                if ((i == 2 && ks == sh) || kq_shared_bytes(ks, t) > vk_shared_bytes(vk)) continue;
-                const uint32_t spec[9] = { ks[0], ks[1], ks[2], ks[3], ks[4], ks[5], t, m->kq_epi,
-                                           1 };
-                VkPipe *pp = vk_pipe_new(vk, VKS_MATMUL_KQ_CM, VKS_MATMUL_KQ_CM_LEN, 48, spec, 9);
+                const size_t room = vk_shared_bytes(vk);
+                const int cs = kq_cs_alias(t);
+                if (kq_shared_bytes(ks, t, cs) > room) ks = sh;
+                if ((i == 2 && ks == sh) || kq_shared_bytes(ks, t, cs) > room) continue;
+                /* Q4_K's min term: a super-block a stage at most, a thread per input row. */
+                if (t == WT_Q4K && (ks[5] > 8 || ks[1] * ks[3] * 16 > ks[0])) continue;
+                const uint32_t spec[10] = { ks[0], ks[1], ks[2], ks[3], ks[4], ks[5], t,
+                                            m->kq_epi, 1, (uint32_t)cs };
+                VkPipe *pp = vk_pipe_new(vk, VKS_MATMUL_KQ_CM, VKS_MATMUL_KQ_CM_LEN, 48, spec,
+                                         10);
                 vk_pipe_set_name(pp, kq_names[i]);
                 m->p_matmul_kq_cm[i] = pp;
                 if (!pp) FAIL("could not create the int8 cooperative-matrix pipeline");
@@ -1659,6 +1775,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         FAIL("out of device memory (attention scratch)");
     m->device_bytes += vk_buf_size(m->logits_host) + vk_buf_size(m->hidden_host) + vk_buf_size(m->meta);
     if (m->kq_probe) kq_shape_probe(m);
+    kq_cs_probe(m);
     if (host && host->stream_rows) *host->stream_rows = stream_setup(m);
     if (host) m->ov_rows = overlap_setup(m);
     const char *cwhy = NULL;
@@ -3115,10 +3232,6 @@ static double probe_step(VkModel *m, int n, int cut) {
  * or 0 (never). About 1 to 2 s on Qwen3-30B-A3B. */
 #define PROBE_PAIRS 5
 #define OVERLAP_MARGIN 0.05
-static int cmp_dbl(const void *a, const void *b) {
-    double x = *(const double *)a, y = *(const double *)b;
-    return x < y ? -1 : x > y;
-}
 
 static int overlap_probe(VkModel *m) {
     int lim = m->max_rows < 64 ? m->max_rows : 64, sr = stream_at(m), best = 0;
