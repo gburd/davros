@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-05: served models on devices of their own (wip/w8-api8c-place, ROADMAP 3.14, row 3-22)
+
+- What: `--serve-model name=path,device=D[,ngl=N][,placement=M]` and `"device"`, `"ngl"`,
+  `"placement"` in `POST /v1/models/load`. `ModelLoadSpec` (engine/model_registry.h) replaces
+  model_registry_load's draft argument. served_model.c `served_place()` runs `device_setup()` on a
+  heap ApiContext per model (`ServedModel.dctx`), `device_check()` refuses a device the host lacks
+  before the load, `served_devices_start()` starts `model<N>` and `model<N>.gpu<k>` threads.
+  `api_parts_options()` (http_server.c) is start_parallel's parts block, shared. main() loads the
+  served models after the primary's device_setup. /v1/models: device, placement, parts;
+  /v1/config: features.models.served.
+- Why: ROADMAP 3.14 ("each model a supervised engine with its own device placement").
+- Caveats: `--models-dir` loads by name stay on the CPU (lead's ruling); no -ot per model; no
+  LoRA, steering, --isolate-engine or openvino on a served device model; a draft beside its own
+  CPU part is refused. A model's device memory comes back when its engine stops; eviction already
+  waits for that (make_room's wait_pending). Free memory on a second model's load is what the
+  driver reports: NVK's VK_EXT_memory_budget counts other instances' allocations, ANV's (UHD 630,
+  host memory) does not change, so the device-memory e2e runs on a discrete GPU.
+- Tests: e2e_models section 8 (E2E_SERVED_DEVICES, E2E_MODELS_BIG), arnold UHD 630 + GTX 1050 Ti.
+
 ### 2026-12-07: a build-time bound on Q4_K's shape probe; Q6_K's own-array form measured (wip/w8-vk8-kq151, row 5-151)
 
 - What: a C99 negative-array check in vk_model.c that kq_shape_probe's candidates (each

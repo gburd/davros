@@ -277,27 +277,56 @@ static int server_loras(ApiContext *ctx, const CliArgs *a, const Config *p, cons
 /* --serve-model, --models-dir, --keep-alive, --models-memory-mb: the
  * served-model registry, and the --serve-model models loaded (pinned).
  * Returns 0, or -1 after an error message. */
-/* --serve-model name=path[,draft=path]: the name and the path into name and
- * path, and *draft at the draft's path inside spec (NULL: none). Returns 0,
- * or -1 with why (a name too long, an unknown key, an empty value). */
-static int serve_model_split(const char *spec, char *name, size_t name_cap, char *path,
-                             size_t path_cap, const char **draft, char *why, size_t why_cap) {
-    const char *eq = strchr(spec, '=');
-    size_t n = (size_t)(eq - spec);
+/* --serve-model name=path[,draft=path][,device=D][,ngl=N][,placement=M]:
+ * the name and the path into name and path, and spec's fields pointing
+ * into keys (keys_cap bytes; NULL: not given). Each key is checked as its
+ * primary flag checks it (served_model_spec_check). Returns 0, or -1 with
+ * why (a name too long, an unknown key, an empty or invalid value). */
+static int serve_model_split(const char *value, char *name, size_t name_cap, char *path,
+                             size_t path_cap, ModelLoadSpec *spec, char *keys, size_t keys_cap,
+                             char *why, size_t why_cap) {
+    const char *eq = strchr(value, '=');
+    size_t n = (size_t)(eq - value);
     if (n >= name_cap) { snprintf(why, why_cap, "name too long"); return -1; }
-    snprintf(name, name_cap, "%.*s", (int)n, spec);
+    snprintf(name, name_cap, "%.*s", (int)n, value);
     const char *rest = eq + 1, *comma = strchr(rest, ',');
     size_t pl = comma ? (size_t)(comma - rest) : strlen(rest);
     if (pl == 0 || pl >= path_cap) { snprintf(why, why_cap, "expected <name>=<path>"); return -1; }
     snprintf(path, path_cap, "%.*s", (int)pl, rest);
-    *draft = NULL;
+    memset(spec, 0, sizeof(*spec));
     if (!comma) return 0;
-    if (strncmp(comma + 1, "draft=", 6) != 0 || !comma[7] || strchr(comma + 7, ',')) {
-        snprintf(why, why_cap, "after the path only ,draft=<path> is known (got \"%s\")", comma);
-        return -1;
+    /* The keys after the path, copied into keys with each ',' a NUL, so
+     * spec's fields are strings of their own. A piece without '=' after
+     * device= is the next entry of its device list (device=vulkan:0,
+     * vulkan:1): its comma goes back. */
+    if (strlen(comma + 1) >= keys_cap) { snprintf(why, why_cap, "too long"); return -1; }
+    snprintf(keys, keys_cap, "%s", comma + 1);
+    const char **last = NULL;
+    for (char *k = keys; k;) {
+        char *next = strchr(k, ',');
+        if (next) *next++ = '\0';
+        char *v = strchr(k, '=');
+        if (!v && *k && last == &spec->device) {
+            k[-1] = ',';
+            k = next;
+            continue;
+        }
+        const char **field = NULL;
+        if (v) *v++ = '\0';
+        if (v && strcmp(k, "draft") == 0) field = &spec->draft;
+        else if (v && strcmp(k, "device") == 0) field = &spec->device;
+        else if (v && strcmp(k, "ngl") == 0) field = &spec->gpu_layers;
+        else if (v && strcmp(k, "placement") == 0) field = &spec->placement;
+        if (!field || !*v || *field) {
+            snprintf(why, why_cap, "after the path, ,draft=, ,device=, ,ngl= and ,placement= are "
+                     "known, each once with a value (got \"%s\")", comma);
+            return -1;
+        }
+        *field = v;
+        last = field;
+        k = next;
     }
-    *draft = comma + 7;
-    return 0;
+    return served_model_spec_check(spec, why, why_cap);
 }
 
 static int server_models(ApiContext *ctx, const CliArgs *a) {
@@ -318,17 +347,18 @@ static int server_models(ApiContext *ctx, const CliArgs *a) {
     ctx->keep_alive_ns = (long long)a->keep_alive_s * 1000000000LL;
     if (a->models_dir) ctx->models_dir = strdup(a->models_dir);
     for (int i = 0; i < a->num_serve_models; i++) {
-        char name[MODEL_NAME_MAX], path[4096], why[256];
-        const char *draft = NULL;
-        if (serve_model_split(a->serve_model[i], name, sizeof(name), path, sizeof(path), &draft,
-                              why, sizeof(why)) != 0 ||
-            model_registry_load(&ctx->models, name, path, draft, MODEL_REG_PINNED, why,
+        char name[MODEL_NAME_MAX], path[4096], keys[4096], why[512];
+        ModelLoadSpec spec;
+        if (serve_model_split(a->serve_model[i], name, sizeof(name), path, sizeof(path), &spec,
+                              keys, sizeof(keys), why, sizeof(why)) != 0 ||
+            model_registry_load(&ctx->models, name, path, &spec, MODEL_REG_PINNED, why,
                                 sizeof(why)) != MODEL_REG_OK) {
             fprintf(stderr, "Error: --serve-model %s: %s\n", a->serve_model[i], why);
             return -1;
         }
-        if (draft) printf("[models] %s: %s (draft %s)\n", name, path, draft);
-        else printf("[models] %s: %s\n", name, path);
+        printf("[models] %s: %s%s%s%s%s%s\n", name, path, spec.draft ? " (draft " : "",
+               spec.draft ? spec.draft : "", spec.draft ? ")" : "",
+               spec.device ? ", device " : "", spec.device ? spec.device : "");
     }
     return 0;
 }
@@ -1711,8 +1741,6 @@ int main(int argc, char **argv) {
             api_ctx.server_config.proj_path   = strdup(args.proj_path);
         }
 
-        if (server_models(&api_ctx, &args) != 0) return 1;
-
         /* --device vulkan: place the model's layers on the device (and the
          * CPU, with --gpu-layers) and give the server's batch core one KV
          * region per --parallel request on each. */
@@ -1751,6 +1779,9 @@ int main(int argc, char **argv) {
             }
             if (api_ctx.n_parts == 0) (void)weights_gguf_r16_realize(gguf_store, 0, p.n_layers);
         }
+        /* After the primary's parts: a served model on a device sizes its
+         * own against what the device has free once the primary has its. */
+        if (server_models(&api_ctx, &args) != 0) return 1;
 
 #if defined(_WIN32)
         TernaryError api_err = TN_OK;

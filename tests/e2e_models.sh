@@ -17,10 +17,16 @@
 # cleanly, also when SIGTERM arrives during a swap and unload loop
 # (E2E_MODELS_SIGTERM_RUNS times, default 1; under ASan every run must end
 # without a sanitizer report). With E2E_MODELS_HF and E2E_MODELS_HF_GGUF, a
-# Hugging Face directory under --serve-model and in --models-dir.
+# Hugging Face directory under --serve-model and in --models-dir. With
+# E2E_SERVED_DEVICES (and E2E_MODELS_BIG), served models on two devices
+# (section 8).
 #
 # Usage: tests/e2e_models.sh <model.gguf> <second-model.gguf>
 #   E2E_MODELS_SIGTERM_RUNS=N repeats the SIGTERM-during-swaps case.
+#   E2E_SERVED_DEVICES="vulkan:0 vulkan:1" (a VULKAN=1 or CUDA=1 build; on
+#   a host with one GPU the same device twice, "cuda:0 cuda:0"): section 8;
+#   E2E_MODELS_BIG=<gguf> of which the second device holds one copy and not
+#   two adds its device-memory checks.
 #   Not part of `make test`. Both GGUFs must be models the batched server
 #   runs (dense or Qwen3); they should differ in tokenizer or weights.
 set -u
@@ -670,6 +676,128 @@ sys.exit(0 if ok else 1)
 PY
 else
     echo "  (E2E_MODELS_HF / E2E_MODELS_HF_GGUF not set: directory checks skipped)"
+fi
+
+# 8. Served models on devices (E2E_SERVED_DEVICES="<dev0> <dev1>", two GPUs
+#    of a VULKAN=1 or CUDA=1 build, e.g. "vulkan:0 vulkan:1"): each model
+#    on its own device gives that device's bits (the greedy reply and its
+#    logprobs equal the model's as the primary on --device <dev>), beside
+#    a CPU model that gives the CPU's, also all three at once; /v1/models
+#    names each one's device and parts; a load naming a device the host
+#    lacks is a 422 that says what the host has. With E2E_MODELS_BIG (a
+#    model of which <dev1> holds one copy and not two, e.g. SmolLM2-1.7B
+#    Q8_0 on a 4 GB GPU): a second copy on <dev1> is refused while the
+#    first holds it and fits once the first is unloaded, or evicted for
+#    --models-memory-mb, so a device model's exit frees its device memory.
+if [ -n "${E2E_SERVED_DEVICES:-}" ]; then
+    read -r D0 D1 <<<"$E2E_SERVED_DEVICES"
+    # No prompt cache: a repeat would decode the prompt's last token as one
+    # row, and a GPU's kernels for one row and for a prefill's differ in bits.
+    lpv() {   # model: "token logprob|..." of its greedy reply
+        curl -s --max-time 300 "$URL/v1/chat/completions" -H "Content-Type: application/json" -d "{
+            \"model\":\"$1\",\"messages\":[{\"role\":\"user\",\"content\":\"Name 3 animals.\"}],
+            \"max_tokens\":16,\"temperature\":0,\"logprobs\":true,\"cache_prompt\":false}" | $PY -c '
+import json, sys
+try:
+    c = json.load(sys.stdin)["choices"][0]["logprobs"]["content"]
+    print("|".join("%s %s" % (t["token"], t["logprob"]) for t in c))
+except Exception as e:
+    print("error", e)'
+    }
+    mload() {   # body: "<status> <message>" of POST /v1/models/load
+        curl -s --max-time 300 -o "$TMP/mload.json" -w '%{http_code} ' -X POST "$URL/v1/models/load" -d "$1"
+        head -c 300 "$TMP/mload.json"
+    }
+    # References: the model as the primary on each device, and on the CPU.
+    # --spec off throughout: a GPU primary drafts by default, a CPU one not.
+    for d in "$D0" "$D1" cpu; do
+        start_server --device "$d" --placement single --spec off || exit 1
+        lpv any > "$TMP/ref.$d"
+        stop_server
+    done
+    start_server --spec off --models-dir "$TMP/dir" --keep-alive 0 \
+        --serve-model "g0=$TMP/dir/first.gguf,device=$D0,placement=single" \
+        --serve-model "g1=$TMP/dir/first.gguf,device=$D1,placement=single" \
+        --serve-model "c=$TMP/dir/first.gguf" || exit 1
+    for m in g0 g1 c; do lpv "$m" > "$TMP/alone.$m"; done
+    lp_pids=
+    for m in g0 g1 c; do lpv "$m" > "$TMP/mixed.$m" & lp_pids="$lp_pids $!"; done
+    # shellcheck disable=SC2086  # the pids, one word each
+    wait $lp_pids   # a bare wait would wait for the server too
+    $PY - "$TMP" "$D0" "$D1" <<'PY' && pass "two served models on $D0 and $D1, one on the CPU: each gives its device's bits, alone and all three at once" \
+        || fail "served models on devices: not their devices' bits"
+import sys
+t, d0, d1 = sys.argv[1:4]
+r = lambda f: open(f"{t}/{f}").read().strip()
+ref = {"g0": r(f"ref.{d0}"), "g1": r(f"ref.{d1}"), "c": r("ref.cpu")}
+ok = True
+for m in ref:
+    for run in ("alone", "mixed"):
+        if r(f"{run}.{m}") != ref[m] or ref[m].startswith("error"):
+            ok = False
+            print(f"    {m} {run}: {r(f'{run}.{m}')[:120]}\n    reference: {ref[m][:120]}")
+# The check is empty unless the devices' bits differ from the CPU's.
+if ref["g0"] == ref["c"] or ref["g1"] == ref["c"]:
+    ok = False
+    print("    a device's logprobs equal the CPU's: this pair of devices cannot tell them apart")
+sys.exit(0 if ok else 1)
+PY
+    dv=$(curl -s --max-time 30 "$URL/v1/models" | $PY -c 'import json,sys
+d = {m["id"]: m for m in json.load(sys.stdin)["data"]}
+print(" ".join("%s=%s/%s" % (k, d[k].get("device"), ",".join(p["kind"] for p in d[k].get("parts", [])))
+               for k in ("g0", "g1", "c")))')
+    want="g0=$D0/${D0%%:*} g1=$D1/${D1%%:*} c=cpu/"
+    cv=$(curl -s --max-time 30 "$URL/v1/config" | $PY -c 'import json,sys
+s = {m["id"]: m for m in json.load(sys.stdin)["features"]["models"]["served"]}
+print(" ".join("%s=%s/%d" % (k, s[k]["device"], s[k]["parts"]) for k in ("g0", "g1", "c")))')
+    [ "$dv" = "$want" ] && [ "$cv" = "g0=$D0/1 g1=$D1/1 c=cpu/0" ] \
+        && pass "/v1/models and /v1/config name each served model's device and parts ($dv)" \
+        || fail "devices: /v1/models '$dv' (expected '$want'), /v1/config '$cv'"
+    NO="${D1%%:*}:7"   # the backend of <dev1>, index 7: a device the hosts we test on lack
+    r=$(mload "{\"name\":\"x\",\"path\":\"first.gguf\",\"device\":\"$NO\"}")
+    case "$r" in "422 "*"$NO"*"this host has"*) pass "a load naming a device the host lacks: 422 saying what it has" ;;
+        *) fail "load on $NO: $r" ;; esac
+    r=$(mload '{"name":"x","path":"first.gguf","ngl":4}')
+    case "$r" in "400 "*) pass "ngl without a device is refused (400)" ;; *) fail "ngl alone: $r" ;; esac
+    stop_server
+    # A device list in --serve-model keeps its commas (device=cpu,<dev1>).
+    start_server --spec off --serve-model "l=$TMP/dir/first.gguf,device=cpu,$D1,placement=single" || exit 1
+    lv=$(curl -s --max-time 30 "$URL/v1/models" | $PY -c 'import json,sys
+d = {m["id"]: m for m in json.load(sys.stdin)["data"]}
+print(d["l"]["device"], ",".join(p["kind"] for p in d["l"]["parts"]))')
+    stop_server
+    [ "$lv" = "cpu,$D1 cpu,${D1%%:*}" ] && pass "--serve-model device=cpu,$D1: a list, parts on both" \
+        || fail "--serve-model device list: '$lv'"
+    if [ -f "${E2E_MODELS_BIG:-}" ]; then
+        ln -sfn "$(realpath "$E2E_MODELS_BIG")" "$TMP/dir/big.gguf"
+        BIG="{\"path\":\"big.gguf\",\"device\":\"$D1\",\"placement\":\"single\""
+        start_server --spec off --models-dir "$TMP/dir" --keep-alive 0 || exit 1
+        # b1 serves a request first, so its engine runs and its unload is
+        # deferred to the engine's stop, as an in-use model's is.
+        a=$(mload "$BIG,\"name\":\"b1\"}"); lpv b1 > /dev/null; b=$(mload "$BIG,\"name\":\"b2\"}")
+        u=$(curl -s --max-time 120 -o /dev/null -w '%{http_code}' -X POST "$URL/v1/models/unload" -d '{"name":"b1"}')
+        c=$(mload "$BIG,\"name\":\"b2\"}")
+        stop_server
+        case "$a|$b|$u|$c" in "200 "*"|422 "*"$D1"*"free"*"|200|200 "*)
+            pass "$D1 holds one big copy: a second is refused (422 naming the device), then fits once the first is unloaded" ;;
+            *) fail "big copies on $D1: first '${a:0:80}', second '${b:0:200}', unload $u, again '${c:0:200}'" ;; esac
+        # --models-memory-mb for one copy: the second's load evicts the
+        # first, whose device memory must be free before the second is placed.
+        mb=$(( $(stat -Lc %s "$E2E_MODELS_BIG") * 3 / 2 >> 20 ))
+        start_server --spec off --models-dir "$TMP/dir" --keep-alive 0 --models-memory-mb "$mb" || exit 1
+        a=$(mload "$BIG,\"name\":\"b1\"}"); lpv b1 > /dev/null; b=$(mload "$BIG,\"name\":\"b2\"}")
+        ids=$(curl -s --max-time 30 "$URL/v1/models" | $PY -c 'import json,sys
+print(" ".join(m["id"] for m in json.load(sys.stdin)["data"][1:]))')
+        txt=$(lpv b2)
+        stop_server
+        [ "${a%% *}|${b%% *}|$ids" = "200|200|b2" ] && [ "${txt#error}" = "$txt" ] \
+            && pass "--models-memory-mb evicts the first copy and frees $D1 for the second, which serves" \
+            || fail "eviction on $D1: first '${a:0:80}', second '${b:0:200}', listed '$ids', reply '${txt:0:60}'"
+    else
+        echo "  (E2E_MODELS_BIG not set: the device-memory checks are skipped)"
+    fi
+else
+    echo "  (E2E_SERVED_DEVICES not set: served models on devices skipped)"
 fi
 
 bad=0

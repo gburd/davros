@@ -627,7 +627,8 @@ unsigned batch_core_steps(const BatchCore *bc, int g, double *last_secs) {
 long long batch_core_started(const BatchCore *bc, int g) { return bc ? bc->grp[g].started : 0; }
 long long batch_core_kv_committed(const BatchCore *bc) { return bc ? bc->pool - bc->pool_free : 0; }
 long long batch_core_preemptions(const BatchCore *bc) { return bc ? bc->preemptions : 0; }
-long long batch_core_spec_proposed(const BatchCore *bc) { (void)bc; return 0; }   /* never drafts */
+int batch_core_drafts(const BatchCore *bc) { (void)bc; return 0; }   /* never drafts */
+long long batch_core_spec_proposed(const BatchCore *bc) { (void)bc; return 0; }
 long long batch_core_spec_accepted(const BatchCore *bc) { (void)bc; return 0; }
 long long batch_core_kv_budget(const BatchCore *bc) { (void)bc; return 0; }
 int batch_core_paged(const MoEConfig *mc, const BatchCoreOptions *opt) {

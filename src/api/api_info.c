@@ -343,6 +343,7 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "unknown_model"); jb_str(&jb, ctx && ctx->models_on ? "404" : "primary");
     jb_raw(&jb, ","); jb_key(&jb, "memory_mb");
     jb_int(&jb, ctx && ctx->models_on ? (long long)(ctx->models.budget_bytes >> 20) : 0);
+    jb_raw(&jb, ","); jb_key(&jb, "served"); served_models_config((ApiContext *)ctx, &jb);
     jb_raw(&jb, "}");
     /* --fit: the budget, the source, the plan and what its sensitivities
      * came from ("proxy": davros's estimate, labelled as such). */

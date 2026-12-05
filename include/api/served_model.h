@@ -5,9 +5,9 @@
  * api/served_model — models a server serves beside its primary one
  * (multi-model serving and hot swap, ROADMAP 2.13 / 3.14).
  *
- * A served model is a GGUF file loaded with its own tokenizer, one CPU
- * batch core of --parallel slots (KV for one context per slot, at most the
- * model's trained context), a device thread and an engine proc. The
+ * A served model is a GGUF file loaded with its own tokenizer, one batch
+ * core of --parallel slots (KV for one context per slot, at most the
+ * model's trained context), its device threads and an engine proc. The
  * engine is a dynamic TRANSIENT child of the app's supervisor
  * (xtc_sup_add_child), named "model.<name>.<seq>" in the app registry, so
  * it restarts on its own after a crash and a swap's new engine never
@@ -36,13 +36,27 @@
  * one, as on the primary. A served model runs no default steering (the
  * files were chosen for the primary).
  *
+ * It runs on the CPU unless its load names a device (,device=, ,ngl=,
+ * ,placement= on --serve-model; "device", "ngl", "placement" in POST
+ * /v1/models/load; a --models-dir model loaded by name stays on the CPU):
+ * then it has device parts of its own, placed by device_setup as the
+ * primary's are, against what the device has free once the primary and
+ * the models placed before it took theirs, and stepped on device threads
+ * of its own ("model<N>.gpu<k>"), so its steps queue behind no other
+ * model's. Unloading it frees its parts and their device memory once its
+ * engine stops (so an eviction for --models-memory-mb frees them before
+ * the load that needed the room). A load naming a device the host lacks
+ * is refused before the file is read.
+ *
  * Limits, each refused with a clear message: the model must be one the
- * batch core serves (batch_core_supported) and runs on the CPU, with
- * --parallel 2 or more; requests to it run without images, and its draft
- * model is the one ,draft= or "draft" named (not --draft-model, the
- * primary's). best_of, mcts and echo with logprobs run exclusive on
- * its slot 0 (run_exclusive reads the model from the job's engine);
- * prompt-lookup drafts (--spec ngram, "speculative") run on its core.
+ * batch core serves (batch_core_supported), with --parallel 2 or more;
+ * requests to it run without images, and its draft model is the one
+ * ,draft= or "draft" named (not --draft-model, the primary's), refused
+ * beside a CPU part of its own. On a device: no LoRA adapters, no
+ * --control-vector steering, no --isolate-engine, no openvino. best_of,
+ * mcts and echo with logprobs run exclusive on its slot 0 (run_exclusive
+ * reads the model from the job's engine); prompt-lookup drafts (--spec
+ * ngram, "speculative") run on its core.
  */
 
 #include "api/api_server.h"
@@ -69,6 +83,14 @@ typedef struct {
     const SteerSet           *steer;  /* --control-vector files at its width, or NULL */
 } ModelView;
 
+/* The device parts device_setup left on ctx (n_parts > 0) as a batch
+ * core's options for `want` slots: o's ops, parts, devices (filling
+ * ctx->part_device: 0 cpu0, 1 + k gpu<k>), groups and data mode's routes,
+ * whose two arrays are route[0..5] (caller storage). kv_budget_tokens 0 (the
+ * parts' KV was sized when they were made). The primary's start_parallel
+ * and each served model with a device use it. */
+void api_parts_options(ApiContext *ctx, int want, BatchCoreOptions *o, int route[6]);
+
 /* The registry's loader for ctx (ud = ctx). The memory cost a load reports
  * is the GGUF file's size plus the KV it allocated. */
 ModelLoaderOps served_model_ops(ApiContext *ctx);
@@ -88,24 +110,36 @@ int served_model_start(ApiContext *ctx, const ModelEntry *e);
 
 /* Loads DIR/<name>.gguf (--models-dir) under name, or path when given
  * (POST /v1/models/load: a bare file name in DIR), with the draft model
- * draft (a bare file name in DIR; NULL: none). Blocking: call it on the
- * blocking pool. Returns 0 (loaded, or loaded already), or an HTTP status
- * with why: 403 without --models-dir, 400 for a bad name or file, 404 for a
- * missing file, 409 for a name that is loaded or a model that does not fit
- * the memory budget, 422 for a file the server cannot run (or a draft of
- * another vocabulary). */
-int api_models_load_named(ApiContext *ctx, const char *name, const char *file, const char *draft,
-                          char *why, size_t why_cap);
+ * and the device spec asks for (NULL: neither, the CPU; its draft a bare
+ * file name in DIR). Blocking: call it on the blocking pool. Returns 0 (loaded,
+ * or loaded already), or an HTTP status with why: 403 without
+ * --models-dir, 400 for a bad name, file or spec, 404 for a missing file,
+ * 409 for a name that is loaded or a model that does not fit the memory
+ * budget, 422 for a file the server cannot run (a draft of another
+ * vocabulary, a device the host lacks or that cannot hold it). */
+int api_models_load_named(ApiContext *ctx, const char *name, const char *file,
+                          const ModelLoadSpec *spec, char *why, size_t why_cap);
+
+/* Checks spec's device fields as --device, --gpu-layers and --placement
+ * check theirs (ngl and placement need a device other than cpu). 0, or -1
+ * with why. */
+int served_model_spec_check(const ModelLoadSpec *spec, char *why, size_t why_cap);
 
 /* The endpoints, as heap JSON bodies (caller frees) with *status set:
- * POST /v1/models/load {"name", "path"?, "draft"?, "replace"?} and
- * POST /v1/models/unload {"name"}. Load runs on the blocking pool. */
+ * POST /v1/models/load {"name", "path"?, "draft"?, "device"?, "ngl"?,
+ * "placement"?, "replace"?} and POST /v1/models/unload {"name"}. Load runs
+ * on the blocking pool. */
 char *api_models_load(ApiContext *ctx, const char *body, int *status);
 char *api_models_unload(ApiContext *ctx, const char *body, int *status);
 
 /* /v1/models entries for the served models: ",{...}" each, appended to
  * jb. */
 void served_models_list(ApiContext *ctx, JsonBuf *jb);
+
+/* /v1/config's features.models.served: [{"id", "device", "parts"}] for
+ * each loaded served model (its device as its load named it, "cpu"
+ * without one; parts 0: the CPU path). [] without served models. */
+void served_models_config(ApiContext *ctx, JsonBuf *jb);
 
 /* Slots in use and requests waiting over every served model's engine
  * (GET /load). */

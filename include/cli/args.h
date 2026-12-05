@@ -280,4 +280,13 @@ int device_spec_ok(const char *s);
  * layers (0 .. 1000000) or there are more than cap. */
 int layer_list_parse(const char *s, int *layers, int cap);
 
+/* A --gpu-layers value: n, all, auto, or n1,n2,... (one count per --device
+ * list entry, at most cap). Sets *gpu_layers (a count or GPU_LAYERS_*) and
+ * *n_list (0, or the list's length, the counts in list). 0, or -1 when v
+ * is none of those. */
+int gpu_layers_parse(const char *v, int *gpu_layers, int *list, int cap, int *n_list);
+
+/* A --placement value: 1 for auto, single, data or layers. */
+int placement_ok(const char *v);
+
 #endif // DAVROS_ARGS_H

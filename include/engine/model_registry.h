@@ -50,13 +50,24 @@
 
 #define MODEL_NAME_MAX 128
 
+/* What a load asks for beside the model's path; NULL (the whole spec, or
+ * a field) is the default. The registry hands it to the loader as is. */
 typedef struct {
-    /* Loads the model at path, with the draft model at draft beside it
-     * (NULL: none), and sets *bytes to their memory cost; NULL on failure,
-     * with why. Called on the writer's thread without the registry's table
-     * lock held by readers (they never wait for it). */
-    void *(*load)(void *ud, const char *path, const char *draft, size_t *bytes, char *why,
-                  size_t why_cap);
+    const char *draft;      /* the draft model's path (NULL: none) */
+    /* Device placement, as the primary's --device, --gpu-layers and
+     * --placement take them (NULL: the CPU, all layers, auto). */
+    const char *device;
+    const char *gpu_layers;
+    const char *placement;
+} ModelLoadSpec;
+
+typedef struct {
+    /* Loads the model at path as spec asks (NULL: the defaults), and sets
+     * *bytes to its memory cost (a draft model's included); NULL on
+     * failure, with why. Called on the writer's thread without the
+     * registry's table lock held by readers (they never wait for it). */
+    void *(*load)(void *ud, const char *path, const ModelLoadSpec *spec, size_t *bytes,
+                  char *why, size_t why_cap);
     /* Frees what load made, or starts freeing it: MODEL_UNLOAD_DONE when
      * it is gone, MODEL_UNLOAD_DEFERRED when the loader frees it later
      * and then calls model_registry_unloaded with its cost (the bytes stay
@@ -67,7 +78,7 @@ typedef struct {
     int   (*unload)(void *ud, void *model);
     /* Optional: the cost load would report, before loading (e.g. the files'
      * sizes), so the budget is checked before the work. 0: unknown. */
-    size_t (*estimate)(void *ud, const char *path, const char *draft);
+    size_t (*estimate)(void *ud, const char *path, const ModelLoadSpec *spec);
     /* Optional: finishes the deferred unloads that can finish now (each
      * calls model_registry_unloaded). A load waiting for room calls it
      * while it waits, off the loop, under the writers' lock; 0 means the
@@ -125,13 +136,13 @@ int  model_registry_init(ModelRegistry *r, const ModelLoaderOps *ops, size_t bud
 void model_registry_fini(ModelRegistry *r);
 
 /* Loads path under name (1..MODEL_NAME_MAX-1 bytes, no '/', no control
- * characters), with the draft model at draft (NULL: none), the two one
- * entry of the budget. flags: MODEL_REG_*. With MODEL_REG_REPLACE an
+ * characters), as spec asks (NULL: the defaults; a draft model is one
+ * entry of the budget with its model). flags: MODEL_REG_*. With MODEL_REG_REPLACE an
  * existing model of that name keeps serving the requests that hold it, and
  * new lookups get the new one. Returns MODEL_REG_OK or a MODEL_REG_E_* code
  * (why set). */
-int  model_registry_load(ModelRegistry *r, const char *name, const char *path, const char *draft,
-                         unsigned flags, char *why, size_t why_cap);
+int  model_registry_load(ModelRegistry *r, const char *name, const char *path,
+                         const ModelLoadSpec *spec, unsigned flags, char *why, size_t why_cap);
 /* Takes name out of the table; requests holding it finish with it. Returns
  * 0, or -1 when no model has that name. */
 int  model_registry_unload(ModelRegistry *r, const char *name);

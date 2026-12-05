@@ -506,12 +506,16 @@ void print_usage(const char *prog_name) {
 
     printf("\nSeveral models (--server; a request's \"model\" picks one; with these flags a name\n");
     printf("that is not served, not in --models-dir and not --model's answers 404):\n");
-    printf("  --serve-model <name>=<path>[,draft=<path>] Repeatable (up to %d): also\n",
+    printf("  --serve-model <name>=<path>[,draft=<path>][,device=<D>][,ngl=<N>][,placement=<M>]\n");
+    printf("                      Repeatable (up to %d): also serve this GGUF or HF\n",
            CLI_MAX_SERVED_MODELS);
-    printf("                      serve this GGUF or HF directory under name, on its own\n");
-    printf("                      CPU engine of --parallel slots (2 or more); never\n");
-    printf("                      unloaded. draft=: its own draft model (same vocabulary),\n");
-    printf("                      as --draft-model is the primary's. No images on it\n");
+    printf("                      directory under name, on its own engine of --parallel\n");
+    printf("                      slots (2 or more); never unloaded. draft=: its own draft\n");
+    printf("                      model (same vocabulary), as --draft-model is the\n");
+    printf("                      primary's. device=, ngl=, placement=: its own --device,\n");
+    printf("                      --gpu-layers and --placement (default: the CPU), sized to\n");
+    printf("                      what the device has free after --model's parts, on\n");
+    printf("                      device threads of its own. No images on it\n");
     printf("                      (--spec ngram drafts without draft=, best_of\n");
     printf("                      and mcts run on its slot 0; --control-vector files that\n");
     printf("                      fit it steer it by name). Its LoRA\n");
@@ -519,8 +523,10 @@ void print_usage(const char *prog_name) {
     printf("                      POST /v1/lora/load {\"model\": \"<name>\", ...}.\n");
     printf("  --models-dir <dir>  A request for \"model\": \"<name>\" loads <dir>/<name>.gguf\n");
     printf("                      (else the HF directory <dir>/<name>/) on first use;\n");
-    printf("                      POST /v1/models/load {\"name\",\"path\"?, \"replace\"?}\n");
-    printf("                      loads or swaps one, /v1/models/unload removes it\n");
+    printf("                      POST /v1/models/load {\"name\",\"path\"?, \"replace\"?,\n");
+    printf("                      \"draft\"?, \"device\"?, \"ngl\"?, \"placement\"?} loads or\n");
+    printf("                      swaps one (on the CPU unless it names a device),\n");
+    printf("                      /v1/models/unload removes it (and frees its device memory)\n");
     printf("                      (any --api-key holder may: there is no separate key)\n");
     printf("  --keep-alive <s>    Run-time models idle this long unload (default %d; 0 never)\n",
            DAVROS_KEEP_ALIVE_DEFAULT_S);
@@ -612,6 +618,27 @@ int layer_list_parse(const char *s, int *layers, int cap) {
         s = *end ? end + 1 : NULL;
     }
     return n;
+}
+
+int gpu_layers_parse(const char *v, int *gpu_layers, int *list, int cap, int *n_list) {
+    char *end = NULL;
+    long n = strtol(v, &end, 10);
+    *n_list = 0;
+    if (strcmp(v, "all") == 0) *gpu_layers = GPU_LAYERS_ALL;
+    else if (strcmp(v, "auto") == 0) *gpu_layers = GPU_LAYERS_UNSET;
+    else if (end != v && *end == '\0' && n >= 0 && n <= 1000000) *gpu_layers = (int)n;
+    else if (strchr(v, ',') && (*n_list = layer_list_parse(v, list, cap)) > 1)
+        *gpu_layers = GPU_LAYERS_UNSET;
+    else {
+        *n_list = 0;
+        return -1;
+    }
+    return 0;
+}
+
+int placement_ok(const char *v) {
+    return strcmp(v, "auto") == 0 || strcmp(v, "single") == 0 || strcmp(v, "data") == 0 ||
+           strcmp(v, "layers") == 0;
 }
 
 /* Adds the comma-separated control vectors of list, each "file" (scale 1)
@@ -942,16 +969,9 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                     strcmp(argv[i], "--n-gpu-layers") == 0 || strcmp(argv[i], "-ngl") == 0) &&
                    i + 1 < argc) {
             const char *v = argv[++i];
-            char *end = NULL;
-            long n = strtol(v, &end, 10);
-            args->gpu_layer_n = 0;
             args->gpu_layers_str = v;
-            if (strcmp(v, "all") == 0) args->gpu_layers = GPU_LAYERS_ALL;
-            else if (strcmp(v, "auto") == 0) args->gpu_layers = GPU_LAYERS_UNSET;
-            else if (end != v && *end == '\0' && n >= 0 && n <= 1000000) args->gpu_layers = (int)n;
-            else if (strchr(v, ',') && (args->gpu_layer_n = layer_list_parse(v, args->gpu_layer_list, 16)) > 1)
-                args->gpu_layers = GPU_LAYERS_UNSET;
-            else {
+            if (gpu_layers_parse(v, &args->gpu_layers, args->gpu_layer_list, 16,
+                                 &args->gpu_layer_n) != 0) {
                 fprintf(stderr, "Error: --gpu-layers must be a number of layers (0 or more), "
                         "all, auto, or one count per --device list entry (n1,n2,...)\n");
                 return TN_ERR_INVALID_CONFIG;
@@ -1002,8 +1022,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->cpu_moe = (int)n;
         } else if (strcmp(argv[i], "--placement") == 0 && i + 1 < argc) {
             args->placement = argv[++i];
-            if (strcmp(args->placement, "auto") != 0 && strcmp(args->placement, "single") != 0 &&
-                strcmp(args->placement, "data") != 0 && strcmp(args->placement, "layers") != 0) {
+            if (!placement_ok(args->placement)) {
                 fprintf(stderr, "Error: --placement must be auto, single, data or layers\n");
                 return TN_ERR_INVALID_CONFIG;
             }
@@ -1513,8 +1532,8 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             const char *v = argv[++i];
             const char *eq = strchr(v, '=');
             if (!eq || eq == v || eq[1] == '\0' || eq[1] == ',') {
-                fprintf(stderr, "Error: --serve-model %s: expected <name>=<path>[,draft=<path>]\n",
-                        v);
+                fprintf(stderr, "Error: --serve-model %s: expected <name>=<path>[,draft=<path>]"
+                        "[,device=<D>][,ngl=<N>][,placement=<M>]\n", v);
                 return TN_ERR_INVALID_CONFIG;
             }
             if (args->num_serve_models >= CLI_MAX_SERVED_MODELS) {

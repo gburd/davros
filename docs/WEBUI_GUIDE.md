@@ -531,6 +531,16 @@ API key, `cache_salt` requests included: give `--kv-events` only to a server who
 each other's prompts, or keep the router the only key holder. Models served with `--serve-model` or
 `--models-dir` publish no events; only `--model`'s engines do.
 
+A model served beside `--model` runs on the CPU unless its load names a device:
+`--serve-model name=path,device=vulkan:1` (with `,ngl=N` and `,placement=M` as `--gpu-layers` and
+`--placement`), or `POST /v1/models/load {"name", "path", "device": "vulkan:1"}` (and `"ngl"`,
+`"placement"`). A `--models-dir` model loaded by name stays on the CPU. Each model's parts are sized
+to what the device has free after `--model`'s and the earlier models', and run on device threads of
+their own, so models on two GPUs step at the same time. Unloading a model, or `--models-memory-mb`
+evicting it, frees its device memory. A device the host lacks, or one without room, answers `422`
+with the reason. `GET /v1/models` shows each model's `device`, `placement` and `parts`. On a device a
+served model takes no LoRA adapters or `--control-vector` steering.
+
 `--isolate-engine` (with `--server` and a GPU `--device`: vulkan, cuda or hip, or a list of GPUs
 of one backend such as `vulkan:0,vulkan:1`, which all run in the one child; Linux, macOS
 and the BSDs) runs the device module in a child process, so a driver crash in a step (an abort, a

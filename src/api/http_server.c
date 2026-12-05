@@ -5980,7 +5980,7 @@ static void start_parallel(ApiContext *ctx) {
                 DLOG_WARN("[spec] --draft-threads {}: the draft's pool could not start", want);
         }
         o.draft_tp = ctx->draft_tp;
-        static int route_part[3], route_slot[3];
+        static int route[6];
         if (ctx->prefill_part) {
             o.prefill_ops = ctx->prefill_ops;
             o.prefill_part = ctx->prefill_part;
@@ -5988,49 +5988,7 @@ static void start_parallel(ApiContext *ctx) {
             o.prefill_max_rows = ctx->prefill_max_rows;
         }
         if (ctx->n_parts) {
-            o.ops = ctx->part_ops;
-            o.part = ctx->parts;
-            o.n_parts = ctx->n_parts;
-            o.kv_budget_tokens = 0;          /* the parts' KV was sized when they were created */
-            /* --placement layers: a CPU + GPU split runs as a two-group
-             * pipeline, each part on its device's thread (cpu0 / gpu0), the
-             * CPU stage of one group beside the GPU stage of the other.
-             * single: the parts one after the other on gpu0's thread.
-             * data: the CPU's whole model and the GPU's, each a route with
-             * --parallel slots of its own; --parallel requests in all,
-             * each on the route that gains the most from it. */
-            int data = ctx->placement && strcmp(ctx->placement, "data") == 0 && ctx->n_parts == 2;
-            int pipeline = !data && ctx->n_parts > 1 && want > 1 &&
-                           !(ctx->placement && strcmp(ctx->placement, "single") == 0);
-            /* A --device list (ROADMAP 5.6): each GPU part its own thread
-             * (gpu0, gpu1, ... in layer order), the CPU's cpu0, whatever
-             * the mode: a single run steps the parts in turn, each on its
-             * device's thread, so a GPU's context is used from one thread. */
-            int gpu_k = 0;
-            for (int i = 0; i < ctx->n_parts; i++) {
-                int cpu = strcmp(ctx->part_ops[i]->name, "cpu") == 0;
-                if (ctx->multi_device) ctx->part_device[i] = cpu ? 0 : 1 + gpu_k++;
-                else ctx->part_device[i] = (pipeline || data) && cpu ? 0 : 1;
-            }
-            o.device = ctx->part_device;
-            /* The pipeline runs ctx->pipe_groups groups (plan_pipeline_n), at
-             * least 2 and at most one per part; one group without it. */
-            int groups = ctx->pipe_groups < 2 ? 2 : ctx->pipe_groups;
-            if (groups > ctx->n_parts) groups = ctx->n_parts;
-            o.groups = pipeline ? groups : 1;
-            o.pipe_min_jobs = ctx->pipe_min_jobs;
-            if (data) {
-                route_part[0] = 0; route_part[1] = 1; route_part[2] = 2;
-                route_slot[0] = 0; route_slot[1] = want; route_slot[2] = 2 * want;
-                o.n_slots = 2 * want;
-                o.routes = 2;
-                o.route_part = route_part;
-                o.route_slot = route_slot;
-                o.route_t1 = ctx->probe_t1;
-                o.route_tn = ctx->probe_tn;
-                o.route_probe_rows = ctx->probe_rows;
-                o.route_drag = ctx->probe_drag;
-            }
+            api_parts_options(ctx, want, &o, route);
             /* kv_store_setup enabled the store only for parts that keep it. */
             if (kvstore_enabled(&ctx->kv_store)) o.kv_store = &ctx->kv_store;
         }

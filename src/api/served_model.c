@@ -3,7 +3,10 @@
  */
 #include "api/served_model.h"
 #include "api/json_fields.h"
+#include "cli/args.h"
+#include "cli/device_setup.h"
 #include "cli/model_load.h"
+#include "core/gguf_loader.h"
 #include "core/log.h"
 #include "core/src_tensor.h"
 #include "engine/batch_core.h"
@@ -36,6 +39,9 @@
  * free RAM; served models share what is left, so they stay modest). */
 #define SERVED_MODEL_CTX_MAX 8192
 
+/* The longest device list a load may name ("cpu,vulkan:0,vulkan:1"). */
+#define SERVED_DEVICE_MAX 64
+
 struct ServedModel {
     ApiContext   *ctx;
     LoadedModel   lm;           /* weights, config and slot 0's run state */
@@ -50,8 +56,13 @@ struct ServedModel {
     char          draft_file[256];   /* the draft's file name, for /v1/models */
     ThreadPool   *tp;
     EngineShared  sh;
+    /* Its device parts (,device= / "device"): device_setup's view of this
+     * model, made on an ApiContext of its own (NULL: the CPU). */
+    ApiContext   *dctx;
+    char          device[SERVED_DEVICE_MAX];   /* as asked, for /v1/models ("": the CPU) */
+    int           route[6];     /* data mode's routes (api_parts_options) */
     char          reg_name[MODEL_NAME_MAX + 32];   /* "model.<file>.<seq>" */
-    char          dev[32];                         /* its device thread's name */
+    char          dev[32];                         /* its CPU device thread's name */
     atomic_int    started;      /* 0 none, 1 starting or started, -1 failed */
     xtc_pid_t     first_pid;
     size_t        bytes;        /* what the registry counts for it */
@@ -63,11 +74,273 @@ struct ServedModel {
 
 static atomic_int g_seq;
 
+/* Here, not in http_server.c beside start_parallel: the simulation build
+ * (make check-dst) links this file and leaves http_server.c out. */
+void api_parts_options(ApiContext *ctx, int want, BatchCoreOptions *o, int route[6]) {
+    o->ops = ctx->part_ops;
+    o->part = ctx->parts;
+    o->n_parts = ctx->n_parts;
+    o->kv_budget_tokens = 0;          /* the parts' KV was sized when they were created */
+    /* --placement layers: a CPU + GPU split runs as a two-group
+     * pipeline, each part on its device's thread (cpu0 / gpu0), the
+     * CPU stage of one group beside the GPU stage of the other.
+     * single: the parts one after the other on gpu0's thread.
+     * data: the CPU's whole model and the GPU's, each a route with
+     * --parallel slots of its own; --parallel requests in all,
+     * each on the route that gains the most from it. */
+    int data = ctx->placement && strcmp(ctx->placement, "data") == 0 && ctx->n_parts == 2;
+    int pipeline = !data && ctx->n_parts > 1 && want > 1 &&
+                   !(ctx->placement && strcmp(ctx->placement, "single") == 0);
+    /* A --device list (ROADMAP 5.6): each GPU part its own thread
+     * (gpu0, gpu1, ... in layer order), the CPU's cpu0, whatever
+     * the mode: a single run steps the parts in turn, each on its
+     * device's thread, so a GPU's context is used from one thread. */
+    int gpu_k = 0;
+    for (int i = 0; i < ctx->n_parts; i++) {
+        int cpu = strcmp(ctx->part_ops[i]->name, "cpu") == 0;
+        if (ctx->multi_device) ctx->part_device[i] = cpu ? 0 : 1 + gpu_k++;
+        else ctx->part_device[i] = (pipeline || data) && cpu ? 0 : 1;
+    }
+    o->device = ctx->part_device;
+    /* The pipeline runs ctx->pipe_groups groups (plan_pipeline_n), at
+     * least 2 and at most one per part; one group without it. */
+    int groups = ctx->pipe_groups < 2 ? 2 : ctx->pipe_groups;
+    if (groups > ctx->n_parts) groups = ctx->n_parts;
+    o->groups = pipeline ? groups : 1;
+    o->pipe_min_jobs = ctx->pipe_min_jobs;
+    if (data) {
+        route[0] = 0; route[1] = 1; route[2] = 2;
+        route[3] = 0; route[4] = want; route[5] = 2 * want;
+        o->n_slots = 2 * want;
+        o->routes = 2;
+        o->route_part = route;
+        o->route_slot = route + 3;
+        o->route_t1 = ctx->probe_t1;
+        o->route_tn = ctx->probe_tn;
+        o->route_probe_rows = ctx->probe_rows;
+        o->route_drag = ctx->probe_drag;
+    }
+}
+
+/* Stops and joins every device thread m started (cpu and its parts'). */
+static void devices_stop(ServedModel *m) {
+    for (int d = 0; d < ENGINE_MAX_DEVICES; d++) {
+        if (m->sh.device[d]) device_worker_stop_join(m->sh.device[d]);
+        m->sh.device[d] = NULL;
+    }
+}
+
+/* Points every device thread of m at loop (NULL: detached). */
+static void devices_set_loop(ServedModel *m, xtc_loop_t *loop) {
+    for (int d = 0; d < ENGINE_MAX_DEVICES; d++)
+        if (m->sh.device[d]) device_worker_set_loop(m->sh.device[d], loop);
+}
+
+int served_model_spec_check(const ModelLoadSpec *spec, char *why, size_t why_cap) {
+    int gl, list[DEVICE_MULTI_MAX], nl;
+    const int on_cpu = !spec->device || strcmp(spec->device, "cpu") == 0;
+    if (spec->device &&
+        (strlen(spec->device) >= SERVED_DEVICE_MAX || !device_spec_ok(spec->device)))
+        snprintf(why, why_cap, "device %s: not a --device value", spec->device);
+    else if (spec->gpu_layers &&
+             gpu_layers_parse(spec->gpu_layers, &gl, list, DEVICE_MULTI_MAX, &nl) != 0)
+        snprintf(why, why_cap, "ngl %s: not a --gpu-layers value", spec->gpu_layers);
+    else if (spec->placement && !placement_ok(spec->placement))
+        snprintf(why, why_cap, "placement %s: not a --placement value", spec->placement);
+    else if ((spec->gpu_layers || spec->placement) && on_cpu)
+        snprintf(why, why_cap, "ngl and placement place the model on its device, which is the CPU");
+    else
+        return 0;
+    return -1;
+}
+
+/* Whether the host has every device of a device list (vulkan:1,
+ * cuda:0,...): each entry's module loads and lists the entry's index. A
+ * load that names one the host lacks is refused before its file is read.
+ * Returns 0, or -1 with why. */
+static int device_check(const char *device, char *why, size_t why_cap) {
+    char list[SERVED_DEVICE_MAX];
+    snprintf(list, sizeof(list), "%s", device);
+    for (char *e = list; e;) {
+        char *next = strchr(e, ',');
+        if (next) *next++ = '\0';
+        char *colon = strchr(e, ':');
+        if (colon) *colon++ = '\0';
+        const int index = colon && *colon >= '0' && *colon <= '9' ? atoi(colon) : 0;
+        if (strcmp(e, "openvino") == 0) {
+            snprintf(why, why_cap, "device %s: openvino runs the primary model's prompts only",
+                     device);
+            return -1;
+        }
+        char err[256] = "", buf[4096] = "";
+        const DvBackendOps *ops =
+            strcmp(e, "cpu") == 0 ? NULL : dv_backend_load(e, err, sizeof(err));
+        const int n = ops ? ops->list(buf, sizeof(buf)) : 0;
+        if (strcmp(e, "cpu") != 0 && !ops) {
+            snprintf(why, why_cap, "device %s: this host has no %s module (%s)", device, e, err);
+            return -1;
+        }
+        if (ops && n <= index) {
+            snprintf(why, why_cap, "device %s: this host has %d %s device%s", device,
+                     n > 0 ? n : 0, e, n == 1 ? "" : "s");
+            return -1;
+        }
+        e = next;
+    }
+    return 0;
+}
+
+/* Appends to buf what each GPU of a device list has free for a part
+ * (device_room): "vulkan:1 (NAME) 0.85 GB free; ...". For a load that did
+ * not fit: device_setup printed its reason to the log only. */
+static void device_room_note(const char *device, char *buf, size_t cap) {
+    char list[SERVED_DEVICE_MAX];
+    size_t used = 0;
+    snprintf(list, sizeof(list), "%s", device);
+    buf[0] = '\0';
+    for (char *e = list; e && used < cap;) {
+        char *next = strchr(e, ',');
+        if (next) *next++ = '\0';
+        char *colon = strchr(e, ':'), err[256] = "";
+        if (colon) *colon++ = '\0';
+        const DvBackendOps *ops =
+            strcmp(e, "cpu") == 0 ? NULL : dv_backend_load(e, err, sizeof(err));
+        DvDevice *d = ops ? ops->open(colon ? atoi(colon) : -1, err, sizeof(err)) : NULL;
+        if (d) {
+            int n = snprintf(buf + used, cap - used, "%s%s%s%s (%s) %.2f GB free", used ? "; " : "",
+                             e, colon ? ":" : "", colon ? colon : "", ops->device_name(d),
+                             (double)device_room(ops, d) / 1e9);
+            used += n > 0 ? (size_t)n : 0;
+            ops->close(d);
+        }
+        e = next;
+    }
+}
+
+/* The Q8_0 16-row repack of the layers the CPU runs (main.c's rule for the
+ * primary): the CPU parts' ranges (data mode: the whole model), or every
+ * layer when no part was made. A device part copied its bytes at upload. */
+static void realize_cpu_rows(ServedModel *m) {
+    const ApiContext *d = m->dctx;
+    const int n = m->lm.config.n_layers;
+    const int data = d && d->placement && strcmp(d->placement, "data") == 0;
+    for (int k = 0; d && k < d->n_parts; k++) {
+        if (d->part_ops[k] != dv_backend_cpu()) continue;
+        const int l0 = data ? 0 : d->part_l0[k];
+        const int l1 = data || k + 1 == d->n_parts ? n : d->part_l0[k + 1];
+        (void)weights_gguf_r16_realize(m->lm.gguf_store, l0, l1);
+    }
+    if (!d || d->n_parts == 0) (void)weights_gguf_r16_realize(m->lm.gguf_store, 0, n);
+}
+
+/*
+ * ,device= ("device"): the model's parts, placed as main() places the
+ * primary's (device_setup, on an ApiContext of the model's own, m->dctx),
+ * for rows rows a step (given, so a MoE split keeps them). A placement
+ * that leaves every layer on the CPU (ngl 0, or auto's pick) frees the
+ * context: the model is a CPU one. LoRA adapters are refused once there
+ * are parts (the parts' forward passes apply none). Returns 0, or -1 with
+ * why.
+ */
+static int served_place(ServedModel *m, const char *path, const ModelLoadSpec *spec, int slots,
+                        int rows, char *why, size_t why_cap) {
+    ApiContext *ctx = m->ctx;
+    if (ctx->server_config.isolate_engine) {
+        snprintf(why, why_cap, "device %s: --isolate-engine runs the primary model's device "
+                 "only", spec->device);
+        return -1;
+    }
+    /* The parts, sized against what the device has free now: the primary
+     * and the models placed before this one took theirs, and a model the
+     * registry evicted for this load has given its back (make_room waits
+     * for its deferred unload). */
+    ApiContext *d = (ApiContext *)calloc(1, sizeof(*d));
+    if (!d) { snprintf(why, why_cap, "out of memory"); return -1; }
+    m->dctx = d;
+    d->server_config = ctx->server_config;   /* the server's strings: never freed through d */
+    d->server_config.isolate_engine = 0;
+    d->run_state = m->lm.state;
+    int list[DEVICE_MULTI_MAX], nl = 0;
+    DeviceSetupOptions o;
+    memset(&o, 0, sizeof(o));
+    o.device = spec->device;
+    o.gpu_layers = GPU_LAYERS_UNSET;
+    if (spec->gpu_layers)
+        (void)gpu_layers_parse(spec->gpu_layers, &o.gpu_layers, list, DEVICE_MULTI_MAX, &nl);
+    o.layer_list = list; o.layer_list_n = nl; o.layer_list_str = spec->gpu_layers;
+    o.model_path = path; o.slots = slots; o.rows = rows; o.rows_given = 1;
+    o.placement = spec->placement;
+    o.model_id = m->lm.src ? src_model_id(m->lm.src) : 0;
+    o.threads = m->tp->num_threads;
+    o.tp = 1; o.cpu_moe = CPU_MOE_UNSET;
+    o.gguf_hdr = m->lm.src_kind == SRC_KIND_GGUF ? &m->lm.gguf_hdr : NULL;
+    if (device_setup(d, &m->lm.config, &m->lm.weights, &m->lm.moe_config, m->tp,
+                     m->lm.state->max_seq_len, &o) != 0) {
+        char room[256];
+        device_room_note(spec->device, room, sizeof(room));
+        snprintf(why, why_cap, "%s (%.2f GB): could not place it on device %s, which has: %s (it "
+                 "does not fit what is free, or the device cannot run it: the server's log says "
+                 "which)", path, (double)m->lm.src_bytes / 1e9, spec->device, room);
+        return -1;
+    }
+    realize_cpu_rows(m);
+    snprintf(m->device, sizeof(m->device), "%s", spec->device);
+    if (d->n_parts == 0) {
+        DLOG_INFO("[models] {}: device {} placed no layer on the device; it runs on the CPU",
+                  path, spec->device);
+        device_teardown(d);
+        free(d);
+        m->dctx = NULL;
+        snprintf(m->device, sizeof(m->device), "cpu");
+        return 0;
+    }
+    lora_registry_refuse(&m->loras, "LoRA adapters run on the CPU only so far; this model "
+                         "runs on a device");
+    return 0;
+}
+
+/* The host bytes m's parts hold: a CPU part's, and an integrated GPU's
+ * (its memory is the host's RAM). */
+static size_t parts_host_bytes(const ApiContext *d) {
+    size_t b = 0;
+    for (int k = 0; k < d->n_parts; k++)
+        if (d->part_ops[k] == dv_backend_cpu() ||
+            dv_device_host_memory(d->part_ops[k], d->part_dev[k]))
+            b += d->part_ops[k]->part_memory(d->parts[k]);
+    return b;
+}
+
+/* m's device threads, as start_devices makes the primary's: "model<N>"
+ * (the CPU's: exclusive jobs and a CPU core) and, for a core on device
+ * parts, "model<N>.gpu<k>" for each engine device its parts name
+ * (api_parts_options), so its GPU steps queue behind no other model's.
+ * Returns 0, or -1 with every thread it started stopped. */
+static int served_devices_start(ServedModel *m) {
+    m->sh.device[0] = device_worker_start(m->dev);
+    int top = 0;
+    for (int i = 0; m->dctx && batch_core_gpu(m->sh.core) && i < m->dctx->n_parts; i++)
+        if (m->dctx->part_device[i] > top) top = m->dctx->part_device[i];
+    for (int d = 1; m->sh.device[0] && d <= top && d < ENGINE_MAX_DEVICES; d++) {
+        char name[48];
+        snprintf(name, sizeof(name), "%s.gpu%d", m->dev, d - 1);
+        if (!(m->sh.device[d] = device_worker_start(name))) {
+            devices_stop(m);
+            return -1;
+        }
+    }
+    return m->sh.device[0] ? 0 : -1;
+}
+
 /* Frees what served_model_load built, in reverse order. The engine must
- * have stopped (or never started). */
+ * have stopped (or never started). The parts go after the core that
+ * steps them, and give their device memory back with their devices. */
 static void served_free(ServedModel *m) {
-    if (m->sh.device[0]) device_worker_stop_join(m->sh.device[0]);
+    devices_stop(m);
     batch_core_destroy(m->sh.core);
+    if (m->dctx) {
+        device_teardown(m->dctx);
+        free(m->dctx);
+    }
     engine_shared_fini(&m->sh);
     threadpool_destroy(m->tp);
     prefix_cache_free(&m->cache);
@@ -86,15 +359,24 @@ static void served_free(ServedModel *m) {
  * (served_model_start), since this runs on the blocking pool. *bytes is the
  * weights' file bytes plus the KV the core may hold. NULL with why on failure.
  */
-static void *served_model_load(void *ud, const char *path, const char *draft, size_t *bytes,
-                               char *why, size_t why_cap) {
+static void *served_model_load(void *ud, const char *path, const ModelLoadSpec *spec,
+                               size_t *bytes, char *why, size_t why_cap) {
     ApiContext *ctx = (ApiContext *)ud;
+    const char *draft = spec ? spec->draft : NULL;
+    const char *device = spec && spec->device && strcmp(spec->device, "cpu") != 0 ? spec->device
+                                                                                  : NULL;
+    if (device && device_check(device, why, why_cap) != 0) return NULL;
     ServedModel *m = (ServedModel *)calloc(1, sizeof(*m));
     if (!m) { snprintf(why, why_cap, "out of memory"); return NULL; }
     m->ctx = ctx;
     /* Step 1: the weights, at the context the slots will use (the header
-     * is read first, so its trained length bounds the hint). */
-    if (load_gguf_model(&m->lm, path, false, SERVED_MODEL_CTX_MAX, ctx->tp, false) != TN_OK) {
+     * is read first, so its trained length bounds the hint). On a device
+     * the Q8_0 16-row repack waits for the placement, which decides the
+     * layers the CPU runs (main.c's rule for the primary). */
+    weights_gguf_set_r16_defer(device != NULL);
+    TernaryError lerr = load_gguf_model(&m->lm, path, false, SERVED_MODEL_CTX_MAX, ctx->tp, false);
+    weights_gguf_set_r16_defer(0);
+    if (lerr != TN_OK) {
         snprintf(why, why_cap, "could not load %s as a model (a GGUF or a Hugging Face directory)", path);
         free(m);
         return NULL;
@@ -133,7 +415,7 @@ static void *served_model_load(void *ud, const char *path, const char *draft, si
      * them (main.c's rule for the primary). A file of another width
      * leaves the model with none; requests that steer it get a 400. */
     const ServerConfig *sc = &ctx->server_config;
-    if (sc->steer_n > 0 && !mc->is_nemotron_h && !mc->has_linear_attn && !mc->has_mla &&
+    if (sc->steer_n > 0 && !device && !mc->is_nemotron_h && !mc->has_linear_attn && !mc->has_mla &&
         !m->lm.weights.q35_is_q2_0_model &&
         steer_set_load(&m->steer, sc->steer_paths, sc->steer_scales, sc->steer_n, cfg->n_layers,
                        cfg->dim, sc->steer_l0, sc->steer_l1) != TN_OK)
@@ -160,6 +442,10 @@ static void *served_model_load(void *ud, const char *path, const char *draft, si
     int rows = ctx->server_config.parallel_batch > slots ? ctx->server_config.parallel_batch : slots;
     int threads = ctx->engine_threads > 0 ? ctx->engine_threads : ctx->tp->num_threads;
     m->tp = threadpool_create(threads);
+    if (m->tp && device && served_place(m, path, spec, slots, rows, why, why_cap) != 0) {
+        served_free(m);
+        return NULL;
+    }
     int ok = m->tp && prefix_cache_init(&m->cache, m->lm.state->max_seq_len) == 0;
     prompt_store_init(&m->store, 0, 0);
     long long kv = (long long)slots * m->lm.state->max_seq_len;
@@ -168,6 +454,7 @@ static void *served_model_load(void *ud, const char *path, const char *draft, si
         memset(&o, 0, sizeof(o));
         o.n_slots = slots; o.max_batch_rows = rows; o.groups = 1;
         o.kv_budget_tokens = kv;
+        if (m->dctx) api_parts_options(m->dctx, slots, &o, m->route);
         o.max_seqs = ctx->server_config.max_seqs;
         /* --admission per model: estimate where this model's KV is paged;
          * a model whose slots keep contiguous KV takes reserve only. */
@@ -191,10 +478,23 @@ static void *served_model_load(void *ud, const char *path, const char *draft, si
         }
         m->sh.core = batch_core_create(cfg, &m->lm.weights, m->lm.state, &m->cache, &m->store, mc,
                                        &m->tok, m->tp, &o);
+        /* The core drops a draft beside a CPU part (batch_core_drafts):
+         * the draft and the part would share the model's pool. */
+        if (m->sh.core && m->draft_on && !batch_core_drafts(m->sh.core)) {
+            snprintf(why, why_cap, "%s: its draft model runs on the model's thread pool, which "
+                     "its CPU part on device %s holds; drop draft= or place every layer on "
+                     "the GPU", path, spec->device);
+            served_free(m);
+            return NULL;
+        }
     }
     int seq = atomic_fetch_add(&g_seq, 1);
     snprintf(m->dev, sizeof(m->dev), "model%d", seq);
-    if (m->sh.core) m->sh.device[0] = device_worker_start(m->dev);
+    if (m->sh.core && served_devices_start(m) != 0) {
+        snprintf(why, why_cap, "%s: could not start its device threads", path);
+        served_free(m);
+        return NULL;
+    }
     if (!m->sh.device[0]) {
         snprintf(why, why_cap, "%s: could not set up its engine (out of memory?)", path);
         served_free(m);
@@ -216,8 +516,12 @@ static void *served_model_load(void *ud, const char *path, const char *draft, si
     sh->reg_name = m->reg_name;
     /* The weights' files: a GGUF, or every shard of an HF directory. */
     /* The KV at the bytes per position the core's KV takes (MLA, Qwen3.5 and
-     * --kv-type rows each their own). */
-    *bytes = m->lm.src_bytes + (size_t)kv * (size_t)kv_strategy_bytes_per_token(cfg, mc);
+     * --kv-type rows each their own). On a device the KV is in the parts:
+     * the host holds the CPU parts' and an integrated GPU's (its memory is
+     * host RAM), and the slots' own KV is never touched (batch_core.c). */
+    *bytes = m->lm.src_bytes +
+             (m->dctx ? parts_host_bytes(m->dctx)
+                      : (size_t)kv * (size_t)kv_strategy_bytes_per_token(cfg, mc));
     /* The draft's files and its slots' KV: what --draft-model adds for the
      * primary. Each slot's draft KV holds at most the draft's own context
      * (batch_core.c's draft slots) at the draft's bytes per position. */
@@ -257,7 +561,7 @@ static int served_model_unload(void *ud, void *model) {
     ApiContext *ctx = (ApiContext *)ud;
     ServedModel *m = (ServedModel *)model;
     if (atomic_load(&m->started) != 1 || !m->sh.reg || !ctx->app) {
-        if (m->sh.device[0]) device_worker_set_loop(m->sh.device[0], NULL);
+        devices_set_loop(m, NULL);
         served_free(m);
         return MODEL_UNLOAD_DONE;
     }
@@ -320,9 +624,9 @@ int served_models_collect(void *ud) {
     return atomic_load(&ctx->running);
 }
 
-static size_t served_model_estimate(void *ud, const char *path, const char *draft) {
+static size_t served_model_estimate(void *ud, const char *path, const ModelLoadSpec *spec) {
     (void)ud;
-    return src_path_bytes(path) + (draft ? src_path_bytes(draft) : 0);
+    return src_path_bytes(path) + (spec && spec->draft ? src_path_bytes(spec->draft) : 0);
 }
 
 ModelLoaderOps served_model_ops(ApiContext *ctx) {
@@ -374,7 +678,7 @@ int served_model_start(ApiContext *ctx, const ModelEntry *e) {
     sh->loop = ctx->engine.loop;
     sh->sched_class = ctx->engine.sched_class;
     sh->reg = ctx->engine.reg;
-    device_worker_set_loop(sh->device[0], sh->loop);
+    devices_set_loop(m, sh->loop);
     xtc_child_spec_t spec = XTC_CHILD_SPEC_INIT;
     spec.name = spec.reg_name = m->reg_name;
     spec.fn = engine_main;
@@ -418,15 +722,36 @@ static int models_dir_path(const char *dir, const char *name, const char *file, 
     return -1;
 }
 
-int api_models_load_named(ApiContext *ctx, const char *name, const char *file, const char *draft,
-                          char *why, size_t why_cap) {
+/* A load's spec from --models-dir (its draft a bare file name there) as
+ * the registry takes it: the draft's path in dpath. Returns 0, or an HTTP
+ * status with why. */
+static int models_dir_spec(const ApiContext *ctx, const ModelLoadSpec *in, ModelLoadSpec *out,
+                           char *dpath, size_t cap, char *why, size_t why_cap) {
+    memset(out, 0, sizeof(*out));
+    if (!in) return 0;
+    *out = *in;
+    if (served_model_spec_check(in, why, why_cap) != 0) return 400;
+    if (in->draft && !bare_file(in->draft)) {
+        snprintf(why, why_cap, "a draft is a bare file name in --models-dir");
+        return 400;
+    }
+    if (in->draft && models_dir_path(ctx->models_dir, in->draft, in->draft, dpath, cap) != 0) {
+        snprintf(why, why_cap, "no draft model %s in --models-dir", in->draft);
+        return 404;
+    }
+    if (in->draft) out->draft = dpath;
+    return 0;
+}
+
+int api_models_load_named(ApiContext *ctx, const char *name, const char *file,
+                          const ModelLoadSpec *spec, char *why, size_t why_cap) {
     char dummy[8];
     if (!why) { why = dummy; why_cap = sizeof(dummy); }
     if (!ctx->models_dir) {
         snprintf(why, why_cap, "loading models at run time needs --models-dir");
         return 403;
     }
-    if (!bare_file(name) || (file && !bare_file(file)) || (draft && !bare_file(draft))) {
+    if (!bare_file(name) || (file && !bare_file(file))) {
         snprintf(why, why_cap, "a model name, file and draft are bare names in --models-dir");
         return 400;
     }
@@ -436,11 +761,10 @@ int api_models_load_named(ApiContext *ctx, const char *name, const char *file, c
                  file ? file : name, file ? file : name, file ? file : name);
         return 404;
     }
-    if (draft && models_dir_path(ctx->models_dir, draft, draft, dpath, sizeof(dpath)) != 0) {
-        snprintf(why, why_cap, "no draft model %s in --models-dir", draft);
-        return 404;
-    }
-    int rc = model_registry_load(&ctx->models, name, path, draft ? dpath : NULL, 0, why, why_cap);
+    ModelLoadSpec s;
+    int st = models_dir_spec(ctx, spec, &s, dpath, sizeof(dpath), why, why_cap);
+    if (st != 0) return st;
+    int rc = model_registry_load(&ctx->models, name, path, &s, 0, why, why_cap);
     if (rc == MODEL_REG_E_TAKEN) return 0;   /* another request loaded it first */
     return rc == MODEL_REG_OK ? 0 : rc == MODEL_REG_E_BUDGET ? 409 : rc == MODEL_REG_E_NAME ? 400 : 422;
 }
@@ -466,10 +790,18 @@ static char *models_ok(const char *name) {
 char *api_models_load(ApiContext *ctx, const char *body, int *status) {
     char *name = json_field_string(body, "name");
     char *file = json_field_string(body, "path");
-    char *draft = json_field_string(body, "draft");
+    ModelLoadSpec spec = { json_field_string(body, "draft"), json_field_string(body, "device"),
+                           json_field_string(body, "ngl"), json_field_string(body, "placement") };
+    /* "ngl": 99 as well as "ngl": "99" or "all". */
+    double ngl;
+    char nbuf[32];
+    if (!spec.gpu_layers && json_field_number(body, "ngl", &ngl) && ngl >= 0 && ngl <= 1e6) {
+        snprintf(nbuf, sizeof(nbuf), "%d", (int)ngl);
+        spec.gpu_layers = strdup(nbuf);
+    }
     int replace = 0;
     (void)json_field_bool(body, "replace", &replace);
-    char why[256] = "";
+    char why[512] = "";
     char *out;
     if (!name || !name[0]) {
         *status = 400;
@@ -478,20 +810,18 @@ char *api_models_load(ApiContext *ctx, const char *body, int *status) {
         /* A swap: the new model under the same name; requests holding the
          * old one finish with it (model_registry.h). */
         char path[4096], dpath[4096];
-        *status = !ctx->models_dir ? 403
-                : !bare_file(file ? file : name) || (draft && !bare_file(draft)) ? 400 : 0;
+        ModelLoadSpec s;
+        *status = !ctx->models_dir ? 403 : !bare_file(file ? file : name) ? 400 : 0;
         if (*status == 0 && models_dir_path(ctx->models_dir, name, file, path, sizeof(path)) != 0) {
             *status = 404;
             snprintf(why, sizeof(why), "no model %s in --models-dir", file ? file : name);
-        } else if (*status == 0 && draft &&
-                   models_dir_path(ctx->models_dir, draft, draft, dpath, sizeof(dpath)) != 0) {
-            *status = 404;
-            snprintf(why, sizeof(why), "no draft model %s in --models-dir", draft);
-        } else if (*status == 0) {
-            int rc = model_registry_load(&ctx->models, name, path, draft ? dpath : NULL,
-                                         MODEL_REG_REPLACE, why, sizeof(why));
+        } else if (*status == 0 &&
+                   (*status = models_dir_spec(ctx, &spec, &s, dpath, sizeof(dpath), why,
+                                              sizeof(why))) == 0) {
+            int rc = model_registry_load(&ctx->models, name, path, &s, MODEL_REG_REPLACE, why,
+                                         sizeof(why));
             *status = rc == MODEL_REG_OK ? 200 : rc == MODEL_REG_E_BUDGET ? 409 : 422;
-        } else {
+        } else if (!why[0]) {
             snprintf(why, sizeof(why), "%s", *status == 403 ? "loading models at run time needs --models-dir"
                                                          : "a model file is a bare name in --models-dir");
         }
@@ -499,14 +829,17 @@ char *api_models_load(ApiContext *ctx, const char *body, int *status) {
     } else {
         ModelEntry *had = model_registry_acquire(&ctx->models, name);
         model_registry_release(had);
-        int st = had ? 409 : api_models_load_named(ctx, name, file, draft, why, sizeof(why));
+        int st = had ? 409 : api_models_load_named(ctx, name, file, &spec, why, sizeof(why));
         if (had) snprintf(why, sizeof(why), "a model named %s is loaded (\"replace\": true swaps it)", name);
         *status = st == 0 ? 200 : st;
         out = st == 0 ? models_ok(name) : models_error(why);
     }
     free(name);
     free(file);
-    free(draft);
+    free((char *)spec.draft);
+    free((char *)spec.device);
+    free((char *)spec.gpu_layers);
+    free((char *)spec.placement);
     return out;
 }
 
@@ -530,6 +863,32 @@ char *api_models_unload(ApiContext *ctx, const char *body, int *status) {
     return out;
 }
 
+/* A served model's "device" (as its load named it, "cpu" without one)
+ * and "parts": each part's backend, device name, first layer, layer
+ * count and device bytes, in layer order ([]: the CPU path, no parts),
+ * and "placement" (its mode, null without parts). */
+static void served_device_json(const ServedModel *sm, JsonBuf *jb) {
+    const ApiContext *d = sm->dctx;
+    jb_raw(jb, ","); jb_key(jb, "device"); jb_str(jb, sm->device[0] ? sm->device : "cpu");
+    jb_raw(jb, ","); jb_key(jb, "placement"); jb_str(jb, d ? d->placement : NULL);
+    jb_raw(jb, ","); jb_key(jb, "parts"); jb_raw(jb, "[");
+    for (int i = 0; d && i < d->n_parts; i++) {
+        const int data = d->placement && strcmp(d->placement, "data") == 0;
+        const int l0 = data ? 0 : d->part_l0[i];
+        const int l1 = data || i + 1 == d->n_parts ? sm->lm.config.n_layers : d->part_l0[i + 1];
+        if (i) jb_raw(jb, ",");
+        jb_raw(jb, "{"); jb_key(jb, "kind"); jb_str(jb, d->part_ops[i]->name);
+        jb_raw(jb, ","); jb_key(jb, "name");
+        jb_str(jb, d->part_ops[i]->device_name(d->part_dev[i]));
+        jb_raw(jb, ","); jb_key(jb, "first_layer"); jb_int(jb, l0);
+        jb_raw(jb, ","); jb_key(jb, "layers"); jb_int(jb, l1 - l0);
+        jb_raw(jb, ","); jb_key(jb, "bytes");
+        jb_int(jb, (long long)d->part_ops[i]->part_memory(d->parts[i]));
+        jb_raw(jb, "}");
+    }
+    jb_raw(jb, "]");
+}
+
 void served_models_list(ApiContext *ctx, JsonBuf *jb) {
     if (!ctx->models_on) return;
     ModelInfo info[32];
@@ -550,6 +909,7 @@ void served_models_list(ApiContext *ctx, JsonBuf *jb) {
             const ServedModel *sm = (const ServedModel *)model_registry_model(e);
             jb_raw(jb, ","); jb_key(jb, "draft_model");
             jb_str(jb, sm->draft_on ? sm->draft_file : NULL);
+            served_device_json(sm, jb);
         }
         jb_raw(jb, "}");
         /* Its adapters, as "<model>:<adapter>" (a bare adapter name runs
@@ -566,6 +926,24 @@ void served_models_list(ApiContext *ctx, JsonBuf *jb) {
         }
         model_registry_release(e);
     }
+}
+
+void served_models_config(ApiContext *ctx, JsonBuf *jb) {
+    jb_raw(jb, "[");
+    ModelInfo info[32];
+    int n = ctx && ctx->models_on ? model_registry_list(&ctx->models, info, 32) : 0;
+    for (int i = 0, k = 0; i < n; i++) {
+        ModelEntry *e = model_registry_acquire(&ctx->models, info[i].name);
+        if (!e) continue;   /* unloaded since */
+        const ServedModel *sm = (const ServedModel *)model_registry_model(e);
+        if (k++) jb_raw(jb, ",");
+        jb_raw(jb, "{"); jb_key(jb, "id"); jb_str(jb, info[i].name);
+        jb_raw(jb, ","); jb_key(jb, "device"); jb_str(jb, sm->device[0] ? sm->device : "cpu");
+        jb_raw(jb, ","); jb_key(jb, "parts"); jb_int(jb, sm->dctx ? sm->dctx->n_parts : 0);
+        jb_raw(jb, "}");
+        model_registry_release(e);
+    }
+    jb_raw(jb, "]");
 }
 
 void served_models_load(ApiContext *ctx, int *running, int *waiting) {
@@ -613,13 +991,13 @@ void served_models_detach(ApiContext *ctx) {
         ModelEntry *e = model_registry_acquire(&ctx->models, info[i].name);
         if (!e) continue;
         ServedModel *m = (ServedModel *)model_registry_model(e);
-        if (m->sh.device[0]) device_worker_set_loop(m->sh.device[0], NULL);
+        devices_set_loop(m, NULL);
         m->sh.reg = NULL;
         model_registry_release(e);
     }
     pthread_mutex_lock(&ctx->models_mu);
     for (ServedModel *m = ctx->models_retired; m; m = m->next) {
-        if (m->sh.device[0]) device_worker_set_loop(m->sh.device[0], NULL);
+        devices_set_loop(m, NULL);
         m->sh.reg = NULL;
     }
     pthread_mutex_unlock(&ctx->models_mu);

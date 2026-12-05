@@ -34,10 +34,10 @@ static atomic_int g_live;
 static FakeModel *g_dead;
 static pthread_mutex_t g_dead_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static void *fake_load(void *ud, const char *path, const char *draft, size_t *bytes, char *why,
-                       size_t cap) {
+static void *fake_load(void *ud, const char *path, const ModelLoadSpec *spec, size_t *bytes,
+                       char *why, size_t cap) {
     (void)ud;
-    (void)draft;
+    (void)spec;
     unsigned long n = 0;
     if (sscanf(path, "m:%lu", &n) != 1) { snprintf(why, cap, "no such file"); return NULL; }
     FakeModel *m = (FakeModel *)calloc(1, sizeof(*m));
