@@ -578,6 +578,44 @@
   Loading one key (no previous) fails the first check.
 
 
+### 2026-12-05: Q4_K's min term once per super-block (wip/w8-vk8-kqmin, row 5-130)
+
+- What: matmul_kq_cm takes Q4_K's min term once per 256-weight super-block as one f16
+  16 x 16 x 16 cooperative-matrix product a fragment (per input row: sx * sum(qx) scaled by
+  2^-e, as high and low f16 halves; per weight row: the 6-bit mins), applied times 2^e * dmin,
+  instead of staging Xsum and Mw and spending an FMA per element and block. The output staging
+  (Cs) can live in Aq after the products (CS_ALIAS, spec constant 9): always for Q4_K, so the
+  probe's 4,2,2,2,2 shape still fits two workgroups per T4 SM; for Q6_K's wide pipeline only
+  where a load-time probe (kq_cs_probe) finds it faster. kq_time(), shared by both probes,
+  decides by the median ratio of each candidate to the first within a round. An explicit
+  `if (CS_AQ) barrier();` guards the aliasing. test_vk_ops runs every matmul_kq_cm check in
+  both staging forms and compares their bits; its bound tightens from 1e-4 to 1e-5.
+- Why: the min term cost 20 of 100 ms of SmolLM2-1.7B's Q4_K matmuls in a 512-row step on a
+  T4. The first form (f16 stores at a 32-byte pitch, the min data loaded per super-block) was
+  slower than master (111.5 ms); the input side prefetched a super-block ahead in registers gave
+  101.3, and the remaining gap was shared memory: 34.3 KiB at 4,2,2,2,2 left one workgroup per
+  SM. Committed tree (6 interleaved rounds after an A/A, GPU timestamps), 512-row steps:
+  T4 1.7B 167.0 -> 159.9 ms, Mistral-7B 637.7 -> 602.7; RTX 3070 Ti 101.6 -> 96.2 and
+  373.1 -> 352.8; 128-row steps and SmolLM2-1.7B Q5_K_M within noise on both
+  (/scratch/davros/w8-vk8/t4-fix6.log, eve27ab-f1f39d75.log).
+- Q6_K's staging: with Cs in Aq for every type (review w8-vk8-5) Q6_K's wide kernel ran
+  13.5 -> 20.2 ms on the RTX (SmolLM2-1.7B), yet 90 -> 75 ms on the T4 (Mistral-7B, whose
+  14336-wide w2 grid gains from a third workgroup an SM) and +2% on the T4's 1.7B. No rule by
+  type or device holds, so the probe times both on the part's largest wide Q6_K projection.
+  On the RTX's laptop clock, which steps up several times during a probe, the earlier
+  best-of-rounds rule picked differently between loads; the median ratio picked own on 8 of 8
+  replayed loads. Picks: T4 1.7B own, 7B aq; RTX own on 1.7B, 7B and Q5_K_M.
+- Caveat: the high f16 half must be cut by a mantissa mask. With `f16vec4(v)` the T4's
+  truncating conversion folded the low half to nothing (errors 3.0e-5, the same as with the
+  low half dropped), which the old 1e-4 bound passed.
+- Caveat: NVIDIA's SPIR-V compilers are fragile around these spec-constant forms. A CS_AQ that
+  tested WT crashed 595.112.07's; a bool CS_ALIAS (or a uint turned into a bool) in CS_AQ's test
+  crashed 620.70.06's; the committed uint that sizes Cs by arithmetic builds on both. And the
+  form moves the code: Q6_K with CS_AQ a literal false runs 3-4% faster than master on the T4,
+  in the committed spec form 1.5-2% slower (Q4_K the reverse), with the same work and shared
+  size (t4-q6y.log, t4-q6z.log). Literal forms would need a second SPIR-V module; not taken.
+- Affected: src/gpu/shaders/matmul_kq_cm.comp, src/gpu/vk_model.c, tests/test_vk_ops.c.
+
 ### 2026-12-04: matmul_kq_cm's per-element epilogue (wip/w8-vk8-kqcm3, row 5-122 part 2)
 
 - What: `acc_layout.comp` and `vk_acc_layout()` find where the device keeps each element of a
