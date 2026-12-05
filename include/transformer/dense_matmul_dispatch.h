@@ -39,7 +39,7 @@
 extern int tn_q8_0_f32_activations;
 
 /* GGUF type of a projection parallel_matmul_kq_tokens() runs (matmul_kq.h: Q5_K, Q3_K, Q2_K,
- * IQ4_XS, and the IQ2/IQ3/IQ1_M types of matmul_iq23.h), or -1 for another WEIGHT_TYPE_*. */
+ * IQ4_XS, and the IQ2/IQ3/IQ1 types of matmul_iq23.h), or -1 for another WEIGHT_TYPE_*. */
 static inline int tn_kq_gguf_type(int wtype) {
     switch (wtype) {
     case WEIGHT_TYPE_Q5K:    return GGUF_TYPE_Q5_K;
@@ -51,6 +51,8 @@ static inline int tn_kq_gguf_type(int wtype) {
     case WEIGHT_TYPE_IQ3XXS: return GGUF_TYPE_IQ3_XXS;
     case WEIGHT_TYPE_IQ3S:   return GGUF_TYPE_IQ3_S;
     case WEIGHT_TYPE_IQ1M:   return GGUF_TYPE_IQ1_M;
+    case WEIGHT_TYPE_IQ2XXS: return GGUF_TYPE_IQ2_XXS;
+    case WEIGHT_TYPE_IQ1S:   return GGUF_TYPE_IQ1_S;
     default:                 return -1;
     }
 }
@@ -76,6 +78,8 @@ static inline size_t tn_dense_row_bytes(int wtype, int n_inner) {
     case WEIGHT_TYPE_IQ3XXS: return n / 256 * 98;
     case WEIGHT_TYPE_IQ3S:  return n / 256 * 110;
     case WEIGHT_TYPE_IQ1M:  return n / 256 * 56;
+    case WEIGHT_TYPE_IQ2XXS: return n / 256 * 66;
+    case WEIGHT_TYPE_IQ1S:  return n / 256 * 50;
     case WEIGHT_TYPE_IQ4NL: return n / 32 * 18;
     case WEIGHT_TYPE_Q8_0: return n / 32 * 34;
     case WEIGHT_TYPE_Q5_0: return n / 32 * 22;
@@ -150,6 +154,8 @@ static inline void tn_dense_matmul_dispatch(float *out, const float *x,
     case WEIGHT_TYPE_IQ3XXS:
     case WEIGHT_TYPE_IQ3S:
     case WEIGHT_TYPE_IQ1M:
+    case WEIGHT_TYPE_IQ2XXS:
+    case WEIGHT_TYPE_IQ1S:
         parallel_matmul_kq_tokens(out, x, (const uint8_t *)w, tn_kq_gguf_type(wtype), n, d, 1, tp);
         break;
     case WEIGHT_TYPE_TRELLIS:

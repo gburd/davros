@@ -77,7 +77,8 @@ static void test_converted_types_build(void) {
         { WEIGHT_TYPE_IQ4XS, GGUF_TYPE_IQ4_XS }, { WEIGHT_TYPE_IQ4NL, GGUF_TYPE_IQ4_NL },
         { WEIGHT_TYPE_IQ2XS, GGUF_TYPE_IQ2_XS }, { WEIGHT_TYPE_IQ2S, GGUF_TYPE_IQ2_S },
         { WEIGHT_TYPE_IQ3XXS, GGUF_TYPE_IQ3_XXS }, { WEIGHT_TYPE_IQ3S, GGUF_TYPE_IQ3_S },
-        { WEIGHT_TYPE_IQ1M, GGUF_TYPE_IQ1_M },
+        { WEIGHT_TYPE_IQ1M, GGUF_TYPE_IQ1_M }, { WEIGHT_TYPE_IQ2XXS, GGUF_TYPE_IQ2_XXS },
+        { WEIGHT_TYPE_IQ1S, GGUF_TYPE_IQ1_S },
     };
     for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
         int supported = 0;

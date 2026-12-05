@@ -67,6 +67,10 @@
 #define WEIGHT_TYPE_IQ3XXS 23
 #define WEIGHT_TYPE_IQ3S 24
 #define WEIGHT_TYPE_IQ1M 25
+/* 2026-12-05 (row 5-136): dense IQ2_XXS and IQ1_S the same way; F32 copies before (an
+ * IQ1_M file's IQ2_XXS attention outputs among them). */
+#define WEIGHT_TYPE_IQ2XXS 26
+#define WEIGHT_TYPE_IQ1S 27
 
 /* Block size for the classifier INT8/INT4 quantization scale granularity
  * (weights_build_classifier_quant in weights.c, consumed by

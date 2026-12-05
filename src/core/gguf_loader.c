@@ -2434,8 +2434,8 @@ static TernaryError load_proj_typed(const GGUFHeader *hdr, GGUFWeightStore *stor
     return tensor_typed(t, d_rows, n_inner, store, out, type_out);
 }
 
-/* The WEIGHT_TYPE_* a GGUF IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S or IQ1_M projection runs as
- * (zero-copy, math/matmul_iq23.h), or -1 for another type. */
+/* The WEIGHT_TYPE_* a GGUF IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S or IQ1_M projection
+ * runs as (zero-copy, math/matmul_iq23.h), or -1 for another type. */
 static int iq23_weight_type(int gguf_type) {
     switch (gguf_type) {
     case GGUF_TYPE_IQ2_XS:  return WEIGHT_TYPE_IQ2XS;
@@ -2443,6 +2443,8 @@ static int iq23_weight_type(int gguf_type) {
     case GGUF_TYPE_IQ3_XXS: return WEIGHT_TYPE_IQ3XXS;
     case GGUF_TYPE_IQ3_S:   return WEIGHT_TYPE_IQ3S;
     case GGUF_TYPE_IQ1_M:   return WEIGHT_TYPE_IQ1M;
+    case GGUF_TYPE_IQ2_XXS: return WEIGHT_TYPE_IQ2XXS;
+    case GGUF_TYPE_IQ1_S:   return WEIGHT_TYPE_IQ1S;
     default:                return -1;
     }
 }

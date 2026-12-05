@@ -577,6 +577,8 @@ static int weight_type_of(int type) {
     case GGUF_TYPE_IQ3_XXS: return WEIGHT_TYPE_IQ3XXS;
     case GGUF_TYPE_IQ3_S: return WEIGHT_TYPE_IQ3S;
     case GGUF_TYPE_IQ1_M: return WEIGHT_TYPE_IQ1M;
+    case GGUF_TYPE_IQ2_XXS: return WEIGHT_TYPE_IQ2XXS;
+    case GGUF_TYPE_IQ1_S: return WEIGHT_TYPE_IQ1S;
     case GGUF_TYPE_IQ4_NL: return WEIGHT_TYPE_IQ4NL;
     case GGUF_TYPE_Q8_0: return WEIGHT_TYPE_Q8_0;
     case GGUF_TYPE_Q5_0: return WEIGHT_TYPE_Q5_0;

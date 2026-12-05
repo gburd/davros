@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-05. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-05: dense IQ2_XXS and IQ1_S on native CPU kernels (wip/w8-cpuk5, ROADMAP 5.15, row 5-136)
+
+- What: WEIGHT_TYPE_IQ2XXS and WEIGHT_TYPE_IQ1S; the loader keeps such projections zero-copy
+  (iq23_weight_type), and they run through parallel_matmul_kq_tokens(), where matmul_iq23.c
+  decodes them into its IqBlock form (dec_iq2xxs, dec_iq1s; IQ1_S folds its delta into the weights as
+  IQ1_M does) for the row dot (tn_dot_iq23_q8k) and the prompt units. The GPUs and OpenVINO
+  convert them to Q8_0 at upload like the other i-quants.
+- Why: review w8-cpuk-4 F4: an IQ1_M file's IQ2_XXS attention outputs were F32 copies (384 MiB
+  on SmolLM2-1.7B), and IQ2_XXS and IQ1_S files were F32 copies throughout.
+- Bits: the dense path's decode and prompt units agree bit for bit (test_kq_matmul); the MoE
+  experts keep matmul_iq2xxs.c's dots (another rounding). IQ1_S's fold is exact (8 isum + qsum
+  stays below 2^24).
+- Measured (c7i, SmolLM2-1.7B i1 files): RssAnon after one answer 982 -> 598 MiB (IQ1_M), 6164
+  -> 598 (IQ1_S, IQ2_XXS). Perplexity on 40k bytes of wikitext-2 against llama.cpp 7d7f028:
+  IQ1_M 112.9 (llama.cpp 116.6), IQ1_S 574.2 (557.7), IQ2_XXS 2.9e10 (3.0e10: the file is
+  degenerate in both).
+
 ### 2026-12-05: an evicted served model's heap goes back to the system (wip/w8-evict-trim, row 3-57)
 
 - What: `served_models_collect` calls glibc's `malloc_trim(0)` after it frees retired models
@@ -21,6 +38,7 @@
   one leaked load fails it (master's +1.18 GB fails it, the fix passes).
 - Not done: the allocator's arena count is left alone (`mallopt(M_ARENA_MAX)` would cost every
   other allocation's contention for this one path).
+
 
 ### 2026-12-05: specialization constants past 8 reach the shader (wip/w8-vk8-spec)
 

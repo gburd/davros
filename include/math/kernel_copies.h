@@ -67,6 +67,7 @@ const char *tn_kernel_copy_name(void);
 #define tn_dot_iq3xxs_q8k TN_KCOPY(tn_dot_iq3xxs_q8k)
 #define tn_dot_iq3s_q8k TN_KCOPY(tn_dot_iq3s_q8k)
 #define tn_dot_iq1m_q8k TN_KCOPY(tn_dot_iq1m_q8k)
+#define tn_dot_iq23_q8k TN_KCOPY(tn_dot_iq23_q8k)
 #define tn_dot_iq23_q8k_scalar TN_KCOPY(tn_dot_iq23_q8k_scalar)
 #define tn_iq23_unit_scratch_bytes TN_KCOPY(tn_iq23_unit_scratch_bytes)
 #define tn_iq23_unit TN_KCOPY(tn_iq23_unit)

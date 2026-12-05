@@ -8,6 +8,7 @@
 #include "test_harness.h"
 #include "math/matmul_kq.h"
 #include "math/matmul_iq23.h"
+#include "math/matmul_iq2xxs.h"
 #include "math/matmul_rvv.h"
 #include "math/cpu_features.h"
 #include "core/f16.h"
@@ -39,6 +40,7 @@ static void make_block(int type, uint8_t *blk, size_t bytes, unsigned long long 
     case GGUF_TYPE_Q3_K: memcpy(blk + 108, &d, 2); break;
     case GGUF_TYPE_IQ4_XS: memcpy(blk, &d, 2); break;
     case GGUF_TYPE_IQ2_XS: case GGUF_TYPE_IQ2_S: case GGUF_TYPE_IQ3_XXS: case GGUF_TYPE_IQ3_S:
+    case GGUF_TYPE_IQ2_XXS: case GGUF_TYPE_IQ1_S:
         memcpy(blk, &d, 2);
         break;
     case GGUF_TYPE_IQ1_M: {   /* d sits in the top nibbles of the four scale u16s */
@@ -63,6 +65,8 @@ static size_t type_bytes(int type) {
     case GGUF_TYPE_IQ3_XXS: return TN_IQ3XXS_BYTES;
     case GGUF_TYPE_IQ3_S: return TN_IQ3S_BYTES;
     case GGUF_TYPE_IQ1_M: return TN_IQ1M_BYTES;
+    case GGUF_TYPE_IQ2_XXS: return TN_IQ2XXS_BYTES;
+    case GGUF_TYPE_IQ1_S: return TN_IQ1S_BYTES;
     default: return TN_Q2K_BYTES;
     }
 }
@@ -77,6 +81,7 @@ static float row_dot(int type, const uint8_t *row, const TnQ8KActBlock *a, int n
     case GGUF_TYPE_IQ3_XXS: return tn_dot_iq3xxs_q8k(row, a, nb);
     case GGUF_TYPE_IQ3_S: return tn_dot_iq3s_q8k(row, a, nb);
     case GGUF_TYPE_IQ1_M: return tn_dot_iq1m_q8k(row, a, nb);
+    case GGUF_TYPE_IQ2_XXS: case GGUF_TYPE_IQ1_S: return tn_dot_iq23_q8k(type, row, a, nb);
     default:             return tn_dot_q2k_row_q8k(row, a, nb);
     }
 }
@@ -91,6 +96,8 @@ static void dequant(int type, float *out, const uint8_t *row, size_t n) {
     case GGUF_TYPE_IQ3_XXS: gguf_dequant_iq3_xxs(out, row, n); break;
     case GGUF_TYPE_IQ3_S: gguf_dequant_iq3_s(out, row, n); break;
     case GGUF_TYPE_IQ1_M: gguf_dequant_iq1_m(out, row, n); break;
+    case GGUF_TYPE_IQ2_XXS: gguf_dequant_iq2_xxs(out, row, n); break;
+    case GGUF_TYPE_IQ1_S: gguf_dequant_iq1_s(out, row, n); break;
     default:             gguf_dequant_q2_k(out, row, n); break;
     }
 }
@@ -131,6 +138,8 @@ static void test_row_dots_match_dequant(void) {
     TEST_ASSERT(check_type(GGUF_TYPE_IQ3_XXS), "IQ3_XXS row dot == dequantize-then-dot");
     TEST_ASSERT(check_type(GGUF_TYPE_IQ3_S), "IQ3_S row dot == dequantize-then-dot");
     TEST_ASSERT(check_type(GGUF_TYPE_IQ1_M), "IQ1_M row dot == dequantize-then-dot");
+    TEST_ASSERT(check_type(GGUF_TYPE_IQ2_XXS), "IQ2_XXS row dot == dequantize-then-dot");
+    TEST_ASSERT(check_type(GGUF_TYPE_IQ1_S), "IQ1_S row dot == dequantize-then-dot");
 }
 
 /* IQ4_XS (2026-12-02): the row dot equals its definition bit for bit, the
@@ -186,7 +195,8 @@ static void test_iq4xs_row_dot_bits(void) {
  * (the same exact integers, the same float steps). */
 static void test_iq23_simd_equals_scalar(void) {
     static const int types[] = { GGUF_TYPE_IQ2_XS, GGUF_TYPE_IQ2_S, GGUF_TYPE_IQ3_XXS,
-                                 GGUF_TYPE_IQ3_S, GGUF_TYPE_IQ1_M };
+                                 GGUF_TYPE_IQ3_S, GGUF_TYPE_IQ1_M, GGUF_TYPE_IQ2_XXS,
+                                 GGUF_TYPE_IQ1_S };
     int ok = 1;
     for (size_t ti = 0; ti < sizeof types / sizeof *types; ti++) {
         unsigned long long r; rng_seed(&r, 313 + (unsigned)ti);
@@ -205,13 +215,14 @@ static void test_iq23_simd_equals_scalar(void) {
             ok = 0;
         }
     }
-    TEST_ASSERT(ok, "IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ1_M SIMD row dot == scalar, bit for bit");
+    TEST_ASSERT(ok, "IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ1_S/IQ1_M SIMD row dot == scalar");
 }
 
 static void test_tokens_equal_row_dot(void) {
     static const int types[] = { GGUF_TYPE_Q5_K, GGUF_TYPE_Q3_K, GGUF_TYPE_Q2_K, GGUF_TYPE_IQ4_XS,
                                  GGUF_TYPE_IQ2_XS, GGUF_TYPE_IQ2_S, GGUF_TYPE_IQ3_XXS,
-                                 GGUF_TYPE_IQ3_S, GGUF_TYPE_IQ1_M };
+                                 GGUF_TYPE_IQ3_S, GGUF_TYPE_IQ1_M, GGUF_TYPE_IQ2_XXS,
+                                 GGUF_TYPE_IQ1_S };
     ThreadPool *tp = threadpool_create(3);
     int ok = 1;
     /* Shapes: one unit with partial tiles; then several units (the IQ types' 16 rows) with

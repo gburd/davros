@@ -15,6 +15,7 @@
 
 #include "math/matmul_iq23.h"
 #include "math/matmul_kq.h"
+#include "math/matmul_iq2xxs.h"
 #include "core/f16.h"
 #include "core/gguf_quant.h"
 #include "core/gguf_reader.h"
@@ -215,6 +216,44 @@ static void dec_iq1m(IqBlock *o, const uint8_t *blk) {
     }
 }
 
+/* IQ2_XXS: IQ2_XS without the scales bytes. Per 32-weight sub-block 8 bytes: 4 indices
+ * into tn_iq2xxs_grid, then a u32 of four 7-bit sign indices and a 4-bit scale on top, one
+ * scale for the whole sub-block. The row constant is IQ2_XS's 1/8. */
+static void dec_iq2xxs(IqBlock *o, const uint8_t *blk) {
+    const uint8_t *qs = blk + 2;
+    o->d = iq_f16(blk);
+    for (int ib = 0; ib < 8; ib++) {
+        const uint8_t *grp = qs + 8 * ib;
+        uint32_t sg;
+        memcpy(&sg, grp + 4, 4);
+        for (int l = 0; l < 4; l++)
+            sub8(o->v + 32 * ib + 8 * l, (const uint8_t *)(tn_iq2xxs_grid + grp[l]),
+                 iq_signs7((sg >> (7 * l)) & 127u));
+        o->ls[2 * ib] = o->ls[2 * ib + 1] = (int16_t)(2 * (sg >> 28) + 1);
+    }
+}
+
+/* IQ1_S: IQ1_M's grid with one scale and one delta sign a 32-weight sub-block (qh: bits
+ * 3l..3l+2 the high index bits of group l, 12-14 the scale, 15 the delta's sign) and a
+ * plain fp16 d. The weights carry the delta as IQ1_M's do (8 g + s, the row constant 1/8),
+ * which is tn_dot_iq1s_q8k's d (isum + qsum / 8) exactly: 8 isum + qsum stays below 2^24. */
+static void dec_iq1s(IqBlock *o, const uint8_t *blk) {
+    const uint8_t *qs = blk + 2;
+    o->d = iq_f16(blk);
+    for (int ib = 0; ib < 8; ib++) {
+        uint16_t qh;
+        memcpy(&qh, blk + 34 + 2 * ib, 2);
+        const int s = qh & 0x8000 ? -1 : 1;
+        for (int l = 0; l < 4; l++) {
+            const unsigned idx = qs[4 * ib + l] | ((((unsigned)qh >> (3 * l)) & 7u) << 8);
+            int8_t g[8], *v = o->v + 32 * ib + 8 * l;
+            memcpy(g, tn_iq1s_grid + idx, 8);
+            for (int j = 0; j < 8; j++) v[j] = (int8_t)(8 * g[j] + s);
+        }
+        o->ls[2 * ib] = o->ls[2 * ib + 1] = (int16_t)(2 * ((qh >> 12) & 7) + 1);
+    }
+}
+
 /* IQ4_XS: 16 bytes of 4-bit indices into kvalues_iq4nl a 32-weight sub-block (element j
  * the low nibble of byte j, j + 16 the high one) and a 6-bit scale minus 32. */
 static void dec_iq4xs(IqBlock *o, const uint8_t *blk) {
@@ -256,6 +295,8 @@ static void decode(int type, IqBlock *o, const uint8_t *blk) {
     case GGUF_TYPE_IQ2_S:   dec_iq2s(o, blk); break;
     case GGUF_TYPE_IQ3_XXS: dec_iq3xxs(o, blk); break;
     case GGUF_TYPE_IQ3_S:   dec_iq3s(o, blk); break;
+    case GGUF_TYPE_IQ2_XXS: dec_iq2xxs(o, blk); break;
+    case GGUF_TYPE_IQ1_S:   dec_iq1s(o, blk); break;
     default:                dec_iq1m(o, blk); break;
     }
 }
@@ -267,6 +308,8 @@ static size_t block_bytes(int type) {
     case GGUF_TYPE_IQ2_S:   return TN_IQ2S_BYTES;
     case GGUF_TYPE_IQ3_XXS: return TN_IQ3XXS_BYTES;
     case GGUF_TYPE_IQ3_S:   return TN_IQ3S_BYTES;
+    case GGUF_TYPE_IQ2_XXS: return TN_IQ2XXS_BYTES;
+    case GGUF_TYPE_IQ1_S:   return TN_IQ1S_BYTES;
     default:                return TN_IQ1M_BYTES;
     }
 }
@@ -324,12 +367,14 @@ static inline float block_step(float sumf, float dw, float da, int32_t isum) {
     return sumf + p;
 }
 
-/* The type's constant, applied once to the row's sum. IQ1_M's 1/8 undoes the 8 g + s of
- * its decoded weights. */
+/* The type's constant, applied once to the row's sum. IQ1_M's and IQ1_S's 1/8 undoes the
+ * 8 g + s of their decoded weights. */
 static inline float row_scale(int type, float sumf) {
     switch (type) {
     case GGUF_TYPE_IQ2_XS:
     case GGUF_TYPE_IQ2_S:
+    case GGUF_TYPE_IQ2_XXS:
+    case GGUF_TYPE_IQ1_S:
     case GGUF_TYPE_IQ1_M: return 0.125f * sumf;
     case GGUF_TYPE_IQ3_XXS: return 0.25f * sumf;
     default: return sumf;
@@ -627,6 +672,9 @@ float tn_dot_iq3s_q8k(const uint8_t *row, const TnQ8KActBlock *a, int nb) {
 }
 float tn_dot_iq1m_q8k(const uint8_t *row, const TnQ8KActBlock *a, int nb) {
     return row_dot(GGUF_TYPE_IQ1_M, row, a, nb, dot32);
+}
+float tn_dot_iq23_q8k(int type, const uint8_t *row, const TnQ8KActBlock *a, int nb) {
+    return row_dot(type, row, a, nb, dot32);
 }
 float tn_dot_iq23_q8k_scalar(int type, const uint8_t *row, const TnQ8KActBlock *a, int nb) {
     return row_dot(type, row, a, nb, dot32_scalar);

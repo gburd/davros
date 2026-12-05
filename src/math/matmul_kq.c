@@ -28,6 +28,7 @@
 
 #include "math/matmul_kq.h"
 #include "math/matmul_iq23.h"
+#include "math/matmul_iq2xxs.h"
 #include "core/f16.h"
 #include "core/gguf_reader.h"
 #include "core/platform.h"
@@ -359,6 +360,7 @@ static float kq_row_dot(int type, const uint8_t *row, const TnQ8KActBlock *at, i
     case GGUF_TYPE_IQ2_S: return tn_dot_iq2s_q8k(row, at, nb);
     case GGUF_TYPE_IQ3_XXS: return tn_dot_iq3xxs_q8k(row, at, nb);
     case GGUF_TYPE_IQ3_S: return tn_dot_iq3s_q8k(row, at, nb);
+    case GGUF_TYPE_IQ2_XXS: case GGUF_TYPE_IQ1_S: return tn_dot_iq23_q8k(type, row, at, nb);
     default: return tn_dot_iq1m_q8k(row, at, nb);
     }
 }
@@ -393,7 +395,8 @@ static void kq_iq_unit_task(void *arg, int thread_id, int start, int end) {
 
 static int kq_is_iq(int type) {
     return type == GGUF_TYPE_IQ4_XS || type == GGUF_TYPE_IQ2_XS || type == GGUF_TYPE_IQ2_S ||
-           type == GGUF_TYPE_IQ3_XXS || type == GGUF_TYPE_IQ3_S || type == GGUF_TYPE_IQ1_M;
+           type == GGUF_TYPE_IQ3_XXS || type == GGUF_TYPE_IQ3_S || type == GGUF_TYPE_IQ1_M ||
+           type == GGUF_TYPE_IQ2_XXS || type == GGUF_TYPE_IQ1_S;
 }
 
 /* The tokens quantized to Q8K, and the IQ units' scratch, per dispatching thread. */
@@ -429,6 +432,8 @@ int parallel_matmul_kq_tokens(float *out, const float *x, const uint8_t *w, int 
     case GGUF_TYPE_IQ3_XXS: blk = TN_IQ3XXS_BYTES; break;
     case GGUF_TYPE_IQ3_S: blk = TN_IQ3S_BYTES; break;
     case GGUF_TYPE_IQ1_M: blk = TN_IQ1M_BYTES; break;
+    case GGUF_TYPE_IQ2_XXS: blk = TN_IQ2XXS_BYTES; break;
+    case GGUF_TYPE_IQ1_S: blk = TN_IQ1S_BYTES; break;
     default: return -1;
     }
     if (n <= 0 || n % 256 != 0 || d <= 0 || n_tokens <= 0) return -1;

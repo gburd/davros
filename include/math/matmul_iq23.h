@@ -47,13 +47,19 @@ float tn_dot_iq1m_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_blocks);
 size_t tn_iq23_unit_scratch_bytes(int n_blocks);
 
 /* nr <= TN_IQ23_UNIT_ROWS rows (row r at w + r * row_bytes) of a matmul_kq type this file
- * decodes (the five above and IQ4_XS) against nt tokens (token t's n_blocks blocks at
- * acts + t * n_blocks): out[t * out_stride + r]. The rows are decoded once into scratch
- * (tn_iq23_unit_scratch_bytes), then dotted with every token in register tiles. Every
- * result has the bits of the type's row dot. */
+ * decodes (the five above, IQ2_XXS, IQ1_S and IQ4_XS) against nt tokens (token t's
+ * n_blocks blocks at acts + t * n_blocks): out[t * out_stride + r]. The rows are decoded
+ * once into scratch (tn_iq23_unit_scratch_bytes), then dotted with every token in register
+ * tiles. Every result has the bits of the type's row dot. */
 void tn_iq23_unit(int gguf_type, const uint8_t *w, size_t row_bytes, int nr,
                   const TnQ8KActBlock *acts, int n_blocks, int nt, float *out,
                   size_t out_stride, void *scratch);
+
+/* The row dot of any type tn_iq23_unit decodes, IQ2_XXS and IQ1_S included (row 5-136: the
+ * dense projections of those two). NB: matmul_iq2xxs.h's tn_dot_iq2xxs_q8k and
+ * tn_dot_iq1s_q8k, which the MoE experts run, round differently; a dense projection takes
+ * this one, so its decode and its prompt units agree bit for bit. */
+float tn_dot_iq23_q8k(int gguf_type, const uint8_t *row, const TnQ8KActBlock *a, int n_blocks);
 
 /* The same dots on the plain C path (tests compare the SIMD paths with these). */
 float tn_dot_iq23_q8k_scalar(int gguf_type, const uint8_t *row, const TnQ8KActBlock *a,

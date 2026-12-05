@@ -159,6 +159,11 @@ void tn_iq23_unit(int type, const uint8_t *w, size_t row_bytes, int nr, const Tn
     KCOPY_PICK(tn_iq23_unit)(type, w, row_bytes, nr, acts, nb, nt, out, out_stride, scratch);
 }
 
+KCOPY_DECL(tn_dot_iq23_q8k);
+float tn_dot_iq23_q8k(int type, const uint8_t *row, const TnQ8KActBlock *a, int nb) {
+    return KCOPY_PICK(tn_dot_iq23_q8k)(type, row, a, nb);
+}
+
 KCOPY_DECL(tn_dot_iq23_q8k_scalar);
 float tn_dot_iq23_q8k_scalar(int type, const uint8_t *row, const TnQ8KActBlock *a, int nb) {
     return KCOPY_PICK(tn_dot_iq23_q8k_scalar)(type, row, a, nb);
