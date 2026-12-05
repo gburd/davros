@@ -598,6 +598,7 @@ static int enc_on_cpu(const EncRun *run, EncScratch *s, int dim, int head, int n
     *e = enc_dev_layers(run, s, head, 0, nl);
     if (*e != TN_ERR_UNSUPPORTED) { free(keep); return 0; }
     fprintf(stderr, "[encoder] %d rows: the device failed, running them on the CPU\n", s->n);
+    if (run->dev_failed) (*run->dev_failed)++;
     memcpy(s->x, keep, bytes);
     free(keep);
     *e = TN_OK;

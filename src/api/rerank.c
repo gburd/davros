@@ -370,7 +370,7 @@ void api_rerank_run(EngineJob *job, ApiContext *ctx) {
     }
     const EncoderWeights *ew = ctx->weights->enc;
     const int n_out = ew->rank->n_out;
-    const EncRun run = { ctx->tp, rr_aborted, job, &ctx->enc_dev };
+    const EncRun run = { ctx->tp, rr_aborted, job, &ctx->enc_dev, NULL };
     EncSeq seqs[RR_BATCH_SEQS];
     float *o = (float *)malloc((size_t)RR_BATCH_SEQS * (size_t)n_out * sizeof(float));
     engine_job_limit_run(job, rj->step_timeout_s);
@@ -419,7 +419,7 @@ void api_rerank_run_group(EngineJob *const *jobs, int n, ApiContext *ctx) {
         for (int j = 0; j < rj->n; j++) all[k++] = &rj->d[j];
     }
     RrGroup g = { jobs, n };
-    const EncRun run = { ctx->tp, rr_group_aborted, &g, &ctx->enc_dev };
+    const EncRun run = { ctx->tp, rr_group_aborted, &g, &ctx->enc_dev, NULL };
     EncSeq seqs[RR_BATCH_SEQS];
     for (int i = 0; i < total && err == TN_OK;) {
         if (rr_group_aborted(&g)) { err = TN_ERR_INVALID_ARGS; break; }

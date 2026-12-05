@@ -83,6 +83,10 @@ typedef struct {
 
 /* gpu_attention: --gpu-attention ("head", "gqa" or NULL), in the key. */
 uint64_t placement_split_key(const PlacementKey *k, const char *gpu_attention);
+/* An encoder's device-or-CPU decision (row 5-90), kept as a
+ * PlacementEntry (placement_cache_load and _save) under its own key: the
+ * PlacementKey's with "encoder". */
+uint64_t placement_enc_key(const PlacementKey *k);
 /* 1 with *e filled when dir holds a well-formed split for key (gpu_layers
  * in 1..n_layers - 1, pipe_min in 0..PLACEMENT_SPLIT_PIPE_MAX), else 0.
  * pipe_min may exceed --parallel: plan_pipeline probes up to 16 rows. */

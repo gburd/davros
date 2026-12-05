@@ -194,7 +194,7 @@ static void one_model(const DvBackendOps *ops, DvDevice *dv, const char *path, T
     const double tol = all_f32(ew) ? ENC_TOL_F32 : ENC_TOL_F16;
     const double score_tol = all_f32(ew) ? 2e-3 : 1e-1;
     const EncDevice dev = { ops, ge };
-    const EncRun cpu = { tp, NULL, NULL, NULL }, gpu = { tp, NULL, NULL, &dev };
+    const EncRun cpu = { tp, NULL, NULL, NULL, NULL }, gpu = { tp, NULL, NULL, &dev, NULL };
     const int dim = ew->dim, max_n = ew->rope ? 600 : (ew->n_pos < 600 ? ew->n_pos : 600);
     int *ids = (int *)malloc((size_t)max_n * 3 * sizeof(int));
     float *a = (float *)malloc((size_t)dim * 3 * sizeof(float)), *b = (float *)malloc((size_t)dim * 3 * sizeof(float));

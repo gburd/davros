@@ -59,6 +59,8 @@ uint64_t placement_split_key(const PlacementKey *k, const char *gpu_attention) {
     return key_hash(k, tag);
 }
 
+uint64_t placement_enc_key(const PlacementKey *k) { return key_hash(k, "encoder"); }
+
 int placement_cache_dir(char *buf, size_t cap) {
     const char *d;
     int w;

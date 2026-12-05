@@ -398,14 +398,27 @@ if [ -n "$LVP" ]; then
     else
         fail "auto with llvmpipe: devices $mode, $(grep '^\[placement\] auto: at' "$TMP/server.log")"
     fi
-    start_server --device "vulkan:$LVP" --parallel 4 --gpu-layers all || exit 1
+    mkdir -p "$TMP/gcache"
+    DAVROS_CACHE_DIR="$TMP/gcache" start_server --device "vulkan:$LVP" --parallel 4 \
+        --gpu-layers all || exit 1
     devs=$(curl -s "http://127.0.0.1:$PORT/v1/config" |
            python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["placement"]["devices"])')
+    # The startup probe ran GPU steps; before any request /metrics shows none of them (row
+    # 5-138, review w8-place-4: 11 submits and 0.48 s on a UHD 630 before the fix). The value
+    # is the last field: the series' name label has spaces.
+    idle=$(curl -s --max-time 10 "http://127.0.0.1:$PORT/metrics" | awk '
+        /^davros_gpu_submits_total/ { s += $NF } /^davros_gpu_busy_seconds_total/ { b += $NF }
+        END { print s + 0, b + 0 }')
     stop_server
     case "$devs" in
         *gpu0*) pass "auto, --gpu-layers all on llvmpipe: the GPU keeps the model ($devs)" ;;
         *) fail "auto, --gpu-layers all on llvmpipe: devices $devs" ;;
     esac
+    if grep -q '^\[placement\] auto: round 1' "$TMP/server.log" && [ "$idle" = "0 0" ]; then
+        pass "auto probed, then /metrics before a request: no GPU submits or GPU time"
+    else
+        fail "auto, /metrics before any request (submits, GPU s): '$idle'"
+    fi
     # The same with 1.5 GB of RAM free (DAVROS_TEST_FREE_RAM): llvmpipe's
     # part (its memory is host RAM: 1.15 GB of F32 weights and KV) fits,
     # and the CPU's copy's KV for 4 requests does not fit what is left, so

@@ -302,7 +302,7 @@ void metrics_mirror(MetricsState *m, MetricsMirror id, const char *const *labels
     if (c && k < METRICS_MIRROR_SERIES) {
         const long long last = m->mirror_seen[id][k].c ? m->mirror_seen[id][k].last : 0;
         const long long gained = total >= last ? total - last : total;
-        if (gained > 0) xtc_counter_add(c, gained);
+        if (gained > 0 && !m->mirror_seed) xtc_counter_add(c, gained);
         m->mirror_seen[id][k].c = c;
         m->mirror_seen[id][k].last = total;
     }

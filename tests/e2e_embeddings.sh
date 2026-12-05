@@ -16,7 +16,8 @@
 #     llama.cpp's, whose CPU GELU goes through F16 (2026-11-25;
 #     tests/assets/encoder_ref/embed_bge_small.json).
 # E2E_DEVICE (e.g. vulkan): the embedding model's servers run with
-# --device $E2E_DEVICE and must say the encoder is on the device; the
+# --device $E2E_DEVICE --placement single (auto would pick the CPU where it
+# is faster) and must say the encoder is on the device; the
 # vectors check against `davros --embed`, which runs on the CPU, so it
 # compares the device with the CPU (within 1e-4 per value), and
 # davros_gpu_submits_total (--metrics) must grow across the batch request,
@@ -35,14 +36,14 @@ cleanup() { [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; find "$TM
 trap cleanup EXIT
 
 # start <model> [flags...]: the embedding model runs with --device
-# $E2E_DEVICE (when set), the chat model on the CPU.
+# $E2E_DEVICE --placement single (when set), the chat model on the CPU.
 start() {
     PORT=${E2E_PORT:-$((24000 + RANDOM % 10000))}
     local m=$1 dev=
     shift
     [ "$m" = "${DAVROS_EMBED_MODEL:-}" ] && dev=${E2E_DEVICE:-}
     $BIN --model "$m" --port "$PORT" --server --web-ui off --no-update-check \
-        ${dev:+--device "$dev"} "$@" > "$TMP/server.log" 2>&1 &
+        ${dev:+--device "$dev" --placement single} "$@" > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
         if curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null; then
@@ -188,6 +189,32 @@ PY
             || fail "encoder: embeddings after 501"
     fi
     stop
+fi
+# --placement auto (the default) with E2E_DEVICE: the encoder goes where the probe sends
+# it, the device or the CPU, and /v1/config's placement says which; a private cache keeps
+# the user's decisions out of it.
+if [ -n "${E2E_DEVICE:-}" ] && [ -n "${DAVROS_EMBED_MODEL:-}" ] &&
+    [ -f "$DAVROS_EMBED_MODEL" ]; then
+    PORT=${E2E_PORT:-$((24000 + RANDOM % 10000))}
+    mkdir -p "$TMP/acache"
+    DAVROS_CACHE_DIR="$TMP/acache" $BIN --model "$DAVROS_EMBED_MODEL" --port "$PORT" --server \
+        --web-ui off --no-update-check --device "$E2E_DEVICE" > "$TMP/server.log" 2>&1 &
+    SERVER_PID=$!
+    for _ in $(seq 1 600); do
+        curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
+        kill -0 "$SERVER_PID" 2>/dev/null || break
+        sleep 0.5
+    done
+    where=$(curl -s --max-time 10 "http://127.0.0.1:$PORT/v1/config" | "$PY" -c 'import json,sys
+print(json.load(sys.stdin)["features"]["placement"]["devices"][0])' 2>/dev/null)
+    on_dev=$(grep -c "encoder on the device" "$TMP/server.log")
+    stop
+    if { [ "$where" = gpu0 ] && [ "$on_dev" = 1 ]; } ||
+        { [ "$where" = cpu0 ] && [ "$on_dev" = 0 ]; }; then
+        pass "auto with $E2E_DEVICE: the encoder on $where, as /v1/config reports"
+    else
+        fail "auto with $E2E_DEVICE: /v1/config '$where', $on_dev 'encoder on the device' lines"
+    fi
 fi
 echo "=== $n_pass passed, $n_fail failed ==="
 [ "$n_fail" -eq 0 ]

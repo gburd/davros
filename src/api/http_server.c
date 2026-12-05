@@ -5652,6 +5652,15 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
         pe = start_devices(ctx) != 0 ? TN_ERR_THREAD_CREATE : start_engines(ctx);
         if (pe == TN_OK) kv_events_setup(ctx);
     }
+    if (pe == TN_OK) {
+        /* The startup probes (placement, the MoE split's groups, an
+         * encoder's rounds) ran on the GPU and the SIMD pools: each
+         * mirrored series starts from their totals, so /metrics counts
+         * serving alone (review w8-place-4, F2). */
+        ctx->metrics.mirror_seed = 1;
+        devices_metrics_mirror(ctx);
+        ctx->metrics.mirror_seed = 0;
+    }
     if (pe != TN_OK) {
         stop_devices(ctx);
         tls_ctx_free(ctx);

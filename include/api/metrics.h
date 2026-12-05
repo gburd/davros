@@ -78,6 +78,10 @@ typedef struct {
     xtc_metric_family_t *mirror_fam[MX_N];
     xtc_counter_t        *mirror_ctr[MX_N];
     struct { xtc_counter_t *c; long long last; } mirror_seen[MX_N][METRICS_MIRROR_SERIES];
+    /* Set while the server seeds the mirrors before it serves: a call
+     * records the owner's total as its series' start and counts none of
+     * it (startup probes stay out of the serving counters). */
+    int mirror_seed;
 } MetricsState;
 
 /* One finished generation, as the request proc saw it (seconds, tokens). */

@@ -177,6 +177,9 @@ void print_usage(const char *prog_name) {
     printf("                      (each device holds the whole model and serves its own\n");
     printf("                      requests), layers (the split as a pipeline: two groups\n");
     printf("                      of requests, one per device with a --device list).\n");
+    printf("                      An encoder model under auto runs on the CPU when its\n");
+    printf("                      largest pass does not fit the GPU, the CPU is faster, or\n");
+    printf("                      the GPU fails the probe's pass.\n");
     printf("                      auto's choice (and its layer split for a model that does\n");
     printf("                      not fit) is cached per model, host and --parallel\n");
     printf("                      ($XDG_CACHE_HOME/davros/placement); probe rounds past the\n");

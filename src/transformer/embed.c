@@ -103,7 +103,7 @@ TernaryError embed_rank_decoder(const Config *cfg, const TransformerWeights *w, 
 }
 
 void embed_rank_finish(const TransformerWeights *w, const float *x, float *out, ThreadPool *tp) {
-    const EncRun run = { tp, NULL, NULL, NULL };
+    const EncRun run = { tp, NULL, NULL, NULL, NULL };
     rank_head_out(w->rank, x, 1, out, &run);
 }
 
@@ -127,7 +127,7 @@ TernaryError embed_ids_batch(const Config *cfg, const TransformerWeights *w, con
     }
     /* Encoders: the inputs from i whose rows fit one pass (always one)
      * share it, as /v1/rerank's pairs do. */
-    const EncRun run = { tp, aborted, abort_arg, dev };
+    const EncRun run = { tp, aborted, abort_arg, dev, NULL };
     EncSeq seqs[EMBED_BATCH_SEQS];
     for (int i = 0; i < n_in && e == TN_OK;) {
         if (aborted && aborted(abort_arg)) return TN_ERR_INVALID_ARGS;
@@ -155,7 +155,7 @@ TernaryError embed_ids(const Config *cfg, const TransformerWeights *w, const MoE
                        RunState *s, const int *ids, int n, float *out, ThreadPool *tp,
                        EmbedAbortFn aborted, void *abort_arg) {
     if (!embed_supported(cfg, w) || !ids || n <= 0 || !out) return TN_ERR_INVALID_ARGS;
-    const EncRun run = { tp, aborted, abort_arg, NULL };
+    const EncRun run = { tp, aborted, abort_arg, NULL, NULL };
     TernaryError e = cfg->is_encoder ? encoder_embed(w->enc, ids, n, cfg->pooling, out, &run)
                                      : embed_decoder(cfg, w, mc, s, ids, n, cfg->pooling, out, tp,
                                                      aborted, abort_arg);

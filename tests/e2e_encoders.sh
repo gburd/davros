@@ -74,14 +74,15 @@ if [ -z "$ALL_MODELS" ]; then
     exit 1
 fi
 
-# start <model> [flags...]: with --device $E2E_DEVICE when set (CPU_ONLY=1: never).
+# start <model> [flags...]: with --device $E2E_DEVICE when set (CPU_ONLY=1: never), and
+# --placement single there, so the encoder is on the device whatever auto would pick.
 start() {
     PORT=${E2E_PORT:-$((24000 + RANDOM % 10000))}
     local m=$1 dev=${E2E_DEVICE:-}
     shift
     [ "${CPU_ONLY:-0}" = 1 ] && dev=
     $BIN --model "$m" --port "$PORT" --server --web-ui off --no-update-check \
-        ${dev:+--device "$dev"} "$@" > "$TMP/server.log" 2>&1 &
+        ${dev:+--device "$dev" --placement single} "$@" > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
         if curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null; then
@@ -949,6 +950,128 @@ if [ -n "${E2E_DEVICE:-}" ]; then
         case "$r" in ok*) pass "$kind ${m##*/}: $E2E_DEVICE equals the CPU (max diff ${r#ok })" ;;
                      *) fail "$kind ${m##*/}: $E2E_DEVICE against the CPU ($r)" ;; esac
     done
+fi
+
+# --placement auto for an encoder (row 5-90): with E2E_DEVICE, auto (no --placement) probes
+# the device against the CPU once and a second start reads the decision from the placement
+# cache; on a device whose memory is host RAM, 100 MB of RAM free (DAVROS_TEST_FREE_RAM) leaves
+# no room for the weights and a 4096-row pass, so the encoder runs on the CPU; llvmpipe (much
+# slower than the CPU) loses the probe. Each start answers /v1/embeddings.
+# auto_start <model> [flags...]: start without --placement single; $where gets the device
+# the encoder runs on (cpu0 or gpu0), $idle the GPU submits, GPU busy seconds and SIMD pool
+# dispatches /metrics shows before the first request (review w8-place-4, F2: the probe's
+# passes are not serving).
+auto_start() {
+    PORT=${E2E_PORT:-$((24000 + RANDOM % 10000))}
+    local m=$1 n url
+    shift
+    $BIN --model "$m" --port "$PORT" --server --web-ui off --no-update-check --metrics "$@" \
+        > "$TMP/server.log" 2>&1 &
+    SERVER_PID=$!
+    url="http://127.0.0.1:$PORT"
+    for _ in $(seq 1 600); do
+        if curl -s --max-time 2 -o /dev/null "$url/health" 2>/dev/null; then
+            # The value is the last field: the GPU series' name label has spaces.
+            idle=$(curl -s --max-time 10 "$url/metrics" | awk '
+                /^davros_gpu_submits_total/ { s += $NF }
+                /^davros_gpu_busy_seconds_total/ { b += $NF }
+                /^davros_simd_pool_dispatches_total / { d += $NF }
+                END { print s + 0, b + 0, d + 0 }')
+            where=$(curl -s --max-time 10 "$url/v1/config" | "$PY" -c 'import json,sys
+print(json.load(sys.stdin)["features"]["placement"]["devices"][0])')
+            n=$(curl -s --max-time 120 "$url/v1/embeddings" -H 'Content-Type: application/json' \
+                -d '{"input": ["a short test", "another"]}' |
+                "$PY" -c 'import json,sys; print(len(json.load(sys.stdin)["data"]))' 2>/dev/null)
+            [ "$n" = 2 ] && return 0
+            echo "  (the server's /v1/embeddings gave ${n:-nothing})"
+            return 1
+        fi
+        kill -0 "$SERVER_PID" 2>/dev/null || break
+        sleep 0.5
+    done
+    stop
+    return 1
+}
+# logs <pattern>: the count of server.log lines matching the grep pattern.
+logs() { grep -c -- "$1" "$TMP/server.log"; }
+if [ -n "${E2E_DEVICE:-}" ] && have "${DAVROS_MODERNBERT_EMBED:-}"; then
+    m=$DAVROS_MODERNBERT_EMBED
+    P='^\[placement\] auto: encoder'
+    mkdir -p "$TMP/ecache"
+    # A long budget for the extra rounds: on a loaded host (arnold at load 20 to 31) they pass
+    # the 10 s default, and the tentative decision is rightly left uncached (review
+    # w8-place-4b, R5).
+    DAVROS_PLACEMENT_BUDGET_S=600 DAVROS_CACHE_DIR="$TMP/ecache" \
+        auto_start "$m" --device "$E2E_DEVICE" || fail "auto: server starts"
+    first=$where
+    probe_idle=$idle
+    stop
+    if [ "$(logs "$P round 3: ")" = 1 ] && [ "$(logs "$P: the CPU alone .*taken$")" = 1 ] &&
+       [ -n "$(ls -A "$TMP/ecache/placement" 2>/dev/null)" ]; then
+        pass "auto, encoder on $E2E_DEVICE: probed and cached ($first)"
+    else
+        fail "auto, encoder on $E2E_DEVICE: $(logs "$P") probe lines"
+    fi
+    if [ "$probe_idle" = "0 0 0" ]; then
+        pass "auto, encoder: /metrics before a request: no GPU submits, GPU time or dispatches"
+    else
+        fail "auto, encoder: /metrics before any request (submits, GPU s, dispatches): $probe_idle"
+    fi
+    DAVROS_PLACEMENT_BUDGET_S=600 DAVROS_CACHE_DIR="$TMP/ecache" \
+        auto_start "$m" --device "$E2E_DEVICE" || fail "auto: server restarts"
+    stop
+    if [ "$(logs "$P decision from the cache")" = 1 ] && [ "$(logs "$P round")" = 0 ] &&
+       [ "$where" = "$first" ]; then
+        pass "auto, encoder: the second start reads the cache ($where)"
+    else
+        fail "auto, encoder second start: $where (first $first), $(logs "$P round") rounds"
+    fi
+    # A device that fails the probe's pass (DAVROS_TEST_ENC_OOM: its scratch never fits, and
+    # the CPU runs the pass) loses, and nothing is cached: a failure is not a speed (review
+    # w8-place-4, F3).
+    mkdir -p "$TMP/ocache"
+    DAVROS_TEST_ENC_OOM=1 DAVROS_CACHE_DIR="$TMP/ocache" auto_start "$m" --device "$E2E_DEVICE" ||
+        fail "auto, a failing device: server starts"
+    stop
+    if [ "$where" = cpu0 ] && [ "$(logs 'failed the encoder probe')" = 1 ] &&
+       [ -z "$(ls -A "$TMP/ocache/placement" 2>/dev/null)" ]; then
+        pass "auto, a device that fails the probe's pass: the CPU, not cached"
+    else
+        ncached=$(ls "$TMP/ocache/placement" 2>/dev/null | wc -l)
+        fail "auto, failing device: $where, $ncached cached"
+    fi
+    "$BIN" --list-devices > "$TMP/devices.txt" 2>&1
+    LVP=$(sed -n 's/^\([0-9]*\): llvmpipe.*/\1/p' "$TMP/devices.txt" | head -1)
+    case "$E2E_DEVICE" in vulkan*) ;; *) LVP= ;; esac
+    if [ -n "$LVP" ]; then
+        DAVROS_TEST_FREE_RAM=100000000 auto_start "$m" --device "vulkan:$LVP" ||
+            fail "auto, 100 MB free: server starts"
+        stop
+        room='^\[placement\] auto: the encoder and a .*-row pass need'
+        if [ "$where" = cpu0 ] && [ "$(logs "$room")" = 1 ] && [ "$(logs "$P round")" = 0 ]; then
+            pass "auto, encoder with 100 MB of RAM free on llvmpipe: no room, the CPU"
+        else
+            fail "auto, encoder with 100 MB free: $where, $(logs 'row pass need') room lines"
+        fi
+        DAVROS_CACHE_DIR="$TMP/lcache" auto_start "$m" --device "vulkan:$LVP" ||
+            fail "auto, llvmpipe: server starts"
+        stop
+        if [ "$where" = cpu0 ] && [ "$(logs "$P: the CPU alone .*: taken$")" = 1 ]; then
+            pass "auto, encoder on llvmpipe (slower than the CPU): the CPU"
+        else
+            fail "auto, encoder on llvmpipe: $where, $(grep "$P tokens" "$TMP/server.log")"
+        fi
+        DAVROS_TEST_FREE_RAM=100000000 auto_start "$m" --device "vulkan:$LVP" --placement single ||
+            fail "single, llvmpipe: server starts"
+        stop
+        if [ "$where" = gpu0 ]; then
+            pass "--placement single: the encoder stays on llvmpipe"
+        else
+            fail "--placement single on llvmpipe: $where"
+        fi
+    else
+        echo "  (llvmpipe not listed: the encoder's room and slow-device checks skipped)"
+    fi
 fi
 echo "=== $n_pass passed, $n_fail failed ==="
 [ "$n_fail" -eq 0 ]

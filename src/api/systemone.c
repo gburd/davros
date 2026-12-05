@@ -569,7 +569,7 @@ static int so_aborted(void *job) { return engine_job_should_stop((EngineJob *)jo
 void api_systemone_run(EngineJob *job, ApiContext *ctx) {
     SystemOneJob *sj = (SystemOneJob *)job;
     EncDecideSeq seqs[ENC_MAX_SEQS];
-    const EncRun run = { ctx->tp, so_aborted, job, &ctx->enc_dev };
+    const EncRun run = { ctx->tp, so_aborted, job, &ctx->enc_dev, NULL };
     engine_job_limit_run(job, sj->step_timeout_s);
     sj->err = TN_OK;
     for (int i = 0; i < sj->n && sj->err == TN_OK;) {
@@ -613,7 +613,7 @@ void api_systemone_run_group(EngineJob *const *jobs, int n, ApiContext *ctx) {
         for (int j = 0; j < sj->n; j++) all[k++] = &sj->q[j];
     }
     SoGroup g = { jobs, n };
-    const EncRun run = { ctx->tp, so_group_aborted, &g, &ctx->enc_dev };
+    const EncRun run = { ctx->tp, so_group_aborted, &g, &ctx->enc_dev, NULL };
     EncDecideSeq seqs[ENC_MAX_SEQS];
     for (int i = 0; i < total && err == TN_OK;) {
         if (so_group_aborted(&g)) { err = TN_ERR_INVALID_ARGS; break; }

@@ -1020,12 +1020,185 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     return 0;
 }
 
+/* The rows of the largest encoder pass a request makes: the batchers cut
+ * passes at 4096 rows (embed.c, rerank.c, systemone.c), and one input
+ * reaches the context (bert's n_pos; RoPE encoders' seq_len). */
+#define ENC_PASS_ROWS_MAX 4096
+
+/* The probe's pass: ENC_PROBE_SEQS inputs of ENC_PROBE_LEN tokens (a short
+ * /v1/embeddings batch; a 64-input batch takes ModernBERT-base about 10 s
+ * on a laptop CPU, too long for every start). */
+#define ENC_PROBE_SEQS 4
+#define ENC_PROBE_LEN  128
+
+/* One timed probe pass of the encoder on dev (NULL: the CPU): seconds; -1
+ * when the pass failed, -2 when the device failed it and the CPU ran it
+ * (encoder.c's fallback: the pass timed the CPU, not the device). */
+static double enc_probe_pass(const EncoderWeights *ew, const EncDevice *dev, ThreadPool *tp,
+                             const int *ids, int len) {
+    EncSeq seqs[ENC_PROBE_SEQS];
+    for (int q = 0; q < ENC_PROBE_SEQS; q++) seqs[q] = (EncSeq){ ids + (size_t)q * len, len };
+    float *out = (float *)malloc((size_t)ENC_PROBE_SEQS * ew->dim * sizeof(float));
+    if (!out) return -1;
+    int fell = 0;
+    const EncRun run = { tp, NULL, NULL, dev, &fell };
+    double t0 = secs_now();
+    TernaryError err = encoder_embed_seqs(ew, seqs, ENC_PROBE_SEQS, ENC_POOL_MEAN, out, &run);
+    double t = secs_now() - t0;
+    free(out);
+    return err != TN_OK ? -1 : fell ? -2 : t;
+}
+
+/* The placement cache's key for an encoder's decision: fit_key's fields,
+ * with the probe pass's tokens as its rows. */
+static uint64_t enc_key(const DvBackendOps *ops, DvDevice *d, const DeviceSetupOptions *o) {
+    char cpu[256], model[128], driver[512];
+    tn_bw_cache_cpu_model(model, sizeof(model));
+    snprintf(cpu, sizeof(cpu), "%s|%s", model, tn_simd_backend_name());
+    dv_device_driver(ops, d, driver, sizeof(driver));
+    PlacementKey k = { o->model_id, cpu, ops->device_name(d), driver, ops->name, o->threads, 1,
+                       ENC_PROBE_SEQS * ENC_PROBE_LEN, GPU_LAYERS_UNSET };
+    return placement_enc_key(&k);
+}
+
+/* The probe of an encoder on the device against the CPU: one warm-up
+ * pass each (the device's scratch, the CPU's thread buffers), then rounds
+ * of one pass each, decided by placement_pick_stable at one request. A
+ * pass's seconds per token is its cost line's fixed term, so the rates
+ * (c->tps) are tokens a second. Extra rounds stop at the probe budget as
+ * the decoder's do (*cut 1: a tentative decision, not cached). Returns 0
+ * with *c filled, 1 when the device failed a pass and the CPU ran it (the
+ * device cannot run the probe's pass: no rate to compare), or -1 when a
+ * pass failed. */
+static int enc_probe(const EncDevice *dev, const EncoderWeights *ew, ThreadPool *tp,
+                     PlacementChoice *c, int *cut) {
+    const int len = ew->rope || ew->n_pos >= ENC_PROBE_LEN ? ENC_PROBE_LEN : ew->n_pos;
+    int *ids = (int *)malloc((size_t)ENC_PROBE_SEQS * len * sizeof(int));
+    if (!ids) return -1;
+    const int tokens = ENC_PROBE_SEQS * len;
+    for (int i = 0; i < tokens; i++) ids[i] = (int)((7u + 31u * (unsigned)i) % (unsigned)ew->vocab);
+    PlacementFit f[PLACEMENT_PROBE_MAX];
+    int n = 0;
+    double w0 = enc_probe_pass(ew, dev, tp, ids, len);
+    int failed = 0;
+    if (w0 == -2) failed = 1;
+    else if (w0 < 0 || enc_probe_pass(ew, NULL, tp, ids, len) < 0) failed = -1;
+    double extra_from = 0;
+    *cut = 0;
+    while (!failed && n < PLACEMENT_PROBE_MAX) {
+        double g = enc_probe_pass(ew, dev, tp, ids, len);
+        double k = g == -2 ? 0 : enc_probe_pass(ew, NULL, tp, ids, len);
+        if (g <= 0 || k <= 0) {
+            failed = g == -2 ? 1 : -1;
+            break;
+        }
+        PlacementFit r = { 1, 1, { 0, g / tokens }, { 0, k / tokens }, 1.0, 1.0, 1 };
+        f[n++] = r;
+        printf("[placement] auto: encoder round %d: a pass of %d x %d tokens: device %.1f ms, CPU "
+               "%.1f ms\n", n, ENC_PROBE_SEQS, len, g * 1e3, k * 1e3);
+        if (n < PLACEMENT_PROBE_ROUNDS) continue;
+        if (n == PLACEMENT_PROBE_ROUNDS) extra_from = secs_now();
+        (void)placement_pick_stable(f, n, PLACEMENT_DATA_MARGIN, c);
+        int next = placement_probe_next(n, c, secs_now() - extra_from, probe_budget());
+        *cut = next == PLACEMENT_PROBE_CUT;
+        if (next != PLACEMENT_PROBE_MORE) break;
+    }
+    free(ids);
+    return failed;
+}
+
+/* --placement auto for an encoder on (ops, d) as e: PLACEMENT_GPU to keep
+ * it there, PLACEMENT_CPU to run it on the CPU (logged). An explicit
+ * --gpu-layers keeps the device, as for a decoder (with a warning when the
+ * largest pass does not fit: such a pass falls back to the CPU). Else the
+ * CPU when the weights and the scratch of the largest pass
+ * (enc_scratch_bytes) do not fit 85% of room (device_room before the
+ * weights went up); then the faster of the two by the decoder's rule (the
+ * CPU only past PLACEMENT_DATA_MARGIN and the noise floor), cached in the
+ * placement cache. A device that fails a probe pass (the CPU ran it) runs
+ * the encoder on the CPU, and that is not cached: a failure is not a
+ * speed. A module without enc_scratch_bytes (an older ABI) skips the room
+ * check. */
+static int enc_place(ApiContext *ctx, const DvBackendOps *ops, DvDevice *d, DvEnc *e, size_t room,
+                     const Config *cfg, const EncoderWeights *ew, ThreadPool *tp,
+                     const DeviceSetupOptions *o) {
+    /* Step 1: the room for the largest pass. */
+    const char *name = ops->device_name(d);
+    const int asked = o->gpu_layers != GPU_LAYERS_UNSET;
+    if (dv_op_has(ops, enc_scratch_bytes)) {
+        int rows = cfg->seq_len > ENC_PASS_ROWS_MAX ? cfg->seq_len : ENC_PASS_ROWS_MAX;
+        double need = (double)ops->enc_memory(e) + (double)ops->enc_scratch_bytes(e, rows);
+        if (need > (double)room * 0.85 && asked) {
+            fprintf(stderr, "Warning: [placement] the encoder and a %d-row pass need %.2f GB, %s "
+                    "has %.2f GB: --gpu-layers keeps it there, and a pass that does not fit "
+                    "runs on the CPU\n", rows, need / 1e9, name, (double)room * 0.85 / 1e9);
+        } else if (need > (double)room * 0.85) {
+            printf("[placement] auto: the encoder and a %d-row pass need %.2f GB, %s has %.2f GB: "
+                   "the encoder runs on the CPU (--placement single keeps it there)\n", rows,
+                   need / 1e9, name, (double)room * 0.85 / 1e9);
+            return PLACEMENT_CPU;
+        }
+    }
+    if (asked) return PLACEMENT_GPU;
+    /* Step 2: the cached decision, or the probe. */
+    char dir[1024];
+    int have_dir = o->model_id != 0 && placement_cache_dir(dir, sizeof(dir)) == 0;
+    uint64_t key = have_dir ? enc_key(ops, d, o) : 0;
+    PlacementEntry pe;
+    int cached = have_dir && !o->reprobe && placement_cache_load(dir, key, 1, &pe);
+    double t0 = secs_now();
+    int cut = 0;
+    if (!cached) {
+        memset(&pe, 0, sizeof(pe));
+        const EncDevice dev = { ops, e };
+        const int pr = enc_probe(&dev, ew, tp, &pe.choice, &cut);
+        if (pr == 1) {
+            printf("[placement] auto: %s failed the encoder probe's pass (the CPU ran it): the "
+                   "encoder runs on the CPU; not cached (--placement single keeps the "
+                   "device)\n", name);
+            return PLACEMENT_CPU;
+        }
+        if (pr != 0) {
+            fprintf(stderr, "Warning: [placement] auto: an encoder probe pass failed; the encoder "
+                    "stays on %s\n", name);
+            return PLACEMENT_GPU;
+        }
+        pe.probe_rows = ENC_PROBE_SEQS * ENC_PROBE_LEN;
+        pe.t1[0] = pe.tn[0] = 1.0 / pe.choice.tps[PLACEMENT_CPU];
+        pe.t1[1] = pe.tn[1] = 1.0 / pe.choice.tps[PLACEMENT_GPU];
+        pe.drag[0] = pe.drag[1] = 1.0;
+        if (cut)
+            printf("[placement] auto: the extra encoder rounds passed their %.0f s budget: a "
+                   "tentative decision, not cached\n", probe_budget());
+        else if (have_dir && placement_cache_save(dir, key, &pe) != 0)
+            fprintf(stderr, "Warning: [placement] auto: could not write the decision to %s\n", dir);
+    }
+    /* Step 3: the decision, for the log and /v1/config. */
+    PlacementChoice *ch = &pe.choice;
+    ctx->auto_decided = 1;
+    ctx->auto_cached = cached;
+    ctx->auto_reprobe = o->reprobe;
+    ctx->auto_probe_ms = cached ? 0 : (secs_now() - t0) * 1e3;
+    ctx->auto_choice = *ch;
+    if (cached)
+        printf("[placement] auto: encoder decision from the cache (%s/%016llx; "
+               "--placement-reprobe measures again)\n", dir, (unsigned long long)key);
+    printf("[placement] auto: encoder tokens a second: %s %.0f, the CPU %.0f (best of %d rounds)\n",
+           name, ch->tps[PLACEMENT_GPU], ch->tps[PLACEMENT_CPU], ch->rounds);
+    log_cmp("encoder", &ch->cpu);
+    if (ch->pick == PLACEMENT_CPU) printf("[placement] auto: the encoder runs on the CPU\n");
+    return ch->pick == PLACEMENT_CPU ? PLACEMENT_CPU : PLACEMENT_GPU;
+}
+
 /* An encoder model (bert, nomic-bert, modern-bert): its layers on the
- * device (DvBackendOps.enc_create), no parts and no KV. --gpu-layers and
- * --placement have nothing to split: the encoder runs whole on the device
- * (--gpu-layers 0: on the CPU). */
-static int encoder_setup(ApiContext *ctx, const DvBackendOps *ops, int index, const TransformerWeights *w,
-                         const DeviceSetupOptions *o) {
+ * device (DvBackendOps.enc_create), no parts and no KV. --gpu-layers has
+ * nothing to split: the encoder runs whole on the device (--gpu-layers 0:
+ * on the CPU). --placement auto (the default) keeps an explicit
+ * --gpu-layers on the device, else checks that the largest pass a request
+ * makes fits the device beside the weights, then whether the device beats
+ * the CPU (enc_place); --placement single keeps the encoder on the device. */
+static int encoder_setup(ApiContext *ctx, const DvBackendOps *ops, int index, const Config *cfg,
+                         const TransformerWeights *w, ThreadPool *tp, const DeviceSetupOptions *o) {
     if (o->gpu_layers == 0) {
         printf("[GPU] --gpu-layers 0: the encoder runs on the CPU\n");
         return 0;
@@ -1041,11 +1214,19 @@ static int encoder_setup(ApiContext *ctx, const DvBackendOps *ops, int index, co
         fprintf(stderr, "Error: --device %s: %s\n", o->device, err);
         return -1;
     }
+    const size_t room = device_room(ops, d);   /* before the weights take some */
     DvEnc *e = ops->enc_create(d, w->enc, err, sizeof(err));
     if (!e) {
         fprintf(stderr, "Error: --device %s (%s): %s\n", o->device, ops->device_name(d), err);
         ops->close(d);
         return -1;
+    }
+    if (!o->placement || strcmp(o->placement, "auto") == 0) {
+        if (enc_place(ctx, ops, d, e, room, cfg, w->enc, tp, o) != PLACEMENT_GPU) {
+            ops->enc_free(e);
+            ops->close(d);
+            return 0;
+        }
     }
     ctx->enc_dev.ops = ops;
     ctx->enc_dev.enc = e;
@@ -1822,7 +2003,7 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
                 "prompt chunks only\n", o->device);
         return -1;
     }
-    if (cfg->is_encoder) return encoder_setup(ctx, ops, index, w, o);
+    if (cfg->is_encoder) return encoder_setup(ctx, ops, index, cfg, w, tp, o);
     /* --expert-stream: the GPU serves beside the streamed experts only as
      * the MoE split, whose host layers read them through the cache. */
     const int streamed = moe_stream_cache(w) != NULL;

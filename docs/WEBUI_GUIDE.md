@@ -287,26 +287,31 @@ puts its own values about 5e-4 per embedding value and up to 2.4e-2 per rerank s
 from both, with the same order.
 
 With `--device vulkan`, `--device cuda` or `--device hip` (built, not yet run on an AMD GPU)
-an encoder's layers run on the GPU (the server prints `encoder on the device`; `/v1/config`
-`device` names it), and the limits above work the same way there. The embedding rows, the
-pooling and the heads' last projections stay on the CPU. A Radeon RX Vega M reranks 64 short
-documents with gte-reranker-modernbert-base Q8_0 in 0.58 s, against 4.4 s on its host's eight
-CPU threads, and one 2000-token document in 0.52 s, against 3.1 s. F32 weights stay in f32 on
-the GPU, where the sums run in another order: embeddings land within 3e-7 per value of the
-CPU's and rerank scores within 3e-5 (bge-reranker-v2-m3 1.5e-5 from transformers on a UHD
-630). Other weight types move further, because then neither side computes what the F32 file
-does: the CPU quantizes the activations of Q8_0 and K-quant weights to 8 bits, and the GPU
-rounds activations to f16 where it has matrix units and on CUDA, whose cuBLAS runs every
-quantized encoder over an F16 copy of its layers (in device memory about twice their Q8_0
-size). With gte-reranker-modernbert-base on a Tesla T4 and its host's CPU, 64 documents
-scored against the F32 file on the CPU: F16 moved scores by about 1e-3 (at most 4e-3) on
-either side, and Q8_0 by up to 7e-2 on the GPU and 9e-2 on the CPU (mean 0.011 and 0.019).
-Between the GPU and the CPU a Q8_0 reranker's scores then differ by up to 5e-2, so close
-documents can change order, and on CUDA an F16 or Q8_0 document's score also moves in the
-third decimal place with its place in the batch. On an integrated GPU without matrix units,
-such as a UHD 630, a Q8_0 encoder ran about 1.6 times slower than the host's six CPU threads
-and an F32 one 2.8 times faster (64 documents, gte-reranker-modernbert-base, on a busy host):
-there a Q8_0 encoder is faster without `--device`.
+`--placement auto` (the default) decides where an encoder's layers run. It first checks that the
+weights and the scratch of the largest pass a request makes (4096 rows, or the model's context if
+longer) fit the GPU, then times the GPU against the CPU on a short pass and keeps the faster one;
+the decision goes into the placement cache, so later starts skip the timing (`--placement-reprobe`
+measures again). When the GPU fails the timed pass, the encoder runs on the CPU and nothing is
+cached. `--placement single` or an explicit `--gpu-layers` keeps the encoder on the GPU. When it
+runs there the server prints `encoder on the device` and `/v1/config` `device` names it, and the
+limits above work the same way there. The embedding rows, the pooling and the heads' last
+projections stay on the CPU. A Radeon RX Vega M reranks 64 short documents with
+gte-reranker-modernbert-base Q8_0 in 0.58 s, against 4.4 s on its host's eight CPU threads, and one
+2000-token document in 0.52 s, against 3.1 s. F32 weights stay in f32 on the GPU, where the sums
+run in another order: embeddings land within 3e-7 per value of the CPU's and rerank scores within
+3e-5 (bge-reranker-v2-m3 1.5e-5 from transformers on a UHD 630). Other weight types move further,
+because then neither side computes what the F32 file does: the CPU quantizes the activations of
+Q8_0 and K-quant weights to 8 bits, and the GPU rounds activations to f16 where it has matrix units
+and on CUDA, whose cuBLAS runs every quantized encoder over an F16 copy of its layers (in device
+memory about twice their Q8_0 size). With gte-reranker-modernbert-base on a Tesla T4 and its host's
+CPU, 64 documents scored against the F32 file on the CPU: F16 moved scores by about 1e-3 (at most
+4e-3) on either side, and Q8_0 by up to 7e-2 on the GPU and 9e-2 on the CPU (mean 0.011 and 0.019).
+Between the GPU and the CPU a Q8_0 reranker's scores then differ by up to 5e-2, so close documents
+can change order, and on CUDA an F16 or Q8_0 document's score also moves in the third decimal place
+with its place in the batch. On an integrated GPU without matrix units, such as a UHD 630, a Q8_0
+encoder ran about 1.6 times slower than the host's six CPU threads and an F32 one 2.8 times faster
+(64 documents, gte-reranker-modernbert-base, on a busy host); `--placement auto` makes that choice
+at startup.
 
 Against llama.cpp the ModernBERT answers agree to about 2e-6 in probability when llama.cpp runs with
 `-fa off`. Stock `llama-server` uses flash attention on the CPU, which rounds keys and values to

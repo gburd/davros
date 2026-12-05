@@ -158,12 +158,15 @@ typedef struct EncDevice {
  * block (on a device, between its submits), so a stop takes effect within
  * one block's time, and the device that runs the layers (NULL: the CPU).
  * The embeddings, the final norm, the pooling and the heads' scorers run
- * on the CPU either way. A NULL EncRun is one thread, never stopped. */
+ * on the CPU either way. A NULL EncRun is one thread, never stopped.
+ * dev_failed (NULL: not counted) is incremented each time the device
+ * failed a run and the CPU took the layers over (the probe's check). */
 typedef struct {
     ThreadPool      *tp;
     EncAbortFn       aborted;
     void            *abort_arg;
     const EncDevice *dev;
+    int             *dev_failed;
 } EncRun;
 
 /* Encodes tokens[0..n) (n >= 1, n <= ew->n_pos for bert) and writes the
