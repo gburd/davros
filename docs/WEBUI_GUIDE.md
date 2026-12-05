@@ -433,6 +433,11 @@ recomputed from its first token. `/v1/config` reports the mode under
 Blocks no request holds stay cached up to `--prompt-cache-mb`, and the least recently used go
 first; with `--prompt-cache-admit second` a block no second request has read yet goes before any
 that one has, so a system prompt many requests share outlasts a stream of one-off prompts.
+When the host stalls on memory (Linux PSI: 150 ms of stall in 2 s) the server drops its prompt
+snapshots once the device is idle (`davros_prompt_cache_pressure_drops_total` in `/metrics`).
+On a host up long enough that its memory stall total since boot passed 150 ms, a server not run
+as root can see one such event in its first seconds with no stall at all (libxtc report 38), and
+drop the snapshots it holds then.
 With a GPU `--device` (`--spec auto`, the default) or `--spec ngram`, each request also drafts
 a few tokens from its own text and keeps those the model would have chosen: same text, faster
 when the reply repeats the prompt (code edits, quoting). `--draft-model PATH` drafts with a
