@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-05. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-05: specialization constants past 8 reach the shader (wip/w8-vk8-spec)
+
+- What: `vk_pipe_new_sg()` (gpu/vk.c) keeps up to `VK_PIPE_MAX_SPEC` (16) specialization
+  constants and refuses a pipeline with more, with an error line, instead of keeping the first 8.
+  kq_shape_probe drops its "/i2f" candidates. matmul_kq_cm's EPI_BIAS (constant id 8) is set to
+  1, the value the shader always ran with. New test-only shader `spec_consts.comp` and
+  test_vk_ops's `test_spec_consts`.
+- Why: the cap dropped matmul_kq_cm's ninth constant (EPI_BIAS, row 5-122 part 2), so the shader
+  always took its default. The probe's "/i2f" candidates (EPI_BIAS 0) were the "/bias" pipelines
+  under another name, and test_vk_ops's "epi1 i2f" checks never ran the conversion.
+- Bits and speed: unchanged. Every pipeline gets the constants it ran with. The probe's
+  surviving candidates are the pipelines it could pick before, and it times half as many under
+  EPI 1. The two epilogues give the same bits (the bias read is exact for |dot| < 2^22; one
+  16 x 32 by 32 x 16 int8 product from a fresh accumulator is at most 524,288 in size), so
+  test_vk_ops's i2f checks pass on the conversion they now run.
+- Left for row 5-130's fix (vk8-fix5): the probe choosing between the two epilogues per device,
+  with its A/B. The shader comment's "conversion cheaper on a T4" is withdrawn, never measured.
+- Areas: `src/gpu/vk.c`, `include/gpu/vk.h`, `src/gpu/vk_model.c`,
+  `src/gpu/shaders/matmul_kq_cm.comp`, `src/gpu/shaders/spec_consts.comp`, `tests/test_vk_ops.c`.
+
 ### 2026-12-05: --placement auto places encoders (wip/w8-place-enc, ROADMAP 5.13, row 5-90 part 3)
 
 - What: `DvBackendOps.enc_scratch_bytes(e, n)` (backend ABI 19, `DV_ABI_ENC_SCRATCH`) gives an

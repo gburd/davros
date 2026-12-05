@@ -1226,6 +1226,12 @@ VkPipe *vk_pipe_new(VkCtx *c, const uint32_t *spirv, size_t spirv_bytes, uint32_
 VkPipe *vk_pipe_new_sg(VkCtx *c, const uint32_t *spirv, size_t spirv_bytes, uint32_t push_bytes,
                        const uint32_t *spec, uint32_t n_spec, uint32_t subgroup) {
     if (subgroup && (subgroup < c->sg_min || subgroup > c->sg_max)) return NULL;
+    if (n_spec > VK_PIPE_MAX_SPEC) {
+        fprintf(stderr,
+                "[vulkan] error: a pipeline with %u specialization constants (at most %d)\n",
+                n_spec, VK_PIPE_MAX_SPEC);
+        return NULL;
+    }
     VkPipe *p = (VkPipe *)calloc(1, sizeof(*p));
     if (!p) return NULL;
     p->push_bytes = push_bytes;
@@ -1240,8 +1246,7 @@ VkPipe *vk_pipe_new_sg(VkCtx *c, const uint32_t *spirv, size_t spirv_bytes, uint
     VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 0, NULL,
                                        push_bytes ? 1u : 0u, push_bytes ? &pcr : NULL };
     vkCreatePipelineLayout(c->dev, &pli, NULL, &p->layout);
-    VkSpecializationMapEntry me[8];
-    if (n_spec > 8) n_spec = 8;
+    VkSpecializationMapEntry me[VK_PIPE_MAX_SPEC];
     for (uint32_t i = 0; i < n_spec; i++) {
         me[i].constantID = i;
         me[i].offset = i * (uint32_t)sizeof(uint32_t);

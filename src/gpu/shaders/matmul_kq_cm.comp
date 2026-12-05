@@ -59,8 +59,12 @@ layout(constant_id = 6) const uint WT = 3;    // 3 Q4_K, 4 Q6_K
 // 2 (l % 4) + (i & 1) + 8 ((i >> 1) & 1)): vk_model.c sets 1 only when the probed map is that.
 layout(constant_id = 7) const uint EPI = 0;
 // EPI_BIAS (EPI 1 only): read the integer dots through the 1.5 * 2^23 bias (no int to
-// float conversion; GA10x converts at an eighth of the FMA rate) or convert them (cheaper
-// where the conversion is fast: a T4, 2026-12-03). vk_model.c's probe picks.
+// float conversion; GA10x converts at an eighth of the FMA rate) or convert them. The two
+// give the same bits: the bias read is exact while -2^22 <= dot < 2^22, and one product's
+// dot (an int8 A of 16 x 32 by an int8 B of 32 x 16, a K tile of 32, from a fresh
+// accumulator) is at most 32 * 128 * 128 = 524,288 in size. A longer K tile into one integer
+// accumulator must recheck that bound. vk_model.c sets 1; which is faster per device has not
+// been measured with 0 running.
 layout(constant_id = 8) const bool EPI_BIAS = true;
 // NH: weight copies per block (2 for Q6_K's two scale groups). MK: 1 for
 // Q4_K, whose min term needs two more arrays, four floats otherwise. Every

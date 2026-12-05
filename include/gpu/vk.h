@@ -92,8 +92,10 @@ int vk_upload(VkCtx *c, VkBuf *dst, size_t dst_off, const void *src, size_t byte
 int vk_download(VkCtx *c, const VkBuf *src, size_t src_off, void *dst, size_t bytes);
 
 /* A compute pipeline from SPIR-V words; push_bytes is the push-constant size
- * (<= 128); spec[i] is the value of specialization constant id i (n_spec <=
- * 8; by convention id 0 is the workgroup width). */
+ * (<= 128); spec[i] is the value of specialization constant id i (by
+ * convention id 0 is the workgroup width). NULL, with a message, for n_spec
+ * above VK_PIPE_MAX_SPEC: a constant is never dropped. */
+#define VK_PIPE_MAX_SPEC 16
 VkPipe *vk_pipe_new(VkCtx *c, const uint32_t *spirv, size_t spirv_bytes, uint32_t push_bytes,
                     const uint32_t *spec, uint32_t n_spec);
 /* vk_pipe_new whose invocations run in full subgroups of exactly subgroup

@@ -795,6 +795,40 @@ static void test_acc_layout(VkCtx *vk) {
     printf("\n");
 }
 
+/* Every specialization constant id up to VK_PIPE_MAX_SPEC - 1 reaches the shader
+ * (spec_consts.comp writes them back; an id the driver never got reads as its default,
+ * id + 1000), and one more constant than that refuses the pipeline rather than dropping
+ * one. matmul_kq_cm's EPI_BIAS is id 8: with the old cap of 8 it was never set. */
+static void test_spec_consts(VkCtx *vk) {
+    uint32_t spec[VK_PIPE_MAX_SPEC + 1];
+    spec[0] = 32;
+    for (uint32_t i = 1; i <= VK_PIPE_MAX_SPEC; i++) spec[i] = 7 * i + 3;
+    VkPipe *pp = vk_pipe_new(vk, VKS_SPEC_CONSTS, VKS_SPEC_CONSTS_LEN, 8, spec, VK_PIPE_MAX_SPEC);
+    VkBuf *out = vk_buf_new(vk, VK_PIPE_MAX_SPEC * 4, VK_BUF_READBACK);
+    uint32_t got[VK_PIPE_MAX_SPEC] = { 0 };
+    int ran = 0;
+    TEST_ASSERT(pp && out, "spec_consts pipeline with VK_PIPE_MAX_SPEC constants");
+    if (pp && out && vk_begin(vk) == 0) {
+        uint64_t addr = vk_buf_addr(out);
+        vk_dispatch(vk, pp, &addr, 1, 1, 1);
+        ran = vk_submit_wait(vk) == 0 && vk_download(vk, out, 0, got, sizeof(got)) == 0;
+    }
+    int ok = ran;
+    for (uint32_t i = 0; ok && i < VK_PIPE_MAX_SPEC; i++) {
+        if (got[i] != spec[i]) {
+            printf("  spec constant %u: %u, set %u\n", i, got[i], spec[i]);
+            ok = 0;
+        }
+    }
+    TEST_ASSERT(ok, "every specialization constant id reaches the shader");
+    vk_buf_free(vk, out);
+    vk_pipe_free(vk, pp);
+    VkPipe *over = vk_pipe_new(vk, VKS_SPEC_CONSTS, VKS_SPEC_CONSTS_LEN, 8, spec,
+                               VK_PIPE_MAX_SPEC + 1);
+    TEST_ASSERT(over == NULL, "a pipeline with more than VK_PIPE_MAX_SPEC constants is refused");
+    vk_pipe_free(vk, over);
+}
+
 static void test_matmul_q8_cm(VkCtx *vk, VkPipe *pq) {
     static const uint32_t shapes[2][6] = { { 256, 8, 1, 1, 4, 2 }, { 256, 2, 4, 2, 2, 1 } };
     for (int i = 0; i < 2; i++) test_matmul_q8_cm_shape(vk, pq, shapes[i]);
@@ -1110,6 +1144,7 @@ int main(void) {
                 }
             }
         }
+    test_spec_consts(vk);
     uint32_t sg_lo, sg_hi;
     vk_subgroup_range(vk, &sg_lo, &sg_hi);
     if (vk_has_idot(vk) && sg_lo > 0) {

@@ -1123,22 +1123,22 @@ static void kq_shape_probe(VkModel *m) {
     }
     int rows = m->max_rows < 512 ? m->max_rows : 512;
     if (!w || rows <= m->mv_rows_q8) return;
-    /* Candidates: each shape, and with the per-element epilogue (kq_epi) each also with the
-     * dots read through the bias and converted (EPI_BIAS 1, 0): nv of them a shape. */
+    /* Candidates: each shape that fits, with the device's epilogue (kq_epi) and the integer
+     * dots read through the bias (EPI_BIAS 1). */
     enum { NS = sizeof(KQ_PROBE_SHAPES) / sizeof(KQ_PROBE_SHAPES[0]) };
-    const int nv = m->kq_epi ? 2 : 1, nc = NS * nv;
-    VkPipe *pp[2 * NS] = { NULL };
-    double best[2 * NS] = { 0 };
+    const int nc = NS;
+    VkPipe *pp[NS] = { NULL };
+    double best[NS] = { 0 };
     int pick = -1;
     PMatmul p = { vk_buf_addr(w), vk_buf_addr(m->xq), vk_buf_addr(out), (uint32_t)n, (uint32_t)d,
                   (uint32_t)rows, (uint32_t)WT_Q4K, 0, 0 };
     uint32_t gx = ((uint32_t)d + m->q8mm_bm - 1) / m->q8mm_bm;
     uint32_t gy = ((uint32_t)rows + m->q8mm_bn - 1) / m->q8mm_bn;
     for (int c = 0; c < nc; c++) {
-        const uint32_t *ks = KQ_PROBE_SHAPES[c / nv];
+        const uint32_t *ks = KQ_PROBE_SHAPES[c];
         if (kq_shared_bytes(ks, WT_Q4K) > vk_shared_bytes(m->vk)) continue;
         const uint32_t spec[9] = { ks[0], ks[1], ks[2], ks[3], ks[4], ks[5], WT_Q4K, m->kq_epi,
-                                   c % nv == 0 };
+                                   1 };
         pp[c] = vk_pipe_new(m->vk, VKS_MATMUL_KQ_CM, VKS_MATMUL_KQ_CM_LEN, 48, spec, 9);
         if (!pp[c]) continue;
     }
@@ -1174,17 +1174,15 @@ static void kq_shape_probe(VkModel *m) {
     char line[384];
     int len = snprintf(line, sizeof(line), "[GPU] Q4_K prompt shape, ms for %d rows:", rows);
     for (int c = 0; c < nc; c++) {
-        const uint32_t *ks = KQ_PROBE_SHAPES[c / nv];
+        const uint32_t *ks = KQ_PROBE_SHAPES[c];
         if (len > 0 && (size_t)len < sizeof(line) && best[c] > 0)
-            len += snprintf(line + len, sizeof(line) - (size_t)len, " %u,%u,%u,%u,%u%s %.2f",
-                            ks[1], ks[2], ks[3], ks[4], ks[5],
-                            nv == 1 ? "" : c % nv == 0 ? "/bias" : "/i2f", best[c] * 1e-6);
+            len += snprintf(line + len, sizeof(line) - (size_t)len, " %u,%u,%u,%u,%u %.2f",
+                            ks[1], ks[2], ks[3], ks[4], ks[5], best[c] * 1e-6);
         vk_pipe_free(m->vk, pp[c]);
     }
     if (pick >= 0) {
-        const uint32_t *ks = KQ_PROBE_SHAPES[pick / nv];
-        fprintf(stderr, "%s; takes %u,%u,%u,%u,%u%s\n", line, ks[1], ks[2], ks[3], ks[4], ks[5],
-                nv == 1 ? "" : pick % nv == 0 ? "/bias" : "/i2f");
+        const uint32_t *ks = KQ_PROBE_SHAPES[pick];
+        fprintf(stderr, "%s; takes %u,%u,%u,%u,%u\n", line, ks[1], ks[2], ks[3], ks[4], ks[5]);
     }
 }
 
