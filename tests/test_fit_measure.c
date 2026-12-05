@@ -107,7 +107,7 @@ static void test_measure_model(void) {
     TEST_ASSERT(fit_measure_supported(&src), "the batched forward runs it");
     /* Two items of one layer and one of the last: kept small for the test. */
     FitItems all, it;
-    TEST_ASSERT(fit_items_build(&all, m, "kquant", FIT_TARGET_DISK, -1) == 0, "items built");
+    TEST_ASSERT(fit_items_build(&all, m, "kquant", FIT_TARGET_DISK, NULL) == 0, "items built");
     memset(&it, 0, sizeof(it));
     it.items = calloc(3, sizeof(FitItem));
     char last[64];
@@ -290,7 +290,7 @@ static void test_measure_moe(void) {
     src.n_chunks = 2;
     src.bos = -1;
     FitItems all, it;
-    TEST_ASSERT(fit_items_build(&all, m, "kquant", FIT_TARGET_DISK, -1) == 0, "items built");
+    TEST_ASSERT(fit_items_build(&all, m, "kquant", FIT_TARGET_DISK, NULL) == 0, "items built");
     memset(&it, 0, sizeof(it));
     it.items = calloc(2, sizeof(FitItem));
     for (int i = 0; i < all.n; i++)

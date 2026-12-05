@@ -140,7 +140,8 @@ RAM.
 
 With `--device` a GPU, both forms plan for the device the tensors run on:
 each tensor is priced as that device holds it (the GPU holds Q2_K, Q3_K,
-Q5_K and Q4_0..Q5_1 as Q8_0), no tensor gets a trellis code (the GPU module
+Q5_K and Q4_0..Q5_1 as Q8_0, but CUDA and HIP keep Q4_0 and Q5_0 as they
+are), no tensor gets a trellis code (the GPU module
 refuses a model with any), and with `--gpu-layers` a size is shared
 between the CPU's layers and the GPU's.
 

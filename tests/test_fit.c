@@ -88,6 +88,10 @@ static void test_sizes(void) {
                 "bad sizes");
 }
 
+/* Vulkan GPUs: the whole model, or a split from layer 0 or 1. */
+static const FitGpu k_whole = { FIT_GPU_ALL, FIT_GPU_VULKAN };
+static const FitGpu k_split0 = { 0, FIT_GPU_VULKAN }, k_split1 = { 1, FIT_GPU_VULKAN };
+
 static void test_prices(void) {
     SrcTensor t;
     memset(&t, 0, sizeof(t));
@@ -97,16 +101,28 @@ static void test_prices(void) {
     t.dims[1] = 1000;
     t.dims[2] = t.dims[3] = 1;
     uint64_t n = 256000, q8 = n / 32 * 34;
-    TEST_ASSERT(fit_price(&t, GGUF_TYPE_Q8_0, FIT_TARGET_DISK, 1) == q8, "disk: file bytes");
-    TEST_ASSERT(fit_price(&t, GGUF_TYPE_Q8_0, FIT_TARGET_RAM, 1) == 4 * n + q8,
+    const int V = FIT_GPU_VULKAN, C = FIT_GPU_CUDA;
+    TEST_ASSERT(fit_price(&t, GGUF_TYPE_Q8_0, FIT_TARGET_DISK, 1, V) == q8, "disk: file bytes");
+    TEST_ASSERT(fit_price(&t, GGUF_TYPE_Q8_0, FIT_TARGET_RAM, 1, V) == 4 * n + q8,
                 "tied Q8_0 embedding in RAM: F32 copy + the raw head");
-    TEST_ASSERT(fit_price(&t, GGUF_TYPE_Q5_0, FIT_TARGET_RAM, 1) == 4 * n + 2 * n,
+    TEST_ASSERT(fit_price(&t, GGUF_TYPE_Q5_0, FIT_TARGET_RAM, 1, V) == 4 * n + 2 * n,
                 "tied Q5_0 embedding in RAM: F32 copy + a BF16 head");
     t.name = "blk.0.ffn_up.weight";
-    TEST_ASSERT(fit_price(&t, GGUF_TYPE_Q3_K, FIT_TARGET_VRAM, 0) == q8,
+    TEST_ASSERT(fit_price(&t, GGUF_TYPE_Q3_K, FIT_TARGET_VRAM, 0, V) == q8 &&
+                    fit_price(&t, GGUF_TYPE_Q3_K, FIT_TARGET_VRAM, 0, C) == q8,
                 "Q3_K on the GPU is held as Q8_0");
-    TEST_ASSERT(fit_price(&t, GGUF_TYPE_Q4_K, FIT_TARGET_VRAM, 0) == n / 256 * 144,
+    TEST_ASSERT(fit_price(&t, GGUF_TYPE_Q4_K, FIT_TARGET_VRAM, 0, V) == n / 256 * 144,
                 "Q4_K on the GPU as it is");
+    TEST_ASSERT(fit_price(&t, GGUF_TYPE_Q4_0, FIT_TARGET_VRAM, 0, V) == q8 &&
+                    fit_price(&t, GGUF_TYPE_Q5_1, FIT_TARGET_VRAM, 0, C) == q8,
+                "Q4_0 on Vulkan and Q5_1 anywhere held as Q8_0");
+    TEST_ASSERT(fit_price(&t, GGUF_TYPE_Q4_0, FIT_TARGET_VRAM, 0, C) == n / 32 * 18 &&
+                    fit_price(&t, GGUF_TYPE_Q5_0, FIT_TARGET_VRAM, 0, C) == n / 32 * 22,
+                "Q4_0 and Q5_0 on CUDA as they are");
+    TEST_ASSERT(fit_gpu_kind("cuda") == C && fit_gpu_kind("cuda:1") == C &&
+                    fit_gpu_kind("hip:0") == C && fit_gpu_kind("vulkan:1") == V &&
+                    fit_gpu_kind("cudax") == V && fit_gpu_kind(NULL) == V,
+                "the GPU kind of a --device");
 }
 
 static void test_proxy_rel(void) {
@@ -145,7 +161,7 @@ static void test_proxy_rel(void) {
 
 static void plan_and_check(SrcModel *m) {
     FitItems it;
-    TEST_ASSERT(fit_items_build(&it, m, "kquant", FIT_TARGET_DISK, -1) == 0, "items built");
+    TEST_ASSERT(fit_items_build(&it, m, "kquant", FIT_TARGET_DISK, NULL) == 0, "items built");
     TEST_ASSERT(it.n == 8 && it.tied, "8 items, tied embedding");
     TEST_ASSERT(fit_proxy_losses(&it, m, NULL, NULL) == 0, "proxy losses");
     int mono = 1;
@@ -203,9 +219,9 @@ static void plan_and_check(SrcModel *m) {
  * on the CPU, and never for the embedding. */
 static void test_trellis_options(SrcModel *m) {
     FitItems k, a, g;
-    TEST_ASSERT(fit_items_build(&k, m, "kquant", FIT_TARGET_RAM, -1) == 0 &&
-                    fit_items_build(&a, m, "all", FIT_TARGET_RAM, -1) == 0 &&
-                    fit_items_build(&g, m, "all", FIT_TARGET_RAM, 0) == 0,
+    TEST_ASSERT(fit_items_build(&k, m, "kquant", FIT_TARGET_RAM, NULL) == 0 &&
+                    fit_items_build(&a, m, "all", FIT_TARGET_RAM, NULL) == 0 &&
+                    fit_items_build(&g, m, "all", FIT_TARGET_RAM, &k_split0) == 0,
                 "items built");
     int tr_k = 0, tr_a = 0, tr_gpu = 0, tr_embd = 0, sorted = 1;
     for (int i = 0; i < a.n; i++) {
@@ -234,9 +250,9 @@ static void test_trellis_options(SrcModel *m) {
  * at least its cheapest plan. */
 static void test_gpu_options(SrcModel *m) {
     FitItems d, r, c;
-    TEST_ASSERT(fit_items_build(&d, m, "all", FIT_TARGET_DISK, FIT_GPU_ALL) == 0 &&
-                    fit_items_build(&r, m, "all", FIT_TARGET_RAM, FIT_GPU_ALL) == 0 &&
-                    fit_items_build(&c, m, "all", FIT_TARGET_RAM, -1) == 0,
+    TEST_ASSERT(fit_items_build(&d, m, "all", FIT_TARGET_DISK, &k_whole) == 0 &&
+                    fit_items_build(&r, m, "all", FIT_TARGET_RAM, &k_whole) == 0 &&
+                    fit_items_build(&c, m, "all", FIT_TARGET_RAM, NULL) == 0,
                 "items built");
     int tr = 0, q3_as_q8 = 0;
     for (int i = 0; i < d.n; i++) {
@@ -261,14 +277,16 @@ static void test_gpu_options(SrcModel *m) {
     FitItems s;
     uint64_t b[2] = { 0, 0 };
     /* gpu_from 1: the one layer stays on the CPU, only the run has a GPU. */
-    TEST_ASSERT(fit_items_build(&s, m, "all", FIT_TARGET_RAM, 1) == 0, "split items built");
+    TEST_ASSERT(fit_items_build(&s, m, "all", FIT_TARGET_RAM, &k_split1) == 0,
+                "split items built");
     int tr_split = 0;
     for (int i = 0; i < s.n; i++)
         for (int o = 0; o < s.items[i].n_opt; o++)
             tr_split += qmix_trellis_k(s.items[i].type[o]) != 0;
     TEST_ASSERT(tr_split == 0, "no trellis on the CPU layers of a split either");
     fit_items_free(&s);
-    TEST_ASSERT(fit_items_build(&s, m, "kquant", FIT_TARGET_RAM, 0) == 0, "split items built");
+    TEST_ASSERT(fit_items_build(&s, m, "kquant", FIT_TARGET_RAM, &k_split0) == 0,
+                "split items built");
     uint64_t lo[2] = { s.fixed[0], s.fixed[1] };
     for (int i = 0; i < s.n; i++) lo[s.items[i].device] += (uint64_t)s.items[i].opt[0].cost;
     TEST_ASSERT(fit_items_split(&s, lo[0] + lo[1] + 100000, b) == 0 && b[0] >= lo[0] &&
@@ -285,8 +303,8 @@ static void test_gpu_options(SrcModel *m) {
  * a BF16 source at the same size); on disk F16 stays. */
 static void test_no_f16_in_ram(SrcModel *m) {
     FitItems r, d;
-    TEST_ASSERT(fit_items_build(&r, m, "kquant", FIT_TARGET_RAM, -1) == 0 &&
-                    fit_items_build(&d, m, "kquant", FIT_TARGET_DISK, -1) == 0,
+    TEST_ASSERT(fit_items_build(&r, m, "kquant", FIT_TARGET_RAM, NULL) == 0 &&
+                    fit_items_build(&d, m, "kquant", FIT_TARGET_DISK, NULL) == 0,
                 "items built");
     int f16_ram = 0, f16_disk = 0;
     for (int i = 0; i < r.n; i++) {
@@ -302,7 +320,7 @@ static void test_no_f16_in_ram(SrcModel *m) {
  * key, a truncated copy and a zeroed header are refused. */
 static void test_file_check(SrcModel *m) {
     FitItems it;
-    TEST_ASSERT(fit_items_build(&it, m, "kquant", FIT_TARGET_DISK, -1) == 0, "items built");
+    TEST_ASSERT(fit_items_build(&it, m, "kquant", FIT_TARGET_DISK, NULL) == 0, "items built");
     uint64_t lo[2], hi[2];
     fit_items_bounds(&it, lo, hi);
     FitKey k;
@@ -390,7 +408,7 @@ static void test_sens_names(void) {
     }
     int approx = 1, mapped = 0, own = 0;
     TEST_ASSERT(path && src_model_open(&m, path) == TN_OK &&
-                    fit_items_build(&it, m, "all", FIT_TARGET_DISK, -1) == 0,
+                    fit_items_build(&it, m, "all", FIT_TARGET_DISK, NULL) == 0,
                 "items built");
     TEST_ASSERT(fit_sens_apply(&it, js, &approx, &mapped, &own) == 0 && mapped == 1 && approx == 0,
                 "a --fit-measure file maps by GGUF name, not approximate");
@@ -423,12 +441,14 @@ static void test_cache_key(void) {
     a.src_id = 7;
     a.budget[0] = 1000;
     snprintf(a.codes, sizeof(a.codes), "kquant");
-    FitKey b = a, c = a;
+    FitKey b = a, c = a, d = a;
     b.budget[0] = 1001;
     snprintf(c.codes, sizeof(c.codes), "trellis");
+    d.gpu_kind = FIT_GPU_CUDA;
     TEST_ASSERT(fit_cache_key(&a) == fit_cache_key(&a), "stable");
-    TEST_ASSERT(fit_cache_key(&a) != fit_cache_key(&b) && fit_cache_key(&a) != fit_cache_key(&c),
-                "budget and codes change it");
+    TEST_ASSERT(fit_cache_key(&a) != fit_cache_key(&b) && fit_cache_key(&a) != fit_cache_key(&c) &&
+                    fit_cache_key(&a) != fit_cache_key(&d),
+                "budget, codes and the GPU kind change it");
 }
 
 static void write_text(const char *path, const char *text) {
@@ -546,7 +566,7 @@ static void test_moe_items(void) {
     TEST_ASSERT(path && src_model_open(&m, path) == TN_OK, "MoE model opens");
     if (!m) return;
     FitItems it;
-    TEST_ASSERT(fit_items_build(&it, m, "kquant", FIT_TARGET_DISK, -1) == 0, "items built");
+    TEST_ASSERT(fit_items_build(&it, m, "kquant", FIT_TARGET_DISK, NULL) == 0, "items built");
     const FitItem *gate = NULL;
     int up = 0, router = 0, sh_floor = 1;
     for (int i = 0; i < it.n; i++) {

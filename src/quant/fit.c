@@ -126,21 +126,29 @@ static uint64_t file_bytes(const SrcTensor *t, int type) {
 }
 
 /* The GPU modules run Q4_K, Q6_K, Q8_0 and F16 as they are and convert
- * the other block types to Q8_0 at upload (vk_model.c map_type).
- * shortcut: CUDA keeps Q4_0 and Q5_0 in their own bits (row 5-77), so for a
- * CUDA target this prices them high (safe: --fit-target vram picks fewer or
- * cheaper types, never an overrun); take a device kind when CUDA's fit
- * matters. */
-static int gpu_resident_type(int type) {
+ * the other block types to Q8_0 at upload (vk_model.c and cu_model.c
+ * map_type), but CUDA keeps Q4_0 and Q5_0 in their own bits (row 5-77). */
+static int gpu_resident_type(int type, int gpu_kind) {
     switch (type) {
     case GGUF_TYPE_Q4_K:
     case GGUF_TYPE_Q6_K:
     case GGUF_TYPE_Q8_0:
     case GGUF_TYPE_F16:
         return type;
+    case GGUF_TYPE_Q4_0:
+    case GGUF_TYPE_Q5_0:
+        return gpu_kind == FIT_GPU_CUDA ? type : GGUF_TYPE_Q8_0;
     default:
         return GGUF_TYPE_Q8_0;
     }
+}
+
+int fit_gpu_kind(const char *device) {
+    if (!device) return FIT_GPU_VULKAN;
+    size_t n = strcspn(device, ":");
+    return (n == 4 && strncmp(device, "cuda", 4) == 0) || (n == 3 && strncmp(device, "hip", 3) == 0)
+               ? FIT_GPU_CUDA
+               : FIT_GPU_VULKAN;
 }
 
 /* A head the loader keeps in its own format (classifier_keep_raw), else
@@ -150,7 +158,7 @@ static int head_raw(const SrcTensor *t, int type) {
     return (type == GGUF_TYPE_Q6_K || type == GGUF_TYPE_Q4_K) && t->dims[0] % 256 == 0;
 }
 
-uint64_t fit_price(const SrcTensor *t, int type, int target, int tied) {
+uint64_t fit_price(const SrcTensor *t, int type, int target, int tied, int gpu_kind) {
     uint64_t fb = file_bytes(t, type), n = n_elems(t);
     if (fb == 0 || target == FIT_TARGET_DISK) return fb;
     int embd = strcmp(t->name, "token_embd.weight") == 0;
@@ -165,7 +173,7 @@ uint64_t fit_price(const SrcTensor *t, int type, int target, int tied) {
          * upper bound for a table the plan must still hold somewhere). */
         if (embd) return tied ? head_bytes : fb;
         if (head) return head_bytes;
-        return file_bytes(t, gpu_resident_type(type));
+        return file_bytes(t, gpu_resident_type(type, gpu_kind));
     }
     if (embd) {
         /* gguf_loader.c: an F16 table becomes a BF16 copy; a quantized one
@@ -232,7 +240,7 @@ static int item_options(FitItem *it, const SrcTensor *t, const FitCodes *c, int 
          * size.  --fit-target disk keeps it. */
         if (cand[k] == GGUF_TYPE_F16 && target != FIT_TARGET_DISK && t->dims[0] % 32 == 0)
             continue;
-        uint64_t cost = fit_price(t, cand[k], target, tied);
+        uint64_t cost = fit_price(t, cand[k], target, tied, it->gpu_kind);
         if (cost == 0) continue;
         /* Insert by price, so options stay cheapest first. */
         int at = it->n_opt;
@@ -290,7 +298,9 @@ static void join_gate_up(FitItems *it) {
     it->n = out;
 }
 
-int fit_items_build(FitItems *it, const SrcModel *m, const char *codes, int target, int gpu_from) {
+int fit_items_build(FitItems *it, const SrcModel *m, const char *codes, int target,
+                    const FitGpu *gpu) {
+    const int gpu_from = gpu ? gpu->from : -1;
     memset(it, 0, sizeof(*it));
     const FitCodes *c = codes_find(codes);
     if (!c) {
@@ -323,6 +333,7 @@ int fit_items_build(FitItems *it, const SrcModel *m, const char *codes, int targ
         x->name = t.name;
         x->device = dev;
         x->gpu_types = gpu_from != -1;
+        x->gpu_kind = gpu ? gpu->kind : FIT_GPU_VULKAN;
         int on_gpu = dev || gpu_from == FIT_GPU_ALL;
         int price_on = on_gpu && target != FIT_TARGET_DISK ? FIT_TARGET_VRAM : target;
         if (item_options(x, &t, c, price_on, it->tied) != 0) {
@@ -431,7 +442,9 @@ void fit_items_totals(const FitItems *it, uint64_t cost[2], double *loss) {
 }
 
 uint64_t fit_cache_key(const FitKey *k) {
-    /* Hashed field by field: the struct's padding is not part of it. */
+    /* Hashed field by field: the struct's padding is not part of it.  The
+     * last slot is the GPU kind, nonzero for CUDA only, so the CPU's and
+     * Vulkan's keys (and cached files) stay as they were. */
     uint64_t v[10] = { k->src_id,
                        k->budget[0],
                        k->budget[1],
@@ -441,7 +454,7 @@ uint64_t fit_cache_key(const FitKey *k) {
                        k->sens_id,
                        k->imatrix_id,
                        FIT_QUANT_VERSION,
-                       0 };
+                       (uint64_t)k->gpu_kind };
     char buf[sizeof(v) + sizeof(k->codes)];
     memcpy(buf, v, sizeof(v));
     memcpy(buf + sizeof(v), k->codes, sizeof(k->codes));

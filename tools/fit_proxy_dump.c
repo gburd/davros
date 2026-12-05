@@ -33,7 +33,7 @@ int main(int argc, char **argv) {
     if (have_im && imat_load(&im, argv[2]) != 0) return 1;
     ThreadPool *tp = threadpool_create(argc > 3 ? atoi(argv[3]) : 8);
     FitItems it;
-    if (fit_items_build(&it, m, "all", FIT_TARGET_DISK, -1) != 0 ||
+    if (fit_items_build(&it, m, "all", FIT_TARGET_DISK, NULL) != 0 ||
         fit_proxy_losses(&it, m, have_im ? &im : NULL, tp) != 0)
         return 1;
     const GGUFHeader *h = src_model_header(m);

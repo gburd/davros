@@ -205,6 +205,7 @@ static int budget_of(const CliArgs *a, const SrcModel *m, FitKey *k) {
         return -1;
     int gpu = dev && strcmp(dev, "cpu") != 0;
     if (gpu && k->n_devices == 1) k->gpu_from = FIT_GPU_ALL;
+    k->gpu_kind = gpu ? fit_gpu_kind(dev) : FIT_GPU_VULKAN;
     if (fixed) {
         k->budget[0] = (uint64_t)v;
         k->budget[1] = 0;
@@ -697,7 +698,8 @@ int fit_cmd_prepare(CliArgs *a, ThreadPool *tp) {
         goto done;
     /* The items come before the key: an auto budget is rounded by their
      * prices.  Building them is cheap; their losses are the costly part. */
-    if (fit_items_build(&it, m, k.codes, k.target, k.gpu_from) != 0) goto done;
+    const FitGpu gpu = { k.gpu_from, k.gpu_kind };
+    if (fit_items_build(&it, m, k.codes, k.target, &gpu) != 0) goto done;
     if (a->fit_calib && items_have_experts(&it)) {
         fprintf(stderr, "Error: --fit-calib: block LDLQ measures dense models only; this source "
                         "has routed experts (drop --fit-calib)\n");
@@ -849,7 +851,7 @@ int fit_measure_mode(CliArgs *a, ThreadPool *tp) {
     if (key_flags(a, &k) != 0 || source_ok(m, a->model_path) != 0) goto done;
     /* Every tensor on the CPU, priced on disk: the options do not depend on
      * a budget, and the fit later looks up each option it offers. */
-    if (fit_items_build(&it, m, k.codes, FIT_TARGET_DISK, -1) != 0) goto done;
+    if (fit_items_build(&it, m, k.codes, FIT_TARGET_DISK, NULL) != 0) goto done;
     if (cache_dir(a, cache, sizeof(cache)) != 0) {
         fprintf(stderr, "Error: --fit-measure: no cache directory (--fit-cache DIR)\n");
         goto done;

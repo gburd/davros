@@ -63,10 +63,20 @@ const char *fit_codes_list(void);
  * when s is not a size. */
 int fit_parse_size(const char *s, int64_t *out);
 
+/* The GPU module a run's GPU tensors go to, for their VRAM prices: Vulkan
+ * holds Q2_K, Q3_K, Q5_K and Q4_0..Q5_1 as Q8_0; CUDA (and HIP, built from
+ * the same sources) the same, but Q4_0 and Q5_0 as they are (row 5-77). */
+typedef enum { FIT_GPU_VULKAN = 0, FIT_GPU_CUDA = 1 } FitGpuKind;
+
+/* The kind of a --device string: FIT_GPU_CUDA for cuda and hip (with or
+ * without a :N suffix), else FIT_GPU_VULKAN (NULL included). */
+int fit_gpu_kind(const char *device);
+
 /* Bytes tensor t costs as type on target: see the header comment.  tied:
- * the model has no output.weight (token_embd is also the head).  0 when the
- * type does not fit the tensor's rows. */
-uint64_t fit_price(const SrcTensor *t, int type, int target, int tied);
+ * the model has no output.weight (token_embd is also the head).  gpu_kind:
+ * the module holding it when target is FIT_TARGET_VRAM.  0 when the type
+ * does not fit the tensor's rows. */
+uint64_t fit_price(const SrcTensor *t, int type, int target, int tied, int gpu_kind);
 
 /* One tensor of the plan, or two that must share a type. */
 typedef struct {
@@ -80,6 +90,7 @@ typedef struct {
     FitOption opt[FIT_MAX_OPTIONS];
     int device; /* 0, or 1 for the GPU part of a layer split */
     int gpu_types; /* the run has a GPU: only types its module reads (see fit_items_build) */
+    int gpu_kind; /* FitGpuKind of that GPU, for VRAM prices */
     int choice; /* index into type after planning */
     int measured; /* the loss came from a measurement file */
 } FitItem;
@@ -91,21 +102,30 @@ typedef struct {
     int tied;
 } FitItems;
 
-/* fit_items_build's gpu_from for a run with every layer on one GPU (one
- * budget, the GPU's). */
+/* FitGpu.from for a run with every layer on one GPU (one budget, the
+ * GPU's). */
 #define FIT_GPU_ALL (-2)
 
-/* Every quantizable tensor of m with its options, priced on target.  With
- * gpu_from >= 0 a tensor of layer >= gpu_from (and output.weight) is on
- * device 1, the GPU; with FIT_GPU_ALL every tensor is on the GPU and on
- * device 0; with -1 none is.  A tensor on the GPU is priced as VRAM (its
- * file bytes when target is disk).  When the run has a GPU at all, no tensor
+/* Where a run's GPU tensors go: from (FIT_GPU_ALL, or the first GPU layer
+ * of a split) and the module's kind (FitGpuKind). */
+typedef struct {
+    int from;
+    int kind;
+} FitGpu;
+
+/* Every quantizable tensor of m with its options, priced on target.  gpu
+ * NULL (or from -1): no tensor is on a GPU.  With gpu->from >= 0 a tensor
+ * of layer >= from (and output.weight) is on device 1, the GPU; with
+ * FIT_GPU_ALL every tensor is on the GPU and on device 0.  A tensor on the
+ * GPU is priced as gpu->kind holds it in VRAM (its file bytes when target
+ * is disk).  When the run has a GPU at all, no tensor
  * is offered a trellis code and no routed expert a type the GPU's expert
  * kernels do not read: the GPU module checks every layer's types before it
  * takes any (vk_model_supported), the CPU part of a split included.  Losses
  * are zero until a sensitivity source fills them.  0, or -1 with a
  * message. */
-int fit_items_build(FitItems *it, const SrcModel *m, const char *codes, int target, int gpu_from);
+int fit_items_build(FitItems *it, const SrcModel *m, const char *codes, int target,
+                    const FitGpu *gpu);
 
 /* The bytes of the cheapest (lo) and the dearest (hi) plan per device,
  * fixed bytes included. */
@@ -135,6 +155,7 @@ typedef struct {
     uint64_t src_id; /* src_model_id() */
     uint64_t budget[2]; /* bytes per device */
     int target, n_devices, gpu_from;
+    int gpu_kind; /* FitGpuKind; hashed only when CUDA, so CPU and Vulkan names stay */
     char codes[16];
     uint64_t sens_id; /* content hash of --fit-sens, 0 for the proxy */
     uint64_t imatrix_id; /* content hash of the importance matrix, 0 for none */
