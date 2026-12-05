@@ -502,6 +502,7 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
            cu_tp_nccl(g) ? "NCCL" : "mapped host memory");
     TEST_ASSERT(!nccl || cu_tp_nccl(g) || !getenv("DAVROS_TEST_NCCL"),
                 "tensor parallel: NCCL in use where the test asks for it");
+    const int nccl_v = cu_tp_nccl(g);
     if (nccl && !cu_tp_nccl(g)) {
         printf("  (no libnccl.so.2) tensor parallel through NCCL skipped\n");
         cu_tp_free(g);
@@ -556,17 +557,6 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
     TEST_ASSERT(cu_tp_forward(g, &s1, b) == 0, "tensor parallel: direct step");
     TEST_ASSERT(memcmp(a, b, (size_t)V * sizeof(float)) == 0,
                 "tensor parallel: replayed and direct: same logits");
-    /* Batch invariance on a group of its own (the same devices), while the
-     * all-reduce is the one this group uses: the fault checks below may
-     * turn NCCL off, and they need slot 1's prompt as it is. */
-    {
-        CuTp *gi = cu_tp_create(dv, n, &M->config, &M->weights, &M->moe_config, 0, L, 2, 320, 16,
-                                err, sizeof(err));
-        TEST_ASSERT(gi != NULL && cu_tp_nccl(gi) == cu_tp_nccl(g),
-                    "tensor parallel: a second group on the same all-reduce");
-        if (gi) tp_invariance(gi, seq, V, n);
-        cu_tp_free(gi);
-    }
     /* A rank that queues nothing for a step: the others' waits give up
      * (0.2 s budget, direct launches), the step fails, and the next one
      * gets position 23's bits again. Under NCCL (review F2) the step's
@@ -617,6 +607,19 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
     free(a);
     free(b);
     cu_tp_free(g);
+    /* Batch invariance on a group of its own on the same devices, made once
+     * g is freed: with every rank on one 8 GB card, two groups beside gm do
+     * not fit (5-137). It is checked on the all-reduce g started with, which
+     * the fault checks above may have turned off in g. */
+    {
+        CuTp *gi = cu_tp_create(dv, n, &M->config, &M->weights, &M->moe_config, 0, L, 2, 320, 16,
+                                err, sizeof(err));
+        TEST_ASSERT(gi != NULL && cu_tp_nccl(gi) == nccl_v,
+                    "tensor parallel: a second group on the same all-reduce");
+        if (gi) tp_invariance(gi, seq, V, n);
+        else printf("  %s\n", err);
+        cu_tp_free(gi);
+    }
     for (int r = 0; r < n; r++) cu_dev_close(dv[r]);
 }
 
