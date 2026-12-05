@@ -4,6 +4,30 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-05: the BF16 classifier gives a row the same logits alone and batched (wip/w8-batch-inv-gpu, ROADMAP 3.18, row 3-59)
+
+- What: transformer_forward's BF16 head (an F16, BF16 or F32 head, or a tied embedding in a type
+  with no quantized head kernel, as SmolLM2's Q5_0 table in a "Q4_K" file whose dim 576 is not
+  a multiple of 256) runs parallel_matmul_bf16_tokens at one token, the batched head's kernel,
+  in place of parallel_matmul_bf16. In that kernel one token takes matmul_bf16_one_task: four
+  rows side by side, each summed in the token task's order (AVX-512: a 16-lane chain and
+  reduce_add; AVX2: an 8-lane chain and its horizontal add; then the scalar tail), with the
+  next group's rows prefetched. test_forward_batch's test_bf16_head_one_row_matches_batch and
+  a case in test_batched_matmul's test_bf16_batch_matches_single hold the bits.
+- Why: e2e_batch_invariance's logprob compare (3-27's GPU legs) found 8 of 8 replies' logprobs
+  moving mixed vs alone on 9 of 12 weight types on a c7i, every family: each has a BF16 head
+  copy, and parallel_matmul_bf16 sums a row in four chains. 76f01724 left this classifier case
+  open (its CHANGELOG entry said so).
+- Alternatives measured (c7i, bench_pp, A/A then 6 interleaved rounds): the one-row tile
+  (tn_gemv_tiled_f16) with the batched head on tn_matmul_bf16w_batch halved batched decode
+  below 8 rows (SmolLM2-135M F16 401 to 199 tok/s at --batch 4); the token task at one token
+  cost 6-10% of one-row decode (its four accumulators all on the one token).
+- Speed: one-row tg128 SmolLM2-135M F16 +4.4% (1 thread), +2.9% (8); Q4_K +7.7%, +5.7%;
+  Qwen2.5-7B Q8_0 with an F16 head, 8 threads, tg64 +4.7%; batched decode unchanged.
+- Deferred: row 3-61, the F16/BF16 projections' one-row kernel where no tile matches tn_vec_dot
+  (scalar, RVV, x86 below AVX2); the e2e marks those legs [KNOWN] 3-61, by the file's tensor
+  types.
+
 ### 2026-12-06: a Ctrl-C stops a CLI prefill within a layer (wip/w8-xtc8h, ROADMAP 2.8, row 2-32)
 
 - What: SpecBatchScratch.abort (spec_scratch.h), a caller's stop flag that
@@ -190,6 +214,7 @@
   with its A/B. The shader comment's "conversion cheaper on a T4" is withdrawn, never measured.
 - Areas: `src/gpu/vk.c`, `include/gpu/vk.h`, `src/gpu/vk_model.c`,
   `src/gpu/shaders/matmul_kq_cm.comp`, `src/gpu/shaders/spec_consts.comp`, `tests/test_vk_ops.c`.
+
 
 ### 2026-12-05: --placement auto places encoders (wip/w8-place-enc, ROADMAP 5.13, row 5-90 part 3)
 

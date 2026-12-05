@@ -277,7 +277,9 @@ float *transformer_forward(int token, int pos, const Config *cfg,
       parallel_matmul_i8(s->logits, s->x, w->wcls_i8, w->wcls_i8_scales,
                           dim, cfg->vocab_size, tp);
     } else {
-      parallel_matmul_bf16(s->logits, s->x, w->wcls, dim, cfg->vocab_size, tp);
+      /* The batched head's kernel at one row: a row's logits do not depend on
+       * whether it shares its step (ROADMAP 3.18). */
+      parallel_matmul_bf16_tokens(s->logits, s->x, w->wcls, dim, cfg->vocab_size, 1, tp);
     }
     if (t_step) {
       tn_step_timing_add(TN_STEP_19_LM_HEAD, tn_step_timing_now_ns() - t_step);

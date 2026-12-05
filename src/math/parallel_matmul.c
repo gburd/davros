@@ -411,6 +411,13 @@ void parallel_matmul_bf16(float *out, const float *x, const tn_u16 *w,
 
 #define BF16_TOK_TILE 4
 
+#if TN_HAS_NEON
+/* Four BF16 values as F32: each the high half of its float's bits. */
+static inline float32x4_t bf16x4_f32(uint16x4_t h) {
+    return vreinterpretq_f32_u32(vshll_n_u16(h, 16));
+}
+#endif
+
 typedef struct {
     float *out;
     const float *x;
@@ -461,6 +468,34 @@ static void matmul_bf16_tokens_task(void *arg, int thread_id, int start, int end
                 s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
                 sum[t] = _mm_cvtss_f32(_mm_add_ss(s4, _mm_movehdup_ps(s4)));
             }
+#elif TN_HAS_NEON
+            /* Four 4-lane chains a token over 16 columns a step, then 4 at a
+             * time into the first, added pairwise and reduced by vaddvq_f32:
+             * matmul_bf16_one_task's NEON branch sums a row the same way. */
+            float32x4_t c0[BF16_TOK_TILE], c1[BF16_TOK_TILE], c2[BF16_TOK_TILE];
+            float32x4_t c3[BF16_TOK_TILE];
+            for (int t = 0; t < BF16_TOK_TILE; t++)
+                c0[t] = c1[t] = c2[t] = c3[t] = vdupq_n_f32(0.0f);
+            for (; j + 15 < n; j += 16) {
+                const uint16x8_t h0 = vld1q_u16(&row[j]), h1 = vld1q_u16(&row[j + 8]);
+                const float32x4_t w0 = bf16x4_f32(vget_low_u16(h0));
+                const float32x4_t w1 = bf16x4_f32(vget_high_u16(h0));
+                const float32x4_t w2 = bf16x4_f32(vget_low_u16(h1));
+                const float32x4_t w3 = bf16x4_f32(vget_high_u16(h1));
+                for (int t = 0; t < BF16_TOK_TILE; t++) {
+                    c0[t] = vfmaq_f32(c0[t], w0, vld1q_f32(&xs[t][j]));
+                    c1[t] = vfmaq_f32(c1[t], w1, vld1q_f32(&xs[t][j + 4]));
+                    c2[t] = vfmaq_f32(c2[t], w2, vld1q_f32(&xs[t][j + 8]));
+                    c3[t] = vfmaq_f32(c3[t], w3, vld1q_f32(&xs[t][j + 12]));
+                }
+            }
+            for (; j + 3 < n; j += 4) {
+                const float32x4_t wv = bf16x4_f32(vld1_u16(&row[j]));
+                for (int t = 0; t < BF16_TOK_TILE; t++)
+                    c0[t] = vfmaq_f32(c0[t], wv, vld1q_f32(&xs[t][j]));
+            }
+            for (int t = 0; t < BF16_TOK_TILE; t++)
+                sum[t] = vaddvq_f32(vaddq_f32(vaddq_f32(c0[t], c1[t]), vaddq_f32(c2[t], c3[t])));
 #endif
             for (; j < n; j++) {
                 float wv = bf16_to_f32(row[j]);
@@ -471,11 +506,117 @@ static void matmul_bf16_tokens_task(void *arg, int thread_id, int start, int end
     }
 }
 
+/* Rows per group of the one-token task: their chains run side by side, as
+ * parallel_matmul_bf16's four accumulators do along one row. NEON takes
+ * one row a group, its four chains along the row: on a Cortex-X1C four
+ * interleaved rows ran 1.4% below master's one-row kernel at one thread,
+ * one row 0.5% (bench_pp SmolLM2-135M F16 tg128, row 3-59). */
+#if TN_HAS_NEON
+#define BF16_ONE_ROWS 1
+#else
+#define BF16_ONE_ROWS 4
+#endif
+
+/* The same column BF16_ONE_ROWS rows on (the next group's loads), as
+ * gemm_tiled's gt_prefetch_next: interleaved row streams defeat the
+ * hardware prefetcher. A hint, so one past the matrix never faults; the
+ * address goes through uintptr_t. */
+#if TN_HAS_AVX512 || TN_HAS_AVX2 || TN_HAS_NEON
+static inline void bf16_one_prefetch(const tn_u16 *p, int n) {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch((const void *)((uintptr_t)p +
+                                      (size_t)BF16_ONE_ROWS * (size_t)n * sizeof(*p)));
+#else
+    (void)p; (void)n;
+#endif
+}
+#endif
+
+/* One token against rows [start, end): each row summed exactly as
+ * matmul_bf16_tokens_task sums a token (the same lanes, the same horizontal
+ * add, the same scalar tail), so a row gets the same bits at one token as
+ * in a batched step (ROADMAP 3.18), without that task's four accumulators
+ * all working on the one token. Rows go in groups of BF16_ONE_ROWS; a last
+ * group of fewer runs them one at a time. */
+static void matmul_bf16_one_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const ParallelMatmulBF16TokArgs *a = (const ParallelMatmulBF16TokArgs *)arg;
+    const int n = a->n;
+    const float *x = a->x;
+    for (int i0 = start; i0 < end; i0 += BF16_ONE_ROWS) {
+        const int nr = end - i0 < BF16_ONE_ROWS ? end - i0 : BF16_ONE_ROWS;
+        const tn_u16 *rows[BF16_ONE_ROWS];
+        for (int r = 0; r < BF16_ONE_ROWS; r++)
+            rows[r] = a->w + (size_t)(i0 + (r < nr ? r : 0)) * n;
+        float sum[BF16_ONE_ROWS] = { 0 };
+        int j = 0;
+#if TN_HAS_AVX512
+        __m512 acc[BF16_ONE_ROWS];
+        for (int r = 0; r < BF16_ONE_ROWS; r++) acc[r] = _mm512_setzero_ps();
+        for (; j + 15 < n; j += 16) {
+            const __m512 xv = _mm512_loadu_ps(&x[j]);
+            for (int r = 0; r < BF16_ONE_ROWS; r++)
+                bf16_one_prefetch(rows[r] + j, n);
+            for (int r = 0; r < BF16_ONE_ROWS; r++)
+                acc[r] = _mm512_fmadd_ps(_mm512_castsi512_ps(_mm512_slli_epi32(
+                    _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)&rows[r][j])), 16)),
+                    xv, acc[r]);
+        }
+        for (int r = 0; r < BF16_ONE_ROWS; r++) sum[r] = _mm512_reduce_add_ps(acc[r]);
+#elif TN_HAS_AVX2
+        __m256 acc[BF16_ONE_ROWS];
+        for (int r = 0; r < BF16_ONE_ROWS; r++) acc[r] = _mm256_setzero_ps();
+        for (; j + 7 < n; j += 8) {
+            const __m256 xv = _mm256_loadu_ps(&x[j]);
+            for (int r = 0; r < BF16_ONE_ROWS; r++)
+                bf16_one_prefetch(rows[r] + j, n);
+            for (int r = 0; r < BF16_ONE_ROWS; r++)
+                acc[r] = _mm256_fmadd_ps(_mm256_castsi256_ps(_mm256_slli_epi32(
+                    _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)&rows[r][j])), 16)),
+                    xv, acc[r]);
+        }
+        for (int r = 0; r < BF16_ONE_ROWS; r++) {
+            __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(acc[r]),
+                                   _mm256_extractf128_ps(acc[r], 1));
+            s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+            sum[r] = _mm_cvtss_f32(_mm_add_ss(s4, _mm_movehdup_ps(s4)));
+        }
+#elif TN_HAS_NEON
+        float32x4_t c0[BF16_ONE_ROWS], c1[BF16_ONE_ROWS], c2[BF16_ONE_ROWS], c3[BF16_ONE_ROWS];
+        for (int r = 0; r < BF16_ONE_ROWS; r++) c0[r] = c1[r] = c2[r] = c3[r] = vdupq_n_f32(0.0f);
+        for (; j + 15 < n; j += 16) {
+            const float32x4_t x0 = vld1q_f32(&x[j]), x1 = vld1q_f32(&x[j + 4]);
+            const float32x4_t x2 = vld1q_f32(&x[j + 8]), x3 = vld1q_f32(&x[j + 12]);
+            for (int r = 0; r < BF16_ONE_ROWS; r++)
+                bf16_one_prefetch(rows[r] + j, n);
+            for (int r = 0; r < BF16_ONE_ROWS; r++) {
+                const uint16x8_t h0 = vld1q_u16(&rows[r][j]), h1 = vld1q_u16(&rows[r][j + 8]);
+                c0[r] = vfmaq_f32(c0[r], bf16x4_f32(vget_low_u16(h0)), x0);
+                c1[r] = vfmaq_f32(c1[r], bf16x4_f32(vget_high_u16(h0)), x1);
+                c2[r] = vfmaq_f32(c2[r], bf16x4_f32(vget_low_u16(h1)), x2);
+                c3[r] = vfmaq_f32(c3[r], bf16x4_f32(vget_high_u16(h1)), x3);
+            }
+        }
+        for (; j + 3 < n; j += 4) {
+            const float32x4_t xv = vld1q_f32(&x[j]);
+            for (int r = 0; r < BF16_ONE_ROWS; r++)
+                c0[r] = vfmaq_f32(c0[r], bf16x4_f32(vld1_u16(&rows[r][j])), xv);
+        }
+        for (int r = 0; r < BF16_ONE_ROWS; r++)
+            sum[r] = vaddvq_f32(vaddq_f32(vaddq_f32(c0[r], c1[r]), vaddq_f32(c2[r], c3[r])));
+#endif
+        for (; j < n; j++)
+            for (int r = 0; r < BF16_ONE_ROWS; r++) sum[r] += bf16_to_f32(rows[r][j]) * x[j];
+        for (int r = 0; r < nr; r++) a->out[i0 + r] = sum[r];
+    }
+}
+
 void parallel_matmul_bf16_tokens(float *out, const float *x, const tn_u16 *w,
                                  int n, int d, int n_tokens, ThreadPool *tp) {
     ParallelMatmulBF16TokArgs args = { out, x, w, n, d, n_tokens };
-    if (!tp) { matmul_bf16_tokens_task(&args, 0, 0, d); return; }
-    threadpool_dispatch(tp, matmul_bf16_tokens_task, &args, d);
+    tn_task_fn task = n_tokens == 1 ? matmul_bf16_one_task : matmul_bf16_tokens_task;
+    if (!tp) { task(&args, 0, 0, d); return; }
+    threadpool_dispatch(tp, task, &args, d);
 }
 
 /* ── INT8 classifier matmul ─────────────────────────────────────────────────

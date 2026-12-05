@@ -407,6 +407,68 @@ static void test_forward_multi_matches_sequential(void) {
     free_dense_ternary_model(&w);
 }
 
+/* ROADMAP 3.18, row 3-59: the BF16 classifier (an F16, BF16 or F32 head,
+ * or a tied embedding in a type with no quantized head kernel) gives a row
+ * the same logits whether the row has its step to itself or shares it: the
+ * one-row head (transformer_forward) against the batched one
+ * (transformer_forward_layers with no layers) at 3 rows and at 9, on a
+ * pool and without one. dim 93 holds an AVX-512 chain, an 8-lane step and
+ * a tail, and a vocabulary of 37 ends past the kernel's last 4-token tile.
+ * Every backend: both run parallel_matmul_bf16_tokens. */
+static void test_bf16_head_one_row_matches_batch(void) {
+    tn_simd_init();
+    enum { DIM = 93, VOCAB = 37, NR = 9 };
+    Config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.dim = DIM; cfg.hidden_dim = 2 * DIM; cfg.n_layers = 1;
+    cfg.n_heads = 1; cfg.n_kv_heads = 1; cfg.vocab_size = VOCAB; cfg.seq_len = 4;
+    cfg.rms_norm_eps = 1e-5f; cfg.rope_theta = 10000.0f; cfg.rope_freq_scale = 1.0f;
+    RunState s;
+    TEST_ASSERT(run_state_alloc(&s, &cfg, cfg.seq_len) == TN_OK, "one-row state");
+    sw_init(&s.sw, cfg.seq_len, 0);
+    cfg.n_layers = 0;   /* the head alone; the state was sized for one layer */
+    TransformerWeights w;
+    memset(&w, 0, sizeof(w));
+    static float norm[DIM];
+    for (int i = 0; i < DIM; i++) norm[i] = 0.75f + 0.01f * (float)(i % 13);
+    w.rms_final_weight = norm;
+    static tn_u16 cls[VOCAB * DIM];
+    for (int i = 0; i < VOCAB * DIM; i++) {
+        const float f = (float)((i * 37 + 11) % 61 - 30) / 17.0f;
+        uint32_t u;
+        memcpy(&u, &f, sizeof(u));
+        cls[i] = (tn_u16)(u >> 16);
+    }
+    w.wcls = cls;
+    static float x[NR][DIM];
+    for (int k = 0; k < NR; k++)
+        for (int i = 0; i < DIM; i++) x[k][i] = (float)((k * 131 + i * 29) % 97) / 41.0f - 1.1f;
+    SpecBatchScratch sb;
+    TEST_ASSERT(spec_batch_scratch_alloc(&sb, &cfg, NR) == TN_OK, "scratch for 9 rows");
+    int pos[NR] = { 0 };
+    RunState *st[NR];
+    for (int k = 0; k < NR; k++) st[k] = &s;
+    ThreadPool *pools[2] = { NULL, threadpool_create(3) };
+    static const int rows[2] = { 3, NR };
+    int ok = 1;
+    for (int p = 0; p < 2; p++)
+        for (int r = 0; r < 2; r++) {
+            static float batch[NR][VOCAB];
+            ok &= transformer_forward_layers(NULL, &x[0][0], pos, st, rows[r], 0, 0, 1, NULL,
+                                             &cfg, &w, &sb, NULL, pools[p],
+                                             &batch[0][0]) == TN_OK;
+            for (int k = 0; k < rows[r]; k++) {
+                memcpy(s.x, x[k], sizeof(x[k]));
+                const float *one = transformer_forward(-1, 0, &cfg, &w, &s, NULL, pools[p]);
+                ok &= one && memcmp(one, batch[k], sizeof(batch[k])) == 0;
+            }
+        }
+    TEST_ASSERT(ok, "a row's BF16-head logits alone == in a 3- and a 9-row step (bits)");
+    threadpool_destroy(pools[1]);
+    spec_batch_scratch_free(&sb);
+    run_state_free(&s);
+}
+
 /* The tiled read phase (2026-12-02): a step of prompt rows reads each K and
  * V row once for a block of rows, and must give each row the bits it gets
  * alone. GQA shape (8 heads on 2 KV heads, head_dim 16): A prefills 70
@@ -1505,6 +1567,7 @@ int main(void) {
     RUN_TEST(test_dense_batch_matches_sequential);
     RUN_TEST(test_dense_batch_matches_sequential_with_lora);
     RUN_TEST(test_forward_multi_matches_sequential);
+    RUN_TEST(test_bf16_head_one_row_matches_batch);
     RUN_TEST(test_tiled_rows_match_one_row);
     RUN_TEST(test_tile_rows_fill_the_pool);
     RUN_TEST(test_forward_multi_mixed_lora);

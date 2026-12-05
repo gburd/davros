@@ -179,6 +179,33 @@ static void test_bf16_batch_matches_single(void) {
     }
     TEST_ASSERT(all_match, "BF16 batched matmul matches N single-vector calls");
 
+    /* ROADMAP 3.18: one token through parallel_matmul_bf16_tokens (the
+     * one-row classifier, its own task in groups of 4 rows) has the bits of
+     * the same token in a batched call. n = 93: an AVX-512 chain, an 8-lane
+     * remainder and a tail. d = 1..13 and 37: every last group of 1 to 4
+     * rows, and a 3-thread pool's uneven splits. The ISA branch is the
+     * build's (a `make dist` binary picks its copy by TN_CPU_DISABLE). */
+    {
+        enum { N1 = 93, D1 = 37, T1 = 5 };
+        static tn_u16 w1[D1 * N1];
+        static float x1[T1 * N1], all[T1 * D1], one[D1];
+        fill_bf16_safe(w1, D1 * N1, 777);
+        fill_floats(x1, T1 * N1, 888);
+        ThreadPool *tp = threadpool_create(3);
+        int same = 1;
+        for (int d1 = 1; d1 <= D1; d1 = d1 == 13 ? D1 : d1 + 1)
+            for (int p = 0; p < 2; p++) {
+                parallel_matmul_bf16_tokens(all, x1, w1, N1, d1, T1, p ? tp : NULL);
+                for (int k = 0; k < T1; k++) {
+                    parallel_matmul_bf16_tokens(one, x1 + (size_t)k * N1, w1, N1, d1, 1,
+                                                p ? tp : NULL);
+                    same &= memcmp(one, all + (size_t)k * d1, (size_t)d1 * sizeof(float)) == 0;
+                }
+            }
+        threadpool_destroy(tp);
+        TEST_ASSERT(same, "BF16 tokens kernel: one token == the same token in 5 (bits)");
+    }
+
     free(w); free(x); free(out_batch); free(out_ref);
 }
 
