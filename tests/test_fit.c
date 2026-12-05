@@ -652,6 +652,33 @@ static void test_moe_items(void) {
     src_model_close(m);
 }
 
+/* A Gemma 4 source with routed experts (blk.0.ffn_gate_inp) is refused:
+ * gemma4_moe_ffn() routes on its own, so --fit-measure cannot fix its
+ * routing and no item joins its fused ffn_gate_up_exps. */
+static void test_gemma4_moe_refused(void) {
+    const char *path = tn_test_tmp("fit_gemma4_moe.gguf");
+    GgufWriter w;
+    TEST_ASSERT(gw_init(&w, path) == 0, "writer opens");
+    gw_kv_str(&w, "general.architecture", "gemma4");
+    gw_kv_u32(&w, "gemma4.block_count", 1);
+    uint64_t d2[2] = { COLS, ROWS }, dr[2] = { COLS, EXP };
+    gw_tensor(&w, "blk.0.ffn_gate_inp.weight", 2, dr, GGUF_TYPE_F32, 0);
+    gw_tensor(&w, "token_embd.weight", 2, d2, GGUF_TYPE_F32, 0);
+    gw_begin(&w);
+    float *v = calloc((size_t)COLS * ROWS, sizeof(float));
+    gw_tensor_data(&w, v, sizeof(float) * COLS * EXP);
+    gw_tensor_data(&w, v, sizeof(float) * COLS * ROWS);
+    free(v);
+    SrcModel *m = NULL;
+    TEST_ASSERT(gw_finish(&w) == 0 && src_model_open(&m, path) == TN_OK, "Gemma 4 MoE opens");
+    if (!m) return;
+    FitItems it;
+    const int rc = fit_items_build(&it, m, "kquant", FIT_TARGET_DISK, NULL);
+    TEST_ASSERT(rc != 0, "--fit refuses Gemma 4's MoE layers");
+    if (rc == 0) fit_items_free(&it);
+    src_model_close(m);
+}
+
 int main(void) {
     printf("=== quant/fit ===\n");
     RUN_TEST(test_sizes);
@@ -663,5 +690,6 @@ int main(void) {
     RUN_TEST(test_sens_id);
     RUN_TEST(test_auto_steps);
     RUN_TEST(test_moe_items);
+    RUN_TEST(test_gemma4_moe_refused);
     TEST_SUMMARY();
 }

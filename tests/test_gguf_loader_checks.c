@@ -5300,6 +5300,10 @@ static int g4_ff(int l) { return l < 2 ? G4F0 : G4F1; }
  * the global ones, which have no attn_v (V is K's projection). */
 static int g_g4_kv;
 static int g4_kvh(int l) { return g_g4_kv && g4_swa(l) ? H : KVH; }
+/* The 26B-A4B layout: every layer also routes G4NE experts of width G4E,
+ * top G4K, beside its dense FFN, with fused ffn_gate_up_exps. */
+enum { G4NE = 4, G4K = 2, G4E = 8 };
+static int g_g4_moe;
 
 static GGUFHeader *build_gemma4(void) {
     GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
@@ -5327,6 +5331,11 @@ static GGUFHeader *build_gemma4(void) {
     meta_f32(h, "rope.freq_base", 1000000.0f);
     meta_f32(h, "rope.freq_base_swa", 10000.0f);
     meta_f32(h, "final_logit_softcapping", 0.5f);
+    if (g_g4_moe) {
+        meta_arch_u32(h, "expert_count", G4NE);
+        meta_arch_u32(h, "expert_used_count", G4K);
+        meta_arch_u32(h, "expert_feed_forward_length", G4E);
+    }
     tensor_f32(h, "token_embd.weight", D, V);
     tensor_f32(h, "output_norm.weight", D, 0);
     tensor_f32(h, "rope_freqs.weight", G4G / 2, 0);
@@ -5350,6 +5359,18 @@ static GGUFHeader *build_gemma4(void) {
         GT("ffn_gate.weight", D, g4_ff(l));
         GT("ffn_up.weight", D, g4_ff(l));
         GT("ffn_down.weight", g4_ff(l), D);
+        if (g_g4_moe) {
+            GT("ffn_gate_inp.weight", D, G4NE);
+            GT("ffn_gate_inp.scale", D, 0);
+            GT("ffn_down_exps.scale", G4NE, 0);
+            GT("pre_ffw_norm_2.weight", D, 0);
+            GT("post_ffw_norm_1.weight", D, 0);
+            GT("post_ffw_norm_2.weight", D, 0);
+            snprintf(n, sizeof(n), "blk.%d.ffn_gate_up_exps.weight", l);
+            tensor_f32_3d(h, n, D, 2 * G4E, G4NE);
+            snprintf(n, sizeof(n), "blk.%d.ffn_down_exps.weight", l);
+            tensor_f32_3d(h, n, G4E, D, G4NE);
+        }
         GT("inp_gate.weight", D, G4P);
         GT("proj.weight", G4P, D);
         GT("post_norm.weight", D, 0);
@@ -5378,6 +5399,52 @@ static void ref_rope_neox_ff(float *v, int hd, int pos, float theta, const float
         v[i] = a * c - b * sn;
         v[i + hd / 2] = a * sn + b * c;
     }
+}
+
+/* acc += post_ffw_norm_2 of Gemma 4 26B-A4B's routed experts on x (the
+ * attention's output, llama.cpp gemma4.cpp): logits = gate_inp .
+ * (unit_rms(x) * gate_inp.scale / sqrt(D)), softmax, the top G4K
+ * renormalized and times ffn_down_exps.scale; expert e's gate rows then up
+ * rows in ffn_gate_up_exps; GELU; the input pre_ffw_norm_2(x). */
+static void ref_g4_experts(float *acc, const float *x, GGUFHeader *h, int l) {
+    char n[64];
+#define TD(suffix) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tdata(h, n))
+    float rx[DMAX], x2[DMAX], lg[G4NE], out[DMAX] = { 0 }, hg[G4E], hu[G4E];
+    memcpy(rx, x, sizeof(float) * (size_t)D);
+    ref_unit_rms(rx, D);
+    for (int i = 0; i < D; i++) rx[i] *= TD("ffn_gate_inp.scale")[i] / sqrtf((float)D);
+    ref_matvec(lg, rx, TD("ffn_gate_inp.weight"), D, G4NE);
+    float mx = lg[0], sum = 0.0f;
+    for (int e = 1; e < G4NE; e++) mx = fmaxf(mx, lg[e]);
+    for (int e = 0; e < G4NE; e++) { lg[e] = expf(lg[e] - mx); sum += lg[e]; }
+    for (int e = 0; e < G4NE; e++) lg[e] /= sum;
+    int pick[G4K];
+    float wsum = 0.0f;
+    for (int j = 0; j < G4K; j++) {
+        int b = -1;
+        for (int e = 0; e < G4NE; e++) {
+            int used = 0;
+            for (int q = 0; q < j; q++) used |= pick[q] == e;
+            if (!used && (b < 0 || lg[e] > lg[b])) b = e;
+        }
+        pick[j] = b;
+        wsum += lg[b];
+    }
+    ref_rmsnorm(x2, x, TD("pre_ffw_norm_2.weight"), D);
+    for (int j = 0; j < G4K; j++) {
+        const int e = pick[j];
+        const float wt = lg[e] / wsum * TD("ffn_down_exps.scale")[e];
+        const float *gu = TD("ffn_gate_up_exps.weight") + (size_t)e * 2 * G4E * D;
+        ref_matvec(hg, x2, gu, D, G4E);
+        ref_matvec(hu, x2, gu + (size_t)G4E * D, D, G4E);
+        for (int i = 0; i < G4E; i++) hg[i] = ref_gelu(hg[i]) * hu[i];
+        float d[DMAX];
+        ref_matvec(d, hg, TD("ffn_down_exps.weight") + (size_t)e * D * G4E, G4E, D);
+        for (int i = 0; i < D; i++) out[i] += wt * d[i];
+    }
+    ref_rmsnorm(out, out, TD("post_ffw_norm_2.weight"), D);
+    for (int i = 0; i < D; i++) acc[i] += out[i];
+#undef TD
 }
 
 /* Scalar Gemma 4 forward written from llama.cpp's gemma4.cpp: embedding *
@@ -5461,6 +5528,10 @@ static void ref_gemma4(GGUFHeader *h, int n_pos, float *logits) {
             ref_matvec(fb, xb, TD("ffn_up.weight"), D, ffw);
             for (int i = 0; i < ffw; i++) fa[i] = ref_gelu(fa[i]) * fb[i];
             ref_matvec(tmp, fa, TD("ffn_down.weight"), ffw, D);
+            if (g_g4_moe) {
+                ref_rmsnorm(tmp, tmp, TD("post_ffw_norm_1.weight"), D);
+                ref_g4_experts(tmp, x, h, l);
+            }
             ref_rmsnorm(tmp, tmp, TD("post_ffw_norm.weight"), D);
             for (int i = 0; i < D; i++) x[i] += tmp[i];
             ref_matvec(gate, x, TD("inp_gate.weight"), D, G4P);
@@ -5581,15 +5652,27 @@ static void test_gemma4_kv_heads_per_layer(void) {
     g_g4_kv = 0;
 }
 
-/* Gemma 4 26B-A4B (routed experts) is refused at load with the reason
- * until row 5-103 builds it, and so is a per-layer KV head count that is
- * not one count per layer kind (here a sliding layer with a different
- * count). */
+/* Gemma 4 26B-A4B's layout on the same fixture, with 31B's KV heads too:
+ * every layer routes the top 2 of 4 GELU experts (fused ffn_gate_up_exps,
+ * per-expert output scales, the router on its own scaled norm) beside its
+ * dense FFN, each branch post-normed. */
+static void test_gemma4_moe_matches_reference(void) {
+    g_g4_kv = g_g4_moe = 1;
+    gemma4_check();
+    g_g4_kv = g_g4_moe = 0;
+}
+
+/* A Gemma 4 file with experts but no router scale is refused with the
+ * tensor's name, and so is a per-layer KV head count that is not one count
+ * per layer kind (here a sliding layer with a different count). */
 static void test_gemma4_variants_refused(void) {
     for (int c = 0; c < 2; c++) {
+        g_g4_moe = c == 0;
         GGUFHeader *h = build_gemma4();
+        g_g4_moe = 0;
         if (c == 0) {
-            meta_arch_u32(h, "expert_count", 4);
+            snprintf(find_mut(h, "blk.1.ffn_gate_inp.scale")->name, sizeof(h->tensors[0].name),
+                     "unused");
         } else {
             static const int32_t kv[G4L] = { 2, 1, 1, 1 };
             for (uint64_t i = 0; i < h->n_meta; i++)
@@ -5600,9 +5683,9 @@ static void test_gemma4_variants_refused(void) {
         Loaded L;
         char msg[512];
         TernaryError e = load_capture(h, &L, msg, sizeof(msg));
-        TEST_ASSERT(e == TN_ERR_UNSUPPORTED &&
-                    strstr(msg, c == 0 ? "routed experts" : "per-layer KV head count") != NULL,
-                    c == 0 ? "gemma4 with experts (26B-A4B) refused with the reason"
+        TEST_ASSERT(c == 0 ? e != TN_OK && strstr(msg, "blk.1.ffn_gate_inp.scale") != NULL
+                           : e == TN_ERR_UNSUPPORTED && strstr(msg, "per-layer KV head count"),
+                    c == 0 ? "gemma4 experts without a router scale refused, the tensor named"
                            : "gemma4 with two KV head counts among its sliding layers refused");
         unload(&L, h);
     }
@@ -7489,6 +7572,7 @@ int main(void) {
     RUN_TEST(test_gemma_matches_reference);
     RUN_TEST(test_gemma4_matches_reference);
     RUN_TEST(test_gemma4_kv_heads_per_layer);
+    RUN_TEST(test_gemma4_moe_matches_reference);
     RUN_TEST(test_gemma4_variants_refused);
     RUN_TEST(test_attention_sinks_per_head);
     RUN_TEST(test_phi3_matches_reference);

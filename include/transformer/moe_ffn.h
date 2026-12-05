@@ -69,6 +69,12 @@ int moe_fused_enabled(void);
 void moe_expert_tracking_reset(int n_layers, int num_experts);
 
 /**
+ * Count one routed pick of expert e in layer layer (every MoE FFN path
+ * calls it for each pick it runs). No-op before a reset or out of range.
+ */
+void moe_expert_count_hit(int layer, int e);
+
+/**
  * Print per-layer expert utilisation summary to stdout.
  * Shows: total invocations, unique expert count, top-5 expert IDs.
  * Call after generation completes.

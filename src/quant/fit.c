@@ -308,6 +308,13 @@ int fit_items_build(FitItems *it, const SrcModel *m, const char *codes, int targ
         return -1;
     }
     size_t n = src_model_n_tensors(m);
+    const GGUFHeader *h = src_model_header(m);
+    /* gemma4_moe_ffn() routes on its own: no fixed routing for --fit-measure's
+     * replay, and no item joins its fused ffn_gate_up_exps. */
+    if (strcmp(h->arch, "gemma4") == 0 && gguf_find_tensor(h, "blk.0.ffn_gate_inp.weight")) {
+        fprintf(stderr, "Error: --fit: Gemma 4's MoE layers are not measured yet\n");
+        return -1;
+    }
     it->items = calloc(n ? n : 1, sizeof(FitItem));
     if (!it->items) return -1;
     it->tied = gguf_find_tensor(src_model_header(m), "output.weight") == NULL;

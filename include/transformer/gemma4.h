@@ -14,11 +14,14 @@
  * to x, then multiplies x by its layer_output_scale.
  *
  * The rest of Gemma 4's layer (the Gemma 3 attention with a V norm, per
- * layer head and FFN widths, layers that read an earlier layer's KV) runs
- * in qwen3moe_attention.c and ffn.c on Config/MoEConfig fields.
+ * layer head and FFN widths and KV head counts, layers that read an
+ * earlier layer's KV) runs in qwen3moe_attention.c and ffn.c on
+ * Config/MoEConfig fields; 26B-A4B's MoE FFN is gemma4_moe_ffn below.
  */
 #include "core/config.h"
 #include "core/error.h"
+#include "core/moe_config.h"
+#include "core/weights.h"
 #include "core/platform.h"
 #include "threading/thread_pool.h"
 #include <stdint.h>
@@ -42,6 +45,12 @@ typedef struct Gemma4Weights {
     float *proj_s;
     float **post_norm;          /* [n_layers] post_norm [dim] */
     const float **out_scale;    /* [n_layers] layer_output_scale (1 value) or NULL */
+    /* 26B-A4B's MoE layers (gemma4_moe_ffn), [n_layers], NULL on a dense
+     * model: the router's input scale (ffn_gate_inp.scale [dim]), each
+     * expert's output scale (ffn_down_exps.scale [n_experts]), and the
+     * norms before the experts and after each branch. */
+    const float **router_scale, **expert_scale;
+    float **pre_norm_2, **post_norm_1, **post_norm_2;
 } Gemma4Weights;
 
 /* Frees the tables (tensor data belongs to the mmap). */
@@ -67,5 +76,19 @@ TernaryError gemma4_ple_rows(float *ple, const int *tokens, const float *x, int 
  */
 TernaryError gemma4_layer_tail(float *x, const float *ple, int n, int l, const Config *cfg,
                                const Gemma4Weights *g, ThreadPool *tp);
+
+/*
+ * The FFN of a 26B-A4B MoE layer l for n rows of x ([n][dim], x after the
+ * attention's residual), as llama.cpp's gemma4.cpp: a dense GeGLU branch
+ * (ffn_norm, then post_norm_1) and a routed one (pre_norm_2; the router on
+ * rms(x) * router_scale / sqrt(dim), softmax top-k renormalized, each
+ * weight times its expert's expert_scale; GELU experts; post_norm_2), the
+ * two summed, then the layer's post-FFN norm and the residual: x += that.
+ * Runs the experts on the fused executor (moe_experts.h); every expert
+ * type must have its dot there (the loader checks). Returns TN_OK,
+ * TN_ERR_OOM, or TN_ERR_UNSUPPORTED when the executor refuses a step.
+ */
+TernaryError gemma4_moe_ffn(float *x, int n, int l, const Config *cfg, const TransformerWeights *w,
+                            const MoEConfig *mc, ThreadPool *tp);
 
 #endif /* TN_GEMMA4_H */

@@ -549,15 +549,6 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
             return arch_refuse(arch, k_refused_archs[i].why);
     if (!arch_supported(arch)) return arch_refuse(arch, NULL);
 
-    /* Gemma 4 26B-A4B: a shared FFN beside the experts, the router on its
-     * own scaled norm, three more norms (llama.cpp gemma4.cpp); row 5-103. */
-    if (strcmp(arch, "gemma4") == 0) {
-        char k[128];
-        snprintf(k, sizeof(k), "%s.expert_count", arch);
-        if (gguf_meta_u32(hdr, k, 0) > 0 || gguf_find_tensor(hdr, "blk.0.ffn_gate_inp.weight"))
-            return arch_refuse(arch, "the routed experts of Gemma 4 26B-A4B (the parallel shared "
-                                     "FFN, the router's scale and norms) are not implemented");
-    }
     /* Granite-4.0-H Tiny and Small route experts beside the shared FFN
      * (granite-hybrid.cpp); only the dense Micro is implemented. */
     if (strcmp(arch, "granitehybrid") == 0) {
@@ -595,7 +586,8 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
         strcmp(arch, "olmoe") != 0 && strcmp(arch, "granitemoe") != 0 &&
         strcmp(arch, "phimoe") != 0 && strcmp(arch, "minimax-m2") != 0 &&
         strcmp(arch, "qwen2moe") != 0 && strcmp(arch, "jamba") != 0 &&
-        strcmp(arch, "qwen35moe") != 0 && strcmp(arch, "qwen3next") != 0) {
+        strcmp(arch, "qwen35moe") != 0 && strcmp(arch, "qwen3next") != 0 &&
+        strcmp(arch, "gemma4") != 0) {
         char k[128];
         snprintf(k, sizeof(k), "%s.expert_count", arch);
         if (gguf_meta_u32(hdr, k, 0) > 0 || gguf_find_tensor(hdr, "blk.0.ffn_gate_inp.weight") ||
@@ -603,8 +595,7 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
             return arch_refuse(arch, "mixture-of-experts layers are only supported for llama "
                                      "(Mixtral), llama4, olmoe, granitemoe, phimoe, "
                                      "minimax-m2, qwen2moe, qwen35moe, qwen3next, deepseek2, "
-                                     "qwen3moe and "
-                                     "nemotron_h_moe");
+                                     "qwen3moe, gemma4 and nemotron_h_moe");
     }
     /* DeepSeek: the split layout of current conversions (key_length_mla,
      * attn_k_b / attn_v_b, optional query LoRA) runs the absorbed MLA; the
@@ -731,6 +722,16 @@ static TernaryError gemma4_weights_alloc(TransformerWeights *w, const Config *cf
     w->g4 = g;   /* freed by weights_free_pointers() from here on */
     g->out_scale = (const float **)calloc((size_t)nl, sizeof(float *));
     if (!g->out_scale) return TN_ERR_OOM;
+    if (gguf_find_tensor(hdr, "blk.0.ffn_gate_inp.weight")) {   /* 26B-A4B */
+        g->router_scale = (const float **)calloc((size_t)nl, sizeof(float *));
+        g->expert_scale = (const float **)calloc((size_t)nl, sizeof(float *));
+        g->pre_norm_2 = (float **)calloc((size_t)nl, sizeof(float *));
+        g->post_norm_1 = (float **)calloc((size_t)nl, sizeof(float *));
+        g->post_norm_2 = (float **)calloc((size_t)nl, sizeof(float *));
+        if (!g->router_scale || !g->expert_scale || !g->pre_norm_2 || !g->post_norm_1 ||
+            !g->post_norm_2)
+            return TN_ERR_OOM;
+    }
     if (pd == 0) return TN_OK;
     g->gate = (tn_i8 **)calloc((size_t)nl, sizeof(tn_i8 *));
     g->gate_type = (int *)calloc((size_t)nl, sizeof(int));
@@ -1563,9 +1564,15 @@ static TernaryError moe_shape_check(const GGUFHeader *hdr, const MoEConfig *mc) 
     char k[128];
 #define MV(suffix, def) (snprintf(k, sizeof(k), "%s." suffix, hdr->arch), \
                          (uint64_t)gguf_meta_u32(hdr, k, (def)))
-    const uint64_t dim = MV("embedding_length", 0), ff = MV("feed_forward_length", 0);
+    const uint64_t dim = MV("embedding_length", 0);
+    /* Gemma 4 lists feed_forward_length per layer: the widest bounds the experts. */
+    snprintf(k, sizeof(k), "%s.feed_forward_length", hdr->arch);
+    const uint64_t ff = (uint64_t)meta_array_max(hdr, k);
     const uint64_t heads = MV("attention.head_count", 0);
-    const uint64_t kv = MV("attention.head_count_kv", (uint32_t)heads);
+    snprintf(k, sizeof(k), "%s.attention.head_count_kv", hdr->arch);
+    const uint64_t kv = gguf_meta_array_count(hdr, k) > 0
+                      ? (uint64_t)meta_array_max(hdr, k)
+                      : MV("attention.head_count_kv", (uint32_t)heads);
     /* The FFN buffers' width (config_from_gguf): Qwen2-MoE's is the wider
      * of feed_forward_length and the shared expert's; Qwen3.5-MoE has no
      * feed_forward_length, so an expert's and the shared expert's. */
@@ -1726,7 +1733,8 @@ static TernaryError generic_moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
         why = "expert groups (expert_group_count) are not supported";
     else if (!minimax && gguf_find_tensor(hdr, "blk.0.exp_probs_b.bias"))
         why = "expert selection biases (exp_probs_b) are not supported";
-    else if (gguf_find_tensor(hdr, "blk.0.ffn_gate_up_exps.weight"))
+    else if (strcmp(hdr->arch, "gemma4") != 0 &&
+             gguf_find_tensor(hdr, "blk.0.ffn_gate_up_exps.weight"))
         why = "fused gate+up expert tensors (ffn_gate_up_exps) are not supported";
     else if (!gguf_find_tensor(hdr, "blk.0.ffn_gate_exps.weight") &&
              gguf_find_tensor(hdr, "blk.0.ffn_gate.0.weight"))
@@ -1782,6 +1790,16 @@ static TernaryError generic_moe_config(MoEConfig *mc, const GGUFHeader *hdr) {
          * renormalized, times expert_weights_scale when given. */
         moe_config_read_gating(mc, hdr, MOE_GATING_SIGMOID, 1);
         mc->expert_weights_norm = 1;
+        mc->first_k_dense_replace = 0;
+        mc->is_moe = true;
+        return moe_shape_check(hdr, mc);
+    }
+    if (strcmp(hdr->arch, "gemma4") == 0) {
+        /* llama.cpp gemma4.cpp: softmax top-k renormalized, every layer
+         * routed beside its dense FFN (transformer/gemma4.h). */
+        mc->expert_gating_func = MOE_GATING_SOFTMAX;
+        mc->expert_weights_norm = 1;
+        mc->expert_weights_scale = 0.0f;
         mc->first_k_dense_replace = 0;
         mc->is_moe = true;
         return moe_shape_check(hdr, mc);
@@ -2226,27 +2244,34 @@ static TernaryError load_routed_experts(TransformerWeights *w, const GGUFHeader 
     }
     w->moe_gate_s[l] = 1.0f;
 
-    /* Stacked experts: expert e starts e x (one expert's bytes) in. */
+    /* Stacked experts: expert e starts e x (one expert's bytes) in. A
+     * fused ffn_gate_up_exps (Gemma 4 26B-A4B) holds each expert's gate
+     * rows then its up rows: 2 x exp_hid rows of dim, one type. */
     size_t expert_elems = (size_t)exp_hid * (size_t)dim;
+    snprintf(name_buf, sizeof(name_buf), "blk.%d.ffn_gate_up_exps.weight", l);
+    const GGUFTensor *tgu_exps = gguf_find_tensor(hdr, name_buf);
     snprintf(name_buf, sizeof(name_buf), "blk.%d.ffn_gate_exps.weight", l);
-    const GGUFTensor *tg_exps = gguf_find_tensor(hdr, name_buf);
+    const GGUFTensor *tg_exps = tgu_exps ? tgu_exps : gguf_find_tensor(hdr, name_buf);
     snprintf(name_buf, sizeof(name_buf), "blk.%d.ffn_up_exps.weight", l);
-    const GGUFTensor *tu_exps = gguf_find_tensor(hdr, name_buf);
+    const GGUFTensor *tu_exps = tgu_exps ? tgu_exps : gguf_find_tensor(hdr, name_buf);
     snprintf(name_buf, sizeof(name_buf), "blk.%d.ffn_down_exps.weight", l);
     const GGUFTensor *td_exps = gguf_find_tensor(hdr, name_buf);
     if (!tg_exps || !tu_exps || !td_exps) {
         fprintf(stderr, "[gguf_loader] missing expert tensors for layer %d\n", l);
         return TN_ERR_INVALID_WEIGHTS;
     }
-    if (!tensor_elems_ok(tg_exps, expert_elems * (size_t)num_experts) ||
-        !tensor_elems_ok(tu_exps, expert_elems * (size_t)num_experts) ||
+    const size_t gu_parts = tgu_exps ? 2 : 1;
+    if (!tensor_elems_ok(tg_exps, gu_parts * expert_elems * (size_t)num_experts) ||
+        !tensor_elems_ok(tu_exps, gu_parts * expert_elems * (size_t)num_experts) ||
         !tensor_elems_ok(td_exps, expert_elems * (size_t)num_experts))
         return TN_ERR_INVALID_WEIGHTS;
     if (!expert_gate_up_types_ok(tg_exps, tu_exps)) return TN_ERR_UNSUPPORTED;
 
-    size_t g_stride = quant_bytes_for_elems(tg_exps->type, expert_elems);
-    size_t u_stride = quant_bytes_for_elems(tu_exps->type, expert_elems);
+    size_t g_stride = quant_bytes_for_elems(tg_exps->type, gu_parts * expert_elems);
+    size_t u_stride = quant_bytes_for_elems(tu_exps->type, gu_parts * expert_elems);
     size_t d_stride = quant_bytes_for_elems(td_exps->type, expert_elems);
+    /* The up half of a fused slab: exp_hid rows in, whole rows apart. */
+    const size_t u_off = tgu_exps ? quant_bytes_for_elems(tu_exps->type, expert_elems) : 0;
     if (g_stride == 0 || u_stride == 0 || d_stride == 0) {
         const GGUFTensor *bad = !g_stride ? tg_exps : !u_stride ? tu_exps : td_exps;
         fprintf(stderr, "[gguf_loader] expert tensor '%s' has type %s, which the MoE path "
@@ -2260,7 +2285,7 @@ static TernaryError load_routed_experts(TransformerWeights *w, const GGUFHeader 
     w->has_expert_quant = true;
     for (int e = 0; e < num_experts; e++) {
         w->moe_w1[l][e] = (tn_i8 *)tg_exps->data + (size_t)e * g_stride;
-        w->moe_w3[l][e] = (tn_i8 *)tu_exps->data + (size_t)e * u_stride;
+        w->moe_w3[l][e] = (tn_i8 *)tu_exps->data + (size_t)e * u_stride + u_off;
         w->moe_w2[l][e] = (tn_i8 *)td_exps->data + (size_t)e * d_stride;
         /* moe_s{1,2,3} unused: has_expert_quant drives the decode path */
         w->moe_s1[l][e] = w->moe_s2[l][e] = w->moe_s3[l][e] = 0.0f;
@@ -2283,6 +2308,31 @@ static TernaryError fused_expert_types_ok(const TransformerWeights *w, int l, in
                     "which the expert kernels do not run\n", l, gate_ok ? "down" : "gate",
             gguf_type_name((GGUFType)(gate_ok ? w2 : w13)));
     return TN_ERR_UNSUPPORTED;
+}
+
+/* A Gemma 4 26B-A4B layer's tensors beside its routed experts and its
+ * dense branch (gemma4.h gemma4_moe_ffn): the router's input scale, each
+ * expert's output scale and the three branch norms. The experts must have
+ * dots in the fused executor, which runs them. */
+static TernaryError gemma4_moe_layer(TransformerWeights *w, const GGUFHeader *hdr,
+                                     GGUFWeightStore *store, int l, int dim, int n_experts,
+                                     int expert_hidden) {
+    char name_buf[128];
+    Gemma4Weights *g = w->g4;
+    TernaryError e = fused_expert_types_ok(w, l, dim, expert_hidden);
+    if (e != TN_OK) return e;
+#define G4N(suffix) (snprintf(name_buf, sizeof(name_buf), "blk.%d." suffix, l), name_buf)
+    if (!g->router_scale) return TN_ERR_INVALID_WEIGHTS;   /* experts past layer 0 only */
+    g->router_scale[l] = f32_exact(hdr, G4N("ffn_gate_inp.scale"), (size_t)dim);
+    g->expert_scale[l] = f32_exact(hdr, G4N("ffn_down_exps.scale"), (size_t)n_experts);
+    g->pre_norm_2[l] = norm_to_f32(hdr, G4N("pre_ffw_norm_2.weight"), (size_t)dim, store);
+    g->post_norm_1[l] = norm_to_f32(hdr, G4N("post_ffw_norm_1.weight"), (size_t)dim, store);
+    g->post_norm_2[l] = norm_to_f32(hdr, G4N("post_ffw_norm_2.weight"), (size_t)dim, store);
+#undef G4N
+    if (!g->router_scale[l] || !g->expert_scale[l] || !g->pre_norm_2[l] || !g->post_norm_1[l] ||
+        !g->post_norm_2[l])
+        return TN_ERR_INVALID_WEIGHTS;
+    return TN_OK;
 }
 
 /* A shared expert of hdim kept in the file's own type (Llama 4): zero-copy
@@ -4914,6 +4964,15 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
                 w->moe_shared_gate[l] = f32_exact(hdr, name_with(name_buf, l,
                                                   "ffn_gate_inp_shexp.weight"), (size_t)dim);
                 if (!w->moe_shared_gate[l]) return TN_ERR_INVALID_WEIGHTS;
+            }
+            if (re == TN_OK && gemma4)
+                re = gemma4_moe_layer(w, hdr, store, l, dim, gmc.num_experts,
+                                      gmc.expert_hidden_dim);
+            if (re != TN_OK) return re;
+            if (gemma4) {   /* the dense branch beside the experts */
+                LOAD_PROJ(w->w1, "ffn_gate.weight", hidden_dim, dim,        w->w1_type, w->s1);
+                LOAD_PROJ(w->w2, "ffn_down.weight", dim,        hidden_dim, w->w2_type, w->s2);
+                LOAD_PROJ(w->w3, "ffn_up.weight",   hidden_dim, dim,        w->w3_type, w->s3);
             }
             if (strcmp(hdr->arch, "minimax-m2") == 0) {   /* the selection bias */
                 w->moe_probs_b[l] = f32_exact(hdr, name_with(name_buf, l, "exp_probs_b.bias"),

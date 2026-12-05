@@ -55,6 +55,29 @@
 - Not done: llama-server has no way to pin strftime_now's day, so eval_vectors.py records the
   day it ran rather than choosing one.
 
+### 2026-12-05: Gemma 4 26B-A4B's routed experts (wip/w8-models8c, ROADMAP 5.9; row 5-103 part 2)
+
+- What: a `gemma4` file with experts loads (`gemma4_moe_layer`, the gemma4 case of
+  `generic_moe_config`: softmax top-k renormalized, every layer routed) and its layers run
+  `gemma4_moe_ffn` (transformer/gemma4.c) instead of moe_ffn.c: the layer's dense GeGLU FFN
+  (then `post_ffw_norm_1`) and its routed experts (input `pre_ffw_norm_2`, router on
+  rms(x) * `ffn_gate_inp.scale` / sqrt(dim), each weight times `ffn_down_exps.scale[e]`, GELU
+  experts on the fused executor, then `post_ffw_norm_2`), summed, then `post_ffw_norm` and the
+  residual, as llama.cpp's gemma4.cpp. `load_routed_experts` reads a fused `ffn_gate_up_exps`
+  (expert e's gate rows, then its up rows). The fused executor gains GELU (act_type 2).
+  `gemma4_moe_ffn` counts each pick for the expert utilisation summary
+  (`moe_expert_count_hit`). `--expert-stream`, `--imatrix-collect`, `--fit`
+  (`fit_items_build`) and `--fit-measure` (`fit_measure_supported`: the layers do not take the
+  fixed routing) refuse these layers; the GPU modules refuse every Gemma 4 model already
+  (`w->g4`).
+- Checked: the Gemma 4 fixture in the 26B-A4B layout against its scalar reference (one row,
+  batched, paged), six planted bugs each failing it; a random Gemma4ForCausalLM with experts
+  converted by llama.cpp's converter matches transformers fp32 (KL 1.5e-6, top-1 48/48); the
+  real UD-Q4_K_M file answers chat prompts as llama.cpp does (w8-models8 report).
+- Open: the experts through `--expert-stream`, `--imatrix-collect`, `--fit` and
+  `--fit-measure` (fixed routing in `gemma4_moe_ffn`, `ffn_gate_up_exps` in fit's items and
+  `slot_of`); the GPU path. The real file needs the mapped file plus under 2 GB.
+
 ### 2026-12-05: Gemma 4 31B, per-layer KV heads and V from K (wip/w8-models8c, ROADMAP 5.9; row 5-103 part 1)
 
 - What: a `gemma4` file whose `attention.head_count_kv` is an array loads when the sliding

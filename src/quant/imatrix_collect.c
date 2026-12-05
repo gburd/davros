@@ -170,6 +170,13 @@ TernaryError imatrix_collect(const int *tokens, int n_tokens, const ImatCollectO
                         "GQA MoE models only\n");
         return TN_ERR_UNSUPPORTED;
     }
+    /* Gemma 4 26B-A4B's fused ffn_gate_up_exps and its dense branch beside
+     * the experts have no slots here (add_moe_slots names separate gate and
+     * up tensors). */
+    if (mc && mc->is_moe && w->g4) {
+        fprintf(stderr, "Error: --imatrix-collect does not measure Gemma 4's MoE layers yet\n");
+        return TN_ERR_UNSUPPORTED;
+    }
     int n_ctx = opt->n_ctx > 0 ? opt->n_ctx : 512;
     if (n_ctx > s->max_seq_len) n_ctx = s->max_seq_len;
     int n_chunks = n_tokens / n_ctx;

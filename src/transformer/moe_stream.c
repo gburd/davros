@@ -99,6 +99,8 @@ const char *moe_stream_unsupported(const TransformerWeights *w, const Config *cf
                "deepseek2, gpt-oss)";
     if (!w->has_expert_quant || !hdr || !hdr->data_region)
         return "--expert-stream needs the routed experts in a GGUF file";
+    if (w->g4)   /* gemma4_moe_ffn reads the experts from the mapping */
+        return "--expert-stream does not run Gemma 4's experts yet";
     /* The cached experts run only on the fused kernels (moe_experts.c);
      * the legacy per-expert path reads the mapping. */
     if (!moe_fused_enabled())

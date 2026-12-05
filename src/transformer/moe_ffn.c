@@ -99,7 +99,7 @@ static ExpertHits *expert_hits(void) {
     return (ExpertHits *)atomic_load_explicit(&g_track, memory_order_acquire);
 }
 
-static void count_expert_hit(int layer, int e) {
+void moe_expert_count_hit(int layer, int e) {
     ExpertHits *h = expert_hits();
     if (h && layer < h->n_layers && e >= 0 && e < h->n_experts)
         atomic_fetch_add_explicit(&h->hits[(size_t)layer * h->n_experts + e], 1u,
@@ -320,7 +320,7 @@ static void moe_fused_try(RunState *s, const TransformerWeights *w,
     if (frc != 0) return;
     if (routed) {
         for (int i = 0; i < top_k; i++)
-            if (selected[i] < mc->num_experts) count_expert_hit(layer, selected[i]);
+            if (selected[i] < mc->num_experts) moe_expert_count_hit(layer, selected[i]);
     }
     *routed_done = routed;
     *shared_done = shared;
@@ -522,7 +522,7 @@ int moe_ffn_forward_rows_partial(SpecBatchScratch *sb, int n_rows, const Transfo
         for (int i = 0; i < top_k; i++) {
             int e = pick[(size_t)k * n_pick + i];
             if (e < 0) e = -1 - e;   /* a skipped pick still counts as a hit */
-            if (e >= 0 && e < ne) count_expert_hit(layer, e);
+            if (e >= 0 && e < ne) moe_expert_count_hit(layer, e);
         }
     if (t_step) tn_step_timing_add(TN_STEP_16_MOE_ROUTED, tn_step_timing_now_ns() - t_step);
 
@@ -709,7 +709,7 @@ TernaryError moe_ffn_forward(RunState              *s,
         for (int i = 0; i < top_k; i++) {
             int e = selected_experts[i];
             if (e < 0 || e >= num_experts) continue;
-            count_expert_hit(layer, e);
+            moe_expert_count_hit(layer, e);
             gate_ptrs[valid_k] = gate_buf + (size_t)valid_k * expert_hdim;
             up_ptrs  [valid_k] = up_buf   + (size_t)valid_k * expert_hdim;
             down_ptrs[valid_k] = down_buf + (size_t)valid_k * dim;
@@ -814,7 +814,7 @@ TernaryError moe_ffn_forward(RunState              *s,
             float sc  = selected_scores[i];
             if (e < 0 || e >= num_experts) continue;
 
-            count_expert_hit(layer, e);
+            moe_expert_count_hit(layer, e);
 
             if (w->has_expert_quant) {
                 size_t w13_elems = (size_t)dim * (size_t)expert_hdim;

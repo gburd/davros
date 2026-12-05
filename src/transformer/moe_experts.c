@@ -332,6 +332,16 @@ static void swiglu_oai(float *h, const float *u, int n) {
     }
 }
 
+/* GELU with the tanh approximation (Gemma 4's experts, act_type 2), as
+ * ffn.c's ffn_activate. */
+static void gelu_tanh(float *x, int n) {
+    const float c = 0.79788456080286535587989211986876f, a = 0.044715f;
+    for (int i = 0; i < n; i++) {
+        const float v = x[i];
+        x[i] = 0.5f * v * (1.0f + tanhf(c * v * (1.0f + a * v * v)));
+    }
+}
+
 static void act_task(void *arg, int thread_id, int start, int end) {
     (void)thread_id;
     const MoEPlan *m = (const MoEPlan *)arg;
@@ -346,8 +356,9 @@ static void act_task(void *arg, int thread_id, int start, int end) {
         if (m->act_type == 3 && jb->w_gate) {
             swiglu_oai(h, u, jb->hdim);
         } else {
-            if (m->act_type == 1) tn_relu2(h, jb->hdim);
-            else                  tn_silu(h, jb->hdim);
+            if (m->act_type == 1)      tn_relu2(h, jb->hdim);
+            else if (m->act_type == 2) gelu_tanh(h, jb->hdim);
+            else                       tn_silu(h, jb->hdim);
             if (jb->w_gate) tn_vec_mul(h, h, u, jb->hdim);
         }
         if (m->gemm[m->use_exp[us]]) continue;   /* its down GEMM quantizes h itself */

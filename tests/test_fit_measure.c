@@ -299,6 +299,11 @@ static void test_measure_moe(void) {
             it.items[it.n++] = all.items[i];
     TEST_ASSERT(it.n == 2 && it.items[0].also, "the gate item carries the up tensor");
     TEST_ASSERT(fit_measure_supported(&src), "a Mixtral source can be measured");
+    /* Gemma 4's MoE FFN routes on its own (no fixed routing): refused. */
+    struct Gemma4Weights *g4 = M.weights.g4;
+    M.weights.g4 = (struct Gemma4Weights *)&src;
+    TEST_ASSERT(!fit_measure_supported(&src), "a Gemma 4 MoE source is refused");
+    M.weights.g4 = g4;
     tn_i8 *w1 = M.weights.moe_w1[0][1], *w3 = M.weights.moe_w3[0][1];
     const int t13 = M.weights.expert_w13_quant_per_layer[0];
     FitMeasureSet set;
