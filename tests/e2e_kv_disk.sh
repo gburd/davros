@@ -252,11 +252,14 @@ kb() { awk -v k="$2:" '$1 == k { print $2 }' "/proc/$(pgrep -P "$1" | head -1)/s
 peak() {
     start "$PORT" "$1" --parallel 8 --ctx-size 8192 || return 1
     sleep 1
-    local r0 rs
+    local r0 rs line
     r0=$(kb "$SPID" VmRSS)
     rs=$(burst "$PORT" 8)
-    echo "$(($(kb "$SPID" VmHWM) - r0)) $(disk "$PORT" loads) $rs"
+    line="$(($(kb "$SPID" VmHWM) - r0)) $(disk "$PORT" loads) $rs"
+    # Stopped before the line goes out: read returns on it, and the next
+    # server must not find this one still on the port.
     stop "$SPID"
+    echo "$line"
 }
 start "$PORT" "$TMP/r0.log" --parallel 8 --ctx-size 8192 || exit 1
 read -r _ cold4c < <(burst "$PORT" 1)
