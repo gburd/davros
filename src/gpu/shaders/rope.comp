@@ -15,11 +15,41 @@ layout(push_constant, scalar) uniform P {
     float freq_scale, ext_factor, attn_factor, corr0, corr1;
 } p;
 
+// sin and cos of x to about 1.3e-7 absolute (glibc's sinf and cosf: 3.3e-8). Vulkan lets
+// sin() and cos() be off by 2^-11 inside [-pi, pi] and leaves larger angles unbounded, and
+// Mesa ANV's are: on a UHD 630 they moved SmolLM2-1.7B's logits 1.4e-3 from the CPU's (row
+// 5-145). x - j pi/2 subtracts pi/2 in pieces of 4 significant bits, so every product
+// j * piece is exact while j < 2^20 (|x| < 1.6e6); `precise` keeps the compiler from
+// reassociating or fusing them. Then cephes' minimax polynomials on [-pi/4, pi/4].
+// shortcut: angles past 1.6e6 (positions past 1.6 million at frequency 1) lose accuracy; add
+// pieces if a context gets that long.
+vec2 sin_cos(float x) {
+    precise float j = roundEven(x * 0.636619772);
+    precise float r = x - j * 1.5;
+    r = r - j * 0.0703125;
+    r = r - j * 0.000457763671875;
+    r = r - j * 2.47955322265625e-05;
+    r = r - j * 1.1920928955078125e-06;
+    r = r - j * 7.450580596923828e-08;
+    r = r - j * 9.313225746154785e-10;
+    r = r - j * 6.07710062827671e-11;
+    precise float r2 = r * r;
+    precise float s = r + r * r2 * (-1.6666654611e-1 + r2 * (8.3321608736e-3 +
+                                                             r2 * -1.9515295891e-4));
+    precise float c = 1.0 - 0.5 * r2 + r2 * r2 * (4.166664568298827e-2 +
+                      r2 * (-1.388731625493765e-3 + r2 * 2.443315711809948e-5));
+    int q = int(j) & 3;
+    return q == 0 ? vec2(s, c) : q == 1 ? vec2(c, -s) : q == 2 ? vec2(-s, -c) : vec2(-c, s);
+}
+
 // rope.c's rope_yarn_ramp_r: 1 extrapolates (unscaled angle), 0 interpolates.
 float yarn_ramp(uint i) {
     float y = (float(i) - p.corr0) / max(p.corr1 - p.corr0, 0.001);
     return 1.0 - clamp(y, 0.0, 1.0);
 }
+// The row's hd/2 angles' cos and sin, scaled (hd <= 256, vk_model.c's head width bound):
+// every head of the row rotates by them, as rope.c's rope_angles computes them once a token.
+shared vec2 cs_[128];
 void main() {
     uint r = gl_WorkGroupID.x;
     if (r >= p.rows) return;
@@ -28,8 +58,7 @@ void main() {
     float fpos = float(POS.v[r]);
     uint half_ = p.hd / 2;
     uint total = (p.nq + p.nk) * half_;
-    for (uint t = gl_LocalInvocationID.x; t < total; t += LOCAL) {
-        uint h = t / half_, i = t % half_;
+    for (uint i = gl_LocalInvocationID.x; i < half_; i += LOCAL) {
         float th_ext = fpos * F.v[i];
         float th = p.freq_scale * th_ext;
         float ms = p.attn_factor;
@@ -38,7 +67,12 @@ void main() {
             th = th * (1.0 - ramp) + th_ext * ramp;
             ms *= 1.0 + 0.1 * log(1.0 / p.freq_scale);
         }
-        float c = cos(th) * ms, s = sin(th) * ms;
+        cs_[i] = sin_cos(th).yx * ms;
+    }
+    barrier();
+    for (uint t = gl_LocalInvocationID.x; t < total; t += LOCAL) {
+        uint h = t / half_, i = t % half_;
+        float c = cs_[i].x, s = cs_[i].y;
         uint a, b;
         if (p.layout_ == 1) { a = i; b = i + half_; } else { a = 2 * i; b = 2 * i + 1; }
         if (h < p.nq) {

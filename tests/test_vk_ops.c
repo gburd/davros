@@ -32,6 +32,7 @@
 #include "gpu/vk.h"
 #include "gpu/vk_model.h"
 #include "math/matmul_trellis.h"
+#include "math/rope.h"
 #include "quant/rht.h"
 #include "quant/trellis.h"
 
@@ -400,6 +401,66 @@ static void test_moe_mv(VkCtx *vk) {
             free(wall); free(ref); free(x); free(a); free(b);
         }
     vk_pipe_free(vk, pmm); vk_pipe_free(vk, pmv);
+}
+
+/* RoPE (rope.comp) against the CPU's (math/rope.c, apply_rope_ex) on one random
+ * q and k row at positions out to 300,000, SmolLM2-1.7B's shape (32 heads of 64, theta
+ * 130000), NEOX and NORM pairs, values in [-1, 1). Both sides compute the same f32
+ * angles, so the outputs differ by the two sin/cos implementations' errors (glibc's about
+ * 3e-8, rope.comp's 1.3e-7) and rounding: each within ROPE_TOL of the CPU's. */
+#define ROPE_TOL 2e-6
+static void test_rope(VkCtx *vk) {
+    typedef struct {
+        uint64_t q, k, pos, freq;
+        uint32_t rows, nq, nk, hd, layout;
+        float freq_scale, ext_factor, attn_factor, corr0, corr1;
+    } PRope;
+    static const int ps[8] = { 0, 1, 37, 1000, 4095, 32767, 131071, 300000 };
+    enum { NQ = 32, NK = 32, HD = 64, R = 8 };
+    const uint32_t loc[1] = { 256 };
+    VkPipe *pr = vk_pipe_new(vk, VKS_ROPE, VKS_ROPE_LEN, sizeof(PRope), loc, 1);
+    TEST_ASSERT(pr != NULL, "rope pipeline");
+    float freq[HD / 2];
+    rope_precompute_freqs(freq, HD, 130000.0f);
+    size_t qn = (size_t)R * NQ * HD, kn = (size_t)R * NK * HD;
+    float *q = (float *)malloc((qn + kn) * 4 * 2), *k = q + qn, *gq = k + kn;
+    VkBuf *bq = vk_buf_new(vk, qn * 4, 0), *bk = vk_buf_new(vk, kn * 4, 0);
+    VkBuf *bp = vk_buf_new(vk, sizeof(ps), 0), *bf = vk_buf_new(vk, sizeof(freq), 0);
+    for (int layout = 0; pr && layout < 2; layout++) {
+        for (size_t i = 0; i < qn + kn; i++) q[i] = frand();
+        vk_upload(vk, bq, 0, q, qn * 4);
+        vk_upload(vk, bk, 0, k, kn * 4);
+        vk_upload(vk, bp, 0, ps, sizeof(ps));
+        vk_upload(vk, bf, 0, freq, sizeof(freq));
+        PRope p = { vk_buf_addr(bq), vk_buf_addr(bk), vk_buf_addr(bp), vk_buf_addr(bf), R, NQ,
+                    NK, HD, (uint32_t)layout, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+        vk_begin(vk);
+        vk_dispatch(vk, pr, &p, R, 1, 1);
+        vk_submit_wait(vk);
+        vk_download(vk, bq, 0, gq, qn * 4);
+        vk_download(vk, bk, 0, gq + qn, kn * 4);
+        const float corr[2] = { 0.0f, 0.0f };
+        double worst = 0;
+        int at = 0;
+        for (int r = 0; r < R; r++) {
+            float *qr = q + (size_t)r * NQ * HD, *kr = k + (size_t)r * NK * HD;
+            apply_rope_ex(qr, kr, freq, HD, ps[r], NQ, NK, 1.0f, 0.0f, 1.0f, corr, layout);
+            const float *gr[2] = { gq + (size_t)r * NQ * HD, gq + qn + (size_t)r * NK * HD };
+            const float *cr[2] = { qr, kr };
+            for (int s = 0; s < 2; s++)
+                for (int i = 0; i < NQ * HD; i++) {
+                    double e = fabs((double)gr[s][i] - cr[s][i]);
+                    if (e > worst) { worst = e; at = ps[r]; }
+                }
+        }
+        printf("  rope (%s pairs), positions 0..300000: worst |gpu - cpu| %.2e (position %d)\n",
+               layout ? "NEOX" : "NORM", worst, at);
+        TEST_ASSERT(worst < ROPE_TOL, "rope.comp matches rope.c out to 300,000 positions");
+    }
+    VkBuf *bs[4] = { bq, bk, bp, bf };
+    for (int i = 0; i < 4; i++) vk_buf_free(vk, bs[i]);
+    free(q);
+    vk_pipe_free(vk, pr);
 }
 
 /* The last part's classifier step at one row, as vk_model.c records it
@@ -1403,6 +1464,7 @@ int main(void) {
     }
     test_trellis(vk);
     test_head_copy(vk, pv, rpw);
+    test_rope(vk);
     test_kv_q8(vk, 128);
     test_kv_q8(vk, 64);
     VkPipe *const tp4[4] = { pv, pm, pc, ps };

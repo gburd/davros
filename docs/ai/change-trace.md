@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-06: Vulkan RoPE computes its own sin and cos (wip/w8-vk8-rope, row 5-145)
+
+- What: rope.comp's rotation angles go through `sin_cos()`: x - j pi/2 in eight pieces of 4
+  significant bits (exact products while j < 2^20, |x| < 1.6e6), `precise`, then cephes'
+  polynomials on [-pi/4, pi/4]; 1.3e-7 absolute against 3.3e-8 for glibc. test_vk_ops
+  test_rope compares rope.comp with rope.c at positions 0 to 300,000, both pair layouts.
+- Why: GLSL sin() and cos() are only bounded to 2^-11 inside [-pi, pi] and not at all
+  outside it, and Mesa ANV's are that loose: on a UHD 630 they were off by about 5e-5 at
+  positions 1 to 32767 and wrong outright by 131071 (0.83; 2.58 at position 300,000).
+  SmolLM2-1.7B's logits moved 1.4e-3 from the CPU's at position 37 with a 16-position
+  window: layer 7 turned the rotation error in q and k into 12 times its size (random noise
+  of that size: 0.4-1.5 times). llvmpipe's and NVIDIA's are accurate. CUDA's rope_kernel
+  uses cosf/sinf (accurate without --use_fast_math) and is unchanged.
+- Affected: src/gpu/shaders/rope.comp, tests/test_vk_ops.c.
+
 ### 2026-12-06: auto serves a model the CPU's parts refuse on the CPU, not a split (wip/w8-place-153, ROADMAP 5.3, row 5-153)
 
 - What: choose_mode (cli/device_setup.c) asks dv_backend_cpu()->supported() before it splits a
