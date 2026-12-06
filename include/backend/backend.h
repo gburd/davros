@@ -68,7 +68,12 @@
  * encoder's largest pass against the device's room; for a module of an
  * older ABI, which has none, auto skips that check). */
 #define DV_ABI_ENC_SCRATCH 19
-#define DV_BACKEND_ABI DV_ABI_ENC_SCRATCH
+/* The ABI that added DvPartSpec.attention (--gpu-attention at create, so
+ * part_fixed_bytes counts what the kernel needs, row 5-154): a module of
+ * an older ABI never reads it, so the host switches its part after
+ * create (set_attention) as before. */
+#define DV_ABI_PART_ATTENTION 20
+#define DV_BACKEND_ABI DV_ABI_PART_ATTENTION
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -235,6 +240,11 @@ typedef struct {
      * host_ffn_supported accepted the model. Must outlive the part.
      * Same ABI as host_ffn_supported. */
     const DvHostFfn *host_ffn;
+    /* The attention kernel the part runs from create (ABI
+     * DV_ABI_PART_ATTENTION; 0, DV_ATTN_HEAD, the default): part_create
+     * makes its buffers and part_fixed_bytes counts them. A part that
+     * cannot run it (GQA past 8 query heads per KV head) keeps head. */
+    int attention;
 } DvPartSpec;
 
 /* One step's rows. Exactly one of tokens (l0 == 0) and x (l0 > 0) is set. */
@@ -483,6 +493,15 @@ static inline int dv_device_host_memory(const DvBackendOps *ops, const DvDevice 
  * module predates the op. */
 static inline size_t dv_device_free(const DvBackendOps *ops, const DvDevice *d) {
     return dv_op_has(ops, device_free) ? ops->device_free(d) : 0;
+}
+
+/* The DvPartSpec.attention to give a part of ops's module for `want` (the
+ * --gpu-attention kind): want for a module of ABI DV_ABI_PART_ATTENTION
+ * or later, else DV_ATTN_HEAD, which such a module's create took anyway
+ * (it never reads the field); its caller switches the part after create
+ * (set_attention). */
+static inline int dv_spec_attention(const DvBackendOps *ops, int want) {
+    return ops && ops->abi >= DV_ABI_PART_ATTENTION ? want : DV_ATTN_HEAD;
 }
 
 /* d's driver line (DvBackendOps.device_driver) into buf, or "unknown" when

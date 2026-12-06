@@ -50,7 +50,13 @@ static uint64_t key_hash(const PlacementKey *k, const char *tag) {
     return kv_disk_file_id(buf, len, len);
 }
 
-uint64_t placement_cache_key(const PlacementKey *k) { return key_hash(k, ""); }
+uint64_t placement_cache_key(const PlacementKey *k, const char *gpu_attention) {
+    /* The GPU part plan_fit times runs the kernel --gpu-attention names.
+     * Only gqa adds a tag, so the default key, and every decision cached
+     * under it, stays valid. */
+    int gqa = gpu_attention && strcmp(gpu_attention, "gqa") == 0;
+    return key_hash(k, gqa ? "fit|gqa" : "");
+}
 
 uint64_t placement_split_key(const PlacementKey *k, const char *gpu_attention) {
     /* --gpu-attention changes the GPU part's step time (not its bound). */

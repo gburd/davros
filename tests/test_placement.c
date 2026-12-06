@@ -699,24 +699,26 @@ static void edit_field(const char *path, int i, const char *v) {
 }
 
 /* The placement cache: a saved decision comes back bit for bit under its
- * key; another model, driver, thread count or --parallel is another key;
- * a damaged file is a miss. */
+ * key; another model, driver, thread count, --parallel or --gpu-attention
+ * gqa is another key; a damaged file is a miss. */
 static void test_cache(void) {
     PlacementKey k = { 0x1234, "Intel(R) Core(TM) i7-8850H|avx2|cls0", "NVIDIA GeForce GTX 1050 Ti",
                        "NVK Mesa 25.2 1 api 4206592", "vulkan", 12, 4, 256, -1 };
-    uint64_t key = placement_cache_key(&k);
+    uint64_t key = placement_cache_key(&k, NULL);
     PlacementKey o = k;
     o.model_id = 0x1235;
-    TEST_ASSERT(placement_cache_key(&o) != key, "another model: another key");
+    TEST_ASSERT(placement_cache_key(&o, NULL) != key, "another model: another key");
     o = k; o.driver = "NVK Mesa 25.3 1 api 4206592";
-    TEST_ASSERT(placement_cache_key(&o) != key, "another driver: another key");
+    TEST_ASSERT(placement_cache_key(&o, NULL) != key, "another driver: another key");
     o = k; o.threads = 8;
-    TEST_ASSERT(placement_cache_key(&o) != key, "another thread count: another key");
+    TEST_ASSERT(placement_cache_key(&o, NULL) != key, "another thread count: another key");
     o = k; o.slots = 16;
-    TEST_ASSERT(placement_cache_key(&o) != key, "another --parallel: another key");
+    TEST_ASSERT(placement_cache_key(&o, NULL) != key, "another --parallel: another key");
     o = k; o.device = "NVIDIA GeForce GTX 1050"; o.driver = " Ti NVK Mesa 25.2 1 api 4206592";
-    TEST_ASSERT(placement_cache_key(&o) != key, "a name boundary moved: another key");
-    TEST_ASSERT(placement_cache_key(&k) == key, "the same key twice");
+    TEST_ASSERT(placement_cache_key(&o, NULL) != key, "a name boundary moved: another key");
+    TEST_ASSERT(placement_cache_key(&k, NULL) == key, "the same key twice");
+    TEST_ASSERT(placement_cache_key(&k, "head") == key, "--gpu-attention head: the default key");
+    TEST_ASSERT(placement_cache_key(&k, "gqa") != key, "--gpu-attention gqa: another key");
 
     char dir[600];
     snprintf(dir, sizeof(dir), "%s", tn_test_tmp("placement-cache"));
@@ -1022,7 +1024,8 @@ static void test_context_72b(void) {
 static size_t stub_fixed(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
                          const DvPartSpec *spec) {
     (void)d; (void)cfg; (void)w;
-    return (size_t)(spec->l1 - spec->l0) * 1000 + (size_t)spec->max_seq;
+    return (size_t)(spec->l1 - spec->l0) * 1000 + (size_t)spec->max_seq +
+           (spec->attention == DV_ATTN_GQA ? 7 : 0);   /* GQA's partials */
 }
 
 static size_t stub_fixed_none(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
@@ -1050,13 +1053,13 @@ static void test_part_bytes(void) {
     est.name = "estimate";
     /* Step 1: a backend without a count: the file's share. */
     const size_t file = 1187801280, head = (size_t)128256 * 2560 * 2;
-    GpuPartSize all = { 0, L, 256, 512, file };
+    GpuPartSize all = { 0, L, 256, 512, file, DV_ATTN_HEAD };
     TEST_ASSERT_EQ(device_part_bytes(&est, NULL, &cfg, &w, NULL, &all), file / L * L,
                    "a whole model without a count: the file's share, no head on top");
-    GpuPartSize back = { 12, L, 256, 512, file };
+    GpuPartSize back = { 12, L, 256, 512, file, DV_ATTN_HEAD };
     TEST_ASSERT_EQ(device_part_bytes(&est, NULL, &cfg, &w, NULL, &back), file / L * 12 + head,
                    "the last layers without the first: their share and the F16 head");
-    GpuPartSize front = { 0, 12, 256, 512, file };
+    GpuPartSize front = { 0, 12, 256, 512, file, DV_ATTN_HEAD };
     TEST_ASSERT_EQ(device_part_bytes(&est, NULL, &cfg, &w, NULL, &front), file / L * 12,
                    "the first layers: their share, no head");
     /* Step 2: a backend's own count, and its estimate when the count fails. */
@@ -1065,6 +1068,19 @@ static void test_part_bytes(void) {
     cnt.part_fixed_bytes = stub_fixed;
     TEST_ASSERT_EQ(device_part_bytes(&cnt, NULL, &cfg, &w, NULL, &all), (size_t)L * 1000 + 256,
                    "a backend's own count when it has one");
+    /* 5-154: --gpu-attention gqa reaches the count of a module that reads
+     * DvPartSpec.attention (ABI 20); one of ABI 19 is asked for head, what
+     * its create makes. The default is head either way. */
+    cnt.abi = DV_ABI_PART_ATTENTION;
+    GpuPartSize gqa = all;
+    gqa.attention = DV_ATTN_GQA;
+    TEST_ASSERT_EQ(device_part_bytes(&cnt, NULL, &cfg, &w, NULL, &gqa), (size_t)L * 1000 + 256 + 7,
+                   "--gpu-attention gqa: an ABI 20 module counts the part with GQA");
+    TEST_ASSERT_EQ(device_part_bytes(&cnt, NULL, &cfg, &w, NULL, &all), (size_t)L * 1000 + 256,
+                   "the default: an ABI 20 module counts the part with head attention");
+    cnt.abi = DV_ABI_PART_ATTENTION - 1;
+    TEST_ASSERT_EQ(device_part_bytes(&cnt, NULL, &cfg, &w, NULL, &gqa), (size_t)L * 1000 + 256,
+                   "--gpu-attention gqa: an ABI 19 module is asked for head attention");
     cnt.part_fixed_bytes = stub_fixed_none;
     TEST_ASSERT_EQ(device_part_bytes(&cnt, NULL, &cfg, &w, NULL, &back), file / L * 12 + head,
                    "a count of 0: the estimate");
@@ -1114,7 +1130,7 @@ static void test_part_ctx(void) {
     cnt.name = "counted";
     cnt.part_fixed_bytes = stub_fixed_split;
     cnt.kv_bytes_per_pos = stub_kv_1k;
-    GpuPartSize ps = { 0, 24, 4096, 512, 0 };
+    GpuPartSize ps = { 0, 24, 4096, 512, 0, DV_ATTN_HEAD };
     /* 1.1 GB: 1.0 GB and the KV of 4096 positions fit only without the
      * scratch; the count at 4096 (1.14 GB) alone is over. */
     TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1100000000, 1), 512,

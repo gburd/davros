@@ -1122,6 +1122,17 @@ static int rows_split_conf(int *ctx, int *chunk, int *wgs) {
     return rs && rs[0] == '0';
 }
 
+/* The attention kernel a part takes at create: GQA when the caller asks
+ * for it (DvPartSpec.attention, --gpu-attention gqa) or DAVROS_VK_ATTN=gqa
+ * does, and the model has at most ATTN_GQA_MAXG query heads per KV head;
+ * else head. vk_model_create_split and vk_model_fixed_bytes both ask it,
+ * so the count holds the partials create makes. */
+static int attn_at_create(int attn, int nq, int nk) {
+    const char *ak = getenv("DAVROS_VK_ATTN");
+    int want = attn == VK_ATTN_GQA || (ak && strcmp(ak, "gqa") == 0);
+    return want && nk > 0 && nq / nk <= ATTN_GQA_MAXG ? VK_ATTN_GQA : VK_ATTN_HEAD;
+}
+
 /* Whether any MoE layer of [l0, l1) keeps its experts on the GPU (the
  * MoE pipelines and scratch are made only then). */
 static int gpu_experts(const VkModel *m, int l0, int l1) {
@@ -1139,8 +1150,8 @@ VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights 
 VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                                int l0, int l1, int n_slots, int max_seq, int max_rows, int kv,
                                char *err, size_t err_cap) {
-    return vk_model_create_split(vk, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, kv, NULL, err,
-                                 err_cap);
+    return vk_model_create_split(vk, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, kv,
+                                 VK_ATTN_HEAD, NULL, err, err_cap);
 }
 
 /* The candidate shapes {LOCAL, WM, WN, TM, TN, KB} for Q4_K's prompt matmul (2026-12-03, row
@@ -1336,8 +1347,8 @@ static void kq_cs_probe(VkModel *m) {
 
 VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWeights *w,
                                const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
-                               int max_rows, int kv, const DvHostFfn *host, char *err,
-                               size_t err_cap) {
+                               int max_rows, int kv, int attn, const DvHostFfn *host,
+                               char *err, size_t err_cap) {
     if (!vk || !cfg || !w || l0 < 0 || l0 >= l1 || l1 > cfg->n_layers ||
         (host && (!host->layers || !host->run))) {
         if (err && err_cap) snprintf(err, err_cap, "bad layer range %d-%d", l0, l1 - 1);
@@ -1569,11 +1580,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     m->attn_split = -1;   /* auto: each row's chunks by its own context (forward_begin_x) */
     if (getenv("DAVROS_VK_ATTN_SPLIT")) m->attn_split = atoi(getenv("DAVROS_VK_ATTN_SPLIT"));
     vk_pipe_set_name(m->p_attn_gqa, "attn_gqa");
-    m->attn_kind = VK_ATTN_HEAD;
-    {
-        const char *ak = getenv("DAVROS_VK_ATTN");
-        if (ak && strcmp(ak, "gqa") == 0 && m->nq / m->nk <= ATTN_GQA_MAXG) m->attn_kind = VK_ATTN_GQA;
-    }
+    m->attn_kind = attn_at_create(attn, m->nq, m->nk);
     m->p_silu   = vk_pipe_new(vk, VKS_SILU_MUL, VKS_SILU_MUL_LEN, 24, local, 1);
     m->p_qk_norm = vk_pipe_new(vk, VKS_QK_NORM, VKS_QK_NORM_LEN, (uint32_t)sizeof(PQkNorm), local, 1);
     vk_pipe_set_name(m->p_qk_norm, "qk_norm");
@@ -1901,7 +1908,7 @@ static size_t head_dev_bytes(const TransformerWeights *w, int dim, int vocab) {
 
 size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const TransformerWeights *w,
                             const MoEConfig *mc, int l0, int l1, int max_seq, int max_rows,
-                            const unsigned char *host, int host_bufs) {
+                            int attn, const unsigned char *host, int host_bufs) {
     if (!cfg || !w || l0 < 0 || l1 <= l0 || l1 > cfg->n_layers || max_seq < 1 || max_rows < 1)
         return 0;
     const size_t R = (size_t)max_rows, dim = (size_t)cfg->dim, hid = (size_t)cfg->hidden_dim;
@@ -1939,15 +1946,14 @@ size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const Transforme
         total += R * wide + R * (wide / 32) * 8;
     }
     /* Step 3: attention's split-K partials made at create: attn_rows' for
-     * a context that reaches its split, GQA's when DAVROS_VK_ATTN=gqa asks
-     * for it at create. NB: --gpu-attention gqa switches a part after
-     * create (vk_model_set_attention): those partials come out of what the
-     * part leaves free, and the part keeps head attention without room. */
+     * a context that reaches its split, GQA's when create takes the GQA
+     * kernel (attn_at_create). NB: a switch to GQA after create
+     * (vk_model_set_attention) takes those partials from what the part
+     * leaves free, and the part keeps head attention without room. */
     int rctx, rchunk, rwgs;
     if ((hd == 64 || hd == 128) && !rows_split_conf(&rctx, &rchunk, &rwgs) && max_seq >= rctx)
         total += R * nq * ROWS_MAX_SPLIT * (hd + 2) * 4;
-    const char *ak = getenv("DAVROS_VK_ATTN");
-    if (ak && strcmp(ak, "gqa") == 0 && cfg->n_heads / cfg->n_kv_heads <= ATTN_GQA_MAXG)
+    if (attn_at_create(attn, cfg->n_heads, cfg->n_kv_heads) == VK_ATTN_GQA)
         total += R * nq * ATTN_MAX_SPLIT * (hd + 2) * 4;
     /* Step 4: the logits on the device and the step's upload buffer, and
      * the readbacks where host memory is the device's (host_bufs). */

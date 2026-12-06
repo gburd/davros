@@ -1176,22 +1176,27 @@ static void q8_0_conversion(void) {
  * discrete device's count leaves out the logits readback (host RAM). On a
  * device with integer dots (vk8, part 7's) the count takes the 8-bit input
  * codes at every row, an upper bound: the part may quantize fewer rows at
- * a time, so there the count covers the part, within those codes' bytes. */
+ * a time, so there the count covers the part, within those codes' bytes.
+ * 5-154: a part made with GQA attention at create (DvPartSpec.attention)
+ * holds its split-K partials, and its count holds them too; the first case
+ * again with GQA must count more than it by exactly those partials. */
 static void part_count_check(VkCtx *vk, LoadedModel *M) {
     const Config *cfg = &M->config;
     const int n = cfg->n_layers, hm = vk_device_is_host_memory(vk);
-    const int cases[4][3] = { { 0, 256, 512 }, { n / 2, 256, 512 }, { 0, 1024, 64 },
-                              { n / 2, 256, 16 } };
+    const int cases[5][4] = { { 0, 256, 512, VK_ATTN_HEAD }, { n / 2, 256, 512, VK_ATTN_HEAD },
+                              { 0, 1024, 64, VK_ATTN_HEAD }, { n / 2, 256, 16, VK_ATTN_HEAD },
+                              { 0, 256, 512, VK_ATTN_GQA } };
+    size_t head0 = 0;
     const MoEConfig *mc = &M->moe_config;
     const int hd = mc->has_qk_norm && mc->attn_head_dim > 0 ? mc->attn_head_dim
                                                             : cfg->dim / cfg->n_heads;
     size_t wide = (size_t)(cfg->hidden_dim > cfg->dim ? cfg->hidden_dim : cfg->dim);
     if ((size_t)hd * (size_t)cfg->n_heads > wide) wide = (size_t)hd * (size_t)cfg->n_heads;
-    for (int c = 0; c < 4; c++) {
-        const int l0 = cases[c][0], seq = cases[c][1], rows = cases[c][2];
+    for (int c = 0; c < 5; c++) {
+        const int l0 = cases[c][0], seq = cases[c][1], rows = cases[c][2], attn = cases[c][3];
         char err[256] = "";
-        VkModel *g = vk_model_create_range(vk, cfg, &M->weights, &M->moe_config, l0, n, 1, seq,
-                                           rows, VK_KV_DEFAULT, err, sizeof(err));
+        VkModel *g = vk_model_create_split(vk, cfg, &M->weights, &M->moe_config, l0, n, 1, seq,
+                                           rows, VK_KV_DEFAULT, attn, NULL, err, sizeof(err));
         if (!g) {
             printf("  part %d-%d at %d rows: %s (count not checked)\n", l0, n - 1, rows, err);
             continue;
@@ -1201,9 +1206,17 @@ static void part_count_check(VkCtx *vk, LoadedModel *M) {
         const size_t held = vk_model_device_bytes(g) - kv;
         const size_t readback = hm ? 0 : (size_t)rows * (size_t)cfg->vocab_size * 4;
         const size_t count = vk_model_fixed_bytes(vk, cfg, &M->weights, &M->moe_config, l0, n,
-                                                  seq, rows, NULL, hm) + readback;
-        printf("  part %d-%d, %d positions, %d rows: holds %.4f GB besides its KV, counted "
-               "%.4f GB\n", l0, n - 1, seq, rows, (double)held / 1e9, (double)count / 1e9);
+                                                  seq, rows, attn, NULL, hm) + readback;
+        printf("  part %d-%d, %d positions, %d rows%s: holds %.4f GB besides its KV, counted "
+               "%.4f GB\n", l0, n - 1, seq, rows, attn == VK_ATTN_GQA ? ", GQA" : "",
+               (double)held / 1e9, (double)count / 1e9);
+        if (c == 0) head0 = count;
+        if (attn == VK_ATTN_GQA && vk_model_attention(g) == VK_ATTN_GQA) {
+            const size_t nq = (size_t)cfg->n_heads;
+            const size_t part = (size_t)rows * nq * 32 * (size_t)(hd + 2) * 4;
+            TEST_ASSERT(head0 > 0 && count == head0 + part,
+                        "a GQA part's count is the head part's and its split-K partials");
+        }
         if (!vk_has_idot(vk)) {
             TEST_ASSERT_EQ(count, held, "vk_model_fixed_bytes is the part's bytes besides its KV");
         } else {

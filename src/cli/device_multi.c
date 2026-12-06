@@ -40,6 +40,7 @@ typedef struct {
     char                spec[40];   /* as written: "vulkan:1", "cpu"; a run: its first "+n" */
     int                 is_cpu;
     int                 exact;      /* the backend counts a part's bytes (part_fixed_bytes) */
+    int                 attention;  /* DvPartSpec.attention its parts take (dv_spec_attention) */
     size_t              room;       /* bytes its weights and KV may take (a run: on each device) */
     int                 tp;         /* devices in the run (0 or 1: one device) */
     DvDevice           *tp_dev[DV_TP_MAX];
@@ -220,10 +221,11 @@ static int open_all(const char *list, const Config *cfg, const TransformerWeight
 /* The bytes each device may give the model (device_part_room of
  * device_room: its free memory, and free RAM for an integrated GPU). The
  * CPU: unbounded here; its KV is held to the host's budget (fit_ctx). */
-static void size_rooms(MultiDev *d, int n) {
+static void size_rooms(MultiDev *d, int n, int attention) {
     for (int i = 0; i < n; i++) {
         if (d[i].is_cpu) { d[i].room = (size_t)-1; continue; }
         d[i].exact = dv_op_has(d[i].ops, part_fixed_bytes);
+        d[i].attention = dv_spec_attention(d[i].ops, attention);
         d[i].room = device_part_room(d[i].ops, d[i].dev, device_room(d[i].ops, d[i].dev));
     }
 }
@@ -236,7 +238,7 @@ static void size_rooms(MultiDev *d, int n) {
 static size_t part_fixed(const MultiDev *di, const Config *cfg, const TransformerWeights *w,
                          const MoEConfig *mc, size_t file, int l0, int l1, int max_seq, int rows) {
     if (di->tp > 1) {   /* a run: its largest rank's share */
-        DvPartSpec s = { l0, l1, 1, max_seq, rows, mc, NULL };
+        DvPartSpec s = { l0, l1, 1, max_seq, rows, mc, NULL, di->attention };
         size_t most = 0;
         for (int r = 0; r < di->tp; r++) {
             size_t b = di->ops->tp_fixed_bytes(cfg, w, &s, r, di->tp);
@@ -246,10 +248,10 @@ static size_t part_fixed(const MultiDev *di, const Config *cfg, const Transforme
         return most;
     }
     if (di->exact) {
-        DvPartSpec s = { l0, l1, 1, max_seq, rows, mc, NULL };
+        DvPartSpec s = { l0, l1, 1, max_seq, rows, mc, NULL, di->attention };
         return di->ops->part_fixed_bytes(di->dev, cfg, w, &s);
     }
-    const GpuPartSize ps = { l0, l1, max_seq, rows, file };
+    const GpuPartSize ps = { l0, l1, max_seq, rows, file, di->attention };
     return device_part_bytes(di->ops, di->dev, cfg, w, mc, &ps);
 }
 
@@ -340,7 +342,7 @@ static int probe_cost(const MultiDev *di, int first, int last, const Config *cfg
     double t[2] = { 0, 0 };
     for (int k = 0; k < 2; k++) {
         int l0 = last ? n - len[k] : first ? 0 : (n - len[k]) / 2;
-        DvPartSpec s = { l0, l0 + len[k], 1, 64, rows, mc, NULL };
+        DvPartSpec s = { l0, l0 + len[k], 1, 64, rows, mc, NULL, di->attention };
         DvPart *p = part_on(di, cfg, w, &s, err, cap);
         if (!p) return -1;
         t[k] = step_best(di->ops, p, rows, cfg, l0 == 0);
@@ -568,7 +570,7 @@ static void warn_if_one_beats(ApiContext *ctx, const MultiDev *d0, const Config 
     }
     if (piped && groups * slowest > list) list = groups * slowest;
     char err[256] = "";
-    DvPartSpec s = { 0, n, 1, probe_ctx, rows, mc, NULL };
+    DvPartSpec s = { 0, n, 1, probe_ctx, rows, mc, NULL, d0->attention };
     DvPart *one = part_on(d0, cfg, w, &s, err, sizeof(err));
     double alone = one ? step_best(d0->ops, one, rows, cfg, 1) : 0;
     if (one) d0->ops->part_free(one);
@@ -592,7 +594,8 @@ static int make_parts(ApiContext *ctx, MultiDev *d, int nd, const int *layers, c
             close_one(&d[i]);
             continue;
         }
-        DvPartSpec s = { l0, l0 + layers[i], o->slots, ctx_len, o->rows, mc, NULL };
+        DvPartSpec s = { l0, l0 + layers[i], o->slots, ctx_len, o->rows, mc, NULL,
+                         d[i].attention };
         char err[256] = "";
         DvPart *p = part_on(&d[i], cfg, w, &s, err, sizeof(err));
         if (!p) {
@@ -638,7 +641,7 @@ int device_setup_multi(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     /* Step 1: open every device, then the split: --gpu-layers' list, or
      * measured. */
     if (open_all(o->device, cfg, w, mc, tp, o, d, &nd) != 0) return -1;
-    size_rooms(d, nd);
+    size_rooms(d, nd, device_attention(o));
     /* --tensor-parallel: the list's runs are its entries from here on. */
     if (group_runs(d, &nd, o->tp, cfg, w, mc, o->device) != 0) return -1;
     int ctx_len = max_seq;

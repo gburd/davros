@@ -40,6 +40,9 @@
  *   abi18: an ABI 18 module (DvHostFfn's three, before enc_scratch_bytes):
  *         the same table as 17's; the host must load it without
  *         enc_scratch_bytes, which --placement auto then skips.
+ *   abi19: an ABI 19 module (enc_scratch_bytes, before DvPartSpec.attention):
+ *         a full-length table (ABI 20 added no op); the host must load it,
+ *         and give its parts head attention at create (dv_spec_attention).
  * The ok module's table is this ABI's.
  * The size, id and ok modules check the host the way a real module does
  * (dv_host_refused).
@@ -60,6 +63,7 @@
 #define FAKE_abi16 11
 #define FAKE_abi17 12
 #define FAKE_abi18 13
+#define FAKE_abi19 14
 
 #if FAKE_KIND == FAKE_abi
 static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = DV_BACKEND_ABI + 1, .name = "fakeabi" };
@@ -206,6 +210,8 @@ static const DvBackendOps g_ops = {
     .abi = FAKE_ABI_N, .name = FAKE_NAME, .kv_io_info = a17_kv_info,
     .enc_scratch_bytes = past_enc_scratch
 };
+#elif FAKE_KIND == FAKE_abi19
+static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = 19, .name = "fakeabi19" };
 #else
 static const char *ok_host_ffn(const DvDevice *d, const Config *c, const TransformerWeights *w,
                                const MoEConfig *mc) {
@@ -293,6 +299,14 @@ const DvBackendOps *davros_backend_entry(const DvHost *host, uint32_t abi, char 
     /* ABI 18's dv_host_refused: its own ABI or a newer host. */
     if (abi < 18 || !host || host->abi < 18) {
         snprintf(err, err_cap, "built for backend ABI 18, this davros has %u", (unsigned)abi);
+        return NULL;
+    }
+    (void)mine;
+    return &g_ops;
+#elif FAKE_KIND == FAKE_abi19
+    /* ABI 19's dv_host_refused: its own ABI or a newer host. */
+    if (abi < 19 || !host || host->abi < 19) {
+        snprintf(err, err_cap, "built for backend ABI 19, this davros has %u", (unsigned)abi);
         return NULL;
     }
     (void)mine;

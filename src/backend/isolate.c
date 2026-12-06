@@ -387,6 +387,7 @@ typedef struct {
     /* The parent's Config at create: device_setup may change them. */
     int32_t seq_len, rope_layout;
     int64_t shm_bytes;
+    int32_t attention;   /* DvPartSpec.attention */
 } IsoPartReq;
 
 /* ── The child ───────────────────────────────────────────────────────── */
@@ -537,7 +538,8 @@ static void child_part_create(IsoChild *c, const IsoHdr *req, const IsoPartReq *
         return;
     }
     DvPartSpec spec = { pr->l0, pr->l1, pr->n_slots, pr->max_seq, pr->max_rows,
-                        pr->has_mc ? &c->model.mc : NULL, NULL };
+                        pr->has_mc ? &c->model.mc : NULL, NULL,
+                        dv_spec_attention(c->ops, pr->attention) };
     Config *cfg = &c->part_cfg[h];
     *cfg = c->model.cfg;
     cfg->seq_len = pr->seq_len;
@@ -612,7 +614,8 @@ static void child_handle(IsoChild *c, const void *msg, size_t n) {
     }
     case ISO_FIXED_BYTES: {
         DvPartSpec spec = { (int)req.val[0], (int)req.val[1], 1, (int)req.val[2], (int)req.val[3],
-                            req.val[4] ? &c->model.mc : NULL, NULL };
+                            req.val[4] ? &c->model.mc : NULL, NULL,
+                            dv_spec_attention(c->ops, (int)req.val[5]) };
         int64_t v = dev && dv_op_has(c->ops, part_fixed_bytes)
                         ? (int64_t)c->ops->part_fixed_bytes(dev, &c->model.cfg, &c->model.w, &spec)
                         : 0;
@@ -1381,8 +1384,9 @@ static size_t px_part_fixed_bytes(const DvDevice *d, const Config *cfg,
     (void)cfg; (void)w;
     if (!d || !spec || spec->host_ffn) return 0;
     IsoHdr h;
-    int64_t v[5] = { spec->l0, spec->l1, spec->max_seq, spec->max_rows, spec->mc != NULL };
-    return iso_simple(ISO_FIXED_BYTES, d->handle, v, 5, &h, NULL, 0) == 0 ? (size_t)h.val[0] : 0;
+    int64_t v[6] = { spec->l0, spec->l1, spec->max_seq, spec->max_rows, spec->mc != NULL,
+                     spec->attention };
+    return iso_simple(ISO_FIXED_BYTES, d->handle, v, 6, &h, NULL, 0) == 0 ? (size_t)h.val[0] : 0;
 }
 
 /* Creates the part on the current child; the part's request and mapping
@@ -1458,7 +1462,7 @@ static DvPart *px_part_create(DvDevice *d, const Config *cfg, const TransformerW
     p->fence_ok = 1;
     IsoPartReq *pr = &p->req;
     *pr = (IsoPartReq){ spec->l0, spec->l1, spec->n_slots, spec->max_seq, spec->max_rows,
-                        spec->mc != NULL, cfg->seq_len, cfg->rope_layout, 0 };
+                        spec->mc != NULL, cfg->seq_len, cfg->rope_layout, 0, spec->attention };
     size_t bytes = iso_shm_layout(&p->shm, spec->max_rows, cfg->dim, cfg->vocab_size);
     const int shm_fd = iso_shm_create(&p->shm, bytes);
     if (shm_fd < 0) {

@@ -108,11 +108,13 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
  * each layer marked in host->layers runs on the host, inside
  * vk_model_forward_begin_x (host->run on the calling thread), and its
  * router and experts are not uploaded. host (NULL: none) must outlive the
- * model. */
+ * model. attn: the attention kernel from create (VK_ATTN_HEAD or
+ * VK_ATTN_GQA, its partials made here; DAVROS_VK_ATTN=gqa asks for GQA
+ * too); a model past ATTN_GQA_MAXG query heads per KV head keeps head. */
 VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWeights *w,
                                const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
-                               int max_rows, int kv, const DvHostFfn *host, char *err,
-                               size_t err_cap);
+                               int max_rows, int kv, int attn, const DvHostFfn *host,
+                               char *err, size_t err_cap);
 void vk_model_free(VkModel *m);
 
 /* One step. tokens/pos/slot have n entries; want[i] != 0 for rows whose
@@ -172,12 +174,12 @@ size_t vk_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0,
  * host_bufs: also the host-visible readbacks, which take the device's
  * memory only where it is host RAM. vk (NULL: none) says whether the
  * part would make the 8-bit input codes and which trellis copy it makes.
- * NB: the GQA partials that --gpu-attention gqa adds after create are
- * not counted (vk_model_set_attention takes them from what is left). 0
- * for a bad range. */
+ * attn is create's: GQA counts its partials. NB: a switch to GQA after
+ * create (vk_model_set_attention) takes them from what is left. 0 for a
+ * bad range. */
 size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const TransformerWeights *w,
                             const MoEConfig *mc, int l0, int l1, int max_seq, int max_rows,
-                            const unsigned char *host, int host_bufs);
+                            int attn, const unsigned char *host, int host_bufs);
 /* The KV elements the model holds (VK_KV_F32, VK_KV_F16 or VK_KV_Q8). */
 int vk_model_kv_kind(const VkModel *m);
 /* The part's KV by position for DvBackendOps kv_io_info / kv_read /

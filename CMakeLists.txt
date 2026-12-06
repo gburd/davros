@@ -1014,7 +1014,7 @@ if(ENABLE_TESTS)
     # TransformerWeights, another davros version) and one it must load. Not
     # beside davros (the build dir), which would load them by name: the
     # test finds them through DAVROS_BACKEND_PATH.
-    set(FAKE_KINDS abi size id ok old oldid prev abi11 abi13 abi16 abi17 abi18)
+    set(FAKE_KINDS abi size id ok old oldid prev abi11 abi13 abi16 abi17 abi18 abi19)
     if(NOT WIN32)
         list(APPEND FAKE_KINDS abi12)   # its begin hands out a pipe (POSIX)
     endif()

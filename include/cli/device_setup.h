@@ -97,12 +97,18 @@ int device_fit_budget(const char *device, const Config *cfg, const MoEConfig *mc
  * RAM (an integrated GPU). Shared by device_setup and device_setup_multi. */
 size_t device_room(const DvBackendOps *ops, DvDevice *d);
 
+/* The attention kernel --gpu-attention asks a GPU part for (DvAttention):
+ * DV_ATTN_GQA for "gqa", else DV_ATTN_HEAD. */
+int device_attention(const DeviceSetupOptions *o);
+
 /* A GPU part to size (device_part_bytes): layers [l0, l1), its context and
- * rows a step, and the model file's bytes (the estimate without a count). */
+ * rows a step, the model file's bytes (the estimate without a count), and
+ * the attention kernel it takes at create. */
 typedef struct {
     int    l0, l1;
     int    max_seq, rows;
     size_t file;
+    int    attention;   /* device_attention's; the module's count sees it from ABI 20 */
 } GpuPartSize;
 
 /* What a part on (ops, gd) holds besides its KV: the backend's count

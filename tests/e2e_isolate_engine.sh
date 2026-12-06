@@ -448,6 +448,26 @@ if [ "$DEV" != cpu-isolated ]; then
     else
         fail "fit: 550 MB free, context isolated '$a', in one process '$b'"
     fi
+    # The same with --gpu-attention gqa (row 5-154): the part takes GQA's
+    # split-K partials at create and its count holds them, across the
+    # boundary as in one process, so the context and the part's bytes match;
+    # the partials leave less room for KV, so the context is at most the
+    # head part's (SmolLM2-135M at 512 rows: 512 positions against 2048).
+    export DAVROS_TEST_FREE_RAM=550000000
+    kv_run gqa-iso --gpu-attention gqa
+    ISO=
+    kv_run gqa-inproc --gpu-attention gqa
+    ISO=--isolate-engine
+    unset DAVROS_TEST_FREE_RAM
+    a=$(cut -d' ' -f1 "$TMP/kv-gqa-iso.cfg"); b=$(cut -d' ' -f1 "$TMP/kv-gqa-inproc.cfg")
+    ga=$(cat "$TMP/kv-gqa-iso.gb"); gb=$(cat "$TMP/kv-gqa-inproc.gb")
+    c0=$(cut -d' ' -f1 "$TMP/kv-fit-iso.cfg")
+    if [ -n "$a" ] && [ "$a" = "$b" ] && [ -n "$ga" ] && [ "$ga" = "$gb" ] && [ -n "$c0" ] &&
+       [ "$a" -le "$c0" ] && ! grep -q 'gpu-attention gqa' "$TMP/server.log"; then
+        pass "fit, --gpu-attention gqa: isolated = in one process (context $a, $ga GB; head $c0)"
+    else
+        fail "fit, --gpu-attention gqa: context '$a' / '$b' (head '$c0'), part '$ga' / '$gb' GB"
+    fi
 fi
 
 # A --device list under isolation: every entry's device opens in the one

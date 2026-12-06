@@ -49,6 +49,12 @@ static int kv_request(void) {
     return h && h->kv_type && h->kv_type() != KV_TYPE_F32 ? VK_KV_Q8 : VK_KV_DEFAULT;
 }
 
+/* The attention kernel the spec asks for at create (DvPartSpec.attention:
+ * this module's host is never older than its ABI, so the field is there). */
+static int attn_request(const DvPartSpec *spec) {
+    return spec->attention == DV_ATTN_GQA ? VK_ATTN_GQA : VK_ATTN_HEAD;
+}
+
 static DvPart *vb_part_create(DvDevice *d, const Config *cfg, const TransformerWeights *w,
                               const DvPartSpec *spec, char *err, size_t err_cap) {
     if (!spec) {
@@ -57,7 +63,8 @@ static DvPart *vb_part_create(DvDevice *d, const Config *cfg, const TransformerW
     }
     return (DvPart *)(void *)vk_model_create_split(ctx(d), cfg, w, spec->mc, spec->l0, spec->l1,
                                                    spec->n_slots, spec->max_seq, spec->max_rows,
-                                                   kv_request(), spec->host_ffn, err, err_cap);
+                                                   kv_request(), attn_request(spec),
+                                                   spec->host_ffn, err, err_cap);
 }
 
 /* Every routed-expert layer's FFN on the host (the MoE split). */
@@ -85,7 +92,7 @@ static size_t vb_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, const Mo
 static size_t vb_part_fixed_bytes(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
                                   const DvPartSpec *spec) {
     return spec ? vk_model_fixed_bytes(ctx(d), cfg, w, spec->mc, spec->l0, spec->l1,
-                                       spec->max_seq, spec->max_rows,
+                                       spec->max_seq, spec->max_rows, attn_request(spec),
                                        spec->host_ffn ? spec->host_ffn->layers : NULL,
                                        vk_device_is_host_memory(ctx(d)))
                 : 0;

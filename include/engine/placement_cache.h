@@ -53,8 +53,9 @@ typedef struct {
     int    probe_rows;
 } PlacementEntry;
 
-/* The key's 64-bit hash. */
-uint64_t placement_cache_key(const PlacementKey *k);
+/* The key's 64-bit hash. gpu_attention: --gpu-attention ("head", "gqa"
+ * or NULL); only gqa changes the key. */
+uint64_t placement_cache_key(const PlacementKey *k, const char *gpu_attention);
 
 /* The cache directory into buf (created, with its parents). 0, or -1 when
  * there is no home or the directory cannot be made. */

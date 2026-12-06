@@ -176,6 +176,19 @@ static void test_loader(void) {
                     !dv_op_has(a18, enc_scratch_bytes),
                 "an ABI 18 module loads, without enc_scratch_bytes");
     if (!a18) printf("  ABI 18: %s\n", err);
+    /* An ABI 19 module (before DvPartSpec.attention, ABI 20): it loads,
+     * and its parts are asked for head attention at create, which is what
+     * it makes without reading the field; the host switches them after
+     * create. This ABI's module (fakeok) is asked for what the flag says. */
+    err[0] = '\0';
+    const DvBackendOps *a19 = dv_backend_load("fakeabi19", err, sizeof(err));
+    TEST_ASSERT(a19 != NULL && a19->abi == 19 &&
+                    dv_spec_attention(a19, DV_ATTN_GQA) == DV_ATTN_HEAD,
+                "an ABI 19 module loads, and its parts take head attention at create");
+    if (!a19) printf("  ABI 19: %s\n", err);
+    TEST_ASSERT(ok && dv_spec_attention(ok, DV_ATTN_GQA) == DV_ATTN_GQA &&
+                    dv_spec_attention(ok, DV_ATTN_HEAD) == DV_ATTN_HEAD,
+                "an ABI 20 module's parts take the asked attention at create");
     TEST_ASSERT(ok && dv_op_has(ok, host_ffn_supported), "an ABI 14 table has the MoE split op");
     /* One of that ABI from another build refuses both offers; the reason
      * reported is the build, not "built for backend ABI <min>". */
@@ -312,7 +325,7 @@ static void test_cpu_whole_model(void) {
         return;
     }
     enum { ROWS = 6, SEQ = 64 };
-    DvPartSpec spec = { 0, M.config.n_layers, 2, SEQ, ROWS, &M.moe_config, NULL };
+    DvPartSpec spec = { 0, M.config.n_layers, 2, SEQ, ROWS, &M.moe_config, NULL, DV_ATTN_HEAD };
     DvPart *p = ops->part_create(d, &M.config, &M.weights, &spec, err, sizeof(err));
     TEST_ASSERT(p != NULL, "whole-model CPU part");
     RunState ref[2];

@@ -4,6 +4,28 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-06: a Vulkan part takes --gpu-attention gqa at create, counted (wip/w8-place-154, ROADMAP 5.3, row 5-154)
+
+- What: DvPartSpec.attention (appended after host_ffn; backend ABI 20, DV_ABI_PART_ATTENTION).
+  vk_model_create_split makes GQA's split-K partials at create and vk_model_fixed_bytes counts
+  them (attn_at_create, which DAVROS_VK_ATTN=gqa also feeds). The CLI fills the field from
+  --gpu-attention (device_attention) on every GPU part it sizes, probes and creates:
+  device_setup's fit, split probe and parts, the MoE split's measured part, device_multi's
+  parts and probes, and the isolate relay (IsoPartReq.attention, ISO_FIXED_BYTES val[5]).
+  dv_spec_attention gives a module older than ABI 20 head, which its create made anyway; the
+  host still calls set_attention() after create, a no-op on a GQA part and today's switch for
+  an older module. plan_fit now times the GQA part, so placement_cache_key takes
+  --gpu-attention and tags the key "fit|gqa" for gqa only: a head start keeps its key (review
+  w8-place-7 F2: a gqa reprobe's decision served a later head start).
+- Why: set_attention allocated the partials after the part existed, outside the count, so
+  they came out of device_part_room's 512 MiB reserve (130-260 MiB at 512 rows for 1-30B
+  models, about 520 for a 70B), or the flag fell back to head attention (recheck w8-place-5b).
+- Tests: test_placement (an ABI 20 count sees GQA, the default and an ABI 19 module head; a gqa
+  key differs from the default, a head key equals it),
+  test_backend_load (a fake ABI 19 module loads), test_vk_model (a GQA part's count is the head
+  part's plus its partials, to the byte), e2e_isolate_engine (an isolated GQA part fits as in
+  one process).
+
 ### 2026-12-06: auto costs a split's stages as they run beside an integrated GPU (wip/w8-place-25, ROADMAP 5.4, row 5-25 part 2)
 
 - What: plan_split (cli/device_setup.c) times the split's b pair at the pipeline groups' rows
@@ -354,7 +376,6 @@
   under a quarter of the one before, at most rows / 4 chunks, and the prompt at least twice as
   fast as by one-row frames on the same pinned CPU (the old sizing, by the step's time over the
   wrong chunk, swung 1 and 64 rows and ran 9.8 s).
-
 
 ### 2026-12-06: e2e_models' served exclusive jobs check reads a text with a newline (wip/w8-api8c-363, row 3-63)
 
