@@ -4,6 +4,31 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-06: GPU 8-bit KV scales floor at 2^-14 (wip/w8-vk8-tok, row 5-152)
+
+- What: kv_store.comp's quant32 and cu_kernels.cu's q8_block raise a 32-block scale below
+  f16's smallest normal to 2^-14, codes taken against it; test_vk_ops test_kv_q8 checks the
+  store block by block against f64 round-half-even, and attn / attn_gqa over it against an
+  f64 attention.
+- Why: Mesa ANV stores f16 subnormal scales as 0, zeroing every block with amax < 7.8e-3
+  (found by test_kv_q8 on the UHD 630; NVIDIA keeps subnormals, coarsely). The floor needs no
+  reader change and leaves normal blocks bit for bit; DenormPreserve for every pipeline was
+  the alternative. The F16 cache's own subnormal elements flush the same way on ANV (left to
+  its own row).
+- Affected: src/gpu/shaders/kv_store.comp, src/cuda/cu_kernels.cu, tests/test_vk_ops.c.
+
+### 2026-12-06: test_vk_model on the model's own tokens; 8-bit KV by median (wip/w8-vk8-tok, row 2, row 5-144)
+
+- What: test_vk_model's prompt_tokens() encodes a fixed sentence in the model's tokenizer (BOS
+  where it adds one); part 13 compares the median per-position KL over 8 sequences x 40
+  positions (2x CPU i8 + 1e-4) and the total argmax agreement (CPU's less 5%).
+- Why: SmolLM2's hardcoded ids were junk on other vocabularies. Row 5-144 (the GPU 8-bit KV
+  "2x" at positions 1-5 on Qwen2.5-0.5B) closed as no defect: over 40 wikitext chunks of 512
+  the GPU's per-32 cache's KL is 0.73x the CPU's; one prompt's position 1 had decided the old
+  mean check, whose false-failure rate is 7.7-13% against 0.0-0.1% for the median over 8
+  sequences. The CPU's per-row cache being the worse one is row 5-150.
+- Affected: tests/test_vk_model.c.
+
 ### 2026-12-05: the BF16 classifier gives a row the same logits alone and batched (wip/w8-batch-inv-gpu, ROADMAP 3.18, row 3-59)
 
 - What: transformer_forward's BF16 head (an F16, BF16 or F32 head, or a tied embedding in a type
