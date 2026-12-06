@@ -911,7 +911,7 @@ DST_CFLAGS  := -std=c99 -Wall -Wextra -Wpedantic -Iinclude -D_POSIX_C_SOURCE=200
 # The sim libxtc's headers, -isystem as the main build's XTC_INC: they are C11
 # (xtc_sync.h and xtc_thread.h both typedef xtc_notify_t), and the DST objects
 # build at -std=c99 -Wpedantic.
-DST_XTC_CFLAGS = $$($(XTC_SIM_PC) --cflags xtc-sim | sed 's/-I/-isystem /g')
+DST_XTC_CFLAGS = $$($(XTC_SIM_PC) --cflags xtc-sim | sed -E 's/(^| )-I/\1-isystem /g')
 # The objects that include libxtc headers are rebuilt against the sim build
 # (engine) or left out (server, runtime, the --isolate-engine child, whose
 # callers link tests/dst/isolate_stub.c): the rest never see xtc_config.h.
