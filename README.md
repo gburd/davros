@@ -97,6 +97,7 @@ Tested end to end:
 | Mixtral-8x7B-Instruct-v0.1 | Q4_K_M GGUF |
 | Llama-3.2-1B-Instruct | Q8_0 GGUF |
 | Gemma 1.1 2B, Gemma 2 2B, Gemma 3 1B, Gemma 4 E2B / E4B | Q8_0 GGUF |
+| Gemma 4 31B, Gemma 4 26B-A4B | Q4_K_M GGUF; CPU |
 | Phi-2, StarCoder2, Granite 3.x, OLMo 2, SmolLM3, Command R7B, Falcon-7B | GGUF (llama.cpp's converter); CPU |
 | OLMoE, Granite 3.x MoE, Phi-3.5-MoE, Qwen1.5-MoE, Qwen2-57B-A14B | GGUF; CPU |
 | Mamba-2, Granite-4.0-H, Falcon-H1, Jamba Reasoning 3B | GGUF; CPU, one request at a time |

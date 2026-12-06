@@ -137,7 +137,8 @@ report §2.1) or plan item that adds it.
 | MiniMax-M2 | checked against a fixture only: its runnable quant is a split GGUF (5.9) and its small quants use expert types without a dot | split GGUF; IQ expert dots |
 | Gemma 2/3 | runs on the CPU (2026-11-21; wikitext PPL +0.09% / +0.28% of llama.cpp) | GPU path |
 | Gemma 1, Gemma 4 E2B/E4B | run on the CPU (2026-12-03; Gemma 4 Q8_0 wikitext PPL +0.14% to +0.68% of llama.cpp by host, BF16 +0.08%) | GPU path; Gemma 4's tool-call and thinking syntax (3.10) |
-| Gemma 3n, Gemma 4 26B-A4B and 31B | refused by name | AltUp and LAuReL for 3n; Gemma 4's MoE (5.9) |
+| Gemma 4 31B and 26B-A4B | run on the CPU (2026-12-06: per-layer KV heads, V from K, the 26B-A4B's routed experts beside a dense FFN; tiny random checkpoints match transformers fp32 and llama.cpp; the real files answer chat as llama.cpp does; --fit, --fit-measure and --expert-stream refuse the MoE) | GPU path; per-layer KV sizing (row 5-148) |
+| Gemma 3n | refused by name | AltUp and LAuReL (5.9, row 5-104) |
 | Phi-3/3.5/4-mini | runs on the CPU (2026-11-21; PPL -0.47% / -0.15%) | GPU path |
 | Phi-2 | runs on the CPU (2026-12-03; F16 PPL +0.03%) | GPU path |
 | Command-R, Cohere2, Granite 3.x, OLMo 2, SmolLM3, Falcon (the 7B layout), StarCoder2 | run on the CPU (2026-12-03; each within llama.cpp's wikitext PPL, the numbers in the CHANGELOG); StarCoder2's 4096-token window is not applied, as in llama.cpp | GPU path; StarCoder2's window (5.9) |
@@ -176,7 +177,7 @@ it. "Not planned" is a decision, not a gap in this list.
 | Several GPUs per model (layers over devices, tensor parallel); multi-host tensor parallel | 5.6 |
 | macOS on x86-64 and the M4 serving gap (arm64 builds and passes, 2026-11-27); macOS CI | Stage 4 items 1, 5 |
 | An AVX-512 run of the released binary's AVX-512 kernel copy (x86 without AVX2 done 2026-11-26: the release binary carries baseline, AVX2 and AVX-512 copies and a start-up CPU check) | Stage 4 item 1 |
-| DeepSeek-V3.2/V4, GLM-4.5/4.6 and 5.x, Qwen3-Next, Qwen3.5-MoE, Gemma 3n, Gemma 4 MoE | 5.9 (the cannot-run table above names each block) |
+| DeepSeek-V3.2/V4, GLM-4.5/4.6 and 5.x, Qwen3-Next, Qwen3.5-MoE, Gemma 3n | 5.9 (the cannot-run table above names each block) |
 | Zamba2, RWKV, LFM2 | 5.9 (B17, B18) |
 | Jina, NeoBERT and EuroBERT encoders (ModernBERT, laya's decision head and XLM-R done) | 5.13 |
 | Vision on `mmproj`; Whisper and audio | 5.16, 3.24 |
