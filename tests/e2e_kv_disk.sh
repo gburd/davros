@@ -350,15 +350,18 @@ stop "$SPID"
 # from disk, not by a prefill.
 clear_dir
 export DAVROS_TEST_FAULT=engine DAVROS_FAULT_GUARD=1
-start "$PORT" "$TMP/i.log" || exit 1
+start "$PORT" "$TMP/i.log" --metrics || exit 1
 unset DAVROS_TEST_FAULT DAVROS_FAULT_GUARD
 read -r _ r1_sha < <(chat "$PORT" 1)
 curl -s -m 60 -o /dev/null -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
     -d '{"messages":[{"role":"user","content":"Say hi. @@davros-crash-engine@@"}],"max_tokens":8,"temperature":0}'
+restarted=0
 for _ in $(seq 1 60); do
-    curl -s "http://127.0.0.1:$PORT/metrics" | grep -q '^davros_engine_restarts_total 1$' && break
+    curl -s -m 5 "http://127.0.0.1:$PORT/metrics" | grep -q '^davros_engine_restarts_total 1$' &&
+        { restarted=1; break; }
     sleep 0.5
 done
+[ "$restarted" = 1 ] || fail "engine restart: davros_engine_restarts_total never reached 1"
 lt0=$(disk "$PORT" loaded_tokens)
 read -r _ r2_sha < <(chat "$PORT" 1)
 lt1=$(disk "$PORT" loaded_tokens)
