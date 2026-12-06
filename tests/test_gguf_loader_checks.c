@@ -36,6 +36,7 @@
 #include "transformer/generate.h"
 #include "engine/batch_core.h"
 #include "math/q8_0_r16.h"
+#include "math/matmul_q4k_x8.h"
 #include "backend/q8_0_r16.h"
 #include "memory/mapped_file.h"
 #include "engine/placement.h"
@@ -3289,6 +3290,95 @@ static void test_bf16_projections_zero_copy(void) {
     }
     unload(&L, h);
 }
+
+#if defined(__linux__)
+/* Resident whole pages inside [p, p + n) in this process's page table
+ * (pagemap's present bit): mincore would also count the file's page-cache
+ * pages that another mapping or the cache itself holds. The partial pages
+ * at either end are not counted (mapped_file_release keeps them). -1 when
+ * pagemap cannot be read. */
+static long resident_pages(const void *p, size_t n) {
+    FILE *f = fopen("/proc/self/pagemap", "rb");
+    if (!f) return -1;
+    const uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
+    const uintptr_t lo = ((uintptr_t)p + pg - 1) / pg, hi = ((uintptr_t)p + n) / pg;
+    long in = 0;
+    for (uintptr_t v = lo; v < hi; v++) {
+        uint64_t e = 0;
+        if (fseek(f, (long)(v * sizeof(e)), SEEK_SET) != 0 || fread(&e, sizeof(e), 1, f) != 1) {
+            in = -1;
+            break;
+        }
+        in += (long)(e >> 63);
+    }
+    fclose(f);
+    return in;
+}
+
+/* Row 5-149: the loader repacks a Q4_K projection into the x8 form where
+ * AVX2 runs it, and the file's pages of that projection leave the resident
+ * set: Gemma 4 31B Q4_K_M held its 17.1 GiB file and 18.6 GiB of copies.
+ * A file whose four attention projections are 256 x 256 Q4_K loads through
+ * load_gguf_model (the FFN's 16-wide rows stay F32); each is repacked and
+ * keeps none of its whole pages. */
+static void test_q4k_x8_releases_file_pages(void) {
+    if (!tn_q4k_x8_has_simd()) {
+        printf("  (no SIMD x8 kernel here) skipped\n");
+        return;
+    }
+    static const char *const proj[] = { "blk.0.attn_q.weight", "blk.0.attn_k.weight",
+                                         "blk.0.attn_v.weight", "blk.0.attn_output.weight" };
+    D = 256;
+    GGUFHeader *h = build_llama_heads("llama", H, H, 0);
+    for (int i = 0; i < 4; i++) {
+        GGUFTensor *t = find_mut(h, proj[i]);
+        const int64_t rows = (int64_t)t->dims[1], cols = (int64_t)t->dims[0];
+        uint8_t *q = (uint8_t *)malloc(kq_row_size(GGUF_TYPE_Q4_K, cols) * (size_t)rows);
+        g_bufs[g_nbufs++] = q;
+        kq_quantize_rows(GGUF_TYPE_Q4_K, (const float *)t->data, q, rows, cols, NULL);
+        t->type = GGUF_TYPE_Q4_K;
+        t->data = q;
+        t->size_bytes = kq_row_size(GGUF_TYPE_Q4_K, cols) * (size_t)rows;
+    }
+    const char *path = tn_test_tmp("q4k_x8_release.gguf");
+    TEST_ASSERT(write_header(h, path) == 0, "Q4_K file written");
+    static LoadedModel M;
+    memset(&M, 0, sizeof(M));
+    const int ok = load_gguf_model(&M, path, false, 8, NULL, false) == TN_OK;
+    TEST_ASSERT(ok, "the Q4_K file loads");
+    if (ok) {
+        int x8 = 0, kept = 0;
+        long held = 0;
+        for (int i = 0; i < 4; i++) {
+            const GGUFTensor *t = gguf_find_tensor(&M.gguf_hdr, proj[i]);
+            const long r = t ? resident_pages(t->data, t->size_bytes) : -1;
+            held += r > 0 ? r : 0;
+            kept += r < 0;
+        }
+        const int t4[4] = { M.weights.wq_type[0], M.weights.wk_type[0], M.weights.wv_type[0],
+                            M.weights.wo_type[0] };
+        for (int i = 0; i < 4; i++) x8 += t4[i] == WEIGHT_TYPE_Q4K_X8;
+        printf("  %d of 4 projections x8, %ld of their file pages resident\n", x8, held);
+        TEST_ASSERT(x8 == 4, "every attention projection is repacked into the x8 form");
+        TEST_ASSERT(kept == 0 && held == 0, "and none of their file pages stays resident");
+        loaded_model_free(&M);
+    }
+    /* The four x8 copies (4 x 256 x 256 Q4_K: 147456 bytes) do not fit in
+     * 80% of 150000 bytes of room: the projections stay GGUF rows. */
+    setenv("DAVROS_TEST_FREE_RAM", "150000", 1);
+    memset(&M, 0, sizeof(M));
+    const int tight = load_gguf_model(&M, path, false, 8, NULL, false) == TN_OK;
+    unsetenv("DAVROS_TEST_FREE_RAM");
+    TEST_ASSERT(tight && M.weights.wq_type[0] == WEIGHT_TYPE_Q4K &&
+                    M.weights.wo_type[0] == WEIGHT_TYPE_Q4K,
+                "the x8 copies do not fit the memory left: Q4_K projections stay GGUF rows");
+    if (tight) loaded_model_free(&M);
+    unlink(path);
+    free_bufs();
+    free(h);
+    D = 8;
+}
+#endif
 
 /* The MoE-family loaders keep a quantized embedding in the file and decode
  * the row a token needs (llama.cpp get_rows reads the same values), and
@@ -7674,6 +7764,9 @@ int main(void) {
      * mapping (the fit state is measured once), and later tests map files
      * through load_gguf_model(). */
     RUN_TEST(test_q8_0_projections_r16);
+#if defined(__linux__)
+    RUN_TEST(test_q4k_x8_releases_file_pages);
+#endif
     RUN_TEST(test_llama_fixture_loads);
     RUN_TEST(test_wrong_projection_shape_fails);
     RUN_TEST(test_wrong_ffn_shape_fails);

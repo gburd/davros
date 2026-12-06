@@ -4,6 +4,36 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-06: the Q4_K x8 repack gives back its file pages (wip/w8-cpuk7, ROADMAP 5.15, row 5-149)
+
+- What: LOAD_PROJ_T (core/gguf_loader.c) records each Q4_K projection the x8 kernel takes (AVX2,
+  rows % 8, columns % 256) on the deferred-repack list the Q8_0 16-row form uses, the slot left
+  as GGUF rows; `x8_realize()`, before step 5 of the main loader, repacks them with `x8_repack()`,
+  which drops each tensor's file pages (release_converted) once its copy is made. Where the
+  copies need more than R16_ROOM_SHARE (80%) of the memory the process may still take, every
+  projection stays GGUF rows (the row kernel reads them; one line says so).
+- Why: the x8 copies were malloc'd beside the mapping and the file's pages stayed resident:
+  Gemma 4 31B Q4_K_M (17.1 GiB file) held RssAnon 18.6 + RssFile 17.1 GiB (review w8-models8-5).
+- Not done, on the lead's ruling: no KV-context test for x8 as the 16-row form has. Master
+  always repacked; the rows path's larger context comes from the KV sizer counting the model's
+  own resident file pages as free room (a row of its own). The x8 copies are still made at the
+  end of the load, not deferred under --device as the 16-row form is: placement probes and
+  --expert-stream's pinning see the same slots as on master.
+- Checked: test_gguf_loader_checks test_q4k_x8_releases_file_pages (Linux: pagemap present bits
+  of a written 4-projection Q4_K file through load_gguf_model): 0 file pages resident after the
+  load; with the release removed 32 stay and it fails; at a room of 150000 bytes the
+  projections stay GGUF rows, and with the room test removed that case fails. On arnold, the
+  31B (m31.sh, one CLI run, 10 threads): VmHWM 37.2 GB to 23.6 GB (RssFile 17.65 to 4.02 GB,
+  RssAnon 19.57 both), major faults 6358 to 5, the same "Paris", 355 projections x8 both,
+  context 6126 and 6122 tokens.
+- Other load-time copies (checked, not changed): the I2_S repack, the Q8_0 16-row form, the BF16
+  head and embedding copies, AWQ/GPTQ parts, FP8 and NVFP4 F16 copies already release; IQ and
+  F16/BF16 projections are zero-copy. Not released: F32 dequant fallbacks (LOAD_PROJ_T,
+  tensor_typed), DeepSeek-V2's shared-expert heap copies (DS_LOAD_SHEXP_HEAP), the F32 router,
+  embedding and encoder decodes, and hf_config's permuted Q/K, F32 norms, stacked experts and
+  MXFP4 repacks of safetensors shards.
+- Affected: src/core/gguf_loader.c, tests/test_gguf_loader_checks.c, CHANGELOG.md.
+
 ### 2026-12-06: mapped_file_release on FreeBSD and illumos (wip/w8-cpuk7, ROADMAP 5.15, ahead of row 5-149)
 
 - What: mapped_file_release (memory/mapped_file.c) drops a converted tensor's file pages with

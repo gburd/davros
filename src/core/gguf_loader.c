@@ -112,11 +112,11 @@ static inline tn_u16 f32_to_bf16_round(float f) {
 
 /* ── GGUFWeightStore — growable list of heap buffers to free on cleanup ──── */
 
-/* A Q8_0 projection the loader left as GGUF rows for a later
- * weights_gguf_r16_realize: its weight slot and type slot, its layer and
- * shape, and a copy of its tensor (whose pages the repack drops). A copy:
- * the header that holds the tensor is the loader's, and the caller may
- * copy it elsewhere before the realize. */
+/* A projection the loader left as GGUF rows for a later repack (the Q8_0
+ * 16-row form or the Q4_K x8 form, by t.type): its weight slot and type
+ * slot, its layer and shape, and a copy of its tensor (whose pages the
+ * repack drops). A copy: the header that holds the tensor is the loader's,
+ * and the caller may copy it elsewhere before the realize. */
 typedef struct {
     tn_i8 **field;
     int *type;
@@ -222,6 +222,33 @@ static TernaryError r16_repack(GGUFWeightStore *store, tn_i8 **field, int *type,
     return TN_OK;
 }
 
+/* The bytes of a Q4_K projection's x8 form: one TnQ4KX8Block per 8 rows
+ * and 256 columns. */
+static size_t x8_bytes(int n_inner, int d_rows) {
+    return (size_t)(d_rows / 8) * (size_t)(n_inner / 256) * sizeof(TnQ4KX8Block);
+}
+
+/* Repacks one Q4_K projection into the x8 form (matmul_q4k_x8.c) and drops
+ * its tensor's pages, as r16_repack does. */
+static TernaryError x8_repack(GGUFWeightStore *store, tn_i8 **field, int *type,
+                              const GGUFTensor *t, int n_inner, int d_rows) {
+    const int n_blocks = n_inner / 256, groups = d_rows / 8;
+    const size_t row_bytes = (size_t)n_blocks * 144;
+    TnQ4KX8Block *x8 = (TnQ4KX8Block *)malloc(x8_bytes(n_inner, d_rows));
+    if (!x8) return TN_ERR_OOM;
+    for (int g = 0; g < groups; g++) {
+        const uint8_t *rows[8];
+        for (int i = 0; i < 8; i++)
+            rows[i] = (const uint8_t *)t->data + (size_t)(g * 8 + i) * row_bytes;
+        tn_q4k_repack_x8(x8 + (size_t)g * (size_t)n_blocks, rows, n_blocks);
+    }
+    if (store_add(store, x8) != 0) { free(x8); return TN_ERR_OOM; }
+    release_converted(t);
+    *field = (tn_i8 *)x8;
+    *type = WEIGHT_TYPE_Q4K_X8;
+    return TN_OK;
+}
+
 /* Records a projection for weights_gguf_r16_realize (the slot stays GGUF
  * rows meanwhile). */
 static TernaryError r16_defer(GGUFWeightStore *s, tn_i8 **field, int *type, const GGUFTensor *t,
@@ -242,7 +269,7 @@ int weights_gguf_r16_realize(GGUFWeightStore *s, int l0, int l1) {
     double need = 0.0;
     for (size_t i = 0; i < s->n_r16; i++) {
         const R16Deferred *r = &s->r16[i];
-        if (!r->done && r->layer >= l0 && r->layer < l1)
+        if (r->t.type == GGUF_TYPE_Q8_0 && !r->done && r->layer >= l0 && r->layer < l1)
             need += (double)dv_q8_0_r16_bytes(r->n_inner, r->d_rows);
     }
     if (need == 0.0) return 0;
@@ -264,12 +291,45 @@ int weights_gguf_r16_realize(GGUFWeightStore *s, int l0, int l1) {
     int done = 0;
     for (size_t i = 0; i < s->n_r16; i++) {
         R16Deferred *r = &s->r16[i];
-        if (r->done || r->layer < l0 || r->layer >= l1) continue;
+        if (r->t.type != GGUF_TYPE_Q8_0 || r->done || r->layer < l0 || r->layer >= l1) continue;
         if (r16_repack(s, r->field, r->type, &r->t, r->n_inner, r->d_rows) != TN_OK) break;
         r->done = 1;
         done++;
     }
     if (done) printf("[GGUF] Q8_0: %d projections repacked for the AVX-512 VNNI kernels\n", done);
+    return done;
+}
+
+/* The Q4_K x8 form, at the end of the load (2026-12-06, row 5-149): each
+ * repacked projection's file pages are dropped as its copy is made, so
+ * the resident set is the file's other tensors plus the copies, never
+ * both. The peak at any moment is one projection of both, and the copies
+ * must fit in R16_ROOM_SHARE of the room as the 16-row form's do; past it
+ * every projection stays GGUF rows (the row kernel reads them as they
+ * are). Unlike the 16-row form, x8 runs where master always ran it: no
+ * KV-context test, since a context the sizer gives the rows path counts
+ * the rows' own resident file pages as free room. */
+static int x8_realize(GGUFWeightStore *s) {
+    double need = 0.0;
+    for (size_t i = 0; i < s->n_r16; i++)
+        if (s->r16[i].t.type == GGUF_TYPE_Q4_K && !s->r16[i].done)
+            need += (double)x8_bytes(s->r16[i].n_inner, s->r16[i].d_rows);
+    if (need == 0.0) return 0;
+    const long long room = r16_room();
+    if (room >= 0 && need > R16_ROOM_SHARE * (double)room) {
+        printf("[GGUF] Q4_K: GGUF rows kept: the x8 form needs %.2f GB, more than %.0f%% of "
+               "the %.2f GB the process may take\n", need / 1e9, R16_ROOM_SHARE * 100.0,
+               (double)room / 1e9);
+        return 0;
+    }
+    int done = 0;
+    for (size_t i = 0; i < s->n_r16; i++) {
+        R16Deferred *r = &s->r16[i];
+        if (r->t.type != GGUF_TYPE_Q4_K || r->done) continue;
+        if (x8_repack(s, r->field, r->type, &r->t, r->n_inner, r->d_rows) != TN_OK) break;
+        r->done = 1;
+        done++;
+    }
     return done;
 }
 
@@ -4990,26 +5050,15 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
                _n_elems % 256 == 0 && (size_t)(n_inner) % 256 == 0 &&      \
                (size_t)(d_rows) % 8 == 0) {                                 \
         /* Only where the x8 kernel runs its SIMD form; elsewhere the row   \
-         * kernel runs on the raw bytes (below). */                         \
-        /* Repack into the x8-interleaved layout once, at load time (not    \
-         * per-token) — real multi-row SIMD-lane GEMV, matching llama.cpp's \
-         * actual technique rather than an approximation of it. */          \
-        int _n_blocks = (int)((size_t)(n_inner) / 256);                    \
-        int _groups   = (int)((size_t)(d_rows) / 8);                       \
-        size_t _row_bytes = (size_t)_n_blocks * 144;                       \
-        TnQ4KX8Block *_xbuf = (TnQ4KX8Block *)malloc(                      \
-            (size_t)_groups * (size_t)_n_blocks * sizeof(TnQ4KX8Block));   \
-        if (!_xbuf) return TN_ERR_OOM;                                      \
-        for (int _g = 0; _g < _groups; _g++) {                             \
-            const uint8_t *_rows[8];                                       \
-            for (int _i = 0; _i < 8; _i++)                                 \
-                _rows[_i] = (const uint8_t *)_t->data +                    \
-                    (size_t)(_g * 8 + _i) * _row_bytes;                    \
-            tn_q4k_repack_x8(_xbuf + (size_t)_g * _n_blocks, _rows, _n_blocks); \
-        }                                                                   \
-        if (store_add(store, _xbuf) != 0) { free(_xbuf); return TN_ERR_OOM; } \
-        (field)[l] = (tn_i8 *)_xbuf;                                       \
-        (type_out)[l] = WEIGHT_TYPE_Q4K_X8;                                 \
+         * kernel runs on the raw bytes (below). GGUF rows until x8_realize \
+         * at the end of the load, which repacks them into the x8 layout    \
+         * (llama.cpp's block_q4_Kx8, the multi-row SIMD-lane GEMV) and     \
+         * drops the file's pages. */                                       \
+        (field)[l] = (tn_i8 *)_t->data;                                    \
+        (type_out)[l] = WEIGHT_TYPE_Q4K;                                    \
+        TernaryError _xe = r16_defer(store, &(field)[l], &(type_out)[l], _t, l, \
+                                     (int)(n_inner), (int)(d_rows));        \
+        if (_xe != TN_OK) return _xe;                                       \
     } else if (_t->type == GGUF_TYPE_Q4_K && _n_elems % 256 == 0) {        \
         /* Zero-copy: raw Q4_K bytes live in mmap for model lifetime */     \
         (field)[l] = (tn_i8 *)_t->data;                                    \
@@ -5307,6 +5356,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
     /* 5. Set inference flags. All-I2_S projections (BitNet GGUF) run on the
      * ternary path; a mix of ternary and float projections has no kernel
      * path, so it is refused rather than misdispatched. */
+    (void)x8_realize(store);
     {
         int n_tern = 0, n_proj = 0, n_x8 = 0;
         for (int l = 0; l < nl; l++) {
