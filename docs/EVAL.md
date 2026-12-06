@@ -114,6 +114,7 @@ lowest, rounded up to two digits:
 | DeepSeek-V2-Lite-Chat Q4_K_S | 0.0132 / 1.015 | 0.04 / 3.1 |
 | GPT-OSS-20B MXFP4 | 0.0066 / 0.166 | 0.02 / 0.5 |
 | Qwen3-30B-A3B Q4_K_M | 0.0093 / 0.469 | 0.028 / 1.41 |
+| Gemma-4-26B-A4B-it UD-Q4_K_M (6 cases, `enable_thinking` false; 75 of 141 rows, below) | 0.0017 / 0.038 on the kept rows | 0.01 / 0.12 |
 | Phi-2, SmolLM3-3B, Qwen3.5-0.8B, StarCoder2-3B, OLMo-2-1B, Gemma-1.1-2B, Falcon-7B, Granite-3.3-2B, Granite-4.0-H-Micro, Falcon-H1-0.5B (Q8_0) | 0 (no Q8_0 repack on x86) | 0.01 / 0.1 |
 
 (`-`: the fixture predates the noise-floor field.) What davros measures against each, and the
@@ -131,6 +132,19 @@ and `DAVROS_MOE_FUSED=0`); they differ by the rounding of the hidden activations
 down projection (the report has the per-layer comparison). Rounding the embedding row through
 BF16 alone moves its largest KL by 0.37, a quarter of its limit, so its per-row limit leaves
 little room.
+
+Gemma-4-26B-A4B is the one model where llama.cpp disagrees with itself on many rows: over all
+141 rows its builds are 0.12 to 0.24 mean KL apart (with and without `--no-repack`, on a newer
+commit, with an F32 KV cache and no flash attention) and agree on the top token at 111 to 116
+of 130, on the Q8_0 file as on the Q4_K_M. davros sits at 0.24 mean against each of them, about
+twice their spread, with a median row near 0.001. Limits set from that floor would pass a
+regression that doubled davros's mean, so the fixture keeps only the 75 rows where llama.cpp
+7d7f028 (with and without `--no-repack`) and 7258196bf3 (`--no-repack`, repack, F32 KV) give
+the same top token and are within 0.05 KL of the fixture both ways (the fixture's `note`).
+There the floor is 0.0017 mean and 0.038 max, and davros measures 0.002 to 0.004 mean and 0.06
+to 0.09 max against the three references. The dropped rows are near ties, which the fixture no
+longer checks; the semantics are checked on small random checkpoints of the same layout, where
+davros, llama.cpp and transformers fp32 agree to 1e-6.
 
 Each case passes when its largest KL is within `max_kl`, and its own mean within the case's
 `mean_kl` when it has one; the run passes when, over all cases, the mean KL, the largest KL and
