@@ -273,7 +273,6 @@ struct VkModel {
     /* Split-K partials [max_rows][nq][ATTN_MAX_SPLIT][hd + 2]; GQA only. */
     VkBuf *attn_part;
     int attn_split;                       /* chunks per row for the GQA kernel (0 = no split, -1 auto) */
-    int attn_chunk;                       /* auto split-K: positions per chunk, fixed per model */
     unsigned wt_mask;                     /* 1 << the shader weight types the part's matmuls use */
     int attn_kind;                        /* VK_ATTN_HEAD or VK_ATTN_GQA */
     int attn_rows_min;                    /* shortest run for attn_rows.comp (0: never) */
@@ -1424,14 +1423,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             m->rows_part = scratch(m, (size_t)m->max_rows * (size_t)m->nq * ROWS_MAX_SPLIT *
                                       (size_t)(m->hd + 2) * 4);
     }
-    m->attn_split = -1;   /* auto */
-    /* Auto split-K cuts every row's context at the same positions, chunks
-     * of attn_chunk, whatever the step's other rows: a row's partials and
-     * their sum are then its own (chunks past its context add zeros). The
-     * smallest multiple of 128 positions (one tile) that keeps a whole
-     * context within ATTN_MAX_SPLIT chunks. */
-    m->attn_chunk = 128;
-    while (m->attn_chunk * ATTN_MAX_SPLIT < max_seq) m->attn_chunk += 128;
+    m->attn_split = -1;   /* auto: each row's chunks by its own context (forward_begin_x) */
     if (getenv("DAVROS_VK_ATTN_SPLIT")) m->attn_split = atoi(getenv("DAVROS_VK_ATTN_SPLIT"));
     vk_pipe_set_name(m->p_attn_gqa, "attn_gqa");
     m->attn_kind = VK_ATTN_HEAD;
@@ -2238,9 +2230,9 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
  * wants logits, since the logits gather depends on the want pattern, and
  * with a split-K count set by DAVROS_VK_ATTN_SPLIT, whose chunk length
  * follows the context (push constant) and so changes every step; the
- * automatic split's chunk is fixed. */
+ * automatic split's chunk is 0 (each row's own, in the shader). */
 static uint64_t step_key(const VkModel *m, int n, const unsigned char *want, int split, int chunk) {
-    if (n <= 0 || n > 0xffff || (split > 1 && chunk != m->attn_chunk)) return 0;
+    if (n <= 0 || n > 0xffff || (split > 1 && chunk != 0)) return 0;
     for (int r = 0; m->last && want && r < n; r++)
         if (!want[r]) return 0;
     return (1ull << 63) | ((uint64_t)(m->attn_kind == VK_ATTN_GQA) << 62) |
@@ -3208,17 +3200,24 @@ int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, cons
     uint64_t slot_addr = pos_addr + (uint64_t)m->max_rows * 4;
     plan_attn_rows(m, pos, slot, want, n, slotb + m->max_rows);
 
-    /* GQA split-K: auto, fixed chunks of attn_chunk positions, as many as
-     * the longest row needs, so a row's split does not depend on the
-     * step's other rows. DAVROS_VK_ATTN_SPLIT=k (tuning): k chunks sized by
-     * the longest row, at least 128 positions each. */
+    /* GQA split-K: auto, each row cut into chunks by its own context
+     * (attn_gqa.comp, chunk 0: the smallest multiple of 128 positions that
+     * keeps it within ATTN_MAX_SPLIT chunks), so a row's split depends on
+     * neither the step's other rows nor the part's context, which auto fits
+     * to free memory (row 5-141); the step runs as many chunks as its
+     * widest row needs, and a row's chunks past its own add nothing.
+     * DAVROS_VK_ATTN_SPLIT=k (tuning): k chunks sized by the longest row,
+     * at least 128 positions each. */
     int split = 0, chunk = 0;
     if (m->attn_kind == VK_ATTN_GQA && m->attn_split != 0) {
         int max_ctx = 0;
         for (int r = 0; r < n; r++) if (pos[r] + 1 > max_ctx) max_ctx = pos[r] + 1;
         if (m->attn_split < 0) {
-            chunk = m->attn_chunk;
-            split = (max_ctx + chunk - 1) / chunk;
+            for (int r = 0; r < n; r++) {
+                int c = pos[r] + 1, per = (c + 128 * ATTN_MAX_SPLIT - 1) / (128 * ATTN_MAX_SPLIT);
+                int k = (c + per * 128 - 1) / (per * 128);
+                if (k > split) split = k;
+            }
         } else {
             int by_len = (max_ctx + 127) / 128;
             split = m->attn_split < by_len ? m->attn_split : by_len;

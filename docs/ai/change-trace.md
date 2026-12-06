@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-06: GQA split-K chunks by each row's own context (wip/w8-place-141, row 5-141)
+
+- What: attn_gqa.comp takes chunk 0 as "the row's own": the smallest multiple of 128 positions that
+  keeps the row's context within 32 chunks; vk_model.c's auto split runs as many chunks as the
+  widest row needs (a row's chunks past its own write empty records). `VkModel.attn_chunk`, sized
+  from the part's max_seq, is gone. DAVROS_VK_ATTN_SPLIT (tuning) is as it was.
+- Why: review w8-place-5 N1. The chunk followed max_seq, which `--placement auto` fits to free
+  memory, so two starts with different free memory summed a row's attention in different chunks:
+  test_vk_model part 16 (parts of 4096 and 8192 positions, 300 tokens, GQA) gave different bits on
+  arnold's UHD 630 for SmolLM2-135M and Qwen3-0.6B Q8_0 before, the same bits after. A kernel
+  choice depends only on (device, weight type, rows), never on free memory.
+- Unchanged: up to 4096 positions a row's chunks are 128 positions, as before for any part of up to
+  4096 positions.
+- Tests: test_vk_model part 16 (fails on the base: "bits differ"); test_vk_ops 439/439 on the UHD.
+
 ### 2026-12-06: eval fixtures render the reference's strftime_now day (wip/w8-cpuk6, ROADMAP 1.8, row 1-08)
 
 - What: a fixture's optional "now" (YYYY-MM-DD, UTC) is the day the reference's chat template

@@ -34,6 +34,7 @@
  * each scored against the F32 cache.
  * Part 14 (2026-12-02): YaRN RoPE against the CPU's, the model's Config
  * with YaRN switched on.
+ * Part 16 (2026-12-06): GQA attention's bits at two part contexts.
  * First, without a device: the Q4_K x8 unpack against the loader's repack.
  * Long CPU references run after their GPU steps, not between them: on a
  * GPU whose driver powers it down when idle (nouveau's runtime PM, 5 s), a
@@ -1064,6 +1065,49 @@ static void q8_0_conversion(void) {
 
 #endif
 
+#if defined(DAVROS_HAS_VULKAN)
+/* Part 16 (row 5-141, 2026-12-06): a GQA part's split-K must not depend on
+ * its context, which --placement auto fits to the device's free memory: two
+ * parts of one model at 4096 and 8192 positions (what two starts with
+ * different free memory fit) run the same 300 tokens in 32-row steps under
+ * GQA attention, and position 299's logits must have the same bits. */
+static void part16_gqa_ctx(VkCtx *vk, LoadedModel *M) {
+    const int V = M->config.vocab_size, seqs[2] = { 4096, 8192 };
+    float *out[2] = { (float *)malloc((size_t)V * sizeof(float)),
+                      (float *)malloc((size_t)V * sizeof(float)) };
+    int ran = 0;
+    for (int k = 0; k < 2 && out[0] && out[1]; k++) {
+        char err[256] = "";
+        VkModel *g = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 1, seqs[k], 32,
+                                     err, sizeof(err));
+        if (!g || vk_model_set_attention(g, VK_ATTN_GQA) != 0) {
+            printf("  (GQA at %d positions: %s) skipped\n", seqs[k], g ? "no GQA kernel" : err);
+            vk_model_free(g);
+            break;
+        }
+        int tk[32], ps[32], sl[32], ok = 1;
+        unsigned char wt[32];
+        for (int p0 = 0; p0 < 300 && ok; p0 += 32) {
+            int n = 300 - p0 < 32 ? 300 - p0 : 32;
+            for (int i = 0; i < n; i++) {
+                tk[i] = 100 + (p0 + i) % 500; ps[i] = p0 + i; sl[i] = 0; wt[i] = i == n - 1;
+            }
+            ok = vk_model_forward(g, tk, ps, sl, wt, n, out[k]) == 0;
+        }
+        TEST_ASSERT(ok, "GQA steps at a fitted context");
+        vk_model_free(g);
+        ran += ok;
+    }
+    if (ran == 2) {
+        int same = memcmp(out[0], out[1], (size_t)V * sizeof(float)) == 0;
+        printf("  GQA split-K, position 299, parts of 4096 and 8192 positions: %s\n",
+               same ? "same bits" : "bits differ");
+        TEST_ASSERT(same, "GQA attention's bits do not depend on the part's context");
+    }
+    free(out[0]); free(out[1]);
+}
+#endif
+
 int main(void) {
     /* The same for ternary projections (BitNet, 2026-12-02): the int8 ternary kernels
      * quantize the activation row, which keeps BitNet 2B4T's logits about 0.04 relative L2
@@ -1587,6 +1631,7 @@ int main(void) {
         part12_drafts(&M);
         part12b_wide_drafts(&M, 0);
         part12b_wide_drafts(&M, 1);
+        part16_gqa_ctx(vk, &M);
     }
 
     free(gl);
