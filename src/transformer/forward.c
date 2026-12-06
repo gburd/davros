@@ -412,6 +412,33 @@ static void forward_rows_logits(SpecBatchScratch *sb, const TransformerWeights *
   }
 }
 
+/* transformer_forward_batch for Gemma 4 and Gemma 3n: n_tokens rows of the
+ * one sequence in s at pos..pos + n_tokens - 1, every layer and the head, by
+ * transformer_forward_layers, which builds the per-layer embeddings from the
+ * tokens and runs the layer tail and the AltUp streams the plain layer loop
+ * below lacks.  Every row gets logits, as transformer_forward_batch's
+ * contract says. */
+static TernaryError forward_batch_layers(const int *tokens, int pos, int n_tokens,
+                                         const Config *cfg, const TransformerWeights *w,
+                                         RunState *s, SpecBatchScratch *sb, const MoEConfig *mc,
+                                         ThreadPool *tp, float *logits_out) {
+  enum { ROWS_ON_STACK = 64 };
+  RunState *st_stack[ROWS_ON_STACK] = {0};
+  int pos_stack[ROWS_ON_STACK] = {0};
+  RunState **st = st_stack;
+  int *ps = pos_stack;
+  if (n_tokens > ROWS_ON_STACK) {
+    st = (RunState **)malloc((size_t)n_tokens * sizeof(*st));
+    ps = (int *)malloc((size_t)n_tokens * sizeof(*ps));
+    if (!st || !ps) { free(st); free(ps); return TN_ERR_OOM; }
+  }
+  for (int k = 0; k < n_tokens; k++) { st[k] = s; ps[k] = pos + k; }
+  TernaryError e = transformer_forward_layers(tokens, NULL, ps, st, n_tokens, 0, cfg->n_layers, 1,
+                                              NULL, cfg, w, sb, mc, tp, logits_out);
+  if (st != st_stack) { free(st); free(ps); }
+  return e;
+}
+
 /* ── Phase 18 (speculative decoding): batched multi-token forward pass ─────
  * See include/transformer/forward.h for the full contract. Orchestrates:
  * embed all n_tokens, loop layers calling the batched attention/FFN
@@ -438,8 +465,9 @@ TernaryError transformer_forward_batch(const int *tokens, int pos, int n_tokens,
   if (moe_is_recurrent(mc) || dist_plan_active()) {
     return TN_ERR_UNSUPPORTED;
   }
-  /* Gemma 3n's AltUp streams run in transformer_forward_layers only. */
-  if (w->g3n) return TN_ERR_UNSUPPORTED;
+  /* Gemma 4 and 3n: the per-layer embeddings, the layer tail and the AltUp
+   * streams run in transformer_forward_layers, here over one sequence. */
+  if (w->g4) return forward_batch_layers(tokens, pos, n_tokens, cfg, w, s, sb, mc, tp, logits_out);
 
   int dim = cfg->dim;
   /* One sequence: every row runs its adapter. */

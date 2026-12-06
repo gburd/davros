@@ -60,7 +60,9 @@ float *transformer_forward(int token, int pos, const Config *cfg,
  * mc->has_linear_attn is set — Qwen3.5/3.6 hybrid's Gated-DeltaNet layers
  * hold a genuinely recurrent state this batching design cannot satisfy.
  * speculative_generate() checks this once at startup so callers should not
- * normally hit this mid-round.
+ * normally hit this mid-round.  Gemma 4 and Gemma 3n rows run through
+ * transformer_forward_layers (their per-layer embeddings, layer tail and
+ * AltUp streams).
  *
  * @param tokens     n_tokens token IDs to embed and process
  * @param pos        Sequence position of tokens[0] (tokens[i] is at pos+i)

@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-06: speculative decoding's verify runs Gemma 4's and 3n's layers (wip/w8-models8c, row 5-158)
+
+- What: `transformer_forward_batch` (the CLI's `--draft-model` verify pass) sends Gemma 4 and
+  Gemma 3n (`w->g4`) to `forward_batch_layers`, which runs `transformer_forward_layers` over every
+  layer for the one sequence's rows. Its own layer loop ran attention and FFN only, so the
+  verifier's logits lacked the per-layer embeddings and `gemma4_layer_tail` (Gemma 4 E2B's
+  `--draft-model` text was garbage); spec_decode.c's Gemma 3n refusal goes, as the AltUp streams
+  now run there too.
+- Caveats: the served path (batch core, `--parallel` 2 or more) drafts through
+  `transformer_forward_multi_ex` and was already right; the CLI's verify now prefetches no
+  `--kv-offload` rows for these two families (a hint only).
+- Checked: gemma4_check asserts `transformer_forward_batch`'s last row matches the scalar
+  reference in all four layouts (31B KV heads, 26B-A4B MoE, 3n); planted out, 4 FAIL. arnold,
+  E2B Q8_0, greedy 24 tokens: Gemma 4 with `--draft-model` (itself) gives plain generation's
+  "The capital of France is **Paris**." (master: "The capital気The capital気..."); Gemma 3n the
+  same (master: refused, no output). Served with `--parallel 2 --draft-model`: both models the
+  plain text, 3 and 5 draft tokens kept, as on master.
+
 ### 2026-12-06: --tensor-type patterns match whole name parts (wip/w8-models8c, ROADMAP 5.11; row 5-146)
 
 - What: quant_mix.c's `qmix_pattern_matches` takes a `--tensor-type` pattern only where it is

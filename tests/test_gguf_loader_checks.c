@@ -5688,6 +5688,7 @@ static void ref_gemma4(GGUFHeader *h, int n_pos, float *logits) {
  * prefill, and on a paged KV pool. */
 static void gemma4_check(void) {
     const int NP = 5;
+    float d4 = INFINITY;
     GGUFHeader *h = build_gemma4();
     Loaded L;
     TernaryError le = load(h, &L);
@@ -5741,14 +5742,16 @@ static void gemma4_check(void) {
         int toks[5] = { 1, 2, 3, 4, 5 }, pos[5] = { 0, 1, 2, 3, 4 };
         RunState *st[5] = { &s, &s, &s, &s, &s };
         unsigned char want[5] = { 0, 0, 0, 0, 1 };
-        float lg[V];
-        /* Gemma 3n's AltUp streams run only over every layer in one call:
-         * the single-sequence batch and a part of the layers refuse it. */
+        float lg[V], lgb[5 * V];
+        /* Speculative decoding's verify pass: one sequence's rows, each with
+         * logits; the last row's are the reference's. */
+        if (transformer_forward_batch(toks, 0, NP, &L.cfg, &L.w, &s, &sb, &L.mc, NULL, lgb) ==
+            TN_OK) {
+            d4 = 0.0f;
+            for (int v = 0; v < V; v++) d4 = fmaxf(d4, fabsf(lgb[(NP - 1) * V + v] - ref[v]));
+        }
+        /* Gemma 3n's AltUp streams run only over every layer in one call. */
         if (g_g3n) {
-            float lgb[5 * V];
-            TEST_ASSERT(transformer_forward_batch(toks, 0, NP, &L.cfg, &L.w, &s, &sb, &L.mc,
-                                                  NULL, lgb) == TN_ERR_UNSUPPORTED,
-                        "gemma3n: transformer_forward_batch refuses the AltUp streams");
             TEST_ASSERT(transformer_forward_layers(toks, NULL, pos, st, NP, 0, 1, 0, want,
                                                    &L.cfg, &L.w, &sb, &L.mc, NULL,
                                                    NULL) == TN_ERR_UNSUPPORTED,
@@ -5764,6 +5767,9 @@ static void gemma4_check(void) {
     spec_batch_scratch_free(&sb);
     snprintf(msg, sizeof(msg), "gemma4 batched prefill matches the reference (%.3g)", (double)d2);
     TEST_ASSERT(d2 <= 1e-4f * maxr + 1e-6f, msg);
+    snprintf(msg, sizeof(msg), "gemma4 transformer_forward_batch matches the reference (%.3g)",
+             (double)d4);
+    TEST_ASSERT(d4 <= 1e-4f * maxr + 1e-6f, msg);
     /* The paged KV pool (--parallel) holds rows for the layers that own a
      * cache only, as the KV budget counts them, and a decode on it, as the
      * batch core attaches a slot, still matches. */
