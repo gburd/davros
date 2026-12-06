@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-06: mapped_file_release on FreeBSD and illumos (wip/w8-cpuk7, ROADMAP 5.15, ahead of row 5-149)
+
+- What: mapped_file_release (memory/mapped_file.c) drops a converted tensor's file pages with
+  msync(MS_INVALIDATE) on FreeBSD and illumos; Linux keeps MADV_DONTNEED; macOS, OpenBSD,
+  NetBSD and Windows keep the pages (a `shortcut:` comment: no host to measure the call there).
+- Why: it was Linux-only, so every release (I2_S, Q8_0 R16, embeddings, AWQ/GPTQ/FP8) was a
+  no-op elsewhere. FreeBSD's MADV_DONTNEED leaves the pages mapped: probe on nuc (FreeBSD 15.1),
+  64 MiB private read-only mapping, RSS 69 MB after madvise and posix_madvise, 3.5 MB after
+  msync(MS_INVALIDATE), bytes unchanged; on lixi (illumos) all three drop it (68 to 2.4 MB). On
+  anonymous memory MS_INVALIDATE changes no page on either. Every mapping mapped_file_open makes
+  is PROT_READ, so no page holds a change for MS_INVALIDATE to discard.
+- Checked: test_startup_paths' test_release_drops_rss (8 MiB file, RSS before and after):
+  arnold 22552 to 14388 KiB, nuc 30860 to 22652, lixi 13408 to 5216; with the msync removed nuc
+  and lixi keep it and the test fails.
+- Affected: src/memory/mapped_file.c, include/memory/mapped_file.h, tests/test_startup_paths.c.
 ### 2026-12-06: disk checkpoint writes in a writer child; lookups no longer wait behind them (wip/w8-kv-writer, ROADMAP 3.9, row 3-68)
 
 - What: the kvstore server keeps the index and answers every call; a second static child of

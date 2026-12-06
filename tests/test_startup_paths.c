@@ -6,7 +6,8 @@
  *  - core/text_file: size limit is inclusive, empty and missing files fail;
  *  - tn_aligned_calloc: large (lazily zeroed) buffers read back as zero even
  *    when the allocator hands back dirty memory, at odd sizes/alignments;
- *  - tn_mem_commit / mapped_file_release keep contents; run_state_kv_reserve
+ *  - tn_mem_commit / mapped_file_release keep contents, and a release drops
+ *    the pages from the resident set; run_state_kv_reserve
  *    commits rows once without touching cached K/V;
  *  - tokenizer_collect_eog: declared ids first, end-of-turn names, special-only
  *    filter, duplicates dropped.
@@ -23,6 +24,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#if defined(__FreeBSD__)
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#include <sys/user.h>
+#elif defined(__sun)
+#include <procfs.h>
+#endif
 
 static char g_dir[512];
 
@@ -134,6 +142,65 @@ static void test_commit_and_release(void) {
     mapped_file_close(&mf);
 }
 
+/* This process's resident set in KiB, file pages included; -1 where the
+ * test has no way to read it. */
+static long rss_kib(void) {
+#if defined(__linux__)
+    long size = 0, res = -1;
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (f) {
+        if (fscanf(f, "%ld %ld", &size, &res) != 2) res = -1;
+        fclose(f);
+    }
+    return res < 0 ? -1 : res * (sysconf(_SC_PAGESIZE) / 1024);
+#elif defined(__FreeBSD__)
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)getpid() };
+    struct kinfo_proc kp;
+    size_t len = sizeof(kp);
+    if (sysctl(mib, 4, &kp, &len, NULL, 0) != 0) return -1;
+    return (long)kp.ki_rssize * (sysconf(_SC_PAGESIZE) / 1024);
+#elif defined(__sun)
+    psinfo_t ps;
+    long res = -1;
+    FILE *f = fopen("/proc/self/psinfo", "r");
+    if (f) {
+        if (fread(&ps, sizeof(ps), 1, f) == 1) res = (long)ps.pr_rssize;
+        fclose(f);
+    }
+    return res;
+#else
+    return -1;
+#endif
+}
+
+/* Where mapped_file_release drops pages (Linux, FreeBSD, illumos), a
+ * released 8 MiB range leaves the resident set: the pages read in before
+ * it are gone after it, and the bytes read the same. */
+static void test_release_drops_rss(void) {
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__sun)
+    const size_t n = (size_t)8 << 20;
+    char path[256];
+    path_in_dir(path, sizeof(path), "rss.bin");
+    write_n(path, n);
+    MappedFile mf;
+    TEST_ASSERT_EQ(mapped_file_open(&mf, path), TN_OK, "map the 8 MiB file");
+    const volatile unsigned char *d = (const volatile unsigned char *)mf.data;
+    unsigned sum0 = 0, sum1 = 0;
+    for (size_t i = 0; i < n; i += 4096) sum0 += d[i];
+    const long in = rss_kib();
+    mapped_file_release(mf.data, mf.size);
+    const long out = rss_kib();
+    for (size_t i = 0; i < n; i += 4096) sum1 += d[i];
+    printf("  resident %ld KiB with the file read in, %ld KiB after the release\n", in, out);
+    TEST_ASSERT(in > 0 && out >= 0 && in - out >= 6 * 1024,
+                "a released mapping's pages leave the resident set");
+    TEST_ASSERT(sum0 == sum1, "and read back the file's bytes");
+    mapped_file_close(&mf);
+#else
+    printf("  (mapped_file_release keeps the pages on this platform) skipped\n");
+#endif
+}
+
 static void test_kv_reserve(void) {
     Config c;
     memset(&c, 0, sizeof(c));
@@ -233,6 +300,7 @@ int main(void) {
     RUN_TEST(test_text_file);
     RUN_TEST(test_aligned_calloc_zero);
     RUN_TEST(test_commit_and_release);
+    RUN_TEST(test_release_drops_rss);
     RUN_TEST(test_kv_reserve);
     RUN_TEST(test_collect_eog);
     if (tn_test_rmtree(g_dir) != 0) printf("(cleanup of %s failed)\n", g_dir);

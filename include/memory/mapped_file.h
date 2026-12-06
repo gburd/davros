@@ -25,7 +25,7 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path);
  * have been converted into an engine-owned buffer (I2_S repack, embedding
  * conversion). The mapping stays valid — a later read refaults from the file —
  * so this only lowers RSS (the file is mapped with MAP_POPULATE). Partial pages
- * at either end are kept. Linux only; a no-op elsewhere.
+ * at either end are kept. Linux, FreeBSD and illumos; a no-op elsewhere.
  */
 void mapped_file_release(const void *p, size_t n);
 

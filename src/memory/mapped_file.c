@@ -290,17 +290,33 @@ int mapped_file_make_resident(const void *p, size_t n) {
 #endif
 }
 
+/* Every mapping mapped_file_open makes is PROT_READ and nothing in davros
+ * makes one writable, so a released page holds no change of the process's
+ * own: MS_INVALIDATE, which discards a MAP_PRIVATE page's changes, loses
+ * nothing, and the next read refaults the file's bytes. */
 void mapped_file_release(const void *p, size_t n) {
-#if defined(__linux__)
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__sun)
     long pg = sysconf(_SC_PAGESIZE);
     if (!p || pg <= 0) return;
     uintptr_t a = (uintptr_t)p, e = a + n;
     uintptr_t lo = (a + (uintptr_t)pg - 1) & ~((uintptr_t)pg - 1);
     uintptr_t hi = e & ~((uintptr_t)pg - 1);
-    /* Read-only private file mapping: MADV_DONTNEED drops the pages; the
-     * next access refaults them from the file, never zero-fills. */
-    if (hi > lo) (void)madvise((void *)lo, hi - lo, MADV_DONTNEED);
+    if (hi <= lo) return;
+#if defined(__linux__)
+    /* MADV_DONTNEED unmaps the pages; the next access refaults them from
+     * the file, never zero-fills. */
+    (void)madvise((void *)lo, hi - lo, MADV_DONTNEED);
 #else
+    /* FreeBSD's MADV_DONTNEED keeps the pages mapped (RSS unchanged on
+     * FreeBSD 15.1); msync MS_INVALIDATE drops them, here and on illumos
+     * (2026-12-06: a 64 MiB mapping 69 to 3.5 MB on FreeBSD, 68 to 2.4 MB on
+     * illumos, bytes unchanged; on anonymous memory it changes nothing). */
+    (void)msync((void *)lo, hi - lo, MS_INVALIDATE);
+#endif
+#else
+    /* shortcut: macOS, OpenBSD, NetBSD and Windows keep the pages, as no host
+     * of ours runs them to measure the call that drops them without changing
+     * the bytes; measure it there before adding it. */
     (void)p; (void)n;
 #endif
 }
