@@ -112,9 +112,14 @@ void GT_TASK(void *arg, int thread_id, int start, int end) {
 }
 
 /* One token: groups [start, end) of GT_RM1 rows. A last group of fewer
- * rows points the missing ones at its first row and drops their results. */
-static inline __attribute__((always_inline)) void gt_gemv_run(const GemmArgs *a, int start,
-                                                              int end, int bf16) {
+ * rows points the missing ones at its first row and drops their results.
+ * MSVC has no always_inline. */
+#if defined(__GNUC__)
+static inline __attribute__((always_inline))
+#else
+static inline
+#endif
+void gt_gemv_run(const GemmArgs *a, int start, int end, int bf16) {
     for (int g = start; g < end; g++) {
         const int i = g * GT_RM1, rm = a->d - i < GT_RM1 ? a->d - i : GT_RM1;
         const tn_u16 *w[GT_RM1];
