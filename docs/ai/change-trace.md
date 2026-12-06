@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-06: auto serves a model the CPU's parts refuse on the CPU, not a split (wip/w8-place-153, ROADMAP 5.3, row 5-153)
+
+- What: choose_mode (cli/device_setup.c) asks dv_backend_cpu()->supported() before it splits a
+  model that does not fit the GPU whole; when the CPU's parts refuse it, gl is 0 and the server
+  runs on the CPU alone, with a log line naming the reason. The "no layer fits" line moved into
+  choose_mode, so each gl 0 prints one reason.
+- Why: the split's first layers run on the CPU's parts, which take dense attention only; for
+  Qwen3 (QK-norm) the split failed at open_checked() and the server exited (recheck
+  w8-place-5b F7). Qwen3-0.6B Q8_0 on llvmpipe with 0.8 or 1.2 GB free, and on arnold's UHD
+  with 1.0 GB, exited; 1.6 GB holds it whole.
+- Tests: e2e_gpu_split's QK-norm case (DAVROS_GPU_SPLIT_QKNORM_MODEL, 1.0 GB free on llvmpipe):
+  served on the CPU alone; fails with the check planted away.
+
 ### 2026-12-04: prompt rows per frame, then chunks overlapped, across --remote-layers stages (wip/w8-api8c, ROADMAP 3.13, row 3-20)
 
 - What: a new frame FORWARD_ROWS (tensor_rpc.h) carries 1 to 64 prompt rows; a worker that takes

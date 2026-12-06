@@ -923,11 +923,26 @@ static const char *choose_mode(const DeviceSetupOptions *o, const Config *cfg, i
         pp->auto_fit = 1;
         return "single";
     }
+    /* A split runs its first layers on the CPU's parts, which refuse some
+     * models the CPU alone serves (Qwen3's QK-norm): those run on the CPU
+     * (gl 0), the one placement left that can run them. */
+    const char *why = dv_backend_cpu()->supported(NULL, cfg, pp->w, pp->mc);
+    if (why) {
+        printf("[placement] auto: the model and %d x 256 positions of KV do not fit %s (%.1f GB "
+               "free), and the CPU's parts cannot run a split (%s): the model runs on the CPU\n",
+               o->slots, pp->ops->device_name(pp->gd), (double)device_room(pp->ops, pp->gd) / 1e9,
+               why);
+        pp->gl = 0;
+        return "single";
+    }
     ps.max_seq = max_seq < 1024 ? max_seq : 1024;
     pp->gl = gpu_layers_fit(pp->ops, pp->gd, cfg, pp->w, pp->mc, ps, o->slots);
     printf("[placement] auto: the model and %d x 256 positions of KV do not fit %s (%.1f GB free): split "
            "by layers\n", o->slots, pp->ops->device_name(pp->gd),
            (double)device_room(pp->ops, pp->gd) / 1e9);
+    if (pp->gl == 0)
+        printf("[placement] auto: no layer fits %s; the model runs on the CPU\n",
+               pp->ops->device_name(pp->gd));
     return "layers";
 }
 
@@ -2117,8 +2132,7 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
     if (!pp.gd) return -1;
     const char *mode = choose_mode(o, cfg, max_seq, &pp);
     pp.data = strcmp(mode, "data") == 0;
-    if (pp.gl == 0) {
-        printf("[placement] auto: no layer fits %s; the model runs on the CPU\n", ops->device_name(pp.gd));
+    if (pp.gl == 0) {   /* choose_mode said why */
         ops->close(pp.gd);
         return 0;
     }
