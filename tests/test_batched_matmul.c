@@ -353,6 +353,35 @@ static int tiled_case(int n, int d, int n_tokens, ThreadPool *tp, int f16) {
     return same;
 }
 
+/* BF16 rows are widened to F32 exactly (each value the high half of its
+ * F32), for every bit pattern, NaNs and infinities included: row i holds
+ * BF16 value i at column i % 7 and zeros elsewhere, x is all ones, and
+ * 3 tokens keep the batched kernel on its row path (bf16_row_to_f32), so
+ * each output is the one widened value (zeros add nothing; -0 sums to +0). */
+static void test_bf16_widen_every_value(void) {
+    const int n = 7, d = 65536, n_tokens = 3;
+    tn_u16 *w = (tn_u16 *)calloc((size_t)n * d, sizeof(tn_u16));
+    float *x = (float *)malloc((size_t)n_tokens * n * sizeof(float));
+    float *out = (float *)malloc((size_t)n_tokens * d * sizeof(float));
+    for (int i = 0; i < d; i++) w[(size_t)i * n + i % n] = (tn_u16)i;
+    for (int j = 0; j < n_tokens * n; j++) x[j] = 1.0f;
+    tn_matmul_bf16w_batch(out, x, w, n, d, n_tokens, NULL);
+    int bad = 0;
+    for (int t = 0; t < n_tokens; t++)
+        for (int i = 0; i < d; i++) {
+            const uint32_t u = (uint32_t)i << 16;
+            float want;
+            memcpy(&want, &u, sizeof(want));
+            const float got = out[(size_t)t * d + i];
+            if (want != want) bad += got == got;   /* a NaN stays a NaN */
+            else if (want == 0.0f) bad += got != 0.0f;
+            else bad += memcmp(&got, &want, sizeof(got)) != 0;
+        }
+    if (bad) printf("  %d of %d widened values wrong\n", bad, n_tokens * d);
+    TEST_ASSERT(bad == 0, "every BF16 value widens to the F32 with it as the high half");
+    free(w); free(x); free(out);
+}
+
 static void test_tiled_gemm_same_bits(void) {
     ThreadPool *tp = threadpool_create(3);
     int ok = 1;
@@ -498,6 +527,7 @@ int main(void) {
     RUN_TEST(test_f16_batch_matches_single);
     RUN_TEST(test_f16_gemv_matches_reference);
     RUN_TEST(test_bf16_batch_matches_single);
+    RUN_TEST(test_bf16_widen_every_value);
     RUN_TEST(test_i8_batch_matches_single);
     RUN_TEST(test_i4_batch_matches_single);
     RUN_TEST(test_batch_single_token_edge_case);

@@ -65,11 +65,17 @@ static void f16_row_to_f32(float *out, const tn_u16 *row, int count) {
     for (; j < count; j++) out[j] = f16_to_f32_scalar(row[j]);
 }
 
-/* count BF16 values to F32 (exact: each is the high half of its F32). */
+/* count BF16 values to F32 (exact: each is the high half of its F32). Each
+ * is widened into a local, then stored: a memcpy straight into out[j] has a
+ * destination of unknown size, which _FORTIFY_SOURCE turns into a
+ * __memcpy_chk call per element (38% of a one-row BF16 decode at
+ * -march=x86-64, perf). */
 static void bf16_row_to_f32(float *out, const tn_u16 *row, int count) {
     for (int j = 0; j < count; j++) {
         const uint32_t u = (uint32_t)row[j] << 16;
-        memcpy(&out[j], &u, sizeof(u));
+        float f;
+        memcpy(&f, &u, sizeof(f));
+        out[j] = f;
     }
 }
 
