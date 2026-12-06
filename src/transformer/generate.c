@@ -78,6 +78,7 @@ static int prefill_chunked(GenSession *g, const Config *cfg, const TransformerWe
         spec_batch_scratch_alloc(&sb, cfg, chunk) != TN_OK)
         goto out;
     for (int k = 0; k < rows; k++) st[k] = s;
+    sb.abort = g->gp ? g->gp->abort : NULL;   /* a Ctrl-C stops the chunk at its next layer */
     rc = 0;
     while (!g->done && g->step < g->n_prompt && !aborted(g)) {
         int n = gen_session_input_rows(g, tok, pos, chunk);
@@ -88,6 +89,7 @@ static int prefill_chunked(GenSession *g, const Config *cfg, const TransformerWe
             has_last |= g->step + k == g->n_prompt - 1;
         }
         if (transformer_forward_multi_ex(tok, pos, st, n, want, cfg, w, &sb, mc, tp, logits) != TN_OK) {
+            if (aborted(g)) break;   /* stopped inside the chunk: the session ends cancelled */
             rc = -1;   /* nothing consumed for this chunk: the caller resumes token by token */
             break;
         }

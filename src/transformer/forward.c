@@ -565,6 +565,7 @@ TernaryError transformer_forward_layers(const int *tokens, const float *x_in,
     if (pe != TN_OK) return pe;
   }
   for (int l = l0; l < l1; l++) {
+    if (sb->abort && atomic_load(sb->abort)) return TN_ERR_INVALID_ARGS;
     TernaryError err = TN_OK;
     if (mc && mc->is_ssm) {
       err = mamba_block_forward_rows(sb, states, pos_arr, n_tokens, w->mamba, cfg, l, tp);

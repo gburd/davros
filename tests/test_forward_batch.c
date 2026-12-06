@@ -394,6 +394,14 @@ static void test_forward_multi_matches_sequential(void) {
     int bad_pos = 99;
     TEST_ASSERT(transformer_forward_multi(&t1, &bad_pos, &s1, 1, &cfg, &w, &sb, NULL, NULL, g2)
                 == TN_ERR_INVALID_ARGS, "position past the context refused");
+    /* A caller's stop (row 2-32): the pass ends at the next layer, before
+     * the head, so the logits buffer is left as it was. */
+    atomic_int stop = 1;
+    sb.abort = &stop;
+    for (int i = 0; i < D_VOCAB; i++) g2[i] = -7.0f;
+    TEST_ASSERT(transformer_forward_multi(&t1, &p1, &s1, 1, &cfg, &w, &sb, NULL, NULL, g2)
+                == TN_ERR_INVALID_ARGS && g2[0] == -7.0f, "a set stop flag ends the pass");
+    sb.abort = NULL;
     spec_batch_scratch_free(&sb);
     for (int i = 0; i < 3; i++) { run_state_free(&ref[i]); run_state_free(&mul[i]); }
     free_dense_ternary_model(&w);

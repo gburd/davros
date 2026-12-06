@@ -92,6 +92,7 @@ static TernaryError ppl_chunk_batched(const int *chunk, int n_ctx, int first, co
         }
         TernaryError e = transformer_forward_multi_ex(b->tok, b->pos, b->st, m, b->want, cfg, w,
                                                       &b->sb, mc, tp, b->logits);
+        if (ppl_aborted(opt->abort)) return TN_OK;   /* stopped inside the pass */
         if (e != TN_OK) return e;
         const float *row = b->logits;
         for (int k = 0; k < m; k++) {
@@ -148,6 +149,7 @@ TernaryError perplexity_eval(const int *tokens, int n_tokens, const PplOptions *
             free(batch);
             batch = NULL;
         }
+        if (batch) batch->sb.abort = opt->abort;   /* a Ctrl-C stops a pass at its next layer */
     }
     for (int c = 0; c < n_chunks; c++) {
         const int *chunk = tokens + (size_t)c * (size_t)n_ctx;

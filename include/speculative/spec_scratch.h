@@ -1,6 +1,7 @@
 #ifndef TN_SPEC_SCRATCH_H
 #define TN_SPEC_SCRATCH_H
 
+#include <stdatomic.h>
 #include "core/config.h"
 #include "core/error.h"
 
@@ -45,6 +46,14 @@ typedef struct {
      * classifier; the caller sets both for one step and clears them. */
     const unsigned char *row_hidden;   /* [n_tokens], or NULL */
     float               *hidden_out;
+    /* A caller's stop flag (NULL: never), checked by the batched forward
+     * before each layer: once it is non-zero the pass returns
+     * TN_ERR_INVALID_ARGS, with the rows' KV written for the layers before
+     * it only. So a long prompt's Ctrl-C (CLI prefill, --perplexity) waits
+     * for one layer of a chunk, not the whole chunk (row 2-32). The caller
+     * sets it for the passes it owns: a server step mixes several
+     * requests, and one request's cancel must not fail the others. */
+    const atomic_int *abort;
     /* No logits buffer here: transformer_forward_batch() always writes the
      * classifier output to its own explicit `logits_out` parameter (a
      * separate caller-owned [n_tokens][vocab_size] buffer, per

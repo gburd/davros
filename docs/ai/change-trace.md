@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-06: a Ctrl-C stops a CLI prefill within a layer (wip/w8-xtc8h, ROADMAP 2.8, row 2-32)
+
+- What: SpecBatchScratch.abort (spec_scratch.h), a caller's stop flag that
+  transformer_forward_layers checks before each layer (TN_ERR_INVALID_ARGS once set; the rows'
+  KV holds the earlier layers only). prefill_chunked sets it from gp->abort and ends the session
+  cancelled when a chunk stops; perplexity's batch sets it from opt->abort.
+- Why: the cancel was seen only between 128-row prefill chunks. One chunk at --threads 1 takes
+  5-6 s on meh (Xeon E5-2697 v2, AVX only), so e2e_cli_cancel's 2 s bound failed there 10/10.
+- Server: batch_core leaves the flag NULL. A step mixes requests, and one request's cancel must
+  not fail the others' rows; no server path cancels inside a step (job->abort is checked between
+  steps). Only the CLI sets gp->abort (cli_app.c), so generate_ex from the server is unchanged.
+- Partial KV: a stopped chunk's rows have K/V for some layers only. The session ends cancelled,
+  and the prefix cache records a position only when gen_session_consume takes its row, which a
+  stopped chunk never reaches, so the next prompt recomputes those positions.
+- Test: test_forward_batch, a set flag ends the pass before the head. meh e2e_cli_cancel: prefill
+  cancel 111-330 ms (10/10), master 5.3-6.3 s (10/10 over 2 s); --perplexity 111-214 ms, master
+  2.0-2.6 s.
+
 ### 2026-12-06: GQA split-K chunks by each row's own context (wip/w8-place-141, row 5-141)
 
 - What: attn_gqa.comp takes chunk 0 as "the row's own": the smallest multiple of 128 positions that
