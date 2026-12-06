@@ -363,16 +363,21 @@ if command -v taskset > /dev/null; then
     worst=$(echo "$flights" | sort -g | tail -1)
     n_ch=$(echo "$sizes" | grep -c .)
     rows=$(grep -o 'prefill: [0-9]* rows' "$TMP/slow-rows.err" | head -1 | awk '{print $2}')
-    bad_drop=$(echo "$sizes" | awk 'NR > 2 && p > 0 && $1 * 4 < p { b++ } { p = $1 } END { print b + 0 }')
-    last_drop=$(echo "$sizes" | awk '{ v[NR] = $1 } END { print (NR > 2 && v[NR] * 4 < v[NR - 1]) ? 1 : 0 }')
-    if [ "$rc" = 0 ] && [ "$rc_one" = 0 ] && grep -q 'prefill: .* Success (pipelined)' "$TMP/slow-rows.err" &&
+    bad_drop=$(echo "$sizes" |
+        awk 'NR > 2 && p > 0 && $1 * 4 < p { b++ } { p = $1 } END { print b + 0 }')
+    last_drop=$(echo "$sizes" |
+        awk '{ v[NR] = $1 } END { print (NR > 2 && v[NR] * 4 < v[NR - 1]) ? 1 : 0 }')
+    if [ "$rc" = 0 ] && [ "$rc_one" = 0 ] &&
+       grep -q 'prefill: .* Success (pipelined)' "$TMP/slow-rows.err" &&
        [ "$n_ch" -ge 4 ] && [ "$((n_ch * 4))" -le "${rows:-0}" ] &&
        [ "$((bad_drop - last_drop))" -le 0 ] &&
        awk -v w="$worst" 'BEGIN { exit !(w < 8.0) }' &&
        awk -v a="$t_rows" -v b="$t_one" 'BEGIN { exit !(a * 1.5 <= b) }'; then
-        pass "a slow coordinator: $rows rows in $n_ch chunks, longest flight $worst s, $t_rows s against $t_one s by one-row frames"
+        pass "a slow coordinator: $rows rows in $n_ch chunks, longest flight $worst s,\
+ $t_rows s against $t_one s by one-row frames"
     else
-        fail "a slow coordinator: rc=$rc/$rc_one $n_ch chunks for ${rows:-?} rows (drops $bad_drop), longest flight '$worst' s, rows $t_rows s, one-row $t_one s"
+        fail "a slow coordinator: rc=$rc/$rc_one $n_ch chunks for ${rows:-?} rows\
+ (drops $bad_drop), longest flight '$worst' s, rows $t_rows s, one-row $t_one s"
         echo "    sizes: $(echo "$sizes" | tr '\n' ' ')"
     fi
 else
