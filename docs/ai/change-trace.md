@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: e2e_models' draft and steering checks hold with SmolLM2-1.7B (wip/w8-api8c-370, row 3-70)
+
+- What: tests/e2e_models.sh section 1c' drafts on "The sea is" and needs 8 of 24 tokens accepted;
+  a new check sends the old raw instruction and wants a 200 with text, or a 200 with 0 tokens,
+  "stop" and nothing drafted, the same with drafts on and off. The steering check takes the
+  smallest scale of 8, 32 and 128 that changes the primary's text and compares there.
+- Why: both failures were the test's assumptions. SmolLM2-1.7B answers "Write a short note about
+  the sea." with its end token first, so nothing drafted; a seed-7 unit control vector at scale
+  8 leaves its text (width 2048) as it was, served and primary alike, and changes it at 32.
+- Tests: arnold, both pairs (SmolLM2-1.7B 31/0, Qwen3-0.6B 32/0); with the served model's draft
+  planted out, or the request's vector dropped, each check fails on both pairs.
+
 ### 2026-12-06: a build without AVX2 warns nothing (wip/w8-cpuk7, ROADMAP 4.1, row 4-30)
 
 - What: isolate.c's px_device_driver() bounds the driver name to 200 characters before

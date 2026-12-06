@@ -266,11 +266,16 @@ stop_server
 start_server --serve-model "second=$TMP/dir/second.gguf,draft=$TMP/dir/second.gguf" \
     --models-dir "$TMP/dir" --metrics || exit 1
 accepted() { curl -s "$URL/metrics" | awk '/^davros_spec_accepted_total /{print $2}'; }
-# A prompt with no repeats: prompt lookup finds nothing to propose there,
-# so accepted drafts come from the draft model.
+# A prompt with no repeats: prompt lookup finds little to propose there
+# (2 accepted of Qwen3-0.6B's 24 tokens, from repeats in its own reply),
+# while a model drafting for itself has most drafts accepted (15 with
+# SmolLM2-1.7B and with Qwen3-0.6B), so at least a third of the tokens
+# accepted means the draft model drafted. A sentence to continue, not an
+# instruction: SmolLM2-1.7B answers the raw instruction "Write a short
+# note about the sea." with its end token first, drafting nothing.
 free_text() {
     curl -s "$URL/v1/completions" -H "Content-Type: application/json" -d "{\"model\":\"second\",
-        \"prompt\":\"Write a short note about the sea.\",\"max_tokens\":24,
+        \"prompt\":\"The sea is\",\"max_tokens\":24,
         \"temperature\":0$1}" | $PY -c 'import json,sys
 print(json.load(sys.stdin)["choices"][0]["text"])'
 }
@@ -281,10 +286,32 @@ served() {   # field: the "second" entry's field in /v1/models
 print([m.get(sys.argv[1]) for m in json.load(sys.stdin)["data"] if m["id"] == "second"][0])' "$1"
 }
 dname=$(served draft_model)
-[ -n "$dspec" ] && [ "$dspec" = "$plain" ] && [ "${a1:-0}" -gt "${a0:-0}" ] &&
+[ -n "$plain" ] && [ "$dspec" = "$plain" ] && [ $(( ${a1:-0} - ${a0:-0} )) -ge 8 ] &&
     [ "$dname" = second.gguf ] \
     && pass "a served model drafts with its own draft model ($((a1 - a0)) accepted), same text" \
-    || fail "served draft model: accepted ${a0:-?} -> ${a1:-?}, draft '$dname', '${dspec:0:40}'"
+    || fail "served draft model: accepted ${a0:-?} -> ${a1:-?}, draft '$dname', plain\
+ '${plain:0:40}' spec '${dspec:0:40}'"
+# A reply whose first token is the end token is a 200 with no text, 0
+# completion tokens and finish "stop", drafted or not, and drafts nothing:
+# SmolLM2-1.7B answers the raw instruction below so; a model that writes
+# text there passes the check by its first clause.
+eos_first() {   # extra: "<status> <tokens> <finish> <text length>" of the reply
+    curl -s -w '\n%{http_code}' "$URL/v1/completions" -H "Content-Type: application/json" \
+        -d "{\"model\":\"second\",\"prompt\":\"Write a short note about the sea.\",
+        \"max_tokens\":24,\"temperature\":0$1}" | $PY -c 'import json,sys
+b, code = sys.stdin.read().rsplit("\n", 1)
+j = json.loads(b) if code == "200" else {}
+c = (j.get("choices") or [{}])[0]
+print(code, j.get("usage", {}).get("completion_tokens"), c.get("finish_reason"), len(c.get("text", "")))'
+}
+r0=$(accepted) e_plain=$(eos_first ',"speculative":false') e_spec=$(eos_first ',"speculative":true')
+r1=$(accepted)
+read -r ec _ _ el <<<"$e_spec"
+{ [ "$e_plain" = "$e_spec" ] && [ "$ec" = 200 ] && [ "$el" -gt 0 ]; } ||
+    { [ "$e_plain" = "$e_spec" ] && [ "$e_spec" = "200 0 stop 0" ] && [ "$r1" = "$r0" ]; } \
+    && pass "the raw instruction: a 200 with text, or ended at its first token (0 tokens,\
+ stop, nothing drafted), the same drafted or not ($e_spec)" \
+    || fail "end-first reply: plain '$e_plain' spec '$e_spec', accepted $r0 -> $r1"
 # The draft's charge in --models-memory-mb: with the model as its own draft,
 # the bytes double (its file again, and its own KV again: a Qwen3 draft
 # counted at dim / n_heads was half its KV, review w8-api8c-2 F4).
@@ -398,13 +425,23 @@ SAVE_MODEL=$MODEL; MODEL=$SECOND
 start_server "${SERVE2[@]}" --control-vector-scaled "$TMP/cv_s.gguf:0" || exit 1
 PS=$(curl -s "$URL/v1/models" | $PY -c 'import json,sys
 print(json.load(sys.stdin)["data"][0]["id"])')
-SV=',"steering":{"vector":"cv_s","scale":8}'
-plain=$(steer second '') steered=$(steer second "$SV") prim=$(steer "$PS" "$SV")
+# The smallest scale of 8, 32 and 128 that changes the primary's text: a
+# unit vector's nudge is relative to the hidden state, so a wider model
+# needs more (SmolLM2-1.7B's text is the plain one at 8 and changes at
+# 32, the 135M's changes at 8). The served model must match the primary
+# there.
+plain=$(steer second '') prim_plain=$(steer "$PS" '') SV='' prim=$prim_plain
+for sc in 8 32 128; do
+    SV=",\"steering\":{\"vector\":\"cv_s\",\"scale\":$sc}"
+    prim=$(steer "$PS" "$SV")
+    [ "${prim#HTTP}" = "$prim" ] && [ "$prim" != "$prim_plain" ] && break
+done
+steered=$(steer second "$SV")
 [ -n "$plain" ] && [ "${steered#HTTP}" = "$steered" ] && [ "$steered" != "$plain" ] \
     && [ "$steered" = "$prim" ] \
     && pass "a control vector steers a served model by name, as it steers the same primary" \
-    || fail "served steering: plain '${plain:0:30}' steered '${steered:0:30}'" \
-            "primary '${prim:0:30}'"
+    || fail "served steering (scale $sc): plain '${plain:0:30}' steered '${steered:0:30}'\
+ primary '${prim:0:30}'"
 stop_server
 MODEL=$SAVE_MODEL
 # A vector of the primary's shape fits a served model of the same width and
