@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-06: --tensor-type patterns match whole name parts (wip/w8-models8c, ROADMAP 5.11; row 5-146)
+
+- What: quant_mix.c's `qmix_pattern_matches` takes a `--tensor-type` pattern only where it is
+  one or more whole dot-separated parts of the tensor's name (`override_for` used `strstr`, so
+  `output` also matched every `attn_output`); a pattern's own leading or trailing dot counts as a
+  part boundary, so `blk.1.` (the substring idiom) still means layer 1 alone.
+  `qmix_override_index` names the first match;
+  requant.c's `report_overrides` prints each pattern's tensors after the plan and warns about a
+  pattern that took none.
+- Caveats: llama-quantize runs `std::regex_search`, so its `output` still takes `attn_output`;
+  davros's literal patterns are deliberate (docs/QUANTIZE.md says so).
+- Checked: test_trellis's test_override_match (fails with `strstr` planted back: 2 FAIL; with
+  the trailing-dot boundary planted out: 1 FAIL);
+  `--quantize` of tiny-phimoe F32 with `output=F16`: output.weight F16, every attn_output keeps
+  Q4_K_M's Q5_K, the run lists `output.weight (1)`.
+
 ### 2026-12-06: Gemma 3n (wip/w8-models8c, ROADMAP 5.9; row 5-104)
 
 - What: `gemma3n` files load (gguf_loader.c: `arch_is_gemma4_layer` sends them through

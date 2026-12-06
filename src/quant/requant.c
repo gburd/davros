@@ -108,6 +108,27 @@ static void model_params(QmixState *qs, const GGUFHeader *h) {
                  (strcmp(arch, "jais2") == 0 && qs->n_layer == 68);
 }
 
+/* Prints the tensors each --tensor-type pattern took (the first match
+ * wins, so a later pattern lists only what the earlier ones left), and
+ * warns about a pattern that took none, so a pattern that reaches more or
+ * fewer tensors than meant shows before the file is written. */
+static void report_overrides(const QmixState *qs, const Plan *p, int n) {
+    for (int i = 0; i < qs->n_ov; i++) {
+        int hits = 0;
+        for (int k = 0; k < n; k++) {
+            if (!qmix_allows(p[k].src.name, (int)p[k].n_dims) ||
+                qmix_override_index(qs, p[k].src.name) != i)
+                continue;
+            if (hits++ == 0) printf("[quantize] --tensor-type %s=%s:", qs->ov[i].pattern,
+                                    gguf_type_name((GGUFType)qs->ov[i].type));
+            printf(" %s", p[k].src.name);
+        }
+        if (hits) printf(" (%d)\n", hits);
+        else fprintf(stderr, "[quantize] warning: --tensor-type %s matched no tensor\n",
+                     qs->ov[i].pattern);
+    }
+}
+
 /* Steps 1-2: the type of every tensor, sorted.  NULL on error. */
 static Plan *make_plan(const RequantOptions *o, const SrcModel *m, QmixState *qs, int *n_out) {
     int n = (int)src_model_n_tensors(m);
@@ -134,6 +155,7 @@ static Plan *make_plan(const RequantOptions *o, const SrcModel *m, QmixState *qs
         }
     }
     *n_out = n;
+    report_overrides(qs, p, n);
     return p;
 }
 

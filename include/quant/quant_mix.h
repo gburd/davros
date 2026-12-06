@@ -94,6 +94,14 @@ void qmix_prepare(QmixState *qs, const char *const *names, int n);
  * override asked for it. */
 int qmix_tensor_type(QmixState *qs, const char *name, int n_dims, int64_t ne0, int cur_type);
 
+/* Whether a --tensor-type pattern matches a tensor name: the pattern must
+ * be one or more whole dot-separated parts of the name (output matches
+ * output.weight, not blk.0.attn_output.weight). */
+int qmix_pattern_matches(const char *name, const char *pattern);
+
+/* The index of the first --tensor-type override that matches name, or -1. */
+int qmix_override_index(const QmixState *qs, const char *name);
+
 /* Whether a tensor of this name and type needs importance weights
  * (llama.cpp: Q2_K tensors of a Q2_K_S file). */
 int qmix_requires_imatrix(const char *name, int type, int ftype);

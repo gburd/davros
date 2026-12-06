@@ -26,7 +26,7 @@ memory a run needs does not grow with the largest tensor. Options:
 | Option | Meaning |
 |---|---|
 | `--type T` | Q4_K_M (also `Q4_K`), Q4_K_S, Q5_K_M (`Q5_K`), Q5_K_S, Q6_K, Q3_K_S, Q3_K_M (`Q3_K`), Q3_K_L, Q2_K, Q2_K_S, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, F16, BF16, F32 |
-| `--tensor-type name=TYPE` | tensors whose name contains `name` get TYPE (repeatable; the first match wins). Plain substrings, not regular expressions |
+| `--tensor-type name=TYPE` | tensors with `name` as one or more whole dot-separated parts of their name get TYPE (`output` is `output.weight`, not `blk.0.attn_output.weight`; `attn_q` is every layer's `attn_q.weight`; `blk.1` or `blk.1.` is layer 1 alone; `ffn_down` is the dense projection, the experts are `ffn_down_exps`; repeatable, the first match wins). Not regular expressions; llama-quantize searches its pattern as a regex anywhere in the name, so there `output` also takes every `attn_output`. The run prints the tensors each pattern took and warns about a pattern that took none |
 | `--imatrix file` | an importance matrix (below); Q2_K_S needs one |
 | `--pure` | every quantized tensor gets `--type` (no mix) |
 | `--allow-requantize` | accept an already quantized source tensor (quality suffers) |

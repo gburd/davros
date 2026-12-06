@@ -276,14 +276,32 @@ static int fallback(QmixState *qs, const char *name, int64_t ncols, int t) {
     return r;
 }
 
-/* The first --tensor-type pattern found in the name, as std::regex_search
- * would for a literal pattern.  shortcut: patterns are matched as plain
- * substrings, not regular expressions; upgrade when a user needs "." or
- * anchors (llama-quantize's examples, attn_q=q8_0, are literal). */
-static const QmixOverride *override_for(const QmixState *qs, const char *name) {
+/* Whether pattern is a run of whole dot-separated components of name:
+ * "output" matches output.weight but not blk.0.attn_output.weight, "attn_q"
+ * and "blk.0.attn_q" match blk.0.attn_q.weight, "blk.1" does not match
+ * blk.10.ffn_down.weight.  A pattern's own leading or trailing dot is a part
+ * boundary, so "blk.1." (the substring idiom for one layer) means "blk.1". */
+int qmix_pattern_matches(const char *name, const char *pattern) {
+    const size_t n = strlen(pattern);
+    if (strspn(pattern, ".") == n) return 0;   /* empty, or dots alone */
+    for (const char *p = strstr(name, pattern); p; p = strstr(p + 1, pattern)) {
+        const int starts_part = p == name || p[-1] == '.' || pattern[0] == '.';
+        const int ends_part = p[n] == '\0' || p[n] == '.' || pattern[n - 1] == '.';
+        if (starts_part && ends_part) return 1;
+    }
+    return 0;
+}
+
+int qmix_override_index(const QmixState *qs, const char *name) {
     for (int i = 0; i < qs->n_ov; i++)
-        if (has(name, qs->ov[i].pattern)) return &qs->ov[i];
-    return NULL;
+        if (qmix_pattern_matches(name, qs->ov[i].pattern)) return i;
+    return -1;
+}
+
+/* The first --tensor-type pattern that matches the name. */
+static const QmixOverride *override_for(const QmixState *qs, const char *name) {
+    const int i = qmix_override_index(qs, name);
+    return i < 0 ? NULL : &qs->ov[i];
 }
 
 /* Whether a trellis code can hold this tensor: a 2-D projection the

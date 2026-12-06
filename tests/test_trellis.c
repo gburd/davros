@@ -541,6 +541,44 @@ static void test_mix(void) {
     TEST_ASSERT(trh_input_of("token_embd.weight", &l) < 0, "the embedding is no projection");
 }
 
+/* --tensor-type patterns match whole dot-separated parts of a name (row
+ * 5-146): output=F16 sets the head alone, not every attn_output. */
+static void test_override_match(void) {
+    TEST_ASSERT(qmix_pattern_matches("output.weight", "output") &&
+                    !qmix_pattern_matches("blk.0.attn_output.weight", "output"),
+                "output matches output.weight, not attn_output");
+    TEST_ASSERT(qmix_pattern_matches("blk.3.attn_q.weight", "attn_q") &&
+                    qmix_pattern_matches("blk.3.attn_q.weight", "blk.3.attn_q") &&
+                    !qmix_pattern_matches("blk.3.attn_q_norm.weight", "attn_q"),
+                "attn_q matches attn_q.weight, not attn_q_norm");
+    TEST_ASSERT(!qmix_pattern_matches("blk.10.ffn_down.weight", "blk.1") &&
+                    qmix_pattern_matches("blk.1.ffn_down.weight", "blk.1") &&
+                    !qmix_pattern_matches("output.weight", ""),
+                "blk.1 is layer 1 only; an empty pattern matches nothing");
+    TEST_ASSERT(qmix_pattern_matches("blk.1.attn_q.weight", "blk.1.") &&
+                    !qmix_pattern_matches("blk.10.attn_q.weight", "blk.1.") &&
+                    qmix_pattern_matches("blk.1.attn_q.weight", ".attn_q") &&
+                    !qmix_pattern_matches("blk.1.attn_q_norm.weight", ".attn_q") &&
+                    !qmix_pattern_matches("blk.1.attn_q.weight", "."),
+                "a pattern's own edge dot is a part boundary: blk.1. is layer 1 only");
+    const QmixOverride ov[2] = { { "output", GGUF_TYPE_F16 }, { "attn_output", GGUF_TYPE_Q8_0 } };
+    QmixState qs;
+    memset(&qs, 0, sizeof(qs));
+    qs.ftype = QMIX_FTYPE_TR3;
+    qs.ov = ov;
+    qs.n_ov = 2;
+    const char *names[3] = { "blk.0.attn_output.weight", "output.weight", "token_embd.weight" };
+    qmix_prepare(&qs, names, 3);
+    TEST_ASSERT(qmix_override_index(&qs, "output.weight") == 0 &&
+                    qmix_override_index(&qs, "blk.0.attn_output.weight") == 1 &&
+                    qmix_override_index(&qs, "token_embd.weight") < 0,
+                "each name takes the first pattern that matches it");
+    TEST_ASSERT(qmix_tensor_type(&qs, "output.weight", 2, 576, GGUF_TYPE_F32) == GGUF_TYPE_F16 &&
+                    qmix_tensor_type(&qs, "blk.0.attn_output.weight", 2, 576, GGUF_TYPE_F32) ==
+                        GGUF_TYPE_Q8_0,
+                "output=F16 sets the head; attn_output keeps its own pattern's type");
+}
+
 static void test_gemv_encode(void) {
     ThreadPool *tp = threadpool_create(4);
     double err[5] = { 0 };
@@ -571,5 +609,6 @@ int main(void) {
     RUN_TEST(test_lamq_artifact);
     RUN_TEST(test_lamq_refused);
     RUN_TEST(test_mix);
+    RUN_TEST(test_override_match);
     TEST_SUMMARY();
 }
