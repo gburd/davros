@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-06: e2e_models' served exclusive jobs check reads a text with a newline (wip/w8-api8c-363, row 3-63)
+
+- What: tests/e2e_models.sh section 1d's cmpl() prints the completion's text JSON-quoted, so the
+  status|text|best_of.n|echoed line stays one line.
+- Why: with SmolLM2-1.7B as the second model the greedy text is " Paris.\nThe capital of France
+  is"; `IFS='|' read` stopped at the newline, so best_of.n read empty and the check failed
+  though the reply carried "best_of":{"n":2,...} (the raw reply captured on arnold). Review
+  w8-batch2-3 saw it on meh; the matrix's Qwen3-0.6B answers on one line.
+- Tests: arnold, the 1.7B second: 1d passes (28 passed; the old line fails it, 27 passed); the
+  matrix pair (SmolLM2-135M + Qwen3-0.6B) 31/31. Not this row: with the 1.7B second, "served
+  draft model" (accepted 0 -> 0) and "served steering" (plain equals steered) still fail.
+
 ### 2026-12-05: disk KV checkpoints read and written off the device thread (wip/w8-kvstore-off, ROADMAP 3.15, row 3-24)
 
 - What: a paged batched job that may load a checkpoint leaves the batch core at admission

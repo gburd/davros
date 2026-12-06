@@ -313,14 +313,14 @@ stop_server
 #     scores its prompt with its own tokenizer; the greedy best_of text is
 #     the served model's plain text.
 start_server --serve-model "second=$TMP/dir/second.gguf" || exit 1
-cmpl() {   # extra: "status|text|best_of.n|echoed"
+cmpl() {   # extra: "status|text|best_of.n|echoed", the text JSON-quoted (one line)
     curl -s -w '\n%{http_code}' "$URL/v1/completions" -H "Content-Type: application/json" \
         -d "{\"model\":\"second\",\"prompt\":\"The capital of France is\",\"max_tokens\":8,
         \"temperature\":0$1}" | $PY -c 'import json,sys
 b, code = sys.stdin.read().rsplit("\n", 1)
 r = json.loads(b) if code == "200" else {}
 c = r.get("choices", [{}])[0]
-print(code, c.get("text", ""), r.get("best_of", {}).get("n", ""),
+print(code, json.dumps(c.get("text", "")), r.get("best_of", {}).get("n", ""),
       c.get("text", "").startswith("The capital of France is"), sep="|")'
 }
 IFS='|' read -r c0 t0 _ _ <<<"$(cmpl '')"
