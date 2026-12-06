@@ -101,7 +101,7 @@ check_contains "/agent round" "$out" "the heart of the Netherlands"
 echo "--- the runtime starts before the bandwidth probe uses its blocking pool ---"
 # A probe that used the pool first fixed its size, so DAVROS_BLOCKING_POOL
 # then failed the runtime and --prompt exited 1 with nothing generated.
-cache=$(mktemp -d "${TMPDIR:-/scratch}/golden-bw.XXXXXX")
+cache=$(mktemp -d "${TMPDIR:-/tmp}/golden-bw.XXXXXX")
 out=$(DAVROS_CACHE_DIR="$cache" DAVROS_BW_REPROBE=1 DAVROS_BLOCKING_POOL=4 \
       $BIN --model "$MODEL" --prompt "The capital of France is" --max-tokens 16 --temperature 0 \
       --threads 4 --no-update-check 2>&1)

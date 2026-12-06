@@ -9,7 +9,7 @@
 set -u
 MODEL="${1:?usage: e2e_cli_cancel.sh <model.gguf>}"
 BIN=./davros
-TMP=$(mktemp -d "${TMPDIR:-/scratch}/cli-cancel.XXXXXX")
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/cli-cancel.XXXXXX") || { echo "FAIL: mktemp" >&2; exit 1; }
 n_pass=0; n_fail=0
 # A cancel is seen between forward passes, and one pass of a sanitized build
 # (ASan, one thread, 128 rows) takes 10-25 s: allow 60 s there.
