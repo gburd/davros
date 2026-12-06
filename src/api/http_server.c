@@ -5987,6 +5987,8 @@ static void start_parallel(ApiContext *ctx) {
                                              ctx->tok, ctx->engine0_tp ? ctx->engine0_tp : ctx->tp,
                                              &o);
         if (ctx->engine.core) {
+            ctx->engine.auto_mode = ctx->auto_mode;
+            ctx->engine.auto_pred_step = ctx->auto_pred_step;
             ctx->parallel_slots = want;
             /* Paged, the pool's positions; else the budget computed above. */
             long long pool = batch_core_kv_budget(ctx->engine.core);

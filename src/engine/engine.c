@@ -116,6 +116,8 @@ typedef struct EngineState {
     int           grp_busy[BATCH_CORE_MAX_GROUPS];   /* a device job runs the batch core group */
     unsigned      kick_first;      /* kick_device: the group tried first (after the last submitted) */
     unsigned      grp_steps[BATCH_CORE_MAX_GROUPS];  /* the group's steps observed (metrics) */
+    unsigned      pred_steps;      /* steps toward the auto prediction line (auto_mode) */
+    double        pred_secs;       /* their seconds */
     int           hang_reported;
     int64_t       hang_next;       /* --isolate-engine: the watchdog's next check, after it acted */
     unsigned      bug_flip[4];     /* decision_site alternation (simulation only) */
@@ -1015,6 +1017,22 @@ static void finish_job(Engine *e, EngineJob *job) {
     hand_back(e, job, ENGINE_DONE);
 }
 
+/* The served steps against --placement auto's predicted one: once, after
+ * the first ENGINE_PRED_STEPS steps, a log line with both (a pick whose
+ * served step misses its prediction shows in the log, not only in a
+ * benchmark). The mean includes prompt steps, as the engine runs them. */
+#define ENGINE_PRED_STEPS 64
+static void note_pred_step(Engine *e, double secs) {
+    const EngineShared *sh = e->sh;
+    if (!sh->auto_mode || e->pred_steps >= ENGINE_PRED_STEPS) return;
+    e->pred_secs += secs;
+    if (++e->pred_steps < ENGINE_PRED_STEPS) return;
+    double served = e->pred_secs / ENGINE_PRED_STEPS;
+    DLOG_INFO("[placement] auto: {}: predicted {:.1} ms a step, served {:.1} ms over the first "
+              "{} steps (x{:.2})", sh->auto_mode, sh->auto_pred_step * 1e3, served * 1e3,
+              ENGINE_PRED_STEPS, sh->auto_pred_step > 0 ? served / sh->auto_pred_step : 0.0);
+}
+
 /* After a core job of group g: the step metrics when g completed a step,
  * pieces, and finished jobs (no device touches a job once it is done). */
 static void collect_core(Engine *e, int g) {
@@ -1024,6 +1042,7 @@ static void collect_core(Engine *e, int g) {
     if (steps != e->grp_steps[g]) {
         e->grp_steps[g] = steps;
         xtc_hist_record_value(davros_stats.step, secs);
+        note_pred_step(e, secs);
         int rows = batch_core_last_rows(sh->core, g);
         if (rows > 0) xtc_hist_record_value(davros_stats.step_rows, rows);
     }

@@ -152,7 +152,7 @@ int placement_cache_load(const char *dir, uint64_t key, int slots, PlacementEntr
 
 /* NB: bump when plan_split's or plan_pipeline's measurement or rule
  * changes: the key holds no davros version, so an old file would be used. */
-#define PLACEMENT_SPLIT_TAG "davros-placement-split 2"
+#define PLACEMENT_SPLIT_TAG "davros-placement-split 3"
 
 int placement_split_save(const char *dir, uint64_t key, const PlacementSplit *e) {
     char path[1024], line[128];

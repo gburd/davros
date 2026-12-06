@@ -197,6 +197,10 @@ typedef struct {
     int              probe_rows;
     int              parts_slots;  /* KV slots each part was created with (--parallel) */
     int              pipe_min_jobs;  /* layers: active requests from which the pipeline runs (0: from 2) */
+    /* auto's split decision (plan_split): the mode it chose and that mode's
+     * predicted step seconds, for the engine's served-step line; 0: none. */
+    const char      *auto_mode;
+    double           auto_pred_step;
     /* layers: the pipeline's groups (0: two; a device list: up to n_parts). */
     int              pipe_groups;
     /* The MoE split (--cpu-moe, --n-cpu-moe, or auto for a MoE model larger

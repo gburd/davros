@@ -34,14 +34,25 @@ typedef struct {
  * close measurements). */
 PlacementCost placement_cost_fit(int a, double t_a, int b, double t_b);
 
+/* How much slower a split's stages run than each alone (2026-12-06, floki's
+ * Iris Xe, which shares the CPU's power and memory): beside each other, as
+ * the pipeline's two groups run them (drag_*), and in turn, as a serial
+ * split runs them (chain_*: SmolLM2-1.7B's CPU part x1.66 after each GPU
+ * step). 1 or less: none, or not measured. A drag below 0: its measurement
+ * failed, and the pipeline is not costed. */
+typedef struct {
+    double drag_cpu, drag_gpu, chain_cpu, chain_gpu;
+} PlacementStageScale;
+
 /* auto's layer split for a model that does not fit the GPU whole: n
  * layers, the GPU holds at most g_max of them with the KV of every
- * request, and cpu_all, the whole model's step on the CPU at the rows the
- * split is picked for (0: the CPU alone is not a choice). The pick fills
- * the rest. */
+ * request, cpu_all, the whole model's step on the CPU at the rows the
+ * split is picked for (0: the CPU alone is not a choice), and how its
+ * stages slow each other (PlacementStageScale). The pick fills the rest. */
 typedef struct {
     int n, g_max;
     double cpu_all;
+    PlacementStageScale scale;
     PlacementCost cpu, gpu;   /* the lines at the rows picked for */
     int    split;             /* the best split's GPU layers (0: none) */
     double split_step;        /* its seconds a step at those rows, as it runs */
@@ -67,7 +78,10 @@ void placement_costs_at(const PlacementProbe *pr, int n, int rows, PlacementCost
  * request), each split costed the way it runs (row 5-25, 2026-12-06): its
  * parts one after the other, cpu(rows) + gpu(rows), or, from 2 rows, the
  * two-group pipeline, 2 x max(cpu(rows / 2), gpu(rows / 2)), when that is
- * faster by PLACEMENT_PIPE_MARGIN (placement_pick_pipeline's rule). The
+ * faster by PLACEMENT_PIPE_MARGIN (placement_pick_pipeline's rule), with
+ * each stage scaled as pl->scale says (floki's Iris Xe at 8 requests: a
+ * split predicted 30-60% faster than the CPU alone without it served 1-3%
+ * slower, and one costed serially from lone stages 13-23% slower). The
  * lines at each row count come from the probes (placement_costs_at), so
  * the probes should hold rows and rows / 2. The best split over
  * [1, pl->g_max] (the larger count on a tie: less host traffic) goes in
@@ -319,10 +333,14 @@ int placement_pick_pipeline(double c_half, double g_half, double c_full, double 
 
 /* The fewest active requests from which the pipeline pays: rows[0..n-1]
  * are row counts in doubling order (1, 2, 4, ...), c[] and g[] the CPU and
- * GPU parts' step seconds at each. Returns the smallest rows[k] (k >= 1)
- * such that placement_pick_pipeline holds for it and every larger probed
- * count, or 0 when it holds for none (the split runs serially). */
-int placement_pipe_min(const int *rows, const double *c, const double *g, int n, double margin);
+ * GPU parts' step seconds at each, measured alone and scaled by s (may be
+ * NULL: none): a group's stages at rows[k - 1] by the drags, the serial
+ * step at rows[k] by the chain factors. Returns the smallest rows[k]
+ * (k >= 1) such that placement_pick_pipeline holds for it and every
+ * larger probed count, or 0 when it holds for none or a drag failed (the
+ * split runs serially). */
+int placement_pipe_min(const int *rows, const double *c, const double *g, int n,
+                       const PlacementStageScale *s, double margin);
 
 /* Several devices (ROADMAP 5.6, 2026-11-25): the layers of a model over k
  * devices in a fixed order (part d holds the layers after part d - 1's).

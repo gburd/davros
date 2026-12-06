@@ -347,6 +347,34 @@ static double probe_best(const DvBackendOps *ops, DvPart *p, int n_slots, int ro
     return probe_steps(ops, p, n_slots, rows, cfg, first, 2, 5);
 }
 
+/* A split's two probe parts in turn, as a serial split serves (the CPU
+ * part, then the GPU part, alternating with no pause between them): each
+ * part's mean step at `rows` rows over about PROBE_CHAIN_S seconds after
+ * two warm-up rounds, into t[0] (CPU) and t[1] (GPU); 0 for a part whose
+ * step failed. An integrated GPU slows the CPU part here more than either
+ * part's steps alone show, and the slowdown builds over a second or so
+ * (floki's Iris Xe: a best of 5 read the CPU part x1.14 to x1.70 from
+ * start to start; served, x1.75), hence a mean over a while. */
+#define PROBE_CHAIN_S 1.0
+static void probe_chain(const DvBackendOps *gops, DvPart *gp, const DvBackendOps *cops, DvPart *cp,
+                        const Config *cfg, int rows, double t[2]) {
+    double sum[2] = { 0, 0 }, t0 = 0;
+    int steps = 0;
+    t[0] = t[1] = 0;
+    for (int k = 0; k < 200; k++) {
+        double c = probe_step(cops, cp, 1, rows, 1 + k % 4, cfg, 1);
+        double g = probe_step(gops, gp, 1, rows, 1 + k % 4, cfg, 0);
+        if (c <= 0 || g <= 0) return;
+        if (k == 1) t0 = secs_now();
+        if (k < 2) continue;
+        sum[0] += c;
+        sum[1] += g;
+        steps++;
+        if (steps >= 5 && secs_now() - t0 > PROBE_CHAIN_S) break;
+    }
+    t[0] = sum[0] / steps;
+    t[1] = sum[1] / steps;
+}
 /* Data mode's probe: each part's decode step at 1 row and at `rows` rows,
  * into ctx->probe_t1/tn. Returns 0, or -1 with a warning on stderr when a
  * part's step failed (its times are then meaningless). */
@@ -382,6 +410,7 @@ typedef struct {
     const DvBackendOps *ops;
     DvPart *p;
     int n_slots, rows, steps;
+    int first;                 /* the part has layer 0: it takes tokens, else hidden states */
     const Config *cfg;
     double secs;
     atomic_int *stop;
@@ -394,7 +423,8 @@ static int probe_run(void *arg) {
     ProbeRun *r = (ProbeRun *)arg;
     double t0 = secs_now();
     while (!atomic_load(r->stop) && r->steps < 200) {
-        if (probe_step(r->ops, r->p, r->n_slots, r->rows, 1 + r->steps % 4, r->cfg, 1) <= 0) break;
+        if (probe_step(r->ops, r->p, r->n_slots, r->rows, 1 + r->steps % 4, r->cfg, r->first) <= 0)
+            break;
         r->steps++;
         if (secs_now() - t0 > 0.5) atomic_store(r->stop, 1);
     }
@@ -404,13 +434,14 @@ static int probe_run(void *arg) {
 }
 
 static void probe_concurrent(const DvBackendOps *const ops[2], DvPart *const part[2],
-                             const int n_slots[2], const Config *cfg, int rows, double t_both[2]) {
+                             const int n_slots[2], const int first[2], const Config *cfg, int rows,
+                             double t_both[2]) {
     atomic_int stop;
     atomic_init(&stop, 0);
     ProbeRun run[2];
     xtc_future_t *fut[2] = { NULL, NULL };
     for (int p = 0; p < 2; p++) {
-        ProbeRun r = { ops[p], part[p], n_slots[p], rows, 0, cfg, 0, &stop, NULL };
+        ProbeRun r = { ops[p], part[p], n_slots[p], rows, 0, first[p], cfg, 0, &stop, NULL };
         run[p] = r;
         if (xtc_future_create(&run[p].done, &fut[p]) != XTC_OK) fut[p] = NULL;
         if (fut[p] && xtc_blocking_submit(probe_run, &run[p]) != XTC_OK) {
@@ -433,8 +464,8 @@ static void probe_concurrent(const DvBackendOps *const ops[2], DvPart *const par
  * CPU part running slows the GPU's, [1] the reverse. Logged. */
 static void probe_drag(ApiContext *ctx, const Config *cfg, int rows) {
     double t_both[2] = { 0, 0 };
-    const int n_slots[2] = { ctx->parts_slots, ctx->parts_slots };
-    probe_concurrent(ctx->part_ops, ctx->parts, n_slots, cfg, rows, t_both);
+    const int n_slots[2] = { ctx->parts_slots, ctx->parts_slots }, first[2] = { 1, 1 };
+    probe_concurrent(ctx->part_ops, ctx->parts, n_slots, first, cfg, rows, t_both);
     double sc = t_both[0] > 0 ? t_both[0] / ctx->probe_tn[0] : 1, sg = t_both[1] > 0 ? t_both[1] / ctx->probe_tn[1] : 1;
     ctx->probe_drag[0] = sg < 1 ? 1 : sg;
     ctx->probe_drag[1] = sc < 1 ? 1 : sc;
@@ -473,9 +504,15 @@ typedef struct {
      * to save it, 0 none). */
     int pipe_cached;
     uint64_t split_key;
-    /* plan_split's pick, for split_pipeline's check of the mode it
-     * costed (all 0: not probed, a cached split). */
+    /* plan_split's pick with its stage scales (SplitProbe), for
+     * split_pipeline's check of the mode it costed and for plan_pipeline
+     * (all 0: not probed, a cached split). */
     PlacementLayers pick;
+    /* plan_split's choice for the served-step log line: "the CPU alone",
+     * "a serial split" or "a two-group split", and its predicted step
+     * seconds (0: not probed). */
+    const char *pred_mode;
+    double pred_step;
 } PartPlan;
 
 /* One probe round of plan_fit: the GPU part gp and the CPU probe part cp
@@ -499,8 +536,8 @@ static int probe_round(const DvBackendOps *ops, DvPart *gp, int gs, DvPart *cp, 
     if (!g[0] || !g[1] || !c[0] || !c[1]) return -1;
     const DvBackendOps *po[2] = { cpu, ops };
     DvPart *pa[2] = { cp, gp };
-    const int ns[2] = { 1, gs };
-    if (rows > 1) probe_concurrent(po, pa, ns, cfg, rows, both);
+    const int ns[2] = { 1, gs }, first[2] = { 1, 1 };
+    if (rows > 1) probe_concurrent(po, pa, ns, first, cfg, rows, both);
     f->gpu = placement_cost_fit(1, g[0], rows, g[1]);
     f->cpu = placement_cost_fit(1, c[0], rows, c[1]);
     f->drag_gpu = both[1] > g[1] ? both[1] / g[1] : 1.0;
@@ -761,9 +798,11 @@ static int add_cpu_route(ApiContext *ctx, DvDevice *cd, Config *cfg, const Trans
 /* auto, a split: from how many active requests does the two-group
  * pipeline beat running the parts one after the other? Probes both parts
  * at 1, 2, 4, ... rows (up to `rows`) and sets ctx->pipe_min_jobs
- * (placement_pipe_min, 3% margin); never: single. -1 when a probe step
+ * (placement_pipe_min, 3% margin, each group's stages slowed by plan_split's
+ * drags; a drag that failed: never); never: single. -1 when a probe step
  * failed (and single), else 0. */
-static int plan_pipeline(ApiContext *ctx, const Config *cfg, int rows) {
+static int plan_pipeline(ApiContext *ctx, const Config *cfg, int rows,
+                         const PlacementStageScale *scale) {
     int r[8], n = 0;
     double c[8], g[8];
     char line[512];
@@ -781,7 +820,7 @@ static int plan_pipeline(ApiContext *ctx, const Config *cfg, int rows) {
     if (failed)
         fprintf(stderr, "Warning: [placement] auto: a probe step of the split failed; its parts run "
                 "one after the other\n");
-    int min = failed ? 0 : placement_pipe_min(r, c, g, n, PLACEMENT_PIPE_MARGIN);
+    int min = failed ? 0 : placement_pipe_min(r, c, g, n, scale, PLACEMENT_PIPE_MARGIN);
     printf("[placement] auto: split step ms (CPU part / GPU part) at rows %s; ", line);
     if (min > 0) printf("the pipeline from %d request%s: layers\n", min, min == 1 ? "" : "s");
     else printf("the pipeline never pays: single (one part after the other)\n");
@@ -806,7 +845,7 @@ static int split_pipeline(ApiContext *ctx, const Config *cfg, const PartPlan *pp
                ? "layers" : "single (one part after the other)");
         return 0;
     }
-    int failed = plan_pipeline(ctx, cfg, rows) != 0;
+    int failed = plan_pipeline(ctx, cfg, rows, &pp->pick.scale) != 0;
     int lost = !placement_split_serves(&pp->pick, ctx->pipe_min_jobs, slots,
                                        PLACEMENT_SPLIT_MARGIN);
     if (lost)
@@ -821,6 +860,15 @@ static int split_pipeline(ApiContext *ctx, const Config *cfg, const PartPlan *pp
     return lost;
 }
 
+/* What probe_split measures: the cost lines (pr[0 .. np - 1], in
+ * increasing rows) and the drag, each stage's step with the other's
+ * beside it over its step alone, at the pipeline groups' rows (1: fewer
+ * than 2 rows, so no groups; 0: the probe failed). */
+typedef struct {
+    PlacementProbe pr[2];
+    PlacementStageScale scale;
+} SplitProbe;
+
 /* auto's split probe: two splits of the model, a and b layers on the GPU
  * (a probe part of one slot and `rows` rows a step on each device: the
  * GPU's ends at the last layer, so it runs the classifier the real
@@ -828,16 +876,18 @@ static int split_pipeline(ApiContext *ctx, const Config *cfg, const PartPlan *pp
  * line is measured at the CPU layer counts a split has, not extrapolated
  * to them); each pair timed at target rows and, from 2, at the pipeline
  * groups' half (target <= rows), and fitted to a cost line per device
- * (placement_cost_fit), in increasing rows. Returns the probes made, 0
- * when a part or a step failed (the reason in err). */
+ * (placement_cost_fit), in increasing rows. The b pair also runs at the
+ * half both at once (probe_concurrent, as data mode's drag), which the
+ * two groups' stages do. Returns the probes made, 0 when a part or a step
+ * failed (the reason in err). */
 static int probe_split(const PartPlan *pp, const DvBackendOps *cpu, const Config *cfg,
                        const TransformerWeights *w, int rows, int target, int a, int b,
-                       PlacementProbe *pr, char *err, size_t err_cap) {
+                       SplitProbe *out, char *err, size_t err_cap) {
     const DvBackendOps *ops = pp->ops;
     /* The split runs serially at target rows or as two groups of half
      * (placement_pick_layers_at), so both decide it. */
     int n = cfg->n_layers, len[2] = { a, b }, np = 0, sizes[2];
-    double tg[2][2] = { { 0 } }, tc[2][2] = { { 0 } };
+    double tg[2][2] = { { 0 } }, tc[2][2] = { { 0 } }, both[2] = { 1, 1 }, chain[2] = { 0, 0 };
     if (target >= 2) sizes[np++] = (target + 1) / 2;
     sizes[np++] = target;
     for (int i = 0; i < 2; i++) {
@@ -850,15 +900,29 @@ static int probe_split(const PartPlan *pp, const DvBackendOps *cpu, const Config
             if (gp) tg[i][k] = probe_best(ops, gp, 1, sizes[k], cfg, 0);
             if (cp) tc[i][k] = probe_best(cpu, cp, 1, sizes[k], cfg, 1);
         }
+        if (i == 1 && np == 2 && gp && cp) {
+            const DvBackendOps *po[2] = { cpu, ops };
+            DvPart *pa[2] = { cp, gp };
+            const int ns[2] = { 1, 1 }, first[2] = { 1, 0 };
+            probe_concurrent(po, pa, ns, first, cfg, sizes[0], both);
+        }
+        if (i == 1 && gp && cp) probe_chain(ops, gp, cpu, cp, cfg, target, chain);
         if (gp) ops->part_free(gp);
         if (cp) cpu->part_free(cp);
     }
     for (int k = 0; k < np; k++) {
         if (!tg[0][k] || !tg[1][k] || !tc[0][k] || !tc[1][k]) return 0;
-        pr[k].rows = sizes[k];
-        pr[k].cpu = placement_cost_fit(n - a, tc[0][k], n - b, tc[1][k]);
-        pr[k].gpu = placement_cost_fit(a, tg[0][k], b, tg[1][k]);
+        out->pr[k].rows = sizes[k];
+        out->pr[k].cpu = placement_cost_fit(n - a, tc[0][k], n - b, tc[1][k]);
+        out->pr[k].gpu = placement_cost_fit(a, tg[0][k], b, tg[1][k]);
     }
+    /* The drags at the half; -1 when a stage made no step beside the other
+     * (the pipeline is then not costed, never taken on a guess). */
+    out->scale.drag_cpu = np < 2 ? 1 : both[0] > 0 ? both[0] / tc[1][0] : -1;
+    out->scale.drag_gpu = np < 2 ? 1 : both[1] > 0 ? both[1] / tg[1][0] : -1;
+    /* The parts in turn: 1 when not measured (the lone lines stand). */
+    out->scale.chain_cpu = chain[0] > 0 ? chain[0] / tc[1][np - 1] : 1;
+    out->scale.chain_gpu = chain[1] > 0 ? chain[1] / tg[1][np - 1] : 1;
     return np;
 }
 
@@ -898,22 +962,32 @@ static int plan_split(PartPlan *pp, const DvBackendOps *cpu, const Config *cfg,
      * one GPU layer must still be weighed against the CPU alone. */
     if (b >= n) return g_max;
     char err[256] = "";
-    PlacementProbe pr[2];
+    SplitProbe sp;
+    memset(&sp, 0, sizeof(sp));
     int target = slots < rows ? slots : rows;
-    int np = probe_split(pp, cpu, cfg, w, rows, target, a, b, pr, err, sizeof(err));
+    double t0 = secs_now();
+    int np = probe_split(pp, cpu, cfg, w, rows, target, a, b, &sp, err, sizeof(err));
     if (np == 0) {
         fprintf(stderr, "Warning: [placement] auto: could not probe the layer split (%s); %d layers on "
                 "the GPU\n", err[0] ? err : "a probe step failed", g_max);
         pp->split_key = 0;   /* nothing measured: nothing to cache */
         return g_max;
     }
-    PlacementLayers pl = { n, g_max, probe_cpu_all(pp, cpu, cfg, w, target), { 0, 0 }, { 0, 0 },
-                           0, 0, 0, 0 };
-    int g = placement_pick_layers_at(&pl, pr, np, target, PLACEMENT_SPLIT_MARGIN);
+    PlacementLayers pl = { n, g_max, probe_cpu_all(pp, cpu, cfg, w, target), sp.scale, { 0, 0 },
+                           { 0, 0 }, 0, 0, 0, 0 };
+    double probe_ms = (secs_now() - t0) * 1e3;
+    int g = placement_pick_layers_at(&pl, sp.pr, np, target, PLACEMENT_SPLIT_MARGIN);
     /* Unweighed against the CPU alone, the split is no measured win. */
     if (pl.cpu_all <= 0) {
         fprintf(stderr, "Warning: [placement] auto: could not probe the CPU alone; the split, not "
                 "cached\n");
+        pp->split_key = 0;
+    }
+    /* A drag that could not be measured leaves the pipeline out of this
+     * pick, so it is not kept for the next start either. */
+    if (sp.scale.drag_cpu < 0 || sp.scale.drag_gpu < 0) {
+        printf("[placement] auto: the split's stages could not be timed beside each other: the "
+               "parts are costed one after the other, and the split is not cached\n");
         pp->split_key = 0;
     }
     pp->pick = pl;
@@ -921,11 +995,16 @@ static int plan_split(PartPlan *pp, const DvBackendOps *cpu, const Config *cfg,
            "%.2f ms (%.1f ms a step one part after the other)\n", target, target == 1 ? "" : "s",
            pl.cpu.per_layer * 1e3, pl.cpu.fixed * 1e3, pl.gpu.per_layer * 1e3, pl.gpu.fixed * 1e3,
            pl.serial * 1e3);
+    printf("[placement] auto: the stages beside each other at %d rows: CPU x%.2f, GPU x%.2f; in "
+           "turn at %d: CPU x%.2f, GPU x%.2f\n", sp.pr[0].rows, sp.scale.drag_cpu,
+           sp.scale.drag_gpu, target, sp.scale.chain_cpu, sp.scale.chain_gpu);
     printf("[placement] auto: the GPU holds at most %d of %d layers with the KV of %d request%s; "
            "the best split for %d at once, %d layers on the GPU: %.1f ms a step (%s); the CPU "
-           "alone: %.1f ms\n", g_max, n, slots, slots == 1 ? "" : "s", target, pl.split,
-           pl.split_step * 1e3, pl.piped ? "two groups" : "one part after the other",
-           pl.cpu_all * 1e3);
+           "alone: %.1f ms (the probes took %.0f ms)\n", g_max, n, slots, slots == 1 ? "" : "s",
+           target, pl.split, pl.split_step * 1e3,
+           pl.piped ? "two groups" : "one part after the other", pl.cpu_all * 1e3, probe_ms);
+    pp->pred_mode = g == 0 ? "the CPU alone" : pl.piped ? "a two-group split" : "a serial split";
+    pp->pred_step = g == 0 ? pl.cpu_all : pl.split_step;
     if (g == 0 && pl.split_step * (1.0 + PLACEMENT_SPLIT_MARGIN) < pl.cpu_all)
         printf("[placement] auto: a cost line came out flat (probe noise): the measured CPU "
                "alone; the model runs on the CPU\n");
@@ -1052,6 +1131,8 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
             cpu->close(cd);
             ops->close(gd);
             ctx->placement = "single";
+            ctx->auto_mode = pp.pick.cpu_all > 0 ? "the CPU alone" : NULL;
+            ctx->auto_pred_step = pp.pick.cpu_all;
             return 0;
         }
         if (fit == 0) {
@@ -1115,6 +1196,8 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
         cfg->seq_len = host_seq;
         ctx->server_config.max_tokens_limit = host_limit;
         ctx->placement = "single";
+        ctx->auto_mode = "the CPU alone";
+        ctx->auto_pred_step = pp.pick.cpu_all;
         return 0;
     }
     data = strcmp(ctx->placement, "data") == 0;
@@ -2191,8 +2274,13 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
     /* Step 1: open the GPU and check it can run the model; choose the mode
      * (auto may shrink gl to what fits); open the CPU when a mode needs it. */
     const DvBackendOps *cpu = dv_backend_cpu();
-    PartPlan pp = { ops, NULL, NULL, gl, 0, 0, 0, mc, w, -1, 0,
-                    { 0, 0, 0, { 0, 0 }, { 0, 0 }, 0, 0, 0, 0 } };
+    PartPlan pp;
+    memset(&pp, 0, sizeof(pp));
+    pp.ops = ops;
+    pp.gl = gl;
+    pp.mc = mc;
+    pp.w = w;
+    pp.pipe_cached = -1;
     pp.gd = open_checked(ops, index, cfg, w, mc, o->device);
     if (!pp.gd) return -1;
     const char *mode = choose_mode(o, cfg, max_seq, &pp);
@@ -2221,6 +2309,8 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
     int is_auto = !o->placement || strcmp(o->placement, "auto") == 0;
     if (pp.gl < n_layers && is_auto && o->gpu_layers == GPU_LAYERS_UNSET)
         pp.gl = split_cached(&pp, cpu, cfg, w, o);
+    ctx->auto_mode = pp.pred_mode;
+    ctx->auto_pred_step = pp.pred_step;
     if (pp.gl == 0) {   /* auto's split lost to the CPU alone (plan_split) */
         if (pp.cd) cpu->close(pp.cd);
         ops->close(pp.gd);

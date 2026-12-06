@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-06: auto costs a split's stages as they run beside an integrated GPU (wip/w8-place-25, ROADMAP 5.4, row 5-25 part 2)
+
+- What: plan_split (cli/device_setup.c) times the split's b pair at the pipeline groups' rows
+  both at once (probe_concurrent, with a per-part first flag) and in turn for about a second
+  (probe_chain, a mean). Their ratios to the lone stages (PlacementStageScale) scale the round's
+  half stages and the serial step in placement_pick_layers_at and placement_pipe_min; a drag
+  that could not be measured leaves the pipeline out and the split uncached. The probe's CPU
+  parts are the split's own CPU side. Split cache tag 3. The engine logs auto's mode, predicted
+  step and served step once, after the first 64 batch core steps (ENGINE_PRED_STEPS).
+- Why: on floki's Iris Xe (SmolLM2-1.7B Q8_0, 2.0 GB free, 8 requests) the stages timed alone
+  predicted a 9-10 layer split 30-60% faster than the CPU alone; it served 1-23% slower. An
+  integrated GPU shares the CPU's memory and power, so the stages slow each other.
+- Result: auto chose the CPU alone in 6 of 6 starts and tied it. Predictions stay low (the CPU
+  alone serves 1.32x its prediction, the split 1.45x), so PLACEMENT_SPLIT_MARGIN keeps the
+  ranking right; the split's under-read is row 5-156. Probes add 0.3 s at 1 request, 1.1 s at 8.
+- Tests: test_placement's drag and in-turn cases and plan_pipeline with drag (5 fail with the
+  factors planted to 1).
+- Deferred: re-picking the split as the load changes (row 5-20).
+
 ### 2026-12-06: auto costs a layer split as it runs, and weighs the CPU alone (wip/w8-place-25, ROADMAP 5.4, row 5-25)
 
 - What: plan_split (cli/device_setup.c) probes two splits, 1 and g_max / 2 GPU layers, each CPU

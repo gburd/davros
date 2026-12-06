@@ -42,7 +42,7 @@ static void test_pick_split(void) {
         { 8, { 0.0015, 0 }, { 0.00025, 0.002 } },
         { 16, { 0.003, 0 }, { 0.0005, 0.004 } },
     };
-    PlacementLayers pl = { 24, 23, 0.072, { 0, 0 }, { 0, 0 }, 0, 0, 0, 0 };
+    PlacementLayers pl = { 24, 23, 0.072, { 1, 1, 1, 1 }, { 0, 0 }, { 0, 0 }, 0, 0, 0, 0 };
     TEST_ASSERT_EQ(placement_pick_layers_at(&pl, two, 2, 16, PLACEMENT_SPLIT_MARGIN), 20,
                    "16 requests, rows cost time: the balanced pipeline, 20 layers");
     TEST_ASSERT(pl.piped && fabs(pl.split_step - 0.014) < 1e-9 && fabs(pl.serial - 0.026) < 1e-9,
@@ -66,7 +66,7 @@ static void test_pick_split(void) {
      * alone: the CPU. The pipeline's cost picked 8 layers (79.1 ms by it,
      * 155.7 as served). */
     static const PlacementProbe uhd[1] = { { 1, { 0.00453, 0.00411 }, { 0.00828, 0.01285 } } };
-    PlacementLayers ul = { 24, 8, 0.1128, { 0, 0 }, { 0, 0 }, 0, 0, 0, 0 };
+    PlacementLayers ul = { 24, 8, 0.1128, { 1, 1, 1, 1 }, { 0, 0 }, { 0, 0 }, 0, 0, 0, 0 };
     TEST_ASSERT_EQ(placement_pick_layers_at(&ul, uhd, 1, 1, PLACEMENT_SPLIT_MARGIN), 0,
                    "a GPU slower than the CPU, 1 request: the CPU alone");
     TEST_ASSERT(ul.split == 1 && !ul.piped && fabs(ul.split_step - 0.12943) < 1e-9,
@@ -93,6 +93,54 @@ static void test_pick_split(void) {
     ul.cpu_all = 0;
     TEST_ASSERT_EQ(placement_pick_layers_at(&ul, flat_cpu, 1, 1, PLACEMENT_SPLIT_MARGIN), 1,
                    "a flat line and no CPU probe: the best split");
+
+    /* An integrated GPU's stages beside each other (floki's Iris Xe at 8
+     * requests): at 4 rows a group, 10 layers take CPU 18.2 and GPU 12.5 ms
+     * alone, a round of 36.4 ms against 41.0 serially, which beats the CPU
+     * alone's 44 by 21%. With the CPU's stage 1.6x and the GPU's 1.3x
+     * slower beside the other the round is 58.2 ms, so the parts run in
+     * turn, 41.0 ms, within 10% of the CPU alone: the CPU. A drag that
+     * could not be measured leaves the pipeline out. */
+    static const PlacementProbe iris[2] = {
+        { 4, { 0.0013, 0 }, { 0.0010, 0.0025 } },
+        { 8, { 0.00184, 0 }, { 0.00125, 0.00275 } },
+    };
+    PlacementLayers il = { 24, 10, 0.044, { 1, 1, 1, 1 }, { 0, 0 }, { 0, 0 }, 0, 0, 0, 0 };
+    TEST_ASSERT_EQ(placement_pick_layers_at(&il, iris, 2, 8, PLACEMENT_SPLIT_MARGIN), 10,
+                   "stages that do not slow each other: the pipelined split");
+    TEST_ASSERT(il.piped && fabs(il.split_step - 0.0364) < 1e-9, "its round, 36.4 ms");
+    il.scale.drag_cpu = 1.6;
+    il.scale.drag_gpu = 1.3;
+    TEST_ASSERT_EQ(placement_pick_layers_at(&il, iris, 2, 8, PLACEMENT_SPLIT_MARGIN), 0,
+                   "the stages' drag: the round no longer pays, and the CPU alone wins");
+    TEST_ASSERT(!il.piped && fabs(il.split_step - 0.04101) < 1e-9, "the split costed serially");
+    il.scale.drag_cpu = -1;
+    il.scale.drag_gpu = 1;
+    TEST_ASSERT_EQ(placement_pick_layers_at(&il, iris, 2, 8, PLACEMENT_SPLIT_MARGIN), 0,
+                   "a drag not measured: no pipeline, the CPU alone");
+    TEST_ASSERT(!il.piped, "not costed as two groups");
+    static const int pr8[4] = { 1, 2, 4, 8 };
+    static const double pc[4] = { 0.012, 0.016, 0.018, 0.026 };
+    static const double pg[4] = { 0.010, 0.011, 0.012, 0.015 };
+    /* In turn: the CPU part 1.66x slower after each GPU step (the Iris
+     * Xe's chain probe), so with the drags above 10 layers take 42.8 + 15.3
+     * = 58.0 ms against the CPU alone's 44; a CPU alone at 70 ms keeps the
+     * split. */
+    il.scale = (PlacementStageScale){ 1.6, 1.3, 1.66, 1 };
+    TEST_ASSERT_EQ(placement_pick_layers_at(&il, iris, 2, 8, PLACEMENT_SPLIT_MARGIN), 0,
+                   "the CPU part slower in turn: the CPU alone");
+    il.cpu_all = 0.070;
+    TEST_ASSERT_EQ(placement_pick_layers_at(&il, iris, 2, 8, PLACEMENT_SPLIT_MARGIN), 10,
+                   "a slower CPU alone: the split stands");
+    TEST_ASSERT(!il.piped && fabs(il.split_step - 0.0580116) < 1e-9,
+                "costed in turn with the CPU part's chain factor, 58.0 ms");
+    static const PlacementStageScale drag = { 1.6, 1.3, 1, 1 }, lost = { -1, 1, 1, 1 };
+    TEST_ASSERT_EQ(placement_pipe_min(pr8, pc, pg, 4, NULL, PLACEMENT_PIPE_MARGIN), 8,
+                   "plan_pipeline without drag: two groups from 8 requests");
+    TEST_ASSERT_EQ(placement_pipe_min(pr8, pc, pg, 4, &drag, PLACEMENT_PIPE_MARGIN), 0,
+                   "with the stages' drag: never");
+    TEST_ASSERT_EQ(placement_pipe_min(pr8, pc, pg, 4, &lost, PLACEMENT_PIPE_MARGIN), 0,
+                   "a drag not measured: never");
 }
 
 static void test_pick_fit(void) {
@@ -178,7 +226,7 @@ static void test_pick_layers_at(void) {
      * there (CPU 6 ms + GPU 17). 16 requests: the GPU slower per layer;
      * two groups of 8 rows (lines a third of the way from 4 to 16) are
      * balanced at 10 layers, 74.7 ms a step against 117 serially. */
-    PlacementLayers pl = { 24, 20, 0, { 0, 0 }, { 0, 0 }, 0, 0, 0, 0 };
+    PlacementLayers pl = { 24, 20, 0, { 1, 1, 1, 1 }, { 0, 0 }, { 0, 0 }, 0, 0, 0, 0 };
     TEST_ASSERT_EQ(placement_pick_layers_at(&pl, pr, 3, 1, PLACEMENT_SPLIT_MARGIN), 20,
                    "1 request: serial, all 20 layers the GPU holds");
     TEST_ASSERT(!pl.piped && fabs(pl.split_step - 0.023) < 1e-9, "its serial step, 23 ms");
@@ -251,11 +299,14 @@ static void test_pick_pipeline(void) {
      * time grows with rows and overlap wins (2 x 76 against 141 + 22). */
     static const int rows[5] = { 1, 2, 4, 8, 16 };
     static const double c[5] = { 0.070, 0.072, 0.076, 0.141, 0.279 }, g[5] = { 0.014, 0.015, 0.017, 0.022, 0.030 };
-    TEST_ASSERT_EQ(placement_pipe_min(rows, c, g, 5, 0.03), 8, "7B-like: the pipeline from 8 requests");
+    TEST_ASSERT_EQ(placement_pipe_min(rows, c, g, 5, NULL, 0.03), 8,
+                   "7B-like: the pipeline from 8 requests");
     static const double c2[5] = { 0.070, 0.140, 0.280, 0.560, 1.120 }, g2[5] = { 0.070, 0.140, 0.280, 0.560, 1.120 };
-    TEST_ASSERT_EQ(placement_pipe_min(rows, c2, g2, 5, 0.03), 2, "compute-bound and balanced: from 2");
+    TEST_ASSERT_EQ(placement_pipe_min(rows, c2, g2, 5, NULL, 0.03), 2,
+                   "compute-bound and balanced: from 2");
     static const double c3[5] = { 0.07, 0.07, 0.07, 0.07, 0.07 }, g3[5] = { 0.001, 0.001, 0.001, 0.001, 0.001 };
-    TEST_ASSERT_EQ(placement_pipe_min(rows, c3, g3, 5, 0.03), 0, "CPU-bound at every size: never");
+    TEST_ASSERT_EQ(placement_pipe_min(rows, c3, g3, 5, NULL, 0.03), 0,
+                   "CPU-bound at every size: never");
 }
 
 static void test_pick_route(void) {
@@ -737,7 +788,7 @@ static void test_cache(void) {
                     placement_split_load(got_dir, sk, 28, &sb) == 1 && sb.gpu_layers == 0,
                 "0 GPU layers (the CPU alone beat every split) comes back");
     FILE *sf = fopen(path, "w");
-    if (sf) { fputs("davros-placement-split 2 0 19 -1\n", sf); fclose(sf); }
+    if (sf) { fputs("davros-placement-split 3 0 19 -1\n", sf); fclose(sf); }
     TEST_ASSERT(placement_split_load(got_dir, sk, 28, &sb) == 0, "another key's line: a miss");
     sf = fopen(path, "w");
     if (sf) {

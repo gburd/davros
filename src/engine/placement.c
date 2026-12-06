@@ -17,6 +17,9 @@ PlacementCost placement_cost_fit(int a, double t_a, int b, double t_b) {
     return c;
 }
 
+/* A scale factor as applied: below 1 (none, or not measured) is 1. */
+static double scale_of(double f) { return f > 1 ? f : 1; }
+
 static double cost_at(PlacementCost c, int layers) {
     return layers <= 0 ? 0.0 : c.fixed + c.per_layer * (double)layers;
 }
@@ -24,14 +27,19 @@ static double cost_at(PlacementCost c, int layers) {
 /* A split's seconds for a step of rows rows as it runs, with g of pl's n
  * layers on the GPU: its parts one after the other at rows (pl's lines),
  * or the two-group pipeline's round, 2 x max of the parts at half the
- * rows (ch, gh), when that pays by placement_pick_pipeline's rule. *serial
- * gets the first, *piped whether the pipeline's is taken. */
+ * rows (ch, gh), each slowed by its drag, when that pays by
+ * placement_pick_pipeline's rule. *serial gets the first, *piped whether
+ * the pipeline's is taken. */
 static double split_step(const PlacementLayers *pl, PlacementCost ch, PlacementCost gh, int rows,
                          int g, double *serial, int *piped) {
-    double c = cost_at(pl->cpu, pl->n - g), gt = cost_at(pl->gpu, g);
-    double c_half = cost_at(ch, pl->n - g), g_half = cost_at(gh, g);
+    const PlacementStageScale *s = &pl->scale;
+    double c = cost_at(pl->cpu, pl->n - g) * scale_of(s->chain_cpu);
+    double gt = cost_at(pl->gpu, g) * scale_of(s->chain_gpu);
+    double c_half = cost_at(ch, pl->n - g) * scale_of(s->drag_cpu);
+    double g_half = cost_at(gh, g) * scale_of(s->drag_gpu);
     *serial = c + gt;
-    *piped = rows >= 2 && placement_pick_pipeline(c_half, g_half, c, gt, PLACEMENT_PIPE_MARGIN);
+    *piped = rows >= 2 && s->drag_cpu >= 0 && s->drag_gpu >= 0 &&
+             placement_pick_pipeline(c_half, g_half, c, gt, PLACEMENT_PIPE_MARGIN);
     return *piped ? 2.0 * (c_half > g_half ? c_half : g_half) : *serial;
 }
 
@@ -312,10 +320,17 @@ int placement_pick_pipeline(double c_half, double g_half, double c_full, double 
     return c_half > 0 && g_half > 0 && round * (1.0 + margin) < serial;
 }
 
-int placement_pipe_min(const int *rows, const double *c, const double *g, int n, double margin) {
+int placement_pipe_min(const int *rows, const double *c, const double *g, int n,
+                       const PlacementStageScale *s, double margin) {
+    static const PlacementStageScale none = { 1, 1, 1, 1 };
+    if (!s) s = &none;
+    if (s->drag_cpu < 0 || s->drag_gpu < 0) return 0;
+    double dc = scale_of(s->drag_cpu), dg = scale_of(s->drag_gpu);
+    double sc = scale_of(s->chain_cpu), sg = scale_of(s->chain_gpu);
     int min = 0;
     for (int k = n - 1; k >= 1; k--) {
-        if (!placement_pick_pipeline(c[k - 1], g[k - 1], c[k], g[k], margin)) break;
+        if (!placement_pick_pipeline(c[k - 1] * dc, g[k - 1] * dg, c[k] * sc, g[k] * sg, margin))
+            break;
         min = rows[k];
     }
     return min;

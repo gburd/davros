@@ -73,7 +73,7 @@ int placement_cache_save(const char *dir, uint64_t key, const PlacementEntry *e)
  * pipeline pays (plan_pipeline; 0: never), cached under its own key (the
  * PlacementKey's, with "split" and --gpu-attention after the backend) in a
  * file of its own:
- *   davros-placement-split 2 <key> <gpu_layers> <pipe_min>
+ *   davros-placement-split 3 <key> <gpu_layers> <pipe_min>
  * A cached split skips both probes, about a second each on floki's RTX
  * and tens of seconds on a UHD 630. */
 typedef struct {

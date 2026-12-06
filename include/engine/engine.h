@@ -246,6 +246,13 @@ typedef struct EngineShared {
      * are cleared, after a restart's reset (NULL: nothing). The server
      * forwards the block events to api/kv_events. */
     void                    (*on_kv_events)(struct EngineShared *sh);
+    /* --placement auto's choice for a model the GPU does not hold whole
+     * (row 5-25): its mode and predicted step seconds. After the first
+     * ENGINE_PRED_STEPS batch core steps the engine logs them beside the
+     * served step (NULL mode: nothing logged). A server with no batch core
+     * (--parallel 1 on the CPU alone) steps none, and logs nothing. */
+    const char               *auto_mode;
+    double                    auto_pred_step;
     EngineExclusiveFn         run_exclusive;
     void                     *run_exclusive_ud;
     /* libxtc scheduling class of the engine's GPU fence waiter (the
