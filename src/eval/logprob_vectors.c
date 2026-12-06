@@ -210,6 +210,12 @@ static int load_header(const JsonValue *root, EvalVectors *ev, char *err, size_t
         return -1;
     }
     if (sha) memcpy(ev->model_sha, sha->s, 65);
+    const JsonValue *out = json_value_get(lim, "outliers");
+    if (out && (int_of(out, &ev->lim_outliers) != 0 || ev->lim_outliers < 0 ||
+                ev->lim_outliers > EVAL_MAX_OUTLIERS)) {
+        snprintf(err, es, "limits.outliers must be an integer 0..%d", EVAL_MAX_OUTLIERS);
+        return -1;
+    }
     const JsonValue *now = json_value_get(root, "now");
     if (now && (now->type != JV_STR || eval_parse_day(now->s, &ev->now) != 0)) {
         snprintf(err, es, "now must be a date YYYY-MM-DD");
@@ -307,9 +313,19 @@ int eval_row_score(const float *logits, int vocab, const EvalTop *ref, int k, Ev
     return 0;
 }
 
+/* Keeps st->top_kl the largest KLs seen, largest first. */
+static void top_kl_insert(EvalStats *st, double kl) {
+    const int cap = EVAL_MAX_OUTLIERS + 1;
+    if (st->n_top == cap && kl <= st->top_kl[cap - 1]) return;
+    int i = st->n_top < cap ? st->n_top++ : cap - 1;
+    for (; i > 0 && st->top_kl[i - 1] < kl; i--) st->top_kl[i] = st->top_kl[i - 1];
+    st->top_kl[i] = kl;
+}
+
 void eval_stats_add(EvalStats *st, const EvalRowScore *r, int pos) {
     st->rows++;
     st->sum_kl += r->kl;
+    top_kl_insert(st, r->kl);
     if (r->kl > st->max_kl || st->rows == 1) { st->max_kl = r->kl; st->max_kl_pos = pos; }
     if (r->gap == 0.0) { st->agree++; return; }
     if (st->n_diff < EVAL_MAX_DIFFS) {
@@ -329,18 +345,31 @@ void eval_stats_merge(EvalStats *into, const EvalStats *from) {
     into->agree += from->agree;
     into->sum_kl += from->sum_kl;
     into->n_diff += from->n_diff;
+    for (int i = 0; i < from->n_top; i++) top_kl_insert(into, from->top_kl[i]);
+}
+
+void eval_stats_trimmed(const EvalStats *st, int k, double *mean, double *max) {
+    if (k > st->n_top) k = st->n_top;
+    double sum = st->sum_kl;
+    for (int i = 0; i < k; i++) sum -= st->top_kl[i];
+    const int left = st->rows - k;
+    *mean = left > 0 ? (sum > 0.0 ? sum : 0.0) / left : 0.0;
+    *max = left > 0 && k < st->n_top ? st->top_kl[k] : 0.0;
 }
 
 int eval_stats_pass(const EvalStats *st, const EvalVectors *ev, int whole) {
     if (st->rows == 0) return 0;
-    if (st->max_kl > ev->lim_max_kl) return 0;
-    return !whole || (st->sum_kl / st->rows <= ev->lim_mean_kl &&
-                      (double)st->agree / st->rows >= ev->lim_top1);
+    double mean, max;
+    eval_stats_trimmed(st, ev->lim_outliers, &mean, &max);
+    if (max > ev->lim_max_kl) return 0;
+    return !whole || (mean <= ev->lim_mean_kl && (double)st->agree / st->rows >= ev->lim_top1);
 }
 
 int eval_case_pass(const EvalStats *st, const EvalVectors *ev, const EvalCase *c) {
     if (!eval_stats_pass(st, ev, 0)) return 0;
-    return c->lim_mean_kl <= 0.0 || st->sum_kl / st->rows <= c->lim_mean_kl;
+    double mean, max;
+    eval_stats_trimmed(st, ev->lim_outliers, &mean, &max);
+    return c->lim_mean_kl <= 0.0 || mean <= c->lim_mean_kl;
 }
 
 /* ── Running a case ───────────────────────────────────────────────────── */

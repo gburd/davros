@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-06: an eval fixture can leave its largest rows out (wip/w8-models8c, ROADMAP 1.8; row 1-12)
+
+- What: `limits.outliers` (0 to 7) in a `davros-logprob-vectors/1` fixture: `eval_stats_pass` and
+  `eval_case_pass` check the mean and the largest KL without that many rows of largest KL
+  (`EvalStats.top_kl` keeps the largest eight, `eval_stats_trimmed`); the top-1 share counts every
+  row. eval_cmd.c prints the trimmed numbers; `tools/eval_vectors.py --outliers` writes the key.
+  Gemma-3n-E2B-it's fixture sets 2.
+- Why: review w8-models8-6 Finding 4. About 0.2% of E2B rows are near ties that flip with any
+  rounding change, so a 142-row sample's largest KL has a p99 of 2 to 4.5: no `max_kl` tells a
+  rounding change from a bug. Resampled as the fixture is built (6 runs of 24 rows from the
+  review's 40 x 512 rows, 50,000 draws), the false-failure rate of a rounding-only change drops
+  from 17-25% to 0.06-0.6% with 2 left out.
+- Checked: test_eval_vectors 57/57 (the trim planted out: 1 FAIL). arnold E2B Q8_0: the fixture
+  PASS (0.00116 / 0.0205 without the 2 largest; 0.0016 / 0.043 over all); stock llama.cpp's
+  vectors, which failed `max_kl` at 0.209, PASS with 2 left out (0.0014 / 0.024); no soft-cap
+  FAIL (0.127 / 1.65), no sparsity FAIL (3.43 / 12.7).
+
 ### 2026-12-06: speculative decoding's verify runs Gemma 4's and 3n's layers (wip/w8-models8c, row 5-158)
 
 - What: `transformer_forward_batch` (the CLI's `--draft-model` verify pass) sends Gemma 4 and

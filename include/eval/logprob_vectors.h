@@ -67,6 +67,8 @@ typedef struct {
                                   (strftime_now), as Unix seconds of its 00:00 UTC; 0: not
                                   recorded (davros renders today) */
     double   lim_mean_kl, lim_max_kl, lim_top1;   /* the fixture's pass limits */
+    int      lim_outliers;     /* "outliers" in limits: the rows of largest KL that the mean
+                                  and max checks leave out, 0..EVAL_MAX_OUTLIERS (0: none) */
     EvalCase *cases;
     int      n_cases;
 } EvalVectors;
@@ -93,6 +95,7 @@ int eval_row_score(const float *logits, int vocab, const EvalTop *ref, int k, Ev
 
 /* Accumulated scores of one path over one case (or all of them). */
 #define EVAL_MAX_DIFFS 3
+#define EVAL_MAX_OUTLIERS 7
 typedef struct {
     int    rows, agree;
     double sum_kl, max_kl;
@@ -100,16 +103,22 @@ typedef struct {
     int    n_diff;                     /* disagreements; the first EVAL_MAX_DIFFS are in diff_* */
     int    diff_pos[EVAL_MAX_DIFFS];
     double diff_gap[EVAL_MAX_DIFFS];
+    double top_kl[EVAL_MAX_OUTLIERS + 1];   /* the largest KLs, largest first */
+    int    n_top;
 } EvalStats;
 
 void eval_stats_add(EvalStats *st, const EvalRowScore *r, int pos);
 void eval_stats_merge(EvalStats *into, const EvalStats *from);
+/* The mean and the largest KL of st's rows without the k of largest KL
+ * (k <= EVAL_MAX_OUTLIERS); both 0 when no row is left. */
+void eval_stats_trimmed(const EvalStats *st, int k, double *mean, double *max);
 /* 1 when st is within ev's limits: every limit for a whole run (whole != 0),
  * only max_kl for one case (a case's mean and top-1 share over a few dozen
- * rows move with a single near tie). */
+ * rows move with a single near tie). The mean and max checks leave out the
+ * ev->lim_outliers rows of largest KL; the top-1 share counts every row. */
 int  eval_stats_pass(const EvalStats *st, const EvalVectors *ev, int whole);
 /* 1 when case c's stats are within the case's limits: max_kl, and its own
- * mean_kl when the case has one. */
+ * mean_kl when the case has one, both without the fixture's outliers. */
 int  eval_case_pass(const EvalStats *st, const EvalVectors *ev, const EvalCase *c);
 
 /* The bytes model_sha covers (tools/eval_vectors.py's sha256_head). */

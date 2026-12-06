@@ -231,6 +231,9 @@ static void eval_job(EngineJob *job, void *arg) {
               "%d: LongRoPE models pick their factors by it)\n", ev.ctx, r->s->max_seq_len, ev.ctx);
     emitf(job, "limits: mean KL <= %g, max KL <= %g (each case), top-1 >= %.0f%% "
           "(over all cases)\n", ev.lim_mean_kl, ev.lim_max_kl, ev.lim_top1 * 100.0);
+    if (ev.lim_outliers > 0)
+        emitf(job, "limits: the mean and max KL leave out the %d row(s) of largest KL, in each "
+              "case and over all\n", ev.lim_outliers);
     for (int i = 0; i < ev.n_cases; i++)
         if (ev.cases[i].lim_mean_kl > 0.0)
             emitf(job, "limits: case %s mean KL <= %g\n", ev.cases[i].name,
@@ -262,6 +265,13 @@ static void eval_job(EngineJob *job, void *arg) {
                      (!pre_any || eval_stats_pass(&pre_all, &ev, 1));
         bad |= !all_ok;
         emit_row(job, "all", "", &dec_all, &pre_all, pre_any, all_ok);
+        if (ev.lim_outliers > 0) {
+            double dm, dx, pm = 0.0, px = 0.0;
+            eval_stats_trimmed(&dec_all, ev.lim_outliers, &dm, &dx);
+            if (pre_any) eval_stats_trimmed(&pre_all, ev.lim_outliers, &pm, &px);
+            emitf(job, "without the %d largest: decode mean %.5f max %.5f, prefill mean %.5f max "
+                  "%.5f\n", ev.lim_outliers, dm, dx, pm, px);
+        }
         if (!pre_any) emitf(job, "prefill: not run (this model has no batched prompt path)\n");
         emitf(job, "RESULT: %s\n", bad ? "FAIL" : "PASS");
         r->rc = bad ? 1 : 0;

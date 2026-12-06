@@ -23,7 +23,8 @@ docs/EVAL.md's. Only the standard library is needed.
 Usage:
   eval_vectors.py --llama-server /path/llama-server --model M.gguf
       [--out tests/eval/<m>.json] [--family F] [--threads 4] [--top-k 10]
-      [--mean-kl 0.01 --max-kl 0.1 --top1 0.9] [--server-arg=--device --server-arg=none]
+      [--mean-kl 0.01 --max-kl 0.1 --top1 0.9 --outliers 0]
+      [--server-arg=--device --server-arg=none]
 """
 import argparse
 import hashlib
@@ -277,6 +278,8 @@ def main():
     ap.add_argument("--mean-kl", type=float, default=0.01)
     ap.add_argument("--max-kl", type=float, default=0.1)
     ap.add_argument("--top1", type=float, default=0.9)
+    ap.add_argument("--outliers", type=int, default=0,
+                    help="rows of largest KL the mean and max checks leave out (0..7)")
     ap.add_argument("--reference-commit", default="",
                     help="llama.cpp commit to record when the build tree is not a git checkout")
     ap.add_argument("--server-arg", action="append", default=[], help="extra llama-server argument")
@@ -345,7 +348,8 @@ def main():
         "ctx": a.ctx,
         "now": day,
         "top_k": a.top_k,
-        "limits": {"mean_kl": a.mean_kl, "max_kl": a.max_kl, "top1": a.top1},
+        "limits": {"mean_kl": a.mean_kl, "max_kl": a.max_kl, "top1": a.top1,
+                   **({"outliers": a.outliers} if a.outliers else {})},
         "cases": recs,
     }
     with open(a.out, "w") as f:

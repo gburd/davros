@@ -113,6 +113,28 @@ static void test_stats(void) {
     eval_stats_add(&st, &too_far, 11);
     TEST_ASSERT(!eval_stats_pass(&st, &ev, 0) && !eval_case_pass(&st, &ev, &c),
                 "a case over max_kl fails");
+    /* outliers: the rows of largest KL leave the mean and max checks, not
+     * the top-1 share. Rows: 9 x 0.001, 2 x 0.04, 0.06; then a second 0.06. */
+    ev.lim_outliers = 1;
+    TEST_ASSERT(eval_stats_pass(&st, &ev, 0) && eval_case_pass(&st, &ev, &c),
+                "outliers 1: the one row over max_kl is left out");
+    eval_stats_add(&st, &too_far, 12);
+    TEST_ASSERT(!eval_stats_pass(&st, &ev, 0), "outliers 1: a second row over max_kl fails");
+    double m, x;
+    eval_stats_trimmed(&st, 2, &m, &x);
+    TEST_ASSERT(fabs(x - 0.04) < 1e-12 && fabs(m - (9 * 0.001 + 2 * 0.04) / 11) < 1e-12,
+                "the trimmed mean and max are those of the other rows");
+    EvalStats a, b;
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    for (int i = 0; i < 12; i++) {
+        const EvalRowScore r = { 0.001 * (double)(i * 7 % 12), 3, 0.0 };
+        eval_stats_add(i % 2 ? &a : &b, &r, i);
+    }
+    eval_stats_merge(&a, &b);
+    int sorted = a.n_top == EVAL_MAX_OUTLIERS + 1 && fabs(a.top_kl[0] - 0.011) < 1e-12;
+    for (int i = 1; i < a.n_top; i++) sorted &= a.top_kl[i] <= a.top_kl[i - 1];
+    TEST_ASSERT(sorted, "merged stats keep the largest KLs, largest first");
 }
 
 static const char *write_tmp(const char *name, const char *body) {
@@ -162,6 +184,18 @@ static void test_loader(void) {
     eval_vectors_free(&ev);
     p = write_tmp("ev_now.json", "{\"now\":\"29 Nov 2026\"," HDR_KEYS CASE1);
     TEST_ASSERT(eval_vectors_load(p, &ev, err, sizeof(err)) != 0, "a now that is not a date");
+#define LIM_OUT(n) "{\"format\":\"davros-logprob-vectors/1\",\"family\":\"t\",\"model\":\"m\"," \
+                   "\"reference\":\"r\",\"vocab\":10,\"top_k\":2,\"limits\":{\"mean_kl\":0.01," \
+                   "\"max_kl\":0.1,\"top1\":0.9,\"outliers\":" n "},\"cases\":" CASE1
+    p = write_tmp("ev_out.json", LIM_OUT("2"));
+    TEST_ASSERT(eval_vectors_load(p, &ev, err, sizeof(err)) == 0 && ev.lim_outliers == 2,
+                "limits.outliers is read");
+    eval_vectors_free(&ev);
+    p = write_tmp("ev_out.json", LIM_OUT("8"));
+    TEST_ASSERT(eval_vectors_load(p, &ev, err, sizeof(err)) != 0, "outliers over 7 is refused");
+    p = write_tmp("ev_out.json", LIM_OUT("1.5"));
+    TEST_ASSERT(eval_vectors_load(p, &ev, err, sizeof(err)) != 0, "outliers 1.5 is refused");
+#undef LIM_OUT
     long long t = 0;
     TEST_ASSERT(eval_parse_day("1970-01-02", &t) == 0 && t == 86400, "the first day after 0");
     TEST_ASSERT(eval_parse_day("2024-02-29", &t) == 0 && t == 1709164800LL, "a leap day");

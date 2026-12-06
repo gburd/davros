@@ -115,7 +115,7 @@ lowest, rounded up to two digits:
 | GPT-OSS-20B MXFP4 | 0.0066 / 0.166 | 0.02 / 0.5 |
 | Qwen3-30B-A3B Q4_K_M | 0.0093 / 0.469 | 0.028 / 1.41 |
 | Gemma-4-26B-A4B-it UD-Q4_K_M (6 cases, `enable_thinking` false; 75 of 141 rows, below) | 0.0017 / 0.038 on the kept rows | 0.01 / 0.12 |
-| Gemma-3n-E2B-it Q8_0 (6 cases; llama.cpp with the reference's std over n, below; floor from an F32 KV cache without flash attention: no Q8_0 repack on x86) | 0.0017 / 0.030 | 0.01 / 0.1 |
+| Gemma-3n-E2B-it Q8_0 (6 cases; llama.cpp with the reference's std over n, below; floor from an F32 KV cache without flash attention: no Q8_0 repack on x86) | 0.0017 / 0.030 | 0.01 / 0.1 without the 2 largest rows |
 | Phi-2, SmolLM3-3B, Qwen3.5-0.8B, StarCoder2-3B, OLMo-2-1B, Gemma-1.1-2B, Falcon-7B, Granite-3.3-2B, Granite-4.0-H-Micro, Falcon-H1-0.5B (Q8_0) | 0 (no Q8_0 repack on x86) | 0.01 / 0.1 |
 
 (`-`: the fixture predates the noise-floor field.) What davros measures against each, and the
@@ -153,14 +153,22 @@ reference. Stock llama.cpp is 0.0034 mean KL (max 0.25) from the patched build; 
 the patched build and 0.0031 from stock. Those gaps are Q8_0 rounding on a few near-tie rows, not
 accuracy: over 40 chunks of 512 tokens against transformers fp32, davros with n and with n - 1 sit
 at 0.0034 and 0.0033 mean KL (difference 0.0001 +- 0.0003), and stock and patched llama.cpp at
-0.0039 and 0.0032. On this fixture a rounding-only change fails `max_kl` 0.1 about one run in five
-(its 142-row maximum has a median of 0.037 and a 90th percentile of 0.33 over resampled rows), so
-read a lone `max_kl` failure as noise first.
+0.0039 and 0.0032. On rows like the fixture's, a rounding-only change fails `max_kl` 0.1 about one
+run in five: a 142-row sample's largest KL has a median of 0.037 but a 99th percentile of 2 to 4.5,
+because about 0.2% of rows are near ties that flip. No `max_kl` separates that from a regression,
+so the fixture sets `outliers` to 2: its mean and max checks leave out the two rows of largest KL.
+Drawn as the fixture is (six runs of 24 rows from those 40 chunks, 50,000 draws), that fails a
+rounding-only change 0.06% to 0.6% of the time (davros against the patched llama.cpp 0.12%, stock
+against patched 0.06%, either llama.cpp against transformers 0.5% to 0.6%), against 17% to 25% with
+none left out, and it still fails the planted bugs (each moves every row, not two).
 
 Each case passes when its largest KL is within `max_kl`, and its own mean within the case's
 `mean_kl` when it has one; the run passes when, over all cases, the mean KL, the largest KL and
 the top-1 share are within the limits. A short case's mean and top-1 share over a few dozen rows
-move with a single near tie, so they are printed but not checked.
+move with a single near tie, so they are printed but not checked. A fixture with `outliers` in its
+limits (Gemma-3n-E2B-it's, above) checks each mean and largest KL without that many rows of largest
+KL, in each case and over all; the table prints every row, and a line after it gives the numbers
+checked.
 
 The `recall` case (a 3.6k-token keeper's log that ends by reading back a list from its start, a
 row every 4 positions: 919 rows) is long enough for its mean to be checked, and has to be: a
@@ -237,7 +245,7 @@ The format (`"format": "davros-logprob-vectors/1"`):
 | `reference` | the engine and build the vectors came from |
 | `vocab`, `ctx`, `top_k` | the vocabulary size (a model with another is refused), the reference's context size, the alternatives per row |
 | `now` | optional: the day (`YYYY-MM-DD`, UTC) the reference's chat template rendered with `strftime_now()`; `--eval-vectors` renders that day |
-| `limits` | `mean_kl`, `max_kl`, `top1` (share of rows) |
+| `limits` | `mean_kl`, `max_kl`, `top1` (share of rows); optional `outliers` (0 to 7), the rows of largest KL the mean and max checks leave out |
 | `note` | optional: why the fixture leaves cases out or renders them differently |
 | `noise_floor` | optional: `mean_kl`, `max_kl`, `top1` between two reference builds, and which (`between`) |
 | `host_spread` | optional: what davros measured against the fixture on each host (`hosts`: mean, largest KL, top-1 share, and the long case's mean), and on the planted bugs (`plants`) |
