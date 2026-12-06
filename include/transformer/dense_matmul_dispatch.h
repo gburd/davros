@@ -22,6 +22,7 @@
 #include "math/matmul_trellis.h"
 #include "core/gguf_reader.h"
 #include "math/batched_matmul.h"
+#include "math/cpu_features.h"
 #include "math/gemm_tiled.h"
 #include "threading/thread_pool.h"
 #include <stdlib.h>
@@ -95,14 +96,17 @@ static inline void tn_dense_matmul_dispatch(float *out, const float *x,
                                              int n, int d, ThreadPool *tp) {
     switch (wtype) {
     /* One row in tn_vec_dot's order, as the batched steps (ROADMAP 3.18):
-     * a row's bits do not depend on whether it shares its step. */
+     * a row's bits do not depend on whether it shares its step. With the
+     * scalar backend forced, the batched kernel at one token (row 3-61). */
     case WEIGHT_TYPE_F16:
-        if (!tn_gemv_tiled_f16(out, x, (const tn_u16 *)w, n, d, 0, tp))
-            parallel_matmul_f16(out, x, (const tn_u16 *)w, n, d, tp);
+        if (tn_gemv_tiled_f16(out, x, (const tn_u16 *)w, n, d, 0, tp)) break;
+        if (tn_cpu_force_scalar()) tn_matmul_f16_batch(out, x, (const tn_u16 *)w, n, d, 1, tp);
+        else parallel_matmul_f16(out, x, (const tn_u16 *)w, n, d, tp);
         break;
     case WEIGHT_TYPE_BF16:
-        if (!tn_gemv_tiled_f16(out, x, (const tn_u16 *)w, n, d, 1, tp))
-            parallel_matmul_bf16(out, x, (const tn_u16 *)w, n, d, tp);
+        if (tn_gemv_tiled_f16(out, x, (const tn_u16 *)w, n, d, 1, tp)) break;
+        if (tn_cpu_force_scalar()) tn_matmul_bf16w_batch(out, x, (const tn_u16 *)w, n, d, 1, tp);
+        else parallel_matmul_bf16(out, x, (const tn_u16 *)w, n, d, tp);
         break;
     case WEIGHT_TYPE_Q4K:
         parallel_matmul_q4k(out, x, (const uint8_t *)w, n, d, tp);

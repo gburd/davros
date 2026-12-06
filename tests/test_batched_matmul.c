@@ -22,6 +22,7 @@
 #include "core/weights.h"
 #include "math/elementwise.h"
 #include "transformer/dense_matmul_dispatch.h"
+#include "math/cpu_features.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -427,8 +428,9 @@ static void test_tiled_gemm_same_bits(void) {
 /* One row of F16 or BF16 weights through the projection dispatch has the
  * bits a batched step gives that row (2026-12-02, ROADMAP 3.18): both sum
  * in tn_vec_dot's order. n = 93 runs the 16-lane, 8-lane and tail parts;
- * d = 7 a last group of three rows. Only where the one-row tile runs
- * (AVX2, AVX-512, NEON): RVV and x86 below AVX2 keep their own kernel. */
+ * d = 7 a last group of three rows. Where the one-row tile runs (AVX2,
+ * AVX-512, NEON) and under TN_FORCE_BACKEND=scalar (row 3-61); the AVX+F16C
+ * and RVV one-row kernels still keep their own order. */
 static void test_one_row_f16_matches_batch(void) {
     const int n = 93, d = 7, n_tokens = 9;
     ThreadPool *tp = threadpool_create(3);
@@ -458,10 +460,10 @@ static void test_one_row_f16_matches_batch(void) {
     float probe[1];
     const tn_u16 one_w[1] = { 0 };
     const float one_x[1] = { 0.0f };
-    if (tn_gemv_tiled_f16(probe, one_x, one_w, 1, 1, 0, NULL))
+    if (tn_gemv_tiled_f16(probe, one_x, one_w, 1, 1, 0, NULL) || tn_cpu_force_scalar())
         TEST_ASSERT(ok, "one F16/BF16 row has the bits of the same row in a batched step");
     else
-        printf("  (no one-row tile for this tn_vec_dot) skipped\n");
+        printf("  (no one-row tile for this tn_vec_dot: AVX+F16C or RVV, row 3-61) skipped\n");
     free(w); free(x); free(batch);
     threadpool_destroy(tp);
 }
@@ -515,6 +517,52 @@ static void test_attn_tiles_same_bits(void) {
     TEST_ASSERT(ok_v, "attention value tile == tn_vec_saxpy per key in order (bits)");
 }
 
+/* A forced scalar backend reaches the F16 one-row paths (row 3-61): with
+ * TN_FORCE_BACKEND=scalar set for tn_simd_init() and unset right after, as
+ * the --isolate-engine device process does, tn_cpu_force_scalar() holds,
+ * and a lone F16 row through the dispatch (and, where parallel_matmul_f16
+ * has no compile-time vector branch, a direct call) has the bits of the
+ * widened row through tn_vec_dot. A later tn_simd_init() without the
+ * variable clears it. The caller's TN_FORCE_BACKEND is restored after. */
+static void test_forced_scalar_reaches_f16(void) {
+    const int n = 93, d = 7;
+    char saved[32] = "";
+    const char *env = getenv("TN_FORCE_BACKEND");
+    if (env) snprintf(saved, sizeof(saved), "%s", env);
+    tn_u16 w[93 * 7];
+    float x[93], row[93], want[7], got[7];
+    fill_f16_safe(w, n * d, 6161u);
+    fill_floats(x, n, 6262u);
+    ThreadPool *tp = threadpool_create(3);
+
+    setenv("TN_FORCE_BACKEND", "scalar", 1);
+    tn_simd_init();
+    unsetenv("TN_FORCE_BACKEND");
+    TEST_ASSERT(tn_cpu_force_scalar(), "tn_simd_init() records a forced scalar backend");
+    for (int i = 0; i < d; i++) {
+        for (int j = 0; j < n; j++) row[j] = tn_f16_to_f32(w[i * n + j]);
+        want[i] = tn_vec_dot(row, x, n);
+    }
+    int ok = 1;
+    for (int pool = 0; pool < 2; pool++) {
+        tn_dense_matmul_dispatch(got, x, (const tn_i8 *)w, WEIGHT_TYPE_F16, n, d,
+                                 pool ? tp : NULL);
+        ok &= memcmp(got, want, sizeof(got)) == 0;
+    }
+    TEST_ASSERT(ok, "forced scalar: a lone F16 row through the dispatch == tn_vec_dot (bits)");
+#if !TN_HAS_AVX2 && !TN_HAS_NEON
+    parallel_matmul_f16(got, x, w, n, d, tp);
+    TEST_ASSERT(memcmp(got, want, sizeof(got)) == 0,
+                "forced scalar: parallel_matmul_f16 == tn_vec_dot (bits)");
+#endif
+
+    tn_simd_init();
+    TEST_ASSERT(!tn_cpu_force_scalar(), "a tn_simd_init() without the variable clears it");
+    if (saved[0]) setenv("TN_FORCE_BACKEND", saved, 1);
+    tn_simd_init();
+    threadpool_destroy(tp);
+}
+
 int main(void) {
     /* The 2026-09-24 SIMD rewrite of the batched kernels routes their
      * per-token dot products through tn_vec_dot (math/simd_dispatch.h), a
@@ -534,5 +582,6 @@ int main(void) {
     RUN_TEST(test_tiled_gemm_same_bits);
     RUN_TEST(test_one_row_f16_matches_batch);
     RUN_TEST(test_attn_tiles_same_bits);
+    RUN_TEST(test_forced_scalar_reaches_f16);
     TEST_SUMMARY();
 }

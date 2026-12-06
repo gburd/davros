@@ -40,8 +40,9 @@ int tn_gemm_tiled_bf16(float *out, const float *x, const tn_u16 *w,
 /* One token against F16 (bf16 0) or BF16 (bf16 1) weights [d][n], each
  * row's result with tn_vec_dot's bits, so the same as the batched path
  * (2026-12-02, ROADMAP 3.18). Returns 1 when it wrote out, 0 when no tile
- * matches tn_vec_dot here (RVV, x86 below AVX2, a forced scalar backend:
- * the caller keeps its own kernel, whose order differs). */
+ * matches tn_vec_dot here (RVV, x86 below AVX2, a forced scalar backend):
+ * then tn_dense_matmul_dispatch runs the batched kernel at one token if the
+ * scalar backend is forced, else parallel_matmul_f16/bf16 (row 3-61). */
 int tn_gemv_tiled_f16(float *out, const float *x, const tn_u16 *w, int n, int d, int bf16,
                       ThreadPool *tp);
 

@@ -393,14 +393,16 @@ const char *tn_cpu_best_backend_name(const TnCpuFeatures *f) {
     return "Scalar";
 }
 
-bool tn_cpu_use_rvv(void) {
-    static int force_scalar = -1;
-    if (force_scalar < 0) {
-        const char *e = getenv("TN_FORCE_BACKEND");
-        force_scalar = e && strcmp(e, "scalar") == 0;
-    }
-    return tn_cpu_features_detect()->rvv && !force_scalar;
-}
+/* Set by every tn_simd_init() (simd_dispatch.c), while TN_FORCE_BACKEND
+ * holds the value it dispatches on: the --isolate-engine device process
+ * and a calibrated pick unset the variable right after that call. */
+static bool g_force_scalar;
+
+void tn_cpu_set_force_scalar(bool on) { g_force_scalar = on; }
+
+bool tn_cpu_force_scalar(void) { return g_force_scalar; }
+
+bool tn_cpu_use_rvv(void) { return tn_cpu_features_detect()->rvv && !tn_cpu_force_scalar(); }
 
 void tn_cpu_features_report(const TnCpuFeatures *f) {
     printf("CPU Feature Detection:\n");

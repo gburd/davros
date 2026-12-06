@@ -65,6 +65,19 @@ const TnCpuFeatures *tn_cpu_features_detect(void);
 bool tn_cpu_use_rvv(void);
 
 /*
+ * True when the last tn_simd_init() ran with TN_FORCE_BACKEND "scalar"
+ * (--simd scalar); false before any. Kernels that pick their own SIMD at
+ * run time (the RVV ones, matmul_f16.c's AVX+F16C rows) stand down, so a
+ * forced scalar backend runs the F16/BF16 projections in tn_vec_dot's
+ * scalar order. The classifier head and the quantized kernels follow the
+ * CPU, not the flag (kernel_dispatch.c).
+ */
+bool tn_cpu_force_scalar(void);
+
+/* Records tn_simd_init()'s forced-scalar choice for tn_cpu_force_scalar(). */
+void tn_cpu_set_force_scalar(bool on);
+
+/*
  * Print a formatted table of detected CPU features to stdout.
  * Useful for boot diagnostics and --verbose mode.
  */

@@ -38,8 +38,8 @@ pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
 fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
 known() { echo "  [KNOWN] $1"; n_known=$((n_known + 1)); }
 
-# 1 when the GGUF has a 2-D blk.* weight in F16 or BF16 (a projection the CPU runs through
-# its F16/BF16 kernels), else nothing.
+# 1 when the GGUF has a 2-D blk.* weight in F16 (a projection the CPU runs through its F16
+# kernels), else nothing. BF16's one-row kernel below AVX2 is the scalar loop, tn_vec_dot's order.
 f16_projections() {
     python3 - "$1" <<'PY'
 import struct, sys
@@ -68,7 +68,7 @@ for _ in range(n_t):
     f.read(8 * nd)
     types[name] = (nd, struct.unpack("<I", f.read(4))[0])
     f.read(8)
-if any(n.startswith("blk.") and nd == 2 and t in (1, 30) for n, (nd, t) in types.items()):
+if any(n.startswith("blk.") and nd == 2 and t == 1 for n, (nd, t) in types.items()):
     print(1)
 PY
 }
@@ -83,15 +83,17 @@ known_row() {   # model, leg, classifier
         echo "3-65: the --classifier $3 head's one-row and batched kernels"
         return 0 ;;
     esac
-    [ -z "${E2E_BI_DEVICE:-}" ] && [ "$2" = scalar ] || return 0
-    # No one-row F16/BF16 tile matches the scalar tn_vec_dot: a lone row runs
-    # parallel_matmul_f16/bf16 (four chains), a batched step tn_vec_dot's order.
+    # A CPU leg whose backend is Scalar though not forced (x86 below AVX2, RVV): a lone
+    # F16 row runs matmul_f16.c's own AVX+F16C or RVV kernel, a batched step tn_vec_dot.
+    # --simd scalar forces both onto tn_vec_dot's order (3-61's first part).
+    [ -z "${E2E_BI_DEVICE:-}" ] && [ "$2" != scalar ] && [ "$SIMD_NAME" = Scalar ] || return 0
     [ -n "$(f16_projections "$1")" ] &&
-        echo "3-61: F16/BF16 projections' one-row kernel on --simd scalar"
+        echo "3-61: the F16 projections' AVX+F16C or RVV one-row kernel (backend Scalar)"
 }
 
 TMP=$(mktemp -d)
 SERVER_PID=
+SIMD_NAME=   # the server's /v1/config runtime.simd (start_server)
 stop_server() {
     [ -n "$SERVER_PID" ] || return 0
     kill -TERM "$SERVER_PID" 2>/dev/null
@@ -112,7 +114,11 @@ start_server() {   # model, extra args...
         --threads 4 --parallel "$N" --prompt-cache off "$@" > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
-        curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
+        if curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$PORT/health" 2>/dev/null; then
+            SIMD_NAME=$(curl -s --max-time 5 "http://127.0.0.1:$PORT/v1/config" | python3 -c \
+                'import json,sys; print(json.load(sys.stdin)["runtime"]["simd"])' 2>/dev/null)
+            return 0
+        fi
         kill -0 "$SERVER_PID" 2>/dev/null || break
         sleep 0.5
     done

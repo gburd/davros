@@ -181,6 +181,7 @@ const char *tn_simd_init(void) {
 
     const TnCpuFeatures *cpu = tn_cpu_features_detect();
     (void)cpu;
+    tn_cpu_set_force_scalar(force_scalar);
 
     /* ── Utility ops: best float SIMD available ── */
 #if TN_HAS_AVX512

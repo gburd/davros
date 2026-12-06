@@ -4,6 +4,28 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: --simd scalar gives a lone F16/BF16 row the batched bits (wip/w8-batch2-361, ROADMAP 3.18, row 3-61)
+
+- What: `tn_cpu_force_scalar()` (math/cpu_features.c) reports whether the last `tn_simd_init()`
+  ran with TN_FORCE_BACKEND=scalar: simd_dispatch records it there, because the --isolate-engine
+  device process and a calibrated pick unset the variable right after that call.
+  `tn_cpu_use_rvv()` and parallel_matmul_f16's AVX+F16C rows use it. Where no one-row tile runs
+  and the scalar backend is forced, `tn_dense_matmul_dispatch` runs `tn_matmul_f16_batch` /
+  `tn_matmul_bf16w_batch` at one token (widen, then tn_vec_dot), the batched kernel.
+- Why: under --simd scalar one row ran parallel_matmul_f16/bf16 (four chains, or the build's
+  vector branch) and a batched step tn_vec_dot: c7i e2e 8/8 replies' logprobs differed for F16
+  and BF16. f16_rows_avx and the RVV F16 rows ignored TN_FORCE_BACKEND. A flag read lazily from
+  the variable missed the device process (review w8-batch2-7 F1: its scalar replies were the
+  AVX+F16C ones on an x86-64 build).
+- Scope: the F16/BF16 projections. The classifier head and the quantized direct-call kernels
+  follow the CPU, not --simd (kernel_dispatch.c), as before.
+- Cost (accepted by the lead, a debugging setting): c7i native, TN_FORCE_BACKEND=scalar, tg128,
+  6 interleaved rounds: SmolLM2-135M F16 t1 39.1 -> 12.6, t8 223.0 -> 81.6; BF16 t1 36.7 -> 13.4,
+  t8 210.8 -> 86.5 tok/s.
+- Affected: include/math/cpu_features.h, src/math/cpu_features.c, src/math/simd_dispatch.c,
+  src/math/matmul_f16.c, include/transformer/dense_matmul_dispatch.h, include/math/gemm_tiled.h,
+  src/backend/cpu_backend.c, tests/test_batched_matmul.c, tests/e2e_batch_invariance.sh.
+
 ### 2026-12-07: libxtc main 66f7e02c, ABI 2.7.0 (wip/w9-xtcbump)
 
 - What: the submodule moves from v2026.12.03 (`39e010bb`, ABI 2.6.0) to main `66f7e02c`

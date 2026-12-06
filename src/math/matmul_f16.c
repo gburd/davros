@@ -250,7 +250,7 @@ void parallel_matmul_f16(float *out, const float *x, const tn_u16 *w,
                           int n, int d, ThreadPool *tp) {
     MatmulF16Args args = { .out = out, .x = x, .w = w, .n = n, .d = d,
                            .rvv = tn_cpu_use_rvv() && tn_cpu_features_detect()->rvv_zvfhmin,
-                           .avx = tn_cpu_features_detect()->avx_f16c };
+                           .avx = tn_cpu_features_detect()->avx_f16c && !tn_cpu_force_scalar() };
 #if TN_ARCH_RISCV
     args.rvv = args.rvv && tn_rvv_has_f16();
 #endif
