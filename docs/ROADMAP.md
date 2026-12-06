@@ -1052,6 +1052,17 @@ and a placement planner decides which device runs which layers and which rows.
    because CUDA then had no expert kernels (they landed the same day, 5.5). Open: caching the
    overlap probe's decision (wave 8 row 5-124), the dense split re-picked as load changes (5-114),
    both devices above 80% busy.)
+   (**2026-12-06**, w8-place, rows 5-20, 5-114 and 5-22: measured, not built. After 5-25, which
+   costs an auto split the way it runs and weighs the CPU alone, `--placement auto` picks the same
+   placement at every request count on each measured host. SmolLM2-1.7B Q8_0 with 2.0 GB free
+   runs on the CPU alone from 1 to 32 requests beside floki's Iris Xe and arnold's UHD 630 (22 of
+   22 starts), and Qwen2.5-7B Q8_0 on floki's RTX 3070 Ti keeps as many layers on the GPU as its
+   memory holds at 1, 4 and 16 requests (26, 26 and 23 of 28); the load changes only serial
+   against two groups, which the batch core already chooses each step. A re-pick that moves live
+   requests' KV between devices would never fire there, so it is not built. Devices do idle under
+   those splits (the RTX's CPU part is 27% busy at 1 request, its GPU part 52% at 16), but no move
+   fits or pays: the idle GPU already holds what its memory allows, and the idle CPU is the
+   slower device per layer. Both devices above 80% busy stays open.)
 5. **CUDA, then HIP from the same sources.** cuBLAS for prefill, FP8 and FP4 on the hardware
    that has them. Completion through a waiter thread and `xtc_future` (CUDA has no pollable
    fence). (L) (**2026-11-22**: `davros-cuda.so`, `make CUDA=1`, `--device cuda`: dense Llama-family
