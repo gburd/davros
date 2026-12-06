@@ -45,12 +45,8 @@ typedef struct {
     DvDevice           *tp_dev[DV_TP_MAX];
 } MultiDev;
 
-/* What a device keeps free beside a part whose bytes the backend counts
- * (2026-11-29): the runtime's own allocations after open (CUDA graphs and
- * their executables, cuBLAS) and other processes' growth; the count
- * already includes the allocator's rounding. A fixed amount, not a share:
- * on a 15 GB T4 the old 15% was 2.3 GB, the KV of 1.7 requests of 1024
- * positions of a 72B model. */
+/* What a device keeps free beside the probe part (device_part_room's
+ * reserve, which the part's own room already left out). */
 #define MULTI_RESERVE ((size_t)512 << 20)
 /* Contexts are whole multiples of this, down to one. */
 #define MULTI_CTX_STEP 256
@@ -221,25 +217,22 @@ static int open_all(const char *list, const Config *cfg, const TransformerWeight
     return 0;
 }
 
-/* The bytes each device may give the model (device_room: its free memory,
- * and free RAM for an integrated GPU): less MULTI_RESERVE when its backend
- * counts a part's bytes, else 85%, the margin the file-share estimate
- * needs. The CPU: unbounded here; its KV is held to the host's budget
- * (fit_ctx). */
+/* The bytes each device may give the model (device_part_room of
+ * device_room: its free memory, and free RAM for an integrated GPU). The
+ * CPU: unbounded here; its KV is held to the host's budget (fit_ctx). */
 static void size_rooms(MultiDev *d, int n) {
     for (int i = 0; i < n; i++) {
         if (d[i].is_cpu) { d[i].room = (size_t)-1; continue; }
-        size_t free_b = device_room(d[i].ops, d[i].dev);
         d[i].exact = dv_op_has(d[i].ops, part_fixed_bytes);
-        if (d[i].exact) d[i].room = free_b > MULTI_RESERVE ? free_b - MULTI_RESERVE : 0;
-        else d[i].room = free_b / 100 * 85;
+        d[i].room = device_part_room(d[i].ops, d[i].dev, device_room(d[i].ops, d[i].dev));
     }
 }
 
-/* What a part of layers [l0, l1) takes on device di besides its KV: the
- * backend's count (part_fixed_bytes), else the file's share of the layers
- * plus an F16 classifier on the last part. 0 when the backend's count
- * fails (a type it does not take: supported() refused it already). */
+/* What a part of layers [l0, l1) takes on device di besides its KV: a
+ * run's largest rank's share (tp_fixed_bytes), else device_part_bytes()
+ * (the backend's count, or the weights as the device stores them). 0 when
+ * the backend's count fails (a type it does not take: supported() refused
+ * it already). */
 static size_t part_fixed(const MultiDev *di, const Config *cfg, const TransformerWeights *w,
                          const MoEConfig *mc, size_t file, int l0, int l1, int max_seq, int rows) {
     if (di->tp > 1) {   /* a run: its largest rank's share */
@@ -256,9 +249,8 @@ static size_t part_fixed(const MultiDev *di, const Config *cfg, const Transforme
         DvPartSpec s = { l0, l1, 1, max_seq, rows, mc, NULL };
         return di->ops->part_fixed_bytes(di->dev, cfg, w, &s);
     }
-    size_t n = (size_t)cfg->n_layers;
-    size_t cls = l1 == cfg->n_layers ? (size_t)cfg->vocab_size * (size_t)cfg->dim * 2 : 0;
-    return file / n * (size_t)(l1 - l0) + cls;
+    const GpuPartSize ps = { l0, l1, max_seq, rows, file };
+    return device_part_bytes(di->ops, di->dev, cfg, w, mc, &ps);
 }
 
 /* KV bytes a position a request of layers [l0, l1) on di: a run's
@@ -424,10 +416,27 @@ static int plan_counts(const MultiDev *d, int nd, const Config *cfg, const Trans
 /* The context per request (placement_fit_ctx): the largest multiple of
  * MULTI_CTX_STEP up to ctx (ctx itself when it fits) at which every
  * device's part and its KV fit its room, and the CPU's KV the host's KV
- * budget. 0 when not even MULTI_CTX_STEP positions fit. */
+ * budget, with each part counted at that context (fit_ctx_at). 0 when not
+ * even MULTI_CTX_STEP positions fit. */
+static int fit_ctx_at(const MultiDev *d, int nd, const int *layers, const Config *cfg,
+                      const TransformerWeights *w, const MoEConfig *mc,
+                      const DeviceSetupOptions *o, int ctx);
 static int fit_ctx(const MultiDev *d, int nd, const int *layers, const Config *cfg,
                    const TransformerWeights *w, const MoEConfig *mc, const DeviceSetupOptions *o,
                    int ctx) {
+    /* A part's count can shrink with its context (a Vulkan part's
+     * split-K scratch exists only from 1024 positions: review w8-place-5b,
+     * F8), so each candidate is checked at its own count. */
+    for (int c = ctx;; c = (c - 1) / MULTI_CTX_STEP * MULTI_CTX_STEP) {
+        if (fit_ctx_at(d, nd, layers, cfg, w, mc, o, c) == c) return c;
+        if (c <= MULTI_CTX_STEP) return 0;
+    }
+}
+
+/* fit_ctx with every part counted at ctx positions. */
+static int fit_ctx_at(const MultiDev *d, int nd, const int *layers, const Config *cfg,
+                      const TransformerWeights *w, const MoEConfig *mc,
+                      const DeviceSetupOptions *o, int ctx) {
     PlacementDevFit f[DEVICE_MULTI_MAX];
     size_t file = src_path_bytes(o->model_path);
     int k = 0;

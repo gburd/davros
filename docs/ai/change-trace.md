@@ -4,6 +4,44 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-05: auto sizes a GPU part as the device stores it (wip/w8-place-137, ROADMAP 5.4, row 5-135)
+
+- What: the Vulkan module counts its parts (`vk_model_fixed_bytes`, gpu/vk_model.c, the
+  backend's `part_fixed_bytes`, an op since ABI 12, so no ABI change): every buffer
+  `vk_model_create_split` makes but the KV, the projections at their stored layout (the
+  `dv_q8_0_source_type()` types as Q8_0, Q6_K split, ternary rows, trellis by `tr_layout`), the
+  classifier at its own type (Q8_0, Q6_K or Q4_K as stored, else F16), the experts, the step and
+  attention scratch for `rows` rows and the context, and on a host-memory device the readbacks.
+  `device_part_bytes()` (cli/device_setup.c) takes the backend's count, else the file's share
+  (and an F16 head only on a part with the last layer and not the first); the per-type table it
+  used before is gone. `device_part_room()` gives the room such a part may take: free memory less
+  512 MiB for a counted part on a device with its own memory, else 85%; `gpu_layers_fit`,
+  `build_parts` and device_multi.c's `size_rooms` use it. `--isolate-engine` forwards the count
+  to the device process (`ISO_FIXED_BYTES`; its HELLO says whether the module has the op).
+- Why: review w8-cpuk-4 F3 (the file share is 2.5 to 4.8 times low for IQ and low K-quant
+  models, which a GPU widens to Q8_0) and review w8-place-5: a Vulkan part's scratch was not
+  counted (F2: Qwen3-0.6B Q8_0 at 512 rows counted 0.78 GB, held 1.02), its head was priced as
+  F16 (F1), a whole-model share counted the head twice (F3), a third per-type table would drift
+  from the modules (F5), and 15% on top of an exact count halved Qwen3-30B-A3B's context on an L4
+  (F4).
+- Measured (arnold, test_vk_model `part_count_check`): the count equals the part's own bytes
+  less its KV to the byte, on the UHD 630 and llvmpipe, for Qwen3-0.6B Q8_0, SmolLM2-1.7B
+  Q4_K_M (Q6_K head), Qwen2.5-0.5B Q4_0, SmolLM2-1.7B IQ2_XS, TinyMixtral (MoE) and BitNet 2B
+  (ternary), each whole and its back half at 512 rows, at 1024 positions and at 16 rows.
+- F4 by arithmetic (CUDA's counts from the review, free memory 8.07, 14.9 and 22.5 GB): only
+  Qwen3-30B-A3B Q4_K_M on an L4 moves, 2048 -> 16384 positions at `--parallel 1` and 512 -> 4096
+  at 4 (master: 4096 and 1024); nothing else changes on an RTX 3070 Ti, a T4 or an L4. A
+  host-memory device keeps 85%, so arnold's UHD and llvmpipe contexts do not change.
+- Left as it was: `prefill_graph_past` still takes the file's bytes (the OpenVINO graphs hold
+  the file's types). The GQA split-K partials that `--gpu-attention gqa` adds after the part
+  exists are not counted (`vk_model_set_attention` takes them from what is left and keeps head
+  attention without room).
+- Tests: test_vk_model `part_count_check` (exact on a device without integer dots; within the
+  8-bit codes' bytes on one with them); test_placement `test_part_bytes` (the count first, the
+  share's head rule, the room rule); e2e_gpu_split's IQ case (DAVROS_GPU_SPLIT_IQ_MODEL), its
+  split-cache case at 350 MB free (a part's count holds its 100 MB logits readback at 512 rows on
+  a host-memory device, so 200 MB fit no layer).
+
 ### 2026-12-06: GPU 8-bit KV scales floor at 2^-14 (wip/w8-vk8-tok, row 5-152)
 
 - What: kv_store.comp's quant32 and cu_kernels.cu's q8_block raise a 32-block scale below

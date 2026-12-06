@@ -1159,6 +1159,54 @@ static void q8_0_conversion(void) {
 }
 
 
+/* 5-135 (review w8-place-5, F1-F3): vk_model_fixed_bytes, the count the
+ * CLI sizes a Vulkan part by (DvBackendOps.part_fixed_bytes), is every byte
+ * the part holds but its KV: vk_model_device_bytes (each buffer as it was
+ * made) less kv_bytes_per_pos x positions. Checked at the server's 512 rows
+ * with a GPU, for the whole model and its back half (its head as stored),
+ * at 1024 positions (attn_rows' split-K partials) and at 16 rows. A
+ * discrete device's count leaves out the logits readback (host RAM). On a
+ * device with integer dots (vk8, part 7's) the count takes the 8-bit input
+ * codes at every row, an upper bound: the part may quantize fewer rows at
+ * a time, so there the count covers the part, within those codes' bytes. */
+static void part_count_check(VkCtx *vk, LoadedModel *M) {
+    const Config *cfg = &M->config;
+    const int n = cfg->n_layers, hm = vk_device_is_host_memory(vk);
+    const int cases[4][3] = { { 0, 256, 512 }, { n / 2, 256, 512 }, { 0, 1024, 64 },
+                              { n / 2, 256, 16 } };
+    const MoEConfig *mc = &M->moe_config;
+    const int hd = mc->has_qk_norm && mc->attn_head_dim > 0 ? mc->attn_head_dim
+                                                            : cfg->dim / cfg->n_heads;
+    size_t wide = (size_t)(cfg->hidden_dim > cfg->dim ? cfg->hidden_dim : cfg->dim);
+    if ((size_t)hd * (size_t)cfg->n_heads > wide) wide = (size_t)hd * (size_t)cfg->n_heads;
+    for (int c = 0; c < 4; c++) {
+        const int l0 = cases[c][0], seq = cases[c][1], rows = cases[c][2];
+        char err[256] = "";
+        VkModel *g = vk_model_create_range(vk, cfg, &M->weights, &M->moe_config, l0, n, 1, seq,
+                                           rows, VK_KV_DEFAULT, err, sizeof(err));
+        if (!g) {
+            printf("  part %d-%d at %d rows: %s (count not checked)\n", l0, n - 1, rows, err);
+            continue;
+        }
+        const size_t kv = vk_model_kv_bytes_per_pos(cfg, &M->moe_config, l0, n, VK_KV_DEFAULT) *
+                          (size_t)seq;
+        const size_t held = vk_model_device_bytes(g) - kv;
+        const size_t readback = hm ? 0 : (size_t)rows * (size_t)cfg->vocab_size * 4;
+        const size_t count = vk_model_fixed_bytes(vk, cfg, &M->weights, &M->moe_config, l0, n,
+                                                  seq, rows, NULL, hm) + readback;
+        printf("  part %d-%d, %d positions, %d rows: holds %.4f GB besides its KV, counted "
+               "%.4f GB\n", l0, n - 1, seq, rows, (double)held / 1e9, (double)count / 1e9);
+        if (!vk_has_idot(vk)) {
+            TEST_ASSERT_EQ(count, held, "vk_model_fixed_bytes is the part's bytes besides its KV");
+        } else {
+            const size_t codes = (size_t)rows * (wide + wide / 32 * 8);
+            TEST_ASSERT(count >= held && count - held <= codes,
+                        "vk_model_fixed_bytes covers the part, within the 8-bit codes' bytes");
+        }
+        vk_model_free(g);
+    }
+}
+
 #endif
 
 #if defined(DAVROS_HAS_VULKAN)
@@ -1270,6 +1318,7 @@ int main(void) {
         TEST_SUMMARY();
     }
     printf("  device memory: %.1f MB\n", (double)vk_model_device_bytes(gm) / 1e6);
+    part_count_check(vk, &M);
 
     /* 1. One row at a time, slot 0, positions 0..7: logits vs the CPU. */
     float *gl = (float *)malloc((size_t)24 * V * sizeof(float));
@@ -1511,6 +1560,7 @@ int main(void) {
     if (same) {
         setenv("DAVROS_VK_IDOT", "1", 1);
         VkCtx *vk8 = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
+        if (vk8 && vk_has_idot(vk8)) part_count_check(vk8, &M);
         VkModel *g8 = vk8 && vk_has_idot(vk8) ? vk_model_create(vk8, &M.config, &M.weights, &M.moe_config, 1, max_seq, 32, err, sizeof(err)) : NULL;
         float *ref = (float *)malloc((size_t)24 * V * sizeof(float));
         double kl_cpu7 = 0;

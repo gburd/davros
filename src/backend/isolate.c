@@ -107,7 +107,7 @@
 enum {
     ISO_HELLO = 1,   /* child -> parent: model loaded (or why not) */
     ISO_LIST, ISO_OPEN, ISO_CLOSE, ISO_SUPPORTED, ISO_PART_CREATE, ISO_PART_FREE,
-    ISO_KV_BYTES, ISO_BEGIN, ISO_SET_ATTN,
+    ISO_KV_BYTES, ISO_BEGIN, ISO_SET_ATTN, ISO_FIXED_BYTES,
 };
 
 /* One frame's header. Requests and replies share it: a reply echoes op
@@ -610,6 +610,15 @@ static void child_handle(IsoChild *c, const void *msg, size_t n) {
         child_reply(c, &req, dev ? 0 : -1, &v, 1, NULL);
         break;
     }
+    case ISO_FIXED_BYTES: {
+        DvPartSpec spec = { (int)req.val[0], (int)req.val[1], 1, (int)req.val[2], (int)req.val[3],
+                            req.val[4] ? &c->model.mc : NULL, NULL };
+        int64_t v = dev && dv_op_has(c->ops, part_fixed_bytes)
+                        ? (int64_t)c->ops->part_fixed_bytes(dev, &c->model.cfg, &c->model.w, &spec)
+                        : 0;
+        child_reply(c, &req, dev ? 0 : -1, &v, 1, NULL);
+        break;
+    }
     case ISO_PART_CREATE:
         if (n < sizeof(req) + sizeof(IsoPartReq)) {
             child_reply(c, &req, -1, NULL, 0, "short request");
@@ -656,8 +665,9 @@ static void *child_device_main(void *arg) {
         (strcmp(c->spawn.module, "cpu") != 0 ||
          (c->pool = threadpool_create(c->spawn.threads)) != NULL) &&
         (c->ops = dv_backend_load(c->spawn.module, err, sizeof(err))) != NULL) {
-        int64_t pid = (int64_t)getpid();
-        child_reply(c, &hello, 0, &pid, 1, c->ops->name);
+        /* The pid, and whether the module counts its parts (part_fixed_bytes). */
+        int64_t v[2] = { (int64_t)getpid(), dv_op_has(c->ops, part_fixed_bytes) };
+        child_reply(c, &hello, 0, v, 2, c->ops->name);
     } else {
         child_reply(c, &hello, -1, NULL, 0, err[0] ? err : "cannot start the device");
         c->ops = NULL;
@@ -815,6 +825,7 @@ static struct {
     xtc_supervisor_t   *sup;
     xtc_notify_t       *hello;    /* the first child is up, or failed */
     atomic_int          hello_rc; /* 1 up, -1 failed */
+    atomic_int          hello_fixed;   /* the first child's module has part_fixed_bytes */
     /* The first child's HELLO text: its module's name, or why not. */
     char                hello_err[ISO_ERR_MAX];
     atomic_uintptr_t    child;    /* xtc_xproc_t *: the running child, 0 while none */
@@ -1026,8 +1037,9 @@ static void relay_deliver(const void *m, size_t n) {
     (void)xtc_notify_signal(g_iso.call.done);
 }
 
-/* The child's first frame: HELLO, up or failed. Returns 0 when up. */
-static int relay_wait_hello(char *err, size_t cap) {
+/* The child's first frame: HELLO, up or failed. Returns 0 when up, with
+ * *fixed set to whether its module counts its parts. */
+static int relay_wait_hello(char *err, size_t cap, int *fixed) {
     for (;;) {
         void *m = NULL;
         size_t n = 0;
@@ -1049,6 +1061,7 @@ static int relay_wait_hello(char *err, size_t cap) {
         if (ok) memcpy(&h, m, sizeof(h));
         if (ok && h.op == ISO_HELLO) {
             (void)iso_text(m, n, err, cap);
+            *fixed = h.val[1] != 0;
             xtc_free(m);
             return h.rc == 0 ? 0 : -1;
         }
@@ -1169,7 +1182,8 @@ static void relay_main(void *arg) {
         xtc_xproc_destroy(child);
         goto failed;
     }
-    int hr = relay_wait_hello(err, sizeof(err));
+    int fixed = 0;
+    int hr = relay_wait_hello(err, sizeof(err), &fixed);
     if (hr == 0 && !first && relay_replay(child) != 0) hr = -1;
     if (hr != 0) {
         xtc_xproc_destroy(child);
@@ -1183,6 +1197,7 @@ static void relay_main(void *arg) {
     (void)xtc_notify_signal(g_iso.up);
     if (first) {
         snprintf(g_iso.hello_err, sizeof(g_iso.hello_err), "%s", err);
+        atomic_store(&g_iso.hello_fixed, fixed);
         atomic_store(&g_iso.hello_rc, 1);
         (void)xtc_notify_signal(g_iso.hello);
     } else {
@@ -1356,6 +1371,18 @@ static size_t px_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, const Mo
     IsoHdr h;
     int64_t v[2] = { l0, l1 };
     return iso_simple(ISO_KV_BYTES, d->handle, v, 2, &h, NULL, 0) == 0 ? (size_t)h.val[0] : 0;
+}
+
+/* The child module's count of a part (part_fixed_bytes), from the child's
+ * own load of the model: its weights are the ones the part uploads. No
+ * MoE split crosses the process boundary, so a spec with host_ffn is 0. */
+static size_t px_part_fixed_bytes(const DvDevice *d, const Config *cfg,
+                                  const TransformerWeights *w, const DvPartSpec *spec) {
+    (void)cfg; (void)w;
+    if (!d || !spec || spec->host_ffn) return 0;
+    IsoHdr h;
+    int64_t v[5] = { spec->l0, spec->l1, spec->max_seq, spec->max_rows, spec->mc != NULL };
+    return iso_simple(ISO_FIXED_BYTES, d->handle, v, 5, &h, NULL, 0) == 0 ? (size_t)h.val[0] : 0;
 }
 
 /* Creates the part on the current child; the part's request and mapping
@@ -1752,7 +1779,7 @@ static const DvBackendOps g_px_ops = {
     px_begin, px_end, px_set_attention, px_attention, px_busy, px_same_kernel_rows,
     px_device_driver, px_device_host_memory, px_device_free,
     NULL, NULL, NULL, NULL, NULL, NULL,
-    NULL,         /* part_fixed_bytes: one isolated GPU is sized as before */
+    px_part_fixed_bytes,   /* NULL in g_iso.ops when the child's module has none */
     NULL, NULL, NULL, NULL,   /* no tensor parallel: --isolate-engine takes one GPU */
     NULL,   /* no MoE split across the process boundary */
     NULL,   /* device_lost: the child ends on a lost device and is started again */
@@ -1834,6 +1861,7 @@ const DvBackendOps *dv_isolate_start(const char *name, const DvIsolateModel *m, 
         return NULL;
     }
     g_iso.ops = g_px_ops;
+    if (!atomic_load(&g_iso.hello_fixed)) g_iso.ops.part_fixed_bytes = NULL;
     size_t mn = strlen(g_iso.hello_err);
     if (mn == 0 || mn >= sizeof(g_iso.module)) {
         set_err(err, err_cap, "--isolate-engine: the device process named no module");

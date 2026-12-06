@@ -819,6 +819,29 @@ static VkBuf *upload(VkModel *m, const void *src, size_t bytes) {
     return upload_to(m->vk, &m->device_bytes, src, bytes);
 }
 
+/* upload_tr's layout of tm in t (t->p already set): the offset of each
+ * part, 16-byte aligned, and the buffer's bytes. vk_model_fixed_bytes
+ * counts a trellis matrix by it too. */
+static size_t tr_layout(VkTr *t, const TrMatrix *tm) {
+    const size_t sw = (size_t)(tm->n + 31) / 32;
+    size_t at = 0;
+#define TR_PART(field, bytes) do { t->field = at; at += ((bytes) + 15) & ~(size_t)15; } while (0)
+    TR_PART(signs, sw * 4);
+    if (t->p > 2) TR_PART(bt, (size_t)t->p * t->p * 4);
+    for (int g = 0; g < tm->n_groups; g++) {
+        const TrGroup *gr = &tm->g[g];
+        t->g[g].k = gr->k;
+        t->g[g].rows = gr->rows;
+        t->g[g].has_map = gr->row_map != NULL;
+        TR_PART(g[g].codes, (size_t)gr->rows * tr_row_words(tm->n, gr->k) * 4);
+        TR_PART(g[g].scales, (size_t)gr->rows * 4);
+        if (gr->row_map) TR_PART(g[g].map, (size_t)gr->rows * 4);
+        TR_PART(g[g].table, (size_t)TR_STATES * 4);
+    }
+#undef TR_PART
+    return at;
+}
+
 /* A trellis matrix (the loader's TrMatrix) in one device buffer, each part
  * 16-byte aligned: the sign bits, B^T for p > 2 (as tr_rht_plan_init makes
  * it), then per row group its codes, scales, row map and table. rot: the
@@ -838,21 +861,7 @@ static VkTr *upload_tr(VkModel *m, const TrMatrix *tm, VkTr *const *prev, int n_
         if (prev[i] && prev[i]->n == t->n && memcmp(prev[i]->host_signs, tm->sign_bits, sw * 4) == 0)
             t->rot = prev[i]->rot;
     t->host_signs = tm->sign_bits;
-    size_t at = 0;
-#define TR_PART(field, bytes) do { t->field = at; at += ((bytes) + 15) & ~(size_t)15; } while (0)
-    TR_PART(signs, sw * 4);
-    if (t->p > 2) TR_PART(bt, (size_t)t->p * t->p * 4);
-    for (int g = 0; g < tm->n_groups; g++) {
-        const TrGroup *gr = &tm->g[g];
-        t->g[g].k = gr->k;
-        t->g[g].rows = gr->rows;
-        t->g[g].has_map = gr->row_map != NULL;
-        TR_PART(g[g].codes, (size_t)gr->rows * tr_row_words(tm->n, gr->k) * 4);
-        TR_PART(g[g].scales, (size_t)gr->rows * 4);
-        if (gr->row_map) TR_PART(g[g].map, (size_t)gr->rows * 4);
-        TR_PART(g[g].table, (size_t)TR_STATES * 4);
-    }
-#undef TR_PART
+    const size_t at = tr_layout(t, tm);
     unsigned char *h = (unsigned char *)calloc(1, at);
     if (!h) { free(t); return NULL; }
     memcpy(h + t->signs, tm->sign_bits, sw * 4);
@@ -1089,6 +1098,24 @@ static int kv_kind(int kind, int hd) {
  * 1/16 byte: F32 64, F16 32, Q8 17 (a byte, and 2 bytes per 32). */
 static size_t kv_sixteenths(int kvt) {
     return kvt == VK_KV_F32 ? 64 : kvt == VK_KV_F16 ? 32 : 17;
+}
+
+/* attn_rows split-K's threshold, chunk and workgroup bound for a new
+ * model (each model's own): 1024, 512 and 512, or DAVROS_VK_ROWS_SPLIT's
+ * "ctx,chunk" (tests; chunks in whole tiles of attn_rows' TK). 1 when
+ * DAVROS_VK_ROWS_SPLIT=0 turns the split off. vk_model_fixed_bytes reads
+ * it too, so a part's count has the rows_part buffer exactly when the
+ * part makes it. */
+static int rows_split_conf(int *ctx, int *chunk, int *wgs) {
+    const char *rs = getenv("DAVROS_VK_ROWS_SPLIT");
+    int c0 = 0, c1 = 0;
+    *ctx = 1024; *chunk = 512; *wgs = 512;
+    if (rs && sscanf(rs, "%d,%d", &c0, &c1) == 2 && c0 > 0 && c1 >= 32 && c1 % 32 == 0) {
+        *ctx = c0;
+        *chunk = c1;
+        *wgs = 1 << 30;
+    }
+    return rs && rs[0] == '0';
 }
 
 /* Whether any MoE layer of [l0, l1) keeps its experts on the GPU (the
@@ -1530,15 +1557,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         /* Split-K partials for long prompt runs, when the context can reach the split; without
          * room the runs stay unsplit. DAVROS_VK_ROWS_SPLIT=0 turns it off (A/B); "ctx,chunk"
          * moves the threshold and the chunk (a multiple of 32), for the tests. */
-        const char *rs = getenv("DAVROS_VK_ROWS_SPLIT");
-        int c0 = 0, c1 = 0;
-        ROWS_SPLIT_CTX = 1024; ROWS_CHUNK = 512; ROWS_SPLIT_WGS = 512;   /* each model's own */
-        if (rs && sscanf(rs, "%d,%d", &c0, &c1) == 2 && c0 > 0 && c1 >= 32 && c1 % 32 == 0) {
-            ROWS_SPLIT_CTX = c0;   /* chunks in whole tiles (attn_rows' TK) */
-            ROWS_CHUNK = c1;
-            ROWS_SPLIT_WGS = 1 << 30;
-        }
-        if (max_seq >= ROWS_SPLIT_CTX && !(rs && rs[0] == '0'))
+        const int rs_off = rows_split_conf(&ROWS_SPLIT_CTX, &ROWS_CHUNK, &ROWS_SPLIT_WGS);
+        if (max_seq >= ROWS_SPLIT_CTX && !rs_off)
             m->rows_part = scratch(m, (size_t)m->max_rows * (size_t)m->nq * ROWS_MAX_SPLIT *
                                       (size_t)(m->hd + 2) * 4);
     }
@@ -1799,6 +1819,142 @@ size_t vk_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0,
 }
 
 int vk_model_kv_kind(const VkModel *m) { return m ? m->kvt : VK_KV_F16; }
+
+/* The device bytes upload_proj makes for projection src (n inputs, d
+ * rows) of loader type t: the shaders' type as map_type picks it, at its
+ * device layout (Q8_0 as quants then scales, Q6_K split, ternary rows
+ * padded to 16 bytes and the scale, a trellis matrix by tr_layout). */
+static size_t proj_dev_bytes(const void *src, int t, int n, int d) {
+    const int wt = map_type(t);
+    if (wt == WT_TERN) return (size_t)d * ((packed_bytes((size_t)n) + 15) & ~(size_t)15) + 16;
+    if (wt == WT_TR) {
+        const TrMatrix *tm = (const TrMatrix *)src;
+        VkTr tr;
+        memset(&tr, 0, sizeof(tr));
+        return tr_rht_factor(tm->n, &tr.a, &tr.p) == 0 ? tr_layout(&tr, tm) : 0;
+    }
+    return device_weight_bytes(wt, n, d);
+}
+
+/* What vk_model_create_split uploads for layer l: its projections (every
+ * layer's FFN as dense matrices, or its experts and router, or none for
+ * a host FFN layer), norms, biases and QK-norm weights. es: the bytes an
+ * element of a trellis matrix's prompt-step copy takes; *tr_big grows to
+ * the largest such copy and *tr_wide to the widest trellis input. */
+static size_t layer_dev_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                              int l, int host, size_t es, size_t *tr_big, int *tr_wide) {
+    const int dim = cfg->dim, hid = cfg->hidden_dim, hd = head_width(cfg, mc);
+    const int qd = hd * cfg->n_heads, kvd = hd * cfg->n_kv_heads;
+    const int moe = mc && mc->is_moe;
+    const void *src[7] = { w->wq[l], w->wk[l], w->wv[l], w->wo[l], w->w1[l], w->w2[l], w->w3[l] };
+    const int ty[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
+                        w->w1_type[l], w->w2_type[l], w->w3_type[l] };
+    const int nin[7] = { dim, dim, dim, qd, dim, hid, dim };
+    const int dout[7] = { qd, kvd, kvd, dim, hid, dim, hid };
+    size_t b = 0;
+    /* Step 1: the projections, as upload_proj stores them. */
+    for (int i = 0; i < 7; i++) {
+        if (ty[i] == WEIGHT_TYPE_TRELLIS && nin[i] > *tr_wide) *tr_wide = nin[i];
+        if (i >= 4 && moe) continue;
+        b += proj_dev_bytes(src[i], ty[i], nin[i], dout[i]);
+        if (ty[i] == WEIGHT_TYPE_TRELLIS) {
+            const TrMatrix *tm = (const TrMatrix *)src[i];
+            size_t copy = (size_t)tm->n * (size_t)tm->d * es;
+            if (copy > *tr_big) *tr_big = copy;
+        }
+    }
+    /* Step 2: the routed experts (upload_experts), unless the host runs
+     * this layer's FFN. */
+    if (moe && !host) {
+        const size_t ne = (size_t)mc->num_experts;
+        const int eh = mc->expert_hidden_dim;
+        const int a = expert_type(w->expert_w13_quant_per_layer[l]);
+        const int c = expert_type(w->expert_w2_quant_per_layer[l]);
+        b += ne * (size_t)dim * 4;
+        b += 2 * ne * device_weight_bytes(a, dim, eh) + ne * device_weight_bytes(c, eh, dim);
+    }
+    /* Step 3: the norms, biases and QK-norm weights. */
+    b += 2 * (size_t)dim * 4;
+    if (w->rms_attn_sub_norm && w->rms_attn_sub_norm[l]) b += (size_t)qd * 4;
+    if (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l]) b += (size_t)hid * 4;
+    if (w->bq && w->bq[l]) b += (size_t)qd * 4;
+    if (w->bk && w->bk[l]) b += (size_t)kvd * 4;
+    if (w->bv && w->bv[l]) b += (size_t)kvd * 4;
+    if (qk_norm(w, mc, l, 0)) b += (size_t)hd * 4;
+    if (qk_norm(w, mc, l, 1)) b += (size_t)hd * 4;
+    return b;
+}
+
+/* The classifier as the last part stores it: a Q8_0, Q6_K or Q4_K table
+ * as the file has it, anything else as F16 (upload_cls). */
+static size_t head_dev_bytes(const TransformerWeights *w, int dim, int vocab) {
+    const int t = !w->wcls_raw ? -1 : w->wcls_raw_type;
+    if (t == GGUF_TYPE_Q8_0) return device_weight_bytes(WT_Q8_0, dim, vocab);
+    if (t == GGUF_TYPE_Q6_K) return device_weight_bytes(WT_Q6K, dim, vocab);
+    if (t == GGUF_TYPE_Q4_K) return device_weight_bytes(WT_Q4K, dim, vocab);
+    return (size_t)vocab * (size_t)dim * 2;
+}
+
+size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const TransformerWeights *w,
+                            const MoEConfig *mc, int l0, int l1, int max_seq, int max_rows,
+                            const unsigned char *host, int host_bufs) {
+    if (!cfg || !w || l0 < 0 || l1 <= l0 || l1 > cfg->n_layers || max_seq < 1 || max_rows < 1)
+        return 0;
+    const size_t R = (size_t)max_rows, dim = (size_t)cfg->dim, hid = (size_t)cfg->hidden_dim;
+    const size_t V = (size_t)cfg->vocab_size, hd = (size_t)head_width(cfg, mc);
+    const size_t nq = (size_t)cfg->n_heads, qd = hd * nq, kvd = hd * (size_t)cfg->n_kv_heads;
+    const int last = l1 == cfg->n_layers;
+    /* Step 1: the weights, the head on the last part, the RoPE table. */
+    size_t total = 0, tr_big = 0;
+    int tr_wide = 0;
+    const size_t es = vk_has_coopmat(vk) ? 2 : 4;
+    for (int l = l0; l < l1; l++)
+        total += layer_dev_bytes(cfg, w, mc, l, host_layer(host, l), es, &tr_big, &tr_wide);
+    if (last) total += dim * 4 + head_dev_bytes(w, cfg->dim, cfg->vocab_size);
+    total += hd / 2 * 4;
+    /* Step 2: the step scratch for R rows, as vk_model_create_split makes
+     * it. The 8-bit input codes are taken at R rows wherever the device
+     * has integer dots (an upper bound: without an int8 matmul the part
+     * quantizes at most mv_rows_q8 rows at a time). */
+    total += R * (2 * dim + 2 * qd + 2 * kvd + 2 * hid) * 4;
+    if (tr_wide > 0) {
+        const char *e = getenv("DAVROS_VK_TR_MV_ROWS");
+        total += TR_REGIONS * R * (size_t)tr_wide * 4;
+        if (max_rows > (e ? atoi(e) : TR_MV_ROWS)) total += tr_big;
+    }
+    /* A MoE part makes the expert scratch whenever it may run experts:
+     * its own, or a split's streamed or cached ones (taken as always). */
+    if (mc && mc->is_moe) {
+        const size_t E = R * (size_t)mc->num_experts_per_tok, ne = (size_t)mc->num_experts;
+        total += R * ne * 4 + 5 * E * 4 + (ne + 1) * 4;
+        total += E * (2 * (size_t)mc->expert_hidden_dim + dim) * 4;
+    }
+    if (!vk || vk_has_idot(vk)) {
+        size_t wide = hid > dim ? hid : dim;
+        if (qd > wide) wide = qd;
+        total += R * wide + R * (wide / 32) * 8;
+    }
+    /* Step 3: attention's split-K partials made at create: attn_rows' for
+     * a context that reaches its split, GQA's when DAVROS_VK_ATTN=gqa asks
+     * for it at create. NB: --gpu-attention gqa switches a part after
+     * create (vk_model_set_attention): those partials come out of what the
+     * part leaves free, and the part keeps head attention without room. */
+    int rctx, rchunk, rwgs;
+    if ((hd == 64 || hd == 128) && !rows_split_conf(&rctx, &rchunk, &rwgs) && max_seq >= rctx)
+        total += R * nq * ROWS_MAX_SPLIT * (hd + 2) * 4;
+    const char *ak = getenv("DAVROS_VK_ATTN");
+    if (ak && strcmp(ak, "gqa") == 0 && cfg->n_heads / cfg->n_kv_heads <= ATTN_GQA_MAXG)
+        total += R * nq * ATTN_MAX_SPLIT * (hd + 2) * 4;
+    /* Step 4: the logits on the device and the step's upload buffer, and
+     * the readbacks where host memory is the device's (host_bufs). */
+    if (last) total += (R < LOGIT_ROWS ? R : LOGIT_ROWS) * V * 4;
+    total += R * dim * 4 + 5 * R * 4;
+    if (host_bufs) {
+        if (last) total += R * V * 4;
+        if (!last || host) total += R * dim * 4;
+    }
+    return total;
+}
 VkCtx *vk_model_ctx(const VkModel *m) { return m ? m->vk : NULL; }
 
 /* GQA's split-K partials (228 MiB for 512 rows of Qwen2.5-7B) exist only

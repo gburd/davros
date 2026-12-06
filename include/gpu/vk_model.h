@@ -162,6 +162,22 @@ int vk_model_device_lost(VkModel *m);
  * elements vk_model_create_range picks for kv (VK_KV_*, DAVROS_VK_KV), scales
  * included. */
 size_t vk_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1, int kv);
+/* The device bytes vk_model_create_split would take for layers [l0, l1)
+ * at max_seq positions and max_rows rows a step, all but the KV
+ * (vk_model_kv_bytes_per_pos's): each buffer it makes, at its size
+ * (weights as stored, norms, the head on the last part, the step and
+ * attention scratch). host (NULL: none) is the MoE split's host->layers:
+ * those layers' experts are not counted, nor are the split's stream and
+ * cache buffers (sized by measurement, device_setup's moe_split_fixed).
+ * host_bufs: also the host-visible readbacks, which take the device's
+ * memory only where it is host RAM. vk (NULL: none) says whether the
+ * part would make the 8-bit input codes and which trellis copy it makes.
+ * NB: the GQA partials that --gpu-attention gqa adds after create are
+ * not counted (vk_model_set_attention takes them from what is left). 0
+ * for a bad range. */
+size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const TransformerWeights *w,
+                            const MoEConfig *mc, int l0, int l1, int max_seq, int max_rows,
+                            const unsigned char *host, int host_bufs);
 /* The KV elements the model holds (VK_KV_F32, VK_KV_F16 or VK_KV_Q8). */
 int vk_model_kv_kind(const VkModel *m);
 /* The part's KV by position for DvBackendOps kv_io_info / kv_read /

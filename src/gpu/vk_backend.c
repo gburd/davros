@@ -82,6 +82,15 @@ static size_t vb_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, const Mo
     return vk_model_kv_bytes_per_pos(cfg, mc, l0, l1, kv_request());
 }
 
+static size_t vb_part_fixed_bytes(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
+                                  const DvPartSpec *spec) {
+    return spec ? vk_model_fixed_bytes(ctx(d), cfg, w, spec->mc, spec->l0, spec->l1,
+                                       spec->max_seq, spec->max_rows,
+                                       spec->host_ffn ? spec->host_ffn->layers : NULL,
+                                       vk_device_is_host_memory(ctx(d)))
+                : 0;
+}
+
 static int vb_begin(DvPart *p, const DvStep *s, int *fence_fd) {
     *fence_fd = -1;
     if (!s) return -1;
@@ -146,7 +155,7 @@ static const DvBackendOps g_ops = {
     vb_device_driver, vb_device_host_memory, vb_device_free,
     vb_enc_create, vb_enc_free, vb_enc_memory, vb_enc_run,
     NULL, NULL,   /* no prefill ops */
-    NULL,         /* part_fixed_bytes: not counted yet, the caller estimates */
+    vb_part_fixed_bytes,
     NULL, NULL, NULL, NULL,   /* no tensor parallel yet */
     vb_host_ffn_supported,
     vb_device_lost,

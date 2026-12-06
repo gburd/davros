@@ -29,7 +29,10 @@
 #   - auto on llvmpipe (a GPU much slower than the CPU) serves on the CPU
 #     alone, unless --gpu-layers all is given;
 #   - auto's layer split comes from the placement cache on a second start,
-#     and a probe cut by its time budget is not cached.
+#     and a probe cut by its time budget is not cached;
+#   - with DAVROS_GPU_SPLIT_IQ_MODEL (an IQ2_XS SmolLM2-1.7B), auto on
+#     llvmpipe with 1.4 GB free sizes the GPU part by its Q8_0 copy and
+#     splits by layers (the file alone would fit).
 # Skips (exit 0) when ./davros has no module or device for E2E_DEVICE.
 # E2E_DEVICE=cuda (2026-11-21) runs the same checks on davros-cuda.so,
 # E2E_DEVICE=hip on davros-hip.so (the same sources); the llvmpipe checks
@@ -103,7 +106,7 @@ start_server() {   # extra args...
     timeout 900 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --metrics --no-update-check "$@" \
         > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
-    for _ in $(seq 1 240); do
+    for _ in $(seq 1 "${READY_TRIES:-240}"); do
         curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
         kill -0 "$SERVER_PID" 2>/dev/null || break
         sleep 0.5
@@ -335,18 +338,20 @@ else
 fi
 
 # auto's layer split comes from the placement cache on a second start
-# (2026-12-02): with 200 MB free (DAVROS_TEST_FREE_RAM; a device whose
-# memory is host RAM, or the CPU part's room) the model does not fit whole,
+# (2026-12-02): with 350 MB free (DAVROS_TEST_FREE_RAM; a device whose
+# memory is host RAM, or the CPU part's room) the model does not fit whole
+# (a part's count holds its 100 MB logits readback at 512 rows, so 200 MB
+# fit no layer),
 # auto probes the split and its pipeline once and the next start reuses
 # both. Skipped where the device's memory is its own (the pin does not
 # shrink it, and auto keeps the model whole).
 mkdir -p "$TMP/scache"
-DAVROS_CACHE_DIR="$TMP/scache" DAVROS_TEST_FREE_RAM=200000000 \
+DAVROS_CACHE_DIR="$TMP/scache" DAVROS_TEST_FREE_RAM=350000000 \
     start_server --device "$DEV" --parallel 4 || exit 1
 gl1=$(device)
 stop_server
 if grep -q '^\[placement\] auto: .* split by layers' "$TMP/server.log"; then
-    DAVROS_CACHE_DIR="$TMP/scache" DAVROS_TEST_FREE_RAM=200000000 \
+    DAVROS_CACHE_DIR="$TMP/scache" DAVROS_TEST_FREE_RAM=350000000 \
         start_server --device "$DEV" --parallel 4 || exit 1
     gl2=$(device)
     stop_server
@@ -359,7 +364,7 @@ if grep -q '^\[placement\] auto: .* split by layers' "$TMP/server.log"; then
  $(grep -c 'from the cache' "$TMP/server.log") cache lines"
     fi
 else
-    echo "  (the split cache check skipped: $DEV keeps the model whole with 200 MB of RAM free)"
+    echo "  (the split cache check skipped: $DEV keeps the model whole with 350 MB of RAM free)"
 fi
 # The extra probe rounds' budget: DAVROS_PLACEMENT_BUDGET_S=0 stops after
 # the first rounds whenever one more was wanted; such a decision is not
@@ -441,6 +446,30 @@ if [ -n "$LVP" ]; then
         pass "auto, data left out for RAM: the decision is not cached"
     else
         fail "auto, data left out for RAM: cache holds $(ls "$TMP/cache/placement" 2>/dev/null | wc -l) entries"
+    fi
+    # An IQ model whose file fits and whose GPU copy does not (5-135): the
+    # GPU widens IQ2_XS to Q8_0, so SmolLM2-1.7B IQ2_XS (0.54 GB of file)
+    # takes about 1.9 GB on llvmpipe. With 1.4 GB free, auto splits by
+    # layers instead of making the whole-model part (which the file's share
+    # said fits). 16 rows a step and no extra probe rounds keep auto's
+    # probes short, and the start may take 10 minutes on a loaded host, so
+    # a build that makes the whole-model part fails the check below rather
+    # than the wait.
+    IQ=${DAVROS_GPU_SPLIT_IQ_MODEL:-}
+    if [ -n "$IQ" ] && [ -f "$IQ" ]; then
+        DAVROS_CACHE_DIR="$TMP/iqcache" DAVROS_TEST_FREE_RAM=1400000000 MODEL="$IQ" \
+            DAVROS_PLACEMENT_BUDGET_S=0 READY_TRIES=1200 \
+            start_server --device "vulkan:$LVP" --parallel 4 --parallel-batch 16 || exit 1
+        iq=$(device)
+        stop_server
+        if grep -q 'positions of KV do not fit .*: split by layers' "$TMP/server.log" &&
+           [ "${iq#* }" -lt 24 ]; then
+            pass "auto, an IQ2_XS model whose Q8_0 copy does not fit: split by layers ($iq)"
+        else
+            fail "auto, IQ2_XS in 1.4 GB: $iq, $(grep -m1 '^\[GPU\]' "$TMP/server.log")"
+        fi
+    else
+        echo "  (DAVROS_GPU_SPLIT_IQ_MODEL not set: the IQ fit check skipped)"
     fi
 else
     echo "  (llvmpipe not listed: the slow-GPU checks skipped)"

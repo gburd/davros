@@ -429,6 +429,25 @@ if [ "$DEV" != cpu-isolated ]; then
                 "'$(cat "$TMP/kv-inproc.$k")'"
         fi
     done
+    # The device process counts a part's bytes as its module does in one
+    # process (part_fixed_bytes across the boundary, row 5-135): with 550 MB
+    # of RAM free (DAVROS_TEST_FREE_RAM), a host-memory device's context
+    # comes out the same either way. Sized by the file's share instead, the
+    # isolated part of SmolLM2-135M F16 on a 512-row step (0.27 GB of file,
+    # 0.41 GB counted) gets 4096 positions where the count gives 2048. A
+    # device with its own memory ignores the pin.
+    export DAVROS_TEST_FREE_RAM=550000000
+    kv_run fit-iso
+    ISO=
+    kv_run fit-inproc
+    ISO=--isolate-engine
+    unset DAVROS_TEST_FREE_RAM
+    a=$(cut -d' ' -f1 "$TMP/kv-fit-iso.cfg"); b=$(cut -d' ' -f1 "$TMP/kv-fit-inproc.cfg")
+    if [ -n "$a" ] && [ "$a" = "$b" ]; then
+        pass "fit: 550 MB free, the isolated part's context = in one process ($a)"
+    else
+        fail "fit: 550 MB free, context isolated '$a', in one process '$b'"
+    fi
 fi
 
 # A --device list under isolation: every entry's device opens in the one

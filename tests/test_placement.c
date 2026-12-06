@@ -3,6 +3,7 @@
  * (engine/placement.h, ROADMAP 5.4).
  */
 #include "test_harness.h"
+#include "cli/device_setup.h"
 #include "engine/placement.h"
 #include "engine/placement_cache.h"
 
@@ -885,6 +886,123 @@ static void test_context_72b(void) {
                    "a CPU budget of 9600 positions: 512 each");
 }
 
+/* 5-135: a GPU part's bytes are the backend's own count (part_fixed_bytes)
+ * when it has one; a backend without it is estimated by the file's share,
+ * with an F16 head only on a part that has the last layer and not the
+ * first (the share of a whole model holds its embedding, which stands in
+ * for the head: review w8-place-5, F3). A backend's count takes the room
+ * less a fixed 512 MiB on a device with its own memory, and 85% of it on a
+ * host-memory device or for the estimate (F4). */
+static size_t stub_fixed(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
+                         const DvPartSpec *spec) {
+    (void)d; (void)cfg; (void)w;
+    return (size_t)(spec->l1 - spec->l0) * 1000 + (size_t)spec->max_seq;
+}
+
+static size_t stub_fixed_none(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
+                              const DvPartSpec *spec) {
+    (void)d; (void)cfg; (void)w; (void)spec;
+    return 0;
+}
+
+static int stub_host_mem;
+static size_t stub_free_b;
+static int stub_host_memory(const DvDevice *d) { (void)d; return stub_host_mem; }
+static size_t stub_free(const DvDevice *d) { (void)d; return stub_free_b; }
+
+static void test_part_bytes(void) {
+    enum { L = 24 };
+    Config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.dim = 2560; cfg.hidden_dim = 6912; cfg.n_layers = L; cfg.n_heads = 20;
+    cfg.n_kv_heads = 5; cfg.vocab_size = 128256;
+    TransformerWeights w;
+    memset(&w, 0, sizeof(w));
+    DvBackendOps est;
+    memset(&est, 0, sizeof(est));
+    est.size = sizeof(est);
+    est.name = "estimate";
+    /* Step 1: a backend without a count: the file's share. */
+    const size_t file = 1187801280, head = (size_t)128256 * 2560 * 2;
+    GpuPartSize all = { 0, L, 256, 512, file };
+    TEST_ASSERT_EQ(device_part_bytes(&est, NULL, &cfg, &w, NULL, &all), file / L * L,
+                   "a whole model without a count: the file's share, no head on top");
+    GpuPartSize back = { 12, L, 256, 512, file };
+    TEST_ASSERT_EQ(device_part_bytes(&est, NULL, &cfg, &w, NULL, &back), file / L * 12 + head,
+                   "the last layers without the first: their share and the F16 head");
+    GpuPartSize front = { 0, 12, 256, 512, file };
+    TEST_ASSERT_EQ(device_part_bytes(&est, NULL, &cfg, &w, NULL, &front), file / L * 12,
+                   "the first layers: their share, no head");
+    /* Step 2: a backend's own count, and its estimate when the count fails. */
+    DvBackendOps cnt = est;
+    cnt.name = "counted";
+    cnt.part_fixed_bytes = stub_fixed;
+    TEST_ASSERT_EQ(device_part_bytes(&cnt, NULL, &cfg, &w, NULL, &all), (size_t)L * 1000 + 256,
+                   "a backend's own count when it has one");
+    cnt.part_fixed_bytes = stub_fixed_none;
+    TEST_ASSERT_EQ(device_part_bytes(&cnt, NULL, &cfg, &w, NULL, &back), file / L * 12 + head,
+                   "a count of 0: the estimate");
+    /* Step 3: the room a part may take. */
+    const size_t gb = (size_t)1 << 30, mib = (size_t)1 << 20;
+    TEST_ASSERT_EQ(device_part_room(&est, NULL, 20 * gb), 20 * gb / 100 * 85,
+                   "an estimate keeps 15% spare");
+    cnt.device_host_memory = stub_host_memory;
+    cnt.device_free = stub_free;
+    stub_host_mem = 0;
+    stub_free_b = 20 * gb;
+    TEST_ASSERT_EQ(device_part_room(&cnt, NULL, 20 * gb), 20 * gb - 512 * mib,
+                   "a count on the device's own memory keeps 512 MiB spare");
+    TEST_ASSERT_EQ(device_part_room(&cnt, NULL, 256 * mib), 0, "a room under the reserve: none");
+    stub_free_b = 0;
+    TEST_ASSERT_EQ(device_part_room(&cnt, NULL, 20 * gb), 20 * gb / 100 * 85,
+                   "a device that cannot say what is free keeps 15% spare");
+    stub_free_b = 20 * gb;
+    stub_host_mem = 1;
+    TEST_ASSERT_EQ(device_part_room(&cnt, NULL, 20 * gb), 20 * gb / 100 * 85,
+                   "a count on a host-memory device keeps 15% spare");
+}
+
+/* A count with a Vulkan part's split-K scratch: 136 MB more from 1024
+ * positions (review w8-place-5b, F8), and 1 KB of KV a position. */
+static size_t stub_fixed_split(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
+                               const DvPartSpec *spec) {
+    (void)d; (void)cfg; (void)w;
+    return (size_t)1000000000 + (spec->max_seq >= 1024 ? (size_t)136000000 : 0);
+}
+
+static size_t stub_kv_1k(const DvDevice *d, const Config *cfg, const MoEConfig *mc, int l0,
+                         int l1) {
+    (void)d; (void)cfg; (void)mc; (void)l0; (void)l1;
+    return 1000;
+}
+
+static void test_part_ctx(void) {
+    Config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.n_layers = 24;
+    TransformerWeights w;
+    memset(&w, 0, sizeof(w));
+    DvBackendOps cnt;
+    memset(&cnt, 0, sizeof(cnt));
+    cnt.size = sizeof(cnt);
+    cnt.name = "counted";
+    cnt.part_fixed_bytes = stub_fixed_split;
+    cnt.kv_bytes_per_pos = stub_kv_1k;
+    GpuPartSize ps = { 0, 24, 4096, 512, 0 };
+    /* 1.1 GB: 1.0 GB and the KV of 4096 positions fit only without the
+     * scratch; the count at 4096 (1.14 GB) alone is over. */
+    TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1100000000, 1), 512,
+                   "a part over its room at 4096 positions fits at 512, its count without the "
+                   "scratch");
+    TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1200000000, 1), 4096,
+                   "room for the scratch: the whole 4096");
+    TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1000100000, 1), 0,
+                   "not even 256 positions: refused");
+    ps.max_seq = 100;
+    TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1000100000, 1), 100,
+                   "a context under 256 is its own floor");
+}
+
 static void test_pick_pipeline_n(void) {
     /* k = 2 agrees with placement_pick_pipeline. */
     const double h2[2] = { 0.020, 0.018 }, f2[2] = { 0.022, 0.020 };
@@ -905,6 +1023,8 @@ static void test_pick_pipeline_n(void) {
 }
 
 int main(void) {
+    RUN_TEST(test_part_bytes);
+    RUN_TEST(test_part_ctx);
     RUN_TEST(test_split_n);
     RUN_TEST(test_context_72b);
     RUN_TEST(test_pick_pipeline_n);

@@ -80,6 +80,44 @@ static int device_index(const DvBackendOps *ops, const char *device, int index) 
 /* The model's bytes: a .gguf's size, or a Hugging Face directory's shards. */
 static size_t file_bytes(const char *path) { return src_path_bytes(path); }
 
+/* The backend's own count where it has one (part_fixed_bytes: every
+ * buffer the part would make but its KV, the weights as the device
+ * stores them and its scratch for max_seq positions and `rows` rows a
+ * step; Vulkan and CUDA). A backend without it (or whose count fails) is
+ * estimated by the file's share of the layers, plus an F16 classifier on
+ * a part that has the last layer but not the first (the file's share
+ * holds the embedding, which stands in for the head only on a part with
+ * every layer). Review w8-cpuk-4 F3: the share is 2.5 to 4.8 times low
+ * for an IQ or low K-quant model that a GPU holds as Q8_0, so every GPU
+ * module counts its own parts. */
+size_t device_part_bytes(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
+                         const TransformerWeights *w, const MoEConfig *mc, const GpuPartSize *ps) {
+    const int n = cfg->n_layers;
+    if (dv_op_has(ops, part_fixed_bytes)) {
+        DvPartSpec s = { ps->l0, ps->l1, 1, ps->max_seq, ps->rows, mc, NULL };
+        size_t b = ops->part_fixed_bytes(gd, cfg, w, &s);
+        if (b > 0) return b;
+    }
+    size_t total = ps->file / (size_t)n * (size_t)(ps->l1 - ps->l0);
+    if (ps->l1 == n && ps->l0 > 0) total += (size_t)cfg->vocab_size * (size_t)cfg->dim * 2;
+    return total;
+}
+
+/* What placement keeps spare on the device beside a part it sizes by the
+ * backend's count (part_fixed_bytes), on a device with its own memory:
+ * the runtime's allocations after open (CUDA graphs, cuBLAS, the Vulkan
+ * driver's) and other processes' growth (2026-11-29). A fixed amount, not
+ * a share: 15% of a 22.5 GB L4 halved Qwen3-30B-A3B's context (review
+ * w8-place-5, F4). */
+#define DEVICE_PART_RESERVE ((size_t)512 << 20)
+
+size_t device_part_room(const DvBackendOps *ops, DvDevice *d, size_t room) {
+    if (dv_op_has(ops, part_fixed_bytes) && !dv_device_host_memory(ops, d) &&
+        dv_device_free(ops, d) > 0)
+        return room > DEVICE_PART_RESERVE ? room - DEVICE_PART_RESERVE : 0;
+    return room / 100 * 85;
+}
+
 /* The memory a part on (ops, d) may take, before the 85% placement keeps
  * spare: the device's free bytes now (device_free) when it can say, else
  * its size; and for a device whose memory is the host's RAM (an integrated
@@ -108,16 +146,23 @@ static long long free_ram(void) {
     return fake && *fake ? atoll(fake) : tn_get_free_ram();
 }
 
-/* Halves the context until the accelerator part's KV (per_pos bytes per
- * position per slot, as the backend reports it) and its share of the
- * weights fit in 85% of the device's room (device_room); 0 when not even
- * 256 positions a request fit (placement_fit_positions), so the mode is
- * refused before part_create allocates past the heap. shortcut: the
- * weights are estimated by the model file's size times the part's share of
- * the layers (the GPU keeps Q8_0/F16 as stored), plus the whole classifier
- * when the part does not hold every layer. */
-static int fit_context(size_t dev, size_t weights, size_t per_pos, int slots, int ctx_len) {
-    return placement_fit_positions((double)dev * 0.85, (double)weights, (double)per_pos, slots, ctx_len, 256);
+int device_part_ctx(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
+                    const TransformerWeights *w, const MoEConfig *mc, const GpuPartSize *ps,
+                    size_t room, int slots) {
+    const size_t per_pos = ops->kv_bytes_per_pos(gd, cfg, mc, ps->l0, ps->l1);
+    const int floor = ps->max_seq < 256 ? ps->max_seq : 256;
+    GpuPartSize at = *ps;
+    /* Each context is counted as the part would be made at it: a Vulkan
+     * part's split-K scratch exists only from 1024 positions (review
+     * w8-place-5b, F8), so a count at the asked context can refuse a part
+     * that fits at a shorter one. */
+    for (;;) {
+        const size_t fixed = device_part_bytes(ops, gd, cfg, w, mc, &at);
+        const double need = (double)fixed + (double)slots * at.max_seq * (double)per_pos;
+        if (need <= (double)room) return at.max_seq;
+        if (at.max_seq <= floor) return 0;
+        at.max_seq = at.max_seq / 2 > floor ? at.max_seq / 2 : floor;
+    }
 }
 
 /* The context per slot that keeps the CPU part's KV (layers [0, cpu_layers)
@@ -422,6 +467,7 @@ typedef struct {
     int auto_fit;              /* auto, the model fits the GPU: the GPU, the CPU or both (plan_fit) */
     int auto_pipe;             /* auto split: keep the pipeline only if it pays */
     const MoEConfig *mc;       /* the model's, for every DvPartSpec */
+    const TransformerWeights *w;   /* the model's, for device_part_bytes */
     /* auto's split from the placement cache: the cached pipeline request
      * count (0 never), or -1 when the split was probed (split_key: where
      * to save it, 0 none). */
@@ -833,16 +879,19 @@ static int plan_split(PartPlan *pp, const DvBackendOps *cpu, const Config *cfg,
 }
 
 /* The most layers (counting from the last) whose weights and the KV of
- * `slots` x ctx_len positions fit the GPU, with the classifier on it
- * (device_setup's estimate). */
+ * `slots` x ps->max_seq positions fit the GPU, with the classifier on it
+ * (device_part_bytes; ps's layers are ignored). */
 static int gpu_layers_fit(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
-                          const MoEConfig *mc, size_t file, int slots, int ctx_len) {
-    size_t dev = device_room(ops, gd), room = dev * 85 / 100;
+                          const TransformerWeights *w, const MoEConfig *mc, GpuPartSize ps,
+                          int slots) {
+    size_t room = device_part_room(ops, gd, device_room(ops, gd));
     int n = cfg->n_layers;
     for (int g = n; g > 0; g--) {
-        size_t weights = file / (size_t)n * (size_t)g;
-        if (g < n) weights += (size_t)cfg->vocab_size * (size_t)cfg->dim * 2;
-        size_t kv = (size_t)slots * (size_t)ctx_len * ops->kv_bytes_per_pos(gd, cfg, mc, n - g, n);
+        ps.l0 = n - g;
+        ps.l1 = n;
+        size_t weights = device_part_bytes(ops, gd, cfg, w, mc, &ps);
+        size_t kv = (size_t)slots * (size_t)ps.max_seq *
+                    ops->kv_bytes_per_pos(gd, cfg, mc, n - g, n);
         if (weights + kv <= room) return g;
     }
     return 0;
@@ -865,17 +914,17 @@ static const char *choose_mode(const DeviceSetupOptions *o, const Config *cfg, i
     if (p && strcmp(p, "single") == 0) return "single";
     if (p && strcmp(p, "layers") == 0) return pp->gl < n ? "layers" : "single";
     if (pp->gl < n) return "layers";            /* auto with an explicit --gpu-layers split */
-    size_t file = file_bytes(o->model_path);
+    GpuPartSize ps = { 0, n, max_seq < 256 ? max_seq : 256, o->rows, file_bytes(o->model_path) };
     /* An explicit --gpu-layers all (or n or more) keeps the whole model
      * on the GPU (plan_fit may still add the CPU's own copy); only an
      * unset one lets auto split it. */
     if (o->gpu_layers != GPU_LAYERS_UNSET ||
-        gpu_layers_fit(pp->ops, pp->gd, cfg, pp->mc, file, o->slots, max_seq < 256 ? max_seq : 256) >= n) {
+        gpu_layers_fit(pp->ops, pp->gd, cfg, pp->w, pp->mc, ps, o->slots) >= n) {
         pp->auto_fit = 1;
         return "single";
     }
-    int ctx_need = max_seq < 1024 ? max_seq : 1024;
-    pp->gl = gpu_layers_fit(pp->ops, pp->gd, cfg, pp->mc, file, o->slots, ctx_need);
+    ps.max_seq = max_seq < 1024 ? max_seq : 1024;
+    pp->gl = gpu_layers_fit(pp->ops, pp->gd, cfg, pp->w, pp->mc, ps, o->slots);
     printf("[placement] auto: the model and %d x 256 positions of KV do not fit %s (%.1f GB free): split "
            "by layers\n", o->slots, pp->ops->device_name(pp->gd),
            (double)device_room(pp->ops, pp->gd) / 1e9);
@@ -899,19 +948,15 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     /* Step 1: one context per slot for both parts. */
     int ctx_len = max_seq;
     {
-        size_t dev = device_room(ops, gd);
-        size_t weights = file_bytes(o->model_path) / (size_t)n_layers * (size_t)gl;
-        /* The part with the last layer holds the whole classifier (F16, or
-         * Q8_0 at about half that), which the layer share covers only when
-         * gl is close to n_layers: a 150k vocabulary is 15% of a 1.5B file. */
-        if (gl < n_layers) weights += (size_t)cfg->vocab_size * (size_t)cfg->dim * 2;
-        size_t per_pos = ops->kv_bytes_per_pos(gd, cfg, mc, n_layers - gl, n_layers);
-        ctx_len = fit_context(dev, weights, per_pos, o->slots, max_seq);
+        size_t dev = device_room(ops, gd), room = device_part_room(ops, gd, dev);
+        const GpuPartSize ps = { n_layers - gl, n_layers, max_seq, o->rows,
+                                 file_bytes(o->model_path) };
+        ctx_len = device_part_ctx(ops, gd, cfg, w, mc, &ps, room, o->slots);
         if (ctx_len == 0) {
             fprintf(stderr, "Error: --device %s (%s): %d layer%s and the KV of %d request%s of 256 "
                     "positions need more than the %.2f GB the device has free; use a smaller "
                     "--gpu-layers or --parallel\n", o->device, ops->device_name(gd), gl, gl == 1 ? "" : "s",
-                    o->slots, o->slots == 1 ? "" : "s", (double)dev * 0.85 / 1e9);
+                    o->slots, o->slots == 1 ? "" : "s", (double)room / 1e9);
             if (cd) cpu->close(cd);
             ops->close(gd);
             return -1;
@@ -1892,10 +1937,10 @@ static int moe_split_wanted(const DvBackendOps *ops, DvDevice *gd, const Config 
     /* auto: the split when the model with 256 positions per request of KV
      * does not fit whole (as choose_mode's test), or when the device runs
      * no experts at all. */
-    double file = (double)file_bytes(o->model_path);
-    int ctx256 = max_seq < 256 ? max_seq : 256;
+    const GpuPartSize ps = { 0, cfg->n_layers, max_seq < 256 ? max_seq : 256, o->rows,
+                             file_bytes(o->model_path) };
     if (!ops->supported(gd, cfg, w, mc) &&
-        gpu_layers_fit(ops, gd, cfg, mc, (size_t)file, o->slots, ctx256) >= cfg->n_layers)
+        gpu_layers_fit(ops, gd, cfg, w, mc, ps, o->slots) >= cfg->n_layers)
         return 0;
     /* A device that runs experts: moe_split_setup fits the count (-1). */
     *cpu = ops->supported(gd, cfg, w, mc) ? CPU_MOE_ALL : -1;
@@ -2067,7 +2112,7 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
     /* Step 1: open the GPU and check it can run the model; choose the mode
      * (auto may shrink gl to what fits); open the CPU when a mode needs it. */
     const DvBackendOps *cpu = dv_backend_cpu();
-    PartPlan pp = { ops, NULL, NULL, gl, 0, 0, 0, mc, -1, 0 };
+    PartPlan pp = { ops, NULL, NULL, gl, 0, 0, 0, mc, w, -1, 0 };
     pp.gd = open_checked(ops, index, cfg, w, mc, o->device);
     if (!pp.gd) return -1;
     const char *mode = choose_mode(o, cfg, max_seq, &pp);

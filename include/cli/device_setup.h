@@ -91,11 +91,43 @@ int device_fit_budget(const char *device, const Config *cfg, const MoEConfig *mc
                       int ctx, int rows, int gpu_layers, uint64_t budget[2], int *n_dev,
                       int *gpu_from);
 
-/* The bytes a part on (ops, d) may take before placement's 85% margin:
+/* The bytes a part on (ops, d) may take before its margin (device_part_room):
  * the device's free bytes (its size when it cannot say), and no more than
  * the RAM the process may still take for a device whose memory is host
  * RAM (an integrated GPU). Shared by device_setup and device_setup_multi. */
 size_t device_room(const DvBackendOps *ops, DvDevice *d);
+
+/* A GPU part to size (device_part_bytes): layers [l0, l1), its context and
+ * rows a step, and the model file's bytes (the estimate without a count). */
+typedef struct {
+    int    l0, l1;
+    int    max_seq, rows;
+    size_t file;
+} GpuPartSize;
+
+/* What a part on (ops, gd) holds besides its KV: the backend's count
+ * (part_fixed_bytes: the weights as the device stores them and its
+ * scratch) where it has one, else the file's share of the layers and an
+ * F16 classifier. Shared by device_setup and device_setup_multi. */
+size_t device_part_bytes(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
+                         const TransformerWeights *w, const MoEConfig *mc, const GpuPartSize *ps);
+
+/* The bytes of room (device_room's) a part and its KV may take on (ops,
+ * d): room less a fixed 512 MiB where the backend counts its parts
+ * (part_fixed_bytes) and the device has its own memory and says how much
+ * is free, else 85% of it, the margin an estimate, a host-memory device
+ * or a device's whole size needs. */
+size_t device_part_room(const DvBackendOps *ops, DvDevice *d, size_t room);
+
+/* The positions per request a part of ps's layers holds on (ops, gd) for
+ * `slots` requests: ps->max_seq, halved until the part (device_part_bytes
+ * at that context) and the KV of slots requests fit room, but not below
+ * min(256, ps->max_seq); 0 when not even that fits, and the part is
+ * refused before part_create allocates past the heap. Each step counts
+ * the part at its own context, as a backend's scratch can depend on it. */
+int device_part_ctx(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
+                    const TransformerWeights *w, const MoEConfig *mc, const GpuPartSize *ps,
+                    size_t room, int slots);
 
 /* --isolate-engine: starts the device process with module `name` ("vulkan",
  * "cuda", "hip"; "cpu-isolated" for tests) and returns its proxy ops, or
