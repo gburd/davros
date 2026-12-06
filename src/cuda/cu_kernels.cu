@@ -994,14 +994,20 @@ __global__ void kv_store_kernel(const float *k, const float *v, __half *kc, __ha
 }
 
 /* One block of 32 elements of x as 8-bit codes at q and their F16 scale at
- * *sc: amax / 127, codes x / scale rounded half to even and clamped to
- * +-127 (the Vulkan module's kv_store.comp, so both devices hold the same
- * codes). A lane per element; the warp finds the block's amax. */
+ * *sc: amax / 127, raised to F16's smallest normal 2^-14 where it is below,
+ * codes x / scale rounded half to even and clamped to +-127 (the Vulkan
+ * module's kv_store.comp, so both devices hold the same codes; Mesa ANV
+ * stores F16 subnormals as 0). A lane per element; the warp finds the
+ * block's amax. */
 static __device__ __forceinline__ void q8_block(const float *x, int8_t *q, __half *sc, int lane) {
+    const float min_scale = 6.103515625e-05f;   /* 2^-14 */
     float a = x[lane], amax = warp_max(fabsf(a));
     float id = amax > 0.0f ? 127.0f / amax : 0.0f;
+    if (amax > 0.0f && amax < 127.0f * min_scale) id = 1.0f / min_scale;
     q[lane] = (int8_t)fminf(fmaxf(rintf(a * id), -127.0f), 127.0f);
-    if (lane == 0) *sc = __float2half_rn(fminf(amax / 127.0f, 65504.0f));
+    if (lane == 0)
+        *sc = __float2half_rn(amax > 0.0f && amax < 127.0f * min_scale
+                                  ? min_scale : fminf(amax / 127.0f, 65504.0f));
 }
 
 /* The 8-bit cache: a warp per 32-element block of a (row, KV head),

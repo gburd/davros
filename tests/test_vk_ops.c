@@ -27,6 +27,7 @@
  * at widths with and without Paley's factor.
  */
 #include "test_harness.h"
+#include "core/f16.h"
 #include "core/gguf_quant.h"
 #include "gpu/vk.h"
 #include "gpu/vk_model.h"
@@ -851,6 +852,222 @@ static void test_matmul_q8_cm(VkCtx *vk, VkPipe *pq) {
     for (int i = 0; i < 2; i++) test_matmul_q8_cm_shape(vk, pq, shapes[i]);
     test_matmul_kq_cm(vk, pq);
 }
+
+typedef struct { uint64_t k, v, kc, vc, pos, slot; uint32_t rows, nk, hd, max_seq, layer, n_layers;
+                 uint64_t kcs, vcs; } PKv;
+typedef struct { uint64_t q, kc, vc, pos, slot, out; uint32_t rows, nq, nk, hd, max_seq, layer,
+                 n_layers; float scale; uint32_t chunk, n_split; uint64_t part, map; uint64_t kcs,
+                 vcs; uint32_t window, pad_; } PAttn;
+
+/* attn.comp (one head a workgroup) and attn_gqa.comp over the 8-bit cache kv_store wrote (pk's
+ * buffers; codes and sc its host copies): one query row of 4 query heads (2 a KV head) at
+ * position p1 of the same slot and layer, whose positions 0..p1 hold every element, against an
+ * f64 attention over the dequantized codes. Positions kv_store did not write are filled first,
+ * through the same pipeline. */
+static void kv_q8_attend(VkCtx *vk, const PKv *pk, VkBuf *const cache[4], int p1) {
+    enum { NQ = 4 };
+    const int nk = (int)pk->nk, hd = (int)pk->hd, ms = (int)pk->max_seq, np = p1 + 1, nb = hd / 32;
+    const size_t elems = (size_t)2 * pk->n_layers * nk * ms * hd, row = (size_t)np * nk * hd;
+    const uint32_t kspec[3] = { 64, 2, (uint32_t)hd }, aspec[3] = { 128, 2, (uint32_t)hd };
+    const uint32_t gspec[4] = { 128, NQ / 2, 2, (uint32_t)hd };
+    VkPipe *ps = vk_pipe_new(vk, VKS_KV_STORE, VKS_KV_STORE_LEN, sizeof(PKv), kspec, 3);
+    VkPipe *pa = vk_pipe_new(vk, VKS_ATTN, VKS_ATTN_LEN, sizeof(PAttn), aspec, 3);
+    VkPipe *pg = vk_pipe_new(vk, VKS_ATTN_GQA, VKS_ATTN_GQA_LEN, sizeof(PAttn), gspec, 4);
+    TEST_ASSERT(ps && pa && pg, "kv_store and attention pipelines (8-bit KV)");
+    float *kx = (float *)malloc(row * 4), *vx = (float *)malloc(row * 4);
+    float q[NQ * 128], o[2][NQ * 128];
+    int pos[16], sl[16];
+    for (size_t i = 0; i < row; i++) {
+        const int b = (int)(i % (size_t)hd) / 32;
+        const float r = b == 1 ? 1e-4f : b == 2 ? 30.0f : 1.0f;
+        kx[i] = frand() * r; vx[i] = frand() * r;
+    }
+    for (int i = 0; i < NQ * hd; i++) q[i] = frand() * 0.2f;
+    for (int i = 0; i < np; i++) { pos[i] = i; sl[i] = 1; }
+    VkBuf *bk = vk_buf_new(vk, row * 4, 0), *bv = vk_buf_new(vk, row * 4, 0);
+    VkBuf *bp = vk_buf_new(vk, sizeof(pos), 0), *bs = vk_buf_new(vk, sizeof(sl), 0);
+    VkBuf *bq = vk_buf_new(vk, sizeof(q), 0), *bo = vk_buf_new(vk, sizeof(o[0]), 0);
+    vk_upload(vk, bk, 0, kx, row * 4);
+    vk_upload(vk, bv, 0, vx, row * 4);
+    vk_upload(vk, bp, 0, pos, sizeof(pos));
+    vk_upload(vk, bs, 0, sl, sizeof(sl));
+    vk_upload(vk, bq, 0, q, sizeof(q));
+    /* Positions 0..p1 of slot 1, layer pk->layer, through kv_store; then one query row at p1
+     * (pos[p1], slot 1) through each attention kernel. */
+    PKv w = *pk;
+    w.k = vk_buf_addr(bk); w.v = vk_buf_addr(bv); w.pos = vk_buf_addr(bp); w.slot = vk_buf_addr(bs);
+    w.rows = (uint32_t)np;
+    const float scale = 1.0f / sqrtf((float)hd);
+    PAttn a = { vk_buf_addr(bq), pk->kc, pk->vc, vk_buf_addr(bp) + (uint64_t)p1 * 4,
+                vk_buf_addr(bs), vk_buf_addr(bo), 1, NQ, (uint32_t)nk, (uint32_t)hd,
+                (uint32_t)ms, pk->layer, pk->n_layers, scale, 0, 0, 0, 0, pk->kcs, pk->vcs, 0, 0 };
+    for (int k = 0; ps && pa && pg && k < 2; k++) {
+        vk_begin(vk);
+        if (k == 0) {
+            vk_dispatch(vk, ps, &w, (uint32_t)np, 1, 1);
+            vk_barrier(vk);
+            vk_dispatch(vk, pa, &a, 1, NQ, 1);
+        } else {
+            vk_dispatch(vk, pg, &a, 1, (uint32_t)nk, 1);
+        }
+        vk_submit_wait(vk);
+        vk_download(vk, bo, 0, o[k], sizeof(o[0]));
+    }
+    /* The reference: the device's codes and scales, dequantized in common.glsl's layout, under
+     * an f64 softmax. */
+    signed char *kc = (signed char *)malloc(elems), *vc = (signed char *)malloc(elems);
+    uint16_t *ks = (uint16_t *)malloc(elems / 16), *vs = (uint16_t *)malloc(elems / 16);
+    double worst[2] = { 0, 0 };
+    if (kc && vc && ks && vs && vk_download(vk, cache[0], 0, kc, elems) == 0 &&
+        vk_download(vk, cache[1], 0, vc, elems) == 0 &&
+        vk_download(vk, cache[2], 0, ks, elems / 16) == 0 &&
+        vk_download(vk, cache[3], 0, vs, elems / 16) == 0) {
+        for (int qh = 0; qh < NQ; qh++) {
+            const int h = qh / (NQ / nk);
+            const size_t head = ((size_t)1 * pk->n_layers * nk + (size_t)pk->layer * nk + h) *
+                                (size_t)ms * hd;
+            double sc[16], mx = -1e300, den = 0, out[128] = { 0 };
+            for (int t = 0; t < np; t++) {
+                double d = 0;
+                for (int e = 0; e < hd; e++) {
+                    const size_t ci = head + ((size_t)(e / 4) * ms + t) * 4 + e % 4;
+                    const size_t si = head / 32 + (size_t)(e / 32) * ms + t;
+                    d += (double)q[qh * hd + e] * kc[ci] * tn_f16_to_f32(ks[si]);
+                }
+                sc[t] = d * scale;
+                if (sc[t] > mx) mx = sc[t];
+            }
+            for (int t = 0; t < np; t++) {
+                const double wt = exp(sc[t] - mx);
+                den += wt;
+                for (int e = 0; e < hd; e++) {
+                    const size_t ci = head + (size_t)t * hd + e;
+                    const size_t si = head / 32 + (size_t)t * nb + e / 32;
+                    out[e] += wt * vc[ci] * tn_f16_to_f32(vs[si]);
+                }
+            }
+            for (int k = 0; k < 2; k++) {
+                double e2 = 0, n2 = 0;
+                for (int e = 0; e < hd; e++) {
+                    const double r = out[e] / den;
+                    e2 += (o[k][qh * hd + e] - r) * (o[k][qh * hd + e] - r);
+                    n2 += r * r;
+                }
+                if (sqrt(e2 / n2) > worst[k]) worst[k] = sqrt(e2 / n2);
+            }
+        }
+    }
+    char what[160];
+    for (int k = 0; k < 2; k++) {
+        snprintf(what, sizeof(what), "%s over the 8-bit cache: the attention of its dequantized "
+                 "codes (worst head rel L2 %.1e)", k ? "attn_gqa" : "attn", worst[k]);
+        TEST_ASSERT(worst[k] < 1e-5, what);
+    }
+    printf("  8-bit KV attention, head width %d: attn %.1e, attn_gqa %.1e\n", hd, worst[0],
+           worst[1]);
+    free(kx); free(vx); free(kc); free(vc); free(ks); free(vs);
+    VkBuf *bb[] = { bk, bv, bp, bs, bq, bo };
+    for (size_t i = 0; i < sizeof(bb) / sizeof(bb[0]); i++) vk_buf_free(vk, bb[i]);
+    vk_pipe_free(vk, ps); vk_pipe_free(vk, pa); vk_pipe_free(vk, pg);
+}
+
+/* kv_store.comp into the 8-bit KV cache (row 5-144): two steps' K and V rows (2 KV heads of
+ * head width 128 at layer 1 of 2, slot 1, positions 3 and 6), each head row's 32-element blocks
+ * of very different ranges (a block of values near 1e-4, whose amax / 127 is below f16's
+ * normal range, beside blocks near 1 and 30). Read back in the layout common.glsl documents,
+ * every block's codes and scale must be that block's own quantization (scale amax / 127 as f16,
+ * raised to 2^-14 where it is below: Mesa ANV stores f16 subnormals as 0; codes round-to-even
+ * of x / scale): the codes exactly, the dequantized block within half a code of its own
+ * scale. */
+static void test_kv_q8(VkCtx *vk, const int HD) {
+    enum { NK = 2, MAXHD = 128, MS = 8, NL = 2, LAYER = 1, SLOT = 1, ROWS = 2 };
+    const int NB = HD / 32;
+    static const float range[MAXHD / 32] = { 1.0f, 1e-4f, 30.0f, 0.25f };
+    const uint32_t spec[3] = { 64, 2, (uint32_t)HD };   /* LOCAL, KVT = KV_Q8, HD */
+    VkPipe *pk = vk_pipe_new(vk, VKS_KV_STORE, VKS_KV_STORE_LEN, sizeof(PKv), spec, 3);
+    TEST_ASSERT(pk != NULL, "kv_store pipeline (8-bit KV)");
+    if (!pk) return;
+    const size_t elems = (size_t)2 * NL * NK * MS * HD;   /* 2 slots */
+    float x[2][ROWS * NK * MAXHD];
+    for (int kv = 0; kv < 2; kv++)
+        for (int i = 0; i < ROWS * NK * HD; i++) x[kv][i] = frand() * range[(i % HD) / 32];
+    const int pos[ROWS] = { 3, 6 }, slot[ROWS] = { SLOT, SLOT };
+    VkBuf *bk = vk_buf_new(vk, sizeof(x[0]), 0), *bv = vk_buf_new(vk, sizeof(x[1]), 0);
+    VkBuf *bkc = vk_buf_new(vk, elems, 0), *bvc = vk_buf_new(vk, elems, 0);
+    VkBuf *bks = vk_buf_new(vk, elems / 16, 0), *bvs = vk_buf_new(vk, elems / 16, 0);
+    VkBuf *bp = vk_buf_new(vk, sizeof(pos), 0), *bs = vk_buf_new(vk, sizeof(slot), 0);
+    vk_upload(vk, bk, 0, x[0], sizeof(x[0]));
+    vk_upload(vk, bv, 0, x[1], sizeof(x[1]));
+    vk_upload(vk, bp, 0, pos, sizeof(pos));
+    vk_upload(vk, bs, 0, slot, sizeof(slot));
+    PKv p = { vk_buf_addr(bk), vk_buf_addr(bv), vk_buf_addr(bkc), vk_buf_addr(bvc), vk_buf_addr(bp),
+              vk_buf_addr(bs), ROWS, NK, HD, MS, LAYER, NL, vk_buf_addr(bks), vk_buf_addr(bvs) };
+    vk_begin(vk);
+    vk_dispatch(vk, pk, &p, ROWS, 1, 1);
+    vk_submit_wait(vk);
+    signed char *codes[2] = { (signed char *)malloc(elems), (signed char *)malloc(elems) };
+    uint16_t *sc[2] = { (uint16_t *)malloc(elems / 16), (uint16_t *)malloc(elems / 16) };
+    vk_download(vk, bkc, 0, codes[0], elems);
+    vk_download(vk, bvc, 0, codes[1], elems);
+    vk_download(vk, bks, 0, sc[0], elems / 16);
+    vk_download(vk, bvs, 0, sc[1], elems / 16);
+    /* common.glsl: per (slot, layer, KV head), K codes [hd / 4][pos] groups of four and K scales
+     * [hd / 32][pos]; V codes [pos][hd / 4] groups of four and V scales [pos][hd / 32]. */
+    int bad_codes = 0, bad_scale = 0;
+    double bad_s = 0, bad_t = 0;   /* the first scale that differs: stored, wanted */
+    double worst = 0;
+    for (int kv = 0; kv < 2; kv++)
+        for (int r = 0; r < ROWS; r++)
+            for (int h = 0; h < NK; h++)
+                for (int b = 0; b < NB; b++) {
+                    const size_t head = ((size_t)SLOT * NL * NK + (size_t)LAYER * NK + h) * MS * HD;
+                    const size_t si = head / 32 + (kv == 0 ? (size_t)b * MS + pos[r]
+                                                           : (size_t)pos[r] * NB + b);
+                    const float *xb = &x[kv][(r * NK + h) * HD + b * 32];
+                    float am = 0;
+                    for (int i = 0; i < 32; i++) am = fmaxf(am, fabsf(xb[i]));
+                    /* amax / 127 rounded to f16, raised to f16's smallest normal 2^-14
+                     * where it is below (kv_store.comp's quant32), so no device's f16
+                     * store can flush it. */
+                    const double t = am > 0 && am < 127.0 * 0x1p-14 ? 0x1p-14 : am / 127.0;
+                    const float s = tn_f16_to_f32(sc[kv][si]);
+                    const double ulp = ldexp(1.0, ilogb(t) - 10);
+                    if (!(fabs(s - t) <= 0.5 * ulp) && !bad_scale++) { bad_s = s; bad_t = t; }
+                    for (int i = 0; i < 32; i++) {
+                        const int d = b * 32 + i;
+                        const size_t ci =
+                            head + (kv == 0 ? ((size_t)(d / 4) * MS + pos[r]) * 4 + d % 4
+                                            : (size_t)pos[r] * HD + d);
+                        /* Round to nearest, ties to even, of x / t in f64. */
+                        const int want = (int)nearbyint((double)xb[i] / t);
+                        bad_codes += codes[kv][ci] != want;
+                        /* Half a code, plus what the f16 rounding of the scale moves a code
+                         * of at most 127 by. */
+                        const double e = fabs((double)codes[kv][ci] * s - xb[i]) /
+                                         (0.5 * s + 127.0 * fabs((double)s - t));
+                        if (e > worst) worst = e;
+                    }
+                }
+    char what[160];
+    snprintf(what, sizeof(what), "kv_store 8-bit: every block's codes are its own quantization "
+             "(%d of %d differ)", bad_codes, 2 * ROWS * NK * HD);
+    TEST_ASSERT(bad_codes == 0, what);
+    snprintf(what, sizeof(what), "kv_store 8-bit: every block's scale is its amax / 127 as f16, "
+             "at least 2^-14 (%d of %d differ; first %.4g for %.4g)", bad_scale,
+             2 * ROWS * NK * NB, bad_s, bad_t);
+    TEST_ASSERT(bad_scale == 0, what);
+    snprintf(what, sizeof(what), "kv_store 8-bit: dequantized within half a code and the scale's "
+             "rounding (worst %.3f of the bound)", worst);
+    TEST_ASSERT(worst <= 1.0 + 1e-6, what);
+    printf("  kv_store 8-bit: codes %d of %d differ, scales %d of %d, worst %.3f of the bound\n",
+           bad_codes, 2 * ROWS * NK * HD, bad_scale, 2 * ROWS * NK * NB, worst);
+    VkBuf *const cache[4] = { bkc, bvc, bks, bvs };
+    kv_q8_attend(vk, &p, cache, pos[ROWS - 1]);
+    for (int kv = 0; kv < 2; kv++) { free(codes[kv]); free(sc[kv]); }
+    VkBuf *bufs[] = { bk, bv, bkc, bvc, bks, bvs, bp, bs };
+    for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++) vk_buf_free(vk, bufs[i]);
+    vk_pipe_free(vk, pk);
+}
 typedef struct { uint64_t x, out, signs, bt; uint32_t n, a, p, pad; float norm; } PTrRht;
 typedef struct { uint64_t codes, x, out, scales, rowmap, table; uint32_t n, d, rows, k, grows, accumulate; } PTrMv;
 typedef struct { uint64_t codes, out, scales, rowmap, table; uint32_t n, k, grows, f32; } PTrDq;
@@ -1186,6 +1403,8 @@ int main(void) {
     }
     test_trellis(vk);
     test_head_copy(vk, pv, rpw);
+    test_kv_q8(vk, 128);
+    test_kv_q8(vk, 64);
     VkPipe *const tp4[4] = { pv, pm, pc, ps };
     test_tern(vk, tp4);
     test_moe_mv(vk);

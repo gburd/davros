@@ -17,11 +17,16 @@ layout(push_constant, scalar) uniform P {
 } p;
 
 // Block blk (32 elements) of src as codes and scale: words w[8] of four
-// codes each, scale returned.
+// codes each, scale returned. A scale below f16's smallest normal (amax
+// under 127 x 2^-14) is raised to it, with the codes taken against it: Mesa
+// ANV stores an f16 subnormal as 0 (the shaders ask for no denorm mode), and
+// a 0 scale would read the whole block back as zeros.
 float quant32(F32Buf src, uint at, out uint w[8]) {
+    const float MIN_SCALE = 6.103515625e-05;   // 2^-14
     float amax = 0.0;
     for (uint i = 0; i < 32u; i++) amax = max(amax, abs(src.v[at + i]));
     float id = amax > 0.0 ? 127.0 / amax : 0.0;
+    if (amax > 0.0 && amax < 127.0 * MIN_SCALE) id = 1.0 / MIN_SCALE;
     for (uint g = 0; g < 8u; g++) {
         ivec4 q = clamp(ivec4(roundEven(vec4(src.v[at + 4u * g], src.v[at + 4u * g + 1u],
                                              src.v[at + 4u * g + 2u], src.v[at + 4u * g + 3u])
@@ -30,7 +35,7 @@ float quant32(F32Buf src, uint at, out uint w[8]) {
         w[g] = uint(q.x & 0xff) | (uint(q.y & 0xff) << 8) | (uint(q.z & 0xff) << 16) |
                (uint(q.w & 0xff) << 24);
     }
-    return amax / 127.0;
+    return amax > 0.0 && amax < 127.0 * MIN_SCALE ? MIN_SCALE : amax / 127.0;
 }
 
 void main() {
