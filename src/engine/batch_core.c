@@ -153,6 +153,9 @@ typedef struct {
     int        spec_n;                     /* this step's drafting jobs: the policy's bucket */
 } Group;
 
+/* A block-cache sequence handed to a BatchCoreKvFn (batch_core_each_cached). */
+typedef struct { BatchCore *bc; BatchCoreKvFn fn; void *ud; } EachCached;
+
 struct BatchCore {
     const Config *cfg;
     const TransformerWeights *w;
@@ -249,6 +252,18 @@ struct BatchCore {
      * rows planned and accepted, for /metrics. */
     int    spec_ok;
     atomic_llong spec_proposed, spec_accepted;
+    /* Demote ahead (row 3-62): the next sequence the block cache will
+     * evict is copied to the disk store a piece a step, before its blocks
+     * are needed (demote_step). put NULL: none under way. */
+    struct {
+        KvStore    *store;
+        KvDiskCkpt *put;
+        int        *table, *gen, *tokens;   /* [n_blocks], [n_blocks], [n_blocks][bs] */
+        int         n, at;                  /* the chain's blocks; positions gathered */
+        KvKey       key;
+        double      pos_s;                  /* seconds a position, measured (0: none yet) */
+        atomic_llong done, abandoned, wasted;   /* wasted: the pool's demote_wasted */
+    } dm;
     /* A failed step's part reported its device lost (DvBackendOps.
      * device_lost): sticky, read by the engine (batch_core_device_lost). */
     atomic_int device_lost;
@@ -2304,6 +2319,9 @@ static void rebalance(BatchCore *bc, int gi) {
  * Returns 1 when group gi has active jobs to step. With two groups, a job
  * that finished in the other group is finished at that group's boundary:
  * its slot's session may still be mid-step. */
+static void demote_step(BatchCore *bc);
+static void demote_cancel(BatchCore *bc);
+
 static int boundary(BatchCore *bc, int gi) {
     if (bc->grp[gi].failed) {
         consume(bc, &bc->grp[gi], TN_ERR_UNSUPPORTED, NULL, NULL);
@@ -2350,6 +2368,7 @@ static int boundary(BatchCore *bc, int gi) {
         push_done(bc, j);
     }
     admit(bc);
+    demote_step(bc);
     rebalance(bc, gi);
     return atomic_load(&bc->grp[gi].n_jobs) > 0;
 }
@@ -2614,7 +2633,6 @@ int batch_core_slot_kv(BatchCore *bc, int i, RunState **s, PrefixCache **pc) {
     return 0;
 }
 
-typedef struct { BatchCore *bc; BatchCoreKvFn fn; void *ud; } EachCached;
 
 static void each_cached_chain(void *ud, const int *table, int n, const int *tokens, KvKey key) {
     EachCached *ec = (EachCached *)ud;
@@ -2627,12 +2645,135 @@ static void each_cached_chain(void *ud, const int *table, int n, const int *toke
 
 int batch_core_each_cached(BatchCore *bc, BatchCoreKvFn fn, void *ud) {
     if (!bc || !bc->paged || !fn) return -1;
+    demote_cancel(bc);   /* the walk puts that sequence whole */
     EachCached ec = { bc, fn, ud };
     return kv_pool_each_chain(&bc->pool, each_cached_chain, &ec);
 }
 
+/* A demote under way stops: its buffer and bytes go back uncounted. */
+static void demote_cancel(BatchCore *bc) {
+    if (!bc->dm.put) return;
+    kvstore_put_abort(bc->dm.store, bc->dm.put);
+    bc->dm.put = NULL;
+}
+
+/* The pool's eviction callback: a sequence evicted before it was demoted
+ * leaves the cache with no copy of its own on disk; counted in the
+ * store's demote_missed when it was long enough to be one. Not in
+ * put_drops, which counts checkpoints the store failed to write: the
+ * store may well hold this sequence's prompt already (review
+ * w8-batch2-6 F4). */
+static void demote_missed(void *ud, const int *table, int n, const int *tokens, KvKey key) {
+    (void)table; (void)tokens; (void)key;
+    BatchCore *bc = (BatchCore *)ud;
+    if (n * bc->pool.block_size >= bc->dm.store->min_tokens)
+        atomic_fetch_add(&bc->dm.store->demote_missed, 1);
+}
+
+/* A demote's piece aims at this many seconds of the device thread while
+ * jobs run: the other streams' next token waits that long for it. */
+#define DEMOTE_PIECE_S 0.020
+/* Positions of the first piece, before the copy rate is measured. */
+#define DEMOTE_FIRST_PIECE 64
+
+/* Device thread, at a boundary: the next piece of the demote under way,
+ * or a new one when the chain the cache evicts next is near. Near: no
+ * more blocks ahead of it than the steps the copy takes (and two more) can
+ * allocate, each step at most a full pass of rows plus a block a slot; a
+ * chain further back may never be evicted, so it is not written yet. With
+ * no job running the copy is whole. A chain under way that was taken
+ * again (its last block held) is abandoned; one evicted under it ends
+ * (demote_missed counted it). shortcut: a disk load at admission
+ * (slot_load_disk) can take a whole prompt's blocks in one step, past the
+ * margin, and those evictions go undemoted; widen the margin if
+ * demote_missed shows it. */
+static void demote_step(BatchCore *bc) {
+    if (!bc->dm.store) return;
+    atomic_store(&bc->dm.wasted, bc->pool.demote_wasted);
+    const int bs = bc->pool.block_size;
+    if (bc->dm.put) {
+        if (!kv_pool_chain_live(&bc->pool, bc->dm.table, bc->dm.gen, bc->dm.n)) {
+            demote_cancel(bc);
+        } else if (bc->pool.ref[bc->dm.table[bc->dm.n - 1]] > 0) {
+            demote_cancel(bc);
+            atomic_fetch_add(&bc->dm.abandoned, 1);
+        }
+    }
+    const double want = bc->dm.pos_s > 0 ? DEMOTE_PIECE_S / bc->dm.pos_s : DEMOTE_FIRST_PIECE;
+    const int piece = want < bs ? bs : want > 1e6 ? 1000000 : (int)want;
+    if (!bc->dm.put) {
+        int dist = 0;
+        const int n = kv_pool_demote_next(&bc->pool, bc->dm.table, bc->dm.tokens, &bc->dm.key,
+                                          &dist);
+        if (n <= 0) return;
+        const int steps = (n * bs + piece - 1) / piece;
+        const int growth = bc->opt.max_batch_rows / bs + bc->opt.n_slots + 1;
+        if (dist > growth * (steps + 2)) return;
+        /* Only onto an idle disk: a demote is a guess that the chain
+         * returns, a request's own checkpoint is not, and both share the
+         * disk and inflight_cap. Measured on 3-68 (c7i, 1.7B, c4): with
+         * the demotes unchecked a third of the requests' checkpoints were
+         * dropped to make room, and TTFT p50 rose 49 ms. */
+        if (atomic_load(&bc->dm.store->inflight) > 0) return;
+        (void)kvstore_put_begin(bc->dm.store, bc->dm.key, bc->dm.tokens, n * bs, KV_DISK_EVICT,
+                                &bc->dm.put);
+        if (!bc->dm.put) {   /* too short, or no room (put_drops counted it) */
+            kv_pool_set_demoted(&bc->pool, bc->dm.table, n, 0);
+            return;
+        }
+        for (int i = 0; i < n; i++) bc->dm.gen[i] = bc->pool.gen[bc->dm.table[i]];
+        bc->dm.n = n;
+        bc->dm.at = 0;
+    }
+    const int total = bc->dm.n * bs;
+    const int to = atomic_load(&bc->n_active) == 0 || total - bc->dm.at <= piece
+                       ? total : bc->dm.at + piece;
+    RunState s;
+    memset(&s, 0, sizeof(s));
+    kv_pool_attach(&bc->pool, &s, bc->dm.table);
+    s.max_seq_len = total;
+    const double t0 = now_s();
+    kvstore_put_gather(bc->dm.store, bc->dm.put, &s, bc->dm.at, to);
+    const double per = (now_s() - t0) / (double)(to - bc->dm.at);
+    bc->dm.pos_s = bc->dm.pos_s > 0 ? 0.7 * bc->dm.pos_s + 0.3 * per : per;
+    bc->dm.at = to;
+    if (to < total) return;
+    KvDiskCkpt *put = bc->dm.put;
+    bc->dm.put = NULL;
+    const int put_ok = kvstore_put_end(bc->dm.store, put, bc->dm.key) == 0;
+    if (put_ok) atomic_fetch_add(&bc->dm.done, 1);
+    kv_pool_set_demoted(&bc->pool, bc->dm.table, bc->dm.n, put_ok);
+}
+
+int batch_core_demote_to(BatchCore *bc, KvStore *store) {
+    /* The store's checkpoints hold F32 K and V rows (kv_disk_gather). */
+    if (!bc || !bc->paged || !store || bc->pool.kv_type != KV_TYPE_F32 || bc->pool.k_only ||
+        !bc->pool.k)
+        return -1;
+    const size_t nb = (size_t)bc->pool.n_blocks;
+    bc->dm.table = (int *)malloc(nb * sizeof(int));
+    bc->dm.gen = (int *)malloc(nb * sizeof(int));
+    bc->dm.tokens = (int *)malloc(nb * (size_t)bc->pool.block_size * sizeof(int));
+    if (!bc->dm.table || !bc->dm.gen || !bc->dm.tokens ||
+        kv_pool_on_evict(&bc->pool, demote_missed, bc) != 0) {
+        free(bc->dm.table); free(bc->dm.gen); free(bc->dm.tokens);
+        bc->dm.table = bc->dm.gen = bc->dm.tokens = NULL;
+        return -1;
+    }
+    bc->dm.store = store;
+    return 0;
+}
+
+void batch_core_demotes(const BatchCore *bc, long long *done, long long *abandoned,
+                        long long *wasted) {
+    *done = bc ? atomic_load(&bc->dm.done) : 0;
+    *abandoned = bc ? atomic_load(&bc->dm.abandoned) : 0;
+    *wasted = bc ? atomic_load(&bc->dm.wasted) : 0;
+}
+
 void batch_core_reset_caches(BatchCore *bc) {
     for (int i = 0; bc && i < bc->opt.n_slots; i++) slot_forget(bc, &bc->slots[i]);
+    if (bc && bc->paged) demote_cancel(bc);
     if (bc && bc->paged) kv_pool_forget_all(&bc->pool);
 }
 
@@ -2680,6 +2821,7 @@ void batch_core_reset(BatchCore *bc) {
         slot_forget(bc, sl);
         sl->s->current_pos = 0;
     }
+    if (bc->paged) demote_cancel(bc);
     if (bc->paged) kv_pool_forget_all(&bc->pool);
     atomic_store(&bc->inbox, (uintptr_t)0);
     atomic_store(&bc->done, (uintptr_t)0);
@@ -2729,6 +2871,10 @@ static void free_all(BatchCore *bc) {
         }
         free(bc->slots);
     }
+    demote_cancel(bc);
+    free(bc->dm.table);
+    free(bc->dm.gen);
+    free(bc->dm.tokens);
     kv_pool_free(&bc->pool);
     spec_batch_scratch_free(&bc->sb);
     spec_batch_scratch_free(&bc->dsb);

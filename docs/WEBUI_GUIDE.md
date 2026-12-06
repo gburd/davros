@@ -438,6 +438,29 @@ recomputed from its first token. `/v1/config` reports the mode under
 Blocks no request holds stay cached up to `--prompt-cache-mb`, and the least recently used go
 first; with `--prompt-cache-admit second` a block no second request has read yet goes before any
 that one has, so a system prompt many requests share outlasts a stream of one-off prompts.
+With `--kv-disk-dir` the disk store is the tier below this cache: the conversation the cache
+will drop next is copied to disk a piece each step, about 20 ms of copying a step, before its
+blocks are needed, so it keeps its reply and a later turn (or a restarted server) loads it
+instead of reading the whole prompt again. What survives a restart is each prompt's
+checkpoint written as it ran, each conversation the cache dropped, and what the cache still
+holds at shutdown; `--prompt-cache-mb` bounds the memory tier and `--kv-disk-mb` the disk
+one. A copy starts only while no checkpoint waits for the disk, so the requests' own
+checkpoints go first. The copies pay when a conversation comes back after the cache dropped
+it: a chat with more open conversations than the cache holds, or a restart, where the next
+turn loads the prompt and the reply instead of computing the reply's positions again. On an
+AWS c7i.4xlarge serving SmolLM2-1.7B, 8 conversations taking turns on 4 clients started their
+later turns at a median 670 ms instead of 859 (99th percentile 1289 instead of 2464 ms). With
+16 clients they gained nothing: 16 conversations stay in the cache, and with 48 the copies
+wait for a disk that is never idle, while a `--kv-disk-mb` too small for all of them drops the
+files before the conversations return. When every prompt is new the copies save nothing, and
+cost nothing measurable either. A conversation the cache drops before its copy finished is
+counted in `demote_missed` (`/v1/prompt_cache`, and `davros_kv_disk_demote_missed_total` in
+`/metrics`); its prompt's own checkpoint may still be on disk. A checkpoint the store could
+not write (1 GiB of checkpoints already waiting for the disk, or a failed write) counts in
+`write_drops`. `/metrics` also counts the copies (`davros_kv_disk_demotes_total`), those
+stopped because a request took the conversation back mid-copy
+(`davros_kv_disk_demote_abandoned_total`), and those written and then taken back from memory
+anyway (`davros_kv_disk_demote_wasted_total`).
 When the host stalls on memory (Linux PSI: 150 ms of stall in 2 s) the server drops its prompt
 snapshots once the device is idle (`davros_prompt_cache_pressure_drops_total` in `/metrics`).
 On a host up long enough that its memory stall total since boot passed 150 ms, a server not run

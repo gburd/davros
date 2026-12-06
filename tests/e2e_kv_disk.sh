@@ -24,6 +24,8 @@
 #   - with --parallel 4 the shutdown checkpoint holds the reply's positions
 #     too (the block cache's sequences), not only the prompt's; one request
 #     at a time, the snapshot store's conversations are written at shutdown;
+#   - with a small --prompt-cache-mb, a conversation the block cache evicts is on
+#     disk with its reply, and its next turn after a restart loads it;
 #   - a FIFO, a directory and symlinks named *.dvkv in the directory are
 #     skipped: the server answers, loads its checkpoint, writes through no
 #     link, and SIGTERM ends it.
@@ -614,6 +616,71 @@ elif [ "$nt" -ge $((pa + 64)) ]; then
 else
     fail "snapshot store at shutdown: longest checkpoint $nt positions, prompt $pa"
 fi
+
+# 11d. Eviction demotes a conversation to disk (row 3-62): with --prompt-cache-mb 8 the
+# block cache holds about one of these conversations, so the others' blocks are evicted
+# while the server runs. Each one goes to the store as it leaves the cache, with its reply,
+# so after a restart every conversation's next turn loads its prompt and most of its reply
+# (the last partial block of a sequence is not cached).
+clear_dir
+start "$PORT" "$TMP/ev.log" --parallel 4 --prompt-cache-mb 8 --metrics || exit 1
+python3 - "$PORT" "$TMP/ev.json" <<'PY'
+import json, sys, urllib.request
+port, out = sys.argv[1], sys.argv[2]
+conv = []
+for k in range(4):
+    text = f"Conversation {k}. " + " ".join(f"Item {k}-{i}: keep the {i}th note short."
+                                           for i in range(24))
+    msgs = [{"role": "user", "content": text}]
+    body = {"messages": msgs, "temperature": 0, "max_tokens": 64, "ignore_eos": True}
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions",
+                                 json.dumps(body).encode(), {"Content-Type": "application/json"})
+    r = json.load(urllib.request.urlopen(req))
+    reply = r["choices"][0]["message"]["content"]
+    conv.append({"msgs": msgs + [{"role": "assistant", "content": reply}],
+                 "prompt": r["usage"]["prompt_tokens"]})
+json.dump(conv, open(out, "w"))
+PY
+curl -s --max-time 5 "http://127.0.0.1:$PORT/metrics" > "$TMP/ev.metrics"
+demotes=$(awk '/^davros_kv_disk_demotes_total /{print $2}' "$TMP/ev.metrics")
+missed=$(awk '/^davros_kv_disk_demote_missed_total /{print $2}' "$TMP/ev.metrics")
+drops=$(disk "$PORT" write_drops)
+missed_pc=$(disk "$PORT" demote_missed)
+stop "$SPID"
+[ "${demotes:-0}" -ge 1 ] &&
+    pass "the block cache demoted $demotes conversations ahead of their eviction" ||
+    fail "no demote counted in /metrics (davros_kv_disk_demotes_total '${demotes:-}')"
+# A chain evicted before its demote counts as missed, never as a lost write (review
+# w8-batch2-6 F4): every one of these checkpoints was written.
+[ "${drops:-x}" = 0 ] && [ -n "${missed:-}" ] && [ "$missed" = "${missed_pc:-y}" ] &&
+    pass "write_drops 0; demote_missed $missed in /metrics and /v1/prompt_cache" ||
+    fail "write_drops '${drops:-}'; demote_missed '${missed:-}' in /metrics," \
+        "'${missed_pc:-}' in /v1/prompt_cache"
+start "$PORT" "$TMP/ev2.log" --parallel 4 --prompt-cache-mb 8 || exit 1
+short=$(python3 - "$PORT" "$TMP/ev.json" <<'PY'
+import json, sys, urllib.request
+port, conv = sys.argv[1], json.load(open(sys.argv[2]))
+def loaded():
+    r = urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/prompt_cache")
+    return json.load(r)["disk"]["loaded_tokens"]
+short = []
+for k, c in enumerate(conv):
+    before = loaded()
+    body = {"messages": c["msgs"] + [{"role": "user", "content": "And then?"}], "temperature": 0,
+            "max_tokens": 4}
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions",
+                                 json.dumps(body).encode(), {"Content-Type": "application/json"})
+    json.load(urllib.request.urlopen(req))
+    got = loaded() - before
+    if got < c["prompt"] + 32:   # the prompt and at least two of the reply's four blocks
+        short.append(f"{k}:{got}<{c['prompt'] + 32}")
+print(" ".join(short) or "none")
+PY
+)
+stop "$SPID"
+[ "$short" = none ] &&
+    pass "4 conversations past an 8 MB block cache: each next turn loads its reply from disk" ||
+    fail "evicted conversations not on disk with their replies: $short"
 
 # 12. Names that are not regular files: the server skips them, answers,
 # loads its own checkpoint, writes through no link, and SIGTERM ends it.

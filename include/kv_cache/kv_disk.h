@@ -78,6 +78,7 @@ typedef struct {
     float   *kv;
     int      reason;
     uint64_t kv_key;       /* the request inputs the rows depend on (kvstore_key); 0 = none */
+    uint64_t kv_bytes;     /* the bytes kv holds (a reused buffer may be larger); 0: n_tokens' */
 } KvDiskCkpt;
 
 typedef struct KvDisk KvDisk;

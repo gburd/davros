@@ -371,6 +371,23 @@ int batch_core_slot_kv(BatchCore *bc, int i, RunState **s, PrefixCache **pc);
 typedef void (*BatchCoreKvFn)(void *ud, const RunState *s, const int *tokens, int n, KvKey key);
 int batch_core_each_cached(BatchCore *bc, BatchCoreKvFn fn, void *ud);
 
+/* Paged: from now on the block cache demotes to store (row 3-62), the
+ * tier below it. Each step the device thread copies a piece of the next
+ * sequence the cache will evict (about 20 ms of copying a step while jobs
+ * run, the whole of it when idle) and hands it to the store once whole,
+ * so the eviction itself copies nothing. A copy starts only when no
+ * checkpoint waits for the disk. A sequence evicted before its copy is
+ * done is missed (the store's demote_missed); one taken again while it is
+ * copied is abandoned (batch_core_demotes). Before the engine starts.
+ * Returns 0, or -1 (not paged, or out of memory). */
+int batch_core_demote_to(BatchCore *bc, struct KvStore *store);
+
+/* Paged demotes so far (batch_core_demote_to): written to the store,
+ * abandoned (the sequence was taken again mid-copy), and wasted (written,
+ * then taken again from the block cache). Any thread. */
+void batch_core_demotes(const BatchCore *bc, long long *done, long long *abandoned,
+                        long long *wasted);
+
 /* KV block events (ROADMAP 3.25, kv_cache/kv_pool.h): a paged core's pool
  * records the blocks it caches and drops, up to cap at a time. Returns 0,
  * or -1 for a core that is not paged or out of memory. Before the first

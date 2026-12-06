@@ -117,6 +117,12 @@ typedef struct {
     long long events_lost;
     FileBacked file;         /* the storage's mapping with --kv-offload, else unused */
     int    on_disk;          /* storage in `file`: blocks are not committed up front */
+    /* Demote on eviction (kv_pool_on_evict, row 3-62): before a cached
+     * block is handed out again, the chain ending at it goes to evict_fn
+     * once; demoted marks the chain's blocks so evicting the rest of it
+     * (a prefix of what went) copies nothing again. dm_*: scratch. */
+    struct KvPoolEvict *evict;
+    long long demote_wasted;  /* demoted chains whose last block was taken again */
 } KvPool;
 
 /* What kv_pool_create builds: n_blocks blocks of block_size positions (a
@@ -208,6 +214,33 @@ typedef void (*KvPoolChainFn)(void *ud, const int *table, int n, const int *toke
  * extends (each cached sequence, longest form), held or free. Returns the
  * chains visited, or -1 when out of memory. */
 int  kv_pool_each_chain(const KvPool *p, KvPoolChainFn fn, void *ud);
+
+/* Calls fn with the registered chain ending at a cached block (the block
+ * cache's longest form of that sequence up to it) just before
+ * kv_pool_alloc hands the block out again, once per chain, unless the
+ * chain was demoted (kv_pool_set_demoted): the blocks of a chain passed
+ * are not passed again until each is handed out. fn runs on the
+ * allocating thread and must not allocate from the pool. Returns 0, or -1
+ * out of memory. */
+int  kv_pool_on_evict(KvPool *p, KvPoolChainFn fn, void *ud);
+
+/* With kv_pool_on_evict set: the next chain to demote, the first cached
+ * free block in eviction order that is not demoted (kv_pool_alloc takes
+ * probation's head, then the LRU's) and whose chain is live, as
+ * kv_pool_each_chain hands it (table, tokens, *key), and in *dist the
+ * blocks kv_pool_alloc hands out before it reaches that block, as the
+ * free lists stand now (blocks freed meanwhile may bring it closer).
+ * Returns its length, or 0 when there is none. */
+int  kv_pool_demote_next(const KvPool *p, int *table, int *tokens, KvKey *key, int *dist);
+
+/* 1 when every block of table[0..n) is cached and still at generation
+ * gen[i] (none handed out again since gen was read from p->gen). */
+int  kv_pool_chain_live(const KvPool *p, const int *table, const int *gen, int n);
+
+/* Marks chain table[0..n) demoted: on_evict passes none of its blocks.
+ * written: it went to the disk store, and a kv_pool_take of its last
+ * block counts in demote_wasted (written, then wanted again in memory). */
+void kv_pool_set_demoted(KvPool *p, const int *table, int n, int written);
 
 /* Points s's KV at the pool through table (blocks for positions
  * [0, n * block_size) once table holds n ids; owned by the caller). s must

@@ -1,0 +1,288 @@
+/*
+ * tests/test_batch_core_demote.c - the batch core's demote ahead of
+ * eviction (row 3-62) through a paged core and a real disk store. Needs a
+ * model: DAVROS_TEST_MODEL or models/smollm2-q8_0.gguf (skipped when absent).
+ *
+ * The store's server and writer run as an app's children in a temp dir
+ * (as tests/test_kv_disk.c's run_store_app); the core runs on a plain
+ * thread, as the engine's device thread runs it. The pool holds one
+ * 256-position context (16 blocks of 16) and a step runs up to 256 rows,
+ * so a 200-token prompt runs in one step. A demote begun while a job runs
+ * copies its first piece (64 positions) at that boundary and the rest at
+ * later ones; each case starts one that way and checks the boundary after
+ * (row 3-62's guards, review w8-batch2-6 F1):
+ *
+ *   (i) reuse: A (200 tokens, one generated) ends at the boundary that
+ *   admits B (another 200-token prompt) and begins A's demote; B's prompt
+ *   step takes every free block, A's included, so A's chain is evicted
+ *   mid-copy (counted in the store's demote_missed, not put_drops). At the
+ *   next boundary the demote is cancelled (kv_pool_chain_live: the blocks
+ *   hold B's rows now): nothing written, no abandon counted, inflight 0.
+ *
+ *   (ii) taken back: C (one token, generating) runs beside A; A ends and
+ *   its demote begins; A's prompt comes again, and its admission takes
+ *   A's cached chain, last block included, so at that boundary the demote
+ *   is abandoned (abandoned 1, nothing written, inflight 0).
+ *
+ *   (iii) after (ii), with every job done, the cached chain is demoted and
+ *   written (done 1, the store's puts 1).
+ */
+#include "test_harness.h"
+#include "cli/model_load.h"
+#include "engine/batch_core.h"
+#include "kv_cache/kv_disk.h"
+#include "kv_cache/kv_quant_ops.h"
+#include "kv_cache/kv_strategy.h"
+#include "kv_cache/kvstore.h"
+#include "math/simd_dispatch.h"
+#include "runtime/xtc_rt.h"
+#include "threading/thread_pool.h"
+#include "tokenizer/tokenizer_gguf.h"
+#include "transformer/gen_params.h"
+
+#include <xtc.h>
+#include <xtc_app.h>
+#include <xtc_fs.h>
+#include <xtc_orc.h>
+#include <xtc_proc.h>
+#include <xtc_svr.h>
+
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CTX 256
+#define PROMPT 200
+
+static LoadedModel M;
+static Tokenizer T;
+static ThreadPool *TP;
+static char g_dir[512];
+static KvStore g_ks;
+static xtc_app_t *g_app;
+static atomic_int g_done;
+static int g_case;   /* 0: reuse (i); 1: taken back (ii), then whole (iii) */
+
+static void clear_dir(void) {
+    xtc_fs_dir_t *dd = NULL;
+    const char *e = NULL;
+    char p[1100];
+    if (xtc_fs_dir_open(g_dir, &dd) != XTC_OK) return;
+    while (xtc_fs_dir_next(dd, &e) == XTC_OK && e)
+        if (e[0] != '.' || strncmp(e, ".tmp-", 5) == 0) {
+            snprintf(p, sizeof(p), "%s/%s", g_dir, e);
+            remove(p);
+        }
+    xtc_fs_dir_close(dd);
+}
+
+/* A greedy job of PROMPT ids from seed (distinct seeds share no block)
+ * generating one token, with the block cache on. */
+static void job_init(BatchCoreJob *j, GenerationParams *gp, GenerationStats *st, atomic_int *ab,
+                     int *ids, int seed) {
+    for (int i = 0; i < PROMPT; i++) ids[i] = 100 + (i * 37 + seed * 101) % 2000;
+    memset(j, 0, sizeof(*j));
+    gen_params_default(gp);
+    gp->ignore_eos = true;
+    gp->sampler.temperature = 0.0f;
+    gp->prompt_ids = ids;
+    gp->n_prompt_ids = PROMPT;
+    gp->max_tokens = 1;
+    memset(st, 0, sizeof(*st));
+    gp->stats = st;
+    atomic_store(ab, 0);
+    j->prompt = "";
+    j->gp = gp;
+    j->abort = ab;
+    j->use_cache = 1;
+}
+
+/* Iterates bc until job j's session is done (it ends at the next boundary). */
+static int step_until(BatchCore *bc, const BatchCoreJob *j) {
+    for (int it = 0; it < 2000 && !j->g.done; it++) batch_core_iterate(bc);
+    return j->g.done;
+}
+
+/* Iterates bc until it holds no job, then drains its done list. */
+static void run_out(BatchCore *bc) {
+    for (int it = 0; it < 4000 && batch_core_busy(bc); it++) batch_core_iterate(bc);
+    while (batch_core_take_done(bc)) {}
+}
+
+static void sleep_ms(int ms) { (void)xtc_thrd_sleep_ns((int64_t)ms * 1000000LL); }
+
+static BatchCore *core(PrefixCache *pc) {
+    BatchCoreOptions o;
+    memset(&o, 0, sizeof(o));
+    o.n_slots = 2; o.max_batch_rows = CTX; o.groups = 1;
+    o.kv_block_size = 16;
+    o.kv_budget_tokens = CTX;
+    prefix_cache_init(pc, M.state->max_seq_len);
+    BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, pc, NULL, &M.moe_config,
+                                      &T, TP, &o);
+    if (bc && batch_core_demote_to(bc, &g_ks) != 0) { batch_core_destroy(bc); bc = NULL; }
+    return bc;
+}
+
+/* The demote counters (batch_core_demotes) and the store's. */
+typedef struct { long long done, abandoned, wasted, inflight, puts, drops, missed; } Counts;
+static Counts counts(const BatchCore *bc) {
+    Counts c;
+    batch_core_demotes(bc, &c.done, &c.abandoned, &c.wasted);
+    c.inflight = atomic_load(&g_ks.inflight);
+    c.puts = atomic_load(&g_ks.puts);
+    c.drops = atomic_load(&g_ks.put_drops);
+    c.missed = atomic_load(&g_ks.demote_missed);
+    return c;
+}
+
+/* (i): a chain whose blocks another request takes mid-copy. */
+static void case_reuse(BatchCore *bc) {
+    static BatchCoreJob jobs[2];
+    static GenerationParams gp[2];
+    static GenerationStats st[2];
+    static atomic_int ab[2];
+    static int ids[2][PROMPT];
+    job_init(&jobs[0], &gp[0], &st[0], &ab[0], ids[0], 1);
+    batch_core_add(bc, &jobs[0]);
+    TEST_ASSERT(step_until(bc, &jobs[0]), "A runs its prompt");
+    job_init(&jobs[1], &gp[1], &st[1], &ab[1], ids[1], 2);
+    gp[1].max_tokens = 4;
+    batch_core_add(bc, &jobs[1]);
+    batch_core_iterate(bc);   /* A ends, B starts, A's demote begins; B's prompt evicts it */
+    Counts c = counts(bc);
+    TEST_ASSERT(c.inflight > 0, "(i) A's demote is under way");
+    TEST_ASSERT_EQ((int)c.missed, 1, "(i) A's chain was evicted mid-copy (demote_missed)");
+    batch_core_iterate(bc);   /* the boundary that finds A's blocks reused */
+    c = counts(bc);
+    TEST_ASSERT_EQ((int)c.abandoned, 0, "(i) the copy is cancelled, not counted as abandoned");
+    TEST_ASSERT(c.done == 0 && c.inflight == 0, "(i) nothing completes, its bytes go back");
+    TEST_ASSERT(c.puts == 0 && c.drops == 0, "(i) nothing written, nothing counted dropped");
+    run_out(bc);
+}
+
+/* (ii) and (iii): a chain its own prompt takes back mid-copy; then the
+ * chain demoted once nothing interrupts it. */
+static void case_taken_back(BatchCore *bc) {
+    static BatchCoreJob jobs[3];
+    static GenerationParams gp[3];
+    static GenerationStats st[3];
+    static atomic_int ab[3];
+    static int ids[3][PROMPT];
+    job_init(&jobs[2], &gp[2], &st[2], &ab[2], ids[2], 3);
+    gp[2].n_prompt_ids = 1;
+    gp[2].max_tokens = 10;   /* 11 positions: no full block of its own to demote */
+    job_init(&jobs[0], &gp[0], &st[0], &ab[0], ids[0], 1);
+    batch_core_add(bc, &jobs[2]);
+    batch_core_add(bc, &jobs[0]);
+    TEST_ASSERT(step_until(bc, &jobs[0]), "A runs its prompt beside C");
+    batch_core_iterate(bc);   /* A ends; C runs on, so A's demote copies a first piece */
+    Counts c = counts(bc);
+    TEST_ASSERT(c.inflight > 0 && c.done == 0, "(ii) A's demote is under way");
+    job_init(&jobs[1], &gp[1], &st[1], &ab[1], ids[1], 1);   /* A's prompt again */
+    batch_core_add(bc, &jobs[1]);
+    batch_core_iterate(bc);   /* its admission takes A's chain, then the demote looks */
+    c = counts(bc);
+    TEST_ASSERT_EQ((int)c.abandoned, 1, "(ii) a chain its request took back is abandoned");
+    TEST_ASSERT(c.done == 0 && c.inflight == 0 && c.puts == 0,
+                "(ii) nothing written, its bytes go back");
+    run_out(bc);
+    batch_core_iterate(bc);
+    for (int i = 0; i < 2000 && (atomic_load(&g_ks.inflight) > 0 || atomic_load(&g_ks.puts) < 1);
+         i++)
+        sleep_ms(2);
+    c = counts(bc);
+    TEST_ASSERT(c.done == 1 && c.puts == 1, "(iii) the chain is demoted and written at last");
+    TEST_ASSERT_EQ((int)c.drops, 0, "(iii) and nothing is counted dropped");
+}
+
+/* The driver thread: waits for the store's server and writer, runs case
+ * g_case on a fresh core, then stops the app. */
+static void *driver(void *arg) {
+    (void)arg;
+    xtc_pid_t pid;
+    for (int i = 0; i < 2000 && (xtc_reg_get(g_ks.reg, "kvstore", &pid) != XTC_OK ||
+                                 xtc_reg_get(g_ks.reg, KVSTORE_WRITER, &pid) != XTC_OK);
+         i++)
+        sleep_ms(5);
+    static PrefixCache pc;
+    BatchCore *bc = core(&pc);
+    TEST_ASSERT(bc != NULL, "a paged core demoting to the store");
+    if (bc) {
+        if (g_case == 0) case_reuse(bc);
+        else case_taken_back(bc);
+        batch_core_destroy(bc);
+        prefix_cache_free(&pc);
+    }
+    atomic_store(&g_done, 1);
+    xtc_app_drain_report_t rep = XTC_APP_DRAIN_REPORT_INIT;
+    (void)xtc_app_shutdown(g_app, 5LL * 1000000000LL, 2LL * 1000000000LL, &rep);
+    return NULL;
+}
+
+/* Runs the store's server and writer as an app beside the driver, case c. */
+static void run_case(int c) {
+    clear_dir();
+    g_case = c;
+    atomic_store(&g_done, 0);
+    KvDiskModel m;
+    kv_disk_model(&m, &M.config, 0, 0);
+    kvstore_init(&g_ks, g_dir, 1ULL << 30, &m, 16);
+    xtc_app_opts_t ao = XTC_APP_OPTS_INIT;
+    ao.no_tuning_check = 1;
+    TEST_ASSERT(xtc_app_create(&ao, &g_app) == XTC_OK, "app");
+    kvstore_prepare(&g_ks, xtc_app_registry(g_app));
+    xtc_child_spec_t kids[2] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
+    kids[0].name = kids[0].reg_name = "kvstore";
+    kids[0].fn = xtc_svr_child_main;
+    kids[0].arg = &g_ks.child;
+    kids[0].policy = XTC_RESTART_TRANSIENT;
+    kids[1].name = kids[1].reg_name = KVSTORE_WRITER;
+    kids[1].fn = kvstore_writer_main;
+    kids[1].arg = &g_ks;
+    kids[1].policy = XTC_RESTART_TRANSIENT;
+    TEST_ASSERT(xtc_app_start(g_app, kids, 2) == XTC_OK, "start");
+    pthread_t th;
+    pthread_create(&th, NULL, driver, NULL);
+    (void)xtc_app_run(g_app);
+    pthread_join(th, NULL);
+    TEST_ASSERT(atomic_load(&g_done), "the driver finished");
+    xtc_app_destroy(g_app);
+    kvstore_fini(&g_ks);
+    clear_dir();
+}
+
+int main(void) {
+    tn_simd_init();
+    const char *path = getenv("DAVROS_TEST_MODEL");
+    if (!path) path = "models/smollm2-q8_0.gguf";
+    FILE *f = fopen(path, "rb");
+    if (!f) { printf("  (no model at %s; set DAVROS_TEST_MODEL) skipped\n", path); TEST_SUMMARY(); }
+    fclose(f);
+    KVStrategyOptions ko;
+    memset(&ko, 0, sizeof(ko));
+    ko.ctx_size = CTX;
+    kv_strategy_set_options(&ko);
+    TP = threadpool_create(4);
+    memset(&M, 0, sizeof(M));
+    if (load_gguf_model(&M, path, true, 0, TP, false) != TN_OK ||
+        tokenizer_load_from_gguf(&T, &M.gguf_hdr) != TN_OK || M.config.is_encoder ||
+        moe_is_recurrent(&M.moe_config) || !batch_core_supported(&M.weights, &M.moe_config) ||
+        M.state->kv_type != KV_TYPE_F32) {
+        printf("  (model %s not a batched decoder with F32 KV) skipped\n", path);
+        threadpool_destroy(TP);
+        TEST_SUMMARY();
+    }
+    snprintf(g_dir, sizeof(g_dir), "%s", tn_test_tmp("demote-XXXXXX"));
+    if (!mkdtemp(g_dir)) { printf("mkdtemp failed\n"); return 1; }
+    davros_rt_init();
+    run_case(0);
+    run_case(1);
+    remove(g_dir);
+    tokenizer_free(&T);
+    loaded_model_free(&M);
+    threadpool_destroy(TP);
+    TEST_SUMMARY();
+}

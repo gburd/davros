@@ -42,6 +42,9 @@
 #include <stdatomic.h>
 #include <stdint.h>
 
+/* Written puts' payload buffers kept for reuse (KvStore.stage). */
+#define KVSTORE_STAGE_MAX 4
+
 typedef struct KvStore {
     char            dir[1024];
     uint64_t        budget;
@@ -63,11 +66,22 @@ typedef struct KvStore {
     int             stopping;     /* the drain's 'Z' came: stop once n_pending is 0 */
     struct KvAsk   *asks;         /* deferred 'C' replies, sent when n_pending is 0 */
     uint64_t        write_seq;    /* the last pending write's number (never reused) */
-    /* Counters for /metrics and /v1/prompt_cache (any thread). */
-    atomic_llong    puts, put_drops, loads, load_tokens;
+    /* Counters for /metrics and /v1/prompt_cache (any thread). put_drops:
+     * checkpoints not written (a full inflight_cap, a failed write, a
+     * dead writer). demote_missed: block-cache sequences evicted before a
+     * demote wrote them (row 3-62; the batch core counts them). */
+    atomic_llong    puts, put_drops, loads, load_tokens, demote_missed;
     /* Bytes of checkpoints handed over and not yet written (kvstore_reserve). */
     atomic_llong    inflight;
     uint64_t        inflight_cap;   /* KVSTORE_INFLIGHT_CAP; tests may lower it */
+    /* Payload buffers of written puts, kept for the next put so its copy
+     * takes no page faults on the caller's thread (kvstore_stage_take):
+     * at most KVSTORE_STAGE_MAX of them, inflight_cap bytes together. */
+    struct xtc_amutex *stage_mu;
+    void           *stage[KVSTORE_STAGE_MAX];
+    uint64_t        stage_sz[KVSTORE_STAGE_MAX];
+    uint64_t        stage_bytes;
+    atomic_llong    stage_hits;     /* puts that took a kept buffer (tests) */
     /* Bytes of read buffers the batch core's jobs hold, from the read's
      * start until the job starts or ends (kvstore_read_reserve). */
     atomic_llong    reading;
@@ -147,6 +161,7 @@ int  kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *toke
                        int reason);
 
 
+
 /* Loads, into s's positions [have, m), the checkpoint under key sharing
  * the longest prefix m of tokens[0..n) when m > have (at most max positions; s holds
  * positions [0, have) of tokens already). Returns m, or have when nothing
@@ -196,12 +211,16 @@ int  kvstore_worth(const KvStore *k, int n, int held, int reason);
  *   kvstore_put_begin: *out = a checkpoint of tokens[0..n) to fill (its kv:
  *     n payload rows of kv_disk_bytes_per_pos bytes, kv_disk's layout), or
  *     NULL when the store would not take it (returns 0) or on an error (-1).
+ *   kvstore_put_gather: copies s's positions [from, to) into it, in any
+ *     order of pieces, for a caller that must not spend the whole copy at
+ *     once (the batch core's demote, row 3-62).
  *   kvstore_put_end: hands a filled one to the store (kvstore_put_state's
- *     cast); kvstore_put_abort frees one unfilled. Either ends it.
+ *     cast); kvstore_put_abort frees one unfilled, uncounted. Either ends it.
  * Neither waits for the server (but a KV_DISK_SHUTDOWN put_begin, as
- * kvstore_put_state). */
+ * kvstore_put_state). Any one thread per checkpoint. */
 int  kvstore_put_begin(KvStore *k, KvKey key, const int *tokens, int n, int reason,
                        KvDiskCkpt **out);
+void kvstore_put_gather(KvStore *k, KvDiskCkpt *c, const RunState *s, int from, int to);
 int  kvstore_put_end(KvStore *k, KvDiskCkpt *c, KvKey key);
 void kvstore_put_abort(KvStore *k, KvDiskCkpt *c);
 

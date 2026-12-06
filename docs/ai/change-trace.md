@@ -4,6 +4,61 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-06: the block cache demotes a conversation to the disk store before it drops it (wip/w8-kv-demote, ROADMAP 3.15, row 3-62)
+
+- What: with `--kv-disk-dir`, `kv_demote_setup` (http_server.c) gives each paged batch core the
+  store (`batch_core_demote_to`). At each step boundary `demote_step` picks the cached chain the
+  pool evicts next (`kv_pool_demote_next`) once it is near (its distance under the blocks the
+  next steps may take), opens a put (master's `kvstore_put_begin`, within `inflight_cap`), copies
+  about 20 ms of positions a step into it (`kvstore_put_gather`, added to master's put API; the
+  rate measured per position), and hands it to the store when whole (`kvstore_put_end`); the
+  writer (3-68) writes it. A request that takes the chain's last block back mid-copy abandons the
+  copy (`demote_abandoned`); one whose blocks were reused meanwhile is cancelled
+  (`kv_pool_chain_live`, `kvstore_put_abort`). A chain evicted before its copy is done is counted
+  in the store's `demote_missed` (`kv_pool_on_evict`; `/metrics`
+  `davros_kv_disk_demote_missed_total`, `/v1/prompt_cache` `demote_missed`), not in `put_drops`,
+  which keeps meaning a checkpoint the store failed to write (review w8-batch2-6 F4). A written
+  chain is marked so it is not demoted twice (`kv_pool_set_demoted`; `demote_wasted` counts those
+  taken back from memory anyway). Put payload buffers are kept for reuse within `inflight_cap`
+  (`stage_take` in `kvstore_put_begin`, `stage_give` through `ckpt_done`, also on
+  `kvstore_put_abort`; `KvDiskCkpt.kv_bytes` carries a reused buffer's size), for every put,
+  master's device-part puts (3-56) included. The four demote counters print in a `/metrics`
+  block of their own, shown with `--kv-disk-dir` only (the main format string had reached C99's
+  4095 characters).
+- Why: shutdown checkpoints covered only the block cache, which `--prompt-cache-mb` bounds (256
+  MB default: one or two 544-position SmolLM2-1.7B conversations), so 6 of 8 conversations came
+  back after a restart without their replies (worker 5, `evidence/3-62-c7i.txt`). Lead ruling
+  (c), 2026-12-06 12:40Z: the disk is the tier below the RAM cache (13:10Z: the writes in a
+  writer proc; 16:30Z: the copy split across steps).
+- The gate (a demote starts only while `inflight` is 0): measured on 3-68 (c7i.4xlarge, 1.7B
+  Q8_0, ctx 1024, new conversations, 6 rounds, `/scratch/davros/w8-batch2/evidence/3-62-cost4-*`):
+  without it only 18-20 of 28 (c4) and 33-34 of 40 (c16) request checkpoints were written, the
+  rest dropped for room; with it every one was. So the gate stays.
+- Measured, review w8-batch2-6 (c7i, 1.7B Q8_0, 4 rotated rounds after an A/A; K = 3-68 alone,
+  S = this commit with the demote refused, D = this commit). New conversations: D against K, TTFT
+  p50 c4 1232 vs 1321 ms and c16 1804 vs 1896, but S gets 1254 and 1810 with no demote: the gain
+  is the reused put buffers (no page faults on a fresh buffer for each request's own checkpoint),
+  and the demote adds nothing measurable (D against S within the A/A spread); at c16 no demote
+  ran (the gate). Returning conversations (8 conversations on 4 clients, 3 turns, each turn after
+  the other seven): later-turn TTFT p50 859 -> 670 ms (-22%), p99 2464 -> 1289 ms (-48%), the
+  median turn reusing 81% of its prompt instead of 75%. At 16 clients: nothing with 16
+  conversations (no eviction) or 48 (the default `--kv-disk-mb` holds about 20-28 of them; no
+  demote ran); with `--kv-disk-mb 16384` and 48, p50 within K's spread and p99 1732 -> 2284 ms
+  (+32%), 2 rounds only.
+- Tests: test_batch_core_demote (new: a paged core over a running store; (i) a chain whose
+  blocks another request takes mid-copy is cancelled, counted missed, not written; (ii) one its
+  own prompt takes back is abandoned; (iii) an idle core writes it whole. With chain_live's
+  cancel planted out (i) fails; with the abandon out (ii) fails; with both out (i) writes a
+  demote over reused blocks). e2e_kv_disk 11d (4 conversations past `--prompt-cache-mb 8`,
+  restart, each next turn loads its reply; `write_drops` 0 and `demote_missed` the same in
+  `/metrics` and `/v1/prompt_cache`; fails with the demote planted off); test_kv_pool
+  `test_on_evict`; test_kv_disk `test_put_pieces` (a put in pieces loads back whole, an aborted
+  one is not counted, a written put's buffer serves the next).
+- Not done: append-only checkpoint growth (row 3-69): a demote rewrites the whole checkpoint.
+  Filed by the lead from the review: the gate starves demotes at c16 (F5), copies the near
+  margin starts and the allocator then wins go uncounted (F5b), an idle server keeps up to
+  `inflight_cap` of spare put buffers after a burst (F7).
+
 ### 2026-12-07: test_vk_model part 12b's forced matmul_q8 case skips on emulated integer dots (wip/w8-vk8-f16kv, row 1-13)
 
 - What: part12b_wide_drafts' q8mm 1 case runs only where vk.c takes integer dots unforced

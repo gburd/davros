@@ -238,6 +238,117 @@ static void test_each_chain(void) {
     kv_pool_free(&p);
 }
 
+/* Demote on eviction (row 3-62): a cached sequence goes to the evict
+ * callback once, in full, when its first block is handed out again; the
+ * rest of its blocks leaving pass nothing more, and a sequence still held
+ * is never passed until it is freed and evicted. */
+static void test_on_evict(void) {
+    Config c = small_cfg();
+    KvPool p;
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 6, 4, KV_TYPE_F32, NULL }) == TN_OK,
+                "pool of 6 blocks");
+    static const int t0[4] = { 1, 2, 3, 4 }, t1[4] = { 5, 6, 7, 8 }, t2[4] = { 9, 10, 11, 12 };
+    static const int t3[4] = { 13, 14, 15, 16 }, t4[4] = { 17, 18, 19, 20 };
+    uint64_t h0 = kv_pool_hash(0, t0, 4, K0), h1 = kv_pool_hash(h0, t1, 4, K0);
+    uint64_t h2 = kv_pool_hash(h1, t2, 4, K0), h3 = kv_pool_hash(0, t3, 4, K0);
+    uint64_t h4 = kv_pool_hash(h3, t4, 4, K0);
+    int a = kv_pool_alloc(&p), b = kv_pool_alloc(&p), d = kv_pool_alloc(&p);
+    int x = kv_pool_alloc(&p), y = kv_pool_alloc(&p);
+    kv_pool_register(&p, a, -1, h0, t0, K0);
+    kv_pool_register(&p, b, a, h1, t1, K0);
+    kv_pool_register(&p, d, b, h2, t2, K0);
+    kv_pool_register(&p, x, -1, h3, t3, K0);
+    kv_pool_register(&p, y, x, h4, t4, K0);
+    kv_pool_unref(&p, d);   /* a+b+d freed tail first, as a finished job frees it */
+    kv_pool_unref(&p, b);
+    kv_pool_unref(&p, a);
+    p.keep_cached = 0;
+    Chains ch;
+    memset(&ch, 0, sizeof(ch));
+    TEST_ASSERT_EQ(kv_pool_on_evict(&p, note_chain, &ch), 0, "evict callback set");
+    int got = 0;
+    while (kv_pool_alloc(&p) >= 0) got++;
+    TEST_ASSERT_EQ(got, 4, "the plain block and a, b and d are handed out");
+    TEST_ASSERT_EQ(ch.n, 1, "a+b+d is passed once, x+y (held) not at all");
+    TEST_ASSERT(ch.len[0] == 3 && ch.first[0] == a && ch.last_tok[0] == 12,
+                "in full: from a, three blocks, ending at d's tokens");
+    kv_pool_unref(&p, y);
+    kv_pool_unref(&p, x);
+    TEST_ASSERT(kv_pool_alloc(&p) >= 0, "x+y freed: a block of it is handed out");
+    TEST_ASSERT(ch.n == 2 && ch.len[1] == 2 && ch.first[1] == x && ch.last_tok[1] == 20,
+                "then x+y is passed, in full");
+    kv_pool_free(&p);
+}
+
+/* Demote ahead (row 3-62): kv_pool_demote_next names the sequence the
+ * pool evicts next and how many blocks come out first; a sequence marked
+ * demoted is not passed when evicted, and a take of its last block counts
+ * as a wasted write; kv_pool_chain_live sees a block handed out again. */
+static void test_demote_next(void) {
+    Config c = small_cfg();
+    KvPool p;
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 6, 4, KV_TYPE_F32, NULL }) == TN_OK,
+                "pool of 6 blocks");
+    static const int t0[4] = { 1, 2, 3, 4 }, t1[4] = { 5, 6, 7, 8 }, t3[4] = { 13, 14, 15, 16 };
+    uint64_t h0 = kv_pool_hash(0, t0, 4, K0), h1 = kv_pool_hash(h0, t1, 4, K0);
+    uint64_t h3 = kv_pool_hash(0, t3, 4, K0);
+    int a = kv_pool_alloc(&p), b = kv_pool_alloc(&p), x = kv_pool_alloc(&p);
+    kv_pool_register(&p, a, -1, h0, t0, K0);
+    kv_pool_register(&p, b, a, h1, t1, K0);
+    kv_pool_register(&p, x, -1, h3, t3, K0);
+    kv_pool_unref(&p, b);   /* a+b first (older), then x */
+    kv_pool_unref(&p, a);
+    kv_pool_unref(&p, x);
+    p.keep_cached = 0;
+    Chains ch;
+    memset(&ch, 0, sizeof(ch));
+    int table[6], tokens[24], gen[6], dist = -1;
+    KvKey key;
+    TEST_ASSERT_EQ(kv_pool_demote_next(&p, table, tokens, &key, &dist), 0,
+                   "nothing to demote before on_evict is set");
+    TEST_ASSERT_EQ(kv_pool_on_evict(&p, note_chain, &ch), 0, "evict callback set");
+    TEST_ASSERT_EQ(kv_pool_demote_next(&p, table, tokens, &key, &dist), 2, "a+b, two blocks");
+    TEST_ASSERT(table[0] == a && table[1] == b && tokens[7] == 8 && dist == 0,
+                "from a, its tokens, evicted by the next allocation (over keep_cached)");
+    p.keep_cached = 3;
+    (void)kv_pool_demote_next(&p, table, tokens, &key, &dist);
+    TEST_ASSERT_EQ(dist, 3, "within keep_cached the three never-used blocks go first");
+    p.keep_cached = 0;
+    for (int i = 0; i < 2; i++) gen[i] = p.gen[table[i]];
+    kv_pool_set_demoted(&p, table, 2, 1);
+    TEST_ASSERT(kv_pool_demote_next(&p, table, tokens, &key, &dist) == 1 && table[0] == x &&
+                dist == 2, "then x, behind a+b's two blocks");
+    int ta = kv_pool_alloc(&p);
+    TEST_ASSERT(ta == b || ta == a, "the next allocation evicts a block of a+b");
+    TEST_ASSERT_EQ(ch.n, 0, "a demoted sequence is not passed when evicted");
+    const int ab[2] = { a, b };
+    TEST_ASSERT_EQ(kv_pool_chain_live(&p, ab, gen, 2), 0, "a+b is no longer live");
+    kv_pool_unref(&p, ta);
+    kv_pool_free(&p);
+
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 4, 4, KV_TYPE_F32, NULL }) == TN_OK,
+                "pool of 4 blocks");
+    a = kv_pool_alloc(&p);
+    b = kv_pool_alloc(&p);
+    kv_pool_register(&p, a, -1, h0, t0, K0);
+    kv_pool_register(&p, b, a, h1, t1, K0);
+    kv_pool_unref(&p, b);
+    kv_pool_unref(&p, a);
+    TEST_ASSERT_EQ(kv_pool_on_evict(&p, note_chain, &ch), 0, "evict callback set");
+    TEST_ASSERT_EQ(kv_pool_demote_next(&p, table, tokens, &key, &dist), 2, "a+b");
+    for (int i = 0; i < 2; i++) gen[i] = p.gen[table[i]];
+    TEST_ASSERT_EQ(kv_pool_chain_live(&p, table, gen, 2), 1, "live while cached");
+    kv_pool_set_demoted(&p, table, 2, 1);
+    kv_pool_take(&p, a);
+    TEST_ASSERT_EQ(p.demote_wasted, 0, "a prefix hit is no wasted write");
+    kv_pool_take(&p, b);
+    TEST_ASSERT_EQ(p.demote_wasted, 1, "taking the demoted leaf again is");
+    kv_pool_unref(&p, b);
+    kv_pool_take(&p, b);
+    TEST_ASSERT_EQ(p.demote_wasted, 1, "counted once");
+    kv_pool_free(&p);
+}
+
 /* KV block events (ROADMAP 3.25): a registration is a stored event with the
  * parent's hash, the tokens and the session; handing a cached block out
  * again is a removed event; forget_all is one cleared event; a full ring
@@ -372,6 +483,8 @@ int main(void) {
     RUN_TEST(test_prefix_cache);
     RUN_TEST(test_prefix_cache_kv_key);
     RUN_TEST(test_each_chain);
+    RUN_TEST(test_on_evict);
+    RUN_TEST(test_demote_next);
     RUN_TEST(test_events);
     RUN_TEST(test_admit_second);
     TEST_SUMMARY();

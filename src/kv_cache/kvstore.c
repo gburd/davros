@@ -10,6 +10,7 @@
 #include <xtc_app.h>
 #include <xtc_inject.h>
 #include <xtc_proc.h>
+#include <xtc_sync.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +41,71 @@ static void ckpt_free(KvDiskCkpt *c) {
     free(c->tokens);
     free(c->kv);
     free(c);
+}
+
+/* A payload buffer of at least bytes for a put: the smallest kept one
+ * that fits (its pages already faulted in), else a new one; *size the
+ * bytes it holds. Any thread. */
+static void *stage_take(KvStore *k, uint64_t bytes, uint64_t *size) {
+    void *buf = NULL;
+    *size = bytes;
+    if (k->stage_mu && xtc_amutex_lock(k->stage_mu, -1) == XTC_OK) {
+        int best = -1;
+        for (int i = 0; i < KVSTORE_STAGE_MAX; i++)
+            if (k->stage[i] && k->stage_sz[i] >= bytes &&
+                (best < 0 || k->stage_sz[i] < k->stage_sz[best]))
+                best = i;
+        if (best >= 0) {
+            buf = k->stage[best];
+            *size = k->stage_sz[best];
+            k->stage[best] = NULL;
+            k->stage_bytes -= k->stage_sz[best];
+            atomic_fetch_add(&k->stage_hits, 1);
+        }
+        (void)xtc_amutex_unlock(k->stage_mu);
+    }
+    return buf ? buf : malloc((size_t)bytes);
+}
+
+/* A written put's payload buffer of bytes, kept for stage_take while the
+ * kept ones and the puts still waiting stay within inflight_cap together
+ * (so keeping them never holds more memory than a burst of puts may),
+ * else freed. A full set gives up its smallest for a larger one. Any
+ * thread. shortcut: kept buffers stay until reused or kvstore_fini; free
+ * them on memory pressure if an idle server's RSS ever matters. */
+static void stage_give(KvStore *k, void *buf, uint64_t bytes) {
+    if (!buf) return;
+    void *out = NULL;
+    if (k->stage_mu && xtc_amutex_lock(k->stage_mu, -1) == XTC_OK) {
+        int slot = -1;   /* the first empty one, else the smallest */
+        for (int i = 0; i < KVSTORE_STAGE_MAX && (slot < 0 || k->stage[slot]); i++)
+            if (slot < 0 || !k->stage[i] || k->stage_sz[i] < k->stage_sz[slot]) slot = i;
+        if (k->stage[slot] && k->stage_sz[slot] < bytes) {
+            out = k->stage[slot];
+            k->stage_bytes -= k->stage_sz[slot];
+            k->stage[slot] = NULL;
+        }
+        const uint64_t waiting = (uint64_t)atomic_load(&k->inflight);
+        if (!k->stage[slot] && k->stage_bytes + bytes + waiting <= k->inflight_cap) {
+            k->stage[slot] = buf;
+            k->stage_sz[slot] = bytes;
+            k->stage_bytes += bytes;
+            buf = NULL;
+        }
+        (void)xtc_amutex_unlock(k->stage_mu);
+    }
+    free(out);
+    free(buf);
+}
+
+/* A checkpoint the server is done with: its payload goes back to the
+ * kept buffers. */
+static void ckpt_done(KvStore *k, KvDiskCkpt *c) {
+    if (!c) return;
+    stage_give(k, c->kv, c->kv_bytes ? c->kv_bytes
+                                     : (uint64_t)c->n_tokens * kv_disk_bytes_per_pos(&k->model));
+    c->kv = NULL;
+    ckpt_free(c);
 }
 
 static int64_t now_s(void) { return xtc_clock_real() / 1000000000LL; }
@@ -299,7 +365,7 @@ static void pending_end(KvStore *k, KvPending *p, int ok) {
     if (k->disk) kv_disk_put_finish(k->disk, &p->w, p->c, ok, now_s());
     atomic_fetch_add(ok ? &k->puts : &k->put_drops, 1);
     kvstore_release(k, (uint64_t)p->c->n_tokens * kv_disk_bytes_per_pos(&k->model));
-    ckpt_free(p->c);
+    ckpt_done(k, p->c);
     free(p);
     k->n_pending--;
 }
@@ -326,7 +392,7 @@ static void put_cast(KvStore *k, KvDiskCkpt *c, KvKey key) {
     const uint64_t bytes = (uint64_t)c->n_tokens * kv_disk_bytes_per_pos(&k->model);
     if (!worth_writing(k, c)) {   /* adds too little: not written, not a drop */
         kvstore_release(k, bytes);
-        ckpt_free(c);
+        ckpt_done(k, c);
         return;
     }
     KvPending *p = (KvPending *)calloc(1, sizeof(*p));
@@ -346,12 +412,12 @@ static void put_cast(KvStore *k, KvDiskCkpt *c, KvKey key) {
     free(p);
     if (prep > 0) {   /* a checkpoint on disk already holds it */
         kvstore_release(k, bytes);
-        ckpt_free(c);
+        ckpt_done(k, c);
         return;
     }
     atomic_fetch_add(&k->put_drops, 1);
     kvstore_release(k, bytes);
-    ckpt_free(c);
+    ckpt_done(k, c);
 }
 
 /* The writer's word on the pending write numbered d->seq. The 'D' names
@@ -495,6 +561,7 @@ int kvstore_init(KvStore *k, const char *dir, uint64_t budget_bytes, const KvDis
     k->min_tokens = min_tokens > 0 ? min_tokens : 1;
     k->inflight_cap = KVSTORE_INFLIGHT_CAP;
     k->read_cap = KVSTORE_READ_CAP;
+    if (kvstore_enabled(k) && xtc_amutex_create(&k->stage_mu) != XTC_OK) k->stage_mu = NULL;
     k->child.size = sizeof(k->child);
     k->child.cb = &g_cb;
     k->child.state = k;
@@ -546,8 +613,8 @@ uint64_t kvstore_read_bytes(const KvStore *k, int max) {
 static int put_ckpt(KvStore *k, xtc_pid_t pid, KvDiskCkpt *c, KvKey key, uint64_t bytes) {
     KvPutMsg m = { 'P', c, key };
     if (xtc_svr_cast(pid, &m, sizeof(m)) != XTC_OK) {
-        ckpt_free(c);
         kvstore_release(k, bytes);
+        ckpt_done(k, c);
         atomic_fetch_add(&k->put_drops, 1);
         return -1;
     }
@@ -608,11 +675,16 @@ int kvstore_put_begin(KvStore *k, KvKey key, const int *tokens, int n, int reaso
     c->reason = reason;
     c->kv_key = dk;
     c->tokens = (int *)malloc((size_t)n * sizeof(int));
-    c->kv = (float *)malloc((size_t)n * kv_disk_bytes_per_pos(&k->model));
-    if (!c->tokens || !c->kv) { ckpt_free(c); kvstore_release(k, bytes); return -1; }
+    c->kv = (float *)stage_take(k, bytes, &c->kv_bytes);
+    if (!c->tokens || !c->kv) { ckpt_done(k, c); kvstore_release(k, bytes); return -1; }
     memcpy(c->tokens, tokens, (size_t)n * sizeof(int));
     *out = c;
     return 0;
+}
+
+void kvstore_put_gather(KvStore *k, KvDiskCkpt *c, const RunState *s, int from, int to) {
+    const size_t bpp = kv_disk_bytes_per_pos(&k->model);
+    kv_disk_gather(&k->model, s, from, to, (float *)((char *)c->kv + (size_t)from * bpp));
 }
 
 int kvstore_put_end(KvStore *k, KvDiskCkpt *c, KvKey key) {
@@ -626,7 +698,7 @@ int kvstore_put_end(KvStore *k, KvDiskCkpt *c, KvKey key) {
 
 void kvstore_put_abort(KvStore *k, KvDiskCkpt *c) {
     kvstore_release(k, (uint64_t)c->n_tokens * kv_disk_bytes_per_pos(&k->model));
-    ckpt_free(c);
+    ckpt_done(k, c);
 }
 
 int kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *tokens, int n,
@@ -713,4 +785,9 @@ void kvstore_fini(KvStore *k) {
     k->events = NULL;
     free(k->keys);
     k->keys = NULL;
+    for (int i = 0; i < KVSTORE_STAGE_MAX; i++) free(k->stage[i]);
+    memset(k->stage, 0, sizeof(k->stage));
+    k->stage_bytes = 0;
+    if (k->stage_mu) xtc_amutex_destroy(k->stage_mu);
+    k->stage_mu = NULL;
 }

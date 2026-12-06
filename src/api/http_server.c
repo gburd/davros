@@ -815,6 +815,7 @@ static void handle_health(Conn *c, const char *extra_headers) {
 typedef struct {
     int       slots, in_use, waiting, pressure_drops;
     long long kv_committed, preemptions, spec_proposed, spec_accepted, queued_tokens;
+    long long demotes, demotes_abandoned, demotes_wasted;
     long long admit_waits;
 } EngineTotals;
 
@@ -830,6 +831,11 @@ static EngineTotals engine_totals(ApiContext *ctx) {
         t.admit_waits += atomic_load(&sh->admit_waits);
         t.kv_committed += (long long)atomic_load(&sh->kv_committed);
         t.preemptions += batch_core_preemptions(sh->core);
+        long long dd, da, dw;
+        batch_core_demotes(sh->core, &dd, &da, &dw);
+        t.demotes += dd;
+        t.demotes_abandoned += da;
+        t.demotes_wasted += dw;
         t.spec_proposed += batch_core_spec_proposed(sh->core);
         t.spec_accepted += batch_core_spec_accepted(sh->core);
     }
@@ -1201,6 +1207,30 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             davros_log_dropped(),
             (unsigned long long)atomic_load(&ctx->engine.fence_waits), et.admit_waits);
     size_t len = strlen(buf);
+    /* The demote counters (row 3-62), with --kv-disk-dir: a format string of
+     * their own keeps the one above under C99's 4095 characters. */
+    if (kvstore_enabled(&ctx->kv_store) && len < METRICS_CAP) {
+        snprintf(buf + len, METRICS_CAP - len,
+                 "# HELP davros_kv_disk_demotes_total Block-cache sequences copied to the disk"
+                 " store ahead of their eviction (--kv-disk-dir with --parallel).\n"
+                 "# TYPE davros_kv_disk_demotes_total counter\n"
+                 "davros_kv_disk_demotes_total %lld\n"
+                 "# HELP davros_kv_disk_demote_abandoned_total Demotes stopped because a request"
+                 " took the sequence again while it was copied.\n"
+                 "# TYPE davros_kv_disk_demote_abandoned_total counter\n"
+                 "davros_kv_disk_demote_abandoned_total %lld\n"
+                 "# HELP davros_kv_disk_demote_wasted_total Demoted sequences a request took again"
+                 " from the block cache (a disk write it did not need).\n"
+                 "# TYPE davros_kv_disk_demote_wasted_total counter\n"
+                 "davros_kv_disk_demote_wasted_total %lld\n"
+                 "# HELP davros_kv_disk_demote_missed_total Block-cache sequences evicted before a"
+                 " demote wrote them (the disk may still hold their prompt's checkpoint).\n"
+                 "# TYPE davros_kv_disk_demote_missed_total counter\n"
+                 "davros_kv_disk_demote_missed_total %lld\n",
+                 et.demotes, et.demotes_abandoned, et.demotes_wasted,
+                 (long long)atomic_load(&ctx->kv_store.demote_missed));
+        len = strlen(buf);
+    }
     if (otlp_enabled() && len < METRICS_CAP) {
         long long ex = 0, dr = 0, fb = 0;
         otlp_stats(&ex, &dr, &fb);
@@ -5314,6 +5344,17 @@ static void put_cached(void *ud, const RunState *s, const int *tokens, int n, Kv
     (void)kvstore_put_state((KvStore *)ud, key, s, tokens, n, KV_DISK_SHUTDOWN);
 }
 
+/* Paged engine cores demote what they evict to the disk store. */
+static void kv_demote_setup(ApiContext *ctx) {
+    if (!kvstore_enabled(&ctx->kv_store)) return;
+    for (int k = 0; k < engines_n(ctx); k++) {
+        EngineShared *sh = engine_at(ctx, k);
+        /* -1 also for a core with no block cache (contiguous slots, device
+         * parts), which evicts nothing. */
+        if (sh->core) (void)batch_core_demote_to(sh->core, &ctx->kv_store);
+    }
+}
+
 /* The index of engine sh (0 = ctx->engine), -1 when it is none of them
  * (a served model's engine). */
 static int engine_index(ApiContext *ctx, const EngineShared *sh) {
@@ -5763,6 +5804,7 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
         sh->capacity = ctx->parallel_slots > 0 ? ctx->parallel_slots : 1;
         pe = start_devices(ctx) != 0 ? TN_ERR_THREAD_CREATE : start_engines(ctx);
         if (pe == TN_OK) kv_events_setup(ctx);
+        if (pe == TN_OK) kv_demote_setup(ctx);
     }
     if (pe == TN_OK) {
         /* The startup probes (placement, the MoE split's groups, an

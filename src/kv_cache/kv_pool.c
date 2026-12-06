@@ -13,6 +13,27 @@
 #include <xtc.h>
 #include <xtc_prob.h>
 
+/* kv_pool_on_evict's state: the callback, a mark per block, and scratch
+ * for one chain. A block's mark: 0 none; DM_PASSED its chain went to fn
+ * (or a longer one holding it was demoted); DM_LEAF also the last block
+ * of a demoted chain, so a hit on it is a wasted write (wasted). */
+enum { DM_PASSED = 1, DM_LEAF = 2 };
+struct KvPoolEvict {
+    KvPoolChainFn  fn;
+    void          *ud;
+    unsigned char *demoted;   /* [n_blocks] */
+    int           *table;     /* [n_blocks] */
+    int           *tokens;    /* [n_blocks][block_size] */
+};
+
+static void kv_pool_evict_free(struct KvPoolEvict *ev) {
+    if (!ev) return;
+    free(ev->demoted);
+    free(ev->table);
+    free(ev->tokens);
+    free(ev);
+}
+
 void kv_pool_free(KvPool *p) {
     if (!p) return;
     if (p->file.base) {
@@ -29,6 +50,7 @@ void kv_pool_free(KvPool *p) {
     free(p->events); free(p->ev_tokens);
     free(p->admitted);
     xtc_bloom_destroy(p->seen);
+    kv_pool_evict_free(p->evict);
     memset(p, 0, sizeof(*p));
 }
 
@@ -280,6 +302,23 @@ static void unregister(KvPool *p, int b) {
     p->cached[b] = 0;
 }
 
+static int chain_of(const KvPool *p, int leaf, int *table, int *tokens);
+
+/* Cached block b is about to be handed out again: the chain ending at it
+ * goes to the evict callback, unless it was passed or demoted already (b,
+ * then the blocks before it, leave in turn: the cached free list frees a
+ * sequence's tail first). shortcut: a block evicted while a registered
+ * block still extends it passes only the chain up to it; the longer one
+ * goes stale with it (its link names b's old generation). */
+static void demote(KvPool *p, int b) {
+    struct KvPoolEvict *ev = p->evict;
+    if (ev->demoted[b]) return;
+    const int n = chain_of(p, b, ev->table, ev->tokens);
+    if (n <= 0) return;
+    ev->fn(ev->ud, ev->table, n, ev->tokens, p->key[b]);
+    for (int i = 0; i < n; i++) ev->demoted[ev->table[i]] = DM_PASSED;
+}
+
 int kv_pool_alloc(KvPool *p) {
     int h = p->head[0];
     /* A cached block to evict comes off probation first. */
@@ -290,7 +329,12 @@ int kv_pool_alloc(KvPool *p) {
     int b = p->head[l];
     if (b < 0) return -1;
     list_remove(p, l, b);
-    if (p->cached[b]) { unregister(p, b); p->evictions++; }
+    if (p->cached[b]) {
+        if (p->evict) demote(p, b);
+        unregister(p, b);
+        p->evictions++;
+    }
+    if (p->evict) p->evict->demoted[b] = 0;
     p->gen[b]++;               /* its old children no longer name it */
     p->ref[b] = 1;
     p->touched[b] = 1;
@@ -365,6 +409,10 @@ static int seen_before(KvPool *p, uint64_t h) {
 }
 
 void kv_pool_take(KvPool *p, int b) {
+    if (p->evict && p->evict->demoted[b] == DM_LEAF) {   /* demoted, then wanted again */
+        p->evict->demoted[b] = DM_PASSED;
+        p->demote_wasted++;
+    }
     if (p->ref[b] == 0) list_remove(p, list_of(p, b), b);
     p->ref[b]++;
     admit(p, b);   /* a hit */
@@ -534,4 +582,67 @@ size_t kv_pool_bytes_per_pos(const KvPool *p) {
     size_t row = p->kv_type == KV_TYPE_F32 ? (size_t)p->head_dim * sizeof(float)
                                            : (size_t)p->row_bytes + (size_t)p->row_scales * sizeof(float);
     return (p->k_only ? 1 : 2) * row * (p->rows_per_block / (size_t)p->block_size);
+}
+
+/* The first block in eviction order (kv_pool_alloc's: probation, then
+ * the LRU, from its head) that is cached, free and not demoted, and
+ * whose chain is live; *at its index in that order. */
+static int demote_candidate(const KvPool *p, int *table, int *tokens, int *n, int *at) {
+    const int lists[2] = { 2, 1 };
+    *at = 0;
+    for (int li = 0; li < 2; li++)
+        for (int b = p->head[lists[li]]; b >= 0; b = p->next[b], (*at)++) {
+            if (p->evict->demoted[b]) continue;
+            *n = chain_of(p, b, table, tokens);
+            if (*n > 0) return b;
+        }
+    return -1;
+}
+
+int kv_pool_demote_next(const KvPool *p, int *table, int *tokens, KvKey *key, int *dist) {
+    int n = 0, at = 0;
+    if (!p->evict) return 0;
+    const int b = demote_candidate(p, table, tokens, &n, &at);
+    if (b < 0) return 0;
+    *key = p->key[b];
+    /* kv_pool_alloc first takes list 0's used blocks (freed to its front),
+     * then evicts while more blocks are cached than keep_cached, then takes
+     * list 0's never-used ones, then evicts the rest. */
+    int used = 0;
+    for (int f = p->head[0]; f >= 0 && p->touched[f]; f = p->next[f]) used++;
+    const int over = p->n_list[1] + p->n_list[2] - p->keep_cached;
+    *dist = used + at + (at >= over ? p->n_list[0] - used : 0);
+    return n;
+}
+
+int kv_pool_chain_live(const KvPool *p, const int *table, const int *gen, int n) {
+    for (int i = 0; i < n; i++)
+        if (p->gen[table[i]] != gen[i] || !p->cached[table[i]]) return 0;
+    return 1;
+}
+
+void kv_pool_set_demoted(KvPool *p, const int *table, int n, int written) {
+    if (!p->evict || n <= 0) return;
+    for (int i = 0; i < n; i++)
+        if (!p->evict->demoted[table[i]]) p->evict->demoted[table[i]] = DM_PASSED;
+    if (written) p->evict->demoted[table[n - 1]] = DM_LEAF;
+}
+
+int kv_pool_on_evict(KvPool *p, KvPoolChainFn fn, void *ud) {
+    const size_t nb = (size_t)p->n_blocks;
+    struct KvPoolEvict *ev = (struct KvPoolEvict *)calloc(1, sizeof(*ev));
+    if (ev) {
+        ev->demoted = (unsigned char *)calloc(nb, 1);
+        ev->table = (int *)malloc(nb * sizeof(int));
+        ev->tokens = (int *)malloc(nb * (size_t)p->block_size * sizeof(int));
+    }
+    if (!ev || !ev->demoted || !ev->table || !ev->tokens) {
+        kv_pool_evict_free(ev);
+        return -1;
+    }
+    ev->fn = fn;
+    ev->ud = ud;
+    kv_pool_evict_free(p->evict);
+    p->evict = ev;
+    return 0;
 }

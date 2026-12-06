@@ -26,6 +26,8 @@
  *     drops, and its supervisor restarts it for the next put; an extension
  *     being written leaves the checkpoint it extends readable; a 'D' not
  *     from the writer frees nothing; a pending write counts as held.
+ *   - a put built in pieces loads back whole, a cancelled one is not
+ *     counted, and a written put's buffer serves the next put.
  */
 #include "test_harness.h"
 #include "kv_cache/kv_disk.h"
@@ -94,7 +96,7 @@ static int put(KvDisk *d, const KvDiskModel *m, int base, int n, int64_t now) {
     for (int i = 0; i < n; i++) toks[i] = base + i;
     float *kv = (float *)malloc((size_t)n * kv_disk_bytes_per_pos(m));
     kv_disk_gather(m, &s, 0, n, kv);
-    KvDiskCkpt c = { toks, n, kv, KV_DISK_COLD, g_put_key };
+    KvDiskCkpt c = { toks, n, kv, KV_DISK_COLD, g_put_key, 0 };
     int rc = kv_disk_put(d, &c, now);
     free(kv);
     return rc;
@@ -125,6 +127,7 @@ static int loads(KvDisk *d, const KvDiskModel *m, int base, int n, int want, int
 static void nap(void) {   /* a coarse directory mtime must move */
     (void)xtc_thrd_sleep_ns(20LL * 1000000LL);
 }
+
 
 static int files(void) {
     xtc_fs_dir_t *dd = NULL;
@@ -944,6 +947,117 @@ static void test_writer_protocol(void) {
     run_store_app(pending_held_driver);
 }
 
+/* test_put_pieces's store and app, and the driver's result. */
+static KvStore g_ps;
+static xtc_app_t *g_papp;
+static atomic_int g_pdone;
+
+/* Waits on this proc until the store's puts are written. */
+static void wait_written(long long n) {
+    for (int i = 0; i < 2000 && atomic_load(&g_ps.puts) + atomic_load(&g_ps.put_drops) < n; i++)
+        (void)xtc_proc_sleep(2LL * 1000000LL);
+}
+
+/* The driver proc: a put in pieces (two, out of order) loads back as the
+ * cache it was copied from; a cancelled one is neither written nor
+ * dropped; a later put takes a written put's buffer instead of a new one,
+ * and a buffer larger than inflight_cap is not kept. */
+static void pieces_driver(void *arg) {
+    (void)arg;
+    KvStore *k = &g_ps;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    int toks[MAXSEQ];
+    for (int i = 0; i < 128; i++) toks[i] = 7000 + i;
+    fill(5, 128);
+    RunState s = state(g_k, g_v);
+    KvDiskCkpt *p = NULL;
+    TEST_ASSERT(kvstore_put_begin(k, key0, toks, 128, KV_DISK_COLD, &p) == 0 && p,
+                "a put begins");
+    kvstore_put_gather(k, p, &s, 64, 128);
+    kvstore_put_gather(k, p, &s, 0, 64);
+    TEST_ASSERT_EQ(kvstore_put_end(k, p, key0), 0, "and is handed over once whole");
+    wait_written(1);
+    TEST_ASSERT_EQ((int)atomic_load(&k->puts), 1, "written");
+    static float lk[L * H * MAXSEQ * HD], lv[L * H * MAXSEQ * HD];
+    RunState ls = state(lk, lv);
+    TEST_ASSERT_EQ(kvstore_load(k, key0, &ls, toks, 128, 0, 128), 128, "it loads back whole");
+    int same = 1;
+    for (int p2 = 0; p2 < 128; p2++)
+        for (int l = 0; l < L; l++) for (int h = 0; h < H; h++) for (int d = 0; d < HD; d++) {
+            size_t i = KV_CACHE_IDX(l, h, p2, d, H, MAXSEQ, HD);
+            same &= lk[i] == val(5, l, h, p2, d) && lv[i] == -val(5, l, h, p2, d);
+        }
+    TEST_ASSERT(same, "with the rows of both pieces");
+    TEST_ASSERT(atomic_load(&k->inflight) == 0 && k->stage_bytes > 0,
+                "its bytes released and its buffer kept");
+
+    for (int i = 0; i < 128; i++) toks[i] = 8000 + i;
+    (void)kvstore_put_begin(k, key0, toks, 100, KV_DISK_COLD, &p);
+    TEST_ASSERT(p != NULL && atomic_load(&k->stage_hits) == 1, "the next put takes it");
+    TEST_ASSERT_EQ((int)k->stage_bytes, 0, "and none is kept while it holds it");
+    kvstore_put_abort(k, p);
+    TEST_ASSERT_EQ((long long)k->stage_bytes, (long long)(128 * kv_disk_bytes_per_pos(&k->model)),
+                   "it comes back at its own size, not the shorter put's");
+    TEST_ASSERT(atomic_load(&k->inflight) == 0 && atomic_load(&k->put_drops) == 0 &&
+                k->stage_bytes > 0, "a cancel gives back its bytes and its buffer, uncounted");
+
+    k->inflight_cap = 64 * kv_disk_bytes_per_pos(&k->model);
+    for (int i = 0; i < KVSTORE_STAGE_MAX; i++) {   /* start with none kept */
+        free(k->stage[i]);
+        k->stage[i] = NULL;
+    }
+    k->stage_bytes = 0;
+    for (int i = 0; i < 128; i++) toks[i] = 9000 + i;
+    (void)kvstore_put_begin(k, key0, toks, 128, KV_DISK_COLD, &p);
+    TEST_ASSERT(p != NULL, "one put over the cap is taken when none waits");
+    kvstore_put_gather(k, p, &s, 0, 128);
+    (void)kvstore_put_end(k, p, key0);
+    wait_written(2);
+    TEST_ASSERT_EQ((int)k->stage_bytes, 0, "but a buffer over the cap is not kept");
+    atomic_store(&g_pdone, 1);
+}
+
+static void *pieces_stopper(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 1200 && !atomic_load(&g_pdone); i++) (void)xtc_thrd_sleep_ns(10000000LL);
+    xtc_app_drain_report_t rep = XTC_APP_DRAIN_REPORT_INIT;
+    (void)xtc_app_shutdown(g_papp, 5LL * 1000000000LL, 2LL * 1000000000LL, &rep);
+    return NULL;
+}
+
+/* kvstore_put_begin/gather/end/abort and the kept put buffers (row
+ * 3-62), through a running kvstore server. */
+static void test_put_pieces(void) {
+    clear_dir();
+    KvDiskModel m = model(11);
+    kvstore_init(&g_ps, g_dir, 1 << 20, &m, 1);
+    xtc_app_opts_t ao = XTC_APP_OPTS_INIT;
+    ao.no_tuning_check = 1;
+    TEST_ASSERT(xtc_app_create(&ao, &g_papp) == XTC_OK, "app");
+    kvstore_prepare(&g_ps, xtc_app_registry(g_papp));
+    xtc_child_spec_t kids[3] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
+    kids[0].name = kids[0].reg_name = "kvstore";
+    kids[0].fn = xtc_svr_child_main;
+    kids[0].arg = &g_ps.child;
+    kids[0].policy = XTC_RESTART_TRANSIENT;
+    kids[1].name = kids[1].reg_name = KVSTORE_WRITER;
+    kids[1].fn = kvstore_writer_main;
+    kids[1].arg = &g_ps;
+    kids[1].policy = XTC_RESTART_TRANSIENT;
+    kids[2].name = "driver";
+    kids[2].fn = pieces_driver;
+    kids[2].policy = XTC_RESTART_TEMPORARY;
+    TEST_ASSERT(xtc_app_start(g_papp, kids, 3) == XTC_OK, "start");
+    pthread_t st;
+    pthread_create(&st, NULL, pieces_stopper, NULL);
+    (void)xtc_app_run(g_papp);
+    pthread_join(st, NULL);
+    TEST_ASSERT(atomic_load(&g_pdone), "the driver finished");
+    xtc_app_destroy(g_papp);
+    kvstore_fini(&g_ps);
+    clear_dir();
+}
+
 int main(void) {
     snprintf(g_dir, sizeof(g_dir), "%s", tn_test_tmp("kvdisk-XXXXXX"));
     if (!mkdtemp(g_dir)) { printf("mkdtemp failed\n"); return 1; }
@@ -965,6 +1079,7 @@ int main(void) {
     test_lookup_behind_writes();
     test_writer_killed();
     test_writer_protocol();
+    test_put_pieces();
     (void)xtc_fs_rmdir(g_dir);
     TEST_SUMMARY();
 }
