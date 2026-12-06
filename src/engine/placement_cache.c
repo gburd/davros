@@ -152,7 +152,7 @@ int placement_cache_load(const char *dir, uint64_t key, int slots, PlacementEntr
 
 /* NB: bump when plan_split's or plan_pipeline's measurement or rule
  * changes: the key holds no davros version, so an old file would be used. */
-#define PLACEMENT_SPLIT_TAG "davros-placement-split 1"
+#define PLACEMENT_SPLIT_TAG "davros-placement-split 2"
 
 int placement_split_save(const char *dir, uint64_t key, const PlacementSplit *e) {
     char path[1024], line[128];
@@ -173,7 +173,7 @@ int placement_split_load(const char *dir, uint64_t key, int n_layers, PlacementS
     int n = sscanf(text, "%31s %7s %" SCNx64 " %d %d", tag, ver, &k, &x.gpu_layers, &x.pipe_min);
     free(text);
     snprintf(got, sizeof(got), "%s %s", tag, ver);
-    if (n != 5 || strcmp(got, PLACEMENT_SPLIT_TAG) != 0 || k != key || x.gpu_layers < 1 ||
+    if (n != 5 || strcmp(got, PLACEMENT_SPLIT_TAG) != 0 || k != key || x.gpu_layers < 0 ||
         x.gpu_layers >= n_layers || x.pipe_min < 0 || x.pipe_min > PLACEMENT_SPLIT_PIPE_MAX)
         return 0;
     *e = x;

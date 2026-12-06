@@ -21,24 +21,18 @@ static double cost_at(PlacementCost c, int layers) {
     return layers <= 0 ? 0.0 : c.fixed + c.per_layer * (double)layers;
 }
 
-int placement_pick_split(int n, int g_min, int g_max, PlacementCost cpu, PlacementCost gpu,
-                         double *step) {
-    if (g_max < g_min) {
-        if (step) *step = 0;
-        return g_max;
-    }
-    int best = g_max;
-    double best_t = -1;
-    for (int g = g_max; g >= g_min; g--) {
-        double c = cost_at(cpu, n - g), gt = cost_at(gpu, g);
-        double t = c > gt ? c : gt;
-        if (best_t < 0 || t < best_t) {
-            best_t = t;
-            best = g;
-        }
-    }
-    if (step) *step = best_t;
-    return best;
+/* A split's seconds for a step of rows rows as it runs, with g of pl's n
+ * layers on the GPU: its parts one after the other at rows (pl's lines),
+ * or the two-group pipeline's round, 2 x max of the parts at half the
+ * rows (ch, gh), when that pays by placement_pick_pipeline's rule. *serial
+ * gets the first, *piped whether the pipeline's is taken. */
+static double split_step(const PlacementLayers *pl, PlacementCost ch, PlacementCost gh, int rows,
+                         int g, double *serial, int *piped) {
+    double c = cost_at(pl->cpu, pl->n - g), gt = cost_at(pl->gpu, g);
+    double c_half = cost_at(ch, pl->n - g), g_half = cost_at(gh, g);
+    *serial = c + gt;
+    *piped = rows >= 2 && placement_pick_pipeline(c_half, g_half, c, gt, PLACEMENT_PIPE_MARGIN);
+    return *piped ? 2.0 * (c_half > g_half ? c_half : g_half) : *serial;
 }
 
 /* Linear in rows through (r0, a) and (r1, b), clamped at 0. */
@@ -61,11 +55,44 @@ void placement_costs_at(const PlacementProbe *pr, int n, int rows, PlacementCost
 }
 
 int placement_pick_layers_at(PlacementLayers *pl, const PlacementProbe *pr, int n, int rows,
-                             double *serial) {
+                             double margin) {
+    /* The lines at the step's rows, and at the pipeline groups' (the
+     * larger group of an odd count). */
+    PlacementCost ch = { 0, 0 }, gh = { 0, 0 };
     placement_costs_at(pr, n, rows, &pl->cpu, &pl->gpu);
-    int g = placement_pick_split(pl->n, 1, pl->g_max, pl->cpu, pl->gpu, NULL);
-    if (serial) *serial = cost_at(pl->cpu, pl->n - g) + cost_at(pl->gpu, g);
-    return g;
+    if (rows >= 2) placement_costs_at(pr, n, (rows + 1) / 2, &ch, &gh);
+    pl->split = 0;
+    pl->split_step = pl->serial = 0;
+    pl->piped = 0;
+    /* The fastest split as it runs; from the most GPU layers down, so a
+     * tie keeps the larger count. */
+    for (int g = pl->g_max; g >= 1; g--) {
+        double serial = 0;
+        int piped = 0;
+        double t = split_step(pl, ch, gh, rows, g, &serial, &piped);
+        if (pl->split == 0 || t < pl->split_step) {
+            pl->split = g;
+            pl->split_step = t;
+            pl->serial = serial;
+            pl->piped = piped;
+        }
+    }
+    /* The CPU alone unless the split beats it by more than margin. */
+    if (pl->cpu_all > 0 && pl->split_step * (1.0 + margin) >= pl->cpu_all) return 0;
+    /* A line whose slope noise clamped at 0 prices any layer count the
+     * same (arnold's UHD at 8 rows: a CPU part of any size at 62 ms):
+     * no measured win, so the measured CPU alone. */
+    int flat = pl->cpu.per_layer <= 0 || pl->gpu.per_layer <= 0 ||
+               (rows >= 2 && (ch.per_layer <= 0 || gh.per_layer <= 0));
+    if (pl->cpu_all > 0 && flat) return 0;
+    return pl->split;
+}
+
+int placement_split_serves(const PlacementLayers *pl, int pipe_min, int slots, double margin) {
+    /* Only a two-group pick that the pipeline decision does not serve at
+     * full load is costed again, as the parts run: one after the other. */
+    if (!pl->piped || pl->cpu_all <= 0 || (pipe_min > 0 && pipe_min <= slots)) return 1;
+    return pl->serial * (1.0 + margin) < pl->cpu_all;
 }
 
 int placement_pick_data(double gpu_tps, double both_tps, double margin) {

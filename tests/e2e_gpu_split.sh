@@ -406,6 +406,27 @@ if [ -n "$LVP" ]; then
     else
         fail "auto with llvmpipe: devices $mode, $(grep '^\[placement\] auto: at' "$TMP/server.log")"
     fi
+    # The same with 300 MB of RAM free (row 5-25): llvmpipe's part no
+    # longer holds the model whole (0.4 GB still does), so auto weighs a
+    # layer split, each costed as it runs, against the CPU alone, which
+    # wins (before, the split kept at least one layer on the GPU and never
+    # compared).
+    mkdir -p "$TMP/lcache"
+    DAVROS_CACHE_DIR="$TMP/lcache" DAVROS_TEST_FREE_RAM=300000000 \
+        start_server --device "vulkan:$LVP" --parallel 4 || exit 1
+    mode=$(curl -s --max-time 10 "http://127.0.0.1:$PORT/v1/config" |
+           python3 -c 'import json,sys
+print(json.load(sys.stdin)["features"]["placement"]["devices"])')
+    lvp_ans=$(ask)
+    stop_server
+    if [ "$mode" = "['cpu0']" ] &&
+       grep -q '^\[placement\] auto: .* split by layers' "$TMP/server.log" &&
+       grep -q '^\[placement\] auto: the CPU alone beats the split' "$TMP/server.log" &&
+       [ "$lvp_ans" = "$ref" ]; then
+        pass "auto, llvmpipe holding part of the model: the CPU alone beats every split"
+    else
+        fail "auto, llvmpipe split: devices $mode, $(grep -m1 'best split' "$TMP/server.log")"
+    fi
     mkdir -p "$TMP/gcache"
     DAVROS_CACHE_DIR="$TMP/gcache" start_server --device "vulkan:$LVP" --parallel 4 \
         --gpu-layers all || exit 1
@@ -454,10 +475,12 @@ if [ -n "$LVP" ]; then
     # GPU widens IQ2_XS to Q8_0, so SmolLM2-1.7B IQ2_XS (0.54 GB of file)
     # takes about 1.9 GB on llvmpipe. With 1.4 GB free, auto splits by
     # layers instead of making the whole-model part (which the file's share
-    # said fits). 16 rows a step and no extra probe rounds keep auto's
-    # probes short, and the start may take 10 minutes on a loaded host, so
-    # a build that makes the whole-model part fails the check below rather
-    # than the wait.
+    # said fits), and then serves on the CPU, faster than any split on
+    # llvmpipe (5-25). A second start forces the most layers auto found
+    # room for, so an IQ split part is still sized and built. 16 rows a
+    # step and no extra probe rounds keep auto's probes short, and the
+    # start may take 10 minutes on a loaded host, so a build that makes the
+    # whole-model part fails the check below rather than the wait.
     IQ=${DAVROS_GPU_SPLIT_IQ_MODEL:-}
     if [ -n "$IQ" ] && [ -f "$IQ" ]; then
         DAVROS_CACHE_DIR="$TMP/iqcache" DAVROS_TEST_FREE_RAM=1400000000 MODEL="$IQ" \
@@ -465,11 +488,24 @@ if [ -n "$LVP" ]; then
             start_server --device "vulkan:$LVP" --parallel 4 --parallel-batch 16 || exit 1
         iq=$(device)
         stop_server
+        gmax=$(sed -n 's/^\[placement\] auto: the GPU holds at most \([0-9]*\) of .*/\1/p' \
+                   "$TMP/server.log" | head -1)
         if grep -q 'positions of KV do not fit .*: split by layers' "$TMP/server.log" &&
-           [ "${iq#* }" -lt 24 ]; then
-            pass "auto, an IQ2_XS model whose Q8_0 copy does not fit: split by layers ($iq)"
+           [ "$iq" = "cpu 0" ] && [ -n "$gmax" ]; then
+            pass "auto, an IQ2_XS model whose Q8_0 copy does not fit: no whole-model part, the CPU"
         else
             fail "auto, IQ2_XS in 1.4 GB: $iq, $(grep -m1 '^\[GPU\]' "$TMP/server.log")"
+        fi
+        DAVROS_TEST_FREE_RAM=1400000000 MODEL="$IQ" READY_TRIES=1200 \
+            start_server --device "vulkan:$LVP" --parallel 4 --parallel-batch 16 \
+            --gpu-layers "${gmax:-1}" || exit 1
+        iq=$(device)
+        iq_ans=$(ask)
+        stop_server
+        if [ "$iq" = "vulkan ${gmax:-1}" ] && [ -n "$iq_ans" ]; then
+            pass "IQ2_XS split part of the $gmax layers auto found room for: built, serves"
+        else
+            fail "IQ2_XS --gpu-layers ${gmax:-1}: $iq, $(grep -m1 '^\[GPU\]' "$TMP/server.log")"
         fi
     else
         echo "  (DAVROS_GPU_SPLIT_IQ_MODEL not set: the IQ fit check skipped)"

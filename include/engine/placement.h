@@ -9,10 +9,12 @@
  *   - data mode is taken only when both devices running at the same time
  *     beat the better one alone (placement_pick_data: so a CPU that slows
  *     a GPU on the same die, or the fence-waiting thread, is counted);
- *   - a model that does not fit is split by layers: placement_pick_split
- *     takes per-layer step times on each device and the most layers the
- *     GPU holds, and returns the GPU layer count with the smallest
- *     max(cpu stage, gpu stage), the two-group pipeline's step;
+ *   - a model that does not fit is split by layers: placement_pick_layers_at
+ *     takes per-layer step times on each device, the most layers the GPU
+ *     holds and the CPU's step for the whole model, and returns the GPU
+ *     layer count whose step, as the split runs (its parts in turn, or
+ *     the two-group pipeline), is the smallest, or 0 when the CPU alone
+ *     is faster;
  *   - a model whose weights fit, with a full context for every request or
  *     a shorter one, runs whole on the faster device, or on both
  *     (placement_pick_fit): a split of a model both devices hold beats
@@ -32,19 +34,19 @@ typedef struct {
  * close measurements). */
 PlacementCost placement_cost_fit(int a, double t_a, int b, double t_b);
 
-/* GPU layers g in [g_min, g_max] (layers n - g .. n - 1 on the GPU, the
- * rest on the CPU) that minimise the pipeline's step, max(cpu(n - g),
- * gpu(g)); the larger g on a tie (less host traffic). g_max < g_min
- * returns g_max. *step gets the predicted step seconds (may be NULL). */
-int placement_pick_split(int n, int g_min, int g_max, PlacementCost cpu, PlacementCost gpu,
-                         double *step);
-
 /* auto's layer split for a model that does not fit the GPU whole: n
  * layers, the GPU holds at most g_max of them with the KV of every
- * request, and each device's cost line. */
+ * request, and cpu_all, the whole model's step on the CPU at the rows the
+ * split is picked for (0: the CPU alone is not a choice). The pick fills
+ * the rest. */
 typedef struct {
     int n, g_max;
-    PlacementCost cpu, gpu;
+    double cpu_all;
+    PlacementCost cpu, gpu;   /* the lines at the rows picked for */
+    int    split;             /* the best split's GPU layers (0: none) */
+    double split_step;        /* its seconds a step at those rows, as it runs */
+    double serial;            /* its parts one after the other */
+    int    piped;             /* its step is the two-group pipeline's */
 } PlacementLayers;
 
 /* Both devices' cost lines measured at one row count per step (auto's
@@ -62,13 +64,40 @@ void placement_costs_at(const PlacementProbe *pr, int n, int rows, PlacementCost
                         PlacementCost *gpu);
 
 /* auto's GPU layer count for `rows` decode rows a step (one per active
- * request): pl->cpu and pl->gpu become the lines at that row count
- * (placement_costs_at), then placement_pick_split over [1, pl->g_max]
- * picks the smallest pipeline step. pl->g_max is the VRAM bound for that
- * many requests. *serial gets the split's step with its parts run one
- * after the other (may be NULL). */
+ * request), each split costed the way it runs (row 5-25, 2026-12-06): its
+ * parts one after the other, cpu(rows) + gpu(rows), or, from 2 rows, the
+ * two-group pipeline, 2 x max(cpu(rows / 2), gpu(rows / 2)), when that is
+ * faster by PLACEMENT_PIPE_MARGIN (placement_pick_pipeline's rule). The
+ * lines at each row count come from the probes (placement_costs_at), so
+ * the probes should hold rows and rows / 2. The best split over
+ * [1, pl->g_max] (the larger count on a tie: less host traffic) goes in
+ * pl->split, and is returned when it beats pl->cpu_all by more than
+ * margin and every line it used has a slope above 0; else 0, the CPU
+ * alone (with no pl->cpu_all, the best split). On a UHD 630 beside an
+ * i7-8850H,
+ * SmolLM2-1.7B Q8_0 at 1 request took 155.7 ms a step with 8 of 24
+ * layers on the GPU against 112.8 on the CPU alone, while the pipeline's
+ * cost the old rule ranked by said 79.1. pl->g_max is the VRAM bound for
+ * that many requests. Fills pl's lines at rows and the split's fields. */
 int placement_pick_layers_at(PlacementLayers *pl, const PlacementProbe *pr, int n, int rows,
-                             double *serial);
+                             double margin);
+
+/* The margin a split must beat the CPU alone by (row 5-25): a split costs
+ * host traffic every step, and its predicted step is a model of two
+ * probed parts, so a small predicted gain is not taken. */
+#define PLACEMENT_SPLIT_MARGIN 0.10
+
+/* Whether auto's split pick pl (placement_pick_layers_at's, which chose
+ * a split) still beats the CPU alone in the mode the server runs it: the
+ * pipeline decision, measured after the pick on the real parts, serves
+ * two groups from pipe_min requests (0: never). A pick costed as two
+ * groups that runs one part after the other at `slots` requests (pipe_min
+ * 0 or above slots) is weighed again at its serial step, by margin; any
+ * other pick, or one with no CPU-alone step, stands. Returns 1 to serve
+ * the split, 0 for the CPU alone (review w8-place-6 F2: on a UHD 630 at
+ * 8 requests a pick of 215 ms a step as two groups against the CPU's 264
+ * served serially, at 505, and 25% below the CPU alone). */
+int placement_split_serves(const PlacementLayers *pl, int pipe_min, int slots, double margin);
 
 /* 1 when serving on both devices at once (tokens per second both_tps, the
  * two together) beats the GPU alone (gpu_tps) by more than margin, else 0.

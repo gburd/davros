@@ -4,6 +4,37 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-06: auto costs a layer split as it runs, and weighs the CPU alone (wip/w8-place-25, ROADMAP 5.4, row 5-25)
+
+- What: plan_split (cli/device_setup.c) probes two splits, 1 and g_max / 2 GPU layers, each CPU
+  part holding the layers before its GPU part (so the CPU line runs through the 1-layer split's n
+  - 1 layers), at the step's rows and at half of them, and the whole model on the CPU at the
+  step's rows (probe_cpu_all, a one-slot 64-position part). placement_pick_layers_at
+  (engine/placement.c) costs each GPU layer count as it runs: its parts one after the other, or
+  from 2 rows the two-group round, 2 x max(cpu, gpu) at half the rows, when
+  placement_pick_pipeline's rule says that pays. The fastest split must beat the CPU alone by
+  PLACEMENT_SPLIT_MARGIN (10%), else the split's answer is 0 GPU layers and device_setup serves on
+  the CPU alone; a cost line with a slope at or below 0 gives the CPU alone too. After
+  plan_pipeline, placement_split_serves weighs a two-group pick that runs serially at --parallel
+  against the CPU alone again (a loss: the CPU alone, cached as 0). The split cache keeps a 0 (tag
+  2; tag 1 files are misses). A split picked with no CPU-alone step warns and is not cached. One
+  GPU layer that fits is now probed too (it was taken unprobed). placement_pick_split is gone (its
+  one caller was placement_pick_layers_at).
+- Why: the split always kept a GPU layer, never compared the CPU alone, and ranked splits by
+  the pipeline's max(cpu, gpu) even at one request, which runs serially. On arnold's UHD 630,
+  SmolLM2-1.7B Q8_0 with 2.0 GB free: 8 of 24 layers on the UHD, 155.7 ms a step by its own
+  probe (79.1 by the rule) against the CPU alone's 112.8; 3.1 tok/s served against 9.8. Review
+  w8-place-6 found the rest: a CPU line extrapolated from g_max / 4 and g_max / 2 layers read
+  1.4-1.7x fast (F6), a pick costed as two groups served serially (F2), and a failed CPU probe
+  cached as a split (F1).
+- Tests: test_placement test_pick_split (the pipeline balanced at 16 rows, bandwidth-bound
+  serial, the UHD case and the margin, a flat CPU or GPU line), test_pick_layers_at's new
+  values and placement_split_serves, the split cache's 0 and a tag-1 miss; e2e_gpu_split:
+  llvmpipe with 300 MB free splits and serves on the CPU alone, and the IQ2_XS case serves on
+  the CPU under auto and builds its IQ split part with --gpu-layers.
+- Deferred: re-picking the split as the load changes (rows 5-20/5-22); the CPU probes on GGUF
+  rows where the CPU alone serves the Q8_0 16-row form (review w8-place-6 F3).
+
 ### 2026-12-06: Vulkan attn_rows: a long prompt block beside a split one keeps its whole context (wip/w8-vk8-sk1, found reading row 3-60)
 
 - What: plan_attn_rows runs every block of a step unsplit when any block's context is past

@@ -34,23 +34,65 @@ static void test_cost_fit(void) {
 }
 
 static void test_pick_split(void) {
-    /* 24 layers. CPU 3 ms a layer, GPU 0.5 ms a layer + 4 ms fixed: g = 20
-     * gives max(cpu 12 ms, gpu 14 ms); g = 19 max(15, 13.5), g = 21
-     * max(9, 14.5). */
-    PlacementCost cpu = { 0.003, 0.0 }, gpu = { 0.0005, 0.004 };
-    double step = 0;
-    int g = placement_pick_split(24, 1, 23, cpu, gpu, &step);
-    TEST_ASSERT_EQ(g, 20, "balanced split: the smallest max(cpu, gpu)");
-    TEST_ASSERT(fabs(step - 0.014) < 1e-9, "its predicted step");
-    g = placement_pick_split(24, 1, 12, cpu, gpu, &step);
-    TEST_ASSERT_EQ(g, 12, "VRAM caps the GPU at 12 layers: all 12 go there");
-    g = placement_pick_split(24, 5, 3, cpu, gpu, &step);
-    TEST_ASSERT_EQ(g, 3, "no room for the minimum: the cap");
-    /* A GPU slower per layer than the CPU still takes layers while its
-     * fixed cost leaves the CPU stage the longer one. */
-    PlacementCost slow = { 0.004, 0.0 };
-    g = placement_pick_split(10, 1, 9, cpu, slow, &step);
-    TEST_ASSERT_EQ(g, 4, "slow GPU: 4 layers (cpu 18 ms, gpu 16 ms)");
+    /* 24 layers. At 8 rows (a pipeline group of 16) the CPU takes 1.5 ms a
+     * layer and the GPU 0.25 + 2 ms; at 16 rows twice that, so a group
+     * costs half a serial step and the pipeline pays. g = 20: two groups
+     * of max(cpu 6 ms, gpu 7 ms), 14 ms a step, against 12 + 14 serially. */
+    static const PlacementProbe two[2] = {
+        { 8, { 0.0015, 0 }, { 0.00025, 0.002 } },
+        { 16, { 0.003, 0 }, { 0.0005, 0.004 } },
+    };
+    PlacementLayers pl = { 24, 23, 0.072, { 0, 0 }, { 0, 0 }, 0, 0, 0, 0 };
+    TEST_ASSERT_EQ(placement_pick_layers_at(&pl, two, 2, 16, PLACEMENT_SPLIT_MARGIN), 20,
+                   "16 requests, rows cost time: the balanced pipeline, 20 layers");
+    TEST_ASSERT(pl.piped && fabs(pl.split_step - 0.014) < 1e-9 && fabs(pl.serial - 0.026) < 1e-9,
+                "its step is the pipeline's round, 14 ms (26 serially)");
+    pl.g_max = 12;
+    TEST_ASSERT_EQ(placement_pick_layers_at(&pl, two, 2, 16, PLACEMENT_SPLIT_MARGIN), 12,
+                   "VRAM caps the GPU at 12 layers: all 12 go there");
+    /* Bandwidth-bound: a group of 8 rows costs what 16 do, so two groups
+     * would read the weights twice a step; the parts run in turn, and
+     * every layer the GPU holds goes there. */
+    static const PlacementProbe flat[1] = { { 16, { 0.003, 0 }, { 0.0005, 0.004 } } };
+    pl.g_max = 23;
+    TEST_ASSERT_EQ(placement_pick_layers_at(&pl, flat, 1, 16, PLACEMENT_SPLIT_MARGIN), 23,
+                   "bandwidth-bound: serial, the most GPU layers");
+    TEST_ASSERT(!pl.piped && fabs(pl.split_step - 0.0185) < 1e-9, "its serial step, 18.5 ms");
+
+    /* Row 5-25: arnold's UHD 630 beside its i7-8850H, SmolLM2-1.7B Q8_0
+     * at 1 request (the probe's lines: CPU 4.53 ms a layer + 4.11, GPU
+     * 8.28 + 12.85; the CPU alone 112.8 ms). One request runs the parts in
+     * turn, so the best split is 1 layer, 129.4 ms, slower than the CPU
+     * alone: the CPU. The pipeline's cost picked 8 layers (79.1 ms by it,
+     * 155.7 as served). */
+    static const PlacementProbe uhd[1] = { { 1, { 0.00453, 0.00411 }, { 0.00828, 0.01285 } } };
+    PlacementLayers ul = { 24, 8, 0.1128, { 0, 0 }, { 0, 0 }, 0, 0, 0, 0 };
+    TEST_ASSERT_EQ(placement_pick_layers_at(&ul, uhd, 1, 1, PLACEMENT_SPLIT_MARGIN), 0,
+                   "a GPU slower than the CPU, 1 request: the CPU alone");
+    TEST_ASSERT(ul.split == 1 && !ul.piped && fabs(ul.split_step - 0.12943) < 1e-9,
+                "the best split as it runs: 1 layer, serially, 129.4 ms");
+    ul.cpu_all = 0.150;
+    TEST_ASSERT_EQ(placement_pick_layers_at(&ul, uhd, 1, 1, PLACEMENT_SPLIT_MARGIN), 1,
+                   "the CPU alone at 150 ms: the 1-layer split beats it by 16%");
+    ul.cpu_all = 0.135;
+    TEST_ASSERT_EQ(placement_pick_layers_at(&ul, uhd, 1, 1, PLACEMENT_SPLIT_MARGIN), 0,
+                   "by 4%, within the margin: the CPU alone");
+    ul.cpu_all = 0;
+    TEST_ASSERT_EQ(placement_pick_layers_at(&ul, uhd, 1, 1, PLACEMENT_SPLIT_MARGIN), 1,
+                   "no CPU probe: the best split");
+    /* Review w8-place-6 F6: probe noise clamped a slope at 0 ("CPU 0.00 ms
+     * a layer + 62.12 ms"), which prices a CPU part of any size the same
+     * and made a 2-layer split look 18% faster than the CPU alone. */
+    static const PlacementProbe flat_cpu[1] = { { 1, { 0, 0.06212 }, { 0.00828, 0.01285 } } };
+    static const PlacementProbe flat_gpu[1] = { { 1, { 0.00453, 0.00411 }, { 0, 0.02113 } } };
+    ul.cpu_all = 0.150;
+    TEST_ASSERT_EQ(placement_pick_layers_at(&ul, flat_cpu, 1, 1, PLACEMENT_SPLIT_MARGIN), 0,
+                   "a CPU line clamped flat: the measured CPU alone, not its 83 ms split");
+    TEST_ASSERT_EQ(placement_pick_layers_at(&ul, flat_gpu, 1, 1, PLACEMENT_SPLIT_MARGIN), 0,
+                   "a GPU line clamped flat: the measured CPU alone");
+    ul.cpu_all = 0;
+    TEST_ASSERT_EQ(placement_pick_layers_at(&ul, flat_cpu, 1, 1, PLACEMENT_SPLIT_MARGIN), 1,
+                   "a flat line and no CPU probe: the best split");
 }
 
 static void test_pick_fit(void) {
@@ -131,16 +173,39 @@ static void test_pick_layers_at(void) {
     placement_costs_at(down, 2, 16, &c, &g);
     TEST_ASSERT(c.per_layer == 0 && c.fixed == 0, "a falling line extrapolated: clamped at 0");
 
-    /* 24 layers, the GPU holds at most 20. 1 request: the GPU faster per
-     * layer, 15 there (CPU 13.5 ms, GPU 13). 16 requests: the GPU slower
-     * per layer, 9 there (CPU 60 ms, GPU 55; serially 115). */
-    double serial = 0;
-    PlacementLayers pl = { 24, 20, { 0, 0 }, { 0, 0 } };
-    TEST_ASSERT_EQ(placement_pick_layers_at(&pl, pr, 3, 1, &serial), 15, "1 request: 15 layers on the GPU");
-    TEST_ASSERT_EQ(placement_pick_layers_at(&pl, pr, 3, 16, &serial), 9, "16 requests: 9");
-    TEST_ASSERT(fabs(serial - 0.115) < 1e-9, "its serial step");
+    /* 24 layers, the GPU holds at most 20, no CPU probe. 1 request: the
+     * GPU faster per layer, so the parts in turn are fastest with all 20
+     * there (CPU 6 ms + GPU 17). 16 requests: the GPU slower per layer;
+     * two groups of 8 rows (lines a third of the way from 4 to 16) are
+     * balanced at 10 layers, 74.7 ms a step against 117 serially. */
+    PlacementLayers pl = { 24, 20, 0, { 0, 0 }, { 0, 0 }, 0, 0, 0, 0 };
+    TEST_ASSERT_EQ(placement_pick_layers_at(&pl, pr, 3, 1, PLACEMENT_SPLIT_MARGIN), 20,
+                   "1 request: serial, all 20 layers the GPU holds");
+    TEST_ASSERT(!pl.piped && fabs(pl.split_step - 0.023) < 1e-9, "its serial step, 23 ms");
+    TEST_ASSERT_EQ(placement_pick_layers_at(&pl, pr, 3, 16, PLACEMENT_SPLIT_MARGIN), 10,
+                   "16 requests: the pipeline, 10 layers");
+    TEST_ASSERT(pl.piped && fabs(pl.serial - 0.117) < 1e-9, "its parts in turn: 117 ms");
+    /* That pick against a CPU alone of 100 ms (74.7 ms as two groups wins
+     * it): served only where the pipeline runs at 16 requests. */
+    pl.cpu_all = 0.100;
+    TEST_ASSERT(placement_split_serves(&pl, 8, 16, PLACEMENT_SPLIT_MARGIN) &&
+                    placement_split_serves(&pl, 16, 16, PLACEMENT_SPLIT_MARGIN),
+                "the pipeline from 8 or 16 of 16 requests: the split");
+    TEST_ASSERT(!placement_split_serves(&pl, 0, 16, PLACEMENT_SPLIT_MARGIN) &&
+                    !placement_split_serves(&pl, 32, 16, PLACEMENT_SPLIT_MARGIN),
+                "the pipeline never, or from 32: 117 ms serially, the CPU alone");
+    pl.cpu_all = 0.125;
+    TEST_ASSERT(!placement_split_serves(&pl, 0, 16, PLACEMENT_SPLIT_MARGIN),
+                "serially 7% faster than the CPU alone, within the margin: the CPU alone");
+    pl.cpu_all = 0.200;
+    TEST_ASSERT(placement_split_serves(&pl, 0, 16, PLACEMENT_SPLIT_MARGIN),
+                "serially still faster by more than the margin: the split");
+    pl.cpu_all = 0;
+    TEST_ASSERT(placement_split_serves(&pl, 0, 16, PLACEMENT_SPLIT_MARGIN),
+                "no CPU-alone step: the split stands");
     pl.g_max = 6;
-    TEST_ASSERT_EQ(placement_pick_layers_at(&pl, pr, 3, 16, &serial), 6, "VRAM holds 6: 6");
+    TEST_ASSERT_EQ(placement_pick_layers_at(&pl, pr, 3, 16, PLACEMENT_SPLIT_MARGIN), 6,
+                   "VRAM holds 6: 6");
 }
 
 static void test_pick_data(void) {
@@ -667,9 +732,19 @@ static void test_cache(void) {
                 "a split's file is not a decision");
     TEST_ASSERT(placement_split_load(got_dir, sk, 19, &sb) == 0,
                 "19 GPU layers of a 19-layer model: not a split, a miss");
+    PlacementSplit none = { 0, 0 };
+    TEST_ASSERT(placement_split_save(got_dir, sk, &none) == 0 &&
+                    placement_split_load(got_dir, sk, 28, &sb) == 1 && sb.gpu_layers == 0,
+                "0 GPU layers (the CPU alone beat every split) comes back");
     FILE *sf = fopen(path, "w");
-    if (sf) { fputs("davros-placement-split 1 0 19 -1\n", sf); fclose(sf); }
+    if (sf) { fputs("davros-placement-split 2 0 19 -1\n", sf); fclose(sf); }
     TEST_ASSERT(placement_split_load(got_dir, sk, 28, &sb) == 0, "another key's line: a miss");
+    sf = fopen(path, "w");
+    if (sf) {
+        fprintf(sf, "davros-placement-split 1 %016llx 19 3\n", (unsigned long long)sk);
+        fclose(sf);
+    }
+    TEST_ASSERT(placement_split_load(got_dir, sk, 28, &sb) == 0, "an older tag's line: a miss");
     PlacementSplit neg = { 19, -1 };
     TEST_ASSERT(placement_split_save(got_dir, sk, &neg) == 0 &&
                     placement_split_load(got_dir, sk, 28, &sb) == 0,
