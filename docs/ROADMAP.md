@@ -352,7 +352,13 @@ reference.
    Q8_0 prefill 162 tok/s at 1k, 46 at 16k and 20 at 32k, against llama.cpp's 98, 43 and 27; davros
    leads to 16k and trails at 32k, where decode is 2.4 against 3.8 tok/s;
    [report](reports/frontier-qwen7b-2026-12-04.md). The 2026-12-02 figures were taken on floki at 6
-   threads, so this is a new baseline, not an A/B. Open: the 32k gap, wave 8 row 1-07.)
+   threads, so this is a new baseline, not an A/B.) (**2026-12-06**, row 1-07: prompt attention
+   blocks by query count and decode reads each KV row once per query-head group, on the generic
+   attention path (Llama, Qwen2.5, Mistral, Qwen3-1.7B/8B/14B); the same c7i and settings:
+   Qwen2.5-7B Q8_0 at 32k prefills 32.1 tok/s and decodes 4.79, against llama.cpp's 26.5 and 3.73,
+   and leads at every frontier; same bits. Many threads: a 128 MiB per-pool score scratch keeps
+   RSS at master's; at 96 threads the 32k chunk is +2.8% on master and 4k at 48 threads -3%, named
+   in the commit.)
 
 Status 2026-12-02: items 1–9 merged.
 
