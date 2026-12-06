@@ -12,6 +12,11 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-but-set-variable"
 #pragma GCC diagnostic ignored "-Wunused-parameter"
+/* Its SSE2 constant tables (stb_image_resize2.h:1468-1482) initialize with
+ * expressions -std=c99 does not call constant, one with a shift past int
+ * (32768 << 16): gcc -march=x86-64 warns. */
+#pragma GCC diagnostic ignored "-Wpedantic"
+#pragma GCC diagnostic ignored "-Woverflow"
 #endif
 #define STB_IMAGE_RESIZE_IMPLEMENTATION
 #include "stb_image_resize2.h"

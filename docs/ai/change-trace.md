@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-06: a build without AVX2 warns nothing (wip/w8-cpuk7, ROADMAP 4.1, row 4-30)
+
+- What: isolate.c's px_device_driver() bounds the driver name to 200 characters before
+  " (isolated)"; image_load.c's pragma block around stb_image_resize2.h also ignores
+  -Wpedantic and -Woverflow (its SSE2 constant tables, lines 1468-1482, which an AVX2 build
+  never compiles).
+- Why: gcc -march=x86-64 warned where the matrix's -march=native builds never look: gcc 16
+  three times, gcc 13 twice (-Woverflow at 1482, which gcc 16 does not report).
+- Checked: MARCH_NATIVE=-march=x86-64 release, 0 warnings with gcc 16.2.1 and clang 22.1.8
+  (arnold) and gcc 13.3 and clang 18.1.3 (c7i, Ubuntu 24.04). The matrix line for the lead is in
+  the w8-cpuk report (r430-matrix-line.txt).
+- Affected: src/backend/isolate.c, src/multimodal/image_load.c.
+
 ### 2026-12-06: the Q4_K x8 repack gives back its file pages (wip/w8-cpuk7, ROADMAP 5.15, row 5-149)
 
 - What: LOAD_PROJ_T (core/gguf_loader.c) records each Q4_K projection the x8 kernel takes (AVX2,

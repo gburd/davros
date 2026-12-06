@@ -1702,7 +1702,9 @@ static int px_same_kernel_rows(const DvPart *p, int rows) {
 }
 
 static void px_device_driver(const DvDevice *d, char *buf, size_t cap) {
-    snprintf(buf, cap, "%s (isolated)", d->driver);
+    /* At most 200 characters of the name, so " (isolated)" fits a
+     * 256-byte buffer. */
+    snprintf(buf, cap, "%.200s (isolated)", d->driver);
 }
 
 static int px_device_host_memory(const DvDevice *d) { return d->host_memory; }
