@@ -1258,6 +1258,65 @@ static void part16_gqa_ctx(VkCtx *vk, LoadedModel *M) {
     }
     free(out[0]); free(out[1]);
 }
+
+/* Part 6c (2026-12-06): a step holding a prompt block past ROWS_MAX_SPLIT
+ * chunks (slot 1 at 1100 positions: 18 chunks of 64) beside one that splits
+ * (slot 0 at 300: 5) must still attend to the long block's whole context.
+ * Before the fix the step split by the short block and the long one ran only
+ * its first 5 chunks (relative L2 0.37). Slot 1's position 1099 against the
+ * CPU. */
+static void part6c_long_beside_split(VkCtx *vk, LoadedModel *M, ThreadPool *tp) {
+    enum { LONG = 1100, SHORT = 300, C = 32 };
+    char err[256] = "";
+    int V = M->config.vocab_size;
+    setenv("DAVROS_VK_ROWS_SPLIT", "64,64", 1);
+    VkModel *g = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 2, 1200, 2 * C,
+                                 err, sizeof(err));
+    unsetenv("DAVROS_VK_ROWS_SPLIT");
+    TEST_ASSERT(g != NULL, "upload the model (a long block beside a split one)");
+    float *gl = (float *)malloc((size_t)V * sizeof(float));
+    int tk[2 * C], ps[2 * C], sl[2 * C], ok = g && gl;
+    unsigned char wt[2 * C];
+    /* Slot 1 alone up to the last chunk; slot 0 alone up to its last chunk. */
+    for (int p0 = 0; ok && p0 < LONG - C; p0 += C) {
+        for (int i = 0; i < C; i++) {
+            tk[i] = 100 + (p0 + i) % 500; ps[i] = p0 + i; sl[i] = 1; wt[i] = 0;
+        }
+        ok = vk_model_forward(g, tk, ps, sl, wt, C, NULL) == 0;
+    }
+    for (int p0 = 0; ok && p0 < SHORT - C; p0 += C) {
+        for (int i = 0; i < C; i++) {
+            tk[i] = 3 + (p0 + i) % 700; ps[i] = p0 + i; sl[i] = 0; wt[i] = 0;
+        }
+        ok = vk_model_forward(g, tk, ps, sl, wt, C, NULL) == 0;
+    }
+    /* Then one step with both last chunks: slot 0's (5 chunks), slot 1's (18). */
+    int n = 0;
+    for (int i = 0; i < C; i++, n++) {
+        int p = SHORT - C + i;
+        tk[n] = 3 + p % 700; ps[n] = p; sl[n] = 0; wt[n] = 0;
+    }
+    for (int i = 0; i < C; i++, n++) {
+        int p = LONG - C + i;
+        tk[n] = 100 + p % 500; ps[n] = p; sl[n] = 1; wt[n] = p == LONG - 1;
+    }
+    ok = ok && vk_model_forward(g, tk, ps, sl, wt, n, gl) == 0;
+    TEST_ASSERT(ok, "gpu steps (a long block beside a split one)");
+    const float *cl = NULL;
+    M->state->current_pos = 0;
+    for (int p = 0; ok && p < LONG; p++)
+        cl = transformer_forward(100 + p % 500, p, &M->config, cpu_weights(M), M->state,
+                                 &M->moe_config, tp);
+    if (ok && cl) {
+        double bound = vk_has_coopmat(vk) ? 1e-2 : 1e-3, e = rel_l2(gl, cl, V);
+        printf("  a block of %d positions beside a split one of %d: relative L2 %.2e vs the "
+               "CPU\n", LONG, SHORT, e);
+        TEST_ASSERT(e < bound && argmax(gl, V) == argmax(cl, V),
+                    "a long block beside a split one matches the CPU");
+    }
+    free(gl);
+    vk_model_free(g);
+}
 #endif
 
 int main(void) {
@@ -1552,6 +1611,7 @@ int main(void) {
         }
         free(g6);
         vk_model_free(gs);
+        part6c_long_beside_split(vk, &M, tp);
     }
 
     /* 7. 8-bit activations: a second context with integer dots runs the 24

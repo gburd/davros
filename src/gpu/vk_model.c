@@ -2536,7 +2536,7 @@ static void plan_attn_rows(VkModel *m, const int *pos, const int *slot, const un
     m->n_blocks = 0;
     m->n_rest = 0;
     m->rows_split = 0;
-    int rows_wgs = 0;
+    int rows_wgs = 0, too_long = 0;
     if (!m->p_attn_rows || m->attn_kind != VK_ATTN_HEAD || m->attn_rows_min <= 0 || !want) return;
     for (int r = 0; r < n;) {
         int e = r + 1;
@@ -2544,8 +2544,10 @@ static void plan_attn_rows(VkModel *m, const int *pos, const int *slot, const un
         if (e - r >= m->attn_rows_min) {
             int ctx = pos[e - 1] + 1;
             int sp = (ctx + ROWS_CHUNK - 1) / ROWS_CHUNK;
-            /* shortcut: contexts past ROWS_MAX_SPLIT chunks run unsplit; size the partials
-             * from max_seq if long prompts at 8k+ need it. */
+            /* shortcut: contexts past ROWS_MAX_SPLIT chunks run unsplit, and so does every
+             * block of their step (a split would cut them short); size the partials from
+             * max_seq if long prompts at 8k+ need it. */
+            too_long |= ctx >= ROWS_SPLIT_CTX && sp > ROWS_MAX_SPLIT;
             if (m->rows_part && ctx >= ROWS_SPLIT_CTX && sp <= ROWS_MAX_SPLIT && sp > m->rows_split)
                 m->rows_split = sp;
             rows_wgs += ((e - r + ROWS_QB - 1) / ROWS_QB) * m->nq;
@@ -2561,7 +2563,7 @@ static void plan_attn_rows(VkModel *m, const int *pos, const int *slot, const un
     }
     /* The split pays where the blocks' workgroups leave the GPU idle (a short chunk after a long
      * history); a whole 2048-row prompt has thousands and runs 3% slower split (T4). */
-    if (rows_wgs >= ROWS_SPLIT_WGS) m->rows_split = 0;
+    if (rows_wgs >= ROWS_SPLIT_WGS || too_long) m->rows_split = 0;
 }
 
 int vk_model_forward_begin(VkModel *m, const int *tokens, const int *pos, const int *slot,
