@@ -406,13 +406,18 @@ waits for the fix rather than building its own (decision log 2026-11-11).
    tail ring, served by `GET /debug/trace?id=` with `--trace-requests` or `--debug-endpoints`;
    no request text; off by default at the cost of one relaxed load per event site.)
 
-8. **One runtime for every mode.** The CLI's one-shot generation, the REPL, `/agent`,
-   `--perplexity`, `--calibrate`, `--remote-layers` and the vision path run as an `xtc_app`
-   with a supervised engine, the same engine proc and device worker the server uses. Today
-   only `--server`, `--rpc-worker` and the CLI update check do. One code path removes the
-   duplicate generation loops and gives the CLI crash containment, deadlines and the
-   simulation. Done when `main.c` has a single generation path through the engine and the
-   golden and e2e tests pass in every mode. (M)
+8. (**done 2026-12-02**: every CLI mode runs as an `xtc_app` with the supervised engine,
+   `cli_app.c`; `--calibrate` and the first-run calibration on it in 1deac57c, the placement
+   probe on the blocking pool in c3d213f3; checked 2026-12-05 on 9bdfc912: golden_regression
+   and the e2e suites pass, the REPL, `/agent`, `--perplexity`, `--remote-layers`, the
+   converters and `--calibrate` included. Ctrl-C stops a prefill at the next 128-row chunk:
+   0.1-1.1 s at one thread on AVX2, 5-6 s on an AVX-only Xeon, row 2-32. The CLI on a GPU is
+   5.2's, row 5-11.) **One runtime for every mode.** The CLI's one-shot generation, the REPL,
+   `/agent`, `--perplexity`, `--calibrate`, `--remote-layers` and the vision path run as an
+   `xtc_app` with a supervised engine, the same engine proc and device worker the server
+   uses. One code path removes the duplicate generation loops and gives the CLI crash
+   containment, deadlines and the simulation. Done when `main.c` has a single generation path
+   through the engine and the golden and e2e tests pass in every mode. (M)
 9. **Every device thread behind one device-worker protocol.** The SIMD pool, the Vulkan device,
    and later Metal, CUDA and the NPU are each a `device_worker` with the same hand-off
    (`xtc_notify`) and completion (`xtc_dispatch` back to the engine loop, or a fence proc
