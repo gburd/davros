@@ -65,6 +65,14 @@ typedef struct {
     int kv_loaded;                 /* positions loaded from the disk store */
     int kv_held;                   /* the store's longest prefix of the prompt, -1 unknown */
     int kv_saved;                  /* the prompt's checkpoint was offered */
+    /* A device session (the batch core with --device parts; set before
+     * gen_session_kv_wants): the KV is in the parts, not in s. The core
+     * moves a disk load into them (gen_session_kv_place records it here
+     * without copying), and the prompt's checkpoint is left to the core,
+     * which reads the parts once the job ends (kv_ckpt_n: the positions to
+     * write, 0 for none). */
+    int kv_dev;
+    int kv_ckpt_n;
     int cache_eligible;
 
     const char *prompt_text;       /* the prompt as given (borrowed) */
@@ -118,7 +126,9 @@ int gen_session_start(GenSession *g, RunState *s, PrefixCache *pcache, PromptSto
  * longest prefix the store holds (-1 unknown): the prompt's checkpoint is
  * not offered when it would add too little to it (kvstore_worth), which
  * spares the device thread the copy. gen_session_start loads a contiguous
- * state itself, waiting for the read. */
+ * state itself, waiting for the read. A device session (kv_dev) copies
+ * nothing: kv_place only records positions [0, m) as the prompt's (the
+ * core writes them into its parts). */
 int gen_session_kv_wants(const GenSession *g, const RunState *s, const PrefixCache *pcache);
 int gen_session_kv_place(GenSession *g, RunState *s, PrefixCache *pcache, const float *kv, int m,
                          int have, int max, int held);

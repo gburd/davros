@@ -335,11 +335,12 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
 }
 
 /* 1 when the disk store applies to a session on states like s with pcache:
- * the generic F32 KV (what a checkpoint holds), all layers local. */
+ * the generic F32 KV (what a checkpoint holds), all layers local; or a
+ * device session (kv_dev), whose parts convert it. */
 static int kv_disk_fits(const GenSession *g, const RunState *s, const PrefixCache *pcache) {
-    return g->gp->kv_store && pcache && pcache->tokens && s && s->key_cache &&
-           s->kv_type == KV_TYPE_F32 && prompt_store_supported(g->mc) && !moe_is_recurrent(g->mc) &&
-           !dist_plan_active();
+    return g->gp->kv_store && pcache && pcache->tokens && s &&
+           (g->kv_dev || (s->key_cache && s->kv_type == KV_TYPE_F32)) &&
+           prompt_store_supported(g->mc) && !moe_is_recurrent(g->mc) && !dist_plan_active();
 }
 
 /* ... and to this session on s itself, a fresh conversation. */
@@ -370,7 +371,7 @@ int gen_session_kv_place(GenSession *g, RunState *s, PrefixCache *pcache, const 
     max = kv_load_max(g, s, pcache, max);
     if (m > max) m = max;
     if (m <= have) return have;
-    kvstore_place(g->gp->kv_store, s, kv, have, m);
+    if (!g->kv_dev) kvstore_place(g->gp->kv_store, s, kv, have, m);
     prefix_cache_reset(pcache);
     for (int p = 0; p < m; p++) prefix_cache_set(pcache, p, g->prompt_tokens[p]);
     g->kv_loaded = m;
@@ -382,7 +383,7 @@ static int kv_load(GenSession *g, RunState *s, PrefixCache *pcache, int have, in
     if (g->started || g->n_prompt < 2 || !kv_disk_applies(g, s, pcache)) return have;
     max = kv_load_max(g, s, pcache, max);
     KvFetch f = { gen_params_kv_key(g->gp), g->prompt_tokens, g->n_prompt, have, max,
-                  NULL, have, -1 };
+                  NULL, have, -1, NULL, NULL };
     kvstore_fetch(g->gp->kv_store, &f);
     const int m = gen_session_kv_place(g, s, pcache, f.kv, f.m, have, max, f.held);
     free(f.kv);
@@ -435,7 +436,8 @@ int gen_session_start(GenSession *g, RunState *s, PrefixCache *pcache, PromptSto
                 lcp = prompt_store_restore(g->pstore, cfg, s, g->pcache, g->prompt_tokens, n_prompt, lcp);
             /* ROADMAP 3.15: and a disk checkpoint more than either. A paged
              * state's caller loads before start, into blocks it holds. */
-            if (g->kvs && !s->kv_table) lcp = kv_load(g, s, g->pcache, lcp, s->max_seq_len);
+            if (g->kvs && !s->kv_table && !g->kv_dev)
+                lcp = kv_load(g, s, g->pcache, lcp, s->max_seq_len);
             start_step = lcp < n_prompt - 1 ? lcp : n_prompt - 1;
             prefix_cache_truncate(g->pcache, start_step);
         } else {
@@ -721,6 +723,10 @@ static void prompt_checkpoint(GenSession *g) {
      * evicted or removed since then is not rewritten by this request, only by
      * the next one of the prompt. Re-ask the store here if that ever matters. */
     if (g->kv_held >= 0 && !kvstore_worth(g->kvs, g->n_prompt, g->kv_held, KV_DISK_COLD)) return;
+    if (g->kv_dev) {   /* the parts hold it: the core reads them once the job ends */
+        g->kv_ckpt_n = g->n_prompt;
+        return;
+    }
     (void)kvstore_put_state(g->kvs, g->pcache->key, g->s, g->pcache->tokens, g->n_prompt,
                             KV_DISK_COLD);
 }

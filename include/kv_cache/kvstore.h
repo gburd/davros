@@ -161,6 +161,10 @@ int  kvstore_load(KvStore *k, KvKey key, RunState *s, const int *tokens, int n, 
  * kv_disk_bytes_per_pos(&k->model) * m bytes the caller frees, when
  * m > have (else NULL, m = have); and held, the longest prefix of tokens
  * any checkpoint holds (-1: no server asked), which kvstore_worth takes.
+ * pays (NULL: always read), when set, is asked in the server between the
+ * index match and the file's read whether reading positions [0, m) for
+ * [have, m) pays (non-zero: read); a no leaves kv NULL and m = have, and
+ * still sets held. It runs on the server proc: it may only read atomics.
  * Waits for the server: from a proc it parks only that proc. */
 typedef struct KvFetch {
     KvKey      key;
@@ -168,6 +172,8 @@ typedef struct KvFetch {
     int        n, have, max;
     float     *kv;
     int        m, held;
+    int      (*pays)(void *ud, int have, int m);
+    void      *pays_ud;
 } KvFetch;
 void kvstore_fetch(KvStore *k, KvFetch *f);
 
@@ -175,11 +181,29 @@ void kvstore_fetch(KvStore *k, KvFetch *f);
  * memcpy per layer and head (kv_disk_scatter), counted as a load. */
 void kvstore_place(KvStore *k, RunState *s, const float *kv, int have, int m);
 
+/* Counts a load of m positions a caller copied elsewhere (the batch
+ * core's device parts), as kvstore_place counts its own. */
+void kvstore_note_load(KvStore *k, int m);
+
 /* Whether a checkpoint of n positions is worth a write (the server's rule,
  * for a caller that can skip the copy): it adds at least min_tokens
  * positions to the held the store holds already and, for reason
  * KV_DISK_COLD, at least a quarter of n. */
 int  kvstore_worth(const KvStore *k, int n, int held, int reason);
+
+/* The same without a RunState (a device part's KV, read and written
+ * through DvBackendOps kv_read / kv_write).
+ *   kvstore_put_begin: *out = a checkpoint of tokens[0..n) to fill (its kv:
+ *     n payload rows of kv_disk_bytes_per_pos bytes, kv_disk's layout), or
+ *     NULL when the store would not take it (returns 0) or on an error (-1).
+ *   kvstore_put_end: hands a filled one to the store (kvstore_put_state's
+ *     cast); kvstore_put_abort frees one unfilled. Either ends it.
+ * Neither waits for the server (but a KV_DISK_SHUTDOWN put_begin, as
+ * kvstore_put_state). */
+int  kvstore_put_begin(KvStore *k, KvKey key, const int *tokens, int n, int reason,
+                       KvDiskCkpt **out);
+int  kvstore_put_end(KvStore *k, KvDiskCkpt *c, KvKey key);
+void kvstore_put_abort(KvStore *k, KvDiskCkpt *c);
 
 /* --kv-events: publish the checkpoints of this model, each as the chain
  * of its full blocks of block_size tokens hashed as the paged pool hashes

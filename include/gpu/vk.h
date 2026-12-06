@@ -94,6 +94,18 @@ void  *vk_buf_map(VkBuf *b);               /* host_visible buffers only */
 int vk_upload(VkCtx *c, VkBuf *dst, size_t dst_off, const void *src, size_t bytes);
 int vk_download(VkCtx *c, const VkBuf *src, size_t src_off, void *dst, size_t bytes);
 
+/* A run of bytes of a device buffer: [off, off + bytes). */
+typedef struct {
+    size_t off, bytes;
+} VkRun;
+
+/* Moves runs[0 .. n) of buf from or to host, where they lie packed in run
+ * order (run i at the sum of the earlier runs' bytes): down (up 0) into
+ * host, or up from it. Blocking, through the staging buffer, one submit
+ * per staging buffer's worth of runs however many there are. Returns 0 or
+ * -1. */
+int vk_runs_io(VkCtx *c, VkBuf *buf, const VkRun *runs, size_t n, void *host, int up);
+
 /* A compute pipeline from SPIR-V words; push_bytes is the push-constant size
  * (<= 128); spec[i] is the value of specialization constant id i (by
  * convention id 0 is the workgroup width). NULL, with a message, for n_spec

@@ -1153,6 +1153,49 @@ int vk_upload(VkCtx *c, VkBuf *dst, size_t dst_off, const void *src, size_t byte
     return 0;
 }
 
+/* The regions of one vkCmdCopyBuffer in vk_runs_io; a staging fill with
+ * more runs records several. */
+#define RUNS_REGIONS 512
+
+int vk_runs_io(VkCtx *c, VkBuf *buf, const VkRun *runs, size_t n, void *host, int up) {
+    unsigned char *h = (unsigned char *)host;
+    VkBufferCopy rg[RUNS_REGIONS];
+    size_t i = 0, part = 0;   /* the next run, and the bytes of it already moved */
+    while (i < n) {
+        /* Step 1: one staging buffer's worth, recorded as copy regions. */
+        if (vk_begin(c) != 0) return -1;
+        size_t fill = 0;
+        uint32_t nr = 0;
+        while (i < n && fill < STAGING_BYTES) {
+            size_t len = runs[i].bytes - part;
+            if (len > STAGING_BYTES - fill) len = STAGING_BYTES - fill;
+            const size_t dev = runs[i].off + part;
+            rg[nr].srcOffset = up ? fill : dev;
+            rg[nr].dstOffset = up ? dev : fill;
+            rg[nr].size = len;
+            fill += len;
+            part += len;
+            if (part == runs[i].bytes) {
+                i++;
+                part = 0;
+            }
+            if (++nr == RUNS_REGIONS) {
+                vkCmdCopyBuffer(c->cur, up ? c->staging->buf : buf->buf,
+                                up ? buf->buf : c->staging->buf, nr, rg);
+                nr = 0;
+            }
+        }
+        if (nr) vkCmdCopyBuffer(c->cur, up ? c->staging->buf : buf->buf,
+                                up ? buf->buf : c->staging->buf, nr, rg);
+        /* Step 2: the host side, before the submit (up) or after it. */
+        if (up) memcpy(c->staging->map, h, fill);
+        if (vk_submit_wait(c) != 0) return -1;
+        if (!up) memcpy(h, c->staging->map, fill);
+        h += fill;
+    }
+    return 0;
+}
+
 int vk_download(VkCtx *c, const VkBuf *src, size_t src_off, void *dst, size_t bytes) {
     char *p = (char *)dst;
     while (bytes > 0) {

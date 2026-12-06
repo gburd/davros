@@ -1102,6 +1102,12 @@ static void devices_metrics_mirror(ApiContext *ctx) {
                            batch_core_started(ctx->engine.core, g));
         }
     }
+    if (kvstore_enabled(&ctx->kv_store)) {
+        metrics_mirror(&ctx->metrics, MX_KV_DISK_LOADS, NULL, atomic_load(&ctx->kv_store.loads));
+        metrics_mirror(&ctx->metrics, MX_KV_DISK_LOAD_SKIPS, NULL,
+                       batch_core_kv_disk_skips(ctx->engine.core));
+        metrics_mirror(&ctx->metrics, MX_KV_DISK_WRITES, NULL, atomic_load(&ctx->kv_store.puts));
+    }
 }
 
 static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_headers) {
@@ -2067,17 +2073,21 @@ static int chat_job_build(ChatJob *cj, const char **why) {
         snprintf(req->session_id, sizeof(req->session_id), "%s", cj->session_hdr);
     job->gp.session_id = req->session_id[0] ? req->session_id : NULL;
     /* Prompts on the prefill device: the primary model's batched jobs only
-     * (an exclusive job runs on the CPU and keeps the CPU's key). */
-    job->gp.kv_dev = ctx->prefill_part && !cj->mref && job->kind == ENGINE_JOB_BATCHED
-                   ? ctx->prefill_kv_key : 0;
+     * (an exclusive job runs on the CPU and keeps the CPU's key). On
+     * --device parts the parts' arithmetic keys them likewise. */
+    job->gp.kv_dev = !cj->mref && job->kind == ENGINE_JOB_BATCHED
+                   ? (ctx->prefill_part ? ctx->prefill_kv_key : ctx->parts_kv_key) : 0;
     job->priority = req->priority;
     /* A served model runs no default steering (the default is the primary's
      * sum, at its width); a request's "steering" names its own copy. */
     if (cj->mref) job->gp.steer.v = NULL;
     if (chat_job_steering(cj, ctx, why) != 0) return 400;
     /* ROADMAP 3.15: the disk checkpoints, for jobs that reuse cached KV on
-     * the primary model (the store is keyed by its weights). */
-    job->gp.kv_store = job->use_cache && !cj->mref && kvstore_enabled(&ctx->kv_store)
+     * the primary model (the store is keyed by its weights). With --device
+     * parts only batched jobs: an exclusive one runs on slot 0's host
+     * state, which holds none of the parts' KV. */
+    job->gp.kv_store = job->use_cache && !cj->mref && kvstore_enabled(&ctx->kv_store) &&
+                       (!ctx->n_parts || job->kind == ENGINE_JOB_BATCHED)
                      ? &ctx->kv_store : NULL;
     char id[40];
     if (make_id(id, sizeof(id)) != 0) {
@@ -5196,26 +5206,62 @@ static void tls_ctx_free(ApiContext *ctx) {
 
 /* Everything before the app: the socket, the gate, caches, the engine's
  * tables, the batch core and the device threads. */
+/* Why the --device parts cannot keep disk checkpoints (batch_core_kv_disk,
+ * a tensor-parallel part, whose KV is split over its devices, or the
+ * isolated device process), or NULL. */
+static const char *kv_disk_parts(const ApiContext *ctx) {
+    /* The isolate proxy forwards no KV ops and carries the module's name,
+     * so the reason would read "vulkan" (review w8-api8c-3 F7). */
+    if (ctx->server_config.isolate_engine) return "--isolate-engine";
+    BatchCoreOptions o;
+    memset(&o, 0, sizeof(o));
+    o.ops = ctx->part_ops;
+    o.n_parts = ctx->n_parts;
+    o.routes = ctx->placement && strcmp(ctx->placement, "data") == 0 && ctx->n_parts == 2 ? 2 : 1;
+    for (int i = 0; i < ctx->n_parts; i++)
+        if (ctx->part_tp[i] > 1) return "--tensor-parallel";
+    return batch_core_kv_disk(&o);
+}
+
+/* What computes the parts' KV, as a KvKey.dev (prefill_kv_key's FNV-1a):
+ * each part's module, device, driver, first layer and KV type. */
+static unsigned long long parts_kv_key(const ApiContext *ctx) {
+    unsigned long long h = 0xcbf29ce484222325ULL;
+    for (int i = 0; i < ctx->n_parts; i++) {
+        const DvBackendOps *ops = ctx->part_ops[i];
+        char drv[256] = "", id[640];
+        dv_device_driver(ops, ctx->part_dev[i], drv, sizeof(drv));
+        snprintf(id, sizeof(id), "%s|%s|%s|%d|%s;", ops->name, ops->device_name(ctx->part_dev[i]),
+                 drv, ctx->part_l0[i], ctx->part_kv[i] ? ctx->part_kv[i] : "?");
+        for (const char *c = id; *c; c++) h = (h ^ (unsigned char)*c) * 0x100000001b3ULL;
+    }
+    return h ? h : 1;
+}
+
 /* --kv-disk-dir: the store, keyed by the model and the LoRA adapter (a
  * checkpoint of one is wrong for another). Snapshots, which copy F32 rows,
  * are what it holds: off where they are (MLA, Qwen3, hybrid, SSM, --kv-type
- * i8/i4, --remote-layers). Off with --device too: the KV lives in the
- * device parts, and the host RunState a checkpoint would copy holds rows
- * the GPU never wrote. */
+ * i8/i4, --remote-layers). With --device parts the KV lives in the parts:
+ * the batch core reads and writes it there (DV_ABI_KV_IO), when every
+ * part's module has those ops (kv_disk_parts). */
 static void kv_store_setup(ApiContext *ctx) {
     const ServerConfig *sc = &ctx->server_config;
     int want = sc->kv_disk_dir && *sc->kv_disk_dir && sc->kv_disk_mb > 0;
-    int ok = want && ctx->run_state && !ctx->n_parts &&
-             ctx->run_state->kv_type == KV_TYPE_F32 && ctx->run_state->key_cache &&
+    const char *no_parts = ctx->n_parts ? kv_disk_parts(ctx) : NULL;
+    int ok = want && ctx->run_state && !no_parts &&
+             (ctx->n_parts ||
+              (ctx->run_state->kv_type == KV_TYPE_F32 && ctx->run_state->key_cache)) &&
              (!ctx->moe_cfg || prompt_store_supported(ctx->moe_cfg)) && !dist_plan_active();
     KvDiskModel m;
     memset(&m, 0, sizeof(m));
-    if (want && ctx->n_parts) {
-        DLOG_WARN("[kv-disk] --kv-disk-dir is ignored with --device: the KV is on the device");
+    if (want && no_parts) {
+        DLOG_WARN("[kv-disk] --kv-disk-dir is ignored with --device: {} keeps no disk checkpoints",
+                  no_parts);
     } else if (ok) {
         /* The adapter is per request: each checkpoint carries its job's
          * KvKey (kvstore_key), not one fixed at setup. */
         kv_disk_model(&m, ctx->cfg, sc->kv_disk_weights_id, 0);
+        if (ctx->n_parts) ctx->parts_kv_key = parts_kv_key(ctx);
     } else if (sc->kv_disk_dir && *sc->kv_disk_dir) {
         DLOG_WARN("[kv-disk] --kv-disk-dir is ignored: this model's KV cache (or --kv-type, or "
                   "--remote-layers) has no F32 rows to checkpoint");
@@ -5231,7 +5277,9 @@ static void kv_store_setup(ApiContext *ctx) {
     /* DAVROS_TEST_KV_READ_MB=N: likewise for the reads' buffers (read_cap). */
     const char *rcap = getenv("DAVROS_TEST_KV_READ_MB");
     if (rcap && atoi(rcap) > 0) ctx->kv_store.read_cap = (uint64_t)atoi(rcap) << 20;
-    ctx->prompt_store.spill = kvstore_enabled(&ctx->kv_store) ? &ctx->kv_store : NULL;
+    /* The prompt store's snapshots copy host rows: none with --device parts. */
+    ctx->prompt_store.spill =
+        kvstore_enabled(&ctx->kv_store) && !ctx->n_parts ? &ctx->kv_store : NULL;
 }
 
 /* The engine has drained (every job finished, the devices idle): the KV
@@ -5506,7 +5554,9 @@ static void on_engine_drained(EngineShared *sh) {
     ApiContext *ctx = (ApiContext *)sh->run_exclusive_ud;
     KvStore *k = &ctx->kv_store;
     const PrefixCache *pc = &ctx->prefix_cache;
-    if (pc->n > 0)
+    /* With --device parts slot 0's KV is in the parts, not in run_state:
+     * its cold checkpoint went out after its prompt (batch_core). */
+    if (pc->n > 0 && !ctx->n_parts)
         (void)kvstore_put_state(k, pc->key, ctx->run_state, pc->tokens, pc->n, KV_DISK_SHUTDOWN);
     /* The snapshots of the other conversations (ROADMAP 2.12). */
     (void)prompt_store_spill_all(sh->pstore);
@@ -5981,6 +6031,8 @@ static void start_parallel(ApiContext *ctx) {
                 o.route_probe_rows = ctx->probe_rows;
                 o.route_drag = ctx->probe_drag;
             }
+            /* kv_store_setup enabled the store only for parts that keep it. */
+            if (kvstore_enabled(&ctx->kv_store)) o.kv_store = &ctx->kv_store;
         }
         ctx->engine.core = batch_core_create(ctx->cfg, ctx->weights, ctx->run_state,
                                              &ctx->prefix_cache, &ctx->prompt_store, ctx->moe_cfg,

@@ -4,6 +4,61 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-06: --kv-disk-dir with --device parts (wip/w8-api8c-356b, ROADMAP 3.15, row 3-56)
+
+- What: batch_core.c queues each part's KV I/O (KvIo, a FIFO per part) and runs it on the part's
+  device thread through DV_ABI_KV_IO: a cold prompt's checkpoint (gen_session's kv_ckpt_n, taken
+  as the job ends by kvio_save; kvstore_put_begin/put_end) reads the parts into kv_disk's payload,
+  and a load writes it back. A stage takes its part by compare-and-swap on holder[] and drains
+  the part's queue first; a group with nothing to step gets a run of its own for queued I/O
+  (batch_core_next), so the last job's checkpoint goes out before shutdown. A failed load ends
+  its job (Slot.kv_bad). KvKey.dev for jobs on parts hashes each part's module, device, driver,
+  first layer and KV type (parts_kv_key), so CPU and GPU checkpoints never load each other's.
+- Loads go through master's fetch (row 3-24): a device job leaves the core at admission
+  (fetch_leaves, now also for kvio_on; have = the best free slot's live prefix), the engine's
+  fetch proc reads it (batch_core_fetch, kvstore_fetch's 'L' call), and the job comes back
+  (batch_core_readd); start_job's slot_load_parts queues the parts' write of [matched, m) from
+  the read's buffer, run whole before the job's first step, and counts the load
+  (kvstore_note_load: master counts loads in kvstore_place, which a device load never calls).
+  The device thread makes no store call. Whether the load pays is asked in the kvstore server
+  between its index match and the file's read (KvFetch.pays, kvio_fetch_pays: kvio_pays over the
+  store's read rate timed around the fetch, each part's write rate and the prompt steps' line
+  t = w + k r, or with one step measured the bounds that step gives, between which the side
+  whose worst case is the smaller wins (review w8-api8c-5 F5); any unmeasured: load; every
+  eighth skip in a row loads), so a skip saves the read; a
+  skipped job comes back like a miss, with the reply's held prefix. The prompt checkpoint's
+  worth comes from that held prefix (prompt_checkpoint, as on the CPU path) and the server
+  decides again on the cast; put_begin makes no call (only a KV_DISK_SHUTDOWN one, master's).
+  kvstore_held and kvstore_load_kv (1f85d9b8's 'C' and 'L' calls on the boundary thread) are
+  gone. A checkpoint's read runs after the job's last token, in pieces of about 20 ms while other
+  jobs are active (kvio_drain, kvio_piece; the slot takes no job until it is done:
+  Slot.kv_reading). /metrics davros_kv_disk_{loads,load_skips,writes}_total.
+- Why: --kv-disk-dir was off with --device (the host RunState holds no device KV). The lead ruled
+  the I/O a device job ordered with steps, correct under the two-group pipeline, over running it
+  on the boundary thread without the pipeline. Review w8-api8c-4 F14: the first form waited on
+  the store on the boundary thread three times (kvio_load's 'C' and 'L', kvio_save's 'C'), the
+  waits row 3-24 took off the CPU path. The pays question sits in the server, not in a 'C' call
+  from the fetch proc, because row 3-68 (a writer proc) defers 'C' replies behind pending
+  writes.
+- Off (warned): --placement data (two routes with different arithmetic would share a key),
+  --tensor-parallel, --isolate-engine and pre-ABI-17 modules (batch_core_kv_disk). With parts the
+  prompt store does not spill to disk and shutdown writes nothing for slot 0.
+- Tests: e2e_kv_disk section 10 on a GPU: --gpu-layers all and 12 layers on the GPU with
+  --parallel 2 --placement layers each write a checkpoint and a restarted server loads it into
+  the parts with the reply the first server gave from its prefix record; a CPU server then loads
+  none; with every read 1.5 s slower another stream on the parts keeps its pace while a load
+  runs, and davros_kv_disk_loads_total counts it. test_engine kvio_reset_cases and
+  kvio_split_case (two CPU parts, the store's server on an app; the test runs the engine's fetch
+  inline): the reset drops queued I/O; the read runs in pieces; job 2's own long prompt in job
+  0's slot fails it when pick_slot ignores Slot.kv_reading (review w8-api8c-4's case); a load
+  dearer than its rows is skipped with the same answer, and the eighth loads. kvio_pays_tests
+  (no model): a 7B's 4.5k prompt after one cold 121-row step, its lower bound on the load,
+  loads (floki Vulkan computed it in 4.3 s under the rule that probed whenever the bounds
+  straddled the load: F5).
+- Shortcut: the line and the bounds are linear in rows and attention's cost is not, so a long
+  recompute is underpriced (a 9.2k prompt computed in 12.0 s against an upper bound of about
+  7.6 s); upgrade when the fit gains a per-position term.
+
 ### 2026-12-06: a last part's failed step without logits fails its request (wip/w8-vk8-stepfail, row 5-159)
 
 - What: DvBackendOps.step_failed (ABI 21, DV_ABI_STEP_STATUS), asked by batch_core's

@@ -850,7 +850,7 @@ static void test_writer_killed(void) { run_store_app(kill_driver); }
  * disk (m) and held (held), as the engine's fetch sees them. */
 static void fetch_prefix(const int *toks, int n, int *m, int *held) {
     const KvKey key0 = { 0, 0, 0, 0 };
-    KvFetch f = { key0, toks, n, 0, n, NULL, 0, -1 };
+    KvFetch f = { key0, toks, n, 0, n, NULL, 0, -1, NULL, NULL };
     kvstore_fetch(&g_ls, &f);
     *m = f.m;
     *held = f.held;

@@ -19,7 +19,8 @@
 #     in-memory caches reset), the prompt loads from disk again;
 #   - a checkpoint is loaded only under its own cache_salt, and two model
 #     files of one name and shape never load each other's;
-#   - a --device server writes none (its KV is on the device).
+#   - a --device server writes them from the parts and loads them back into
+#     them (whole on the GPU, and split with the CPU); a CPU server loads none.
 #   - with --parallel 4 the shutdown checkpoint holds the reply's positions
 #     too (the block cache's sequences), not only the prompt's; one request
 #     at a time, the snapshot store's conversations are written at shutdown;
@@ -170,13 +171,13 @@ lt=$(disk "$PORT" loaded_tokens)
     fail "--parallel: loaded=$lt sha=$p_sha"
 stop "$SPID"
 
-# 4b. --parallel 2, a slow store: while the checkpoint's read takes 1.5 s
-# more (DAVROS_TEST_KV_LOAD_MS), another request's stream keeps going. The
-# read runs off the device thread, so the stream, running from before the
-# load until after it, has no gap near 1.5 s, and the loaded request's
-# reply is still the cold one.
-DAVROS_TEST_KV_LOAD_MS=1500 start "$PORT" "$TMP/d2.log" --parallel 2 || exit 1
-python3 - "$PORT" "$TMP/stop" > "$TMP/gap.txt" 2>&1 <<'PY' &
+# slow_load <port>: a greedy stream that runs from before a load (one chat of
+# the 1-turn prompt) until after it; sets gap_ms (the stream's longest gap
+# between pieces while the load ran, -1 when it did not span the load),
+# slow_ms (the load's request) and slow_sha (its reply).
+slow_load() {
+    rm -f "$TMP/stop"
+    python3 - "$1" "$TMP/stop" > "$TMP/gap.txt" 2>&1 <<'PY' &
 import json, os, sys, time, urllib.request
 port, stop = sys.argv[1], sys.argv[2]
 req = {"messages": [{"role": "user", "content": "Count from one upward in words."}],
@@ -190,17 +191,14 @@ with urllib.request.urlopen(r, timeout=120) as resp:
         if os.path.exists(stop):   # the load is over: hang up (the server cancels)
             break
 PY
-gpid=$!
-for _ in $(seq 1 100); do [ "$(wc -l < "$TMP/gap.txt")" -ge 5 ] && break; sleep 0.1; done
-t0=$(date +%s.%N)
-read -r _ slow_sha < <(chat "$PORT" 1)
-t1=$(date +%s.%N)
-touch "$TMP/stop"
-wait "$gpid"
-lt=$(disk "$PORT" loaded_tokens)
-# The stream's longest gap between pieces while the load ran, in ms; -1
-# when the stream did not span the load.
-gap_ms=$(python3 - "$TMP/gap.txt" "$t0" "$t1" <<'PY'
+    gpid=$!
+    for _ in $(seq 1 100); do [ "$(wc -l < "$TMP/gap.txt")" -ge 5 ] && break; sleep 0.1; done
+    t0=$(date +%s.%N)
+    read -r _ slow_sha < <(chat "$1" 1)
+    t1=$(date +%s.%N)
+    touch "$TMP/stop"
+    wait "$gpid"
+    gap_ms=$(python3 - "$TMP/gap.txt" "$t0" "$t1" <<'PY'
 import sys
 ts = [float(x) for x in open(sys.argv[1]) if x.strip()]
 t0, t1 = float(sys.argv[2]), float(sys.argv[3])
@@ -210,7 +208,17 @@ else:
     print(int(max(b - a for a, b in zip(ts, ts[1:]) if b >= t0 and a <= t1) * 1000))
 PY
 )
-slow_ms=$(python3 -c "print(int(($t1 - $t0) * 1000))")
+    slow_ms=$(python3 -c "print(int(($t1 - $t0) * 1000))")
+}
+
+# 4b. --parallel 2, a slow store: while the checkpoint's read takes 1.5 s
+# more (DAVROS_TEST_KV_LOAD_MS), another request's stream keeps going. The
+# read runs off the device thread, so the stream, running from before the
+# load until after it, has no gap near 1.5 s, and the loaded request's
+# reply is still the cold one.
+DAVROS_TEST_KV_LOAD_MS=1500 start "$PORT" "$TMP/d2.log" --parallel 2 || exit 1
+slow_load "$PORT"
+lt=$(disk "$PORT" loaded_tokens)
 [ "$lt" -ge 400 ] && [ "$slow_sha" = "$cold_sha" ] && [ "$slow_ms" -ge 1500 ] &&
     [ "$gap_ms" -ge 0 ] && [ "$gap_ms" -lt 1000 ] &&
     pass "a 1.5 s read stalls no other stream (longest gap $gap_ms ms, load $slow_ms ms)" ||
@@ -434,25 +442,72 @@ else
     echo "  (HF directory check skipped: E2E_KV_HF not set)"
 fi
 
-# 10. A --device server keeps its KV on the device: it writes no checkpoint
-# (the host rows a checkpoint would copy were never written), and a CPU
-# server on the directory afterwards answers as a cold one does. Skipped
-# without a device (E2E_KV_DEVICE, default vulkan).
+# 10. A --device server keeps its checkpoints too (ROADMAP 3.15, row 3-56):
+# the parts' KV is read out after the prompt and written back into the
+# parts by a restarted server, which answers as the first server did when
+# its live prefix record gave it the prompt (only the last prompt token
+# recomputed). The GPU's arithmetic keys them (KvKey.dev): a CPU server on
+# the directory loads none and answers as a cold one. Then the same with
+# 12 layers on the GPU and the rest on the CPU (two groups, --parallel 2).
+# Skipped without a device (E2E_KV_DEVICE, default vulkan).
 KDEV="${E2E_KV_DEVICE:-vulkan}"
 if "$BIN" --list-devices 2>&1 | grep -qi "^[0-9]* ${KDEV%%:*} device"; then
-    clear_dir
-    start "$PORT" "$TMP/j.log" --device "$KDEV" || exit 1
-    chat "$PORT" 1 >/dev/null
+    for split in all 12; do
+        # --gpu-layers all keeps the model on the GPU (auto may pick the CPU).
+        dflags=(--device "$KDEV" --gpu-layers "$split")
+        [ "$split" = 12 ] && dflags+=(--parallel 2 --placement layers)
+        clear_dir
+        start "$PORT" "$TMP/j.log" "${dflags[@]}" || exit 1
+        kind=$(curl -s "http://127.0.0.1:$PORT/v1/config" |
+            python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["device"]["kind"])')
+        [ "$kind" != cpu ] || fail "--device $KDEV --gpu-layers $split served on the CPU"
+        read -r _ dc_sha < <(chat "$PORT" 1)
+        read -r _ dh_sha < <(chat "$PORT" 1)
+        stop "$SPID"
+        nf=$(find "$DIR" -name '*.dvkv' | wc -l)
+        notices=$(grep -c 'kv-disk' "$TMP/j.log")
+        [ "$nf" -ge 1 ] && pass "--device $KDEV ($split): the prompt's checkpoint is on disk" ||
+            fail "--device $KDEV ($split): no checkpoint ($notices kv-disk notices)"
+        start "$PORT" "$TMP/k.log" "${dflags[@]}" || exit 1
+        read -r _ dw_sha < <(chat "$PORT" 1)
+        lt=$(disk "$PORT" loaded_tokens)
+        stop "$SPID"
+        [ "$lt" -ge 400 ] && [ "$dw_sha" = "$dh_sha" ] &&
+            pass "--device $KDEV ($split): a new server loads $lt into the parts, same reply" ||
+            fail "--device $KDEV ($split): loaded=$lt reply $dw_sha vs $dh_sha (cold $dc_sha)"
+        if [ "$split" = all ]; then
+        # The device job's read leaves the core as a CPU job's does (4b): with
+        # every read 1.5 s slower, the other stream on the parts keeps its pace
+        # while the checkpoint loads into them, and the load is counted. (The
+        # reply is not compared: beside another row the GPU may round apart.)
+        DAVROS_TEST_KV_LOAD_MS=1500 start "$PORT" "$TMP/k2.log" --device "$KDEV" --gpu-layers all \
+            --parallel 2 --placement layers --metrics || exit 1
+        slow_load "$PORT"
+        nl=$(curl -s --max-time 10 "http://127.0.0.1:$PORT/metrics" |
+            awk '$1 == "davros_kv_disk_loads_total" { print $2 }')
+        stop "$SPID"
+        [ "${nl:-0}" -ge 1 ] && [ -n "$slow_sha" ] && [ "$slow_ms" -ge 1500 ] &&
+            [ "$gap_ms" -ge 0 ] && [ "$gap_ms" -lt 1000 ] &&
+            pass "--device $KDEV: a 1.5 s read stalls no stream (gap $gap_ms ms, $nl loads)" ||
+            fail "--device $KDEV slow store: loads=$nl load=${slow_ms}ms gap=${gap_ms}ms"
+        fi
+    done
+    start "$PORT" "$TMP/l.log" || exit 1
+    read -r _ l_sha < <(chat "$PORT" 1)
+    lt=$(disk "$PORT" loaded_tokens)
     stop "$SPID"
-    nf=$(find "$DIR" -name '*.dvkv' | wc -l)
-    grep -q "ignored with --device" "$TMP/j.log" && [ "$nf" -eq 0 ] &&
-        pass "a --device $KDEV server writes no checkpoint, and says so" ||
-        fail "--device $KDEV: $nf checkpoint files, notice: $(grep -c 'ignored with --device' "$TMP/j.log")"
-    start "$PORT" "$TMP/k.log" || exit 1
-    read -r _ k_sha < <(chat "$PORT" 1)
-    stop "$SPID"
-    [ "$k_sha" = "$cold_sha" ] && pass "a CPU server on that directory answers as a cold one" ||
-        fail "CPU after --device: $k_sha vs $cold_sha"
+    [ "$lt" -eq 0 ] && [ "$l_sha" = "$cold_sha" ] &&
+        pass "a CPU server loads none of the device's checkpoints, answers as a cold one" ||
+        fail "CPU after --device: loaded=$lt, $l_sha vs $cold_sha"
+    # --isolate-engine: the device process keeps no checkpoints, and the
+    # notice names the flag, not the module (review w8-api8c-3 F7).
+    if [ "${KDEV%%:*}" != openvino ]; then
+        start "$PORT" "$TMP/m.log" --device "$KDEV" --gpu-layers all --isolate-engine || exit 1
+        stop "$SPID"
+        grep -q 'kv-disk-dir is ignored with --device: --isolate-engine keeps no' "$TMP/m.log" &&
+            pass "--isolate-engine: --kv-disk-dir's notice names the flag" ||
+            fail "--isolate-engine notice: $(grep -m1 'kv-disk' "$TMP/m.log" | cut -c1-160)"
+    fi
 else
     echo "  (--device $KDEV checks skipped: no $KDEV device)"
 fi

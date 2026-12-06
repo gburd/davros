@@ -25,7 +25,14 @@
  * and every call waits for its reply (no timeout), so what a request
  * points at outlives its handling. */
 typedef struct { char kind; KvDiskCkpt *c; KvKey key; } KvPutMsg;
-typedef struct { char kind; uint64_t key; const int *tokens; int n, have, max; } KvLoadReq;
+typedef struct {
+    char kind;
+    uint64_t key;
+    const int *tokens;
+    int n, have, max;
+    int (*pays)(void *ud, int have, int m);   /* 'L': KvFetch.pays */
+    void *pays_ud;
+} KvLoadReq;
 typedef struct { int m, held; float *kv; } KvLoadRep;
 
 static void ckpt_free(KvDiskCkpt *c) {
@@ -395,7 +402,9 @@ static int on_call(void *state, const void *req, size_t sz, xtc_svr_call_t *call
         XTC_INJECTION_POINT("davros.kvstore.load");   /* tests: a slow store */
         KvLoadRep rep = { r.have, 0, NULL };
         int id = -1, m = k->disk ? kv_disk_match_tokens(k->disk, r.key, r.tokens, r.n, r.max, &id) : 0;
-        if (m > r.have && kv_disk_load(k->disk, id, m, &rep.kv, now_s()) == 0) rep.m = m;
+        if (m > r.have && (!r.pays || r.pays(r.pays_ud, r.have, m)) &&
+            kv_disk_load(k->disk, id, m, &rep.kv, now_s()) == 0)
+            rep.m = m;
         /* After the load: a checkpoint it dropped (a bad checksum, a file gone)
          * is not held, so this request's own checkpoint replaces it. */
         int any = -1;
@@ -563,7 +572,7 @@ int kvstore_key(KvKey k, uint64_t *out) {
  * returns only once those are written and their bytes released: the caller
  * parks until then (a proc, never the device thread). */
 static int held_prefix(xtc_pid_t pid, uint64_t key, const int *tokens, int n) {
-    KvLoadReq r = { 'C', key, tokens, n, 0, n };
+    KvLoadReq r = { 'C', key, tokens, n, 0, n, NULL, NULL };
     void *rep = NULL;
     size_t sz = 0;
     int held = 0;
@@ -573,12 +582,13 @@ static int held_prefix(xtc_pid_t pid, uint64_t key, const int *tokens, int n) {
     return held;
 }
 
-int kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *tokens, int n,
-                      int reason) {
+int kvstore_put_begin(KvStore *k, KvKey key, const int *tokens, int n, int reason,
+                      KvDiskCkpt **out) {
     xtc_pid_t pid;
     uint64_t dk;
-    if (!s || !s->key_cache || s->kv_type != KV_TYPE_F32 || !tokens || !kvstore_enabled(k) ||
-        n < k->min_tokens || kvstore_key(key, &dk) != 0 || !server(k, &pid))
+    *out = NULL;
+    if (!tokens || !kvstore_enabled(k) || n < k->min_tokens || kvstore_key(key, &dk) != 0 ||
+        !server(k, &pid))
         return -1;
     /* The shutdown pass (KV_DISK_SHUTDOWN, on the engine proc as it drains)
      * puts every cached conversation in a row, faster than the server can
@@ -601,8 +611,32 @@ int kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *token
     c->kv = (float *)malloc((size_t)n * kv_disk_bytes_per_pos(&k->model));
     if (!c->tokens || !c->kv) { ckpt_free(c); kvstore_release(k, bytes); return -1; }
     memcpy(c->tokens, tokens, (size_t)n * sizeof(int));
+    *out = c;
+    return 0;
+}
+
+int kvstore_put_end(KvStore *k, KvDiskCkpt *c, KvKey key) {
+    xtc_pid_t pid;
+    if (!server(k, &pid)) {
+        kvstore_put_abort(k, c);
+        return -1;
+    }
+    return put_ckpt(k, pid, c, key, (uint64_t)c->n_tokens * kv_disk_bytes_per_pos(&k->model));
+}
+
+void kvstore_put_abort(KvStore *k, KvDiskCkpt *c) {
+    kvstore_release(k, (uint64_t)c->n_tokens * kv_disk_bytes_per_pos(&k->model));
+    ckpt_free(c);
+}
+
+int kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *tokens, int n,
+                      int reason) {
+    if (!s || !s->key_cache || s->kv_type != KV_TYPE_F32) return -1;
+    KvDiskCkpt *c;
+    if (kvstore_put_begin(k, key, tokens, n, reason, &c) != 0) return -1;
+    if (!c) return 0;
     kv_disk_gather(&k->model, s, 0, n, c->kv);
-    return put_ckpt(k, pid, c, key, bytes);
+    return kvstore_put_end(k, c, key);
 }
 
 void kvstore_fetch(KvStore *k, KvFetch *f) {
@@ -612,7 +646,7 @@ void kvstore_fetch(KvStore *k, KvFetch *f) {
     f->m = f->have;
     f->held = -1;
     if (!f->tokens || f->n < 2 || kvstore_key(f->key, &dk) != 0 || !server(k, &pid)) return;
-    KvLoadReq r = { 'L', dk, f->tokens, f->n, f->have, f->max };
+    KvLoadReq r = { 'L', dk, f->tokens, f->n, f->have, f->max, f->pays, f->pays_ud };
     void *rep = NULL;
     size_t sz = 0;
     if (xtc_svr_call(pid, &r, sizeof(r), &rep, &sz, -1) == XTC_OK && rep && sz == sizeof(KvLoadRep)) {
@@ -634,13 +668,17 @@ void kvstore_place(KvStore *k, RunState *s, const float *kv, int have, int m) {
      * blocks other sequences share): only the rest is copied. */
     const size_t per = kv_disk_bytes_per_pos(&k->model) / sizeof(float);
     kv_disk_scatter(&k->model, s, have, m, kv + (size_t)have * per);
+    kvstore_note_load(k, m);
+}
+
+void kvstore_note_load(KvStore *k, int m) {
     atomic_fetch_add(&k->loads, 1);
     atomic_fetch_add(&k->load_tokens, m);
 }
 
 int kvstore_load(KvStore *k, KvKey key, RunState *s, const int *tokens, int n, int have, int max) {
     if (!s || !s->key_cache || n <= have + 1) return have;
-    KvFetch f = { key, tokens, n, have, max, NULL, have, -1 };
+    KvFetch f = { key, tokens, n, have, max, NULL, have, -1, NULL, NULL };
     kvstore_fetch(k, &f);
     if (f.kv) kvstore_place(k, s, f.kv, have, f.m);
     free(f.kv);

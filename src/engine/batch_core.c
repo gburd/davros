@@ -4,6 +4,7 @@
  * 2026-10-22), rehosted without its thread, mutex and condition variables.
  */
 #include "core/log.h"
+#include "distributed/chunk_cost.h"
 #include "engine/batch_core.h"
 #include "engine/placement.h"
 #include "engine/prefill_dev.h"
@@ -33,6 +34,30 @@
 #include <xtc.h>
 
 #define API_MAX_PARTS_CORE 16  /* parts per model (api_server.h API_MAX_PARTS) */
+
+/* --kv-disk-dir with device parts (ROADMAP 3.15, row 3-56): one move of a
+ * slot's KV between a part and a disk checkpoint, queued per part and run
+ * on that part's device thread with no step in flight on it (kvio_drain).
+ * A read fills its part's layers of positions [p0, p1) in the shared
+ * checkpoint c; the last part's read hands c to the store. A write copies
+ * them from a loaded checkpoint's rows (src, row p0 first). */
+typedef struct KvIoShared {
+    KvDiskCkpt *c;               /* read: the checkpoint the parts fill */
+    float      *src;             /* write: the loaded rows (heap) */
+    KvKey       key;
+    atomic_int  left;            /* parts still to run */
+    atomic_int  failed;
+} KvIoShared;
+
+typedef struct KvIo {
+    struct KvIo *next;
+    KvIoShared  *sh;
+    int          write, slot, idx, p0, p1;   /* idx: the core's slot (kv_bad) */
+    int          at;                         /* a read: its next position to run */
+} KvIo;
+
+/* The holder of a part draining its KV I/O (BatchCore.holder): no group. */
+#define KVIO_HOLD (-2)
 
 typedef struct {
     RunState    *s;
@@ -64,6 +89,15 @@ typedef struct {
     int         *dprop;        /* [opt.spec_tokens] */
     int          n_dprop, d_want, d_known;
     int          sp_kept;      /* this step's drafts kept */
+    /* --kv-disk-dir with device parts: the slot's index (kvio_queue), and
+     * whether a load into it failed on a part (its KV there undefined: its
+     * job ends, its prefix record resets). */
+    int          idx;
+    atomic_int   kv_bad;
+    /* Parts still reading the slot's checkpoint (kvio_queue to
+     * kvio_finish): the slot takes no job until 0, since the job's prompt
+     * would overwrite positions the read has not reached. */
+    atomic_int   kv_reading;
     int          sp_draft;     /* this step: the job may draft (the policy counts it) */
 } Slot;
 
@@ -110,6 +144,7 @@ typedef struct {
     unsigned   steps;                      /* steps completed (the last part collected) */
     double     t_plan;                     /* when the step in flight was planned (seconds) */
     double     last_secs;                  /* plan to collect of the last completed step */
+    int        prompt_step;                /* the step in flight has prompt rows only */
     atomic_int n_jobs;                     /* active jobs in the group */
     /* Speculative decoding: what drafting costs and gains on this group's
      * device (engine/spec_policy.h), and the depth chosen for this step. */
@@ -158,6 +193,41 @@ struct BatchCore {
     /* The group whose step is in flight on each part (begun, not yet
      * collected), or -1: one step per part at a time. */
     atomic_int holder[API_MAX_PARTS_CORE];
+    /* --kv-disk-dir with device parts (kvio_on: every part has the
+     * DV_ABI_KV_IO ops): each part's KV I/O, FIFO, under kvio_mu (queued by
+     * the boundary, the shutdown or start_job; run by kvio_drain). */
+    int           kvio_on;
+    KvStore      *kvio_store;
+    DvKvIo        kvio_info[API_MAX_PARTS_CORE];
+    KvIo         *kvio_head[API_MAX_PARTS_CORE], *kvio_tail[API_MAX_PARTS_CORE];
+    atomic_int    kvio_n[API_MAX_PARTS_CORE];
+    xtc_amutex_t *kvio_mu;
+    /* Seconds a read takes per position on each part, averaged over the
+     * pieces run (0: none yet), sizing the next piece (kvio_piece); and
+     * whether a piece ran since the part's last stage began (kvio_drain).
+     * The rate under holder[p], like the part. */
+    double        kvio_pos_s[API_MAX_PARTS_CORE];
+    atomic_int    kvio_spent[API_MAX_PARTS_CORE];
+    atomic_llong  kvio_pieces;   /* read pieces run while jobs were active (tests) */
+    /* Whether a disk load pays (kvio_load): seconds per position of the
+     * store's read (kvio_rd_s) and of each part's write (kvio_wr_s, its
+     * device thread), each an average (0: not measured yet) kept as bits
+     * (scale_get/scale_set); and an all-prompt step's cost as a line,
+     * t = w + k * r for k rows (prompt_fit, chunk_cost's fit of
+     * prompt_cost, both on the last part's thread), published as prompt_w
+     * and prompt_r (0: no slope read yet). A step's fixed cost w is most
+     * of a small step's time, so an average per row would price a long
+     * prompt from its warm-up's small steps several times too high. The
+     * loads skipped as dearer than computing, and those in a row since the
+     * last load. */
+    atomic_llong  kvio_rd_s, kvio_wr_s[API_MAX_PARTS_CORE];
+    ChunkCost     prompt_cost;
+    atomic_llong  prompt_w, prompt_r;
+    atomic_llong  prompt_t;   /* the newest prompt step's seconds (scale bits; 0: none yet) */
+    atomic_int    prompt_k;   /* and its rows */
+    atomic_int    kvio_probed;   /* a probe computed since the newest prompt step (kvio_pays) */
+    atomic_llong  kvio_skips;
+    atomic_int    kvio_skip_run;
     unsigned long long seq;
     /* Paged KV (ROADMAP 3.3a, 2026-11-17): every slot's KV in one block
      * pool, blocks taken as a sequence grows (Qwen3's wide-head cache too,
@@ -207,6 +277,18 @@ int batch_core_supported(const TransformerWeights *w, const MoEConfig *mc) {
 int batch_core_paged(const MoEConfig *mc, const BatchCoreOptions *opt) {
     return opt && opt->kv_block_size >= 0 && !opt->n_parts &&
            !(mc && (mc->is_ssm || mc->is_nemotron_h));
+}
+
+const char *batch_core_kv_disk(const BatchCoreOptions *opt) {
+    /* Data mode: the CPU's route and the GPU's compute a prompt's KV with
+     * different arithmetic but would share its checkpoint. */
+    if (opt->routes > 1) return "--placement data";
+    for (int p = 0; p < opt->n_parts; p++) {
+        const DvBackendOps *ops = opt->ops[p];
+        if (!dv_op_has(ops, kv_io_info) || !dv_op_has(ops, kv_read) || !dv_op_has(ops, kv_write))
+            return ops->name;
+    }
+    return NULL;
 }
 
 /* ── Output ───────────────────────────────────────────────────────────── */
@@ -302,6 +384,9 @@ const char *batch_core_admission_refusal(const MoEConfig *mc, const BatchCoreOpt
 }
 
 long long batch_core_prefill_rows(const BatchCore *bc) { return bc ? atomic_load(&bc->prefill_rows) : 0; }
+long long batch_core_kvio_pieces(const BatchCore *bc) {
+    return bc ? atomic_load(&bc->kvio_pieces) : 0;
+}
 
 long long batch_core_prefill_declined(const BatchCore *bc) {
     return bc ? atomic_load(&bc->prefill_declined) : 0;
@@ -456,6 +541,8 @@ static void slot_register_blocks(BatchCore *bc, Slot *sl) {
 /* A slot's job has ended: paged, its blocks go back to the pool (its full
  * ones stay findable in the block cache), and the slot holds nothing. */
 static void slot_job_ended(BatchCore *bc, Slot *sl) {
+    /* A disk load that failed on a part left its KV there undefined. */
+    if (atomic_exchange(&sl->kv_bad, 0)) prefix_cache_reset(sl->pc);
     if (!bc->paged) return;
     (void)slot_free_kv(bc, sl);
     prefix_cache_reset(sl->pc);
@@ -523,19 +610,33 @@ static int cached_prefix(const BatchCore *bc, const BatchCoreJob *job) {
     return i * bs;
 }
 
-/* Paged, a job just prepared: when the disk KV store applies to it, the
- * job leaves the core for a read (batch_core_take_fetch), so the boundary
- * never waits for the store, and comes back with it (batch_core_readd):
- * the KV of a longer prefix than the block cache holds, if the store has
- * one, and in any case the longest prefix the store holds, so the
+/* Device parts: the most positions of job's prompt a free slot holds
+ * live (the slot it takes may hold fewer; the read starts at 0 anyway). */
+static int live_prefix(const BatchCore *bc, const BatchCoreJob *job) {
+    int best = 0;
+    for (int i = 0; i < bc->opt.n_slots; i++) {
+        const Slot *sl = &bc->slots[i];
+        const int m = sl->job ? 0 : slot_match(bc, sl, job);
+        if (m > best) best = m;
+    }
+    return best;
+}
+
+/* Paged or on device parts, a job just prepared: when the disk KV store
+ * applies to it, the job leaves the core for a read
+ * (batch_core_take_fetch), so the boundary never waits for the store, and
+ * comes back with it (batch_core_readd): the KV of a longer prefix than
+ * the block cache (or a free slot's live prefix) holds, if the store has
+ * one and, on parts, loading it pays (kvio_fetch_pays), and in any case
+ * the longest prefix the store holds, so the
  * prompt's checkpoint is copied only when it is worth a write. Returns 1
  * when it left; without memory for the read it stays and starts without a
  * load. */
 static int fetch_leaves(BatchCore *bc, BatchCoreJob *j) {
-    if (!bc->paged || !job_cache(bc, j)) return 0;
+    if (!(bc->paged || bc->kvio_on) || !job_cache(bc, j)) return 0;
     const int max = gen_session_kv_wants(&j->g, bc->slots[0].s, bc->slots[0].pc);
     if (max <= 0) return 0;
-    const int have = cached_prefix(bc, j);
+    const int have = bc->paged ? cached_prefix(bc, j) : live_prefix(bc, j);
     const int n = j->g.n_prompt;
     BatchCoreFetch *f = (BatchCoreFetch *)calloc(1, sizeof(*f));
     int *tok = (int *)malloc((size_t)n * sizeof(int));
@@ -553,6 +654,7 @@ static int fetch_leaves(BatchCore *bc, BatchCoreJob *j) {
     f->have = have;
     f->max = max;
     f->held = -1;
+    f->dev = bc->kvio_on ? bc : NULL;
     j->fetch = f;
     atomic_fetch_sub(&bc->n_waiting, 1);
     uintptr_t head = atomic_load(&bc->fetching);
@@ -595,7 +697,7 @@ static int pick_slot(const BatchCore *bc, int s0, int s1, const BatchCoreJob *jo
     long long budget = bc->opt.kv_budget_tokens;
     for (int i = s0; i < s1; i++) {
         const Slot *sl = &bc->slots[i];
-        if (sl->job) continue;
+        if (sl->job || atomic_load(&sl->kv_reading)) continue;
         int held = sl->pc ? sl->pc->n : 0;
         int m = slot_match(bc, sl, job);
         if (m > any_m || (m == any_m && sl->admit_seq < bc->slots[any].admit_seq)) { any = i; any_m = m; }
@@ -687,6 +789,477 @@ static int fewest_jobs(const BatchCore *bc, int except) {
     return best;
 }
 
+/* ── KV I/O with device parts (--kv-disk-dir, row 3-56) ─────────────────
+ *
+ * A device part's KV is on the device, so a checkpoint reads it out with
+ * the part's kv_read and a load writes it in with kv_write. Those must run
+ * on the part's device thread with no step in flight on the part, and in
+ * order with the steps: the I/O is queued per part (kvio_push) and drained
+ * by kvio_drain, which takes the part through holder[] as a stage does, so
+ * the two exclude each other. A step that begins on a part drains it first
+ * (batch_core_run), so it reads what every load queued before it wrote; a
+ * group with nothing to step drains its parts in a run of its own
+ * (batch_core_next). */
+
+static int part_device(const BatchCore *bc, int p);
+static int stage_device(const BatchCore *bc, int gi, int p);
+
+static void kvio_push(BatchCore *bc, int p, KvIo *io) {
+    (void)xtc_amutex_lock(bc->kvio_mu, -1);
+    io->next = NULL;
+    if (bc->kvio_tail[p]) bc->kvio_tail[p]->next = io;
+    else bc->kvio_head[p] = io;
+    bc->kvio_tail[p] = io;
+    atomic_fetch_add(&bc->kvio_n[p], 1);
+    (void)xtc_amutex_unlock(bc->kvio_mu);
+}
+
+static KvIo *kvio_pop(BatchCore *bc, int p) {
+    (void)xtc_amutex_lock(bc->kvio_mu, -1);
+    KvIo *io = bc->kvio_head[p];
+    if (io) {
+        bc->kvio_head[p] = io->next;
+        if (!bc->kvio_head[p]) bc->kvio_tail[p] = NULL;
+        atomic_fetch_sub(&bc->kvio_n[p], 1);
+    }
+    (void)xtc_amutex_unlock(bc->kvio_mu);
+    return io;
+}
+
+/* Ends io's share of its move: the last part to finish hands a read's
+ * checkpoint to the store (or drops it when a part failed) and frees the
+ * shared state. */
+static void kvio_finish(BatchCore *bc, KvIo *io, int failed) {
+    KvIoShared *sh = io->sh;
+    if (failed) atomic_store(&sh->failed, 1);
+    if (failed && io->write) atomic_store(&bc->slots[io->idx].kv_bad, 1);
+    if (!io->write) atomic_fetch_sub(&bc->slots[io->idx].kv_reading, 1);
+    free(io);
+    if (atomic_fetch_sub(&sh->left, 1) != 1) return;
+    if (sh->c && atomic_load(&sh->failed)) kvstore_put_abort(bc->kvio_store, sh->c);
+    else if (sh->c) (void)kvstore_put_end(bc->kvio_store, sh->c, sh->key);
+    free(sh->src);
+    free(sh);
+}
+
+/* Runs positions [a, b) of io on part p: its layers of them between the
+ * part's element type and the checkpoint's F32 payload ([pos][K: L][nh][hd]
+ * then [V: L][nh][hd], kv_disk_gather's order, row 0 at io->p0; the part's
+ * own rows are [pos][its layers][K then V][nh][hd], DvKvIo). Returns 0 or
+ * -1. */
+static int kvio_run(BatchCore *bc, int p, const KvIo *io, int a, int b) {
+    const DvBackendOps *ops = bc->opt.ops[p];
+    const DvKvIo *in = &bc->kvio_info[p];
+    const int n = b - a, nl = in->l1 - in->l0;
+    const size_t he = (size_t)in->n_kv_heads * in->head_dim;   /* one layer's K (or V) */
+    const size_t half = (size_t)bc->kvio_store->model.n_layers * he, rowf = 2 * half;
+    void *raw = malloc((size_t)n * in->bytes_per_pos);
+    float *f = (float *)malloc((size_t)n * 2 * nl * he * sizeof(float));
+    int rc = raw && f ? 0 : -1;
+    float *pay = (io->write ? io->sh->src : io->sh->c->kv) + (size_t)(a - io->p0) * rowf;
+    if (rc == 0 && !io->write) {
+        rc = ops->kv_read(bc->opt.part[p], io->slot, a, b, raw);
+        if (rc == 0) rc = dv_kv_to_f32(in->type, raw, (size_t)n * 2 * nl * he, f);
+    }
+    for (int q = 0; rc == 0 && q < n; q++)
+        for (int l = 0; l < nl; l++)
+            for (int kv = 0; kv < 2; kv++) {
+                float *part_row = f + ((size_t)q * 2 * nl + (size_t)l * 2 + kv) * he;
+                float *disk_row = pay + (size_t)q * rowf + (size_t)kv * half +
+                                  (size_t)(in->l0 + l) * he;
+                if (io->write) memcpy(part_row, disk_row, he * sizeof(float));
+                else memcpy(disk_row, part_row, he * sizeof(float));
+            }
+    if (rc == 0 && io->write) {
+        rc = dv_kv_from_f32(in->type, f, (size_t)n * 2 * nl * he, raw);
+        if (rc == 0) rc = ops->kv_write(bc->opt.part[p], io->slot, io->p0, io->p1, raw);
+    }
+    free(raw);
+    free(f);
+    return rc;
+}
+
+static void note_device_lost(BatchCore *bc, int p);
+static double now_s(void);
+static double scale_get(const atomic_llong *a);
+static void scale_set(atomic_llong *a, double v);
+
+/* Folds one measured seconds-per-unit into the average a (scale bits). */
+static void rate_note(atomic_llong *a, double per) {
+    const double old = scale_get(a);
+    scale_set(a, old > 0 ? 0.7 * old + 0.3 * per : per);
+}
+
+/* Adds a step of prompt rows only that took secs to the prompt steps'
+ * line, and publishes it for kvio_pays: chunk_cost_fit at the newest step
+ * (prompt_w, prompt_r), so a device that slows or speeds up is followed
+ * from it. With no slope read yet (every step so far the same row count,
+ * or a slope at or below 0) only the newest point is published
+ * (prompt_k, prompt_t; prompt_r stays 0), and kvio_pays bounds a
+ * recompute from it; the next prompt of another size reads a slope. NB:
+ * with two pipeline groups the last part's thread of each calls this, so
+ * the line is under kvio_mu. */
+static void prompt_cost_note(BatchCore *bc, int rows, double secs) {
+    (void)xtc_amutex_lock(bc->kvio_mu, -1);
+    chunk_cost_add(&bc->prompt_cost, rows, secs);
+    ChunkFit f;
+    const int fit = bc->prompt_cost.r > 0 && chunk_cost_fit(&bc->prompt_cost, &f);
+    (void)xtc_amutex_unlock(bc->kvio_mu);
+    if (rows < 1 || !(secs >= 0.0)) return;   /* chunk_cost_add dropped it */
+    scale_set(&bc->prompt_t, secs);
+    atomic_store(&bc->prompt_k, rows);
+    atomic_store(&bc->kvio_probed, 0);
+    if (!fit) return;
+    scale_set(&bc->prompt_w, f.w);
+    scale_set(&bc->prompt_r, f.r);
+}
+
+void batch_core_kvio_note_prompt_step(BatchCore *bc, int rows, double secs) {
+    if (bc && bc->kvio_on) prompt_cost_note(bc, rows, secs);
+}
+
+long long batch_core_kv_disk_skips(const BatchCore *bc) {
+    return bc ? atomic_load(&bc->kvio_skips) : 0;
+}
+
+void batch_core_kvio_set_pos_rate(BatchCore *bc, double pos_s) {
+    for (int p = 0; p < bc->opt.n_parts; p++) bc->kvio_pos_s[p] = pos_s;
+}
+
+void batch_core_kvio_set_rates(BatchCore *bc, double read_s, double write_s, double step_s,
+                               double row_s) {
+    scale_set(&bc->kvio_rd_s, read_s);
+    for (int p = 0; p < bc->opt.n_parts; p++) scale_set(&bc->kvio_wr_s[p], write_s);
+    scale_set(&bc->prompt_w, step_s);
+    scale_set(&bc->prompt_r, row_s);
+    atomic_store(&bc->kvio_skip_run, 0);
+    if (!bc->kvio_mu) return;
+    (void)xtc_amutex_lock(bc->kvio_mu, -1);
+    memset(&bc->prompt_cost, 0, sizeof(bc->prompt_cost));
+    scale_set(&bc->prompt_t, 0.0);
+    atomic_store(&bc->prompt_k, 0);
+    atomic_store(&bc->kvio_probed, 0);
+    (void)xtc_amutex_unlock(bc->kvio_mu);
+}
+
+/* A read's piece aims at this many seconds of a part's device thread while
+ * jobs run (kvio_drain): the other streams' next token waits for it. */
+#define KVIO_PIECE_S 0.020
+/* Positions of a part's first piece, before its read rate is measured. */
+#define KVIO_FIRST_PIECE 32
+
+/* Positions of the next piece of a read on part p (kvio_pos_s). */
+static int kvio_piece(const BatchCore *bc, int p) {
+    const double s = bc->kvio_pos_s[p];
+    const double n = s > 0 ? KVIO_PIECE_S / s : KVIO_FIRST_PIECE;
+    return n < 16 ? 16 : n > 1e6 ? 1000000 : (int)n;
+}
+
+/* The shortest move whose time kvio_pays' rates take: below a chunk of the
+ * checkpoint file a move's fixed cost (the store's round trip, a whole
+ * chunk read and hashed, a device submit) dominates, and per position it
+ * reads as many times the real rate. A prompt sharing only the chat
+ * template's first tokens with a checkpoint loads that much, and its rate
+ * then skipped every load after it. */
+#define KVIO_RATE_MIN KV_DISK_CHUNK
+
+/* Runs [a, b) of io on part p and times it into the part's read rate. */
+static int kvio_run_timed(BatchCore *bc, int p, const KvIo *io, int a, int b) {
+    const double t0 = now_s();
+    const int rc = kvio_run(bc, p, io, a, b);
+    const double per = (now_s() - t0) / (double)(b - a);
+    double *s = &bc->kvio_pos_s[p];
+    if (rc == 0 && !io->write) *s = *s > 0 ? 0.7 * *s + 0.3 * per : per;
+    if (rc == 0 && io->write && b - a >= KVIO_RATE_MIN) rate_note(&bc->kvio_wr_s[p], per);
+    return rc;
+}
+
+/* Ends io on part p after rc (a failed move is logged; a lost device is
+ * 5-132's to answer, 503 and exit 70, for the job whose load failed too:
+ * consume_session). */
+static void kvio_done(BatchCore *bc, int p, KvIo *io, int rc) {
+    if (rc != 0) {
+        DLOG_WARN("[kv-disk] part {}: {} of positions [{}, {}) failed", p,
+                  io->write ? "the load" : "the checkpoint", io->p0, io->p1);
+        note_device_lost(bc, p);
+    }
+    kvio_finish(bc, io, rc != 0);
+}
+
+/* Runs part p's queued KV I/O, on its device thread. The caller holds the
+ * part (holder[p]), so no step is in flight on it. A load's write runs
+ * whole: the next step reads it. A checkpoint's read runs whole when no
+ * job is active; otherwise only a piece of about KVIO_PIECE_S per step on
+ * the part (kvio_spent), so the other streams' next token waits that long
+ * at most, and the rest stays queued, first, for the next drain. Its slot
+ * takes no job until the read is done (Slot.kv_reading). A failed load
+ * marks its slot (kvio_finish), whose job then ends at its next consume. */
+static void kvio_drain(BatchCore *bc, int p) {
+    (void)xtc_amutex_lock(bc->kvio_mu, -1);
+    KvIo *list = bc->kvio_head[p], *keep = NULL, **keep_tail = &keep;
+    bc->kvio_head[p] = bc->kvio_tail[p] = NULL;
+    (void)xtc_amutex_unlock(bc->kvio_mu);
+    const int whole = atomic_load(&bc->n_active) == 0;
+    KvIo *last = NULL;
+    for (KvIo *io = list, *next; io; io = next) {
+        next = io->next;
+        if (io->write || whole) {
+            atomic_fetch_sub(&bc->kvio_n[p], 1);
+            kvio_done(bc, p, io, kvio_run_timed(bc, p, io, io->at, io->p1));
+            continue;
+        }
+        if (!atomic_load(&bc->kvio_spent[p])) {
+            const int piece = kvio_piece(bc, p);
+            const int b = io->p1 - io->at > piece ? io->at + piece : io->p1;
+            const int rc = kvio_run_timed(bc, p, io, io->at, b);
+            atomic_store(&bc->kvio_spent[p], 1);
+            atomic_fetch_add(&bc->kvio_pieces, 1);
+            io->at = b;
+            if (rc != 0 || b == io->p1) {
+                atomic_fetch_sub(&bc->kvio_n[p], 1);
+                kvio_done(bc, p, io, rc);
+                continue;
+            }
+        }
+        io->next = NULL;
+        *keep_tail = io;
+        keep_tail = &io->next;
+        last = io;
+    }
+    if (!keep) return;
+    /* What is left goes back first, ahead of anything queued meanwhile. */
+    (void)xtc_amutex_lock(bc->kvio_mu, -1);
+    last->next = bc->kvio_head[p];
+    if (!bc->kvio_head[p]) bc->kvio_tail[p] = last;
+    bc->kvio_head[p] = keep;
+    (void)xtc_amutex_unlock(bc->kvio_mu);
+}
+
+/* Queues one move on every part: a read of positions [0, n) of slot idx
+ * into c, or a write of [p0, p1) from src (row 0 first). Takes c or src
+ * (freed once every part ran); returns -1 when nothing was queued (then
+ * c or src is the caller's still). */
+static int kvio_queue(BatchCore *bc, int idx, KvKey key, KvDiskCkpt *c, float *src, int p0,
+                      int p1) {
+    const int np = bc->opt.n_parts;
+    KvIoShared *sh = (KvIoShared *)calloc(1, sizeof(*sh));
+    KvIo *io[API_MAX_PARTS_CORE] = { NULL };
+    int ok = sh != NULL;
+    for (int p = 0; ok && p < np; p++) ok = (io[p] = (KvIo *)calloc(1, sizeof(KvIo))) != NULL;
+    if (!ok) {
+        for (int p = 0; p < np; p++) free(io[p]);
+        free(sh);
+        return -1;
+    }
+    sh->c = c;
+    sh->src = src;
+    sh->key = key;
+    atomic_store(&sh->left, np);
+    if (!src) atomic_fetch_add(&bc->slots[idx].kv_reading, np);
+    for (int p = 0; p < np; p++) {
+        /* One route (batch_core_kv_disk): a part numbers slots as the core does. */
+        *io[p] = (KvIo){ NULL, sh, src != NULL, idx, idx, p0, p1, p0 };
+        kvio_push(bc, p, io[p]);
+    }
+    return 0;
+}
+
+/* Whether the parts' KV (kv_io_info) is the checkpoint's shape: its heads
+ * and head size, and every layer in exactly one part, in order. */
+static int kvio_shape_ok(BatchCore *bc) {
+    const KvDiskModel *m = &bc->kvio_store->model;
+    int next = 0;
+    for (int p = 0; p < bc->opt.n_parts; p++) {
+        DvKvIo *in = &bc->kvio_info[p];
+        if (bc->opt.ops[p]->kv_io_info(bc->opt.part[p], in) != 0 || in->l0 != next ||
+            in->l1 <= in->l0 || in->n_kv_heads != m->n_kv_heads || in->head_dim != m->head_dim)
+            return 0;
+        next = in->l1;
+    }
+    return next == m->n_layers;
+}
+
+/* Every KVIO_PROBE_EVERY-th load in a row that kvio_pays() would skip
+ * loads anyway, so a read or write rate measured on a slow moment (a cold
+ * page cache, a busy device) is measured again: an estimate only a load
+ * updates would otherwise never come back (review w8-api8c-3 F11's lesson
+ * for the chunk sizes). */
+#define KVIO_PROBE_EVERY 8
+
+/* Whether loading positions [have, m) of a held checkpoint pays
+ * (batch_core_kvio_pays) with what the core measured: each part's write
+ * rate (unmeasured while any part's is), the store's read rate, the prompt
+ * steps' line or newest point, and the jobs of the group the job would
+ * join (admit_job's choice). */
+static int kvio_pays(BatchCore *bc, int have, int m, double *load_s, double *lo_s,
+                     double *hi_s) {
+    BatchCoreKvioCosts c;
+    memset(&c, 0, sizeof(c));
+    int wr_known = 1;
+    for (int p = 0; p < bc->opt.n_parts; p++) {
+        const double s = scale_get(&bc->kvio_wr_s[p]);
+        wr_known &= s > 0;
+        c.write_s += s;
+    }
+    if (!wr_known) c.write_s = 0;
+    c.read_s = scale_get(&bc->kvio_rd_s);
+    c.step_w = scale_get(&bc->prompt_w);
+    c.row_r = scale_get(&bc->prompt_r);
+    c.one_t = scale_get(&bc->prompt_t);
+    c.one_k = atomic_load(&bc->prompt_k);
+    c.cap = bc->opt.max_batch_rows;
+    const int n = atomic_load(&bc->n_active) + 1;
+    const int g = pipe_pays(bc, n) ? fewest_jobs(bc, -1) : 0;
+    c.others = atomic_load(&bc->grp[g].n_jobs);
+    const int pays = batch_core_kvio_pays(&c, have, m, load_s, lo_s, hi_s);
+    /* A probe once until the next prompt step is noted: a probe beside
+     * decoding jobs runs steps with decode rows, which the line never
+     * sees, and would otherwise repeat for every request. */
+    if (pays < 0) return atomic_exchange(&bc->kvio_probed, 1);
+    return pays;
+}
+
+int batch_core_kvio_pays(const BatchCoreKvioCosts *c, int have, int m, double *load_s,
+                         double *lo_s, double *hi_s) {
+    /* Step 1: the steps plan() gives the rows: max_batch_rows a step, less
+     * one decode row for each other job of the group. */
+    const int rows = m - have, d = c->others;
+    const int share = c->cap - d > 1 ? c->cap - d : 1;
+    const int steps = (rows + share - 1) / share;
+    *load_s = c->read_s > 0 && c->write_s > 0 ? c->read_s * m + c->write_s * rows : 0;
+    *lo_s = *hi_s = 0;
+    /* Step 2: the recompute's cost, from the line when its slope is read;
+     * from the one point (k, t) otherwise, which bounds it: t = w + k r
+     * with w between 0 and t, and the cost, linear in w, lies between its
+     * two ends, steps t (all fixed cost) and (rows + steps d) t / k (all
+     * per row). Which end is lower depends on whether the recompute's
+     * steps hold more rows than k.
+     * shortcut: the line and the bounds are linear in rows and attention's
+     * cost is not, so a long recompute is underpriced (on floki's Vulkan a
+     * 7B's 9.2k prompt computed in 12.0 s against an upper bound of about
+     * 7.6 s); upgrade when the fit gains a per-position term. */
+    if (c->row_r > 0) {
+        *lo_s = *hi_s = steps * (c->step_w + d * c->row_r) + rows * c->row_r;
+    } else if (c->one_k > 0 && c->one_t > 0) {
+        const double a = steps * c->one_t, b = (rows + (double)steps * d) * c->one_t / c->one_k;
+        *lo_s = a < b ? a : b;
+        *hi_s = a < b ? b : a;
+    }
+    /* Step 3: load when even the lower bound costs the load or more;
+     * compute when the upper one is below it. Between the two, take the
+     * side whose worst case is the smaller: computing loses at most
+     * hi - load, loading at most load - lo. One bound often sits on the
+     * load (after one small step a 7B's 4.5k recompute is bounded below
+     * by 0.92 s against a 0.93 s load), so computing whenever the bounds
+     * straddle the load computed for 4.3 s on floki's Vulkan. A compute
+     * there is a probe: its steps, of another row count than k (else the
+     * bounds meet), give the line its slope, so a probe is normally needed
+     * once. It mirrors the every-KVIO_PROBE_EVERY-th skip that loads.
+     * Unmeasured: load, so the read and the writes get measured. */
+    if (*load_s <= 0 || *lo_s <= 0 || *load_s <= *lo_s) return 1;
+    if (*hi_s < *load_s) return 0;
+    return *hi_s - *load_s < *load_s - *lo_s ? -1 : 1;
+}
+
+/* KvFetch.pays for a device job's read (fetch_leaves), asked in the
+ * store's server once it knows the held prefix m and before it reads the
+ * file, so a skip saves the read too: kvio_pays, except that every
+ * KVIO_PROBE_EVERY-th skip in a row loads. Reads atomics only (it runs on
+ * the server proc while the core steps). */
+static int kvio_fetch_pays(void *ud, int have, int m) {
+    BatchCore *bc = (BatchCore *)ud;
+    double load_s, lo_s, hi_s;
+    if (!kvio_pays(bc, have, m, &load_s, &lo_s, &hi_s) &&
+        atomic_fetch_add(&bc->kvio_skip_run, 1) + 1 < KVIO_PROBE_EVERY) {
+        atomic_fetch_add(&bc->kvio_skips, 1);
+        DLOG_DEBUG("[kv-disk] positions [{}, {}) computed: a load {:.3} s, the prompt rows "
+                   "{:.3}-{:.3} s", have, m, load_s, lo_s, hi_s);
+        return 0;
+    }
+    atomic_store(&bc->kvio_skip_run, 0);
+    DLOG_DEBUG("[kv-disk] positions [{}, {}) loaded: a load {:.3} s, the prompt rows {:.3}-{:.3} s "
+               "(0: not measured yet)", have, m, load_s, lo_s, hi_s);
+    return 1;
+}
+
+/* A device job back from its read (fetch_leaves), at start_job: when the
+ * read holds more of its prompt than the slot's live prefix gave (matched
+ * positions), a write of [matched, m) is queued on every part from the
+ * read's buffer, run whole before the job's first step, and the slot's
+ * prefix record says so (gen_session_kv_place records it without a copy:
+ * kv_dev). Returns the positions the parts will hold. Frees the read. */
+static int slot_load_parts(BatchCore *bc, Slot *sl, BatchCoreJob *job, int matched) {
+    BatchCoreFetch *f = job->fetch;
+    job->fetch = NULL;
+    /* The record about to say [0, m) is this job's (gen_session_start keeps
+     * it only under the job's key). */
+    if (f->kv && f->m > matched) sl->pc->key = gen_params_kv_key(job->gp);
+    int m = gen_session_kv_place(&job->g, sl->s, sl->pc, f->kv, f->m, matched, f->m, f->held);
+    if (m <= matched) {
+        batch_core_fetch_free(f);
+        return matched;
+    }
+    const size_t row = kv_disk_bytes_per_pos(&bc->kvio_store->model);
+    float *src = f->kv;   /* the write takes the buffer: rows [matched, m) first */
+    f->kv = NULL;
+    if (matched > 0) memmove(src, (char *)src + (size_t)matched * row, (size_t)(m - matched) * row);
+    batch_core_fetch_free(f);
+    const KvKey none = { 0, 0, 0, 0 };   /* a write hands nothing to the store */
+    if (kvio_queue(bc, sl->idx, none, NULL, src, matched, m) != 0) {
+        free(src);
+        prefix_cache_truncate(sl->pc, matched);
+        job->g.kv_loaded = 0;
+        return matched;
+    }
+    kvstore_note_load(bc->kvio_store, m);
+    return m;
+}
+
+/* A job's prompt checkpoint (gen_session's kv_ckpt_n): a read of it from
+ * every part, queued as the job ends, so the read never runs ahead of the
+ * job's own tokens; the next step on a part, or the group's idle run
+ * (batch_core_next), drains it first. The prompt's positions stay as the
+ * prompt left them until then: decode writes after them, and a later job's
+ * step on the slot drains the read before it writes. Not after a failed
+ * load (Slot.kv_bad: the parts' KV is undefined). Whether it is worth a
+ * write was decided from the read's held prefix (prompt_checkpoint), and
+ * the server decides again on the cast: nothing here waits for it. On the
+ * boundary thread, before gen_session_end frees the prompt's tokens. */
+static void kvio_save(BatchCore *bc, Slot *sl) {
+    BatchCoreJob *j = sl->job;
+    if (!bc->kvio_on || !j || !j->g.kv_ckpt_n || atomic_load(&sl->kv_bad)) return;
+    const int n = j->g.kv_ckpt_n;
+    j->g.kv_ckpt_n = 0;
+    const KvKey key = gen_params_kv_key(j->gp);
+    KvDiskCkpt *c = NULL;
+    if (kvstore_put_begin(bc->kvio_store, key, j->g.prompt_tokens, n, KV_DISK_COLD, &c) != 0 ||
+        !c)
+        return;
+    if (kvio_queue(bc, sl->idx, key, c, NULL, 0, n) != 0) kvstore_put_abort(bc->kvio_store, c);
+}
+
+/* The first part of group gi with KV I/O queued and no step on it, or -1
+ * (batch_core_next: an idle group's run drains it). */
+static int kvio_idle_part(const BatchCore *bc, int gi) {
+    for (int p = bc->grp[gi].p0; bc->kvio_on && p < bc->grp[gi].p1; p++)
+        if (atomic_load(&bc->kvio_n[p]) > 0 && atomic_load(&bc->holder[p]) == -1 &&
+            (!atomic_load(&bc->kvio_spent[p]) || atomic_load(&bc->n_active) == 0))
+            return p;
+    return -1;
+}
+
+/* Drains each part of group gi whose stage would run on device d (the
+ * thread a stage on it uses) and that no step holds. */
+static void kvio_drain_idle(BatchCore *bc, int gi, int d) {
+    for (int p = bc->grp[gi].p0; bc->kvio_on && p < bc->grp[gi].p1; p++) {
+        int free_holder = -1;
+        if (atomic_load(&bc->kvio_n[p]) == 0 || stage_device(bc, gi, p) != d ||
+            !atomic_compare_exchange_strong(&bc->holder[p], &free_holder, KVIO_HOLD))
+            continue;
+        kvio_drain(bc, p);
+        atomic_store(&bc->holder[p], -1);
+    }
+}
 static void start_job(BatchCore *bc, int idx, BatchCoreJob *job) {
     Slot *sl = &bc->slots[idx];
     sl->s->current_pos = 0;       /* every request is a fresh conversation */
@@ -694,6 +1267,7 @@ static void start_job(BatchCore *bc, int idx, BatchCoreJob *job) {
     const int uc = job_cache(bc, job);
     if (!uc) prefix_cache_reset(sl->pc);   /* KV is about to be overwritten */
     int matched = bc->paged && uc ? slot_match_blocks(bc, sl, job) : 0;
+    if (job->fetch && bc->kvio_on) (void)slot_load_parts(bc, sl, job, slot_match(bc, sl, job));
     if (job->fetch) matched = slot_load_disk(bc, sl, job, matched);   /* paged, use_cache, new */
     sl->canon = matched;
     if (job->g.started) {   /* preempted: recompute what the cache does not hold */
@@ -851,6 +1425,7 @@ static void admit(BatchCore *bc) {
                     push_done(bc, j);
                     continue;
                 }
+                j->g.kv_dev = bc->kvio_on;   /* the parts hold its KV (kvio) */
                 if (fetch_leaves(bc, j)) continue;
             }
             bc->staged = j;
@@ -901,6 +1476,13 @@ static void consume_session(BatchCore *bc, Group *gr, int o, int r, int out, Ter
                             float *single, float *rows) {
     GenSession *g = &bc->slots[gr->order[o]].job->g;
     int accepted = 0, proposed = 0;
+    /* A disk load failed on a part: the job ends with an error, unless the
+     * device was lost, where the engine's recovery gives every running job
+     * the retryable 503 (review w8-api8c-3 F7: this one got a 500). */
+    if (atomic_load(&bc->slots[gr->order[o]].kv_bad) && !atomic_load(&bc->device_lost)) {
+        g->finish = GEN_FINISH_ERROR;
+        g->done = 1;
+    }
     for (int k = 0; k < gr->count[gr->order[o]]; k++) proposed += gr->row_spec[r + k];
     if (proposed) atomic_fetch_add_explicit(&bc->spec_proposed, proposed, memory_order_relaxed);
     /* Prompt only: the session's pooled rows' hidden states into pool_out
@@ -1271,7 +1853,7 @@ static int plan(BatchCore *bc, int gi) {
      * the draft depth that pays for this many drafting slots (a request
      * with "speculative": false adds the same rows at every depth, so the
      * policy compares depths by the drafters' tokens alone). */
-    int decoders = 0, drafters = 0, prefill = 0;
+    int decoders = 0, drafters = 0, prefill = 0, step_decode_rows = 0;
     for (int i = gr->s0; i < gr->s1; i++) {
         Slot *sl = &bc->slots[i];
         /* Only this group's slots: the other group's flags are its step's,
@@ -1343,6 +1925,7 @@ static int plan(BatchCore *bc, int gi) {
             }
             if (pool) pool_left -= n;
             n += d;
+            if (pass == 0) step_decode_rows += n;
             count[pick] = n;
             order[n_order++] = pick;
             rows += n;
@@ -1350,6 +1933,10 @@ static int plan(BatchCore *bc, int gi) {
     }
     gr->rows = rows;
     gr->n_order = rows ? n_order : 0;
+    /* A step of prompt rows only goes on the prompt steps' line
+     * (prompt_cost_note): a decode or draft row in it is not a prompt
+     * row's cost. */
+    gr->prompt_step = rows > 0 && step_decode_rows == 0;
     return gr->n_order;
 }
 
@@ -1596,6 +2183,8 @@ static void stage_collect(BatchCore *bc, int gi) {
         gr->steps++;
         gr->last_rows = gr->rows;
         gr->last_secs = now_s() - gr->t_plan;
+        if (err == TN_OK && gr->prompt_step && bc->kvio_on)
+            prompt_cost_note(bc, gr->rows, gr->last_secs);
         if (err == TN_OK) spec_learn(bc, gr);
         if (bc->routes > 1 && gr->rows > 0 && gr->rows == gr->n_order && gr->rows <= gr->probe_rows) {
             /* measured / predicted, averaged over about 16 pure decode
@@ -1626,6 +2215,7 @@ static int stage_begin(BatchCore *bc, int gi, DvFence *f) {
     DvStep st = { gr->rows, p == gr->p0 ? gr->row_tok : NULL, p == gr->p0 ? NULL : gr->x, gr->row_pos,
                   gr->part_slot, gr->row_want };
     if (dv_part_begin(bc->opt.ops[p], bc->opt.part[p], &st, f) != 0) {
+        atomic_store(&bc->holder[p], -1);
         stage_failed(bc, gi, p);
         return 0;
     }
@@ -1654,7 +2244,7 @@ static int stage_device(const BatchCore *bc, int gi, int p) {
 /* 1 when part p has another group's step in flight. */
 static int part_held(const BatchCore *bc, int p, int gi) {
     int h = atomic_load(&bc->holder[p]);
-    return h >= 0 && h != gi;
+    return h != -1 && h != gi;   /* another group's step, or KV I/O (KVIO_HOLD) */
 }
 
 static void finish_done(BatchCore *bc) {
@@ -1662,6 +2252,7 @@ static void finish_done(BatchCore *bc) {
         Slot *sl = &bc->slots[i];
         if (!sl->job || !sl->job->g.done) continue;
         BatchCoreJob *j = sl->job;
+        kvio_save(bc, sl);
         gen_session_end(&j->g);               /* flush, snapshot, stats */
         sl->job = NULL;
         sl->s->active_lora = NULL;   /* the job's adapter reference ends with it */
@@ -1749,6 +2340,7 @@ static int boundary(BatchCore *bc, int gi) {
         Slot *sl = &bc->slots[i];
         if (!sl->job || !sl->job->g.done || atomic_load(&sl->job->group) != gi) continue;
         BatchCoreJob *j = sl->job;
+        kvio_save(bc, sl);
         gen_session_end(&j->g);               /* flush, snapshot, stats */
         sl->job = NULL;
         sl->s->active_lora = NULL;   /* the job's adapter reference ends with it */
@@ -1795,6 +2387,8 @@ int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, DvFence *fence) 
         finish_done(bc);
         return 0;
     }
+    /* KV I/O waiting on parts no step holds, which this thread steps. */
+    kvio_drain_idle(bc, gi, d);
     /* A run that collects a fenced stage may go on to plan and begin the
      * next step (one device hand-off per step); any other run ends with
      * the first step it completes. */
@@ -1830,8 +2424,17 @@ int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, DvFence *fence) 
             gr->t_plan = now_s();
         }
         /* Step 3: begin the next stage if it is this device's and its part
-         * is free. */
-        if (stage_device(bc, gi, gr->stage) != d || part_held(bc, gr->stage, gi)) return 0;
+         * is free: taken by compare-and-swap (KV I/O takes parts too), and
+         * the part's queued KV I/O runs first, so the step reads what a
+         * disk load wrote (a failed one ends its job: Slot.kv_bad). */
+        if (stage_device(bc, gi, gr->stage) != d) return 0;
+        int took = -1;
+        if (!atomic_compare_exchange_strong(&bc->holder[gr->stage], &took, gi) && took != gi)
+            return 0;
+        if (bc->kvio_on) {
+            kvio_drain(bc, gr->stage);
+            atomic_store(&bc->kvio_spent[gr->stage], 0);   /* the next interval may run one */
+        }
         DvFence f;
         double t0 = g_st.on ? now_s() : 0;
         if (!stage_begin(bc, gi, &f)) continue;    /* failed: the boundary ends the rows */
@@ -1874,7 +2477,10 @@ int batch_core_next(const BatchCore *bc, int gi, int *collect) {
                 (bc->routes > 1 ? pick_route(bc, NULL) == gi
                                 : gi == 0 && atomic_load(&bc->n_active) < bc->opt.n_slots);
     if (atomic_load(&gr->n_jobs) > 0 || gr->failed || admit) return part_device(bc, gr->p1 - 1);
-    return -1;
+    /* Nothing to step: a run of its own for KV I/O left queued (the last
+     * job's checkpoint), so it is written before the engine drains. */
+    int p = kvio_idle_part(bc, gi);
+    return p >= 0 ? stage_device(bc, gi, p) : -1;
 }
 
 int batch_core_groups(const BatchCore *bc) { return bc ? bc->n_groups : 0; }
@@ -1914,8 +2520,12 @@ BatchCoreJob *batch_core_take_fetch(BatchCore *bc) {
 }
 
 void batch_core_fetch(BatchCoreFetch *f) {
-    KvFetch r = { f->key, f->tokens, f->n, f->have, f->max, NULL, f->have, -1 };
+    KvFetch r = { f->key, f->tokens, f->n, f->have, f->max, NULL, f->have, -1,
+                  f->dev ? kvio_fetch_pays : NULL, f->dev };
+    const double t0 = now_s();
     kvstore_fetch(f->store, &r);
+    if (f->dev && r.kv && r.m >= KVIO_RATE_MIN)
+        rate_note(&f->dev->kvio_rd_s, (now_s() - t0) / (double)r.m);
     f->kv = r.kv;
     f->m = r.m;
     f->held = r.held;
@@ -2089,8 +2699,14 @@ void batch_core_reset(BatchCore *bc) {
         gr->n_order = gr->rows = 0;
     }
     /* Every part is free again: a holder left from that stage would make
-     * the other group wait for the part forever. */
-    for (int p = 0; p < API_MAX_PARTS_CORE; p++) atomic_store(&bc->holder[p], -1);
+     * the other group wait for the part forever. Queued KV I/O was for
+     * the slots just emptied: dropped (a checkpoint not written). */
+    for (int p = 0; p < API_MAX_PARTS_CORE; p++) {
+        atomic_store(&bc->holder[p], -1);
+        atomic_store(&bc->kvio_spent[p], 0);
+        for (KvIo *io; bc->kvio_on && (io = kvio_pop(bc, p)) != NULL; ) kvio_finish(bc, io, 1);
+    }
+    for (int i = 0; i < bc->opt.n_slots; i++) atomic_store(&bc->slots[i].kv_bad, 0);
 }
 
 /* ── Lifetime ─────────────────────────────────────────────────────────── */
@@ -2127,6 +2743,9 @@ static void free_all(BatchCore *bc) {
         free(gr->row0); free(gr->out0);
     }
     if (bc->mu) xtc_amutex_destroy(bc->mu);
+    for (int p = 0; p < API_MAX_PARTS_CORE; p++)
+        for (KvIo *io; bc->kvio_on && (io = kvio_pop(bc, p)) != NULL; ) kvio_finish(bc, io, 1);
+    if (bc->kvio_mu) xtc_amutex_destroy(bc->kvio_mu);
     free(bc->logits);
     free(bc);
 }
@@ -2325,9 +2944,18 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     for (int g = 0; ok && g < bc->n_groups; g++) ok = group_alloc(bc, g, rows, n);
     if (ok && bc->routes > 1) ok = xtc_amutex_create(&bc->mu) == XTC_OK;
     for (int p = 0; p < API_MAX_PARTS_CORE; p++) atomic_store(&bc->holder[p], -1);
+    if (ok && opt->kv_store && opt->n_parts > 0 && !batch_core_kv_disk(opt)) {
+        ok = xtc_amutex_create(&bc->kvio_mu) == XTC_OK;
+        bc->kvio_store = opt->kv_store;
+        bc->kvio_on = ok && kvio_shape_ok(bc);
+        if (ok && !bc->kvio_on)
+            DLOG_WARN("[kv-disk] the device parts' KV does not match a checkpoint's shape: "
+                      "no disk checkpoints");
+    }
     if (ok && !slot0_cache->tokens) prefix_cache_init(slot0_cache, slot0->max_seq_len);
     for (int i = 0; ok && i < n; i++) {
         Slot *sl = &bc->slots[i];
+        sl->idx = i;
         /* Paged, every slot is the core's: slot0 keeps its own KV for the
          * engine's exclusive path. */
         if (i == 0 && !bc->paged) { sl->s = slot0; sl->pc = slot0_cache; continue; }

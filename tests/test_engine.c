@@ -27,6 +27,10 @@
  *     arriving 40 ms apart, so admission runs while the routes decode;
  *   - batch_core_reset (an engine restart) with one group's stage in
  *     flight on a fenced part: a request after it is still served;
+ *   - batch_core_reset with --kv-disk-dir's KV I/O queued on the parts: a
+ *     cold prompt's checkpoint read is dropped (not written, its bytes
+ *     given back), and a disk load's dropped writes leave the slot fit
+ *     for the next request;
  *   - data mode: a repeated prompt goes to the route whose slot holds its
  *     prefix when the routes are equally fast, and reuses it;
  *   - the pipeline's groups are rebalanced at a boundary: a group whose
@@ -39,6 +43,7 @@
 #include "test_harness.h"
 #include "backend/cpu_backend.h"
 #include "engine/engine.h"
+#include "kv_cache/kvstore.h"
 #include "runtime/xtc_rt.h"
 #include "cli/model_load.h"
 #include "threading/thread_pool.h"
@@ -188,6 +193,70 @@ static void cancel_job_msg(TestJob *t) {
     snprintf(m.public_id, sizeof(m.public_id), "%s", t->job.public_id);
     m.job = &t->job;
     (void)xtc_send(xtc_atomic_pid_load(&SH.pid), &m, sizeof(m));
+}
+
+/* ── Load or compute a device checkpoint (row 3-56 (b), no model) ─────── */
+
+/* batch_core_kvio_pays on the shapes floki measured (RTX 3070 Ti, CUDA,
+ * the server's default 512 rows a step). One prompt step measured, so no
+ * slope: SmolLM2-1.7B's warm-up, 120 cold rows in 83 ms, then its
+ * 740-position checkpoint, whose load (0.35 ms a position to read, 0.27
+ * to write) costs 0.46 s and whose prompt computes in 0.15 s: computed
+ * (bounds 0.17-0.51 s, a probe). Qwen2.5-7B's 4.5k prompt after one
+ * 512-row step of 0.39 s: even the lower bound (3.46 s) is over its load
+ * (0.77 s): loaded. With a line read, the line's estimate decides alone. */
+static void kvio_pays_tests(void) {
+    BatchCoreKvioCosts c;
+    memset(&c, 0, sizeof(c));
+    c.read_s = 0.00035;
+    c.write_s = 0.00027;
+    c.cap = 512;
+    c.one_k = 120;
+    c.one_t = 0.0832;
+    double load, lo, hi;
+    int r = batch_core_kvio_pays(&c, 3, 743, &load, &lo, &hi);
+    TEST_ASSERT(r == -1 && lo < load && load < hi,
+                "kv pays: after one cold 120-row step, a 740-position checkpoint the prompt"
+                " computes faster than it loads: computed, as the probe");
+    c.one_k = 512;
+    c.one_t = 0.39;
+    c.read_s = 0.00010;
+    c.write_s = 0.00007;
+    r = batch_core_kvio_pays(&c, 0, 4536, &load, &lo, &hi);
+    TEST_ASSERT(r == 1 && lo > load,
+                "kv pays: a 7B's 4.5k prompt after one 512-row step: even the lower bound"
+                " exceeds the load: loaded");
+    /* The bounds' order turns with the steps' rows against k: a prompt of
+     * 60 rows after the 512-row step costs at most one step (0.39 s) and
+     * at least 60 rows at its cost per row (0.046 s). */
+    r = batch_core_kvio_pays(&c, 0, 60, &load, &lo, &hi);
+    TEST_ASSERT(lo > 0.045 && lo < 0.047 && hi > 0.389 && hi < 0.391,
+                "kv pays: below k rows, the bounds are rows t / k and one step's t");
+    c.step_w = 0.025;
+    c.row_r = 0.00012;
+    c.read_s = 0.00035;
+    c.write_s = 0.00027;
+    r = batch_core_kvio_pays(&c, 3, 743, &load, &lo, &hi);
+    TEST_ASSERT(r == 0 && lo == hi && lo < load, "kv pays: with the line read, it decides");
+    c.read_s = 0;
+    TEST_ASSERT(batch_core_kvio_pays(&c, 3, 743, &load, &lo, &hi) == 1,
+                "kv pays: an unmeasured read loads, so it gets measured");
+    /* Review w8-api8c-5 F5, floki's Vulkan: a 7B's 4.5k prompt after one
+     * cold 121-row step of 0.1024 s, against a 0.93 s load. The lower
+     * bound, 9 steps of 0.1024 s, sits just under the load and the upper
+     * one is 3.84 s, so computing could lose 2.9 s and loading 0.01 s:
+     * loaded. Computing whenever the bounds straddle the load computed it
+     * there in 4.3 s against 1.0 s loaded. */
+    memset(&c, 0, sizeof(c));
+    c.read_s = 0.00012;
+    c.write_s = 0.0000853;
+    c.cap = 512;
+    c.one_k = 121;
+    c.one_t = 0.1024;
+    r = batch_core_kvio_pays(&c, 3, 4536, &load, &lo, &hi);
+    TEST_ASSERT(r == 1 && lo < load && load < hi,
+                "kv pays: a 7B's 4.5k prompt after one cold 121-row step, its lower bound"
+                " on the load: loaded, the smaller worst case");
 }
 
 /* ── Admission and cancellation (no model) ──────────────────────────────── */
@@ -723,6 +792,7 @@ static void driver(void *arg) {
         RUN_TEST(orphan_test);
         RUN_TEST(full_mailbox_test);
         RUN_TEST(pressure_test);
+        RUN_TEST(kvio_pays_tests);
     } else if (g_phase_rc == 1) {
         RUN_TEST(batched_tests);
     } else if (g_phase_rc == 3) {
@@ -777,6 +847,19 @@ static int fenced_begin(DvPart *p, const DvStep *s, int *fence_fd) {
 /* Runs every group's next device job in turn, as the engine's kick_device
  * does, closing each fence at once. Stops when nothing has work, or right
  * after group stop_g left a fenced stage in flight (returns 1 then). */
+/* The engine's part of a disk KV read (start_fetches, fetch_main and
+ * drain_loaded), inline: each job the core sent out for its checkpoint is
+ * read and added back. Returns how many. */
+static int pump_fetches(BatchCore *bc) {
+    int n = 0;
+    for (BatchCoreJob *j = batch_core_take_fetch(bc), *nx; j; j = nx, n++) {
+        nx = j->next;
+        batch_core_fetch(j->fetch);
+        batch_core_readd(bc, j, j->fetch);
+    }
+    return n;
+}
+
 static int drive(BatchCore *bc, int stop_g, int max_rounds) {
     for (int round = 0; round < max_rounds; round++) {
         int ran = 0;
@@ -790,7 +873,7 @@ static int drive(BatchCore *bc, int stop_g, int max_rounds) {
                 if (g == stop_g) return 1;
             }
         }
-        if (!ran) return 0;
+        if (!pump_fetches(bc) && !ran) return 0;
     }
     return 0;
 }
@@ -1007,6 +1090,360 @@ static void data_prefix_test(DvPart *part[2], PrefixCache *pc) {
     prefix_cache_free(pc);
 }
 
+/* ── KV I/O queued at an engine restart (review w8-api8c-3 F9) ─────────── */
+
+/* What kvio_reset_driver needs: the pipeline's two CPU parts, a prefix
+ * record, and the disk store whose server runs on app. */
+typedef struct {
+    DvPart     **part;
+    PrefixCache *pc;
+    KvStore     *k;
+    xtc_app_t   *app;
+} KvioRun;
+
+/* Runs group 0's device jobs one at a time, as drive does, until *ctr
+ * reaches at_least (returns 1), or nothing has work or max_runs ran (0). */
+static int run_until(BatchCore *bc, atomic_llong *ctr, long long at_least, int max_runs) {
+    for (int i = 0; i < max_runs; i++) {
+        int collect = 0, d = batch_core_next(bc, 0, &collect);
+        if (pump_fetches(bc) && d < 0) continue;
+        if (d < 0) return 0;
+        DvFence f;
+        if (batch_core_run(bc, 0, d, 1, &f)) close(f.fd);
+        if (atomic_load(ctr) >= at_least) return 1;
+    }
+    return 0;
+}
+
+/* The two cases on a one-slot core with --kv-disk-dir over device parts.
+ * A checkpoint read is queued on each part when a cold prompt's job ends
+ * (never while it streams: row 3-56 (a)), and a disk load's writes when
+ * its job starts; each runs before the part's next step. batch_core_reset
+ * must drop what is queued: a read's checkpoint is not written and its
+ * reserved bytes go back to the store, and a write's failure must not
+ * leave the slot marked as holding a bad load for the request that comes
+ * next. */
+static void kvio_reset_cases(BatchCore *bc, KvStore *k) {
+    static BatchCoreJob job[4];
+    static GenerationParams gp[4];
+    static GenerationStats st[4];
+    static atomic_int ab[4];
+    static const int prompt[4] = { 0, 1, 1, 2 };
+    for (int i = 0; i < 4; i++) {
+        core_job(&job[i], &gp[i], &ab[i], prompt[i]);
+        memset(&st[i], 0, sizeof(st[i]));
+        gp[i].stats = &st[i];
+        gp[i].kv_store = k;
+        job[i].use_cache = 1;
+    }
+    /* A cold prompt's checkpoint read waits for its job to end: none is
+     * queued while it decodes (its first token is out by then). Then the
+     * job ends with the read queued on both parts (its bytes reserved in
+     * the store), and the reset. */
+    batch_core_add(bc, &job[0]);
+    int streamed = 0;
+    for (int i = 0; i < 400 && !job[0].out_pieces; i++) {
+        int collect = 0, d = batch_core_next(bc, 0, &collect);
+        DvFence f;
+        if (d < 0 && pump_fetches(bc)) continue;
+        if (d < 0) break;
+        if (batch_core_run(bc, 0, d, 1, &f)) close(f.fd);
+        streamed = job[0].out_pieces > 0;
+    }
+    TEST_ASSERT(streamed && atomic_load(&k->inflight) == 0,
+                "kv I/O: the first token is out with no checkpoint read queued ahead of it");
+    TEST_ASSERT(run_until(bc, &k->inflight, 1, 400),
+                "kv I/O reset: a cold prompt's checkpoint read is queued as its job ends");
+    TEST_ASSERT(batch_core_take_done(bc) == &job[0], "kv I/O reset: the job had ended");
+    batch_core_reset(bc);
+    TEST_ASSERT_EQ((long long)atomic_load(&k->inflight), 0LL,
+                   "kv I/O reset: the queued read is dropped and its bytes given back");
+    /* Another prompt after it is served, and only its checkpoint is
+     * written (the server releases the bytes once it has). */
+    batch_core_add(bc, &job[1]);
+    (void)drive(bc, -1, 2000);
+    TEST_ASSERT(batch_core_take_done(bc) == &job[1] && st[1].finish_reason != GEN_FINISH_ERROR,
+                "kv I/O reset: a request after the reset is served");
+    for (int i = 0; i < 1000 && atomic_load(&k->inflight) > 0; i++) sleep_ms(10);
+    TEST_ASSERT_EQ((long long)atomic_load(&k->puts), 1LL,
+                   "kv I/O reset: only the later prompt's checkpoint is written");
+    /* That prompt again with the slot's live prefix forgotten: its KV comes
+     * from the disk, as writes queued on both parts, then the reset. */
+    batch_core_reset_caches(bc);
+    batch_core_add(bc, &job[2]);
+    TEST_ASSERT(run_until(bc, &k->loads, 1, 400), "kv I/O reset: a disk load's writes are queued");
+    batch_core_reset(bc);
+    batch_core_add(bc, &job[3]);
+    (void)drive(bc, -1, 2000);
+    TEST_ASSERT(batch_core_take_done(bc) == &job[3] && job[3].out_pieces > 0 &&
+                    st[3].finish_reason != GEN_FINISH_ERROR,
+                "kv I/O reset: the next request on the slot is served (no failed load left on it)");
+    for (int i = 0; i < 4; i++) free(job[i].out);
+}
+
+/* A checkpoint read while another job decodes (row 3-56 (a)): two slots,
+ * job 0's prompt ends first while job 1 still runs, so its read is split
+ * into pieces between job 1's steps, each a part's few milliseconds, and
+ * the checkpoint is still written whole. Job 2 waits for job 0's slot
+ * meanwhile and must not take it before the read is done: its prompt
+ * would overwrite positions the read has not reached. So job 0's prompt
+ * again, with the slots' live prefixes forgotten, loads that checkpoint
+ * and answers as job 0 did. */
+/* The KVIO_PROBE_EVERY of batch_core.c: every eighth load in a row it
+ * would skip runs. */
+enum { KVIO_PROBE_EVERY_TEST = 8 };
+
+/* A fresh job on prompt, its checkpoint held, reading from store k. */
+static void kvio_prep(BatchCoreJob *job, GenerationParams *gp, GenerationStats *st,
+                      atomic_int *ab, KvStore *k, const char *prompt) {
+    free(job->out);
+    core_job(job, gp, ab, 3);
+    memset(st, 0, sizeof(*st));
+    gp->stats = st;
+    gp->kv_store = k;
+    gp->max_tokens = 4;
+    job->use_cache = 1;
+    job->prompt = prompt;
+}
+
+/* kvio_split_case's job 3 again: a fresh session on the same prompt, the
+ * slots' live prefixes dropped, run to the end. */
+static void kvio_rerun(BatchCore *bc, KvStore *k, BatchCoreJob *job, GenerationParams *gp,
+                       GenerationStats *st, atomic_int *ab) {
+    kvio_prep(job, gp, st, ab, k, job->prompt);
+    batch_core_reset_caches(bc);
+    batch_core_add(bc, job);
+    (void)drive(bc, -1, 2000);
+    (void)batch_core_take_done(bc);
+}
+
+/* The rates kvio_split_case's last load weighs, as if measured: 0.3 ms a
+ * position to read and to write, and three prompt steps on a line of 25 ms
+ * a step plus 0.06 ms a row: a cold 16 rows (twice the line's time), then
+ * 64 rows and 30 rows. */
+static void kvio_fit_steps(BatchCore *bc) {
+    static const int rows[3] = { 16, 64, 30 };
+    batch_core_kvio_set_rates(bc, 0.0003, 0.0003, 0.0, 0.0);
+    for (int i = 0; i < 3; i++) {
+        const double t = 0.025 + 0.00006 * rows[i];
+        batch_core_kvio_note_prompt_step(bc, rows[i], i == 0 ? 2.0 * t : t);
+    }
+}
+
+static void kvio_split_case(BatchCore *bc, KvStore *k) {
+    static BatchCoreJob job[4];
+    static GenerationParams gp[4];
+    static GenerationStats st[4];
+    static atomic_int ab[4];
+    static char long_prompt[4096];
+    long_prompt[0] = '\0';
+    for (int i = 0; i < 16; i++)       /* ~190 tokens (the parts hold 256): several pieces */
+        strcat(long_prompt, "The quick brown fox jumps over the lazy dog. ");
+    for (int i = 0; i < 4; i++) {
+        core_job(&job[i], &gp[i], &ab[i], i == 2 ? 0 : 3);
+        memset(&st[i], 0, sizeof(st[i]));
+        gp[i].stats = &st[i];
+        gp[i].kv_store = k;
+        job[i].use_cache = 1;
+    }
+    job[0].prompt = job[3].prompt = long_prompt;
+    /* Job 2's own long prompt: in job 0's slot before its read is done, its
+     * prompt rows would overwrite positions the read has yet to reach. */
+    static char other_prompt[4096];
+    other_prompt[0] = '\0';
+    for (int i = 0; i < 16; i++) strcat(other_prompt, "A small red boat sails across the bay. ");
+    job[2].prompt = other_prompt;
+    batch_core_kvio_set_pos_rate(bc, 1.0);   /* reads in 16-position pieces */
+    gp[0].max_tokens = gp[3].max_tokens = 4;   /* ends soon after its first token */
+    gp[1].max_tokens = 60;                   /* still decoding while job 0's read runs */
+    gp[2].kv_store = NULL;
+    /* The earlier cases' checkpoints are written first (the server counts
+     * a put once it has written it). */
+    for (int i = 0; i < 1000 && atomic_load(&k->inflight) > 0; i++) sleep_ms(10);
+    const long long puts0 = atomic_load(&k->puts), drops0 = atomic_load(&k->put_drops);
+    const long long pieces0 = batch_core_kvio_pieces(bc), loads0 = atomic_load(&k->loads);
+    batch_core_add(bc, &job[1]);
+    batch_core_add(bc, &job[0]);
+    /* Job 2 comes once job 0's read is queued (its bytes reserved), while
+     * job 1 decodes: job 0's slot is the only free one. */
+    TEST_ASSERT(run_until(bc, &k->inflight, 1, 2000), "kv I/O split: job 0's read is queued");
+    batch_core_add(bc, &job[2]);
+    (void)drive(bc, -1, 4000);
+    int done = 0;
+    while (batch_core_take_done(bc)) done++;
+    TEST_ASSERT(done == 3 && st[1].finish_reason != GEN_FINISH_ERROR &&
+                    st[2].finish_reason != GEN_FINISH_ERROR,
+                "kv I/O split: the three jobs finish");
+    TEST_ASSERT(batch_core_kvio_pieces(bc) - pieces0 >= 2,
+                "kv I/O split: the read ran in pieces between the other job's steps");
+    for (int i = 0; i < 1000 && atomic_load(&k->inflight) > 0; i++) sleep_ms(10);
+    /* Jobs 0 and 1's checkpoints (job 1's runs whole once the core is idle). */
+    const long long puts = atomic_load(&k->puts) - puts0;
+    const long long drops = atomic_load(&k->put_drops) - drops0;
+    if (puts != 2 || drops) printf("  kv I/O split: %lld written, %lld dropped\n", puts, drops);
+    TEST_ASSERT(puts == 2 && drops == 0, "kv I/O split: the checkpoints are written whole");
+    batch_core_reset_caches(bc);
+    batch_core_add(bc, &job[3]);
+    (void)drive(bc, -1, 2000);
+    TEST_ASSERT(batch_core_take_done(bc) == &job[3] && atomic_load(&k->loads) > loads0 &&
+                    job[3].out_len == job[0].out_len &&
+                    memcmp(job[3].out, job[0].out, job[0].out_len) == 0,
+                "kv I/O split: the split checkpoint loads and answers as its prompt did");
+    /* Row 3-56 (b): rates that make the load dearer than its prompt rows
+     * (a read of 1 s a position against 1 ms a row): the held checkpoint
+     * is skipped before the store reads it, and the prompt computed gives
+     * the same answer. Seven skips in a row, then the eighth loads (so a
+     * rate measured on a slow moment is measured again). */
+    batch_core_kvio_set_rates(bc, 1.0, 1.0, 0.0, 0.001);
+    const long long loads1 = atomic_load(&k->loads), skips1 = batch_core_kv_disk_skips(bc);
+    for (int i = 0; i < KVIO_PROBE_EVERY_TEST; i++) {
+        free(job[3].out);
+        core_job(&job[3], &gp[3], &ab[3], 3);
+        memset(&st[3], 0, sizeof(st[3]));
+        gp[3].stats = &st[3];
+        gp[3].kv_store = k;
+        gp[3].max_tokens = 4;
+        job[3].use_cache = 1;
+        job[3].prompt = long_prompt;
+        batch_core_reset_caches(bc);
+        batch_core_add(bc, &job[3]);
+        (void)drive(bc, -1, 2000);
+        const int same = batch_core_take_done(bc) == &job[3] &&
+                         job[3].out_len == job[0].out_len &&
+                         memcmp(job[3].out, job[0].out, job[0].out_len) == 0;
+        if (i == 0)
+            TEST_ASSERT(same && atomic_load(&k->loads) == loads1 &&
+                            batch_core_kv_disk_skips(bc) == skips1 + 1,
+                        "kv I/O: a load dearer than its prompt rows is skipped, same answer");
+    }
+    TEST_ASSERT(atomic_load(&k->loads) == loads1 + 1 &&
+                    batch_core_kv_disk_skips(bc) == skips1 + KVIO_PROBE_EVERY_TEST - 1,
+                "kv I/O: the eighth skip in a row loads, so the rates are measured again");
+    /* The prompt steps' cost is a line, w a step plus r a row (row 3-56
+     * (b) on floki: SmolLM2-1.7B on CUDA, 25 ms plus 0.12 ms a row), so a
+     * device's first steps, small or run cold, price a row far above its
+     * cost: priced by the average a row, the server there loaded a
+     * 740-position checkpoint in 0.43 s that computes in 0.15 s
+     * (kvio_pays_tests has the decision on those numbers). Here, through
+     * the core at the test parts' size (64 rows a step) and this prompt's
+     * ~190 positions, whose load costs 0.17 s: after a cold first step of
+     * 16 rows, then 64 and 30, the line the core fits reads w and r back,
+     * 3 steps, 0.09 s, below the load, so the prompt is computed; the
+     * average a row would put it at 0.25 s and load. */
+    kvio_fit_steps(bc);
+    const long long loads3 = atomic_load(&k->loads), skips3 = batch_core_kv_disk_skips(bc);
+    kvio_rerun(bc, k, &job[3], &gp[3], &st[3], &ab[3]);
+    TEST_ASSERT(atomic_load(&k->loads) == loads3 && batch_core_kv_disk_skips(bc) == skips3 + 1 &&
+                    job[3].out_len == job[0].out_len &&
+                    memcmp(job[3].out, job[0].out, job[0].out_len) == 0,
+                "kv I/O: after a cold first prompt step, the steps' line prices the prompt"
+                " below its load: computed, same answer");
+    /* One prompt step measured, so no slope: the prompt's bounds (0.16 and
+     * 0.6 s, from a cold 16 rows in 52 ms) hold its load (0.9 ms a
+     * position to read and as much to write on each part: about 0.5 s),
+     * nearer the upper, so computing risks less and it is computed once as
+     * the probe. Two requests ask before the probe's steps are noted: the
+     * first computes, the second loads (a probe a request would cost up to
+     * 0.1 s each while the core runs no step of prompt rows only). */
+    batch_core_kvio_set_rates(bc, 0.0009, 0.0009, 0.0, 0.0);
+    batch_core_kvio_note_prompt_step(bc, 16, 0.0519);
+    const long long loads4 = atomic_load(&k->loads), skips4 = batch_core_kv_disk_skips(bc);
+    kvio_prep(&job[3], &gp[3], &st[3], &ab[3], k, long_prompt);
+    kvio_prep(&job[1], &gp[1], &st[1], &ab[1], k, long_prompt);
+    batch_core_reset_caches(bc);
+    batch_core_add(bc, &job[3]);
+    batch_core_add(bc, &job[1]);
+    (void)drive(bc, -1, 4000);
+    int both = 0;
+    while (batch_core_take_done(bc)) both++;
+    TEST_ASSERT(both == 2 && atomic_load(&k->loads) == loads4 + 1 &&
+                    batch_core_kv_disk_skips(bc) == skips4 + 1 &&
+                    job[3].out_len == job[0].out_len && job[1].out_len == job[0].out_len &&
+                    memcmp(job[3].out, job[0].out, job[0].out_len) == 0 &&
+                    memcmp(job[1].out, job[0].out, job[0].out_len) == 0,
+                "kv I/O: one prompt step, a load between the bounds: one request computes as"
+                " the probe, the next loads, same answers");
+    for (int i = 0; i < 4; i++) free(job[i].out);
+}
+
+/* A plain thread, while the app's loop runs the store's server: waits for
+ * the server, runs the cases on a core over the two parts, then drains
+ * the app so xtc_app_run returns. */
+static void *kvio_reset_driver(void *arg) {
+    KvioRun *r = (KvioRun *)arg;
+    xtc_pid_t pid;
+    int up = 0;
+    for (int i = 0; i < 500 && !up; i++) {
+        up = xtc_reg_get(xtc_app_registry(r->app), "kvstore", &pid) == XTC_OK &&
+             xtc_reg_get(xtc_app_registry(r->app), KVSTORE_WRITER, &pid) == XTC_OK;
+        if (!up) sleep_ms(10);
+    }
+    TEST_ASSERT(up, "kv I/O reset: the store's server and its writer are up");
+    const DvBackendOps *ops[2] = { dv_backend_cpu(), dv_backend_cpu() };
+    static const int device[2] = { 0, 1 };
+    prefix_cache_init(r->pc, M.state->max_seq_len);
+    BatchCoreOptions o;
+    memset(&o, 0, sizeof(o));
+    o.n_slots = 1; o.max_batch_rows = 64; o.ops = ops; o.part = r->part; o.n_parts = 2;
+    o.device = device; o.groups = 1; o.kv_store = r->k;
+    BatchCore *bc = up ? batch_core_create(&M.config, &M.weights, M.state, r->pc, NULL,
+                                           &M.moe_config, &T, TP, &o)
+                       : NULL;
+    TEST_ASSERT(bc != NULL, "kv I/O reset: a core over the two parts with a disk store");
+    if (bc) kvio_reset_cases(bc, r->k);
+    batch_core_destroy(bc);
+    prefix_cache_free(r->pc);
+    /* Two slots for the split read. */
+    prefix_cache_init(r->pc, M.state->max_seq_len);
+    o.n_slots = 2;
+    bc = up ? batch_core_create(&M.config, &M.weights, M.state, r->pc, NULL, &M.moe_config, &T,
+                                TP, &o)
+            : NULL;
+    TEST_ASSERT(bc != NULL, "kv I/O split: a two-slot core over the parts");
+    if (bc) kvio_split_case(bc, r->k);
+    batch_core_destroy(bc);
+    prefix_cache_free(r->pc);
+    xtc_app_drain_report_t rep = XTC_APP_DRAIN_REPORT_INIT;
+    (void)xtc_app_shutdown(r->app, 5LL * 1000000000LL, 2LL * 1000000000LL, &rep);
+    return NULL;
+}
+
+/* batch_core_reset with KV I/O queued on the parts: the store's server as
+ * the app's "kvstore" child (as cli_app.c starts it) on a scratch
+ * directory, and the cases driven from a plain thread. */
+static void kvio_reset_test(DvPart *part[2], PrefixCache *pc) {
+    static KvStore k;
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s", tn_test_tmp("engine-kvio-XXXXXX"));
+    KvioRun r = { part, pc, &k, NULL };
+    xtc_app_opts_t ao = XTC_APP_OPTS_INIT;
+    ao.no_tuning_check = 1;
+    int ok = mkdtemp(dir) != NULL && xtc_app_create(&ao, &r.app) == XTC_OK;
+    TEST_ASSERT(ok, "kv I/O reset: a scratch directory and an app");
+    if (!ok) return;
+    KvDiskModel m;
+    kv_disk_model(&m, &M.config, 0x51, 0);
+    (void)kvstore_init(&k, dir, 64ULL << 20, &m, 1);
+    kvstore_prepare(&k, xtc_app_registry(r.app));
+    /* The store's server and its writer (row 3-68), as cli_app.c starts them. */
+    xtc_child_spec_t kid[2] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
+    kid[0].name = kid[0].reg_name = "kvstore";
+    kid[0].fn = xtc_svr_child_main; kid[0].arg = &k.child; kid[0].policy = XTC_RESTART_TRANSIENT;
+    kid[1].name = kid[1].reg_name = KVSTORE_WRITER;
+    kid[1].fn = kvstore_writer_main; kid[1].arg = &k; kid[1].policy = XTC_RESTART_TRANSIENT;
+    pthread_t t;
+    ok = xtc_app_start(r.app, kid, 2) == XTC_OK &&
+         pthread_create(&t, NULL, kvio_reset_driver, &r) == 0;
+    TEST_ASSERT(ok, "kv I/O reset: the store's server and the driving thread start");
+    if (ok) {
+        (void)xtc_app_run(r.app);
+        pthread_join(t, NULL);
+    }
+    xtc_app_destroy(r.app);
+    kvstore_fini(&k);
+    (void)tn_test_rmtree(dir);
+}
+
 /* The model as two CPU parts (layers [0, k) and [k, n)), each on its own
  * device thread; run 0 with one group, run 1 with the pipeline's two. */
 static void pipeline_phase(PrefixCache *pc) {
@@ -1074,6 +1511,7 @@ static void pipeline_phase(PrefixCache *pc) {
     if (part[0] && part[1]) reset_in_flight_test(part, pc);
     if (part[0] && part[1]) chunk_fail_test(part, pc);
     if (part[0] && part[1]) rebalance_test(part, pc);
+    if (part[0] && part[1]) kvio_reset_test(part, pc);
     for (int i = 1; i >= 0; i--) {
         if (part[i]) cpu->part_free(part[i]);
         if (dev[i]) (cpu->close)(dev[i]);

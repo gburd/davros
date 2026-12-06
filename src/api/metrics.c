@@ -247,6 +247,13 @@ static const MirrorDef MIRRORS[MX_N] = {
         "forward pass, the GPU part's command buffers (GPU clock).", L_DEVICE_LAYERS, 2, 1 },
     [MX_PLACEMENT_REQUESTS] = { "davros_placement_requests_total",
         "Requests each device's copy of the model started (--placement data).", L_DEVICE, 1, 0 },
+    [MX_KV_DISK_LOADS] = { "davros_kv_disk_loads_total",
+        "Prompt KV checkpoints loaded from --kv-disk-dir.", NULL, 0, 0 },
+    [MX_KV_DISK_LOAD_SKIPS] = { "davros_kv_disk_load_skips_total",
+        "Checkpoints held for a prompt and not loaded: with --device parts, computing the "
+        "prompt rows was estimated to cost less.", NULL, 0, 0 },
+    [MX_KV_DISK_WRITES] = { "davros_kv_disk_writes_total",
+        "Prompt KV checkpoints written to --kv-disk-dir.", NULL, 0, 0 },
 };
 
 /* Serializes metrics_mirror's calls (concurrent scrapes); one

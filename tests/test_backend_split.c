@@ -702,6 +702,25 @@ static void test_kv_io(const DvBackendOps *ops, int k, double tol, const char *w
     }
     TEST_ASSERT(ok, "kv_io: slot 0's prompt KV read from one placement, written to slot 1 of "
                     "another");
+    /* A range from inside the prompt (positions 2 .. 5), moved within one
+     * placement into slot 1 and read back whole: equal to slot 0 at 2 .. 5
+     * (a copy that ignored p0, or a write past p1, would not be). */
+    for (int i = 0; i < a.n && ok; i++) {
+        DvKvIo io;
+        ok = ops->kv_io_info(a.part[i], &io) == 0;
+        const size_t bp = io.bytes_per_pos;
+        unsigned char *s = ok ? malloc(6 * bp) : NULL, *t = s ? malloc(6 * bp) : NULL;
+        ok = t && ops->kv_read(a.part[i], 0, 0, 6, s) == 0 &&
+             ops->kv_write(a.part[i], 1, 0, 6, s) == 0 &&
+             ops->kv_write(a.part[i], 1, 1, 2, s + 4 * bp) == 0 &&
+             ops->kv_write(a.part[i], 1, 2, 6, s + 2 * bp) == 0 &&
+             ops->kv_read(a.part[i], 1, 0, 6, t) == 0 &&
+             memcmp(t + 2 * bp, s + 2 * bp, 4 * bp) == 0 && memcmp(t, s, bp) == 0 &&
+             memcmp(t + bp, s + 4 * bp, bp) == 0;
+        free(s);
+        free(t);
+    }
+    TEST_ASSERT(ok, "kv_io: a range inside the prompt moves those positions and no others");
     int tok = 9690, pa = 6, sa = 0, sb = 1;
     DvStep da = { 1, &tok, NULL, &pa, &sa, NULL }, db = { 1, &tok, NULL, &pa, &sb, NULL };
     float *la = ok ? run(&a, &da) : NULL, *ka = la ? malloc((size_t)V * sizeof(float)) : NULL;

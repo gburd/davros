@@ -32,6 +32,9 @@ typedef enum {
     MX_PREFILL_DECLINED,
     MX_PART_BUSY,             /* {device,layers} seconds */
     MX_PLACEMENT_REQUESTS,    /* {device} */
+    MX_KV_DISK_LOADS,
+    MX_KV_DISK_LOAD_SKIPS,
+    MX_KV_DISK_WRITES,
     MX_N
 } MetricsMirror;
 

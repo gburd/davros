@@ -157,6 +157,12 @@ typedef struct {
     const DvBackendOps *prefill_ops;
     DvPart             *prefill_part;
     int                 prefill_min_rows, prefill_max_rows;
+    /* --kv-disk-dir with device parts (ROADMAP 3.15): the store a job's
+     * disk checkpoints go to, read out of and written into the parts with
+     * their kv_read / kv_write (DV_ABI_KV_IO). The core uses it only when
+     * every part has those ops and it runs one route
+     * (batch_core_kv_disk). NULL: none. */
+    struct KvStore     *kv_store;
 } BatchCoreOptions;
 
 enum { BATCH_CORE_ADMIT_ESTIMATE = 0, BATCH_CORE_ADMIT_RESERVE = 1 };
@@ -189,6 +195,10 @@ typedef struct BatchCoreFetch {
      * a bound on its buffer, lowered once the read is done (a miss holds
      * none) and given back when the read is freed. */
     uint64_t        charge;
+    /* A device job's read (--device parts, kvio): the core the store's
+     * server asks whether the read pays (kvio_pays) before it reads the
+     * file, and whose read rate the fetch times. NULL: always read. */
+    struct BatchCore *dev;
 } BatchCoreFetch;
 
 typedef struct BatchCoreJob {
@@ -231,6 +241,62 @@ void batch_core_destroy(BatchCore *bc);
  * ran them), since the core was made (/metrics). */
 long long batch_core_prefill_rows(const BatchCore *bc);
 long long batch_core_prefill_declined(const BatchCore *bc);
+/* --kv-disk-dir with device parts: the pieces of checkpoint reads run
+ * between steps while jobs were active (a read is split so no step waits
+ * long for it). */
+long long batch_core_kvio_pieces(const BatchCore *bc);
+/* --kv-disk-dir with device parts: the checkpoint loads skipped because
+ * computing the prompt rows was estimated to cost less (/metrics). */
+long long batch_core_kv_disk_skips(const BatchCore *bc);
+/* Sets the rates that decide whether a load pays, as if measured: seconds
+ * per position of the store's read and of each part's write, and the
+ * prompt steps' line, step_s a step plus row_s a row (tests; 0 leaves one
+ * unmeasured). Forgets the prompt steps seen. */
+void batch_core_kvio_set_rates(BatchCore *bc, double read_s, double write_s, double step_s,
+                               double row_s);
+/* Tests: a step of prompt rows only, rows of them in secs, as if the last
+ * part had just measured it (the prompt steps' line kvio_pays reads; a
+ * device's timing is the one input a test cannot pin). */
+void batch_core_kvio_note_prompt_step(BatchCore *bc, int rows, double secs);
+
+/* What a device job's load-or-compute choice weighs (--kv-disk-dir with
+ * device parts, row 3-56 (b)); 0 where not measured yet. */
+typedef struct {
+    double read_s;    /* the store's read, seconds a position */
+    double write_s;   /* the parts' writes, seconds a position, summed */
+    double step_w;    /* the prompt steps' line t = w + k r: w (with row_r) */
+    double row_r;     /* r, 0 while the steps show one row count only */
+    double one_t;     /* the newest prompt step: its seconds, */
+    int    one_k;     /* and its rows */
+    int    cap;       /* max_batch_rows */
+    int    others;    /* jobs already in the group the job joins */
+} BatchCoreKvioCosts;
+
+/* Whether loading positions [have, m) of a held checkpoint pays: the
+ * store's read of [0, m) plus the parts' writes of [have, m) (*load_s)
+ * against the m - have prompt rows computed in the steps plan() gives
+ * them, ceil(rows / (cap - others)) (one decode row a step for each other
+ * job), each w + others r, plus r a row. With the line's slope unread the
+ * recompute is bounded from the newest step (k, t) instead, since t =
+ * w + k r with w from 0 to t: *lo_s and *hi_s are the lower and the
+ * upper of steps t and (rows + steps others) t / k (which is lower
+ * depends on whether the steps hold more rows than k); with the slope
+ * read both are the line's estimate. Returns 1 (load) when even *lo_s is
+ * the load or more, or when anything is unmeasured (so it gets measured);
+ * 0 (compute) when *hi_s is below the load; and between the two the side
+ * whose worst case is the smaller: -1 (compute as a probe) when *hi_s -
+ * *load_s is below *load_s - *lo_s, else 1. A probe's steps give the line
+ * its slope (the mirror of the every-eighth skip that loads; the core
+ * probes once until the next prompt step).
+ * shortcut: another job's prompt counts as one row a step, though plan()
+ * runs the oldest job's prompt first, so a job behind another's prompt
+ * computes later than this says; count the rows ahead if served mixes
+ * show skips that lose. */
+int batch_core_kvio_pays(const BatchCoreKvioCosts *c, int have, int m, double *load_s,
+                         double *lo_s, double *hi_s);
+/* Tests: each part's read rate as if measured (seconds a position): 1.0 makes every
+ * read piece the 16-position floor. */
+void batch_core_kvio_set_pos_rate(BatchCore *bc, double pos_s);
 
 /* Queues a job (FIFO). Engine side, any time. */
 void batch_core_add(BatchCore *bc, BatchCoreJob *job);
@@ -373,6 +439,12 @@ unsigned batch_core_trace_id(const BatchCore *bc);
  * slots keep contiguous KV and always reserve). Decided from the model and
  * the options alone, before a core exists. */
 int batch_core_paged(const MoEConfig *mc, const BatchCoreOptions *opt);
+
+/* Why options with device parts cannot keep disk checkpoints (a short
+ * reason: a part's module lacks the KV ops, or data mode), or NULL when
+ * they can. Decided from the options alone, before a core exists; the
+ * core uses opt->kv_store exactly when this is NULL. */
+const char *batch_core_kv_disk(const BatchCoreOptions *opt);
 
 /* The admission mode in effect (BatchCoreOptions.admission; contiguous
  * slots: BATCH_CORE_ADMIT_RESERVE). */

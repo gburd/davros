@@ -231,6 +231,10 @@ typedef struct {
      * driver line, hashed; never 0): GenerationParams.kv_dev of every
      * request, so device-computed KV is cached apart from the CPU's. */
     unsigned long long prefill_kv_key;
+    /* The same for --device parts (each part's module, device, driver,
+     * layers and KV type, hashed; 0 without parts): their KV is cached and
+     * checkpointed apart from the CPU's. */
+    unsigned long long parts_kv_key;
     const DvBackendOps *gpu_ops;
     DvDevice        *gpu_dev;
     DvPart          *gpu_part;
