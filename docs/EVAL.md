@@ -115,6 +115,7 @@ lowest, rounded up to two digits:
 | GPT-OSS-20B MXFP4 | 0.0066 / 0.166 | 0.02 / 0.5 |
 | Qwen3-30B-A3B Q4_K_M | 0.0093 / 0.469 | 0.028 / 1.41 |
 | Gemma-4-26B-A4B-it UD-Q4_K_M (6 cases, `enable_thinking` false; 75 of 141 rows, below) | 0.0017 / 0.038 on the kept rows | 0.01 / 0.12 |
+| Gemma-3n-E2B-it Q8_0 (6 cases; llama.cpp with the reference's std over n, below; floor from an F32 KV cache without flash attention: no Q8_0 repack on x86) | 0.0017 / 0.030 | 0.01 / 0.1 |
 | Phi-2, SmolLM3-3B, Qwen3.5-0.8B, StarCoder2-3B, OLMo-2-1B, Gemma-1.1-2B, Falcon-7B, Granite-3.3-2B, Granite-4.0-H-Micro, Falcon-H1-0.5B (Q8_0) | 0 (no Q8_0 repack on x86) | 0.01 / 0.1 |
 
 (`-`: the fixture predates the noise-floor field.) What davros measures against each, and the
@@ -145,6 +146,16 @@ There the floor is 0.0017 mean and 0.038 max, and davros measures 0.002 to 0.004
 to 0.09 max against the three references. The dropped rows are near ties, which the fixture no
 longer checks; the semantics are checked on small random checkpoints of the same layout, where
 davros, llama.cpp and transformers fp32 agree to 1e-6.
+
+Gemma-3n-E2B-it's fixture comes from llama.cpp with one line changed: its gaussian top-k divides the
+variance by n - 1, where Google's reference and transformers divide by n, and davros follows the
+reference. Stock llama.cpp is 0.0034 mean KL (max 0.25) from the patched build; davros is 0.0016 from
+the patched build and 0.0031 from stock. Those gaps are Q8_0 rounding on a few near-tie rows, not
+accuracy: over 40 chunks of 512 tokens against transformers fp32, davros with n and with n - 1 sit
+at 0.0034 and 0.0033 mean KL (difference 0.0001 +- 0.0003), and stock and patched llama.cpp at
+0.0039 and 0.0032. On this fixture a rounding-only change fails `max_kl` 0.1 about one run in five
+(its 142-row maximum has a median of 0.037 and a 90th percentile of 0.33 over resampled rows), so
+read a lone `max_kl` failure as noise first.
 
 Each case passes when its largest KL is within `max_kl`, and its own mean within the case's
 `mean_kl` when it has one; the run passes when, over all cases, the mean KL, the largest KL and
