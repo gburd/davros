@@ -125,6 +125,15 @@ static int on_init(void *state) {
     kv_disk_close(k->disk);   /* a killed predecessor's index (it ran no terminate) */
     k->disk = NULL;
     k->engine_ref = 0;
+    /* A dead predecessor's deferred asks went with it (their callers saw
+     * the server go), and its pending writes are the writer's to free
+     * (write_one). The writer is found again at the next put. */
+    k->pending = NULL;
+    k->n_pending = 0;
+    k->asks = NULL;
+    k->stopping = 0;
+    k->writer = XTC_PID_NONE;
+    k->writer_ref = 0;
     k->events_gen = ~0ULL;   /* a new index: publish what differs from the old view */
     /* What a killed predecessor's mailbox held is gone with it, unwritten
      * and unreleased. */
@@ -152,11 +161,19 @@ static void on_terminate(void *state, int reason) {
  * conversation's checkpoint is rewritten each time it grows by a quarter,
  * not every turn (the rewrites cost O(conversation) in total). Asked here,
  * where the index is, so the caller's thread never waits for the answer. */
-static int worth_writing(KvStore *k, const KvDiskCkpt *c) {
+static int pending_held(const KvStore *k, uint64_t kv_key, const int *tokens, int n);
+
+static int held_now(KvStore *k, uint64_t kv_key, const int *tokens, int n) {
     int id = -1;
-    const int n = c->n_tokens;
-    const int held = k->disk ? kv_disk_match_tokens(k->disk, c->kv_key, c->tokens, n, n, &id) : 0;
-    return kvstore_worth(k, n, held, c->reason);
+    const int on_disk = k->disk ? kv_disk_match_tokens(k->disk, kv_key, tokens, n, n, &id) : 0;
+    const int pending = pending_held(k, kv_key, tokens, n);
+    return on_disk > pending ? on_disk : pending;
+}
+
+static int worth_writing(KvStore *k, const KvDiskCkpt *c) {
+    /* A checkpoint the writer has yet to write counts as held, so a second
+     * put of the same prompt meanwhile is not written twice. */
+    return kvstore_worth(k, c->n_tokens, held_now(k, c->kv_key, c->tokens, c->n_tokens), c->reason);
 }
 
 int kvstore_worth(const KvStore *k, int n, int held, int reason) {
@@ -164,27 +181,208 @@ int kvstore_worth(const KvStore *k, int n, int held, int reason) {
     return fresh >= k->min_tokens && !(reason == KV_DISK_COLD && fresh * 4 < n);
 }
 
+/* A write handed to the writer (row 3-68): the checkpoint (the server
+ * still owns it; the writer only reads it), where it goes, and its number,
+ * which the server assigns and the writer's 'D' names it by. */
+typedef struct KvPending {
+    struct KvPending *next;
+    KvDiskCkpt       *c;
+    KvDiskWrite       w;
+    uint64_t          seq;
+} KvPending;
+typedef struct { char kind; KvPending *p; xtc_pid_t from; } KvWriteMsg;   /* 'W' to the writer */
+typedef struct { char kind; uint64_t seq; int ok; xtc_pid_t from; } KvDoneMsg;   /* 'D' back */
+
+/* A deferred 'C' reply: sent once no write is pending, so the shutdown
+ * pass's ask still waits for the puts before it (review w8-batch2-3 F2). */
+typedef struct KvAsk {
+    struct KvAsk   *next;
+    xtc_svr_call_t *call;
+    uint64_t        key;
+    const int      *tokens;
+    int             n;
+} KvAsk;
+
+/* The longest prefix of tokens a pending write under kv_key holds. */
+static int pending_held(const KvStore *k, uint64_t kv_key, const int *tokens, int n) {
+    int best = 0;
+    for (const KvPending *p = k->pending; p; p = p->next) {
+        if (p->c->kv_key != kv_key || p->c->n_tokens < best) continue;
+        int m = 0;
+        const int lim = p->c->n_tokens < n ? p->c->n_tokens : n;
+        while (m < lim && p->c->tokens[m] == tokens[m]) m++;
+        if (m == p->c->n_tokens || m == n) best = m > best ? m : best;
+    }
+    return best;
+}
+
+/* Writes one checkpoint for the server that sent w and tells it how the
+ * write went. Masked from the write through that word, so a kill waits
+ * for both and the server's count is the disk's. A write whose server
+ * has died is the writer's to free: a killed server runs no terminate,
+ * and its successor starts with no pending list. Any other failure to
+ * tell the server ends the writer, whose DOWN makes the server drop what
+ * it handed over, and the supervisor restarts it. */
+static void write_one(const KvWriteMsg *w) {
+    (void)xtc_mask_enter();
+    XTC_INJECTION_POINT("davros.kvstore.write");   /* tests: a slow disk */
+    KvDoneMsg d = { 'D', w->p->seq, kv_disk_write(&w->p->w, w->p->c, now_s()) == 0, xtc_self() };
+    const int rc = xtc_svr_cast(w->from, &d, sizeof(d));
+    (void)xtc_mask_leave();
+    if (rc == XTC_E_INVAL) {   /* the server is dead */
+        ckpt_free(w->p->c);
+        free(w->p);
+    } else if (rc != XTC_OK) {
+        (void)xtc_exit_self(rc);
+    }
+}
+
+/* On the app's drain: monitors the server, so the writer ends after it
+ * and the engine's shutdown checkpoints, which reach the server once the
+ * drain has begun, still have a writer. Returns 0 when there is no
+ * server to wait for. */
+static int writer_drain(const KvStore *k, uint64_t *server_ref) {
+    xtc_pid_t srv;
+    return k->reg && xtc_reg_get(k->reg, "kvstore", &srv) == XTC_OK &&
+           xtc_monitor(srv, server_ref) == XTC_OK;
+}
+
+/* The writer child's body (arg: the KvStore). It touches no index: each
+ * 'W' is a checkpoint the server has made room for and named, written
+ * whole under a temporary name and renamed into place (kv_disk_write).
+ * It ends on a kill, or after the server once the app drains. */
+void kvstore_writer_main(void *arg) {
+    const KvStore *k = (const KvStore *)arg;
+    uint64_t server_ref = 0;
+    for (;;) {
+        void *msg = NULL;
+        size_t sz = 0;
+        if (xtc_recv(&msg, &sz, -1) != XTC_OK) return;
+        if (sz == sizeof(KvWriteMsg) && ((const char *)msg)[0] == 'W') {
+            KvWriteMsg w;
+            memcpy(&w, msg, sizeof(w));
+            xtc_free(msg);
+            write_one(&w);
+            continue;
+        }
+        const int drain = xtc_app_is_shutdown_msg(msg, sz);
+        xtc_down_info_t di = XTC_DOWN_INFO_INIT;
+        const int down = !drain && xtc_down_decode_ex(msg, sz, &di) == XTC_OK;
+        xtc_free(msg);
+        if (drain && !writer_drain(k, &server_ref)) return;
+        if (down && server_ref && di.ref == server_ref) return;
+    }
+}
+
+/* The writer to hand a write to: the one the server monitors, else the
+ * app's current KVSTORE_WRITER, monitored from here (its DOWN drops the
+ * writes it holds). Returns 0, or -1 when the registry names none. */
+static int writer_find(KvStore *k) {
+    if (!xtc_pid_is_none(k->writer)) return 0;
+    xtc_pid_t w;
+    if (!k->reg || xtc_reg_get(k->reg, KVSTORE_WRITER, &w) != XTC_OK) return -1;
+    if (xtc_monitor(w, &k->writer_ref) != XTC_OK) return -1;
+    k->writer = w;
+    return 0;
+}
+
+/* Ends pending write p (unlinked by the caller): the index learns of it
+ * (kv_disk_put_finish), the counters and the in-flight bytes follow. */
+static void pending_end(KvStore *k, KvPending *p, int ok) {
+    if (k->disk) kv_disk_put_finish(k->disk, &p->w, p->c, ok, now_s());
+    atomic_fetch_add(ok ? &k->puts : &k->put_drops, 1);
+    kvstore_release(k, (uint64_t)p->c->n_tokens * kv_disk_bytes_per_pos(&k->model));
+    ckpt_free(p->c);
+    free(p);
+    k->n_pending--;
+}
+
+/* With no write pending: the deferred 'C' replies, and a drain's stop. */
+static int pending_settled(KvStore *k) {
+    if (k->n_pending > 0) return XTC_SVR_CONTINUE;
+    while (k->asks) {
+        KvAsk *a = k->asks;
+        k->asks = a->next;
+        int id = -1;
+        int held = k->disk ? kv_disk_match_tokens(k->disk, a->key, a->tokens, a->n, a->n, &id) : 0;
+        (void)xtc_svr_reply(a->call, &held, sizeof(held));
+        free(a);
+    }
+    return k->stopping ? XTC_SVR_STOP : XTC_SVR_CONTINUE;
+}
+
+/* A put: when it adds enough, the index makes room and names its file,
+ * and the writer writes it. Without a writer (between its incarnations)
+ * it is dropped. */
+static void put_cast(KvStore *k, KvDiskCkpt *c, KvKey key) {
+    keys_note(k, c->kv_key, key);
+    const uint64_t bytes = (uint64_t)c->n_tokens * kv_disk_bytes_per_pos(&k->model);
+    if (!worth_writing(k, c)) {   /* adds too little: not written, not a drop */
+        kvstore_release(k, bytes);
+        ckpt_free(c);
+        return;
+    }
+    KvPending *p = (KvPending *)calloc(1, sizeof(*p));
+    int prep = p && k->disk ? kv_disk_put_prepare(k->disk, c, now_s(), &p->w) : -1;
+    if (prep == 0 && writer_find(k) == 0) {
+        p->c = c;
+        p->seq = ++k->write_seq;
+        p->next = k->pending;
+        k->pending = p;
+        k->n_pending++;
+        KvWriteMsg w = { 'W', p, xtc_self() };
+        if (xtc_send(k->writer, &w, sizeof(w)) == XTC_OK) return;
+        k->pending = p->next;   /* the writer is gone (its DOWN follows) or full */
+        pending_end(k, p, 0);
+        return;
+    }
+    free(p);
+    if (prep > 0) {   /* a checkpoint on disk already holds it */
+        kvstore_release(k, bytes);
+        ckpt_free(c);
+        return;
+    }
+    atomic_fetch_add(&k->put_drops, 1);
+    kvstore_release(k, bytes);
+    ckpt_free(c);
+}
+
+/* The writer's word on the pending write numbered d->seq. The 'D' names
+ * its write by number, not by address, so one that names no pending write
+ * (stale after the writer's DOWN dropped it, or not the writer's at all)
+ * is a no-op and never frees a record the writer may still read; and one
+ * from a writer the server no longer monitors is ignored. */
+static void done_cast(KvStore *k, const KvDoneMsg *d) {
+    if (!xtc_pid_eq(d->from, k->writer)) return;
+    for (KvPending **l = &k->pending; *l; l = &(*l)->next)
+        if ((*l)->seq == d->seq) {
+            KvPending *p = *l;
+            *l = p->next;
+            pending_end(k, p, d->ok);
+            return;
+        }
+}
+
 static int on_cast(void *state, const void *msg, size_t sz) {
     KvStore *k = (KvStore *)state;
-    if (sz == 1 && ((const char *)msg)[0] == 'Z') return XTC_SVR_STOP;   /* on_info: the drain ends */
-    if (sz != sizeof(KvPutMsg) || ((const char *)msg)[0] != 'P') return XTC_SVR_CONTINUE;
-    KvPutMsg m;
-    memcpy(&m, msg, sizeof(m));
+    const char kind = sz ? ((const char *)msg)[0] : 0;
     (void)xtc_mask_enter();
-    keys_note(k, m.c->kv_key, m.key);
-    if (!worth_writing(k, m.c)) {
-        /* adds too little: not written, not a drop */
-    } else if (k->disk && kv_disk_put(k->disk, m.c, now_s()) == 0) {
-        atomic_fetch_add(&k->puts, 1);
-    } else {
-        atomic_fetch_add(&k->put_drops, 1);
+    if (sz == 1 && kind == 'Z') {   /* on_info: the drain ends once the writes do */
+        k->stopping = 1;
+    } else if (sz == sizeof(KvPutMsg) && kind == 'P') {
+        KvPutMsg m;
+        memcpy(&m, msg, sizeof(m));
+        put_cast(k, m.c, m.key);
+    } else if (sz == sizeof(KvDoneMsg) && kind == 'D') {
+        KvDoneMsg d;
+        memcpy(&d, msg, sizeof(d));
+        done_cast(k, &d);
     }
-    kvstore_release(k, (uint64_t)m.c->n_tokens * kv_disk_bytes_per_pos(&k->model));
-    ckpt_free(m.c);
     if (k->disk) publish(k);
     events_publish(k);
+    const int rc = pending_settled(k);
     (void)xtc_mask_leave();
-    return XTC_SVR_CONTINUE;
+    return rc;
 }
 
 static int on_call(void *state, const void *req, size_t sz, xtc_svr_call_t *call) {
@@ -208,6 +406,19 @@ static int on_call(void *state, const void *req, size_t sz, xtc_svr_call_t *call
     } else if (kind == 'C' && sz == sizeof(KvLoadReq)) {
         KvLoadReq r;
         memcpy(&r, req, sizeof(r));
+        /* Answered once the writes before it are done (pending_settled):
+         * the caller waits in its call, so r's tokens outlive the wait. */
+        KvAsk *a = k->n_pending > 0 ? (KvAsk *)calloc(1, sizeof(*a)) : NULL;
+        if (a && (a->call = xtc_svr_call_save(call)) != NULL) {
+            a->key = r.key;
+            a->tokens = r.tokens;
+            a->n = r.n;
+            a->next = k->asks;
+            k->asks = a;
+            (void)xtc_mask_leave();
+            return XTC_SVR_NOREPLY;
+        }
+        free(a);
         int id = -1;
         int held = k->disk ? kv_disk_match_tokens(k->disk, r.key, r.tokens, r.n, r.n, &id) : 0;
         (void)xtc_svr_reply(call, &held, sizeof(held));
@@ -234,8 +445,26 @@ static int on_info(void *state, const void *msg, size_t sz) {
         return xtc_svr_cast(xtc_self(), &stop, 1) == XTC_OK ? XTC_SVR_CONTINUE : XTC_SVR_STOP;
     }
     xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-    if (k->engine_ref && xtc_down_decode_ex(msg, sz, &di) == XTC_OK && di.ref == k->engine_ref)
-        return XTC_SVR_STOP;
+    if (xtc_down_decode_ex(msg, sz, &di) != XTC_OK) return XTC_SVR_CONTINUE;
+    if (k->writer_ref && di.ref == k->writer_ref) {
+        /* The writer died: its writes are lost (a temp file it left is
+         * removed at the next scan); a new one takes the next put. */
+        DLOG_WARN("[kv-disk] the checkpoint writer exited ({}): {} writes dropped", di.reason,
+                  k->n_pending);
+        k->writer = XTC_PID_NONE;
+        k->writer_ref = 0;
+        while (k->pending) {
+            KvPending *p = k->pending;
+            k->pending = p->next;
+            pending_end(k, p, 0);
+        }
+        return pending_settled(k);
+    }
+    if (k->engine_ref && di.ref == k->engine_ref) {
+        static const char stop = 'Z';   /* behind what the engine sent before it went */
+        k->engine_ref = 0;
+        return xtc_svr_cast(xtc_self(), &stop, 1) == XTC_OK ? XTC_SVR_CONTINUE : XTC_SVR_STOP;
+    }
     return XTC_SVR_CONTINUE;
 }
 

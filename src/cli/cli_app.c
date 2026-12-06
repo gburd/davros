@@ -233,7 +233,8 @@ static int app_start(CliApp *app) {
     app->sh.loop = loop;
     app->sh.reg = xtc_app_registry(app->app);
     device_worker_set_loop(app->sh.device[0], loop);
-    xtc_child_spec_t kids[3] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
+    xtc_child_spec_t kids[4] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT,
+                                 XTC_CHILD_SPEC_INIT };
     int n = 1;
     kids[0].name = kids[0].reg_name = "engine";
     kids[0].fn = engine_main;
@@ -252,6 +253,11 @@ static int app_start(CliApp *app) {
         kids[n].name = kids[n].reg_name = "kvstore";
         kids[n].fn = xtc_svr_child_main;
         kids[n].arg = &app->kv_store->child;
+        kids[n].policy = XTC_RESTART_TRANSIENT;
+        n++;
+        kids[n].name = kids[n].reg_name = KVSTORE_WRITER;
+        kids[n].fn = kvstore_writer_main;
+        kids[n].arg = app->kv_store;
         kids[n].policy = XTC_RESTART_TRANSIENT;
         n++;
     }

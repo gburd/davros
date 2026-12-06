@@ -20,18 +20,30 @@
  *     only a model of the same file identity and RoPE settings; steered KV
  *     has no disk key;
  *   - puts waiting for the disk are capped in bytes (kvstore_reserve), and
- *     so are the batch core's read buffers (kvstore_read_reserve).
+ *     so are the batch core's read buffers (kvstore_read_reserve);
+ *   - a lookup is answered while puts wait for a slow disk (the writer proc);
+ *     a writer killed in a write finishes it, the puts queued behind it are
+ *     drops, and its supervisor restarts it for the next put; an extension
+ *     being written leaves the checkpoint it extends readable; a 'D' not
+ *     from the writer frees nothing; a pending write counts as held.
  */
 #include "test_harness.h"
 #include "kv_cache/kv_disk.h"
 #include "kv_cache/kvstore.h"
+#include "runtime/xtc_rt.h"
 
 #include <xtc_inject.h>
 #include "core/platform.h"
 
 #include <xtc.h>
+#include <xtc_app.h>
 #include <xtc_fs.h>
+#include <xtc_orc.h>
+#include <xtc_proc.h>
+#include <xtc_svr.h>
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -708,9 +720,234 @@ static void test_each_and_generation(void) {
     clear_dir();
 }
 
+/* test_lookup_behind_writes's store and app, and the driver's result. */
+static KvStore g_ls;
+static xtc_app_t *g_lapp;
+static atomic_int g_ldone;
+static double g_lookup_ms;
+
+static void slow_write(const char *name, void *ud) {   /* a slow disk: 300 ms a write */
+    (void)name; (void)ud;
+    (void)xtc_proc_sleep(300LL * 1000000LL);
+}
+
+/* The driver proc: four puts queue behind a slow disk; a lookup asked
+ * meanwhile is answered from the index at once, not after the writes. */
+static void lookup_driver(void *arg) {
+    (void)arg;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    fill(3, 64);
+    RunState s = state(g_k, g_v);
+    int toks[4][64];
+    for (int j = 0; j < 4; j++) {
+        for (int i = 0; i < 64; i++) toks[j][i] = 1000 * (j + 1) + i;
+        TEST_ASSERT_EQ(kvstore_put_state(&g_ls, key0, &s, toks[j], 64, KV_DISK_COLD), 0,
+                       "a put is handed over");
+    }
+    int other[64];
+    for (int i = 0; i < 64; i++) other[i] = 9000 + i;
+    const int64_t t0 = xtc_clock_mono();
+    static float lk[L * H * MAXSEQ * HD], lv[L * H * MAXSEQ * HD];
+    RunState ls = state(lk, lv);
+    (void)kvstore_load(&g_ls, key0, &ls, other, 64, 0, 64);
+    g_lookup_ms = (double)(xtc_clock_mono() - t0) / 1e6;
+    for (int i = 0; i < 400 && atomic_load(&g_ls.puts) + atomic_load(&g_ls.put_drops) < 4; i++)
+        (void)xtc_proc_sleep(10LL * 1000000LL);
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.puts), 4, "the four are written after it");
+    atomic_store(&g_ldone, 1);
+}
+
+static void *lookup_stopper(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 1200 && !atomic_load(&g_ldone); i++) (void)xtc_thrd_sleep_ns(10000000LL);
+    xtc_app_drain_report_t rep = XTC_APP_DRAIN_REPORT_INIT;
+    (void)xtc_app_shutdown(g_lapp, 5LL * 1000000000LL, 2LL * 1000000000LL, &rep);
+    return NULL;
+}
+
+/* Runs the store's server and writer as the app's children 0 and 1 (as
+ * the server and the CLI do) beside a driver proc, under a 300 ms a write
+ * disk, until the driver sets g_ldone and the app drains. */
+static void run_store_app(xtc_proc_fn driver) {
+    clear_dir();
+    atomic_store(&g_ldone, 0);
+    KvDiskModel m = model(13);
+    kvstore_init(&g_ls, g_dir, 1 << 20, &m, 1);
+    xtc_app_opts_t ao = XTC_APP_OPTS_INIT;
+    ao.no_tuning_check = 1;
+    TEST_ASSERT(xtc_app_create(&ao, &g_lapp) == XTC_OK, "app");
+    kvstore_prepare(&g_ls, xtc_app_registry(g_lapp));
+    TEST_ASSERT(xtc_inject_attach("davros.kvstore.write", slow_write, NULL) == XTC_OK,
+                "attach the slow disk");
+    xtc_child_spec_t kids[3] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
+    kids[0].name = kids[0].reg_name = "kvstore";
+    kids[0].fn = xtc_svr_child_main;
+    kids[0].arg = &g_ls.child;
+    kids[0].policy = XTC_RESTART_TRANSIENT;
+    kids[1].name = kids[1].reg_name = KVSTORE_WRITER;
+    kids[1].fn = kvstore_writer_main;
+    kids[1].arg = &g_ls;
+    kids[1].policy = XTC_RESTART_TRANSIENT;
+    kids[2].name = "driver";
+    kids[2].fn = driver;
+    kids[2].policy = XTC_RESTART_TEMPORARY;
+    TEST_ASSERT(xtc_app_start(g_lapp, kids, 3) == XTC_OK, "start");
+    pthread_t st;
+    pthread_create(&st, NULL, lookup_stopper, NULL);
+    (void)xtc_app_run(g_lapp);
+    pthread_join(st, NULL);
+    (void)xtc_inject_detach("davros.kvstore.write");
+    TEST_ASSERT(atomic_load(&g_ldone), "the driver finished");
+    xtc_app_destroy(g_lapp);
+    kvstore_fini(&g_ls);
+    clear_dir();
+}
+
+/* A lookup does not wait behind queued writes (row 3-68): the store's
+ * server keeps the index and a writer proc does the writes. */
+static void test_lookup_behind_writes(void) {
+    run_store_app(lookup_driver);
+    TEST_ASSERT(g_lookup_ms < 150.0, "a lookup behind 1.2 s of queued writes answers at once");
+    if (g_lookup_ms >= 150.0) printf("  lookup took %.0f ms\n", g_lookup_ms);
+}
+
+/* The writer is the app's child (row 3-68): killed in a write, it finishes
+ * that write (masked), the one queued behind it counts as a drop, the
+ * supervisor restarts it, and the next put reaches the new one. */
+static void kill_driver(void *arg) {
+    (void)arg;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    fill(4, 64);
+    RunState s = state(g_k, g_v);
+    int toks[3][64];
+    for (int j = 0; j < 3; j++)
+        for (int i = 0; i < 64; i++) toks[j][i] = 2000 * (j + 1) + i;
+    for (int j = 0; j < 2; j++)
+        (void)kvstore_put_state(&g_ls, key0, &s, toks[j], 64, KV_DISK_COLD);
+    (void)xtc_proc_sleep(100LL * 1000000LL);   /* the first write is under way */
+    xtc_pid_t w = XTC_PID_NONE, w2 = XTC_PID_NONE;
+    TEST_ASSERT(xtc_reg_get(g_ls.reg, KVSTORE_WRITER, &w) == XTC_OK, "the writer is named");
+    TEST_ASSERT(xtc_exit_pid(w, 9) == XTC_OK, "kill the writer in its write");
+    for (int i = 0; i < 400 && atomic_load(&g_ls.puts) + atomic_load(&g_ls.put_drops) < 2; i++)
+        (void)xtc_proc_sleep(10LL * 1000000LL);
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.puts), 1, "the write in progress finishes");
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.put_drops), 1, "the one queued behind it is a drop");
+    TEST_ASSERT(xtc_reg_whereis_wait(g_ls.reg, KVSTORE_WRITER, w, 2000000000LL, &w2) == XTC_OK,
+                "the supervisor restarts the writer");
+    (void)kvstore_put_state(&g_ls, key0, &s, toks[2], 64, KV_DISK_COLD);
+    for (int i = 0; i < 400 && atomic_load(&g_ls.puts) < 2; i++)
+        (void)xtc_proc_sleep(10LL * 1000000LL);
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.puts), 2, "a later put is written by the new writer");
+    int restarts = -1;
+    (void)xtc_sup_child_restarts(xtc_app_supervisor(g_lapp), 1, &restarts);
+    TEST_ASSERT_EQ(restarts, 1, "the restart is the supervisor's");
+    atomic_store(&g_ldone, 1);
+}
+
+static void test_writer_killed(void) { run_store_app(kill_driver); }
+
+/* A lookup of the store's server app: the longest prefix of tokens on
+ * disk (m) and held (held), as the engine's fetch sees them. */
+static void fetch_prefix(const int *toks, int n, int *m, int *held) {
+    const KvKey key0 = { 0, 0, 0, 0 };
+    KvFetch f = { key0, toks, n, 0, n, NULL, 0, -1 };
+    kvstore_fetch(&g_ls, &f);
+    *m = f.m;
+    *held = f.held;
+    free(f.kv);
+}
+
+static void wait_puts(long long n) {
+    for (int i = 0; i < 200 && atomic_load(&g_ls.puts) + atomic_load(&g_ls.put_drops) < n; i++)
+        (void)xtc_proc_sleep(10LL * 1000000LL);
+}
+
+/* An extension's write leaves the checkpoint it extends readable until it
+ * lands (review w8-batch2-5 F2): a lookup meanwhile loads the old prefix,
+ * and once the extension is written the old file is gone. */
+static void extend_driver(void *arg) {
+    (void)arg;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    fill(5, 128);
+    RunState s = state(g_k, g_v);
+    int a[128];
+    for (int i = 0; i < 128; i++) a[i] = 7000 + i;
+    TEST_ASSERT_EQ(kvstore_put_state(&g_ls, key0, &s, a, 64, KV_DISK_COLD), 0, "put A");
+    wait_puts(1);
+    TEST_ASSERT_EQ(kvstore_put_state(&g_ls, key0, &s, a, 128, KV_DISK_COLD), 0, "put A extended");
+    (void)xtc_proc_sleep(50LL * 1000000LL);   /* inside the extension's 300 ms write */
+    int m = -1, held = -1;
+    fetch_prefix(a, 64, &m, &held);
+    TEST_ASSERT_EQ(m, 64, "while the extension is written, a lookup still loads A");
+    TEST_ASSERT_EQ(files(), 1, "and A's file is still there");
+    wait_puts(2);
+    fetch_prefix(a, 128, &m, &held);
+    TEST_ASSERT_EQ(m, 128, "once written, the extension loads whole");
+    TEST_ASSERT_EQ(files(), 1, "and it replaced A");
+    atomic_store(&g_ldone, 1);
+}
+
+/* A 'D' that does not come from the writer names no write the server
+ * frees (review w8-batch2-5 F6, the reviewer's P3): the write stays
+ * pending until the writer's own word, and is counted once. NB: this
+ * builds the server's 'D' by hand (kvstore.c's KvDoneMsg layout), the
+ * number of the write the server has just numbered first. */
+typedef struct { char kind; uint64_t seq; int ok; xtc_pid_t from; } StrayDone;
+
+static void stray_done_driver(void *arg) {
+    (void)arg;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    fill(6, 64);
+    RunState s = state(g_k, g_v);
+    int a[64];
+    for (int i = 0; i < 64; i++) a[i] = 8000 + i;
+    TEST_ASSERT_EQ(kvstore_put_state(&g_ls, key0, &s, a, 64, KV_DISK_COLD), 0, "put");
+    (void)xtc_proc_sleep(50LL * 1000000LL);
+    xtc_pid_t srv = XTC_PID_NONE, wr = XTC_PID_NONE;
+    TEST_ASSERT(xtc_reg_get(g_ls.reg, "kvstore", &srv) == XTC_OK, "the server is named");
+    TEST_ASSERT(xtc_reg_get(g_ls.reg, KVSTORE_WRITER, &wr) == XTC_OK, "the writer is named");
+    const StrayDone mine = { 'D', 1, 1, xtc_self() };     /* the right number, not the writer */
+    const StrayDone forged = { 'D', 99, 1, wr };          /* the writer's pid, no such write */
+    TEST_ASSERT(xtc_svr_cast(srv, &mine, sizeof(mine)) == XTC_OK, "cast a 'D' from elsewhere");
+    TEST_ASSERT(xtc_svr_cast(srv, &forged, sizeof(forged)) == XTC_OK, "cast a 'D' for no write");
+    (void)xtc_proc_sleep(30LL * 1000000LL);
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.puts), 0, "a 'D' not from the writer is ignored");
+    wait_puts(1);
+    (void)xtc_proc_sleep(50LL * 1000000LL);
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.puts), 1, "the real write is counted once");
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.put_drops), 0, "and nothing is dropped");
+    atomic_store(&g_ldone, 1);
+}
+
+/* A write still pending counts as held (review w8-batch2-5 F5, the
+ * reviewer's P4): the same prompt put again meanwhile is not written
+ * twice, and that second put is no drop. */
+static void pending_held_driver(void *arg) {
+    (void)arg;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    fill(7, 64);
+    RunState s = state(g_k, g_v);
+    int a[64];
+    for (int i = 0; i < 64; i++) a[i] = 9500 + i;
+    TEST_ASSERT_EQ(kvstore_put_state(&g_ls, key0, &s, a, 64, KV_DISK_COLD), 0, "put A");
+    TEST_ASSERT_EQ(kvstore_put_state(&g_ls, key0, &s, a, 64, KV_DISK_COLD), 0, "put A again");
+    wait_puts(1);
+    (void)xtc_proc_sleep(700LL * 1000000LL);   /* room for a second 300 ms write */
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.puts), 1, "a prompt pending is not written twice");
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.put_drops), 0, "and the second put is no drop");
+    atomic_store(&g_ldone, 1);
+}
+
+static void test_writer_protocol(void) {
+    run_store_app(extend_driver);
+    run_store_app(stray_done_driver);
+    run_store_app(pending_held_driver);
+}
+
 int main(void) {
     snprintf(g_dir, sizeof(g_dir), "%s", tn_test_tmp("kvdisk-XXXXXX"));
     if (!mkdtemp(g_dir)) { printf("mkdtemp failed\n"); return 1; }
+    davros_rt_init();
     test_roundtrip_and_reopen();
     test_budget();
     test_corrupt();
@@ -725,6 +962,9 @@ int main(void) {
     test_read_cap();
     test_dir_synced();
     test_each_and_generation();
+    test_lookup_behind_writes();
+    test_writer_killed();
+    test_writer_protocol();
     (void)xtc_fs_rmdir(g_dir);
     TEST_SUMMARY();
 }

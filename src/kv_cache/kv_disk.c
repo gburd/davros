@@ -471,13 +471,18 @@ static void remove_at(KvDisk *d, int i) {
     d->gen++;
 }
 
-/* The entry to evict other than the file named keep (NULL: none): the
+/* The entry to evict other than the file named keep (NULL: none) and the
+ * checkpoints ext extends (NULL: none; they go when ext is written): the
  * lowest decayed hit score, the oldest on a tie. */
-static int eviction_victim(const KvDisk *d, int64_t now_s, const char *keep) {
+static int extends_entry(const KvDisk *d, const KvDiskEntry *e, const KvDiskCkpt *ext);
+
+static int eviction_victim(const KvDisk *d, int64_t now_s, const char *keep,
+                           const KvDiskCkpt *ext) {
     int v = -1;
     double vs = 0;
     for (int i = 0; i < d->n; i++) {
         if (keep && strcmp(d->e[i].name, keep) == 0) continue;
+        if (ext && extends_entry(d, &d->e[i], ext)) continue;
         double s = decayed(&d->e[i], now_s);
         if (v < 0 || s < vs || (s == vs && d->e[i].created_s < d->e[v].created_s)) { v = i; vs = s; }
     }
@@ -490,24 +495,31 @@ static int lcp(const int *a, int na, const int *b, int nb) {
     return i;
 }
 
-/* Makes room for `bytes` more: drops checkpoints of this model and key
- * that c extends; returns 1 when an existing one already covers c
- * (nothing to write), 0 when it fits now, -1 when it cannot. */
+/* 1 when c holds every position of e (the same model and key, e's tokens
+ * a prefix of c's): writing c makes e redundant. */
+static int extends_entry(const KvDisk *d, const KvDiskEntry *e, const KvDiskCkpt *c) {
+    return e->model_key == d->m.key && e->kv_key == c->kv_key && e->n_tokens < c->n_tokens &&
+           lcp(e->tokens, e->n_tokens, c->tokens, c->n_tokens) == e->n_tokens;
+}
+
+/* Makes room for `bytes` more: returns 1 when an existing checkpoint
+ * already covers c (nothing to write), 0 when it fits now, -1 when it
+ * cannot. The checkpoints c extends stay readable until c is written
+ * (kv_disk_put_finish removes them), so a lookup meanwhile still finds
+ * the shorter prefix; their bytes count as already free here, so the
+ * directory holds both for the length of the write. */
 static int make_room(KvDisk *d, const KvDiskCkpt *c, uint64_t bytes, int64_t now_s) {
-    for (int i = 0; i < d->n;) {
+    uint64_t freeable = 0;
+    for (int i = 0; i < d->n; i++) {
         KvDiskEntry *e = &d->e[i];
-        if (e->model_key != d->m.key || e->kv_key != c->kv_key) { i++; continue; }
+        if (e->model_key != d->m.key || e->kv_key != c->kv_key) continue;
         int m = lcp(e->tokens, e->n_tokens, c->tokens, c->n_tokens);
         if (m == c->n_tokens && e->n_tokens >= c->n_tokens) return 1;
-        if (m == e->n_tokens) {
-            remove_at(d, i);
-            continue;
-        }
-        i++;
+        if (extends_entry(d, e, c)) freeable += e->bytes;
     }
     if (bytes > d->budget) return -1;
-    while (total_bytes(d) + bytes > d->budget) {
-        int v = eviction_victim(d, now_s, NULL);
+    while (total_bytes(d) - freeable + bytes > d->budget) {
+        int v = eviction_victim(d, now_s, NULL, c);
         if (v < 0) return -1;
         remove_at(d, v);
         d->st.evictions++;
@@ -523,9 +535,11 @@ static void ckpt_name(const KvDisk *d, const KvDiskCkpt *c, char *out, size_t ca
     snprintf(out, cap, "%016llx" KV_DISK_SUFFIX, (unsigned long long)hash_fin(h));
 }
 
-/* Writes c to a temp file of its own in the directory and renames it to
- * name. Returns 0, or -1 with the temp file removed. */
-static int write_file(KvDisk *d, const KvDiskCkpt *c, const char *name, int64_t now_s) {
+/* Writes c to a temp file of its own in d's directory and renames it to
+ * d's name. Touches no index (kv_disk_put_prepare). Returns 0, or -1 with
+ * the temp file removed. */
+int kv_disk_write(const KvDiskWrite *d, const KvDiskCkpt *c, int64_t now_s) {
+    const char *name = d->name;
     const size_t bpp = kv_disk_bytes_per_pos(&d->m);
     const int nc = n_chunks(c->n_tokens);
     uint64_t *chunks = (uint64_t *)malloc((size_t)nc * sizeof(uint64_t));
@@ -552,7 +566,8 @@ static int write_file(KvDisk *d, const KvDiskCkpt *c, const char *name, int64_t 
 
     char tmp[1100], path[1100];
     snprintf(tmp, sizeof(tmp), "%s/" KV_DISK_TMP "XXXXXX", d->dir);
-    entry_path(d, name, path, sizeof(path));
+    int pw = snprintf(path, sizeof(path), "%s/%s", d->dir, name);
+    if (pw < 0 || (size_t)pw >= sizeof(path)) { free(chunks); return -1; }
     int fd = -1;
     if (xtc_fs_mkstemp(tmp, &fd) != XTC_OK) { free(chunks); return -1; }
     uint64_t off = sizeof(h);
@@ -571,39 +586,59 @@ static int write_file(KvDisk *d, const KvDiskCkpt *c, const char *name, int64_t 
     return 0;
 }
 
-int kv_disk_put(KvDisk *d, const KvDiskCkpt *c, int64_t now_s) {
+int kv_disk_put_prepare(KvDisk *d, const KvDiskCkpt *c, int64_t now_s, KvDiskWrite *w) {
     if (!d || !c || !c->tokens || c->n_tokens < 1 || !c->kv) return -1;
     if (refresh(d) != 0) return -1;
     uint64_t bytes = payload_offset(c->n_tokens) +
                      (uint64_t)c->n_tokens * kv_disk_bytes_per_pos(&d->m);
     int room = make_room(d, c, bytes, now_s);
-    if (room != 0) return room > 0 ? 0 : -1;
-    char name[32];
-    ckpt_name(d, c, name, sizeof(name));
+    if (room != 0) return room > 0 ? 1 : -1;
+    memset(w, 0, sizeof(*w));
+    snprintf(w->dir, sizeof(w->dir), "%s", d->dir);
+    w->m = d->m;
+    ckpt_name(d, c, w->name, sizeof(w->name));
     for (int i = 0; i < d->n; i++)   /* the same key: replaced by the rename */
-        if (strcmp(d->e[i].name, name) == 0) {
+        if (strcmp(d->e[i].name, w->name) == 0) {
             entry_free(&d->e[i]);
             d->e[i] = d->e[--d->n];
             d->gen++;
             break;
         }
-    XTC_INJECTION_POINT("davros.kv_disk.put");   /* tests: another store writes meanwhile */
-    if (write_file(d, c, name, now_s) != 0) return -1;
-    d->st.writes++;
+    return 0;
+}
+
+void kv_disk_put_finish(KvDisk *d, const KvDiskWrite *w, const KvDiskCkpt *c, int ok,
+                        int64_t now_s) {
+    if (!d) return;
+    if (ok) d->st.writes++;
     /* Another store sharing the directory may have written while this one
      * did, each having seen room for its own file only: rescan and evict
      * (never the file just written) until the directory fits again. The
      * rescan reads headers and token lists, small next to the payload
-     * just written. */
+     * just written. A write that landed makes the checkpoints it extends
+     * redundant; a failed one leaves them. */
     d->dir_mtime = -1;
-    if (refresh(d) != 0) return 0;
+    if (refresh(d) != 0) return;
+    for (int i = 0; ok && c && i < d->n;) {
+        if (strcmp(d->e[i].name, w->name) != 0 && extends_entry(d, &d->e[i], c)) remove_at(d, i);
+        else i++;
+    }
     while (total_bytes(d) > d->budget) {
-        int v = eviction_victim(d, now_s, name);
+        int v = eviction_victim(d, now_s, ok ? w->name : NULL, NULL);
         if (v < 0) break;
         remove_at(d, v);
         d->st.evictions++;
     }
-    return 0;
+}
+
+int kv_disk_put(KvDisk *d, const KvDiskCkpt *c, int64_t now_s) {
+    KvDiskWrite w;
+    const int prep = kv_disk_put_prepare(d, c, now_s, &w);
+    if (prep != 0) return prep > 0 ? 0 : -1;
+    XTC_INJECTION_POINT("davros.kv_disk.put");   /* tests: another store writes meanwhile */
+    const int ok = kv_disk_write(&w, c, now_s) == 0;
+    kv_disk_put_finish(d, &w, c, ok, now_s);
+    return ok ? 0 : -1;
 }
 
 int kv_disk_match_tokens(KvDisk *d, uint64_t kv_key, const int *tokens, int n, int max, int *id) {

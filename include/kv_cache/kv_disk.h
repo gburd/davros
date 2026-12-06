@@ -101,6 +101,29 @@ void kv_disk_close(KvDisk *d);
  * fit the budget or the write failed (nothing left behind). */
 int  kv_disk_put(KvDisk *d, const KvDiskCkpt *c, int64_t now_s);
 
+/* kv_disk_put in three steps, for a store that writes on another thread
+ * than the one holding the index (kvstore's writer proc, row 3-68). On
+ * the index's thread: kv_disk_put_prepare makes room for c and names its
+ * file in w (0), or says it is not written (1: a checkpoint holds it
+ * already; -1: it does not fit), and drops the entry it replaces, so no
+ * load picks that file while it is rewritten. The shorter checkpoints c
+ * extends stay on disk and readable meanwhile (row 3-68 review F2). On
+ * any thread, with no index: kv_disk_write writes w's file whole under a
+ * temporary name, then renames it into place (a reader opens only whole
+ * files); 0 or -1. Back on the index's thread: kv_disk_put_finish (c and
+ * whether the write landed) counts the write, removes the checkpoints c
+ * extends when it landed, and rescans the directory, evicting to the
+ * budget, as kv_disk_put does. */
+typedef struct {
+    char        dir[1024];
+    KvDiskModel m;
+    char        name[32];
+} KvDiskWrite;
+int  kv_disk_put_prepare(KvDisk *d, const KvDiskCkpt *c, int64_t now_s, KvDiskWrite *w);
+int  kv_disk_write(const KvDiskWrite *w, const KvDiskCkpt *c, int64_t now_s);
+void kv_disk_put_finish(KvDisk *d, const KvDiskWrite *w, const KvDiskCkpt *c, int ok,
+                        int64_t now_s);
+
 /* The checkpoint written under kv_key sharing the longest token prefix
  * with tokens[0..n), at most max positions of it: returns the match (0:
  * none) and its id. */

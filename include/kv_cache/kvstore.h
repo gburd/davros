@@ -6,11 +6,16 @@
  * directory (--kv-disk-dir, --kv-disk-mb; ROADMAP 3.15).
  *
  * One supervised proc owns the KvDisk (kv_cache/kv_disk.h): every scan,
- * read, write and eviction runs there, one at a time, with xtc_aio, so the
- * loop never blocks on the directory and no lock guards it. A request is
- * masked against kills for its whole run (a killed server finishes its
- * write or read first), and each incarnation rescans the directory, so a
- * restart loses nothing but the hit counts not yet written.
+ * read and eviction runs there, one at a time, with xtc_aio, so the loop
+ * never blocks on the directory and no lock guards it. The writes run in
+ * a second child, the writer (row 3-68): the server makes room for a
+ * checkpoint and names its file, the writer writes it whole under a
+ * temporary name and renames it, and the server, which counts a pending
+ * write as held, keeps answering lookups meanwhile. A request is masked
+ * against kills for its whole run (a killed server finishes its read, a
+ * killed writer its write), and each incarnation rescans the directory,
+ * so a restart loses nothing but the hit counts not yet written and the
+ * writes the dead proc held.
  *
  * Clients run on the device threads (plain OS threads: xtc_svr_call parks
  * them on a notify until the reply) or on procs:
@@ -23,8 +28,9 @@
  *     copy, on the device thread).
  * With no server running (no --kv-disk-dir, or between incarnations) the
  * calls do nothing and report a miss. On the app's drain the server stays
- * until the engine proc is gone, so the engine's shutdown checkpoints are
- * written: add it as a static child of the app beside "engine".
+ * until the engine proc is gone, and the writer until the server is, so
+ * the engine's shutdown checkpoints are written: add both as static
+ * children of the app beside "engine" (kvstore_prepare).
  */
 
 #include "kv_cache/kv_disk.h"
@@ -45,6 +51,18 @@ typedef struct KvStore {
     KvDisk         *disk;         /* the incarnation's; NULL between them */
     uint64_t        engine_ref;   /* draining: the monitor on the engine */
     xtc_svr_child_t child;
+    /* The writer (row 3-68): a child of the app beside the server
+     * (kvstore_writer_main), which hands it each checkpoint to write and
+     * keeps answering lookups meanwhile. The server finds it by its name
+     * and monitors it (writer_ref); its DOWN drops the writes it held.
+     * The server's own state, touched on the server proc only. */
+    xtc_pid_t       writer;
+    uint64_t        writer_ref;
+    struct KvPending *pending;    /* writes handed to the writer, not done */
+    int             n_pending;
+    int             stopping;     /* the drain's 'Z' came: stop once n_pending is 0 */
+    struct KvAsk   *asks;         /* deferred 'C' replies, sent when n_pending is 0 */
+    uint64_t        write_seq;    /* the last pending write's number (never reused) */
     /* Counters for /metrics and /v1/prompt_cache (any thread). */
     atomic_llong    puts, put_drops, loads, load_tokens;
     /* Bytes of checkpoints handed over and not yet written (kvstore_reserve). */
@@ -85,10 +103,16 @@ int  kvstore_init(KvStore *k, const char *dir, uint64_t budget_bytes, const KvDi
                   int min_tokens);
 int  kvstore_enabled(const KvStore *k);
 
-/* In the app thread before xtc_app_start; then add a child
- * { .fn = xtc_svr_child_main, .arg = &k->child, .reg_name = "kvstore" }
- * (TRANSIENT) under a supervisor whose registry is reg. */
+/* In the app thread before xtc_app_start; then add two children under a
+ * supervisor whose registry is reg, both TRANSIENT:
+ *   { .fn = xtc_svr_child_main, .arg = &k->child, .reg_name = "kvstore" }
+ *   { .fn = kvstore_writer_main, .arg = k, .reg_name = KVSTORE_WRITER }
+ * The writer does the disk writes; the supervisor restarts it like any
+ * child, and the puts handed to an incarnation that died are dropped
+ * (counted in put_drops). On the drain it stays until the server ends. */
+#define KVSTORE_WRITER "kvstore-writer"
 void kvstore_prepare(KvStore *k, xtc_reg_t *reg);
+void kvstore_writer_main(void *arg);
 
 /* Accounts for a put of `bytes` about to be handed to the server: returns
  * 0 when it fits under inflight_cap (or nothing waits), else -1 with

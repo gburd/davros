@@ -4,6 +4,54 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-06: disk checkpoint writes in a writer child; lookups no longer wait behind them (wip/w8-kv-writer, ROADMAP 3.9, row 3-68)
+
+- What: the kvstore server keeps the index and answers every call; a second static child of
+  the app, `KVSTORE_WRITER` ("kvstore-writer", `kvstore_writer_main`), does the writes. A put
+  splits in three (`kv_disk_put_prepare` makes room and names the file on the server,
+  `kv_disk_write` writes it whole and renames it on the writer, `kv_disk_put_finish` rescans
+  and evicts on the server); `kv_disk_put` is the three in a row. The server finds the writer
+  by name (`writer_find`, `xtc_reg_get`) and monitors it; a write handed over is a
+  `KvPending` and counts as held (`pending_held`), so `worth_writing` skips a second put of
+  the same prompt. The `'C'` shutdown ask is answered once no write is pending (`KvAsk`,
+  `pending_settled`), and the drain's stop waits for the writes too.
+- Why: the server did each write in its own proc, so a lookup (`'L'`, an `xtc_svr_call` from
+  the engine's fetch proc) queued behind every write cast in its mailbox: 1.07 s p50, 6.3 s
+  max with 428 MB queued under 3-62's demotes (probe3), and TTFT p50 1.69 -> 2.10 s at c4.
+- Supervision (lead ruling 2026-12-06 13:55Z): the writer is a TRANSIENT child of the app
+  beside "kvstore", in `app_prepare` (http_server.c) and `cli_app_run` (cli_app.c), so its
+  restart is the supervisor's (counted by `xtc_sup_child_restarts`, within the root's budget).
+  The server's monitor on it turns its DOWN into drops for what it held (`write_drops`); a
+  writer whose server died frees the write itself (`write_one`, `XTC_E_INVAL`), since a killed
+  server runs no terminate and its successor starts with no pending list. A write and its
+  `'D'` reply are masked together, so a killed writer finishes the write it is in and reports
+  it; the server's count stays the disk's. On the drain the writer monitors the server and
+  ends after it (the engine's shutdown checkpoints reach the server after the drain starts).
+  A `'D'` names its writer and the server takes it only from the writer it monitors, so one
+  that arrives after its writer's DOWN (whose drops already freed the write) is ignored.
+- Measured (c7i.4xlarge, SmolLM2-1.7B Q8_0, ctx 1024, cold 163 MB checkpoints, 40 s runs, 6
+  interleaved rounds after a 2-round A/A, `/scratch/davros/w8-batch2/evidence/3-68-burst-*`):
+  c16 lookup max 1256 ms [894-1656] on master cd8dd896 (A/A 1217) vs 27 [26-29]; TTFT p50 3217
+  [2987-3635] vs 2376 [2364-2392]; requests 38 both; others' longest gap 418 vs 424 (A/A 421).
+  c4 unchanged (the disk keeps up): lookup max 25 vs 26 ms, TTFT p50 1697 vs 1685.
+- Tests: test_kv_disk `test_lookup_behind_writes` (four 300 ms writes queued, a lookup under
+  150 ms; master's write-in-server planted: 1240 ms) and `test_writer_killed` (killed in a
+  write: that write finishes, the queued one is a drop, the supervisor restarts the writer,
+  the next put is written; a plant that forgets the dead writer's writes fails it).
+- Not done: append-only checkpoint growth (row 3-69), only if a saturated disk still loses
+  replies after this.
+- Review w8-batch2-5 fixes (2026-12-06): F2, `make_room` no longer removes the checkpoints c
+  extends; it counts their bytes as free (`extends_entry`), and `kv_disk_put_finish` (now given
+  c) removes them once the write landed, so a lookup during an extension's write loads the old
+  prefix. F6, a `'D'` names its write by `KvPending.seq` (assigned from `KvStore.write_seq` in
+  the `'W'`), not by address; one naming no pending write is a no-op; the sender check stays
+  (xtc_svr callbacks see no sender: libxtc report 39). F5 and the F6 probe as tests
+  (`test_writer_protocol`). F1, measured: c16 TPOT p50 149 -> 207 ms (reviewer), 196-201 ms
+  with no store at all, so about 10% is the store; 3 drops at `inflight_cap` in 3 of 4 c16
+  rounds. Left as rows: F3 (prepare ignores pending writes' bytes: 1.48x `--kv-disk-mb` in a
+  probe), F4 (the `'L'` reply's held ignores pending writes), F7 (a full server mailbox ends the
+  writer), DST coverage of the store and writer.
+
 ### 2026-12-06: an eval fixture can leave its largest rows out (wip/w8-models8c, ROADMAP 1.8; row 1-12)
 
 - What: `limits.outliers` (0 to 7) in a `davros-logprob-vectors/1` fixture: `eval_stats_pass` and

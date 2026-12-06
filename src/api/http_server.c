@@ -5034,8 +5034,8 @@ static int app_prepare(ApiContext *ctx) {
      * supervisor names every incarnation of the engine and the listener in
      * the app registry (reg_name) and drops the name when it dies; the
      * app's own reaper drops the names procs put with XTC_REG_MONITOR. */
-    /* engine, listener, models keeper, services, kvstore, tls-keys */
-    xtc_child_spec_t kids[6 + DAVROS_ENGINES_MAX];
+    /* engine, listener, models keeper, services, kvstore and its writer, tls-keys */
+    xtc_child_spec_t kids[7 + DAVROS_ENGINES_MAX];
     for (int i = 0; i < (int)(sizeof(kids) / sizeof(kids[0])); i++) kids[i] = (xtc_child_spec_t)XTC_CHILD_SPEC_INIT;
     int n_kids = 2;
     kids[KID_ENGINE].name = kids[KID_ENGINE].reg_name = "engine";
@@ -5092,15 +5092,21 @@ static int app_prepare(ApiContext *ctx) {
         else (void)debug_tail_from_env();   /* XTC_TAIL_ENABLE: spilled at exit */
         kids[n_kids++] = services_spec(ctx, loop);
         if (kvstore_enabled(&ctx->kv_store)) {
-            /* The disk KV checkpoints' owner (ROADMAP 3.15). A static child
-             * of the app, so the drain reaches it, and it waits there for
-             * the engine's shutdown checkpoints. */
+            /* The disk KV checkpoints' owner (ROADMAP 3.15) and its
+             * writer (row 3-68). Static children of the app, so the
+             * drain reaches them, and they wait there for the engine's
+             * shutdown checkpoints. */
             kvstore_prepare(&ctx->kv_store, ctx->engine.reg);
             kids[n_kids].name = kids[n_kids].reg_name = "kvstore";
             kids[n_kids].fn = xtc_svr_child_main;
             kids[n_kids].arg = &ctx->kv_store.child;
             kids[n_kids].policy = XTC_RESTART_TRANSIENT;
             kids[n_kids].sched_class = ctx->cls_background;
+            n_kids++;
+            kids[n_kids] = kids[n_kids - 1];
+            kids[n_kids].name = kids[n_kids].reg_name = KVSTORE_WRITER;
+            kids[n_kids].fn = kvstore_writer_main;
+            kids[n_kids].arg = &ctx->kv_store;
             n_kids++;
         }
         if (ctx->tls_rotate) {
