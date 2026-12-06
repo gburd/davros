@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* One line of output, through the job to the mode's proc. */
 static void emitf(EngineJob *job, const char *fmt, ...) {
@@ -56,14 +57,16 @@ static char *compile_builtin(const EvalVectorsRun *r, const EvalCase *c) {
  * add_bos_token, no template), a chat case through the model's chat
  * template as /v1/chat/completions does, or, for a model without one, in the
  * server's built-in format (--chat-format, else chosen by the vocabulary).
+ * strftime_now() in the template reads `now` (0: today).
  * Returns 1 when the ids equal the reference's prompt ids, 0 when they
  * differ (*at = first differing index, *n_out = davros's count), -1 when
  * nothing could be rendered. */
-static int tokens_match(const EvalVectorsRun *r, const EvalCase *c, int *at, int *mine,
-                        int *n_out) {
+static int tokens_match(const EvalVectorsRun *r, const EvalCase *c, long long now, int *at,
+                        int *mine, int *n_out) {
     GenerationParams gp;
     gen_params_default(&gp);
     gp.max_tokens = 1;
+    gp.template_now = now;
     const char *prompt = c->text;
     char *compiled = NULL;
     if (c->text) {
@@ -111,6 +114,29 @@ static void check_model_sha(EngineJob *job, const EvalVectorsRun *r, const EvalV
     }
 }
 
+/* The day the chat cases render: the fixture's "now", or today with a
+ * warning when the model's chat template reads the clock and the fixture
+ * did not record the reference's day (a prompt that names another day
+ * then fails the token check). */
+static void check_now(EngineJob *job, const EvalVectorsRun *r, const EvalVectors *ev) {
+    const char *tmpl = r->t->chat_template;
+    if (ev->now > 0) {
+        char day[16];
+        const time_t t = (time_t)ev->now;
+        struct tm tmv;
+#ifdef _MSC_VER
+        gmtime_s(&tmv, &t);
+#else
+        gmtime_r(&t, &tmv);
+#endif
+        strftime(day, sizeof(day), "%Y-%m-%d", &tmv);
+        emitf(job, "chat template date: %s (the fixture's now)\n", day);
+    } else if (tmpl && strstr(tmpl, "strftime_now")) {
+        emitf(job, "warning: the chat template calls strftime_now and the fixture records no "
+              "\"now\": the chat cases render today's date, which may not be the reference's\n");
+    }
+}
+
 /* "mean max agree/rows" of one path, or a dash when it did not run. */
 static void stats_cell(char *out, size_t cap, const EvalStats *st, int ran) {
     if (!ran || st->rows == 0) { snprintf(out, cap, "%-27s", "-"); return; }
@@ -139,13 +165,25 @@ static void emit_diffs(EngineJob *job, const char *name, const EvalStats *st) {
     emitf(job, "%s\n", line);
 }
 
-/* The case's prompt ids against the reference's: "ok", or "DIFF@i". */
-static int check_tokens(const EvalVectorsRun *r, const EvalCase *c, char *cell, size_t cap) {
+/* The case's prompt ids against the reference's: "ok", or "DIFF@i" with a
+ * line naming both ids at i. The rows are scored on the reference's ids,
+ * so a prompt davros renders otherwise (a template's strftime_now day, a
+ * tokenizer bug) would pass unseen: the case fails on the prompt, and its
+ * logits are not compared. */
+static int check_tokens(EngineJob *job, const EvalVectorsRun *r, const EvalCase *c,
+                        long long now, char *cell, size_t cap) {
     int at = 0, mine = -1, n = 0;
-    int m = tokens_match(r, c, &at, &mine, &n);
+    int m = tokens_match(r, c, now, &at, &mine, &n);
     if (m == 1) { snprintf(cell, cap, c->reference_bos ? "ok-bos" : "ok"); return 0; }
-    if (m < 0) snprintf(cell, cap, "ERROR");
-    else snprintf(cell, cap, "DIFF@%d", at);
+    if (m < 0) {
+        snprintf(cell, cap, "ERROR");
+        emitf(job, "  %s: the prompt could not be rendered: logits not compared\n", c->name);
+        return 1;
+    }
+    snprintf(cell, cap, "DIFF@%d", at);
+    emitf(job, "  %s: prompt tokens differ at %d (davros %d of %d, reference %d of %d): "
+          "logits not compared\n", c->name, at, mine, n + c->reference_bos,
+          at < c->n_prompt ? c->tokens[at] : -1, c->n_prompt);
     return 1;
 }
 
@@ -187,6 +225,7 @@ static void eval_job(EngineJob *job, void *arg) {
     emitf(job, "eval-vectors: %s (%s), top %d, %d case(s)\nreference: %s\n", ev.model, ev.family,
           ev.top_k, ev.n_cases, ev.reference);
     check_model_sha(job, r, &ev);
+    check_now(job, r, &ev);
     if (ev.ctx > 0 && ev.ctx != r->s->max_seq_len)
         emitf(job, "warning: the reference ran with a context of %d, this run %d (pass --ctx-size "
               "%d: LongRoPE models pick their factors by it)\n", ev.ctx, r->s->max_seq_len, ev.ctx);
@@ -205,11 +244,11 @@ static void eval_job(EngineJob *job, void *arg) {
     for (int i = 0; i < ev.n_cases && r->rc != 130; i++) {
         const EvalCase *c = &ev.cases[i];
         char tok[16];
-        int tbad = check_tokens(r, c, tok, sizeof(tok));
+        int tbad = check_tokens(job, r, c, ev.now, tok, sizeof(tok));
         EvalStats dec, pre;
         memset(&dec, 0, sizeof(dec));
         memset(&pre, 0, sizeof(pre));
-        int pre_ran = 0, rc = run_case(job, r, &ev, c, &dec, &pre, &pre_ran);
+        int pre_ran = 0, rc = tbad ? 1 : run_case(job, r, &ev, c, &dec, &pre, &pre_ran);
         if (rc == 130) { r->rc = 130; break; }
         emit_row(job, c->name, tok, &dec, &pre, pre_ran, rc == 0 && !tbad);
         emit_diffs(job, c->name, &dec);

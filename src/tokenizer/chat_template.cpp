@@ -3189,6 +3189,15 @@ char *chat_template_apply(const char *tmpl_cstr,
                           const char *eos_token_str,
                           int add_generation_prompt)
 {
+    return chat_template_apply_at(tmpl_cstr, roles, contents, n_messages, bos_token_str,
+                                  eos_token_str, add_generation_prompt, 0);
+}
+
+char *chat_template_apply_at(const char *tmpl_cstr, const char * const *roles,
+                             const char * const *contents, int n_messages,
+                             const char *bos_token_str, const char *eos_token_str,
+                             int add_generation_prompt, long long now)
+{
     if (!tmpl_cstr) return nullptr;
     std::string json;
     try {
@@ -3215,6 +3224,7 @@ char *chat_template_apply(const char *tmpl_cstr,
     in.bos_token = bos_token_str;
     in.eos_token = eos_token_str;
     in.add_generation_prompt = add_generation_prompt;
+    in.now = now;
     char err[256];
     char* r = chat_template_render(tmpl_cstr, &in, err, sizeof err);
     if (!r) fprintf(stderr, "[chat-template] %s\n", err[0] ? err : "render failed");

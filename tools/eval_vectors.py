@@ -304,7 +304,12 @@ def main():
            "-t", str(a.threads), "-c", str(a.ctx), "-np", "1", "--no-webui"] + a.server_arg
     log = open(a.out + ".server.log", "w")
     global SERVER
-    proc = SERVER = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+    # llama-server's strftime_now() renders the local day and cannot be told
+    # another: run it in UTC and record that day as the fixture's "now", so
+    # davros renders the same date (--eval-vectors passes it to the template).
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    proc = SERVER = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
+                                     env=dict(os.environ, TZ="UTC"))
     try:
         wait_health(base, proc)
         vocab = None
@@ -323,6 +328,9 @@ def main():
         log.close()
     if not vocab:
         raise SystemExit("llama-server's /v1/models did not report n_vocab")
+    if time.strftime("%Y-%m-%d", time.gmtime()) != day:
+        raise SystemExit(f"the UTC day changed during the run (it began on {day}), so the chat "
+                         "cases may name two days: run it again")
     fix = {
         "format": FORMAT,
         "family": family,
@@ -335,6 +343,7 @@ def main():
                         if TEMPLATE_KWARGS else "") + ")",
         "vocab": vocab,
         "ctx": a.ctx,
+        "now": day,
         "top_k": a.top_k,
         "limits": {"mean_kl": a.mean_kl, "max_kl": a.max_kl, "top1": a.top1},
         "cases": recs,

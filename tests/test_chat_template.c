@@ -86,6 +86,17 @@ static void test_dotted_set_mutates_namespace(void) {
     }
 }
 
+/* chat_template_apply_at's time reaches strftime_now() as UTC: Llama 3.2's
+ * "Today Date" line for 2026-11-29 (an --eval-vectors fixture's "now"). */
+static void test_apply_at_fixes_strftime_now(void) {
+    const char *tmpl = "Today Date: {{ strftime_now('%d %b %Y') }}|{{ messages[0].content }}";
+    const char *roles[1] = {"user"};
+    const char *contents[1] = {"hi"};
+    char *out = chat_template_apply_at(tmpl, roles, contents, 1, "", "", 1, 1795910400LL + 86399);
+    TEST_ASSERT(out && strcmp(out, "Today Date: 29 Nov 2026|hi") == 0, "the given day, in UTC");
+    free(out);
+}
+
 /* ================================================================
  * Macro definition + invocation: positional, default, and keyword params.
  * ================================================================ */
@@ -483,6 +494,7 @@ int main(void) {
     RUN_TEST(test_reverse_slice);
     RUN_TEST(test_string_methods);
     RUN_TEST(test_basic_chatml_still_works);
+    RUN_TEST(test_apply_at_fixes_strftime_now);
     RUN_TEST(test_zero_messages_does_not_crash);
     RUN_TEST(test_items_filter_and_tuple_unpacking);
     RUN_TEST(test_loop_previtem_nextitem);

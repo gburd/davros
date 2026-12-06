@@ -25,6 +25,41 @@
 
 /* ── Fixture loading ──────────────────────────────────────────────────── */
 
+/* Days from 1970-01-01 to y-m-d in the proleptic Gregorian calendar (Howard
+ * Hinnant's days_from_civil), so no timegm() is needed: it is not in C99
+ * and Windows spells it _mkgmtime. */
+static long long days_from_civil(int y, int m, int d) {
+    y -= m <= 2;
+    const int era = y / 400;            /* y >= 1969 here, so no negative era */
+    const int yoe = y - era * 400;
+    const int doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return (long long)era * 146097 + doe - 719468;
+}
+
+/* The n decimal digits at s, or -1 when one is not a digit. */
+static int digits_of(const char *s, int n) {
+    int v = 0;
+    for (int i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return -1;
+        v = v * 10 + (s[i] - '0');
+    }
+    return v;
+}
+
+int eval_parse_day(const char *s, long long *out) {
+    if (!s || !out || strlen(s) != 10 || s[4] != '-' || s[7] != '-') return -1;
+    const int y = digits_of(s, 4), m = digits_of(s + 5, 2), d = digits_of(s + 8, 2);
+    static const int mdays[12] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    const int leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    if (y < 1970 || m < 1 || m > 12 || d < 1 || d > mdays[m - 1] || (m == 2 && d == 29 && !leap))
+        return -1;
+    const long long t = days_from_civil(y, m, d) * 86400LL;
+    if (t <= 0) return -1;              /* 0 means "not recorded" */
+    *out = t;
+    return 0;
+}
+
 static int num_of(const JsonValue *v, double *out) {
     if (!v || v->type != JV_NUM) return -1;
     *out = atof(v->s);
@@ -175,6 +210,11 @@ static int load_header(const JsonValue *root, EvalVectors *ev, char *err, size_t
         return -1;
     }
     if (sha) memcpy(ev->model_sha, sha->s, 65);
+    const JsonValue *now = json_value_get(root, "now");
+    if (now && (now->type != JV_STR || eval_parse_day(now->s, &ev->now) != 0)) {
+        snprintf(err, es, "now must be a date YYYY-MM-DD");
+        return -1;
+    }
     return 0;
 }
 

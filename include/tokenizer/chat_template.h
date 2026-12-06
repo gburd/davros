@@ -77,6 +77,13 @@ char *chat_template_apply(const char *tmpl,
                           const char *eos_token_str,
                           int add_generation_prompt);
 
+/* chat_template_apply() with strftime_now() reading `now` (Unix seconds,
+ * UTC; 0 = the current local time, as chat_template_apply()). */
+char *chat_template_apply_at(const char *tmpl, const char * const *roles,
+                             const char * const *contents, int n_messages,
+                             const char *bos_token_str, const char *eos_token_str,
+                             int add_generation_prompt, long long now);
+
 /* Maps one string from the request (message text, tool definitions) to the
  * text the template sees, e.g. tokenizer_neutralize_control(). Returns a
  * malloc'd string, or NULL on out-of-memory. */

@@ -77,6 +77,10 @@ typedef struct {
      * "chat_template_kwargs", e.g. {"enable_thinking": false}); rendering
      * then goes through the structured input. Borrowed; NULL = none. */
     const char        *template_kwargs;
+    /* strftime_now()'s time for the chat template, Unix seconds UTC (0 =
+     * the current local time). --eval-vectors sets a fixture's "now" so
+     * the prompt renders the day the reference was recorded. */
+    long long          template_now;
     /* Thinking tokens allowed inside a <think> block before the session
      * writes "</think>" itself and the answer begins (-1 = no limit). The
      * block is the one the reply opens with, or the one the prompt left

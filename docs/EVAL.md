@@ -27,6 +27,9 @@ The DoD matrix (`/scratch/davros/matrix.sh`) runs the fixtures of the models in 
 (SmolLM2-135M, and SmolLM2-1.7B where it is linked): `EVAL_MODELS_DIRS= bash tests/check_eval.sh
 tests/eval/smollm2-135m-instruct-q8_0.json tests/eval/smollm2-1.7b-instruct-q8_0.json`, about
 6 minutes at 4 threads (most of it the 1.7B model's 3.6k-token recall case, through both paths).
+Where `/scratch/davros/models` has Llama-3.2-1B it also runs that fixture (the generic attention
+path and a chat template that writes the day) and `tests/e2e_eval_now.sh`, which checks the
+day: the fixture passes as recorded and fails on its chat prompts with `now` a day later.
 
 `tests/check_eval.sh` finds each fixture's model by the SHA-256 of the file's first 16 MiB (the
 fixture's `model_sha256_16MiB`), so a file under another name is found and another quant of the
@@ -54,7 +57,13 @@ RESULT: PASS
   template; a `messages` case through the model's chat template, as `/v1/chat/completions`, or
   for a GGUF without one in the server's built-in format: chatml unless the vocabulary has
   Llama 3's or Mistral's markers, as llama-server falls back) and
-  must produce the prompt ids llama.cpp produced. `DIFF@i` names the first differing index.
+  must produce the prompt ids llama.cpp produced. `DIFF@i` names the first differing index, a
+  line after the table gives both ids there, and the case is failed without its logits being
+  compared (they would be scored on llama.cpp's ids, so a prompt davros renders otherwise would
+  pass unseen). A template that calls `strftime_now()` (Llama 3.2, Granite 3.3, SmolLM3,
+  gpt-oss) writes the day into the prompt; it renders the fixture's `now`, the day llama.cpp
+  rendered ("chat template date: ..." in the header). A fixture without `now` renders today,
+  with a warning when the template reads the clock.
   `ok-bos`: the ids match after llama.cpp's first one, a BOS that `llama-server` puts before a
   chat prompt whose template writes none (it tokenizes the rendered text with `add_special`;
   davros, vLLM and transformers do not). The fixture marks such a case `"reference_bos": 1`, and
@@ -185,7 +194,9 @@ render it, while llama-server sets it true. The fixture's `reference` records th
 The script starts `llama-server` (CPU), tokenizes each case with `/tokenize` (chat cases are
 rendered by `/apply-template` first, and the count is checked against `/v1/chat/completions`'
 `prompt_tokens`), and reads each prompt row from a one-token `/completion` with `n_probs`, which
-llama.cpp computes as the softmax of the raw logits before sampling. It asks for every prefix,
+llama.cpp computes as the softmax of the raw logits before sampling. `llama-server` cannot be
+given a day for `strftime_now()`, so the script runs it with `TZ=UTC`, writes that day as `now`,
+and stops if the UTC day changes during the run. It asks for every prefix,
 each one token longer than the last, and keeps every `every`-th row: llama-server's prompt cache
 then extends one token a request, and a row does not depend on `every` (extending by 4 tokens a
 request moved SmolLM2-135M's rows past position 256 by a mean KL of 0.0017, as far as davros is
@@ -200,6 +211,7 @@ The format (`"format": "davros-logprob-vectors/1"`):
 | `family`, `model`, `model_sha256_16MiB` | GGUF architecture, the model file's name, SHA-256 of its first 16 MiB |
 | `reference` | the engine and build the vectors came from |
 | `vocab`, `ctx`, `top_k` | the vocabulary size (a model with another is refused), the reference's context size, the alternatives per row |
+| `now` | optional: the day (`YYYY-MM-DD`, UTC) the reference's chat template rendered with `strftime_now()`; `--eval-vectors` renders that day |
 | `limits` | `mean_kl`, `max_kl`, `top1` (share of rows) |
 | `note` | optional: why the fixture leaves cases out or renders them differently |
 | `noise_floor` | optional: `mean_kl`, `max_kl`, `top1` between two reference builds, and which (`between`) |

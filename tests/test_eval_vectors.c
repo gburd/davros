@@ -156,6 +156,21 @@ static void test_loader(void) {
     p = write_tmp("ev_cm.json", HDR "[{\"name\":\"a\",\"text\":\"hi\",\"mean_kl\":0,"
                                 "\"prompt_tokens\":2,\"tokens\":[1,2,3],\"rows\":[[1,3,-0.1]]}]}");
     TEST_ASSERT(eval_vectors_load(p, &ev, err, sizeof(err)) != 0, "a case mean_kl of 0 is refused");
+    p = write_tmp("ev_now.json", "{\"now\":\"2026-11-29\"," HDR_KEYS CASE1);
+    TEST_ASSERT(eval_vectors_load(p, &ev, err, sizeof(err)) == 0 && ev.now == 1795910400LL,
+                "now is the day's 00:00 UTC");
+    eval_vectors_free(&ev);
+    p = write_tmp("ev_now.json", "{\"now\":\"29 Nov 2026\"," HDR_KEYS CASE1);
+    TEST_ASSERT(eval_vectors_load(p, &ev, err, sizeof(err)) != 0, "a now that is not a date");
+    long long t = 0;
+    TEST_ASSERT(eval_parse_day("1970-01-02", &t) == 0 && t == 86400, "the first day after 0");
+    TEST_ASSERT(eval_parse_day("2024-02-29", &t) == 0 && t == 1709164800LL, "a leap day");
+    TEST_ASSERT(eval_parse_day("2025-12-31", &t) == 0 && t == 1767139200LL, "a year's last day");
+    static const char *const bad_days[] = { "2026-02-29", "1900-02-29", "2026-13-01", "2026-04-31",
+                                            "1970-01-01", "2026-1-29", "2026-11-29Z", "+026-11-29",
+                                            "2026/11/29", "" };
+    for (size_t i = 0; i < sizeof(bad_days) / sizeof(bad_days[0]); i++)
+        TEST_ASSERT(eval_parse_day(bad_days[i], &t) != 0, bad_days[i]);
 
     static const struct { const char *body, *why; } bad[] = {
         { HDR "[{\"name\":\"a\",\"text\":\"hi\",\"prompt_tokens\":2,\"tokens\":[1,2,12],"

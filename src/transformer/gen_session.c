@@ -60,6 +60,7 @@ static char *render_structured(GenSession *g, const char *tmpl, const char *bos,
     in.bos_token = bos;
     in.eos_token = eos;
     in.add_generation_prompt = 1;
+    in.now = g->gp->template_now;
     in.sanitize = neutralize_cb;
     in.sanitize_ud = g->tok;
     char err[256];
@@ -140,10 +141,11 @@ static int build_prompt(GenSession *g, const char *prompt) {
         char *formatted = n_safe < n_msg ? NULL
                         : gp->messages_json || gp->tools_json || gp->template_kwargs
                         ? render_structured(g, chat_tmpl, bos_str, eos_str)
-                        : chat_template_apply(chat_tmpl,
-                                              roles, contents, n_msg,
-                                              bos_str, eos_str,
-                                              /*add_generation_prompt=*/1);
+                        : chat_template_apply_at(chat_tmpl,
+                                                 roles, contents, n_msg,
+                                                 bos_str, eos_str,
+                                                 /*add_generation_prompt=*/1,
+                                                 gp->template_now);
         for (int i = 0; i < n_safe; i++) free(safe[i]);
         if (t_step) {
             tn_step_timing_add(TN_STEP_2_BOS_INJECTION,

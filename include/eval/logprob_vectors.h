@@ -63,6 +63,9 @@ typedef struct {
     int      ctx;              /* the reference's context size (0: not recorded); LongRoPE
                                   models pick their factors by it */
     char     model_sha[65];    /* hex SHA-256 of the model file's first 16 MiB ("": none) */
+    long long now;             /* "now": the day the reference's chat template rendered
+                                  (strftime_now), as Unix seconds of its 00:00 UTC; 0: not
+                                  recorded (davros renders today) */
     double   lim_mean_kl, lim_max_kl, lim_top1;   /* the fixture's pass limits */
     EvalCase *cases;
     int      n_cases;
@@ -71,6 +74,10 @@ typedef struct {
 /* Reads and checks a fixture. Returns 0, or -1 with the reason in err. */
 int  eval_vectors_load(const char *path, EvalVectors *ev, char *err, size_t err_size);
 void eval_vectors_free(EvalVectors *ev);
+
+/* Pure (unit-tested): "YYYY-MM-DD" (1970-01-02 to 9999-12-31) as the Unix
+ * seconds of its 00:00 UTC. Returns 0, or -1 for any other string. */
+int  eval_parse_day(const char *s, long long *out);
 
 /* One row's score: davros's logits against a reference row of k entries. */
 typedef struct {

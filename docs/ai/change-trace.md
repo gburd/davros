@@ -1,8 +1,26 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-05. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-06: eval fixtures render the reference's strftime_now day (wip/w8-cpuk6, ROADMAP 1.8, row 1-08)
+
+- What: a fixture's optional "now" (YYYY-MM-DD, UTC) is the day the reference's chat template
+  rendered; eval_vectors_load reads it (eval_parse_day), --eval-vectors passes it as
+  GenerationParams.template_now, which gen_session gives to both render paths
+  (ChatTemplateInput.now, chat_template_apply_at). A case whose prompt ids differ from the
+  fixture's is failed and not scored, with a line naming both ids. tools/eval_vectors.py runs
+  llama-server with TZ=UTC and writes "now". The Llama-3.2-1B, gpt-oss-20b, Granite 3.3 2B and
+  SmolLM3 fixtures got the days their tokens render (2026-11-29, 2026-11-29, 2026-12-03,
+  2026-12-03; decoded through /detokenize), re-recording nothing.
+- Why: check-eval's Llama-3.2-1B fixture failed from the day after it was recorded: token 19 of
+  its chat prompts is the day of "Today Date: 29 Nov 2026"; davros rendered the current day.
+- Tests: test_eval_vectors (the date parser and the loader's now), test_chat_template (now
+  reaches strftime_now in UTC), tests/e2e_eval_now.sh (the Llama-3.2-1B fixture passes as
+  recorded, fails on its chat prompts with now a day later, warns without now).
+- Not done: llama-server has no way to pin strftime_now's day, so eval_vectors.py records the
+  day it ran rather than choosing one.
 
 ### 2026-12-05: CPU attention at long contexts: prompt blocks by query count, grouped GQA decode (wip/w8-cpuk4, ROADMAP 1.9 / 3.2, row 1-07)
 
