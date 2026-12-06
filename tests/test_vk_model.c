@@ -376,17 +376,69 @@ static void part14_yarn(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *to
     M->config = saved;
 }
 
+/* Plain English prompts: the first is the test's prompt, and part 13 runs
+ * one sequence from each. */
+static const char *const prompt_texts[] = {
+    "The capital of France is Paris, and the capital of Italy is Rome.",
+    "Water boils at one hundred degrees Celsius at sea level.",
+    "She opened the window and listened to the rain on the roof.",
+    "To bake bread, mix flour, water, salt and yeast, then let it rise.",
+    "The first computers filled whole rooms and used vacuum tubes.",
+    "In the morning the market fills with farmers selling fruit.",
+    "A triangle has three sides, and its angles add up to 180 degrees.",
+    "He wrote a short letter to his brother, who lived far away.",
+};
+
+/* The first 8 tokens of text in the model's own tokenizer, with BOS first
+ * where the model adds one (as the CLI does).
+ * Ids written for one vocabulary are junk in another: SmolLM2's ids for
+ * this text decode on Gemma 3 to '<eos>', byte tokens and word pieces,
+ * an input so far off the model's distribution that the 8-bit KL checks
+ * read 0.37-0.63 nats where real text gives 1.6e-3. Returns 0, or -1 when
+ * the model's tokenizer does not load or gives fewer than 8 tokens. */
+static int prompt_tokens(LoadedModel *M, const char *text, int toks[8]) {
+    static Tokenizer T;
+    memset(&T, 0, sizeof(T));
+    int ids[64], n = 0;
+    if (tokenizer_load_from_gguf(&T, &M->gguf_hdr) == TN_OK) {
+        int bos = M->config.bos_token_id >= 0 ? M->config.bos_token_id : T.bos_token_id;
+        if (T.add_bos_token && bos >= 0) ids[n++] = bos;
+        int k = tokenizer_encode(&T, text, strlen(text), ids + n, 64 - n);
+        n = k < 0 ? 0 : n + k;
+    }
+    if (T.vocab) tokenizer_free(&T);
+    if (n < 8) return -1;
+    memcpy(toks, ids, 8 * sizeof(int));
+    return 0;
+}
+
+
 /* Part 13: the 8-bit KV cache (VK_KV_Q8, --kv-type i8 on the GPU) with f32
  * activations. An 8-bit cache moves logits by more than accumulation
  * order, so the reference is the CPU's own 8-bit cache (--kv-type i8: one
  * scale per head row, where the GPU has one per 32 elements): both read
  * every position quantized, the newest included, and both are scored
- * against the CPU's F32 cache on the same 40 tokens (the 8 prompt tokens,
- * then the F32 reference's greedy tokens). The GPU must be no further off
- * than the CPU's 8-bit path (mean KL divergence, 2x and 1e-4 of slack as
- * part 7), with each attention kernel, and agree with the F32 argmax as
- * often less 2. Then the prompt as one 8-row step (attn_rows.comp) on a
- * second slot: its last logits as slot 0's at position 7, as part 2. */
+ * against the CPU's F32 cache on the same KV8_SEQS sequences of KV8_POS
+ * tokens (the first 8 tokens of one of prompt_texts, then the F32
+ * reference's greedy tokens), each in a slot of its own on the GPU. With
+ * each attention kernel the GPU must be no further off than the CPU's 8-bit
+ * path: the median of the per-position KL divergences within 2x the CPU's
+ * plus 1e-4, and argmax agreement with the F32 reference over all
+ * sequences at least the CPU's less 5% of the positions. Not the mean: one
+ * position can decide the mean of a heavy-tailed KL. On 40 wikitext chunks of 512 (20,480
+ * positions, Qwen2.5-0.5B Q8_0, 2026-12-06, row 5-144) the GPU's mean KL is
+ * 0.73x the CPU's, yet one 40-position prompt read 2.1x, from its position
+ * 1 alone (0.34 nats against 0.013). Drawing sequences from those chunks
+ * (2000 draws), a mean over 1 sequence x 40 positions fails the 2x check
+ * falsely 7.7% of the time (13% with the two caches swapped); the median
+ * over 8 x 40 fails 0.0-0.1% of the time either way. Argmax agreement on
+ * 40 chunks x 40 positions is 86.06% for both caches, and "at least the
+ * CPU's less 2 in each of 8 sequences" fails falsely 70% of the time
+ * (86% swapped); the total less 16 of 320, 0.8% (0.3%).
+ * Then the first prompt as one 8-row step (attn_rows.comp) in another slot:
+ * its last logits as its one-row step's at position 7, as part 2. */
+#define KV8_SEQS 8
+#define KV8_POS 40
 /* Relative L2 between part 13's prompt step and its one-row steps. A K or
  * V element near a rounding boundary of its 8-bit code flips by a whole
  * code (1/127 of its block's largest) when the summation order differs,
@@ -395,8 +447,18 @@ static void part14_yarn(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *to
  * 3070 Ti (cooperative matrices: f16 activations at 8 rows). */
 #define KV8_STEP_L2 5e-2
 
+/* Median of v[0..n) (sorts v). */
+static int cmp_double(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+static double median(double *v, int n) {
+    qsort(v, (size_t)n, sizeof(double), cmp_double);
+    return n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+}
+
 static void part13_kv8(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *toks) {
-    enum { P = 40 };
+    enum { S = KV8_SEQS, P = KV8_POS };
     char err[256] = "";
     int V = M->config.vocab_size;
     const MoEConfig *mc = &M->moe_config;
@@ -413,73 +475,102 @@ static void part13_kv8(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *tok
         return;
     }
     float *ref = (float *)malloc((size_t)P * V * sizeof(float));
-    float *gl = (float *)malloc((size_t)8 * V * sizeof(float));
-    int seq[P];
+    float *gl = (float *)malloc((size_t)2 * V * sizeof(float));
+    static double kl_cpu[S * P], kl_gpu[2][S * P];
+    int agree_cpu[S] = { 0 }, agree_gpu[2][S] = { { 0 } }, has[2], ok = 1, t0[8];
     RunState s8;
     memset(&s8, 0, sizeof(s8));
     KVStrategyOptions o = { 0, 0.0f, KV_TYPE_I8, NULL };
     kv_strategy_set_options(&o);
     TernaryError se = run_state_alloc_model(&s8, &M->config, mc, 64);
     kv_strategy_set_options(NULL);
-    TEST_ASSERT(ref && gl && se == TN_OK && s8.kv_type == KV_TYPE_I8,
-                "the CPU's 8-bit KV reference state");
-    if (!ref || !gl || se != TN_OK) {
-        free(ref); free(gl);
-        if (se == TN_OK) run_state_free_model(&s8, &M->config, mc);
-        return;
-    }
-    double kl_cpu = 0;
-    int agree_cpu = 0;
-    M->state->current_pos = 0;
-    for (int p = 0; p < P; p++) {
-        seq[p] = p < 8 ? toks[p] : argmax(ref + (size_t)(p - 1) * V, V);
-        memcpy(ref + (size_t)p * V,
-               transformer_forward(seq[p], p, &M->config, cpu_weights(M), M->state, &M->moe_config,
-                                   tp),
-               (size_t)V * sizeof(float));
-        const float *c8 = transformer_forward(seq[p], p, &M->config, cpu_weights(M), &s8,
-                                              &M->moe_config, tp);
-        kl_cpu += kl_div(ref + (size_t)p * V, c8, V) / P;
-        agree_cpu += argmax(c8, V) == argmax(ref + (size_t)p * V, V);
-    }
-    run_state_free_model(&s8, &M->config, mc);
     unsetenv("DAVROS_VK_KV");
     VkModel *g = vk_model_create_range(vk, &M->config, &M->weights, &M->moe_config, 0,
-                                       M->config.n_layers, 2, 64, 8, VK_KV_Q8, err, sizeof(err));
+                                       M->config.n_layers, S + 1, 64, 8, VK_KV_Q8, err,
+                                       sizeof(err));
     setenv("DAVROS_VK_KV", "f32", 1);
+    TEST_ASSERT(ref && gl && se == TN_OK && s8.kv_type == KV_TYPE_I8,
+                "the CPU's 8-bit KV reference state");
     TEST_ASSERT(g != NULL && vk_model_kv_kind(g) == VK_KV_Q8, "upload the model (8-bit KV)");
-    for (int kind = 0; g && kind < 2; kind++) {
-        if (vk_model_set_attention(g, kind == 0 ? VK_ATTN_HEAD : VK_ATTN_GQA) != 0) continue;
-        double kl_gpu = 0;
-        int agree_gpu = 0;
+    if (!ref || !gl || se != TN_OK || !g) {
+        free(ref); free(gl);
+        if (se == TN_OK) run_state_free_model(&s8, &M->config, mc);
+        vk_model_free(g);
+        return;
+    }
+    has[0] = vk_model_set_attention(g, VK_ATTN_HEAD) == 0;
+    has[1] = vk_model_set_attention(g, VK_ATTN_GQA) == 0;   /* no kernel for groups above 8 */
+    for (int q = 0; q < S && ok; q++) {
+        /* Step 1: sequence q on the CPU from position 0: the F32 cache (the
+         * reference, whose greedy tokens continue the prompt) and the 8-bit
+         * cache. */
+        int seq[P];
+        if (prompt_tokens(M, prompt_texts[q], seq) != 0) memcpy(seq, toks, 8 * sizeof(int));
+        if (q == 0) memcpy(t0, seq, sizeof(t0));
+        M->state->current_pos = 0;
+        s8.current_pos = 0;
         for (int p = 0; p < P; p++) {
-            int slot = 0;
-            unsigned char want = 1;
-            TEST_ASSERT(vk_model_forward(g, &seq[p], &p, &slot, &want, 1, gl) == 0,
-                        "gpu step (8-bit KV)");
-            kl_gpu += kl_div(ref + (size_t)p * V, gl, V) / P;
-            agree_gpu += argmax(gl, V) == argmax(ref + (size_t)p * V, V);
-            if (p == 7 && kind == 0) memcpy(gl + (size_t)7 * V, gl, (size_t)V * sizeof(float));
+            float *r = ref + (size_t)p * V;
+            if (p >= 8) seq[p] = argmax(r - V, V);
+            memcpy(r, transformer_forward(seq[p], p, &M->config, cpu_weights(M), M->state,
+                                          &M->moe_config, tp),
+                   (size_t)V * sizeof(float));
+            const float *c8 = transformer_forward(seq[p], p, &M->config, cpu_weights(M), &s8,
+                                                  &M->moe_config, tp);
+            kl_cpu[q * P + p] = kl_div(r, c8, V);
+            agree_cpu[q] += argmax(c8, V) == argmax(r, V);
         }
-        printf("  8-bit KV cache, %s attention, %d steps vs F32 KV: GPU mean KL %.2e nats, "
-               "argmax %d/%d; CPU i8 KV %.2e, %d/%d\n", kind ? "GQA-grouped" : "per-head", P,
-               kl_gpu, agree_gpu, P, kl_cpu, agree_cpu, P);
-        TEST_ASSERT(kl_gpu <= 2 * kl_cpu + 1e-4,
-                    "8-bit KV: GPU within 2x the CPU i8 cache's KL divergence");
-        TEST_ASSERT(agree_gpu >= agree_cpu - 2,
+        /* Step 2: the same sequence on the GPU in slot q with each attention
+         * kernel, one row per step: a step of more rows may run the
+         * projections on other kernels (f16 activations on cooperative
+         * matrices past 4 rows), which is not what this part measures. */
+        for (int kind = 0; kind < 2 && ok; kind++) {
+            if (!has[kind]) continue;
+            vk_model_set_attention(g, kind == 0 ? VK_ATTN_HEAD : VK_ATTN_GQA);
+            for (int p = 0; p < P && ok; p++) {
+                unsigned char want = 1;
+                ok = vk_model_forward(g, &seq[p], &p, &q, &want, 1, gl) == 0;
+                const float *r = ref + (size_t)p * V;
+                kl_gpu[kind][q * P + p] = ok ? kl_div(r, gl, V) : 0;
+                agree_gpu[kind][q] += ok && argmax(gl, V) == argmax(r, V);
+                if (kind == 0 && q == 0 && p == 7) memcpy(gl + V, gl, (size_t)V * sizeof(float));
+            }
+        }
+    }
+    run_state_free_model(&s8, &M->config, mc);
+    TEST_ASSERT(ok, "gpu steps (8-bit KV)");
+    /* Step 3: the medians, and argmax agreement per sequence. */
+    double med_cpu = ok ? median(kl_cpu, S * P) : 0;
+    for (int kind = 0; kind < 2 && ok; kind++) {
+        if (!has[kind]) continue;
+        int tot_gpu = 0, tot_cpu = 0;
+        for (int q = 0; q < S; q++) {
+            tot_gpu += agree_gpu[kind][q];
+            tot_cpu += agree_cpu[q];
+        }
+        double med_gpu = median(kl_gpu[kind], S * P);
+        printf("  8-bit KV cache, %s attention, %d sequences x %d steps vs F32 KV: GPU median "
+               "KL %.2e nats, argmax %d/%d; CPU i8 KV %.2e, %d/%d\n",
+               kind ? "GQA-grouped" : "per-head", S, P, med_gpu, tot_gpu, S * P, med_cpu,
+               tot_cpu, S * P);
+        TEST_ASSERT(med_gpu <= 2 * med_cpu + 1e-4,
+                    "8-bit KV: GPU's median KL within 2x the CPU i8 cache's");
+        TEST_ASSERT(tot_gpu >= tot_cpu - S * P / 20,
                     "8-bit KV: GPU argmax agrees with F32 about as often as the CPU's");
     }
-    if (g) {
+    if (ok && has[0]) {
+        /* The first sequence's prompt (the test's) as one 8-row step in
+         * slot S, against its per-head one-row step at position 7. */
         int ps[8], sl[8];
         unsigned char wt[8];
-        for (int i = 0; i < 8; i++) { ps[i] = i; sl[i] = 1; wt[i] = i == 7; }
+        for (int i = 0; i < 8; i++) { ps[i] = i; sl[i] = S; wt[i] = i == 7; }
         vk_model_set_attention(g, VK_ATTN_HEAD);
-        TEST_ASSERT(vk_model_forward(g, toks, ps, sl, wt, 8, gl) == 0,
+        TEST_ASSERT(vk_model_forward(g, t0, ps, sl, wt, 8, gl) == 0,
                     "gpu 8-row prompt step (8-bit KV)");
-        double e = rel_l2(gl, gl + (size_t)7 * V, V);
+        double e = rel_l2(gl, gl + (size_t)V, V);
         printf("  8-bit KV cache, 8-row prompt step: relative L2 %.2e vs one-row steps "
                "(bound %.0e)\n", e, KV8_STEP_L2);
-        TEST_ASSERT(e < KV8_STEP_L2 && argmax(gl, V) == argmax(gl + (size_t)7 * V, V),
+        TEST_ASSERT(e < KV8_STEP_L2 && argmax(gl, V) == argmax(gl + (size_t)V, V),
                     "8-bit KV: a prompt step matches one-row steps");
     }
     free(ref); free(gl);
@@ -1067,6 +1158,7 @@ static void q8_0_conversion(void) {
     }
 }
 
+
 #endif
 
 #if defined(DAVROS_HAS_VULKAN)
@@ -1160,6 +1252,15 @@ int main(void) {
         loaded_model_free(&M); threadpool_destroy(tp); vk_close(vk);
         TEST_SUMMARY();
     }
+    int toks[8];
+    int tok_ok = prompt_tokens(&M, prompt_texts[0], toks) == 0;
+    TEST_ASSERT(tok_ok, "the model's tokenizer gives the 8 prompt tokens");
+    if (!tok_ok) {
+        cpu_weights_free(&M); loaded_model_free(&M); threadpool_destroy(tp); vk_close(vk);
+        TEST_SUMMARY();
+    }
+    printf("  prompt tokens: %d %d %d %d %d %d %d %d\n", toks[0], toks[1], toks[2], toks[3],
+           toks[4], toks[5], toks[6], toks[7]);
     int max_seq = 320, V = M.config.vocab_size;
     VkModel *gm = vk_model_create(vk, &M.config, &M.weights, &M.moe_config, 2, max_seq, 32, err, sizeof(err));
     TEST_ASSERT(gm != NULL, "upload the model");
@@ -1171,7 +1272,6 @@ int main(void) {
     printf("  device memory: %.1f MB\n", (double)vk_model_device_bytes(gm) / 1e6);
 
     /* 1. One row at a time, slot 0, positions 0..7: logits vs the CPU. */
-    static const int toks[8] = { 1, 504, 3458, 314, 260, 3575, 282, 4649 };
     float *gl = (float *)malloc((size_t)24 * V * sizeof(float));
     double worst = 0;
     int same_top = 1;
