@@ -179,6 +179,7 @@ typedef struct {
   RunStateBuf moe_gate, moe_up, moe_down;   /* [top_k][expert_hdim], [top_k][dim] */
   RunStateBuf moe_xb_q8k;    /* xb as Q8K blocks */
   RunStateBuf g4_ple;        /* Gemma 4: this token's per-layer embeddings (gemma4.h) */
+  RunStateBuf g3n_alt;       /* Gemma 3n: the rows' AltUp streams past the first (gemma3n.h) */
 } RunState;
 
 /* Row index of (layer, kv_head, physical position pos) in s's generic KV

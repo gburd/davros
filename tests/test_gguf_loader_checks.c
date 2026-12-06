@@ -39,6 +39,8 @@
 #include "backend/q8_0_r16.h"
 #include "memory/mapped_file.h"
 #include "engine/placement.h"
+#include "transformer/gemma3n.h"
+#include "quant/fit_measure.h"
 #include <math.h>
 #include "test_harness.h"
 
@@ -431,7 +433,7 @@ static void test_supported_archs_load(void) {
 }
 
 static void test_unknown_arch_refused(void) {
-    const char *archs[] = { "foo", "gemma3n", "phi4mm", "starcoder" };
+    const char *archs[] = { "foo", "gemma3x", "phi4mm", "starcoder" };
     for (size_t i = 0; i < sizeof(archs) / sizeof(archs[0]); i++) {
         GGUFHeader *h = build_llama(archs[i], 0);
         Config cfg;
@@ -441,14 +443,6 @@ static void test_unknown_arch_refused(void) {
         free_bufs();
         free(h);
     }
-    /* Gemma 3n's reason names what is missing (row 5-104). */
-    GGUFHeader *h = build_llama("gemma3n", 0);
-    Loaded L;
-    char why[512];
-    TernaryError e = load_capture(h, &L, why, sizeof(why));
-    TEST_ASSERT(e == TN_ERR_UNSUPPORTED && strstr(why, "AltUp") && strstr(why, "LAuReL"),
-                "gemma3n refused with its missing pieces named");
-    unload(&L, h);
 }
 
 /* A model wider than the single-row paths' 16384-input stack buffers
@@ -5280,6 +5274,19 @@ static void test_gemma_matches_reference(void) {
  * 1 KV head, window GWIN, final soft-cap 0.5. */
 enum { G4L = 4, G4S = 4, G4G = 8, G4F0 = 8, G4F1 = 16, G4P = 2 };
 
+static void meta_arch_f32_array(GGUFHeader *h, const char *suffix, const float *v, int n) {
+    float *buf = (float *)malloc((size_t)n * sizeof(float));
+    memcpy(buf, v, (size_t)n * sizeof(float));
+    g_bufs[g_nbufs++] = buf;
+    GGUFMeta *m = &h->meta[h->n_meta++];
+    memset(m, 0, sizeof(*m));
+    snprintf(m->key, sizeof(m->key), "%s.%s", h->arch, suffix);
+    m->val_type = GGUF_VAL_ARRAY;
+    m->val.array.elem_type = GGUF_VAL_FLOAT32;
+    m->val.array.count = (uint64_t)n;
+    m->val.array.data = buf;
+}
+
 static void meta_arch_bool_array(GGUFHeader *h, const char *suffix, const uint8_t *v, int n) {
     uint8_t *buf = (uint8_t *)malloc((size_t)n);
     memcpy(buf, v, (size_t)n);
@@ -5293,8 +5300,15 @@ static void meta_arch_bool_array(GGUFHeader *h, const char *suffix, const uint8_
     m->val.array.data = buf;
 }
 
+/* The Gemma 3n layout (gemma3n.h): G3NA AltUp streams, LAuReL of rank
+ * G3NR, the gaussian top-k on layers 0 and 2, one head width (G4G) on
+ * every layer, no rope_freqs and no layer_output_scale. */
+enum { G3NA = 4, G3NR = 2 };
+static int g_g3n;
+static int g3n_sparse(int l) { return l % 2 == 0; }
+
 static int g4_swa(int l) { return l % 2 == 0; }
-static int g4_hd(int l) { return g4_swa(l) ? G4S : G4G; }
+static int g4_hd(int l) { return g4_swa(l) && !g_g3n ? G4S : G4G; }
 static int g4_ff(int l) { return l < 2 ? G4F0 : G4F1; }
 /* The 31B layout: head_count_kv per layer, H on the sliding layers and 1 on
  * the global ones, which have no attn_v (V is K's projection). */
@@ -5308,7 +5322,7 @@ static int g_g4_moe;
 static GGUFHeader *build_gemma4(void) {
     GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
     h->version = 3;
-    snprintf(h->arch, sizeof(h->arch), "gemma4");
+    snprintf(h->arch, sizeof(h->arch), g_g3n ? "gemma3n" : "gemma4");
     static const uint8_t pat[G4L] = { 1, 0, 1, 0 };
     static const int32_t ff[G4L] = { G4F0, G4F0, G4F1, G4F1 };
     meta_arch_u32(h, "embedding_length", D);
@@ -5320,17 +5334,29 @@ static GGUFHeader *build_gemma4(void) {
     meta_arch_i32_array(h, "feed_forward_length", ff, G4L);
     meta_arch_u32(h, "attention.key_length", G4G);
     meta_arch_u32(h, "attention.value_length", G4G);
-    meta_arch_u32(h, "attention.key_length_swa", G4S);
-    meta_arch_u32(h, "attention.value_length_swa", G4S);
-    meta_arch_u32(h, "rope.dimension_count", G4G);
-    meta_arch_u32(h, "rope.dimension_count_swa", G4S);
+    if (!g_g3n) {
+        meta_arch_u32(h, "attention.key_length_swa", G4S);
+        meta_arch_u32(h, "attention.value_length_swa", G4S);
+        meta_arch_u32(h, "rope.dimension_count", G4G);
+        meta_arch_u32(h, "rope.dimension_count_swa", G4S);
+    }
     meta_arch_u32(h, "attention.sliding_window", GWIN);
     meta_arch_bool_array(h, "attention.sliding_window_pattern", pat, G4L);
-    meta_arch_u32(h, "attention.shared_kv_layers", 2);
+    if (g_g3n) {
+        /* As the real E2B file: shared_kv_layers an F32, a -inf where a
+         * layer has no sparsity. */
+        static const float sp[G4L] = { 1.6448535f, -INFINITY, 1.6448535f, -INFINITY };
+        meta_f32(h, "attention.shared_kv_layers", 2.0f);
+        meta_arch_u32(h, "altup.num_inputs", G3NA);
+        meta_arch_u32(h, "altup.active_idx", 0);
+        meta_arch_f32_array(h, "activation_sparsity_scale", sp, G4L);
+    } else {
+        meta_arch_u32(h, "attention.shared_kv_layers", 2);
+    }
     meta_arch_u32(h, "embedding_length_per_layer_input", G4P);
     meta_f32(h, "rope.freq_base", 1000000.0f);
     meta_f32(h, "rope.freq_base_swa", 10000.0f);
-    meta_f32(h, "final_logit_softcapping", 0.5f);
+    if (!g_g3n) meta_f32(h, "final_logit_softcapping", 0.5f);   /* Gemma 3n: the default, 30 */
     if (g_g4_moe) {
         meta_arch_u32(h, "expert_count", G4NE);
         meta_arch_u32(h, "expert_used_count", G4K);
@@ -5338,7 +5364,11 @@ static GGUFHeader *build_gemma4(void) {
     }
     tensor_f32(h, "token_embd.weight", D, V);
     tensor_f32(h, "output_norm.weight", D, 0);
-    tensor_f32(h, "rope_freqs.weight", G4G / 2, 0);
+    if (!g_g3n) tensor_f32(h, "rope_freqs.weight", G4G / 2, 0);
+    if (g_g3n) {
+        tensor_f32_3d(h, "altup_proj.weight", D, D, G3NA - 1);
+        tensor_f32_3d(h, "altup_unembd_proj.weight", D, D, G3NA - 1);
+    }
     tensor_f32(h, "per_layer_token_embd.weight", G4L * G4P, V);
     tensor_f32(h, "per_layer_model_proj.weight", D, G4L * G4P);
     tensor_f32(h, "per_layer_proj_norm.weight", G4P, 0);
@@ -5374,7 +5404,18 @@ static GGUFHeader *build_gemma4(void) {
         GT("inp_gate.weight", D, G4P);
         GT("proj.weight", G4P, D);
         GT("post_norm.weight", D, 0);
-        GT("layer_output_scale.weight", 1, 0);
+        if (g_g3n) {
+            GT("altup_router.weight", D, G3NA);
+            GT("altup_router_norm.weight", D, 0);
+            GT("altup_predict_coef.weight", G3NA, G3NA * G3NA);
+            GT("altup_correct_coef.weight", G3NA, G3NA);
+            GT("altup_correct_scale.weight", D, 0);
+            GT("laurel_l.weight", D, G3NR);
+            GT("laurel_r.weight", G3NR, D);
+            GT("laurel_post_norm.weight", D, 0);
+        } else {
+            GT("layer_output_scale.weight", 1, 0);
+        }
 #undef GT
     }
     for (uint64_t i = 0; i < h->n_tensors; i++) {
@@ -5386,6 +5427,7 @@ static GGUFHeader *build_gemma4(void) {
             d[k] = (norm ? 1.0f : 0.0f) + 0.3f * sinf(0.7f * (float)k + 1.3f * (float)i);
         if (strstr(ts->name, "layer_output_scale")) d[0] = 0.5f + 0.1f * (float)i / 64.0f;
     }
+    if (g_g3n) return h;
     /* Proportional RoPE: the global layers' last pair does not rotate. */
     float *rf = (float *)find_mut(h, "rope_freqs.weight")->data;
     for (int i = 0; i < G4G / 2; i++) rf[i] = i == G4G / 2 - 1 ? 1e30f : 1.0f;
@@ -5457,12 +5499,47 @@ static void ref_g4_experts(float *acc, const float *x, GGUFHeader *h, int l) {
  * x += RMSNorm(proj(GELU(inp_gate x) * ple_l)) * post_norm, x *= scale;
  * output norm, tied head, final soft-cap. Logits of the last of n_pos
  * tokens 1, 2, ... */
+/* v *= target / max(rms(v), sqrt(1e-5)) over D values (gemma3n.c). */
+static float ref_rms(const float *v) {
+    float ss = 0.0f;
+    for (int i = 0; i < D; i++) ss += v[i] * v[i];
+    return sqrtf(ss / (float)D);
+}
+static void ref_rescale(float *v, float target) {
+    const float r = fmaxf(ref_rms(v), sqrtf(1e-5f));
+    for (int i = 0; i < D; i++) v[i] *= target / r;
+}
+
+/* Gemma 3n's router modalities on x: tanh(router rmsnorm(x) / D). */
+static void ref_g3n_router(float *m, const float *x, GGUFHeader *h, int l) {
+    float t[DMAX];
+    char n[64];
+    snprintf(n, sizeof(n), "blk.%d.altup_router_norm.weight", l);
+    ref_rmsnorm(t, x, tdata(h, n), D);
+    for (int i = 0; i < D; i++) t[i] /= (float)D;
+    snprintf(n, sizeof(n), "blk.%d.altup_router.weight", l);
+    ref_matvec(m, t, tdata(h, n), D, G3NA);
+    for (int i = 0; i < G3NA; i++) m[i] = tanhf(m[i]);
+}
+
+/* The gaussian top-k on n gate values: max(0, g - (mean + k * std)). */
+static void ref_g3n_sparsify(float *g, int n, float k) {
+    float mean = 0.0f, var = 0.0f;
+    for (int i = 0; i < n; i++) mean += g[i];
+    mean /= (float)n;
+    for (int i = 0; i < n; i++) var += (g[i] - mean) * (g[i] - mean);
+    const float cut = mean + k * sqrtf(var / (float)n);
+    for (int i = 0; i < n; i++) g[i] = g[i] > cut ? g[i] - cut : 0.0f;
+}
+
 static void ref_gemma4(GGUFHeader *h, int n_pos, float *logits) {
     enum { MAXP = 8 };
     static float kc[G4L][MAXP][H * G4G], vc[G4L][MAXP][H * G4G];
     float x[DMAX], xb[DMAX], q[H * G4G], o[H * G4G], fa[G4F1], fb[G4F1], tmp[DMAX];
     float ple[G4L * G4P], pj[G4L * G4P], gate[G4P];
-    const float *rf = tdata(h, "rope_freqs.weight");
+    /* Gemma 3n: the streams (s[0] is x while a layer runs), predictions. */
+    float s[G3NA][DMAX], pred[G3NA][DMAX], lau[DMAX], low[G3NR], mod[G3NA];
+    const float *rf = g_g3n ? NULL : tdata(h, "rope_freqs.weight");
     char n[64];
 #define TD(suffix) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tdata(h, n))
     for (int pos = 0; pos < n_pos; pos++) {
@@ -5478,9 +5555,34 @@ static void ref_gemma4(GGUFHeader *h, int n_pos, float *logits) {
         for (int i = 0; i < G4L * G4P; i++)
             ple[i] = (tdata(h, "per_layer_token_embd.weight")[tok * G4L * G4P + i] *
                       sqrtf((float)G4P) + pj[i]) / sqrtf(2.0f);
+        for (int j = 1; g_g3n && j < G3NA; j++) {
+            ref_matvec(s[j], x, tdata(h, "altup_proj.weight") + (size_t)(j - 1) * D * D, D, D);
+            ref_rescale(s[j], ref_rms(x));
+        }
         for (int l = 0; l < G4L; l++) {
             const int swa = g4_swa(l), hd = g4_hd(l), src = l < 2 ? l : l - 2;
+            if (g_g3n) {
+                /* AltUp predict: pred_j = s_j + sum_i C[j][i] s_i. */
+                float coef[G3NA * G3NA];
+                memcpy(s[0], x, sizeof(float) * (size_t)D);
+                ref_g3n_router(mod, x, h, l);
+                ref_matvec(coef, mod, TD("altup_predict_coef.weight"), G3NA, G3NA * G3NA);
+                for (int j = 0; j < G3NA; j++)
+                    for (int d = 0; d < D; d++) {
+                        float acc = s[j][d];
+                        for (int i = 0; i < G3NA; i++) acc += coef[j * G3NA + i] * s[i][d];
+                        pred[j][d] = acc;
+                    }
+                memcpy(x, pred[0], sizeof(float) * (size_t)D);
+            }
             ref_rmsnorm(xb, x, TD("attn_norm.weight"), D);
+            if (g_g3n) {
+                /* LAuReL on the attention's normed input. */
+                ref_matvec(low, xb, TD("laurel_l.weight"), D, G3NR);
+                ref_matvec(lau, low, TD("laurel_r.weight"), G3NR, D);
+                ref_rmsnorm(lau, lau, TD("laurel_post_norm.weight"), D);
+                for (int i = 0; i < D; i++) lau[i] += xb[i];
+            }
             ref_matvec(q, xb, TD("attn_q.weight"), D, H * hd);
             for (int hh = 0; hh < H; hh++) {
                 ref_rmsnorm(q + hh * hd, q + hh * hd, TD("attn_q_norm.weight"), hd);
@@ -5522,10 +5624,12 @@ static void ref_gemma4(GGUFHeader *h, int n_pos, float *logits) {
             ref_matvec(tmp, o, TD("attn_output.weight"), H * hd, D);
             ref_rmsnorm(tmp, tmp, TD("post_attention_norm.weight"), D);
             for (int i = 0; i < D; i++) x[i] += tmp[i];
+            for (int i = 0; g_g3n && i < D; i++) x[i] = (x[i] + lau[i]) / sqrtf(2.0f);
             const int ffw = g4_ff(l);
             ref_rmsnorm(xb, x, TD("ffn_norm.weight"), D);
             ref_matvec(fa, xb, TD("ffn_gate.weight"), D, ffw);
             ref_matvec(fb, xb, TD("ffn_up.weight"), D, ffw);
+            if (g_g3n && g3n_sparse(l)) ref_g3n_sparsify(fa, ffw, 1.6448535f);
             for (int i = 0; i < ffw; i++) fa[i] = ref_gelu(fa[i]) * fb[i];
             ref_matvec(tmp, fa, TD("ffn_down.weight"), ffw, D);
             if (g_g4_moe) {
@@ -5534,6 +5638,24 @@ static void ref_gemma4(GGUFHeader *h, int n_pos, float *logits) {
             }
             ref_rmsnorm(tmp, tmp, TD("post_ffw_norm.weight"), D);
             for (int i = 0; i < D; i++) x[i] += tmp[i];
+            if (g_g3n) {
+                /* AltUp correct, then the per-layer embedding into s[1..]. */
+                float cc[G3NA];
+                ref_g3n_router(mod, x, h, l);
+                ref_matvec(cc, mod, TD("altup_correct_coef.weight"), G3NA, G3NA);
+                for (int j = 0; j < G3NA; j++)
+                    for (int d = 0; d < D; d++)
+                        s[j][d] = pred[j][d] + (cc[j] + 1.0f) * (x[d] - pred[0][d]);
+                for (int i = 0; i < D; i++) tmp[i] = s[0][i] * TD("altup_correct_scale.weight")[i];
+                ref_matvec(gate, tmp, TD("inp_gate.weight"), D, G4P);
+                for (int i = 0; i < G4P; i++) gate[i] = ref_gelu(gate[i]) * ple[l * G4P + i];
+                ref_matvec(tmp, gate, TD("proj.weight"), G4P, D);
+                ref_rmsnorm(tmp, tmp, TD("post_norm.weight"), D);
+                for (int j = 1; j < G3NA; j++)
+                    for (int i = 0; i < D; i++) s[j][i] += tmp[i];
+                memcpy(x, s[0], sizeof(float) * (size_t)D);
+                continue;
+            }
             ref_matvec(gate, x, TD("inp_gate.weight"), D, G4P);
             for (int i = 0; i < G4P; i++) gate[i] = ref_gelu(gate[i]) * ple[l * G4P + i];
             ref_matvec(tmp, gate, TD("proj.weight"), G4P, D);
@@ -5543,12 +5665,20 @@ static void ref_gemma4(GGUFHeader *h, int n_pos, float *logits) {
         }
     }
 #undef TD
+    /* Gemma 3n: the mean of stream 0 and the unembedded others. */
+    for (int j = 1; g_g3n && j < G3NA; j++) {
+        ref_matvec(tmp, s[j], tdata(h, "altup_unembd_proj.weight") + (size_t)(j - 1) * D * D, D, D);
+        ref_rescale(tmp, ref_rms(s[0]));
+        for (int i = 0; i < D; i++) x[i] += tmp[i];
+    }
+    for (int i = 0; g_g3n && i < D; i++) x[i] /= (float)G3NA;
     ref_rmsnorm(xb, x, tdata(h, "output_norm.weight"), D);
     for (int v = 0; v < V; v++) {
         float acc = 0.0f;
         const float *er = tdata(h, "token_embd.weight") + v * D;
         for (int i = 0; i < D; i++) acc += bf16_round(er[i]) * xb[i];
-        logits[v] = 0.5f * tanhf(acc / 0.5f);
+        const float cap = g_g3n ? 30.0f : 0.5f;
+        logits[v] = cap * tanhf(acc / cap);
     }
 }
 
@@ -5566,9 +5696,21 @@ static void gemma4_check(void) {
     if (le != TN_OK) { unload(&L, h); return; }
     TEST_ASSERT(L.cfg.kv_layers == 2 && config_kv_source(&L.cfg, 2) == 0 &&
                 config_kv_source(&L.cfg, 3) == 1 && L.mc.attn_head_dim == G4G &&
-                L.mc.attn_head_dim_swa == G4S && L.w.ffn_dim && L.w.ffn_dim[3] == G4F1 &&
+                L.mc.attn_head_dim_swa == (g_g3n ? 0 : G4S) && L.w.ffn_dim &&
+                L.w.ffn_dim[3] == G4F1 &&
                 L.cfg.hidden_dim == G4F1 && L.cfg.ple_dim == G4P && L.cfg.v_norm,
                 "gemma4: shared KV sources, head widths, FFN widths, per-layer embeddings");
+    TEST_ASSERT(!g_g3n || (L.cfg.altup_n == G3NA && L.w.g3n && L.w.g3n->laurel_rank == G3NR &&
+                           L.w.ffn_sparsity && L.w.ffn_sparsity[0] > 1.6f &&
+                           isinf(L.w.ffn_sparsity[1])),
+                "gemma3n: AltUp streams, LAuReL rank, sparsity on layers 0 and 2 only");
+    TEST_ASSERT(L.cfg.final_softcap == (g_g3n ? 30.0f : 0.5f),
+                "gemma4: final_logit_softcapping read; Gemma 3n's default 30 without the key");
+    /* --fit-measure reruns a layer range, which Gemma 4's MoE FFN and Gemma
+     * 3n's AltUp streams do not take. */
+    TEST_ASSERT(fit_measure_supported(&(FitMeasureSource){ .w = &L.w, .mc = &L.mc }) ==
+                    (!g_g3n && !g_g4_moe),
+                "gemma4: --fit-measure takes the dense layouts, not MoE or Gemma 3n");
     TEST_ASSERT(g_g4_kv ? L.cfg.n_kv_heads == H && L.cfg.kv_heads_global == KVH &&
                               config_layer_kv_heads(&L.cfg, 1) == KVH && !L.w.wv[1] && L.w.wv[0]
                         : L.cfg.n_kv_heads == KVH && L.cfg.kv_heads_global == 0 && L.w.wv[1],
@@ -5600,6 +5742,18 @@ static void gemma4_check(void) {
         RunState *st[5] = { &s, &s, &s, &s, &s };
         unsigned char want[5] = { 0, 0, 0, 0, 1 };
         float lg[V];
+        /* Gemma 3n's AltUp streams run only over every layer in one call:
+         * the single-sequence batch and a part of the layers refuse it. */
+        if (g_g3n) {
+            float lgb[5 * V];
+            TEST_ASSERT(transformer_forward_batch(toks, 0, NP, &L.cfg, &L.w, &s, &sb, &L.mc,
+                                                  NULL, lgb) == TN_ERR_UNSUPPORTED,
+                        "gemma3n: transformer_forward_batch refuses the AltUp streams");
+            TEST_ASSERT(transformer_forward_layers(toks, NULL, pos, st, NP, 0, 1, 0, want,
+                                                   &L.cfg, &L.w, &sb, &L.mc, NULL,
+                                                   NULL) == TN_ERR_UNSUPPORTED,
+                        "gemma3n: layer 0 alone refuses the AltUp streams");
+        }
         if (transformer_forward_multi_ex(toks, pos, st, NP, want, &L.cfg, &L.w, &sb, &L.mc, NULL,
                                          lg) == TN_OK) {
             d2 = 0.0f;
@@ -5646,6 +5800,15 @@ static void test_gemma4_matches_reference(void) {
 
 /* Gemma 4 31B's layout on the same fixture: 2 KV heads on the sliding
  * layers, 1 on the global ones, which take V from K's projection. */
+/* Gemma 3n's layout on the same fixture (row 5-104): 4 AltUp streams
+ * around each layer, LAuReL of rank 2, the gaussian top-k on layers 0 and
+ * 2, shared_kv_layers written as an F32 as the converter does. */
+static void test_gemma3n_matches_reference(void) {
+    g_g3n = 1;
+    gemma4_check();
+    g_g3n = 0;
+}
+
 static void test_gemma4_kv_heads_per_layer(void) {
     g_g4_kv = 1;
     gemma4_check();
@@ -7573,6 +7736,7 @@ int main(void) {
     RUN_TEST(test_gemma4_matches_reference);
     RUN_TEST(test_gemma4_kv_heads_per_layer);
     RUN_TEST(test_gemma4_moe_matches_reference);
+    RUN_TEST(test_gemma3n_matches_reference);
     RUN_TEST(test_gemma4_variants_refused);
     RUN_TEST(test_attention_sinks_per_head);
     RUN_TEST(test_phi3_matches_reference);

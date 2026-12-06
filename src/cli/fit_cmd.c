@@ -900,7 +900,8 @@ int fit_measure_mode(CliArgs *a, ThreadPool *tp) {
     src.n_ctx = n_ctx;
     if (!fit_measure_supported(&src)) {
         fprintf(stderr, "Error: --fit-measure runs on the batched CPU forward of dense and GQA "
-                        "MoE models only\n");
+                        "MoE models only%s\n",
+                lm.weights.g3n ? ", and not over Gemma 3n's AltUp streams" : "");
         goto done;
     }
     if (measure_fits(&src) != 0) goto done;

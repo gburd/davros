@@ -11,6 +11,7 @@
 #include "transformer/rwkv7.h"
 #include "memory/thread_buf.h"
 #include "transformer/gemma4.h"
+#include "transformer/gemma3n.h"
 #include "distributed/dist_plan.h"
 #include "core/moe_config.h"
 #include "core/debug.h"
@@ -138,6 +139,13 @@ float *transformer_forward(int token, int pos, const Config *cfg,
       const int tok = token >= 0 ? token : 0;
       if (!ple || gemma4_ple_rows(ple, &tok, s->x, 1, cfg, w->g4, tp) != TN_OK) return NULL;
     }
+    /* Gemma 3n: this token's AltUp streams past the first. */
+    float *alt = NULL;
+    if (w->g3n) {
+      alt = (float *)run_state_scratch(&s->g3n_alt, (size_t)(cfg->altup_n - 1) * (size_t)dim *
+                                                    sizeof(float));
+      if (!alt || gemma3n_streams_begin(alt, s->x, 1, cfg, w, tp) != TN_OK) return NULL;
+    }
 
     /* Step 2: Run through all transformer layers */
     DistPlan *dist = dist_plan_active();
@@ -172,10 +180,15 @@ float *transformer_forward(int token, int pos, const Config *cfg,
         if (l == 0) run_state_kv_prefetch_layer(s, cfg, 0, pos + 1);
         run_state_kv_prefetch_layer(s, cfg, l + 1, pos + 1);
       }
-      attention_forward(s, w, cfg, mc, l, pos, tp);
-      if (g_profile_enabled) lb = prof_now();
-      if (ffn_forward(s, w, cfg, mc, l, tp) != TN_OK) return NULL;
-      if (w->g4 && gemma4_layer_tail(s->x, ple, 1, l, cfg, w->g4, tp) != TN_OK) return NULL;
+      if (w->g3n) {
+        if (gemma3n_layer(s, alt, ple, l, pos, cfg, w, mc, tp) != TN_OK) return NULL;
+        if (g_profile_enabled) lb = prof_now();
+      } else {
+        attention_forward(s, w, cfg, mc, l, pos, tp);
+        if (g_profile_enabled) lb = prof_now();
+        if (ffn_forward(s, w, cfg, mc, l, tp) != TN_OK) return NULL;
+        if (w->g4 && gemma4_layer_tail(s->x, ple, 1, l, cfg, w->g4, tp) != TN_OK) return NULL;
+      }
       }
       steer_apply(&s->steer, l, s->x, 1);
       if (g_profile_enabled) { int64_t lc = prof_now(); g_prof_attn_only_ns += (lb - la); g_prof_ffn_only_ns += (lc - lb); }
@@ -188,6 +201,7 @@ float *transformer_forward(int token, int pos, const Config *cfg,
     }
 
   if (g_profile_enabled) t2 = prof_now();
+    if (w->g3n && gemma3n_streams_end(s->x, alt, 1, cfg, w, tp) != TN_OK) return NULL;
 
     /* Step 3: Final RMSNorm */
     if (w->rms_final_weight) {
@@ -424,6 +438,8 @@ TernaryError transformer_forward_batch(const int *tokens, int pos, int n_tokens,
   if (moe_is_recurrent(mc) || dist_plan_active()) {
     return TN_ERR_UNSUPPORTED;
   }
+  /* Gemma 3n's AltUp streams run in transformer_forward_layers only. */
+  if (w->g3n) return TN_ERR_UNSUPPORTED;
 
   int dim = cfg->dim;
   /* One sequence: every row runs its adapter. */
@@ -572,11 +588,24 @@ TernaryError transformer_forward_layers(const int *tokens, const float *x_in,
     TernaryError pe = gemma4_ple_rows(ple, tokens, sb->x, n_tokens, cfg, w->g4, tp);
     if (pe != TN_OK) return pe;
   }
+  /* Gemma 3n: the AltUp streams live only within one call, so it runs
+   * every layer or none (the head alone). */
+  float *alt = NULL;
+  if (w->g3n && l1 > l0) {
+    if (l0 != 0 || l1 != cfg->n_layers) return TN_ERR_UNSUPPORTED;
+    alt = (float *)run_state_scratch(&states[0]->g3n_alt, (size_t)n_tokens *
+                                     (size_t)(cfg->altup_n - 1) * (size_t)dim * sizeof(float));
+    if (!alt) return TN_ERR_OOM;
+    TernaryError ae = gemma3n_streams_begin(alt, sb->x, n_tokens, cfg, w, tp);
+    if (ae != TN_OK) return ae;
+  }
   for (int l = l0; l < l1; l++) {
     if (sb->abort && atomic_load(sb->abort)) return TN_ERR_INVALID_ARGS;
     TernaryError err = TN_OK;
     if (mc && mc->is_ssm) {
       err = mamba_block_forward_rows(sb, states, pos_arr, n_tokens, w->mamba, cfg, l, tp);
+    } else if (w->g3n) {
+      err = gemma3n_layer_rows(states, pos_arr, sb, alt, ple, n_tokens, l, cfg, w, mc, tp);
     } else {
       err = attention_forward_multi(states, pos_arr, sb, w, cfg, mc, l, n_tokens, tp);
       if (err == TN_OK) err = ffn_forward_batch(states[0], sb, w, cfg, mc, l, n_tokens, tp);
@@ -586,6 +615,10 @@ TernaryError transformer_forward_layers(const int *tokens, const float *x_in,
     /* Each row has its own sequence's steering (rows of one sequence are
      * adjacent, but nothing here relies on it). */
     for (int k = 0; k < n_tokens; k++) steer_apply(&states[k]->steer, l, sb->x + (size_t)k * dim, 1);
+  }
+  if (alt) {
+    TernaryError ae = gemma3n_streams_end(sb->x, alt, n_tokens, cfg, w, tp);
+    if (ae != TN_OK) return ae;
   }
   if (!head) return TN_OK;
   /* Embedding and rerank rows: their final-norm hidden state, as the head

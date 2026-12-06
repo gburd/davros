@@ -426,6 +426,7 @@ set(TRANSFORMER_SOURCES
     src/transformer/ffn.c
     src/transformer/forward.c
     src/transformer/gemma4.c
+    src/transformer/gemma3n.c
     src/transformer/steering.c
     src/transformer/generate.c
     src/transformer/gen_session.c

@@ -487,6 +487,10 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
     if (cfg->v_norm) return "a V norm (Gemma 4) is not on the GPU path yet";
     if (cfg->ple_dim > 0 || w->g4)
         return "per-layer embeddings and output scales (Gemma 4) are not on the GPU path yet";
+    if (w->g3n || cfg->altup_n > 0)
+        return "AltUp streams and LAuReL (Gemma 3n) are not on the GPU path yet";
+    if (w->ffn_sparsity)
+        return "the FFN's activation sparsity (Gemma 3n) is not on the GPU path yet";
     if (w->ffn_dim || (mc && mc->attn_head_dim_swa > 0))
         return "per-layer head and FFN widths (Gemma 4) are not on the GPU path yet";
     if (cfg->kv_heads_global > 0)

@@ -35,6 +35,19 @@ static void ffn_activate(float *x, int n, int act_type) {
     }
 }
 
+/* Gemma 3n's gaussian top-k (activation_sparsity_scale), in place over
+ * the n gate values of one row before the activation: x = max(0, x -
+ * (mean + k * std)), the standard deviation over the n values (unbiased
+ * = False, as transformers' Gemma3nTextMLP; llama.cpp divides by n - 1). */
+static void ffn_sparsify(float *x, int n, float k) {
+    double sum = 0.0, sq = 0.0;
+    for (int i = 0; i < n; i++) sum += x[i];
+    const double mean = sum / n;
+    for (int i = 0; i < n; i++) sq += (x[i] - mean) * (x[i] - mean);
+    const float cut = (float)(mean + (double)k * sqrt(sq / n));
+    for (int i = 0; i < n; i++) x[i] = x[i] > cut ? x[i] - cut : 0.0f;
+}
+
 /* ffn_activate then hb *= hb2 (no product without a gate: hb2 NULL) over
  * rows [start, end) of hidden_dim each, one call per row: a SIMD activation
  * finishes a call with a scalar tail (silu_avx512 with expf), so a call
@@ -44,6 +57,7 @@ typedef struct {
     float       *hb;
     const float *hb2;
     int          hidden_dim, act_type;
+    float        sparsity;   /* ffn_sparsify's k; -INFINITY for none */
 } FfnActArgs;
 
 static void ffn_act_rows_task(void *arg, int thread_id, int start, int end) {
@@ -52,6 +66,7 @@ static void ffn_act_rows_task(void *arg, int thread_id, int start, int end) {
     (void)thread_id;
     for (int k = start; k < end; k++) {
         float *h = a->hb + (size_t)k * hd;
+        if (a->sparsity > -INFINITY) ffn_sparsify(h, hd, a->sparsity);
         ffn_activate(h, hd, a->act_type);
         if (a->hb2) tn_vec_mul(h, h, a->hb2 + (size_t)k * hd, hd);
     }
@@ -159,6 +174,8 @@ TernaryError ffn_forward(RunState *s, const TransformerWeights *w,
     }
 
     /* Apply activation to Gate */
+    if (w->ffn_sparsity && w->ffn_sparsity[layer] > -INFINITY)
+        ffn_sparsify(s->hb, hidden_dim, w->ffn_sparsity[layer]);
     ffn_activate(s->hb, hidden_dim, cfg->act_type);
     /* Step 14: gate projection after SiLU activation */
     DBG_DUMP(layer, "dense_gate_act", s->hb, hidden_dim);
@@ -271,7 +288,8 @@ TernaryError ffn_forward_batch(RunState *s, SpecBatchScratch *sb,
      * do not depend on the row count or the split over the pool. A decode
      * step's few rows stay on this thread (a dispatch costs more than
      * they do). */
-    FfnActArgs aa = { sb->hb, gated ? sb->hb2 : NULL, hidden_dim, cfg->act_type };
+    FfnActArgs aa = { sb->hb, gated ? sb->hb2 : NULL, hidden_dim, cfg->act_type,
+                      w->ffn_sparsity ? w->ffn_sparsity[layer] : -INFINITY };
     if (n_tokens >= 8) threadpool_dispatch_chunked(tp, ffn_act_rows_task, &aa, n_tokens, 0);
     else ffn_act_rows_task(&aa, 0, 0, n_tokens);
 

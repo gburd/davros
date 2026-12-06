@@ -375,6 +375,63 @@ static void test_ffn_forward_basic(void) {
   free_synthetic_weights(&w, &cfg);
 }
 
+/* Gemma 3n's gaussian top-k (row 5-104): before the activation the gate
+ * keeps g - (mean + k std) where positive, the std over the n gate values
+ * (Google's reference and transformers: ddof 0, not llama.cpp's n - 1).
+ * Gate values evenly spread over [-4, 3.75] leave one above the cut, by
+ * 0.08 with n and 0.02 with n - 1, so the divisor shows in s.hb. */
+static void test_ffn_gaussian_topk(void) {
+  Config cfg = tiny_config();
+  TransformerWeights w;
+  RunState s;
+  const int dim = cfg.dim, hd = cfg.hidden_dim;
+  const float k = 1.6448533f;
+
+  tn_simd_init();
+  alloc_synthetic_weights(&w, &cfg);
+  TEST_ASSERT(run_state_alloc(&s, &cfg, cfg.seq_len) == TN_OK, "run_state_alloc failed");
+  sw_init(&s.sw, cfg.seq_len, 0);
+  float *w1 = (float *)w.w1[0], *w3 = (float *)w.w3[0];
+  for (int r = 0; r < hd; r++)
+    for (int c = 0; c < dim; c++) {
+      w1[r * dim + c] = c == 0 ? 0.25f * (float)(r - hd / 2) : 0.0f;
+      w3[r * dim + c] = c == 0 ? 1.0f : 0.0f;
+    }
+  w.ffn_sparsity = (float *)malloc(sizeof(float));   /* freed by weights_free_pointers */
+  w.ffn_sparsity[0] = k;
+  for (int i = 0; i < dim; i++) s.x[i] = 1.0f;
+
+  /* The reference: RMSNorm (unit weights), gate and up, the cut, SiLU. */
+  double ms = 0.0, mean = 0.0, var = 0.0, g[64], u[64];
+  for (int i = 0; i < dim; i++) ms += (double)s.x[i] * s.x[i];
+  const double inv = 1.0 / sqrt(ms / dim + cfg.rms_norm_eps);
+  for (int r = 0; r < hd; r++) {
+    g[r] = u[r] = 0.0;
+    for (int c = 0; c < dim; c++) {
+      g[r] += (double)w1[r * dim + c] * s.x[c] * inv;
+      u[r] += (double)w3[r * dim + c] * s.x[c] * inv;
+    }
+    mean += g[r] / hd;
+  }
+  for (int r = 0; r < hd; r++) var += (g[r] - mean) * (g[r] - mean) / hd;
+  const double cut = mean + k * sqrt(var);
+
+  ffn_forward(&s, &w, &cfg, NULL, 0, NULL);
+  double maxd = 0.0, maxr = 0.0;
+  int kept = 0;
+  for (int r = 0; r < hd; r++) {
+    const double a = g[r] > cut ? g[r] - cut : 0.0, want = a / (1.0 + exp(-a)) * u[r];
+    kept += a > 0.0;
+    maxd = fmax(maxd, fabs((double)s.hb[r] - want));
+    maxr = fmax(maxr, fabs(want));
+  }
+  TEST_ASSERT(kept == 1 && maxr > 0.0 && maxd <= 1e-3 * maxr,
+              "gaussian top-k: one gate value above mean + k std over n, as the reference");
+
+  run_state_free(&s);
+  free_synthetic_weights(&w, &cfg);
+}
+
 static void test_ffn_residual(void) {
   Config cfg = tiny_config();
   TransformerWeights w;
@@ -686,6 +743,7 @@ int main(void) {
   RUN_TEST(test_attention_gqa);
   RUN_TEST(test_ffn_forward_basic);
   RUN_TEST(test_ffn_residual);
+  RUN_TEST(test_ffn_gaussian_topk);
   RUN_TEST(test_forward_single_token);
   RUN_TEST(test_forward_multiple_tokens);
   RUN_TEST(test_forward_parallel_and_tiled_attention);

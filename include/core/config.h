@@ -102,6 +102,10 @@ typedef struct {
     int   v_norm;
     int   ple_dim;
     int   kv_heads_global;
+    /* Gemma 3n (2026-12-06, transformer/gemma3n.h): the number of AltUp
+     * residual streams per token (stream 0 the one the layers read); 0 for
+     * every other model. */
+    int   altup_n;
 } Config;
 
 /* True for a layer without RoPE (Llama 4, with full attention; SmolLM3). */

@@ -33,9 +33,10 @@
 #define FM_ROWS 64
 
 int fit_measure_supported(const FitMeasureSource *src) {
-    /* Gemma 4's MoE FFN (gemma4_moe_ffn) does not take the fixed routing. */
+    /* Gemma 4's MoE FFN (gemma4_moe_ffn) does not take the fixed routing;
+     * Gemma 3n's AltUp streams do not run a layer range. */
     return src && src->w && transformer_forward_multi_supported(src->w, src->mc) &&
-           !src->w->layers_are_ternary && src->w->wq &&
+           !src->w->layers_are_ternary && src->w->wq && !src->w->g3n &&
            !(src->w->g4 && src->mc && src->mc->is_moe) &&
            !(src->mc && (src->mc->has_mla || moe_is_recurrent(src->mc)));
 }

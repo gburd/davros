@@ -153,11 +153,12 @@ static TernaryError reconnect(DistPlan *dp, RemoteNode *node, int64_t deadline_n
 
 TernaryError dist_plan_connect(DistPlan *dp, const Config *cfg, const TransformerWeights *w,
                                const MoEConfig *mc, ThreadPool *tp) {
-    /* Gemma 4's per-layer embeddings come from the token, which a remote
-     * layer range does not get (transformer_layer_forward refuses them). */
+    /* The per-layer embeddings of Gemma 4 and Gemma 3n come from the token,
+     * which a remote layer range does not get (transformer_layer_forward
+     * refuses them). */
     if (cfg->ple_dim > 0) {
-        fprintf(stderr, "[dist] --remote-layers: per-layer embeddings (Gemma 4) are not supported "
-                        "across layer ranges yet\n");
+        fprintf(stderr, "[dist] --remote-layers: per-layer embeddings (Gemma 4 and Gemma 3n) are "
+                        "not supported across layer ranges yet\n");
         return TN_ERR_UNSUPPORTED;
     }
     dp->dim = cfg->dim;

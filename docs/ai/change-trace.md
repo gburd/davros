@@ -4,6 +4,35 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-06: Gemma 3n (wip/w8-models8c, ROADMAP 5.9; row 5-104)
+
+- What: `gemma3n` files load (gguf_loader.c: `arch_is_gemma4_layer` sends them through
+  `gemma4_config` and Gemma 4's per-layer embeddings; `gemma3n_weights_alloc` and
+  `gemma3n_layer_tensors` read AltUp and LAuReL into `TransformerWeights.g3n`, and
+  `activation_sparsity_scale` into `ffn_sparsity`). `transformer/gemma3n.c` runs a layer around
+  the Gemma 4 attention and FFN: AltUp's predict step on the router's modalities, LAuReL beside
+  the attention, the averaged residual, AltUp's correct step and the per-layer embedding into
+  streams 1 and up; `gemma3n_streams_begin`/`_end` before the first layer and after the last.
+  Both layer loops of forward.c call it. ffn.c's `ffn_sparsify` keeps the gate above mean + k
+  std (population std, as transformers). The loader reads `attention.shared_kv_layers` as a u32
+  or an F32 (the converter writes 10.0), soft-caps at 30 when the file has no
+  `final_logit_softcapping` (llama.cpp's gemma3n.cpp does), and refuses an
+  `altup.num_inputs` outside 2 to 8 or an `altup.active_idx` other than 0.
+- Caveats: the gaussian top-k's std divides by n as Google's reference and transformers do;
+  llama.cpp's gemma3n.cpp divides by n - 1 (0.0034 mean KL on E2B; owner item for an upstream
+  report). A layer range (`transformer_forward_layers` from a later layer), speculative
+  decoding's verify (`transformer_forward_batch`), `--fit-measure` and the GPU modules refuse
+  Gemma 3n.
+- Checked: test_gemma3n_matches_reference (the Gemma 4 fixture in the 3n layout against its
+  scalar reference, one row, batched and paged, with the soft-cap left to its default); ten
+  planted bugs each fail it, as do the std over n - 1 and each refusal planted out
+  (`transformer_forward_batch`, a part of the layers, `fit_measure_supported`). A random
+  25-layer Gemma3nForCausalLM converted by llama.cpp's converter matches transformers fp32 (KL
+  1.6e-6); gemma-3n-E2B-it Q8_0 answers three chat prompts as llama.cpp 7d7f028 does and sits
+  at 0.0016 mean KL from llama.cpp with the reference's divisor (its own F32-KV spread 0.0017;
+  over 40 x 512 tokens, 0.0034 from transformers fp32, an n - 1 build 0.0033: within the error).
+- Open: Gemma 3n's vision and audio towers (the text model only); the GPU path.
+
 ### 2026-12-06: Vulkan RoPE computes its own sin and cos (wip/w8-vk8-rope, row 5-145)
 
 - What: rope.comp's rotation angles go through `sin_cos()`: x - j pi/2 in eight pieces of 4

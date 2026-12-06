@@ -5,6 +5,7 @@
 #include "transformer/rwkv7.h"
 #include "transformer/rwkv6.h"
 #include "transformer/gemma4.h"
+#include "transformer/gemma3n.h"
 #include "core/gguf_quant.h"
 #include "core/moe_config.h"
 #include "core/platform.h"
@@ -427,7 +428,8 @@ static const char *const k_supported_archs[] = {
     "llama", "llama4", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen35", "qwen35moe", "qwen3next",
     "deepseek2", "mamba", "mamba2", "granitehybrid", "falcon-h1", "jamba", "lfm2", "zamba2",
     "rwkv6", "rwkv7",
-    "nemotron_h_moe", "gemma", "gemma2", "gemma3", "gemma4", "phi2", "phi3", "phimoe", "gpt-oss",
+    "nemotron_h_moe", "gemma", "gemma2", "gemma3", "gemma3n", "gemma4", "phi2", "phi3", "phimoe",
+    "gpt-oss",
     "smollm3", "starcoder2", "granite", "granitemoe", "olmo2", "olmoe", "minimax-m2", "falcon",
     "command-r", "cohere2",
     "bert", "nomic-bert", "modern-bert", "bitnet*", NULL
@@ -436,10 +438,8 @@ static const char *const k_supported_archs[] = {
 /* Families whose names the generic path would accept but whose models it
  * runs wrong; refused with the reason (research report §1.1). */
 static const struct { const char *prefix; const char *why; } k_refused_archs[] = {
-    { "gemma3n", "Gemma 3n's AltUp, LAuReL and gaussian top-k activation sparsity are not "
-                 "implemented" },
-    { "gemma", "only the Gemma 1, 2, 3 and 4 text architectures (gemma, gemma2, gemma3, "
-               "gemma4) are implemented" },
+    { "gemma", "only the Gemma 1, 2, 3, 3n and 4 text architectures (gemma, gemma2, gemma3, "
+               "gemma3n, gemma4) are implemented" },
     { "phi",   "only Phi-2, Phi-3/3.5/4 and Phi-3.5-MoE (phi2, phi3, phimoe) are implemented" },
     { NULL, NULL }
 };
@@ -464,7 +464,14 @@ static int arch_is_nemo_stack(const char *arch) {
  * dim/n_heads). */
 static int arch_is_gemma(const char *arch) {
     return strcmp(arch, "gemma") == 0 || strcmp(arch, "gemma2") == 0 ||
-           strcmp(arch, "gemma3") == 0 || strcmp(arch, "gemma4") == 0;
+           strcmp(arch, "gemma3") == 0 || strcmp(arch, "gemma3n") == 0 ||
+           strcmp(arch, "gemma4") == 0;
+}
+
+/* Gemma 4 and Gemma 3n: Gemma 4's layer (unscaled queries, V norm, shared
+ * KV layers, per-layer embeddings), which Gemma 3n wraps in AltUp. */
+static int arch_is_gemma4_layer(const char *arch) {
+    return strcmp(arch, "gemma4") == 0 || strcmp(arch, "gemma3n") == 0;
 }
 
 /* Command-R and Cohere2 (Command R7B): LayerNorm without a bias, a parallel
@@ -816,7 +823,11 @@ static const char *gemma4_kv_heads(Config *cfg, const GGUFHeader *hdr) {
  * base, the last attention.shared_kv_layers layers reading an earlier
  * layer's KV (Config.kv_layers) and per-layer embeddings of
  * embedding_length_per_layer_input values (Config.ple_dim). The global
- * layers' proportional RoPE is rope_freqs.weight (config_from_gguf). */
+ * layers' proportional RoPE is rope_freqs.weight (config_from_gguf).
+ * Gemma 3n (2026-12-06) takes the same settings and its AltUp stream count
+ * (altup.num_inputs, Config.altup_n); llama.cpp's gemma3n.cpp reads stream
+ * 0 as the active one whatever altup.active_idx says, so another index is
+ * refused. */
 static TernaryError gemma4_config(Config *cfg, const GGUFHeader *hdr) {
     char k[128];
 #define MK(suffix) (snprintf(k, sizeof(k), "%s." suffix, hdr->arch), k)
@@ -824,21 +835,35 @@ static TernaryError gemma4_config(Config *cfg, const GGUFHeader *hdr) {
     cfg->embd_scale    = sqrtf((float)cfg->dim);
     cfg->attn_scale    = 1.0f;
     cfg->v_norm        = 1;
-    cfg->final_softcap = gguf_meta_f32(hdr, MK("final_logit_softcapping"), 0.0f);
+    /* llama.cpp's gemma3n.cpp always soft-caps at its default 30 (the E2B
+     * and E4B files have no key); gemma4.cpp reads the key, else none. */
+    const int g3n = strcmp(hdr->arch, "gemma3n") == 0;
+    cfg->final_softcap = gguf_meta_f32(hdr, MK("final_logit_softcapping"), g3n ? 30.0f : 0.0f);
     cfg->swa_window    = (int)gguf_meta_u32(hdr, MK("attention.sliding_window"), 0);
     cfg->swa_pattern   = gemma4_swa_period(hdr, MK("attention.sliding_window_pattern"),
                                            cfg->n_layers);
     cfg->rope_theta_swa = gguf_meta_f32(hdr, MK("rope.freq_base_swa"), 10000.0f);
-    const int shared = (int)gguf_meta_u32(hdr, MK("attention.shared_kv_layers"), 0);
+    /* Gemma 3n's converter writes shared_kv_layers as an F32 (10.0). */
+    const float shared_f = gguf_meta_f32(hdr, MK("attention.shared_kv_layers"), 0.0f);
+    const int shared = (int)shared_f;
     cfg->ple_dim       = (int)gguf_meta_u32(hdr, MK("embedding_length_per_layer_input"), 0);
+    const int altup_n  = (int)gguf_meta_u32(hdr, MK("altup.num_inputs"), 0);
+    const int altup_act = (int)gguf_meta_u32(hdr, MK("altup.active_idx"), 0);
 #undef MK
     const char *why = NULL;
     if (cfg->swa_window <= 0 || cfg->swa_pattern <= 1)
         why = "a sliding-window pattern other than every n-th layer global";
-    else if (shared < 0 || shared > cfg->n_layers - 2)
+    else if (shared_f != (float)shared || shared < 0 || shared > cfg->n_layers - 2)
         why = "attention.shared_kv_layers leaves fewer than 2 layers with their own KV";
     else if (cfg->final_softcap < 0.0f || cfg->ple_dim < 0)
         why = "a negative soft-cap or per-layer embedding width";
+    else if (g3n && (altup_n < 2 || altup_n > 8))
+        why = "an altup.num_inputs outside 2 to 8";
+    else if (g3n && altup_act != 0)
+        why = "an altup.active_idx other than 0";
+    else if (g3n && cfg->ple_dim <= 0)
+        why = "Gemma 3n without per-layer embeddings";
+    cfg->altup_n = g3n ? altup_n : 0;
     if (!why && shared > 0) {
         /* config_kv_source reads layer kv_layers - 1 as global and
          * kv_layers - 2 as sliding (llama.cpp's assumption). */
@@ -849,7 +874,7 @@ static TernaryError gemma4_config(Config *cfg, const GGUFHeader *hdr) {
     }
     if (!why) why = gemma4_kv_heads(cfg, hdr);
     if (why) {
-        fprintf(stderr, "[gguf_loader] gemma4: %s is not supported\n", why);
+        fprintf(stderr, "[gguf_loader] %s: %s is not supported\n", hdr->arch, why);
         return TN_ERR_UNSUPPORTED;
     }
     return TN_OK;
@@ -1087,7 +1112,7 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
      * and size hb/hb2 by the SSM inner width so they are never zero-length. */
     /* A laya decision model (modern-bert) lists one FFN width per layer:
      * the encoder's, then the decision head's 4 x dim. */
-    if ((strcmp(arch, "modern-bert") == 0 || strcmp(arch, "gemma4") == 0) &&
+    if ((strcmp(arch, "modern-bert") == 0 || arch_is_gemma4_layer(arch)) &&
         gguf_meta_array_count(hdr, ffn_key) > 0)
         cfg->hidden_dim = meta_array_max(hdr, ffn_key);
     /* Qwen2-57B-A14B's shared expert (20480) is wider than its
@@ -1211,8 +1236,8 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         cfg->scale_mode = 0;
     }
     if (arch_is_gemma(hdr->arch)) {
-        TernaryError ge = strcmp(hdr->arch, "gemma4") == 0 ? gemma4_config(cfg, hdr)
-                                                            : gemma_config(cfg, hdr);
+        TernaryError ge = arch_is_gemma4_layer(hdr->arch) ? gemma4_config(cfg, hdr)
+                                                           : gemma_config(cfg, hdr);
         if (ge != TN_OK) return ge;
     }
     if (arch_is_phi(hdr->arch)) {
@@ -4476,6 +4501,125 @@ static TernaryError weights_from_gguf_encoder(TransformerWeights *w, const Confi
     return TN_OK;
 }
 
+/* One projection of a Gemma 3n tensor (tensor_typed's forms): t whole, or
+ * slab k of a 3-D [n_inner][d_rows][n] one (altup_proj and
+ * altup_unembd_proj stack a [dim][dim] matrix per stream). */
+static TernaryError g3n_proj(const GGUFTensor *t, int slab, int d_rows, int n_inner,
+                             GGUFWeightStore *store, tn_i8 **out, int *type_out) {
+    GGUFTensor v = *t;
+    if (slab >= 0) {
+        const size_t rb = quant_bytes_for_elems(t->type, (size_t)n_inner) * (size_t)d_rows;
+        if (rb == 0 || (size_t)(slab + 1) * rb > t->size_bytes) return TN_ERR_INVALID_WEIGHTS;
+        v.data = (const char *)t->data + (size_t)slab * rb;
+        v.n_dims = 2;
+        v.dims[2] = 1;
+        v.size_bytes = rb;
+    }
+    return tensor_typed(&v, d_rows, n_inner, store, out, type_out);
+}
+
+/* Gemma 3n's model-wide AltUp tensors and per-layer tables (gemma3n.h),
+ * and the FFN's activation sparsity per layer (activation_sparsity_scale:
+ * a finite value keeps the gate's top values, -inf none). The LAuReL rank
+ * is laurel_l's row count. */
+static TernaryError gemma3n_weights_alloc(TransformerWeights *w, const Config *cfg,
+                                          const GGUFHeader *hdr, GGUFWeightStore *store) {
+    const int nl = cfg->n_layers, dim = cfg->dim, ns = cfg->altup_n - 1;
+    Gemma3nWeights *g = (Gemma3nWeights *)calloc(1, sizeof(*g));
+    if (!g) return TN_ERR_OOM;
+    w->g3n = g;   /* freed by weights_free_pointers() from here on */
+
+    /* Step 1: the tables, one entry per stream past the first or per layer. */
+#define G3N_TAB(f, n) ((g->f = calloc((size_t)(n), sizeof(*g->f))) != NULL)
+    if (!G3N_TAB(proj, ns) || !G3N_TAB(proj_type, ns) || !G3N_TAB(unembd, ns) ||
+        !G3N_TAB(unembd_type, ns) || !G3N_TAB(router, nl) || !G3N_TAB(router_type, nl) ||
+        !G3N_TAB(router_norm, nl) || !G3N_TAB(predict_coef, nl) ||
+        !G3N_TAB(correct_coef, nl) || !G3N_TAB(correct_scale, nl) || !G3N_TAB(laurel_l, nl) ||
+        !G3N_TAB(laurel_r, nl) || !G3N_TAB(laurel_l_type, nl) || !G3N_TAB(laurel_r_type, nl) ||
+        !G3N_TAB(laurel_norm, nl))
+        return TN_ERR_OOM;
+#undef G3N_TAB
+
+    /* Step 2: the stream projections, a [dim][dim] slab per stream. */
+    static const char *const wide[2] = { "altup_proj.weight", "altup_unembd_proj.weight" };
+    for (int i = 0; i < 2; i++) {
+        const GGUFTensor *t = gguf_find_tensor(hdr, wide[i]);
+        if (!t || t->n_dims != 3 || t->dims[0] != (uint64_t)dim || t->dims[1] != (uint64_t)dim ||
+            t->dims[2] != (uint64_t)ns || !t->data) {
+            fprintf(stderr, "[gguf_loader] gemma3n: %s must be [%d x %d x %d]\n", wide[i], dim,
+                    dim, ns);
+            return TN_ERR_INVALID_WEIGHTS;
+        }
+        for (int k = 0; k < ns; k++) {
+            TernaryError e = g3n_proj(t, k, dim, dim, store, i ? &g->unembd[k] : &g->proj[k],
+                                      i ? &g->unembd_type[k] : &g->proj_type[k]);
+            if (e != TN_OK) return e;
+        }
+    }
+
+    /* Step 3: the LAuReL rank, and the sparsity multipliers. */
+    const GGUFTensor *ll = gguf_find_tensor(hdr, "blk.0.laurel_l.weight");
+    if (!ll || ll->n_dims != 2 || ll->dims[0] != (uint64_t)dim || ll->dims[1] == 0 ||
+        ll->dims[1] > (uint64_t)dim) {
+        fprintf(stderr, "[gguf_loader] gemma3n: blk.0.laurel_l.weight must be [%d x rank], "
+                        "rank at most %d\n", dim, dim);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    g->laurel_rank = (int)ll->dims[1];
+    char k[128];
+    snprintf(k, sizeof(k), "%s.activation_sparsity_scale", hdr->arch);
+    GGUFValType et;
+    const float *sp = (const float *)gguf_meta_array_data(hdr, k, &et);
+    if (sp && (et != GGUF_VAL_FLOAT32 || gguf_meta_array_count(hdr, k) != (uint64_t)nl)) {
+        fprintf(stderr, "[gguf_loader] gemma3n: %s must be %d F32 values\n", k, nl);
+        return TN_ERR_INVALID_CONFIG;
+    }
+    for (int l = 0; sp && l < nl; l++) {
+        float v;
+        memcpy(&v, sp + l, sizeof(v));
+        if (isinf(v) && v < 0.0f) continue;
+        if (!isfinite(v)) return TN_ERR_INVALID_CONFIG;
+        if (!w->ffn_sparsity) {
+            w->ffn_sparsity = (float *)malloc((size_t)nl * sizeof(float));
+            if (!w->ffn_sparsity) return TN_ERR_OOM;
+            for (int j = 0; j < nl; j++) w->ffn_sparsity[j] = -INFINITY;
+        }
+        w->ffn_sparsity[l] = v;
+    }
+    return TN_OK;
+}
+
+/* Layer l's AltUp and LAuReL tensors (gemma3n.h). */
+static TernaryError gemma3n_layer_tensors(TransformerWeights *w, const Config *cfg,
+                                          const GGUFHeader *hdr, GGUFWeightStore *store, int l) {
+    Gemma3nWeights *g = w->g3n;
+    const int dim = cfg->dim, n = cfg->altup_n, r = g->laurel_rank;
+    char name[128];
+    TernaryError e = load_proj_typed(hdr, store, name_with(name, l, "altup_router.weight"), n,
+                                     dim, &g->router[l], &g->router_type[l]);
+    if (e == TN_OK)
+        e = load_proj_typed(hdr, store, name_with(name, l, "laurel_l.weight"), r, dim,
+                            &g->laurel_l[l], &g->laurel_l_type[l]);
+    if (e == TN_OK)
+        e = load_proj_typed(hdr, store, name_with(name, l, "laurel_r.weight"), dim, r,
+                            &g->laurel_r[l], &g->laurel_r_type[l]);
+    if (e != TN_OK) return e;
+    g->predict_coef[l] = f32_exact(hdr, name_with(name, l, "altup_predict_coef.weight"),
+                                   (size_t)n * (size_t)n * (size_t)n);
+    g->correct_coef[l] = f32_exact(hdr, name_with(name, l, "altup_correct_coef.weight"),
+                                   (size_t)n * (size_t)n);
+    g->router_norm[l] = norm_to_f32(hdr, name_with(name, l, "altup_router_norm.weight"),
+                                    (size_t)dim, store);
+    g->correct_scale[l] = norm_to_f32(hdr, name_with(name, l, "altup_correct_scale.weight"),
+                                      (size_t)dim, store);
+    g->laurel_norm[l] = norm_to_f32(hdr, name_with(name, l, "laurel_post_norm.weight"),
+                                    (size_t)dim, store);
+    if (!g->predict_coef[l] || !g->correct_coef[l] || !g->router_norm[l] ||
+        !g->correct_scale[l] || !g->laurel_norm[l])
+        return TN_ERR_INVALID_WEIGHTS;
+    return TN_OK;
+}
+
 static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *cfg,
                                            const GGUFHeader *hdr, GGUFWeightStore **store_out) {
     GGUFWeightStore *store = store_alloc();
@@ -4702,10 +4846,11 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
     /* Gemma 4: per-layer FFN widths (the model-wide hidden_dim is their
      * maximum) and the sliding layers' own head width. */
     const int model_head_dim = head_dim, model_hidden_dim = cfg->hidden_dim;
-    const int gemma4 = strcmp(hdr->arch, "gemma4") == 0;
+    const int gemma4 = arch_is_gemma4_layer(hdr->arch);
     if (gemma4) {
         TernaryError ge = gemma4_ffn_dims(w, cfg, hdr);
         if (ge == TN_OK) ge = gemma4_weights_alloc(w, cfg, hdr, store);
+        if (ge == TN_OK && cfg->altup_n > 0) ge = gemma3n_weights_alloc(w, cfg, hdr, store);
         if (ge != TN_OK) return ge;
     }
     for (int l = 0; l < nl; l++) {
@@ -5034,6 +5179,10 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
                 g->out_scale[l] = f32_exact(hdr, name_buf, 1);
                 if (!g->out_scale[l]) return TN_ERR_INVALID_WEIGHTS;
             }
+        }
+        if (w->g3n) {
+            TernaryError ge = gemma3n_layer_tensors(w, cfg, hdr, store, l);
+            if (ge != TN_OK) return ge;
         }
 
         /* Q/K/V biases (Qwen2/2.5) — optional; 2026-10-19: previously never

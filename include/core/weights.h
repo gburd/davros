@@ -373,6 +373,15 @@ typedef struct {
      * array), NULL when every layer is Config.hidden_dim wide (which is
      * then their maximum). */
     int *ffn_dim;
+    /* Gemma 3n (Config.altup_n): AltUp and LAuReL, NULL otherwise; owned
+     * here, freed by weights_free_pointers(). Its per-layer embeddings are
+     * g4's. */
+    struct Gemma3nWeights *g3n;
+    /* The gaussian top-k activation sparsity's multiplier per layer
+     * ([n_layers]; Gemma 3n's activation_sparsity_scale): the FFN gate
+     * keeps max(0, g - (mean + k * std)) before its activation where k is
+     * finite. NULL when no layer has one. */
+    float *ffn_sparsity;
     /* Bidirectional encoder (bert, nomic-bert; Config.is_encoder), NULL
      * otherwise; owned here, freed by weights_free_pointers(). */
     struct EncoderWeights *enc;

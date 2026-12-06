@@ -96,6 +96,10 @@ void speculative_generate_with_callback(const Config *cfg, const TransformerWeig
                 "models (Qwen3.5/3.6 linear attention, Mamba SSM) -- refusing.\n");
         return;
     }
+    if (w->g3n) {
+        fprintf(stderr, "[spec] Speculative decoding is not supported for Gemma 3n -- refusing.\n");
+        return;
+    }
     if (s->current_pos != 0) {
         fprintf(stderr, "[spec] Speculative decoding does not support resuming from a "
                 "nonzero position (e.g. vision prefill) -- the draft model has no matching "

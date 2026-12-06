@@ -104,6 +104,7 @@
 #include "transformer/dense_matmul_dispatch.h"
 #include "transformer/forward.h"
 #include "transformer/gemma4.h"
+#include "transformer/gemma3n.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1611,6 +1612,8 @@ static float *sr_norms[SR_L], *sr_biases[SR_L], *sr_none[SR_L];
 static tn_i8 *sr_ws[SR_L], *sr_none_w[SR_L];
 static int sr_types[SR_L], sr_ffn_dim[SR_L];
 static Gemma4Weights sr_g4;
+static Gemma3nWeights sr_g3n;
+static float sr_sparsity[SR_L];
 static void supported_refusals(void) {
     static float sr_w[SR_DIM * SR_DIM];
     Config c0;
@@ -1649,6 +1652,8 @@ static void supported_refusals(void) {
         "an RWKV-6/RWKV-7 recurrent state", "LFM2's short convolutions (the Nemotron-H stack)",
         "a global layers' KV head count (Gemma 4 31B)",
         "a layer without attn_v (V from K: Gemma 4 31B)",
+        "AltUp streams (Gemma 3n)", "AltUp and LAuReL weights (Gemma 3n)",
+        "the FFN's activation sparsity (Gemma 3n)",
     };
     for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
         Config c = c0;
@@ -1679,6 +1684,9 @@ static void supported_refusals(void) {
         case 21: m.is_nemotron_h = 1; break;
         case 22: c.kv_heads_global = 1; break;
         case 23: w.wv = sr_none_w; break;
+        case 24: c.altup_n = 4; break;
+        case 25: w.g3n = &sr_g3n; break;
+        case 26: w.ffn_sparsity = sr_sparsity; break;
         default: break;
         }
         why = cu_model_supported(&c, &w, &m);
