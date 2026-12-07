@@ -69,13 +69,23 @@ typedef struct {
     int64_t  hit_s, created_s;
 } KvDiskEntry;
 
+/* A write prepared and not yet finished (kv_disk_put_prepare to
+ * kv_disk_put_finish). */
+typedef struct {
+    const KvDiskCkpt *c;     /* borrowed: the caller keeps it until the finish */
+    char     tmp[32];        /* its temp file's name (KvDiskWrite.tmp) */
+    uint64_t bytes;          /* its file's size */
+} KvDiskPend;
+
 struct KvDisk {
     char        dir[1024];
     uint64_t    budget;
     KvDiskModel m;
     KvDiskEntry *e;
     int         n, cap;
-    uint64_t    tmp_bytes;   /* temp files of the last scan: writes in flight or orphans */
+    uint64_t    tmp_bytes;   /* other temp files of the last scan: other stores' writes, orphans */
+    KvDiskPend  *pend;       /* the writes prepared and not finished */
+    int         n_pend, cap_pend;
     int64_t     dir_mtime;   /* when the index was scanned; -1: never */
     KvDiskStats st;
     unsigned long long gen;  /* bumped whenever the index changes (kv_disk_generation) */
@@ -372,8 +382,11 @@ static int scan_one(KvDisk *d, const char *name, KvDiskEntry *e) {
 /* A temp file of a write (this store's or another's). A crash between
  * the temp file's creation and its rename leaves it for good, so one
  * older than KV_DISK_TMP_AGE_S is removed; a younger one may be a write
- * in flight and counts toward the budget until then. */
+ * in flight and counts toward the budget until then. A pending write's
+ * own temp file is neither: its bytes count as the pending write's. */
 static void temp_file(KvDisk *d, const char *name, int64_t now_ns) {
+    for (int i = 0; i < d->n_pend; i++)
+        if (strcmp(d->pend[i].tmp, name) == 0) return;
     char path[1100];
     entry_path(d, name, path, sizeof(path));
     xtc_fs_stat_t st = XTC_FS_STAT_INIT;
@@ -446,6 +459,7 @@ void kv_disk_close(KvDisk *d) {
     if (!d) return;
     index_clear(d);
     free(d->e);
+    free(d->pend);
     free(d);
 }
 
@@ -471,18 +485,29 @@ static void remove_at(KvDisk *d, int i) {
     d->gen++;
 }
 
-/* The entry to evict other than the file named keep (NULL: none) and the
- * checkpoints ext extends (NULL: none; they go when ext is written): the
- * lowest decayed hit score, the oldest on a tie. */
+/* 1 when a write being made replaces entry e when it lands: e is a
+ * shorter prefix of c (the put being prepared, NULL: none) or of a pending
+ * write's checkpoint. */
 static int extends_entry(const KvDisk *d, const KvDiskEntry *e, const KvDiskCkpt *ext);
 
+static int replaced_soon(const KvDisk *d, const KvDiskEntry *e, const KvDiskCkpt *c) {
+    if (c && extends_entry(d, e, c)) return 1;
+    for (int i = 0; i < d->n_pend; i++)
+        if (extends_entry(d, e, d->pend[i].c)) return 1;
+    return 0;
+}
+
+/* The entry to evict other than the file named keep (NULL: none) and the
+ * checkpoints that c or a pending write extends (they go when that write
+ * lands, and stay readable until then): the lowest decayed hit score, the
+ * oldest on a tie. */
 static int eviction_victim(const KvDisk *d, int64_t now_s, const char *keep,
-                           const KvDiskCkpt *ext) {
+                           const KvDiskCkpt *c) {
     int v = -1;
     double vs = 0;
     for (int i = 0; i < d->n; i++) {
         if (keep && strcmp(d->e[i].name, keep) == 0) continue;
-        if (ext && extends_entry(d, &d->e[i], ext)) continue;
+        if (replaced_soon(d, &d->e[i], c)) continue;
         double s = decayed(&d->e[i], now_s);
         if (v < 0 || s < vs || (s == vs && d->e[i].created_s < d->e[v].created_s)) { v = i; vs = s; }
     }
@@ -504,21 +529,27 @@ static int extends_entry(const KvDisk *d, const KvDiskEntry *e, const KvDiskCkpt
 
 /* Makes room for `bytes` more: returns 1 when an existing checkpoint
  * already covers c (nothing to write), 0 when it fits now, -1 when it
- * cannot. The checkpoints c extends stay readable until c is written
- * (kv_disk_put_finish removes them), so a lookup meanwhile still finds
- * the shorter prefix; their bytes count as already free here, so the
- * directory holds both for the length of the write. */
+ * cannot, having evicted nothing. The directory's bytes, those of the
+ * writes prepared before this one and not finished, and c's must fit the
+ * budget, where an entry that c or a pending write replaces when it lands
+ * counts as free (each such entry once): it stays readable until then
+ * (kv_disk_put_finish removes it), so a lookup meanwhile still finds the
+ * shorter prefix, and it is never a victim. */
 static int make_room(KvDisk *d, const KvDiskCkpt *c, uint64_t bytes, int64_t now_s) {
-    uint64_t freeable = 0;
+    uint64_t need = bytes, replaced = 0;
     for (int i = 0; i < d->n; i++) {
         KvDiskEntry *e = &d->e[i];
-        if (e->model_key != d->m.key || e->kv_key != c->kv_key) continue;
-        int m = lcp(e->tokens, e->n_tokens, c->tokens, c->n_tokens);
-        if (m == c->n_tokens && e->n_tokens >= c->n_tokens) return 1;
-        if (extends_entry(d, e, c)) freeable += e->bytes;
+        if (e->model_key == d->m.key && e->kv_key == c->kv_key && e->n_tokens >= c->n_tokens &&
+            lcp(e->tokens, e->n_tokens, c->tokens, c->n_tokens) == c->n_tokens)
+            return 1;
+        if (replaced_soon(d, e, c)) replaced += e->bytes;
     }
-    if (bytes > d->budget) return -1;
-    while (total_bytes(d) - freeable + bytes > d->budget) {
+    for (int i = 0; i < d->n_pend; i++) need += d->pend[i].bytes;
+    /* Even with every evictable entry gone it would not fit (what is left
+     * is other stores' temp files): evict none, as an eviction cannot be
+     * undone. */
+    if (d->tmp_bytes + need > d->budget) return -1;
+    while (total_bytes(d) - replaced + need > d->budget) {
         int v = eviction_victim(d, now_s, NULL, c);
         if (v < 0) return -1;
         remove_at(d, v);
@@ -565,11 +596,16 @@ int kv_disk_write(const KvDiskWrite *d, const KvDiskCkpt *c, int64_t now_s) {
     h.meta_hash = meta_hash(c->tokens, c->n_tokens, chunks);
 
     char tmp[1100], path[1100];
-    snprintf(tmp, sizeof(tmp), "%s/" KV_DISK_TMP "XXXXXX", d->dir);
+    /* The temp file's name is the one prepare chose (unique to this write,
+     * so a scan meanwhile counts it as the pending write it is). */
+    snprintf(tmp, sizeof(tmp), "%s/%s", d->dir, d->tmp);
     int pw = snprintf(path, sizeof(path), "%s/%s", d->dir, name);
     if (pw < 0 || (size_t)pw >= sizeof(path)) { free(chunks); return -1; }
     int fd = -1;
-    if (xtc_fs_mkstemp(tmp, &fd) != XTC_OK) { free(chunks); return -1; }
+    if (xtc_fs_open(tmp, XTC_FS_READ | XTC_FS_WRITE | XTC_FS_CREATE | XTC_FS_EXCL, &fd) != XTC_OK) {
+        free(chunks);
+        return -1;
+    }
     uint64_t off = sizeof(h);
     int ok = io_write(fd, &h, sizeof(h), 0) == 0 &&
              io_write(fd, c->tokens, (size_t)c->n_tokens * sizeof(int32_t), off) == 0 &&
@@ -577,6 +613,7 @@ int kv_disk_write(const KvDiskWrite *d, const KvDiskCkpt *c, int64_t now_s) {
                       off + (uint64_t)c->n_tokens * sizeof(int32_t)) == 0 &&
              io_write(fd, c->kv, (size_t)c->n_tokens * bpp, h.payload_off) == 0 &&
              xtc_aio_fdatasync(fd) == 0;
+    XTC_INJECTION_POINT("davros.kv_disk.synced");   /* tests: the temp file whole, not renamed */
     ok = xtc_fs_close(fd) == XTC_OK && ok;
     free(chunks);
     if (!ok || xtc_fs_rename(tmp, path) != XTC_OK) { (void)xtc_fs_unlink(tmp); return -1; }
@@ -589,6 +626,13 @@ int kv_disk_write(const KvDiskWrite *d, const KvDiskCkpt *c, int64_t now_s) {
 int kv_disk_put_prepare(KvDisk *d, const KvDiskCkpt *c, int64_t now_s, KvDiskWrite *w) {
     if (!d || !c || !c->tokens || c->n_tokens < 1 || !c->kv) return -1;
     if (refresh(d) != 0) return -1;
+    if (d->n_pend == d->cap_pend) {   /* before make_room, so a failure evicts nothing */
+        const int cap = d->cap_pend ? 2 * d->cap_pend : 8;
+        KvDiskPend *p = (KvDiskPend *)realloc(d->pend, (size_t)cap * sizeof(*p));
+        if (!p) return -1;
+        d->pend = p;
+        d->cap_pend = cap;
+    }
     uint64_t bytes = payload_offset(c->n_tokens) +
                      (uint64_t)c->n_tokens * kv_disk_bytes_per_pos(&d->m);
     int room = make_room(d, c, bytes, now_s);
@@ -597,6 +641,14 @@ int kv_disk_put_prepare(KvDisk *d, const KvDiskCkpt *c, int64_t now_s, KvDiskWri
     snprintf(w->dir, sizeof(w->dir), "%s", d->dir);
     w->m = d->m;
     ckpt_name(d, c, w->name, sizeof(w->name));
+    /* A name no other write uses, so a scan meanwhile knows this write's
+     * temp file (another store's are counted as temp files). */
+    snprintf(w->tmp, sizeof(w->tmp), KV_DISK_TMP "%016llx", (unsigned long long)xtc_rand_u64());
+    w->bytes = bytes;
+    KvDiskPend *pd = &d->pend[d->n_pend++];   /* make_room's caller grew the array */
+    pd->c = c;
+    pd->bytes = bytes;
+    snprintf(pd->tmp, sizeof(pd->tmp), "%s", w->tmp);
     for (int i = 0; i < d->n; i++)   /* the same key: replaced by the rename */
         if (strcmp(d->e[i].name, w->name) == 0) {
             entry_free(&d->e[i]);
@@ -610,6 +662,11 @@ int kv_disk_put_prepare(KvDisk *d, const KvDiskCkpt *c, int64_t now_s, KvDiskWri
 void kv_disk_put_finish(KvDisk *d, const KvDiskWrite *w, const KvDiskCkpt *c, int ok,
                         int64_t now_s) {
     if (!d) return;
+    for (int i = 0; i < d->n_pend; i++)
+        if (strcmp(d->pend[i].tmp, w->tmp) == 0) {
+            d->pend[i] = d->pend[--d->n_pend];
+            break;
+        }
     if (ok) d->st.writes++;
     /* Another store sharing the directory may have written while this one
      * did, each having seen room for its own file only: rescan and evict

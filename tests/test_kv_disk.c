@@ -139,6 +139,22 @@ static int files(void) {
     return n;
 }
 
+/* Bytes of every file in the directory, temp files included. */
+static long long dir_bytes(void) {
+    xtc_fs_dir_t *dd = NULL;
+    const char *e = NULL;
+    long long t = 0;
+    if (xtc_fs_dir_open(g_dir, &dd) != XTC_OK) return 0;
+    while (xtc_fs_dir_next(dd, &e) == XTC_OK && e) {
+        char path[1100];
+        snprintf(path, sizeof(path), "%s/%s", g_dir, e);
+        xtc_fs_stat_t st = XTC_FS_STAT_INIT;
+        if (xtc_fs_stat(path, &st) == XTC_OK && !st.is_dir) t += (long long)st.bytes;
+    }
+    xtc_fs_dir_close(dd);
+    return t;
+}
+
 static void only_file(char *out, size_t cap) {
     xtc_fs_dir_t *dd = NULL;
     const char *e = NULL;
@@ -727,6 +743,7 @@ static void test_each_and_generation(void) {
 static KvStore g_ls;
 static xtc_app_t *g_lapp;
 static atomic_int g_ldone;
+static uint64_t g_lbudget;   /* run_store_app's --kv-disk-mb; 0: 1 MiB */
 static double g_lookup_ms;
 
 static void slow_write(const char *name, void *ud) {   /* a slow disk: 300 ms a write */
@@ -775,12 +792,14 @@ static void run_store_app(xtc_proc_fn driver) {
     clear_dir();
     atomic_store(&g_ldone, 0);
     KvDiskModel m = model(13);
-    kvstore_init(&g_ls, g_dir, 1 << 20, &m, 1);
+    kvstore_init(&g_ls, g_dir, g_lbudget ? g_lbudget : 1 << 20, &m, 1);
     xtc_app_opts_t ao = XTC_APP_OPTS_INIT;
     ao.no_tuning_check = 1;
     TEST_ASSERT(xtc_app_create(&ao, &g_lapp) == XTC_OK, "app");
     kvstore_prepare(&g_ls, xtc_app_registry(g_lapp));
-    TEST_ASSERT(xtc_inject_attach("davros.kvstore.write", slow_write, NULL) == XTC_OK,
+    /* At the fsync, with the temp file whole on disk (as a real write
+     * spends its time), so a scan meanwhile sees it (row 3-71 F2). */
+    TEST_ASSERT(xtc_inject_attach("davros.kv_disk.synced", slow_write, NULL) == XTC_OK,
                 "attach the slow disk");
     xtc_child_spec_t kids[3] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
     kids[0].name = kids[0].reg_name = "kvstore";
@@ -799,7 +818,7 @@ static void run_store_app(xtc_proc_fn driver) {
     pthread_create(&st, NULL, lookup_stopper, NULL);
     (void)xtc_app_run(g_lapp);
     pthread_join(st, NULL);
-    (void)xtc_inject_detach("davros.kvstore.write");
+    (void)xtc_inject_detach("davros.kv_disk.synced");
     TEST_ASSERT(atomic_load(&g_ldone), "the driver finished");
     xtc_app_destroy(g_lapp);
     kvstore_fini(&g_ls);
@@ -941,10 +960,177 @@ static void pending_held_driver(void *arg) {
     atomic_store(&g_ldone, 1);
 }
 
+/* Puts queued behind the writer make room for each other (row 3-71,
+ * review w8-batch2-5 F3, after the reviewer's P5): two 64-position files
+ * written, then three more handed over at once under the 300 ms write,
+ * into a budget of three. Each prepare counts the writes still pending,
+ * so it evicts a written file for them: the directory never holds more
+ * than the budget, the three are written, and the two old ones are gone.
+ * Counting only the files on disk, every prepare saw room for itself and
+ * the directory reached five. */
+static void pending_room_driver(void *arg) {
+    (void)arg;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    fill(8, 64);
+    RunState s = state(g_k, g_v);
+    int a[5][64];
+    for (int j = 0; j < 5; j++)
+        for (int i = 0; i < 64; i++) a[j][i] = 11000 + 100 * j + i;
+    for (int j = 0; j < 2; j++) {
+        TEST_ASSERT_EQ(kvstore_put_state(&g_ls, key0, &s, a[j], 64, KV_DISK_COLD), 0, "a put");
+        wait_puts(j + 1);
+    }
+    for (int j = 2; j < 5; j++)
+        TEST_ASSERT_EQ(kvstore_put_state(&g_ls, key0, &s, a[j], 64, KV_DISK_COLD), 0, "a put");
+    long long peak = 0;
+    for (int i = 0; i < 300 && atomic_load(&g_ls.puts) + atomic_load(&g_ls.put_drops) < 5; i++) {
+        const long long b = dir_bytes();
+        if (b > peak) peak = b;
+        (void)xtc_proc_sleep(10LL * 1000000LL);
+    }
+    printf("  budget %llu, peak %lld bytes\n", (unsigned long long)g_ls.budget, peak);
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.puts), 5, "every put is written");
+    TEST_ASSERT(peak <= (long long)g_ls.budget, "the directory never exceeds the budget");
+    static float lk[L * H * MAXSEQ * HD], lv[L * H * MAXSEQ * HD];
+    RunState ls = state(lk, lv);
+    TEST_ASSERT_EQ(kvstore_load(&g_ls, key0, &ls, a[4], 64, 0, 64), 64, "the newest loads");
+    TEST_ASSERT_EQ(kvstore_load(&g_ls, key0, &ls, a[0], 64, 0, 64), 0,
+                   "the oldest made room for the writes in flight");
+    atomic_store(&g_ldone, 1);
+}
+
+/* Every prepared write is counted once (row 3-71 review F2, the
+ * reviewer's P1 and P2): put A, then B 100 ms later, while A's temp file
+ * sits whole on disk; a rescan for B sees A's temp file, which counts as
+ * A's pending write, not again. g_pre files are written first, and the
+ * budget holds g_pre + 2: nothing is dropped and nothing evicted. */
+static int g_pre;
+static void temp_once_driver(void *arg) {
+    (void)arg;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    fill(5, 64);
+    RunState s = state(g_k, g_v);
+    static int a[3][64];
+    for (int j = 0; j < 3; j++)
+        for (int i = 0; i < 64; i++) a[j][i] = 13000 + 100 * j + i;
+    for (int j = 0; j < g_pre; j++) {
+        (void)kvstore_put_state(&g_ls, key0, &s, a[j], 64, KV_DISK_COLD);
+        wait_puts(j + 1);
+    }
+    (void)kvstore_put_state(&g_ls, key0, &s, a[g_pre], 64, KV_DISK_COLD);
+    (void)xtc_proc_sleep(100LL * 1000000LL);
+    (void)kvstore_put_state(&g_ls, key0, &s, a[g_pre + 1], 64, KV_DISK_COLD);
+    wait_puts(g_pre + 2);
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.put_drops), 0, "a pending write's temp file: no drop");
+    TEST_ASSERT_EQ(files(), g_pre + 2, "and nothing evicted: every file fits");
+    atomic_store(&g_ldone, 1);
+}
+
+/* A pending extension and the checkpoint it extends count once (row 3-71
+ * review F1, the reviewer's P3): X and E (64 positions) written, then E+
+ * (128, extends E) and F (64) queued at once, into a budget of X + E +
+ * E+ with a little to spare. X, E+ and F fit once E goes, so X is kept;
+ * and E, which E+ replaces, is no victim for F: it loads while E+ is
+ * pending. */
+static void extension_once_driver(void *arg) {
+    (void)arg;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    fill(3, 128);
+    RunState s = state(g_k, g_v);
+    static int x[64], e[128], f[64];
+    for (int i = 0; i < 64; i++) { x[i] = 15000 + i; f[i] = 16000 + i; }
+    for (int i = 0; i < 128; i++) e[i] = 17000 + i;
+    (void)kvstore_put_state(&g_ls, key0, &s, x, 64, KV_DISK_COLD);
+    wait_puts(1);
+    (void)kvstore_put_state(&g_ls, key0, &s, e, 64, KV_DISK_COLD);
+    wait_puts(2);
+    (void)kvstore_put_state(&g_ls, key0, &s, e, 128, KV_DISK_COLD);
+    (void)kvstore_put_state(&g_ls, key0, &s, f, 64, KV_DISK_COLD);
+    (void)xtc_proc_sleep(400LL * 1000000LL);   /* E+ written, F pending */
+    int m = -1, held = -1;
+    fetch_prefix(x, 64, &m, &held);
+    TEST_ASSERT_EQ(m, 64, "X is kept while F is pending: X, E+ and F fit");
+    wait_puts(4);
+    fetch_prefix(x, 64, &m, &held);
+    TEST_ASSERT_EQ(m, 64, "and after");
+    fetch_prefix(e, 128, &m, &held);
+    TEST_ASSERT_EQ(m, 128, "E+ is written");
+    fetch_prefix(f, 64, &m, &held);
+    TEST_ASSERT_EQ(m, 64, "and F");
+    TEST_ASSERT_EQ(files(), 3, "E is gone, replaced by E+");
+    atomic_store(&g_ldone, 1);
+}
+
+/* E stays loadable while its extension E+ is pending, though a later put
+ * needs room (row 3-71 review F1): E (64) written, then E+ (128) and F
+ * (64) queued at once into a budget of E + E+ + F. A lookup during E+'s
+ * write loads E: F's prepare did not evict it, as it goes when E+ lands. */
+static void extension_kept_driver(void *arg) {
+    (void)arg;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    fill(3, 128);
+    RunState s = state(g_k, g_v);
+    static int e[128], f[64];
+    for (int i = 0; i < 64; i++) f[i] = 16500 + i;
+    for (int i = 0; i < 128; i++) e[i] = 17500 + i;
+    (void)kvstore_put_state(&g_ls, key0, &s, e, 64, KV_DISK_COLD);
+    wait_puts(1);
+    (void)kvstore_put_state(&g_ls, key0, &s, e, 128, KV_DISK_COLD);
+    (void)kvstore_put_state(&g_ls, key0, &s, f, 64, KV_DISK_COLD);
+    (void)xtc_proc_sleep(100LL * 1000000LL);   /* E+ pending */
+    int m = -1, held = -1;
+    fetch_prefix(e, 128, &m, &held);
+    TEST_ASSERT_EQ(m, 64, "E loads while its extension is pending");
+    wait_puts(3);
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.put_drops), 0, "nothing is dropped");
+    atomic_store(&g_ldone, 1);
+}
+
+/* A put that cannot fit beside the writes pending evicts nothing (row
+ * 3-71 review F3, the reviewer's P5): X on disk, then A and B (64) and
+ * L (128) queued at once into a budget of three 64-position files. L
+ * cannot fit beside A and B whatever is evicted: it is dropped, and X
+ * stays. */
+static void no_evict_for_drop_driver(void *arg) {
+    (void)arg;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    fill(4, 128);
+    RunState s = state(g_k, g_v);
+    static int x[64], a[64], b[64], l[128];
+    for (int i = 0; i < 64; i++) { x[i] = 21000 + i; a[i] = 22000 + i; b[i] = 23000 + i; }
+    for (int i = 0; i < 128; i++) l[i] = 24000 + i;
+    (void)kvstore_put_state(&g_ls, key0, &s, x, 64, KV_DISK_COLD);
+    wait_puts(1);
+    (void)kvstore_put_state(&g_ls, key0, &s, a, 64, KV_DISK_COLD);
+    (void)kvstore_put_state(&g_ls, key0, &s, b, 64, KV_DISK_COLD);
+    (void)kvstore_put_state(&g_ls, key0, &s, l, 128, KV_DISK_COLD);
+    wait_puts(4);
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.put_drops), 1, "L is dropped");
+    int m = -1, held = -1;
+    fetch_prefix(x, 64, &m, &held);
+    TEST_ASSERT_EQ(m, 64, "and X was not evicted for it");
+    atomic_store(&g_ldone, 1);
+}
+
 static void test_writer_protocol(void) {
     run_store_app(extend_driver);
     run_store_app(stray_done_driver);
     run_store_app(pending_held_driver);
+    /* Three 64-position files: kv_disk.c's payload offset is at most 512
+     * bytes for 64 positions. */
+    KvDiskModel m = model(13);
+    g_lbudget = 3 * (64 * kv_disk_bytes_per_pos(&m) + 512);
+    run_store_app(pending_room_driver);
+    /* Row 3-71's review (F1-F3): a 64-position file is at most f64 bytes,
+     * a 128-position one at most f128. */
+    const uint64_t f64 = 64 * kv_disk_bytes_per_pos(&m) + 512;
+    const uint64_t f128 = 128 * kv_disk_bytes_per_pos(&m) + 512;
+    g_pre = 0; g_lbudget = 2 * f64; run_store_app(temp_once_driver);
+    g_pre = 1; g_lbudget = 3 * f64; run_store_app(temp_once_driver);
+    g_lbudget = 2 * f64 + f128; run_store_app(extension_once_driver);
+    g_lbudget = f64 + f128; run_store_app(extension_kept_driver);
+    g_lbudget = 3 * f64; run_store_app(no_evict_for_drop_driver);
+    g_lbudget = 0;
 }
 
 /* test_put_pieces's store and app, and the driver's result. */

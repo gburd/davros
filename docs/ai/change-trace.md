@@ -4,6 +4,30 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: queued checkpoint writes make room for each other (wip/w8-kvstore-rows, ROADMAP 3.9, row 3-71)
+
+- What: `KvDisk.pend` lists the writes `kv_disk_put_prepare` named and `kv_disk_put_finish` has
+  not finished: the borrowed checkpoint, its bytes and its temp file's name (`KvDiskWrite.tmp`,
+  `.tmp-` and a random 64-bit hex, opened O_EXCL in place of mkstemp). `make_room` counts the
+  index, the other temp files, every pending write and the new one, less the entries that the new
+  one or a pending write replaces when it lands (`replaced_soon`, each entry once), and
+  `eviction_victim` skips those entries. A rescan leaves a pending write's own temp file out of
+  `tmp_bytes`. When even an empty index could not hold it, make_room returns -1 having evicted
+  nothing.
+- Why: review w8-batch2-5 F3: since 3-68 the writer writes after the server prepares, so N puts
+  queued behind one write each found room for themselves only; the directory reached 1.48x a
+  two-file budget (the reviewer's P5), up to `inflight_cap` (1 GiB) over the budget in a burst.
+- Test: test_kv_disk `pending_room_driver` (two files written, three queued at once into a
+  three-file budget under a 300 ms write: the directory never exceeds the budget, the three are
+  written, the oldest made room); fails without the pending term (peak 34304 over 26112). After
+  review w8-batch2-9 (F1-F3, the reviewer's P1-P3 and P5): `temp_once_driver` (a put while the
+  write before it has its temp file whole on disk: no drop, nothing evicted), `extension_once_driver`
+  and `extension_kept_driver` (an extension pending: the entry it replaces counts once, is no
+  victim, and loads meanwhile), `no_evict_for_drop_driver` (a put that cannot fit beside the
+  pending ones is dropped and evicts nothing). The tests' slow disk sleeps at the new
+  `davros.kv_disk.synced` point, after the temp file's fdatasync, where a real write spends its
+  time (`davros.kvstore.write` stays for the store DST).
+
 ### 2026-12-07: the INT8 and INT4 classifier give a row the same logits alone and batched (wip/w8-batch2-365, ROADMAP 3.18, row 3-65)
 
 - What: parallel_matmul.c's i8_block_dots / i4_block_dots hold matmul_i8_task's and

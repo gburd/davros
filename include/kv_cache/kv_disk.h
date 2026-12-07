@@ -85,7 +85,7 @@ typedef struct KvDisk KvDisk;
 
 typedef struct {
     int       entries;     /* checkpoints of this model */
-    uint64_t  bytes;       /* every file in the directory */
+    uint64_t  bytes;       /* every file in the directory but this store's writes in flight */
     long long writes, hits, misses, evictions, corrupt;
 } KvDiskStats;
 
@@ -106,10 +106,13 @@ int  kv_disk_put(KvDisk *d, const KvDiskCkpt *c, int64_t now_s);
  * than the one holding the index (kvstore's writer proc, row 3-68). On
  * the index's thread: kv_disk_put_prepare makes room for c and names its
  * file in w (0), or says it is not written (1: a checkpoint holds it
- * already; -1: it does not fit), and drops the entry it replaces, so no
- * load picks that file while it is rewritten. The shorter checkpoints c
- * extends stay on disk and readable meanwhile (row 3-68 review F2). On
- * any thread, with no index: kv_disk_write writes w's file whole under a
+ * already; -1: it does not fit, and nothing was evicted), and drops the
+ * entry it replaces, so no load picks that file while it is rewritten.
+ * NB: c is borrowed until the finish: until then the write counts
+ * against the budget as a pending one, and the shorter checkpoints c
+ * extends count as free, stay on disk and readable (row 3-68 review F2),
+ * and are never evicted for a later prepare (row 3-71). On
+ * any thread, with no index: kv_disk_write writes w's file whole under w's
  * temporary name, then renames it into place (a reader opens only whole
  * files); 0 or -1. Back on the index's thread: kv_disk_put_finish (c and
  * whether the write landed) counts the write, removes the checkpoints c
@@ -119,6 +122,8 @@ typedef struct {
     char        dir[1024];
     KvDiskModel m;
     char        name[32];
+    char        tmp[32];  /* its temp file's name in dir, unique to this write */
+    uint64_t    bytes;   /* the file's, counted pending from prepare to finish */
 } KvDiskWrite;
 int  kv_disk_put_prepare(KvDisk *d, const KvDiskCkpt *c, int64_t now_s, KvDiskWrite *w);
 int  kv_disk_write(const KvDiskWrite *w, const KvDiskCkpt *c, int64_t now_s);
