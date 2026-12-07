@@ -13,6 +13,8 @@
 set -u
 MODEL="${1:?usage: e2e_utf8.sh <model.gguf>}"
 BIN="${E2E_BIN:-./davros}"
+# shellcheck source=tests/e2e_warm.sh
+. "$(dirname "$0")/e2e_warm.sh"   # a first run's calibration, before the timed waits
 PORT="${E2E_PORT:-8099}"
 PY=python3
 [ -x /scratch/davros/venv/bin/python ] && PY=/scratch/davros/venv/bin/python

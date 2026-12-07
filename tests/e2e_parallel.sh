@@ -23,6 +23,8 @@ set -u
 MODEL="${1:?usage: e2e_parallel.sh <dense-model.gguf> [contiguous-slot-model.gguf]}"
 FALLBACK_MODEL="${2:-}"
 BIN="./davros"
+# shellcheck source=tests/e2e_warm.sh
+. "$(dirname "$0")/e2e_warm.sh"   # a first run's calibration, before the timed waits
 PORT="${E2E_PORT:-8099}"
 N="${E2E_PARALLEL_N:-4}"
 

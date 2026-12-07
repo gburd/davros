@@ -41,6 +41,8 @@
 set -u
 MODEL="${1:?usage: e2e_kv_disk.sh <model.gguf>}"
 BIN="./davros"
+# shellcheck source=tests/e2e_warm.sh
+. "$(dirname "$0")/e2e_warm.sh"   # a first run's calibration, before the timed waits
 PORT="${E2E_PORT:-8099}"
 PORT2=$((PORT + 1))
 TMP=$(mktemp -d)

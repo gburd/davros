@@ -18,6 +18,8 @@ set -u
 MODEL="${1:?usage: e2e_expert_stream.sh <moe-model.gguf>}"
 DENSE="${E2E_DENSE_MODEL:-models/smollm2-q8_0.gguf}"
 BIN="./davros"
+# shellcheck source=tests/e2e_warm.sh
+. "$(dirname "$0")/e2e_warm.sh"   # a first run's calibration, before the timed waits
 PORT="${E2E_PORT:-8711}"
 URL="http://127.0.0.1:$PORT"
 PY="${PYTHON:-python3}"

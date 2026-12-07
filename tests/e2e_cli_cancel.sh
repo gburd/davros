@@ -9,6 +9,8 @@
 set -u
 MODEL="${1:?usage: e2e_cli_cancel.sh <model.gguf>}"
 BIN=./davros
+# shellcheck source=tests/e2e_warm.sh
+. "$(dirname "$0")/e2e_warm.sh"   # a first run's calibration, before the timed waits
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/cli-cancel.XXXXXX") || { echo "FAIL: mktemp" >&2; exit 1; }
 n_pass=0; n_fail=0
 # A cancel is seen between forward passes, and one pass of a sanitized build
@@ -32,11 +34,6 @@ run() {
     $BIN --model "$MODEL" --prompt "Tell me a very long story about a lighthouse." --max-tokens 4000 \
         --ignore-eos --temperature 0 --threads 2 --no-update-check > "$TMP/$1.out" 2> "$TMP/$1.err" &
 }
-
-# The first run on a host (or with a fresh HOME) calibrates before it loads the
-# model, 50-70 s on a c7i.4xlarge: let an untimed run pay it, so the waits
-# below time the generation and the cancel only.
-$BIN --model "$MODEL" --prompt hi --max-tokens 1 --threads 2 --no-update-check > /dev/null 2>&1
 
 run one
 pid=$!

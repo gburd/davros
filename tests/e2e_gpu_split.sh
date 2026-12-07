@@ -48,6 +48,8 @@ set -u
 MODEL="${1:?usage: e2e_gpu_split.sh <model.gguf> [gpu-layers]}"
 GL="${2:-12}"
 BIN="./davros"
+# shellcheck source=tests/e2e_warm.sh
+. "$(dirname "$0")/e2e_warm.sh"   # a first run's calibration, before the timed waits
 DEV="${E2E_DEVICE:-vulkan}"
 KIND=${DEV%%:*}   # vulkan, cuda or hip: what /v1/config names, without the index
 PORT=$((23000 + $$ % 10000))

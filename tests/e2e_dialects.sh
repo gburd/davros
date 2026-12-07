@@ -13,6 +13,8 @@ set -u
 MODEL="${1:?usage: e2e_dialects.sh <model.gguf> [checks...]}"
 shift
 BIN="./davros"
+# shellcheck source=tests/e2e_warm.sh
+. "$(dirname "$0")/e2e_warm.sh"   # a first run's calibration, before the timed waits
 PORT="${E2E_PORT:-8099}"
 PY="${E2E_PYTHON:-}"
 if [ -z "$PY" ]; then

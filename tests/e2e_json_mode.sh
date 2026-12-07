@@ -10,6 +10,8 @@ set -u
 
 MODEL="${1:?usage: e2e_json_mode.sh <model.gguf>}"
 BIN="./davros"
+# shellcheck source=tests/e2e_warm.sh
+. "$(dirname "$0")/e2e_warm.sh"   # a first run's calibration, before the timed waits
 PORT="${E2E_PORT:-8099}"
 
 n_pass=0

@@ -27,6 +27,8 @@
 set -u
 MODEL="${1:?usage: e2e_otlp.sh <model.gguf>}"
 BIN="./davros"
+# shellcheck source=tests/e2e_warm.sh
+. "$(dirname "$0")/e2e_warm.sh"   # a first run's calibration, before the timed waits
 PORT=$((24000 + $$ % 10000))
 SINK_PORT=$((PORT + 1))
 TMP=$(mktemp -d)

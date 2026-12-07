@@ -4,6 +4,16 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: e2e scripts pay a first run's calibration before their timed waits (wip/w9-tools, row 1-14)
+
+- What: tests/e2e_warm.sh, sourced by the 35 e2e scripts that wait for a server or for text: one
+  untimed one-token run (models/smollm2-q8_0.gguf, else the script's MODEL) before any timed wait.
+  e2e_cli_cancel's own warm-up line (row 1-10) is replaced by it.
+- Why: a first run on a host, or with a fresh HOME, calibrates for 51-72 s before it loads the
+  model, inside 60-240 s readiness waits. On a c7i at load 16 with a fresh HOME master's
+  e2e_api_concurrency never saw its server ready (0/1, twice); with the helper 7/0 twice.
+- Affected: tests/e2e_warm.sh, tests/e2e_*.sh.
+
 ### 2026-12-07: the MoE split's stream probe stops once the host is slow and streaming won (wip/w9-tools, row 5-169)
 
 - What: vk_model.c stream_probe stops doubling the row count at a count where the host's layer

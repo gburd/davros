@@ -58,6 +58,8 @@
 # Usage: tests/e2e_encoders.sh
 set -u
 BIN="./davros"
+# shellcheck source=tests/e2e_warm.sh
+. "$(dirname "$0")/e2e_warm.sh"   # a first run's calibration, before the timed waits
 PY="${PYTHON:-python3}"
 REF=tests/assets/encoder_ref
 TMP=$(mktemp -d)

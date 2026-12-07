@@ -27,6 +27,8 @@
 # attention a row at a time. An N past the weight type's range (F16 on Vulkan: 16) fails.
 
 BIN="./davros"
+# shellcheck source=tests/e2e_warm.sh
+. "$(dirname "$0")/e2e_warm.sh"   # a first run's calibration, before the timed waits
 PORT="${E2E_PORT:-8099}"
 [ $# -ge 1 ] || { echo "usage: e2e_batch_invariance.sh <model.gguf>..." >&2; exit 2; }
 [ -x "$BIN" ] || { echo "FAIL: $BIN not found (run 'make release' first)" >&2; exit 1; }

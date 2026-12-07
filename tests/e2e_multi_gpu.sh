@@ -37,6 +37,8 @@
 set -u
 MODEL="${1:?usage: e2e_multi_gpu.sh <model.gguf>}"
 BIN="./davros"
+# shellcheck source=tests/e2e_warm.sh
+. "$(dirname "$0")/e2e_warm.sh"   # a first run's calibration, before the timed waits
 DEV="${E2E_DEVICE:-vulkan}"
 PORT=${E2E_PORT:-$((23000 + $$ % 10000))}
 TMP=$(mktemp -d)

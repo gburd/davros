@@ -26,6 +26,8 @@
 set -u
 MODEL="${1:?usage: e2e_embeddings.sh <model.gguf>}"
 BIN="./davros"
+# shellcheck source=tests/e2e_warm.sh
+. "$(dirname "$0")/e2e_warm.sh"   # a first run's calibration, before the timed waits
 PY="${PYTHON:-python3}"
 TMP=$(mktemp -d)
 n_pass=0; n_fail=0
