@@ -43,7 +43,7 @@
  * them from a loaded checkpoint's rows (src, row p0 first). */
 typedef struct KvIoShared {
     KvDiskCkpt *c;               /* read: the checkpoint the parts fill */
-    float      *src;             /* write: the loaded rows (heap) */
+    void       *src;             /* write: the loaded rows (heap) */
     KvKey       key;
     atomic_int  left;            /* parts still to run */
     atomic_int  failed;
@@ -857,41 +857,50 @@ static void kvio_finish(BatchCore *bc, KvIo *io, int failed) {
     free(sh);
 }
 
+/* kvio_run compares a part's DvKvType with the store's KvDiskKvType. */
+typedef char kv_disk_types_are_dv_kv_types[(int)KV_DISK_F16 == (int)DV_KV_F16 &&
+                                                   (int)KV_DISK_Q8 == (int)DV_KV_Q8 &&
+                                                   (int)KV_DISK_F32 == (int)DV_KV_F32
+                                               ? 1
+                                               : -1];
+
 /* Runs positions [a, b) of io on part p: its layers of them between the
- * part's element type and the checkpoint's F32 payload ([pos][K: L][nh][hd]
- * then [V: L][nh][hd], kv_disk_gather's order, row 0 at io->p0; the part's
- * own rows are [pos][its layers][K then V][nh][hd], DvKvIo). Returns 0 or
- * -1. */
+ * part's rows ([pos][its layers][K then V][nh][hd], DvKvIo) and the
+ * checkpoint's payload ([pos][K: L][nh][hd] then [V: L][nh][hd],
+ * kv_disk_gather's order, row 0 at io->p0). A row moves as bytes when the
+ * part keeps the store's element type (KvDiskModel.kv_type, the parts'
+ * own: kv_store_setup), else through F32 (a CPU part's F32 beside a GPU
+ * part's F16 makes an F32 store). Returns 0 or -1. */
 static int kvio_run(BatchCore *bc, int p, const KvIo *io, int a, int b) {
     const DvBackendOps *ops = bc->opt.ops[p];
     const DvKvIo *in = &bc->kvio_info[p];
-    const int n = b - a, nl = in->l1 - in->l0;
+    const KvDiskModel *m = &bc->kvio_store->model;
+    const int n = b - a, nl = in->l1 - in->l0, same = in->type == m->kv_type;
     const size_t he = (size_t)in->n_kv_heads * in->head_dim;   /* one layer's K (or V) */
-    const size_t half = (size_t)bc->kvio_store->model.n_layers * he, rowf = 2 * half;
-    void *raw = malloc((size_t)n * in->bytes_per_pos);
-    float *f = (float *)malloc((size_t)n * 2 * nl * he * sizeof(float));
-    int rc = raw && f ? 0 : -1;
-    float *pay = (io->write ? io->sh->src : io->sh->c->kv) + (size_t)(a - io->p0) * rowf;
-    if (rc == 0 && !io->write) {
-        rc = ops->kv_read(bc->opt.part[p], io->slot, a, b, raw);
-        if (rc == 0) rc = dv_kv_to_f32(in->type, raw, (size_t)n * 2 * nl * he, f);
-    }
+    const size_t part_row = dv_kv_bytes(in->type, he), disk_row = dv_kv_bytes(m->kv_type, he);
+    const size_t pos_bytes = kv_disk_bytes_per_pos(m), half = (size_t)m->n_layers * disk_row;
+    unsigned char *raw = (unsigned char *)malloc((size_t)n * in->bytes_per_pos);
+    float *f = same ? NULL : (float *)malloc(he * sizeof(float));
+    int rc = raw && (same || f) ? 0 : -1;
+    unsigned char *pay = (unsigned char *)(io->write ? io->sh->src : io->sh->c->kv) +
+                         (size_t)(a - io->p0) * pos_bytes;
+    if (rc == 0 && !io->write) rc = ops->kv_read(bc->opt.part[p], io->slot, a, b, raw);
     for (int q = 0; rc == 0 && q < n; q++)
-        for (int l = 0; l < nl; l++)
-            for (int kv = 0; kv < 2; kv++) {
-                float *part_row = f + ((size_t)q * 2 * nl + (size_t)l * 2 + kv) * he;
-                float *disk_row = pay + (size_t)q * rowf + (size_t)kv * half +
-                                  (size_t)(in->l0 + l) * he;
-                if (io->write) memcpy(part_row, disk_row, he * sizeof(float));
-                else memcpy(disk_row, part_row, he * sizeof(float));
+        for (int l = 0; rc == 0 && l < nl; l++)
+            for (int kv = 0; rc == 0 && kv < 2; kv++) {
+                unsigned char *pr = raw + ((size_t)q * 2 * nl + (size_t)l * 2 + kv) * part_row;
+                unsigned char *dr = pay + (size_t)q * pos_bytes + (size_t)kv * half +
+                                    (size_t)(in->l0 + l) * disk_row;
+                if (same) memcpy(io->write ? pr : dr, io->write ? dr : pr, part_row);
+                else if (io->write)
+                    rc = dv_kv_to_f32(m->kv_type, dr, he, f) || dv_kv_from_f32(in->type, f, he, pr);
+                else
+                    rc = dv_kv_to_f32(in->type, pr, he, f) || dv_kv_from_f32(m->kv_type, f, he, dr);
             }
-    if (rc == 0 && io->write) {
-        rc = dv_kv_from_f32(in->type, f, (size_t)n * 2 * nl * he, raw);
-        if (rc == 0) rc = ops->kv_write(bc->opt.part[p], io->slot, io->p0, io->p1, raw);
-    }
+    if (rc == 0 && io->write) rc = ops->kv_write(bc->opt.part[p], io->slot, io->p0, io->p1, raw);
     free(raw);
     free(f);
-    return rc;
+    return rc ? -1 : 0;
 }
 
 static void note_device_lost(BatchCore *bc, int p);
@@ -1054,7 +1063,7 @@ static void kvio_drain(BatchCore *bc, int p) {
  * into c, or a write of [p0, p1) from src (row 0 first). Takes c or src
  * (freed once every part ran); returns -1 when nothing was queued (then
  * c or src is the caller's still). */
-static int kvio_queue(BatchCore *bc, int idx, KvKey key, KvDiskCkpt *c, float *src, int p0,
+static int kvio_queue(BatchCore *bc, int idx, KvKey key, KvDiskCkpt *c, void *src, int p0,
                       int p1) {
     const int np = bc->opt.n_parts;
     KvIoShared *sh = (KvIoShared *)calloc(1, sizeof(*sh));
@@ -1215,7 +1224,7 @@ static int slot_load_parts(BatchCore *bc, Slot *sl, BatchCoreJob *job, int match
         return matched;
     }
     const size_t row = kv_disk_bytes_per_pos(&bc->kvio_store->model);
-    float *src = f->kv;   /* the write takes the buffer: rows [matched, m) first */
+    void *src = f->kv;   /* the write takes the buffer: rows [matched, m) first */
     f->kv = NULL;
     if (matched > 0) memmove(src, (char *)src + (size_t)matched * row, (size_t)(m - matched) * row);
     batch_core_fetch_free(f);

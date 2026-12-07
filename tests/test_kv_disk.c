@@ -4,6 +4,9 @@
  *     and a reopened store (a restarted server) finds them too;
  *   - a checkpoint that extends an older one replaces it;
  *   - the byte budget evicts the lowest decayed hit count first;
+ *   - a store in a device's KV type (F16, the 8-bit form) writes its
+ *     payload in that type under a format of its own, which an F32 store
+ *     neither matches nor removes;
  *   - a corrupt header, a wrong ABI and a corrupt payload are ignored and
  *     the files removed; so are files under this model's key with another
  *     shape, a token id outside the vocabulary or a payload offset other
@@ -68,7 +71,7 @@ static uint64_t g_put_key;   /* KvDiskCkpt.kv_key of put() */
 static float g_k[L * H * MAXSEQ * HD], g_v[L * H * MAXSEQ * HD];
 
 static KvDiskModel model(uint64_t key) {
-    KvDiskModel m = { key, L, H, HD, 1 << 20 };
+    KvDiskModel m = { key, L, H, HD, 1 << 20, KV_DISK_F32 };
     return m;
 }
 
@@ -109,7 +112,7 @@ static int loads(KvDisk *d, const KvDiskModel *m, int base, int n, int want, int
     for (int i = 0; i < n; i++) toks[i] = base + i;
     int got = kv_disk_match_tokens(d, 0, toks, n, MAXSEQ, &id);
     if (got != want) return 0;
-    float *kv = NULL;
+    void *kv = NULL;
     if (kv_disk_load(d, id, got, &kv, 1000) != 0) return 0;
     static float k[L * H * MAXSEQ * HD], v[L * H * MAXSEQ * HD];
     memset(k, 0, sizeof(k)); memset(v, 0, sizeof(v));
@@ -270,7 +273,7 @@ static void test_budget(void) {
     int64_t later = 1000 + 100LL * KV_DISK_HALF_LIFE_S;
     int t3[64], t4[64];
     for (int i = 0; i < 64; i++) { t3[i] = 3000 + i; t4[i] = 4000 + i; }
-    float *kv = NULL;
+    void *kv = NULL;
     int i3 = -1, i4 = -1;
     (void)kv_disk_match_tokens(d, 0, t3, 64, MAXSEQ, &i3);
     TEST_ASSERT(kv_disk_load(d, i3, 64, &kv, later) == 0, "hit 3000 now");
@@ -314,7 +317,7 @@ static void test_corrupt(void) {
     poke(size - 4, &junk, sizeof(junk));   /* the last V value */
     int toks[100], id;
     for (int i = 0; i < 100; i++) toks[i] = 1 + i;
-    float *kv = NULL;
+    void *kv = NULL;
     TEST_ASSERT(kv_disk_match_tokens(d, 0, toks, 100, MAXSEQ, &id) == 100, "the payload-corrupt file matches");
     TEST_ASSERT(kv_disk_load(d, id, 30, &kv, 2) == 0 && kv, "its intact first chunk loads");
     free(kv);
@@ -329,6 +332,18 @@ static void test_corrupt(void) {
     clear_dir();
 }
 
+/* Reads bytes of the only file at off (zeros when it is missing). */
+static void peek(long off, void *b, size_t n) {
+    char p[1100];
+    memset(b, 0, n);
+    only_file(p, sizeof(p));
+    FILE *f = fopen(p, "rb");
+    if (!f) return;
+    fseek(f, off, SEEK_SET);
+    if (fread(b, 1, n, f) != n) memset(b, 0, n);
+    fclose(f);
+}
+
 /* The only file's size. */
 static long file_size(void) {
     char p[1100];
@@ -339,6 +354,66 @@ static long file_size(void) {
     long size = ftell(f);
     fclose(f);
     return size;
+}
+
+/* A store in the device parts' own KV type (row 3-66): an F16 payload is
+ * half an F32 one, written as format 4 with its type in the header, and
+ * loads back as the same bytes; an F32 store on the directory takes it for
+ * another model's (no match, not removed) and still writes format 3, and a
+ * header whose format and type disagree is removed. */
+static void test_kv_types(void) {
+    KvDiskModel f32 = model(7), f16 = model(7);
+    kv_disk_model_kv_type(&f16, KV_DISK_F16);
+    KvDiskModel q8 = { 7, 2, 2, 32, 100, KV_DISK_F32 };
+    const size_t q8_f32 = kv_disk_bytes_per_pos(&q8);
+    kv_disk_model_kv_type(&q8, KV_DISK_Q8);
+    TEST_ASSERT(kv_disk_bytes_per_pos(&f16) * 2 == kv_disk_bytes_per_pos(&f32) &&
+                q8_f32 == 1024 && kv_disk_bytes_per_pos(&q8) == 272 && f16.key != f32.key,
+                "a payload's bytes follow its type; a typed store has a key of its own");
+    KvDisk *d = NULL;
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &f16) == 0, "an F16 store");
+    const int n = 70;
+    const size_t bytes = (size_t)n * kv_disk_bytes_per_pos(&f16);
+    unsigned char *kv = (unsigned char *)malloc(bytes);
+    int toks[70];
+    for (size_t i = 0; kv && i < bytes; i++) kv[i] = (unsigned char)(i * 7 + 3);
+    for (int i = 0; i < n; i++) toks[i] = 900 + i;
+    KvDiskCkpt c = { toks, n, kv, KV_DISK_COLD, 0, 0 };
+    TEST_ASSERT(kv && kv_disk_put(d, &c, 1) == 0, "put an F16 checkpoint");
+    uint32_t abi = 0;
+    int32_t type = -1;
+    peek(8, &abi, sizeof(abi));
+    peek(52, &type, sizeof(type));   /* KvDiskHeader.kv_type */
+    TEST_ASSERT(abi == KV_DISK_ABI && type == KV_DISK_F16 &&
+                file_size() == (long)((96 + 70 * 4 + 2 * 8 + 63) / 64 * 64 + bytes),
+                "format 4, its type in the header, half an F32 file's payload");
+    int id = -1;
+    void *got = NULL;
+    TEST_ASSERT(kv_disk_match_tokens(d, 0, toks, n, MAXSEQ, &id) == n &&
+                kv_disk_load(d, id, n, &got, 2) == 0 && got && memcmp(got, kv, bytes) == 0,
+                "it loads back as the same bytes");
+    free(got);
+    kv_disk_close(d);
+
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &f32) == 0, "an F32 store on the directory");
+    TEST_ASSERT(kv_disk_match_tokens(d, 0, toks, n, MAXSEQ, &id) == 0 && files() == 1,
+                "it never matches the F16 file and leaves it");
+    kv_disk_close(d);
+    clear_dir();
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &f32) == 0 && put(d, &f32, 1, 64, 1) == 0,
+                "an F32 put");
+    peek(8, &abi, sizeof(abi));
+    peek(52, &type, sizeof(type));
+    TEST_ASSERT(abi == KV_DISK_ABI_F32 && type == KV_DISK_F32,
+                "an F32 checkpoint is still format 3 (older builds read it)");
+    kv_disk_close(d);
+    abi = KV_DISK_ABI;
+    poke(8, &abi, sizeof(abi));   /* format 4 claiming an F32 payload */
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &f32) == 0 && files() == 0,
+                "a format that disagrees with its type is removed");
+    kv_disk_close(d);
+    free(kv);
+    clear_dir();
 }
 
 static void resize(long n) {
@@ -453,7 +528,7 @@ static void test_not_files(void) {
     FILE *f = fopen(out, "rb");
     TEST_ASSERT(f && fread(before, 1, 96, f) == 96, "read the target's header");
     if (f) fclose(f);
-    float *kv = NULL;
+    void *kv = NULL;
     TEST_ASSERT(kv_disk_load(d, id, 64, &kv, 5000) != 0 && !kv, "the load refuses the link");
     f = fopen(out, "rb");
     TEST_ASSERT(f && fread(after, 1, 96, f) == 96 && memcmp(before, after, 96) == 0,
@@ -725,7 +800,7 @@ static void test_each_and_generation(void) {
     kv_disk_each(d, each_one, &e);
     TEST_ASSERT(e.n == 1 && e.first[0] == 1000, "each lists this model's checkpoint only");
     unsigned long long g1 = kv_disk_generation(d);
-    float *kv = NULL;
+    void *kv = NULL;
     TEST_ASSERT(kv_disk_load(d, id, 64, &kv, 11) == 0 && kv_disk_generation(d) == g1,
                 "a load leaves it");
     free(kv);
@@ -1409,6 +1484,7 @@ int main(void) {
     test_roundtrip_and_reopen();
     test_budget();
     test_corrupt();
+    test_kv_types();
     test_hostile();
     test_not_files();
     test_temp_files();

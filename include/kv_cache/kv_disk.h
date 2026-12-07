@@ -5,13 +5,16 @@
  * kv_cache/kv_disk — the disk KV checkpoint store (ROADMAP 3.15, after
  * ds4's ds4_kvstore; docs/research/ds4-dwarfstar.md §4.3-4.4).
  *
- * A checkpoint is the F32 K and V rows of a token sequence's positions
- * [0, n) for every layer and KV head of the generic dense/GQA cache, with
- * the tokens. Each lives in a file of its own, <dir>/<16 hex digits>.dvkv,
+ * A checkpoint is the K and V rows of a token sequence's positions [0, n)
+ * for every layer and KV head of the generic dense/GQA cache, with the
+ * tokens, in the store's element type (KvDiskModel.kv_type): F32 for the
+ * CPU's cache, the device parts' own F16 or 8-bit form for theirs. Each
+ * lives in a file of its own, <dir>/<16 hex digits>.dvkv,
  * named by a hash of the model key, the request key and the tokens, and
  * holds:
  *
- *   header (KvDiskHeader, fixed size; the payload ABI KV_DISK_ABI)
+ *   header (KvDiskHeader, fixed size; the format KV_DISK_ABI, or
+ *     KV_DISK_ABI_F32 for an F32 payload)
  *   tokens (n_tokens int32)
  *   chunk hashes (one uint64 per KV_DISK_CHUNK positions of the payload)
  *   payload, from a 64-byte aligned offset: position-major, position p's
@@ -49,7 +52,12 @@
 #include "core/config.h"
 #include "core/run_state.h"
 
-#define KV_DISK_ABI         3
+/* The file format (KvDiskHeader.abi). Format 4 names the payload's
+ * element type in the header (kv_type); an F32 payload is still written
+ * as format 3, whose field is zero, so a build that reads only format 3
+ * keeps reading the CPU's checkpoints and removes the typed ones. */
+#define KV_DISK_ABI         4
+#define KV_DISK_ABI_F32     3
 #define KV_DISK_CHUNK       64            /* positions per chunk hash */
 #define KV_DISK_HALF_LIFE_S (6 * 3600)
 
@@ -61,7 +69,13 @@ typedef struct {
     int      n_kv_heads;
     int      head_dim;
     int      vocab;        /* token ids a checkpoint of this model may hold: [0, vocab) */
+    int      kv_type;      /* KvDiskKvType of the payload (kv_disk_model_kv_type) */
 } KvDiskModel;
+
+/* A payload's element type, numbered as backend.h's DvKvType (batch_core.c
+ * checks): KV_DISK_Q8 is per 32 elements an F16 scale then 32 int8 codes
+ * (34 bytes), and needs a head_dim that is a multiple of 32. */
+typedef enum { KV_DISK_F32 = 0, KV_DISK_F16 = 1, KV_DISK_Q8 = 2 } KvDiskKvType;
 
 typedef enum {
     KV_DISK_COLD = 1,      /* a cold prompt prefill */
@@ -75,7 +89,7 @@ typedef enum {
 typedef struct {
     int     *tokens;
     int      n_tokens;
-    float   *kv;
+    void    *kv;
     int      reason;
     uint64_t kv_key;       /* the request inputs the rows depend on (kvstore_key); 0 = none */
     uint64_t kv_bytes;     /* the bytes kv holds (a reused buffer may be larger); 0: n_tokens' */
@@ -89,8 +103,15 @@ typedef struct {
     long long writes, hits, misses, evictions, corrupt;
 } KvDiskStats;
 
-/* Bytes one position takes in the payload (K and V, every layer and head). */
+/* Bytes one position takes in the payload (K and V, every layer and head,
+ * in m's kv_type). */
 size_t kv_disk_bytes_per_pos(const KvDiskModel *m);
+
+/* Sets m's payload type to kv_type (KvDiskKvType) after kv_disk_model. A
+ * type other than F32 also goes into m's key, so stores of two types on
+ * one directory treat each other's files as another model's: never
+ * matched, never removed as invalid, evicted by the budget alone. */
+void kv_disk_model_kv_type(KvDiskModel *m, int kv_type);
 
 /* Opens (creating) dir with a budget of budget_bytes for every file in it,
  * and scans it. Returns 0, or -1 when dir cannot be created or read. */
@@ -138,7 +159,7 @@ int  kv_disk_match_tokens(KvDisk *d, uint64_t kv_key, const int *tokens, int n, 
 /* Reads positions [0, n) of checkpoint id into a malloc'd *kv (payload
  * layout) and counts a hit. Returns 0; -1 when the file is gone or
  * corrupt (it is removed and forgotten). */
-int  kv_disk_load(KvDisk *d, int id, int n, float **kv, int64_t now_s);
+int  kv_disk_load(KvDisk *d, int id, int n, void **kv, int64_t now_s);
 
 void kv_disk_stats(const KvDisk *d, KvDiskStats *st);
 
@@ -153,7 +174,8 @@ unsigned long long kv_disk_generation(const KvDisk *d);
 
 /* Payload rows to and from a RunState's generic F32 KV cache (contiguous
  * or paged: kv_row), positions [from, to): gather fills kv (positions
- * [0, to - from) of the payload), scatter writes them back. */
+ * [0, to - from) of the payload), scatter writes them back. An F32
+ * store's payload only. */
 void kv_disk_gather(const KvDiskModel *m, const RunState *s, int from, int to, float *kv);
 void kv_disk_scatter(const KvDiskModel *m, RunState *s, int from, int to, const float *kv);
 

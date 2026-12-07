@@ -45,7 +45,7 @@ typedef struct {
     uint64_t model_key;
     uint64_t kv_key;         /* KvDiskCkpt.kv_key */
     int32_t  n_layers, n_kv_heads, head_dim, n_tokens;
-    int32_t  reason, pad;
+    int32_t  reason, kv_type;   /* kv_type: KvDiskKvType, 0 in format 3 */
     int64_t  created_s;
     uint64_t payload_off;
     uint64_t meta_hash;      /* tokens and chunk table */
@@ -179,7 +179,16 @@ void kv_disk_model(KvDiskModel *m, const Config *cfg, uint64_t weights_id, uint6
 }
 
 size_t kv_disk_bytes_per_pos(const KvDiskModel *m) {
-    return 2u * (size_t)m->n_layers * (size_t)m->n_kv_heads * (size_t)m->head_dim * sizeof(float);
+    const size_t row = (size_t)m->n_kv_heads * (size_t)m->head_dim;   /* one layer's K */
+    const size_t row_bytes = m->kv_type == KV_DISK_F16  ? row * 2
+                             : m->kv_type == KV_DISK_Q8 ? row / 32 * 34
+                                                        : row * sizeof(float);
+    return 2u * (size_t)m->n_layers * row_bytes;
+}
+
+void kv_disk_model_kv_type(KvDiskModel *m, int kv_type) {
+    m->kv_type = kv_type;
+    if (kv_type != KV_DISK_F32) m->key = hash_fin(hash_bytes(m->key, &kv_type, sizeof(kv_type)));
 }
 
 static int n_chunks(int n_tokens) { return (n_tokens + KV_DISK_CHUNK - 1) / KV_DISK_CHUNK; }
@@ -309,12 +318,15 @@ static uint64_t payload_offset(int n_tokens) {
  * shared, so every field is untrusted: the shape is capped and the size
  * arithmetic checked, so no crafted header can wrap it. */
 static int header_ok(const KvDiskHeader *h, uint64_t file_bytes) {
-    if (memcmp(h->magic, KV_DISK_MAGIC, 8) != 0 || h->abi != KV_DISK_ABI ||
+    if (memcmp(h->magic, KV_DISK_MAGIC, 8) != 0 || h->kv_type < KV_DISK_F32 ||
+        h->kv_type > KV_DISK_Q8 ||
+        h->abi != (h->kv_type == KV_DISK_F32 ? KV_DISK_ABI_F32 : KV_DISK_ABI) ||
         h->header_bytes != sizeof(KvDiskHeader) || h->n_tokens < 1 ||
         h->n_layers < 1 || h->n_layers > KV_DISK_MAX_DIM || h->n_kv_heads < 1 ||
-        h->n_kv_heads > KV_DISK_MAX_DIM || h->head_dim < 1 || h->head_dim > KV_DISK_MAX_DIM)
+        h->n_kv_heads > KV_DISK_MAX_DIM || h->head_dim < 1 || h->head_dim > KV_DISK_MAX_DIM ||
+        (h->kv_type == KV_DISK_Q8 && h->head_dim % 32 != 0))
         return 0;
-    KvDiskModel m = { 0, h->n_layers, h->n_kv_heads, h->head_dim, 0 };
+    KvDiskModel m = { 0, h->n_layers, h->n_kv_heads, h->head_dim, 0, h->kv_type };
     const uint64_t bpp = kv_disk_bytes_per_pos(&m);   /* at most 2^39 with the caps */
     if (h->payload_off != payload_offset(h->n_tokens) || h->payload_off > file_bytes ||
         (uint64_t)h->n_tokens > (file_bytes - h->payload_off) / bpp)
@@ -327,7 +339,7 @@ static int header_ok(const KvDiskHeader *h, uint64_t file_bytes) {
  * and still be forged or written by a build that keyed differently. */
 static int entry_fits_model(const KvDisk *d, const KvDiskHeader *h, const int *tokens) {
     if (h->n_layers != d->m.n_layers || h->n_kv_heads != d->m.n_kv_heads ||
-        h->head_dim != d->m.head_dim)
+        h->head_dim != d->m.head_dim || h->kv_type != d->m.kv_type)
         return 0;
     for (int i = 0; i < h->n_tokens; i++)
         if (tokens[i] < 0 || tokens[i] >= d->m.vocab) return 0;
@@ -583,7 +595,8 @@ int kv_disk_write(const KvDiskWrite *d, const KvDiskCkpt *c, int64_t now_s) {
     KvDiskHeader h;
     memset(&h, 0, sizeof(h));
     memcpy(h.magic, KV_DISK_MAGIC, 8);
-    h.abi = KV_DISK_ABI;
+    h.abi = d->m.kv_type == KV_DISK_F32 ? KV_DISK_ABI_F32 : KV_DISK_ABI;
+    h.kv_type = d->m.kv_type;
     h.header_bytes = sizeof(h);
     h.model_key = d->m.key;
     h.kv_key = c->kv_key;
@@ -726,7 +739,7 @@ static void record_hit(KvDisk *d, KvDiskEntry *e, int fd, int64_t now_s) {
     d->st.hits++;
 }
 
-int kv_disk_load(KvDisk *d, int id, int n, float **kv, int64_t now_s) {
+int kv_disk_load(KvDisk *d, int id, int n, void **kv, int64_t now_s) {
     *kv = NULL;
     if (!d || id < 0 || id >= d->n || n < 1 || n > d->e[id].n_tokens) return -1;
     KvDiskEntry *e = &d->e[id];
@@ -743,7 +756,7 @@ int kv_disk_load(KvDisk *d, int id, int n, float **kv, int64_t now_s) {
         d->gen++;
         return -1;
     }
-    float *buf = (float *)malloc((size_t)upto * bpp);
+    void *buf = malloc((size_t)upto * bpp);
     int ok = buf && io_read(fd, buf, (size_t)upto * bpp, e->payload_off) == 0;
     for (int k = 0; ok && k < n_chunks(upto); k++) {
         int p0 = k * KV_DISK_CHUNK, p1 = p0 + KV_DISK_CHUNK < upto ? p0 + KV_DISK_CHUNK : upto;

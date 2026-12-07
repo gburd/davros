@@ -335,11 +335,12 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
 }
 
 /* 1 when the disk store applies to a session on states like s with pcache:
- * the generic F32 KV (what a checkpoint holds), all layers local; or a
- * device session (kv_dev), whose parts convert it. */
+ * the generic F32 KV in an F32 store (what its checkpoints hold), all
+ * layers local; or a device session (kv_dev), whose parts move it. */
 static int kv_disk_fits(const GenSession *g, const RunState *s, const PrefixCache *pcache) {
     return g->gp->kv_store && pcache && pcache->tokens && s &&
-           (g->kv_dev || (s->key_cache && s->kv_type == KV_TYPE_F32)) &&
+           (g->kv_dev || (s->key_cache && s->kv_type == KV_TYPE_F32 &&
+                          g->gp->kv_store->model.kv_type == KV_DISK_F32)) &&
            prompt_store_supported(g->mc) && !moe_is_recurrent(g->mc) && !dist_plan_active();
 }
 

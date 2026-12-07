@@ -274,7 +274,8 @@ typedef enum { DV_ATTN_HEAD = 0, DV_ATTN_GQA = 1 } DvAttention;
  *   DV_KV_Q8   per 32 elements an F16 scale then 32 int8 codes (34 bytes),
  *              the value code * scale; head_dim is a multiple of 32
  * A move between parts of one type copies bytes; dv_kv_to_f32 and
- * dv_kv_from_f32 convert for everything else (a disk checkpoint is F32). */
+ * dv_kv_from_f32 convert for everything else (a disk checkpoint keeps the
+ * parts' type when they share one, else F32: kv_disk.h's KvDiskKvType). */
 typedef enum { DV_KV_F32 = 0, DV_KV_F16 = 1, DV_KV_Q8 = 2 } DvKvType;
 
 typedef struct {

@@ -34,7 +34,7 @@ typedef struct {
     int (*pays)(void *ud, int have, int m);   /* 'L': KvFetch.pays */
     void *pays_ud;
 } KvLoadReq;
-typedef struct { int m, held; float *kv; } KvLoadRep;
+typedef struct { int m, held; void *kv; } KvLoadRep;
 
 static void ckpt_free(KvDiskCkpt *c) {
     if (!c) return;
@@ -720,7 +720,7 @@ int kvstore_put_begin(KvStore *k, KvKey key, const int *tokens, int n, int reaso
     c->reason = reason;
     c->kv_key = dk;
     c->tokens = (int *)malloc((size_t)n * sizeof(int));
-    c->kv = (float *)stage_take(k, bytes, &c->kv_bytes);
+    c->kv = stage_take(k, bytes, &c->kv_bytes);
     if (!c->tokens || !c->kv) { ckpt_done(k, c); kvstore_release(k, bytes); return -1; }
     memcpy(c->tokens, tokens, (size_t)n * sizeof(int));
     *out = c;
@@ -748,7 +748,8 @@ void kvstore_put_abort(KvStore *k, KvDiskCkpt *c) {
 
 int kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *tokens, int n,
                       int reason) {
-    if (!s || !s->key_cache || s->kv_type != KV_TYPE_F32) return -1;
+    if (!s || !s->key_cache || s->kv_type != KV_TYPE_F32 || k->model.kv_type != KV_DISK_F32)
+        return -1;
     KvDiskCkpt *c;
     if (kvstore_put_begin(k, key, tokens, n, reason, &c) != 0) return -1;
     if (!c) return 0;
@@ -794,7 +795,7 @@ void kvstore_note_load(KvStore *k, int m) {
 }
 
 int kvstore_load(KvStore *k, KvKey key, RunState *s, const int *tokens, int n, int have, int max) {
-    if (!s || !s->key_cache || n <= have + 1) return have;
+    if (!s || !s->key_cache || k->model.kv_type != KV_DISK_F32 || n <= have + 1) return have;
     KvFetch f = { key, tokens, n, have, max, NULL, have, -1, NULL, NULL };
     kvstore_fetch(k, &f);
     if (f.kv) kvstore_place(k, s, f.kv, have, f.m);

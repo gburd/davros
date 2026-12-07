@@ -5286,6 +5286,21 @@ static unsigned long long parts_kv_key(const ApiContext *ctx) {
     return h ? h : 1;
 }
 
+/* The element type of a --device parts' store (KvDiskKvType): the parts'
+ * own when they all keep one (a device's F16 or 8-bit KV moves as bytes),
+ * else F32, which holds every part's rows exactly (a CPU part's F32 beside
+ * a GPU part's F16). */
+static int parts_kv_type(const ApiContext *ctx) {
+    int type = -1;
+    for (int i = 0; i < ctx->n_parts; i++) {
+        DvKvIo io;
+        if (ctx->part_ops[i]->kv_io_info(ctx->parts[i], &io) != 0) return KV_DISK_F32;
+        if (type >= 0 && io.type != type) return KV_DISK_F32;
+        type = io.type;
+    }
+    return type == DV_KV_F16 || type == DV_KV_Q8 ? type : KV_DISK_F32;
+}
+
 /* --kv-disk-dir: the store, keyed by the model and the LoRA adapter (a
  * checkpoint of one is wrong for another). Snapshots, which copy F32 rows,
  * are what it holds: off where they are (MLA, Qwen3, hybrid, SSM, --kv-type
@@ -5309,7 +5324,10 @@ static void kv_store_setup(ApiContext *ctx) {
         /* The adapter is per request: each checkpoint carries its job's
          * KvKey (kvstore_key), not one fixed at setup. */
         kv_disk_model(&m, ctx->cfg, sc->kv_disk_weights_id, 0);
-        if (ctx->n_parts) ctx->parts_kv_key = parts_kv_key(ctx);
+        if (ctx->n_parts) {
+            ctx->parts_kv_key = parts_kv_key(ctx);
+            kv_disk_model_kv_type(&m, parts_kv_type(ctx));
+        }
     } else if (sc->kv_disk_dir && *sc->kv_disk_dir) {
         DLOG_WARN("[kv-disk] --kv-disk-dir is ignored: this model's KV cache (or --kv-type, or "
                   "--remote-layers) has no F32 rows to checkpoint");

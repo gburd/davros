@@ -172,7 +172,8 @@ int  kvstore_key(KvKey k, uint64_t *out);
  * caller never waits for the server, except a KV_DISK_SHUTDOWN put, which
  * asks the server first and so waits for the puts before it. Dropped (-1,
  * a put_drop) when the checkpoints waiting for the disk already hold
- * inflight_cap bytes. Returns 0 (put, or not worth one) or -1. */
+ * inflight_cap bytes. Returns 0 (put, or not worth one) or -1 (also for
+ * a store whose payload is not F32: a device parts' store). */
 int  kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *tokens, int n,
                        int reason);
 
@@ -181,9 +182,10 @@ int  kvstore_put_state(KvStore *k, KvKey key, const RunState *s, const int *toke
 /* Loads, into s's positions [have, m), the checkpoint under key sharing
  * the longest prefix m of tokens[0..n) when m > have (at most max positions; s holds
  * positions [0, have) of tokens already). Returns m, or have when nothing
- * longer was loaded. Waits for the server's read: kvstore_fetch and
- * kvstore_place are the same in two halves, for a caller that must not
- * wait (the batch core's device thread). */
+ * longer was loaded (always, for a store whose payload is not F32).
+ * Waits for the server's read: kvstore_fetch and kvstore_place (an F32
+ * store's) are the same in two halves, for a caller that must not wait
+ * (the batch core's device thread). */
 int  kvstore_load(KvStore *k, KvKey key, RunState *s, const int *tokens, int n, int have, int max);
 
 /* The read half of kvstore_load. In f: key, tokens[0..n), have and max;
@@ -201,7 +203,7 @@ typedef struct KvFetch {
     KvKey      key;
     const int *tokens;
     int        n, have, max;
-    float     *kv;
+    void      *kv;
     int        m, held;
     int      (*pays)(void *ud, int have, int m);
     void      *pays_ud;
@@ -209,7 +211,8 @@ typedef struct KvFetch {
 void kvstore_fetch(KvStore *k, KvFetch *f);
 
 /* The copy half: positions [have, m) of a kvstore_fetch buffer into s, a
- * memcpy per layer and head (kv_disk_scatter), counted as a load. */
+ * memcpy per layer and head (kv_disk_scatter), counted as a load. An F32
+ * store's buffer only (gen_session's kv_disk_fits keeps the others out). */
 void kvstore_place(KvStore *k, RunState *s, const float *kv, int have, int m);
 
 /* Counts a load of m positions a caller copied elsewhere (the batch
@@ -229,7 +232,8 @@ int  kvstore_worth(const KvStore *k, int n, int held, int reason);
  *     NULL when the store would not take it (returns 0) or on an error (-1).
  *   kvstore_put_gather: copies s's positions [from, to) into it, in any
  *     order of pieces, for a caller that must not spend the whole copy at
- *     once (the batch core's demote, row 3-62).
+ *     once (the batch core's demote, row 3-62). An F32 store's only (the
+ *     paged CPU pool's; a typed store serves device parts).
  *   kvstore_put_end: hands a filled one to the store (kvstore_put_state's
  *     cast); kvstore_put_abort frees one unfilled, uncounted. Either ends it.
  * Neither waits for the server (but a KV_DISK_SHUTDOWN put_begin, as

@@ -20,7 +20,9 @@
 #   - a checkpoint is loaded only under its own cache_salt, and two model
 #     files of one name and shape never load each other's;
 #   - a --device server writes them from the parts and loads them back into
-#     them (whole on the GPU, and split with the CPU); a CPU server loads none.
+#     them (whole on the GPU, and split with the CPU), in the parts' own KV
+#     type (F16 whole on the GPU, F32 beside a CPU part); a CPU server loads
+#     none.
 #   - with --parallel 4 the shutdown checkpoint holds the reply's positions
 #     too (the block cache's sequences), not only the prompt's; one request
 #     at a time, the snapshot store's conversations are written at shutdown;
@@ -472,18 +474,22 @@ fi
 # its live prefix record gave it the prompt (only the last prompt token
 # recomputed). The GPU's arithmetic keys them (KvKey.dev): a CPU server on
 # the directory loads none and answers as a cold one. Then the same with
-# 12 layers on the GPU and the rest on the CPU (two groups, --parallel 2).
-# Skipped without a device (E2E_KV_DEVICE, default vulkan).
+# 12 layers on the GPU and the rest on the CPU (two groups, --parallel 2),
+# and whole on the GPU with its 8-bit KV (--kv-type i8). Skipped without a
+# device (E2E_KV_DEVICE, default vulkan).
 KDEV="${E2E_KV_DEVICE:-vulkan}"
 if "$BIN" --list-devices 2>&1 | grep -qi "^[0-9]* ${KDEV%%:*} device"; then
-    for split in all 12; do
-        # --gpu-layers all keeps the model on the GPU (auto may pick the CPU).
-        dflags=(--device "$KDEV" --gpu-layers "$split")
+    for split in all i8 12; do
+        # --gpu-layers all keeps the model on the GPU (auto may pick the CPU);
+        # i8 is all with the device's 8-bit KV (--kv-type i8).
+        dflags=(--device "$KDEV" --gpu-layers "${split/i8/all}")
         [ "$split" = 12 ] && dflags+=(--parallel 2 --placement layers)
+        [ "$split" = i8 ] && dflags+=(--kv-type i8)
         clear_dir
         start "$PORT" "$TMP/j.log" "${dflags[@]}" || exit 1
-        kind=$(curl -s "http://127.0.0.1:$PORT/v1/config" |
-            python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["device"]["kind"])')
+        read -r kind dkv < <(curl -s --max-time 10 "http://127.0.0.1:$PORT/v1/config" |
+            python3 -c 'import json,sys; d=json.load(sys.stdin)["features"]["device"]
+print(d["kind"], d.get("kv_type"))')
         [ "$kind" != cpu ] || fail "--device $KDEV --gpu-layers $split served on the CPU"
         read -r _ dc_sha < <(chat "$PORT" 1)
         read -r _ dh_sha < <(chat "$PORT" 1)
@@ -492,6 +498,19 @@ if "$BIN" --list-devices 2>&1 | grep -qi "^[0-9]* ${KDEV%%:*} device"; then
         notices=$(grep -c 'kv-disk' "$TMP/j.log")
         [ "$nf" -ge 1 ] && pass "--device $KDEV ($split): the prompt's checkpoint is on disk" ||
             fail "--device $KDEV ($split): no checkpoint ($notices kv-disk notices)"
+        # It holds the parts' own KV type (row 3-66): the device's F16 or
+        # 8-bit form whole on the GPU (format 4, KvDiskHeader.abi and
+        # kv_type), F32 (format 3) when a CPU part's F32 sits beside it.
+        want=0
+        [ "$split" != 12 ] && want=$(case "$dkv" in f16) echo 1;; i8) echo 2;; *) echo 0;; esac)
+        [ "$split" = i8 ] && [ "$dkv" != i8 ] && fail "--kv-type i8 on $KDEV: the parts keep $dkv"
+        hdr=$(python3 -c '
+import glob, struct, sys
+b = open(sorted(glob.glob(sys.argv[1] + "/*.dvkv"))[0], "rb").read(56)
+print(struct.unpack_from("<I", b, 8)[0], struct.unpack_from("<i", b, 52)[0])' "$DIR")
+        [ "$hdr" = "$([ "$want" = 0 ] && echo 3 || echo 4) $want" ] &&
+            pass "--device $KDEV ($split): the checkpoint keeps the parts' KV type ($dkv: $hdr)" ||
+            fail "--device $KDEV ($split): format and type '$hdr', want type $want ($dkv)"
         start "$PORT" "$TMP/k.log" "${dflags[@]}" || exit 1
         read -r _ dw_sha < <(chat "$PORT" 1)
         lt=$(disk "$PORT" loaded_tokens)

@@ -189,7 +189,7 @@ typedef struct BatchCoreFetch {
     KvKey           key;
     int            *tokens;   /* the prompt, copied */
     int             n, have, max;
-    float          *kv;       /* the result (kvstore_fetch): positions [0, m), NULL none */
+    void           *kv;       /* the result (kvstore_fetch): positions [0, m), NULL none */
     int             m, held;
     /* Bytes it holds against the store's read_cap (batch_core_fetch_reserve):
      * a bound on its buffer, lowered once the read is done (a miss holds

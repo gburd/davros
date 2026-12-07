@@ -4,6 +4,33 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: device disk checkpoints keep the parts' KV type (wip/w9-kv, ROADMAP 3.15, row 3-66)
+
+- What: KvDiskModel.kv_type (KvDiskKvType, numbered as DvKvType) is the payload's element type;
+  kv_disk_bytes_per_pos follows it, and the header's former pad field carries it. A typed
+  payload is file format 4 (KV_DISK_ABI); an F32 one is still written as format 3
+  (KV_DISK_ABI_F32), so the CPU's files are byte-for-byte what they were and an older build keeps
+  reading them; a header whose format and type disagree is removed as invalid.
+  kv_disk_model_kv_type folds a type other than F32 into the model key. kv_store_setup gives a
+  --device parts' store the parts' common type (parts_kv_type: F16 or Q8 when every part keeps
+  it, else F32), and kvio_run moves each K or V row as bytes when the part's type is the store's,
+  else through F32 (a CPU part beside a GPU part). kvstore_put_state, kvstore_load and
+  gen_session's kv_disk_fits refuse a typed store on the host-RunState paths.
+- Why: the F32 payload doubled what an F16 device checkpoint wrote, held and loaded (Qwen2.5-7B
+  115 KB a token against 57 KB), so a load lost to recomputing more often (3-56's F8 timing).
+  The load-or-compute line (kvio_pays) takes measured seconds per position, which now cover the
+  smaller rows: it needs no byte count of its own.
+- Format: an older build sees a format 4 file as another ABI and removes it at its scan (the
+  directory is a cache; the 3-15 rule). Keying the type, rather than matching F32 files from an
+  F16 store and converting, keeps a CPU-built (F32) store and a device store from treating each
+  other's files as corrupt; a device's F32 checkpoints from before this change (3-56, not yet
+  released) are another model's to an F16 store: never loaded, evicted by the budget.
+- Tests: test_kv_disk test_kv_types (sizes and keys per type, an F16 round trip as the same
+  bytes, the format-4 header, an F32 store leaves the F16 file alone and still writes format 3, a
+  format 4 header claiming F32 is removed; four plants, each failing alone). e2e_kv_disk section
+  10 checks the written header: whole on the GPU format 4 with the parts' type (F16, and with
+  --kv-type i8 the 8-bit form), split with the CPU format 3 F32.
+
 ### 2026-12-07: a store without its writer drops before evicting, warns once, counts by cause (wip/w8-kvstore-rows, ROADMAP 3.9, row 3-74)
 
 - What: `put_cast` asks `writer_find` before `kv_disk_put_prepare`, so a put with no writer
