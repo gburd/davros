@@ -255,17 +255,35 @@ th = [threading.Thread(target=one, args=(k,)) for k in range(n)]
 print(len(set(out)), hashlib.sha1(out[0].encode()).hexdigest()[:12])
 PY
 }
-# kb <pid> <field>: a /proc status field of the server under start's timeout.
-kb() { awk -v k="$2:" '$1 == k { print $2 }' "/proc/$(pgrep -P "$1" | head -1)/status"; }
+# kb <pid> <VmRSS|VmHWM>: the server's (start's timeout's child's) resident
+# and peak resident KB: /proc on Linux; ps and procstat -r (the rusage
+# maximum RSS, VmHWM's counterpart) where /proc has no status file
+# (FreeBSD). Empty when neither answers.
+kb() {
+    local p; p=$(pgrep -P "$1" | head -1)
+    if [ -r "/proc/$p/status" ]; then
+        awk -v k="$2:" '$1 == k { print $2 }' "/proc/$p/status"
+    elif [ "$2" = VmRSS ]; then
+        ps -o rss= -p "$p" 2>/dev/null | tr -d ' '
+    else
+        procstat -r "$p" 2>/dev/null | awk '/maximum RSS/ { print $(NF - 1) }'
+    fi
+}
 # peak <log>: a server on the directory takes the burst of 8; prints
 # "peak_growth_kb loads distinct sha". The caller sets the environment.
 peak() {
     start "$PORT" "$1" --parallel 8 --ctx-size 8192 || return 1
     sleep 1
-    local r0 rs line
+    local r0 rs hwm line
     r0=$(kb "$SPID" VmRSS)
     rs=$(burst "$PORT" 8)
-    line="$(($(kb "$SPID" VmHWM) - r0)) $(disk "$PORT" loads) $rs"
+    hwm=$(kb "$SPID" VmHWM)
+    # No RSS reading prints "-" for the growth: the caller skips the check.
+    if [ -n "$r0" ] && [ -n "$hwm" ]; then
+        line="$((hwm - r0)) $(disk "$PORT" loads) $rs"
+    else
+        line="- $(disk "$PORT" loads) $rs"
+    fi
     # Stopped before the line goes out: read returns on it, and the next
     # server must not find this one still on the port.
     stop "$SPID"
@@ -278,11 +296,15 @@ stop "$SPID"
 buf_kb=$(($(find "$DIR" -name '*.dvkv' -printf '%s\n' | head -1) / 1024))
 read -r g_def l_def d_def s_def < <(peak "$TMP/r1.log")
 read -r g_cap l_cap d_cap s_cap < <(DAVROS_TEST_KV_READ_MB=1 peak "$TMP/r2.log")
+if [ "$g_def" = - ] || [ "$g_cap" = - ]; then
+    echo "  (skipped: read cap: no peak RSS on this host (no /proc status, ps or procstat -r))"
+else
 [ "$l_def" -ge 1 ] && [ "$l_cap" -ge 1 ] && [ "$d_def" = 1 ] && [ "$d_cap" = 1 ] &&
     [ "$s_def" = "$cold4c" ] && [ "$s_cap" = "$cold4c" ] &&
     [ "$g_cap" -le $((buf_kb * 9 / 4)) ] && [ "$g_def" -ge $((g_cap + buf_kb / 2)) ] &&
     pass "8 loads at once: peak +$((g_cap / 1024)) MB capped, +$((g_def / 1024)) MB not" ||
     fail "read cap: peak +$g_cap KB capped, +$g_def KB not, a read $buf_kb KB, loads $l_cap $l_def"
+fi
 [ "$d_cap $s_cap $d_def $s_def" = "1 $cold4c 1 $cold4c" ] ||
     echo "  (replies: $d_cap $s_cap / $d_def $s_def)"
 find "$DIR" -mindepth 1 -delete
