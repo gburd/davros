@@ -4,6 +4,16 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: the MoE split's stream probe stops once the host is slow and streaming won (wip/w9-tools, row 5-169)
+
+- What: vk_model.c stream_probe stops doubling the row count at a count where the host's layer
+  took over 0.5 s and streaming already won there (STREAM_PROBE_STOP_S).
+- Why: with the unfused host path (DAVROS_MOE_FUSED=0) the probe timed 8..512 rows, 133-147 s of
+  start on arnold (512 rows alone 18 s of host time); now 3 row counts and a 6 s start, with the
+  same answer (streaming from 8 rows). The fused path never meets the stop (streaming loses at
+  every count on arnold's UHD 630), so its probe is unchanged.
+- Affected: src/gpu/vk_model.c, tests/e2e_moe_split.sh.
+
 ### 2026-12-07: the disk store frees kept put buffers once idle (wip/w9-tools, row 3-77)
 
 - What: the writer child waits for work with a timeout (stage_idle_ns, KVSTORE_STAGE_IDLE_S 5 s)

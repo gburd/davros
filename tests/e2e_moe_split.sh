@@ -327,6 +327,25 @@ print(json.load(sys.stdin)["features"]["placement"]["moe_cache_mib"])')
     else
         fail "DAVROS_MOE_FUSED=0 --moe-cache-mib server never became ready"
     fi
+    # The stream probe with the unfused host path (row 5-169): it stops
+    # doubling once the host's layer takes over 0.5 s and streaming has won
+    # there, so it measures a few row counts, not all eight (512 rows alone
+    # took 18 s of host time on arnold), and still streams.
+    t0=$(date +%s)
+    if DAVROS_MOE_FUSED=0 start_server --device "$DEV" --cpu-moe; then
+        took=$(($(date +%s) - t0))
+        line=$(grep -m1 "^\[moe-split\] a prompt step's expert layer" "$TMP/server.log")
+        counts=$(echo "$line" | grep -o '[0-9]* rows [0-9.]*/' | wc -l)
+        stop_server
+        if [ "$counts" -ge 1 ] && [ "$counts" -lt 7 ] &&
+           echo "$line" | grep -q 'streaming from [1-9]'; then
+            pass "DAVROS_MOE_FUSED=0 stream probe: $counts row counts, streams, up in ${took} s"
+        else
+            fail "DAVROS_MOE_FUSED=0 stream probe: $counts counts in ${took} s: ${line:0:200}"
+        fi
+    else
+        fail "DAVROS_MOE_FUSED=0 --cpu-moe server never became ready (the stream probe)"
+    fi
 fi
 
 # The two-group decision is cached (5-124): a second start with the same

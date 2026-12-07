@@ -2971,7 +2971,12 @@ static void probe_layer(VkModel *m, int i, const float *x, float *xc, int n, int
  * queue beside compute, max(fill, copy + GPU) when they run in turn.
  * Returns the smallest row count from which that is below the host's time
  * at every count measured, or 0 (never). About 1 s for Qwen3-30B-A3B on an
- * RTX 3070 Ti. */
+ * RTX 3070 Ti. The doubling stops at a count where the host took over
+ * STREAM_PROBE_STOP_S and streaming already won: the host's time grows
+ * with the rows faster than the streamed one, so a slow host path (no
+ * fused expert kernels: 18 s at 512 rows on arnold) would spend minutes
+ * confirming it (row 5-169). */
+#define STREAM_PROBE_STOP_S 0.5
 static int stream_probe(VkModel *m) {
     int i = 0, from = 0;
     while (i < m->n_layers && !host_layer(m->host->layers, m->l0 + i)) i++;
@@ -2985,12 +2990,16 @@ static int stream_probe(VkModel *m) {
      * timed first ran at 4 GB/s against 13 on the RTX 3070 Ti). */
     if (i < m->n_layers && x && xc) {
         stream_fill(m, i, 0);
-        (void)probe_copy(m, i);
+        const double warm_copy = probe_copy(m, i);   /* slower than tcp: the stop errs late */
         probe_rows_fill(x, m->max_rows, m->dim);
         for (int n = 8; np < PROBE_N; n *= 2) {
             rows[np] = n < m->max_rows ? n : m->max_rows;
             probe_layer(m, i, x, xc, rows[np], 2, &tc[np], &tf[np], &tg[np]);
-            if (rows[np++] == m->max_rows) break;
+            const double gpu = m->st_xfer ? (warm_copy > tg[np] ? warm_copy : tg[np])
+                                          : warm_copy + tg[np];
+            const double ts = tf[np] > gpu ? tf[np] : gpu;
+            const int won = tc[np] > 0 && ts > 0 && ts < tc[np];
+            if (rows[np++] == m->max_rows || (won && tc[np - 1] > STREAM_PROBE_STOP_S)) break;
         }
         tcp = probe_copy(m, i);
     }
