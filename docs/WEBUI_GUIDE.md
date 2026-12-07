@@ -462,7 +462,9 @@ half again as often, but most of the cache's evictions still come too fast for o
 the later turns start within the noise of no copies at all; with the default `--kv-disk-mb`
 the store holds only about half of the 48, so it drops files before their conversations
 return. When every prompt is new the copies save nothing, and cost nothing measurable either.
-A conversation the cache drops before its copy finished is
+The store keeps the buffers of written checkpoints for the next ones, up to 1 GiB; once the
+disk has had nothing to write for 5 s it frees them (a burst of 4 clients left 0.4-0.8 GB
+held before). A conversation the cache drops before its copy finished is
 counted in `demote_missed` (`/v1/prompt_cache`, and `davros_kv_disk_demote_missed_total` in
 `/metrics`); its prompt's own checkpoint may still be on disk. A checkpoint the store could
 not write counts in `write_drops`, and in `/metrics` by cause

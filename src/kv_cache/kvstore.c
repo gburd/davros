@@ -71,8 +71,8 @@ static void *stage_take(KvStore *k, uint64_t bytes, uint64_t *size) {
  * kept ones and the puts still waiting stay within inflight_cap together
  * (so keeping them never holds more memory than a burst of puts may),
  * else freed. A full set gives up its smallest for a larger one. Any
- * thread. shortcut: kept buffers stay until reused or kvstore_fini; free
- * them on memory pressure if an idle server's RSS ever matters. */
+ * thread. The writer frees what is kept once the disk has been idle
+ * KVSTORE_STAGE_IDLE_S (stage_drop). */
 static void stage_give(KvStore *k, void *buf, uint64_t bytes) {
     if (!buf) return;
     void *out = NULL;
@@ -96,6 +96,25 @@ static void stage_give(KvStore *k, void *buf, uint64_t bytes) {
     }
     free(out);
     free(buf);
+}
+
+/* Frees every kept payload buffer: after a burst an idle server would
+ * otherwise hold up to inflight_cap of them (row 3-77, review w8-batch2-6
+ * F7). Any thread. Returns the bytes freed. */
+static uint64_t stage_drop(KvStore *k) {
+    void *out[KVSTORE_STAGE_MAX] = { NULL };
+    uint64_t freed = 0;
+    if (k->stage_mu && xtc_amutex_lock(k->stage_mu, -1) == XTC_OK) {
+        for (int i = 0; i < KVSTORE_STAGE_MAX; i++) {
+            out[i] = k->stage[i];
+            k->stage[i] = NULL;
+        }
+        freed = k->stage_bytes;
+        k->stage_bytes = 0;
+        (void)xtc_amutex_unlock(k->stage_mu);
+    }
+    for (int i = 0; i < KVSTORE_STAGE_MAX; i++) free(out[i]);
+    return freed;
 }
 
 /* A checkpoint the server is done with: its payload goes back to the
@@ -330,14 +349,23 @@ static int writer_drain(const KvStore *k, uint64_t *server_ref) {
 /* The writer child's body (arg: the KvStore). It touches no index: each
  * 'W' is a checkpoint the server has made room for and named, written
  * whole under a temporary name and renamed into place (kv_disk_write).
- * It ends on a kill, or after the server once the app drains. */
+ * After KVSTORE_STAGE_IDLE_S with no message and no write waiting it
+ * frees the kept put buffers (stage_drop, under their own lock): a put
+ * that was cancelled or not worth writing keeps one without waking the
+ * writer, so the wait is a plain timeout. It ends on a kill, or after the
+ * server once the app drains. */
 void kvstore_writer_main(void *arg) {
-    const KvStore *k = (const KvStore *)arg;
+    KvStore *k = (KvStore *)arg;
     uint64_t server_ref = 0;
     for (;;) {
         void *msg = NULL;
         size_t sz = 0;
-        if (xtc_recv(&msg, &sz, -1) != XTC_OK) return;
+        const int rc = xtc_recv(&msg, &sz, k->stage_idle_ns);
+        if (rc == XTC_E_AGAIN) {
+            if (atomic_load(&k->inflight) == 0) (void)stage_drop(k);
+            continue;
+        }
+        if (rc != XTC_OK) return;
         if (sz == sizeof(KvWriteMsg) && ((const char *)msg)[0] == 'W') {
             KvWriteMsg w;
             memcpy(&w, msg, sizeof(w));
@@ -585,6 +613,7 @@ int kvstore_init(KvStore *k, const char *dir, uint64_t budget_bytes, const KvDis
     if (m) k->model = *m;
     k->min_tokens = min_tokens > 0 ? min_tokens : 1;
     k->inflight_cap = KVSTORE_INFLIGHT_CAP;
+    k->stage_idle_ns = KVSTORE_STAGE_IDLE_S * 1000000000LL;
     k->read_cap = KVSTORE_READ_CAP;
     if (kvstore_enabled(k) && xtc_amutex_create(&k->stage_mu) != XTC_OK) k->stage_mu = NULL;
     k->child.size = sizeof(k->child);

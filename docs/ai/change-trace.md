@@ -4,6 +4,16 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: the disk store frees kept put buffers once idle (wip/w9-tools, row 3-77)
+
+- What: the writer child waits for work with a timeout (stage_idle_ns, KVSTORE_STAGE_IDLE_S 5 s)
+  and frees the kept put buffers (stage_drop) when nothing waits for the disk.
+- Why: 3-62 keeps up to inflight_cap (1 GiB) of written puts' buffers for reuse; after a burst an
+  idle server held them (review w8-batch2-6 F7). c7i, 4 returning-conversation clients, with the
+  idle-core fix: RSS 4.11-4.14 -> 3.31 GB within 8-10 s of the last write in 4 of 4 runs, against
+  4.11-4.14 GB for 30 s without.
+- Affected: src/kv_cache/kvstore.c, include/kv_cache/kvstore.h, tests/test_kv_disk.c.
+
 ### 2026-12-08: an idle core finishes the demote under way (wip/w9-tools, rows 3-62, 3-77)
 
 - What: batch_core_run's and batch_core_iterate's CPU path run demote_step once more after

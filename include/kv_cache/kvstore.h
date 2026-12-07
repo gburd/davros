@@ -79,12 +79,14 @@ typedef struct KvStore {
     uint64_t        inflight_cap;   /* KVSTORE_INFLIGHT_CAP; tests may lower it */
     /* Payload buffers of written puts, kept for the next put so its copy
      * takes no page faults on the caller's thread (kvstore_stage_take):
-     * at most KVSTORE_STAGE_MAX of them, inflight_cap bytes together. */
+     * at most KVSTORE_STAGE_MAX of them, inflight_cap bytes together,
+     * freed by the writer once the disk has been idle KVSTORE_STAGE_IDLE_S. */
     struct xtc_amutex *stage_mu;
     void           *stage[KVSTORE_STAGE_MAX];
     uint64_t        stage_sz[KVSTORE_STAGE_MAX];
     uint64_t        stage_bytes;
     atomic_llong    stage_hits;     /* puts that took a kept buffer (tests) */
+    int64_t         stage_idle_ns;  /* KVSTORE_STAGE_IDLE_S; tests may lower it */
     /* Bytes of read buffers the batch core's jobs hold, from the read's
      * start until the job starts or ends (kvstore_read_reserve). */
     atomic_llong    reading;
@@ -144,6 +146,10 @@ int  kvstore_enabled(const KvStore *k);
  * child, and the puts handed to an incarnation that died are dropped
  * (counted in put_drops). On the drain it stays until the server ends. */
 #define KVSTORE_WRITER "kvstore-writer"
+
+/* Seconds the disk stays idle (no write, none waiting) before the writer
+ * frees the put buffers kept for reuse (row 3-77). */
+#define KVSTORE_STAGE_IDLE_S 5
 void kvstore_prepare(KvStore *k, xtc_reg_t *reg);
 void kvstore_writer_main(void *arg);
 

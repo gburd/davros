@@ -1438,6 +1438,18 @@ static void pieces_driver(void *arg) {
     (void)kvstore_put_end(k, p, key0);
     wait_written(2);
     TEST_ASSERT_EQ((int)k->stage_bytes, 0, "but a buffer over the cap is not kept");
+
+    /* Row 3-77: a kept buffer is freed once the disk has been idle
+     * stage_idle_ns (2 s here, set before the app started). */
+    for (int i = 0; i < 32; i++) toks[i] = 9700 + i;
+    (void)kvstore_put_begin(k, key0, toks, 32, KV_DISK_COLD, &p);
+    TEST_ASSERT(p != NULL, "a put under the cap");
+    kvstore_put_gather(k, p, &s, 0, 32);
+    (void)kvstore_put_end(k, p, key0);
+    wait_written(3);
+    TEST_ASSERT(k->stage_bytes > 0, "its buffer is kept once written");
+    (void)xtc_proc_sleep(2 * k->stage_idle_ns + 1000000000LL);
+    TEST_ASSERT_EQ((long long)k->stage_bytes, 0LL, "and freed after the disk was idle");
     atomic_store(&g_pdone, 1);
 }
 
@@ -1455,6 +1467,7 @@ static void test_put_pieces(void) {
     clear_dir();
     KvDiskModel m = model(11);
     kvstore_init(&g_ps, g_dir, 1 << 20, &m, 1);
+    g_ps.stage_idle_ns = 2000000000LL;
     xtc_app_opts_t ao = XTC_APP_OPTS_INIT;
     ao.no_tuning_check = 1;
     TEST_ASSERT(xtc_app_create(&ao, &g_papp) == XTC_OK, "app");
