@@ -175,7 +175,7 @@ it. "Not planned" is a decision, not a gap in this list.
 | Apple Metal; Intel SYCL/Level Zero; a run of the HIP backend on AMD hardware (built 2026-11-26, untested) | 5.3, 5.5, 5.14 |
 | NPUs (Intel OpenVINO, AMD XDNA, Apple ANE) | 5.7 |
 | Several GPUs per model (layers over devices, tensor parallel); multi-host tensor parallel | 5.6 |
-| macOS on x86-64 and the M4 serving gap (arm64 builds and passes, 2026-11-27); macOS CI | Stage 4 items 1, 5 |
+| macOS on x86-64 and the M4 serving gap (arm64 builds and passes, 2026-11-27) | Stage 4 items 1, 5 |
 | An AVX-512 run of the released binary's AVX-512 kernel copy (x86 without AVX2 done 2026-11-26: the release binary carries baseline, AVX2 and AVX-512 copies and a start-up CPU check) | Stage 4 item 1 |
 | DeepSeek-V3.2/V4, GLM-4.5/4.6 and 5.x, Qwen3-Next, Qwen3.5-MoE | 5.9 (the cannot-run table above names each block) |
 | Zamba2, RWKV, LFM2 | 5.9 (B17, B18) |
@@ -895,7 +895,8 @@ to follow.
    dyld had freed, and free RAM was all of physical memory. SmolLM2-1.7B Q8_0 serving at 4
    threads, 64-token replies, against llama.cpp's CPU build (`6d8a888`, Metal off): c1 27.7
    tok/s against 30.2, c4 55.4 against 70.9, c16 62.5 against 88.4. Open: the batched NEON
-   path on the M4 (c16 TPOT 220 ms against 81), x86-64 macOS, Metal, macOS CI.)
+   path on the M4 (c16 TPOT 220 ms against 81), x86-64 macOS, Metal. macOS CI: no standing runner; EC2 Mac
+   instances when a change needs them, owner 2026-12-07.)
 6. Each platform's GPU path: Vulkan on FreeBSD (nuc's Radeon) and Windows (Arc, wini/wixi), CUDA
    on Windows, the NPU on wixi (5.7). (M) (**2026-11-24, Windows**: MSVC builds master with 0
    warnings and `--quantize` writes the same bytes as on Linux; on wini's Arc 140V `test_vk_ops`
@@ -1577,3 +1578,4 @@ Settled by the owner, 2026-12-07 (wave 8's rows that needed a ruling on "done"):
 | 5.14's "on every backend" (row 5-93) | Vulkan and CUDA (HIP inherits CUDA's code). Done per feature when a GPU part runs it with greedy text equal to the CPU's on one model and the refusal is gone. |
 | The ds4 comparison (row 5-60) | Follows 5.9's ds4 families (DeepSeek-V3.2 and V4) and lands after them. |
 | `--isolate-engine` with other placements (row 2-19) | For Stages 1-5, `--isolate-engine` implies `--placement single`. Isolation under the split, data and MoE placements is later work. |
+| macOS CI (row 4-18) | No standing macOS runner: nothing depends on one being up. macOS is built and tested on an EC2 Mac instance (`mac-m4.metal`, `mac1.metal` for x86-64) when a change needs it. |
