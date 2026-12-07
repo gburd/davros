@@ -47,6 +47,7 @@
 #define ENC_KIND_BERT   0
 #define ENC_KIND_NOMIC  1
 #define ENC_KIND_MODERN 2
+#define ENC_KIND_RMS    3   /* neo-bert, eurobert: RMSNorm pre-norm layers, SwiGLU */
 
 /* FFN activations (EncoderWeights.act). */
 #define ENC_ACT_GELU      0   /* bert: GELU with erf, not gated */
@@ -125,7 +126,9 @@ typedef struct EncoderWeights {
     int          n_layers, dim, n_heads, ff, vocab, n_pos;
     int          kind;            /* ENC_KIND_* */
     int          act;             /* ENC_ACT_* */
-    int          rope;            /* 1: NEOX RoPE (nomic-bert, modern-bert); 0: position rows */
+    int          rope;            /* 1: RoPE (all but bert); 0: position rows */
+    int          rope_norm;       /* RoPE on (v[2i], v[2i+1]) (neo-bert); else rotate-half */
+    int          rms;             /* 1: RMSNorm without bias (neo-bert, eurobert); 0: LayerNorm */
     float        rope_theta;
     float        rope_theta_swa;  /* modern-bert: RoPE base of the windowed layers */
     int          swa_window;      /* modern-bert: window width (a position sees +-swa_window/2) */

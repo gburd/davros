@@ -403,6 +403,7 @@ VkEnc *vk_enc_create(VkCtx *vk, const EncoderWeights *ew, char *err, size_t err_
     e->dim = ew->dim; e->nh = ew->n_heads; e->hd = ew->dim / ew->n_heads;
     /* Step 1: what the kernels take. */
     if (e->hd % 4 || e->hd > 128 || e->hd * e->nh != e->dim) FAIL("a head width the GPU attention does not take");
+    if (ew->rms) FAIL("NeoBERT and EuroBERT (RMSNorm encoders) run on the CPU only");
     if (attn_shared_bytes(e->hd) > vk_shared_bytes(vk)) FAIL("the device has too little shared memory for this head width");
     if (ew->rope && !vk_model_host()) FAIL("the Vulkan module was not given the host's helpers");
     if (make_pipes(e) != 0) FAIL("could not create the encoder pipelines");

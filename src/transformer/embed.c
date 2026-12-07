@@ -25,13 +25,15 @@ int embed_tokenize(const Config *cfg, Tokenizer *tok, const char *text, size_t l
     if (!cfg || !tok || !text || !ids || cap < 3) return -1;
     int n = 0;
     /* llama.cpp tokenizes with add_special: BOS ([CLS]) where the vocab
-     * adds one, then [SEP] for WordPiece or EOS where add_eos_token says. */
+     * adds one, then [SEP] for WordPiece or EOS where add_eos_token says
+     * (EuroBERT: no separator, EOS <|end_of_text|> last). */
     const int bos = tok->add_bos_token ? (cfg->bos_token_id >= 0 ? cfg->bos_token_id : tok->bos_token_id) : -1;
     if (bos >= 0) ids[n++] = bos;
     int k = tokenizer_encode(tok, text, len, ids + n, cap - n - 1);
     if (k < 0) return -1;
     n += k;
-    const int tail = cfg->is_encoder ? cfg->sep_token_id : (cfg->add_eos_token ? cfg->eos_token_id : -1);
+    const int eos = cfg->add_eos_token ? cfg->eos_token_id : -1;
+    const int tail = cfg->is_encoder && cfg->sep_token_id >= 0 ? cfg->sep_token_id : eos;
     if (tail >= 0) ids[n++] = tail;
     return n;
 }

@@ -46,3 +46,16 @@ tokens, and a short one) with laya 0.4.15's answers under PyTorch fp32 on the CP
 (`Agent.system_one`, probabilities unrounded): its `input_tokens` (1024 per question when a
 state is cut) and probabilities. llama.cpp does not cut at `max_len`; davros does when the file
 carries `modern-bert.decision.max_len`, which `tools/convert_laya.sh` writes.
+
+`embed_neobert.json` and `embed_eurobert.json` (2026-12-07) hold `xlmr_embed_inputs.txt`'s six
+inputs through chandar-lab/NeoBERT (MIT) and EuroBERT/EuroBERT-210m (Apache-2.0): the token ids
+with add_special (`"tokens"`), `"hf"` (transformers 5.5 float32 on the CPU, each input alone, the
+normalized CLS row for NeoBERT as its model card does, the normalized mean of the last hidden
+state for EuroBERT) and `"llamacpp"` (llama.cpp 7d7f028 `--embeddings -fa off` on its converter's
+F32 GGUFs). transformers 5.x runs both models' remote code with uninitialized weights and RoPE
+buffers, so the reference reloads the checkpoint after `from_pretrained` and recomputes the RoPE
+buffers; a float64 forward written from the published code agrees with it to 2e-7. EuroBERT's
+GGUF comes from the converter's `EuroBertModel` (the checkpoint without `lm_head.weight`,
+`classifier_pooling` mean, a sentence-transformers mean pooling config). llama.cpp agrees with
+transformers on EuroBERT (2e-7) but not on NeoBERT (0.76): NeoBERT's fused QKV rows are per head,
+`[q_h | k_h | v_h]`, which llama.cpp's converter keeps and its graph splits as `[Q | K | V]`.

@@ -11,6 +11,9 @@
 #   DAVROS_XLMR_RERANK        BAAI/bge-reranker-v2-m3
 #   DAVROS_QWEN3_RERANK       Qwen/Qwen3-Reranker-0.6B (a causal reranker, arch qwen3)
 #   DAVROS_LAYA_MODEL         typed-decisions as tools/convert_laya.sh writes it (F32)
+#   DAVROS_NEOBERT_EMBED      chandar-lab/NeoBERT (MIT), llama.cpp's converter, F32
+#   DAVROS_EUROBERT_EMBED     EuroBERT/EuroBERT-210m (Apache-2.0), F32 as a mean-pooled
+#                             EuroBertModel (tests/assets/encoder_ref/README.md)
 # The references are llama.cpp 7d7f028 (-fa off) outputs for the same
 # requests (tests/assets/encoder_ref/README.md):
 #   - davros --embed and /v1/embeddings: the token ids and counts llama.cpp
@@ -67,10 +70,11 @@ trap cleanup EXIT
 
 ALL_MODELS="${DAVROS_MODERNBERT_EMBED:-}${DAVROS_MODERNBERT_RERANK:-}${DAVROS_DECISION_MODEL:-}"
 ALL_MODELS="$ALL_MODELS${DAVROS_XLMR_EMBED:-}${DAVROS_XLMR_RERANK:-}${DAVROS_QWEN3_RERANK:-}"
-ALL_MODELS="$ALL_MODELS${DAVROS_LAYA_MODEL:-}"
+ALL_MODELS="$ALL_MODELS${DAVROS_LAYA_MODEL:-}${DAVROS_NEOBERT_EMBED:-}${DAVROS_EUROBERT_EMBED:-}"
 if [ -z "$ALL_MODELS" ]; then
     echo "  [FAIL] no model: set DAVROS_MODERNBERT_EMBED, DAVROS_MODERNBERT_RERANK, DAVROS_DECISION_MODEL," \
-         "DAVROS_XLMR_EMBED, DAVROS_XLMR_RERANK, DAVROS_QWEN3_RERANK and/or DAVROS_LAYA_MODEL"
+         "DAVROS_XLMR_EMBED, DAVROS_XLMR_RERANK, DAVROS_QWEN3_RERANK, DAVROS_LAYA_MODEL," \
+         "DAVROS_NEOBERT_EMBED and/or DAVROS_EUROBERT_EMBED"
     exit 1
 fi
 
@@ -872,6 +876,44 @@ PY
         || fail "bad unknown_token_id, --server (exit $rc: $(echo "$out" | grep -v '^\[API\]' | tail -2))"
     find "$TMP" -name bad-tok.gguf -delete
 fi
+
+# ── NeoBERT and EuroBERT (RMSNorm encoders, CPU only) ───────────────────────
+# rms_embed <model> <label> <reference>: /tokenize gives transformers' ids
+# between its specials ([CLS] .. [SEP]; EuroBERT .. <|end_of_text|>), usage
+# their sum with the specials, and /v1/embeddings within 1e-5
+# of transformers float32 (embed_<m>.json "hf"). llama.cpp 7d7f028 agrees on
+# EuroBERT (2e-7); its NeoBERT splits NeoBERT's per-head QKV rows as blocks,
+# so davros is held to transformers alone there.
+rms_embed() {
+    start "$1" || { fail "$2 embedding server starts"; return; }
+    r=$("$PY" - "$PORT" "$REF" "$3" <<'PY'
+import json, sys, urllib.request
+port, ref, name = sys.argv[1], sys.argv[2], sys.argv[3]
+def post(path, body):
+    r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(),
+                               headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(r, timeout=300) as f: return json.loads(f.read())
+want = json.load(open(f"{ref}/embed_{name}.json"))
+texts = [l for l in open(f"{ref}/xlmr_embed_inputs.txt").read().split("\n") if l]
+got = post("/v1/embeddings", {"input": texts})
+# /tokenize adds no end token: compare the text's ids between transformers' specials.
+toks = [post("/tokenize", {"prompt": t, "add_special_tokens": False})["tokens"] for t in texts]
+vs = [e["embedding"] for e in got["data"]]
+hf = max(abs(a - b) for v, w in zip(vs, want["hf"]) for a, b in zip(v, w))
+inner = [w[1:-1] if name == "neobert" else w[:-1] for w in want["tokens"]]
+ok = toks == inner and got["usage"]["prompt_tokens"] == want["usage"]["prompt_tokens"]
+ok = ok and len(vs) == len(want["hf"]) and hf < 1e-5
+print(("ok" if ok else "bad") + " hf %.3g" % hf)
+PY
+)
+    case "$r" in ok*) pass "$2: ids and usage as transformers, embeddings within 1e-5 (${r#ok })" ;;
+                 *) fail "$2 embeddings ($r)" ;; esac
+    emb_limit "$1" "$2"
+}
+if have "${DAVROS_NEOBERT_EMBED:-}"; then rms_embed "$DAVROS_NEOBERT_EMBED" neobert neobert
+else echo "  (DAVROS_NEOBERT_EMBED not set: NeoBERT checks skipped)"; fi
+if have "${DAVROS_EUROBERT_EMBED:-}"; then rms_embed "$DAVROS_EUROBERT_EMBED" eurobert eurobert
+else echo "  (DAVROS_EUROBERT_EMBED not set: EuroBERT checks skipped)"; fi
 
 # ── The device against the CPU ─────────────────────────────────────────────
 # record <kind> <out> [inputs]: the reference requests' answers of the

@@ -492,7 +492,7 @@ static const char *const k_supported_archs[] = {
     "gpt-oss",
     "smollm3", "starcoder2", "granite", "granitemoe", "olmo2", "olmoe", "minimax-m2", "falcon",
     "command-r", "cohere2",
-    "bert", "nomic-bert", "modern-bert", "bitnet*", NULL
+    "bert", "nomic-bert", "modern-bert", "neo-bert", "eurobert", "bitnet*", NULL
 };
 
 /* Families whose names the generic path would accept but whose models it
@@ -558,10 +558,16 @@ static int arch_wide_attention(const char *arch) {
            strcmp(arch, "falcon") == 0 || arch_is_cohere(arch);
 }
 
+/* NeoBERT and EuroBERT: encoders of RMSNorm pre-norm layers with a SwiGLU
+ * FFN and RoPE (llama.cpp neo-bert.cpp, eurobert.cpp). */
+static int arch_is_rms_encoder(const char *arch) {
+    return strcmp(arch, "neo-bert") == 0 || strcmp(arch, "eurobert") == 0;
+}
+
 /* Bidirectional encoders (embedding models only, transformer/encoder.h). */
 static int arch_is_encoder(const char *arch) {
     return strcmp(arch, "bert") == 0 || strcmp(arch, "nomic-bert") == 0 ||
-           strcmp(arch, "modern-bert") == 0;
+           strcmp(arch, "modern-bert") == 0 || arch_is_rms_encoder(arch);
 }
 
 /* Architectures loaded by the generic dense path of weights_from_gguf(). */
@@ -1463,8 +1469,11 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
             return TN_ERR_UNSUPPORTED;
         }
         if (cfg->is_encoder) {
-            snprintf(pk, sizeof(pk), "%s.attention.layer_norm_epsilon", hdr->arch);
-            cfg->rms_norm_eps = gguf_meta_f32(hdr, pk, 1e-12f);
+            /* NeoBERT and EuroBERT: RMSNorm's epsilon (1e-5 on both). */
+            const int rms = arch_is_rms_encoder(hdr->arch);
+            snprintf(pk, sizeof(pk), "%s.attention.%s", hdr->arch,
+                     rms ? "layer_norm_rms_epsilon" : "layer_norm_epsilon");
+            cfg->rms_norm_eps = gguf_meta_f32(hdr, pk, rms ? 1e-6f : 1e-12f);
             if (cfg->pooling < ENC_POOL_MEAN || cfg->pooling > ENC_POOL_LAST) cfg->pooling = ENC_POOL_MEAN;
         }
         if (strcmp(hdr->arch, "modern-bert") == 0) {
@@ -4171,6 +4180,75 @@ static TernaryError enc_qkv_load(const GGUFHeader *hdr, GGUFWeightStore *store, 
     return TN_OK;
 }
 
+/* NeoBERT's fused QKV (chandar-lab/NeoBERT model.py: qkv(x).view(..., heads,
+ * 3 * head_dim).chunk(3)): rows are per head, [q_h | k_h | v_h], not the
+ * [Q | K | V] blocks enc_qkv_load splits. llama.cpp's converter keeps that
+ * order and its neo-bert graph splits blocks (its embeddings are not
+ * transformers'). Decodes the rows to F32 and points q, k and v at the
+ * reordered blocks. No bias. */
+static TernaryError enc_qkv_per_head(const GGUFHeader *hdr, GGUFWeightStore *store, int l,
+                                     int dim, int n_heads, EncLayer *L) {
+    char nb[128];
+    snprintf(nb, sizeof(nb), "blk.%d.attn_qkv.weight", l);
+    const GGUFTensor *t = gguf_find_tensor(hdr, nb);
+    if (!t || !tensor_shape_ok(t, (uint64_t)dim, 3u * (uint64_t)dim)) {
+        fprintf(stderr, "[gguf_loader] neo-bert: missing or malformed '%s'\n", nb);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    const size_t row = (size_t)dim, hd = (size_t)(dim / n_heads);
+    /* src belongs to the store; the reordered rows go back into it. */
+    float *src = tensor_decode_f32(t, 3 * row * row, store);
+    float *tmp = (float *)malloc(3 * row * row * sizeof(float));
+    if (!src || !tmp) { free(tmp); return TN_ERR_OOM; }
+    /* Head h's rows i in [0, 3 hd): part i / hd (q, k, v), row i % hd of that head. */
+    for (size_t h = 0; h < (size_t)n_heads; h++)
+        for (size_t i = 0; i < 3 * hd; i++) {
+            const size_t part = i / hd, r = h * hd + i % hd;
+            memcpy(tmp + (part * row + r) * row, src + (h * 3 * hd + i) * row, row * sizeof(float));
+        }
+    memcpy(src, tmp, 3 * row * row * sizeof(float));
+    free(tmp);
+    EncLinear *out[3] = { &L->q, &L->k, &L->v };
+    for (int i = 0; i < 3; i++) {
+        out[i]->w = (const tn_i8 *)(src + (size_t)i * row * row);
+        out[i]->type = WEIGHT_TYPE_F32;
+        out[i]->b = NULL;
+    }
+    return TN_OK;
+}
+
+/* NeoBERT's and EuroBERT's layers (llama.cpp neo-bert.cpp, eurobert.cpp):
+ * RMSNorm before attention and before the FFN, no biases, a SwiGLU FFN.
+ * NeoBERT fuses QKV per head (enc_qkv_per_head) and packs the FFN's gate
+ * and up halves in one ffn_up of 2 * ff rows (gate first, xformers'
+ * SwiGLU w12); EuroBERT has separate q, k, v and ffn_gate / ffn_up. */
+static TernaryError enc_rms_layers(const GGUFHeader *hdr, GGUFWeightStore *store, int neo,
+                                   EncoderWeights *ew) {
+    char nb[128];
+    const int dim = ew->dim;
+    for (int l = 0; l < ew->n_layers; l++) {
+        EncLayer *L = &ew->layers[l];
+        L->ff = ew->ff;
+        snprintf(nb, sizeof(nb), "blk.%d.attn_norm.weight", l);
+        L->attn_norm_w = norm_to_f32(hdr, nb, (size_t)dim, store);
+        snprintf(nb, sizeof(nb), "blk.%d.ffn_norm.weight", l);
+        L->out_norm_w = norm_to_f32(hdr, nb, (size_t)dim, store);
+        if (!L->attn_norm_w || !L->out_norm_w) return TN_ERR_INVALID_WEIGHTS;
+        TernaryError e = neo ? enc_qkv_per_head(hdr, store, l, dim, ew->n_heads, L)
+                       : enc_linear_load(hdr, store, l, "attn_q", dim, dim, &L->q);
+        if (e == TN_OK && !neo) e = enc_linear_load(hdr, store, l, "attn_k", dim, dim, &L->k);
+        if (e == TN_OK && !neo) e = enc_linear_load(hdr, store, l, "attn_v", dim, dim, &L->v);
+        if (e == TN_OK) e = enc_linear_load(hdr, store, l, "attn_output", dim, dim, &L->o);
+        if (e == TN_OK) e = enc_linear_load(hdr, store, l, "ffn_up", (neo ? 2 : 1) * L->ff, dim,
+                                            &L->up);
+        if (e == TN_OK && !neo)
+            e = enc_linear_load(hdr, store, l, "ffn_gate", L->ff, dim, &L->gate);
+        if (e == TN_OK) e = enc_linear_load(hdr, store, l, "ffn_down", dim, L->ff, &L->down);
+        if (e != TN_OK) return e;
+    }
+    return TN_OK;
+}
+
 /* modern-bert's encoder layers (llama.cpp modern-bert.cpp
  * load_arch_tensors): optional attn_norm on layer 0, fused QKV, output,
  * ffn_norm, a GLU up projection of 2 * ff rows and the down projection; no
@@ -4509,10 +4587,16 @@ static TernaryError weights_from_gguf_encoder(TransformerWeights *w, const Confi
     w->enc = ew;   /* freed with w from here on */
     ew->n_layers = nl - n_dec; ew->dim = dim; ew->n_heads = cfg->n_heads; ew->ff = cfg->hidden_dim;
     ew->vocab = cfg->vocab_size; ew->eps = cfg->rms_norm_eps;
-    ew->kind = modern ? ENC_KIND_MODERN : strcmp(hdr->arch, "nomic-bert") == 0 ? ENC_KIND_NOMIC : ENC_KIND_BERT;
-    ew->act = modern ? enc_modern_act(hdr) : ew->kind == ENC_KIND_NOMIC ? ENC_ACT_SWIGLU : ENC_ACT_GELU;
+    ew->kind = modern ? ENC_KIND_MODERN : arch_is_rms_encoder(hdr->arch) ? ENC_KIND_RMS
+             : strcmp(hdr->arch, "nomic-bert") == 0 ? ENC_KIND_NOMIC : ENC_KIND_BERT;
+    const int swiglu = ew->kind == ENC_KIND_NOMIC || ew->kind == ENC_KIND_RMS;
+    ew->act = modern ? enc_modern_act(hdr) : swiglu ? ENC_ACT_SWIGLU : ENC_ACT_GELU;
     if (ew->act < 0) return TN_ERR_UNSUPPORTED;
     ew->rope = ew->kind != ENC_KIND_BERT;
+    ew->rms = ew->kind == ENC_KIND_RMS;
+    /* NeoBERT rotates (v[2i], v[2i+1]) pairs (its rotary.py's complex
+     * view; llama.cpp ROPE_TYPE_NORM), EuroBERT rotates halves. */
+    ew->rope_norm = strcmp(hdr->arch, "neo-bert") == 0;
     ew->rope_theta = cfg->rope_theta;
     ew->rope_theta_swa = modern ? cfg->rope_theta_swa : cfg->rope_theta;
     ew->swa_window = modern ? cfg->swa_window : 0;
@@ -4542,7 +4626,14 @@ static TernaryError weights_from_gguf_encoder(TransformerWeights *w, const Confi
         if (!ew->pos_embd) return TN_ERR_INVALID_WEIGHTS;
     }
     TernaryError e;
-    if (modern) {
+    if (ew->rms) {
+        /* No embedding norm; a final RMSNorm (llama.cpp's neo-bert names it
+         * enc.output_norm, eurobert output_norm). */
+        ew->out_norm_w = gguf_find_tensor(hdr, "enc.output_norm.weight")
+                       ? norm_to_f32(hdr, "enc.output_norm.weight", (size_t)dim, store)
+                       : norm_to_f32(hdr, "output_norm.weight", (size_t)dim, store);
+        if (!ew->out_norm_w) return TN_ERR_INVALID_WEIGHTS;
+    } else if (modern) {
         ew->embd_norm_w = norm_to_f32(hdr, "token_embd_norm.weight", (size_t)dim, store);
         ew->out_norm_w = norm_to_f32(hdr, "output_norm.weight", (size_t)dim, store);
         if (!ew->embd_norm_w || !ew->out_norm_w) return TN_ERR_INVALID_WEIGHTS;
@@ -4552,7 +4643,9 @@ static TernaryError weights_from_gguf_encoder(TransformerWeights *w, const Confi
     }
 
     /* Step 2: the layers, then the heads. */
-    e = modern ? enc_modern_layers(hdr, store, cfg, ew) : enc_bert_layers(hdr, store, ew);
+    e = modern     ? enc_modern_layers(hdr, store, cfg, ew)
+        : ew->rms ? enc_rms_layers(hdr, store, strcmp(hdr->arch, "neo-bert") == 0, ew)
+                  : enc_bert_layers(hdr, store, ew);
     if (e == TN_OK && n_dec > 0) e = enc_decision_load(hdr, store, nl - n_dec, n_dec, ew);
     else if (e == TN_OK) e = enc_rank_load(hdr, store, ew);
     if (e != TN_OK) return e;

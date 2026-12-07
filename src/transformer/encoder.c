@@ -109,14 +109,25 @@ typedef struct {
     const float *w, *b;
     int          dim;
     float        eps;
+    int          rms;   /* RMSNorm (no mean, no bias) instead of LayerNorm */
 } EncNormArgs;
+
+/* RMSNorm of one row (torch.nn.RMSNorm, ggml_rms_norm): x / sqrt(mean(x^2)
+ * + eps) * w, the sum in double as encoder_layernorm's. */
+static void enc_rmsnorm(float *x, const float *w, int n, float eps) {
+    double ss = 0.0;
+    for (int i = 0; i < n; i++) ss += (double)x[i] * (double)x[i];
+    const float inv = (float)(1.0 / sqrt(ss / n + (double)eps));
+    for (int i = 0; i < n; i++) x[i] = x[i] * inv * w[i];
+}
 
 static void enc_norm_task(void *arg, int thread_id, int start, int end) {
     const EncNormArgs *a = (const EncNormArgs *)arg;
     (void)thread_id;
     for (int k = start; k < end; k++) {
         float *row = a->x + (size_t)k * a->dim;
-        encoder_layernorm(row, row, a->w, a->b, a->dim, a->eps);
+        if (a->rms) enc_rmsnorm(row, a->w, a->dim, a->eps);
+        else encoder_layernorm(row, row, a->w, a->b, a->dim, a->eps);
     }
 }
 
@@ -124,7 +135,15 @@ static void enc_norm_task(void *arg, int thread_id, int start, int end) {
  * rows spread over tp (NULL: this thread). Each row is normed as alone. */
 static void enc_norm_rows(float *x, int n, int dim, const float *w, const float *b, float eps,
                           ThreadPool *tp) {
-    EncNormArgs a = { x, w, b, dim, eps };
+    EncNormArgs a = { x, w, b, dim, eps, 0 };
+    threadpool_dispatch_chunked(tp, enc_norm_task, &a, n, 0);
+}
+
+/* The model's own norm of n rows (ew->rms: RMSNorm with weight w; else
+ * LayerNorm with w and b), in place. */
+static void enc_model_norm(const EncoderWeights *ew, float *x, int n, const float *w,
+                           const float *b, ThreadPool *tp) {
+    EncNormArgs a = { x, w, b, ew->dim, ew->eps, ew->rms };
     threadpool_dispatch_chunked(tp, enc_norm_task, &a, n, 0);
 }
 
@@ -466,7 +485,8 @@ static void enc_attention(const EncoderWeights *ew, const EncLayer *L, const flo
     enc_linear(s->v, in, &L->v, dim, dim, n, run);
     for (int k = 0; freq && k < n; k++)
         apply_rope_ex(s->q + (size_t)k * dim, s->k + (size_t)k * dim, freq, hd, s->pos[k], ew->n_heads,
-                      ew->n_heads, 1.0f, 0.0f, 1.0f, corr, ROPE_LAYOUT_NEOX);
+                      ew->n_heads, 1.0f, 0.0f, 1.0f, corr,
+                      ew->rope_norm ? ROPE_LAYOUT_NORM : ROPE_LAYOUT_NEOX);
     EncAttnArgs aa = { s->q, s->k, s->v, s->kt, s->vt, s->ao, s->att, s->lo, s->hi,
                        s->tile_r0, s->tile_nk, s->blk_i0, s->blk_nq, s->blk_t0, s->n_tiles,
                        s->n_blocks, dim, hd, ew->n_heads, half_window, run };
@@ -559,13 +579,13 @@ static void enc_layer_pre(const EncoderWeights *ew, const EncLayer *L, int act, 
     float *t = s->t;
     memcpy(t, s->x, nd * sizeof(float));
     if (L->attn_norm_w)
-        enc_norm_rows(t, n, dim, L->attn_norm_w, L->attn_norm_b, ew->eps, enc_tp(run));
+        enc_model_norm(ew, t, n, L->attn_norm_w, L->attn_norm_b, enc_tp(run));
     const float *freq = !rope ? NULL : L->swa ? s->freq_swa : s->freq;
     enc_attention(ew, L, t, n, freq, L->swa ? ew->swa_window / 2 : 0, s, run);
     enc_linear(s->q, s->ao, &L->o, dim, dim, n, run);
     enc_add_rows(s->x, s->q, n, dim);
     memcpy(s->ao, s->x, nd * sizeof(float));
-    enc_norm_rows(s->ao, n, dim, L->out_norm_w, L->out_norm_b, ew->eps, enc_tp(run));
+    enc_model_norm(ew, s->ao, n, L->out_norm_w, L->out_norm_b, enc_tp(run));
     enc_ffn(L, act, s->ao, n, dim, s, run);
     enc_add_rows(s->x, s->q, n, dim);
 }
@@ -630,26 +650,28 @@ static TernaryError encoder_hidden(const EncoderWeights *ew, const EncSeq *seqs,
     if (e != TN_OK) return e;
     const int n = s->n;
 
-    /* Step 1: embeddings and the embedding LayerNorm. */
+    /* Step 1: embeddings and the embedding LayerNorm (none on NeoBERT and
+     * EuroBERT). */
     for (int q = 0, r = 0; q < n_seq; q++)
         for (int k = 0; k < seqs[q].n; k++, r++) {
             float *xk = s->x + (size_t)r * dim;
             memcpy(xk, ew->tok_embd + (size_t)seqs[q].tokens[k] * dim, (size_t)dim * sizeof(float));
             if (ew->type_row0) tn_vec_add(xk, xk, ew->type_row0, dim);
             if (ew->pos_embd) tn_vec_add(xk, xk, ew->pos_embd + (size_t)k * dim, dim);
-            encoder_layernorm(xk, xk, ew->embd_norm_w, ew->embd_norm_b, dim, ew->eps);
+            if (!ew->rms) encoder_layernorm(xk, xk, ew->embd_norm_w, ew->embd_norm_b, dim, ew->eps);
         }
 
-    /* Step 2: the layers, then ModernBERT's final norm. */
+    /* Step 2: the layers, then the final norm (ModernBERT, NeoBERT, EuroBERT). */
     const int cpu_layers = enc_on_cpu(run, s, dim, 0, ew->n_layers, &e);
     if (e != TN_OK) return e;
     for (int l = 0; cpu_layers && l < ew->n_layers; l++) {
         if (enc_aborted(run)) return TN_ERR_INVALID_ARGS;
-        if (ew->kind == ENC_KIND_MODERN) enc_layer_pre(ew, &ew->layers[l], ew->act, 1, n, s, run);
+        if (ew->kind == ENC_KIND_MODERN || ew->kind == ENC_KIND_RMS)
+            enc_layer_pre(ew, &ew->layers[l], ew->act, 1, n, s, run);
         else enc_layer_post(ew, &ew->layers[l], n, s, run);
     }
     if (enc_aborted(run)) return TN_ERR_INVALID_ARGS;
-    if (ew->out_norm_w) enc_norm_rows(s->x, n, dim, ew->out_norm_w, NULL, ew->eps, enc_tp(run));
+    if (ew->out_norm_w) enc_model_norm(ew, s->x, n, ew->out_norm_w, NULL, enc_tp(run));
     return TN_OK;
 }
 

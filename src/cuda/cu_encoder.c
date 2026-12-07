@@ -316,6 +316,7 @@ CuEnc *cu_enc_create(CuDev *d, const EncoderWeights *ew, char *err, size_t err_c
     /* Step 1: what the kernels take. */
     if (e->hd * e->nh != e->dim || !cu_enc_attn_ok(e->hd))
         FAIL("the " CU_API " encoder attention takes head widths 32, 64 and 128");
+    if (ew->rms) FAIL("NeoBERT and EuroBERT (RMSNorm encoders) run on the CPU only");
     if (ew->rope && !cu_host())
         FAIL("the " CU_API " module was not given the host's helpers");
     if (cudaEventCreate(&e->ev0) != cudaSuccess || cudaEventCreate(&e->ev1) != cudaSuccess)

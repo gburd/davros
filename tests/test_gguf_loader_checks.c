@@ -7703,6 +7703,136 @@ static void test_modern_bert_matches_reference(void) {
     unload(&L, h);
 }
 
+/* neo-bert (chandar-lab/NeoBERT as llama.cpp's converter writes it), NB_L
+ * layers, dim D, H heads, SwiGLU width FF, vocab V, CLS pooling: RMSNorm
+ * before attention and the FFN, a fused attn_qkv whose rows are per head
+ * [q_h | k_h | v_h] (NeoBERT's qkv view(heads, 3 hd).chunk(3)), RoPE on
+ * (v[2i], v[2i+1]) pairs (its rotary.py's complex view), ffn_up = [gate;
+ * up] (xformers' SwiGLU w12), a final enc.output_norm, no biases. */
+enum { NB_L = 2, NB_N = 5 };
+
+static GGUFHeader *build_neobert(void) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "neo-bert");
+    meta_arch_u32(h, "embedding_length", D);
+    meta_arch_u32(h, "block_count", NB_L);
+    meta_arch_u32(h, "attention.head_count", H);
+    meta_arch_u32(h, "feed_forward_length", FF);
+    meta_arch_u32(h, "pooling_type", ENC_POOL_CLS);
+    meta_f32(h, "rope.freq_base", 10000.0f);
+    meta_f32(h, "attention.layer_norm_rms_epsilon", 1e-5f);
+    int s = 0;
+    char b[64];
+    tensor_f32_fill(h, "token_embd.weight", D, V, 0.0f, s++);
+    tensor_f32_fill(h, "enc.output_norm.weight", D, 0, 1.0f, s++);
+    /* Each layer's tensors: name, columns, rows (0: a vector), fill. */
+    static const struct { const char *n; int ne0, ne1; float fill; } T[] = {
+        { "attn_norm", 0, 0, 1.0f }, { "attn_qkv", 0, 3, 0.0f }, { "attn_output", 0, 1, 0.0f },
+        { "ffn_norm", 0, 0, 1.0f }, { "ffn_up", 0, -2, 0.0f }, { "ffn_down", 1, 1, 0.0f } };
+    for (int l = 0; l < NB_L; l++)
+        for (int i = 0; i < 6; i++) {
+            const uint64_t ne0 = T[i].ne0 ? (uint64_t)FF : (uint64_t)D;
+            const uint64_t ne1 = T[i].ne1 == -2 ? 2u * FF : (uint64_t)(T[i].ne1 * D);
+            snprintf(b, sizeof(b), "blk.%d.%s.weight", l, T[i].n);
+            tensor_f32_fill(h, b, ne0, ne1, T[i].fill, s++);
+        }
+    return h;
+}
+
+/* NeoBERT's forward as its model.py on the n tokens p % V, CLS row after
+ * the final RMSNorm, L2-normalized, into out[D]. */
+static void ref_neobert(GGUFHeader *h, int n, float *out) {
+    static float x[NB_N][DMAX], q[NB_N][DMAX], k[NB_N][DMAX], v[NB_N][DMAX], o[NB_N][DMAX];
+    float t[DMAX], y[DMAX], up[2 * FF];
+    const int hd = D / H;
+    char nb[64];
+    for (int p = 0; p < n; p++)
+        memcpy(x[p], tdata(h, "token_embd.weight") + p % V * D, (size_t)D * sizeof(float));
+    for (int l = 0; l < NB_L; l++) {
+        for (int p = 0; p < n; p++) {
+            float qkv[3 * DMAX];
+            snprintf(nb, sizeof(nb), "blk.%d.attn_norm.weight", l);
+            ref_rmsnorm(t, x[p], tdata(h, nb), D);
+            snprintf(nb, sizeof(nb), "blk.%d.attn_qkv.weight", l);
+            ref_matvec(qkv, t, tdata(h, nb), D, 3 * D);
+            for (int hh = 0; hh < H; hh++)
+                for (int i = 0; i < hd; i++) {
+                    q[p][hh * hd + i] = qkv[hh * 3 * hd + i];
+                    k[p][hh * hd + i] = qkv[hh * 3 * hd + hd + i];
+                    v[p][hh * hd + i] = qkv[hh * 3 * hd + 2 * hd + i];
+                }
+            for (int hh = 0; hh < H; hh++)
+                for (int i = 0; i < hd / 2; i++) {
+                    const float a = (float)p / powf(10000.0f, (float)(2 * i) / (float)hd);
+                    const float c = cosf(a), sn = sinf(a);
+                    float *qv = q[p] + hh * hd + 2 * i, *kv = k[p] + hh * hd + 2 * i;
+                    const float q0 = qv[0], q1 = qv[1], k0 = kv[0], k1 = kv[1];
+                    qv[0] = q0 * c - q1 * sn; qv[1] = q0 * sn + q1 * c;
+                    kv[0] = k0 * c - k1 * sn; kv[1] = k0 * sn + k1 * c;
+                }
+        }
+        for (int p = 0; p < n; p++)
+            for (int hh = 0; hh < H; hh++) {
+                float a[NB_N], mx = -1e30f, sum = 0.0f;
+                for (int j = 0; j < n; j++) {
+                    float sc = 0.0f;
+                    for (int i = 0; i < hd; i++) sc += q[p][hh * hd + i] * k[j][hh * hd + i];
+                    a[j] = sc / sqrtf((float)hd);
+                    mx = fmaxf(mx, a[j]);
+                }
+                for (int j = 0; j < n; j++) { a[j] = expf(a[j] - mx); sum += a[j]; }
+                for (int i = 0; i < hd; i++) {
+                    float acc = 0.0f;
+                    for (int j = 0; j < n; j++) acc += a[j] / sum * v[j][hh * hd + i];
+                    o[p][hh * hd + i] = acc;
+                }
+            }
+        for (int p = 0; p < n; p++) {
+            snprintf(nb, sizeof(nb), "blk.%d.attn_output.weight", l);
+            ref_matvec(y, o[p], tdata(h, nb), D, D);
+            for (int i = 0; i < D; i++) x[p][i] += y[i];
+            snprintf(nb, sizeof(nb), "blk.%d.ffn_norm.weight", l);
+            ref_rmsnorm(t, x[p], tdata(h, nb), D);
+            snprintf(nb, sizeof(nb), "blk.%d.ffn_up.weight", l);
+            ref_matvec(up, t, tdata(h, nb), D, 2 * FF);
+            for (int i = 0; i < FF; i++) up[i] = up[i] / (1.0f + expf(-up[i])) * up[FF + i];
+            snprintf(nb, sizeof(nb), "blk.%d.ffn_down.weight", l);
+            ref_matvec(y, up, tdata(h, nb), FF, D);
+            for (int i = 0; i < D; i++) x[p][i] += y[i];
+        }
+    }
+    ref_rmsnorm(out, x[0], tdata(h, "enc.output_norm.weight"), D);
+    float ss = 0.0f;
+    for (int i = 0; i < D; i++) ss += out[i] * out[i];
+    for (int i = 0; i < D; i++) out[i] /= sqrtf(ss);
+}
+
+/* NeoBERT's embedding (CLS row, RMSNorm, per-head QKV, pair RoPE, SwiGLU)
+ * matches the model's own forward; GPU encoders are not asked (CPU only). */
+static void test_neobert_matches_reference(void) {
+    GGUFHeader *h = build_neobert();
+    Loaded L;
+    char msg[160];
+    TernaryError le = load(h, &L);
+    TEST_ASSERT(le == TN_OK && L.cfg.is_encoder && L.w.enc && L.w.enc->rms && L.w.enc->rope_norm &&
+                    weights_gguf_last_unused_count() == 0,
+                "neo-bert fixture loads: RMSNorm, pair RoPE, every tensor used");
+    if (le == TN_OK) {
+        int ids[NB_N];
+        float ref[DMAX], got[DMAX], d = 0.0f;
+        for (int p = 0; p < NB_N; p++) ids[p] = p % V;
+        ref_neobert(h, NB_N, ref);
+        if (embed_ids(&L.cfg, &L.w, &L.mc, NULL, ids, NB_N, got, NULL, NULL, NULL) != TN_OK)
+            d = INFINITY;
+        for (int i = 0; d < INFINITY && i < D; i++) d = fmaxf(d, fabsf(got[i] - ref[i]));
+        snprintf(msg, sizeof(msg), "neo-bert embedding matches NeoBERT's forward (%.3g)",
+                 (double)d);
+        TEST_ASSERT(d < 1e-5f, msg);
+    }
+    unload(&L, h);
+}
+
 /* ── Causal reranker (Qwen3-Reranker): qwen3 + pooling_type rank ────── */
 
 /* A qwen3 fixture as llama.cpp's converter writes a Qwen3-Reranker:
@@ -7861,6 +7991,7 @@ int main(void) {
     RUN_TEST(test_cohere_matches_reference);
     RUN_TEST(test_bert_encoder_matches_reference);
     RUN_TEST(test_modern_bert_matches_reference);
+    RUN_TEST(test_neobert_matches_reference);
     RUN_TEST(test_qwen3_reranker);
     TEST_SUMMARY();
 }

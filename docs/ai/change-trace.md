@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: NeoBERT and EuroBERT encoders on the CPU (wip/w9-models, row 5-88)
+
+- What: `neo-bert` and `eurobert` GGUFs (llama.cpp's converter) load as encoders
+  (`ENC_KIND_RMS`, `enc_rms_layers`): RMSNorm before attention and the FFN, RoPE, a SwiGLU FFN,
+  a final RMSNorm, no embedding norm and no biases; `--embed` and `/v1/embeddings` serve them
+  (NeoBERT CLS, EuroBERT mean). NeoBERT's fused QKV rows are per head, `[q_h | k_h | v_h]`;
+  `enc_qkv_per_head` reorders them to Q, K and V at load. NeoBERT rotates `(v[2i], v[2i+1])`
+  pairs (`EncoderWeights.rope_norm`), EuroBERT halves. `embed_tokenize` ends an encoder's input
+  with EOS when it has no separator (EuroBERT's `<|end_of_text|>`). The Vulkan and CUDA encoders
+  refuse `EncoderWeights.rms`.
+- Why: ROADMAP 5.13's open encoders (Jina not planned).
+- Checked: arnold, `/v1/embeddings` on the F32 GGUFs against transformers 5.5 float32: NeoBERT
+  1.8e-7, EuroBERT 2.0e-7, ids and usage equal (tests/assets/encoder_ref/README.md says how the
+  reference was made; transformers 5.x needs the checkpoint reloaded). llama.cpp 7d7f028 agrees
+  on EuroBERT (2e-7) and not on NeoBERT (0.76: it splits the per-head QKV rows as blocks).
+  test_neobert_matches_reference against NeoBERT's forward; plants (QKV as blocks, NEOX RoPE,
+  LayerNorm) each fail it.
+- Open: llama.cpp's NeoBERT QKV split is an upstream bug (proposed row); GPU encoders for
+  RMSNorm models.
+
 ### 2026-12-07: Gemma 4's KV cache sized by each layer's own heads and width (wip/w9-models, row 5-148)
 
 - What: the Qwen3 wide-head cache keeps each layer's own KV heads (`config_layer_kv_heads()`) at
