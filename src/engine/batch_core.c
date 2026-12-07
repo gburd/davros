@@ -2909,7 +2909,7 @@ static TernaryError pool_create(BatchCore *bc, int max_seq) {
     int wide = bc->mc && bc->mc->has_qk_norm;
     KvPoolSpec ps = { wide ? bc->mc->attn_head_dim : 0, (int)n_blocks, bs,
                       wide ? KV_TYPE_F32 : kv_strategy_kv_type(), kv_strategy_offload_dir() };
-    KvPoolShape shape = { 0, 0, 0 };
+    KvPoolShape shape = { 0, 0, 0, 0 };
     kv_pool_shape_for(bc->cfg, bc->mc, &ps, &shape);
     return kv_pool_create_shaped(&bc->pool, bc->cfg, &ps, &shape);
 }

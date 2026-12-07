@@ -49,6 +49,7 @@ void kv_pool_free(KvPool *p) {
     free(p->tokens); free(p->hnext); free(p->bucket);
     free(p->events); free(p->ev_tokens);
     free(p->admitted);
+    free(p->layer_off);
     xtc_bloom_destroy(p->seen);
     kv_pool_evict_free(p->evict);
     memset(p, 0, sizeof(*p));
@@ -102,6 +103,14 @@ TernaryError kv_pool_create(KvPool *p, const Config *cfg, const KvPoolSpec *spec
 
 void kv_pool_shape_for(const Config *cfg, const MoEConfig *mc, KvPoolSpec *spec,
                        KvPoolShape *shape) {
+    if (mc && mc->has_qk_norm) {
+        /* Wide heads: each layer's own KV heads at its own width (Gemma 4's
+         * attn_head_dim_swa; q3_pool_row). */
+        spec->kv_type = KV_TYPE_F32;
+        spec->head_dim = mc->attn_head_dim;
+        shape->head_dim_swa = mc->attn_head_dim_swa;
+        return;
+    }
     if (mc && mc->has_linear_attn) {
         /* Qwen3.5: F32 rows of attn_head_dim for its full-attention layers
          * (q35_k_row; the linear-attention state stays per slot). */
@@ -128,11 +137,12 @@ void kv_pool_shape_for(const Config *cfg, const MoEConfig *mc, KvPoolSpec *spec,
 TernaryError kv_pool_create_shaped(KvPool *p, const Config *cfg, const KvPoolSpec *spec,
                                    const KvPoolShape *shape) {
     memset(p, 0, sizeof(*p));
-    const KvPoolShape cfg_shape = { 0, 0, 0 };
+    const KvPoolShape cfg_shape = { 0, 0, 0, 0 };
     const KvPoolShape *sh = shape ? shape : &cfg_shape;
     if (!cfg || !spec || spec->head_dim < 0 || spec->n_blocks < 1 || spec->block_size < 1 ||
         (spec->block_size & (spec->block_size - 1)) || sh->n_layers < 0 || sh->n_kv_heads < 0 ||
-        (sh->k_only && spec->kv_type != KV_TYPE_F32))
+        (sh->k_only && spec->kv_type != KV_TYPE_F32) ||
+        (sh->head_dim_swa > 0 && (spec->kv_type != KV_TYPE_F32 || sh->n_kv_heads > 0)))
         return TN_ERR_INVALID_ARGS;
     const int n_blocks = spec->n_blocks, block_size = spec->block_size;
     /* Gemma 4's layers from kv_layers on read an earlier layer's rows
@@ -156,10 +166,23 @@ TernaryError kv_pool_create_shaped(KvPool *p, const Config *cfg, const KvPoolSpe
         kvq_row_layout(KV_TYPE_I8, hd, &p->row_bytes, &p->row_scales);
     }
     p->kv_type = kv_type;
-    /* Step 2: the storage, one array per K/V (and scales). */
+    /* Step 2: where each layer's rows start in a block (F32), then the
+     * storage, one array per K/V (and scales). */
     const int on_disk = spec->offload_dir != NULL, quant = kv_type != KV_TYPE_F32;
+    if (!quant) {
+        p->layer_off = (size_t *)calloc((size_t)n_layers + 1, sizeof(size_t));
+        if (!p->layer_off) return TN_ERR_OOM;
+        size_t rows = 0;
+        for (int l = 0; l < n_layers; l++) {
+            const int hl = sh->n_kv_heads > 0 ? n_heads : config_layer_kv_heads(cfg, l);
+            const int wl = config_layer_head_dim(cfg, hd, sh->head_dim_swa, l);
+            p->layer_off[l + 1] = p->layer_off[l] + (size_t)hl * (size_t)block_size * (size_t)wl;
+            rows += (size_t)hl * (size_t)block_size;
+        }
+        p->rows_per_block = rows;
+    }
     p->block_bytes = quant ? p->rows_per_block * (size_t)p->row_bytes
-                           : p->rows_per_block * (size_t)hd * sizeof(float);
+                           : p->layer_off[n_layers] * sizeof(float);
     size_t sc = p->rows_per_block * (size_t)p->row_scales * sizeof(float);
     size_t sizes[4] = { array_bytes(n_blocks, p->block_bytes, on_disk),
                         array_bytes(n_blocks, p->block_bytes, on_disk),
@@ -533,6 +556,8 @@ void kv_pool_attach(const KvPool *p, RunState *s, const int *table) {
     s->key_scale = p->ks;    s->value_scale = p->vs;
     s->kv_table = table;
     s->kv_block_shift = p->block_shift;
+    s->kv_layer_off = p->layer_off;
+    s->kv_block_floats = p->kv_type == KV_TYPE_F32 ? p->block_bytes / sizeof(float) : 0;
     s->kv_rows_per_block = p->rows_per_block;
     s->kv_row_floats = p->head_dim;
 }
@@ -579,8 +604,9 @@ int kv_pool_take_events(KvPool *p, KvPoolEventFn fn, void *ud) {
 }
 
 size_t kv_pool_bytes_per_pos(const KvPool *p) {
-    size_t row = p->kv_type == KV_TYPE_F32 ? (size_t)p->head_dim * sizeof(float)
-                                           : (size_t)p->row_bytes + (size_t)p->row_scales * sizeof(float);
+    if (p->kv_type == KV_TYPE_F32)
+        return (p->k_only ? 1 : 2) * p->block_bytes / (size_t)p->block_size;
+    const size_t row = (size_t)p->row_bytes + (size_t)p->row_scales * sizeof(float);
     return (p->k_only ? 1 : 2) * row * (p->rows_per_block / (size_t)p->block_size);
 }
 

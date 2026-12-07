@@ -130,10 +130,18 @@ static inline int config_kv_source(const Config *cfg, int l) {
 }
 
 /* Layer l's own KV head count: n_kv_heads, or a Gemma 4 global layer's
- * kv_heads_global. Its KV rows stay n_kv_heads apart (the cache's stride). */
+ * kv_heads_global. The wide-head cache keeps that many rows for the layer
+ * (qwen3moe_run_state_alloc, the KV pool's per-layer blocks, kv_strategy). */
 static inline int config_layer_kv_heads(const Config *cfg, int l) {
     return cfg->kv_heads_global > 0 && !config_layer_is_swa(cfg, l) ? cfg->kv_heads_global
                                                                      : cfg->n_kv_heads;
+}
+
+/* Layer l's head width in the wide-head cache: hd_swa on a sliding layer
+ * when it is set (Gemma 4's attn_head_dim_swa), else hd. One position of
+ * the layer's K (or V) takes config_layer_kv_heads() times this in floats. */
+static inline int config_layer_head_dim(const Config *cfg, int hd, int hd_swa, int l) {
+    return hd_swa > 0 && config_layer_is_swa(cfg, l) ? hd_swa : hd;
 }
 
 /**

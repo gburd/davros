@@ -4,6 +4,31 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: Gemma 4's KV cache sized by each layer's own heads and width (wip/w9-models, row 5-148)
+
+- What: the Qwen3 wide-head cache keeps each layer's own KV heads (`config_layer_kv_heads()`) at
+  its own head width (`config_layer_head_dim()`: Gemma 4's sliding layers `attn_head_dim_swa`).
+  The contiguous state sizes each layer's buffers that way; the batch core's pool lays a block
+  out by layer with a per-layer offset table (`KvPool.layer_off`, `RunState.kv_layer_off`, read
+  by `q3_pool_row()`), from `kv_pool_shape_for()`'s new `KvPoolShape.head_dim_swa`; and
+  `kv_bytes_per_token()` sums the same per layer, so `select_kv_strategy()`, the admission
+  estimate and `--fit` see what is allocated. F32 pool blocks now take their size from the offset
+  table for every model (uniform rows give the same bytes).
+- Why: every layer held `n_kv_heads` rows of the widest head, 2.2x what Gemma 4's layers use:
+  31B 3840 KiB a token against 1760, so a host with 64 GB free got 10.5k tokens of context and
+  arnold about 6k.
+- Checked: kvbytes probe over 36 GGUFs on arnold (every family on master: Llama, Mistral, Qwen2.5,
+  Qwen3, Qwen3-MoE, Qwen3.5, DeepSeek-V2 MLA, GigaChat3, Llama 4, Mamba, Mamba-2, Falcon-H1,
+  Granite-4.0-H, Jamba, OLMo2, SmolLM3, Aya, Phi-2, PhiMoE, StarCoder2, Gemma 1/2/3/3n,
+  bge-small, Qwen3-Embedding): bytes per token, pool bytes per position and the context at 64 GB
+  identical to master on 32, changed only on the four Gemma 4 files (E2B 60 -> 36 KiB, E4B 192 ->
+  112, 26B-A4B 960 -> 440, 31B 3840 -> 1760; 31B context at 64 GB 10485 -> 22878).
+  test_gguf_loader_checks' Gemma 4 fixture pins the per-layer bytes and decodes on the pool from
+  `kv_pool_shape_for()`; plants: the old budget 6 FAIL, uniform pool rows 3 FAIL, contiguous
+  readers at the global stride an ASan overflow.
+- Open: a sliding layer holding only its window (row 5-168): about 160 KiB a token past the
+  window on the 31B.
+
 ### 2026-12-07: --engines 2 measured on a two-socket host (wip/w9-tools, ROADMAP 3.9, row 3-19)
 
 - What: docs/reports/engines-numa-2026-12-07.md (c7i.metal-48xl, SmolLM2-1.7B and Qwen2.5-7B

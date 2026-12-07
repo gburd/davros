@@ -85,7 +85,7 @@ static void test_shape(void) {
     Config c = small_cfg();
     KvPool p;
     KvPoolSpec sp = { 12, 4, 4, KV_TYPE_F32, NULL };
-    const KvPoolShape one_head = { 3, 1, 1 };
+    const KvPoolShape one_head = { 3, 1, 1, 0 };
     TEST_ASSERT(kv_pool_create_shaped(&p, &c, &sp, &one_head) == TN_OK,
                 "pool of 3 layers x 1 head, K only");
     TEST_ASSERT(p.rows_per_block == 12 && p.k && !p.v && p.n_kv_heads == 1,

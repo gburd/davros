@@ -102,7 +102,7 @@ typedef struct {
    * other models. Same class of fix as q35_key_cache above: this arch's
    * head_dim is independent of dim/n_heads, so it cannot reuse
    * key_cache/value_cache/rope_freq. Allocated by qwen3moe_run_state_alloc(). */
-  float **qwen3moe_key_cache;    /* [n_layers] [n_kv_heads][max_seq][attn_head_dim] */
+  float **qwen3moe_key_cache;    /* [n_layers] [layer's KV heads][max_seq][layer's head width] */
   float **qwen3moe_value_cache;  /* [n_layers] same shape */
   float  *qwen3moe_rope_freq;    /* [attn_head_dim/2] full-rotary freq table */
   float  *qwen3moe_q;            /* [n_heads * attn_head_dim] one token's Q */
@@ -110,6 +110,7 @@ typedef struct {
   float  *qwen3moe_v;            /* [n_kv_heads * attn_head_dim] */
   float  *qwen3moe_attn_out;     /* [n_heads * attn_head_dim] heads' outputs */
   int     qwen3moe_head_dim;     /* attn_head_dim the caches above were sized with */
+  int     qwen3moe_head_dim_swa; /* a Gemma 4 sliding layer's head width, or 0 */
 
   /* State tracking */
   int current_pos;
@@ -169,6 +170,11 @@ typedef struct {
   int    kv_block_shift;
   size_t kv_rows_per_block;
   int    kv_row_floats;   /* paged F32: floats per pool row (KvPool.head_dim) */
+  /* Paged Gemma 4 (KvPool.layer_off): layer l's rows start kv_layer_off[l]
+   * floats into a block of kv_block_floats, each at the layer's own width
+   * and head count. NULL: kv_row()'s uniform rows. */
+  const size_t *kv_layer_off;
+  size_t kv_block_floats;
   /* MoE FFN scratch (moe_ffn.c), grown on first use rather than sized at
    * allocation: run_state_alloc() has no MoEConfig, and the decoded-expert
    * matrix (dim x expert_hidden_dim floats, 11.5 MB on DeepSeek-V2-Lite) is

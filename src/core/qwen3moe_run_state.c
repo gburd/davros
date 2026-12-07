@@ -45,8 +45,11 @@ TernaryError qwen3moe_run_state_alloc_ex(RunState *s, const Config *cfg, const M
     if (n_layers <= 0 || n_kv_h <= 0 || head_dim <= 0 || max_seq_len <= 0)
         return TN_ERR_INVALID_WEIGHTS;
     s->qwen3moe_head_dim = head_dim;
+    s->qwen3moe_head_dim_swa = mc->attn_head_dim_swa;
 
-    /* The KV, unless a paged slot keeps it in the batch core's pool. */
+    /* The KV, unless a paged slot keeps it in the batch core's pool. Each
+     * layer holds its own KV heads at its own head width (Gemma 4's global
+     * layers have fewer heads, its sliding layers narrower ones). */
     if (with_kv) {
         float **kc = (float **)calloc((size_t)n_layers, sizeof(float *));
         float **vc = (float **)calloc((size_t)n_layers, sizeof(float *));
@@ -54,10 +57,12 @@ TernaryError qwen3moe_run_state_alloc_ex(RunState *s, const Config *cfg, const M
         s->qwen3moe_key_cache   = kc;
         s->qwen3moe_value_cache = vc;
 
-        size_t kv_elems = (size_t)n_kv_h * (size_t)max_seq_len * (size_t)head_dim;
         /* A Gemma 4 layer that reads an earlier layer's KV has none. */
         for (int l = 0; l < n_layers; l++) {
             if (config_kv_source(cfg, l) != l) continue;
+            const int hd_l = config_layer_head_dim(cfg, head_dim, mc->attn_head_dim_swa, l);
+            const size_t kv_elems = (size_t)config_layer_kv_heads(cfg, l) *
+                                    (size_t)max_seq_len * (size_t)hd_l;
             kc[l] = (float *)tn_aligned_calloc(kv_elems, sizeof(float), 64);
             vc[l] = (float *)tn_aligned_calloc(kv_elems, sizeof(float), 64);
             if (!kc[l] || !vc[l]) { qwen3moe_run_state_free(s, cfg); return TN_ERR_OOM; }
@@ -112,6 +117,7 @@ void qwen3moe_run_state_free(RunState *s, const Config *cfg) {
     tn_aligned_free(s->qwen3moe_v);        s->qwen3moe_v = NULL;
     tn_aligned_free(s->qwen3moe_attn_out); s->qwen3moe_attn_out = NULL;
     s->qwen3moe_head_dim = 0;
+    s->qwen3moe_head_dim_swa = 0;
 }
 
 TernaryError run_state_alloc_model(RunState *s, const Config *cfg, const MoEConfig *mc,

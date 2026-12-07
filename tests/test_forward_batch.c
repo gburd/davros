@@ -852,7 +852,7 @@ static void test_mla_paged_matches_contiguous(void) {
     build_mla_ternary_model(&cfg, &w, &mc);
     KvPool pool;
     KvPoolSpec ps = { 0, 8, 4, KV_TYPE_I8, NULL };
-    KvPoolShape shape = { 0, 0, 0 };
+    KvPoolShape shape = { 0, 0, 0, 0 };
     kv_pool_shape_for(&cfg, &mc, &ps, &shape);
     TEST_ASSERT(ps.kv_type == KV_TYPE_F32 && shape.n_kv_heads == M_KV_HEADS + 1 &&
                     kv_pool_create_shaped(&pool, &cfg, &ps, &shape) == TN_OK,
@@ -1367,7 +1367,7 @@ static void test_qwen35_paged_matches_contiguous(void) {
     build_hybrid_model(&cfg, &w, &mc, &hb);
     KvPool pool;
     KvPoolSpec ps = { 0, 8, 4, KV_TYPE_I8, NULL };
-    KvPoolShape shape = { 0, 0, 0 };
+    KvPoolShape shape = { 0, 0, 0, 0 };
     kv_pool_shape_for(&cfg, &mc, &ps, &shape);
     TEST_ASSERT(ps.kv_type == KV_TYPE_F32 && ps.head_dim == H_HD && shape.n_layers == 2 &&
                     kv_pool_create_shaped(&pool, &cfg, &ps, &shape) == TN_OK,

@@ -22,7 +22,9 @@
  * Config.kv_layers when set), ordered [layer][kv_head][position in block],
  * so one head's positions inside a block are contiguous, as in the contiguous
  * cache. Row r's F32 data is at k + r * head_dim; quantized data at
- * kq + r * row_bytes and its scales at ks + r * row_scales.
+ * kq + r * row_bytes and its scales at ks + r * row_scales. Gemma 4's wide
+ * heads keep each layer's own KV heads at its own width instead, from
+ * layer_off[layer] floats into the block (KvPoolShape.head_dim_swa).
  *
  * Each block has a reference count (kv_pool_ref / kv_pool_unref). A block
  * whose count drops to 0 is free: one that holds no registered prefix
@@ -69,9 +71,16 @@ typedef struct {
     int    n_blocks;
     int    block_size;       /* positions per block, a power of two */
     int    block_shift;      /* log2(block_size) */
-    size_t rows_per_block;   /* KV layers * n_kv_heads * block_size */
+    size_t rows_per_block;   /* KV layers * n_kv_heads * block_size (per layer: the sum) */
     int    head_dim;
     int    n_kv_heads;       /* the row index's heads (kv_row's n_kv_heads) */
+    /* F32: layer l's rows start layer_off[l] floats into a block, [kv_head]
+     * [position in block], and a block holds layer_off[n_layers] floats.
+     * Uniform rows: l x n_kv_heads x block_size x head_dim. Per-layer rows
+     * (KvPoolShape.head_dim_swa, Config.kv_heads_global: Gemma 4): each
+     * layer's own KV heads at its own head width, which kv_row() does not
+     * address (the wide-head attention's q3_pool_row does). */
+    size_t *layer_off;
     int    k_only;           /* no V storage (KvPoolShape.k_only) */
     int    kv_type;          /* KVCacheType */
     int    row_bytes, row_scales;   /* quantized row layout (kvq_row_layout) */
@@ -144,9 +153,11 @@ typedef struct {
  * rows (a field 0: cfg's): Qwen3.5 keeps rows for its full-attention
  * layers only; absorbed MLA one latent row per layer and position (one
  * head, K only: value_cache stays NULL); split MLA one head more for its
- * shared rope key. K only needs F32 rows. */
+ * shared rope key. K only needs F32 rows. head_dim_swa > 0 (or a cfg with
+ * kv_heads_global) gives each layer its own rows: config_layer_kv_heads()
+ * heads of config_layer_head_dim() floats, F32 only (Gemma 4). */
 typedef struct {
-    int n_layers, n_kv_heads, k_only;
+    int n_layers, n_kv_heads, k_only, head_dim_swa;
 } KvPoolShape;
 
 /* Creates a pool for cfg's layers and KV heads as spec says. Storage is
@@ -161,7 +172,8 @@ TernaryError kv_pool_create_shaped(KvPool *p, const Config *cfg, const KvPoolSpe
  * unchanged) unless mc keeps another. Absorbed MLA: one F32 [latent |
  * rope key] row per layer and position, K only; split MLA: a head more
  * than the model, whose K row holds the shared rope key; Qwen3.5: F32
- * rows of attn_head_dim for the full-attention layers only. */
+ * rows of attn_head_dim for the full-attention layers only; Gemma 4's
+ * wide heads (attn_head_dim_swa or per-layer KV heads): per-layer rows. */
 void kv_pool_shape_for(const Config *cfg, const MoEConfig *mc, KvPoolSpec *spec,
                        KvPoolShape *shape);
 void kv_pool_free(KvPool *p);

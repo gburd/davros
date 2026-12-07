@@ -276,26 +276,33 @@ void *run_state_scratch(RunStateBuf *b, size_t bytes) {
   return p;
 }
 
-/* The Qwen3 wide-head cache: one [n_kv_heads][max_seq][head_dim] buffer
- * per layer and for K and V (qwen3moe_run_state_alloc). */
+/* The Qwen3 wide-head cache: one [layer's KV heads][max_seq][layer's head
+ * width] buffer per layer and for K and V (qwen3moe_run_state_alloc). */
+static size_t wide_kv_row_floats(const RunState *s, const Config *cfg, int l) {
+  return (size_t)config_layer_head_dim(cfg, s->qwen3moe_head_dim, s->qwen3moe_head_dim_swa, l);
+}
+
 static void wide_kv_commit(RunState *s, const Config *cfg, int from, int n_pos) {
-  size_t hd = (size_t)s->qwen3moe_head_dim, cnt = (size_t)(n_pos - from);
-  for (int l = 0; l < cfg->n_layers; l++)
-    for (int h = 0; s->qwen3moe_key_cache[l] && h < cfg->n_kv_heads; h++) {
+  size_t cnt = (size_t)(n_pos - from);
+  for (int l = 0; l < cfg->n_layers; l++) {
+    const size_t hd = wide_kv_row_floats(s, cfg, l);
+    for (int h = 0; s->qwen3moe_key_cache[l] && h < config_layer_kv_heads(cfg, l); h++) {
       size_t off = ((size_t)h * (size_t)s->max_seq_len + (size_t)from) * hd;
       tn_mem_commit(s->qwen3moe_key_cache[l] + off, cnt * hd * sizeof(float));
       tn_mem_commit(s->qwen3moe_value_cache[l] + off, cnt * hd * sizeof(float));
     }
+  }
 }
 
 static int wide_kv_release(RunState *s, const Config *cfg) {
-  size_t bytes = (size_t)cfg->n_kv_heads * (size_t)s->max_seq_len *
-                 (size_t)s->qwen3moe_head_dim * sizeof(float);
   int ok = 1;
-  for (int l = 0; l < cfg->n_layers; l++)   /* NULL: a Gemma 4 layer without its own KV */
+  for (int l = 0; l < cfg->n_layers; l++) {  /* NULL: a Gemma 4 layer without its own KV */
+    const size_t bytes = (size_t)config_layer_kv_heads(cfg, l) * (size_t)s->max_seq_len *
+                         wide_kv_row_floats(s, cfg, l) * sizeof(float);
     if (s->qwen3moe_key_cache[l])
       ok &= tn_mem_release(s->qwen3moe_key_cache[l], bytes) &
             tn_mem_release(s->qwen3moe_value_cache[l], bytes);
+  }
   return ok;
 }
 

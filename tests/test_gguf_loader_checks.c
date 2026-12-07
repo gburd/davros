@@ -1497,7 +1497,7 @@ static void test_deepseek3_split_mla_matches_reference(void) {
      * blocks, out of order) give the contiguous cache's bits. */
     KvPool pool;
     KvPoolSpec ps = { 0, 4, 2, KV_TYPE_F32, NULL };
-    KvPoolShape shape = { 0, 0, 0 };
+    KvPoolShape shape = { 0, 0, 0, 0 };
     kv_pool_shape_for(&L.cfg, &L.mc, &ps, &shape);
     static const int tab[4] = { 3, 0, 2, 1 };
     RunState sp;
@@ -5819,6 +5819,12 @@ static void gemma4_check(void) {
             d1 = 0.0f;
             for (int v = 0; v < V; v++) d1 = fmaxf(d1, fabsf(lg[v] - ref[v]));
         }
+        /* A sliding layer's rows are its own width apart: layer 0's second
+         * position starts G4S floats in, not at the global width. */
+        int packed = 0;
+        for (int i = G4S; !g_g3n && i < 2 * G4S; i++)
+            packed |= s.qwen3moe_key_cache[0][i] != 0.0f;
+        TEST_ASSERT(g_g3n || packed, "gemma4: the sliding layer's KV rows are its own head width");
         run_state_free_model(&s, &L.cfg, &L.mc);
     }
     char msg[128];
@@ -5861,13 +5867,21 @@ static void gemma4_check(void) {
              (double)d4);
     TEST_ASSERT(d4 <= 1e-4f * maxr + 1e-6f, msg);
     /* The paged KV pool (--parallel) holds rows for the layers that own a
-     * cache only, as the KV budget counts them, and a decode on it, as the
-     * batch core attaches a slot, still matches. */
+     * cache only, each at its own KV heads and head width, as the KV budget
+     * counts them, and a decode on it, as the batch core attaches a slot,
+     * still matches. */
     KvPool pool;
     float d3 = INFINITY;
     static const int tab[4] = { 3, 0, 2, 1 };
-    if (kv_pool_create(&pool, &L.cfg, &(KvPoolSpec){ L.mc.attn_head_dim, 4, 2, KV_TYPE_F32,
-                                                     NULL }) == TN_OK) {
+    tn_i64 want_bytes = 0;
+    for (int l = 0; l < L.cfg.kv_layers; l++) want_bytes += (tn_i64)g4_kvh(l) * g4_hd(l) * 4 * 2;
+    snprintf(msg, sizeof(msg), "gemma4: KV bytes per position %lld, each layer's heads x width "
+             "%lld", (long long)kv_strategy_bytes_per_token(&L.cfg, &L.mc), (long long)want_bytes);
+    TEST_ASSERT(kv_strategy_bytes_per_token(&L.cfg, &L.mc) == want_bytes, msg);
+    KvPoolSpec ps = { 0, 4, 2, KV_TYPE_F32, NULL };
+    KvPoolShape shape = { 0, 0, 0, 0 };
+    kv_pool_shape_for(&L.cfg, &L.mc, &ps, &shape);
+    if (kv_pool_create_shaped(&pool, &L.cfg, &ps, &shape) == TN_OK) {
         TEST_ASSERT((tn_i64)kv_pool_bytes_per_pos(&pool) ==
                         kv_strategy_bytes_per_token(&L.cfg, &L.mc),
                     "gemma4: the KV pool's bytes per position equal the KV budget's");
