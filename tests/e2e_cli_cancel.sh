@@ -33,6 +33,11 @@ run() {
         --ignore-eos --temperature 0 --threads 2 --no-update-check > "$TMP/$1.out" 2> "$TMP/$1.err" &
 }
 
+# The first run on a host (or with a fresh HOME) calibrates before it loads the
+# model, 50-70 s on a c7i.4xlarge: let an untimed run pay it, so the waits
+# below time the generation and the cancel only.
+$BIN --model "$MODEL" --prompt hi --max-tokens 1 --threads 2 --no-update-check > /dev/null 2>&1
+
 run one
 pid=$!
 wait_text "$TMP/one.out" || fail "no text before the cancel"
