@@ -59,13 +59,16 @@ typedef struct {
     const char *device;
     const char *gpu_layers;
     const char *placement;
+    const char *name;       /* the name it is served under, for messages (NULL: none) */
 } ModelLoadSpec;
 
 typedef struct {
     /* Loads the model at path as spec asks (NULL: the defaults), and sets
      * *bytes to its memory cost (a draft model's included); NULL on
-     * failure, with why. Called on the writer's thread without the
-     * registry's table lock held by readers (they never wait for it). */
+     * failure, with why (and *bytes MODEL_LOAD_RETRY when a retry later can
+     * succeed: memory on its way back). Called on the writer's thread
+     * without the registry's table lock held by readers (they never wait
+     * for it). */
     void *(*load)(void *ud, const char *path, const ModelLoadSpec *spec, size_t *bytes,
                   char *why, size_t why_cap);
     /* Frees what load made, or starts freeing it: MODEL_UNLOAD_DONE when
@@ -111,13 +114,17 @@ enum {
 
 enum { MODEL_UNLOAD_DONE = 0, MODEL_UNLOAD_DEFERRED = 1 };
 
+/* A failed load's *bytes when a retry later can succeed (ModelLoaderOps.load). */
+#define MODEL_LOAD_RETRY SIZE_MAX
+
 enum {
     MODEL_REG_OK = 0,
     MODEL_REG_E_LOAD = -1,         /* the loader failed (why says how) */
     MODEL_REG_E_NAME = -2,         /* not a valid name */
     MODEL_REG_E_TAKEN = -3,        /* the name is loaded and MODEL_REG_REPLACE was not given */
     MODEL_REG_E_BUDGET = -4,       /* does not fit in budget_bytes even after evictions */
-    MODEL_REG_E_NOMEM = -5
+    MODEL_REG_E_NOMEM = -5,
+    MODEL_REG_E_RETRY = -6         /* the loader failed for now (MODEL_LOAD_RETRY): retry */
 };
 
 /* One loaded model as listed: its name, cost, the requests holding it, when

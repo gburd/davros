@@ -116,9 +116,15 @@ int served_model_start(ApiContext *ctx, const ModelEntry *e);
  * --models-dir, 400 for a bad name, file or spec, 404 for a missing file,
  * 409 for a name that is loaded or a model that does not fit the memory
  * budget, 422 for a file the server cannot run (a draft of another
- * vocabulary, a device the host lacks or that cannot hold it). */
+ * vocabulary, a device the host lacks or that cannot hold it), 503 when an
+ * unloaded model's memory on its device is not back yet (retry after
+ * SERVED_RETRY_AFTER_S seconds). */
 int api_models_load_named(ApiContext *ctx, const char *name, const char *file,
                           const ModelLoadSpec *spec, char *why, size_t why_cap);
+
+/* The Retry-After, in seconds, of a load refused with 503 because an
+ * unloaded model's memory on its device was not back in time. */
+#define SERVED_RETRY_AFTER_S 5
 
 /* Checks spec's device fields as --device, --gpu-layers and --placement
  * check theirs (ngl and placement need a device other than cpu). 0, or -1

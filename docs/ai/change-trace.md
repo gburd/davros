@@ -18,9 +18,29 @@
 - Caveats: `--models-dir` loads by name stay on the CPU (lead's ruling); no -ot per model; no
   LoRA, steering, --isolate-engine or openvino on a served device model; a draft beside its own
   CPU part is refused. A model's device memory comes back when its engine stops; eviction already
-  waits for that (make_room's wait_pending). Free memory on a second model's load is what the
+  waits for that (make_room's wait_pending), and since 2026-12-07 so does any load onto a GPU an
+  unloaded model still holds (below). Free memory on a second model's load is what the
   driver reports: NVK's VK_EXT_memory_budget counts other instances' allocations, ANV's (UHD 630,
   host memory) does not change, so the device-memory e2e runs on a discrete GPU.
+- The unload race (found 2026-12-07 on arnold, 1 of 5 section 8 runs): `POST /v1/models/unload`
+  defers the free to the model's engine stop and served_models_collect, and make_room waits for a
+  deferred unload only under --models-memory-mb, so a load onto the same GPU right after an
+  unload sized against the device with the old copy's parts still held (refused at 0.92 GB free,
+  or under auto fewer layers). served_place now calls served_wait_devices before device_setup
+  (so before auto's probe too): while a retired model with parts on a GPU of the load's device
+  list is held, it collects the downed ones itself and parks on ApiContext.models_note, which
+  served_model_engine_down and served_models_collect signal. A collector claims a downed model
+  under models_mu (ServedModel.freeing), frees its parts (served_free_parts), and only then takes
+  it off models_retired, so a second collector never frees it again and a waiting load never sees
+  the GPU as free while its memory is held. The wait runs on the blocking pool (pool_models,
+  pool_load_named) or main()'s thread at startup, and refuses on a proc; its guard is 30 s, the
+  drain a server stop gives an engine (SHUTDOWN_DRAIN_NS); past it the load answers 503 with
+  Retry-After 5 (MODEL_LOAD_RETRY, MODEL_REG_E_RETRY), naming the model and the device. Not
+  covered: a CPU reload's repack choice while an unloaded copy's heap is still held (r16_room;
+  a row in the w8-api8c report).
+- Tests: e2e_models section 8 with DAVROS_TEST_RETIRE_MS=1500 (the collector sleeps before it
+  frees an unloaded model's parts) on the big-copies case: arnold GTX 1050 Ti 7/7 in 5 of 5
+  runs; with served_wait_devices planted to return at once, that case fails 5 of 5.
 - Tests: e2e_models section 8 (E2E_SERVED_DEVICES, E2E_MODELS_BIG), arnold UHD 630 + GTX 1050 Ti.
 
 ### 2026-12-07: a build-time bound on Q4_K's shape probe; Q6_K's own-array form measured (wip/w8-vk8-kq151, row 5-151)

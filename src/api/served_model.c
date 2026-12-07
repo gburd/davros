@@ -27,6 +27,7 @@
 #include <xtc.h>
 #include <xtc_app.h>
 #include <xtc_fs.h>
+#include <xtc_inject.h>
 #include <xtc_orc.h>
 #include <xtc_proc.h>
 #include <xtc_reg.h>
@@ -69,7 +70,10 @@ struct ServedModel {
     /* Unloaded, its engine stopping (ApiContext.models_retired): down once
      * the engine's clean DOWN has been reported (served_model_engine_down). */
     atomic_int    down;
+    int           freeing;      /* claimed by a collector (under models_mu) */
+    char          name[MODEL_NAME_MAX];   /* its served name (ModelLoadSpec.name) */
     struct ServedModel *next;
+    struct ServedModel *next_done;   /* a collector's own list */
 };
 
 static atomic_int g_seq;
@@ -233,14 +237,97 @@ static void realize_cpu_rows(ServedModel *m) {
     if (!d || d->n_parts == 0) (void)weights_gguf_r16_realize(m->lm.gguf_store, 0, n);
 }
 
+/* Whether device lists a and b ("cpu,vulkan:1") name one GPU in common:
+ * an entry of each with the same backend and index, where an entry with
+ * no index (the backend's default device) matches any index of its
+ * backend, so a load waits rather than guess. The CPU is never in common:
+ * host memory is the registry's budget, not a device's. */
+static int devices_share_gpu(const char *a, const char *b) {
+    char la[SERVED_DEVICE_MAX];
+    snprintf(la, sizeof(la), "%s", a);
+    for (char *e = la; e;) {
+        char *next = strchr(e, ',');
+        if (next) *next++ = '\0';
+        char *colon = strchr(e, ':');
+        const size_t kl = colon ? (size_t)(colon - e) : strlen(e);
+        const int ia = colon ? atoi(colon + 1) : -1;
+        const int cpu = kl == 3 && strncmp(e, "cpu", 3) == 0;
+        for (const char *f = b; *f && !cpu;) {
+            const char *fn = strchr(f, ',');
+            const size_t fl = fn ? (size_t)(fn - f) : strlen(f);
+            const char *fc = memchr(f, ':', fl);
+            const size_t fk = fc ? (size_t)(fc - f) : fl;
+            const int ib = fc ? atoi(fc + 1) : -1;
+            if (fk == kl && strncmp(f, e, kl) == 0 && (ia < 0 || ib < 0 || ia == ib)) return 1;
+            f = fn ? fn + 1 : f + fl;
+        }
+        e = next;
+    }
+    return 0;
+}
+
+/* The first retired model (unloaded, its memory not yet given back) with
+ * parts on a GPU of device list dev, or NULL. Under models_mu. */
+static const ServedModel *retired_on(const ApiContext *ctx, const char *dev) {
+    for (const ServedModel *m = ctx->models_retired; m; m = m->next)
+        if (m->dctx && devices_share_gpu(m->device, dev)) return m;
+    return NULL;
+}
+
+/* How long a device load waits for an unloaded model's device memory: the
+ * drain a server stop gives an engine (http_server.c SHUTDOWN_DRAIN_NS),
+ * since that is what the unloaded model's engine does before its parts
+ * are freed. A guard only: the wait ends on the event. */
+#define SERVED_RETIRE_WAIT_NS (30LL * 1000 * 1000 * 1000)
+
+/* Before a load sizes its parts against what device list dev has free:
+ * waits until no retired model holds parts on one of its GPUs, collecting
+ * the downed ones itself (served_models_collect) and parking on
+ * models_note between looks. On the blocking pool only, never on a proc
+ * (a load runs there: http_server.c pool_models, pool_load_named); a
+ * proc caller is refused rather than park its loop. Returns 0, or -1
+ * with why naming the model and the device it waited for (*retry_s: the
+ * seconds a retry should wait). */
+static int served_wait_devices(ApiContext *ctx, const char *dev, char *why, size_t why_cap,
+                               int *retry_s) {
+    const int64_t end = xtc_clock_mono() + SERVED_RETIRE_WAIT_NS;
+    for (;;) {
+        char held[MODEL_NAME_MAX + 32] = "", on[SERVED_DEVICE_MAX] = "";
+        pthread_mutex_lock(&ctx->models_mu);
+        const ServedModel *r = retired_on(ctx, dev);
+        if (r) {
+            snprintf(held, sizeof(held), "%s", r->name[0] ? r->name : r->reg_name);
+            snprintf(on, sizeof(on), "%s", r->device);
+        }
+        pthread_mutex_unlock(&ctx->models_mu);
+        if (!held[0]) return 0;
+        const int64_t left = end - xtc_clock_mono();
+        if (left <= 0 || !xtc_pid_is_none(xtc_self())) {
+            snprintf(why, why_cap, "waiting for unloaded model %s's GPU memory on %s: it is not "
+                     "back yet; retry the load", held, on);
+            *retry_s = SERVED_RETRY_AFTER_S;
+            return -1;
+        }
+        if (served_models_collect(ctx) == 0) {   /* the server is stopping */
+            snprintf(why, why_cap, "waiting for unloaded model %s's GPU memory on %s: the "
+                     "server is stopping", held, on);
+            *retry_s = SERVED_RETRY_AFTER_S;
+            return -1;
+        }
+        /* One signal wakes one waiter, so a second load waiting on another
+         * GPU looks again within a second; each look also collects. */
+        (void)xtc_notify_wait(ctx->models_note, left < 1000000000LL ? left : 1000000000LL);
+    }
+}
 /*
  * ,device= ("device"): the model's parts, placed as main() places the
  * primary's (device_setup, on an ApiContext of the model's own, m->dctx),
  * for rows rows a step (given, so a MoE split keeps them). A placement
  * that leaves every layer on the CPU (ngl 0, or auto's pick) frees the
  * context: the model is a CPU one. LoRA adapters are refused once there
- * are parts (the parts' forward passes apply none). Returns 0, or -1 with
- * why.
+ * are parts (the parts' forward passes apply none). Returns 0, -1 with
+ * why, or the seconds a retry should wait (> 0) when an unloaded model's
+ * memory on the device was not back in time (served_wait_devices).
  */
 static int served_place(ServedModel *m, const char *path, const ModelLoadSpec *spec, int slots,
                         int rows, char *why, size_t why_cap) {
@@ -253,7 +340,11 @@ static int served_place(ServedModel *m, const char *path, const ModelLoadSpec *s
     /* The parts, sized against what the device has free now: the primary
      * and the models placed before this one took theirs, and a model the
      * registry evicted for this load has given its back (make_room waits
-     * for its deferred unload). */
+     * for its deferred unload). A model unloaded before this load may
+     * still hold parts on the device: wait for them first, before any
+     * sizing or auto's probe (served_wait_devices). */
+    int retry_s = 0;
+    if (served_wait_devices(ctx, spec->device, why, why_cap, &retry_s) != 0) return retry_s;
     ApiContext *d = (ApiContext *)calloc(1, sizeof(*d));
     if (!d) { snprintf(why, why_cap, "out of memory"); return -1; }
     m->dctx = d;
@@ -331,16 +422,25 @@ static int served_devices_start(ServedModel *m) {
     return m->sh.device[0] ? 0 : -1;
 }
 
+/* Stops m's device threads, then frees its core and its parts (which give
+ * their device memory back). The engine must have stopped. Idempotent:
+ * served_free calls it again. */
+static void served_free_parts(ServedModel *m) {
+    devices_stop(m);
+    batch_core_destroy(m->sh.core);
+    m->sh.core = NULL;
+    if (m->dctx) {
+        device_teardown(m->dctx);
+        free(m->dctx);
+        m->dctx = NULL;
+    }
+}
+
 /* Frees what served_model_load built, in reverse order. The engine must
  * have stopped (or never started). The parts go after the core that
  * steps them, and give their device memory back with their devices. */
 static void served_free(ServedModel *m) {
-    devices_stop(m);
-    batch_core_destroy(m->sh.core);
-    if (m->dctx) {
-        device_teardown(m->dctx);
-        free(m->dctx);
-    }
+    served_free_parts(m);
     engine_shared_fini(&m->sh);
     threadpool_destroy(m->tp);
     prefix_cache_free(&m->cache);
@@ -369,6 +469,7 @@ static void *served_model_load(void *ud, const char *path, const ModelLoadSpec *
     ServedModel *m = (ServedModel *)calloc(1, sizeof(*m));
     if (!m) { snprintf(why, why_cap, "out of memory"); return NULL; }
     m->ctx = ctx;
+    if (spec && spec->name) snprintf(m->name, sizeof(m->name), "%s", spec->name);
     /* Step 1: the weights, at the context the slots will use (the header
      * is read first, so its trained length bounds the hint). On a device
      * the Q8_0 16-row repack waits for the placement, which decides the
@@ -442,7 +543,9 @@ static void *served_model_load(void *ud, const char *path, const ModelLoadSpec *
     int rows = ctx->server_config.parallel_batch > slots ? ctx->server_config.parallel_batch : slots;
     int threads = ctx->engine_threads > 0 ? ctx->engine_threads : ctx->tp->num_threads;
     m->tp = threadpool_create(threads);
-    if (m->tp && device && served_place(m, path, spec, slots, rows, why, why_cap) != 0) {
+    const int placed = m->tp && device ? served_place(m, path, spec, slots, rows, why, why_cap) : 0;
+    if (placed != 0) {
+        if (placed > 0) *bytes = MODEL_LOAD_RETRY;
         served_free(m);
         return NULL;
     }
@@ -573,6 +676,17 @@ static int served_model_unload(void *ud, void *model) {
     return MODEL_UNLOAD_DEFERRED;
 }
 
+/* Takes collected model m off models_retired. */
+static void retired_remove(ApiContext *ctx, const ServedModel *m) {
+    pthread_mutex_lock(&ctx->models_mu);
+    for (ServedModel **pp = &ctx->models_retired; *pp; pp = &(*pp)->next)
+        if (*pp == m) {
+            *pp = m->next;
+            break;
+        }
+    pthread_mutex_unlock(&ctx->models_mu);
+}
+
 /* NB: once down is set, served_models_collect (on the blocking pool) may
  * free m at any time, the reg_name the supervisor's spec points to
  * included. The supervisor reads nothing of the spec's strings after its
@@ -582,6 +696,7 @@ void served_model_engine_down(ApiContext *ctx, void *engine_arg, int clean) {
     ServedModel *m = (ServedModel *)(void *)((char *)engine_arg - offsetof(ServedModel, sh));
     if (!clean) return;   /* a crash: the supervisor restarts it, and collect stops the restart */
     atomic_store(&m->down, 1);
+    if (ctx->models_note) (void)xtc_notify_signal(ctx->models_note);   /* a device load waiting */
     xtc_pid_t k = XTC_PID_NONE;
     uint8_t wake = 1;
     if (ctx->engine.reg && xtc_reg_get(ctx->engine.reg, SERVED_MODELS_KEEPER, &k) == XTC_OK)
@@ -591,29 +706,37 @@ void served_model_engine_down(ApiContext *ctx, void *engine_arg, int clean) {
 int served_models_collect(void *ud) {
     ApiContext *ctx = (ApiContext *)ud;
     ServedModel *done = NULL;
+    /* NB: two collectors may run at once (the keeper's sweep, a load
+     * waiting in served_wait_devices). Each downed model is claimed under
+     * models_mu (freeing 0 -> 1), so one collector frees it, and it stays
+     * on models_retired until its parts are freed, so a waiting load never
+     * sees the device as free while that memory is still held. */
     pthread_mutex_lock(&ctx->models_mu);
-    for (ServedModel **pp = &ctx->models_retired; *pp;) {
-        ServedModel *m = *pp;
+    for (ServedModel *m = ctx->models_retired; m; m = m->next) {
+        if (m->freeing) continue;
         if (atomic_load(&m->down)) {
-            *pp = m->next;
-            m->next = done;
+            m->freeing = 1;
+            m->next_done = done;
             done = m;
             continue;
         }
         engine_stop(m);   /* again: a restart or a full mailbox may have lost the first */
-        pp = &m->next;
     }
     pthread_mutex_unlock(&ctx->models_mu);
-#ifdef __GLIBC__
     const int freed = done != NULL;
-#endif
     while (done) {
-        ServedModel *nx = done->next;
+        ServedModel *nx = done->next_done;
         size_t b = done->bytes;
+        /* Tests (DAVROS_TEST_RETIRE_MS): a retired model's device memory
+         * comes back that much later, as a slow driver teardown would. */
+        XTC_INJECTION_POINT("davros.models.retire");
+        served_free_parts(done);
+        retired_remove(ctx, done);   /* its device memory is back: a waiting load may place */
         served_free(done);
         model_registry_unloaded(&ctx->models, b);
         done = nx;
     }
+    if (freed && ctx->models_note) (void)xtc_notify_signal(ctx->models_note);
 #ifdef __GLIBC__
     /* glibc keeps a freed model's heap in the arena of the thread that
      * allocated it, so each model loaded and evicted in turn added about
@@ -764,19 +887,27 @@ int api_models_load_named(ApiContext *ctx, const char *name, const char *file,
     ModelLoadSpec s;
     int st = models_dir_spec(ctx, spec, &s, dpath, sizeof(dpath), why, why_cap);
     if (st != 0) return st;
+    s.name = name;
     int rc = model_registry_load(&ctx->models, name, path, &s, 0, why, why_cap);
     if (rc == MODEL_REG_E_TAKEN) return 0;   /* another request loaded it first */
+    if (rc == MODEL_REG_E_RETRY) return 503;
     return rc == MODEL_REG_OK ? 0 : rc == MODEL_REG_E_BUDGET ? 409 : rc == MODEL_REG_E_NAME ? 400 : 422;
 }
 
-static char *models_error(const char *msg) {
+/* A load's or unload's error body; a 503 (memory not back yet) is the
+ * server's, every other status the request's. */
+static char *models_error_status(const char *msg, int status) {
     JsonBuf jb;
     jb_init(&jb);
     jb_raw(&jb, "{\"error\":{\"message\":");
     jb_str(&jb, msg);
-    jb_raw(&jb, ",\"type\":\"invalid_request_error\"}}");
+    jb_raw(&jb, ",\"type\":");
+    jb_str(&jb, status == 503 ? "server_error" : "invalid_request_error");
+    jb_raw(&jb, "}}");
     return jb_finish(&jb);
 }
+
+static char *models_error(const char *msg) { return models_error_status(msg, 400); }
 
 static char *models_ok(const char *name) {
     JsonBuf jb;
@@ -791,7 +922,8 @@ char *api_models_load(ApiContext *ctx, const char *body, int *status) {
     char *name = json_field_string(body, "name");
     char *file = json_field_string(body, "path");
     ModelLoadSpec spec = { json_field_string(body, "draft"), json_field_string(body, "device"),
-                           json_field_string(body, "ngl"), json_field_string(body, "placement") };
+                           json_field_string(body, "ngl"), json_field_string(body, "placement"),
+                           NULL };
     /* "ngl": 99 as well as "ngl": "99" or "all". */
     double ngl;
     char nbuf[32];
@@ -818,21 +950,23 @@ char *api_models_load(ApiContext *ctx, const char *body, int *status) {
         } else if (*status == 0 &&
                    (*status = models_dir_spec(ctx, &spec, &s, dpath, sizeof(dpath), why,
                                               sizeof(why))) == 0) {
+            s.name = name;
             int rc = model_registry_load(&ctx->models, name, path, &s, MODEL_REG_REPLACE, why,
                                          sizeof(why));
-            *status = rc == MODEL_REG_OK ? 200 : rc == MODEL_REG_E_BUDGET ? 409 : 422;
+            *status = rc == MODEL_REG_OK ? 200 : rc == MODEL_REG_E_BUDGET ? 409
+                    : rc == MODEL_REG_E_RETRY ? 503 : 422;
         } else if (!why[0]) {
             snprintf(why, sizeof(why), "%s", *status == 403 ? "loading models at run time needs --models-dir"
                                                          : "a model file is a bare name in --models-dir");
         }
-        out = *status == 200 ? models_ok(name) : models_error(why);
+        out = *status == 200 ? models_ok(name) : models_error_status(why, *status);
     } else {
         ModelEntry *had = model_registry_acquire(&ctx->models, name);
         model_registry_release(had);
         int st = had ? 409 : api_models_load_named(ctx, name, file, &spec, why, sizeof(why));
         if (had) snprintf(why, sizeof(why), "a model named %s is loaded (\"replace\": true swaps it)", name);
         *status = st == 0 ? 200 : st;
-        out = st == 0 ? models_ok(name) : models_error(why);
+        out = st == 0 ? models_ok(name) : models_error_status(why, *status);
     }
     free(name);
     free(file);
@@ -1021,6 +1155,8 @@ void served_models_fini(ApiContext *ctx) {
     model_registry_fini(&ctx->models);
     xtc_gate_destroy(ctx->models_gate);
     ctx->models_gate = NULL;
+    xtc_notify_destroy(ctx->models_note);
+    ctx->models_note = NULL;
     pthread_mutex_destroy(&ctx->models_mu);
     ctx->models_on = 0;
 }

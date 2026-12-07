@@ -338,7 +338,9 @@ static int server_models(ApiContext *ctx, const CliArgs *a) {
     }
     size_t budget = a->models_memory_mb > 0 ? (size_t)a->models_memory_mb << 20 : (size_t)tn_get_free_ram();
     ModelLoaderOps ops = served_model_ops(ctx);
-    if (model_registry_init(&ctx->models, &ops, budget) != 0 || xtc_gate_create(&ctx->models_gate) != XTC_OK) {
+    if (model_registry_init(&ctx->models, &ops, budget) != 0 ||
+        xtc_gate_create(&ctx->models_gate) != XTC_OK ||
+        xtc_notify_create(&ctx->models_note) != XTC_OK) {
         fprintf(stderr, "Error: could not set up the model registry\n");
         return -1;
     }
@@ -349,10 +351,11 @@ static int server_models(ApiContext *ctx, const CliArgs *a) {
     for (int i = 0; i < a->num_serve_models; i++) {
         char name[MODEL_NAME_MAX], path[4096], keys[4096], why[512];
         ModelLoadSpec spec;
-        if (serve_model_split(a->serve_model[i], name, sizeof(name), path, sizeof(path), &spec,
-                              keys, sizeof(keys), why, sizeof(why)) != 0 ||
-            model_registry_load(&ctx->models, name, path, &spec, MODEL_REG_PINNED, why,
-                                sizeof(why)) != MODEL_REG_OK) {
+        int bad = serve_model_split(a->serve_model[i], name, sizeof(name), path, sizeof(path),
+                                    &spec, keys, sizeof(keys), why, sizeof(why)) != 0;
+        spec.name = name;
+        if (bad || model_registry_load(&ctx->models, name, path, &spec, MODEL_REG_PINNED, why,
+                                       sizeof(why)) != MODEL_REG_OK) {
             fprintf(stderr, "Error: --serve-model %s: %s\n", a->serve_model[i], why);
             return -1;
         }

@@ -794,7 +794,11 @@ print(json.load(sys.stdin)["model"]["n_layers"])')
     if [ -f "${E2E_MODELS_BIG:-}" ]; then
         ln -sfn "$(realpath "$E2E_MODELS_BIG")" "$TMP/dir/big.gguf"
         BIG="{\"path\":\"big.gguf\",\"device\":\"$D1\",\"placement\":\"single\""
-        start_server --spec off --models-dir "$TMP/dir" --keep-alive 0 || exit 1
+        # The unloaded copy's parts are freed 1.5 s after its engine stops
+        # (DAVROS_TEST_RETIRE_MS), so the load after the unload must wait
+        # for that memory, not size the device without it.
+        DAVROS_TEST_RETIRE_MS=1500 start_server --spec off --models-dir "$TMP/dir" --keep-alive 0 ||
+            exit 1
         # b1 serves a request first, so its engine runs and its unload is
         # deferred to the engine's stop, as an in-use model's is.
         a=$(mload "$BIG,\"name\":\"b1\"}"); lpv b1 > /dev/null; b=$(mload "$BIG,\"name\":\"b2\"}")

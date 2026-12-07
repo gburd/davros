@@ -745,6 +745,14 @@ static int handle_models(Conn *c, const char *body_start, size_t body_len, ApiCo
     int busy = run_on_pool(pool_models, &pc);
     free_body(c);
     if (busy) return pool_busy(c, extra_headers);
+    /* A 503 (an unloaded model's device memory not back yet) says when to
+     * retry, as every other davros 503 does. */
+    char hdrs[640];   /* the caller's 512 plus the Retry-After line */
+    if (pc.status == 503) {
+        snprintf(hdrs, sizeof(hdrs), "%sRetry-After: %d\r\n", extra_headers ? extra_headers : "",
+                 SERVED_RETRY_AFTER_S);
+        extra_headers = hdrs;
+    }
     send_json_heap(c, pc.status, pc.json, extra_headers);
     return pc.status;
 }
@@ -2843,6 +2851,16 @@ static void test_kv_load_cb(const char *name, void *user) {
     (void)xtc_proc_sleep((int64_t)g_kv_load_ms * 1000000LL);
 }
 
+/* DAVROS_TEST_RETIRE_MS=N: an unloaded served model's parts are freed N ms
+ * after its engine stops (the collector, on the blocking pool, sleeps), as
+ * a slow driver teardown would. For tests/e2e_models.sh section 8. */
+static int g_retire_ms;
+
+static void test_retire_cb(const char *name, void *user) {
+    (void)name; (void)user;
+    (void)xtc_thrd_sleep_ns((int64_t)g_retire_ms * 1000000LL);
+}
+
 static void api_test_fault_arm_if_marked(const char *body) {
     if (g_fault_ctx && body && strstr(body, "@@davros-crash-engine@@"))
         atomic_store(&g_fault_armed, 1);
@@ -4751,6 +4769,12 @@ static void guard_main(void *arg) {
         g_kv_load_ms = atoi(getenv("DAVROS_TEST_KV_LOAD_MS"));
         DLOG_INFO("[API] DAVROS_TEST_KV_LOAD_MS={}: every disk KV read takes that much longer",
                   g_kv_load_ms);
+    }
+    if (getenv("DAVROS_TEST_RETIRE_MS") && atoi(getenv("DAVROS_TEST_RETIRE_MS")) > 0 &&
+        xtc_inject_attach("davros.models.retire", test_retire_cb, NULL) == XTC_OK) {
+        g_retire_ms = atoi(getenv("DAVROS_TEST_RETIRE_MS"));
+        DLOG_INFO("[API] DAVROS_TEST_RETIRE_MS={}: an unloaded model's memory comes back that "
+                  "much later", g_retire_ms);
     }
 }
 

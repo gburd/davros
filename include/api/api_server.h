@@ -272,9 +272,12 @@ typedef struct {
      * model, so none of them runs into the teardown. */
     xtc_gate_t      *models_gate;
     /* Unloaded models whose engine has not stopped yet (served_model.c);
-     * models_mu guards the list. */
+     * models_mu guards the list. models_note is signalled when one goes
+     * down and when collect frees some: a device load waiting for one
+     * holding parts on its device parks on it (served_wait_devices). */
     pthread_mutex_t  models_mu;
     struct ServedModel *models_retired;
+    xtc_notify_t    *models_note;
     /* The "config" xtc_svr: POST /v1/config/defaults, one save at a time.
      * Set up by api_server_start. */
     ConfigWriter     config_writer;

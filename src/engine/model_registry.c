@@ -360,9 +360,9 @@ int model_registry_load(ModelRegistry *r, const char *name, const char *path,
     if (!e) { rc = MODEL_REG_E_NOMEM; goto out; }
     e->model = r->ops.load(r->ops.ud, path, spec, &e->bytes, why, why_cap);
     if (!e->model) {
+        rc = e->bytes == MODEL_LOAD_RETRY ? MODEL_REG_E_RETRY : MODEL_REG_E_LOAD;
         free(e);
         if (!why[0]) snprintf(why, why_cap, "could not load %s", path);
-        rc = MODEL_REG_E_LOAD;
         goto out;
     }
     atomic_fetch_add(&r->used_bytes, (long long)e->bytes);
