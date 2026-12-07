@@ -228,11 +228,18 @@ build/gpu/%.spv: src/gpu/shaders/%.comp $(wildcard src/gpu/shaders/*.glsl)
 	@mkdir -p $(dir $@)
 	$(GLSLC) --target-env=vulkan1.2 $(if $(findstring _cm,$*),,-O) -Isrc/gpu/shaders -o $@ $<
 
+# matvec_kq.comp again with Q5_K's code (KQ_Q5K), for parts that keep Q5_K native; the
+# Q4_K and Q6_K pipelines take the module without it.
+VK_SPVS := $(patsubst src/gpu/shaders/%.comp,build/gpu/%.spv,$(SHADERS)) build/gpu/matvec_kq5.spv
+build/gpu/matvec_kq5.spv: src/gpu/shaders/matvec_kq.comp $(wildcard src/gpu/shaders/*.glsl)
+	@mkdir -p $(dir $@)
+	$(GLSLC) --target-env=vulkan1.2 -O -DKQ_Q5K -Isrc/gpu/shaders -o $@ $<
+
 # One rule writes both files. A two-target rule ('a.c a.h: ...') is two
 # rules to make: under -j it ran twice at once, and one run truncated
 # vk_shaders.c while the other compiled it (an empty object, then undefined
 # VKS_* symbols at link). The header follows the .c.
-build/gpu/vk_shaders.c: $(patsubst src/gpu/shaders/%.comp,build/gpu/%.spv,$(SHADERS)) tools/spv_to_c.py
+build/gpu/vk_shaders.c: $(VK_SPVS) tools/spv_to_c.py
 	@mkdir -p build/gpu/gpu
 	python3 tools/spv_to_c.py build/gpu/vk_shaders.c build/gpu/gpu/vk_shaders.h $(filter %.spv,$^)
 

@@ -75,6 +75,11 @@ static float r16(float f) { return from_f16(to_f16(f)); }
  * planes (q6k_planes). Their values come from the CPU's dequantizers. */
 #define WT_Q4K 3
 #define WT_Q6K 4
+#define WT_Q5K 7   /* Q5_K blocks as GGUF stores them (kquant.glsl) */
+static const int KQ_TYPES[3] = { WT_Q4K, WT_Q6K, WT_Q5K };   /* the 8-bit K-quant kernels' */
+static const char *kq_name(int wt) {
+    return wt == WT_Q4K ? "q4_k" : wt == WT_Q6K ? "q6_k" : "q5_k";
+}
 static float *kq_deq;   /* make_w's K-quant matrix, dequantized, [d][n] */
 
 /* Weight j, element k as the kernels see it. */
@@ -90,6 +95,7 @@ static float wval(int wt, const void *w, int n, int d, int j, int k) {
 static size_t wbytes(int wt, int n, int d) {
     size_t e = (size_t)n * d;
     if (wt == WT_Q4K) return e / 256 * 144;
+    if (wt == WT_Q5K) return e / 256 * 176;
     if (wt == WT_Q6K) return e / 256 * 210;
     return wt == 0 ? e * 4 : wt == 1 ? e * 2 : e + (size_t)d * (n / 32) * 2;
 }
@@ -97,18 +103,19 @@ static size_t wbytes(int wt, int n, int d) {
 /* A random Q4_K or Q6_K matrix: random quants and scales, block scales
  * small enough that the products stay well inside f16 (matmul_cm). */
 static void *make_kq(int wt, int n, int d) {
-    size_t nb = (size_t)n * d / 256, bb = wt == WT_Q4K ? 144 : 210;
+    size_t nb = (size_t)n * d / 256, bb = wt == WT_Q4K ? 144 : wt == WT_Q5K ? 176 : 210;
     unsigned char *w = (unsigned char *)malloc(nb * bb);
     for (size_t i = 0; i < nb * bb; i++) { rng = rng * 1664525u + 1013904223u; w[i] = (unsigned char)(rng >> 24); }
     for (size_t b = 0; b < nb; b++) {
         unsigned char *k = w + b * bb;
         uint16_t s0 = to_f16(0.002f + 0.002f * (frand() + 1.0f)), s1 = to_f16(0.004f * (frand() + 1.0f));
-        if (wt == WT_Q4K) { memcpy(k, &s0, 2); memcpy(k + 2, &s1, 2); }
+        if (wt == WT_Q4K || wt == WT_Q5K) { memcpy(k, &s0, 2); memcpy(k + 2, &s1, 2); }
         else memcpy(k + 208, &s0, 2);
     }
     free(kq_deq);
     kq_deq = (float *)malloc((size_t)n * d * sizeof(float));
     if (wt == WT_Q4K) gguf_dequant_q4_k(kq_deq, w, (size_t)n * d);
+    else if (wt == WT_Q5K) gguf_dequant_q5_k(kq_deq, w, (size_t)n * d);
     else gguf_dequant_q6_k(kq_deq, w, (size_t)n * d);
     return w;
 }
@@ -601,40 +608,46 @@ static double run_q8(VkCtx *vk, VkPipe *pq, VkPipe *pv, uint32_t per_wg, uint32_
  * activations, in the pipelines vk_model.c makes at subgroup size sg
  * (matvec_q8's shapes): against the reference over the same codes, and
  * batch invariance across the pass widths and a 64-row step, as for
- * matvec_q8. */
-static void test_matvec_kq(VkCtx *vk, VkPipe *pq, uint32_t sg) {
+ * matvec_q8. q5: the same for matvec_kq5 (the shader built with KQ_Q5K,
+ * which vk_model.c takes where a part keeps Q5_K native), with Q5_K too. */
+static void test_matvec_kq(VkCtx *vk, VkPipe *pq, uint32_t sg, int q5) {
     static const uint32_t wr[5] = { 2, 1, 1, 4, 4 };   /* MVQ_WR */
     VkPipe *pk[5];
     uint32_t per_wg[5];
     int ok = 1;
+    const int nt = q5 ? 3 : 2;   /* KQ_TYPES: Q4_K, Q6_K, then Q5_K */
+    const char *kn = q5 ? "matvec_kq5" : "matvec_kq";
     char what[128];
     for (int i = 0; i < 5; i++) {
         const uint32_t spec[4] = { 128, wr[i], 1u << i, 32 };
-        pk[i] = vk_pipe_new_sg(vk, VKS_MATVEC_KQ, VKS_MATVEC_KQ_LEN, sizeof(PMatmul), spec, 4, sg);
+        pk[i] = q5 ? vk_pipe_new_sg(vk, VKS_MATVEC_KQ5, VKS_MATVEC_KQ5_LEN, sizeof(PMatmul), spec,
+                                    4, sg)
+                   : vk_pipe_new_sg(vk, VKS_MATVEC_KQ, VKS_MATVEC_KQ_LEN, sizeof(PMatmul), spec,
+                                    4, sg);
         per_wg[i] = wr[i] * (128 / sg);
         ok = ok && pk[i];
     }
-    snprintf(what, sizeof(what), "matvec_kq pipelines, subgroups of %u", sg);
+    snprintf(what, sizeof(what), "%s pipelines, subgroups of %u", kn, sg);
     TEST_ASSERT(ok, what);
     /* n: one super-block, a chunk and a half (48 blocks), two chunks; d:
      * partial row groups. */
     static const int kqs[][2] = { { 256, 70 }, { 1536, 33 }, { 2048, 130 } };
     static const int runs[][2] = { { 0, 1 }, { 1, 2 }, { 2, 3 }, { 3, 8 }, { 4, 11 }, { 4, 16 },
                                    { 4, 33 } };
-    for (int wt = WT_Q4K; ok && wt <= WT_Q6K; wt++)
+    for (int t = 0; ok && t < nt; t++)
         for (size_t s = 0; s < sizeof(kqs) / sizeof(kqs[0]); s++)
             for (size_t k = 0; k < sizeof(runs) / sizeof(runs[0]); k++) {
-                int i = runs[k][0], rows = runs[k][1], acc = (int)(k & 1);
+                int wt = KQ_TYPES[t], i = runs[k][0], rows = runs[k][1], acc = (int)(k & 1);
                 double e = run_q8_wt(vk, pq, pk[i], wt, per_wg[i], 0, kqs[s][0], kqs[s][1], rows,
                                      acc, 888u + (uint32_t)s, NULL);
                 snprintf(what, sizeof(what),
-                         "matvec_kq %s (sg %u, %d-row passes) n=%d d=%d rows=%d%s: rel L2 %.1e",
-                         wt == WT_Q4K ? "q4_k" : "q6_k", sg, 1 << i, kqs[s][0], kqs[s][1], rows,
+                         "%s %s (sg %u, %d-row passes) n=%d d=%d rows=%d%s: rel L2 %.1e",
+                         kn, kq_name(wt), sg, 1 << i, kqs[s][0], kqs[s][1], rows,
                          acc ? " acc" : "", e);
                 TEST_ASSERT(e < 1e-4, what);
             }
-    for (int wt = WT_Q4K; ok && wt <= WT_Q6K; wt++) {
-        int n = 2048, d = 130;
+    for (int t = 0; ok && t < nt; t++) {
+        int wt = KQ_TYPES[t], n = 2048, d = 130;
         float *o16 = (float *)malloc((size_t)16 * d * 4), *oi = (float *)malloc((size_t)64 * d * 4);
         run_q8_wt(vk, pq, pk[4], wt, per_wg[4], 0, n, d, 16, 0, 4343u, o16);
         int same = 1;
@@ -645,8 +658,8 @@ static void test_matvec_kq(VkCtx *vk, VkPipe *pq, uint32_t sg) {
         run_q8_wt(vk, pq, pk[4], wt, per_wg[4], 0, n, d, 64, 0, 4343u, oi);
         same &= memcmp(oi, o16, (size_t)16 * d * 4) == 0;
         snprintf(what, sizeof(what),
-                 "matvec_kq %s (sg %u): 1-, 2-, 4-, 8- and 64-row steps give the 16-row pass's "
-                 "bits", wt == WT_Q4K ? "q4_k" : "q6_k", sg);
+                 "%s %s (sg %u): 1-, 2-, 4-, 8- and 64-row steps give the 16-row pass's "
+                 "bits", kn, kq_name(wt), sg);
         TEST_ASSERT(same, what);
         free(o16); free(oi);
     }
@@ -769,22 +782,24 @@ static void test_matmul_q8_cm_shape(VkCtx *vk, VkPipe *pq, const uint32_t spec[6
     vk_pipe_free(vk, pm);
 }
 
-/* matmul_kq_cm, Q4_K and Q6_K weights (2026-12-01; the weight type is
+/* matmul_kq_cm, Q4_K, Q6_K and Q5_K weights (2026-12-01; the weight type is
  * spec 6), in matmul_q8_cm's shape and in the type's own (vk_model.c's
- * KQCM_SHAPE, 2026-12-02; for Q4_K also every shape kq_shape_probe may pick, 2026-12-03):
- * against the reference over quant_q8's codes at
+ * KQCM_SHAPE, 2026-12-02; for Q4_K and Q5_K also every shape kq_shape_probe may pick,
+ * 2026-12-03): against the reference over quant_q8's codes at
  * shapes with partial tiles and several super-blocks, and a 70-row step's
  * rows with the bits of the same rows in a 200-row step: in the same shape
- * for Q4_K, and in Q6_K's other shape for Q6_K (vk_model.c picks Q6_K's
+ * for Q4_K and Q5_K, and in Q6_K's other shape for Q6_K (vk_model.c picks Q6_K's
  * shape by the step's size, so its shapes must agree bit for bit; Q4_K's
  * do not on an RTX 3070 Ti, and vk_model.c gives Q4_K one shape). */
 static void test_matmul_kq_cm(VkCtx *vk, VkPipe *pq) {
     static const int sh[][3] = { { 256, 70, 65 }, { 768, 130, 200 }, { 512, 257, 129 } };
     enum { NK = 4 };
-    static const uint32_t shapes[2][NK][6] = {
+    static const uint32_t shapes[3][NK][6] = {
         { { 256, 8, 1, 1, 4, 2 }, { 256, 4, 2, 2, 2, 4 }, { 256, 4, 2, 2, 2, 2 },
           { 128, 4, 1, 2, 4, 2 } },                                /* Q4_K */
-        { { 256, 8, 1, 1, 4, 2 }, { 128, 4, 1, 2, 4, 2 } } };   /* Q6_K */
+        { { 256, 8, 1, 1, 4, 2 }, { 128, 4, 1, 2, 4, 2 } },     /* Q6_K */
+        { { 256, 8, 1, 1, 4, 2 }, { 256, 4, 2, 2, 2, 4 }, { 256, 4, 2, 2, 2, 2 },
+          { 128, 4, 1, 2, 4, 2 } } };                              /* Q5_K */
     char what[128];
     /* Each check for the fragment epilogue (EPI 0) and, where vk_kq_epi takes it, the
      * per-element one (EPI 1, 2026-12-03) with the dots read through the bias (EPI_BIAS 1)
@@ -792,18 +807,19 @@ static void test_matmul_kq_cm(VkCtx *vk, VkPipe *pq) {
      * (0), so either form stays tested, and the two must give the same bits: vk_model.c picks
      * Q6_K's wide pipeline's form per device (kq_cs_probe) while its narrow one keeps 0. */
     const uint32_t epi_hi = vk_kq_epi(vk) ? 2 : 0;
-    float *own_bits[3][2][NK] = { { { NULL } } };   /* cs 0's 70-row outputs */
+    float *own_bits[3][3][NK] = { { { NULL } } };   /* cs 0's 70-row outputs */
     for (uint32_t ev = 0; ev <= epi_hi; ev++)
     for (uint32_t cs = 0; cs < 2; cs++)
-    for (int wt = WT_Q4K; wt <= WT_Q6K; wt++) {
+    for (int t = 0; t < 3; t++) {
+        int wt = KQ_TYPES[t];
         const uint32_t epi = ev != 0, bias = ev != 2;
         char tn[32];
-        snprintf(tn, sizeof(tn), "%s%s%s", wt == WT_Q4K ? "q4_k" : "q6_k",
+        snprintf(tn, sizeof(tn), "%s%s%s", kq_name(wt),
                  ev == 0 ? "" : ev == 1 ? " epi1" : " epi1 i2f", cs ? " cs-aq" : "");
-        int nk = wt == WT_Q4K ? NK : 2, ok = 1;
+        int nk = wt == WT_Q6K ? 2 : NK, ok = 1;
         VkPipe *pm[NK] = { NULL };
         for (int k = 0; k < nk; k++) {
-            const uint32_t *q = shapes[wt - WT_Q4K][k];
+            const uint32_t *q = shapes[t][k];
             const uint32_t spec[10] = { q[0], q[1], q[2], q[3], q[4], q[5], (uint32_t)wt, epi,
                                         bias, cs };
             pm[k] = vk_pipe_new(vk, VKS_MATMUL_KQ_CM, VKS_MATMUL_KQ_CM_LEN, sizeof(PMatmul),
@@ -837,7 +853,7 @@ static void test_matmul_kq_cm(VkCtx *vk, VkPipe *pq) {
                      "matmul_kq_cm %s: a 70-row step in shape %d gives the bits of a 200-row "
                      "step in shape %d", tn, k, k2);
             TEST_ASSERT(memcmp(o70, o200, (size_t)70 * d * 4) == 0, what);
-            float **ob = &own_bits[ev][wt - WT_Q4K][k];
+            float **ob = &own_bits[ev][t][k];
             if (cs == 0 && (*ob = (float *)malloc((size_t)70 * d * 4)) != NULL) {
                 memcpy(*ob, o70, (size_t)70 * d * 4);
             } else if (cs == 1 && *ob) {
@@ -850,7 +866,7 @@ static void test_matmul_kq_cm(VkCtx *vk, VkPipe *pq) {
         for (int k = 0; k < nk; k++) vk_pipe_free(vk, pm[k]);
     }
     for (int e = 0; e < 3; e++)
-        for (int w = 0; w < 2; w++)
+        for (int w = 0; w < 3; w++)
             for (int k = 0; k < NK; k++) free(own_bits[e][w][k]);
 }
 
@@ -1451,7 +1467,8 @@ int main(void) {
          * MVQ_WR, MVQ_LOCAL, MVQ_KC. */
         for (uint32_t sg = sg_lo; pq && sg <= sg_hi && sg <= 128; sg *= 2) {
             test_matvec_q8(vk, pq, sg);
-            test_matvec_kq(vk, pq, sg);
+            test_matvec_kq(vk, pq, sg, 0);
+            test_matvec_kq(vk, pq, sg, 1);
         }
         if (pq) test_matmul_q8(vk, pq);
         if (pq) test_rms_q8(vk, pq);

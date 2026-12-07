@@ -111,6 +111,7 @@ struct VkCtx {
     int              coopmat;       /* 16x16x16 f16 x f16 -> f32 subgroup matrices, subgroups of 32 */
     int              coopmat_s8;    /* also 16x16x32 s8 x s8 -> s32 (matmul_q8_cm.comp) */
     int              idot;          /* 4x8-bit packed integer dot products (matvec_q8.comp) */
+    int              q5k_env;       /* DAVROS_VK_Q5K at vk_open: 1 native, 0 q8, -1 unset */
     int              rte16;         /* pipelines ask for round-to-nearest-even f16 (spirv_rte16) */
     /* VK_EXT_subgroup_size_control with full compute subgroups (and
      * subgroup shuffles): the range a pipeline can require (vk_pipe_new_sg);
@@ -443,6 +444,10 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
         c->idot = ie && ie[0] == '0' ? 0 : ie && ie[0] == '1' ? 1
                 : pid.integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE;
     }
+    /* Read once here, so every vk_q5k_native() on this context (each upload
+     * and each count of a part) gives the same answer. */
+    const char *q5 = getenv("DAVROS_VK_Q5K");
+    c->q5k_env = q5 && strcmp(q5, "native") == 0 ? 1 : q5 && strcmp(q5, "q8") == 0 ? 0 : -1;
     /* f16 rounding (2026-12-02): a shader's f32 -> f16 conversions round as
      * the driver likes unless the module asks for round-to-nearest-even, and
      * NVIDIA's (a T4, driver 595) truncate: test_vk_ops' f16 matmul_cm
@@ -626,6 +631,7 @@ void vk_close(VkCtx *c) {
 const char *vk_device_name(const VkCtx *c) { return c ? c->props.deviceName : ""; }
 uint32_t vk_vendor_id(const VkCtx *c) { return c ? c->props.vendorID : 0; }
 uint32_t vk_device_id(const VkCtx *c) { return c ? c->props.deviceID : 0; }
+int vk_q5k_env(const VkCtx *c) { return c ? c->q5k_env : -1; }
 void vk_device_driver(const VkCtx *c, char *buf, size_t cap) {
     if (!cap) return;
     buf[0] = '\0';

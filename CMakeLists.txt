@@ -702,6 +702,14 @@ elseif(DAVROS_VULKAN)
             DEPENDS ${SH} ${DAVROS_SHADER_INCLUDES})
         list(APPEND DAVROS_SPVS ${SPV})
     endforeach()
+    # matvec_kq.comp again with Q5_K's code (KQ_Q5K), for parts that keep Q5_K native.
+    set(SPV ${CMAKE_BINARY_DIR}/gpu/matvec_kq5.spv)
+    add_custom_command(OUTPUT ${SPV}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/gpu
+        COMMAND ${GLSLC} --target-env=vulkan1.2 -O -DKQ_Q5K -I${CMAKE_SOURCE_DIR}/src/gpu/shaders
+                -o ${SPV} ${CMAKE_SOURCE_DIR}/src/gpu/shaders/matvec_kq.comp
+        DEPENDS ${CMAKE_SOURCE_DIR}/src/gpu/shaders/matvec_kq.comp ${DAVROS_SHADER_INCLUDES})
+    list(APPEND DAVROS_SPVS ${SPV})
     add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/gpu/vk_shaders.c ${CMAKE_BINARY_DIR}/gpu/gpu/vk_shaders.h
         COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/gpu/gpu
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/spv_to_c.py

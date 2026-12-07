@@ -127,7 +127,11 @@ static uint64_t file_bytes(const SrcTensor *t, int type) {
 
 /* The GPU modules run Q4_K, Q6_K, Q8_0 and F16 as they are and convert
  * the other block types to Q8_0 at upload (vk_model.c and cu_model.c
- * map_type), but CUDA keeps Q4_0 and Q5_0 in their own bits (row 5-77). */
+ * map_type), but CUDA keeps Q4_0 and Q5_0 in their own bits (row 5-77).
+ * shortcut: a Vulkan device whose VK_DEV_TUNE entry kept Q5_K in its own
+ * format (row 5-07; none does yet) would hold a Q5_K tensor in 176 bytes
+ * per 256 weights, not Q8_0's 272, so this would over-count those tensors
+ * about 1.5x there (a plan still fits); take the device when fit gains one. */
 static int gpu_resident_type(int type, int gpu_kind) {
     switch (type) {
     case GGUF_TYPE_Q4_K:

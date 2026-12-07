@@ -125,6 +125,7 @@ static double rel_l2(const float *a, const float *b, int n) {
 static TransformerWeights R;
 static int built;
 static tn_u16 *bf_head;   /* the K-quant head as BF16, shared with M's weights */
+static int ref_q5k;       /* the device keeps Q5_K (vk_q5k_native): dequantize, not Q8_0 */
 
 static const TransformerWeights *cpu_weights(LoadedModel *M) {
     TransformerWeights *w = &M->weights;
@@ -145,7 +146,8 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
     for (int l = 0; l < L; l++) {
         const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l], w->w1_type[l], w->w2_type[l], w->w3_type[l] };
         for (int i = 0; i < (moe ? 4 : 7); i++)
-            kq |= t[i] == WEIGHT_TYPE_Q4K || t[i] == WEIGHT_TYPE_Q4K_X8 || t[i] == WEIGHT_TYPE_Q6K ||
+            kq |= t[i] == WEIGHT_TYPE_Q4K || t[i] == WEIGHT_TYPE_Q4K_X8 ||
+                  t[i] == WEIGHT_TYPE_Q5K || t[i] == WEIGHT_TYPE_Q6K ||
                   vk_q8_0_source_type(t[i]) >= 0;
     }
     if (!kq) return w;
@@ -189,7 +191,8 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
             size_t e = (size_t)ns[i] * ds[i];
             (*fs[i])[l] = src[l];
             (*ts[i])[l] = st[l];
-            const int conv = vk_q8_0_source_type(st[l]);
+            const int conv = st[l] == WEIGHT_TYPE_Q5K && ref_q5k ? -1
+                                                                 : vk_q8_0_source_type(st[l]);
             if (conv >= 0) {
                 /* The Q8_0 the GPU gets (vk_to_q8_0), on the CPU's
                  * F32-activation Q8_0 kernel: the same weights both sides. */
@@ -199,9 +202,12 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
                 (*ts[i])[l] = WEIGHT_TYPE_Q8_0;
                 continue;
             }
-            if (st[l] != WEIGHT_TYPE_Q4K && st[l] != WEIGHT_TYPE_Q4K_X8 && st[l] != WEIGHT_TYPE_Q6K) continue;
+            if (st[l] != WEIGHT_TYPE_Q4K && st[l] != WEIGHT_TYPE_Q4K_X8 &&
+                st[l] != WEIGHT_TYPE_Q5K && st[l] != WEIGHT_TYPE_Q6K)
+                continue;
             float *f = (float *)malloc(e * sizeof(float));
             if (st[l] == WEIGHT_TYPE_Q6K) gguf_dequant_q6_k(f, src[l], e);
+            else if (st[l] == WEIGHT_TYPE_Q5K) gguf_dequant_q5_k(f, src[l], e);
             else if (st[l] == WEIGHT_TYPE_Q4K) gguf_dequant_q4_k(f, src[l], e);
             else {
                 unsigned char *q = (unsigned char *)malloc(e / 256 * 144);
@@ -1138,6 +1144,10 @@ static void supported_refusals(void) {
 static void dev_tune_table(void) {
     TEST_ASSERT(vk_dev_tune(0x10DE, 0x1EB8).attn_rows_min == 16,
                 "dev_tune: a Tesla T4 runs attn_rows from 16 rows");
+    TEST_ASSERT(vk_dev_tune(0x10DE, 0x1EB8).q5k_native == 0 &&
+                    vk_dev_tune(0x10DE, 0x24A0).q5k_native == 0 &&
+                    vk_dev_tune(0x8086, 0x3E9B).q5k_native == 0,
+                "dev_tune: no device keeps Q5_K in its own format yet (row 5-07)");
     TEST_ASSERT(vk_dev_tune(0x10DE, 0x24A0).attn_rows_min == 8,
                 "dev_tune: an RTX 3070 Ti Laptop GPU runs attn_rows from 8 rows");
     TEST_ASSERT(vk_dev_tune(0x10DE, 0x2482).attn_rows_min == 4,
@@ -1272,6 +1282,161 @@ static void part_count_check(VkCtx *vk, LoadedModel *M) {
         vk_model_free(g);
     }
 }
+
+/* Q5_K's device form (row 5-07): vk_q5k_native(vk) is read once per context, and a forced
+ * native that the context cannot run (DAVROS_VK_IDOT=0: no 8-bit kernels) takes the Q8_0 copy,
+ * so that part's logits are bit for bit the forced copy's (DAVROS_VK_Q5K=q8). With the 8-bit
+ * kernels a forced native must be what the context answers (asserted first, so the rest
+ * cannot pass on the copy), its count must hold (part_count_check) and its logits stay within
+ * part 7's 8-bit bound of the CPU on the Q5_K weights dequantized (q5k_ref_weights), the
+ * weights both forms stand for. The copy's distance from that reference prints beside it:
+ * the copy rounds the weights a second time, so native should be no farther. Only for
+ * models with Q5_K projections. */
+static int has_q5k(const LoadedModel *M) {
+    const TransformerWeights *w = &M->weights;
+    for (int l = 0; l < M->config.n_layers; l++)
+        if (w->wq_type[l] == WEIGHT_TYPE_Q5K || w->wk_type[l] == WEIGHT_TYPE_Q5K ||
+            w->wv_type[l] == WEIGHT_TYPE_Q5K || w->wo_type[l] == WEIGHT_TYPE_Q5K ||
+            w->w1_type[l] == WEIGHT_TYPE_Q5K || w->w2_type[l] == WEIGHT_TYPE_Q5K ||
+            w->w3_type[l] == WEIGHT_TYPE_Q5K)
+            return 1;
+    return 0;
+}
+
+/* One context opened with DAVROS_VK_IDOT=idot and DAVROS_VK_Q5K=q5 (env strings), its
+ * vk_q5k_native answer in *native, and the logits of one 8-row prompt step of toks into out;
+ * 0 on success. */
+static int q5k_form_run(LoadedModel *M, const int *toks, const char *idot, const char *q5,
+                        int *native, VkCtx **keep, float *out) {
+    const char *dv = getenv("DAVROS_VK_DEVICE");
+    char err[256] = "";
+    setenv("DAVROS_VK_IDOT", idot, 1);
+    setenv("DAVROS_VK_Q5K", q5, 1);
+    VkCtx *vk = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
+    unsetenv("DAVROS_VK_Q5K");
+    setenv("DAVROS_VK_IDOT", "0", 1);
+    if (!vk) return -1;
+    *native = vk_q5k_native(vk);
+    VkModel *g = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 1, 16, 8, err,
+                                 sizeof(err));
+    int ps[8], sl[8], rc = -1;
+    unsigned char wt[8];
+    for (int i = 0; i < 8; i++) { ps[i] = i; sl[i] = 0; wt[i] = 1; }
+    if (g) rc = vk_model_forward(g, toks, ps, sl, wt, 8, out);
+    vk_model_free(g);
+    if (keep) *keep = vk;
+    else vk_close(vk);
+    return rc;
+}
+
+/* cpu_weights' reference in *D, with each Q5_K projection dequantized to F32 instead of
+ * its Q8_0 copy: what cpu_weights holds when the device keeps Q5_K native (ref_q5k).
+ * D gets pointer and type arrays of its own; q5k_ref_free frees them and the F32 copies. */
+static void q5k_ref_weights(LoadedModel *M, TransformerWeights *D) {
+    const TransformerWeights *w = &M->weights;
+    const Config *c = &M->config;
+    const MoEConfig *mc = &M->moe_config;
+    const int L = c->n_layers, dim = c->dim, hid = c->hidden_dim;
+    const int hd = mc->has_qk_norm && mc->attn_head_dim > 0 ? mc->attn_head_dim
+                                                            : dim / c->n_heads;
+    const int qd = hd * c->n_heads, kvd = hd * c->n_kv_heads;
+    const int ns[7] = { dim, dim, dim, qd, dim, hid, dim };
+    const int ds[7] = { qd, kvd, kvd, dim, hid, dim, hid };
+    tn_i8 **const src[7] = { w->wq, w->wk, w->wv, w->wo, w->w1, w->w2, w->w3 };
+    const int *const st[7] = { w->wq_type, w->wk_type, w->wv_type, w->wo_type, w->w1_type,
+                               w->w2_type, w->w3_type };
+    *D = *cpu_weights(M);
+    tn_i8 ***fs[7] = { &D->wq, &D->wk, &D->wv, &D->wo, &D->w1, &D->w2, &D->w3 };
+    int **ts[7] = { &D->wq_type, &D->wk_type, &D->wv_type, &D->wo_type, &D->w1_type,
+                    &D->w2_type, &D->w3_type };
+    for (int i = 0; i < (mc->is_moe ? 4 : 7); i++) {
+        tn_i8 **f = (tn_i8 **)malloc((size_t)L * sizeof(tn_i8 *));
+        int *t = (int *)malloc((size_t)L * sizeof(int));
+        memcpy(f, *fs[i], (size_t)L * sizeof(tn_i8 *));
+        memcpy(t, *ts[i], (size_t)L * sizeof(int));
+        for (int l = 0; l < L; l++) {
+            if (st[i][l] != WEIGHT_TYPE_Q5K) continue;
+            const size_t e = (size_t)ns[i] * ds[i];
+            float *x = (float *)malloc(e * sizeof(float));
+            gguf_dequant_q5_k(x, src[i][l], e);
+            f[l] = (tn_i8 *)x;
+            t[l] = WEIGHT_TYPE_F32;
+        }
+        *fs[i] = f;
+        *ts[i] = t;
+    }
+}
+
+static void q5k_ref_free(LoadedModel *M, TransformerWeights *D) {
+    const TransformerWeights *w = &M->weights;
+    tn_i8 **const fs[7] = { D->wq, D->wk, D->wv, D->wo, D->w1, D->w2, D->w3 };
+    int *const ts[7] = { D->wq_type, D->wk_type, D->wv_type, D->wo_type, D->w1_type,
+                         D->w2_type, D->w3_type };
+    const int *const st[7] = { w->wq_type, w->wk_type, w->wv_type, w->wo_type, w->w1_type,
+                               w->w2_type, w->w3_type };
+    for (int i = 0; i < (M->moe_config.is_moe ? 4 : 7); i++) {
+        for (int l = 0; l < M->config.n_layers; l++)
+            if (st[i][l] == WEIGHT_TYPE_Q5K) free(fs[i][l]);
+        free(fs[i]);
+        free(ts[i]);
+    }
+}
+
+static void part_q5k_forms(LoadedModel *M, ThreadPool *tp, const int *toks) {
+    if (!has_q5k(M)) {
+        printf("  (no Q5_K projections) Q5_K device forms skipped\n");
+        return;
+    }
+    const int V = M->config.vocab_size;
+    float *cp = (float *)malloc((size_t)8 * V * sizeof(float));
+    float *fb = (float *)malloc((size_t)8 * V * sizeof(float));
+    float *nt = (float *)malloc((size_t)8 * V * sizeof(float));
+    float *c8 = (float *)malloc((size_t)8 * V * sizeof(float));
+    int n_cp = -1, n_fb = -1, n_nt = -1, n_c8 = -1;
+    VkCtx *v8 = NULL;
+    TEST_ASSERT(cp && fb && nt && c8, "Q5_K forms: buffers");
+    if (cp && fb && nt && c8) {
+        int r0 = q5k_form_run(M, toks, "0", "q8", &n_cp, NULL, cp);
+        int r1 = q5k_form_run(M, toks, "0", "native", &n_fb, NULL, fb);
+        TEST_ASSERT(r0 == 0 && r1 == 0 && n_cp == 0 && n_fb == 0,
+                    "Q5_K forms: native forced without the 8-bit kernels takes the Q8_0 copy");
+        TEST_ASSERT(r0 == 0 && r1 == 0 && memcmp(cp, fb, (size_t)8 * V * sizeof(float)) == 0,
+                    "Q5_K forms: that fallback's logits are the copy's bits");
+        int r2 = q5k_form_run(M, toks, "1", "native", &n_nt, &v8, nt);
+        /* A device with the 8-bit kernels must honour the forced native (NVIDIA's do). */
+        const int can = v8 && vk_has_idot(v8) && vk_has_coopmat_s8(v8);
+        TEST_ASSERT(!can || n_nt == 1, "Q5_K forms: native forced with the 8-bit kernels is taken");
+        if (can && n_nt == 1) {
+            /* Both forms against the CPU on the Q5_K weights dequantized, the weights both
+             * stand for, on the test's prompt: part 7's bound is for real text. On ids 1 +
+             * 97 i, junk as text, a T4 read native 1.06e-2 (two rows 2-4e-2) and the copy
+             * 8.2e-3; on the prompt 1.1e-3 and 2.0e-3. */
+            int r3 = q5k_form_run(M, toks, "1", "q8", &n_c8, NULL, c8);
+            TEST_ASSERT(r2 == 0 && r3 == 0 && n_c8 == 0, "Q5_K forms: native and copy parts run");
+            TransformerWeights D;
+            q5k_ref_weights(M, &D);
+            double kl = 0, kl_c8 = 0;
+            M->state->current_pos = 0;
+            for (int p = 0; r2 == 0 && r3 == 0 && p < 8; p++) {
+                const float *ref = transformer_forward(toks[p], p, &M->config, &D, M->state,
+                                                       &M->moe_config, tp);
+                kl += kl_div(ref, nt + (size_t)p * V, V) / 8;
+                kl_c8 += kl_div(ref, c8 + (size_t)p * V, V) / 8;
+            }
+            q5k_ref_free(M, &D);
+            printf("  Q5_K forms: against the CPU on Q5_K dequantized, 8 rows on the 8-bit "
+                   "kernels: native mean KL %.2e, Q8_0 copy %.2e\n", kl, kl_c8);
+            TEST_ASSERT(r2 == 0 && r3 == 0 && kl < 1e-2,
+                        "Q5_K forms: native logits within part 7's bound of the CPU's");
+            if (v8) part_count_check(v8, M);
+        } else {
+            printf("  (no 8-bit kernels on this device) Q5_K native form skipped\n");
+        }
+    }
+    if (v8) vk_close(v8);
+    free(cp); free(fb); free(nt); free(c8);
+}
+
 
 #endif
 
@@ -1414,6 +1579,7 @@ int main(void) {
     VkCtx *vk = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
     if (!vk) { printf("  (no Vulkan device: %s) skipped\n", err); TEST_SUMMARY(); }
     printf("  device: %s\n", vk_device_name(vk));
+    ref_q5k = vk_q5k_native(vk);
     vk_model_set_host(dv_backend_host());   /* the module's entry does this when loaded */
 
     ThreadPool *tp = threadpool_create(4);
@@ -1448,6 +1614,7 @@ int main(void) {
     }
     printf("  device memory: %.1f MB\n", (double)vk_model_device_bytes(gm) / 1e6);
     part_count_check(vk, &M);
+    part_q5k_forms(&M, tp, toks);
 
     /* 1. One row at a time, slot 0, positions 0..7: logits vs the CPU. */
     float *gl = (float *)malloc((size_t)24 * V * sizeof(float));
@@ -1728,6 +1895,7 @@ int main(void) {
             for (int l = 0; l < M.config.n_layers; l++)
                 kq_model |= M.weights.wq_type[l] == WEIGHT_TYPE_Q4K ||
                             M.weights.wq_type[l] == WEIGHT_TYPE_Q4K_X8 ||
+                            M.weights.wq_type[l] == WEIGHT_TYPE_Q5K ||
                             M.weights.w2_type[l] == WEIGHT_TYPE_Q6K ||
                             M.weights.wv_type[l] == WEIGHT_TYPE_Q6K;
             if (kq_model)

@@ -12,6 +12,11 @@
 //     weight, weight k of a row at bits 2 (k % 4) of byte k / 4, codes 0 = -1,
 //     1 = 0, 2 = +1), each row padded to n / 4 bytes rounded up to 16, then
 //     the tensor's f32 scale. n % 16 == 0.
+//   WT_Q5K (7, 2026-12-03; matmul_kq_cm and matvec_kq5 only, not
+//     kq_load16): the GGUF Q5_K blocks unchanged, 176 bytes per 256 elements (d,
+//     dmin f16; Q4_K's 12 bytes of 6-bit scales and mins; 32 bytes of high bits, bit 2q
+//     (low nibbles) and 2q + 1 (high nibbles) of byte l for element l of chunk q; 128 bytes
+//     of low nibbles as Q4_K's).
 // e is a multiple of 16.
 
 vec4 u8x4(uint u) {

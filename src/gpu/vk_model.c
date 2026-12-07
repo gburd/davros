@@ -54,11 +54,23 @@ static int ROWS_SPLIT_WGS = 512;   /* no split from this many (block, head) work
  * (SmolLM2-1.7B Q4_K_M, GPU ms, A/A then rotated rounds). On the RTX 3070
  * Ti Laptop 4-row tails run 13-24% faster on attn.comp, but at 16 a 12-row
  * tail lost 3% at 2,048 positions and 13% at 4,096; on the T4 tails of 4
- * to 12 rows gained 2-35% at 16 and longer ones held. */
-static const VkDevTune VK_DEV_TUNE_DEFAULT = { 0, 0, 4 };
+ * to 12 rows gained 2-35% at 16 and longer ones held.
+ *
+ * q5k_native (row 5-07): Q5_K projections stay in their own format (5.5
+ * bits a weight) on the 8-bit kernels, else they are converted to Q8_0 at
+ * upload (8.5 bits). No device takes the own format yet: it wins only at
+ * the steps matvec_kq does not run. SmolLM2-1.7B Q5_K_M, GPU ms a step,
+ * against the Q8_0 copy (review w8-vk8-7): on the T4 decode of 1 row
+ * 8.35 -> 7.54 and 512-row prompts 183.25 -> 169.31, but 4 to 64 rows,
+ * where Q5_K runs matvec_kq and the copy matvec_q8, lose 6-29% (16 rows
+ * 21.94 -> 26.88, a 64-row prompt 52.97 -> 68.51); on the RTX 3070 Ti
+ * Laptop prompts lose 4-6% (the Q5_K kernel 59.5-60.9 ms against the
+ * copy's 49.2-50.2). The UHD 630 is unmeasured (no cooperative matrices:
+ * its prompt steps take other kernels). */
+static const VkDevTune VK_DEV_TUNE_DEFAULT = { 0, 0, 4, 0 };
 static const VkDevTune VK_DEV_TUNE[] = {
-    { 0x10DE, 0x1EB8, 16 },   /* Tesla T4 (TU104) */
-    { 0x10DE, 0x24A0, 8 },    /* GeForce RTX 3070 Ti Laptop GPU (GA104) */
+    { 0x10DE, 0x1EB8, 16, 0 },   /* Tesla T4 (TU104) */
+    { 0x10DE, 0x24A0, 8, 0 },    /* GeForce RTX 3070 Ti Laptop GPU (GA104) */
 };
 
 VkDevTune vk_dev_tune(uint32_t vendor, uint32_t device) {
@@ -173,14 +185,37 @@ static const uint32_t MVQ_WR[MVQ_N] = { 2, 1, 1, 4, 4 };
 #define MVQ_LOCAL 128
 #define MVQ_KC 32    /* KC in matvec_q8.comp: the same for every NC (batch invariance) */
 
+/* Every path that uploads or counts a Q5_K weight asks this, so the count
+ * and the upload agree: its inputs are the context's (vk_open read the
+ * environment), fixed for its lifetime. */
+int vk_q5k_native(const VkCtx *vk) {
+    const int env = vk_q5k_env(vk);
+    uint32_t sg_lo, sg_hi;
+    vk_subgroup_range(vk, &sg_lo, &sg_hi);
+    const int can = vk_has_idot(vk) && vk_has_coopmat_s8(vk) && sg_lo > 0 &&
+                    MVQ_LOCAL % sg_lo == 0;
+    if (env == 1 && !can) {
+        static atomic_int warned;
+        if (atomic_exchange(&warned, 1) == 0)
+            fprintf(stderr, "[vulkan] warning: DAVROS_VK_Q5K=native needs integer dots and int8 "
+                    "cooperative matrices, which %s does not run here: Q5_K takes the Q8_0 "
+                    "copy\n", vk_device_name(vk));
+        return 0;
+    }
+    if (!can || env == 0) return 0;
+    return env == 1 || vk_dev_tune(vk_vendor_id(vk), vk_device_id(vk)).q5k_native;
+}
+
 /* The shaders' weight types (PMatmul.wtype; kquant.glsl for 3 and 4).
  * WT_TR, trellis codes, has kernels of its own (trellis_*.comp): it never
  * reaches the matmul shaders' wtype. */
-enum { WT_F32 = 0, WT_F16 = 1, WT_Q8_0 = 2, WT_Q4K = 3, WT_Q6K = 4, WT_TR = 5, WT_TERN = 6 };
+enum { WT_F32 = 0, WT_F16 = 1, WT_Q8_0 = 2, WT_Q4K = 3, WT_Q6K = 4, WT_TR = 5, WT_TERN = 6,
+       WT_Q5K = 7 };
 
 /* matmul_kq_cm's CS_ALIAS (spec constant 9) for weight type t, before kq_cs_probe: stage the
  * output in the input rows' quants (1) or its own array (0). On for Q4_K, where it saves the
- * shared memory that keeps two workgroups an SM (T4 and RTX 3070 Ti both faster); off for Q6_K,
+ * shared memory that keeps two workgroups an SM (T4 and RTX 3070 Ti both faster), and for Q5_K,
+ * which shares Q4_K's layout and kernel path; off for Q6_K,
  * master's form, which kq_cs_probe may change for the wide pipeline (Q6_K's wide pipeline with
  * it: Mistral-7B -17% on a T4, SmolLM2-1.7B +48% on an RTX 3070 Ti, 2026-12-05). A constant of
  * its own, not a test of WT in the shader: that form crashed NVIDIA 595's SPIR-V compiler. */
@@ -189,14 +224,14 @@ static int kq_cs_alias(uint32_t t) { return t != WT_Q6K; }
 /* matmul_kq_cm's shared arrays for weight type t in shape ks {LOCAL, WM,
  * WN, TM, TN, KB}: the quants of BM input rows and of NH copies of BN
  * weight rows a block (2 for Q6_K's two scale groups; 16 bytes per block
- * half, one padding unit per row), their scales, Q4_K's min term (three
- * 16-byte units and a float per input and per weight row; 16 bytes each of
- * its four arrays otherwise), and a 16 x 16 f32 matrix per subgroup unless
- * those fit in the input rows' quants and cs (CS_ALIAS) asks for that (16
- * bytes then). */
+ * half, one padding unit per row), their scales, Q4_K's and Q5_K's min
+ * term (three 16-byte units and a float per input and per weight row; 16
+ * bytes each of its four arrays otherwise), and a 16 x 16 f32 matrix per
+ * subgroup unless those fit in the input rows' quants and cs (CS_ALIAS) asks
+ * for that (16 bytes then). */
 static size_t kq_shared_bytes(const uint32_t *ks, uint32_t t, int cs) {
     size_t bm = (size_t)ks[1] * ks[3] * 16, bn = (size_t)ks[2] * ks[4] * 16, kb = ks[5];
-    size_t nh = t == WT_Q6K ? 2 : 1, mk = t == WT_Q4K;
+    size_t nh = t == WT_Q6K ? 2 : 1, mk = t != WT_Q6K;
     int alias = cs && bm * (kb * 2 + 1) >= (size_t)ks[1] * ks[2] * 64;
     return 16 * ((kb * 2 + 1) * bm + (kb * nh * 2 + 1) * bn) + 4 * kb * (bm + nh * bn) +
            (mk ? 52 * (bm + bn) : 64) + (alias ? 16 : (size_t)ks[1] * ks[2] * 1024);
@@ -279,13 +314,14 @@ struct VkModel {
     VkPipe *p_matvec, *p_matmul, *p_matmul_cm, *p_matmul_cm_s, *p_rms, *p_rope, *p_kv, *p_attn, *p_attn_gqa, *p_attn_reduce, *p_silu, *p_add;
     VkPipe *p_matvec_q8[MVQ_N], *p_quant; /* NULL without integer dot products */
     VkPipe *p_rms_q8;                     /* rmsnorm + quant_q8 in one dispatch (norm_x) */
-    VkPipe *p_matvec_kq[MVQ_N];           /* Q4_K and Q6_K on 8-bit activations, as matvec_q8 */
+    VkPipe *p_matvec_kq[MVQ_N];           /* Q4_K and Q6_K on 8-bit activations */
+    VkPipe *p_matvec_kq5[MVQ_N];          /* and Q5_K (matvec_kq5), where it is kept native */
     /* Q8_0 steps past mv_rows_q8 (matmul_q8 or matmul_q8_cm); NULL: the f16/f32 matmuls. */
     VkPipe *p_matmul_q8;
-    /* matmul_kq_cm for Q4_K ([0]) and Q6_K ([1]; [2] in steps of at least
-     * KQ_WIDE_WGS workgroups, NULL: [1]) steps past mv_rows_q8, on
-     * matmul_q8_cm's tile; NULL: matmul_cm. */
-    VkPipe *p_matmul_kq_cm[3];
+    /* matmul_kq_cm for Q4_K ([0]), Q6_K ([1]; [2] in steps of at least
+     * KQ_WIDE_WGS workgroups, NULL: [1]) and Q5_K ([3]) steps past
+     * mv_rows_q8, on matmul_q8_cm's tile; NULL: matmul_cm. */
+    VkPipe *p_matmul_kq_cm[4];
     int kq_probe;                         /* Q4_K's prompt shape is the probe's to pick */
     uint32_t kq_epi;                      /* matmul_kq_cm's EPI: vk_kq_epi() */
     uint32_t q8mm_bm, q8mm_bn;            /* its tile: weight rows x input rows */
@@ -547,9 +583,9 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
         for (int i = 0; i < (mc && mc->is_moe ? 4 : 7); i++)
             if (t[i] != WEIGHT_TYPE_F32 && t[i] != WEIGHT_TYPE_F16 && t[i] != WEIGHT_TYPE_BF16 &&
                 t[i] != WEIGHT_TYPE_Q8_0 && t[i] != WEIGHT_TYPE_Q8_0_R16 &&
-                t[i] != WEIGHT_TYPE_Q4K && t[i] != WEIGHT_TYPE_Q4K_X8 && t[i] != WEIGHT_TYPE_Q6K &&
-                t[i] != WEIGHT_TYPE_TRELLIS && t[i] != WEIGHT_TYPE_TERNARY &&
-                vk_q8_0_source_type(t[i]) < 0)
+                t[i] != WEIGHT_TYPE_Q4K && t[i] != WEIGHT_TYPE_Q4K_X8 &&
+                t[i] != WEIGHT_TYPE_Q6K && t[i] != WEIGHT_TYPE_TRELLIS &&
+                t[i] != WEIGHT_TYPE_TERNARY && vk_q8_0_source_type(t[i]) < 0)
                 return "only F32, F16, BF16, Q8_0, Q4_0/1, Q5_0/1, Q2_K-Q6_K, trellis and ternary "
                        "projection weights run on the GPU so far";
         const void *ws[7] = { w->wq[l], w->wk[l], w->wv[l], w->wo[l], w->w1[l], w->w2[l], w->w3[l] };
@@ -571,8 +607,8 @@ int vk_q8_0_source_type(int weight_type) {
     case WEIGHT_TYPE_Q4_1: return GGUF_TYPE_Q4_1;
     case WEIGHT_TYPE_Q5_0: return GGUF_TYPE_Q5_0;
     case WEIGHT_TYPE_Q5_1: return GGUF_TYPE_Q5_1;
-    case WEIGHT_TYPE_Q5K:  return GGUF_TYPE_Q5_K;
     case WEIGHT_TYPE_Q3K:  return GGUF_TYPE_Q3_K;
+    case WEIGHT_TYPE_Q5K:  return GGUF_TYPE_Q5_K;   /* unless the device keeps it (q5k) */
     case WEIGHT_TYPE_Q2K:  return GGUF_TYPE_Q2_K;
     case WEIGHT_TYPE_IQ4XS: return GGUF_TYPE_IQ4_XS;
     case WEIGHT_TYPE_IQ4NL: return GGUF_TYPE_IQ4_NL;
@@ -587,7 +623,11 @@ int vk_q8_0_source_type(int weight_type) {
     }
 }
 
-static int map_type(int t) {
+/* The shaders' type for loader type t. q5k: the device keeps Q5_K in its own
+ * format (VkDevTune.q5k_native); else Q5_K is converted to Q8_0, as the
+ * other vk_q8_0_source_types are. */
+static int map_type(int t, int q5k) {
+    if (t == WEIGHT_TYPE_Q5K && q5k) return WT_Q5K;
     if (vk_q8_0_source_type(t) >= 0) return WT_Q8_0;   /* converted at upload (vk_to_q8_0) */
     switch (t) {
     case WEIGHT_TYPE_F16: case WEIGHT_TYPE_BF16: return WT_F16;   /* BF16 converted at upload */
@@ -912,7 +952,7 @@ static VkTr *upload_tr(VkModel *m, const TrMatrix *tm, VkTr *const *prev, int n_
 /* One projection of the loader's type t as the shaders' type wt, its
  * bytes added to *total. */
 static VkBuf *upload_w_to(VkCtx *vk, size_t *total, const void *src, int t, int wt, int n, int d) {
-    const int conv = vk_q8_0_source_type(t);
+    const int conv = wt == WT_Q5K ? -1 : vk_q8_0_source_type(t);
     if (conv >= 0) {
         unsigned char *h = (unsigned char *)malloc((size_t)d * ((size_t)n / 32) * 34);
         if (!h) return NULL;
@@ -945,6 +985,8 @@ static VkBuf *upload_w_to(VkCtx *vk, size_t *total, const void *src, int t, int 
         return b;
     }
     if (t == WEIGHT_TYPE_Q4K) return upload_to(vk, total, src, (size_t)d * (size_t)(n / 256) * 144);
+    if (t == WEIGHT_TYPE_Q5K)
+        return upload_to(vk, total, src, (size_t)d * (size_t)(n / 256) * 176);
     if (t == WEIGHT_TYPE_Q4K_X8) {
         size_t bytes = (size_t)d * (size_t)(n / 256) * 144;
         unsigned char *h = (unsigned char *)malloc(bytes);
@@ -970,7 +1012,9 @@ static VkBuf *upload_w(VkModel *m, const void *src, int t, int wt, int n, int d)
 }
 
 VkBuf *vk_weight_upload(VkCtx *vk, const void *src, int weight_type, int n, int d, int *wt, size_t *total) {
-    *wt = map_type(weight_type);
+    /* The encoder (its only caller) runs every weight on the f32 kernels, which read no
+     * Q5_K: always the Q8_0 copy. */
+    *wt = map_type(weight_type, 0);
     if (*wt == WT_TR || (weight_type != WEIGHT_TYPE_F32 && *wt == WT_F32)) return NULL;
     return upload_w_to(vk, total, src, weight_type, *wt, n, d);
 }
@@ -980,6 +1024,7 @@ VkBuf *vk_weight_upload(VkCtx *vk, const void *src, int weight_type, int n, int 
 static size_t device_weight_bytes(int wt, int n, int d) {
     size_t e = (size_t)n * (size_t)d;
     if (wt == WT_Q4K) return e / 256 * 144;
+    if (wt == WT_Q5K) return e / 256 * 176;
     if (wt == WT_Q6K) return e / 256 * 212;
     return weight_bytes(wt, n, d);
 }
@@ -1101,10 +1146,12 @@ void vk_model_free(VkModel *m) {
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm,
                      m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine, m->p_moe_mv,
                      m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8, m->p_rms_q8,
-                     m->p_matmul_kq_cm[0], m->p_matmul_kq_cm[1], m->p_matmul_kq_cm[2] };
+                     m->p_matmul_kq_cm[0], m->p_matmul_kq_cm[1], m->p_matmul_kq_cm[2],
+                     m->p_matmul_kq_cm[3] };
     for (size_t i = 0; i < sizeof(ps) / sizeof(*ps); i++) vk_pipe_free(c, ps[i]);
     for (int i = 0; i < MVQ_N; i++) vk_pipe_free(c, m->p_matvec_q8[i]);
     for (int i = 0; i < MVQ_N; i++) vk_pipe_free(c, m->p_matvec_kq[i]);
+    for (int i = 0; i < MVQ_N; i++) vk_pipe_free(c, m->p_matvec_kq5[i]);
     free(m);
 }
 
@@ -1259,16 +1306,16 @@ static void kq_time(VkModel *m, VkPipe *const *pp, int nc, const PMatmul *p, uin
  * own scratch (contents do not change the time), by kq_time; the fastest
  * becomes p_matmul_kq_cm[0] for the part's lifetime. Every shape gives a row the same bits
  * whatever the step's other rows, so one shape for every step keeps steps batch invariant.
- * Keeps the shape it has when anything fails. Prints one line. */
-static void kq_shape_probe(VkModel *m) {
+ * Keeps the shape it has when anything fails. Prints one line. A few ms at load. */
+static void kq_shape_probe(VkModel *m, int wt, int slot, const char *tn) {
     const Layer *y = NULL;
     VkBuf *w = NULL, *out = NULL;
     int n = 0, d = 0;
     for (int l = 0; l < m->n_layers && !w; l++) {
         y = &m->L[l];
-        if (y->tq == WT_Q4K) {
+        if (y->tq == wt) {
             w = y->wq; out = m->q; n = m->dim; d = m->qd;
-        } else if (m->ne == 0 && y->t1 == WT_Q4K) {
+        } else if (m->ne == 0 && y->t1 == wt) {
             w = y->w1; out = m->hb; n = m->dim; d = m->hidden;
         }
     }
@@ -1284,27 +1331,29 @@ static void kq_shape_probe(VkModel *m) {
     double best[2 * NS];
     int pick = -1;
     PMatmul p = { vk_buf_addr(w), vk_buf_addr(m->xq), vk_buf_addr(out), (uint32_t)n, (uint32_t)d,
-                  (uint32_t)rows, (uint32_t)WT_Q4K, 0, 0 };
+                  (uint32_t)rows, (uint32_t)wt, 0, 0 };
     uint32_t gx = ((uint32_t)d + m->q8mm_bm - 1) / m->q8mm_bm;
     uint32_t gy = ((uint32_t)rows + m->q8mm_bn - 1) / m->q8mm_bn;
     for (int c = 0; c < nc; c++) {
         const uint32_t *ks = KQ_PROBE_SHAPES[c / nv];
-        if (kq_shared_bytes(ks, WT_Q4K, kq_cs_alias(WT_Q4K)) > vk_shared_bytes(m->vk)) continue;
-        const uint32_t spec[10] = { ks[0], ks[1], ks[2], ks[3], ks[4], ks[5], WT_Q4K, m->kq_epi,
-                                    c % nv == 0, (uint32_t)kq_cs_alias(WT_Q4K) };
+        const int cs = kq_cs_alias((uint32_t)wt);
+        if (kq_shared_bytes(ks, (uint32_t)wt, cs) > vk_shared_bytes(m->vk)) continue;
+        const uint32_t spec[10] = { ks[0], ks[1], ks[2], ks[3], ks[4], ks[5], (uint32_t)wt,
+                                    m->kq_epi, c % nv == 0, (uint32_t)cs };
         pp[c] = vk_pipe_new(m->vk, VKS_MATMUL_KQ_CM, VKS_MATMUL_KQ_CM_LEN, 48, spec, 10);
     }
     kq_time(m, pp, nc, &p, gx, gy, best);
     for (int c = 0; c < nc; c++)
         if (best[c] > 0 && (pick < 0 || best[c] < best[pick])) pick = c;
     if (pick >= 0) {
-        vk_pipe_free(m->vk, m->p_matmul_kq_cm[0]);
-        m->p_matmul_kq_cm[0] = pp[pick];
-        vk_pipe_set_name(pp[pick], "matmul_kq_cm_q4k");
+        vk_pipe_free(m->vk, m->p_matmul_kq_cm[slot]);
+        m->p_matmul_kq_cm[slot] = pp[pick];
+        vk_pipe_set_name(pp[pick], tn);
         pp[pick] = NULL;
     }
     char line[384];
-    int len = snprintf(line, sizeof(line), "[GPU] Q4_K prompt shape, ms for %d rows:", rows);
+    int len = snprintf(line, sizeof(line), "[GPU] %s prompt shape, ms for %d rows:",
+                       wt == WT_Q5K ? "Q5_K" : "Q4_K", rows);
     for (int c = 0; c < nc; c++) {
         const uint32_t *ks = KQ_PROBE_SHAPES[c / nv];
         if (len > 0 && (size_t)len < sizeof(line) && best[c] > 0)
@@ -1464,6 +1513,12 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             vk_pipe_set_name(m->p_matvec_kq[i], "matvec_kq");
             if (!m->p_matvec_q8[i] || !m->p_matvec_kq[i])
                 FAIL("could not create the integer-dot pipelines");
+            if (vk_q5k_native(vk)) {
+                m->p_matvec_kq5[i] = vk_pipe_new_sg(vk, VKS_MATVEC_KQ5, VKS_MATVEC_KQ5_LEN, 48,
+                                                    spec, 4, m->mvq_sg);
+                vk_pipe_set_name(m->p_matvec_kq5[i], "matvec_kq5");
+                if (!m->p_matvec_kq5[i]) FAIL("could not create the integer-dot pipelines");
+            }
         }
         m->p_quant = vk_pipe_new(vk, VKS_QUANT_Q8, VKS_QUANT_Q8_LEN, (uint32_t)sizeof(PQuant), local, 1);
         vk_pipe_set_name(m->p_quant, "quant_q8");
@@ -1499,25 +1554,30 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
                 vk_pipe_set_name(m->p_matmul_q8, "matmul_q8_cm");
                 if (!m->p_matmul_q8) FAIL("could not create the int8 cooperative-matrix pipeline");
             }
-            /* matmul_kq_cm.comp (2026-12-01) for Q4_K and Q6_K (spec 6 =
-             * WT) in KQCM_SHAPE's shapes, or in matmul_q8_cm's where a
+            /* matmul_kq_cm.comp (2026-12-01) for Q4_K, Q6_K and Q5_K (spec 6 =
+             * WT) in KQCM_SHAPE's shapes (Q5_K in Q4_K's, its layout plus a
+             * plane of high bits), or in matmul_q8_cm's where a
              * type's own does not fit in shared memory (no wide Q6_K
              * pipeline then) or DAVROS_VK_Q8CM_SHAPE names another. A
              * K-quant pipeline needs more than Q8_0's, so it never exists
              * without it. */
-            static const char *const kq_names[3] = { "matmul_kq_cm_q4k", "matmul_kq_cm_q6k",
-                                                     "matmul_kq_cm_q6w" };
+            static const char *const kq_names[4] = { "matmul_kq_cm_q4k", "matmul_kq_cm_q6k",
+                                                     "matmul_kq_cm_q6w", "matmul_kq_cm_q5k" };
             m->kq_epi = m->p_matmul_q8 ? vk_kq_epi(vk) : 0;
             int own = memcmp(sh, Q8CM_SHAPE, sizeof(sh)) == 0;
-            for (int i = 0; m->p_matmul_q8 && i < 3; i++) {
-                uint32_t t = i == 0 ? WT_Q4K : WT_Q6K;
-                const uint32_t *ks = own ? KQCM_SHAPE[i] : sh;
+            for (int i = 0; m->p_matmul_q8 && i < 4; i++) {
+                /* Q5_K's pipeline only where the device keeps Q5_K: elsewhere no weight
+                 * takes it, and a driver that could not build it would refuse every model. */
+                if (i == 3 && !vk_q5k_native(vk)) continue;
+                uint32_t t = i == 0 ? WT_Q4K : i == 3 ? WT_Q5K : WT_Q6K;
+                const uint32_t *ks = own ? KQCM_SHAPE[i == 3 ? 0 : i] : sh;
                 const size_t room = vk_shared_bytes(vk);
                 const int cs = kq_cs_alias(t);
                 if (kq_shared_bytes(ks, t, cs) > room) ks = sh;
                 if ((i == 2 && ks == sh) || kq_shared_bytes(ks, t, cs) > room) continue;
-                /* Q4_K's min term: a super-block a stage at most, a thread per input row. */
-                if (t == WT_Q4K && (ks[5] > 8 || ks[1] * ks[3] * 16 > ks[0])) continue;
+                /* Q4_K's and Q5_K's min term: a super-block a stage at most, a thread per
+                 * input row. */
+                if (t != WT_Q6K && (ks[5] > 8 || ks[1] * ks[3] * 16 > ks[0])) continue;
                 const uint32_t spec[10] = { ks[0], ks[1], ks[2], ks[3], ks[4], ks[5], t,
                                             m->kq_epi, 1, (uint32_t)cs };
                 VkPipe *pp = vk_pipe_new(vk, VKS_MATMUL_KQ_CM, VKS_MATMUL_KQ_CM_LEN, 48, spec,
@@ -1529,7 +1589,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             /* Q4_K's best shape differs by GPU (kq_shape_probe): unless a
              * shape other than Q8CM_SHAPE was named, the probe picks it once
              * the part is up. */
-            m->kq_probe = own && m->p_matmul_kq_cm[0] != NULL;
+            m->kq_probe = own && (m->p_matmul_kq_cm[0] || m->p_matmul_kq_cm[3]);
         }
         if (!m->p_matmul_q8 && (eq ? eq[0] == '1' : !vk_has_coopmat(vk))) {
             uint32_t q8mm[4] = { LOCAL, Q8MM_BM, Q8MM_BN, Q8MM_KB };
@@ -1683,14 +1743,23 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     vk_pipe_set_name(m->p_add, "add");
     if (!m->p_matvec || !m->p_matmul || !m->p_rms || !m->p_qk_norm || !m->p_rope || !m->p_kv || !m->p_attn || !m->p_attn_gqa || !m->p_attn_reduce || !m->p_silu || !m->p_add)
         FAIL("could not create the compute pipelines");
-
     int dim = m->dim, hid = m->hidden, kvd = m->kv_dim, qd = m->qd;
     for (int i = 0; i < m->n_layers; i++) {
         Layer *y = &m->L[i];
         int l = l0 + i;   /* the model's layer */
-        y->tq = map_type(w->wq_type[l]); y->tk = map_type(w->wk_type[l]); y->tv = map_type(w->wv_type[l]);
-        y->to = map_type(w->wo_type[l]); y->t1 = map_type(w->w1_type[l]); y->t2 = map_type(w->w2_type[l]);
-        y->t3 = map_type(w->w3_type[l]);
+        const int q5 = vk_q5k_native(m->vk);
+        y->tq = map_type(w->wq_type[l], q5); y->tk = map_type(w->wk_type[l], q5);
+        y->tv = map_type(w->wv_type[l], q5); y->to = map_type(w->wo_type[l], q5);
+        y->t1 = map_type(w->w1_type[l], q5); y->t2 = map_type(w->w2_type[l], q5);
+        y->t3 = map_type(w->w3_type[l], q5);
+        /* A native Q5_K weight runs only on matvec_kq5 and matmul_kq_cm_q5k; a tuning
+         * variable that drops either (DAVROS_VK_MV_Q8_ROWS, DAVROS_VK_Q8MM,
+         * DAVROS_VK_Q8CM_SHAPE, DAVROS_VK_MVQ_SG) would hand it to kernels that read Q4_K. */
+        if (q5 && (!m->p_matvec_kq5[0] || !m->p_matmul_kq_cm[3]) &&
+            (y->tq == WT_Q5K || y->tk == WT_Q5K || y->tv == WT_Q5K || y->to == WT_Q5K ||
+             y->t1 == WT_Q5K || y->t2 == WT_Q5K || y->t3 == WT_Q5K))
+            FAIL("Q5_K kept native needs matvec_kq5 and matmul_kq_cm_q5k, which this part "
+                 "did not build");
         y->wq = upload_proj(m, y, 0, w->wq[l], w->wq_type[l], y->tq, dim, qd, tscale(w->sq, l));
         y->wk = upload_proj(m, y, 1, w->wk[l], w->wk_type[l], y->tk, dim, kvd, tscale(w->sk, l));
         y->wv = upload_proj(m, y, 2, w->wv[l], w->wv_type[l], y->tv, dim, kvd, tscale(w->sv, l));
@@ -1842,7 +1911,10 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     if (m->attn_kind == VK_ATTN_GQA && vk_model_set_attention(m, VK_ATTN_GQA) != 0)
         FAIL("out of device memory (attention scratch)");
     m->device_bytes += vk_buf_size(m->logits_host) + vk_buf_size(m->hidden_host) + vk_buf_size(m->meta);
-    if (m->kq_probe) kq_shape_probe(m);
+    if (m->kq_probe) {
+        kq_shape_probe(m, WT_Q4K, 0, "matmul_kq_cm_q4k");
+        kq_shape_probe(m, WT_Q5K, 3, "matmul_kq_cm_q5k");
+    }
     kq_cs_probe(m);
     if (host && host->stream_rows) *host->stream_rows = stream_setup(m);
     if (host) m->ov_rows = overlap_setup(m);
@@ -1866,11 +1938,12 @@ size_t vk_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0,
 int vk_model_kv_kind(const VkModel *m) { return m ? m->kvt : VK_KV_F16; }
 
 /* The device bytes upload_proj makes for projection src (n inputs, d
- * rows) of loader type t: the shaders' type as map_type picks it, at its
+ * rows) of loader type t: the shaders' type as map_type picks it (q5k:
+ * vk_q5k_native's answer), at its
  * device layout (Q8_0 as quants then scales, Q6_K split, ternary rows
  * padded to 16 bytes and the scale, a trellis matrix by tr_layout). */
-static size_t proj_dev_bytes(const void *src, int t, int n, int d) {
-    const int wt = map_type(t);
+static size_t proj_dev_bytes(const void *src, int t, int q5k, int n, int d) {
+    const int wt = map_type(t, q5k);
     if (wt == WT_TERN) return (size_t)d * ((packed_bytes((size_t)n) + 15) & ~(size_t)15) + 16;
     if (wt == WT_TR) {
         const TrMatrix *tm = (const TrMatrix *)src;
@@ -1883,11 +1956,13 @@ static size_t proj_dev_bytes(const void *src, int t, int n, int d) {
 
 /* What vk_model_create_split uploads for layer l: its projections (every
  * layer's FFN as dense matrices, or its experts and router, or none for
- * a host FFN layer), norms, biases and QK-norm weights. es: the bytes an
+ * a host FFN layer), norms, biases and QK-norm weights. q5k: as
+ * proj_dev_bytes. es: the bytes an
  * element of a trellis matrix's prompt-step copy takes; *tr_big grows to
  * the largest such copy and *tr_wide to the widest trellis input. */
 static size_t layer_dev_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                              int l, int host, size_t es, size_t *tr_big, int *tr_wide) {
+                              int l, int host, int q5k, size_t es, size_t *tr_big,
+                              int *tr_wide) {
     const int dim = cfg->dim, hid = cfg->hidden_dim, hd = head_width(cfg, mc);
     const int qd = hd * cfg->n_heads, kvd = hd * cfg->n_kv_heads;
     const int moe = mc && mc->is_moe;
@@ -1901,7 +1976,7 @@ static size_t layer_dev_bytes(const Config *cfg, const TransformerWeights *w, co
     for (int i = 0; i < 7; i++) {
         if (ty[i] == WEIGHT_TYPE_TRELLIS && nin[i] > *tr_wide) *tr_wide = nin[i];
         if (i >= 4 && moe) continue;
-        b += proj_dev_bytes(src[i], ty[i], nin[i], dout[i]);
+        b += proj_dev_bytes(src[i], ty[i], q5k, nin[i], dout[i]);
         if (ty[i] == WEIGHT_TYPE_TRELLIS) {
             const TrMatrix *tm = (const TrMatrix *)src[i];
             size_t copy = (size_t)tm->n * (size_t)tm->d * es;
@@ -1954,7 +2029,8 @@ size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const Transforme
     int tr_wide = 0;
     const size_t es = vk_has_coopmat(vk) ? 2 : 4;
     for (int l = l0; l < l1; l++)
-        total += layer_dev_bytes(cfg, w, mc, l, host_layer(host, l), es, &tr_big, &tr_wide);
+        total += layer_dev_bytes(cfg, w, mc, l, host_layer(host, l), vk_q5k_native(vk), es, &tr_big,
+                                 &tr_wide);
     if (last) total += dim * 4 + head_dev_bytes(w, cfg->dim, cfg->vocab_size);
     total += hd / 2 * 4;
     /* Step 2: the step scratch for R rows, as vk_model_create_split makes
@@ -2026,10 +2102,12 @@ void vk_model_profile_report(VkModel *m, FILE *f) {
                      m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine, m->p_moe_mv,
                      m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8, m->p_rms_q8,
                      m->p_matmul_kq_cm[0], m->p_matmul_kq_cm[1], m->p_matmul_kq_cm[2],
+                     m->p_matmul_kq_cm[3],
                      m->p_matvec_q8[0], m->p_matvec_q8[1], m->p_matvec_q8[2], m->p_matvec_q8[3],
                      m->p_matvec_q8[4],
                      m->p_matvec_kq[0], m->p_matvec_kq[1], m->p_matvec_kq[2], m->p_matvec_kq[3],
-                     m->p_matvec_kq[4] };
+                     m->p_matvec_kq[4], m->p_matvec_kq5[0], m->p_matvec_kq5[1],
+                     m->p_matvec_kq5[2], m->p_matvec_kq5[3], m->p_matvec_kq5[4] };
     vk_profile_report(m->vk, ps, (int)(sizeof(ps) / sizeof(ps[0])), f);
 }
 
@@ -2083,6 +2161,9 @@ static void norm_x(VkModel *m, const VkBuf *w, int rows, int need) {
  * row the same bits whatever the step's other rows; a step that crosses
  * from one kernel to the next does not (vk_model_same_kernel_rows). */
 enum { MM_Q8, MM_Q8MM, MM_KQ, MM_VEC, MM_CM_S, MM_CM, MM_TILED, MM_TR };
+
+/* p_matmul_kq_cm's entry for K-quant type wt (Q6_K's narrow one). */
+static int kq_pipe(int wt) { return wt == WT_Q4K ? 0 : wt == WT_Q6K ? 1 : 3; }
 static int mm_kernel(const VkModel *m, int wt, int rows) {
     /* Trellis: its own kernel on the codes, else F16 tiles (mm_tr). */
     if (wt == WT_TR) return rows <= TR_MV_ROWS ? MM_TR : mm_kernel(m, m->p_matmul_cm ? WT_F16 : WT_F32, rows);
@@ -2090,8 +2171,9 @@ static int mm_kernel(const VkModel *m, int wt, int rows) {
     if (wt == WT_Q8_0 && m->p_matmul_q8) return MM_Q8MM;
     /* K-quants on 8-bit activations up to the same bound (2026-11-30), and
      * past it on int8 cooperative matrices where they exist (2026-12-01). */
-    if ((wt == WT_Q4K || wt == WT_Q6K) && m->p_matvec_kq[0] && rows <= m->mv_rows_q8) return MM_KQ;
-    if ((wt == WT_Q4K || wt == WT_Q6K) && m->p_matmul_kq_cm[wt - WT_Q4K]) return MM_Q8MM;
+    int kq = wt == WT_Q4K || wt == WT_Q6K || wt == WT_Q5K;
+    if (kq && m->p_matvec_kq[0] && rows <= m->mv_rows_q8) return MM_KQ;
+    if (kq && m->p_matmul_kq_cm[kq_pipe(wt)]) return MM_Q8MM;
     if (rows <= (m->p_matmul_cm ? MV_ROWS_CM : 16)) return MM_VEC;
     if (m->p_matmul_cm && rows <= CM_SMALL_ROWS) return MM_CM_S;
     return m->p_matmul_cm ? MM_CM : MM_TILED;
@@ -2122,14 +2204,16 @@ static void mm(VkModel *m, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d,
         while ((1 << i) < rows && i < MVQ_N - 1) i++;
         uint32_t per_wg = m->mvq_wr[i] * (MVQ_LOCAL / m->mvq_sg);
         p.x = vk_buf_addr(m->xq);
-        vk_dispatch(m->vk, k == MM_Q8 ? m->p_matvec_q8[i] : m->p_matvec_kq[i], &p,
+        VkPipe *pv = k == MM_Q8 ? m->p_matvec_q8[i]
+                   : wt == WT_Q5K ? m->p_matvec_kq5[i] : m->p_matvec_kq[i];
+        vk_dispatch(m->vk, pv, &p,
                     ((uint32_t)d + per_wg - 1) / per_wg, 1, 1);
         break;
     }
     case MM_Q8MM: {
         uint32_t gx = ((uint32_t)d + m->q8mm_bm - 1) / m->q8mm_bm;
         uint32_t gy = ((uint32_t)rows + m->q8mm_bn - 1) / m->q8mm_bn;
-        VkPipe *pp = wt == WT_Q8_0 ? m->p_matmul_q8 : m->p_matmul_kq_cm[wt - WT_Q4K];
+        VkPipe *pp = wt == WT_Q8_0 ? m->p_matmul_q8 : m->p_matmul_kq_cm[kq_pipe(wt)];
         if (wt == WT_Q6K && m->p_matmul_kq_cm[2] && gx * gy >= KQ_WIDE_WGS)
             pp = m->p_matmul_kq_cm[2];
         p.x = vk_buf_addr(m->xq);
@@ -2156,7 +2240,7 @@ static void mm(VkModel *m, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d,
  * MoE router's f32 matvec up to 16 rows and the experts' moe_mv against
  * moe_mm. The host's experts give a row the same bits at any row count. */
 static int same_kernels(const VkModel *m, int a, int b) {
-    for (int wt = WT_F32; wt <= WT_TERN; wt++)
+    for (int wt = WT_F32; wt <= WT_Q5K; wt++)
         if ((m->wt_mask >> wt & 1u) && mm_kernel(m, wt, a) != mm_kernel(m, wt, b)) return 0;
     /* A streamed step runs the host layers' experts on the GPU. */
     int sr = stream_at(m);

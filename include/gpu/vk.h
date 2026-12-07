@@ -41,6 +41,8 @@ const char *vk_device_name(const VkCtx *c);
 /* The device's PCI vendor and device IDs (VkPhysicalDeviceProperties); 0 without one. */
 uint32_t vk_vendor_id(const VkCtx *c);
 uint32_t vk_device_id(const VkCtx *c);
+/* DAVROS_VK_Q5K as vk_open read it: 1 native, 0 q8, -1 unset (vk_q5k_native). */
+int vk_q5k_env(const VkCtx *c);
 /* "<driver name> <driver info> <driverVersion> api <apiVersion>" of the
  * device (VkPhysicalDeviceDriverProperties, Vulkan 1.2) into buf. */
 void   vk_device_driver(const VkCtx *c, char *buf, size_t cap);

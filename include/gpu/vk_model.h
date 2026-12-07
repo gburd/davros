@@ -63,11 +63,20 @@ uint32_t vk_kq_epi(VkCtx *vk);
 typedef struct {
     uint32_t vendor, device;
     int attn_rows_min;   /* shortest prompt run on attn_rows.comp; DAVROS_VK_ATTN_ROWS wins */
+    int q5k_native;      /* Q5_K kept in its own format (else Q8_0); see vk_q5k_native */
 } VkDevTune;
 VkDevTune vk_dev_tune(uint32_t vendor, uint32_t device);
+/* 1 when parts on vk keep Q5_K in its own format, else 0: the upload converts Q5_K to Q8_0.
+ * Native needs the 8-bit kernels (integer dots, int8 cooperative matrices, subgroup size
+ * control: the only kernels built for it), and then the device's q5k_native, or
+ * DAVROS_VK_Q5K=native or q8 (read once at vk_open, for tests) decides. A forced native the
+ * context cannot run falls back to the copy with one warning. The same answer every call for
+ * one vk, so a part's count and its upload agree. */
+int vk_q5k_native(const VkCtx *vk);
 
 /* The GGUF type of a projection the upload converts to Q8_0 (WEIGHT_TYPE_Q4_0,
- * Q4_1, Q5_0, Q5_1, Q5K, Q3K, Q2K: the shaders read none of them), else -1. */
+ * Q4_1, Q5_0, Q5_1, Q5K, Q3K, Q2K: the shaders read none of them; Q5K
+ * stays as it is on a device that keeps it, VkDevTune.q5k_native), else -1. */
 int vk_q8_0_source_type(int weight_type);
 
 /* d rows of n elements of GGUF type gguf_type (vk_q8_0_source_type's
@@ -78,11 +87,12 @@ int vk_q8_0_source_type(int weight_type);
 int vk_to_q8_0(unsigned char *dst, const void *src, int gguf_type, int n, int d);
 
 /* One n x d projection of loader type weight_type (a WEIGHT_TYPE_*: F32,
- * F16, Q8_0, Q4_K, Q6_K, or a vk_q8_0_source_type) in the shaders' layout,
- * as the decoder's upload makes it (the encoder's too, gpu/vk_encoder.h):
- * *wt gets the matmul shaders' weight type (0 F32, 1 F16, 2 Q8_0, 3 Q4_K,
- * 4 Q6_K) and *total the buffer's bytes added. NULL for another type
- * (trellis) or out of device memory. */
+ * F16, Q8_0, Q4_K, Q5_K, Q6_K, or a vk_q8_0_source_type) in the shaders'
+ * layout, as the decoder's upload makes it (the encoder's too,
+ * gpu/vk_encoder.h): *wt gets the matmul shaders' weight type (0 F32, 1 F16,
+ * 2 Q8_0, 3 Q4_K, 4 Q6_K; Q5_K as its Q8_0 copy) and *total the
+ * buffer's bytes added. NULL
+ * for another type (trellis) or out of device memory. */
 VkBuf *vk_weight_upload(VkCtx *vk, const void *src, int weight_type, int n, int d, int *wt, size_t *total);
 
 /* NULL when the model can be run on the device, else the reason. */
