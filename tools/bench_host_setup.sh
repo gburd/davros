@@ -7,6 +7,7 @@
 # The davros source comes from Codeberg at DAVROS_REV; llama.cpp and vLLM from
 # GitHub at the given revisions (vLLM only for its benchmark client file).
 # Results: ~/bench/out/<name>/ (results.json, summary.md, meta.json, logs).
+# SETUP_ONLY=1 stops after the models, before the runs (a run of your own follows).
 set -euo pipefail
 DAVROS_REV=${DAVROS_REV:?set DAVROS_REV}
 LLAMA_REV=${LLAMA_REV:?set LLAMA_REV}
@@ -50,6 +51,8 @@ mkdir -p models
 get() { [ -s "models/$1" ] || curl -fsSL --retry 3 -o "models/$1" "$2"; }
 get smollm2-135m-q8_0.gguf https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q8_0.gguf
 get smollm2-1.7b-q8_0.gguf https://huggingface.co/bartowski/SmolLM2-1.7B-Instruct-GGUF/resolve/main/SmolLM2-1.7B-Instruct-Q8_0.gguf
+
+[ "${SETUP_ONLY:-0}" = 1 ] && { echo "== setup done: $W"; exit 0; }
 
 run() {   # run <name> <model> <parallel> <concurrency> <requests> <in> <out>
     ./venv/bin/python davros/tools/bench_serve.py --vllm vllm --model "models/$2" --out "out/$1" \

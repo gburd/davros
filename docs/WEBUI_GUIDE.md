@@ -423,7 +423,10 @@ conversation stays on one engine while it has a free slot, and goes to the least
 otherwise. Each engine's device thread and pool threads run on physical cores of their own,
 one NUMA node's while a node has enough (a host with fewer physical cores than engines times
 threads runs them unpinned, and says so at start). The engines share one copy of the weights,
-so on one socket a single engine with all the threads is faster. The supervisor's restart
+so on one socket a single engine with all the threads is faster. On two sockets one engine per
+node served 1.2-2.1 times the tokens at 16-32 requests (the most on the smaller model), but 17%
+less at 4 requests on a 7B model
+([engines-numa-2026-12-07](reports/engines-numa-2026-12-07.md)). The supervisor's restart
 budget (5 a minute) covers every engine together. The requests share one pool of 16-token KV blocks sized by `--kv-ram-fraction`; a prompt
 reuses the blocks it shares with any earlier request, and when the pool runs out the most recently
 started request is paused and recomputed later (`davros_preemptions_total` in `/metrics`).

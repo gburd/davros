@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: --engines 2 measured on a two-socket host (wip/w9-tools, ROADMAP 3.9, row 3-19)
+
+- What: docs/reports/engines-numa-2026-12-07.md (c7i.metal-48xl, SmolLM2-1.7B and Qwen2.5-7B
+  Q8_0, c1/c4/c16/c32, 2 rounds, A/A arm); tools/bench_host_setup.sh SETUP_ONLY=1 stops after
+  the builds and models so a run of its own follows. No code change, default unchanged.
+- Why: the owner's 2026-12-07 ruling (one run, a report, done whatever the result). Two engines
+  serve 1.8-2.1x at c16/c32 on 1.7B and 1.2-1.5x on 7B, but lose 17% at c4 on 7B; each
+  server's weights sit on one node (numastat), so one engine reads remotely. Per-node weights
+  (row 3-18) first, then rerun with an `--engines 1 --max-batched-tokens 256` arm.
+- Affected: docs/reports/, tools/bench_host_setup.sh.
+
 ### 2026-12-07: e2e_gpu_split's draft-beside-the-CPU-part check fits a 2-core host (wip/w9-place, row 5-142)
 
 - What: the check runs --threads 1 --draft-threads 1 (was 2 and 2), and skips with the server's
