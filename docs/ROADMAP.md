@@ -153,7 +153,7 @@ report §2.1) or plan item that adds it.
 | Zamba2, RWKV, LFM2 | refused | their own layer schedules on the Mamba-2 mixer (B17 done for Nemotron-H), B18, short-conv |
 | BERT, bge, nomic-bert, Qwen3-Embedding | run on the CPU for `/v1/embeddings` (2026-11-21; cosine >= 0.9996 against llama-embedding) | |
 | ModernBERT (embeddings, rerankers, laya decision models) | runs on the CPU (2026-11-25; within 6e-7 / 3e-6 / 1.3e-5 of llama.cpp `-fa off`) | GPU path |
-| Jina, NeoBERT, EuroBERT encoders | refused | 5.13 (XLM-R done 2026-11-26) |
+| NeoBERT, EuroBERT encoders | refused | 5.13 (XLM-R done 2026-11-26; Jina not planned) |
 | Vision-language (Qwen2.5/3-VL, Gemma 3, Pixtral, LLaVA via `mmproj`) | only the old vision path, which has to be rewritten | B21 |
 | Whisper and audio models | no | B22 |
 | NVFP4 checkpoints; FP8 and 4-bit kernels (FP8 loads as F16, AWQ/GPTQ as Q4_0/Q5_0/Q8_0); AWQ/GPTQ MoE experts | no (Hugging Face directories, FP8, AWQ and GPTQ load since 2026-11-30) | 5.10 |
@@ -179,7 +179,7 @@ it. "Not planned" is a decision, not a gap in this list.
 | An AVX-512 run of the released binary's AVX-512 kernel copy (x86 without AVX2 done 2026-11-26: the release binary carries baseline, AVX2 and AVX-512 copies and a start-up CPU check) | Stage 4 item 1 |
 | DeepSeek-V3.2/V4, GLM-4.5/4.6 and 5.x, Qwen3-Next, Qwen3.5-MoE | 5.9 (the cannot-run table above names each block) |
 | Zamba2, RWKV, LFM2 | 5.9 (B17, B18) |
-| Jina, NeoBERT and EuroBERT encoders (ModernBERT, laya's decision head and XLM-R done) | 5.13 |
+| NeoBERT and EuroBERT encoders (ModernBERT, laya's decision head and XLM-R done; Jina not planned) | 5.13 |
 | Vision on `mmproj`; Whisper and audio | 5.16, 3.24 |
 | FP8, NVFP4, AWQ, GPTQ checkpoints; native IQ kernels; quantized KV on the GPU | 5.15 |
 | LoRA, steering, MLA, Qwen3.5, Mamba, encoders on the GPU; MoE on CUDA | 5.14 |
@@ -266,7 +266,7 @@ After it, the order follows the measured gaps.
    short-context gap on the Xeon), the pool's idle time between 128-row dispatches (an xtc_par
    A/B), and NEON for the IQ formats. (Tiled prompt attention and NEON Q4_0/Q5_0 done
    2026-12-02.)
-8. **Platforms** (Stage 4), starting with CI on Codeberg.
+8. **Platforms** (Stage 4).
 9. **Encrypted inference** (Stage 6, owner 2026-12-01): starts only once every planned item of
    Stages 1 to 5 is finished (owner, 2026-12-01). Then the design note and the FHE library choice
    (6.0, 6.1) first, and correctness on the CPU (6.4) before any rented GPU time.
@@ -469,9 +469,10 @@ waits for the fix rather than building its own (decision log 2026-11-11).
     fd passing, an orphaned child outlives its parent). It implies `--placement single`
     (owner, 2026-12-01), so the isolated GPU runs every step. `--kv-type` reaches the child,
     so a Vulkan GPU's 8-bit KV and its context are the same with and without the flag. Open:
-    Windows, several devices, CPU/GPU overlap under isolation; `child-segv` failed 2 of its 10
-    checks in two runs at load about 21 (the crashed request got 500, not the retryable 503), not
-    reproduced unloaded or on master at load 13-14.)
+    Windows, several devices, CPU/GPU overlap under isolation (isolation under other placements
+    is later work; for Stages 1-5 it implies single, owner 2026-12-07); `child-segv` failed 2 of
+    its 10 checks in two runs at load about 21 (the crashed request got 500, not the retryable
+    503), not reproduced unloaded or on master at load 13-14.)
 15. **Logging and tracing.** Adopt `xtc_logf()` across the roughly 1000 `fprintf(stderr)` call
     sites once upstream ships it (report 09); request procs carry names and trace identity
     from the HTTP fiber through the engine to the device thread (U3–U5); OTLP export of
@@ -719,9 +720,11 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     (**2026-11-30**: KV block events (`--kv-events`, 3.25) and `session_id` (body or
     `X-Session-ID`; named on stored blocks, routes `--engines`) done.)
 18. **Batch invariance as a contract:** output identical whatever else is in the batch, on
-    every kernel and device (the Q8_0 kernels are block-exact since 2026-11-14; Q5_0/Q5_1 give
-    each row the row dot's bits at any batch size within a kernel family, checked 2026-12-02, though
-    the VNNI and AVX2 families differ from each other; the GPU is not yet). A test runs each request alone and mixed. (M)
+    the CPU for every weight type and on a GPU within one kernel choice (the Q8_0 kernels are
+    block-exact since 2026-11-14; Q5_0/Q5_1 give each row the row dot's bits at any batch size
+    within a kernel family, checked 2026-12-02, though the VNNI and AVX2 families differ from
+    each other; the GPU is not yet). A test runs each request alone and mixed. CPU and GPU text
+    equal in data mode is not promised (owner, 2026-12-07). (M)
     (**2026-11-21**, w2-spec review: on Vulkan a step's row count picks the attention kernel and
     the GQA split-K, and non-Q8_0 weight kernels switch at 5 rows, so a request's text depends on
     what else is in the step; the w2-spec fix branch works on it. `--placement auto` may also
@@ -750,10 +753,10 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     falls back to the CPU alone when its own split cannot fit. On a T4 at 16 requests SmolLM2-135M
     Q8_0 and 1.7B Q4_K_M took the GPU alone on 10 of 10 fresh probes (master: data 10 of 10); master
     was OOM-killed under 16 to 3 GB memory limits where the branch serves. Open: a time budget for
-    the extra rounds (78 s cold on the UHD 630), caching the layer split, CPU and GPU text equal in
-    data mode; e2e_gpu_split on CUDA fails 12/14 on one T4 on master (the CUDA prompt-attention
-    kernel rounds by prompt grouping; passes with `DAVROS_CU_ATTN_ROWS=0`), and the T4 matrix has
-    no CUDA build to see it.)
+    the extra rounds (78 s cold on the UHD 630), caching the layer split (CPU and GPU text equal
+    in data mode is not promised, 3.18); e2e_gpu_split on CUDA fails 12/14 on one T4 on master
+    (the CUDA prompt-attention kernel rounds by prompt grouping; passes with
+    `DAVROS_CU_ATTN_ROWS=0`), and the T4 matrix has no CUDA build to see it.)
     (**2026-11-30**, w7-formats review: on the CPU, F16 and BF16 projections run a 4-chain
     single-row kernel at one row and `tn_vec_dot` order in batched steps, so their last bits depend
     on whether a request shares its step; BF16 GGUFs ran as F32 copies, which are invariant, until
@@ -782,7 +785,8 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     done 2026-11-26.) (**2026-12-02**: Qwen3-Reranker, a causal reranker scored from the yes/no
     logits at the last position, within 1e-6 of transformers fp32 including 6k-token documents;
     one causal pass a document, about twice llama.cpp's time, one document at a time. Open:
-    batching rerank and embeddings with other work (5.9); jina (licences, owner).)
+    batching rerank and embeddings with other work (5.9). Jina is not planned (owner,
+    2026-12-07: v2 is CC-BY-NC).)
 22. **Decision models and `/v1/systemone`** (laya, the owner's typed-decisions fine-tune; llama.cpp
     `tools/server/server-decision.cpp`, TypeSafe API): the decision head on the encoder (5.13),
     the `systemone` chat template, the typed-question request (choice, score, noul), refusal of
@@ -844,8 +848,8 @@ macOS, Windows, FreeBSD, and Solnix (illumos). libxtc already builds on all five
 to follow.
 
 0. **CI on Codeberg.** A Forgejo runner, and the GitHub Actions workflows under
-   `.github/workflows/` ported to it. Until it exists, every check runs by hand
-   (`~/w/matrix.sh` on EC2). (S)
+   `.github/workflows/` ported to it. (S) (**Not planned for Stages 1-5**, owner 2026-12-07:
+   every merge is gated by the EC2 and LAN matrix.)
 1. Linux aarch64 and musl, then macOS: CI jobs, ARM per-file dotprod flags, one topology
    module replacing the five `/proc/cpuinfo` parsers. NEON kernels for every GGUF quant (B23),
    so ARM is not limited to ternary models. (M) (**2026-12-03**: `make dist` on AArch64 builds a
@@ -996,7 +1000,9 @@ and a placement planner decides which device runs which layers and which rows.
    - `/metrics` reports each device's busy share (the 2026-11-13 device-utilisation
      metrics), and the planner moves work when one device idles.
    Done when a model larger than VRAM serves faster on CPU+GPU than on either device alone,
-   on floki and on an EC2 GPU host, with both devices above 80% busy. (L)
+   on floki and on an EC2 GPU host; for a MoE split, throughput at least the best of the CPU
+   alone, the GPU alone and the in-turn split, with experts moved to the GPU when VRAM allows
+   (owner, 2026-12-07: the 80%-busy clause is dropped, as the host's expert work bounds it). (L)
    **2026-11-16, first pass** (a63d151 .. 3c6b82b): per-device threads (`cpu0`, `gpu0`, busy
    time per device in `/metrics`); the two-group layer pipeline; rows by speed
    (`--placement data`, an idle route is woken only when its gain after its measured drag on
@@ -1191,7 +1197,8 @@ and a placement planner decides which device runs which layers and which rows.
    a GPU (ds4's CUDA path) and `--expert-stream` with `--device`; hotlists (a routing profile
    preloads the cache); prefill reads sorted in file order; io_uring slower than the blocking
    pool on btrfs over dm-crypt (libxtc gap); the ds4 comparison (ds4 streams only on Metal,
-   CUDA and ROCm, and only its own models). (L)
+   CUDA and ROCm, and only its own models), which follows 5.9's ds4 families (owner,
+   2026-12-07). (L)
 9. **Model families**, CPU first and each with its reference vectors (1.8):
    - Llama 3.1–3.3 RoPE factors (done 2026-11-15), Mixtral and the generic MoE loader (done
      2026-11-16, `llama` arch), Mistral sliding window (B6), other MoE archs
@@ -1267,10 +1274,10 @@ and a placement planner decides which device runs which layers and which rows.
     encoder inside `--fit`, `--fit-measure`.)
 13. **Encoder families:** ModernBERT (pre-norm, bias-free, RoPE, alternating local/global
     sliding attention with its own RoPE base, GeGLU or SwiGLU), the decision head of 3.22, and
-    rerankers (3.21); also XLM-R (bge-m3), Jina, NeoBERT, EuroBERT. Today the encoder runs
+    rerankers (3.21); also XLM-R (bge-m3), NeoBERT, EuroBERT (not Jina). Today the encoder runs
     post-norm BERT and nomic-bert only; ModernBERT is refused. (M) (**2026-11-25: ModernBERT done** on the CPU with
     tiled attention: a 7000-token rerank 159 to 32 s on 6 threads of an i7-8850H, llama.cpp 30 s.
-    Open: Jina, NeoBERT, EuroBERT.)
+    Open: NeoBERT, EuroBERT; Jina not planned.)
     (**2026-11-26: encoders on the GPU**: BERT, XLM-RoBERTa, nomic-bert and ModernBERT layers with
     the rerank and decision heads run on `--device vulkan|cuda|hip` (HIP built, not run), in pieces
     with the request's deadline and hang-up checks between them, and `/v1/embeddings` keeps its
@@ -1302,10 +1309,11 @@ and a placement planner decides which device runs which layers and which rows.
     An encoder's `/v1/embeddings` now counts every input against `--encoder-max-tokens` and stops
     at half `--step-timeout`, so one request can no longer kill the server. Unknown tokenizer
     models are refused at load. Jina rerankers: llama.cpp's converter refuses v1, and v2 is
-    CC-BY-NC.)
+    CC-BY-NC, so Jina is not planned (owner, 2026-12-07).)
 14. **More GPU backends:** HIP/ROCm (from the CUDA sources), SYCL or Level Zero for Intel, and
-    Apple Metal (5.3). On every backend: LoRA, activation steering, quantized KV, MLA, Qwen3.5,
-    Mamba and the encoder path, which run on the CPU only today; MoE on CUDA. (L)
+    Apple Metal (5.3). On Vulkan and CUDA (HIP inherits CUDA's code; owner, 2026-12-07): LoRA,
+    activation steering, quantized KV, MLA, Qwen3.5, Mamba and the encoder path, each done when a
+    GPU part runs it with greedy text equal to the CPU's on one model; MoE on CUDA. (L)
 15. **Quantized checkpoints and quant coverage:** FP8 (E4M3 with block or tensor scales),
     NVFP4, AWQ and GPTQ checkpoints repacked at load (5.10); native kernels for the IQ types
     (most are dequantized to F32 today); a quantized KV cache on the GPU. (M)
@@ -1554,4 +1562,18 @@ Settled by the owner, 2026-11-15:
 
 Closed: the fixes from the design review (design §7 q14) all landed in P1–P3 (the engine's
 monotonic deadlines, `conn_io` deadlines in tensor RPC and HTTP, an atomic
-`ApiContext.running`, and the update checker on an `xtc_svr`). CI on Codeberg is Stage 4.0.
+`ApiContext.running`, and the update checker on an `xtc_svr`). CI on Codeberg was Stage 4.0;
+the owner set it aside on 2026-11-24 and ruled it out of Stages 1-5 on 2026-12-07 (below).
+
+Settled by the owner, 2026-12-07 (wave 8's rows that needed a ruling on "done"):
+
+| Question | Decision |
+|---|---|
+| 5.4's MoE split done-when (row 5-126) | Throughput at least the best of the CPU alone, the GPU alone and the in-turn split, and the planner moves experts to the GPU when VRAM allows. Not "both devices above 80% busy": the host's routed-expert work is about 2.4 times the GPU's on the measured hosts, so the CPU bounds any overlap. |
+| 3.18's batch invariance (row 3-29) | The CPU path is invariant for every weight type, and a GPU within one kernel choice. CPU and GPU text equal in data mode is not promised: it would need every GPU kernel to match the CPU's rounding. |
+| 3.9's multi-socket measurement (row 3-19) | One run on a 2-socket EC2 metal host, `--engines 2` one engine per node against `--engines 1`, in a report; done whatever the result, the default changed only on a measured gain. |
+| CI on Codeberg (row 4-01, Stage 4.0) | Not planned for Stages 1-5. Every merge is gated by the EC2 and LAN matrix instead. |
+| Jina encoders and rerankers (rows 3-35, 5-88) | Not planned (v2 is CC-BY-NC and the converter refuses v1). NeoBERT and EuroBERT stay in 5.13. |
+| 5.14's "on every backend" (row 5-93) | Vulkan and CUDA (HIP inherits CUDA's code). Done per feature when a GPU part runs it with greedy text equal to the CPU's on one model and the refusal is gone. |
+| The ds4 comparison (row 5-60) | Follows 5.9's ds4 families (DeepSeek-V3.2 and V4) and lands after them. |
+| `--isolate-engine` with other placements (row 2-19) | For Stages 1-5, `--isolate-engine` implies `--placement single`. Isolation under the split, data and MoE placements is later work. |
