@@ -4,6 +4,34 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: Q5_K's own device format, built, taken by no device yet (wip/w8-vk8-q5kt, row 5-07)
+
+- What: the Vulkan module can keep Q5_K as GGUF stores it (shader weight type 7) instead of
+  converting it to Q8_0: matmul_kq_cm reads it as Q4_K with the quants 32 bytes on and the fifth
+  bit ORed in, and matvec_kq.comp built with KQ_Q5K (matvec_kq5.spv) does the same at 1-64 rows.
+  VkDevTune.q5k_native picks it per device, and no entry sets it. vk_q5k_native(vk) answers for
+  every upload and count path: native only where the context has integer dots, int8 cooperative
+  matrices and subgroup size control (the only kernels built for it), then the table or
+  DAVROS_VK_Q5K=native|q8, which vk_open reads once so a part's count and upload agree. A forced
+  native without those kernels takes the copy with one warning. The encoder's vk_weight_upload
+  always takes the copy (it runs the f32 kernels, which read no Q5_K). The default modules
+  (matvec, matmul, matmul_cm, matvec_kq, moe_mm, moe_mv) compile to master's SPIR-V.
+- Why no device: on the T4 (SmolLM2-1.7B Q5_K_M, GPU ms, review w8-vk8-7) native wins at 1-2
+  rows and 128+ (c1 8.35 -> 7.54, p512 183.25 -> 169.31) but loses 6-29% at 4-64 rows, where Q5_K
+  runs matvec_kq and the copy matvec_q8 (c4 10.99 -> 12.01, c16 21.94 -> 26.88, c32 42.70 ->
+  51.40, a 64-row chunk 52.97 -> 68.51). On the RTX 3070 Ti the Q5_K prompt kernel takes
+  59.5-60.9 ms against the copy's 49.2-50.2 (its high-bit plane about 3 ms, its min term about 6,
+  eve41). Open: a matvec_kq5 as fast as matvec_q8 at 4-64 rows; then the T4 entry.
+- Caveat: fit.c prices Q5_K as Q8_0 on Vulkan, right while no device keeps it native.
+- Tests: test_vk_model's forms part forces each form. On a T4 (forced native, the 8-bit
+  kernels, SmolLM2-1.7B Q5_K_M, the test's prompt) native reads mean KL 1.1e-3 against the
+  CPU on the Q5_K weights dequantized and the Q8_0 copy 2.0e-3; a wrong high-bit or scale index
+  in matvec_kq5 reads 13.5 and 8.2 (on ids 1 + 97 i, junk as text, both forms read 8e-3 to
+  1.1e-2, the first rows 2-4e-2, so the part takes real text).
+- Affected: src/gpu/shaders/{matmul_kq_cm.comp,matvec_kq.comp,kquant.glsl (comment)},
+  src/gpu/vk.c, src/gpu/vk_model.c, include/gpu/{vk.h,vk_model.h}, Makefile, CMakeLists.txt,
+  src/quant/fit.c, tests/test_vk_ops.c, tests/test_vk_model.c.
+
 ### 2026-12-07: Gemma 4 31B against llama.cpp measured on 40 chunks: rounding only (wip/w9-models, row 1-09)
 
 - What: no code change. davros's KL to llama.cpp on Gemma 4 31B, which looked like 2x
@@ -323,6 +351,7 @@
 - Affected: src/gpu/vk_model.c, src/gpu/vk.c, include/gpu/vk_model.h, include/gpu/vk.h,
   tests/test_vk_model.c.
 - Tests: test_vk_model's dev_tune_table (no GPU): 77/77, 75/77 with the table emptied.
+
 
 ### 2026-12-06: a Vulkan part takes --gpu-attention gqa at create, counted (wip/w8-place-154, ROADMAP 5.3, row 5-154)
 
