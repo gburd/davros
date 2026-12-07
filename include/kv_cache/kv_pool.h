@@ -108,6 +108,7 @@ typedef struct {
     int   *hnext, *bucket;   /* hash chains: bucket[hash & mask] -> block -> hnext */
     unsigned mask;
     long long evictions;     /* cached blocks handed out again */
+    long long allocs;        /* blocks handed out (kv_pool_alloc), cached or not */
     /* Admit on second hit, when seen is set: per block, 1 once its key
      * was seen twice; the hashes registered, forgotten after seen_cap. */
     unsigned char *admitted;

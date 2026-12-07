@@ -132,7 +132,7 @@ static BatchCore *core(PrefixCache *pc) {
 
 /* The demote counters (batch_core_demotes) and the store's. */
 typedef struct {
-    long long done, abandoned, wasted, refused, inflight, puts, drops, missed;
+    long long done, abandoned, wasted, refused, lost, inflight, puts, drops, missed;
 } Counts;
 static Counts counts(const BatchCore *bc) {
     Counts c;
@@ -142,6 +142,7 @@ static Counts counts(const BatchCore *bc) {
     c.abandoned = dm.abandoned;
     c.wasted = dm.wasted;
     c.refused = dm.refused;
+    c.lost = dm.lost;
     c.inflight = atomic_load(&g_ks.inflight);
     c.puts = atomic_load(&g_ks.puts);
     c.drops = atomic_load(&g_ks.put_drops);
@@ -169,6 +170,7 @@ static void case_reuse(BatchCore *bc) {
     batch_core_iterate(bc);   /* the boundary that finds A's blocks reused */
     c = counts(bc);
     TEST_ASSERT_EQ((int)c.abandoned, 0, "(i) the copy is cancelled, not counted as abandoned");
+    TEST_ASSERT_EQ((int)c.lost, 1, "(i) but as lost (evicted mid-copy)");
     TEST_ASSERT(c.done == 0 && c.inflight == 0, "(i) nothing completes, its bytes go back");
     TEST_ASSERT(c.puts == 0 && c.drops == 0, "(i) nothing written, nothing counted dropped");
     run_out(bc);
@@ -197,6 +199,7 @@ static void case_taken_back(BatchCore *bc) {
     batch_core_iterate(bc);   /* its admission takes A's chain, then the demote looks */
     c = counts(bc);
     TEST_ASSERT_EQ((int)c.abandoned, 1, "(ii) a chain its request took back is abandoned");
+    TEST_ASSERT_EQ((int)c.lost, 0, "(ii) and not counted lost");
     TEST_ASSERT(c.done == 0 && c.inflight == 0 && c.puts == 0,
                 "(ii) nothing written, its bytes go back");
     run_out(bc);
@@ -207,6 +210,43 @@ static void case_taken_back(BatchCore *bc) {
     c = counts(bc);
     TEST_ASSERT(c.done == 1 && c.puts == 1, "(iii) the chain is demoted and written at last");
     TEST_ASSERT_EQ((int)c.drops, 0, "(iii) and nothing is counted dropped");
+
+    /* (v), on this core: (i)'s situation (D ends at the boundary that
+     * admits E, whose prompt step takes every free block, D's chain
+     * included), with copies timed so a 20 ms piece is 64 positions and
+     * D's 192-position chain three pieces. With a step that size seen (A's
+     * prompt) the pieces would come too late: at 0.2 ms a position (38 ms
+     * whole) D's chain is copied whole at that boundary and written, not
+     * lost; at 0.3 ms (58 ms whole, over DEMOTE_PIECE_MAX_S) it goes in
+     * pieces as before, and E's step takes it: lost (row 3-76). */
+    static BatchCoreJob more[4];
+    static GenerationParams mgp[4];
+    static GenerationStats mst[4];
+    static atomic_int mab[4];
+    static int mids[4][PROMPT];
+    for (int k = 0; k < 2; k++) {
+        job_init(&more[2 * k], &mgp[2 * k], &mst[2 * k], &mab[2 * k], mids[2 * k], 4 + 2 * k);
+        batch_core_add(bc, &more[2 * k]);
+        TEST_ASSERT(step_until(bc, &more[2 * k]), "(v) D runs its prompt");
+        job_init(&more[2 * k + 1], &mgp[2 * k + 1], &mst[2 * k + 1], &mab[2 * k + 1],
+                 mids[2 * k + 1], 5 + 2 * k);
+        mgp[2 * k + 1].max_tokens = 4;
+        batch_core_add(bc, &more[2 * k + 1]);
+        const Counts c0 = counts(bc);
+        batch_core_demote_set_rate(bc, k == 0 ? 0.2e-3 : 0.3e-3);
+        batch_core_iterate(bc);   /* D ends, E is admitted; D's copy whole, or a first piece */
+        const Counts c1 = counts(bc);
+        batch_core_iterate(bc);   /* the boundary that finds the blocks reused, if they were */
+        const Counts c2 = counts(bc);
+        if (k == 0)
+            TEST_ASSERT(c1.done == c0.done + 1 && c2.lost == c0.lost,
+                        "(v) at 38 ms whole it is copied whole at that boundary, not lost");
+        else
+            TEST_ASSERT(c1.done == c0.done && c2.lost == c0.lost + 1,
+                        "(v) at 58 ms it goes in pieces, and E's step takes it: lost");
+        run_out(bc);
+        for (int i = 0; i < 2000 && atomic_load(&g_ks.inflight) > 0; i++) sleep_ms(2);
+    }
 }
 
 /* (iv): the gate. A's chain is cached with no job running; the store's

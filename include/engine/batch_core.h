@@ -378,8 +378,9 @@ int batch_core_each_cached(BatchCore *bc, BatchCoreKvFn fn, void *ud);
  * so the eviction itself copies nothing. A copy starts only while the
  * checkpoints waiting for the disk and it fit in KVSTORE_DEMOTE_SHARE of
  * the store's inflight_cap (refused: counted). A sequence evicted before
- * its copy is done is missed (the store's demote_missed); one taken again
- * while it is copied is abandoned (batch_core_demotes). Before the engine
+ * its copy is done is missed (the store's demote_missed) and its copy
+ * lost; one taken again while it is copied is abandoned
+ * (batch_core_demotes). Before the engine
  * starts.
  * Returns 0, or -1 (not paged, or out of memory). */
 int batch_core_demote_to(BatchCore *bc, struct KvStore *store);
@@ -388,10 +389,14 @@ int batch_core_demote_to(BatchCore *bc, struct KvStore *store);
 typedef struct {
     long long done;        /* written to the store */
     long long abandoned;   /* the sequence was taken again mid-copy */
+    long long lost;        /* the sequence was evicted mid-copy (the copy cancelled) */
     long long wasted;      /* written, then taken again from the block cache */
     long long refused;     /* not begun: the store's share for demotes was full */
 } BatchCoreDemotes;
 void batch_core_demotes(const BatchCore *bc, BatchCoreDemotes *out);
+/* Tests: the demote's copy time a position, as if measured (pieces and
+ * whole copies are sized from it). */
+void batch_core_demote_set_rate(BatchCore *bc, double pos_s);
 
 /* KV block events (ROADMAP 3.25, kv_cache/kv_pool.h): a paged core's pool
  * records the blocks it caches and drops, up to cap at a time. Returns 0,

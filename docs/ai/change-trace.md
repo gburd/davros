@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: demotes lost mid-copy counted; a late copy made whole when quick (wip/w9-tools, row 3-76)
+
+- What: batch_core counts a demote the allocator wins mid-copy (davros_kv_disk_demote_lost_total);
+  a near chain whose pieces would end after one admitting step (dm.burst, the largest step's
+  allocations of late) plus decode growth is copied whole at once when that takes at most 50 ms
+  (DEMOTE_PIECE_MAX_S), else in pieces as before. KvPool counts its allocations.
+- Why: probes on the 48-conversation c16 workload: 26 of 44 copies lost, each begun 16-28 blocks
+  from eviction and taken by one 28-34-block admission step. c7i, 4 rotated rounds against 3-75
+  on 678d5ec5: copies written at c16 20 -> 26, write drops 4 -> 1, later-turn TTFT p99 2234 ->
+  1998 ms; the worst gap at c4 305 -> 318 ms. Not beginning such copies instead was worse (c16
+  copies 19 -> 4, c4 later-turn TTFT p50 755 -> 870 ms), so it was dropped.
+- Affected: src/engine/batch_core.c, include/engine/batch_core.h, src/kv_cache/kv_pool.c,
+  include/kv_cache/kv_pool.h, src/api/http_server.c, tests/test_batch_core_demote.c.
+
 ### 2026-12-07: demotes start beside waiting checkpoints, within half of inflight_cap (wip/w9-tools, row 3-75)
 
 - What: a demote begins while the waiting checkpoints and its own bytes fit in inflight_cap / 2

@@ -358,6 +358,7 @@ int kv_pool_alloc(KvPool *p) {
         p->evictions++;
     }
     if (p->evict) p->evict->demoted[b] = 0;
+    p->allocs++;
     p->gen[b]++;               /* its old children no longer name it */
     p->ref[b] = 1;
     p->touched[b] = 1;

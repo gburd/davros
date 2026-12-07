@@ -264,6 +264,11 @@ struct BatchCore {
         double      pos_s;                  /* seconds a position, measured (0: none yet) */
         atomic_llong done, abandoned, wasted;   /* wasted: the pool's demote_wasted */
         atomic_llong refused;                   /* not begun: the store's share was full */
+        atomic_llong lost;                      /* cancelled: evicted mid-copy */
+        long long    allocs;                    /* the pool's allocs at the last boundary */
+        double       rate;                      /* blocks a step (moving mean) */
+        int          burst;                     /* most blocks one recent step took */
+        int          whole;                     /* the copy under way runs in one boundary */
         int          refused_leaf, refused_gen; /* the chain last counted refused */
     } dm;
     /* A failed step's part reported its device lost (DvBackendOps.
@@ -2686,25 +2691,42 @@ static void demote_missed(void *ud, const int *table, int n, const int *tokens, 
 #define DEMOTE_PIECE_S 0.020
 /* Positions of the first piece, before the copy rate is measured. */
 #define DEMOTE_FIRST_PIECE 64
+/* The most a whole copy may take in one boundary when pieces would come
+ * too late (row 3-76): the 50 ms of the other streams' gap past which
+ * 3-62's ruling asked for pieces at all. */
+#define DEMOTE_PIECE_MAX_S 0.050
+
+/* The blocks the pool handed out since the last boundary: dm.rate, their
+ * moving mean, and dm.burst, the most one step took of late (decaying a
+ * sixteenth a step, so one admission is remembered across the decode
+ * steps between admissions). */
+static void demote_track(BatchCore *bc) {
+    const int step = (int)(bc->pool.allocs - bc->dm.allocs);
+    bc->dm.allocs = bc->pool.allocs;
+    bc->dm.rate = 0.8 * bc->dm.rate + 0.2 * (double)step;
+    bc->dm.burst = bc->dm.burst * 15 / 16;
+    if (step > bc->dm.burst) bc->dm.burst = step;
+}
 
 /* Device thread, at a boundary: the next piece of the demote under way,
  * or a new one when the chain the cache evicts next is near. Near: no
  * more blocks ahead of it than the steps the copy takes (and two more) can
  * allocate, each step at most a full pass of rows plus a block a slot; a
- * chain further back may never be evicted, so it is not written yet. With
- * no job running the copy is whole. A chain under way that was taken
- * again (its last block held) is abandoned; one evicted under it ends
- * (demote_missed counted it). shortcut: a disk load at admission
- * (slot_load_disk) can take a whole prompt's blocks in one step, past the
- * margin, and those evictions go undemoted; widen the margin if
- * demote_missed shows it. */
+ * chain further back may never be evicted, so it is not written yet. A
+ * near chain whose pieces would not end before the allocator reaches it
+ * is copied whole at once when that is quick enough. With no job running
+ * the copy is whole. A chain under way that was taken again (its last block
+ * held) is abandoned; one evicted under it is lost (and demote_missed
+ * counted it): an admission larger than any of late. */
 static void demote_step(BatchCore *bc) {
     if (!bc->dm.store) return;
     atomic_store(&bc->dm.wasted, bc->pool.demote_wasted);
+    demote_track(bc);
     const int bs = bc->pool.block_size;
     if (bc->dm.put) {
         if (!kv_pool_chain_live(&bc->pool, bc->dm.table, bc->dm.gen, bc->dm.n)) {
             demote_cancel(bc);
+            atomic_fetch_add(&bc->dm.lost, 1);
         } else if (bc->pool.ref[bc->dm.table[bc->dm.n - 1]] > 0) {
             demote_cancel(bc);
             atomic_fetch_add(&bc->dm.abandoned, 1);
@@ -2720,6 +2742,21 @@ static void demote_step(BatchCore *bc) {
         const int steps = (n * bs + piece - 1) / piece;
         const int growth = bc->opt.max_batch_rows / bs + bc->opt.n_slots + 1;
         if (dist > growth * (steps + 2)) return;
+        /* In pieces the copy's later boundaries must absorb one step that
+         * admits a prompt (dm.burst) and decode growth (dm.rate) for the
+         * rest, else the allocator wins it mid-copy (lost: 26 of 44 copies
+         * at 16 clients and 48 returning conversations, each begun 16-28
+         * blocks from eviction and taken by one 28-34-block admission; row
+         * 3-76's probes). Such a copy is made whole now when that takes at
+         * most DEMOTE_PIECE_MAX_S, else it goes in pieces as before: one
+         * not begun was measured worse (c7i, 1.7B: ret16 demotes 19 to 4).
+         * Whole copies: 26 written against 19, write drops 5 to 1.5, the
+         * worst gap at 4 clients 305 to 329 ms. Before any copy was timed
+         * (pos_s 0) it starts in pieces, which time it. */
+        int whole = atomic_load(&bc->n_active) == 0;
+        if (!whole && bc->dm.pos_s > 0 &&
+            dist <= bc->dm.burst + (int)(bc->dm.rate * (steps - 1)))
+            whole = bc->dm.pos_s * n * bs <= DEMOTE_PIECE_MAX_S;
         /* Onto a disk with room to spare: a demote is a guess that the
          * chain returns, a request's own checkpoint is not, and both share
          * the disk and inflight_cap. Measured on 3-68 (c7i, 1.7B, c4): with
@@ -2751,9 +2788,10 @@ static void demote_step(BatchCore *bc) {
         for (int i = 0; i < n; i++) bc->dm.gen[i] = bc->pool.gen[bc->dm.table[i]];
         bc->dm.n = n;
         bc->dm.at = 0;
+        bc->dm.whole = whole;
     }
     const int total = bc->dm.n * bs;
-    const int to = atomic_load(&bc->n_active) == 0 || total - bc->dm.at <= piece
+    const int to = bc->dm.whole || atomic_load(&bc->n_active) == 0 || total - bc->dm.at <= piece
                        ? total : bc->dm.at + piece;
     RunState s;
     memset(&s, 0, sizeof(s));
@@ -2799,6 +2837,11 @@ void batch_core_demotes(const BatchCore *bc, BatchCoreDemotes *out) {
     out->abandoned = atomic_load(&bc->dm.abandoned);
     out->wasted = atomic_load(&bc->dm.wasted);
     out->refused = atomic_load(&bc->dm.refused);
+    out->lost = atomic_load(&bc->dm.lost);
+}
+
+void batch_core_demote_set_rate(BatchCore *bc, double pos_s) {
+    if (bc) bc->dm.pos_s = pos_s;
 }
 
 void batch_core_reset_caches(BatchCore *bc) {
