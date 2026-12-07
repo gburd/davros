@@ -20,7 +20,7 @@
 #     requests give the same replies as with --placement single (the parts
 #     one after the other), and both device threads (cpu0, gpu0) report busy
 #     time; with --spec ngram it keeps drafts;
-#   - --draft-model with --draft-threads 2 beside the pipeline: its replies;
+#   - --draft-model with --draft-threads 1 beside the pipeline: its replies;
 #   - --placement data (the whole model on the CPU and on the GPU, each
 #     serving its own requests): the startup probe is logged, 8 concurrent
 #     greedy replies are the CPU server's or the all-GPU server's for that
@@ -282,26 +282,30 @@ else
 fi
 # A draft model beside the pipeline's CPU part (ROADMAP 3.7): only with a
 # pool of its own (--draft-threads) on cores the main pool leaves free
-# (--threads 2 leaves them on any host this runs on); without, undrafted.
-# The model is its own draft; the replies are those of the same server
-# without it.
+# (--threads 1 leaves one on a host of 2 physical cores, a g4dn.xlarge's;
+# row 5-142); without, undrafted. A host of one core has none to give: the
+# server says so, and the check is skipped with its reason. The model is
+# its own draft; the replies are those of the same server without it.
 start_server --device "$DEV" --gpu-layers "$GL" --parallel 8 $ROWS16 --placement layers \
-    --threads 2 --spec off || exit 1
+    --threads 1 --spec off || exit 1
 undrafted=$(ask8)
 stop_server
 start_server --device "$DEV" --gpu-layers "$GL" --parallel 8 $ROWS16 --placement layers \
-    --draft-model "$MODEL" --spec-tokens 4 --threads 2 --draft-threads 2 || exit 1
+    --draft-model "$MODEL" --spec-tokens 4 --threads 1 --draft-threads 1 || exit 1
 drafted=$(ask8)
 dcfg=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys
 p = json.load(sys.stdin)["features"]["parallel"]; print(p["spec"], p["draft_threads"])')
 dkept=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_spec_accepted_total /{print $2}')
 stop_server
-if [ "$dcfg" = "draft 2" ] && [ "${dkept:-0}" -gt 0 ] 2>/dev/null &&
+nocores=$(grep -m1 -o '\[spec\] --draft-threads 1: only 0 of the 1 cores.*' "$TMP/server.log")
+if [ -n "$nocores" ]; then
+    echo "  (the draft beside the CPU part skipped: ${nocores%%;*})"
+elif [ "$dcfg" = "draft 1" ] && [ "${dkept:-0}" -gt 0 ] 2>/dev/null &&
    [ "$drafted" = "$undrafted" ] && ! grep -q '<no reply>' <<< "$drafted"; then
-    pass "--draft-model --draft-threads 2 beside the CPU part: the undrafted replies, $dkept kept"
+    pass "--draft-model --draft-threads 1 beside the CPU part: the undrafted replies, $dkept kept"
 else
     fail "--draft-model beside the CPU part: /v1/config '$dcfg', kept '${dkept:-}', replies\
- $([ "$drafted" = "$undrafted" ] && echo same || echo differ)"
+ $([ "$drafted" = "$undrafted" ] && echo same || echo differ)${nocores:+, $nocores}"
 fi
 
 start_server --device "$DEV" --parallel 8 $ROWS16 --placement single || exit 1

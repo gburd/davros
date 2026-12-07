@@ -4,6 +4,14 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: e2e_gpu_split's draft-beside-the-CPU-part check fits a 2-core host (wip/w9-place, row 5-142)
+
+- What: the check runs --threads 1 --draft-threads 1 (was 2 and 2), and skips with the server's
+  own reason when the host has no core to spare (one physical core).
+- Why: a g4dn.xlarge has 2 physical cores, so --threads 2 left none for the draft pool, the
+  server turned the draft off ("ngram 0"), and the check failed 5/5 on master.
+- Affected: tests/e2e_gpu_split.sh.
+
 ### 2026-12-07: a Vulkan GQA part makes no attn_rows partials (wip/w9-place, row 5-162)
 
 - What: vk_model_create_split makes rows_part (attn_rows' split-K partials) only for a part
