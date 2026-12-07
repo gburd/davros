@@ -10,6 +10,7 @@
 #include <xtc_aio.h>
 #include <xtc_fs.h>
 #include <xtc_inject.h>
+#include <xtc_sim.h>
 
 #include <math.h>
 #include <stdio.h>
@@ -189,6 +190,16 @@ size_t kv_disk_bytes_per_pos(const KvDiskModel *m) {
 void kv_disk_model_kv_type(KvDiskModel *m, int kv_type) {
     m->kv_type = kv_type;
     if (kv_type != KV_DISK_F32) m->key = hash_fin(hash_bytes(m->key, &kv_type, sizeof(kv_type)));
+}
+
+/* Not the monotonic clock plus an epoch taken once: the monotonic clock
+ * stops in a suspend and ignores an NTP step, so such a clock drifts from
+ * the wall time the file system stamps mtimes with. Under the virtual clock
+ * no file time means anything (the host's file system stamps them, not the
+ * seed), and an offset sampled from real time would carry it into the run
+ * (xtc_sim.h, xtc_sim_clock_active). */
+int64_t kv_disk_now_ns(void) {
+    return xtc_sim_clock_active() ? xtc_clock_mono() : xtc_clock_real();
 }
 
 static int n_chunks(int n_tokens) { return (n_tokens + KV_DISK_CHUNK - 1) / KV_DISK_CHUNK; }
@@ -424,7 +435,7 @@ static int refresh(KvDisk *d) {
     char bad[64][32];
     int n_bad = 0;
     d->tmp_bytes = 0;
-    const int64_t now_ns = xtc_clock_real();
+    const int64_t now_ns = kv_disk_now_ns();
     while (xtc_fs_dir_next(dir, &name) == XTC_OK && name) {
         if (strncmp(name, KV_DISK_TMP, strlen(KV_DISK_TMP)) == 0) {
             temp_file(d, name, now_ns);
@@ -446,7 +457,7 @@ static int refresh(KvDisk *d) {
     if (xtc_fs_stat(d->dir, &st) == XTC_OK) {
         const int64_t s_ns = 1000000000LL;
         const int64_t tick = st.mtime_ns % s_ns == 0 ? s_ns : KV_DISK_MTIME_TICK_NS;
-        int racy = xtc_clock_real() - st.mtime_ns < 2 * tick;
+        int racy = kv_disk_now_ns() - st.mtime_ns < 2 * tick;
         d->dir_mtime = racy ? -1 : st.mtime_ns;
     }
     return 0;

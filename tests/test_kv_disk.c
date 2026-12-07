@@ -580,6 +580,10 @@ static int exists(const char *name) {
 }
 
 static void test_temp_files(void) {
+    /* Outside a simulation the store's clock is the wall clock the file
+     * system stamps mtimes with: the ages below are wall ages. */
+    const int64_t r0 = xtc_clock_real(), now = kv_disk_now_ns(), r1 = xtc_clock_real();
+    TEST_ASSERT(now >= r0 && now <= r1, "the store's clock reads the wall clock");
     KvDiskModel m = model(7);
     size_t one = 64 * kv_disk_bytes_per_pos(&m) + 512;
     plant(".tmp-STALE1", 1000, 2 * 3600);

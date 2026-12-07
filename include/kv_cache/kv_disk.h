@@ -113,6 +113,13 @@ size_t kv_disk_bytes_per_pos(const KvDiskModel *m);
  * matched, never removed as invalid, evicted by the budget alone. */
 void kv_disk_model_kv_type(KvDiskModel *m, int kv_type);
 
+/* The store's clock in nanoseconds: the wall clock (xtc_clock_real), which
+ * the file system stamps mtimes with, so a file's age is its wall age; under
+ * libxtc's virtual clock (a deterministic simulation run) the virtual time
+ * instead, with no offset from real time, so a run replays from its seed.
+ * Any thread. */
+int64_t kv_disk_now_ns(void);
+
 /* Opens (creating) dir with a budget of budget_bytes for every file in it,
  * and scans it. Returns 0, or -1 when dir cannot be created or read. */
 int  kv_disk_open(KvDisk **out, const char *dir, uint64_t budget_bytes, const KvDiskModel *m);

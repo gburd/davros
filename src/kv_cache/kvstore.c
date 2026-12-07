@@ -127,7 +127,7 @@ static void ckpt_done(KvStore *k, KvDiskCkpt *c) {
     ckpt_free(c);
 }
 
-static int64_t now_s(void) { return xtc_clock_real() / 1000000000LL; }
+static int64_t now_s(void) { return kv_disk_now_ns() / 1000000000LL; }
 
 /* The KvKeys this process wrote checkpoints under, by kv_key. shortcut:
  * a list scanned linearly, at most KVSTORE_KEYS of them (the adapters and

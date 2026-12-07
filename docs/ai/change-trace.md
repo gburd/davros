@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: the disk store reads one clock, virtual under the simulation (wip/w9-xtc, row 2-33)
+
+- What: `kv_disk_now_ns()` (kv_disk.h) is the store's clock: `xtc_clock_real()` outside a
+  simulation, `xtc_clock_mono()` with no offset under libxtc's virtual clock
+  (`xtc_sim_clock_active()`). kv_disk.c's temp-file age and racy-mtime check and kvstore.c's
+  `now_s()` read it instead of `xtc_clock_real()`.
+- Why: the DST of the store and its writer (row 2-33) runs kvstore.c and kv_disk.c under the sim,
+  whose determinism guard aborts on a wall-clock read. Not monotonic plus an epoch: that drifts
+  from the file system's wall-time mtimes across a suspend or an NTP step, and under the virtual
+  clock an offset sampled from real time breaks replay (xtc_sim.h, `xtc_sim_clock_active`).
+  Under the sim no real mtime is ever two ticks old, so every refresh rescans.
+- Affected: src/kv_cache/kv_disk.c, kvstore.c, include/kv_cache/kv_disk.h,
+  tests/test_kv_disk.c (`test_temp_files` pins the wall clock).
+
 ### 2026-12-07: e2e scripts pay a first run's calibration before their timed waits (wip/w9-tools, row 1-14)
 
 - What: tests/e2e_warm.sh, sourced by the 35 e2e scripts that wait for a server or for text: one
