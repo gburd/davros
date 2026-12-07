@@ -459,8 +459,12 @@ files before the conversations return. When every prompt is new the copies save 
 cost nothing measurable either. A conversation the cache drops before its copy finished is
 counted in `demote_missed` (`/v1/prompt_cache`, and `davros_kv_disk_demote_missed_total` in
 `/metrics`); its prompt's own checkpoint may still be on disk. A checkpoint the store could
-not write (1 GiB of checkpoints already waiting for the disk, or a failed write) counts in
-`write_drops`. `/metrics` also counts the copies (`davros_kv_disk_demotes_total`), those
+not write counts in `write_drops`, and in `/metrics` by cause
+(`davros_kv_disk_write_drops_total`): `cap` (1 GiB of checkpoints already waiting for the
+disk), `write` (the write failed, or the file does not fit `--kv-disk-mb`), `writer` (no
+checkpoint writer took it; the log says so once), `server` (the store's server was gone) and
+`busy` (the store's server had no room in its mailbox).
+`/metrics` also counts the copies (`davros_kv_disk_demotes_total`), those
 stopped because a request took the conversation back mid-copy
 (`davros_kv_disk_demote_abandoned_total`), and those written and then taken back from memory
 anyway (`davros_kv_disk_demote_wasted_total`).

@@ -1426,11 +1426,8 @@ static void kvio_reset_test(DvPart *part[2], PrefixCache *pc) {
     (void)kvstore_init(&k, dir, 64ULL << 20, &m, 1);
     kvstore_prepare(&k, xtc_app_registry(r.app));
     /* The store's server and its writer (row 3-68), as cli_app.c starts them. */
-    xtc_child_spec_t kid[2] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
-    kid[0].name = kid[0].reg_name = "kvstore";
-    kid[0].fn = xtc_svr_child_main; kid[0].arg = &k.child; kid[0].policy = XTC_RESTART_TRANSIENT;
-    kid[1].name = kid[1].reg_name = KVSTORE_WRITER;
-    kid[1].fn = kvstore_writer_main; kid[1].arg = &k; kid[1].policy = XTC_RESTART_TRANSIENT;
+    xtc_child_spec_t kid[2];
+    (void)kvstore_child_specs(&k, NULL, kid);
     pthread_t t;
     ok = xtc_app_start(r.app, kid, 2) == XTC_OK &&
          pthread_create(&t, NULL, kvio_reset_driver, &r) == 0;

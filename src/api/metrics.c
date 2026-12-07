@@ -208,6 +208,7 @@ static const char *const L_DEVICE[] = { "device" };
 static const char *const L_DEVICE_NAME[] = { "device", "name" };
 static const char *const L_NAME[] = { "name" };
 static const char *const L_DEVICE_LAYERS[] = { "device", "layers" };
+static const char *const L_CAUSE[] = { "cause" };
 
 static const MirrorDef MIRRORS[MX_N] = {
     [MX_DEVICE_BUSY] = { "davros_device_busy_seconds_total",
@@ -254,6 +255,11 @@ static const MirrorDef MIRRORS[MX_N] = {
         "prompt rows was estimated to cost less.", NULL, 0, 0 },
     [MX_KV_DISK_WRITES] = { "davros_kv_disk_writes_total",
         "Prompt KV checkpoints written to --kv-disk-dir.", NULL, 0, 0 },
+    [MX_KV_DISK_WRITE_DROPS] = { "davros_kv_disk_write_drops_total",
+        "Prompt KV checkpoints not written, by cause: cap (1 GiB already waiting for the "
+        "disk), write (it failed, or does not fit --kv-disk-mb), writer (no checkpoint writer "
+        "took it), server (the store's server was gone), busy (the store's server had no room in "
+        "its mailbox).", L_CAUSE, 1, 0 },
 };
 
 /* Serializes metrics_mirror's calls (concurrent scrapes); one

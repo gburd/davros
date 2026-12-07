@@ -250,16 +250,7 @@ static int app_start(CliApp *app) {
     }
     if (app->kv_store && kvstore_enabled(app->kv_store)) {
         kvstore_prepare(app->kv_store, app->sh.reg);
-        kids[n].name = kids[n].reg_name = "kvstore";
-        kids[n].fn = xtc_svr_child_main;
-        kids[n].arg = &app->kv_store->child;
-        kids[n].policy = XTC_RESTART_TRANSIENT;
-        n++;
-        kids[n].name = kids[n].reg_name = KVSTORE_WRITER;
-        kids[n].fn = kvstore_writer_main;
-        kids[n].arg = app->kv_store;
-        kids[n].policy = XTC_RESTART_TRANSIENT;
-        n++;
+        n += kvstore_child_specs(app->kv_store, NULL, &kids[n]);
     }
     xtc_pid_t pid;
     if (xtc_app_start(app->app, kids, n) != XTC_OK ||

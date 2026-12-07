@@ -363,14 +363,16 @@ static int writer_find(KvStore *k) {
     if (!k->reg || xtc_reg_get(k->reg, KVSTORE_WRITER, &w) != XTC_OK) return -1;
     if (xtc_monitor(w, &k->writer_ref) != XTC_OK) return -1;
     k->writer = w;
+    k->no_writer_warned = 0;
     return 0;
 }
 
 /* Ends pending write p (unlinked by the caller): the index learns of it
  * (kv_disk_put_finish), the counters and the in-flight bytes follow. */
-static void pending_end(KvStore *k, KvPending *p, int ok) {
+static void pending_end(KvStore *k, KvPending *p, int ok, int cause) {
     if (k->disk) kv_disk_put_finish(k->disk, &p->w, p->c, ok, now_s());
     atomic_fetch_add(ok ? &k->puts : &k->put_drops, 1);
+    if (!ok) atomic_fetch_add(&k->drops[cause], 1);
     kvstore_release(k, (uint64_t)p->c->n_tokens * kv_disk_bytes_per_pos(&k->model));
     ckpt_done(k, p->c);
     free(p);
@@ -392,8 +394,10 @@ static int pending_settled(KvStore *k) {
 }
 
 /* A put: when it adds enough, the index makes room and names its file,
- * and the writer writes it. Without a writer (between its incarnations)
- * it is dropped. */
+ * and the writer writes it. Without a writer (none started, or between
+ * its incarnations) it is dropped before the index makes room, so it
+ * evicts nothing, and the first such drop since a writer was last found
+ * is logged (row 3-74). */
 static void put_cast(KvStore *k, KvDiskCkpt *c, KvKey key) {
     keys_note(k, c->kv_key, key);
     const uint64_t bytes = (uint64_t)c->n_tokens * kv_disk_bytes_per_pos(&k->model);
@@ -402,9 +406,20 @@ static void put_cast(KvStore *k, KvDiskCkpt *c, KvKey key) {
         ckpt_done(k, c);
         return;
     }
+    if (writer_find(k) != 0) {
+        if (!k->no_writer_warned)
+            DLOG_WARN("[kv-disk] no checkpoint writer (" KVSTORE_WRITER
+                      "): checkpoints are dropped");
+        k->no_writer_warned = 1;
+        atomic_fetch_add(&k->put_drops, 1);
+        atomic_fetch_add(&k->drops[KV_DROP_WRITER], 1);
+        kvstore_release(k, bytes);
+        ckpt_done(k, c);
+        return;
+    }
     KvPending *p = (KvPending *)calloc(1, sizeof(*p));
     int prep = p && k->disk ? kv_disk_put_prepare(k->disk, c, now_s(), &p->w) : -1;
-    if (prep == 0 && writer_find(k) == 0) {
+    if (prep == 0) {
         p->c = c;
         p->seq = ++k->write_seq;
         p->next = k->pending;
@@ -413,7 +428,7 @@ static void put_cast(KvStore *k, KvDiskCkpt *c, KvKey key) {
         KvWriteMsg w = { 'W', p, xtc_self() };
         if (xtc_send(k->writer, &w, sizeof(w)) == XTC_OK) return;
         k->pending = p->next;   /* the writer is gone (its DOWN follows) or full */
-        pending_end(k, p, 0);
+        pending_end(k, p, 0, KV_DROP_WRITER);
         return;
     }
     free(p);
@@ -422,7 +437,8 @@ static void put_cast(KvStore *k, KvDiskCkpt *c, KvKey key) {
         ckpt_done(k, c);
         return;
     }
-    atomic_fetch_add(&k->put_drops, 1);
+    atomic_fetch_add(&k->put_drops, 1);   /* it does not fit the budget */
+    atomic_fetch_add(&k->drops[KV_DROP_WRITE], 1);
     kvstore_release(k, bytes);
     ckpt_done(k, c);
 }
@@ -438,7 +454,7 @@ static void done_cast(KvStore *k, const KvDoneMsg *d) {
         if ((*l)->seq == d->seq) {
             KvPending *p = *l;
             *l = p->next;
-            pending_end(k, p, d->ok);
+            pending_end(k, p, d->ok, KV_DROP_WRITE);
             return;
         }
 }
@@ -540,7 +556,7 @@ static int on_info(void *state, const void *msg, size_t sz) {
         while (k->pending) {
             KvPending *p = k->pending;
             k->pending = p->next;
-            pending_end(k, p, 0);
+            pending_end(k, p, 0, KV_DROP_WRITER);
         }
         return pending_settled(k);
     }
@@ -581,6 +597,23 @@ int kvstore_enabled(const KvStore *k) { return k && k->dir[0] && k->budget > 0; 
 
 void kvstore_prepare(KvStore *k, xtc_reg_t *reg) { k->reg = reg; }
 
+const char *const kvstore_drop_cause[KV_DROP_N] = { "cap", "write", "writer", "server", "busy" };
+
+int kvstore_child_specs(KvStore *k, xtc_exec_class_t cls, xtc_child_spec_t out[2]) {
+    const xtc_child_spec_t init = XTC_CHILD_SPEC_INIT;
+    out[0] = init;
+    out[0].name = out[0].reg_name = "kvstore";
+    out[0].fn = xtc_svr_child_main;
+    out[0].arg = &k->child;
+    out[0].policy = XTC_RESTART_TRANSIENT;
+    out[0].sched_class = cls;
+    out[1] = out[0];
+    out[1].name = out[1].reg_name = KVSTORE_WRITER;
+    out[1].fn = kvstore_writer_main;
+    out[1].arg = k;
+    return 2;
+}
+
 static int server(KvStore *k, xtc_pid_t *pid) {
     return kvstore_enabled(k) && k->reg && xtc_reg_get(k->reg, "kvstore", pid) == XTC_OK;
 }
@@ -597,6 +630,7 @@ static int cap_take(atomic_llong *used, uint64_t cap, uint64_t bytes) {
 int kvstore_reserve(KvStore *k, uint64_t bytes) {
     if (cap_take(&k->inflight, k->inflight_cap, bytes) == 0) return 0;
     atomic_fetch_add(&k->put_drops, 1);
+    atomic_fetch_add(&k->drops[KV_DROP_CAP], 1);
     return -1;
 }
 
@@ -621,10 +655,12 @@ uint64_t kvstore_read_bytes(const KvStore *k, int max) {
  * or -1 when it was not taken (c freed, bytes released). */
 static int put_ckpt(KvStore *k, xtc_pid_t pid, KvDiskCkpt *c, KvKey key, uint64_t bytes) {
     KvPutMsg m = { 'P', c, key };
-    if (xtc_svr_cast(pid, &m, sizeof(m)) != XTC_OK) {
+    const int rc = xtc_svr_cast(pid, &m, sizeof(m));
+    if (rc != XTC_OK) {
         kvstore_release(k, bytes);
         ckpt_done(k, c);
         atomic_fetch_add(&k->put_drops, 1);
+        atomic_fetch_add(&k->drops[rc == XTC_E_AGAIN ? KV_DROP_BUSY : KV_DROP_SERVER], 1);
         return -1;
     }
     return 0;

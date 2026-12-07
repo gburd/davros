@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: a store without its writer drops before evicting, warns once, counts by cause (wip/w8-kvstore-rows, ROADMAP 3.9, row 3-74)
+
+- What: `put_cast` asks `writer_find` before `kv_disk_put_prepare`, so a put with no writer
+  evicts nothing; the first such drop since a writer was last found logs a warning
+  (`KvStore.no_writer_warned`). `KvStore.drops[KV_DROP_*]` splits `put_drops` by cause (cap,
+  write, writer, server, busy: put_ckpt's cast refused with XTC_E_AGAIN, a full server mailbox,
+  apart from a gone server), mirrored to `/metrics` `davros_kv_disk_write_drops_total{cause}`
+  (metrics.c `MX_KV_DISK_WRITE_DROPS`). `kvstore_child_specs()` returns the server and writer
+  specs; http_server.c, cli_app.c, test_engine, test_kv_disk and test_batch_core_demote use it.
+- Why: recheck w8-api8c-5 F3: a harness that started only the server (test_engine at 3-56b's
+  pick) dropped every put with no log line, `put_drops` reached only `/v1/prompt_cache`, mixed
+  with cap drops and failed writes, and each dropped put had already evicted checkpoints.
+- Test: test_kv_disk `no_writer_driver` (the server alone, a full two-file budget, a put:
+  dropped, cause writer, both files still there, inflight 0); fails with prepare moved back
+  ahead of `writer_find` (a file evicted). `busy_put_driver` (an 8-message mailbox filled during
+  a 500 ms lookup, then a put: busy 1, server 0; review w8-batch2-9 F4). e2e_kv_disk 11d checks
+  the 5 cause series.
+
 ### 2026-12-07: the checkpoint writer waits out a full server mailbox (wip/w8-kvstore-rows, ROADMAP 3.9, row 3-73)
 
 - What: `write_one` retries its 'D' cast every 1 ms while it returns `XTC_E_AGAIN`, still

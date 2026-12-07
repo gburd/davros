@@ -745,6 +745,7 @@ static xtc_app_t *g_lapp;
 static atomic_int g_ldone;
 static uint64_t g_lbudget;   /* run_store_app's --kv-disk-mb; 0: 1 MiB */
 static size_t g_lcap;        /* run_store_app's server mailbox cap; 0: libxtc's default */
+static int g_lno_writer;      /* run_store_app starts the server without its writer */
 static double g_lookup_ms;
 
 static void slow_write(const char *name, void *ud) {   /* a slow disk: 300 ms a write */
@@ -802,20 +803,18 @@ static void run_store_app(xtc_proc_fn driver) {
      * spends its time), so a scan meanwhile sees it (row 3-71 F2). */
     TEST_ASSERT(xtc_inject_attach("davros.kv_disk.synced", slow_write, NULL) == XTC_OK,
                 "attach the slow disk");
-    xtc_child_spec_t kids[3] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
-    kids[0].name = kids[0].reg_name = "kvstore";
-    kids[0].fn = xtc_svr_child_main;
-    kids[0].arg = &g_ls.child;
-    kids[0].policy = XTC_RESTART_TRANSIENT;
+    xtc_child_spec_t kids[3];
+    (void)kvstore_child_specs(&g_ls, NULL, kids);
     kids[0].mailbox_cap = g_lcap;
-    kids[1].name = kids[1].reg_name = KVSTORE_WRITER;
-    kids[1].fn = kvstore_writer_main;
-    kids[1].arg = &g_ls;
-    kids[1].policy = XTC_RESTART_TRANSIENT;
+    const xtc_child_spec_t init = XTC_CHILD_SPEC_INIT;
+    kids[2] = init;
     kids[2].name = "driver";
     kids[2].fn = driver;
     kids[2].policy = XTC_RESTART_TEMPORARY;
-    TEST_ASSERT(xtc_app_start(g_lapp, kids, 3) == XTC_OK, "start");
+    /* g_lno_writer: the server alone, as a harness that forgets the writer. */
+    if (g_lno_writer) kids[1] = kids[2];
+    const int n_kids = g_lno_writer ? 2 : 3;
+    TEST_ASSERT(xtc_app_start(g_lapp, kids, n_kids) == XTC_OK, "start");
     pthread_t st;
     pthread_create(&st, NULL, lookup_stopper, NULL);
     (void)xtc_app_run(g_lapp);
@@ -1128,7 +1127,7 @@ static void no_evict_for_drop_driver(void *arg) {
     (void)kvstore_put_state(&g_ls, key0, &s, b, 64, KV_DISK_COLD);
     (void)kvstore_put_state(&g_ls, key0, &s, l, 128, KV_DISK_COLD);
     wait_puts(4);
-    TEST_ASSERT_EQ((int)atomic_load(&g_ls.put_drops), 1, "L is dropped");
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.drops[KV_DROP_WRITE]), 1, "L is dropped");
     int m = -1, held = -1;
     fetch_prefix(x, 64, &m, &held);
     TEST_ASSERT_EQ(m, 64, "and X was not evicted for it");
@@ -1197,6 +1196,76 @@ static void full_mailbox_driver(void *arg) {
     atomic_store(&g_ldone, 1);
 }
 
+/* A put refused by a full server mailbox counts as busy, not as a gone
+ * server (row 3-74 review w8-batch2-9 F4, the reviewer's P7): the server
+ * sits in a 500 ms lookup while the driver fills its 8-message mailbox,
+ * then one put. */
+static void busy_put_driver(void *arg) {
+    (void)arg;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    fill(9, 64);
+    RunState s = state(g_k, g_v);
+    int a[64];
+    for (int i = 0; i < 64; i++) a[i] = 25000 + i;
+    xtc_pid_t srv = XTC_PID_NONE;
+    TEST_ASSERT(xtc_reg_get(g_ls.reg, "kvstore", &srv) == XTC_OK, "the server is named");
+    TEST_ASSERT(xtc_inject_attach("davros.kvstore.load", slow_load, NULL) == XTC_OK,
+                "attach the slow lookup");
+    atomic_store(&g_lookup_done, 0);
+    pthread_t th;
+    pthread_create(&th, NULL, full_lookup, NULL);
+    (void)xtc_proc_sleep(50LL * 1000000LL);   /* the server is in the lookup */
+    int full = 0;
+    for (int i = 0; i < 64 && !full; i++) full = xtc_svr_cast(srv, "N", 1) == XTC_E_AGAIN;
+    TEST_ASSERT(full, "the server's mailbox is full");
+    (void)kvstore_put_state(&g_ls, key0, &s, a, 64, KV_DISK_COLD);
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.drops[KV_DROP_BUSY]), 1, "the put counts as busy");
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.drops[KV_DROP_SERVER]), 0, "not as a gone server");
+    /* NB: never pthread_join on a proc: the server sleeps on this loop. */
+    for (int i = 0; i < 400 && !atomic_load(&g_lookup_done); i++)
+        (void)xtc_proc_sleep(10LL * 1000000LL);
+    pthread_join(th, NULL);
+    (void)xtc_inject_detach("davros.kvstore.load");
+    atomic_store(&g_ldone, 1);
+}
+
+/* A server started without its writer (row 3-74): a put into a full
+ * budget is dropped, counted by its cause, and evicts nothing for a
+ * write that never happens. The two files put first (written by
+ * kv_disk_put on this proc, as a second store sharing the directory
+ * would) stay. */
+static void no_writer_driver(void *arg) {
+    (void)arg;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    fill(6, 64);
+    RunState s = state(g_k, g_v);
+    int a[3][64];
+    for (int j = 0; j < 3; j++)
+        for (int i = 0; i < 64; i++) a[j][i] = 12000 + 100 * j + i;
+    KvDisk *d = NULL;
+    TEST_ASSERT(kv_disk_open(&d, g_dir, g_ls.budget, &g_ls.model) == 0, "open");
+    for (int j = 0; d && j < 2; j++) {
+        KvDiskCkpt c = { 0 };
+        c.n_tokens = 64;
+        c.tokens = a[j];
+        c.reason = KV_DISK_COLD;
+        c.kv = (float *)malloc(64 * kv_disk_bytes_per_pos(&g_ls.model));
+        kv_disk_gather(&g_ls.model, &s, 0, 64, c.kv);
+        TEST_ASSERT_EQ(kv_disk_put(d, &c, (int64_t)time(NULL)), 0, "a file on disk");
+        free(c.kv);
+    }
+    kv_disk_close(d);
+    TEST_ASSERT_EQ(files(), 2, "the budget is full");
+    TEST_ASSERT_EQ(kvstore_put_state(&g_ls, key0, &s, a[2], 64, KV_DISK_COLD), 0, "a put");
+    for (int i = 0; i < 200 && atomic_load(&g_ls.put_drops) < 1; i++)
+        (void)xtc_proc_sleep(5LL * 1000000LL);
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.put_drops), 1, "with no writer it is dropped");
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.drops[KV_DROP_WRITER]), 1, "counted as no writer");
+    TEST_ASSERT_EQ(files(), 2, "and nothing was evicted for it");
+    TEST_ASSERT_EQ((long long)atomic_load(&g_ls.inflight), 0LL, "its bytes are released");
+    atomic_store(&g_ldone, 1);
+}
+
 static void test_writer_protocol(void) {
     run_store_app(extend_driver);
     run_store_app(stray_done_driver);
@@ -1204,6 +1273,7 @@ static void test_writer_protocol(void) {
     run_store_app(pending_lookup_driver);
     g_lcap = 8;
     run_store_app(full_mailbox_driver);
+    run_store_app(busy_put_driver);
     g_lcap = 0;
     /* Three 64-position files: kv_disk.c's payload offset is at most 512
      * bytes for 64 positions. */
@@ -1219,6 +1289,10 @@ static void test_writer_protocol(void) {
     g_lbudget = 2 * f64 + f128; run_store_app(extension_once_driver);
     g_lbudget = f64 + f128; run_store_app(extension_kept_driver);
     g_lbudget = 3 * f64; run_store_app(no_evict_for_drop_driver);
+    g_lbudget = 2 * (64 * kv_disk_bytes_per_pos(&m) + 512);
+    g_lno_writer = 1;
+    run_store_app(no_writer_driver);
+    g_lno_writer = 0;
     g_lbudget = 0;
 }
 
@@ -1310,15 +1384,10 @@ static void test_put_pieces(void) {
     ao.no_tuning_check = 1;
     TEST_ASSERT(xtc_app_create(&ao, &g_papp) == XTC_OK, "app");
     kvstore_prepare(&g_ps, xtc_app_registry(g_papp));
-    xtc_child_spec_t kids[3] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
-    kids[0].name = kids[0].reg_name = "kvstore";
-    kids[0].fn = xtc_svr_child_main;
-    kids[0].arg = &g_ps.child;
-    kids[0].policy = XTC_RESTART_TRANSIENT;
-    kids[1].name = kids[1].reg_name = KVSTORE_WRITER;
-    kids[1].fn = kvstore_writer_main;
-    kids[1].arg = &g_ps;
-    kids[1].policy = XTC_RESTART_TRANSIENT;
+    xtc_child_spec_t kids[3];
+    (void)kvstore_child_specs(&g_ps, NULL, kids);
+    const xtc_child_spec_t init = XTC_CHILD_SPEC_INIT;
+    kids[2] = init;
     kids[2].name = "driver";
     kids[2].fn = pieces_driver;
     kids[2].policy = XTC_RESTART_TEMPORARY;

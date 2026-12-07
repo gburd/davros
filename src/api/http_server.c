@@ -1121,6 +1121,11 @@ static void devices_metrics_mirror(ApiContext *ctx) {
         metrics_mirror(&ctx->metrics, MX_KV_DISK_LOAD_SKIPS, NULL,
                        batch_core_kv_disk_skips(ctx->engine.core));
         metrics_mirror(&ctx->metrics, MX_KV_DISK_WRITES, NULL, atomic_load(&ctx->kv_store.puts));
+        for (int c = 0; c < KV_DROP_N; c++) {
+            const char *lv[1] = { kvstore_drop_cause[c] };
+            metrics_mirror(&ctx->metrics, MX_KV_DISK_WRITE_DROPS, lv,
+                           atomic_load(&ctx->kv_store.drops[c]));
+        }
     }
 }
 
@@ -5160,17 +5165,7 @@ static int app_prepare(ApiContext *ctx) {
              * drain reaches them, and they wait there for the engine's
              * shutdown checkpoints. */
             kvstore_prepare(&ctx->kv_store, ctx->engine.reg);
-            kids[n_kids].name = kids[n_kids].reg_name = "kvstore";
-            kids[n_kids].fn = xtc_svr_child_main;
-            kids[n_kids].arg = &ctx->kv_store.child;
-            kids[n_kids].policy = XTC_RESTART_TRANSIENT;
-            kids[n_kids].sched_class = ctx->cls_background;
-            n_kids++;
-            kids[n_kids] = kids[n_kids - 1];
-            kids[n_kids].name = kids[n_kids].reg_name = KVSTORE_WRITER;
-            kids[n_kids].fn = kvstore_writer_main;
-            kids[n_kids].arg = &ctx->kv_store;
-            n_kids++;
+            n_kids += kvstore_child_specs(&ctx->kv_store, ctx->cls_background, &kids[n_kids]);
         }
         if (ctx->tls_rotate) {
             kids[n_kids].name = kids[n_kids].reg_name = "tls-keys";

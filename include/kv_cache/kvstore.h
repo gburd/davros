@@ -37,6 +37,7 @@
 #include "kv_cache/kv_key.h"
 #include "kv_cache/kv_pool.h"
 
+#include <xtc_orc.h>
 #include <xtc_reg.h>
 #include <xtc_svr.h>
 #include <stdatomic.h>
@@ -67,10 +68,12 @@ typedef struct KvStore {
     struct KvAsk   *asks;         /* deferred 'C' replies, sent when n_pending is 0 */
     uint64_t        write_seq;    /* the last pending write's number (never reused) */
     /* Counters for /metrics and /v1/prompt_cache (any thread). put_drops:
-     * checkpoints not written (a full inflight_cap, a failed write, a
-     * dead writer). demote_missed: block-cache sequences evicted before a
-     * demote wrote them (row 3-62; the batch core counts them). */
+     * checkpoints not written, also by cause in drops[] (KV_DROP_*).
+     * demote_missed: block-cache sequences evicted before a demote wrote
+     * them (row 3-62; the batch core counts them). */
     atomic_llong    puts, put_drops, loads, load_tokens, demote_missed;
+    atomic_llong    drops[4];
+    int             no_writer_warned;   /* server proc: warned since the writer went */
     /* Bytes of checkpoints handed over and not yet written (kvstore_reserve). */
     atomic_llong    inflight;
     uint64_t        inflight_cap;   /* KVSTORE_INFLIGHT_CAP; tests may lower it */
@@ -101,6 +104,14 @@ typedef struct KvStore {
     struct KvStoreKeys *keys;
 } KvStore;
 
+/* Why a checkpoint was not written (KvStore.drops, /metrics
+ * davros_kv_disk_write_drops_total{cause}): inflight_cap was full; the
+ * write failed; no writer took it (none started, between incarnations,
+ * or one that died holding it); the server was gone; the server's mailbox
+ * was full. */
+enum { KV_DROP_CAP, KV_DROP_WRITE, KV_DROP_WRITER, KV_DROP_SERVER, KV_DROP_BUSY, KV_DROP_N };
+extern const char *const kvstore_drop_cause[KV_DROP_N];
+
 /* Puts beyond this many bytes waiting for the disk are dropped (each one
  * is a heap copy of the prompt's KV until it is written), except that one
  * put is always taken when none waits. */
@@ -117,16 +128,21 @@ int  kvstore_init(KvStore *k, const char *dir, uint64_t budget_bytes, const KvDi
                   int min_tokens);
 int  kvstore_enabled(const KvStore *k);
 
-/* In the app thread before xtc_app_start; then add two children under a
- * supervisor whose registry is reg, both TRANSIENT:
- *   { .fn = xtc_svr_child_main, .arg = &k->child, .reg_name = "kvstore" }
- *   { .fn = kvstore_writer_main, .arg = k, .reg_name = KVSTORE_WRITER }
+/* In the app thread before xtc_app_start; then add the store's two
+ * children (kvstore_child_specs) under a supervisor whose registry is reg.
  * The writer does the disk writes; the supervisor restarts it like any
  * child, and the puts handed to an incarnation that died are dropped
  * (counted in put_drops). On the drain it stays until the server ends. */
 #define KVSTORE_WRITER "kvstore-writer"
 void kvstore_prepare(KvStore *k, xtc_reg_t *reg);
 void kvstore_writer_main(void *arg);
+
+/* The store's two children for an app whose registry is reg (after
+ * kvstore_prepare): out[0] the server "kvstore", out[1] the writer
+ * KVSTORE_WRITER, both TRANSIENT, sched_class cls (NULL: the default).
+ * Start both: a server without its writer drops every put (KV_DROP_WRITER,
+ * warned once). Returns 2. */
+int kvstore_child_specs(KvStore *k, xtc_exec_class_t cls, xtc_child_spec_t out[2]);
 
 /* Accounts for a put of `bytes` about to be handed to the server: returns
  * 0 when it fits under inflight_cap (or nothing waits), else -1 with

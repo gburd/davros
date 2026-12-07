@@ -234,15 +234,8 @@ static void run_case(int c) {
     ao.no_tuning_check = 1;
     TEST_ASSERT(xtc_app_create(&ao, &g_app) == XTC_OK, "app");
     kvstore_prepare(&g_ks, xtc_app_registry(g_app));
-    xtc_child_spec_t kids[2] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT };
-    kids[0].name = kids[0].reg_name = "kvstore";
-    kids[0].fn = xtc_svr_child_main;
-    kids[0].arg = &g_ks.child;
-    kids[0].policy = XTC_RESTART_TRANSIENT;
-    kids[1].name = kids[1].reg_name = KVSTORE_WRITER;
-    kids[1].fn = kvstore_writer_main;
-    kids[1].arg = &g_ks;
-    kids[1].policy = XTC_RESTART_TRANSIENT;
+    xtc_child_spec_t kids[2];
+    (void)kvstore_child_specs(&g_ks, NULL, kids);
     TEST_ASSERT(xtc_app_start(g_app, kids, 2) == XTC_OK, "start");
     pthread_t th;
     pthread_create(&th, NULL, driver, NULL);

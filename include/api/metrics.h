@@ -35,6 +35,7 @@ typedef enum {
     MX_KV_DISK_LOADS,
     MX_KV_DISK_LOAD_SKIPS,
     MX_KV_DISK_WRITES,
+    MX_KV_DISK_WRITE_DROPS,   /* {cause}: kvstore_drop_cause */
     MX_N
 } MetricsMirror;
 

@@ -666,6 +666,7 @@ PY
 curl -s --max-time 5 "http://127.0.0.1:$PORT/metrics" > "$TMP/ev.metrics"
 demotes=$(awk '/^davros_kv_disk_demotes_total /{print $2}' "$TMP/ev.metrics")
 missed=$(awk '/^davros_kv_disk_demote_missed_total /{print $2}' "$TMP/ev.metrics")
+ncause=$(grep -c '^davros_kv_disk_write_drops_total{cause=' "$TMP/ev.metrics")
 drops=$(disk "$PORT" write_drops)
 missed_pc=$(disk "$PORT" demote_missed)
 stop "$SPID"
@@ -678,6 +679,8 @@ stop "$SPID"
     pass "write_drops 0; demote_missed $missed in /metrics and /v1/prompt_cache" ||
     fail "write_drops '${drops:-}'; demote_missed '${missed:-}' in /metrics," \
         "'${missed_pc:-}' in /v1/prompt_cache"
+[ "${ncause:-0}" = 5 ] && pass "/metrics counts write drops by cause (5 series)" ||
+    fail "davros_kv_disk_write_drops_total: ${ncause:-0} cause series, not 5"
 start "$PORT" "$TMP/ev2.log" --parallel 4 --prompt-cache-mb 8 || exit 1
 short=$(python3 - "$PORT" "$TMP/ev.json" <<'PY'
 import json, sys, urllib.request
