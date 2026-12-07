@@ -73,7 +73,11 @@
  * an older ABI never reads it, so the host switches its part after
  * create (set_attention) as before. */
 #define DV_ABI_PART_ATTENTION 20
-#define DV_BACKEND_ABI DV_ABI_PART_ATTENTION
+/* The ABI that added step_failed (row 5-159): for a module of an older
+ * ABI, a last part's step whose rows want no logits cannot report a
+ * failure (its end returns NULL either way). */
+#define DV_ABI_STEP_STATUS 21
+#define DV_BACKEND_ABI DV_ABI_STEP_STATUS
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -352,8 +356,8 @@ typedef struct DvBackendOps {
     int         (*begin)(DvPart *p, const DvStep *s, int *fence_fd);
     /* After the fence: the step's output, valid until the next begin. The
      * last part: the wanted rows' logits, packed, [n_want][vocab] (NULL when
-     * no row wanted logits). Any other part: [n][dim] hidden states. NULL on
-     * a device error. */
+     * no row wanted logits; step_failed then says whether the step ran). Any
+     * other part: [n][dim] hidden states. NULL on a device error. */
     float      *(*end)(DvPart *p);
 
     /* Attention kernel choice; -1 when the part cannot use kind. */
@@ -472,6 +476,12 @@ typedef struct DvBackendOps {
      * run). ABI DV_ABI_ENC_SCRATCH; NULL where the backend has no
      * encoder. */
     size_t (*enc_scratch_bytes)(const DvEnc *e, int n);
+    /* After end returned NULL for a step of the last part whose rows
+     * wanted no logits (a prompt chunk before its last row): 1 when that
+     * step failed (its submission, or a fence that signalled an error:
+     * i915 cancels a request past its 20 s timeout), 0 when it ran. ABI
+     * DV_ABI_STEP_STATUS; NULL: never asked, such a step counts as run. */
+    int (*step_failed)(DvPart *p);
 } DvBackendOps;
 
 /* 1 when ops' table (a module of an older ABI may have a shorter one)

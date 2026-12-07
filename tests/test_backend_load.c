@@ -176,19 +176,24 @@ static void test_loader(void) {
                     !dv_op_has(a18, enc_scratch_bytes),
                 "an ABI 18 module loads, without enc_scratch_bytes");
     if (!a18) printf("  ABI 18: %s\n", err);
-    /* An ABI 19 module (before DvPartSpec.attention, ABI 20): it loads,
-     * and its parts are asked for head attention at create, which is what
-     * it makes without reading the field; the host switches them after
-     * create. This ABI's module (fakeok) is asked for what the flag says. */
+    /* An ABI 19 module (before DvPartSpec.attention, ABI 20, and step_failed,
+     * ABI 21): its table ends at enc_scratch_bytes, so the op past it reads
+     * as absent and a failed prompt chunk of its parts counts as run
+     * (batch_core's stage_collect). Its parts are asked for head attention
+     * at create, which is what it makes without reading the field; the host
+     * switches them after create. This ABI's module (fakeok) is asked for
+     * what the flag says. */
     err[0] = '\0';
     const DvBackendOps *a19 = dv_backend_load("fakeabi19", err, sizeof(err));
-    TEST_ASSERT(a19 != NULL && a19->abi == 19 &&
-                    dv_spec_attention(a19, DV_ATTN_GQA) == DV_ATTN_HEAD,
-                "an ABI 19 module loads, and its parts take head attention at create");
+    TEST_ASSERT(a19 != NULL && a19->abi == 19 && dv_op_has(a19, enc_scratch_bytes) &&
+                    !dv_op_has(a19, step_failed),
+                "an ABI 19 module loads, with enc_scratch_bytes and without step_failed");
+    TEST_ASSERT(a19 != NULL && dv_spec_attention(a19, DV_ATTN_GQA) == DV_ATTN_HEAD,
+                "an ABI 19 module's parts take head attention at create");
     if (!a19) printf("  ABI 19: %s\n", err);
     TEST_ASSERT(ok && dv_spec_attention(ok, DV_ATTN_GQA) == DV_ATTN_GQA &&
                     dv_spec_attention(ok, DV_ATTN_HEAD) == DV_ATTN_HEAD,
-                "an ABI 20 module's parts take the asked attention at create");
+                "an ABI 21 module's parts take the asked attention at create");
     TEST_ASSERT(ok && dv_op_has(ok, host_ffn_supported), "an ABI 14 table has the MoE split op");
     /* One of that ABI from another build refuses both offers; the reason
      * reported is the build, not "built for backend ABI <min>". */

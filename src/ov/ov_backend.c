@@ -907,6 +907,7 @@ static const DvBackendOps g_ops = {
     NULL,                            /* device_lost: none reported yet */
     NULL, NULL, NULL,                /* no KV by position: a prefill device keeps no KV */
     NULL,                            /* enc_scratch_bytes: no encoder models */
+    NULL,                            /* step_failed: a prefill part's begin fails, never its end */
 };
 
 #if defined(_WIN32)

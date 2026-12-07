@@ -314,6 +314,7 @@ struct VkModel {
     int attn_rows_min;                    /* shortest run for attn_rows.comp (0: never) */
     int pending_nw;                       /* logits rows (last part) or hidden rows of the submitted step */
     int pending_fd;                       /* the step's completion went out (fd or host wait) */
+    int end_failed;                       /* the last end's step failed (vk_model_step_failed) */
     uint32_t cm_bm, cm_bn;                /* p_matmul_cm's tile: input rows x weight rows */
     uint32_t rpw;                         /* weight rows per matvec workgroup */
     uint32_t gen;                         /* this model's number: part of its command-cache keys */
@@ -3552,11 +3553,14 @@ float *vk_model_forward_end_view(VkModel *m) {
     if (!m) return NULL;
     int failed = m->pending_fd && vk_submit_collect(m->vk) != 0;
     m->pending_fd = 0;
+    m->end_failed = failed;
     float *l = m->pending_nw <= 0 || failed ? NULL
              : (float *)vk_buf_map(m->last ? m->logits_host : m->hidden_host);
     m->pending_nw = 0;
     return l;
 }
+
+int vk_model_step_failed(const VkModel *m) { return !m || m->end_failed; }
 
 int vk_model_forward_end(VkModel *m, float *logits) {
     if (!m) return -1;

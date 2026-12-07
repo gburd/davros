@@ -14,6 +14,11 @@
 #     "the device step failed"; the file is gone (the step consumed it);
 #   - the same for a streamed request: an SSE error event, no [DONE];
 #   - a request after them (the device itself is fine): 200 naming Paris;
+#   - with --parallel-batch 8, a failed prompt chunk before the prompt's
+#     last row (no logits to return either way; row 5-159): 500, and the
+#     same prompt again a 200 that reuses nothing from the prefix cache;
+#     in process and under --isolate-engine (the child's reply carries the
+#     step's failure to the parent);
 #   - DAVROS_TEST_VK_LOST_FILE (the same, and the device marked lost, as a
 #     GPU reset leaves it; row 5-132): the request gets a retryable 503,
 #     the log says to restart or use --isolate-engine, and the server exits
@@ -130,6 +135,38 @@ else
     fail "request after the failures: [$(cat "$TMP/after.code")] $(head -c 200 "$TMP/after.out")"
 fi
 stop_server
+
+# A failed prompt chunk before the prompt's last row (row 5-159): with
+# --parallel-batch 8 the prompt takes several steps, and the first wants no
+# logits, so its end has none to return either way. Before the fix the
+# engine took it as run, and the request answered 200 from KV the chunk
+# never wrote (arnold's UHD 630 under i915's 20 s request timeout), and
+# the slot's prefix cache kept those rows for the next request.
+hits() {
+    curl -s -m 10 "http://127.0.0.1:$PORT/metrics" |
+        awk '/^davros_prefix_cache_hits_total/{print $2}'
+}
+for iso in "" --isolate-engine; do
+    how=${iso:-in process}
+    start_server "$TMP/chunk$iso.log" --parallel-batch 8 --parallel 1 $iso
+    fail_case "$TMP/chunk$iso" false 5
+    code=$(cat "$TMP/chunk$iso.code")
+    if [ "$code" = 500 ] && grep -q 'Generation failed on the server' "$TMP/chunk$iso.out"; then
+        pass "a failed prompt chunk ($how): 500 'Generation failed on the server' (not a 200)"
+    else
+        fail "a failed prompt chunk ($how): [$code] $(head -c 200 "$TMP/chunk$iso.out")"
+    fi
+    h0=$(hits)
+    ask "$TMP/chunk-again$iso" false "$LONG, case 5."
+    h1=$(hits)
+    if [ "$(cat "$TMP/chunk-again$iso.code")" = 200 ] && [ "${h1:-0}" = "${h0:-0}" ]; then
+        pass "the same prompt again ($how): 200, nothing of the failed request cached"
+    else
+        c=$(cat "$TMP/chunk-again$iso.code")
+        fail "the same prompt again ($how): [$c], prefix cache hits ${h0:-?} -> ${h1:-?}"
+    fi
+    stop_server
+done
 
 # A lost device (row 5-132): the hook also marks the device lost, as a GPU
 # reset does. In this process nothing can bring it back: the request gets a

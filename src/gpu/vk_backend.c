@@ -108,6 +108,8 @@ static float *vb_end(DvPart *p) { return vk_model_forward_end_view(model(p)); }
 
 static int vb_device_lost(const DvPart *p) { return vk_model_device_lost(model(p)); }
 
+static int vb_step_failed(DvPart *p) { return vk_model_step_failed(model(p)); }
+
 static int vb_set_attention(DvPart *p, DvAttention kind) {
     return vk_model_set_attention(model(p), kind == DV_ATTN_GQA ? VK_ATTN_GQA : VK_ATTN_HEAD);
 }
@@ -168,6 +170,7 @@ static const DvBackendOps g_ops = {
     vb_device_lost,
     vb_kv_io_info, vb_kv_read, vb_kv_write,
     vb_enc_scratch_bytes,
+    vb_step_failed,
 };
 
 #if defined(_WIN32)

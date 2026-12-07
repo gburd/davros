@@ -160,6 +160,11 @@ static int cb_device_lost(const DvPart *dp) {
     return p->tp ? cu_tp_device_lost(p->tp) : cu_model_device_lost(p->m);
 }
 
+static int cb_step_failed(DvPart *dp) {
+    CbPart *p = part(dp);
+    return p->tp ? cu_tp_step_failed(p->tp) : cu_model_step_failed(p->m);
+}
+
 /* One attention kernel, grouped by KV head (K and V read once per group). */
 static int cb_set_attention(DvPart *p, DvAttention kind) {
     (void)p;
@@ -227,6 +232,7 @@ static const DvBackendOps g_ops = {
     cb_device_lost,
     cb_kv_io_info, cb_kv_read, cb_kv_write,
     cb_enc_scratch_bytes,
+    cb_step_failed,
 };
 
 #if defined(_WIN32)

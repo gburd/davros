@@ -507,8 +507,11 @@ static int child_step(IsoChild *c, const IsoHdr *req, int64_t *out_rows) {
     }
     if (!o) {
         *out_rows = 0;
-        /* the last part returns NULL when no row wants logits */
-        return rows > 0 ? child_step_failed(c, h) : 0;
+        /* the last part returns NULL when no row wants logits; step_failed
+         * says whether such a step ran (the reply's rc carries it) */
+        int failed = rows > 0 ||
+                     (dv_op_has(c->ops, step_failed) && c->ops->step_failed(c->part[h]));
+        return failed ? child_step_failed(c, h) : 0;
     }
     size_t per_row = (size_t)(last ? c->model.cfg.vocab_size : c->model.cfg.dim);
     memcpy(s->out, o, (size_t)rows * per_row * sizeof(float));
@@ -790,6 +793,7 @@ struct DvPart {
     atomic_uint  step_dead;      /* the seq of a step the child died with out; 0: none */
     int64_t      step_t0;        /* when it was sent (busy time) */
     int          want_rows;      /* the rows its reply must carry */
+    int          end_failed;     /* the last px_end's step failed (px_step_failed) */
 };
 
 /* A reply as the relay hands it over: the frame and its length. */
@@ -1635,6 +1639,7 @@ static IsoReply *part_take_reply(DvPart *p, unsigned seq) {
  * fired; up to --step-timeout plus slack for a caller that did not wait,
  * or a fence waiter that gave up), then checks it as a step's reply. */
 static float *px_end(DvPart *p) {
+    p->end_failed = 1;   /* until a well-formed reply says the step ran */
     const unsigned seq = atomic_load(&p->step_seq);
     if (!seq) return NULL;   /* no step in flight (a failed begin) */
     IsoReply *r = part_take_reply(p, seq);
@@ -1669,6 +1674,7 @@ static float *px_end(DvPart *p) {
         return NULL;
     }
     p->out_rows = p->want_rows;
+    p->end_failed = 0;
     /* A device process's first step is its slowest (a GPU's first dispatch
      * builds its pipelines): logged, to size --step-timeout against it.
      * Timed from when the step reached the process. */
@@ -1778,6 +1784,10 @@ void dv_isolate_stats(int *restarts, int *down) {
     *down = atomic_load(&g_iso.down);
 }
 
+/* After px_end: whether that step failed, which a NULL end of a step
+ * without logits rows cannot show (the child's reply rc carries it). */
+static int px_step_failed(DvPart *p) { return p->end_failed; }
+
 static const DvBackendOps g_px_ops = {
     sizeof(DvBackendOps), DV_BACKEND_ABI, NULL,
     px_list, px_open, px_close, px_device_name, px_device_memory,
@@ -1791,6 +1801,7 @@ static const DvBackendOps g_px_ops = {
     NULL,   /* device_lost: the child ends on a lost device and is started again */
     NULL, NULL, NULL,   /* no KV by position: disk checkpoints stay off with the isolated GPU */
     NULL,   /* enc_scratch_bytes: no encoder across it either */
+    px_step_failed,
 };
 
 const DvBackendOps *dv_isolate_start(const char *name, const DvIsolateModel *m, char *err,

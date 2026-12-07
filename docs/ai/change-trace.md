@@ -4,6 +4,28 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-06: a last part's failed step without logits fails its request (wip/w8-vk8-stepfail, row 5-159)
+
+- What: DvBackendOps.step_failed (ABI 21, DV_ABI_STEP_STATUS), asked by batch_core's
+  stage_collect when the last part's end returns NULL for a step whose rows want no logits;
+  1 fails the step as a NULL with wanted rows does (500, device_lost asked). Vulkan and CUDA
+  record their collect's result at end; isolate's child replies rc -1 for such a step and the
+  parent keeps the reply's verdict; the CPU fails at begin and has no op. test_engine
+  chunk_fail_test, test_backend_load's ABI 19 fake, e2e_gpu_step_fail's chunk case (in process
+  and under --isolate-engine). The OpenVINO module's table gets the NULL slot.
+- Why: end returns NULL both for a step without logits rows and for a failed step, and the host
+  counted NULL as an error only when a row wanted logits. A long prompt's earlier chunks want
+  none, so a chunk i915 cancelled past its 20 s request timeout (arnold's UHD 630 under load,
+  r143-arn.log: 5 of 6 rounds) was taken as run; the request answered 200 with text from KV the
+  chunk never wrote, and the slot's prefix record and the disk checkpoint kept its positions.
+  A failed step's rows now end their session before gen_session_consume, so neither cache sees
+  them. A module of ABI 20 or older has no op and keeps the old behaviour.
+- Affected: include/backend/backend.h, src/engine/batch_core.c, src/gpu/vk_model.c,
+  src/gpu/vk_backend.c, src/cuda/cu_model.c, src/cuda/cu_backend.c, src/backend/cpu_backend.c,
+  src/backend/isolate.c, src/ov/ov_backend.c, include/gpu/vk_model.h, include/cuda/cu_model.h,
+  tests/test_engine.c, tests/test_backend_load.c, tests/modules/backend_fake_module.c,
+  tests/e2e_gpu_step_fail.sh.
+
 ### 2026-12-07: the shortest prompt run on Vulkan attn_rows, by device (wip/w8-vk8-arows, row 5-160)
 
 - What: vk_dev_tune() reads a table keyed on the exact PCI vendor and device IDs; attn_rows_min

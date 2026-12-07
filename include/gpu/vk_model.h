@@ -156,6 +156,10 @@ int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, cons
  * vk_model_forward_begin. A part that does not end the model: its hidden
  * states, [n][dim]. */
 float *vk_model_forward_end_view(VkModel *m);
+/* After vk_model_forward_end_view: 1 when that step failed (its collect
+ * read an error), which a NULL view of a step without logits rows cannot
+ * show (DvBackendOps.step_failed). */
+int vk_model_step_failed(const VkModel *m);
 
 /* The most rows (rows .. max_rows) a step may have and still run every
  * kernel a step of `rows` rows runs (DvBackendOps.same_kernel_rows). Each

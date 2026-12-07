@@ -147,6 +147,9 @@ size_t cu_model_fixed_bytes(const Config *cfg, const TransformerWeights *w, cons
  * a device error. */
 int cu_model_begin(CuModel *m, const DvStep *s, int *fence_fd);
 float *cu_model_end(CuModel *m);
+/* After cu_model_end: 1 when that step failed, which a NULL end of a step
+ * without logits rows cannot show (DvBackendOps.step_failed). */
+int cu_model_step_failed(const CuModel *m);
 /* After a failed step: 1 when m's device (any rank's, for a group) holds a
  * sticky error, which leaves its context unusable for the process
  * (cudaErrorIllegalAddress, cudaErrorLaunchFailure, ...): the error is
@@ -194,9 +197,10 @@ int cu_tp_same_kernel_rows(CuTp *g, int rows);
 void cu_tp_free(CuTp *g);
 /* cu_model_device_lost for a group: any rank's device. */
 int cu_tp_device_lost(CuTp *g);
-/* As cu_model_begin / cu_model_end / cu_model_forward for the group. */
+/* As cu_model_begin / cu_model_end / cu_model_step_failed / cu_model_forward for the group. */
 int cu_tp_begin(CuTp *g, const DvStep *s, int *fence_fd);
 float *cu_tp_end(CuTp *g);
+int cu_tp_step_failed(const CuTp *g);
 int cu_tp_forward(CuTp *g, const DvStep *s, float *out);
 int cu_tp_ranks(const CuTp *g);
 /* Rank r's model (tests, the memory line), and its device bytes. */

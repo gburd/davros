@@ -845,6 +845,67 @@ static void reset_in_flight_test(DvPart *part[2], PrefixCache *pc) {
     prefix_cache_free(pc);
 }
 
+/* A last part's failed prompt chunk (row 5-159, 2026-12-06): a step
+ * whose rows want no logits ends NULL whether it ran or not, and only
+ * step_failed tells them apart. On arnold's UHD 630 i915 cancelled such a
+ * chunk past its 20 s request timeout and the server answered 200 with
+ * text from KV the chunk never wrote. A prompt longer than the step's 8
+ * rows, the last part's first end failing: the job must end in error, and
+ * the same prompt again must reuse none of it from the prefix cache. */
+static DvBackendOps g_chunk_ops;
+static atomic_int g_chunk_ends, g_chunk_fail;
+
+static float *chunk_end(DvPart *p) {
+    float *o = dv_backend_cpu()->end(p);
+    int k = atomic_fetch_add(&g_chunk_ends, 1) + 1;
+    atomic_store(&g_chunk_fail, k == 1);
+    return k == 1 ? NULL : o;
+}
+
+static int chunk_step_failed(DvPart *p) {
+    (void)p;
+    return atomic_load(&g_chunk_fail);
+}
+
+static void chunk_fail_test(DvPart *part[2], PrefixCache *pc) {
+    g_chunk_ops = *dv_backend_cpu();
+    g_chunk_ops.end = chunk_end;
+    g_chunk_ops.step_failed = chunk_step_failed;
+    const DvBackendOps *ops[2] = { dv_backend_cpu(), &g_chunk_ops };
+    static const int device[2] = { 0, 1 };
+    prefix_cache_init(pc, M.state->max_seq_len);
+    BatchCoreOptions o;
+    memset(&o, 0, sizeof(o));
+    o.n_slots = 1; o.max_batch_rows = 8; o.ops = ops; o.part = part; o.n_parts = 2;
+    o.device = device; o.groups = 1;
+    BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, pc, NULL, &M.moe_config, &T,
+                                      TP, &o);
+    TEST_ASSERT(bc != NULL, "failed chunk: a two-part core of 8-row steps");
+    if (!bc) { prefix_cache_free(pc); return; }
+    static BatchCoreJob job[2];
+    static GenerationParams gp[2];
+    static GenerationStats st[2];
+    static atomic_int ab[2];
+    atomic_store(&g_chunk_ends, 0);
+    for (int i = 0; i < 2; i++) {
+        core_job(&job[i], &gp[i], &ab[i], 3);   /* PROMPTS[3]: more than 8 tokens */
+        memset(&st[i], 0, sizeof(st[i]));
+        gp[i].stats = &st[i];
+        job[i].use_cache = 1;
+        batch_core_add(bc, &job[i]);
+        (void)drive(bc, -1, 400);
+        TEST_ASSERT(batch_core_take_done(bc) == &job[i], "failed chunk: the job finished");
+    }
+    TEST_ASSERT(st[0].prompt_tokens > 8, "failed chunk: the prompt takes more than one step");
+    TEST_ASSERT(st[0].finish_reason == GEN_FINISH_ERROR && job[0].out_pieces == 0,
+                "failed chunk: the job ends in error, with no text");
+    TEST_ASSERT(st[1].finish_reason != GEN_FINISH_ERROR && st[1].cached_tokens == 0,
+                "failed chunk: the same prompt again reuses none of it from the prefix cache");
+    for (int i = 0; i < 2; i++) free(job[i].out);
+    batch_core_destroy(bc);
+    prefix_cache_free(pc);
+}
+
 /* Pipeline groups rebalanced at a boundary (review F8, 2026-11-17).
  * start_job puts each job in the smaller group and it stayed there. Two
  * cases on the two-part pipeline, driven as the engine does:
@@ -1011,6 +1072,7 @@ static void pipeline_phase(PrefixCache *pc) {
         }
     TEST_ASSERT(same_text, "pipeline: greedy text == one group's, every request");
     if (part[0] && part[1]) reset_in_flight_test(part, pc);
+    if (part[0] && part[1]) chunk_fail_test(part, pc);
     if (part[0] && part[1]) rebalance_test(part, pc);
     for (int i = 1; i >= 0; i--) {
         if (part[i]) cpu->part_free(part[i]);

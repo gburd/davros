@@ -1576,7 +1576,13 @@ static void stage_collect(BatchCore *bc, int gi) {
     if (last) {
         int any_want = 0;
         for (int r = 0; r < gr->rows; r++) any_want |= gr->row_want[r];
-        TernaryError err = any_want && !out ? TN_ERR_UNSUPPORTED : TN_OK;
+        /* Without wanted rows end returns NULL whether the step ran or not:
+         * a module of ABI DV_ABI_STEP_STATUS says which, an older one
+         * cannot (its failed prompt chunk counts as run). */
+        const DvBackendOps *ops = bc->opt.ops[p];
+        int failed = !out && (any_want || (dv_op_has(ops, step_failed) &&
+                                           ops->step_failed(bc->opt.part[p])));
+        TernaryError err = failed ? TN_ERR_UNSUPPORTED : TN_OK;
         if (err != TN_OK) {
             DLOG_ERROR("[parallel] the device step failed");
             note_device_lost(bc, p);

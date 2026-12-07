@@ -40,8 +40,9 @@
  *   abi18: an ABI 18 module (DvHostFfn's three, before enc_scratch_bytes):
  *         the same table as 17's; the host must load it without
  *         enc_scratch_bytes, which --placement auto then skips.
- *   abi19: an ABI 19 module (enc_scratch_bytes, before DvPartSpec.attention):
- *         a full-length table (ABI 20 added no op); the host must load it,
+ *   abi19: an ABI 19 module (enc_scratch_bytes, before DvPartSpec.attention
+ *         and step_failed): a table that ends at enc_scratch_bytes; the
+ *         host must load it with enc_scratch_bytes and without step_failed,
  *         and give its parts head attention at create (dv_spec_attention).
  * The ok module's table is this ABI's.
  * The size, id and ok modules check the host the way a real module does
@@ -211,7 +212,21 @@ static const DvBackendOps g_ops = {
     .enc_scratch_bytes = past_enc_scratch
 };
 #elif FAKE_KIND == FAKE_abi19
-static const DvBackendOps g_ops = { .size = sizeof(DvBackendOps), .abi = 19, .name = "fakeabi19" };
+static size_t a19_enc_scratch(const DvEnc *e, int n) {
+    (void)e;
+    (void)n;
+    return 1;
+}
+static int past_step_failed(DvPart *p) {
+    (void)p;
+    return 1;
+}
+/* step_failed sits past the table's size: the host must not see it. */
+static const DvBackendOps g_ops = {
+    .size = (uint32_t)(offsetof(DvBackendOps, enc_scratch_bytes) + sizeof(void (*)(void))),
+    .abi = 19, .name = "fakeabi19", .enc_scratch_bytes = a19_enc_scratch,
+    .step_failed = past_step_failed
+};
 #else
 static const char *ok_host_ffn(const DvDevice *d, const Config *c, const TransformerWeights *w,
                                const MoEConfig *mc) {

@@ -508,6 +508,7 @@ struct CuModel {
     unsigned long long graph_replays, graph_captures;
     unsigned long long run_blocks;   /* run blocks sent to cu_attention_rows since create */
     int pending, pending_n;   /* a step in flight; its output rows */
+    int end_failed;           /* the last end's step failed (cu_model_step_failed) */
     const DvHostFfn *host;    /* the MoE split: layers whose FFN the host runs (NULL: none) */
     float *hx_h;              /* pinned: a host layer's rows, read back and written again */
     int failed;               /* a launch failed while queueing the step */
@@ -2499,9 +2500,12 @@ int cu_model_device_lost(CuModel *m) { return m ? dev_lost(m->dev) : 0; }
 float *cu_model_end(CuModel *m) {
     if (!m || !m->pending) return NULL;
     m->pending = 0;
-    if (collect(m->dev) != 0) return NULL;
+    m->end_failed = collect(m->dev) != 0;
+    if (m->end_failed) return NULL;
     return m->pending_n > 0 ? m->out_h : NULL;
 }
+
+int cu_model_step_failed(const CuModel *m) { return !m || m->end_failed; }
 
 /* ── Tensor-parallel groups (2026-11-30, ROADMAP 5.6) ─────────────────── */
 
@@ -2851,6 +2855,7 @@ int cu_tp_device_lost(CuTp *g) {
 float *cu_tp_end(CuTp *g) {
     CuModel *m0 = g ? g->rank[0] : NULL;
     if (!m0 || !m0->pending) return NULL;
+    m0->end_failed = 1;   /* until the step is known to have run */
     if (g->nccl && tp_nccl_stalled(g)) {
         for (int r = 0; r < g->n; r++) g->rank[r]->pending = 0;
         tp_drop_nccl(g);
@@ -2883,8 +2888,11 @@ float *cu_tp_end(CuTp *g) {
         tp_reset(g);
         return NULL;
     }
+    m0->end_failed = 0;
     return m0->pending_n > 0 ? m0->out_h : NULL;
 }
+
+int cu_tp_step_failed(const CuTp *g) { return !g || cu_model_step_failed(g->rank[0]); }
 
 void cu_tp_test_fault(CuTp *g, int rank, double budget_s) {
     if (!g) return;
