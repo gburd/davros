@@ -963,6 +963,24 @@ $(DST_BUILD)/engine_bug%: tests/dst/engine.c $(DST_XTC_SRCS) $(XTC_SIM_LIB) FORC
 	    $(foreach src,tests/dst/engine.c $(DST_XTC_SRCS),$@.o.d/$(subst /,_,$(src)).o) $(DST_OBJS) \
 	    $$($(XTC_SIM_PC) --libs xtc-sim) -pthread -lm $(LDL) $(SAN)
 
+# The disk store's server and writer (src/kv_cache/kvstore.c, kv_disk.c
+# and file_io.c, compiled again against the sim libxtc) beside seeded
+# clients, writer and server kills (tests/dst/kvstore.c, row 2-33). Bugs 16-21
+# are the store's (DAVROS_DST_INJECT_BUG in kvstore.c and kv_disk.c). The
+# engine's sources (DST_XTC_SRCS) link in only to resolve DST_OBJS.
+DST_KV_SRCS := src/kv_cache/kvstore.c src/kv_cache/kv_disk.c src/runtime/file_io.c $(DST_XTC_SRCS)
+DST_KV_OBJS := $(filter-out $(patsubst src/%.c,build/%.o,$(DST_KV_SRCS)),$(DST_OBJS))
+$(DST_BUILD)/kvstore_bug%: tests/dst/kvstore.c $(DST_KV_SRCS) $(XTC_SIM_LIB) FORCE_DST_OBJS
+	@mkdir -p $@.o.d
+	for src in tests/dst/kvstore.c $(DST_KV_SRCS); do \
+	    $(CC) $(DST_CFLAGS) $(DST_XTC_CFLAGS) \
+	        $(if $(filter-out 0,$*),-DDAVROS_DST_INJECT_BUG=$*) \
+	        -c -o $@.o.d/$$(echo $$src | tr / _).o $$src || exit 1; \
+	done
+	$(CXX) $(filter-out -std=% -Wpedantic,$(DST_CFLAGS)) -o $@ \
+	    $(foreach src,tests/dst/kvstore.c $(DST_KV_SRCS),$@.o.d/$(subst /,_,$(src)).o) \
+	    $(DST_KV_OBJS) $$($(XTC_SIM_PC) --libs xtc-sim) -pthread -lm $(LDL) $(SAN)
+
 .PHONY: FORCE_DST_OBJS check-dst check-dst-bugs check-eval
 FORCE_DST_OBJS:
 	@$(MAKE) --no-print-directory test-objs >/dev/null
@@ -971,8 +989,9 @@ test-objs:
 	$(call ensure_variant,debug)
 	$(MAKE) CFLAGS="$(CFLAGS_DEBUG)" CXXFLAGS="$(CXXFLAGS_DEBUG)" $(LIB_OBJS)
 
-check-dst: $(DST_BUILD)/engine_bug0
+check-dst: $(DST_BUILD)/engine_bug0 $(DST_BUILD)/kvstore_bug0
 	$(DST_BUILD)/engine_bug0 $(DST_SEEDS)
+	DST_KV_DIR=$(DST_BUILD)/kvstore-dir $(DST_BUILD)/kvstore_bug0 $(DST_SEEDS)
 
 # `make check-eval [EVAL="tests/eval/x.json ..."]` (ROADMAP 1.8): the
 # release binary against llama.cpp's top-logprob vectors for every fixture
@@ -981,6 +1000,11 @@ check-eval: release
 	bash tests/check_eval.sh $(EVAL)
 
 DST_BUGS := 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+# The disk store's (tests/dst/kvstore.c): 16 a 'D' taken from any sender, 17 the writer's
+# DOWN keeps its writes pending, 18 a failed write counted as a put, 19 a load skips the
+# chunk hashes (caught in the torn/corrupt I/O runs), 20 a put ignores the budget, 21
+# kvstore_put_abort keeps its bytes.
+DST_KV_BUGS := 16 17 18 19 20 21
 check-dst-bugs: $(XTC_SIM_LIB)
 	@for b in $(DST_BUGS); do \
 	    $(MAKE) --no-print-directory $(DST_BUILD)/engine_bug$$b >/dev/null || exit 1; \
@@ -988,6 +1012,13 @@ check-dst-bugs: $(XTC_SIM_LIB)
 	    if DST_SHAPE=$$shape $(DST_BUILD)/engine_bug$$b $(DST_SEEDS) > $(DST_BUILD)/bug$$b.log 2>&1; then \
 	        echo "planted bug $$b: NOT caught in $(DST_SEEDS) seeds"; exit 1; \
 	    else echo "planted bug $$b: caught -- $$(grep -m1 FAIL $(DST_BUILD)/bug$$b.log)"; fi; \
+	done
+	@for b in $(DST_KV_BUGS); do \
+	    $(MAKE) --no-print-directory $(DST_BUILD)/kvstore_bug$$b >/dev/null || exit 1; \
+	    if DST_KV_DIR=$(DST_BUILD)/kvstore-dir $(DST_BUILD)/kvstore_bug$$b $(DST_SEEDS) \
+	            > $(DST_BUILD)/kvbug$$b.log 2>&1; then \
+	        echo "planted bug $$b: NOT caught in $(DST_SEEDS) seeds"; exit 1; \
+	    else echo "planted bug $$b: caught -- $$(grep -m1 -E '^FAIL|^SUMMARY' $(DST_BUILD)/kvbug$$b.log)"; fi; \
 	done
 
 TSAN_TESTS = audit_threadpool_stress test_model_registry test_lora_registry test_threading test_moe_experts test_api_server test_q4k_x8_matmul test_q2_0_matmul test_forward test_forward_reentrant test_tensor_rpc test_update_check test_batch_core_preempt test_metrics test_rt_stats test_log

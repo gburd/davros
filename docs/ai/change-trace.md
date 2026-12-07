@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-08: the disk store's server and writer under deterministic simulation (wip/w9-xtc, row 2-33)
+
+- What: tests/dst/kvstore.c runs the real kvstore.c server and writer (TRANSIENT app children)
+  over the real kv_disk.c under the sim libxtc, with seeded clients (whole, pieced, aborted and
+  shutdown puts; lookups), a slow disk, I/O faults, torn/corrupt I/O and on-disk payload flips,
+  writer kills, server kills and forged 'D's. Invariants S1-S6 (no write counted twice,
+  reservations released, loads only whole checkpoints of their tokens, a dead writer's writes
+  dropped and counted, the budget at quiescence and while writes are pending, the index matches
+  the directory) and a sampled replay. Planted bugs 16-21 in kvstore.c and kv_disk.c join
+  `make check-dst-bugs`; `make check-dst` runs kvstore_bug0. `KvDiskStats.replaced` (the bytes of
+  entries a pending write replaces) serves S5.
+- Out of the gate, named and counted: a server death with a 'P' or 'D' queued (the server dies
+  only from its own lookup handler, mailboxes empty; libxtc report 42, row 3-83); S5/S6 after a
+  server died with a write pending (row 3-81; `DST_KV_STRICT=1` checks them); libxtc's buggify
+  (report 41; `DST_KV_BUGGIFY=1`).
+- Affected: tests/dst/kvstore.c (new), Makefile, src/kv_cache/kvstore.c, kv_disk.c,
+  include/kv_cache/kv_disk.h.
+
 ### 2026-12-07: a killed writer frees a dead server's write (wip/w9-xtc, row 3-82)
 
 - What: kvstore.c's `write_one` frees a write whose server has died (its `'D'` cast fails

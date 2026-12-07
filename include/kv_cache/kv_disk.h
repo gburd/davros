@@ -100,6 +100,7 @@ typedef struct KvDisk KvDisk;
 typedef struct {
     int       entries;     /* checkpoints of this model */
     uint64_t  bytes;       /* every file in the directory but this store's writes in flight */
+    uint64_t  replaced;    /* of them, the entries a pending write replaces when it lands */
     long long writes, hits, misses, evictions, corrupt;
 } KvDiskStats;
 

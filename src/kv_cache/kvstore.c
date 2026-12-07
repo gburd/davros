@@ -15,6 +15,20 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Planted bugs for the store's deterministic-simulation test
+ * (tests/dst/kvstore.c, `make check-dst-bugs`): a build with
+ * -DDAVROS_DST_INJECT_BUG=n turns on bug n, which the sweep must catch.
+ * In every other build each test below is the constant 0. */
+#if defined(DAVROS_DST_INJECT_BUG)
+#  define DAVROS_DST_BUG(n) ((DAVROS_DST_INJECT_BUG) == (n))
+#else
+#  define DAVROS_DST_BUG(n) 0
+#endif
+#define DST_BUG_STRAY_DONE      16   /* done_cast takes a 'D' from any sender (S1) */
+#define DST_BUG_DOWN_KEEPS      17   /* the writer's DOWN leaves its writes pending (S4) */
+#define DST_BUG_FAILED_IS_PUT   18   /* a failed write counts as a put (S1) */
+#define DST_BUG_ABORT_LEAKS     21   /* kvstore_put_abort keeps the bytes (S2) */
+
 /* Requests (the first byte):
  *   'P' cast: KvDiskCkpt * (the server owns it), written when it adds
  *       enough to what the store holds (worth_writing)
@@ -423,8 +437,9 @@ static void server_release(KvStore *k, uint64_t bytes) {
 
 static void pending_end(KvStore *k, KvPending *p, int ok, int cause) {
     if (k->disk) kv_disk_put_finish(k->disk, &p->w, p->c, ok, now_s());
-    atomic_fetch_add(ok ? &k->puts : &k->put_drops, 1);
-    if (!ok) atomic_fetch_add(&k->drops[cause], 1);
+    const int put = ok || DAVROS_DST_BUG(DST_BUG_FAILED_IS_PUT);
+    atomic_fetch_add(put ? &k->puts : &k->put_drops, 1);
+    if (!put) atomic_fetch_add(&k->drops[cause], 1);
     server_release(k, (uint64_t)p->c->n_tokens * kv_disk_bytes_per_pos(&k->model));
     ckpt_done(k, p->c);
     free(p);
@@ -502,7 +517,7 @@ static void put_cast(KvStore *k, KvDiskCkpt *c, KvKey key) {
  * is a no-op and never frees a record the writer may still read; and one
  * from a writer the server no longer monitors is ignored. */
 static void done_cast(KvStore *k, const KvDoneMsg *d) {
-    if (!xtc_pid_eq(d->from, k->writer)) return;
+    if (!xtc_pid_eq(d->from, k->writer) && !DAVROS_DST_BUG(DST_BUG_STRAY_DONE)) return;
     for (KvPending **l = &k->pending; *l; l = &(*l)->next)
         if ((*l)->seq == d->seq) {
             KvPending *p = *l;
@@ -606,7 +621,7 @@ static int on_info(void *state, const void *msg, size_t sz) {
                   k->n_pending);
         k->writer = XTC_PID_NONE;
         k->writer_ref = 0;
-        while (k->pending) {
+        while (k->pending && !DAVROS_DST_BUG(DST_BUG_DOWN_KEEPS)) {
             KvPending *p = k->pending;
             k->pending = p->next;
             pending_end(k, p, 0, KV_DROP_WRITER);
@@ -796,7 +811,8 @@ int kvstore_put_end(KvStore *k, KvDiskCkpt *c, KvKey key) {
 }
 
 void kvstore_put_abort(KvStore *k, KvDiskCkpt *c) {
-    kvstore_release(k, (uint64_t)c->n_tokens * kv_disk_bytes_per_pos(&k->model));
+    if (!DAVROS_DST_BUG(DST_BUG_ABORT_LEAKS))
+        kvstore_release(k, (uint64_t)c->n_tokens * kv_disk_bytes_per_pos(&k->model));
     ckpt_done(k, c);
 }
 

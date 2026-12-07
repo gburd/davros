@@ -17,6 +17,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Planted bugs for the store's deterministic-simulation test
+ * (tests/dst/kvstore.c, `make check-dst-bugs`): a build with
+ * -DDAVROS_DST_INJECT_BUG=n turns on bug n, which the sweep must catch.
+ * In every other build each test below is the constant 0. */
+#if defined(DAVROS_DST_INJECT_BUG)
+#  define DAVROS_DST_BUG(n) ((DAVROS_DST_INJECT_BUG) == (n))
+#else
+#  define DAVROS_DST_BUG(n) 0
+#endif
+#define DST_BUG_OVER_BUDGET     20   /* a put ignores the budget, at prepare and finish (S5) */
+#define DST_BUG_NO_CHUNK_CHECK  19   /* kv_disk_load skips the chunk hashes (S3) */
+
 #if TN_WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -572,7 +584,7 @@ static int make_room(KvDisk *d, const KvDiskCkpt *c, uint64_t bytes, int64_t now
      * is other stores' temp files): evict none, as an eviction cannot be
      * undone. */
     if (d->tmp_bytes + need > d->budget) return -1;
-    while (total_bytes(d) - replaced + need > d->budget) {
+    while (total_bytes(d) - replaced + need > d->budget && !DAVROS_DST_BUG(DST_BUG_OVER_BUDGET)) {
         int v = eviction_victim(d, now_s, NULL, c);
         if (v < 0) return -1;
         remove_at(d, v);
@@ -704,7 +716,7 @@ void kv_disk_put_finish(KvDisk *d, const KvDiskWrite *w, const KvDiskCkpt *c, in
         if (strcmp(d->e[i].name, w->name) != 0 && extends_entry(d, &d->e[i], c)) remove_at(d, i);
         else i++;
     }
-    while (total_bytes(d) > d->budget) {
+    while (total_bytes(d) > d->budget && !DAVROS_DST_BUG(DST_BUG_OVER_BUDGET)) {
         int v = eviction_victim(d, now_s, ok ? w->name : NULL, NULL);
         if (v < 0) break;
         remove_at(d, v);
@@ -772,7 +784,8 @@ int kv_disk_load(KvDisk *d, int id, int n, void **kv, int64_t now_s) {
     for (int k = 0; ok && k < n_chunks(upto); k++) {
         int p0 = k * KV_DISK_CHUNK, p1 = p0 + KV_DISK_CHUNK < upto ? p0 + KV_DISK_CHUNK : upto;
         ok = hash_fin(hash_bytes(HASH_SEED, (const char *)buf + (size_t)p0 * bpp,
-                                 (size_t)(p1 - p0) * bpp)) == e->chunks[k];
+                                 (size_t)(p1 - p0) * bpp)) == e->chunks[k] ||
+             DAVROS_DST_BUG(DST_BUG_NO_CHUNK_CHECK);
     }
     if (ok) record_hit(d, e, fd, now_s);
     (void)xtc_fs_close(fd);
@@ -803,7 +816,10 @@ void kv_disk_stats(const KvDisk *d, KvDiskStats *st) {
     if (!d) return;
     *st = d->st;
     st->entries = 0;
-    for (int i = 0; i < d->n; i++) if (d->e[i].model_key == d->m.key) st->entries++;
+    for (int i = 0; i < d->n; i++) {
+        if (d->e[i].model_key == d->m.key) st->entries++;
+        if (replaced_soon(d, &d->e[i], NULL)) st->replaced += d->e[i].bytes;
+    }
     st->bytes = total_bytes(d);
 }
 
