@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: the checkpoint writer waits out a full server mailbox (wip/w8-kvstore-rows, ROADMAP 3.9, row 3-73)
+
+- What: `write_one` retries its 'D' cast every 1 ms while it returns `XTC_E_AGAIN`, still
+  masked; any other failure still ends the writer.
+- Why: review w8-batch2-5 F7 (traced in code): a full server mailbox (4096 messages by default)
+  made the writer exit, its DOWN turned the write just renamed into place into a drop, and each
+  restart spent the app's budget (5 a minute). Reproduced in test_kv_disk before the fix: the
+  writer exited with -5 (`XTC_E_AGAIN`), 1 write dropped.
+- Test: test_kv_disk `full_mailbox_driver` (an 8-message server mailbox filled while the server
+  sits in a 500 ms lookup and a write finishes: written 1, dropped 0, writer restarts 0); fails
+  before (written 0, dropped 1, restarted 1).
+- Why a retry and not `xtc_send_wait`: a raw send arrives in the server's `on_info`, not
+  `on_cast`, so the 'D' would need a second handler; the server drains one message at a time
+  and never waits on the writer, so room comes.
+
 ### 2026-12-07: a lookup's held counts pending writes (wip/w8-kvstore-rows, ROADMAP 3.9, row 3-72)
 
 - What: the server's 'L' reply sets `held` from `held_now` (the index and the pending writes),

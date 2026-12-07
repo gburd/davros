@@ -293,14 +293,21 @@ static int pending_held(const KvStore *k, uint64_t kv_key, const int *tokens, in
  * write went. Masked from the write through that word, so a kill waits
  * for both and the server's count is the disk's. A write whose server
  * has died is the writer's to free: a killed server runs no terminate,
- * and its successor starts with no pending list. Any other failure to
- * tell the server ends the writer, whose DOWN makes the server drop what
- * it handed over, and the supervisor restarts it. */
+ * and its successor starts with no pending list. A full server mailbox
+ * (XTC_E_AGAIN: a burst of puts and lookups) is waited out: the server
+ * drains it one message at a time and never waits on the writer, so room
+ * comes (row 3-73). Any other failure to tell the server ends the writer,
+ * whose DOWN makes the server drop what it handed over, and the
+ * supervisor restarts it. */
 static void write_one(const KvWriteMsg *w) {
     (void)xtc_mask_enter();
     XTC_INJECTION_POINT("davros.kvstore.write");   /* tests: a slow disk */
     KvDoneMsg d = { 'D', w->p->seq, kv_disk_write(&w->p->w, w->p->c, now_s()) == 0, xtc_self() };
-    const int rc = xtc_svr_cast(w->from, &d, sizeof(d));
+    int rc = xtc_svr_cast(w->from, &d, sizeof(d));
+    while (rc == XTC_E_AGAIN) {
+        (void)xtc_proc_sleep(1000000LL);
+        rc = xtc_svr_cast(w->from, &d, sizeof(d));
+    }
     (void)xtc_mask_leave();
     if (rc == XTC_E_INVAL) {   /* the server is dead */
         ckpt_free(w->p->c);

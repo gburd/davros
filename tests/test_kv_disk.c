@@ -744,6 +744,7 @@ static KvStore g_ls;
 static xtc_app_t *g_lapp;
 static atomic_int g_ldone;
 static uint64_t g_lbudget;   /* run_store_app's --kv-disk-mb; 0: 1 MiB */
+static size_t g_lcap;        /* run_store_app's server mailbox cap; 0: libxtc's default */
 static double g_lookup_ms;
 
 static void slow_write(const char *name, void *ud) {   /* a slow disk: 300 ms a write */
@@ -806,6 +807,7 @@ static void run_store_app(xtc_proc_fn driver) {
     kids[0].fn = xtc_svr_child_main;
     kids[0].arg = &g_ls.child;
     kids[0].policy = XTC_RESTART_TRANSIENT;
+    kids[0].mailbox_cap = g_lcap;
     kids[1].name = kids[1].reg_name = KVSTORE_WRITER;
     kids[1].fn = kvstore_writer_main;
     kids[1].arg = &g_ls;
@@ -1133,11 +1135,76 @@ static void no_evict_for_drop_driver(void *arg) {
     atomic_store(&g_ldone, 1);
 }
 
+/* A slow store: 500 ms a lookup, while the driver fills the mailbox. */
+static void slow_load(const char *name, void *ud) {
+    (void)name; (void)ud;
+    (void)xtc_proc_sleep(500LL * 1000000LL);
+}
+
+/* A lookup's thread: asks the server for a prompt it holds nothing of,
+ * then sets g_lookup_done. */
+static atomic_int g_lookup_done;
+static void *full_lookup(void *arg) {
+    (void)arg;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    int other[64];
+    for (int i = 0; i < 64; i++) other[i] = 9900 + i;
+    KvFetch f = { key0, other, 64, 0, 64, NULL, 0, -1, NULL, NULL };
+    kvstore_fetch(&g_ls, &f);
+    free(f.kv);
+    atomic_store(&g_lookup_done, 1);
+    return NULL;
+}
+
+/* The writer's word comes back to a full server mailbox (row 3-73, review
+ * w8-batch2-5 F7): with an 8-message cap, a put's write finishes while the
+ * server sits in a 500 ms lookup and the driver's no-op casts fill its
+ * mailbox. The writer waits for room instead of exiting: the write
+ * counts as written, nothing is dropped, and the writer was never
+ * restarted. */
+static void full_mailbox_driver(void *arg) {
+    (void)arg;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    fill(9, 64);
+    RunState s = state(g_k, g_v);
+    int a[64];
+    for (int i = 0; i < 64; i++) a[i] = 9800 + i;
+    xtc_pid_t srv = XTC_PID_NONE;
+    TEST_ASSERT(xtc_reg_get(g_ls.reg, "kvstore", &srv) == XTC_OK, "the server is named");
+    TEST_ASSERT(xtc_inject_attach("davros.kvstore.load", slow_load, NULL) == XTC_OK,
+                "attach the slow lookup");
+    TEST_ASSERT_EQ(kvstore_put_state(&g_ls, key0, &s, a, 64, KV_DISK_COLD), 0, "a put");
+    (void)xtc_proc_sleep(50LL * 1000000LL);   /* the server handed it to the writer */
+    atomic_store(&g_lookup_done, 0);
+    pthread_t th;
+    pthread_create(&th, NULL, full_lookup, NULL);
+    (void)xtc_proc_sleep(50LL * 1000000LL);   /* the server is in the lookup */
+    int full = 0;
+    for (int i = 0; i < 64 && !full; i++) full = xtc_svr_cast(srv, "N", 1) == XTC_E_AGAIN;
+    TEST_ASSERT(full, "the server's mailbox is full");
+    /* NB: never pthread_join on a proc: the server sleeps on this loop. */
+    for (int i = 0; i < 400 && !atomic_load(&g_lookup_done); i++)
+        (void)xtc_proc_sleep(10LL * 1000000LL);
+    pthread_join(th, NULL);
+    (void)xtc_inject_detach("davros.kvstore.load");
+    wait_puts(1);
+    (void)xtc_proc_sleep(100LL * 1000000LL);
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.puts), 1, "the write is counted written");
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.put_drops), 0, "and nothing is dropped");
+    int restarts = -1;
+    (void)xtc_sup_child_restarts(xtc_app_supervisor(g_lapp), 1, &restarts);
+    TEST_ASSERT_EQ(restarts, 0, "the writer was not restarted");
+    atomic_store(&g_ldone, 1);
+}
+
 static void test_writer_protocol(void) {
     run_store_app(extend_driver);
     run_store_app(stray_done_driver);
     run_store_app(pending_held_driver);
     run_store_app(pending_lookup_driver);
+    g_lcap = 8;
+    run_store_app(full_mailbox_driver);
+    g_lcap = 0;
     /* Three 64-position files: kv_disk.c's payload offset is at most 512
      * bytes for 64 positions. */
     KvDiskModel m = model(13);
