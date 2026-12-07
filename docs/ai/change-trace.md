@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-06: Vulkan attn_rows: a long prompt block beside a split one keeps its whole context (wip/w8-vk8-sk1, found reading row 3-60)
+
+- What: plan_attn_rows runs every block of a step unsplit when any block's context is past
+  ROWS_MAX_SPLIT (16) chunks of ROWS_CHUNK (512) positions, as such a block already ran alone.
+  test_vk_model part 6c: slot 1's 32-row block at 1,100 positions (18 chunks of 64 under
+  DAVROS_VK_ROWS_SPLIT=64,64) beside slot 0's at 300 (5 chunks), position 1,099 against the CPU.
+- Why: the step's chunk count was the largest any block of at most 16 chunks needed, and a block
+  past 16 did not raise it, so beside a block that split the long one ran the short one's count and
+  its attention dropped every position past those chunks: a server step holding two prompts' chunks,
+  one past 8,192 positions and one at 1,024 to 8,192, gave the longer prompt wrong KV and a wrong
+  reply. Part 6c reads relative L2 0.37 on master's vk_model.c (UHD 630; 0.37 and 0.83 on the RTX
+  3070 Ti, SmolLM2-135M and 1.7B) and 1.05e-4 with the fix (1.2-1.3e-3 on the RTX 3070 Ti and T4,
+  under the 1e-2 bound for cooperative-matrix devices).
+- Affected: src/gpu/vk_model.c, tests/test_vk_model.c.
+
 ### 2026-12-07: e2e_models' draft and steering checks hold with SmolLM2-1.7B (wip/w8-api8c-370, row 3-70)
 
 - What: tests/e2e_models.sh section 1c' drafts on "The sea is" and needs 8 of 24 tokens accepted;
