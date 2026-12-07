@@ -1345,6 +1345,63 @@ static void no_writer_driver(void *arg) {
     atomic_store(&g_ldone, 1);
 }
 
+/* Kills the store's server and waits for the supervisor's next one. */
+static void restart_server(void) {
+    xtc_pid_t srv = XTC_PID_NONE, srv2 = XTC_PID_NONE;
+    TEST_ASSERT(xtc_reg_get(g_ls.reg, "kvstore", &srv) == XTC_OK, "the server is named");
+    TEST_ASSERT(xtc_exit_pid(srv, 9) == XTC_OK, "kill the server");
+    TEST_ASSERT(xtc_reg_whereis_wait(g_ls.reg, "kvstore", srv, 2000000000LL, &srv2) == XTC_OK,
+                "the supervisor restarts the server");
+}
+
+/* A server restart between a put's begin and its end (row 3-78): the put
+ * stays its caller's, so its end releases it once and the in-flight
+ * count ends at 0, not below. */
+static void restart_open_put_driver(void *arg) {
+    (void)arg;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    fill(8, 64);
+    RunState s = state(g_k, g_v);
+    int a[64];
+    for (int i = 0; i < 64; i++) a[i] = 9700 + i;
+    KvDiskCkpt *c = NULL;
+    TEST_ASSERT_EQ(kvstore_put_begin(&g_ls, key0, a, 64, KV_DISK_EVICT, &c), 0, "begin a put");
+    TEST_ASSERT(c != NULL, "the store takes it");
+    restart_server();
+    kvstore_put_gather(&g_ls, c, &s, 0, 64);
+    TEST_ASSERT_EQ(kvstore_put_end(&g_ls, c, key0), 0, "end it at the new server");
+    wait_puts(1);
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.puts), 1, "the new server writes it");
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.inflight), 0, "and the put is released once");
+    atomic_store(&g_ldone, 1);
+}
+
+/* A server killed with a write pending (row 3-78): the writer finishes
+ * it, its 'D' finds the server gone and the writer frees the write
+ * without a release; the next server gives the dead one's bytes back
+ * once. A later put is written by the same writer, and every byte is
+ * back at the end. */
+static void restart_pending_driver(void *arg) {
+    (void)arg;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    fill(9, 64);
+    RunState s = state(g_k, g_v);
+    int a[64], b[64];
+    for (int i = 0; i < 64; i++) { a[i] = 9800 + i; b[i] = 9900 + i; }
+    TEST_ASSERT_EQ(kvstore_put_state(&g_ls, key0, &s, a, 64, KV_DISK_COLD), 0, "put A");
+    (void)xtc_proc_sleep(100LL * 1000000LL);   /* the writer is in A's 300 ms write */
+    TEST_ASSERT_EQ(g_ls.n_pending, 1, "A is pending");
+    restart_server();
+    (void)xtc_proc_sleep(400LL * 1000000LL);   /* A's write ends and finds the server gone */
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.inflight), 0,
+                   "the dead server's write is given back once");
+    TEST_ASSERT_EQ(kvstore_put_state(&g_ls, key0, &s, b, 64, KV_DISK_COLD), 0, "put B");
+    wait_puts(1);
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.puts), 1, "B is written by the same writer");
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.inflight), 0, "and nothing is in flight at the end");
+    atomic_store(&g_ldone, 1);
+}
+
 static void test_writer_protocol(void) {
     run_store_app(extend_driver);
     run_store_app(stray_done_driver);
@@ -1373,6 +1430,8 @@ static void test_writer_protocol(void) {
     run_store_app(no_writer_driver);
     g_lno_writer = 0;
     g_lbudget = 0;
+    run_store_app(restart_open_put_driver);
+    run_store_app(restart_pending_driver);
 }
 
 /* test_put_pieces's store and app, and the driver's result. */

@@ -227,9 +227,16 @@ static int on_init(void *state) {
     k->writer = XTC_PID_NONE;
     k->writer_ref = 0;
     k->events_gen = ~0ULL;   /* a new index: publish what differs from the old view */
-    /* What a killed predecessor's mailbox held is gone with it, unwritten
-     * and unreleased. */
-    atomic_store(&k->inflight, 0);
+    /* The bytes a dead predecessor had taken (its pending writes, which the
+     * writer frees and never releases, write_one) are its to give back;
+     * every other reservation (a put begun and not yet cast, a cast that
+     * fails at the dead pid) stays its caller's (row 3-78). NB: puts
+     * still queued in the dead mailbox are released by no one, as libxtc
+     * frees them unread and tells no one (libxtc report 42): their bytes
+     * stay in inflight, which errs closed (the cap binds early) until
+     * libxtc can tell us. */
+    atomic_fetch_sub(&k->inflight, (long long)k->held_bytes);
+    k->held_bytes = 0;
     if (kv_disk_open(&k->disk, k->dir, k->budget, &k->model) != 0) {
         DLOG_ERROR("[kv-disk] cannot use {}: KV checkpoints are off", k->dir);
         k->disk = NULL;
@@ -397,11 +404,18 @@ static int writer_find(KvStore *k) {
 
 /* Ends pending write p (unlinked by the caller): the index learns of it
  * (kv_disk_put_finish), the counters and the in-flight bytes follow. */
+/* Releases bytes of a put this incarnation took (put_cast): from the
+ * store's in-flight count and from what the server holds. Server proc. */
+static void server_release(KvStore *k, uint64_t bytes) {
+    k->held_bytes -= bytes;
+    kvstore_release(k, bytes);
+}
+
 static void pending_end(KvStore *k, KvPending *p, int ok, int cause) {
     if (k->disk) kv_disk_put_finish(k->disk, &p->w, p->c, ok, now_s());
     atomic_fetch_add(ok ? &k->puts : &k->put_drops, 1);
     if (!ok) atomic_fetch_add(&k->drops[cause], 1);
-    kvstore_release(k, (uint64_t)p->c->n_tokens * kv_disk_bytes_per_pos(&k->model));
+    server_release(k, (uint64_t)p->c->n_tokens * kv_disk_bytes_per_pos(&k->model));
     ckpt_done(k, p->c);
     free(p);
     k->n_pending--;
@@ -429,8 +443,9 @@ static int pending_settled(KvStore *k) {
 static void put_cast(KvStore *k, KvDiskCkpt *c, KvKey key) {
     keys_note(k, c->kv_key, key);
     const uint64_t bytes = (uint64_t)c->n_tokens * kv_disk_bytes_per_pos(&k->model);
+    k->held_bytes += bytes;   /* taken: the server releases it from here */
     if (!worth_writing(k, c)) {   /* adds too little: not written, not a drop */
-        kvstore_release(k, bytes);
+        server_release(k, bytes);
         ckpt_done(k, c);
         return;
     }
@@ -441,7 +456,7 @@ static void put_cast(KvStore *k, KvDiskCkpt *c, KvKey key) {
         k->no_writer_warned = 1;
         atomic_fetch_add(&k->put_drops, 1);
         atomic_fetch_add(&k->drops[KV_DROP_WRITER], 1);
-        kvstore_release(k, bytes);
+        server_release(k, bytes);
         ckpt_done(k, c);
         return;
     }
@@ -461,13 +476,13 @@ static void put_cast(KvStore *k, KvDiskCkpt *c, KvKey key) {
     }
     free(p);
     if (prep > 0) {   /* a checkpoint on disk already holds it */
-        kvstore_release(k, bytes);
+        server_release(k, bytes);
         ckpt_done(k, c);
         return;
     }
     atomic_fetch_add(&k->put_drops, 1);   /* it does not fit the budget */
     atomic_fetch_add(&k->drops[KV_DROP_WRITE], 1);
-    kvstore_release(k, bytes);
+    server_release(k, bytes);
     ckpt_done(k, c);
 }
 

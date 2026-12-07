@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: the disk store's in-flight count survives a server restart (wip/w9-xtc, row 3-78)
+
+- What: kvstore.c's server keeps `held_bytes`, the bytes of the puts ('P' casts) this incarnation
+  has taken and not yet released (`put_cast` adds, `server_release` subtracts, along with
+  `inflight`). `on_init` gives back the dead predecessor's `held_bytes` (one `fetch_sub`) instead
+  of zeroing `inflight`.
+- Why: the zeroing forgot every live reservation too: a put between `kvstore_put_begin` and
+  `kvstore_put_end` (the 3-62 demote holds one across steps), and a put begun before the server's
+  first init (the store DST, seed 0x11a25cd6ee6b0fe2). Their later release left `inflight`
+  negative for good, so the 1 GiB in-flight cap stopped binding (`cap_take` admits anything at
+  or below 0) and the demote's idle-disk gate saw an idle disk while puts waited. Not the row's
+  "restore a counter of bytes begun": `on_init` would store a value other threads change at once
+  (a lost update).
+- Gap: puts still queued in a dead server's mailbox are released by no one (libxtc frees them
+  unread and tells no one, libxtc report 42): their bytes stay in `inflight` and their
+  checkpoints leak. That errs closed (the cap binds early).
+- Affected: src/kv_cache/kvstore.c, include/kv_cache/kvstore.h, tests/test_kv_disk.c
+  (`restart_open_put_driver`, `restart_pending_driver`).
+
 ### 2026-12-07: the disk store reads one clock, virtual under the simulation (wip/w9-xtc, row 2-33)
 
 - What: `kv_disk_now_ns()` (kv_disk.h) is the store's clock: `xtc_clock_real()` outside a

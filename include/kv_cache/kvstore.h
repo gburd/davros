@@ -67,6 +67,10 @@ typedef struct KvStore {
     int             stopping;     /* the drain's 'Z' came: stop once n_pending is 0 */
     struct KvAsk   *asks;         /* deferred 'C' replies, sent when n_pending is 0 */
     uint64_t        write_seq;    /* the last pending write's number (never reused) */
+    /* Bytes of puts this incarnation has taken ('P' casts handled) and not
+     * yet released: the part of inflight that a dead server's successor
+     * gives back (row 3-78). Server proc. */
+    uint64_t        held_bytes;
     /* Counters for /metrics and /v1/prompt_cache (any thread). put_drops:
      * checkpoints not written, also by cause in drops[] (KV_DROP_*).
      * demote_missed: block-cache sequences evicted before a demote wrote
