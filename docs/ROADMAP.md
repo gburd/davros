@@ -642,8 +642,12 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    engine has its own threads, prompt cache and 1/N of the KV budget, restarts on its own, and
    takes requests by prefix hash with load and priority fallbacks (`engine_for_job()`);
    `/metrics` sums them plus `davros_engine_*{engine="k"}`. No throughput gain on single-socket
-   hosts. Open: pinning an engine to a node and per-node weights, blocked on libxtc 21.2; a
-   multi-socket measurement.)
+   hosts. Pinning each engine's threads to a node's cores is done (2026-12-03, `2dc5c258`).
+   Open: per-node weights.) (**2026-12-07**, row 3-19: measured on a c7i.metal-48xl,
+   [engines-numa-2026-12-07](reports/engines-numa-2026-12-07.md): `--engines 2` one engine per
+   node serves 1.8-2.1x one engine at 16-32 requests on SmolLM2-1.7B and 1.2-1.5x on
+   Qwen2.5-7B, 17% less at 4 requests on the 7B; each server's weights sit on one node. Default
+   unchanged; per-node weights next.)
 10. Reasoning-content parsing for thinking models. (S) (**done 2026-11-18**: `<think>` as
     `reasoning_content`, `--reasoning-format`, `--reasoning-budget`.)
 11. Degrade gracefully when a core is shared. Measured on werk 2026-11-10 (SmolLM2-135M
