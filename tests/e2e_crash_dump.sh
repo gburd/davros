@@ -6,7 +6,9 @@
 # faults on a bad store there instead (no proc runs on that thread, so the
 # fault guard hands it to the crash handler, libxtc report 02). With
 # DAVROS_TEST_FAULT=pool-segv the fault runs on the SIMD pool's own threads
-# (xtc_par workers), and with blocking-segv on libxtc's blocking pool, where
+# (xtc_par workers, every one of them at once, as a bad index in a kernel
+# does; libxtc 2.7 keeps the dump whole then, report 37), and with
+# blocking-segv on libxtc's blocking pool, where
 # a GPU step's wait runs: libxtc 2026.12.03 opens the fault signals there
 # (report 34), so those faults reach the crash handler too. Checks, for
 # each:
@@ -28,10 +30,11 @@ SERVER_PID=
 cleanup() { [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; rm -rf "$TMP"; }
 trap cleanup EXIT
 
-crash_case() {  # crash_case <fault> <signal number>
+crash_case() {  # crash_case <fault> <signal number> [<server flag>...]
     local fault=$1 sig=$2 st
+    shift 2
     DAVROS_TEST_FAULT=$fault $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check \
-        > "$TMP/server.log" 2>&1 &
+        "$@" > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
         curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
@@ -55,11 +58,19 @@ crash_case() {  # crash_case <fault> <signal number>
     else fail "$fault: no backtrace"; fi
     if grep -q '^procs:' "$TMP/server.log" && grep -q '^loops:' "$TMP/server.log"; then pass "$fault: loop and proc listing"
     else fail "$fault: no loops:/procs: listing"; fi
+    # Every pool worker faults: the dump's last line counts the ones that
+    # waited while the first wrote it.
+    if [ "$fault" = pool-segv ]; then
+        if grep -qE '^\*\*\* [0-9]+ more thread\(s\) faulted while' "$TMP/server.log"; then
+            pass "$fault: the dump counts the other faulting workers"
+        else fail "$fault: no 'more thread(s) faulted' line"; fi
+    fi
 }
 
 crash_case abort 6
 crash_case segv 11
-crash_case pool-segv 11
+# Four pool threads: three workers fault, so two wait on the first's dump.
+crash_case pool-segv 11 --threads 4
 crash_case blocking-segv 11
 echo
 echo "=== $n_pass passed, $n_fail failed ==="

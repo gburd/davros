@@ -2809,15 +2809,14 @@ static void test_segv_cb(const char *name, void *user) {
 /* DAVROS_TEST_FAULT=pool-segv: the marked step first runs a dispatch on
  * the SIMD pool whose chunks fault on the pool's own threads (xtc_par
  * workers, where most kernel work runs). The dispatcher holds its own
- * chunk for 0.5 s so the pool's threads claim the others, and only the
- * first of them faults: a second fault during the dump ends the process
- * before the dump is written. Needs a pool of 2 or more threads. */
-static atomic_int g_pool_fault_taken;
-
+ * chunk for 0.5 s so the pool's threads claim the others, and every one
+ * of them faults, as a bad index in a kernel does: libxtc 2.7 writes the
+ * dump on the first faulting thread while the others wait (report 37).
+ * Needs a pool of 2 or more threads. */
 static void pool_fault_task(void *arg, int thread_id, int start, int end) {
     (void)arg; (void)start; (void)end;
     if (thread_id == 0) (void)xtc_thrd_sleep_ns(500LL * 1000000LL);
-    else if (!atomic_exchange(&g_pool_fault_taken, 1)) *g_bad_ptr = 1;
+    else *g_bad_ptr = 1;
 }
 
 static void test_pool_segv_cb(const char *name, void *user) {
