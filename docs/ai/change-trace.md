@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: the shortest prompt run on Vulkan attn_rows, by device (wip/w8-vk8-arows, row 5-160)
+
+- What: vk_dev_tune() reads a table keyed on the exact PCI vendor and device IDs; attn_rows_min
+  is 16 on a Tesla T4 (0x10DE:0x1EB8), 8 on an RTX 3070 Ti Laptop GPU (0x10DE:0x24A0), and 4 (as
+  before) on every other device. DAVROS_VK_ATTN_ROWS still overrides.
+- Why: attn_rows.comp is latency-bound on short runs at long contexts; the crossover against
+  attn.comp differs by GPU (row 3-60's measurement). An entry moves from 4 only where every
+  measured case gained beyond the A/A spread and none lost; keyed on the device, not a probe,
+  because the kernel choice changes bits.
+- Measured: RTX 4-row tails 13-24% faster at 8 than at 4, 12-row tails losing 3% (2,048
+  positions) and 13% (4,096) at 16; T4 tails of 4-12 rows 2-35% faster at 16; the UHD 630 was too
+  noisy at load 7-10 (A/A up to 23.8%) and keeps 4.
+- Affected: src/gpu/vk_model.c, src/gpu/vk.c, include/gpu/vk_model.h, include/gpu/vk.h,
+  tests/test_vk_model.c.
+- Tests: test_vk_model's dev_tune_table (no GPU): 77/77, 75/77 with the table emptied.
+
 ### 2026-12-06: a Vulkan part takes --gpu-attention gqa at create, counted (wip/w8-place-154, ROADMAP 5.3, row 5-154)
 
 - What: DvPartSpec.attention (appended after host_ffn; backend ABI 20, DV_ABI_PART_ATTENTION).
