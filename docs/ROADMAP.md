@@ -895,8 +895,8 @@ to follow.
    dyld had freed, and free RAM was all of physical memory. SmolLM2-1.7B Q8_0 serving at 4
    threads, 64-token replies, against llama.cpp's CPU build (`6d8a888`, Metal off): c1 27.7
    tok/s against 30.2, c4 55.4 against 70.9, c16 62.5 against 88.4. Open: the batched NEON
-   path on the M4 (c16 TPOT 220 ms against 81), x86-64 macOS, Metal. macOS CI: no standing runner; EC2 Mac
-   instances when a change needs them, owner 2026-12-07.)
+   path on the M4 (c16 TPOT 220 ms against 81), x86-64 macOS, Metal. macOS CI: no standing
+   runner; EC2 Mac instances when a change needs them, owner 2026-12-07.)
 6. Each platform's GPU path: Vulkan on FreeBSD (nuc's Radeon) and Windows (Arc, wini/wixi), CUDA
    on Windows, the NPU on wixi (5.7). (M) (**2026-11-24, Windows**: MSVC builds master with 0
    warnings and `--quantize` writes the same bytes as on Linux; on wini's Arc 140V `test_vk_ops`
