@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: a Vulkan GQA part makes no attn_rows partials (wip/w9-place, row 5-162)
+
+- What: vk_model_create_split makes rows_part (attn_rows' split-K partials) only for a part
+  that takes head attention at create (attn_at_create), and vk_model_fixed_bytes counts it the
+  same way. A GQA part later switched to head runs its prompt blocks unsplit (plan_attn_rows
+  already checks rows_part).
+- Why: review w8-place-7 N1: plan_attn_rows returns at once for any kernel but head, so a GQA
+  part held R x nq x 16 x (hd + 2) x 4 bytes it never read (about 68 MB for Qwen3-0.6B at 512
+  rows), and the context fit counted them.
+- Affected: src/gpu/vk_model.c, tests/test_vk_model.c (part_count_check).
+
 ### 2026-12-07: a GPU part's context fit steps by 256 positions, not halves (wip/w9-place, row 5-163)
 
 - What: device_part_ctx (cli/device_setup.c) bisects over the multiples of 256 below the asked

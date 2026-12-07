@@ -1602,9 +1602,12 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         if (!m->p_attn_rows) FAIL("could not create the compute pipelines");
         /* Split-K partials for long prompt runs, when the context can reach the split; without
          * room the runs stay unsplit. DAVROS_VK_ROWS_SPLIT=0 turns it off (A/B); "ctx,chunk"
-         * moves the threshold and the chunk (a multiple of 32), for the tests. */
+         * moves the threshold and the chunk (a multiple of 32), for the tests. Only head
+         * attention runs attn_rows (plan_attn_rows), so a part made with GQA has none, and a
+         * later switch to head runs its prompt blocks unsplit. */
         const int rs_off = rows_split_conf(&ROWS_SPLIT_CTX, &ROWS_CHUNK, &ROWS_SPLIT_WGS);
-        if (max_seq >= ROWS_SPLIT_CTX && !rs_off)
+        if (max_seq >= ROWS_SPLIT_CTX && !rs_off &&
+            attn_at_create(attn, m->nq, m->nk) == VK_ATTN_HEAD)
             m->rows_part = scratch(m, (size_t)m->max_rows * (size_t)m->nq * ROWS_MAX_SPLIT *
                                       (size_t)(m->hd + 2) * 4);
     }
@@ -1977,14 +1980,16 @@ size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const Transforme
         total += R * wide + R * (wide / 32) * 8;
     }
     /* Step 3: attention's split-K partials made at create: attn_rows' for
-     * a context that reaches its split, GQA's when create takes the GQA
-     * kernel (attn_at_create). NB: a switch to GQA after create
+     * a head part whose context reaches its split, GQA's when create takes
+     * the GQA kernel (attn_at_create). NB: a switch to GQA after create
      * (vk_model_set_attention) takes those partials from what the part
      * leaves free, and the part keeps head attention without room. */
     int rctx, rchunk, rwgs;
-    if ((hd == 64 || hd == 128) && !rows_split_conf(&rctx, &rchunk, &rwgs) && max_seq >= rctx)
+    const int gqa = attn_at_create(attn, cfg->n_heads, cfg->n_kv_heads) == VK_ATTN_GQA;
+    if ((hd == 64 || hd == 128) && !rows_split_conf(&rctx, &rchunk, &rwgs) && max_seq >= rctx &&
+        !gqa)
         total += R * nq * ROWS_MAX_SPLIT * (hd + 2) * 4;
-    if (attn_at_create(attn, cfg->n_heads, cfg->n_kv_heads) == VK_ATTN_GQA)
+    if (gqa)
         total += R * nq * ATTN_MAX_SPLIT * (hd + 2) * 4;
     /* Step 4: the logits on the device and the step's upload buffer, and
      * the readbacks where host memory is the device's (host_bufs). */

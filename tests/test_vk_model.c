@@ -1214,20 +1214,23 @@ static void q8_0_conversion(void) {
  * a time, so there the count covers the part, within those codes' bytes.
  * 5-154: a part made with GQA attention at create (DvPartSpec.attention)
  * holds its split-K partials, and its count holds them too; the first case
- * again with GQA must count more than it by exactly those partials. */
+ * again with GQA must count more than it by exactly those partials. 5-162:
+ * a GQA part makes no attn_rows partials (only head attention runs that
+ * kernel), so at 1024 positions its count is the head part's less those
+ * and plus GQA's. */
 static void part_count_check(VkCtx *vk, LoadedModel *M) {
     const Config *cfg = &M->config;
     const int n = cfg->n_layers, hm = vk_device_is_host_memory(vk);
-    const int cases[5][4] = { { 0, 256, 512, VK_ATTN_HEAD }, { n / 2, 256, 512, VK_ATTN_HEAD },
+    const int cases[6][4] = { { 0, 256, 512, VK_ATTN_HEAD }, { n / 2, 256, 512, VK_ATTN_HEAD },
                               { 0, 1024, 64, VK_ATTN_HEAD }, { n / 2, 256, 16, VK_ATTN_HEAD },
-                              { 0, 256, 512, VK_ATTN_GQA } };
-    size_t head0 = 0;
+                              { 0, 256, 512, VK_ATTN_GQA }, { 0, 1024, 64, VK_ATTN_GQA } };
+    size_t head0 = 0, head1024 = 0;
     const MoEConfig *mc = &M->moe_config;
     const int hd = mc->has_qk_norm && mc->attn_head_dim > 0 ? mc->attn_head_dim
                                                             : cfg->dim / cfg->n_heads;
     size_t wide = (size_t)(cfg->hidden_dim > cfg->dim ? cfg->hidden_dim : cfg->dim);
     if ((size_t)hd * (size_t)cfg->n_heads > wide) wide = (size_t)hd * (size_t)cfg->n_heads;
-    for (int c = 0; c < 5; c++) {
+    for (int c = 0; c < 6; c++) {
         const int l0 = cases[c][0], seq = cases[c][1], rows = cases[c][2], attn = cases[c][3];
         char err[256] = "";
         VkModel *g = vk_model_create_split(vk, cfg, &M->weights, &M->moe_config, l0, n, 1, seq,
@@ -1246,11 +1249,18 @@ static void part_count_check(VkCtx *vk, LoadedModel *M) {
                "%.4f GB\n", l0, n - 1, seq, rows, attn == VK_ATTN_GQA ? ", GQA" : "",
                (double)held / 1e9, (double)count / 1e9);
         if (c == 0) head0 = count;
+        if (c == 2) head1024 = count;
         if (attn == VK_ATTN_GQA && vk_model_attention(g) == VK_ATTN_GQA) {
             const size_t nq = (size_t)cfg->n_heads;
             const size_t part = (size_t)rows * nq * 32 * (size_t)(hd + 2) * 4;
-            TEST_ASSERT(head0 > 0 && count == head0 + part,
-                        "a GQA part's count is the head part's and its split-K partials");
+            const size_t rows_part = hd == 64 || hd == 128
+                                         ? (size_t)rows * nq * 16 * (size_t)(hd + 2) * 4 : 0;
+            if (seq < 1024)
+                TEST_ASSERT(head0 > 0 && count == head0 + part,
+                            "a GQA part's count is the head part's and its split-K partials");
+            else
+                TEST_ASSERT(head1024 > 0 && count == head1024 - rows_part + part,
+                            "a GQA part at 1024 positions has GQA's partials, not attn_rows'");
         }
         if (!vk_has_idot(vk)) {
             TEST_ASSERT_EQ(count, held, "vk_model_fixed_bytes is the part's bytes besides its KV");
