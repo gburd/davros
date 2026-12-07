@@ -310,8 +310,11 @@ print(json.load(sys.stdin)["features"]["placement"]["moe_cache_mib"])')
         fail "--moe-cache-mib server never became ready: $(tail -3 "$TMP/server.log")"
     fi
     # Without the host's fused expert kernels (DAVROS_MOE_FUSED=0) no layer
-    # reports its picks: no cache, and requests are served.
-    if DAVROS_MOE_FUSED=0 start_server --device "$DEV" --cpu-moe --moe-cache-mib auto; then
+    # reports its picks: no cache, and requests are served. No streaming
+    # either: its probe would time the unfused host path at up to 512 rows,
+    # 133 s of start on arnold at load 16, against this wait's 120 s.
+    if DAVROS_MOE_FUSED=0 DAVROS_MOE_STREAM_ROWS=0 start_server --device "$DEV" --cpu-moe \
+        --moe-cache-mib auto; then
         reply=$(ask)
         mib=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys
 print(json.load(sys.stdin)["features"]["placement"]["moe_cache_mib"])')
