@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: demotes start beside waiting checkpoints, within half of inflight_cap (wip/w9-tools, row 3-75)
+
+- What: a demote begins while the waiting checkpoints and its own bytes fit in inflight_cap / 2
+  (KVSTORE_DEMOTE_SHARE), not only onto an idle disk; refusals are counted once a chain
+  (davros_kv_disk_demote_refused_total).
+- Why: the idle-disk gate starved demotes under steady request checkpoints (review w8-batch2-6 F5).
+  c7i, SmolLM2-1.7B, 4 rotated rounds against master 678d5ec5: a quarter changed nothing (two
+  waiting prompt checkpoints fill it); a half: returning turns at 4 clients start sooner in every
+  round (TTFT p50 954 -> 775, p99 2551 -> 1489 ms; A/A spread 744-989, 1494-2685), demotes at 16
+  clients 13 -> 20, new-prompt TTFT within the A/A spread.
+- Affected: src/engine/batch_core.c, include/engine/batch_core.h, include/kv_cache/kvstore.h,
+  src/api/http_server.c, tests/test_batch_core_demote.c, CHANGELOG.md, docs/WEBUI_GUIDE.md.
+
 ### 2026-12-08: a CPU served-model load waits for unloaded models' memory (wip/w9-cpuk, row 5-164)
 
 - What: served_model_load runs served_wait_devices(ctx, NULL) before load_gguf_model: with no

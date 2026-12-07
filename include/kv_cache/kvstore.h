@@ -117,6 +117,16 @@ extern const char *const kvstore_drop_cause[KV_DROP_N];
  * put is always taken when none waits. */
 #define KVSTORE_INFLIGHT_CAP ((uint64_t)1 << 30)
 
+/* The share of inflight_cap the block cache's demotes (row 3-62) may begin
+ * into: a demote starts only while the checkpoints waiting for the disk
+ * and its own bytes fit in inflight_cap / KVSTORE_DEMOTE_SHARE, so the
+ * rest stays free for requests' own checkpoints. Row 3-75 (c7i.4xlarge,
+ * SmolLM2-1.7B, 4 rounds against the idle-disk gate): a quarter changed
+ * nothing (two waiting prompt checkpoints already fill it); a half ran
+ * 50-200% more demotes and cut returning turns' TTFT p99 at 4 clients
+ * from 1635 to 1168 ms, with new-prompt TTFT within the A/A spread. */
+#define KVSTORE_DEMOTE_SHARE 2
+
 /* Reads beyond this many bytes held wait for one to be freed (each holds
  * its checkpoint's KV on the heap until its job takes a slot), except that
  * one read is always taken when none is held. */

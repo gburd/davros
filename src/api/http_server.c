@@ -815,7 +815,7 @@ static void handle_health(Conn *c, const char *extra_headers) {
 typedef struct {
     int       slots, in_use, waiting, pressure_drops;
     long long kv_committed, preemptions, spec_proposed, spec_accepted, queued_tokens;
-    long long demotes, demotes_abandoned, demotes_wasted;
+    long long demotes, demotes_abandoned, demotes_wasted, demotes_refused;
     long long admit_waits;
 } EngineTotals;
 
@@ -831,11 +831,12 @@ static EngineTotals engine_totals(ApiContext *ctx) {
         t.admit_waits += atomic_load(&sh->admit_waits);
         t.kv_committed += (long long)atomic_load(&sh->kv_committed);
         t.preemptions += batch_core_preemptions(sh->core);
-        long long dd, da, dw;
-        batch_core_demotes(sh->core, &dd, &da, &dw);
-        t.demotes += dd;
-        t.demotes_abandoned += da;
-        t.demotes_wasted += dw;
+        BatchCoreDemotes dm;
+        batch_core_demotes(sh->core, &dm);
+        t.demotes += dm.done;
+        t.demotes_abandoned += dm.abandoned;
+        t.demotes_wasted += dm.wasted;
+        t.demotes_refused += dm.refused;
         t.spec_proposed += batch_core_spec_proposed(sh->core);
         t.spec_accepted += batch_core_spec_accepted(sh->core);
     }
@@ -1228,11 +1229,15 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
                  " from the block cache (a disk write it did not need).\n"
                  "# TYPE davros_kv_disk_demote_wasted_total counter\n"
                  "davros_kv_disk_demote_wasted_total %lld\n"
+                 "# HELP davros_kv_disk_demote_refused_total Demotes not begun because the"
+                 " checkpoints waiting for the disk filled the demotes' share of its queue.\n"
+                 "# TYPE davros_kv_disk_demote_refused_total counter\n"
+                 "davros_kv_disk_demote_refused_total %lld\n"
                  "# HELP davros_kv_disk_demote_missed_total Block-cache sequences evicted before a"
                  " demote wrote them (the disk may still hold their prompt's checkpoint).\n"
                  "# TYPE davros_kv_disk_demote_missed_total counter\n"
                  "davros_kv_disk_demote_missed_total %lld\n",
-                 et.demotes, et.demotes_abandoned, et.demotes_wasted,
+                 et.demotes, et.demotes_abandoned, et.demotes_wasted, et.demotes_refused,
                  (long long)atomic_load(&ctx->kv_store.demote_missed));
         len = strlen(buf);
     }

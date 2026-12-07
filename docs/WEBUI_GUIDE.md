@@ -447,16 +447,22 @@ blocks are needed, so it keeps its reply and a later turn (or a restarted server
 instead of reading the whole prompt again. What survives a restart is each prompt's
 checkpoint written as it ran, each conversation the cache dropped, and what the cache still
 holds at shutdown; `--prompt-cache-mb` bounds the memory tier and `--kv-disk-mb` the disk
-one. A copy starts only while no checkpoint waits for the disk, so the requests' own
-checkpoints go first. The copies pay when a conversation comes back after the cache dropped
+one. A copy starts only while the checkpoints waiting for the disk, its own included, stay
+under half of the 1 GiB the store lets wait, so the requests' own checkpoints keep the other
+half. The copies pay when a conversation comes back after the cache dropped
 it: a chat with more open conversations than the cache holds, or a restart, where the next
 turn loads the prompt and the reply instead of computing the reply's positions again. On an
 AWS c7i.4xlarge serving SmolLM2-1.7B, 8 conversations taking turns on 4 clients started their
-later turns at a median 670 ms instead of 859 (99th percentile 1289 instead of 2464 ms). With
-16 clients they gained nothing: 16 conversations stay in the cache, and with 48 the copies
-wait for a disk that is never idle, while a `--kv-disk-mb` too small for all of them drops the
-files before the conversations return. When every prompt is new the copies save nothing, and
-cost nothing measurable either. A conversation the cache drops before its copy finished is
+later turns at a median 670 ms instead of 859 without the copies (99th percentile 1289 instead
+of 2464 ms); letting the copies start beside waiting checkpoints, rather than only onto an idle
+disk, ran about half again as many, and the later turns started sooner in each of 4 rounds
+(medians 954 against 775 ms, 99th percentile 2551 against 1489 ms).
+With 16 clients and 48 conversations (`--kv-disk-mb 16384`) the copies run about
+half again as often, but most of the cache's evictions still come too fast for one, and
+the later turns start within the noise of no copies at all; with the default `--kv-disk-mb`
+the store holds only about half of the 48, so it drops files before their conversations
+return. When every prompt is new the copies save nothing, and cost nothing measurable either.
+A conversation the cache drops before its copy finished is
 counted in `demote_missed` (`/v1/prompt_cache`, and `davros_kv_disk_demote_missed_total` in
 `/metrics`); its prompt's own checkpoint may still be on disk. A checkpoint the store could
 not write counts in `write_drops`, and in `/metrics` by cause
@@ -466,8 +472,10 @@ checkpoint writer took it; the log says so once), `server` (the store's server w
 `busy` (the store's server had no room in its mailbox).
 `/metrics` also counts the copies (`davros_kv_disk_demotes_total`), those
 stopped because a request took the conversation back mid-copy
-(`davros_kv_disk_demote_abandoned_total`), and those written and then taken back from memory
-anyway (`davros_kv_disk_demote_wasted_total`).
+(`davros_kv_disk_demote_abandoned_total`), those written and then taken back from memory
+anyway (`davros_kv_disk_demote_wasted_total`), and those not begun because the waiting
+checkpoints already held the copies' half (`davros_kv_disk_demote_refused_total`, once a
+conversation).
 When the host stalls on memory (Linux PSI: 150 ms of stall in 2 s) the server drops its prompt
 snapshots once the device is idle (`davros_prompt_cache_pressure_drops_total` in `/metrics`).
 On a host up long enough that its memory stall total since boot passed 150 ms, a server not run

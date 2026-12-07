@@ -263,6 +263,8 @@ struct BatchCore {
         KvKey       key;
         double      pos_s;                  /* seconds a position, measured (0: none yet) */
         atomic_llong done, abandoned, wasted;   /* wasted: the pool's demote_wasted */
+        atomic_llong refused;                   /* not begun: the store's share was full */
+        int          refused_leaf, refused_gen; /* the chain last counted refused */
     } dm;
     /* A failed step's part reported its device lost (DvBackendOps.
      * device_lost): sticky, read by the engine (batch_core_device_lost). */
@@ -2718,12 +2720,28 @@ static void demote_step(BatchCore *bc) {
         const int steps = (n * bs + piece - 1) / piece;
         const int growth = bc->opt.max_batch_rows / bs + bc->opt.n_slots + 1;
         if (dist > growth * (steps + 2)) return;
-        /* Only onto an idle disk: a demote is a guess that the chain
-         * returns, a request's own checkpoint is not, and both share the
-         * disk and inflight_cap. Measured on 3-68 (c7i, 1.7B, c4): with
+        /* Onto a disk with room to spare: a demote is a guess that the
+         * chain returns, a request's own checkpoint is not, and both share
+         * the disk and inflight_cap. Measured on 3-68 (c7i, 1.7B, c4): with
          * the demotes unchecked a third of the requests' checkpoints were
-         * dropped to make room, and TTFT p50 rose 49 ms. */
-        if (atomic_load(&bc->dm.store->inflight) > 0) return;
+         * dropped to make room, and TTFT p50 rose 49 ms. Waiting for an
+         * idle disk instead starved them under a steady stream of request
+         * checkpoints (0 demotes at c16, review w8-batch2-6 F5): a demote
+         * may begin while what waits and its own bytes fit in a share of
+         * the cap, or onto an idle disk as before. */
+        const long long waiting = atomic_load(&bc->dm.store->inflight);
+        const uint64_t need = (uint64_t)n * (uint64_t)bs *
+                              kv_disk_bytes_per_pos(&bc->dm.store->model);
+        if (waiting > 0 &&
+            (uint64_t)waiting + need > bc->dm.store->inflight_cap / KVSTORE_DEMOTE_SHARE) {
+            const int leaf = bc->dm.table[n - 1];
+            if (leaf != bc->dm.refused_leaf || bc->pool.gen[leaf] != bc->dm.refused_gen) {
+                bc->dm.refused_leaf = leaf;   /* counted once a chain, not once a boundary */
+                bc->dm.refused_gen = bc->pool.gen[leaf];
+                atomic_fetch_add(&bc->dm.refused, 1);
+            }
+            return;
+        }
         (void)kvstore_put_begin(bc->dm.store, bc->dm.key, bc->dm.tokens, n * bs, KV_DISK_EVICT,
                                 &bc->dm.put);
         if (!bc->dm.put) {   /* too short, or no room (put_drops counted it) */
@@ -2770,14 +2788,17 @@ int batch_core_demote_to(BatchCore *bc, KvStore *store) {
         return -1;
     }
     bc->dm.store = store;
+    bc->dm.refused_leaf = -1;
     return 0;
 }
 
-void batch_core_demotes(const BatchCore *bc, long long *done, long long *abandoned,
-                        long long *wasted) {
-    *done = bc ? atomic_load(&bc->dm.done) : 0;
-    *abandoned = bc ? atomic_load(&bc->dm.abandoned) : 0;
-    *wasted = bc ? atomic_load(&bc->dm.wasted) : 0;
+void batch_core_demotes(const BatchCore *bc, BatchCoreDemotes *out) {
+    memset(out, 0, sizeof(*out));
+    if (!bc) return;
+    out->done = atomic_load(&bc->dm.done);
+    out->abandoned = atomic_load(&bc->dm.abandoned);
+    out->wasted = atomic_load(&bc->dm.wasted);
+    out->refused = atomic_load(&bc->dm.refused);
 }
 
 void batch_core_reset_caches(BatchCore *bc) {

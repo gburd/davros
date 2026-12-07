@@ -26,6 +26,10 @@
  *
  *   (iii) after (ii), with every job done, the cached chain is demoted and
  *   written (done 1, the store's puts 1).
+ *
+ *   (iv) the gate: with the store's inflight at the demotes' share of
+ *   inflight_cap a cached chain's demote is refused and counted; with a
+ *   checkpoint waiting inside the share it is written (row 3-75).
  */
 #include "test_harness.h"
 #include "cli/model_load.h"
@@ -63,7 +67,7 @@ static char g_dir[512];
 static KvStore g_ks;
 static xtc_app_t *g_app;
 static atomic_int g_done;
-static int g_case;   /* 0: reuse (i); 1: taken back (ii), then whole (iii) */
+static int g_case;   /* 0: reuse (i); 1: taken back (ii), then whole (iii); 2: the gate (iv) */
 
 static void clear_dir(void) {
     xtc_fs_dir_t *dd = NULL;
@@ -127,10 +131,17 @@ static BatchCore *core(PrefixCache *pc) {
 }
 
 /* The demote counters (batch_core_demotes) and the store's. */
-typedef struct { long long done, abandoned, wasted, inflight, puts, drops, missed; } Counts;
+typedef struct {
+    long long done, abandoned, wasted, refused, inflight, puts, drops, missed;
+} Counts;
 static Counts counts(const BatchCore *bc) {
     Counts c;
-    batch_core_demotes(bc, &c.done, &c.abandoned, &c.wasted);
+    BatchCoreDemotes dm;
+    batch_core_demotes(bc, &dm);
+    c.done = dm.done;
+    c.abandoned = dm.abandoned;
+    c.wasted = dm.wasted;
+    c.refused = dm.refused;
     c.inflight = atomic_load(&g_ks.inflight);
     c.puts = atomic_load(&g_ks.puts);
     c.drops = atomic_load(&g_ks.put_drops);
@@ -198,6 +209,39 @@ static void case_taken_back(BatchCore *bc) {
     TEST_ASSERT_EQ((int)c.drops, 0, "(iii) and nothing is counted dropped");
 }
 
+/* (iv): the gate. A's chain is cached with no job running; the store's
+ * inflight stands in for a request's checkpoint waiting for the disk.
+ * Within the demotes' share (inflight_cap / KVSTORE_DEMOTE_SHARE, less the
+ * chain's bytes) the demote begins; past it, it is refused and counted;
+ * once the disk is idle again it begins. */
+static void case_gate(BatchCore *bc) {
+    static BatchCoreJob job;
+    static GenerationParams gp;
+    static GenerationStats st;
+    static atomic_int ab;
+    static int ids[PROMPT];
+    job_init(&job, &gp, &st, &ab, ids, 1);
+    gp.max_tokens = 1;
+    g_ks.inflight_cap = 64ULL << 20;   /* a 200-position SmolLM2 chain is about 7 MB */
+    const long long share = (long long)(g_ks.inflight_cap / KVSTORE_DEMOTE_SHARE);
+    atomic_store(&g_ks.inflight, share);   /* the share full: refused */
+    batch_core_add(bc, &job);
+    run_out(bc);
+    batch_core_iterate(bc);
+    batch_core_iterate(bc);   /* the same chain refused again: counted once */
+    Counts c = counts(bc);
+    TEST_ASSERT(c.refused == 1 && c.done == 0,
+                "(iv) past the demotes' share: refused, counted once");
+    atomic_store(&g_ks.inflight, 1 << 20);   /* 1 MB waiting: inside the share */
+    batch_core_iterate(bc);
+    c = counts(bc);
+    TEST_ASSERT(c.done == 1, "(iv) a checkpoint waiting within the share: the demote runs");
+    for (int i = 0; i < 2000 && atomic_load(&g_ks.puts) < 1; i++) sleep_ms(2);
+    atomic_fetch_sub(&g_ks.inflight, 1 << 20);
+    c = counts(bc);
+    TEST_ASSERT(c.puts == 1 && c.drops == 0, "(iv) and its checkpoint is written");
+}
+
 /* The driver thread: waits for the store's server and writer, runs case
  * g_case on a fresh core, then stops the app. */
 static void *driver(void *arg) {
@@ -212,7 +256,8 @@ static void *driver(void *arg) {
     TEST_ASSERT(bc != NULL, "a paged core demoting to the store");
     if (bc) {
         if (g_case == 0) case_reuse(bc);
-        else case_taken_back(bc);
+        else if (g_case == 1) case_taken_back(bc);
+        else case_gate(bc);
         batch_core_destroy(bc);
         prefix_cache_free(&pc);
     }
@@ -273,6 +318,7 @@ int main(void) {
     davros_rt_init();
     run_case(0);
     run_case(1);
+    run_case(2);
     remove(g_dir);
     tokenizer_free(&T);
     loaded_model_free(&M);
