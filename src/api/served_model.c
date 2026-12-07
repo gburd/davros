@@ -300,7 +300,9 @@ int served_models_collect(void *ud) {
         pp = &m->next;
     }
     pthread_mutex_unlock(&ctx->models_mu);
+#ifdef __GLIBC__
     const int freed = done != NULL;
+#endif
     while (done) {
         ServedModel *nx = done->next;
         size_t b = done->bytes;
