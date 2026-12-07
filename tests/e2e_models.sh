@@ -302,7 +302,8 @@ eos_first() {   # extra: "<status> <tokens> <finish> <text length>" of the reply
 b, code = sys.stdin.read().rsplit("\n", 1)
 j = json.loads(b) if code == "200" else {}
 c = (j.get("choices") or [{}])[0]
-print(code, j.get("usage", {}).get("completion_tokens"), c.get("finish_reason"), len(c.get("text", "")))'
+print(code, j.get("usage", {}).get("completion_tokens"), c.get("finish_reason"),
+      len(c.get("text", "")))'
 }
 r0=$(accepted) e_plain=$(eos_first ',"speculative":false') e_spec=$(eos_first ',"speculative":true')
 r1=$(accepted)
