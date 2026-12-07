@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: a lookup's held counts pending writes (wip/w8-kvstore-rows, ROADMAP 3.9, row 3-72)
+
+- What: the server's 'L' reply sets `held` from `held_now` (the index and the pending writes),
+  as `worth_writing` does; `m` (what loads) still comes from the disk alone.
+- Why: review w8-batch2-5 F4: the engine's `prompt_checkpoint` (and the device-part put)
+  skips a put by the read's `held`; with only the index counted, a second cold request for a
+  prompt being written copied its KV, took an `inflight_cap` reserve and cast it, for the
+  server to free it.
+- Test: test_kv_disk `pending_lookup_driver` (a fetch while A's write is pending: m 0, held 64,
+  not worth a put); fails with the old reply (held 0).
+- Caveat: when that pending write then fails, the second request does not write it either; the
+  next request of the prompt does, as for a checkpoint evicted after the read (gen_session.c's
+  shortcut in `prompt_checkpoint`).
+
 ### 2026-12-07: queued checkpoint writes make room for each other (wip/w8-kvstore-rows, ROADMAP 3.9, row 3-71)
 
 - What: `KvDisk.pend` lists the writes `kv_disk_put_prepare` named and `kv_disk_put_finish` has

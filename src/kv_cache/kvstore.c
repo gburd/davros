@@ -472,9 +472,11 @@ static int on_call(void *state, const void *req, size_t sz, xtc_svr_call_t *call
             kv_disk_load(k->disk, id, m, &rep.kv, now_s()) == 0)
             rep.m = m;
         /* After the load: a checkpoint it dropped (a bad checksum, a file gone)
-         * is not held, so this request's own checkpoint replaces it. */
-        int any = -1;
-        rep.held = k->disk ? kv_disk_match_tokens(k->disk, r.key, r.tokens, r.n, r.n, &any) : 0;
+         * is not held, so this request's own checkpoint replaces it. A write
+         * still pending counts as held, as for the server's own check
+         * (worth_writing), so the engine does not copy it again (row 3-72);
+         * only rep.m comes from the disk alone. */
+        rep.held = held_now(k, r.key, r.tokens, r.n);
         if (k->disk) publish(k);
         events_publish(k);   /* a scan or a corrupt file's removal changes the index too */
         (void)xtc_svr_reply(call, &rep, sizeof(rep));

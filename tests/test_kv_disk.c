@@ -960,6 +960,27 @@ static void pending_held_driver(void *arg) {
     atomic_store(&g_ldone, 1);
 }
 
+/* A lookup's held counts a pending write too (row 3-72, review
+ * w8-batch2-5 F4, the reviewer's P1): a fetch of a prompt whose write
+ * waits for the disk loads nothing, but says it is held, so the engine's
+ * kvstore_worth skips copying the same checkpoint again. */
+static void pending_lookup_driver(void *arg) {
+    (void)arg;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    fill(7, 64);
+    RunState s = state(g_k, g_v);
+    int a[64];
+    for (int i = 0; i < 64; i++) a[i] = 9700 + i;
+    TEST_ASSERT_EQ(kvstore_put_state(&g_ls, key0, &s, a, 64, KV_DISK_COLD), 0, "put A");
+    KvFetch f = { key0, a, 64, 0, 64, NULL, 0, -1, NULL, NULL };
+    kvstore_fetch(&g_ls, &f);
+    TEST_ASSERT(f.kv == NULL && f.m == 0, "A loads nothing while its write is pending");
+    TEST_ASSERT_EQ(f.held, 64, "but reads as held");
+    TEST_ASSERT(!kvstore_worth(&g_ls, 64, f.held, KV_DISK_COLD), "so it is not worth a put");
+    wait_puts(1);
+    atomic_store(&g_ldone, 1);
+}
+
 /* Puts queued behind the writer make room for each other (row 3-71,
  * review w8-batch2-5 F3, after the reviewer's P5): two 64-position files
  * written, then three more handed over at once under the 300 ms write,
@@ -1116,6 +1137,7 @@ static void test_writer_protocol(void) {
     run_store_app(extend_driver);
     run_store_app(stray_done_driver);
     run_store_app(pending_held_driver);
+    run_store_app(pending_lookup_driver);
     /* Three 64-position files: kv_disk.c's payload offset is at most 512
      * bytes for 64 positions. */
     KvDiskModel m = model(13);
