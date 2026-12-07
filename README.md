@@ -156,8 +156,9 @@ template; davros replaces it at load with the model card's.
   `DAVROS_BACKEND_PATH`), so `davros` itself needs no Vulkan library. `--gpu-layers N` runs the
   last N layers on the GPU and the rest on the CPU, for a model that does not fit in GPU memory;
   `--placement auto` (the default) measures both devices at startup and picks the split, a CPU
-  and GPU pipeline when that pays, the whole model on the GPU, or the CPU alone when it is faster; `--kv-type i8` halves the GPU's KV
-  cache, and on NVIDIA RTX GPUs Q8_0 prompt steps run on int8 cooperative matrices
+  and GPU pipeline when that pays, the whole model on the GPU, or the CPU alone when it is
+  faster; `--kv-type i8` halves the GPU's KV cache, and on NVIDIA RTX GPUs Q8_0 prompt steps run on
+  int8 cooperative matrices
 - `--device cuda:0,cuda:1` (or `vulkan:0,vulkan:1`, `hip:...`, or a mix) places a model's layers over
   several GPUs; `--tensor-parallel N` splits each layer over N CUDA GPUs of the list (vLLM's
   `--tensor-parallel-size`), and with more GPUs than N the runs of N are pipelined
