@@ -151,23 +151,47 @@ static long long free_ram(void) {
     return fake && *fake ? atoll(fake) : tn_get_free_ram();
 }
 
+/* device_part_ctx's grain and floor, as device_multi's MULTI_CTX_STEP. */
+#define DEVICE_CTX_STEP 256
+
+/* Whether the part of ps's layers at `pos` positions and the KV of slots
+ * requests fit room. The part is counted as it would be made at pos: a
+ * Vulkan part's split-K scratch exists only from 1024 positions (review
+ * w8-place-5b, F8), so a count at the asked context can refuse a part that
+ * fits at a shorter one. */
+static int part_fits_at(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
+                        const TransformerWeights *w, const MoEConfig *mc, const GpuPartSize *ps,
+                        size_t room, int slots, size_t per_pos, int pos) {
+    GpuPartSize at = *ps;
+    at.max_seq = pos;
+    const size_t fixed = device_part_bytes(ops, gd, cfg, w, mc, &at);
+    return (double)fixed + (double)slots * pos * (double)per_pos <= (double)room;
+}
+
 int device_part_ctx(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
                     const TransformerWeights *w, const MoEConfig *mc, const GpuPartSize *ps,
                     size_t room, int slots) {
     const size_t per_pos = ops->kv_bytes_per_pos(gd, cfg, mc, ps->l0, ps->l1);
-    const int floor = ps->max_seq < 256 ? ps->max_seq : 256;
-    GpuPartSize at = *ps;
-    /* Each context is counted as the part would be made at it: a Vulkan
-     * part's split-K scratch exists only from 1024 positions (review
-     * w8-place-5b, F8), so a count at the asked context can refuse a part
-     * that fits at a shorter one. */
-    for (;;) {
-        const size_t fixed = device_part_bytes(ops, gd, cfg, w, mc, &at);
-        const double need = (double)fixed + (double)slots * at.max_seq * (double)per_pos;
-        if (need <= (double)room) return at.max_seq;
-        if (at.max_seq <= floor) return 0;
-        at.max_seq = at.max_seq / 2 > floor ? at.max_seq / 2 : floor;
+    const int want = ps->max_seq;
+    if (part_fits_at(ops, gd, cfg, w, mc, ps, room, slots, per_pos, want)) return want;
+    if (want <= DEVICE_CTX_STEP ||
+        !part_fits_at(ops, gd, cfg, w, mc, ps, room, slots, per_pos, DEVICE_CTX_STEP))
+        return 0;
+    /* Bisect over the multiples of DEVICE_CTX_STEP below want: lo steps
+     * fit, hi + 1 steps do not (or are want itself, which did not). A part
+     * just past its room so loses less than a step, where halving lost
+     * half its context (review w8-place-7 N3: 138 MB of GQA partials took
+     * the 1050 Ti from 61440 positions to 30720). The count grows with the
+     * context, so the largest fitting multiple is found. */
+    int lo = 1, hi = (want - 1) / DEVICE_CTX_STEP;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        if (part_fits_at(ops, gd, cfg, w, mc, ps, room, slots, per_pos, mid * DEVICE_CTX_STEP))
+            lo = mid;
+        else
+            hi = mid - 1;
     }
+    return lo * DEVICE_CTX_STEP;
 }
 
 /* The context per slot that keeps the CPU part's KV (layers [0, cpu_layers)

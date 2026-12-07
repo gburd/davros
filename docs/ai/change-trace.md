@@ -4,6 +4,16 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: a GPU part's context fit steps by 256 positions, not halves (wip/w9-place, row 5-163)
+
+- What: device_part_ctx (cli/device_setup.c) bisects over the multiples of 256 below the asked
+  context for the largest at which the part (counted at that context) and the KV of every
+  request fit; placement_fit_positions (engine/placement.c, the MoE split's fit) walks down by
+  multiples of 256 as placement_fit_ctx does.
+- Why: review w8-place-7 N3: halving made a part a little over its room lose half its context
+  (GQA's 138 MB of partials took the GTX 1050 Ti from 61440 positions to 30720).
+- Affected: src/cli/device_setup.c, src/engine/placement.c, tests/test_placement.c.
+
 ### 2026-12-06: the block cache demotes a conversation to the disk store before it drops it (wip/w8-kv-demote, ROADMAP 3.15, row 3-62)
 
 - What: with `--kv-disk-dir`, `kv_demote_setup` (http_server.c) gives each paged batch core the

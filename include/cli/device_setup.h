@@ -126,11 +126,12 @@ size_t device_part_bytes(const DvBackendOps *ops, DvDevice *gd, const Config *cf
 size_t device_part_room(const DvBackendOps *ops, DvDevice *d, size_t room);
 
 /* The positions per request a part of ps's layers holds on (ops, gd) for
- * `slots` requests: ps->max_seq, halved until the part (device_part_bytes
- * at that context) and the KV of slots requests fit room, but not below
- * min(256, ps->max_seq); 0 when not even that fits, and the part is
- * refused before part_create allocates past the heap. Each step counts
- * the part at its own context, as a backend's scratch can depend on it. */
+ * `slots` requests: ps->max_seq when the part (device_part_bytes at that
+ * context) and the KV of slots requests fit room, else the largest
+ * multiple of 256 below it that fits; 0 when not even min(256,
+ * ps->max_seq) fits, and the part is refused before part_create allocates
+ * past the heap. Each try counts the part at its own context, as a
+ * backend's scratch can depend on it. */
 int device_part_ctx(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
                     const TransformerWeights *w, const MoEConfig *mc, const GpuPartSize *ps,
                     size_t room, int slots);

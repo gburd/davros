@@ -176,7 +176,10 @@ double placement_heap_room(PlacementHeap h) {
 
 int placement_fit_positions(double room, double weights, double kv_per_pos, int slots, int want, int least) {
     int floor = want < least ? want : least, pos = want;
-    while (pos > floor && weights + (double)slots * pos * kv_per_pos > room) pos /= 2;
+    /* Down by multiples of least (placement_fit_ctx's walk), not halves:
+     * a part a little over its room loses a step, not half its context. */
+    while (pos > floor && weights + (double)slots * pos * kv_per_pos > room)
+        pos = (pos - 1) / least * least;
     if (pos < floor) pos = floor;
     return weights + (double)slots * pos * kv_per_pos <= room ? pos : 0;
 }

@@ -882,6 +882,10 @@ static void test_heap_room(void) {
                    "6 GB free, 4 requests: 2048 positions");
     TEST_ASSERT_EQ(placement_fit_positions(placement_heap_room(roomy), w, kv, 4, 100, 256), 100,
                    "a context shorter than the least: kept whole");
+    /* 5-163: 8192 positions are 41 MB over 5.0 GB; the fit keeps 7936,
+     * where halving kept 4096. */
+    TEST_ASSERT_EQ(placement_fit_positions(5.0e9, w, kv, 1, 8192, 256), 7936,
+                   "a little over the room: one 256-position step less");
     TEST_ASSERT_EQ(placement_fit_positions(1e9, 2e9, kv, 1, 4096, 256), 0, "weights alone over the room: 0");
 }
 
@@ -1133,11 +1137,17 @@ static void test_part_ctx(void) {
     GpuPartSize ps = { 0, 24, 4096, 512, 0, DV_ATTN_HEAD };
     /* 1.1 GB: 1.0 GB and the KV of 4096 positions fit only without the
      * scratch; the count at 4096 (1.14 GB) alone is over. */
-    TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1100000000, 1), 512,
-                   "a part over its room at 4096 positions fits at 512, its count without the "
+    TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1100000000, 1), 768,
+                   "a part over its room at 4096 positions fits at 768, its count without the "
                    "scratch");
     TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1200000000, 1), 4096,
                    "room for the scratch: the whole 4096");
+    /* 5-163: 96 KB short of 4096 positions costs one 256-position step,
+     * not half the context. */
+    TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1140000000, 1), 3840,
+                   "a part a little over its room loses one step");
+    TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1150000000, 4), 3328,
+                   "4 requests: the largest multiple of 256 that fits (halving gave 2048)");
     TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1000100000, 1), 0,
                    "not even 256 positions: refused");
     ps.max_seq = 100;

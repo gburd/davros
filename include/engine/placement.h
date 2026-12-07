@@ -257,10 +257,11 @@ typedef struct {
  * VRAM can stall or hang the device instead of failing the allocation. */
 double placement_heap_room(PlacementHeap h);
 
-/* The positions per request a part may hold: want, halved until weights
- * plus the KV of slots requests (kv_per_pos bytes a position each) fit
- * room, but not below min(least, want); 0 when not even that fits, and the
- * mode that needs the part is refused. */
+/* The positions per request a part may hold: want when weights plus the
+ * KV of slots requests (kv_per_pos bytes a position each) fit room, else
+ * the largest multiple of least below it that fits, but not below
+ * min(least, want); 0 when not even that fits, and the mode that needs
+ * the part is refused. */
 int placement_fit_positions(double room, double weights, double kv_per_pos, int slots, int want, int least);
 
 /* The MoE split's hot-expert cache (2026-12-03): the device bytes it may
