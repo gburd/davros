@@ -137,7 +137,7 @@ report §2.1) or plan item that adds it.
 | MiniMax-M2 | checked against a fixture only: its runnable quant is a split GGUF (5.9) and its small quants use expert types without a dot | split GGUF; IQ expert dots |
 | Gemma 2/3 | runs on the CPU (2026-11-21; wikitext PPL +0.09% / +0.28% of llama.cpp) | GPU path |
 | Gemma 1, Gemma 4 E2B/E4B | run on the CPU (2026-12-03; Gemma 4 Q8_0 wikitext PPL +0.14% to +0.68% of llama.cpp by host, BF16 +0.08%) | GPU path; Gemma 4's tool-call and thinking syntax (3.10) |
-| Gemma 4 31B and 26B-A4B | run on the CPU (2026-12-06: per-layer KV heads, V from K, the 26B-A4B's routed experts beside a dense FFN; tiny random checkpoints match transformers fp32 and llama.cpp; the real files answer chat as llama.cpp does; --fit, --fit-measure and --expert-stream refuse the MoE) | GPU path; per-layer KV sizing (row 5-148) |
+| Gemma 4 31B and 26B-A4B | run on the CPU (2026-12-06: per-layer KV heads, V from K, the 26B-A4B's routed experts beside a dense FFN; tiny random checkpoints match transformers fp32 and llama.cpp; the real files answer chat as llama.cpp does; --fit, --fit-measure and --expert-stream refuse the MoE; 2026-12-07: each layer's KV holds its own heads at its own width, the 31B 3840 to 1760 KiB a token in F32, row 5-148) | GPU path; a sliding layer holding only its window (row 5-168) |
 | Gemma 3n | runs on the CPU (2026-12-06, row 5-104; E2B Q8_0 chat as llama.cpp, 0.0016 mean KL) | the GPU path; vision and audio; E4B not checked |
 | Phi-3/3.5/4-mini | runs on the CPU (2026-11-21; PPL -0.47% / -0.15%) | GPU path |
 | Phi-2 | runs on the CPU (2026-12-03; F16 PPL +0.03%) | GPU path |
