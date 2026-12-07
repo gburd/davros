@@ -868,14 +868,32 @@ static void part12_drafts(LoadedModel *M) {
  * decode rows 34-39 land in the second pass. Their logits must keep the
  * bits of the 40-row step alone. Run on the device's default kernels
  * (q8mm 0) and with integer dots and matmul_q8 forced on (q8mm 1: past 32
- * rows, where the integer-dot pipelines exist). Skipped when the 40-row step's kernels
+ * rows, where the integer-dot pipelines exist; skipped on a GPU whose integer
+ * dots are emulated). Skipped when the 40-row step's kernels
  * stop short of 65 rows (cooperative matrices: matmul_cm_s ends at 64). */
 static void part12b_wide_drafts(LoadedModel *M, int q8mm) {
     enum { D = 40, X = 30, R = D + X };
     char err[256] = "";
     const char *dv = getenv("DAVROS_VK_DEVICE");
     int V = M->config.vocab_size;
-    if (q8mm) { setenv("DAVROS_VK_IDOT", "1", 1); setenv("DAVROS_VK_Q8MM", "1", 1); }
+    if (q8mm) {
+        /* A GPU whose integer dots are emulated (vk.c leaves them off unless forced: a UHD
+         * 630's 70-row step took 17-20 s of i915's 20 s request timeout with Qwen3-0.6B, and
+         * failed when the host was loaded, row 1-13) never runs matmul_q8 unforced; llvmpipe
+         * still covers the forced path. */
+        unsetenv("DAVROS_VK_IDOT");
+        VkCtx *pv = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
+        const int run = pv && (vk_has_idot(pv) || vk_is_cpu_device(pv));
+        if (pv) vk_close(pv);
+        if (!run) {
+            printf("  (integer dots emulated on this GPU) wide drafts with matmul_q8 forced "
+                   "skipped\n");
+            setenv("DAVROS_VK_IDOT", "0", 1);
+            return;
+        }
+        setenv("DAVROS_VK_IDOT", "1", 1);
+        setenv("DAVROS_VK_Q8MM", "1", 1);
+    }
     else unsetenv("DAVROS_VK_IDOT");
     unsetenv("DAVROS_VK_KV");
     VkCtx *vk = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
