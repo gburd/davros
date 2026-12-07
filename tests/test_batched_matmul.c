@@ -45,6 +45,19 @@ static void fill_floats(float *x, int count, unsigned seed) {
     }
 }
 
+/* Activations with a full 24-bit mantissa (32 random bits each), so a
+ * product of one with a small integer weight rounds: a fused multiply-add
+ * and a multiply then an add give different bits, which fill_floats' 16-bit
+ * values (exact products) cannot show. */
+static void fill_floats_full(float *x, int count, unsigned seed) {
+    for (int i = 0; i < count; i++) {
+        seed = seed * 1103515245 + 12345;
+        const unsigned hi = seed >> 16;
+        seed = seed * 1103515245 + 12345;
+        x[i] = (float)((double)((hi << 16) ^ (seed >> 16)) / 4294967296.0 * 2.0 - 1.0);
+    }
+}
+
 /* Random RAW u16 bit patterns can land on F16/BF16's NaN/Inf encodings
  * (all-ones exponent field) -- comparing NaN via `diff > tol` is always
  * false in C, which would silently let a real kernel mismatch pass. These
@@ -211,8 +224,14 @@ static void test_bf16_batch_matches_single(void) {
 }
 
 /* ── INT8 (block-quantized) batched vs. N single-vector reference calls ──── */
+/* Bit for bit (ROADMAP 3.18, row 3-65) where parallel_matmul_i8_tokens runs
+ * (no AVX-512): n = 85 has a last block of 21 (an 8-lane part and a scalar
+ * tail), and 5 tokens a last tile of one. With AVX-512 the batched kernel
+ * keeps its own order (row 3-65's AVX-512 INT8 leg): within TOL there. */
 static void test_i8_batch_matches_single(void) {
-    int n = 80, d = 6, n_tokens = 4; /* n spans >1 TN_CLS_QUANT_BLOCK (32) */
+    /* 2, 5 and 11 tokens: a partial tile alone, and whole tiles plus one. */
+    static const int counts[3] = { 2, 5, 11 };
+    int n = 85, d = 6, n_tokens = 11;
     int n_blocks = (n + TN_CLS_QUANT_BLOCK - 1) / TN_CLS_QUANT_BLOCK;
 
     tn_u8 *w = (tn_u8 *)malloc((size_t)n * d);
@@ -222,27 +241,42 @@ static void test_i8_batch_matches_single(void) {
     for (int i = 0; i < d * n_blocks; i++) scales[i] = 0.01f + 0.001f * (float)i;
 
     float *x = (float *)malloc((size_t)n_tokens * n * sizeof(float));
-    fill_floats(x, n_tokens * n, 777);
+    fill_floats_full(x, n_tokens * n, 777);
 
     float *out_batch = (float *)malloc((size_t)n_tokens * d * sizeof(float));
-    tn_matmul_i8_batch(out_batch, x, w, scales, n, d, n_tokens, NULL);
-
     float *out_ref = (float *)malloc((size_t)d * sizeof(float));
+    const int same_order = parallel_matmul_i8_tokens(out_ref, x, w, scales, n, 1, 1, NULL);
     int all_match = 1;
-    for (int k = 0; k < n_tokens; k++) {
-        parallel_matmul_i8(out_ref, x + (size_t)k * n, w, scales, n, d, NULL);
-        for (int i = 0; i < d; i++) {
-            if (fabsf(out_ref[i] - out_batch[(size_t)k * d + i]) > TOL) all_match = 0;
+    for (int c = 0; c < 3; c++) {
+        tn_matmul_i8_batch(out_batch, x, w, scales, n, d, counts[c], NULL);
+        for (int k = 0; k < counts[c]; k++) {
+            parallel_matmul_i8(out_ref, x + (size_t)k * n, w, scales, n, d, NULL);
+            for (int i = 0; i < d; i++) {
+                const float got = out_batch[(size_t)k * d + i];
+                if (same_order ? memcmp(&got, &out_ref[i], sizeof(got)) != 0
+                               : fabsf(out_ref[i] - got) > TOL)
+                    all_match = 0;
+            }
         }
     }
-    TEST_ASSERT(all_match, "INT8 batched matmul matches N single-vector calls");
+    if (same_order)
+        TEST_ASSERT(all_match, "INT8 batched matmul has the bits of N single-vector calls");
+    else
+        TEST_ASSERT(all_match, "INT8 batched matmul matches N single-vector calls (AVX-512: "
+                               "its own order, row 3-65)");
+    tn_matmul_i8_batch(out_batch, x, w, scales, n, d, 1, NULL);
+    parallel_matmul_i8(out_ref, x, w, scales, n, d, NULL);
+    TEST_ASSERT(memcmp(out_batch, out_ref, (size_t)d * sizeof(float)) == 0,
+                "a one-token INT8 batched call has the single call's bits (every ISA)");
 
     free(w); free(scales); free(x); free(out_batch); free(out_ref);
 }
 
 /* ── INT4 (packed, block-quantized) batched vs. N single-vector calls ────── */
+/* Bit for bit, as the INT8 case (an odd n: a last packed byte half used). */
 static void test_i4_batch_matches_single(void) {
-    int n = 80, d = 6, n_tokens = 4;
+    static const int counts[3] = { 2, 5, 11 };
+    int n = 85, d = 6, n_tokens = 11;
     int n_blocks = (n + TN_CLS_QUANT_BLOCK - 1) / TN_CLS_QUANT_BLOCK;
     size_t row_bytes = ((size_t)n + 1) / 2;
 
@@ -253,20 +287,20 @@ static void test_i4_batch_matches_single(void) {
     for (int i = 0; i < d * n_blocks; i++) scales[i] = 0.02f + 0.002f * (float)i;
 
     float *x = (float *)malloc((size_t)n_tokens * n * sizeof(float));
-    fill_floats(x, n_tokens * n, 888);
+    fill_floats_full(x, n_tokens * n, 888);
 
     float *out_batch = (float *)malloc((size_t)n_tokens * d * sizeof(float));
-    tn_matmul_i4_batch(out_batch, x, w, scales, n, d, n_tokens, NULL);
-
     float *out_ref = (float *)malloc((size_t)d * sizeof(float));
     int all_match = 1;
-    for (int k = 0; k < n_tokens; k++) {
-        parallel_matmul_i4(out_ref, x + (size_t)k * n, w, scales, n, d, NULL);
-        for (int i = 0; i < d; i++) {
-            if (fabsf(out_ref[i] - out_batch[(size_t)k * d + i]) > TOL) all_match = 0;
+    for (int c = 0; c < 3; c++) {
+        tn_matmul_i4_batch(out_batch, x, w, scales, n, d, counts[c], NULL);
+        for (int k = 0; k < counts[c]; k++) {
+            parallel_matmul_i4(out_ref, x + (size_t)k * n, w, scales, n, d, NULL);
+            all_match &= memcmp(out_ref, out_batch + (size_t)k * d,
+                                (size_t)d * sizeof(float)) == 0;
         }
     }
-    TEST_ASSERT(all_match, "INT4 batched matmul matches N single-vector calls");
+    TEST_ASSERT(all_match, "INT4 batched matmul has the bits of N single-vector calls");
 
     free(w); free(scales); free(x); free(out_batch); free(out_ref);
 }

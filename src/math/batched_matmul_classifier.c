@@ -2,23 +2,14 @@
 #include "math/parallel_matmul.h"
 #include "math/simd_dispatch.h"
 #include "core/weights.h"
-#include <stdint.h>
 #include <stdlib.h>
-#include <string.h>
 
 /**
  * Batched classifier-format matmuls (BF16 / block-quantized INT8 / packed
  * INT4). See include/math/batched_matmul.h for the layout convention and
- * the bandwidth-reuse rationale.
- *
- * 2026-09-24 rewrite: see batched_matmul_f16.c's matching header comment for
- * the full root-cause writeup (docs/ai/mistakes.md has the real-model
- * measurement). Same fix applied to all three formats here: dequantize each
- * row to F32 ONCE per row, then reuse the SIMD-dispatched tn_vec_dot() for
- * each of the n_tokens dot products against that row -- the classifier
- * matmul's output width is vocab_size (tens of thousands for real models),
- * making it one of the largest-FLOP calls in the whole forward pass, so a
- * scalar-per-token accumulator here was especially costly.
+ * the bandwidth-reuse rationale. Each format runs parallel_matmul.c's
+ * tokens kernel, which streams a weight row once for a tile of tokens and
+ * sums each token in its one-row kernel's order (ROADMAP 3.18).
  */
 
 /* ── BF16 ────────────────────────────────────────────────────────────────── */
@@ -31,8 +22,13 @@ void tn_matmul_bf16_batch(float *out, const float *x, const tn_u16 *w,
     parallel_matmul_bf16_tokens(out, x, w, n, d, n_tokens, tp);
 }
 
-/* ── INT8, block-quantized (TN_CLS_QUANT_BLOCK elements/block) ────────────── */
+/* ── INT8 and INT4 (block-quantized, TN_CLS_QUANT_BLOCK elements/block) ──── */
 
+/* Each token summed block by block as parallel_matmul_i8/i4 sum one row, so
+ * a row's logits do not depend on whether it shares its step (row 3-65).
+ * INT8 with AVX-512 keeps the task below: each row widened to F32 once, then
+ * tn_vec_dot per token, faster there than any form in the one-row order
+ * (see parallel_matmul.c), with bits that differ from the one-row kernel's. */
 typedef struct {
     float       *out;
     const float *x;
@@ -98,6 +94,9 @@ static void matmul_i8_batch_task(void *arg, int thread_id, int start, int end) {
 
 void tn_matmul_i8_batch(float *out, const float *x, const tn_u8 *w,
                          const float *scales, int n, int d, int n_tokens, ThreadPool *tp) {
+    /* One token: the one-row kernel, whose bits the tokens kernel copies. */
+    if (n_tokens == 1) { parallel_matmul_i8(out, x, w, scales, n, d, tp); return; }
+    if (parallel_matmul_i8_tokens(out, x, w, scales, n, d, n_tokens, tp)) return;
     int n_blocks = (n + TN_CLS_QUANT_BLOCK - 1) / TN_CLS_QUANT_BLOCK;
     I8BatchArgs args = {
         .out = out, .x = x, .w = w, .scales = scales,
@@ -110,86 +109,8 @@ void tn_matmul_i8_batch(float *out, const float *x, const tn_u8 *w,
     threadpool_dispatch(tp, matmul_i8_batch_task, &args, d);
 }
 
-/* ── INT4, packed 2/byte, block-quantized ──────────────────────────────────
- * Unsigned storage with +8 bias: signed value + 8 -> [1, 15]. */
-
-typedef struct {
-    float       *out;
-    const float *x;
-    const tn_u8 *w;
-    const float *scales;
-    int n, d, n_tokens, n_blocks;
-} I4BatchArgs;
-
-static void matmul_i4_batch_task(void *arg, int thread_id, int start, int end) {
-    (void)thread_id;
-    const I4BatchArgs *a = (const I4BatchArgs *)arg;
-    size_t row_bytes = ((size_t)a->n + 1) / 2;
-    const int nb = a->n_blocks;
-
-    float *row_f32 = (float *)malloc((size_t)a->n * sizeof(float));
-    if (!row_f32) {
-        for (int i = start; i < end; i++) {
-            const tn_u8 *row = a->w + (size_t)i * row_bytes;
-            const float *row_scales = a->scales + (size_t)i * nb;
-            for (int k = 0; k < a->n_tokens; k++) {
-                const float *xk = a->x + (size_t)k * a->n;
-                float total = 0.0f;
-                for (int b = 0; b < nb; b++) {
-                    int blk_start = b * TN_CLS_QUANT_BLOCK;
-                    int blk_len = a->n - blk_start;
-                    if (blk_len > TN_CLS_QUANT_BLOCK) blk_len = TN_CLS_QUANT_BLOCK;
-                    const float *bx = xk + blk_start;
-                    float val = 0.0f;
-                    for (int j = 0; j < blk_len; j++) {
-                        int abs_j = blk_start + j;
-                        int nibble;
-                        if (abs_j & 1) nibble = (row[abs_j / 2] >> 4) & 0x0F;
-                        else nibble = row[abs_j / 2] & 0x0F;
-                        val += (float)(nibble - 8) * bx[j];
-                    }
-                    total += val * row_scales[b];
-                }
-                a->out[(size_t)k * a->d + i] = total;
-            }
-        }
-        return;
-    }
-
-    for (int i = start; i < end; i++) {
-        const tn_u8 *row = a->w + (size_t)i * row_bytes;
-        const float *row_scales = a->scales + (size_t)i * nb;
-        for (int b = 0; b < nb; b++) {
-            int blk_start = b * TN_CLS_QUANT_BLOCK;
-            int blk_len = a->n - blk_start;
-            if (blk_len > TN_CLS_QUANT_BLOCK) blk_len = TN_CLS_QUANT_BLOCK;
-            float s = row_scales[b];
-            for (int j = 0; j < blk_len; j++) {
-                int abs_j = blk_start + j;
-                int nibble;
-                if (abs_j & 1) nibble = (row[abs_j / 2] >> 4) & 0x0F;
-                else nibble = row[abs_j / 2] & 0x0F;
-                row_f32[abs_j] = (float)(nibble - 8) * s;
-            }
-        }
-        for (int k = 0; k < a->n_tokens; k++) {
-            const float *xk = a->x + (size_t)k * a->n;
-            a->out[(size_t)k * a->d + i] = tn_vec_dot(row_f32, xk, a->n);
-        }
-    }
-    free(row_f32);
-}
-
 void tn_matmul_i4_batch(float *out, const float *x, const tn_u8 *w,
                          const float *scales, int n, int d, int n_tokens, ThreadPool *tp) {
-    int n_blocks = (n + TN_CLS_QUANT_BLOCK - 1) / TN_CLS_QUANT_BLOCK;
-    I4BatchArgs args = {
-        .out = out, .x = x, .w = w, .scales = scales,
-        .n = n, .d = d, .n_tokens = n_tokens, .n_blocks = n_blocks
-    };
-    if (!tp) {
-        matmul_i4_batch_task(&args, 0, 0, d);
-        return;
-    }
-    threadpool_dispatch(tp, matmul_i4_batch_task, &args, d);
+    if (n_tokens == 1) { parallel_matmul_i4(out, x, w, scales, n, d, tp); return; }
+    parallel_matmul_i4_tokens(out, x, w, scales, n, d, n_tokens, tp);
 }

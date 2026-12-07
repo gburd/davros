@@ -434,6 +434,18 @@ void parallel_matmul_i8(float *out, const float *x, const tn_u8 *w, const float 
     KCOPY_PICK(parallel_matmul_i8)(out, x, w, scales, n, d, tp);
 }
 
+KCOPY_DECL(parallel_matmul_i4_tokens);
+void parallel_matmul_i4_tokens(float *out, const float *x, const tn_u8 *w, const float *scales,
+                               int n, int d, int n_tokens, ThreadPool *tp) {
+    KCOPY_PICK(parallel_matmul_i4_tokens)(out, x, w, scales, n, d, n_tokens, tp);
+}
+
+KCOPY_DECL(parallel_matmul_i8_tokens);
+int parallel_matmul_i8_tokens(float *out, const float *x, const tn_u8 *w, const float *scales,
+                              int n, int d, int n_tokens, ThreadPool *tp) {
+    return KCOPY_PICK(parallel_matmul_i8_tokens)(out, x, w, scales, n, d, n_tokens, tp);
+}
+
 KCOPY_DECL(parallel_ternary_matmul);
 void parallel_ternary_matmul(float *out, const float *x, const tn_i8 *w, int n, int d, float scale,
                              ThreadPool *tp) {

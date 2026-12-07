@@ -123,4 +123,15 @@ void parallel_matmul_i8(float *out, const float *x, const tn_u8 *w,
 void parallel_matmul_i4(float *out, const float *x, const tn_u8 *w,
                           const float *scales, int n, int d, ThreadPool *tp);
 
+/* Multi-token INT8 and INT4 classifier matmuls: x [n_tokens][n] -> out
+ * [n_tokens][d], each weight slice converted once for up to four tokens.
+ * A token's logits have the bits parallel_matmul_i8/i4 give it alone
+ * (ROADMAP 3.18, row 3-65). parallel_matmul_i8_tokens returns 1 when it
+ * wrote out, 0 in a build or copy with AVX-512, where the caller keeps the
+ * faster widen-then-tn_vec_dot kernel (and its different bits). */
+int parallel_matmul_i8_tokens(float *out, const float *x, const tn_u8 *w, const float *scales,
+                              int n, int d, int n_tokens, ThreadPool *tp);
+void parallel_matmul_i4_tokens(float *out, const float *x, const tn_u8 *w, const float *scales,
+                               int n, int d, int n_tokens, ThreadPool *tp);
+
 #endif /* TN_PARALLEL_MATMUL_H */

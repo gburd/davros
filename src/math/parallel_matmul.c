@@ -650,6 +650,108 @@ typedef struct {
     int n, d, n_blocks;
 } ParallelMatmulI8Args;
 
+/* Tokens per tile of the classifier's batched INT8 and INT4 tasks: each
+ * weight slice is converted once for that many tokens (row 3-65). NEON has
+ * 32 vector registers: two accumulators a token fit 8 tokens. */
+#if TN_HAS_NEON
+#define CLS_TOK_TILE 8
+#else
+#define CLS_TOK_TILE 4
+#endif
+
+/* MSVC has no always_inline. The block dots below inline into the tokens
+ * tasks with a constant token count. */
+#if defined(__GNUC__)
+#define CLS_INLINE static inline __attribute__((always_inline))
+#else
+#define CLS_INLINE static inline
+#endif
+
+#if TN_HAS_AVX2 && !TN_HAS_AVX512
+static inline float cls_hsum8(__m256 acc) {
+    __m128 hi   = _mm256_extractf128_ps(acc, 1);
+    __m128 lo   = _mm256_castps256_ps128(acc);
+    __m128 sum4 = _mm_add_ps(lo, hi);
+    __m128 shuf = _mm_movehdup_ps(sum4);
+    __m128 sum2 = _mm_add_ps(sum4, shuf);
+    return _mm_cvtss_f32(_mm_add_ss(sum2, _mm_movehl_ps(sum2, sum2)));
+}
+#endif
+
+#if TN_HAS_NEON
+/* Eight weights stored with a +bias, as two float32x4_t (exact). */
+static inline void cls_u8x8_f32(uint8x8_t u, uint8_t bias, float32x4_t *lo, float32x4_t *hi) {
+    const int16x8_t s = vreinterpretq_s16_u16(vsubl_u8(u, vdup_n_u8(bias)));
+    *lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(s)));
+    *hi = vcvtq_f32_s32(vmovl_s16(vget_high_s16(s)));
+}
+
+/* Eight INT4 values (low nibble first) from p[0, 4), one to a byte. */
+static inline uint8x8_t cls_i4x8(const tn_u8 *p) {
+    tn_u32 packed4;
+    memcpy(&packed4, p, 4);
+    const uint8x8_t b = vreinterpret_u8_u32(vdup_n_u32(packed4));
+    return vzip1_u8(vand_u8(b, vdup_n_u8(0x0F)), vshr_n_u8(b, 4));
+}
+#endif
+
+typedef struct {
+    float       *out;
+    const float *x;          /* [n_tokens][n] */
+    const tn_u8 *w;
+    const float *scales;
+    int n, d, n_blocks, n_tokens;
+} ParallelMatmulClsTokArgs;
+
+/* INT8 below AVX-512 only. With AVX-512, tn_matmul_i8_batch keeps its
+ * widen + tn_vec_dot task, which is faster there than a block-order kernel
+ * (one horizontal add per block); its bits differ from the one-row
+ * kernel's (row 3-65). */
+#if !TN_HAS_AVX512
+/* The dot of one INT8 block, brow[0, len) stored with a +128 bias, with nt
+ * tokens' slices bx[t], into val[t]: matmul_i8_task's steps for one block
+ * (an 8-lane (AVX2) or two 4-lane (NEON) fused chains over whole slices
+ * and their horizontal add, then the scalar tail), so a batched step gives
+ * a token the bits it gets alone (ROADMAP 3.18, row 3-65). NB: a change to
+ * matmul_i8_task's order must be made here too; test_i8_batch_matches_single
+ * compares the two by bits. */
+CLS_INLINE void i8_block_dots(const tn_u8 *brow, const float *const *bx, int nt, int len,
+                              float *val) {
+    int j = 0;
+#if TN_HAS_AVX2
+    __m256 acc[CLS_TOK_TILE];
+    for (int t = 0; t < nt; t++) acc[t] = _mm256_setzero_ps();
+    for (; j + 7 < len; j += 8) {
+        __m128i u8_8  = _mm_loadl_epi64((const __m128i *)&brow[j]);
+        __m256i u32_8 = _mm256_cvtepu8_epi32(u8_8);
+        __m256i s32_8 = _mm256_sub_epi32(u32_8, _mm256_set1_epi32(128));
+        __m256  wv    = _mm256_cvtepi32_ps(s32_8);
+        for (int t = 0; t < nt; t++)
+            acc[t] = _mm256_fmadd_ps(wv, _mm256_loadu_ps(&bx[t][j]), acc[t]);
+    }
+    for (int t = 0; t < nt; t++) val[t] = cls_hsum8(acc[t]);
+#elif TN_HAS_NEON
+    float32x4_t s0[CLS_TOK_TILE], s1[CLS_TOK_TILE];
+    for (int t = 0; t < nt; t++) s0[t] = s1[t] = vdupq_n_f32(0.0f);
+    for (; j + 7 < len; j += 8) {
+        float32x4_t w0, w1;
+        cls_u8x8_f32(vld1_u8(&brow[j]), 128, &w0, &w1);
+        for (int t = 0; t < nt; t++) {
+            s0[t] = vfmaq_f32(s0[t], w0, vld1q_f32(&bx[t][j]));
+            s1[t] = vfmaq_f32(s1[t], w1, vld1q_f32(&bx[t][j + 4]));
+        }
+    }
+    for (int t = 0; t < nt; t++) val[t] = vaddvq_f32(vaddq_f32(s0[t], s1[t]));
+#else
+    for (int t = 0; t < nt; t++) val[t] = 0.0f;
+#endif
+    for (; j < len; j++) {
+        const float wv = (float)((int)brow[j] - 128);
+        for (int t = 0; t < nt; t++) val[t] += wv * bx[t][j];
+    }
+}
+#endif /* !TN_HAS_AVX512 */
+
 static void matmul_i8_task(void *arg, int thread_id, int start, int end) {
     (void)thread_id;
     const ParallelMatmulI8Args *a = (const ParallelMatmulI8Args *)arg;
@@ -696,6 +798,17 @@ static void matmul_i8_task(void *arg, int thread_id, int start, int end) {
             __m128 shuf = _mm_movehdup_ps(sum4);
             __m128 sum2 = _mm_add_ps(sum4, shuf);
             val = _mm_cvtss_f32(_mm_add_ss(sum2, _mm_movehl_ps(sum2, sum2)));
+#elif TN_HAS_NEON
+            /* Two 4-lane fused chains over 8 columns a step, added and
+             * reduced by vaddvq_f32. */
+            float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0;
+            for (; j + 7 < blk_len; j += 8) {
+                float32x4_t w0, w1;
+                cls_u8x8_f32(vld1_u8(&brow[j]), 128, &w0, &w1);
+                s0 = vfmaq_f32(s0, w0, vld1q_f32(&bx[j]));
+                s1 = vfmaq_f32(s1, w1, vld1q_f32(&bx[j + 4]));
+            }
+            val = vaddvq_f32(vaddq_f32(s0, s1));
 #else
             val = 0.0f;
 #endif
@@ -707,6 +820,55 @@ static void matmul_i8_task(void *arg, int thread_id, int start, int end) {
         a->out[i] = total;
     }
 }
+
+#if !TN_HAS_AVX512
+/* Tokens [k0, k0 + nt) against row i: one tile. nt is a constant at each
+ * call (matmul_i8_tokens_task), so the block dots unroll for it. */
+CLS_INLINE void i8_tile(const ParallelMatmulClsTokArgs *a, int i, int k0, int nt) {
+    const int nb = a->n_blocks;
+    const tn_u8 *row = a->w + (size_t)i * a->n;
+    const float *row_scales = a->scales + (size_t)i * nb;
+    float total[CLS_TOK_TILE] = { 0 };
+    for (int b = 0; b < nb; b++) {
+        const int blk_start = b * TN_CLS_QUANT_BLOCK;
+        int blk_len = a->n - blk_start;
+        if (blk_len > TN_CLS_QUANT_BLOCK) blk_len = TN_CLS_QUANT_BLOCK;
+        const float *bx[CLS_TOK_TILE];
+        for (int t = 0; t < nt; t++) bx[t] = a->x + (size_t)(k0 + t) * a->n + blk_start;
+        float val[CLS_TOK_TILE];
+        i8_block_dots(row + blk_start, bx, nt, blk_len, val);
+        for (int t = 0; t < nt; t++) total[t] += val[t] * row_scales[b];
+    }
+    for (int t = 0; t < nt; t++) a->out[(size_t)(k0 + t) * a->d + i] = total[t];
+}
+
+/* Rows [start, end) against every token, CLS_TOK_TILE tokens at a time,
+ * then the rest as one tile of their count, each tile converting the row's
+ * weights once. Each token's logit is matmul_i8_task's for that token,
+ * whatever its tile. */
+static void matmul_i8_tokens_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const ParallelMatmulClsTokArgs *a = (const ParallelMatmulClsTokArgs *)arg;
+    const int nk = a->n_tokens;
+    for (int i = start; i < end; i++) {
+        int k0 = 0;
+        for (; k0 + CLS_TOK_TILE <= nk; k0 += CLS_TOK_TILE) i8_tile(a, i, k0, CLS_TOK_TILE);
+        /* A constant count at each call, so the block dots unroll for it. */
+        switch (nk - k0) {
+#if CLS_TOK_TILE > 4
+        case 7: i8_tile(a, i, k0, 7); break;
+        case 6: i8_tile(a, i, k0, 6); break;
+        case 5: i8_tile(a, i, k0, 5); break;
+        case 4: i8_tile(a, i, k0, 4); break;
+#endif
+        case 3: i8_tile(a, i, k0, 3); break;
+        case 2: i8_tile(a, i, k0, 2); break;
+        case 1: i8_tile(a, i, k0, 1); break;
+        default: break;
+        }
+    }
+}
+#endif /* !TN_HAS_AVX512 */
 
 /* ── INT4 classifier matmul ─────────────────────────────────────────────────
  *
@@ -726,6 +888,70 @@ typedef struct {
     const float *scales;    /* d * n_blocks block scales */
     int n, d, n_blocks;
 } ParallelMatmulI4Args;
+
+/* The dot of one INT4 block with nt tokens' slices bx[t], into val[t]:
+ * brow holds the block's values two to a byte (low nibble first, +8 bias),
+ * from an even column: matmul_i4_task's steps for one block, as
+ * i8_block_dots holds matmul_i8_task's (test_i4_batch_matches_single). */
+CLS_INLINE void i4_block_dots(const tn_u8 *brow, const float *const *bx, int nt, int len,
+                              float *val) {
+    int j = 0;
+#if TN_HAS_AVX512
+    __m512 acc[CLS_TOK_TILE];
+    for (int t = 0; t < nt; t++) acc[t] = _mm512_setzero_ps();
+    for (; j + 15 < len; j += 16) {
+        __m128i packed8 = _mm_loadl_epi64((const __m128i *)(brow + j/2));
+        __m128i mask4 = _mm_set1_epi8(0x0F);
+        __m128i lo_8 = _mm_and_si128(packed8, mask4);
+        __m128i hi_8 = _mm_and_si128(_mm_srli_epi16(packed8, 4), mask4);
+        __m128i interleaved = _mm_unpacklo_epi8(lo_8, hi_8);
+        __m512i u32_16 = _mm512_cvtepu8_epi32(interleaved);
+        __m512i s32_16 = _mm512_sub_epi32(u32_16, _mm512_set1_epi32(8));
+        __m512  wv     = _mm512_cvtepi32_ps(s32_16);
+        for (int t = 0; t < nt; t++)
+            acc[t] = _mm512_fmadd_ps(wv, _mm512_loadu_ps(&bx[t][j]), acc[t]);
+    }
+    for (int t = 0; t < nt; t++) val[t] = _mm512_reduce_add_ps(acc[t]);
+#elif TN_HAS_AVX2
+    __m256 acc[CLS_TOK_TILE];
+    for (int t = 0; t < nt; t++) acc[t] = _mm256_setzero_ps();
+    for (; j + 7 < len; j += 8) {
+        /* Unpack 8 INT4 values from 4 packed bytes */
+        tn_u32 packed4;
+        memcpy(&packed4, brow + j/2, 4);
+        __m128i packed8 = _mm_cvtsi32_si128((int)packed4);
+        __m128i mask4 = _mm_set1_epi8(0x0F);
+        __m128i lo_8 = _mm_and_si128(packed8, mask4);
+        __m128i hi_8 = _mm_and_si128(_mm_srli_epi16(packed8, 4), mask4);
+        __m128i interleaved = _mm_unpacklo_epi8(lo_8, hi_8); /* 8 uint4 as uint8 (low 8 bytes) */
+        __m256i u32_8 = _mm256_cvtepu8_epi32(interleaved);
+        __m256i s32_8 = _mm256_sub_epi32(u32_8, _mm256_set1_epi32(8));
+        __m256  wv    = _mm256_cvtepi32_ps(s32_8);
+        for (int t = 0; t < nt; t++)
+            acc[t] = _mm256_fmadd_ps(wv, _mm256_loadu_ps(&bx[t][j]), acc[t]);
+    }
+    for (int t = 0; t < nt; t++) val[t] = cls_hsum8(acc[t]);
+#elif TN_HAS_NEON
+    float32x4_t s0[CLS_TOK_TILE], s1[CLS_TOK_TILE];
+    for (int t = 0; t < nt; t++) s0[t] = s1[t] = vdupq_n_f32(0.0f);
+    for (; j + 7 < len; j += 8) {
+        float32x4_t w0, w1;
+        cls_u8x8_f32(cls_i4x8(brow + j/2), 8, &w0, &w1);
+        for (int t = 0; t < nt; t++) {
+            s0[t] = vfmaq_f32(s0[t], w0, vld1q_f32(&bx[t][j]));
+            s1[t] = vfmaq_f32(s1[t], w1, vld1q_f32(&bx[t][j + 4]));
+        }
+    }
+    for (int t = 0; t < nt; t++) val[t] = vaddvq_f32(vaddq_f32(s0[t], s1[t]));
+#else
+    for (int t = 0; t < nt; t++) val[t] = 0.0f;
+#endif
+    for (; j < len; j++) {
+        const int nibble = (j & 1) ? (brow[j / 2] >> 4) & 0x0F : brow[j / 2] & 0x0F;
+        const float wv = (float)(nibble - 8);
+        for (int t = 0; t < nt; t++) val[t] += wv * bx[t][j];
+    }
+}
 
 static void matmul_i4_task(void *arg, int thread_id, int start, int end) {
     (void)thread_id;
@@ -788,6 +1014,16 @@ static void matmul_i4_task(void *arg, int thread_id, int start, int end) {
             __m128 shuf = _mm_movehdup_ps(sum4);
             __m128 sum2 = _mm_add_ps(sum4, shuf);
             val = _mm_cvtss_f32(_mm_add_ss(sum2, _mm_movehl_ps(sum2, sum2)));
+#elif TN_HAS_NEON
+            /* matmul_i8_task's NEON steps on eight values from four bytes. */
+            float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0;
+            for (; j + 7 < blk_len; j += 8) {
+                float32x4_t w0, w1;
+                cls_u8x8_f32(cls_i4x8(brow + j/2), 8, &w0, &w1);
+                s0 = vfmaq_f32(s0, w0, vld1q_f32(&bx[j]));
+                s1 = vfmaq_f32(s1, w1, vld1q_f32(&bx[j + 4]));
+            }
+            val = vaddvq_f32(vaddq_f32(s0, s1));
 #else
             val = 0.0f;
 #endif
@@ -801,6 +1037,49 @@ static void matmul_i4_task(void *arg, int thread_id, int start, int end) {
             total += val * row_scales[b];
         }
         a->out[i] = total;
+    }
+}
+
+/* i8_tile for INT4 rows. */
+CLS_INLINE void i4_tile(const ParallelMatmulClsTokArgs *a, int i, int k0, int nt) {
+    const size_t row_bytes = ((size_t)a->n + 1) / 2;
+    const int nb = a->n_blocks;
+    const tn_u8 *row = a->w + (size_t)i * row_bytes;
+    const float *row_scales = a->scales + (size_t)i * nb;
+    float total[CLS_TOK_TILE] = { 0 };
+    for (int b = 0; b < nb; b++) {
+        const int blk_start = b * TN_CLS_QUANT_BLOCK;
+        int blk_len = a->n - blk_start;
+        if (blk_len > TN_CLS_QUANT_BLOCK) blk_len = TN_CLS_QUANT_BLOCK;
+        const float *bx[CLS_TOK_TILE];
+        for (int t = 0; t < nt; t++) bx[t] = a->x + (size_t)(k0 + t) * a->n + blk_start;
+        float val[CLS_TOK_TILE];
+        i4_block_dots(row + blk_start / 2, bx, nt, blk_len, val);
+        for (int t = 0; t < nt; t++) total[t] += val[t] * row_scales[b];
+    }
+    for (int t = 0; t < nt; t++) a->out[(size_t)(k0 + t) * a->d + i] = total[t];
+}
+
+/* matmul_i8_tokens_task for INT4 rows. */
+static void matmul_i4_tokens_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const ParallelMatmulClsTokArgs *a = (const ParallelMatmulClsTokArgs *)arg;
+    const int nk = a->n_tokens;
+    for (int i = start; i < end; i++) {
+        int k0 = 0;
+        for (; k0 + CLS_TOK_TILE <= nk; k0 += CLS_TOK_TILE) i4_tile(a, i, k0, CLS_TOK_TILE);
+        switch (nk - k0) {
+#if CLS_TOK_TILE > 4
+        case 7: i4_tile(a, i, k0, 7); break;
+        case 6: i4_tile(a, i, k0, 6); break;
+        case 5: i4_tile(a, i, k0, 5); break;
+        case 4: i4_tile(a, i, k0, 4); break;
+#endif
+        case 3: i4_tile(a, i, k0, 3); break;
+        case 2: i4_tile(a, i, k0, 2); break;
+        case 1: i4_tile(a, i, k0, 1); break;
+        default: break;
+        }
     }
 }
 
@@ -832,4 +1111,30 @@ void parallel_matmul_i8(float *out, const float *x, const tn_u8 *w,
     }
 
     threadpool_dispatch(tp, matmul_i8_task, &args, d);
+}
+
+int parallel_matmul_i8_tokens(float *out, const float *x, const tn_u8 *w, const float *scales,
+                              int n, int d, int n_tokens, ThreadPool *tp) {
+#if TN_HAS_AVX512
+    (void)out; (void)x; (void)w; (void)scales; (void)n; (void)d; (void)n_tokens; (void)tp;
+    return 0;
+#else
+    ParallelMatmulClsTokArgs args = {
+        .out = out, .x = x, .w = w, .scales = scales, .n = n, .d = d,
+        .n_blocks = (n + TN_CLS_QUANT_BLOCK - 1) / TN_CLS_QUANT_BLOCK, .n_tokens = n_tokens,
+    };
+    if (!tp) matmul_i8_tokens_task(&args, 0, 0, d);
+    else threadpool_dispatch(tp, matmul_i8_tokens_task, &args, d);
+    return 1;
+#endif
+}
+
+void parallel_matmul_i4_tokens(float *out, const float *x, const tn_u8 *w, const float *scales,
+                               int n, int d, int n_tokens, ThreadPool *tp) {
+    ParallelMatmulClsTokArgs args = {
+        .out = out, .x = x, .w = w, .scales = scales, .n = n, .d = d,
+        .n_blocks = (n + TN_CLS_QUANT_BLOCK - 1) / TN_CLS_QUANT_BLOCK, .n_tokens = n_tokens,
+    };
+    if (!tp) { matmul_i4_tokens_task(&args, 0, 0, d); return; }
+    threadpool_dispatch(tp, matmul_i4_tokens_task, &args, d);
 }

@@ -15,8 +15,8 @@
 #   davros --quantize smollm2.gguf smollm2-Q4_K.gguf --type Q4_K --pure
 # (Q4_1: add --tensor-type token_embd=Q8_0; davros reads no Q4_1 embedding).
 # E2E_BI_SIMD: the families to try (default: those this host's CPU runs; see families below).
-# E2E_BI_CLASSIFIER: --classifier formats, each over every leg (default auto; int8 and int4 are
-# a known gap, row 3-65).
+# E2E_BI_CLASSIFIER: --classifier formats, each over every leg (default auto; e.g., "auto int8
+# int4"; int8 is a known gap on an AVX-512 CPU, row 3-65).
 # Requires real models; not part of `make test`.
 # Each reply is compared as its text and every token's logprob (6 significant digits).
 # E2E_BI_DEVICE=vulkan|cuda: the GPU legs instead. Each server holds the whole model on that
@@ -38,16 +38,21 @@ pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
 fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
 known() { echo "  [KNOWN] $1"; n_known=$((n_known + 1)); }
 
+# The model kernels this binary runs, as golden_regression.sh reads them: the copy's name in a
+# portable build (TN_CPU_DISABLE steps it down), else "native" and the build's features.
+KCOPY=$($BIN --version 2>/dev/null | sed -n 's/^Model kernels: //p')
+KBUILT=$($BIN --version 2>/dev/null | sed -n 's/^Built for: //p')
+
 # A known gap on this leg: "<row>: <cause>" for the row whose fix removes it, or nothing.
 # Only a failure is reported as known. Note that a leg with a known gap checks nothing else
 # until that row is fixed: any other cause's failure there is reported as the known one.
 known_row() {   # model, leg, classifier
-    # --classifier int8/int4: one row runs parallel_matmul_i8/i4 (SIMD per block), a batched
-    # step tn_matmul_i8/i4_batch (each row dequantized to F32, then tn_vec_dot).
-    case "$3" in int8|int4)
-        echo "3-65: the --classifier $3 head's one-row and batched kernels"
-        return 0 ;;
-    esac
+    # --classifier int8 where the model kernels have AVX-512: the batched head keeps its
+    # widen-then-tn_vec_dot kernel, whose order is not the one-row kernel's.
+    [ -z "${E2E_BI_DEVICE:-}" ] && [ "$3" = int8 ] &&
+        { [ "$KCOPY" = AVX-512 ] || { [ "$KCOPY" = native ] && [[ "$KBUILT" == *AVX512F* ]]; }; } &&
+        echo "3-65: the --classifier int8 head's AVX-512 batched kernel"
+    return 0
 }
 
 TMP=$(mktemp -d)

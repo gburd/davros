@@ -4,6 +4,49 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: the INT8 and INT4 classifier give a row the same logits alone and batched (wip/w8-batch2-365, ROADMAP 3.18, row 3-65)
+
+- What: parallel_matmul.c's i8_block_dots / i4_block_dots hold matmul_i8_task's and
+  matmul_i4_task's steps for one block (the AVX-512 16-lane, AVX2 8-lane or NEON two 4-lane
+  fused chains and their horizontal add, then the scalar tail) for a tile of tokens
+  (CLS_TOK_TILE: 4, 8 on NEON); i8_tile / i4_tile run one tile, and matmul_i8_tokens_task /
+  i4_tokens_task run whole tiles, then the rest as one tile of its own count (a switch, so each
+  count is a constant). parallel_matmul_i8_tokens / i4_tokens (KCOPY-wrapped) dispatch them. The
+  one-row tasks gain a NEON branch per block (cls_u8x8_f32, cls_i4x8: exact widening) and
+  otherwise stay master's code (sharing an always_inline helper with them cost the one-row head
+  1.5-4%). tn_matmul_i8_batch and tn_matmul_i4_batch run the one-row kernel for one token; for
+  more, i4 always calls the tokens kernel and i8 calls it below AVX-512; with AVX-512
+  parallel_matmul_i8_tokens returns 0 and the widen + tn_vec_dot task runs (any form in the
+  block order was 3-6% slower there). The old INT4 widen task is gone.
+- Why: review w8-batch2-4 F3: with --classifier int8 or int4, 8 of 8 replies' logprobs differed
+  alone against mixed. Review w8-batch2-8: on NEON the first form copied the scalar one-row
+  order and was 2.2-4.9x slower batched than master's NEON tn_vec_dot (F1); a one-token call ran
+  a whole tile, 1.2-1.7x slower on x86 below AVX-512 (F2); the bit tests' 16-bit activations made
+  every product exact and could not see an FMA change (F3); the e2e mark keyed on the host CPU
+  (F4).
+- Test: test_i8/i4_batch_matches_single compare bits wherever the tokens kernel runs (INT8 within
+  a tolerance with AVX-512), at 2, 5 and 11 tokens, n 85, with full-mantissa activations
+  (fill_floats_full), and a one-token INT8 call against the one-row bits on every ISA. Planted:
+  mul + add for the FMA in i8_block_dots' AVX2 chain (haswell) or matmul_i4_task's AVX-512 chain
+  (native) fails them; so does the one-token route removed (native). e2e_batch_invariance's
+  known_row marks the int8 legs [KNOWN] 3-65 only when the binary's model kernels have AVX-512
+  (`--version`: "Model kernels: AVX-512", or native with AVX512F built).
+- Measured: c7i (Xeon 8488C), bench365 at SmolLM2-135M's head (n 576, d 49152), gcc, cpus 0-7,
+  A built from master 416357b6, A/A then 6 interleaved rounds, ms per call, t1 (t8 within the
+  same ratios). Every batched cell at or below master: AVX-512 i4 b1/b4/b8 23.6/26.7/30.9 ->
+  3.3/8.8/17.5, i8 b1 4.10 -> 2.48, b2-b8 master's kernel (0.995-1.000); AVX2 i8 b1/b4/b8
+  5.35/11.19/18.57 -> 2.45/6.24/12.32, i4 27.6/33.2/40.6 -> 3.6/8.4/16.7; x86-64 i8
+  18.3/57.9/110.8 -> 16.2/28.9/61.2, i4 39.2/78.8/131.7 -> 24.6/38.4/77.0. One row: the tasks'
+  instructions equal master's in every build (objdump md5); the default build read 0.999-1.027,
+  and with -falign-functions=64 -falign-loops=64 0.999-1.005, so the difference is code
+  placement. wixa (Cortex-X1C, NEON + dotprod, gcc 14, cpus 0-3): one row i8 21.5 -> 5.4, i4 30.2
+  -> 7.1 (t1); batched i8 B/A1 0.73-0.79 (t1) and 0.84-0.95 (t4), i4 0.21-0.47. Evidence:
+  /scratch/davros/w9-batch/evidence/c7i-365/ (speed365-summary.txt, align-summary.txt,
+  objcmp.out), wixa-speed-92b1c870-summary.txt.
+- Affected: src/math/parallel_matmul.c, src/math/batched_matmul_classifier.c,
+  src/math/kernel_dispatch.c, include/math/parallel_matmul.h, include/math/kernel_copies.h,
+  tests/test_batched_matmul.c, tests/e2e_batch_invariance.sh.
+
 ### 2026-12-07: on RVV, batched F16 rows run the one-row vector kernel (wip/w8-batch2-361, ROADMAP 3.18, row 3-61)
 
 - What: matmul_rvv.c's `tn_rvv_f16_rows` becomes `tn_rvv_f16_dot` (one row, the same body: one
