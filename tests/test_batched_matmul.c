@@ -336,9 +336,14 @@ static int tiled_case(int n, int d, int n_tokens, ThreadPool *tp, int f16) {
     if (f16 == 2) tn_matmul_bf16w_batch(got, x, w16, n, d, n_tokens, tp);
     else if (f16) tn_matmul_f16_batch(got, x, w16, n, d, n_tokens, tp);
     else     tn_matmul_f32_batch(got, x, w32, n, d, n_tokens, tp);
+    /* F16 below AVX2 with AVX and F16C: the batched path's pairs are the
+     * one-row kernel's (tn_f16_row_dot, row 3-61), not tn_vec_dot's. */
+    const TnF16RowDot f16_dot = f16 == 1 ? tn_f16_row_dot() : NULL;
     for (int t = 0; t < n_tokens; t++)
         for (int i = 0; i < d; i++)
-            want[(size_t)t * d + i] = tn_vec_dot(w32 + (size_t)i * n, x + (size_t)t * n, n);
+            want[(size_t)t * d + i] =
+                f16_dot ? f16_dot(w16 + (size_t)i * n, x + (size_t)t * n, n)
+                        : tn_vec_dot(w32 + (size_t)i * n, x + (size_t)t * n, n);
     int same = memcmp(got, want, (size_t)n_tokens * d * sizeof(float)) == 0;
     /* And near a double-precision scalar sum, so the row path and the
      * tiled one cannot agree on a wrong answer. The bound grows with n: a
@@ -429,8 +434,9 @@ static void test_tiled_gemm_same_bits(void) {
  * bits a batched step gives that row (2026-12-02, ROADMAP 3.18): both sum
  * in tn_vec_dot's order. n = 93 runs the 16-lane, 8-lane and tail parts;
  * d = 7 a last group of three rows. Where the one-row tile runs (AVX2,
- * AVX-512, NEON) and under TN_FORCE_BACKEND=scalar (row 3-61); the AVX+F16C
- * and RVV one-row kernels still keep their own order. */
+ * AVX-512, NEON), under TN_FORCE_BACKEND=scalar, and below AVX2 with AVX
+ * and F16C, where both run f16_dot_avx (row 3-61); RVV's one-row kernel
+ * still keeps its own order. */
 static void test_one_row_f16_matches_batch(void) {
     const int n = 93, d = 7, n_tokens = 9;
     ThreadPool *tp = threadpool_create(3);
@@ -460,10 +466,11 @@ static void test_one_row_f16_matches_batch(void) {
     float probe[1];
     const tn_u16 one_w[1] = { 0 };
     const float one_x[1] = { 0.0f };
-    if (tn_gemv_tiled_f16(probe, one_x, one_w, 1, 1, 0, NULL) || tn_cpu_force_scalar())
+    if (tn_gemv_tiled_f16(probe, one_x, one_w, 1, 1, 0, NULL) || tn_cpu_force_scalar() ||
+        tn_f16_row_dot())
         TEST_ASSERT(ok, "one F16/BF16 row has the bits of the same row in a batched step");
     else
-        printf("  (no one-row tile for this tn_vec_dot: AVX+F16C or RVV, row 3-61) skipped\n");
+        printf("  (no one-row tile for this tn_vec_dot: RVV, row 3-61) skipped\n");
     free(w); free(x); free(batch);
     threadpool_destroy(tp);
 }

@@ -83,12 +83,13 @@ known_row() {   # model, leg, classifier
         echo "3-65: the --classifier $3 head's one-row and batched kernels"
         return 0 ;;
     esac
-    # A CPU leg whose backend is Scalar though not forced (x86 below AVX2, RVV): a lone
-    # F16 row runs matmul_f16.c's own AVX+F16C or RVV kernel, a batched step tn_vec_dot.
-    # --simd scalar forces both onto tn_vec_dot's order (3-61's first part).
-    [ -z "${E2E_BI_DEVICE:-}" ] && [ "$2" != scalar ] && [ "$SIMD_NAME" = Scalar ] || return 0
+    # A CPU leg on RISC-V whose backend is Scalar though not forced: a lone F16 row runs
+    # matmul_f16.c's own RVV kernel, a batched step tn_vec_dot. --simd scalar forces both
+    # onto tn_vec_dot's order, and x86 below AVX2 runs f16_dot_avx in both (row 3-61).
+    [ -z "${E2E_BI_DEVICE:-}" ] && [ "$2" != scalar ] && [ "$SIMD_NAME" = Scalar ] &&
+        [ "$(uname -m)" = riscv64 ] || return 0
     [ -n "$(f16_projections "$1")" ] &&
-        echo "3-61: the F16 projections' AVX+F16C or RVV one-row kernel (backend Scalar)"
+        echo "3-61: the F16 projections' RVV one-row kernel (backend Scalar)"
 }
 
 TMP=$(mktemp -d)

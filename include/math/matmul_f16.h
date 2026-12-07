@@ -24,4 +24,14 @@
 void parallel_matmul_f16(float *out, const float *x, const tn_u16 *w,
                           int n, int d, ThreadPool *tp);
 
+/*
+ * The one-row F16 dot product parallel_matmul_f16 runs here when it has a
+ * kernel of its own that no tn_vec_dot shares (x86 below AVX2 with AVX and
+ * F16C, not forced scalar), else NULL. tn_matmul_f16_batch runs it per
+ * token, so a row's bits do not depend on whether it shares its step
+ * (ROADMAP 3.18, row 3-61). Any thread.
+ */
+typedef float (*TnF16RowDot)(const tn_u16 *row, const float *x, int n);
+TnF16RowDot tn_f16_row_dot(void);
+
 #endif /* TN_MATMUL_F16_H */

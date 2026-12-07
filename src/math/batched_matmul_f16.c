@@ -1,5 +1,6 @@
 #include "math/batched_matmul.h"
 #include "math/gemm_tiled.h"
+#include "math/matmul_f16.h"
 #include "core/f16.h"
 #include "math/simd_dispatch.h"
 #include "core/platform.h"
@@ -85,11 +86,24 @@ typedef struct {
     const tn_u16 *w;
     int n, d, n_tokens;
     int bf16;               /* w holds BF16, not F16 */
+    TnF16RowDot f16_dot;    /* F16: tn_f16_row_dot(), the dot to run per token, or NULL */
 } F16BatchArgs;
 
 static void matmul_f16_batch_task(void *arg, int thread_id, int start, int end) {
     (void)thread_id;
     F16BatchArgs *a = (F16BatchArgs *)arg;
+
+    /* F16 where the one-row kernel is its own (x86 below AVX2 with AVX and
+     * F16C): each token through it, so a row has its one-row bits in any
+     * step (row 3-61), and no widened copy is needed. */
+    if (a->f16_dot) {
+        for (int i = start; i < end; i++) {
+            const tn_u16 *row = a->w + (size_t)i * a->n;
+            for (int k = 0; k < a->n_tokens; k++)
+                a->out[(size_t)k * a->d + i] = a->f16_dot(row, a->x + (size_t)k * a->n, a->n);
+        }
+        return;
+    }
 
     float *row_f32 = (float *)malloc((size_t)a->n * sizeof(float));
     if (!row_f32) {
@@ -129,7 +143,8 @@ static void matmul_f16_batch_task(void *arg, int thread_id, int start, int end) 
 void tn_matmul_f16_batch(float *out, const float *x, const tn_u16 *w,
                           int n, int d, int n_tokens, ThreadPool *tp) {
     if (tn_gemm_tiled_f16(out, x, w, n, d, n_tokens, tp)) return;
-    F16BatchArgs args = { .out = out, .x = x, .w = w, .n = n, .d = d, .n_tokens = n_tokens };
+    F16BatchArgs args = { .out = out, .x = x, .w = w, .n = n, .d = d, .n_tokens = n_tokens,
+                          .f16_dot = tn_f16_row_dot() };
     if (!tp) {
         matmul_f16_batch_task(&args, 0, 0, d);
         return;

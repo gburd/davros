@@ -4,6 +4,27 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: below AVX2, batched F16 rows run the one-row AVX+F16C kernel (wip/w8-batch2-361, ROADMAP 3.18, row 3-61)
+
+- What: f16_rows_avx's per-row body is `f16_dot_avx` (matmul_f16.c, target avx,f16c);
+  `tn_f16_row_dot()` (KCOPY-wrapped, kernel_dispatch.c) returns it where the CPU has AVX and F16C,
+  the copy has no AVX2, and scalar is not forced. parallel_matmul_f16 (MatmulF16Args.dot) and
+  matmul_f16_batch_task (F16BatchArgs.f16_dot) both take their kernel from that one call, so one
+  row and a batched step cannot disagree on it. BF16 needs nothing below AVX2: both paths are the
+  scalar loop in tn_vec_dot's order (cpuk #9's meh table).
+- Why: the batched path widened each row and ran tn_vec_dot (scalar below AVX2), while a lone row
+  ran the AVX loop: different bits, and batched rows 5-6x slower than they need be.
+- Measured (review w8-batch2-7): c7i 8488C, both trees MARCH_NATIVE=-march=x86-64, gcc 13,
+  SmolLM2-135M F16, bench_pp tg128, taskset cpu 0 (t1) and 0-7 (t8), A/A then 6 interleaved
+  rounds against master 3bc828be: one row t1 27.8 [A/A 27.8] -> 27.6 (-0.7%, every B round below
+  every A round), t8 167.1 [167.4] -> 166.4 (-0.4%); --batch 4 t1 11.2 -> 64.1, t8 81.2 -> 382.1
+  tok/s. The one-row cost is inside 3-31's bar (3% at tg128 on SmolLM2-135M); the lead accepted
+  it. Its cause is not found: a variant calling f16_dot_avx directly measured the same.
+  AVX-512 native: one row and --batch 4 within A/A.
+- Affected: include/math/matmul_f16.h, include/math/kernel_copies.h, src/math/kernel_dispatch.c,
+  src/math/matmul_f16.c, src/math/batched_matmul_f16.c, src/backend/cpu_backend.c,
+  tests/test_batched_matmul.c, tests/e2e_batch_invariance.sh.
+
 ### 2026-12-07: --simd scalar gives a lone F16/BF16 row the batched bits (wip/w8-batch2-361, ROADMAP 3.18, row 3-61)
 
 - What: `tn_cpu_force_scalar()` (math/cpu_features.c) reports whether the last `tn_simd_init()`

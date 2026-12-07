@@ -99,6 +99,8 @@ void parallel_matmul_f16(float *out, const float *x, const tn_u16 *w, int n, int
                          ThreadPool *tp) {
     KCOPY_PICK(parallel_matmul_f16)(out, x, w, n, d, tp);
 }
+KCOPY_DECL(tn_f16_row_dot);
+TnF16RowDot tn_f16_row_dot(void) { return KCOPY_PICK(tn_f16_row_dot)(); }
 
 /* ── matmul_iq2xxs ── */
 KCOPY_DECL(tn_dot_iq2xxs_q8k);
