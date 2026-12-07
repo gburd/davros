@@ -1,8 +1,22 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-06. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-07: a build-time bound on Q4_K's shape probe; Q6_K's own-array form measured (wip/w8-vk8-kq151, row 5-151)
+
+- What: a C99 negative-array check in vk_model.c that kq_shape_probe's candidates (each
+  KQ_PROBE_SHAPES entry in both epilogue forms) fit KQ_MAXC, past which kq_time times nothing and
+  the probe silently keeps the default shape.
+- Measured, not taken: matmul_kq_cm.comp built a second time with CS_AQ a literal false for
+  Q6_K's own-array pipelines (review w8-vk8-5's suggestion; wip/w8-vk8-kq151-own dc47542f).
+  Six rounds against master 93a23583: T4 1.7B q6w ratio 1.0001, RTX 3070 Ti 1.7B q6w 0.9905
+  (A/A 1.0%), every 512-row step within its A/A on both parts. The 3-4% of the earlier T4
+  probes (t4-q6y, t4-q6z) did not reproduce, so the second module earns nothing.
+- The T4's picks (620.70.06, 3 loads each): SmolLM2-1.7B Q4_K_M Q4_K 4,2,2,2,2, Q6_K wide own;
+  Mistral-7B Q4_K_M Q4_K 4,2,2,2,2 (i2f and bias tie), Q6_K wide Aq.
+- Affected: src/gpu/vk_model.c.
 
 ### 2026-12-06: --kv-disk-dir with --device parts (wip/w8-api8c-356b, ROADMAP 3.15, row 3-56)
 
