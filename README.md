@@ -189,8 +189,9 @@ template; davros replaces it at load with the model card's.
 - `POST /v1/rerank` for cross-encoder rerankers and `POST /v1/systemone` for decision models
   (laya's typed questions), with `POST /v1/systemone/batch` for laya-serve clients and
   `davros batch` for offline decision files; ModernBERT matches llama.cpp run with `-fa off` (stock llama-server
-  differs in the third decimal), and BERT-family models (bge, XLM-R) follow transformers'
-  float32 values; `--encoder-max-tokens` bounds a request on all three encoder routes
+  differs in the third decimal), and BERT-family models (bge, XLM-R), NeoBERT and EuroBERT
+  follow transformers' float32 values; `--encoder-max-tokens` bounds a request on all three
+  encoder routes
 - An Intel NPU backend for prompts (`--device openvino`, built with CMake `-DDAVROS_OPENVINO_DIR=`):
   the NPU runs each request's prompt, the CPU generates
 - Encoders run on the GPU too: `--device vulkan|cuda` with an embedding, rerank or decision model

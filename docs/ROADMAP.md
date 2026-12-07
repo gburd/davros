@@ -153,7 +153,7 @@ report §2.1) or plan item that adds it.
 | Zamba2, RWKV, LFM2 | refused | their own layer schedules on the Mamba-2 mixer (B17 done for Nemotron-H), B18, short-conv |
 | BERT, bge, nomic-bert, Qwen3-Embedding | run on the CPU for `/v1/embeddings` (2026-11-21; cosine >= 0.9996 against llama-embedding) | |
 | ModernBERT (embeddings, rerankers, laya decision models) | runs on the CPU (2026-11-25; within 6e-7 / 3e-6 / 1.3e-5 of llama.cpp `-fa off`) | GPU path |
-| NeoBERT, EuroBERT encoders | refused | 5.13 (XLM-R done 2026-11-26; Jina not planned) |
+| NeoBERT, EuroBERT encoders | run on the CPU for `/v1/embeddings` (2026-12-07, row 5-88; within 2e-7 of transformers float32) | the GPU path (row 5-170) |
 | Vision-language (Qwen2.5/3-VL, Gemma 3, Pixtral, LLaVA via `mmproj`) | only the old vision path, which has to be rewritten | B21 |
 | Whisper and audio models | no | B22 |
 | NVFP4 checkpoints; FP8 and 4-bit kernels (FP8 loads as F16, AWQ/GPTQ as Q4_0/Q5_0/Q8_0); AWQ/GPTQ MoE experts | no (Hugging Face directories, FP8, AWQ and GPTQ load since 2026-11-30) | 5.10 |
@@ -179,7 +179,6 @@ it. "Not planned" is a decision, not a gap in this list.
 | An AVX-512 run of the released binary's AVX-512 kernel copy (x86 without AVX2 done 2026-11-26: the release binary carries baseline, AVX2 and AVX-512 copies and a start-up CPU check) | Stage 4 item 1 |
 | DeepSeek-V3.2/V4, GLM-4.5/4.6 and 5.x, Qwen3-Next, Qwen3.5-MoE | 5.9 (the cannot-run table above names each block) |
 | Zamba2, RWKV, LFM2 | 5.9 (B17, B18) |
-| NeoBERT and EuroBERT encoders (ModernBERT, laya's decision head and XLM-R done; Jina not planned) | 5.13 |
 | Vision on `mmproj`; Whisper and audio | 5.16, 3.24 |
 | FP8, NVFP4, AWQ, GPTQ checkpoints; native IQ kernels; quantized KV on the GPU | 5.15 |
 | LoRA, steering, MLA, Qwen3.5, Mamba, encoders on the GPU; MoE on CUDA | 5.14 |
@@ -1282,7 +1281,9 @@ and a placement planner decides which device runs which layers and which rows.
     rerankers (3.21); also XLM-R (bge-m3), NeoBERT, EuroBERT (not Jina). Today the encoder runs
     post-norm BERT and nomic-bert only; ModernBERT is refused. (M) (**2026-11-25: ModernBERT done** on the CPU with
     tiled attention: a 7000-token rerank 159 to 32 s on 6 threads of an i7-8850H, llama.cpp 30 s.
-    Open: NeoBERT, EuroBERT; Jina not planned.)
+    (**2026-12-07: NeoBERT and EuroBERT done** on the CPU, within 2e-7 of transformers float32;
+    llama.cpp's NeoBERT splits its per-head QKV rows as blocks and disagrees with transformers.)
+    Jina not planned.)
     (**2026-11-26: encoders on the GPU**: BERT, XLM-RoBERTa, nomic-bert and ModernBERT layers with
     the rerank and decision heads run on `--device vulkan|cuda|hip` (HIP built, not run), in pieces
     with the request's deadline and hang-up checks between them, and `/v1/embeddings` keeps its
