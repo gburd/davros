@@ -12,7 +12,8 @@
 #     davros_engine_admit_waits_total stays 0;
 #   - with a causal reranker (the second argument, optional, e.g.
 #     Qwen3-Reranker-0.6B): /v1/rerank at --parallel 4 gives the --parallel 1
-#     scores, alone and with 8 requests at once.
+#     scores, alone and with 8 requests at once (each within 16 times one
+#     request's time, at least 60 s).
 # Usage: tests/e2e_rows_beside_gen.sh <decoder-embed.gguf> [causal-reranker.gguf]
 # E2E_PORT: the server port (default 8097).
 set -u
@@ -116,8 +117,8 @@ if [ -n "$RR" ] && [ -f "$RR" ]; then
     RR_BODY='{"query":"What is the capital of France?","documents":[
 "Paris is the capital of France.","The Eiffel Tower is in Paris.",
 "Berlin is the capital of Germany.","Bananas are yellow."]}'
-    rr() {
-        curl -s --max-time 60 -o "$1" -w '%{http_code}' "$URL/v1/rerank" \
+    rr() {   # rr <out.json> [curl limit, s]
+        curl -s --max-time "${2:-60}" -o "$1" -w '%{http_code}' "$URL/v1/rerank" \
             -H 'Content-Type: application/json' -d "$RR_BODY"
     }
     scores() {
@@ -129,12 +130,19 @@ print(sorted((r["index"], r["relevance_score"]) for r in d))' "$1"
     rr "$TMP/rr1.json" > /dev/null
     stop
     start "$RR" 4 || exit 1
+    t0=$(date +%s%N)
     rr "$TMP/rr4.json" > /dev/null
+    one_ms=$(( ($(date +%s%N) - t0) / 1000000 ))
     [ -s "$TMP/rr1.json" ] && [ "$(scores "$TMP/rr1.json")" = "$(scores "$TMP/rr4.json")" ] \
         && pass "causal rerank --parallel 4: the --parallel 1 scores" \
         || fail "causal rerank: $(head -c 200 "$TMP/rr4.json")"
+    # The 8 rerank requests are compute bound and finish about one single
+    # request's time apart, so the last answers near 8 times it: allow twice
+    # that (at least 60 s), which still fails a hang on a slow host.
+    lim=$(( one_ms * 16 / 1000 + 1 ))
+    [ "$lim" -lt 60 ] && lim=60
     pids=()
-    for i in $(seq 1 8); do rr "$TMP/rrc$i.json" > "$TMP/rrc$i.code" & pids+=($!); done
+    for i in $(seq 1 8); do rr "$TMP/rrc$i.json" "$lim" > "$TMP/rrc$i.code" & pids+=($!); done
     wait "${pids[@]}"
     ok=0
     for i in $(seq 1 8); do
@@ -142,7 +150,7 @@ print(sorted((r["index"], r["relevance_score"]) for r in d))' "$1"
             && [ "$(scores "$TMP/rrc$i.json")" = "$(scores "$TMP/rr1.json")" ] && ok=$((ok + 1))
     done
     [ "$ok" = 8 ] && pass "8 concurrent rerank requests: 200 and the same scores" \
-        || fail "concurrent rerank: $ok of 8"
+        || fail "concurrent rerank: $ok of 8 within ${lim} s (one took ${one_ms} ms)"
     stop
 else
     echo "  (no causal reranker given: rerank checks skipped)"
