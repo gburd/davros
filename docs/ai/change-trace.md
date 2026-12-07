@@ -4,6 +4,15 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: test_vk_model part 12b's forced matmul_q8 case skips on emulated integer dots (wip/w8-vk8-f16kv, row 1-13)
+
+- What: part12b_wide_drafts' q8mm 1 case runs only where vk.c takes integer dots unforced
+  (vk_has_idot: accelerated) or on a CPU device (llvmpipe), else prints why it skips.
+- Why: on a UHD 630 (dots emulated) the forced 70-row Qwen3-0.6B step took 17-20 s of i915's
+  20 s request timeout, and the kernel cancelled it about one run in six (each failure matched a
+  'Fence expiration time out' line). A bound on a path production never runs there, not a defect.
+- Affected: tests/test_vk_model.c.
+
 ### 2026-12-07: F16 KV subnormals on Mesa ANV measured and accepted (wip/w8-vk8-f16kv, row 5-155)
 
 - What: docs/reports/vk-f16-kv-subnormals-2026-12-07.md, and kv_store.comp's F16 store comment
