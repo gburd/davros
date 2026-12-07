@@ -1220,6 +1220,10 @@ static int cmp_dbl(const void *a, const void *b) {
  * KQ_WARM of c's time over the first candidate's in the same round, times the first candidate's
  * fastest round: a step inside one round moves only that round's ratios. */
 enum { KQ_ROUNDS = 16, KQ_WARM = 3, KQ_MAXC = 8 };
+/* kq_time times nothing past KQ_MAXC candidates, so kq_shape_probe's (each shape in both
+ * epilogue forms) must fit; C99 has no static_assert: a negative array size fails the build. */
+typedef char kq_maxc_check[2 * sizeof(KQ_PROBE_SHAPES) / sizeof(KQ_PROBE_SHAPES[0]) <= KQ_MAXC
+                           ? 1 : -1];
 static void kq_time(VkModel *m, VkPipe *const *pp, int nc, const PMatmul *p, uint32_t gx,
                     uint32_t gy, double *best) {
     double t[KQ_ROUNDS][KQ_MAXC], r[KQ_ROUNDS];
