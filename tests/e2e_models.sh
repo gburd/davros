@@ -772,15 +772,25 @@ print(" ".join("%s=%s/%d" % (k, s[k]["device"], s[k]["parts"]) for k in ("g0", "
     esac
     stop_server
     # A device list in --serve-model keeps its commas (device=cpu,<dev1>).
+    # Which of the two the measured split gives layers depends on the build
+    # (at -O0 the CPU is too slow to get one), so the check is that the
+    # list arrives whole, its parts hold every layer, and each part is on a
+    # device of the list.
     start_server --spec off \
         --serve-model "l=$TMP/dir/first.gguf,device=cpu,$D1,placement=single" || exit 1
     lv=$(curl -s --max-time 30 "$URL/v1/models" | $PY -c 'import json,sys
 d = {m["id"]: m for m in json.load(sys.stdin)["data"]}
-print(d["l"]["device"], ",".join(p["kind"] for p in d["l"]["parts"]))')
+parts = d["l"]["parts"]
+kinds = sorted(set(p["kind"] for p in parts))
+print(d["l"]["device"], sum(p["layers"] for p in parts), ",".join(kinds))')
+    nl=$(curl -s --max-time 30 "$URL/v1/config" | $PY -c 'import json,sys
+print(json.load(sys.stdin)["model"]["n_layers"])')
     stop_server
-    [ "$lv" = "cpu,$D1 cpu,${D1%%:*}" ] &&
-        pass "--serve-model device=cpu,$D1: a list, parts on both" ||
-        fail "--serve-model device list: '$lv'"
+    case "$lv" in
+        "cpu,$D1 $nl cpu" | "cpu,$D1 $nl ${D1%%:*}" | "cpu,$D1 $nl cpu,${D1%%:*}")
+            pass "--serve-model device=cpu,$D1: a list, its parts on its devices ($lv)" ;;
+        *) fail "--serve-model device list: '$lv' (want cpu,$D1, $nl layers)" ;;
+    esac
     if [ -f "${E2E_MODELS_BIG:-}" ]; then
         ln -sfn "$(realpath "$E2E_MODELS_BIG")" "$TMP/dir/big.gguf"
         BIG="{\"path\":\"big.gguf\",\"device\":\"$D1\",\"placement\":\"single\""
