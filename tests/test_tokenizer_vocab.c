@@ -49,6 +49,13 @@ static const VocabCase CASES[] = {
      * llama-tokenize 7d7f028 (the nemotron-h strings plus contraction and
      * number cases; /scratch/davros/w1-models/mk_gpt4o.py). */
     { "gpt-4o",         61, 61, 1 },
+    /* deepseek-v3 and kimi-k2 pre-tokenizers: the vocabularies of unsloth's
+     * DeepSeek-V3-0324 and Kimi-K2-Instruct-0905 GGUFs without tensors or
+     * split keys, ids from llama-tokenize 7d7f028: llama-bpe's strings plus
+     * CJK, kana, Hangul, punctuation and symbol cases
+     * (/scratch/davros/w9-big/tok/mk_fixture.py). */
+    { "deepseek-v3",    66, 66, 1 },
+    { "kimi-k2",        66, 66, 1 },
     { "phi-3",          46, 46, 0 },
     { "qwen2",          46, 46, 0 },
     { "qwen35",         50, 50, 0 },

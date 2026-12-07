@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: the `deepseek-v3` and `kimi-k2` pre-tokenizers (wip/w9-big, row 5-66)
+
+- What: pretokenize.c gains PRETOK_DEEPSEEK_V3 (llama-vocab.cpp DEEPSEEK3_LLM's three regexes,
+  also named by `hunyuan-dense`, `joyai-llm`, `hy_v4`) and PRETOK_KIMI_K2 (a port of
+  unicode.cpp's unicode_regex_split_custom_kimi_k2).
+- Why: ROADMAP "Models davros cannot run yet", DeepSeek-V3/R1 and Kimi-K2 row: both names fell
+  back to `default` with a warning, so prompts got other ids than llama.cpp's.
+- Affected: tokenizer/pretokenize.c, include/tokenizer/pretokenize.h, tests/test_pretokenize.c,
+  tests/test_tokenizer_vocab.c (two optional fixtures: the vocabularies of unsloth's
+  DeepSeek-V3-0324 and Kimi-K2-Instruct-0905 GGUFs, ids from llama-tokenize 7d7f028).
+- Checked: test_tokenizer_vocab 66/66 encode and decode for each against llama-tokenize;
+  six planted bugs each fail a check.
+- Left: a tokenizer.json mapping for DeepSeek-V3's pipeline (hf_config.c reads no DeepSeek arch).
+
 ### 2026-12-07: Q5_K's own device format, built, taken by no device yet (wip/w8-vk8-q5kt, row 5-07)
 
 - What: the Vulkan module can keep Q5_K as GGUF stores it (shader weight type 7) instead of

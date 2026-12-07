@@ -129,10 +129,33 @@ static void test_gpt4o(void) {
     TEST_ASSERT(pretok_type_from_name("llama4") == PRETOK_GPT4O, "llama4 -> gpt-4o");
 }
 
+/* DEEPSEEK3_LLM ("deepseek-v3") and KIMI_K2 ("kimi-k2"); each split is
+ * llama.cpp 7d7f028's unicode_regex_split on the same string. */
+static void test_deepseek_v3_kimi_k2(void) {
+    EXPECT(PRETOK_DEEPSEEK_V3, "x 12345 ab", "x| |123|45| ab");
+    EXPECT(PRETOK_DEEPSEEK_V3, ".hidden a^b", ".hidden| a|^b");   /* ASCII punctuation leads */
+    EXPECT(PRETOK_DEEPSEEK_V3, "#include <x.h>", "#include| <|x|.h|>");
+    EXPECT(PRETOK_DEEPSEEK_V3, "$100 +5", "$|100| +|5");
+    EXPECT(PRETOK_DEEPSEEK_V3, "a  b", "a| | b");
+    EXPECT(PRETOK_DEEPSEEK_V3, "\xE6\x97\xA5\xE6\x9C\xAC\xE3\x81\xAE\xE3\x83\x86" "and",
+           "\xE6\x97\xA5\xE6\x9C\xAC\xE3\x81\xAE\xE3\x83\x86" "|and");  /* CJK and kana run */
+    EXPECT(PRETOK_DEEPSEEK_V3, "a\xE3\x81\xAE\xE3\x83\x86", "a|\xE3\x81\xAE\xE3\x83\x86");
+    EXPECT(PRETOK_DEEPSEEK_V3, "e\xCC\x81x", "e\xCC\x81x");     /* a mark joins letters */
+    EXPECT(PRETOK_KIMI_K2, "\xE4\xB8\xAD\xE6\x96\x87" "English\xE6\xB7\xB7",
+           "\xE4\xB8\xAD\xE6\x96\x87" "|English|\xE6\xB7\xB7");      /* Han apart */
+    EXPECT(PRETOK_KIMI_K2, "HelloWorld DON'T we're", "HelloWorld| DON'T| we're");
+    EXPECT(PRETOK_KIMI_K2, "x 12345", "x| |123|45");
+    EXPECT(PRETOK_KIMI_K2, "!!x", "!!|x");
+    TEST_ASSERT(pretok_type_from_name("hunyuan-dense") == PRETOK_DEEPSEEK_V3, "hunyuan-dense");
+    TEST_ASSERT(pretok_type_from_name("deepseek-v3") == PRETOK_DEEPSEEK_V3, "deepseek-v3");
+    TEST_ASSERT(pretok_type_from_name("kimi-k2") == PRETOK_KIMI_K2, "kimi-k2");
+}
+
 int main(void) {
     printf("=== BPE Pre-tokenization Tests ===\n");
     RUN_TEST(test_tekken);
     RUN_TEST(test_gpt4o);
+    RUN_TEST(test_deepseek_v3_kimi_k2);
     RUN_TEST(test_gpt2);
     RUN_TEST(test_llama3);
     RUN_TEST(test_qwen2_smollm_default);

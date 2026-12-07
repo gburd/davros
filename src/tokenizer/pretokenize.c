@@ -39,7 +39,7 @@ static void cpts_free(Cpts *c) { free(c->cp); free(c->fl); free(c->off); }
 
 enum {
     F_LETTER = TN_UNI_LETTER, F_NUMBER = TN_UNI_NUMBER, F_SPACE = TN_UNI_WHITESPACE,
-    F_PUNCT = TN_UNI_PUNCT, F_MARK = TN_UNI_MARK
+    F_PUNCT = TN_UNI_PUNCT, F_MARK = TN_UNI_MARK, F_SYMBOL = TN_UNI_SYMBOL
 };
 
 /* ── Splitter state ────────────────────────────────────────────────────── */
@@ -265,6 +265,76 @@ static void split_tekken_ex(Split *s, int gpt4o) {
 static void split_tekken(Split *s) { split_tekken_ex(s, 0); }
 static void split_gpt4o(Split *s) { split_tekken_ex(s, 1); }
 
+/* llama.cpp's unicode_cpt_is_han: the CJK ideograph blocks. */
+static int is_han(uint32_t c) {
+    return (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) ||
+           (c >= 0x20000 && c <= 0x2A6DF) || (c >= 0x2A700 && c <= 0x2EBEF) ||
+           (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x2F800 && c <= 0x2FA1F);
+}
+
+static int k2_letter(const Split *s, size_t pos) {
+    return (get_fl(s, pos) & F_LETTER) && !is_han(get_cp(s, pos));
+}
+
+/* llama.cpp unicode_regex_split_custom_kimi_k2 ("kimi-k2", 2026-12-07), the
+ * hand-written form of tokenization_kimi.py's regex:
+ *   \p{Han}+ | [^\r\n\p{L}\p{N}]?<letters but Han>+ with a contraction? |
+ *   \p{N}{1,3} |  ?[^\s\p{L}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+ * Note that its letter runs test \p{L} only (no marks), as llama.cpp's code
+ * does, although the regex it names also takes \p{M}. */
+static void split_kimi_k2(Split *s) {
+    for (size_t pos = s->ini; pos < s->end;) {
+        uint32_t cpt = get_cp(s, pos);
+        int fl = get_fl(s, pos);
+        if (is_han(cpt)) {
+            while (is_han(get_cp(s, pos))) pos++;
+            add_tok(s, pos);
+            continue;
+        }
+        /* One leading character that is not \r, \n, a letter or a number,
+         * then the letters (Han excluded) and an optional contraction. */
+        int lead = !(cpt == '\r' || cpt == '\n' || (fl & (F_LETTER | F_NUMBER)));
+        if (k2_letter(s, pos) || (lead && k2_letter(s, pos + 1))) {
+            if (lead) pos++;
+            while (k2_letter(s, pos)) pos++;
+            pos += contraction(s, pos, 1);
+            add_tok(s, pos);
+            continue;
+        }
+        if (fl & F_NUMBER) {
+            size_t ini = pos;
+            while (get_fl(s, pos) & F_NUMBER) {
+                if (++pos - ini >= 3) { add_tok(s, pos); ini = pos; }
+            }
+            add_tok(s, pos);
+            continue;
+        }
+        int fl2 = (cpt == ' ') ? get_fl(s, pos + 1) : fl;
+        if (!(fl2 & (F_SPACE | F_LETTER | F_NUMBER)) && fl2) {
+            pos += (cpt == ' ');
+            while (!(fl2 & (F_SPACE | F_LETTER | F_NUMBER)) && fl2) fl2 = get_fl(s, ++pos);
+            uint32_t c2 = get_cp(s, pos);
+            while (c2 == '\r' || c2 == '\n') c2 = get_cp(s, ++pos);
+            add_tok(s, pos);
+            continue;
+        }
+        size_t nws = 0, last_rn = 0;
+        while (get_fl(s, pos + nws) & F_SPACE) {
+            uint32_t c2 = get_cp(s, pos + nws);
+            if (c2 == '\r' || c2 == '\n') last_rn = pos + nws + 1;
+            nws++;
+        }
+        if (last_rn > 0) {
+            pos = last_rn;
+        } else if (nws > 1 && get_cp(s, pos + nws) != OUT_OF_RANGE) {
+            pos += nws - 1;
+        } else {
+            pos += nws > 0 ? nws : 1;
+        }
+        add_tok(s, pos);
+    }
+}
+
 /* llama.cpp unicode_regex_split_custom_newlines: [^\n]+|[\n]+ */
 static void split_newlines(Split *s) {
     for (size_t pos = s->ini; pos < s->end;) {
@@ -322,6 +392,62 @@ static int ds_cjk(uint32_t c) {
  * code-point range. */
 static int re_space(const Split *s, size_t pos) { return (get_fl(s, pos) & F_SPACE) != 0; }
 
+/* deepseek-v3's second regex, [一-龥぀-ゟ゠-ヿ]+: two ranges, the kana ones adjacent. */
+static int ds3_cjk(uint32_t c) {
+    return (c >= 0x4E00 && c <= 0x9FA5) || (c >= 0x3040 && c <= 0x30FF);
+}
+
+static int ascii_alpha(uint32_t c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
+
+/* The 32 ASCII punctuation characters, [!-/:-@\[-`{-~]. */
+static int ascii_punct(uint32_t c) {
+    return (c >= 0x21 && c <= 0x2F) || (c >= 0x3A && c <= 0x40) || (c >= 0x5B && c <= 0x60) ||
+           (c >= 0x7B && c <= 0x7E);
+}
+
+/* Length of the match at pos (0 = none) of deepseek-v3's third regex
+ * (llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM, 2026-12-07):
+ *   [!-/:-@\[-`{-~][A-Za-z]+ | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+ |
+ *    ?[\p{P}\p{S}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+ * with the alternatives tried in order, as std::regex does. llama.cpp runs
+ * it on the collapsed text, where an ASCII character keeps its own class:
+ * \p{P} and \p{S} there split the 32 ASCII punctuation characters as
+ * Unicode does, so the flag tests below equal its classes. */
+static size_t ds3_words(const Split *s, size_t pos) {
+    const int lm = F_LETTER | F_MARK, ps = F_PUNCT | F_SYMBOL;
+    const uint32_t c = get_cp(s, pos);
+    const int fl = get_fl(s, pos);
+    size_t q = pos + 1;
+    if (ascii_punct(c) && ascii_alpha(get_cp(s, q))) {
+        while (ascii_alpha(get_cp(s, q))) q++;
+        return q - pos;
+    }
+    /* A mark both leads and joins, so a mark at pos gives the same length
+     * with or without the optional lead. */
+    const int lead = c != OUT_OF_RANGE && c != '\r' && c != '\n' && !(fl & (F_LETTER | ps));
+    if ((fl & lm) || (lead && (get_fl(s, q) & lm))) {
+        while (get_fl(s, q) & lm) q++;
+        return q - pos;
+    }
+    q = (c == ' ' && (get_fl(s, pos + 1) & ps)) ? pos + 1 : pos;
+    if (get_fl(s, q) & ps) {
+        while (get_fl(s, q) & ps) q++;
+        while (get_cp(s, q) == '\r' || get_cp(s, q) == '\n') q++;
+        return q - pos;
+    }
+    /* \s*[\r\n]+ ends after the run's last \r or \n; \s+(?!\S) leaves the
+     * run's last space to the next match unless the piece ends there. */
+    size_t nws = 0, last_rn = 0;
+    while (re_space(s, pos + nws)) {
+        const uint32_t c2 = get_cp(s, pos + nws);
+        if (c2 == '\r' || c2 == '\n') last_rn = nws + 1;
+        nws++;
+    }
+    if (last_rn > 0) return last_rn;
+    if (nws > 1 && get_cp(s, pos + nws) != OUT_OF_RANGE) return nws - 1;
+    return nws;
+}
+
 typedef enum {
     CLS_NUMBER_ONE,   /* \p{N} */
     CLS_NUMBER_RUN,   /* \p{N}+ */
@@ -334,7 +460,10 @@ typedef enum {
     CLS_TRAIL_SPACE,  /* \s+$ */
     CLS_DS_CJK,       /* [一-龥ࠀ-一가-퟿]+ */
     CLS_SP_LETTERS,   /* \s?\p{L}+ */
-    CLS_SP_PUNCT      /* \s?\p{P}+ */
+    CLS_SP_PUNCT,     /* \s?\p{P}+ */
+    CLS_NUMBER_1_3,   /* \p{N}{1,3} */
+    CLS_DS3_CJK,      /* [一-龥぀-ゟ゠-ヿ]+ */
+    CLS_DS3_WORDS     /* deepseek-v3's third regex, see ds3_words() */
 } ClassPat;
 
 static int punct_ext(uint32_t d, int f, int backquote) {
@@ -381,6 +510,13 @@ static size_t cls_match(const Split *s, size_t pos, ClassPat p) {
     case CLS_DS_CJK:
         while (q < s->end && ds_cjk(get_cp(s, q)) && !re_space(s, q)) q++;
         return q - pos;
+    case CLS_NUMBER_1_3:
+        while (q - pos < 3 && (get_fl(s, q) & F_NUMBER)) q++;
+        return q - pos;
+    case CLS_DS3_CJK:
+        while (ds3_cjk(get_cp(s, q))) q++;
+        return q - pos;
+    case CLS_DS3_WORDS: return ds3_words(s, pos);
     case CLS_TRAIL_SPACE: break;   /* split_class handles it */
     }
     return 0;
@@ -411,7 +547,7 @@ static void split_class(Split *s, ClassPat p) {
 /* ── Pipeline ──────────────────────────────────────────────────────────── */
 
 typedef enum { STEP_GPT2, STEP_LLAMA3, STEP_QWEN2, STEP_QWEN35, STEP_NEWLINES, STEP_TEKKEN,
-               STEP_GPT4O, STEP_CLASS } StepKind;
+               STEP_GPT4O, STEP_KIMI_K2, STEP_CLASS } StepKind;
 typedef struct { StepKind kind; ClassPat cls; } Step;
 
 /* Runs one step over the current piece list (lengths in code points). */
@@ -431,6 +567,7 @@ static int run_step(const Cpts *c, Step st, size_t **pieces, int *n_pieces) {
         case STEP_NEWLINES: split_newlines(&s); break;
         case STEP_TEKKEN:   split_tekken(&s); break;
         case STEP_GPT4O:    split_gpt4o(&s); break;
+        case STEP_KIMI_K2:  split_kimi_k2(&s); break;
         case STEP_CLASS:    split_class(&s, st.cls); break;
         }
         if (s.overflow) { free(out); return -1; }
@@ -461,6 +598,8 @@ static const Step P_DS_CODER[] = { CLS(CLS_CR_LF), CLS(CLS_SP_LETTERS), CLS(CLS_
 static const Step P_NEWLINES[] = { RUN(STEP_NEWLINES) };
 static const Step P_TEKKEN[]   = { RUN(STEP_TEKKEN) };
 static const Step P_GPT4O[]    = { RUN(STEP_GPT4O) };
+static const Step P_DS_V3[]    = { CLS(CLS_NUMBER_1_3), CLS(CLS_DS3_CJK), CLS(CLS_DS3_WORDS) };
+static const Step P_KIMI_K2[]  = { RUN(STEP_KIMI_K2) };
 
 #define PIPE(a) a, (int)(sizeof(a) / sizeof(a[0]))
 
@@ -477,6 +616,8 @@ static const struct { PretokType type; const char *name; const Step *steps; int 
     { PRETOK_NEWLINES,       "newlines",       PIPE(P_NEWLINES) },
     { PRETOK_TEKKEN,         "tekken",         PIPE(P_TEKKEN) },
     { PRETOK_GPT4O,          "gpt-4o",         PIPE(P_GPT4O) },
+    { PRETOK_DEEPSEEK_V3,    "deepseek-v3",    PIPE(P_DS_V3) },
+    { PRETOK_KIMI_K2,        "kimi-k2",        PIPE(P_KIMI_K2) },
 };
 
 int pretokenize(PretokType type, const char *text, size_t len,
@@ -558,6 +699,10 @@ static const struct { const char *name; PretokType type; int flags; } NAMES[] = 
     { "falcon", PRETOK_FALCON, 0 },
     { "deepseek-llm", PRETOK_DEEPSEEK_LLM, 0 },
     { "deepseek-coder", PRETOK_DEEPSEEK_CODER, 0 },
+    /* DEEPSEEK3_LLM, HUNYUAN_DENSE, JOYAI_LLM, HY_V4: one regex list */
+    { "deepseek-v3", PRETOK_DEEPSEEK_V3, 0 }, { "hunyuan-dense", PRETOK_DEEPSEEK_V3, 0 },
+    { "joyai-llm", PRETOK_DEEPSEEK_V3, 0 }, { "hy_v4", PRETOK_DEEPSEEK_V3, 0 },
+    { "kimi-k2", PRETOK_KIMI_K2, 0 },
     /* SentencePiece-style BPE: newline split, spaces as U+2581, raw UTF-8 */
     { "gemma4", PRETOK_NEWLINES, PRETOK_F_SPM_STYLE | PRETOK_F_GEMMA4 | PRETOK_F_ADD_BOS },
     { "granite-embed-multi-311m", PRETOK_NEWLINES, PRETOK_F_SPM_STYLE | PRETOK_F_GEMMA4 | PRETOK_F_ADD_BOS },
