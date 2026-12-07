@@ -38,41 +38,6 @@ pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
 fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
 known() { echo "  [KNOWN] $1"; n_known=$((n_known + 1)); }
 
-# 1 when the GGUF has a 2-D blk.* weight in F16 (a projection the CPU runs through its F16
-# kernels), else nothing. BF16's one-row kernel below AVX2 is the scalar loop, tn_vec_dot's order.
-f16_projections() {
-    python3 - "$1" <<'PY'
-import struct, sys
-f = open(sys.argv[1], "rb")
-f.read(8)
-n_t, n_kv = struct.unpack("<QQ", f.read(16))
-def s():
-    return f.read(struct.unpack("<Q", f.read(8))[0])
-size = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
-def skip(t):
-    if t == 8:
-        s()
-    elif t == 9:
-        et, n = struct.unpack("<IQ", f.read(12))
-        for _ in range(n):
-            skip(et)
-    else:
-        f.read(size[t])
-for _ in range(n_kv):
-    s()
-    skip(struct.unpack("<I", f.read(4))[0])
-types = {}
-for _ in range(n_t):
-    name = s().decode()
-    nd, = struct.unpack("<I", f.read(4))
-    f.read(8 * nd)
-    types[name] = (nd, struct.unpack("<I", f.read(4))[0])
-    f.read(8)
-if any(n.startswith("blk.") and nd == 2 and t == 1 for n, (nd, t) in types.items()):
-    print(1)
-PY
-}
-
 # A known gap on this leg: "<row>: <cause>" for the row whose fix removes it, or nothing.
 # Only a failure is reported as known. Note that a leg with a known gap checks nothing else
 # until that row is fixed: any other cause's failure there is reported as the known one.
@@ -83,18 +48,10 @@ known_row() {   # model, leg, classifier
         echo "3-65: the --classifier $3 head's one-row and batched kernels"
         return 0 ;;
     esac
-    # A CPU leg on RISC-V whose backend is Scalar though not forced: a lone F16 row runs
-    # matmul_f16.c's own RVV kernel, a batched step tn_vec_dot. --simd scalar forces both
-    # onto tn_vec_dot's order, and x86 below AVX2 runs f16_dot_avx in both (row 3-61).
-    [ -z "${E2E_BI_DEVICE:-}" ] && [ "$2" != scalar ] && [ "$SIMD_NAME" = Scalar ] &&
-        [ "$(uname -m)" = riscv64 ] || return 0
-    [ -n "$(f16_projections "$1")" ] &&
-        echo "3-61: the F16 projections' RVV one-row kernel (backend Scalar)"
 }
 
 TMP=$(mktemp -d)
 SERVER_PID=
-SIMD_NAME=   # the server's /v1/config runtime.simd (start_server)
 stop_server() {
     [ -n "$SERVER_PID" ] || return 0
     kill -TERM "$SERVER_PID" 2>/dev/null
@@ -115,11 +72,7 @@ start_server() {   # model, extra args...
         --threads 4 --parallel "$N" --prompt-cache off "$@" > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
-        if curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$PORT/health" 2>/dev/null; then
-            SIMD_NAME=$(curl -s --max-time 5 "http://127.0.0.1:$PORT/v1/config" | python3 -c \
-                'import json,sys; print(json.load(sys.stdin)["runtime"]["simd"])' 2>/dev/null)
-            return 0
-        fi
+        curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
         kill -0 "$SERVER_PID" 2>/dev/null || break
         sleep 0.5
     done

@@ -54,8 +54,8 @@ typedef struct {
     const float *x;
     const tn_u16 *w;
     int n, d;
-    int rvv;            /* run tn_rvv_f16_rows (chosen on the dispatching thread) */
-    TnF16RowDot dot;    /* tn_f16_row_dot() (likewise): each row through it, or NULL */
+    TnF16RowDot dot;    /* tn_f16_row_dot(), chosen on the dispatching thread: each row
+                         * through it, or NULL */
 } MatmulF16Args;
 
 /* x86 below AVX2 (the x86-64-v2 copy of make dist, a build on an Ivy
@@ -104,6 +104,10 @@ static float f16_dot_avx(const tn_u16 *row, const float *x, int n) {
 TnF16RowDot tn_f16_row_dot(void) {
 #if F16_AVX
     if (tn_cpu_features_detect()->avx_f16c && !tn_cpu_force_scalar()) return f16_dot_avx;
+#endif
+#if TN_ARCH_RISCV
+    if (tn_cpu_use_rvv() && tn_cpu_features_detect()->rvv_zvfhmin && tn_rvv_has_f16())
+        return tn_rvv_f16_dot;
 #endif
     return NULL;
 }
@@ -236,9 +240,6 @@ static void matmul_f16_task(void *arg, int thread_id, int start, int end) {
     }
 
 #else
-#  if TN_ARCH_RISCV
-    if (a->rvv) { tn_rvv_f16_rows(a->out, a->x, a->w, a->n, start, end); return; }
-#  endif
     if (a->dot) {
         for (int i = start; i < end; i++) a->out[i] = a->dot(a->w + (size_t)i * a->n, a->x, a->n);
         return;
@@ -258,11 +259,7 @@ static void matmul_f16_task(void *arg, int thread_id, int start, int end) {
 void parallel_matmul_f16(float *out, const float *x, const tn_u16 *w,
                           int n, int d, ThreadPool *tp) {
     MatmulF16Args args = { .out = out, .x = x, .w = w, .n = n, .d = d,
-                           .rvv = tn_cpu_use_rvv() && tn_cpu_features_detect()->rvv_zvfhmin,
                            .dot = tn_f16_row_dot() };
-#if TN_ARCH_RISCV
-    args.rvv = args.rvv && tn_rvv_has_f16();
-#endif
     if (!tp) {
         matmul_f16_task(&args, 0, 0, d);
         return;

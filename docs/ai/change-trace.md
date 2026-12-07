@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: on RVV, batched F16 rows run the one-row vector kernel (wip/w8-batch2-361, ROADMAP 3.18, row 3-61)
+
+- What: matmul_rvv.c's `tn_rvv_f16_rows` becomes `tn_rvv_f16_dot` (one row, the same body: one
+  LMUL=4 widening fused multiply-add chain and an unordered reduction), and `tn_f16_row_dot()`
+  returns it on RVV with Zvfhmin when matmul_rvv.c's compiler has the f16 vector intrinsics
+  (clang 17+, gcc 14+), not forced scalar. MatmulF16Args.rvv is gone: parallel_matmul_f16 and
+  the batched task both run tn_f16_row_dot()'s kernel. test_one_row_f16_matches_batch now asserts
+  on every build; e2e_batch_invariance's 3-61 known mark (and its F16 tensor scan) is removed.
+- Why: the last ISA where one row (RVV kernel) and a batched step (widen + scalar tn_vec_dot)
+  differed; batched F16 rows were also 4x slower than the one-row kernel (rv: 0.70 tok/s at one
+  row vs 5.7).
+- Measured: rv (Ky X1, clang 20, shared host, load 3-9), cpus 4-7, SmolLM2-135M F16, A/A then 6
+  interleaved rounds against master: --batch 4 t4 4.6 -> 18.4 tok/s; one row t1 at tg128 5.3
+  (A/A 5.3) -> 5.3.
+- Affected: include/math/matmul_rvv.h, src/math/matmul_rvv.c, include/math/matmul_f16.h,
+  src/math/matmul_f16.c, src/math/batched_matmul_f16.c, src/backend/cpu_backend.c,
+  tests/test_batched_matmul.c, tests/e2e_batch_invariance.sh.
+
 ### 2026-12-07: below AVX2, batched F16 rows run the one-row AVX+F16C kernel (wip/w8-batch2-361, ROADMAP 3.18, row 3-61)
 
 - What: f16_rows_avx's per-row body is `f16_dot_avx` (matmul_f16.c, target avx,f16c);

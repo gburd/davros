@@ -53,11 +53,11 @@ float tn_rvv_dot_q3k_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_block
 int32_t tn_rvv_q5k_block_dot(const uint8_t *qh, const uint8_t *qs, const uint8_t *sc,
                              const int8_t *a);
 int32_t tn_rvv_q2k_block_dot(const uint8_t *qs, const int *s, const int8_t *a);
-/* out[i] = dot(row i of w, x) for rows [start, end); w is d x n F16.
- * It has a vector body only where matmul_rvv.c's compiler has Zvfhmin's f16
- * vector intrinsics (clang 17+, gcc 14+; gcc 13 defines __riscv_zvfhmin 0):
- * call it only when tn_rvv_has_f16() is 1. */
-void tn_rvv_f16_rows(float *out, const float *x, const tn_u16 *w, int n, int start, int end);
+/* dot(row, x) over n F16 weights, the one-row and batched F16 kernel on RVV
+ * (tn_f16_row_dot). It has a vector body only where matmul_rvv.c's compiler
+ * has Zvfhmin's f16 vector intrinsics (clang 17+, gcc 14+; gcc 13 defines
+ * __riscv_zvfhmin 0): call it only when tn_rvv_has_f16() is 1. */
+float tn_rvv_f16_dot(const tn_u16 *row, const float *x, int n);
 int tn_rvv_has_f16(void);
 #endif
 

@@ -560,35 +560,35 @@ float tn_rvv_dot_q3k_q8k(const uint8_t *row, const TnQ8KActBlock *a, int n_block
     return dot;
 }
 
-/* F16 rows x F32 vector: halves widened with vfwcvt (Zvfhmin, exact for
- * every half), fused multiply-add into one LMUL=4 accumulator per row,
- * one ordered-free reduction at the end.  gcc 13 defines __riscv_zvfhmin
+/* One F16 row against x: halves widened with vfwcvt (Zvfhmin, exact for
+ * every half), fused multiply-add into one LMUL=4 accumulator, one
+ * unordered reduction at the end.  gcc 13 defines __riscv_zvfhmin
  * as 0 (it takes the extension name but has no f16 vector intrinsics), so
  * there the F16 rows stay scalar (tn_rvv_has_f16() is 0). */
 #if defined(__riscv_zvfhmin) && __riscv_zvfhmin > 0
 int tn_rvv_has_f16(void) { return 1; }
 
-void tn_rvv_f16_rows(float *out, const float *x, const tn_u16 *w, int n, int start, int end) {
+float tn_rvv_f16_dot(const tn_u16 *row, const float *x, int n) {
     const size_t vlmax = __riscv_vsetvlmax_e32m4();
-    for (int i = start; i < end; i++) {
-        const tn_u16 *rw = w + (size_t)i * (size_t)n;
-        vfloat32m4_t acc = __riscv_vfmv_v_f_f32m4(0.0f, vlmax);
-        for (size_t j = 0; j < (size_t)n; ) {
-            const size_t vl = __riscv_vsetvl_e16m2((size_t)n - j);
-            const vfloat16m2_t h = __riscv_vreinterpret_v_u16m2_f16m2(__riscv_vle16_v_u16m2(rw + j, vl));
-            const vfloat32m4_t wf = __riscv_vfwcvt_f_f_v_f32m4(h, vl);
-            acc = __riscv_vfmacc_vv_f32m4_tu(acc, wf, __riscv_vle32_v_f32m4(x + j, vl), vl);
-            j += vl;
-        }
-        const vfloat32m1_t s = __riscv_vfredusum_vs_f32m4_f32m1(acc, __riscv_vfmv_v_f_f32m1(0.0f, 1), vlmax);
-        out[i] = __riscv_vfmv_f_s_f32m1_f32(s);
+    vfloat32m4_t acc = __riscv_vfmv_v_f_f32m4(0.0f, vlmax);
+    for (size_t j = 0; j < (size_t)n; ) {
+        const size_t vl = __riscv_vsetvl_e16m2((size_t)n - j);
+        const vuint16m2_t hu = __riscv_vle16_v_u16m2(row + j, vl);
+        const vfloat16m2_t h = __riscv_vreinterpret_v_u16m2_f16m2(hu);
+        const vfloat32m4_t wf = __riscv_vfwcvt_f_f_v_f32m4(h, vl);
+        acc = __riscv_vfmacc_vv_f32m4_tu(acc, wf, __riscv_vle32_v_f32m4(x + j, vl), vl);
+        j += vl;
     }
+    const vfloat32m1_t zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    const vfloat32m1_t s = __riscv_vfredusum_vs_f32m4_f32m1(acc, zero, vlmax);
+    return __riscv_vfmv_f_s_f32m1_f32(s);
 }
 #else
 int tn_rvv_has_f16(void) { return 0; }
 
-void tn_rvv_f16_rows(float *out, const float *x, const tn_u16 *w, int n, int start, int end) {
-    (void)out; (void)x; (void)w; (void)n; (void)start; (void)end;
+float tn_rvv_f16_dot(const tn_u16 *row, const float *x, int n) {
+    (void)row; (void)x; (void)n;
+    return 0.0f;
 }
 #endif /* __riscv_zvfhmin */
 

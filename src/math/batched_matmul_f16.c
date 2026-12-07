@@ -94,8 +94,8 @@ static void matmul_f16_batch_task(void *arg, int thread_id, int start, int end) 
     F16BatchArgs *a = (F16BatchArgs *)arg;
 
     /* F16 where the one-row kernel is its own (x86 below AVX2 with AVX and
-     * F16C): each token through it, so a row has its one-row bits in any
-     * step (row 3-61), and no widened copy is needed. */
+     * F16C, RVV): each token through it, so a row has its one-row bits in
+     * any step (row 3-61), and no widened copy is needed. */
     if (a->f16_dot) {
         for (int i = start; i < end; i++) {
             const tn_u16 *row = a->w + (size_t)i * a->n;
