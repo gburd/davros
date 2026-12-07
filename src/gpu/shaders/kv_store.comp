@@ -74,7 +74,10 @@ void main() {
         float kv = K.v[r * total + t], vv = V.v[r * total + t];
         if (KVT == KV_F16) {
             // Saturate: an element past the F16 range would store inf and
-            // turn the row's softmax into NaN for every later step.
+            // turn the row's softmax into NaN for every later step. Mesa ANV
+            // stores an f16 subnormal (below 2^-14) as 0, as no denorm mode is
+            // asked for; the logits do not show it (docs/reports/
+            // vk-f16-kv-subnormals-2026-12-07.md), so none is.
             F16Buf(p.kc + base * esz).v[ok] = float16_t(clamp(kv, -65504.0, 65504.0));
             F16Buf(p.vc + base * esz).v[ov] = float16_t(clamp(vv, -65504.0, 65504.0));
         } else {

@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: F16 KV subnormals on Mesa ANV measured and accepted (wip/w8-vk8-f16kv, row 5-155)
+
+- What: docs/reports/vk-f16-kv-subnormals-2026-12-07.md, and kv_store.comp's F16 store comment
+  names the flush and points there. No code change.
+- Why: ANV stores an f16 subnormal K or V element as 0 (no denorm mode asked for). Against an
+  F32 cache on 40 wikitext-2 chunks of 512 (Qwen2.5-0.5B Q8_0), the flush moves the mean KL by
+  -1.6e-7 (2.92e-6 kept, 2.76e-6 flushed; the UHD 630 2.89e-6), and Llama-3.2-1B and
+  SmolLM2-1.7B agree; so DenormPreserve, a new execution mode for every kv_store variant on both
+  NVIDIA drivers, would recover nothing.
+- Affected: src/gpu/shaders/kv_store.comp (comment), docs/reports/.
+
 ### 2026-12-05: served models on devices of their own (wip/w8-api8c-place, ROADMAP 3.14, row 3-22)
 
 - What: `--serve-model name=path,device=D[,ngl=N][,placement=M]` and `"device"`, `"ngl"`,
