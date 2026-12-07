@@ -4,6 +4,29 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: libxtc main 66f7e02c, ABI 2.7.0 (wip/w9-xtcbump)
+
+- What: the submodule moves from v2026.12.03 (`39e010bb`, ABI 2.6.0) to main `66f7e02c`
+  (v2026.12.04-13, ABI 2.7.0), the owner's rule of staying on libxtc's development line. No
+  davros code has to change. `davros --version` and `/debug/runtime` print `2.7.0`: main names
+  itself by its ABI level between releases. `tests/e2e_crash_dump.sh`'s pool-segv case faults
+  every SIMD pool worker (2.7 keeps the dump whole, report 37) and checks the dump's "N more
+  thread(s) faulted" line.
+- Measured, A = master (2.6), B = the bump, A/A first, rounds interleaved: c7i decode and pp512
+  (SmolLM2-1.7B Q8_0, Qwen2.5-7B Q4_K_M, 1 and 8 threads), bench_serve c1/c4/c16, a c4 serve
+  with --kv-disk-dir, e2e_kv_disk and e2e_isolate_engine wall times, wixa and meh decode, and
+  arnold's UHD 630 with --isolate-engine: every figure within the A/A spread, logits hashes
+  equal. The exception is decode on a pool that shares a core with a busy loop: -0.5%
+  (median of 46 rounds; a third lose 1-2.7%), from libxtc 7eb08b80's per-thread lease at
+  davros's 1 s length (libxtc report 43 draft); not worked around.
+- Contended window (thread_pool.c's comment has 2.7's numbers): with a loop on CPU 3,
+  TP_CONTENDED_MS 1000 still beats 2.7's 50 ms default lease (+2.6%) and off (+4.0%); quiet
+  and with stray bursts every arm reads the same. Kept.
+- Not changed: on Windows `xtc_app_drain_on_signal` now works (report 36; row 2-06), but
+  davros keeps its own console handler there until wini can test the change.
+- Affected: third_party/libxtc, src/threading/thread_pool.c (comment), src/api/http_server.c
+  and tests/e2e_crash_dump.sh (the pool-segv case), CHANGELOG.md.
+
 ### 2026-12-07: the `deepseek-v3` and `kimi-k2` pre-tokenizers (wip/w9-big, row 5-66)
 
 - What: pretokenize.c gains PRETOK_DEEPSEEK_V3 (llama-vocab.cpp DEEPSEEK3_LLM's three regexes,
