@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: Gemma 4 31B against llama.cpp measured on 40 chunks: rounding only (wip/w9-models, row 1-09)
+
+- What: no code change. davros's KL to llama.cpp on Gemma 4 31B, which looked like 2x
+  llama.cpp's own spread on 4 chunks (0.028-0.033 vs 0.016-0.018), sits inside that spread on
+  40 chunks of 512 (wikitext-2, 10200 rows) against llama.cpp 7258196bf3's F32-KV `-fa off`
+  base: davros 0.318, llama.cpp repack 0.348, llama.cpp F16 KV + FA 0.326 (paired bootstrap
+  over chunks: davros minus either arm has a 95% interval spanning 0). Medians 0.021-0.023,
+  same top 86%. The top 1% of rows carry 38% of the sum; they are near ties where the base's
+  top token loses (worst: chunk 40 position 497, KL 30.8; llama.cpp's own arms reach 37.9).
+- Checked: per-layer dumps on one near-tie case (llama.cpp's eval callback against davros's
+  batched layers, each half fed llama.cpp's input): attention within 2.8e-5 relative L2 on
+  average over 60 layers, a whole layer within 3.9e-4, the head KL 0 from llama.cpp's last
+  hidden state; llama.cpp's own builds already differ by 6e-4 to 9e-4 at layer 0.
+
 ### 2026-12-07: NeoBERT and EuroBERT encoders on the CPU (wip/w9-models, row 5-88)
 
 - What: `neo-bert` and `eurobert` GGUFs (llama.cpp's converter) load as encoders
