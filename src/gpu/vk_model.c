@@ -42,9 +42,34 @@ static int ROWS_SPLIT_WGS = 512;   /* no split from this many (block, head) work
  * 0.25 ms over the RTX 3070 Ti's PCIe). */
 #define CACHE_REFILL_MAX 8
 #define ROWS_QB 16        /* QB in attn_rows.comp: rows per block */
-/* Runs of at least this many rows (consecutive positions of one slot) take
- * attn_rows.comp; DAVROS_VK_ATTN_ROWS overrides (0: never), per model. */
-#define ATTN_ROWS_MIN 4
+/* Choices measured per device, by exact PCI vendor and device ID: a device
+ * the table does not name takes VK_DEV_TUNE_DEFAULT. An entry leaves a
+ * default only where it was measured to gain beyond the A/A spread in
+ * every case measured and lose in none; a choice that changes which kernel
+ * runs changes bits, so it is keyed on the device, never on a probe.
+ *
+ * attn_rows_min (row 5-160): the shortest run of prompt rows (consecutive
+ * positions of one slot) that takes attn_rows.comp. Measured with one
+ * slot's tail of 2 to 32 prompt rows after 512, 2,048 and 4,096 positions
+ * (SmolLM2-1.7B Q4_K_M, GPU ms, A/A then rotated rounds). On the RTX 3070
+ * Ti Laptop 4-row tails run 13-24% faster on attn.comp, but at 16 a 12-row
+ * tail lost 3% at 2,048 positions and 13% at 4,096; on the T4 tails of 4
+ * to 12 rows gained 2-35% at 16 and longer ones held. */
+static const VkDevTune VK_DEV_TUNE_DEFAULT = { 0, 0, 4 };
+static const VkDevTune VK_DEV_TUNE[] = {
+    { 0x10DE, 0x1EB8, 16 },   /* Tesla T4 (TU104) */
+    { 0x10DE, 0x24A0, 8 },    /* GeForce RTX 3070 Ti Laptop GPU (GA104) */
+};
+
+VkDevTune vk_dev_tune(uint32_t vendor, uint32_t device) {
+    for (size_t i = 0; i < sizeof(VK_DEV_TUNE) / sizeof(VK_DEV_TUNE[0]); i++)
+        if (VK_DEV_TUNE[i].vendor == vendor && VK_DEV_TUNE[i].device == device)
+            return VK_DEV_TUNE[i];
+    VkDevTune t = VK_DEV_TUNE_DEFAULT;
+    t.vendor = vendor;
+    t.device = device;
+    return t;
+}
 
 /* Push-constant blocks; layouts match the shaders (scalar layout). */
 typedef struct { uint64_t w, x, out; uint32_t n, d, rows, wtype, accumulate; uint32_t pad; } PMatmul;
@@ -1563,7 +1588,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     m->p_attn_reduce = vk_pipe_new(vk, VKS_ATTN_REDUCE, VKS_ATTN_REDUCE_LEN, (uint32_t)sizeof(PAttnReduce), local, 1);
     vk_pipe_set_name(m->p_attn_reduce, "attn_reduce");
     const char *arows = getenv("DAVROS_VK_ATTN_ROWS");
-    m->attn_rows_min = arows ? atoi(arows) : ATTN_ROWS_MIN;
+    m->attn_rows_min = arows ? atoi(arows)
+                             : vk_dev_tune(vk_vendor_id(vk), vk_device_id(vk)).attn_rows_min;
     if (m->hd == 64 || m->hd == 128) {
         const uint32_t rows_spec[3] = { LOCAL, (uint32_t)m->kvt, (uint32_t)m->hd };
         m->p_attn_rows = vk_pipe_new(vk, VKS_ATTN_ROWS, VKS_ATTN_ROWS_LEN, (uint32_t)sizeof(PAttn), rows_spec, 3);

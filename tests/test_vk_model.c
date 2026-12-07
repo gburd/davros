@@ -1114,6 +1114,23 @@ static void supported_refusals(void) {
     }
 }
 
+/* vk_dev_tune (row 5-160): the measured devices' entries by PCI ID, the
+ * defaults for any other device, including another of a measured vendor.
+ * Needs no GPU. */
+static void dev_tune_table(void) {
+    TEST_ASSERT(vk_dev_tune(0x10DE, 0x1EB8).attn_rows_min == 16,
+                "dev_tune: a Tesla T4 runs attn_rows from 16 rows");
+    TEST_ASSERT(vk_dev_tune(0x10DE, 0x24A0).attn_rows_min == 8,
+                "dev_tune: an RTX 3070 Ti Laptop GPU runs attn_rows from 8 rows");
+    TEST_ASSERT(vk_dev_tune(0x10DE, 0x2482).attn_rows_min == 4,
+                "dev_tune: another NVIDIA device runs attn_rows from 4 rows");
+    VkDevTune u = vk_dev_tune(0x8086, 0x3E9B);
+    TEST_ASSERT(u.attn_rows_min == 4 && u.vendor == 0x8086 && u.device == 0x3E9B,
+                "dev_tune: an Intel UHD 630 takes the defaults, under its own IDs");
+    TEST_ASSERT(vk_dev_tune(0, 0).attn_rows_min == 4,
+                "dev_tune: no device's IDs take the defaults");
+}
+
 static void q8_0_conversion(void) {
     static const struct { int type; size_t bytes, per; } T[] = {
         { GGUF_TYPE_Q4_0, 18, 32 }, { GGUF_TYPE_Q5_0, 22, 32 }, { GGUF_TYPE_Q4_1, 20, 32 },
@@ -1352,6 +1369,7 @@ int main(void) {
     q4k_unpack_roundtrip();
     vk_model_set_host(dv_backend_host());
     supported_refusals();
+    dev_tune_table();
     q8_0_conversion();
     const char *path = getenv("DAVROS_TEST_MODEL");
     if (!path) path = "models/smollm2-q8_0.gguf";
@@ -1362,6 +1380,9 @@ int main(void) {
     const char *dv = getenv("DAVROS_VK_DEVICE");
     setenv("DAVROS_VK_IDOT", "0", 1);
     setenv("DAVROS_VK_KV", "f32", 1);
+    /* The parts' prompt runs of 8 to 24 rows take attn_rows.comp on every device, as they
+     * say, whatever vk_dev_tune gives this one (16 on a T4). */
+    setenv("DAVROS_VK_ATTN_ROWS", "4", 0);
     VkCtx *vk = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
     if (!vk) { printf("  (no Vulkan device: %s) skipped\n", err); TEST_SUMMARY(); }
     printf("  device: %s\n", vk_device_name(vk));

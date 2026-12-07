@@ -624,6 +624,8 @@ void vk_close(VkCtx *c) {
 }
 
 const char *vk_device_name(const VkCtx *c) { return c ? c->props.deviceName : ""; }
+uint32_t vk_vendor_id(const VkCtx *c) { return c ? c->props.vendorID : 0; }
+uint32_t vk_device_id(const VkCtx *c) { return c ? c->props.deviceID : 0; }
 void vk_device_driver(const VkCtx *c, char *buf, size_t cap) {
     if (!cap) return;
     buf[0] = '\0';

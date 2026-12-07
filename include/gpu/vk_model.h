@@ -57,6 +57,15 @@ int vk_acc_layout(VkCtx *vk, int map[256]);
  * layout vk_acc_layout confirmed; 0: the fragment one). DAVROS_VK_KQ_EPI=0 forces 0. */
 uint32_t vk_kq_epi(VkCtx *vk);
 
+/* The choices measured per device (vk_model.c's VK_DEV_TUNE): for the
+ * device of these PCI IDs (vk_vendor_id, vk_device_id), its entry, else
+ * the defaults, with vendor and device set to the IDs asked. */
+typedef struct {
+    uint32_t vendor, device;
+    int attn_rows_min;   /* shortest prompt run on attn_rows.comp; DAVROS_VK_ATTN_ROWS wins */
+} VkDevTune;
+VkDevTune vk_dev_tune(uint32_t vendor, uint32_t device);
+
 /* The GGUF type of a projection the upload converts to Q8_0 (WEIGHT_TYPE_Q4_0,
  * Q4_1, Q5_0, Q5_1, Q5K, Q3K, Q2K: the shaders read none of them), else -1. */
 int vk_q8_0_source_type(int weight_type);
