@@ -4,6 +4,16 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-08: an idle core finishes the demote under way (wip/w9-tools, rows 3-62, 3-77)
+
+- What: batch_core_run's and batch_core_iterate's CPU path run demote_step once more after
+  finish_done when the core holds no job and a demote is under way (copied whole, as idle).
+- Why: the last jobs of a burst end after the step's boundary, and with nothing busy the engine
+  calls no further one, so a demote half copied kept its put open: 232 MB of inflight and its
+  buffer until the next request, the conversation not on disk. Found through 3-77's idle drop,
+  which never fired in 3 of 6 c7i runs because inflight stayed above 0.
+- Affected: src/engine/batch_core.c, tests/test_batch_core_demote.c.
+
 ### 2026-12-07: demotes lost mid-copy counted; a late copy made whole when quick (wip/w9-tools, row 3-76)
 
 - What: batch_core counts a demote the allocator wins mid-copy (davros_kv_disk_demote_lost_total);

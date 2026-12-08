@@ -67,7 +67,7 @@ static char g_dir[512];
 static KvStore g_ks;
 static xtc_app_t *g_app;
 static atomic_int g_done;
-static int g_case;   /* 0: reuse (i); 1: taken back (ii), then whole (iii); 2: the gate (iv) */
+static int g_case;   /* 0: (i); 1: (ii), (iii), (v); 2: the gate (iv); 3: idle end (vi) */
 
 static void clear_dir(void) {
     xtc_fs_dir_t *dd = NULL;
@@ -282,6 +282,38 @@ static void case_gate(BatchCore *bc) {
     TEST_ASSERT(c.puts == 1 && c.drops == 0, "(iv) and its checkpoint is written");
 }
 
+/* (vi): a demote under way when the last job ends. A ends beside C, so
+ * its demote copies a first piece; C then finishes in the step after,
+ * which ends the core's last job in finish_done, after that step's
+ * boundary: the engine calls no boundary after it (nothing is busy), so
+ * the copy must end there, written, holding no reservation. */
+static void case_idle_end(BatchCore *bc) {
+    static BatchCoreJob jobs[2];
+    static GenerationParams gp[2];
+    static GenerationStats st[2];
+    static atomic_int ab[2];
+    static int ids[2][PROMPT];
+    job_init(&jobs[1], &gp[1], &st[1], &ab[1], ids[1], 3);
+    gp[1].n_prompt_ids = 1;
+    gp[1].max_tokens = 4;   /* C: past A's end by a few steps, no full block of its own */
+    job_init(&jobs[0], &gp[0], &st[0], &ab[0], ids[0], 1);
+    batch_core_add(bc, &jobs[1]);
+    batch_core_add(bc, &jobs[0]);
+    TEST_ASSERT(step_until(bc, &jobs[0]), "(vi) A runs its prompt beside C");
+    batch_core_demote_set_rate(bc, 1e-3);   /* 20 positions a piece: A's copy spans steps */
+    batch_core_iterate(bc);   /* A ends; C runs on; A's demote copies a first piece */
+    Counts c = counts(bc);
+    TEST_ASSERT(c.inflight > 0 && c.done == 0, "(vi) A's demote is under way beside C");
+    for (int it = 0; it < 100 && batch_core_busy(bc); it++) batch_core_iterate(bc);
+    while (batch_core_take_done(bc)) {}
+    TEST_ASSERT(!batch_core_busy(bc), "(vi) C ended, the core holds no job");
+    c = counts(bc);
+    TEST_ASSERT(c.done == 1, "(vi) the copy under way ended with the last job");
+    for (int i = 0; i < 2000 && atomic_load(&g_ks.inflight) > 0; i++) sleep_ms(2);
+    TEST_ASSERT(atomic_load(&g_ks.inflight) == 0 && atomic_load(&g_ks.puts) == 1,
+                "(vi) written, and no reservation is left");
+}
+
 /* The driver thread: waits for the store's server and writer, runs case
  * g_case on a fresh core, then stops the app. */
 static void *driver(void *arg) {
@@ -297,6 +329,7 @@ static void *driver(void *arg) {
     if (bc) {
         if (g_case == 0) case_reuse(bc);
         else if (g_case == 1) case_taken_back(bc);
+        else if (g_case == 3) case_idle_end(bc);
         else case_gate(bc);
         batch_core_destroy(bc);
         prefix_cache_free(&pc);
@@ -359,6 +392,7 @@ int main(void) {
     run_case(0);
     run_case(1);
     run_case(2);
+    run_case(3);
     remove(g_dir);
     tokenizer_free(&T);
     loaded_model_free(&M);

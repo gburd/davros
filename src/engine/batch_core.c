@@ -2393,6 +2393,7 @@ void batch_core_iterate(BatchCore *bc) {
     if (!bc->opt.n_parts) {
         if (boundary(bc, 0)) step_cpu(bc);
         finish_done(bc);
+        if (!batch_core_busy(bc) && bc->dm.put) demote_step(bc);   /* as batch_core_run */
         return;
     }
     /* Each group to its next boundary: stages run on this thread, whatever
@@ -2420,6 +2421,11 @@ int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, DvFence *fence) 
     if (!n) {   /* no parts: one CPU iteration */
         if (boundary(bc, 0)) step_cpu(bc);
         finish_done(bc);
+        /* The jobs finish_done ended may have been the last: with none left
+         * the engine calls no further boundary, so a demote under way is
+         * finished now (whole, as an idle core copies), not held with its
+         * reservation until the next request. */
+        if (!batch_core_busy(bc) && bc->dm.put) demote_step(bc);
         return 0;
     }
     /* KV I/O waiting on parts no step holds, which this thread steps. */
