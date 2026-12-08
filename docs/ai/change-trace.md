@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-08: e2e_tools forces calls without thinking; e2e_dialects and e2e_tools take a tool-calling model (wip/w9-tests, row 1-17)
+
+- What: e2e_tools.py's `required` and named `get_time` checks send `enable_thinking: false`, as the
+  tool checks around them already do. The matrix should run e2e_dialects and e2e_tools on
+  Qwen3-0.6B Q8_0 and Llama-3.2-1B-Instruct Q8_0, not on SmolLM2-135M (matrix.sh lines sent to the
+  lead).
+- Why: on master 53186a79 (c7i.4xlarge) with SmolLM2-135M, e2e_dialects passed 12/4 and e2e_tools
+  12/1. The 135M model does not follow these prompts: it hits max_output_tokens (so the stream
+  ends `response.incomplete`), writes three calls into 200 tokens, answers `auto` in text, and
+  returns an empty follow-up. On Qwen3-0.6B e2e_dialects passed 16/0 and e2e_tools 17/1: with
+  thinking on, `required` spent all 200 tokens in `<think>` before the forced call. Llama-3.2-1B
+  passed 16/0 and 18/0. llama.cpp (882eca0e00) and vLLM (4b4f92cb99) do the same by default: the
+  forced-call grammar starts after the reasoning block, and only a reasoning budget bounds it
+  (llama.cpp `--reasoning-budget`, vLLM `thinking_token_budget`), so davros's behaviour stays. One
+  difference is row 3-89: llama.cpp applies its budget under the forced-call grammar, while davros
+  drops `reasoning_budget_tokens` whenever a grammar is set (gen_session.c
+  `reasoning_budget_prepare`).
+- Checked: Qwen3-0.6B e2e_tools 18/0 and e2e_dialects 16/0; Llama-3.2-1B 18/0 and 16/0 (c7i).
+- Affected: tests/e2e_tools.py.
+
 ### 2026-12-08: a write that lands after its server died settles the directory (wip/w9-xtc2, row 3-81)
 
 - What: when the writer's 'D' finds its server dead (`XTC_E_INVAL`), it casts the server now

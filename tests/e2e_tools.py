@@ -202,14 +202,20 @@ def tool_checks():
         check((m4.content or r4_reason) and not has_tag(m4.content) and not has_tag(r4_reason),
               "follow-up with thinking: no tag in content or reasoning_content", repr(m4))
 
-    # required: a call is forced, either tool; named: that tool.
+    # required: a call is forced, either tool; named: that tool. Thinking is
+    # off for these sampled replies: Qwen3-0.6B can spend all 200 tokens in
+    # the reasoning block that comes before the forced call, as it does with
+    # llama-server and vLLM, which bound it only by a reasoning budget. The
+    # streamed check below keeps thinking on, at temperature 0.
     r = client.chat.completions.create(model="m", messages=ASK, tools=[WEATHER, TIME], tool_choice="required",
-                                       max_tokens=200, temperature=0.7, seed=SEED)
+                                       max_tokens=200, temperature=0.7, seed=SEED,
+                                       extra_body=NO_THINK)
     calls = r.choices[0].message.tool_calls or []
     check(len(calls) >= 1 and calls[0].function.name in ("get_current_weather", "get_time"),
           "required: a call is made", repr(r.choices[0].message))
     r = client.chat.completions.create(
         model="m", tools=[WEATHER, TIME], max_tokens=200, temperature=0.7, seed=SEED,
+        extra_body=NO_THINK,
         messages=[{"role": "user", "content": "Hello there!"}],
         tool_choice={"type": "function", "function": {"name": "get_time"}})
     calls = r.choices[0].message.tool_calls or []
