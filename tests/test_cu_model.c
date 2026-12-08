@@ -968,18 +968,24 @@ static void mixed_invariance(CuDev *d, const LoadedModel *M) {
     static const int chunk[D] = { 1, 7, 9, 17, 33, 64 };
     char err[256] = "";
     const int V = M->config.vocab_size;
-    CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers, 8,
-                                 256, MIX_ROWS, err, sizeof(err));
+    CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0,
+                                 M->config.n_layers, 8, 256, MIX_ROWS, err, sizeof(err));
     TEST_ASSERT(g != NULL, "upload the model (8 slots, 96 rows)");
     float *ref = (float *)malloc((size_t)D * V * sizeof(float));
     float *out = (float *)malloc((size_t)8 * V * sizeof(float));
     MixStep *s = (MixStep *)malloc(sizeof(MixStep));
-    if (!g || !ref || !out || !s) { printf("  %s\n", err); free(ref); free(out); free(s); cu_model_free(g); return; }
+    if (!g || !ref || !out || !s) {
+        printf("  %s\n", err);
+        free(ref); free(out); free(s);
+        cu_model_free(g);
+        return;
+    }
     /* Slot 0 alone: positions 0 .. D - 1, one row a step. */
     for (int p = 0; p < D; p++) {
         s->n = 0;
         mix_add(s, 0, p, 1, 1);
-        TEST_ASSERT(fwd(g, s->tk, s->ps, s->sl, s->wt, s->n, ref + (size_t)p * V) == 0, "slot 0 alone");
+        TEST_ASSERT(fwd(g, s->tk, s->ps, s->sl, s->wt, s->n, ref + (size_t)p * V) == 0,
+                    "slot 0 alone");
     }
     /* Slot 1, slot 0's tokens in mixed steps: its row first or last,
      * with a prompt chunk of slot 2 or 3 and, every other step, a decode
@@ -997,7 +1003,8 @@ static void mixed_invariance(CuDev *d, const LoadedModel *M) {
         TEST_ASSERT(fwd(g, s->tk, s->ps, s->sl, s->wt, s->n, out) == 0, "mixed step");
         exact += memcmp(out + (size_t)me * V, ref + (size_t)p * V, (size_t)V * sizeof(float)) == 0;
     }
-    printf("  mixed steps: a decode row with prompt chunks of 1-64 rows, %d/%d bit-identical\n", exact, D);
+    printf("  mixed steps: a decode row with prompt chunks of 1-64 rows, %d/%d bit-identical\n",
+           exact, D);
     TEST_ASSERT(exact == D, "a decode row's logits do not depend on the step's other rows");
     /* A prompt of P rows in one step (slot 6, of mix_add's tokens for
      * slots 6 and 7) against the same tokens cut into chunks (slot 7): 5,
@@ -1013,7 +1020,8 @@ static void mixed_invariance(CuDev *d, const LoadedModel *M) {
     memcpy(ref, out + (size_t)me * V, (size_t)V * sizeof(float));
     s->n = 0;
     mix_add(s, 6, P, 1, 1);
-    TEST_ASSERT(fwd(g, s->tk, s->ps, s->sl, s->wt, s->n, ref + V) == 0, "next row of the one-step prompt");
+    TEST_ASSERT(fwd(g, s->tk, s->ps, s->sl, s->wt, s->n, ref + V) == 0,
+                "next row of the one-step prompt");
     int same = 0;
     for (int k = 0, dp = 0; k < 3; k++) {
         for (int c = 0, p0 = 0; cuts[k][c]; p0 += cuts[k][c], c++) {

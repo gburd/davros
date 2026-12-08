@@ -1002,11 +1002,14 @@ static void last_row_test(DvPart *part[2], PrefixCache *pc) {
     }
     (void)cut_run(part, pc, P - 1, cut, sizeof(cut), &nc);
     int alone = 0, n = atomic_load(&g_cut_n);
-    for (int k = 0; k < n && k < CUT_STEPS; k++) alone |= g_cut_rows[k] == 1 && g_cut_pos[k] == P - 1;
+    for (int k = 0; k < n && k < CUT_STEPS; k++)
+        alone |= g_cut_rows[k] == 1 && g_cut_pos[k] == P - 1;
     printf("  last row: a %d-token prompt in %d-row steps: first steps %d and %d rows\n", P, P - 1,
            g_cut_rows[0], n > 1 ? g_cut_rows[1] : 0);
-    TEST_ASSERT(!alone, "last row: a prompt's last row never runs in a step of its own on device parts");
-    TEST_ASSERT(nr > 0 && nr == nc && memcmp(ref, cut, nr) == 0, "last row: the same text as in one step");
+    TEST_ASSERT(!alone,
+                "last row: a prompt's last row never runs in a step of its own on device parts");
+    TEST_ASSERT(nr > 0 && nr == nc && memcmp(ref, cut, nr) == 0,
+                "last row: the same text as in one step");
 }
 
 static DvBackendOps g_chunk_ops;

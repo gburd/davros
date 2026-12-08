@@ -509,7 +509,7 @@ struct CuModel {
     CuLtPlan *lt;
     int n_lt;
     int n_dec;                /* this step: rows that want logits, first in its rows (stage_meta) */
-    int n_gr;                 /* this step: rows 0 .. n_gr - 1 run by their count (mm), the rest GEMM */
+    int n_gr;                 /* this step: rows 0 .. n_gr - 1 by their count (mm), the rest GEMM */
     /* Routed experts (some layer's ex.router set): ne experts, top_k picks a
      * row, ehid wide; scratch for E = max_rows x top_k entries. */
     int ne, top_k, ehid, moe_sigmoid, moe_norm;
@@ -2149,9 +2149,9 @@ static void gemm_rows(CuModel *m, const CuW *wt, int r0, int rows, float *out, i
 #endif
     /* Row-major out [rows][d] = x [rows][n] . W^T, W [d][n]: in column-major
      * terms C (d x rows) = A^T B with A = W (n x d), B = x (n x rows). */
-    if (cublasGemmEx(m->dev->blas, CUBLAS_OP_T, CUBLAS_OP_N, wt->d, rows, wt->n, &one, wh, CUDA_R_16F,
-                     wt->n, xh, CUDA_R_16F, wt->n, &beta, out, CUDA_R_32F, wt->d, CUBLAS_COMPUTE_32F,
-                     CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
+    if (cublasGemmEx(m->dev->blas, CUBLAS_OP_T, CUBLAS_OP_N, wt->d, rows, wt->n, &one, wh,
+                     CUDA_R_16F, wt->n, xh, CUDA_R_16F, wt->n, &beta, out, CUDA_R_32F, wt->d,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
         m->failed = 1;
 }
 
