@@ -64,6 +64,9 @@ typedef struct {
     uint32_t vendor, device;
     int attn_rows_min;   /* shortest prompt run on attn_rows.comp; DAVROS_VK_ATTN_ROWS wins */
     int q5k_native;      /* Q5_K kept in its own format (else Q8_0); see vk_q5k_native */
+    int mv_rows_q8;      /* with cooperative matrices: 8-bit steps of up to this many rows run
+                          * matvec, longer ones the GEMM; 0 the default (MVQ_ROWS_CM, 64);
+                          * DAVROS_VK_MV_Q8_ROWS wins */
 } VkDevTune;
 VkDevTune vk_dev_tune(uint32_t vendor, uint32_t device);
 /* 1 when parts on vk keep Q5_K in its own format, else 0: the upload converts Q5_K to Q8_0.

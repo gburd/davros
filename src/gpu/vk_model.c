@@ -66,11 +66,29 @@ static int ROWS_SPLIT_WGS = 512;   /* no split from this many (block, head) work
  * 21.94 -> 26.88, a 64-row prompt 52.97 -> 68.51); on the RTX 3070 Ti
  * Laptop prompts lose 4-6% (the Q5_K kernel 59.5-60.9 ms against the
  * copy's 49.2-50.2). The UHD 630 is unmeasured (no cooperative matrices:
- * its prompt steps take other kernels). */
-static const VkDevTune VK_DEV_TUNE_DEFAULT = { 0, 0, 4, 0 };
+ * its prompt steps take other kernels).
+ *
+ * mv_rows_q8 (row 5-167): with cooperative matrices, the most rows an
+ * 8-bit step (Q8_0, the Q5_K copy, Q4_K, Q6_K) runs on matvec before the
+ * GEMM (matmul_q8_cm, matmul_kq_cm) takes it; 0 keeps MVQ_ROWS_CM (64).
+ * The entry is the most rows at which some step kind or weight type still
+ * loses on the GEMM, so every longer step gains or ties. SmolLM2-1.7B, GPU
+ * ms a step, the GEMM over matvec at decode steps (a row per slot), one
+ * slot's prompt rows, and decode rows with a prompt chunk (2026-12-08,
+ * 3-6 rounds). RTX 3070 Ti Laptop: decode and mixed steps cross between
+ * 32 and 40 rows (x0.86-0.93 at 40), prompt rows between 48 and 56
+ * (x1.09-1.14 at 40, x0.94-1.02 at 48); at 56 and 64 every kind runs
+ * x0.67-0.79, Q8_0, the Q5_K copy and Q4_K_M alike: 56. Tesla T4: Q4_K
+ * and Q6_K cross between 32 and 40 rows (x0.78-0.91 at 40), the Q5_K copy
+ * at about 40 (x0.98-1.00) and Q8_0 between 40 and 48 (x1.03-1.04 at 40,
+ * x0.96-1.00 at 48); at 56 and 64 every kind and type runs x0.59-0.88: 48.
+ * Note that a step past the bound runs another kernel, so the bound also
+ * caps how far a decode step drafts with each row's bits kept
+ * (vk_model_same_kernel_rows). */
+static const VkDevTune VK_DEV_TUNE_DEFAULT = { 0, 0, 4, 0, 0 };
 static const VkDevTune VK_DEV_TUNE[] = {
-    { 0x10DE, 0x1EB8, 16, 0 },   /* Tesla T4 (TU104) */
-    { 0x10DE, 0x24A0, 8, 0 },    /* GeForce RTX 3070 Ti Laptop GPU (GA104) */
+    { 0x10DE, 0x1EB8, 16, 0, 48 },   /* Tesla T4 (TU104) */
+    { 0x10DE, 0x24A0, 8, 0, 56 },    /* GeForce RTX 3070 Ti Laptop GPU (GA104) */
 };
 
 VkDevTune vk_dev_tune(uint32_t vendor, uint32_t device) {
@@ -1494,6 +1512,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     m->p_matvec = vk_pipe_new(vk, VKS_MATVEC, VKS_MATVEC_LEN, 48, mv, 2);
     m->p_matmul = vk_pipe_new(vk, VKS_MATMUL, VKS_MATMUL_LEN, 48, NULL, 0);
     m->mv_rows_q8 = vk_has_coopmat(vk) ? MVQ_ROWS_CM : MVQ_ROWS_TILED;
+    const int tuned_mv = vk_dev_tune(vk_vendor_id(vk), vk_device_id(vk)).mv_rows_q8;
+    if (vk_has_coopmat(vk) && tuned_mv > 0) m->mv_rows_q8 = tuned_mv;
     if (getenv("DAVROS_VK_MV_Q8_ROWS")) m->mv_rows_q8 = atoi(getenv("DAVROS_VK_MV_Q8_ROWS"));
     if (m->mv_rows_q8 > MVQ_ROWS_TILED) m->mv_rows_q8 = MVQ_ROWS_TILED;
     /* matvec_q8 splits k by lane, so it needs full subgroups of a known

@@ -1157,6 +1157,13 @@ static void dev_tune_table(void) {
                 "dev_tune: an Intel UHD 630 takes the defaults, under its own IDs");
     TEST_ASSERT(vk_dev_tune(0, 0).attn_rows_min == 4,
                 "dev_tune: no device's IDs take the defaults");
+    TEST_ASSERT(vk_dev_tune(0x10DE, 0x24A0).mv_rows_q8 == 56,
+                "dev_tune: an RTX 3070 Ti Laptop GPU runs 8-bit steps past 56 rows on the GEMM");
+    TEST_ASSERT(vk_dev_tune(0x10DE, 0x1EB8).mv_rows_q8 == 48,
+                "dev_tune: a Tesla T4 runs 8-bit steps past 48 rows on the GEMM");
+    TEST_ASSERT(vk_dev_tune(0x10DE, 0x2482).mv_rows_q8 == 0 && u.mv_rows_q8 == 0 &&
+                    vk_dev_tune(0, 0).mv_rows_q8 == 0,
+                "dev_tune: an unlisted device keeps the default 8-bit matvec bound (64)");
 }
 
 static void q8_0_conversion(void) {

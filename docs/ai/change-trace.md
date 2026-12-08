@@ -171,6 +171,27 @@
   gone); its summary still counts the runs where a server died with writes pending.
 - Affected: src/kv_cache/kvstore.c, kv_disk.c, include/kv_cache/kv_disk.h, tests/test_kv_disk.c
   (`late_landing_driver`, `test_settle_over_budget`), tests/dst/kvstore.c.
+### 2026-12-08: mv_rows_q8 by device, the T4 48 and the RTX 3070 Ti Laptop 56 (wip/w9-place, row 5-167)
+
+- What: VkDevTune gains mv_rows_q8 (0: MVQ_ROWS_CM, 64), applied only with cooperative matrices;
+  DAVROS_VK_MV_Q8_ROWS still wins. Tesla T4 (0x10DE:0x1EB8) 48, RTX 3070 Ti Laptop (0x10DE:0x24A0) 56,
+  every other device 64.
+- Why: review w8-vk8-7 lesson 5 (a 64-row prompt step on a T4 ran 33% faster on the GEMM). The row
+  proposed separate prompt and decode bounds, but mm_kernel picks the kernel by the step's row count
+  alone, so the measured question (lead, 2026-12-08) was whether the row count predicts the faster
+  kernel: on the T4 every step kind (decode rows, one slot's prompt rows, the two mixed) crosses within
+  4% of the others, so yes; on the RTX decode and mixed steps cross at 32-40 rows and prompt rows at
+  48-56. One bound per device, where no kind or weight type loses past it (T4 48: Q8_0 ties there;
+  RTX 56: prompt rows tie at 48). Two bounds by step kind are a proposed row.
+- A/B (A = master f7e1cb6b, A/A x2, 6 ABBA, SmolLM2-1.7B, GPU ms): T4 64-row chunk B/A 0.585-0.784,
+  RTX 0.725-0.776, for Q8_0, the Q5_K copy, Q4_K_M and Q6_K; decode c1/c4/c16/c32 inside the A/A
+  spread on both. Drafting (--spec auto, code prompts, --parallel 32, T4) ties at c1-c32.
+- Caveat: a step past the bound runs another kernel, so it gives its rows other last bits and caps
+  how far a decode step drafts with bits kept (vk_model_same_kernel_rows): 8 (RTX) and 16 (T4) fewer
+  draft rows, binding only from 8 decode rows, where the 8-deep policy already exceeded master's room.
+- Tests: dev_tune_table asserts the T4 48, the RTX 56, and unlisted devices 0.
+- Affected: src/gpu/vk_model.c, include/gpu/vk_model.h, tests/test_vk_model.c, CHANGELOG.
+
 ### 2026-12-08: the Vulkan prompt-shape probe finds a type in any projection (wip/w9-place, row 5-166)
 
 - What: kq_shape_probe times a K-quant type on the part's first projection of it in q, k, v, o,
