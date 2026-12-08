@@ -123,6 +123,18 @@ disk() {
     curl -s "http://127.0.0.1:$1/v1/prompt_cache" |
         python3 -c "import json,sys; print(json.load(sys.stdin)['disk']['$2'])"
 }
+# wait_disk <port> <field> <min>: prints the counter once it reaches min,
+# or its value after 10 s. The reply comes before the store's writer child
+# has written the checkpoint, so a count read at once can still be 0.
+wait_disk() {
+    local v
+    for _ in $(seq 1 100); do
+        v=$(disk "$1" "$2")
+        [ "${v:-0}" -ge "$3" ] && break
+        sleep 0.1
+    done
+    echo "$v"
+}
 clear_dir() { find "$DIR" -mindepth 1 -delete 2>/dev/null; }
 
 # 1. Cold server: the first request computes the prompt and writes a checkpoint.
@@ -131,7 +143,7 @@ read -r cold_ms cold_sha < <(chat "$PORT" 1)
 curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c \
     "import json,sys; f=json.load(sys.stdin)['features']; sys.exit(0 if f['kv_disk'] and f['kv_disk_mb']==4096 else 1)" &&
     pass "/v1/config reports kv_disk and kv_disk_mb 4096" || fail "/v1/config features.kv_disk"
-w=$(disk "$PORT" writes)
+w=$(wait_disk "$PORT" writes 1)
 [ "$w" -ge 1 ] && pass "a cold prompt writes a checkpoint (writes=$w)" || fail "no checkpoint written ($w)"
 stop "$SPID"
 nf=$(find "$DIR" -name '*.dvkv' | wc -l)
@@ -349,9 +361,8 @@ open(p, "wb").write(b)
 PY
 start "$PORT" "$TMP/e2.log" || exit 1
 chat "$PORT" 1 >/dev/null
-sleep 1
+w=$(wait_disk "$PORT" writes 1)
 cr=$(disk "$PORT" corrupt_removed)
-w=$(disk "$PORT" writes)
 [ "$cr" = 1 ] && [ "$w" -ge 1 ] &&
     pass "a request that finds its checkpoint corrupt writes a new one (writes=$w)" ||
     fail "after a corrupt checkpoint: corrupt_removed=$cr writes=$w"
@@ -364,7 +375,7 @@ A=$SPID
 start "$PORT2" "$TMP/g.log" || exit 1
 B=$SPID
 read -r _ a_sha < <(chat "$PORT" 1)
-sleep 1
+wait_disk "$PORT" writes 1 >/dev/null   # B can load only what A's writer has written
 read -r _ b_sha < <(chat "$PORT2" 1)
 lt=$(disk "$PORT2" loaded_tokens)
 [ "$lt" -ge 400 ] && [ "$a_sha" = "$b_sha" ] && pass "a second server on the directory loads the first's checkpoint" ||
