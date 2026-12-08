@@ -267,10 +267,12 @@ static int devices_share_gpu(const char *a, const char *b) {
 }
 
 /* The first retired model (unloaded, its memory not yet given back) with
- * parts on a GPU of device list dev, or NULL. Under models_mu. */
+ * parts on a GPU of device list dev, or with dev NULL any retired model
+ * (each holds its host heap until it is collected), or NULL. Under
+ * models_mu. */
 static const ServedModel *retired_on(const ApiContext *ctx, const char *dev) {
     for (const ServedModel *m = ctx->models_retired; m; m = m->next)
-        if (m->dctx && devices_share_gpu(m->device, dev)) return m;
+        if (!dev || (m->dctx && devices_share_gpu(m->device, dev))) return m;
     return NULL;
 }
 
@@ -281,36 +283,46 @@ static const ServedModel *retired_on(const ApiContext *ctx, const char *dev) {
 #define SERVED_RETIRE_WAIT_NS (30LL * 1000 * 1000 * 1000)
 
 /* Before a load sizes its parts against what device list dev has free:
- * waits until no retired model holds parts on one of its GPUs, collecting
- * the downed ones itself (served_models_collect) and parking on
- * models_note between looks. On the blocking pool only, never on a proc
- * (a load runs there: http_server.c pool_models, pool_load_named); a
- * proc caller is refused rather than park its loop. Returns 0, or -1
- * with why naming the model and the device it waited for (*retry_s: the
- * seconds a retry should wait). */
+ * waits until no retired model holds parts on one of its GPUs (dev NULL:
+ * until no retired model holds memory at all, for a CPU load, whose
+ * repacks size themselves from free RAM), collecting the downed ones
+ * itself (served_models_collect) and parking on models_note between
+ * looks. On the blocking pool only, never on a proc (a load runs there:
+ * http_server.c pool_models, pool_load_named); a proc caller is refused
+ * rather than park its loop. Returns 0, or -1 with why naming the model
+ * and the device it waited for (*retry_s: the seconds a retry should
+ * wait). */
 static int served_wait_devices(ApiContext *ctx, const char *dev, char *why, size_t why_cap,
                                int *retry_s) {
     const int64_t end = xtc_clock_mono() + SERVED_RETIRE_WAIT_NS;
+    char waited[MODEL_NAME_MAX + 32] = "";
     for (;;) {
         char held[MODEL_NAME_MAX + 32] = "", on[SERVED_DEVICE_MAX] = "";
         pthread_mutex_lock(&ctx->models_mu);
         const ServedModel *r = retired_on(ctx, dev);
         if (r) {
             snprintf(held, sizeof(held), "%s", r->name[0] ? r->name : r->reg_name);
-            snprintf(on, sizeof(on), "%s", r->device);
+            snprintf(on, sizeof(on), "%s", dev ? r->device : "the host");
         }
         pthread_mutex_unlock(&ctx->models_mu);
-        if (!held[0]) return 0;
+        if (!held[0]) {
+            if (waited[0])
+                DLOG_INFO("[models] a load waited {} ms for unloaded model {}'s memory",
+                          (long long)((xtc_clock_mono() - (end - SERVED_RETIRE_WAIT_NS)) / 1000000),
+                          waited);
+            return 0;
+        }
+        memcpy(waited, held, sizeof(waited));
         const int64_t left = end - xtc_clock_mono();
         if (left <= 0 || !xtc_pid_is_none(xtc_self())) {
-            snprintf(why, why_cap, "waiting for unloaded model %s's GPU memory on %s: it is not "
-                     "back yet; retry the load", held, on);
+            snprintf(why, why_cap, "waiting for unloaded model %s's %s memory on %s: it is not "
+                     "back yet; retry the load", held, dev ? "GPU" : "host", on);
             *retry_s = SERVED_RETRY_AFTER_S;
             return -1;
         }
         if (served_models_collect(ctx) == 0) {   /* the server is stopping */
-            snprintf(why, why_cap, "waiting for unloaded model %s's GPU memory on %s: the "
-                     "server is stopping", held, on);
+            snprintf(why, why_cap, "waiting for unloaded model %s's %s memory on %s: the "
+                     "server is stopping", held, dev ? "GPU" : "host", on);
             *retry_s = SERVED_RETRY_AFTER_S;
             return -1;
         }
@@ -436,10 +448,11 @@ static void served_free_parts(ServedModel *m) {
     }
 }
 
-/* Frees what served_model_load built, in reverse order. The engine must
- * have stopped (or never started). The parts go after the core that
- * steps them, and give their device memory back with their devices. */
-static void served_free(ServedModel *m) {
+/* Frees what served_model_load built, in reverse order, all but m itself.
+ * The engine must have stopped (or never started). The parts go after the
+ * core that steps them, and give their device memory back with their
+ * devices. */
+static void served_release(ServedModel *m) {
     served_free_parts(m);
     engine_shared_fini(&m->sh);
     threadpool_destroy(m->tp);
@@ -450,6 +463,11 @@ static void served_free(ServedModel *m) {
     if (m->draft_on) draft_model_free(&m->draft);
     if (m->tok_ok) tokenizer_free(&m->tok);
     loaded_model_free(&m->lm);
+}
+
+/* served_release, then m. */
+static void served_free(ServedModel *m) {
+    served_release(m);
     free(m);
 }
 
@@ -473,7 +491,16 @@ static void *served_model_load(void *ud, const char *path, const ModelLoadSpec *
     /* Step 1: the weights, at the context the slots will use (the header
      * is read first, so its trained length bounds the hint). On a device
      * the Q8_0 16-row repack waits for the placement, which decides the
-     * layers the CPU runs (main.c's rule for the primary). */
+     * layers the CPU runs (main.c's rule for the primary). The repacks
+     * size themselves from free RAM, so a model unloaded just before must
+     * have given its heap back first, or this copy keeps GGUF rows where a
+     * load a moment later repacks (5-164). */
+    int retry_s = 0;
+    if (served_wait_devices(ctx, NULL, why, why_cap, &retry_s) != 0) {
+        *bytes = MODEL_LOAD_RETRY;
+        free(m);
+        return NULL;
+    }
     weights_gguf_set_r16_defer(device != NULL);
     TernaryError lerr = load_gguf_model(&m->lm, path, false, SERVED_MODEL_CTX_MAX, ctx->tp, false);
     weights_gguf_set_r16_defer(0);
@@ -730,20 +757,23 @@ int served_models_collect(void *ud) {
         /* Tests (DAVROS_TEST_RETIRE_MS): a retired model's device memory
          * comes back that much later, as a slow driver teardown would. */
         XTC_INJECTION_POINT("davros.models.retire");
-        served_free_parts(done);
-        retired_remove(ctx, done);   /* its device memory is back: a waiting load may place */
-        served_free(done);
+        served_release(done);
+#ifdef __GLIBC__
+        /* glibc keeps a freed model's heap in the arena of the thread that
+         * allocated it, so each model loaded and evicted in turn added
+         * about its size to RSS (6.1 GB after 20 swaps of a 1.3 GB model).
+         * Give it back; this runs on the blocking pool, off the loop and
+         * device threads. */
+        (void)malloc_trim(0);
+#endif
+        /* Its device and host memory are back: a waiting load may place,
+         * and a CPU load's repacks see the RAM free (5-164). */
+        retired_remove(ctx, done);
+        free(done);
         model_registry_unloaded(&ctx->models, b);
         done = nx;
     }
     if (freed && ctx->models_note) (void)xtc_notify_signal(ctx->models_note);
-#ifdef __GLIBC__
-    /* glibc keeps a freed model's heap in the arena of the thread that
-     * allocated it, so each model loaded and evicted in turn added about
-     * its size to RSS (6.1 GB after 20 swaps of a 1.3 GB model). Give it
-     * back; this runs on the blocking pool, off the loop and device threads. */
-    if (freed) (void)malloc_trim(0);
-#endif
     return atomic_load(&ctx->running);
 }
 

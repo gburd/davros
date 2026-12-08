@@ -508,6 +508,23 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/v1/models/load" -d '
 [ "$code" = 400 ] && pass "a path outside --models-dir is refused (400)" || fail "outside path answered $code"
 stop_server
 
+# 3b. A CPU reload right after an unload (5-164): the unloaded copy's heap is freed 1.5 s
+#     after its engine stops (DAVROS_TEST_RETIRE_MS), and the reload waits for it, since
+#     the Q8_0 16-row and Q4_K x8 repacks size themselves from free RAM; the reload's
+#     weights take the same form as the first load's.
+DAVROS_TEST_RETIRE_MS=1500 start_server --models-dir "$TMP/dir" --keep-alive 0 || exit 1
+forms() { grep -cE '(Q8_0|Q4_K): [0-9]+ projections repacked' "$TMP/server.log"; }
+f0=$(forms); r1=$(run 1 '[["second",1]]'); f1=$(forms)
+u=$(curl -s --max-time 120 -o /dev/null -w '%{http_code}' -X POST "$URL/v1/models/unload" \
+    -d '{"name":"second"}')
+r2=$(run 1 '[["second",1]]'); f2=$(forms)
+waited=$(grep -c "a load waited [0-9]* ms for unloaded model second's memory" "$TMP/server.log")
+stop_server
+[ "$u" = 200 ] && [ "$waited" = 1 ] && [ "$r1" = "$r2" ] && [ $((f2 - f1)) = $((f1 - f0)) ] \
+    && pass "a CPU reload after an unload waits for the unloaded copy's memory (forms $f1, $f2)" \
+    || fail "CPU reload after unload: unload $u, waited $waited, forms $f1 then $f2,\
+ replies '${r1:0:60}' '${r2:0:60}'"
+
 # 4. --keep-alive 2: an idle run-time model unloads and its file is unmapped.
 start_server --models-dir "$TMP/dir" --keep-alive 2 || exit 1
 run 1 '[["second",1]]' > /dev/null

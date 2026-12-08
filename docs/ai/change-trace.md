@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-08: a CPU served-model load waits for unloaded models' memory (wip/w9-cpuk, row 5-164)
+
+- What: served_model_load runs served_wait_devices(ctx, NULL) before load_gguf_model: with no
+  device it waits (on 3-22's models_note, at most 30 s, then 503 with a retry) until no retired
+  model is left. served_models_collect frees the whole model and runs malloc_trim before it takes
+  the model off models_retired, so the wait ends with the heap back. The log line "a load waited
+  N ms for unloaded model X's memory" names a wait.
+- Why: api8c #12. The Q8_0 16-row and Q4_K x8 repacks decide from free RAM (80% room test), and
+  an unloaded copy's heap is held until the collector frees it: a reload right after an unload
+  could keep GGUF rows for its life. A kernel choice should not depend on a race with a free.
+- Tests: e2e_models.sh section 3b (DAVROS_TEST_RETIRE_MS=1500: the reload waits, and repacks as
+  many projections as the first load).
+
 ### 2026-12-08: the KV context cap is bounded by the true room (wip/w9-cpuk, row 5-161)
 
 - What: kv_strategy keeps a process-wide count of the file bytes the loaded models' forward
