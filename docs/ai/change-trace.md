@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: a server restart frees the deferred asks (wip/w9-xtc, row 3-84)
+
+- What: kvstore.c's `on_init` replies 0 to each of a dead predecessor's saved asks (the
+  `KV_DISK_SHUTDOWN` put's `'C'` call, deferred behind pending writes) and frees it, instead of
+  dropping the list. It reads no ask's tokens: they belonged to a caller whose call has ended.
+- Why: each saved ask leaked its `KvAsk` and libxtc's saved call (88 bytes) per server restart
+  with a shutdown put waiting (the store DST under LeakSanitizer). The caller is not affected:
+  its call ended with the server's DOWN, and libxtc drops the late reply at its next call
+  (xtc_svr(3)).
+- Affected: src/kv_cache/kvstore.c, tests/test_kv_disk.c (`restart_ask_driver`).
+
 ### 2026-12-07: the disk store's in-flight count survives a server restart (wip/w9-xtc, row 3-78)
 
 - What: kvstore.c's server keeps `held_bytes`, the bytes of the puts ('P' casts) this incarnation

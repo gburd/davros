@@ -36,6 +36,16 @@ typedef struct {
 } KvLoadReq;
 typedef struct { int m, held; void *kv; } KvLoadRep;
 
+/* A deferred 'C' reply: sent once no write is pending, so the shutdown
+ * pass's ask still waits for the puts before it (review w8-batch2-3 F2). */
+typedef struct KvAsk {
+    struct KvAsk   *next;
+    xtc_svr_call_t *call;
+    uint64_t        key;
+    const int      *tokens;
+    int             n;
+} KvAsk;
+
 static void ckpt_free(KvDiskCkpt *c) {
     if (!c) return;
     free(c->tokens);
@@ -217,12 +227,22 @@ static int on_init(void *state) {
     kv_disk_close(k->disk);   /* a killed predecessor's index (it ran no terminate) */
     k->disk = NULL;
     k->engine_ref = 0;
-    /* A dead predecessor's deferred asks went with it (their callers saw
-     * the server go), and its pending writes are the writer's to free
+    /* A dead predecessor's pending writes are the writer's to free
      * (write_one). The writer is found again at the next put. */
     k->pending = NULL;
     k->n_pending = 0;
-    k->asks = NULL;
+    /* Its deferred asks: a saved call outlives its server, and the reply
+     * frees it. The caller either has left its call on the server's DOWN
+     * (held_prefix then reads 0, and libxtc drops this late reply at the
+     * caller's next call, xtc_svr(3)) or takes this reply of 0, the same
+     * answer. No ask's tokens are read: their caller may have moved on. */
+    while (k->asks) {
+        KvAsk *a = k->asks;
+        k->asks = a->next;
+        const int held = 0;
+        (void)xtc_svr_reply(a->call, &held, sizeof(held));
+        free(a);
+    }
     k->stopping = 0;
     k->writer = XTC_PID_NONE;
     k->writer_ref = 0;
@@ -291,16 +311,6 @@ typedef struct KvPending {
 } KvPending;
 typedef struct { char kind; KvPending *p; xtc_pid_t from; } KvWriteMsg;   /* 'W' to the writer */
 typedef struct { char kind; uint64_t seq; int ok; xtc_pid_t from; } KvDoneMsg;   /* 'D' back */
-
-/* A deferred 'C' reply: sent once no write is pending, so the shutdown
- * pass's ask still waits for the puts before it (review w8-batch2-3 F2). */
-typedef struct KvAsk {
-    struct KvAsk   *next;
-    xtc_svr_call_t *call;
-    uint64_t        key;
-    const int      *tokens;
-    int             n;
-} KvAsk;
 
 /* The longest prefix of tokens a pending write under kv_key holds. */
 static int pending_held(const KvStore *k, uint64_t kv_key, const int *tokens, int n) {

@@ -1402,6 +1402,45 @@ static void restart_pending_driver(void *arg) {
     atomic_store(&g_ldone, 1);
 }
 
+/* A shutdown put's ask, deferred behind a pending write, when the server
+ * is killed: the asker's call ends with the server, and the next server
+ * frees the saved ask (LeakSanitizer reports it otherwise) and still
+ * answers asks. */
+static atomic_int g_asked;
+static void restart_asker(void *arg) {
+    (void)arg;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    RunState s = state(g_k, g_v);
+    int c[64];
+    for (int i = 0; i < 64; i++) c[i] = 9600 + i;
+    (void)kvstore_put_state(&g_ls, key0, &s, c, 64, KV_DISK_SHUTDOWN);   /* parks in its ask */
+    atomic_store(&g_asked, 1);
+}
+
+static void restart_ask_driver(void *arg) {
+    (void)arg;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    fill(10, 64);
+    RunState s = state(g_k, g_v);
+    int a[64], b[64];
+    for (int i = 0; i < 64; i++) { a[i] = 9400 + i; b[i] = 9500 + i; }
+    atomic_store(&g_asked, 0);
+    TEST_ASSERT_EQ(kvstore_put_state(&g_ls, key0, &s, a, 64, KV_DISK_COLD), 0, "put A");
+    (void)xtc_proc_sleep(50LL * 1000000LL);   /* the writer is in A's 300 ms write */
+    (void)xtc_proc_spawn(xtc_app_loop(g_lapp), restart_asker, NULL, NULL, NULL);
+    (void)xtc_proc_sleep(50LL * 1000000LL);
+    TEST_ASSERT(g_ls.asks != NULL && !atomic_load(&g_asked), "the ask waits behind A");
+    restart_server();
+    for (int i = 0; i < 100 && !atomic_load(&g_asked); i++) (void)xtc_proc_sleep(10LL * 1000000LL);
+    TEST_ASSERT(atomic_load(&g_asked), "the asker's call ends with the server");
+    (void)xtc_proc_sleep(400LL * 1000000LL);   /* A's write ends and finds the server gone */
+    TEST_ASSERT_EQ(kvstore_put_state(&g_ls, key0, &s, b, 64, KV_DISK_SHUTDOWN), 0,
+                   "the next server answers a shutdown put's ask");
+    wait_puts(1);
+    TEST_ASSERT(g_ls.asks == NULL, "and keeps no ask");
+    atomic_store(&g_ldone, 1);
+}
+
 static void test_writer_protocol(void) {
     run_store_app(extend_driver);
     run_store_app(stray_done_driver);
@@ -1432,6 +1471,7 @@ static void test_writer_protocol(void) {
     g_lbudget = 0;
     run_store_app(restart_open_put_driver);
     run_store_app(restart_pending_driver);
+    run_store_app(restart_ask_driver);
 }
 
 /* test_put_pieces's store and app, and the driver's result. */
