@@ -279,13 +279,30 @@ long_request "a 2000-token completion" predicted_ms \
     '{"prompt":"Once upon a time","max_tokens":2000,"ignore_eos":true,"temperature":0}'
 grep -q '"completion_tokens":2000' "$TMP/long.out" || fail "the 2000-token completion was cut short"
 # A long prefill: echo with logprobs keeps every prompt row's logits, so
-# generate_ex prefills the 4096 ids in 32-row passes (each well under the
-# limit; 10 s in all on a c7i.4xlarge, 60 s on an AVX-only Xeon).
-long_request "a 4096-token prompt (echo, logprobs)" prompt_ms "$(python3 -c '
-import json
-ids = [1000 + (i * 7) % 20000 for i in range(4096)]
+# generate_ex prefills the ids in 32-row passes (each well under the limit).
+# A fixed size checks nothing on a fast host (4096 ids: 5.4 s on a
+# c7i.4xlarge, 2.95 s on a c7i.8xlarge, 60 s on an AVX-only Xeon), so a
+# 1024-id probe measures the rate and the prompt is sized for twice the
+# limit at that rate. The rate falls as the context grows (attention), so the
+# prefill runs longer than that, never shorter. The probe starts at another
+# id, so the prompt shares no cached prefix with it.
+# shortcut: capped at the 8192-position context; a host that prefills 8000
+# ids in under 3 s fails naming its time, and then wants a lower limit.
+echo_body() {   # echo_body <ids> <first id>
+    python3 -c 'import json, sys
+n, base = int(sys.argv[1]), int(sys.argv[2])
+ids = [base + (i * 7) % 20000 for i in range(n)]
 print(json.dumps({"prompt": ids, "max_tokens": 1, "echo": True, "logprobs": 1,
-                  "temperature": 0}))')"
+                  "temperature": 0}))' "$1" "$2"
+}
+probe_ms=$(curl -s -m 600 -X POST "http://127.0.0.1:$PORT/v1/completions" \
+    -H "Content-Type: application/json" -d "$(echo_body 1024 1001)" |
+    grep -o '"prompt_ms":[0-9.]*' | head -1 | cut -d: -f2)
+n_ids=$(python3 -c 'import math, sys
+ms = float(sys.argv[1] or 0)
+print(min(8000, max(1024, math.ceil(1024 * 6000 / ms))) if ms > 0 else 8000)' "${probe_ms:-}")
+long_request "a $n_ids-token prompt (echo, logprobs; 1024 in ${probe_ms:-?} ms)" prompt_ms \
+    "$(echo_body "$n_ids" 1000)"
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 # The hang watchdog spills the trace too: a forward pass that never ends
 # (DAVROS_TEST_STALL_MS: a marked request's device step sleeps that long)

@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-08: e2e_server_io sizes its long prefill from a measured rate (wip/w9-tests, row 1-15)
+
+- What: the "long prefill under --step-timeout 3" case first sends a 1024-id echo request, reads
+  its prompt_ms, and sizes the real prompt for twice the limit at that rate (1024 to 8000 ids,
+  the 8192-position context's cap). The probe starts at another id, so the prompt shares no
+  cached prefix with it.
+- Why: a fixed 4096 ids prefilled in 2.95 s on a c7i.8xlarge, under the 3 s limit, so the case
+  failed there and checked nothing. The rate falls as the context grows, so sizing by the
+  short probe's rate only overshoots.
+- Checked: c7i.4xlarge 52/0 three times (1024 ids in 449-467 ms, then 8000 ids in 10.2-10.7 s);
+  meh, an AVX-only Xeon, 52/0 twice (1024 ids in 6.1-7.3 s, then 1024 ids in 6.8-7.1 s; the old
+  4096 ids took about 60 s there).
+- Affected: tests/e2e_server_io.sh.
+
 ### 2026-12-08: e2e_models' draft charge check loads its reference under a budget it fits (wip/w9-tests, row 1-16)
 
 - What: e2e_models.sh section 1c' starts its server with `--models-memory-mb 100000000`, and the
