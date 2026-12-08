@@ -16,6 +16,7 @@ section becomes the version's entry and is published as its release notes. Writi
 ## [Unreleased]
 
 ### Changed
+- `--kv-type i8` on the CPU reads its cached keys and values with AVX-512, AVX2 and NEON kernels instead of compiler-vectorised C, so decoding and long prompts run faster with the 8-bit cache. The cache's layout is unchanged.
 - A Vulkan GPU part with `--gpu-attention gqa` no longer makes the head kernel's split-K buffer for long prompts, which GQA attention never reads (about 68 MB for Qwen3-0.6B at 512 rows a step, from 1024 positions a request), and `--placement auto` no longer counts it for such a part, so that memory goes to the context.
 - When a GPU part (`--device`, `--placement auto` and the MoE split) and the KV of every request do not fit the device at the asked context, the context per request now drops to the largest multiple of 256 positions that fits, instead of halving until it fits: a part a little over its room loses less than 256 positions, not half its context (on a GTX 1050 Ti, Llama-3.2-1B Q8_0 with `--gpu-attention gqa` asked for 61440 positions got 30720).
 - Models with F16 weights decode about 4 times as fast when several requests share a step on a RISC-V CPU with vectors (RVV 1.0 with Zvfhmin, a build with clang 17 or later or gcc 14 or later): a shared step now runs each request's rows through the vector kernel a lone request runs. On a Ky X1 (4 threads), SmolLM2-135M F16 with 4 requests went from 4.6 to 18.4 tokens/s.

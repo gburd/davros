@@ -67,6 +67,10 @@ extern tn_vec_dot_fn        tn_vec_dot;
  * tn_simd_init() so callers that never init still get correct results. */
 extern tn_kvq4_dot_fn       tn_kvq4_dot;
 extern tn_kvq4_axpy_fn      tn_kvq4_axpy;
+/* int8 KV-cache row kernels (the same header); kvq_dot / kvq_axpy before
+ * tn_simd_init(). */
+extern tn_kvq8_dot_fn       tn_kvq8_dot;
+extern tn_kvq8_axpy_fn      tn_kvq8_axpy;
 extern tn_vec_saxpy_fn      tn_vec_saxpy;
 
 /**

@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-08: SIMD kernels for the CPU 8-bit KV cache (wip/w9-cpuk, row 5-150)
+
+- What: tn_kvq8_dot / tn_kvq8_axpy (math/kvq4_kernels.h), picked at tn_simd_init: AVX-512
+  (kvq8_avx512.c), AVX2 (kvq8_avx2.c), NEON (kvq8_neon.c), kvq_dot / kvq_axpy otherwise.
+  kvq_dot_row and kvq_axpy_row use them; the row layout is unchanged.
+- Why: kvq_dot was compiler-vectorised C. c7i.4xlarge, Qwen2.5-0.5B Q8_0, i8 KV, 8 threads, pp
+  4096 + tg 64, 6 rounds: decode 77.15 -> 94.5 tok/s, prompt 337.8 -> 567.8.
+- Unchanged: the codes and scales stored; the dot's sum order changes (the logits' bits, not the
+  next token in the bench).
+- Tests: test_kv_quant test_i8_simd_kernels (each tier against kvq_dot / kvq_axpy, widths with a
+  tail).
+
 ### 2026-12-08: the disk store's server and writer under deterministic simulation (wip/w9-xtc, row 2-33)
 
 - What: tests/dst/kvstore.c runs the real kvstore.c server and writer (TRANSIENT app children)

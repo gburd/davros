@@ -153,6 +153,58 @@ static void test_i4_simd_kernels(void) {
     check_kvq4_kernels("dispatched", tn_kvq4_dot, tn_kvq4_axpy);
 }
 
+/* Compares one SIMD int8 kernel pair with kvq_dot / kvq_axpy on random rows,
+ * widths with and without a tail past the last 16 (row 5-150). */
+static void check_kvq8_kernels(const char *name, tn_kvq8_dot_fn dot, tn_kvq8_axpy_fn axpy) {
+    enum { MAXN = 256 };
+    static const int sizes[] = { 16, 48, 64, 67, 128, 256 };
+    unsigned long long r; rng_seed(&r, 78);
+    int ok_dot = 1, ok_axpy = 1;
+    for (int si = 0; si < 6; si++) {
+        int n = sizes[si];
+        float src[MAXN], q[MAXN], scale;
+        tn_i8 codes[MAXN];
+        for (int rep = 0; rep < 20; rep++) {
+            for (int i = 0; i < n; i++) {
+                src[i] = (rng_float(&r) - 0.3f) * 50.0f;
+                q[i] = rng_float(&r) - 0.5f;
+            }
+            kvq_store_row(codes, &scale, src, n);
+            const float ref = kvq_dot(q, codes, n), got = dot(q, codes, n);
+            if (fabsf(ref - got) > 1e-5f * (float)n * 127.0f) ok_dot = 0;
+            float o_ref[MAXN], o_got[MAXN];
+            for (int i = 0; i < n; i++) o_ref[i] = o_got[i] = q[i];
+            kvq_axpy(o_ref, 0.37f, codes, n);
+            axpy(o_got, 0.37f, codes, n);
+            for (int i = 0; i < n; i++)
+                if (fabsf(o_ref[i] - o_got[i]) > 1e-5f * 50.0f) ok_axpy = 0;
+        }
+    }
+    char m1[96], m2[96];
+    snprintf(m1, sizeof(m1), "%s int8 dot matches kvq_dot", name);
+    snprintf(m2, sizeof(m2), "%s int8 axpy matches kvq_axpy", name);
+    TEST_ASSERT(ok_dot, m1);
+    TEST_ASSERT(ok_axpy, m2);
+}
+
+static void test_i8_simd_kernels(void) {
+    const TnCpuFeatures *cpu = tn_cpu_features_detect();
+#if TN_HAS_AVX2
+    if (cpu->avx2) check_kvq8_kernels("AVX2", kvq8_dot_avx2, kvq8_axpy_avx2);
+    else printf("  (skip AVX2: CPU lacks it)\n");
+#endif
+#if TN_HAS_AVX512
+    if (cpu->avx512f) check_kvq8_kernels("AVX-512", kvq8_dot_avx512, kvq8_axpy_avx512);
+    else printf("  (skip AVX-512: CPU lacks it)\n");
+#endif
+#if TN_HAS_NEON
+    if (cpu->neon) check_kvq8_kernels("NEON", kvq8_dot_neon, kvq8_axpy_neon);
+#endif
+    (void)cpu;
+    tn_simd_init();
+    check_kvq8_kernels("dispatched", tn_kvq8_dot, tn_kvq8_axpy);
+}
+
 int main(void) {
     printf("=== KV int8 / int4 (plan 8.5) Tests ===\n");
     RUN_TEST(test_store_roundtrip_error);
@@ -160,5 +212,6 @@ int main(void) {
     RUN_TEST(test_zero_row_and_parse);
     RUN_TEST(test_i4_layout_and_roundtrip);
     RUN_TEST(test_i4_simd_kernels);
+    RUN_TEST(test_i8_simd_kernels);
     TEST_SUMMARY();
 }

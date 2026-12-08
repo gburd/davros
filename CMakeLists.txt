@@ -482,6 +482,9 @@ set(KV_CACHE_SOURCES
     src/kv_cache/kv_quant_ops.c
     src/math/kvq4_avx2.c
     src/math/kvq4_avx512.c
+    src/math/kvq8_avx2.c
+    src/math/kvq8_avx512.c
+    src/math/kvq8_neon.c
 )
 
 set(SPECULATIVE_SOURCES
@@ -931,12 +934,13 @@ elseif(DAVROS_DIST AND NOT MSVC)
     set(DAVROS_AVX2_SRCS
         src/math/ternary_matmul_avx2.c src/math/ternary_matmul_packed_avx2.c
         src/math/elementwise_avx2.c src/math/rmsnorm_avx2.c src/math/softmax_avx2.c
-        src/core/unpack_avx2.c src/math/kvq4_avx2.c src/math/gemm_tiled_avx2.c
+        src/core/unpack_avx2.c src/math/kvq4_avx2.c src/math/kvq8_avx2.c src/math/gemm_tiled_avx2.c
         src/math/attn_tile_avx2.c)
     set(DAVROS_AVX512_SRCS
         src/math/ternary_matmul_packed_avx512.c src/math/ternary_matmul_lut_avx512bw.c
         src/math/elementwise_avx512.c src/math/gemm_tiled_avx512.c src/math/attn_tile_avx512.c
-        src/math/rmsnorm_avx512.c src/math/softmax_avx512.c src/math/kvq4_avx512.c)
+        src/math/rmsnorm_avx512.c src/math/softmax_avx512.c src/math/kvq4_avx512.c
+        src/math/kvq8_avx512.c)
     set_source_files_properties(${DAVROS_AVX2_SRCS} PROPERTIES
         COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(${DAVROS_AVX512_SRCS} PROPERTIES

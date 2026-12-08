@@ -129,10 +129,10 @@ void kvq_store(KVCacheType t, tn_i8 *dst, float *scales, const float *src, int n
 float kvq_dot_row(KVCacheType t, const float *q, const tn_i8 *k, const float *scales, int n) {
     /* tn_kvq4_*: AVX2/AVX-512 kernels picked by tn_simd_init(), scalar until then. */
     if (t == KV_TYPE_I4) return tn_kvq4_dot(q, (const uint8_t *)k, scales, n);
-    return kvq_dot(q, k, n) * scales[0];
+    return tn_kvq8_dot(q, k, n) * scales[0];
 }
 
 void kvq_axpy_row(KVCacheType t, float *out, float a, const tn_i8 *v, const float *scales, int n) {
     if (t == KV_TYPE_I4) tn_kvq4_axpy(out, a, (const uint8_t *)v, scales, n);
-    else kvq_axpy(out, a * scales[0], v, n);
+    else tn_kvq8_axpy(out, a * scales[0], v, n);
 }

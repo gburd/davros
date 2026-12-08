@@ -1,4 +1,5 @@
 #include "math/simd_dispatch.h"
+#include "kv_cache/kv_quant_ops.h"
 #include "math/cpu_features.h"
 #include "math/ternary_matmul.h"
 #include "math/ternary_matmul_packed.h"
@@ -147,6 +148,8 @@ tn_silu_fn           tn_silu                  = NULL;
 tn_relu2_fn          tn_relu2                 = NULL;
 tn_vec_dot_fn        tn_vec_dot               = NULL;
 tn_kvq4_dot_fn       tn_kvq4_dot              = kvq4_dot_scalar;
+tn_kvq8_dot_fn       tn_kvq8_dot              = kvq_dot;
+tn_kvq8_axpy_fn      tn_kvq8_axpy             = kvq_axpy;
 tn_kvq4_axpy_fn      tn_kvq4_axpy             = kvq4_axpy_scalar;
 tn_vec_saxpy_fn      tn_vec_saxpy             = NULL;
 
@@ -196,6 +199,8 @@ const char *tn_simd_init(void) {
         tn_vec_dot   = vec_dot_avx512;
         tn_kvq4_dot  = kvq4_dot_avx512;
         tn_kvq4_axpy = kvq4_axpy_avx512;
+        tn_kvq8_dot  = kvq8_dot_avx512;
+        tn_kvq8_axpy = kvq8_axpy_avx512;
         tn_vec_saxpy = vec_saxpy_avx512;
     } else
 #endif
@@ -211,6 +216,8 @@ const char *tn_simd_init(void) {
         tn_vec_dot   = vec_dot_avx2;
         tn_kvq4_dot  = kvq4_dot_avx2;
         tn_kvq4_axpy = kvq4_axpy_avx2;
+        tn_kvq8_dot  = kvq8_dot_avx2;
+        tn_kvq8_axpy = kvq8_axpy_avx2;
         tn_vec_saxpy = vec_saxpy_avx2;
     } else
 #endif
@@ -225,8 +232,16 @@ const char *tn_simd_init(void) {
         tn_vec_dot   = vec_dot;
         tn_kvq4_dot  = kvq4_dot_scalar;
         tn_kvq4_axpy = kvq4_axpy_scalar;
+        tn_kvq8_dot  = kvq_dot;
+        tn_kvq8_axpy = kvq_axpy;
         tn_vec_saxpy = vec_saxpy;
     }
+#if TN_HAS_NEON
+    if (!force_scalar && cpu->neon) {
+        tn_kvq8_dot  = kvq8_dot_neon;
+        tn_kvq8_axpy = kvq8_axpy_neon;
+    }
+#endif
 
     /* ── Unpack: AVX2 or scalar ── */
 #if TN_HAS_AVX2

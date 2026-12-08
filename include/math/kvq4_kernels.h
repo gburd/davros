@@ -31,4 +31,25 @@ void  kvq4_axpy_avx2(float *out, float a, const uint8_t *v, const float *scales,
 float kvq4_dot_avx512(const float *q, const uint8_t *k, const float *scales, int n);
 void  kvq4_axpy_avx512(float *out, float a, const uint8_t *v, const float *scales, int n);
 
+/*
+ * The int8 rows of --kv-type i8 (row 5-150), the row scale applied by the
+ * caller: dot = sum_i q_i * k_i, axpy: out_i += a * v_i, any n. Scalar in
+ * kv_quant_ops.c (kvq_dot, kvq_axpy), AVX2 / AVX-512 in their own TUs
+ * (kvq8_avx2.c, kvq8_avx512.c), NEON in kvq8_neon.c, chosen by
+ * tn_simd_init() (tn_kvq8_dot / tn_kvq8_axpy).
+ */
+#include "core/platform.h"
+
+typedef float (*tn_kvq8_dot_fn)(const float *q, const tn_i8 *k, int n);
+typedef void (*tn_kvq8_axpy_fn)(float *out, float a, const tn_i8 *v, int n);
+
+float kvq8_dot_avx2(const float *q, const tn_i8 *k, int n);
+void  kvq8_axpy_avx2(float *out, float a, const tn_i8 *v, int n);
+
+float kvq8_dot_avx512(const float *q, const tn_i8 *k, int n);
+void  kvq8_axpy_avx512(float *out, float a, const tn_i8 *v, int n);
+
+float kvq8_dot_neon(const float *q, const tn_i8 *k, int n);
+void  kvq8_axpy_neon(float *out, float a, const tn_i8 *v, int n);
+
 #endif /* DAVROS_KVQ4_KERNELS_H */
