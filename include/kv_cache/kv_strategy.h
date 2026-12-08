@@ -56,6 +56,24 @@ typedef struct {
  */
 KVStrategyResult select_kv_strategy(const Config *cfg, tn_i64 free_ram, const MoEConfig *mc);
 
+/* The file bytes the loaded models' forward passes read each token from a
+ * mapping (5-161). MemAvailable counts their resident pages as free, though
+ * a KV cache can take that room only by evicting them. The loader adds a
+ * model's at the end of its load and takes them back when it is freed. */
+void kv_strategy_add_mapped(tn_i64 bytes);
+tn_i64 kv_strategy_mapped(void);
+/* Whether this platform's free count holds a mapping's resident pages, so
+ * the sizer subtracts the mapped weights (Linux). */
+int kv_strategy_counts_mapped(void);
+
+/* select_kv_strategy() with `mapped` bytes of weights mapped: the tier and
+ * the --kv-ram-fraction cap as before, from free_ram, and on Linux the cap
+ * bounded by the true room, free_ram - mapped, so a context never takes
+ * the room of weight pages the free count holds as free.
+ * select_kv_strategy() passes kv_strategy_mapped(). */
+KVStrategyResult select_kv_strategy_w(const Config *cfg, tn_i64 free_ram, tn_i64 mapped,
+                                      const MoEConfig *mc);
+
 /**
  * User overrides for context sizing (CLI --ctx-size / --kv-ram-fraction).
  * Zero-initialised fields mean "automatic", so `KVStrategyOptions o = {0}`
@@ -86,8 +104,9 @@ const char *kv_strategy_offload_dir(void);
 tn_i64 kv_strategy_bytes_per_token(const Config *cfg, const MoEConfig *mc);
 
 /* Phase 23 (2026-10-22): how many positions the KV budget (--kv-ram-fraction
- * of free_ram, or of free disk with --kv-offload) holds in total — the pool
- * that parallel-serving slots share. 0 when unknown. */
+ * of free_ram, at most free_ram less the mapped weights, or of free disk
+ * with --kv-offload) holds in total — the pool that parallel-serving slots
+ * share. 0 when unknown. */
 tn_i64 kv_strategy_budget_tokens(const Config *cfg, const MoEConfig *mc, tn_i64 free_ram);
 
 KVStrategyResult select_kv_strategy_ex(const Config *cfg, tn_i64 free_ram, const MoEConfig *mc,

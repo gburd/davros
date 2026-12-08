@@ -40,6 +40,13 @@
  * changes. */
 static unsigned char   *g_used;
 static const GGUFHeader *g_used_hdr;
+/* The bytes of each of g_used_hdr's tensors the load dropped from the
+ * resident set (release_converted), while a load whose weights the KV
+ * sizer is told of (weights_from_gguf, not deferred) runs; else NULL. */
+static size_t *g_released;
+/* The weights the load in progress fills (loader_mapped_bytes reads its
+ * classifier pointers). */
+static const TransformerWeights *g_load_w;
 
 static const GGUFTensor *loader_find_tensor(const GGUFHeader *hdr, const char *name) {
     const GGUFTensor *t = gguf_find_tensor(hdr, name);
@@ -132,6 +139,9 @@ struct GGUFWeightStore {
     size_t n_r16, cap_r16;
     Config r16_cfg;     /* the model, for the realize's KV sizing test */
     MoEConfig r16_mc;
+    int track;          /* the load counts its weights for the KV sizer (g_released) */
+    double mapped;      /* loader_mapped_bytes at the load's end */
+    tn_i64 pub_mapped;  /* told to kv_strategy_add_mapped */
 };
 
 static GGUFWeightStore *store_alloc(void) {
@@ -139,6 +149,7 @@ static GGUFWeightStore *store_alloc(void) {
     if (!s) return NULL;
     s->cap   = 64;
     s->count = 0;
+    s->track = g_released != NULL;
     s->bufs  = (void **)malloc(s->cap * sizeof(void *));
     if (!s->bufs) { free(s); return NULL; }
     return s;
@@ -156,16 +167,69 @@ static int store_add(GGUFWeightStore *s, void *ptr) {
     return 0;
 }
 
+/* Adds n bytes from p to the released count of the tensor of the load in
+ * progress that holds p (a fused tensor's view lands in its tensor). */
+static void note_released(const void *p, size_t n) {
+    if (!g_released || !g_used_hdr) return;
+    const char *c = (const char *)p;
+    for (uint64_t i = 0; i < g_used_hdr->n_tensors; i++) {
+        const GGUFTensor *t = &g_used_hdr->tensors[i];
+        const char *d = (const char *)t->data;
+        if (!d || c < d || c >= d + t->size_bytes) continue;
+        const size_t left = (size_t)(d + t->size_bytes - c);
+        g_released[i] += n < left ? n : left;
+        return;
+    }
+}
+
 /* Drops the resident pages of t's data once the loader has converted it
  * into a buffer of its own (memory/mapped_file.h). A buffer a Hugging Face
  * SrcModel owns (t->owned) is left as it is: its pages would read back as
  * zeros, not refault from a file. */
 static void release_converted(const GGUFTensor *t) {
-    if (!t->owned) mapped_file_release(t->data, t->size_bytes);
+    if (t->owned) return;
+    mapped_file_release(t->data, t->size_bytes);
+    note_released(t->data, t->size_bytes);
+}
+
+/* The bytes of the load's mapped file tensors the forward pass reads for
+ * each token: every tensor the load looked up and did not release, routed
+ * experts at their top-k share (a token reads k of n), and a token table at
+ * none (a row a token) unless the pass reads it whole as the classifier.
+ * MemAvailable counts these pages free, though the KV cache can only take
+ * their room by evicting them (5-161). */
+static double loader_mapped_bytes(const MoEConfig *mc) {
+    const GGUFHeader *h = g_used_hdr;
+    if (!h || !g_used || !g_released) return 0.0;
+    const double share = mc && mc->num_experts > 0 && mc->num_experts_per_tok > 0
+                             ? (double)mc->num_experts_per_tok / (double)mc->num_experts
+                             : 1.0;
+    const void *cls = g_load_w ? g_load_w->wcls_raw : NULL;
+    const void *q35_cls = g_load_w ? g_load_w->q35_output_raw : NULL;
+    double sum = 0.0;
+    for (uint64_t i = 0; i < h->n_tensors; i++) {
+        const GGUFTensor *t = &h->tensors[i];
+        if (!g_used[i] || !t->data || t->owned || g_released[i] >= t->size_bytes) continue;
+        double b = (double)(t->size_bytes - g_released[i]);
+        const size_t len = strlen(t->name);
+        if (strstr(t->name, "_exps.")) b *= share;
+        else if (len >= 17 && strcmp(t->name + len - 17, "token_embd.weight") == 0 &&
+                 t->data != cls && t->data != q35_cls)
+            b = 0.0;
+        sum += b;
+    }
+    return sum;
+}
+
+/* Tells the KV sizer this store's mapped bytes (s->mapped), once. */
+static void store_publish(GGUFWeightStore *s) {
+    s->pub_mapped = (tn_i64)s->mapped;
+    kv_strategy_add_mapped(s->pub_mapped);
 }
 
 void weights_free_gguf(GGUFWeightStore *s) {
     if (!s) return;
+    if (s->pub_mapped) kv_strategy_add_mapped(-s->pub_mapped);
     for (size_t i = 0; i < s->count; i++) free(s->bufs[i]);
     free(s->bufs);
     free(s->r16);
@@ -439,6 +503,8 @@ static float *tensor_decode_f32(const GGUFTensor *t, size_t n_elems,
     }
 
     if (store_add(store, buf) != 0) { free(buf); return NULL; }
+    /* The forward pass reads the copy, not the tensor's pages. */
+    note_released(t->data, t->size_bytes);
     return buf;
 }
 
@@ -5120,7 +5186,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
             return TN_ERR_INVALID_WEIGHTS;                                  \
         }                                                                   \
         if (store_add(store, _pk) != 0) { free(_pk); return TN_ERR_OOM; }   \
-        mapped_file_release(_t->data, _t->size_bytes); /* raw I2_S unused now */ \
+        release_converted(_t); /* raw I2_S unused now */                    \
         (field)[l] = (tn_i8 *)_pk;                                         \
         (type_out)[l] = WEIGHT_TYPE_TERNARY;                                \
     } else if (_t->type == GGUF_TYPE_DV_TRELLIS) {                          \
@@ -5535,6 +5601,22 @@ TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
     if (!used) return TN_ERR_OOM;
     g_used = used;
     g_used_hdr = hdr;
+    g_load_w = w;
+    /* The KV sizer counts this load's weights (5-161) where the free count
+     * holds the mapped file's pages and the model is meant to stay
+     * resident on the CPU: not on a deferred (--device) load, whose GPU
+     * layers' pages no token reads, nor once the mapping pages
+     * (mapped_file_hints_wanted: --expert-stream, a model past the room). */
+    if (!g_r16_defer && kv_strategy_counts_mapped() && !mapped_file_hints_wanted()) {
+        g_released = (size_t *)calloc(hdr->n_tensors ? hdr->n_tensors : 1, sizeof(size_t));
+        if (!g_released) {
+            free(used);
+            g_used = NULL;
+            g_used_hdr = NULL;
+            g_load_w = NULL;
+            return TN_ERR_OOM;
+        }
+    }
     /* Read by config_from_gguf (into Config), before tracking started. */
     if (cfg->rope_freq_factors) {
         (void)gguf_find_tensor(hdr, "rope_freqs.weight");
@@ -5553,6 +5635,13 @@ TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
     /* The Q8_0 16-row form for every layer, unless the caller defers it
      * (weights_gguf_set_r16_defer). */
     if (e == TN_OK && !g_r16_defer) (void)weights_gguf_r16_realize(*store_out, 0, cfg->n_layers);
+    if (e == TN_OK && *store_out && (*store_out)->track) {
+        (*store_out)->mapped = loader_mapped_bytes(&(*store_out)->r16_mc);
+        store_publish(*store_out);
+    }
+    free(g_released);
+    g_released = NULL;
+    g_load_w = NULL;
     g_used = NULL;
     g_used_hdr = NULL;
     if (e == TN_OK) report_unused_tensors(hdr, used);

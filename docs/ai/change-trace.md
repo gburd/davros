@@ -1,8 +1,33 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-07. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-08: the KV context cap is bounded by the true room (wip/w9-cpuk, row 5-161)
+
+- What: kv_strategy keeps a process-wide count of the file bytes the loaded models' forward
+  passes read each token from a mapping (kv_strategy_add_mapped, kv_strategy_mapped). The tier
+  and the --kv-ram-fraction cap are master's; the cap is then at most the true room, free RAM
+  less that count (select_kv_strategy_w; kv_strategy_budget_tokens alike). The GGUF loader
+  counts, per tensor, the bytes release_converted dropped (and whole-tensor F32 decodes), and at
+  the end of the load publishes the used, unreleased file tensors (routed `_exps` at top-k / n,
+  token tables at 0 unless the pass reads one whole as the classifier); weights_free_gguf takes
+  them back. The 16-row and x8 realize tests are master's.
+- Why: MemAvailable (and a cgroup's room) counts a mapping's resident pages as free. Gemma 4 31B
+  Q4_K_M on a 30 GB c7i with GGUF rows: master 8886 tokens (4058 in w8, 0.0077 tok/s, 171k major
+  faults); bounded 4572-4643, a 4180-token prompt decodes at 2.57 tok/s, majflt +707.
+- Unchanged: on the c7i, SmolLM2-135M and 1.7B (8192), Qwen2.5-7B (32768), Qwen3-30B-A3B (40960)
+  and Gemma 4 31B x8 (4148 vs 4154, start-to-start drift) keep master's context. Loads the count
+  leaves out keep master's sizing: --device (deferred: the GPU layers' pages are not read per
+  token), a paging mapping (--expert-stream, a model past the room), and every platform but
+  Linux (KV_FREE_COUNTS_MAPPED: no other free count has been measured). The forward pass's
+  bytes beyond the KV measured 42-203 MiB (Gemma, 512 to 4145 positions) and are not counted.
+- Known: Gemma x8 at master's cap (about 4150) pages in some runs on master and branch alike
+  (0.09 to 2.95 tok/s over three runs): MemAvailable over-states what stays resident. Not fixed
+  here (a margin would cut x8 below master's choice).
+- Tests: test_kv_cache test_strategy_mapped_weights (rows cut to the room, x8 at master's cap);
+  test_gguf_loader_checks x8_kv_count_child (published bytes, unpublished on free).
 
 ### 2026-12-07: device disk checkpoints keep the parts' KV type (wip/w9-kv, ROADMAP 3.15, row 3-66)
 

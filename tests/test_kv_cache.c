@@ -598,6 +598,46 @@ static void test_strategy_moe_head_dim_safety_cap(void) {
               "pre-fix max_seq_len would have exceeded the RAM budget (the real bug)");
 }
 
+/* 5-161: the KV context cap (--kv-ram-fraction of the free count) is
+ * bounded by the true room, the free count less the mapped weight pages it
+ * holds as free. Gemma 4 31B Q4_K_M on a 30 GB c7i (2026-12-08): GGUF rows
+ * read 25.4 GB free with all 17.1 GB of the file mapped, so 60% of it
+ * (15.2 GB) is past the 8.3 GB the weights leave, and filling that context
+ * evicted the weights (0.0077 tok/s); x8 reads 11.85 GB free with 3.9 GB
+ * still mapped, and 60% of it (7.1 GB) is within the 7.95 GB left: master's
+ * cap stands. */
+static void test_strategy_mapped_weights(void) {
+  Config cfg = {.dim = 5376, .hidden_dim = 21504, .n_layers = 60, .n_heads = 32,
+                .n_kv_heads = 16, .vocab_size = 262144, .seq_len = 131072};
+  const tn_i64 mb = (tn_i64)1 << 20;
+  const tn_i64 F_rows = 25400 * mb, M_rows = 17100 * mb;
+  const tn_i64 F_x8 = 11850 * mb, M_x8 = 3900 * mb;
+  const tn_i64 per = kv_strategy_bytes_per_token(&cfg, NULL);
+  KVStrategyResult rows = select_kv_strategy_w(&cfg, F_rows, M_rows, NULL);
+  KVStrategyResult rows_old = select_kv_strategy_ex(&cfg, F_rows, NULL, NULL);
+  KVStrategyResult x8 = select_kv_strategy_w(&cfg, F_x8, M_x8, NULL);
+  KVStrategyResult x8_old = select_kv_strategy_ex(&cfg, F_x8, NULL, NULL);
+#if defined(__linux__)
+  TEST_ASSERT(rows.max_seq_len == (int)((F_rows - M_rows) / per) &&
+                  rows.max_seq_len < rows_old.max_seq_len,
+              "GGUF rows: the context is cut to the room the mapped weights leave");
+#endif
+  TEST_ASSERT(x8.strategy == x8_old.strategy && x8.max_seq_len == x8_old.max_seq_len,
+              "x8: within the room, the context is the --kv-ram-fraction cap as before");
+  TEST_ASSERT(rows.strategy == rows_old.strategy, "the tier is the free count's, as before");
+  KVStrategyResult none = select_kv_strategy_w(&cfg, F_x8, 0, NULL);
+  TEST_ASSERT(none.max_seq_len == x8_old.max_seq_len, "no weights mapped: as before");
+#if defined(__linux__)
+  TEST_ASSERT(kv_strategy_mapped() == 0, "no weights published in this test");
+  kv_strategy_add_mapped(M_rows);
+  TEST_ASSERT(kv_strategy_budget_tokens(&cfg, NULL, F_rows) == (F_rows - M_rows) / per,
+              "the parallel KV budget is bounded by the room too");
+  TEST_ASSERT(select_kv_strategy(&cfg, F_rows, NULL).max_seq_len == rows.max_seq_len,
+              "select_kv_strategy bounds by the published mapped bytes");
+  kv_strategy_add_mapped(-M_rows);
+#endif
+}
+
 /* ================================================================ */
 
 int main(void) {
@@ -625,6 +665,7 @@ int main(void) {
   RUN_TEST(test_strategy_names);
   RUN_TEST(test_strategy_short_seq_len);
   RUN_TEST(test_strategy_moe_head_dim_safety_cap);
+  RUN_TEST(test_strategy_mapped_weights);
   RUN_TEST(test_strategy_options);
   RUN_TEST(test_get_free_ram);
   RUN_TEST(test_cgroup_mem_room);

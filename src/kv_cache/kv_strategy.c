@@ -25,6 +25,19 @@
 #endif
 #include <windows.h>
 #endif
+#include <stdatomic.h>
+
+/* Whether tn_get_free_ram() counts a mapped file's resident pages as free:
+ * Linux's MemAvailable and a cgroup's room count all file pages
+ * reclaimable (2026-12-06: Gemma 4 31B's mapped rows, 11 GB resident, sat
+ * inside an 11.8 GB MemAvailable). shortcut: Linux only, as no other
+ * platform's free count has been measured with a model mapped; measure
+ * FreeBSD's inactive pages and macOS's before turning it on there. */
+#if defined(__linux__)
+#define KV_FREE_COUNTS_MAPPED 1
+#else
+#define KV_FREE_COUNTS_MAPPED 0
+#endif
 
 /*
  * RAM threshold constants — calibrated for MemAvailable (not MemFree).
@@ -243,6 +256,16 @@ tn_i64 tn_get_host_free_ram(void) {
 
 static KVStrategyOptions g_kv_opts; /* zero = automatic */
 
+/* The file bytes the loaded models read each token from a mapping
+ * (kv_strategy_add_mapped). */
+static atomic_llong g_w_mapped;
+
+void kv_strategy_add_mapped(tn_i64 bytes) { atomic_fetch_add(&g_w_mapped, bytes); }
+
+tn_i64 kv_strategy_mapped(void) { return atomic_load(&g_w_mapped); }
+
+int kv_strategy_counts_mapped(void) { return KV_FREE_COUNTS_MAPPED; }
+
 void kv_strategy_set_options(const KVStrategyOptions *opt) {
   if (opt) g_kv_opts = *opt;
   else memset(&g_kv_opts, 0, sizeof(g_kv_opts));
@@ -311,15 +334,43 @@ tn_i64 kv_strategy_budget_tokens(const Config *cfg, const MoEConfig *mc, tn_i64 
   float frac = g_kv_opts.ram_fraction > 0.0f ? g_kv_opts.ram_fraction : KV_DEFAULT_RAM_FRACTION;
   if (frac > 0.95f) frac = 0.95f;
   tn_i64 base = free_ram;
+  int on_disk = 0;
   if (g_kv_opts.offload_dir) {
     tn_i64 disk = file_backed_free_space(g_kv_opts.offload_dir);
-    if (disk > 0) base = disk;
+    if (disk > 0) { base = disk; on_disk = 1; }
   }
-  return (tn_i64)((double)base * (double)frac) / per_token;
+  tn_i64 budget = (tn_i64)((double)base * (double)frac);
+#if KV_FREE_COUNTS_MAPPED
+  /* The true room bounds the RAM share (select_kv_strategy_w). */
+  const tn_i64 room = free_ram - atomic_load(&g_w_mapped);
+  if (!on_disk && budget > room) budget = room > 0 ? room : 0;
+#else
+  (void)on_disk;
+#endif
+  return budget / per_token;
 }
 
+static KVStrategyResult kv_select(const Config *cfg, tn_i64 free_ram, tn_i64 room,
+                                  const MoEConfig *mc, const KVStrategyOptions *opt);
+
 KVStrategyResult select_kv_strategy(const Config *cfg, tn_i64 free_ram, const MoEConfig *mc) {
-  return select_kv_strategy_ex(cfg, free_ram, mc, &g_kv_opts);
+  return select_kv_strategy_w(cfg, free_ram, atomic_load(&g_w_mapped), mc);
+}
+
+/* The tier and the context cap come from free_ram as the free count reads
+ * it, and --kv-ram-fraction stays a share of it. The cap is then bounded
+ * by the true room: free_ram less the mapped weight pages the count holds
+ * as free, which a KV cache can take only by evicting them (5-161). Where
+ * the cap is within the true room nothing changes. */
+KVStrategyResult select_kv_strategy_w(const Config *cfg, tn_i64 free_ram, tn_i64 mapped,
+                                      const MoEConfig *mc) {
+#if KV_FREE_COUNTS_MAPPED
+  if (free_ram >= 0)
+    return kv_select(cfg, free_ram, free_ram > mapped ? free_ram - mapped : 0, mc, &g_kv_opts);
+#else
+  (void)mapped;
+#endif
+  return kv_select(cfg, free_ram, -1, mc, &g_kv_opts);
 }
 
 void kv_strategy_print(const KVStrategyResult *r, int max_seq_len) {
@@ -339,6 +390,13 @@ void kv_strategy_print(const KVStrategyResult *r, int max_seq_len) {
 
 KVStrategyResult select_kv_strategy_ex(const Config *cfg, tn_i64 free_ram, const MoEConfig *mc,
                                        const KVStrategyOptions *opt) {
+  return kv_select(cfg, free_ram, -1, mc, opt);
+}
+
+/* select_kv_strategy_ex with the RAM share of the context cap bounded by
+ * room bytes (the true room, select_kv_strategy_w; -1 no bound). */
+static KVStrategyResult kv_select(const Config *cfg, tn_i64 free_ram, tn_i64 room,
+                                  const MoEConfig *mc, const KVStrategyOptions *opt) {
   KVStrategyResult result;
   int seq_len = cfg->seq_len;
 
@@ -400,11 +458,15 @@ KVStrategyResult select_kv_strategy_ex(const Config *cfg, tn_i64 free_ram, const
       /* Phase 31: a disk-backed cache is bounded by free disk space instead
        * (RAM then only holds the hot pages). Unknown disk space keeps RAM. */
       tn_i64 base = free_ram;
+      int on_disk = 0;
       if (opt && opt->offload_dir) {
         tn_i64 disk = file_backed_free_space(opt->offload_dir);
-        if (disk > 0) base = disk;
+        if (disk > 0) { base = disk; on_disk = 1; }
       }
       tn_i64 budget        = (tn_i64)((double)base * (double)frac);
+      /* The true room (5-161) bounds the RAM share; a disk-backed cache
+       * holds only its hot pages in RAM, so the bound does not apply. */
+      if (room >= 0 && !on_disk && budget > room) budget = room;
       tn_i64 max_safe_ctx  = budget / per_token;
       if (max_safe_ctx < 512) max_safe_ctx = 512;  /* never below 512 */
       if (result.max_seq_len > (int)max_safe_ctx)

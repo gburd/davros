@@ -3315,6 +3315,38 @@ static long resident_pages(const void *p, size_t n) {
     return in;
 }
 
+/* 5-161: the loader tells the KV sizer the file bytes a token reads from
+ * the mapping (the true room leaves them out). The rows load publishes the
+ * x8 load's mapped bytes plus the four projections the x8 load copied and
+ * released; freeing either model takes its bytes back. In a child: the
+ * loads must see the mapping hints off (map_with_room). */
+static const char *g_x8_path;
+
+static void x8_kv_count_child(void) {
+    map_with_room("1073741824");
+    if (!kv_strategy_counts_mapped()) {
+        printf("  (the free count here leaves mapped pages out) skipped\n");
+        return;
+    }
+    static LoadedModel M;
+    const long long base = (long long)kv_strategy_mapped();
+    memset(&M, 0, sizeof(M));
+    TEST_ASSERT(load_gguf_model(&M, g_x8_path, false, 8, NULL, false) == TN_OK, "x8 load");
+    const long long x8_mapped = (long long)kv_strategy_mapped() - base;
+    loaded_model_free(&M);
+    TEST_ASSERT(kv_strategy_mapped() == base, "freeing the x8 model unpublishes its bytes");
+    setenv("DAVROS_TEST_FREE_RAM", "150000", 1);   /* the copies do not fit: rows */
+    memset(&M, 0, sizeof(M));
+    TEST_ASSERT(load_gguf_model(&M, g_x8_path, false, 8, NULL, false) == TN_OK, "rows load");
+    unsetenv("DAVROS_TEST_FREE_RAM");
+    const long long rows_mapped = (long long)kv_strategy_mapped() - base;
+    loaded_model_free(&M);
+    printf("  mapped: rows %lld, x8 %lld\n", rows_mapped, x8_mapped);
+    TEST_ASSERT(x8_mapped > 0 && rows_mapped == x8_mapped + 147456,
+                "the rows load counts its four mapped projections, the x8 load none");
+    TEST_ASSERT(kv_strategy_mapped() == base, "freeing the rows model unpublishes its bytes");
+}
+
 /* Row 5-149: the loader repacks a Q4_K projection into the x8 form where
  * AVX2 runs it, and the file's pages of that projection leave the resident
  * set: Gemma 4 31B Q4_K_M held its 17.1 GiB file and 18.6 GiB of copies.
@@ -3373,6 +3405,11 @@ static void test_q4k_x8_releases_file_pages(void) {
                     M.weights.wo_type[0] == WEIGHT_TYPE_Q4K,
                 "the x8 copies do not fit the memory left: Q4_K projections stay GGUF rows");
     if (tight) loaded_model_free(&M);
+#if TN_POSIX
+    g_x8_path = path;
+    TEST_ASSERT(r16_in_child(x8_kv_count_child) == 0,
+                "rows and x8 loads of one file count as one model for the KV sizer (child)");
+#endif
     unlink(path);
     free_bufs();
     free(h);
