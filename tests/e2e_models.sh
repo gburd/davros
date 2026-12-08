@@ -272,7 +272,7 @@ stop_server
 #     without drafts; /v1/models names the draft. A draft of another
 #     vocabulary (the primary, when the two differ) is refused at load.
 start_server --serve-model "second=$TMP/dir/second.gguf,draft=$TMP/dir/second.gguf" \
-    --models-dir "$TMP/dir" --metrics || exit 1
+    --models-dir "$TMP/dir" --metrics --models-memory-mb 100000000 || exit 1
 accepted() { curl -s "$URL/metrics" | awk '/^davros_spec_accepted_total /{print $2}'; }
 # A prompt with no repeats: prompt lookup finds little to propose there
 # (2 accepted of Qwen3-0.6B's 24 tokens, from repeats in its own reply),
@@ -323,14 +323,21 @@ read -r ec _ _ el <<<"$e_spec"
     || fail "end-first reply: plain '$e_plain' spec '$e_spec', accepted $r0 -> $r1"
 # The draft's charge in --models-memory-mb: with the model as its own draft,
 # the bytes double (its file again, and its own KV again: a Qwen3 draft
-# counted at dim / n_heads was half its KV, review w8-api8c-2 F4).
-curl -s -o /dev/null -X POST "$URL/v1/models/load" -d '{"name":"alone","path":"second.gguf"}'
+# counted at dim / n_heads was half its KV, review w8-api8c-2 F4). The
+# server's budget is one no load reaches: the default, the free RAM at
+# start, need not hold the model, its draft and the second copy (3 x 14.7 GB
+# for SmolLM2-1.7B's 4 slots of 8192 F32 positions, against 30 GB free on a
+# c7i.4xlarge), and the KV is reserved, not touched: the second copy took
+# 2.1 GB of the host's RAM there.
+code=$(curl -s -o "$TMP/alone.json" -w '%{http_code}' -X POST "$URL/v1/models/load" \
+       -d '{"name":"alone","path":"second.gguf"}')
 read -r dbytes abytes <<<"$(curl -s "$URL/v1/models" | $PY -c 'import json,sys
 d = {m["id"]: m.get("bytes") for m in json.load(sys.stdin)["data"]}
 print(d.get("second"), d.get("alone"))')"
 [ "$abytes" != None ] && [ "$dbytes" = $((2 * abytes)) ] \
     && pass "its draft is charged its file and its own KV ($dbytes = 2 * $abytes)" \
-    || fail "draft charge: with the draft $dbytes, alone $abytes"
+    || fail "draft charge: with the draft $dbytes, alone $abytes (load $code\
+ $(head -c 120 "$TMP/alone.json"))"
 pvocab=$(curl -s "$URL/v1/config" | $PY -c 'import json,sys
 print(json.load(sys.stdin)["model"]["vocab_size"])')
 if [ "$pvocab" != "$(served vocab_size)" ]; then

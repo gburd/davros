@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-08: e2e_models' draft charge check loads its reference under a budget it fits (wip/w9-tests, row 1-16)
+
+- What: e2e_models.sh section 1c' starts its server with `--models-memory-mb 100000000`, and the
+  draft-charge failure names the reference load's status and body.
+- Why: the check failed on a c7i.4xlarge (SmolLM2-135M + SmolLM2-1.7B Q8_0) because the "alone"
+  reference load answered 409. The default budget is the free RAM at start (30484 MiB there).
+  The served model with itself as draft is charged 29410633664 bytes, which leaves no room for a
+  14705316832-byte second copy (4 slots of 8192 F32 positions, 14.0 GB of KV each). The charge is
+  right: with a large budget the load answers 200 and 29410633664 = 2 x 14705316832. The check
+  passed on arnold (62 GB). The KV is reserved, not touched: loading the second copy raised the
+  host's used RAM by 2.1 GB (`free`), against its 14.7 GB charge.
+- Checked: e2e_models 32/0 on the c7i. Without the flag the same check fails with the load's
+  409 "not enough room in the model memory budget (30056 MiB) for alone".
+- Affected: tests/e2e_models.sh.
+
 ### 2026-12-08: e2e_tools forces calls without thinking; e2e_dialects and e2e_tools take a tool-calling model (wip/w9-tests, row 1-17)
 
 - What: e2e_tools.py's `required` and named `get_time` checks send `enable_thinking: false`, as the
