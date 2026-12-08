@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-08: CMake compiles C as c99, not gnu99 (wip/w9-tests, row 4-33)
+
+- What: CMakeLists.txt sets `CMAKE_C_EXTENSIONS OFF`, so CMake passes `-std=c99` as the Makefile
+  does. DAVROS_NO_FMA_CONTRACT_SRCS stays, for clang (it contracts within one expression in C99
+  mode too) and for kquant.c's llama.cpp rounding.
+- Why: gcc's GNU modes default to `-ffp-contract=fast`. On a c7i (AVX-512) master's CMake gcc
+  Release build failed test_i4_batch_matches_single and test_one_row_f16_matches_batch (18/20):
+  parallel_matmul.c and matmul_f16.c were not in the list (review w8-batch2-8 F5). Turning
+  extensions off fixes every file at once; adding the two files fixes only those two, and the
+  next new batch-invariant kernel would have to remember to join the list as well. davros
+  already defines `_GNU_SOURCE` on POSIX in CMake, so the libc headers keep their declarations.
+- Checked: c7i CMake Release, test_batched_matmul built at -O3 -march=native: gcc 20/20, clang
+  20/20, davros 0 warnings each; CMake gcc Debug, every target, 0 warnings, ctest 163/163. nuc
+  (FreeBSD, clang) test_batched_matmul 20/20; its davros link fails without `-lrt`
+  (timer_create), on master's gnu99 CMakeLists.txt as well: proposed row.
+- Affected: CMakeLists.txt, Makefile (comment).
+
 ### 2026-12-08: e2e_server_io sizes its long prefill from a measured rate (wip/w9-tests, row 1-15)
 
 - What: the "long prefill under --step-timeout 3" case first sends a 1024-id echo request, reads

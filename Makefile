@@ -651,7 +651,8 @@ build/math/simd_dispatch.o: src/math/simd_dispatch.c
 # LookAtMyQuant's Viterbi and LDLQ bit for bit, and the decoder gives a row
 # the same bits at any batch size (speculation and --parallel rely on it), as
 # the IQ and K-quant prompt units (matmul_iq23, matmul_kq) must.
-# -std=c99 already forbids contraction in gcc; -std=gnu99 (CMake) does not.
+# -std=c99 (make and CMake alike) already forbids contraction in gcc; clang
+# contracts within one expression (-ffp-contract=on) in any mode.
 NO_FMA_CONTRACT_TUS := math/matmul_trellis quant/rht quant/trellis_enc quant/trellis_ldlq \
                        quant/trellis quant/trellis_hessian math/matmul_iq23 math/matmul_kq
 build/quant/trellis.o build/quant/trellis_hessian.o: CFLAGS += -ffp-contract=off

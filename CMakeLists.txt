@@ -3,6 +3,11 @@ project(davros C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
+# -std=c99, as the Makefile, not gnu99: gcc's GNU modes contract a * b + c
+# into an FMA (-ffp-contract=fast) in every file, and the batch-invariant
+# kernels (parallel_matmul.c, matmul_f16.c, ...) then give a row other bits
+# alone than in a batch. In ISO C mode gcc contracts nothing, as with make.
+set(CMAKE_C_EXTENSIONS OFF)
 if(MSVC)
     # MSVC has no C99 mode, and libxtc's headers need C11 atomics (VS 17.5+).
     # Set before any target exists: targets copy these when created.
@@ -234,7 +239,8 @@ else()
     # quant/kquant.c rounds like llama.cpp's quantizers, and the trellis code
     # matches LookAtMyQuant bit for bit and gives a row the same bits at any
     # batch size, as the IQ and K-quant prompt units (matmul_iq23.c,
-    # matmul_kq.c) must too: no FMA contraction (gnu99 would allow it). Applied per
+    # matmul_kq.c) must too: no FMA contraction (clang contracts within an
+    # expression in C99 mode too). Applied per
     # target below, so the dist build's per-file ISA options are kept.
     set(DAVROS_NO_FMA_CONTRACT_SRCS src/quant/kquant.c src/math/matmul_trellis.c src/quant/rht.c
         src/quant/trellis_enc.c src/quant/trellis_ldlq.c src/quant/trellis.c
