@@ -935,6 +935,80 @@ static void reset_in_flight_test(DvPart *part[2], PrefixCache *pc) {
  * text from KV the chunk never wrote. A prompt longer than the step's 8
  * rows, the last part's first end failing: the job must end in error, and
  * the same prompt again must reuse none of it from the prefix cache. */
+/* A prompt's last row on device parts (row 5-147): a device runs a
+ * prompt's last row in its chunk's kernel (cu_model.c stage_meta), so the
+ * engine never gives it a step of its own. A part that records each
+ * step's first position and rows; one job alone, its prompt P tokens long
+ * (taken from a first run), in steps of P - 1 rows: the prompt must not
+ * end in a one-row step (P - 2 rows, then 2), and the text is the same. */
+#define CUT_STEPS 64
+static DvBackendOps g_cut_ops;
+static atomic_int g_cut_n;
+static int g_cut_pos[CUT_STEPS], g_cut_rows[CUT_STEPS];
+
+static int cut_begin(DvPart *p, const DvStep *s, int *fence_fd) {
+    int k = atomic_fetch_add(&g_cut_n, 1);
+    if (k < CUT_STEPS) {
+        g_cut_pos[k] = s->pos[0];
+        g_cut_rows[k] = s->n;
+    }
+    return dv_backend_cpu()->begin(p, s, fence_fd);
+}
+
+/* Runs PROMPTS[0] alone on a two-part core of `rows`-row steps; its
+ * pieces (NUL-separated) into out (cap bytes, *len of them), the prompt's
+ * tokens returned (0: no run). */
+static int cut_run(DvPart *part[2], PrefixCache *pc, int rows, char *out, size_t cap, size_t *len) {
+    g_cut_ops = *dv_backend_cpu();
+    g_cut_ops.begin = cut_begin;
+    const DvBackendOps *ops[2] = { dv_backend_cpu(), &g_cut_ops };
+    static const int device[2] = { 0, 1 };
+    prefix_cache_init(pc, M.state->max_seq_len);
+    BatchCoreOptions o;
+    memset(&o, 0, sizeof(o));
+    o.n_slots = 1; o.max_batch_rows = rows; o.ops = ops; o.part = part; o.n_parts = 2;
+    o.device = device; o.groups = 1;
+    BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, pc, NULL, &M.moe_config, &T,
+                                      TP, &o);
+    TEST_ASSERT(bc != NULL, "last row: a two-part core");
+    if (!bc) { prefix_cache_free(pc); return 0; }
+    static BatchCoreJob job;
+    static GenerationParams gp;
+    static GenerationStats st;
+    static atomic_int ab;
+    core_job(&job, &gp, &ab, 0);
+    memset(&st, 0, sizeof(st));
+    gp.stats = &st;
+    gp.max_tokens = 4;
+    atomic_store(&g_cut_n, 0);
+    batch_core_add(bc, &job);
+    (void)drive(bc, -1, 400);
+    TEST_ASSERT(batch_core_take_done(bc) == &job, "last row: the job finished");
+    *len = job.out && job.out_len <= cap ? job.out_len : 0;
+    if (*len) memcpy(out, job.out, *len);
+    free(job.out);
+    batch_core_destroy(bc);
+    prefix_cache_free(pc);
+    return st.prompt_tokens;
+}
+
+static void last_row_test(DvPart *part[2], PrefixCache *pc) {
+    char ref[512], cut[512];
+    size_t nr = 0, nc = 0;
+    const int P = cut_run(part, pc, 64, ref, sizeof(ref), &nr);
+    if (P < 4 || P > 64) {
+        printf("  (prompt of %d tokens) last-row cut skipped\n", P);
+        return;
+    }
+    (void)cut_run(part, pc, P - 1, cut, sizeof(cut), &nc);
+    int alone = 0, n = atomic_load(&g_cut_n);
+    for (int k = 0; k < n && k < CUT_STEPS; k++) alone |= g_cut_rows[k] == 1 && g_cut_pos[k] == P - 1;
+    printf("  last row: a %d-token prompt in %d-row steps: first steps %d and %d rows\n", P, P - 1,
+           g_cut_rows[0], n > 1 ? g_cut_rows[1] : 0);
+    TEST_ASSERT(!alone, "last row: a prompt's last row never runs in a step of its own on device parts");
+    TEST_ASSERT(nr > 0 && nr == nc && memcmp(ref, cut, nr) == 0, "last row: the same text as in one step");
+}
+
 static DvBackendOps g_chunk_ops;
 static atomic_int g_chunk_ends, g_chunk_fail;
 
@@ -1507,6 +1581,7 @@ static void pipeline_phase(PrefixCache *pc) {
     TEST_ASSERT(same_text, "pipeline: greedy text == one group's, every request");
     if (part[0] && part[1]) reset_in_flight_test(part, pc);
     if (part[0] && part[1]) chunk_fail_test(part, pc);
+    if (part[0] && part[1]) last_row_test(part, pc);
     if (part[0] && part[1]) rebalance_test(part, pc);
     if (part[0] && part[1]) kvio_reset_test(part, pc);
     for (int i = 1; i >= 0; i--) {

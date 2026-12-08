@@ -1941,6 +1941,16 @@ static int plan(BatchCore *bc, int gi) {
                 if (replan) continue;
             }
             if (n <= 0) { count[pick] = -1; continue; }
+            /* On device parts, a prompt chunk that would leave the
+             * prompt's last row alone for the next step gives that row up
+             * to it: a device runs a prompt's last row in its chunk's
+             * kernel, and a one-row chunk would run it as a decode row
+             * (cu_model.c stage_meta), with other bits. The prompt takes
+             * as many steps either way. The CPU's batched pass gives a row
+             * the same bits at any row count, so its steps keep the cut. */
+            if (pass == 1 && bc->opt.n_parts && n >= 2 && !gen_session_row_wants(g, n - 1) &&
+                gen_session_row_wants(g, n))
+                n--;
             int d = 0;
             if (pass == 0) {
                 decoders--;
