@@ -374,9 +374,9 @@ the content as the model wrote it; `deepseek` is the default. `chat_template_kwa
 variables to the chat template, e.g. `{"enable_thinking": false}` for a Qwen3 reply without
 thinking. `--reasoning-budget N` (or `"reasoning_budget_tokens": N`, also spelled
 `thinking_budget_tokens`) ends the thinking after N tokens by writing `</think>` for the model,
-which then answers; -1 (the default) sets no limit, 0 closes the block at once. A reply under a
-grammar (`json_schema`, a required tool call) has no budget. `/v1/completions` returns the text
-as it is.
+which then answers; -1 (the default) sets no limit, 0 closes the block at once. Before a required
+or named tool call the forced `</think>` goes into the call's grammar and the call follows.
+`/v1/completions` returns the text as it is.
 `"logprobs": true` with `"top_logprobs": N` (0..20) returns each generated token's log-probability and its N most likely alternatives in
 `choices[].logprobs.content` (on `/v1/completions`: `"logprobs": N` and the legacy `tokens`,
 `token_logprobs`, `top_logprobs`, `text_offset` lists); the values come from the model's raw

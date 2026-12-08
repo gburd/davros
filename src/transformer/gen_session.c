@@ -661,7 +661,7 @@ static int prompt_think_open(const GenSession *g) {
  * budget: a forced token would bypass the grammar's state. Returns 0, or
  * -1 out of memory. */
 static int reasoning_budget_prepare(GenSession *g) {
-    if (g->gbnf || g->json_mode) return 0;
+    if (g->json_mode) return 0;
     int buf[16];
     int n = tokenizer_encode(g->tok, "</think>", 8, buf, 16);
     if (n <= 0) return 0;   /* no way to write it: no budget */
@@ -678,10 +678,15 @@ static int reasoning_budget_prepare(GenSession *g) {
  * with the tokens of "</think>" (llama.cpp's reasoning budget). The tags
  * are found in one decoded piece: they are single tokens in the
  * vocabularies of the models that think (Qwen3, R1 distills); a tag split
- * over several tokens is not seen, and the reply then has no budget. */
-static void reasoning_budget_step(GenSession *g) {
+ * over several tokens is not seen, and the reply then has no budget.
+ * may_replace 0: a grammar sampled this token and holds it, so it stays;
+ * the block is still tracked (budget_forced_grammar_token forces the tag
+ * before the next sample instead), and a tag the grammar refused partway
+ * ends the budget. */
+static void reasoning_budget_step(GenSession *g, int may_replace) {
     if (!g->force || g->think == 2) return;
     if (g->i_force >= 0) {
+        if (!may_replace) { g->think = 2; g->i_force = -1; return; }
         g->next = g->force[g->i_force++];
         if (g->i_force == g->n_force) { g->think = 2; g->i_force = -1; }
         return;
@@ -695,11 +700,29 @@ static void reasoning_budget_step(GenSession *g) {
     }
     if (strstr(piece, "</think>")) { g->think = 2; return; }
     if (g->think_tokens < g->gp->reasoning_budget) { g->think_tokens++; return; }
+    if (!may_replace) return;
     /* The budget is spent: this sample becomes the first token of
      * "</think>", the next ones the rest. */
     g->next = g->force[0];
     if (g->n_force == 1) g->think = 2;
     else g->i_force = 1;
+}
+
+/* Under a grammar, the budget's "</think>" token for this step, taken in
+ * place of the sample: the grammar sampler feeds its own sample to the
+ * grammar, so the forced token is fed to the grammar here instead
+ * (llama.cpp replays the forced end tag into its grammar). It is the token
+ * reasoning_budget_step would write. -1 when this step samples: no budget,
+ * not in the block, budget left, or the grammar refuses the tag here. */
+static int budget_forced_grammar_token(GenSession *g) {
+    if (!g->force || g->think != 1) return -1;
+    int f = g->i_force >= 0 ? g->force[g->i_force]
+          : g->think_tokens >= g->gp->reasoning_budget ? g->force[0] : -1;
+    if (f < 0) return -1;
+    const char *piece = tokenizer_decode(g->tok, -1, f);
+    if (gbnf_state_accept(g->gbnf, piece, strlen(piece)) != 0) return -1;
+    (void)gbnf_state_prefetch(g->gbnf, tokenizer_vocab_trie(g->tok));
+    return f;
 }
 
 /* 1 when this step's sampling writes into the logits row (logit_bias, the
@@ -834,7 +857,10 @@ int gen_session_consume(GenSession *g, float *logits) {
         for (int si = 0; below_min && si < gp->n_stop_token_ids; si++)
             if (gp->stop_token_ids[si] >= 0 && gp->stop_token_ids[si] < cfg->vocab_size)
                 logits[gp->stop_token_ids[si]] = -INFINITY;
-        if (g->gbnf) {
+        int forced = g->gbnf ? budget_forced_grammar_token(g) : -1;
+        if (forced >= 0) {
+            g->next = forced;
+        } else if (g->gbnf) {
             g->next = sample_grammar_chain(logits, cfg->vocab_size, g->gbnf, tok, g->chat_stops,
                                            g->ss, g->gen_history, g->n_history, g->wm,
                                            g->prev_token, &g->rng_state);
@@ -864,7 +890,7 @@ int gen_session_consume(GenSession *g, float *logits) {
                                            g->gen_history, g->n_history, g->wm,
                                            g->prev_token, &g->rng_state);
         }
-        reasoning_budget_step(g);
+        reasoning_budget_step(g, !g->gbnf || forced >= 0);
         if (t_step) {
             tn_step_timing_add(TN_STEP_20_GREEDY_SAMPLING,
                                tn_step_timing_now_ns() - t_step);

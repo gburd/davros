@@ -306,6 +306,23 @@ def reasoning_checks():
         rb = getattr(m4, "reasoning_content", None) or ""
         check(0 < len(rb) < len(reason) and m4.content,
               "reasoning budget 8: shorter reasoning, then an answer", repr(m4))
+        # The budget holds under the grammar that forces a tool call too: the
+        # forced "</think>" goes into the grammar, and the call follows.
+        # Without it Qwen3-0.6B thinks the same 437 characters either way.
+        calls = {}
+        for budget in (None, 16):
+            extra = dict(THINK, **({} if budget is None else {"reasoning_budget_tokens": budget}))
+            r = client.chat.completions.create(model="m", messages=ASK, tools=[WEATHER],
+                                               tool_choice="required", max_tokens=300,
+                                               temperature=0, seed=SEED, extra_body=extra)
+            calls[budget] = r.choices[0].message
+        r_free = getattr(calls[None], "reasoning_content", None) or ""
+        r_cut = getattr(calls[16], "reasoning_content", None) or ""
+        ok, why = (valid_call(calls[16].tool_calls[0], WEATHER) if calls[16].tool_calls
+                   else (False, repr(calls[16])))
+        check(0 < len(r_cut) < len(r_free) and ok,
+              "reasoning budget 16 with tool_choice required: shorter reasoning, then a valid call",
+              f"{len(r_cut)} vs {len(r_free)} characters: {why}")
     try:
         client.chat.completions.create(model="m", messages=ask, max_tokens=8,
                                        extra_body={"reasoning_format": "auto"})

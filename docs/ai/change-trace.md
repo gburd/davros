@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-08: the reasoning budget holds before a required tool call (wip/w9-tests, row 3-89)
+
+- What: `reasoning_budget_prepare` sets the budget up under a grammar too (still not under
+  json_mode's FSM). Under a grammar, once the budget is spent, `budget_forced_grammar_token` takes
+  the next `</think>` token in place of the sample and feeds its text to the grammar
+  (`gbnf_state_accept`), as llama.cpp replays its forced end tag into the grammar
+  (common/sampling.cpp, 882eca0e00). `reasoning_budget_step` leaves a grammar's own sample in
+  place and still tracks the block.
+- Why: `reasoning_budget_tokens` did nothing under a grammar. On Qwen3-0.6B with thinking on,
+  tool_choice required with a 16-token budget thought 115 tokens (437 characters), the same as
+  with no budget; tool_choice auto with the same budget stopped at 39 tokens (65 characters). A
+  forced token after the grammar's sample would leave the grammar holding the sampled token, so
+  the forced one goes in first. A grammar that refuses the tag (a json_schema grammar has no
+  think rule) keeps sampling, so the budget stays off there.
+- Checked: e2e_tools.py's new check, "reasoning budget 16 with tool_choice required": Qwen3-0.6B
+  `reasoning` 7/0 (master's gen_session.c fails it, 423 against 423 characters); tools 18/0 on
+  Qwen3-0.6B and Llama-3.2-1B; required with budget 16 now 39 tokens, 65 characters, one call.
+- Affected: src/transformer/gen_session.c, tests/e2e_tools.py, docs/WEBUI_GUIDE.md.
+
 ### 2026-12-08: CMake compiles C as c99, not gnu99 (wip/w9-tests, row 4-33)
 
 - What: CMakeLists.txt sets `CMAKE_C_EXTENSIONS OFF`, so CMake passes `-std=c99` as the Makefile
