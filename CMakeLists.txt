@@ -99,6 +99,12 @@ if(WIN32)
 else()
     set(DAVROS_LIBM m)
 endif()
+# POSIX timers (timer_create, libxtc's preempt.c) live in librt on FreeBSD,
+# as in the Makefile; glibc and macOS keep them in libc.
+set(DAVROS_LIBRT "")
+if(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+    set(DAVROS_LIBRT rt)
+endif()
 
 # ---------------------------------------------------------------------------
 # libxtc (third_party/libxtc submodule), built with its own dist/configure,
@@ -109,6 +115,14 @@ include(ExternalProject)
 set(XTC_SRC ${CMAKE_SOURCE_DIR}/third_party/libxtc)
 if(NOT EXISTS ${XTC_SRC}/dist/configure)
     message(FATAL_ERROR "libxtc sources missing: run  git submodule update --init third_party/libxtc")
+endif()
+# libxtc builds with GNU make, which is gmake on the BSDs (libxtc tests with
+# gmake check there). BSD make also misreads the jobserver option that
+# `cmake --build -jN` passes down from gmake, and fails at once.
+set(DAVROS_XTC_MAKE make)
+if(CMAKE_SYSTEM_NAME MATCHES "BSD$")
+    find_program(DAVROS_GMAKE gmake REQUIRED)
+    set(DAVROS_XTC_MAKE ${DAVROS_GMAKE})
 endif()
 # HTTPS (--tls-cert/--tls-key): libxtc's xtc_tls on OpenSSL when pkg-config
 # finds it, as the Makefile's TLS=auto; -DDAVROS_TLS=OFF builds without it.
@@ -157,7 +171,7 @@ function(davros_add_libxtc name cflags)
         CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env CC=${CMAKE_C_COMPILER} "CFLAGS=${cflags}"
                           "CPPFLAGS=${XTC_TLS_CPPFLAGS}" "LDFLAGS=${ARGN}${XTC_TLS_LDFLAGS}"
                           ${XTC_SRC}/dist/configure ${conf}
-        BUILD_COMMAND make libxtc.a
+        BUILD_COMMAND ${DAVROS_XTC_MAKE} libxtc.a
         INSTALL_COMMAND ""
         BUILD_BYPRODUCTS ${bin}/libxtc.a)
     file(MAKE_DIRECTORY ${bin})
@@ -166,9 +180,8 @@ function(davros_add_libxtc name cflags)
         INTERFACE_INCLUDE_DIRECTORIES "${XTC_SRC}/src/inc;${bin}"
         INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${XTC_SRC}/src/inc;${bin}")
     add_dependencies(${name} ${name}_build)
-    if(DAVROS_OPENSSL_FOUND)
-        set_target_properties(${name} PROPERTIES INTERFACE_LINK_LIBRARIES "${DAVROS_OPENSSL_LINK_LIBRARIES}")
-    endif()
+    set_target_properties(${name} PROPERTIES INTERFACE_LINK_LIBRARIES
+        "${DAVROS_OPENSSL_LINK_LIBRARIES};${DAVROS_LIBRT}")
 endfunction()
 if(MSVC)
     # MSVC has no configure/make: the static library from the sources
@@ -1121,8 +1134,8 @@ if(ENABLE_TESTS)
                               "LDFLAGS=-fsanitize=address -fsanitize=undefined"
                               ${XTC_SRC}/dist/configure ${XTC_SIM_CONF} --with-io-backend=sim
                               --prefix=${XTC_SIM_PREFIX}
-            BUILD_COMMAND make libxtc.a
-            INSTALL_COMMAND make install
+            BUILD_COMMAND ${DAVROS_XTC_MAKE} libxtc.a
+            INSTALL_COMMAND ${DAVROS_XTC_MAKE} install
             BUILD_BYPRODUCTS ${XTC_SIM_PREFIX}/lib/libxtc-sim.a)
         file(MAKE_DIRECTORY ${XTC_SIM_PREFIX}/include)
         add_library(xtc_sim STATIC IMPORTED GLOBAL)
@@ -1136,7 +1149,7 @@ if(ENABLE_TESTS)
         add_executable(dst_engine tests/dst/engine.c tests/dst/fake_core.c tests/dst/isolate_stub.c
                        ${DST_LIB_SOURCES}
                        ${DAVROS_KCOPY_OBJS})
-        target_link_libraries(dst_engine PRIVATE xtc_sim Threads::Threads m ${CMAKE_DL_LIBS})
+        target_link_libraries(dst_engine PRIVATE xtc_sim Threads::Threads m ${DAVROS_LIBRT} ${CMAKE_DL_LIBS})
         target_compile_options(dst_engine PRIVATE -g -O1 -fsanitize=address -fsanitize=undefined)
         target_link_options(dst_engine PRIVATE -fsanitize=address -fsanitize=undefined)
         add_test(NAME dst_engine COMMAND dst_engine 200 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

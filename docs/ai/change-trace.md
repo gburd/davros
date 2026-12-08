@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-08: CMake builds on FreeBSD (wip/w9-tests, row 4-36)
+
+- What: CMakeLists.txt links librt on FreeBSD (`DAVROS_LIBRT`, on the imported libxtc targets'
+  interface and on dst_engine), as the Makefile does, and runs libxtc's `libxtc.a` and `install`
+  steps with gmake on the BSDs (`DAVROS_XTC_MAKE`; make elsewhere).
+- Why: on nuc (FreeBSD 15.1, clang) master's CMake build failed twice. `cmake --build -j8` failed
+  at xtc_build because the ExternalProject's `make` (BSD make) rejects the jobserver option gmake
+  passes down ("argument 'observer-auth=fifo:...' to option '-j' must be a positive number"). With
+  libxtc built first, davros failed to link: timer_create, timer_settime and timer_delete (libxtc
+  preempt.c) live in librt there.
+- Checked: nuc, one `cmake --build -j8` from an empty build directory: 0 warnings, ctest 162/163,
+  golden Paris. The one failure, test_cu_nccl, looks for its fakes through /proc/self/exe, which
+  FreeBSD lacks (proposed row); with the fakes in build/tests it passes 11/11. Master's
+  CMakeLists.txt on the same tree: the jobserver error, then 3 undefined timer_ symbols. Linux:
+  the c7i CMake configure is unchanged (make libxtc.a, no librt).
+- Affected: CMakeLists.txt.
+
 ### 2026-12-08: the reasoning budget holds before a required tool call (wip/w9-tests, row 3-89)
 
 - What: `reasoning_budget_prepare` sets the budget up under a grammar too (still not under

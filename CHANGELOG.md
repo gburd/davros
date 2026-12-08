@@ -546,6 +546,7 @@ section becomes the version's entry and is published as its release notes. Writi
 - Print why a chat template failed (`[chat-template] line N: ...` on stderr) instead of failing silently.
 - With `--models-dir` and `--models-memory-mb`, a server that loads and evicts models in turn no longer keeps the evicted models' memory: glibc held each evicted model's heap in the allocator arena of the thread that loaded it, so resident memory grew by about a model's size with each of the first swaps (2.6 GB to 6.1 GB over 20 requests alternating Llama-3.2-1B Q8_0 and SmolLM2-135M on a c7i.4xlarge; 2.7 GB throughout now). The server now returns that memory to the system once an evicted model is freed.
 - A CMake build with gcc gives the same output as `make`: CMake compiled C as gnu99, where gcc fuses multiplies and adds into FMA instructions, so on AVX-512 a request's INT4 and F16/BF16 matrix products could differ in the last bits depending on how many requests ran in one batch. CMake now compiles C as c99, as the Makefile does.
+- The CMake build works on FreeBSD: it builds libxtc with gmake (BSD make failed at once under `cmake --build -j`) and links davros with librt, as `gmake` with the Makefile does.
 
 ### Security
 
