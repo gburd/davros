@@ -89,6 +89,21 @@
   gone); its summary still counts the runs where a server died with writes pending.
 - Affected: src/kv_cache/kvstore.c, kv_disk.c, include/kv_cache/kv_disk.h, tests/test_kv_disk.c
   (`late_landing_driver`, `test_settle_over_budget`), tests/dst/kvstore.c.
+### 2026-12-08: the Vulkan prompt-shape probe finds a type in any projection (wip/w9-place, row 5-166)
+
+- What: kq_shape_probe times a K-quant type on the part's first projection of it in q, k, v, o,
+  gate, down, up order (dense layers; q, k, v, o in a MoE layer), where it looked at q and gate
+  only. vk_model_kq_probed() says which projection it timed.
+- Why: review w8-vk8-7 F4. llama.cpp's Q4_K_S and Q4_K_M keep Q5_K or Q6_K only in attn_v and
+  ffn_down, so a native Q5_K part of those files kept KQCM_SHAPE[0] untimed (the T4 prefers
+  4,2,2,2,2 there: 0.27 ms against 0.35 for SmolLM2's Q5_K_M). Speed only: every shape gives the
+  same bits.
+- Tests: test_vk_model's part_kq_probe (a 512-row part, native Q5_K forced) asserts the probe
+  timed first_proj()'s projection for Q4_K and, where native, Q5_K; skipped without int8
+  cooperative matrices. The old search planted back fails on the T4 with SmolLM2-1.7B Q4_K_S
+  ("Q5_K on -1 (want 2)", 566/567).
+- Affected: src/gpu/vk_model.c, include/gpu/vk_model.h, tests/test_vk_model.c, CHANGELOG.
+
 ### 2026-12-08: each Vulkan part says which form holds its Q5_K weights (wip/w9-place, row 5-165)
 
 - What: vk_model_create_split counts a part's Q5_K projections (the routed experts excluded) and

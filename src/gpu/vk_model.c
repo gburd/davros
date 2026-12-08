@@ -324,6 +324,7 @@ struct VkModel {
     VkPipe *p_matmul_kq_cm[4];
     int kq_probe;                         /* Q4_K's prompt shape is the probe's to pick */
     int q5k_n, q5k_own;                   /* Q5_K projections uploaded; kept as they are */
+    int kq_probed[2];                     /* Q4_K's, Q5_K's: layer * 7 + projection timed, or -1 */
     uint32_t kq_epi;                      /* matmul_kq_cm's EPI: vk_kq_epi() */
     uint32_t q8mm_bm, q8mm_bn;            /* its tile: weight rows x input rows */
     VkPipe *p_attn_rows;                  /* NULL for head widths other than 64 and 128 */
@@ -1302,26 +1303,34 @@ static void kq_time(VkModel *m, VkPipe *const *pp, int nc, const PMatmul *p, uin
     }
 }
 
-/* Q4_K's prompt matmul in each of KQ_PROBE_SHAPES that fits in shared memory, timed on the
- * part's first Q4_K projection at the largest step it takes (max_rows, at most 512) on the step's
- * own scratch (contents do not change the time), by kq_time; the fastest
- * becomes p_matmul_kq_cm[0] for the part's lifetime. Every shape gives a row the same bits
+/* The prompt matmul of K-quant type wt (Q4_K or Q5_K) in each of KQ_PROBE_SHAPES that fits in
+ * shared memory, timed on the part's first projection of that type (q, k, v, o, gate, down, up
+ * in turn: llama.cpp's Q4_K_S and Q4_K_M keep Q5_K or Q6_K in v and down alone) at the largest
+ * step it takes (max_rows, at most 512) on the step's own scratch (contents do not change the
+ * time), by kq_time; the fastest becomes p_matmul_kq_cm[slot] for the part's lifetime, and
+ * kq_probed[] records the projection. Every shape gives a row the same bits
  * whatever the step's other rows, so one shape for every step keeps steps batch invariant.
  * Keeps the shape it has when anything fails. Prints one line. A few ms at load. */
 static void kq_shape_probe(VkModel *m, int wt, int slot, const char *tn) {
-    const Layer *y = NULL;
     VkBuf *w = NULL, *out = NULL;
-    int n = 0, d = 0;
+    int n = 0, d = 0, at = -1;
     for (int l = 0; l < m->n_layers && !w; l++) {
-        y = &m->L[l];
-        if (y->tq == wt) {
-            w = y->wq; out = m->q; n = m->dim; d = m->qd;
-        } else if (m->ne == 0 && y->t1 == wt) {
-            w = y->w1; out = m->hb; n = m->dim; d = m->hidden;
-        }
+        const Layer *y = &m->L[l];
+        const int ffn = m->ne == 0;
+        const struct { VkBuf *w; int t, n, d; VkBuf *out; } pr[7] = {
+            { y->wq, y->tq, m->dim, m->qd, m->q }, { y->wk, y->tk, m->dim, m->kv_dim, m->k },
+            { y->wv, y->tv, m->dim, m->kv_dim, m->v }, { y->wo, y->to, m->qd, m->dim, m->xb },
+            { ffn ? y->w1 : NULL, y->t1, m->dim, m->hidden, m->hb },
+            { ffn ? y->w2 : NULL, y->t2, m->hidden, m->dim, m->xb },
+            { ffn ? y->w3 : NULL, y->t3, m->dim, m->hidden, m->hb2 } };
+        for (int i = 0; i < 7 && !w; i++)
+            if (pr[i].w && pr[i].t == wt) {
+                w = pr[i].w; out = pr[i].out; n = pr[i].n; d = pr[i].d; at = l * 7 + i;
+            }
     }
     int rows = m->max_rows < 512 ? m->max_rows : 512;
     if (!w || rows <= m->mv_rows_q8) return;
+    m->kq_probed[wt == WT_Q5K] = at;
     /* Candidates: each shape that fits, with the device's epilogue (kq_epi); under EPI 1 each
      * also with the integer dots read through the bias and converted (EPI_BIAS 1, 0): nv of
      * them a shape. The two give the same bits (matmul_kq_cm.comp, EPI_BIAS), so the pick
@@ -1461,6 +1470,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         m->wscale = mc->expert_weights_scale;
     }
     m->l0 = l0;
+    m->kq_probed[0] = m->kq_probed[1] = -1;
     m->n_layers = l1 - l0;
     m->first = l0 == 0;
     m->last = l1 == cfg->n_layers;
@@ -1935,6 +1945,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
 }
 
 size_t vk_model_device_bytes(const VkModel *m) { return m ? m->device_bytes : 0; }
+int vk_model_kq_probed(const VkModel *m, int q5k) { return m ? m->kq_probed[q5k != 0] : -1; }
 int vk_model_q5k_form(const VkModel *m, int *own) {
     if (own) *own = m ? m->q5k_own : 0;
     return m ? m->q5k_n : 0;

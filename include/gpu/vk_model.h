@@ -186,6 +186,10 @@ size_t vk_model_device_bytes(const VkModel *m);
  * copy. create prints the same ("[GPU] <device>, layers a-b: N Q5_K projections ...") when
  * there are any. */
 int vk_model_q5k_form(const VkModel *m, int *own);
+/* The projection the load-time prompt-shape probe timed for Q4_K (q5k 0) or Q5_K (1): the
+ * part's layer index x 7 + the projection (0..6: q, k, v, o, gate, down, up), or -1 when it
+ * timed none (no such projection, no int8 cooperative matrices, steps within mv_rows_q8). */
+int vk_model_kq_probed(const VkModel *m, int q5k);
 /* After a failed step: whether m's device is lost (vk_device_lost). */
 int vk_model_device_lost(VkModel *m);
 /* Bytes the KV cache of layers [l0, l1) takes per position per slot, at the

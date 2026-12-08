@@ -1387,6 +1387,52 @@ static void q5k_ref_free(LoadedModel *M, TransformerWeights *D) {
     }
 }
 
+/* The prompt-shape probe (kq_shape_probe, row 5-166) times each K-quant type on the part's
+ * first projection of that type in q, k, v, o, gate, down, up order: in llama.cpp's Q4_K_M
+ * and Q4_K_S, Q5_K and Q6_K sit only in v and down, which a probe over q and gate alone never
+ * found. A part of 512-row steps (past mv_rows_q8, where the prompt matmul runs) on a context
+ * with the 8-bit kernels and Q5_K native forced; skipped where the device probes nothing. */
+static int first_proj(const LoadedModel *M, int type) {
+    const TransformerWeights *w = &M->weights;
+    for (int l = 0; l < M->config.n_layers; l++) {
+        const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
+                           w->w1_type[l], w->w2_type[l], w->w3_type[l] };
+        for (int i = 0; i < (M->moe_config.is_moe ? 4 : 7); i++)   /* experts: not probed */
+            if (t[i] == type || (type == WEIGHT_TYPE_Q4K && t[i] == WEIGHT_TYPE_Q4K_X8))
+                return l * 7 + i;
+    }
+    return -1;
+}
+
+static void part_kq_probe(LoadedModel *M) {
+    const char *dv = getenv("DAVROS_VK_DEVICE");
+    char err[256] = "";
+    /* Native forced, so the Q5_K probe runs wherever the device can keep Q5_K (no device does by
+     * default yet); vk_q5k_native says whether this one took it. */
+    setenv("DAVROS_VK_IDOT", "1", 1);
+    setenv("DAVROS_VK_Q5K", "native", 1);
+    VkCtx *vk = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
+    unsetenv("DAVROS_VK_Q5K");
+    setenv("DAVROS_VK_IDOT", "0", 1);
+    VkModel *g = vk && vk_has_idot(vk) && vk_has_coopmat_s8(vk)
+                     ? vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 1, 512, 512,
+                                       err, sizeof(err))
+                     : NULL;
+    const int p4 = vk_model_kq_probed(g, 0), p5 = vk_model_kq_probed(g, 1);
+    if (!g || (p4 < 0 && p5 < 0)) {
+        printf("  (no prompt-shape probe on this device or model) kq probe skipped\n");
+    } else {
+        const int want4 = first_proj(M, WEIGHT_TYPE_Q4K);
+        const int want5 = vk_q5k_native(vk) ? first_proj(M, WEIGHT_TYPE_Q5K) : -1;
+        printf("  prompt-shape probe: Q4_K on %d (want %d), Q5_K on %d (want %d)\n", p4, want4,
+               p5, want5);
+        TEST_ASSERT(p4 == want4, "kq probe: Q4_K timed on the part's first Q4_K projection");
+        TEST_ASSERT(p5 == want5, "kq probe: native Q5_K timed on the first Q5_K projection");
+    }
+    vk_model_free(g);
+    if (vk) vk_close(vk);
+}
+
 static void part_q5k_forms(LoadedModel *M, ThreadPool *tp, const int *toks) {
     if (!has_q5k(M)) {
         printf("  (no Q5_K projections) Q5_K device forms skipped\n");
@@ -1627,6 +1673,7 @@ int main(void) {
                 "a part counts Q5_K projections only for a model that has them");
     part_count_check(vk, &M);
     part_q5k_forms(&M, tp, toks);
+    part_kq_probe(&M);
 
     /* 1. One row at a time, slot 0, positions 0..7: logits vs the CPU. */
     float *gl = (float *)malloc((size_t)24 * V * sizeof(float));
