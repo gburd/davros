@@ -1305,7 +1305,8 @@ static int has_q5k(const LoadedModel *M) {
 
 /* One context opened with DAVROS_VK_IDOT=idot and DAVROS_VK_Q5K=q5 (env strings), its
  * vk_q5k_native answer in *native, and the logits of one 8-row prompt step of toks into out;
- * 0 on success. */
+ * 0 on success. Also checks that the part reports that same form for its Q5_K projections
+ * (vk_model_q5k_form, row 5-165: what a server's [GPU] line says), whatever the answer. */
 static int q5k_form_run(LoadedModel *M, const int *toks, const char *idot, const char *q5,
                         int *native, VkCtx **keep, float *out) {
     const char *dv = getenv("DAVROS_VK_DEVICE");
@@ -1323,6 +1324,10 @@ static int q5k_form_run(LoadedModel *M, const int *toks, const char *idot, const
     unsigned char wt[8];
     for (int i = 0; i < 8; i++) { ps[i] = i; sl[i] = 0; wt[i] = 1; }
     if (g) rc = vk_model_forward(g, toks, ps, sl, wt, 8, out);
+    int own = -1;
+    const int n5 = vk_model_q5k_form(g, &own);
+    TEST_ASSERT(!g || (n5 > 0 && own == *native),
+                "Q5_K forms: the part reports its Q5_K projections in the form the context took");
     vk_model_free(g);
     if (keep) *keep = vk;
     else vk_close(vk);
@@ -1613,6 +1618,13 @@ int main(void) {
         TEST_SUMMARY();
     }
     printf("  device memory: %.1f MB\n", (double)vk_model_device_bytes(gm) / 1e6);
+    int own5 = -1;
+    if (vk_model_q5k_form(gm, &own5) > 0) {
+        printf("  Q5_K on the device: %s (vk_q5k_native)\n", own5 ? "own format" : "Q8_0 copy");
+        TEST_ASSERT(own5 == ref_q5k, "the part keeps Q5_K in the form the reference follows");
+    }
+    TEST_ASSERT(vk_model_q5k_form(gm, NULL) == 0 || has_q5k(&M),
+                "a part counts Q5_K projections only for a model that has them");
     part_count_check(vk, &M);
     part_q5k_forms(&M, tp, toks);
 

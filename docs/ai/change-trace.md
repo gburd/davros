@@ -89,6 +89,17 @@
   gone); its summary still counts the runs where a server died with writes pending.
 - Affected: src/kv_cache/kvstore.c, kv_disk.c, include/kv_cache/kv_disk.h, tests/test_kv_disk.c
   (`late_landing_driver`, `test_settle_over_budget`), tests/dst/kvstore.c.
+### 2026-12-08: each Vulkan part says which form holds its Q5_K weights (wip/w9-place, row 5-165)
+
+- What: vk_model_create_split counts a part's Q5_K projections (the routed experts excluded) and
+  prints "[GPU] <device>, layers a-b: N Q5_K projections as a Q8_0 copy | in their own format
+  (native Q5_K)"; vk_model_q5k_form() returns the count and the form.
+- Why: review w8-vk8-7 F3. Nothing showed or tested which form a device took: with the PCI IDs
+  read wrong, a T4 meant to keep Q5_K native would pass every test on the copy.
+- Tests: test_vk_model's q5k_form_run asserts every forced-form part reports the form its
+  context answered; the main part's form must equal the one the reference follows (ref_q5k).
+  The form inverted (plant) fails both on the T4.
+- Affected: src/gpu/vk_model.c, include/gpu/vk_model.h, tests/test_vk_model.c, CHANGELOG.
 
 ### 2026-12-08: the disk store scans its directory in name order (wip/w9-xtc, rows 2-33, 2-34)
 

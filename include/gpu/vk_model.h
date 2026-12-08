@@ -181,6 +181,11 @@ int vk_model_same_kernel_rows(const VkModel *m, int rows);
 
 /* Bytes of device memory the model holds (weights + KV + scratch). */
 size_t vk_model_device_bytes(const VkModel *m);
+/* The part's Q5_K projections (the experts' excluded): how many it uploaded, and in *own
+ * whether they stayed in their own format (vk_q5k_native at create) rather than the Q8_0
+ * copy. create prints the same ("[GPU] <device>, layers a-b: N Q5_K projections ...") when
+ * there are any. */
+int vk_model_q5k_form(const VkModel *m, int *own);
 /* After a failed step: whether m's device is lost (vk_device_lost). */
 int vk_model_device_lost(VkModel *m);
 /* Bytes the KV cache of layers [l0, l1) takes per position per slot, at the

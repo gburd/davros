@@ -323,6 +323,7 @@ struct VkModel {
      * mv_rows_q8, on matmul_q8_cm's tile; NULL: matmul_cm. */
     VkPipe *p_matmul_kq_cm[4];
     int kq_probe;                         /* Q4_K's prompt shape is the probe's to pick */
+    int q5k_n, q5k_own;                   /* Q5_K projections uploaded; kept as they are */
     uint32_t kq_epi;                      /* matmul_kq_cm's EPI: vk_kq_epi() */
     uint32_t q8mm_bm, q8mm_bn;            /* its tile: weight rows x input rows */
     VkPipe *p_attn_rows;                  /* NULL for head widths other than 64 and 128 */
@@ -1797,6 +1798,10 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         if (w->bv && w->bv[l]) y->bv = upload(m, w->bv[l], (size_t)kvd * 4);
         m->wt_mask |= 1u << y->tq | 1u << y->tk | 1u << y->tv | 1u << y->to;
         if (m->ne == 0) m->wt_mask |= 1u << y->t1 | 1u << y->t2 | 1u << y->t3;   /* experts: moe_mm, one kernel */
+        const int lt[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
+                            w->w1_type[l], w->w2_type[l], w->w3_type[l] };
+        for (int k = 0; k < (m->ne == 0 ? 7 : 4); k++) m->q5k_n += lt[k] == WEIGHT_TYPE_Q5K;
+        m->q5k_own = q5;
         if (!y->wq || !y->wk || !y->wv || !y->wo || (m->ne == 0 && (!y->w1 || !y->w2 || !y->w3)) ||
             !y->rms_att || !y->rms_ffn ||
             (qn && !y->qn) || (kn && !y->kn))
@@ -1916,6 +1921,11 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         kq_shape_probe(m, WT_Q5K, 3, "matmul_kq_cm_q5k");
     }
     kq_cs_probe(m);
+    /* Per part, as cu_model's "[GPU] <device>, layers a-b:" line (auto's probe parts too). */
+    if (m->q5k_n)
+        printf("[GPU] %s, layers %d-%d: %d Q5_K projection%s %s\n", vk_device_name(vk), l0,
+               l0 + m->n_layers - 1, m->q5k_n, m->q5k_n == 1 ? "" : "s",
+               m->q5k_own ? "in their own format (native Q5_K)" : "as a Q8_0 copy");
     if (host && host->stream_rows) *host->stream_rows = stream_setup(m);
     if (host) m->ov_rows = overlap_setup(m);
     const char *cwhy = NULL;
@@ -1925,6 +1935,10 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
 }
 
 size_t vk_model_device_bytes(const VkModel *m) { return m ? m->device_bytes : 0; }
+int vk_model_q5k_form(const VkModel *m, int *own) {
+    if (own) *own = m ? m->q5k_own : 0;
+    return m ? m->q5k_n : 0;
+}
 
 int vk_model_device_lost(VkModel *m) { return m ? vk_device_lost(m->vk) : 0; }
 
