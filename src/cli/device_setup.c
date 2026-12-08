@@ -222,7 +222,11 @@ void device_note_kv_types(ApiContext *ctx, const Config *cfg, const MoEConfig *m
                                                                   : cfg->dim / cfg->n_heads;
     for (int i = 0; i < ctx->n_parts; i++) {
         const DvBackendOps *ops = ctx->part_ops[i];
-        if (strcmp(ops->name, "cpu") == 0) {
+        /* The CPU backend's parts, in this process or in an --isolate-engine
+         * child ("cpu-isolated", which takes --kv-type from this one), keep
+         * the CPU's own KV rows (kvq_row_layout), which the GPU byte counts
+         * below do not describe. */
+        if (strcmp(ops->name, "cpu") == 0 || strcmp(ops->name, "cpu-isolated") == 0) {
             ctx->part_kv[i] = kv_strategy_kv_type() == KV_TYPE_I8   ? "i8"
                               : kv_strategy_kv_type() == KV_TYPE_I4 ? "i4"
                                                                     : "f32";

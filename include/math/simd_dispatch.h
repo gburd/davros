@@ -71,6 +71,8 @@ extern tn_kvq4_axpy_fn      tn_kvq4_axpy;
  * tn_simd_init(). */
 extern tn_kvq8_dot_fn       tn_kvq8_dot;
 extern tn_kvq8_axpy_fn      tn_kvq8_axpy;
+extern tn_kvq8g_dot_fn      tn_kvq8g_dot;
+extern tn_kvq8g_axpy_fn     tn_kvq8g_axpy;
 extern tn_vec_saxpy_fn      tn_vec_saxpy;
 
 /**

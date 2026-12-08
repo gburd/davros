@@ -46,4 +46,29 @@ void kvq8_axpy_avx2(float *out, float a, const tn_i8 *v, int n) {
     for (; i < n; i++) out[i] += a * (float)v[i];
 }
 
+#if TN_KV_I8_GROUP != 32
+#error "kvq8g AVX2 kernels assume 32-value blocks"
+#endif
+
+/* A scale per 32 values: a block's products sum in its own vector, and the
+ * block's scale folds in with one FMA on the 8-lane sum. */
+float kvq8g_dot_avx2(const float *q, const tn_i8 *k, const float *scales, int n) {
+    __m256 acc = _mm256_setzero_ps();
+    for (int g = 0; g < n / 32; g++) {
+        const float *qq = q + g * 32;
+        const tn_i8 *kk = k + g * 32;
+        __m256 b = _mm256_mul_ps(_mm256_loadu_ps(qq), widen8(kk));
+        b = _mm256_fmadd_ps(_mm256_loadu_ps(qq + 8), widen8(kk + 8), b);
+        b = _mm256_fmadd_ps(_mm256_loadu_ps(qq + 16), widen8(kk + 16), b);
+        b = _mm256_fmadd_ps(_mm256_loadu_ps(qq + 24), widen8(kk + 24), b);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(scales[g]), b, acc);
+    }
+    return hsum8(acc);
+}
+
+void kvq8g_axpy_avx2(float *out, float a, const tn_i8 *v, const float *scales, int n) {
+    for (int g = 0; g < n / 32; g++)
+        kvq8_axpy_avx2(out + g * 32, a * scales[g], v + g * 32, 32);
+}
+
 #endif /* TN_HAS_AVX2 */

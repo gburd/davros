@@ -4,6 +4,29 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-08: the CPU 8-bit KV cache keeps a scale per 32 values (wip/w9-cpuk, row 5-150)
+
+- What: kvq_row_layout gives an i8 row a scale per TN_KV_I8_GROUP (32) values where head_dim is a
+  multiple (one per row otherwise); kvq_store quantises each block on its own; kvq_dot_row and
+  kvq_axpy_row call tn_kvq8g_dot / tn_kvq8g_axpy, block kernels (AVX-512, AVX2, NEON, scalar
+  reference kvq8g_*_scalar) that sum a block's products in its own vector and fold its scale in
+  with one FMA.
+- Why: one scale a row let one outlier coarsen the whole row. Qwen2.5-0.5B Q8_0, 40 x 512
+  wikitext, KL against F32 KV: 0.0440 per row, 0.0312 per 32 (paired, chunk CI [-0.0188,
+  -0.0073]), close to the GPU's per-32 cache (0.0319).
+- Trade against the kernels on the per-row layout (K): c7i AVX-512, 8 threads, decode at 16k
+  -4.3% (every round below), equal at 4k, prompt 609 vs 568 at 4k; wixa NEON decode equal,
+  prompt -1.5%. KV bytes +5.9% at head_dim 64, +9.1% at 128: an i8 context holds that much less
+  in the same RAM.
+- Also: device_note_kv_types names an --isolate-engine CPU part ("cpu-isolated") from
+  kv_strategy_kv_type() like the in-process CPU part. It guessed i8 from the GPU's byte ratio
+  (34 B per 32), which master's per-row rows matched only by chance at head_dim 64 (68/64);
+  per-32 rows (72/64) named None (e2e_isolate_engine's /v1/config kv check).
+- Unchanged: kvstore refuses a non-F32 host cache, and 3-66's format-4 kv_type is the GPU
+  parts' DvKvType, so no disk format changes. The sizer prices the rows from kvq_row_layout
+  (head_dim 64: 68 -> 72 bytes, 128: 132 -> 144).
+- Tests: test_kv_quant test_i8_scale_per_32, test_i8_block_kernels; test_kv_cache's i8 price.
+
 ### 2026-12-08: SIMD kernels for the CPU 8-bit KV cache (wip/w9-cpuk, row 5-150)
 
 - What: tn_kvq8_dot / tn_kvq8_axpy (math/kvq4_kernels.h), picked at tn_simd_init: AVX-512

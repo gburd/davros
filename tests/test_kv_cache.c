@@ -351,6 +351,10 @@ static void test_strategy_options(void) {
   kv_strategy_set_options(&i8);
   TEST_ASSERT(kv_strategy_budget_tokens(&cfg, NULL, ram) > f32_tok, "i8 rows hold more positions");
   TEST_ASSERT_EQ(kv_strategy_budget_tokens(&cfg, &qk, ram), f32_tok, "QK-norm KV is priced at F32");
+  /* An i8 row of head_dim 128 keeps a scale per 32 values (row 5-150): 128
+   * bytes and 4 F32 scales, 144 bytes, for each of 32 layers x 8 heads x K, V. */
+  TEST_ASSERT_EQ(kv_strategy_bytes_per_token(&cfg, NULL), (tn_i64)32 * 8 * 144 * 2,
+                 "i8 rows are priced with a scale per 32 values");
   kv_strategy_set_options(NULL);
 }
 

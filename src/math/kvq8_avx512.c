@@ -36,4 +36,31 @@ void kvq8_axpy_avx512(float *out, float a, const tn_i8 *v, int n) {
     for (; i < n; i++) out[i] += a * (float)v[i];
 }
 
+#if TN_KV_I8_GROUP != 32
+#error "kvq8g AVX-512 kernels assume 32-value blocks"
+#endif
+
+/* A scale per 32 values: a block's products sum in its own vector, and the
+ * block's scale folds in with one FMA on the 16-lane sum. */
+float kvq8g_dot_avx512(const float *q, const tn_i8 *k, const float *scales, int n) {
+    __m512 acc = _mm512_setzero_ps();
+    for (int g = 0; g < n / 32; g++) {
+        const float *qq = q + g * 32;
+        const __m512 b = _mm512_fmadd_ps(_mm512_loadu_ps(qq + 16), widen16(k + g * 32 + 16),
+                                         _mm512_mul_ps(_mm512_loadu_ps(qq), widen16(k + g * 32)));
+        acc = _mm512_fmadd_ps(_mm512_set1_ps(scales[g]), b, acc);
+    }
+    return _mm512_reduce_add_ps(acc);
+}
+
+void kvq8g_axpy_avx512(float *out, float a, const tn_i8 *v, const float *scales, int n) {
+    for (int g = 0; g < n / 32; g++) {
+        float *oo = out + g * 32;
+        const __m512 as = _mm512_set1_ps(a * scales[g]);
+        _mm512_storeu_ps(oo, _mm512_fmadd_ps(as, widen16(v + g * 32), _mm512_loadu_ps(oo)));
+        _mm512_storeu_ps(oo + 16,
+                         _mm512_fmadd_ps(as, widen16(v + g * 32 + 16), _mm512_loadu_ps(oo + 16)));
+    }
+}
+
 #endif /* TN_HAS_AVX512 */

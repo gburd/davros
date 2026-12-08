@@ -52,4 +52,20 @@ void  kvq8_axpy_avx512(float *out, float a, const tn_i8 *v, int n);
 float kvq8_dot_neon(const float *q, const tn_i8 *k, int n);
 void  kvq8_axpy_neon(float *out, float a, const tn_i8 *v, int n);
 
+/* The same rows with a scale per TN_KV_I8_GROUP (32) values, scales[g] for
+ * elements 32g..32g+31 (value = code * scales[g]), n a multiple of 32: the
+ * kernels apply the scales. Scalar in kv_quant_ops.c, chosen by
+ * tn_simd_init() (tn_kvq8g_dot / tn_kvq8g_axpy). */
+typedef float (*tn_kvq8g_dot_fn)(const float *q, const tn_i8 *k, const float *scales, int n);
+typedef void (*tn_kvq8g_axpy_fn)(float *out, float a, const tn_i8 *v, const float *scales, int n);
+
+float kvq8g_dot_scalar(const float *q, const tn_i8 *k, const float *scales, int n);
+void  kvq8g_axpy_scalar(float *out, float a, const tn_i8 *v, const float *scales, int n);
+float kvq8g_dot_avx2(const float *q, const tn_i8 *k, const float *scales, int n);
+void  kvq8g_axpy_avx2(float *out, float a, const tn_i8 *v, const float *scales, int n);
+float kvq8g_dot_avx512(const float *q, const tn_i8 *k, const float *scales, int n);
+void  kvq8g_axpy_avx512(float *out, float a, const tn_i8 *v, const float *scales, int n);
+float kvq8g_dot_neon(const float *q, const tn_i8 *k, const float *scales, int n);
+void  kvq8g_axpy_neon(float *out, float a, const tn_i8 *v, const float *scales, int n);
+
 #endif /* DAVROS_KVQ4_KERNELS_H */

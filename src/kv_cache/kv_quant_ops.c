@@ -108,11 +108,36 @@ void kvq4_axpy_scalar(float *out, float a, const uint8_t *v, const float *scales
     }
 }
 
+/* The scalar int8 block kernels (math/kvq4_kernels.h): a block's products
+ * sum in 16 lanes, as kvq_dot's do, and its scale folds in per lane. */
+float kvq8g_dot_scalar(const float *q, const tn_i8 *k, const float *scales, int n) {
+    float acc[16] = {0};
+    for (int g = 0; g < n; g += TN_KV_I8_GROUP) {
+        float b[16] = {0};
+        for (int i = g; i < g + TN_KV_I8_GROUP; i += 16)
+            for (int j = 0; j < 16; j++) b[j] += q[i + j] * (float)k[i + j];
+        const float s = scales[g / TN_KV_I8_GROUP];
+        for (int j = 0; j < 16; j++) acc[j] += s * b[j];
+    }
+    float t = 0.0f;
+    for (int j = 0; j < 16; j++) t += acc[j];
+    return t;
+}
+
+void kvq8g_axpy_scalar(float *out, float a, const tn_i8 *v, const float *scales, int n) {
+    for (int g = 0; g < n; g += TN_KV_I8_GROUP)
+        kvq_axpy(out + g, a * scales[g / TN_KV_I8_GROUP], v + g, TN_KV_I8_GROUP);
+}
+
 /* ── type dispatch ───────────────────────────────────────────────────────── */
 
 int kvq_row_layout(KVCacheType t, int n, int *bytes, int *scales) {
     if (n <= 0) return -1;
-    if (t == KV_TYPE_I8) { *bytes = n; *scales = 1; return 0; }
+    if (t == KV_TYPE_I8) {
+        *bytes = n;
+        *scales = n % TN_KV_I8_GROUP == 0 ? n / TN_KV_I8_GROUP : 1;
+        return 0;
+    }
     if (t == KV_TYPE_I4 && n % TN_KV_I4_GROUP == 0) {
         *bytes = n / 2;
         *scales = 2 * (n / TN_KV_I4_GROUP);     /* (scale, min) per group */
@@ -123,16 +148,21 @@ int kvq_row_layout(KVCacheType t, int n, int *bytes, int *scales) {
 
 void kvq_store(KVCacheType t, tn_i8 *dst, float *scales, const float *src, int n) {
     if (t == KV_TYPE_I4) kvq4_store((uint8_t *)dst, scales, src, n);
+    else if (n % TN_KV_I8_GROUP == 0)
+        for (int g = 0; g < n; g += TN_KV_I8_GROUP)
+            kvq_store_row(dst + g, &scales[g / TN_KV_I8_GROUP], src + g, TN_KV_I8_GROUP);
     else kvq_store_row(dst, scales, src, n);
 }
 
 float kvq_dot_row(KVCacheType t, const float *q, const tn_i8 *k, const float *scales, int n) {
     /* tn_kvq4_*: AVX2/AVX-512 kernels picked by tn_simd_init(), scalar until then. */
     if (t == KV_TYPE_I4) return tn_kvq4_dot(q, (const uint8_t *)k, scales, n);
+    if (n % TN_KV_I8_GROUP == 0) return tn_kvq8g_dot(q, k, scales, n);
     return tn_kvq8_dot(q, k, n) * scales[0];
 }
 
 void kvq_axpy_row(KVCacheType t, float *out, float a, const tn_i8 *v, const float *scales, int n) {
     if (t == KV_TYPE_I4) tn_kvq4_axpy(out, a, (const uint8_t *)v, scales, n);
+    else if (n % TN_KV_I8_GROUP == 0) tn_kvq8g_axpy(out, a, v, scales, n);
     else tn_kvq8_axpy(out, a * scales[0], v, n);
 }

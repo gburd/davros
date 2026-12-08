@@ -205,6 +205,90 @@ static void test_i8_simd_kernels(void) {
     check_kvq8_kernels("dispatched", tn_kvq8_dot, tn_kvq8_axpy);
 }
 
+/* i8 keeps a scale per 32 elements where the row is a multiple of 32 (row
+ * 5-150: one scale a head row let one outlier coarsen the whole row; on
+ * Qwen2.5-0.5B Q8_0 over 40 wikitext chunks the mean KL against F32 KV was
+ * 0.044 that way, 0.031 per 32). A 64-wide row whose first block holds a
+ * 100 and whose second holds values below 0.5 reads the second block back
+ * within half its own step. */
+static void test_i8_scale_per_32(void) {
+    enum { N = 64 };
+    int b = 0, sc = 0;
+    TEST_ASSERT(kvq_row_layout(KV_TYPE_I8, N, &b, &sc) == 0 && b == N && sc == 2,
+                "i8 rows of 64: 64 bytes and a scale per 32");
+    TEST_ASSERT(kvq_row_layout(KV_TYPE_I8, 48, &b, &sc) == 0 && sc == 1,
+                "i8 rows of 48: one scale");
+    float src[N], deq[N] = {0}, scales[2];
+    tn_i8 q[N];
+    for (int i = 0; i < N; i++) src[i] = i < 32 ? 0.5f * (float)(i % 5) : 0.013f * (float)(i - 40);
+    src[3] = 100.0f;
+    kvq_store(KV_TYPE_I8, q, scales, src, N);
+    kvq_axpy_row(KV_TYPE_I8, deq, 1.0f, q, scales, N);
+    float err = 0.0f;
+    for (int i = 32; i < N; i++) err = fmaxf(err, fabsf(deq[i] - src[i]));
+    TEST_ASSERT(scales[1] < 0.01f && err <= 0.5f * scales[1] + 1e-6f,
+                "the small block keeps its own step beside an outlier");
+    float qv[N], ref = 0.0f;
+    for (int i = 0; i < N; i++) {
+        qv[i] = 0.1f * (float)((i * 7) % 11) - 0.5f;
+        ref += qv[i] * deq[i];
+    }
+    TEST_ASSERT(fabsf(kvq_dot_row(KV_TYPE_I8, qv, q, scales, N) - ref) < 1e-3f,
+                "dot = q . dequantised row");
+}
+
+/* Compares one SIMD int8 block-kernel pair with the scalar reference on
+ * random rows of several sizes (values up to +-50, a block's scale each). */
+static void check_kvq8g_kernels(const char *name, tn_kvq8g_dot_fn dot, tn_kvq8g_axpy_fn axpy) {
+    enum { MAXN = 256 };
+    static const int sizes[] = { 32, 64, 128, 256 };
+    unsigned long long r; rng_seed(&r, 79);
+    int ok_dot = 1, ok_axpy = 1;
+    for (int si = 0; si < 4; si++) {
+        int n = sizes[si];
+        float src[MAXN], q[MAXN], scales[MAXN / TN_KV_I8_GROUP];
+        tn_i8 codes[MAXN];
+        for (int rep = 0; rep < 20; rep++) {
+            float amp = rep < 10 ? 1.0f : 50.0f;
+            for (int i = 0; i < n; i++) {
+                src[i] = (rng_float(&r) - 0.3f) * amp;
+                q[i] = rng_float(&r) - 0.5f;
+            }
+            kvq_store(KV_TYPE_I8, codes, scales, src, n);
+            float ref = kvq8g_dot_scalar(q, codes, scales, n);
+            float got = dot(q, codes, scales, n);
+            if (fabsf(ref - got) > 1e-5f * (float)n * amp + 1e-5f) ok_dot = 0;
+            float o_ref[MAXN], o_got[MAXN];
+            for (int i = 0; i < n; i++) o_ref[i] = o_got[i] = q[i];
+            kvq8g_axpy_scalar(o_ref, 0.37f, codes, scales, n);
+            axpy(o_got, 0.37f, codes, scales, n);
+            for (int i = 0; i < n; i++)
+                if (fabsf(o_ref[i] - o_got[i]) > 1e-5f * amp + 1e-6f) ok_axpy = 0;
+        }
+    }
+    char m1[96], m2[96];
+    snprintf(m1, sizeof(m1), "%s int8 block dot matches scalar", name);
+    snprintf(m2, sizeof(m2), "%s int8 block axpy matches scalar", name);
+    TEST_ASSERT(ok_dot, m1);
+    TEST_ASSERT(ok_axpy, m2);
+}
+
+static void test_i8_block_kernels(void) {
+    const TnCpuFeatures *cpu = tn_cpu_features_detect();
+#if TN_HAS_AVX2
+    if (cpu->avx2) check_kvq8g_kernels("AVX2", kvq8g_dot_avx2, kvq8g_axpy_avx2);
+#endif
+#if TN_HAS_AVX512
+    if (cpu->avx512f) check_kvq8g_kernels("AVX-512", kvq8g_dot_avx512, kvq8g_axpy_avx512);
+#endif
+#if TN_HAS_NEON
+    if (cpu->neon) check_kvq8g_kernels("NEON", kvq8g_dot_neon, kvq8g_axpy_neon);
+#endif
+    (void)cpu;
+    tn_simd_init();
+    check_kvq8g_kernels("dispatched", tn_kvq8g_dot, tn_kvq8g_axpy);
+}
+
 int main(void) {
     printf("=== KV int8 / int4 (plan 8.5) Tests ===\n");
     RUN_TEST(test_store_roundtrip_error);
@@ -213,5 +297,7 @@ int main(void) {
     RUN_TEST(test_i4_layout_and_roundtrip);
     RUN_TEST(test_i4_simd_kernels);
     RUN_TEST(test_i8_simd_kernels);
+    RUN_TEST(test_i8_scale_per_32);
+    RUN_TEST(test_i8_block_kernels);
     TEST_SUMMARY();
 }

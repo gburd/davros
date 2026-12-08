@@ -52,4 +52,37 @@ void kvq8_axpy_neon(float *out, float a, const tn_i8 *v, int n) {
     for (; i < n; i++) out[i] += a * (float)v[i];
 }
 
+#if TN_KV_I8_GROUP != 32
+#error "kvq8g NEON kernels assume 32-value blocks"
+#endif
+
+/* A scale per 32 values: a block's products sum in two vectors, and the
+ * block's scale folds in with one FMA a vector. */
+float kvq8g_dot_neon(const float *q, const tn_i8 *k, const float *scales, int n) {
+    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+    for (int g = 0; g < n / 32; g++) {
+        const float *qq = q + g * 32;
+        float32x4_t c[4], d[4];
+        widen16(k + g * 32, c);
+        widen16(k + g * 32 + 16, d);
+        float32x4_t b0 = vmulq_f32(vld1q_f32(qq), c[0]);
+        float32x4_t b1 = vmulq_f32(vld1q_f32(qq + 4), c[1]);
+        b0 = vfmaq_f32(b0, vld1q_f32(qq + 8), c[2]);
+        b1 = vfmaq_f32(b1, vld1q_f32(qq + 12), c[3]);
+        b0 = vfmaq_f32(b0, vld1q_f32(qq + 16), d[0]);
+        b1 = vfmaq_f32(b1, vld1q_f32(qq + 20), d[1]);
+        b0 = vfmaq_f32(b0, vld1q_f32(qq + 24), d[2]);
+        b1 = vfmaq_f32(b1, vld1q_f32(qq + 28), d[3]);
+        const float32x4_t s = vdupq_n_f32(scales[g]);
+        acc0 = vfmaq_f32(acc0, s, b0);
+        acc1 = vfmaq_f32(acc1, s, b1);
+    }
+    return vaddvq_f32(vaddq_f32(acc0, acc1));
+}
+
+void kvq8g_axpy_neon(float *out, float a, const tn_i8 *v, const float *scales, int n) {
+    for (int g = 0; g < n / 32; g++)
+        kvq8_axpy_neon(out + g * 32, a * scales[g], v + g * 32, 32);
+}
+
 #endif /* TN_HAS_NEON */

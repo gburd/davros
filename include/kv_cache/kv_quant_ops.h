@@ -4,7 +4,9 @@
 /*
  * kv_quant_ops.h — plan item 8.5: quantized KV-cache row operations used by
  * the attention read/write paths when the KV cache is stored quantized.
- *   --kv-type i8: one absmax scale per (layer, kv_head, position) row.
+ *   --kv-type i8: an absmax scale per TN_KV_I8_GROUP values of a (layer,
+ *     kv_head, position) row (row 5-150; one per row when head_dim is not a
+ *     multiple of the group).
  *   --kv-type i4 (2026-10-19): Q4_1-style groups of TN_KV_I4_GROUP values,
  *     codes 0..15 with a (scale, min) pair per group;
  *     byte j holds element j (low nibble) and j+16 (high nibble), as ggml. Loops are written to auto-vectorise (int8 -> float
@@ -20,6 +22,7 @@ typedef enum {
 } KVCacheType;
 
 #define TN_KV_I4_GROUP 32   /* values per int4 scale (head_dim must be a multiple) */
+#define TN_KV_I8_GROUP 32   /* values per int8 scale where head_dim is a multiple */
 
 /* "f32" | "i8" | "i4" -> type, -1 otherwise. */
 int         kv_type_parse(const char *s);
