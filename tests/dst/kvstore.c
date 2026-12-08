@@ -49,8 +49,9 @@
  *      pending write, row 3-71);
  *   S6 the published index matches the directory: at quiescence the
  *      server's entries and bytes are the files there.
- *   S5 and S6 are not checked in a run where a server died with writes
- *   pending (g_orphaned below); the summary counts those runs.
+ *   S5 and S6 hold also in a run where a server died with writes pending,
+ *   whose writes land after it (the writer asks the next server to settle,
+ *   row 3-81); the summary counts those runs.
  *
  * Planted bugs 16-21 (-DDAVROS_DST_INJECT_BUG=n, in kvstore.c and
  * kv_disk.c): 16 a 'D' from any sender is taken, 17 the writer's DOWN
@@ -269,12 +270,9 @@ static void on_write(const char *name, void *user) {
  * corrupt reads seldom land on a payload read. S3 then requires that no
  * lookup returns it. */
 /* Server deaths with writes pending: each such write lands, if it does,
- * after its server is gone and after the next one's scan, so no
- * kv_disk_put_finish evicts for it or rescans (the writer's 'D' goes to
- * the dead pid): the directory can stay over the budget and hold a file
- * the index lacks until the store's next write. S5 and S6 are not
- * checked in such a run (row 3-81); DST_KV_STRICT=1 checks them anyway.
- * g_forged counts the chaos proc's forged 'D' casts. */
+ * after its server is gone, and no kv_disk_put_finish rescans for it; the
+ * writer asks the next server to settle instead (row 3-81), and S5 and S6
+ * must hold. g_forged counts the chaos proc's forged 'D' casts. */
 static int g_orphaned, g_forged;
 static int g_damaged;
 static uint64_t dir_walk(int *n, int rm);
@@ -338,10 +336,9 @@ static int mailbox_empty(xtc_pid_t p) {
  * lookup runs on the server between messages, where its index is whole
  * (not mid-rescan, which parks in file I/O): the directory's files must
  * fit the budget, less the checkpoints a pending write replaces when it
- * lands, which stay readable until then (kv_disk.h, prepare). Not after
- * a server death with writes pending (row 3-81: see g_orphaned). */
+ * lands, which stay readable until then (kv_disk.h, prepare). */
 static void check_s5_pending(void) {
-    if (g_s5[0] || g_ks.n_pending == 0 || (g_orphaned && !getenv("DST_KV_STRICT"))) return;
+    if (g_s5[0] || g_ks.n_pending == 0) return;
     int n = 0;
     const uint64_t bytes = dir_walk(&n, 0);
     KvDiskStats ds;
@@ -684,15 +681,13 @@ static int check(RunResult *res, int quiesced, int n_files, uint64_t dir_bytes) 
                  g_q_pending, g_kills_hit, g_kills_in_write);
         return 0;
     }
-    /* S5 at quiescence (while writes are pending: on_synced). Not after a
-     * server death with writes pending (g_orphaned, row 3-81). */
-    const int skip = g_orphaned && !getenv("DST_KV_STRICT");
-    if (dir_bytes > g_budget && !skip) {
+    /* S5 at quiescence (while writes are pending: check_s5_pending). */
+    if (dir_bytes > g_budget) {
         snprintf(w, cap, "S5: the directory holds %llu bytes over a budget of %llu (%d files)",
                  (unsigned long long)dir_bytes, (unsigned long long)g_budget, n_files);
         return 0;
     }
-    if (!g_drain && !skip && (g_q_entries != n_files || (uint64_t)g_q_bytes != dir_bytes)) {
+    if (!g_drain && (g_q_entries != n_files || (uint64_t)g_q_bytes != dir_bytes)) {
         snprintf(w, cap, "S6: the index says %d entries, %lld bytes; the directory has %d, %llu",
                  g_q_entries, g_q_bytes, n_files, (unsigned long long)dir_bytes);
         return 0;
@@ -876,8 +871,8 @@ int main(int argc, char **argv) {
     printf("  runs: %d drained, %d with I/O faults, %d with torn/corrupt I/O, %d tight budget, "
            "%d small in-flight cap\n", g_t_drain, g_t_faults, g_t_corrupt_runs, g_t_tight,
            g_t_small_cap);
-    printf("  runs with S5 and S6 unchecked (a server died with writes pending, row 3-81; "
-           "DST_KV_STRICT=1 checks them): %d\n", g_t_orphaned);
+    printf("  runs where a server died with writes pending (they land after it, row 3-81): "
+           "%d\n", g_t_orphaned);
     printf("  forged 'D' casts (not from the writer, naming a pending write): %d\n", g_t_forged);
     printf("  payloads damaged on disk before their rename: %d\n", g_t_damaged);
     printf("  runs with an F16 store (format 4, a device part's): %d\n", g_t_f16);

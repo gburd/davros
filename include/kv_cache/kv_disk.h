@@ -158,6 +158,12 @@ int  kv_disk_put_prepare(KvDisk *d, const KvDiskCkpt *c, int64_t now_s, KvDiskWr
 int  kv_disk_write(const KvDiskWrite *w, const KvDiskCkpt *c, int64_t now_s);
 void kv_disk_put_finish(KvDisk *d, const KvDiskWrite *w, const KvDiskCkpt *c, int ok,
                         int64_t now_s);
+/* Evicts the oldest, least hit checkpoints until the directory fits the
+ * budget, as kv_disk_put_finish does after a write; rescan first when
+ * rescan is nonzero (a file may have landed with no put_finish: a write
+ * whose store's server died while it was pending, row 3-81), else on the
+ * index as it stands (kv_disk_open's own scan). */
+void kv_disk_settle(KvDisk *d, int rescan, int64_t now_s);
 
 /* The checkpoint written under kv_key sharing the longest token prefix
  * with tokens[0..n), at most max positions of it: returns the match (0:

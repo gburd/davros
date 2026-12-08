@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-08: a write that lands after its server died settles the directory (wip/w9-xtc2, row 3-81)
+
+- What: when the writer's 'D' finds its server dead (`XTC_E_INVAL`), it casts the server now
+  registered a one-byte 'S'; the server's `on_cast` answers with `kv_disk_settle(d, 1, now)`: a
+  rescan and an eviction to the budget (put_finish's loop, now `evict_to_budget`). Every `on_init`
+  settles once on `kv_disk_open`'s own scan (`kv_disk_settle(d, 0, now)`: no second scan), so a
+  write that landed before the next server registered, or a directory over a lowered
+  `--kv-disk-mb`, is evicted to the budget at startup, oldest and least hit first, never below it.
+- Why: such a write's 'D' went to the dead pid, and no put_finish rescanned: the directory stayed
+  over the budget, holding a file the index lacked, until the next write (the store DST's strict
+  seeds 0xca4d61d2d20e732a and 0x6311d7c3c19ada6b). Not chosen: re-addressing the 'D' (the new
+  server never issued its seq) or a settle in the writer (it holds no index, 3-68).
+- Two processes on one directory: the settle removes only the index's checkpoints, never a temp
+  file (another store's write in flight counts as temp bytes), the same victims put_finish's loop
+  already takes; no new hazard.
+- The store DST checks S5 and S6 in every run (the orphaned-write skip and `DST_KV_STRICT` are
+  gone); its summary still counts the runs where a server died with writes pending.
+- Affected: src/kv_cache/kvstore.c, kv_disk.c, include/kv_cache/kv_disk.h, tests/test_kv_disk.c
+  (`late_landing_driver`, `test_settle_over_budget`), tests/dst/kvstore.c.
+
 ### 2026-12-08: the disk store scans its directory in name order (wip/w9-xtc, rows 2-33, 2-34)
 
 - What: kv_disk.c's `refresh` collects the directory's names (`dir_names`), sorts them, and reads

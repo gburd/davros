@@ -818,6 +818,34 @@ static void test_each_and_generation(void) {
     clear_dir();
 }
 
+/* A store opened on a directory over its budget (row 3-81): kv_disk_settle
+ * on the open's own scan evicts the oldest, least hit checkpoints only
+ * until the directory fits, never below: four files, a budget of two and
+ * a half, two left, the two written last. */
+static void test_settle_over_budget(void) {
+    KvDiskModel m = model(10);
+    const size_t one = 64 * kv_disk_bytes_per_pos(&m) + 512;
+    KvDisk *d = NULL;
+    clear_dir();
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 8 * one, &m) == 0, "open with room for 8");
+    fill(7, 64);
+    for (int i = 0; i < 4; i++) (void)put(d, &m, 1000 * (i + 1), 64, 100 + i);
+    kv_disk_close(d);
+    TEST_ASSERT_EQ(files(), 4, "four checkpoints");
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 5 * one / 2, &m) == 0, "reopened with room for 2.5");
+    TEST_ASSERT_EQ(files(), 4, "the open itself evicts nothing");
+    kv_disk_settle(d, 0, 200);
+    TEST_ASSERT_EQ(files(), 2, "settling evicts down to the budget, not below");
+    int id;
+    TEST_ASSERT(kv_disk_match_tokens(d, 0, (int[]){ 3000 }, 1, MAXSEQ, &id) == 1 &&
+                kv_disk_match_tokens(d, 0, (int[]){ 4000 }, 1, MAXSEQ, &id) == 1,
+                "the two written last stay");
+    kv_disk_settle(d, 1, 200);
+    TEST_ASSERT_EQ(files(), 2, "within the budget, a settle evicts nothing");
+    kv_disk_close(d);
+    clear_dir();
+}
+
 /* The index scans a directory's checkpoints in file-name order, whatever
  * order the directory lists them in (ZFS's changes from one listing to the
  * next), so every choice made over it is a function of the files alone.
@@ -914,8 +942,9 @@ static void *lookup_stopper(void *arg) {
 /* Runs the store's server and writer as the app's children 0 and 1 (as
  * the server and the CLI do) beside a driver proc, under a 300 ms a write
  * disk, until the driver sets g_ldone and the app drains. */
+static int g_lkeep;   /* run_store_app keeps the directory's files (an over-budget start) */
 static void run_store_app(xtc_proc_fn driver) {
-    clear_dir();
+    if (!g_lkeep) clear_dir();
     atomic_store(&g_ldone, 0);
     KvDiskModel m = model(13);
     kvstore_init(&g_ls, g_dir, g_lbudget ? g_lbudget : 1 << 20, &m, 1);
@@ -1447,6 +1476,35 @@ static void restart_pending_driver(void *arg) {
     atomic_store(&g_ldone, 1);
 }
 
+/* A write that lands after its server died (row 3-81): with room for two
+ * files, X and Y are on disk and Z, which evicts one of them, is in its
+ * slow write when the server is killed. The next server scans X or Y and
+ * Z's temp file (counted as another store's); Z then lands, its 'D' finds
+ * its server gone, and the writer asks the new server to settle, which
+ * evicts the old file: the directory ends within the budget and the new
+ * server's index lists what is on disk. */
+static void late_landing_driver(void *arg) {
+    (void)arg;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    fill(12, 64);
+    RunState s = state(g_k, g_v);
+    int x[64], y[64], z[64];
+    for (int i = 0; i < 64; i++) { x[i] = 9100 + i; y[i] = 9200 + i; z[i] = 9300 + i; }
+    TEST_ASSERT_EQ(kvstore_put_state(&g_ls, key0, &s, x, 64, KV_DISK_COLD), 0, "put X");
+    wait_puts(1);
+    TEST_ASSERT_EQ(kvstore_put_state(&g_ls, key0, &s, y, 64, KV_DISK_COLD), 0, "put Y");
+    wait_puts(2);
+    TEST_ASSERT_EQ(kvstore_put_state(&g_ls, key0, &s, z, 64, KV_DISK_COLD), 0, "put Z");
+    (void)xtc_proc_sleep(100LL * 1000000LL);   /* the writer is in Z's 300 ms write */
+    TEST_ASSERT_EQ(g_ls.n_pending, 1, "Z is pending");
+    restart_server();
+    (void)xtc_proc_sleep(500LL * 1000000LL);   /* Z lands, its 'D' finds the server gone */
+    TEST_ASSERT_EQ(files(), 2, "the late write's settle leaves two files");
+    TEST_ASSERT(dir_bytes() <= (long long)g_ls.budget, "within the budget");
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.entries), 2, "and the new server's index lists both");
+    atomic_store(&g_ldone, 1);
+}
+
 /* As above, and the writer is killed in that write too: the kill waits
  * for the write and its 'D' (masked), and the writer frees the dead
  * server's write before it unwinds (LeakSanitizer reports it otherwise). */
@@ -1509,6 +1567,39 @@ static void restart_ask_driver(void *arg) {
     atomic_store(&g_ldone, 1);
 }
 
+/* A server started on a directory over its budget (row 3-81): its init
+ * evicts to the budget on the scan it opened with, before any put: four
+ * checkpoints left by a store with room for eight, a server with room for
+ * two and a half, two left once it is up. */
+static void over_budget_start_driver(void *arg) {
+    (void)arg;
+    /* The server's init may run after this proc's first step: wait for it
+     * to publish its index (a few ms). */
+    for (int i = 0; i < 200 && atomic_load(&g_ls.entries) == 0; i++)
+        (void)xtc_proc_sleep(10LL * 1000000LL);
+    TEST_ASSERT_EQ(files(), 2, "the server's start evicted down to its budget");
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.entries), 2, "and its index lists the two");
+    TEST_ASSERT(dir_bytes() <= (long long)g_ls.budget, "within the budget");
+    atomic_store(&g_ldone, 1);
+}
+
+static void test_over_budget_start(void) {
+    KvDiskModel m = model(13);   /* run_store_app's */
+    const size_t one = 64 * kv_disk_bytes_per_pos(&m) + 512;
+    KvDisk *d = NULL;
+    clear_dir();
+    TEST_ASSERT(kv_disk_open(&d, g_dir, 8 * one, &m) == 0, "a store with room for 8");
+    fill(7, 64);
+    for (int i = 0; i < 4; i++) (void)put(d, &m, 1000 * (i + 1), 64, 100 + i);
+    kv_disk_close(d);
+    TEST_ASSERT_EQ(files(), 4, "four checkpoints");
+    g_lbudget = 5 * one / 2;
+    g_lkeep = 1;
+    run_store_app(over_budget_start_driver);
+    g_lkeep = 0;
+    g_lbudget = 0;
+}
+
 static void test_writer_protocol(void) {
     run_store_app(extend_driver);
     run_store_app(stray_done_driver);
@@ -1539,6 +1630,9 @@ static void test_writer_protocol(void) {
     g_lbudget = 0;
     run_store_app(restart_open_put_driver);
     run_store_app(restart_pending_driver);
+    g_lbudget = 2 * (64 * kv_disk_bytes_per_pos(&m) + 512);
+    run_store_app(late_landing_driver);
+    g_lbudget = 0;
     run_store_app(restart_pending_kill_driver);
     run_store_app(restart_ask_driver);
 }
@@ -1682,6 +1776,8 @@ int main(void) {
     test_dir_synced();
     test_each_and_generation();
     test_index_order();
+    test_settle_over_budget();
+    test_over_budget_start();
     test_lookup_behind_writes();
     test_writer_killed();
     test_writer_protocol();

@@ -731,6 +731,18 @@ int kv_disk_put_prepare(KvDisk *d, const KvDiskCkpt *c, int64_t now_s, KvDiskWri
     return 0;
 }
 
+/* Evicts until the directory fits the budget: the index's checkpoints
+ * only (another store's temp files count but are never removed), never
+ * the file named keep (NULL: none) nor one a pending write replaces. */
+static void evict_to_budget(KvDisk *d, const char *keep, int64_t now_s) {
+    while (total_bytes(d) > d->budget && !DAVROS_DST_BUG(DST_BUG_OVER_BUDGET)) {
+        int v = eviction_victim(d, now_s, keep, NULL);
+        if (v < 0) break;
+        remove_at(d, v);
+        d->st.evictions++;
+    }
+}
+
 void kv_disk_put_finish(KvDisk *d, const KvDiskWrite *w, const KvDiskCkpt *c, int ok,
                         int64_t now_s) {
     if (!d) return;
@@ -752,12 +764,16 @@ void kv_disk_put_finish(KvDisk *d, const KvDiskWrite *w, const KvDiskCkpt *c, in
         if (strcmp(d->e[i].name, w->name) != 0 && extends_entry(d, &d->e[i], c)) remove_at(d, i);
         else i++;
     }
-    while (total_bytes(d) > d->budget && !DAVROS_DST_BUG(DST_BUG_OVER_BUDGET)) {
-        int v = eviction_victim(d, now_s, ok ? w->name : NULL, NULL);
-        if (v < 0) break;
-        remove_at(d, v);
-        d->st.evictions++;
+    evict_to_budget(d, ok ? w->name : NULL, now_s);
+}
+
+void kv_disk_settle(KvDisk *d, int rescan, int64_t now_s) {
+    if (!d) return;
+    if (rescan) {
+        d->dir_mtime = -1;
+        if (refresh(d) != 0) return;
     }
+    evict_to_budget(d, NULL, now_s);
 }
 
 int kv_disk_put(KvDisk *d, const KvDiskCkpt *c, int64_t now_s) {

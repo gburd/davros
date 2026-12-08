@@ -36,6 +36,8 @@
  *       prefix held, which the caller's next write is judged against)
  *   'C' call: KvLoadReq, reply the longest prefix held (an int); the
  *       shutdown pass's puts ask it first
+ *   'S' cast (one byte, from the writer): rescan and evict to the budget,
+ *       for a dead predecessor's write that landed with no put_finish
  * Pointers travel in the messages: client and server share the process,
  * and every call waits for its reply (no timeout), so what a request
  * points at outlives its handling. */
@@ -275,6 +277,10 @@ static int on_init(void *state) {
         DLOG_ERROR("[kv-disk] cannot use {}: KV checkpoints are off", k->dir);
         k->disk = NULL;
     }
+    /* A directory over the budget (one lowered since, or a dead
+     * predecessor's write that landed late) is evicted to it now, on the
+     * scan kv_disk_open has just made, not at the next put. */
+    if (k->disk) kv_disk_settle(k->disk, 0, now_s());
     if (k->disk) publish(k);
     events_publish(k);
     return XTC_OK;   /* a server without a directory answers every call with a miss */
@@ -349,8 +355,11 @@ static int pending_held(const KvStore *k, uint64_t kv_key, const int *tokens, in
  * comes (row 3-73). Any other failure to tell the server ends the writer,
  * whose DOWN makes the server drop what it handed over, and the
  * supervisor restarts it. A dead server's write is freed while still
- * masked: a kill that came during the write unwinds at the leave. */
-static void write_one(const KvWriteMsg *w) {
+ * masked: a kill that came during the write unwinds at the leave. Its
+ * file may have landed, and no put_finish will rescan for it: the server
+ * now registered (a successor, if one is up) is asked to settle (an 'S'),
+ * and one not up yet settles at its init (row 3-81). */
+static void write_one(const KvStore *k, const KvWriteMsg *w) {
     (void)xtc_mask_enter();
     XTC_INJECTION_POINT("davros.kvstore.write");   /* tests: a slow disk */
     KvDoneMsg d = { 'D', w->p->seq, kv_disk_write(&w->p->w, w->p->c, now_s()) == 0, xtc_self() };
@@ -362,6 +371,10 @@ static void write_one(const KvWriteMsg *w) {
     if (rc == XTC_E_INVAL) {   /* the server is dead */
         ckpt_free(w->p->c);
         free(w->p);
+        xtc_pid_t srv;
+        static const char settle = 'S';
+        if (k->reg && xtc_reg_get(k->reg, "kvstore", &srv) == XTC_OK)
+            (void)xtc_svr_cast(srv, &settle, 1);
     }
     (void)xtc_mask_leave();
     if (rc != XTC_OK && rc != XTC_E_INVAL) (void)xtc_exit_self(rc);
@@ -401,7 +414,7 @@ void kvstore_writer_main(void *arg) {
             KvWriteMsg w;
             memcpy(&w, msg, sizeof(w));
             xtc_free(msg);
-            write_one(&w);
+            write_one(k, &w);
             continue;
         }
         const int drain = xtc_app_is_shutdown_msg(msg, sz);
@@ -533,6 +546,8 @@ static int on_cast(void *state, const void *msg, size_t sz) {
     (void)xtc_mask_enter();
     if (sz == 1 && kind == 'Z') {   /* on_info: the drain ends once the writes do */
         k->stopping = 1;
+    } else if (sz == 1 && kind == 'S') {   /* a dead predecessor's write landed */
+        if (k->disk) kv_disk_settle(k->disk, 1, now_s());
     } else if (sz == sizeof(KvPutMsg) && kind == 'P') {
         KvPutMsg m;
         memcpy(&m, msg, sizeof(m));
