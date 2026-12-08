@@ -23,8 +23,9 @@
  *      them): the bits of the one-part model;
  *   7. the step's completion goes to the host as a bounded wait
  *      (DvHost.wait_offload), which the host runs off the device thread;
- *   8. Q8_0 on 8-bit activations (the default for GEMV steps): no
- *      further from the F32 reference than the CPU's own 8-bit path;
+ *   8. Q8_0, Q4_K and Q6_K on 8-bit activations (the default for GEMV
+ *      steps): no further from the F32 reference than the CPU's own 8-bit
+ *      paths;
  *   9. batch invariance as far as cu_model_same_kernel_rows says (16
  *      rows on the Q8_0 path, 7 where cuBLAS takes 8): a row's logits
  *      in S-row steps have the bits of its logits in 1-row steps, and
@@ -293,6 +294,40 @@ static const float *cpu_step(LoadedModel *M, ThreadPool *tp, int tok, int pos) {
     const float *l = transformer_forward(tok, pos, &M->config, cpu_weights(M), M->state, &M->moe_config, tp);
     cpu_kv_to_f16(M->state, &M->config, pos);
     return l;
+}
+
+/* cpu_weights' set with the Q4_K and Q6_K projections kept as the model's
+ * own, which the CPU runs as integer dots on 8-bit activations in blocks of
+ * 256 (the GPU's cu_quant_q8k codes): part 8's 8-bit arm. */
+static const TransformerWeights *cpu_weights_q8(LoadedModel *M) {
+    static TransformerWeights R8;
+    static int built;
+    const TransformerWeights *w = &M->weights, *r = cpu_weights(M);
+    if (r == w || built) return r == w ? w : &R8;
+    built = 1;
+    R8 = *r;
+    const int L = M->config.n_layers;
+    tn_i8 **const ws[7] = { w->wq, w->wk, w->wv, w->wo, w->w1, w->w2, w->w3 };
+    int *const wt[7] = { w->wq_type, w->wk_type, w->wv_type, w->wo_type, w->w1_type, w->w2_type,
+                         w->w3_type };
+    tn_i8 ***fs[7] = { &R8.wq, &R8.wk, &R8.wv, &R8.wo, &R8.w1, &R8.w2, &R8.w3 };
+    int **ts[7] = { &R8.wq_type, &R8.wk_type, &R8.wv_type, &R8.wo_type, &R8.w1_type, &R8.w2_type,
+                    &R8.w3_type };
+    for (int i = 0; i < 7; i++) {
+        tn_i8 **f = (tn_i8 **)malloc((size_t)L * sizeof(tn_i8 *));
+        int *t = (int *)malloc((size_t)L * sizeof(int));
+        TEST_ASSERT(f && t, "the 8-bit CPU reference weights");
+        if (!f || !t) { free(f); free(t); continue; }
+        for (int l = 0; l < L; l++) {
+            const int kq = wt[i][l] == WEIGHT_TYPE_Q4K || wt[i][l] == WEIGHT_TYPE_Q4K_X8 ||
+                           wt[i][l] == WEIGHT_TYPE_Q6K;
+            f[l] = kq ? ws[i][l] : (*fs[i])[l];
+            t[l] = kq ? wt[i][l] : (*ts[i])[l];
+        }
+        *fs[i] = f;
+        *ts[i] = t;
+    }
+    return &R8;
 }
 
 /* Whether the device has room for another copy of gm's weights (parts 6,
@@ -779,7 +814,7 @@ static double kl_div(const float *p, const float *q, int n) {
     return s;
 }
 
-/* Part 8: Q8_0 on 8-bit activations, as test_vk_model part 7. Rounding
+/* Part 8: 8-bit activations, as test_vk_model part 7. Rounding
  * activations to 8 bits moves logits by a few percent, and the rounding
  * of one element flips with the last bit of its input, so the GPU and the
  * CPU's 8-bit path drift apart; both are scored against the CPU's F32
@@ -800,7 +835,9 @@ static void q8_activations(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *
     tn_q8_0_f32_activations = 0;
     M->state->current_pos = 0;
     for (int p = 0; p < 24; p++) {
-        const float *c = cpu_step(M, tp, seq[p], p);
+        const float *c = transformer_forward(seq[p], p, &M->config, cpu_weights_q8(M), M->state,
+                                             &M->moe_config, tp);
+        cpu_kv_to_f16(M->state, &M->config, p);
         kl_cpu += kl_div(ref + (size_t)p * V, c, V) / 24;
         agree_cpu += argmax(c, V) == argmax(ref + (size_t)p * V, V);
     }
@@ -1922,8 +1959,9 @@ int main(void) {
         long_steps(gm, &M, tp, seq, gl);
         if (room_for_copy(gm, "two parts")) two_parts(d, &M, gm, seq);
         const int t0 = M.weights.wq_type[0];
-        if (t0 != WEIGHT_TYPE_Q8_0 && t0 != WEIGHT_TYPE_Q8_0_R16 && dv_q8_0_source_type(t0) < 0)
-            printf("  (projections not Q8_0) 8-bit activations skipped\n");
+        if (t0 != WEIGHT_TYPE_Q8_0 && t0 != WEIGHT_TYPE_Q8_0_R16 && dv_q8_0_source_type(t0) < 0 &&
+            t0 != WEIGHT_TYPE_Q4K && t0 != WEIGHT_TYPE_Q4K_X8 && t0 != WEIGHT_TYPE_Q6K)
+            printf("  (projections not on 8-bit activations) 8-bit activations skipped\n");
         else if (room_for_copy(gm, "8-bit activations"))
             q8_activations(d, &M, tp, seq);
         if (room_for_copy(gm, "batch invariance")) batch_invariance(d, &M);

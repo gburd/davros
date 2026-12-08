@@ -1,8 +1,33 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-09: CUDA Q4_K and Q6_K GEMV on 8-bit activations (wip/w9-cuda-gemv, row 5-184)
+
+- What: cu_kernels.cu gains `cu_quant_q8k` (activations to 8-bit blocks of 256, the codes and
+  scales of the CPU's `tn_quantize_q8k`) and `gemv_kq8_kernel` (`cu_gemv_kq8`): a warp's lane takes
+  a quarter (64 elements) of a super-block, multiplies its codes by the 8-bit activations with
+  dp4a per sub-block (Q4_K 32, Q6_K 16), applies the integer scales and the min term in integers,
+  and adds `d * isum - dmin * imin` times the activation scale to its partial; the partials meet in
+  `q8_reduce_write`, now shared with `gemv_q8_kernel`. `mm_by_rows` takes it for Q4_K and Q6_K
+  weights below `gemm_from` when `q8_act` is set; `xq_k` records which form `m->xq` holds, so a
+  layer that mixes Q8_0 and K-quant weights requantizes when the form changes.
+- Why: on a T4 (ECC on, a 278 GB/s streaming-read ceiling measured with a probe),
+  `gemv_kernel<1,1>` ran Q4_K at 97-99 GB/s of weight on SmolLM2-1.7B shapes and Q6_K at 173-196,
+  read 1.57x its Q4_K weight bytes from DRAM, and issued about ten instructions per weight byte
+  converting codes to floats. Wider weight-row tiles (WR 2, 4), 4 or 16 warps a block, int-to-float
+  conversions by byte permutes, and 2 to 8 tiles a pass each gained nothing or lost (8 tiles: 2.7x
+  slower). The integer form reaches 240 GB/s on the 7B's ffn_gate (159 us against 250) and 198
+  GB/s on the 1.7B's (48 us against 97). Its logits are closer to the CPU's (40 x 512 wikitext-2,
+  SmolLM2-1.7B pure files, paired bootstrap over chunks): Q4_K mean KL 2.81e-2 to 1.27e-2 (95%
+  [-2.06e-2, -1.08e-2]), Q6_K 1.71e-2 to 1.17e-2 ([-6.4e-3, -4.3e-3]).
+- Open: K-quant steps of 8 to 16 rows still take `cu_kq_gemm`; the integer GEMV runs a 7B Q4_K_M
+  8-row step in 37 ms against its 78 (`DAVROS_CU_GEMM_ROWS=17`), so its range could grow as
+  Q8_0's did, after a separate A/B.
+- Affected: src/cuda/cu_kernels.cu, src/cuda/cu_model.c, include/cuda/cu_kernels.h,
+  tests/test_cu_ops.c (part 5).
 
 ### 2026-12-09: the load-or-compute line leaves out the first prompt step (wip/w9-small, row 3-86)
 
@@ -58,7 +83,6 @@
 - Tests: e2e_expert_stream checks that the summary is on stderr and not on stdout (arnold,
   TinyMixtral, gcc: 22/22; master's moe_ffn.c planted: the check fails, restored: passes).
 - Affected: src/transformer/moe_ffn.c, include/transformer/moe_ffn.h, tests/e2e_expert_stream.sh.
-
 ### 2026-12-08: CUDA rows by role, prompt rows on a fixed cuBLASLt algorithm (wip/w9-cuda, row 5-147)
 
 - What: cu_model.c's `stage_meta` orders a step's rows on the device in three classes, each in

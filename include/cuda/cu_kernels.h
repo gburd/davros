@@ -58,6 +58,15 @@ int cu_gemv_q8(void *st, const void *w, const void *xq, float *out, int n, int d
  * about half the bytes; dp4a only. */
 int cu_gemv_q4_0(void *st, const void *w, int wt, const void *xq, float *out, int n, int d,
                  int rows, int acc);
+/* x [rows][n] (n a multiple of 256) to 8-bit blocks of 256 (d = amax /
+ * 127, round to nearest even, as the CPU's tn_quantize_q8k) into xq:
+ * [rows][n] int8, then [rows][n / 256] float scales. */
+int cu_quant_q8k(void *st, const float *x, void *xq, int n, int rows);
+/* cu_gemv for Q4_K or Q6_K weights (wt CU_WT_Q4K or CU_WT_Q6K) on
+ * cu_quant_q8k activations: integer dots per sub-block, as the CPU's
+ * Q4_K and Q6_K row dots. A row's bits do not depend on rows. */
+int cu_gemv_kq8(void *st, const void *w, int wt, const void *xq, float *out, int n, int d, int rows,
+                int acc);
 /* Whether the current device runs the int8 tensor-core GEMV: this build
  * holds code for it compiled for compute 8.0 or newer. */
 int cu_gemv_q8_mma_usable(void);

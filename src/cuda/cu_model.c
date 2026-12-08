@@ -501,10 +501,11 @@ struct CuModel {
     const float *xh_of;       /* the buffer xh holds, converted in this step; NULL: none */
     void *xq;                 /* 8-bit activations (cu_quant_q8) [max_rows][widest], then scales */
     const float *xq_of;       /* the buffer xq holds; NULL: none */
-    int q8_act;               /* Q8_0 GEMVs read 8-bit activations (default; tests turn it off) */
+    int q8_act;               /* integer GEMVs on 8-bit activations (default; tests turn it off) */
     void *wtmp;               /* F16 dequant scratch for a weight without a copy (NULL: none) */
     size_t wtmp_bytes;
     int xq_rows;              /* the rows xq holds (its scales follow them) */
+    int xq_k;                 /* xq holds cu_quant_q8k's 256-blocks, not cu_quant_q8's 32-blocks */
     /* cuBLASLt plans (lt_plans), one per shape of the weights that GEMM. */
     CuLtPlan *lt;
     int n_lt;
@@ -1694,7 +1695,7 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     if (m->gemm_rows < 1) m->gemm_rows = CU_GEMM_ROWS;
     m->kq_off = getenv("DAVROS_CU_KQ") && atoi(getenv("DAVROS_CU_KQ")) == 0;
     m->graphs_on = 1;
-    m->q8_act = !getenv("DAVROS_CU_Q8_F32");   /* tuning: F32 activations for Q8_0 */
+    m->q8_act = !getenv("DAVROS_CU_Q8_F32");   /* tuning: F32 activations for the integer GEMVs */
     m->attn_rows_min = getenv("DAVROS_CU_ATTN_ROWS") ? atoi(getenv("DAVROS_CU_ATTN_ROWS")) : CU_ATTN_ROWS_MIN;
     cudaSetDevice(d->index);
     m->L = (CuLayer *)calloc((size_t)m->n_layers, sizeof(CuLayer));
@@ -2172,9 +2173,10 @@ static const float *tr_input(CuModel *m, const CuW *wt, const float *x, int rows
 /* out (+)= W . x for rows rows, the kernel picked by that count: cuBLAS
  * over the F16 weights (converting x to F16 once per input buffer:
  * m->xh_of) from gemm_from's rows on, cu_kq_gemm through kq_rows, else
- * the GEMV over the stored weights; for Q8_0 weights on 8-bit activations
- * (quantized once per input buffer and row count: m->xq_of, xq_rows), as
- * the CPU's Q8_0 path. */
+ * the GEMV over the stored weights; for Q8_0, Q4_0 and Q5_0 weights on
+ * 8-bit activations in blocks of 32, and Q4_K and Q6_K on 8-bit blocks of
+ * 256 (quantized once per input buffer, row count and form: m->xq_of,
+ * xq_rows, xq_k), as the CPU's paths for those types. */
 static void mm_by_rows(CuModel *m, const CuW *wt, const float *x, float *out, int rows, int acc) {
     void *st = (void *)m->dev->stream;
     int gemm = rows >= gemm_from(m, wt);
@@ -2193,21 +2195,33 @@ static void mm_by_rows(CuModel *m, const CuW *wt, const float *x, float *out, in
         }
     }
     if (!gemm && wt->wt == CU_WT_Q8_0 && m->q8_act) {
-        if (m->xq_of != x || m->xq_rows != rows) {
+        if (m->xq_of != x || m->xq_rows != rows || m->xq_k) {
             CHK(cu_quant_q8(st, x, m->xq, wt->n, rows));
             m->xq_of = x;
             m->xq_rows = rows;
+            m->xq_k = 0;
         }
         CHK(cu_gemv_q8(st, wt->q, m->xq, out, wt->n, wt->d, rows, acc, m->dev->q8_mma));
         return;
     }
     if (!gemm && (wt->wt == CU_WT_Q4_0 || wt->wt == CU_WT_Q5_0) && m->q8_act) {
-        if (m->xq_of != x || m->xq_rows != rows) {
+        if (m->xq_of != x || m->xq_rows != rows || m->xq_k) {
             CHK(cu_quant_q8(st, x, m->xq, wt->n, rows));
             m->xq_of = x;
             m->xq_rows = rows;
+            m->xq_k = 0;
         }
         CHK(cu_gemv_q4_0(st, wt->q, wt->wt, m->xq, out, wt->n, wt->d, rows, acc));
+        return;
+    }
+    if (!gemm && (wt->wt == CU_WT_Q4K || wt->wt == CU_WT_Q6K) && m->q8_act) {
+        if (m->xq_of != x || m->xq_rows != rows || !m->xq_k) {
+            CHK(cu_quant_q8k(st, x, m->xq, wt->n, rows));
+            m->xq_of = x;
+            m->xq_rows = rows;
+            m->xq_k = 1;
+        }
+        CHK(cu_gemv_kq8(st, wt->q, wt->wt, m->xq, out, wt->n, wt->d, rows, acc));
         return;
     }
     if (!gemm) {

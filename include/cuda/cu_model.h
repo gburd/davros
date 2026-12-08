@@ -223,8 +223,9 @@ size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const M
 size_t cu_tp_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1, int rank,
                               int n);
 
-/* Tests: whether Q8_0 GEMVs round activations to 8 bits (on by default,
- * as the CPU's Q8_0 path; off: F32 activations). */
+/* Tests: whether Q8_0, Q4_0, Q5_0, Q4_K and Q6_K GEMVs round activations
+ * to 8 bits (on by default, as the CPU's paths for them; off: F32
+ * activations). */
 void cu_model_set_q8_activations(CuModel *m, int on);
 /* Tests: whether steps replay CUDA graphs (on by default). */
 void cu_model_set_graphs(CuModel *m, int on);
