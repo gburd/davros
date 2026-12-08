@@ -1009,6 +1009,10 @@ and a placement planner decides which device runs which layers and which rows.
    on floki and on an EC2 GPU host; for a MoE split, throughput at least the best of the CPU
    alone, the GPU alone and the in-turn split, with experts moved to the GPU when VRAM allows
    (owner, 2026-12-07: the 80%-busy clause is dropped, as the host's expert work bounds it). (L)
+   (**Met 2026-12-08**, row 5-126: on an L4 the MoE split serves Qwen3-30B-A3B Q8_0 1.9-2.5x the
+   CPU alone and 1.4-1.7x the in-turn split with every expert on the CPU, and Q4_K_M, which fits,
+   on the GPU alone; on floki's 8 GB RTX the split serves Q4_K_M 1.4-1.5x the CPU alone and
+   1.1-1.2x the in-turn split at 1 and 4 requests, a tie at 16.)
    **2026-11-16, first pass** (a63d151 .. 3c6b82b): per-device threads (`cpu0`, `gpu0`, busy
    time per device in `/metrics`); the two-group layer pipeline; rows by speed
    (`--placement data`, an idle route is woken only when its gain after its measured drag on
