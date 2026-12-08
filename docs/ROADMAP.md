@@ -764,6 +764,12 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     single-row kernel at one row and `tn_vec_dot` order in batched steps, so their last bits depend
     on whether a request shares its step; BF16 GGUFs ran as F32 copies, which are invariant, until
     w7-formats. No greedy text changed in 36 prompts on three BF16 models.)
+    (**2026-12-08**, row 5-147: CUDA is batch invariant across a step's rows for dense models:
+    decode rows keep the kernel of their own count, prompt rows run on one cuBLASLt algorithm fixed
+    per weight shape, and the engine never cuts a prompt's last row into a step of its own on device
+    parts. Cost on a T4: a 64-row prompt step +4.2%, 512 rows +1.0-1.6%, decode unchanged. Open: MoE
+    layers on CUDA, HIP (prompt rows on hipblasGemmEx), and decode rows past the GEMV range on F16
+    and K-quant copies (cublasGemmEx from 8 rows).)
 19. **TLS** with `xtc_tls`, when the owner puts it in scope (decision 2026-11-08). (S)
     (**done 2026-11-22**: `--tls-cert`/`--tls-key`, TLS 1.2 and 1.3, SSE over TLS, the handshake
     on the request fiber under `--client-timeout`; about 0.57 ms per handshake on floki, no c16
