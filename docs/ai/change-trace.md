@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-08: the disk store scans its directory in name order (wip/w9-xtc, rows 2-33, 2-34)
+
+- What: kv_disk.c's `refresh` collects the directory's names (`dir_names`), sorts them, and reads
+  each file's header in that order; the index is then in name order too.
+- Why: the scan read files and built the index in readdir order. On FreeBSD's ZFS that order
+  changes from one listing of a directory to the next, so the store DST did not replay on nuc
+  (seed 0xda75c0: 12 fingerprints in 13 runs): the sim's seeded I/O faults, drawn per read, hit a
+  different file, and an eviction tie picked a different victim. Outside the sim the second part
+  holds: which of several equally old, unused checkpoints was evicted followed the listing order.
+- Affected: src/kv_cache/kv_disk.c, tests/test_kv_disk.c (`test_index_order`).
+
 ### 2026-12-08: the CPU 8-bit KV cache keeps a scale per 32 values (wip/w9-cpuk, row 5-150)
 
 - What: kvq_row_layout gives an i8 row a scale per TN_KV_I8_GROUP (32) values where head_dim is a

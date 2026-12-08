@@ -434,6 +434,38 @@ static void temp_file(KvDisk *d, const char *name, int64_t now_ns) {
     d->tmp_bytes += st.bytes > 0 ? (uint64_t)st.bytes : 0;
 }
 
+/* The names in dir (those that fit a checkpoint's or a temp file's name;
+ * longer ones are neither) into *out, sorted, for the caller to free.
+ * The scan reads in this order, not the directory's: ZFS lists one
+ * directory's names in an order that differs from one directory to the
+ * next, and every choice made over the index (an eviction's victim on a
+ * tie, which of two equal matches loads) and the order the files are
+ * read in are then a function of the names alone. Returns the count, or
+ * -1 when out of memory. */
+static int name_cmp(const void *a, const void *b) {
+    return strcmp((const char *)a, (const char *)b);
+}
+
+static int dir_names(xtc_fs_dir_t *dir, char (**out)[32]) {
+    char (*v)[32] = NULL;
+    int n = 0, cap = 0;
+    const char *name = NULL;
+    while (xtc_fs_dir_next(dir, &name) == XTC_OK && name) {
+        if (strlen(name) >= sizeof(v[0])) continue;
+        if (n == cap) {
+            const int nc = cap ? cap * 2 : 64;
+            char (*nv)[32] = (char (*)[32])realloc(v, (size_t)nc * sizeof(v[0]));
+            if (!nv) { free(v); return -1; }
+            v = nv;
+            cap = nc;
+        }
+        snprintf(v[n++], sizeof(v[0]), "%s", name);
+    }
+    if (n > 1) qsort(v, (size_t)n, sizeof(v[0]), name_cmp);
+    *out = v;
+    return n;
+}
+
 /* Rescans the directory when its mtime moved (a write or removal, by this
  * store or another sharing the directory). Returns 0 or -1. */
 static int refresh(KvDisk *d) {
@@ -443,12 +475,16 @@ static int refresh(KvDisk *d) {
     index_clear(d);
     xtc_fs_dir_t *dir = NULL;
     if (xtc_fs_dir_open(d->dir, &dir) != XTC_OK) return -1;
-    const char *name = NULL;
+    char (*names)[32] = NULL;
+    int n_names = dir_names(dir, &names);
+    xtc_fs_dir_close(dir);
+    if (n_names < 0) return -1;
     char bad[64][32];
     int n_bad = 0;
     d->tmp_bytes = 0;
     const int64_t now_ns = kv_disk_now_ns();
-    while (xtc_fs_dir_next(dir, &name) == XTC_OK && name) {
+    for (int i = 0; i < n_names; i++) {
+        const char *name = names[i];
         if (strncmp(name, KV_DISK_TMP, strlen(KV_DISK_TMP)) == 0) {
             temp_file(d, name, now_ns);
             continue;
@@ -458,7 +494,7 @@ static int refresh(KvDisk *d) {
         if (r > 0 && index_push(d, &e) != 0) entry_free(&e);
         if (r < 0 && n_bad < 64) snprintf(bad[n_bad++], sizeof(bad[0]), "%s", name);
     }
-    xtc_fs_dir_close(dir);
+    free(names);
     for (int i = 0; i < n_bad; i++) drop_file(d, bad[i], "not a valid checkpoint (corrupt or another ABI)");
     /* The removals moved the mtime again: take it now, so they do not
      * cost a second scan. An mtime is not trusted until it is two of its

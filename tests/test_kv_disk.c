@@ -818,6 +818,51 @@ static void test_each_and_generation(void) {
     clear_dir();
 }
 
+/* The index scans a directory's checkpoints in file-name order, whatever
+ * order the directory lists them in (ZFS's changes from one listing to the
+ * next), so every choice made over it is a function of the files alone.
+ * Seen through an eviction tie: four checkpoints with the same creation
+ * time and no hits, then a fifth beyond the budget, which evicts the
+ * first of the four in the index; the same files, three times in fresh
+ * directories, evict the same one each time. */
+static int tie_victim(int k) {
+    KvDiskModel m = model(9);
+    size_t one = 64 * kv_disk_bytes_per_pos(&m) + 512;
+    KvDisk *d = NULL;
+    char dir[600];
+    snprintf(dir, sizeof(dir), "%s/tie%d", g_dir, k);   /* a fresh directory each time */
+    if (kv_disk_open(&d, dir, 4 * one, &m) != 0) return -1;
+    fill(6, 64);
+    const int bases[4] = { 5000, 3000, 1000, 4000 };
+    for (int i = 0; i < 4; i++) (void)put(d, &m, bases[i], 64, 10);
+    (void)put(d, &m, 2000, 64, 10);   /* evicts one of the four */
+    int gone = -1, id;
+    for (int i = 0; i < 4; i++)
+        if (kv_disk_match_tokens(d, 0, (int[]){ bases[i] }, 1, MAXSEQ, &id) == 0) gone = bases[i];
+    kv_disk_close(d);
+    xtc_fs_dir_t *dd = NULL;
+    const char *e = NULL;
+    char p[1100];
+    if (xtc_fs_dir_open(dir, &dd) == XTC_OK) {
+        while (xtc_fs_dir_next(dd, &e) == XTC_OK && e)
+            if (strcmp(e, ".") != 0 && strcmp(e, "..") != 0) {
+                snprintf(p, sizeof(p), "%s/%s", dir, e);
+                remove(p);
+            }
+        xtc_fs_dir_close(dd);
+    }
+    (void)xtc_fs_rmdir(dir);
+    return gone;
+}
+
+static void test_index_order(void) {
+    const int v0 = tie_victim(0);
+    int same = v0 > 0;
+    for (int k = 1; k < 8; k++) same &= tie_victim(k) == v0;
+    TEST_ASSERT(v0 > 0, "a tie evicts one of the four");
+    TEST_ASSERT(same, "the same one in each of 8 fresh directories: the index is in name order");
+}
+
 /* test_lookup_behind_writes's store and app, and the driver's result. */
 static KvStore g_ls;
 static xtc_app_t *g_lapp;
@@ -1636,6 +1681,7 @@ int main(void) {
     test_read_cap();
     test_dir_synced();
     test_each_and_generation();
+    test_index_order();
     test_lookup_behind_writes();
     test_writer_killed();
     test_writer_protocol();
