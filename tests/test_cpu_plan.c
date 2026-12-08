@@ -140,7 +140,9 @@ static void test_calibration_threads(void) {
 }
 
 /* Each pool participant's view of its own CPUs: the only CPU xtc_topology
- * lists for it (its affinity mask), or -1 when it may run on several. */
+ * lists for it (its affinity mask), or -1 when it may run on several.
+ * Linux only, as test_pool_pinned. */
+#if defined(__linux__)
 typedef struct { atomic_int cpu[8]; } SeenCpus;
 
 static void see_cpu(void *arg, int thread_id, int start, int end) {
@@ -149,6 +151,7 @@ static void see_cpu(void *arg, int thread_id, int start, int end) {
     int n = xtc_topology(t, 2);
     if (thread_id < 8) atomic_store(&((SeenCpus *)arg)->cpu[thread_id], n == 1 ? t[0].cpu : -1);
 }
+#endif
 
 /* threadpool_create_ex puts pool thread i (worker i, the task's thread_id)
  * on cpus[i - 1], as 2-11's engines' pools are: each pool thread reports

@@ -616,11 +616,12 @@ static void test_strategy_mapped_weights(void) {
   const tn_i64 mb = (tn_i64)1 << 20;
   const tn_i64 F_rows = 25400 * mb, M_rows = 17100 * mb;
   const tn_i64 F_x8 = 11850 * mb, M_x8 = 3900 * mb;
-  const tn_i64 per = kv_strategy_bytes_per_token(&cfg, NULL);
   KVStrategyResult rows = select_kv_strategy_w(&cfg, F_rows, M_rows, NULL);
   KVStrategyResult rows_old = select_kv_strategy_ex(&cfg, F_rows, NULL, NULL);
   KVStrategyResult x8 = select_kv_strategy_w(&cfg, F_x8, M_x8, NULL);
   KVStrategyResult x8_old = select_kv_strategy_ex(&cfg, F_x8, NULL, NULL);
+  const tn_i64 per = kv_strategy_bytes_per_token(&cfg, NULL);
+  (void)per;   /* read by the Linux-only checks */
 #if defined(__linux__)
   TEST_ASSERT(rows.max_seq_len == (int)((F_rows - M_rows) / per) &&
                   rows.max_seq_len < rows_old.max_seq_len,
