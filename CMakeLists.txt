@@ -788,7 +788,7 @@ if(DAVROS_CUDA)
         target_include_directories(davros-cuda SYSTEM PRIVATE ${XTC_SRC}/src/inc
                                    ${XTC_SRC}/src/inc/compat)
     endif()
-    target_link_libraries(davros-cuda PRIVATE CUDA::cudart CUDA::cublas Threads::Threads ${DAVROS_LIBM})
+    target_link_libraries(davros-cuda PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt Threads::Threads ${DAVROS_LIBM})
 endif()
 
 # `-DDAVROS_HIP=ON` (Makefile: HIP=1): davros-hip.so for AMD GPUs from the
@@ -1099,7 +1099,7 @@ if(ENABLE_TESTS)
                 src/cuda/cu_nccl.c
                            $<TARGET_OBJECTS:davros-cuda-kernels>)
             target_compile_definitions(${CU_TEST} PRIVATE DAVROS_HAS_CUDA)
-            target_link_libraries(${CU_TEST} PRIVATE CUDA::cudart CUDA::cublas)
+            target_link_libraries(${CU_TEST} PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt)
         endforeach()
     elseif(DAVROS_HIP)
         foreach(CU_TEST test_cu_model test_cu_ops test_cu_prefill)

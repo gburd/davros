@@ -168,6 +168,7 @@ static __device__ __forceinline__ int cu_dp4a(int a, int b, int c) {
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #else
+#include <cublasLt.h>
 #include <cublas_v2.h>
 #include <cuda_profiler_api.h>
 #include <cuda_runtime_api.h>

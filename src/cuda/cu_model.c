@@ -88,6 +88,9 @@ struct CuDev {
     cudaStream_t     stream;
     cublasHandle_t   blas;
     void            *blas_ws;
+#if !defined(DAVROS_HIP)
+    cublasLtHandle_t blas_lt;        /* prompt rows' fixed-algorithm GEMMs (CuGemm) */
+#endif
     /* Two (start, end) event pairs, alternating by step: the gap from one
      * step's end to the next one's start reads the previous pair. */
     cudaEvent_t      ev_start[2], ev_end[2];
@@ -181,6 +184,9 @@ static long long mono_ns(void) {
 }
 
 static int tp_nccl_overdue(CuTp *g);
+#if !defined(DAVROS_HIP)
+static void lt_plans(CuModel *m);
+#endif
 
 /* The host's wait for one step (a DvWaitFn, through DvHost.wait_offload;
  * arg is its CuWait, filled at arm): at most timeout_ns (-1: no limit) for
@@ -290,6 +296,9 @@ CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
     ok = ok && cudaMalloc(&d->blas_ws, CU_BLAS_WS) == cudaSuccess;
     ok = ok && cublasSetStream(d->blas, d->stream) == CUBLAS_STATUS_SUCCESS &&
          cublasSetWorkspace(d->blas, d->blas_ws, CU_BLAS_WS) == CUBLAS_STATUS_SUCCESS;
+#if !defined(DAVROS_HIP)
+    ok = ok && cublasLtCreate(&d->blas_lt) == CUBLAS_STATUS_SUCCESS;
+#endif
 #if defined(DAVROS_HIP)
     /* rocBLAS before 5.0 (ROCm 6) defaults to atomics, which make its GEMMs depend on
      * scheduling and break batch invariance; cuBLAS and rocBLAS 5+ do not use them. */
@@ -316,6 +325,9 @@ CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
     if (!ok) {
         set_err(err, err_cap, "%s", "could not set up the " CU_API " stream, events or cuBLAS");
         if (d->blas) cublasDestroy(d->blas);
+#if !defined(DAVROS_HIP)
+        if (d->blas_lt) cublasLtDestroy(d->blas_lt);
+#endif
         cudaFree(d->blas_ws);
         for (int i = 0; i < 2; i++) {
             if (d->ev_start[i]) cudaEventDestroy(d->ev_start[i]);
@@ -335,6 +347,9 @@ void cu_dev_close(CuDev *d) {
     pthread_mutex_destroy(&d->wmu);
     pthread_cond_destroy(&d->wcv);
     cublasDestroy(d->blas);
+#if !defined(DAVROS_HIP)
+    cublasLtDestroy(d->blas_lt);
+#endif
     cudaFree(d->blas_ws);
     for (int i = 0; i < 2; i++) {
         cudaEventDestroy(d->ev_start[i]);
@@ -435,11 +450,14 @@ typedef struct {
 
 /* One projection: the stored weights (q, of type wt) and the F16 form
  * cuBLAS reads (h: q itself for F16 weights, a copy, or NULL); tr, for
- * trellis weights (wt CU_WT_TR). */
+ * trellis weights (wt CU_WT_TR); lt, the fixed cuBLASLt algorithm of its
+ * shape (lt_plan; NULL: cublasGemmEx picks one per call). */
+typedef struct CuLtPlan CuLtPlan;
 typedef struct {
     void *q, *h;
     int   wt, n, d;
     CuTr *tr;
+    const CuLtPlan *lt;
 } CuW;
 
 /* A layer's routed experts on the device (row 5-18): the F32 router
@@ -486,6 +504,12 @@ struct CuModel {
     int q8_act;               /* Q8_0 GEMVs read 8-bit activations (default; tests turn it off) */
     void *wtmp;               /* F16 dequant scratch for a weight without a copy (NULL: none) */
     size_t wtmp_bytes;
+    int xq_rows;              /* the rows xq holds (its scales follow them) */
+    /* cuBLASLt plans (lt_plans), one per shape of the weights that GEMM. */
+    CuLtPlan *lt;
+    int n_lt;
+    int n_dec;                /* this step: rows that want logits, first in its rows (stage_meta) */
+    int n_gr;                 /* this step: rows 0 .. n_gr - 1 run by their count (mm), the rest GEMM */
     /* Routed experts (some layer's ex.router set): ne experts, top_k picks a
      * row, ehid wide; scratch for E = max_rows x top_k entries. */
     int ne, top_k, ehid, moe_sigmoid, moe_norm;
@@ -1379,6 +1403,7 @@ void cu_model_free(CuModel *m) {
     }
     free(m->L);
     free_w(&m->cls);
+    free(m->lt);
     void *ps[] = { m->arena, m->kc, m->vc, m->wtmp, m->kv_sc.k, m->kv_sc.v };
     for (size_t j = 0; j < sizeof(ps) / sizeof(*ps); j++) cudaFree(ps[j]);
     cudaFreeHost(m->tp_err_h);
@@ -1698,6 +1723,9 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     m->weight_bytes = m->arena_used;
     if (!m->freq || alloc_buffers(m) != 0) FAIL("out of device memory (KV cache or scratch)");
     make_f16_copies(m);
+#if !defined(DAVROS_HIP)
+    lt_plans(m);
+#endif
     if (cudaDeviceSynchronize() != cudaSuccess) FAIL("a " CU_API " error while uploading the model");
     /* The total is DvBackendOps.part_memory (device_setup's [GPU] line);
      * this says what it holds. */
@@ -1943,10 +1971,6 @@ void cu_model_wait_stats(const CuModel *m, unsigned *queued, unsigned *ran) {
 
 #define CHK(call) do { if ((call) != 0) m->failed = 1; } while (0)
 
-/* out (+)= W . x for rows rows: cuBLAS over the F16 weights (converting x
- * to F16 once per input buffer: m->xh_of) from gemm_rows rows on, else the
- * GEMV over the stored weights; for Q8_0 weights on 8-bit activations
- * (quantized once per input buffer: m->xq_of), as the CPU's Q8_0 path. */
 /* The most rows of a step that cu_kq_gemm (cu_tr_gemm for trellis) runs for
  * weight wt (0: none): a Q4_K, Q6_K, Q8_0, Q4_0, Q5_0 or trellis weight on
  * a device that runs it, whether or not it has an F16 copy, so a weight's
@@ -1974,6 +1998,163 @@ static int gemm_from(const CuModel *m, const CuW *wt) {
     return m->gemm_rows;
 }
 
+#if !defined(DAVROS_HIP)
+/* The rows a weight shape's cuBLASLt algorithm is picked at. One algorithm
+ * runs every row count, so it is a compromise: over m 1 to 512 on a T4
+ * (ten shapes from 576 x 576 to 11008 x 4096), a pick at 128 rows cost
+ * 8.9% more than cublasGemmEx's own pick per m, at 64 19%, at 256 14%,
+ * and at 512 16%. */
+#define CU_LT_PICK_ROWS 128
+
+/* A weight shape's GEMM through cuBLASLt with one algorithm for every row
+ * count (lt_plans). cublasGemmEx picks its algorithm per call by the row
+ * count, so a row's bits there change with the step's other rows; one
+ * fixed algorithm gives every row the same bits at any row count and any
+ * row offset (probe on a T4: 27 to 37 algorithms per shape, each so). */
+struct CuLtPlan {
+    int n, d, ok;
+    cublasLtMatmulDescOpaque_t op;
+    cublasLtMatmulAlgo_t algo;
+};
+
+/* W [d][n] F16 (A, transposed), x [rows][n] F16 (B) and out [rows][d] F32
+ * (C and D), in cuBLASLt's column-major terms. */
+static void lt_layouts(const CuLtPlan *p, int rows, cublasLtMatrixLayoutOpaque_t *a,
+                       cublasLtMatrixLayoutOpaque_t *b, cublasLtMatrixLayoutOpaque_t *c) {
+    (void)cublasLtMatrixLayoutInit(a, CUDA_R_16F, (uint64_t)p->n, (uint64_t)p->d, p->n);
+    (void)cublasLtMatrixLayoutInit(b, CUDA_R_16F, (uint64_t)p->n, (uint64_t)rows, p->n);
+    (void)cublasLtMatrixLayoutInit(c, CUDA_R_32F, (uint64_t)p->d, (uint64_t)rows, p->d);
+}
+
+/* Whether algo runs p's shape at rows rows within the workspace. */
+static int lt_runs(CuDev *dv, const CuLtPlan *p, const cublasLtMatmulAlgo_t *algo, int rows) {
+    cublasLtMatrixLayoutOpaque_t a, b, c;
+    cublasLtMatmulHeuristicResult_t r;
+    lt_layouts(p, rows, &a, &b, &c);
+    return cublasLtMatmulAlgoCheck(dv->blas_lt, (cublasLtMatmulDesc_t)&p->op, &a, &b, &c, &c,
+                                   algo, &r) == CUBLAS_STATUS_SUCCESS &&
+           r.workspaceSize <= CU_BLAS_WS;
+}
+
+/* The largest power of two dividing both 256 and v: the alignment, in
+ * bytes, of row r of a buffer of rows v bytes long at any r. */
+static int align_of(int v) {
+    int a = 256;
+    while (a > 1 && v % a) a /= 2;
+    return a;
+}
+
+/* Picks p's algorithm: cuBLASLt's first suggestion for CU_LT_PICK_ROWS
+ * rows that runs at 1 and at max_rows rows. The prompt rows of a step
+ * start at any row, so the inputs and outputs are only as aligned as a
+ * row is long. Returns 0, or -1 when none does. */
+static int lt_pick(CuDev *dv, CuLtPlan *p, int max_rows) {
+    const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+    const size_t ws = CU_BLAS_WS;
+    const uint32_t al_a = 256, al_b = (uint32_t)align_of(2 * p->n),
+                   al_c = (uint32_t)align_of(4 * p->d);
+    if (cublasLtMatmulDescInit(&p->op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS)
+        return -1;
+    cublasLtMatmulDesc_t op = &p->op;
+    cublasLtMatmulPreference_t pref = NULL;
+    int ok = cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)) ==
+                 CUBLAS_STATUS_SUCCESS &&
+             cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)) ==
+                 CUBLAS_STATUS_SUCCESS &&
+             cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS;
+    const struct { cublasLtMatmulPreferenceAttributes_t at; const void *v; size_t sz; } set[] = {
+        { CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws) },
+        { CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, &al_a, sizeof(al_a) },
+        { CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &al_b, sizeof(al_b) },
+        { CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &al_c, sizeof(al_c) },
+        { CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &al_c, sizeof(al_c) },
+    };
+    for (size_t i = 0; ok && i < sizeof(set) / sizeof(*set); i++)
+        ok = cublasLtMatmulPreferenceSetAttribute(pref, set[i].at, set[i].v, set[i].sz) ==
+             CUBLAS_STATUS_SUCCESS;
+    cublasLtMatmulHeuristicResult_t r[8];
+    int got = 0;
+    cublasLtMatrixLayoutOpaque_t a, b, c;
+    lt_layouts(p, CU_LT_PICK_ROWS, &a, &b, &c);
+    if (ok && cublasLtMatmulAlgoGetHeuristic(dv->blas_lt, op, &a, &b, &c, &c, pref, 8, r, &got) !=
+                  CUBLAS_STATUS_SUCCESS)
+        got = 0;
+    if (pref) cublasLtMatmulPreferenceDestroy(pref);
+    for (int i = 0; ok && i < got; i++)
+        if (lt_runs(dv, p, &r[i].algo, 1) && lt_runs(dv, p, &r[i].algo, max_rows)) {
+            p->algo = r[i].algo;
+            p->ok = 1;
+            return 0;
+        }
+    return -1;
+}
+
+/* One plan per shape of m's weights that can take cuBLAS (an F16 copy, or
+ * room in wtmp), after make_f16_copies. A shape without one keeps
+ * cublasGemmEx, whose bits depend on the step's rows. */
+static void lt_plans(CuModel *m) {
+    m->lt = (CuLtPlan *)calloc((size_t)7 * m->n_layers + 1, sizeof(CuLtPlan));
+    if (!m->lt) return;
+    for (int i = 0; i <= m->n_layers; i++) {
+        CuLayer *y = i < m->n_layers ? &m->L[i] : NULL;
+        CuW *ws[7] = { NULL };
+        if (y) {
+            CuW *t[7] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3 };
+            memcpy(ws, t, sizeof(t));
+        } else if (m->head) {
+            ws[0] = &m->cls;
+        }
+        for (int j = 0; j < 7 && ws[j]; j++) {
+            CuW *o = ws[j];
+            if (!o->q && !o->tr) continue;   /* the host's FFN (MoE split) */
+            if (!o->h && !(m->wtmp && (size_t)o->n * o->d * 2 <= m->wtmp_bytes)) continue;
+            int k = 0;
+            while (k < m->n_lt && (m->lt[k].n != o->n || m->lt[k].d != o->d)) k++;
+            if (k == m->n_lt) {
+                m->lt[k].n = o->n;
+                m->lt[k].d = o->d;
+                m->n_lt++;
+                if (lt_pick(m->dev, &m->lt[k], m->max_rows) != 0)
+                    fprintf(stderr, CU_TAG " no fixed cuBLASLt algorithm for %d x %d: cuBLAS picks "
+                            "one per step there\n", o->d, o->n);
+            }
+            o->lt = m->lt[k].ok ? &m->lt[k] : NULL;
+        }
+    }
+}
+#endif
+
+/* out rows [r0, r0 + rows) (+)= W . xh's rows [r0, r0 + rows): cuBLAS on
+ * wt's F16 copy, or on wtmp after dequantizing wt into it; through its
+ * fixed cuBLASLt algorithm where it has one. */
+static void gemm_rows(CuModel *m, const CuW *wt, int r0, int rows, float *out, int acc) {
+    const void *wh = wt->h;
+    if (!wh) {
+        CHK(dequant_w((void *)m->dev->stream, wt, m->wtmp));
+        wh = m->wtmp;
+    }
+    const float one = 1.0f, beta = acc ? 1.0f : 0.0f;
+    const void *xh = (const char *)m->xh + (size_t)r0 * wt->n * 2;
+    out += (size_t)r0 * wt->d;
+#if !defined(DAVROS_HIP)
+    if (wt->lt) {
+        cublasLtMatrixLayoutOpaque_t a, b, c;
+        lt_layouts(wt->lt, rows, &a, &b, &c);
+        if (cublasLtMatmul(m->dev->blas_lt, (cublasLtMatmulDesc_t)&wt->lt->op, &one, wh, &a, xh, &b,
+                           &beta, out, &c, out, &c, &wt->lt->algo, m->dev->blas_ws, CU_BLAS_WS,
+                           m->dev->stream) != CUBLAS_STATUS_SUCCESS)
+            m->failed = 1;
+        return;
+    }
+#endif
+    /* Row-major out [rows][d] = x [rows][n] . W^T, W [d][n]: in column-major
+     * terms C (d x rows) = A^T B with A = W (n x d), B = x (n x rows). */
+    if (cublasGemmEx(m->dev->blas, CUBLAS_OP_T, CUBLAS_OP_N, wt->d, rows, wt->n, &one, wh, CUDA_R_16F,
+                     wt->n, xh, CUDA_R_16F, wt->n, &beta, out, CUDA_R_32F, wt->d, CUBLAS_COMPUTE_32F,
+                     CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
+        m->failed = 1;
+}
+
 /* A trellis weight's input: x rotated by its signs into m->xr, unless
  * xr holds that already (xr_of, reset with xh_of at every new input). */
 static const float *tr_input(CuModel *m, const CuW *wt, const float *x, int rows) {
@@ -1988,9 +2169,14 @@ static const float *tr_input(CuModel *m, const CuW *wt, const float *x, int rows
     return m->xr;
 }
 
-static void mm(CuModel *m, const CuW *wt, const float *x, float *out, int rows, int acc) {
+/* out (+)= W . x for rows rows, the kernel picked by that count: cuBLAS
+ * over the F16 weights (converting x to F16 once per input buffer:
+ * m->xh_of) from gemm_from's rows on, cu_kq_gemm through kq_rows, else
+ * the GEMV over the stored weights; for Q8_0 weights on 8-bit activations
+ * (quantized once per input buffer and row count: m->xq_of, xq_rows), as
+ * the CPU's Q8_0 path. */
+static void mm_by_rows(CuModel *m, const CuW *wt, const float *x, float *out, int rows, int acc) {
     void *st = (void *)m->dev->stream;
-    const void *wh = wt->h;
     int gemm = rows >= gemm_from(m, wt);
     if (wt->wt == CU_WT_TR) {
         x = tr_input(m, wt, x, rows);
@@ -2007,17 +2193,19 @@ static void mm(CuModel *m, const CuW *wt, const float *x, float *out, int rows, 
         }
     }
     if (!gemm && wt->wt == CU_WT_Q8_0 && m->q8_act) {
-        if (m->xq_of != x) {
+        if (m->xq_of != x || m->xq_rows != rows) {
             CHK(cu_quant_q8(st, x, m->xq, wt->n, rows));
             m->xq_of = x;
+            m->xq_rows = rows;
         }
         CHK(cu_gemv_q8(st, wt->q, m->xq, out, wt->n, wt->d, rows, acc, m->dev->q8_mma));
         return;
     }
     if (!gemm && (wt->wt == CU_WT_Q4_0 || wt->wt == CU_WT_Q5_0) && m->q8_act) {
-        if (m->xq_of != x) {
+        if (m->xq_of != x || m->xq_rows != rows) {
             CHK(cu_quant_q8(st, x, m->xq, wt->n, rows));
             m->xq_of = x;
+            m->xq_rows = rows;
         }
         CHK(cu_gemv_q4_0(st, wt->q, wt->wt, m->xq, out, wt->n, wt->d, rows, acc));
         return;
@@ -2045,17 +2233,37 @@ static void mm(CuModel *m, const CuW *wt, const float *x, float *out, int rows, 
         CHK(cu_kq_gemm(st, wt->q, wt->wt, m->xh, out, wt->n, wt->d, rows, acc));
         return;
     }
-    if (!wh) {
-        CHK(dequant_w(st, wt, m->wtmp));
-        wh = m->wtmp;
+    gemm_rows(m, wt, 0, rows, out, acc);
+}
+
+/* out (+)= W . x for rows rows, by role (row 5-147). The first n_gr rows
+ * are decode rows (stage_meta puts them first) and take the kernel of
+ * their own count (mm_by_rows: the GEMV, cu_kq_gemm or cuBLAS). The rest
+ * are prompt rows, a chunk's last row among them: they take cuBLAS,
+ * through the weight's fixed cuBLASLt algorithm, wherever the part's
+ * steps take cuBLAS for that weight at all, else the GEMV with the
+ * others. So a step's prompt rows never move a decode row off its kernel,
+ * and a prompt row's bits do not depend on how its prompt is cut into
+ * chunks or on what else is in the step. */
+static void mm(CuModel *m, const CuW *wt, const float *x, float *out, int rows, int acc) {
+    const int nd = m->n_gr < rows ? m->n_gr : rows, g = gemm_from(m, wt);
+    if (nd == rows || g > m->max_rows) {
+        mm_by_rows(m, wt, x, out, rows, acc);
+        return;
     }
-    const float one = 1.0f, beta = acc ? 1.0f : 0.0f;
-    /* Row-major out [rows][d] = x [rows][n] . W^T, W [d][n]: in column-major
-     * terms C (d x rows) = A^T B with A = W (n x d), B = x (n x rows). */
-    if (cublasGemmEx(m->dev->blas, CUBLAS_OP_T, CUBLAS_OP_N, wt->d, rows, wt->n, &one, wh, CUDA_R_16F, wt->n,
-                     m->xh, CUDA_R_16F, wt->n, &beta, out, CUDA_R_32F, wt->d, CUBLAS_COMPUTE_32F,
-                     CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
-        m->failed = 1;
+    const float *xi = wt->wt == CU_WT_TR ? tr_input(m, wt, x, rows) : x;
+    if (m->xh_of != xi) {
+        CHK(cu_f32_to_f16((void *)m->dev->stream, xi, m->xh, (size_t)rows * wt->n));
+        m->xh_of = xi;
+    }
+    /* Want rows on cuBLAS as well: one call for every row, which under a
+     * fixed algorithm gives each row the bits of a call of its own. */
+    if (nd >= g && nd > kq_rows(m, wt)) {
+        gemm_rows(m, wt, 0, rows, out, acc);
+        return;
+    }
+    if (nd > 0) mm_by_rows(m, wt, x, out, nd, acc);
+    gemm_rows(m, wt, nd, rows - nd, out, acc);
 }
 
 /* A row-parallel projection's output added to the residual m->x: the
@@ -2211,9 +2419,12 @@ static void record_out(CuModel *m, int n, int nw) {
                                        s) != cudaSuccess)
         m->failed = 1;
     if (!m->head) {
-        /* The hidden rows out are rank 0's (every rank's x is the same). */
-        if (m->tp_rank == 0 && cudaMemcpyAsync(m->out_h, m->x, (size_t)n * dim * 4,
-                                               cudaMemcpyDeviceToHost, s) != cudaSuccess)
+        /* The hidden rows out are rank 0's (every rank's x is the same),
+         * gathered back into the step's order (stage_meta's idx). */
+        if (m->tp_rank != 0) return;
+        CHK(cu_gather_rows(st, m->x, m->xb, idx, n, dim));
+        if (cudaMemcpyAsync(m->out_h, m->xb, (size_t)n * dim * 4,
+                            cudaMemcpyDeviceToHost, s) != cudaSuccess)
             m->failed = 1;
         return;
     }
@@ -2221,7 +2432,10 @@ static void record_out(CuModel *m, int n, int nw) {
     CHK(cu_gather_rows(st, m->x, m->xb, idx, nw, dim));
     CHK(cu_rmsnorm(st, m->xb, m->rms_final, m->xb, dim, nw, m->cfg->rms_norm_eps));
     m->xh_of = m->xq_of = NULL;
-    mm(m, &m->cls, m->xb, m->logits, nw, 0);
+    /* The wanted rows by their count, decode rows and chunks' last rows
+     * alike: the GEMV through its switch gives each row the bits of a row
+     * alone, and a GEMM of the F16 copy reads twice a Q8_0 head's bytes. */
+    mm_by_rows(m, &m->cls, m->xb, m->logits, nw, 0);
     /* This rank's vocabulary columns of every wanted row, into rank 0's
      * logits (pitch vocab): the group's end waits for every rank's copy. */
     if (cudaMemcpy2DAsync(m->out_all + m->cls_v0, (size_t)m->vocab * 4, m->logits,
@@ -2268,11 +2482,13 @@ static void record_seg(CuModel *m, int n, int nw, int from, int *stop) {
  * launch directly (graphs off, a large step, or a capture failure). */
 static cudaGraphExec_t graph_for(CuModel *m, int n, int nw) {
     if (!m->graphs_on || n > CU_GRAPH_MAX_ROWS || m->host) return NULL;
-    /* The recording's grids depend on (n, nw, run blocks, rest rows,
-     * chunks), each under 4096 for a step of at most CU_GRAPH_MAX_ROWS. */
-    uint64_t key = ((uint64_t)n << 48) | ((uint64_t)(unsigned)nw << 36) |
-                   ((uint64_t)(unsigned)m->n_blocks << 24) | ((uint64_t)(unsigned)m->n_rest << 12) |
-                   (uint64_t)(unsigned)m->n_split;
+    /* The recording's grids and kernels depend on (n, the decode rows:
+     * n_gr, the rows that want logits: n_dec, which is nw on the head's
+     * part, run blocks, rest rows, chunks), each under 1024 for a step of
+     * at most CU_GRAPH_MAX_ROWS. */
+    uint64_t key = ((uint64_t)n << 50) | ((uint64_t)(unsigned)m->n_gr << 40) |
+                   ((uint64_t)(unsigned)m->n_dec << 30) | ((uint64_t)(unsigned)m->n_blocks << 20) |
+                   ((uint64_t)(unsigned)m->n_rest << 10) | (uint64_t)(unsigned)m->n_split;
     int lru = 0;
     for (int i = 0; i < CU_GRAPH_CACHE; i++) {
         CuGraph *c = &m->graph[i];
@@ -2318,18 +2534,17 @@ static cudaGraphExec_t graph_for(CuModel *m, int n, int nw) {
  * other rows: a prompt row (no logits) always takes the run kernel, and a
  * row that wants logits (a decode or draft row, or a prompt's last row)
  * always takes cu_attention. A prompt then gets the same KV and first
- * token however the engine cuts it into chunks. */
-static void plan_attn_rows(CuModel *m, const int *pos, const int *slot, const unsigned char *want, int n,
-                           int *map) {
+ * token however the engine cuts it into chunks. The rows that want logits
+ * are the step's first nd rows (stage_meta's device order). */
+static void plan_attn_rows(CuModel *m, const int *pos, const int *slot, int nd, int n, int *map) {
     int *rest = map + 2 * m->max_rows;
     m->n_blocks = 0;
     m->n_rest = 0;
     for (int r = 0; r < n;) {
-        /* A row that wants logits (want NULL: every row does) is never in
-         * a run. */
-        int run = want && !want[r];
+        /* A row that wants logits is never in a run. */
+        int run = r >= nd;
         int e = r + 1;
-        while (run && e < n && !want[e] && slot[e] == slot[r] && pos[e] == pos[e - 1] + 1) e++;
+        while (run && e < n && slot[e] == slot[r] && pos[e] == pos[e - 1] + 1) e++;
         if (run && m->attn_rows_min > 0 && e - r >= m->attn_rows_min &&
             cu_attn_rows_ok(m->hd, m->dev->attn_rows)) {
             for (int b = r; b < e; b += CU_ATTN_RB) {
@@ -2395,31 +2610,76 @@ int cu_model_same_kernel_rows(const CuModel *m, int rows) {
     return lim > rows ? lim : rows;
 }
 
+/* Row r's class in stage_meta's device order: 2, a row that wants no
+ * logits (a prompt row); 1, a prompt chunk's last row (wanting logits,
+ * right after a row of its slot's previous position that wants none);
+ * else 0, a decode row (and every wanted row when merge is set). */
+static int row_class(const DvStep *st, int r, int merge) {
+    const unsigned char *w = st->want;
+    if (w && !w[r]) return 2;
+    if (merge || r == 0 || !w || w[r - 1]) return 0;
+    return st->slot[r - 1] == st->slot[r] && st->pos[r - 1] == st->pos[r] - 1;
+}
+
 /* The host side of a step for m: the rows, positions, slots and wanted
- * rows into its meta buffer, and the attention plan. Returns the rows
- * that want logits (0 on a part without the head), or -1 for a bad row. */
+ * rows into its meta buffer, and the attention plan. The device holds the
+ * step's rows in three classes, each in step order: decode rows (wanting
+ * logits; m->n_gr of them), then the last rows of prompt chunks (wanting
+ * logits: a row right after a row of its slot's previous position that
+ * wants none), then the prompt rows that want none; m->n_dec counts the
+ * first two. mm() runs decode rows by their own count and the rest on
+ * the prompt rows' GEMM, so a prompt's last row runs with its chunk (the
+ * engine never cuts a prompt's last row alone: batch_core.c plan). The
+ * head's idx lists the device row of each wanted row in step order, and a
+ * part without the head that of each step row, which record_out gathers
+ * the rows back by. Returns the rows that want logits (0 on a part
+ * without the head), or -1 for a bad row. */
 static int stage_meta(CuModel *m, const DvStep *st) {
     int n = st->n, dim = m->dim, R = m->max_rows;
-    /* Host side: the rows (embeddings or the previous part's), positions,
-     * slots and the wanted rows' indexes into the pinned meta buffer. */
     float *xh = (float *)m->meta_h;
     int *posb = (int *)(m->meta_h + (size_t)R * dim * 4), *slotb = posb + R, *idx = slotb + R;
-    if (!m->first) memcpy(xh, st->x, (size_t)n * dim * 4);
-    int nw = 0;
+    const unsigned char *w = st->want;
+    /* Each row's class, and where each class starts in the device order.
+     * A chunk's last row before a decode row in the step (batch_core puts
+     * decode rows first) would take the wanted rows out of step order:
+     * such a step runs every wanted row as a decode row (merge). */
+    int at[3] = { 0, 0, 0 }, merge = 0;
     for (int r = 0; r < n; r++) {
         if (st->pos[r] < 0 || st->pos[r] >= m->max_seq || st->slot[r] < 0 || st->slot[r] >= m->n_slots) return -1;
-        if (m->first) {
-            int t = st->tokens[r];
-            if (t < 0 || t >= m->vocab) memset(xh + (size_t)r * dim, 0, (size_t)dim * 4);
-            else g_host->embed_token(xh + (size_t)r * dim, t, m->w->embd_f32, m->w->token_embedding_table, dim);
-        }
-        posb[r] = st->pos[r];
-        slotb[r] = st->slot[r];
-        if (m->head && (!st->want || st->want[r])) idx[nw++] = r;
+        const int c = row_class(st, r, 0);
+        if (c == 0 && at[1] > 0) merge = 1;
+        at[c]++;
     }
-    plan_attn_rows(m, st->pos, st->slot, st->want, n, idx + R);
+    if (merge) {
+        at[0] += at[1];
+        at[1] = 0;
+    }
+    m->n_gr = at[0];
+    m->n_dec = at[0] + at[1];
+    at[2] = m->n_dec;
+    at[1] = at[0];
+    at[0] = 0;
+    /* Each device row's input (an embedding or the previous part's row),
+     * position and slot. */
+    int nw = 0;
+    for (int r = 0; r < n; r++) {
+        const int i = at[row_class(st, r, merge)]++;
+        float *row = xh + (size_t)i * dim;
+        if (!m->first) {
+            memcpy(row, st->x + (size_t)r * dim, (size_t)dim * 4);
+        } else {
+            int t = st->tokens[r];
+            if (t < 0 || t >= m->vocab) memset(row, 0, (size_t)dim * 4);
+            else g_host->embed_token(row, t, m->w->embd_f32, m->w->token_embedding_table, dim);
+        }
+        posb[i] = st->pos[r];
+        slotb[i] = st->slot[r];
+        if (!m->head) idx[r] = i;
+        else if (!w || w[r]) idx[nw++] = i;
+    }
+    plan_attn_rows(m, posb, slotb, m->n_dec, n, idx + R);
     m->run_blocks += (unsigned long long)m->n_blocks;
-    plan_attn_split(m, st->pos, idx + 3 * R);
+    plan_attn_split(m, posb, idx + 3 * R);
     return nw;
 }
 

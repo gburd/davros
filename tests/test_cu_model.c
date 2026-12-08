@@ -29,6 +29,9 @@
  *      rows on the Q8_0 path, 7 where cuBLAS takes 8): a row's logits
  *      in S-row steps have the bits of its logits in 1-row steps, and
  *      the Q8_0 GEMV on int8 tensor cores has the bits of the dp4a one;
+ *  9b. a decode row's logits whatever else is in its steps (prompt chunks
+ *      of 1 to 64 rows, other decode rows), and a prompt's in one step or
+ *      in chunks among decode rows: the same bits (row 5-147);
  *  10. a device limited to 16 KiB of shared memory per block, which the
  *      tensor-core prompt attention does not fit: prompts fall back to
  *      the one-row attention kernel;
@@ -307,6 +310,30 @@ static int room_for_copy(const CuModel *gm, const char *what) {
 static int fwd(CuModel *g, const int *tk, const int *ps, const int *sl, const unsigned char *wt, int n, float *out) {
     DvStep s = { n, tk, NULL, ps, sl, wt };
     return cu_model_forward(g, &s, out);
+}
+
+/* Part 9b's steps: up to MIX_ROWS rows, appended a slot's run at a time. */
+#define MIX_ROWS 96
+typedef struct {
+    int n, tk[MIX_ROWS], ps[MIX_ROWS], sl[MIX_ROWS];
+    unsigned char wt[MIX_ROWS];
+} MixStep;
+
+/* Appends slot's positions [p0, p0 + count) to s, the last row wanting
+ * logits when want is set. A row's token follows from its position and
+ * slot / 2: slots 2k and 2k + 1 hold the same tokens.
+ * Returns the index of the appended run's wanted row among the step's
+ * wanted rows (its logits' row), or -1. */
+static int mix_add(MixStep *s, int slot, int p0, int count, int want) {
+    int at = 0;
+    for (int i = 0; i < s->n; i++) at += s->wt[i];
+    for (int i = 0; i < count && s->n < MIX_ROWS; i++, s->n++) {
+        s->tk[s->n] = 1 + (37 * (p0 + i) + 101 * (slot / 2)) % 1000;
+        s->ps[s->n] = p0 + i;
+        s->sl[s->n] = slot;
+        s->wt[s->n] = want && i == count - 1;
+    }
+    return want && count > 0 ? at : -1;
 }
 
 /* Part 6: layers [0, L/2) and [L/2, L) as two parts, hidden rows handed
@@ -924,6 +951,90 @@ static void batch_invariance(CuDev *d, const LoadedModel *M) {
     }
     cu_gemv_q8_mma_rows(prev > 0 ? prev : 0);
     free(all); free(one);
+    cu_model_free(g);
+}
+
+/* Part 9b (row 5-147, ROADMAP 3.18): a request's logits whatever else
+ * is in its steps. Slot 0 decodes D tokens alone, in 1-row steps; slot 1
+ * the same tokens with another slot's prompt chunk in each step, 1 to 64 rows
+ * (each size takes other kernels on master: the GEMV, cu_kq_gemm,
+ * cuBLAS at other row counts), with or without more decode rows: the
+ * same bits at every step. And a prompt of P rows in one step against the
+ * same tokens in another slot, cut into chunks that share their steps
+ * with decode rows: the same KV (the next row's logits) and the same
+ * first logits. */
+static void mixed_invariance(CuDev *d, const LoadedModel *M) {
+    enum { D = 6, P = 40 };
+    static const int chunk[D] = { 1, 7, 9, 17, 33, 64 };
+    char err[256] = "";
+    const int V = M->config.vocab_size;
+    CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers, 8,
+                                 256, MIX_ROWS, err, sizeof(err));
+    TEST_ASSERT(g != NULL, "upload the model (8 slots, 96 rows)");
+    float *ref = (float *)malloc((size_t)D * V * sizeof(float));
+    float *out = (float *)malloc((size_t)8 * V * sizeof(float));
+    MixStep *s = (MixStep *)malloc(sizeof(MixStep));
+    if (!g || !ref || !out || !s) { printf("  %s\n", err); free(ref); free(out); free(s); cu_model_free(g); return; }
+    /* Slot 0 alone: positions 0 .. D - 1, one row a step. */
+    for (int p = 0; p < D; p++) {
+        s->n = 0;
+        mix_add(s, 0, p, 1, 1);
+        TEST_ASSERT(fwd(g, s->tk, s->ps, s->sl, s->wt, s->n, ref + (size_t)p * V) == 0, "slot 0 alone");
+    }
+    /* Slot 1, slot 0's tokens in mixed steps: its row first or last,
+     * with a prompt chunk of slot 2 or 3 and, every other step, a decode
+     * row of slot 4. */
+    int exact = 0, at2 = 0, at3 = 0;
+    for (int p = 0; p < D; p++) {
+        s->n = 0;
+        const int pc = p % 2 ? 3 : 2, k = chunk[p];
+        int *at = pc == 2 ? &at2 : &at3;
+        if (p % 3 == 1) mix_add(s, pc, *at, k, 0);
+        if (p % 2) mix_add(s, 4, p / 2, 1, 1);
+        int me = mix_add(s, 1, p, 1, 1);
+        if (p % 3 != 1) mix_add(s, pc, *at, k, 0);
+        *at += k;
+        TEST_ASSERT(fwd(g, s->tk, s->ps, s->sl, s->wt, s->n, out) == 0, "mixed step");
+        exact += memcmp(out + (size_t)me * V, ref + (size_t)p * V, (size_t)V * sizeof(float)) == 0;
+    }
+    printf("  mixed steps: a decode row with prompt chunks of 1-64 rows, %d/%d bit-identical\n", exact, D);
+    TEST_ASSERT(exact == D, "a decode row's logits do not depend on the step's other rows");
+    /* A prompt of P rows in one step (slot 6, of mix_add's tokens for
+     * slots 6 and 7) against the same tokens cut into chunks (slot 7): 5,
+     * 16 and 19 rows, slot 5's decode row in front of each; 38 and 2 rows
+     * alone (the engine's cut where the last chunk would have been one
+     * row: batch_core.c plan); 38 and 2 rows behind decode rows of slots 4
+     * and 5. After each, the next row alone in both slots. Each cut
+     * writes positions 0 .. P - 1 of slot 7 again, all that its rows read. */
+    static const int cuts[3][4] = { { 5, 16, 19, 0 }, { 38, 2, 0, 0 }, { 38, 2, 0, 0 } };
+    s->n = 0;
+    int me = mix_add(s, 6, 0, P, 1);
+    TEST_ASSERT(fwd(g, s->tk, s->ps, s->sl, s->wt, s->n, out) == 0, "prompt in one step");
+    memcpy(ref, out + (size_t)me * V, (size_t)V * sizeof(float));
+    s->n = 0;
+    mix_add(s, 6, P, 1, 1);
+    TEST_ASSERT(fwd(g, s->tk, s->ps, s->sl, s->wt, s->n, ref + V) == 0, "next row of the one-step prompt");
+    int same = 0;
+    for (int k = 0, dp = 0; k < 3; k++) {
+        for (int c = 0, p0 = 0; cuts[k][c]; p0 += cuts[k][c], c++) {
+            const int last = !cuts[k][c + 1];
+            s->n = 0;
+            if (k != 1) mix_add(s, 5, dp++, 1, 1);
+            if (k == 2) mix_add(s, 4, 3 + c, 1, 1);   /* slot 4 holds positions 0-2 */
+            me = mix_add(s, 7, p0, cuts[k][c], last);
+            TEST_ASSERT(fwd(g, s->tk, s->ps, s->sl, s->wt, s->n, out) == 0, "prompt chunk");
+        }
+        int ok = memcmp(out + (size_t)me * V, ref, (size_t)V * sizeof(float)) == 0;
+        s->n = 0;
+        mix_add(s, 7, P, 1, 1);
+        TEST_ASSERT(fwd(g, s->tk, s->ps, s->sl, s->wt, s->n, out) == 0, "next row");
+        ok &= memcmp(out, ref + V, (size_t)V * sizeof(float)) == 0;
+        printf("  a %d-row prompt in one step and in chunks (cut %d): %s\n", P, k,
+               ok ? "bit-identical" : "DIFFERS");
+        same += ok;
+    }
+    TEST_ASSERT(same == 3, "a prompt's KV and first logits do not depend on its chunks");
+    free(ref); free(out); free(s);
     cu_model_free(g);
 }
 
@@ -1808,6 +1919,7 @@ int main(void) {
         else if (room_for_copy(gm, "8-bit activations"))
             q8_activations(d, &M, tp, seq);
         if (room_for_copy(gm, "batch invariance")) batch_invariance(d, &M);
+        if (room_for_copy(gm, "mixed steps")) mixed_invariance(d, &M);
         if (room_for_copy(gm, "K-quant batch invariance")) kq_invariance(d, &M);
         if (room_for_copy(gm, "copies and none")) copies_invariance(d, &M);
         if (room_for_copy(gm, "prompt chunks")) prompt_chunks(d, &M);

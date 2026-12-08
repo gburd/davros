@@ -4,6 +4,52 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-08: CUDA rows by role, prompt rows on a fixed cuBLASLt algorithm (wip/w9-cuda, row 5-147)
+
+- What: cu_model.c's `stage_meta` orders a step's rows on the device in three classes, each in
+  step order: decode rows (want logits; `n_gr`), the last rows of prompt chunks (want logits,
+  right after a row of the slot's previous position that wants none; `row_class`), then prompt
+  rows (`n_dec` counts the first two). `mm()` runs decode rows by their own count (`mm_by_rows`:
+  the GEMV, `cu_kq_gemm` or cuBLAS, the old table) and the rest on cuBLAS wherever the part's
+  steps take cuBLAS for that weight at all (`gemm_from <= max_rows`), else the GEMV with the
+  others. Each weight shape that can GEMM gets one cuBLASLt plan (`lt_plans`, `lt_pick`: the
+  heuristic's first algorithm at 128 rows that `cublasLtMatmulAlgoCheck` accepts at 1 and
+  max_rows, alignments from the row strides); `gemm_rows` calls it at any row offset. The head
+  runs its wanted rows by their count, as before. The graph key takes `n_gr` and `n_dec`;
+  `plan_attn_rows` takes the wanted count (they lead); a part without the head gathers its
+  hidden rows back to step order (`cu_gather_rows` by `idx`). A step whose chunk-last row comes
+  before a decode row in step order runs all its wanted rows as decode rows (`merge`), since
+  the head's logits must stay in step order; batch_core plans decode rows first, so it does not
+  happen there.
+- batch_core.c `plan`: on device parts (`n_parts > 0`) a prompt chunk that would leave the
+  prompt's last row alone for the next step stops one row short, so the last chunk has 2 rows: a
+  lone last row would be a decode row (the GEMV) and get other bits than in a chunk (the GEMM).
+  The prompt takes as many steps either way. A CPU-only core (`n_parts` 0) keeps its cut: the
+  CPU's batched pass gives a row the same bits at any row count.
+- Rejected (a): the chunk's last row as a decode row cost every prompt step one 1-row GEMV pass
+  (T4, 1.7B: 64-row prompt +36% Q8_0 / +44% Q4_K_M, 512-row +8.3% / +10.6%). (c) a DvStep flag
+  for a prompt's last row needs an ABI bump that (b) avoids.
+- Why: `mm()` picked a weight's kernel by the step's whole row count, so a prompt chunk in a
+  step moved decode rows off the GEMV, and `cublasGemmEx` picks an algorithm per m, and a row's
+  bits change with m (T4 probe: row 0 differs between m=1 and every m>=2). A fixed algorithm
+  gives every row the same bits at every m 1..512 and every offset (probe4, 27-37 per shape).
+- Pick rows: over m 1..512 and ten shapes on a T4 (probe5), the summed time against GemmEx's own
+  pick was 1.19x at a 64 pick, 1.089x at 128, 1.14x at 256 and 1.16x at 512.
+- Cost (T4, 1.7B, 6 rounds vs master and an A/A): 64-row prompt step +4.2% (22.8 vs 21.9 ms,
+  Q8_0 and Q4_K_M), 512-row +1.0-1.6%, decode at 1-32 rows within A/A. nsys: +0.73 of +0.82 ms
+  in the GEMMs (GemmEx 64-row tiles, the plan's 128-row ones). Pick 64: p64 = master, p512 +18%;
+  pick 256: +9% both. probe4: no bit-identical group is faster over 64-512 rows than one
+  algorithm, so a choice by m within a group would not recover it. Shipped at 128 (lead).
+- Not changed: MoE layers (router and experts still by n; a proposed row). HIP is not batch
+  invariant yet: hipblasGemmEx for prompt rows (no hipBLASLt in the container; a proposed row).
+- Tests: test_cu_model part 9b (`mixed_invariance`): fails on master (decode 3/6, prompt chunks
+  0/2); planting mm() by count fails both, GemmEx for the prompt rows fails the chunk check;
+  a 40-row prompt cut 38 + 2 alone and behind decode rows, bit-identical. test_engine
+  `last_row_test`: fails with the batch_core cut planted out (a 37-token prompt in 36-row steps
+  ran 36 + 1).
+- Affected: src/cuda/cu_model.c, include/cuda/cu_compat.h, src/engine/batch_core.c, Makefile
+  and CMakeLists.txt (cublasLt), tests/test_cu_model.c, tests/test_engine.c.
+
 ### 2026-12-08: CMake builds on FreeBSD (wip/w9-tests, row 4-36)
 
 - What: CMakeLists.txt links librt on FreeBSD (`DAVROS_LIBRT`, on the imported libxtc targets'

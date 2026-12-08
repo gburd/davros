@@ -276,7 +276,7 @@ CUDA_ARCH ?= native
 CUDA_ARCH_FLAGS ?= -arch=$(CUDA_ARCH)
 NVCC      ?= $(CUDA_HOME)/bin/nvcc
 CU_CFLAGS  = -DDAVROS_HAS_CUDA -isystem $(CUDA_HOME)/include
-CU_LIBS    = -L$(CUDA_HOME)/lib64 -Wl$(comma)-rpath$(comma)$(CUDA_HOME)/lib64 -lcublas -lcudart
+CU_LIBS    = -L$(CUDA_HOME)/lib64 -Wl$(comma)-rpath$(comma)$(CUDA_HOME)/lib64 -lcublasLt -lcublas -lcudart
 CU_MOD     := build/davros-cuda.so
 CU_MOD_OBJS := $(patsubst src/%.c,build/cumod/%.o,$(wildcard src/cuda/*.c)) \
                $(patsubst src/%.cu,build/cumod/%.cu.o,$(wildcard src/cuda/*.cu))
