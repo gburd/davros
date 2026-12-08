@@ -59,7 +59,7 @@ prompt per request, `ignore_eos`. Output tokens per second at concurrency 1 / 4 
 | Cortex-X1C (wixa), 4 threads, SmolLM2-1.7B Q8_0, 256 in / 64 out, 2026-11-29 | 10.1 / 19.0 / 22.5 | 9.9 / 20.3 / 21.3 | | | [cpu-prefill-2026-11-29](reports/cpu-prefill-2026-11-29.md) |
 | Core Ultra 7 258V, 8 threads, SmolLM2-1.7B Q8_0, 2026-11-27 | 19.3 / 28.0 / 30.0 | 17.4 / 24.9 / 27.1 | | | [npu-openvino-wini](reports/npu-openvino-wini-2026-11-25.md), Stage 4 item 6 |
 | RTX 3070 Ti Laptop (Vulkan), per-step GPU time against llama.cpp `llama-bench`, 2026-11-30 | decode at parity on SmolLM2-1.7B and 7B, Q8_0 and Q4_K_M; 512-token prompt step at parity on 1.7B Q8_0 (5680 vs 5607 tok/s), 80% of llama.cpp on 7B Q8_0, 57-71% on Q4_K_M | | | | [vulkan-2026-11-30](reports/vulkan-2026-11-30.md) |
-| Apple M4, 4 threads, SmolLM2-1.7B Q8_0, 64-token replies, 2026-11-27 | 27.7 / 55.4 / 62.5 | 30.2 / 70.9 / 88.4 | | | Stage 4 item 5 |
+| Apple M4, 4 threads, SmolLM2-1.7B Q8_0, 64-token replies, 2026-11-27 (before the NEON tiles and 4-29; to re-measure) | 27.7 / 55.4 / 62.5 | 30.2 / 70.9 / 88.4 | | | Stage 4 item 5 |
 | SpacemiT X1 (riscv64 RVV), 8 cores, SmolLM2-1.7B decode, 2026-11-26 | 1.6x to 2.6x llama.cpp by quant | | | | [rvv-2026-11-25](reports/rvv-2026-11-25.md) |
 
 On a GPU, davros at 16 requests matches or passes vLLM on models up to 7B, but its time to first
@@ -897,7 +897,9 @@ to follow.
    after two macOS fixes: the per-thread scratch buffers' exit hook read thread-local storage
    dyld had freed, and free RAM was all of physical memory. SmolLM2-1.7B Q8_0 serving at 4
    threads, 64-token replies, against llama.cpp's CPU build (`6d8a888`, Metal off): c1 27.7
-   tok/s against 30.2, c4 55.4 against 70.9, c16 62.5 against 88.4. Open: the batched NEON
+   tok/s against 30.2, c4 55.4 against 70.9, c16 62.5 against 88.4. These predate the Q8_0
+   sdot lane tile (`cd020dc7`), the i8mm tiles (`14e0f8c6`) and clang's `-mcpu=native` (row
+   4-29), so they are re-measured on master before any kernel work. Open: the batched NEON
    path on the M4 (c16 TPOT 220 ms against 81), x86-64 macOS, Metal. macOS CI: no standing
    runner; EC2 Mac instances when a change needs them, owner 2026-12-07.)
 6. Each platform's GPU path: Vulkan on FreeBSD (nuc's Radeon) and Windows (Arc, wini/wixi), CUDA
