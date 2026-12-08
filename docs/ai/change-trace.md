@@ -4,6 +4,16 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-07: a killed writer frees a dead server's write (wip/w9-xtc, row 3-82)
+
+- What: kvstore.c's `write_one` frees a write whose server has died (its `'D'` cast fails
+  with `XTC_E_INVAL`) before `xtc_mask_leave`, not after.
+- Why: a kill that reached the writer during that write is latched by the mask and acted on at
+  the leave, which unwinds the writer; the free after it never ran, and the write's
+  `KvPending` and checkpoint leaked (9600 bytes for a 64-position test checkpoint). It needs a
+  server death and a writer kill in the same write; the store DST found it.
+- Affected: src/kv_cache/kvstore.c, tests/test_kv_disk.c (`restart_pending_kill_driver`).
+
 ### 2026-12-07: a server restart frees the deferred asks (wip/w9-xtc, row 3-84)
 
 - What: kvstore.c's `on_init` replies 0 to each of a dead predecessor's saved asks (the

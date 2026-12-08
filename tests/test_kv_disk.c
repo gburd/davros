@@ -1402,6 +1402,29 @@ static void restart_pending_driver(void *arg) {
     atomic_store(&g_ldone, 1);
 }
 
+/* As above, and the writer is killed in that write too: the kill waits
+ * for the write and its 'D' (masked), and the writer frees the dead
+ * server's write before it unwinds (LeakSanitizer reports it otherwise). */
+static void restart_pending_kill_driver(void *arg) {
+    (void)arg;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    fill(11, 64);
+    RunState s = state(g_k, g_v);
+    int a[64];
+    for (int i = 0; i < 64; i++) a[i] = 9300 + i;
+    TEST_ASSERT_EQ(kvstore_put_state(&g_ls, key0, &s, a, 64, KV_DISK_COLD), 0, "put A");
+    (void)xtc_proc_sleep(100LL * 1000000LL);   /* the writer is in A's 300 ms write */
+    TEST_ASSERT_EQ(g_ls.n_pending, 1, "A is pending");
+    restart_server();
+    xtc_pid_t wr = XTC_PID_NONE;
+    TEST_ASSERT(xtc_reg_get(g_ls.reg, KVSTORE_WRITER, &wr) == XTC_OK, "the writer is named");
+    TEST_ASSERT(xtc_exit_pid(wr, 9) == XTC_OK, "kill the writer in the write");
+    (void)xtc_proc_sleep(400LL * 1000000LL);   /* A's write ends, finds the server gone */
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.inflight), 0,
+                   "the dead server's write is given back once");
+    atomic_store(&g_ldone, 1);
+}
+
 /* A shutdown put's ask, deferred behind a pending write, when the server
  * is killed: the asker's call ends with the server, and the next server
  * frees the saved ask (LeakSanitizer reports it otherwise) and still
@@ -1471,6 +1494,7 @@ static void test_writer_protocol(void) {
     g_lbudget = 0;
     run_store_app(restart_open_put_driver);
     run_store_app(restart_pending_driver);
+    run_store_app(restart_pending_kill_driver);
     run_store_app(restart_ask_driver);
 }
 

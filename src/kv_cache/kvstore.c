@@ -334,7 +334,8 @@ static int pending_held(const KvStore *k, uint64_t kv_key, const int *tokens, in
  * drains it one message at a time and never waits on the writer, so room
  * comes (row 3-73). Any other failure to tell the server ends the writer,
  * whose DOWN makes the server drop what it handed over, and the
- * supervisor restarts it. */
+ * supervisor restarts it. A dead server's write is freed while still
+ * masked: a kill that came during the write unwinds at the leave. */
 static void write_one(const KvWriteMsg *w) {
     (void)xtc_mask_enter();
     XTC_INJECTION_POINT("davros.kvstore.write");   /* tests: a slow disk */
@@ -344,13 +345,12 @@ static void write_one(const KvWriteMsg *w) {
         (void)xtc_proc_sleep(1000000LL);
         rc = xtc_svr_cast(w->from, &d, sizeof(d));
     }
-    (void)xtc_mask_leave();
     if (rc == XTC_E_INVAL) {   /* the server is dead */
         ckpt_free(w->p->c);
         free(w->p);
-    } else if (rc != XTC_OK) {
-        (void)xtc_exit_self(rc);
     }
+    (void)xtc_mask_leave();
+    if (rc != XTC_OK && rc != XTC_E_INVAL) (void)xtc_exit_self(rc);
 }
 
 /* On the app's drain: monitors the server, so the writer ends after it
