@@ -3078,6 +3078,45 @@ static void CUDART_CB tp_test_late(void *arg) {
     while (mono_ns() < until) {}
 }
 
+/* One rank's launch of a tensor-parallel step whose every rank has a
+ * graph (cu_tp_begin): its start event, the test hold, the graph. On the
+ * thread run_par gives it, which needs the rank's device current; each
+ * call writes only its own rank's state. */
+typedef struct {
+    CuTp            *g;
+    cudaGraphExec_t *gx;
+} TpLaunch;
+
+static void tp_launch_rank(void *arg, int r) {
+    const TpLaunch *tl = (const TpLaunch *)arg;
+    CuTp *g = tl->g;
+    CuModel *m = g->rank[r];
+    CuDev *d = m->dev;
+    cudaSetDevice(d->index);
+    d->cur ^= 1;
+    d->chained = d->collected;
+    d->collected = 0;
+    m->failed = cudaEventRecord(d->ev_start[d->cur], d->stream) != cudaSuccess;
+    if (r == g->slow && cudaLaunchHostFunc(d->stream, tp_test_late, &g->slow_ns) != cudaSuccess)
+        m->failed = 1;
+    if (tl->gx && r != g->drop && cudaGraphLaunch(tl->gx[r], d->stream) != cudaSuccess)
+        m->failed = 1;
+}
+
+/* Each rank's graph launch costs the host about 0.7 ms at 72B (5-139),
+ * so launched one after another the first rank starts 2 ms before the
+ * last and waits for it in every all-reduce: the host's pool launches
+ * them at once (DvHost.run_par), rank by rank where the host has none
+ * (or DAVROS_CU_TP_SERIAL=1, tests and A/B). */
+static int tp_launch_serial(void) {
+    static int serial = -1;
+    if (serial < 0) {
+        const char *e = getenv("DAVROS_CU_TP_SERIAL");
+        serial = e && e[0] == '1';
+    }
+    return serial;
+}
+
 int cu_tp_begin(CuTp *g, const DvStep *st, int *fence_fd) {
     *fence_fd = -1;
     CuModel *m0 = g ? g->rank[0] : NULL;
@@ -3105,18 +3144,12 @@ int cu_tp_begin(CuTp *g, const DvStep *st, int *fence_fd) {
         gx[r] = graph_for(m, st->n, m->head ? nw : 0);   /* every head rank its vocab slice */
         all &= gx[r] != NULL;
     }
-    for (int r = g->n - 1; r >= 0; r--) {
-        CuModel *m = g->rank[r];
-        CuDev *d = m->dev;
-        cudaSetDevice(d->index);
-        d->cur ^= 1;
-        d->chained = d->collected;
-        d->collected = 0;
-        m->failed = cudaEventRecord(d->ev_start[d->cur], d->stream) != cudaSuccess;
-        if (r == g->slow && cudaLaunchHostFunc(d->stream, tp_test_late, &g->slow_ns) != cudaSuccess)
-            m->failed = 1;
-        if (all && r != g->drop && cudaGraphLaunch(gx[r], d->stream) != cudaSuccess) m->failed = 1;
-    }
+    TpLaunch tl = { g, all ? gx : NULL };
+    const int par = all && !tp_launch_serial() && g_host && g_host->abi >= DV_ABI_RUN_PAR &&
+                    g_host->size >= offsetof(DvHost, run_par) + sizeof(g_host->run_par) &&
+                    g_host->run_par && g_host->run_par(tp_launch_rank, &tl, g->n) == 0;
+    for (int r = g->n - 1; !par && r >= 0; r--) tp_launch_rank(&tl, r);
+    cudaSetDevice(m0->dev->index);   /* run_par's caller ran any rank */
     if (!all) {
         for (int r = g->n - 1; r >= 0; r--) {
             if (r == g->drop) continue;

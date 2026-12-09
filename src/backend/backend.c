@@ -32,10 +32,13 @@
 #include <math.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <xtc.h>
+#include <xtc_par.h>
 
 #if defined(_WIN32)
 #include <io.h>
@@ -95,10 +98,63 @@ static int wait_offload(DvWaitFn fn, void *arg) {
     return 0;
 }
 
+/* DvHost.run_par: the calls run on one xtc_par pool, made at the first
+ * call with one worker per item (a tensor-parallel group's ranks, fixed
+ * for the process) up to the CPUs this process may use (xtc_ncpus), the
+ * device thread being worker 0. The pool polls 20 us between dispatches
+ * (a step's launches come once a step, not back to back), so its threads
+ * sleep while the GPU runs. One dispatch at a time: the pool refuses a
+ * second (XTC_E_STATE), and so does run_par, at once, with an atomic it
+ * takes first. Under the simulator xtc_par steps its workers on the
+ * caller's thread, in the run's seeded order. */
+typedef struct {
+    void (*fn)(void *arg, int i);
+    void *arg;
+} RunPar;
+
+static xtc_par_t *g_run_par;
+static int g_run_par_failed;           /* the pool could not be made: none from now on */
+static atomic_int g_run_par_busy;
+static pthread_mutex_t g_run_par_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void run_par_items(void *arg, int worker, int start, int end) {
+    (void)worker;
+    const RunPar *rp = (const RunPar *)arg;
+    for (int i = start; i < end; i++) rp->fn(rp->arg, i);
+}
+
+static xtc_par_t *run_par_pool(int items) {
+    pthread_mutex_lock(&g_run_par_lock);
+    if (!g_run_par && !g_run_par_failed) {
+        int n = xtc_ncpus();
+        xtc_par_opts_t o = XTC_PAR_OPTS_INIT;
+        o.n_workers = n < items ? n : items;
+        o.spin_ns = 20000;
+        o.name = "dv-par";
+        if (xtc_par_create(&o, &g_run_par) != XTC_OK) {
+            g_run_par = NULL;
+            g_run_par_failed = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_run_par_lock);
+    return g_run_par;
+}
+
+static int run_par(void (*fn)(void *arg, int i), void *arg, int n) {
+    if (!fn || n < 1 || n > DV_TP_MAX) return -1;
+    int idle = 0;
+    if (!atomic_compare_exchange_strong(&g_run_par_busy, &idle, 1)) return -1;
+    xtc_par_t *p = run_par_pool(n);
+    RunPar rp = { fn, arg };
+    int rc = p ? xtc_par_run(p, run_par_items, &rp, n, 1) : XTC_E_STATE;
+    atomic_store(&g_run_par_busy, 0);
+    return rc == XTC_OK ? 0 : -1;
+}
+
 static const DvHost g_host = {
     sizeof(DvHost), DV_BACKEND_ABI, DV_BUILD_THIS, embed_token, rope_precompute_freqs_ff, step_gap,
     gguf_dequant, (uint32_t)sizeof(EncoderWeights), (uint32_t)sizeof(EncLayer), kv_strategy_kv_type,
-    wait_offload,
+    wait_offload, run_par,
 };
 
 const DvHost *dv_backend_host(void) { return &g_host; }

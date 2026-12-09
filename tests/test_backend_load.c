@@ -37,6 +37,7 @@
 #include <string.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <unistd.h>
 #include <xtc.h>
@@ -437,6 +438,51 @@ static void test_fence_wait(void) {
 }
 #endif
 
+/* DvHost.run_par (ABI 22, row 5-186): n calls of 30 ms each run at once
+ * (all in under twice one call's time), each item exactly once, on n
+ * different threads where the host has n CPUs; a call made while one
+ * runs, and n outside 1 .. DV_TP_MAX, run nothing and return -1. */
+typedef struct {
+    atomic_int ran[DV_TP_MAX];
+    pthread_t  who[DV_TP_MAX];
+    atomic_int nested_rc;
+} ParProbe;
+
+static void par_item(void *arg, int i) {
+    ParProbe *pp = (ParProbe *)arg;
+    atomic_fetch_add(&pp->ran[i], 1);
+    pp->who[i] = pthread_self();
+    if (i == 0) atomic_store(&pp->nested_rc, dv_backend_host()->run_par(par_item, pp, 1));
+    (void)xtc_thrd_sleep_ns(30LL * 1000 * 1000);
+}
+
+static void test_run_par(void) {
+    const DvHost *h = dv_backend_host();
+    TEST_ASSERT(h->abi >= DV_ABI_RUN_PAR && h->run_par, "the host offers run_par");
+    if (!h->run_par) return;
+    const int n = 4;
+    ParProbe pp;
+    memset(&pp, 0, sizeof(pp));
+    atomic_store(&pp.nested_rc, 7);
+    int64_t t0 = xtc_clock_mono();
+    int rc = h->run_par(par_item, &pp, n);
+    double ms = (double)(xtc_clock_mono() - t0) / 1e6;
+    int once = 1;
+    for (int i = 0; i < n; i++) once &= atomic_load(&pp.ran[i]) == 1;
+    TEST_ASSERT(rc == 0 && once, "run_par runs each item once");
+    TEST_ASSERT(atomic_load(&pp.nested_rc) == -1, "a run_par while one runs is refused");
+    if (xtc_ncpus() >= n) {
+        int distinct = 1;
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < i; j++) distinct &= !pthread_equal(pp.who[i], pp.who[j]);
+        TEST_ASSERT(ms < 60.0 && distinct, "the items run at once, each on its own thread");
+        printf("  run_par: 4 x 30 ms in %.1f ms\n", ms);
+    }
+    TEST_ASSERT(h->run_par(par_item, &pp, 0) == -1 &&
+                    h->run_par(par_item, &pp, DV_TP_MAX + 1) == -1,
+                "run_par refuses an item count outside 1 .. DV_TP_MAX");
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     tn_simd_init();
@@ -444,6 +490,7 @@ int main(int argc, char **argv) {
 #if !defined(_WIN32)
     test_fence_wait();
 #endif
+    test_run_par();
     /* The fake modules: in $DAVROS_BACKEND_PATH (CMake), else beside this
      * binary (make). */
     char mods[4096];

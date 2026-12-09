@@ -77,7 +77,11 @@
  * ABI, a last part's step whose rows want no logits cannot report a
  * failure (its end returns NULL either way). */
 #define DV_ABI_STEP_STATUS 21
-#define DV_BACKEND_ABI DV_ABI_STEP_STATUS
+/* The ABI that added DvHost.run_par (row 5-186: a tensor-parallel step
+ * launches its ranks at once on the host's pool): a host of an older ABI
+ * has none, and the caller runs the items itself. */
+#define DV_ABI_RUN_PAR 22
+#define DV_BACKEND_ABI DV_ABI_RUN_PAR
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -167,6 +171,14 @@ typedef struct {
      * step it can wait on): end then waits itself. begin returns *fence_fd
      * -1 either way. ABI 14. */
     int (*wait_offload)(DvWaitFn fn, void *arg);
+    /* Runs fn(arg, i) once for each i in [0, n) at once, the caller taking
+     * part as one of the workers, and returns when every call has
+     * returned: 0, or -1 when it ran none (n out of range, or another
+     * run_par in flight), and the caller then runs them itself. For a few
+     * calls of tens of microseconds to a millisecond each that must not
+     * wait for one another, such as one launch per device (5-186); the
+     * calls may not wait on each other. From the device thread. ABI 22. */
+    int (*run_par)(void (*fn)(void *arg, int i), void *arg, int n);
 } DvHost;
 
 /* The MoE split (docs/design/moe-split.md): the host runs the

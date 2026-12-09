@@ -4,6 +4,32 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: a tensor-parallel step launches its ranks at once (wip/w9-xtc3, row 5-186)
+
+- What: DvHost.run_par (backend ABI 22, DV_ABI_RUN_PAR) runs fn(arg, i) for each of n items at
+  once on one libxtc xtc_par pool (min(xtc_ncpus(), n) workers named dv-par, the calling device
+  thread as worker 0), one dispatch at a time. cu_tp_begin hands each rank's start event and
+  graph launch to it, so the ranks' graphs are launched together instead of rank 3 first and
+  rank 0 last. DAVROS_CU_TP_SERIAL=1 (tests, A/B) and a host without run_par launch rank by rank
+  as before; a step without a graph for every rank is unchanged.
+- Why: 5-139 measured 0.69 ms of host time per cudaGraphLaunch at 72B on a T4, so the four
+  launches staggered the ranks by up to 2.1 ms and the early ranks waited in every all-reduce.
+- Caveats: DV_BACKEND_ABI_MIN stays 7; only the host's g_host initializer grows. The CUDA module
+  keeps linking no libxtc: the pool is the host's. --isolate-engine refuses tensor parallel, so a
+  child never runs a TP step. Under the simulator xtc_par steps virtual workers on the caller.
+- Tests: test_backend_load test_run_par (4 x 30 ms in about 33 ms on distinct threads, each item
+  once, a nested call and n out of range refused); tests/dst/engine.c runs run_par over 2 to 4
+  items under the simulator before each seed (each once, the order in the fingerprint).
+- Measured (g4dn.12xlarge, 4 x T4 on PHB, NCCL 2.28.9, graph-level nsys at c1): the ranks'
+  start spread per step 0.73 -> 0.01 ms at 7B Q4_K_M and 2.17 -> 0.01 ms at 72B Q4_K_M; device
+  0's idle between its graphs 0.97 -> 0.26 ms (7B) and 2.84 -> 0.67 ms (72B). 7B server tok/s, 6
+  interleaved rounds against master with an A/A: c1 +2.2%, c4 +1.4%, c16 +1.1%; the branch with
+  DAVROS_CU_TP_SERIAL=1 equals master. 72B, 3 rounds: c1 +1.1%, c4 +0.7%, c16 +0.1% (A/A within
+  0.1%); davros_gpu_step_gap_seconds 3.3 -> 2.3 ms a step. Greedy texts sent one at a time are
+  byte-identical.
+- Files: include/backend/backend.h, src/backend/backend.c, src/cuda/cu_model.c,
+  tests/test_backend_load.c, tests/dst/engine.c, CHANGELOG.md.
+
 ### 2026-12-09: the Vulkan and OpenVINO modules build on Windows again (wip/w9-npu, rows 4-42, 4-43)
 
 - What (4-42): `vk_model.c` probe_step()'s sync_file wait (`poll()`) sits under `!_WIN32`, as
