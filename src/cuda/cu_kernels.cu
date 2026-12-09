@@ -742,14 +742,15 @@ struct KQuarter {
  * high nibbles). Q6_K: elements 128 nn + 32 g + l .. + 15 for groups g =
  * 0..3, nn = qt / 2, l = 16 (qt % 2) (the CPU's order within a half). */
 template <int Q>
-static __device__ __forceinline__ void kq_quarter(const uint8_t *__restrict__ w, int n, int d, int j,
-                                                  int b, int qt, KQuarter &o) {
+static __device__ __forceinline__ void kq_quarter(const uint8_t *__restrict__ w, int n, int d,
+                                                  int j, int b, int qt, KQuarter &o) {
     const int nb = n / 256;
     const uint32_t m4 = 0x0f0f0f0fu;
     if (Q == 4) {
         const uint8_t *a = w + ((size_t)j * nb + b) * 144u;
         uint4 h = __ldg((const uint4 *)a);
-        uint4 q0 = __ldg((const uint4 *)(a + 16u + 32u * qt)), q1 = __ldg((const uint4 *)(a + 32u + 32u * qt));
+        uint4 q0 = __ldg((const uint4 *)(a + 16u + 32u * qt));
+        uint4 q1 = __ldg((const uint4 *)(a + 32u + 32u * qt));
         float2 dm = __half22float2(*(const __half2 *)&h.x);
         o.d = dm.x;
         o.dmin = dm.y;
@@ -768,28 +769,34 @@ static __device__ __forceinline__ void kq_quarter(const uint8_t *__restrict__ w,
         }
         o.c[0] = make_int4((int)(q0.x & m4), (int)(q0.y & m4), (int)(q0.z & m4), (int)(q0.w & m4));
         o.c[1] = make_int4((int)(q1.x & m4), (int)(q1.y & m4), (int)(q1.z & m4), (int)(q1.w & m4));
-        o.c[2] = make_int4((int)((q0.x >> 4) & m4), (int)((q0.y >> 4) & m4), (int)((q0.z >> 4) & m4),
-                           (int)((q0.w >> 4) & m4));
-        o.c[3] = make_int4((int)((q1.x >> 4) & m4), (int)((q1.y >> 4) & m4), (int)((q1.z >> 4) & m4),
-                           (int)((q1.w >> 4) & m4));
+        o.c[2] = make_int4((int)((q0.x >> 4) & m4), (int)((q0.y >> 4) & m4),
+                           (int)((q0.z >> 4) & m4), (int)((q0.w >> 4) & m4));
+        o.c[3] = make_int4((int)((q1.x >> 4) & m4), (int)((q1.y >> 4) & m4),
+                           (int)((q1.z >> 4) & m4), (int)((q1.w >> 4) & m4));
         o.sc[2] = o.sc[3] = 0;
     } else {
         const uint32_t nn = (uint32_t)qt >> 1, l = 16u * ((uint32_t)qt & 1u);
         const size_t blk = (size_t)j * nb + b;
         const uint8_t *a = w + blk * 192u;
         const uint8_t *sb = w + (size_t)d * nb * 192u + blk * 20u;
-        uint4 l0 = __ldg((const uint4 *)(a + 64u * nn + l)), l1 = __ldg((const uint4 *)(a + 64u * nn + 32u + l));
+        uint4 l0 = __ldg((const uint4 *)(a + 64u * nn + l));
+        uint4 l1 = __ldg((const uint4 *)(a + 64u * nn + 32u + l));
         uint4 qh = __ldg((const uint4 *)(a + 128u + 32u * nn + l));
-        const uint32_t s8x = __ldg((const uint32_t *)(sb + 8u * nn)), s8y = __ldg((const uint32_t *)(sb + 8u * nn + 4u));
+        const uint32_t s8x = __ldg((const uint32_t *)(sb + 8u * nn));
+        const uint32_t s8y = __ldg((const uint32_t *)(sb + 8u * nn + 4u));
         o.d = __ldg((const float *)(sb + 16));
         o.dmin = 0.0f;
         /* Group g: low nibble of l0 (g 0) or l1 (g 1), high nibble of l0
          * (g 2) or l1 (g 3); the two high bits at qh >> 2 g. */
 #define Q6C(lo, hb, sh, hs) q6_codes((((lo) >> (sh)) & m4) | ((((hb) >> (hs)) & 0x03030303u) << 4))
-        o.c[0] = make_int4(Q6C(l0.x, qh.x, 0, 0), Q6C(l0.y, qh.y, 0, 0), Q6C(l0.z, qh.z, 0, 0), Q6C(l0.w, qh.w, 0, 0));
-        o.c[1] = make_int4(Q6C(l1.x, qh.x, 0, 2), Q6C(l1.y, qh.y, 0, 2), Q6C(l1.z, qh.z, 0, 2), Q6C(l1.w, qh.w, 0, 2));
-        o.c[2] = make_int4(Q6C(l0.x, qh.x, 4, 4), Q6C(l0.y, qh.y, 4, 4), Q6C(l0.z, qh.z, 4, 4), Q6C(l0.w, qh.w, 4, 4));
-        o.c[3] = make_int4(Q6C(l1.x, qh.x, 4, 6), Q6C(l1.y, qh.y, 4, 6), Q6C(l1.z, qh.z, 4, 6), Q6C(l1.w, qh.w, 4, 6));
+        o.c[0] = make_int4(Q6C(l0.x, qh.x, 0, 0), Q6C(l0.y, qh.y, 0, 0),
+                           Q6C(l0.z, qh.z, 0, 0), Q6C(l0.w, qh.w, 0, 0));
+        o.c[1] = make_int4(Q6C(l1.x, qh.x, 0, 2), Q6C(l1.y, qh.y, 0, 2),
+                           Q6C(l1.z, qh.z, 0, 2), Q6C(l1.w, qh.w, 0, 2));
+        o.c[2] = make_int4(Q6C(l0.x, qh.x, 4, 4), Q6C(l0.y, qh.y, 4, 4),
+                           Q6C(l0.z, qh.z, 4, 4), Q6C(l0.w, qh.w, 4, 4));
+        o.c[3] = make_int4(Q6C(l1.x, qh.x, 4, 6), Q6C(l1.y, qh.y, 4, 6),
+                           Q6C(l1.z, qh.z, 4, 6), Q6C(l1.w, qh.w, 4, 6));
 #undef Q6C
         /* Scale of group g: byte 2 g + qt % 2 of the half's 8. */
         const uint32_t odd = (uint32_t)qt & 1u;
@@ -839,8 +846,8 @@ static __device__ __forceinline__ float kq_quarter_dot(const KQuarter &o, const 
 #endif
 template <int R, int WR, int Q>
 __global__ void __launch_bounds__(KQ8_WARPS * 32)
-gemv_kq8_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq, float *__restrict__ out,
-                int n, int d, int rows, int rows_all, int r0, int acc) {
+gemv_kq8_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq,
+                float *__restrict__ out, int n, int d, int rows, int rows_all, int r0, int acc) {
     constexpr int CNT = R * WR;
     __shared__ int4 xs[R][4][32];   /* [row][16-group of the quarter][lane]: lane-consecutive */
     __shared__ float xss[R][KQ8_SB];
@@ -858,7 +865,8 @@ gemv_kq8_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq, fl
          * while the block stages the activations. */
         KQuarter wq[WR];
 #pragma unroll
-        for (int k = 0; k < WR; k++) kq_quarter<Q>(w, n, d, j0 + k < d ? j0 + k : d - 1, b, qt, wq[k]);
+        for (int k = 0; k < WR; k++)
+            kq_quarter<Q>(w, n, d, j0 + k < d ? j0 + k : d - 1, b, qt, wq[k]);
         __syncthreads();   /* the previous pass's reads are done */
         /* Slot [r][g][L] holds the 16 activation codes lane L multiplies by
          * its codes c[g], in kq_quarter's element order. Thread e reads
@@ -866,9 +874,11 @@ gemv_kq8_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq, fl
         for (int e = threadIdx.x; e < R * KQ8_SB * 16; e += blockDim.x) {
             const int r = e / (KQ8_SB * 16), sb = (e / 16) % KQ8_SB, p = e % 16;
             /* Q4_K: p = 4 qt + g; Q6_K: p = 8 (qt / 2) + 2 g + qt % 2. */
-            const int q = Q == 4 ? p >> 2 : 2 * (p >> 3) + (p & 1), g = Q == 4 ? p & 3 : (p >> 1) & 3;
+            const int q = Q == 4 ? p >> 2 : 2 * (p >> 3) + (p & 1);
+            const int g = Q == 4 ? p & 3 : (p >> 1) & 3;
             int4 val = make_int4(0, 0, 0, 0);
-            if (r < rows && sb < kn) val = *(const int4 *)(xr + (size_t)r * n + (size_t)(b0 + sb) * 256 + p * 16);
+            if (r < rows && sb < kn)
+                val = *(const int4 *)(xr + (size_t)r * n + (size_t)(b0 + sb) * 256 + p * 16);
             xs[r][g][sb * 4 + q] = val;
         }
         for (int e = threadIdx.x; e < R * KQ8_SB; e += blockDim.x) {
@@ -905,8 +915,8 @@ static void gemv_kq8_launch(int wr, cudaStream_t st, const uint8_t *w, const int
 }
 
 template <int Q>
-static void gemv_kq8_rows(cudaStream_t s, const uint8_t *w, const int8_t *x, float *out, int n, int d,
-                          int nr, int rows, int r0, int acc) {
+static void gemv_kq8_rows(cudaStream_t s, const uint8_t *w, const int8_t *x, float *out, int n,
+                          int d, int nr, int rows, int r0, int acc) {
     if (nr == 1) gemv_kq8_launch<1, Q>(g_kq8_wr[0], s, w, x, out, n, d, nr, rows, r0, acc);
     else if (nr == 2) gemv_kq8_launch<2, Q>(g_kq8_wr[1], s, w, x, out, n, d, nr, rows, r0, acc);
     else if (nr <= 4) gemv_kq8_launch<4, Q>(g_kq8_wr[2], s, w, x, out, n, d, nr, rows, r0, acc);
@@ -916,16 +926,17 @@ static void gemv_kq8_rows(cudaStream_t s, const uint8_t *w, const int8_t *x, flo
 
 static void kq8_once(void) { wr_read("DAVROS_CU_KQ8_WR", g_kq8_wr); }
 
-extern "C" int cu_gemv_kq8(void *st, const void *w, int wt, const void *xq, float *out, int n, int d,
-                           int rows, int acc) {
+extern "C" int cu_gemv_kq8(void *st, const void *w, int wt, const void *xq, float *out, int n,
+                           int d, int rows, int acc) {
     if ((wt != CU_WT_Q4K && wt != CU_WT_Q6K) || n % 256) return -1;
     static std::once_flag once;
     std::call_once(once, kq8_once);
+    const uint8_t *wb = (const uint8_t *)w;
+    const int8_t *x = (const int8_t *)xq;
     for (int r0 = 0; r0 < rows; r0 += CU_GEMV_MAX_ROWS) {
         int nr = rows - r0 < CU_GEMV_MAX_ROWS ? rows - r0 : CU_GEMV_MAX_ROWS;
-        if (wt == CU_WT_Q4K)
-            gemv_kq8_rows<4>(ST(st), (const uint8_t *)w, (const int8_t *)xq, out, n, d, nr, rows, r0, acc);
-        else gemv_kq8_rows<6>(ST(st), (const uint8_t *)w, (const int8_t *)xq, out, n, d, nr, rows, r0, acc);
+        if (wt == CU_WT_Q4K) gemv_kq8_rows<4>(ST(st), wb, x, out, n, d, nr, rows, r0, acc);
+        else gemv_kq8_rows<6>(ST(st), wb, x, out, n, d, nr, rows, r0, acc);
     }
     return LAUNCHED();
 }

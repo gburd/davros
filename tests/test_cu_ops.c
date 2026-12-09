@@ -781,8 +781,10 @@ static void kq8_type(int wt, const char *name, const float *x, const float *x_d,
     void *w_d = NULL, *xq_d = dev_copy(NULL, (size_t)GR * GN + (size_t)GR * NB * 4);
     int8_t *xq = (int8_t *)malloc((size_t)GR * GN + (size_t)GR * NB * 4);
     TnQ8KActBlock *cpu = (TnQ8KActBlock *)malloc((size_t)GR * NB * sizeof(TnQ8KActBlock));
-    int ok = xq_d && xq && cpu && fw_make(wt, &w_d, wf) == 0 && cu_quant_q8k(NULL, x_d, xq_d, GN, GR) == 0 &&
-             cudaMemcpy(xq, xq_d, (size_t)GR * GN + (size_t)GR * NB * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+    int ok = xq_d && xq && cpu && fw_make(wt, &w_d, wf) == 0 &&
+             cu_quant_q8k(NULL, x_d, xq_d, GN, GR) == 0 &&
+             cudaMemcpy(xq, xq_d, (size_t)GR * GN + (size_t)GR * NB * 4,
+                        cudaMemcpyDeviceToHost) == cudaSuccess;
     for (int k = 0; ok && k < GR; k++)
         ok = cu_quant_q8k(NULL, x_d + (size_t)k * GN, xq_d, GN, 1) == 0 &&
              cu_gemv_kq8(NULL, w_d, wt, xq_d, out_d, GN, FD, 1, 0) == 0 &&
@@ -811,7 +813,8 @@ static void kq8_type(int wt, const char *name, const float *x, const float *x_d,
     for (int r = 1; r <= GR; r++) {
         TEST_ASSERT(cu_quant_q8k(NULL, x_d, xq_d, GN, r) == 0 &&
                     cu_gemv_kq8(NULL, w_d, wt, xq_d, out_d, GN, FD, r, 0) == 0 &&
-                    cudaMemcpy(out, out_d, (size_t)r * FD * 4, cudaMemcpyDeviceToHost) == cudaSuccess,
+                    cudaMemcpy(out, out_d, (size_t)r * FD * 4, cudaMemcpyDeviceToHost) ==
+                        cudaSuccess,
                     "8-bit K-quant GEMV step");
         for (int k = 0; k < r; k++, total++)
             same += memcmp(out + (size_t)k * FD, one + (size_t)k * FD, FD * 4) == 0;
@@ -821,8 +824,8 @@ static void kq8_type(int wt, const char *name, const float *x, const float *x_d,
               cudaMemcpy(out, out_d, (size_t)GR * FD * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
     for (size_t i = 0; acc && i < (size_t)GR * FD; i++) acc = out[i] == one[i] + one[i];
     printf("  %s GEMV on 8-bit activations: codes %s the CPU's; one row vs the double reference "
-           "%.2e; 1..16 rows: %d/%d rows bit-identical to one row\n", name, qsame ? "equal" : "differ from",
-           worst, same, total);
+           "%.2e; 1..16 rows: %d/%d rows bit-identical to one row\n", name,
+           qsame ? "equal" : "differ from", worst, same, total);
     TEST_ASSERT(qsame, "cu_quant_q8k: the codes and scales of tn_quantize_q8k");
     TEST_ASSERT(worst < 1e-5, "8-bit K-quant GEMV matches the double reference");
     TEST_ASSERT(same == total, "8-bit K-quant GEMV: the one-row bits at every row count");
