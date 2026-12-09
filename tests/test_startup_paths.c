@@ -294,6 +294,46 @@ static void test_collect_eog(void) {
     TEST_ASSERT_EQ(t.n_eos, 6, "without require_special: names only, no duplicates");
 }
 
+static int eog_has(const Tokenizer *t, int id) {
+    for (int i = 0; i < t->n_eos; i++) if (t->eos_list[i] == id) return 1;
+    return 0;
+}
+
+/* Harmony's <|end|> closes one message, not the reply; Phi-3's closes the turn. */
+static void test_collect_eog_harmony(void) {
+    char *vocab[] = { "a", "<|end|>", "<|return|>", "<|call|>", "<|start|>" };
+    int sorted[5] = { 0, 1, 2, 3, 4 };
+    int special[] = { 1, 2, 3, 4 };
+    g_vocab = vocab;
+    qsort(sorted, 5, sizeof(int), cmp_idx);
+    Tokenizer t;
+    memset(&t, 0, sizeof(t));
+    t.vocab = vocab;
+    t.vocab_size = 5;
+    t.sorted_vocab_indices = sorted;
+    t.sorted = 1;
+    t.special_token_ids = special;
+    t.n_special = 4;
+
+    int ids[3] = { 2, -1, -1 };                          /* gpt-oss: eos is <|return|> */
+    tokenizer_collect_eog(&t, ids, 3, 1);
+    TEST_ASSERT(eog_has(&t, 2) && eog_has(&t, 3), "<|return|> and <|call|> end a harmony reply");
+    TEST_ASSERT(!eog_has(&t, 1), "<|end|> does not when the vocab has <|return|> and <|call|>");
+    TEST_ASSERT_EQ(t.n_eos, 2, "nothing else stops");
+
+    char *phi_vocab[] = { "a", "<|end|>", "<|return|>" };   /* no <|call|>: Phi-3-like */
+    int phi_sorted[3] = { 0, 1, 2 };
+    g_vocab = phi_vocab;
+    qsort(phi_sorted, 3, sizeof(int), cmp_idx);
+    t.vocab = phi_vocab;
+    t.vocab_size = 3;
+    t.sorted_vocab_indices = phi_sorted;
+    t.n_special = 2;
+    int ids_phi[3] = { 1, -1, -1 };
+    tokenizer_collect_eog(&t, ids_phi, 3, 1);
+    TEST_ASSERT(eog_has(&t, 1), "<|end|> still stops a vocab without <|call|>");
+}
+
 int main(void) {
     printf("=== Startup paths (bw cache, text file, lazy calloc, EOG) ===\n");
     snprintf(g_dir, sizeof(g_dir), "%s", tn_test_tmp("davros_startup_test_XXXXXX"));
@@ -305,6 +345,7 @@ int main(void) {
     RUN_TEST(test_release_drops_rss);
     RUN_TEST(test_kv_reserve);
     RUN_TEST(test_collect_eog);
+    RUN_TEST(test_collect_eog_harmony);
     if (tn_test_rmtree(g_dir) != 0) printf("(cleanup of %s failed)\n", g_dir);
     TEST_SUMMARY();
 }

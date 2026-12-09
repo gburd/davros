@@ -202,9 +202,15 @@ TernaryError tokenizer_load(Tokenizer *t, const char *path) {
     return TN_OK;
 }
 
+/* Position of id in the end-of-generation set, or -1. */
+static int eog_index(const Tokenizer *t, int id) {
+    for (int i = 0; id >= 0 && i < t->n_eos; i++) if (t->eos_list[i] == id) return i;
+    return -1;
+}
+
 static void eog_add(Tokenizer *t, int id) {
     if (id < 0 || id >= t->vocab_size || t->n_eos >= TN_TOKENIZER_MAX_EOG) return;
-    for (int i = 0; i < t->n_eos; i++) if (t->eos_list[i] == id) return;
+    if (eog_index(t, id) >= 0) return;
     t->eos_list[t->n_eos++] = id;
 }
 
@@ -213,8 +219,8 @@ void tokenizer_collect_eog(Tokenizer *t, const int *ids, int n_ids, int require_
      * EOS spellings this engine always stopped on. No numeric ids here. */
     static const char *const EOG_NAMES[] = {
         "<|eot_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>", "<|end|>",
-        "<end_of_turn>", "<|eom_id|>", "<EOT>", "_<EOT>", "</s>", "<eos>", "[EOS]",
-        "<end_of_utterance>", "<turn|>", "<|tool_response>", NULL
+        "<|return|>", "<|call|>", "<end_of_turn>", "<|eom_id|>", "<EOT>", "_<EOT>", "</s>",
+        "<eos>", "[EOS]", "<end_of_utterance>", "<turn|>", "<|tool_response>", NULL
     };
     t->n_eos = 0;
     for (int i = 0; ids && i < n_ids; i++) eog_add(t, ids[i]);
@@ -228,6 +234,17 @@ void tokenizer_collect_eog(Tokenizer *t, const int *ids, int n_ids, int require_
             if (!special) continue;
         }
         eog_add(t, id);
+    }
+    /* Harmony (GPT-OSS, o200k_harmony) ends each message with <|end|> and the
+     * reply with <|return|> or <|call|>, so with both of those in the set
+     * <|end|> must not stop generation, or an auto reply ends after its
+     * analysis message (llama.cpp src/llama-vocab.cpp:3345-3390). */
+    int end = eog_index(t, tokenizer_find_id(t, "<|end|>"));
+    if (end >= 0 && eog_index(t, tokenizer_find_id(t, "<|return|>")) >= 0 &&
+        eog_index(t, tokenizer_find_id(t, "<|call|>")) >= 0) {
+        memmove(&t->eos_list[end], &t->eos_list[end + 1],
+                (size_t)(t->n_eos - end - 1) * sizeof(t->eos_list[0]));
+        t->n_eos--;
     }
 }
 
@@ -246,7 +263,11 @@ unsigned char *tokenizer_chat_stops_new(const Tokenizer *t, const char *chat_tem
             m[id] = 1;
             continue;
         }
-        if (!strstr(chat_template, t->special_tokens[i])) m[id] = 1;
+        /* Harmony's tool calls write <|constrain|>json, which its template
+         * never does (llama.cpp's preserved_tokens, common/parsers/gpt-oss.cpp:47). */
+        if (!strstr(chat_template, t->special_tokens[i]) &&
+            strcmp(t->special_tokens[i], "<|constrain|>") != 0)
+            m[id] = 1;
     }
     return m;
 }

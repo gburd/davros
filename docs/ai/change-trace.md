@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: GPT-OSS replies end at <|return|> or <|call|>, not <|end|> (wip/w9-tools3, row 3-91)
+
+- What: tokenizer_collect_eog adds `<|return|>` and `<|call|>` to the end-of-generation names and,
+  when both are in the set, takes `<|end|>` out (llama.cpp src/llama-vocab.cpp:3345-3390).
+  tokenizer_chat_stops_new no longer stops on `<|constrain|>`, a control token harmony writes
+  before a call's JSON arguments but its template never does (llama.cpp's preserved_tokens,
+  common/parsers/gpt-oss.cpp:47).
+- Why: gpt-oss-20b on master stopped at the `<|end|>` of its analysis message, so CLI and server
+  replies held only the reasoning; with `<|end|>` gone, an auto tool reply stopped at
+  `<|constrain|>` before the arguments.
+- Affected: src/tokenizer/tokenizer_load.c, tests/test_startup_paths.c, tests/test_chat_stops.c,
+  CHANGELOG.md.
+
 ### 2026-12-09: sliding windows, sinks, output bias, partial and LongRoPE on Vulkan and CUDA (wip/w9-gpufam, row 5-09)
 
 - What: the GPU attention kernels take a layer's sliding window and sink logits (Vulkan: attn,

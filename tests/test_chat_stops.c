@@ -13,14 +13,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { T_HELLO, T_EOT, T_UNUSED1, T_USER, T_PYTAG, T_THINK, T_BOS, T_N };
+enum { T_HELLO, T_EOT, T_UNUSED1, T_USER, T_PYTAG, T_THINK, T_BOS, T_CONSTRAIN, T_N };
 
 static Tokenizer make(void) {
     static char *vocab[T_N] = { "hello", "<|endoftext|>", ">>UNUSED_1<<", "<|user|>",
-                                "<|python_tag|>", "<think>", "<s>" };
-    static char *spec[] = { "<|endoftext|>", ">>UNUSED_1<<", "<|user|>", "<|python_tag|>", "<think>", "<s>" };
-    static int ids[] = { T_EOT, T_UNUSED1, T_USER, T_PYTAG, T_THINK, T_BOS };
-    static unsigned char ctrl[] = { 1, 1, 1, 1, 0 /* USER_DEFINED */, 1 };
+                                "<|python_tag|>", "<think>", "<s>", "<|constrain|>" };
+    static char *spec[] = { "<|endoftext|>", ">>UNUSED_1<<", "<|user|>", "<|python_tag|>",
+                            "<think>", "<s>", "<|constrain|>" };
+    static int ids[] = { T_EOT, T_UNUSED1, T_USER, T_PYTAG, T_THINK, T_BOS, T_CONSTRAIN };
+    static unsigned char ctrl[] = { 1, 1, 1, 1, 0 /* USER_DEFINED */, 1, 1 };
     Tokenizer t;
     memset(&t, 0, sizeof(t));
     t.vocab = vocab;
@@ -28,7 +29,7 @@ static Tokenizer make(void) {
     t.special_tokens = spec;
     t.special_token_ids = ids;
     t.special_is_control = ctrl;
-    t.n_special = 6;
+    t.n_special = 7;
     t.eos_token_id = T_EOT;
     t.bos_token_id = T_BOS;
     t.eos_list[0] = T_EOT;
@@ -56,6 +57,8 @@ static void test_chat_mode_turn_ends(void) {
     TEST_ASSERT(!tokenizer_is_eog(&t, T_PYTAG, st), "control token the template writes stays generatable");
     TEST_ASSERT(!tokenizer_is_eog(&t, T_USER, st), "template turn marker is not added (EOG set decides)");
     TEST_ASSERT(!tokenizer_is_eog(&t, T_THINK, st), "USER_DEFINED token (<think>) never ends the turn");
+    TEST_ASSERT(!tokenizer_is_eog(&t, T_CONSTRAIN, st),
+                "harmony's <|constrain|> (tool-call arguments) is generatable though unwritten");
     TEST_ASSERT(!tokenizer_is_eog(&t, T_HELLO, st), "text never stops");
     TEST_ASSERT(tokenizer_is_eog(&t, T_EOT, st), "declared EOS still stops");
     /* The set belongs to the caller: another generation (raw prompt, or a
