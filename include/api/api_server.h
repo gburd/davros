@@ -312,10 +312,11 @@ int api_batch_route(const char *path);
 /* The largest request body the server reads (larger: 413), 8 MiB. */
 #define API_MAX_BODY_BYTES (8 * 1024 * 1024)
 
-/* POSIX: binds, starts the app and runs its loop on the calling thread
- * until SIGINT or SIGTERM drains it (xtc_app_drain_on_signal) or its
- * supervisor gives up (ctx->app_failed), then stops and frees the server as
- * api_server_stop does. Returns TN_OK after a run, or an error when the
+/* Binds, starts the app and runs its loop on the calling thread until
+ * SIGINT or SIGTERM drains it (xtc_app_drain_on_signal; on Windows also
+ * Ctrl-Break and closing the console) or its supervisor gives up
+ * (ctx->app_failed), then stops and frees the server as api_server_stop
+ * does. Returns TN_OK after a run, or an error when the
  * server could not start. */
 TernaryError api_server_run(int port, ApiContext *ctx);
 

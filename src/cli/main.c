@@ -2,10 +2,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <signal.h>   /* SIGTERM for the Windows --server wait */
-#if defined(_WIN32)
-#include <windows.h>  /* SetConsoleCtrlHandler for --server mode */
-#endif
 #include "core/platform.h"
 #include "core/config.h"
 #include "core/moe_config.h"
@@ -98,40 +94,6 @@
 #define DAVROS_STRINGIFY(x) DAVROS_STRINGIFY2(x)
 #define DAVROS_VERSION_STR DAVROS_STRINGIFY(DAVROS_VERSION)
 
-
-#if defined(_WIN32)
-/* --server graceful shutdown on Windows: set by the console handler. */
-static volatile sig_atomic_t g_shutdown_requested = 0;
-
-/* Windows has no SIGTERM and no pause(): Ctrl-C, Ctrl-Break and closing
- * the console arrive as console control events on a thread of their own.
- * The handler sets the same flag and wakes the main thread, which returns
- * from the handler's thread before the process ends. */
-static HANDLE g_shutdown_event;
-
-static BOOL WINAPI handle_console_ctrl(DWORD type) {
-    if (type != CTRL_C_EVENT && type != CTRL_BREAK_EVENT && type != CTRL_CLOSE_EVENT)
-        return FALSE;
-    g_shutdown_requested = 1;
-    SetEvent(g_shutdown_event);
-    return TRUE;
-}
-
-/* raise(SIGTERM) from the server thread when its supervisor gave up. */
-static void handle_sigterm(int sig) {
-    (void)sig;
-    g_shutdown_requested = 1;
-    SetEvent(g_shutdown_event);
-}
-
-static void wait_for_shutdown(void) {
-    g_shutdown_event = CreateEventA(NULL, TRUE, FALSE, NULL);
-    SetConsoleCtrlHandler(handle_console_ctrl, TRUE);
-    signal(SIGTERM, handle_sigterm);
-    while (!g_shutdown_requested) WaitForSingleObject(g_shutdown_event, INFINITE);
-}
-
-#endif
 
 /* --perplexity: tokenize the file (BOS-prefixed, no chat template), score it
  * like llama-perplexity and print running + final PPL. The scoring runs as
@@ -1778,22 +1740,8 @@ int main(int argc, char **argv) {
          * own against what the device has free once the primary has its. */
         if (server_models(&api_ctx, &args) != 0) return 1;
 
-#if defined(_WIN32)
-        TernaryError api_err = TN_OK;
-        if (batch) exit_code = batch_cmd_run(&api_ctx, batch_in, batch_out, args.parallel);
-        else api_err = api_server_start(args.server_port, &api_ctx);
-        if (!batch && api_err == TN_OK) {
-            printf("Press Ctrl+C to stop.\n");
-            fflush(stdout);   /* a redirected stdout holds the start-up lines until exit */
-            /* Block the main thread; the listener runs on its own thread. */
-            wait_for_shutdown();
-            printf("\nShutting down...\n");
-            if (atomic_load(&api_ctx.app_failed)) exit_code = 1;   /* not a requested stop */
-            if (atomic_load(&api_ctx.device_lost)) exit_code = 70;   /* a lost GPU */
-            api_server_stop(&api_ctx);
-        }
-#else
-        /* The app runs on this thread; SIGINT/SIGTERM drain it. */
+        /* The app runs on this thread; SIGINT/SIGTERM (on Windows Ctrl-C,
+         * Ctrl-Break and closing the console) drain it. */
         TernaryError api_err = TN_OK;
         if (batch)
             exit_code = batch_cmd_run(&api_ctx, batch_in, batch_out, args.parallel);
@@ -1802,7 +1750,6 @@ int main(int argc, char **argv) {
         if (api_err == TN_OK && atomic_load(&api_ctx.app_failed)) exit_code = 1;   /* not a requested stop */
         /* A lost GPU: the drain ran; 70 (EX_SOFTWARE) for a service manager. */
         if (api_err == TN_OK && atomic_load(&api_ctx.device_lost)) exit_code = 70;
-#endif
         if (api_err != TN_OK) {
             fprintf(stderr, "Error: Failed to start API server on port %d: %s\n",
                     args.server_port, tn_error_str(api_err));

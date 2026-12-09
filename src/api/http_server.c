@@ -33,8 +33,9 @@
  * Concurrency (libxtc, 2026-11-09)
  * ────────────────────────────────
  * api_server_run binds the socket and runs one xtc_app on the calling (main)
- * thread until SIGINT/SIGTERM drains it; api_server_start (Windows, tests)
- * runs the same app on a server thread. Its root supervisor has two children: the `engine` proc (engine/engine.c:
+ * thread until SIGINT/SIGTERM (on Windows Ctrl-C, Ctrl-Break or closing the
+ * console) drains it; api_server_start (davros batch, tests) runs the same
+ * app on a server thread. Its root supervisor has two children: the `engine` proc (engine/engine.c:
  * admission FIFO, cancellation, --parallel batch core, device worker) and the
  * `listener` proc, which accepts connections and spawns one request proc (a
  * fiber) per connection, up to --max-connections. A request proc reads and
@@ -4754,9 +4755,9 @@ static int fault_guard_wanted(void) {
 }
 
 #if defined(_WIN32)
-/* Windows: SIGTERM is not delivered to threads, and main.c waits on its
- * console event, which a CRT signal handler for SIGTERM (raise() runs it on
- * this thread) sets. */
+/* Windows has no thread-directed signals: the C runtime's SIGTERM, which
+ * only raise() delivers, starts xtc_app_drain_on_signal's drain from any
+ * thread (libxtc 2.7). */
 #define wake_owner(ctx) ((void)(ctx), (void)raise(SIGTERM))
 #else
 #define wake_owner(ctx) ((void)pthread_kill((ctx)->owner_thread, SIGTERM))
@@ -5889,7 +5890,6 @@ static void setup_undo(ApiContext *ctx) {
     (void)xtc_res_attach_net(NULL);
 }
 
-#if !defined(_WIN32)
 TernaryError api_server_run(int port, ApiContext *ctx) {
     TernaryError e = server_setup(port, ctx);
     if (e != TN_OK) return e;
@@ -5923,7 +5923,6 @@ TernaryError api_server_run(int port, ApiContext *ctx) {
     server_teardown(ctx);
     return TN_OK;
 }
-#endif
 
 int api_batch_route(const char *path) {
     static const char *const ok[] = { "/v1/chat/completions", "/v1/completions", "/v1/embeddings",

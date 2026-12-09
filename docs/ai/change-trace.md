@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: the Windows server drains through libxtc, on main's thread (wip/w9-win, row 2-06)
+
+- What: on Windows `--server` runs api_server_run, as on POSIX: one xtc_app on main's thread,
+  drained by xtc_app_drain_on_signal, which libxtc 2.7 implements there (Ctrl-C, Ctrl-Break, a
+  console close, and raise(SIGTERM) from any thread). main.c's console handler, its event and
+  wait_for_shutdown are gone, and the server no longer runs its app on a second thread there;
+  api_server_start keeps the app thread for `davros batch` and the tests. A second server on a
+  port in use fails on Windows too (the listener passes reuseaddr = 0 there; libxtc report 46).
+- Why: ROADMAP 2.8's app-thread row, and one shutdown path on every platform.
+- Verified: wini, a 96-token request in flight: Ctrl-Break, Ctrl-C and a console close each
+  answer it (200, 96 tokens) and the server exits 0 in 0.2-1.0 s, MSVC and clang-cl.
+- Affected: src/cli/main.c, src/api/http_server.c, include/api/api_server.h.
+
 ### 2026-12-09: MSVC builds placement.c without C4723 (wip/w9-win, row 4-25)
 
 - What: placement_pick_fit and placement_mix_tps take a device's rows per second from rate_at()
