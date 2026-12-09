@@ -109,8 +109,11 @@ static double run_tg(int first, int n_prompt, int n, LoadedModel *m, ThreadPool 
  * step through the batched forward (a server's decode step). Each sequence
  * starts after its own copy of a prompt of n_prompt rows (states[k] must
  * have them) and feeds back its greedy pick. */
+/* Seconds to decode n steps of batch sequences; *hash folds every step's
+ * logits of every row (hash_floats), to compare builds bit for bit. */
 static double run_batch(RunState **states, int batch, int first, int n_prompt, int n,
-                        LoadedModel *m, SpecBatchScratch *sb, ThreadPool *tp, float *logits) {
+                        LoadedModel *m, SpecBatchScratch *sb, ThreadPool *tp, float *logits,
+                        unsigned *hash) {
     int tok[64], pos[64];
     for (int k = 0; k < batch; k++) tok[k] = first;
     double t0 = now_s();
@@ -121,6 +124,7 @@ static double run_batch(RunState **states, int batch, int first, int n_prompt, i
             return -1.0;
         for (int k = 0; k < batch; k++)
             tok[k] = argmax(logits + (size_t)k * m->config.vocab_size, m->config.vocab_size);
+        *hash = *hash * 31u + hash_floats(logits, batch * m->config.vocab_size);
     }
     return now_s() - t0;
 }
@@ -216,6 +220,7 @@ int main(int argc, char **argv) {
         pp_total += tpp[r];
         if (tpp[r] < 0) { fprintf(stderr, "forward failed\n"); return 1; }
         const unsigned lh = hash_floats(logits, vocab);
+        unsigned bh = 0;
         if (batch > 1 && n_tg > 0) {
             /* The other sequences get the same prompt (its KV copied). */
             for (int k = 1; k < batch; k++) {
@@ -224,7 +229,8 @@ int main(int argc, char **argv) {
                 if (run_pp(ids, n_pp, chunk, &m, &sb, tp, logits, &lk) < 0) return 1;
             }
             m.state = states[0];
-            ttg[r] = run_batch(states, batch, last, n_pp, n_tg, &m, &sb, tp, blogits) / batch;
+            bh = 0;
+            ttg[r] = run_batch(states, batch, last, n_pp, n_tg, &m, &sb, tp, blogits, &bh) / batch;
             if (ttg[r] < 0) { fprintf(stderr, "forward failed\n"); return 1; }
         } else {
             ttg[r] = n_tg > 0 ? run_tg(last, n_pp, n_tg, &m, tp) : 0.0;
@@ -233,7 +239,9 @@ int main(int argc, char **argv) {
         printf("round %d: pp%d %.3f s (%.1f tok/s)", r, n_pp, tpp[r], n_pp / tpp[r]);
         if (n_tg > 0) printf("  tg%d%s %.3f s (%.1f tok/s)", n_tg, batch > 1 ? "xB" : "",
                              ttg[r], n_tg / ttg[r]);
-        printf("  next %d logits %08x\n", last, lh);
+        printf("  next %d logits %08x", last, lh);
+        if (batch > 1 && n_tg > 0) printf("  batch logits %08x", bh);
+        printf("\n");
     }
     tn_step_timing_report(stdout);   /* TN_STEP_TIMING=1: where the forward passes went */
     /* Wall time outside any dispatch ran on the calling thread alone. */
