@@ -1294,13 +1294,13 @@ static void kvio_rerun(BatchCore *bc, KvStore *k, BatchCoreJob *job, GenerationP
     (void)batch_core_take_done(bc);
 }
 
-/* The rates kvio_split_case's last load weighs, as if measured: 0.3 ms a
+/* The rates kvio_split_case's last load weighs, as if measured: 0.23 ms a
  * position to read and to write, and three prompt steps on a line of 25 ms
- * a step plus 0.06 ms a row: a cold 16 rows (twice the line's time), then
- * 64 rows and 30 rows. */
+ * a step plus 0.06 ms a row: a cold 64 rows (twice the line's time), then
+ * 40 rows and 16 rows. */
 static void kvio_fit_steps(BatchCore *bc) {
-    static const int rows[3] = { 16, 64, 30 };
-    batch_core_kvio_set_rates(bc, 0.0003, 0.0003, 0.0, 0.0);
+    static const int rows[3] = { 64, 40, 16 };
+    batch_core_kvio_set_rates(bc, 0.00023, 0.00023, 0.0, 0.0);
     for (int i = 0; i < 3; i++) {
         const double t = 0.025 + 0.00006 * rows[i];
         batch_core_kvio_note_prompt_step(bc, rows[i], i == 0 ? 2.0 * t : t);
@@ -1403,10 +1403,11 @@ static void kvio_split_case(BatchCore *bc, KvStore *k) {
      * 740-position checkpoint in 0.43 s that computes in 0.15 s
      * (kvio_pays_tests has the decision on those numbers). Here, through
      * the core at the test parts' size (64 rows a step) and this prompt's
-     * ~190 positions, whose load costs 0.17 s: after a cold first step of
-     * 16 rows, then 64 and 30, the line the core fits reads w and r back,
-     * 3 steps, 0.09 s, below the load, so the prompt is computed; the
-     * average a row would put it at 0.25 s and load. */
+     * ~190 positions, whose load costs 0.13 s: after a cold first step of
+     * 64 rows, then 40 and 16, the line the core fits from the two warm
+     * steps reads w and r back, 3 steps, 0.09 s, below the load, so the
+     * prompt is computed. A slope reaching back to the cold step (row
+     * 3-86) would price it at 0.17 s and load. */
     kvio_fit_steps(bc);
     const long long loads3 = atomic_load(&k->loads), skips3 = batch_core_kv_disk_skips(bc);
     kvio_rerun(bc, k, &job[3], &gp[3], &st[3], &ab[3]);

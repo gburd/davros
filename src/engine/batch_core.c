@@ -929,14 +929,19 @@ static void rate_note(atomic_llong *a, double per) {
  * (prompt_k, prompt_t; prompt_r stays 0), and kvio_pays bounds a
  * recompute from it; the next prompt of another size reads a slope. NB:
  * with two pipeline groups the last part's thread of each calls this, so
- * the line is under kvio_mu. */
+ * the line is under kvio_mu. The first prompt step since the start, or
+ * since the rates were set (prompt_k 0), stays off the line and counts as
+ * the newest point only: it runs cold (a T4, SmolLM2-1.7B on CUDA: 512
+ * rows in 85 ms, 78 warm), and as the far end of the next step's slope
+ * its extra time read as cost a row (0.128 ms against 0.101), which
+ * priced floki's 744-token recompute above its load (row 3-86). */
 static void prompt_cost_note(BatchCore *bc, int rows, double secs) {
+    if (rows < 1 || !(secs >= 0.0)) return;
     (void)xtc_amutex_lock(bc->kvio_mu, -1);
-    chunk_cost_add(&bc->prompt_cost, rows, secs);
+    if (atomic_load(&bc->prompt_k) > 0) chunk_cost_add(&bc->prompt_cost, rows, secs);
     ChunkFit f;
     const int fit = bc->prompt_cost.r > 0 && chunk_cost_fit(&bc->prompt_cost, &f);
     (void)xtc_amutex_unlock(bc->kvio_mu);
-    if (rows < 1 || !(secs >= 0.0)) return;   /* chunk_cost_add dropped it */
     scale_set(&bc->prompt_t, secs);
     atomic_store(&bc->prompt_k, rows);
     atomic_store(&bc->kvio_probed, 0);

@@ -256,7 +256,9 @@ void batch_core_kvio_set_rates(BatchCore *bc, double read_s, double write_s, dou
                                double row_s);
 /* Tests: a step of prompt rows only, rows of them in secs, as if the last
  * part had just measured it (the prompt steps' line kvio_pays reads; a
- * device's timing is the one input a test cannot pin). */
+ * device's timing is the one input a test cannot pin). The first after
+ * the start or batch_core_kvio_set_rates is the cold step: the newest
+ * point, never on the line. */
 void batch_core_kvio_note_prompt_step(BatchCore *bc, int rows, double secs);
 
 /* What a device job's load-or-compute choice weighs (--kv-disk-dir with

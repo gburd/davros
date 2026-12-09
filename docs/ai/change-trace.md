@@ -4,6 +4,34 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: the load-or-compute line leaves out the first prompt step (wip/w9-small, row 3-86)
+
+- What: `prompt_cost_note` (batch_core.c) puts a prompt step on the steps' line
+  (`prompt_cost`) only once a step has been noted since the start or since
+  `batch_core_kvio_set_rates` (`prompt_k` > 0). The first step still becomes the newest point,
+  from which `batch_core_kvio_pays` bounds a recompute while no slope is read.
+- Why: the first prompt step runs cold. On a T4 (CUDA, SmolLM2-1.7B Q8_0, 744 tokens) a
+  restarted server's first 512-row step took 83-86 ms against 77-79 warm. With that step as the
+  far end of the slope against the next 231-row step, the line read 0.128 ms a row against a
+  warm 0.101 ms, and priced the 744-token recompute at 0.131-0.136 s against about 0.128. On
+  floki's RTX 3070 Ti the same line read 0.176 s against a 0.163 s load, so it loaded in 189 ms
+  where computing took about 157 (w9-kv). With the cold step left out, one new prompt gives
+  bounds (0.097-0.168 s on the T4) and the probe rule decides; two new prompts give a warm slope.
+- Rejected: a fit over all held points (least squares) still leans on the cold point while the
+  ring holds it; treating the first point's intercept as unknown is what the bounds already do
+  with the newest point, so leaving the cold step off reuses them.
+- Measured: floki (RTX 3070 Ti, CUDA), the break-even case, 6 rounds interleaved against master
+  under benchlock: a restarted server answers a new 746-token prompt, then a held one (loads,
+  measuring the rates), then the held 744-token A. Master's line priced A's recompute at
+  0.156-0.164 s against loads of 0.158-0.192 s, so A sat on the edge; in round 3 the line (0.163 s)
+  was over the load (0.158 s) and master loaded A in 197 ms. The branch's bounds (0.118-0.193 s)
+  computed A in all 6 rounds, 163-168 ms; a server with no store computed A warm in 162-171 ms.
+  Master's other 5 rounds computed (166-171 ms). The cold first 512-row step: 98-104 ms. T4 (load
+  0.29-0.31 s, far from the recompute): both compute, TTFT 157-163 ms against master's 159-163.
+- Tests: test_engine's kvio_fit_steps feeds a cold 64-row step, then 40 and 16: master's code
+  fits a slope through the cold step and loads (the check fails), the branch computes.
+- Affected: src/engine/batch_core.c, include/engine/batch_core.h, tests/test_engine.c.
+
 ### 2026-12-08: test_cu_nccl finds its fakes from argv[0] (wip/w9-small, row 4-37)
 
 - What: test_cu_nccl's `self_dir` takes the binary's directory from argv[0] instead of
