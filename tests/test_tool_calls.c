@@ -220,6 +220,103 @@ static void test_qwen_xml(void) {
                     NULL, 0, "qwen-xml: plain text with the markers' prefixes");
 }
 
+/* Harmony splits three ways: one run of a reply, fed `step` bytes at a time,
+ * with or without keep_reasoning. */
+typedef struct {
+    const char *text, *content, *reason, *name, *args;
+} HmCase;
+
+static void check_harmony(const HmCase *c, int keep, int calls_off, size_t step,
+                          const char *label) {
+    ToolStream ts;
+    tool_stream_init(&ts, TOOL_FMT_HARMONY, 7);
+    ts.keep_reasoning = keep;
+    ts.calls_off = calls_off;
+    char content[2048] = "", reason[2048] = "";
+    size_t n = strlen(c->text);
+    for (size_t i = 0; i <= n; i += step ? step : n + 1) {
+        size_t k = step ? (n - i < step ? n - i : step) : n;
+        if (i < n) tool_stream_feed(&ts, c->text + i, k);
+        if (i + k >= n) tool_stream_finish(&ts);
+        char *s = tool_stream_take_content(&ts);
+        if (s) { strcat(content, s); free(s); }
+        s = tool_stream_take_reasoning(&ts);
+        if (s) { strcat(reason, s); free(s); }
+        if (i + k >= n) break;
+    }
+    int want_call = c->name != NULL;
+    int ok = strcmp(content, c->content) == 0 && strcmp(reason, c->reason) == 0 &&
+             ts.n_calls == want_call &&
+             (!want_call || (strcmp(ts.calls[0].name, c->name) == 0 &&
+                             strcmp(ts.calls[0].arguments, c->args) == 0));
+    TEST_ASSERT(ok, label);
+    if (!ok)
+        printf("    [%s step %zu] content '%s' (want '%s') reasoning '%s' (want '%s') %d calls\n",
+               label, step, content, c->content, reason, c->reason, ts.n_calls);
+    tool_stream_free(&ts);
+}
+
+static void check_harmony_steps(const HmCase *c, int keep, int calls_off, const char *label) {
+    static const size_t steps[] = { 0, 1, 2, 3, 7 };
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++)
+        check_harmony(c, keep, calls_off, steps[i], label);
+}
+
+/* gpt-oss-20b's replies (the first one as sampled on arnold, h1.sh): the
+ * prompt ends at <|start|>assistant, so the reply opens with its channel. */
+static void test_harmony(void) {
+    static const char *CALL =
+        "<|channel|>analysis<|message|>We need to call get_weather.<|end|><|start|>assistant"
+        "<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>"
+        "{\"city\":\"Paris\"}";
+    static const HmCase call = { NULL, "", "We need to call get_weather.", "get_weather",
+                                 "{\"city\":\"Paris\"}" };
+    HmCase c = call;
+    c.text = CALL;
+    check_harmony_steps(&c, 1, 0, "harmony: analysis to reasoning, a commentary call");
+    /* The recipient in the role header, as the template writes a call back. */
+    c.text = "<|channel|>analysis<|message|>We need to call get_weather.<|end|>"
+             "<|start|>assistant to=functions.get_weather<|channel|>commentary json<|message|>"
+             "{\"city\": \"Paris\"}";
+    check_harmony_steps(&c, 1, 0, "harmony: the recipient in the role header");
+    static const HmCase fin = {
+        "<|channel|>analysis<|message|>2+3 is 5.<|end|><|start|>assistant<|channel|>final"
+        "<|message|>5", "5", "2+3 is 5.", NULL, NULL };
+    check_harmony_steps(&fin, 1, 0, "harmony: analysis, then the final answer");
+    /* A preamble on commentary is content; the stray commentary prefix
+     * gpt-oss-20b writes is dropped (gpt-oss.cpp:76-78). */
+    static const HmCase pre = {
+        "<|channel|>commentary<|message|>Checking.<|end|><|start|>assistant<|channel|>commentary"
+        "<|channel|>final<|message|>Sunny.", "Checking.Sunny.", "", NULL, NULL };
+    check_harmony_steps(&pre, 1, 0, "harmony: a preamble and a stray commentary prefix");
+    /* reasoning_format none: the analysis channel stays in the content as
+     * written (llama.cpp's none, gpt-oss.cpp:83-86); the final's header goes. */
+    static const HmCase raw = {
+        "<|channel|>analysis<|message|>2+3 is 5.<|end|><|start|>assistant<|channel|>final"
+        "<|message|>5", "<|channel|>analysis<|message|>2+3 is 5.<|end|>5", "", NULL, NULL };
+    check_harmony_steps(&raw, 0, 0, "harmony: reasoning_format none keeps analysis raw");
+    c.text = CALL;
+    c.content = "<|channel|>analysis<|message|>We need to call get_weather.<|end|>";
+    c.reason = "";
+    check_harmony_steps(&c, 0, 0, "harmony: none still parses the call");
+    /* Malformed arguments, and calls with no tools offered, come back as
+     * the message as written. */
+    static const HmCase bad = {
+        "<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>{city: Paris}",
+        "<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>{city: Paris}",
+        "", NULL, NULL };
+    check_harmony_steps(&bad, 1, 0, "harmony: malformed arguments are content");
+    static const HmCase off = {
+        "<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>{}",
+        "<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>{}", "",
+        NULL, NULL };
+    check_harmony_steps(&off, 1, 1, "harmony: no tools offered, a call is content");
+    /* A reply that is not harmony at all (a template forced on another
+     * model) is all content. */
+    static const HmCase plain = { "The answer is 5 < 6.", "The answer is 5 < 6.", "", NULL, NULL };
+    check_harmony_steps(&plain, 1, 0, "harmony: plain text stays content");
+}
+
 static void test_ids_and_json(void) {
     ToolStream ts;
     tool_stream_init(&ts, TOOL_FMT_HERMES, 99);
@@ -270,6 +367,19 @@ static void test_normalize(void) {
                                  "\"content\":\"12:00\"}]", "Be brief.", err, sizeof(err));
     TEST_ASSERT(m && strstr(m, "\"arguments\":{\"tz\":\"CET\"}") && strncmp(m, "[{\"role\":\"system\"", 17) == 0,
                 "history: arguments become JSON, system prompt first");
+    free(m);
+    m = tool_messages_json("[{\"role\":\"assistant\",\"content\":\"5\","
+                           "\"reasoning_content\":\"2+3\"},"
+                           "{\"role\":\"assistant\",\"content\":\"6\",\"reasoning_content\":\"a\","
+                           "\"thinking\":\"b\"},{\"role\":\"assistant\",\"content\":\"Checking.\","
+                           "\"reasoning_content\":\"c\",\"tool_calls\":[{\"type\":\"function\","
+                           "\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}]",
+                           NULL, err, sizeof(err));
+    TEST_ASSERT(m && strstr(m, "\"reasoning_content\":\"2+3\",\"thinking\":\"2+3\"}") &&
+                strstr(m, "\"thinking\":\"b\"}") && !strstr(m, "\"thinking\":\"a\"") &&
+                !strstr(m, "\"thinking\":\"c\""),
+                "history: reasoning_content is also \"thinking\" (gpt-oss), unless that is set or "
+                "the turn has content and calls");
     free(m);
     /* A tool_calls the template could not render is refused by name. */
     static const char *bad_hist[][2] = {
@@ -369,6 +479,9 @@ static void test_grammars(void) {
         { TOOL_FMT_QWEN_XML, "<tool_call>\n<function=get_weather>\n<parameter=location>\nParis\n"
           "</parameter>\n</function>\n</tool_call>", "<tool_call>\n<function=get_time>\n"
           "<parameter=tz>\nCET\n</parameter>\n</function>\n</tool_call>" },
+        { TOOL_FMT_HARMONY, "<|channel|>commentary to=functions.get_weather <|constrain|>json"
+          "<|message|>{\"location\": \"Paris\"}", "<|channel|>commentary to=functions.get_time json"
+          "<|message|>{\"tz\": \"CET\"}" },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         char *any = tool_grammar(cases[i].f, TOOLS, NULL, 0, 0, err, sizeof(err));
@@ -397,6 +510,20 @@ static void test_grammars(void) {
                 "gemma4: reasoning block and parallel calls");
     free(par);
     test_qwen_xml_grammar();
+    /* Harmony: analysis first, the recipient in either header; the call
+     * is the last message (<|call|> ends the reply). */
+    char *hm = tool_grammar(TOOL_FMT_HARMONY, TOOLS, NULL, 1, 0, err, sizeof(err));
+    TEST_ASSERT(hm && grammar_matches(hm, "<|channel|>analysis<|message|>Paris: call it.<|end|>"
+                                          "<|start|>assistant to=functions.get_weather"
+                                          "<|channel|>commentary json<|message|>{\"location\": "
+                                          "\"Paris\"}") == 1,
+                "harmony: analysis, then the recipient in the role header");
+    TEST_ASSERT(hm && grammar_matches(hm, "<|channel|>final<|message|>Sunny.") == 0 &&
+                grammar_matches(hm, "<|channel|>analysis<|message|>a <|end|> b<|end|>"
+                                    "<|start|>assistant<|channel|>commentary to=functions.get_time"
+                                    "<|message|>{\"tz\": \"CET\"}") == 0,
+                "harmony: no final answer, and analysis ends at its first <|end|>");
+    free(hm);
     char *g4 = tool_grammar(TOOL_FMT_GEMMA4, TOOLS, NULL, 0, 0, err, sizeof(err));
     TEST_ASSERT(g4 && grammar_matches(g4, "<|tool_call>call:get_time{}<tool_call|>") == 0 &&
                 grammar_matches(g4, "<|tool_call>call:get_weather{unit:<|\"|>celsius<|\"|>}"
@@ -445,6 +572,7 @@ static void test_detect(void) {
         { "tests/assets/chat_templates/Qwen-Qwen3-0.6B.jinja", TOOL_FMT_HERMES },
         { "tests/assets/chat_templates/Qwen-Qwen2.5-7B-Instruct.jinja", TOOL_FMT_HERMES },
         { "tests/assets/chat_templates/ibm-granite-granite-4.0.jinja", TOOL_FMT_HERMES },
+        { "tests/assets/chat_templates/openai-gpt-oss-120b.jinja", TOOL_FMT_HARMONY },
     };
     for (size_t i = 0; i < sizeof(fam) / sizeof(fam[0]); i++) {
         FILE *f = fopen(fam[i].file, "rb");
@@ -463,6 +591,7 @@ int main(void) {
     RUN_TEST(test_mistral);
     RUN_TEST(test_gemma4);
     RUN_TEST(test_qwen_xml);
+    RUN_TEST(test_harmony);
     RUN_TEST(test_ids_and_json);
     RUN_TEST(test_normalize);
     RUN_TEST(test_grammars);

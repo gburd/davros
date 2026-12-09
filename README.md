@@ -174,7 +174,7 @@ template; davros replaces it at load with the model card's.
 - OpenAI request options: `logprobs`/`top_logprobs`, `n` (`--max-n`), `logit_bias`,
   `min_tokens`, `stop_token_ids`, and on `/v1/completions` `echo` and token-id prompts
 - Tool calling (`tools`, `tool_choice`) in Hermes JSON (Qwen2.5/3), Qwen XML (Qwen3.5/3.6,
-  Qwen3-Coder, Qwen4), Llama 3, Mistral and Gemma 4 chat formats, and
+  Qwen3-Coder, Qwen4), Llama 3, Mistral, Gemma 4 and GPT-OSS (harmony) chat formats, and
   `response_format` `json_schema` (output constrained by a grammar built from the schema);
   `--grammar-memory-mb` bounds the memory all requests' grammars use
 - Disk KV checkpoints (`--kv-disk-dir`, `--kv-disk-mb`) that survive restarts, so a long
@@ -212,8 +212,9 @@ template; davros replaces it at load with the model card's.
   OpenAI batch files
 - Activation steering on the CPU: llama.cpp control vectors (`--control-vector`) and a
   per-request `steering` field
-- Thinking models: the `<think>` block comes back as `reasoning_content`
-  (`--reasoning-format deepseek`, the default; `none` leaves it in `content`), and
+- Thinking models: the `<think>` block (GPT-OSS: its analysis channel) comes back as
+  `reasoning_content` (`--reasoning-format deepseek`, the default; `none` leaves it in
+  `content`), and
   `--reasoning-budget N` closes it after N tokens
 
 Every flag: `davros --help`. Every web UI control and API route: [docs/WEBUI_GUIDE.md](docs/WEBUI_GUIDE.md).

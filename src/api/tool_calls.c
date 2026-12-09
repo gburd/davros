@@ -26,6 +26,7 @@ static void set_err(char *err, size_t err_size, const char *fmt, ...) {
 /* ── Formats ────────────────────────────────────────────────────────────── */
 
 ToolFormat tool_format_detect(const char *tmpl, const Tokenizer *tok) {
+    if (tmpl && strstr(tmpl, "<|channel|>") && strstr(tmpl, "<|message|>")) return TOOL_FMT_HARMONY;
     if (tmpl && strstr(tmpl, "<|tool_call>")) return TOOL_FMT_GEMMA4;
     if (tmpl && strstr(tmpl, "<tool_call>") && strstr(tmpl, "<function=") &&
         strstr(tmpl, "<parameter="))
@@ -57,6 +58,7 @@ const char *tool_format_name(ToolFormat f) {
     case TOOL_FMT_MISTRAL_ARGS: return "mistral-args";
     case TOOL_FMT_GEMMA4:       return "gemma4";
     case TOOL_FMT_QWEN_XML:     return "qwen-xml";
+    case TOOL_FMT_HARMONY:      return "harmony";
     case TOOL_FMT_HERMES:
     default:                    return "hermes";
     }
@@ -189,7 +191,27 @@ char *tool_messages_json(const char *messages_json, const char *system_prompt, c
         if (!one) { jb.err = 1; break; }
         if (!first) jb_raw(&jb, ",");
         first = 0;
-        jb_raw(&jb, one);
+        /* An assistant's reasoning_content goes to the template as
+         * "thinking" too, which gpt-oss's reads, as llama.cpp does
+         * (common/parsers/gpt-oss.cpp:7-17). Not beside content and
+         * tool_calls: gpt-oss's template refuses content with thinking in
+         * a call's turn (llama.cpp drops the content there instead). */
+        const JsonValue *rc = json_value_get(&m->v[i], "reasoning_content");
+        const JsonValue *mc = json_value_get(&m->v[i], "content");
+        int busy = json_value_get(&m->v[i], "thinking") ||
+                   (json_value_get(&m->v[i], "tool_calls") && mc && mc->type == JV_STR && mc->len);
+        size_t ol = strlen(one);
+        char *rtext = rc && rc->type == JV_STR && !busy && ol > 2 ? json_value_dump(rc) : NULL;
+        if (rtext) {
+            one[ol - 1] = '\0';   /* the object's closing brace */
+            jb_raw(&jb, one);
+            jb_raw(&jb, ",\"thinking\":");
+            jb_raw(&jb, rtext);
+            jb_raw(&jb, "}");
+            free(rtext);
+        } else {
+            jb_raw(&jb, one);
+        }
         free(one);
     }
     jb_raw(&jb, "]");
@@ -204,6 +226,13 @@ static const char *const QX_FUNC = "<function=";
 static const char *const QX_FUNC_CLOSE = "</function>";
 static const char *const QX_PARAM = "<parameter=";
 static const char *const QX_PARAM_CLOSE = "</parameter>";
+
+/* Harmony's markers (TOOL_FMT_HARMONY). */
+static const char *const HM_START = "<|start|>assistant";
+static const char *const HM_CHANNEL = "<|channel|>";
+static const char *const HM_MESSAGE = "<|message|>";
+static const char *const HM_END = "<|end|>";
+static const char *const HM_FUNCTIONS = "functions.";   /* a call's recipient prefix */
 
 /* ── Grammars for tool_choice required / named ──────────────────────────── */
 
@@ -549,6 +578,14 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
             }
             jb_raw(&body, " \"</function>\\n</tool_call>\"");
             break;
+        case TOOL_FMT_HARMONY:
+            /* The recipient in the role header (the form the template writes
+             * back) or in the channel header, then the JSON arguments
+             * (gpt-oss.cpp:110-121). */
+            jb_raw(&body, "(\" to=functions.\" "); jb_raw(&body, plain);
+            jb_raw(&body, " hm-channel | hm-channel \" to=functions.\" "); jb_raw(&body, plain);
+            jb_raw(&body, ") hm-constrain \"<|message|>\" "); jb_raw(&body, args);
+            break;
         case TOOL_FMT_MISTRAL:
         case TOOL_FMT_HERMES:
         default:
@@ -602,6 +639,23 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
         /* Calls one per line (Qwen3.5's template) or back to back (Qwen4's). */
         root = parallel ? "tool-call (\"\\n\"? tool-call)*" : "tool-call";
         if (excluding_rules(sg, "qx-text", QX_PARAM_CLOSE) != 0) {
+            set_err(err, err_size, "%s", schema_gbnf_error(sg));
+            goto done;
+        }
+        break;
+    case TOOL_FMT_HARMONY:
+        /* Analysis or preamble messages may come first; the call's message
+         * is the reply's last, as <|call|> ends the reply (gpt-oss.cpp:136-139),
+         * so `parallel` cannot apply. The first header is in the prompt, so
+         * the reply starts with its channel or recipient. */
+        root = "hm-before tool-call";
+        if (schema_gbnf_rule(sg, "hm-channel", "\"<|channel|>\" (\"commentary\" | \"analysis\")") ||
+            schema_gbnf_rule(sg, "hm-constrain", "(\" \" \"<|constrain|>\"? [A-Za-z0-9_-]+)?") ||
+            schema_gbnf_rule(sg, "hm-message", "(\"<|channel|>commentary\" (\" to=assistant\")?)? "
+                             "\"<|channel|>\" (\"analysis\" | \"commentary\") \"<|message|>\" "
+                             "hm-text-0 \"<|end|>\" \"<|start|>assistant\"") ||
+            schema_gbnf_rule(sg, "hm-before", "hm-message*") ||
+            excluding_rules(sg, "hm-text", HM_END) != 0) {
             set_err(err, err_size, "%s", schema_gbnf_error(sg));
             goto done;
         }
@@ -1155,6 +1209,178 @@ static int qwen_xml_try(ToolStream *ts, int final) {
     return 1;
 }
 
+/* Harmony: the reasoning side (keep_reasoning), as put_content. */
+static void put_reason(ToolStream *ts, const char *s, size_t n) {
+    if (ts->oom || n == 0) return;
+    if (ts->rlen + n + 1 > ts->rcap) {
+        size_t cap = ts->rcap ? ts->rcap * 2 : 256;
+        while (cap < ts->rlen + n + 1) cap *= 2;
+        char *nr = (char *)realloc(ts->reason, cap);
+        if (!nr) { ts->oom = 1; return; }
+        ts->reason = nr;
+        ts->rcap = cap;
+    }
+    memcpy(ts->reason + ts->rlen, s, n);
+    ts->rlen += n;
+    ts->reason[ts->rlen] = '\0';
+}
+
+/* The first occurrence of lit in [p, e), or NULL. */
+static const char *find_in(const char *p, const char *e, const char *lit) {
+    size_t n = strlen(lit);
+    for (; p + n <= e; p++)
+        if (memcmp(p, lit, n) == 0) return p;
+    return NULL;
+}
+
+/* 1 when [p, e) starts with lit; *p moves past it. */
+static int eat(const char **p, const char *e, const char *lit) {
+    size_t n = strlen(lit);
+    if ((size_t)(e - *p) < n || memcmp(*p, lit, n) != 0) return 0;
+    *p += n;
+    return 1;
+}
+
+/* A harmony header, from after <|start|>assistant (or the reply's start)
+ * to <|message|>: [ to=R]<|channel|>C[ to=R][ [<|constrain|>]T]. The
+ * recipient may sit in either place (gpt-oss.cpp:110-121). */
+typedef struct {
+    const char *chan, *to;   /* channel name and recipient (NULL: none) */
+    size_t chan_len, to_len;
+} HmHeader;
+
+static void hm_recipient(const char **p, const char *e, HmHeader *h) {
+    if (!eat(p, e, " to=")) return;
+    h->to = *p;
+    while (*p < e && **p != ' ' && **p != '<') (*p)++;
+    h->to_len = (size_t)(*p - h->to);
+}
+
+/* Parses the header in [p, e) (e at <|message|>). Returns 0 when it is
+ * not one. */
+static int hm_header(const char *p, const char *e, HmHeader *h) {
+    memset(h, 0, sizeof(*h));
+    hm_recipient(&p, e, h);
+    if (!eat(&p, e, HM_CHANNEL)) return 0;
+    h->chan = p;
+    while (p < e && *p != ' ' && *p != '<') p++;
+    h->chan_len = (size_t)(p - h->chan);
+    if (!h->to) hm_recipient(&p, e, h);
+    if (eat(&p, e, " ")) {
+        (void)eat(&p, e, "<|constrain|>");
+        while (p < e && (isalnum((unsigned char)*p) || *p == '_' || *p == '-')) p++;
+    }
+    return p == e && h->chan_len > 0;
+}
+
+static int hm_is(const char *s, size_t n, const char *lit) {
+    return n == strlen(lit) && memcmp(s, lit, n) == 0;
+}
+
+/* 1 when the n bytes at s could begin lit (or begin with it). */
+static int hm_prefix(const char *s, size_t n, const char *lit) {
+    size_t l = strlen(lit);
+    return memcmp(s, lit, n < l ? n : l) == 0;
+}
+
+/* Where a message's header starts in [b, e): past <|start|>assistant and
+ * the stray <|channel|>commentary[ to=assistant] gpt-oss-20b sometimes
+ * writes before the real header (gpt-oss.cpp:76-78). */
+static const char *hm_start(const char *b, const char *e) {
+    const char *p = b;
+    (void)eat(&p, e, HM_START);
+    const char *q = p;
+    if (eat(&q, e, "<|channel|>commentary")) {
+        (void)eat(&q, e, " to=assistant");
+        const char *c = q;
+        if (eat(&c, e, HM_CHANNEL)) p = q;
+    }
+    return p;
+}
+
+/* Harmony: the side a message's body goes to. */
+enum { HM_BODY_CONTENT = 1, HM_BODY_REASON, HM_BODY_RAW };
+
+/* Harmony, at a message's header (after any <|start|>assistant): reads
+ * the header once it is whole. A call to functions.N is held to the end of
+ * the reply (<|call|> ends it); any other message's body streams to its
+ * side (ts->hm_body). Returns 1 when buf changed, 0 when it needs more. */
+static int harmony_head(ToolStream *ts, int final) {
+    const char *b = ts->buf, *e = ts->buf + ts->len, *p = hm_start(b, e), *s = b;
+    (void)eat(&s, e, HM_START);
+    const char *msg = find_in(p, e, HM_MESSAGE);
+    /* A header starts with its channel or recipient and is short; text
+     * that cannot be one is not harmony and need not wait. */
+    size_t rest = (size_t)(e - p);
+    int head_like = hm_prefix(b, ts->len, HM_START) || hm_prefix(p, rest, HM_CHANNEL) ||
+                    hm_prefix(p, rest, " to=");
+    if (!msg && !final && head_like && rest < 256) return 0;
+    HmHeader h;
+    if (!msg || !hm_header(p, msg, &h)) {
+        /* Not harmony: the rest of the reply is content, as written. */
+        ts->mode = TS_DONE;
+        return 1;
+    }
+    const char *body = msg + strlen(HM_MESSAGE);
+    int call = !ts->calls_off && h.to && h.to_len > strlen(HM_FUNCTIONS) &&
+               memcmp(h.to, HM_FUNCTIONS, strlen(HM_FUNCTIONS)) == 0;
+    if (call) {
+        ts->mode = TS_CALL;
+        return 1;
+    }
+    int analysis = hm_is(h.chan, h.chan_len, "analysis");
+    if (analysis && !ts->keep_reasoning) {
+        /* reasoning_format none: the channels stay in the content raw. */
+        ts->hm_body = HM_BODY_RAW;
+        put_content(ts, s, (size_t)(body - s));
+    } else if (analysis) {
+        ts->hm_body = HM_BODY_REASON;
+    } else if (h.to) {
+        /* A recipient that is not a function (a built-in tool): kept as written. */
+        ts->hm_body = HM_BODY_RAW;
+        put_content(ts, s, (size_t)(body - s));
+    } else {
+        ts->hm_body = HM_BODY_CONTENT;
+    }
+    buf_drop(ts, (size_t)(body - b));
+    return 1;
+}
+
+/* Harmony, in a message's body: streams it to its side up to <|end|>,
+ * holding a tail that may be the start of the marker. Returns 1 at the
+ * message's end (the next one's header follows), 0 when it needs more. */
+static int harmony_body(ToolStream *ts, int final) {
+    const char *end = find_in(ts->buf, ts->buf + ts->len, HM_END);
+    size_t n = end ? (size_t)(end - ts->buf)
+             : final ? ts->len : ts->len - partial_tail(ts->buf, ts->len, HM_END);
+    if (ts->hm_body == HM_BODY_REASON) put_reason(ts, ts->buf, n);
+    else put_content(ts, ts->buf, n);
+    if (end && ts->hm_body == HM_BODY_RAW) put_content(ts, end, strlen(HM_END));
+    buf_drop(ts, end ? n + strlen(HM_END) : n);
+    if (!end) return 0;
+    ts->hm_body = 0;
+    return 1;
+}
+
+/* Harmony, in a call (buf from its header): at the reply's end, the call,
+ * or the message as content when its arguments are not a JSON object. */
+static int harmony_call(ToolStream *ts, int final) {
+    if (!final) return 0;
+    const char *b = ts->buf, *e = ts->buf + ts->len, *p = hm_start(b, e);
+    const char *msg = find_in(p, e, HM_MESSAGE);
+    HmHeader h;
+    int ok = msg && hm_header(p, msg, &h) && h.to;
+    const char *body = ok ? msg + strlen(HM_MESSAGE) : e;
+    JsonValue *a = ok ? json_value_parse(body, (size_t)(e - body), NULL, NULL, 0) : NULL;
+    const size_t fl = strlen(HM_FUNCTIONS);
+    ok = a && a->type == JV_OBJ && add_call(ts, h.to + fl, h.to_len - fl, a, NULL);
+    json_value_free(a);
+    if (!ok) put_content(ts, b, ts->len);
+    buf_drop(ts, ts->len);
+    ts->mode = TS_TEXT;
+    return 1;
+}
+
 /* Hermes, Qwen XML, Mistral and Gemma 4: content until a marker. */
 static void scan_text(ToolStream *ts, const char *marker) {
     const char *m = strstr(ts->buf, marker);
@@ -1188,7 +1414,24 @@ static void scan_llama3(ToolStream *ts) {
     buf_drop(ts, ts->len);
 }
 
+/* Harmony's loop (step() for TOOL_FMT_HARMONY): header, body, header, ...
+ * until the reply ends in a call or in a message that is not harmony. */
+static void harmony_step(ToolStream *ts, int final) {
+    for (int guard = 0; guard < TOOL_MAX_CALLS * 4 && !ts->oom; guard++) {
+        if (ts->mode == TS_DONE) {
+            put_content(ts, ts->buf, ts->len);
+            buf_drop(ts, ts->len);
+            return;
+        }
+        if (ts->mode == TS_CALL && ts->len > TOOL_MAX_PENDING) ts->mode = TS_DONE;
+        int more = ts->mode == TS_CALL ? harmony_call(ts, final)
+                 : ts->hm_body ? harmony_body(ts, final) : harmony_head(ts, final);
+        if (!more || (ts->len == 0 && ts->mode != TS_DONE)) return;
+    }
+}
+
 static void step(ToolStream *ts, int final) {
+    if (ts->fmt == TOOL_FMT_HARMONY) { harmony_step(ts, final); return; }
     for (int guard = 0; guard < TOOL_MAX_CALLS * 4 && !ts->oom; guard++) {
         if (ts->mode == TS_DONE) {
             put_content(ts, ts->buf, ts->len);
@@ -1263,6 +1506,14 @@ char *tool_stream_take_content(ToolStream *ts) {
     return c;
 }
 
+char *tool_stream_take_reasoning(ToolStream *ts) {
+    if (ts->rlen == 0) return NULL;
+    char *r = ts->reason;
+    ts->reason = NULL;
+    ts->rlen = ts->rcap = 0;
+    return r;
+}
+
 void tool_stream_free(ToolStream *ts) {
     for (int i = 0; i < ts->n_calls; i++) {
         free(ts->calls[i].id);
@@ -1271,6 +1522,7 @@ void tool_stream_free(ToolStream *ts) {
     }
     free(ts->buf);
     free(ts->content);
+    free(ts->reason);
     json_value_free(ts->tools);
     memset(ts, 0, sizeof(*ts));
 }

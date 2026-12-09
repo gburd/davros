@@ -18,6 +18,11 @@ E2E_BASE). Checks, for the model the server runs:
            (delta.reasoning_content) with no tags in either text,
            reasoning_format none, chat_template_kwargs enable_thinking false,
            and a reasoning budget (<think> models only).
+  harmony  GPT-OSS's channels: analysis to reasoning_content and the final
+           message to content, whole and streamed; a tool call (auto,
+           required, named, streamed) with its analysis as reasoning; the
+           follow-up turn with the call's reasoning sent back; and
+           reasoning_format none keeping the analysis channel in content.
 
 Prints one "[PASS]"/"[FAIL]" line per check and exits 1 on any failure.
 """
@@ -364,6 +369,83 @@ def reasoning_checks():
         check("reasoning_format" in str(e), "an unknown reasoning_format: 400 naming it", str(e))
 
 
+def harmony_checks():
+    hm_tags = ("<|channel|>", "<|message|>", "<|end|>", "<|start|>", "<|constrain|>")
+
+    def clean(text):
+        return not any(t in (text or "") for t in hm_tags)
+
+    ask = [{"role": "user", "content": "What is 2+3? Answer with one number."}]
+    r = client.chat.completions.create(model="m", messages=ask, max_tokens=300, temperature=0,
+                                       seed=SEED)
+    m = r.choices[0].message
+    reason = getattr(m, "reasoning_content", None) or ""
+    check(reason and clean(reason) and m.content and clean(m.content) and "5" in m.content and
+          r.choices[0].finish_reason == "stop",
+          "plain: analysis in reasoning_content, the final answer in content", repr(m))
+    parts, rparts = [], []
+    for chunk in client.chat.completions.create(model="m", messages=ask, max_tokens=300,
+                                                temperature=0, seed=SEED, stream=True):
+        if chunk.choices:
+            d = chunk.choices[0].delta
+            rparts.append(getattr(d, "reasoning_content", None) or "")
+            parts.append(d.content or "")
+    check("".join(rparts) == reason and "".join(parts) == m.content,
+          "plain streamed: the deltas add up to the whole reply",
+          repr(("".join(rparts), "".join(parts))))
+    r = client.chat.completions.create(model="m", messages=ask, max_tokens=300, temperature=0,
+                                       seed=SEED, extra_body={"reasoning_format": "none"})
+    m2 = r.choices[0].message
+    check(m2.content.startswith("<|channel|>analysis<|message|>") and m2.content.endswith("5") and
+          not getattr(m2, "reasoning_content", None),
+          "reasoning_format none: the analysis channel stays in content", repr(m2))
+
+    r = client.chat.completions.create(model="m", messages=ASK, tools=[WEATHER], max_tokens=300,
+                                       temperature=0, seed=SEED)
+    m = r.choices[0].message
+    calls = m.tool_calls or []
+    ok, why = valid_call(calls[0], WEATHER) if calls else (False, repr(m))
+    check(ok and r.choices[0].finish_reason == "tool_calls" and clean(m.content) and
+          getattr(m, "reasoning_content", None), "auto: a valid call, its analysis as reasoning",
+          why or repr(m))
+    if calls:
+        follow = ASK + [
+            {"role": "assistant", "content": None, "reasoning_content": m.reasoning_content,
+             "tool_calls": [{"id": calls[0].id, "type": "function",
+                             "function": {"name": calls[0].function.name,
+                                          "arguments": calls[0].function.arguments}}]},
+            {"role": "tool", "tool_call_id": calls[0].id,
+             "content": json.dumps({"temperature": 21, "sky": "sunny"})}]
+        r2 = client.chat.completions.create(model="m", messages=follow, tools=[WEATHER],
+                                            max_tokens=300, temperature=0, seed=SEED)
+        m2 = r2.choices[0].message
+        check(m2.content and clean(m2.content) and "21" in m2.content and not m2.tool_calls,
+              "follow-up: a text answer naming the temperature", repr(m2))
+    r = client.chat.completions.create(model="m", messages=ASK, tools=[WEATHER, TIME],
+                                       tool_choice="required", max_tokens=300, temperature=0,
+                                       seed=SEED)
+    calls = r.choices[0].message.tool_calls or []
+    check(len(calls) == 1 and calls[0].function.name in ("get_current_weather", "get_time"),
+          "required: one call", repr(r.choices[0].message))
+    r = client.chat.completions.create(
+        model="m", tools=[WEATHER, TIME], max_tokens=300, temperature=0, seed=SEED,
+        messages=[{"role": "user", "content": "Hello there!"}],
+        tool_choice={"type": "function", "function": {"name": "get_time"}})
+    calls = r.choices[0].message.tool_calls or []
+    ok, why = valid_call(calls[0], TIME) if calls else (False, repr(r.choices[0].message))
+    check(len(calls) == 1 and ok, "named get_time on an unrelated prompt: exactly that call", why)
+    deltas, finish = [], None
+    for chunk in client.chat.completions.create(model="m", messages=ASK, tools=[WEATHER],
+                                                max_tokens=300, temperature=0, seed=SEED,
+                                                stream=True):
+        if chunk.choices:
+            deltas.extend(chunk.choices[0].delta.tool_calls or [])
+            finish = chunk.choices[0].finish_reason or finish
+    check(len(deltas) == 1 and deltas[0].function.name == "get_current_weather" and
+          finish == "tool_calls", "streamed: one delta.tool_calls entry, finish tool_calls",
+          repr((deltas, finish)))
+
+
 def main():
     what = sys.argv[1:] or ["schema", "tools"]
     if "schema" in what:
@@ -375,6 +457,9 @@ def main():
     if "reasoning" in what:
         print("=== reasoning ===")
         reasoning_checks()
+    if "harmony" in what:
+        print("=== harmony ===")
+        harmony_checks()
     print(f"\n=== {n_pass} passed, {n_fail} failed ===")
     sys.exit(1 if n_fail else 0)
 

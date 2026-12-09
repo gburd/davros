@@ -147,6 +147,11 @@ static void test_template_round_trip(void) {
           "<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><tool_call>\n"
           "<function=get_weather>\n<parameter=city>\n123\n</parameter>\n</function>\n"
           "</tool_call>" },
+        /* Harmony: the template writes the recipient in the role header,
+         * which the parser takes as the model's own channel-header form. */
+        { "tests/assets/chat_templates/openai-gpt-oss-120b.jinja", TOOL_FMT_HARMONY,
+          "<|start|>assistant to=functions.get_weather<|channel|>commentary json<|message|>"
+          "{\"city\": \"Paris\", \"days\": 3}" },
     };
     for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
         char *tmpl = slurp(c[i].tmpl);

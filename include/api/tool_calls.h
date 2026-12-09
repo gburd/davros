@@ -25,6 +25,14 @@
  *                          </parameter>\n</function>\n</tool_call>, one per call;
  *                          V is text, typed by the tool's parameter schema
  *                          (tool_stream_set_tools)
+ *   TOOL_FMT_HARMONY       GPT-OSS (harmony): messages
+ *                          [<|start|>assistant]<|channel|>C<|message|>BODY<|end|>,
+ *                          the reply's first header already in the prompt;
+ *                          analysis is reasoning, final and commentary without
+ *                          a recipient are content, and a call names its
+ *                          recipient (` to=functions.N`, in the role or the
+ *                          channel header), may say `<|constrain|>json`, and
+ *                          ends at <|call|> (llama.cpp's common/parsers/gpt-oss.cpp)
  *
  * A template that names none of these markers gets TOOL_FMT_HERMES when its
  * vocabulary has the <tool_call> token, likewise for <|python_tag|> and
@@ -51,7 +59,8 @@ typedef enum {
     TOOL_FMT_MISTRAL,
     TOOL_FMT_MISTRAL_ARGS,
     TOOL_FMT_GEMMA4,
-    TOOL_FMT_QWEN_XML
+    TOOL_FMT_QWEN_XML,
+    TOOL_FMT_HARMONY
 } ToolFormat;
 
 ToolFormat tool_format_detect(const char *chat_template, const Tokenizer *tok);
@@ -72,8 +81,9 @@ int tools_have(const char *tools_json, const char *name);
 
 /* The request's messages for chat_template_render: every assistant
  * tool_calls[].function.arguments that is a JSON text becomes that value,
- * and system_prompt (if any) goes first unless a system message does.
- * NULL with the reason in err. */
+ * an assistant's reasoning_content is also given as "thinking" (the name
+ * gpt-oss's template reads), and system_prompt (if any) goes first unless
+ * a system message does. NULL with the reason in err. */
 char *tool_messages_json(const char *messages_json, const char *system_prompt, char *err, size_t err_size);
 
 /* GBNF for tool_choice "required" (only = NULL: any tool) or a named tool
@@ -109,6 +119,13 @@ typedef struct {
     unsigned long long seed;   /* call ids */
     int        oom;
     struct JsonValue *tools;   /* the offered tools (TOOL_FMT_QWEN_XML), or NULL */
+    /* TOOL_FMT_HARMONY with keep_reasoning: analysis messages go here
+     * instead of into content (reasoning_format deepseek). */
+    int        keep_reasoning;
+    int        calls_off;      /* TOOL_FMT_HARMONY with no tools offered: calls stay content */
+    int        hm_body;        /* in a message's body: its side (tool_calls.c), or 0 */
+    char      *reason;
+    size_t     rlen, rcap;
 } ToolStream;
 
 void tool_stream_init(ToolStream *ts, ToolFormat f, unsigned long long id_seed);
@@ -122,6 +139,8 @@ void tool_stream_feed(ToolStream *ts, const char *text, size_t n);
 void tool_stream_finish(ToolStream *ts);
 /* Takes the content ready to send (heap, NULL when none); clears it. */
 char *tool_stream_take_content(ToolStream *ts);
+/* The same for the reasoning (TOOL_FMT_HARMONY with keep_reasoning). */
+char *tool_stream_take_reasoning(ToolStream *ts);
 void tool_stream_free(ToolStream *ts);
 
 /* calls[from..to) as a JSON array: {"index"?, "id", "type": "function",

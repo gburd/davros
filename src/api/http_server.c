@@ -2468,9 +2468,12 @@ static void chat_out_keep(JsonBuf *b, int *over, const char *text, size_t n) {
     if (b->err) *over = 1;
 }
 
+static void chat_out_reasoning(ChatOut *o, int idx, char *reason);
+
 static void chat_out_tool_flush(ChatOut *o, int idx) {
     ChatChoice *ch = &o->ch[idx];
     if (ch->ts->oom) { o->client_gone = 1; cancel_own_jobs(o); return; }
+    chat_out_reasoning(o, idx, tool_stream_take_reasoning(ch->ts));
     char *content = tool_stream_take_content(ch->ts);
     if (content && !ch->raw_over) chat_out_keep(&ch->tcontent, &ch->raw_over, content, strlen(content));
     if (o->dl) {
@@ -2529,12 +2532,10 @@ static void chat_out_text(ChatOut *o, int idx, const char *text, size_t n) {
     }
 }
 
-/* Sends (or accumulates) what a choice's ReasonSplit has ready: the
- * reasoning as delta.reasoning_content, then the content as text. */
-static void chat_out_reason_flush(ChatOut *o, int idx) {
+/* Sends (or accumulates) a choice's reasoning text as
+ * delta.reasoning_content; frees it. */
+static void chat_out_reasoning(ChatOut *o, int idx, char *reason) {
     ChatChoice *ch = &o->ch[idx];
-    if (ch->rs->oom) { o->client_gone = 1; cancel_own_jobs(o); return; }
-    char *reason = reason_split_take_reasoning(ch->rs);
     if (reason && o->dl) {
         (void)dialect_write(o, dialect_out_reasoning(o->dl, reason));
     } else if (reason && !o->stream) {
@@ -2557,6 +2558,14 @@ static void chat_out_reason_flush(ChatOut *o, int idx) {
         }
     }
     free(reason);
+}
+
+/* Sends (or accumulates) what a choice's ReasonSplit has ready: the
+ * reasoning as delta.reasoning_content, then the content as text. */
+static void chat_out_reason_flush(ChatOut *o, int idx) {
+    ChatChoice *ch = &o->ch[idx];
+    if (ch->rs->oom) { o->client_gone = 1; cancel_own_jobs(o); return; }
+    chat_out_reasoning(o, idx, reason_split_take_reasoning(ch->rs));
     char *content = reason_split_take_content(ch->rs);
     if (content) chat_out_text(o, idx, content, strlen(content));
     free(content);
@@ -2613,8 +2622,11 @@ static void chat_out_choice_done(ChatOut *o, int idx) {
         /* The reply called tools: keep what was sampled, so the client's
          * next turn can carry it back byte for byte. Not Gemma 4's: its
          * template writes the role:tool results inside the model turn, found
-         * through that turn's tool_calls, which a replayed turn has not. */
-        if (ch->ts->n_calls > 0 && !ch->raw_over && ch->raw.buf && ch->ts->fmt != TOOL_FMT_GEMMA4)
+         * through that turn's tool_calls, which a replayed turn has not.
+         * Nor harmony's: its template refuses channel text in a content and
+         * finds a tool result's function from the turn's tool_calls. */
+        if (ch->ts->n_calls > 0 && !ch->raw_over && ch->raw.buf && ch->ts->fmt != TOOL_FMT_GEMMA4 &&
+            ch->ts->fmt != TOOL_FMT_HARMONY)
             tool_replay_put(o->c->owner, ch->raw.buf, ch->tcontent.buf ? ch->tcontent.buf : "", ch->ts->calls,
                             ch->ts->n_calls);
     }
@@ -3414,18 +3426,25 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     const char *tmpl = cj->job.gp.chat_template ? cj->job.gp.chat_template
                      : cj->mv.tok ? cj->mv.tok->chat_template : NULL;
     (void)reason_split_template_tags(tmpl, &think_open, &think_close);
+    /* Harmony (GPT-OSS) writes every reply in channels, tools or not: its
+     * stream splits them (analysis to reasoning, final to content), so it
+     * runs for every chat reply and takes the ReasonSplit's place. */
+    int harmony = !completions && tool_format_detect(tmpl, NULL) == TOOL_FMT_HARMONY;
+    int tool_fmt = harmony ? TOOL_FMT_HARMONY : cj->tool_fmt;
     for (int i = 0; i < o->n; i++) {
         o->ch[i].lp.stride = 1 + cj->job.gp.top_logprobs;
-        if (!completions && rfmt == REASONING_FORMAT_DEEPSEEK) {
+        if (!completions && !harmony && rfmt == REASONING_FORMAT_DEEPSEEK) {
             o->ch[i].rs = (ReasonSplit *)malloc(sizeof(ReasonSplit));
             if (!o->ch[i].rs) { send_error_ex(c, 500, "OOM", extra_headers); return; }
             reason_split_init_tags(o->ch[i].rs, 0, think_open, think_close);
         }
-        if (!cj->tool_fmt) continue;
+        if (!tool_fmt) continue;
         o->ch[i].ts = (ToolStream *)malloc(sizeof(ToolStream));
         if (!o->ch[i].ts) { send_error_ex(c, 500, "OOM", extra_headers); return; }
-        tool_stream_init(o->ch[i].ts, (ToolFormat)cj->tool_fmt,
+        tool_stream_init(o->ch[i].ts, (ToolFormat)tool_fmt,
                          rng_seed_from_string(cj->job.public_id) + (unsigned long long)i);
+        o->ch[i].ts->keep_reasoning = rfmt == REASONING_FORMAT_DEEPSEEK;
+        o->ch[i].ts->calls_off = !cj->tool_fmt;
         if (tool_stream_set_tools(o->ch[i].ts, cj->tools_json) != 0) {
             send_error_ex(c, 500, "OOM", extra_headers);
             return;

@@ -4,6 +4,29 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: GPT-OSS harmony: channels and tool calls (wip/w9-tools3, row 3-91)
+
+- What: api/tool_calls gains TOOL_FMT_HARMONY, picked for a template that names `<|channel|>` and
+  `<|message|>` (gpt-oss), following llama.cpp's common/parsers/gpt-oss.cpp:68-133. The stream
+  reads one message at a time (harmony_head, harmony_body, harmony_call): analysis bodies go to a
+  third side, ToolStream.reason (keep_reasoning), final and preamble bodies to content, and a
+  `to=functions.N` message (recipient in the role or channel header, stray
+  `<|channel|>commentary` prefix skipped) is held to the reply's end and becomes a call. With
+  reasoning_format none the analysis message stays in content as written. A reply that is not
+  harmony is all content. The required/named grammar is `hm-before tool-call`: analysis or
+  preamble messages, whose text excludes `<|end|>` (excluding_rules), then the call's header and
+  the schema's JSON; one call, since `<|call|>` ends the reply. http_server runs the harmony stream
+  for every chat reply of a harmony template, tools or not (calls_off when none are offered), in
+  place of the ReasonSplit; chat_out_reasoning is split out of chat_out_reason_flush so both
+  splitters send reasoning the same way. tool_messages_json adds `thinking` (the gpt-oss
+  template's name) beside an assistant's reasoning_content. Harmony turns are not kept for exact
+  replay: the template refuses channel text in content and needs the turn's tool_calls.
+- Why: after the EOG fix, gpt-oss-20b's replies came back as raw channel text in content, and
+  required forced the Hermes JSON grammar.
+- Affected: include/api/tool_calls.h, src/api/tool_calls.c, src/api/http_server.c,
+  tests/test_tool_calls.c, tests/test_tool_replay.c, tests/e2e_tools.py, tests/e2e_tools.sh,
+  README.md, docs/WEBUI_GUIDE.md, CHANGELOG.md.
+
 ### 2026-12-09: GPT-OSS replies end at <|return|> or <|call|>, not <|end|> (wip/w9-tools3, row 3-91)
 
 - What: tokenizer_collect_eog adds `<|return|>` and `<|call|>` to the end-of-generation names and,

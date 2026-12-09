@@ -369,6 +369,8 @@ A reply that opens with a `<think>...</think>` block (Qwen3, DeepSeek-R1 distill
 returns the block's text in `choices[].message.reasoning_content` (streamed as
 `delta.reasoning_content`) and the rest in `content`, without the tags; a prompt that ends inside
 an open block (DeepSeek-R1's template writes `<think>` for the model) starts the reply there.
+GPT-OSS replies in harmony channels: its analysis messages are the `reasoning_content`, its final
+message the `content`, and with `none` the analysis messages stay in the content as written.
 `--reasoning-format none` (or `"reasoning_format": "none"` in the request) leaves the block in
 the content as the model wrote it; `deepseek` is the default. `chat_template_kwargs` passes
 variables to the chat template, e.g. `{"enable_thinking": false}` for a Qwen3 reply without

@@ -3,7 +3,7 @@
 # calls against a real model, through the openai Python client
 # (tests/e2e_tools.py; needs `openai` and `jsonschema`).
 #
-# Usage: tests/e2e_tools.sh <model.gguf> [schema tools reasoning]
+# Usage: tests/e2e_tools.sh <model.gguf> [schema tools reasoning harmony]
 #   E2E_PORT (8099), E2E_PYTHON (~/w/venv/bin/python, else python3),
 #   E2E_SERVER_ARGS: more server flags, e.g. --chat-template-file for a GGUF
 #   whose own template does not render tools (bartowski's Mistral-7B v0.3).
