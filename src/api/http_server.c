@@ -2251,7 +2251,7 @@ typedef struct ChatOut {
     int          include_usage;    /* stream_options.include_usage */
     int          last_done;        /* 1 + the choice whose finish chunk carries the usage, or 0 */
     const char  *reason_delta;     /* the reasoning of the chunk being built (chat_out_json_reason) */
-    const char  *think_open;       /* the template's thinking tag (static), for reasoning_format none */
+    const char  *think_open;       /* the template's thinking tag (static; reasoning_format none) */
     /* /v1/responses and /v1/messages: the reply in that endpoint's shape
      * (api_dialect.h), NULL for chat and completions. store_messages: the
      * conversation the reply continues (Responses with store), kept under
@@ -2603,7 +2603,8 @@ static void chat_out_pieces(ChatOut *o, const char *p, size_t len) {
                  * common/parsers/qwen3-coder.cpp:7,85). */
                 char tag[64];
                 snprintf(tag, sizeof(tag), "%s\n", o->think_open);
-                if (ch->ts && !ch->raw_over) chat_out_keep(&ch->raw, &ch->raw_over, tag, strlen(tag));
+                if (ch->ts && !ch->raw_over)
+                    chat_out_keep(&ch->raw, &ch->raw_over, tag, strlen(tag));
                 chat_out_text(o, idx, tag, strlen(tag));
             }
             continue;
