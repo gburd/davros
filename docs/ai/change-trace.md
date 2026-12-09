@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: reasoning_format none keeps a prompt-opened <think> in content (wip/w9-tools3, row 3-91 I)
+
+- What: chat_out_pieces' 'R' piece (the prompt opened the reply's thinking block) sends the
+  template's open tag (ChatOut.think_open: `<think>`, or Gemma 4's `<|channel>thought`) and a
+  newline as content when the choice has no ReasonSplit (reasoning_format none), and keeps it in
+  the exact-replay text. e2e_tools reasoning gives its thinking requests reasoning_budget_tokens
+  160, and asks for thinking in the budget-8 check.
+- Why: Qwen3.5-0.8B's content started mid-block with no tag; llama.cpp's Qwen parser starts before
+  the generation prompt's `<think>\n` (common/parsers/qwen3-coder.cpp:7,85). Qwen3.5-0.8B thinks
+  past 300 tokens on "2+3" without a budget, and on its template a request without
+  enable_thinking true does not think.
+- Affected: src/api/http_server.c, tests/e2e_tools.py, CHANGELOG.md.
+
 ### 2026-12-09: DeepSeek, Kimi-K2 and GLM tool calls (wip/w9-tools3, row 3-91)
 
 - What: api/tool_calls gains TOOL_FMT_DEEPSEEK (V3 / R1 / V3.1), TOOL_FMT_KIMI and TOOL_FMT_GLM.

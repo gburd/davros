@@ -2251,6 +2251,7 @@ typedef struct ChatOut {
     int          include_usage;    /* stream_options.include_usage */
     int          last_done;        /* 1 + the choice whose finish chunk carries the usage, or 0 */
     const char  *reason_delta;     /* the reasoning of the chunk being built (chat_out_json_reason) */
+    const char  *think_open;       /* the template's thinking tag (static), for reasoning_format none */
     /* /v1/responses and /v1/messages: the reply in that endpoint's shape
      * (api_dialect.h), NULL for chat and completions. store_messages: the
      * conversation the reply continues (Responses with store), kept under
@@ -2593,7 +2594,18 @@ static void chat_out_pieces(ChatOut *o, const char *p, size_t len) {
             continue;
         }
         if (piece[0] == 'R') {   /* the prompt opened a <think> block */
-            if (ch->rs) reason_split_init_tags(ch->rs, 1, ch->rs->open, ch->rs->close);
+            if (ch->rs) {
+                reason_split_init_tags(ch->rs, 1, ch->rs->open, ch->rs->close);
+            } else if (o->think_open && !o->client_gone) {
+                /* reasoning_format none: the content keeps the block as the
+                 * model sees it, opening tag included, as llama.cpp's does (its
+                 * parser starts before the generation prompt's <think>\n,
+                 * common/parsers/qwen3-coder.cpp:7,85). */
+                char tag[64];
+                snprintf(tag, sizeof(tag), "%s\n", o->think_open);
+                if (ch->ts && !ch->raw_over) chat_out_keep(&ch->raw, &ch->raw_over, tag, strlen(tag));
+                chat_out_text(o, idx, tag, strlen(tag));
+            }
             continue;
         }
         if (piece[0] == 'T' && ch->ts && !ch->raw_over) chat_out_keep(&ch->raw, &ch->raw_over, piece + 2, n - 2);
@@ -3426,6 +3438,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     const char *tmpl = cj->job.gp.chat_template ? cj->job.gp.chat_template
                      : cj->mv.tok ? cj->mv.tok->chat_template : NULL;
     (void)reason_split_template_tags(tmpl, &think_open, &think_close);
+    o->think_open = think_open;
     /* Harmony (GPT-OSS) writes every reply in channels, tools or not: its
      * stream splits them (analysis to reasoning, final to content), so it
      * runs for every chat reply and takes the ReasonSplit's place. */

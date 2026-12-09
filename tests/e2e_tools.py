@@ -301,8 +301,10 @@ def has_tag(text):
 
 def reasoning_checks():
     ask = [{"role": "user", "content": "What is 2+3? Answer briefly."}]
+    # A budget bounds the block: Qwen3.5-0.8B thinks past 300 tokens on this.
+    think = {**THINK, "reasoning_budget_tokens": 160}
     r = client.chat.completions.create(model="m", messages=ask, max_tokens=300, temperature=0,
-                                       seed=SEED, extra_body=THINK)
+                                       seed=SEED, extra_body=think)
     m = r.choices[0].message
     reason = getattr(m, "reasoning_content", None) or ""
     if not reason and m.content and not has_tag(m.content):
@@ -315,7 +317,7 @@ def reasoning_checks():
           "5" in m.content, "whole: reasoning_content and content, no tags", repr(m))
     parts, rparts = [], []
     for chunk in client.chat.completions.create(model="m", messages=ask, max_tokens=300, temperature=0,
-                                                seed=SEED, stream=True, extra_body=THINK):
+                                                seed=SEED, stream=True, extra_body=think):
         if not chunk.choices:
             continue
         d = chunk.choices[0].delta
@@ -327,7 +329,7 @@ def reasoning_checks():
           "streamed: delta.reasoning_content and delta.content add up to the whole reply",
           repr(("".join(rparts), "".join(parts))))
     r = client.chat.completions.create(model="m", messages=ask, max_tokens=300, temperature=0,
-                                       seed=SEED, extra_body={"reasoning_format": "none", **THINK})
+                                       seed=SEED, extra_body={"reasoning_format": "none", **think})
     m2 = r.choices[0].message
     check(m2.content.startswith(("<think>", "<|channel>thought")) and
           not getattr(m2, "reasoning_content", None),
@@ -339,7 +341,8 @@ def reasoning_checks():
           "enable_thinking false: no reasoning, an answer", repr(m3))
     if m2.content.startswith("<think>"):   # the budget writes "</think>" (gen_session.c)
         r = client.chat.completions.create(model="m", messages=ask, max_tokens=300, temperature=0,
-                                           seed=SEED, extra_body={"reasoning_budget_tokens": 8})
+                                           seed=SEED,
+                                           extra_body={**THINK, "reasoning_budget_tokens": 8})
         m4 = r.choices[0].message
         rb = getattr(m4, "reasoning_content", None) or ""
         check(0 < len(rb) < len(reason) and m4.content,
