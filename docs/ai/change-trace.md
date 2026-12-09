@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: Q8_0's VNNI kernels on MSVC builds (wip/w9-prefill, row 4-41)
+
+- What: q8_0_act.c's Q8A_HAS_VNNI guard accepts _M_X64 with MSVC as well as __x86_64__, and
+  Q8A_TARGET(isa) is the target attribute under gcc and clang and nothing under MSVC.
+- Why: the w9-prefill probe found MSVC never built the AVX-VNNI / AVX-512 VNNI forms of the Q8_0,
+  Q5_0 and Q5_1 kernels (__x86_64__ undefined; no target attributes), so MSVC release binaries ran
+  AVX2 maddubs on the 258V where clang-cl builds ran VNNI.
+- Evidence: MSVC 19.52 /arch:AVX2, dumpbin /disasm of q8_0_act.c.obj: 72 vpdpbusd, VEX (C4) in the
+  6 _vex kernels and EVEX (62) in the 6 _evex ones; 0 without the change
+  (/scratch/davros/w9-prefill/win/dis1-evidence.txt). Bits: SmolLM2-1.7B Q8_0, 256-token prompt,
+  every row's logits hash equal with DAVROS_Q8A_VNNI=1 and 0 and to the build without the change.
+- Measured: wini, 6 interleaved rounds, 4 threads pinned to the P-cores, benchlock held with no
+  other worker's process at any round's start or end: c/b 0.92-1.13 by cell, inside the host's
+  7-18% run-to-run CV (master's arm too): ships on correctness (/scratch/davros/w9-prefill/wini/).
+- Affected: src/math/q8_0_act.c, CHANGELOG.md.
+
 ### 2026-12-09: a prompt step's norms, RoPE and KV stores over the pool (wip/w9-prefill, row 3-93)
 
 - What: transformer_norm_rows() (forward.c) for the attention and FFN pre-norms; in

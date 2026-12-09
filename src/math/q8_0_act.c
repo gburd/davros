@@ -53,13 +53,22 @@
  * Both compute the same thing.  The kernels that use it carry their ISA in a
  * target attribute (q8_0_act_vnni.inc, compiled once per encoding), so a
  * build at the AVX2 baseline (`make dist`) has them too, and
- * tn_q8_0_act_vnni_ok() picks the one the CPU runs. */
-#if TN_HAS_AVX2 && defined(__x86_64__) && \
+ * tn_q8_0_act_vnni_ok() picks the one the CPU runs.  MSVC has no target
+ * attribute and needs none: under /arch:AVX2 it emits both encodings as
+ * written (cl 19.52: vpdpbusd with a VEX prefix in the _vex kernels, EVEX in
+ * the _evex ones). */
+#if TN_HAS_AVX2 && (defined(__x86_64__) || defined(_M_X64)) && \
     ((defined(__clang__) && __clang_major__ >= (defined(__apple_build_version__) ? 13 : 12)) || \
-     (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11))
+     (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11) || \
+     (!defined(__clang__) && defined(_MSC_VER)))
 #  define Q8A_HAS_VNNI 1
 #else
 #  define Q8A_HAS_VNNI 0
+#endif
+#if defined(_MSC_VER) && !defined(__clang__)
+#  define Q8A_TARGET(isa)
+#else
+#  define Q8A_TARGET(isa) __attribute__((target(isa)))
 #endif
 #define Q8A_VNNI_EVEX 1
 #define Q8A_VNNI_VEX  2
@@ -305,14 +314,14 @@ static inline __m256i q8a_reduce8(const __m256i v[8]) {
 
 #if Q8A_HAS_VNNI
 #  define Q8A_VNNI_FN(name) q8a_##name##_evex
-#  define Q8A_VNNI_TARGET __attribute__((target("avx512vnni,avx512vl,avx2,fma,f16c")))
+#  define Q8A_VNNI_TARGET Q8A_TARGET("avx512vnni,avx512vl,avx2,fma,f16c")
 #  define Q8A_DPBUSD(acc, u, s) _mm256_dpbusd_epi32((acc), (u), (s))
 #  include "q8_0_act_vnni.inc"
 #  undef Q8A_VNNI_FN
 #  undef Q8A_VNNI_TARGET
 #  undef Q8A_DPBUSD
 #  define Q8A_VNNI_FN(name) q8a_##name##_vex
-#  define Q8A_VNNI_TARGET __attribute__((target("avxvnni,avx2,fma,f16c")))
+#  define Q8A_VNNI_TARGET Q8A_TARGET("avxvnni,avx2,fma,f16c")
 #  define Q8A_DPBUSD(acc, u, s) _mm256_dpbusd_avx_epi32((acc), (u), (s))
 #  include "q8_0_act_vnni.inc"
 #  undef Q8A_VNNI_FN
