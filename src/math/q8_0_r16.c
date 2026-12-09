@@ -27,6 +27,7 @@
 #include "math/q8_0_act.h"
 #include "math/q8_0_amx.h"
 #include "memory/aligned_alloc.h"
+#include "math/act_rows.h"
 #include "memory/thread_buf.h"
 
 #include <stdatomic.h>
@@ -357,6 +358,23 @@ static void amx_task(void *arg, int thread_id, int start, int end) {
  * offsets, per dispatching thread. */
 static TN_THREAD_LOCAL TnThreadBuf s_r16_tok;
 
+typedef struct {
+    TnQ8_0ActBlock *acts;
+    int32_t *nc;
+    const float *x;
+    int n, nb;
+} R16QuantArgs;
+
+/* Rows [start, end): each quantized and its block offsets, as one row. */
+static void r16_quant_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const R16QuantArgs *q = (const R16QuantArgs *)arg;
+    for (int k = start; k < end; k++) {
+        tn_quantize_q8_0_act(q->acts + (size_t)k * q->nb, q->x + (size_t)k * q->n, q->nb);
+        block_offsets(q->nc + (size_t)k * q->nb, q->acts + (size_t)k * q->nb, q->nb);
+    }
+}
+
 int parallel_matmul_q8_0_r16_tokens(float *out, const float *x, const uint8_t *w, int n, int d,
                                     int n_tokens, ThreadPool *tp) {
     if (n_tokens == 1) return parallel_matmul_q8_0_r16(out, x, w, n, d, tp);
@@ -375,10 +393,11 @@ int parallel_matmul_q8_0_r16_tokens(float *out, const float *x, const uint8_t *w
     if (!p) return -1;
     TnQ8_0ActBlock *acts = (TnQ8_0ActBlock *)(void *)p;
     int32_t *nc = (int32_t *)(void *)(p + ab);
-    for (int k = 0; k < n_tokens; k++) {
-        tn_quantize_q8_0_act(acts + (size_t)k * nb, x + (size_t)k * n, nb);
-        block_offsets(nc + (size_t)k * nb, acts + (size_t)k * nb, nb);
-    }
+    R16QuantArgs qa = { acts, nc, x, n, nb };
+    if (tn_act_rows_pooled(tp, n, n_tokens))
+        threadpool_dispatch_chunked(tp, r16_quant_task, &qa, n_tokens, 0);
+    else
+        r16_quant_task(&qa, 0, 0, n_tokens);
     const size_t done = (size_t)n_tokens * nb;
     memset(acts + done, 0, (size_t)(n_pad - n_tokens) * nb * sizeof(TnQ8_0ActBlock));
     memset(nc + done, 0, (size_t)(n_pad - n_tokens) * nb * sizeof(int32_t));

@@ -347,6 +347,7 @@ set(MATH_SOURCES
     src/math/matmul_q6k.c
     src/math/matmul_rvv.c
     src/math/matmul_kq.c
+    src/math/act_rows.c
     src/math/q8_0_act.c
     src/math/q8_0_amx.c
     src/math/q8_0_r16.c

@@ -15,6 +15,7 @@
 #include "threading/thread_pool.h"
 #include "tokenizer/tokenizer_gguf.h"
 #include "transformer/forward.h"
+#include "speculative/spec_scratch.h"
 #include "transformer/gen_session.h"
 #include "transformer/generate.h"
 #include "eval/perplexity.h"
@@ -118,6 +119,48 @@ static void test_perplexity_batched(void) {
     TEST_ASSERT(fabs(r.ppl - ref) <= 1e-4 * ref, "batched PPL == token-by-token PPL");
 }
 
+/* Every prompt row's logits, bit for bit, from passes of 1, 128 and 512 rows
+ * on the 4-thread pool: the same floats whatever the pass size (a pass's
+ * GEMMs quantize their rows over the pool, math/act_rows.h). Text and PPL
+ * hide a last-bit change; a GEMM reading another projection's quantized
+ * rows changes these. */
+static void test_row_logits_match_across_passes(void) {
+    enum { N = 600 };
+    const int vocab = M.config.vocab_size;
+    static const int passes[] = { 1, 128, 512 };
+    int tok[N], pos[N];
+    RunState *st[N];
+    for (int k = 0; k < N; k++) {
+        tok[k] = (k * 7919 + 13) % vocab;
+        pos[k] = k;
+        st[k] = M.state;
+    }
+    float *ref = (float *)malloc((size_t)N * vocab * sizeof(float));
+    float *got = (float *)malloc((size_t)512 * vocab * sizeof(float));
+    SpecBatchScratch sb;
+    memset(&sb, 0, sizeof(sb));
+    TEST_ASSERT(M.state->max_seq_len >= N, "a context of 600 positions");
+    TEST_ASSERT(ref && got && spec_batch_scratch_alloc(&sb, &M.config, 512) == TN_OK, "buffers");
+    if (!ref || !got) { free(ref); free(got); return; }
+    int same = 1;
+    for (size_t i = 0; i < sizeof passes / sizeof *passes; i++) {
+        sw_init(&M.state->sw, M.state->max_seq_len, 0);
+        for (int p = 0; p < N; p += passes[i]) {
+            const int rows = N - p < passes[i] ? N - p : passes[i];
+            TEST_ASSERT(transformer_forward_multi_ex(tok + p, pos + p, st, rows, NULL, &M.config,
+                                                     &M.weights, &sb, &M.moe_config, TP,
+                                                     got) == TN_OK, "a pass runs");
+            float *want = ref + (size_t)p * vocab;
+            if (i == 0) memcpy(want, got, (size_t)rows * vocab * sizeof(float));
+            else same &= memcmp(want, got, (size_t)rows * vocab * sizeof(float)) == 0;
+        }
+    }
+    TEST_ASSERT(same, "every row's logits: 128- and 512-row passes == 1-row passes (bits)");
+    spec_batch_scratch_free(&sb);
+    free(ref);
+    free(got);
+}
+
 int main(void) {
     printf("=== chunked prefill in generate_ex ===\n");
     const char *path = getenv("DAVROS_TEST_MODEL");
@@ -136,6 +179,7 @@ int main(void) {
     }
     RUN_TEST(test_chunked_equals_token_by_token);
     RUN_TEST(test_perplexity_batched);
+    RUN_TEST(test_row_logits_match_across_passes);
     tokenizer_free(&T);
     loaded_model_free(&M);
     threadpool_destroy(TP);

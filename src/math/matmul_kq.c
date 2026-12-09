@@ -37,6 +37,7 @@
 #include "math/neon_dot.h"
 #include "math/cpu_features.h"
 #include "math/matmul_rvv.h"
+#include "math/act_rows.h"
 #include <string.h>
 
 #if TN_HAS_AVX2 || defined(__F16C__)
@@ -442,8 +443,7 @@ int parallel_matmul_kq_tokens(float *out, const float *x, const uint8_t *w, int 
     if (tn_size_mul3((size_t)nb, (size_t)n_tokens, sizeof(TnQ8KActBlock), &bytes)) return -1;
     TnQ8KActBlock *acts = (TnQ8KActBlock *)tn_thread_buf(&s_kq_acts, bytes);
     if (!acts) return -1;
-    for (int t = 0; t < n_tokens; t++)
-        tn_quantize_q8k(acts + (size_t)t * nb, x + (size_t)t * n, nb);
+    tn_quantize_q8k_rows(acts, x, n, n_tokens, tp);
     KqTokensArgs a = { out, w, acts, (size_t)nb * blk, nb, d, n_tokens, gguf_type, NULL, 0 };
     if (kq_iq_unit_run(&a, tp)) return 0;
     if (tp) threadpool_dispatch(tp, kq_tokens_task, &a, d);

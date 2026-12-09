@@ -39,6 +39,7 @@
 #  define Q8A_SSSE3 0
 #endif
 #include "math/neon_dot.h"
+#include "math/act_rows.h"
 
 #define Q4_0_BYTES 18
 #define IQ4_NL_BYTES 18
@@ -1568,8 +1569,7 @@ int parallel_matmul_q8a_tokens(float *out, const float *x, const uint8_t *w,
     if (tn_size_mul3((size_t)nb, (size_t)n_tokens, sizeof(TnQ8_0ActBlock), &bytes)) return -1;
     TnQ8_0ActBlock *acts = (TnQ8_0ActBlock *)tn_thread_buf(&s_q8a_tok, bytes);
     if (!acts) return -1;
-    for (int k = 0; k < n_tokens; k++)
-        tn_quantize_q8_0_act(acts + (size_t)k * nb, x + (size_t)k * n, nb);
+    tn_quantize_q8_0_act_rows(acts, x, n, n_tokens, tp);
     Q8ATokensArgs a = { out, w, acts, (size_t)nb * blk, nb, gguf_type,
                         tn_q8_0_act_vnni_ok(), n_tokens, d, NULL, 0, NULL, 0,
                         (size_t)d, NULL, 0 };

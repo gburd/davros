@@ -16,6 +16,7 @@
 #include "memory/thread_buf.h"
 #include "memory/safe_alloc.h"
 #include <string.h>
+#include "math/act_rows.h"
 
 #if TN_HAS_AVX2
 #  include <immintrin.h>
@@ -169,8 +170,7 @@ int parallel_matmul_nvfp4(float *out, const float *x, const uint8_t *w, float sc
     if (tn_size_mul3((size_t)na, (size_t)n_tokens, sizeof(TnQ8_0ActBlock), &bytes)) return -1;
     TnQ8_0ActBlock *acts = (TnQ8_0ActBlock *)tn_thread_buf(&s_nvfp4_acts, bytes);
     if (!acts) return -1;
-    for (int k = 0; k < n_tokens; k++)
-        tn_quantize_q8_0_act(acts + (size_t)k * (size_t)na, x + (size_t)k * (size_t)n, na);
+    tn_quantize_q8_0_act_rows(acts, x, n, n_tokens, tp);
     NvFp4Args a = { out, w, acts, (size_t)nb * TN_NVFP4_BYTES, nb, d, n_tokens, scale };
     if (tp) threadpool_dispatch(tp, nvfp4_task, &a, d);
     else    nvfp4_task(&a, 0, 0, d);

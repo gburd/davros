@@ -14,6 +14,7 @@
  */
 #include "test_harness.h"
 #include "math/q8_0_act.h"
+#include "math/act_rows.h"
 #include "math/q8_0_amx.h"
 #include "math/cpu_features.h"
 #include "core/gguf_reader.h"
@@ -434,7 +435,45 @@ static void test_row_dots_match_reference(void) {
     TEST_ASSERT(ok, "Q8_0/Q5_0/Q5_1/Q4_0/Q4_1/IQ4_NL row dots == scalar reference");
 }
 
+/* The prompt GEMMs quantize their rows over the pool (math/act_rows.h): row
+ * k's blocks must be those of the one-row quantizer on row k alone, past
+ * the pool gate and below it, on any thread count. */
+static void test_act_rows_pooled_match_one_row(void) {
+    enum { N = 2048, T = 37 };   /* 75k floats: over the gate */
+    float *x = (float *)malloc((size_t)N * T * sizeof(float));
+    TnQ8_0ActBlock *g0 = malloc((size_t)T * (N / 32) * sizeof(*g0)), *w0 = malloc(
+        (size_t)T * (N / 32) * sizeof(*w0));
+    TnQ8KActBlock *gk = malloc((size_t)T * (N / 256) * sizeof(*gk)), *wk = malloc(
+        (size_t)T * (N / 256) * sizeof(*wk));
+    TEST_ASSERT(x && g0 && w0 && gk && wk, "allocations");
+    if (!x || !g0 || !w0 || !gk || !wk) return;
+    for (int i = 0; i < N * T; i++) x[i] = (float)((int)(rnd() % 20001) - 10000) / 77.0f;
+    for (int k = 0; k < T; k++) {
+        tn_quantize_q8_0_act(w0 + (size_t)k * (N / 32), x + (size_t)k * N, N / 32);
+        tn_quantize_q8k(wk + (size_t)k * (N / 256), x + (size_t)k * N, N / 256);
+    }
+    static const int threads[] = { 1, 2, 5 };
+    int ok = 1, pooled = 0;
+    for (size_t i = 0; i < sizeof threads / sizeof *threads; i++) {
+        ThreadPool *tp = threadpool_create(threads[i]);
+        for (int t = 2; t <= T; t += 35) {   /* 2 rows: below the gate; 37: over it */
+            pooled |= tn_act_rows_pooled(tp, N, t);
+            memset(g0, 0x5a, (size_t)T * (N / 32) * sizeof(*g0));
+            memset(gk, 0x5a, (size_t)T * (N / 256) * sizeof(*gk));
+            tn_quantize_q8_0_act_rows(g0, x, N, t, tp);
+            tn_quantize_q8k_rows(gk, x, N, t, tp);
+            ok &= memcmp(g0, w0, (size_t)t * (N / 32) * sizeof(*g0)) == 0;
+            ok &= memcmp(gk, wk, (size_t)t * (N / 256) * sizeof(*gk)) == 0;
+        }
+        threadpool_destroy(tp);
+    }
+    TEST_ASSERT(pooled, "a case ran over the pool");
+    TEST_ASSERT(ok, "pooled Q8_0 and Q8K row quantizes == one row at a time, bit for bit");
+    free(x); free(g0); free(w0); free(gk); free(wk);
+}
+
 int main(void) {
+    RUN_TEST(test_act_rows_pooled_match_one_row);
     RUN_TEST(test_row_dots_match_reference);
     RUN_TEST(test_quantize_act_matches_scalar);
     RUN_TEST(test_q8_0_dot_is_block_fmaf);

@@ -42,6 +42,7 @@
 #  include <immintrin.h>
 #endif
 #include "math/neon_dot.h"
+#include "math/act_rows.h"
 /* TN_PREFETCH_T1 is defined in core/platform.h (included above via matmul_q4k.h).
  * Uses __builtin_prefetch for portability across x86 and ARM (macOS M-series). */
 
@@ -1246,8 +1247,7 @@ void parallel_matmul_q4k_tokens(float *out, const float *x, const uint8_t *w_q4k
             parallel_matmul_q4k(out + (size_t)t * d, x + (size_t)t * n, w_q4k, n, d, tp);
         return;
     }
-    for (int t = 0; t < n_tokens; t++)
-        quantize_to_q8k(acts + (size_t)t * n_blocks, x + (size_t)t * n, n_blocks);
+    tn_quantize_q8k_rows(acts, x, n, n_tokens, tp);
     MatmulQ4KTokensArgs args = { out, w_q4k, acts, n_blocks, d, n_tokens,
                                  (size_t)n_blocks * Q4K_BYTES, tn_q4k_vnni_ok(), NULL };
 #if Q4K_LANE

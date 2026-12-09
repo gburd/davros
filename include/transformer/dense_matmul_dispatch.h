@@ -25,6 +25,7 @@
 #include "math/cpu_features.h"
 #include "math/gemm_tiled.h"
 #include "threading/thread_pool.h"
+#include "math/act_rows.h"
 #include <stdlib.h>
 
 /* Bound for the stack Q8K activation buffer below — matches
@@ -289,8 +290,7 @@ static inline void tn_dense_matmul_dispatch_batch(float *out, const float *x,
         int n_blocks = n / 256;
         TnQ8KActBlock *acts = (TnQ8KActBlock *)malloc((size_t)n_tokens * n_blocks * sizeof(TnQ8KActBlock));
         if (acts) {
-            for (int k = 0; k < n_tokens; k++)
-                tn_quantize_q8k(acts + (size_t)k * n_blocks, x + (size_t)k * n, n_blocks);
+            tn_quantize_q8k_rows(acts, x, n, n_tokens, tp);
             parallel_matmul_q4k_x8_tokens_preq(out, acts, (const TnQ4KX8Block *)w,
                                                n_blocks, d, n_tokens, tp);
             free(acts);

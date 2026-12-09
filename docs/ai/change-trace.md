@@ -4,6 +4,44 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: a prompt GEMM's activation rows quantized over the pool (wip/w9-prefill-392, row 3-92)
+
+- What: tn_quantize_q8k_rows() and tn_quantize_q8_0_act_rows() (math/act_rows.c, new) run the
+  one-row quantizers for each of a step's rows, the rows split over the SIMD pool from 32k floats
+  (ACT_ROWS_POOL_FLOATS; tn_act_rows_pooled()). Every multi-token GEMM that quantized its rows in
+  a loop on the dispatching thread calls them instead: Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL
+  (parallel_matmul_q8a_tokens), Q4_K, Q4_K_X8, Q6_K, the K-quant and IQ kernels
+  (parallel_matmul_kq_tokens), NVFP4, and the Q8_0 16-row form (its own task, which also takes
+  each row's block offsets). tools/bench_pp gained a pool line (time inside dispatches, the join,
+  the rest), a batched-decode logits hash and --all-logits (a hash of every prompt row's logits);
+  CMake gained a bench_pp target with the release's flags.
+- Why: the diagnosis (/scratch/davros/w9-prefill/diagnosis.md) found a third of each 512-row pass
+  on a c7i.8xlarge (16 threads) with 15 of 16 workers parked, mostly in quantize_to_q8k and
+  tn_quantize_q8_0_act on the calling thread: serial time 182 of 562 ms (Q4_K_M), 66 after.
+- Bits: unchanged. Each row goes through the same one-row quantizer as before; the split only
+  decides which thread runs it. test_q8a_tokens test_act_rows_pooled_match_one_row (2 and 37 rows
+  of 2048, 1/2/5 threads, memcmp against the one-row calls); plants: a wrong row, a short
+  dispatch, the pool never used, each fails it. test_prefill_chunked
+  test_row_logits_match_across_passes: every row's logits of a 600-token prompt equal across
+  passes of 1, 128 and 512 rows on 4 threads; a plant that hands a GEMM the previous GEMM's
+  quantized rows (K and V fed Q's, up fed gate's) passes every unit test and fails this one. End
+  to end (c7i, bench_pp --all-logits, 600-token prompts): every row's logits hash equal to
+  master's at chunk 1, 128 and 512, 1 and 16 threads, on SmolLM2-1.7B Q8_0 and Q4_K_M and
+  Qwen2.5-7B Q4_K_M, and the batched decode at 4 and 16 rows (23 of 23 cells).
+- Measured: c7i.8xlarge (taco), cpus 0-15, 16 threads, A = master + the tools, 6 interleaved
+  rounds after an A/A (B/A 0.994-1.001): SmolLM2-1.7B pp512 Q4_K_M chunk 512 931.9 -> 1195.3
+  (+28.3%), chunk 128 840.9 -> 1073.2; Q8_0 chunk 512 1053.8 -> 1356.2, chunk 128 977.7 ->
+  1250.0; pp2048 Q8_0 849.8 -> 1050.5; Qwen2.5-7B Q4_K_M 303.6 -> 365.4 (+20.3%), Q8_0 344.5 ->
+  415.1; chunk 1 89.5 -> 89.1 (level); batched decode 4 rows 228.9 -> 232.0, 16 rows 493.9 ->
+  534.5 (+8.2%). Every cell won 6 of 6 but chunk 1 (3 of 6). Evidence /scratch/davros/w9-prefill/
+  ab-p1.txt, ab-aa2.txt.
+- Not done: P-2 (row 3-93, the norms, RoPE and KV stores over the pool) is the next commit on the
+  stream; quantizing once per distinct input (Q/K/V share one input) was not needed once the
+  quantize runs on every thread, and stays unbuilt.
+- Affected: include/math/act_rows.h, src/math/act_rows.c, src/math/{matmul_q4k,matmul_q6k,
+  matmul_kq,matmul_nvfp4,q8_0_act,q8_0_r16}.c, include/transformer/dense_matmul_dispatch.h,
+  CMakeLists.txt, tests/test_q8a_tokens.c, tests/test_prefill_chunked.c, tools/bench_pp.c.
+
 ### 2026-12-09: 8-bit KV tensor parallel bounded by the cache's own error (wip/w9-gemv2, row 5-189)
 
 - What: test_cu_model's tensor parallel check on the 8-bit KV cache runs the main part (F16
@@ -16,6 +54,7 @@
   that much. T4 pair: TP against own error at most 1.19x on three models; 2x passed a rank with its
   attention scale 10% off (3.78e-2 against 3.91e-2), 1.5x fails it.
 - Affected: tests/test_cu_model.c (parts 13 and 16).
+
 
 ### 2026-12-09: Qwen XML tool calls (wip/w9-tools2, row 3-91)
 
@@ -34,6 +73,7 @@
 - Affected: include/api/tool_calls.h, src/api/tool_calls.c, src/api/http_server.c,
   include/transformer/gen_params.h, src/transformer/gen_session.c, tests/test_tool_calls.c,
   tests/test_tool_replay.c, tests/e2e_tools.py, tests/assets/tool_templates/, CHANGELOG.md.
+
 
 ### 2026-12-09: --expert-stream reads a split GGUF's experts from their own split (row 5-175)
 

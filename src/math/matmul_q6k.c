@@ -11,6 +11,7 @@
 #include "memory/thread_buf.h"
 #include "math/q6k_amx.h"
 #include "math/q8_0_amx.h"
+#include "math/act_rows.h"
 
 /* Block layout (ggml block_q6_K): ql[128] low nibbles, qh[64] high 2-bit
  * pairs, scales[16] int8, d fp16. Element e of half h (0..127):
@@ -569,8 +570,7 @@ void parallel_matmul_q6k_tokens(float *out, const float *x, const uint8_t *w_q6k
     TnQ8KActBlock *acts = need <= 16 ? stack_acts
                         : (TnQ8KActBlock *)malloc(need * sizeof(TnQ8KActBlock));
     if (!acts) return;   /* OOM: leave out untouched (caller-visible zeros/garbage) */
-    for (int t = 0; t < n_tokens; t++)
-        tn_quantize_q8k(acts + (size_t)t * n_blocks, x + (size_t)t * n, n_blocks);
+    tn_quantize_q8k_rows(acts, x, n, n_tokens, tp);
     MatmulQ6KArgs args = { out, w_q6k, acts, n_blocks, d, n_tokens, NULL };
 #if TN_HAS_AVX2
     if (q6k_amx_run(&args, tp)) {
