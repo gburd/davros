@@ -10,10 +10,11 @@
  * readahead it guesses) and evicts them by its own LRU, which on a model
  * larger than RAM also evicts the attention weights and the KV cache. With
  * it, a fixed set of slots, each one expert's gate, up and down matrices,
- * holds the experts recently used; a miss is read from the file in one
- * positioned read per matrix, into the slot. The file is opened for direct
+ * holds the experts recently used; a miss is read from the model's file (a
+ * split GGUF's file that holds the matrix) in one positioned read per
+ * matrix, into the slot. The files are opened for direct
  * I/O so the reads bypass the page cache, which takes effect only where
- * the fd reports it (expert_cache_fd_direct); where the file system
+ * the fds report it (expert_cache_fd_direct); where the file system
  * refuses direct I/O (tmpfs) every read goes through the page cache and
  * leaves a second copy of the expert there.
  *
@@ -42,20 +43,26 @@
 
 typedef struct ExpertCache ExpertCache;
 
-/* One expert's matrices: where they lie in the file and in the mapping. */
+/* One expert's matrices: where they lie in the files and in the mapping. */
 typedef struct {
-    uint64_t       off[3];   /* file offsets of gate, up, down */
+    int            file[3];  /* index into ExpertCacheOpts.paths of gate, up, down */
+    uint64_t       off[3];   /* their offsets in that file */
     size_t         bytes[3]; /* their lengths */
     const uint8_t *mapped[3];/* the same bytes in the mmap (the fallback) */
 } ExpertSrc;
 
-/* What a layer's expert table looks like to the cache: the file offsets and
+/* What a layer's expert table looks like to the cache: the files, offsets and
  * mapped addresses of expert e of layer l (fills *out; 0, or -1 when l or e
  * is out of range). */
 typedef int (*ExpertSrcFn)(void *user, int layer, int expert, ExpertSrc *out);
 
+/* The most files a model's experts may lie in (gguf-split writes at most
+ * 512, src_model.c's bound). */
+#define EXPERT_CACHE_MAX_FILES 512
+
 typedef struct {
-    const char *path;         /* the model file, opened read-only */
+    const char *const *paths; /* the model's files, opened read-only (a split GGUF: each) */
+    int         n_paths;      /* 1 to EXPERT_CACHE_MAX_FILES */
     int         n_layers;     /* layer count of the model (every layer, MoE or not) */
     int         n_experts;    /* routed experts per MoE layer */
     size_t      budget_bytes; /* RAM for the slots; at least one layer's top-k */
@@ -80,12 +87,12 @@ typedef struct {
     int64_t  read_ns;     /* summed time of the reads (submit to done, per expert) */
     int64_t  wait_ns;     /* time callers spent waiting for reads */
     int      n_slots;
-    int      direct;      /* the file's fd reads past the page cache (expert_cache_fd_direct) */
+    int      direct;      /* the files' fds read past the page cache (expert_cache_fd_direct) */
 } ExpertCacheStats;
 
-/* Opens the file, allocates the slots and starts the read thread. Prints the
- * reason on stderr and returns NULL when the budget cannot hold min_slots
- * slots, the file cannot be opened or the thread cannot start. */
+/* Opens the files, allocates the slots and starts the read thread. Prints
+ * the reason on stderr and returns NULL when the budget cannot hold
+ * min_slots slots, a file cannot be opened or the thread cannot start. */
 ExpertCache *expert_cache_create(const ExpertCacheOpts *opts);
 
 /* Stops the read thread (after the reads in flight) and frees the slots.

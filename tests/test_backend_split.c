@@ -607,8 +607,7 @@ static void moe_cache_cases(const DvBackendOps *vk, const Trace *a, size_t whole
      * asked the host. */
     Trace d0 = moe_split_case_c(vk, a, whole_b, n, 0, want, NULL, NULL);
     const MoeStreamOpts so = { 64u << 20, 0, 0, 1, ROWS, NULL, 1 };
-    if (moe_stream_attach(&M.weights, &M.config, &M.moe_config, &M.gguf_hdr, M_PATH,
-                          src_model_data_offset(M.src), &so) == 0) {
+    if (moe_stream_attach(&M.weights, &M.config, &M.moe_config, &M.gguf_hdr, M.src, &so) == 0) {
         g_stream_gets = 0;
         Trace d = moe_split_case_c(vk, a, whole_b, n, 0, want, NULL, NULL);
         moe_stream_detach(&M.weights);

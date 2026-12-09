@@ -16,6 +16,7 @@
 #include "core/config.h"
 #include "core/gguf_reader.h"
 #include "core/moe_config.h"
+#include "core/src_tensor.h"
 #include "core/weights.h"
 #include "memory/expert_cache.h"
 
@@ -43,17 +44,16 @@ typedef struct {
 const char *moe_stream_unsupported(const TransformerWeights *w, const Config *cfg,
                                    const MoEConfig *mc, const GGUFHeader *hdr);
 
-/* Builds the cache over the file at `path` (whose header is hdr, and whose
- * tensor data starts at file offset data_off) and sets
- * w->expert_stream. The auto budget is what xtc_mem_avail reports after the
- * load, less the bytes the model's other tensors take and a margin, at most
- * the routed bytes. Prints the plan (one line) and returns 0, or prints the
- * reason and returns -1 (w unchanged). With o->hotlist naming a file that
+/* Builds the cache over the files of src (one GGUF, or each split of a
+ * split GGUF; hdr is its header) and sets w->expert_stream. The auto budget
+ * is what xtc_mem_avail reports after the load, less the bytes the model's
+ * other tensors take and a margin, at most the routed bytes. Prints the
+ * plan (one line) and returns 0, or prints the reason and returns -1 (w
+ * unchanged). With o->hotlist naming a file that
  * exists, it then preloads the cache from it (moe_stream_hotlist_read) and
  * prints how many it read; a file it cannot use is refused (-1). */
 int moe_stream_attach(TransformerWeights *w, const Config *cfg, const MoEConfig *mc,
-                      const GGUFHeader *hdr, const char *path, uint64_t data_off,
-                      const MoeStreamOpts *o);
+                      const GGUFHeader *hdr, const SrcModel *src, const MoeStreamOpts *o);
 
 /* Stops the cache and clears w->expert_stream. When the attach named a
  * hotlist file that did not exist, it first writes this run's picks there

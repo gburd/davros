@@ -74,6 +74,7 @@ typedef struct {
 typedef struct {
     ExpertCache *c;
     int          slot;
+    int          fd[3];      /* the file each matrix is read from */
     uint64_t     lo[3];      /* aligned file offset each matrix's read starts at */
     size_t       span[3];    /* aligned length */
     size_t       need[3];    /* bytes from lo the matrix needs (the rest is padding) */
@@ -82,7 +83,7 @@ typedef struct {
 
 struct ExpertCache {
     ExpertCacheOpts opts;
-    int             fd;
+    int            *fds;            /* [opts.n_paths]: -1 when not open */
     int             direct;
     size_t          align;          /* direct I/O alignment (1 when buffered) */
     size_t          io_chunk;       /* bytes per read request (opts.io_chunk, aligned) */
@@ -130,7 +131,7 @@ static int read_expert(ExpertCache *c, const ReadJob *j) {
             if (n == EC_REQS_MAX) return -1;
             const size_t left = j->span[m] - done;
             req[n] = (xtc_aio_req_t)XTC_AIO_REQ_INIT;
-            req[n].fd = c->fd;
+            req[n].fd = j->fd[m];
             req[n].len = (uint32_t)(left < c->io_chunk ? left : c->io_chunk);
             req[n].buf = mem + j->pos[m] + done;
             req[n].off = (int64_t)(j->lo[m] + done);
@@ -210,18 +211,21 @@ static void *loop_main(void *arg) {
 /* Hands the reads of slot `slot` to the loop: one fiber per expert,
  * issuing its three matrices together (xtc_aio_preadn), so a layer's picks
  * are all in flight at once. Under mu. Returns 0, or -1 when the expert
- * does not fit a slot or no fiber could start (the caller then serves the
- * expert from the mapping). */
+ * does not fit a slot, names no file of the cache's, or no fiber could
+ * start (the caller then serves the expert from the mapping). */
 static int start_read(ExpertCache *c, int slot, const ExpertSrc *src) {
     Slot *sl = &c->slots[slot];
     uint64_t lo[3];
     size_t span[3], pos[3];
     if (slot_layout(c, src, sl->at, lo, span, pos) > c->slot_cap) return -1;
+    for (int m = 0; m < 3; m++)
+        if (src->file[m] < 0 || src->file[m] >= c->opts.n_paths) return -1;
     ReadJob *j = (ReadJob *)malloc(sizeof(*j));
     if (!j) return -1;
     j->c = c;
     j->slot = slot;
     for (int m = 0; m < 3; m++) {
+        j->fd[m] = c->fds[src->file[m]];
         j->lo[m] = lo[m];
         j->span[m] = span[m];
         j->need[m] = (size_t)(src->off[m] + src->bytes[m] - lo[m]);
@@ -313,27 +317,51 @@ int expert_cache_fd_direct(int fd) {
 /* Set once the "buffered reads" line has been printed (one per process). */
 static atomic_int g_said_buffered;
 
-static int open_file(ExpertCache *c) {
-    c->direct = 0;
-    c->align = 1;
-    if (c->opts.direct &&
-        xtc_fs_open(c->opts.path, XTC_FS_READ | XTC_FS_DIRECT, &c->fd) == XTC_OK) {
+/* Opens one file of the model into *fd: for direct I/O when asked, with
+ * *direct and *align what that fd allows (0 and 1 when buffered). Returns 0,
+ * or -1 when it cannot be opened. */
+static int open_one(const char *path, int want_direct, int *fd, int *direct, size_t *align) {
+    *direct = 0;
+    *align = 1;
+    if (want_direct && xtc_fs_open(path, XTC_FS_READ | XTC_FS_DIRECT, fd) == XTC_OK) {
         /* libxtc v2026.11.29 opens the fd buffered on Linux with glibc and
          * says nothing (libxtc report 30): the fd's own flags decide. */
-        if (!expert_cache_fd_direct(c->fd)) {
-            if (!atomic_exchange(&g_said_buffered, 1))
-                fprintf(stderr, "[expert-stream] buffered reads (libxtc report 30): the file was "
-                                "opened for direct I/O, but the fd reads through the page cache\n");
-            return 0;
-        }
+        if (!expert_cache_fd_direct(*fd)) return 0;
         size_t mem = 0, off = 0, len = 0;
-        (void)xtc_fs_dio_align(c->fd, &mem, &off, &len);
+        (void)xtc_fs_dio_align(*fd, &mem, &off, &len);
         size_t a = mem > off ? mem : off;
-        c->align = a > len ? a : len;
-        c->direct = 1;
+        *align = a > len ? a : len;
+        *direct = 1;
         return 0;
     }
-    return xtc_fs_open(c->opts.path, XTC_FS_READ, &c->fd) == XTC_OK ? 0 : -1;
+    return xtc_fs_open(path, XTC_FS_READ, fd) == XTC_OK ? 0 : -1;
+}
+
+/* Opens every file of the model. The reads take direct I/O's alignment only
+ * when every fd reads past the page cache: one file system that refuses it
+ * makes them all buffered (an aligned read on a buffered fd is fine, an
+ * unaligned one on a direct fd fails). Returns 0, or -1 when a file cannot
+ * be opened (with the reason). */
+static int open_files(ExpertCache *c) {
+    int all_direct = c->opts.direct;
+    size_t align = 1;
+    for (int i = 0; i < c->opts.n_paths; i++) {
+        int d = 0;
+        size_t a = 1;
+        if (open_one(c->opts.paths[i], c->opts.direct, &c->fds[i], &d, &a) != 0) {
+            c->fds[i] = -1;
+            fprintf(stderr, "[expert-stream] cannot open %s\n", c->opts.paths[i]);
+            return -1;
+        }
+        all_direct &= d;
+        if (a > align) align = a;
+    }
+    c->direct = all_direct;
+    c->align = all_direct ? align : 1;
+    if (c->opts.direct && !all_direct && !atomic_exchange(&g_said_buffered, 1))
+        fprintf(stderr, "[expert-stream] buffered reads (libxtc report 30): the file was "
+                        "opened for direct I/O, but the fd reads through the page cache\n");
+    return 0;
 }
 
 /* io_uring workers for the read loop's ring. libxtc caps each ring's
@@ -362,17 +390,21 @@ static int start_loop(ExpertCache *c) {
 }
 
 ExpertCache *expert_cache_create(const ExpertCacheOpts *o) {
-    if (!o || !o->path || !o->src || o->n_layers <= 0 || o->n_experts <= 0 ||
-        o->slot_bytes == 0 || o->min_slots <= 0)
+    if (!o || !o->paths || o->n_paths < 1 || o->n_paths > EXPERT_CACHE_MAX_FILES || !o->src ||
+        o->n_layers <= 0 || o->n_experts <= 0 || o->slot_bytes == 0 || o->min_slots <= 0)
         return NULL;
     ExpertCache *c = (ExpertCache *)calloc(1, sizeof(*c));
     if (!c) return NULL;
     c->opts = *o;
-    c->fd = -1;
+    c->fds = (int *)malloc((size_t)o->n_paths * sizeof(int));
+    if (!c->fds) {
+        free(c);
+        return NULL;
+    }
+    for (int i = 0; i < o->n_paths; i++) c->fds[i] = -1;
     c->io_chunk = o->io_chunk && o->io_chunk < EC_IO_CHUNK ? o->io_chunk : EC_IO_CHUNK;
     pthread_mutex_init(&c->mu, NULL);
-    if (open_file(c) != 0) {
-        fprintf(stderr, "[expert-stream] cannot open %s\n", o->path);
+    if (open_files(c) != 0) {
         expert_cache_destroy(c);
         return NULL;
     }
@@ -437,7 +469,9 @@ void expert_cache_destroy(ExpertCache *c) {
     free(c->slots);
     free(c->index);
     free(c->picks);
-    if (c->fd >= 0) (void)xtc_fs_close(c->fd);
+    for (int i = 0; c->fds && i < c->opts.n_paths; i++)
+        if (c->fds[i] >= 0) (void)xtc_fs_close(c->fds[i]);
+    free(c->fds);
     pthread_mutex_destroy(&c->mu);
     free(c);
 }

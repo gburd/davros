@@ -856,8 +856,8 @@ int main(int argc, char **argv) {
                           : args.rpc_worker_port > 0 ? "--rpc-worker" : NULL;
         if (es_no) {
             fprintf(stderr, "Error: --expert-stream does not run with %s yet (it runs on the CPU "
-                            "or beside one GPU --device as the MoE split, from one GGUF "
-                            "file)\n", es_no);
+                            "or beside one GPU --device as the MoE split, from a GGUF)\n",
+                    es_no);
             threadpool_destroy(tp);
             return 1;
         }
@@ -964,15 +964,7 @@ int main(int argc, char **argv) {
                                            ? args_batch_tokens(&args) : 1,
                                        args.expert_hotlist,
                                        args.device && strcmp(args.device, "cpu") != 0 };
-            /* The stream reads experts by offset from one file. */
-            const int one_file = src_kind == SRC_KIND_GGUF && src_model_n_files(src) == 1;
-            if (!one_file ||
-                moe_stream_attach(&lm.weights, &p, &mc, &lm.gguf_hdr, args.model_path,
-                                  src_model_data_offset(src), &so) != 0) {
-                if (!one_file)
-                    fprintf(stderr, "Error: --expert-stream needs a GGUF in one file (not a "
-                                    "directory or a split GGUF; llama.cpp's gguf-split --merge "
-                                    "joins one)\n");
+            if (moe_stream_attach(&lm.weights, &p, &mc, &lm.gguf_hdr, src, &so) != 0) {
                 loaded_model_free(&lm);
                 threadpool_destroy(tp);
                 return 1;

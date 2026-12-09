@@ -22,6 +22,7 @@ struct SrcModel {
     MappedFile  mf;           /* SRC_KIND_GGUF */
     MappedFile *splits;       /* a split GGUF's files after the first (-00002-of-N on) */
     int         n_splits;
+    char      **paths;        /* SRC_KIND_GGUF: the first file's path, then each split's */
     StFile     *shards;       /* SRC_KIND_SAFETENSORS */
     int         n_shards;
     void      **owned;        /* buffers the header points at: arrays, converted tensors */

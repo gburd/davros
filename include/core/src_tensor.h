@@ -70,12 +70,15 @@ const GGUFHeader *src_model_header(const SrcModel *m);
 size_t src_model_n_tensors(const SrcModel *m);
 int src_model_tensor(const SrcModel *m, size_t i, SrcTensor *out);
 
-/* File offset of a GGUF's tensor data region (the tensors' offsets count
- * from it); 0 for a Hugging Face directory or a split GGUF (several files). */
-uint64_t src_model_data_offset(const SrcModel *m);
-
 /* The number of files of a split GGUF (split.count), 1 otherwise. */
 int src_model_n_files(const SrcModel *m);
+
+/* File k (0 <= k < src_model_n_files) of a GGUF model: its path, and its
+ * mapping (*data, *size: a tensor whose data lies inside it is at file
+ * offset data - *data). 0, or -1 for a Hugging Face directory or k out of
+ * range. The strings and the mapping live until src_model_close(). */
+int src_model_gguf_file(const SrcModel *m, int k, const char **path, const uint8_t **data,
+                        size_t *size);
 
 /* Bytes of the files the model was read from (every shard). */
 size_t src_model_bytes(const SrcModel *m);

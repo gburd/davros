@@ -23,7 +23,8 @@
  * caller's GGUFHeader may move: main.c copies it by value). */
 typedef struct {
     int            ok;          /* 0: not a MoE layer */
-    uint64_t       off[3];      /* gate, up, down: offset in the data region */
+    int            file[3];     /* gate, up, down: the model file each lies in */
+    uint64_t       off[3];      /* their offsets in that file */
     const uint8_t *data[3];     /* their first byte in the mapping */
     size_t         bytes[3];    /* the whole tensor */
     size_t         stride[3];   /* one expert */
@@ -32,7 +33,8 @@ typedef struct {
 struct MoeStream {
     ExpertCache  *cache;
     int           n_layers, n_experts;
-    uint64_t      data_off;   /* file offset of the GGUF data region */
+    const char  **paths;      /* the model's files (src_model_gguf_file), for the cache */
+    int           n_paths;
     LayerTensors *layers;
     int           prefetch;
     char         *hotlist_out;   /* --expert-hotlist file to write at detach, or NULL */
@@ -52,7 +54,6 @@ static int layer_tensors(const GGUFHeader *hdr, int l, LayerTensors *out) {
             memset(out, 0, sizeof(*out));
             return 0;
         }
-        out->off[m] = t->offset;
         out->data[m] = (const uint8_t *)t->data;
         out->bytes[m] = t->size_bytes;
         out->stride[m] = t->size_bytes / (size_t)t->dims[2];
@@ -77,6 +78,28 @@ size_t moe_stream_routed_bytes(const GGUFHeader *hdr, int n_layers, size_t *max_
     return total;
 }
 
+/* Finds the file of src each of lt's matrices lies in (its mapping holds the
+ * tensor's bytes) and the matrix's offset there. 0, or -1 when a matrix lies
+ * in none of them (a tensor the loader converted into a buffer of its own). */
+static int place_layer(const SrcModel *src, int n_files, LayerTensors *lt) {
+    for (int m = 0; m < 3; m++) {
+        lt->file[m] = -1;
+        for (int k = 0; k < n_files && lt->file[m] < 0; k++) {
+            const char *path;
+            const uint8_t *base;
+            size_t size;
+            if (src_model_gguf_file(src, k, &path, &base, &size) != 0) return -1;
+            if (lt->data[m] >= base && lt->bytes[m] <= size &&
+                (size_t)(lt->data[m] - base) <= size - lt->bytes[m]) {
+                lt->file[m] = k;
+                lt->off[m] = (uint64_t)(lt->data[m] - base);
+            }
+        }
+        if (lt->file[m] < 0) return -1;
+    }
+    return 0;
+}
+
 /* ExpertSrcFn: expert e of layer l in the file and in the mapping. */
 static int expert_src(void *user, int layer, int e, ExpertSrc *out) {
     const MoeStream *ms = (const MoeStream *)user;
@@ -85,7 +108,8 @@ static int expert_src(void *user, int layer, int e, ExpertSrc *out) {
     if (!lt->ok) return -1;
     for (int m = 0; m < 3; m++) {
         const size_t at = (size_t)e * lt->stride[m];
-        out->off[m] = ms->data_off + lt->off[m] + at;
+        out->file[m] = lt->file[m];
+        out->off[m] = lt->off[m] + at;
         out->bytes[m] = lt->stride[m];
         out->mapped[m] = lt->data[m] + at;
     }
@@ -413,9 +437,41 @@ static void hotlist_save(MoeStream *ms) {
     free(counts);
 }
 
+/* Frees what moe_stream_attach built before the cache. NULL-safe. */
+static void ms_free(MoeStream *ms) {
+    if (!ms) return;
+    free(ms->layers);
+    free(ms->paths);
+    free(ms);
+}
+
+/* The files of src (each split of a split GGUF) into ms->paths, and each MoE
+ * layer's matrices placed in them. 0, or -1 with the reason printed. */
+static int ms_place(MoeStream *ms, const SrcModel *src) {
+    const int n = src && src_model_kind(src) == SRC_KIND_GGUF ? src_model_n_files(src) : 0;
+    if (n < 1 || n > EXPERT_CACHE_MAX_FILES) {
+        fprintf(stderr, "Error: --expert-stream needs a GGUF model (one file or a split GGUF)\n");
+        return -1;
+    }
+    ms->paths = (const char **)calloc((size_t)n, sizeof(char *));
+    if (!ms->paths) return -1;
+    ms->n_paths = n;
+    for (int k = 0; k < n; k++) {
+        const uint8_t *base;
+        size_t size;
+        if (src_model_gguf_file(src, k, &ms->paths[k], &base, &size) != 0) return -1;
+    }
+    for (int l = 0; l < ms->n_layers; l++) {
+        if (!ms->layers[l].ok || place_layer(src, n, &ms->layers[l]) == 0) continue;
+        fprintf(stderr, "Error: --expert-stream: layer %d's experts are not in the model's "
+                        "files\n", l);
+        return -1;
+    }
+    return 0;
+}
+
 int moe_stream_attach(TransformerWeights *w, const Config *cfg, const MoEConfig *mc,
-                      const GGUFHeader *hdr, const char *path, uint64_t data_off,
-                      const MoeStreamOpts *o) {
+                      const GGUFHeader *hdr, const SrcModel *src, const MoeStreamOpts *o) {
     const char *why = moe_stream_unsupported(w, cfg, mc, hdr);
     if (why) {
         fprintf(stderr, "Error: %s\n", why);
@@ -431,8 +487,11 @@ int moe_stream_attach(TransformerWeights *w, const Config *cfg, const MoEConfig 
         free(ms);
         return -1;
     }
-    ms->data_off = data_off;
     for (int l = 0; l < cfg->n_layers; l++) (void)layer_tensors(hdr, l, &ms->layers[l]);
+    if (ms_place(ms, src) != 0) {
+        ms_free(ms);
+        return -1;
+    }
     size_t max_expert = 0;
     const size_t routed = moe_stream_routed_bytes(hdr, cfg->n_layers, &max_expert);
     const tn_i64 kv_tok = kv_strategy_bytes_per_token(cfg, mc);
@@ -442,18 +501,16 @@ int moe_stream_attach(TransformerWeights *w, const Config *cfg, const MoEConfig 
     const size_t room = mem_room();
     const size_t budget = plan_budget(o, routed, kept + kv, room);
     if (o->cache_bytes && budget_too_big(o->cache_bytes, budget, kept, room)) {
-        free(ms->layers);
-        free(ms);
+        ms_free(ms);
         return -1;
     }
-    ExpertCacheOpts co = { path, cfg->n_layers, mc->num_experts, budget, max_expert,
-                           mc->num_experts_per_tok + 1, expert_src, ms, o->direct, 0 };
+    ExpertCacheOpts co = { ms->paths, ms->n_paths, cfg->n_layers, mc->num_experts, budget,
+                           max_expert, mc->num_experts_per_tok + 1, expert_src, ms, o->direct, 0 };
     ms->cache = routed && max_expert ? expert_cache_create(&co) : NULL;
     if (!ms->cache) {
         fprintf(stderr, "Error: --expert-stream: no expert cache (budget %zu MiB, routed experts "
                         "%zu MiB)\n", budget >> 20, routed >> 20);
-        free(ms->layers);
-        free(ms);
+        ms_free(ms);
         return -1;
     }
     const size_t resident = pin_others(w, hdr, o->host_ffn_only);
@@ -469,8 +526,7 @@ int moe_stream_attach(TransformerWeights *w, const Config *cfg, const MoEConfig 
     note_overflow(o, mc, st.n_slots);
     if (o->hotlist && hotlist_attach(ms, o->hotlist) != 0) {
         expert_cache_destroy(ms->cache);
-        free(ms->layers);
-        free(ms);
+        ms_free(ms);
         return -1;
     }
     w->expert_stream = ms;
@@ -483,8 +539,7 @@ void moe_stream_detach(TransformerWeights *w) {
     if (ms->hotlist_out) hotlist_save(ms);
     free(ms->hotlist_out);
     expert_cache_destroy(ms->cache);
-    free(ms->layers);
-    free(ms);
+    ms_free(ms);
     w->expert_stream = NULL;
 }
 

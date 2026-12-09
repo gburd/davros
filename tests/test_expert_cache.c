@@ -72,6 +72,7 @@ static int fc_src(void *user, int layer, int e, ExpertSrc *out) {
     const FileSrc *f = (const FileSrc *)user;
     if (layer < 0 || layer >= FC_LAYERS || e < 0 || e >= FC_EXPERTS) return -1;
     for (int m = 0; m < 3; m++) {
+        out->file[m] = 0;
         out->off[m] = fc_off(layer, e, m);
         out->bytes[m] = FC_MAT;
         out->mapped[m] = f->file + out->off[m];
@@ -158,7 +159,8 @@ static void cache_case(int direct) {
     if (!file) return;
     FileSrc fs = { file };
     /* Room for 3 slots, whatever the alignment padding. */
-    ExpertCacheOpts o = { path, FC_LAYERS, FC_EXPERTS, 0, 3 * FC_MAT, 2, fc_src, &fs, direct, 0 };
+    ExpertCacheOpts o = { &path, 1, FC_LAYERS, FC_EXPERTS, 0, 3 * FC_MAT, 2, fc_src, &fs, direct,
+                          0 };
     o.budget_bytes = 3 * (3 * FC_MAT + 6 * 4096) + 100;
     ExpertCache *c = expert_cache_create(&o);
     TEST_ASSERT(c != NULL, "cache created");
@@ -261,8 +263,8 @@ static void hung_read_case(void) {
     TEST_ASSERT(file != NULL, "test file written");
     if (!file) return;
     FileSrc fs = { file };
-    ExpertCacheOpts o = { path, FC_LAYERS, FC_EXPERTS, 4 * 3 * FC_MAT, 3 * FC_MAT, 2, fc_src, &fs,
-                          0, 0 };
+    ExpertCacheOpts o = { &path, 1, FC_LAYERS, FC_EXPERTS, 4 * 3 * FC_MAT, 3 * FC_MAT, 2, fc_src,
+                          &fs, 0, 0 };
     ExpertCache *c = expert_cache_create(&o);
     TEST_ASSERT(c != NULL, "cache created");
     if (!c) { free(file); return; }
@@ -325,7 +327,7 @@ static void chunk_case(int direct, uint64_t end) {
         TEST_ASSERT(cut, "test file cut");
     }
     FileSrc fs = { file };
-    ExpertCacheOpts o = { path, FC_LAYERS, FC_EXPERTS, 0, 3 * FC_MAT, 2, fc_src, &fs, direct,
+    ExpertCacheOpts o = { &path, 1, FC_LAYERS, FC_EXPERTS, 0, 3 * FC_MAT, 2, fc_src, &fs, direct,
                           4096 };
     o.budget_bytes = 3 * (3 * FC_MAT + 6 * 4096) + 100;
     ExpertCache *c = expert_cache_create(&o);
@@ -360,7 +362,7 @@ static void preload_case(void) {
     TEST_ASSERT(file != NULL, "test file written");
     if (!file) return;
     FileSrc fs = { file };
-    ExpertCacheOpts o = { path, FC_LAYERS, FC_EXPERTS, 0, 3 * FC_MAT, 2, fc_src, &fs, 0, 0 };
+    ExpertCacheOpts o = { &path, 1, FC_LAYERS, FC_EXPERTS, 0, 3 * FC_MAT, 2, fc_src, &fs, 0, 0 };
     o.budget_bytes = 4 * (3 * FC_MAT) + 100;   /* 4 slots, buffered */
     ExpertCache *c = expert_cache_create(&o);
     TEST_ASSERT(c != NULL, "cache created");
@@ -501,36 +503,60 @@ static int model_tensors(TDef *t) {
     return n;
 }
 
-static const char *write_model(void) {
-    const char *path = tn_test_tmp("expert_stream_model.gguf");
+/* The model's metadata into w, and the split keys when it is file k of a
+ * 2-file gguf-split model (split.no and split.count as u16, as gguf-split
+ * writes them; the metadata in the first file only). */
+static void model_kv(GgufWriter *w, int k, int n_tensors) {
+    if (k <= 0) {
+        gw_kv_str(w, "general.architecture", "qwen3moe");
+        gw_kv_u32(w, "qwen3moe.block_count", M_LAYERS);
+        gw_kv_u32(w, "qwen3moe.embedding_length", M_DIM);
+        gw_kv_u32(w, "qwen3moe.feed_forward_length", M_EHID);
+        gw_kv_u32(w, "qwen3moe.attention.head_count", M_HEADS);
+        gw_kv_u32(w, "qwen3moe.attention.head_count_kv", M_KV);
+        gw_kv_u32(w, "qwen3moe.attention.key_length", M_HD);
+        gw_kv_u32(w, "qwen3moe.attention.value_length", M_HD);
+        gw_kv_u32(w, "qwen3moe.context_length", 64);
+        gw_kv_u32(w, "qwen3moe.expert_count", M_EXP);
+        gw_kv_u32(w, "qwen3moe.expert_used_count", M_TOPK);
+        gw_kv_u32(w, "qwen3moe.expert_feed_forward_length", M_EHID);
+        gw_kv_f32(w, "qwen3moe.attention.layer_norm_rms_epsilon", 1e-6f);
+        gw_kv_f32(w, "qwen3moe.rope.freq_base", 10000.0f);
+    }
+    if (k < 0) return;
+    GGUFMeta m;
+    memset(&m, 0, sizeof(m));
+    m.val_type = GGUF_VAL_UINT16;
+    snprintf(m.key, sizeof(m.key), "split.no");
+    m.val.u16 = (uint16_t)k;
+    gw_kv_copy(w, &m);
+    snprintf(m.key, sizeof(m.key), "split.count");
+    m.val.u16 = 2;
+    gw_kv_copy(w, &m);
+    gw_kv_i32(w, "split.tensors.count", n_tensors);
+}
+
+/* Writes the model at path (k -1), or tensors [t0, t1) of it as split k of
+ * 2. The values come from one stream in tensor order, so every form holds
+ * the same model. */
+static int write_part(const char *path, int k, const TDef *t, int n, int t0, int t1) {
     GgufWriter w;
-    if (gw_init(&w, path) != 0) return NULL;
-    gw_kv_str(&w, "general.architecture", "qwen3moe");
-    gw_kv_u32(&w, "qwen3moe.block_count", M_LAYERS);
-    gw_kv_u32(&w, "qwen3moe.embedding_length", M_DIM);
-    gw_kv_u32(&w, "qwen3moe.feed_forward_length", M_EHID);
-    gw_kv_u32(&w, "qwen3moe.attention.head_count", M_HEADS);
-    gw_kv_u32(&w, "qwen3moe.attention.head_count_kv", M_KV);
-    gw_kv_u32(&w, "qwen3moe.attention.key_length", M_HD);
-    gw_kv_u32(&w, "qwen3moe.attention.value_length", M_HD);
-    gw_kv_u32(&w, "qwen3moe.context_length", 64);
-    gw_kv_u32(&w, "qwen3moe.expert_count", M_EXP);
-    gw_kv_u32(&w, "qwen3moe.expert_used_count", M_TOPK);
-    gw_kv_u32(&w, "qwen3moe.expert_feed_forward_length", M_EHID);
-    gw_kv_f32(&w, "qwen3moe.attention.layer_norm_rms_epsilon", 1e-6f);
-    gw_kv_f32(&w, "qwen3moe.rope.freq_base", 10000.0f);
-    static TDef t[64];
-    const int n = model_tensors(t);
-    for (int i = 0; i < n; i++) {
+    if (gw_init(&w, path) != 0) return -1;
+    model_kv(&w, k, n);
+    for (int i = t0; i < t1; i++) {
         if (t[i].nd == 1) f32_tensor(&w, t[i].name, t[i].d[0], 0);
         else gw_tensor(&w, t[i].name, t[i].nd, t[i].d, t[i].type, 0);
     }
     gw_begin(&w);
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < t1; i++) {
         size_t el = (size_t)t[i].d[0] * (t[i].nd > 1 ? (size_t)t[i].d[1] : 1) *
                     (t[i].nd > 2 ? (size_t)t[i].d[2] : 1);
         float *f = (float *)malloc(el * sizeof(float));
-        for (size_t k = 0; k < el; k++) f[k] = t[i].scale > 0 ? t[i].scale * frand() : 1.0f;
+        for (size_t q = 0; q < el; q++) f[q] = t[i].scale > 0 ? t[i].scale * frand() : 1.0f;
+        if (i < t0) {   /* an earlier split's tensor: only its values are drawn */
+            free(f);
+            continue;
+        }
         if (t[i].type == GGUF_TYPE_F32) {
             gw_tensor_data(&w, f, el * sizeof(float));
         } else {
@@ -543,7 +569,28 @@ static const char *write_model(void) {
         }
         free(f);
     }
-    return gw_finish(&w) == 0 ? path : NULL;
+    return gw_finish(&w);
+}
+
+/* The model in one file, or (split 1) in two gguf-split files, the first
+ * ending after layer 0's experts: its path (the first file's). */
+static const char *write_model(int split) {
+    static TDef t[64];
+    const int n = model_tensors(t);
+    if (!split) {
+        const char *path = tn_test_tmp("expert_stream_model.gguf");
+        g_rng = 4242;
+        return write_part(path, -1, t, n, 0, n) == 0 ? path : NULL;
+    }
+    static char p1[512], p2[512];
+    snprintf(p1, sizeof(p1), "%s", tn_test_tmp("expert_stream_split-00001-of-00002.gguf"));
+    snprintf(p2, sizeof(p2), "%s", tn_test_tmp("expert_stream_split-00002-of-00002.gguf"));
+    int cut = 0;
+    while (cut < n && strcmp(t[cut].name, "blk.0.ffn_down_exps.weight") != 0) cut++;
+    g_rng = 4242;
+    if (write_part(p1, 0, t, n, 0, cut + 1) != 0) return NULL;
+    g_rng = 4242;
+    return write_part(p2, 1, t, n, cut + 1, n) == 0 ? p1 : NULL;
 }
 
 #define N_PROMPT 5
@@ -579,7 +626,7 @@ static int run(LoadedModel *m, ThreadPool *tp, float *out) {
 }
 
 static void test_model(void) {
-    const char *path = write_model();
+    const char *path = write_model(0);
     TEST_ASSERT(path != NULL, "model written");
     if (!path) return;
     ThreadPool *tp = threadpool_create(3);
@@ -634,13 +681,13 @@ static void test_model(void) {
     {
         MoeStreamOpts big = { (M_TOPK + 1) * (one + 6 * 4096) + 1, 0, 0, 1, 1, NULL, 0 };
         setenv("DAVROS_TEST_FREE_RAM", "4096", 1);
-        TEST_ASSERT(moe_stream_attach(&m.weights, &m.config, &m.moe_config, &m.gguf_hdr, path,
-                                      src_model_data_offset(m.src), &big) != 0 &&
+        TEST_ASSERT(moe_stream_attach(&m.weights, &m.config, &m.moe_config, &m.gguf_hdr, m.src,
+                                      &big) != 0 &&
                         moe_stream_cache(&m.weights) == NULL,
                     "a budget past the free memory is refused");
         setenv("DAVROS_TEST_FREE_RAM", "1099511627776", 1);
-        TEST_ASSERT(moe_stream_attach(&m.weights, &m.config, &m.moe_config, &m.gguf_hdr, path,
-                                      src_model_data_offset(m.src), &big) == 0,
+        TEST_ASSERT(moe_stream_attach(&m.weights, &m.config, &m.moe_config, &m.gguf_hdr, m.src,
+                                      &big) == 0,
                     "the same budget with room is taken");
         moe_stream_detach(&m.weights);
         unsetenv("DAVROS_TEST_FREE_RAM");
@@ -654,8 +701,8 @@ static void test_model(void) {
         o.cache_bytes = (M_TOPK + 1) * (one + 6 * 4096) + 1;
         const int fail = k == 3;
         if (fail) (void)xtc_inject_attach("davros.expert_cache.fail_read", fail_reads, NULL);
-        int ok = moe_stream_attach(&m.weights, &m.config, &m.moe_config, &m.gguf_hdr, path,
-                                   src_model_data_offset(m.src), &o) == 0;
+        int ok = moe_stream_attach(&m.weights, &m.config, &m.moe_config, &m.gguf_hdr, m.src,
+                                   &o) == 0;
         TEST_ASSERT(ok, "stream attached");
         if (!ok) break;
         ExpertCacheStats st;
@@ -679,9 +726,62 @@ static void test_model(void) {
     remove(path);
 }
 
+/* A model in two gguf-split files (row 5-175), the second holding layers 1
+ * and 2's experts: its experts stream from the file each lies in, and a
+ * small cache's runs (direct and buffered) give the logits of the mapping
+ * and of the same model in one file. Reading the second file's experts
+ * from the first file at their offset in the second (one file's reads)
+ * gives other bytes, and other logits. */
+static void test_split_model(void) {
+    const char *one = write_model(0);
+    static char p1[512];
+    const char *sp = write_model(1);
+    TEST_ASSERT(one && sp, "one-file and split models written");
+    if (!one || !sp) return;
+    snprintf(p1, sizeof(p1), "%s", sp);
+    ThreadPool *tp = threadpool_create(3);
+    static LoadedModel a, b;
+    TEST_ASSERT(load_gguf_model(&a, one, false, 32, tp, false) == TN_OK &&
+                    load_gguf_model(&b, p1, false, 32, tp, false) == TN_OK &&
+                    src_model_n_files(b.src) == 2,
+                "both load, the split one from two files");
+    const size_t n = (size_t)(N_PROMPT + N_DEC) * (size_t)a.config.vocab_size;
+    float *ref = (float *)calloc(n, sizeof(float)), *got = (float *)calloc(n, sizeof(float));
+    TEST_ASSERT(run(&a, tp, ref) == 0 && run(&b, tp, got) == 0 &&
+                    memcmp(ref, got, n * sizeof(float)) == 0,
+                "the split model's mapped logits are the one-file model's");
+    size_t one_exp = 0;
+    (void)moe_stream_routed_bytes(&b.gguf_hdr, b.config.n_layers, &one_exp);
+    for (int k = 0; k < 2; k++) {
+        MoeStreamOpts o = { (M_TOPK + 1) * (one_exp + 6 * 4096) + 1, k == 0, 0, 1, 1, NULL, 0 };
+        const int ok = moe_stream_attach(&b.weights, &b.config, &b.moe_config, &b.gguf_hdr, b.src,
+                                         &o) == 0;
+        TEST_ASSERT(ok, "a split model's experts stream");
+        if (!ok) break;
+        memset(got, 0, n * sizeof(float));
+        TEST_ASSERT(run(&b, tp, got) == 0 && memcmp(ref, got, n * sizeof(float)) == 0,
+                    k == 0 ? "split, direct: the one-file logits" : "split, buffered: the same");
+        ExpertCacheStats st;
+        expert_cache_stats(moe_stream_cache(&b.weights), &st);
+        printf("  split %s: %llu misses, %llu from the mapping\n", k == 0 ? "direct" : "buffered",
+               (unsigned long long)st.misses, (unsigned long long)st.fallbacks);
+        TEST_ASSERT(st.misses > (uint64_t)M_LAYERS && st.evictions > 0, "it streamed");
+        moe_stream_detach(&b.weights);
+    }
+    free(ref);
+    free(got);
+    loaded_model_free(&a);
+    loaded_model_free(&b);
+    threadpool_destroy(tp);
+    remove(one);
+    remove(p1);
+    remove(tn_test_tmp("expert_stream_split-00002-of-00002.gguf"));
+}
+
 int main(void) {
     tn_simd_init();
     RUN_TEST(test_cache);
     RUN_TEST(test_model);
+    RUN_TEST(test_split_model);
     TEST_SUMMARY();
 }

@@ -4,6 +4,27 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: --expert-stream reads a split GGUF's experts from their own split (row 5-175)
+
+- What: `ExpertCacheOpts` takes the model's files (`paths`, `n_paths`) and `ExpertSrc.file[3]`
+  names each matrix's file; the cache opens one fd per file (`open_files`: direct I/O only when
+  every fd reads past the page cache, the largest alignment) and a read job reads each matrix
+  from its own fd. `moe_stream_attach` takes the `SrcModel` instead of a path and a data offset
+  and places each MoE layer's expert tensors in the file whose mapping holds them
+  (`place_layer`, `src_model_gguf_file`, which replaces `src_model_data_offset`); `SrcModel`
+  keeps each file's path. main.c's one-file refusal is gone.
+- Why: a 671B ships as gguf-split shards; --expert-stream refused them ("needs a GGUF in one
+  file").
+- Affected: expert_cache.c/.h, moe_stream.c/.h, src_model.c, src_tensor.h, src_model_build.h,
+  main.c, tests/test_expert_cache.c (test_split_model), test_backend_split.c,
+  tests/e2e_expert_stream.sh (E2E_SPLIT_MODEL).
+- Checked: arnold gcc test_expert_cache 130/130; every matrix read from file 0 (the one-file
+  reads) planted fails the split model's logits, direct and buffered; e2e_expert_stream on
+  TinyMixtral with its 4-way llama-gguf-split 22/22 (master refuses the split file); Qwen3-30B-A3B
+  Q4_K_M split in 3 (--split-max-size 7G), 4 GiB cache: the one file's text and counters (14267
+  asked, 56.7% hits, 0 from the mapping), the same as the mapped run's text (1-19 does not show
+  in this 32-token CLI run).
+
 ### 2026-12-09: legacy DeepSeek files with a query LoRA split attn_kv_b at load (row 5-171)
 
 - What: `moe_config_from_gguf` sets `mla_absorbed` for the split layout (`key_length_mla`) and for

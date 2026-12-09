@@ -12,6 +12,9 @@
 #     GET /v1/config reports runtime.expert_stream (on, slots, direct);
 #   - a --serve-model model beside the streamed one is read in at open as
 #     usual (only the streamed model maps lazily);
+#   - with E2E_SPLIT_MODEL (the first file of this model split by llama.cpp's
+#     gguf-split), the split model streamed through the small cache gives the
+#     one-file model's text;
 #   - refusals: a dense model, a --device list, --isolate-engine, --fit and
 #     DAVROS_MOE_FUSED=0.
 # Usage: tests/e2e_expert_stream.sh <moe-model.gguf>   (e.g. TinyMixtral-4x248M Q4_K_M)
@@ -177,7 +180,26 @@ if [ -f "$DENSE" ] && [ -r /proc/self/smaps ]; then
     stop
 fi
 
-echo "=== 3. refusals ==="
+echo "=== 3. a split GGUF (E2E_SPLIT_MODEL: the -00001-of-N file of this model split) ==="
+SPLIT="${E2E_SPLIT_MODEL:-}"
+if [ -n "$SPLIT" ] && [ -f "$SPLIT" ]; then
+    SARGS=("${ARGS[@]}")
+    SARGS[1]="$SPLIT"
+    # stdout alone, as ref.txt: the text's last piece can land after stderr's lines.
+    "$BIN" "${SARGS[@]}" --expert-stream --expert-cache-mb "$mb" > "$TMP/split.txt" \
+        2> "$TMP/split.err"
+    rc=$?
+    [ $rc -eq 0 ] && [ "$(text "$TMP/ref.txt")" = "$(text "$TMP/split.txt")" ] \
+        && pass "split GGUF streamed: the one file's text" || fail "split GGUF streamed (rc $rc)"
+    sreads=$(grep -o '\] run: [0-9]* experts asked, [0-9.]*% hits, [0-9]* read' "$TMP/split.err" |
+             awk '{ print $8 }')
+    [ "${sreads:-0}" -gt 32 ] && pass "split GGUF: the small cache reads ($sreads)" \
+        || fail "split GGUF: the small cache reads ($sreads)"
+else
+    echo "  (E2E_SPLIT_MODEL unset or missing) skipped"
+fi
+
+echo "=== 4. refusals ==="
 if [ -f "$DENSE" ]; then
     "$BIN" --model "$DENSE" --prompt hi --max-tokens 2 --expert-stream --no-update-check \
         > "$TMP/dense.txt" 2>&1

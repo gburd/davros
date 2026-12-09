@@ -345,8 +345,13 @@ static TernaryError open_splits(SrcModel *m, const char *path, int n) {
         return TN_ERR_INVALID_CONFIG;
     }
     m->splits = (MappedFile *)calloc((size_t)n - 1, sizeof(MappedFile));
+    char **paths = (char **)realloc(m->paths, (size_t)n * sizeof(char *));
+    if (paths) {
+        m->paths = paths;
+        memset(paths + 1, 0, (size_t)(n - 1) * sizeof(char *));
+    }
     GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
-    if (!m->splits || !h) {
+    if (!m->splits || !paths || !h) {
         free(h);
         return TN_ERR_OOM;
     }
@@ -364,6 +369,10 @@ static TernaryError open_splits(SrcModel *m, const char *path, int n) {
             break;
         }
         m->n_splits = k;
+        if (!(m->paths[k] = strdup(p))) {
+            e = TN_ERR_OOM;
+            break;
+        }
         m->bytes += m->splits[k - 1].size;
         memset(h, 0, sizeof(*h));
         if ((e = gguf_read_header(h, m->splits[k - 1].data, m->splits[k - 1].size)) != TN_OK) {
@@ -404,6 +413,8 @@ static TernaryError open_gguf(SrcModel *m, const char *path) {
         fprintf(stderr, "Failed to map model file: %s\n", path);
         return e;
     }
+    m->paths = (char **)calloc(1, sizeof(char *));
+    if (!m->paths || !(m->paths[0] = strdup(path))) return TN_ERR_OOM;
     m->bytes = m->mf.size;
     e = gguf_read_header(m->hdr, m->mf.data, m->mf.size);
     if (e != TN_OK) return e;
@@ -506,6 +517,8 @@ void src_model_close(SrcModel *m) {
     free(m->owned);
     for (int k = 0; k < m->n_splits; k++) mapped_file_close(&m->splits[k]);
     free(m->splits);
+    for (int k = 0; m->paths && k <= m->n_splits; k++) free(m->paths[k]);
+    free(m->paths);
     mapped_file_close(&m->mf);
     free(m);
 }
@@ -520,11 +533,15 @@ const GGUFHeader *src_model_header(const SrcModel *m) { return m->hdr; }
 
 size_t src_model_bytes(const SrcModel *m) { return m->bytes; }
 
-uint64_t src_model_data_offset(const SrcModel *m) {
-    /* A split file's tensors are in several files: no one offset. */
-    if (m->kind != SRC_KIND_GGUF || !m->hdr->data_region || !m->mf.data || m->n_splits > 0)
-        return 0;
-    return (uint64_t)((const char *)m->hdr->data_region - (const char *)m->mf.data);
+int src_model_gguf_file(const SrcModel *m, int k, const char **path, const uint8_t **data,
+                        size_t *size) {
+    if (m->kind != SRC_KIND_GGUF || !m->paths || k < 0 || k > m->n_splits || !m->paths[k])
+        return -1;
+    const MappedFile *f = k == 0 ? &m->mf : &m->splits[k - 1];
+    *path = m->paths[k];
+    *data = (const uint8_t *)f->data;
+    *size = f->size;
+    return 0;
 }
 
 uint64_t src_model_id(const SrcModel *m) { return m->id; }
