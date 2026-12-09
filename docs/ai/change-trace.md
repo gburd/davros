@@ -4,6 +4,16 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: libxtc main a3d44713, the XTC_2.8 symbols (wip/w9-xtc28, row 2-35)
+
+- What: the submodule moves from main `66f7e02c` (ABI 2.7.0) to main `a3d44713`
+  (v2026.12.04-19). `dist/version.in` still reads 2.7.0, so `davros --version` and
+  `/debug/runtime` print `2.7.0`, while `dist/libxtc.map` has the new `XTC_2.8` node
+  (`xtc_send_owned_dtor`, `xtc_svr_cast_dtor`, report 42). `xtc_svr_reply`, `xtc_fsm_reply`
+  and the supervisor's add_child reply to a waiting in-process caller are no longer refused
+  for a full mailbox (report 41). No davros code has to change for the bump.
+- Affected: third_party/libxtc, CHANGELOG.md.
+
 ### 2026-12-09: Q8_0's VNNI kernels on MSVC builds (wip/w9-prefill, row 4-41)
 
 - What: q8_0_act.c's Q8A_HAS_VNNI guard accepts _M_X64 with MSVC as well as __x86_64__, and
