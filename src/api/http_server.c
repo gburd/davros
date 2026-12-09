@@ -5773,6 +5773,13 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
         DLOG_WARN("[API] listening on {} without --tls-cert: the API key and every request "
                   "cross the network in clear text", ba.host);
     xtc_tcp_opts_t to = XTC_TCP_OPTS_INIT;
+#if defined(_WIN32)
+    /* Windows' SO_REUSEADDR binds a port another server listens on, and
+     * the two split its connections (libxtc report 46); without it a port
+     * in TIME_WAIT binds there anyway, and one in use is refused, as on
+     * POSIX with it. */
+    to.reuseaddr = 0;
+#endif
     int fd = -1;
     int rc = xtc_net_listen(ba.ipv6 ? XTC_NET_INET6 : XTC_NET_INET, ba.host, port, &to, &fd);
     if (rc != XTC_OK) {

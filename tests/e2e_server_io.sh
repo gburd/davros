@@ -43,6 +43,15 @@ body() { printf '{"messages":[{"role":"user","content":"%s"}],"max_tokens":%s,"t
 
 start_server --client-timeout 2 --max-connections 40 --queue-size 4 || exit 1
 
+# 0. A second server on the port this one serves fails to start (Windows'
+# SO_REUSEADDR would bind it beside the first: libxtc report 46).
+timeout 120 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check \
+    > "$TMP/second.log" 2>&1
+rc=$?
+grep -q 'Failed to start API server' "$TMP/second.log" && [ "$rc" = 1 ] \
+    && pass "a second server on the same port fails to start" \
+    || fail "a second server on the same port: rc $rc, $(grep -a -m1 -E 'Error|listening' "$TMP/second.log")"
+
 # 1. 30 idle connections (opened, nothing sent); /health still answers fast.
 python3 - "$PORT" > "$TMP/idle.out" 2>&1 <<'PY' &
 import socket, sys, time
