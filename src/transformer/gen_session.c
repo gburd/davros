@@ -300,6 +300,14 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
     int n_prompt = g->n_prompt;
     const int open = prompt_think_open(g);
     g->think = open ? 1 : 0;
+    /* The prompt opened the reply's <think> block (Qwen3.5's and Qwen4's
+     * templates do): a grammar that starts with the block (tool_grammar's)
+     * is moved past the tag the prompt wrote, as llama.cpp feeds the
+     * generation prompt to a tool-call grammar (common/sampling.cpp:298). */
+    if (g->gbnf && gp->grammar_think && open == THINK_OPEN_THINK) {
+        (void)gbnf_state_accept(g->gbnf, "<think>", 7);
+        (void)gbnf_state_prefetch(g->gbnf, tokenizer_vocab_trie(tok));
+    }
     /* shortcut: --reasoning-budget writes "</think>", so a Gemma 4 channel
      * block gets no budget; give the session the template's tags when one
      * is wanted there. */

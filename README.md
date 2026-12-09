@@ -173,7 +173,8 @@ template; davros replaces it at load with the model card's.
   server restarts after a driver crash or a hung step
 - OpenAI request options: `logprobs`/`top_logprobs`, `n` (`--max-n`), `logit_bias`,
   `min_tokens`, `stop_token_ids`, and on `/v1/completions` `echo` and token-id prompts
-- Tool calling (`tools`, `tool_choice`) for Qwen, Llama 3 and Mistral chat formats, and
+- Tool calling (`tools`, `tool_choice`) in Hermes JSON (Qwen2.5/3), Qwen XML (Qwen3.5/3.6,
+  Qwen3-Coder, Qwen4), Llama 3, Mistral and Gemma 4 chat formats, and
   `response_format` `json_schema` (output constrained by a grammar built from the schema);
   `--grammar-memory-mb` bounds the memory all requests' grammars use
 - Disk KV checkpoints (`--kv-disk-dir`, `--kv-disk-mb`) that survive restarts, so a long

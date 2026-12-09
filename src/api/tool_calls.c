@@ -27,6 +27,8 @@ static void set_err(char *err, size_t err_size, const char *fmt, ...) {
 
 ToolFormat tool_format_detect(const char *tmpl, const Tokenizer *tok) {
     if (tmpl && strstr(tmpl, "<|tool_call>")) return TOOL_FMT_GEMMA4;
+    if (tmpl && strstr(tmpl, "<tool_call>") && strstr(tmpl, "<function=") && strstr(tmpl, "<parameter="))
+        return TOOL_FMT_QWEN_XML;
     if (tmpl && strstr(tmpl, "<tool_call>")) return TOOL_FMT_HERMES;
     if (tmpl && strstr(tmpl, "[TOOL_CALLS]"))
         return strstr(tmpl, "[ARGS]") ? TOOL_FMT_MISTRAL_ARGS : TOOL_FMT_MISTRAL;
@@ -53,6 +55,7 @@ const char *tool_format_name(ToolFormat f) {
     case TOOL_FMT_MISTRAL:      return "mistral";
     case TOOL_FMT_MISTRAL_ARGS: return "mistral-args";
     case TOOL_FMT_GEMMA4:       return "gemma4";
+    case TOOL_FMT_QWEN_XML:     return "qwen-xml";
     case TOOL_FMT_HERMES:
     default:                    return "hermes";
     }
@@ -195,6 +198,12 @@ char *tool_messages_json(const char *messages_json, const char *system_prompt, c
     return out;
 }
 
+/* Qwen XML's markers (TOOL_FMT_QWEN_XML). */
+static const char *const QX_FUNC = "<function=";
+static const char *const QX_FUNC_CLOSE = "</function>";
+static const char *const QX_PARAM = "<parameter=";
+static const char *const QX_PARAM_CLOSE = "</parameter>";
+
 /* ── Grammars for tool_choice required / named ──────────────────────────── */
 
 /* Gemma 4's argument syntax (llama.cpp's gemma4-* rules): a dict of bare
@@ -254,6 +263,223 @@ static int gemma4_args(JsonBuf *body, const JsonValue *params) {
     return 0;
 }
 
+/* The JSON types a tool parameter's schema gives its value, in the schema's
+ * order, as SGLang's qwen4_detector.py _schema_type() finds them (lines
+ * 36-66): "type" (a name, or a list of names), else each choice of anyOf or
+ * oneOf, else object for "properties", array for "items", or the one type
+ * all of an "enum"'s values share. Returns how many were written to out (at
+ * most max); 0 when the schema names no type. The detector keeps only the
+ * first non-null type; qx_value() tries them all in order. */
+static int qx_types(const JsonValue *s, const char **out, int max, int depth) {
+    if (!s || s->type != JV_OBJ || depth > 4 || max <= 0) return 0;
+    const JsonValue *t = json_value_get(s, "type");
+    if (t && t->type == JV_STR) {
+        out[0] = t->s;
+        return 1;
+    }
+    int n = 0;
+    if (t && t->type == JV_ARR) {
+        for (int i = 0; i < t->n && n < max; i++)
+            if (t->v[i].type == JV_STR) out[n++] = t->v[i].s;
+        return n;
+    }
+    static const char *const unions[] = { "anyOf", "oneOf" };
+    for (int k = 0; k < 2; k++) {
+        const JsonValue *u = json_value_get(s, unions[k]);
+        for (int i = 0; u && u->type == JV_ARR && i < u->n && n < max; i++)
+            n += qx_types(&u->v[i], out + n, max - n, depth + 1);
+        if (n) return n;
+    }
+    if (json_value_get(s, "properties")) { out[0] = "object"; return 1; }
+    if (json_value_get(s, "items")) { out[0] = "array"; return 1; }
+    const JsonValue *e = json_value_get(s, "enum");
+    if (!e || e->type != JV_ARR) return 0;
+    int n_str = 0, n_bool = 0, n_int = 0, n_num = 0, n_val = 0;
+    for (int i = 0; i < e->n; i++) {
+        const JsonValue *v = &e->v[i];
+        if (v->type == JV_NULL) continue;
+        n_val++;
+        n_str += v->type == JV_STR;
+        n_bool += v->type == JV_BOOL;
+        n_num += v->type == JV_NUM;
+        n_int += v->type == JV_NUM && !strpbrk(v->s, ".eE");
+    }
+    out[0] = n_val == 0 ? "null" : n_str == n_val ? "string" : n_bool == n_val ? "boolean"
+           : n_int == n_val ? "integer" : n_num == n_val ? "number" : NULL;
+    return out[0] != NULL;
+}
+
+/* 1 when the parameter's value may be any text: its schema names no type,
+ * or string among its types (llama.cpp's qwen3-coder.cpp:117-142 keeps
+ * only the raw text rule then). */
+static int qx_text_typed(const JsonValue *s) {
+    const char *types[8];
+    int n = qx_types(s, types, 8, 0);
+    for (int i = 0; i < n; i++)
+        if (strcmp(types[i], "string") == 0) return 1;
+    return n == 0;
+}
+
+/* Rules prefix-0 .. prefix-(m-1) for text that never holds marker (m bytes,
+ * at most 32): rule k reads on after the marker's first k bytes, every
+ * rule may end there, and no alternative completes the marker (the KMP
+ * automaton of marker; llama.cpp builds the same exclusion from an
+ * Aho-Corasick automaton, peg-parser.cpp gbnf_excluding_grammar()).
+ * Returns 0, or -1 with the grammar's error. */
+static int excluding_rules(SchemaGbnf *sg, const char *prefix, const char *marker) {
+    int m = (int)strlen(marker), fail[32];
+    if (m < 1 || m > 32) return -1;
+    fail[0] = 0;
+    for (int i = 1, k = 0; i < m; i++) {
+        while (k > 0 && marker[i] != marker[k]) k = fail[k - 1];
+        if (marker[i] == marker[k]) k++;
+        fail[i] = k;
+    }
+    char seen[33] = "";
+    size_t n_seen = 0;
+    for (int i = 0; i < m; i++)
+        if (!strchr(seen, marker[i])) seen[n_seen++] = marker[i];
+    for (int k = 0; k < m; k++) {
+        JsonBuf b;
+        jb_init(&b);
+        char t[96];
+        for (const char *c = seen; *c; c++) {
+            int next = k;
+            while (next > 0 && marker[next] != *c) next = fail[next - 1];
+            if (marker[next] == *c) next++;
+            if (next == m) continue;
+            snprintf(t, sizeof(t), " | \"\\x%02X\" %s-%d", (unsigned char)*c, prefix, next);
+            jb_raw(&b, t);
+        }
+        jb_raw(&b, " | [^");
+        for (const char *c = seen; *c; c++) {
+            snprintf(t, sizeof(t), "\\x%02X", (unsigned char)*c);
+            jb_raw(&b, t);
+        }
+        snprintf(t, sizeof(t), "] %s-0", prefix);
+        jb_raw(&b, t);
+        char *body = jb_finish(&b);
+        snprintf(t, sizeof(t), "%s-%d", prefix, k);
+        int rc = body ? schema_gbnf_rule(sg, t, body) : -1;
+        free(body);
+        if (rc != 0) return -1;
+    }
+    return 0;
+}
+
+/* One value of a Qwen XML parameter: a string enum's values, any text
+ * without "</parameter>" (qx-text-0) when the value may be a string, else
+ * JSON for its schema. Returns the rule (heap), or NULL. */
+static char *qx_value_rule(SchemaGbnf *sg, const JsonValue *prop, const JsonValue *params,
+                           const char *rn) {
+    if (!qx_text_typed(prop)) {
+        const char *r = schema_gbnf_add(sg, prop, params, rn);
+        return r ? strdup(r) : NULL;
+    }
+    const JsonValue *e = json_value_get(prop, "enum");
+    int all_str = e && e->type == JV_ARR && e->n > 0;
+    for (int i = 0; all_str && i < e->n; i++) all_str = e->v[i].type == JV_STR;
+    if (!all_str) return strdup("qx-text-0");
+    JsonBuf b;
+    jb_init(&b);
+    jb_raw(&b, "(");
+    for (int i = 0; i < e->n; i++) {
+        char *lit = schema_gbnf_literal(e->v[i].s, e->v[i].len);
+        if (!lit) { jb_free(&b); return NULL; }
+        if (i) jb_raw(&b, " | ");
+        jb_raw(&b, lit);
+        free(lit);
+    }
+    jb_raw(&b, ")");
+    return jb_finish(&b);
+}
+
+/* The rules for each parameter of tool ti, then into body its arguments as
+ * llama.cpp's qwen3-coder.cpp:108-163 writes them: the required ones in any
+ * order (permuted when there are 2 to 6 of them, chat-peg-parser.cpp:239,
+ * else in the schema's order), then any number of optional ones. A
+ * parameter is <parameter=K>\nV\n</parameter>\n, as the templates write
+ * it. Returns 0, or -1 with the grammar's error (or out of memory). */
+static int qwen_xml_args(SchemaGbnf *sg, JsonBuf *body, const JsonValue *params, int ti) {
+    const JsonValue *props = json_value_get(params, "properties");
+    const JsonValue *req = json_value_get(params, "required");
+    char req_rules[6][48], opt[4096] = "";
+    int n_req = 0, n_all_req = 0;
+    JsonBuf seq;
+    jb_init(&seq);
+    for (int j = 0; props && props->type == JV_OBJ && j < props->n; j++) {
+        char rn[48], vn[48];
+        snprintf(rn, sizeof(rn), "tool-%d-p-%d", ti, j);
+        snprintf(vn, sizeof(vn), "tool-%d-p-%d-v", ti, j);
+        char *v = qx_value_rule(sg, &props->v[j], params, vn);
+        char *k = schema_gbnf_literal(props->keys[j], strlen(props->keys[j]));
+        JsonBuf r;
+        jb_init(&r);
+        jb_raw(&r, "\"<parameter=\" ");
+        jb_raw(&r, k ? k : "");
+        jb_raw(&r, " \">\\n\" ");
+        jb_raw(&r, v ? v : "");
+        jb_raw(&r, " \"\\n</parameter>\\n\"");
+        char *text = v && k ? jb_finish(&r) : (jb_free(&r), NULL);
+        free(v);
+        free(k);
+        int rc = text ? schema_gbnf_rule(sg, rn, text) : -1;
+        free(text);
+        if (rc != 0) { jb_free(&seq); return -1; }
+        int is_req = 0;
+        for (int i = 0; req && req->type == JV_ARR && i < req->n; i++)
+            is_req |= json_value_is_str(&req->v[i], props->keys[j]);
+        if (is_req) {
+            n_all_req++;
+            jb_raw(&seq, " ");
+            jb_raw(&seq, rn);
+            if (n_req < 6) snprintf(req_rules[n_req++], sizeof(req_rules[0]), "%s", rn);
+        } else if (strlen(opt) + strlen(rn) + 4 < sizeof(opt)) {
+            if (opt[0]) strcat(opt, " | ");
+            strcat(opt, rn);
+        } else {
+            jb_free(&seq);
+            return -1;
+        }
+    }
+    char *in_order = jb_finish(&seq);
+    if (!in_order && n_all_req) return -1;
+    if (n_all_req >= 2 && n_all_req <= 6) {
+        /* tool-T-req-M: the required parameters of bit set M, in any order. */
+        for (unsigned mask = 1; mask < (1u << n_req); mask++) {
+            JsonBuf a;
+            jb_init(&a);
+            char t[48];
+            for (int i = 0; i < n_req; i++) {
+                unsigned bit = 1u << i;
+                if (!(mask & bit)) continue;
+                if (a.len) jb_raw(&a, " | ");
+                jb_raw(&a, req_rules[i]);
+                if (mask == bit) continue;
+                snprintf(t, sizeof(t), " tool-%d-req-%u", ti, mask & ~bit);
+                jb_raw(&a, t);
+            }
+            char *alts = jb_finish(&a);
+            snprintf(t, sizeof(t), "tool-%d-req-%u", ti, mask);
+            int rc = alts ? schema_gbnf_rule(sg, t, alts) : -1;
+            free(alts);
+            if (rc != 0) { free(in_order); return -1; }
+        }
+        char t[48];
+        snprintf(t, sizeof(t), " tool-%d-req-%u", ti, (1u << n_req) - 1);
+        jb_raw(body, t);
+    } else if (in_order) {
+        jb_raw(body, in_order);
+    }
+    free(in_order);
+    if (opt[0]) {
+        jb_raw(body, " (");
+        jb_raw(body, opt);
+        jb_raw(body, ")*");
+    }
+    return 0;
+}
+
 /* One alternative per tool: the call in the format's JSON shape, the
  * arguments constrained by the tool's parameters schema; root repeats it
  * the way the format writes several calls. */
@@ -308,6 +534,18 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
             }
             jb_raw(&body, " \"<tool_call|>\"");
             break;
+        case TOOL_FMT_QWEN_XML:
+            jb_raw(&body, "\"<tool_call>\\n<function=\" "); jb_raw(&body, plain); jb_raw(&body, " \">\\n\"");
+            if (qwen_xml_args(sg, &body, params, i) != 0) {
+                free(nlit);
+                free(plain);
+                jb_free(&body);
+                set_err(err, err_size, "tools[%d].function.parameters: %s", i,
+                        schema_gbnf_error(sg)[0] ? schema_gbnf_error(sg) : "too many parameters");
+                goto done;
+            }
+            jb_raw(&body, " \"</function>\\n</tool_call>\"");
+            break;
         case TOOL_FMT_MISTRAL:
         case TOOL_FMT_HERMES:
         default:
@@ -353,6 +591,14 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
     case TOOL_FMT_GEMMA4:
         root = parallel ? "tool-call+" : "tool-call";
         if (gemma4_value_rules(sg) != 0) {
+            set_err(err, err_size, "%s", schema_gbnf_error(sg));
+            goto done;
+        }
+        break;
+    case TOOL_FMT_QWEN_XML:
+        /* Calls one per line (Qwen3.5's template) or back to back (Qwen4's). */
+        root = parallel ? "tool-call (\"\\n\"? tool-call)*" : "tool-call";
+        if (excluding_rules(sg, "qx-text", QX_PARAM_CLOSE) != 0) {
             set_err(err, err_size, "%s", schema_gbnf_error(sg));
             goto done;
         }
@@ -775,7 +1021,138 @@ static int gemma4_try(ToolStream *ts, int final) {
     return 1;
 }
 
-/* Hermes, Mistral and Gemma 4: content until a marker. */
+/* ── Qwen XML ─────────────────────────────────────────────────────────── */
+
+/* The schema of tool name's parameter key, or NULL. */
+static const JsonValue *qx_prop(const ToolStream *ts, const char *name, size_t nlen,
+                                const char *key) {
+    for (int i = 0; ts->tools && ts->tools->type == JV_ARR && i < ts->tools->n; i++) {
+        const JsonValue *fn = json_value_get(&ts->tools->v[i], "function");
+        const JsonValue *n = json_value_get(fn, "name");
+        if (!n || n->type != JV_STR || n->len != nlen || memcmp(n->s, name, nlen) != 0) continue;
+        return json_value_get(json_value_get(json_value_get(fn, "parameters"), "properties"), key);
+    }
+    return NULL;
+}
+
+/* 1 when v (JSON text v[0..n), parsed as j) is of JSON type t, as
+ * qwen4_detector.py _decode_value() checks it (lines 77-92): an integer
+ * also from a whole float (3.0), a number from any number. */
+static int qx_fits(const char *t, const JsonValue *j) {
+    if (strcmp(t, "integer") == 0) {
+        if (j->type != JV_NUM) return 0;
+        if (!strpbrk(j->s, ".eE")) return 1;
+        double d = strtod(j->s, NULL);
+        return d == (double)(long long)d && d > -9.2e18 && d < 9.2e18;
+    }
+    if (strcmp(t, "number") == 0) return j->type == JV_NUM;
+    if (strcmp(t, "boolean") == 0) return j->type == JV_BOOL;
+    if (strcmp(t, "object") == 0) return j->type == JV_OBJ;
+    if (strcmp(t, "array") == 0) return j->type == JV_ARR;
+    if (strcmp(t, "null") == 0) return j->type == JV_NULL;
+    return 0;
+}
+
+/* Writes into jb the value of one parameter from its text v[0..n): the raw
+ * text unless the tool's schema types it. Typed, each of its types is
+ * tried in the schema's order and the first that fits wins; "string" fits
+ * any text, and text that fits none stays the raw string (the tool can
+ * then refuse it). SGLang's qwen4_detector.py _decode_value() (lines 69-93)
+ * converts the same way to the first non-null type only; trying the rest
+ * is vLLM's OneOf (rust/src/parser/src/tool/parameters.rs:309-311). An
+ * untyped value stays text, as vLLM's qwen3_coder parser and Qwen4's
+ * README-tokenizer.md (lines 128-134) keep it; encoding_qwen4.py
+ * _parse_parameters() json.loads every value, which would turn a string
+ * parameter "123" into a number. */
+static void qx_value(JsonBuf *jb, const JsonValue *prop, const char *v, size_t n) {
+    const char *types[8];
+    int nt = qx_types(prop, types, 8, 0);
+    JsonValue *j = NULL;
+    for (int i = 0; i < nt; i++) {
+        if (strcmp(types[i], "string") == 0) break;
+        if (!j) j = json_value_parse(v, n, NULL, NULL, 0);
+        if (!j) break;
+        if (!qx_fits(types[i], j)) continue;
+        if (strcmp(types[i], "integer") == 0 && strpbrk(j->s, ".eE")) {
+            jb_int(jb, (long long)strtod(j->s, NULL));
+        } else {
+            char *d = json_value_dump(j);
+            jb_raw(jb, d ? d : "null");
+            if (!d) jb->err = 1;
+            free(d);
+        }
+        json_value_free(j);
+        return;
+    }
+    json_value_free(j);
+    char *s = dup_n(v, n);
+    if (!s) { jb->err = 1; return; }
+    jb_str(jb, s);
+    free(s);
+}
+
+/* Qwen XML: buf starts at "<tool_call>". One call,
+ * <tool_call>\n<function=N>\n<parameter=K>\nV\n</parameter>\n...
+ * </function>\n</tool_call>, read as SGLang's qwen4_detector.py _CALL_RE and
+ * _ARG_RE (lines 20-29) and vLLM's qwen_coder.rs (lines 250-301) read it:
+ * a value runs to the first "</parameter>" and loses one newline at each
+ * end; whitespace between the parts is skipped. A call that does not read
+ * goes back as content. Returns 1 when a call was taken off buf, 0 when
+ * more text is needed. */
+static int qwen_xml_try(ToolStream *ts, int final) {
+    const char *close = strstr(ts->buf, HERMES_CLOSE);
+    if (!close && !final) return 0;
+    const char *p = ts->buf + strlen(HERMES_OPEN), *e = close ? close : ts->buf + ts->len;
+    skip_ws(&p, e);
+    const char *fe = (size_t)(e - p) > strlen(QX_FUNC) && memcmp(p, QX_FUNC, strlen(QX_FUNC)) == 0
+                   ? memchr(p, '>', (size_t)(e - p)) : NULL;
+    const char *name = p + strlen(QX_FUNC);
+    int ok = fe && fe > name;
+    JsonBuf jb;
+    jb_init(&jb);
+    jb_raw(&jb, "{");
+    if (ok) p = fe + 1;
+    for (int k = 0; ok; k++) {
+        skip_ws(&p, e);
+        size_t rest = (size_t)(e - p), pl = strlen(QX_PARAM), fl = strlen(QX_FUNC_CLOSE);
+        if (rest >= fl && memcmp(p, QX_FUNC_CLOSE, fl) == 0) {
+            p += fl;
+            skip_ws(&p, e);
+            ok = p == e;
+            break;
+        }
+        const char *ke = rest > pl && memcmp(p, QX_PARAM, pl) == 0 ? memchr(p, '>', rest) : NULL;
+        const char *key = p + pl;
+        char *kz = ke && ke > key ? dup_n(key, (size_t)(ke - key)) : NULL;
+        const char *v = ke ? ke + 1 : NULL;
+        const char *ve = NULL;
+        for (const char *q = v; kz && q && q + strlen(QX_PARAM_CLOSE) <= e; q++)
+            if (memcmp(q, QX_PARAM_CLOSE, strlen(QX_PARAM_CLOSE)) == 0) { ve = q; break; }
+        if (!ve) { free(kz); ok = 0; break; }
+        p = ve + strlen(QX_PARAM_CLOSE);
+        if (v < ve && *v == '\n') v++;
+        if (ve > v && ve[-1] == '\n') ve--;
+        if (ve > v && ve[-1] == '\r') ve--;
+        if (k) jb_raw(&jb, ",");
+        jb_key(&jb, kz);
+        qx_value(&jb, qx_prop(ts, name, (size_t)(fe - name), kz), v, (size_t)(ve - v));
+        free(kz);
+    }
+    jb_raw(&jb, "}");
+    char *args = jb_finish(&jb);
+    JsonValue *a = ok && args ? json_value_parse(args, strlen(args), NULL, NULL, 0) : NULL;
+    if (ok && !args) ts->oom = 1;
+    ok = a && add_call(ts, name, (size_t)(fe - name), a, NULL);
+    json_value_free(a);
+    free(args);
+    size_t used = close ? (size_t)(close - ts->buf) + strlen(HERMES_CLOSE) : ts->len;
+    if (!ok) put_content(ts, ts->buf, used);
+    buf_drop(ts, used);
+    ts->mode = TS_TEXT;
+    return 1;
+}
+
+/* Hermes, Qwen XML, Mistral and Gemma 4: content until a marker. */
 static void scan_text(ToolStream *ts, const char *marker) {
     const char *m = strstr(ts->buf, marker);
     if (m) {
@@ -817,7 +1194,7 @@ static void step(ToolStream *ts, int final) {
         }
         if (ts->mode == TS_TEXT) {
             if (ts->fmt == TOOL_FMT_LLAMA3) scan_llama3(ts);
-            else scan_text(ts, ts->fmt == TOOL_FMT_HERMES ? HERMES_OPEN
+            else scan_text(ts, ts->fmt == TOOL_FMT_HERMES || ts->fmt == TOOL_FMT_QWEN_XML ? HERMES_OPEN
                                : ts->fmt == TOOL_FMT_GEMMA4 ? G4_OPEN : MS_TAG);
             if (ts->mode == TS_TEXT) {
                 if (final) { put_content(ts, ts->buf, ts->len); buf_drop(ts, ts->len); }
@@ -832,6 +1209,7 @@ static void step(ToolStream *ts, int final) {
             return;
         }
         int took = ts->fmt == TOOL_FMT_HERMES ? hermes_try(ts, final)
+                 : ts->fmt == TOOL_FMT_QWEN_XML ? qwen_xml_try(ts, final)
                  : ts->fmt == TOOL_FMT_GEMMA4 ? gemma4_try(ts, final)
                  : ts->fmt == TOOL_FMT_LLAMA3 ? llama3_try(ts, final) : mistral_try(ts, final);
         if (!took || ts->len == 0) return;
@@ -842,6 +1220,12 @@ void tool_stream_init(ToolStream *ts, ToolFormat f, unsigned long long id_seed) 
     memset(ts, 0, sizeof(*ts));
     ts->fmt = f;
     ts->seed = id_seed;
+}
+
+int tool_stream_set_tools(ToolStream *ts, const char *tools_json) {
+    json_value_free(ts->tools);
+    ts->tools = tools_json ? json_value_parse(tools_json, strlen(tools_json), NULL, NULL, 0) : NULL;
+    return tools_json && !ts->tools ? -1 : 0;
 }
 
 void tool_stream_feed(ToolStream *ts, const char *text, size_t n) {
@@ -883,6 +1267,7 @@ void tool_stream_free(ToolStream *ts) {
     }
     free(ts->buf);
     free(ts->content);
+    json_value_free(ts->tools);
     memset(ts, 0, sizeof(*ts));
 }
 

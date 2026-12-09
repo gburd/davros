@@ -132,6 +132,19 @@ TIME = {
     },
 }
 ASK = [{"role": "user", "content": "What is the weather like in Paris today? Use the tool."}]
+# Typed parameters: a format that writes values as text (Qwen XML) must
+# type them by the schema, or the arguments fail validation.
+ALARM = {
+    "type": "function",
+    "function": {
+        "name": "set_alarm",
+        "description": "Set an alarm",
+        "parameters": {"type": "object",
+                       "properties": {"hour": {"type": "integer", "description": "Hour, 0-23"},
+                                      "daily": {"type": "boolean", "description": "Every day"}},
+                       "required": ["hour", "daily"]},
+    },
+}
 
 
 def valid_call(call, tool):
@@ -221,6 +234,25 @@ def tool_checks():
     calls = r.choices[0].message.tool_calls or []
     ok, why = valid_call(calls[0], TIME) if calls else (False, repr(r.choices[0].message))
     check(len(calls) == 1 and ok, "named get_time on an unrelated prompt: exactly that call, valid", why)
+    r = client.chat.completions.create(
+        model="m", tools=[ALARM], tool_choice="required", max_tokens=200, temperature=0, seed=SEED,
+        extra_body=NO_THINK, messages=[{"role": "user", "content": "Wake me at 7 every day."}])
+    calls = r.choices[0].message.tool_calls or []
+    ok, why = valid_call(calls[0], ALARM) if calls else (False, repr(r.choices[0].message))
+    check(ok, "required set_alarm: integer and boolean arguments typed", why)
+    # With thinking on, Qwen3.5's and Qwen4's templates open <think> in the
+    # prompt: the forced call's grammar must start inside that block. A
+    # reasoning budget bounds the block (Qwen3-0.6B can think past 400).
+    r = client.chat.completions.create(model="m", messages=ASK, tools=[WEATHER], tool_choice="required",
+                                       max_tokens=400, temperature=0, seed=SEED,
+                                       extra_body={**THINK, "reasoning_budget_tokens": 64})
+    calls = r.choices[0].message.tool_calls or []
+    ok, why = valid_call(calls[0], WEATHER) if calls else (False, repr(r.choices[0].message))
+    m = r.choices[0].message
+    reason = getattr(m, "reasoning_content", None) or ""
+    check(ok and not has_tag(m.content) and not has_tag(reason),
+          "required with thinking: a valid call, no tag in content or reasoning_content",
+          why or repr(m))
 
     # Streamed: the call arrives as a delta the client's models accept.
     deltas = []

@@ -20,6 +20,11 @@
  *   TOOL_FMT_GEMMA4        Gemma 4: <|tool_call>call:N{key:value,...}<tool_call|>,
  *                          one per call; keys bare, strings in <|"|>...<|"|>
  *                          (llama.cpp's common/parsers/gemma4.cpp)
+ *   TOOL_FMT_QWEN_XML      Qwen3.5/3.6, Qwen3-Coder, Qwen4, Nemotron 3 Nano:
+ *                          <tool_call>\n<function=N>\n<parameter=K>\nV\n
+ *                          </parameter>\n</function>\n</tool_call>, one per call;
+ *                          V is text, typed by the tool's parameter schema
+ *                          (tool_stream_set_tools)
  *
  * A template that names none of these markers gets TOOL_FMT_HERMES when its
  * vocabulary has the <tool_call> token, likewise for <|python_tag|> and
@@ -45,7 +50,8 @@ typedef enum {
     TOOL_FMT_LLAMA3,
     TOOL_FMT_MISTRAL,
     TOOL_FMT_MISTRAL_ARGS,
-    TOOL_FMT_GEMMA4
+    TOOL_FMT_GEMMA4,
+    TOOL_FMT_QWEN_XML
 } ToolFormat;
 
 ToolFormat tool_format_detect(const char *chat_template, const Tokenizer *tok);
@@ -84,6 +90,8 @@ typedef struct {
     char *arguments;   /* compact JSON text */
 } ToolCall;
 
+struct JsonValue;
+
 /* Splits generated text into content and tool calls, fed piece by piece:
  * content comes out as soon as it cannot be the start of a call, a call
  * once it is complete. Text that looked like a call and was not (malformed
@@ -100,9 +108,15 @@ typedef struct {
     int        n_calls;
     unsigned long long seed;   /* call ids */
     int        oom;
+    struct JsonValue *tools;   /* the offered tools (TOOL_FMT_QWEN_XML), or NULL */
 } ToolStream;
 
 void tool_stream_init(ToolStream *ts, ToolFormat f, unsigned long long id_seed);
+/* The normalised tools (tools_normalize) whose parameter schemas type the
+ * values of TOOL_FMT_QWEN_XML calls; without them every value is a string.
+ * Call before the first feed. Returns 0, or -1 when the text does not parse
+ * (out of memory). */
+int tool_stream_set_tools(ToolStream *ts, const char *tools_json);
 void tool_stream_feed(ToolStream *ts, const char *text, size_t n);
 /* The end of the reply: whatever is held becomes calls or content. */
 void tool_stream_finish(ToolStream *ts);

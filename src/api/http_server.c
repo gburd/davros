@@ -1832,6 +1832,7 @@ static int chat_job_tool_grammar(ChatJob *cj, char *err, size_t err_size) {
     cj->grammar = grammar_ref_from_gbnf(text, err, err_size);
     if (!cj->grammar) return -1;
     cj->job.gp.grammar = cj->grammar->grammar;
+    cj->job.gp.grammar_think = think != 0;
     return 0;
 }
 
@@ -3354,6 +3355,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
         if (cj->grammar) {
             ci->grammar = grammar_ref_retain(cj->grammar);
             ci->job.gp.grammar = cj->grammar->grammar;
+            ci->job.gp.grammar_think = cj->job.gp.grammar_think;
         }
     }
     free_body(c);
@@ -3423,6 +3425,10 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
         if (!o->ch[i].ts) { send_error_ex(c, 500, "OOM", extra_headers); return; }
         tool_stream_init(o->ch[i].ts, (ToolFormat)cj->tool_fmt,
                          rng_seed_from_string(cj->job.public_id) + (unsigned long long)i);
+        if (tool_stream_set_tools(o->ch[i].ts, cj->tools_json) != 0) {
+            send_error_ex(c, 500, "OOM", extra_headers);
+            return;
+        }
     }
     /* stop: no more admissions (failed, cancelled, client gone). hold: a
      * choice was refused for lack of room while siblings run; it goes again

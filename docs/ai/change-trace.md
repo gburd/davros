@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: Qwen XML tool calls (wip/w9-tools2, row 3-91)
+
+- What: api/tool_calls gains TOOL_FMT_QWEN_XML, picked for a template that names `<tool_call>`,
+  `<function=` and `<parameter=` (Qwen3.5/3.6, Qwen3-Coder, Qwen4, Nemotron 3 Nano, StepFun 3.5).
+  The parser reads a call as SGLang's qwen4_detector.py and vLLM's qwen_coder.rs do (a value runs
+  to the first `</parameter>` and loses one newline at each end) and types each value by the
+  tool's parameter schema, trying the schema's types in order (tool_stream_set_tools). The
+  required/named grammar writes that form: required parameters in any order (up to 6), optional
+  ones after, text values that cannot hold `</parameter>` (a KMP exclusion), calls with or without
+  a newline between them. gen_session moves a tool grammar past the `<think>` the prompt opened
+  (GenerationParams.grammar_think), as llama.cpp feeds the generation prompt to its grammar.
+- Why: on master Qwen3.5-0.8B's calls came back as content (auto), and required forced Hermes JSON,
+  which the model repeated 7 times to max_tokens. With thinking on, the grammar without the prefill
+  left `<think>` in reasoning_content.
+- Affected: include/api/tool_calls.h, src/api/tool_calls.c, src/api/http_server.c,
+  include/transformer/gen_params.h, src/transformer/gen_session.c, tests/test_tool_calls.c,
+  tests/test_tool_replay.c, tests/e2e_tools.py, tests/assets/tool_templates/, CHANGELOG.md.
+
 ### 2026-12-09: --expert-stream reads a split GGUF's experts from their own split (row 5-175)
 
 - What: `ExpertCacheOpts` takes the model's files (`paths`, `n_paths`) and `ExpertSrc.file[3]`

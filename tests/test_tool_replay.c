@@ -6,6 +6,8 @@
  */
 #include "test_harness.h"
 #include "api/tool_replay.h"
+#include "api/json_write.h"
+#include "tokenizer/chat_template.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -72,6 +74,94 @@ static void test_reasoning_not_kept(void) {
     tool_replay_clear();
 }
 
+/* The family's template renders a turn's parsed calls back as the text the
+ * model wrote: the reply is parsed, its calls go back as the assistant
+ * message's tool_calls (arguments as JSON objects, as tool_messages_json()
+ * hands them to the template), and the rendered prompt must hold the
+ * sampled calls byte for byte. Each case: a template, its format, the
+ * sampled text, and the tools that type it. */
+static char *slurp(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    char *b = NULL;
+    long n = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    if (n >= 0 && fseek(f, 0, SEEK_SET) == 0 && (b = malloc((size_t)n + 1)) &&
+        fread(b, 1, (size_t)n, f) != (size_t)n) {
+        free(b);
+        b = NULL;
+    }
+    if (b) b[n] = '\0';
+    fclose(f);
+    return b;
+}
+
+static char *render_calls(const char *tmpl, const ToolStream *ts, const char *tools) {
+    JsonBuf jb;
+    jb_init(&jb);
+    jb_raw(&jb, "[{\"role\":\"user\",\"content\":\"weather?\"},{\"role\":\"assistant\",\"content\":\"\","
+                "\"tool_calls\":[");
+    for (int i = 0; i < ts->n_calls; i++) {
+        jb_raw(&jb, i ? ",{\"id\":" : "{\"id\":");
+        jb_str(&jb, ts->calls[i].id);
+        jb_raw(&jb, ",\"type\":\"function\",\"function\":{\"name\":");
+        jb_str(&jb, ts->calls[i].name);
+        jb_raw(&jb, ",\"arguments\":");
+        jb_raw(&jb, ts->calls[i].arguments);
+        jb_raw(&jb, "}}");
+    }
+    jb_raw(&jb, "]},{\"role\":\"tool\",\"tool_call_id\":\"x\",\"content\":\"18C\"}]");
+    char *msgs = jb_finish(&jb);
+    ChatTemplateInput in;
+    memset(&in, 0, sizeof(in));
+    in.messages_json = msgs;
+    in.tools_json = tools;
+    in.add_generation_prompt = 1;
+    char err[256];
+    char *out = msgs ? chat_template_render(tmpl, &in, err, sizeof(err)) : NULL;
+    if (!out) printf("    render: %s\n", msgs ? err : "out of memory");
+    free(msgs);
+    return out;
+}
+
+static void test_template_round_trip(void) {
+    static const char *TYPED =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{"
+        "\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":"
+        "\"integer\"},\"opts\":{\"type\":\"object\"}},\"required\":[\"city\"]}}}]";
+    static const struct { const char *tmpl; ToolFormat f; const char *raw; } c[] = {
+        { "tests/assets/chat_templates/Qwen-Qwen3-0.6B.jinja", TOOL_FMT_HERMES,
+          "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>" },
+        /* Qwen3.5 writes a second call on its own line; Qwen4 back to back. */
+        { "tests/assets/chat_templates/Qwen3.5-4B.jinja", TOOL_FMT_QWEN_XML,
+          "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+          "<parameter=days>\n3\n</parameter>\n<parameter=opts>\n{\"metric\": true}\n</parameter>\n"
+          "</function>\n</tool_call>\n<tool_call>\n<function=get_weather>\n<parameter=city>\n"
+          "Lyon\n</parameter>\n</function>\n</tool_call>" },
+        { "tests/assets/chat_templates/Qwen3-Coder.jinja", TOOL_FMT_QWEN_XML,
+          "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+          "<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>" },
+        { "tests/assets/tool_templates/Qwen4-35B-A3B.jinja", TOOL_FMT_QWEN_XML,
+          "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+          "<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><tool_call>\n"
+          "<function=get_weather>\n<parameter=city>\n123\n</parameter>\n</function>\n</tool_call>" },
+    };
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        char *tmpl = slurp(c[i].tmpl);
+        TEST_ASSERT(tmpl && tool_format_detect(tmpl, NULL) == c[i].f, c[i].tmpl);
+        ToolStream ts;
+        tool_stream_init(&ts, c[i].f, 3);
+        (void)tool_stream_set_tools(&ts, TYPED);
+        tool_stream_feed(&ts, c[i].raw, strlen(c[i].raw));
+        tool_stream_finish(&ts);
+        char *out = tmpl && ts.n_calls > 0 ? render_calls(tmpl, &ts, TYPED) : NULL;
+        TEST_ASSERT(out && strstr(out, c[i].raw), "the template writes the parsed calls back as sampled");
+        if (out && !strstr(out, c[i].raw)) printf("    %s: rendered\n%s\n", c[i].tmpl, out);
+        free(out);
+        tool_stream_free(&ts);
+        free(tmpl);
+    }
+}
+
 static void test_bounded(void) {
     tool_replay_clear();
     keep("");
@@ -93,5 +183,6 @@ int main(void) {
     RUN_TEST(test_replay);
     RUN_TEST(test_reasoning_not_kept);
     RUN_TEST(test_bounded);
+    RUN_TEST(test_template_round_trip);
     TEST_SUMMARY();
 }

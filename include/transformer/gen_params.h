@@ -55,6 +55,9 @@ typedef struct {
      * json_schema, tool calls); NULL = none. Borrowed and shared: each
      * session keeps its own state in it. Overrides json_mode. */
     const struct GbnfGrammar *grammar;
+    /* The grammar is tool_grammar()'s with an optional reasoning block
+     * first: when the prompt opened <think>, the grammar starts past it. */
+    bool            grammar_think;
     bool            ignore_eos;    /* --ignore-eos / "ignore_eos": EOS logits masked, so
                                       generation runs to max_tokens (benchmarks) */
     bool            raw_prompt;    /* --raw-prompt: feed the prompt verbatim (BOS + text),
