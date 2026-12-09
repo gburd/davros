@@ -7,7 +7,11 @@
  * DAVROS_CU_BENCH_DECODE=S times a decode step instead (S slots, one row
  * each, at position DAVROS_CU_BENCH_CTX, default 512, in slots of
  * DAVROS_CU_BENCH_SEQ positions, default the context plus one: split
- * attention's chunks follow the slot's size). Prints the median
+ * attention's chunks follow the slot's size). DAVROS_CU_BENCH_CHUNK=C with
+ * DAVROS_CU_BENCH_DECODE=S adds a prompt chunk of C rows (positions 0 ..
+ * C - 1 of one more slot, no logits) after the S decode rows: the mixed step
+ * a server runs while a prompt arrives. DAVROS_CU_BENCH_GRAPHS=0 runs every
+ * step uncaptured. Prints the median
  * and spread of the host's time and the device's (events). The timed
  * rounds sit between cudaProfilerStart and Stop, for nsys's capture range.
  */
@@ -41,12 +45,19 @@ static int cmp_d(const void *a, const void *b) {
 
 static void bench(CuDev *d, LoadedModel *M, int n, int slots, int ctx, int max_seq) {
     char err[256] = "";
+    const char *cs = getenv("DAVROS_CU_BENCH_CHUNK");
+    const int chunk = slots > 0 && cs ? atoi(cs) : 0;
     int ns = slots > 0 ? slots : 1, seq = slots > 0 ? ctx + 1 : n, rows = slots > 0 ? (ctx > ns ? ctx : ns) : n;
     if (slots > 0 && max_seq > seq) seq = max_seq;
-    CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers, ns, seq, rows,
-                                 err, sizeof(err));
+    if (chunk > seq) seq = chunk;
+    if (ns + chunk > rows) rows = ns + chunk;
+    CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers,
+                                 ns + (chunk > 0), seq, rows, err, sizeof(err));
     TEST_ASSERT(g != NULL, "upload the model");
     if (!g) { printf("  %s\n", err); return; }
+    /* DAVROS_CU_BENCH_GRAPHS=0: the step runs uncaptured, as a step too large for a graph. */
+    const char *gs = getenv("DAVROS_CU_BENCH_GRAPHS");
+    if (gs && atoi(gs) == 0) cu_model_set_graphs(g, 0);
     int *tk = (int *)malloc((size_t)rows * sizeof(int)), *ps = (int *)malloc((size_t)rows * sizeof(int));
     int *sl = (int *)calloc((size_t)rows, sizeof(int));
     unsigned char *wt = (unsigned char *)calloc((size_t)rows, 1);
@@ -61,7 +72,11 @@ static void bench(CuDev *d, LoadedModel *M, int n, int slots, int ctx, int max_s
             TEST_ASSERT(cu_model_forward(g, &st, NULL) == 0, "context prefill");
         }
         for (int s = 0; s < ns; s++) { tk[s] = 7 + s; ps[s] = ctx; sl[s] = s; wt[s] = 1; }
-        n = ns;
+        /* The prompt chunk of slot ns after the decode rows, as batch_core orders them. */
+        for (int i = 0; i < chunk; i++) {
+            tk[ns + i] = 1 + (i * 37) % 1000; ps[ns + i] = i; sl[ns + i] = ns; wt[ns + i] = 0;
+        }
+        n = ns + chunk;
     }
     DvStep st = { n, tk, NULL, ps, sl, wt };
     double t[ROUNDS], gt[ROUNDS];
@@ -80,7 +95,8 @@ static void bench(CuDev *d, LoadedModel *M, int n, int slots, int ctx, int max_s
     qsort(t, ROUNDS, sizeof(double), cmp_d);
     qsort(gt, ROUNDS, sizeof(double), cmp_d);
     printf("  %s %d rows: median %.2f ms (min %.2f, max %.2f), %.0f tok/s; gpu median %.2f ms "
-           "(min %.2f, max %.2f)\n", slots > 0 ? "decode" : "prefill", n, t[ROUNDS / 2], t[0], t[ROUNDS - 1],
+           "(min %.2f, max %.2f)\n", chunk > 0 ? "mixed" : slots > 0 ? "decode" : "prefill", n,
+           t[ROUNDS / 2], t[0], t[ROUNDS - 1],
            n / t[ROUNDS / 2] * 1e3, gt[ROUNDS / 2], gt[0], gt[ROUNDS - 1]);
     free(tk); free(ps); free(sl); free(wt); free(lg);
     cu_model_free(g);
