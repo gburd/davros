@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: Qwen2 biases, Qwen3 QK-norm and YaRN in the OpenVINO graph (wip/w9-npu, row 5-49)
+
+- What: ov_graph.c adds the Q, K, V and O biases after their projections, Qwen3's per-head RMSNorm
+  of Q and K before RoPE (head width dim / heads), and YaRN's angles in the host's RoPE tables
+  (rope_yarn_angle()/rope_yarn_corr() moved into math/rope.h, one copy). `ov_prefill` gains
+  DAVROS_OV_TEST_YARN (YaRN on a model without it) and DAVROS_OV_LAYERS (the first n layers).
+- Why: Qwen2.5 and Qwen3 were refused by `--device openvino`.
+- Verified: wini (OpenVINO 2026.4.1): Qwen3-1.7B on the CPU plugin at f32, no dynamic
+  quantization, cosine 1.000000 at every depth; NPU 0.998 at 28 layers (f16 drift, logits
+  0.99999); Qwen2.5-0.5B and YaRN x4 match on the NPU.
+
 ### 2026-12-10: --device-cache-mb caps the OpenVINO graph cache (wip/w9-npu, row 5-50)
 
 - What: after each graph it writes, the OpenVINO module removes the least recently used .ovblob

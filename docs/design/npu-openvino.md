@@ -297,8 +297,12 @@ build; that comparison decides whether the module is worth building for small mo
 5. Done (2026-11-25): the KV graph, the module behind `--device openvino` with prefill-only
    placement. Not done: decode on the NPU (a 1-row graph), splitting one step's prompt rows
    between the NPU and the CPU, the planner choosing the NPU from measured step times, K-quant
-   models as Q4_0, Qwen3 (QK-norm) and biased models in the graph, the Linux NPU (the Linux
-   runtime is verified against the CPU plugin only: no Linux host here has an Intel NPU).
+   models as Q4_0, Qwen3 with a head width other than dim / heads (Qwen3-0.6B), the Linux NPU
+   (the Linux runtime is verified against the CPU plugin only: no Linux host here has an Intel
+   NPU). Done (2026-12-10, row 5-49): Qwen2's biases, Qwen3's QK-norm and YaRN in the graph;
+   `ov_prefill` matches the CPU exactly on the CPU plugin at f32 with
+   `DYNAMIC_QUANTIZATION_GROUP_SIZE=0` (the plugin's default quantizes activations: Qwen3-1.7B
+   0.97), and `DAVROS_OV_LAYERS=n` cuts both sides to n layers to find a diverging one.
 
 ## Risks
 

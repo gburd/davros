@@ -231,14 +231,31 @@ static int vec_node(G *g, const float *v, int64_t n) {
 /* ── Blocks ──────────────────────────────────────────────────────────── */
 
 /* RMSNorm over the last axis of [C][n]: x / sqrt(mean(x^2) + eps) * gain. */
-static int rmsnorm(G *g, int x, const float *gain, int64_t n) {
+/* RMSNorm of each of the rows rows of x [rows][n], times gain [n]. */
+static int rmsnorm_rows(G *g, int x, const float *gain, int64_t rows, int64_t n) {
     int sq = bin(g, "Multiply", x, x);
-    int64_t one = 1, d[2] = { g->C, 1 };
+    int64_t one = 1, d[2] = { rows, 1 };
     int in[2] = { sq, ovir_const_i64(g->ir, 1, &one) };
     int ms = ovir_op(g->ir, "ReduceMean", "opset1", "keep_dims=\"true\"", 2, in, OVE_F32, 2, d);
     ms = bin(g, "Add", ms, ovir_const_f32(g->ir, g->cfg->rms_norm_eps));
     int r = ovir_op(g->ir, "Sqrt", "opset1", "", 1, &ms, OVE_F32, 2, d);
     return bin(g, "Multiply", bin(g, "Divide", x, r), vec_node(g, gain, n));
+}
+
+static int rmsnorm(G *g, int x, const float *gain, int64_t n) {
+    return rmsnorm_rows(g, x, gain, g->C, n);
+}
+
+/* Qwen3's QK-norm on x [C][heads * hd]: each head's hd values RMS-normed
+ * and times gain [hd], as attention.c's Step 2b. */
+static int head_norm(G *g, int x, int64_t heads, const float *gain) {
+    int64_t rows[2] = { g->C * heads, g->HD }, flat[2] = { g->C, heads * g->HD };
+    return reshape(g, rmsnorm_rows(g, reshape(g, x, 2, rows), gain, g->C * heads, g->HD), 2, flat);
+}
+
+/* x [C][n] plus bias [n], or x when there is none. */
+static int add_bias(G *g, int x, const float *bias, int64_t n) {
+    return bias ? bin(g, "Add", x, vec_node(g, bias, n)) : x;
 }
 
 /* RoPE on x [C][heads * hd]: x * cos + (x R) * sin, R the [hd][hd] rotation
@@ -318,11 +335,12 @@ const char *ov_graph_supported(const Config *cfg, const TransformerWeights *w, c
     if (mc && (mc->is_moe || mc->has_mla || mc->has_linear_attn || mc->is_ssm ||
                mc->is_nemotron_h || mc->is_rwkv7))
         return "only dense attention models";
-    if (mc && mc->has_qk_norm) return "QK-norm attention (Qwen3) is not in the graph yet";
+    if (mc && mc->has_qk_norm)
+        return "Qwen3 with a head width other than dim / heads (Qwen3-0.6B) is not in the graph";
     if (mc && mc->attn_head_dim && mc->attn_head_dim != cfg->dim / cfg->n_heads)
         return "head width differs from dim/heads";
     if (cfg->act_type != 0) return "only SiLU MLPs";
-    if (cfg->rope_yarn_ext_factor != 0.0f) return "YaRN RoPE is not in the graph yet";
+    if (cfg->qk_norm_full || cfg->v_norm) return "a QK-norm over all heads (OLMo2) or a V norm";
     if (cfg->rope_dim && cfg->rope_dim != cfg->dim / cfg->n_heads) return "partial rotary";
     if (cfg->rope_factors_long) return "LongRoPE";
     if (cfg->swa_window || cfg->attn_softcap != 0.0f) return "sliding-window or soft-capped attention";
@@ -330,8 +348,6 @@ const char *ov_graph_supported(const Config *cfg, const TransformerWeights *w, c
     if (cfg->dim % 32 || cfg->hidden_dim % 32) return "model width not a multiple of 32";
     if ((cfg->dim / cfg->n_heads) % 2) return "odd head width";
     for (int l = 0; l < cfg->n_layers; l++) {
-        if ((w->bq && w->bq[l]) || (w->bk && w->bk[l]) || (w->bv && w->bv[l]) || (w->bo && w->bo[l]))
-            return "attention biases";
         if ((w->rms_attn_sub_norm && w->rms_attn_sub_norm[l]) ||
             (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l]) ||
             (w->rms_post_att_weight && w->rms_post_att_weight[l]) ||
@@ -351,6 +367,13 @@ const char *ov_graph_supported(const Config *cfg, const TransformerWeights *w, c
     return NULL;
 }
 
+/* Layer l's QK-norm gains (Qwen3, head width dim / heads: the loader's
+ * q35_attn_{q,k}_norm), k 0 for Q and 1 for K; NULL when the layer has none. */
+static const float *qk_norm(const TransformerWeights *w, int l, int k) {
+    float **n = k ? w->q35_attn_k_norm : w->q35_attn_q_norm;
+    return n ? n[l] : NULL;
+}
+
 /* Layer l's blocks on the residual x; its K and V (the layer's outputs)
  * into kv[0] and kv[1]. */
 static int layer(G *g, int l, int x, const int *tabs, int rot, int mask, int kp, int vp, int *kv) {
@@ -360,13 +383,21 @@ static int layer(G *g, int l, int x, const int *tabs, int rot, int mask, int kp,
     int q = matmul_t(g, h, weight_node(g, w->wq[l], w->wq_type[l], qd, D), C, qd);
     int k = matmul_t(g, h, weight_node(g, w->wk[l], w->wk_type[l], kvd, D), C, kvd);
     int v = matmul_t(g, h, weight_node(g, w->wv[l], w->wv_type[l], kvd, D), C, kvd);
+    /* The biases (Qwen2), then Qwen3's QK-norm, before RoPE, as attention.c. */
+    q = add_bias(g, q, w->bq ? w->bq[l] : NULL, qd);
+    k = add_bias(g, k, w->bk ? w->bk[l] : NULL, kvd);
+    v = add_bias(g, v, w->bv ? w->bv[l] : NULL, kvd);
+    const float *qn = qk_norm(w, l, 0), *kn = qk_norm(w, l, 1);
+    if (qn) q = head_norm(g, q, g->H, qn);
+    if (kn) k = head_norm(g, k, g->KV, kn);
     q = rope(g, q, g->H, rot, tabs[0], tabs[1]);
     k = heads_first(g, rope(g, k, g->KV, rot, tabs[2], tabs[3]), g->KV);
     v = heads_first(g, v, g->KV);
     kv[0] = k;
     kv[1] = v;
     int a = attention(g, q, k, v, kp, vp, mask);
-    x = bin(g, "Add", x, matmul_t(g, a, weight_node(g, w->wo[l], w->wo_type[l], D, qd), C, D));
+    int o = matmul_t(g, a, weight_node(g, w->wo[l], w->wo_type[l], D, qd), C, D);
+    x = bin(g, "Add", x, add_bias(g, o, w->bo ? w->bo[l] : NULL, D));
     h = rmsnorm(g, x, w->rms_ffn_weight[l], D);
     int64_t gd[2] = { C, g->F };
     int gt = matmul_t(g, h, weight_node(g, w->w1[l], w->w1_type[l], g->F, D), C, g->F);
@@ -431,12 +462,18 @@ void ov_graph_rope(const Config *cfg, const float *freq, int C, int pos0, int n,
                    float *sq, float *ck, float *sk) {
     const int hd = cfg->dim / cfg->n_heads, half = hd / 2, H = cfg->n_heads, KV = cfg->n_kv_heads;
     const int neox = cfg->rope_layout == ROPE_LAYOUT_NEOX;
-    const float fs = cfg->rope_freq_scale, af = cfg->rope_yarn_attn_factor;
+    const float fs = cfg->rope_freq_scale, ef = cfg->rope_yarn_ext_factor;
+    const float af = cfg->rope_yarn_attn_factor;
+    float corr[2] = { 0.0f, 0.0f };
+    if (ef != 0.0f)
+        rope_yarn_corr(corr, hd, cfg->rope_theta, cfg->rope_orig_ctx_len, cfg->rope_yarn_beta_fast,
+                       cfg->rope_yarn_beta_slow);
     for (int r = 0; r < C; r++) {
         int p = pos0 + (r < n ? r : n - 1);
         for (int i = 0; i < half; i++) {
-            /* As math/rope.c rope_angles without YaRN (ov_graph_supported). */
-            float th = fs * ((float)p * freq[i]), c = cosf(th) * af, s = sinf(th) * af;
+            /* math/rope.c's angles, YaRN included. */
+            float ms, th = rope_yarn_angle(freq, i, p, fs, ef, af, corr, &ms);
+            float c = cosf(th) * ms, s = sinf(th) * ms;
             int a = neox ? i : 2 * i, b = neox ? i + half : 2 * i + 1;
             for (int h = 0; h < H; h++) {
                 float *rc = cq + ((size_t)r * H + h) * hd, *rs = sq + ((size_t)r * H + h) * hd;

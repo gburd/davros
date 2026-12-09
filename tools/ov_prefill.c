@@ -69,9 +69,12 @@ static double now_s(void) { return (double)xtc_clock_mono() / 1e9; }
     } while (0)
 
 /* Per row: cosine and relative L2 of a against b. Returns the worst cosine. */
+static int g_worst_row;   /* compare()'s worst row, for the printout */
+
 static double compare(const float *a, const float *b, int rows, int D, double *worst_l2) {
     double worst = 1.0;
     *worst_l2 = 0;
+    g_worst_row = 0;
     for (int r = 0; r < rows; r++) {
         double ab = 0, aa = 0, bb = 0, dd = 0;
         for (int i = 0; i < D; i++) {
@@ -79,7 +82,10 @@ static double compare(const float *a, const float *b, int rows, int D, double *w
             ab += x * y; aa += x * x; bb += y * y; dd += (x - y) * (x - y);
         }
         double c = ab / (sqrt(aa * bb) + 1e-30), e = sqrt(dd / (bb + 1e-30));
-        if (c < worst) worst = c;
+        if (c < worst) {
+            worst = c;
+            g_worst_row = r;
+        }
         if (e > *worst_l2) *worst_l2 = e;
     }
     return worst;
@@ -423,6 +429,20 @@ int main(int argc, char **argv) {
     }
     const char *why = ov_graph_supported(&M.config, &M.weights, &M.moe_config);
     if (why) { printf("model not supported by the OpenVINO graph: %s\n", why); return 1; }
+    /* DAVROS_OV_TEST_YARN=<factor>: YaRN RoPE on the loaded model (factor,
+     * the original context its own), for the CPU and the graph alike: a check
+     * of the graph's YaRN tables on a model that has none. */
+    const char *yf = getenv("DAVROS_OV_TEST_YARN");
+    if (yf && atof(yf) > 1.0) {
+        M.config.rope_freq_scale = 1.0f / (float)atof(yf);
+        M.config.rope_yarn_ext_factor = 1.0f;
+        printf("YaRN on: factor %.1f, original context %d\n", atof(yf), M.config.rope_orig_ctx_len);
+    }
+    /* DAVROS_OV_LAYERS=<n>: the first n layers only, in the graph and the
+     * CPU alike, so a run per n finds the first layer whose hidden states
+     * part. */
+    const char *lc = getenv("DAVROS_OV_LAYERS");
+    if (lc && atoi(lc) > 0 && atoi(lc) < M.config.n_layers) M.config.n_layers = atoi(lc);
     static Tokenizer tk;
     if (tokenizer_load_from_gguf(&tk, &M.gguf_hdr) != TN_OK) { fprintf(stderr, "tokenizer\n"); return 1; }
     int N = chunks * C;
@@ -486,6 +506,7 @@ int main(int argc, char **argv) {
         int r0 = k ? n1 : 0, nr = k ? n2 : n1;
         double e2, el2;
         double c = compare(h + (size_t)r0 * D, cpu_h + (size_t)r0 * D, nr, D, &e2);
+        const int wr = g_worst_row;
         head_logits(&M, h + (size_t)(r0 + nr - 1) * D, dl);
         head_logits(&M, cpu_h + (size_t)(r0 + nr - 1) * D, cl);
         double lc = compare(dl, cl, 1, V, &el2);
@@ -493,8 +514,9 @@ int main(int argc, char **argv) {
         char ta[64], tb[64];
         snprintf(ta, sizeof(ta), "%s", tokenizer_decode(&tk, tok[r0 + nr - 1], a));
         snprintf(tb, sizeof(tb), "%s", tokenizer_decode(&tk, tok[r0 + nr - 1], b));
-        printf("chunk %d: hidden states worst cosine %.6f, worst relative L2 %.2e; last-row logits "
-               "cosine %.6f, argmax %s %d '%s', cpu %d '%s'\n", k + 1, c, e2, lc, g_dev, a, ta, b, tb);
+        printf("chunk %d: hidden states worst cosine %.6f (row %d), worst relative L2 %.2e; "
+               "last-row logits cosine %.6f, argmax %s %d '%s', cpu %d '%s'\n", k + 1, c, r0 + wr,
+               e2, lc, g_dev, a, ta, b, tb);
         ok &= c > 0.999 && a == b;
     }
     printf("%s\n", ok ? "MATCH" : "MISMATCH");

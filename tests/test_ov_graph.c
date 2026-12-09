@@ -9,7 +9,9 @@
 #include "core/gguf_reader.h"
 #include "core/weights.h"
 #include "ov/ov_cache.h"
+#include "math/rope.h"
 #include "ov/ov_graph.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +24,12 @@ static void *zero_projection(int q, int N, int K) {
     const size_t rb = gguf_row_bytes((GGUFType)q, (size_t)K);
     return calloc((size_t)N, rb ? rb : 4 * (size_t)K);
 }
+
+/* What a model of supported_implies_built() has beside a Llama layer:
+ * Q, K, V and O biases (Qwen2), Qwen3's per-head QK-norm, YaRN RoPE. */
+enum { WITH_BIAS = 1, WITH_QK_NORM = 2, WITH_YARN = 4 };
+static int g_with;     /* the next model's WITH_ flags */
+static int g_nodes;    /* the last graph's node count */
 
 /* Builds the model whose seven projections are all loader type t (GGUF
  * type q) and returns 1 when supported and build agree; *supported says
@@ -55,6 +63,18 @@ static int supported_implies_built(int t, int q, int *supported) {
     w.w3_type = &types[6];
     w.rms_att_weight = &att;
     w.rms_ffn_weight = &ffn;
+    float bias[DIM] = { 0 }, *bq = bias, *bk = bias, *bv = bias, *bo = bias;
+    float *qn = norm, *kn = norm;
+    if (g_with & WITH_BIAS) { w.bq = &bq; w.bk = &bk; w.bv = &bv; w.bo = &bo; }
+    if (g_with & WITH_QK_NORM) { w.q35_attn_q_norm = &qn; w.q35_attn_k_norm = &kn; }
+    if (g_with & WITH_YARN) {
+        cfg.rope_theta = 1000000.0f;
+        cfg.rope_freq_scale = 0.25f;
+        cfg.rope_yarn_ext_factor = 1.0f;
+        cfg.rope_yarn_beta_fast = 32.0f;
+        cfg.rope_yarn_beta_slow = 1.0f;
+        cfg.rope_orig_ctx_len = 32768;
+    }
 
     const char *why = ov_graph_supported(&cfg, &w, NULL);
     *supported = why == NULL;
@@ -62,6 +82,7 @@ static int supported_implies_built(int t, int q, int *supported) {
     memset(&ir, 0, sizeof(ir));
     char err[160] = "";
     const int rc = ov_graph_build(&ir, &cfg, &w, 4, 0, gguf_dequant, err, sizeof(err));
+    g_nodes = ir.n_nodes;
     ovir_free(&ir);
     for (int i = 0; i < 7; i++) free(p[i]);
     if (why) return rc != 0;   /* refused up front: the build refuses too */
@@ -100,6 +121,65 @@ static void test_unread_types_refused(void) {
     TEST_ASSERT(supported_implies_built(WEIGHT_TYPE_Q2_0, GGUF_TYPE_F32, &supported),
                 "Q2_0: supported and build agree");
     TEST_ASSERT(!supported, "Q2_0 projections are refused");
+}
+
+/* Row 5-49: Qwen2's biases, Qwen3's QK-norm and YaRN RoPE are in the
+ * graph. Each is accepted and builds, and adds exactly its ops to the
+ * plain model's graph: per bias an Add and its Const (4 biases); per
+ * QK-norm (Q and K) a reshape to one row per head (Const, Reshape), the
+ * RMSNorm (Multiply, Const, ReduceMean, Const, Add, Sqrt, Divide, Const,
+ * Multiply) and the reshape back. YaRN changes only the host's RoPE tables,
+ * so its graph equals the plain one; the tables are math/rope.c's:
+ * ov_graph_rope() against apply_rope_ex() on one head. */
+static void test_qwen_features(void) {
+    int supported = 0, plain;
+    g_with = 0;
+    TEST_ASSERT(supported_implies_built(WEIGHT_TYPE_Q8_0, GGUF_TYPE_Q8_0, &supported) && supported,
+                "plain: builds");
+    plain = g_nodes;
+    const int with[3] = { WITH_BIAS, WITH_QK_NORM, WITH_YARN }, adds[3] = { 4 * 2, 2 * 13, 0 };
+    const char *name[3] = { "biases", "QK-norm", "YaRN" };
+    for (int i = 0; i < 3; i++) {
+        char msg[96];
+        g_with = with[i];
+        supported = 0;
+        snprintf(msg, sizeof(msg), "%s: accepted and built", name[i]);
+        TEST_ASSERT(supported_implies_built(WEIGHT_TYPE_Q8_0, GGUF_TYPE_Q8_0, &supported) &&
+                    supported, msg);
+        snprintf(msg, sizeof(msg), "%s: the graph has the plain one's nodes plus %d", name[i],
+                 adds[i]);
+        TEST_ASSERT(g_nodes == plain + adds[i], msg);
+    }
+    g_with = 0;
+    /* YaRN's tables against the CPU's rotation of one row of one head. */
+    Config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.dim = DIM; cfg.n_heads = HEADS; cfg.n_kv_heads = KV_HEADS;
+    cfg.rope_layout = ROPE_LAYOUT_NEOX; cfg.rope_theta = 1000000.0f;
+    cfg.rope_freq_scale = 0.25f; cfg.rope_yarn_ext_factor = 1.0f; cfg.rope_yarn_attn_factor = 0.9f;
+    cfg.rope_yarn_beta_fast = 32.0f; cfg.rope_yarn_beta_slow = 1.0f; cfg.rope_orig_ctx_len = 32768;
+    enum { HD = DIM / HEADS };
+    float freq[HD / 2], corr[2], cq[HEADS * HD], sq[HEADS * HD];
+    float ck[KV_HEADS * HD], sk[KV_HEADS * HD];
+    float q[HEADS * HD], k[KV_HEADS * HD], x[HD];
+    rope_precompute_freqs(freq, HD, cfg.rope_theta);
+    rope_yarn_corr(corr, HD, cfg.rope_theta, cfg.rope_orig_ctx_len, 32.0f, 1.0f);
+    int same = 1;
+    for (int pos = 0; pos < 100000; pos += 4999) {
+        for (int i = 0; i < HD; i++) x[i] = 0.25f + 0.01f * (float)i;
+        for (int h = 0; h < HEADS; h++) memcpy(q + h * HD, x, sizeof(x));
+        for (int h = 0; h < KV_HEADS; h++) memcpy(k + h * HD, x, sizeof(x));
+        apply_rope_ex(q, k, freq, HD, pos, HEADS, KV_HEADS, cfg.rope_freq_scale,
+                      cfg.rope_yarn_ext_factor, cfg.rope_yarn_attn_factor, corr, ROPE_LAYOUT_NEOX);
+        ov_graph_rope(&cfg, freq, 1, pos, 1, cq, sq, ck, sk);
+        /* The graph's rope(): x * cos + (x R) * sin, NEOX's R as rope_rot() makes it. */
+        for (int i = 0; i < HD && same; i++) {
+            float xr = i < HD / 2 ? -x[i + HD / 2] : x[i - HD / 2];
+            float y = x[i] * cq[i] + xr * sq[i];
+            same = fabsf(y - q[i]) <= 1e-6f * (1.0f + fabsf(q[i]));
+        }
+    }
+    TEST_ASSERT(same, "YaRN: the graph's RoPE tables rotate as math/rope.c does");
 }
 
 /* A file of `bytes` zeros at dir/name. */
@@ -160,6 +240,7 @@ static void test_cache_cap(void) {
 int main(void) {
     RUN_TEST(test_converted_types_build);
     RUN_TEST(test_unread_types_refused);
+    RUN_TEST(test_qwen_features);
     RUN_TEST(test_cache_cap);
     TEST_SUMMARY();
 }

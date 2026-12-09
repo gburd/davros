@@ -1,6 +1,8 @@
 #ifndef TN_ROPE_H
 #define TN_ROPE_H
 
+#include <math.h>
+
 /**
  * Precompute the RoPE frequency table: freq[i] = 1.0 / pow(theta, 2*i/head_dim).
  *
@@ -60,5 +62,36 @@ void apply_rope_ex(float *q, float *k, const float *freq,
 int rope_layout_for_arch(const char *arch);
 const char *rope_layout_name(int layout);
 int rope_layout_parse(const char *s); /* "norm" | "neox" -> layout, -1 otherwise */
+
+/* YaRN's blend bounds corr [low, high] for a head of width head_dim, as
+ * the CPU's attention computes them (attention.c's Step 3), from the
+ * Config's rope_theta, rope_orig_ctx_len and rope_yarn_beta_{fast,slow}.
+ * Header-only: the OpenVINO module links nothing of davros. */
+static inline void rope_yarn_corr(float corr[2], int head_dim, float theta, int orig_ctx,
+                                  float beta_fast, float beta_slow) {
+    const float pi = 3.14159265358979323846f, log_base = logf(theta), hd = (float)head_dim;
+    float start = floorf(hd * logf((float)orig_ctx / (beta_fast * 2.0f * pi)) / (2.0f * log_base));
+    float end = ceilf(hd * logf((float)orig_ctx / (beta_slow * 2.0f * pi)) / (2.0f * log_base));
+    corr[0] = start < 0.0f ? 0.0f : start > hd - 1.0f ? hd - 1.0f : start;
+    corr[1] = end < 0.0f ? 0.0f : end > hd - 1.0f ? hd - 1.0f : end;
+}
+
+/* Rotation angle i at pos and its amplitude *mscale, as rope.c's
+ * rope_angles (the same float operations in the same order, so the cos
+ * and sin of the result are rope.c's bits). */
+static inline float rope_yarn_angle(const float *freq, int i, int pos, float freq_scale,
+                                    float ext_factor, float attn_factor, const float corr[2],
+                                    float *mscale) {
+    float theta_extrap = (float)pos * freq[i];
+    float theta_interp = freq_scale * theta_extrap;
+    *mscale = attn_factor;
+    if (ext_factor == 0.0f) return theta_interp;
+    float span = corr[1] - corr[0] > 0.001f ? corr[1] - corr[0] : 0.001f;
+    float y = ((float)i - corr[0]) / span;
+    y = y < 0.0f ? 0.0f : y > 1.0f ? 1.0f : y;
+    float ramp = (1.0f - y) * ext_factor;
+    *mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
+    return theta_interp * (1.0f - ramp) + theta_extrap * ramp;
+}
 
 #endif /* TN_ROPE_H */

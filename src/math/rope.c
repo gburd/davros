@@ -16,15 +16,6 @@ void rope_precompute_freqs_ff(float *out, int head_dim, float theta,
     for (int i = 0; factors && i < half && i < n_factors; i++) out[i] /= factors[i];
 }
 
-/* YaRN ramp: 1 = extrapolate (use unscaled theta), 0 = interpolate (use scaled theta).
- * i0 is the raw dimension index; we use i0/2 as the half-index for comparison. */
-static float rope_yarn_ramp_r(float low, float high, int i0) {
-    float y = ((float)(i0 / 2) - low) / (high - low > 0.001f ? high - low : 0.001f);
-    if (y < 0.0f) y = 0.0f;
-    if (y > 1.0f) y = 1.0f;
-    return 1.0f - y;
-}
-
 /* cos and sin (amplitude-scaled) of rotation angles i0..i0+n-1 at pos,
  * into cs[2*j], cs[2*j+1] for angle i0+j. Every head of a token rotates by
  * the same angles, so they are computed once per token: the per-head
@@ -35,19 +26,9 @@ static void rope_angles(float *cs, const float *freq, int i0, int n, int pos,
                         float freq_scale, float ext_factor, float attn_factor,
                         const float corr[2]) {
     for (int j = 0; j < n; j++) {
-        int i = i0 + j;
-        float theta_extrap = (float)pos * freq[i];
-        float theta_interp = freq_scale * theta_extrap;
-
-        float theta;
-        float mscale = attn_factor;
-        if (ext_factor != 0.0f) {
-            float ramp = rope_yarn_ramp_r(corr[0], corr[1], 2 * i) * ext_factor;
-            theta  = theta_interp * (1.0f - ramp) + theta_extrap * ramp;
-            mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
-        } else {
-            theta = theta_interp;
-        }
+        float mscale;
+        float theta = rope_yarn_angle(freq, i0 + j, pos, freq_scale, ext_factor, attn_factor, corr,
+                                      &mscale);
         cs[2 * j]     = cosf(theta) * mscale;
         cs[2 * j + 1] = sinf(theta) * mscale;
     }
