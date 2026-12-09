@@ -3552,6 +3552,7 @@ static double probe_step(VkModel *m, int n, int cut) {
         m->ov_rows = keep;
     }
     if (rc != 0) return 0;
+#if !defined(_WIN32)   /* Windows: no sync_file export, the step waited in submit */
     if (fd >= 0) {
         struct pollfd pf = { fd, POLLIN, 0 };
         int r;
@@ -3560,6 +3561,7 @@ static double probe_step(VkModel *m, int n, int cut) {
         close(fd);
         if (r <= 0) return 0;
     }
+#endif
     double t = (vk_now_ns() - t0) * 1e-9;
     return vk_model_forward_end(m, NULL) == 0 ? t : 0;
 }
