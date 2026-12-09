@@ -691,7 +691,7 @@ static const struct { const char *name; PretokType type; int flags; } NAMES[] = 
     { "qwen2", PRETOK_QWEN2, 0 }, { "deepseek-r1-qwen", PRETOK_QWEN2, 0 }, { "kormo", PRETOK_QWEN2, 0 },
     { "f2llmv2", PRETOK_QWEN2, 0 }, { "megrez", PRETOK_QWEN2, 0 }, { "stablelm2", PRETOK_QWEN2, 0 },
     { "hunyuan", PRETOK_QWEN2, 0 }, { "solar-open", PRETOK_QWEN2, 0 }, { "grok-2", PRETOK_QWEN2, 0 },
-    { "qwen35", PRETOK_QWEN35, 0 },
+    { "qwen35", PRETOK_QWEN35, 0 }, { "qwen4", PRETOK_QWEN35, 0 },
     /* STARCODER, REFACT, COMMAND_R, SMOLLM, CODESHELL, EXAONE, MINERVA, MELLUM2 */
     { "smollm", PRETOK_SMOLLM, 0 }, { "starcoder", PRETOK_SMOLLM, 0 }, { "refact", PRETOK_SMOLLM, 0 },
     { "command-r", PRETOK_SMOLLM, 0 }, { "codeshell", PRETOK_SMOLLM, 0 }, { "exaone", PRETOK_SMOLLM, 0 },

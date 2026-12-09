@@ -456,7 +456,9 @@ int moe_ffn_forward_rows_partial(SpecBatchScratch *sb, int n_rows, const Transfo
     /* Step 2: RMSNorm per row, then the router for all rows in one matmul
      * (the same dot per (row, expert) as the one-row router), top-k per row. */
     int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    for (int k = 0; k < n_rows; k++)
+    /* Qwen4's hyper-connection mixer is the norm (qwen4.h). */
+    if (w->q4) memcpy(sb->xb, sb->x, nr * (size_t)dim * sizeof(float));
+    for (int k = 0; !w->q4 && k < n_rows; k++)
         transformer_norm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim,
                          w->rms_ffn_weight[layer], w->ffn_norm_b ? w->ffn_norm_b[layer] : NULL,
                          dim, cfg);
@@ -529,7 +531,8 @@ int moe_ffn_forward_rows_partial(SpecBatchScratch *sb, int n_rows, const Transfo
 
     /* Step 4: residual (Granite-MoE scales the block's output first). */
     if (cfg->residual_scale > 0.0f) tn_vec_scale(sb->xb2, cfg->residual_scale, n_rows * dim);
-    tn_vec_add(sb->x, sb->x, sb->xb2, n_rows * dim);
+    if (w->q4) memcpy(sb->x, sb->xb2, nr * (size_t)dim * sizeof(float));
+    else tn_vec_add(sb->x, sb->x, sb->xb2, n_rows * dim);
     return 0;
 }
 

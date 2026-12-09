@@ -254,6 +254,7 @@ void run_state_free(RunState *s) {
   tn_aligned_free(s->moe_xb_q8k.p);
   tn_aligned_free(s->g4_ple.p);
   tn_aligned_free(s->g3n_alt.p);
+  tn_aligned_free(s->q4_hist.p);
   /* k_rope_cache is allocated per-layer by mla_run_state_alloc(); free if present */
   if (s->k_rope_cache) {
     /* number of layers is unknown here; mla_run_state_alloc stores layers in cache[0..n-1].

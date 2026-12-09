@@ -1,0 +1,114 @@
+#ifndef TN_QWEN4_H
+#define TN_QWEN4_H
+/*
+ * qwen4.h: Qwen4 and Qwen3.8-Flash-Next (GGUF arch qwen4exp, 2026-12-09), as
+ * llama.cpp's src/models/qwen4exp.cpp (279ba5e94) builds the text model.
+ *
+ * The layers are Qwen3.5-MoE's: Gated DeltaNet with every fourth layer full
+ * gated attention, each followed by routed experts and a sigmoid-gated
+ * shared expert (qwen35_attention.c, moe_ffn.c). Three parts are new.
+ *
+ * Hyper-connections replace every layer norm. Each token keeps hc residual
+ * streams of dim floats (hc_count, 4), all equal to the embedding before
+ * layer 0. A mixer in front of the token mixer and another in front of the
+ * MoE read the streams: each stream is RMS-normed with its own gamma, the
+ * hc * dim vector goes through a low-rank pair (down to hc_low_rank, SiLU,
+ * up to hc * dim) whose sigmoid gates it element-wise, and the block input
+ * is the mean of the gated streams. The down projection carries hc more
+ * rows, the injection weights; after the block, stream s gains
+ * 2 sigmoid(inject_s) times the block's output. A last mixer, without an
+ * injection, takes the streams to the head's input: there is no output
+ * norm.
+ *
+ * The n-gram embedding (PLE, one layer) adds, before that layer's mixer,
+ * a value computed from 16 rows of a 10M x 16 row table, picked by hashing
+ * the token and its two predecessors (2- and 3-grams; an EOS or the start
+ * of the sequence cuts the window). The rows go through a key and a value
+ * projection; a per-stream gate from the key and the normed streams scales
+ * the value, and a depthwise causal conv (dilation ngram_size) of the
+ * normed gated value adds on top. The conv keeps a short per-sequence
+ * history, as the Gated DeltaNet's conv does.
+ *
+ * The attention indexer (QSA) picks, per query, the indexer.top_k /
+ * compress_ratio best blocks of compress_ratio cells plus the incomplete
+ * tail. While the visible cells fit that budget every complete block is
+ * picked, and the attention equals dense causal attention, so davros caps
+ * the context at indexer.top_k (2048) and runs the dense attention. The
+ * MTP block ships in a separate file and is not read.
+ */
+
+#include "core/config.h"
+#include "core/error.h"
+#include "core/moe_config.h"
+#include "core/platform.h"
+#include "core/run_state.h"
+#include "core/weights.h"
+#include "speculative/spec_scratch.h"
+#include "threading/thread_pool.h"
+
+#include <stdint.h>
+
+#define Q4_MAX_PLE_HEADS 32   /* (ngram_size - 1) * heads_per_ngram */
+#define Q4_MAX_NGRAM      8
+
+/* One hyper-connection mixer: the per-stream norm gammas [hc * dim] (F32,
+ * the converter's 1 + w), the down projection with the injection rows after
+ * it ([low_rank + hc][hc * dim]; the head mixer has low_rank rows only) and
+ * the up projection [hc * dim][low_rank]. */
+typedef struct {
+    const float *norm;
+    tn_i8 *down;
+    int down_type;
+    tn_i8 *up;
+    int up_type;
+} Qwen4Mixer;
+
+/* The model's hyper-connection and n-gram embedding tensors and constants
+ * (owned by TransformerWeights.q4; data belongs to the mmap or the loader's
+ * store). */
+typedef struct Qwen4Weights {
+    int hc, low_rank;              /* hyper_connection.count, .low_rank */
+    Qwen4Mixer *attn, *ffn;        /* [n_layers] */
+    Qwen4Mixer head;
+    /* The n-gram embedding: its layer (-1 when the file has none), the hash
+     * constants and the shared table (row_dim values a row, IQ4_NL or any
+     * type gguf_dequant decodes). */
+    int ple_layer;
+    int ngram, per_gram, n_heads, row_dim, conv_k, eos;
+    uint64_t mult[Q4_MAX_NGRAM];
+    uint64_t head_off[Q4_MAX_PLE_HEADS], head_vocab[Q4_MAX_PLE_HEADS];
+    const uint8_t *table;
+    int table_type;
+    size_t table_row_bytes;
+    uint64_t table_rows;
+    tn_i8 *key, *value;            /* [hc * dim][n_heads * row_dim], [dim][n_heads * row_dim] */
+    int key_type, value_type;
+    const float *norm_key, *norm_query, *norm_conv;   /* [hc * dim] */
+    float *conv;                   /* [hc * dim][conv_k], F32 */
+} Qwen4Weights;
+
+void qwen4_weights_free(Qwen4Weights *q);
+
+/* The n-gram embedding's table rows of token tok (n_heads of them) after
+ * the tokens prev[0] (the one before), prev[1], ...; -1 for none. */
+void qwen4_ngram_rows(uint64_t *rows, int tok, const int *prev, const Qwen4Weights *q);
+
+/* The rows' hidden states through layers [0, n_layers) and the head's
+ * mixer: sb->x [n][dim] holds the rows' embeddings on entry and the head's
+ * input on return (sb->xb and sb->xb2 are scratch). Row k is token
+ * tokens[k] of states[k] at pos_arr[k]; rows of one state come in position
+ * order. Each state keeps the n-gram embedding's predecessor tokens
+ * (RunState.q4_prev) and conv history (q4_hist, (conv_k - 1) * ngram rows
+ * of hc * dim), made on first use and cleared at position 0. An injected
+ * embedding (no token) is refused: the n-gram rows need the token. */
+TernaryError qwen4_forward_rows(const int *tokens, RunState *const *states, const int *pos_arr,
+                                int n, SpecBatchScratch *sb, const Config *cfg,
+                                const TransformerWeights *w, const MoEConfig *mc,
+                                ThreadPool *tp);
+
+/* qwen4_forward_rows for one token of s, its embedding in s->x on entry
+ * and the head's input there on return. */
+TernaryError qwen4_forward_one(RunState *s, int token, int pos, const Config *cfg,
+                               const TransformerWeights *w, const MoEConfig *mc, ThreadPool *tp);
+
+#endif /* TN_QWEN4_H */

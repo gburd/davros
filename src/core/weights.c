@@ -5,6 +5,7 @@
 #include "transformer/rwkv7.h"
 #include "transformer/gemma4.h"
 #include "transformer/gemma3n.h"
+#include "transformer/qwen4.h"
 #include "core/moe_config.h"
 #include "core/moe_weights.h"
 #include "transformer/moe_stream.h"
@@ -123,6 +124,8 @@ void weights_free_pointers(TransformerWeights *w) {
     w->ffn_dim = NULL;
     gemma3n_weights_free(w->g3n);
     w->g3n = NULL;
+    qwen4_weights_free(w->q4);
+    w->q4 = NULL;
     free(w->ffn_sparsity);
     w->ffn_sparsity = NULL;
     if (w->enc) { encoder_weights_free(w->enc); w->enc = NULL; }

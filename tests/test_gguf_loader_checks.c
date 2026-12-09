@@ -18,6 +18,7 @@
 #include "transformer/moe_ffn.h"
 #include "transformer/qwen3moe_attention.h"
 #include "transformer/qwen35_attention.h"
+#include "transformer/qwen4.h"
 #include "transformer/moe_router.h"
 #include "transformer/nemotron_h.h"
 #include "transformer/rwkv7.h"
@@ -2977,6 +2978,271 @@ static void q35_batched_at_the_cap(LoadedModel *M, const int *ids) {
     TEST_ASSERT(st[1].finish_reason == GEN_FINISH_LENGTH && st[1].completion_tokens == 120,
                 "batched: the other sequence beside it gets all its tokens");
 }
+
+/* Qwen4 (qwen4exp, transformer/qwen4.h): the qwen35moe fixture with a
+ * shared expert, its layer norms replaced by hyper-connections (4 streams,
+ * low rank 4) and an n-gram embedding at layer 1. Two models are checked.
+ *
+ * Degenerate: every hc up and inject weight 0 and every gamma the qwen35
+ * norm's, so each mixer reads sigmoid(0) = 1/2 of the RMS-normed stream and
+ * each block adds 2 sigmoid(0) = 1 times its output to every stream: the
+ * streams stay equal and the model is the qwen35moe file whose norms are
+ * halved (the head's too), with the n-gram value 0. The Gated DeltaNet's
+ * output projection is 0 in both (Qwen4 gates its norm with sigmoid(z),
+ * Qwen3.5 with SiLU(z)). Its logits must match that file's, one row at a
+ * time and in batched rows. With the gate projection 0 and the output
+ * projection back, the DeltaNet adds sigmoid(0) = 1/2 of its normed
+ * recurrence (SiLU(0) would add nothing), so the logits must move.
+ *
+ * Live: random hc weights and a live n-gram embedding. Rows and one row at
+ * a time must agree; a second sequence from position 0 must repeat the
+ * first (the predecessors and the conv history start empty); and the
+ * n-gram rows must be the hash llama.cpp's set_input computes (the values
+ * below are that formula's, worked in Python). */
+static void meta_arch_i32_array(GGUFHeader *h, const char *suffix, const int32_t *v, int n);
+enum { Q4HC = 4, Q4LR = 4, Q4NG = 3, Q4PG = 2, Q4NH = (Q4NG - 1) * Q4PG, Q4RD = 8, Q4PV = 7 };
+
+static void meta_arch_u64_array(GGUFHeader *h, const char *suffix, const uint64_t *v, int n) {
+    uint64_t *buf = (uint64_t *)malloc((size_t)n * sizeof(uint64_t));
+    memcpy(buf, v, (size_t)n * sizeof(uint64_t));
+    g_bufs[g_nbufs++] = buf;
+    GGUFMeta *m = &h->meta[h->n_meta++];
+    memset(m, 0, sizeof(*m));
+    snprintf(m->key, sizeof(m->key), "%s.%s", h->arch, suffix);
+    m->val_type = GGUF_VAL_ARRAY;
+    m->val.array.elem_type = GGUF_VAL_UINT64;
+    m->val.array.count = (uint64_t)n;
+    m->val.array.data = buf;
+}
+
+/* Fills tensor `name` of h with v times its fixture pattern, or with c
+ * when v is 0. */
+static void q4_fill(GGUFHeader *h, const char *name, float v, float c) {
+    GGUFTensor *t = find_mut(h, name);
+    float *d = (float *)t->data;
+    for (size_t k = 0; k < t->size_bytes / sizeof(float); k++)
+        d[k] = v != 0.0f ? v * q35_value(name, 0, k) : c;
+}
+
+/* A mixer's tensors: norm [hc * QD] (the qwen35 gamma `g` per stream; the
+ * degenerate mixer's sigmoid(0) halves it), down [hc * QD][low_rank + inject * hc], up [low_rank][hc * QD]. */
+static void q4_mixer_tensors(GGUFHeader *h, const char *prefix, const float *g, int inject,
+                             int live) {
+    char n[96];
+    snprintf(n, sizeof(n), "%s_norm.weight", prefix);
+    tensor_f32(h, n, Q4HC * QD, 0);
+    float *d = (float *)find_mut(h, n)->data;
+    for (int s = 0; s < Q4HC; s++)
+        for (int k = 0; k < QD; k++)
+            d[s * QD + k] = live ? 1.0f + q35_value(n, s, (size_t)k) : g[k];
+    snprintf(n, sizeof(n), inject ? "%s_down_inject.weight" : "%s_down.weight", prefix);
+    tensor_f32(h, n, Q4HC * QD, Q4LR + (inject ? Q4HC : 0));
+    q4_fill(h, n, 8.0f, 0.0f);
+    if (!live && inject) {   /* the inject rows 0 */
+        float *dd = (float *)find_mut(h, n)->data;
+        memset(dd + (size_t)Q4LR * Q4HC * QD, 0, (size_t)Q4HC * Q4HC * QD * sizeof(float));
+    }
+    snprintf(n, sizeof(n), "%s_up.weight", prefix);
+    tensor_f32(h, n, Q4LR, Q4HC * QD);
+    q4_fill(h, n, live ? 20.0f : 0.0f, 0.0f);
+}
+
+/* The Gated DeltaNet layers' output (ssm_out) or gate (attn_gate)
+ * projections set to 0. */
+static void q4_zero_ssm(GGUFHeader *h, const char *what) {
+    char n[96];
+    for (int l = 0; l < QL; l++) {
+        snprintf(n, sizeof(n), "blk.%d.%s.weight", l, what);
+        if (find_mut(h, n)) q4_fill(h, n, 0.0f, 0.0f);
+    }
+}
+
+/* live 0: the degenerate model (ssm_out 0); 1: live; 2: degenerate with
+ * attn_gate 0 in place of ssm_out. */
+static GGUFHeader *build_qwen4(int live) {
+    GGUFHeader *h = build_qwen35moe_nt(1, QT);
+    q4_zero_ssm(h, live == 2 ? "attn_gate" : live ? "none" : "ssm_out");
+    if (live == 2) live = 0;
+    snprintf(h->arch, sizeof(h->arch), "qwen4exp");
+    for (uint64_t i = 0; i < h->n_meta; i++)
+        if (strncmp(h->meta[i].key, "qwen35moe.", 10) == 0) {
+            char k[GGUF_MAX_KEY_LEN];
+            snprintf(k, sizeof(k), "qwen4exp.%s", h->meta[i].key + 10);
+            snprintf(h->meta[i].key, sizeof(h->meta[i].key), "%s", k);
+        }
+    meta_arch_u32(h, "hyper_connection.count", Q4HC);
+    meta_arch_u32(h, "hyper_connection.low_rank", Q4LR);
+    meta_arch_u32(h, "attention.indexer.top_k", 8);
+    const int32_t ple_layer = 1;
+    meta_arch_i32_array(h, "ple.layers", &ple_layer, 1);
+    meta_arch_u32(h, "ple.ngram_size", Q4NG);
+    meta_arch_u32(h, "ple.heads_per_ngram", Q4PG);
+    meta_arch_u32(h, "ple.conv_kernel", 4);
+    meta_arch_u32(h, "ple.eos_token_id", 5);
+    meta_arch_u32(h, "embedding_length_per_layer_input", Q4RD);
+    const uint64_t mult[Q4NG] = { 23703573157769ull, 20109073645365ull, 8052911324071ull };
+    const uint64_t voc[Q4NH] = { 7, 5, 3, 2 }, off[Q4NH] = { 0, 7, 12, 15 };
+    meta_arch_u64_array(h, "ple.layer_multipliers", mult, Q4NG);
+    meta_arch_u64_array(h, "ple.head_offsets", off, Q4NH);
+    meta_arch_u64_array(h, "ple.head_vocab_sizes", voc, Q4NH);
+    /* The layer norms become the mixers' gammas: the norm tensors are
+     * renamed out of the way so the file has none. */
+    char n[96], p[64];
+    for (int l = 0; l < QL; l++) {
+        static const char *const nm[2] = { "attn_norm", "post_attention_norm" };
+        static const char *const mx[2] = { "hc_attn", "hc_ffn" };
+        for (int i = 0; i < 2; i++) {
+            snprintf(n, sizeof(n), "blk.%d.%s.weight", l, nm[i]);
+            GGUFTensor *t = find_mut(h, n);
+            snprintf(p, sizeof(p), "blk.%d.%s", l, mx[i]);
+            q4_mixer_tensors(h, p, (const float *)t->data, 1, live);
+            snprintf(t->name, sizeof(t->name), "unused.%d.%d", l, i);
+        }
+    }
+    GGUFTensor *on = find_mut(h, "output_norm.weight");
+    q4_mixer_tensors(h, "output_hc", (const float *)on->data, 0, live);
+    snprintf(on->name, sizeof(on->name), "unused.output_norm");
+    tensor_f32(h, "per_layer_token_embd.weight", Q4RD, 17 + Q4PV);
+    q4_fill(h, "per_layer_token_embd.weight", 20.0f, 0.0f);
+    tensor_f32(h, "blk.1.ple_key.weight", Q4NH * Q4RD, Q4HC * QD);
+    q4_fill(h, "blk.1.ple_key.weight", 20.0f, 0.0f);
+    tensor_f32(h, "blk.1.ple_value.weight", Q4NH * Q4RD, QD);
+    q4_fill(h, "blk.1.ple_value.weight", live ? 20.0f : 0.0f, 0.0f);
+    static const char *const pn[3] = { "key", "query", "conv" };
+    for (int i = 0; i < 3; i++) {
+        snprintf(n, sizeof(n), "blk.1.ple_norm_%s.weight", pn[i]);
+        tensor_f32(h, n, Q4HC * QD, 0);
+        q4_fill(h, n, 0.0f, 1.0f);
+    }
+    tensor_f32(h, "blk.1.ple_conv1d.weight", 4, Q4HC * QD);
+    q4_fill(h, "blk.1.ple_conv1d.weight", 20.0f, 0.0f);
+    return h;
+}
+
+/* Logits after each of tokens[0..n) one at a time (rows 0) or as one
+ * batched call (rows 1, every row's logits), positions 0..n-1, twice from
+ * position 0 when twice. 0 when it did not run. */
+static int q4_logits(Loaded *L, const int *tokens, int n, int rows, int twice, float *out) {
+    RunState s;
+    SpecBatchScratch sb;
+    memset(&sb, 0, sizeof(sb));
+    int ok = 0;
+    L->cfg.seq_len = 8;
+    if (run_state_alloc_ex(&s, &L->cfg, 8, true) == TN_OK &&
+        q35_run_state_alloc(&s, &L->cfg, &L->mc, 8) == TN_OK &&
+        spec_batch_scratch_alloc(&sb, &L->cfg, n) == TN_OK) {
+        ok = 1;
+        for (int pass = 0; pass <= twice && ok; pass++) {
+            sw_init(&s.sw, 8, 0);
+            if (rows) {
+                int pos[8];
+                RunState *st[8];
+                for (int k = 0; k < n; k++) { pos[k] = k; st[k] = &s; }
+                ok = transformer_forward_multi_ex(tokens, pos, st, n, NULL, &L->cfg, &L->w, &sb,
+                                                  &L->mc, NULL, out) == TN_OK;
+                continue;
+            }
+            for (int k = 0; k < n && ok; k++) {
+                const float *lg = transformer_forward(tokens[k], k, &L->cfg, &L->w, &s, &L->mc,
+                                                      NULL);
+                ok = lg != NULL;
+                if (ok) memcpy(out + (size_t)k * V, lg, V * sizeof(float));
+            }
+        }
+        q35_run_state_free(&s, &L->cfg, &L->mc);
+    }
+    spec_batch_scratch_free(&sb);
+    run_state_free(&s);
+    return ok;
+}
+
+static float q4_max_diff(const float *a, const float *b, int n, float *mx) {
+    float d = 0.0f;
+    for (int i = 0; i < n; i++) {
+        d = fmaxf(d, fabsf(a[i] - b[i]));
+        *mx = fmaxf(*mx, fabsf(b[i]));
+    }
+    return d;
+}
+
+static void test_qwen4_hyper_connections_and_ngrams(void) {
+    const int toks[3] = { 1, 2, 3 };
+    float ref[3 * V], one[3 * V], rows[3 * V];
+    char msg[200];
+
+    /* The reference: qwen35moe (shared) with its norms halved. */
+    GGUFHeader *hr = build_qwen35moe_nt(1, QT);
+    q4_zero_ssm(hr, "ssm_out");
+    for (uint64_t i = 0; i < hr->n_tensors; i++) {
+        GGUFTensor *t = &hr->tensors[i];
+        if (!strstr(t->name, "attn_norm.weight") && !strstr(t->name, "post_attention_norm") &&
+            strcmp(t->name, "output_norm.weight") != 0)
+            continue;
+        for (size_t k = 0; k < t->size_bytes / sizeof(float); k++) ((float *)t->data)[k] *= 0.5f;
+    }
+    Loaded Lr;
+    const int ref_ok = load(hr, &Lr) == TN_OK && q4_logits(&Lr, toks, 3, 0, 0, ref);
+    unload(&Lr, hr);
+    TEST_ASSERT(ref_ok, "the qwen35moe reference with halved norms runs");
+
+    float degen[3 * V];
+    for (int live = 0; live < 3; live++) {
+        GGUFHeader *h = build_qwen4(live);
+        Loaded L;
+        TernaryError le = load(h, &L);
+        snprintf(msg, sizeof(msg), "qwen4exp (%s) loads: hc, the n-gram embedding at layer 1, a "
+                 "context capped at the indexer budget (%d), unused: the 9 renamed norms only",
+                 live == 1 ? "live" : "degenerate", L.cfg.seq_len);
+        TEST_ASSERT(le == TN_OK && L.w.q4 && L.w.q4->ple_layer == 1 && L.cfg.seq_len == 8 &&
+                        !L.w.rms_final_weight && weights_gguf_last_unused_count() == 2 * QL + 1,
+                    msg);
+        if (le != TN_OK) { unload(&L, h); continue; }
+        const int ok1 = q4_logits(&L, toks, 3, 0, 0, one);
+        const int okr = q4_logits(&L, toks, 3, 1, 0, rows);
+        float mx = 0.0f;
+        if (live == 2) {
+            const float dg = ok1 ? q4_max_diff(one, degen, 3 * V, &mx) : 0.0f;
+            snprintf(msg, sizeof(msg), "the DeltaNet's sigmoid(0) gate passes half its normed "
+                     "recurrence: the logits move by %.3g of %.3g", (double)dg, (double)mx);
+            TEST_ASSERT(dg > 1e-3f * mx, msg);
+        } else if (!live) {
+            memcpy(degen, one, sizeof(degen));
+            const float d1 = ok1 ? q4_max_diff(one, ref, 3 * V, &mx) : INFINITY;
+            const float dr = okr ? q4_max_diff(rows + 2 * V, ref + 2 * V, V, &mx) : INFINITY;
+            snprintf(msg, sizeof(msg), "degenerate qwen4exp = qwen35moe with halved norms: one "
+                     "row %.3g, rows %.3g of %.3g", (double)d1, (double)dr, (double)mx);
+            TEST_ASSERT(mx > 0.0f && d1 <= 1e-5f * mx && dr <= 1e-5f * mx, msg);
+        } else {
+            const float dr = ok1 && okr ? q4_max_diff(rows, one, 3 * V, &mx) : INFINITY;
+            const float dref = ok1 ? q4_max_diff(one, ref, 3 * V, &mx) : 0.0f;
+            snprintf(msg, sizeof(msg), "live qwen4exp: rows = one row at a time (%.3g of %.3g), "
+                     "and differs from the reference (%.3g)", (double)dr, (double)mx,
+                     (double)dref);
+            TEST_ASSERT(mx > 0.0f && dr <= 1e-5f * mx && dref > 1e-2f * mx, msg);
+            /* Token 3 after 2, 1; token 1 at the start (EOS in both slots);
+             * token 2 after EOS (5) then 1: the EOS cuts the 3-gram. */
+            static const int prev[3][2] = { { 2, 1 }, { -1, -1 }, { 5, 1 } };
+            static const int tok[3] = { 3, 1, 2 };
+            static const uint64_t want[3][Q4NH] = { { 5, 8, 14, 15 }, { 5, 8, 12, 16 },
+                                                    { 5, 8, 13, 15 } };
+            int hash_ok = 1;
+            for (int c = 0; c < 3; c++) {
+                uint64_t got[Q4NH];
+                qwen4_ngram_rows(got, tok[c], prev[c], L.w.q4);
+                hash_ok &= memcmp(got, want[c], sizeof(got)) == 0;
+            }
+            TEST_ASSERT(hash_ok, "the n-gram rows are llama.cpp's hash (2- and 3-grams, EOS and "
+                                 "the sequence start cut the window)");
+            float again[3 * V];
+            const int ok2 = q4_logits(&L, toks, 3, 0, 1, again);
+            TEST_ASSERT(ok2 && memcmp(again, one, sizeof(one)) == 0,
+                        "a second sequence from position 0 repeats the first (n-gram state "
+                        "cleared)");
+        }
+        unload(&L, h);
+    }
+}
+
 
 /* Qwen3.5's attention KV has a fixed ceiling (q35_run_state_alloc; the test
  * hook DAVROS_TEST_Q35_KV_BYTES sets it to 300 positions of this shape),
@@ -8140,6 +8406,7 @@ int main(void) {
     RUN_TEST(test_qwen35_any_type_and_state_reset);
     RUN_TEST(test_qwen35moe_matches_dense);
     RUN_TEST(test_qwen3next_matches_qwen35moe);
+    RUN_TEST(test_qwen4_hyper_connections_and_ngrams);
     RUN_TEST(test_split_gguf);
     RUN_TEST(test_qwen35_context_is_the_state);
     RUN_TEST(test_q8_0_projections_zero_copy);

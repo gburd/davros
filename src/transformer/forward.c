@@ -12,6 +12,7 @@
 #include "memory/thread_buf.h"
 #include "transformer/gemma4.h"
 #include "transformer/gemma3n.h"
+#include "transformer/qwen4.h"
 #include "distributed/dist_plan.h"
 #include "core/moe_config.h"
 #include "core/debug.h"
@@ -183,7 +184,11 @@ float *transformer_forward(int token, int pos, const Config *cfg,
     /* RWKV-7: its own stack and recurrent state (rwkv7.h), as Nemotron-H. */
     if (w->rwkv7 && (!s->rwkv7 || rwkv7_forward(s->x, pos, w->rwkv7, s->rwkv7, tp) != TN_OK))
       return s->logits;
-    for (int l = 0; !w->nemo && !w->rwkv7 && l < cfg->n_layers; l++) {
+    /* Qwen4: the hyper-connection streams around every layer (qwen4.h); an
+     * injected embedding has no token for the n-gram rows. */
+    if (w->q4 && (token < 0 || qwen4_forward_one(s, token, pos, cfg, w, mc, tp) != TN_OK))
+      return NULL;
+    for (int l = 0; !w->nemo && !w->rwkv7 && !w->q4 && l < cfg->n_layers; l++) {
       /* Phase 28: a contiguous range assigned to a remote worker runs there. */
       RemoteNode *rn = dist ? dist_plan_node_starting_at(dist, l) : NULL;
       if (rn) {
@@ -628,6 +633,14 @@ TernaryError transformer_forward_layers(const int *tokens, const float *x_in,
     if (err != TN_OK) return err;
     l1 = l0;
   }
+  /* Qwen4: the streams live within one call and the n-gram rows need the
+   * tokens, so it runs every layer or none (the head alone). */
+  if (w->q4 && l1 > l0) {
+    if (!tokens || l0 != 0 || l1 != cfg->n_layers) return TN_ERR_UNSUPPORTED;
+    TernaryError err = qwen4_forward_rows(tokens, states, pos_arr, n_tokens, sb, cfg, w, mc, tp);
+    if (err != TN_OK) return err;
+    l1 = l0;
+  }
   /* Gemma 4: the rows' per-layer embeddings come from their tokens and
    * embeddings, so a call from a later layer (x_in) cannot rebuild them. A
    * call with no layers (the head alone) needs none. */
@@ -711,8 +724,9 @@ TernaryError transformer_layer_forward(RunState *s, const TransformerWeights *w,
     mamba_block_forward(s->x, s->xb, s->xb2, s->mamba, w->mamba, cfg, mc, layer, pos, tp);
     return TN_OK;
   }
-  /* Gemma 4's per-layer embeddings need the token (dist_plan refuses it). */
-  if (cfg->ple_dim > 0) return TN_ERR_UNSUPPORTED;
+  /* Gemma 4's per-layer embeddings need the token (dist_plan refuses it);
+   * Qwen4's streams span every layer. */
+  if (cfg->ple_dim > 0 || w->q4) return TN_ERR_UNSUPPORTED;
   attention_forward(s, w, cfg, mc, layer, pos, tp);
   TernaryError e = ffn_forward(s, w, cfg, mc, layer, tp);
   if (e == TN_OK && w->g4) e = gemma4_layer_tail(s->x, NULL, 1, layer, cfg, w->g4, tp);

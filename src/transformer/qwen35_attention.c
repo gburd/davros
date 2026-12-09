@@ -354,11 +354,14 @@ static void q35_delta_head(float *S, const float *conv_out, int hv, int kh, int 
 }
 
 /* Step 7, one v-head: gated RMSNorm, norm(out_h) * silu(z_h). */
+/* Qwen4 gates with sigmoid(z) (llama.cpp qwen4exp.cpp build_norm_gated). */
 static void q35_gated_norm_head(float *out_h, const float *z_h, const float *norm, int state_sz,
-                                float eps) {
+                                float eps, int sigmoid_gate) {
     tn_rmsnorm(out_h, out_h, norm, state_sz, eps);
-    for (int d = 0; d < state_sz; d++)
-        out_h[d] *= z_h[d] / (1.0f + expf(-z_h[d])); /* SiLU(z) */
+    for (int d = 0; d < state_sz; d++) {
+        const float g = 1.0f / (1.0f + expf(-z_h[d]));
+        out_h[d] *= sigmoid_gate ? g : z_h[d] * g; /* SiLU(z) */
+    }
 }
 
 static void q35_linear_attn_forward(RunState *s, const TransformerWeights *w,
@@ -438,7 +441,7 @@ static void q35_linear_attn_forward(RunState *s, const TransformerWeights *w,
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     for (int hv = 0; hv < n_v_heads; hv++)
         q35_gated_norm_head(core_out + (size_t)hv * state_sz, z + (size_t)hv * state_sz,
-                            w->q35_ssm_norm[layer], state_sz, eps);
+                            w->q35_ssm_norm[layer], state_sz, eps, 0);
 
     /* Step 8: output projection + residual (gated norm above included) */
     tn_dense_matmul_dispatch(s->xb, core_out, w->q35_ssm_out[layer], w->q35_ssm_type[4][layer],
@@ -458,6 +461,27 @@ static void q35_linear_attn_forward(RunState *s, const TransformerWeights *w,
  * row through the helpers the one-row path calls, so a row gets the one-row
  * bits wherever the batched projection kernel gives them (Q8_0, Q4_K, Q6_K,
  * F32). Rows of one state come in position order. */
+
+/* A block's input rows in sb->xb: RMS-normed from sb->x, or as given under
+ * Qwen4's hyper-connections (their mixer is the norm). */
+static void q35_block_in(SpecBatchScratch *sb, const TransformerWeights *w, const Config *cfg,
+                         int layer, int n) {
+    const int dim = cfg->dim;
+    if (w->q4) {
+        memcpy(sb->xb, sb->x, (size_t)n * dim * sizeof(float));
+        return;
+    }
+    for (int k = 0; k < n; k++)
+        tn_rmsnorm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim, w->rms_att_weight[layer], dim,
+                   cfg->rms_norm_eps);
+}
+
+/* The block's output in sb->xb2 added to the residual sb->x, or under Qwen4
+ * returned in sb->x (the streams combine it). */
+static void q35_block_out(SpecBatchScratch *sb, const TransformerWeights *w, int dim, int n) {
+    if (w->q4) memcpy(sb->x, sb->xb2, (size_t)n * dim * sizeof(float));
+    else tn_vec_add(sb->x, sb->x, sb->xb2, n * dim);
+}
 
 /* [rows][...] scratch of one rows call, grown on the dispatching thread. */
 static TN_THREAD_LOCAL TnThreadBuf s_q35_rows_buf;
@@ -542,9 +566,7 @@ static void q35_full_rows(RunState *const *states, const int *pos_arr, SpecBatch
     float *out_all = v_all + (size_t)n * kv_width;
 
     /* Step 1: RMSNorm per row; step 2: the projections over all rows. */
-    for (int k = 0; k < n; k++)
-        tn_rmsnorm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim, w->rms_att_weight[layer], dim,
-                   cfg->rms_norm_eps);
+    q35_block_in(sb, w, cfg, layer, n);
     tn_dense_matmul_dispatch_batch(q_all, sb->xb, w->wq[layer], w->wq_type[layer], dim, q_width, n,
                                    tp);
     tn_dense_matmul_dispatch_batch(k_all, sb->xb, w->wk[layer], w->wk_type[layer], dim, kv_width, n,
@@ -580,7 +602,7 @@ static void q35_full_rows(RunState *const *states, const int *pos_arr, SpecBatch
     /* Step 7: the output projection over all rows, and the residual. */
     tn_dense_matmul_dispatch_batch(sb->xb2, out_all, w->wo[layer], w->wo_type[layer], out_width,
                                    dim, n, tp);
-    tn_vec_add(sb->x, sb->x, sb->xb2, n * dim);
+    q35_block_out(sb, w, dim, n);
 }
 
 static void q35_linear_rows(RunState *const *states, const int *pos_arr, SpecBatchScratch *sb,
@@ -602,9 +624,7 @@ static void q35_linear_rows(RunState *const *states, const int *pos_arr, SpecBat
         if (pos_arr[k] == 0) q35_linear_reset(states[k], mc, layer);
 
     /* Steps 1-2: RMSNorm per row, the projections over all rows. */
-    for (int k = 0; k < n; k++)
-        tn_rmsnorm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim, w->rms_att_weight[layer], dim,
-                   eps);
+    q35_block_in(sb, w, cfg, layer, n);
     tn_dense_matmul_dispatch_batch(qkv_all, sb->xb, w->q35_ssm_qkv[layer],
                                    w->q35_ssm_type[0][layer], dim, conv_dim, n, tp);
     tn_dense_matmul_dispatch_batch(z_all, sb->xb, w->q35_ssm_gate[layer], w->q35_ssm_type[1][layer],
@@ -637,11 +657,12 @@ static void q35_linear_rows(RunState *const *states, const int *pos_arr, SpecBat
     for (int k = 0; k < n; k++)
         for (int hv = 0; hv < n_v_heads; hv++) {
             const size_t o = (size_t)k * value_dim + (size_t)hv * state_sz;
-            q35_gated_norm_head(core_all + o, z_all + o, w->q35_ssm_norm[layer], state_sz, eps);
+            q35_gated_norm_head(core_all + o, z_all + o, w->q35_ssm_norm[layer], state_sz, eps,
+                                w->q4 != NULL);
         }
     tn_dense_matmul_dispatch_batch(sb->xb2, core_all, w->q35_ssm_out[layer],
                                    w->q35_ssm_type[4][layer], value_dim, dim, n, tp);
-    tn_vec_add(sb->x, sb->x, sb->xb2, n * dim);
+    q35_block_out(sb, w, dim, n);
 }
 
 TernaryError qwen35_attention_forward_rows(RunState *const *states, const int *pos_arr,

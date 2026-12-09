@@ -377,6 +377,11 @@ typedef struct {
      * here, freed by weights_free_pointers(). Its per-layer embeddings are
      * g4's. */
     struct Gemma3nWeights *g3n;
+    /* Qwen4 (qwen4exp): hyper-connections and the n-gram embedding
+     * (transformer/qwen4.h), NULL otherwise; freed by weights_free_pointers().
+     * When set, the Qwen3.5 attention and MoE blocks take their input as
+     * given (no pre-norm) and return their output in x (no residual). */
+    struct Qwen4Weights *q4;
     /* The gaussian top-k activation sparsity's multiplier per layer
      * ([n_layers]; Gemma 3n's activation_sparsity_scale): the FFN gate
      * keeps max(0, g - (mean + k * std)) before its activation where k is

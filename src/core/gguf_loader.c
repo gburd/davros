@@ -21,6 +21,7 @@
 #include "core/unpack.h"
 #include "transformer/qwen3moe_attention.h"
 #include "transformer/qwen35_attention.h"
+#include "transformer/qwen4.h"
 #include "transformer/encoder.h"
 #include "quant/rht.h"
 #include "quant/trellis.h"
@@ -553,6 +554,7 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
  * model table (llama: SmolLM2, Falcon3-1.58bit I2_S). */
 static const char *const k_supported_archs[] = {
     "llama", "llama4", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen35", "qwen35moe", "qwen3next",
+    "qwen4exp",
     "deepseek2", "mamba", "mamba2", "granitehybrid", "falcon-h1", "jamba", "lfm2", "zamba2",
     "rwkv6", "rwkv7",
     "nemotron_h_moe", "gemma", "gemma2", "gemma3", "gemma3n", "gemma4", "phi2", "phi3", "phimoe",
@@ -727,6 +729,7 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
         strcmp(arch, "phimoe") != 0 && strcmp(arch, "minimax-m2") != 0 &&
         strcmp(arch, "qwen2moe") != 0 && strcmp(arch, "jamba") != 0 &&
         strcmp(arch, "qwen35moe") != 0 && strcmp(arch, "qwen3next") != 0 &&
+        strcmp(arch, "qwen4exp") != 0 &&
         strcmp(arch, "gemma4") != 0) {
         char k[128];
         snprintf(k, sizeof(k), "%s.expert_count", arch);
@@ -734,7 +737,7 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
             gguf_find_tensor(hdr, "blk.0.ffn_up_exps.weight"))
             return arch_refuse(arch, "mixture-of-experts layers are only supported for llama "
                                      "(Mixtral), llama4, olmoe, granitemoe, phimoe, "
-                                     "minimax-m2, qwen2moe, qwen35moe, qwen3next, deepseek2, "
+                                     "minimax-m2, qwen2moe, qwen35moe, qwen3next, qwen4exp, deepseek2, "
                                      "qwen3moe, gemma4 and nemotron_h_moe");
     }
     /* DeepSeek: the split layout of current conversions (key_length_mla,
@@ -1207,7 +1210,7 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
      * stay unused. MiniMax-M2 (use_mtp) is read the same way. */
     if (strcmp(arch, "deepseek2") == 0 || strcmp(arch, "qwen35") == 0 ||
         strcmp(arch, "qwen35moe") == 0 || strcmp(arch, "qwen3next") == 0 ||
-        strcmp(arch, "minimax-m2") == 0) {
+        strcmp(arch, "qwen4exp") == 0 || strcmp(arch, "minimax-m2") == 0) {
         char nk[128];
         snprintf(nk, sizeof(nk), "%s.nextn_predict_layers", arch);
         const int nextn = (int)gguf_meta_u32(hdr, nk, 0);
@@ -1255,7 +1258,8 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
     }
     /* Qwen3.5-MoE writes no feed_forward_length: the FFN buffers take the
      * wider of an expert and the shared expert. */
-    if (strcmp(arch, "qwen35moe") == 0 || strcmp(arch, "qwen3next") == 0) {
+    if (strcmp(arch, "qwen35moe") == 0 || strcmp(arch, "qwen3next") == 0 ||
+        strcmp(arch, "qwen4exp") == 0) {
         char ek[128], sk[128];
         snprintf(ek, sizeof(ek), "%s.expert_feed_forward_length", arch);
         snprintf(sk, sizeof(sk), "%s.expert_shared_feed_forward_length", arch);
@@ -1307,6 +1311,20 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         return TN_ERR_INVALID_CONFIG;
     }
     cfg->seq_len    = (int)gguf_meta_u32(hdr, ctx_key,     4096);
+    /* Qwen4's sparse attention equals dense attention while every complete
+     * block fits the indexer's budget, so the context stops there
+     * (transformer/qwen4.h). */
+    if (strcmp(arch, "qwen4exp") == 0) {
+        char ik[128];
+        snprintf(ik, sizeof(ik), "%s.attention.indexer.top_k", arch);
+        const int budget = (int)gguf_meta_u32(hdr, ik, 0);
+        if (budget > 0 && budget < cfg->seq_len) {
+            fprintf(stderr, "[gguf_loader] qwen4exp: context capped at %d tokens (the sparse "
+                            "attention's indexer is not implemented; below its budget "
+                            "attention is dense)\n", budget);
+            cfg->seq_len = budget;
+        }
+    }
     cfg->vocab_size = (int)gguf_meta_u32(hdr, vocab_key,   0);
 
     /* Vocab size fallback: read from token_embd.weight tensor (dims[1] = rows) */
@@ -1734,7 +1752,8 @@ static TernaryError moe_shape_check(const GGUFHeader *hdr, const MoEConfig *mc) 
     /* The FFN buffers' width (config_from_gguf): Qwen2-MoE's is the wider
      * of feed_forward_length and the shared expert's; Qwen3.5-MoE has no
      * feed_forward_length, so an expert's and the shared expert's. */
-    const int q35m = strcmp(hdr->arch, "qwen35moe") == 0 || strcmp(hdr->arch, "qwen3next") == 0;
+    const int q35m = strcmp(hdr->arch, "qwen35moe") == 0 || strcmp(hdr->arch, "qwen3next") == 0 ||
+                     strcmp(hdr->arch, "qwen4exp") == 0;
     const uint64_t shff = strcmp(hdr->arch, "qwen2moe") == 0 || q35m
                         ? MV("expert_shared_feed_forward_length", 0) : 0;
     const uint64_t eff = q35m ? MV("expert_feed_forward_length", 0) : 0;
@@ -2082,7 +2101,7 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
     }
 
     if (strcmp(hdr->arch, "qwen35") == 0 || strcmp(hdr->arch, "qwen35moe") == 0 ||
-        strcmp(hdr->arch, "qwen3next") == 0) {
+        strcmp(hdr->arch, "qwen3next") == 0 || strcmp(hdr->arch, "qwen4exp") == 0) {
         /* Qwen3.5/3.6 hybrid Gated-DeltaNet + Gated-Attention.
          * Not MoE (is_moe/has_mla stay 0) — a distinct 3rd attention family,
          * gated purely by has_linear_attn. Key names verified against
@@ -3216,6 +3235,167 @@ static int q3next_ba(const GGUFHeader *hdr, GGUFWeightStore *store, int l, int n
     return *err == TN_OK ? 0 : -1;
 }
 
+/* ── Qwen4 (qwen4exp) ─────────────────────────────────────────────────────
+ * The hyper-connection mixers and the n-gram embedding around Qwen3.5-MoE's
+ * layers (transformer/qwen4.h), as llama.cpp qwen4exp.cpp's
+ * load_arch_hparams and load_arch_tensors read them. */
+
+/* One mixer's tensors: <prefix>_norm [hc * dim], <prefix>_down (with the
+ * injection rows when inject) and <prefix>_up. */
+static TernaryError q4_mixer(Qwen4Mixer *m, const GGUFHeader *hdr, GGUFWeightStore *store,
+                             const char *prefix, int inject, int hc, int lr, int dim) {
+    char nb[128];
+    const int wide = hc * dim;
+    snprintf(nb, sizeof(nb), "%s_norm.weight", prefix);
+    m->norm = norm_to_f32(hdr, nb, (size_t)wide, store);
+    if (!m->norm) return TN_ERR_INVALID_WEIGHTS;
+    snprintf(nb, sizeof(nb), inject ? "%s_down_inject.weight" : "%s_down.weight", prefix);
+    if (inject && !gguf_find_tensor(hdr, nb)) {
+        fprintf(stderr, "[gguf_loader] qwen4exp: '%s' is missing (separate hc down and inject "
+                        "tensors are not supported)\n", nb);
+        return TN_ERR_UNSUPPORTED;
+    }
+    TernaryError e = q35_proj(hdr, store, nb, lr + (inject ? hc : 0), wide, &m->down, &m->down_type);
+    if (e != TN_OK) return e;
+    snprintf(nb, sizeof(nb), "%s_up.weight", prefix);
+    return q35_proj(hdr, store, nb, wide, lr, &m->up, &m->up_type);
+}
+
+/* A u64 array key of exactly n values (the PLE hash constants). */
+static int q4_u64_array(const GGUFHeader *hdr, const char *key, uint64_t *out, int n) {
+    GGUFValType et;
+    const void *p = gguf_meta_array_data(hdr, key, &et);
+    if (!p || et != GGUF_VAL_UINT64 || gguf_meta_array_count(hdr, key) != (uint64_t)n) {
+        fprintf(stderr, "[gguf_loader] qwen4exp: '%s' must hold %d uint64 values\n", key, n);
+        return -1;
+    }
+    memcpy(out, p, (size_t)n * sizeof(uint64_t));
+    return 0;
+}
+
+/* The n-gram embedding's constants and tensors (q->ple_layer stays -1 when
+ * the file has no ple.layers). */
+static TernaryError q4_ple(Qwen4Weights *q, const Config *cfg, const MoEConfig *mc,
+                           const GGUFHeader *hdr, GGUFWeightStore *store) {
+    char k[128], nb[128];
+#define MK(suffix) (snprintf(k, sizeof(k), "%s." suffix, hdr->arch), k)
+    q->ple_layer = -1;
+    const uint64_t n_ple = gguf_meta_array_count(hdr, MK("ple.layers"));
+    if (n_ple == 0) return TN_OK;
+    GGUFValType et;
+    const void *lp = gguf_meta_array_data(hdr, k, &et);
+    if (n_ple != 1 || !lp || (et != GGUF_VAL_INT32 && et != GGUF_VAL_UINT32)) {
+        fprintf(stderr, "[gguf_loader] qwen4exp: ple.layers lists %llu layers; only one n-gram "
+                        "embedding layer is supported\n", (unsigned long long)n_ple);
+        return TN_ERR_UNSUPPORTED;
+    }
+    const int layer = *(const int32_t *)lp;
+    q->ngram    = (int)gguf_meta_u32(hdr, MK("ple.ngram_size"), 0);
+    q->per_gram = (int)gguf_meta_u32(hdr, MK("ple.heads_per_ngram"), 0);
+    q->conv_k   = (int)gguf_meta_u32(hdr, MK("ple.conv_kernel"), 0);
+    q->eos      = (int)gguf_meta_u32(hdr, MK("ple.eos_token_id"), 0);
+    q->row_dim  = (int)gguf_meta_u32(hdr, MK("embedding_length_per_layer_input"), 0);
+    q->n_heads  = (q->ngram - 1) * q->per_gram;
+    if (layer < 0 || layer >= cfg->n_layers || q35_layer_is_full_attn(mc, layer) ||
+        q->ngram < 2 || q->ngram > Q4_MAX_NGRAM || q->per_gram <= 0 || q->conv_k < 2 ||
+        q->n_heads > Q4_MAX_PLE_HEADS || q->row_dim <= 0) {
+        fprintf(stderr, "[gguf_loader] qwen4exp: invalid n-gram embedding metadata (layer %d, "
+                        "ngram %d, heads %d, conv %d, row %d)\n", layer, q->ngram, q->n_heads,
+                q->conv_k, q->row_dim);
+        return TN_ERR_INVALID_CONFIG;
+    }
+    if (q4_u64_array(hdr, MK("ple.layer_multipliers"), q->mult, q->ngram) != 0 ||
+        q4_u64_array(hdr, MK("ple.head_offsets"), q->head_off, q->n_heads) != 0 ||
+        q4_u64_array(hdr, MK("ple.head_vocab_sizes"), q->head_vocab, q->n_heads) != 0)
+        return TN_ERR_INVALID_CONFIG;
+#undef MK
+    /* The table: [row_dim, rows], rows covering every head's range, in a
+     * type gguf_dequant decodes a row of. An FP8 table's scale is not read. */
+    if (gguf_find_tensor(hdr, "per_layer_token_embd.scale")) {
+        fprintf(stderr, "[gguf_loader] qwen4exp: a scaled (FP8) n-gram table is not supported\n");
+        return TN_ERR_UNSUPPORTED;
+    }
+    const GGUFTensor *t = gguf_find_tensor(hdr, "per_layer_token_embd.weight");
+    const size_t rb = t ? quant_bytes_for_elems(t->type, (size_t)q->row_dim) : 0;
+    if (!t || t->n_dims != 2 || t->dims[0] != (uint64_t)q->row_dim || rb == 0 ||
+        t->size_bytes / rb < t->dims[1]) {
+        fprintf(stderr, "[gguf_loader] qwen4exp: per_layer_token_embd.weight is missing or not "
+                        "[%d, rows] in a supported type\n", q->row_dim);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    for (int h = 0; h < q->n_heads; h++)
+        if (q->head_vocab[h] == 0 || q->head_off[h] + q->head_vocab[h] > t->dims[1]) {
+            fprintf(stderr, "[gguf_loader] qwen4exp: n-gram head %d's rows pass the table's "
+                            "%llu\n", h, (unsigned long long)t->dims[1]);
+            return TN_ERR_INVALID_WEIGHTS;
+        }
+    float probe[256];
+    if (q->row_dim > 256 || gguf_dequant(probe, t->data, (int)t->type, (size_t)q->row_dim) != 0) {
+        fprintf(stderr, "[gguf_loader] qwen4exp: the n-gram table's type %s has no row decoder\n",
+                gguf_type_name(t->type));
+        return TN_ERR_UNSUPPORTED;
+    }
+    q->table = (const uint8_t *)t->data;
+    q->table_type = (int)t->type;
+    q->table_row_bytes = rb;
+    q->table_rows = t->dims[1];
+
+    /* The layer's key, value, norms and conv. */
+    const int dim = cfg->dim, wide = q->hc * dim, emb_w = q->n_heads * q->row_dim;
+    TernaryError e;
+    snprintf(nb, sizeof(nb), "blk.%d.ple_key.weight", layer);
+    if ((e = q35_proj(hdr, store, nb, wide, emb_w, &q->key, &q->key_type)) != TN_OK) return e;
+    snprintf(nb, sizeof(nb), "blk.%d.ple_value.weight", layer);
+    if ((e = q35_proj(hdr, store, nb, dim, emb_w, &q->value, &q->value_type)) != TN_OK) return e;
+    const float **norms[3] = { &q->norm_key, &q->norm_query, &q->norm_conv };
+    static const char *const nn[3] = { "key", "query", "conv" };
+    for (int i = 0; i < 3; i++) {
+        snprintf(nb, sizeof(nb), "blk.%d.ple_norm_%s.weight", layer, nn[i]);
+        *norms[i] = norm_to_f32(hdr, nb, (size_t)wide, store);
+        if (!*norms[i]) return TN_ERR_INVALID_WEIGHTS;
+    }
+    snprintf(nb, sizeof(nb), "blk.%d.ple_conv1d.weight", layer);
+    q->conv = norm_to_f32(hdr, nb, (size_t)wide * (size_t)q->conv_k, store);
+    if (!q->conv) return TN_ERR_INVALID_WEIGHTS;
+    q->ple_layer = layer;
+    return TN_OK;
+}
+
+/* w->q4: the hc constants, every layer's two mixers, the head's mixer and
+ * the n-gram embedding. */
+static TernaryError weights_from_gguf_qwen4(TransformerWeights *w, const Config *cfg,
+                                            const MoEConfig *mc, const GGUFHeader *hdr,
+                                            GGUFWeightStore *store) {
+    char k[128], nb[128];
+    snprintf(k, sizeof(k), "%s.hyper_connection.count", hdr->arch);
+    const int hc = (int)gguf_meta_u32(hdr, k, 0);
+    snprintf(k, sizeof(k), "%s.hyper_connection.low_rank", hdr->arch);
+    const int lr = (int)gguf_meta_u32(hdr, k, 0);
+    if (hc < 2 || hc > 16 || lr <= 0) {
+        fprintf(stderr, "[gguf_loader] qwen4exp: hyper_connection.count %d (2..16) or .low_rank "
+                        "%d is invalid\n", hc, lr);
+        return TN_ERR_INVALID_CONFIG;
+    }
+    Qwen4Weights *q = (Qwen4Weights *)calloc(1, sizeof(*q));
+    if (!q) return TN_ERR_OOM;
+    w->q4 = q;   /* freed by weights_free_pointers() from here on */
+    q->hc = hc;
+    q->low_rank = lr;
+    q->attn = (Qwen4Mixer *)calloc((size_t)cfg->n_layers, sizeof(*q->attn));
+    q->ffn = (Qwen4Mixer *)calloc((size_t)cfg->n_layers, sizeof(*q->ffn));
+    if (!q->attn || !q->ffn) return TN_ERR_OOM;
+    for (int l = 0; l < cfg->n_layers; l++) {
+        TernaryError e;
+        snprintf(nb, sizeof(nb), "blk.%d.hc_attn", l);
+        if ((e = q4_mixer(&q->attn[l], hdr, store, nb, 1, hc, lr, cfg->dim)) != TN_OK) return e;
+        snprintf(nb, sizeof(nb), "blk.%d.hc_ffn", l);
+        if ((e = q4_mixer(&q->ffn[l], hdr, store, nb, 1, hc, lr, cfg->dim)) != TN_OK) return e;
+    }
+    TernaryError e = q4_mixer(&q->head, hdr, store, "output_hc", 0, hc, lr, cfg->dim);
+    if (e != TN_OK) return e;
+    return q4_ple(q, cfg, mc, hdr, store);
+}
+
 #define Q35_PROJ(field, types, tname, d_rows, n_inner) do {                \
     snprintf(name_buf, sizeof(name_buf), "blk.%d." tname, l);             \
     TernaryError _e = q35_proj(hdr, store, name_buf, (d_rows), (n_inner), \
@@ -3298,9 +3478,17 @@ static TernaryError weights_from_gguf_qwen35(
             return TN_ERR_OOM;
     }
 
+    /* Qwen4: hyper-connection mixers in place of the layer norms. */
+    const int q4 = strcmp(hdr->arch, "qwen4exp") == 0;
+    if (q4) {
+        TernaryError qe = weights_from_gguf_qwen4(w, cfg, mc, hdr, store);
+        if (qe != TN_OK) return qe;
+    }
     for (int l = 0; l < nl; l++) {
-        Q35_LOAD_NORM(w->rms_att_weight, "attn_norm.weight", dim);
-        Q35_LOAD_NORM(w->rms_ffn_weight, "post_attention_norm.weight", dim);
+        if (!q4) {
+            Q35_LOAD_NORM(w->rms_att_weight, "attn_norm.weight", dim);
+            Q35_LOAD_NORM(w->rms_ffn_weight, "post_attention_norm.weight", dim);
+        }
 
         if (mc->is_moe) {
             /* Qwen3.5-MoE: the router and routed experts, and the shared
@@ -3368,8 +3556,8 @@ static TernaryError weights_from_gguf_qwen35(
         }
     }
 
-    w->rms_final_weight = norm_to_f32(hdr, "output_norm.weight", (size_t)dim, store);
-    if (!w->rms_final_weight) return TN_ERR_INVALID_WEIGHTS;
+    w->rms_final_weight = q4 ? NULL : norm_to_f32(hdr, "output_norm.weight", (size_t)dim, store);
+    if (!q4 && !w->rms_final_weight) return TN_ERR_INVALID_WEIGHTS;
 
     /* Token embedding and head: the Bonsai models' PrismML Q2_0 pair stays
      * zero-copy; any other file decodes the embedding to F32 for the lookup
@@ -4975,7 +5163,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
      * (see weights_from_gguf_qwen35 / forward.c's q35_is_q2_0_model branch),
      * not the BF16 table weights_build_classifier_quant() expects. */
     if (strcmp(hdr->arch, "qwen35") == 0 || strcmp(hdr->arch, "qwen35moe") == 0 ||
-        strcmp(hdr->arch, "qwen3next") == 0) {
+        strcmp(hdr->arch, "qwen3next") == 0 || strcmp(hdr->arch, "qwen4exp") == 0) {
         MoEConfig mc;
         TernaryError e = moe_config_from_gguf(&mc, hdr);
         if (e != TN_OK) return e;

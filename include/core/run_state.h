@@ -186,6 +186,8 @@ typedef struct {
   RunStateBuf moe_xb_q8k;    /* xb as Q8K blocks */
   RunStateBuf g4_ple;        /* Gemma 4: this token's per-layer embeddings (gemma4.h) */
   RunStateBuf g3n_alt;       /* Gemma 3n: the rows' AltUp streams past the first (gemma3n.h) */
+  RunStateBuf q4_hist;       /* Qwen4: the n-gram embedding's conv history (qwen4.h) */
+  int q4_prev[8];            /* Qwen4: the tokens before, newest first, -1 before the start */
 } RunState;
 
 /* Row index of (layer, kv_head, physical position pos) in s's generic KV

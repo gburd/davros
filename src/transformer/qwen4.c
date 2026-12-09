@@ -1,0 +1,273 @@
+/*
+ * qwen4.c: Qwen4's hyper-connections and n-gram embedding around the
+ * Qwen3.5-MoE blocks (see include/transformer/qwen4.h), as llama.cpp's
+ * qwen4exp.cpp (279ba5e94) build_hc_mix, build_hc_combine, build_ple and
+ * llm_graph_input_qwen4exp_ple::set_input compute them.
+ */
+#include "transformer/qwen4.h"
+
+#include "core/gguf_quant.h"
+#include "math/simd_dispatch.h"
+#include "memory/thread_buf.h"
+#include "transformer/dense_matmul_dispatch.h"
+#include "transformer/moe_ffn.h"
+#include "transformer/qwen35_attention.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+void qwen4_weights_free(Qwen4Weights *q) {
+    if (!q) return;
+    free(q->attn);
+    free(q->ffn);
+    free(q);
+}
+
+/* State s's conv history of the n-gram embedding, made (and cleared, with
+ * no predecessors) on first use, or cleared when pos is 0 (a new sequence).
+ * NULL when out of memory. */
+static float *ple_state(RunState *s, int pos, size_t hist_floats) {
+    const size_t bytes = hist_floats * sizeof(float);
+    const int fresh = s->q4_hist.cap < bytes;
+    float *hist = (float *)run_state_scratch(&s->q4_hist, bytes);
+    if (hist && (fresh || pos == 0)) {
+        memset(hist, 0, bytes);
+        for (int j = 0; j < Q4_MAX_NGRAM; j++) s->q4_prev[j] = -1;
+    }
+    return hist;
+}
+
+static float sigmoidf(float v) { return 1.0f / (1.0f + expf(-v)); }
+
+/* Each of the hc streams of row x [hc * dim] RMS-normed, times its gamma
+ * (llama.cpp's grouped ggml_rms_norm then the [n_embd, hc] multiply). */
+static void hc_norm(float *out, const float *x, const float *gamma, int hc, int dim, float eps) {
+    for (int s = 0; s < hc; s++)
+        tn_rmsnorm(out + (size_t)s * dim, x + (size_t)s * dim, gamma + (size_t)s * dim, dim, eps);
+}
+
+/* The scratch of one rows call: xn [n][hc * dim], lo [n][low_rank + hc],
+ * gate [n][hc * dim], and the n-gram embedding's rows. */
+static TN_THREAD_LOCAL TnThreadBuf s_q4_buf;
+
+typedef struct {
+    float *xn, *lo, *gate;
+} MixBufs;
+
+/* One mixer over n rows of res [n][hc * dim]: out [n][dim] the block's
+ * input, inject [n][hc] (when the mixer has injection rows) the scatter
+ * logits. llama.cpp build_hc_mix: [lo | inject] = down(xn) / hc,
+ * gate = up(silu(lo)), out = mean_s(xn_s * sigmoid(gate_s)). */
+static void hc_mix(float *out, float *inject, const float *res, int n, const Qwen4Mixer *m,
+                   int has_inject, const Qwen4Weights *q, const Config *cfg, MixBufs *b,
+                   ThreadPool *tp) {
+    const int dim = cfg->dim, hc = q->hc, wide = hc * dim, lr = q->low_rank;
+    const int n_down = lr + (has_inject ? hc : 0);
+    for (int k = 0; k < n; k++)
+        hc_norm(b->xn + (size_t)k * wide, res + (size_t)k * wide, m->norm, hc, dim,
+                cfg->rms_norm_eps);
+    tn_dense_matmul_dispatch_batch(b->lo, b->xn, m->down, m->down_type, wide, n_down, n, tp);
+    for (int k = 0; k < n; k++) {
+        float *lo = b->lo + (size_t)k * n_down;
+        for (int i = 0; i < n_down; i++) lo[i] *= 1.0f / (float)hc;
+        if (has_inject) memcpy(inject + (size_t)k * hc, lo + lr, (size_t)hc * sizeof(float));
+    }
+    /* SiLU in place on the low-rank part; the up projection reads lr of
+     * every n_down values, so pack the rows first when there is an injection. */
+    for (int k = 0; k < n; k++) {
+        float *dst = b->lo + (size_t)k * lr;
+        if (has_inject) memmove(dst, b->lo + (size_t)k * n_down, (size_t)lr * sizeof(float));
+        for (int i = 0; i < lr; i++) dst[i] = dst[i] * sigmoidf(dst[i]);
+    }
+    tn_dense_matmul_dispatch_batch(b->gate, b->lo, m->up, m->up_type, lr, wide, n, tp);
+    for (int k = 0; k < n; k++) {
+        const float *xn = b->xn + (size_t)k * wide, *g = b->gate + (size_t)k * wide;
+        float *o = out + (size_t)k * dim;
+        for (int d = 0; d < dim; d++) {
+            float acc = 0.0f;
+            for (int s = 0; s < hc; s++) {
+                const size_t i = (size_t)s * dim + (size_t)d;
+                acc += xn[i] * sigmoidf(g[i]);
+            }
+            o[d] = acc * (1.0f / (float)hc);
+        }
+    }
+}
+
+/* res_s += 2 sigmoid(inject_s) * block_out for every stream (llama.cpp
+ * build_hc_combine with the identity comb). */
+static void hc_combine(float *res, const float *block_out, const float *inject, int n, int hc,
+                       int dim) {
+    for (int k = 0; k < n; k++) {
+        const float *b = block_out + (size_t)k * dim;
+        for (int s = 0; s < hc; s++) {
+            const float wgt = 2.0f * sigmoidf(inject[(size_t)k * hc + s]);
+            float *r = res + ((size_t)k * hc + s) * dim;
+            for (int d = 0; d < dim; d++) r[d] += wgt * b[d];
+        }
+    }
+}
+
+/* ctx[0] is the token, ctx[j] the token j back, cut to EOS at the first EOS
+ * or missing predecessor (llama.cpp set_input). */
+void qwen4_ngram_rows(uint64_t *rows, int tok, const int *prev, const Qwen4Weights *q) {
+    int64_t ctx[Q4_MAX_NGRAM];
+    ctx[0] = tok;
+    int cut = 0;
+    for (int j = 1; j < q->ngram; j++) {
+        const int t = cut ? -1 : prev[j - 1];
+        cut = cut || t < 0 || t == q->eos;
+        ctx[j] = cut ? q->eos : t;
+    }
+    for (int n = 2; n <= q->ngram; n++) {
+        uint64_t mixed = (uint64_t)ctx[0] * q->mult[0];
+        for (int j = 1; j < n; j++) mixed ^= (uint64_t)ctx[j] * q->mult[j];
+        const int base = (n - 2) * q->per_gram;
+        for (int g = 0; g < q->per_gram; g++) {
+            const int h = base + g;
+            rows[h] = mixed % q->head_vocab[h] + q->head_off[h];
+        }
+    }
+}
+
+/* The n-gram embedding at its layer, on n rows of res. The rows of one
+ * state come in position order, so each reads its predecessors and conv
+ * history from that state and leaves them for the next. */
+static TernaryError ple_apply(float *res, const int *tokens, RunState *const *states,
+                              const int *pos_arr, int n, const Qwen4Weights *q,
+                              const Config *cfg, float *buf, ThreadPool *tp) {
+    const int dim = cfg->dim, hc = q->hc, wide = hc * dim, nh = q->n_heads;
+    const int emb_w = nh * q->row_dim;
+    const float eps = cfg->rms_norm_eps;
+    float *emb = buf, *key = emb + (size_t)n * emb_w, *val = key + (size_t)n * wide;
+    float *qn = val + (size_t)n * dim, *gv = qn + (size_t)wide, *cn = gv + (size_t)wide;
+
+    const int hist_rows = (q->conv_k - 1) * q->ngram;
+
+    /* Step 1: the table rows of every row's n-gram hash, decoded. */
+    for (int k = 0; k < n; k++) {
+        RunState *st = states[k];
+        if (!ple_state(st, pos_arr[k], (size_t)hist_rows * (size_t)wide)) return TN_ERR_OOM;
+        uint64_t rows[Q4_MAX_PLE_HEADS];
+        qwen4_ngram_rows(rows, tokens[k], st->q4_prev, q);
+        for (int h = 0; h < nh; h++) {
+            if (rows[h] >= q->table_rows) return TN_ERR_INVALID_WEIGHTS;
+            const uint8_t *src = q->table + rows[h] * q->table_row_bytes;
+            if (gguf_dequant(emb + (size_t)k * emb_w + (size_t)h * q->row_dim, src, q->table_type,
+                             (size_t)q->row_dim) != 0)
+                return TN_ERR_UNSUPPORTED;
+        }
+        for (int j = Q4_MAX_NGRAM - 1; j > 0; j--) st->q4_prev[j] = st->q4_prev[j - 1];
+        st->q4_prev[0] = tokens[k];
+    }
+
+    /* Step 2: key and value over all rows. */
+    tn_dense_matmul_dispatch_batch(key, emb, q->key, q->key_type, emb_w, wide, n, tp);
+    tn_dense_matmul_dispatch_batch(val, emb, q->value, q->value_type, emb_w, dim, n, tp);
+
+    /* Step 3, per row: the gate of each stream from the normed key and
+     * streams, the gated value, then the dilated conv over the normed gated
+     * value with this state's history, SiLU; the streams gain both. */
+    const float inv_sqrt = 1.0f / sqrtf((float)dim);
+    const int dil = q->ngram, kern = q->conv_k;
+    for (int k = 0; k < n; k++) {
+        float *hist = (float *)states[k]->q4_hist.p;
+        float *r = res + (size_t)k * wide, *kk = key + (size_t)k * wide;
+        const float *v = val + (size_t)k * dim;
+        hc_norm(kk, kk, q->norm_key, hc, dim, eps);
+        hc_norm(qn, r, q->norm_query, hc, dim, eps);
+        for (int s = 0; s < hc; s++) {
+            float dot = 0.0f;
+            for (int d = 0; d < dim; d++) dot += kk[(size_t)s * dim + d] * qn[(size_t)s * dim + d];
+            dot *= inv_sqrt;
+            const float mag = sqrtf(fmaxf(fabsf(dot), 1e-6f));
+            const float g = sigmoidf(dot > 0.0f ? mag : (dot < 0.0f ? -mag : 0.0f));
+            for (int d = 0; d < dim; d++) gv[(size_t)s * dim + d] = v[d] * g;
+        }
+        hc_norm(cn, gv, q->norm_conv, hc, dim, eps);
+        /* out[c] = sum_j w[c][j] * x[c][t - (kern - 1 - j) * dil]; history
+         * row hist_rows - m is m positions back. */
+        for (int c = 0; c < wide; c++) {
+            const float *wc = q->conv + (size_t)c * kern;
+            float acc = wc[kern - 1] * cn[c];
+            for (int j = 0; j < kern - 1; j++) {
+                const int back = (kern - 1 - j) * dil;
+                acc += wc[j] * hist[(size_t)(hist_rows - back) * wide + c];
+            }
+            r[c] += gv[c] + acc * sigmoidf(acc);
+        }
+        memmove(hist, hist + wide, (size_t)(hist_rows - 1) * wide * sizeof(float));
+        memcpy(hist + (size_t)(hist_rows - 1) * wide, cn, (size_t)wide * sizeof(float));
+    }
+    return TN_OK;
+}
+
+TernaryError qwen4_forward_rows(const int *tokens, RunState *const *states, const int *pos_arr,
+                                int n, SpecBatchScratch *sb, const Config *cfg,
+                                const TransformerWeights *w, const MoEConfig *mc,
+                                ThreadPool *tp) {
+    const Qwen4Weights *q = w ? w->q4 : NULL;
+    if (!q || !tokens || !states || !pos_arr || n <= 0 || !sb || n > sb->n_tokens)
+        return TN_ERR_INVALID_ARGS;
+    for (int k = 0; k < n; k++)
+        if (tokens[k] < 0 || tokens[k] >= cfg->vocab_size) return TN_ERR_INVALID_ARGS;
+    const int dim = cfg->dim, hc = q->hc, wide = hc * dim, lr = q->low_rank;
+    const int emb_w = q->n_heads * q->row_dim;
+
+    /* Step 1: scratch: the streams [n][hc * dim], the mixers' buffers and
+     * the n-gram embedding's. */
+    const size_t nr = (size_t)n;
+    size_t f_res = nr * wide, f_xn = nr * wide, f_lo = nr * (size_t)(lr + hc), f_gate = nr * wide;
+    size_t f_inj = nr * (size_t)hc;
+    size_t f_ple = q->ple_layer >= 0 ? nr * ((size_t)emb_w + wide + dim) + 3 * (size_t)wide : 0;
+    float *buf = (float *)tn_thread_buf(&s_q4_buf, (f_res + f_xn + f_lo + f_gate + f_inj + f_ple) *
+                                                       sizeof(float));
+    if (!buf) return TN_ERR_OOM;
+    float *res = buf, *inject = res + f_res;
+    MixBufs mb = { inject + f_inj, inject + f_inj + f_xn, inject + f_inj + f_xn + f_lo };
+    float *ple_buf = mb.gate + f_gate;
+
+    /* Step 2: hc copies of each row's embedding. */
+    for (int k = 0; k < n; k++)
+        for (int s = 0; s < hc; s++)
+            memcpy(res + (size_t)k * wide + (size_t)s * dim, sb->x + (size_t)k * dim,
+                   (size_t)dim * sizeof(float));
+
+    /* Step 3: the layers. The attention and MoE blocks read their input
+     * in sb->x and, under w->q4, leave their output there without a norm
+     * or a residual. */
+    for (int l = 0; l < cfg->n_layers; l++) {
+        if (sb->abort && atomic_load(sb->abort)) return TN_ERR_INVALID_ARGS;
+        if (l == q->ple_layer) {
+            TernaryError e = ple_apply(res, tokens, states, pos_arr, n, q, cfg, ple_buf, tp);
+            if (e != TN_OK) return e;
+        }
+        hc_mix(sb->x, inject, res, n, &q->attn[l], 1, q, cfg, &mb, tp);
+        TernaryError e = qwen35_attention_forward_rows(states, pos_arr, sb, w, cfg, mc, l, n, tp);
+        if (e != TN_OK) return e;
+        hc_combine(res, sb->x, inject, n, hc, dim);
+        hc_mix(sb->x, inject, res, n, &q->ffn[l], 1, q, cfg, &mb, tp);
+        if (moe_ffn_forward_rows(sb, n, w, cfg, mc, l, tp) != 0) return TN_ERR_UNSUPPORTED;
+        hc_combine(res, sb->x, inject, n, hc, dim);
+    }
+
+    /* Step 4: the head's mixer is the output norm. */
+    hc_mix(sb->x, NULL, res, n, &q->head, 0, q, cfg, &mb, tp);
+    return TN_OK;
+}
+
+TernaryError qwen4_forward_one(RunState *s, int token, int pos, const Config *cfg,
+                               const TransformerWeights *w, const MoEConfig *mc, ThreadPool *tp) {
+    SpecBatchScratch one;
+    memset(&one, 0, sizeof(one));
+    one.n_tokens = 1;
+    one.dim = cfg->dim;
+    one.x = s->x;
+    one.xb = s->xb;
+    one.xb2 = s->xb2;
+    RunState *st[1] = { s };
+    const int p[1] = { pos };
+    const int t[1] = { token };
+    return qwen4_forward_rows(t, st, p, 1, &one, cfg, w, mc, tp);
+}

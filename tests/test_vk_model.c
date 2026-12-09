@@ -58,6 +58,7 @@
 #include "transformer/dense_matmul_dispatch.h"
 #include "transformer/gemma4.h"
 #include "transformer/gemma3n.h"
+#include "transformer/qwen4.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1088,6 +1089,7 @@ static tn_i8 *sr_ws[SR_L], *sr_none_w[SR_L];
 static int sr_types[SR_L], sr_etypes[SR_L], sr_ffn_dim[SR_L];
 static Gemma4Weights sr_g4;
 static Gemma3nWeights sr_g3n;
+static Qwen4Weights sr_q4;
 static float sr_sparsity[SR_L];
 static void sr_model(Config *c, TransformerWeights *w, MoEConfig *mc, TransformerWeights *wm,
                      MoEConfig *moe) {
@@ -1179,6 +1181,7 @@ static void supported_refusals(void) {
         "AltUp streams (Gemma 3n)", "AltUp and LAuReL weights (Gemma 3n)",
         "the FFN's activation sparsity (Gemma 3n)",
         "sliding layers' own RoPE base (Gemma 3)",
+        "hyper-connections (Qwen4)",
     };
     for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
         if (what[i][0] == '-') continue;   /* runs on the GPU now (taken above) */
@@ -1235,6 +1238,7 @@ static void supported_refusals(void) {
         case 50: w.g3n = &sr_g3n; break;
         case 51: w.ffn_sparsity = sr_sparsity; break;
         case 52: w.rope_freq_swa = sr_bias; break;
+        case 53: w.q4 = &sr_q4; break;
         default: break;
         }
         char msg[160];

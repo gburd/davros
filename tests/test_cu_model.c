@@ -112,6 +112,7 @@
 #include "transformer/forward.h"
 #include "transformer/gemma4.h"
 #include "transformer/gemma3n.h"
+#include "transformer/qwen4.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1954,6 +1955,7 @@ static tn_i8 *sr_ws[SR_L], *sr_none_w[SR_L];
 static int sr_types[SR_L], sr_ffn_dim[SR_L];
 static Gemma4Weights sr_g4;
 static Gemma3nWeights sr_g3n;
+static Qwen4Weights sr_q4;
 static float sr_sparsity[SR_L];
 static void supported_refusals(void) {
     static float sr_w[SR_DIM * SR_DIM];
@@ -2012,6 +2014,7 @@ static void supported_refusals(void) {
         "AltUp streams (Gemma 3n)", "AltUp and LAuReL weights (Gemma 3n)",
         "the FFN's activation sparsity (Gemma 3n)",
         "sliding layers' own RoPE base (Gemma 3)", "an attention soft-cap",
+        "hyper-connections (Qwen4)",
     };
     for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
         Config c = c0;
@@ -2047,6 +2050,7 @@ static void supported_refusals(void) {
         case 26: w.ffn_sparsity = sr_sparsity; break;
         case 27: w.rope_freq_swa = sr_bias; break;
         case 28: c.attn_softcap = 50.0f; break;
+        case 29: w.q4 = &sr_q4; break;
         default: break;
         }
         why = cu_model_supported(&c, &w, &m);

@@ -4,6 +4,42 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: Qwen4 and Qwen3.8-Flash-Next on the CPU (wip/w9-qwen4)
+
+- What: `qwen4exp` loads on the Qwen3.5-MoE loader (weights_from_gguf_qwen35 calls
+  weights_from_gguf_qwen4 for the hc mixers and the n-gram embedding, TransformerWeights.q4) and
+  runs through transformer/qwen4.c (qwen4_forward_rows, one row through qwen4_forward_one): four
+  residual streams per token, a mixer before each block and the head (grouped RMS norm, low-rank
+  SiLU gate, mean; the down projection's injection rows weight each stream's share), and at layer
+  1 the n-gram embedding (llama.cpp's hash of the token and its two predecessors, 16 IQ4_NL rows
+  decoded with gguf_dequant, key/value, a per-stream gate, a dilated causal conv with a history in
+  RunState.q4_hist). Under w->q4 the Qwen3.5 attention and MoE rows paths take their input
+  unnormed and return their output (q35_block_in/out, moe_ffn_forward_rows_partial), and the
+  DeltaNet's norm gate is sigmoid(z). The context is capped at attention.indexer.top_k (2048),
+  where QSA's block selection keeps every block and the attention is dense; the indexer is not
+  implemented. Refused by name: several PLE layers, an FP8 (scaled) n-gram table, separate hc down
+  and inject tensors, injected embeddings, --remote-layers, Vulkan and CUDA. The qwen4 pretokenizer
+  is Qwen3.5's.
+- Why: owner requirement (w9 brief qwen4): Qwen4-35B-A3B (2026-12-03) and Qwen3.8-Flash-Next.
+- Verified: real ggml-org Q4_K_M on a c7i.8xlarge against llama.cpp 279ba5e94, wikitext-2 40x512,
+  no BOS, every arm scored against llama.cpp's F32-KV no-repack base (PPL 6.5120): davros PPL
+  6.5499, KL 0.0287, same top 93.66%. llama.cpp's own configs: default 6.5512 / 0.0269, repack
+  with F32 KV 6.5413 / 0.0263, -ub 128 6.5434 / 0.0268, F16 KV and FA 6.5355 / 0.0238 (the same
+  config twice: KL 0). davros's KL sits 0.0018 above the highest (paired bootstrap over chunks,
+  95% CI excludes 0) because llama.cpp's CPU BF16 dot rounds the activations to BF16 and davros
+  keeps them F32 (Qwen4's BF16 tensors: the FFN and head mixers, ssm_beta_alpha, ple_conv1d).
+  Rounding them the same way in a probe build gives 0.0268, PPL 6.5438, inside every arm but
+  F16 KV + FA (davros minus default -0.0001, 95% CI -0.0014..+0.0013). Greedy chat (the GGUF's
+  template, 48 tokens, 3 prompts), against llama-server in the base's config: prompt tokens
+  equal, texts equal on 2 of 3 (the third parts at about token 30); llama-server's own default
+  config matches its base config on 1 of 3. --parallel 4: concurrent replies equal sequential 4/4.
+  Tiny random qwen4exp (real tokenizer, 8 layers) against llama.cpp: KL 8.9e-5, same top 99.2%.
+  test_gguf_loader_checks: degenerate hc = qwen35moe with halved norms, rows = one row, reset at
+  position 0, llama.cpp's n-gram hash, the context cap; plants of each part fail a check (C test or
+  the tiny file's KL).
+- Open: the QSA indexer past 2048 tokens; the MTP draft (separate MTP GGUF; row proposed in the
+  w9-qwen4 report); vision; GPU paths.
+
 ### 2026-12-09: reasoning_format none keeps a prompt-opened <think> in content (wip/w9-tools3, row 3-91 I)
 
 - What: chat_out_pieces' 'R' piece (the prompt opened the reply's thinking block) sends the
