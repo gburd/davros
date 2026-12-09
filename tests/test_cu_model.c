@@ -141,11 +141,20 @@ const char *__asan_default_options(void) { return "protect_shadow_gap=0"; }
  * (test_vk_model part 8), which has the same arithmetic. */
 #define KV16_MAX_DIFF 2e-3
 /* Tensor parallel on an 8-bit cache against the one-part 8-bit model: the
- * codes amplify the all-reduce's rounding. Decode, of the range, and the
- * 8-row prefill's relative L2 (T4, four models: at most 1.03e-2 and
- * 1.85e-2, both on SmolLM2-135M). */
-#define KV8_TP_MAX_DIFF 2e-2
+ * codes amplify the all-reduce's rounding, by about as much as the cache's
+ * own error. So decode is bounded by KV8_TP_OWN times the one part's
+ * largest diff from an F16-cache part (tp_kv16_ref) on the same steps, plus
+ * KV16_MAX_DIFF. T4, 16 steps, TP x2 against the cache's own error:
+ * SmolLM2-1.7B Q3_K_M 2.00e-2 against 1.98e-2, Q4_K_M 7.76e-3 against
+ * 1.86e-2, SmolLM2-135M Q8_0 9.75e-3 against 8.20e-3 (at most 1.19x). A
+ * rank whose attention scale is 10% off reaches 3.78e-2 on the Q4_K_M,
+ * which 2x would pass. The 8-row prefill's relative L2 has a fixed bound
+ * (at most 2.19e-2, on the Q3_K_M). */
+#define KV8_TP_OWN 1.5
 #define KV8_TP_MAX_REL 3e-2
+/* The F16-cache part kv8's tensor parallel check measures the 8-bit
+ * cache's own error against (set around kv8 by main). */
+static CuModel *tp_kv16_ref;
 /* Relative L2 bound for steps on cuBLAS (activations rounded to F16 on
  * the way in, as test_vk_model's cooperative-matrix steps). */
 #define GEMM_MAX_REL 1e-2
@@ -593,6 +602,13 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
                 "tensor parallel: prefill matches one part");
     TEST_ASSERT(cu_tp_test_same_x(g, 8),
                 "tensor parallel: after the prefill every rank's x has rank 0's bits");
+    /* On an 8-bit cache, the F16-cache part runs the same steps beside gm:
+     * gm's largest diff from it is the cache's own error, which bounds TP. */
+    CuModel *ref = cu_model_kv_q8(gm) ? tp_kv16_ref : NULL;
+    float *c = ref && !cu_model_kv_q8(ref) ? (float *)malloc((size_t)8 * V * sizeof(float)) : NULL;
+    TEST_ASSERT(!cu_model_kv_q8(gm) || (c && fwd(ref, seq, ps, sl, wt, 8, c) == 0),
+                "tensor parallel: an F16-cache part beside the 8-bit one");
+    double own = 0;
     int xsame = 1;
     for (int p = 8; p < 24; p++) {
         int slot = 1, tk = seq[p];
@@ -602,6 +618,12 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
                     "tensor parallel: decode step");
         double e = max_diff(a, b, V);
         if (e > worst) worst = e;
+        if (c) {
+            TEST_ASSERT(fwd(ref, &tk, &p, &slot, &want, 1, c) == 0,
+                        "tensor parallel: F16-cache decode step");
+            const double o = max_diff(b, c, V);
+            if (o > own) own = o;
+        }
         same &= argmax(a, V) == argmax(b, V);
         xsame &= cu_tp_test_same_x(g, 1);
     }
@@ -609,7 +631,10 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
            "ranks' x %s\n",
            n, worst, same ? "same" : "differs", xsame ? "bitwise equal" : "DIFFER");
     TEST_ASSERT(xsame, "tensor parallel: after every decode step every rank's x has rank 0's bits");
-    const double bound = cu_model_kv_q8(gm) ? KV8_TP_MAX_DIFF : KV16_MAX_DIFF;
+    const double bound = c ? KV8_TP_OWN * own + KV16_MAX_DIFF : KV16_MAX_DIFF;
+    if (c) printf("  tensor parallel x%d: the 8-bit cache's own error %.2e (bound %.2e)\n", n, own,
+                  bound);
+    free(c);
     TEST_ASSERT(worst <= bound && same, "tensor parallel: decode within its bound, same ids");
     /* Position 23 again: replayed (every rank's graph), then direct. */
     int p = 23, slot = 1, tk = seq[23];
@@ -2040,7 +2065,11 @@ int main(void) {
         if (room_for_copy(gm, "K-quant batch invariance")) kq_invariance(d, &M);
         if (room_for_copy(gm, "copies and none")) copies_invariance(d, &M);
         if (room_for_copy(gm, "prompt chunks")) prompt_chunks(d, &M);
-        if (room_for_copy(gm, "8-bit KV")) kv8(d, &M, tp, toks);
+        if (room_for_copy(gm, "8-bit KV")) {
+            tp_kv16_ref = gm;
+            kv8(d, &M, tp, toks);
+            tp_kv16_ref = NULL;
+        }
         const char *dv2 = getenv("DAVROS_CU_DEVICE2");
         int i0 = cu_dev_index(d), i1 = dv2 ? atoi(dv2) : i0;
         if (room_for_copy(gm, "tensor parallel")) {

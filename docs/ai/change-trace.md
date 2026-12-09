@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: 8-bit KV tensor parallel bounded by the cache's own error (wip/w9-gemv2, row 5-189)
+
+- What: test_cu_model's tensor parallel check on the 8-bit KV cache runs the main part (F16
+  cache) beside the 8-bit one on the same prefill and 16 decode steps; TP's largest diff from the
+  8-bit part must stay within `KV8_TP_OWN` (1.5) times the 8-bit part's largest diff from the F16
+  one, plus `KV16_MAX_DIFF`. The fixed `KV8_TP_MAX_DIFF` (2e-2) is gone.
+- Why: on SmolLM2-1.7B Q3_K_M TP x2 reached 2.00e-2 against the fixed 2e-2, with TP right (argmax
+  same, ranks' x bitwise equal, F16-cache TP 4.6e-4). The probe showed the 8-bit cache's own error
+  on the same steps is 1.98e-2: the all-reduce's rounding flips codes and moves the logits by about
+  that much. T4 pair: TP against own error at most 1.19x on three models; 2x passed a rank with its
+  attention scale 10% off (3.78e-2 against 3.91e-2), 1.5x fails it.
+- Affected: tests/test_cu_model.c (parts 13 and 16).
+
 ### 2026-12-09: Qwen XML tool calls (wip/w9-tools2, row 3-91)
 
 - What: api/tool_calls gains TOOL_FMT_QWEN_XML, picked for a template that names `<tool_call>`,
