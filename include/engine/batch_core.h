@@ -466,6 +466,10 @@ long long batch_core_preemptions(const BatchCore *bc);
 long long batch_core_spec_proposed(const BatchCore *bc);
 long long batch_core_spec_accepted(const BatchCore *bc);
 
+/* Group g's draft-depth policy (engine/spec_policy.h), for tests. Engine
+ * side, no job running for g. */
+const struct SpecPolicy *batch_core_spec_policy(const BatchCore *bc, int g);
+
 /* Positions per KV block of the slots' pool, 0 when the slots keep
  * contiguous KV. */
 int batch_core_kv_block(const BatchCore *bc);

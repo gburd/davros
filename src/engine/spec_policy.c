@@ -5,9 +5,10 @@
 
 #include <string.h>
 
-/* The weight of a new step in its average, and how often a step explores
- * a depth next to the best. */
-#define RATE_ALPHA 0.1
+/* A depth's average is the plain mean of its first RATE_MEAN_STEPS
+ * steps, then a running one in which each new step weighs 1/RATE_MEAN_STEPS;
+ * every EXPLORE-th step tries another depth. */
+#define RATE_MEAN_STEPS 10
 #define EXPLORE 32
 
 void spec_policy_init(SpecPolicy *p) {
@@ -31,16 +32,24 @@ int spec_policy_depth(SpecPolicy *p, int n, int k) {
         if (r[d] > r[best]) best = d;
     }
     if (++p->steps % EXPLORE == 0) {
-        /* Alternate between the depth below and the one above. */
-        int up = (p->steps / EXPLORE) & 1;
-        if (up && best < k) return best + 1;
-        if (!up && best > 0) return best - 1;
+        /* In turn the depth below, the one above, and no drafts: depth 0's
+         * first samples can come from a bucket's slow first steps, and a
+         * walk one depth at a time from a better-looking best never gets
+         * back to it. */
+        switch ((p->steps / EXPLORE) % 3) {
+        case 0: if (best > 0) return best - 1; break;
+        case 1: if (best < k) return best + 1; break;
+        default: return 0;
+        }
     }
     return best;
 }
 
 void spec_policy_step(SpecPolicy *p, int n, int d, int tokens, double secs) {
     if (n <= 0 || d < 0 || d > SPEC_POLICY_MAX_DEPTH || tokens <= 0 || !(secs > 0)) return;
-    double *r = &p->rate[bucket(n)][d], v = tokens / secs;
-    *r = *r > 0 ? *r + RATE_ALPHA * (v - *r) : v;
+    const int b = bucket(n);
+    double *r = &p->rate[b][d];
+    unsigned *c = &p->samples[b][d];
+    if (*c < RATE_MEAN_STEPS) (*c)++;
+    *r += (tokens / secs - *r) / *c;
 }

@@ -14,17 +14,20 @@
  * depth 0..k, a running average of the tokens per second that decode
  * steps at that depth produced (tokens: one per drafting request plus the
  * drafts kept; requests that do not draft add the same rows at every
- * depth and are not counted). Each step takes the best depth of its bucket; a depth not tried
- * yet in the bucket is tried first, and every 32nd step tries a
- * depth next to the best one, so the averages follow the load and the
- * text.
+ * depth and are not counted; a step that carried no draft row counts at
+ * depth 0, what it cost). Each step takes the best depth of its bucket; a
+ * depth not tried yet in the bucket is tried first, and every 32nd step
+ * tries in turn the depth below the best, the one above, and depth 0, so
+ * the averages follow the load and the text. A depth's average is the
+ * plain mean of its first 10 steps, then a running average.
  */
 
 #define SPEC_POLICY_MAX_DEPTH 8
 #define SPEC_POLICY_BUCKETS   7
 
-typedef struct {
+typedef struct SpecPolicy {
     double   rate[SPEC_POLICY_BUCKETS][SPEC_POLICY_MAX_DEPTH + 1];   /* tokens/s, 0: not tried */
+    unsigned samples[SPEC_POLICY_BUCKETS][SPEC_POLICY_MAX_DEPTH + 1];   /* counted up to 10 */
     unsigned steps;
 } SpecPolicy;
 

@@ -4,6 +4,33 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: --spec auto re-tries no drafts and books draftless steps at depth 0 (wip/w9-serve, row 3-88)
+
+- What: engine/spec_policy.c's explore step (every 32nd) tries in turn the depth below the best,
+  the one above, and depth 0; a depth's rate is the plain mean of its first 10 steps, then the
+  running average with weight 1/10. batch_core.c's spec_learn books a decode step that carried no
+  draft row at depth 0, whatever depth it asked for. `batch_core_spec_policy()` exposes a group's
+  policy to tests.
+- Why: on a T4 at c8 (random prompts) `--spec auto` served 315 tok/s against 376 with `--spec off`
+  (w9-xtc, 3-64). Depth 0's rate came from one sample, a bucket's slow first step, and the
+  explore walk moves one depth from the best, so from a best of 3-5 it never got back to 0. Fixing
+  only that (first version of this change) lost 9% at one request with code prompts on both hosts
+  (c7i B/A 0.906, 14 of 14 rounds below 1): a request whose text has no match drafts nothing, so a
+  depth-4 step without draft rows costs a depth-0 step but was booked at depth 4, and in a stretch
+  without matches every depth's rate fell to depth 0's.
+- Measured: A = master 9d3a6802, B = this branch, A/A first, 14 interleaved rounds (arm order
+  alternated), mean B/A with a bootstrap 95% interval. T4 (g4dn.xlarge, SmolLM2-1.7B Q8_0, CUDA,
+  server on 3 CPUs): random prompts c8 1.108 [1.065, 1.150] (353 against 316 tok/s, off 355); code
+  prompts c1 0.981 [0.922, 1.035], c8 0.990 [0.976, 1.005], c32 0.999. c7i.4xlarge (SmolLM2-135M
+  Q8_0, `--spec ngram`, 7 cores): code c1 1.037 [0.982, 1.099], c4 1.016, c16 1.006, random c8
+  0.998. Evidence: /scratch/davros/w9-serve/{t4,c7i}/ (ab388v2.txt, ab388cv2.txt; traces in
+  arnold trace-a/).
+- Tests: test_spec_policy's test_slow_start (three slow first steps on a device where no draft
+  pays: the policy must end at depth 0) fails with the old walk or the old first-sample rate, each
+  alone; test_batch_core_preempt's test_spec_no_draft_rows (requests of 2 tokens, whose one decode
+  step has no room for a draft) fails with the old booking (4 depths above 0 measured).
+- Affected: src/engine/spec_policy.c, include/engine/spec_policy.h, src/engine/batch_core.c,
+  include/engine/batch_core.h, tests/test_spec_policy.c, tests/test_batch_core_preempt.c.
 ### 2026-12-09: e2e_expert_stream sizes its caches from the model (wip/w9-serve, row 1-19)
 
 - What: the script takes the model's top-k (the `[MoE]` line) and its routed experts (MoE layers

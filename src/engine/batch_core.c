@@ -2017,12 +2017,15 @@ static void spec_learn(BatchCore *bc, Group *gr) {
     /* Decode steps only (every row wants logits): a prompt chunk's time
      * says nothing about drafting. */
     for (int r = 0; r < gr->rows; r++) if (!gr->row_want[r]) return;
-    int tokens = 0;
-    for (int o = 0; o < gr->n_order; o++) {
-        const Slot *sl = &bc->slots[gr->order[o]];
-        if (sl->sp_draft) tokens += 1 + sl->sp_kept;
+    int tokens = 0, drafts = 0;
+    for (int o = 0, r = 0; o < gr->n_order; o++) {
+        const int idx = gr->order[o];
+        for (int k = 0; k < gr->count[idx]; k++, r++) drafts += gr->row_spec[r];
+        if (bc->slots[idx].sp_draft) tokens += 1 + bc->slots[idx].sp_kept;
     }
-    spec_policy_step(&gr->spec, gr->spec_n, gr->spec_depth, tokens, gr->last_secs);
+    /* A step that carried no draft row (no request's text had a match)
+     * cost what a depth-0 step costs, whatever depth it asked for. */
+    spec_policy_step(&gr->spec, gr->spec_n, drafts ? gr->spec_depth : 0, tokens, gr->last_secs);
 }
 
 static void step_trace_report(void) {
@@ -2403,6 +2406,10 @@ int batch_core_last_rows(const BatchCore *bc, int g) { return bc ? bc->grp[g].la
 unsigned batch_core_steps(const BatchCore *bc, int g, double *last_secs) {
     *last_secs = bc ? bc->grp[g].last_secs : 0;
     return bc ? bc->grp[g].steps : 0;
+}
+
+const SpecPolicy *batch_core_spec_policy(const BatchCore *bc, int g) {
+    return bc ? &bc->grp[g].spec : NULL;
 }
 
 /* The pipeline (groups > 1, one route) at group gi's boundary, where its

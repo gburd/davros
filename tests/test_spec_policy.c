@@ -43,6 +43,26 @@ static void test_policy(void) {
     TEST_ASSERT_EQ(spec_policy_depth(&p, 4, 0), 0, "k 0: none");
 }
 
+/* A bucket's first steps are slow (the server is still warming up, or an
+ * isolated engine's reply waits for a 20 ms slice), and those are the
+ * steps that try depths 0, 1 and 2. On this device no draft pays (one row
+ * of 8 keeps one draft), so the policy must get back to depth 0: by
+ * re-trying it, and by letting the retry outweigh the slow first sample. */
+static void test_slow_start(void) {
+    SpecPolicy p;
+    spec_policy_init(&p);
+    int count[SPEC_POLICY_MAX_DEPTH + 1] = { 0 };
+    for (int step = 0; step < 300; step++) {
+        int d = spec_policy_depth(&p, 8, 5);
+        if (step >= 250) count[d]++;
+        double secs = 0.015 + 0.0004 * 8 * (1 + d) + (step < 3 ? 0.015 : 0);
+        spec_policy_step(&p, 8, d, d > 0 ? 9 : 8, secs);
+    }
+    int best = 0;
+    for (int d = 1; d <= 5; d++) if (count[d] > count[best]) best = d;
+    TEST_ASSERT_EQ(best, 0, "slow first steps: back to no drafts");
+}
+
 static void test_ngram(void) {
     int out[8];
     const int ctx[] = { 5, 6, 7, 8, 9, 1, 2, 5, 6, 7 };
@@ -58,6 +78,7 @@ static void test_ngram(void) {
 
 int main(void) {
     RUN_TEST(test_policy);
+    RUN_TEST(test_slow_start);
     RUN_TEST(test_ngram);
     TEST_SUMMARY();
 }

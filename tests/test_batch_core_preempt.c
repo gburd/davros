@@ -39,6 +39,7 @@
 #include "test_harness.h"
 #include "cli/model_load.h"
 #include "engine/batch_core.h"
+#include "engine/spec_policy.h"
 #include "kv_cache/kv_strategy.h"
 #include "math/simd_dispatch.h"
 #include "threading/thread_pool.h"
@@ -64,6 +65,7 @@ static int g_peak_decode_rows;   /* most rows a step ran once every request deco
  * at a time), and collects their text. Returns how many finished. */
 static float g_temp;   /* every request's temperature (0: greedy) */
 static int g_spec;     /* every request's spec_tokens (0: no speculative decoding) */
+static int g_max_tok = MAX_TOK;   /* every request's max_tokens */
 static int g_mixed;    /* seeded run: requests 1 and 5 in JSON mode, 3 with logprobs, 6 a stop string */
 static int run(BatchCore *bc, int use_cache, int alone, char text[N][2048]) {
     static GenerationParams gp[N];
@@ -73,7 +75,7 @@ static int run(BatchCore *bc, int use_cache, int alone, char text[N][2048]) {
     for (int i = 0; i < N; i++) {
         memset(&jobs[i], 0, sizeof(jobs[i]));
         gen_params_default(&gp[i]);
-        gp[i].max_tokens = MAX_TOK;
+        gp[i].max_tokens = g_max_tok;
         gp[i].ignore_eos = true;
         gp[i].sampler.temperature = g_temp;
         gp[i].sampler.top_p = 0.9f;
@@ -228,6 +230,32 @@ static void test_spec_ngram(char (*sref)[N][2048]) {
         batch_core_destroy(bc);
     }
     g_spec = 0; g_temp = 0.0f; g_mixed = 0;
+}
+
+/* A step that carries no draft row costs what a depth-0 step costs,
+ * whatever depth it asked for, and the policy books it at depth 0. With 2
+ * tokens each, a request alone has one decode step, its last, which has
+ * no room for a draft (spec_room), while the policy asks depths 0..4 in
+ * turn: every one of those steps belongs to depth 0. */
+static void test_spec_no_draft_rows(void) {
+    if (moe_is_recurrent(&M.moe_config)) return;
+    static char got[N][2048];
+    g_temp = 0.0f; g_mixed = 0; g_spec = 4; g_max_tok = 2;
+    BatchCore *bc = core(0);
+    TEST_ASSERT(bc != NULL, "spec no draft rows: core");
+    if (bc) {
+        TEST_ASSERT_EQ(run(bc, 0, 1, got), N, "spec no draft rows: every request finishes");
+        TEST_ASSERT_EQ(batch_core_spec_proposed(bc), 0, "spec no draft rows: none planned");
+        const SpecPolicy *p = batch_core_spec_policy(bc, 0);
+        int deeper = 0;
+        for (int d = 1; d <= SPEC_POLICY_MAX_DEPTH; d++) deeper += p->rate[0][d] > 0;
+        printf("    spec no draft rows: %u steps at depth 0, %d depths above it measured\n",
+               p->samples[0][0], deeper);
+        TEST_ASSERT(deeper == 0 && p->samples[0][0] >= N,
+                    "spec no draft rows: each request's step counts at depth 0");
+        batch_core_destroy(bc);
+    }
+    g_spec = 0; g_max_tok = MAX_TOK;
 }
 
 /* Review F1: jobs P (an old one, a 200-token prompt) and E (newer, a
@@ -498,6 +526,7 @@ int main(void) {
         batch_core_destroy(bc);
     }
     test_spec_ngram(&sref);
+    test_spec_no_draft_rows();
     test_preempt_newest_even_if_planned();
     test_preempted_ahead_of_staged();
     tokenizer_free(&T);
