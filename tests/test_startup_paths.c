@@ -142,6 +142,7 @@ static void test_commit_and_release(void) {
     mapped_file_close(&mf);
 }
 
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__sun)
 /* This process's resident set in KiB, file pages included; -1 where the
  * test has no way to read it. */
 static long rss_kib(void) {
@@ -172,6 +173,7 @@ static long rss_kib(void) {
     return -1;
 #endif
 }
+#endif
 
 /* Where mapped_file_release drops pages (Linux, FreeBSD, illumos), a
  * released 8 MiB range leaves the resident set: the pages read in before

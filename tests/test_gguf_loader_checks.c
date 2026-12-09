@@ -3070,7 +3070,7 @@ static void test_f16_router_loads(void) {
     for (int e = 0; e < 4; e++)
         for (int i = 0; i < D; i++) same &= r[e * D + i] == c[e];
     TEST_ASSERT(same, "the router is decoded to F32 with its F16 values");
-    float x[D], scores[4], sel_sc[2];
+    float x[8], scores[4], sel_sc[2];
     int sel[2];
     for (int i = 0; i < D; i++) x[i] = 1.0f;
     const MoERouterOpts o = { L.mc.expert_gating_func, L.mc.expert_weights_norm,
@@ -3175,6 +3175,7 @@ static void test_q8_0_projections_zero_copy(void) {
     D = 8;
 }
 
+#if TN_POSIX
 /* The Q8_0 fixture's logits after 3 tokens into out, its projections in
  * the 16-row form (r16) or as GGUF rows; *wq_type the type attn_q got.
  * Returns 0, or -1 when it did not load or run. */
@@ -3208,7 +3209,6 @@ static int q8_0_fixture_logits(int r16, float *out, int *wq_type) {
     return rc;
 }
 
-#if TN_POSIX
 /* Maps a 4 KiB scratch file, read in at open, with DAVROS_TEST_FREE_RAM
  * standing in for the memory left: the room the repack's fit test
  * (mapped_file_hints_wanted, gguf_loader.c r16_fits) measures. The mapping

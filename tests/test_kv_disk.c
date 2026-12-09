@@ -223,6 +223,7 @@ static void test_roundtrip_and_reopen(void) {
     clear_dir();
 }
 
+#if TN_POSIX
 /* davros.file.dir_synced: one per directory fsync after a rename. */
 static int g_dir_syncs;
 static void count_dir_sync(const char *name, void *user) {
@@ -230,6 +231,7 @@ static void count_dir_sync(const char *name, void *user) {
     (void)user;
     g_dir_syncs++;
 }
+#endif
 
 /* A put syncs the directory after the rename, so a checkpoint whose put
  * returned 0 survives a crash (libcmc 2.3.1 evaluation, F2). */

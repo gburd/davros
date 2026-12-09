@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: the Windows test tree builds and passes ctest (wip/w9-win, rows 4-39 and its test fixes)
+
+- What: the CMake test build works with MSVC and clang-cl on Windows (it failed with both on
+  master): locals named near/far (Windows macros) renamed, a VLA gone, cu_nccl.c's <strings.h> in
+  its POSIX branch, test options keyed on the MSVC variable (clang-cl's compiler id is Clang),
+  POSIX-only statics guarded. Then four ctest failures, all in the tests: the ABI 12 fake module
+  was not built on Windows; the RWKV references' RW() comma macro shared one name buffer between
+  two arguments (MSVC evaluates both names first, so the reference read the bias as the weight);
+  the loopback port pickers asked for SO_REUSEADDR, which on Windows binds a port another socket
+  listens on (two fake workers, one port, a hang).
+- Why: the zero-warning rule and the definition of done hold on Windows; no Windows ctest had run
+  since these landed. test_expert_cache still hangs on Windows: libxtc's xtc_aio_preadn parks
+  after IOCP finishes its reads inline (a libxtc report).
+- Affected: CMakeLists.txt, src/cuda/cu_nccl.c, src/memory/mapped_file.c, tests/.
+
 ### 2026-12-09: a tensor-parallel step launches its ranks at once (wip/w9-xtc3, row 5-186)
 
 - What: DvHost.run_par (backend ABI 22, DV_ABI_RUN_PAR) runs fn(arg, i) for each of n items at

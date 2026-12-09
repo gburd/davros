@@ -18,6 +18,7 @@
  * disk (on, for good). */
 enum { HINTS_NO_MAPPING, HINTS_RESIDENT, HINTS_PAGING };
 static atomic_int g_hints = HINTS_NO_MAPPING;
+#if TN_POSIX
 /* ru_majflt at the last mapped_file_fault_check; -1 before the first. */
 static atomic_llong g_majflt = -1;
 /* Hints come back on after FAULT_PASSES forward passes in a row with
@@ -31,6 +32,7 @@ static atomic_llong g_majflt = -1;
 #define FAULT_PASSES 2
 /* Passes in a row with FAULT_PAGES_PER_PASS or more major faults. */
 static atomic_int g_heavy;
+#endif
 /* The bytes of the mappings open now, and the memory the process could
  * take at the first open (-1: unknown, -2: not measured yet). One figure
  * for all of them: under a cgroup a populated file's pages count against
@@ -39,6 +41,7 @@ static atomic_int g_heavy;
 static atomic_llong g_mapped;
 static atomic_llong g_room = -2;
 
+#if TN_POSIX
 /* The memory the process could take now; -1 when the platform cannot say.
  * DAVROS_TEST_FREE_RAM (bytes) stands in for it in tests. */
 static long long mem_avail(void) {
@@ -54,6 +57,7 @@ static void hints_before_mapping(void) {
     if (atomic_load(&g_room) == -2)
         (void)atomic_compare_exchange_strong(&g_room, &unset, mem_avail());
 }
+#endif
 
 /* After a mapping of `bytes` was made: hints go off when it was read in
  * whole (populated) and the open mappings fit in 90% of the room; anything

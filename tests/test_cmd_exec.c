@@ -10,6 +10,7 @@ static void test_policy_blocks_rm(void) {
     TEST_ASSERT(!exec_policy_allows("rm"), "rm is blocked");
 }
 
+#if !defined(_WIN32)
 static void test_exec_echo(void) {
     char *argv[] = {"echo", "hello", NULL};
     char out[256] = {0};
@@ -17,6 +18,7 @@ static void test_exec_echo(void) {
     TEST_ASSERT(r.exit_code == 0, "echo exited 0");
     TEST_ASSERT(strstr(out, "hello") != NULL, "echo output seen");
 }
+#endif
 
 static void test_blocked_command(void) {
     char *argv[] = {"rm", "-rf", "/tmp/nonexistent", NULL};
@@ -27,6 +29,7 @@ static void test_blocked_command(void) {
 
 /* ── Hardening: argument-level policy (exec_policy_allows_args) ─────────── */
 
+#if !defined(_WIN32)
 static void test_args_policy_allows_relative_cat_ls(void) {
     char *cat_argv[] = {"cat", "README.md", NULL};
     char *ls_argv[]  = {"ls", "-la", "src", NULL};
@@ -91,6 +94,7 @@ static void test_exec_blocks_path_traversal_end_to_end(void) {
     ExecResult r = execute_command(argv, 1, out, sizeof(out));
     TEST_ASSERT(r.exit_code == 127, "execute_command rejects cat on an absolute path");
 }
+#endif
 
 #if defined(_WIN32)
 /* The tool is off on Windows (cmd_exec.c): every command is refused. */

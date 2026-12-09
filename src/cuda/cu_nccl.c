@@ -8,7 +8,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 
 int cu_nccl_same_kernel_rows(int ranks, int rows, int lim) { return ranks > 2 ? rows : lim; }
 
@@ -34,6 +33,7 @@ int cu_nccl_allreduce_all(CuNcclGroup *g, float *const *buf, size_t count, void 
 #else
 
 #include <dlfcn.h>
+#include <strings.h>
 
 /* NCCL's types and values for what is used (nccl.h, stable since 2.0). */
 typedef struct ncclComm *ncclComm_t;

@@ -188,8 +188,8 @@ static void test_pick_fit(void) {
     TEST_ASSERT(m >= 6 && m <= 10, "even: about half the requests on the CPU");
     /* Data must beat the better device alone: a mix that beats the slow
      * GPU 3.5x but the CPU alone by 2% is the CPU alone. */
-    PlacementFit near = { 16, 1, { 0.080, 0.2 }, { 0.026, 0.02 }, 1.0, 1.25, 0 };
-    TEST_ASSERT_EQ(placement_pick_fit(&near, PLACEMENT_DATA_MARGIN, tps, &m), PLACEMENT_CPU,
+    PlacementFit near_cpu = { 16, 1, { 0.080, 0.2 }, { 0.026, 0.02 }, 1.0, 1.25, 0 };
+    TEST_ASSERT_EQ(placement_pick_fit(&near_cpu, PLACEMENT_DATA_MARGIN, tps, &m), PLACEMENT_CPU,
                    "data over the slow GPU, not over the CPU: the CPU alone");
     TEST_ASSERT(tps[PLACEMENT_DATA] > tps[PLACEMENT_GPU] * 1.1 &&
                 tps[PLACEMENT_DATA] < tps[PLACEMENT_CPU] * 1.1, "the rates that make it so");
@@ -467,10 +467,10 @@ static int probe_loop(unsigned *seed, const double t[4], double noise, int hit, 
 static void test_pick_stable_noise(void) {
     /* GPU 20 ms at 1 row, 40 at 16; CPU 25 and 160: at 16 requests the
      * GPU alone gives 400 tok/s and the best mix 434. */
-    const double near[4] = { 0.020, 0.040, 0.025, 0.160 };
-    const double far[4] = { 0.020, 0.040, 0.022, 0.060 };
+    const double near_t[4] = { 0.020, 0.040, 0.025, 0.160 };
+    const double far_t[4] = { 0.020, 0.040, 0.022, 0.060 };
     double tps[3];
-    PlacementFit t0 = noisy_round(&(unsigned){ 1 }, near, 0.0, 16);
+    PlacementFit t0 = noisy_round(&(unsigned){ 1 }, near_t, 0.0, 16);
     (void)placement_pick_fit(&t0, PLACEMENT_DATA_MARGIN, tps, NULL);
     TEST_ASSERT(tps[PLACEMENT_DATA] > tps[PLACEMENT_GPU] * 1.08 &&
                 tps[PLACEMENT_DATA] < tps[PLACEMENT_GPU] * 1.09, "near: data 8.5% over the GPU");
@@ -478,8 +478,8 @@ static void test_pick_stable_noise(void) {
     int old_n[3] = { 0, 0, 0 }, new_n[3] = { 0, 0, 0 }, far_n[3] = { 0, 0, 0 };
     for (int s = 0; s < 1000; s++) {
         PlacementFit r[PLACEMENT_PROBE_ROUNDS], q[PLACEMENT_PROBE_ROUNDS];
-        for (int k = 0; k < PLACEMENT_PROBE_ROUNDS; k++) r[k] = noisy_round(&seed, near, 0.06, 16);
-        for (int k = 0; k < PLACEMENT_PROBE_ROUNDS; k++) q[k] = noisy_round(&seed, far, 0.06, 16);
+        for (int k = 0; k < PLACEMENT_PROBE_ROUNDS; k++) r[k] = noisy_round(&seed, near_t, 0.06, 16);
+        for (int k = 0; k < PLACEMENT_PROBE_ROUNDS; k++) q[k] = noisy_round(&seed, far_t, 0.06, 16);
         old_n[placement_pick_fit(&r[0], PLACEMENT_DATA_MARGIN, NULL, NULL)]++;
         PlacementChoice c;
         new_n[placement_pick_stable(r, PLACEMENT_PROBE_ROUNDS, PLACEMENT_DATA_MARGIN, &c)]++;

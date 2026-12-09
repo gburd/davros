@@ -726,10 +726,10 @@ static void sim_frame(SimRun *r, double t) {
  * coordinator waited for it. Uses the real sizing; only the hosts are
  * simulated. */
 static void sim_prefill(const SimHosts *h, int n, SimRun *r) {
-    ChunkCost lo, up, far;
+    ChunkCost lo, up, far_c;
     memset(&lo, 0, sizeof(lo));
     memset(&up, 0, sizeof(up));
-    memset(&far, 0, sizeof(far));
+    memset(&far_c, 0, sizeof(far_c));
     memset(r, 0, sizeof(*r));
     int rows = n < 4 ? n : 4, done = 0;
     double tl, tu, tf;
@@ -741,12 +741,12 @@ static void sim_prefill(const SimHosts *h, int n, SimRun *r) {
         tf = h->far_w + k * h->far_r;
         chunk_cost_add(&lo, k, tl);
         chunk_cost_add(&up, k, tu);
-        chunk_cost_add(&far, k, tf);
+        chunk_cost_add(&far_c, k, tf);
         r->k[r->chunks++] = k;
         r->secs += tl + tu + tf;
         sim_frame(r, tl + tu);
         sim_frame(r, tf);
-        rows = chunk_cost_next(&lo, &up, &far, k, RPC_ROWS_MAX);
+        rows = chunk_cost_next(&lo, &up, &far_c, k, RPC_ROWS_MAX);
     }
     if (done >= n) return;
     int cur = n - done < rows ? n - done : rows;
@@ -764,11 +764,11 @@ static void sim_prefill(const SimHosts *h, int n, SimRun *r) {
         if (next) chunk_cost_add(&lo, next, tl);
         chunk_cost_add(&up, cur, tu);
         const double flight = tl > tf ? tl : tf;
-        if (flight - tl > flight / 8.0) chunk_cost_add(&far, cur, flight);
+        if (flight - tl > flight / 8.0) chunk_cost_add(&far_c, cur, flight);
         r->secs += flight + tu;
         sim_frame(r, tl + tu);
         sim_frame(r, tf);
-        rows = chunk_cost_next(&lo, &up, &far, next ? next : cur, RPC_ROWS_MAX);
+        rows = chunk_cost_next(&lo, &up, &far_c, next ? next : cur, RPC_ROWS_MAX);
         if (!next || r->chunks >= 96) return;
         r->k[r->chunks++] = next;
         cur = next;

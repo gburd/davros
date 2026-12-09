@@ -12,7 +12,7 @@ if(MSVC)
     # MSVC has no C99 mode, and libxtc's headers need C11 atomics (VS 17.5+).
     # Set before any target exists: targets copy these when created.
     set(CMAKE_C_STANDARD 11)
-    add_compile_options($<$<COMPILE_LANGUAGE:C>:/experimental:c11atomics>
+    add_compile_options($<$<AND:$<COMPILE_LANGUAGE:C>,$<C_COMPILER_ID:MSVC>>:/experimental:c11atomics>
                         $<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE NOMINMAX)
     # Linux gives a thread 8 MiB of stack, Windows 1 MiB, and main() keeps
@@ -1038,13 +1038,13 @@ if(ENABLE_TESTS)
     # that a Release build adds and a test must not have: NDEBUG would
     # compile every assert() away, and _FORTIFY_SOURCE needs -O.
     set(TEST_COPTS
-        $<$<NOT:$<C_COMPILER_ID:MSVC>>:-g -O0 -fsanitize=address -fsanitize=undefined -UNDEBUG -U_FORTIFY_SOURCE>
-        $<$<C_COMPILER_ID:MSVC>:/UNDEBUG>)
+        $<$<NOT:$<BOOL:${MSVC}>>:-g -O0 -fsanitize=address -fsanitize=undefined -UNDEBUG -U_FORTIFY_SOURCE>
+        $<$<BOOL:${MSVC}>:/UNDEBUG>)
     # The library sources compile once for every test, not once per test
     # (140 tests x 400 sources made the MSVC test build take hours).
     add_library(davros_testlib OBJECT ${LIB_SOURCES})
     target_compile_options(davros_testlib PRIVATE ${TEST_COPTS})
-    target_link_libraries(davros_testlib PRIVATE $<IF:$<C_COMPILER_ID:MSVC>,xtc,xtc_asan> Threads::Threads)
+    target_link_libraries(davros_testlib PRIVATE $<IF:$<BOOL:${MSVC}>,xtc,xtc_asan> Threads::Threads)
     file(GLOB TEST_SOURCES CONFIGURE_DEPENDS "tests/*.c")
     foreach(TEST_SRC ${TEST_SOURCES})
         get_filename_component(TEST_NAME ${TEST_SRC} NAME_WE)
@@ -1053,10 +1053,10 @@ if(ENABLE_TESTS)
             # The OpenVINO module's graph builder, which needs no OpenVINO runtime.
             target_sources(${TEST_NAME} PRIVATE src/ov/ov_graph.c src/ov/ov_ir.c)
         endif()
-        target_link_libraries(${TEST_NAME} PRIVATE $<IF:$<C_COMPILER_ID:MSVC>,xtc,xtc_asan> Threads::Threads ${DAVROS_LIBM} ${CMAKE_DL_LIBS})
+        target_link_libraries(${TEST_NAME} PRIVATE $<IF:$<BOOL:${MSVC}>,xtc,xtc_asan> Threads::Threads ${DAVROS_LIBM} ${CMAKE_DL_LIBS})
         target_compile_options(${TEST_NAME} PRIVATE ${TEST_COPTS})
         target_link_options(${TEST_NAME} PRIVATE
-            $<$<NOT:$<C_COMPILER_ID:MSVC>>:-fsanitize=address -fsanitize=undefined>
+            $<$<NOT:$<BOOL:${MSVC}>>:-fsanitize=address -fsanitize=undefined>
         )
         # Tests read repo-relative assets (README.md, tests/assets/...) exactly like
         # `make test`, which runs from the source root.

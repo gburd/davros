@@ -13,7 +13,7 @@
  * their own custom pass/fail output) — marked unused since this header
  * provides them unconditionally for any file that wants TEST_ASSERT/
  * RUN_TEST/TEST_SUMMARY, not because a real caller ever ignores them. */
-#if defined(__GNUC__)
+#if defined(__GNUC__) || defined(__clang__)
 #define TN_TEST_UNUSED __attribute__((unused))
 #else
 #define TN_TEST_UNUSED   /* MSVC does not warn about unused statics */
