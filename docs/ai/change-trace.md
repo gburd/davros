@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: the SIGTERM e2e checks run under Git Bash (wip/w9-win, row 4-21)
+
+- What: tests/windows/e2e_env.sh replaces kill for the scripts it is sourced into: kill -TERM
+  (or a bare kill) of a davros process, or of the timeout wrapping one, runs Git's
+  getprocaddr64.exe, which injects kernel32's CtrlRoutine with CTRL_BREAK_EVENT into that one
+  process. Every other process and signal goes to the real kill.
+- Why: Git Bash's kill -TERM on a native process is TerminateProcess: no handler runs, the
+  server exits 143 and drains nothing, so every check of a drain, a shutdown checkpoint or a
+  trace spill failed on Windows. A Windows service manager (NSSM, WinSW) stops a console program
+  with a console control event and kills it only when that fails, so the harness sends what a
+  service manager sends and davros needs no change. Ctrl-Break, because a process Git starts in a
+  process group of its own has Ctrl-C turned off. Git's own kill -INT injects the same thread,
+  but its wait then reports 130 whatever davros returned. The first wrapper (2026-11-27, gone in
+  1cc8aa0c) sent kill -INT and waited in Python, and hung when the pid was timeout's.
+- Verified: wini, MSVC build, Git Bash: e2e_server_io 43 -> 48 of 51, e2e_kv_disk 28 -> 32 of
+  33, e2e_otlp 10 -> 15 of 16; every SIGTERM, drain, shutdown checkpoint and trace-spill check
+  passes. The five left fail for reasons of their own (proposed rows in the w9-win report).
+- Affected: tests/windows/e2e_env.sh.
+
 ### 2026-12-09: the Windows server drains through libxtc, on main's thread (wip/w9-win, row 2-06)
 
 - What: on Windows `--server` runs api_server_run, as on POSIX: one xtc_app on main's thread,
