@@ -17,7 +17,8 @@
 #     one-file model's text;
 #   - refusals: a dense model, a --device list, --isolate-engine, --fit and
 #     DAVROS_MOE_FUSED=0.
-# Usage: tests/e2e_expert_stream.sh <moe-model.gguf>   (e.g. TinyMixtral-4x248M Q4_K_M)
+# Usage: tests/e2e_expert_stream.sh <moe-model.gguf>
+#   (e.g. TinyMixtral-4x248M Q4_K_M, or Qwen3-30B-A3B Q4_K_M)
 set -u
 MODEL="${1:?usage: e2e_expert_stream.sh <moe-model.gguf>}"
 DENSE="${E2E_DENSE_MODEL:-models/smollm2-q8_0.gguf}"
@@ -53,42 +54,49 @@ echo "=== 1. CLI: the same text through a small cache ==="
 # hold the last text piece, so the summary goes to stderr, never into stdout.
 grep -q 'Expert Utilisation' "$TMP/ref.err" && ! grep -q 'Expert Utilisation' "$TMP/ref.txt" \
     && pass "expert summary on stderr only" || fail "expert summary on stderr only"
-# The cache's size in MiB for 4 experts: one expert's matrices, from the
-# plan line of an auto run.
-"$BIN" "${ARGS[@]}" --expert-stream > "$TMP/auto.txt" 2>&1
+# The cache sizes come from the model: its top-k (stdout's [MoE] line) and
+# its routed experts, MoE layers x experts (the summary on stderr). The
+# text is compared on stdout only: the engine thread's stderr lines can land
+# inside the last text piece of a merged stream.
+k=$(grep -o 'top_k=[0-9]*' "$TMP/ref.txt" | head -1 | cut -d= -f2)
+all=$(grep -o 'Summary ([0-9]* MoE layers [^0-9]* [0-9]* experts' "$TMP/ref.err" |
+      awk '{ print substr($2, 2) * $6 }')
+# The cache's size in MiB for n experts: one expert's matrices, from the
+# plan line of an auto run. A small cache holds 2 x top-k experts.
+"$BIN" "${ARGS[@]}" --expert-stream > "$TMP/auto.txt" 2> "$TMP/auto.err"
 one=$(grep -o 'experts of [0-9.]* MiB' "$TMP/auto.txt" | awk '{ print $3 }')
-mb=$(echo "$one" | awk '{ printf "%d", $1 * 4 + 1 }')
-"$BIN" "${ARGS[@]}" --expert-stream --expert-cache-mb "$mb" > "$TMP/small.txt" 2>&1
+cache_mb() { echo "$one" | awk -v n="$1" '{ printf "%d", $1 * n + 1 }'; }
+mb=$(cache_mb $((2 * ${k:-2})))
+"$BIN" "${ARGS[@]}" --expert-stream --expert-cache-mb "$mb" > "$TMP/small.txt" 2> "$TMP/small.err"
 "$BIN" "${ARGS[@]}" --expert-stream --expert-cache-mb "$mb" --expert-prefetch on \
-    > "$TMP/ahead.txt" 2>&1
+    > "$TMP/ahead.txt" 2> "$TMP/ahead.err"
 [ -n "$(text "$TMP/ref.txt")" ] && pass "mapped run answers" || fail "mapped run answers"
 for f in auto small ahead; do
     if [ "$(text "$TMP/ref.txt")" = "$(text "$TMP/$f.txt")" ]; then pass "$f: same text"
     else fail "$f: same text"; fi
 done
-reads=$(grep -o '\] run: [0-9]* experts asked, [0-9.]*% hits, [0-9]* read' "$TMP/small.txt" |
+reads=$(grep -o '\] run: [0-9]* experts asked, [0-9.]*% hits, [0-9]* read' "$TMP/small.err" |
         awk '{ print $8 }')
 [ "${reads:-0}" -gt 32 ] && pass "small cache reads experts ($reads)" \
     || fail "small cache reads ($reads)"
-grep -q "read ahead (" "$TMP/ahead.txt" && pass "read-ahead reported" || fail "read-ahead reported"
+grep -q "read ahead (" "$TMP/ahead.err" && pass "read-ahead reported" || fail "read-ahead reported"
 
 # --expert-hotlist: a run with no file writes one at exit; the next run
 # with the file preloads the cache from it before the prompt, gives the
 # same text, and has more hits than a cold run of the same cache (a cache
-# of 24 experts, half of TinyMixtral's 48). A file for another model is
+# of half the model's routed experts). A file for another model is
 # refused.
-HL=$TMP/tiny.hotlist
-mb24=$(echo "$one" | awk '{ printf "%d", $1 * 24 + 1 }')
-HARGS=("${ARGS[@]}" --expert-stream --expert-cache-mb "$mb24")
-"$BIN" "${HARGS[@]}" > "$TMP/cold.txt" 2>&1
-"$BIN" "${HARGS[@]}" --expert-hotlist "$HL" > "$TMP/rec.txt" 2>&1
+HL=$TMP/run.hotlist
+HARGS=("${ARGS[@]}" --expert-stream --expert-cache-mb "$(cache_mb $((${all:-48} / 2)))")
+"$BIN" "${HARGS[@]}" > "$TMP/cold.txt" 2> "$TMP/cold.err"
+"$BIN" "${HARGS[@]}" --expert-hotlist "$HL" > "$TMP/rec.txt" 2> "$TMP/rec.err"
 head -1 "$HL" 2>/dev/null | grep -q '^davros-hotlist 1 ' &&
-    grep -q 'hotlist written to' "$TMP/rec.txt" \
+    grep -q 'hotlist written to' "$TMP/rec.err" \
     && pass "hotlist: written at exit ($(($(wc -l < "$HL") - 1)) experts)" \
-    || fail "hotlist: not written ($(grep -m1 hotlist "$TMP/rec.txt"))"
-"$BIN" "${HARGS[@]}" --expert-hotlist "$HL" > "$TMP/pre.txt" 2>&1
-hits() { grep -o '\] run: [0-9]* experts asked, [0-9.]*% hits' "$1" | awk '{ print $6 }' |
-         tr -d '%'; }
+    || fail "hotlist: not written ($(grep -m1 hotlist "$TMP/rec.err"))"
+"$BIN" "${HARGS[@]}" --expert-hotlist "$HL" > "$TMP/pre.txt" 2> "$TMP/pre.err"
+hits() { grep -o '\] run: [0-9]* experts asked, [0-9.]*% hits' "${1%.txt}.err" |
+         awk '{ print $6 }' | tr -d '%'; }
 loaded=$(grep -o 'preloaded [0-9]* of its [0-9]*' "$TMP/pre.txt")
 grep -q 'hotlist .*: preloaded [1-9][0-9]* of its' "$TMP/pre.txt" \
     && [ "$(text "$TMP/ref.txt")" = "$(text "$TMP/pre.txt")" ] \
@@ -155,11 +163,11 @@ same=1
 for i in 0 1 2 3; do cmp -s "$TMP/one$i.txt" "$TMP/par$i.txt" || same=0; done
 [ $same = 1 ] && pass "4 at once: each its own text" || fail "4 at once: each its own text"
 stop
-# Three slots, the fewest the cache takes (top-k + 1 on TinyMixtral's top-2):
-# a batched step of 4 rows can pin every one of the 4 experts, and the
-# server says the overflow comes from the mapping.
-mb3=$(echo "$one" | awk '{ printf "%d", $1 * 3 + 1 }')
-serve --expert-stream --expert-cache-mb "$mb3" || fail "3-slot server starts"
+# Top-k + 1 slots, the fewest the cache takes: a batched step of 4 rows can
+# pin more experts than that, and the server says the overflow comes from
+# the mapping.
+serve --expert-stream --expert-cache-mb "$(cache_mb $((${k:-2} + 1)))" ||
+    fail "top-k + 1 slot server starts"
 grep -q "rows a step can pin up to" "$TMP/server.log" \
     && pass "a cache below a step's picks is noted" || fail "a cache below a step's picks is noted"
 stop

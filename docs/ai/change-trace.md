@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: e2e_expert_stream sizes its caches from the model (wip/w9-serve, row 1-19)
+
+- What: the script takes the model's top-k (the `[MoE]` line) and its routed experts (MoE layers
+  x experts, from the expert summary) and sizes its caches from them: the small cache holds
+  2 x top-k experts, the hotlist's half of the routed experts, the overflow server top-k + 1. Each
+  run's stdout and stderr go to separate files; the text is compared on stdout and the run's
+  stats are read from stderr.
+- Why: on Qwen3-30B-A3B (top-8, 48 x 128 experts) 11 of 22 checks failed on master. None was an
+  expert-stream bug. The fixed 4-expert cache is below the 9 slots a top-8 layer needs, so the
+  small and ahead runs and the 4-slot server refused to start; the 24-expert hotlist cache missed
+  every pick. And with `2>&1` the engine thread's `[gen]` line could land inside the text line
+  (the auto run's text line was cut at "asking."), so a same-text check could fail by timing.
+  Through a cache of 16 experts (2 x top-8) the mapped, auto, small and ahead runs give the same
+  32 tokens.
+- Checked: arnold clang release: TinyMixtral 22/22, Qwen3-30B-A3B Q4_K_M 22/22 (187 s). Planted
+  bugs, both models: a streamed read 4 KiB past each matrix's offset fails 6 checks (the same-text
+  checks, the reads, the preload, the server's text); a victim choice that ignores pins fails
+  "ahead: same text". Restored: 22/22.
+- Affected: tests/e2e_expert_stream.sh.
+
 ### 2026-12-10: the prefill device's wait off the device thread (wip/w9-win, row 2-09)
 
 - What: ovb_prefill_begin hands the host the chunk's wait (`chunk_wait`, through the existing
