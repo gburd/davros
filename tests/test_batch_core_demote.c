@@ -15,9 +15,13 @@
  *   (i) reuse: A (200 tokens, one generated) ends at the boundary that
  *   admits B (another 200-token prompt) and begins A's demote; B's prompt
  *   step takes every free block, A's included, so A's chain is evicted
- *   mid-copy (counted in the store's demote_missed, not put_drops). At the
- *   next boundary the demote is cancelled (kv_pool_chain_live: the blocks
- *   hold B's rows now): nothing written, no abandon counted, inflight 0.
+ *   mid-copy. At the measured copy rate the rest of the copy is made as
+ *   the pool evicts the chain (its blocks still hold A's rows), so A is
+ *   written, not missed (row 3-87). With copies timed at 1 ms a position
+ *   the rest would take over 50 ms: it is not made, the chain is counted
+ *   in the store's demote_missed (not put_drops), and at the next
+ *   boundary the demote is cancelled (kv_pool_chain_live: the blocks hold
+ *   B's rows now): lost, nothing written, no abandon counted, inflight 0.
  *
  *   (ii) taken back: C (one token, generating) runs beside A; A ends and
  *   its demote begins; A's prompt comes again, and its admission takes
@@ -67,7 +71,8 @@ static char g_dir[512];
 static KvStore g_ks;
 static xtc_app_t *g_app;
 static atomic_int g_done;
-static int g_case;   /* 0: (i); 1: (ii), (iii), (v); 2: the gate (iv); 3: idle end (vi) */
+static int g_case;   /* 0: (i) slow; 1: (ii), (iii), (v); 2: the gate (iv); 3: idle end (vi);
+                        4: (i) at the measured rate */
 
 static void clear_dir(void) {
     xtc_fs_dir_t *dd = NULL;
@@ -87,6 +92,7 @@ static void clear_dir(void) {
 static void job_init(BatchCoreJob *j, GenerationParams *gp, GenerationStats *st, atomic_int *ab,
                      int *ids, int seed) {
     for (int i = 0; i < PROMPT; i++) ids[i] = 100 + (i * 37 + seed * 101) % 2000;
+    free(j->out);   /* a job run before (case (i) runs twice) */
     memset(j, 0, sizeof(*j));
     gen_params_default(gp);
     gp->ignore_eos = true;
@@ -150,8 +156,9 @@ static Counts counts(const BatchCore *bc) {
     return c;
 }
 
-/* (i): a chain whose blocks another request takes mid-copy. */
-static void case_reuse(BatchCore *bc) {
+/* (i): a chain whose blocks another request takes mid-copy; slow: copies
+ * timed at 1 ms a position, so the rest is too long to make at eviction. */
+static void case_reuse(BatchCore *bc, int slow) {
     static BatchCoreJob jobs[2];
     static GenerationParams gp[2];
     static GenerationStats st[2];
@@ -163,8 +170,21 @@ static void case_reuse(BatchCore *bc) {
     job_init(&jobs[1], &gp[1], &st[1], &ab[1], ids[1], 2);
     gp[1].max_tokens = 4;
     batch_core_add(bc, &jobs[1]);
+    if (slow) batch_core_demote_set_rate(bc, 1e-3);
     batch_core_iterate(bc);   /* A ends, B starts, A's demote begins; B's prompt evicts it */
     Counts c = counts(bc);
+    if (!slow) {
+        TEST_ASSERT(c.done == 1 && c.missed == 0, "(i) the copy is finished as A is evicted");
+        for (int i = 0;
+             i < 2000 && (atomic_load(&g_ks.inflight) > 0 || atomic_load(&g_ks.puts) < 1); i++)
+            sleep_ms(2);
+        batch_core_iterate(bc);
+        c = counts(bc);
+        TEST_ASSERT(c.lost == 0 && c.puts == 1 && c.drops == 0 && c.inflight == 0,
+                    "(i) A is written, not lost");
+        run_out(bc);
+        return;
+    }
     TEST_ASSERT(c.inflight > 0, "(i) A's demote is under way");
     TEST_ASSERT_EQ((int)c.missed, 1, "(i) A's chain was evicted mid-copy (demote_missed)");
     batch_core_iterate(bc);   /* the boundary that finds A's blocks reused */
@@ -217,8 +237,9 @@ static void case_taken_back(BatchCore *bc) {
      * D's 192-position chain three pieces. With a step that size seen (A's
      * prompt) the pieces would come too late: at 0.2 ms a position (38 ms
      * whole) D's chain is copied whole at that boundary and written, not
-     * lost; at 0.3 ms (58 ms whole, over DEMOTE_PIECE_MAX_S) it goes in
-     * pieces as before, and E's step takes it: lost (row 3-76). */
+     * lost; at 0.6 ms (115 ms whole, over DEMOTE_PIECE_MAX_S) it goes in
+     * pieces as before, and E's step takes it with the rest of the copy
+     * still too long to make then (about 70 ms): lost (rows 3-76, 3-87). */
     static BatchCoreJob more[4];
     static GenerationParams mgp[4];
     static GenerationStats mst[4];
@@ -233,7 +254,7 @@ static void case_taken_back(BatchCore *bc) {
         mgp[2 * k + 1].max_tokens = 4;
         batch_core_add(bc, &more[2 * k + 1]);
         const Counts c0 = counts(bc);
-        batch_core_demote_set_rate(bc, k == 0 ? 0.2e-3 : 0.3e-3);
+        batch_core_demote_set_rate(bc, k == 0 ? 0.2e-3 : 0.6e-3);
         batch_core_iterate(bc);   /* D ends, E is admitted; D's copy whole, or a first piece */
         const Counts c1 = counts(bc);
         batch_core_iterate(bc);   /* the boundary that finds the blocks reused, if they were */
@@ -243,7 +264,7 @@ static void case_taken_back(BatchCore *bc) {
                         "(v) at 38 ms whole it is copied whole at that boundary, not lost");
         else
             TEST_ASSERT(c1.done == c0.done && c2.lost == c0.lost + 1,
-                        "(v) at 58 ms it goes in pieces, and E's step takes it: lost");
+                        "(v) at 115 ms it goes in pieces, and E's step takes it: lost");
         run_out(bc);
         for (int i = 0; i < 2000 && atomic_load(&g_ks.inflight) > 0; i++) sleep_ms(2);
     }
@@ -327,7 +348,8 @@ static void *driver(void *arg) {
     BatchCore *bc = core(&pc);
     TEST_ASSERT(bc != NULL, "a paged core demoting to the store");
     if (bc) {
-        if (g_case == 0) case_reuse(bc);
+        if (g_case == 0) case_reuse(bc, 1);
+        else if (g_case == 4) case_reuse(bc, 0);
         else if (g_case == 1) case_taken_back(bc);
         else if (g_case == 3) case_idle_end(bc);
         else case_gate(bc);
@@ -393,6 +415,7 @@ int main(void) {
     run_case(1);
     run_case(2);
     run_case(3);
+    run_case(4);
     remove(g_dir);
     tokenizer_free(&T);
     loaded_model_free(&M);

@@ -456,7 +456,11 @@ AWS c7i.4xlarge serving SmolLM2-1.7B, 8 conversations taking turns on 4 clients 
 later turns at a median 670 ms instead of 859 without the copies (99th percentile 1289 instead
 of 2464 ms); letting the copies start beside waiting checkpoints, rather than only onto an idle
 disk, ran about half again as many, and the later turns started sooner in each of 4 rounds
-(medians 954 against 775 ms, 99th percentile 2551 against 1489 ms).
+(medians 954 against 775 ms, 99th percentile 2551 against 1489 ms). A copy the cache
+overruns (a request loading another conversation back from disk takes its blocks) is
+finished at that moment when its rest takes under 50 ms, so it is written rather than lost:
+there 13.5 copies a run were written instead of 8.5, and the later turns started at a median
+681 ms instead of 777 (99th percentile 1051 against 1286 ms).
 With 16 clients and 48 conversations (`--kv-disk-mb 16384`) the copies run about
 half again as often, but most of the cache's evictions still come too fast for one, and
 the later turns start within the noise of no copies at all; with the default `--kv-disk-mb`

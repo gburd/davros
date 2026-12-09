@@ -2694,15 +2694,21 @@ static void demote_cancel(BatchCore *bc) {
     bc->dm.put = NULL;
 }
 
-/* The pool's eviction callback: a sequence evicted before it was demoted
- * leaves the cache with no copy of its own on disk; counted in the
- * store's demote_missed when it was long enough to be one. Not in
- * put_drops, which counts checkpoints the store failed to write: the
- * store may well hold this sequence's prompt already (review
+static int demote_copy(BatchCore *bc, int to);
+static int demote_rescue(BatchCore *bc, int b);
+
+/* The pool's eviction callback, called while the evicted sequence's
+ * blocks still hold its rows: the demote under way finishes here when
+ * the sequence is its own (demote_rescue). Any other sequence evicted
+ * before a demote wrote it leaves the cache with no copy of its own on
+ * disk; counted in the store's demote_missed when it was long enough to
+ * be one. Not in put_drops, which counts checkpoints the store failed to
+ * write: the store may well hold this sequence's prompt already (review
  * w8-batch2-6 F4). */
-static void demote_missed(void *ud, const int *table, int n, const int *tokens, KvKey key) {
-    (void)table; (void)tokens; (void)key;
+static void demote_evicted(void *ud, const int *table, int n, const int *tokens, KvKey key) {
+    (void)tokens; (void)key;
     BatchCore *bc = (BatchCore *)ud;
+    if (demote_rescue(bc, table[n - 1])) return;
     if (n * bc->pool.block_size >= bc->dm.store->min_tokens)
         atomic_fetch_add(&bc->dm.store->demote_missed, 1);
 }
@@ -2737,8 +2743,9 @@ static void demote_track(BatchCore *bc) {
  * near chain whose pieces would not end before the allocator reaches it
  * is copied whole at once when that is quick enough. With no job running
  * the copy is whole. A chain under way that was taken again (its last block
- * held) is abandoned; one evicted under it is lost (and demote_missed
- * counted it): an admission larger than any of late. */
+ * held) is abandoned; one the allocator reaches mid-copy is finished then
+ * when the rest is quick (demote_rescue), else lost (and demote_missed
+ * counted it). */
 static void demote_step(BatchCore *bc) {
     if (!bc->dm.store) return;
     atomic_store(&bc->dm.wasted, bc->pool.demote_wasted);
@@ -2812,8 +2819,15 @@ static void demote_step(BatchCore *bc) {
         bc->dm.whole = whole;
     }
     const int total = bc->dm.n * bs;
-    const int to = bc->dm.whole || atomic_load(&bc->n_active) == 0 || total - bc->dm.at <= piece
-                       ? total : bc->dm.at + piece;
+    demote_copy(bc, bc->dm.whole || atomic_load(&bc->n_active) == 0 || total - bc->dm.at <= piece
+                        ? total : bc->dm.at + piece);
+}
+
+/* Copies the demote under way's positions [dm.at, to), timed into
+ * dm.pos_s; at its end hands the copy to the store and marks the chain.
+ * Returns 1 when the copy ended written. */
+static int demote_copy(BatchCore *bc, int to) {
+    const int total = bc->dm.n * bc->pool.block_size;
     RunState s;
     memset(&s, 0, sizeof(s));
     kv_pool_attach(&bc->pool, &s, bc->dm.table);
@@ -2823,12 +2837,33 @@ static void demote_step(BatchCore *bc) {
     const double per = (now_s() - t0) / (double)(to - bc->dm.at);
     bc->dm.pos_s = bc->dm.pos_s > 0 ? 0.7 * bc->dm.pos_s + 0.3 * per : per;
     bc->dm.at = to;
-    if (to < total) return;
+    if (to < total) return 0;
     KvDiskCkpt *put = bc->dm.put;
     bc->dm.put = NULL;
     const int put_ok = kvstore_put_end(bc->dm.store, put, bc->dm.key) == 0;
     if (put_ok) atomic_fetch_add(&bc->dm.done, 1);
     kv_pool_set_demoted(&bc->pool, bc->dm.table, bc->dm.n, put_ok);
+    return put_ok;
+}
+
+/* From the pool's eviction callback, block b about to be handed out
+ * again with its rows intact: when b is in the chain the demote under way
+ * copies, the rest of the copy is made now if that takes at most
+ * DEMOTE_PIECE_MAX_S, and the chain is written instead of lost. Measured
+ * on master 9d3a6802 (c7i, SmolLM2-1.7B, returning conversations): every
+ * copy lost at 4 clients (5 a run) and 6 of 7 at 16 were taken by one
+ * admission loading a conversation back from disk (22-33 blocks in one
+ * slot_load_disk), 1-3 boundaries after the copy began; no margin at its
+ * start foresees those. Returns 1 when the chain was written here. */
+static int demote_rescue(BatchCore *bc, int b) {
+    if (!bc->dm.put) return 0;
+    int i = 0;
+    while (i < bc->dm.n && bc->dm.table[i] != b) i++;
+    if (i == bc->dm.n || !kv_pool_chain_live(&bc->pool, bc->dm.table, bc->dm.gen, bc->dm.n))
+        return 0;
+    const int total = bc->dm.n * bc->pool.block_size;
+    if (bc->dm.pos_s * (total - bc->dm.at) > DEMOTE_PIECE_MAX_S) return 0;
+    return demote_copy(bc, total);
 }
 
 int batch_core_demote_to(BatchCore *bc, KvStore *store) {
@@ -2841,7 +2876,7 @@ int batch_core_demote_to(BatchCore *bc, KvStore *store) {
     bc->dm.gen = (int *)malloc(nb * sizeof(int));
     bc->dm.tokens = (int *)malloc(nb * (size_t)bc->pool.block_size * sizeof(int));
     if (!bc->dm.table || !bc->dm.gen || !bc->dm.tokens ||
-        kv_pool_on_evict(&bc->pool, demote_missed, bc) != 0) {
+        kv_pool_on_evict(&bc->pool, demote_evicted, bc) != 0) {
         free(bc->dm.table); free(bc->dm.gen); free(bc->dm.tokens);
         bc->dm.table = bc->dm.gen = bc->dm.tokens = NULL;
         return -1;

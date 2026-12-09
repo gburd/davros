@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: a demote the cache overruns is finished at eviction (wip/w9-demote, row 3-87)
+
+- What: the block cache's eviction callback (kv_pool_on_evict, called before the block is reused,
+  with the chain still intact) now finishes the demote under way when the evicted block is in its
+  chain and the rest takes at most DEMOTE_PIECE_MAX_S (demote_rescue), so the chain is written
+  instead of lost. demote_step's copy moved into demote_copy, which both call.
+- Why: probes on master 9d3a6802 (c7i, SmolLM2-1.7B, returning conversations): every copy lost
+  at c4 (5 a run) and 6 of 7 at c16 were taken by one admission loading a conversation back from
+  disk (slot_load_disk, 22-33 blocks), 1-3 boundaries after the copy began. The row's idea
+  (reserve an admitting step's blocks before demote_step looks) does not reach those: admit()
+  already runs before demote_step, and the killing admission comes later. c7i, 6 rotated rounds
+  after an A/A: ret c4 copies 8.5 -> 13.5, lost 5 -> 1, later-turn TTFT p50 777 -> 681 ms (5/6),
+  p99 1286 -> 1051 (5/6); ret c16 lost 8 -> 1.5, p99 2088 -> 1913; cost c4 longest gap 337 ->
+  310 ms (5/6). Dropping 3-76's whole-copy rule with the rescue in place measured no better
+  (cost c4 gap p99 +4.5 ms in 6/6), so it stays. Row 3-85's gate on top lost the gap gain (337 ->
+  335) and kept more losses at c16 (6 a run): not shipped.
+- Affected: src/engine/batch_core.c, tests/test_batch_core_demote.c, CHANGELOG.md (3-62's entry),
+  docs/WEBUI_GUIDE.md.
+
 ### 2026-12-09: CUDA Q4_K and Q6_K GEMV on 8-bit activations (wip/w9-cuda-gemv, row 5-184)
 
 - What: cu_kernels.cu gains `cu_quant_q8k` (activations to 8-bit blocks of 256, the codes and
