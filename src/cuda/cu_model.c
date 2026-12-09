@@ -2284,6 +2284,43 @@ static void mm(CuModel *m, const CuW *wt, const float *x, float *out, int rows, 
     gemm_rows(m, wt, nd, rows - nd, out, acc);
 }
 
+/* Whether mm() runs weight wt for a step of n rows on cu_gemv_kq8 (a Q4_K
+ * or Q6_K weight on 8-bit activations, every row on the GEMV). */
+static int on_kq8(const CuModel *m, const CuW *wt, int n) {
+    if ((wt->wt != CU_WT_Q4K && wt->wt != CU_WT_Q6K) || !m->q8_act || n > CU_GEMV_MAX_ROWS)
+        return 0;
+    const int g = gemm_from(m, wt), nd = m->n_gr < n ? m->n_gr : n;
+    return n < g && (nd == n || g > m->max_rows);
+}
+
+/* A layer's Q, K and V projections of m->xb in one cu_gemv_kq8_segs
+ * launch when mm() would run each on cu_gemv_kq8: K and V are a fraction
+ * of Q's rows on models with few KV heads (a 7B's 512 of 3584), and their
+ * own launches fill few SMs of the device. Each output keeps the bits of
+ * its own launch. Returns 0, having run nothing, when they do not all
+ * take that kernel. */
+static int qkv_segs(CuModel *m, const CuLayer *y, int n) {
+    const CuW *ws[3] = { &y->wq, &y->wk, &y->wv };
+    for (int i = 0; i < 3; i++)
+        if (!on_kq8(m, ws[i], n)) return 0;
+    void *st = (void *)m->dev->stream;
+    const float *x = m->xb;
+    if (m->xq_of != x || m->xq_rows != n || !m->xq_k) {
+        CHK(cu_quant_q8k(st, x, m->xq, y->wq.n, n));
+        m->xq_of = x;
+        m->xq_rows = n;
+        m->xq_k = 1;
+    }
+    const void *w[3] = { y->wq.q, y->wk.q, y->wv.q };
+    const int wt[3] = { y->wq.wt, y->wk.wt, y->wv.wt }, d[3] = { y->wq.d, y->wk.d, y->wv.d };
+    float *out[3] = { m->q, m->k, m->v };
+    const int rc = cu_gemv_kq8_segs(st, w, wt, m->xq, out, y->wq.n, d, 3, n);
+    CHK(rc < 0 ? -1 : 0);
+    for (int i = 0; rc == 1 && i < 3; i++)   /* a tuning the fused launch does not run */
+        CHK(cu_gemv_kq8(st, w[i], wt[i], m->xq, out[i], y->wq.n, d[i], n, 0));
+    return 1;
+}
+
 /* A row-parallel projection's output added to the residual m->x: the
  * whole sum on one device (tp_n 1), else this rank's partial into
  * tp_part and the group's all-reduce added to m->x. Every rank's x then
@@ -2337,9 +2374,11 @@ static void record_attn(CuModel *m, int l, int n) {
     const CuLayer *y = &m->L[l];
     CHK(cu_rmsnorm(st, m->x, y->rms_att, m->xb, dim, n, eps));
     m->xh_of = m->xq_of = m->xr_of = NULL;
-    mm(m, &y->wq, m->xb, m->q, n, 0);
-    mm(m, &y->wk, m->xb, m->k, n, 0);
-    mm(m, &y->wv, m->xb, m->v, n, 0);
+    if (!qkv_segs(m, y, n)) {
+        mm(m, &y->wq, m->xb, m->q, n, 0);
+        mm(m, &y->wk, m->xb, m->k, n, 0);
+        mm(m, &y->wv, m->xb, m->v, n, 0);
+    }
     if (y->bq) {
         CHK(cu_add_bias(st, m->q, y->bq, n, m->qd));
         CHK(cu_add_bias(st, m->k, y->bk, n, m->kv_dim));

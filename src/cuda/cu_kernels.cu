@@ -847,14 +847,13 @@ static __device__ __forceinline__ float kq_quarter_dot(const KQuarter &o, const 
 #define KQ8_WARPS 8   /* warps per block: they share the staged activations */
 #endif
 template <int R, int WR, int Q>
-__global__ void __launch_bounds__(KQ8_WARPS * 32)
-gemv_kq8_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq,
-                float *__restrict__ out, int n, int d, int rows, int rows_all, int r0, int acc) {
+static __device__ __forceinline__ void
+gemv_kq8_body(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq,
+              float *__restrict__ out, int n, int d, int rows, int rows_all, int r0, int acc,
+              int bx, int4 (*xs)[4][32], float (*xss)[KQ8_SB]) {
     constexpr int CNT = R * WR, RS = R < KQ8_STAGE ? R : KQ8_STAGE;
-    __shared__ int4 xs[RS][4][32];   /* [row][16-group of the quarter][lane]: lane-consecutive */
-    __shared__ float xss[RS][KQ8_SB];
     const int lane = threadIdx.x & 31, qt = lane & 3, sbl = lane >> 2;
-    const int j0 = (blockIdx.x * KQ8_WARPS + (threadIdx.x >> 5)) * WR;
+    const int j0 = (bx * KQ8_WARPS + (threadIdx.x >> 5)) * WR;
     const int nb = n / 256;
     const float *xsc = (const float *)(xq + (size_t)rows_all * n) + (size_t)r0 * nb;
     const int8_t *xr = xq + (size_t)r0 * n;
@@ -911,6 +910,50 @@ gemv_kq8_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq,
     q8_reduce_write<R, WR>(v, lane, j0, d, rows, r0, out, acc);
 }
 
+template <int R, int WR, int Q>
+__global__ void __launch_bounds__(KQ8_WARPS * 32)
+gemv_kq8_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq,
+                float *__restrict__ out, int n, int d, int rows, int rows_all, int r0, int acc) {
+    constexpr int RS = R < KQ8_STAGE ? R : KQ8_STAGE;
+    __shared__ int4 xs[RS][4][32];   /* [row][16-group of the quarter][lane]: lane-consecutive */
+    __shared__ float xss[RS][KQ8_SB];
+    gemv_kq8_body<R, WR, Q>(w, xq, out, n, d, rows, rows_all, r0, acc, blockIdx.x, xs, xss);
+}
+
+/* gemv_kq8_kernel over up to CU_KQ8_SEGS weights of one input (a layer's
+ * Q, K and V) in one launch: segment s owns blocks [b[s], b[s + 1]) and
+ * runs as its own launch would, with its own weights, type (q4: Q4_K,
+ * else Q6_K), outputs and rows d, so each output has the bits of
+ * cu_gemv_kq8's. */
+struct Kq8Segs {
+    const uint8_t *w[CU_KQ8_SEGS];
+    float *out[CU_KQ8_SEGS];
+    int d[CU_KQ8_SEGS], q4[CU_KQ8_SEGS], b[CU_KQ8_SEGS + 1], n_segs;
+};
+
+template <int R, int WR>
+__global__ void __launch_bounds__(KQ8_WARPS * 32)
+gemv_kq8_segs_kernel(Kq8Segs sg, const int8_t *__restrict__ xq, int n, int rows, int rows_all,
+                     int r0) {
+    constexpr int RS = R < KQ8_STAGE ? R : KQ8_STAGE;
+    __shared__ int4 xs[RS][4][32];
+    __shared__ float xss[RS][KQ8_SB];
+    /* Constant indices: a runtime index into the parameter struct would
+     * copy it to local memory. */
+    const int s = CU_KQ8_SEGS > 2 && (int)blockIdx.x >= sg.b[2] && sg.n_segs > 2 ? 2
+                  : (int)blockIdx.x >= sg.b[1] && sg.n_segs > 1               ? 1
+                                                                              : 0;
+    const uint8_t *w = s == 0 ? sg.w[0] : s == 1 ? sg.w[1] : sg.w[2];
+    float *out = s == 0 ? sg.out[0] : s == 1 ? sg.out[1] : sg.out[2];
+    const int d = s == 0 ? sg.d[0] : s == 1 ? sg.d[1] : sg.d[2];
+    const int q4 = s == 0 ? sg.q4[0] : s == 1 ? sg.q4[1] : sg.q4[2];
+    const int bx = (int)blockIdx.x - (s == 0 ? 0 : s == 1 ? sg.b[1] : sg.b[2]);
+    if (q4)
+        gemv_kq8_body<R, WR, 4>(w, xq, out, n, d, rows, rows_all, r0, 0, bx, xs, xss);
+    else
+        gemv_kq8_body<R, WR, 6>(w, xq, out, n, d, rows, rows_all, r0, 0, bx, xs, xss);
+}
+
 /* Weight rows per warp for gemv_kq8_kernel by input rows (R = 1, 2, 4, 8,
  * 16); DAVROS_CU_KQ8_WR overrides (each 1, 2 or 4: tuning). */
 static int g_kq8_wr[5] = { 1, 2, 2, 2, 2 };
@@ -935,7 +978,51 @@ static void gemv_kq8_rows(cudaStream_t s, const uint8_t *w, const int8_t *x, flo
     else gemv_kq8_launch<16, Q>(g_kq8_wr[4], s, w, x, out, n, d, nr, rows, r0, acc);
 }
 
+template <int R, int WR>
+static void gemv_kq8_segs_launch(cudaStream_t st, const Kq8Segs &sg, const int8_t *x, int n,
+                                 int rows) {
+    gemv_kq8_segs_kernel<R, WR><<<(unsigned)sg.b[sg.n_segs], KQ8_WARPS * 32, 0, st>>>(
+        sg, x, n, rows, rows, 0);
+}
+
+template <int R>
+static int gemv_kq8_segs_wr(cudaStream_t st, Kq8Segs &sg, int wr, const int8_t *x, int n,
+                            int rows) {
+    if (wr != 1 && wr != 2) return 1;   /* DAVROS_CU_KQ8_WR's 4: the caller's own launches */
+    sg.b[0] = 0;
+    for (int s = 0; s < sg.n_segs; s++)
+        sg.b[s + 1] = sg.b[s] + (sg.d[s] + KQ8_WARPS * wr - 1) / (KQ8_WARPS * wr);
+    if (wr == 1) gemv_kq8_segs_launch<R, 1>(st, sg, x, n, rows);
+    else gemv_kq8_segs_launch<R, 2>(st, sg, x, n, rows);
+    return 0;
+}
+
 static void kq8_once(void) { wr_read("DAVROS_CU_KQ8_WR", g_kq8_wr); }
+
+extern "C" int cu_gemv_kq8_segs(void *st, const void *const *w, const int *wt, const void *xq,
+                                float *const *out, int n, const int *d, int n_segs, int rows) {
+    if (n_segs < 1 || n_segs > CU_KQ8_SEGS || n % 256 || rows < 1 || rows > CU_GEMV_MAX_ROWS)
+        return -1;
+    static std::once_flag once;
+    std::call_once(once, kq8_once);
+    Kq8Segs sg;
+    sg.n_segs = n_segs;
+    for (int s = 0; s < n_segs; s++) {
+        if (wt[s] != CU_WT_Q4K && wt[s] != CU_WT_Q6K) return -1;
+        sg.w[s] = (const uint8_t *)w[s];
+        sg.out[s] = out[s];
+        sg.d[s] = d[s];
+        sg.q4[s] = wt[s] == CU_WT_Q4K;
+    }
+    const int8_t *x = (const int8_t *)xq;
+    int rc;
+    if (rows == 1) rc = gemv_kq8_segs_wr<1>(ST(st), sg, g_kq8_wr[0], x, n, rows);
+    else if (rows == 2) rc = gemv_kq8_segs_wr<2>(ST(st), sg, g_kq8_wr[1], x, n, rows);
+    else if (rows <= 4) rc = gemv_kq8_segs_wr<4>(ST(st), sg, g_kq8_wr[2], x, n, rows);
+    else if (rows <= 8) rc = gemv_kq8_segs_wr<8>(ST(st), sg, g_kq8_wr[3], x, n, rows);
+    else rc = gemv_kq8_segs_wr<16>(ST(st), sg, g_kq8_wr[4], x, n, rows);
+    return rc ? rc : LAUNCHED();
+}
 
 extern "C" int cu_gemv_kq8(void *st, const void *w, int wt, const void *xq, float *out, int n,
                            int d, int rows, int acc) {

@@ -67,6 +67,15 @@ int cu_quant_q8k(void *st, const float *x, void *xq, int n, int rows);
  * Q4_K and Q6_K row dots. A row's bits do not depend on rows. */
 int cu_gemv_kq8(void *st, const void *w, int wt, const void *xq, float *out, int n, int d, int rows,
                 int acc);
+/* cu_gemv_kq8 (acc 0) of n_segs (at most CU_KQ8_SEGS) weights on one
+ * input in one launch: out[s] = w[s] (type wt[s], d[s] rows of n) . x for
+ * rows rows (at most CU_GEMV_MAX_ROWS), each output with the bits of
+ * cu_gemv_kq8's. Returns 0 when launched, 1 when DAVROS_CU_KQ8_WR asks
+ * for a form it does not run (call cu_gemv_kq8 per weight then), -1 for
+ * bad arguments or a failed launch. */
+#define CU_KQ8_SEGS 3
+int cu_gemv_kq8_segs(void *st, const void *const *w, const int *wt, const void *xq,
+                     float *const *out, int n, const int *d, int n_segs, int rows);
 /* Whether the current device runs the int8 tensor-core GEMV: this build
  * holds code for it compiled for compute 8.0 or newer. */
 int cu_gemv_q8_mma_usable(void);

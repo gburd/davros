@@ -34,7 +34,9 @@
  *      reference on the dequantized weights; and Q4_K and Q6_K on 8-bit
  *      activations in blocks of 256 (cu_quant_q8k, cu_gemv_kq8) the same,
  *      the reference on the dequantized activations, and the quantizer's
- *      codes and scales those of the CPU's tn_quantize_q8k;
+ *      codes and scales those of the CPU's tn_quantize_q8k; the same GEMV
+ *      over three weights in one launch (cu_gemv_kq8_segs) gives each
+ *      output the bits of its own launch;
  *   6. the K-quant GEMM on F16 tensor cores (cu_kq_gemm) over Q4_K, Q6_K,
  *      Q8_0, Q4_0 and Q5_0 weights: every row count 1..CU_KQ_MAX_ROWS has the one-row
  *      bits, acc adds, one row is within float rounding of a double
@@ -834,6 +836,46 @@ static void kq8_type(int wt, const char *name, const float *x, const float *x_d,
     free(xq); free(cpu);
 }
 
+/* cu_gemv_kq8_segs: Q4_K, Q6_K and Q4_K weights of FD, FD - 64 and 33
+ * rows (each a prefix of its weight) in one launch, at 1..GR rows: every
+ * output with the bits of cu_gemv_kq8's on its own weight. */
+static void kq8_segs(const float *x_d, float *wf) {
+    enum { S = 3 };
+    const int wt[S] = { CU_WT_Q4K, CU_WT_Q6K, CU_WT_Q4K }, d[S] = { FD, FD - 64, 33 };
+    void *w_d[S] = { NULL, NULL, NULL };
+    float *o_d[S], *ref_d = (float *)dev_copy(NULL, (size_t)GR * FD * 4);
+    void *xq_d = dev_copy(NULL, (size_t)GR * GN + (size_t)GR * (GN / 256) * 4);
+    float *a = (float *)malloc((size_t)GR * FD * 4), *b = (float *)malloc((size_t)GR * FD * 4);
+    int ok = ref_d && xq_d && a && b;
+    for (int s = 0; s < S; s++) {
+        o_d[s] = (float *)dev_copy(NULL, (size_t)GR * FD * 4);
+        ok = ok && o_d[s] && fw_make(wt[s], &w_d[s], wf) == 0;
+    }
+    TEST_ASSERT(ok, "fused 8-bit K-quant GEMV: buffers and weights");
+    int same = 0, total = 0;
+    for (int r = 1; ok && r <= GR; r++) {
+        ok = cu_quant_q8k(NULL, x_d, xq_d, GN, r) == 0 &&
+             cu_gemv_kq8_segs(NULL, (const void *const *)w_d, wt, xq_d, o_d, GN, d, S, r) == 0;
+        for (int s = 0; ok && s < S; s++) {
+            ok = cu_gemv_kq8(NULL, w_d[s], wt[s], xq_d, ref_d, GN, d[s], r, 0) == 0 &&
+                 cudaMemcpy(a, o_d[s], (size_t)r * d[s] * 4, cudaMemcpyDeviceToHost) ==
+                     cudaSuccess &&
+                 cudaMemcpy(b, ref_d, (size_t)r * d[s] * 4, cudaMemcpyDeviceToHost) ==
+                     cudaSuccess;
+            same += ok && memcmp(a, b, (size_t)r * d[s] * 4) == 0;
+            total++;
+        }
+    }
+    printf("  fused 8-bit K-quant GEMV (Q4_K, Q6_K, Q4_K of %d, %d, %d rows): 1..%d rows, "
+           "%d/%d outputs bit-identical to their own launches\n", d[0], d[1], d[2], GR, same,
+           total);
+    TEST_ASSERT(ok, "fused 8-bit K-quant GEMV steps");
+    TEST_ASSERT(same == S * GR, "fused 8-bit K-quant GEMV: each output, its own launch's bits");
+    for (int s = 0; s < S; s++) { cudaFree(w_d[s]); cudaFree(o_d[s]); }
+    cudaFree(ref_d); cudaFree(xq_d);
+    free(a); free(b);
+}
+
 static void fgemv_parts(void) {
     float *wf = (float *)malloc((size_t)FD * GN * 4), *x = (float *)malloc((size_t)GR * GN * 4);
     float *one = (float *)malloc((size_t)GR * FD * 4), *out = (float *)malloc((size_t)GR * FD * 4);
@@ -851,6 +893,7 @@ static void fgemv_parts(void) {
         fgemv_type(CU_WT_Q5_0, "Q5_0", x, x_d, out_d, wf, one, out);
         kq8_type(CU_WT_Q4K, "Q4_K", x, x_d, out_d, wf, one, out);
         kq8_type(CU_WT_Q6K, "Q6_K", x, x_d, out_d, wf, one, out);
+        kq8_segs(x_d, wf);
     }
     cudaFree(x_d); cudaFree(out_d);
     free(wf); free(x); free(one); free(out);

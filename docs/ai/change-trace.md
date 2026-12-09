@@ -4,6 +4,28 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: CUDA Q, K and V decode GEMVs in one launch (wip/w9-gemv2, row 5-188)
+
+- What: `gemv_kq8_kernel`'s body moves into `gemv_kq8_body` (forceinline), which
+  `gemv_kq8_kernel` and the new `gemv_kq8_segs_kernel` call. `cu_gemv_kq8_segs` runs up to
+  CU_KQ8_SEGS (3) Q4_K/Q6_K weights on one 8-bit input in one launch: segment s owns a range of
+  blocks and runs as its own launch would (same block shape, same reduction), so each output keeps
+  `cu_gemv_kq8`'s bits. `record_attn` calls `qkv_segs`, which takes it when `mm()` would run wq,
+  wk and wv each on `cu_gemv_kq8` (`on_kq8`); otherwise the three `mm()` calls as before. A
+  DAVROS_CU_KQ8_WR of 4 for the step's rows makes `cu_gemv_kq8_segs` return 1 and the three
+  launches run.
+- Why: on models with few KV heads K and V are a fraction of Q's rows (a 7B's 512 of 3584): on a
+  T4 their one-row launches ran 64 blocks for 8.7 us each, about 124 GB/s, two a layer. T4, 6
+  rounds with an A/A (medians within 0.3%): Qwen2.5-7B Q4_K_M and Q6_K -0.4..-1.2% at 1 to 16
+  rows, SmolLM2-1.7B Q4_K_M -1.9..-2.7% at 4 to 16 rows (its one-row cell is noise).
+- Note that the first form indexed the kernel's parameter struct by a runtime segment number,
+  which put the struct in a 96-byte stack frame: SmolLM2-1.7B's fused launch took 125 us against
+  the three launches' 56. Selecting each field by constant indices removed the frame (38 us).
+- Checked: test_cu_ops part 5 (Q4_K, Q6_K and Q4_K weights of 201, 137 and 33 rows, 1 to 16
+  rows: 48/48 outputs bit-identical to their own launches).
+- Affected: src/cuda/cu_kernels.cu, include/cuda/cu_kernels.h, src/cuda/cu_model.c,
+  tests/test_cu_ops.c.
+
 ### 2026-12-09: CUDA K-quant integer GEMV through 16 rows (wip/w9-gemv2, row 5-187)
 
 - What: `gemm_from` returns CU_GEMV_MAX_ROWS + 1 for Q4_K and Q6_K weights on 8-bit activations,
