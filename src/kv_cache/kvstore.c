@@ -772,7 +772,9 @@ int kvstore_key(KvKey k, uint64_t *out) {
 /* The longest prefix of tokens a checkpoint under key holds, asked of the
  * server pid. The call queues behind every put cast before it, so it
  * returns only once those are written and their bytes released: the caller
- * parks until then (a proc, never the device thread). */
+ * parks until then (a proc, never the device thread). No timeout: a live
+ * server always replies, a full caller mailbox included (libxtc a3d44713,
+ * report 41), and a dead one ends the call with its DOWN (row 3-80). */
 static int held_prefix(xtc_pid_t pid, uint64_t key, const int *tokens, int n) {
     KvLoadReq r = { 'C', key, tokens, n, 0, n, NULL, NULL };
     void *rep = NULL;

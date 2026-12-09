@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: the store DST runs with libxtc's buggify on (wip/w9-xtc28, row 3-80)
+
+- What: `kvstore_bug0` turns libxtc's buggify on by default (`DST_KV_BUGGIFY=0` turns it off),
+  so `make check-dst` and check-dst-bugs run the store under every site, `proc.mbox.spurious_full`
+  among them. In half the runs 1 to all of the clients have a 4-message mailbox kept full by a
+  filler proc, so the store's replies meet a full caller mailbox. kvstore's two
+  `xtc_svr_call(..., -1)` calls (held_prefix, kvstore_fetch) keep timeout -1: since libxtc
+  a3d44713 a live server's reply passes the caller's cap (report 41) and a dead server ends the
+  call with its DOWN.
+- Interim: S6 is exempted in a corrupt-I/O run when the bytes agree and every file the index
+  misses carries the run's model key on disk: a corrupt read of a header field no hash covers
+  (seed 0xadc4fd6ac6b6347a) indexes our checkpoint as another model's. Row 3-100 removes it.
+- Verified: with libxtc's planted bug 229 (REPLYCAP: a reply obeys the cap again) forced on,
+  `kvstore_bug0 50` fails on its first seed, 0xda75c0 (liveness, 4 of 8 clients; 2 of 8 with
+  buggify off); without it 50 seeds pass and the 200-seed per-seed sweep has no failure.
+- Affected: tests/dst/kvstore.c, src/kv_cache/kvstore.c (comment).
+
 ### 2026-12-09: the disk store's drain stops once its mailbox is empty (wip/w9-xtc28, row 3-99)
 
 - What: on the app's drain the kvstore server stayed for the engine's shutdown checkpoints and then
