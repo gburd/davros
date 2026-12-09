@@ -287,7 +287,7 @@ static inline size_t gguf_block_size(GGUFType t) {
         /* PrismML's group-128 packing (see gguf_quant.c's gguf_dequant_q2_0
          * comment). Mainline ggml's group-64 layout is detected per tensor
          * by gguf_reader.c's q2_0_size(). */
-        case GGUF_TYPE_Q2_0: return 2 + 32;  /* scale(f16) + 32 bytes (2 bits × 128) = 128 weights */
+        case GGUF_TYPE_Q2_0: return 2 + 32;  /* scale(f16) + 32 bytes (2 bits x 128) */
         case GGUF_TYPE_NVFP4: return 4 + 32; /* d[4] UE4M3 + qs[32] E2M1 = 64 weights */
         case GGUF_TYPE_MXFP4: return 1 + 16; /* e E8M0 + qs[16] E2M1 = 32 weights */
         case GGUF_TYPE_I8:   return 1;
