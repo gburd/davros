@@ -215,6 +215,7 @@ typedef struct {
     int    ctx_size;           /* --ctx-size <N>: context length (0 = auto)     */
     int    kv_type;            /* --kv-type f32|i8|i4 (KVCacheType, default f32) */
     const char *device;        /* --device cpu|vulkan[:N] (default cpu) */
+    long long   device_cache_mb; /* --device-cache-mb <N> (-1: the default cap, 0: none) */
     const char *gpu_attention; /* --gpu-attention head|gqa (default head) */
     int         gpu_layers;    /* --gpu-layers n|all: last n layers on the GPU (GPU_LAYERS_*) */
     /* --gpu-layers n1,n2,...: layers per --device list entry (ROADMAP 5.6);

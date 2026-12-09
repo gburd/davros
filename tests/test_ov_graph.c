@@ -8,7 +8,9 @@
 #include "core/gguf_quant.h"
 #include "core/gguf_reader.h"
 #include "core/weights.h"
+#include "ov/ov_cache.h"
 #include "ov/ov_graph.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -100,8 +102,64 @@ static void test_unread_types_refused(void) {
     TEST_ASSERT(!supported, "Q2_0 projections are refused");
 }
 
+/* A file of `bytes` zeros at dir/name. */
+static void put_file(const char *dir, const char *name, size_t bytes) {
+    char path[600];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    FILE *f = fopen(path, "wb");
+    for (size_t i = 0; f && i < bytes; i++) fputc(0, f);
+    if (f) fclose(f);
+}
+
+static int file_there(const char *dir, const char *name) {
+    char path[600];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    FILE *f = fopen(path, "rb");
+    if (f) fclose(f);
+    return f != NULL;
+}
+
+/* The graph cache's cap (row 5-50): ov_cache_evict() removes the least
+ * recently used .ovblob files first, down to the cap; a kept file stays
+ * even when it is the oldest; a file not named as a graph stays. Three
+ * graphs of 100 bytes, used a, b, c in that order (1.1 s apart: some file
+ * systems keep whole seconds), then a used again. */
+static void test_cache_cap(void) {
+    const char *dir = tn_test_tmp("ov_cache_test");
+    (void)tn_test_rmtree(dir);
+    (void)xtc_fs_mkdir(dir);
+    const char *a = "000000000000000a-000000000000000a.ovblob";
+    const char *b = "000000000000000b-000000000000000b.ovblob";
+    const char *c = "000000000000000c-000000000000000c.ovblob";
+    char path[600];
+    put_file(dir, "notes.txt", 1000);
+    put_file(dir, a, 100);
+    (void)xtc_thrd_sleep_ns(1100000000LL);
+    put_file(dir, b, 100);
+    (void)xtc_thrd_sleep_ns(1100000000LL);
+    put_file(dir, c, 100);
+    (void)xtc_thrd_sleep_ns(1100000000LL);
+    snprintf(path, sizeof(path), "%s/%s", dir, a);
+    ov_cache_touch(path);
+    TEST_ASSERT(ov_cache_blob_name(a) && !ov_cache_blob_name("notes.txt") &&
+                !ov_cache_blob_name("000000000000000a-000000000000000a.ovblob.12.tmp"),
+                "only the module's graph files are cache files");
+    TEST_ASSERT(ov_cache_evict(dir, 300, NULL, 0) == 300 && file_there(dir, b),
+                "under the cap nothing goes");
+    TEST_ASSERT(ov_cache_evict(dir, 200, NULL, 0) == 200 && !file_there(dir, b) &&
+                file_there(dir, a) && file_there(dir, c),
+                "the least recently used graph goes first");
+    const char *keep[] = { c };
+    TEST_ASSERT(ov_cache_evict(dir, 50, keep, 1) == 100 && file_there(dir, c) &&
+                !file_there(dir, a),
+                "a graph in use stays though it is the least recently used, and past the cap");
+    TEST_ASSERT(file_there(dir, "notes.txt"), "a file that is not a graph stays");
+    (void)tn_test_rmtree(dir);
+}
+
 int main(void) {
     RUN_TEST(test_converted_types_build);
     RUN_TEST(test_unread_types_refused);
+    RUN_TEST(test_cache_cap);
     TEST_SUMMARY();
 }

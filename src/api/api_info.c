@@ -448,6 +448,11 @@ char *api_config_json(const ApiContext *ctx) {
         jb_raw(&jb, ","); jb_key(&jb, "name"); jb_str(&jb, ctx->prefill_name);
         jb_raw(&jb, ","); jb_key(&jb, "min_rows"); jb_int(&jb, ctx->prefill_min_rows);
         jb_raw(&jb, ","); jb_key(&jb, "max_rows"); jb_int(&jb, ctx->prefill_max_rows);
+        /* --device-cache-mb as given; null: the module's default cap (32768 MiB for OpenVINO). */
+        const long long cmb = dv_backend_device_cache_mb();
+        jb_raw(&jb, ","); jb_key(&jb, "cache_mb");
+        if (cmb >= 0) jb_int(&jb, cmb);
+        else jb_raw(&jb, "null");
         jb_raw(&jb, "}");
     } else {
         jb_raw(&jb, "null");

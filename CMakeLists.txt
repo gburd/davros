@@ -890,7 +890,8 @@ set(DAVROS_OPENVINO_DIR "" CACHE PATH "OpenVINO runtime directory (builds davros
 if(DAVROS_OPENVINO_DIR)
     find_library(OPENVINO_C_LIB openvino_c PATHS ${DAVROS_OPENVINO_DIR}/lib/intel64/Release
                  ${DAVROS_OPENVINO_DIR}/lib/intel64 ${DAVROS_OPENVINO_DIR}/lib NO_DEFAULT_PATH REQUIRED)
-    add_library(davros-openvino MODULE src/ov/ov_backend.c src/ov/ov_graph.c src/ov/ov_ir.c)
+    add_library(davros-openvino MODULE src/ov/ov_backend.c src/ov/ov_graph.c src/ov/ov_ir.c
+                src/ov/ov_cache.c)
     set_target_properties(davros-openvino PROPERTIES PREFIX ""
                           C_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON
                           LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
@@ -1052,7 +1053,7 @@ if(ENABLE_TESTS)
         add_executable(${TEST_NAME} ${TEST_SRC} $<TARGET_OBJECTS:davros_testlib> ${DAVROS_KCOPY_OBJS})
         if(TEST_NAME STREQUAL "test_ov_graph")
             # The OpenVINO module's graph builder, which needs no OpenVINO runtime.
-            target_sources(${TEST_NAME} PRIVATE src/ov/ov_graph.c src/ov/ov_ir.c)
+            target_sources(${TEST_NAME} PRIVATE src/ov/ov_graph.c src/ov/ov_ir.c src/ov/ov_cache.c)
         endif()
         target_link_libraries(${TEST_NAME} PRIVATE $<IF:$<BOOL:${MSVC}>,xtc,xtc_asan> Threads::Threads ${DAVROS_LIBM} ${CMAKE_DL_LIBS})
         target_compile_options(${TEST_NAME} PRIVATE ${TEST_COPTS})

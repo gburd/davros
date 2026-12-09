@@ -151,10 +151,21 @@ static int run_par(void (*fn)(void *arg, int i), void *arg, int n) {
     return rc == XTC_OK ? 0 : -1;
 }
 
+/* --device-cache-mb (DvHost.device_cache_bytes): -1 unset, 0 no cap. */
+static atomic_llong g_device_cache_mb = -1;
+
+void dv_backend_set_device_cache_mb(long long mb) { atomic_store(&g_device_cache_mb, mb); }
+long long dv_backend_device_cache_mb(void) { return atomic_load(&g_device_cache_mb); }
+
+static uint64_t device_cache_bytes(void) {
+    const long long mb = atomic_load(&g_device_cache_mb);
+    return mb < 0 ? 0 : mb == 0 ? UINT64_MAX : (uint64_t)mb << 20;
+}
+
 static const DvHost g_host = {
     sizeof(DvHost), DV_BACKEND_ABI, DV_BUILD_THIS, embed_token, rope_precompute_freqs_ff, step_gap,
     gguf_dequant, (uint32_t)sizeof(EncoderWeights), (uint32_t)sizeof(EncLayer), kv_strategy_kv_type,
-    wait_offload, run_par,
+    wait_offload, run_par, device_cache_bytes,
 };
 
 const DvHost *dv_backend_host(void) { return &g_host; }

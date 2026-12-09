@@ -159,6 +159,9 @@ void print_usage(const char *prog_name) {
     printf("                      davros-openvino (.so, .dll) next to the binary (VULKAN=1,\n");
     printf("                      CUDA=1, HIP=1 builds; CMake -DDAVROS_OPENVINO_DIR= for\n");
     printf("                      OpenVINO).\n");
+    printf("  --device-cache-mb <N> MiB the compiled device graphs in the cache may take\n");
+    printf("                      (--device openvino; default 32768); the least recently\n");
+    printf("                      used go first, never the running model's. 0: no cap\n");
     printf("  --gpu-layers <n>    With a GPU --device: put the last n layers (and the output\n");
     printf("                      layer) on the GPU and the rest on the CPU; all puts the\n");
     printf("                      whole model on the GPU, 0 none. Not given, or auto: the\n");
@@ -713,6 +716,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->fit = args->fit_target = args->fit_cache = NULL;
     args->fit_sens = args->fit_imatrix = args->fit_codes = args->fit_measure = args->fit_calib = NULL;
     args->fit_cache_mb = 0;
+    args->device_cache_mb = -1;
     args->verbose = false;
     args->log_level = XTC_LOG_INFO;
     args->seed = -1;
@@ -1030,6 +1034,12 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->gpu_attention = argv[++i];
             if (strcmp(args->gpu_attention, "head") != 0 && strcmp(args->gpu_attention, "gqa") != 0) {
                 fprintf(stderr, "Error: --gpu-attention must be head or gqa\n");
+                return TN_ERR_INVALID_CONFIG;
+            }
+        } else if (strcmp(argv[i], "--device-cache-mb") == 0 && i + 1 < argc) {
+            args->device_cache_mb = atoll(argv[++i]);
+            if (args->device_cache_mb < 0 || args->device_cache_mb > 1LL << 40) {
+                fprintf(stderr, "Error: --device-cache-mb must be 0..%lld\n", 1LL << 40);
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--kv-type") == 0 && i + 1 < argc) {

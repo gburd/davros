@@ -32,6 +32,8 @@
 #include "threading/thread_pool.h"
 #include "transformer/forward.h"
 
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -483,6 +485,23 @@ static void test_run_par(void) {
                 "run_par refuses an item count outside 1 .. DV_TP_MAX");
 }
 
+/* DvHost.device_cache_bytes (ABI 23, row 5-50): --device-cache-mb's
+ * three states as a module reads them: unset 0 (the module's default),
+ * N MiB as N << 20, and 0 (no cap) as UINT64_MAX. */
+static void test_device_cache_bytes(void) {
+    const DvHost *h = dv_backend_host();
+    TEST_ASSERT(h->abi >= DV_ABI_DEVICE_CACHE &&
+                h->size >= offsetof(DvHost, device_cache_bytes) + sizeof(h->device_cache_bytes) &&
+                h->device_cache_bytes, "the host offers device_cache_bytes");
+    if (!h->device_cache_bytes) return;
+    TEST_ASSERT(h->device_cache_bytes() == 0, "unset: the module's default");
+    dv_backend_set_device_cache_mb(5);
+    TEST_ASSERT(h->device_cache_bytes() == 5ull << 20, "5 MiB");
+    dv_backend_set_device_cache_mb(0);
+    TEST_ASSERT(h->device_cache_bytes() == UINT64_MAX, "0: no cap");
+    dv_backend_set_device_cache_mb(-1);
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     tn_simd_init();
@@ -491,6 +510,7 @@ int main(int argc, char **argv) {
     test_fence_wait();
 #endif
     test_run_par();
+    test_device_cache_bytes();
     /* The fake modules: in $DAVROS_BACKEND_PATH (CMake), else beside this
      * binary (make). */
     char mods[4096];

@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: --device-cache-mb caps the OpenVINO graph cache (wip/w9-npu, row 5-50)
+
+- What: after each graph it writes, the OpenVINO module removes the least recently used .ovblob
+  files in `<cache>/openvino` until the rest fit the cap (ov/ov_cache.c); loading a graph marks
+  its file used, the running part's graphs and non-graph files are never removed. The cap comes
+  from `--device-cache-mb` (default 32768 MiB, 0 for no cap) through DvHost.device_cache_bytes
+  (backend ABI 23; ABI_MIN stays 7, an older host gives the default). Config file key and
+  /v1/config features.device.prefill.cache_mb.
+- Why: nothing bounded the directory; one SmolLM2-1.7B model and context takes about 16 GB of
+  compiled NPU graphs and each model, context or driver adds its own.
+- Verified: see the commit (arnold gcc+clang, plants; wini MSVC eviction e2e).
+
 ### 2026-12-09: an AVX-VNNI form of the Q4_K x8 multi-token GEMM (wip/w9-prefill, row 3-95)
 
 - What: gemm8_q4k_x8_q8k_tokens's body moved to src/math/matmul_q4k_x8_tokens.inc, which

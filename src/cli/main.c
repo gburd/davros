@@ -618,6 +618,7 @@ int main(int argc, char **argv) {
                                      args.kv_offload_dir };
         kv_strategy_set_options(&kv_opt);
     }
+    dv_backend_set_device_cache_mb(args.device_cache_mb);   /* before any module loads */
     (void)tn_cache_info(); /* Phase 27.1: probe once, before any worker threads */
 
     /* --version: print version + the SIMD backend selected for this CPU, then

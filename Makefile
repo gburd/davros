@@ -727,11 +727,11 @@ build/tests/test_simd_vnni: tests/test_simd_vnni.c $(LIB_OBJS) $(XTC_LIB)
 # sources link as the module links them, without sanitizers
 # (MOD_DEFS_LINK): one that calls into davros fails here as the module's
 # DLL does on Windows (row 4-43).
-OV_GRAPH_OBJS := build/ov/ov_graph.o build/ov/ov_ir.o
-build/ov/ov_graph_defs.so: src/ov/ov_graph.c src/ov/ov_ir.c $(OV_GRAPH_OBJS)
+OV_GRAPH_OBJS := build/ov/ov_graph.o build/ov/ov_ir.o build/ov/ov_cache.o
+build/ov/ov_graph_defs.so: src/ov/ov_graph.c src/ov/ov_ir.c src/ov/ov_cache.c $(OV_GRAPH_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) -std=c99 -Iinclude -D_POSIX_C_SOURCE=200809L -fPIC -shared $(MOD_DEFS_LINK) -o $@ \
-	    src/ov/ov_graph.c src/ov/ov_ir.c -lm
+	    src/ov/ov_graph.c src/ov/ov_ir.c src/ov/ov_cache.c -lm
 build/tests/test_ov_graph: tests/test_ov_graph.c $(LIB_OBJS) $(XTC_LIB) $(OV_GRAPH_OBJS) \
                            build/ov/ov_graph_defs.so
 	@mkdir -p $(dir $@)

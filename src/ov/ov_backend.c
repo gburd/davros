@@ -28,10 +28,12 @@
  * twin, so the device thread blocks in end, as the design says.
  */
 #include "backend/backend.h"
+#include "ov/ov_cache.h"
 #include "ov/ov_graph.h"
 
 #include <ctype.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,6 +61,7 @@
 
 #define OVB_MAX_GRAPHS 16
 #define OVB_WAIT_MS    (120 * 1000)
+#define OVB_CACHE_MB   (32 * 1024)
 
 static const DvHost *g_host;
 
@@ -106,9 +109,7 @@ static void make_dir(const char *p) {
  * $XDG_CACHE_HOME/davros/openvino, else ~/.cache/davros/openvino
  * (%LOCALAPPDATA%\davros\openvino on Windows), as the rest of davros
  * places its caches. Creates the directories. "" when none applies.
- * shortcut: nothing bounds it (one SmolLM2-1.7B model and context is about
- * 16 GB on the NPU); add a size cap with eviction, as --fit-cache-mb has,
- * once graphs per past length give way to one shared graph. */
+ * Its size is capped by evict_blobs(). */
 static void cache_dir(char *out, size_t cap) {
     const char *d;
     out[0] = '\0';
@@ -250,6 +251,7 @@ struct DvDevice {
     char               cache[1024];
     char               driver[256];       /* ovb_device_driver: part of every blob's key */
     int                cache_ok;          /* cache[] can be written */
+    unsigned long long cache_cap;         /* bytes its .ovblob files may take (0: no cap) */
     int                compile_threads;   /* the device takes COMPILATION_NUM_THREADS (the NPU) */
     atomic_ullong      busy_ns, steps;
 };
@@ -331,6 +333,18 @@ static DvDevice *ovb_open(int index, char *err, size_t err_cap) {
     }
     cache_dir(d->cache, sizeof(d->cache));
     d->cache_ok = d->cache[0] && dir_writable(d->cache);
+    /* The cache's cap (row 5-50): --device-cache-mb through the host
+     * (DvHost.device_cache_bytes, ABI 23), else OVB_CACHE_MB, about two
+     * SmolLM2-1.7B models with all their graphs (one is 5 graphs of 3.3 GB
+     * on the NPU). The checks keep the default where a host has no field:
+     * this module's entry refuses a host older than ABI 23
+     * (dv_host_refused), so here they only guard a damaged table. */
+    uint64_t cap = 0;
+    if (g_host->abi >= DV_ABI_DEVICE_CACHE &&
+        g_host->size >= offsetof(DvHost, device_cache_bytes) + sizeof(g_host->device_cache_bytes) &&
+        g_host->device_cache_bytes)
+        cap = g_host->device_cache_bytes();
+    d->cache_cap = cap == UINT64_MAX ? 0 : cap ? cap : (unsigned long long)OVB_CACHE_MB << 20;
     ovb_device_driver(d, d->driver, sizeof(d->driver));
     char *sup = NULL;
     if (ov_core_get_property(d->core, d->name, ov_property_key_supported_properties, &sup) == OK && sup) {
@@ -395,6 +409,7 @@ typedef struct {
      * import, every chunk's output was wrong), so the mapping lives as long
      * as the graph. */
     FileMap              blob;
+    char                 file[64];   /* its cache file's name (blob_path), "" until known */
     atomic_int           ready;      /* 1 once compiled; 2 when its compile failed */
     double               compile_s;
 } Graph;
@@ -440,18 +455,31 @@ static int build_ir(DvPart *p, Graph *g, char **xml, size_t *xml_len, char *err,
  * hash of what decides the compiled graph: the IR (XML and weights), the
  * device and its plugin and driver versions (ovb_device_driver) and the
  * compile properties that change the result (none today; the thread count
- * does not). "" with no cache directory. */
-static void blob_path(const DvPart *p, const char *xml, size_t xml_len, const OvIr *ir, char *out,
+ * does not). "" with no cache directory. Records the file's name in g. */
+static void blob_path(const DvPart *p, Graph *g, const char *xml, size_t xml_len, char *out,
                       size_t cap) {
     uint64_t h[2] = { 0x243F6A8885A308D3ull, 0x13198A2E03707344ull };
     hash2(h, xml, xml_len);
-    hash2(h, ir->w, ir->w_n);
+    hash2(h, g->ir.w, g->ir.w_n);
     hash2(h, p->d->name, strlen(p->d->name));
     hash2(h, p->d->driver, strlen(p->d->driver));
+    snprintf(g->file, sizeof(g->file), "%016llx-%016llx.ovblob", (unsigned long long)h[0],
+             (unsigned long long)h[1]);
     out[0] = '\0';
-    if (p->d->cache[0])
-        snprintf(out, cap, "%s/%016llx-%016llx.ovblob", p->d->cache, (unsigned long long)h[0],
-                 (unsigned long long)h[1]);
+    if (p->d->cache[0]) snprintf(out, cap, "%s/%s", p->d->cache, g->file);
+}
+
+/* The cache's least recently used graphs out until its .ovblob files take
+ * at most the device's cap (ov_cache_evict), never one of part p's own
+ * graphs: a loaded graph's file stays mapped, and the next start wants
+ * the others again. */
+static void evict_blobs(const DvPart *p) {
+    const char *keep[OVB_MAX_GRAPHS];
+    int n = 0;
+    if (!p->d->cache_ok || !p->d->cache_cap) return;
+    for (int i = 0; i < p->n_graphs; i++)
+        if (p->g[i].file[0]) keep[n++] = p->g[i].file;
+    (void)ov_cache_evict(p->d->cache, p->d->cache_cap, keep, n);
 }
 
 /* The parts of making graph g after its compiled model g->cm exists: the
@@ -502,7 +530,7 @@ static int load_blob(DvPart *p, Graph *g) {
         ovir_free(&g->ir);
         return 0;   /* the compile reports it */
     }
-    blob_path(p, xml, xml_len, &g->ir, path, sizeof(path));
+    blob_path(p, g, xml, xml_len, path, sizeof(path));
     free(xml);
     /* The key is computed; the IR is rebuilt if the graph must compile. */
     ovir_free(&g->ir);
@@ -520,6 +548,7 @@ static int load_blob(DvPart *p, Graph *g) {
         return 0;
     }
     g->compile_s = (double)(now_ns() - t0) * 1e-9;
+    ov_cache_touch(path);
     graph_done(p, g, 0, "loaded from the cache", NULL);
     return 1;
 }
@@ -534,7 +563,7 @@ static int compile_graph(DvPart *p, Graph *g) {
     ov_tensor_t *wt = NULL;
     int rc = -1;
     if (build_ir(p, g, &xml, &xml_len, err, sizeof(err)) != 0) goto out;
-    blob_path(p, xml, xml_len, &g->ir, path, sizeof(path));
+    blob_path(p, g, xml, xml_len, path, sizeof(path));
     int64_t wd = (int64_t)g->ir.w_n;
     ov_shape_t ws;
     if (ov_shape_create(1, &wd, &ws) != OK) { ov_err(err, sizeof(err), "shape"); goto out; }
@@ -570,6 +599,7 @@ static int compile_graph(DvPart *p, Graph *g) {
                     "compiles it again\n", p->d->name, path, ov_get_last_err_msg());
             remove(tmp);
         }
+        evict_blobs(p);
     }
 out:
     ov_model_free(model);

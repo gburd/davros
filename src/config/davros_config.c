@@ -57,6 +57,9 @@ static const DavrosCfgKey g_schema[] = {
     { "simd",            DAVROS_CFG_STRING, "hardware", "SIMD backend", "auto|avx2|avx512f|vnni|scalar", 0, 0, 0 },
     { "classifier",      DAVROS_CFG_STRING, "hardware", "LM-head precision", "auto|bf16|int8|int4|auto-fast", 0, 0, 0 },
     { "device",          DAVROS_CFG_STRING, "hardware", "Where the model runs: cpu, vulkan, vulkan:N, cuda, cuda:N, hip or hip:N, or a comma list of them (layers over the devices in list order), or openvino[:NPU|GPU|CPU|N] (prompt chunks on an NPU)", NULL, 0, 0, 0 },
+    { "device-cache-mb", DAVROS_CFG_INT,    "hardware",
+      "MiB the compiled device graphs in the cache may take (--device openvino; default 32768, "
+      "0 = no cap)", NULL, 0, 1099511627776.0, 0 },
     { "gpu-layers",      DAVROS_CFG_STRING, "hardware",
       "Layers on the GPU with a GPU --device (a number, all, or auto; with a --device list, one "
       "count per device: n1,n2,...; the flag is also --n-gpu-layers and -ngl)", NULL, 0, 0, 0 },

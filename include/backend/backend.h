@@ -81,7 +81,10 @@
  * launches its ranks at once on the host's pool): a host of an older ABI
  * has none, and the caller runs the items itself. */
 #define DV_ABI_RUN_PAR 22
-#define DV_BACKEND_ABI DV_ABI_RUN_PAR
+/* The ABI that added DvHost.device_cache_bytes (row 5-50, --device-cache-mb):
+ * a module in a host of an older ABI keeps its own default cap. */
+#define DV_ABI_DEVICE_CACHE 23
+#define DV_BACKEND_ABI DV_ABI_DEVICE_CACHE
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -179,6 +182,12 @@ typedef struct {
      * wait for one another, such as one launch per device (5-186); the
      * calls may not wait on each other. From the device thread. ABI 22. */
     int (*run_par)(void (*fn)(void *arg, int i), void *arg, int n);
+    /* Bytes a module's cache of compiled device graphs (the OpenVINO
+     * module's .ovblob files) may take on disk: --device-cache-mb, 0 when
+     * the user set none (the module's own default cap applies), or
+     * UINT64_MAX when the user turned the cap off (--device-cache-mb 0).
+     * Read at a part's create. ABI 23. */
+    uint64_t (*device_cache_bytes)(void);
 } DvHost;
 
 /* The MoE split (docs/design/moe-split.md): the host runs the
@@ -625,6 +634,13 @@ int dv_fence_wait_any(DvFence *f, int timeout_ms);
 /* The host table dv_backend_load hands a module (for tests that link a
  * backend's objects instead of loading it). */
 const DvHost *dv_backend_host(void);
+
+/* --device-cache-mb for DvHost.device_cache_bytes: mb > 0 caps a module's
+ * compiled-graph cache at mb MiB, 0 turns the cap off, -1 (the default)
+ * leaves the module's own default cap. Set before a module loads. */
+void dv_backend_set_device_cache_mb(long long mb);
+/* What dv_backend_set_device_cache_mb() was given (-1: never). */
+long long dv_backend_device_cache_mb(void);
 
 /* Bytes n elements of DvKvType type take (Q8: n a multiple of 32), and
  * the conversions to and from F32 for KV that kv_read and kv_write move

@@ -119,8 +119,12 @@ what the code does.
   `device_driver` gives (the plugin's build and the NPU's `NPU_DRIVER_VERSION`), so a new driver
   or OpenVINO compiles afresh. The thread first loads every cached graph at normal priority,
   then compiles the rest at idle priority (below); the start-up log says which graph came from
-  where, and warns when the cache cannot be written. Nothing bounds the cache yet: one
-  SmolLM2-1.7B model and context takes about 16 GB on the NPU. `prefill_begin` answers 1
+  where, and warns when the cache cannot be written. `--device-cache-mb` bounds the cache
+  (default 32768 MiB, about two SmolLM2-1.7B models with every graph: one takes about 16 GB on
+  the NPU; 0 for no cap): after each graph it writes, the module removes the least recently
+  used `.ovblob` files (a load marks its file used) until the rest fit, never a graph of the
+  running part and no file that is not a graph (`ov/ov_cache.c`). The cap reaches the module
+  through `DvHost.device_cache_bytes` (ABI 23). `prefill_begin` answers 1
   ("not now") for a P whose graph is not ready and the batch core runs that chunk on the CPU,
   so the server answers at once and the NPU joins when ready (`/metrics`
   `davros_prefill_device_declined_rows_total`).
