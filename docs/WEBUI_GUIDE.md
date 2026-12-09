@@ -419,7 +419,11 @@ a time; `--parallel N` lets up to N run together, batched into one forward pass 
 (`--max-batched-tokens`, also spelled `--parallel-batch`, sets how many tokens that pass may carry,
 default 128, 256 with `--device openvino` (its prompt chunk), or 512 when `--device` names a GPU (256 keeps a streaming reply's gaps between tokens shorter while prompts arrive): every replying request's next token first, then chunks of waiting prompts, so a long
 prompt never makes one pass larger; `--max-seqs N` caps the requests one pass serves, oldest
-first). `--engines N` runs N such schedulers side by side, each with its own pool of
+first; `--prefill-budget N` caps a pass that carries a replying request's token at N tokens,
+default 64 on the CPU and none when `--device` names a GPU, so a long prompt arriving beside
+replies is read in smaller pieces and their gaps between tokens stay short, at the price of
+a slower first token for that prompt; a pass of prompts only still takes
+`--max-batched-tokens`). `--engines N` runs N such schedulers side by side, each with its own pool of
 `--engine-threads` threads, prompt cache and 1/N of the KV budget, restarted on its own; a
 conversation stays on one engine while it has a free slot, and goes to the least loaded one
 otherwise. Each engine's device thread and pool threads run on physical cores of their own,

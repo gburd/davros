@@ -4,6 +4,35 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: --prefill-budget caps the steps that carry decode rows (wip/w9-serve, row 3-52)
+
+- What: BatchCoreOptions.prefill_budget; plan()'s prompt pass gives a chunk at most what the budget
+  leaves after the step's decode and draft rows (never cut), the first chunk at least one row, and
+  stops there; a step with no decode rows still takes max_batch_rows. `--prefill-budget N` (args,
+  `--help`, davros_config.c `prefill-budget`, `/v1/config` `features.parallel.prefill_budget`,
+  WEBUI_GUIDE) reaches all three batch_core_create sites (engine 0, `--engines N`, served models);
+  `args_prefill_budget()` gives 64 on the CPU and 0 with a GPU `--device`. `batch_core_last_decode_rows()`
+  for tests. bench_serve.py `--long-len` (every 8th prompt long).
+- Why: with chat prompts and one long paste in eight, ITL p99 was 2-3x TPOT p99 on a c7i and a T4
+  (5-32 had raised the GPU default to 512 and ITL p99 40-65% with it). A 64-row budget on the CPU
+  cuts ITL p99 36-46% (Qwen3-0.6B Q8_0, 12 rounds; SmolLM2-1.7B Q8_0, 6 rounds) for TTFT p99
+  +0-21% (1.7B c32: +37%, throughput -5%). On a T4 a 256-row budget cost 6-8% throughput and
+  equalled `--max-batched-tokens 256`, so the GPU default is none. Report:
+  docs/reports/prefill-budget-2026-12-09.md.
+- Tests: test_batch_core_preempt's budget block (12 rows on 32-row steps: no step with decode rows
+  past max(12, decode rows + 1), a prompt-only step past 12, each request's text and sum of
+  logprobs equal to the run without it) fails with plan() ignoring the budget (20 rows past it)
+  and with a 1e-3 logit nudge on capped steps (text/logprobs); test_args (defaults by device,
+  explicit, -1 refused); e2e_batch_invariance runs each CPU leg also at `--prefill-budget 12`;
+  e2e_parallel reads it back from `/v1/config`. `--engines 2` and `--isolate-engine` (arnold UHD
+  630) checked by davros_iteration_tokens: budget 16 leaves no step above 16 rows but
+  prompt-only ones.
+- Affected: include/engine/batch_core.h, src/engine/batch_core.c, include/cli/args.h,
+  src/cli/args.c, src/cli/main.c, include/api/server_config.h, src/api/http_server.c,
+  src/api/served_model.c, src/api/api_info.c, src/api/config_endpoint.c,
+  src/config/davros_config.c, docs/WEBUI_GUIDE.md, docs/reports/prefill-budget-2026-12-09.md,
+  tools/bench_serve.py, tests/test_batch_core_preempt.c, tests/test_args.c,
+  tests/e2e_batch_invariance.sh, tests/e2e_parallel.sh.
 ### 2026-12-09: --spec auto re-tries no drafts and books draftless steps at depth 0 (wip/w9-serve, row 3-88)
 
 - What: engine/spec_policy.c's explore step (every 32nd) tries in turn the depth below the best,

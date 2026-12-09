@@ -191,6 +191,7 @@ typedef struct {
     int    parallel;           /* --parallel <N>: chat requests served at once (1) */
     int    parallel_batch;     /* --max-batched-tokens (--parallel-batch) <N>: rows per batched pass (128) */
     int    max_seqs;           /* --max-seqs <N>: sequences per batched pass (0 = all running) */
+    int    prefill_budget;     /* --prefill-budget <N>: rows of a decode step (-1 = auto) */
     int    admission;          /* --admission estimate|reserve: BATCH_CORE_ADMIT_*; -1 unset */
     int    engines;            /* --engines <N>: engines, each its own device thread, pool and KV (1) */
     int    engine_threads;     /* --engine-threads <N>: pool threads per engine (0 = --threads / N) */
@@ -264,6 +265,11 @@ void args_fill_gen_params(const CliArgs *args, GenerationParams *gp);
 /* Tokens per batched pass: --max-batched-tokens if given, else 256 when a
  * GPU device (--device other than cpu) runs the batch, else 128. */
 int args_batch_tokens(const CliArgs *args);
+
+/* Rows of a batched step that has decode rows: --prefill-budget if given,
+ * else 0 (none) when a GPU device (--device other than cpu) runs the batch,
+ * else DAVROS_PREFILL_BUDGET_CPU_DEFAULT. Keyed on the device only. */
+int args_prefill_budget(const CliArgs *args);
 
 /* Phase 38: update-check options from the --update-* / --no-update-check flags. */
 void args_fill_update_options(const CliArgs *args, UpdateOptions *o);

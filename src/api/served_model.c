@@ -586,6 +586,7 @@ static void *served_model_load(void *ud, const char *path, const ModelLoadSpec *
         o.kv_budget_tokens = kv;
         if (m->dctx) api_parts_options(m->dctx, slots, &o, m->route);
         o.max_seqs = ctx->server_config.max_seqs;
+        o.prefill_budget = ctx->server_config.prefill_budget;
         /* --admission per model: estimate where this model's KV is paged;
          * a model whose slots keep contiguous KV takes reserve only. */
         o.admission = ctx->server_config.admission >= 0 ? ctx->server_config.admission

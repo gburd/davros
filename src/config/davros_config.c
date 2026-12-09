@@ -165,6 +165,9 @@ static const DavrosCfgKey g_schema[] = {
     { "parallel-batch",  DAVROS_CFG_INT,    "server", "Tokens per batched forward pass with --parallel", NULL, 1, DAVROS_PARALLEL_BATCH_MAX, 0 },
     { "max-batched-tokens", DAVROS_CFG_INT, "server", "Tokens per batched forward pass (same as parallel-batch)", NULL, 1, DAVROS_PARALLEL_BATCH_MAX, 0 },
     { "max-seqs",        DAVROS_CFG_INT,    "server", "Requests that get tokens in one batched pass (0 = all)", NULL, 0, DAVROS_PARALLEL_MAX, 0 },
+    { "prefill-budget",  DAVROS_CFG_INT,    "server",
+      "Rows of a batched pass with a reply's next token (64 on the CPU, 0 on a GPU)", NULL,
+      0, DAVROS_PARALLEL_BATCH_MAX, 0 },
     { "admission",       DAVROS_CFG_STRING, "server",
       "When a --parallel request starts: once its prompt fits (estimate) or once its "
       "max_tokens fit too (reserve)", "estimate|reserve", 0, 0, 0 },

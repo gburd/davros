@@ -119,6 +119,12 @@ typedef struct {
      * --max-seqs, ROADMAP 3.6), oldest first as every step: decode rows,
      * then prompt chunks, up to max_batch_rows rows. */
     int        max_seqs;
+    /* A step that has decode rows carries at most this many rows (decode
+     * and draft rows first; a waiting prompt's chunk takes what is left,
+     * at least one row), so a long prompt does not stretch the gap between
+     * a reply's tokens (--prefill-budget, ROADMAP 3.6, row 3-52). A step
+     * of prompt rows only still takes max_batch_rows. 0: no budget. */
+    int        prefill_budget;
     /* Admission (--admission, ROADMAP 3.6). BATCH_CORE_ADMIT_ESTIMATE: a
      * paged job starts once the pool has blocks for its prompt and grows
      * block by block; when a block runs out the newest running job is
@@ -444,6 +450,10 @@ int batch_core_device_lost(const BatchCore *bc);
 /* Rows (tokens) group g's last step ran through the forward pass; 0 when it
  * ran none. Engine side, no job running for g. */
 int batch_core_last_rows(const BatchCore *bc, int g);
+
+/* Of those, the decode rows (with their draft rows); the rest were prompt
+ * rows. Engine side, no job running for g. */
+int batch_core_last_decode_rows(const BatchCore *bc, int g);
 
 /* Steps group g completed (its last part collected), and the seconds from
  * planning to collecting the last one. Engine side, no job running for g. */

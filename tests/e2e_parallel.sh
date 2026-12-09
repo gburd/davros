@@ -233,13 +233,18 @@ else
     fail "--admission reserve: all 200 and same text '$res', preemptions ${pre:-none}, $adm"
 fi
 stop_server
-start_server "$MODEL" --parallel "$N" --queue-size 8 --max-batched-tokens 16 --max-seqs 3 || exit 1
-cfg=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; p=json.load(sys.stdin)["features"]["parallel"]; print(p["batch_tokens"], p["max_seqs"], p["kv_block_tokens"])')
+start_server "$MODEL" --parallel "$N" --queue-size 8 --max-batched-tokens 16 --max-seqs 3 \
+    --prefill-budget 6 || exit 1
+cfg=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c '
+import json, sys
+p = json.load(sys.stdin)["features"]["parallel"]
+print(p["batch_tokens"], p["max_seqs"], p["kv_block_tokens"], p["prefill_budget"])')
 res=$(run_all cap seq "$N")
-if [ "$cfg" = "16 3 16" ] && [ "$res" = "1 1" ]; then
-    pass "16 tokens and 3 requests per pass (/v1/config): $N requests, the sequential text"
+if [ "$cfg" = "16 3 16 6" ] && [ "$res" = "1 1" ]; then
+    pass "16 tokens, 3 requests, a 6-row prefill budget (/v1/config): $N requests, sequential text"
 else
-    fail "--max-batched-tokens 16 --max-seqs 3: /v1/config '$cfg' (want '16 3 16'), all 200 and same text '$res'"
+    fail "--max-batched-tokens 16 --max-seqs 3 --prefill-budget 6: /v1/config '$cfg'" \
+         "(want '16 3 16 6'), all 200 and same text '$res'"
 fi
 stop_server
 # --prompt-cache-admit second (ROADMAP libxtc facilities, xtc_prob): idle

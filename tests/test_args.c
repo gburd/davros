@@ -81,6 +81,23 @@ static void test_max_batched_tokens_and_max_seqs(void) {
                 "--max-batched-tokens 64 --max-seqs 4");
     TEST_ASSERT_EQ(parse_args(&args, 5, a2), TN_ERR_INVALID_CONFIG, "--max-batched-tokens 0 is rejected");
     TEST_ASSERT_EQ(parse_args(&args, 5, a3), TN_ERR_INVALID_CONFIG, "--max-seqs -1 is rejected");
+    /* --prefill-budget (row 3-52): 64 rows on the CPU, none with a GPU
+     * device, an explicit value wins on either. */
+    char *a12[] = {"prog", "--model", "m.gguf", "--server", "--device", "cuda",
+                   "--prefill-budget", "96"};
+    char *a13[] = {"prog", "--model", "m.gguf", "--prefill-budget", "-1"};
+    TEST_ASSERT(parse_args(&args, 3, a0) == TN_OK &&
+                args_prefill_budget(&args) == DAVROS_PREFILL_BUDGET_CPU_DEFAULT,
+                "--prefill-budget: 64 on the CPU");
+    TEST_ASSERT(parse_args(&args, 5, a6) == TN_OK &&
+                args_prefill_budget(&args) == DAVROS_PREFILL_BUDGET_CPU_DEFAULT,
+                "--device cpu: 64");
+    TEST_ASSERT(parse_args(&args, 6, a4) == TN_OK && args_prefill_budget(&args) == 0,
+                "--prefill-budget: none with a GPU device");
+    TEST_ASSERT(parse_args(&args, 8, a12) == TN_OK && args_prefill_budget(&args) == 96,
+                "an explicit --prefill-budget wins on a GPU");
+    TEST_ASSERT_EQ(parse_args(&args, 5, a13), TN_ERR_INVALID_CONFIG,
+                   "--prefill-budget -1 is rejected");
     /* --admission (ROADMAP 3.6): unset is -1 (estimate where the KV is
      * paged); estimate and reserve parse; anything else is refused. */
     char *a7[] = {"prog", "--model", "m.gguf", "--admission", "reserve"};

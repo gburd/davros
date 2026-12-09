@@ -128,17 +128,20 @@ def wait_health(port, timeout=600, path="/health"):
     return False
 
 
-def make_prompts(n, input_len, seed, tag="", prefix=""):
+def make_prompts(n, input_len, seed, tag="", prefix="", long_len=0):
     """n prompts of about input_len tokens. Each (level, round) gets its own
     tag, so no prompt repeats within a run: a repeated prompt measures the
     server's prompt cache (llama-server keeps 16 slots plus --cache-ram of
     old prompts; up to half its prefills were cache hits when one prompt set
     was replayed at every level), not prefill and decode. vllm bench serve's
-    random dataset draws fresh prompts the same way."""
+    random dataset draws fresh prompts the same way. With long_len, every
+    8th prompt (the 8th, 16th, ...) has long_len words instead: chat traffic
+    with an occasional long paste."""
     rng = random.Random(f"{seed}/{tag}")
     words = ("the of and to in is that for it as with was on be by at this from or an are not have "
              "lighthouse keeper storm harbour lantern ship wave rock night tide fog bell rope island").split()
-    return [prefix + f"Request {tag}{i}: " + " ".join(rng.choice(words) for _ in range(input_len))
+    return [prefix + f"Request {tag}{i}: " +
+            " ".join(rng.choice(words) for _ in range(long_len if long_len and i % 8 == 7 else input_len))
             for i in range(n)]
 
 
@@ -423,6 +426,8 @@ def main():
     ap.add_argument("--extra-body", default="", help='JSON merged into every request, e.g. \'{"speculative": true}\'')
     ap.add_argument("--prefix-len", type=int, default=0,
                     help="words of one shared system prompt before every prompt (prefix-cache runs)")
+    ap.add_argument("--long-len", type=int, default=0,
+                    help="words of every 8th random prompt (chat with long pastes; 0: all --input-len)")
     a = ap.parse_args()
 
     os.makedirs(a.out, exist_ok=True)
@@ -494,7 +499,8 @@ def main():
                     if a.prompt_set == "code":
                         prompts = make_code_prompts(a.requests, a.seed, f"r{rnd}c{conc}-")
                     else:
-                        prompts = make_prompts(a.requests, a.input_len, a.seed, f"r{rnd}c{conc}-", prefix)
+                        prompts = make_prompts(a.requests, a.input_len, a.seed, f"r{rnd}c{conc}-", prefix,
+                                               a.long_len)
                     m0 = scrape_davros(base) if kind.startswith("davros") else {}
                     with UtilSampler(proc.pid, a.gpu) as us:
                         r = asyncio.run(run_level(erf, kind, base, prompts, conc, a.output_len,

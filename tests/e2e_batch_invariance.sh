@@ -18,6 +18,9 @@
 # E2E_BI_CLASSIFIER: --classifier formats, each over every leg (default auto; e.g., "auto int8
 # int4"; int8 is a known gap on an AVX-512 CPU, row 3-65).
 # Requires real models; not part of `make test`.
+# E2E_BI_PREFILL_BUDGET: --prefill-budget values, each over every CPU leg (default "default 12":
+# the server's default, then 12 rows, which cuts the mixed rounds' prompt chunks beside the
+# replies; row 3-52). Device legs run with the device's default (none).
 # Each reply is compared as its text and every token's logprob (6 significant digits).
 # E2E_BI_DEVICE=vulkan|cuda: the GPU legs instead. Each server holds the whole model on that
 # device (--placement single); no --simd family loop. The GPU promise is narrower than the
@@ -155,10 +158,13 @@ else
 fi
 
 CLASSIFIERS="${E2E_BI_CLASSIFIER:-auto}"
+BUDGETS="${E2E_BI_PREFILL_BUDGET:-default 12}"
+[ -n "${E2E_BI_DEVICE:-}" ] && BUDGETS=default
 
 for model in "$@"; do
     name=$(basename "$model" .gguf)
     for cls in $CLASSIFIERS; do
+    for budget in $BUDGETS; do
     for leg in $LEGS; do
         if [ -n "${E2E_BI_DEVICE:-}" ]; then
             # No step past N rows, and prompt attention one row at a time: a run of 4+
@@ -173,6 +179,10 @@ for model in "$@"; do
         if [ "$cls" != auto ]; then
             flags+=(--classifier "$cls")
             what="$what --classifier $cls"
+        fi
+        if [ "$budget" != default ]; then
+            flags+=(--prefill-budget "$budget")
+            what="$what --prefill-budget $budget"
         fi
         start_server "$model" "${flags[@]}" || continue
         alone=$(ask alone)
@@ -195,6 +205,7 @@ for model in "$@"; do
                 diff <(echo "$alone") <(echo "$mixed1") | head -4 | cut -c1-160
             fi
         fi
+    done
     done
     done
 done

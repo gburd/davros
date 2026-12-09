@@ -60,6 +60,11 @@ static ThreadPool *TP;
 static char g_prompt[N][512];
 static int g_peak_rows;          /* most rows any step ran */
 static int g_peak_decode_rows;   /* most rows a step ran once every request decodes */
+static int g_peak_mixed_over;    /* most rows a decode step ran past max(budget, decode rows + 1) */
+static int g_peak_prompt_rows;   /* most rows a step of prompt rows only ran */
+static int g_budget;             /* the next core()'s prefill_budget */
+static int g_budget_run;         /* every request sums its logprobs (g_lp) */
+static double g_lp[N];           /* each request's sum of logprobs, the last run() */
 
 /* Runs jobs [0, n) of the prompts through bc, all added at once (alone: one
  * at a time), and collects their text. Returns how many finished. */
@@ -81,6 +86,7 @@ static int run(BatchCore *bc, int use_cache, int alone, char text[N][2048]) {
         gp[i].sampler.top_p = 0.9f;
         gp[i].seed = 100 + i;
         gp[i].spec_tokens = g_spec;
+        gp[i].compute_logprobs = g_budget_run;   /* the --prefill-budget checks compare them */
         if (g_mixed) {
             /* Each of these keeps per-session state that the pool's
              * threads must not share (the JSON FSM and its mask cache,
@@ -106,6 +112,12 @@ static int run(BatchCore *bc, int use_cache, int alone, char text[N][2048]) {
         }
         batch_core_iterate(bc);
         int rows = batch_core_last_rows(bc, 0), all_decoding = 1;
+        /* --prefill-budget: a step with decode rows runs at most the budget,
+         * or its decode rows and one prompt row; a prompt-only step is free. */
+        int dec = batch_core_last_decode_rows(bc, 0);
+        int over = rows - (g_budget > dec + 1 ? g_budget : dec + 1);
+        if (g_budget && dec > 0 && over > g_peak_mixed_over) g_peak_mixed_over = over;
+        if (dec == 0 && rows > g_peak_prompt_rows) g_peak_prompt_rows = rows;
         if (rows > g_peak_rows) g_peak_rows = rows;
         for (int i = 0; i < N; i++) all_decoding &= text[i][0] != '\0';
         /* Every request past its prompt: the step's rows were decode rows,
@@ -127,7 +139,7 @@ static int run(BatchCore *bc, int use_cache, int alone, char text[N][2048]) {
                 (g_mixed && d->gp->stats->finish_reason == GEN_FINISH_STOP)) finished++;
             else { printf("    request %d ended with reason %d\n", (int)(d - jobs), d->gp->stats->finish_reason); finished = N + 1; }
     }
-    for (int i = 0; i < N; i++) free(jobs[i].out);
+    for (int i = 0; i < N; i++) { free(jobs[i].out); g_lp[i] = st[i].sum_logprob; }
     return finished;
 }
 
@@ -142,6 +154,7 @@ static BatchCore *core(long long budget) {
     memset(&o, 0, sizeof(o));
     o.n_slots = N; o.max_batch_rows = g_rows; o.groups = 1; o.kv_budget_tokens = budget;
     o.max_seqs = g_max_seqs;
+    o.prefill_budget = g_budget;
     o.admission = g_admission;
     o.spec_tokens = 4;
     if (g_draft) { o.draft_cfg = &g_draft->config; o.draft_w = &g_draft->weights; o.draft_mc = &g_draft->moe_config; }
@@ -504,6 +517,45 @@ int main(void) {
                     "a decode step served at most --max-seqs sequences");
         batch_core_destroy(bc);
     }
+    /* --prefill-budget (row 3-52): long prompts beside replies. With a
+     * budget of 12 rows on 32-row steps, a step with decode rows runs at
+     * most 12 (or its decode rows and one prompt row), a step of prompt
+     * rows only still runs 32, and each request's text and logprobs equal
+     * its own without the budget, to the bit. */
+    static char save[N][512], bref[N][2048];
+    static double blp[N];
+    memcpy(save, g_prompt, sizeof(save));
+    /* Prompts of 4, 14 and 24 words of three tokens or so: with their 64
+     * tokens each fits the 256-position context, and the long ones need
+     * several chunks beside the replies. */
+    for (int i = 0; i < N; i++) {
+        size_t at = (size_t)snprintf(g_prompt[i], sizeof(g_prompt[i]), "Request %d.", i);
+        for (int w = 0; w < 4 + 10 * (i % 3) && at + 20 < sizeof(g_prompt[i]); w++)
+            at += (size_t)snprintf(g_prompt[i] + at, sizeof(g_prompt[i]) - at, " harbour lantern,");
+    }
+    g_rows = 32; g_max_seqs = 0; g_budget_run = 1;
+    for (int b = 0; b < 2; b++) {
+        g_budget = b ? 12 : 0;
+        g_peak_mixed_over = 0; g_peak_prompt_rows = 0;
+        bc = core(0);
+        TEST_ASSERT(bc != NULL, b ? "core with a 12-row prefill budget" : "core without a budget");
+        if (!bc) continue;
+        TEST_ASSERT_EQ(run(bc, 0, 0, b ? got : bref), N, "prefill budget: every request finishes");
+        if (b) {
+            int same = 1;
+            for (int i = 0; i < N; i++) same &= strcmp(bref[i], got[i]) == 0 && g_lp[i] == blp[i];
+            printf("    prefill budget 12: decode steps at most %d rows past it, "
+                   "prompt-only steps up to %d\n", g_peak_mixed_over, g_peak_prompt_rows);
+            TEST_ASSERT(same, "prefill budget: each request's text and logprobs as without it");
+            TEST_ASSERT(g_peak_mixed_over <= 0, "prefill budget: no decode step ran past it");
+            TEST_ASSERT(g_peak_prompt_rows > 12, "prefill budget: a prompt-only step runs past it");
+        } else {
+            memcpy(blp, g_lp, sizeof(blp));
+        }
+        batch_core_destroy(bc);
+    }
+    memcpy(g_prompt, save, sizeof(save));
+    g_budget = 0; g_budget_run = 0;
     /* Seeded sampling: each session's RNG stream and logits are its own,
      * whichever thread samples it. */
     g_rows = 32; g_max_seqs = 0; g_temp = 0.8f; g_mixed = 1;

@@ -122,6 +122,8 @@ typedef struct {
     int        n_order;
     int        rows;                       /* rows of the step being run */
     int        last_rows;                  /* rows of the last completed step, for metrics */
+    int        decode_rows;                /* the planned step's decode and draft rows */
+    int        last_decode_rows;           /* those of the last completed step */
     int        stage;                      /* next part to begin, p0 .. p1 (p1: at the boundary) */
     int        in_flight;                  /* part stage - 1 began and returned a fence */
     /* Data mode: the startup probe's step seconds at 1 and probe_rows rows,
@@ -1962,6 +1964,15 @@ static int plan(BatchCore *bc, int gi) {
             const int pool = g->gp->pool_out != NULL;
             if (pool && pool_left <= 0) { count[pick] = -1; continue; }
             int room = pool && pool_left < cap - rows ? pool_left : cap - rows;
+            /* --prefill-budget: beside decode rows the prompt chunks take what
+             * the budget leaves after the decode and draft rows (planned
+             * first, never cut); the first chunk takes at least one row, so
+             * a waiting prompt still moves when the decode rows fill it. */
+            if (pass == 1 && step_decode_rows > 0 && bc->opt.prefill_budget > 0) {
+                const int left = bc->opt.prefill_budget - rows;
+                if (left < 1 && rows > step_decode_rows) break;
+                if (left < room) room = left < 1 ? 1 : left;
+            }
             int n = gen_session_input_rows(g, gr->row_tok + rows, gr->row_pos + rows, room);
             if (n > 0 && bc->paged) {
                 /* The rows' positions are consecutive: blocks up to the last. */
@@ -2007,6 +2018,7 @@ static int plan(BatchCore *bc, int gi) {
      * (prompt_cost_note): a decode or draft row in it is not a prompt
      * row's cost. */
     gr->prompt_step = rows > 0 && step_decode_rows == 0;
+    gr->decode_rows = step_decode_rows;
     return gr->n_order;
 }
 
@@ -2179,6 +2191,7 @@ static void step_cpu_finish(BatchCore *bc, int pf, double t0, TernaryError err) 
     if (pf >= 0) prefill_end_step(bc, &bc->pf_run, pf, bc->pf_n, bc->pf_want);
     gr->steps++;
     gr->last_rows = gr->rows;
+    gr->last_decode_rows = gr->decode_rows;
     gr->last_secs = now_s() - t0;
     /* A step the device took part in says nothing about drafting on the CPU. */
     if (err == TN_OK && pf < 0) spec_learn(bc, gr);
@@ -2319,6 +2332,7 @@ static void stage_collect(BatchCore *bc, int gi) {
         }
         gr->steps++;
         gr->last_rows = gr->rows;
+        gr->last_decode_rows = gr->decode_rows;
         gr->last_secs = now_s() - gr->t_plan;
         if (err == TN_OK && gr->prompt_step && bc->kvio_on)
             prompt_cost_note(bc, gr->rows, gr->last_secs);
@@ -2402,6 +2416,10 @@ static void finish_done(BatchCore *bc) {
 }
 
 int batch_core_last_rows(const BatchCore *bc, int g) { return bc ? bc->grp[g].last_rows : 0; }
+
+int batch_core_last_decode_rows(const BatchCore *bc, int g) {
+    return bc ? bc->grp[g].last_decode_rows : 0;
+}
 
 unsigned batch_core_steps(const BatchCore *bc, int g, double *last_secs) {
     *last_secs = bc ? bc->grp[g].last_secs : 0;

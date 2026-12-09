@@ -32,6 +32,13 @@
  * further and changes which rows share a chunk. Row 5-206. */
 #define DAVROS_PARALLEL_BATCH_PREFILL_DEFAULT 256
 #define DAVROS_PARALLEL_BATCH_MAX      4096
+/* --prefill-budget on the CPU (row 3-52, 2026-12-09, c7i.4xlarge, chat
+ * prompts with every 8th 1024 words, c4-c32): against no budget, ITL p99
+ * -36% to -46% and TPOT p99 up to -28% (Qwen3-0.6B Q8_0, 12 rounds;
+ * SmolLM2-1.7B Q8_0 alike), for the long prompts' TTFT p99 +0-19% (+37% on
+ * the 1.7B at c32, with throughput -5%). Off with a GPU device: a T4 lost
+ * 6-8% throughput at 256. docs/reports/prefill-budget-2026-12-09.md. */
+#define DAVROS_PREFILL_BUDGET_CPU_DEFAULT 64
 /* --spec-tokens bound (ROADMAP 3.7): draft tokens per step or round. */
 #define SPEC_TOKENS_MAX                64
 /* --engines (ROADMAP 3.9): engines (device thread, SIMD pool, KV) at most. */
@@ -156,6 +163,7 @@ typedef struct {
     int              parallel;        /* --parallel: chat requests served at once (1 = sequential) */
     int              parallel_batch;  /* --max-batched-tokens (--parallel-batch): rows per batched pass */
     int              max_seqs;        /* --max-seqs: sequences per batched pass (0 = every running one) */
+    int              prefill_budget;  /* --prefill-budget: rows of a decode pass (0 = none) */
     int              admission;       /* --admission: BATCH_CORE_ADMIT_*, -1 unset (estimate where
                                        * the KV is paged, reserve where it is contiguous) */
     int              spec_ngram;      /* --spec: 1 ngram, 0 off, -1 auto (ngram on device parts); requests

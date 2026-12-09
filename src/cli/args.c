@@ -373,6 +373,12 @@ void print_usage(const char *prog_name) {
     printf("                      to %d, for the split; --parallel-batch is the same;\n",
            PLACEMENT_SPLIT_ROWS_MAX);
     printf("                      256 on a GPU keeps a stream's token gaps shorter)\n");
+    printf("  --prefill-budget <N> Rows of a batched pass that has a reply's next token in\n");
+    printf("                      it: prompt chunks take what the replies leave, so a long\n");
+    printf("                      prompt does not stretch the gap between a reply's tokens;\n");
+    printf("                      a pass of prompts only still takes --max-batched-tokens\n");
+    printf("                      (default %d on the CPU, 0 = none with --device <gpu>)\n",
+           DAVROS_PREFILL_BUDGET_CPU_DEFAULT);
     printf("  --max-seqs <N>      Requests that get tokens in one batched pass, at most;\n");
     printf("                      oldest first, the others wait (default: 0 = all of --parallel)\n");
     printf("  --admission <mode>  When a --parallel request starts: estimate (the default)\n");
@@ -797,6 +803,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
     args->parallel = 1;
     args->parallel_batch = 0;   /* unset: 128, or 512 with a GPU device (main.c) */
     args->max_seqs = 0;
+    args->prefill_budget = -1;   /* auto: args_prefill_budget */
     args->admission = -1;   /* unset: estimate where the KV is paged */
     args->engines = 1;
     args->engine_threads = 0;
@@ -1245,6 +1252,13 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             args->max_seqs = atoi(argv[++i]);
             if (args->max_seqs < 0 || args->max_seqs > DAVROS_PARALLEL_MAX) {
                 fprintf(stderr, "Error: --max-seqs must be 0..%d\n", DAVROS_PARALLEL_MAX);
+                return TN_ERR_INVALID_CONFIG;
+            }
+        } else if (strcmp(argv[i], "--prefill-budget") == 0 && i + 1 < argc) {
+            args->prefill_budget = atoi(argv[++i]);
+            if (args->prefill_budget < 0 || args->prefill_budget > DAVROS_PARALLEL_BATCH_MAX) {
+                fprintf(stderr, "Error: --prefill-budget must be 0..%d\n",
+                        DAVROS_PARALLEL_BATCH_MAX);
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--best-of") == 0 && i + 1 < argc) {
@@ -1736,6 +1750,11 @@ int args_batch_tokens(const CliArgs *args) {
         return DAVROS_PARALLEL_BATCH_PREFILL_DEFAULT;
     return args->device && strcmp(args->device, "cpu") != 0 ? DAVROS_PARALLEL_BATCH_GPU_DEFAULT
                                                             : DAVROS_PARALLEL_BATCH_DEFAULT;
+}
+
+int args_prefill_budget(const CliArgs *args) {
+    if (args->prefill_budget >= 0) return args->prefill_budget;
+    return args->device && strcmp(args->device, "cpu") != 0 ? 0 : DAVROS_PREFILL_BUDGET_CPU_DEFAULT;
 }
 
 void args_fill_gen_params(const CliArgs *args, GenerationParams *gp) {
