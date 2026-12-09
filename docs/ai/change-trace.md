@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: the disk store's drop counters have one slot per cause (wip/w9-xtc28, row 3-97)
+
+- What: `KvStore.drops` was `atomic_llong drops[4]` for the five `KV_DROP_*` causes, so a put
+  refused by a full server mailbox (`KV_DROP_BUSY`, index 4) added 1 past the array, onto
+  `no_writer_warned` and its padding, and /metrics read `cause="busy"` from there. The array
+  is now `drops[KV_DROP_N]`, the enum moves above the struct, and a negative-size typedef fails
+  the build if the two ever differ again. Sanitizers cannot see it: the write stays inside the
+  struct. From 678d5ec5 (2026-12-07), unreleased, so no CHANGELOG entry of its own.
+- Test: test_kv_disk's busy put checks that `no_writer_warned` stays 0 after the busy drop
+  (it reads 1 with `drops[4]`).
+- Affected: include/kv_cache/kvstore.h, tests/test_kv_disk.c.
+
 ### 2026-12-09: a prompt GEMM's activation rows quantized over the pool (wip/w9-prefill-392, row 3-92)
 
 - What: tn_quantize_q8k_rows() and tn_quantize_q8_0_act_rows() (math/act_rows.c, new) run the

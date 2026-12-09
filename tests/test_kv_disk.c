@@ -1374,6 +1374,9 @@ static void busy_put_driver(void *arg) {
     (void)kvstore_put_state(&g_ls, key0, &s, a, 64, KV_DISK_COLD);
     TEST_ASSERT_EQ((int)atomic_load(&g_ls.drops[KV_DROP_BUSY]), 1, "the put counts as busy");
     TEST_ASSERT_EQ((int)atomic_load(&g_ls.drops[KV_DROP_SERVER]), 0, "not as a gone server");
+    /* The busy count has a slot of its own (row 3-97): with drops[4] it
+     * landed on no_writer_warned, which a server with its writer leaves 0. */
+    TEST_ASSERT_EQ(g_ls.no_writer_warned, 0, "the field after the counters is untouched");
     /* NB: never pthread_join on a proc: the server sleeps on this loop. */
     for (int i = 0; i < 400 && !atomic_load(&g_lookup_done); i++)
         (void)xtc_proc_sleep(10LL * 1000000LL);

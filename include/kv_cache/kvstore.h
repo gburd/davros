@@ -46,6 +46,13 @@
 /* Written puts' payload buffers kept for reuse (KvStore.stage). */
 #define KVSTORE_STAGE_MAX 4
 
+/* Why a checkpoint was not written (KvStore.drops, /metrics
+ * davros_kv_disk_write_drops_total{cause}): inflight_cap was full; the
+ * write failed; no writer took it (none started, between incarnations,
+ * or one that died holding it); the server was gone; the server's mailbox
+ * was full. */
+enum { KV_DROP_CAP, KV_DROP_WRITE, KV_DROP_WRITER, KV_DROP_SERVER, KV_DROP_BUSY, KV_DROP_N };
+
 typedef struct KvStore {
     char            dir[1024];
     uint64_t        budget;
@@ -76,7 +83,7 @@ typedef struct KvStore {
      * demote_missed: block-cache sequences evicted before a demote wrote
      * them (row 3-62; the batch core counts them). */
     atomic_llong    puts, put_drops, loads, load_tokens, demote_missed;
-    atomic_llong    drops[4];
+    atomic_llong    drops[KV_DROP_N];
     int             no_writer_warned;   /* server proc: warned since the writer went */
     /* Bytes of checkpoints handed over and not yet written (kvstore_reserve). */
     atomic_llong    inflight;
@@ -110,13 +117,11 @@ typedef struct KvStore {
     struct KvStoreKeys *keys;
 } KvStore;
 
-/* Why a checkpoint was not written (KvStore.drops, /metrics
- * davros_kv_disk_write_drops_total{cause}): inflight_cap was full; the
- * write failed; no writer took it (none started, between incarnations,
- * or one that died holding it); the server was gone; the server's mailbox
- * was full. */
-enum { KV_DROP_CAP, KV_DROP_WRITE, KV_DROP_WRITER, KV_DROP_SERVER, KV_DROP_BUSY, KV_DROP_N };
 extern const char *const kvstore_drop_cause[KV_DROP_N];
+/* One counter per cause. C99 has no static_assert: a negative array size
+ * fails the build. */
+typedef char kvstore_drops_per_cause[sizeof(((KvStore *)0)->drops) /
+                                     sizeof(((KvStore *)0)->drops[0]) == KV_DROP_N ? 1 : -1];
 
 /* Puts beyond this many bytes waiting for the disk are dropped (each one
  * is a heap copy of the prompt's KV until it is written), except that one
