@@ -20,7 +20,11 @@
  * second; each sequence first prefills the same prompt.
  *
  * Usage: build/tools/bench_pp <model.gguf> [--pp N] [--tg M] [--reps R]
- *        [--threads T] [--chunk C] [--batch B]
+ *        [--threads T] [--chunk C] [--batch B] [--all-logits 1]
+ * --all-logits 1 computes every prompt row's logits and prints a hash of
+ * them all per round ("all logits", folded row by row, so equal floats give
+ * one hash whatever --chunk), to compare builds or chunk sizes bit for bit
+ * on every row rather than the last.
  *        (make build/tools/bench_pp)
  */
 #include "cli/model_load.h"
@@ -61,6 +65,11 @@ static int argmax(const float *v, int n) {
     return best;
 }
 
+/* With --all-logits, every prompt row's logits are computed (into a
+ * chunk-row buffer) and folded into this hash, pass by pass. */
+static float *g_all_logits;
+static unsigned g_all_hash;
+
 /* Seconds to prefill ids[0..n) into s from position 0, chunk rows a pass;
  * the last row's logits in *last. Negative on a forward error. */
 static double run_pp(const int *ids, int n, int chunk, LoadedModel *m, SpecBatchScratch *sb,
@@ -77,12 +86,19 @@ static double run_pp(const int *ids, int n, int chunk, LoadedModel *m, SpecBatch
         int rows = n - p < chunk ? n - p : chunk;
         for (int k = 0; k < rows; k++) {
             pos[k] = p + k;
-            want[k] = p + k == n - 1;
+            want[k] = g_all_logits || p + k == n - 1;
         }
+        float *lo = g_all_logits ? g_all_logits : logits;
         if (transformer_forward_multi_ex(ids + p, pos, st, rows, want, &m->config, &m->weights,
-                                         sb, &m->moe_config, tp, logits) != TN_OK) {
+                                         sb, &m->moe_config, tp, lo) != TN_OK) {
             free(st); free(pos); free(want);
             return -1.0;
+        }
+        if (g_all_logits) {
+            const size_t v = (size_t)m->config.vocab_size;
+            for (int k = 0; k < rows; k++)   /* row by row: the hash does not see the passes */
+                g_all_hash = g_all_hash * 31u + hash_floats(lo + (size_t)k * v, (int)v);
+            memcpy(logits, lo + (size_t)(rows - 1) * v, v * sizeof(float));
         }
     }
     double t = now_s() - t0;
@@ -138,10 +154,10 @@ static void report(const char *what, int n, double *t, int reps) {
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <model.gguf> [--pp N] [--tg M] [--reps R] [--threads T]"
-                        " [--chunk C] [--batch B]\n", argv[0]);
+                        " [--chunk C] [--batch B] [--all-logits 1]\n", argv[0]);
         return 2;
     }
-    int n_pp = 512, n_tg = 64, reps = 5, threads = 4, chunk = 128, batch = 1;
+    int n_pp = 512, n_tg = 64, reps = 5, threads = 4, chunk = 128, batch = 1, all_logits = 0;
     for (int i = 2; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--pp")) n_pp = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--tg")) n_tg = atoi(argv[i + 1]);
@@ -149,6 +165,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--threads")) threads = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--chunk")) chunk = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--batch")) batch = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--all-logits")) all_logits = atoi(argv[i + 1]);
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
     if (n_pp < 2 || n_tg < 0 || reps < 1 || reps > 64 || threads < 1 || chunk < 1 ||
@@ -175,6 +192,7 @@ int main(int argc, char **argv) {
     SpecBatchScratch sb;
     memset(&sb, 0, sizeof(sb));
     float *blogits = (float *)malloc((size_t)batch * (size_t)vocab * sizeof(float));
+    if (all_logits) g_all_logits = (float *)malloc((size_t)chunk * (size_t)vocab * sizeof(float));
     RunState *states[64];
     states[0] = m.state;
     for (int k = 1; k < batch; k++) {
@@ -185,7 +203,7 @@ int main(int argc, char **argv) {
         }
         run_state_kv_reserve(states[k], &m.config, n_pp + n_tg + 1);
     }
-    if (!ids || !logits || !blogits ||
+    if (!ids || !logits || !blogits || (all_logits && !g_all_logits) ||
         spec_batch_scratch_alloc(&sb, &m.config, chunk > batch ? chunk : batch) != TN_OK) {
         fprintf(stderr, "out of memory\n");
         return 1;
@@ -212,6 +230,7 @@ int main(int argc, char **argv) {
     for (int r = 0; r < reps; r++) {
         long long d0, b0, n0, d1, b1, n1;
         threadpool_load(tp, &d0, &b0, &n0);
+        g_all_hash = 0;
         tpp[r] = run_pp(ids, n_pp, chunk, &m, &sb, tp, logits, &last);
         threadpool_load(tp, &d1, &b1, &n1);
         pool_disp += d1 - d0;
@@ -241,6 +260,7 @@ int main(int argc, char **argv) {
                              ttg[r], n_tg / ttg[r]);
         printf("  next %d logits %08x", last, lh);
         if (batch > 1 && n_tg > 0) printf("  batch logits %08x", bh);
+        if (g_all_logits) printf("  all logits %08x", g_all_hash);
         printf("\n");
     }
     tn_step_timing_report(stdout);   /* TN_STEP_TIMING=1: where the forward passes went */
@@ -257,6 +277,7 @@ int main(int argc, char **argv) {
         free(states[k]);
     }
     free(blogits);
+    free(g_all_logits);
     free(ids);
     free(logits);
     loaded_model_free(&m);
