@@ -831,6 +831,23 @@ int main(int argc, char **argv) {
     const char *bug = getenv("DST_KV_BUGGIFY");
     g_buggify = bug && strcmp(bug, "1") == 0;
     setvbuf(stdout, NULL, _IONBF, 0);
+    /* Seeds that once failed, run first with libxtc's buggify on, so the
+     * schedule that found each bug is in every sweep. 0x93517228625d4d47:
+     * the drain's stop marker refused by a full mailbox stopped the server
+     * with a write pending (row 3-99). */
+    static const uint64_t pinned[] = { 0x93517228625d4d47ULL };
+    for (size_t i = 0; argc <= 2 && i < sizeof(pinned) / sizeof(pinned[0]); i++) {
+        const int was = g_buggify;
+        g_buggify = 1;
+        RunResult p = run_one(pinned[i]);
+        g_buggify = was;
+        if (!p.ok) {
+            printf("FAIL seed 0x%llx (pinned, buggify on): %s\n  replay: DST_KV_BUGGIFY=1 "
+                   "kvstore_bug0 1 0x%llx\n", (unsigned long long)pinned[i], p.why,
+                   (unsigned long long)pinned[i]);
+            return 1;
+        }
+    }
     printf("=== kvstore under deterministic simulation: %d seeds from 0x%llx, buggify %s ===\n",
            n, (unsigned long long)base, g_buggify ? "on" : "off (libxtc report 41)");
     int distinct = 0;

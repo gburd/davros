@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: the disk store's drain stops once its mailbox is empty (wip/w9-xtc28, row 3-99)
+
+- What: on the app's drain the kvstore server stayed for the engine's shutdown checkpoints and then
+  cast itself a one-byte 'Z' to stop behind them. A full mailbox (or the sim's spurious_full)
+  refused the cast, and the server returned XTC_SVR_STOP at once: a write still pending kept its
+  bytes in `inflight`, and the puts queued ahead were never read. Now `draining` is set when the
+  engine is gone (the shutdown message with no engine, or the engine's DOWN), and every handler
+  returns through `pending_settled`, which stops once no write is pending and
+  `xtc_proc_mailbox_stats()` shows the mailbox empty. No marker, so nothing to refuse.
+- Found by the store DST with libxtc's buggify on after the a3d44713 bump (report 41 had hidden it:
+  on master 19 of 50 buggify-on seeds hang first): seed 0x93517228625d4d47, S2 with 32 KiB left
+  in flight.
+- Tests: test_kv_disk's full_drain_driver (the engine's DOWN reaches an 8-message mailbox that is
+  full behind a put; the put must be written and released before the server stops), and the store
+  DST runs that seed with buggify on before its sweep.
+- Affected: src/kv_cache/kvstore.c, include/kv_cache/kvstore.h, tests/test_kv_disk.c,
+  tests/dst/kvstore.c.
+
 ### 2026-12-09: libxtc main a3d44713, the XTC_2.8 symbols (wip/w9-xtc28, row 2-35)
 
 - What: the submodule moves from main `66f7e02c` (ABI 2.7.0) to main `a3d44713`

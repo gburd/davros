@@ -71,7 +71,7 @@ typedef struct KvStore {
     uint64_t        writer_ref;
     struct KvPending *pending;    /* writes handed to the writer, not done */
     int             n_pending;
-    int             stopping;     /* the drain's 'Z' came: stop once n_pending is 0 */
+    int             draining;     /* the engine is gone: stop once idle (pending_settled) */
     struct KvAsk   *asks;         /* deferred 'C' replies, sent when n_pending is 0 */
     uint64_t        write_seq;    /* the last pending write's number (never reused) */
     /* Bytes of puts this incarnation has taken ('P' casts handled) and not

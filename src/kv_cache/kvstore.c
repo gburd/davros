@@ -259,7 +259,7 @@ static int on_init(void *state) {
         (void)xtc_svr_reply(a->call, &held, sizeof(held));
         free(a);
     }
-    k->stopping = 0;
+    k->draining = 0;
     k->writer = XTC_PID_NONE;
     k->writer_ref = 0;
     k->events_gen = ~0ULL;   /* a new index: publish what differs from the old view */
@@ -459,7 +459,16 @@ static void pending_end(KvStore *k, KvPending *p, int ok, int cause) {
     k->n_pending--;
 }
 
-/* With no write pending: the deferred 'C' replies, and a drain's stop. */
+/* 1 when the server's mailbox holds nothing (queued or saved). Server proc. */
+static int mailbox_empty(void) {
+    xtc_mailbox_stats_t ms = XTC_MAILBOX_STATS_INIT;
+    return xtc_proc_mailbox_stats(xtc_self(), &ms) == XTC_OK && ms.depth + ms.saved == 0;
+}
+
+/* With no write pending: the deferred 'C' replies, and a drain's stop.
+ * The drain (draining: the engine is gone, so nothing new comes from it)
+ * stops once the writes are done and the mailbox is empty, so every put
+ * the engine sent before it went is handled first. */
 static int pending_settled(KvStore *k) {
     if (k->n_pending > 0) return XTC_SVR_CONTINUE;
     while (k->asks) {
@@ -470,7 +479,7 @@ static int pending_settled(KvStore *k) {
         (void)xtc_svr_reply(a->call, &held, sizeof(held));
         free(a);
     }
-    return k->stopping ? XTC_SVR_STOP : XTC_SVR_CONTINUE;
+    return k->draining && mailbox_empty() ? XTC_SVR_STOP : XTC_SVR_CONTINUE;
 }
 
 /* A put: when it adds enough, the index makes room and names its file,
@@ -544,9 +553,7 @@ static int on_cast(void *state, const void *msg, size_t sz) {
     KvStore *k = (KvStore *)state;
     const char kind = sz ? ((const char *)msg)[0] : 0;
     (void)xtc_mask_enter();
-    if (sz == 1 && kind == 'Z') {   /* on_info: the drain ends once the writes do */
-        k->stopping = 1;
-    } else if (sz == 1 && kind == 'S') {   /* a dead predecessor's write landed */
+    if (sz == 1 && kind == 'S') {   /* a dead predecessor's write landed */
         if (k->disk) kv_disk_settle(k->disk, 1, now_s());
     } else if (sz == sizeof(KvPutMsg) && kind == 'P') {
         KvPutMsg m;
@@ -608,8 +615,9 @@ static int on_call(void *state, const void *req, size_t sz, xtc_svr_call_t *call
     } else {
         (void)xtc_svr_reply(call, NULL, 0);
     }
+    const int rc = pending_settled(k);
     (void)xtc_mask_leave();
-    return XTC_SVR_CONTINUE;
+    return rc;
 }
 
 /* The app's drain: the engine writes its shutdown checkpoints as it
@@ -622,13 +630,12 @@ static int on_info(void *state, const void *msg, size_t sz) {
         if (k->reg && xtc_reg_get(k->reg, "engine", &eng) == XTC_OK &&
             xtc_monitor(eng, &k->engine_ref) == XTC_OK)
             return XTC_SVR_CONTINUE;
-        /* The engine is gone: what it sent is already in the mailbox,
-         * ahead of this marker. */
-        static const char stop = 'Z';
-        return xtc_svr_cast(xtc_self(), &stop, 1) == XTC_OK ? XTC_SVR_CONTINUE : XTC_SVR_STOP;
+        /* The engine is gone: what it sent is already in the mailbox. */
+        k->draining = 1;
+        return pending_settled(k);
     }
     xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-    if (xtc_down_decode_ex(msg, sz, &di) != XTC_OK) return XTC_SVR_CONTINUE;
+    if (xtc_down_decode_ex(msg, sz, &di) != XTC_OK) return pending_settled(k);
     if (k->writer_ref && di.ref == k->writer_ref) {
         /* The writer died: its writes are lost (a temp file it left is
          * removed at the next scan); a new one takes the next put. */
@@ -644,11 +651,10 @@ static int on_info(void *state, const void *msg, size_t sz) {
         return pending_settled(k);
     }
     if (k->engine_ref && di.ref == k->engine_ref) {
-        static const char stop = 'Z';   /* behind what the engine sent before it went */
-        k->engine_ref = 0;
-        return xtc_svr_cast(xtc_self(), &stop, 1) == XTC_OK ? XTC_SVR_CONTINUE : XTC_SVR_STOP;
+        k->engine_ref = 0;   /* what the engine sent before it went is ahead of its DOWN */
+        k->draining = 1;
     }
-    return XTC_SVR_CONTINUE;
+    return pending_settled(k);
 }
 
 static const xtc_svr_callbacks_t g_cb = {

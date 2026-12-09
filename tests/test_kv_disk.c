@@ -1387,6 +1387,77 @@ static void busy_put_driver(void *arg) {
     atomic_store(&g_ldone, 1);
 }
 
+/* The drain with the server's mailbox full at the engine's DOWN (row
+ * 3-99): after one put is written (the server now monitors the writer),
+ * the server (8-message cap) monitors a stand-in "engine" from the app's
+ * drain and sits in a 500 ms lookup; the engine exits, a second put and
+ * no-op casts fill the mailbox behind its DOWN, and the writer is killed,
+ * whose DOWN passes the cap. So once the server takes the engine's DOWN
+ * its mailbox is still full. It must handle the put (dropped: its writer
+ * is gone) and everything behind it before it stops. */
+static atomic_int g_eng_go;
+static void stand_in_engine(void *arg) {
+    (void)arg;
+    while (!atomic_load(&g_eng_go)) (void)xtc_proc_sleep(5LL * 1000000LL);
+}
+
+static void full_drain_driver(void *arg) {
+    (void)arg;
+    const KvKey key0 = { 0, 0, 0, 0 };
+    fill(9, 64);
+    RunState s = state(g_k, g_v);
+    int a[64];
+    for (int i = 0; i < 64; i++) a[i] = 26000 + i;
+    int b[64];
+    for (int i = 0; i < 64; i++) b[i] = 27000 + i;
+    xtc_pid_t srv = XTC_PID_NONE, eng = XTC_PID_NONE, wr = XTC_PID_NONE;
+    uint64_t sref = 0;
+    TEST_ASSERT(xtc_reg_get(g_ls.reg, "kvstore", &srv) == XTC_OK, "the server is named");
+    TEST_ASSERT(xtc_reg_get(g_ls.reg, KVSTORE_WRITER, &wr) == XTC_OK, "the writer is named");
+    TEST_ASSERT(xtc_monitor(srv, &sref) == XTC_OK, "monitor the server");
+    TEST_ASSERT_EQ(kvstore_put_state(&g_ls, key0, &s, b, 64, KV_DISK_COLD), 0, "a first put");
+    wait_puts(1);
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.puts), 1, "written: the server monitors the writer");
+    atomic_store(&g_eng_go, 0);
+    TEST_ASSERT(xtc_proc_spawn(xtc_app_loop(g_lapp), stand_in_engine, NULL, NULL, &eng) == XTC_OK,
+                "the stand-in engine");
+    TEST_ASSERT(xtc_reg_put(g_ls.reg, "engine", eng, NULL, 0) == XTC_OK, "named engine");
+    TEST_ASSERT(xtc_send(srv, XTC_APP_SHUTDOWN_MSG, sizeof XTC_APP_SHUTDOWN_MSG) == XTC_OK,
+                "the drain reaches the server");
+    (void)xtc_proc_sleep(50LL * 1000000LL);   /* it monitors the engine */
+    TEST_ASSERT(xtc_inject_attach("davros.kvstore.load", slow_load, NULL) == XTC_OK,
+                "attach the slow lookup");
+    atomic_store(&g_lookup_done, 0);
+    pthread_t th;
+    pthread_create(&th, NULL, full_lookup, NULL);
+    (void)xtc_proc_sleep(50LL * 1000000LL);   /* the server is in the lookup */
+    atomic_store(&g_eng_go, 1);
+    (void)xtc_proc_sleep(50LL * 1000000LL);   /* the engine's DOWN is queued */
+    TEST_ASSERT_EQ(kvstore_put_state(&g_ls, key0, &s, a, 64, KV_DISK_COLD), 0, "a put");
+    int full = 0;
+    for (int i = 0; i < 64 && !full; i++) full = xtc_svr_cast(srv, "N", 1) == XTC_E_AGAIN;
+    TEST_ASSERT(full, "the server's mailbox is full behind the DOWN");
+    TEST_ASSERT(xtc_exit_pid(wr, 9) == XTC_OK, "kill the writer: its DOWN passes the cap");
+    for (int i = 0; i < 400 && !atomic_load(&g_lookup_done); i++)
+        (void)xtc_proc_sleep(10LL * 1000000LL);
+    pthread_join(th, NULL);
+    (void)xtc_inject_detach("davros.kvstore.load");
+    int down = 0;
+    for (int i = 0; i < 300 && !down; i++) {
+        void *m = NULL;
+        size_t sz = 0;
+        if (xtc_recv(&m, &sz, 10LL * 1000000LL) != XTC_OK) continue;
+        xtc_down_info_t di = XTC_DOWN_INFO_INIT;
+        down = xtc_down_decode_ex(m, sz, &di) == XTC_OK && di.ref == sref;
+        xtc_free(m);
+    }
+    TEST_ASSERT(down, "the server stops once drained");
+    TEST_ASSERT_EQ((int)(atomic_load(&g_ls.puts) + atomic_load(&g_ls.put_drops)), 2,
+                   "after handling the put queued at the DOWN");
+    TEST_ASSERT_EQ((long long)atomic_load(&g_ls.inflight), 0LL, "and releasing its bytes");
+    atomic_store(&g_ldone, 1);
+}
+
 /* A server started without its writer (row 3-74): a put into a full
  * budget is dropped, counted by its cause, and evicts nothing for a
  * write that never happens. The two files put first (written by
@@ -1613,6 +1684,7 @@ static void test_writer_protocol(void) {
     g_lcap = 8;
     run_store_app(full_mailbox_driver);
     run_store_app(busy_put_driver);
+    run_store_app(full_drain_driver);
     g_lcap = 0;
     /* Three 64-position files: kv_disk.c's payload offset is at most 512
      * bytes for 64 positions. */
