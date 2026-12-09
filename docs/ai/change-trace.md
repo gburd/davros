@@ -4,6 +4,36 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: sliding windows, sinks, output bias, partial and LongRoPE on Vulkan and CUDA (wip/w9-gpufam, row 5-09)
+
+- What: the GPU attention kernels take a layer's sliding window and sink logits (Vulkan: attn,
+  attn_gqa with and without split-K, attn_rows with and without split-K; CUDA: attn_kernel with
+  attn_reduce, attn_rows_kernel). The window is in PAttn's head-width slot (the shaders read the
+  width as the HD constant) so the push block stays 128 bytes. rope.comp and CUDA's rope_kernel
+  rotate the first rot dims (Phi-3's partial rotary); both modules upload the LongRoPE long
+  factors when the part's context passes the original one, as qwen3moe_run_state.c does. CUDA's
+  rope_kernel gains YaRN (Vulkan had it). Both add the attention output bias after wo.
+  vk_model_supported and cu_model_supported stop refusing these; Gemma's soft-caps and its
+  sliding layers' own RoPE base (rope_freq_swa) stay refused.
+- Why: GPT-OSS (5-26, 5-13), Phi-3/4 and Mistral v0.1 were refused on every GPU for these alone.
+- Batch invariance: a split's or a prompt block's tiles stay at their multiples of the tile from
+  position 0 and start at the one holding the first visible position; a tile a row sees none of
+  adds nothing (weights 0, correction 1), so a row's bits do not depend on its block. A sink rides
+  on chunk 0 of a split (attn_reduce adds it once). Every sink load reads a valid address and then
+  selects (llvmpipe faulted on a skipped load of address 0, as with attn.comp's rowmap).
+- Tests: test_vk_ops test_attn_window_sinks (all five kernel forms against an f64 softmax, window
+  100 at positions 260..299, 1e-5 relative L2) and test_rope_partial; test_cu_ops attn_parts's
+  window-90 run and rope_parts (plain, YaRN, partial); test_vk_model / test_cu_model part 17 (a
+  window of 20 on alternate layers, an output bias, and sinks on the wide-head path, planted into
+  the test model) against the CPU; supported_refusals in both. Each change planted out fails its
+  own check (arnold UHD 630 and a T4).
+- Found on the way: CUDA's YaRN blend contracted to an FMA moved the outputs 4e-4 at 40000
+  positions; it rounds as the CPU's now. test_cu_model's cpu_kv_to_f16 did not round the
+  wide-head cache (Qwen3), so its CPU reference kept F32 KV.
+- Affected: src/gpu/shaders/{attn,attn_gqa,attn_rows,rope}.comp, src/gpu/vk_model.c,
+  src/cuda/cu_kernels.cu, src/cuda/cu_model.c, include/cuda/cu_kernels.h, tests/test_vk_ops.c,
+  tests/test_vk_model.c, tests/test_cu_ops.c, tests/test_cu_model.c.
+
 ### 2026-12-09: a killed disk store gives back its queued checkpoints (wip/w9-xtc28, row 3-83)
 
 - What: kvstore's 'P' (a checkpoint for the server) and 'D' (the writer's word on a write) are now

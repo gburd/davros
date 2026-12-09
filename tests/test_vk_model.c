@@ -383,6 +383,103 @@ static void part14_yarn(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *to
     M->config = saved;
 }
 
+/* Part 17 (row 5-09, 2026-12-09): a sliding window of 20 on every other layer (from layer 0,
+ * GPT-OSS's pattern), an output bias on every layer and, where the CPU reference is the
+ * wide-head attention (qwen3moe_attention.c, the one that reads them), a sink logit per head,
+ * planted into the test model. Slot 0 takes a 24-row prompt step (attn_rows) and 16 one-row
+ * steps (attn), slot 1 the same 40 tokens one row a step on the GQA kernel; every wanted row's
+ * logits against the CPU fed the same tokens one at a time. */
+static void part17_window_sinks(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *toks) {
+    enum { P = 40, PR = 24, WIN = 20 };
+    const Config saved = M->config;
+    TransformerWeights *ws[2] = { &M->weights, built > 0 ? &R : NULL };
+    const int L = M->config.n_layers, dim = M->config.dim, nh = M->config.n_heads;
+    const int sinks = M->moe_config.has_qk_norm;
+    float *bias = (float *)malloc((size_t)dim * sizeof(float));
+    float *sk = (float *)malloc((size_t)nh * sizeof(float));
+    float **bo = (float **)calloc((size_t)L, sizeof(float *));
+    float **as = (float **)calloc((size_t)L, sizeof(float *));
+    const int V = M->config.vocab_size;
+    float *gl = (float *)malloc((size_t)P * V * sizeof(float));
+    float *cl = (float *)malloc((size_t)P * V * sizeof(float));
+    if (!bias || !sk || !bo || !as || !gl || !cl) {
+        free(bias); free(sk); free(bo); free(as); free(gl); free(cl);
+        TEST_ASSERT(0, "part 17's buffers");
+        return;
+    }
+    /* At most 0.025 a layer: Qwen3's 28 layers summed 0.1 a layer into a residual far from
+     * its trained range, where the prompt step's f16 activations alone moved the logits past
+     * the bound (T4, 2026-12-09); a GPU that drops the bias still fails. */
+    for (int i = 0; i < dim; i++) bias[i] = 0.005f * (float)((i * 37) % 11 - 5);
+    for (int h = 0; h < nh; h++) sk[h] = (float)(h % 5) - 1.0f;
+    for (int l = 0; l < L; l++) { bo[l] = bias; as[l] = sk; }
+    M->config.swa_window = WIN;
+    M->config.swa_pattern = 2;
+    float **keep_bo[2], **keep_as[2];   /* the loader's (calloc'd, freed with the weights) */
+    for (int i = 0; i < 2; i++) {
+        if (!ws[i]) continue;
+        keep_bo[i] = ws[i]->bo; keep_as[i] = ws[i]->attn_sinks;
+        ws[i]->bo = bo;
+        if (sinks) ws[i]->attn_sinks = as;
+    }
+    char err[256] = "";
+    VkModel *g = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 2, 64, PR, err,
+                                 sizeof(err));
+    TEST_ASSERT(g != NULL, "upload the model with a sliding window, sinks and an output bias");
+    int seq[P], ps[P], sl[P];
+    unsigned char wt[P];
+    for (int p = 0; p < P; p++) { seq[p] = p < 8 ? toks[p] : 100 + (7 * p) % 500; ps[p] = p; }
+    int ok = g != NULL;
+    for (int p = 0; p < PR; p++) { sl[p] = 0; wt[p] = 1; }
+    ok = ok && vk_model_forward(g, seq, ps, sl, wt, PR, gl) == 0;
+    for (int p = PR; ok && p < P; p++) {
+        int slot = 0;
+        unsigned char w1 = 1;
+        ok = vk_model_forward(g, &seq[p], &p, &slot, &w1, 1, gl + (size_t)p * V) == 0;
+    }
+    TEST_ASSERT(ok, "gpu steps (sliding window, sinks, output bias)");
+    float *gg = (float *)malloc((size_t)V * sizeof(float));
+    int gqa = ok && gg && vk_model_set_attention(g, VK_ATTN_GQA) == 0;
+    for (int p = 0; gqa && p < P; p++) {
+        int slot = 1;
+        unsigned char w1 = 1;
+        gqa = vk_model_forward(g, &seq[p], &p, &slot, &w1, 1, gg) == 0;
+    }
+    M->state->current_pos = 0;
+    for (int p = 0; ok && p < P; p++)
+        memcpy(cl + (size_t)p * V, transformer_forward(seq[p], p, &M->config, cpu_weights(M),
+                                                       M->state, &M->moe_config, tp),
+               (size_t)V * sizeof(float));
+    double worst = 0, kl = 0;
+    int same_top = 1;
+    for (int p = 0; ok && p < P; p++) {
+        const float *a = gl + (size_t)p * V, *b = cl + (size_t)p * V;
+        double e = rel_l2(a, b, V), k = kl_div(b, a, V);
+        if (e > worst) worst = e;
+        if (k > kl) kl = k;
+        if (argmax(a, V) != argmax(b, V)) same_top = 0;
+    }
+    double bound = vk_has_coopmat(vk) ? 1e-2 : 1e-3;
+    printf("  sliding window %d (every other layer), output bias%s: 24-row step and 16 one-row "
+           "steps, worst relative L2 %.2e, KL %.2e, argmax %s\n", WIN, sinks ? ", sinks" : "",
+           worst, kl, same_top ? "same" : "differs");
+    TEST_ASSERT(ok && worst < bound && same_top,
+                "sliding window, sinks and output bias: logits match the CPU at every position");
+    if (gqa) {
+        double e = rel_l2(gg, cl + (size_t)(P - 1) * V, V);
+        printf("  the same on the GQA kernel, position %d: relative L2 %.2e\n", P - 1, e);
+        TEST_ASSERT(e < bound && argmax(gg, V) == argmax(cl + (size_t)(P - 1) * V, V),
+                    "sliding window, sinks and output bias on the GQA kernel match the CPU");
+    } else {
+        printf("  (no GQA kernel for this model) GQA window check skipped\n");
+    }
+    vk_model_free(g);
+    for (int i = 0; i < 2; i++)
+        if (ws[i]) { ws[i]->bo = keep_bo[i]; ws[i]->attn_sinks = keep_as[i]; }
+    M->config = saved;
+    free(bias); free(sk); free(bo); free(as); free(gl); free(cl); free(gg);
+}
+
 /* Plain English prompts: the first is the test's prompt, and part 13 runs
  * one sequence from each. */
 static const char *const prompt_texts[] = {
@@ -1037,6 +1134,18 @@ static void supported_refusals(void) {
     Config cy = c0;   /* YaRN (rope.comp, 2026-12-02), with its amplitude */
     cy.rope_yarn_ext_factor = 1.0f; cy.rope_freq_scale = 0.25f; cy.rope_yarn_attn_factor = 1.19f;
     TEST_ASSERT(vk_model_supported(&cy, &w0, &mc) == NULL, "vk_model_supported takes YaRN RoPE");
+    /* Row 5-09 (2026-12-09): sliding windows, partial and LongRoPE (Phi-3), attention sinks
+     * and the output bias (GPT-OSS). */
+    Config cs = c0;
+    cs.swa_window = 4096; cs.swa_pattern = 2; cs.rope_dim = 8; cs.rope_factors_long = sr_bias;
+    TransformerWeights wb = w0;
+    wb.bo = wb.attn_sinks = sr_biases;
+    why = vk_model_supported(&cs, &wb, &mc);
+    TEST_ASSERT(why == NULL, "vk_model_supported takes sliding windows, partial RoPE, LongRoPE, "
+                             "sinks and an output bias");
+    cs.rope_dim = 7;
+    TEST_ASSERT(vk_model_supported(&cs, &w0, &mc) != NULL,
+                "vk_model_supported refuses an odd partial-rotary width");
     TransformerWeights wt = w0;   /* BitNet: ternary projections and both sub-norms */
     static int tern_types[SR_L];
     for (int l = 0; l < SR_L; l++) tern_types[l] = WEIGHT_TYPE_TERNARY;
@@ -1048,10 +1157,10 @@ static void supported_refusals(void) {
                 "vk_model_supported takes ternary projections with sub-norms (BitNet)");
     static const char *const what[] = {
         "GeGLU (act_type 2)", "an embedding scale", "an attention soft-cap", "a final soft-cap",
-        "an attention scale", "a sliding window", "partial RoPE (rope_dim)", "LongRoPE factors",
+        "an attention scale", "-", "-", "-",
         "Llama 4 NoPE layers", "Llama 4 chunked attention",
         "Llama 4 QK L2 norm", "Gemma post-attention norms", "Gemma post-FFN norms",
-        "an attention output bias", "attention sinks", "a quantized embedding kept in the file",
+        "-", "-", "a quantized embedding kept in the file",
         "an encoder", "GPT-OSS's gating (softmax of the picks)", "Llama 4's gating",
         "group-limited routing", "interleaved MoE layers", "routing weights before the FFN",
         "an expert selection bias", "a router bias", "expert biases", "a ternary output head",
@@ -1069,8 +1178,10 @@ static void supported_refusals(void) {
         "a layer without attn_v (V from K: Gemma 4 31B)",
         "AltUp streams (Gemma 3n)", "AltUp and LAuReL weights (Gemma 3n)",
         "the FFN's activation sparsity (Gemma 3n)",
+        "sliding layers' own RoPE base (Gemma 3)",
     };
     for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
+        if (what[i][0] == '-') continue;   /* runs on the GPU now (taken above) */
         Config c = c0;
         const int routed = (i >= 17 && i <= 24) || i == 38;
         TransformerWeights w = routed ? wm : w0;
@@ -1081,16 +1192,11 @@ static void supported_refusals(void) {
         case 2: c.attn_softcap = 50.0f; break;
         case 3: c.final_softcap = 30.0f; break;
         case 4: c.attn_scale = 0.125f; break;
-        case 5: c.swa_window = 4096; break;
-        case 6: c.rope_dim = 8; break;
-        case 7: c.rope_factors_long = sr_bias; break;
         case 8: c.nope_step = 4; break;
         case 9: c.attn_chunk = 8192; break;
         case 10: c.qk_l2_norm = 1; break;
         case 11: w.rms_post_att_weight = sr_norms; break;
         case 12: w.rms_post_ffn_weight = sr_norms; break;
-        case 13: w.bo = sr_biases; break;
-        case 14: w.attn_sinks = sr_biases; break;
         case 15: w.embd_raw = sr_embd; w.embd_raw_type = GGUF_TYPE_Q8_0; break;
         case 16: c.is_encoder = 1; break;
         case 17: m.expert_gating_func = MOE_GATING_SOFTMAX_WEIGHT; break;
@@ -1128,6 +1234,7 @@ static void supported_refusals(void) {
         case 49: c.altup_n = 4; break;
         case 50: w.g3n = &sr_g3n; break;
         case 51: w.ffn_sparsity = sr_sparsity; break;
+        case 52: w.rope_freq_swa = sr_bias; break;
         default: break;
         }
         char msg[160];
@@ -2034,8 +2141,11 @@ int main(void) {
         vk_close(vk8);
     }
 
-    /* A model that needs its MoEConfig is refused without one. */
-    if (M.moe_config.is_moe || M.moe_config.has_qk_norm) {
+    /* A model that needs its MoEConfig is refused without one: experts, or a head width of its
+     * own (Qwen3). Phi-3's wide-head flag at dim / heads needs nothing the GPU reads. */
+    if (M.moe_config.is_moe ||
+        (M.moe_config.has_qk_norm &&
+         M.moe_config.attn_head_dim != M.config.dim / M.config.n_heads)) {
         VkModel *nm = vk_model_create(vk, &M.config, &M.weights, NULL, 1, 64, 1, err, sizeof(err));
         TEST_ASSERT(nm == NULL, "a MoE or Qwen3 model without its MoEConfig is refused");
         vk_model_free(nm);
@@ -2144,6 +2254,7 @@ int main(void) {
         part8_kv16(vk, &M, tp, toks);
         part13_kv8(vk, &M, tp, toks);
         part14_yarn(vk, &M, tp, toks);
+        part17_window_sinks(vk, &M, tp, toks);
         part9_batch_invariance(&M);
         part15_moe_boundary(&M);
         part12_drafts(&M);

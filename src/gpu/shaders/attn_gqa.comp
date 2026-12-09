@@ -26,10 +26,12 @@ layout(local_size_x_id = 0) in;
 // which puts them in local memory).
 layout(constant_id = 1) const uint G = 1;
 layout(constant_id = 2) const uint KVT = KV_F32;   // KV cache elements (common.glsl)
-layout(constant_id = 3) const uint HD = 64;        // head width (== p.hd): the K loop unrolls
+layout(constant_id = 3) const uint HD = 64;        // head width (== HD): the K loop unrolls
 layout(push_constant, scalar) uniform P {
     uint64_t q, kc, vc, pos, slot, out_;
-    uint rows, nq, nk, hd, max_seq, layer, n_layers;
+    // window: a sliding layer's, the last `window` positions (0 = all), in the head
+    // width's slot (the width is HD), so the block stays within 128 bytes
+    uint rows, nq, nk, window, max_seq, layer, n_layers;
     float scale;
     // Split-K (flash-decoding, 2026-11-12): workgroup z = chunk of the row's
     // context, chunk positions each. 0 = one chunk (out_ is the output).
@@ -40,6 +42,7 @@ layout(push_constant, scalar) uniform P {
     uint64_t part_;
     uint64_t rowmap_;       // attn.comp's (unused here)
     uint64_t kcs, vcs;      // Q8: the KV scales
+    uint64_t sinks;         // attn.comp's: [nq] sink logits, 0 = none
 } p;
 #define TILE 128
 #define MAX_SPLIT 32u   // vk_model.c's ATTN_MAX_SPLIT
@@ -53,12 +56,12 @@ void main() {
     I32Buf POS = I32Buf(p.pos), SL = I32Buf(p.slot);
     uint n_ctx = uint(POS.v[r]) + 1, sl = uint(SL.v[r]);
     const uint h4 = HD / 4u;
-    uint64_t slot_elems = uint64_t(p.n_layers) * p.nk * p.max_seq * p.hd;
-    uint64_t base = uint64_t(sl) * slot_elems + (uint64_t(p.layer) * p.nk + kvh) * p.max_seq * p.hd;
+    uint64_t slot_elems = uint64_t(p.n_layers) * p.nk * p.max_seq * HD;
+    uint64_t base = uint64_t(sl) * slot_elems + (uint64_t(p.layer) * p.nk + kvh) * p.max_seq * HD;
     uint64_t esz = kv_esz(KVT);
     uint64_t kb = p.kc + base * esz, vb = p.vc + base * esz;
     uint64_t ksb = p.kcs + base / 16u, vsb = p.vcs + base / 16u;
-    uint qo = r * p.nq * p.hd + kvh * G * p.hd;   // first query head of the group
+    uint qo = r * p.nq * HD + kvh * G * HD;   // first query head of the group
     V4Buf Q = V4Buf(p.q + uint64_t(qo) * 4ul);
     for (uint i = lid; i < G * h4; i += LOCAL) qv[i / h4][i % h4] = Q.v[i] * p.scale;
     barrier();
@@ -67,7 +70,10 @@ void main() {
     vec4 acc[G];
     float m[G], l[G];
     [[unroll]] for (uint g = 0; g < G; g++) { acc[g] = vec4(0.0); m[g] = -3.402823e38; l[g] = 0.0; }
-    uint c_lo = 0, c_hi = n_ctx;
+    // A sliding layer reads [t_lo, n_ctx). The split's chunks keep the length the whole
+    // context gives them (the host sized the step's chunk count from it) and start at t_lo.
+    uint t_lo = p.window > 0u && n_ctx > p.window ? n_ctx - p.window : 0u;
+    uint c_lo = t_lo, c_hi = n_ctx;
     if (p.n_split > 0) {
         // p.chunk 0: the row's own chunk, from its context alone (the
         // smallest multiple of TILE that keeps it within MAX_SPLIT chunks),
@@ -75,8 +81,16 @@ void main() {
         // rows; a chunk past its context writes an empty record.
         uint ch = p.chunk;
         if (ch == 0u) ch = ((n_ctx + TILE * MAX_SPLIT - 1u) / (TILE * MAX_SPLIT)) * TILE;
-        c_lo = min(n_ctx, gl_WorkGroupID.z * ch);
+        c_lo = min(n_ctx, t_lo + gl_WorkGroupID.z * ch);
         c_hi = min(n_ctx, c_lo + ch);
+    }
+    // Sinks (attn.comp): chunk 0 carries them, and attn_reduce's sum takes them once.
+    // Loads from a valid address either way, then a select (attn.comp's llvmpipe fault).
+    bool sk = p.sinks != 0ul && gl_WorkGroupID.z == 0u;
+    [[unroll]] for (uint g = 0; g < G; g++) {
+        float s = F32Buf(p.sinks != 0ul ? p.sinks : p.q).v[kvh * G + g];
+        m[g] = sk ? s : m[g];
+        l[g] = sk ? 1.0 : l[g];
     }
     for (uint t0 = c_lo; t0 < c_hi; t0 += TILE) {
         uint nt = min(TILE, c_hi - t0);
@@ -122,7 +136,7 @@ void main() {
                 // partial record: m, l, then hd floats (record stride hd + 2)
                 uint qh = kvh * G + g;
                 uint64_t rec = (uint64_t(r) * p.nq + qh) * p.n_split + gl_WorkGroupID.z;
-                F32Buf PR = F32Buf(p.part_ + rec * uint64_t(p.hd + 2u) * 4ul);
+                F32Buf PR = F32Buf(p.part_ + rec * uint64_t(HD + 2u) * 4ul);
                 if (dl == 0) { PR.v[0] = c_lo < c_hi ? m[g] : -3.402823e38; PR.v[1] = c_lo < c_hi ? l[g] : 0.0; }
                 PR.v[2u + dl * 4u] = s.x; PR.v[3u + dl * 4u] = s.y;
                 PR.v[4u + dl * 4u] = s.z; PR.v[5u + dl * 4u] = s.w;

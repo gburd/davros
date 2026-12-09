@@ -207,6 +207,20 @@ static float round_f16(float f) {
 /* The CPU cache's entries at pos to F16 (when the CPU keeps the plain F32
  * cache of KV_CACHE_IDX; a Qwen3 with its own head width does not). */
 static void cpu_kv_to_f16(RunState *s, const Config *cfg, int pos) {
+    /* The wide-head attention's cache (Qwen3; qwen3moe_attention.c's q3_k): [kv head][pos][hd]
+     * per layer, hd its own (run_state's qwen3moe_head_dim). */
+    if (s->qwen3moe_key_cache && s->qwen3moe_value_cache) {
+        const size_t hd = (size_t)s->qwen3moe_head_dim;
+        for (int l = 0; l < cfg->n_layers; l++)
+            for (int h = 0; h < config_layer_kv_heads(cfg, l); h++) {
+                const size_t o = ((size_t)h * (size_t)s->max_seq_len + (size_t)pos) * hd;
+                for (size_t d = 0; d < hd; d++) {
+                    s->qwen3moe_key_cache[l][o + d] = round_f16(s->qwen3moe_key_cache[l][o + d]);
+                    s->qwen3moe_value_cache[l][o + d] =
+                        round_f16(s->qwen3moe_value_cache[l][o + d]);
+                }
+            }
+    }
     if (!s->key_cache || !s->value_cache) return;
     int hd = cfg->dim / cfg->n_heads;
     for (int l = 0; l < cfg->n_layers; l++)
@@ -1621,6 +1635,82 @@ static void long_steps(CuModel *gm, LoadedModel *M, ThreadPool *tp, const int *s
     TEST_ASSERT(e <= KV16_MAX_DIFF && argmax(gl, V) == argmax(cl, V), "split attention matches the CPU");
 }
 
+/* Part 17 (row 5-09, 2026-12-09): vk's part 17 on this module. A sliding window of 20 on every
+ * other layer (from layer 0, GPT-OSS's pattern), an output bias on every layer and, where the CPU
+ * reference is the wide-head attention (the one that reads them), a sink per head, planted into
+ * the test model. A 24-row prompt step (the tensor-core prompt kernel where the device has it)
+ * and 16 one-row steps in slot 0, every row's logits against the CPU fed the same tokens (its KV
+ * rounded to F16, as the device's). */
+static void window_sinks(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *toks) {
+    enum { P = 40, PR = 24, WIN = 20 };
+    const Config saved = M->config;
+    TransformerWeights *ws[2] = { &M->weights, &R };
+    const int L = M->config.n_layers, dim = M->config.dim, nh = M->config.n_heads;
+    const int V = M->config.vocab_size, sinks = M->moe_config.has_qk_norm;
+    float *bias = (float *)malloc((size_t)dim * sizeof(float));
+    float *sk = (float *)malloc((size_t)nh * sizeof(float));
+    float **bo = (float **)calloc((size_t)L, sizeof(float *));
+    float **as = (float **)calloc((size_t)L, sizeof(float *));
+    float *gl = (float *)malloc((size_t)P * V * sizeof(float));
+    if (!bias || !sk || !bo || !as || !gl) {
+        free(bias); free(sk); free(bo); free(as); free(gl);
+        TEST_ASSERT(0, "part 17's buffers");
+        return;
+    }
+    /* At most 0.025 a layer: Qwen3's 28 layers summed 0.1 a layer into a residual far from
+     * its trained range, where the prompt step's f16 activations alone moved the logits past
+     * the bound (T4, 2026-12-09); a GPU that drops the bias still fails. */
+    for (int i = 0; i < dim; i++) bias[i] = 0.005f * (float)((i * 37) % 11 - 5);
+    for (int h = 0; h < nh; h++) sk[h] = (float)(h % 5) - 1.0f;
+    for (int l = 0; l < L; l++) { bo[l] = bias; as[l] = sk; }
+    M->config.swa_window = WIN;
+    M->config.swa_pattern = 2;
+    float **keep_bo[2], **keep_as[2];   /* the loader's (calloc'd, freed with the weights) */
+    for (int i = 0; i < 2; i++) {
+        keep_bo[i] = ws[i]->bo; keep_as[i] = ws[i]->attn_sinks;
+        ws[i]->bo = bo;
+        if (sinks) ws[i]->attn_sinks = as;
+    }
+    char err[256] = "";
+    CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0,
+                                 M->config.n_layers, 1, 64, PR, err, sizeof(err));
+    TEST_ASSERT(g != NULL, "upload the model with a sliding window, sinks and an output bias");
+    if (g) cu_model_set_q8_activations(g, 0);   /* the f32 path, as parts 1-6 */
+    int seq[P], ps[P], sl[P];
+    unsigned char wt[P];
+    for (int p = 0; p < P; p++) {
+        seq[p] = p < 8 ? toks[p] : 100 + (7 * p) % 500; ps[p] = p; sl[p] = 0; wt[p] = 1;
+    }
+    int ok = g && fwd(g, seq, ps, sl, wt, PR, gl) == 0;
+    for (int p = PR; ok && p < P; p++)
+        ok = fwd(g, &seq[p], &ps[p], &sl[p], &wt[p], 1, gl + (size_t)p * V) == 0;
+    TEST_ASSERT(ok, "gpu steps (sliding window, sinks, output bias)");
+    double worst[2] = { 0, 0 };
+    int same_top = 1;
+    M->state->current_pos = 0;
+    for (int p = 0; ok && p < P; p++) {
+        const float *c = cpu_step(M, tp, seq[p], p), *a = gl + (size_t)p * V;
+        double e = rel_l2(a, c, V);
+        if (e > worst[p >= PR]) worst[p >= PR] = e;
+        /* A near tie on the CPU's logits may go either way (part 3's rule). */
+        if (argmax(a, V) != argmax(c, V) && !near_tie(c, V, argmax(c, V), argmax(a, V))) {
+            printf("  position %d: argmax %d vs the CPU's %d (relative L2 %.2e)\n", p,
+                   argmax(a, V), argmax(c, V), e);
+            same_top = 0;
+        }
+    }
+    double worst_all = worst[0] > worst[1] ? worst[0] : worst[1];
+    printf("  sliding window %d (every other layer), output bias%s: worst relative L2 %.2e in "
+           "the 24-row step, %.2e in 16 one-row steps, argmax %s\n", WIN, sinks ? ", sinks" : "",
+           worst[0], worst[1], same_top ? "same or a near tie" : "differs");
+    TEST_ASSERT(ok && worst_all < GEMM_MAX_REL && same_top,
+                "sliding window, sinks and output bias: logits match the CPU at every position");
+    cu_model_free(g);
+    for (int i = 0; i < 2; i++) { ws[i]->bo = keep_bo[i]; ws[i]->attn_sinks = keep_as[i]; }
+    M->config = saved;
+    free(bias); free(sk); free(bo); free(as); free(gl);
+}
+
 /* Part 14: the MoE split's part, every routed-expert layer's FFN on the
  * host (engine/host_ffn, the CPU's own experts). d may be NULL (no
  * device): only the count is checked. */
@@ -1890,6 +1980,22 @@ static void supported_refusals(void) {
     snprintf(msg, sizeof(msg), "cu_model_supported takes a small dense F16 model (%s)",
              why ? why : "taken");
     TEST_ASSERT(why == NULL, msg);
+    /* Row 5-09 (2026-12-09): YaRN with its amplitude, sliding windows, partial and LongRoPE
+     * (Phi-3), attention sinks and the output bias (GPT-OSS). */
+    {
+        Config c = c0;
+        TransformerWeights w = w0;
+        c.rope_yarn_ext_factor = 1.0f; c.rope_freq_scale = 0.25f; c.rope_yarn_attn_factor = 1.19f;
+        c.swa_window = 4096; c.swa_pattern = 2; c.rope_dim = 8; c.rope_factors_long = sr_bias;
+        w.bo = w.attn_sinks = sr_biases;
+        why = cu_model_supported(&c, &w, &mc);
+        snprintf(msg, sizeof(msg), "cu_model_supported takes YaRN, sliding windows, partial "
+                 "RoPE, LongRoPE, sinks and an output bias (%s)", why ? why : "taken");
+        TEST_ASSERT(why == NULL, msg);
+        c.rope_dim = 7;
+        TEST_ASSERT(cu_model_supported(&c, &w, &mc) != NULL,
+                    "cu_model_supported refuses an odd partial-rotary width");
+    }
     static const char *const what[] = {
         "LayerNorm (Phi-2)", "a parallel attention + FFN block", "an FFN up bias",
         "an FFN down bias", "an attention-norm bias", "a final-norm bias", "a classifier bias",
@@ -1905,6 +2011,7 @@ static void supported_refusals(void) {
         "a layer without attn_v (V from K: Gemma 4 31B)",
         "AltUp streams (Gemma 3n)", "AltUp and LAuReL weights (Gemma 3n)",
         "the FFN's activation sparsity (Gemma 3n)",
+        "sliding layers' own RoPE base (Gemma 3)", "an attention soft-cap",
     };
     for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
         Config c = c0;
@@ -1938,6 +2045,8 @@ static void supported_refusals(void) {
         case 24: c.altup_n = 4; break;
         case 25: w.g3n = &sr_g3n; break;
         case 26: w.ffn_sparsity = sr_sparsity; break;
+        case 27: w.rope_freq_swa = sr_bias; break;
+        case 28: c.attn_softcap = 50.0f; break;
         default: break;
         }
         why = cu_model_supported(&c, &w, &m);
@@ -2065,6 +2174,7 @@ int main(void) {
         if (room_for_copy(gm, "K-quant batch invariance")) kq_invariance(d, &M);
         if (room_for_copy(gm, "copies and none")) copies_invariance(d, &M);
         if (room_for_copy(gm, "prompt chunks")) prompt_chunks(d, &M);
+        if (room_for_copy(gm, "sliding window and sinks")) window_sinks(d, &M, tp, toks);
         if (room_for_copy(gm, "8-bit KV")) {
             tp_kv16_ref = gm;
             kv8(d, &M, tp, toks);

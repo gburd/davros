@@ -7,7 +7,7 @@
 // end. GQA: head h reads kv head h / (nq / nk). hd % 4 == 0, hd <= 256.
 // out [rows x nq*hd]. K is stored [hd / 4][pos][4] per head (kv_store.comp),
 // so the threads of the score loop read consecutive positions. The head
-// width is a specialization constant (HD == p.hd), so the per-position
+// width is a specialization constant (HD == HD), so the per-position
 // loop unrolls and a thread's K loads are all in flight at once; the
 // cache holds F32, F16 or Q8 elements (KVT, common.glsl).
 #include "common.glsl"
@@ -16,12 +16,15 @@ layout(constant_id = 1) const uint KVT = KV_F32;
 layout(constant_id = 2) const uint HD = 64;
 layout(push_constant, scalar) uniform P {
     uint64_t q, kc, vc, pos, slot, out_;
-    uint rows, nq, nk, hd, max_seq, layer, n_layers;
+    // window: a sliding layer's, the last `window` positions (0 = all), in the head
+    // width's slot (the width is HD), so the block stays within 128 bytes
+    uint rows, nq, nk, window, max_seq, layer, n_layers;
     float scale;
     uint chunk_, n_split_;  // attn_gqa.comp's (unused here)
     uint64_t part_;
     uint64_t rowmap;        // non-zero: workgroup x does row rowmap[x] (attn_rows.comp took the others)
     uint64_t kcs, vcs;      // Q8: the KV scales
+    uint64_t sinks;         // [nq] sink logits in each head's softmax (GPT-OSS); 0 = none
 } p;
 #define TILE 256
 #define MAXHD 256
@@ -38,21 +41,26 @@ void main() {
     if (r >= p.rows || h >= p.nq) return;
     I32Buf POS = I32Buf(p.pos), SL = I32Buf(p.slot);
     uint n_ctx = uint(POS.v[r]) + 1, sl = uint(SL.v[r]);
+    uint t_lo = p.window > 0u && n_ctx > p.window ? n_ctx - p.window : 0u;
     uint kvh = h / (p.nq / p.nk);
     const uint h4 = HD / 4u, nteam = LOCAL / h4;
     uint team = lid / h4, dl = lid % h4;
-    uint64_t slot_elems = uint64_t(p.n_layers) * p.nk * p.max_seq * p.hd;
-    uint64_t base = uint64_t(sl) * slot_elems + (uint64_t(p.layer) * p.nk + kvh) * p.max_seq * p.hd;
+    uint64_t slot_elems = uint64_t(p.n_layers) * p.nk * p.max_seq * HD;
+    uint64_t base = uint64_t(sl) * slot_elems + (uint64_t(p.layer) * p.nk + kvh) * p.max_seq * HD;
     uint64_t esz = kv_esz(KVT);
     uint64_t kb = p.kc + base * esz, vb = p.vc + base * esz;
     uint64_t ksb = p.kcs + base / 16u, vsb = p.vcs + base / 16u;
-    uint qo = r * p.nq * p.hd + h * p.hd;
+    uint qo = r * p.nq * HD + h * HD;
     V4Buf Q = V4Buf(p.q + uint64_t(qo) * 4ul);
     if (lid < h4) qv[lid] = Q.v[lid];
     barrier();
     vec4 acc = vec4(0.0);
-    float m = -3.402823e38, l = 0.0;
-    for (uint t0 = 0; t0 < n_ctx; t0 += TILE) {
+    // A sink (GPT-OSS) is one more logit in the softmax's sum and none in its output: the
+    // running max and sum start from it, as llama.cpp's ggml_soft_max_add_sinks.
+    // The load is from a valid address either way, then a select (the rowmap's llvmpipe fault).
+    float sk = F32Buf(p.sinks != 0ul ? p.sinks : p.q).v[h];
+    float m = p.sinks != 0ul ? sk : -3.402823e38, l = p.sinks != 0ul ? 1.0 : 0.0;
+    for (uint t0 = t_lo; t0 < n_ctx; t0 += TILE) {
         uint nt = min(TILE, n_ctx - t0);
         for (uint t = lid; t < nt; t += LOCAL) {
             float s = 0.0;

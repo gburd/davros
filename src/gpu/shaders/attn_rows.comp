@@ -16,12 +16,15 @@ layout(constant_id = 1) const uint KVT = KV_F32;
 layout(constant_id = 2) const uint HD = 64;
 layout(push_constant, scalar) uniform P {
     uint64_t q, kc, vc, pos, slot, out_;
-    uint rows, nq, nk, hd, max_seq, layer, n_layers;
+    // window: a sliding layer's, the last `window` positions (0 = all), in the head
+    // width's slot (the width is HD), so the block stays within 128 bytes
+    uint rows, nq, nk, window, max_seq, layer, n_layers;
     float scale;
     uint chunk_, n_split_;  // split-K: positions per chunk, chunks (0: no split)
     uint64_t part_;
     uint64_t blocks;        // [2 x blocks]: first row, row count
     uint64_t kcs, vcs;      // Q8: the KV scales
+    uint64_t sinks;         // attn.comp's: [nq] sink logits, 0 = none
 } p;
 #define QB 16u
 #define TK 32u
@@ -54,7 +57,14 @@ void main() {
         if (i < nr) v = V4Buf(p.q + (uint64_t(r0 + i) * p.nq * HD + h * HD) * 4ul).v[d] * p.scale;
         Qs[e] = v;
     }
-    if (lid < QB) { Ms[lid] = -3.402823e38; Ls[lid] = 0.0; }
+    if (lid < QB) {
+        // A sink (attn.comp) seeds every row's max and sum; any one chunk of a split may carry
+        // it, even an empty one (attn_reduce adds its l = 1 at m = sink once).
+        bool sk = p.sinks != 0ul && gl_WorkGroupID.z == 0u;
+        float s = F32Buf(p.sinks != 0ul ? p.sinks : p.q).v[h];   // attn.comp's llvmpipe fault
+        Ms[lid] = sk ? s : -3.402823e38;
+        Ls[lid] = sk ? 1.0 : 0.0;
+    }
     uint st = lid % TK, si = lid / TK;   // score (row si + k * LOCAL / TK, position st)
     uint od = lid % H4, oi = lid / H4;   // output (row oi + k * LOCAL / H4, dims 4 od .. 4 od + 3)
     vec4 acc[NI];
@@ -63,8 +73,14 @@ void main() {
     // Split-K (2026-12-02): with n_split_ > 0, workgroup z takes positions [z * chunk_,
     // (z + 1) * chunk_) of the context (chunk_ a multiple of TK) and writes a partial record per
     // (row, head, z) for attn_reduce.comp; without, z is 0 and the range is the whole context.
+    // A sliding layer (window > 0): row i reads positions (pos0 + i - window, pos0 + i]. The
+    // tiles stay at multiples of TK from 0 and start at the one holding the block's first
+    // visible position, so a row's bits do not depend on the block it is in: a tile it sees
+    // none of adds exact zeros.
+    uint w_lo = p.window > 0u && pos0 + 1u > p.window ? (pos0 + 1u - p.window) / TK * TK : 0u;
     uint c_lo = p.n_split_ > 0u ? gl_WorkGroupID.z * p.chunk_ : 0u;
     uint c_hi = p.n_split_ > 0u ? min(n_ctx, c_lo + p.chunk_) : n_ctx;
+    c_lo = max(c_lo, w_lo);
     for (uint t0 = c_lo; t0 < c_hi; t0 += TK) {
         uint nt = min(TK, c_hi - t0);
         for (uint e = lid; e < H4 * TK; e += LOCAL) {
@@ -78,11 +94,12 @@ void main() {
             uint i = si + k * (LOCAL / TK);
             float s = 0.0;
             [[unroll]] for (uint d = 0; d < H4; d++) s += dot(Qs[i * H4 + d], Ks[d * TK + st]);
-            S[i * TK + st] = st < nt && t0 + st <= pos0 + i ? s : -3.402823e38;
+            S[i * TK + st] = st < nt && t0 + st <= pos0 + i &&
+                             (p.window == 0u || t0 + st + p.window > pos0 + i) ? s : -3.402823e38;
         }
         barrier();
-        // Position 0 is in the first tile and visible to every row, so a
-        // row's max is finite after it: masked scores weigh exp(-huge) = 0.
+        // A row's max is finite once a tile holds one of its positions; until then masked
+        // scores keep it at -huge and the guard below weighs them 0.
         if (lid < QB) {
             float mx = Ms[lid];
             for (uint t = 0; t < TK; t++) mx = max(mx, S[lid * TK + t]);
@@ -92,9 +109,9 @@ void main() {
         barrier();
         [[unroll]] for (uint k = 0; k < SPT; k++) {
             uint i = si + k * (LOCAL / TK);
-            // A masked score weighs 0. Unsplit, every row's max is finite after position 0, so
-            // exp(-huge - max) is 0 already; in a later chunk a row whose positions all lie
-            // before it keeps the -huge max, and exp(0) would weigh them 1.
+            // A masked score weighs 0. A row whose positions all lie past this tile (a later
+            // chunk of a split, or a sliding window's first tiles) keeps the -huge max, and
+            // exp(0) would weigh them 1.
             float sv = S[i * TK + st];
             S[i * TK + st] = sv > -3.0e38 ? exp(sv - Ms[i]) : 0.0;
         }

@@ -62,6 +62,7 @@
 #include "backend/to_q8_0.h"
 #include "core/gguf_quant.h"
 #include "math/matmul_q4k.h"
+#include "math/rope.h"
 #include "math/simd_dispatch.h"
 #include "cuda/cu_compat.h"
 #include "cuda/cu_kernels.h"
@@ -288,17 +289,24 @@ static double kv_val(const AttnCase *c, const uint16_t *h, const float *d, size_
     return sat ? fmin(fmax(x, -65504.0), 65504.0) : x;
 }
 
-/* out [rows][nq][hd] for rows at positions pos[] of slot A_SLOT. */
+/* A run's sliding window (0: none) and sink logits (NULL: none), on the host. */
+typedef struct { int window; const float *sinks; } AttnOpt;
+
+/* out [rows][nq][hd] for rows at positions pos[] of slot A_SLOT; with opt, over the last
+ * opt->window positions and opt->sinks[h] in each head's sum. */
 static void attn_ref(const AttnCase *c, const float *q, const int *pos, int rows, int sat,
-                     double *out) {
+                     const AttnOpt *opt, double *out) {
     int G = c->nq / c->nk;
     double scale = 1.0 / sqrt((double)c->hd);
     double *sc = (double *)malloc((size_t)A_SEQ * sizeof(double));
+    const int win = opt ? opt->window : 0;
+    const float *sinks = opt ? opt->sinks : NULL;
     for (int r = 0; r < rows; r++)
         for (int h = 0; h < c->nq; h++) {
             const float *qq = q + ((size_t)r * c->nq + h) * c->hd;
-            double mx = -1e300, sum = 0;
-            for (int t = 0; t <= pos[r]; t++) {
+            const int t0 = win > 0 && pos[r] + 1 > win ? pos[r] + 1 - win : 0;
+            double mx = sinks ? sinks[h] : -1e300, sum = 0;
+            for (int t = t0; t <= pos[r]; t++) {
                 const size_t at = kv_at(c, h / G, t);
                 double s = 0;
                 for (int e = 0; e < c->hd; e++)
@@ -306,10 +314,11 @@ static void attn_ref(const AttnCase *c, const float *q, const int *pos, int rows
                 sc[t] = s * scale;
                 if (sc[t] > mx) mx = sc[t];
             }
-            for (int t = 0; t <= pos[r]; t++) { sc[t] = exp(sc[t] - mx); sum += sc[t]; }
+            if (sinks) sum = exp(sinks[h] - mx);
+            for (int t = t0; t <= pos[r]; t++) { sc[t] = exp(sc[t] - mx); sum += sc[t]; }
             double *o = out + ((size_t)r * c->nq + h) * c->hd;
             for (int e = 0; e < c->hd; e++) o[e] = 0;
-            for (int t = 0; t <= pos[r]; t++) {
+            for (int t = t0; t <= pos[r]; t++) {
                 const size_t at = kv_at(c, h / G, t);
                 for (int e = 0; e < c->hd; e++)
                     o[e] += sc[t] / sum * kv_val(c, c->vh, c->vd, at + e, sat);
@@ -429,7 +438,7 @@ static void attn_case_free(AttnCase *c) {
 /* One run of nr rows at positions p0 .. p0 + nr - 1 of slot A_SLOT:
  * cu_attention_rows in blocks of up to CU_ATTN_RB rows, cu_attention
  * unsplit and split, each against the double reference. */
-static void attn_run(const AttnCase *c, int p0, int nr, unsigned mask) {
+static void attn_run(const AttnCase *c, int p0, int nr, unsigned mask, const AttnOpt *opt) {
     size_t qn = (size_t)nr * c->nq * c->hd;
     float *q = (float *)malloc(qn * 4), *o_rows = (float *)malloc(qn * 4), *o_one = (float *)malloc(qn * 4);
     float *o_all = (float *)malloc(qn * 4);
@@ -445,8 +454,8 @@ static void attn_run(const AttnCase *c, int p0, int nr, unsigned mask) {
     }
     /* The prompt kernel stages the cache as F16, saturated; the one-row
      * kernel reads it in f32. */
-    attn_ref(c, q, pos, nr, 0, ref);
-    attn_ref(c, q, pos, nr, 1, ref_sat);
+    attn_ref(c, q, pos, nr, 0, opt, ref);
+    attn_ref(c, q, pos, nr, 1, opt, ref_sat);
     float scale = 1.0f / sqrtf((float)c->hd);
     float *q_d = (float *)dev_copy(q, qn * 4), *o_d = (float *)dev_copy(NULL, qn * 4);
     int *pos_d = (int *)dev_copy(pos, (size_t)nr * 4), *slot_d = (int *)dev_copy(slot, (size_t)nr * 4);
@@ -454,18 +463,21 @@ static void attn_run(const AttnCase *c, int p0, int nr, unsigned mask) {
     enum { CHUNK = 64 };
     int n_split = (A_SEQ + CHUNK - 1) / CHUNK;
     float *part_d = (float *)dev_copy(NULL, (size_t)nr * c->nq * n_split * (c->hd + 2) * 4);
-    char what[160];
-    if (!q_d || !o_d || !pos_d || !slot_d || !blk_d || !part_d) {
+    float *sk_d = opt && opt->sinks ? (float *)dev_copy(opt->sinks, (size_t)c->nq * 4) : NULL;
+    const CuAttnOpt dopt = { opt ? opt->window : 0, sk_d };
+    char what[160], tag[48] = "";
+    if (opt) snprintf(tag, sizeof(tag), " window %d%s", opt->window, opt->sinks ? " sinks" : "");
+    if (!q_d || !o_d || !pos_d || !slot_d || !blk_d || !part_d || (opt && opt->sinks && !sk_d)) {
         TEST_ASSERT(0, "attention buffers on the device");
         goto done;
     }
     if (cu_attn_rows_ok(c->hd, mask)) {
         int ok = cu_attention_rows(NULL, q_d, c->kc, c->vc, c->sc.k ? &c->sc : NULL, pos_d, slot_d,
                                    o_d, blk_d, nb, c->nq, c->nk, c->hd, A_SEQ, A_LAYER, A_LAYERS,
-                                   scale) == 0 &&
+                                   scale, &dopt) == 0 &&
                  cudaMemcpy(o_rows, o_d, qn * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
-        snprintf(what, sizeof(what), "prompt attention hd %d%s, rows %d..%d (%d blocks)", c->hd,
-                 c->sc.k ? " 8-bit KV" : "", p0, p0 + nr - 1, nb);
+        snprintf(what, sizeof(what), "prompt attention hd %d%s%s, rows %d..%d (%d blocks)", c->hd,
+                 c->sc.k ? " 8-bit KV" : "", tag, p0, p0 + nr - 1, nb);
         TEST_ASSERT(ok, what);
         double e = rel_l2(o_rows, ref_sat, qn);
         printf("  %s: relative L2 %.2e vs the double reference\n", what, e);
@@ -479,10 +491,10 @@ static void attn_run(const AttnCase *c, int p0, int nr, unsigned mask) {
         int ns = split == 0 ? 1 : split == 1 ? n_split : (p0 + nr + CHUNK - 1) / CHUNK;
         int ok = cu_attention(NULL, q_d, c->kc, c->vc, c->sc.k ? &c->sc : NULL, pos_d, slot_d, o_d,
                               split ? part_d : NULL, nr, c->nq, c->nk, c->hd, A_SEQ, A_LAYER,
-                              A_LAYERS, scale, ns, CHUNK, NULL) == 0 &&
+                              A_LAYERS, scale, ns, CHUNK, NULL, &dopt) == 0 &&
                  cudaMemcpy(o_one, o_d, qn * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
-        snprintf(what, sizeof(what), "one-row attention hd %d%s G %d, rows %d..%d, %d split(s)",
-                 c->hd, c->sc.k ? " 8-bit KV" : "", c->nq / c->nk, p0, p0 + nr - 1, ns);
+        snprintf(what, sizeof(what), "one-row attention hd %d%s%s G %d, rows %d..%d, %d split(s)",
+                 c->hd, c->sc.k ? " 8-bit KV" : "", tag, c->nq / c->nk, p0, p0 + nr - 1, ns);
         double e = ok ? rel_l2(o_one, ref, qn) : 1;
         printf("  %s: relative L2 %.2e vs the double reference\n", what, e);
         TEST_ASSERT(ok && e < ATTN1_MAX_REL, what);
@@ -497,8 +509,68 @@ static void attn_run(const AttnCase *c, int p0, int nr, unsigned mask) {
     }
 done:
     cudaFree(q_d); cudaFree(o_d); cudaFree(pos_d); cudaFree(slot_d); cudaFree(blk_d); cudaFree(part_d);
+    cudaFree(sk_d);
     free(q); free(o_rows); free(o_one); free(o_all); free(ref); free(ref_sat);
     free(pos); free(slot);
+}
+
+/* RoPE (row 5-09, 2026-12-09): cu_rope against math/rope.c's apply_rope_ex on 3 rows of 4 query
+ * and 2 KV heads of width 128 at positions out to 40000, NEOX and NORM pairs, three settings:
+ * plain, YaRN (factor 4 over an original context of 4096, amplitude 1.2) and partial rotary (96
+ * of 128, the CPU rotating the packed rotated parts as qwen3moe_attention.c does). Both sides
+ * compute the same f32 angles; sinf/cosf differ by a few ulp. */
+static void rope_parts(void) {
+    enum { NQ = 4, NK = 2, HD = 128, R = 3 };
+    static const int ps[R] = { 0, 77, 40000 };
+    float q[R * NQ * HD], k[R * NK * HD], g[R * (NQ + NK) * HD];
+    float *q_d = (float *)dev_copy(NULL, sizeof(q)), *k_d = (float *)dev_copy(NULL, sizeof(k));
+    int *p_d = (int *)dev_copy(ps, sizeof(ps));
+    float *f_d = (float *)dev_copy(NULL, HD / 2 * 4);
+    for (int c = 0; c < 6; c++) {
+        const int layout = c & 1, kind = c / 2, rot = kind == 2 ? 96 : HD;
+        CuRope r = { layout, rot, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+        float corr[2] = { 0.0f, 0.0f }, freq[HD / 2];
+        rope_precompute_freqs(freq, rot, 10000.0f);
+        if (kind == 1) {   /* attention.c's bounds for these settings */
+            r.freq_scale = 0.25f; r.ext_factor = 1.0f; r.attn_factor = 1.2f;
+            const float lb = logf(10000.0f), pi = 3.14159265358979323846f;
+            corr[0] = fmaxf(0.0f, floorf(HD * logf(4096.0f / (32.0f * 2.0f * pi)) / (2.0f * lb)));
+            corr[1] = fminf(HD - 1.0f,
+                            ceilf(HD * logf(4096.0f / (1.0f * 2.0f * pi)) / (2.0f * lb)));
+            r.corr0 = corr[0]; r.corr1 = corr[1];
+        }
+        for (int i = 0; i < R * NQ * HD; i++) q[i] = 2.0f * frand();
+        for (int i = 0; i < R * NK * HD; i++) k[i] = 2.0f * frand();
+        int ok = q_d && k_d && p_d && f_d &&
+                 cudaMemcpy(q_d, q, sizeof(q), cudaMemcpyHostToDevice) == cudaSuccess &&
+                 cudaMemcpy(k_d, k, sizeof(k), cudaMemcpyHostToDevice) == cudaSuccess &&
+                 cudaMemcpy(f_d, freq, (size_t)rot / 2 * 4,
+                            cudaMemcpyHostToDevice) == cudaSuccess &&
+                 cu_rope(NULL, q_d, k_d, p_d, f_d, R, NQ, NK, HD, &r) == 0 &&
+                 cudaMemcpy(g, q_d, sizeof(q), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                 cudaMemcpy(g + R * NQ * HD, k_d, sizeof(k), cudaMemcpyDeviceToHost) == cudaSuccess;
+        for (int row = 0; row < R; row++) {
+            float pq[NQ * HD], pk[NK * HD];
+            float *qr = q + row * NQ * HD, *kr = k + row * NK * HD;
+            for (int h = 0; h < NQ; h++) memcpy(pq + h * rot, qr + h * HD, (size_t)rot * 4);
+            for (int h = 0; h < NK; h++) memcpy(pk + h * rot, kr + h * HD, (size_t)rot * 4);
+            apply_rope_ex(pq, pk, freq, rot, ps[row], NQ, NK, r.freq_scale, r.ext_factor,
+                          r.attn_factor, corr, layout);
+            for (int h = 0; h < NQ; h++) memcpy(qr + h * HD, pq + h * rot, (size_t)rot * 4);
+            for (int h = 0; h < NK; h++) memcpy(kr + h * HD, pk + h * rot, (size_t)rot * 4);
+        }
+        double worst = 0;
+        for (int i = 0; i < R * NQ * HD; i++) worst = fmax(worst, fabs((double)g[i] - q[i]));
+        for (int i = 0; i < R * NK * HD; i++)
+            worst = fmax(worst, fabs((double)g[R * NQ * HD + i] - k[i]));
+        static const char *const kn[3] = { "plain", "YaRN", "partial rotary 96 of 128" };
+        char what[96];
+        snprintf(what, sizeof(what), "cu_rope (%s, %s pairs) matches rope.c", kn[kind],
+                 layout ? "NEOX" : "NORM");
+        printf("  %s: worst |gpu - cpu| %.2e\n", what, worst);
+        TEST_ASSERT(ok && worst < 1e-5, what);
+    }
+    cudaFree(q_d); cudaFree(k_d); cudaFree(p_d); cudaFree(f_d);
 }
 
 /* ── Part 4: the tensor-parallel all-reduce ────────────────────────────── */
@@ -621,7 +693,13 @@ static void attn_parts(unsigned mask) {
             TEST_ASSERT(ok, q8 ? "8-bit attention cache on the device"
                                : "attention cache on the device");
             for (size_t r = 0; ok && r < sizeof(runs) / sizeof(*runs); r++)
-                attn_run(&c, runs[r][0], runs[r][1], mask);
+                attn_run(&c, runs[r][0], runs[r][1], mask, NULL);
+            /* Row 5-09: a window of 90 (row 100 reads from 11, a tile boundary of neither
+             * kernel; later chunks of the split lie wholly inside it, the first ones before)
+             * and a sink per head. */
+            static const float sinks[8] = { 0.5f, -1.0f, 2.0f, 0.0f, 1.5f, -0.5f, 3.0f, 1.0f };
+            const AttnOpt wo = { 90, sinks };
+            if (ok) attn_run(&c, 100, 130, mask, &wo);
             attn_case_free(&c);
         }
 }
@@ -1129,6 +1207,7 @@ int main(void) {
     kq_parts();
     moe_parts();
     attn_parts(mask);
+    rope_parts();
     allreduce_parts();
     TEST_SUMMARY();
 #endif

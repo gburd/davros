@@ -421,6 +421,7 @@ static void test_rope(VkCtx *vk) {
         uint64_t q, k, pos, freq;
         uint32_t rows, nq, nk, hd, layout;
         float freq_scale, ext_factor, attn_factor, corr0, corr1;
+        uint32_t rot;
     } PRope;
     static const int ps[8] = { 0, 1, 37, 1000, 4095, 32767, 131071, 300000 };
     enum { NQ = 32, NK = 32, HD = 64, R = 8 };
@@ -440,7 +441,7 @@ static void test_rope(VkCtx *vk) {
         vk_upload(vk, bp, 0, ps, sizeof(ps));
         vk_upload(vk, bf, 0, freq, sizeof(freq));
         PRope p = { vk_buf_addr(bq), vk_buf_addr(bk), vk_buf_addr(bp), vk_buf_addr(bf), R, NQ,
-                    NK, HD, (uint32_t)layout, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+                    NK, HD, (uint32_t)layout, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, HD };
         vk_begin(vk);
         vk_dispatch(vk, pr, &p, R, 1, 1);
         vk_submit_wait(vk);
@@ -467,6 +468,64 @@ static void test_rope(VkCtx *vk) {
     VkBuf *bs[4] = { bq, bk, bp, bf };
     for (int i = 0; i < 4; i++) vk_buf_free(vk, bs[i]);
     free(q);
+    vk_pipe_free(vk, pr);
+}
+
+/* Partial rotary (Phi-4-mini's shape, 2026-12-09): rope.comp with rot 96 of a head of 128
+ * rotates each head's first 96 dims, NEOX pairs (i, i + 48), and keeps the last 32, as
+ * qwen3moe_attention.c's q3_rope_partial (apply_rope_ex over the packed rotated parts). A
+ * planted rot = hd fails the kept dims; a planted half of hd / 2 fails the pairs. */
+static void test_rope_partial(VkCtx *vk) {
+    typedef struct {
+        uint64_t q, k, pos, freq;
+        uint32_t rows, nq, nk, hd, layout;
+        float freq_scale, ext_factor, attn_factor, corr0, corr1;
+        uint32_t rot;
+    } PRope;
+    enum { NQ = 4, NK = 2, HD = 128, ROT = 96, R = 3 };
+    static const int ps[R] = { 0, 17, 4000 };
+    const uint32_t loc[1] = { 256 };
+    VkPipe *pr = vk_pipe_new(vk, VKS_ROPE, VKS_ROPE_LEN, sizeof(PRope), loc, 1);
+    TEST_ASSERT(pr != NULL, "rope pipeline (partial rotary)");
+    float freq[ROT / 2], q[R * NQ * HD], k[R * NK * HD], g[R * (NQ + NK) * HD];
+    rope_precompute_freqs(freq, ROT, 10000.0f);
+    for (int i = 0; i < R * NQ * HD; i++) q[i] = frand();
+    for (int i = 0; i < R * NK * HD; i++) k[i] = frand();
+    VkBuf *bq = vk_buf_new(vk, sizeof(q), 0), *bk = vk_buf_new(vk, sizeof(k), 0);
+    VkBuf *bp = vk_buf_new(vk, sizeof(ps), 0), *bf = vk_buf_new(vk, sizeof(freq), 0);
+    double worst = 0;
+    if (pr && bq && bk && bp && bf) {
+        vk_upload(vk, bq, 0, q, sizeof(q));
+        vk_upload(vk, bk, 0, k, sizeof(k));
+        vk_upload(vk, bp, 0, ps, sizeof(ps));
+        vk_upload(vk, bf, 0, freq, sizeof(freq));
+        PRope p = { vk_buf_addr(bq), vk_buf_addr(bk), vk_buf_addr(bp), vk_buf_addr(bf), R, NQ,
+                    NK, HD, ROPE_LAYOUT_NEOX, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, ROT };
+        vk_begin(vk);
+        vk_dispatch(vk, pr, &p, R, 1, 1);
+        vk_submit_wait(vk);
+        vk_download(vk, bq, 0, g, sizeof(q));
+        vk_download(vk, bk, 0, g + R * NQ * HD, sizeof(k));
+        const float corr[2] = { 0.0f, 0.0f };
+        for (int r = 0; r < R; r++) {
+            /* The CPU's form: the heads' rotated parts packed, rotated, unpacked. */
+            float pq[NQ * ROT], pk[NK * ROT];
+            float *qr = q + r * NQ * HD, *kr = k + r * NK * HD;
+            for (int h = 0; h < NQ; h++) memcpy(pq + h * ROT, qr + h * HD, ROT * 4);
+            for (int h = 0; h < NK; h++) memcpy(pk + h * ROT, kr + h * HD, ROT * 4);
+            apply_rope_ex(pq, pk, freq, ROT, ps[r], NQ, NK, 1.0f, 0.0f, 1.0f, corr,
+                          ROPE_LAYOUT_NEOX);
+            for (int h = 0; h < NQ; h++) memcpy(qr + h * HD, pq + h * ROT, ROT * 4);
+            for (int h = 0; h < NK; h++) memcpy(kr + h * HD, pk + h * ROT, ROT * 4);
+        }
+        for (int i = 0; i < R * NQ * HD; i++) worst = fmax(worst, fabs((double)g[i] - q[i]));
+        for (int i = 0; i < R * NK * HD; i++)
+            worst = fmax(worst, fabs((double)g[R * NQ * HD + i] - k[i]));
+    }
+    printf("  rope, partial rotary (96 of 128, NEOX): worst |gpu - cpu| %.2e\n", worst);
+    TEST_ASSERT(pr && worst < ROPE_TOL, "rope.comp's partial rotary matches the CPU's");
+    VkBuf *bs[4] = { bq, bk, bp, bf };
+    for (int i = 0; i < 4; i++) vk_buf_free(vk, bs[i]);
     vk_pipe_free(vk, pr);
 }
 
@@ -932,9 +991,9 @@ static void test_matmul_q8_cm(VkCtx *vk, VkPipe *pq) {
 
 typedef struct { uint64_t k, v, kc, vc, pos, slot; uint32_t rows, nk, hd, max_seq, layer, n_layers;
                  uint64_t kcs, vcs; } PKv;
-typedef struct { uint64_t q, kc, vc, pos, slot, out; uint32_t rows, nq, nk, hd, max_seq, layer,
+typedef struct { uint64_t q, kc, vc, pos, slot, out; uint32_t rows, nq, nk, window, max_seq, layer,
                  n_layers; float scale; uint32_t chunk, n_split; uint64_t part, map; uint64_t kcs,
-                 vcs; uint32_t window, pad_; } PAttn;
+                 vcs, sinks; } PAttn;
 
 /* attn.comp (one head a workgroup) and attn_gqa.comp over the 8-bit cache kv_store wrote (pk's
  * buffers; codes and sc its host copies): one query row of 4 query heads (2 a KV head) at
@@ -976,8 +1035,8 @@ static void kv_q8_attend(VkCtx *vk, const PKv *pk, VkBuf *const cache[4], int p1
     w.rows = (uint32_t)np;
     const float scale = 1.0f / sqrtf((float)hd);
     PAttn a = { vk_buf_addr(bq), pk->kc, pk->vc, vk_buf_addr(bp) + (uint64_t)p1 * 4,
-                vk_buf_addr(bs), vk_buf_addr(bo), 1, NQ, (uint32_t)nk, (uint32_t)hd,
-                (uint32_t)ms, pk->layer, pk->n_layers, scale, 0, 0, 0, 0, pk->kcs, pk->vcs, 0, 0 };
+                vk_buf_addr(bs), vk_buf_addr(bo), 1, NQ, (uint32_t)nk, 0, (uint32_t)ms, pk->layer,
+                pk->n_layers, scale, 0, 0, 0, 0, pk->kcs, pk->vcs, 0 };
     for (int k = 0; ps && pa && pg && k < 2; k++) {
         vk_begin(vk);
         if (k == 0) {
@@ -1046,6 +1105,133 @@ static void kv_q8_attend(VkCtx *vk, const PKv *pk, VkBuf *const cache[4], int p1
     VkBuf *bb[] = { bk, bv, bp, bs, bq, bo };
     for (size_t i = 0; i < sizeof(bb) / sizeof(bb[0]); i++) vk_buf_free(vk, bb[i]);
     vk_pipe_free(vk, ps); vk_pipe_free(vk, pa); vk_pipe_free(vk, pg);
+}
+
+/* Sliding windows and attention sinks (row 5-09, 2026-12-09) in attn.comp, attn_gqa.comp (with
+ * and without split-K) and attn_rows.comp, over an F32 cache written in kv_store's layout (K
+ * [hd / 4][pos][4], V [pos][hd] per slot, layer and KV head): a 40-row prompt run at positions
+ * 260..299 of one slot, 4 query heads on 2 KV heads of width 64, window 100 (so row 0 reads from
+ * position 161, a tile boundary of neither kernel) and a sink logit per head, against an f64
+ * softmax over positions (p - window, p] plus exp(sink) in its sum. Every row of attn and
+ * attn_gqa, the run's three blocks through attn_rows, and each kernel's split-K through
+ * attn_reduce must match within 1e-5 relative L2. */
+static void test_attn_window_sinks(VkCtx *vk) {
+    enum { NQ = 4, NK = 2, HD = 64, MS = 320, P0 = 260, N = 40, WIN = 100, SPLIT = 5 };
+    typedef struct { uint64_t part, out; uint32_t rows, nq, hd, n_split; uint64_t blocks; } PRed;
+    const uint32_t aspec[3] = { 128, 0, HD }, gspec[4] = { 128, NQ / NK, 0, HD };
+    const uint32_t rspec[3] = { 256, 0, HD }, lspec[1] = { 128 };
+    VkPipe *pa = vk_pipe_new(vk, VKS_ATTN, VKS_ATTN_LEN, sizeof(PAttn), aspec, 3);
+    VkPipe *pg = vk_pipe_new(vk, VKS_ATTN_GQA, VKS_ATTN_GQA_LEN, sizeof(PAttn), gspec, 4);
+    VkPipe *pr = vk_pipe_new(vk, VKS_ATTN_ROWS, VKS_ATTN_ROWS_LEN, sizeof(PAttn), rspec, 3);
+    VkPipe *pd = vk_pipe_new(vk, VKS_ATTN_REDUCE, VKS_ATTN_REDUCE_LEN, sizeof(PRed), lspec, 1);
+    TEST_ASSERT(pa && pg && pr && pd, "attention pipelines (window, sinks)");
+    const size_t kv = (size_t)NK * MS * HD, qn = (size_t)N * NQ * HD;
+    float *kc = (float *)calloc(kv, 4), *vc = (float *)calloc(kv, 4), *q = (float *)malloc(qn * 4);
+    float *o = (float *)malloc(qn * 4), sinks[NQ] = { 0.5f, -1.0f, 2.0f, 0.0f };
+    double *ref = (double *)malloc(qn * sizeof(double));
+    int pos[N], sl[N], blocks[2 * 3] = { 0, 16, 16, 16, 32, 8 };
+    for (int i = 0; i < N; i++) { pos[i] = P0 + i; sl[i] = 0; }
+    for (int h = 0; h < NK; h++)
+        for (int t = 0; t < MS; t++)
+            for (int e = 0; e < HD; e++) {
+                const size_t b = (size_t)h * MS * HD;
+                kc[b + ((size_t)(e / 4) * MS + t) * 4 + e % 4] = frand();
+                vc[b + (size_t)t * HD + e] = frand();
+            }
+    for (size_t i = 0; i < qn; i++) q[i] = frand() * 0.5f;
+    const float scale = 1.0f / sqrtf((float)HD);
+    for (int r = 0; r < N; r++)
+        for (int qh = 0; qh < NQ; qh++) {
+            const size_t b = (size_t)(qh / (NQ / NK)) * MS * HD;
+            const int p = pos[r], t0 = p + 1 > WIN ? p + 1 - WIN : 0;
+            double sc[MS], mx = sinks[qh], den = 0, acc[HD] = { 0 };
+            for (int t = t0; t <= p; t++) {
+                double d = 0;
+                for (int e = 0; e < HD; e++)
+                    d += (double)q[((size_t)r * NQ + qh) * HD + e] *
+                         kc[b + ((size_t)(e / 4) * MS + t) * 4 + e % 4];
+                sc[t] = d * scale;
+                if (sc[t] > mx) mx = sc[t];
+            }
+            den = exp(sinks[qh] - mx);
+            for (int t = t0; t <= p; t++) {
+                const double wt = exp(sc[t] - mx);
+                den += wt;
+                for (int e = 0; e < HD; e++) acc[e] += wt * vc[b + (size_t)t * HD + e];
+            }
+            for (int e = 0; e < HD; e++) ref[((size_t)r * NQ + qh) * HD + e] = acc[e] / den;
+        }
+    VkBuf *bk = vk_buf_new(vk, kv * 4, 0), *bv = vk_buf_new(vk, kv * 4, 0);
+    VkBuf *bq = vk_buf_new(vk, qn * 4, 0), *bo = vk_buf_new(vk, qn * 4, 0);
+    VkBuf *bp = vk_buf_new(vk, sizeof(pos), 0), *bs = vk_buf_new(vk, sizeof(sl), 0);
+    VkBuf *bb = vk_buf_new(vk, sizeof(blocks), 0), *bk2 = vk_buf_new(vk, sizeof(sinks), 0);
+    VkBuf *bpart = vk_buf_new(vk, (size_t)N * NQ * SPLIT * (HD + 2) * 4, 0);
+    const int ok = pa && pg && pr && pd && kc && vc && q && o && ref && bk && bv && bq && bo &&
+                   bp && bs && bb && bk2 && bpart;
+    static const char *const name[5] = { "attn", "attn_gqa", "attn_gqa split-K", "attn_rows",
+                                         "attn_rows split-K" };
+    double worst[5] = { 0, 0, 0, 0, 0 };
+    for (int k = 0; ok && k < 5; k++) {
+        vk_upload(vk, bk, 0, kc, kv * 4);
+        vk_upload(vk, bv, 0, vc, kv * 4);
+        vk_upload(vk, bq, 0, q, qn * 4);
+        vk_upload(vk, bp, 0, pos, sizeof(pos));
+        vk_upload(vk, bs, 0, sl, sizeof(sl));
+        vk_upload(vk, bb, 0, blocks, sizeof(blocks));
+        vk_upload(vk, bk2, 0, sinks, sizeof(sinks));
+        PAttn a = { vk_buf_addr(bq), vk_buf_addr(bk), vk_buf_addr(bv), vk_buf_addr(bp),
+                    vk_buf_addr(bs), vk_buf_addr(bo), N, NQ, NK, WIN, MS, 0, 1, scale, 0, 0, 0, 0,
+                    0, 0, vk_buf_addr(bk2) };
+        vk_begin(vk);
+        if (k == 0) {
+            vk_dispatch(vk, pa, &a, N, NQ, 1);
+        } else if (k == 1) {
+            vk_dispatch(vk, pg, &a, N, NK, 1);
+        } else if (k == 2) {
+            /* Chunks of 48 from each row's window start: 3 of the 5 hold its 100 positions. */
+            a.chunk = 48; a.n_split = SPLIT; a.part = vk_buf_addr(bpart);
+            vk_dispatch(vk, pg, &a, N, NK, SPLIT);
+            vk_barrier(vk);
+            PRed d = { vk_buf_addr(bpart), vk_buf_addr(bo), N, NQ, HD, SPLIT, 0 };
+            vk_dispatch(vk, pd, &d, N, NQ, 1);
+        } else if (k == 3) {
+            a.map = vk_buf_addr(bb);
+            vk_dispatch(vk, pr, &a, 3, NQ, 1);
+        } else {
+            /* Chunks of 64 from position 0, as vk_model.c's rows split: the first two lie
+             * before every row's window and the sink rides on chunk 0, which reads nothing. */
+            a.map = vk_buf_addr(bb); a.chunk = 64; a.n_split = SPLIT; a.part = vk_buf_addr(bpart);
+            vk_dispatch(vk, pr, &a, 3, NQ, SPLIT);
+            vk_barrier(vk);
+            PRed d = { vk_buf_addr(bpart), vk_buf_addr(bo), N, NQ, HD, SPLIT, vk_buf_addr(bb) };
+            vk_dispatch(vk, pd, &d, 3 * 16, NQ, 1);
+        }
+        vk_submit_wait(vk);
+        vk_download(vk, bo, 0, o, qn * 4);
+        for (int r = 0; r < N; r++)
+            for (int qh = 0; qh < NQ; qh++) {
+                double e2 = 0, n2 = 0;
+                for (int e = 0; e < HD; e++) {
+                    const size_t i = ((size_t)r * NQ + qh) * HD + e;
+                    e2 += (o[i] - ref[i]) * (o[i] - ref[i]);
+                    n2 += ref[i] * ref[i];
+                }
+                if (sqrt(e2 / n2) > worst[k]) worst[k] = sqrt(e2 / n2);
+            }
+    }
+    printf("  sliding window 100 and sinks, 40 rows at 260..299: attn %.1e, attn_gqa %.1e "
+           "(split %.1e), attn_rows %.1e (split %.1e)\n", worst[0], worst[1], worst[2], worst[3],
+           worst[4]);
+    char what[160];
+    for (int k = 0; k < 5; k++) {
+        snprintf(what, sizeof(what), "%s: a sliding window with sinks matches the f64 softmax "
+                 "(worst rel L2 %.1e)", name[k], worst[k]);
+        TEST_ASSERT(ok && worst[k] < 1e-5, what);
+    }
+    free(kc); free(vc); free(q); free(o); free(ref);
+    VkBuf *bf[] = { bk, bv, bq, bo, bp, bs, bb, bk2, bpart };
+    for (size_t i = 0; i < sizeof(bf) / sizeof(bf[0]); i++) vk_buf_free(vk, bf[i]);
+    vk_pipe_free(vk, pa); vk_pipe_free(vk, pg); vk_pipe_free(vk, pr); vk_pipe_free(vk, pd);
 }
 
 /* kv_store.comp into the 8-bit KV cache (row 5-144): two steps' K and V rows (2 KV heads of
@@ -1482,8 +1668,10 @@ int main(void) {
     test_trellis(vk);
     test_head_copy(vk, pv, rpw);
     test_rope(vk);
+    test_rope_partial(vk);
     test_kv_q8(vk, 128);
     test_kv_q8(vk, 64);
+    test_attn_window_sinks(vk);
     VkPipe *const tp4[4] = { pv, pm, pc, ps };
     test_tern(vk, tp4);
     test_moe_mv(vk);

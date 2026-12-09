@@ -105,10 +105,19 @@ int cu_rmsnorm(void *st, const float *x, const float *w, float *out, int n, int 
 /* Per-head RMSNorm of q [rows][nq][hd] and k [rows][nk][hd] (Qwen3). */
 int cu_qk_norm(void *st, float *q, float *k, const float *qn, const float *kn, int rows, int nq, int nk,
                int hd, float eps);
-/* RoPE of q and k at each row's position pos[r] (device ints); layout 0
- * rotates pairs (2i, 2i + 1), 1 (NEOX) pairs (i, i + hd / 2). */
+/* RoPE of q and k at each row's position pos[r] (device ints), as
+ * math/rope.c's apply_rope_ex: layout 0 rotates pairs (2i, 2i + 1), 1
+ * (NEOX) pairs (i, i + rot / 2), over the first rot dims of each head
+ * (partial rotary, Phi-3; rot == hd: all of it) with freq [rot / 2]. With
+ * ext_factor != 0 a pair blends its interpolated and extrapolated angles by
+ * YaRN's ramp between corr0 and corr1 and both outputs scale by
+ * attn_factor (1 + 0.1 ln(1 / freq_scale)); attn_factor alone otherwise. */
+typedef struct {
+    int layout, rot;
+    float freq_scale, ext_factor, attn_factor, corr0, corr1;
+} CuRope;
 int cu_rope(void *st, float *q, float *k, const int *pos, const float *freq, int rows, int nq, int nk,
-            int hd, int layout, float freq_scale);
+            int hd, const CuRope *r);
 /* x[r][i] += b[i], rows of width. */
 int cu_add_bias(void *st, float *x, const float *b, int rows, int width);
 /* g = act(g) * u over n elements; act 0 SiLU, 1 ReLU^2. */
@@ -155,8 +164,16 @@ typedef struct {
 int cu_kv_store(void *st, const float *k, const float *v, void *kc, void *vc, const CuKvScales *sc,
                 const int *pos, const int *slot, int rows, int nk, int hd, int max_seq, int layer,
                 int n_layers);
+/* A layer's attention options (row 5-09): a sliding window (the last
+ * window positions, the row's own included; 0 = all) and sink logits
+ * [nq] in each head's softmax sum (GPT-OSS; NULL = none). NULL: neither. */
+typedef struct {
+    int window;
+    const float *sinks;
+} CuAttnOpt;
 /* Causal attention of q [rows][nq][hd] over each row's slot, positions
- * 0..pos[r], into out [rows][nq][hd], one block per (row, KV head, split).
+ * 0..pos[r] (a window's last ones, opt), into out [rows][nq][hd], one
+ * block per (row, KV head, split).
  * rowmap (NULL: rows 0 .. rows - 1) lists the rows to do, rows of them.
  * part not NULL: split s takes positions [s chunk, (s + 1) chunk) of each
  * row (n_split x chunk must cover every row's context, n_split >= 1) with
@@ -167,7 +184,7 @@ int cu_kv_store(void *st, const float *k, const float *v, void *kc, void *vc, co
 int cu_attention(void *st, const float *q, const void *kc, const void *vc, const CuKvScales *sc,
                  const int *pos, const int *slot, float *out, float *part, int rows, int nq, int nk,
                  int hd, int max_seq, int layer, int n_layers, float scale, int n_split, int chunk,
-                 const int *rowmap);
+                 const int *rowmap, const CuAttnOpt *opt);
 /* Attention for prompt runs on tensor cores: blocks holds n_blocks (first
  * row, rows) pairs, each up to CU_ATTN_RB rows of one slot at consecutive
  * positions; K and V are read once per block instead of once per row.
@@ -186,7 +203,7 @@ int cu_attn_rows_ok(int hd, unsigned mask);
 int cu_attention_rows(void *st, const float *q, const void *kc, const void *vc,
                       const CuKvScales *sc, const int *pos, const int *slot, float *out,
                       const int *blocks, int n_blocks, int nq, int nk, int hd, int max_seq,
-                      int layer, int n_layers, float scale);
+                      int layer, int n_layers, float scale, const CuAttnOpt *opt);
 int cu_attn_ok(int hd, int group);
 /* Trellis codes (quant/trellis.h, 2026-11-23). x [rows][n] rotated into
  * out [rows][n] (quant/rht.h tr_rht's bits): signs one bit a column, bt

@@ -5,14 +5,17 @@
 // as src/math/rope.c computes it, in the same order: with ext_factor != 0 a
 // pair blends its interpolated and extrapolated angles by the ramp between
 // corr0 and corr1 and both outputs scale by attn_factor (1 + 0.1 ln(1 /
-// freq_scale)); attn_factor alone scales them otherwise. The host refuses
-// LongRoPE and partial RoPE on this path.
+// freq_scale)); attn_factor alone scales them otherwise. Partial rotary
+// (Phi-3, 2026-12-09): only the first rot dims of each head rotate, pairs
+// (i, i + rot/2) or (2i, 2i+1) among them, the rest pass through; freq then
+// holds rot/2 entries (the host's LongRoPE factors folded in).
 #include "common.glsl"
 layout(local_size_x_id = 0) in;
 layout(push_constant, scalar) uniform P {
     uint64_t q, k, pos, freq;
     uint rows, nq, nk, hd, layout_;
     float freq_scale, ext_factor, attn_factor, corr0, corr1;
+    uint rot;   // rotated dims per head (hd: all)
 } p;
 
 // sin and cos of x to about 1.3e-7 absolute (glibc's sinf and cosf: 3.3e-8). Vulkan lets
@@ -56,7 +59,7 @@ void main() {
     F32Buf Q = F32Buf(p.q), K = F32Buf(p.k), F = F32Buf(p.freq);
     I32Buf POS = I32Buf(p.pos);
     float fpos = float(POS.v[r]);
-    uint half_ = p.hd / 2;
+    uint half_ = p.rot / 2;
     uint total = (p.nq + p.nk) * half_;
     for (uint i = gl_LocalInvocationID.x; i < half_; i += LOCAL) {
         float th_ext = fpos * F.v[i];

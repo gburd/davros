@@ -473,6 +473,7 @@ typedef struct {
 typedef struct {
     CuW       wq, wk, wv, wo, w1, w2, w3;
     float    *rms_att, *rms_ffn, *bq, *bk, *bv, *qn, *kn;
+    float    *bo, *sinks;   /* output bias [dim] and sink logits [nq] (GPT-OSS); NULL: none */
     CuExperts ex;   /* ex.router NULL: no device experts (dense, or the MoE split's host layer) */
 } CuLayer;
 
@@ -492,6 +493,7 @@ struct CuModel {
     CuLayer *L;
     CuW cls;
     float *rms_final, *freq;
+    CuRope rope;              /* the RoPE options (rot, YaRN's ramp), set at create */
     void *kc, *vc;            /* the KV cache: F16 elements, or 8-bit codes (kv_q8) */
     int kv_q8;                /* 8-bit KV (cu_kv_q8 at create) */
     CuKvScales kv_sc;         /* kv_q8: the codes' scales */
@@ -649,8 +651,6 @@ static const char *layer_unsupported(const TransformerWeights *w, int l, int hos
         return "sub-norms are not on the " CU_API " path yet";
     if ((w->rms_post_att_weight && w->rms_post_att_weight[l]) || (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l]))
         return "post-norms (Gemma) are not on the " CU_API " path yet";
-    if ((w->bo && w->bo[l]) || (w->attn_sinks && w->attn_sinks[l]))
-        return "attention output bias and sinks (GPT-OSS) are not on the " CU_API " path yet";
     if ((w->b1 && w->b1[l]) || (w->b2 && w->b2[l]) || (w->att_norm_b && w->att_norm_b[l]))
         return "FFN and attention-norm biases (Phi-2) are not on the " CU_API " path yet";
     if (!host_ffn && !w->w3[l]) return "a gateless FFN (Phi-2) is not on the " CU_API " path yet";
@@ -751,12 +751,13 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
     if (cfg->is_encoder) return "encoder models run through enc_create (cuda/cu_encoder.h), not as parts";
     int hd = head_width(cfg, mc);
     if (hd != cfg->dim / cfg->n_heads && !(mc && mc->has_qk_norm)) return "head width differs from dim/heads";
-    if (cfg->rope_yarn_ext_factor != 0.0f || cfg->rope_factors_long || cfg->rope_dim > 0 ||
-        (cfg->rope_yarn_attn_factor != 0.0f && cfg->rope_yarn_attn_factor != 1.0f))
-        return "YaRN, LongRoPE and partial RoPE are not on the " CU_API " path yet";
+    /* rope_kernel rotates rope_dim dims (Phi-3) as pairs of the same layout. */
+    if (cfg->rope_dim % 2) return "an odd partial-rotary width";
+    if (w->rope_freq_swa)
+        return "sliding layers' own RoPE base (Gemma 3) is not on the " CU_API " path yet";
     if (cfg->embd_scale != 0.0f || cfg->attn_softcap != 0.0f || cfg->final_softcap != 0.0f ||
-        cfg->attn_scale != 0.0f || cfg->swa_window > 0)
-        return "Gemma's scales, soft caps and sliding windows are not on the " CU_API " path yet";
+        cfg->attn_scale != 0.0f)
+        return "Gemma's scales and soft caps are not on the " CU_API " path yet";
     if (cfg->act_type != 0 && cfg->act_type != 1) return "only SiLU and ReLU^2 gates run on " CU_API;
     if (cfg->nope_step > 0 || cfg->attn_chunk > 0 || cfg->qk_l2_norm)
         return "NoPE layers and chunked attention (Llama 4, SmolLM3) are not on the " CU_API
@@ -1497,6 +1498,16 @@ static int upload_layer(CuModel *m, CuLayer *y, const MoEConfig *mc, int l) {
         y->kn = (float *)dev_upload(m, kn, (size_t)m->hd * 4);
         if (!y->qn || !y->kn) return -1;
     }
+    /* Every rank adds the output bias to its copy of x after wo's all-reduce; the sinks are
+     * this rank's heads'. */
+    if (w->bo && w->bo[l]) {
+        y->bo = (float *)dev_upload(m, w->bo[l], (size_t)dim * 4);
+        if (!y->bo) return -1;
+    }
+    if (w->attn_sinks && w->attn_sinks[l]) {
+        y->sinks = (float *)dev_upload(m, w->attn_sinks[l] + m->q0, (size_t)m->nq * 4);
+        if (!y->sinks) return -1;
+    }
     return 0;
 }
 
@@ -1619,6 +1630,31 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
                           int l0, int l1, int max_seq, int max_rows, int rank, int n,
                           const unsigned char *host, size_t *tmp);
 
+/* The dims of a head RoPE rotates: Phi-3's rope_dim, else the whole head. */
+static int rope_rot(const Config *cfg, int hd) {
+    return cfg->rope_dim > 0 && cfg->rope_dim < hd ? cfg->rope_dim : hd;
+}
+
+/* m->rope from the model's settings: the rotated dims, the layout, and YaRN's ramp bounds
+ * over them (qwen3moe_attention.c's q3_rope_rotate, attention.c's expression). */
+static void rope_setup(CuModel *m, const Config *cfg) {
+    CuRope *r = &m->rope;
+    r->layout = cfg->rope_layout;
+    r->rot = rope_rot(cfg, m->hd);
+    r->freq_scale = cfg->rope_freq_scale > 0.0f ? cfg->rope_freq_scale : 1.0f;
+    r->ext_factor = cfg->rope_yarn_ext_factor;
+    r->attn_factor = cfg->rope_yarn_attn_factor;
+    r->corr0 = r->corr1 = 0.0f;
+    if (r->ext_factor == 0.0f) return;
+    const float pi = 3.14159265358979323846f, log_base = logf(cfg->rope_theta);
+    const float rd = (float)r->rot, ctx = (float)cfg->rope_orig_ctx_len;
+    float start = floorf(rd * logf(ctx / (cfg->rope_yarn_beta_fast * 2.0f * pi)) /
+                         (2.0f * log_base));
+    float end = ceilf(rd * logf(ctx / (cfg->rope_yarn_beta_slow * 2.0f * pi)) / (2.0f * log_base));
+    r->corr0 = start < 0.0f ? 0.0f : start > rd - 1.0f ? rd - 1.0f : start;
+    r->corr1 = end < 0.0f ? 0.0f : end > rd - 1.0f ? rd - 1.0f : end;
+}
+
 CuModel *cu_model_create(CuDev *d, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                          int l0, int l1, int n_slots, int max_seq, int max_rows, char *err, size_t err_cap) {
     return model_create(d, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, NULL, NULL, err,
@@ -1716,10 +1752,16 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
         m->rms_final = (float *)dev_upload(m, w->rms_final_weight, (size_t)m->dim * 4);
         if (!m->rms_final || upload_cls(m) != 0) FAIL("out of device memory uploading the classifier");
     }
-    float *fr = (float *)malloc((size_t)(m->hd / 2) * sizeof(float));
+    rope_setup(m, cfg);
+    float *fr = (float *)malloc((size_t)(m->rope.rot / 2) * sizeof(float));
     if (!fr) FAIL("out of memory");
-    g_host->rope_freqs(fr, m->hd, cfg->rope_theta, cfg->rope_freq_factors, cfg->rope_n_freq_factors);
-    m->freq = (float *)dev_upload(m, fr, (size_t)(m->hd / 2) * 4);
+    /* LongRoPE (Phi-3): the long factors when the model's context (Config.seq_len, which sizes
+     * the CPU's states) passes the original one, the short ones (rope_freq_factors) otherwise,
+     * as qwen3moe_run_state.c's table, whatever context the part was fitted to. */
+    const float *ff = cfg->rope_factors_long && cfg->seq_len > cfg->rope_orig_ctx_len
+                          ? cfg->rope_factors_long : cfg->rope_freq_factors;
+    g_host->rope_freqs(fr, m->rope.rot, cfg->rope_theta, ff, cfg->rope_n_freq_factors);
+    m->freq = (float *)dev_upload(m, fr, (size_t)(m->rope.rot / 2) * 4);
     free(fr);
     m->weight_bytes = m->arena_used;
     if (!m->freq || alloc_buffers(m) != 0) FAIL("out of device memory (KV cache or scratch)");
@@ -1868,13 +1910,15 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
             PIECE(hd * 4);
             PIECE(hd * 4);
         }
+        if (w->bo && w->bo[l]) PIECE(dim * 4);
+        if (w->attn_sinks && w->attn_sinks[l]) PIECE((size_t)sh.nq * 4);
     }
     /* Step 2: the head and the RoPE table. */
     if (head) {
         PIECE(dim * 4);
         PIECE(cls_bytes(w, (int)dim, tv.vn));
     }
-    PIECE(hd / 2 * 4);
+    PIECE(rope_rot(cfg, (int)hd) / 2 * 4);
     /* Step 3: alloc_buffers' scratch (the KV is its own allocation). */
     size_t wide = hid > dim ? hid : dim;
     if (qd > wide) wide = qd;
@@ -2366,7 +2410,6 @@ static void record_attn(CuModel *m, int l, int n) {
     const Config *cfg = m->cfg;
     int dim = m->dim, R = m->max_rows;
     float scale = 1.0f / sqrtf((float)m->hd), eps = cfg->rms_norm_eps;
-    float fs = cfg->rope_freq_scale > 0.0f ? cfg->rope_freq_scale : 1.0f;
     const int *pos = (const int *)(m->meta_d + (size_t)R * dim * 4), *slot = pos + R, *idx = slot + R;
     const int *blocks = idx + R, *rest = blocks + 2 * R;
     float *part = m->attn_split > 1 && m->n_rest <= CU_GEMV_MAX_ROWS ? m->attn_part : NULL;
@@ -2385,16 +2428,18 @@ static void record_attn(CuModel *m, int l, int n) {
         CHK(cu_add_bias(st, m->v, y->bv, n, m->kv_dim));
     }
     if (y->qn) CHK(cu_qk_norm(st, m->q, m->k, y->qn, y->kn, n, m->nq, m->nk, m->hd, eps));
-    CHK(cu_rope(st, m->q, m->k, pos, m->freq, n, m->nq, m->nk, m->hd, cfg->rope_layout, fs));
+    CHK(cu_rope(st, m->q, m->k, pos, m->freq, n, m->nq, m->nk, m->hd, &m->rope));
+    const CuAttnOpt ao = { config_layer_is_swa(cfg, m->l0 + l) ? cfg->swa_window : 0, y->sinks };
     const CuKvScales *ksc = m->kv_q8 ? &m->kv_sc : NULL;
     CHK(cu_kv_store(st, m->k, m->v, m->kc, m->vc, ksc, pos, slot, n, m->nk, m->hd, m->max_seq, l,
                     m->n_layers));
     CHK(cu_attention_rows(st, m->q, m->kc, m->vc, ksc, pos, slot, m->att, blocks, m->n_blocks,
-                          m->nq, m->nk, m->hd, m->max_seq, l, m->n_layers, scale));
+                          m->nq, m->nk, m->hd, m->max_seq, l, m->n_layers, scale, &ao));
     CHK(cu_attention(st, m->q, m->kc, m->vc, ksc, pos, slot, m->att, part, m->n_rest, m->nq,
                      m->nk, m->hd, m->max_seq, l, m->n_layers, scale, m->n_split, m->attn_chunk,
-                     rmap));
+                     rmap, &ao));
     tp_out(m, &y->wo, m->att, n);
+    if (y->bo) CHK(cu_add_bias(st, m->x, y->bo, n, dim));
 }
 
 /* Layer y's routed experts for n rows of m->xb into the residual m->x, as
