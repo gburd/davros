@@ -4,6 +4,40 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: an AVX-VNNI form of the Q4_K x8 multi-token GEMM (wip/w9-prefill, row 3-95)
+
+- What: gemm8_q4k_x8_q8k_tokens's body moved to src/math/matmul_q4k_x8_tokens.inc, which
+  matmul_q4k_x8.c includes twice: the AVX2 form (maddubs + add_epi16 per step, one madd_epi16 by
+  the i16 scales; the code as it was) and gemm8_q4k_x8_q8k_tokens_vex (vpdpbusd VEX per step,
+  one mullo_epi32 by the int32 scales s0,s4,s1,s5,s2,s6,s3,s7) under a target attribute, so
+  `make dist` and MSVC carry it (Q4X8_HAS_VNNI, the guard q8_0_act.c uses). tn_q4k_x8_vnni_ok()
+  picks it from tn_cpu_features_detect()->avx_vnni, once per GEMM on the dispatching thread;
+  DAVROS_Q4K_AVXVNNI=0 keeps the AVX2 form. gemm8_tokens_group() is the one call site for both
+  the plain and the AMX/VNNI-unit tasks (their AVX2 tail of 8 rows).
+- Why: on AVX2 CPUs without AVX-512 (wini's 258V, Alder Lake and later client cores) every
+  Q4_K prompt GEMM ran the maddubs kernel; the AMX and AVX-512 VNNI units need AVX-512.
+- Bits: same int32 per lane by construction (4-bit weights x int8 activations: eight steps of
+  two products reach 30480, so the i16 sums never wrap; both i16 halves of a lane share one
+  scale). test_q4k_batch_tokens prints the form and DAVROS_REQUIRE_AVXVNNI=1 asserts it ran;
+  on the c7i with DAVROS_AMX=0 DAVROS_Q4K_VNNI=0 every shape runs the VEX form: 21/21. Plants
+  (c7i/plant395.log): the scale lanes in order s0..s7, and vpdpbusd with the signed operand
+  first, each fail 8 of 21 checks (x8 batched == per-token); restored 21/21. End to end (c7i
+  bits395.txt): every prompt row's logits, 15 cells (SmolLM2-1.7B and Qwen2.5-7B Q4_K_M, chunk
+  1/128/512 x 1/16 threads, batch 4/16), one hash across the parent (AVX2), the VEX form, the
+  VEX form switched off, and AMX on.
+- Measured: c7i.8xlarge, DAVROS_AMX=0 DAVROS_Q4K_VNNI=0 (so A runs the AVX2 kernel), 16
+  threads pinned, A/A first (B/A 1.000-1.005), 6 interleaved rounds, A = the parent commit:
+  SmolLM2-1.7B Q4_K_M pp512 chunk 512 449.6 -> 464.4 (+3.3%, 6/6), chunk 128 504.1 -> 531.9
+  (+5.5%, 6/6), chunk 16 +2.9% (6/6), one-row chunks +1.4% (5/6; not this kernel), Qwen2.5-7B
+  +3.6% (6/6), batched decode B=4 +1.0% (4/6), B=16 +2.7% (6/6)
+  (/scratch/davros/w9-prefill/c7i/ab-p395.txt). The c7i stands in for an AVX-VNNI-only CPU.
+  Client CPUs inconclusive: wini (258V, P-cores pinned, 12 rounds, cl / clang-cl / clang-cl
+  -mavxvnni) pooled B/A 0.995 / 0.996 / 1.032, every 95% interval containing 1 (win/w395.sum);
+  floki (i7-12800H) A/A 0.985-1.163 with the owner's desktop and sync running (floki/).
+- Affected: src/math/matmul_q4k_x8.c, src/math/matmul_q4k_x8_tokens.inc (new),
+  include/math/matmul_q4k_x8.h, include/math/kernel_copies.h, src/math/kernel_dispatch.c,
+  tests/test_q4k_batch_tokens.c, CHANGELOG.md.
+
 ### 2026-12-10: CUDA prompt steps write F16 activations from the norm and act_mul; a KL tool (wip/w9-gpufill, row 5-197)
 
 - What: `norm_rows()` runs the RMSNorm in front of Q/K/V and gate/up as `cu_rmsnorm_h()` when

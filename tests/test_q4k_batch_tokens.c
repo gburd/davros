@@ -116,6 +116,16 @@ static void test_shapes(void) {
     check(2, 32, 4, tp);
     check(3, 48, 21, NULL);
     check(2, 16, 3, NULL);
+    /* Where AMX and the AVX-512 VNNI unit do not run (an AVX-VNNI client
+     * CPU, or DAVROS_AMX=0 DAVROS_Q4K_VNNI=0), every shape above runs the
+     * AVX-VNNI form of the multi-token GEMM against the AVX2 GEMV per
+     * token; DAVROS_REQUIRE_AVXVNNI=1 makes sure it really ran. */
+    printf("    AVX-VNNI multi-token form: %s\n", tn_q4k_x8_vnni_ok() ? "yes" : "no");
+    {
+        const char *req = getenv("DAVROS_REQUIRE_AVXVNNI");
+        TEST_ASSERT(tn_q4k_x8_vnni_ok() || !req || strcmp(req, "1") != 0,
+                    "DAVROS_REQUIRE_AVXVNNI=1: the AVX-VNNI form is in use");
+    }
     threadpool_destroy(tp);
 }
 

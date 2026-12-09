@@ -62,6 +62,13 @@ void tn_q4k_repack_x8(TnQ4KX8Block *out, const uint8_t *rows[8], int n_blocks);
 int tn_q4k_x8_has_simd(void);
 
 /*
+ * tn_q4k_x8_vnni_ok — 1 when the multi-token GEMM below runs its AVX-VNNI
+ * form (vpdpbusd, VEX encoding) on this CPU, else 0. That form gives the
+ * AVX2 form's bits. DAVROS_Q4K_AVXVNNI=0 keeps the AVX2 form.
+ */
+int tn_q4k_x8_vnni_ok(void);
+
+/*
  * parallel_matmul_q4k_x8_preq — GEMV against x8-repacked Q4_K weights.
  *
  *   out:      float[d]              — output vector (d must be a multiple of 8)

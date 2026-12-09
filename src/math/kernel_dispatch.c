@@ -324,6 +324,11 @@ int tn_q4k_x8_has_simd(void) {
     return KCOPY_PICK(tn_q4k_x8_has_simd)();
 }
 
+KCOPY_DECL(tn_q4k_x8_vnni_ok);
+int tn_q4k_x8_vnni_ok(void) {
+    return KCOPY_PICK(tn_q4k_x8_vnni_ok)();
+}
+
 /* ── matmul_q5_0 ── */
 KCOPY_DECL(parallel_matmul_q5_0);
 void parallel_matmul_q5_0(float *out, const float *x, const uint8_t *w_q5_0, int n, int d,

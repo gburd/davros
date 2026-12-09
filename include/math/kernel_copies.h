@@ -100,6 +100,7 @@ const char *tn_kernel_copy_name(void);
 #define parallel_matmul_q4k_x8_tokens_preq TN_KCOPY(parallel_matmul_q4k_x8_tokens_preq)
 #define tn_q4k_repack_x8 TN_KCOPY(tn_q4k_repack_x8)
 #define tn_q4k_x8_has_simd TN_KCOPY(tn_q4k_x8_has_simd)
+#define tn_q4k_x8_vnni_ok TN_KCOPY(tn_q4k_x8_vnni_ok)
 #define parallel_matmul_q5_0 TN_KCOPY(parallel_matmul_q5_0)
 #define parallel_matmul_q5_0_batch TN_KCOPY(parallel_matmul_q5_0_batch)
 #define parallel_matmul_q5_1 TN_KCOPY(parallel_matmul_q5_1)
