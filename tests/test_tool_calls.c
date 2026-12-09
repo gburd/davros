@@ -56,8 +56,8 @@ static void check_tools_steps(ToolFormat f, const char *tools, const char *text,
         check_split(f, tools, text, steps[i], want_content, want, n_want, label);
 }
 
-static void check_all_steps(ToolFormat f, const char *text, const char *want_content, const Want *want,
-                            int n_want, const char *label) {
+static void check_all_steps(ToolFormat f, const char *text, const char *want_content,
+                            const Want *want, int n_want, const char *label) {
     check_tools_steps(f, NULL, text, want_content, want, n_want, label);
 }
 
@@ -147,7 +147,8 @@ static void test_gemma4(void) {
  * a boolean, opts an object, ids an array, either a union whose first type
  * is integer, label a string, and note has no type. */
 static const char *QX_TOOLS =
-    "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\","
+    "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"obje"
+    "ct\","
     "\"properties\":{\"location\":{\"type\":\"string\"},\"unit\":{\"type\":\"string\","
     "\"enum\":[\"celsius\",\"fahrenheit\"]}},\"required\":[\"location\"]}}},"
     "{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\","
@@ -165,23 +166,30 @@ static void test_qwen_xml(void) {
     static const Want Q2[] = { { "get_weather", "{\"location\":\"Paris\",\"unit\":\"celsius\"}" },
                                { "get_time", "{\"tz\":\"CET\"}" } };
     check_tools_steps(TOOL_FMT_QWEN_XML, QX_TOOLS,
-                      "I will check.\n\n<tool_call>\n<function=get_weather>\n<parameter=location>\nParis\n"
-                      "</parameter>\n<parameter=unit>\ncelsius\n</parameter>\n</function>\n</tool_call>\n"
-                      "<tool_call>\n<function=get_time>\n<parameter=tz>\nCET\n</parameter>\n</function>\n"
+                      "I will check.\n\n<tool_call>\n<function=get_weather>\n<parameter=location>\n"
+                      "Paris\n"
+                      "</parameter>\n<parameter=unit>\ncelsius\n</parameter>\n</function>\n"
+                      "</tool_call>\n"
+                      "<tool_call>\n<function=get_time>\n<parameter=tz>\nCET\n</parameter>\n"
+                      "</function>\n"
                       "</tool_call>",
                       "I will check.\n\n\n", Q2, 2, "qwen-xml: content, then two calls");
     /* Typed by the schema: an integer (also from 3.0), a boolean, JSON object
      * and array; a type list tries integer, then boolean ("true" is true,
      * where the detector keeps the text: it tries only the first type); a
      * string keeps "123" and the text around it; an untyped value is text. */
-    static const Want T[] = { { "f", "{\"count\":3,\"flag\":false,\"opts\":{\"a\":[1]},\"ids\":[1,2],"
+    static const Want T[] = { { "f", "{\"count\":3,\"flag\":false,\"opts\":{\"a\":[1]},"
+                                     "\"ids\":[1,2],"
                                      "\"either\":true,\"any\":2.5,\"label\":\" 123\\n x\","
                                      "\"note\":\"42\"}" } };
     check_tools_steps(TOOL_FMT_QWEN_XML, QX_TOOLS,
                       "<tool_call>\n<function=f>\n<parameter=count>\n3.0\n</parameter>\n"
-                      "<parameter=flag>\nfalse\n</parameter>\n<parameter=opts>\n{\"a\": [1]}\n</parameter>\n"
-                      "<parameter=ids>\n[1, 2]\n</parameter>\n<parameter=either>\ntrue\n</parameter>\n"
-                      "<parameter=any>\n2.5\n</parameter>\n<parameter=label>\n 123\n x\n</parameter>\n"
+                      "<parameter=flag>\nfalse\n</parameter>\n<parameter=opts>\n{\"a\": "
+                      "[1]}\n</parameter>\n"
+                      "<parameter=ids>\n[1, 2]\n</parameter>\n<parameter=either>\ntrue\n"
+                      "</parameter>\n"
+                      "<parameter=any>\n2.5\n</parameter>\n<parameter=label>\n 123\n x\n"
+                      "</parameter>\n"
                       "<parameter=note>\n42\n</parameter>\n</function>\n</tool_call>",
                       "", T, 1, "qwen-xml: values typed by the schema");
     /* An integer "abc" stays the text (the tool can refuse it): the call
@@ -190,10 +198,12 @@ static void test_qwen_xml(void) {
     check_tools_steps(TOOL_FMT_QWEN_XML, QX_TOOLS,
                       "<tool_call>\n<function=f>\n<parameter=count>\nabc\n</parameter>\n"
                       "<parameter=flag>\nmaybe\n</parameter>\n<parameter=label>\nx\n</parameter>\n"
-                      "</function>\n</tool_call>", "", R, 1, "qwen-xml: a value not of its type stays text");
+                      "</function>\n</tool_call>", "", R, 1,
+                      "qwen-xml: a value not of its type stays text");
     static const Want U[] = { { "f", "{\"count\":\"3\"}" } };
     check_all_steps(TOOL_FMT_QWEN_XML,
-                    "<tool_call>\n<function=f>\n<parameter=count>\n3\n</parameter>\n</function>\n</tool_call>",
+                    "<tool_call>\n<function=f>\n<parameter=count>\n3\n</parameter>\n</function>\n"
+                    "</tool_call>",
                     "", U, 1, "qwen-xml: without tools a value is text");
     /* Malformed: no </function>, a parameter left open, no function name. */
     const char *bad[] = {
@@ -205,7 +215,8 @@ static void test_qwen_xml(void) {
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
         check_tools_steps(TOOL_FMT_QWEN_XML, QX_TOOLS, bad[i], bad[i], NULL, 0,
                           "qwen-xml: a malformed call stays content");
-    check_all_steps(TOOL_FMT_QWEN_XML, "Use <function=x> in C++ <tool", "Use <function=x> in C++ <tool",
+    check_all_steps(TOOL_FMT_QWEN_XML, "Use <function=x> in C++ <tool",
+                    "Use <function=x> in C++ <tool",
                     NULL, 0, "qwen-xml: plain text with the markers' prefixes");
 }
 
@@ -303,9 +314,12 @@ static void test_qwen_xml_grammar(void) {
         { "<think>\nf, three.\n</think>\n\n<tool_call>\n<function=f>\n<parameter=count>\n3\n"
           "</parameter>\n<parameter=label>\nx\n</parameter>\n</function>\n</tool_call>", 1,
           "qwen-xml grammar: a reasoning block first" },
-        { "<tool_call>\n<function=f>\n<parameter=count>\nthree\n</parameter>\n<parameter=label>\nx\n"
-          "</parameter>\n</function>\n</tool_call>", 0, "qwen-xml grammar: an integer must be one" },
-        { "<tool_call>\n<function=f>\n<parameter=count>\n3\n</parameter>\n</function>\n</tool_call>", 0,
+        { "<tool_call>\n<function=f>\n<parameter=count>\nthree\n</parameter>\n<parameter=label>\n"
+          "x\n"
+          "</parameter>\n</function>\n</tool_call>", 0,
+          "qwen-xml grammar: an integer must be one" },
+        { "<tool_call>\n<function=f>\n<parameter=count>\n3\n</parameter>\n</function>\n"
+          "</tool_call>", 0,
           "qwen-xml grammar: a required parameter missing" },
         { "<tool_call>\n<function=f>\n<parameter=count>\n3\n</parameter>\n<parameter=label>\nx"
           "</parameter>y\n</parameter>\n</function>\n</tool_call>", 0,
@@ -315,18 +329,26 @@ static void test_qwen_xml_grammar(void) {
         TEST_ASSERT(grammar_matches(g, c[i].text) == c[i].ok, c[i].label);
     free(g);
     g = tool_grammar(TOOL_FMT_QWEN_XML, TOOLS, NULL, 1, 0, err, sizeof(err));
-    TEST_ASSERT(g && grammar_matches(g, "<tool_call>\n<function=get_weather>\n<parameter=location>\nParis\n"
-                                        "</parameter>\n<parameter=unit>\ncelsius\n</parameter>\n</function>\n"
-                                        "</tool_call>\n<tool_call>\n<function=get_time>\n<parameter=tz>\nCET\n"
+    TEST_ASSERT(g && grammar_matches(g, "<tool_call>\n<function=get_weather>\n"
+                                        "<parameter=location>\nParis\n"
+                                        "</parameter>\n<parameter=unit>\ncelsius\n</parameter>\n"
+                                        "</function>\n"
+                                        "</tool_call>\n<tool_call>\n<function=get_time>\n"
+                                        "<parameter=tz>\nCET\n"
                                         "</parameter>\n</function>\n</tool_call>") == 1 &&
-                grammar_matches(g, "<tool_call>\n<function=get_weather>\n<parameter=location>\nParis\n"
-                                   "</parameter>\n<parameter=unit>\nkelvin\n</parameter>\n</function>\n"
+                grammar_matches(g, "<tool_call>\n<function=get_weather>\n<parameter=location>\n"
+                                   "Paris\n"
+                                   "</parameter>\n<parameter=unit>\nkelvin\n</parameter>\n"
+                                   "</function>\n"
                                    "</tool_call>") == 0,
                 "qwen-xml grammar: parallel calls, a string enum holds");
     /* Qwen4's template writes several calls back to back. */
-    TEST_ASSERT(g && grammar_matches(g, "<tool_call>\n<function=get_time>\n<parameter=tz>\nCET\n</parameter>\n"
-                                        "</function>\n</tool_call><tool_call>\n<function=get_time>\n"
-                                        "<parameter=tz>\nUTC\n</parameter>\n</function>\n</tool_call>") == 1,
+    TEST_ASSERT(g && grammar_matches(g, "<tool_call>\n<function=get_time>\n<parameter=tz>\n"
+                                        "CET\n</parameter>\n"
+                                        "</function>\n</tool_call><tool_call>\n"
+                                        "<function=get_time>\n"
+                                        "<parameter=tz>\nUTC\n</parameter>\n</function>\n"
+                                        "</tool_call>") == 1,
                 "qwen-xml grammar: parallel calls back to back");
     free(g);
 }
@@ -417,7 +439,8 @@ static void test_detect(void) {
         { "tests/assets/chat_templates/Qwen3.5-4B.jinja", TOOL_FMT_QWEN_XML },
         { "tests/assets/chat_templates/Qwen3-Coder.jinja", TOOL_FMT_QWEN_XML },
         { "tests/assets/tool_templates/Qwen4-35B-A3B.jinja", TOOL_FMT_QWEN_XML },
-        { "tests/assets/chat_templates/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16.jinja", TOOL_FMT_QWEN_XML },
+        { "tests/assets/chat_templates/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16.jinja",
+          TOOL_FMT_QWEN_XML },
         { "tests/assets/chat_templates/StepFun3.5-Flash.jinja", TOOL_FMT_QWEN_XML },
         { "tests/assets/chat_templates/Qwen-Qwen3-0.6B.jinja", TOOL_FMT_HERMES },
         { "tests/assets/chat_templates/Qwen-Qwen2.5-7B-Instruct.jinja", TOOL_FMT_HERMES },

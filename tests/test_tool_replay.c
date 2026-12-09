@@ -98,7 +98,8 @@ static char *slurp(const char *path) {
 static char *render_calls(const char *tmpl, const ToolStream *ts, const char *tools) {
     JsonBuf jb;
     jb_init(&jb);
-    jb_raw(&jb, "[{\"role\":\"user\",\"content\":\"weather?\"},{\"role\":\"assistant\",\"content\":\"\","
+    jb_raw(&jb, "[{\"role\":\"user\",\"content\":\"weather?\"},{\"role\":\"assistant\",\"content\":"
+                "\"\","
                 "\"tool_calls\":[");
     for (int i = 0; i < ts->n_calls; i++) {
         jb_raw(&jb, i ? ",{\"id\":" : "{\"id\":");
@@ -130,7 +131,8 @@ static void test_template_round_trip(void) {
         "\"integer\"},\"opts\":{\"type\":\"object\"}},\"required\":[\"city\"]}}}]";
     static const struct { const char *tmpl; ToolFormat f; const char *raw; } c[] = {
         { "tests/assets/chat_templates/Qwen-Qwen3-0.6B.jinja", TOOL_FMT_HERMES,
-          "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>" },
+          "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n"
+          "</tool_call>" },
         /* Qwen3.5 writes a second call on its own line; Qwen4 back to back. */
         { "tests/assets/chat_templates/Qwen3.5-4B.jinja", TOOL_FMT_QWEN_XML,
           "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
@@ -143,7 +145,8 @@ static void test_template_round_trip(void) {
         { "tests/assets/tool_templates/Qwen4-35B-A3B.jinja", TOOL_FMT_QWEN_XML,
           "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
           "<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><tool_call>\n"
-          "<function=get_weather>\n<parameter=city>\n123\n</parameter>\n</function>\n</tool_call>" },
+          "<function=get_weather>\n<parameter=city>\n123\n</parameter>\n</function>\n"
+          "</tool_call>" },
     };
     for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
         char *tmpl = slurp(c[i].tmpl);
@@ -154,7 +157,8 @@ static void test_template_round_trip(void) {
         tool_stream_feed(&ts, c[i].raw, strlen(c[i].raw));
         tool_stream_finish(&ts);
         char *out = tmpl && ts.n_calls > 0 ? render_calls(tmpl, &ts, TYPED) : NULL;
-        TEST_ASSERT(out && strstr(out, c[i].raw), "the template writes the parsed calls back as sampled");
+        TEST_ASSERT(out && strstr(out, c[i].raw), "the template writes the parsed calls "
+                                                  "back as sampled");
         if (out && !strstr(out, c[i].raw)) printf("    %s: rendered\n%s\n", c[i].tmpl, out);
         free(out);
         tool_stream_free(&ts);

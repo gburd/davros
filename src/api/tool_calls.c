@@ -27,7 +27,8 @@ static void set_err(char *err, size_t err_size, const char *fmt, ...) {
 
 ToolFormat tool_format_detect(const char *tmpl, const Tokenizer *tok) {
     if (tmpl && strstr(tmpl, "<|tool_call>")) return TOOL_FMT_GEMMA4;
-    if (tmpl && strstr(tmpl, "<tool_call>") && strstr(tmpl, "<function=") && strstr(tmpl, "<parameter="))
+    if (tmpl && strstr(tmpl, "<tool_call>") && strstr(tmpl, "<function=") &&
+        strstr(tmpl, "<parameter="))
         return TOOL_FMT_QWEN_XML;
     if (tmpl && strstr(tmpl, "<tool_call>")) return TOOL_FMT_HERMES;
     if (tmpl && strstr(tmpl, "[TOOL_CALLS]"))
@@ -535,7 +536,9 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
             jb_raw(&body, " \"<tool_call|>\"");
             break;
         case TOOL_FMT_QWEN_XML:
-            jb_raw(&body, "\"<tool_call>\\n<function=\" "); jb_raw(&body, plain); jb_raw(&body, " \">\\n\"");
+            jb_raw(&body, "\"<tool_call>\\n<function=\" ");
+            jb_raw(&body, plain);
+            jb_raw(&body, " \">\\n\"");
             if (qwen_xml_args(sg, &body, params, i) != 0) {
                 free(nlit);
                 free(plain);
@@ -1194,7 +1197,8 @@ static void step(ToolStream *ts, int final) {
         }
         if (ts->mode == TS_TEXT) {
             if (ts->fmt == TOOL_FMT_LLAMA3) scan_llama3(ts);
-            else scan_text(ts, ts->fmt == TOOL_FMT_HERMES || ts->fmt == TOOL_FMT_QWEN_XML ? HERMES_OPEN
+            else scan_text(ts, ts->fmt == TOOL_FMT_HERMES || ts->fmt == TOOL_FMT_QWEN_XML
+                                   ? HERMES_OPEN
                                : ts->fmt == TOOL_FMT_GEMMA4 ? G4_OPEN : MS_TAG);
             if (ts->mode == TS_TEXT) {
                 if (final) { put_content(ts, ts->buf, ts->len); buf_drop(ts, ts->len); }
