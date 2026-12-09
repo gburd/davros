@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: config saves on Windows replace the file beside a reader (wip/w9-win, row 4-12)
+
+- What: davros_config_load reads through davros_file_read (xtc_fs_open, which shares
+  FILE_SHARE_DELETE on Windows) instead of fopen, and davros_mkdir_parents makes each missing
+  parent with xtc_fs_mkdir_mode(0700) instead of mkdir(2) or _mkdir, which on Windows gives the
+  directory a protected owner, SYSTEM and Administrators DACL.
+- Why: the change trace of 2026-11-18 left config saves off on Windows; 93c69e7d turned them on
+  but a save still failed with 500 "cannot write" whenever another reader of the file held it:
+  libxtc's POSIX-semantics rename replaces a file only its xtc_fs_open readers hold, and the CRT's
+  fopen opens without FILE_SHARE_DELETE (test_config_writer, which said so in a Windows-only
+  branch, saw 13 of 40 saves succeed). The directory that may hold an API key took the parent's
+  inherited ACL on Windows (POSIX: 0700).
+- Verified: wini MSVC, files touched and each build log naming the planted file:
+  test_config_writer 20/20 three times; with the old fopen loader planted, "40 saves of one key
+  from two procs succeed" fails three times. test_davros_config 47/47; with _mkdir planted, "its
+  new directory has an owner-only DACL" fails. A probe (rename_probe.c, 400 renames over a file a
+  thread opens and reads in a loop): 0 failures with an xtc_fs_open reader, 182-187 with fopen.
+- Affected: src/config/davros_config.c, src/runtime/file_io.c, tests/test_config_writer.c,
+  tests/test_davros_config.c.
+
 ### 2026-12-09: the SIGTERM e2e checks run under Git Bash (wip/w9-win, row 4-21)
 
 - What: tests/windows/e2e_env.sh replaces kill for the scripts it is sourced into: kill -TERM

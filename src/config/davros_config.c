@@ -450,24 +450,11 @@ int davros_config_parse(DavrosConfig *c, const char *text, void (*warn)(const ch
 
 int davros_config_load(DavrosConfig *c, const char *path, void (*warn)(const char *)) {
     if (!c || !path) return -1;
-    FILE *f = fopen(path, "rb");
-    if (!f) return errno == ENOENT ? 0 : -1;
-    size_t cap = 4096, len = 0;
-    char *buf = (char *)malloc(cap);
-    if (!buf) { fclose(f); return -1; }
-    size_t r;
-    while ((r = fread(buf + len, 1, cap - len - 1, f)) > 0) {
-        len += r;
-        if (len + 1 >= cap) {
-            if (cap >= ((size_t)4 << 20)) { free(buf); fclose(f); return -1; } /* 4 MiB sanity cap */
-            char *nb = (char *)realloc(buf, cap * 2);
-            if (!nb) { free(buf); fclose(f); return -1; }
-            buf = nb;
-            cap *= 2;
-        }
-    }
-    fclose(f);
-    buf[len] = '\0';
+    /* Through xtc_fs_open, not fopen: on Windows a CRT reader holds off a
+     * save's rename over the file (it opens without FILE_SHARE_DELETE). */
+    char *buf = NULL;
+    int rd = davros_file_read(path, (size_t)4 << 20, &buf, NULL);   /* 4 MiB sanity cap */
+    if (rd != 0) return rd == 1 ? 0 : -1;
     int n = davros_config_parse(c, buf, warn);
     free(buf);
     return n;

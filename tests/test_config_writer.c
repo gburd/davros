@@ -77,31 +77,32 @@ static void long_saver(void *arg) {
         int status = 0;
         char *json = config_writer_save(&CTX->config_writer, body, 10LL * 1000000000LL, &status);
         if (json && status == 200) atomic_fetch_add(&g_ok, 1);
+        else printf("  long save %d.%d: status %d %.120s\n", w, k, status, json ? json : "(no reply)");
         free(json);
     }
     free(body);
     atomic_fetch_add(&g_done, 1);
 }
 
+/* Reads the file as davros does (davros_config_load) while two procs save
+ * one key: every read sees one complete version. */
 static void *reader(void *arg) {
     (void)arg;
-    char *buf = (char *)malloc(65536);
     while (!atomic_load(&g_stop_reader)) {
-        FILE *f = fopen(g_path, "rb");
-        if (!f) continue;
-        size_t n = fread(buf, 1, 65535, f);
-        fclose(f);
-        buf[n] = '\0';
+        DavrosConfig c;
+        davros_config_init(&c);
+        if (davros_config_load(&c, g_path, NULL) <= 0) { davros_config_free(&c); continue; }
         atomic_fetch_add(&g_reads, 1);
-        char *p = strstr(buf, "system-prompt = \"");
-        if (!p) continue;   /* before the first long save */
-        p += strlen("system-prompt = \"");
-        int complete = (strncmp(p, g_long[0], 4000) == 0 || strncmp(p, g_long[1], 4000) == 0) &&
-                       p[4000] == '"';
-        if (!complete) atomic_fetch_add(&g_torn, 1);
-        else atomic_fetch_add(&g_long_seen, 1);
+        const DavrosCfgEntry *e = davros_config_get(&c, "system-prompt");
+        if (e) {   /* else before the first long save */
+            const char *v = e->v[0];
+            int complete = strlen(v) == 4000 &&
+                           (strncmp(v, g_long[0], 4000) == 0 || strncmp(v, g_long[1], 4000) == 0);
+            if (!complete) atomic_fetch_add(&g_torn, 1);
+            else atomic_fetch_add(&g_long_seen, 1);
+        }
+        davros_config_free(&c);
     }
-    free(buf);
     return NULL;
 }
 
@@ -193,16 +194,7 @@ static void driver(void *arg) {
     wait_done(2);
     atomic_store(&g_stop_reader, 1);
     pthread_join(rt, NULL);
-#if defined(_WIN32)
-    /* libxtc's Windows xtc_fs_rename (MoveFileEx) cannot replace a file a
-     * reader holds open (the CRT opens without FILE_SHARE_DELETE), so a
-     * save that meets one of the reader's fopens fails with 500. Reported
-     * as a libxtc gap; the readers still never see a torn file. */
-    printf("  %d of 40 saves succeeded beside the reader\n", atomic_load(&g_ok));
-    TEST_ASSERT(atomic_load(&g_ok) > 0, "saves of one key from two procs succeed beside a reader");
-#else
     TEST_ASSERT_EQ(atomic_load(&g_ok), 40, "40 saves of one key from two procs succeed");
-#endif
     TEST_ASSERT(atomic_load(&g_reads) > 0, "the reader read the file");
     TEST_ASSERT_EQ(atomic_load(&g_torn), 0, "every read saw one complete version");
     TEST_ASSERT(atomic_load(&g_long_seen) > 0, "the reader saw the long versions");

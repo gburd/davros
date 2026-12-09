@@ -49,16 +49,13 @@ int davros_file_read(const char *path, size_t max_bytes, char **out, size_t *len
 }
 
 #if defined(_WIN32)
-#include <direct.h>
 static int is_sep(char c) { return c == '/' || c == '\\'; }
-static void mkdir_private(const char *p) { (void)_mkdir(p); }
 #else
-#include <sys/stat.h>
 static int is_sep(char c) { return c == '/'; }
-/* shortcut: mkdir(2), since xtc_fs_mkdir has no mode (0755); use it once
- * it takes one. */
-static void mkdir_private(const char *p) { (void)mkdir(p, 0700); }
 #endif
+
+/* 0700: on Windows xtc_fs_mkdir_mode gives that an owner-only DACL. */
+static void mkdir_private(const char *p) { (void)xtc_fs_mkdir_mode(p, 0700); }
 
 void davros_mkdir_parents(const char *path) {
     char tmp[1100];

@@ -12,6 +12,24 @@
 #if TN_POSIX
 #include <sys/stat.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#include <aclapi.h>
+
+/* True when the directory's DACL is protected: no ACE inherited from its
+ * parent, as xtc_fs_mkdir_mode(0700) leaves it (owner, SYSTEM and
+ * Administrators only). A plain mkdir inherits the parent's ACEs. */
+static int dir_dacl_protected(const char *path) {
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (GetNamedSecurityInfoA(path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL,
+                              NULL, NULL, &sd) != ERROR_SUCCESS)
+        return 0;
+    SECURITY_DESCRIPTOR_CONTROL ctl = 0;
+    DWORD rev = 0;
+    int ok = GetSecurityDescriptorControl(sd, &ctl, &rev) && (ctl & SE_DACL_PROTECTED);
+    LocalFree(sd);
+    return ok;
+}
 #endif
 
 static int g_warnings;
@@ -104,6 +122,10 @@ static void test_round_trip_and_save(void) {
 #if TN_POSIX
     struct stat st;
     TEST_ASSERT(stat(path, &st) == 0 && (st.st_mode & 077) == 0, "file is private (0600)");
+#elif defined(_WIN32)
+    char sub[620];
+    snprintf(sub, sizeof(sub), "%s/sub", dir);
+    TEST_ASSERT(dir_dacl_protected(sub), "its new directory has an owner-only DACL");
 #endif
     TEST_ASSERT(davros_config_load(&d, path, NULL) == 4, "load back 4 values");
     TEST_ASSERT(strcmp(davros_config_get(&d, "model")->v[0], "/models/a b \"q\".gguf") == 0, "string round trip");
