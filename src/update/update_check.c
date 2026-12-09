@@ -19,6 +19,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <xtc.h>
+#include <xtc_fs.h>
+#include <xtc_osproc.h>
 #endif
 #if TN_POSIX
 #include <errno.h>
@@ -343,129 +346,59 @@ static int curl_fetch(const char *url, int timeout_s, const char *ua, char **bod
     return 0;
 }
 #elif TN_WIN32
-/* One argument, quoted for CreateProcess's command-line parser (the CRT's
- * rules: backslashes before a quote double, the quote is escaped). Returns
- * 0, or -1 when it does not fit. */
-static int append_arg(char *cmd, size_t cap, size_t *len, const char *arg) {
-    size_t n = *len;
-    if (n && n + 1 < cap) cmd[n++] = ' ';
-    if (n + 1 >= cap) return -1;
-    cmd[n++] = '"';
-    for (const char *p = arg; *p; p++) {
-        size_t bs = 0;
-        while (p[bs] == '\\') bs++;
-        size_t reps = (p[bs] == '"' || p[bs] == '\0') ? 2 * bs : bs;
-        if (n + reps + 3 >= cap) return -1;
-        for (size_t i = 0; i < reps; i++) cmd[n++] = '\\';
-        p += bs;
-        if (*p == '\0') break;
-        if (*p == '"') cmd[n++] = '\\';
-        cmd[n++] = *p;
-    }
-    if (n + 2 >= cap) return -1;
-    cmd[n++] = '"';
-    cmd[n] = '\0';
-    *len = n;
-    return 0;
-}
-
-/* Starts exe with stdin and stderr on nul and stdout on out, and no other
- * handle.  bInheritHandles alone hands the child every inheritable handle;
- * the server's sockets are inheritable on Windows, so curl.exe would hold the
- * listen socket open (and accept on it) after the server died.  The handle
- * list limits inheritance to the two it names.  Returns TRUE with *pi set. */
-static BOOL spawn_with_handles(const char *exe, char *cmd, HANDLE nul, HANDLE out,
-                               PROCESS_INFORMATION *pi) {
-    HANDLE inherit[2] = { nul, out };
-    SIZE_T asz = 0;
-    (void)InitializeProcThreadAttributeList(NULL, 1, 0, &asz);
-    LPPROC_THREAD_ATTRIBUTE_LIST attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(asz);
-    if (!attrs) return FALSE;
-    if (!InitializeProcThreadAttributeList(attrs, 1, 0, &asz)) {
-        free(attrs);
-        return FALSE;
-    }
-    BOOL ok = UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit,
-                                        sizeof(inherit), NULL, NULL);
-    if (ok) {
-        STARTUPINFOEXA si;
-        memset(&si, 0, sizeof(si));
-        si.StartupInfo.cb = sizeof(si);
-        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        si.StartupInfo.hStdInput = nul;
-        si.StartupInfo.hStdOutput = out;
-        si.StartupInfo.hStdError = nul;
-        si.lpAttributeList = attrs;
-        ok = CreateProcessA(exe, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
-                            NULL, NULL, &si.StartupInfo, pi);
-    }
-    DeleteProcThreadAttributeList(attrs);
-    free(attrs);
-    return ok;
-}
-
 /* Windows 10 and later ship curl.exe in System32: the same arguments as the
- * POSIX path, run with CreateProcess (no shell), its stdout on a pipe. */
+ * POSIX path, run through xtc_osproc (CreateProcess with no shell, and a
+ * handle list of the three standard handles only, so curl holds none of the
+ * server's sockets). xtc_osproc gives the child this process's standard
+ * handles, so the body goes to a temp file (-o) rather than a pipe, and
+ * curl runs without -S so it writes nothing to the server's stderr. */
 static int curl_fetch(const char *url, int timeout_s, const char *ua, char **body) {
     *body = NULL;
-    char tmo[16], maxsz[24], sys32[MAX_PATH], exe[MAX_PATH + 16];
+    char tmo[16], maxsz[24], sys32[MAX_PATH], exe[MAX_PATH + 16], out[1100];
     snprintf(tmo, sizeof(tmo), "%d", timeout_s > 0 ? timeout_s : UPDATE_DEFAULT_TIMEOUT_S);
     snprintf(maxsz, sizeof(maxsz), "%u", UPDATE_MAX_BODY);
     UINT sl = GetSystemDirectoryA(sys32, sizeof(sys32));
     if (sl == 0 || sl >= sizeof(sys32)) return -1;
     snprintf(exe, sizeof(exe), "%s\\curl.exe", sys32);
-    const char *argv[] = {
-        "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+
+    /* The temp file: made (and closed) here, so curl only overwrites it. */
+    if (xtc_fs_tmpdir(out, sizeof(out)) != XTC_OK ||
+        strlen(out) + sizeof("/davros-update-XXXXXX") > sizeof(out))
+        return -1;
+    strcat(out, "/davros-update-XXXXXX");
+    int fd = -1;
+    if (xtc_fs_mkstemp(out, &fd) != XTC_OK) return -1;
+    (void)xtc_fs_close(fd);
+
+    char *argv[] = {
+        exe, "-fsL", "--proto", "=https", "--proto-redir", "=https",
         "--max-time", tmo, "--max-filesize", maxsz,
         "-H", "Accept: application/vnd.github+json",
         "-H", "X-GitHub-Api-Version: 2022-11-28",
-        "-A", ua, url, NULL
+        "-A", (char *)ua, "-o", out, (char *)url, NULL
     };
-    char cmd[4096];
-    size_t clen = 0;
-    cmd[0] = '\0';
-    for (int i = 0; argv[i]; i++)
-        if (append_arg(cmd, sizeof(cmd), &clen, argv[i]) != 0) return -1;
-    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
-    HANDLE rd = NULL, wr = NULL;
-    if (!CreatePipe(&rd, &wr, &sa, 0)) return -1;
-    (void)SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    HANDLE nul = CreateFileA("NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                             OPEN_EXISTING, 0, NULL);
-    PROCESS_INFORMATION pi;
-    BOOL ok = nul != INVALID_HANDLE_VALUE && spawn_with_handles(exe, cmd, nul, wr, &pi);
-    CloseHandle(wr);
-    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
-    if (!ok) { CloseHandle(rd); return -1; }
-    size_t cap = 65536, len = 0;
-    char *buf = (char *)malloc(cap + 1);
-    int over = 0;
-    for (;;) {
-        if (!buf) break;
-        if (len == cap) {
-            if (cap >= UPDATE_MAX_BODY) { over = 1; break; }
-            size_t nc = cap * 2 > UPDATE_MAX_BODY ? UPDATE_MAX_BODY : cap * 2;
-            char *nb = (char *)realloc(buf, nc + 1);
-            if (!nb) { free(buf); buf = NULL; break; }
-            buf = nb;
-            cap = nc;
-        }
-        DWORD got = 0;
-        if (!ReadFile(rd, buf + len, (DWORD)(cap - len), &got, NULL) || got == 0) break;
-        len += got;
+    xtc_osproc_opts_t opts = XTC_OSPROC_OPTS_INIT;
+    opts.name = "curl";
+    opts.argv = argv;
+    /* A davros with no console of its own (a service, a detached server)
+     * would give curl a new console, and its window on a desktop. */
+    opts.no_window = 1;
+    xtc_osproc_t *p = NULL;
+    int st = -1;
+    if (xtc_osproc_spawn(&opts, &p) == XTC_OK) {
+        /* curl's own --max-time bounds the run: wait without a deadline. */
+        if (xtc_osproc_wait(p, &st, -1) != XTC_OK) st = -1;
+        xtc_osproc_destroy(p);
     }
-    CloseHandle(rd);
-    DWORD code = 1;
-    (void)WaitForSingleObject(pi.hProcess, INFINITE);
-    (void)GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    if (!buf || over || code != 0 || len == 0) {
-        free(buf);
+    size_t len = 0;
+    /* xtc_osproc builds a waitpid status on Windows too: 0 is exit code 0. */
+    int ok = st == 0 && davros_file_read(out, UPDATE_MAX_BODY, body, &len) == 0 && len > 0;
+    (void)xtc_fs_unlink(out);
+    if (!ok) {
+        free(*body);
+        *body = NULL;
         return -1;
     }
-    buf[len] = '\0';
-    *body = buf;
     return 0;
 }
 #else

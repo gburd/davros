@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-23. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-23: the Windows update check spawns curl through libxtc (row 4-11)
+
+- What: on Windows curl_fetch runs System32\curl.exe through xtc_osproc_spawn (with
+  xtc_osproc_opts_t.no_window, so CREATE_NO_WINDOW) and xtc_osproc_wait instead of its own
+  CreateProcessA, STARTUPINFOEX handle list and pipe. curl writes the body to an xtc_fs_mkstemp
+  file (-o), read back with davros_file_read and unlinked. POSIX keeps posix_spawnp and the pipe.
+- Why: ROADMAP 4.3 (process spawn through libxtc on Windows); libxtc 25.6 added xtc_osproc's
+  argv path there, with the same three-handle inheritance list davros built by hand, and
+  v2026.12.21 added no_window (davros's report 49). xtc_osproc has no stdio redirect, so a file
+  replaces the pipe; -S is dropped so curl writes nothing to the server's stderr, which the child
+  now shares.
+- Not changed: POSIX. Off a loop fiber (update_check runs on xtc_blocking_run's thread)
+  xtc_osproc_wait's POSIX poll falls back to xtc_proc_sleep, which returns at once off a proc, so
+  a POSIX move needs a probe first.
+- Tests: test_update_check's Windows cases: an unreachable --update-api gives status error in
+  about 2 s and leaves no temp file; test_curl_no_window starts the test binary DETACHED_PROCESS
+  to run a check and counts the windows its curl.exe and curl's conhost.exe own (0).
+- Affected: src/update/update_check.c, tests/test_update_check.c.
+
 ### 2026-12-23: the Q8_0 16-row form under the x8 experts' KV rule (wip/w9-small6, row 5-289)
 
 - What: weights_gguf_r16_realize calls ex8_kv_ok (now taking the copies' freed mapped bytes and a

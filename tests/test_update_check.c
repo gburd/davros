@@ -20,6 +20,12 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(_WIN32)
+#include <windows.h>
+#include <tlhelp32.h>
+#include <xtc_fs.h>
+#pragma comment(lib, "user32")
+#endif
 
 static void test_semver(void) {
     SemVer a, b;
@@ -327,10 +333,140 @@ static void test_cli_checker(void) {
     update_set_fetcher(NULL);
 }
 
-int main(void) {
-    printf("=== Update Check (Phase 38) Tests ===\n");
+#if defined(_WIN32)
+/* The real fetcher on Windows (curl.exe through xtc_osproc): a check of an
+ * address nothing answers on fails within curl's --max-time, reports an
+ * error, and leaves no temp file behind. */
+static int count_update_temps(void) {
+    char dir[512], pat[600];
+    if (xtc_fs_tmpdir(dir, sizeof(dir)) != XTC_OK) return -1;
+    snprintf(pat, sizeof(pat), "%s\\davros-update-*", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int n = 0;
+    do n++; while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return n;
+}
+
+static void test_curl_fetch_windows(void) {
+    UpdateOptions o;
+    UpdateInfo u;
+    setup_opts(&o);
+    snprintf(o.cache_path, sizeof(o.cache_path), "%s/win-cache", g_dir);
+    snprintf(o.api_base, sizeof(o.api_base), "https://10.255.255.1");
+    o.timeout_s = 2;
+    update_set_fetcher(NULL);   /* the real one: System32\curl.exe */
+    int before = count_update_temps();
+    int64_t t0 = xtc_clock_mono();
+    int rc = update_check(&o, "v0.1.0", 1, &u);
+    int64_t ms = (xtc_clock_mono() - t0) / 1000000;
+    printf("    check of an unreachable host: rc %d, status %s, %lld ms\n", rc,
+           update_status_name(u.status), (long long)ms);
+    TEST_ASSERT(rc == 0 && u.status == UPDATE_STATUS_ERROR, "an unreachable host is an error");
+    TEST_ASSERT(ms >= 1500 && ms < 10000, "curl ran and its --max-time ended it");
+    TEST_ASSERT_EQ(count_update_temps(), before, "no temp file left behind");
+}
+
+/* The detached half of test_curl_no_window: a check of an unreachable host
+ * from a process with no console of its own, as a service or a detached
+ * server runs one. Exits 0 when the check reported its error. */
+static int detached_check(void) {
+    UpdateOptions o;
+    UpdateInfo u;
+    setup_opts(&o);
+    snprintf(o.api_base, sizeof(o.api_base), "https://10.255.255.1");
+    o.timeout_s = 2;
+    update_set_fetcher(NULL);
+    int rc = update_check(&o, "v0.1.0", 1, &u);
+    (void)tn_test_rmtree(g_dir);
+    return rc == 0 && u.status == UPDATE_STATUS_ERROR ? 0 : 1;
+}
+
+/* The pid of a running child of `parent` named `name`, or 0 if none. */
+static DWORD child_pid(DWORD parent, const wchar_t *name) {
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (s == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W e;
+    e.dwSize = sizeof(e);
+    DWORD pid = 0;
+    for (BOOL ok = Process32FirstW(s, &e); ok && !pid; ok = Process32NextW(s, &e))
+        if (e.th32ParentProcessID == parent && _wcsicmp(e.szExeFile, name) == 0)
+            pid = e.th32ProcessID;
+    CloseHandle(s);
+    return pid;
+}
+
+typedef struct {
+    DWORD pids[2];   /* curl, and its console host if it has one */
+    int   n;
+    int   windows;   /* top-level windows those own, shown or not */
+} CurlWindows;
+
+static BOOL CALLBACK count_curl_window(HWND h, LPARAM lp) {
+    CurlWindows *c = (CurlWindows *)lp;
+    DWORD pid = 0;
+    (void)GetWindowThreadProcessId(h, &pid);
+    for (int i = 0; i < c->n; i++)
+        if (pid == c->pids[i]) c->windows++;
+    return TRUE;
+}
+
+/* A davros with no console gives curl a console but no window: this binary
+ * again, started DETACHED_PROCESS, runs a check (detached_check), and while
+ * its curl runs we count the windows curl and its conhost.exe own. Without
+ * CREATE_NO_WINDOW Windows makes curl a new console with a window. */
+static void test_curl_no_window(void) {
+    char self[MAX_PATH], cmd[MAX_PATH + 32];
+    if (GetModuleFileNameA(NULL, self, MAX_PATH) == 0) {
+        TEST_ASSERT(0, "this test's own path");
+        return;
+    }
+    snprintf(cmd, sizeof(cmd), "\"%s\" --detached-check", self);
+    STARTUPINFOA si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi;
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL, &si, &pi)) {
+        TEST_ASSERT(0, "start the detached checker");
+        return;
+    }
+    CloseHandle(pi.hThread);
+    int seen = 0, windows = 0, polls = 0;
+    while (WaitForSingleObject(pi.hProcess, 10) == WAIT_TIMEOUT && ++polls < 3000) {
+        CurlWindows c = {{0}, 0, 0};
+        DWORD curl = child_pid(pi.dwProcessId, L"curl.exe");
+        if (!curl) continue;
+        seen = 1;
+        c.pids[c.n++] = curl;
+        DWORD host = child_pid(curl, L"conhost.exe");
+        if (host) c.pids[c.n++] = host;
+        (void)EnumWindows(count_curl_window, (LPARAM)&c);
+        if (c.windows > windows) windows = c.windows;
+    }
+    DWORD code = 1;
+    if (polls >= 3000) (void)TerminateProcess(pi.hProcess, 1);
+    (void)GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    printf("    detached check: exit %lu, curl seen %d, its windows %d\n", (unsigned long)code,
+           seen, windows);
+    TEST_ASSERT_EQ(code, 0, "the detached check ran and reported the error");
+    TEST_ASSERT(seen, "the detached check ran curl");
+    TEST_ASSERT_EQ(windows, 0, "curl's console has no window");
+}
+#endif
+
+int main(int argc, char **argv) {
     const char *t = getenv("TMPDIR");
     snprintf(g_dir, sizeof(g_dir), "%s/davros-upd-%d", (t && *t) ? t : "/tmp", (int)getpid());
+#if defined(_WIN32)
+    if (argc > 1 && strcmp(argv[1], "--detached-check") == 0) return detached_check();
+#else
+    (void)argc;
+    (void)argv;
+#endif
+    printf("=== Update Check (Phase 38) Tests ===\n");
     RUN_TEST(test_semver);
     RUN_TEST(test_pick_latest);
     RUN_TEST(test_validation_and_env);
@@ -338,6 +474,10 @@ int main(void) {
     RUN_TEST(test_cli_checker);
 #if defined(__linux__)
     RUN_TEST(test_curl_inherits_no_fd);
+#endif
+#if defined(_WIN32)
+    RUN_TEST(test_curl_fetch_windows);
+    RUN_TEST(test_curl_no_window);
 #endif
     if (tn_test_rmtree(g_dir) != 0) { /* best effort */ }
     TEST_SUMMARY();
