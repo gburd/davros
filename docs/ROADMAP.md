@@ -265,9 +265,10 @@ After it, the order follows the measured gaps.
    A/B), and NEON for the IQ formats. (Tiled prompt attention and NEON Q4_0/Q5_0 done
    2026-12-02.)
 8. **Platforms** (Stage 4).
-9. **Encrypted inference** (Stage 6, owner 2026-12-01): starts only once every planned item of
-   Stages 1 to 5 is finished (owner, 2026-12-01). Then the design note and the FHE library choice
-   (6.0, 6.1) first, and correctness on the CPU (6.4) before any rented GPU time.
+9. **Encrypted inference** (Stage 6, owner 2026-12-01): starts at the v1 tag (owner, 2026-12-09;
+   before that, once every planned item of Stages 1 to 5 was finished). The ten rows waiting on
+   hardware not yet acquired may land after it starts. Then the design note and the FHE library
+   choice (6.0, 6.1) first, and correctness on the CPU (6.4) before any rented GPU time.
 
 ### Benchmark hosts
 
@@ -1605,3 +1606,14 @@ Settled by the owner, 2026-12-07 (wave 8's rows that needed a ruling on "done"):
 | The ds4 comparison (row 5-60) | Follows 5.9's ds4 families (DeepSeek-V3.2 and V4) and lands after them. |
 | `--isolate-engine` with other placements (row 2-19) | For Stages 1-5, `--isolate-engine` implies `--placement single`. Isolation under the split, data and MoE placements is later work. |
 | macOS CI (row 4-18) | No standing macOS runner: nothing depends on one being up. macOS is built and tested on an EC2 Mac instance (`mac-m4.metal`, `mac1.metal` for x86-64) when a change needs it. |
+
+Settled by the owner, 2026-12-09 (v1 scope):
+
+| Question | Decision |
+|---|---|
+| What davros is | A server that saturates every compute device in the host on its own (CPU, NPU, integrated and discrete GPUs), not a CPU engine with an optional GPU. Where davros is behind a competitor, that gap is in scope. |
+| Tool calls | davros parses tool calls from every model family it runs, and from Qwen4 (row 3-91). |
+| Prefill | The CPU and GPU prompt-processing gaps against llama.cpp and vLLM are in scope for v1, measured with identical config (rows 1-20, 3-92, 3-93, 5-197). |
+| Comparisons | Identical config, or it is not a comparison: the same weights where both engines load them, the same threads, slots, context, prompt lengths, batch settings and client. A run in each engine's own best format is a separate, labelled table. |
+| v1 scope | P0 includes the agent model families on Vulkan and CUDA (rows 5-09, 5-13). Vision and audio (5-74, 5-75, 3-40) come after v1. Added: MTP and EAGLE-3 draft heads (5-200), Ollama's native API (3-98), parser fuzzing (1-21), an agent-shaped benchmark (1-22), a survey refresh with the engines never measured (1-25), the docs refresh (1-26) and the release with packages (4-38). The competitor rerun on the v1 tag (1-23) follows v1. |
+| Stage 6 | Starts at the v1 tag. The ten rows that need hardware not yet acquired (Mac: 5-14, 5-53, 4-16, 4-17; AMD: 5-34, 5-35, 5-37, 5-182; Linux NPU: 5-51, 5-52) land as the hardware arrives, and may land after Stage 6 starts. |
