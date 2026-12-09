@@ -97,7 +97,7 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 | Continuous batching, chunked prefill | Y | Y | Y | Y | P (fixed slots) | Y (dense, Qwen3, Mixtral, Qwen3-MoE) | 3.1 for the rest |
 | Batched forward for MoE, MLA, SSM, hybrids | Y | Y | Y | Y | Y (its models) | P (MoE, QK-norm, MLA, Mamba; not Qwen3.5 or Nemotron-H) | 3.1 |
 | Structured output (JSON schema, grammar) | Y | Y | Y | Y | N | Y (`json_schema`, GBNF inside; no regex/choice) | 3.5 |
-| Tools, reasoning parsers | Y | Y | Y | Y | Y | Y (tools: Qwen, Llama 3, Mistral formats; `<think>` as `reasoning_content`) | 3.4, 3.10 |
+| Tools, reasoning parsers | Y | Y | Y | Y | Y | P (tools: Hermes, Qwen XML (Qwen3.5/3.6, Qwen3-Coder, Qwen4), Llama 3, Mistral, Gemma 4 formats; not yet harmony, DeepSeek, Kimi, GLM, Command-R, Granite, LFM2/Llama 4 pythonic, MiniMax-M2; `<think>` as `reasoning_content`) | 3.4, 3.10 (row 3-91) |
 | `logprobs`, `n` > 1, `logit_bias` | Y | Y | Y | Y | N | Y | |
 | `/v1/responses`, `/v1/messages` (Anthropic) | Y | Y | Y | Y | Y | Y (no exact tool-call replay) | 3.12 |
 | Embeddings, rerank | Y | Y | Y | Y | N | Y (CPU, Vulkan, CUDA; including XLM-R and ModernBERT) | 5.9 |
