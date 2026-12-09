@@ -149,57 +149,6 @@ static int parse_meta_entry(const uint8_t **p, const uint8_t *end, GGUFMeta *m) 
     return 0;
 }
 
-/* ── Block sizes for quantized types (bytes per block) ──────────────────── */
-static size_t gguf_block_size(GGUFType t) {
-    switch (t) {
-        case GGUF_TYPE_F32:  return 4;
-        case GGUF_TYPE_F16:  return 2;
-        case GGUF_TYPE_BF16: return 2;
-        case GGUF_TYPE_Q4_0: return 2 + 16;   /* scale(f16) + 16 bytes = 32 weights */
-        case GGUF_TYPE_Q4_1: return 4 + 16;
-        case GGUF_TYPE_Q5_0: return 2 + 4 + 16;
-        case GGUF_TYPE_Q5_1: return 4 + 4 + 16;
-        case GGUF_TYPE_Q8_0: return 2 + 32;   /* scale(f16) + 32 bytes */
-        case GGUF_TYPE_Q8_1: return 4 + 32;   /* d+s as fp16 pair (2+2=4) + 32 bytes int8 —
-                                                   bug fix 2026-09-17: was 4+4+32=40, but
-                                                   ggml's block_q8_1 has no qh field like
-                                                   Q5_1 does; correct size is 36, verified
-                                                   against llama.cpp's block_q8_1 struct */
-        case GGUF_TYPE_Q2_K: return 84;   /* scales[16]+qs[64]+d(fp16)+dmin(fp16) */
-        case GGUF_TYPE_Q3_K: return 110;
-        case GGUF_TYPE_Q4_K: return 144;
-        case GGUF_TYPE_Q5_K: return 176;
-        case GGUF_TYPE_Q6_K: return 210;
-        case GGUF_TYPE_Q8_K: return 292;
-        case GGUF_TYPE_IQ4_NL: return 18; /* d(fp16) + qs[16] nibbles = 32 weights */
-        /* Byte counts below verified 2026-09-17 against llama.cpp's real block_iq*
-         * structs in ggml-common.h (Phase 37 enum-completeness pass) — the plan
-         * doc's own byte counts for IQ1_S (said 26) and IQ1_M (said 37) were wrong;
-         * corrected here to the real 50 and 56. */
-        case GGUF_TYPE_IQ2_XXS: return 66;  /* d(2) + qs[32]*u16(64) */
-        case GGUF_TYPE_IQ2_XS:  return 74;  /* d(2) + qs[32]*u16(64) + scales[8] */
-        case GGUF_TYPE_IQ2_S:   return 82;  /* d(2) + qs[64] + qh[8] + scales[8] */
-        case GGUF_TYPE_IQ3_XXS: return 98;  /* d(2) + qs[96] */
-        case GGUF_TYPE_IQ3_S:   return 110; /* d(2) + qs[64] + qh[8] + signs[32] + scales[4] */
-        case GGUF_TYPE_IQ1_S:   return 50;  /* d(2) + qs[32] + qh[8]*u16(16) */
-        case GGUF_TYPE_TQ1_0:   return 54;  /* qs[48] + qh[4] + d(2) */
-        case GGUF_TYPE_IQ1_M:   return 56;  /* qs[32] + qh[16] + scales[8], no top-level d */
-        case GGUF_TYPE_IQ4_XS:  return 136; /* d(2) + scales_h(2) + scales_l[4] + qs[128] */
-        /* PrismML's group-128 packing (see gguf_quant.c's gguf_dequant_q2_0
-         * comment). Mainline ggml's group-64 layout is detected per tensor
-         * by q2_0_size() below. */
-        case GGUF_TYPE_Q2_0: return 2 + 32;  /* scale(f16) + 32 bytes (2 bits × 128) = 128 weights */
-        case GGUF_TYPE_NVFP4: return 4 + 32; /* d[4] UE4M3 + qs[32] E2M1 = 64 weights */
-        case GGUF_TYPE_MXFP4: return 1 + 16; /* e E8M0 + qs[16] E2M1 = 32 weights */
-        case GGUF_TYPE_I8:   return 1;
-        case GGUF_TYPE_I16:  return 2;
-        case GGUF_TYPE_I32:  return 4;
-        case GGUF_TYPE_I64:  return 8;
-        case GGUF_TYPE_F64:  return 8;
-        default:             return 0;
-    }
-}
-
 /* Alignment the data of type t needs: that of ggml's C struct for one
  * element or block (ggml_half -> 2; ggml_half2, float -> 4; ggml-common.h).
  * Every block size is a multiple of it, so an aligned start aligns all. */
@@ -220,24 +169,6 @@ static size_t gguf_type_align(GGUFType t) {
     }
 }
 
-static size_t gguf_block_elems(GGUFType t) {
-    switch (t) {
-        case GGUF_TYPE_Q4_0: case GGUF_TYPE_Q4_1:
-        case GGUF_TYPE_Q5_0: case GGUF_TYPE_Q5_1:
-        case GGUF_TYPE_Q8_0: case GGUF_TYPE_Q8_1:
-        case GGUF_TYPE_IQ4_NL: case GGUF_TYPE_MXFP4: return 32;
-        case GGUF_TYPE_Q2_0: return 128;
-        case GGUF_TYPE_NVFP4: return 64;
-        case GGUF_TYPE_Q2_K: case GGUF_TYPE_Q3_K:
-        case GGUF_TYPE_Q4_K: case GGUF_TYPE_Q5_K:
-        case GGUF_TYPE_Q6_K: case GGUF_TYPE_Q8_K:
-        case GGUF_TYPE_IQ2_XXS: case GGUF_TYPE_IQ2_XS: case GGUF_TYPE_IQ2_S:
-        case GGUF_TYPE_IQ3_XXS: case GGUF_TYPE_IQ3_S:
-        case GGUF_TYPE_IQ1_S: case GGUF_TYPE_IQ1_M:
-        case GGUF_TYPE_IQ4_XS: case GGUF_TYPE_TQ1_0: return 256;
-        default: return 1;
-    }
-}
 
 /* Byte size of t's data into *out; -1 if it does not fit in size_t.
  * 2026-11-10: the product wrapped (2^32 x 2^32 F32 gave 0 bytes), so a
@@ -633,16 +564,6 @@ float gguf_type_bpe(GGUFType t) {
     return (float)bs / (float)be;
 }
 
-size_t gguf_row_bytes(GGUFType t, size_t n) {
-    switch (t) {
-        case GGUF_TYPE_Q2_0: case GGUF_TYPE_I8:  case GGUF_TYPE_I16:
-        case GGUF_TYPE_I32:  case GGUF_TYPE_I64: case GGUF_TYPE_F64: return 0;
-        default: break;
-    }
-    const size_t be = gguf_block_elems(t), bs = gguf_block_size(t);
-    if (bs == 0 || n == 0 || n % be != 0) return 0;
-    return n / be * bs;
-}
 
 void gguf_header_free(GGUFHeader *hdr) {
     if (!hdr) return;

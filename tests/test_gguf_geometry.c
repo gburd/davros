@@ -1,7 +1,7 @@
 /*
  * test_gguf_geometry.c — TS-1.2: block-size/geometry assertions.
  *
- * Verifies gguf_reader.c's internal block-size table against the REAL
+ * Verifies gguf_reader.h's block-size table against the REAL
  * byte-parsing path (not just the formula in isolation): builds a minimal,
  * valid GGUF v3 binary buffer with one tensor of each type at exactly one
  * block's worth of elements, runs it through gguf_read_header(), and checks
@@ -10,8 +10,8 @@
  * the formula.
  *
  * Also cross-checks the public gguf_type_bpe() (bytes-per-element) against
- * the same expected byte counts, so the two internal tables (block_size,
- * block_elems) that only gguf_type_bpe() exposes indirectly are covered
+ * the same expected byte counts, so the two tables (block_size,
+ * block_elems) are covered
  * from both angles.
  */
 #include "core/gguf_reader.h"

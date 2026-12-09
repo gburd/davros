@@ -207,6 +207,16 @@ endif
 # Cooperative-matrix shaders (*_cm.comp) skip spirv-opt, which has miscompiled
 # them (llama.cpp issue 10734).
 comma     := ,
+# A backend module links nothing of davros (backend/backend.h): what it
+# needs of the binary comes through DvHost. Its link fails on any symbol
+# left undefined, as a Windows DLL's does, rather than finding the binary's
+# own at dlopen (row 4-43: the OpenVINO module called gguf_row_bytes()).
+# Not on macOS, whose ld64 already refuses undefined symbols in a -shared
+# link, and not with sanitizers: clang's runtime is the executable's, not a
+# library the module can name. The HIP module is not checked (no ROCm host
+# has built it with this).
+MOD_DEFS_LINK = $(if $(filter Darwin,$(UNAME_S)),,-Wl$(comma)-z$(comma)defs)
+MOD_DEFS   = $(if $(filter -fsanitize=%,$(CFLAGS)),,$(MOD_DEFS_LINK))
 VULKAN    ?= 0
 GLSLC     ?= glslc
 # FreeBSD's packages (vulkan-headers, vulkan-loader) install under /usr/local,
@@ -259,7 +269,7 @@ build/vkmod/%.o: src/%.c
 # The sanitizer flags of a debug build go on the link too (the runtime is
 # the executable's).
 $(VK_MOD): $(VK_MOD_OBJS)
-	$(CC) -shared -o $@ $(VK_MOD_OBJS) $(filter -fsanitize=%,$(CFLAGS)) $(VK_LIBS) -pthread -lm
+	$(CC) -shared -o $@ $(VK_MOD_OBJS) $(filter -fsanitize=%,$(CFLAGS)) $(VK_LIBS) $(MOD_DEFS) -pthread -lm
 
 # ── CUDA backend module (2026-11-21, ROADMAP 5.5) ───────────────────────────
 # `make CUDA=1` builds build/davros-cuda.so beside the binary: src/cuda/*.c
@@ -291,7 +301,7 @@ build/cumod/%.o: src/%.c
 	$(CC) $(CFLAGS) -fPIC -fvisibility=hidden $(CU_CFLAGS) -c -o $@ $<
 
 $(CU_MOD): $(CU_MOD_OBJS)
-	$(CXX) -shared -o $@ $(CU_MOD_OBJS) $(filter -fsanitize=%,$(CFLAGS)) $(CU_LIBS) -pthread -lm
+	$(CXX) -shared -o $@ $(CU_MOD_OBJS) $(filter -fsanitize=%,$(CFLAGS)) $(CU_LIBS) $(MOD_DEFS) -pthread -lm
 
 # ── HIP backend module (2026-11-25, ROADMAP 5.5, 5.14) ──────────────────────
 # `make HIP=1` builds build/davros-hip.so (--device hip) for AMD GPUs from
@@ -713,8 +723,17 @@ build/tests/test_simd_vnni: tests/test_simd_vnni.c $(LIB_OBJS) $(XTC_LIB)
 
 # The OpenVINO module's graph builder needs no OpenVINO runtime: the test
 # links its two sources into the test alone (the module is a CMake build).
+# The test's link finds davros's symbols in $(LIB_OBJS), so first the two
+# sources link as the module links them, without sanitizers
+# (MOD_DEFS_LINK): one that calls into davros fails here as the module's
+# DLL does on Windows (row 4-43).
 OV_GRAPH_OBJS := build/ov/ov_graph.o build/ov/ov_ir.o
-build/tests/test_ov_graph: tests/test_ov_graph.c $(LIB_OBJS) $(XTC_LIB) $(OV_GRAPH_OBJS)
+build/ov/ov_graph_defs.so: src/ov/ov_graph.c src/ov/ov_ir.c $(OV_GRAPH_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) -std=c99 -Iinclude -D_POSIX_C_SOURCE=200809L -fPIC -shared $(MOD_DEFS_LINK) -o $@ \
+	    src/ov/ov_graph.c src/ov/ov_ir.c -lm
+build/tests/test_ov_graph: tests/test_ov_graph.c $(LIB_OBJS) $(XTC_LIB) $(OV_GRAPH_OBJS) \
+                           build/ov/ov_graph_defs.so
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_DEBUG) -MF $@.d -c -o $@.o $<
 	$(CXX) $(filter-out -std=% -MMD -MP,$(CFLAGS_DEBUG)) -o $@ $@.o $(LIB_OBJS) $(OV_GRAPH_OBJS) $(LDFLAGS_XTC) $(LDFLAGS)

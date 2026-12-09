@@ -937,6 +937,18 @@ endif()
 if(DAVROS_HIP)
     add_dependencies(davros davros-hip)
 endif()
+# A backend module links nothing of davros (backend/backend.h): its link
+# fails on any symbol left undefined, as a Windows DLL's does, rather than
+# finding the binary's own at dlopen (row 4-43, the Makefile's MOD_DEFS).
+# Linux and the BSDs; not with sanitizers (their runtime is the
+# executable's). HIP is not checked (no ROCm host has built it with this).
+if(NOT WIN32 AND NOT APPLE AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+    foreach(MOD davros-vulkan davros-cuda davros-openvino)
+        if(TARGET ${MOD})
+            target_link_options(${MOD} PRIVATE "LINKER:-z,defs")
+        endif()
+    endforeach()
+endif()
 
 # tools/bench_pp (prompt and decode speed in process; the Makefile's
 # build/tools/bench_pp), with the release's flags: `cmake --build <dir>

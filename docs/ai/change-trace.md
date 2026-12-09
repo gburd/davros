@@ -4,6 +4,29 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: the Vulkan and OpenVINO modules build on Windows again (wip/w9-npu, rows 4-42, 4-43)
+
+- What (4-42): `vk_model.c` probe_step()'s sync_file wait (`poll()`) sits under `!_WIN32`, as
+  vk_model_forward()'s already did; on Windows the fence is never exported.
+- What (4-43): gguf_block_size(), gguf_block_elems() and gguf_row_bytes() moved from
+  `gguf_reader.c` into `core/gguf_reader.h` as static inline functions, so the OpenVINO module
+  (`ov_graph.c` row_bytes()) uses the binary's own tables without linking the binary. The
+  Makefile links `davros-vulkan.so` and `davros-cuda.so` with `-z defs` (MOD_DEFS: not with
+  sanitizers, not on macOS), and links `ov_graph.c` + `ov_ir.c` alone with `-z defs`
+  (`build/ov/ov_graph_defs.so`) before test_ov_graph; CMake adds `-z defs` to the three module
+  targets outside Debug on Linux and the BSDs.
+- Why: master 6f94e549 failed to build on wini with either module (MSVC C2079 on `pollfd`, from
+  8e7be6a65; LNK2019 `gguf_row_bytes` in `davros-openvino.dll`, from bea7591e8). Linux hid the
+  second: dlopen resolved the call from the binary's exported symbols. The tables went into the
+  header rather than a DvHost op: they are two switches and a division, a DvHost op needs an ABI
+  bump, and one copy cannot drift. A module-local table (the first fix) was a second copy.
+- Verified: arnold gcc 16 and clang 22, `make release VULKAN=1` 0 warnings with `-z defs` on the
+  module link; test_ov_graph 34/34; planted: master's `ov_graph.c` fails `ov_graph_defs.so`
+  (undefined `gguf_row_bytes`), a `tn_get_free_ram()` call planted in `vk_backend.c` fails
+  `davros-vulkan.so`; restored, both link. The Vulkan module has no undefined symbol but libc's
+  and libvulkan's (nm -uD). The CUDA module was not linked (no CUDA host in this step); by source
+  it calls davros only through `g_host->`. wini MSVC and clang-cl: in the READY line.
+
 ### 2026-12-09: the disk store's drop counters have one slot per cause (wip/w9-xtc28, row 3-97)
 
 - What: `KvStore.drops` was `atomic_llong drops[4]` for the five `KV_DROP_*` causes, so a put
