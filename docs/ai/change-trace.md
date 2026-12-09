@@ -4,6 +4,28 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: legacy DeepSeek files with a query LoRA split attn_kv_b at load (row 5-171)
+
+- What: `moe_config_from_gguf` sets `mla_absorbed` for the split layout (`key_length_mla`) and for
+  a legacy file (unsplit `attn_kv_b`, no `_mla` keys) with a query LoRA (`attn_q_a`); the legacy
+  query-LoRA refusal in `gguf_arch_check` is gone. `load_mla_split_layer` builds such a file's
+  `attn_k_b`/`attn_v_b` stacks from `attn_kv_b` (`mla_split_kv_b`, after llama.cpp's
+  conversion/deepseek.py): head h's nope key rows transposed into a k_b stack (F16 from a
+  quantized file's values; F32/F16/BF16 files element by element), its v value rows copied in the
+  file's type. The pages of `attn_kv_b` are released once split.
+- Why: unsloth's DeepSeek-V3-0324 (and other V3/R1 files converted before the split) were refused.
+- Gate: a legacy file without a query LoRA (DeepSeek-V2-Lite) keeps the fused MLA. An ungated
+  build ran V2-Lite Q4_K_M absorbed on a c7i (8 threads): decode +22% at 128 positions and 2.8x
+  at 4096, KV 62208 B a position against 470016, but a 4096-token prompt 36% slower (38.4 against
+  60 tok/s); row 5-190 (decompressed prefill, absorbed decode) lifts the gate.
+- Why F16 for a quantized k_b: a Q8_0 copy re-rounds values the file already rounded and flipped
+  near-tied greedy picks the converted file and the file's values agree on (V2-Lite, ungated).
+- Affected: gguf_loader.c, tests/test_gguf_loader_checks.c (test_deepseek2_legacy_kv_b_split,
+  test_deepseek2_legacy_kv_b_split_q8_0, the V2-Lite header stays fused).
+- Checked: arnold gcc 483/483; master's loader and four planted split bugs each fail; V2-Lite
+  greedy text equals master's on 3 prompts; dsv3-tiny-f32 rewritten legacy (to_legacy.py)
+  refused on master, the split file's 16 greedy ids on the branch.
+
 ### 2026-12-09: CUDA Q, K and V decode GEMVs in one launch (wip/w9-gemv2, row 5-188)
 
 - What: `gemv_kq8_kernel`'s body moves into `gemv_kq8_body` (forceinline), which
@@ -50,7 +72,6 @@
 - Open: at 20 rows the integer GEMV's two passes still beat `cu_kq_gemm` on a T4 (7B Q4_K_M
   89.8 against 99.8 ms, one round); moving past CU_GEMV_MAX_ROWS is a row of its own.
 - Affected: src/cuda/cu_kernels.cu, src/cuda/cu_model.c, tests/test_cu_model.c (part 9c).
-
 ### 2026-12-09: a demote the cache overruns is finished at eviction (wip/w9-demote, row 3-87)
 
 - What: the block cache's eviction callback (kv_pool_on_evict, called before the block is reused,
@@ -94,7 +115,6 @@
   Q8_0's did, after a separate A/B.
 - Affected: src/cuda/cu_kernels.cu, src/cuda/cu_model.c, include/cuda/cu_kernels.h,
   tests/test_cu_ops.c (part 5).
-
 ### 2026-12-09: the load-or-compute line leaves out the first prompt step (wip/w9-small, row 3-86)
 
 - What: `prompt_cost_note` (batch_core.c) puts a prompt step on the steps' line

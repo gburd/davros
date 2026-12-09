@@ -13,6 +13,7 @@
 #include "math/matmul_q4k_x8.h"
 #include "math/q8_0_r16.h"
 #include "backend/q8_0_r16.h"
+#include "backend/to_q8_0.h"
 #include "core/gguf_i2s.h"
 #include "memory/aligned_alloc.h"
 #include "memory/mapped_file.h"
@@ -738,15 +739,12 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
     }
     /* DeepSeek: the split layout of current conversions (key_length_mla,
      * attn_k_b / attn_v_b, optional query LoRA) runs the absorbed MLA; the
-     * legacy layout (unsplit attn_kv_b) only without a query LoRA. */
+     * legacy layout (unsplit attn_kv_b) the fused MLA, or with a query LoRA
+     * the absorbed one on its attn_kv_b split at load. */
     if (strcmp(arch, "deepseek2") == 0) {
         const int split = gguf_meta_find(hdr, "deepseek2.attention.key_length_mla") != NULL;
         if (!split && gguf_find_tensor(hdr, "blk.0.attn_k_b.weight"))
             return arch_refuse(arch, "attn_k_b/attn_v_b without attention.key_length_mla metadata");
-        if (!split && gguf_find_tensor(hdr, "blk.0.attn_q_a.weight"))
-            return arch_refuse(arch, "query LoRA projections (attn_q_a/attn_q_b) in the legacy "
-                                     "attn_kv_b layout are not supported; convert the model "
-                                     "again with a current llama.cpp");
         if (gguf_meta_find(hdr, "deepseek2.attention.temperature_scale"))
             return arch_refuse(arch, "attention temperature tuning (attention.temperature_scale) "
                                      "is not implemented");
@@ -2237,21 +2235,27 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
     /* qk_nope = total_key_length - rope_dim. In the split layout
      * key_length / value_length are the absorbed widths (latent + rope,
      * latent) and the per-head ones carry the _mla suffix (llama.cpp
-     * llama_hparams::is_mla). */
-    mc->mla_absorbed        = gguf_meta_find(hdr, MK("attention.key_length_mla")) != NULL;
+     * llama_hparams::is_mla); a legacy file's key_length / value_length are
+     * the per-head ones. The split layout runs absorbed, and so does a
+     * legacy file with a query LoRA (load_mla_split_layer splits its
+     * attn_kv_b): the fused path has no query LoRA. A legacy file without
+     * one keeps the fused path, whose prompt steps are faster at long
+     * contexts (5-171: V2-Lite pp4096 60 tok/s fused, 38 absorbed). */
+    const int split = gguf_meta_find(hdr, MK("attention.key_length_mla")) != NULL;
+    const int q_lora = gguf_find_tensor(hdr, "blk.0.attn_q_a.weight") != NULL;
+    mc->mla_absorbed        = split || q_lora;
     int key_length          = (int)gguf_meta_u32(hdr, MK("attention.key_length"),       192);
-    if (mc->mla_absorbed) {
+    if (split) {
         key_length       = (int)gguf_meta_u32(hdr, MK("attention.key_length_mla"), 0);
         mc->v_head_dim   = (int)gguf_meta_u32(hdr, MK("attention.value_length_mla"), 0);
-        /* A query LoRA when the file has one (the Lite models carry no
-         * rank key and an attn_q). */
-        if (gguf_find_tensor(hdr, "blk.0.attn_q_a.weight")) {
-            mc->q_lora_rank = (int)gguf_meta_u32(hdr, MK("attention.q_lora_rank"), 0);
-            if (mc->q_lora_rank <= 0) {
-                fprintf(stderr,
-                        "[gguf_loader] deepseek2: attn_q_a without attention.q_lora_rank\n");
-                return TN_ERR_INVALID_CONFIG;
-            }
+    }
+    /* The query LoRA's width (the Lite models carry no rank key and an
+     * attn_q). */
+    if (q_lora) {
+        mc->q_lora_rank = (int)gguf_meta_u32(hdr, MK("attention.q_lora_rank"), 0);
+        if (mc->q_lora_rank <= 0) {
+            fprintf(stderr, "[gguf_loader] deepseek2: attn_q_a without attention.q_lora_rank\n");
+            return TN_ERR_INVALID_CONFIG;
         }
     }
     mc->qk_nope_head_dim    = key_length - mc->qk_rope_head_dim;
@@ -2766,6 +2770,89 @@ static TernaryError mla_head_stack(const GGUFHeader *hdr, GGUFWeightStore *store
     return e;
 }
 
+/* A legacy file's attn_kv_b [lora, heads x (nope + v)], the layout before
+ * llama.cpp's converter split it (conversion/deepseek.py: kv_b viewed as
+ * [heads, nope + v, lora], split along dim 1, the key part transposed):
+ * head h's rows are its nope key rows, then its v value rows. Builds the
+ * split layout's stacks from it, as the converter would have written them.
+ * v_b [lora, v, heads] is the value rows' bytes in the file's type (a row of
+ * lora weights is whole blocks). k_b [nope, lora, heads] is the key rows
+ * transposed: element by element for an F32, F16 or BF16 file (its values
+ * exactly), else from their values as F16. F16 rounds them about 100 times
+ * finer than a Q8_0 copy would, and its kernel keeps the query in F32: on
+ * V2-Lite Q4_K_M a Q8_0 k_b flipped near-tied greedy picks the converted
+ * file and the file's own values agree on. It costs nope x lora x heads x 2
+ * bytes a layer (V2-Lite 57 MB in all). The file's pages are released after;
+ * both copies stay in the store. */
+static TernaryError mla_split_kv_b(const GGUFTensor *t, GGUFWeightStore *store, int heads,
+                                   const MoEConfig *mc, TransformerWeights *w, int l) {
+    const int lora = mc->kv_lora_rank, nope = mc->qk_nope_head_dim, v = mc->v_head_dim;
+    if (!tensor_shape_ok(t, (uint64_t)lora, (uint64_t)heads * (uint64_t)(nope + v)))
+        return TN_ERR_INVALID_WEIGHTS;
+    const size_t rb = gguf_row_bytes(t->type, (size_t)lora);
+    const size_t es = t->type == GGUF_TYPE_F32 ? 4
+                    : t->type == GGUF_TYPE_F16 || t->type == GGUF_TYPE_BF16 ? 2 : 0;
+    if (rb == 0) {
+        fprintf(stderr, "[gguf_loader] '%s' (%s) cannot be split per head\n", t->name,
+                gguf_type_name(t->type));
+        return TN_ERR_UNSUPPORTED;
+    }
+    const size_t kb_row = (size_t)nope * (es ? es : 2);
+    const size_t kb_head = (size_t)lora * kb_row;
+    uint8_t *k_b = (uint8_t *)malloc((size_t)heads * kb_head);
+    uint8_t *v_b = (uint8_t *)malloc((size_t)heads * v * rb);
+    float *rows = es ? NULL : (float *)malloc((size_t)nope * lora * sizeof(float));
+    float *col = es ? NULL : (float *)malloc((size_t)nope * sizeof(float));
+    int ok = k_b && v_b && (es || (rows && col));
+
+    /* Head by head: each latent index r gives a k_b row of the nope key
+     * rows' r-th weights; the value rows' bytes as they are. */
+    for (int h = 0; ok && h < heads; h++) {
+        const uint8_t *head = (const uint8_t *)t->data + (size_t)h * (size_t)(nope + v) * rb;
+        uint8_t *kh = k_b + (size_t)h * kb_head;
+        if (!es) ok = gguf_dequant(rows, head, (int)t->type, (size_t)nope * lora) == 0;
+        for (int r = 0; ok && r < lora; r++) {
+            uint8_t *dst = kh + (size_t)r * kb_row;
+            for (int d = 0; es && d < nope; d++)
+                memcpy(dst + (size_t)d * es, head + (size_t)d * rb + (size_t)r * es, es);
+            for (int d = 0; !es && d < nope; d++) col[d] = rows[(size_t)d * lora + r];
+            for (int d = 0; !es && d < nope; d++) {
+                const uint16_t hv = dv_float_to_half(col[d]);
+                memcpy(dst + (size_t)d * 2, &hv, 2);
+            }
+        }
+        memcpy(v_b + (size_t)h * v * rb, head + (size_t)nope * rb, (size_t)v * rb);
+    }
+    free(rows);
+    free(col);
+    if (!ok || store_add(store, k_b) != 0) {
+        free(k_b);
+        free(v_b);
+        return TN_ERR_OOM;
+    }
+    if (store_add(store, v_b) != 0) { free(v_b); return TN_ERR_OOM; }
+
+    /* Both stacks in their type where a dense kernel steps through the
+     * rows, else decoded to F32 (tensor_typed on the copies). */
+    GGUFTensor kt = *t, vt = *t;
+    kt.type = es ? t->type : GGUF_TYPE_F16;
+    kt.data = k_b;
+    kt.size_bytes = (size_t)heads * kb_head;
+    kt.dims[0] = (uint64_t)nope;
+    kt.dims[1] = (uint64_t)heads * (uint64_t)lora;
+    kt.owned = 1;
+    vt.data = v_b;
+    vt.size_bytes = (size_t)heads * v * rb;
+    vt.dims[1] = (uint64_t)heads * (uint64_t)v;
+    vt.owned = 1;
+    TernaryError e = tensor_typed(&kt, heads * lora, nope, store, &w->mla_wk_b[l],
+                                  &w->mla_wk_b_type[l]);
+    if (e == TN_OK)
+        e = tensor_typed(&vt, heads * v, lora, store, &w->mla_wv_b[l], &w->mla_wv_b_type[l]);
+    if (e == TN_OK) release_converted(t);
+    return e;
+}
+
 static TernaryError load_mla_split_layer(TransformerWeights *w, const GGUFHeader *hdr,
                                          GGUFWeightStore *store, const Config *cfg,
                                          const MoEConfig *mc, int l) {
@@ -2790,10 +2877,13 @@ static TernaryError load_mla_split_layer(TransformerWeights *w, const GGUFHeader
     if (e != TN_OK) return e;
     e = load_proj_typed(hdr, store, MLA_NAME("attn_kv_a_mqa.weight"), lora + rope, dim,
                         &w->mla_wkv_a[l], &w->mla_wkv_a_type[l]);
-    if (e == TN_OK)
+    const GGUFTensor *kv_b = gguf_find_tensor(hdr, MLA_NAME("attn_k_b.weight"))
+                                 ? NULL : gguf_find_tensor(hdr, MLA_NAME("attn_kv_b.weight"));
+    if (e == TN_OK && kv_b) e = mla_split_kv_b(kv_b, store, heads, mc, w, l);
+    if (e == TN_OK && !kv_b)
         e = mla_head_stack(hdr, store, MLA_NAME("attn_k_b.weight"), (uint64_t)nope,
                            (uint64_t)lora, (uint64_t)heads, &w->mla_wk_b[l], &w->mla_wk_b_type[l]);
-    if (e == TN_OK)
+    if (e == TN_OK && !kv_b)
         e = mla_head_stack(hdr, store, MLA_NAME("attn_v_b.weight"), (uint64_t)lora, (uint64_t)v,
                            (uint64_t)heads, &w->mla_wv_b[l], &w->mla_wv_b_type[l]);
     if (e == TN_OK)

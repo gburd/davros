@@ -617,21 +617,14 @@ static void test_mixtral_unsupported_refused(void) {
     unload(&L, h);
 }
 
-/* Split tensors or a query LoRA without the key_length_mla metadata of the
- * split layout are refused (the absorbed path needs its widths). */
+/* Split tensors without the key_length_mla metadata of the split layout
+ * are refused (the absorbed path needs its widths). */
 static void test_deepseek2_split_layout_refused(void) {
     GGUFHeader *h = build_llama("deepseek2", 0);
     tensor_f32(h, "blk.0.attn_k_b.weight", D, 0);
     Config cfg;
     TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED,
                 "deepseek2 attn_k_b without key_length_mla refused");
-    free_bufs();
-    free(h);
-
-    h = build_llama("deepseek2", 0);
-    tensor_f32(h, "blk.0.attn_q_a.weight", D, 0);
-    TEST_ASSERT(config_from_gguf(&cfg, h) == TN_ERR_UNSUPPORTED,
-                "deepseek2 attn_q_a in the legacy layout refused");
     free_bufs();
     free(h);
 }
@@ -700,6 +693,9 @@ static void test_deepseek2_legacy_accepted(void) {
     TEST_ASSERT(moe_config_from_gguf(&mc, h) == TN_OK && mc.has_mla && mc.is_moe &&
                 mc.qk_nope_head_dim == 128 && mc.num_experts == 64,
                 "V2-Lite header reads as MLA + MoE");
+    /* No query LoRA: the fused MLA, whose long prompt steps are faster
+     * (5-171); the absorbed one runs the split layout and query LoRAs. */
+    TEST_ASSERT(!mc.mla_absorbed && mc.q_lora_rank == 0, "V2-Lite keeps the fused MLA");
     free(h);
 }
 
@@ -1525,6 +1521,153 @@ static void test_deepseek3_split_mla_matches_reference(void) {
     threadpool_destroy(tp);
     run_state_free_model(&s, &L.cfg, &L.mc);
     run_state_free_model(&sm, &L.cfg, &L.mc);
+    unload(&L, h);
+}
+
+/* The legacy layout of build_ds3_split()'s weights: k_b and v_b fused into
+ * one attn_kv_b [lora, heads x (nope + v)] per layer as files written before
+ * llama.cpp's converter split it (conversion/deepseek.py views kv_b as
+ * [heads, nope + v, lora] and takes k_b^T, v_b from dim 1), no _mla keys,
+ * key_length / value_length the per-head widths. type: F32, or BF16 (the
+ * values made exact in BF16 in both headers first). */
+static GGUFHeader *ds3_to_legacy(GGUFHeader *s, int type) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    memcpy(h, s, sizeof(*h));
+    h->n_tensors = 0;
+    for (uint64_t i = 0; i < s->n_tensors; i++)
+        if (!strstr(s->tensors[i].name, "attn_k_b") && !strstr(s->tensors[i].name, "attn_v_b"))
+            h->tensors[h->n_tensors++] = s->tensors[i];
+    h->n_meta = 0;
+    for (uint64_t i = 0; i < s->n_meta; i++)
+        if (!strstr(s->meta[i].key, "_mla")) h->meta[h->n_meta++] = s->meta[i];
+    set_meta(h, "attention.key_length", MNO + MRO);
+    set_meta(h, "attention.value_length", MVD);
+    for (int l = 0; l < MDS3_LAYERS; l++) {
+        char n[64];
+        snprintf(n, sizeof(n), "blk.%d.attn_kv_b.weight", l);
+        tensor_f32(h, n, MLR, MH * (MNO + MVD));
+        float *kv = (float *)find_mut(h, n)->data;
+        snprintf(n, sizeof(n), "blk.%d.attn_k_b.weight", l);
+        float *k_b = (float *)find_mut(s, n)->data;
+        snprintf(n, sizeof(n), "blk.%d.attn_v_b.weight", l);
+        float *v_b = (float *)find_mut(s, n)->data;
+        for (int hh = 0; hh < MH; hh++) {
+            float *head = kv + (size_t)hh * (MNO + MVD) * MLR;
+            for (int d = 0; d < MNO; d++)
+                for (int r = 0; r < MLR; r++)
+                    head[d * MLR + r] = k_b[((size_t)hh * MLR + r) * MNO + d];
+            memcpy(head + MNO * MLR, v_b + (size_t)hh * MVD * MLR, sizeof(float) * MVD * MLR);
+        }
+        snprintf(n, sizeof(n), "blk.%d.attn_kv_b.weight", l);
+        if (type != GGUF_TYPE_BF16) continue;
+        for (int i = 0; i < MH * (MNO + MVD) * MLR; i++) kv[i] = bf16_round(kv[i]);
+        to_bf16_exact(h, n);
+        /* The split header's k_b and v_b take the values the legacy file holds. */
+        for (int hh = 0; hh < MH; hh++) {
+            float *head = kv + (size_t)hh * (MNO + MVD) * MLR;
+            for (int d = 0; d < MNO; d++)
+                for (int r = 0; r < MLR; r++)
+                    k_b[((size_t)hh * MLR + r) * MNO + d] = head[d * MLR + r];
+            memcpy(v_b + (size_t)hh * MVD * MLR, head + MNO * MLR, sizeof(float) * MVD * MLR);
+        }
+    }
+    return h;
+}
+
+/* A legacy attn_kv_b (with a query LoRA, as unsloth's DeepSeek-V3-0324
+ * files) loads absorbed, split per head at load as llama.cpp's converter
+ * splits it: F32 and BF16 give the split layout's logits on the same values,
+ * with k_b and v_b in the file's type. A head's key and value rows swapped,
+ * or k_b not transposed, change the logits. */
+static void test_deepseek2_legacy_kv_b_split(void) {
+    static const int types[2] = { GGUF_TYPE_F32, GGUF_TYPE_BF16 };
+    static const int wtypes[2] = { WEIGHT_TYPE_F32, WEIGHT_TYPE_BF16 };
+    for (int ti = 0; ti < 2; ti++) {
+        GGUFHeader *s = build_ds3_split();
+        GGUFHeader *h = ds3_to_legacy(s, types[ti]);
+        float ref[MV], maxr = 0.0f, d = INFINITY;
+        ref_ds3_forward(s, 3, ref);
+        for (int v = 0; v < MV; v++) if (fabsf(ref[v]) > maxr) maxr = fabsf(ref[v]);
+        Loaded L;
+        const int loaded = load(h, &L) == TN_OK;
+        TEST_ASSERT(loaded && L.mc.mla_absorbed && L.mc.q_lora_rank == MQL &&
+                        L.mc.qk_nope_head_dim == MNO && L.mc.v_head_dim == MVD &&
+                        L.w.mla_wk_b_type[1] == wtypes[ti] && L.w.mla_wv_b_type[1] == wtypes[ti],
+                    "legacy attn_kv_b with a query LoRA loads absorbed, k_b/v_b in its type");
+        TEST_ASSERT(weights_gguf_last_unused_count() == 0, "every legacy-layout tensor is used");
+        RunState st;
+        if (loaded && run_state_alloc_model(&st, &L.cfg, &L.mc, 8) == TN_OK) {
+            sw_init(&st.sw, 8, 0);
+            float *lg = NULL;
+            for (int pos = 0; pos < 3; pos++)
+                lg = transformer_forward(pos + 1, pos, &L.cfg, &L.w, &st, &L.mc, NULL);
+            d = 0.0f;
+            for (int v = 0; lg && v < MV; v++)
+                if (!(fabsf(lg[v] - ref[v]) <= d)) d = fabsf(lg[v] - ref[v]);
+            run_state_free_model(&st, &L.cfg, &L.mc);
+        }
+        printf("  legacy kv_b split (%s) vs split reference: %.3g of %.3g\n",
+               gguf_type_name((GGUFType)types[ti]), (double)d, (double)maxr);
+        TEST_ASSERT(maxr > 0.0f && d < 1e-4f * maxr + 1e-6f,
+                    "the split legacy attn_kv_b gives the split layout's logits");
+        unload(&L, h);
+        free(s);
+    }
+}
+
+static void to_q8_0(GGUFHeader *h, const char *name);
+
+/* A quantized legacy attn_kv_b with a query LoRA (Q8_0 here; unsloth's
+ * DeepSeek-V3-0324 files hold Q4_K and others): v_b is the file's value
+ * rows, byte for byte, head by head; k_b is llama.cpp's k_b =
+ * kv_b.view(heads, nope + v, lora)[:, :nope, :]^T as F16, the file's values
+ * to F16 rounding. build_ds2_shexp's attn_q becomes a LoRA of width 64. */
+static void test_deepseek2_legacy_kv_b_split_q8_0(void) {
+    enum { LR = 64, NO = 96, VD = 128, NH = 2, QL = 64 };
+    float *wg, *wu, *wd;
+    GGUFHeader *h = build_ds2_shexp(&wg, &wu, &wd);
+    GGUFTensor *qt = find_mut(h, "blk.0.attn_q.weight");
+    snprintf(qt->name, sizeof(qt->name), "%s", "blk.0.attn_q_b.weight");
+    qt->dims[0] = QL;   /* [QL, 2 x 128]: the tensor's first values */
+    qt->size_bytes = (size_t)QL * 2 * 128 * sizeof(float);
+    tensor_f32(h, "blk.0.attn_q_a.weight", 256, QL);
+    tensor_f32(h, "blk.0.attn_q_a_norm.weight", QL, 0);
+    meta_arch_u32(h, "attention.q_lora_rank", QL);
+    const float *kv = (const float *)find_mut(h, "blk.0.attn_kv_b.weight")->data;
+    to_q8_0(h, "blk.0.attn_kv_b.weight");   /* kv now holds the values the Q8_0 rows decode to */
+    /* The loader drops the tensor's pages once split (release_converted):
+     * compare with a copy. */
+    const GGUFTensor *kt = find_mut(h, "blk.0.attn_kv_b.weight");
+    uint8_t *q = (uint8_t *)malloc(kt->size_bytes);
+    g_bufs[g_nbufs++] = q;
+    memcpy(q, kt->data, kt->size_bytes);
+    Loaded L;
+    const int loaded = load(h, &L) == TN_OK;
+    const int split = loaded && L.mc.mla_absorbed && L.w.mla_wk_b_type[0] == WEIGHT_TYPE_F16 &&
+                      L.w.mla_wv_b_type[0] == WEIGHT_TYPE_Q8_0;
+    TEST_ASSERT(split, "a Q8_0 legacy attn_kv_b splits into an F16 k_b and a Q8_0 v_b");
+    if (!split) { unload(&L, h); return; }
+    const size_t rb = LR / 32 * 34;
+    int v_same = 1;
+    for (int hh = 0; hh < NH; hh++)
+        v_same &= memcmp((const uint8_t *)L.w.mla_wv_b[0] + (size_t)hh * VD * rb,
+                         q + ((size_t)hh * (NO + VD) + NO) * rb, (size_t)VD * rb) == 0;
+    TEST_ASSERT(v_same, "v_b holds the file's value rows of each head");
+    float row[NO], worst = 0.0f, scale = 0.0f;
+    for (int hh = 0; hh < NH; hh++)
+        for (int r = 0; r < LR; r++) {
+            gguf_dequant(row, (const uint16_t *)L.w.mla_wk_b[0] + ((size_t)hh * LR + r) * NO,
+                         GGUF_TYPE_F16, NO);
+            for (int d = 0; d < NO; d++) {
+                const float want = kv[((size_t)hh * (NO + VD) + d) * LR + r];
+                if (!(fabsf(row[d] - want) <= worst)) worst = fabsf(row[d] - want);
+                if (fabsf(want) > scale) scale = fabsf(want);
+            }
+        }
+    printf("  F16 k_b vs the transposed key rows: max |diff| %.3g of %.3g\n", (double)worst,
+           (double)scale);
+    TEST_ASSERT(scale > 0.0f && worst <= scale / 1024.0f,
+                "k_b is the transposed key rows of each head, within F16 rounding");
     unload(&L, h);
 }
 
@@ -7984,6 +8127,8 @@ int main(void) {
     RUN_TEST(test_deepseek2_widened_shared_expert);
     RUN_TEST(test_deepseek2_bf16_attention_kept);
     RUN_TEST(test_deepseek3_split_mla_matches_reference);
+    RUN_TEST(test_deepseek2_legacy_kv_b_split);
+    RUN_TEST(test_deepseek2_legacy_kv_b_split_q8_0);
     RUN_TEST(test_llama4_matches_reference);
     RUN_TEST(test_llama4_q4_experts);
     RUN_TEST(test_llama4_refused_layer_fails_the_step);
