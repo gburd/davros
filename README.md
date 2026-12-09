@@ -113,6 +113,8 @@ Tested end to end:
 | NVIDIA Nemotron-3.5-Bolt-74B-A9B-24GB (Nemotron-H: Mamba-2, attention and latent MoE) | NVIDIA's GGUF (NVFP4, IQ2_XXS, Q8_0); CPU, one request at a time |
 
 A model split over several files by llama.cpp's gguf-split loads from its first file (`-00001-of-N`).
+`--expert-stream` reads its experts from the split that holds each. DeepSeek-V3/R1 files in
+llama.cpp's older layout (an unsplit `attn_kv_b` with a query LoRA) load too.
 Other models with these architectures load the same way; Qwen3-30B-A3B (Qwen3-MoE) was checked
 against master's greedy text and with 4 concurrent requests, nothing more. The official BitNet GGUF ships a broken chat
 template; davros replaces it at load with the model card's.

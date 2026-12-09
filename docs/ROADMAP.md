@@ -176,7 +176,6 @@ it. "Not planned" is a decision, not a gap in this list.
 | NPUs (Intel OpenVINO, AMD XDNA, Apple ANE) | 5.7 |
 | Several GPUs per model (layers over devices, tensor parallel); multi-host tensor parallel | 5.6 |
 | macOS on x86-64 and the M4 serving gap (arm64 builds and passes, 2026-11-27) | Stage 4 items 1, 5 |
-| An AVX-512 run of the released binary's AVX-512 kernel copy (x86 without AVX2 done 2026-11-26: the release binary carries baseline, AVX2 and AVX-512 copies and a start-up CPU check) | Stage 4 item 1 |
 | DeepSeek-V3.2/V4, GLM-4.5/4.6 and 5.x, Qwen3-Next, Qwen3.5-MoE | 5.9 (the cannot-run table above names each block) |
 | Zamba2, RWKV, LFM2 | 5.9 (B17, B18) |
 | Vision on `mmproj`; Whisper and audio | 5.16, 3.24 |
@@ -1215,8 +1214,8 @@ and a placement planner decides which device runs which layers and which rows.
    (its default repack is OOM-killed below the model's size); with libxtc v2026.12.03 the reads
    are direct, and 2/4/8/12 GiB caches decode at 7.1/10.1/17.7/17.1 tok/s against
    5.4/7.8/15.5/16.9 buffered (+33/+30/+14/+1%, 2026-12-04). Qwen3-235B-A22B Q2_K (85.7 GB on 62 GB RAM): 1.8 tok/s with
-   a 16 GiB cache and read-ahead, against 0.7-1.6 mapped and 0.4-0.5 for llama.cpp. CPU only,
-   one GGUF file: `--device` (and so `--isolate-engine`), `--fit`, `--imatrix-collect`,
+   a 16 GiB cache and read-ahead, against 0.7-1.6 mapped and 0.4-0.5 for llama.cpp. CPU only;
+   a split GGUF streams from each shard (2026-12-09, row 5-175). `--device` (and so `--isolate-engine`), `--fit`, `--imatrix-collect`,
    `--remote-layers`, `--rpc-worker`, Hugging Face directories, Nemotron-H, a dense model and
    `DAVROS_MOE_FUSED=0` are refused at start.
    Open: a VRAM cache beside
