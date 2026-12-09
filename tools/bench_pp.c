@@ -20,7 +20,9 @@
  * second; each sequence first prefills the same prompt.
  *
  * Usage: build/tools/bench_pp <model.gguf> [--pp N] [--tg M] [--reps R]
- *        [--threads T] [--chunk C] [--batch B] [--all-logits 1]
+ *        [--threads T] [--chunk C] [--batch B] [--all-logits 1] [--kv-type T]
+ * --kv-type f32 | i8 | i4 picks the KV cache's storage, as davros's
+ * --kv-type does (default f32).
  * --all-logits 1 computes every prompt row's logits and prints a hash of
  * them all per round ("all logits", folded row by row, so equal floats give
  * one hash whatever --chunk), to compare builds or chunk sizes bit for bit
@@ -29,6 +31,8 @@
  */
 #include "cli/model_load.h"
 #include "core/step_timing.h"
+#include "kv_cache/kv_quant_ops.h"
+#include "kv_cache/kv_strategy.h"
 #include "math/simd_dispatch.h"
 #include "runtime/xtc_rt.h"
 #include "speculative/spec_scratch.h"
@@ -154,10 +158,11 @@ static void report(const char *what, int n, double *t, int reps) {
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <model.gguf> [--pp N] [--tg M] [--reps R] [--threads T]"
-                        " [--chunk C] [--batch B] [--all-logits 1]\n", argv[0]);
+                        " [--chunk C] [--batch B] [--all-logits 1] [--kv-type T]\n", argv[0]);
         return 2;
     }
     int n_pp = 512, n_tg = 64, reps = 5, threads = 4, chunk = 128, batch = 1, all_logits = 0;
+    int kv_type = 0;
     for (int i = 2; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--pp")) n_pp = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--tg")) n_tg = atoi(argv[i + 1]);
@@ -166,10 +171,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--chunk")) chunk = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--batch")) batch = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--all-logits")) all_logits = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--kv-type")) kv_type = kv_type_parse(argv[i + 1]);
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
     if (n_pp < 2 || n_tg < 0 || reps < 1 || reps > 64 || threads < 1 || chunk < 1 ||
-        batch < 1 || batch > 64) {
+        batch < 1 || batch > 64 || kv_type < 0) {
         fprintf(stderr, "bad option value\n");
         return 2;
     }
@@ -178,6 +184,8 @@ int main(int argc, char **argv) {
 #endif
     printf("SIMD: %s\n", tn_simd_init());
     if (davros_rt_init() != 0) return 1;
+    KVStrategyOptions kv_opt = { 0, 0.0f, kv_type, NULL };
+    kv_strategy_set_options(&kv_opt);
     ThreadPool *tp = threadpool_create(threads);
     LoadedModel m;
     memset(&m, 0, sizeof(m));
