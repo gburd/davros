@@ -4,6 +4,14 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: MSVC builds placement.c without C4723 (wip/w9-win, row 4-25)
+
+- What: placement_pick_fit and placement_mix_tps take a device's rows per second from rate_at()
+  (rows over the line's cost) instead of dividing by cost_at(), whose 0.0 arm for no layers MSVC
+  read as a possible divisor after inlining (C4723 twice at the cost_at line, on every MSVC
+  build since the planner came in). Every caller passes rows >= 1, so the value is the same.
+- Why: the zero-warning rule holds on MSVC too (w8-plat8 found it on wini).
+- Affected: src/engine/placement.c.
 ### 2026-12-09: the Windows test tree builds and passes ctest (wip/w9-win, rows 4-39 and its test fixes)
 
 - What: the CMake test build works with MSVC and clang-cl on Windows (it failed with both on

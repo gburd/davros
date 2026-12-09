@@ -24,6 +24,12 @@ static double cost_at(PlacementCost c, int layers) {
     return layers <= 0 ? 0.0 : c.fixed + c.per_layer * (double)layers;
 }
 
+/* Rows per second at rows >= 1 rows. Not rows / cost_at(): MSVC sees
+ * cost_at's 0.0 arm as a divisor and warns C4723 (row 4-25). */
+static double rate_at(PlacementCost c, int rows) {
+    return (double)rows / (c.fixed + c.per_layer * (double)rows);
+}
+
 /* A split's seconds for a step of rows rows as it runs, with g of pl's n
  * layers on the GPU: its parts one after the other at rows (pl's lines),
  * or the two-group pipeline's round, 2 x max of the parts at half the
@@ -110,8 +116,8 @@ int placement_pick_data(double gpu_tps, double both_tps, double margin) {
 int placement_pick_fit(const PlacementFit *f, double margin, double tps[3], int *cpu_rows) {
     double t[3] = { 0, 0, 0 };
     int m = 0, n = f->slots > 0 ? f->slots : 1;
-    t[PLACEMENT_GPU] = (double)n / cost_at(f->gpu, n);
-    t[PLACEMENT_CPU] = (double)n / cost_at(f->cpu, n);
+    t[PLACEMENT_GPU] = rate_at(f->gpu, n);
+    t[PLACEMENT_CPU] = rate_at(f->cpu, n);
     if (n > 1) {
         PlacementCost g = { f->gpu.per_layer * f->drag_gpu, f->gpu.fixed * f->drag_gpu };
         PlacementCost c = { f->cpu.per_layer * f->drag_cpu, f->cpu.fixed * f->drag_cpu };
@@ -307,8 +313,8 @@ double placement_mix_tps(int slots, PlacementCost gpu, PlacementCost cpu, int *c
     double best = 0;
     int best_m = 0;
     for (int m = 1; m <= slots; m++) {
-        double tps = (double)m / cost_at(cpu, m);
-        if (slots - m > 0) tps += (double)(slots - m) / cost_at(gpu, slots - m);
+        double tps = rate_at(cpu, m);
+        if (slots - m > 0) tps += rate_at(gpu, slots - m);
         if (tps > best) {
             best = tps;
             best_m = m;
