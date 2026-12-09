@@ -523,6 +523,14 @@ int moe_stream_attach(TransformerWeights *w, const Config *cfg, const MoEConfig 
            100.0 * (double)st.n_slots * (double)max_expert / (double)routed,
            st.direct ? "direct" : "buffered", ms->prefetch ? ", next layer read ahead" : "",
            (double)resident / (1u << 30));
+#if defined(_WIN32)
+    /* libxtc report 45 (not fixed in 2.7): xtc_aio_preadn parks for good
+     * when IOCP finishes the reads inline, which a cached read does. */
+    fprintf(stderr, "[expert-stream] warning: on Windows the expert reads hang (libxtc report "
+                    "45): each layer waits up to %.0f s for them, then serves its experts from "
+                    "the mapping\n",
+            (double)EXPERT_CACHE_WAIT_NS / 1e9);
+#endif
     note_overflow(o, mc, st.n_slots);
     if (o->hotlist && hotlist_attach(ms, o->hotlist) != 0) {
         expert_cache_destroy(ms->cache);
