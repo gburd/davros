@@ -108,9 +108,11 @@ static const DvBackendOps g_ops = {
     .host_ffn_supported = past_host_ffn,
 };
 #elif FAKE_KIND == FAKE_abi12
+#if !defined(_WIN32)
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 static int g_dev, g_part;   /* one device, one part: any address will do */
 static DvDevice *a12_open(int index, char *err, size_t cap) {
     (void)index; (void)err; (void)cap;
@@ -123,6 +125,9 @@ static DvPart *a12_part_create(DvDevice *d, const Config *c, const TransformerWe
     return (DvPart *)(void *)&g_part;
 }
 static void a12_part_free(DvPart *p) { (void)p; }
+static float g_out[4] = { 1, 2, 3, 4 };
+static int g_pending;
+#if !defined(_WIN32)
 static void *a12_signal(void *arg) {
     struct timespec ts = { 0, 50 * 1000 * 1000 };
     nanosleep(&ts, NULL);
@@ -131,8 +136,6 @@ static void *a12_signal(void *arg) {
     close((int)(intptr_t)arg);
     return NULL;
 }
-static float g_out[4] = { 1, 2, 3, 4 };
-static int g_pending;
 static int a12_begin(DvPart *p, const DvStep *s, int *fence_fd) {
     (void)p; (void)s;
     int fds[2];
@@ -149,6 +152,15 @@ static int a12_begin(DvPart *p, const DvStep *s, int *fence_fd) {
     *fence_fd = fds[0];
     return 0;
 }
+#else
+/* No pipe fence on Windows: test_abi12_fd_step, the one test that steps
+ * this module, is POSIX only; the loader checks need no step. */
+static int a12_begin(DvPart *p, const DvStep *s, int *fence_fd) {
+    (void)p; (void)s;
+    *fence_fd = -1;
+    return -1;
+}
+#endif
 static float *a12_end(DvPart *p) {
     (void)p;
     int was = g_pending;
