@@ -4891,8 +4891,7 @@ static void ref_rwkv7(GGUFHeader *h, int n_pos, float *logits) {
     memset(ap, 0, sizeof(ap));
     memset(fp, 0, sizeof(fp));
     memset(S, 0, sizeof(S));
-    char n[96];
-#define RW(suffix) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tdata(h, n))
+#define RW(suffix) l4_tensor(h, l, suffix)   /* several per call: not one shared buffer */
     for (int t = 0; t < n_pos; t++) {
         r7_ln(x, tdata(h, "token_embd.weight") + (size_t)(t + 1) * RD,
               tdata(h, "token_embd_norm.weight"), tdata(h, "token_embd_norm.bias"), RD, 1e-5f);
@@ -5094,8 +5093,7 @@ static void ref_rwkv6(GGUFHeader *h, int n_pos, float *logits) {
     memset(ap, 0, sizeof(ap));
     memset(fp, 0, sizeof(fp));
     memset(S, 0, sizeof(S));
-    char n[96];
-#define RW(suffix) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tdata(h, n))
+#define RW(suffix) l4_tensor(h, l, suffix)   /* several per call: not one shared buffer */
     for (int t = 0; t < n_pos; t++) {
         r7_ln(x, tdata(h, "token_embd.weight") + (size_t)(t + 1) * RD,
               tdata(h, "token_embd_norm.weight"), tdata(h, "token_embd_norm.bias"), RD, 1e-5f);
