@@ -50,7 +50,8 @@
 #define KV_DISK_MTIME_TICK_NS 16000000LL    /* the coarsest sub-second mtime clock (Windows) */
 
 /* The fixed-size header at offset 0. hit_score and hit_s are rewritten in
- * place on a hit; meta_hash does not cover them. */
+ * place on a hit; neither hash covers them. Formats 3 and 4 end at
+ * header_hash (KV_DISK_OLD_HEADER bytes, no hash of their own). */
 typedef struct {
     char     magic[8];
     uint32_t abi;
@@ -64,10 +65,13 @@ typedef struct {
     uint64_t meta_hash;      /* tokens and chunk table */
     double   hit_score;      /* decayed hit count as of hit_s */
     int64_t  hit_s;
+    uint64_t header_hash;    /* format 5: the bytes before hit_score */
 } KvDiskHeader;
 
-/* tests/test_kv_disk.c pokes the tokens at offset 96. */
-typedef char kv_disk_header_is_96_bytes[sizeof(KvDiskHeader) == 96 ? 1 : -1];
+#define KV_DISK_OLD_HEADER offsetof(KvDiskHeader, header_hash)
+
+/* tests/test_kv_disk.c pokes the tokens at offset 104. */
+typedef char kv_disk_header_is_104_bytes[sizeof(KvDiskHeader) == 104 ? 1 : -1];
 
 typedef struct {
     char     name[32];       /* file name in the directory */
@@ -222,6 +226,14 @@ static uint64_t meta_hash(const int *tokens, int n, const uint64_t *chunks) {
     return hash_fin(h);
 }
 
+/* Format 5's header_hash: every field a scan trusts (all but the hit
+ * count, which a hit rewrites in place). The sim's corrupt reads flipped
+ * a bit of model_key, and the scan took our own file for another
+ * model's (row 3-100). */
+static uint64_t header_hash(const KvDiskHeader *h) {
+    return hash_fin(hash_bytes(HASH_SEED, h, offsetof(KvDiskHeader, hit_score)));
+}
+
 /* ── file I/O (xtc_aio: parks a proc, inline off a loop) ─────────────── */
 
 static int io_read(int fd, void *buf, size_t n, uint64_t off) {
@@ -328,10 +340,17 @@ static void drop_file(KvDisk *d, const char *name, const char *why) {
     }
 }
 
-/* The payload's offset in a file of n_tokens positions: the end of the
- * header, tokens and chunk table, aligned up. */
-static uint64_t payload_offset(int n_tokens) {
-    uint64_t meta = sizeof(KvDiskHeader) + (uint64_t)n_tokens * sizeof(int32_t) +
+/* The bytes of format abi's header: a format 3 or 4 header has no
+ * header_hash. */
+static uint32_t header_size(uint32_t abi) {
+    return abi == KV_DISK_ABI ? (uint32_t)sizeof(KvDiskHeader) : (uint32_t)KV_DISK_OLD_HEADER;
+}
+
+/* The payload's offset in a file of n_tokens positions under a header of
+ * header_bytes: the end of the header, tokens and chunk table, aligned
+ * up. */
+static uint64_t payload_offset(uint32_t header_bytes, int n_tokens) {
+    uint64_t meta = header_bytes + (uint64_t)n_tokens * sizeof(int32_t) +
                     (uint64_t)n_chunks(n_tokens) * sizeof(uint64_t);
     return (meta + KV_DISK_ALIGN - 1) / KV_DISK_ALIGN * KV_DISK_ALIGN;
 }
@@ -339,19 +358,24 @@ static uint64_t payload_offset(int n_tokens) {
 /* Checks a header against the file size. Returns 1 when the file is a
  * checkpoint at all (any model), 0 when it is not. The directory may be
  * shared, so every field is untrusted: the shape is capped and the size
- * arithmetic checked, so no crafted header can wrap it. */
+ * arithmetic checked, so no crafted header can wrap it. A format 5
+ * header must match its hash; format 4 holds a typed payload and format
+ * 3 an F32 one. */
 static int header_ok(const KvDiskHeader *h, uint64_t file_bytes) {
+    const int abi_ok = h->abi == KV_DISK_ABI ||
+                       h->abi == (h->kv_type == KV_DISK_F32 ? KV_DISK_ABI_F32 : KV_DISK_ABI_TYPED);
     if (memcmp(h->magic, KV_DISK_MAGIC, 8) != 0 || h->kv_type < KV_DISK_F32 ||
-        h->kv_type > KV_DISK_Q8 ||
-        h->abi != (h->kv_type == KV_DISK_F32 ? KV_DISK_ABI_F32 : KV_DISK_ABI) ||
-        h->header_bytes != sizeof(KvDiskHeader) || h->n_tokens < 1 ||
+        h->kv_type > KV_DISK_Q8 || !abi_ok ||
+        h->header_bytes != header_size(h->abi) || h->n_tokens < 1 ||
         h->n_layers < 1 || h->n_layers > KV_DISK_MAX_DIM || h->n_kv_heads < 1 ||
         h->n_kv_heads > KV_DISK_MAX_DIM || h->head_dim < 1 || h->head_dim > KV_DISK_MAX_DIM ||
-        (h->kv_type == KV_DISK_Q8 && h->head_dim % 32 != 0))
+        (h->kv_type == KV_DISK_Q8 && h->head_dim % 32 != 0) ||
+        (h->abi == KV_DISK_ABI && h->header_hash != header_hash(h)))
         return 0;
     KvDiskModel m = { 0, h->n_layers, h->n_kv_heads, h->head_dim, 0, h->kv_type };
     const uint64_t bpp = kv_disk_bytes_per_pos(&m);   /* at most 2^39 with the caps */
-    if (h->payload_off != payload_offset(h->n_tokens) || h->payload_off > file_bytes ||
+    if (h->payload_off != payload_offset(h->header_bytes, h->n_tokens) ||
+        h->payload_off > file_bytes ||
         (uint64_t)h->n_tokens > (file_bytes - h->payload_off) / bpp)
         return 0;
     return h->payload_off + (uint64_t)h->n_tokens * bpp == file_bytes;
@@ -398,7 +422,7 @@ static int scan_one(KvDisk *d, const char *name, KvDiskEntry *e) {
             int nc = n_chunks(h.n_tokens);
             e->tokens = (int *)malloc((size_t)h.n_tokens * sizeof(int));
             e->chunks = (uint64_t *)malloc((size_t)nc * sizeof(uint64_t));
-            uint64_t off = sizeof(h);
+            uint64_t off = h.header_bytes;
             if (!e->tokens || !e->chunks ||
                 io_read(fd, e->tokens, (size_t)h.n_tokens * sizeof(int), off) != 0 ||
                 io_read(fd, e->chunks, (size_t)nc * sizeof(uint64_t),
@@ -654,7 +678,7 @@ int kv_disk_write(const KvDiskWrite *d, const KvDiskCkpt *c, int64_t now_s) {
     KvDiskHeader h;
     memset(&h, 0, sizeof(h));
     memcpy(h.magic, KV_DISK_MAGIC, 8);
-    h.abi = d->m.kv_type == KV_DISK_F32 ? KV_DISK_ABI_F32 : KV_DISK_ABI;
+    h.abi = KV_DISK_ABI;
     h.kv_type = d->m.kv_type;
     h.header_bytes = sizeof(h);
     h.model_key = d->m.key;
@@ -664,8 +688,9 @@ int kv_disk_write(const KvDiskWrite *d, const KvDiskCkpt *c, int64_t now_s) {
     h.reason = c->reason;
     h.created_s = now_s;
     h.hit_s = now_s;
-    h.payload_off = payload_offset(c->n_tokens);
+    h.payload_off = payload_offset(sizeof(h), c->n_tokens);
     h.meta_hash = meta_hash(c->tokens, c->n_tokens, chunks);
+    h.header_hash = header_hash(&h);
 
     char tmp[1100], path[1100];
     /* The temp file's name is the one prepare chose (unique to this write,
@@ -705,7 +730,7 @@ int kv_disk_put_prepare(KvDisk *d, const KvDiskCkpt *c, int64_t now_s, KvDiskWri
         d->pend = p;
         d->cap_pend = cap;
     }
-    uint64_t bytes = payload_offset(c->n_tokens) +
+    uint64_t bytes = payload_offset(sizeof(KvDiskHeader), c->n_tokens) +
                      (uint64_t)c->n_tokens * kv_disk_bytes_per_pos(&d->m);
     int room = make_room(d, c, bytes, now_s);
     if (room != 0) return room > 0 ? 1 : -1;
@@ -802,15 +827,16 @@ int kv_disk_match_tokens(KvDisk *d, uint64_t kv_key, const int *tokens, int n, i
 }
 
 /* Counts a hit in entry e's header (best effort: another store may have
- * removed the file). */
+ * removed the file). Only the hit fields are written: they sit at the
+ * same offset in every format, and nothing read is written back. */
 static void record_hit(KvDisk *d, KvDiskEntry *e, int fd, int64_t now_s) {
     e->hit_score = decayed(e, now_s) + 1.0;
     e->hit_s = now_s;
     KvDiskHeader h;
-    if (io_read(fd, &h, sizeof(h), 0) != 0) return;
     h.hit_score = e->hit_score;
     h.hit_s = e->hit_s;
-    (void)io_write(fd, &h, sizeof(h), 0);
+    const size_t at = offsetof(KvDiskHeader, hit_score);
+    (void)io_write(fd, (const char *)&h + at, KV_DISK_OLD_HEADER - at, at);
     d->st.hits++;
 }
 

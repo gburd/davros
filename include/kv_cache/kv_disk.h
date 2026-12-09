@@ -13,17 +13,17 @@
  * named by a hash of the model key, the request key and the tokens, and
  * holds:
  *
- *   header (KvDiskHeader, fixed size; the format KV_DISK_ABI, or
- *     KV_DISK_ABI_F32 for an F32 payload)
+ *   header (KvDiskHeader, fixed size; the format KV_DISK_ABI)
  *   tokens (n_tokens int32)
  *   chunk hashes (one uint64 per KV_DISK_CHUNK positions of the payload)
  *   payload, from a 64-byte aligned offset: position-major, position p's
  *     K rows ([layer][kv_head][head_dim]) then its V rows, so the first m
  *     positions are one contiguous read.
  *
- * The header's meta_hash covers the tokens and the chunk table; each
- * chunk hash covers its positions' rows. A file whose magic, ABI, size,
- * payload offset or meta_hash is wrong, or that carries this model's key
+ * The header's header_hash covers the header up to its hit count, its
+ * meta_hash the tokens and the chunk table; each chunk hash covers its
+ * positions' rows. A file whose magic, ABI, size, payload offset,
+ * header_hash or meta_hash is wrong, or that carries this model's key
  * with another shape or a token id outside its vocabulary, is removed when
  * the directory is scanned; a chunk whose hash is wrong is found when it
  * is loaded, and the file is removed then. Only regular files are opened
@@ -52,11 +52,12 @@
 #include "core/config.h"
 #include "core/run_state.h"
 
-/* The file format (KvDiskHeader.abi). Format 4 names the payload's
- * element type in the header (kv_type); an F32 payload is still written
- * as format 3, whose field is zero, so a build that reads only format 3
- * keeps reading the CPU's checkpoints and removes the typed ones. */
-#define KV_DISK_ABI         4
+/* The file format (KvDiskHeader.abi). Every checkpoint is written as
+ * format 5, whose header carries its own hash; formats 4 (a typed
+ * payload) and 3 (F32) have none and a 96-byte header, and are still
+ * read. */
+#define KV_DISK_ABI         5
+#define KV_DISK_ABI_TYPED   4
 #define KV_DISK_ABI_F32     3
 #define KV_DISK_CHUNK       64            /* positions per chunk hash */
 #define KV_DISK_HALF_LIFE_S (6 * 3600)

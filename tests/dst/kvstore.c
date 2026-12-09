@@ -258,7 +258,7 @@ static long long g_q_puts, g_q_drops, g_q_inflight, g_q_reading, g_q_bytes;
 static long long g_t_puts, g_t_drops, g_t_started, g_t_hits, g_t_aborts, g_t_kills;
 static long long g_t_kills_in_write, g_t_corrupt, g_t_server_kills, g_t_server_kills_in_write;
 static int       g_t_drain, g_t_faults, g_t_corrupt_runs, g_t_tight, g_t_small_cap, g_t_orphaned;
-static int       g_t_forged, g_t_damaged, g_t_f16, g_t_misread, g_t_full_cli, g_t_queued_kill;
+static int       g_t_forged, g_t_damaged, g_t_f16, g_t_full_cli, g_t_queued_kill;
 
 /* davros.kvstore.write: the writer starts a write (masked). A slow disk:
  * it parks a seeded 1 to 30 ms, which a chaos kill often lands in. */
@@ -291,7 +291,6 @@ static void on_written(const char *name, void *user) {
  * must hold. g_forged counts the chaos proc's forged 'D' casts. */
 static int g_orphaned, g_forged;
 static int g_damaged;
-static int g_misread;   /* runs S6 exempted: a corrupt read of a header (row 3-100) */
 static int g_queued_at_kill;   /* server kills from outside with messages queued (row 3-83) */
 static uint64_t dir_walk(int *n, int rm);
 static char g_s5[200];       /* the first S5 breach while writes were pending */
@@ -663,31 +662,6 @@ static uint64_t dir_walk(int *n, int rm) {
     return total;
 }
 
-/* The checkpoints (.dvkv) in g_dir whose header, read now outside the
- * run, carries this run's model key (kv_disk.c's KvDiskHeader: the key at
- * byte 16). */
-static int own_files(void) {
-    int n = 0;
-    xtc_fs_dir_t *d = NULL;
-    if (xtc_fs_dir_open(g_dir, &d) != XTC_OK) return 0;
-    const char *name = NULL;
-    while (xtc_fs_dir_next(d, &name) == XTC_OK && name) {
-        const size_t len = strlen(name);
-        if (len <= 5 || strcmp(name + len - 5, ".dvkv") != 0) continue;
-        char p[1200];
-        snprintf(p, sizeof(p), "%s/%s", g_dir, name);
-        int fd = -1;
-        uint64_t key = 0;
-        size_t done = 0;
-        if (xtc_fs_open(p, XTC_FS_READ, &fd) != XTC_OK) continue;
-        if (xtc_fs_pread(fd, &key, sizeof(key), 16, &done) == XTC_OK && done == sizeof(key))
-            n += key == g_model.key;
-        (void)xtc_fs_close(fd);
-    }
-    xtc_fs_dir_close(d);
-    return n;
-}
-
 /* One checkpoint's file of n positions (kv_disk.c's layout: a 128-byte
  * header, the tokens, a hash per chunk, the payload from a 64-byte
  * aligned offset), for sizing the budget. */
@@ -790,22 +764,9 @@ static int check(RunResult *res, int quiesced, int n_files, uint64_t dir_bytes) 
         return 0;
     }
     if (!g_drain && (g_q_entries != n_files || (uint64_t)g_q_bytes != dir_bytes)) {
-        /* The sim's corrupt reads can flip a bit of a header field no hash
-         * covers yet (model_key, n_tokens, payload_off), so a scan indexes
-         * our own checkpoint as another model's: counted in bytes, never
-         * matched (seed 0xadc4fd6ac6b6347a). Exempt exactly that, in a run
-         * with corrupt I/O, until the header has its own checksum (row
-         * 3-100, which removes this): the bytes agree and each file the index
-         * misses carries this run's model key on disk. */
-        const int ours = own_files();
-        const int misread = g_corrupt && (uint64_t)g_q_bytes == dir_bytes && ours == n_files &&
-                            g_q_entries < n_files;
-        if (!misread) {
-            snprintf(w, cap, "S6: the index says %d entries, %lld bytes; the directory has %d, "
-                     "%llu", g_q_entries, g_q_bytes, n_files, (unsigned long long)dir_bytes);
-            return 0;
-        }
-        g_misread++;
+        snprintf(w, cap, "S6: the index says %d entries, %lld bytes; the directory has %d, %llu",
+                 g_q_entries, g_q_bytes, n_files, (unsigned long long)dir_bytes);
+        return 0;
     }
     return 1;
 }
@@ -817,7 +778,6 @@ static void reset_run(uint64_t seed) {
     g_writing = 0;
     g_loads_in = g_lookups_out = 0;
     g_kill_server = g_orphaned = g_forged = g_damaged = 0;
-    g_misread = 0;
     g_queued_at_kill = 0;
     g_kills_hit = g_kills_in_write = g_hits = g_aborts = g_drain_ended = 0;
     g_server_kills = g_server_kills_in_write = 0;
@@ -948,7 +908,6 @@ static RunResult run_one(uint64_t seed) {
     g_t_orphaned += g_orphaned > 0;
     g_t_forged += g_forged;
     g_t_damaged += g_damaged;
-    g_t_misread += g_misread;
     g_t_full_cli += g_full_cli > 0;
     g_t_queued_kill += g_queued_at_kill;
     return res;
@@ -1024,9 +983,7 @@ int main(int argc, char **argv) {
            "%d\n", g_t_orphaned);
     printf("  forged 'D' casts (not from the writer, naming a pending write): %d\n", g_t_forged);
     printf("  payloads damaged on disk before their rename: %d\n", g_t_damaged);
-    printf("  runs with an F16 store (format 4, a device part's): %d\n", g_t_f16);
-    printf("  runs where S6 was exempted (a corrupt read of a header, row 3-100): %d\n",
-           g_t_misread);
+    printf("  runs with an F16 store (a device part's): %d\n", g_t_f16);
     printf("  runs with clients at their mailbox cap beside a filler (row 3-80): %d\n",
            g_t_full_cli);
     printf("  server kills from outside with its mailbox not empty (row 3-83): %d\n",

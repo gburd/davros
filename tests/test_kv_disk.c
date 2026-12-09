@@ -305,7 +305,7 @@ static void test_corrupt(void) {
     TEST_ASSERT_EQ(files(), 0, "the wrong-ABI file was removed");
     TEST_ASSERT(put(d, &m, 1, 100, 1) == 0, "put again");
     kv_disk_close(d);
-    poke(96, "zz", 2);   /* the tokens, right after the 96-byte header */
+    poke(104, "zz", 2);   /* the tokens, right after the 104-byte header */
     TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0, "open over corrupt tokens");
     TEST_ASSERT_EQ(files(), 0, "the file whose meta hash fails was removed");
     TEST_ASSERT(put(d, &m, 1, 100, 1) == 0, "put again");
@@ -358,11 +358,103 @@ static long file_size(void) {
     return size;
 }
 
+/* Rewrites the only file, a format 5 checkpoint, as format abi (3 or 4):
+ * the 96-byte header without header_hash, the tokens and chunk table
+ * right after it, and the payload moved to its aligned offset there. */
+static void to_old_format(uint32_t abi) {
+    char p[1100];
+    only_file(p, sizeof(p));
+    const long size = file_size();
+    unsigned char *b = (unsigned char *)malloc((size_t)size);
+    unsigned char *o = (unsigned char *)calloc(1, (size_t)size);
+    FILE *f = fopen(p, "rb");
+    TEST_ASSERT(b && o && f && fread(b, 1, (size_t)size, f) == (size_t)size, "read the checkpoint");
+    if (f) fclose(f);
+    int32_t n = 0;
+    uint64_t off = 0;
+    memcpy(&n, b + 44, 4);     /* n_tokens */
+    memcpy(&off, b + 64, 8);   /* payload_off */
+    const size_t meta = (size_t)n * 4 + (size_t)(n + KV_DISK_CHUNK - 1) / KV_DISK_CHUNK * 8;
+    const uint64_t off_old = (96 + meta + 63) / 64 * 64;
+    const uint32_t hb = 96;
+    memcpy(o, b, 96);
+    memcpy(o + 8, &abi, 4);
+    memcpy(o + 12, &hb, 4);
+    memcpy(o + 64, &off_old, 8);
+    memcpy(o + 96, b + 104, meta);
+    memcpy(o + off_old, b + off, (size_t)(size - (long)off));
+    f = fopen(p, "wb");
+    TEST_ASSERT(f && fwrite(o, 1, (size_t)(size - (long)(off - off_old)), f) ==
+                (size_t)(size - (long)(off - off_old)), "write it back in the old format");
+    if (f) fclose(f);
+    free(b);
+    free(o);
+}
+
+/* Format 5's header hash (row 3-100): a bit flipped in a field the scan
+ * trusts gets the file removed, not indexed as another model's or under
+ * another request key (the size checks already catch n_tokens and
+ * payload_off); formats 3 and 4, which have no hash, still load, and a
+ * hit on one leaves it loadable. */
+static void test_header_hash(void) {
+    KvDiskModel m = model(7), f16 = model(7);
+    kv_disk_model_kv_type(&f16, KV_DISK_F16);
+    KvDisk *d = NULL;
+    fill(5, 100);
+    static const struct { long off; unsigned char bit; const char *what; } flips[] = {
+        { 16, 0x40, "a model_key bit" },
+        { 24, 0x01, "a kv_key bit" },
+        { 44, 0x01, "an n_tokens bit" },
+        { 64, 0x40, "a payload_off bit" },
+    };
+    for (size_t i = 0; i < sizeof(flips) / sizeof(flips[0]); i++) {
+        TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0 && put(d, &m, 1, 100, 1) == 0, "put");
+        kv_disk_close(d);
+        unsigned char c = 0;
+        peek(flips[i].off, &c, 1);
+        c ^= flips[i].bit;
+        poke(flips[i].off, &c, 1);
+        TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &m) == 0, "open over the flipped header");
+        TEST_ASSERT_EQ(files(), 0, flips[i].what);
+        KvDiskStats st;
+        kv_disk_stats(d, &st);
+        TEST_ASSERT(st.entries == 0 && st.bytes == 0, "and it is not in the index");
+        kv_disk_close(d);
+        clear_dir();
+    }
+    for (int k = 0; k < 2; k++) {
+        const KvDiskModel *mm = k ? &f16 : &m;
+        const size_t bytes = 100 * kv_disk_bytes_per_pos(mm);
+        unsigned char *raw = (unsigned char *)malloc(bytes);
+        int toks[100], id = -1;
+        for (size_t j = 0; raw && j < bytes; j++) raw[j] = (unsigned char)(j * 5 + k);
+        for (int j = 0; j < 100; j++) toks[j] = 1 + j;
+        KvDiskCkpt c = { toks, 100, raw, KV_DISK_COLD, 0, 0 };
+        TEST_ASSERT(raw && kv_disk_open(&d, g_dir, 1 << 20, mm) == 0 && kv_disk_put(d, &c, 1) == 0,
+                    "put");
+        kv_disk_close(d);
+        to_old_format(k ? KV_DISK_ABI_TYPED : KV_DISK_ABI_F32);
+        TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, mm) == 0, "open over an old format");
+        void *kv = NULL;
+        TEST_ASSERT(kv_disk_match_tokens(d, 0, toks, 100, MAXSEQ, &id) == 100 &&
+                    kv_disk_load(d, id, 100, &kv, 2) == 0 && kv && memcmp(kv, raw, bytes) == 0,
+                    "a format 3 or 4 checkpoint loads, its bytes intact");
+        free(kv);
+        kv_disk_close(d);
+        TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, mm) == 0 &&
+                    kv_disk_match_tokens(d, 0, toks, 100, MAXSEQ, &id) == 100 && files() == 1,
+                    "and still matches after its hit was counted");
+        kv_disk_close(d);
+        free(raw);
+        clear_dir();
+    }
+}
+
 /* A store in the device parts' own KV type (row 3-66): an F16 payload is
- * half an F32 one, written as format 4 with its type in the header, and
- * loads back as the same bytes; an F32 store on the directory takes it for
- * another model's (no match, not removed) and still writes format 3, and a
- * header whose format and type disagree is removed. */
+ * half an F32 one, with its type in the header, and loads back as the
+ * same bytes; an F32 store on the directory takes it for another model's
+ * (no match, not removed), and an old header whose format and type
+ * disagree is removed. */
 static void test_kv_types(void) {
     KvDiskModel f32 = model(7), f16 = model(7);
     kv_disk_model_kv_type(&f16, KV_DISK_F16);
@@ -387,8 +479,8 @@ static void test_kv_types(void) {
     peek(8, &abi, sizeof(abi));
     peek(52, &type, sizeof(type));   /* KvDiskHeader.kv_type */
     TEST_ASSERT(abi == KV_DISK_ABI && type == KV_DISK_F16 &&
-                file_size() == (long)((96 + 70 * 4 + 2 * 8 + 63) / 64 * 64 + bytes),
-                "format 4, its type in the header, half an F32 file's payload");
+                file_size() == (long)((104 + 70 * 4 + 2 * 8 + 63) / 64 * 64 + bytes),
+                "format 5, its type in the header, half an F32 file's payload");
     int id = -1;
     void *got = NULL;
     TEST_ASSERT(kv_disk_match_tokens(d, 0, toks, n, MAXSEQ, &id) == n &&
@@ -406,10 +498,10 @@ static void test_kv_types(void) {
                 "an F32 put");
     peek(8, &abi, sizeof(abi));
     peek(52, &type, sizeof(type));
-    TEST_ASSERT(abi == KV_DISK_ABI_F32 && type == KV_DISK_F32,
-                "an F32 checkpoint is still format 3 (older builds read it)");
+    TEST_ASSERT(abi == KV_DISK_ABI && type == KV_DISK_F32, "an F32 checkpoint is format 5 too");
     kv_disk_close(d);
-    abi = KV_DISK_ABI;
+    to_old_format(KV_DISK_ABI_F32);
+    abi = KV_DISK_ABI_TYPED;
     poke(8, &abi, sizeof(abi));   /* format 4 claiming an F32 payload */
     TEST_ASSERT(kv_disk_open(&d, g_dir, 1 << 20, &f32) == 0 && files() == 0,
                 "a format that disagrees with its type is removed");
@@ -526,14 +618,14 @@ static void test_not_files(void) {
     TEST_ASSERT(kv_disk_match_tokens(d, 0, toks, 64, MAXSEQ, &id) == 64, "indexed");
     only_file(p, sizeof(p));
     TEST_ASSERT(rename(p, out) == 0 && symlink(out, p) == 0, "swapped for a link");
-    char before[96] = { 0 }, after[96] = { 1 };
+    char before[104] = { 0 }, after[104] = { 1 };
     FILE *f = fopen(out, "rb");
-    TEST_ASSERT(f && fread(before, 1, 96, f) == 96, "read the target's header");
+    TEST_ASSERT(f && fread(before, 1, 104, f) == 104, "read the target's header");
     if (f) fclose(f);
     void *kv = NULL;
     TEST_ASSERT(kv_disk_load(d, id, 64, &kv, 5000) != 0 && !kv, "the load refuses the link");
     f = fopen(out, "rb");
-    TEST_ASSERT(f && fread(after, 1, 96, f) == 96 && memcmp(before, after, 96) == 0,
+    TEST_ASSERT(f && fread(after, 1, 104, f) == 104 && memcmp(before, after, 104) == 0,
                 "the target's header was not written");
     if (f) fclose(f);
     alarm(0);
@@ -1841,6 +1933,7 @@ int main(void) {
     test_budget();
     test_corrupt();
     test_kv_types();
+    test_header_hash();
     test_hostile();
     test_not_files();
     test_temp_files();

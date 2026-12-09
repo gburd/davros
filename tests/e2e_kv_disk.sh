@@ -512,8 +512,8 @@ print(d["kind"], d.get("kv_type"))')
         [ "$nf" -ge 1 ] && pass "--device $KDEV ($split): the prompt's checkpoint is on disk" ||
             fail "--device $KDEV ($split): no checkpoint ($notices kv-disk notices)"
         # It holds the parts' own KV type (row 3-66): the device's F16 or
-        # 8-bit form whole on the GPU (format 4, KvDiskHeader.abi and
-        # kv_type), F32 (format 3) when a CPU part's F32 sits beside it.
+        # 8-bit form whole on the GPU (KvDiskHeader.kv_type), F32 when a CPU
+        # part's F32 sits beside it; every type is format 5 (row 3-100).
         want=0
         [ "$split" != 12 ] && want=$(case "$dkv" in f16) echo 1;; i8) echo 2;; *) echo 0;; esac)
         [ "$split" = i8 ] && [ "$dkv" != i8 ] && fail "--kv-type i8 on $KDEV: the parts keep $dkv"
@@ -521,7 +521,7 @@ print(d["kind"], d.get("kv_type"))')
 import glob, struct, sys
 b = open(sorted(glob.glob(sys.argv[1] + "/*.dvkv"))[0], "rb").read(56)
 print(struct.unpack_from("<I", b, 8)[0], struct.unpack_from("<i", b, 52)[0])' "$DIR")
-        [ "$hdr" = "$([ "$want" = 0 ] && echo 3 || echo 4) $want" ] &&
+        [ "$hdr" = "5 $want" ] &&
             pass "--device $KDEV ($split): the checkpoint keeps the parts' KV type ($dkv: $hdr)" ||
             fail "--device $KDEV ($split): format and type '$hdr', want type $want ($dkv)"
         start "$PORT" "$TMP/k.log" "${dflags[@]}" || exit 1

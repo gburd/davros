@@ -4,6 +4,28 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: a checksum over the disk KV checkpoint's header (wip/w9-xtc28, row 3-100)
+
+- What: `--kv-disk-dir` checkpoints are file format 5 (KV_DISK_ABI 5), whatever their KV type.
+  KvDiskHeader gains `header_hash` (104 bytes) over every field before the hit count, which a
+  hit rewrites in place; `header_ok` checks it, `payload_offset` and `scan_one` take the header
+  size from the format, and formats 3 (F32) and 4 (typed) still read with their 96-byte header
+  and no hash. A hit now writes only the hit fields (the same offset in every format), so it
+  neither writes 104 bytes over an old file's tokens nor writes a misread header back. The store
+  DST's S6 exemption for a misread header (3-80's interim) is gone. No DST seed is pinned for it:
+  the seeds that caught the old check (0xadc4fd6ac6b6347a, then 0xd5336963efd617b8) stopped
+  reaching a header misread as the schedule moved, and no seed of a 1000-seed sweep (nor 600 at
+  corrupt rates 300 and 600 per 1000) does. test_kv_disk's flips are the guard.
+- Why: the sim's corrupt reads flipped a bit of model_key (d57d57 to d57d17); header_ok passed
+  it, and the store indexed its own file as another model's, counted in bytes and never matched.
+  Only the tokens and chunk table (meta_hash) were covered.
+- Tests: test_kv_disk test_header_hash (a bit flipped in model_key, kv_key, n_tokens or
+  payload_off is removed, not indexed; formats 3 and 4 written by the test load, and still match
+  after a hit); test_kv_types and test_corrupt follow the new layout; e2e_kv_disk's device case
+  expects format 5. The plant (no header_hash check) fails the model_key and kv_key flips
+  (430/434); n_tokens and payload_off flips fail the size checks either way. A DST injection of
+  a header flip, so a planted bug can join check-dst-bugs, is row 3-104.
+
 ### 2026-12-10: the store DST waits for the writer before its snapshot (wip/w9-xtc28, row 3-102)
 
 - What: the store DST's coordinator calls a run quiet only when the writer is idle too: its
