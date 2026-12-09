@@ -832,15 +832,17 @@ static __device__ __forceinline__ float kq_quarter_dot(const KQuarter &o, const 
  * shape of llama.cpp's mul_mat_vec_q). A warp owns WR adjacent weight rows;
  * lane L takes quarter L % 4 of super-blocks L / 4, L / 4 + 8, ... of each,
  * so a warp pass covers KQ8_SB super-blocks of its rows. The block stages
- * those blocks of each of its R activation rows in shared memory, which
- * its warps share; a weight quarter is loaded once for R input rows and an
- * activation quarter read once for WR weight rows. Each quarter's float
+ * those blocks of its R activation rows in shared memory, KQ8_STAGE rows
+ * at a time, which its warps share; a weight quarter is loaded once for R
+ * input rows and an activation quarter read once for WR weight rows. Each
+ * quarter's float
  * (kq_quarter_dot) times the activation block's scale is added to the
  * lane's partial (fma), and the partials meet in q8_reduce_write: every
  * lane sums its quarters in the same order whatever R and WR, so a row's
  * result does not depend on the other rows of the step (batch invariant).
  */
 #define KQ8_SB 8   /* super-blocks of a row per warp pass: 4 lanes each */
+#define KQ8_STAGE 8   /* activation rows staged at a time */
 #ifndef KQ8_WARPS
 #define KQ8_WARPS 8   /* warps per block: they share the staged activations */
 #endif
@@ -848,9 +850,9 @@ template <int R, int WR, int Q>
 __global__ void __launch_bounds__(KQ8_WARPS * 32)
 gemv_kq8_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq,
                 float *__restrict__ out, int n, int d, int rows, int rows_all, int r0, int acc) {
-    constexpr int CNT = R * WR;
-    __shared__ int4 xs[R][4][32];   /* [row][16-group of the quarter][lane]: lane-consecutive */
-    __shared__ float xss[R][KQ8_SB];
+    constexpr int CNT = R * WR, RS = R < KQ8_STAGE ? R : KQ8_STAGE;
+    __shared__ int4 xs[RS][4][32];   /* [row][16-group of the quarter][lane]: lane-consecutive */
+    __shared__ float xss[RS][KQ8_SB];
     const int lane = threadIdx.x & 31, qt = lane & 3, sbl = lane >> 2;
     const int j0 = (blockIdx.x * KQ8_WARPS + (threadIdx.x >> 5)) * WR;
     const int nb = n / 256;
@@ -867,34 +869,43 @@ gemv_kq8_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq,
 #pragma unroll
         for (int k = 0; k < WR; k++)
             kq_quarter<Q>(w, n, d, j0 + k < d ? j0 + k : d - 1, b, qt, wq[k]);
-        __syncthreads();   /* the previous pass's reads are done */
-        /* Slot [r][g][L] holds the 16 activation codes lane L multiplies by
-         * its codes c[g], in kq_quarter's element order. Thread e reads
-         * piece p (16 bytes) of block sb, so the reads are contiguous. */
-        for (int e = threadIdx.x; e < R * KQ8_SB * 16; e += blockDim.x) {
-            const int r = e / (KQ8_SB * 16), sb = (e / 16) % KQ8_SB, p = e % 16;
-            /* Q4_K: p = 4 qt + g; Q6_K: p = 8 (qt / 2) + 2 g + qt % 2. */
-            const int q = Q == 4 ? p >> 2 : 2 * (p >> 3) + (p & 1);
-            const int g = Q == 4 ? p & 3 : (p >> 1) & 3;
-            int4 val = make_int4(0, 0, 0, 0);
-            if (r < rows && sb < kn)
-                val = *(const int4 *)(xr + (size_t)r * n + (size_t)(b0 + sb) * 256 + p * 16);
-            xs[r][g][sb * 4 + q] = val;
-        }
-        for (int e = threadIdx.x; e < R * KQ8_SB; e += blockDim.x) {
-            const int r = e / KQ8_SB, sb = e % KQ8_SB;
-            xss[r][sb] = r < rows && sb < kn ? xsc[(size_t)r * nb + b0 + sb] : 0.0f;
-        }
-        __syncthreads();
-        if (sbl >= kn) continue;
+        /* The activation rows in groups of RS. One group's staging leaves
+         * room for more blocks an SM than all R rows' would (R 16 on a T4:
+         * 33 KB a block, one block of its 64 KB). */
 #pragma unroll
-        for (int r = 0; r < R; r++) {
-            if (r >= rows) continue;
-            const int4 x4[4] = { xs[r][0][lane], xs[r][1][lane], xs[r][2][lane], xs[r][3][lane] };
-            const float sx = xss[r][sbl];
-#pragma unroll
-            for (int k = 0; k < WR; k++)
-                v[k * R + r] = __fmaf_rn(kq_quarter_dot<Q>(wq[k], x4), sx, v[k * R + r]);
+        for (int h = 0; h < R; h += RS) {
+            __syncthreads();   /* the previous group's reads are done */
+            /* Slot [r][g][L] holds the 16 activation codes lane L multiplies by
+             * its codes c[g], in kq_quarter's element order. Thread e reads
+             * piece p (16 bytes) of block sb, so the reads are contiguous. */
+            for (int e = threadIdx.x; e < RS * KQ8_SB * 16; e += blockDim.x) {
+                const int r = e / (KQ8_SB * 16), sb = (e / 16) % KQ8_SB, p = e % 16;
+                /* Q4_K: p = 4 qt + g; Q6_K: p = 8 (qt / 2) + 2 g + qt % 2. */
+                const int q = Q == 4 ? p >> 2 : 2 * (p >> 3) + (p & 1);
+                const int g = Q == 4 ? p & 3 : (p >> 1) & 3;
+                int4 val = make_int4(0, 0, 0, 0);
+                if (h + r < rows && sb < kn)
+                    val = *(const int4 *)(xr + (size_t)(h + r) * n + (size_t)(b0 + sb) * 256 +
+                                          p * 16);
+                xs[r][g][sb * 4 + q] = val;
+            }
+            for (int e = threadIdx.x; e < RS * KQ8_SB; e += blockDim.x) {
+                const int r = e / KQ8_SB, sb = e % KQ8_SB;
+                xss[r][sb] = h + r < rows && sb < kn ? xsc[(size_t)(h + r) * nb + b0 + sb] : 0.0f;
+            }
+            __syncthreads();
+            if (sbl >= kn) continue;
+    #pragma unroll
+            for (int r = 0; r < RS; r++) {
+                if (h + r >= rows) continue;
+                const int4 x4[4] = { xs[r][0][lane], xs[r][1][lane], xs[r][2][lane],
+                                     xs[r][3][lane] };
+                const float sx = xss[r][sbl];
+    #pragma unroll
+                for (int k = 0; k < WR; k++)
+                    v[k * R + h + r] =
+                        __fmaf_rn(kq_quarter_dot<Q>(wq[k], x4), sx, v[k * R + h + r]);
+            }
         }
     }
     q8_reduce_write<R, WR>(v, lane, j0, d, rows, r0, out, acc);

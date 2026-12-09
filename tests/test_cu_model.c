@@ -27,12 +27,15 @@
  *      steps): no further from the F32 reference than the CPU's own 8-bit
  *      paths;
  *   9. batch invariance as far as cu_model_same_kernel_rows says (16
- *      rows on the Q8_0 path, 7 where cuBLAS takes 8): a row's logits
- *      in S-row steps have the bits of its logits in 1-row steps, and
- *      the Q8_0 GEMV on int8 tensor cores has the bits of the dp4a one;
+ *      rows on the 8-bit integer GEMVs, 7 where cuBLAS takes 8): a row's
+ *      logits in S-row steps have the bits of its logits in 1-row steps,
+ *      and the Q8_0 GEMV on int8 tensor cores has the bits of the dp4a one;
  *  9b. a decode row's logits whatever else is in its steps (prompt chunks
  *      of 1 to 64 rows, other decode rows), and a prompt's in one step or
  *      in chunks among decode rows: the same bits (row 5-147);
+ *  9c. Q8_0, Q4_K and Q6_K projections on the integer GEMVs: the layers
+ *      without the classifier keep a 1-row step's kernels up to 16 rows,
+ *      and 16-row steps have the bits of 1-row steps (row 5-187);
  *  10. a device limited to 16 KiB of shared memory per block, which the
  *      tensor-core prompt attention does not fit: prompts fall back to
  *      the one-row attention kernel;
@@ -987,6 +990,73 @@ static void batch_invariance(CuDev *d, const LoadedModel *M) {
         printf("  (no int8 tensor-core GEMV on this device) skipped\n");
     }
     cu_gemv_q8_mma_rows(prev > 0 ? prev : 0);
+    free(all); free(one);
+    cu_model_free(g);
+}
+
+/* Every projection runs integer dots on 8-bit activations: Q8_0 (stored
+ * so, or converted at upload), Q4_K or Q6_K. */
+static int q8_dot_projections(const TransformerWeights *w, int n_layers) {
+    for (int l = 0; l < n_layers; l++) {
+        const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
+                           w->w1_type[l], w->w2_type[l], w->w3_type[l] };
+        for (int i = 0; i < 7; i++)
+            if (t[i] != WEIGHT_TYPE_Q8_0 && t[i] != WEIGHT_TYPE_Q8_0_R16 &&
+                t[i] != WEIGHT_TYPE_Q4K && t[i] != WEIGHT_TYPE_Q4K_X8 &&
+                t[i] != WEIGHT_TYPE_Q6K && dv_q8_0_source_type(t[i]) < 0)
+                return 0;
+    }
+    return 1;
+}
+
+/* Part 9c (row 5-187): Q4_K and Q6_K projections on 8-bit activations run
+ * the integer GEMV through CU_GEMV_MAX_ROWS rows, as Q8_0 does, so the
+ * layers without the classifier (part 17's first part; the tests' head is
+ * an F16 table on cuBLAS from 8 rows) keep a 1-row step's kernels up to 16
+ * rows: S-row steps give every hidden row the bits of 1-row steps. Skipped
+ * unless every projection is Q8_0, Q4_K or Q6_K on the device. */
+static void kq8_invariance(CuDev *d, const LoadedModel *M) {
+    enum { S_MAX = CU_GEMV_MAX_ROWS, P = 4 };
+    const int L = M->config.n_layers, dim = M->config.dim;
+    if (!q8_dot_projections(&M->weights, L - 1)) {
+        printf("  (projections not all on 8-bit integer GEMVs) part 9c skipped\n");
+        return;
+    }
+    char err[256] = "";
+    CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, L - 1, S_MAX, P,
+                                 S_MAX, err, sizeof(err));
+    TEST_ASSERT(g != NULL, "upload the layers but the last (16 slots)");
+    float *all = (float *)malloc((size_t)S_MAX * P * dim * sizeof(float));
+    float *one = (float *)malloc((size_t)dim * sizeof(float));
+    if (!g || !all || !one) {
+        printf("  %s\n", err);
+        free(all); free(one); cu_model_free(g);
+        return;
+    }
+    const int S = cu_model_same_kernel_rows(g, 1);
+    printf("  8-bit integer GEMVs: the same kernels from 1 row up to %d rows\n", S);
+    TEST_ASSERT(S == S_MAX, "8-bit integer GEMVs: 1-row steps may grow to 16 rows");
+    int tk[S_MAX], ps[S_MAX], sl[S_MAX];
+    unsigned char wt[S_MAX];
+    for (int p = 0; p < P; p++) {
+        for (int s = 0; s < S_MAX; s++) {
+            tk[s] = 1 + (37 * s + 11 * p) % 1000; ps[s] = p; sl[s] = s; wt[s] = 1;
+        }
+        TEST_ASSERT(fwd(g, tk, ps, sl, wt, S_MAX, all + (size_t)p * S_MAX * dim) == 0,
+                    "gpu 16-row step");
+    }
+    int exact = 0;
+    for (int s = 0; s < S_MAX; s++)
+        for (int p = 0; p < P; p++) {
+            int t = 1 + (37 * s + 11 * p) % 1000;
+            unsigned char w1 = 1;
+            TEST_ASSERT(fwd(g, &t, &p, &s, &w1, 1, one) == 0, "gpu 1-row step");
+            exact += memcmp(one, all + ((size_t)p * S_MAX + s) * dim,
+                            (size_t)dim * sizeof(float)) == 0;
+        }
+    printf("  8-bit integer GEMVs: 16-row vs 1-row steps, %d/%d hidden rows bit-identical\n",
+           exact, S_MAX * P);
+    TEST_ASSERT(exact == S_MAX * P, "8-bit integer GEMVs: 16-row and 1-row steps, the same bits");
     free(all); free(one);
     cu_model_free(g);
 }
@@ -1965,6 +2035,7 @@ int main(void) {
         else if (room_for_copy(gm, "8-bit activations"))
             q8_activations(d, &M, tp, seq);
         if (room_for_copy(gm, "batch invariance")) batch_invariance(d, &M);
+        if (room_for_copy(gm, "integer GEMV invariance")) kq8_invariance(d, &M);
         if (room_for_copy(gm, "mixed steps")) mixed_invariance(d, &M);
         if (room_for_copy(gm, "K-quant batch invariance")) kq_invariance(d, &M);
         if (room_for_copy(gm, "copies and none")) copies_invariance(d, &M);

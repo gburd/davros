@@ -1992,9 +1992,13 @@ static int kq_rows(const CuModel *m, const CuW *wt) {
  * (no F16 copy and no wtmp room for it). */
 static int gemm_from(const CuModel *m, const CuW *wt) {
     if (!wt->h && !(m->wtmp && (size_t)wt->n * wt->d * 2 <= m->wtmp_bytes)) return INT_MAX;
-    /* Q8_0 on 8-bit activations runs integer dots, which beat cuBLAS
-     * through CU_GEMV_MAX_ROWS rows. */
-    const int q8_dots = wt->wt == CU_WT_Q8_0 || wt->wt == CU_WT_Q4_0 || wt->wt == CU_WT_Q5_0;
+    /* Q8_0, Q4_0 and Q5_0 on 8-bit activations in blocks of 32, and Q4_K
+     * and Q6_K in blocks of 256, run integer dots, which beat cuBLAS and
+     * cu_kq_gemm through CU_GEMV_MAX_ROWS rows (K-quants on a T4 and an
+     * L4, Qwen2.5-7B Q4_K_M and Q6_K, SmolLM2-1.7B: 8 to 16 rows 0.37-0.95
+     * of cu_kq_gemm's time, 2026-12-09). */
+    const int q8_dots = wt->wt == CU_WT_Q8_0 || wt->wt == CU_WT_Q4_0 || wt->wt == CU_WT_Q5_0 ||
+                        wt->wt == CU_WT_Q4K || wt->wt == CU_WT_Q6K;
     if (q8_dots && m->q8_act && m->gemm_rows < CU_GEMV_MAX_ROWS + 1) return CU_GEMV_MAX_ROWS + 1;
     return m->gemm_rows;
 }

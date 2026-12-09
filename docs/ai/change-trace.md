@@ -4,6 +4,31 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: CUDA K-quant integer GEMV through 16 rows (wip/w9-gemv2, row 5-187)
+
+- What: `gemm_from` returns CU_GEMV_MAX_ROWS + 1 for Q4_K and Q6_K weights on 8-bit activations,
+  as for Q8_0, Q4_0 and Q5_0, so decode steps of 8 to 16 rows run `gemv_kq8_kernel` instead of
+  `cu_kq_gemm` or cuBLAS. `gemv_kq8_kernel` stages its activation rows KQ8_STAGE (8) at a time,
+  loading each weight quarter once for all R rows. A part whose projections are all on the 8-bit
+  integer GEMVs now keeps a 1-row step's kernels to 16 rows (`cu_model_same_kernel_rows`), so a
+  K-quant decode step may draft to 16 rows with each row's bits kept; a part with an F16 or
+  BF16 classifier on cuBLAS still stops at 7.
+- Why: at 8 rows a T4 ran a 7B Q4_K_M step in 37 ms on the integer GEMV against 78 on
+  `cu_kq_gemm` + cuBLAS. The R = 16 kernel staged all 16 rows (33 KB of shared memory a block),
+  which left a T4's 64 KB per SM one block; staging 8 rows at a time (17 KB) took 12-17% off its
+  12- and 16-row steps on a T4 and changed nothing on an L4 (100 KB per SM; registers already
+  hold it to 2 blocks). Staging 4 at a time lost 6-18%. WR 1 and 4 lost to WR 2 at R 8 and 16.
+  The crossover is past 16 rows on both devices, so no per-device table: L4 (6 rounds, A/A
+  within 0.3%) 8 rows -28..-41%, 12 rows -4.5..-36%, 16 rows -1.8..-32%, 1, 4 and 24 rows and a
+  64-row chunk within 0.2%; T4 (6 rounds, A/A within 0.8%) 8 rows -34..-61%, 12 rows -7..-39%,
+  16 rows -2.6..-34%, 1, 4 and 24 rows and the chunk within 1.2%.
+- Checked: test_cu_model part 9c (layers without the classifier, 16 slots): same_kernel_rows(1)
+  is 16 and 16-row steps give each hidden row the bits of 1-row steps, on SmolLM2-1.7B Q4_K_M,
+  Q3_K_M and SmolLM2-135M Q8_0 (T4).
+- Open: at 20 rows the integer GEMV's two passes still beat `cu_kq_gemm` on a T4 (7B Q4_K_M
+  89.8 against 99.8 ms, one round); moving past CU_GEMV_MAX_ROWS is a row of its own.
+- Affected: src/cuda/cu_kernels.cu, src/cuda/cu_model.c, tests/test_cu_model.c (part 9c).
+
 ### 2026-12-09: a demote the cache overruns is finished at eviction (wip/w9-demote, row 3-87)
 
 - What: the block cache's eviction callback (kv_pool_on_evict, called before the block is reused,
