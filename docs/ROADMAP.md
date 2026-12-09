@@ -1178,6 +1178,14 @@ and a placement planner decides which device runs which layers and which rows.
    sync point now), the classifier split by vocabulary, K-quant tensor-core GEMMs for batched
    steps, data mode and `--fit auto` over a list, a warning when one device alone beats the
    list, multi-host.)
+   (**2026-12-09**, rows 5-184 to 5-188, 5-186, 5-185: the K-quant decode GEMV on 8-bit
+   activations through 16 rows, Q, K and V in one launch, and every rank's graph launched at once
+   through DvHost.run_par (libxtc `xtc_par`, ABI 22: the ranks' start spread fell from 2.17 to 0.01
+   ms at 72B). Qwen2.5-72B Q4_K_M on four T4s at 512-token prompts: 12.3 / 31.1 / 45.6 tok/s at
+   c1/c4/c16, from 6.5 / 10.6 / 19.9; a c1 step's compute 58.8 ms against 5-184's 55 ms target.
+   NCCL's environment settings do not help; the mapped-host all-reduce wins at one row only. Open:
+   the all-reduce path chosen by a step's rows (5-202), the classifier on cuBLAS (5-194), the Q8_0
+   ffn_down GEMV (5-195), small-kernel fusion (5-196).)
 7. **NPUs.** Intel NPU through OpenVINO (wixi, Lunar Lake; floki has no NPU): static graphs with a
    fixed prefill chunk, Q4_0 (models §3.2). Used by the planner for prefill chunks and small
    models first. Then AMD XDNA (it has a pollable fence) and Apple's Neural Engine for
