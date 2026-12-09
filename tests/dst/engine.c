@@ -64,6 +64,10 @@
  *   I11 a paged run with --admission reserve preempted no job (the paged
  *      runs, below).
  *
+ * Before each run, under the simulator: the host's run_par (DvHost, row
+ * 5-186) over 2 to 4 items runs each once on xtc_par's virtual workers,
+ * and its seeded order joins the fingerprint.
+ *
  * The GPU fence path (2026-11-19, libxtc 2.2.0): the engine runs as in the
  * server with a loop for its fence waiter (EngineShared.loop), so in about
  * half the runs (fake_core_fence_on) the fake core's GPU stages are left in
@@ -106,6 +110,7 @@
  * Usage: dst_engine [n_seeds] [base_seed]   (exit 1 on the first failure,
  * printing the seed; rerun with that seed as base and n_seeds 1 to replay)
  */
+#include "backend/backend.h"
 #include "engine/engine.h"
 
 #include <xtc.h>
@@ -157,6 +162,35 @@ static void fp_add(uint64_t a, uint64_t b) {
 }
 
 /* ── The devices: the real workers, in step with the simulation ───────── */
+
+/* DvHost.run_par under the simulator (row 5-186): a TP step's per-rank
+ * launches, here 2 to 4 items, each run once by the pool's virtual
+ * workers on the calling thread, in an order the seed draws; the order
+ * goes into the fingerprint, so the replay check covers it. Returns 0, or
+ * -1 with why set. */
+static int g_par_order[DV_TP_MAX], g_par_next;   /* the main thread only */
+
+static void par_probe_item(void *arg, int i) {
+    int *ran = (int *)arg;
+    ran[i]++;
+    if (g_par_next < DV_TP_MAX) g_par_order[g_par_next++] = i;
+}
+
+static int run_par_probe(int n, char *why, size_t cap) {
+    int ran[DV_TP_MAX] = { 0 };
+    g_par_next = 0;
+    if (dv_backend_host()->run_par(par_probe_item, ran, n) != 0) {
+        snprintf(why, cap, "run_par refused %d items under the simulator", n);
+        return -1;
+    }
+    for (int i = 0; i < n; i++)
+        if (ran[i] != 1) {
+            snprintf(why, cap, "run_par ran item %d of %d %d times", i, n, ran[i]);
+            return -1;
+        }
+    for (int k = 0; k < g_par_next; k++) fp_add(0x5186, (uint64_t)g_par_order[k]);
+    return 0;
+}
 
 extern atomic_int fake_core_violations, fake_core_early_fences;   /* tests/dst/fake_core.c */
 extern long long fake_core_fences;
@@ -594,6 +628,10 @@ static RunResult run_one(uint64_t seed) {
      * each of the engine's decision sites (engine.c decision_site) takes its
      * pessimal branch in about half the runs (a seeded coin per site). */
     xtc_sim_activate(seed);
+    if (run_par_probe(2 + (int)(seed % 3), res.why, sizeof(res.why)) != 0) {
+        xtc_sim_deactivate();
+        return res;
+    }
     xtc_sim_buggify_enable(500);
     for (int k = 0; k < N_SITES; k++) (void)xtc_inject_attach(SITES[k], site_yield, NULL);
     (void)xtc_inject_attach("davros.device.submitted", device_submitted, NULL);
