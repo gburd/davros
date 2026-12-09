@@ -1144,6 +1144,13 @@ and a placement planner decides which device runs which layers and which rows.
    shared experts, leading dense layers, biased routers, tensor parallel and HIP refuse device
    experts by name. Open: an int8 Q8_0 prompt GEMM with block scales (5-119), tensor-core prefill
    for the experts (a 512-row prefill spends 94% in the expert GEMV), FP8 on sm_89.)
+   (**2026-12-09**, row 5-184: Q4_K and Q6_K decode GEMVs of 1 to 7 rows run integer dots on
+   8-bit activations in blocks of 256 (the CPU's codes) instead of converting weights to floats.
+   On a T4 a one-row step of Qwen2.5-7B Q4_K_M takes 21.2 ms instead of 37.3, and a 4-row step
+   26.0 instead of 55.1; the 7B's ffn_gate GEMV reads 240 GB/s against a measured 278 GB/s
+   ceiling. KL from the CPU over 40 chunks of 512 falls from 2.8e-2 to 1.3e-2 (Q4_K) and 1.7e-2
+   to 1.2e-2 (Q6_K). Open: K-quant steps of 8 to 16 rows on the same GEMV (5-187), and the 72B
+   TP4 confirmation of 5-184's done-when.)
 6. **Several GPUs:** layers placed over up to 16 devices from free memory, then tensor
    parallel inside pairs of GPUs with pipeline across pairs (ds4 §4.7, vLLM/SGLang TP). Later,
    tensor parallel between two hosts over RDMA with TCP fallback, the verbs library loaded with
