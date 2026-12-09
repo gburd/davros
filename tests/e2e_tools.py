@@ -243,7 +243,8 @@ def tool_checks():
     # With thinking on, Qwen3.5's and Qwen4's templates open <think> in the
     # prompt: the forced call's grammar must start inside that block. A
     # reasoning budget bounds the block (Qwen3-0.6B can think past 400).
-    r = client.chat.completions.create(model="m", messages=ASK, tools=[WEATHER], tool_choice="required",
+    r = client.chat.completions.create(model="m", messages=ASK, tools=[WEATHER],
+                                       tool_choice="required",
                                        max_tokens=400, temperature=0, seed=SEED,
                                        extra_body={**THINK, "reasoning_budget_tokens": 64})
     calls = r.choices[0].message.tool_calls or []
