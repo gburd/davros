@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-08: test_cu_nccl finds its fakes from argv[0] (wip/w9-small, row 4-37)
+
+- What: test_cu_nccl's `self_dir` takes the binary's directory from argv[0] instead of
+  /proc/self/exe; a bare name keeps make's build/tests.
+- Why: FreeBSD has no /proc/self/exe, so the CMake build on nuc looked in build/tests for fakes
+  CMake writes to the build root (its one ctest failure, 162/163). make's loop and ctest both run
+  the test by a path, so argv[0] holds the directory on every platform without a sysctl
+  (FreeBSD), getexecname (illumos) or /proc lookup per system.
+- Checked: nuc (FreeBSD 15.1, clang) CMake Release from an empty directory: 0 warnings, ctest
+  163/163, golden Paris; master's test file planted in the same tree: test_cu_nccl fails, restored:
+  passes.
+- Affected: tests/test_cu_nccl.c.
+
 ### 2026-12-08: the MoE expert summary on stderr (wip/w9-small, row 5-176)
 
 - What: `moe_expert_tracking_print` (moe_ffn.c) writes the expert utilisation summary to

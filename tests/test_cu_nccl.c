@@ -26,26 +26,25 @@ int main(void) {
 }
 #else
 #include <dlfcn.h>
-#include <unistd.h>
 
-/* The directory of this binary (the fakes sit beside it) into buf. */
-static void self_dir(char *buf, size_t cap) {
+/* The directory of this binary (the fakes sit beside it) into buf, from
+ * argv0: make's loop and ctest both run the test by its path, so this needs
+ * no per-platform lookup (FreeBSD has no /proc/self/exe). A bare name falls
+ * back to make's build/tests. */
+static void self_dir(char *buf, size_t cap, const char *argv0) {
     snprintf(buf, cap, "build/tests");
-    char exe[1024];
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    if (n <= 0) return;
-    exe[n] = '\0';
-    char *slash = strrchr(exe, '/');
+    const char *slash = argv0 ? strrchr(argv0, '/') : NULL;
     if (!slash) return;
-    *slash = '\0';
-    snprintf(buf, cap, "%s", exe);
+    snprintf(buf, cap, "%.*s", (int)(slash - argv0), argv0);
 }
+
+static const char *g_argv0;
 
 /* A group over 3 fake devices from the fake library `kind`, or NULL with
  * *why. */
 static CuNcclGroup *make(const char *kind, const char **why, char *lib, size_t cap) {
     char dir[1024];
-    self_dir(dir, sizeof(dir));
+    self_dir(dir, sizeof(dir), g_argv0);
     snprintf(lib, cap, "%s/libnccl-fake-%s.so", dir, kind);
     setenv("DAVROS_NCCL_LIB", lib, 1);
     const int dev[3] = { 0, 1, 2 };
@@ -103,7 +102,8 @@ static void abort_all(void) {
     if (h) dlclose(h);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    g_argv0 = argc > 0 ? argv[0] : NULL;
     RUN_TEST(cap_rows);
     RUN_TEST(refusals);
     RUN_TEST(abort_all);
