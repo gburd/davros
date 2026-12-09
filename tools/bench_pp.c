@@ -201,8 +201,19 @@ int main(int argc, char **argv) {
         fprintf(stderr, "forward failed\n");   /* the warm-up pass: page in the weights */
         return 1;
     }
+    /* The pool's time inside dispatches, its join wait and its dispatch
+     * count over the pp phases only (threadpool_load), for the pool line. */
+    long long pool_disp = 0, pool_join = 0, pool_n = 0;
+    double pp_total = 0.0;
     for (int r = 0; r < reps; r++) {
+        long long d0, b0, n0, d1, b1, n1;
+        threadpool_load(tp, &d0, &b0, &n0);
         tpp[r] = run_pp(ids, n_pp, chunk, &m, &sb, tp, logits, &last);
+        threadpool_load(tp, &d1, &b1, &n1);
+        pool_disp += d1 - d0;
+        pool_join += b1 - b0;
+        pool_n += n1 - n0;
+        pp_total += tpp[r];
         if (tpp[r] < 0) { fprintf(stderr, "forward failed\n"); return 1; }
         const unsigned lh = hash_floats(logits, vocab);
         if (batch > 1 && n_tg > 0) {
@@ -225,6 +236,11 @@ int main(int argc, char **argv) {
         printf("  next %d logits %08x\n", last, lh);
     }
     tn_step_timing_report(stdout);   /* TN_STEP_TIMING=1: where the forward passes went */
+    /* Wall time outside any dispatch ran on the calling thread alone. */
+    printf("pool: pp %.1f ms a round, %.1f in %lld dispatches (%.1f us each, join %.1f), "
+           "%.1f serial\n", pp_total * 1e3 / reps, pool_disp * 1e-6 / reps, pool_n / reps,
+           pool_n ? pool_disp * 1e-3 / pool_n : 0.0, pool_join * 1e-6 / reps,
+           (pp_total * 1e9 - (double)pool_disp) * 1e-6 / reps);
     report("pp", n_pp, tpp, reps);
     if (n_tg > 0) report("tg", n_tg, ttg, reps);
     spec_batch_scratch_free(&sb);
