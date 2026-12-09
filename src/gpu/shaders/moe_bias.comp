@@ -1,0 +1,21 @@
+#version 450
+// A MoE layer's per-expert bias (GPT-OSS, 2026-12-09): for sorted entry i (moe_sort.comp) of
+// expert eid[i], out[orow(i)][j] += b[eid[i] * d + j], j < d, where orow is er[i] when scatter
+// is set (the down projection's rows, in entry order), else i (gate's and up's rows, in sorted
+// order), as moe_mm.comp writes them. moe_experts.c adds the same biases after the same
+// projections, before the activation and before the picks' weighted sum.
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t out_, b, eid, er;
+    uint rows, d, scatter;
+} p;
+void main() {
+    uint t = gl_GlobalInvocationID.x;
+    if (t >= p.rows * p.d) return;
+    uint i = t / p.d, j = t % p.d;
+    uint e = uint(I32Buf(p.eid).v[i]);
+    uint orow = p.scatter != 0u ? uint(I32Buf(p.er).v[i]) : i;
+    F32Buf O = F32Buf(p.out_);
+    O.v[orow * p.d + j] += F32Buf(p.b).v[e * p.d + j];
+}

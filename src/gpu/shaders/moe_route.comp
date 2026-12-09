@@ -3,23 +3,29 @@
 // per row, as moe_router_select does it on the CPU: softmax (or sigmoid)
 // over the row's ne logits, the top k by probability (the lowest index
 // wins a tie), then optionally renormalised to sum 1 and scaled. Writes
-// pick [rows][k] (expert ids) and wgt [rows][k].
+// pick [rows][k] (expert ids) and wgt [rows][k]. GPT-OSS (2026-12-09): bias adds a
+// per-expert logit bias first (0: none), and gating 2 picks the top k by raw logit and
+// softmaxes the k picks (llama.cpp's SOFTMAX_WEIGHT; moe_router.c in the same order).
 #include "common.glsl"
 layout(local_size_x_id = 0) in;
 layout(push_constant, scalar) uniform P {
     uint64_t logits, pick, wgt;
-    uint rows, ne, k, sigmoid_, norm;
+    uint rows, ne, k, gating, norm;   // gating: 0 softmax, 1 sigmoid, 2 softmax of the picks
     float scale;
+    uint64_t bias;                    // [ne] logit bias, 0 = none
 } p;
 #define MAXK 16
 void main() {
     uint r = gl_GlobalInvocationID.x;
     if (r >= p.rows) return;
     F32Buf L = F32Buf(p.logits + uint64_t(r) * p.ne * 4u);
+    // The bias load reads a valid address either way, then selects (attn.comp's llvmpipe fault).
+    F32Buf B = F32Buf(p.bias != 0ul ? p.bias : p.logits + uint64_t(r) * p.ne * 4u);
+    float bs = p.bias != 0ul ? 1.0 : 0.0;
     float mx = -3.402823e38, z = 0.0;
-    if (p.sigmoid_ == 0u) {
-        for (uint e = 0; e < p.ne; e++) mx = max(mx, L.v[e]);
-        for (uint e = 0; e < p.ne; e++) z += exp(L.v[e] - mx);
+    if (p.gating == 0u) {
+        for (uint e = 0; e < p.ne; e++) mx = max(mx, L.v[e] + bs * B.v[e]);
+        for (uint e = 0; e < p.ne; e++) z += exp(L.v[e] + bs * B.v[e] - mx);
     }
     uint sel[MAXK];
     float sw[MAXK];
@@ -30,12 +36,22 @@ void main() {
         for (uint e = 0; e < p.ne; e++) {
             bool taken = false;
             for (uint j = 0; j < i; j++) taken = taken || sel[j] == e;
-            float v = p.sigmoid_ != 0u ? 1.0 / (1.0 + exp(-L.v[e])) : exp(L.v[e] - mx) / z;
+            float le = L.v[e] + bs * B.v[e];
+            float v = p.gating == 1u ? 1.0 / (1.0 + exp(-le)) : p.gating == 2u ? le
+                                                               : exp(le - mx) / z;
             if (!taken && v > bv) { bv = v; best = int(e); }
         }
         sel[i] = uint(best);
         sw[i] = bv;
         sum += bv;
+    }
+    if (p.gating == 2u) {   // softmax of the picks' logits, the largest first in sel order
+        float m2 = sw[0];
+        sum = 0.0;
+        for (uint i = 0; i < p.k; i++) { sw[i] = exp(sw[i] - m2); sum += sw[i]; }
+        for (uint i = 0; i < p.k; i++) sw[i] /= sum;
+        sum = 0.0;
+        for (uint i = 0; i < p.k; i++) sum += sw[i];
     }
     if (p.norm != 0u) sum = max(sum, 6.103515625e-5); else sum = 1.0;
     float sc = p.scale != 0.0 ? p.scale : 1.0;

@@ -1148,6 +1148,38 @@ static void supported_refusals(void) {
     cs.rope_dim = 7;
     TEST_ASSERT(vk_model_supported(&cs, &w0, &mc) != NULL,
                 "vk_model_supported refuses an odd partial-rotary width");
+    /* Row 5-13 (2026-12-09): GPT-OSS's routing (softmax of the picks, a router logit bias),
+     * expert biases, clamped SwiGLU and MXFP4 experts; the biases not beside the MoE split. */
+    {
+        TransformerWeights wg = wm;
+        MoEConfig mg = moe;
+        Config cg = c0;
+        static int mx_types[SR_L];
+        for (int l = 0; l < SR_L; l++) mx_types[l] = GGUF_TYPE_MXFP4;
+        mg.expert_gating_func = MOE_GATING_SOFTMAX_WEIGHT;
+        wg.moe_gate_b = wg.moe_b1 = wg.moe_b2 = wg.moe_b3 = sr_biases;
+        wg.expert_w13_quant_per_layer = wg.expert_w2_quant_per_layer = mx_types;
+        cg.act_type = 3;
+        why = vk_model_supported(&cg, &wg, &mg);
+        char m2[200];
+        snprintf(m2, sizeof(m2), "vk_model_supported takes GPT-OSS's routing, expert biases, "
+                 "clamped SwiGLU and MXFP4 experts (%s)", why ? why : "taken");
+        TEST_ASSERT(why == NULL, m2);
+        static const unsigned char host[SR_L] = { 1, 0 };
+        TEST_ASSERT(vk_model_supported_split(&cg, &wg, &mg, host) != NULL,
+                    "vk_model_supported refuses expert biases beside the MoE split");
+        TEST_ASSERT(vk_model_supported(&cg, &w0, &mc) != NULL,
+                    "vk_model_supported refuses the clamped SwiGLU in a dense model");
+        /* A file-kept Q8_0 table (GPT-OSS's token_embd) with a Q8_0 head runs; with no head
+         * the GPU can upload it does not. */
+        TransformerWeights we = w0;
+        we.embd_f32 = NULL; we.embd_raw = sr_embd; we.embd_raw_type = GGUF_TYPE_Q8_0;
+        TEST_ASSERT(vk_model_supported(&c0, &we, &mc) != NULL,
+                    "vk_model_supported refuses a file-kept table with no head it can upload");
+        we.wcls_raw = sr_embd; we.wcls_raw_type = GGUF_TYPE_Q8_0;
+        TEST_ASSERT(vk_model_supported(&c0, &we, &mc) == NULL,
+                    "vk_model_supported takes a file-kept Q8_0 embedding with a Q8_0 head");
+    }
     TransformerWeights wt = w0;   /* BitNet: ternary projections and both sub-norms */
     static int tern_types[SR_L];
     for (int l = 0; l < SR_L; l++) tern_types[l] = WEIGHT_TYPE_TERNARY;
@@ -1162,10 +1194,10 @@ static void supported_refusals(void) {
         "an attention scale", "-", "-", "-",
         "Llama 4 NoPE layers", "Llama 4 chunked attention",
         "Llama 4 QK L2 norm", "Gemma post-attention norms", "Gemma post-FFN norms",
-        "-", "-", "a quantized embedding kept in the file",
-        "an encoder", "GPT-OSS's gating (softmax of the picks)", "Llama 4's gating",
+        "-", "-", "-",
+        "an encoder", "-", "Llama 4's gating",
         "group-limited routing", "interleaved MoE layers", "routing weights before the FFN",
-        "an expert selection bias", "a router bias", "expert biases", "a ternary output head",
+        "an expert selection bias", "-", "-", "a ternary output head",
         "LayerNorm (Phi-2)", "a parallel attention + FFN block", "an FFN up bias",
         "an FFN down bias", "an attention-norm bias", "a final-norm bias", "a classifier bias",
         "a gateless FFN (no w3)",
@@ -1200,16 +1232,12 @@ static void supported_refusals(void) {
         case 10: c.qk_l2_norm = 1; break;
         case 11: w.rms_post_att_weight = sr_norms; break;
         case 12: w.rms_post_ffn_weight = sr_norms; break;
-        case 15: w.embd_raw = sr_embd; w.embd_raw_type = GGUF_TYPE_Q8_0; break;
         case 16: c.is_encoder = 1; break;
-        case 17: m.expert_gating_func = MOE_GATING_SOFTMAX_WEIGHT; break;
         case 18: m.expert_gating_func = MOE_GATING_LLAMA4; break;
         case 19: m.n_expert_groups = 8; break;
         case 20: m.moe_layer_step = 2; break;
         case 21: m.weight_before_ffn = 1; break;
         case 22: w.moe_probs_b = sr_biases; break;
-        case 23: w.moe_gate_b = sr_biases; break;
-        case 24: w.moe_b1 = w.moe_b2 = w.moe_b3 = sr_biases; break;
         case 25: w.wcls_is_ternary = true; break;
         case 26: c.layer_norm = 1; break;
         case 27: c.parallel_ffn = 1; break;

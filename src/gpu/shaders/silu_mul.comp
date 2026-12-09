@@ -8,6 +8,12 @@ void main() {
     if (i >= p.n) return;
     F32Buf G = F32Buf(p.g), U = F32Buf(p.u);
     float x = G.v[i];
+    if (p.act == 3) {
+        // GPT-OSS's clamped SwiGLU (moe_experts.c's swiglu_oai: alpha 1.702, limit 7).
+        float xc = min(x, 7.0), y = clamp(U.v[i], -7.0, 7.0);
+        G.v[i] = xc / (1.0 + exp(-1.702 * xc)) * (y + 1.0);
+        return;
+    }
     float a = p.act == 1 ? (x > 0.0 ? x * x : 0.0) : x / (1.0 + exp(-x));
     G.v[i] = a * U.v[i];
 }

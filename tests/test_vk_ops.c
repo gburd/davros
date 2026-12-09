@@ -33,6 +33,7 @@
 #include "gpu/vk_model.h"
 #include "math/matmul_trellis.h"
 #include "math/rope.h"
+#include "transformer/mxfp4_dot.h"
 #include "quant/rht.h"
 #include "quant/trellis.h"
 
@@ -76,6 +77,7 @@ static float r16(float f) { return from_f16(to_f16(f)); }
 #define WT_Q4K 3
 #define WT_Q6K 4
 #define WT_Q5K 7   /* Q5_K blocks as GGUF stores them (kquant.glsl) */
+#define WT_MXFP4 8 /* MXFP4 blocks as GGUF stores them, experts only (moe_w.glsl) */
 static const int KQ_TYPES[3] = { WT_Q4K, WT_Q6K, WT_Q5K };   /* the 8-bit K-quant kernels' */
 static const char *kq_name(int wt) {
     return wt == WT_Q4K ? "q4_k" : wt == WT_Q6K ? "q6_k" : "q5_k";
@@ -84,7 +86,7 @@ static float *kq_deq;   /* make_w's K-quant matrix, dequantized, [d][n] */
 
 /* Weight j, element k as the kernels see it. */
 static float wval(int wt, const void *w, int n, int d, int j, int k) {
-    if (wt >= WT_Q4K) return kq_deq[(size_t)j * n + k];
+    if (wt >= WT_Q4K) return kq_deq[(size_t)j * n + k];   /* K-quants and MXFP4 */
     if (wt == 0) return ((const float *)w)[(size_t)j * n + k];
     if (wt == 1) return from_f16(((const uint16_t *)w)[(size_t)j * n + k]);
     const int8_t *q = (const int8_t *)w;
@@ -94,6 +96,7 @@ static float wval(int wt, const void *w, int n, int d, int j, int k) {
 
 static size_t wbytes(int wt, int n, int d) {
     size_t e = (size_t)n * d;
+    if (wt == WT_MXFP4) return e / 32 * 17;
     if (wt == WT_Q4K) return e / 256 * 144;
     if (wt == WT_Q5K) return e / 256 * 176;
     if (wt == WT_Q6K) return e / 256 * 210;
@@ -136,7 +139,21 @@ static void *q6k_planes(const void *w, int n, int d) {
     return h;
 }
 
+/* A random MXFP4 matrix (GPT-OSS's experts): random codes, exponents 120..129 (scales 2^-9 ..
+ * 2^0, as the 20B's experts' range), the reference from the CPU's tn_dequant_mxfp4. */
+static void *make_mxfp4(int n, int d) {
+    size_t nb = (size_t)n * d / 32;
+    unsigned char *w = (unsigned char *)malloc(nb * 17);
+    for (size_t i = 0; i < nb * 17; i++) { rng = rng * 1664525u + 1013904223u; w[i] = (unsigned char)(rng >> 24); }
+    for (size_t b = 0; b < nb; b++) w[b * 17] = (unsigned char)(120 + (w[b * 17] % 10));
+    free(kq_deq);
+    kq_deq = (float *)malloc((size_t)n * d * sizeof(float));
+    tn_dequant_mxfp4(kq_deq, w, (size_t)n * d);
+    return w;
+}
+
 static void *make_w(int wt, int n, int d) {
+    if (wt == WT_MXFP4) return make_mxfp4(n, d);
     if (wt >= WT_Q4K) return make_kq(wt, n, d);
     void *w = malloc(wbytes(wt, n, d));
     for (size_t i = 0; i < (size_t)n * d; i++) {
@@ -329,10 +346,10 @@ static void test_moe_mv(VkCtx *vk) {
     VkPipe *pmm = vk_pipe_new(vk, VKS_MOE_MM, VKS_MOE_MM_LEN, sizeof(PMoeMm), NULL, 0);
     VkPipe *pmv = vk_pipe_new(vk, VKS_MOE_MV, VKS_MOE_MV_LEN, sizeof(PMoeMm), NULL, 0);
     TEST_ASSERT(pmm && pmv, "moe_mm and moe_mv pipelines");
-    static const int wts[5] = { 0, 1, 2, WT_Q4K, WT_Q6K };
-    static const char *wn[5] = { "f32", "f16", "q8_0", "q4_k", "q6_k" };
+    static const int wts[6] = { 0, 1, 2, WT_Q4K, WT_Q6K, WT_MXFP4 };
+    static const char *wn[6] = { "f32", "f16", "q8_0", "q4_k", "q6_k", "mxfp4" };
     enum { NE = 6, XROWS = 4 };
-    for (int ti = 0; pmm && pmv && ti < 5; ti++)
+    for (int ti = 0; pmm && pmv && ti < 6; ti++)
         for (int ei = 0; ei < 2; ei++) {
             int wt = wts[ti], n = wt == WT_Q6K ? 512 : 256, d = 200, E = ei ? 16 : 8;
             /* Every expert's matrix: make_w draws one (and kq_deq for K-quants), kept apart. */
@@ -408,6 +425,99 @@ static void test_moe_mv(VkCtx *vk) {
             free(wall); free(ref); free(x); free(a); free(b);
         }
     vk_pipe_free(vk, pmm); vk_pipe_free(vk, pmv);
+}
+
+/* GPT-OSS's MoE pieces (row 5-13, 2026-12-09): moe_route.comp's gating 2 (top 4 of 32 by raw
+ * logit plus a per-expert logit bias, then a softmax of the 4 picks: moe_router.c's
+ * SOFTMAX_WEIGHT order), moe_bias.comp on sorted and scattered rows, and silu_mul.comp's act 3
+ * (moe_experts.c's swiglu_oai, inputs past its clamps at 7). Each against a C reference: the
+ * picks exactly, the values within 1e-6 relative. */
+static void test_gpt_oss_moe(VkCtx *vk) {
+    typedef struct { uint64_t logits, pick, wgt; uint32_t rows, ne, k, gating, norm; float scale;
+                     uint64_t bias; } PRoute;
+    typedef struct { uint64_t out, b, eid, er; uint32_t rows, d, scatter; } PBias;
+    typedef struct { uint64_t g, u; uint32_t n, act; } PSilu;
+    enum { R = 5, NE = 32, K = 4, D = 24, E = R * K, N = 64 };
+    const uint32_t loc[1] = { 64 };
+    VkPipe *pr = vk_pipe_new(vk, VKS_MOE_ROUTE, VKS_MOE_ROUTE_LEN, sizeof(PRoute), loc, 1);
+    VkPipe *pb = vk_pipe_new(vk, VKS_MOE_BIAS, VKS_MOE_BIAS_LEN, sizeof(PBias), loc, 1);
+    VkPipe *ps = vk_pipe_new(vk, VKS_SILU_MUL, VKS_SILU_MUL_LEN, sizeof(PSilu), loc, 1);
+    TEST_ASSERT(pr && pb && ps, "moe_route, moe_bias and silu_mul pipelines");
+    float lg[R * NE], bias[NE], wgt[E], eb[NE * D], y[E * D], yb[E * D], g[N], u[N], gg[N];
+    int pick[E], eid[E], er[E];
+    for (int i = 0; i < R * NE; i++) lg[i] = 3.0f * frand();
+    for (int e = 0; e < NE; e++) bias[e] = frand();
+    for (int i = 0; i < NE * D; i++) eb[i] = frand();
+    for (int i = 0; i < E * D; i++) y[i] = frand();
+    for (int i = 0; i < E; i++) { eid[i] = (i * 7) % NE; er[i] = (i * 3 + 2) % E; }
+    for (int i = 0; i < N; i++) { g[i] = 12.0f * frand(); u[i] = 12.0f * frand(); }
+    VkBuf *bl = vk_buf_new(vk, sizeof(lg), 0), *bbias = vk_buf_new(vk, sizeof(bias), 0);
+    VkBuf *bp = vk_buf_new(vk, sizeof(pick), 0), *bw = vk_buf_new(vk, sizeof(wgt), 0);
+    VkBuf *beb = vk_buf_new(vk, sizeof(eb), 0), *by = vk_buf_new(vk, sizeof(y), 0);
+    VkBuf *bi = vk_buf_new(vk, sizeof(eid) * 2, 0), *bg = vk_buf_new(vk, sizeof(g), 0);
+    VkBuf *bu = vk_buf_new(vk, sizeof(u), 0);
+    int ok = pr && pb && ps && bl && bbias && bp && bw && beb && by && bi && bg && bu;
+    double worst[3] = { 0, 0, 0 };
+    int picks_same = ok;
+    for (int scatter = 0; ok && scatter < 2; scatter++) {
+        vk_upload(vk, bl, 0, lg, sizeof(lg)); vk_upload(vk, bbias, 0, bias, sizeof(bias));
+        vk_upload(vk, beb, 0, eb, sizeof(eb)); vk_upload(vk, by, 0, y, sizeof(y));
+        vk_upload(vk, bi, 0, eid, sizeof(eid)); vk_upload(vk, bi, sizeof(eid), er, sizeof(er));
+        vk_upload(vk, bg, 0, g, sizeof(g)); vk_upload(vk, bu, 0, u, sizeof(u));
+        PRoute a = { vk_buf_addr(bl), vk_buf_addr(bp), vk_buf_addr(bw), R, NE, K, 2, 0, 0.0f,
+                     vk_buf_addr(bbias) };
+        PBias b = { vk_buf_addr(by), vk_buf_addr(beb), vk_buf_addr(bi), vk_buf_addr(bi) + sizeof(eid),
+                    E, D, (uint32_t)scatter };
+        PSilu c = { vk_buf_addr(bg), vk_buf_addr(bu), N, 3 };
+        vk_begin(vk);
+        vk_dispatch(vk, pr, &a, 1, 1, 1);
+        vk_dispatch(vk, pb, &b, (E * D + 63) / 64, 1, 1);
+        vk_dispatch(vk, ps, &c, (N + 63) / 64, 1, 1);
+        ok = vk_submit_wait(vk) == 0 && vk_download(vk, bp, 0, pick, sizeof(pick)) == 0 &&
+             vk_download(vk, bw, 0, wgt, sizeof(wgt)) == 0 &&
+             vk_download(vk, by, 0, yb, sizeof(yb)) == 0 &&
+             vk_download(vk, bg, 0, gg, sizeof(gg)) == 0;
+        for (int r = 0; ok && r < R; r++) {
+            /* moe_router.c: raw logits plus the bias, top K (lowest index on a tie), softmax. */
+            float sc[NE], sel[K], mx, sum = 0.0f;
+            int used[NE] = { 0 };
+            for (int e = 0; e < NE; e++) sc[e] = lg[r * NE + e] + bias[e];
+            for (int i = 0; i < K; i++) {
+                int best = -1;
+                for (int e = 0; e < NE; e++)
+                    if (!used[e] && (best < 0 || sc[e] > sc[best])) best = e;
+                used[best] = 1;
+                picks_same &= pick[r * K + i] == best;
+                sel[i] = sc[best];
+            }
+            mx = sel[0];
+            for (int i = 0; i < K; i++) { sel[i] = expf(sel[i] - mx); sum += sel[i]; }
+            for (int i = 0; i < K; i++)
+                worst[0] = fmax(worst[0], fabs(wgt[r * K + i] - sel[i] / sum));
+        }
+        for (int i = 0; ok && i < E; i++) {
+            const int o = scatter ? er[i] : i;
+            for (int j = 0; j < D; j++) {
+                const float want = y[o * D + j] + eb[eid[i] * D + j];
+                worst[1] = fmax(worst[1], fabs(yb[o * D + j] - want) / fmax(1.0, fabs(want)));
+            }
+        }
+        for (int i = 0; ok && i < N; i++) {
+            const float x = g[i] < 7.0f ? g[i] : 7.0f;
+            const float v = u[i] < -7.0f ? -7.0f : u[i] > 7.0f ? 7.0f : u[i];
+            const float want = x / (1.0f + expf(-1.702f * x)) * (v + 1.0f);
+            worst[2] = fmax(worst[2], fabs(gg[i] - want) / fmax(1.0, fabs(want)));
+        }
+    }
+    printf("  GPT-OSS MoE pieces: picks %s, weights %.1e, expert bias %.1e, swiglu_oai %.1e\n",
+           picks_same ? "same" : "differ", worst[0], worst[1], worst[2]);
+    TEST_ASSERT(ok && picks_same, "moe_route's softmax-of-the-picks gating picks as moe_router.c");
+    TEST_ASSERT(ok && worst[0] < 1e-6, "moe_route's softmax-of-the-picks weights match the CPU's");
+    TEST_ASSERT(ok && worst[1] < 1e-6, "moe_bias adds each entry's expert bias (sorted, scattered)");
+    TEST_ASSERT(ok && worst[2] < 1e-6, "silu_mul's act 3 is moe_experts.c's swiglu_oai");
+    VkBuf *bf[] = { bl, bbias, bp, bw, beb, by, bi, bg, bu };
+    for (size_t i = 0; i < sizeof(bf) / sizeof(bf[0]); i++) vk_buf_free(vk, bf[i]);
+    vk_pipe_free(vk, pr); vk_pipe_free(vk, pb); vk_pipe_free(vk, ps);
 }
 
 /* RoPE (rope.comp) against the CPU's (math/rope.c, apply_rope_ex) on one random
@@ -1675,6 +1785,7 @@ int main(void) {
     VkPipe *const tp4[4] = { pv, pm, pc, ps };
     test_tern(vk, tp4);
     test_moe_mv(vk);
+    test_gpt_oss_moe(vk);
     vk_pipe_free(vk, pv); vk_pipe_free(vk, pm); vk_pipe_free(vk, pc); vk_pipe_free(vk, ps);
     free(kq_deq);
     vk_close(vk);

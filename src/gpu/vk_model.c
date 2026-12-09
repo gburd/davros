@@ -126,7 +126,13 @@ typedef char pattn_fits_check[sizeof(PAttn) <= 128 ? 1 : -1];
 typedef struct { uint64_t part, out; uint32_t rows, nq, hd, n_split; uint64_t blocks; } PAttnReduce;
 typedef struct { uint64_t g, u; uint32_t n, act; } PSilu;
 typedef struct { uint64_t q, k, qn, kn; uint32_t rows, nq, nk, hd; float eps; } PQkNorm;
-typedef struct { uint64_t logits, pick, wgt; uint32_t rows, ne, k, sigmoid, norm; float scale; } PMoeRoute;
+typedef struct {
+    uint64_t logits, pick, wgt;
+    uint32_t rows, ne, k, gating, norm;   /* gating: 0 softmax, 1 sigmoid, 2 softmax of picks */
+    float scale;
+    uint64_t bias;
+} PMoeRoute;
+typedef struct { uint64_t out, b, eid, er; uint32_t rows, d, scatter; } PMoeBias;
 typedef struct { uint64_t pick, eid, xr, er, ofs; uint32_t n, ne, k; } PMoeSort;
 typedef struct { uint64_t w, x, out, eid, xr, er, wstride; uint32_t n, d, rows, wtype, gather, scatter; } PMoeMm;
 typedef struct { uint64_t x, y, wgt; uint32_t rows, dim, k; } PMoeCombine;
@@ -237,7 +243,7 @@ int vk_q5k_native(const VkCtx *vk) {
  * WT_TR, trellis codes, has kernels of its own (trellis_*.comp): it never
  * reaches the matmul shaders' wtype. */
 enum { WT_F32 = 0, WT_F16 = 1, WT_Q8_0 = 2, WT_Q4K = 3, WT_Q6K = 4, WT_TR = 5, WT_TERN = 6,
-       WT_Q5K = 7 };
+       WT_Q5K = 7, WT_MXFP4 = 8 };   /* WT_MXFP4: experts only (moe_w.glsl) */
 
 /* matmul_kq_cm's CS_ALIAS (spec constant 9) for weight type t, before kq_cs_probe: stage the
  * output in the input rows' quants (1) or its own array (0). On for Q4_K, where it saves the
@@ -305,6 +311,7 @@ typedef struct {
     /* A MoE layer (w1, w2, w3 NULL): the F32 router [ne][dim] and every
      * expert's gate, up and down stacked, expert e at e x the stride. */
     VkBuf *router, *e1, *e2, *e3;
+    VkBuf *rb, *eb1, *eb3, *eb2;  /* router logit bias [ne], experts' [ne][width] (GPT-OSS) */
     int    te13, te2;             /* their shader weight types */
     size_t s13, s2;               /* bytes per expert */
     VkTr *tr[7];                  /* trellis forms of q, k, v, o, 1, 2, 3 (NULL: not trellis) */
@@ -359,10 +366,11 @@ struct VkModel {
     VkPipe *p_attn_rows;                  /* NULL for head widths other than 64 and 128 */
     VkPipe *p_qk_norm;
     VkPipe *p_moe_route, *p_moe_sort, *p_moe_mm, *p_moe_combine;   /* MoE models only */
+    VkPipe *p_moe_bias;                   /* the experts' biases (GPT-OSS) */
     VkPipe *p_moe_mv;                     /* moe_mm's work for up to MOE_MV_ENTRIES entries */
     int moe_mv_on;                        /* 0: DAVROS_VK_MOE_MV=0, moe_mm for every step */
     int ne, top_k, ehid;                  /* experts, picks per row, expert hidden width (MoE) */
-    int gating_sigmoid, norm_topk;
+    int gating, norm_topk;                /* moe_route.comp's gating and norm */
     float wscale;
     VkBuf *rlog, *pick, *wgt, *eid, *exr, *eer, *eofs, *eh, *eh2, *ey;   /* MoE scratch */
     int n_blocks, n_rest;                 /* this step: attn_rows blocks, rows left to attn (meta) */
@@ -471,9 +479,13 @@ static int expert_type(int gguf) {
     case GGUF_TYPE_Q8_0: return 2;
     case GGUF_TYPE_Q4_K: return 3;
     case GGUF_TYPE_Q6_K: return 4;
+    case GGUF_TYPE_MXFP4: return WT_MXFP4;
     default: return -1;
     }
 }
+
+/* Whether expert type t (expert_type) is a 256-element K-quant block. */
+static int expert_kq(int t) { return t == WT_Q4K || t == WT_Q6K; }
 
 /* Whether layer l's FFN is the host's (the MoE split, DvHostFfn). */
 static int host_layer(const unsigned char *host, int l) { return host && host[l]; }
@@ -503,19 +515,24 @@ static const char *moe_supported(const Config *cfg, const TransformerWeights *w,
     if (mc->n_shared_experts > 0) return "shared experts are not on the GPU path yet";
     if (mc->num_experts_per_tok > MOE_MAXK || mc->num_experts > MOE_MAXE || mc->num_experts_per_tok < 1)
         return "more experts per token than the GPU router takes";
-    /* Routing moe_route.comp does not do (GPT-OSS, Llama 4, DeepSeek-V3),
-     * whatever else refuses those models today. */
+    /* Routing moe_route.comp does not do (Llama 4, DeepSeek-V3), whatever else refuses those
+     * models today. */
     if (mc->expert_gating_func != 0 && mc->expert_gating_func != MOE_GATING_SOFTMAX &&
-        mc->expert_gating_func != MOE_GATING_SIGMOID)
-        return "only softmax and sigmoid expert gating run on the GPU";
+        mc->expert_gating_func != MOE_GATING_SIGMOID &&
+        mc->expert_gating_func != MOE_GATING_SOFTMAX_WEIGHT)
+        return "only softmax, sigmoid and softmax-of-the-picks expert gating run on the GPU";
     if (mc->n_expert_groups > 1 || mc->moe_layer_step > 0 || mc->weight_before_ffn)
         return "group-limited routing, interleaved MoE layers and routing weights before the FFN "
                "are not on the GPU path yet";
-    for (int l = 0; l < cfg->n_layers; l++)
-        if ((w->moe_probs_b && w->moe_probs_b[l]) || (w->moe_gate_b && w->moe_gate_b[l]) ||
-            (w->moe_b1 && w->moe_b1[l]) || (w->moe_b2 && w->moe_b2[l]) ||
-            (w->moe_b3 && w->moe_b3[l]))
-            return "router and expert biases are not on the GPU path yet";
+    /* A router logit bias and the experts' biases (GPT-OSS) run; a selection-only bias
+     * (DeepSeek-V3's moe_probs_b) does not. The MoE split's host experts and cache take none. */
+    for (int l = 0; l < cfg->n_layers; l++) {
+        if (w->moe_probs_b && w->moe_probs_b[l])
+            return "an expert selection bias (DeepSeek-V3) is not on the GPU path yet";
+        if (host && ((w->moe_gate_b && w->moe_gate_b[l]) || (w->moe_b1 && w->moe_b1[l]) ||
+                     (w->moe_b2 && w->moe_b2[l]) || (w->moe_b3 && w->moe_b3[l])))
+            return "router and expert biases do not run beside the MoE split yet";
+    }
     for (int l = 0; l < cfg->n_layers; l++)
         if (w->moe_shared_gate && w->moe_shared_gate[l])
             return "a gated shared expert (Qwen2-MoE) is not on the GPU path yet";
@@ -526,8 +543,10 @@ static const char *moe_supported(const Config *cfg, const TransformerWeights *w,
         if (host_layer(host, l)) continue;
         int a = w->expert_w13_quant_per_layer[l], b = w->expert_w2_quant_per_layer[l];
         if (expert_type(a) < 0 || expert_type(b) < 0)
-            return "only F32, F16, Q8_0, Q4_K and Q6_K expert weights run on the GPU so far";
-        if ((expert_type(a) >= 3 && cfg->dim % 256) || (expert_type(b) >= 3 && mc->expert_hidden_dim % 256))
+            return "only F32, F16, Q8_0, Q4_K, Q6_K and MXFP4 expert weights run on the GPU so "
+                   "far";
+        if ((expert_kq(expert_type(a)) && cfg->dim % 256) ||
+            (expert_kq(expert_type(b)) && mc->expert_hidden_dim % 256))
             return "K-quant experts need widths that are multiples of 256";
     }
     return NULL;
@@ -571,8 +590,10 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
         return "Gemma's scales and soft caps are not on the GPU path yet";
     if (cfg->nope_step > 0 || cfg->attn_chunk > 0 || cfg->qk_l2_norm)
         return "Llama 4's chunked and NoPE attention is not on the GPU path yet";
-    if (cfg->act_type != 0 && cfg->act_type != 1)
-        return "only SiLU and ReLU^2 gates run on the GPU";
+    /* act_type 3 (GPT-OSS's clamped SwiGLU) is the experts' alone: a model with it has no
+     * dense FFN (moe_supported refuses leading dense layers and interleaved MoE layers). */
+    if (cfg->act_type != 0 && cfg->act_type != 1 && !(cfg->act_type == 3 && mc && mc->is_moe))
+        return "only SiLU and ReLU^2 gates (and GPT-OSS's experts' clamped SwiGLU) run on the GPU";
     if (cfg->layer_norm || cfg->parallel_ffn)
         return "LayerNorm and the parallel attention + FFN block (Phi-2) are not on the GPU path "
                "yet";
@@ -597,8 +618,10 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
         return "per-layer head and FFN widths (Gemma 4) are not on the GPU path yet";
     if (cfg->kv_heads_global > 0)
         return "per-layer KV head counts (Gemma 4) are not on the GPU path yet";
-    if (w->embd_raw)
-        return "a quantized embedding table kept in the file is not on the GPU path yet";
+    /* A table kept in the file (GPT-OSS's Q8_0 token_embd): each row decodes through the
+     * host's dequant (embed_row), as the CPU's embed_token_raw. */
+    if (w->embd_raw && (!g_host->dequant || gguf_row_bytes((GGUFType)w->embd_raw_type, 32) == 0))
+        return "a quantized embedding table of a type the host cannot decode";
     for (int l = 0; l < cfg->n_layers; l++) {
         if ((w->rms_post_att_weight && w->rms_post_att_weight[l]) ||
             (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l]))
@@ -635,8 +658,29 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
                 return "a trellis matrix's Hadamard factor is wider than the GPU rotation takes";
         }
     }
-    if (!w->embd_f32 && !w->token_embedding_table) return "no embedding table";
+    if (!w->embd_f32 && !w->token_embedding_table && !w->embd_raw) return "no embedding table";
+    /* The F16 head copy (upload_cls) reads wcls, the BF16 table or embd_f32: a file-kept
+     * table needs its own head (wcls_raw, GPT-OSS's output.weight) or a BF16 wcls. */
+    if (w->embd_raw && !w->wcls && !w->token_embedding_table && !w->embd_f32 &&
+        !(w->wcls_raw && (w->wcls_raw_type == GGUF_TYPE_Q8_0 || w->wcls_raw_type == GGUF_TYPE_Q6_K ||
+                          w->wcls_raw_type == GGUF_TYPE_Q4_K)))
+        return "no classifier the GPU can upload";
     return NULL;
+}
+
+/* Token t's embedding row into out (dim floats): from the table the file keeps (embd_raw,
+ * decoded by the host's dequant, as the CPU's embed_token_raw; a row that does not decode
+ * becomes zeros, as there), else embd_f32 or the BF16 table (DvHost.embed_token). */
+static void embed_row(const VkModel *m, float *out, int t) {
+    const TransformerWeights *w = m->w;
+    if (!w->embd_raw) {
+        g_host->embed_token(out, t, w->embd_f32, w->token_embedding_table, m->dim);
+        return;
+    }
+    const size_t rb = gguf_row_bytes((GGUFType)w->embd_raw_type, (size_t)m->dim);
+    const unsigned char *row = (const unsigned char *)w->embd_raw + (size_t)t * rb;
+    if (g_host->dequant(out, row, w->embd_raw_type, (size_t)m->dim) != 0)
+        memset(out, 0, (size_t)m->dim * sizeof(float));
 }
 
 int vk_q8_0_source_type(int weight_type) {
@@ -1064,6 +1108,7 @@ static size_t device_weight_bytes(int wt, int n, int d) {
     if (wt == WT_Q4K) return e / 256 * 144;
     if (wt == WT_Q5K) return e / 256 * 176;
     if (wt == WT_Q6K) return e / 256 * 212;
+    if (wt == WT_MXFP4) return e / 32 * 17;
     return weight_bytes(wt, n, d);
 }
 
@@ -1161,7 +1206,8 @@ void vk_model_free(VkModel *m) {
         Layer *y = &m->L[l];
         VkBuf *bs[] = { y->wq, y->wk, y->wv, y->wo, y->w1, y->w2, y->w3, y->rms_att, y->rms_ffn,
                         y->bq, y->bk, y->bv, y->bo, y->sinks, y->qn, y->kn,
-                        y->router, y->e1, y->e2, y->e3, y->sub_att, y->sub_ffn,
+                        y->router, y->e1, y->e2, y->e3, y->rb, y->eb1, y->eb3, y->eb2,
+                        y->sub_att, y->sub_ffn,
                         y->c_e1, y->c_e3, y->c_e2 };
         for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
         free(y->slot_of);
@@ -1184,9 +1230,9 @@ void vk_model_free(VkModel *m) {
     free(m->c_hwgt);
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm,
                      m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine, m->p_moe_mv,
-                     m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8, m->p_rms_q8,
-                     m->p_matmul_kq_cm[0], m->p_matmul_kq_cm[1], m->p_matmul_kq_cm[2],
-                     m->p_matmul_kq_cm[3] };
+                     m->p_moe_bias, m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8,
+                     m->p_rms_q8, m->p_matmul_kq_cm[0], m->p_matmul_kq_cm[1],
+                     m->p_matmul_kq_cm[2], m->p_matmul_kq_cm[3] };
     for (size_t i = 0; i < sizeof(ps) / sizeof(*ps); i++) vk_pipe_free(c, ps[i]);
     for (int i = 0; i < MVQ_N; i++) vk_pipe_free(c, m->p_matvec_q8[i]);
     for (int i = 0; i < MVQ_N; i++) vk_pipe_free(c, m->p_matvec_kq[i]);
@@ -1502,7 +1548,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         m->ne = mc->num_experts;
         m->top_k = mc->num_experts_per_tok;
         m->ehid = mc->expert_hidden_dim;
-        m->gating_sigmoid = mc->expert_gating_func == MOE_GATING_SIGMOID;
+        m->gating = mc->expert_gating_func == MOE_GATING_SIGMOID ? 1
+                    : mc->expert_gating_func == MOE_GATING_SOFTMAX_WEIGHT ? 2 : 0;
         m->norm_topk = mc->expert_weights_norm != 0;
         m->wscale = mc->expert_weights_scale;
     }
@@ -1750,7 +1797,11 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         const char *mv = getenv("DAVROS_VK_MOE_MV");
         m->moe_mv_on = !(mv && mv[0] == '0');
         vk_pipe_set_name(m->p_moe_mv, "moe_mv");
-        if (!m->p_moe_route || !m->p_moe_sort || !m->p_moe_mm || !m->p_moe_combine || !m->p_moe_mv)
+        m->p_moe_bias = vk_pipe_new(vk, VKS_MOE_BIAS, VKS_MOE_BIAS_LEN, (uint32_t)sizeof(PMoeBias),
+                                    local, 1);
+        vk_pipe_set_name(m->p_moe_bias, "moe_bias");
+        if (!m->p_moe_route || !m->p_moe_sort || !m->p_moe_mm || !m->p_moe_combine || !m->p_moe_mv ||
+            !m->p_moe_bias)
             FAIL("could not create the MoE pipelines");
     }
     m->p_add    = vk_pipe_new(vk, VKS_ADD, VKS_ADD_LEN, 24, local, 1);
@@ -1825,6 +1876,15 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             y->e3 = upload_experts(m, w->moe_w3[l], g13, m->ne, dim, m->ehid, &y->s13);
             y->e2 = upload_experts(m, w->moe_w2[l], g2, m->ne, m->ehid, dim, &y->s2);
             if (!y->router || !y->e1 || !y->e2 || !y->e3) FAIL("out of device memory uploading the experts");
+            const size_t ne = (size_t)m->ne, eh = (size_t)m->ehid;
+            if (w->moe_gate_b && w->moe_gate_b[l]) y->rb = upload(m, w->moe_gate_b[l], ne * 4);
+            if (w->moe_b1 && w->moe_b1[l]) y->eb1 = upload(m, w->moe_b1[l], ne * eh * 4);
+            if (w->moe_b3 && w->moe_b3[l]) y->eb3 = upload(m, w->moe_b3[l], ne * eh * 4);
+            if (w->moe_b2 && w->moe_b2[l]) y->eb2 = upload(m, w->moe_b2[l], ne * (size_t)dim * 4);
+            if ((w->moe_gate_b && w->moe_gate_b[l] && !y->rb) ||
+                (w->moe_b1 && w->moe_b1[l] && !y->eb1) || (w->moe_b3 && w->moe_b3[l] && !y->eb3) ||
+                (w->moe_b2 && w->moe_b2[l] && !y->eb2))
+                FAIL("out of device memory uploading the expert biases");
         } else {
             y->w1 = upload_proj(m, y, 4, w->w1[l], w->w1_type[l], y->t1, dim, hid,
                                  tscale(w->s1, l));
@@ -2069,6 +2129,10 @@ static size_t layer_dev_bytes(const Config *cfg, const TransformerWeights *w, co
         const int c = expert_type(w->expert_w2_quant_per_layer[l]);
         b += ne * (size_t)dim * 4;
         b += 2 * ne * device_weight_bytes(a, dim, eh) + ne * device_weight_bytes(c, eh, dim);
+        if (w->moe_gate_b && w->moe_gate_b[l]) b += ne * 4;
+        if (w->moe_b1 && w->moe_b1[l]) b += ne * (size_t)eh * 4;
+        if (w->moe_b3 && w->moe_b3[l]) b += ne * (size_t)eh * 4;
+        if (w->moe_b2 && w->moe_b2[l]) b += ne * (size_t)dim * 4;
     }
     /* Step 3: the norms, biases and QK-norm weights. */
     b += 2 * (size_t)dim * 4;
@@ -2178,7 +2242,7 @@ int vk_model_attention(const VkModel *m) { return m ? m->attn_kind : VK_ATTN_HEA
 void vk_model_profile_report(VkModel *m, FILE *f) {
     if (!m) return;
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm,
-                     m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine, m->p_moe_mv,
+                     m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine, m->p_moe_mv, m->p_moe_bias,
                      m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8, m->p_rms_q8,
                      m->p_matmul_kq_cm[0], m->p_matmul_kq_cm[1], m->p_matmul_kq_cm[2],
                      m->p_matmul_kq_cm[3],
@@ -2468,6 +2532,13 @@ static void moe_mm(VkModel *m, uint64_t w, int wt, size_t stride, const VkBuf *x
         vk_dispatch(m->vk, m->p_moe_mm, &p, (uint32_t)(d + 63) / 64, (uint32_t)(E + 31) / 32, 1);
 }
 
+/* out's sorted entries (scatter: entry-order rows) += their expert's row of b (moe_bias.comp). */
+static void moe_bias(VkModel *m, VkBuf *out, uint64_t b, int E, int d, int scatter) {
+    PMoeBias p = { vk_buf_addr(out), b, vk_buf_addr(m->eid), vk_buf_addr(m->eer), (uint32_t)E,
+                   (uint32_t)d, (uint32_t)scatter };
+    vk_dispatch(m->vk, m->p_moe_bias, &p, (uint32_t)(((size_t)E * d + LOCAL - 1) / LOCAL), 1, 1);
+}
+
 /* A MoE layer's FFN for n rows of xb (normed), added into x (2026-11-19):
  * the router's logits (one matmul over the F32 router), the top-k picks
  * and weights per row, the (row, pick) entries grouped by expert, then
@@ -2477,13 +2548,19 @@ static void moe_mm(VkModel *m, uint64_t w, int wt, size_t stride, const VkBuf *x
 /* A MoE layer's router and experts on the device: the router [ne][dim]
  * F32, then gate (e1), up (e3) and down (e2) of every expert at their
  * strides, as upload_experts lays them out. */
-typedef struct { uint64_t router, e1, e3, e2; int te13, te2; size_t s13, s2; } ExpSet;
+typedef struct {
+    uint64_t router, e1, e3, e2;
+    int te13, te2;
+    size_t s13, s2;
+    uint64_t rb, eb1, eb3, eb2;   /* biases (GPT-OSS), 0: none */
+} ExpSet;
 
 static void record_moe_set(VkModel *m, const ExpSet *y, int n);
 
 static void record_moe(VkModel *m, const Layer *y, int n) {
     ExpSet es = { vk_buf_addr(y->router), vk_buf_addr(y->e1), vk_buf_addr(y->e3),
-                  vk_buf_addr(y->e2), y->te13, y->te2, y->s13, y->s2 };
+                  vk_buf_addr(y->e2), y->te13, y->te2, y->s13, y->s2, kv_addr(y->rb),
+                  kv_addr(y->eb1), kv_addr(y->eb3), kv_addr(y->eb2) };
     record_moe_set(m, &es, n);
 }
 
@@ -2499,8 +2576,9 @@ static void record_moe_set(VkModel *m, const ExpSet *y, int n) {
     else
         vk_dispatch(m->vk, m->p_matmul, &pg, ((uint32_t)m->ne + 63) / 64, ((uint32_t)n + 63) / 64, 1);
     vk_barrier(m->vk);
-    PMoeRoute pr = { vk_buf_addr(m->rlog), vk_buf_addr(m->pick), vk_buf_addr(m->wgt), (uint32_t)n, (uint32_t)m->ne,
-                     (uint32_t)k, (uint32_t)m->gating_sigmoid, (uint32_t)m->norm_topk, m->wscale };
+    PMoeRoute pr = { vk_buf_addr(m->rlog), vk_buf_addr(m->pick), vk_buf_addr(m->wgt), (uint32_t)n,
+                     (uint32_t)m->ne, (uint32_t)k, (uint32_t)m->gating, (uint32_t)m->norm_topk,
+                     m->wscale, y->rb };
     vk_dispatch(m->vk, m->p_moe_route, &pr, (uint32_t)(n + LOCAL - 1) / LOCAL, 1, 1);
     vk_barrier(m->vk);
     PMoeSort ps = { vk_buf_addr(m->pick), vk_buf_addr(m->eid), vk_buf_addr(m->exr), vk_buf_addr(m->eer),
@@ -2510,11 +2588,17 @@ static void record_moe_set(VkModel *m, const ExpSet *y, int n) {
     moe_mm(m, y->e1, y->te13, y->s13, m->xb, m->eh, dim, m->ehid, E, 1, 0);
     moe_mm(m, y->e3, y->te13, y->s13, m->xb, m->eh2, dim, m->ehid, E, 1, 0);
     vk_barrier(m->vk);
+    if (y->eb1 || y->eb3) {
+        if (y->eb1) moe_bias(m, m->eh, y->eb1, E, m->ehid, 0);
+        if (y->eb3) moe_bias(m, m->eh2, y->eb3, E, m->ehid, 0);
+        vk_barrier(m->vk);
+    }
     PSilu pa = { vk_buf_addr(m->eh), vk_buf_addr(m->eh2), (uint32_t)(E * m->ehid), (uint32_t)cfg->act_type };
     vk_dispatch(m->vk, m->p_silu, &pa, (uint32_t)((E * m->ehid + LOCAL - 1) / LOCAL), 1, 1);
     vk_barrier(m->vk);
     moe_mm(m, y->e2, y->te2, y->s2, m->eh, m->ey, m->ehid, dim, E, 0, 1);
     vk_barrier(m->vk);
+    if (y->eb2) { moe_bias(m, m->ey, y->eb2, E, dim, 1); vk_barrier(m->vk); }
     PMoeCombine pc = { vk_buf_addr(m->x), vk_buf_addr(m->ey), vk_buf_addr(m->wgt), (uint32_t)n, (uint32_t)dim,
                        (uint32_t)k };
     vk_dispatch(m->vk, m->p_moe_combine, &pc, (uint32_t)((n * dim + LOCAL - 1) / LOCAL), 1, 1);
@@ -2909,7 +2993,7 @@ static void record_stream_ffn(VkModel *m, const Layer *y, int i, int n) {
     vk_dispatch(m->vk, m->p_rms, &pf, (uint32_t)n, 1, 1);
     vk_barrier(m->vk);
     ExpSet es = { base + sl->router, base + sl->e1, base + sl->e3, base + sl->e2,
-                  sl->te13, sl->te2, sl->s13, sl->s2 };
+                  sl->te13, sl->te2, sl->s13, sl->s2, 0, 0, 0, 0 };
     record_moe_set(m, &es, n);
 }
 
@@ -3689,7 +3773,7 @@ int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, cons
         if (m->first) {
             int t = tokens[r];
             if (t < 0 || t >= m->vocab) memset(xh + (size_t)r * dim, 0, (size_t)dim * 4);
-            else g_host->embed_token(xh + (size_t)r * dim, t, m->w->embd_f32, m->w->token_embedding_table, dim);
+            else embed_row(m, xh + (size_t)r * dim, t);
         }
         posb[r] = pos[r];
         slotb[r] = slot[r];
