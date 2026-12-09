@@ -478,7 +478,8 @@ static void test_pick_stable_noise(void) {
     int old_n[3] = { 0, 0, 0 }, new_n[3] = { 0, 0, 0 }, far_n[3] = { 0, 0, 0 };
     for (int s = 0; s < 1000; s++) {
         PlacementFit r[PLACEMENT_PROBE_ROUNDS], q[PLACEMENT_PROBE_ROUNDS];
-        for (int k = 0; k < PLACEMENT_PROBE_ROUNDS; k++) r[k] = noisy_round(&seed, near_t, 0.06, 16);
+        for (int k = 0; k < PLACEMENT_PROBE_ROUNDS; k++)
+            r[k] = noisy_round(&seed, near_t, 0.06, 16);
         for (int k = 0; k < PLACEMENT_PROBE_ROUNDS; k++) q[k] = noisy_round(&seed, far_t, 0.06, 16);
         old_n[placement_pick_fit(&r[0], PLACEMENT_DATA_MARGIN, NULL, NULL)]++;
         PlacementChoice c;

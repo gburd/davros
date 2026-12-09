@@ -50,7 +50,8 @@ timeout 120 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-upda
 rc=$?
 grep -q 'Failed to start API server' "$TMP/second.log" && [ "$rc" = 1 ] \
     && pass "a second server on the same port fails to start" \
-    || fail "a second server on the same port: rc $rc, $(grep -a -m1 -E 'Error|listening' "$TMP/second.log")"
+    || fail "a second server on the same port: rc $rc,\
+ $(grep -a -m1 -E 'Error|listening' "$TMP/second.log")"
 
 # 1. 30 idle connections (opened, nothing sent); /health still answers fast.
 python3 - "$PORT" > "$TMP/idle.out" 2>&1 <<'PY' &

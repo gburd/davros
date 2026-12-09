@@ -77,7 +77,8 @@ static void long_saver(void *arg) {
         int status = 0;
         char *json = config_writer_save(&CTX->config_writer, body, 10LL * 1000000000LL, &status);
         if (json && status == 200) atomic_fetch_add(&g_ok, 1);
-        else printf("  long save %d.%d: status %d %.120s\n", w, k, status, json ? json : "(no reply)");
+        else printf("  long save %d.%d: status %d %.120s\n", w, k, status,
+                    json ? json : "(no reply)");
         free(json);
     }
     free(body);
