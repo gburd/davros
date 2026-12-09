@@ -35,6 +35,7 @@ static int mkdir_p_ok(const char *p) { return xtc_fs_mkdir(p) == XTC_OK; }
 static int stream_pair(int sv[2]) {
 #if defined(_WIN32)
     xtc_tcp_opts_t to = XTC_TCP_OPTS_INIT;
+    to.reuseaddr = 0;   /* Windows' SO_REUSEADDR binds a port another test listens on */
     int lfd = -1;
     for (int port = 39100 + (int)(GetCurrentProcessId() % 400); port < 39900 && lfd < 0; port++)
         if (xtc_net_listen(XTC_NET_INET, "127.0.0.1", port, &to, &lfd) == XTC_OK) {
