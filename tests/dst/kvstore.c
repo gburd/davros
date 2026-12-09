@@ -244,6 +244,7 @@ static int g_buggify;
 
 /* What the run saw, from its procs (one OS thread: the simulator's). */
 static int  g_clients_done, g_started, g_in_write, g_attempts, g_max_put[FAMILIES];
+static int  g_writing;   /* between davros.kvstore.write and .written */
 static int  g_kills_hit, g_kills_in_write, g_hits, g_aborts, g_drain_ended;
 static int  g_server_kills, g_server_kills_in_write;
 static int  g_stopping;      /* the coordinator is stopping the app: no more kills */
@@ -264,9 +265,18 @@ static int       g_t_forged, g_t_damaged, g_t_f16, g_t_misread, g_t_full_cli, g_
 static void on_write(const char *name, void *user) {
     (void)name; (void)user;
     g_started++;
+    g_writing = 1;
     g_in_write = 1;
     (void)xtc_proc_sleep((int64_t)(1 + draw(30)) * MS);
     g_in_write = 0;
+}
+
+/* davros.kvstore.written: the write has ended and its server has been
+ * told, or its file left for a successor (write_orphaned). The writer is
+ * masked from .write to here, so a kill meanwhile lands after it. */
+static void on_written(const char *name, void *user) {
+    (void)name; (void)user;
+    g_writing = 0;
 }
 
 /* davros.kv_disk.synced: a write's temp file is whole and not yet
@@ -566,10 +576,19 @@ static void snapshot(void) {
     g_q_taken = 1;
 }
 
+/* The run is quiet when the server is up with nothing pending and nothing
+ * in flight, and the writer holds no write: none queued, none started and
+ * not ended. A write for a killed server is the writer's alone (its
+ * successor started with no pending list and gave its bytes back), and
+ * its file lands later, with an 'S' that has the successor rescan (row
+ * 3-102: seed 0xea33f0ddc54b2ca4 snapshotted the index before that
+ * rescan ended). */
 static int server_settled(void) {
-    xtc_pid_t s;
-    return xtc_reg_get(xtc_app_registry(g_app), "kvstore", &s) == XTC_OK && g_ks.n_pending == 0 &&
-           atomic_load(&g_ks.inflight) == 0;
+    xtc_pid_t s, w;
+    xtc_reg_t *reg = xtc_app_registry(g_app);
+    return xtc_reg_get(reg, "kvstore", &s) == XTC_OK && g_ks.n_pending == 0 &&
+           atomic_load(&g_ks.inflight) == 0 && !g_writing &&
+           (xtc_reg_get(reg, KVSTORE_WRITER, &w) != XTC_OK || mailbox_empty(w));
 }
 
 
@@ -599,6 +618,18 @@ static void coordinator_main(void *arg) {
         g_q_pending = g_ks.n_pending;
     } else {
         for (int i = 0; i < 4000 && !server_settled(); i++) (void)xtc_proc_sleep(5 * MS);
+        /* A lookup the server takes after whatever it is handling: an 'S'
+         * from the writer parks in its rescan's file I/O, and the index is
+         * whole only once that returns. The tokens are no family's, so it
+         * misses (held 0); a call refused for a full mailbox (buggify's
+         * spurious_full) leaves held -1 and is sent again. */
+        int toks[2] = { token(FAMILIES, 0), token(FAMILIES, 1) };
+        KvFetch q = { KEY0, toks, 2, 0, 2, NULL, 0, -1, NULL, NULL };
+        for (int i = 0; i < 400 && q.held < 0; i++) {
+            if (i) (void)xtc_proc_sleep(5 * MS);
+            kvstore_fetch(&g_ks, &q);
+            free(q.kv);
+        }
         g_q_pending = g_ks.n_pending;
     }
     snapshot();
@@ -783,6 +814,7 @@ static void reset_run(uint64_t seed) {
     memset(g_cli, 0, sizeof(g_cli));
     memset(g_max_put, 0, sizeof(g_max_put));
     g_clients_done = g_started = g_in_write = g_attempts = 0;
+    g_writing = 0;
     g_loads_in = g_lookups_out = 0;
     g_kill_server = g_orphaned = g_forged = g_damaged = 0;
     g_misread = 0;
@@ -861,10 +893,12 @@ static RunResult run_one(uint64_t seed) {
     (void)kvstore_init(&g_ks, g_dir, g_budget, &g_model, 1);
     if (g_small_cap) g_ks.inflight_cap = (uint64_t)3 * CHUNK * kv_disk_bytes_per_pos(&g_model);
     (void)xtc_inject_attach("davros.kvstore.write", on_write, NULL);
+    (void)xtc_inject_attach("davros.kvstore.written", on_written, NULL);
     (void)xtc_inject_attach("davros.kvstore.load", on_load, NULL);
     (void)xtc_inject_attach("davros.kv_disk.synced", on_synced, NULL);
     const int rc = run_app(seed);
     (void)xtc_inject_detach("davros.kvstore.write");
+    (void)xtc_inject_detach("davros.kvstore.written");
     (void)xtc_inject_detach("davros.kvstore.load");
     (void)xtc_inject_detach("davros.kv_disk.synced");
     if (g_corrupt) xtc_sim_io_corrupt_disable();
@@ -931,8 +965,10 @@ int main(int argc, char **argv) {
     /* Seeds that once failed, run first with libxtc's buggify on, so the
      * schedule that found each bug is in every sweep. 0x93517228625d4d47:
      * the drain's stop marker refused by a full mailbox stopped the server
-     * with a write pending (row 3-99). */
-    static const uint64_t pinned[] = { 0x93517228625d4d47ULL };
+     * with a write pending (row 3-99). 0xea33f0ddc54b2ca4: the run was
+     * called quiet with a killed server's write still in the writer, and
+     * its file landed after the snapshot (row 3-102). */
+    static const uint64_t pinned[] = { 0x93517228625d4d47ULL, 0xea33f0ddc54b2ca4ULL };
     for (size_t i = 0; argc <= 2 && i < sizeof(pinned) / sizeof(pinned[0]); i++) {
         const int was = g_buggify;
         g_buggify = 1;

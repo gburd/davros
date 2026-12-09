@@ -409,6 +409,7 @@ static void write_one(const KvStore *k, const KvWriteMsg *w) {
         (void)xtc_proc_sleep(1000000LL);
     }
     if (rc == XTC_E_INVAL) write_orphaned(k, w->p, 1);   /* the server is dead */
+    XTC_INJECTION_POINT("davros.kvstore.written");   /* tests: the write's end, told or not */
     (void)xtc_mask_leave();
     if (rc != XTC_OK && rc != XTC_E_INVAL) (void)xtc_exit_self(rc);
 }

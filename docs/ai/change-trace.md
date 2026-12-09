@@ -1,8 +1,24 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-10: the store DST waits for the writer before its snapshot (wip/w9-xtc28, row 3-102)
+
+- What: the store DST's coordinator calls a run quiet only when the writer is idle too: its
+  mailbox empty and no write between `davros.kvstore.write` and a new injection point,
+  `davros.kvstore.written`, at the end of `write_one()` (still masked). Then it makes one
+  lookup of tokens no family holds, which the server takes after whatever it is handling, and
+  resends it while buggify's spurious full mailbox refuses it. Seed 0xea33f0ddc54b2ca4 is pinned.
+- Why: a write for a server killed from outside is the writer's alone, so the snapshot could
+  come while the writer still held one; its file landed after the snapshot and S6 failed. With
+  the writer idle, the successor could still be rescanning for the writer's 'S' (parked in file
+  I/O), so the snapshot needs the barrier lookup behind it. The product was not affected: the
+  'S' reaches the successor and its rescan indexes the file.
+- Tests: the plant (the old quiet check, no barrier) fails the seed's S6 alone and in the pinned
+  run. The new point costs one relaxed atomic load when nothing is attached, like
+  `davros.kvstore.write`.
 
 ### 2026-12-09: Qwen4 and Qwen3.8-Flash-Next on the CPU (wip/w9-qwen4)
 
