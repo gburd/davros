@@ -4,6 +4,35 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: a prompt step's norms, RoPE and KV stores over the pool (wip/w9-prefill, row 3-93)
+
+- What: transformer_norm_rows() (forward.c) for the attention and FFN pre-norms; in
+  attention_forward_rows, rows_qk_task (q/k/v bias, QK-norm, RoPE) and rows_kv_store_task (the KV
+  stores, F32 and quantized) over the pool past tn_act_rows_pooled()'s gate. The KV stores pool
+  only when rows_kv_disjoint() holds (one state, rising positions inside its window); a step of
+  several sequences keeps the serial store (states can share cache blocks). sw_advance() stays
+  serial. No norm fused into a quantize: sb->xb's floats feed Q/K/V, their LoRA, gate/up and a
+  parallel FFN unchanged. bench_pp gained --kv-type.
+- Why: after row 3-92, ~50 of the 66 ms left serial in a 512-row SmolLM2-1.7B pass on a c7i were
+  these loops (TN_STEP_TIMING: KV write 19, RoPE 13, norms 15).
+- Bits: test_forward_batch test_pooled_rows_match_one_row (136 rows, dim 512, kv_dim 256, 1/2/5
+  threads, F32 and i8 KV, logits and every KV byte against one row a step); plants: norm or RoPE
+  on the chunk's first row fail the existing batch tests, a KV-store or q/k dispatch one row short
+  fails the new one. c7i every-row logits hash equal to master's, 23 of 23 cells.
+- Measured: c7i.8xlarge, 16 threads, A = row 3-92, 6 rounds after an A/A (1.001-1.006): 1.7B
+  pp512 Q4_K_M 1199.0 -> 1364.6 (+13.8%; 128-row passes +10.3%), Q8_0 1350.0 -> 1587.2 (+17.6%;
+  +14.0%), pp2048 +13.5%; 7B Q4_K_M +4.2%, Q8_0 +6.6%; one-row and batched decode level.
+  Evidence /scratch/davros/w9-prefill/c7i/ab-p393.txt, ab-aa393.txt.
+- KV-matched long prompts (c7i, 8192 tokens, one round, 16 threads; master with both rows not yet
+  merged: davros = master ea80cffc1 + the bench_pp tools): davros F32 KV against llama.cpp F16 KV
+  (fa on): SmolLM2-1.7B Q8_0 482.0 / 465.8, Q4_K_M 454.4 / 456.9, Qwen2.5-7B Q8_0 222.3 / 191.6,
+  Q4_K_M 202.6 / 182.8 tok/s; 8-bit KV, davros i8 against llama.cpp q8_0: 285.8 / 113.0, 279.4 /
+  107.9, 124.4 / 65.2, 117.9 / 63.6. Both engines' 8-bit caches cost them prompt speed at
+  8192 (davros 0.56-0.61x of its F32, llama.cpp 0.24-0.35x of its F16). With F32 against F16
+  davros reads twice the KV bytes and still leads on the 7B.
+- Affected: include/transformer/forward.h, src/transformer/{forward,attention,ffn}.c,
+  tests/test_forward_batch.c, tools/bench_pp.c.
+
 ### 2026-12-09: config saves on Windows replace the file beside a reader (wip/w9-win, row 4-12)
 
 - What: davros_config_load reads through davros_file_read (xtc_fs_open, which shares

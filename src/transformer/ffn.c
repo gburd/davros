@@ -249,11 +249,9 @@ TernaryError ffn_forward_batch(RunState *s, SpecBatchScratch *sb,
 
     /* Dense SwiGLU FFN — fully batched. A parallel FFN reads the
      * attention's normed rows in xb (as ffn_forward). */
-    for (int k = 0; !cfg->parallel_ffn && w->rms_ffn_weight[layer] && k < n_tokens; k++) {
-        transformer_norm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim,
-                         w->rms_ffn_weight[layer], w->ffn_norm_b ? w->ffn_norm_b[layer] : NULL,
-                         dim, cfg);
-    }
+    if (!cfg->parallel_ffn && w->rms_ffn_weight[layer])
+        transformer_norm_rows(sb->xb, sb->x, w->rms_ffn_weight[layer],
+                              w->ffn_norm_b ? w->ffn_norm_b[layer] : NULL, dim, n_tokens, cfg, tp);
     if (!cfg->parallel_ffn && !w->rms_ffn_weight[layer])
         memcpy(sb->xb, sb->x, (size_t)n_tokens * dim * sizeof(float));
     if (t_step) {

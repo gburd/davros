@@ -28,6 +28,7 @@
 #include "transformer/attention.h"
 #include "transformer/attn_tiled.h"
 #include "threading/thread_pool.h"
+#include "math/act_rows.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -562,6 +563,76 @@ static void test_tiled_rows_match_one_row(void) {
     kv_pool_free(&pool);
     for (int a = 0; a < 3; a++)
         for (int i = 0; i < 3; i++) run_state_free(&all[a][i]);
+    free_dense_ternary_model(&w);
+}
+
+/* A prompt chunk wide enough for the pooled row steps (math/act_rows.h's
+ * gate: the norms, the q/k bias and RoPE, and one sequence's KV stores go
+ * over the pool from 32k floats): 136 rows of one sequence at dim 512 and
+ * kv_dim 256, after a 9-position history, in one step on 1, 2 and 5
+ * threads == the rows one per step (where none of it pools), bit for bit,
+ * logits and KV both, with an F32 and an 8-bit cache (the KV store's two
+ * paths). */
+static void test_pooled_rows_match_one_row(void) {
+    tn_simd_init();
+    enum { H = 9, NR = 136, DIM = 512, SEQ = 160 };
+    Config cfg;
+    TransformerWeights w;
+    build_dense_ternary_model_shape(&cfg, &w, (DenseShape){ DIM, 8, 4, SEQ });
+    const int kv_dim = config_kv_dim(&cfg);
+    ThreadPool *pools[3] = { NULL, threadpool_create(2), threadpool_create(5) };
+    TEST_ASSERT(tn_act_rows_pooled(pools[2], DIM, NR) && tn_act_rows_pooled(pools[2], kv_dim, NR),
+                "the case crosses the pool gate");
+    SpecBatchScratch sb;
+    TEST_ASSERT(spec_batch_scratch_alloc(&sb, &cfg, NR) == TN_OK, "scratch for 136 rows");
+    int tokens[NR], pos[NR];
+    for (int k = 0; k < NR; k++) { tokens[k] = (k * 3 + 2) % D_VOCAB; pos[k] = H + k; }
+    static float want[NR][D_VOCAB], got[NR][D_VOCAB];
+    RunState one, mul;
+    int ok = 1;
+    for (int pass = 0; pass < 6; pass++) {
+        KVStrategyOptions ko;
+        memset(&ko, 0, sizeof(ko));
+        ko.kv_type = pass < 3 ? KV_TYPE_F32 : KV_TYPE_I8;
+        kv_strategy_set_options(&ko);
+        RunState *both[2] = { &one, &mul };
+        for (int i = 0; i < 2; i++) {
+            run_state_alloc(both[i], &cfg, SEQ);
+            sw_init(&both[i]->sw, SEQ, 0);
+            for (int p = 0; p < H; p++)
+                transformer_forward((p * 5 + 1) % D_VOCAB, p, &cfg, &w, both[i], NULL, NULL);
+        }
+        RunState *st[NR];
+        for (int k = 0; k < NR; k++) st[k] = &mul;
+        RunState *s1 = &one;
+        for (int k = 0; k < NR; k++)
+            ok &= transformer_forward_multi(&tokens[k], &pos[k], &s1, 1, &cfg, &w, &sb, NULL,
+                                            NULL, want[k]) == TN_OK;
+        ok &= transformer_forward_multi(tokens, pos, st, NR, &cfg, &w, &sb, NULL, pools[pass % 3],
+                                        (float *)got) == TN_OK;
+        ok &= memcmp(want, got, sizeof(got)) == 0;
+        const size_t rows = (size_t)cfg.n_layers * cfg.n_kv_heads * SEQ;
+        if (mul.kv_type == KV_TYPE_F32) {
+            const size_t kv = rows * config_head_dim(&cfg) * sizeof(float);
+            ok &= memcmp(one.key_cache, mul.key_cache, kv) == 0 &&
+                  memcmp(one.value_cache, mul.value_cache, kv) == 0;
+        } else {
+            const size_t q = rows * (size_t)mul.kv_row_bytes;
+            const size_t sc = rows * (size_t)mul.kv_row_scales * sizeof(float);
+            ok &= pass >= 3 && memcmp(one.key_cache_q, mul.key_cache_q, q) == 0 &&
+                  memcmp(one.value_cache_q, mul.value_cache_q, q) == 0 &&
+                  memcmp(one.key_scale, mul.key_scale, sc) == 0 &&
+                  memcmp(one.value_scale, mul.value_scale, sc) == 0;
+        }
+        run_state_free(&one);
+        run_state_free(&mul);
+    }
+    kv_strategy_set_options(NULL);
+    TEST_ASSERT(ok, "136 rows of one sequence pooled (1, 2, 5 threads; F32 and i8 KV) == "
+                    "one per step (bits)");
+    threadpool_destroy(pools[1]);
+    threadpool_destroy(pools[2]);
+    spec_batch_scratch_free(&sb);
     free_dense_ternary_model(&w);
 }
 
@@ -1570,6 +1641,7 @@ int main(void) {
     RUN_TEST(test_bf16_head_one_row_matches_batch);
     RUN_TEST(test_tiled_rows_match_one_row);
     RUN_TEST(test_tile_rows_fill_the_pool);
+    RUN_TEST(test_pooled_rows_match_one_row);
     RUN_TEST(test_forward_multi_mixed_lora);
     RUN_TEST(test_paged_matches_contiguous);
     RUN_TEST(test_paged_matches_contiguous_i8);

@@ -21,6 +21,7 @@
 #include "math/matmul_q2_0.h"
 #include "math/matmul_q4k.h"
 #include "math/matmul_q6k.h"
+#include "math/act_rows.h"
 #include "transformer/dense_matmul_dispatch.h"
 #include "core/gguf_reader.h"
 #include "math/simd_dispatch.h"
@@ -71,6 +72,29 @@ void transformer_norm(float *out, const float *x, const float *w, const float *b
   }
   tn_rmsnorm(out, x, w, n, cfg->rms_norm_eps);
   if (b) tn_vec_add(out, out, b, n);
+}
+
+typedef struct {
+  float *out;
+  const float *x, *w, *b;
+  int n;
+  const Config *cfg;
+} NormRowsArgs;
+
+static void norm_rows_task(void *arg, int thread_id, int start, int end) {
+  (void)thread_id;
+  const NormRowsArgs *a = (const NormRowsArgs *)arg;
+  for (int k = start; k < end; k++)
+    transformer_norm(a->out + (size_t)k * a->n, a->x + (size_t)k * a->n, a->w, a->b, a->n, a->cfg);
+}
+
+void transformer_norm_rows(float *out, const float *x, const float *w, const float *b, int n,
+                           int n_rows, const Config *cfg, ThreadPool *tp) {
+  NormRowsArgs a = { out, x, w, b, n, cfg };
+  if (tn_act_rows_pooled(tp, n, n_rows))
+    threadpool_dispatch_chunked(tp, norm_rows_task, &a, n_rows, 0);
+  else
+    norm_rows_task(&a, 0, 0, n_rows);
 }
 
 /* Gemma's final soft-cap: logits -> c * tanh(logit / c), n_rows rows. */

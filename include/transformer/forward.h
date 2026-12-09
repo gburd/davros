@@ -23,6 +23,12 @@ void transformer_embed_token(float *out, int token, const Config *cfg,
 void transformer_norm(float *out, const float *x, const float *w, const float *b, int n,
                       const Config *cfg);
 
+/* transformer_norm on each of n_rows rows of n values (row k at x + k * n
+ * into out + k * n), the rows split over tp when there are enough of them:
+ * each row's floats are those of a lone transformer_norm call on it. */
+void transformer_norm_rows(float *out, const float *x, const float *w, const float *b, int n,
+                           int n_rows, const Config *cfg, ThreadPool *tp);
+
 /**
  * Full transformer forward pass for a single token.
  *

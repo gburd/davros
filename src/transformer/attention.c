@@ -11,6 +11,7 @@
 #include "math/batched_matmul.h"
 #include "math/lora_matmul.h"
 #include "math/attn_tile.h"
+#include "math/act_rows.h"
 #include "memory/thread_buf.h"
 #include "speculative/spec_scratch.h"
 #include "core/platform.h"
@@ -791,6 +792,115 @@ static int rows_read_tiled(const RowsHeadArgs *ra, ThreadPool *tp, int pooled) {
  * sequences (continuous batching) are the same computation: weight matmuls
  * batched over all rows, KV writes then reads per row in its own cache. Each
  * row's LoRA adapter is sb->row_lora[k]. */
+/* The write phase's per-row steps over the pool (row 4-20's prefill
+ * stream, P-2): each row's work reads and writes only that row's q, k and v
+ * and its own KV cache rows, so the split leaves every row's floats as a
+ * lone row's. */
+typedef struct {
+  RunState *const *states;
+  const int *pos_arr;
+  SpecBatchScratch *sb;
+  const TransformerWeights *w;
+  const Config *cfg;
+  float *k_buf_all, *v_buf_all;
+  int layer, dim, kv_dim, n_heads, n_kv_heads, head_dim;
+} RowsWriteArgs;
+
+/* Rows [start, end): the q and k biases, QK-norm and RoPE at the row's
+ * position. */
+static void rows_qk_task(void *arg, int thread_id, int start, int end) {
+  (void)thread_id;
+  const RowsWriteArgs *a = (const RowsWriteArgs *)arg;
+  RunState *const *states = a->states;
+  const int *pos_arr = a->pos_arr;
+  SpecBatchScratch *sb = a->sb;
+  const TransformerWeights *w = a->w;
+  const Config *cfg = a->cfg;
+  float *k_buf_all = a->k_buf_all, *v_buf_all = a->v_buf_all;
+  const int layer = a->layer, dim = a->dim, kv_dim = a->kv_dim, n_heads = a->n_heads;
+  const int n_kv_heads = a->n_kv_heads, head_dim = a->head_dim;
+  for (int k = start; k < end; k++) {
+    float *q_k = sb->q + (size_t)k * dim;
+    float *kbuf_k = k_buf_all + (size_t)k * kv_dim;
+    attn_add_bias(q_k,    w->bq ? w->bq[layer] : NULL, dim);
+    attn_add_bias(kbuf_k, w->bk ? w->bk[layer] : NULL, kv_dim);
+    attn_add_bias(v_buf_all + (size_t)k * kv_dim, w->bv ? w->bv[layer] : NULL, kv_dim);
+
+    /* Optional per-head QK-norm (Qwen3 dense), same as the single-token path */
+    if (w->q35_attn_q_norm && w->q35_attn_q_norm[layer]) {
+      for (int h = 0; h < n_heads; h++) {
+        float *q_h = q_k + (size_t)h * head_dim;
+        tn_rmsnorm(q_h, q_h, w->q35_attn_q_norm[layer], head_dim, cfg->rms_norm_eps);
+      }
+      for (int kh = 0; kh < n_kv_heads; kh++) {
+        float *k_h = kbuf_k + (size_t)kh * head_dim;
+        tn_rmsnorm(k_h, k_h, w->q35_attn_k_norm[layer], head_dim, cfg->rms_norm_eps);
+      }
+    }
+
+    /* RoPE at this token's own position */
+    int tok_pos = pos_arr[k];
+    float corr[2] = {0.0f, 0.0f};
+    float freq_scale  = cfg->rope_freq_scale;
+    float ext_factor  = cfg->rope_yarn_ext_factor;
+    float attn_factor = cfg->rope_yarn_attn_factor;
+    if (ext_factor != 0.0f) {
+      static const float M_PI_F = 3.14159265358979323846f;
+      float log_base = logf(cfg->rope_theta);
+      float start = floorf((float)head_dim * logf((float)cfg->rope_orig_ctx_len
+                           / (cfg->rope_yarn_beta_fast * 2.0f * M_PI_F)) / (2.0f * log_base));
+      float end   = ceilf ((float)head_dim * logf((float)cfg->rope_orig_ctx_len
+                           / (cfg->rope_yarn_beta_slow * 2.0f * M_PI_F)) / (2.0f * log_base));
+      corr[0] = start < 0.0f ? 0.0f : (start > (float)(head_dim-1) ? (float)(head_dim-1) : start);
+      corr[1] = end   < 0.0f ? 0.0f : (end   > (float)(head_dim-1) ? (float)(head_dim-1) : end  );
+    }
+    apply_rope_ex(q_k, kbuf_k, states[k]->rope_freq, head_dim, tok_pos, n_heads, n_kv_heads,
+                  freq_scale, ext_factor, attn_factor, corr, cfg->rope_layout);
+  }
+}
+
+/* Rows [start, end): k and v into the row's KV cache rows. */
+static void rows_kv_store_task(void *arg, int thread_id, int start, int end) {
+  (void)thread_id;
+  const RowsWriteArgs *a = (const RowsWriteArgs *)arg;
+  RunState *const *states = a->states;
+  const int *pos_arr = a->pos_arr;
+  float *k_buf_all = a->k_buf_all, *v_buf_all = a->v_buf_all;
+  const int layer = a->layer, kv_dim = a->kv_dim, n_kv_heads = a->n_kv_heads;
+  const int head_dim = a->head_dim;
+  for (int k = start; k < end; k++) {
+    RunState *s = states[k];
+    int tok_pos = pos_arr[k];
+    float *kbuf_k = k_buf_all + (size_t)k * kv_dim;
+    float *v_k = v_buf_all + (size_t)k * kv_dim;
+    int mapped_pos = sw_map_position(&s->sw, tok_pos);
+    for (int kv_h = 0; kv_h < n_kv_heads; kv_h++) {
+      size_t row = kv_row(s, layer, kv_h, mapped_pos, n_kv_heads);
+      if (s->kv_type != KV_TYPE_F32) {
+        kvq_store((KVCacheType)s->kv_type, kvq_k(s, row), kvq_ks(s, row),
+                  &kbuf_k[kv_h * head_dim], head_dim);
+        kvq_store((KVCacheType)s->kv_type, kvq_v(s, row), kvq_vs(s, row),
+                  &v_k[kv_h * head_dim], head_dim);
+      } else {
+        kv_store_row(&s->key_cache[row * head_dim],   &kbuf_k[kv_h * head_dim], head_dim);
+        kv_store_row(&s->value_cache[row * head_dim], &v_k[kv_h * head_dim], head_dim);
+      }
+    }
+  }
+}
+
+/* Whether the rows' KV stores may run in any order: every row is one
+ * state's (one sequence's prefill chunk) at rising positions inside its
+ * window, so each writes a cache row no other row writes. Rows of several
+ * states keep the serial store: two states can share cache blocks. */
+static int rows_kv_disjoint(RunState *const *states, const int *pos_arr, int n_tokens) {
+  for (int k = 0; k < n_tokens; k++) {
+    if (states[k] != states[0] || pos_arr[k] >= states[k]->sw.window_size) return 0;
+    if (k > 0 && pos_arr[k] <= pos_arr[k - 1]) return 0;
+  }
+  return 1;
+}
+
 static TernaryError attention_forward_rows(RunState *const *states, const int *pos_arr,
                                            SpecBatchScratch *sb,
                                            const TransformerWeights *w, const Config *cfg,
@@ -817,13 +927,10 @@ static TernaryError attention_forward_rows(RunState *const *states, const int *p
    * of batching). */
   int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
 
-  /* rmsnorm is per-row (each token normalizes against its own mean square),
-   * so it must loop per token -- not a batchable weight-matrix operation. */
-  for (int k = 0; k < n_tokens; k++) {
-    transformer_norm(sb->xb + (size_t)k * dim, sb->x + (size_t)k * dim,
-                     w->rms_att_weight[layer], w->att_norm_b ? w->att_norm_b[layer] : NULL,
-                     dim, cfg);
-  }
+  /* rmsnorm is per-row (each token normalizes against its own mean square):
+   * the rows split over the pool, each with a lone row's floats. */
+  transformer_norm_rows(sb->xb, sb->x, w->rms_att_weight[layer],
+                        w->att_norm_b ? w->att_norm_b[layer] : NULL, dim, n_tokens, cfg, tp);
   if (t_step) {
       tn_step_timing_add(TN_STEP_4_PRE_ATTN_RMSNORM,
                          tn_step_timing_now_ns() - t_step);
@@ -862,44 +969,12 @@ static TernaryError attention_forward_rows(RunState *const *states, const int *p
    * projections already closed their own bracket above, so QK-norm's small
    * remaining cost is grouped with RoPE instead of reopening step 5). */
   t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-  for (int k = 0; k < n_tokens; k++) {
-    float *q_k = sb->q + (size_t)k * dim;
-    float *kbuf_k = k_buf_all + (size_t)k * kv_dim;
-    attn_add_bias(q_k,    w->bq ? w->bq[layer] : NULL, dim);
-    attn_add_bias(kbuf_k, w->bk ? w->bk[layer] : NULL, kv_dim);
-    attn_add_bias(v_buf_all + (size_t)k * kv_dim, w->bv ? w->bv[layer] : NULL, kv_dim);
-
-    /* Optional per-head QK-norm (Qwen3 dense), same as the single-token path */
-    if (w->q35_attn_q_norm && w->q35_attn_q_norm[layer]) {
-      for (int h = 0; h < n_heads; h++) {
-        float *q_h = q_k + (size_t)h * head_dim;
-        tn_rmsnorm(q_h, q_h, w->q35_attn_q_norm[layer], head_dim, cfg->rms_norm_eps);
-      }
-      for (int kh = 0; kh < n_kv_heads; kh++) {
-        float *k_h = kbuf_k + (size_t)kh * head_dim;
-        tn_rmsnorm(k_h, k_h, w->q35_attn_k_norm[layer], head_dim, cfg->rms_norm_eps);
-      }
-    }
-
-    /* RoPE at this token's own position */
-    int tok_pos = pos_arr[k];
-    float corr[2] = {0.0f, 0.0f};
-    float freq_scale  = cfg->rope_freq_scale;
-    float ext_factor  = cfg->rope_yarn_ext_factor;
-    float attn_factor = cfg->rope_yarn_attn_factor;
-    if (ext_factor != 0.0f) {
-      static const float M_PI_F = 3.14159265358979323846f;
-      float log_base = logf(cfg->rope_theta);
-      float start = floorf((float)head_dim * logf((float)cfg->rope_orig_ctx_len
-                           / (cfg->rope_yarn_beta_fast * 2.0f * M_PI_F)) / (2.0f * log_base));
-      float end   = ceilf ((float)head_dim * logf((float)cfg->rope_orig_ctx_len
-                           / (cfg->rope_yarn_beta_slow * 2.0f * M_PI_F)) / (2.0f * log_base));
-      corr[0] = start < 0.0f ? 0.0f : (start > (float)(head_dim-1) ? (float)(head_dim-1) : start);
-      corr[1] = end   < 0.0f ? 0.0f : (end   > (float)(head_dim-1) ? (float)(head_dim-1) : end  );
-    }
-    apply_rope_ex(q_k, kbuf_k, states[k]->rope_freq, head_dim, tok_pos, n_heads, n_kv_heads,
-                  freq_scale, ext_factor, attn_factor, corr, cfg->rope_layout);
-  }
+  RowsWriteArgs wa = { states, pos_arr, sb, w, cfg, k_buf_all, v_buf_all, layer, dim, kv_dim,
+                       n_heads, n_kv_heads, head_dim };
+  if (tn_act_rows_pooled(tp, dim, n_tokens))
+    threadpool_dispatch_chunked(tp, rows_qk_task, &wa, n_tokens, 0);
+  else
+    rows_qk_task(&wa, 0, 0, n_tokens);
   if (t_step) {
       tn_step_timing_add(TN_STEP_9_YARN_ROPE,
                          tn_step_timing_now_ns() - t_step);
@@ -907,22 +982,12 @@ static TernaryError attention_forward_rows(RunState *const *states, const int *p
 
   /* KV cache store, per token */
   t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
+  if (tn_act_rows_pooled(tp, kv_dim, n_tokens) && rows_kv_disjoint(states, pos_arr, n_tokens))
+    threadpool_dispatch_chunked(tp, rows_kv_store_task, &wa, n_tokens, 0);
+  else
+    rows_kv_store_task(&wa, 0, 0, n_tokens);
   for (int k = 0; k < n_tokens; k++) {
     RunState *s = states[k];
-    int tok_pos = pos_arr[k];
-    float *kbuf_k = k_buf_all + (size_t)k * kv_dim;
-    float *v_k = v_buf_all + (size_t)k * kv_dim;
-    int mapped_pos = sw_map_position(&s->sw, tok_pos);
-    for (int kv_h = 0; kv_h < n_kv_heads; kv_h++) {
-      size_t row = kv_row(s, layer, kv_h, mapped_pos, n_kv_heads);
-      if (s->kv_type != KV_TYPE_F32) {
-        kvq_store((KVCacheType)s->kv_type, kvq_k(s, row), kvq_ks(s, row), &kbuf_k[kv_h * head_dim], head_dim);
-        kvq_store((KVCacheType)s->kv_type, kvq_v(s, row), kvq_vs(s, row), &v_k[kv_h * head_dim], head_dim);
-      } else {
-        kv_store_row(&s->key_cache[row * head_dim],   &kbuf_k[kv_h * head_dim], head_dim);
-        kv_store_row(&s->value_cache[row * head_dim], &v_k[kv_h * head_dim], head_dim);
-      }
-    }
     sw_advance(&s->sw); /* kept for parity with the single-token path; see
                           * the function's header comment on why read-phase
                           * correctness does not depend on this call. */
