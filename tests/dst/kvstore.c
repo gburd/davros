@@ -24,8 +24,9 @@
  *     fails some (EIO, short), and in some it tears writes and corrupts
  *     reads, which the store's chunk hashes must catch;
  *   - chaos: the writer is killed at seeded times, often in a write, and
- *     so is the server, when its mailbox holds no put (chaos_main: a put
- *     queued at a server's death is lost, libxtc report 42);
+ *     so is the server, either at a lookup with its mailbox empty or from
+ *     outside with 'P's and 'D's queued, which their cast destructors
+ *     must give back (chaos_main, row 3-83);
  *   - the budget (--kv-disk-mb) is tight (two to five checkpoints) in
  *     half the runs, and the in-flight cap is small in a quarter.
  * The run is a pure function of the seed: same seed, same fingerprint.
@@ -54,11 +55,12 @@
  *   whose writes land after it (the writer asks the next server to settle,
  *   row 3-81); the summary counts those runs.
  *
- * Planted bugs 16-21 (-DDAVROS_DST_INJECT_BUG=n, in kvstore.c and
+ * Planted bugs 16-22 (-DDAVROS_DST_INJECT_BUG=n, in kvstore.c and
  * kv_disk.c): 16 a 'D' from any sender is taken, 17 the writer's DOWN
  * keeps its writes pending, 18 a failed write counts as a put, 19 a load
  * skips the chunk hashes, 20 a put ignores the budget, 21
- * kvstore_put_abort keeps its bytes. `make check-dst-bugs` requires the
+ * kvstore_put_abort keeps its bytes, 22 a 'P' or 'D' queued at a server's
+ * death is freed unread (no cast destructor). `make check-dst-bugs` requires the
  * sweep to catch each.
  *
  * Usage: kvstore_bug0 [n_seeds] [base_seed]   (exit 1 on the first
@@ -255,7 +257,7 @@ static long long g_q_puts, g_q_drops, g_q_inflight, g_q_reading, g_q_bytes;
 static long long g_t_puts, g_t_drops, g_t_started, g_t_hits, g_t_aborts, g_t_kills;
 static long long g_t_kills_in_write, g_t_corrupt, g_t_server_kills, g_t_server_kills_in_write;
 static int       g_t_drain, g_t_faults, g_t_corrupt_runs, g_t_tight, g_t_small_cap, g_t_orphaned;
-static int       g_t_forged, g_t_damaged, g_t_f16, g_t_misread, g_t_full_cli;
+static int       g_t_forged, g_t_damaged, g_t_f16, g_t_misread, g_t_full_cli, g_t_queued_kill;
 
 /* davros.kvstore.write: the writer starts a write (masked). A slow disk:
  * it parks a seeded 1 to 30 ms, which a chaos kill often lands in. */
@@ -280,6 +282,7 @@ static void on_write(const char *name, void *user) {
 static int g_orphaned, g_forged;
 static int g_damaged;
 static int g_misread;   /* runs S6 exempted: a corrupt read of a header (row 3-100) */
+static int g_queued_at_kill;   /* server kills from outside with messages queued (row 3-83) */
 static uint64_t dir_walk(int *n, int rm);
 static char g_s5[200];       /* the first S5 breach while writes were pending */
 
@@ -326,10 +329,10 @@ static void on_synced(const char *name, void *user) {
  * it leaves nothing queued at a death: no 'P' or 'D' in the server's
  * mailbox, and no 'W' of the dead server's in the writer's, which a
  * writer kill would then drop. Nothing runs between the check and the
- * exit (the simulation runs one proc at a time). A kill from outside
- * cannot promise that: xtc_exit_pid lands at the target's next delivery
- * point, and what is cast meanwhile is freed unread with the mailbox
- * (libxtc report 42). */
+ * exit (the simulation runs one proc at a time). The kill from outside
+ * (kill_server_now) is the other case: xtc_exit_pid lands at the target's
+ * next delivery point, with whatever is queued, which the casts'
+ * destructors give back (row 3-83). */
 static int g_loads_in, g_lookups_out, g_kill_server;
 
 static int mailbox_empty(xtc_pid_t p) {
@@ -486,19 +489,38 @@ static void filler_main(void *arg) {
  * count to the puts still open, and a write the dead server handed out
  * ends with the writer's 'D' to a dead pid, freed with no release). The
  * server's kill is asked for here and done by the server itself at its
- * next lookup with nothing queued (on_load): the scenario of a death
- * with a 'P' or a 'D' queued waits for libxtc report 42. Some turns
- * instead cast the server a 'D' from this proc naming its newest write,
- * which the server must ignore (only its writer's word ends a write).
+ * next lookup with nothing queued (on_load), or, in other turns, done
+ * from here at once (xtc_exit_pid), with whatever 'P' and 'D' casts are
+ * queued: each one's destructor must give its bytes back (row 3-83; S2).
+ * Some turns instead cast the server a 'D' from this proc naming its
+ * newest write, which the server must ignore (only its writer's word ends
+ * a write).
  * NB: this builds kvstore.c's KvDoneMsg by hand, as test_kv_disk does. */
-typedef struct { char kind; uint64_t seq; int ok; xtc_pid_t from; } ForgedDone;
+typedef struct { char kind; uint64_t seq; int ok; xtc_pid_t from; void *p; } ForgedDone;
 
 static void forge_done(void) {
     xtc_pid_t s = XTC_PID_NONE;
     if (g_ks.n_pending == 0 || xtc_reg_get(xtc_app_registry(g_app), "kvstore", &s) != XTC_OK)
         return;
-    const ForgedDone d = { 'D', g_ks.write_seq, 1, xtc_self() };
+    const ForgedDone d = { 'D', g_ks.write_seq, 1, xtc_self(), NULL };
     if (xtc_svr_cast(s, &d, sizeof(d)) == XTC_OK) g_forged++;
+}
+
+/* A server kill from outside, whatever its mailbox holds (row 3-83). */
+static void kill_server_now(int k) {
+    xtc_pid_t s = XTC_PID_NONE;
+    if (xtc_reg_get(xtc_app_registry(g_app), "kvstore", &s) != XTC_OK) return;
+    xtc_mailbox_stats_t ms = XTC_MAILBOX_STATS_INIT;
+    (void)xtc_proc_mailbox_stats(s, &ms);
+    const int in_write = g_in_write;
+    if (xtc_exit_pid(s, 9) != XTC_OK) return;
+    g_kills_hit++;
+    g_server_kills++;
+    g_kills_in_write += in_write;
+    g_server_kills_in_write += in_write;
+    g_orphaned += g_ks.n_pending > 0;
+    g_queued_at_kill += ms.depth + ms.saved > 0;
+    fp_add(7, (uint64_t)k * 4 + 3);
 }
 
 static void chaos_main(void *arg) {
@@ -507,9 +529,13 @@ static void chaos_main(void *arg) {
         (void)xtc_proc_sleep((int64_t)(5 + draw(120)) * MS);
         for (int i = 0; i < 40 && !g_in_write && draw(4) != 0; i++) (void)xtc_proc_sleep(1 * MS);
         if (g_stopping) return;
-        const uint64_t what = draw(6);
+        const uint64_t what = draw(7);
         if (what < 2) {
             g_kill_server = 1;
+            continue;
+        }
+        if (what == 6) {
+            kill_server_now(k);
             continue;
         }
         if (what == 2) {
@@ -760,6 +786,7 @@ static void reset_run(uint64_t seed) {
     g_loads_in = g_lookups_out = 0;
     g_kill_server = g_orphaned = g_forged = g_damaged = 0;
     g_misread = 0;
+    g_queued_at_kill = 0;
     g_kills_hit = g_kills_in_write = g_hits = g_aborts = g_drain_ended = 0;
     g_server_kills = g_server_kills_in_write = 0;
     g_q_taken = g_q_pending = g_q_entries = 0;
@@ -889,6 +916,7 @@ static RunResult run_one(uint64_t seed) {
     g_t_damaged += g_damaged;
     g_t_misread += g_misread;
     g_t_full_cli += g_full_cli > 0;
+    g_t_queued_kill += g_queued_at_kill;
     return res;
 }
 
@@ -965,5 +993,7 @@ int main(int argc, char **argv) {
            g_t_misread);
     printf("  runs with clients at their mailbox cap beside a filler (row 3-80): %d\n",
            g_t_full_cli);
+    printf("  server kills from outside with its mailbox not empty (row 3-83): %d\n",
+           g_t_queued_kill);
     return 0;
 }

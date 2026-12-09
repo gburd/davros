@@ -1024,8 +1024,8 @@ DST_BUGS := 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
 # The disk store's (tests/dst/kvstore.c): 16 a 'D' taken from any sender, 17 the writer's
 # DOWN keeps its writes pending, 18 a failed write counted as a put, 19 a load skips the
 # chunk hashes (caught in the torn/corrupt I/O runs), 20 a put ignores the budget, 21
-# kvstore_put_abort keeps its bytes.
-DST_KV_BUGS := 16 17 18 19 20 21
+# kvstore_put_abort keeps its bytes, 22 a 'P' or 'D' a dead server never saw is freed unread.
+DST_KV_BUGS := 16 17 18 19 20 21 22
 check-dst-bugs: $(XTC_SIM_LIB)
 	@for b in $(DST_BUGS); do \
 	    $(MAKE) --no-print-directory $(DST_BUILD)/engine_bug$$b >/dev/null || exit 1; \

@@ -28,10 +28,12 @@
 #define DST_BUG_DOWN_KEEPS      17   /* the writer's DOWN leaves its writes pending (S4) */
 #define DST_BUG_FAILED_IS_PUT   18   /* a failed write counts as a put (S1) */
 #define DST_BUG_ABORT_LEAKS     21   /* kvstore_put_abort keeps the bytes (S2) */
+#define DST_BUG_NO_CAST_DTOR    22   /* a 'P' or 'D' a dead server never saw is freed unread (S2) */
 
 /* Requests (the first byte):
  *   'P' cast: KvDiskCkpt * (the server owns it), written when it adds
- *       enough to what the store holds (worth_writing)
+ *       enough to what the store holds (worth_writing); an
+ *       xtc_svr_cast_dtor, so one the server never sees is put_lost's
  *   'L' call: KvLoadReq, reply KvLoadRep (the KV loaded, and the longest
  *       prefix held, which the caller's next write is judged against)
  *   'C' call: KvLoadReq, reply the longest prefix held (an int); the
@@ -266,11 +268,8 @@ static int on_init(void *state) {
     /* The bytes a dead predecessor had taken (its pending writes, which the
      * writer frees and never releases, write_one) are its to give back;
      * every other reservation (a put begun and not yet cast, a cast that
-     * fails at the dead pid) stays its caller's (row 3-78). NB: puts
-     * still queued in the dead mailbox are released by no one, as libxtc
-     * frees them unread and tells no one (libxtc report 42): their bytes
-     * stay in inflight, which errs closed (the cap binds early) until
-     * libxtc can tell us. */
+     * fails at the dead pid) stays its caller's (row 3-78), and a put
+     * still queued in the dead mailbox is put_lost's (row 3-83). */
     atomic_fetch_sub(&k->inflight, (long long)k->held_bytes);
     k->held_bytes = 0;
     if (kv_disk_open(&k->disk, k->dir, k->budget, &k->model) != 0) {
@@ -330,7 +329,9 @@ typedef struct KvPending {
     uint64_t          seq;
 } KvPending;
 typedef struct { char kind; KvPending *p; xtc_pid_t from; } KvWriteMsg;   /* 'W' to the writer */
-typedef struct { char kind; uint64_t seq; int ok; xtc_pid_t from; } KvDoneMsg;   /* 'D' back */
+/* 'D' back. The server names the write by seq; p is for done_lost only
+ * (a server that never sees the 'D' leaves the record to the writer). */
+typedef struct { char kind; uint64_t seq; int ok; xtc_pid_t from; KvPending *p; } KvDoneMsg;
 
 /* The longest prefix of tokens a pending write under kv_key holds. */
 static int pending_held(const KvStore *k, uint64_t kv_key, const int *tokens, int n) {
@@ -359,23 +360,55 @@ static int pending_held(const KvStore *k, uint64_t kv_key, const int *tokens, in
  * file may have landed, and no put_finish will rescan for it: the server
  * now registered (a successor, if one is up) is asked to settle (an 'S'),
  * and one not up yet settles at its init (row 3-81). */
+/* A write whose server died before it took the 'D': the record and its
+ * checkpoint are the writer's to free, and the server now registered (a
+ * successor, if one is up) is asked to settle (an 'S'), as the file may
+ * have landed with no put_finish (row 3-81). With wait (the writer, a
+ * proc) a refused 'S' is sent again until it is queued or the successor
+ * is gone, as the 'D' is: a successor whose init scan ran before the file
+ * landed learns of it only from the 'S'. Without wait (a destructor, which
+ * must not block) one try: its 'D' was queued after the file landed and so
+ * before the server died, and the successor's init scan sees the file. */
+static void write_orphaned(const KvStore *k, KvPending *p, int wait) {
+    ckpt_free(p->c);
+    free(p);
+    xtc_pid_t srv;
+    static const char settle = 'S';
+    if (!k->reg || xtc_reg_get(k->reg, "kvstore", &srv) != XTC_OK) return;
+    while (xtc_svr_cast(srv, &settle, 1) == XTC_E_AGAIN && wait) (void)xtc_proc_sleep(1000000LL);
+}
+
+/* A 'D' that no server callback saw (row 3-83): the server died with it
+ * queued, so its write is orphaned as if the cast had been refused.
+ * libxtc calls this exactly once per such cast, on whatever thread frees
+ * it, with no libxtc lock held (xtc_svr(3)). ud: the KvStore. */
+static void done_lost(void *msg, void *ud) {
+    KvDoneMsg d;
+    memcpy(&d, msg, sizeof(d));
+    xtc_free(msg);
+    if (d.p) write_orphaned((const KvStore *)ud, d.p, 0);   /* NULL: not the writer's 'D' */
+}
+
 static void write_one(const KvStore *k, const KvWriteMsg *w) {
     (void)xtc_mask_enter();
     XTC_INJECTION_POINT("davros.kvstore.write");   /* tests: a slow disk */
-    KvDoneMsg d = { 'D', w->p->seq, kv_disk_write(&w->p->w, w->p->c, now_s()) == 0, xtc_self() };
-    int rc = xtc_svr_cast(w->from, &d, sizeof(d));
-    while (rc == XTC_E_AGAIN) {
+    const KvDoneMsg v = { 'D', w->p->seq, kv_disk_write(&w->p->w, w->p->c, now_s()) == 0,
+                          xtc_self(), w->p };
+    int rc = XTC_E_NOMEM;
+    for (;;) {
+        KvDoneMsg *d = (KvDoneMsg *)xtc_malloc(sizeof(*d));
+        if (!d) break;
+        *d = v;
+        rc = DAVROS_DST_BUG(DST_BUG_NO_CAST_DTOR)
+                 ? xtc_svr_cast(w->from, d, sizeof(*d))
+                 : xtc_svr_cast_dtor(w->from, d, sizeof(*d), done_lost, (void *)k);
+        if (DAVROS_DST_BUG(DST_BUG_NO_CAST_DTOR) && rc == XTC_OK) xtc_free(d);
+        if (rc == XTC_OK) break;
+        xtc_free(d);
+        if (rc != XTC_E_AGAIN) break;
         (void)xtc_proc_sleep(1000000LL);
-        rc = xtc_svr_cast(w->from, &d, sizeof(d));
     }
-    if (rc == XTC_E_INVAL) {   /* the server is dead */
-        ckpt_free(w->p->c);
-        free(w->p);
-        xtc_pid_t srv;
-        static const char settle = 'S';
-        if (k->reg && xtc_reg_get(k->reg, "kvstore", &srv) == XTC_OK)
-            (void)xtc_svr_cast(srv, &settle, 1);
-    }
+    if (rc == XTC_E_INVAL) write_orphaned(k, w->p, 1);   /* the server is dead */
     (void)xtc_mask_leave();
     if (rc != XTC_OK && rc != XTC_E_INVAL) (void)xtc_exit_self(rc);
 }
@@ -740,12 +773,40 @@ uint64_t kvstore_read_bytes(const KvStore *k, int max) {
     return max > 0 ? pos * kv_disk_bytes_per_pos(&k->model) : 0;
 }
 
+/* A 'P' that no server callback saw (row 3-83): the server died with it
+ * queued, or in hand before dispatch, or its loop was finalized. Its
+ * checkpoint is the store's again: the bytes put_ckpt reserved go back to
+ * inflight and it is freed, and it counts as a drop for a gone server.
+ * libxtc calls this exactly once per such cast, on whatever thread frees
+ * it, with no libxtc lock held, and it must not block (xtc_svr(3)), so the
+ * payload is freed rather than kept (ckpt_done's stage lock can park). */
+static void put_lost(void *msg, void *ud) {
+    KvStore *k = (KvStore *)ud;
+    KvPutMsg m;
+    memcpy(&m, msg, sizeof(m));
+    xtc_free(msg);
+    kvstore_release(k, (uint64_t)m.c->n_tokens * kv_disk_bytes_per_pos(&k->model));
+    ckpt_free(m.c);
+    atomic_fetch_add(&k->put_drops, 1);
+    atomic_fetch_add(&k->drops[KV_DROP_SERVER], 1);
+}
+
 /* Hands checkpoint c, whose bytes are reserved, to the server pid, which
- * owns it from here (writes it, frees it, releases the bytes). Returns 0,
- * or -1 when it was not taken (c freed, bytes released). */
+ * owns it from here (writes it, frees it, releases the bytes), or, if the
+ * server dies before it sees the cast, put_lost does. Returns 0, or -1
+ * when it was not taken (c freed, bytes released). */
 static int put_ckpt(KvStore *k, xtc_pid_t pid, KvDiskCkpt *c, KvKey key, uint64_t bytes) {
-    KvPutMsg m = { 'P', c, key };
-    const int rc = xtc_svr_cast(pid, &m, sizeof(m));
+    KvPutMsg *m = (KvPutMsg *)xtc_malloc(sizeof(*m));
+    int rc = XTC_E_NOMEM;
+    if (m) {
+        const KvPutMsg v = { 'P', c, key };
+        *m = v;
+        rc = DAVROS_DST_BUG(DST_BUG_NO_CAST_DTOR)
+                 ? xtc_svr_cast(pid, m, sizeof(*m))
+                 : xtc_svr_cast_dtor(pid, m, sizeof(*m), put_lost, k);
+        if (DAVROS_DST_BUG(DST_BUG_NO_CAST_DTOR) && rc == XTC_OK) xtc_free(m);
+        if (rc != XTC_OK) xtc_free(m);
+    }
     if (rc != XTC_OK) {
         kvstore_release(k, bytes);
         ckpt_done(k, c);

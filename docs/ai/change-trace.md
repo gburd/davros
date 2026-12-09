@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: a killed disk store gives back its queued checkpoints (wip/w9-xtc28, row 3-83)
+
+- What: kvstore's 'P' (a checkpoint for the server) and 'D' (the writer's word on a write) are now
+  `xtc_svr_cast_dtor` casts (libxtc a3d44713, report 42). A 'P' the server never saw goes to
+  `put_lost`: its bytes leave `inflight`, the checkpoint is freed, and it counts as a `server`
+  drop. A 'D' the server never saw goes to `done_lost`, which orphans its write as a refused 'D'
+  does (`write_orphaned`: free the record, ask the next server to settle). Before, libxtc freed
+  both unread with the dead mailbox, so their bytes stayed in `inflight` for good and the cap bound
+  early. `KvDoneMsg` carries the write's record for `done_lost`; a 'D' built elsewhere (the tests'
+  forged ones) carries NULL and is skipped.
+- The writer now resends an 'S' that a full mailbox refused: with buggify on, a successor whose
+  init scan ran before a dead server's write landed learned of the file only from that 'S', and a
+  lost one left S6 off (seed 0x6d2c57ac7a228d56). A destructor tries once (it must not block): its
+  'D' was queued after the file landed, so the successor's scan sees the file anyway.
+- Tests: the store DST kills the server from outside in 1 of 7 chaos turns, whatever its mailbox
+  holds, and S2 (inflight 0 at quiescence) must hold; planted bug 22 (casts without the
+  destructor) fails S2 (seed 0x4e115049ed00080c) and joins check-dst-bugs.
+- Affected: src/kv_cache/kvstore.c, tests/dst/kvstore.c, tests/test_kv_disk.c, Makefile,
+  CHANGELOG.md.
+
 ### 2026-12-09: the store DST runs with libxtc's buggify on (wip/w9-xtc28, row 3-80)
 
 - What: `kvstore_bug0` turns libxtc's buggify on by default (`DST_KV_BUGGIFY=0` turns it off),
