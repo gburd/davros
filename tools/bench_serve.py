@@ -72,15 +72,16 @@ def load_erf(vllm_dir):
 DOCKER_KINDS = ("vllm", "sglang", "trtllm")
 
 
-def docker_cmd(kind, image, hf_model, port, parallel, ctx):
+def docker_cmd(kind, image, hf_model, port, parallel, ctx, extra=None):
     """A Docker server on the host network, the checkpoint mounted at /model.
-    Each engine gets the same slot count (--parallel) and context per slot."""
+    Each engine gets the same slot count (--parallel) and context per slot;
+    extra (--vllm-args) goes after the vLLM flags."""
     base = ["docker", "run", "--rm", "--gpus", "all", "--network", "host", "--ipc", "host",
             "--name", f"bench-{kind}-{port}", "-v", f"{os.path.abspath(hf_model)}:/model:ro"]
     if kind == "vllm":
         return base + [image, "--model", "/model", "--served-model-name", "m", "--port", str(port),
                        "--max-num-seqs", str(parallel), "--max-model-len", str(ctx),
-                       "--gpu-memory-utilization", "0.85", "--disable-log-requests"]
+                       "--gpu-memory-utilization", "0.85"] + (extra or [])
     if kind == "sglang":
         return base + [image, "python3", "-m", "sglang.launch_server", "--model-path", "/model",
                        "--served-model-name", "m", "--host", "127.0.0.1", "--port", str(port),
@@ -99,7 +100,7 @@ def server_cmd(kind, binary, model, port, threads, parallel, ctx, gpu=False, hf_
     if kind in DOCKER_KINDS:
         if not hf_model:
             raise SystemExit(f"--server {kind} needs --hf-model (a local Hugging Face checkpoint)")
-        return docker_cmd(kind, binary, hf_model, port, parallel, ctx)
+        return docker_cmd(kind, binary, hf_model, port, parallel, ctx, extra)
     if kind in ("davros", "davros-cuda"):
         # davros-cuda: the same binary with --device cuda (davros-cuda.so), so one
         # run compares the two GPU modules.
@@ -363,6 +364,10 @@ def scrape_davros(base):
 
 
 def sha256_head(path, n=1 << 24):
+    # A Hugging Face directory: hash its first weights file.
+    if os.path.isdir(path):
+        files = sorted(f for f in os.listdir(path) if f.endswith(".safetensors"))
+        path = os.path.join(path, files[0]) if files else os.path.join(path, "config.json")
     h = hashlib.sha256()
     with open(path, "rb") as f:
         h.update(f.read(n))
@@ -413,6 +418,8 @@ def main():
                     help="extra llama-server flags, e.g. \"-dev Vulkan1 --n-cpu-moe 30\"")
     ap.add_argument("--prompt-set", default="random", choices=("random", "code"),
                     help="random words (default) or code-editing prompts whose reply repeats the prompt")
+    ap.add_argument("--vllm-args", default="",
+                    help="extra vllm serve flags, e.g. \"--no-enable-prefix-caching\"")
     ap.add_argument("--extra-body", default="", help='JSON merged into every request, e.g. \'{"speculative": true}\'')
     ap.add_argument("--prefix-len", type=int, default=0,
                     help="words of one shared system prompt before every prompt (prefix-cache runs)")
@@ -466,7 +473,8 @@ def main():
             port = free_port()
             cmd = server_cmd(kind, binary, a.model, port, a.threads, a.parallel, a.ctx, a.gpu, a.hf_model,
                              a.davros_args.split() if kind.startswith("davros") else
-                             a.llama_args.split() if kind == "llama" else None)
+                             a.llama_args.split() if kind == "llama" else
+                             a.vllm_args.split() if kind == "vllm" else None)
             if a.cpus and kind not in DOCKER_KINDS:
                 cmd = ["taskset", "-c", a.cpus] + cmd
             log = open(os.path.join(a.out, f"{name}.log"), "a")
