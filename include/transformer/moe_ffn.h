@@ -75,7 +75,7 @@ void moe_expert_tracking_reset(int n_layers, int num_experts);
 void moe_expert_count_hit(int layer, int e);
 
 /**
- * Print per-layer expert utilisation summary to stdout.
+ * Print per-layer expert utilisation summary to stderr, beside the [gen] rate.
  * Shows: total invocations, unique expert count, top-5 expert IDs.
  * Call after generation completes.
  */

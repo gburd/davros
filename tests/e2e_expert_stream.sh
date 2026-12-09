@@ -3,7 +3,8 @@
 # tests/e2e_expert_stream.sh: --expert-stream (ROADMAP 5.8) end to end.
 #   - CLI: greedy text with the routed experts streamed through a cache of a
 #     few experts (every layer evicts) equals the text from the mapping, with
-#     and without --expert-prefetch, and the run reports its reads;
+#     and without --expert-prefetch, the run reports its reads, and the expert
+#     summary goes to stderr, not into the text on stdout;
 #   - --expert-hotlist: written at exit, then preloaded (same text, more
 #     hits); another model's file and a hotlist without the stream refused;
 #   - server: a chat request gets the same text with --expert-stream as
@@ -44,7 +45,11 @@ ARGS=(--model "$MODEL" --prompt "The capital of France is" --max-tokens 32 --tem
 text() { grep "capital of France" "$1" | head -1; }
 
 echo "=== 1. CLI: the same text through a small cache ==="
-"$BIN" "${ARGS[@]}" > "$TMP/ref.txt" 2>&1
+"$BIN" "${ARGS[@]}" > "$TMP/ref.txt" 2> "$TMP/ref.err"
+# The engine thread prints the expert summary while the CLI thread may still
+# hold the last text piece, so the summary goes to stderr, never into stdout.
+grep -q 'Expert Utilisation' "$TMP/ref.err" && ! grep -q 'Expert Utilisation' "$TMP/ref.txt" \
+    && pass "expert summary on stderr only" || fail "expert summary on stderr only"
 # The cache's size in MiB for 4 experts: one expert's matrices, from the
 # plan line of an auto run.
 "$BIN" "${ARGS[@]}" --expert-stream > "$TMP/auto.txt" 2>&1

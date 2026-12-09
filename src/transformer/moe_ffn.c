@@ -135,7 +135,7 @@ void moe_expert_tracking_print(int n_layers, int num_experts) {
     if (n_layers > h->n_layers) n_layers = h->n_layers;
     if (num_experts > h->n_experts) num_experts = h->n_experts;
 
-    printf("\n--- Expert Utilisation Summary (%d MoE layers × %d experts) ---\n",
+    fprintf(stderr, "\n--- Expert Utilisation Summary (%d MoE layers × %d experts) ---\n",
            n_layers, num_experts);
 
     int total_unique_global = 0;
@@ -162,18 +162,19 @@ void moe_expert_tracking_print(int n_layers, int num_experts) {
             }
         }
 
-        printf("  L%02d: %3d unique / %2d total  (invocations: %4u)  top:", l, unique, num_experts, total);
-        for (int k = 0; k < 5 && top5[k] >= 0; k++) printf(" E%d(%u)", top5[k], top5v[k]);
-        printf("\n");
+        fprintf(stderr, "  L%02d: %3d unique / %2d total  (invocations: %4u)  top:", l, unique,
+                num_experts, total);
+        for (int k = 0; k < 5 && top5[k] >= 0; k++) fprintf(stderr, " E%d(%u)", top5[k], top5v[k]);
+        fprintf(stderr, "\n");
     }
 
     /* Global expert utilisation across all layers */
     int global_unique = 0;
     for (int e = 0; e < num_experts; e++) if (global_hits[e] > 0) global_unique++;
-    printf("  Global: %d / %d experts activated (%.1f%%)\n",
+    fprintf(stderr, "  Global: %d / %d experts activated (%.1f%%)\n",
            global_unique, num_experts, 100.0f * global_unique / num_experts);
     (void)total_unique_global;
-    printf("---\n");
+    fprintf(stderr, "---\n");
 }
 
 void moe_expert_tracking_free(void) {

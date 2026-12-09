@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-08. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-08: the MoE expert summary on stderr (wip/w9-small, row 5-176)
+
+- What: `moe_expert_tracking_print` (moe_ffn.c) writes the expert utilisation summary to
+  stderr, beside the `[gen]` rate, instead of stdout.
+- Why: `gen_session_end` prints the summary on the engine thread, while the CLI thread prints
+  the text from ENGINE_PIECES messages; the last message can still be in flight, so on
+  DeepSeek-V3.1 the summary came before the last text piece on 2 of 3 prompts (w9-big). Keeping
+  the text first would need the engine to wait until the CLI had printed the last piece (a
+  handshake per job for a diagnostic). On stderr, stdout carries only the text in any order of
+  the threads, as for the `[gen]` line; the server's stdout also loses a summary per request.
+- Tests: e2e_expert_stream checks that the summary is on stderr and not on stdout (arnold,
+  TinyMixtral, gcc: 22/22; master's moe_ffn.c planted: the check fails, restored: passes).
+- Affected: src/transformer/moe_ffn.c, include/transformer/moe_ffn.h, tests/e2e_expert_stream.sh.
+
 ### 2026-12-08: CUDA rows by role, prompt rows on a fixed cuBLASLt algorithm (wip/w9-cuda, row 5-147)
 
 - What: cu_model.c's `stage_meta` orders a step's rows on the device in three classes, each in
