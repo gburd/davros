@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-09. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-09: DeepSeek, Kimi-K2 and GLM tool calls (wip/w9-tools3, row 3-91)
+
+- What: api/tool_calls gains TOOL_FMT_DEEPSEEK (V3 / R1 / V3.1), TOOL_FMT_KIMI and TOOL_FMT_GLM.
+  DeepSeek and Kimi share section_try(): a section marker, calls each from its marker to its end
+  marker (ds_one, kimi_one), the section's end; one call that does not parse returns the whole
+  section as content, undoing the calls it added. ds_one reads V3.1's `N<｜tool▁sep｜>{json}` and
+  V3 / R1's `function<｜tool▁sep｜>N` + ```` ```json ```` fence (SGLang deepseekv31_detector.py,
+  deepseekv3_detector.py, line 50 each); kimi_one keeps `functions.N:I` as the call's id
+  (kimik2_detector.py:85). glm_try reads `<tool_call>N<arg_key>K</arg_key><arg_value>V</arg_value>`
+  with or without newlines (glm4_moe_detector.py:177-184) and types values with Qwen XML's
+  qx_value. qwen_xml_args takes a ParamForm, so GLM's grammar reuses its any-order required
+  parameters with GLM's tags (glm-text excludes `</arg_value>`). Detection puts GLM before Hermes,
+  as its template names `<tool_call>` too.
+- Why: these families' calls came back as content, and GLM's required forced Hermes JSON.
+- Not done: DeepSeek V3.2 / V4's DSML form (`<｜DSML｜function_calls>`); no small model of these
+  families exists, so they are tested through their templates only.
+- Affected: include/api/tool_calls.h, src/api/tool_calls.c, tests/test_tool_calls.c,
+  tests/test_tool_replay.c, README.md, CHANGELOG.md.
+
 ### 2026-12-09: GPT-OSS harmony: channels and tool calls (wip/w9-tools3, row 3-91)
 
 - What: api/tool_calls gains TOOL_FMT_HARMONY, picked for a template that names `<|channel|>` and

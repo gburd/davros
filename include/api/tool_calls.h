@@ -33,6 +33,18 @@
  *                          recipient (` to=functions.N`, in the role or the
  *                          channel header), may say `<|constrain|>json`, and
  *                          ends at <|call|> (llama.cpp's common/parsers/gpt-oss.cpp)
+ *   TOOL_FMT_DEEPSEEK      DeepSeek V3 / R1 / V3.1: <｜tool▁calls▁begin｜>, then per call
+ *                          <｜tool▁call▁begin｜>[function<｜tool▁sep｜>]N then
+ *                          <｜tool▁sep｜>{...} (V3.1) or \n```json\n{...}\n``` (V3, R1),
+ *                          <｜tool▁call▁end｜>, then <｜tool▁calls▁end｜>
+ *                          (SGLang's deepseekv3_detector.py, deepseekv31_detector.py)
+ *   TOOL_FMT_KIMI          Kimi-K2: <|tool_calls_section_begin|>, then per call
+ *                          <|tool_call_begin|>functions.N:I<|tool_call_argument_begin|>{...}
+ *                          <|tool_call_end|>, then <|tool_calls_section_end|>
+ *                          (llama.cpp's common/parsers/kimi-k2.cpp)
+ *   TOOL_FMT_GLM           GLM-4.5/4.6/4.7: <tool_call>N[\n]<arg_key>K</arg_key>[\n]
+ *                          <arg_value>V</arg_value>...</tool_call>, V typed by the
+ *                          schema as TOOL_FMT_QWEN_XML's (SGLang's glm4_moe_detector.py)
  *
  * A template that names none of these markers gets TOOL_FMT_HERMES when its
  * vocabulary has the <tool_call> token, likewise for <|python_tag|> and
@@ -60,7 +72,10 @@ typedef enum {
     TOOL_FMT_MISTRAL_ARGS,
     TOOL_FMT_GEMMA4,
     TOOL_FMT_QWEN_XML,
-    TOOL_FMT_HARMONY
+    TOOL_FMT_HARMONY,
+    TOOL_FMT_DEEPSEEK,
+    TOOL_FMT_KIMI,
+    TOOL_FMT_GLM
 } ToolFormat;
 
 ToolFormat tool_format_detect(const char *chat_template, const Tokenizer *tok);
@@ -118,7 +133,7 @@ typedef struct {
     int        n_calls;
     unsigned long long seed;   /* call ids */
     int        oom;
-    struct JsonValue *tools;   /* the offered tools (TOOL_FMT_QWEN_XML), or NULL */
+    struct JsonValue *tools;   /* the offered tools (TOOL_FMT_QWEN_XML, _GLM), or NULL */
     /* TOOL_FMT_HARMONY with keep_reasoning: analysis messages go here
      * instead of into content (reasoning_format deepseek). */
     int        keep_reasoning;
@@ -130,7 +145,7 @@ typedef struct {
 
 void tool_stream_init(ToolStream *ts, ToolFormat f, unsigned long long id_seed);
 /* The normalised tools (tools_normalize) whose parameter schemas type the
- * values of TOOL_FMT_QWEN_XML calls; without them every value is a string.
+ * values of TOOL_FMT_QWEN_XML and TOOL_FMT_GLM calls; without them every value is a string.
  * Call before the first feed. Returns 0, or -1 when the text does not parse
  * (out of memory). */
 int tool_stream_set_tools(ToolStream *ts, const char *tools_json);

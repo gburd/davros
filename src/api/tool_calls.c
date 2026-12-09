@@ -25,8 +25,32 @@ static void set_err(char *err, size_t err_size, const char *fmt, ...) {
 
 /* ── Formats ────────────────────────────────────────────────────────────── */
 
+/* DeepSeek V3 / R1 / V3.1's markers (TOOL_FMT_DEEPSEEK): full-width bars, U+2581 spaces. */
+static const char *const DS_CALLS = "<｜tool▁calls▁begin｜>";
+static const char *const DS_CALLS_END = "<｜tool▁calls▁end｜>";
+static const char *const DS_CALL = "<｜tool▁call▁begin｜>";
+static const char *const DS_CALL_END = "<｜tool▁call▁end｜>";
+static const char *const DS_SEP = "<｜tool▁sep｜>";
+
+/* Kimi-K2's markers (TOOL_FMT_KIMI). */
+static const char *const KIMI_SECTION = "<|tool_calls_section_begin|>";
+static const char *const KIMI_SECTION_END = "<|tool_calls_section_end|>";
+static const char *const KIMI_CALL = "<|tool_call_begin|>";
+static const char *const KIMI_ARGS = "<|tool_call_argument_begin|>";
+static const char *const KIMI_CALL_END = "<|tool_call_end|>";
+
+/* GLM-4.5/4.6/4.7's markers (TOOL_FMT_GLM; the call is in Hermes' <tool_call>). */
+static const char *const GLM_KEY = "<arg_key>";
+static const char *const GLM_KEY_END = "</arg_key>";
+static const char *const GLM_VALUE = "<arg_value>";
+static const char *const GLM_VALUE_END = "</arg_value>";
+
 ToolFormat tool_format_detect(const char *tmpl, const Tokenizer *tok) {
     if (tmpl && strstr(tmpl, "<|channel|>") && strstr(tmpl, "<|message|>")) return TOOL_FMT_HARMONY;
+    if (tmpl && strstr(tmpl, DS_CALLS)) return TOOL_FMT_DEEPSEEK;
+    if (tmpl && strstr(tmpl, KIMI_SECTION)) return TOOL_FMT_KIMI;
+    /* GLM names <tool_call> too, so it goes before Hermes. */
+    if (tmpl && strstr(tmpl, "<tool_call>") && strstr(tmpl, "<arg_key>")) return TOOL_FMT_GLM;
     if (tmpl && strstr(tmpl, "<|tool_call>")) return TOOL_FMT_GEMMA4;
     if (tmpl && strstr(tmpl, "<tool_call>") && strstr(tmpl, "<function=") &&
         strstr(tmpl, "<parameter="))
@@ -59,6 +83,9 @@ const char *tool_format_name(ToolFormat f) {
     case TOOL_FMT_GEMMA4:       return "gemma4";
     case TOOL_FMT_QWEN_XML:     return "qwen-xml";
     case TOOL_FMT_HARMONY:      return "harmony";
+    case TOOL_FMT_DEEPSEEK:     return "deepseek";
+    case TOOL_FMT_KIMI:         return "kimi";
+    case TOOL_FMT_GLM:          return "glm";
     case TOOL_FMT_HERMES:
     default:                    return "hermes";
     }
@@ -397,11 +424,12 @@ static int excluding_rules(SchemaGbnf *sg, const char *prefix, const char *marke
     return 0;
 }
 
-/* One value of a Qwen XML parameter: a string enum's values, any text
- * without "</parameter>" (qx-text-0) when the value may be a string, else
- * JSON for its schema. Returns the rule (heap), or NULL. */
+/* One value of a Qwen XML or GLM parameter: a string enum's values, any
+ * text without the format's closing tag (the rule text: qx-text-0,
+ * glm-text-0) when the value may be a string, else JSON for its schema.
+ * Returns the rule (heap), or NULL. */
 static char *qx_value_rule(SchemaGbnf *sg, const JsonValue *prop, const JsonValue *params,
-                           const char *rn) {
+                           const char *rn, const char *text) {
     if (!qx_text_typed(prop)) {
         const char *r = schema_gbnf_add(sg, prop, params, rn);
         return r ? strdup(r) : NULL;
@@ -409,7 +437,7 @@ static char *qx_value_rule(SchemaGbnf *sg, const JsonValue *prop, const JsonValu
     const JsonValue *e = json_value_get(prop, "enum");
     int all_str = e && e->type == JV_ARR && e->n > 0;
     for (int i = 0; all_str && i < e->n; i++) all_str = e->v[i].type == JV_STR;
-    if (!all_str) return strdup("qx-text-0");
+    if (!all_str) return strdup(text);
     JsonBuf b;
     jb_init(&b);
     jb_raw(&b, "(");
@@ -424,13 +452,23 @@ static char *qx_value_rule(SchemaGbnf *sg, const JsonValue *prop, const JsonValu
     return jb_finish(&b);
 }
 
+/* How a format writes one parameter: GBNF before the key, between key and
+ * value, after the value; and the text rule a string value uses. */
+typedef struct { const char *open, *mid, *close, *text; } ParamForm;
+static const ParamForm QX_FORM = { "\"<parameter=\" ", " \">\\n\" ", " \"\\n</parameter>\\n\"",
+                                   "qx-text-0" };
+static const ParamForm GLM_FORM = { "\"<arg_key>\" ", " \"</arg_key>\" \"\\n\"? \"<arg_value>\" ",
+                                    " \"</arg_value>\" \"\\n\"?", "glm-text-0" };
+
 /* The rules for each parameter of tool ti, then into body its arguments as
  * llama.cpp's qwen3-coder.cpp:108-163 writes them: the required ones in any
  * order (permuted when there are 2 to 6 of them, chat-peg-parser.cpp:239,
  * else in the schema's order), then any number of optional ones. A
- * parameter is <parameter=K>\nV\n</parameter>\n, as the templates write
- * it. Returns 0, or -1 with the grammar's error (or out of memory). */
-static int qwen_xml_args(SchemaGbnf *sg, JsonBuf *body, const JsonValue *params, int ti) {
+ * parameter is written in form pf (Qwen XML's <parameter=K>\nV\n</parameter>\n,
+ * or GLM's <arg_key>K</arg_key><arg_value>V</arg_value>), as the templates
+ * write it. Returns 0, or -1 with the grammar's error (or out of memory). */
+static int qwen_xml_args(SchemaGbnf *sg, JsonBuf *body, const JsonValue *params, int ti,
+                         const ParamForm *pf) {
     const JsonValue *props = json_value_get(params, "properties");
     const JsonValue *req = json_value_get(params, "required");
     char req_rules[6][48], opt[4096] = "";
@@ -441,15 +479,15 @@ static int qwen_xml_args(SchemaGbnf *sg, JsonBuf *body, const JsonValue *params,
         char rn[48], vn[48];
         snprintf(rn, sizeof(rn), "tool-%d-p-%d", ti, j);
         snprintf(vn, sizeof(vn), "tool-%d-p-%d-v", ti, j);
-        char *v = qx_value_rule(sg, &props->v[j], params, vn);
+        char *v = qx_value_rule(sg, &props->v[j], params, vn, pf->text);
         char *k = schema_gbnf_literal(props->keys[j], strlen(props->keys[j]));
         JsonBuf r;
         jb_init(&r);
-        jb_raw(&r, "\"<parameter=\" ");
+        jb_raw(&r, pf->open);
         jb_raw(&r, k ? k : "");
-        jb_raw(&r, " \">\\n\" ");
+        jb_raw(&r, pf->mid);
         jb_raw(&r, v ? v : "");
-        jb_raw(&r, " \"\\n</parameter>\\n\"");
+        jb_raw(&r, pf->close);
         char *text = v && k ? jb_finish(&r) : (jb_free(&r), NULL);
         free(v);
         free(k);
@@ -513,6 +551,14 @@ static int qwen_xml_args(SchemaGbnf *sg, JsonBuf *body, const JsonValue *params,
 /* One alternative per tool: the call in the format's JSON shape, the
  * arguments constrained by the tool's parameters schema; root repeats it
  * the way the format writes several calls. */
+/* A rule matching the literal text lit. Returns 0, or -1 (the grammar's error). */
+static int literal_rule(SchemaGbnf *sg, const char *name, const char *lit) {
+    char *l = schema_gbnf_literal(lit, strlen(lit));
+    int rc = l ? schema_gbnf_rule(sg, name, l) : -1;
+    free(l);
+    return rc;
+}
+
 char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int parallel, int think,
                    char *err, size_t err_size) {
     JsonValue *t = json_value_parse(tools_json, strlen(tools_json), NULL, NULL, 0);
@@ -568,7 +614,7 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
             jb_raw(&body, "\"<tool_call>\\n<function=\" ");
             jb_raw(&body, plain);
             jb_raw(&body, " \">\\n\"");
-            if (qwen_xml_args(sg, &body, params, i) != 0) {
+            if (qwen_xml_args(sg, &body, params, i, &QX_FORM) != 0) {
                 free(nlit);
                 free(plain);
                 jb_free(&body);
@@ -585,6 +631,28 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
             jb_raw(&body, "(\" to=functions.\" "); jb_raw(&body, plain);
             jb_raw(&body, " hm-channel | hm-channel \" to=functions.\" "); jb_raw(&body, plain);
             jb_raw(&body, ") hm-constrain \"<|message|>\" "); jb_raw(&body, args);
+            break;
+        case TOOL_FMT_DEEPSEEK:
+            /* V3.1's form, which V3 and R1's parsers also read (ds_one). */
+            jb_raw(&body, "ds-call "); jb_raw(&body, plain);
+            jb_raw(&body, " ds-sep "); jb_raw(&body, args); jb_raw(&body, " ds-call-end");
+            break;
+        case TOOL_FMT_KIMI:
+            jb_raw(&body, "kimi-call \"functions.\" "); jb_raw(&body, plain);
+            jb_raw(&body, " \":\" [0-9]+ kimi-args "); jb_raw(&body, args);
+            jb_raw(&body, " kimi-call-end");
+            break;
+        case TOOL_FMT_GLM:
+            jb_raw(&body, "\"<tool_call>\" "); jb_raw(&body, plain); jb_raw(&body, " \"\\n\"?");
+            if (qwen_xml_args(sg, &body, params, i, &GLM_FORM) != 0) {
+                free(nlit);
+                free(plain);
+                jb_free(&body);
+                set_err(err, err_size, "tools[%d].function.parameters: %s", i,
+                        schema_gbnf_error(sg)[0] ? schema_gbnf_error(sg) : "too many parameters");
+                goto done;
+            }
+            jb_raw(&body, " \"</tool_call>\"");
             break;
         case TOOL_FMT_MISTRAL:
         case TOOL_FMT_HERMES:
@@ -639,6 +707,38 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
         /* Calls one per line (Qwen3.5's template) or back to back (Qwen4's). */
         root = parallel ? "tool-call (\"\\n\"? tool-call)*" : "tool-call";
         if (excluding_rules(sg, "qx-text", QX_PARAM_CLOSE) != 0) {
+            set_err(err, err_size, "%s", schema_gbnf_error(sg));
+            goto done;
+        }
+        break;
+    case TOOL_FMT_DEEPSEEK:
+        /* The section's markers around the calls, one per line or back to
+         * back (the V3.1 template writes them back to back). */
+        root = parallel ? "ds-calls tool-call (\"\\n\"? tool-call)* ds-calls-end"
+                        : "ds-calls tool-call ds-calls-end";
+        if (literal_rule(sg, "ds-calls", DS_CALLS) ||
+            literal_rule(sg, "ds-calls-end", DS_CALLS_END) ||
+            literal_rule(sg, "ds-call", DS_CALL) || literal_rule(sg, "ds-call-end", DS_CALL_END) ||
+            literal_rule(sg, "ds-sep", DS_SEP)) {
+            set_err(err, err_size, "%s", schema_gbnf_error(sg));
+            goto done;
+        }
+        break;
+    case TOOL_FMT_KIMI:
+        root = parallel ? "kimi-section tool-call+ kimi-section-end"
+                        : "kimi-section tool-call kimi-section-end";
+        if (literal_rule(sg, "kimi-section", KIMI_SECTION) ||
+            literal_rule(sg, "kimi-section-end", KIMI_SECTION_END) ||
+            literal_rule(sg, "kimi-call", KIMI_CALL) || literal_rule(sg, "kimi-args", KIMI_ARGS) ||
+            literal_rule(sg, "kimi-call-end", KIMI_CALL_END)) {
+            set_err(err, err_size, "%s", schema_gbnf_error(sg));
+            goto done;
+        }
+        break;
+    case TOOL_FMT_GLM:
+        /* GLM-4.6 writes each call on a new line, GLM-4.7 back to back. */
+        root = parallel ? "\"\\n\"? tool-call (\"\\n\"? tool-call)*" : "\"\\n\"? tool-call";
+        if (excluding_rules(sg, "glm-text", GLM_VALUE_END) != 0) {
             set_err(err, err_size, "%s", schema_gbnf_error(sg));
             goto done;
         }
@@ -1381,7 +1481,170 @@ static int harmony_call(ToolStream *ts, int final) {
     return 1;
 }
 
-/* Hermes, Qwen XML, Mistral and Gemma 4: content until a marker. */
+/* GLM: buf starts at "<tool_call>". One call, <tool_call>N<arg_key>K</arg_key>
+ * <arg_value>V</arg_value>...</tool_call> with optional newlines between the
+ * parts (GLM-4.6 writes them, GLM-4.7 does not), read as SGLang's
+ * glm4_moe_detector.py func_detail_regex and func_arg_regex (lines 177-184):
+ * the name runs to the first newline or <arg_key>, a key and a value to their
+ * closing tags. Each value is typed by the tool's schema as Qwen XML's are. */
+static int glm_try(ToolStream *ts, int final) {
+    const char *close = strstr(ts->buf, HERMES_CLOSE);
+    if (!close && !final) return 0;
+    const char *p = ts->buf + strlen(HERMES_OPEN), *e = close ? close : ts->buf + ts->len;
+    skip_ws(&p, e);
+    const char *name = p;
+    while (p < e && *p != '\n' && *p != '<') p++;
+    const char *ne = p;
+    while (ne > name && (ne[-1] == ' ' || ne[-1] == '\r')) ne--;
+    int ok = ne > name;
+    JsonBuf jb;
+    jb_init(&jb);
+    jb_raw(&jb, "{");
+    for (int k = 0; ok; k++) {
+        skip_ws(&p, e);
+        if (p == e) break;
+        const char *ks = eat(&p, e, GLM_KEY) ? p : NULL;
+        const char *ke = ks ? find_in(ks, e, GLM_KEY_END) : NULL;
+        if (!ke) { ok = 0; break; }
+        p = ke + strlen(GLM_KEY_END);
+        skip_ws(&p, e);
+        const char *vs = eat(&p, e, GLM_VALUE) ? p : NULL;
+        const char *ve = vs ? find_in(vs, e, GLM_VALUE_END) : NULL;
+        if (!ve) { ok = 0; break; }
+        p = ve + strlen(GLM_VALUE_END);
+        char *kz = dup_n(ks, (size_t)(ke - ks));
+        if (!kz) { ts->oom = 1; ok = 0; break; }
+        if (k) jb_raw(&jb, ",");
+        jb_key(&jb, kz);
+        qx_value(&jb, qx_prop(ts, name, (size_t)(ne - name), kz), vs, (size_t)(ve - vs));
+        free(kz);
+    }
+    jb_raw(&jb, "}");
+    char *args = jb_finish(&jb);
+    JsonValue *a = ok && args ? json_value_parse(args, strlen(args), NULL, NULL, 0) : NULL;
+    if (ok && !args) ts->oom = 1;
+    ok = a && add_call(ts, name, (size_t)(ne - name), a, NULL);
+    json_value_free(a);
+    free(args);
+    size_t used = close ? (size_t)(close - ts->buf) + strlen(HERMES_CLOSE) : ts->len;
+    if (!ok) put_content(ts, ts->buf, used);
+    buf_drop(ts, used);
+    ts->mode = TS_TEXT;
+    return 1;
+}
+
+/* DeepSeek and Kimi: buf starts at the section marker; the calls follow it,
+ * each from its marker to its end marker, then the section's end marker.
+ * Takes the whole section off buf once it is complete (or at the reply's
+ * end): returns 1, 0 when more text is needed. A call that does not parse
+ * makes the whole section content, as written. */
+typedef struct {
+    const char *section_end, *call, *call_end;
+    /* Reads one call's text [s, e) into the stream; 0 when it is not one. */
+    int (*one)(ToolStream *ts, const char *s, const char *e);
+} SectionFmt;
+
+static int section_try(ToolStream *ts, int final, const char *section, const SectionFmt *f) {
+    const char *end = strstr(ts->buf, f->section_end);
+    if (!end && !final) return 0;
+    const char *p = ts->buf + strlen(section), *e = end ? end : ts->buf + ts->len;
+    int first = ts->n_calls, ok = 1, any = 0;
+    for (;;) {
+        skip_ws(&p, e);
+        if (p == e) break;
+        const char *s = eat(&p, e, f->call) ? p : NULL;
+        const char *ce = s ? find_in(s, e, f->call_end) : NULL;
+        if (!ce || !f->one(ts, s, ce)) { ok = 0; break; }
+        any = 1;
+        p = ce + strlen(f->call_end);
+    }
+    ok = ok && any && !ts->oom;
+    if (!ok) {
+        /* Undo the calls this section added: it comes back whole. */
+        for (int i = first; i < ts->n_calls; i++) {
+            free(ts->calls[i].id); free(ts->calls[i].name); free(ts->calls[i].arguments);
+            memset(&ts->calls[i], 0, sizeof(ts->calls[i]));
+        }
+        ts->n_calls = first;
+    }
+    size_t used = end ? (size_t)(end - ts->buf) + strlen(f->section_end) : ts->len;
+    if (!ok) put_content(ts, ts->buf, used);
+    buf_drop(ts, used);
+    ts->mode = TS_TEXT;
+    return 1;
+}
+
+/* DeepSeek: [function<｜tool▁sep｜>]N, then <｜tool▁sep｜>{...} (V3.1) or
+ * "\n```json\n{...}\n```" (V3, R1), as SGLang's deepseekv31_detector.py and
+ * deepseekv3_detector.py func_detail_regex (line 50 in each) read it. */
+static int ds_one(ToolStream *ts, const char *s, const char *e) {
+    const char *sep = find_in(s, e, DS_SEP);
+    if (!sep) return 0;
+    if (sep - s == 8 && memcmp(s, "function", 8) == 0) {
+        s = sep + strlen(DS_SEP);
+        sep = NULL;
+    }
+    const char *name = s, *ne, *a, *ae = e;
+    if (sep) {                                     /* V3.1: N<｜tool▁sep｜>{...} */
+        ne = sep;
+        a = sep + strlen(DS_SEP);
+    } else {                                       /* V3, R1: N\n```json\n{...}\n``` */
+        const char *fence = find_in(s, e, "```json");
+        if (!fence) return 0;
+        ne = fence;
+        a = fence + strlen("```json");
+        while (ae > a && (ae[-1] == '\n' || ae[-1] == ' ' || ae[-1] == '\r')) ae--;
+        if (ae - a < 3 || memcmp(ae - 3, "```", 3) != 0) return 0;
+        ae -= 3;
+    }
+    while (ne > name && (ne[-1] == '\n' || ne[-1] == ' ')) ne--;
+    if (ne == name) return 0;
+    JsonValue *v = json_value_parse(a, (size_t)(ae - a), NULL, NULL, 0);
+    int ok = v && v->type == JV_OBJ && add_call(ts, name, (size_t)(ne - name), v, NULL);
+    json_value_free(v);
+    return ok;
+}
+
+/* Kimi: functions.N:I<|tool_call_argument_begin|>{...}; the "functions."
+ * prefix is optional and the index is the call's id, as the template
+ * writes it (llama.cpp's kimi-k2.cpp:88-95, SGLang's kimik2_detector.py
+ * tool_call_id_regex, line 85). */
+static int kimi_one(ToolStream *ts, const char *s, const char *e) {
+    const char *a = find_in(s, e, KIMI_ARGS);
+    if (!a) return 0;
+    const char *id = s, *ie = a;
+    while (id < ie && *id == ' ') id++;
+    while (ie > id && ie[-1] == ' ') ie--;
+    const char *name = id;
+    if (ie - name > 10 && memcmp(name, "functions.", 10) == 0) name += 10;
+    const char *colon = ie;
+    while (colon > name && colon[-1] != ':') colon--;
+    if (colon == name || colon == ie) return 0;
+    for (const char *d = colon; d < ie; d++)
+        if (!isdigit((unsigned char)*d)) return 0;
+    char cid[96];
+    if ((size_t)(ie - id) >= sizeof(cid)) return 0;
+    memcpy(cid, id, (size_t)(ie - id));
+    cid[ie - id] = '\0';
+    a += strlen(KIMI_ARGS);
+    JsonValue *v = json_value_parse(a, (size_t)(e - a), NULL, NULL, 0);
+    int ok = v && v->type == JV_OBJ && add_call(ts, name, (size_t)(colon - 1 - name), v, cid);
+    json_value_free(v);
+    return ok;
+}
+
+/* The section reader of TOOL_FMT_DEEPSEEK and TOOL_FMT_KIMI. */
+static int deepseek_try(ToolStream *ts, int final) {
+    const SectionFmt f = { DS_CALLS_END, DS_CALL, DS_CALL_END, ds_one };
+    return section_try(ts, final, DS_CALLS, &f);
+}
+
+static int kimi_try(ToolStream *ts, int final) {
+    const SectionFmt f = { KIMI_SECTION_END, KIMI_CALL, KIMI_CALL_END, kimi_one };
+    return section_try(ts, final, KIMI_SECTION, &f);
+}
+
+/* Every format but Llama 3 and harmony: content until a marker. */
 static void scan_text(ToolStream *ts, const char *marker) {
     const char *m = strstr(ts->buf, marker);
     if (m) {
@@ -1440,9 +1703,12 @@ static void step(ToolStream *ts, int final) {
         }
         if (ts->mode == TS_TEXT) {
             if (ts->fmt == TOOL_FMT_LLAMA3) scan_llama3(ts);
-            else scan_text(ts, ts->fmt == TOOL_FMT_HERMES || ts->fmt == TOOL_FMT_QWEN_XML
+            else scan_text(ts, ts->fmt == TOOL_FMT_HERMES || ts->fmt == TOOL_FMT_QWEN_XML ||
+                                       ts->fmt == TOOL_FMT_GLM
                                    ? HERMES_OPEN
-                               : ts->fmt == TOOL_FMT_GEMMA4 ? G4_OPEN : MS_TAG);
+                               : ts->fmt == TOOL_FMT_GEMMA4 ? G4_OPEN
+                               : ts->fmt == TOOL_FMT_DEEPSEEK ? DS_CALLS
+                               : ts->fmt == TOOL_FMT_KIMI ? KIMI_SECTION : MS_TAG);
             if (ts->mode == TS_TEXT) {
                 if (final) { put_content(ts, ts->buf, ts->len); buf_drop(ts, ts->len); }
                 return;
@@ -1457,6 +1723,9 @@ static void step(ToolStream *ts, int final) {
         }
         int took = ts->fmt == TOOL_FMT_HERMES ? hermes_try(ts, final)
                  : ts->fmt == TOOL_FMT_QWEN_XML ? qwen_xml_try(ts, final)
+                 : ts->fmt == TOOL_FMT_GLM ? glm_try(ts, final)
+                 : ts->fmt == TOOL_FMT_DEEPSEEK ? deepseek_try(ts, final)
+                 : ts->fmt == TOOL_FMT_KIMI ? kimi_try(ts, final)
                  : ts->fmt == TOOL_FMT_GEMMA4 ? gemma4_try(ts, final)
                  : ts->fmt == TOOL_FMT_LLAMA3 ? llama3_try(ts, final) : mistral_try(ts, final);
         if (!took || ts->len == 0) return;

@@ -152,6 +152,19 @@ static void test_template_round_trip(void) {
         { "tests/assets/chat_templates/openai-gpt-oss-120b.jinja", TOOL_FMT_HARMONY,
           "<|start|>assistant to=functions.get_weather<|channel|>commentary json<|message|>"
           "{\"city\": \"Paris\", \"days\": 3}" },
+        { "tests/assets/chat_templates/deepseek-ai-DeepSeek-V3.1.jinja", TOOL_FMT_DEEPSEEK,
+          "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>"
+          "{\"city\": \"Paris\", \"days\": 3}<｜tool▁call▁end｜><｜tool▁calls▁end｜>" },
+        { "tests/assets/chat_templates/Kimi-K2-Instruct.jinja", TOOL_FMT_KIMI,
+          "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0"
+          "<|tool_call_argument_begin|>{\"city\": \"Paris\", \"days\": 3}<|tool_call_end|>"
+          "<|tool_calls_section_end|>" },
+        { "tests/assets/chat_templates/GLM-4.6.jinja", TOOL_FMT_GLM,
+          "<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n"
+          "<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n</tool_call>" },
+        { "tests/assets/chat_templates/GLM-4.7-Flash.jinja", TOOL_FMT_GLM,
+          "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value>"
+          "<arg_key>days</arg_key><arg_value>3</arg_value></tool_call>" },
     };
     for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
         char *tmpl = slurp(c[i].tmpl);

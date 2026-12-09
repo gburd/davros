@@ -38,7 +38,7 @@ static void check_split(ToolFormat f, const char *tools, const char *text, size_
     int ok = strcmp(content, want_content) == 0 && ts.n_calls == n_want;
     for (int i = 0; ok && i < n_want; i++)
         ok = strcmp(ts.calls[i].name, want[i].name) == 0 && strcmp(ts.calls[i].arguments, want[i].args) == 0 &&
-             strlen(ts.calls[i].id) == 9;
+             (f == TOOL_FMT_KIMI ? ts.calls[i].id[0] != '\0' : strlen(ts.calls[i].id) == 9);
     TEST_ASSERT(ok, label);
     if (!ok) {
         printf("    [%s step %zu] content '%s' (want '%s'), %d calls (want %d)\n", label, step, content,
@@ -317,6 +317,69 @@ static void test_harmony(void) {
     check_harmony_steps(&plain, 1, 0, "harmony: plain text stays content");
 }
 
+/* DeepSeek V3.1 (N<｜tool▁sep｜>{json}) and V3 / R1 (function<｜tool▁sep｜>N
+ * then a ```json fence), as their templates write a call. */
+static void test_deepseek(void) {
+    check_all_steps(TOOL_FMT_DEEPSEEK,
+                    "Let me check.<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather"
+                    "<｜tool▁sep｜>{\"location\": \"Paris\"}<｜tool▁call▁end｜>"
+                    "<｜tool▁call▁begin｜>get_time<｜tool▁sep｜>{\"tz\": \"CET\"}"
+                    "<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
+                    "Let me check.", W2, 2, "deepseek v3.1: content, then two calls");
+    check_all_steps(TOOL_FMT_DEEPSEEK,
+                    "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>"
+                    "get_weather\n```json\n{\"location\": \"Paris\", \"unit\": \"celsius\"}\n```"
+                    "<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
+                    "", W1, 1, "deepseek v3 / r1: the json fence");
+    static const char *BAD = "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather"
+                             "<｜tool▁sep｜>{\"location\": \"Paris\"}<｜tool▁call▁end｜>"
+                             "<｜tool▁call▁begin｜>get_time<｜tool▁sep｜>{tz}"
+                             "<｜tool▁call▁end｜><｜tool▁calls▁end｜>";
+    check_all_steps(TOOL_FMT_DEEPSEEK, BAD, BAD, NULL, 0,
+                    "deepseek: a malformed call makes the section content");
+    check_all_steps(TOOL_FMT_DEEPSEEK, "A <｜ plain reply.", "A <｜ plain reply.", NULL, 0,
+                    "deepseek: plain text");
+}
+
+/* Kimi-K2: functions.N:I is the call's id, as its templates write it. */
+static void test_kimi(void) {
+    static const char *TWO =
+        "I will check.<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0"
+        "<|tool_call_argument_begin|>{\"location\": \"Paris\"}<|tool_call_end|>"
+        "<|tool_call_begin|>functions.get_time:1<|tool_call_argument_begin|>{\"tz\": \"CET\"}"
+        "<|tool_call_end|><|tool_calls_section_end|>";
+    check_all_steps(TOOL_FMT_KIMI, TWO, "I will check.", W2, 2, "kimi: content, then two calls");
+    ToolStream ts;
+    tool_stream_init(&ts, TOOL_FMT_KIMI, 7);
+    tool_stream_feed(&ts, TWO, strlen(TWO));
+    tool_stream_finish(&ts);
+    TEST_ASSERT(ts.n_calls == 2 && strcmp(ts.calls[0].id, "functions.get_weather:0") == 0 &&
+                strcmp(ts.calls[1].id, "functions.get_time:1") == 0,
+                "kimi: the call ids as written");
+    tool_stream_free(&ts);
+    static const char *BAD = "<|tool_calls_section_begin|><|tool_call_begin|>get_weather"
+                             "<|tool_call_argument_begin|>{}<|tool_call_end|>"
+                             "<|tool_calls_section_end|>";
+    check_all_steps(TOOL_FMT_KIMI, BAD, BAD, NULL, 0, "kimi: an id without its index is content");
+}
+
+/* GLM-4.6 (newlines between the parts) and GLM-4.7 (none); values typed by
+ * the schema as Qwen XML's. */
+static void test_glm(void) {
+    static const Want G[] = { { "get_weather", "{\"location\":\"Paris\",\"unit\":\"celsius\"}" },
+                              { "f", "{\"count\":3,\"label\":\"a <b>\"}" } };
+    check_tools_steps(TOOL_FMT_GLM, QX_TOOLS,
+                      "Checking.\n<tool_call>get_weather\n<arg_key>location</arg_key>\n"
+                      "<arg_value>Paris</arg_value>\n<arg_key>unit</arg_key>\n<arg_value>celsius"
+                      "</arg_value>\n</tool_call><tool_call>f<arg_key>count</arg_key><arg_value>3"
+                      "</arg_value><arg_key>label</arg_key><arg_value>a <b></arg_value>"
+                      "</tool_call>",
+                      "Checking.\n", G, 2, "glm: 4.6's and 4.7's layouts, typed values");
+    static const char *NOVAL =
+        "<tool_call>get_weather\n<arg_key>location</arg_key>Paris</tool_call>";
+    check_all_steps(TOOL_FMT_GLM, NOVAL, NOVAL, NULL, 0, "glm: a key without its value is content");
+}
+
 static void test_ids_and_json(void) {
     ToolStream ts;
     tool_stream_init(&ts, TOOL_FMT_HERMES, 99);
@@ -482,6 +545,18 @@ static void test_grammars(void) {
         { TOOL_FMT_HARMONY, "<|channel|>commentary to=functions.get_weather <|constrain|>json"
           "<|message|>{\"location\": \"Paris\"}", "<|channel|>commentary to=functions.get_time json"
           "<|message|>{\"tz\": \"CET\"}" },
+        { TOOL_FMT_DEEPSEEK, "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>"
+          "{\"location\": \"Paris\"}<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
+          "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_time<｜tool▁sep｜>{\"tz\": \"CET\"}"
+          "<｜tool▁call▁end｜><｜tool▁calls▁end｜>" },
+        { TOOL_FMT_KIMI, "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0"
+          "<|tool_call_argument_begin|>{\"location\": \"Paris\"}<|tool_call_end|>"
+          "<|tool_calls_section_end|>", "<|tool_calls_section_begin|><|tool_call_begin|>"
+          "functions.get_time:0<|tool_call_argument_begin|>{\"tz\": \"CET\"}<|tool_call_end|>"
+          "<|tool_calls_section_end|>" },
+        { TOOL_FMT_GLM, "<tool_call>get_weather\n<arg_key>location</arg_key>\n<arg_value>Paris"
+          "</arg_value>\n</tool_call>", "<tool_call>get_time<arg_key>tz</arg_key><arg_value>CET"
+          "</arg_value></tool_call>" },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         char *any = tool_grammar(cases[i].f, TOOLS, NULL, 0, 0, err, sizeof(err));
@@ -573,6 +648,13 @@ static void test_detect(void) {
         { "tests/assets/chat_templates/Qwen-Qwen2.5-7B-Instruct.jinja", TOOL_FMT_HERMES },
         { "tests/assets/chat_templates/ibm-granite-granite-4.0.jinja", TOOL_FMT_HERMES },
         { "tests/assets/chat_templates/openai-gpt-oss-120b.jinja", TOOL_FMT_HARMONY },
+        { "tests/assets/chat_templates/deepseek-ai-DeepSeek-V3.1.jinja", TOOL_FMT_DEEPSEEK },
+        { "tests/assets/chat_templates/deepseek-ai-DeepSeek-R1-Distill-Qwen-32B.jinja",
+          TOOL_FMT_DEEPSEEK },
+        { "tests/assets/chat_templates/Kimi-K2-Instruct.jinja", TOOL_FMT_KIMI },
+        { "tests/assets/chat_templates/Kimi-K2-Thinking.jinja", TOOL_FMT_KIMI },
+        { "tests/assets/chat_templates/GLM-4.6.jinja", TOOL_FMT_GLM },
+        { "tests/assets/chat_templates/GLM-4.7-Flash.jinja", TOOL_FMT_GLM },
     };
     for (size_t i = 0; i < sizeof(fam) / sizeof(fam[0]); i++) {
         FILE *f = fopen(fam[i].file, "rb");
@@ -592,6 +674,9 @@ int main(void) {
     RUN_TEST(test_gemma4);
     RUN_TEST(test_qwen_xml);
     RUN_TEST(test_harmony);
+    RUN_TEST(test_deepseek);
+    RUN_TEST(test_kimi);
+    RUN_TEST(test_glm);
     RUN_TEST(test_ids_and_json);
     RUN_TEST(test_normalize);
     RUN_TEST(test_grammars);

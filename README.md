@@ -174,7 +174,8 @@ template; davros replaces it at load with the model card's.
 - OpenAI request options: `logprobs`/`top_logprobs`, `n` (`--max-n`), `logit_bias`,
   `min_tokens`, `stop_token_ids`, and on `/v1/completions` `echo` and token-id prompts
 - Tool calling (`tools`, `tool_choice`) in Hermes JSON (Qwen2.5/3), Qwen XML (Qwen3.5/3.6,
-  Qwen3-Coder, Qwen4), Llama 3, Mistral, Gemma 4 and GPT-OSS (harmony) chat formats, and
+  Qwen3-Coder, Qwen4), Llama 3, Mistral, Gemma 4, GPT-OSS (harmony), DeepSeek V3/R1/V3.1, Kimi-K2
+  and GLM-4.5/4.6/4.7 chat formats, and
   `response_format` `json_schema` (output constrained by a grammar built from the schema);
   `--grammar-memory-mb` bounds the memory all requests' grammars use
 - Disk KV checkpoints (`--kv-disk-dir`, `--kv-disk-mb`) that survive restarts, so a long
