@@ -173,6 +173,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "bad option value\n");
         return 2;
     }
+#if defined(_WIN32)
+    davros_rt_power_throttling_off();   /* time the CPU at full clock, as davros runs */
+#endif
     printf("SIMD: %s\n", tn_simd_init());
     if (davros_rt_init() != 0) return 1;
     ThreadPool *tp = threadpool_create(threads);

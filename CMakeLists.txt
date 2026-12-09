@@ -937,6 +937,14 @@ if(DAVROS_HIP)
     add_dependencies(davros davros-hip)
 endif()
 
+# tools/bench_pp (prompt and decode speed in process; the Makefile's
+# build/tools/bench_pp), with the release's flags: `cmake --build <dir>
+# --target bench_pp`. Not built by default.
+set(BENCH_PP_SOURCES ${SOURCES})
+list(FILTER BENCH_PP_SOURCES EXCLUDE REGEX ".*cli/main\\.c$")
+add_executable(bench_pp EXCLUDE_FROM_ALL tools/bench_pp.c ${BENCH_PP_SOURCES} ${DAVROS_KCOPY_OBJS})
+target_link_libraries(bench_pp PRIVATE xtc Threads::Threads ${DAVROS_LIBM} ${CMAKE_DL_LIBS})
+
 # Portable multiversioning (mirrors the Makefile `dist` per-file ISA rules):
 # each SIMD kernel TU carries its own ISA; simd_dispatch.c stays at the baseline
 # but forces all runtime branches present; the binary statically links the C++
