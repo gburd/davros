@@ -737,7 +737,8 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
             gguf_find_tensor(hdr, "blk.0.ffn_up_exps.weight"))
             return arch_refuse(arch, "mixture-of-experts layers are only supported for llama "
                                      "(Mixtral), llama4, olmoe, granitemoe, phimoe, "
-                                     "minimax-m2, qwen2moe, qwen35moe, qwen3next, qwen4exp, deepseek2, "
+                                     "minimax-m2, qwen2moe, qwen35moe, qwen3next, qwen4exp, "
+                                     "deepseek2, "
                                      "qwen3moe, gemma4 and nemotron_h_moe");
     }
     /* DeepSeek: the split layout of current conversions (key_length_mla,
@@ -3255,7 +3256,8 @@ static TernaryError q4_mixer(Qwen4Mixer *m, const GGUFHeader *hdr, GGUFWeightSto
                         "tensors are not supported)\n", nb);
         return TN_ERR_UNSUPPORTED;
     }
-    TernaryError e = q35_proj(hdr, store, nb, lr + (inject ? hc : 0), wide, &m->down, &m->down_type);
+    TernaryError e = q35_proj(hdr, store, nb, lr + (inject ? hc : 0), wide, &m->down,
+                              &m->down_type);
     if (e != TN_OK) return e;
     snprintf(nb, sizeof(nb), "%s_up.weight", prefix);
     return q35_proj(hdr, store, nb, wide, lr, &m->up, &m->up_type);

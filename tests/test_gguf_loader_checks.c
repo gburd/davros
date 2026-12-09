@@ -3025,7 +3025,8 @@ static void q4_fill(GGUFHeader *h, const char *name, float v, float c) {
 }
 
 /* A mixer's tensors: norm [hc * QD] (the qwen35 gamma `g` per stream; the
- * degenerate mixer's sigmoid(0) halves it), down [hc * QD][low_rank + inject * hc], up [low_rank][hc * QD]. */
+ * degenerate mixer's sigmoid(0) halves it), down [hc * QD][low_rank + inject * hc],
+ * up [low_rank][hc * QD]. */
 static void q4_mixer_tensors(GGUFHeader *h, const char *prefix, const float *g, int inject,
                              int live) {
     char n[96];
