@@ -1,0 +1,7 @@
+`POST /v1/chat/completions HTTP/1.1
+Host: localhost
+Content-Type: application/json
+Authorization: Bearer sk-fuzz
+Content-Length: 57
+
+{"model":"m","messages":[{"role":"user","content":"hi"}]}

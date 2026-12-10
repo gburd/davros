@@ -419,7 +419,7 @@ TEST_BINS := $(patsubst tests/%.c, build/tests/%, $(TEST_SRCS))
 
 TARGET = davros
 
-.PHONY: all clean debug release dist dist-src install test run-tests test-tsan coverage objs demo webui-bundle screenshots npu-roundtrip src-compare fit-proxy-dump
+.PHONY: all clean debug release dist dist-src install test run-tests test-tsan coverage objs demo webui-bundle screenshots npu-roundtrip src-compare fit-proxy-dump fuzz fuzz-bins
 
 all: $(TARGET) $(if $(filter 1,$(VULKAN)),$(VK_MOD)) $(if $(filter 1,$(CUDA)),$(CU_MOD)) $(if $(filter 1,$(HIP)),$(HIP_MOD))
 
@@ -571,8 +571,12 @@ build/memory/mapped_file.o: src/memory/mapped_file.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -D_GNU_SOURCE -c -o $@ $<
 
-# http_server.c needs _GNU_SOURCE for strcasestr() / strncasecmp() on Linux.
+# http_server.c and http_request.c need _GNU_SOURCE for strcasestr() / strncasecmp() on Linux.
 build/api/http_server.o: src/api/http_server.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -c -o $@ $<
+
+build/api/http_request.o: src/api/http_request.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -D_GNU_SOURCE -c -o $@ $<
 
@@ -1104,6 +1108,37 @@ test-tsan:
 	else echo "=== TSan: races reported, see output above ==="; fi; \
 	exit $$status
 
+# ── Fuzzing (row 1-21) ───────────────────────────────────────────────────────────
+# `make fuzz CC=clang` builds a libFuzzer binary per harness of tests/fuzz/
+# (build/fuzz/fuzz_<target>), every object instrumented for coverage and
+# under ASan and UBSan; tests/fuzz/README.md says how to run a campaign.
+# The same harness files build without libFuzzer as replay binaries
+# (build/tests/fuzz/fuzz_<target>, part of TEST_BINS), which `make test`
+# runs over the committed corpora with gcc or clang. A variant of its own,
+# as test-tsan: the fuzzer instrumentation must reach every object.
+FUZZ_SRCS := $(wildcard tests/fuzz/fuzz_*.c)
+FUZZ_BINS := $(patsubst tests/fuzz/%.c, build/fuzz/%, $(FUZZ_SRCS))
+FUZZ_SAN  := -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined
+CFLAGS_FUZZ   = $(CFLAGS_COMMON)   -g -O1 $(MARCH_NATIVE) $(FUZZ_SAN) $(DAVROS_VERSION_DEF)
+CXXFLAGS_FUZZ = $(CXXFLAGS_COMMON) -g -O1 $(MARCH_NATIVE) $(FUZZ_SAN) $(DAVROS_VERSION_DEF)
+# clang's C++ driver for the link (the C++ objects need its runtime).
+FUZZ_CXX ?= $(if $(filter g++,$(CXX)),clang++,$(CXX))
+
+fuzz:
+	@$(CC) --version 2>/dev/null | head -1 | grep -q clang || \
+	    { echo "make fuzz needs clang (libFuzzer): make fuzz CC=clang" >&2; exit 1; }
+	$(call ensure_variant,fuzz)
+	$(MAKE) CXX=$(FUZZ_CXX) CFLAGS="$(CFLAGS_FUZZ)" CXXFLAGS="$(CXXFLAGS_FUZZ)" \
+	        LDFLAGS="$(LDFLAGS) -fsanitize=address,undefined" fuzz-bins
+
+fuzz-bins: $(FUZZ_BINS)
+
+build/fuzz/%: tests/fuzz/%.c $(LIB_OBJS) $(XTC_LIB)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -DDAVROS_LIBFUZZER -MF $@.d -c -o $@.o $<
+	$(CXX) $(filter-out -std=% -MMD -MP,$(CFLAGS)) -fsanitize=fuzzer -o $@ $@.o $(LIB_OBJS) \
+	    $(LDFLAGS_XTC) $(LDFLAGS)
+
 # TS-5.5: line/branch coverage of library code, from the real test suite.
 # Requires lcov (genhtml). Uses ensure_variant like release/debug/dist/tsan
 # so switching from a non-instrumented build doesn't link stale objects.
@@ -1262,5 +1297,5 @@ pgo-clean:
 	rm -rf pgo_profiles
 
 # Header dependency files written by $(DEPFLAGS) (absent on a clean tree).
--include $(OBJS:.o=.d) $(TEST_BINS:=.d) $(VK_MOD_OBJS:.o=.d) $(filter-out %.cu.o,$(CU_MOD_OBJS:.o=.d)) \
+-include $(OBJS:.o=.d) $(TEST_BINS:=.d) $(FUZZ_BINS:=.d) $(VK_MOD_OBJS:.o=.d) $(filter-out %.cu.o,$(CU_MOD_OBJS:.o=.d)) \
 	$(filter-out %.cu.o,$(HIP_MOD_OBJS:.o=.d))

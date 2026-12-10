@@ -1,0 +1,1 @@
+Checking.<|tool_call>call:get_weather{location:<|"|>Paris<|"|>,days:[1,2.5],opts:{metric:true,x:null}}<tool_call|><|tool_call>call:get_time{tz:<|"|>CET, "summer"<|"|>}<tool_call|>

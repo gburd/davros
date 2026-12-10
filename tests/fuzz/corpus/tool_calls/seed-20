@@ -1,0 +1,14 @@
+
+<think>plan</think>Sure. I will look that up.
+Action:
+```json
+[
+    {
+        "tool_name": "get_weather",
+        "parameters": {"location": "Paris"}
+    },
+    {
+        "tool_name": "get_time",
+        "parameters": {"tz": "CET"}
+    }
+]``` Done.

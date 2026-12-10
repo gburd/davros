@@ -1,0 +1,1 @@
+{"messages":[],"chat_template":"{{ messages }}","chat_template_kwargs":{"enable_thinking":false},"reasoning_format":"deepseek","mcts":{"simulations":4},"best_of":2,"watermark":{"enabled":true}}

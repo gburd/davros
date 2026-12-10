@@ -1,0 +1,1 @@
+<think>plan</think>Sure. [TOOL_CALLS]get_weather[ARGS]{"location": "Paris"}[TOOL_CALLS]get_time[CALL_ID]123456789[ARGS]{"tz": "CET"} Done.

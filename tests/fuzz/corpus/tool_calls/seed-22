@@ -1,0 +1,4 @@
+<think>plan</think>Sure. <|START_ACTION|>[
+    {"tool_call_id": "0", "tool_name": "get_weather", "parameters": {"location": "Paris"}},
+    {"tool_call_id": "1", "tool_name": "get_time", "parameters": {"tz": "CET"}}
+]<|END_ACTION|> Done.

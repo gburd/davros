@@ -1,0 +1,4 @@
+`GET /v1/kv_events HTTP/1.1
+Last-Event-ID: 42
+Origin: http://localhost:8080
+

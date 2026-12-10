@@ -1,0 +1,1 @@
+<think>plan</think>Sure. <|channel|>analysis<|message|>Think.<|end|><|start|>assistant<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>{"location":"Paris"}<|call|> Done.

@@ -1,0 +1,4 @@
+	<tool_call>get_weather
+<arg_key>location</arg_key>
+<arg_value>Paris</arg_value>
+<arg_key>metric</arg_key><arg_value>true</arg_value></tool_call>

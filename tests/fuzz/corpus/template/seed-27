@@ -1,0 +1,1 @@
+{% set ns = namespace(a=[]) %}{% for m in messages %}{% set ns.a = ns.a + [m] %}{% endfor %}{{ ns.a | tojson }}

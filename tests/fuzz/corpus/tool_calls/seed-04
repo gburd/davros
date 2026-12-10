@@ -1,0 +1,1 @@
+<think>plan</think>Sure. [TOOL_CALLS][{"name": "get_weather", "arguments": {"location": "Paris"}, "id": "abcdef123"}, {"name": "get_time", "arguments": {"tz": "CET"}, "id": "abcdef124"}] Done.

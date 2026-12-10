@@ -1,0 +1,1 @@
+<think>plan</think>Sure. Checking.<|tool_call_start|>[get_weather(location='Paris', unit="celsius"), get_time(tz='CET')]<|tool_call_end|> Done.

@@ -1,0 +1,1 @@
+{"model":"m","input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}],"instructions":"x","previous_response_id":"resp_1","store":true,"stream":false}

@@ -1,0 +1,1 @@
+{{ strftime_now('%Y-%m-%d') }}{{ bos_token }}{{ tools[0].function.name | upper }}

@@ -1,0 +1,6 @@
+`POST /v1/completions HTTP/1.0
+Connection: keep-alive
+Content-Length: 13
+
+{"prompt":""}GET /v1/models HTTP/1.1
+

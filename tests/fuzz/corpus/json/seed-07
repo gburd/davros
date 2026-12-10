@@ -1,0 +1,1 @@
+{"model":"m","max_tokens":8,"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}],"system":"be brief","stream":true,"tools":[{"name":"f","input_schema":{"type":"object"}}]}

@@ -1,0 +1,1 @@
+{"prompt":["a","b"],"stop_token_ids":[1,2],"response_format":{"type":"json_schema","json_schema":{"name":"x","schema":{"type":"object","properties":{"a":{"type":"integer"}}}}}}

@@ -1,0 +1,12 @@
+<think>plan</think>Sure. Checking.
+
+<｜DSML｜function_calls>
+<｜DSML｜invoke name="get_weather">
+<｜DSML｜parameter name="location" string="true">Paris</｜DSML｜parameter>
+<｜DSML｜parameter name="days" string="false">3</｜DSML｜parameter>
+<｜DSML｜parameter name="opts" string="false">{"m": true}</｜DSML｜parameter>
+</｜DSML｜invoke>
+<｜DSML｜invoke name="get_time">
+{"tz": "CET"}
+</｜DSML｜invoke>
+</｜DSML｜function_calls> Done.
