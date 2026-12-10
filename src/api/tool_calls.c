@@ -1408,6 +1408,16 @@ static int fed_closer(const ToolStream *ts) {
     return 0;
 }
 
+/* Where the JSON value json_value_parse() read from s ends, without the
+ * whitespace it skips after the value (a JSON value never ends in
+ * whitespace): what follows a call is the reply's own text, kept as
+ * content whichever piece it arrived in. */
+static const char *value_end(const char *s, const char *end) {
+    while (end > s && (end[-1] == ' ' || end[-1] == '\n' || end[-1] == '\r' || end[-1] == '\t'))
+        end--;
+    return end;
+}
+
 /* Mistral: buf starts at "[TOOL_CALLS]"; Granite 3: at "<|tool_call|>", then
  * Mistral's JSON list of {"name", "arguments"} (vLLM's parser/granite.py). */
 static int mistral_try(ToolStream *ts, int final) {
@@ -1422,7 +1432,7 @@ static int mistral_try(ToolStream *ts, int final) {
         if (!v && !final) return 0;
         int ok = v && v->type == JV_ARR && v->n > 0;
         for (int i = 0; ok && i < v->n; i++) ok = add_call_object(ts, &v->v[i]);
-        size_t used = v ? (size_t)(end - ts->buf) : ts->len;
+        size_t used = v ? (size_t)(value_end(p, end) - ts->buf) : ts->len;
         json_value_free(v);
         if (!ok) put_content(ts, ts->buf, used);
         buf_drop(ts, used);
@@ -1450,7 +1460,7 @@ static int mistral_try(ToolStream *ts, int final) {
         id[il] = '\0';
     }
     int ok = v && v->type == JV_OBJ && name_end > s && add_call(ts, s, (size_t)(name_end - s), v, id);
-    size_t used = v ? (size_t)(end - ts->buf) : ts->len;
+    size_t used = v ? (size_t)(value_end(a, end) - ts->buf) : ts->len;
     json_value_free(v);
     if (!ok) put_content(ts, ts->buf, used);
     buf_drop(ts, used);
