@@ -30,6 +30,7 @@
  */
 
 #include "transformer/qwen35_attention.h"
+#include "transformer/qwen4.h"
 #include "transformer/attn_tiled.h"
 #include "transformer/dense_matmul_dispatch.h"
 #include "memory/aligned_alloc.h"
@@ -834,6 +835,7 @@ void qwen35_rollback_settle(RunState *s, const Config *cfg, const MoEConfig *mc,
     if (!rb || rb->n <= 0) return;
     if (keep < 0) keep = 0;
     if (keep > rb->n) keep = rb->n;
+    qwen4_rollback_settle(s, keep);   /* Qwen4's n-gram embedding, when recorded */
     const int conv_dim = 2 * mc->ssm_group_count * mc->ssm_state_size + mc->ssm_inner_size;
     for (int l = 0; l < cfg->n_layers; l++) {
         if (q35_layer_is_full_attn(mc, l)) continue;

@@ -22,9 +22,9 @@ TernaryError draft_model_load(DraftModel *dm, const char *draft_model_path,
 
     /* The server's batch core undoes a Qwen3.5/3.6 draft's rejected
      * proposals (transformer_spec_rollback); other recurrent states cannot. */
-    if (!transformer_spec_rollback(&lm.weights, &lm.moe_config)) {
-        fprintf(stderr, "Draft model '%s' has recurrent state (Mamba, Nemotron-H, RWKV-7 or "
-                "Qwen4) that a rejected draft token cannot be taken back from.\n",
+    if (!transformer_spec_rollback(&lm.moe_config)) {
+        fprintf(stderr, "Draft model '%s' has recurrent state (Mamba, Nemotron-H or RWKV-7) "
+                "that a rejected draft token cannot be taken back from.\n",
                 draft_model_path);
         loaded_model_free(&lm);
         return TN_ERR_UNSUPPORTED;

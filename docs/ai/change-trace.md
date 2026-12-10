@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-11. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: Qwen4 takes drafts: the n-gram embedding steps back too (wip/w9-mtp, 5-204 part 2)
+
+- What: the rollback record (`Q35Rollback`) gains Qwen4's n-gram embedding part
+  (`qwen4_rollback_reserve`): the predecessor tokens and conv history before the draft rows,
+  and each draft row's token and conv sample, recorded in `ple_apply`. `qwen35_rollback_settle`
+  calls `qwen4_rollback_settle`, which rebuilds `q4_prev` and `q4_hist` as the kept rows leave
+  them. `transformer_spec_rollback()` now allows Qwen4 and takes the MoEConfig only.
+- Why: Qwen4's MTP draft needs the verifier to undo rejected rows in all of Qwen4's state, the
+  n-gram embedding's history as well as the DeltaNet layers.
+- Tests: test_gguf_loader_checks' live qwen4exp case settles 3 draft rows at 0-3 kept and
+  compares the next row's logits with a state that ran only the kept rows (within 1e-5 of the
+  largest logit); planting a no-op `qwen4_rollback_settle`, or dropping its `q4_prev` or its
+  `q4_hist` restore, each fails it.
+
 ### 2026-12-10: speculative decoding on Qwen3.5/3.6 (wip/w9-mtp, row 5-204 part 1)
 
 - What: a rollback record per RunState (`Q35Rollback`, `q35_rollback_reserve`/`_arm`,
@@ -25,7 +39,7 @@
   every draft row's recurrence settles in 0.2 ms always, but holds 151 MB a sequence against 19
   MB (0.8B) and about 500 MB against 63 MB on Qwen4. Served throughput did not tell them apart
   (paired ratio to master 1.19 and 1.21 at c1, 0.79 and 0.80 at c4).
-- Not covered: Qwen4 (its n-gram embedding history, `q4_hist`/`q4_prev`, has no record yet),
+- Not covered: Qwen4 (its n-gram embedding history, `q4_hist`/`q4_prev`; the next entry),
   Mamba, Nemotron-H, RWKV-7, and device parts (the GPU modules refuse recurrent models).
 - Tests: test_forward_batch's `test_qwen35_rollback_matches_kept_rows` (bits for keep 0-3, both
   forms, rows call and one row at a time, with and without a pool; four plants each fail it);

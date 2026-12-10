@@ -235,6 +235,9 @@ static void q35_rollback_drop(RunState *s) {
     tn_aligned_free(rb->x);
     tn_aligned_free(rb->xn);
     tn_aligned_free(rb->gb);
+    free(rb->q4_tok);
+    tn_aligned_free(rb->q4_hist0);
+    tn_aligned_free(rb->q4_x);
     free(rb);
     s->q35_rb = NULL;
 }

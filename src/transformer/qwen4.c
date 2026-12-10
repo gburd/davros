@@ -8,6 +8,7 @@
 
 #include "core/gguf_quant.h"
 #include "math/simd_dispatch.h"
+#include "memory/aligned_alloc.h"
 #include "memory/thread_buf.h"
 #include "transformer/dense_matmul_dispatch.h"
 #include "transformer/moe_ffn.h"
@@ -39,6 +40,55 @@ static float *ple_state(RunState *s, int pos, size_t hist_floats) {
 }
 
 static float sigmoidf(float v) { return 1.0f / (1.0f + expf(-v)); }
+
+/* The armed row index of s's row at pos in its rollback record (Q35Rollback,
+ * run_state.h), or -1. */
+static int rb_row(const RunState *s, int pos) {
+    const Q35Rollback *rb = s->q35_rb;
+    if (!rb || rb->n <= 0 || !rb->q4_tok) return -1;
+    const int j = pos - rb->p0;
+    return j >= 0 && j < rb->n ? j : -1;
+}
+
+TernaryError qwen4_rollback_reserve(RunState *s, const Qwen4Weights *q, const Config *cfg) {
+    Q35Rollback *rb = s ? s->q35_rb : NULL;
+    if (!rb || !q || !cfg) return TN_ERR_INVALID_ARGS;
+    if (rb->q4_tok || q->ple_layer < 0) return TN_OK;
+    const size_t wide = (size_t)q->hc * (size_t)cfg->dim;
+    const size_t hist = (size_t)(q->conv_k - 1) * (size_t)q->ngram * wide;
+    rb->q4_hist0 = (float *)tn_aligned_alloc(hist * sizeof(float), 64);
+    rb->q4_x = (float *)tn_aligned_alloc((size_t)rb->cap * wide * sizeof(float), 64);
+    rb->q4_tok = (int *)malloc((size_t)rb->cap * sizeof(int));
+    if (!rb->q4_hist0 || !rb->q4_x || !rb->q4_tok) {
+        tn_aligned_free(rb->q4_hist0);
+        tn_aligned_free(rb->q4_x);
+        free(rb->q4_tok);
+        rb->q4_hist0 = rb->q4_x = NULL;
+        rb->q4_tok = NULL;
+        return TN_ERR_OOM;
+    }
+    rb->q4_hist_floats = hist;
+    rb->q4_wide = wide;
+    return TN_OK;
+}
+
+void qwen4_rollback_settle(RunState *s, int keep) {
+    const Q35Rollback *rb = s ? s->q35_rb : NULL;
+    if (!rb || rb->n <= 0 || !rb->q4_tok || keep >= rb->n) return;
+    if (keep < 0) keep = 0;
+    /* The predecessors: those before p0 shifted by the kept rows' tokens. */
+    for (int j = Q4_MAX_NGRAM - 1; j >= 0; j--)
+        s->q4_prev[j] = j < keep ? rb->q4_tok[keep - 1 - j] : rb->q4_prev0[j - keep];
+    /* The history: its newest rows of [the history before p0, the kept
+     * rows' samples], as keep slides would leave it. */
+    const size_t wide = rb->q4_wide, rows = rb->q4_hist_floats / wide;
+    float *hist = (float *)s->q4_hist.p;
+    for (size_t i = 0; i < rows; i++) {
+        const size_t at = i + (size_t)keep;
+        const float *src = at < rows ? rb->q4_hist0 + at * wide : rb->q4_x + (at - rows) * wide;
+        memcpy(hist + i * wide, src, wide * sizeof(float));
+    }
+}
 
 /* Each of the hc streams of row x [hc * dim] RMS-normed, times its gamma
  * (llama.cpp's grouped ggml_rms_norm then the [n_embd, hc] multiply). */
@@ -150,6 +200,9 @@ static TernaryError ple_apply(float *res, const int *tokens, RunState *const *st
         RunState *st = states[k];
         if (!ple_state(st, pos_arr[k], (size_t)hist_rows * (size_t)wide)) return TN_ERR_OOM;
         uint64_t rows[Q4_MAX_PLE_HEADS];
+        const int j = rb_row(st, pos_arr[k]);
+        if (j == 0) memcpy(st->q35_rb->q4_prev0, st->q4_prev, sizeof(st->q4_prev));
+        if (j >= 0) st->q35_rb->q4_tok[j] = tokens[k];
         qwen4_ngram_rows(rows, tokens[k], st->q4_prev, q);
         for (int h = 0; h < nh; h++) {
             if (rows[h] >= q->table_rows) return TN_ERR_INVALID_WEIGHTS;
@@ -197,6 +250,11 @@ static TernaryError ple_apply(float *res, const int *tokens, RunState *const *st
             }
             r[c] += gv[c] + acc * sigmoidf(acc);
         }
+        const int j = rb_row(states[k], pos_arr[k]);
+        if (j == 0)
+            memcpy(states[k]->q35_rb->q4_hist0, hist, (size_t)hist_rows * wide * sizeof(float));
+        if (j >= 0)
+            memcpy(states[k]->q35_rb->q4_x + (size_t)j * wide, cn, (size_t)wide * sizeof(float));
         memmove(hist, hist + wide, (size_t)(hist_rows - 1) * wide * sizeof(float));
         memcpy(hist + (size_t)(hist_rows - 1) * wide, cn, (size_t)wide * sizeof(float));
     }

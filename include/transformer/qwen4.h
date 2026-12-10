@@ -35,6 +35,10 @@
  * picked, and the attention equals dense causal attention, so davros caps
  * the context at indexer.top_k (2048) and runs the dense attention. The
  * MTP block ships in a separate file and is not read.
+ *
+ * Speculative decoding undoes rejected draft rows through the state's
+ * rollback record: qwen35_rollback_settle for the layers, and
+ * qwen4_rollback_settle for the n-gram embedding.
  */
 
 #include "core/config.h"
@@ -110,5 +114,16 @@ TernaryError qwen4_forward_rows(const int *tokens, RunState *const *states, cons
  * and the head's input there on return. */
 TernaryError qwen4_forward_one(RunState *s, int token, int pos, const Config *cfg,
                                const TransformerWeights *w, const MoEConfig *mc, ThreadPool *tp);
+
+/* Gives s's rollback record (q35_rollback_reserve) the n-gram embedding's
+ * part: its history and predecessors before the draft rows, and each draft
+ * row's token and conv sample, recorded as ple_apply runs them. A no-op
+ * when the record has it or the model has no n-gram embedding. */
+TernaryError qwen4_rollback_reserve(RunState *s, const Qwen4Weights *q, const Config *cfg);
+
+/* The n-gram embedding's history and predecessors after the first `keep`
+ * of s's armed draft rows, as running only those rows leaves them; a no-op
+ * without that part. qwen35_rollback_settle calls it. */
+void qwen4_rollback_settle(RunState *s, int keep);
 
 #endif /* TN_QWEN4_H */

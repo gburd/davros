@@ -481,9 +481,9 @@ void print_usage(const char *prog_name) {
     printf("                      there is no default/embedded draft model. The draft\n");
     printf("                      model must share the verifier's tokenizer (same\n");
     printf("                      vocab_size) and be GGUF (native .bin models cannot be\n");
-    printf("                      used as a draft). Qwen3.5/3.6 models (linear attention)\n");
+    printf("                      used as a draft). Qwen3.5/3.6 and Qwen4 (linear attention)\n");
     printf("                      draft and verify in the server (--parallel 2 or more)\n");
-    printf("                      only; Mamba, Nemotron-H, RWKV-7 and Qwen4 are refused.\n");
+    printf("                      only; Mamba, Nemotron-H and RWKV-7 are refused.\n");
     printf("  --draft-threads <N> With --draft-model beside a --gpu-layers split or\n");
     printf("                      --placement data: a pool of N threads of its own for the\n");
     printf("                      draft, since the CPU part holds the main one; only when N\n");

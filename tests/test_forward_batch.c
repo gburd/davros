@@ -1696,7 +1696,7 @@ static void test_qwen35_rollback_matches_kept_rows(void) {
     TEST_ASSERT(ok, "a settled Qwen3.5 state equals one that ran only the kept rows (bits; "
                     "rows and one row at a time, 0-3 kept)");
     TEST_ASSERT_EQ(runs, 16, "every case ran");
-    TEST_ASSERT(transformer_spec_rollback(&w, &mc), "Qwen3.5 can take drafts");
+    TEST_ASSERT(transformer_spec_rollback(&mc), "Qwen3.5 can take drafts");
     spec_batch_scratch_free(&sb);
     threadpool_destroy(tp2);
     free_hybrid_model(&w, &hb);

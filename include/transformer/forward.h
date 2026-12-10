@@ -146,11 +146,11 @@ TernaryError transformer_forward_layers(const int *tokens, const float *x_in,
 int transformer_forward_multi_supported(const TransformerWeights *w, const MoEConfig *mc);
 
 /* 1 when a speculated step's rejected draft rows can be undone: a model
- * without recurrent state (their KV is written over), or Qwen3.5/3.6
- * linear attention through its rollback record (q35_rollback_arm and
- * qwen35_rollback_settle). 0 for Mamba, Nemotron-H, RWKV-7 and Qwen4,
- * whose n-gram embedding history has no record. */
-int transformer_spec_rollback(const TransformerWeights *w, const MoEConfig *mc);
+ * without recurrent state (their KV is written over), or Qwen3.5/3.6 and
+ * Qwen4 linear attention through the state's rollback record
+ * (q35_rollback_arm, qwen35_rollback_settle). 0 for Mamba, Nemotron-H and
+ * RWKV-7. */
+int transformer_spec_rollback(const MoEConfig *mc);
 /* transformer_forward_multi_supported's model check alone: under
  * --remote-layers, dist_prefill runs the local layer ranges batched. */
 int transformer_rows_supported(const TransformerWeights *w, const MoEConfig *mc);

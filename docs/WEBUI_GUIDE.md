@@ -553,9 +553,9 @@ when the reply repeats the prompt (code edits, quoting). `--draft-model PATH` dr
 small model instead, on the CPU's threads (also beside a GPU `--device`; beside a CPU part of a
 `--gpu-layers` split or `--placement data` only with `--draft-threads N`, a pool of its own);
 `--spec-tokens N` caps the drafts per step (at most 8), and a
-request's `"speculative": false` turns it off. Qwen3.5/3.6 models take drafts too (their
-linear-attention state steps back over the drafts the model rejects); Mamba, Nemotron-H, RWKV-7
-and Qwen4 run without them.
+request's `"speculative": false` turns it off. Qwen3.5/3.6 and Qwen4 models take drafts too
+(their linear-attention state steps back over the drafts the model rejects); Mamba, Nemotron-H
+and RWKV-7 run without them.
 Settings → Server defaults shows how many requests the server answers at once (and why fewer, for
 models that cannot batch) and saves these values for the next start. Requests that need the whole engine (an image,
 `best_of`, tree search) wait for the others and run alone. When every slot is busy a request gets

@@ -15,6 +15,7 @@
 #include "transformer/forward.h"
 #include "transformer/nemotron_h.h"
 #include "transformer/qwen35_attention.h"
+#include "transformer/qwen4.h"
 #include "speculative/spec_scratch.h"
 #include "core/run_state.h"
 #include "kv_cache/kv_pool.h"
@@ -1779,6 +1780,15 @@ static int spec_room(const BatchCore *bc, const Group *gr, const Slot *sl, int p
     return k < room ? k : room;
 }
 
+/* State s's rollback record for `rows` draft rows (Q35Rollback), with
+ * Qwen4's n-gram embedding part when the model has one. */
+static TernaryError rollback_reserve(RunState *s, const Config *cfg, const TransformerWeights *w,
+                                     const MoEConfig *mc, int rows) {
+    TernaryError e = q35_rollback_reserve(s, cfg, mc, rows);
+    if (e == TN_OK && w->q4) e = qwen4_rollback_reserve(s, w->q4, cfg);
+    return e;
+}
+
 /* The most draft rows a step gives one sequence. */
 static int spec_depth_max(const BatchCore *bc) {
     return bc->opt.spec_tokens < SPEC_POLICY_MAX_DEPTH ? bc->opt.spec_tokens
@@ -1816,8 +1826,8 @@ static int plan_drafts(BatchCore *bc, Group *gr, int pick, int at, int room) {
     }
     if (d > 0 && bc->paged) d = spec_blocks(bc, sl, pos, d);
     /* A recurrent state drafts only with a record to undo the rows. */
-    if (d > 0 && bc->recurrent &&
-        q35_rollback_reserve(sl->s, bc->cfg, bc->mc, spec_depth_max(bc)) != TN_OK)
+    if (d > 0 && bc->recurrent && rollback_reserve(sl->s, bc->cfg, bc->w, bc->mc,
+                                                   spec_depth_max(bc)) != TN_OK)
         d = 0;
     for (int j = 1; j <= d; j++) gr->row_pos[at + j] = pos + j;
     return d;
@@ -3388,7 +3398,7 @@ static TernaryError draft_alloc(BatchCore *bc, int max_seq) {
     const Config *dc = bc->opt.draft_cfg;
     int n = bc->opt.n_slots, rows = bc->opt.max_batch_rows, k = bc->opt.spec_tokens > 0 ? bc->opt.spec_tokens : 1;
     if (dc->vocab_size != bc->cfg->vocab_size ||
-        !transformer_spec_rollback(bc->opt.draft_w, bc->opt.draft_mc) ||
+        !transformer_spec_rollback(bc->opt.draft_mc) ||
         !transformer_forward_multi_supported(bc->opt.draft_w, bc->opt.draft_mc))
         return TN_ERR_UNSUPPORTED;
     bc->d_tok = (int *)malloc((size_t)rows * sizeof(int));
@@ -3416,7 +3426,8 @@ static TernaryError draft_alloc(BatchCore *bc, int max_seq) {
         if (prefix_cache_init(&sl->dpc, sl->ds->max_seq_len) != 0) return TN_ERR_OOM;
         /* A recurrent draft undoes the proposals the verifier rejects. */
         if (moe_is_recurrent(bc->opt.draft_mc) &&
-            q35_rollback_reserve(sl->ds, dc, bc->opt.draft_mc, spec_depth_max(bc)) != TN_OK)
+            rollback_reserve(sl->ds, dc, bc->opt.draft_w, bc->opt.draft_mc,
+                             spec_depth_max(bc)) != TN_OK)
             return TN_ERR_OOM;
     }
     return TN_OK;
@@ -3496,7 +3507,7 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     int depth = spec_depth_max(bc);
     bc->logits = (float *)malloc((size_t)n * (size_t)(1 + depth) * (size_t)cfg->vocab_size * sizeof(float));
     if (opt->n_parts) bc->pstore = NULL;   /* snapshots copy host KV; the parts hold their own */
-    bc->spec_ok = transformer_spec_rollback(w, mc);
+    bc->spec_ok = transformer_spec_rollback(mc);
     bc->paged = batch_core_paged(mc, opt);
     bc->recurrent = moe_is_recurrent(mc);
     if (bc->paged && !opt->kv_block_size) bc->opt.kv_block_size = BATCH_CORE_KV_BLOCK_DEFAULT;

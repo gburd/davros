@@ -170,9 +170,9 @@ static BatchCore *core(long long budget) {
  * repeat themselves, so lookup finds continuations to propose. */
 static void test_spec_ngram(char (*sref)[N][2048]) {
     /* A rejected draft row would advance a recurrent state the core cannot
-     * undo (Mamba, Nemotron-H, RWKV-7, Qwen4), so it drafts nothing for
-     * those models (BatchCore.spec_ok); Qwen3.5's state steps back. */
-    if (!transformer_spec_rollback(&M.weights, &M.moe_config)) {
+     * undo (Mamba, Nemotron-H, RWKV-7), so it drafts nothing for those
+     * models (BatchCore.spec_ok); Qwen3.5's and Qwen4's state steps back. */
+    if (!transformer_spec_rollback(&M.moe_config)) {
         printf("  (recurrent model without a rollback: no speculative decoding) spec checks "
                "skipped\n");
         return;

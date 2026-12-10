@@ -31,7 +31,9 @@
  * before p0; and it records each row's conv sample and its recurrence's
  * inputs. A settle that keeps some of the rows replays them from those
  * inputs. Per-row records are indexed by linear-attention layer
- * (q35_linear_index). */
+ * (q35_linear_index). Qwen4's n-gram embedding (qwen4.h) keeps its own
+ * part: its predecessor tokens and conv history before p0, and each armed
+ * row's token and conv sample (q4_*; NULL until its first armed row). */
 typedef struct Q35Rollback {
   int p0, n, cap, n_layers, n_lin;
   float *conv0;   /* [n_lin][conv_k - 1][conv_dim]: each conv history before p0 */
@@ -39,6 +41,11 @@ typedef struct Q35Rollback {
   float *x;       /* [cap][n_lin][conv_dim]: each row's pre-conv sample */
   float *xn;      /* [cap][n_lin][conv_dim]: each row's normed conv output */
   float *gb;      /* [cap][n_lin][2][n_v_heads]: each row's decay and beta */
+  int q4_prev0[8];    /* q4_prev before p0 */
+  int *q4_tok;        /* [cap] each armed row's token */
+  float *q4_hist0;    /* q4_hist before p0 ([q4_wide * hist rows]) */
+  float *q4_x;        /* [cap][q4_wide] each armed row's conv sample */
+  size_t q4_hist_floats, q4_wide;
 } Q35Rollback;
 
 /* A grow-only scratch buffer owned by a RunState (run_state_scratch()). */

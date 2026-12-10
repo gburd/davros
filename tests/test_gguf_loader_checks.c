@@ -3166,6 +3166,61 @@ static float q4_max_diff(const float *a, const float *b, int n, float *mx) {
     return d;
 }
 
+/* Qwen4 drafts (ROADMAP 3.7): three rows at positions 3-5 after a decode
+ * row at 2, armed in the state's rollback record and settled at keep 0..3,
+ * leave the next row's logits as a state that ran only the kept rows (in
+ * one rows call, as the verifier's step runs them) leaves them: the
+ * layers' record and the n-gram embedding's both undo. Returns the largest
+ * difference over the four keeps relative to the largest logit, or
+ * INFINITY when a call failed. */
+static float q4_rollback_diff(Loaded *L) {
+    static const int toks[6] = { 1, 4, 2, 5, 3, 0 };   /* V = 6 tokens */
+    float worst = 0.0f;
+    L->cfg.seq_len = 8;
+    for (int keep = 0; keep <= 3; keep++) {
+        RunState a, b;
+        SpecBatchScratch sb;
+        memset(&sb, 0, sizeof(sb));
+        float want[V], got[V], lg[4 * V];
+        int ok = run_state_alloc_ex(&a, &L->cfg, 8, true) == TN_OK &&
+                 q35_run_state_alloc(&a, &L->cfg, &L->mc, 8) == TN_OK &&
+                 run_state_alloc_ex(&b, &L->cfg, 8, true) == TN_OK &&
+                 q35_run_state_alloc(&b, &L->cfg, &L->mc, 8) == TN_OK &&
+                 spec_batch_scratch_alloc(&sb, &L->cfg, 4) == TN_OK &&
+                 q35_rollback_reserve(&b, &L->cfg, &L->mc, 4) == TN_OK &&
+                 qwen4_rollback_reserve(&b, L->w.q4, &L->cfg) == TN_OK;
+        sw_init(&a.sw, 8, 0);
+        sw_init(&b.sw, 8, 0);
+        int pos[4] = { 2, 3, 4, 5 };
+        RunState *sa[4] = { &a, &a, &a, &a }, *st[4] = { &b, &b, &b, &b };
+        for (int p = 0; ok && p < 2; p++)
+            ok = transformer_forward(toks[p], p, &L->cfg, &L->w, &a, &L->mc, NULL) &&
+                 transformer_forward(toks[p], p, &L->cfg, &L->w, &b, &L->mc, NULL);
+        ok = ok && transformer_forward_multi_ex(toks + 2, pos, sa, keep + 1, NULL, &L->cfg, &L->w,
+                                                &sb, &L->mc, NULL, lg) == TN_OK;
+        ok = ok && q35_rollback_arm(&b, 3, 3) == 3 &&
+             transformer_forward_multi_ex(toks + 2, pos, st, 4, NULL, &L->cfg, &L->w, &sb,
+                                          &L->mc, NULL, lg) == TN_OK;
+        if (ok) qwen35_rollback_settle(&b, &L->cfg, &L->mc, keep);
+        const float *la = ok ? transformer_forward(2, 3 + keep, &L->cfg, &L->w, &a, &L->mc, NULL)
+                             : NULL;
+        if (la) memcpy(want, la, sizeof(want));
+        const float *lb = la ? transformer_forward(2, 3 + keep, &L->cfg, &L->w, &b, &L->mc, NULL)
+                             : NULL;
+        if (lb) memcpy(got, lb, sizeof(got));
+        float mx = 0.0f;
+        const float d = lb ? q4_max_diff(want, got, V, &mx) : INFINITY;
+        const float rel = lb && mx > 0.0f ? d / mx : INFINITY;
+        if (rel > worst) worst = rel;
+        q35_run_state_free(&a, &L->cfg, &L->mc);
+        q35_run_state_free(&b, &L->cfg, &L->mc);
+        spec_batch_scratch_free(&sb);
+        run_state_free(&a);
+        run_state_free(&b);
+    }
+    return worst;
+}
+
 static void test_qwen4_hyper_connections_and_ngrams(void) {
     const int toks[3] = { 1, 2, 3 };
     float ref[3 * V], one[3 * V], rows[3 * V];
@@ -3239,6 +3294,11 @@ static void test_qwen4_hyper_connections_and_ngrams(void) {
             TEST_ASSERT(ok2 && memcmp(again, one, sizeof(one)) == 0,
                         "a second sequence from position 0 repeats the first (n-gram state "
                         "cleared)");
+            const float rd = q4_rollback_diff(&L);
+            snprintf(msg, sizeof(msg), "live qwen4exp: draft rows settled at 0-3 kept leave "
+                     "the state of the kept rows alone (layers and n-gram embedding; %.3g of "
+                     "the largest logit)", (double)rd);
+            TEST_ASSERT(transformer_spec_rollback(&L.mc) && rd <= 1e-5f, msg);
         }
         unload(&L, h);
     }
