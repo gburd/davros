@@ -4,14 +4,19 @@
 // and within an expert in entry order (so the result does not depend on
 // scheduling), for sorted entry i: eid[i] its expert, xr[i] its row, er[i]
 // the entry; and ofs[e] .. ofs[e + 1] the sorted entries of expert e.
+// Also moe_mm.comp's tiles (2026-12-10): tl[t] the first sorted entry of
+// tile t, each tile up to 32 entries of one expert (expert e's entries cut
+// at 32 from ofs[e]), tiles in expert order, and -1 for t past the last
+// tile up to ntl, the caller's bound (vk_model.c's moe_tiles).
 #include "common.glsl"
 layout(local_size_x_id = 0) in;
 layout(push_constant, scalar) uniform P {
-    uint64_t pick, eid, xr, er, ofs;
+    uint64_t pick, eid, xr, er, ofs, tl;
     uint n, ne;       // entries (rows x k), experts
-    uint k;
+    uint k, ntl;
 } p;
 shared uint cnt[512];
+shared uint tofs[513];   // expert e's first tile, and the tile count at ne
 void main() {
     uint lid = gl_LocalInvocationID.x;
     I32Buf PK = I32Buf(p.pick);
@@ -24,10 +29,18 @@ void main() {
     if (lid == 0) {
         uint s = 0;
         I32Buf OF = I32Buf(p.ofs);
-        for (uint e = 0; e < p.ne; e++) { OF.v[e] = int(s); uint c = cnt[e]; cnt[e] = s; s += c; }
-        OF.v[p.ne] = int(s);
+        uint ts = 0;
+        for (uint e = 0; e < p.ne; e++) {
+            OF.v[e] = int(s); tofs[e] = ts;
+            uint c = cnt[e]; cnt[e] = s; s += c; ts += (c + 31u) / 32u;
+        }
+        OF.v[p.ne] = int(s); tofs[p.ne] = ts;
     }
     barrier();
+    I32Buf TL = I32Buf(p.tl);
+    for (uint e = lid; e < p.ne; e += LOCAL)
+        for (uint t = tofs[e]; t < tofs[e + 1u]; t++) TL.v[t] = int(cnt[e] + (t - tofs[e]) * 32u);
+    for (uint t = tofs[p.ne] + lid; t < p.ntl; t += LOCAL) TL.v[t] = -1;
     for (uint e = lid; e < p.ne; e += LOCAL) {
         uint o = cnt[e];
         for (uint i = 0; i < p.n; i++)

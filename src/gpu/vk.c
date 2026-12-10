@@ -124,6 +124,8 @@ struct VkCtx {
     uint32_t         nq;
     struct VkPipe   *qpipe[VK_PROF_MAX];
     double           prof_gpu_ns, prof_host_ns;
+    double           prof_gpu_max_ns;   /* the longest one submit since the last report */
+    uint64_t         prof_bad;          /* timestamp pairs whose end read before their start */
     uint64_t         prof_submits;
     /* Always on (2026-11-13): one timestamp at the start and one at the end
      * of every submit, for the device's busy time in /metrics. NULL where
@@ -163,6 +165,7 @@ struct VkPipe {
     uint32_t         push_bytes;
     char             name[24];
     double           prof_ns;
+    double           prof_max_ns;   /* the longest one dispatch since the last report */
     uint64_t         prof_n;
     struct VkPipe   *prof_next;     /* every pipe of the context, for the report */
 };
@@ -949,10 +952,19 @@ static void collect_profile(VkCtx *c) {
                                   sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
             double per = (double)c->props.limits.timestampPeriod;
             for (uint32_t i = 0; i < c->nq; i++) {
-                c->qpipe[i]->prof_ns += (double)(ts[2 * i + 1] - ts[2 * i]) * per;
+                /* An end before its start (a reading the device got wrong, seen on a UHD 630
+                 * under load) is counted apart, not as a 2^64 ns dispatch. */
+                if (ts[2 * i + 1] < ts[2 * i]) { c->prof_bad++; continue; }
+                double ns = (double)(ts[2 * i + 1] - ts[2 * i]) * per;
+                c->qpipe[i]->prof_ns += ns;
+                if (ns > c->qpipe[i]->prof_max_ns) c->qpipe[i]->prof_max_ns = ns;
                 c->qpipe[i]->prof_n++;
             }
-            c->prof_gpu_ns += (double)(ts[2 * c->nq - 1] - ts[0]) * per;
+            if (ts[2 * c->nq - 1] >= ts[0]) {
+                double g = (double)(ts[2 * c->nq - 1] - ts[0]) * per;
+                c->prof_gpu_ns += g;
+                if (g > c->prof_gpu_max_ns) c->prof_gpu_max_ns = g;
+            }
         }
         c->prof_submits++;
     }
@@ -1363,14 +1375,16 @@ void vk_pipe_set_name(VkPipe *p, const char *name) {
 void vk_profile_report(VkCtx *c, VkPipe *const *pipes, int n, FILE *f) {
     if (!c || !c->qp || c->prof_submits == 0) return;
     double sub = (double)c->prof_submits;
-    fprintf(f, "[vk profile] %llu submits: host %.3f ms, gpu %.3f ms per submit\n",
-            (unsigned long long)c->prof_submits, c->prof_host_ns / sub / 1e6, c->prof_gpu_ns / sub / 1e6);
+    fprintf(f, "[vk profile] %llu submits: host %.3f ms, gpu %.3f ms per submit, max %.3f ms, %llu "
+            "bad timestamp pairs\n", (unsigned long long)c->prof_submits, c->prof_host_ns / sub / 1e6,
+            c->prof_gpu_ns / sub / 1e6, c->prof_gpu_max_ns / 1e6, (unsigned long long)c->prof_bad);
     for (int i = 0; i < n; i++) {
         VkPipe *p = pipes[i];
         if (!p || p->prof_n == 0) continue;
-        fprintf(f, "  %-12s %8.3f ms/submit  %7.1f us/dispatch  %6.1f dispatches/submit\n", p->name,
-                p->prof_ns / sub / 1e6, p->prof_ns / (double)p->prof_n / 1e3, (double)p->prof_n / sub);
-        p->prof_ns = 0; p->prof_n = 0;
+        fprintf(f, "  %-12s %8.3f ms/submit  %7.1f us/dispatch  %6.1f dispatches/submit  max %.1f us\n",
+                p->name, p->prof_ns / sub / 1e6, p->prof_ns / (double)p->prof_n / 1e3,
+                (double)p->prof_n / sub, p->prof_max_ns / 1e3);
+        p->prof_ns = 0; p->prof_max_ns = 0; p->prof_n = 0;
     }
-    c->prof_gpu_ns = c->prof_host_ns = 0; c->prof_submits = 0;
+    c->prof_gpu_ns = c->prof_host_ns = c->prof_gpu_max_ns = 0; c->prof_submits = 0; c->prof_bad = 0;
 }

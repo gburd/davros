@@ -4,6 +4,8 @@
 // BM x BN tile (weight rows x input rows) from BK-wide slices staged in
 // shared memory; each of the 256 threads keeps a 4 x 4 block of outputs.
 // Weight layouts as in matvec.comp; n % 32 == 0 (n % 256 for K-quants).
+// A dispatch may cover row tiles y0 .. y0 + its y count (2026-12-10): each
+// output's sum is the same whichever dispatch holds its tile.
 #include "common.glsl"
 #include "kquant.glsl"
 layout(local_size_x = 256) in;
@@ -12,6 +14,7 @@ layout(push_constant, scalar) uniform P {
     uint64_t w, x, out_;
     uint n, d, rows, wtype;
     uint accumulate;
+    uint y0;            // the dispatch's first row tile (vk_model.c's mm splits; 0 elsewhere)
 } p;
 
 #define BM 64
@@ -22,7 +25,7 @@ shared float Xs[BK][BN + 4];
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint j0 = gl_WorkGroupID.x * BM, r0 = gl_WorkGroupID.y * BN;
+    uint j0 = gl_WorkGroupID.x * BM, r0 = (p.y0 + gl_WorkGroupID.y) * BN;
     uint tx = lid % 16u, ty = lid / 16u;        // outputs: rows r0+tx*4.., weights j0+ty*4..
     uint lr = lid / 4u, lp = lid % 4u;          // loader: tile row lr, elements lp*8..lp*8+7
     uint jl = j0 + lr, rl = r0 + lr;

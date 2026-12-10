@@ -103,6 +103,7 @@ VkDevTune vk_dev_tune(uint32_t vendor, uint32_t device) {
 
 /* Push-constant blocks; layouts match the shaders (scalar layout). */
 typedef struct { uint64_t w, x, out; uint32_t n, d, rows, wtype, accumulate; uint32_t pad; } PMatmul;
+/* PMatmul.pad: matmul.comp's y0 (mm's row-tile split); 0 for every other kernel. */
 typedef struct { uint64_t x, w, out; uint32_t n, rows; float eps; } PRms;
 typedef struct {
     uint64_t q, k, pos, freq;
@@ -133,11 +134,46 @@ typedef struct {
     uint64_t bias;
 } PMoeRoute;
 typedef struct { uint64_t out, b, eid, er; uint32_t rows, d, scatter; } PMoeBias;
-typedef struct { uint64_t pick, eid, xr, er, ofs; uint32_t n, ne, k; } PMoeSort;
-typedef struct { uint64_t w, x, out, eid, xr, er, wstride; uint32_t n, d, rows, wtype, gather, scatter; } PMoeMm;
+typedef struct { uint64_t pick, eid, xr, er, ofs, tl; uint32_t n, ne, k, ntl; } PMoeSort;
+typedef struct {
+    uint64_t w, x, out, eid, xr, er, wstride;
+    uint32_t n, d, rows, wtype, gather, scatter;
+    uint64_t tl;   /* moe_mm only: moe_sort's tile list, and the dispatch's first tile */
+    uint32_t t0;
+} PMoeMm;
 typedef struct { uint64_t x, y, wgt; uint32_t rows, dim, k; } PMoeCombine;
 #define MOE_MAXK 16     /* MAXK in moe_route.comp */
 #define MOE_MAXE 512    /* cnt[] in moe_sort.comp */
+
+/* The most moe_mm tiles (moe_sort.comp's: up to 32 entries of one expert) that E entries over
+ * ne experts can need: each expert used takes ceil(c / 32) of them, and at most min(E, ne)
+ * experts are used, so at most (E + 31 min(E, ne)) / 32. */
+static int moe_tiles(int E, int ne) {
+    int used = E < ne ? E : ne;
+    return (E + 31 * used) / 32;
+}
+
+/* The multiply-adds of one moe_mm dispatch, at most (but one tile, whatever its size): the
+ * dispatches of a step's tiles run back to back with no barrier between them. Sized for an
+ * Intel UHD 630, whose i915 driver preempts a compute context only between dispatches and
+ * resets the GPU when one runs past its 640 ms preemption timeout: GPT-OSS-20B's MXFP4 experts
+ * run about 2e10 a second there, so ~25 ms a dispatch; a step's first touch of the experts
+ * took 12x that (302 ms at 1e9, 2026-12-10), so the bound keeps a margin for it. */
+#define MOE_MM_DISPATCH_FMAS 5e8
+
+/* The multiply-adds of one submit on a device whose memory is the host's (an integrated GPU,
+ * llvmpipe), at most (but one cut unit: a layer's attention half, its FFN half, or one
+ * classifier pass): record_step submits and waits before a unit that would pass it. i915
+ * cancels a request still running after 20 s (CONFIG_DRM_I915_REQUEST_TIMEOUT) whatever its
+ * dispatches; a 256-row GPT-OSS-20B step is 20-40 s on a UHD 630 in one submit. The budget is
+ * vk_encoder.c's ENC_SUBMIT_FLOPS; at the UHD 630's slowest measured rate (GPT-OSS's MXFP4
+ * experts, about 8e9 a second) a submit stays near 1.3 s, and one unit alone (a 256-row
+ * GPT-OSS FFN half, 2.5e10) near 3 s. Every kernel and its order stay as they are, so a row's
+ * bits do not depend on the cuts. Discrete devices take none (vk_model_set_submit_budget). */
+#define SUBMIT_FMAS_HOST_MEM 1e10
+/* How long a cut's wait polls the fence before it blocks: a cut submit on a slow device runs
+ * seconds, so the poll is short. */
+#define SUBMIT_SPIN_NS 1000000LL
 typedef struct { uint64_t x, y; uint32_t n, m; } PAdd;
 typedef struct { uint64_t x, xq; uint32_t n, rows; } PQuant;
 typedef struct { uint64_t x, w, out, xq; uint32_t n, rows; float eps; } PRmsQ8;
@@ -373,6 +409,13 @@ struct VkModel {
     int gating, norm_topk;                /* moe_route.comp's gating and norm */
     float wscale;
     VkBuf *rlog, *pick, *wgt, *eid, *exr, *eer, *eofs, *eh, *eh2, *ey;   /* MoE scratch */
+    VkBuf *etl;                           /* moe_sort's tile list for moe_mm (moe_tiles ints) */
+    int etl_n;                            /* the tiles moe_sort_rec's last sort may have written */
+    double submit_fmas;                   /* a submit's budget (SUBMIT_FMAS_HOST_MEM), 0: none */
+    double sub_work;                      /* multiply-adds recorded into the open submit */
+    double step_ctx;                      /* this step: the rows' positions + 1, summed */
+    int cut_on;                           /* this step may cut (submit_cut); never cached */
+    int cut_failed;                       /* a cut's submit, wait or begin failed this step */
     int n_blocks, n_rest;                 /* this step: attn_rows blocks, rows left to attn (meta) */
     int rows_split;                       /* this step: attn_rows chunks (0: none) */
     VkBuf *rows_part;                     /* their partials [rows][nq][ROWS_MAX_SPLIT][hd + 2] */
@@ -845,6 +888,16 @@ static uint16_t float_to_half(float f) {
     return o;
 }
 
+void vk_mxfp4_planes(unsigned char *dst, const unsigned char *src, int n, int d) {
+    size_t nb = (size_t)d * (size_t)(n / 32);
+    unsigned char *ex = dst + nb * 16;
+    for (size_t b = 0; b < nb; b++) {
+        memcpy(dst + b * 16, src + b * 17 + 1, 16);
+        ex[b] = src[b * 17];
+    }
+    memset(ex + nb, 0, (nb + 15) / 16 * 16 - nb);
+}
+
 /* Q6_K [d rows][n/256 blocks of (ql 128, qh 64, 16 int8 scales, f16 d)]
  * -> [d][n/256] x 192 bytes of quants, then [d][n/256] x (16 scales, f32
  * d): aligned 16-byte quant loads in the shaders (kquant.glsl). */
@@ -1108,7 +1161,7 @@ static size_t device_weight_bytes(int wt, int n, int d) {
     if (wt == WT_Q4K) return e / 256 * 144;
     if (wt == WT_Q5K) return e / 256 * 176;
     if (wt == WT_Q6K) return e / 256 * 212;
-    if (wt == WT_MXFP4) return e / 32 * 17;
+    if (wt == WT_MXFP4) return e / 2 + (e / 32 + 15) / 16 * 16;   /* vk_mxfp4_planes */
     return weight_bytes(wt, n, d);
 }
 
@@ -1129,6 +1182,8 @@ static void expert_to_device(unsigned char *o, const unsigned char *src, int wt,
             }
     } else if (wt == WT_Q6K) {
         q6k_split_to(o, src, n, d);
+    } else if (wt == WT_MXFP4) {
+        vk_mxfp4_planes(o, src, n, d);
     } else {
         memcpy(o, src, device_weight_bytes(wt, n, d));
     }
@@ -1221,6 +1276,7 @@ void vk_model_free(VkModel *m) {
                     m->att, m->attn_part, m->rows_part, m->hb, m->hb2, m->logits, m->logits_host,
                     m->hidden_host,
                     m->meta, m->xq, m->rlog, m->pick, m->wgt, m->eid, m->exr, m->eer, m->eofs,
+                    m->etl,
                     m->eh, m->eh2, m->ey, m->xr, m->trh, m->kcs, m->vcs, m->st_host[0],
                     m->st_host[1], m->st_dev[0], m->st_dev[1], m->c_pick, m->c_wgt, m->xa,
                     m->c_stage };
@@ -1778,6 +1834,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     m->gpu_moe = gpu_experts(m, l0, l1);
     m->st_lead = m->st_copy = -1;
     m->c_open = -1;
+    m->submit_fmas = vk_device_is_host_memory(vk) ? SUBMIT_FMAS_HOST_MEM : 0;
     /* Streaming runs the host layers' experts with the GPU's MoE kernels:
      * the model must be one whose experts the GPU could hold. */
     const char *gpu_moe_why = mc && mc->is_moe ? moe_supported(cfg, w, mc, NULL) : "not MoE";
@@ -2004,9 +2061,11 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         m->pick = scratch(m, E * 4); m->wgt = scratch(m, E * 4);
         m->eid = scratch(m, E * 4); m->exr = scratch(m, E * 4); m->eer = scratch(m, E * 4);
         m->eofs = scratch(m, ((size_t)m->ne + 1) * 4);
+        m->etl = scratch(m, (size_t)moe_tiles((int)E, m->ne) * 4);
         m->eh = scratch(m, E * (size_t)m->ehid * 4); m->eh2 = scratch(m, E * (size_t)m->ehid * 4);
         m->ey = scratch(m, E * (size_t)dim * 4);
-        if (!m->rlog || !m->pick || !m->wgt || !m->eid || !m->exr || !m->eer || !m->eofs || !m->eh ||
+        if (!m->rlog || !m->pick || !m->wgt || !m->eid || !m->exr || !m->eer || !m->eofs ||
+            !m->etl || !m->eh ||
             !m->eh2 || !m->ey)
             FAIL("out of device memory (MoE scratch)");
     }
@@ -2191,6 +2250,7 @@ size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const Transforme
     if (mc && mc->is_moe) {
         const size_t E = R * (size_t)mc->num_experts_per_tok, ne = (size_t)mc->num_experts;
         total += R * ne * 4 + 5 * E * 4 + (ne + 1) * 4;
+        total += (size_t)moe_tiles((int)E, (int)ne) * 4;   /* moe_mm's tile list */
         total += E * (2 * (size_t)mc->expert_hidden_dim + dim) * 4;
     }
     if (!vk || vk_has_idot(vk)) {
@@ -2373,8 +2433,18 @@ static void mm(VkModel *m, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d,
         vk_dispatch(m->vk, m->p_matmul_cm, &p, ((uint32_t)d + m->cm_bn - 1) / m->cm_bn,
                     ((uint32_t)rows + m->cm_bm - 1) / m->cm_bm, 1);
         break;
-    default:
-        vk_dispatch(m->vk, m->p_matmul, &p, (uint32_t)(d + 63) / 64, (uint32_t)(rows + 63) / 64, 1);
+    default: {
+        /* Row tiles over dispatches of at most MOE_MM_DISPATCH_FMAS each (a 256-row step's
+         * projection on a UHD 630 took up to 434 ms in one). */
+        uint32_t gy = (uint32_t)(rows + 63) / 64;
+        double per = 64.0 * (double)n * (double)d;
+        uint32_t step = per >= MOE_MM_DISPATCH_FMAS ? 1u : (uint32_t)(MOE_MM_DISPATCH_FMAS / per);
+        for (uint32_t y0 = 0; y0 < gy; y0 += step) {
+            p.pad = y0;
+            vk_dispatch(m->vk, m->p_matmul, &p, (uint32_t)(d + 63) / 64,
+                        gy - y0 < step ? gy - y0 : step, 1);
+        }
+    }
     }
 }
 
@@ -2517,19 +2587,41 @@ int vk_model_forward(VkModel *m, const int *tokens, const int *pos, const int *s
 /* One grouped expert matmul (moe_mm.comp) over the step's E sorted
  * entries: x rows (gathered through exr when gather) times expert eid[i]'s
  * weights in w (stride bytes apart), into out rows (scattered back to entry
- * order through eer when scatter). */
+ * order through eer when scatter). moe_mm takes the tiles of the last
+ * moe_sort_rec. */
 static void moe_mm(VkModel *m, uint64_t w, int wt, size_t stride, const VkBuf *x, VkBuf *out,
                    int n, int d, int E, int gather, int scatter) {
     PMoeMm p = { w, vk_buf_addr(x), vk_buf_addr(out), vk_buf_addr(m->eid), vk_buf_addr(m->exr),
                  vk_buf_addr(m->eer), (uint64_t)stride, (uint32_t)n, (uint32_t)d, (uint32_t)E, (uint32_t)wt,
-                 (uint32_t)gather, (uint32_t)scatter };
+                 (uint32_t)gather, (uint32_t)scatter, vk_buf_addr(m->etl), 0 };
+    uint32_t gx = (uint32_t)(d + 63) / 64;
     /* A few entries (decode: rows x top-k), each its own workgroup row on moe_mv; more on
      * moe_mm's 32-entry tiles. The two can differ in a pick's last bits (moe_mv.comp), a kernel
      * boundary for same_kernels(). DAVROS_VK_MOE_MV=0: moe_mm only. */
-    if (E <= MOE_MV_ENTRIES && m->moe_mv_on)
-        vk_dispatch(m->vk, m->p_moe_mv, &p, (uint32_t)(d + 63) / 64, (uint32_t)E, 1);
-    else
-        vk_dispatch(m->vk, m->p_moe_mm, &p, (uint32_t)(d + 63) / 64, (uint32_t)(E + 31) / 32, 1);
+    if (E <= MOE_MV_ENTRIES && m->moe_mv_on) {
+        vk_dispatch(m->vk, m->p_moe_mv, &p, gx, (uint32_t)E, 1);
+        return;
+    }
+    /* The tiles over dispatches of at most MOE_MM_DISPATCH_FMAS each (a tile counted full);
+     * how many tiles hold entries is the device's to know, so every dispatch up to the bound
+     * is recorded and a tile past the last returns at once. */
+    double per_tile = 32.0 * (double)n * (double)d;
+    int step = per_tile >= MOE_MM_DISPATCH_FMAS ? 1 : (int)(MOE_MM_DISPATCH_FMAS / per_tile);
+    for (int t0 = 0; t0 < m->etl_n; t0 += step) {
+        int nt = m->etl_n - t0 < step ? m->etl_n - t0 : step;
+        p.t0 = (uint32_t)t0;
+        vk_dispatch(m->vk, m->p_moe_mm, &p, gx, (uint32_t)nt, 1);
+    }
+}
+
+/* moe_sort.comp over E entries of picks at pick (k a row) for ne experts, into the step's
+ * eid / exr / eer / eofs and moe_mm's tile list. */
+static void moe_sort_rec(VkModel *m, uint64_t pick, int E, int ne, int k) {
+    m->etl_n = moe_tiles(E, ne);
+    PMoeSort ps = { pick, vk_buf_addr(m->eid), vk_buf_addr(m->exr), vk_buf_addr(m->eer),
+                    vk_buf_addr(m->eofs), vk_buf_addr(m->etl), (uint32_t)E, (uint32_t)ne,
+                    (uint32_t)k, (uint32_t)m->etl_n };
+    vk_dispatch(m->vk, m->p_moe_sort, &ps, 1, 1, 1);
 }
 
 /* out's sorted entries (scatter: entry-order rows) += their expert's row of b (moe_bias.comp). */
@@ -2581,9 +2673,7 @@ static void record_moe_set(VkModel *m, const ExpSet *y, int n) {
                      m->wscale, y->rb };
     vk_dispatch(m->vk, m->p_moe_route, &pr, (uint32_t)(n + LOCAL - 1) / LOCAL, 1, 1);
     vk_barrier(m->vk);
-    PMoeSort ps = { vk_buf_addr(m->pick), vk_buf_addr(m->eid), vk_buf_addr(m->exr), vk_buf_addr(m->eer),
-                    vk_buf_addr(m->eofs), (uint32_t)E, (uint32_t)m->ne, (uint32_t)k };
-    vk_dispatch(m->vk, m->p_moe_sort, &ps, 1, 1, 1);
+    moe_sort_rec(m, vk_buf_addr(m->pick), E, m->ne, k);
     vk_barrier(m->vk);
     moe_mm(m, y->e1, y->te13, y->s13, m->xb, m->eh, dim, m->ehid, E, 1, 0);
     moe_mm(m, y->e3, y->te13, y->s13, m->xb, m->eh2, dim, m->ehid, E, 1, 0);
@@ -2603,6 +2693,43 @@ static void record_moe_set(VkModel *m, const ExpSet *y, int n) {
                        (uint32_t)k };
     vk_dispatch(m->vk, m->p_moe_combine, &pc, (uint32_t)((n * dim + LOCAL - 1) / LOCAL), 1, 1);
     vk_barrier(m->vk);
+}
+
+/* Before a unit of record_step's work of about fmas multiply-adds, on a step that may cut
+ * (m->cut_on): when the open submit holds work and the unit would take it past
+ * m->submit_fmas, submits it, waits for it and begins the next, so no submit runs past the
+ * budget by more than one unit. The kernels and their order stay as recorded; the wait orders
+ * everything before the cut with everything after, as the barrier it replaces did. Nonzero
+ * when that failed (m->cut_failed): nothing is open to record into, so record_step returns
+ * and the step fails unsubmitted. */
+static int submit_cut(VkModel *m, double fmas) {
+    if (!m->cut_on) return 0;
+    if (m->sub_work > 0 && m->sub_work + fmas > m->submit_fmas) {
+        m->sub_work = 0;
+        if (vk_submit_wait_spin(m->vk, SUBMIT_SPIN_NS) != 0 || vk_begin(m->vk) != 0) {
+            m->cut_failed = 1;
+            return -1;
+        }
+        /* A barrier's first scope takes in every earlier submission on the queue: the next
+         * recording's reads after the last one's writes, by the spec and not by the wait. */
+        vk_barrier(m->vk);
+    }
+    m->sub_work += fmas;
+    return 0;
+}
+
+/* A layer's attention half for n rows: its projections and its scores and values over the
+ * step's positions (step_ctx), in multiply-adds. */
+static double attn_fmas(const VkModel *m, int n) {
+    double proj = (double)m->dim * (m->qd + 2.0 * m->kv_dim) + (double)m->qd * m->dim;
+    return proj * n + 2.0 * m->qd * m->step_ctx;
+}
+
+/* A layer's FFN half for n rows: the dense FFN, or n x top-k experts and the router. */
+static double ffn_fmas(const VkModel *m, int n) {
+    if (m->ne > 0)
+        return (double)n * ((double)m->dim * m->ne + 3.0 * m->dim * m->ehid * m->top_k);
+    return 3.0 * (double)m->dim * m->hidden * n;
 }
 
 /* Records one step, or with the MoE split one segment of it: the part's
@@ -2647,6 +2774,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
     static const int QKV[3] = { 0, 1, 2 }, O[1] = { 3 }, GU[2] = { 4, 6 }, DOWN[1] = { 5 };
     for (int l = from; l < m->n_layers; l++) {
         Layer *y = &m->L[l];
+        if (submit_cut(m, attn_fmas(m, n))) return 0;
         norm_x(m, y->rms_att, n,
                reads_xq(m, y->tq, n) || reads_xq(m, y->tk, n) || reads_xq(m, y->tv, n));
         tr_rotate(m, y, QKV, 3, m->xb, dim, n);
@@ -2740,6 +2868,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
             *stop = l;
             return n;
         }
+        if (submit_cut(m, ffn_fmas(m, n))) return 0;
         norm_x(m, y->rms_ffn, n, m->ne == 0 && (reads_xq(m, y->t1, n) || reads_xq(m, y->t3, n)));
         if (m->ne > 0) {
             record_moe(m, y, n);
@@ -2780,6 +2909,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
             pn++;
         }
         if (pn == 0) break;
+        if (submit_cut(m, (double)pn * m->dim * m->vocab)) return 0;
         vk_barrier(m->vk);
         PRms pz = { vk_buf_addr(m->xb), vk_buf_addr(m->rms_final), vk_buf_addr(m->xb),
                     (uint32_t)dim, (uint32_t)pn, cfg->rms_norm_eps };
@@ -2873,6 +3003,7 @@ static int fence_wait(void *arg, int64_t timeout_ns) {
  * and without a sync_file offers the host the fence wait off this thread
  * (DvHost.wait_offload); if it does not take it, collect waits. */
 static int submit_last(VkModel *m, int nw, int *fence_fd) {
+    if (m->cut_failed) return -1;
     if (vk_submit_async(m->vk, fence_fd) != 0) return -1;
     m->pending_nw = nw;
     m->pending_fd = *fence_fd >= 0 || vk_has_wait_offload(m->vk);
@@ -3398,9 +3529,7 @@ static void record_cached_half(VkModel *m, int i, int r0, int rn) {
     vk_barrier(m->vk);
     uint64_t pick = vk_buf_addr(m->c_pick) + (uint64_t)r0 * k * 4;
     uint64_t wgt = vk_buf_addr(m->c_wgt) + (uint64_t)r0 * k * 4;
-    PMoeSort ps = { pick, vk_buf_addr(m->eid), vk_buf_addr(m->exr), vk_buf_addr(m->eer),
-                    vk_buf_addr(m->eofs), (uint32_t)E, (uint32_t)y->c_n, (uint32_t)k };
-    vk_dispatch(m->vk, m->p_moe_sort, &ps, 1, 1, 1);
+    moe_sort_rec(m, pick, E, y->c_n, k);
     vk_barrier(m->vk);
     moe_mm(m, vk_buf_addr(y->c_e1), y->te13, y->s13, m->xb, m->eh, dim, m->ehid, E, 1, 0);
     moe_mm(m, vk_buf_addr(y->c_e3), y->te13, y->s13, m->xb, m->eh2, dim, m->ehid, E, 1, 0);
@@ -3761,6 +3890,19 @@ int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, cons
     *fence_fd = -1;
     if (!m || n <= 0 || n > m->max_rows || (m->first ? !tokens : !x)) return -1;
     m->pending_nw = 0;
+    /* A step whose layers together pass the submit budget runs as several submits
+     * (submit_cut); the estimate takes every layer whole, the head's pass included. */
+    m->step_ctx = 0;
+    int wanted = 0;
+    for (int r = 0; r < n; r++) {
+        m->step_ctx += (double)pos[r] + 1;
+        wanted += !want || want[r];
+    }
+    m->sub_work = 0;
+    m->cut_failed = 0;
+    m->cut_on = m->submit_fmas > 0 && !m->host &&
+                m->n_layers * (attn_fmas(m, n) + ffn_fmas(m, n)) +
+                (double)wanted * m->dim * m->vocab > m->submit_fmas;
     int dim = m->dim;
     /* Host side: embeddings (or the previous part's rows), positions, slots
      * into the mapped meta buffer. */
@@ -3813,6 +3955,7 @@ int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, cons
     if (m->host)
         return forward_split(m, n, want, split, chunk, pos_addr, slot_addr, slot, fence_fd);
     uint64_t key = m->n_blocks > 0 ? 0 : step_key(m, n, want, split, chunk);
+    if (m->cut_on) key = 0;   /* a replay would run only the last cut's recording */
     int rep = vk_begin_cached(m->vk, key);
     if (rep < 0) return -1;
     int nw = n, stop;
@@ -3832,6 +3975,12 @@ float *vk_model_forward_end_view(VkModel *m) {
 }
 
 int vk_model_step_failed(const VkModel *m) { return !m || m->end_failed; }
+
+double vk_model_submit_budget(const VkModel *m) { return m ? m->submit_fmas : 0; }
+
+void vk_model_set_submit_budget(VkModel *m, double fmas) {
+    if (m) m->submit_fmas = fmas > 0 ? fmas : 0;
+}
 
 int vk_model_forward_end(VkModel *m, float *logits) {
     if (!m) return -1;

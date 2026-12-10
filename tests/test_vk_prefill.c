@@ -91,6 +91,29 @@ static void bench(VkCtx *vk, LoadedModel *M, int n, int slots, int ctx) {
     double t[ROUNDS], gt[ROUNDS];
     TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, n, lg) == 0, "warm-up step");
     if (vk_profiling(vk)) vk_model_profile_report(g, stderr);
+    /* DAVROS_VK_BENCH_CUTS=b (2026-12-10): the warm-up step's logits against the same step with
+     * a submit budget of b multiply-adds (1: a submit a layer half), bit for bit; 0 runs it in
+     * one submit. vk_model_set_submit_budget: the cuts must not change a bit. */
+    const char *cb = getenv("DAVROS_VK_BENCH_CUTS");
+    if (cb) {
+        size_t lb = (size_t)ns * M->config.vocab_size * sizeof(float);
+        float *ref = (float *)malloc(lb);
+        double was = vk_model_submit_budget(g);
+        if (ref) memcpy(ref, lg, lb);
+        vk_model_set_submit_budget(g, atof(cb));
+        unsigned long long c0, k0, c1, k1;
+        vk_busy(vk, &c0, &k0);
+        int ok = ref && vk_model_forward(g, tk, ps, sl, wt, n, lg) == 0;
+        vk_busy(vk, &c1, &k1);
+        vk_model_set_submit_budget(g, was);
+        TEST_ASSERT(ok, "the step at the other submit budget");
+        int same = ok && memcmp(ref, lg, lb) == 0;
+        printf("  submit budget %.3g against %.3g: %llu submit(s), logits %s\n", atof(cb), was,
+               k1 - k0, same ? "the same bits" : "differ");
+        TEST_ASSERT(same, "a step's logits do not depend on its submit cuts");
+        free(ref);
+        if (vk_profiling(vk)) vk_model_profile_report(g, stderr);
+    }
     for (int r = 0; r < ROUNDS; r++) {
         unsigned long long b0, b1, s0, s1;
         vk_busy(vk, &b0, &s0);

@@ -4,6 +4,43 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: GPT-OSS on Vulkan; a step cut into bounded submits, moe_mm into bounded dispatches (wip/w9-gpufam, rows 5-13, 5-205)
+
+- What: GPT-OSS runs on vk_model: moe_route.comp's gating 2 (softmax of the k picks' raw
+  logits) and the router's logit bias, moe_bias.comp (each pick's expert bias after gate, up and
+  down), silu_mul.comp's act 3 (the clamped swiglu_oai), MXFP4 experts in moe_w.glsl's load_w8
+  (shared by moe_mm and moe_mv), and a file-kept Q8_0 embedding table decoded through the
+  host's dequant. MXFP4 experts are relaid at upload, not converted (vk_mxfp4_planes): every
+  block's 16 code bytes, then every block's E8M0 byte, so 8 elements are one 8-byte read and a
+  byte, the same 17 bytes per 32. moe_sort.comp also writes moe_mm's tile list (each expert's
+  sorted entries cut at 32), so a moe_mm workgroup reads one expert's weights once (a 32-entry
+  tile of any experts walked each of them), and a pair of entry columns past the tile's expert
+  skips its multiply-adds by subgroup. vk_model.c's moe_mm splits a step's tiles over
+  dispatches of at most 1e9 multiply-adds; record_step cuts a step into submits at layer halves
+  and classifier passes when the step passes a budget (1e10 multiply-adds on host-memory
+  devices, vk_model_set_submit_budget; none on a discrete GPU); a cut step skips the
+  command-buffer cache. vk.c's profile report prints each pipe's longest dispatch and the
+  longest submit.
+- Why: on arnold's UHD 630 a GPT-OSS-20B prompt step of 64 rows lost the device: one moe_mm
+  dispatch ran past i915's 640 ms preemption timeout (a 32-row step's 72 moe_mm dispatches took
+  ~160 ms each, 11.5 of its 12.7 s). With the dispatches bounded, a 64-row step ran 16-20 s in
+  one submit and i915 cancelled it at its 20 s request timeout
+  (CONFIG_DRM_I915_REQUEST_TIMEOUT); 256 rows failed every time. Cutting at layer boundaries
+  keeps every kernel and its order, so the bits; a smaller default step size would have hidden
+  the limit for this model only.
+- Measured (UHD 630, test_vk_prefill, DAVROS_VK_PROFILE=1): 256 rows, 49 submits a step, longest
+  submit 4.6 s, longest dispatch 434 ms (matmul, once in 15 rounds; moe_mm 185 ms), median step
+  32.8 s; 64 rows 13.5 s (was cancelled); 32 rows 8.6 s (was 13.3 s; the subgroup skip). No i915
+  reset or cancel. Not yet A/B'd against master on the UHD or an RTX.
+- Tests: test_vk_ops moe_mv (one dispatch against one a tile: same bits, per weight type at 8,
+  16 and 80 entries), test_moe_sort_tiles, test_gpt_oss_moe; test_vk_model part 18 (256 rows cut
+  at every unit against one submit, twice: same bits, more submits) and test_vk_prefill
+  DAVROS_VK_BENCH_CUTS; GPT-OSS-20B greedy CPU against `--device vulkan`, default 256-row step, 3
+  prompts x 32 tokens: identical.
+- Affected: src/gpu/vk_model.c, src/gpu/vk.c, include/gpu/vk_model.h, src/gpu/shaders/moe_mm.comp,
+  moe_sort.comp, moe_w.glsl, moe_route.comp, moe_bias.comp, silu_mul.comp, tests/test_vk_ops.c,
+  tests/test_vk_model.c, tests/test_vk_prefill.c.
+
 ### 2026-12-09: --prefill-budget caps the steps that carry decode rows (wip/w9-serve, row 3-52)
 
 - What: BatchCoreOptions.prefill_budget; plan()'s prompt pass gives a chunk at most what the budget

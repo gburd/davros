@@ -1679,6 +1679,56 @@ static void part16_gqa_ctx(VkCtx *vk, LoadedModel *M) {
     free(out[0]); free(out[1]);
 }
 
+/* Part 18 (2026-12-10, row 5-205): a prompt step of R rows (every row wanting logits, two
+ * slots) run in one submit, then with a submit budget of one multiply-add, so record_step
+ * cuts it at every layer half and classifier pass (vk_model_set_submit_budget), twice: every
+ * logit of both cut steps must have the uncut step's bits, and the cut step must have run as
+ * more submits (vk_busy's count). */
+static void part18_submit_cuts(VkCtx *vk, LoadedModel *M) {
+    const int V = M->config.vocab_size;
+    char err[256] = "";
+    VkModel *g = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 2, 256, 256, err,
+                                 sizeof(err));
+    TEST_ASSERT(g != NULL, "upload the model (256 rows)");
+    if (!g) { printf("  %s\n", err); return; }
+    enum { R = 256 };
+    int *tk = (int *)malloc(R * sizeof(int)), *ps = (int *)malloc(R * sizeof(int));
+    int *sl = (int *)malloc(R * sizeof(int));
+    unsigned char *wt = (unsigned char *)malloc(R);
+    float *a = (float *)malloc((size_t)R * V * sizeof(float));
+    float *b = (float *)malloc((size_t)R * V * sizeof(float));
+    for (int i = 0; tk && ps && sl && wt && i < R; i++) {
+        tk[i] = 3 + (i * 29) % 900; ps[i] = i % (R / 2); sl[i] = i / (R / 2); wt[i] = 1;
+    }
+    unsigned long long b0, s0, b1, s1, b2, s2;
+    vk_model_set_submit_budget(g, 0);
+    vk_busy(vk, &b0, &s0);
+    int ok = a && b && tk && ps && sl && wt && vk_model_forward(g, tk, ps, sl, wt, R, a) == 0;
+    vk_busy(vk, &b1, &s1);
+    /* One multiply-add: every unit past the first opens its own submit. Twice: a cut step
+     * recurs (a replay of the cache would run only its last recording). */
+    vk_model_set_submit_budget(g, 1);
+    ok = ok && vk_model_forward(g, tk, ps, sl, wt, R, b) == 0;
+    vk_busy(vk, &b2, &s2);
+    int again = ok && memcmp(a, b, (size_t)R * V * sizeof(float)) == 0;
+    ok = ok && vk_model_forward(g, tk, ps, sl, wt, R, b) == 0;
+    again = again && ok && memcmp(a, b, (size_t)R * V * sizeof(float)) == 0;
+    TEST_ASSERT(ok, "256-row steps, uncut and cut");
+    if (ok) {
+        int same = again;
+        printf("  submit cuts, %d rows: %llu submit(s) uncut, %llu cut; logits %s\n", R,
+               s1 - s0, s2 - s1, same ? "the same bits" : "differ");
+        if (s1 - s0 == 0)
+            printf("  (submit count: no timestamps on this queue, vk_busy counts none) skipped\n");
+        else
+            TEST_ASSERT(s2 - s1 > s1 - s0 + 1,
+                        "a step past the submit budget runs as several submits");
+        TEST_ASSERT(same, "a step cut into submits has the uncut step's logits, bit for bit");
+    }
+    free(tk); free(ps); free(sl); free(wt); free(a); free(b);
+    vk_model_free(g);
+}
+
 /* Part 6c (2026-12-06): a step holding a prompt block past ROWS_MAX_SPLIT
  * chunks (slot 1 at 1100 positions: 18 chunks of 64) beside one that splits
  * (slot 0 at 300: 5) must still attend to the long block's whole context.
@@ -2293,6 +2343,7 @@ int main(void) {
         part12b_wide_drafts(&M, 0);
         part12b_wide_drafts(&M, 1);
         part16_gqa_ctx(vk, &M);
+        part18_submit_cuts(vk, &M);
     }
 
     free(gl);

@@ -48,6 +48,13 @@ const DvHost *vk_model_host(void);
  * the tests too. */
 void vk_q4k_unpack_x8(unsigned char *dst, const unsigned char *src, int n, int d);
 
+/* MXFP4 blocks (17 bytes per 32 elements: an E8M0 exponent, then 16 bytes of E2M1 codes) of a
+ * weight of d rows of n elements (n % 32 == 0) into the experts' device form (moe_w.glsl):
+ * every block's 16 code bytes in GGUF order, then every block's exponent byte, zero-padded to
+ * a multiple of 16 bytes, (n * d / 2) + (n * d / 32 rounded up to 16) bytes in all. The
+ * upload uses it; the tests too. */
+void vk_mxfp4_planes(unsigned char *dst, const unsigned char *src, int n, int d);
+
 /* The element layout of the device's 16 x 16 f32 accumulator cooperative matrix on a
  * subgroup of 32 (acc_layout.comp, 2026-12-03): fills map[32 * 8] with each lane's element
  * i as row * 16 + col and returns 8, the elements a lane holds; 0 when the device has no
@@ -173,6 +180,15 @@ float *vk_model_forward_end_view(VkModel *m);
  * read an error), which a NULL view of a step without logits rows cannot
  * show (DvBackendOps.step_failed). */
 int vk_model_step_failed(const VkModel *m);
+
+/* The multiply-adds one submit of a step may hold (2026-12-10): a step whose work passes it
+ * runs as several submits cut at layer halves and classifier passes, each waited on before the
+ * next is recorded; the kernels and their order are the same, so are the logits' bits. A
+ * device whose memory is the host's (vk_device_is_host_memory) starts at 1e10, so a slow
+ * integrated GPU keeps each submit well inside i915's 20 s request timeout; any other at 0
+ * (none). Set takes 0 or less as none; it applies from the next step. */
+double vk_model_submit_budget(const VkModel *m);
+void vk_model_set_submit_budget(VkModel *m, double fmas);
 
 /* The most rows (rows .. max_rows) a step may have and still run every
  * kernel a step of `rows` rows runs (DvBackendOps.same_kernel_rows). Each
