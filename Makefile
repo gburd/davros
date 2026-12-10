@@ -894,6 +894,7 @@ run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS) $(if $(filter 1,$(VULKAN)),$(VK_M
 	    DAVROS_MOE_FUSED=0 LSAN_OPTIONS="suppressions=$(CURDIR)/tests/lsan.supp:$$LSAN_OPTIONS" \
 	    build/tests/test_fit_measure || exit 1
 	@echo "--- tools/test_eval_sets.py ---"; python3 tools/test_eval_sets.py
+	@echo "--- tools/test_agent_sessions.py ---"; python3 tools/test_agent_sessions.py
 	@echo "=== All tests passed ==="
 
 # TS-5.3: TSan run, scoped to the highest-value concurrency surfaces (thread

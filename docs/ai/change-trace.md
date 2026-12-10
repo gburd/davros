@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: the agent-shaped benchmark (wip/w9-agent, row 1-22)
+
+- What: `tools/bench_serve.py --prompt-set agent` and `tools/agent_sessions.py`: seeded multi-turn
+  sessions (an editor agent's system prompt, four tools, a 10k-40k token history, returning turns
+  that each want one tool call), sent streamed to /v1/chat/completions with the expected replies
+  replayed, so every engine gets the same bytes; per level TTFT p50/p99 over returning turns,
+  decode tok/s, the share of tool calls that parse to the expected call, prompt and cached tokens.
+  Its own client (agent_turn()): vLLM's chat request function keeps only delta.content.
+- Why: row 1-22, the agent-traffic benchmark for the rc (c7i, L4, T4).
+- Verified: tools/test_agent_sessions.py 9/9 (werk and arnold), three plants (argument check,
+  reply replay, delta merge) each fail their test; ruff clean; a trial on a loaded arnold against
+  llama-server (02227e8) on Qwen2.5-1.5B-Instruct Q4_K_M, 2 sessions x 3 turns at 10-12k: both
+  6/6 tool calls, 95% of returning prompts cached
+  ([report](../reports/agent-bench-trial-2026-12-10.md); timings not a measurement). A smoke
+  run found davros 0/2 against llama-server 2/2: no lazy tool grammar under tool_choice auto.
+
 ### 2026-12-10: the engines survey at each engine's latest tag (wip/w9-agent, row 1-25)
 
 - What: docs/research/llm-engines-survey.md §0, §6.1-§6.3 and §11: thirteen engines at their
