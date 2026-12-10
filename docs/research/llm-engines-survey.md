@@ -1,13 +1,19 @@
 # LLM serving engines: mechanisms, features, and what davros needs
 
-Survey date: 2026-11-08. Scope: vLLM, SGLang, LMDeploy (TurboMind and PyTorch engines),
-TensorRT-LLM (PyTorch executor, C++ batch manager, Triton backend), Ollama and the llama.cpp
-server it wraps. Then a feature matrix against davros today, a prioritized gap list, and a short
-list of concurrency/scheduling mechanisms to carry into the libxtc rewrite.
+Refreshed 2026-12-10 (row 1-25): §6.1 and §6.2 hold a feature matrix of thirteen engines at
+their latest tags against davros at master `40bd0928`, and §11 holds each engine's inventory
+with a citation for every cell. The refresh adds ik_llama.cpp, KTransformers, mistral.rs,
+ExLlamaV3 and MLX-LM. Nothing here is measured; row 1-23 measures after v1.
+
+First survey 2026-11-08 (§1-§5, §7-§10, unchanged): vLLM, SGLang, LMDeploy (TurboMind and
+PyTorch engines), TensorRT-LLM (PyTorch executor, C++ batch manager, Triton backend), Ollama and
+the llama.cpp server it wraps; a prioritized gap list, and a short list of
+concurrency/scheduling mechanisms to carry into the libxtc rewrite. Its davros sections describe
+davros as it stood on 2026-11-08.
 
 ## 0. Sources and citation format
 
-Everything below was read from source at these commits (shallow clones in
+Sections 1 to 10 were read from source at these commits (shallow clones in
 `/scratch/davros/refs/<name>`), unless a URL is given.
 
 | Tag | Repository | Commit | Notes |
@@ -21,6 +27,27 @@ Everything below was read from source at these commits (shallow clones in
 | `dv` | davros, worktree `/scratch/davros/rename-wt` | `b088753c576f` | branch `rename-davros` |
 | `xtc` | libxtc `/home/gburd/ws/libxtc` | `89462402fca2` | |
 | `xtcx` | libxtc-examples | `dbe79132bbec` | |
+
+The 2026-12-10 refresh read each engine at its latest tag on that day (`git ls-remote`), from
+shallow clones in `/scratch/davros/w9-agent/refs/<name>`. Where a project has no release tag,
+the default branch's head was read.
+
+| Tag | Repository | Tag read | Commit (date) | Notes |
+|---|---|---|---|---|
+| `vllm@0.35` | github.com/vllm-project/vllm | v0.35.0 | `4cc0dd4cb95e` (2026-12-07) | |
+| `sgl@1.0` | github.com/sgl-project/sglang | v1.0.0 | `168f85bd` (2026-11-30) | |
+| `trt@1.4rc6` | github.com/NVIDIA/TensorRT-LLM | v1.4.0rc6 | `1921d69f` (2026-12-07) | newest tag; the newest stable tag is v1.3.0 |
+| `lmd@0.18` | github.com/InternLM/lmdeploy | v0.18.0 | `110965c` (2026-09-28) | the first survey read a later main commit with the same version string |
+| `oll@0.40.21` | github.com/ollama/ollama | v0.40.21 | `e0e7301` (2026-12-03) | pins llama.cpp `b12973` = `59b7165` (2026-12-03) in `LLAMA_CPP_VERSION`; v0.40.22-rc1 is newer |
+| `lcpp@1.1.1` | github.com/ggml-org/llama.cpp | v1.1.1 | `1579b0254527` (2026-12-04) | build tags continue past it (`b13151`, 2026-12-09) |
+| `nano` | github.com/GeeeekExplorer/nano-vllm | no tags; HEAD | `bb823b3e0698` (2026-04-26) | version 0.2.0 in pyproject.toml |
+| `ds4` | github.com/antirez/ds4 | no tags; HEAD | `68112aaa8e8e` (2026-12-09) | |
+| `ik` | github.com/ikawrakow/ik_llama.cpp | no release tags (only `t0002`); HEAD | `8863ed2df2b5` (2026-12-10) | |
+| `kt@0.7.2` | github.com/kvcache-ai/ktransformers | v0.7.2 | `a02efe36b580` (2026-10-12) | `version.py` at the tag still says 0.7.0.post4 |
+| `mrs@0.9.5` | github.com/EricLBuehler/mistral.rs | v0.9.5 | `465191d0b0a7` (2026-10-19) | docs under `docs/src/content/docs/` (cited as `docs/...`) |
+| `exl3@1.7.2` | github.com/turboderp-org/exllamav3 | v1.7.2 | `896a4f1213ce` (2026-12-09) | |
+| `mlx@0.32.2` | github.com/ml-explore/mlx-lm | v0.32.2 | `93e6d4a6447b` (2026-10-16) | |
+| `dv@40bd0928` | davros master | | `40bd09289` (2026-12-10) | the davros column cites `docs/ROADMAP.md` lines at this commit |
 
 Citations are written `tag:path:line` (line numbers at the commits above). Papers:
 
@@ -646,8 +673,64 @@ similarity.
 
 ## 6. Feature matrix
 
+§6.1 and §6.2 (2026-12-10) follow the areas of davros's ROADMAP. Each competitor cell comes
+from that engine's §11 entry, read at the tag in its column header; each davros cell cites
+`docs/ROADMAP.md` lines at master `40bd0928` (`R:<line>`). Y = yes, P = partial, N = no or not
+found (a grep of the tree at the tag found nothing), exp = the project calls it experimental.
+The model row checks eight recent families: DeepSeek-V4 (DSV4), GLM-5.x (GLM5),
+Qwen3.5 (Q3.5), Qwen4 / Qwen3.8 (Q4), Gemma 4 (G4), GPT-OSS (OSS), Nemotron-H (NH) and BitNet
+(BN). §6.3 is the first survey's matrix, kept as it stood on 2026-11-08.
+
+### 6.1 Data-centre serving engines
+
+| Area | vLLM 0.35.0 (2026-12-07) | SGLang 1.0.0 (2026-11-30) | TensorRT-LLM 1.4.0rc6 (2026-12-07) | LMDeploy 0.18.0 (2026-09-28) | KTransformers 0.7.2 (2026-10-12) | nano-vllm 0.2.0 (2026-04-26) | davros `40bd0928` |
+|---|---|---|---|---|---|---|---|
+| Devices and backends | CUDA, ROCm, Intel XPU, CPU (x86, Arm, Apple, s390x); TPU and Apple GPU by plugin | NVIDIA, AMD, Intel XPU, CPU (AMX Xeon), TPU, Apple (MLX/MPS), Moore Threads, Cambricon | NVIDIA only (Ampere A100 and newer) | NVIDIA V100 to Ada; Ascend, Cambricon, MetaX | CPU expert kernels (AMX, AVX-512, AVX2, AMD BLIS) beside a GPU in SGLang; ROCm and XPU guides | CUDA | CPU (AVX2, AVX-512, VNNI, AMX, NEON, RVV), Vulkan, CUDA; HIP built, untested on AMD; no Metal (R:113, :176) |
+| NPUs | by plugin (Ascend, Rebellions, Spyre, Gaudi) | Ascend | N | Ascend | Ascend | N | Intel NPU through OpenVINO, prompt chunks only; XDNA and ANE planned (R:112, :1200-1229) |
+| Several devices at once | TP, PP, DP, EP, prefill context parallel | TP, PP, DP, EP, PD disaggregation | TP, PP, DP, EP, CP, wide EP; disaggregated serving | TP, DeepEP, context parallel | hot experts on the GPU, cold on the CPU; NUMA pools | TP up to 8 | layers over up to 16 GPUs; TP on CUDA; CPU and GPU layer split; MoE experts on the CPU; pipeline across hosts with replay (R:107-110) |
+| Quant formats | AWQ, GPTQ, Marlin, INT8/FP8 W8A8, W4A8, bnb, MXFP4, NVFP4, ModelOpt, Quark; GGUF by plugin (exp) | AWQ, GPTQ, FP8, MXFP8, MXFP4, NVFP4, W8A8, bnb, GGUF, MLX q4/q8, Quark | NVFP4, MXFP4, FP8 (tensor, block, row), W4A8/W4A16 AWQ and GPTQ; no GGUF | AWQ W4A16, W8A8, FP8, MXFP4; no GGUF | CPU: AMX INT4/INT8, FP8, BF16, RAW INT4, GGUF (llamafile); GPU: GPTQ | none | GGUF (IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ1_M as F32 copies), I2_S ternary, trellis TR1-TR4, safetensors; AWQ/GPTQ/FP8 repacked at load; no NVFP4 (R:115, :160-161, :1269-1278, :1294) |
+| Model families (of 8) | 7: all but BN | 7: all but BN | 7: all but BN | 4: DSV4, GLM5, Q3.5, OSS | 3 with guides: DSV4, GLM5, Q3.5 (MoE models only) | 0 (Qwen3 only) | 6 on the CPU: Q3.5, Q4, G4, OSS, NH, BN; DSV4 and GLM5 refused (R:139-152, :115) |
+| Spec: MTP | Y (DeepSeek, GLM, Nemotron, MiMo, ...) | Y (NEXTN) | Y | Y (DeepSeek, Hy3, Qwen3.5) | Y (DeepSeek-V4 NextN through SGLang) | N | N; planned (5-200, R:1644) |
+| Spec: EAGLE-3 | Y (and EAGLE) | Y (and EAGLE) | Y | Y (and EAGLE) | through SGLang | N | N; planned (5-200, R:1644) |
+| Spec: n-gram | Y (`ngram`, `ngram_gpu`) | Y | Y | N | through SGLang | N | Y, prompt lookup (R:104, :631-638) |
+| Spec: draft model | Y | Y (STANDALONE) | Y | N | through SGLang | N | Y, on the CPU only (R:104, :637) |
+| Spec: other kinds | suffix, DFlash, DSpark, dfly | DFlash, DSpark, UNO | PARD, DFlash, suffix automaton | DFlash | | | N |
+| Prefix caching | hash blocks, on by default | radix tree, on by default; recurrent checkpoints for hybrids | block reuse, on by default | off by default | through SGLang | hash blocks of 256 | block prefix cache on the CPU; not device parts; Qwen3.5 reuses none (R:94-95, :590) |
+| KV offload | host, tiers, file tier (CUDA, ROCm, XPU) | HiCache host tier, then file, Mooncake, 3FS, NIXL, AIBrix | host; disk (prototype) | host swap blocks | through SGLang | N | disk checkpoints across restarts (`--kv-disk-dir`), disk-backed KV (`--kv-offload`); CPU KV only (R:96, :250, :711) |
+| Tool-call parsers | 61 | 44 | 18 modules | 9 modules | through SGLang | N | Hermes, Qwen XML, Llama 3, Mistral, Gemma 4, harmony, DeepSeek V3/R1/V3.1, Kimi-K2, GLM-4.5-4.7; not Command-R, Granite, pythonic, MiniMax-M2, GigaChat3, Phi-4-mini, DeepSeek V3.2/V4 (R:100) |
+| Structured output | xgrammar, guidance, outlines | xgrammar, outlines, llguidance | xgrammar, llguidance | xgrammar (both engines) | through SGLang | N | JSON schema, GBNF, regex, choice (R:99, :818-828) |
+| OS | Linux; Windows only in WSL; macOS CPU (exp) | Linux; macOS (MLX) | Linux; Windows deprecated since 0.18 | Linux, Windows | Linux x86-64 | (CUDA) | Linux, Windows, macOS (CPU), FreeBSD, illumos (R:116) |
+| API: OpenAI | chat, completions, embeddings, responses, audio, realtime, rerank, score | chat, completions, embeddings, responses, rerank, audio, realtime | chat, completions, embeddings, responses, rerank, images, videos | chat, completions, responses (`/v1/embeddings` answers 400) | through SGLang | N (Python `LLM` class only) | chat, completions, embeddings, responses, rerank (R:101-103) |
+| API: Anthropic | `/v1/messages`, `count_tokens` | `/v1/messages`, `count_tokens` | `/v1/messages`, `count_tokens` | `/v1/messages`, `count_tokens` | through SGLang | N | `/v1/messages`; no `count_tokens` (R:102) |
+| API: Ollama native | N | `/api/chat`, `/api/generate`, `/api/tags`, `/api/show` | N | N | through SGLang | N | N; planned (3-98, R:1644) |
+
+### 6.2 Local and single-host engines
+
+| Area | llama.cpp v1.1.1 (2026-12-04) | Ollama 0.40.21 (2026-12-03) | ik_llama.cpp HEAD (2026-12-10) | ds4 HEAD (2026-12-09) | mistral.rs 0.9.5 (2026-10-19) | ExLlamaV3 1.7.2 (2026-12-09) | MLX-LM 0.32.2 (2026-10-16) | davros `40bd0928` |
+|---|---|---|---|---|---|---|---|---|
+| Devices and backends | CPU, CUDA, HIP, MUSA, Metal, Vulkan, SYCL, OpenCL, WebGPU, CANN, OpenVINO, Hexagon, zDNN, ZenDNN, RPC, VirtGPU, ET, HRX (exp) | NVIDIA, AMD ROCm, Metal, Vulkan (llama.cpp); an MLX runner on Metal and CUDA | CPU (AVX2+, NEON) and CUDA; ROCm, Vulkan, Metal unmaintained | Metal, CUDA, ROCm (Strix Halo) | CUDA (Ampere+), Metal, CPU | CUDA (Turing+), ROCm (RDNA); MoE experts on the CPU | Apple silicon; MLX's CUDA and CPU back ends | as §6.1 |
+| NPUs | Ascend (CANN), Intel NPU (OpenVINO), Qualcomm Hexagon | N | N | N | N | N | N | as §6.1 |
+| Several devices at once | layer split; tensor parallel (exp); RPC across hosts; experts on the CPU | through llama-server | split mode graph; tensor overrides; RPC | layer placement and TP on CUDA; two Macs or Sparks over RDMA | NCCL TP, layer mapping, multi-node, ring | TP, EP | `mx.distributed` | as §6.1 |
+| Quant formats | GGUF: 45 types (k-quants, IQ, TQ1_0/TQ2_0, MXFP4, NVFP4, F8_E4M3, Q1_0) | GGUF (llama.cpp); MLX | GGUF plus IQK (IQ2_K-IQ6_K, repacked _R4/_R16), trellis IQ1_KT-IQ4_KT, IQ1_BN/IQ2_BN | its own GGUF files only | ISQ (Q2K-Q8_0, AFQ), FP8, NVFP4, MXFP4, HQQ, GPTQ, AWQ, GGUF without IQ types, UQFF | EXL3 (QTIP), FP16 | MLX affine, AWQ, GPTQ, DWQ; GGUF export only | as §6.1 |
+| Model families (of 8) | 8 | 8 (llama.cpp `b12973`) | 8 | 3: DSV4, GLM5, Q4 | 4: Q3.5, Q4, G4, OSS | 7: all but BN | 7: all but Q4 | as §6.1 |
+| Spec: MTP | Y | Y (through llama-server) | Y (GLM, Qwen3.5-3.8, Gemma 4, Step 3.7) | Y (GLM, Qwen3.8, Qwen4) | Y (Gemma 4, Qwen3.5, Qwen3.8) | Y | N | as §6.1 |
+| Spec: EAGLE-3 | Y | Y (through llama-server) | Y | N | N | N | N | as §6.1 |
+| Spec: n-gram | Y (5 kinds) | N (not passed) | Y | N | N | Y | N | as §6.1 |
+| Spec: draft model | Y | Y | Y | N | N (`SpeculativeConfig` is `Off` or `Mtp`; §11) | Y | Y (per request; batching off) | as §6.1 |
+| Spec: other kinds | DFlash, DFlash2, DSpark, LiliCorr | DFlash (MLX runner) | DFlash, DFlash 2, DSpark, suffix | DSpark | DFlash, DFlash 2 | DFlash, hybrid | | as §6.1 |
+| Prefix caching | per-slot reuse, host prompt cache (8 GiB default), context checkpoints | llama-server's | prompt cache save, restore and list | per-slot live prefix | paged blocks on CUDA and Metal; off on the CPU | paged, chained page hashes; recurrent checkpoints | LRU prompt cache | as §6.1 |
+| KV offload | `--slot-save-path` | N | slot save; MoE expert cache | disk KV across restarts | N found | host tier, disk tier | prompt cache files | as §6.1 |
+| Tool-call parsers | auto-parser from the chat template, PEG formats; MCP tools | 24 Go parsers, else llama-server | function calls, auto-parser | its models' own | 10; `strict` tool arguments; MCP client and server | in TabbyAPI (not read) | 14 | as §6.1 |
+| Structured output | GBNF, JSON schema; llguidance (build option) | `format`: JSON or a JSON schema | GBNF, JSON schema | N | llguidance: JSON schema, regex, Lark | llguidance, Formatron | N | as §6.1 |
+| OS | Linux, macOS, Windows; FreeBSD in the CPU code | Linux, macOS, Windows | Linux, Windows, Android | macOS, Linux | Linux, macOS, Windows (CPU) | Linux, Windows (NVIDIA); Linux (AMD) | macOS, Linux | as §6.1 |
+| API: OpenAI | chat, completions, embeddings, responses, rerank, audio, realtime | chat, completions, embeddings, responses, audio | chat, completions, embeddings, responses | chat, completions, responses | chat, completions, embeddings, responses, audio, images | through TabbyAPI | chat, completions | as §6.1 |
+| API: Anthropic | `/v1/messages`, `count_tokens` | `/v1/messages` | `/v1/messages`, `count_tokens` | `/v1/messages` | `/v1/messages`, `count_tokens` | N | N | as §6.1 |
+| API: Ollama native | N | Y (`/api/*`) | `/api/tags` only (the model list) | N | N | N | N | as §6.1 |
+
+### 6.3 The 2026-11-08 matrix
+
 Legend: Y = supported; P = partial/limited; N = no; exp = documented experimental. Cells are
-from the sections above; "davros today" is from §7.
+from §1-§5; "davros today" is from §7 and describes davros on 2026-11-08.
 
 | Feature | vLLM | SGLang | LMDeploy (TM / PT) | TensorRT-LLM | Ollama / llama.cpp | davros today |
 |---|---|---|---|---|---|---|
@@ -683,6 +766,9 @@ from the sections above; "davros today" is from §7.
 ---
 
 ## 7. davros today (code-verified at `dv` = `b088753c576f`)
+
+This section and §8 describe davros on 2026-11-08 and are kept for the history of the plan;
+the ROADMAP tracks what has changed since, and §6.1's davros column reads it at `40bd0928`.
 
 **Concurrency model.** The HTTP listener thread `accept()`s and spawns a detached pthread per
 connection (`dv:src/api/http_server.c:1082-1110`). Generating routes acquire *units* from
@@ -937,3 +1023,306 @@ mapping work.
 - LMDeploy request priority API (TurboMind orders by arrival `unique_id`; no user priority found).
 - Per-tenant fairness in any engine beyond vLLM `cache_salt` isolation.
 - libxtc per-loop CPU/NUMA pinning for CPU-side DP placement.
+
+---
+
+## 11. The 2026-12-10 refresh: each engine at its latest tag
+
+Each entry lists what the tag's tree or documentation says, with the citation behind each cell
+of §6.1 and §6.2. "N" in a cell means a grep of the tree found nothing; it is not a claim that
+the feature is absent from every branch or plugin.
+
+### 11.1 vLLM 0.35.0 (`vllm@0.35`, 2026-12-07)
+
+- **Devices**: CUDA, ROCm, Intel XPU, and CPU on x86, Arm, Apple silicon and s390x in the tree;
+  Apple GPUs through vLLM-Metal (`docs/getting_started/installation/README.md:3-14`); TPU, Gaudi,
+  Spyre, Ascend, Rebellions NPU and others as hardware plugins (`README.md:51`,
+  `installation/README.md:16-18`).
+- **OS**: GPUs on Linux only; Windows through WSL (`installation/gpu.md:27-31`); macOS CPU is
+  "experimental", FP32 and FP16 only (`installation/cpu.apple.inc.md:4-6`).
+- **Several devices**: tensor, pipeline, data and prefill context parallel
+  (`vllm/config/parallel.py:252-285`), expert parallel (`:308`).
+- **Quant formats**: the support table covers AWQ, GPTQ, Marlin, llm-compressor INT8/FP8 W8A8 and
+  W4A8, bitsandbytes, DeepSpeedFP and GGUF by GPU generation
+  (`docs/features/quantization/README.md:89-99`); NVFP4 and MXFP4 have their own pages
+  (`quantization/formats.md:103`, `online.md:25`). GGUF moved to the out-of-tree vllm-gguf-plugin
+  and is "highly experimental and under-optimized" (`quantization/gguf.md:4-7`).
+- **Models**: the registry has DeepSeek-V4, Gemma 4, Qwen4, GLM-5 (DSA and 5-Next), GPT-OSS,
+  Qwen3.5 and Nemotron-H (`vllm/model_executor/models/registry.py:99,113,115,122-124,184,206`); no
+  BitNet entry.
+- **Speculative decoding**: `ngram`, `draft_model`, `dfly`, `suffix`, `eagle`, `eagle3`, the MTP
+  model types (DeepSeek, GLM, Nemotron-H, MiMo, ERNIE, ...), `dflash`, `ngram_gpu`, `dspark`
+  (`vllm/config/speculative.py:75-121`).
+- **Prefix caching and KV**: on by default, SHA-256 block hashes (`vllm/config/cache.py:271-273`);
+  KV dtypes include fp8, nvfp4 and the turboquant and octave formats (`cache.py:44`). The
+  OffloadingConnector adds a host tier, multi-tier and file tiers, on CUDA, ROCm and XPU only
+  (`docs/features/kv_offloading_usage.md:6-14`).
+- **Tool calls and structured output**: 61 registered tool parsers
+  (`vllm/tool_parsers/__init__.py:24-277`); structured output through `xgrammar`, `guidance` or
+  `outlines` (`vllm/config/structured_outputs.py:10`).
+- **API**: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`,
+  `/v1/rerank`, `/v1/audio/*`, `/v1/realtime`
+  (`vllm/entrypoints/openai/chat_completion/api_router.py:44`, `completion/api_router.py:38`,
+  `responses/api_router.py:49`, `pooling/embed/api_router.py:29`,
+  `speech_to_text/realtime/api_router.py:17`); Anthropic `/v1/messages` and
+  `/v1/messages/count_tokens` (`entrypoints/anthropic/api_router.py:53,91`). No `/api/*` route.
+
+### 11.2 SGLang 1.0.0 (`sgl@1.0`, 2026-11-30)
+
+- **Devices**: hardware back ends `cpu`, `gpu`, `mlx`, `mps`, `musa`, `npu`, `sail`, `xpu`
+  (`python/sglang/srt/hardware_backend/`); guides for AMD, Apple (MLX), Ascend, Cambricon, CPU,
+  Moore Threads, NVIDIA, Jetson, TPU and XPU (`docs/docs/hardware-platforms/`). The CPU path
+  targets Xeons with AMX (`hardware-platforms/cpu_server.mdx:5-6`).
+- **Quant formats**: `--quantization` takes awq, fp8, mxfp8, gptq (and Marlin), bitsandbytes,
+  gguf, modelopt fp8/fp4, w8a8 int8/fp8, w4afp8, mxfp4, compressed-tensors, quark, mlx q4/q8 and
+  more (`srt/arg_groups/choices.py:35-81`); KV dtypes fp8_e4m3/e5m2, mxfp8, bf16, nvfp4,
+  fp4_mx_block16 (`:82`).
+- **Models**: DeepSeek-V4, Qwen3.5, Qwen4, GLM-5-Next, Gemma 4, GPT-OSS and Nemotron-H model files
+  (`srt/models/deepseek_v4.py`, `qwen3_5.py`, `qwen4_exp.py`, `glm5_next.py`, `gemma4_causal.py`,
+  `gpt_oss.py`, `nemotron_h.py`); no BitNet file.
+- **Speculative decoding**: built-ins EAGLE, EAGLE3, NEXTN (MTP), STANDALONE (a draft model),
+  NGRAM, DFLASH, DSPARK, UNO (`srt/arg_groups/fields/spec.py:34`).
+- **Prefix caching and KV**: the radix cache is on unless `--disable-radix-cache`
+  (`srt/arg_groups/fields/memory.py:75`); hybrid models keep recurrent-state checkpoints
+  (`docs/docs/advanced_features/hybrid_cache_checkpoints.mdx:4-11`); HiCache's third tier is
+  `file`, `fast_file`, `mooncake`, `npu_memcache`, `hf3fs`, `nixl` or `aibrix`
+  (`memory.py:161`, `advanced_features/hicache_design.mdx:29`).
+- **Tool calls and structured output**: 44 tool-call detectors
+  (`srt/function_call/function_call_parser.py:81-128`); grammar back ends `xgrammar`, `outlines`,
+  `llguidance` (`choices.py:191`).
+- **API**: OpenAI chat, completions, embeddings, responses
+  (`srt/entrypoints/http_server.py:646,711,1863-1886`), Anthropic `/v1/messages` and `count_tokens`
+  (`:618,2175`), and Ollama's `/api/chat`, `/api/generate`, `/api/tags` and `/api/show`
+  (`:2136-2156`; `docs/docs/basic_usage/ollama_api.mdx`).
+- **OS**: Linux, and macOS 14 or newer on Apple silicon
+  (`docs/docs/get-started/examples.mdx:21-44`).
+
+### 11.3 TensorRT-LLM 1.4.0rc6 (`trt@1.4rc6`, 2026-12-07)
+
+The newest tag is a release candidate; the newest stable tag is v1.3.0 (`git ls-remote`,
+2026-12-10). Entries below are from rc6.
+
+- **Devices**: NVIDIA only: Blackwell, Hopper, Ada (L20, L40/L40S) and Ampere (A100)
+  (`docs/source/supported-hardware.md:3-7`).
+- **OS**: Linux (`docs/source/installation/installation-guide.md:40-53`); "Windows platform support
+  is deprecated as of v0.18.0" (`docs/source/release-notes.md:870`).
+- **Several devices**: TP, PP, DP, EP, context parallel and wide EP
+  (`docs/source/features/parallel-strategy.md:17-42`); disaggregated serving
+  (`features/disagg-serving.md`).
+- **Quant formats**: NVFP4, MXFP4, FP8 (tensor, block and row scales), FP8 and NVFP4 KV, W4A8 and
+  W4A16 AWQ and GPTQ, by model (`features/quantization.md:196-216`). No GGUF (grep of
+  `docs/source`).
+- **Models**: DeepSeek-V4, GLM-5-Next, Gemma 4, GPT-OSS, Nemotron-H, Qwen3.5 and Qwen4
+  (`tensorrt_llm/_torch/models/modeling_deepseekv4.py`, `modeling_glm5_next.py`,
+  `modeling_gemma4.py`, `modeling_gpt_oss.py`, `modeling_nemotron_h.py`, `modeling_qwen3_5.py`,
+  `modeling_qwen4_exp.py`); no BitNet file.
+- **Speculative decoding**: draft/target, EAGLE 3, NGram, MTP, PARD, DFlash, user-provided drafts
+  and a suffix-automaton enhancement (`features/speculative-decoding.md:9-328`).
+- **Prefix caching and KV**: block reuse on by default
+  (`tensorrt_llm/llmapi/llm_args.py:6742-6745`); host offload and a disk tier for KV cache manager
+  V2 (prototype) (`features/kvcache.md:380-454`, `release-notes.md` 1.4 notes).
+- **Tool calls and structured output**: 18 parser modules (DeepSeek V3/V3.1/V3.2/V4/V4.1, Gemma 4,
+  GLM-4/4.7, Inkling, Kimi-K2/K3, MiniMax-M2/M3, Mistral Large 4, Muse Spark, Poolside, Qwen3,
+  Qwen3-Coder) (`tensorrt_llm/serve/tool_parser/`); guided decoding with `xgrammar` or
+  `llguidance` (`features/guided-decoding.md:5-12`).
+- **API**: `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`,
+  `/v1/rerank`, images and videos; Anthropic `/v1/messages` and `count_tokens`
+  (`tensorrt_llm/serve/openai_server.py:1489-1737`). No `/api/*` route.
+
+### 11.4 LMDeploy 0.18.0 (`lmd@0.18`, 2026-09-28)
+
+- **Devices and OS**: Linux and Windows; NVIDIA Volta to Ada
+  (`docs/en/get_started/installation.md:6-12`); Ascend, Cambricon and MetaX have their own guides
+  (`docs/en/get_started/ascend`, `camb`, `maca`; `README.md:52`).
+- **Several devices**: `--tp` (`docs/en/llm/api_server.md:20`), DeepEP for DeepSeek
+  (`README.md:42`), context parallel (`docs/en/advance/context_parallel.md`).
+- **Quant formats**: AWQ W4A16 (`README.md:86-88`), W8A8 (`docs/en/quantization/w8a8.md`), FP8 MoE
+  and MXFP4 (`README.md:39-40`); KV int4, int8 and TurboQuant (`quantization/kv_quant.md:102`).
+  No GGUF (grep of `docs/en`).
+- **Models**: DeepSeek-V4, GLM-5 (DSA), GPT-OSS and Qwen3.5 in the PyTorch engine
+  (`lmdeploy/pytorch/models/deepseek_v4.py`, `glm_moe_dsa.py`, `gpt_oss.py`, `qwen3_5.py`).
+- **Speculative decoding**: `eagle`, `eagle3`, `deepseek_mtp`, `hy3_mtp`, `qwen3_5_mtp`, `dflash`
+  (`lmdeploy/cli/utils.py:838`).
+- **Prefix caching and KV**: `enable_prefix_caching` defaults to False in both engines
+  (`lmdeploy/messages.py:401,565`); host swap blocks (`num_cpu_blocks`, `messages.py:559`).
+- **Tool calls and structured output**: 9 parser modules (DeepSeek V3.2/V4, GLM-4.7, InternLM,
+  Intern-S2, Kimi-K2, Llama 3, Qwen, Qwen3-Coder) (`lmdeploy/serve/parsers/tool_parser/`);
+  structured output in both engines (`docs/en/advance/structed_output.md:4`) through xgrammar
+  (`lmdeploy/pytorch/engine/guided_process.py:6`).
+- **API**: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`
+  (`lmdeploy/serve/openai/responses/serving.py:95`); `/v1/embeddings` answers 400 and is tagged
+  unsupported (`serve/openai/endpoints/auxiliary.py:24-28`); Anthropic `/v1/messages` and
+  `count_tokens` (`serve/anthropic/endpoints/messages.py:33`, `messages_count_tokens.py:27`).
+
+### 11.5 Ollama 0.40.21 (`oll@0.40.21`, 2026-12-03)
+
+- **Structure**: every GGUF model runs in an upstream `llama-server` subprocess
+  (`llm/llama_server.go:1-6`, `llm/server.go:105-106`), at llama.cpp `b12973`
+  (`LLAMA_CPP_VERSION`); MLX models run in an MLX runner (`mlxrunner/`), also packaged for CUDA on
+  Windows (`docs/windows.mdx:95`).
+- **Devices and OS**: NVIDIA, AMD (ROCm v7), Apple Metal and Vulkan (`docs/gpu.mdx:5-165`); Linux,
+  macOS and Windows (`docs/linux.mdx`, `macos.mdx`, `windows.mdx`).
+- **Speculative decoding**: a draft model, `draft-mtp` and `draft-eagle3` passed to llama-server
+  (`llm/llama_server.go:888-904`; `docs/modelfile.mdx:155`); DFlash in the MLX runner
+  (`mlxrunner/dflash.go`). No n-gram type is passed (grep of `llm/`).
+- **KV**: `OLLAMA_KV_CACHE_TYPE` f16, q8_0 or q4_0 (`docs/faq.mdx:385-395`).
+- **Tool calls and structured output**: 24 Go parsers for the models Ollama renders itself
+  (`model/parsers/*.go`), llama-server's otherwise; `format` takes `json` or a JSON schema
+  (`docs/api.md:52`).
+- **API**: Ollama's own `/api/*` (`server/routes.go:2433-2468`), OpenAI chat, completions,
+  embeddings, responses and audio (`:2476-2486`), Anthropic `/v1/messages` (`:2489`).
+
+### 11.6 llama.cpp v1.1.1 (`lcpp@1.1.1`, 2026-12-04)
+
+- **Devices**: `ggml/src/` has CPU, BLAS, CUDA, HIP, MUSA, Metal, Vulkan, SYCL, OpenCL, WebGPU,
+  CANN, OpenVINO, Hexagon, zDNN, ZenDNN, RPC, VirtGPU, ET (the ET-SoC RISC-V manycore
+  accelerator, `docs/backend/ET.md:10-13`) and HRX (AMD RDNA3 to RDNA4, "experimental",
+  `docs/build.md:440-442`).
+- **NPUs**: Ascend through CANN (`docs/backend/CANN.md:17`), Intel NPU through OpenVINO
+  (`docs/backend/OPENVINO.md:6,62`), Qualcomm Hexagon (`docs/build.md:939`).
+- **OS**: Windows, macOS and Linux packages (`docs/install.md:3-38`); FreeBSD cases in the CPU code
+  (`ggml/src/ggml-cpu/ggml-cpu.c:21,195`).
+- **Several devices**: layer split by default, tensor parallel "experimental"
+  (`docs/multi-gpu.md:18-95`), `--rpc` (`tools/server/README.md:73`), `--n-cpu-moe` (`:81`).
+- **Quant formats**: 45 `ggml_type` values: the k-quants, IQ types, TQ1_0/TQ2_0, MXFP4, NVFP4,
+  F8_E4M3, Q1_0 (`ggml/include/ggml.h:219-262`). KV types f32, f16, bf16, f8_e4m3, q8_0, q4_0,
+  q4_1, iq4_nl, q5_0, q5_1 (`tools/server/README.md:71`).
+- **Models**: DeepSeek-V4, Qwen3.5, Qwen4, GLM-DSA, Gemma 4, GPT-OSS, Nemotron-H and BitNet
+  (`src/llama-arch.cpp:45,50,66,92,98,99,105,141`); Ollama's `b12973` has the same entries.
+- **Speculative decoding**: `draft-simple`, `draft-eagle3`, `draft-dflash`, `draft-dflash2`,
+  `draft-dspark`, `draft-lilicorr`, `draft-mtp`, `ngram-cache`, `ngram-simple`, `ngram-map-k`,
+  `ngram-map-k4v`, `ngram-mod` (`docs/speculative.md:290,437`).
+- **Prefix caching and KV**: a host prompt cache (`--cache-ram`, 8192 MiB by default), context
+  checkpoints (`--ctx-checkpoints`, 32 per slot), `--slot-save-path`
+  (`tools/server/README.md:167-232`).
+- **Tool calls and structured output**: an auto-parser that derives the format from the chat
+  template (`docs/autoparser.md:3`), native formats listed in `docs/function-calling.md:10-21`, and
+  MCP tools over stdio (`tools/server/README.md:205`); GBNF and `json_schema`
+  (`tools/server/README.md:588-590`), llguidance as a build option (`docs/llguidance.md:3-5`).
+- **API**: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`,
+  `/v1/rerank`, `/v1/audio/transcriptions`, `/v1/realtime`, Anthropic `/v1/messages` and
+  `count_tokens` (`tools/server/server.cpp:184-214`). No `/api/*` route.
+
+### 11.7 nano-vllm 0.2.0 (`nano`, HEAD 2026-04-26)
+
+- A Python library (`class LLM`, `nanovllm/llm.py:4`) with no HTTP server (no HTTP code in the
+  tree); "~1,200 lines" with prefix caching, tensor parallelism, torch compilation and CUDA graphs
+  (`README.md:15-17`). One model family, Qwen3 (`nanovllm/models/qwen3.py`); KV blocks of 256
+  (`nanovllm/config.py:17`); TP up to 8 (`config.py:23`); CUDA through torch, triton and
+  flash-attn (`pyproject.toml:15-18`). No quantization, speculation or tool calls (grep).
+
+### 11.8 ds4 (`ds4`, HEAD 2026-12-09)
+
+- **Devices**: Metal first, CUDA (the DGX Spark, multi-GPU), ROCm on Strix Halo
+  (`README.md:24-28`); two Macs or two Sparks over RDMA with tensor parallelism (`README.md:42`,
+  `docs/DISTRIBUTED.md`, `docs/CUDA_MULTI_GPU.md:39`). macOS and Linux (`Makefile:4`).
+- **Models**: DeepSeek V4/V4.1 Flash, V4 PRO, GLM 5.2/5.3/5.3 Flash, Qwen3.8 Flash Next and
+  Qwen4-35B-A3B, from ds4's own GGUF files only (`README.md:8-17`).
+- **Speculative decoding**: DSpark for DeepSeek Flash, built-in MTP for GLM, Qwen3.8 and Qwen4
+  (`docs/SPECULATIVE_DECODING.md:13-107`).
+- **KV**: fixed slots with their own KV (`docs/SERVER.md:61`); a disk KV cache across restarts
+  (`SERVER.md:111-125`).
+- **API**: `/v1/models`, `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, Anthropic
+  `/v1/messages`, each with tools and SSE (`docs/SERVER.md:22-43`). No `response_format` in
+  `ds4_server.c` (grep).
+
+### 11.9 ik_llama.cpp (`ik`, HEAD 2026-12-10; added in this refresh)
+
+A llama.cpp fork, "last synced in August 2024", that "has diverged substantially from upstream"
+(`README.md:7`).
+
+- **Devices**: "The only fully functional and performant compute backends are CPU (AVX2 or
+  better, ARM_NEON or better) and CUDA"; ROCm, Vulkan and Metal are not maintained
+  (`README.md:12-14`). Windows (`README.md:72`) and Android (`README.md:372`) builds.
+- **Several devices**: split mode `graph` for multi-GPU (`README.md:329`), tensor overrides
+  (`:374`), RPC (`:364`), a dynamic MoE expert cache (`:169`).
+- **Quant formats**: the IQK types (IQ2_K to IQ6_K, with _R4/_R16 repacks), trellis IQ1_KT to
+  IQ4_KT, ternary IQ1_BN/IQ2_BN and Q1_0_G128_R8 (`README.md:250-300`); Q8_KV for the KV cache
+  (`:376`).
+- **Models**: DeepSeek-V4, Qwen3.5, Qwen4, GLM-DSA, Gemma 4, GPT-OSS, Nemotron-H and BitNet
+  (`src/llama-arch.cpp:38-101`).
+- **Speculative decoding**: draft, DFlash, DSpark, MTP, EAGLE3, five n-gram kinds and suffix
+  (`common/common.h:160-172`); MTP for GLM-4.x, GLM 5, Qwen 3.5-3.8, Gemma 4 and Step 3.7
+  (`README.md:334`).
+- **Prefix caching**: prompt-cache save, restore and a list endpoint (`README.md:365`).
+- **API**: `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`,
+  Anthropic `/v1/messages` and `count_tokens` (`examples/server/server.cpp:2337-2341`); `/api/tags`
+  is only an alias of the model list (`:707,761`); function calls (`README.md:347`); GBNF and
+  `json_schema` (`examples/server/README.md:123-128`).
+
+### 11.10 KTransformers 0.7.2 (`kt@0.7.2`, 2026-10-12; added in this refresh)
+
+- **What it is**: CPU-GPU heterogeneous inference and fine-tuning (`README.md:16`); the inference
+  half is `kt-kernel`, which serves through SGLang (`kt-kernel/README.md:257-322`). The original
+  integrated framework is archived (`README.md:191`).
+- **Devices**: CPU expert kernels on AMX (INT4/INT8), AVX-512 (FP8, BF16, RAW INT4), AVX2 and AMD
+  BLIS, and a llamafile back end for GGUF (`kt-kernel/README.md:30-45`); hot experts on the GPU and
+  cold ones on the CPU (`README.md:92`); NUMA-aware pools (`kt-kernel/README.md:45`); an Ascend NPU
+  guide (`README.md:25`); ROCm and XPU guides (`doc/en/ROCm.md`, `doc/en/xpu.md`).
+- **OS**: Linux x86-64 wheels (`kt-kernel/README.md:69`).
+- **Models**: named in the updates: DeepSeek-V4-Flash, GLM-5, 5.2 and 5.3-Flash, Kimi-K2.5/K2.6,
+  MiniMax-M2.5 and M3, Qwen3-Next (`README.md:21-45`); a Qwen3.5 guide (`doc/en/Qwen3.5.md`).
+- **Speculative decoding**: DeepSeek-V4-Flash's NextN head as EAGLE in SGLang
+  (`doc/en/DeepSeek-V4-Flash.md:191-196`).
+- Everything else (prefix cache, parsers, API) is SGLang's, so the matrix says "through SGLang".
+
+### 11.11 mistral.rs 0.9.5 (`mrs@0.9.5`, 2026-10-19; added in this refresh)
+
+- **Devices and OS**: CUDA on Linux (Ampere and newer; Turing is not supported), Metal on macOS,
+  CPU on Linux and Windows (`docs/reference/hardware-support.md:10-21`).
+- **Several devices**: NCCL tensor parallel, layer mapping, multi-node and a ring back end
+  (`docs/guides/perf/distributed-inference.mdx:19-27`); several models in one server
+  (`docs/guides/serve/multiple-models.mdx:10`).
+- **Quant formats**: in-situ quantization to Q2K..Q8_0 or AFQ
+  (`docs/reference/quantization-types.md:22-33`), FP8, NVFP4, MXFP4, HQQ, GPTQ and AWQ (`:101-229`),
+  GGUF without the IQ types (`docs/reference/gguf-support.md:103`).
+- **Models**: Qwen3.5, Qwen4, Gemma 4 and GPT-OSS
+  (`docs/reference/supported-models.md:12,48,52,79`).
+- **Speculative decoding**: MTP (Gemma 4 assistant checkpoints, Qwen3.5/3.8 built-in heads) and
+  DFlash/DFlash 2 (`docs/guides/perf/speculative-decoding.mdx:58-65`); the engine's
+  `SpeculativeConfig` is `Off` or `Mtp` (`mistralrs-core/src/speculative/config.rs:19-22`), so the
+  `speculative.toml` draft-model example at the repository root has no matching code path at this
+  tag.
+- **Prefix caching and KV**: paged attention with prefix caching on CUDA and Metal, off on the CPU
+  (`docs/guides/perf/paged-attention.mdx:26`); KV `f8e4m3` (`:135`).
+- **Tool calls and structured output**: 10 parsers (`mistralrs-core/src/tools/parsers/`),
+  `tools[*].function.strict` constrains arguments to the schema
+  (`docs/reference/openai-compatibility.md:32`), MCP client and server
+  (`docs/guides/agents/connect-mcp-server.mdx`, `expose-as-mcp.md`); llguidance for JSON schema,
+  regex and Lark (`docs/guides/serve/structured-output.mdx:3-8`).
+- **API**: OpenAI chat, completions, embeddings, responses, audio and images; Anthropic
+  `/v1/messages` and `count_tokens` (`mistralrs-server-core/src/anthropic.rs:1917`,
+  `responses.rs:2044`).
+
+### 11.12 ExLlamaV3 1.7.2 (`exl3@1.7.2`, 2026-12-09; added in this refresh)
+
+- **What it is**: an inference library; its server is TabbyAPI, a separate project not read here
+  (`README.md:8-17`).
+- **Devices and OS**: NVIDIA (CUDA, Linux and Windows, Turing and newer) and AMD (ROCm, Linux, RDNA)
+  (`README.md:28-29`); tensor and expert parallel, MoE experts on the CPU with AVX2/AVX-512
+  (`README.md:10-11`).
+- **Quant formats**: EXL3, a variant of QTIP (`README.md:302-305`); the quant modules are EXL3 and
+  FP16 only (`exllamav3/modules/quant/`); 2-8 bit cache quantization (`README.md:10`).
+- **Models**: DeepSeek V4, GLM 5.2, Gemma 4, GPT-OSS, NemotronH, Qwen 3.5 and Qwen 3.8-Flash-Next
+  (`README.md:230-271`).
+- **Speculative decoding**: draft model, MTP, DFlash, n-gram and a hybrid
+  (`exllamav3/generator/generator.py:1170-1632`).
+- **Prefix caching and KV**: paged KV keyed by chained page hashes, a pinned host tier
+  (`generator/cpu_cache.py:16-20`) and a disk tier that also holds recurrent checkpoints
+  (`generator/disk_cache.py:265`).
+- **Structured output**: llguidance and Formatron filters (`generator/filter/`).
+
+### 11.13 MLX-LM 0.32.2 (`mlx@0.32.2`, 2026-10-16; added in this refresh)
+
+- **Devices and OS**: Apple silicon through MLX (`README.md:4`), macOS and Linux
+  (`pyproject.toml:19-20`), with MLX's CUDA and CPU back ends as extras (`pyproject.toml:44-46`).
+- **Models**: 137 model files, among them DeepSeek V4.1, GLM-DSA, Qwen3.5, Gemma 4, GPT-OSS,
+  Nemotron-H and BitNet (`mlx_lm/models/deepseek_v41.py`, `glm_moe_dsa.py`, `qwen3_5.py`,
+  `gemma4.py`, `gpt_oss.py`, `nemotron_h.py`, `bitnet.py`); no Qwen4 file.
+- **Quant formats**: MLX's affine quantization, AWQ, GPTQ, DWQ and dynamic quantization
+  (`mlx_lm/quant/`); GGUF only as an export (`mlx_lm/gguf.py:263`).
+- **Server**: "not recommended for production" (`mlx_lm/SERVER.md:8`); `/v1/chat/completions` and
+  `/v1/completions` (`mlx_lm/server.py:1244-1245`); a per-request draft model
+  (`SERVER.md:127-130`) turns batching off (`server.py:460`); an LRU prompt cache
+  (`server.py:1914`); KV bits (`SERVER.md:33-40`); 14 tool parsers (`mlx_lm/tool_parsers/`); no
+  `response_format` (grep); `mx.distributed` (`server.py:331`).
