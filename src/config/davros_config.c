@@ -71,7 +71,7 @@ static const DavrosCfgKey g_schema[] = {
       "With a GPU --device and a MoE model: PATTERN=TARGET,... (llama.cpp's -ot): GGUF tensors "
       "matching the regular expression go to CPU or the device; CPU takes whole layers' routed "
       "experts (the MoE split)", NULL, 0, 0, 0 },
-    { "placement",       DAVROS_CFG_STRING, "hardware", "How the devices share the model with a GPU --device or a device list", "auto|single|data|layers", 0, 0, 0 },
+    { "placement",       DAVROS_CFG_STRING, "hardware", "How the devices share the model with a GPU --device or a device list; with --device openvino, auto may run prompts on the CPU while that is faster, single never", "auto|single|data|layers", 0, 0, 0 },
     { "tensor-parallel", DAVROS_CFG_INT,    "hardware",
       "GPUs per tensor-parallel group with a --device list of CUDA GPUs (1 = layers only)", NULL,
       1, DV_TP_MAX, 0 },

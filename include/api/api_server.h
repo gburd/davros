@@ -230,6 +230,10 @@ typedef struct {
     /* The CPU's prompt step, w + k r seconds for k rows, probed at start
      * (row 5-47: the device's floor); r 0 when the probe failed. */
     double           prefill_cpu_w, prefill_cpu_r;
+    /* --placement auto (row 5-48): the batch core may turn the device off
+     * while the CPU's prompt step is the cheaper (BatchCoreOptions.
+     * prefill_may_off); 0 under --placement single. */
+    int              prefill_may_off;
     /* What computes the prompts' KV on the device (its backend, name and
      * driver line, hashed; never 0): GenerationParams.kv_dev of every
      * request, so device-computed KV is cached apart from the CPU's. */

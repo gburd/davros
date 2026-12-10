@@ -455,6 +455,11 @@ char *api_config_json(const ApiContext *ctx) {
         jb_raw(&jb, ","); jb_key(&jb, "floor");
         jb_int(&jb, ctx->engine.core ? batch_core_prefill_floor(ctx->engine.core)
                                      : ctx->prefill_min_rows);
+        /* --placement auto (row 5-48): whether the device may be turned
+         * off, and whether it is (its chunk costs more than the CPU's). */
+        jb_raw(&jb, ","); jb_key(&jb, "may_off"); jb_bool(&jb, ctx->prefill_may_off);
+        jb_raw(&jb, ","); jb_key(&jb, "off");
+        jb_bool(&jb, ctx->engine.core && batch_core_prefill_off(ctx->engine.core));
         /* --device-cache-mb as given; null: the module's default cap (32768 MiB for OpenVINO). */
         const long long cmb = dv_backend_device_cache_mb();
         jb_raw(&jb, ","); jb_key(&jb, "cache_mb");

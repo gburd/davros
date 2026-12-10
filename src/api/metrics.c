@@ -207,6 +207,7 @@ typedef struct {
 static const char *const L_DEVICE[] = { "device" };
 static const char *const L_DEVICE_NAME[] = { "device", "name" };
 static const char *const L_NAME[] = { "name" };
+static const char *const L_BY[] = { "by" };
 static const char *const L_DEVICE_LAYERS[] = { "device", "layers" };
 static const char *const L_CAUSE[] = { "cause" };
 
@@ -243,6 +244,10 @@ static const MirrorDef MIRRORS[MX_N] = {
         "Prompt rows the prefill device ran.", NULL, 0, 0 },
     [MX_PREFILL_DECLINED] = { "davros_prefill_device_declined_rows_total",
         "Prompt rows the CPU ran because the device had no graph ready for them.", NULL, 0, 0 },
+    [MX_PREFILL_BY] = { "davros_prefill_chunks_total",
+        "Prompt chunks on a server with a prefill device, by what ran them: the device, or the "
+        "CPU (a chunk under the floor, declined, or the device off under --placement auto).",
+        L_BY, 1, 0 },
     [MX_PART_BUSY] = { "davros_part_busy_seconds_total",
         "Seconds each part of a split model (--gpu-layers) spent in its steps: the CPU part's "
         "forward pass, the GPU part's command buffers (GPU clock).", L_DEVICE_LAYERS, 2, 1 },

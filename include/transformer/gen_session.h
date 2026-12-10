@@ -73,6 +73,12 @@ typedef struct {
      * write, 0 for none). */
     int kv_dev;
     int kv_ckpt_n;
+    /* The batch core runs this session's prompt on the CPU on a server
+     * whose prefill device is off (row 5-48; set before
+     * gen_session_start): its KV is the CPU's, keyed so
+     * (gen_session_kv_key: KvKey.dev 0) and reused as on a server
+     * without the device. */
+    int kv_cpu;
     int cache_eligible;
 
     const char *prompt_text;       /* the prompt as given (borrowed) */
@@ -169,6 +175,10 @@ void gen_session_rebind(GenSession *g, RunState *s, PrefixCache *pcache, int kv_
  * prompt before it started, else every token up to and including the one
  * it forwards next. Their count in *n. */
 const int *gen_session_known_tokens(const GenSession *g, int *n);
+
+/* The KvKey of the session's KV: gen_params_kv_key's, with the prefill
+ * device's part (KvKey.dev) 0 when the CPU computes it (kv_cpu). */
+KvKey gen_session_kv_key(const GenSession *g);
 
 /* Flushes, saves the prompt snapshot, fills stats and frees the session. */
 void gen_session_end(GenSession *g);

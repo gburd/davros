@@ -56,6 +56,15 @@
  *      core (batch_core_run with may_fence: the step stays in flight
  *      until its wait returned) and by batch_core_iterate (the core
  *      waits): text unchanged, every wait run before its chunk's end.
+ *  12. --placement auto (row 5-48, prefill_may_off): a device slower than
+ *      the CPU turns off after its first chunk; the rest of the prompts
+ *      run on the CPU, and a job admitted while it is off is the CPU's
+ *      (its prompt reused block by block, under the CPU's key). While off
+ *      the device is probed with one chunk whose rows the CPU then
+ *      computes over the device's K and V; one that got faster comes back
+ *      on and takes new jobs' chunks. --placement single
+ *      keeps a slow device on. The text is unchanged throughout;
+ *      prefill_dev_off() itself on known costs.
  */
 #include "test_harness.h"
 #include "backend/backend.h"
@@ -85,7 +94,7 @@ static ThreadPool *TP;
 /* ── The fake prefill part ───────────────────────────────────────────── */
 
 enum { FAKE_OK = 0, FAKE_DECLINE = 1, FAKE_DROP_KV = 2, FAKE_SKEW = 3, FAKE_FAIL = 4,
-       FAKE_SLOW = 5, FAKE_OFFLOAD = 6 };
+       FAKE_SLOW = 5, FAKE_OFFLOAD = 6, FAKE_FAST = 7, FAKE_DEAR = 8 };
 
 /* What FAKE_SKEW scales its K and V by: a power-of-two step, so the
  * device's rows differ from the CPU's by the same factor every run. */
@@ -101,6 +110,8 @@ struct DvPart {
     /* FAKE_OFFLOAD: begin hands the host the chunk's wait (fake_wait). */
     int              host_wait, waited, polls;
     int              ends, offloaded, early;   /* chunks ended; host waits; ends before the wait */
+    int              begins;   /* chunks begun, probes included (case 12) */
+    double           fwd_s;    /* the last chunk's forward pass on the CPU, seconds */
 };
 
 /* FAKE_OFFLOAD's wait, run by the host: "still running" on every other
@@ -114,8 +125,16 @@ static int fake_wait(void *arg, int64_t timeout_ns) {
 }
 
 static int fake_begin(DvPart *p, const DvPrefill *s) {
+    p->begins++;
     if (p->mode == FAKE_DECLINE) return 1;
     if (p->mode == FAKE_FAIL) return -1;
+    /* FAKE_FAST computes nothing and hands back zero K and V at once:
+     * right only for a probe, whose rows the CPU computes again (case 12;
+     * a probe whose rows the job kept would change the text). */
+    if (p->mode == FAKE_FAST) {
+        p->cur = *s;
+        return 0;
+    }
     const Config *cfg = &M.config;
     const int L = cfg->n_layers, ms = p->rs.max_seq_len;
     /* The past, through the host's callback, into the device's own KV. */
@@ -131,8 +150,10 @@ static int fake_begin(DvPart *p, const DvPrefill *s) {
     int *pos = (int *)malloc((size_t)s->n * sizeof(int));
     RunState **st = (RunState **)malloc((size_t)s->n * sizeof(RunState *));
     for (int r = 0; r < s->n; r++) { pos[r] = s->pos0 + r; st[r] = &p->rs; }
+    const long long f0 = xtc_clock_mono();
     TernaryError e = transformer_forward_multi_rows(NULL, s->x, pos, st, s->n, 0, NULL, cfg, &M.weights,
                                                     &p->sb, &M.moe_config, TP, NULL);
+    p->fwd_s = (double)(xtc_clock_mono() - f0) * 1e-9;
     free(pos);
     free(st);
     if (e != TN_OK) return -1;
@@ -150,6 +171,17 @@ static const float *fake_end(DvPart *p) {
     /* FAKE_SLOW: every chunk takes a fixed second more, as a large
      * fixed-shape graph does whatever its rows (case 10). */
     if (p->mode == FAKE_SLOW) (void)xtc_thrd_sleep_ns(1000LL * 1000 * 1000);
+    /* FAKE_DEAR: dearer than the CPU on any host and build, however
+     * loaded: three times the chunk's own CPU forward pass more, and 0.2 s
+     * (case 12). */
+    if (p->mode == FAKE_DEAR)
+        (void)xtc_thrd_sleep_ns((long long)(3e9 * p->fwd_s) + 200LL * 1000 * 1000);
+    if (p->mode == FAKE_FAST) {
+        memset(p->buf, 0, (size_t)p->n_kv * CHUNK * p->hd * sizeof(float));
+        for (int l = 0; l < M.config.n_layers; l++)
+            for (int v = 0; v < 2; v++) s->kv_put(s->ud, l, v, p->buf, CHUNK);
+        return p->out;
+    }
     const int L = M.config.n_layers;
     p->ends++;
     p->offloaded += p->host_wait;
@@ -222,6 +254,9 @@ static void step(BatchCore *bc) {
     int ok = f.fd < 0 && f.fn && dv_fence_wait_any(&f, -1) == 0;
     if (!ok || batch_core_next(bc, 0, &collect) != 0 || !collect) g_fence_bad++;
 }
+static int g_may_off;             /* the next core()'s prefill_may_off (case 12) */
+static unsigned long long g_kv_dev;   /* run(): each job's kv_dev, as the server sets it */
+static int g_use_cache = 1;       /* run(): each job's use_cache */
 
 static BatchCore *core(int paged, DvPart *part, PrefixCache *pc, int min_rows) {
     prefix_cache_init(pc, M.state->max_seq_len);
@@ -237,6 +272,7 @@ static BatchCore *core(int paged, DvPart *part, PrefixCache *pc, int min_rows) {
         o.prefill_max_rows = CHUNK;
         o.prefill_cpu_w = g_cpu_w;
         o.prefill_cpu_r = g_cpu_r;
+        o.prefill_may_off = g_may_off;
     }
     BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, pc, NULL, &M.moe_config, &T, TP, &o);
     TEST_ASSERT(bc != NULL, "batch core");
@@ -258,11 +294,12 @@ static void run(BatchCore *bc, int n, char prompts[][2048], char text[N][1024], 
         gp[i].sampler.temperature = 0.0f;
         memset(&st[i], 0, sizeof(st[i]));
         gp[i].stats = &st[i];
+        gp[i].kv_dev = g_kv_dev;
         atomic_store(&ab[i], 0);
         jobs[i].prompt = prompts[i];
         jobs[i].gp = &gp[i];
         jobs[i].abort = &ab[i];
-        jobs[i].use_cache = 1;
+        jobs[i].use_cache = g_use_cache;
         text[i][0] = '\0';
         batch_core_add(bc, &jobs[i]);
     }
@@ -508,6 +545,89 @@ static void test_floor(char prompts[N][2048], char base[N][1024]) {
     fake_free(p);
 }
 
+/* Case 12 (the header). */
+static void test_off(char prompts[N][2048], char base[N][1024]) {
+    /* The rule: off past the margin, back on only at or below the CPU's
+     * cost, unknown costs keep the state. */
+    TEST_ASSERT(prefill_dev_off(0.105, 0.100, 0) == 0 && prefill_dev_off(0.120, 0.100, 0) == 1,
+                "off: only past the margin");
+    TEST_ASSERT(prefill_dev_off(0.105, 0.100, 1) == 1 && prefill_dev_off(0.095, 0.100, 1) == 0,
+                "back on: only at or below the CPU's cost");
+    TEST_ASSERT(prefill_dev_off(0.0, 0.1, 1) == 1 && prefill_dev_off(0.1, 0.0, 0) == 0,
+                "off: unknown costs keep the state");
+    static PrefixCache pc;
+    static char got[N][1024];
+    /* Under auto, a device whose chunk takes a second more than the CPU's
+     * step (1 ms + 1 ms a row, as the start-up probe hands it) turns off
+     * after its first chunk; the rest of the prompts run on the CPU. The
+     * jobs carry the server's device key, which a CPU job drops. */
+    DvPart *p = fake_part(FAKE_DEAR);
+    g_cpu_w = g_cpu_r = 0.001;
+    g_may_off = 1;
+    g_kv_dev = 7;
+    BatchCore *bc = core(1, p, &pc, 16);
+    if (!bc) return;
+    run(bc, N, prompts, got, NULL, NULL);
+    printf("  auto, slow device: off %d, the device ran %lld chunks, the CPU %lld\n",
+           batch_core_prefill_off(bc), batch_core_prefill_chunks(bc, 0),
+           batch_core_prefill_chunks(bc, 1));
+    TEST_ASSERT(batch_core_prefill_off(bc), "auto: a device slower than the CPU turns off");
+    TEST_ASSERT(batch_core_prefill_chunks(bc, 0) == 1,
+                "auto: one chunk ran on it, the one that timed it");
+    TEST_ASSERT(same(base, got), "auto, off: text unchanged");
+    /* Jobs admitted while it is off are the CPU's: a prompt seen before
+     * reuses every full block, not a chunk's multiple, and the device
+     * runs no chunk of theirs. */
+    static char one[N][2048];
+    static int cached[N], np[N];
+    memcpy(one[0], prompts[1], sizeof(one[0]));
+    run(bc, 1, one, got, NULL, NULL);
+    run(bc, 1, one, got, cached, np);
+    printf("  off: prompt 1 again reused %d of %d tokens\n", cached[0], np[0]);
+    TEST_ASSERT(cached[0] == (np[0] - 1) / 16 * 16,
+                "off: a new job reuses every full block, as on the CPU");
+    TEST_ASSERT(batch_core_prefill_chunks(bc, 0) == 1,
+                "off: no chunk of a new job ran on the device");
+    /* Probes: with the cache off every job runs its full prompt chunk, so
+     * the CPU's chunks pass PREFILL_PROBE_CHUNKS and probes are due; the
+     * CPU computes a probe's rows afterwards (FAKE_FAST hands back zero K
+     * and V, and the text stays the CPU's). A device that got faster comes
+     * back on: new jobs' chunks then run on it (FAKE_OK). */
+    p->mode = FAKE_FAST;
+    g_use_cache = 0;
+    const int begins = p->begins;
+    for (int r = 0; r < 12 && batch_core_prefill_off(bc); r++) {
+        run(bc, N, prompts, got, NULL, NULL);
+        TEST_ASSERT(same(base, got), "off, probed: text unchanged");
+    }
+    printf("  probes: %d chunks begun on the device, off %d\n", p->begins - begins,
+           batch_core_prefill_off(bc));
+    TEST_ASSERT(p->begins > begins, "off: the device is probed");
+    TEST_ASSERT(!batch_core_prefill_off(bc), "a device faster than the CPU comes back");
+    TEST_ASSERT(batch_core_prefill_chunks(bc, 0) == 1, "a probe is not a device chunk");
+    p->mode = FAKE_OK;
+    run(bc, N, prompts, got, NULL, NULL);
+    TEST_ASSERT(batch_core_prefill_chunks(bc, 0) > 1,
+                "back on: new jobs' chunks run on the device");
+    TEST_ASSERT(same(base, got), "back on: text unchanged");
+    batch_core_destroy(bc);
+    prefix_cache_free(&pc);
+    /* --placement single: the same slow device keeps every chunk. */
+    p->mode = FAKE_DEAR;
+    g_may_off = 0;
+    g_use_cache = 1;
+    bc = core(1, p, &pc, 16);
+    g_cpu_w = g_cpu_r = 0;
+    g_kv_dev = 0;
+    if (!bc) return;
+    run(bc, N, prompts, got, NULL, NULL);
+    TEST_ASSERT(!batch_core_prefill_off(bc) && batch_core_prefill_chunks(bc, 0) >= N,
+                "single: a slow device is never off");
+    batch_core_destroy(bc);
+    prefix_cache_free(&pc);
+    fake_free(p);
+}
+
 int main(void) {
     tn_simd_init();
     const char *path = getenv("DAVROS_TEST_MODEL");
@@ -606,6 +726,7 @@ int main(void) {
 
     test_reuse(prompts);
     test_floor(prompts, base);
+    test_off(prompts, base);
 
     tokenizer_free(&T);
     loaded_model_free(&M);

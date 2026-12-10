@@ -140,6 +140,20 @@ what the code does.
   16 and 64 rows, then served steps) and moves it between 1 row and C, 32 until both are timed;
   `features.device.prefill.floor` shows it. On wini it settles near 32 for both SmolLM2 sizes, so
   serving there measured the same as a fixed 32; it moves where a device or CPU is slower.
+- **Off (row 5-48).** Under `--placement auto` (the default) the same two costs decide whether
+  the device takes chunks at all: once its chunk takes more than 1.1 times the CPU's step over
+  as many rows, it turns off and back on only when its chunk is no dearer than the CPU's (each
+  change moves new requests' KV to another cache key, so it does not flip on noise). While it
+  is off, a request that starts is the CPU's, as on a server without the device: its KV is keyed
+  as the CPU's and reused block by block, not by chunks; the chunks of requests already running
+  run on the CPU too (they leave the disk store and block cache, as after a declined chunk).
+  Every 32 prompt chunks the CPU runs, one goes to the device as a probe: the device runs the
+  job's next chunk but the job does not take its rows (no logits; the CPU computes them in a
+  later step, over the K and V the device wrote, which no row read), in a step laid out as when it
+  is on, so its time is the one it would serve at; a timed probe replaces the device's cost, so
+  a device that got faster comes back at once. `--placement single` never turns it off. The
+  server says so at start, logs each change, and shows `features.device.prefill.may_off` and
+  `off` in `/v1/config`; `davros_prefill_chunks_total{by="device"|"cpu"}` counts the chunks.
 - **The prefix cache.** A row's bits depend on which device ran it and on the chunk it ran in,
   so with a prefill device cached KV is reused only up to a multiple of the chunk C: a prompt's
   chunks start at 0, C, 2C, ... on every run, cold or warm. The block cache gets only blocks a

@@ -114,6 +114,12 @@ int prefill_dev_floor(double dev_s, double cpu_w, double cpu_r, int lo, int hi) 
     return k <= lo ? lo : k >= hi ? hi : (int)ceil(k);
 }
 
+int prefill_dev_off(double dev_s, double cpu_s, int off) {
+    if (!(dev_s > 0) || !(cpu_s > 0)) return off;
+    if (!off) return dev_s > PREFILL_OFF_MARGIN * cpu_s;
+    return dev_s > cpu_s;
+}
+
 double prefill_dev_cost(double est, double s, int exact) {
     if (!(s > 0)) return est;
     if (exact) return est > 0 ? 0.7 * est + 0.3 * s : s;

@@ -1084,6 +1084,11 @@ static void parts_mirror(ApiContext *ctx) {
         metrics_mirror(m, MX_PREFILL_ROWS, NULL, batch_core_prefill_rows(ctx->engine.core));
         metrics_mirror(m, MX_PREFILL_DECLINED, NULL,
                        batch_core_prefill_declined(ctx->engine.core));
+        /* Prompt chunks by what ran them (row 5-48: the device, or the CPU
+         * while it was off, under its floor or declined). */
+        const char *dv[1] = { "device" }, *cv[1] = { "cpu" };
+        metrics_mirror(m, MX_PREFILL_BY, dv, batch_core_prefill_chunks(ctx->engine.core, 0));
+        metrics_mirror(m, MX_PREFILL_BY, cv, batch_core_prefill_chunks(ctx->engine.core, 1));
     }
     if (ctx->n_parts <= 1) return;
     const int data = ctx->placement && strcmp(ctx->placement, "data") == 0;
@@ -6123,6 +6128,7 @@ static void start_parallel(ApiContext *ctx) {
             o.prefill_max_rows = ctx->prefill_max_rows;
             o.prefill_cpu_w = ctx->prefill_cpu_w;
             o.prefill_cpu_r = ctx->prefill_cpu_r;
+            o.prefill_may_off = ctx->prefill_may_off;
         }
         if (ctx->n_parts) {
             api_parts_options(ctx, want, &o, route);

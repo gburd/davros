@@ -1588,9 +1588,10 @@ static int prefill_setup(ApiContext *ctx, const DvBackendOps *ops, int index, co
                 o->device);
         return -1;
     }
-    if (o->placement && strcmp(o->placement, "auto") != 0) {
+    if (o->placement && strcmp(o->placement, "auto") != 0 && strcmp(o->placement, "single") != 0) {
         fprintf(stderr, "Error: --device %s: --placement %s is for GPU devices; the %s device runs "
-                "prompt chunks beside the CPU\n", o->device, o->placement, ops->name);
+                "prompt chunks beside the CPU (auto or single)\n", o->device, o->placement,
+                ops->name);
         return -1;
     }
     if (index == -2) return -1;   /* device_index said why */
@@ -1624,11 +1625,17 @@ static int prefill_setup(ApiContext *ctx, const DvBackendOps *ops, int index, co
     ctx->prefill_max_rows = o->rows;
     ctx->prefill_min_rows = o->rows < PREFILL_MIN_ROWS_DEFAULT ? o->rows : PREFILL_MIN_ROWS_DEFAULT;
     /* The CPU's side of the floor (row 5-47); the device's is measured on
-     * its first chunks (its graphs are not ready yet). */
+     * its first chunks (its graphs are not ready yet). Under auto the same
+     * costs may turn the device off (row 5-48). */
+    ctx->prefill_may_off = !o->placement || strcmp(o->placement, "auto") == 0;
     if (probe_prompt_line(cfg, w, mc, tp, &ctx->prefill_cpu_w, &ctx->prefill_cpu_r) == 0)
         printf("[%s] the CPU's prompt step: %.1f ms + %.2f ms a row; prompt chunks go to %s "
                "from the rows where the CPU would take longer than one of its chunks\n", ops->name,
                ctx->prefill_cpu_w * 1e3, ctx->prefill_cpu_r * 1e3, ops->device_name(d));
+    printf("[%s] --placement %s: %s\n", ops->name, ctx->prefill_may_off ? "auto" : "single",
+           ctx->prefill_may_off ? "prompts run on the CPU instead while the device's chunk takes "
+                                  "longer than the CPU's (the device is probed every few chunks)"
+                                : "the device takes every chunk it can");
     /* The KV the device computes is keyed by what computed it (KvKey.dev):
      * the module, the device and its driver, and the chunk size, which
      * decides which rows run together. FNV-1a. */

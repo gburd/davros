@@ -391,7 +391,7 @@ int gen_session_kv_place(GenSession *g, RunState *s, PrefixCache *pcache, const 
 static int kv_load(GenSession *g, RunState *s, PrefixCache *pcache, int have, int max) {
     if (g->started || g->n_prompt < 2 || !kv_disk_applies(g, s, pcache)) return have;
     max = kv_load_max(g, s, pcache, max);
-    KvFetch f = { gen_params_kv_key(g->gp), g->prompt_tokens, g->n_prompt, have, max,
+    KvFetch f = { gen_session_kv_key(g), g->prompt_tokens, g->n_prompt, have, max,
                   NULL, have, -1, NULL, NULL };
     kvstore_fetch(g->gp->kv_store, &f);
     const int m = gen_session_kv_place(g, s, pcache, f.kv, f.m, have, max, f.held);
@@ -433,7 +433,7 @@ int gen_session_start(GenSession *g, RunState *s, PrefixCache *pcache, PromptSto
     g->cache_eligible = g->pcache && g->pos_offset == 0 && !moe_is_recurrent(mc);
     if (g->pcache) {
         /* KV recorded under another adapter, salt or steering is not ours. */
-        const KvKey key = gen_params_kv_key(g->gp);
+        const KvKey key = gen_session_kv_key(g);
         if (!kv_key_equal(g->pcache->key, key)) {
             prefix_cache_reset(g->pcache);
             g->pcache->key = key;
@@ -557,6 +557,12 @@ void gen_session_rebind(GenSession *g, RunState *s, PrefixCache *pcache, int kv_
 const int *gen_session_known_tokens(const GenSession *g, int *n) {
     *n = g->started && g->step >= g->n_prompt ? g->step + 1 : g->n_prompt;
     return g->prompt_tokens;
+}
+
+KvKey gen_session_kv_key(const GenSession *g) {
+    KvKey k = gen_params_kv_key(g->gp);
+    if (g->kv_cpu) k.dev = 0;
+    return k;
 }
 
 /* StopEmitFn for a tagged session (gp->piece_tag): "T<tag>" + text to the

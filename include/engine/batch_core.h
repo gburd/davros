@@ -169,6 +169,15 @@ typedef struct {
      * not probed): the CPU's side of the device's floor until served
      * prompt steps refine it (row 5-47). */
     double              prefill_cpu_w, prefill_cpu_r;
+    /* --placement auto (row 5-48): while the device's measured chunk
+     * costs more than the CPU's step over the same rows, the device is
+     * off: new jobs run on the CPU as on a server without it (their KV
+     * keyed as the CPU's, reused block by block), and the chunks of jobs
+     * already started run on the CPU too. One chunk every
+     * PREFILL_PROBE_STEPS CPU prompt steps goes to the device again, so a
+     * device that got faster comes back. 0 (--placement single): never
+     * off. */
+    int                 prefill_may_off;
     /* --kv-disk-dir with device parts (ROADMAP 3.15): the store a job's
      * disk checkpoints go to, read out of and written into the parts with
      * their kv_read / kv_write (DV_ABI_KV_IO). The core uses it only when
@@ -258,6 +267,12 @@ long long batch_core_prefill_declined(const BatchCore *bc);
  * chunk has to run there, measured once the device and the CPU each ran a
  * prompt step; opt.prefill_min_rows before. 0 without a device. */
 int batch_core_prefill_floor(const BatchCore *bc);
+/* Whether the prefill device is off now (opt.prefill_may_off, row 5-48);
+ * 0 without a device. */
+int batch_core_prefill_off(const BatchCore *bc);
+/* Prompt chunks since the core was made: those the prefill device ran,
+ * and the CPU's (one for each job whose prompt rows a CPU step ran). */
+long long batch_core_prefill_chunks(const BatchCore *bc, int cpu);
 /* --kv-disk-dir with device parts: the pieces of checkpoint reads run
  * between steps while jobs were active (a read is split so no step waits
  * long for it). */

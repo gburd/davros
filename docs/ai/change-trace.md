@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: the planner turns the prefill device off under --placement auto (wip/w9-npu, row 5-48)
+
+- What: with `--device openvino` and `--placement auto` (the default; BatchCoreOptions.
+  prefill_may_off), pf_floor_note() turns the device off when its measured chunk takes over 1.1x
+  the CPU's step over as many rows (prefill_dev_off(); back on at 1.0x). Off, a new job is the
+  CPU's (GenSession.kv_cpu: gen_session_kv_key() gives KvKey.dev 0, dev_chunk()/dev_align() take
+  the job and reuse block by block); running jobs' chunks run on the CPU as after a declined
+  chunk. Every PREFILL_PROBE_CHUNKS (32) CPU prompt chunks one chunk runs on the device as a probe
+  (bc->pf_probe: no logits, and the job does not take its rows; the CPU computes them later) in
+  a step laid out as when it is on; a
+  timed probe replaces the device's cost. `--placement single` is now accepted with openvino and
+  never turns it off. /v1/config features.device.prefill.may_off/off, /metrics
+  davros_prefill_chunks_total{by}, a start line and a log line on each change.
+- Why: the lead's answer for 5-48: `--device openvino` keeps meaning the NPU prefills, and auto
+  may decline it where it loses to the CPU, saying so; a probe keeps a device that got faster.
+- Verified: arnold gcc+clang test_prefill_dev (case 12), plants: see the commit.
+
 ### 2026-12-10: CUDA MoE layers keep a row's bits whatever else is in its step (wip/w9-cudainv, row 5-181)
 
 - What: record_moe runs the router on cu_gemv_wide (one launch, a block row per input row, the
@@ -252,7 +269,6 @@
   miss there skips one kill and decides nothing. The engine DST has no other registry lookup.
 - Tests: the plant (`whereis()` on `xtc_reg_get`) fails all three seeds' S2; the fix passes them,
   the store DST's 50 seeds, and a 1000-seed buggify-on sweep (0 failing).
-
 ### 2026-12-10: the prefill device's floor from measured costs (wip/w9-npu, row 5-47)
 
 - What: the batch core times the prefill device's chunks (prefill_dev_cost(); a chunk collected

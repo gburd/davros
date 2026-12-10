@@ -70,6 +70,19 @@ int prefill_dev_end(PrefillDevRun *run, const Config *cfg, const TransformerWeig
  * is not known (dev_s or cpu_r not above 0): keep the floor there is. */
 int prefill_dev_floor(double dev_s, double cpu_w, double cpu_r, int lo, int hi);
 
+/* Whether the prefill device is off (row 5-48), from its chunk's time
+ * dev_s and the CPU's step over as many rows cpu_s, off its state now: it
+ * turns off when dev_s is over PREFILL_OFF_MARGIN times cpu_s and back on
+ * once dev_s is at most cpu_s (each change moves new requests' KV to
+ * another cache key, so it should not flip on noise). A cost not known
+ * (not above 0) keeps off as it is. */
+#define PREFILL_OFF_MARGIN 1.1
+int prefill_dev_off(double dev_s, double cpu_s, int off);
+/* While off, one prompt chunk in this many the CPU runs goes to the device
+ * as a probe (the batch core, row 5-48): at most one device chunk's time
+ * in that many CPU chunks. */
+#define PREFILL_PROBE_CHUNKS 32
+
 /* The device's chunk time after one more chunk took s seconds (row 5-47):
  * an average (0.7 est + 0.3 s). A chunk collected after the device had
  * finished (exact 0: the CPU's rows beside it ran longer) gives only an

@@ -181,6 +181,10 @@ void print_usage(const char *prog_name) {
     printf("                      (each device holds the whole model and serves its own\n");
     printf("                      requests), layers (the split as a pipeline: two groups\n");
     printf("                      of requests, one per device with a --device list).\n");
+    printf("                      With --device openvino: auto (default) runs prompts on\n");
+    printf("                      the CPU instead while the device's chunk takes longer\n");
+    printf("                      than the CPU's, probing the device every 32 CPU chunks;\n");
+    printf("                      single gives the device every chunk it can take.\n");
     printf("                      An encoder model under auto runs on the CPU when its\n");
     printf("                      largest pass does not fit the GPU, the CPU is faster, or\n");
     printf("                      the GPU fails the probe's pass.\n");

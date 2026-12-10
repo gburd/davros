@@ -30,6 +30,7 @@ typedef enum {
     MX_PREFILL_CHUNKS,
     MX_PREFILL_ROWS,
     MX_PREFILL_DECLINED,
+    MX_PREFILL_BY,            /* {by} */
     MX_PART_BUSY,             /* {device,layers} seconds */
     MX_PLACEMENT_REQUESTS,    /* {device} */
     MX_KV_DISK_LOADS,
