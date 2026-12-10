@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: the CPU part's kv_read and kv_write in backend.h's order (wip/w9-npu, fix before 5-19)
+
+- What: cpu_backend.c's kv_read/kv_write laid a position out as every layer's K, then every
+  layer's V; backend.h's DvKvIo (and Vulkan, CUDA, kvio_run) is per layer, K then V. They now
+  follow the documented order. parts_kv_key() adds "|kvio2" for a CPU part, so a --kv-disk-dir
+  checkpoint a CPU part wrote in the old order (master from 67ba597f3, never released) is never
+  matched; a CPU-only server (no parts) checkpoints its RunState through kv_disk.c, not kv_read,
+  and keeps its key.
+- Why: one backend's read and write agreed with each other, so test_kv_io (a round trip within
+  one backend) passed; KV moved between a host RunState and a CPU part (kvio_run, row 5-19's
+  prefill device beside a part) came out scrambled.
+- Tests: test_backend_split test_kv_io_layout (the host's KV packed in the documented order,
+  written into a CPU part and decoded there; fails on the old order).
+
 ### 2026-12-10: the agent-shaped benchmark (wip/w9-agent, row 1-22)
 
 - What: `tools/bench_serve.py --prompt-set agent` and `tools/agent_sessions.py`: seeded multi-turn

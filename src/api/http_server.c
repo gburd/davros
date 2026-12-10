@@ -5328,15 +5328,20 @@ static const char *kv_disk_parts(const ApiContext *ctx) {
 }
 
 /* What computes the parts' KV, as a KvKey.dev (prefill_kv_key's FNV-1a):
- * each part's module, device, driver, first layer and KV type. */
-static unsigned long long parts_kv_key(const ApiContext *ctx) {
+ * each part's module, device, driver, first layer and KV type. A CPU part
+ * adds "kvio2": its kv_read and kv_write moved to backend.h's DvKvIo
+ * order (per layer, K then V) after a week of master that wrote all K
+ * rows, then all V rows. Its checkpoints from then carry the old key and
+ * are never matched, so none is read in the wrong order. */
+unsigned long long api_parts_kv_key(const ApiContext *ctx) {
     unsigned long long h = 0xcbf29ce484222325ULL;
     for (int i = 0; i < ctx->n_parts; i++) {
         const DvBackendOps *ops = ctx->part_ops[i];
         char drv[256] = "", id[640];
         dv_device_driver(ops, ctx->part_dev[i], drv, sizeof(drv));
-        snprintf(id, sizeof(id), "%s|%s|%s|%d|%s;", ops->name, ops->device_name(ctx->part_dev[i]),
-                 drv, ctx->part_l0[i], ctx->part_kv[i] ? ctx->part_kv[i] : "?");
+        snprintf(id, sizeof(id), "%s|%s|%s|%d|%s%s;", ops->name, ops->device_name(ctx->part_dev[i]),
+                 drv, ctx->part_l0[i], ctx->part_kv[i] ? ctx->part_kv[i] : "?",
+                 strcmp(ops->name, "cpu") == 0 ? "|kvio2" : "");
         for (const char *c = id; *c; c++) h = (h ^ (unsigned char)*c) * 0x100000001b3ULL;
     }
     return h ? h : 1;
@@ -5381,7 +5386,7 @@ static void kv_store_setup(ApiContext *ctx) {
          * KvKey (kvstore_key), not one fixed at setup. */
         kv_disk_model(&m, ctx->cfg, sc->kv_disk_weights_id, 0);
         if (ctx->n_parts) {
-            ctx->parts_kv_key = parts_kv_key(ctx);
+            ctx->parts_kv_key = api_parts_kv_key(ctx);
             kv_disk_model_kv_type(&m, parts_kv_type(ctx));
         }
     } else if (sc->kv_disk_dir && *sc->kv_disk_dir) {

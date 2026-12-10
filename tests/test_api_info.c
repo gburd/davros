@@ -6,6 +6,10 @@
 #include "api/api_info.h"
 #include "api/watermark_endpoint.h"
 #include "api/server_config.h"
+#include "api/api_server.h"
+#include "backend/backend.h"
+
+#include <stdio.h>
 
 static void make_ctx(ApiContext *ctx, Config *cfg) {
     memset(ctx, 0, sizeof(*ctx));
@@ -15,6 +19,49 @@ static void make_ctx(ApiContext *ctx, Config *cfg) {
     cfg->n_layers = 4;
     ctx->cfg = cfg;
     server_config_init(&ctx->server_config);
+}
+
+/* The FNV-1a parts_kv_key hashed on master before the CPU part's kv_read
+ * order changed: the old KvKey.dev of a CPU part's checkpoint. */
+static unsigned long long old_parts_key(const ApiContext *ctx) {
+    unsigned long long h = 0xcbf29ce484222325ULL;
+    for (int i = 0; i < ctx->n_parts; i++) {
+        char drv[256] = "", id[640];
+        dv_device_driver(ctx->part_ops[i], ctx->part_dev[i], drv, sizeof(drv));
+        snprintf(id, sizeof(id), "%s|%s|%s|%d|%s;", ctx->part_ops[i]->name,
+                 ctx->part_ops[i]->device_name(ctx->part_dev[i]), drv, ctx->part_l0[i], ctx->part_kv[i]);
+        for (const char *c = id; *c; c++) h = (h ^ (unsigned char)*c) * 0x100000001b3ULL;
+    }
+    return h ? h : 1;
+}
+
+static const char *fake_name(const DvDevice *d) { (void)d; return "Fake GPU"; }
+
+/* A CPU part's KvKey.dev changed with its kv_read order (2026-12-10), so a
+ * --kv-disk-dir checkpoint it wrote before is never matched; a GPU part's,
+ * whose order did not change, keeps its key and its checkpoints. */
+static void test_parts_kv_key(void) {
+    ApiContext ctx; Config cfg;
+    make_ctx(&ctx, &cfg);
+    const DvBackendOps *cpu = dv_backend_cpu();
+    static DvBackendOps gpu;
+    gpu.size = sizeof(gpu);
+    gpu.abi = DV_BACKEND_ABI;
+    gpu.name = "vulkan";
+    gpu.device_name = fake_name;
+    char err[128];
+    DvDevice *d = cpu->open(0, err, sizeof(err));
+    ctx.n_parts = 2;
+    ctx.part_ops[0] = cpu; ctx.part_dev[0] = d; ctx.part_l0[0] = 0; ctx.part_kv[0] = "f32";
+    ctx.part_ops[1] = &gpu; ctx.part_dev[1] = NULL; ctx.part_l0[1] = 2; ctx.part_kv[1] = "f16";
+    TEST_ASSERT(d && api_parts_kv_key(&ctx) != old_parts_key(&ctx),
+                "a CPU part's KV key is not the one its old-order checkpoints carry");
+    ctx.n_parts = 1;
+    ctx.part_ops[0] = &gpu; ctx.part_dev[0] = NULL; ctx.part_kv[0] = "f16";
+    TEST_ASSERT(api_parts_kv_key(&ctx) == old_parts_key(&ctx),
+                "a GPU part keeps its KV key (its checkpoints still load)");
+    if (d) cpu->close(d);
+    server_config_free(&ctx.server_config);
 }
 
 static void test_models_reports_metadata(void) {
@@ -191,5 +238,6 @@ int main(void) {
     RUN_TEST(test_watermark_endpoint_errors);
     RUN_TEST(test_config_chat_template);
     RUN_TEST(test_config_mcts);
+    RUN_TEST(test_parts_kv_key);
     TEST_SUMMARY();
 }

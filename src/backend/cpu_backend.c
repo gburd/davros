@@ -260,15 +260,15 @@ static int cpu_kv_read(DvPart *p, int slot, int p0, int p1, void *dst) {
     if (cpu_kv_range(p, slot, p0, p1, &io) != 0) return -1;
     const RunState *s = &p->slots[slot];
     const int nh = io.n_kv_heads, hd = io.head_dim, nl = io.l1 - io.l0;
-    const size_t half = (size_t)nl * nh * hd, row = (size_t)hd * sizeof(float);
+    const size_t lay = (size_t)nh * hd, row = (size_t)hd * sizeof(float);
     float *out = (float *)dst;
     for (int pos = p0; pos < p1; pos++)
         for (int l = 0; l < nl; l++)
             for (int h = 0; h < nh; h++) {
                 const size_t r = kv_row(s, l, h, pos, nh) * (size_t)hd;
-                float *k = out + (size_t)(pos - p0) * 2 * half + ((size_t)l * nh + h) * hd;
+                float *k = out + ((size_t)(pos - p0) * nl + l) * 2 * lay + (size_t)h * hd;
                 memcpy(k, s->key_cache + r, row);
-                memcpy(k + half, s->value_cache + r, row);
+                memcpy(k + lay, s->value_cache + r, row);
             }
     return 0;
 }
@@ -278,15 +278,15 @@ static int cpu_kv_write(DvPart *p, int slot, int p0, int p1, const void *src) {
     if (cpu_kv_range(p, slot, p0, p1, &io) != 0) return -1;
     RunState *s = &p->slots[slot];
     const int nh = io.n_kv_heads, hd = io.head_dim, nl = io.l1 - io.l0;
-    const size_t half = (size_t)nl * nh * hd, row = (size_t)hd * sizeof(float);
+    const size_t lay = (size_t)nh * hd, row = (size_t)hd * sizeof(float);
     const float *in = (const float *)src;
     for (int pos = p0; pos < p1; pos++)
         for (int l = 0; l < nl; l++)
             for (int h = 0; h < nh; h++) {
                 const size_t r = kv_row(s, l, h, pos, nh) * (size_t)hd;
-                const float *k = in + (size_t)(pos - p0) * 2 * half + ((size_t)l * nh + h) * hd;
+                const float *k = in + ((size_t)(pos - p0) * nl + l) * 2 * lay + (size_t)h * hd;
                 memcpy(s->key_cache + r, k, row);
-                memcpy(s->value_cache + r, k + half, row);
+                memcpy(s->value_cache + r, k + lay, row);
             }
     return 0;
 }

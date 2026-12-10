@@ -61,6 +61,7 @@
 #include "threading/thread_pool.h"
 #include "transformer/dense_matmul_dispatch.h"
 #include "transformer/ffn.h"
+#include "transformer/forward.h"
 #include "transformer/moe_stream.h"
 
 #include <math.h>
@@ -742,6 +743,61 @@ static void test_kv_io(const DvBackendOps *ops, int k, double tol, const char *w
     placement_free(&b);
 }
 
+/* The CPU part's kv_read and kv_write against backend.h's DvKvIo order,
+ * not just against each other (test_kv_io moves bytes between parts of
+ * one backend, so a layout both ops share passes it): a prompt run by the
+ * CPU's own forward pass on a host RunState, its KV packed here in the
+ * documented order (per position, per layer, K then V, each [heads][hd]),
+ * written into a CPU part's slot and read back; the step after it on the
+ * part must give the host's logits, and the read must give the packed
+ * bytes. This is how the batch core moves KV between a host RunState and
+ * any part (kvio_run, the prefill device beside parts). */
+static void test_kv_io_layout(void) {
+    const DvBackendOps *cpu = dv_backend_cpu();
+    Placement a = { 0 };
+    const int n = M.config.n_layers, P = 6;
+    RunState rs;
+    memset(&rs, 0, sizeof(rs));
+    if (place(&a, cpu, 0, n) != 0 || run_state_alloc(&rs, &M.config, SEQ) != TN_OK) {
+        TEST_ASSERT(0, "kv_io layout: a CPU part and a host RunState");
+        placement_free(&a);
+        return;
+    }
+    static const int tk[6] = { 1, 504, 3458, 314, 260, 3575 };
+    for (int p = 0; p < P; p++) (void)transformer_forward(tk[p], p, &M.config, &M.weights, &rs, NULL, TP);
+    DvKvIo io;
+    int ok = cpu->kv_io_info(a.part[0], &io) == 0 && io.type == DV_KV_F32;
+    const int nh = io.n_kv_heads, hd = io.head_dim;
+    float *doc = ok ? (float *)malloc((size_t)P * io.bytes_per_pos) : NULL;
+    float *back = doc ? (float *)malloc((size_t)P * io.bytes_per_pos) : NULL;
+    ok = back != NULL;
+    for (int p = 0; ok && p < P; p++)
+        for (int l = 0; l < n; l++)
+            for (int kv = 0; kv < 2; kv++)
+                for (int h = 0; h < nh; h++)
+                    memcpy(doc + (((size_t)p * n + l) * 2 + kv) * nh * hd + (size_t)h * hd,
+                           (kv ? rs.value_cache : rs.key_cache) + kv_row(&rs, l, h, p, nh) * hd,
+                           (size_t)hd * sizeof(float));
+    ok = ok && cpu->kv_write(a.part[0], 1, 0, P, doc) == 0 && cpu->kv_read(a.part[0], 1, 0, P, back) == 0;
+    TEST_ASSERT(ok && memcmp(doc, back, (size_t)P * io.bytes_per_pos) == 0,
+                "kv_io layout: the CPU part reads back the documented order it was written");
+    int tok = 9690, pa = P, sl = 1;
+    DvStep st = { 1, &tok, NULL, &pa, &sl, NULL };
+    float *want = ok ? transformer_forward(tok, P, &M.config, &M.weights, &rs, NULL, TP) : NULL;
+    float *host = want ? (float *)malloc((size_t)M.config.vocab_size * sizeof(float)) : NULL;
+    if (host) memcpy(host, want, (size_t)M.config.vocab_size * sizeof(float));
+    float *got = host ? run(&a, &st) : NULL;
+    const double d = got ? rel_l2(got, host, M.config.vocab_size) : 1.0;
+    printf("  kv_io layout (CPU part, documented order): next step relative L2 %.3g\n", d);
+    TEST_ASSERT(got && d < 1e-3, "kv_io layout: the host's KV in the documented order decodes "
+                                 "as on the host");
+    free(host);
+    free(doc);
+    free(back);
+    run_state_free(&rs);
+    placement_free(&a);
+}
+
 /* dv_kv_to_f32 / dv_kv_from_f32: F32 exact, F16 and Q8 within their
  * rounding, and a Q8 count that is not a multiple of 32 refused. */
 static void test_kv_convert(void) {
@@ -868,6 +924,7 @@ int main(void) {
         test_cpu_split(k);
         test_kv_bytes(dv_backend_cpu(), 0, k, "--kv-type");
         test_kv_io(dv_backend_cpu(), k, 0.0, "CPU");
+        test_kv_io_layout();
         test_kv_convert();
         char err[512] = "";
         const DvBackendOps *vk = dv_backend_load("vulkan", err, sizeof(err));

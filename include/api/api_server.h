@@ -317,6 +317,12 @@ void api_context_init(ApiContext *ctx,
  * Returns TN_OK on success or an error code. */
 TernaryError api_server_start(int port, ApiContext *ctx);
 
+/* What computes ctx's --device parts' KV, as KvKey.dev: each part's
+ * module, device, driver, first layer and KV type, FNV-1a; a CPU part's
+ * also names its kv_read order ("kvio2", 2026-12-10), so its checkpoints
+ * from before are never matched. Never 0. */
+unsigned long long api_parts_kv_key(const ApiContext *ctx);
+
 /* 1 when path is one of the POST routes a `davros batch` line may name
  * (the only routes, besides /health, its server answers). */
 int api_batch_route(const char *path);
