@@ -49,7 +49,8 @@ void reason_split_init(ReasonSplit *rs, int open);
 void reason_split_init_tags(ReasonSplit *rs, int open, const char *open_tag,
                             const char *close_tag);
 /* The tags a chat template's model thinks between, when they are not
- * <think> and </think>: Gemma 4's <|channel>thought ... <channel|>.
+ * <think> and </think>: Gemma 4's <|channel>thought ... <channel|>, and
+ * Command-R7B's <|START_THINKING|> ... <|END_THINKING|>.
  * Returns 1 and sets both, or 0. */
 int reason_split_template_tags(const char *chat_template, const char **open_tag,
                                const char **close_tag);

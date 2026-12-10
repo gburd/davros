@@ -130,6 +130,11 @@ void reason_split_init(ReasonSplit *rs, int open) {
 }
 
 int reason_split_template_tags(const char *tmpl, const char **open_tag, const char **close_tag) {
+    if (tmpl && strstr(tmpl, "<|START_THINKING|>")) {
+        *open_tag = "<|START_THINKING|>";
+        *close_tag = "<|END_THINKING|>";
+        return 1;
+    }
     if (!tmpl || !strstr(tmpl, "<|channel>thought")) return 0;
     *open_tag = "<|channel>thought";
     *close_tag = "<channel|>";

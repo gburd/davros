@@ -45,10 +45,20 @@ static const char *const GLM_KEY_END = "</arg_key>";
 static const char *const GLM_VALUE = "<arg_value>";
 static const char *const GLM_VALUE_END = "</arg_value>";
 
+/* Command-R: "Action:" then a ```json fence around a JSON list; Command-R7B and
+ * Cohere2: the list between <|START_ACTION|> and <|END_ACTION|>. */
+static const char *const CR_ACTION = "Action:";
+static const char *const CR_FENCE = "```json";
+static const char *const C7_ACTION = "<|START_ACTION|>";
+static const char *const C7_ACTION_END = "<|END_ACTION|>";
+
 ToolFormat tool_format_detect(const char *tmpl, const Tokenizer *tok) {
     if (tmpl && strstr(tmpl, "<|channel|>") && strstr(tmpl, "<|message|>")) return TOOL_FMT_HARMONY;
     if (tmpl && strstr(tmpl, DS_CALLS)) return TOOL_FMT_DEEPSEEK;
     if (tmpl && strstr(tmpl, KIMI_SECTION)) return TOOL_FMT_KIMI;
+    /* Both name "parameters": , so they go before Llama 3; R7B's also says Action:. */
+    if (tmpl && strstr(tmpl, C7_ACTION)) return TOOL_FMT_COMMAND_R7B;
+    if (tmpl && strstr(tmpl, CR_ACTION) && strstr(tmpl, "tool_name")) return TOOL_FMT_COMMAND_R;
     /* GLM names <tool_call> too, so it goes before Hermes. */
     if (tmpl && strstr(tmpl, "<tool_call>") && strstr(tmpl, "<arg_key>")) return TOOL_FMT_GLM;
     if (tmpl && strstr(tmpl, "<|tool_call>")) return TOOL_FMT_GEMMA4;
@@ -86,6 +96,8 @@ const char *tool_format_name(ToolFormat f) {
     case TOOL_FMT_DEEPSEEK:     return "deepseek";
     case TOOL_FMT_KIMI:         return "kimi";
     case TOOL_FMT_GLM:          return "glm";
+    case TOOL_FMT_COMMAND_R:    return "command-r";
+    case TOOL_FMT_COMMAND_R7B:  return "command-r7b";
     case TOOL_FMT_HERMES:
     default:                    return "hermes";
     }
@@ -654,6 +666,18 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
             }
             jb_raw(&body, " \"</tool_call>\"");
             break;
+        case TOOL_FMT_COMMAND_R:
+        case TOOL_FMT_COMMAND_R7B:
+            /* R7B's own index first, as its template writes it (cohere2moe.cpp:110-121). */
+            jb_raw(&body, f == TOOL_FMT_COMMAND_R7B
+                              ? "\"{\" space (\"\\\"tool_call_id\\\"\" space \":\" space \"\\\"\" [0-9]+ "
+                                "\"\\\"\" space \",\" space)? "
+                              : "\"{\" space ");
+            jb_raw(&body, "\"\\\"tool_name\\\"\" space \":\" space "); jb_raw(&body, nlit);
+            jb_raw(&body, " space \",\" space \"\\\"parameters\\\"\" space \":\" space ");
+            jb_raw(&body, args);
+            jb_raw(&body, " space \"}\"");
+            break;
         case TOOL_FMT_MISTRAL:
         case TOOL_FMT_HERMES:
         default:
@@ -743,6 +767,22 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
             goto done;
         }
         break;
+    case TOOL_FMT_COMMAND_R:
+    case TOOL_FMT_COMMAND_R7B:
+        /* One JSON list, in the fence or the action markers its template
+         * writes (llama.cpp's cohere2moe.cpp: array_wrapped). */
+        root = f == TOOL_FMT_COMMAND_R7B
+            ? (parallel ? "c7-calls" : "c7-call")
+            : (parallel ? "\"Action:\\n```json\\n\" cr-list \"\\n```\""
+                        : "\"Action:\\n```json\\n\" cr-one \"\\n```\"");
+        if (schema_gbnf_rule(sg, "cr-list", "\"[\" space tool-call (\",\" space tool-call)* space \"]\"") ||
+            schema_gbnf_rule(sg, "cr-one", "\"[\" space tool-call space \"]\"") ||
+            schema_gbnf_rule(sg, "c7-calls", "\"<|START_ACTION|>\" cr-list \"<|END_ACTION|>\"") ||
+            schema_gbnf_rule(sg, "c7-call", "\"<|START_ACTION|>\" cr-one \"<|END_ACTION|>\"")) {
+            set_err(err, err_size, "%s", schema_gbnf_error(sg));
+            goto done;
+        }
+        break;
     case TOOL_FMT_HARMONY:
         /* Analysis or preamble messages may come first; the call's message
          * is the reply's last, as <|call|> ends the reply (gpt-oss.cpp:136-139),
@@ -775,6 +815,8 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
     if (think) {
         const char *block = f == TOOL_FMT_GEMMA4
             ? "\"<|channel>thought\" ([^<] | \"<\" [^c])* \"<channel|>\""
+            : f == TOOL_FMT_COMMAND_R7B
+            ? "\"<|START_THINKING|>\" ([^<] | \"<\" [^|])* \"<|END_THINKING|>\""
             : "\"<think>\" ([^<] | \"<\" [^/])* \"</think>\" space";
         if (schema_gbnf_rule(sg, "think", block) != 0) {
             set_err(err, err_size, "%s", schema_gbnf_error(sg));
@@ -1644,6 +1686,123 @@ static int kimi_try(ToolStream *ts, int final) {
     return section_try(ts, final, KIMI_SECTION, &f);
 }
 
+/* 1 when the offered tools have one called name (none offered: no). */
+static int ts_offers(const ToolStream *ts, const char *name) {
+    for (int i = 0; ts->tools && ts->tools->type == JV_ARR && i < ts->tools->n; i++)
+        if (json_value_is_str(json_value_get(json_value_get(&ts->tools->v[i], "function"), "name"),
+                              name))
+            return 1;
+    return 0;
+}
+
+/* Command-R and Command-R7B: v, a JSON list of {"tool_name": N,
+ * "parameters": {...}} objects (R7B's also have a "tool_call_id", its index,
+ * which is not kept: R7B's template writes the index back itself, so a
+ * fresh id per call serves). Command-R's template offers a
+ * `directly-answer` pseudo-tool for "no tool needed"; a call to it is dropped
+ * unless the client offered a tool of that name, and a list of nothing else
+ * is not a call (the reply stays as written: the model chose to answer, and
+ * that answer is not in this reply). Returns 1 with the calls added, 0
+ * (none added) when v is not such a list. */
+static int cohere_list(ToolStream *ts, const JsonValue *v) {
+    int ok = v && v->type == JV_ARR && v->n > 0, real = 0;
+    for (int i = 0; ok && i < v->n; i++) {
+        const JsonValue *n = json_value_get(&v->v[i], "tool_name");
+        const JsonValue *a = json_value_get(&v->v[i], "parameters");
+        ok = n && n->type == JV_STR && n->len > 0 && (!a || a->type == JV_OBJ);
+        real += ok && (!json_value_is_str(n, "directly-answer") || ts_offers(ts, "directly-answer"));
+    }
+    for (int i = 0; ok && real && i < v->n; i++) {
+        const JsonValue *n = json_value_get(&v->v[i], "tool_name");
+        if (json_value_is_str(n, "directly-answer") && !ts_offers(ts, "directly-answer")) continue;
+        ok = add_call(ts, n->s, n->len, json_value_get(&v->v[i], "parameters"), NULL);
+    }
+    return ok && real;
+}
+
+/* Command-R: buf starts at "Action:". A ```json fence must follow (after
+ * whitespace); anything else makes the marker content at once. The list is
+ * read once a closing ``` follows it, or at the reply's end; a ``` inside a
+ * string of the list leaves it incomplete, so it waits for the next one. */
+static int command_r_try(ToolStream *ts, int final) {
+    const char *p = ts->buf + strlen(CR_ACTION), *e = ts->buf + ts->len;
+    skip_ws(&p, e);
+    size_t rest = (size_t)(e - p), fl = strlen(CR_FENCE);
+    if (rest < fl && memcmp(p, CR_FENCE, rest) == 0 && !final) return 0;
+    if (rest < fl || memcmp(p, CR_FENCE, fl) != 0) {
+        put_content(ts, ts->buf, strlen(CR_ACTION));
+        buf_drop(ts, strlen(CR_ACTION));
+        ts->mode = TS_TEXT;
+        return 1;
+    }
+    const char *body = p + fl, *end = NULL;
+    if (!final && !find_in(body, e, "```")) return 0;
+    JsonValue *v = json_value_parse(body, (size_t)(e - body), &end, NULL, 0);
+    if (!v && !final) return 0;
+    int closed = v && eat(&end, e, "```");
+    if (v && !closed && !final && (size_t)(e - end) < 3 && memcmp(end, "```", (size_t)(e - end)) == 0) {
+        json_value_free(v);
+        return 0;
+    }
+    size_t used = closed ? (size_t)(end - ts->buf) : ts->len;
+    if (!closed || !cohere_list(ts, v)) put_content(ts, ts->buf, used);
+    json_value_free(v);
+    buf_drop(ts, used);
+    ts->mode = TS_TEXT;
+    return 1;
+}
+
+/* Command-R7B: buf starts at <|START_ACTION|>; the list runs to <|END_ACTION|>. */
+static int command_r7b_try(ToolStream *ts, int final) {
+    const char *end = strstr(ts->buf, C7_ACTION_END);
+    if (!end && !final) return 0;
+    size_t used = end ? (size_t)(end - ts->buf) + strlen(C7_ACTION_END) : ts->len;
+    const char *s = ts->buf + strlen(C7_ACTION);
+    JsonValue *v = end ? json_value_parse(s, (size_t)(end - s), NULL, NULL, 0) : NULL;
+    if (!v || !cohere_list(ts, v)) put_content(ts, ts->buf, used);
+    json_value_free(v);
+    buf_drop(ts, used);
+    ts->mode = TS_TEXT;
+    return 1;
+}
+
+/* Command-R7B's text: its answer comes wrapped in <|START_RESPONSE|> ...
+ * <|END_RESPONSE|> (Cohere2MoE: <|START_TEXT|> ... <|END_TEXT|>), which are
+ * dropped (llama.cpp's cohere2moe.cpp keeps only the body, with
+ * reasoning_format none too); <|START_ACTION|> starts a call unless calls
+ * are off. Content goes out up to the first marker, or up to a tail that
+ * may begin one. */
+static void scan_command_r7b(ToolStream *ts) {
+    static const char *const wrap[] = { "<|START_RESPONSE|>", "<|END_RESPONSE|>",
+                                        "<|START_TEXT|>", "<|END_TEXT|>" };
+    const size_t n_wrap = sizeof(wrap) / sizeof(wrap[0]);
+    size_t from = 0;
+    while (from < ts->len) {
+        const char *b = ts->buf, *e = b + ts->len, *p = memchr(b + from, '<', ts->len - from);
+        if (!p) break;
+        const char *q = p;
+        if (!ts->calls_off && eat(&q, e, C7_ACTION)) {
+            put_content(ts, b, (size_t)(p - b));
+            buf_drop(ts, (size_t)(p - b));
+            ts->mode = TS_CALL;
+            return;
+        }
+        size_t k = 0;
+        while (k < n_wrap && !eat(&q, e, wrap[k])) k++;
+        if (k == n_wrap) { from = (size_t)(p - b) + 1; continue; }
+        put_content(ts, b, (size_t)(p - b));
+        buf_drop(ts, (size_t)(q - b));
+        from = 0;
+    }
+    size_t hold = ts->calls_off ? 0 : partial_tail(ts->buf, ts->len, C7_ACTION);
+    for (size_t k = 0; k < n_wrap; k++) {
+        size_t h = partial_tail(ts->buf, ts->len, wrap[k]);
+        if (h > hold) hold = h;
+    }
+    put_content(ts, ts->buf, ts->len - hold);
+    buf_drop(ts, ts->len - hold);
+}
+
 /* Every format but Llama 3 and harmony: content until a marker. */
 static void scan_text(ToolStream *ts, const char *marker) {
     const char *m = strstr(ts->buf, marker);
@@ -1703,12 +1862,14 @@ static void step(ToolStream *ts, int final) {
         }
         if (ts->mode == TS_TEXT) {
             if (ts->fmt == TOOL_FMT_LLAMA3) scan_llama3(ts);
+            else if (ts->fmt == TOOL_FMT_COMMAND_R7B) scan_command_r7b(ts);
             else scan_text(ts, ts->fmt == TOOL_FMT_HERMES || ts->fmt == TOOL_FMT_QWEN_XML ||
                                        ts->fmt == TOOL_FMT_GLM
                                    ? HERMES_OPEN
                                : ts->fmt == TOOL_FMT_GEMMA4 ? G4_OPEN
                                : ts->fmt == TOOL_FMT_DEEPSEEK ? DS_CALLS
-                               : ts->fmt == TOOL_FMT_KIMI ? KIMI_SECTION : MS_TAG);
+                               : ts->fmt == TOOL_FMT_KIMI ? KIMI_SECTION
+                               : ts->fmt == TOOL_FMT_COMMAND_R ? CR_ACTION : MS_TAG);
             if (ts->mode == TS_TEXT) {
                 if (final) { put_content(ts, ts->buf, ts->len); buf_drop(ts, ts->len); }
                 return;
@@ -1726,6 +1887,8 @@ static void step(ToolStream *ts, int final) {
                  : ts->fmt == TOOL_FMT_GLM ? glm_try(ts, final)
                  : ts->fmt == TOOL_FMT_DEEPSEEK ? deepseek_try(ts, final)
                  : ts->fmt == TOOL_FMT_KIMI ? kimi_try(ts, final)
+                 : ts->fmt == TOOL_FMT_COMMAND_R ? command_r_try(ts, final)
+                 : ts->fmt == TOOL_FMT_COMMAND_R7B ? command_r7b_try(ts, final)
                  : ts->fmt == TOOL_FMT_GEMMA4 ? gemma4_try(ts, final)
                  : ts->fmt == TOOL_FMT_LLAMA3 ? llama3_try(ts, final) : mistral_try(ts, final);
         if (!took || ts->len == 0) return;

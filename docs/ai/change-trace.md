@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: Command-R and Command-R7B tool calls (row 3-91 item 5, wip/w9-tools4)
+
+- What: TOOL_FMT_COMMAND_R (`Action:` then a ```` ```json ```` list of `tool_name` and
+  `parameters`; the `directly-answer` pseudo-tool dropped unless offered) and TOOL_FMT_COMMAND_R7B
+  (`<|START_ACTION|>` list `<|END_ACTION|>`, with its `tool_call_id`). R7B's stream runs for every
+  chat reply, as harmony's does, and drops `<|START_RESPONSE|>` / `<|END_RESPONSE|>` (Cohere2:
+  `<|START_TEXT|>` / `<|END_TEXT|>`); its `<|START_THINKING|>` block goes through the ReasonSplit
+  (reason_split_template_tags). `required` / named grammars in each form; R7B turns are not replayed
+  (its template wraps a content in the response markers).
+- Why: the owner requires tool calls from every family davros runs (command-r, cohere2 archs).
+- Where: api/tool_calls.c, api/reasoning_split.c, api/http_server.c; tests test_tool_calls,
+  test_tool_replay (both templates round-trip), test_reasoning.
+
 ### 2026-12-10: a GPU and openvino in one --device list refused, with the measurement (wip/w9-npu, row 5-19)
 
 - What: args.c's --device parse refuses a list naming a GPU (vulkan, cuda, hip) and openvino

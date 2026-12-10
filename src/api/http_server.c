@@ -1831,7 +1831,8 @@ static int chat_job_tool_grammar(ChatJob *cj, char *err, size_t err_size) {
         return 0;
     const char *only = req->tool_choice == TOOL_CHOICE_NAMED ? req->tool_choice_name : NULL;
     const char *tmpl = cj->job.gp.chat_template ? cj->job.gp.chat_template : cj->mv.tok->chat_template;
-    int think = tmpl && (strstr(tmpl, "<think>") || strstr(tmpl, "<|channel>thought"));
+    int think = tmpl && (strstr(tmpl, "<think>") || strstr(tmpl, "<|channel>thought") ||
+                         strstr(tmpl, "<|START_THINKING|>"));
     char *text = tool_grammar((ToolFormat)cj->tool_fmt, cj->tools_json, only,
                               req->parallel_tool_calls && !only, think, err, err_size);
     if (!text) return -1;
@@ -2642,9 +2643,10 @@ static void chat_out_choice_done(ChatOut *o, int idx) {
          * template writes the role:tool results inside the model turn, found
          * through that turn's tool_calls, which a replayed turn has not.
          * Nor harmony's: its template refuses channel text in a content and
-         * finds a tool result's function from the turn's tool_calls. */
+         * finds a tool result's function from the turn's tool_calls. Nor
+         * Command-R7B's: its template wraps a content in <|START_RESPONSE|>. */
         if (ch->ts->n_calls > 0 && !ch->raw_over && ch->raw.buf && ch->ts->fmt != TOOL_FMT_GEMMA4 &&
-            ch->ts->fmt != TOOL_FMT_HARMONY)
+            ch->ts->fmt != TOOL_FMT_HARMONY && ch->ts->fmt != TOOL_FMT_COMMAND_R7B)
             tool_replay_put(o->c->owner, ch->raw.buf, ch->tcontent.buf ? ch->tcontent.buf : "", ch->ts->calls,
                             ch->ts->n_calls);
     }
@@ -3447,9 +3449,12 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     o->think_open = think_open;
     /* Harmony (GPT-OSS) writes every reply in channels, tools or not: its
      * stream splits them (analysis to reasoning, final to content), so it
-     * runs for every chat reply and takes the ReasonSplit's place. */
-    int harmony = !completions && tool_format_detect(tmpl, NULL) == TOOL_FMT_HARMONY;
-    int tool_fmt = harmony ? TOOL_FMT_HARMONY : cj->tool_fmt;
+     * runs for every chat reply and takes the ReasonSplit's place.
+     * Command-R7B wraps every answer in <|START_RESPONSE|> markers, which its
+     * stream drops; its thinking block goes through the ReasonSplit first. */
+    ToolFormat own = completions ? (ToolFormat)0 : tool_format_detect(tmpl, NULL);
+    int harmony = own == TOOL_FMT_HARMONY;
+    int tool_fmt = harmony || own == TOOL_FMT_COMMAND_R7B ? (int)own : cj->tool_fmt;
     for (int i = 0; i < o->n; i++) {
         o->ch[i].lp.stride = 1 + cj->job.gp.top_logprobs;
         if (!completions && !harmony && rfmt == REASONING_FORMAT_DEEPSEEK) {

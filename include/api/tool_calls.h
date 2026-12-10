@@ -45,6 +45,15 @@
  *   TOOL_FMT_GLM           GLM-4.5/4.6/4.7: <tool_call>N[\n]<arg_key>K</arg_key>[\n]
  *                          <arg_value>V</arg_value>...</tool_call>, V typed by the
  *                          schema as TOOL_FMT_QWEN_XML's (SGLang's glm4_moe_detector.py)
+ *   TOOL_FMT_COMMAND_R     Command-R / Command-R+ (and aya-23's tool_use template):
+ *                          Action:\n```json\n[{"tool_name": N, "parameters": {...}}, ...]
+ *                          ```; a `directly-answer` call (the template's "no tool
+ *                          needed") is dropped unless that tool is offered
+ *   TOOL_FMT_COMMAND_R7B   Command-R7B / Cohere2: <|START_ACTION|>[{"tool_call_id": I,
+ *                          "tool_name": N, "parameters": {...}}, ...]<|END_ACTION|>;
+ *                          answers in <|START_RESPONSE|>...<|END_RESPONSE|> (Cohere2MoE:
+ *                          <|START_TEXT|>...<|END_TEXT|>), wrappers the stream drops
+ *                          (llama.cpp's common/parsers/cohere2moe.cpp)
  *
  * A template that names none of these markers gets TOOL_FMT_HERMES when its
  * vocabulary has the <tool_call> token, likewise for <|python_tag|> and
@@ -75,7 +84,9 @@ typedef enum {
     TOOL_FMT_HARMONY,
     TOOL_FMT_DEEPSEEK,
     TOOL_FMT_KIMI,
-    TOOL_FMT_GLM
+    TOOL_FMT_GLM,
+    TOOL_FMT_COMMAND_R,
+    TOOL_FMT_COMMAND_R7B
 } ToolFormat;
 
 ToolFormat tool_format_detect(const char *chat_template, const Tokenizer *tok);
@@ -137,7 +148,7 @@ typedef struct {
     /* TOOL_FMT_HARMONY with keep_reasoning: analysis messages go here
      * instead of into content (reasoning_format deepseek). */
     int        keep_reasoning;
-    int        calls_off;      /* TOOL_FMT_HARMONY with no tools offered: calls stay content */
+    int        calls_off;      /* _HARMONY, _COMMAND_R7B with no tools offered: calls are content */
     int        hm_body;        /* in a message's body: its side (tool_calls.c), or 0 */
     char      *reason;
     size_t     rlen, rcap;

@@ -165,6 +165,15 @@ static void test_template_round_trip(void) {
         { "tests/assets/chat_templates/GLM-4.7-Flash.jinja", TOOL_FMT_GLM,
           "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value>"
           "<arg_key>days</arg_key><arg_value>3</arg_value></tool_call>" },
+        { "tests/assets/chat_templates/CohereForAI-c4ai-command-r-plus-tool_use.jinja",
+          TOOL_FMT_COMMAND_R,
+          "Action:\n```json\n[\n    {\n        \"tool_name\": \"get_weather\",\n        "
+          "\"parameters\": {\n            \"city\": \"Paris\",\n            \"days\": 3\n        }\n"
+          "    }\n]```" },
+        { "tests/assets/chat_templates/CohereForAI-c4ai-command-r7b-12-2024-tool_use.jinja",
+          TOOL_FMT_COMMAND_R7B,
+          "<|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": \"get_weather\", "
+          "\"parameters\": {\"city\": \"Paris\", \"days\": 3}}\n]<|END_ACTION|>" },
     };
     for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
         char *tmpl = slurp(c[i].tmpl);

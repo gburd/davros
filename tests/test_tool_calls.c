@@ -380,6 +380,59 @@ static void test_glm(void) {
     check_all_steps(TOOL_FMT_GLM, NOVAL, NOVAL, NULL, 0, "glm: a key without its value is content");
 }
 
+/* Command-R+ (Action: and a ```json fence, as its template writes a call
+ * back, :164-180) and Command-R7B (<|START_ACTION|>, with its tool_call_id). */
+static void test_command_r(void) {
+    check_all_steps(TOOL_FMT_COMMAND_R,
+                    "I will look that up.\nAction:\n```json\n[\n    {\n        \"tool_name\": "
+                    "\"get_weather\",\n        \"parameters\": {\"location\": \"Paris\"}\n    },\n"
+                    "    {\n        \"tool_name\": \"get_time\",\n        \"parameters\": "
+                    "{\"tz\": \"CET\"}\n    }\n]```",
+                    "I will look that up.\n", W2, 2, "command-r: content, then two calls");
+    check_all_steps(TOOL_FMT_COMMAND_R,
+                    "Action:\n```json\n[{\"tool_name\": \"get_weather\", \"parameters\": "
+                    "{\"location\": \"Paris\", \"unit\": \"celsius\"}}, {\"tool_name\": "
+                    "\"directly-answer\", \"parameters\": {}}]\n```",
+                    "", W1, 1, "command-r: the directly-answer pseudo-tool is dropped");
+    static const char *DIRECT =
+        "Action:\n```json\n[{\"tool_name\": \"directly-answer\", \"parameters\": {}}]\n```";
+    check_all_steps(TOOL_FMT_COMMAND_R, DIRECT, DIRECT, NULL, 0,
+                    "command-r: only directly-answer is not a call");
+    static const Want WS[] = { { "get_weather", "{\"location\":\"a ``` b\"}" } };
+    check_all_steps(TOOL_FMT_COMMAND_R,
+                    "Action:\n```json\n[{\"tool_name\": \"get_weather\", \"parameters\": "
+                    "{\"location\": \"a ``` b\"}}]\n```",
+                    "", WS, 1, "command-r: a fence inside a string");
+    check_all_steps(TOOL_FMT_COMMAND_R, "Action: none needed, it is sunny.",
+                    "Action: none needed, it is sunny.", NULL, 0,
+                    "command-r: Action: without the fence is content");
+    static const char *BAD = "Action:\n```json\n[{\"name\": \"get_weather\"}]\n```";
+    check_all_steps(TOOL_FMT_COMMAND_R, BAD, BAD, NULL, 0, "command-r: no tool_name is content");
+    check_all_steps(TOOL_FMT_COMMAND_R7B,
+                    "<|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": \"get_weather\", "
+                    "\"parameters\": {\"location\": \"Paris\"}},\n    {\"tool_call_id\": \"1\", "
+                    "\"tool_name\": \"get_time\", \"parameters\": {\"tz\": \"CET\"}}\n]<|END_ACTION|>",
+                    "", W2, 2, "command-r7b: two calls");
+    check_all_steps(TOOL_FMT_COMMAND_R7B,
+                    "<|START_RESPONSE|>It is sunny, 21 <|C|>.<|END_RESPONSE|>",
+                    "It is sunny, 21 <|C|>.", NULL, 0, "command-r7b: the answer's markers go");
+    check_all_steps(TOOL_FMT_COMMAND_R7B, "<|START_TEXT|>Sunny.<|END_TEXT|>", "Sunny.", NULL, 0,
+                    "command-r7b: Cohere2MoE's answer markers go");
+    static const char *CUT = "<|START_ACTION|>[{\"tool_call_id\": \"0\", \"tool_name\": \"get";
+    check_all_steps(TOOL_FMT_COMMAND_R7B, CUT, CUT, NULL, 0, "command-r7b: a cut-off call is content");
+    ToolStream ts;
+    tool_stream_init(&ts, TOOL_FMT_COMMAND_R7B, 7);
+    ts.calls_off = 1;
+    static const char *OFF = "<|START_ACTION|>[{\"tool_name\": \"f\", \"parameters\": {}}]<|END_ACTION|>";
+    tool_stream_feed(&ts, OFF, strlen(OFF));
+    tool_stream_finish(&ts);
+    char *c = tool_stream_take_content(&ts);
+    TEST_ASSERT(ts.n_calls == 0 && c && strcmp(c, OFF) == 0,
+                "command-r7b: no tools offered, a call is content");
+    free(c);
+    tool_stream_free(&ts);
+}
+
 static void test_ids_and_json(void) {
     ToolStream ts;
     tool_stream_init(&ts, TOOL_FMT_HERMES, 99);
@@ -557,6 +610,13 @@ static void test_grammars(void) {
         { TOOL_FMT_GLM, "<tool_call>get_weather\n<arg_key>location</arg_key>\n<arg_value>Paris"
           "</arg_value>\n</tool_call>", "<tool_call>get_time<arg_key>tz</arg_key><arg_value>CET"
           "</arg_value></tool_call>" },
+        { TOOL_FMT_COMMAND_R, "Action:\n```json\n[{\"tool_name\": \"get_weather\", \"parameters\": "
+          "{\"location\": \"Paris\"}}]\n```", "Action:\n```json\n[\n    {\"tool_name\": \"get_time\","
+          " \"parameters\": {\"tz\": \"CET\"}}\n]\n```" },
+        { TOOL_FMT_COMMAND_R7B, "<|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": "
+          "\"get_weather\", \"parameters\": {\"location\": \"Paris\"}}\n]<|END_ACTION|>",
+          "<|START_ACTION|>[{\"tool_name\": \"get_time\", \"parameters\": {\"tz\": \"CET\"}}]"
+          "<|END_ACTION|>" },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         char *any = tool_grammar(cases[i].f, TOOLS, NULL, 0, 0, err, sizeof(err));
@@ -583,6 +643,14 @@ static void test_grammars(void) {
                                        "<tool_call|><|tool_call>call:get_time{tz:<|\"|>CET<|\"|>}"
                                        "<tool_call|>") == 1,
                 "gemma4: reasoning block and parallel calls");
+    free(par);
+    par = tool_grammar(TOOL_FMT_COMMAND_R7B, TOOLS, NULL, 1, 1, err, sizeof(err));
+    TEST_ASSERT(par && grammar_matches(par, "<|START_THINKING|>Weather, then time.<|END_THINKING|>"
+                                       "<|START_ACTION|>[{\"tool_call_id\": \"0\", \"tool_name\": "
+                                       "\"get_weather\", \"parameters\": {\"location\": \"Paris\"}}, "
+                                       "{\"tool_call_id\": \"1\", \"tool_name\": \"get_time\", "
+                                       "\"parameters\": {\"tz\": \"CET\"}}]<|END_ACTION|>") == 1,
+                "command-r7b: its thinking block and parallel calls");
     free(par);
     test_qwen_xml_grammar();
     /* Harmony: analysis first, the recipient in either header; the call
@@ -655,6 +723,11 @@ static void test_detect(void) {
         { "tests/assets/chat_templates/Kimi-K2-Thinking.jinja", TOOL_FMT_KIMI },
         { "tests/assets/chat_templates/GLM-4.6.jinja", TOOL_FMT_GLM },
         { "tests/assets/chat_templates/GLM-4.7-Flash.jinja", TOOL_FMT_GLM },
+        { "tests/assets/chat_templates/CohereForAI-c4ai-command-r-plus-tool_use.jinja",
+          TOOL_FMT_COMMAND_R },
+        { "tests/assets/chat_templates/CohereForAI-c4ai-command-r7b-12-2024-tool_use.jinja",
+          TOOL_FMT_COMMAND_R7B },
+        { "tests/assets/chat_templates/Cohere2MoE.jinja", TOOL_FMT_COMMAND_R7B },
     };
     for (size_t i = 0; i < sizeof(fam) / sizeof(fam[0]); i++) {
         FILE *f = fopen(fam[i].file, "rb");
@@ -677,6 +750,7 @@ int main(void) {
     RUN_TEST(test_deepseek);
     RUN_TEST(test_kimi);
     RUN_TEST(test_glm);
+    RUN_TEST(test_command_r);
     RUN_TEST(test_ids_and_json);
     RUN_TEST(test_normalize);
     RUN_TEST(test_grammars);

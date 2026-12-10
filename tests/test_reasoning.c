@@ -260,6 +260,12 @@ static void test_reason_split_gemma4(void) {
   const char *ot = NULL, *ct = NULL;
   TEST_ASSERT(!reason_split_template_tags("{{ '<think>' }}", &ot, &ct) && !ot,
               "a <think> template keeps the default tags");
+  /* Command-R7B: the template opens the block itself only with thinking
+   * off (an empty one), so the reply starts with it. */
+  static const char *const r7b = "{%- if not enable_thinking -%}<|START_THINKING|><|END_THINKING|>";
+  for (size_t step = 0; step <= 3; step++)
+    check_split_tags(r7b, "<|START_THINKING|>I will check.<|END_THINKING|><|START_ACTION|>[]",
+                     0, step, "I will check.", "<|START_ACTION|>[]");
 }
 
 static void test_reason_split(void) {

@@ -23,6 +23,8 @@ E2E_BASE). Checks, for the model the server runs:
            required, named, streamed) with its analysis as reasoning; the
            follow-up turn with the call's reasoning sent back; and
            reasoning_format none keeping the analysis channel in content.
+  cohere   Command-R's tool_use template (Action: and a ```json list): auto,
+           the follow-up turn, required, named and streamed calls.
 
 Prints one "[PASS]"/"[FAIL]" line per check and exits 1 on any failure.
 """
@@ -449,6 +451,66 @@ def harmony_checks():
           repr((deltas, finish)))
 
 
+def cohere_checks():
+    """Command-R's tool_use template: its instructions ask for an Action every turn,
+    so tool_choice none is not checked; the tool has no enum (aya-23-8B writes
+    unit "metric") and is the one aya-23-8B Q4_K_M calls at temperature 0 (without
+    the city's description it answers through directly-answer)."""
+    city = {"type": "function", "function": {
+        "name": "get_current_weather", "description": "Get the current weather in a city",
+        "parameters": {"type": "object",
+                       "properties": {"city": {"type": "string", "description": "The city"}},
+                       "required": ["city"]}}}
+    ask = [{"role": "user", "content": "What is the weather like in Paris right now?"}]
+    r = client.chat.completions.create(model="m", messages=ask, tools=[city], max_tokens=150,
+                                       temperature=0, seed=SEED)
+    m = r.choices[0].message
+    calls = m.tool_calls or []
+    ok, why = valid_call(calls[0], city) if calls else (False, repr(m))
+    check(ok and r.choices[0].finish_reason == "tool_calls" and "Action:" not in (m.content or ""),
+          "auto: a valid call, no Action: markup in content", why or repr(m))
+    if calls:
+        follow = ask + [
+            {"role": "assistant", "content": None,
+             "tool_calls": [{"id": calls[0].id, "type": "function",
+                             "function": {"name": calls[0].function.name,
+                                          "arguments": calls[0].function.arguments}}]},
+            {"role": "tool", "tool_call_id": calls[0].id,
+             "content": json.dumps({"temperature": 21, "sky": "sunny"})}]
+        r2 = client.chat.completions.create(model="m", messages=follow, tools=[city],
+                                            max_tokens=150, temperature=0, seed=SEED)
+        m2 = r2.choices[0].message
+        if m2.tool_calls:
+            ok2, why2 = valid_call(m2.tool_calls[0], city)
+        else:
+            ok2, why2 = "21" in (m2.content or ""), ""
+        check(ok2, "follow-up: the result renders; another valid call or a text answer naming 21",
+              why2 or repr(m2))
+    r = client.chat.completions.create(model="m", messages=ask, tools=[city, TIME],
+                                       tool_choice="required", max_tokens=150, temperature=0,
+                                       seed=SEED)
+    calls = r.choices[0].message.tool_calls or []
+    check(len(calls) >= 1 and calls[0].function.name in ("get_current_weather", "get_time"),
+          "required: a call", repr(r.choices[0].message))
+    r = client.chat.completions.create(
+        model="m", tools=[city, TIME], max_tokens=150, temperature=0, seed=SEED,
+        messages=[{"role": "user", "content": "Hello there!"}],
+        tool_choice={"type": "function", "function": {"name": "get_time"}})
+    calls = r.choices[0].message.tool_calls or []
+    ok, why = valid_call(calls[0], TIME) if calls else (False, repr(r.choices[0].message))
+    check(len(calls) == 1 and ok, "named get_time on an unrelated prompt: exactly that call", why)
+    deltas, finish = [], None
+    for chunk in client.chat.completions.create(model="m", messages=ask, tools=[city],
+                                                max_tokens=150, temperature=0, seed=SEED,
+                                                stream=True):
+        if chunk.choices:
+            deltas.extend(chunk.choices[0].delta.tool_calls or [])
+            finish = chunk.choices[0].finish_reason or finish
+    check(len(deltas) == 1 and deltas[0].function.name == "get_current_weather" and
+          finish == "tool_calls", "streamed: one delta.tool_calls entry, finish tool_calls",
+          repr((deltas, finish)))
+
+
 def main():
     what = sys.argv[1:] or ["schema", "tools"]
     if "schema" in what:
@@ -463,6 +525,9 @@ def main():
     if "harmony" in what:
         print("=== harmony ===")
         harmony_checks()
+    if "cohere" in what:
+        print("=== cohere ===")
+        cohere_checks()
     print(f"\n=== {n_pass} passed, {n_fail} failed ===")
     sys.exit(1 if n_fail else 0)
 
