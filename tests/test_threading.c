@@ -25,6 +25,14 @@ static void test_cpu_probe_returns_positive(void) {
     TEST_ASSERT(n <= 1024, "thread count is reasonable (<=1024)");
 }
 
+static void test_x86_avx2_threads(void) {
+    TEST_ASSERT(tn_threads_for_x86_avx2(8, 8) == 8, "no SMT (a 258V's 4 P + 4 LP-E): every core");
+    TEST_ASSERT(tn_threads_for_x86_avx2(16, 8) == 8, "2-way SMT: one thread per core");
+    TEST_ASSERT(tn_threads_for_x86_avx2(20, 14) == 10, "SMT on some cores: half the CPUs");
+    TEST_ASSERT(tn_threads_for_x86_avx2(1, 1) == 1, "one CPU: one thread");
+    TEST_ASSERT(tn_threads_for_x86_avx2(2, 1) == 1, "one SMT core: one thread");
+}
+
 /* ---- Thread Pool Basic ---- */
 
 /* Simple task: each thread writes its thread_id into a shared array */
@@ -545,6 +553,7 @@ int main(void) {
     tn_simd_init();
 
     RUN_TEST(test_cpu_probe_returns_positive);
+    RUN_TEST(test_x86_avx2_threads);
     RUN_TEST(test_threadpool_create_destroy);
 #if !defined(_WIN32)
     RUN_TEST(test_threadpool_refused_dispatch_aborts);

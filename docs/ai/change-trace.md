@@ -4,6 +4,34 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: one thread per core by default on x86 without SMT (wip/w9-prefill-444, row 4-44)
+
+- What: tn_threads_for_x86_avx2(logical, physical) (threading/cpu_probe.c): every logical CPU
+  when it equals the physical cores (tn_cpu_physical_cores, from xtc_topology), else half.
+  tn_get_optimal_thread_count() uses it on x86 without AVX-512 (Linux, BSDs) and on Windows x86,
+  which before fell to the generic half-of-logical branch. Calibration and --threads still win
+  (src/cli/main.c), and quantize and requant take the same default.
+- Why: row 4-44 asked why wini's (Core Ultra 7 258V) prompt speed varies 13% run to run and
+  50-165 tok/s unpinned. Found: the package clock (tok/s against the mean P-core clock, corr
+  0.97-1.00 by placement; one run held 2.03 GHz at 12 W RAPL for its whole length while
+  Performance Limit Flags read 0): a platform power clamp, outside davros. Also found: the
+  default was 4 threads on this 8-core no-SMT chip, leaving the LP-E cores idle.
+- Measured: wini unpinned, 4 vs 8 threads (the parent build; the change only picks the count),
+  paired bootstrap 95%: clang-cl Q4_K_M prompt 1.295 [1.223, 1.378] 6/6; decode (10 rounds)
+  Q4_K_M 1.282 [1.202, 1.361] 10/10, Q8_0 1.148 [1.065, 1.210] 9/10; cl Q8_0 decode 1.163
+  [1.045, 1.281] 9/10, Q4_K_M 1.128 [0.987, 1.280] 7/10; cl prompt 1.115 [0.989, 1.228] 4/6
+  (/scratch/davros/w9-prefill/var/wtab.sum, wtab2.log). c6a.2xlarge with --cpu-options
+  CoreCount=4,ThreadsPerCore=1 (a hypervisor-presented non-SMT guest, Zen 3, not bare metal),
+  2 vs 4 threads after an A/A (0.997-1.005), 6/6 every cell: prompt 1.965 (Q4_K_M) and 1.979
+  (Q8_0), decode 1.344 and 1.407 (/scratch/davros/w9-prefill/ec2v/ab-c444.txt). There master's
+  heuristic said 2 and the first-run calibration sweep picked 4.
+- Caveat: the CLI's first run on new hardware sweeps 1..N threads and caches its pick, which wins
+  over this default; so the change reaches users without a cache (a sanitizer build, a server
+  started from another directory on Windows, where the cache sits in the cwd), quantize/requant,
+  and the hardware report. Not changed: the AVX-512 branch, ARM.
+- Affected: src/threading/cpu_probe.c, include/threading/cpu_probe.h, tests/test_threading.c,
+  CHANGELOG.md.
+
 ### 2026-12-10: API_MAX_PARTS tied to the batch core's copy (wip/w9-xtc28, row 3-101)
 
 - What: `API_MAX_PARTS_CORE` moves from batch_core.c to batch_core.h, and api_server.h fails the

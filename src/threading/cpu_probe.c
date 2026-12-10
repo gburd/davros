@@ -17,6 +17,11 @@
 #include <windows.h>
 #endif
 
+int tn_threads_for_x86_avx2(int logical, int physical) {
+    int threads = physical == logical ? logical : logical / 2;
+    return threads < 1 ? 1 : threads;
+}
+
 int tn_get_optimal_thread_count(void) {
     int logical = 1;
 
@@ -85,12 +90,7 @@ int tn_get_optimal_thread_count(void) {
     if (optimal < 1) optimal = 1;
     return optimal;
     }
-    {
-        /* x86 without AVX-512: half of logical cores (see the #else note). */
-        int threads = logical / 2;
-        if (threads < 1) threads = 1;
-        return threads;
-    }
+    return tn_threads_for_x86_avx2(logical, tn_cpu_physical_cores());
 
 #elif TN_HAS_NEON
     /*
@@ -100,11 +100,14 @@ int tn_get_optimal_thread_count(void) {
      */
     return logical;
 
+#elif TN_ARCH_X86
+    /* Windows x86 (AVX-512 or not) takes the rule above. */
+    return tn_threads_for_x86_avx2(logical, tn_cpu_physical_cores());
+
 #else
     /*
-     * Generic x86 without AVX-512 (AVX2 or scalar), or unknown architecture.
-     * Half of logical cores is a safe heuristic for HT systems; on AMD Zen
-     * (SMT without throttle cliff) this is conservative but never wrong.
+     * Unknown architecture: half of logical cores is a safe heuristic for
+     * SMT systems.
      */
     int threads = logical / 2;
     if (threads < 1) threads = 1;
