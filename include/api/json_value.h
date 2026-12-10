@@ -53,4 +53,8 @@ int json_value_is_str(const JsonValue *v, const char *s);
  * unescaped), heap; NULL out of memory. */
 char *json_value_dump(const JsonValue *v);
 
+/* The same with Python json.dumps' default separators (", " and ": "), the
+ * form a model card's prompt shows tools in. */
+char *json_value_dump_spaced(const JsonValue *v);
+
 #endif /* TN_JSON_VALUE_H */

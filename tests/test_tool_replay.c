@@ -238,19 +238,18 @@ static void test_bounded(void) {
     tool_replay_clear();
 }
 
-/* Granite 3.3's template writes an assistant message's content only, never
- * its tool_calls: the call reaches the next prompt only as the replayed
- * text, which that template renders as written. */
-static void test_granite_replay(void) {
+/* Granite 3.3's and Phi-4-mini's templates write an assistant message's
+ * content only, never its tool_calls: the call reaches the next prompt only
+ * as the replayed text, which the template renders as written. */
+static void check_content_only_replay(ToolFormat f, const char *raw, const char *tmpl_path,
+                                      const char *turn, const char *label) {
     tool_replay_clear();
-    static const char *GR = "<|tool_call|>[{\"name\": \"get_weather\", \"arguments\": "
-                            "{\"city\": \"Paris\"}}]";
     ToolStream ts;
-    tool_stream_init(&ts, TOOL_FMT_GRANITE, 3);
-    tool_stream_feed(&ts, GR, strlen(GR));
+    tool_stream_init(&ts, f, 3);
+    tool_stream_feed(&ts, raw, strlen(raw));
     tool_stream_finish(&ts);
-    TEST_ASSERT(ts.n_calls == 1, "granite: the call parses");
-    tool_replay_put("", GR, "", ts.calls, ts.n_calls);
+    TEST_ASSERT(ts.n_calls == 1, label);
+    tool_replay_put("", raw, "", ts.calls, ts.n_calls);
     char msgs[1024];
     snprintf(msgs, sizeof(msgs),
              "[{\"role\":\"user\",\"content\":\"weather?\"},{\"role\":\"assistant\","
@@ -260,20 +259,59 @@ static void test_granite_replay(void) {
              ts.n_calls ? ts.calls[0].id : "", ts.n_calls ? ts.calls[0].arguments : "{}");
     int n = 0;
     char *replayed = tool_replay_apply(msgs, "", &n);
-    char *tmpl = slurp("tests/assets/chat_templates/ibm-granite-granite-3.3-2B-Instruct.jinja");
+    char *tmpl = slurp(tmpl_path);
     ChatTemplateInput in;
     memset(&in, 0, sizeof(in));
     in.messages_json = replayed;
     in.add_generation_prompt = 1;
     char err[256];
     char *out = replayed && tmpl ? chat_template_render(tmpl, &in, err, sizeof(err)) : NULL;
-    TEST_ASSERT(n == 1 && out && strstr(out, "<|start_of_role|>assistant<|end_of_role|>") &&
-                strstr(out, GR), "granite: the replayed call renders as sampled");
+    TEST_ASSERT(n == 1 && out && strstr(out, turn) && strstr(out, raw), label);
     free(out);
     free(tmpl);
     free(replayed);
     tool_stream_free(&ts);
     tool_replay_clear();
+}
+
+static void test_content_only_replay(void) {
+    check_content_only_replay(TOOL_FMT_GRANITE,
+                              "<|tool_call|>[{\"name\": \"get_weather\", \"arguments\": "
+                              "{\"city\": \"Paris\"}}]",
+                              "tests/assets/chat_templates/ibm-granite-granite-3.3-2B-Instruct.jinja",
+                              "<|start_of_role|>assistant<|end_of_role|>",
+                              "granite: the replayed call renders as sampled");
+    check_content_only_replay(TOOL_FMT_PHI4,
+                              "<|tool_call|>[{\"name\": \"get_weather\", \"arguments\": "
+                              "{\"city\": \"Paris\"}}]<|/tool_call|>",
+                              "tests/assets/tool_templates/Phi-4-mini-instruct.jinja",
+                              "<|assistant|><|tool_call|>", "phi4: the replayed call renders as sampled");
+}
+
+/* Phi-4-mini's template shows the tools only from the system message's
+ * "tools" text: tool_messages_json() puts them there, and the prompt holds
+ * them in its card's form. */
+static void test_phi4_system_tools(void) {
+    static const char *TOOLS = "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\","
+                               "\"parameters\":{\"type\":\"object\"}}}]";
+    char err[256];
+    char *msgs = tool_messages_json("[{\"role\":\"user\",\"content\":\"weather?\"}]", "Be brief.",
+                                    TOOLS, err, sizeof(err));
+    char *tmpl = slurp("tests/assets/tool_templates/Phi-4-mini-instruct.jinja");
+    ChatTemplateInput in;
+    memset(&in, 0, sizeof(in));
+    in.messages_json = msgs;
+    in.tools_json = TOOLS;
+    in.add_generation_prompt = 1;
+    char *out = msgs && tmpl ? chat_template_render(tmpl, &in, err, sizeof(err)) : NULL;
+    TEST_ASSERT(out && strcmp(out, "<|system|>Be brief.<|tool|>[{\"name\": \"get_weather\", "
+                                   "\"parameters\": {\"type\": \"object\"}}]<|/tool|><|end|>"
+                                   "<|user|>weather?<|end|><|assistant|>") == 0,
+                "phi4: the tools render in the system turn");
+    if (out && !strstr(out, "<|tool|>")) printf("    got %s\n", out);
+    free(out);
+    free(tmpl);
+    free(msgs);
 }
 
 int main(void) {
@@ -282,6 +320,7 @@ int main(void) {
     RUN_TEST(test_reasoning_not_kept);
     RUN_TEST(test_bounded);
     RUN_TEST(test_template_round_trip);
-    RUN_TEST(test_granite_replay);
+    RUN_TEST(test_content_only_replay);
+    RUN_TEST(test_phi4_system_tools);
     TEST_SUMMARY();
 }

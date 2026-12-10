@@ -89,8 +89,10 @@ static int build_prompt(GenSession *g, const char *prompt) {
     g->chat_stops = tokenizer_chat_stops_new(tok, (chat_tmpl && !gp->raw_prompt) ? chat_tmpl : NULL);
     /* With tools offered, the families' call markers are answer text: Llama
      * 3.2's template never writes <|python_tag|>, yet its model opens a
-     * call with it (2026-11-16). */
-    static const char *const tool_markers[] = { "<|python_tag|>", "[TOOL_CALLS]", "<tool_call>" };
+     * call with it (2026-11-16), and Phi-4-mini's never writes its
+     * <|tool_call|> ... <|/tool_call|> (CONTROL tokens in its GGUF). */
+    static const char *const tool_markers[] = { "<|python_tag|>", "[TOOL_CALLS]", "<tool_call>",
+                                                "<|tool_call|>", "<|/tool_call|>" };
     for (size_t k = 0; gp->tools_json && g->chat_stops && k < sizeof(tool_markers) / sizeof(tool_markers[0]); k++) {
         int id = tokenizer_find_id(tok, tool_markers[k]);
         if (id >= 0 && id < tok->vocab_size) g->chat_stops[id] = 0;

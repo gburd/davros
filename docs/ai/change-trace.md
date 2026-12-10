@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: Phi-4-mini tool calls (row 3-91 item 10, wip/w9-tools4)
+
+- What: TOOL_FMT_PHI4 (`<|tool_call|>[{"name", "arguments"}...]<|/tool_call|>`, the format
+  Phi-4-mini-instruct writes), detected by its template's `<|tool|>` and `<|/tool|>`. That template
+  reads the tools only from the system message (`message['tools']`, a JSON string), so
+  tool_messages_json() takes the tools for it and puts them on the first system message, adding an
+  empty one when there is none, in the card's json.dumps spacing (json_value_dump_spaced()).
+  `<|tool_call|>` and `<|/tool_call|>` are CONTROL tokens the template never writes: with tools
+  offered they no longer end a chat turn (gen_session's tool markers).
+- Why: the owner requires tool calls from every family davros runs (phi3 arch, Phi-4-mini).
+- Where: api/tool_calls.c, api/json_value.c, api/http_server.c, transformer/gen_session.c; tests
+  test_tool_calls, test_tool_replay; e2e_tools on Phi-4-mini-instruct Q4_K_M.
+
 ### 2026-12-10: DeepSeek V3.2 and V4 DSML tool calls (row 3-103, wip/w9-tools4)
 
 - What: TOOL_FMT_DSML (`<｜DSML｜function_calls>`) and TOOL_FMT_DSML4 (`<｜DSML｜tool_calls>`, and

@@ -74,6 +74,10 @@
  *                          </｜DSML｜parameter>...</｜DSML｜invoke> (string="false": V is JSON),
  *                          then </｜DSML｜function_calls>; TOOL_FMT_DSML4 (V4): the same in
  *                          <｜DSML｜tool_calls> (SGLang's deepseekv32_detector.py)
+ *   TOOL_FMT_PHI4          Phi-4-mini: <|tool_call|>[{"name": N, "arguments": {...}}, ...]
+ *                          <|/tool_call|> (the model's output; its card shows only the
+ *                          prompt side: the tools in the system message between <|tool|>
+ *                          and <|/tool|>)
  *
  * A template that names none of these markers gets TOOL_FMT_HERMES when its
  * vocabulary has the <tool_call> token, likewise for <|python_tag|> and
@@ -114,7 +118,8 @@ typedef enum {
     TOOL_FMT_GIGACHAT,
     TOOL_FMT_GIGACHAT31,
     TOOL_FMT_DSML,
-    TOOL_FMT_DSML4
+    TOOL_FMT_DSML4,
+    TOOL_FMT_PHI4
 } ToolFormat;
 
 ToolFormat tool_format_detect(const char *chat_template, const Tokenizer *tok);
@@ -137,8 +142,12 @@ int tools_have(const char *tools_json, const char *name);
  * tool_calls[].function.arguments that is a JSON text becomes that value,
  * an assistant's reasoning_content is also given as "thinking" (the name
  * gpt-oss's template reads), and system_prompt (if any) goes first unless
- * a system message does. NULL with the reason in err. */
-char *tool_messages_json(const char *messages_json, const char *system_prompt, char *err, size_t err_size);
+ * a system message does. With system_tools (the normalised tools), the
+ * first system message (one with empty content when there is none) also
+ * gets "tools": the function objects as one JSON text, the form Phi-4-mini's
+ * template reads there. NULL with the reason in err. */
+char *tool_messages_json(const char *messages_json, const char *system_prompt,
+                         const char *system_tools, char *err, size_t err_size);
 
 /* GBNF for tool_choice "required" (only = NULL: any tool) or a named tool
  * (only = its name): one call, or one or more with `parallel` where the

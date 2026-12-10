@@ -15,3 +15,8 @@ Chat templates of tool-calling model families that llama.cpp's corpus
   https://huggingface.co/unsloth/Llama-4-Scout-17B-16E-Instruct (Meta's template, mirrored) at
   revision `afd8e498c87bda51c7ea8ec68ea2f7c066e6340b`, Llama 4 Community License (Copyright Meta
   Platforms, Inc.; https://www.llama.com/llama4/license/).
+- `Phi-4-mini-instruct.jinja`: the `chat_template` of `tokenizer_config.json` in
+  https://huggingface.co/microsoft/Phi-4-mini-instruct at revision
+  `cfbefacb99257ffa30c83adab238a50856ac3083`, MIT (Copyright Microsoft Corporation;
+  https://huggingface.co/microsoft/Phi-4-mini-instruct/blob/main/LICENSE). The same text as the
+  `tokenizer.chat_template` of bartowski's microsoft_Phi-4-mini-instruct-Q4_K_M.gguf.

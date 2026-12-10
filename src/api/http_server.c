@@ -1801,9 +1801,12 @@ static int chat_job_tools(ChatJob *cj, const char **why) {
     }
     if (!offer && !req->has_tool_turns) return 0;
     const char *tmpl = job->gp.chat_template ? job->gp.chat_template : cj->mv.tok->chat_template;
+    ToolFormat fmt = offer ? tool_format_detect(tmpl, cj->mv.tok) : (ToolFormat)0;
     char e[200];
     cj->messages_json = tool_messages_json(req->messages_json ? req->messages_json : "[]",
-                                           job->gp.system_prompt, e, sizeof(e));
+                                           job->gp.system_prompt,
+                                           fmt == TOOL_FMT_PHI4 ? cj->tools_json : NULL, e,
+                                           sizeof(e));
     if (!cj->messages_json) { snprintf(err, err_cap, "%s", e); *why = err; cj->why_param = "messages"; return 400; }
     /* Exact replay (api/tool_replay.h): assistant tool-call turns this
      * server sampled go back into the prompt as the text it sampled. */
@@ -1812,7 +1815,7 @@ static int chat_job_tools(ChatJob *cj, const char **why) {
     job->gp.messages_json = cj->messages_json;
     if (!offer) return 0;
     job->gp.tools_json = cj->tools_json;
-    cj->tool_fmt = (int)tool_format_detect(tmpl, cj->mv.tok);
+    cj->tool_fmt = (int)fmt;
     /* A template that never reads `tools` (bartowski's Mistral-7B v0.3 GGUF
      * has the pre-tools one) renders the prompt without them, and the model
      * cannot know they exist; llama.cpp does the same. Say so once. */
@@ -2068,8 +2071,9 @@ static int chat_job_build(ChatJob *cj, const char **why) {
             job->gp.template_kwargs = req->template_kwargs;
             if (!job->gp.messages_json) {
                 char e[200];
-                cj->messages_json = tool_messages_json(req->messages_json ? req->messages_json : "[]",
-                                                       job->gp.system_prompt, e, sizeof(e));
+                cj->messages_json = tool_messages_json(req->messages_json ? req->messages_json
+                                                                          : "[]",
+                                                       job->gp.system_prompt, NULL, e, sizeof(e));
                 if (!cj->messages_json) {
                     snprintf(cj->why, sizeof(cj->why), "%s", e);
                     *why = cj->why;

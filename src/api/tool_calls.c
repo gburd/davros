@@ -60,6 +60,9 @@ static const char *const GC31_CALL = "<|function_call|>";
 static const char *const LF_OPEN = "<|tool_call_start|>";
 static const char *const LF_CLOSE = "<|tool_call_end|>";
 
+/* Phi-4-mini's list of calls: Granite's <|tool_call|> opens it, this closes it. */
+static const char *const PH_CLOSE = "<|/tool_call|>";
+
 ToolFormat tool_format_detect(const char *tmpl, const Tokenizer *tok) {
     if (tmpl && strstr(tmpl, "<|channel|>") && strstr(tmpl, "<|message|>")) return TOOL_FMT_HARMONY;
     if (tmpl && strstr(tmpl, DS_CALLS)) return TOOL_FMT_DEEPSEEK;
@@ -71,6 +74,8 @@ ToolFormat tool_format_detect(const char *tmpl, const Tokenizer *tok) {
     if (tmpl && strstr(tmpl, C7_ACTION)) return TOOL_FMT_COMMAND_R7B;
     if (tmpl && strstr(tmpl, CR_ACTION) && strstr(tmpl, "tool_name")) return TOOL_FMT_COMMAND_R;
     if (tmpl && strstr(tmpl, "<|tool_call|>")) return TOOL_FMT_GRANITE;
+    /* Phi-4-mini's template shows the tools between these and names no call marker. */
+    if (tmpl && strstr(tmpl, "<|tool|>") && strstr(tmpl, "<|/tool|>")) return TOOL_FMT_PHI4;
     if (tmpl && strstr(tmpl, "<minimax:tool_call>")) return TOOL_FMT_MINIMAX;
     /* GigaChat3.1 names <|function_call|>; GigaChat3 writes a "function call" role. */
     if (tmpl && strstr(tmpl, "<|role_sep|>") && strstr(tmpl, "<|message_sep|>"))
@@ -128,6 +133,7 @@ const char *tool_format_name(ToolFormat f) {
     case TOOL_FMT_GIGACHAT31:   return "gigachat3.1";
     case TOOL_FMT_DSML:         return "dsml";
     case TOOL_FMT_DSML4:        return "dsml-v4";
+    case TOOL_FMT_PHI4:         return "phi4";
     case TOOL_FMT_HERMES:
     default:                    return "hermes";
     }
@@ -209,7 +215,30 @@ int tools_have(const char *tools_json, const char *name) {
     return found;
 }
 
-char *tool_messages_json(const char *messages_json, const char *system_prompt, char *err, size_t err_size) {
+/* The tools as the JSON text Phi-4-mini's template reads on the system
+ * message: its card's prompt lists the function objects, without OpenAI's
+ * {"type": "function", "function": ...} wrapper, in json.dumps' spacing.
+ * tools_json is tools_normalize()'s output. NULL out of memory. */
+static char *system_tools_text(const char *tools_json) {
+    JsonValue *t = json_value_parse(tools_json, strlen(tools_json), NULL, NULL, 0);
+    JsonBuf jb;
+    jb_init(&jb);
+    jb_raw(&jb, "[");
+    for (int i = 0; t && t->type == JV_ARR && i < t->n; i++) {
+        char *f = json_value_dump_spaced(json_value_get(&t->v[i], "function"));
+        if (!f) { jb.err = 1; break; }
+        if (i) jb_raw(&jb, ", ");
+        jb_raw(&jb, f);
+        free(f);
+    }
+    jb_raw(&jb, "]");
+    if (!t) jb.err = 1;
+    json_value_free(t);
+    return jb_finish(&jb);
+}
+
+char *tool_messages_json(const char *messages_json, const char *system_prompt,
+                         const char *system_tools, char *err, size_t err_size) {
     char jerr[128];
     JsonValue *m = json_value_parse(messages_json, strlen(messages_json), NULL, jerr, sizeof(jerr));
     if (!m || m->type != JV_ARR) {
@@ -248,10 +277,29 @@ char *tool_messages_json(const char *messages_json, const char *system_prompt, c
     jb_init(&jb);
     jb_raw(&jb, "[");
     int has_system = m->n > 0 && json_value_is_str(json_value_get(&m->v[0], "role"), "system");
+    /* The tools go on the first system message as one JSON string, unless
+     * the client already put tools there. */
+    char *tools_str = NULL;
+    if (system_tools && !(has_system && json_value_get(&m->v[0], "tools"))) {
+        char *text = system_tools_text(system_tools);
+        JsonBuf sb;
+        jb_init(&sb);
+        jb_str(&sb, text);
+        tools_str = text ? jb_finish(&sb) : NULL;
+        if (!tools_str) {
+            jb_free(&sb);
+            jb.err = 1;
+        }
+        free(text);
+    }
     int first = 1;
-    if (system_prompt && system_prompt[0] && !has_system) {
+    if (!has_system && ((system_prompt && system_prompt[0]) || tools_str)) {
         jb_raw(&jb, "{\"role\":\"system\",\"content\":");
-        jb_str(&jb, system_prompt);
+        jb_str(&jb, system_prompt ? system_prompt : "");
+        if (tools_str) {
+            jb_raw(&jb, ",\"tools\":");
+            jb_raw(&jb, tools_str);
+        }
         jb_raw(&jb, "}");
         first = 0;
     }
@@ -271,11 +319,18 @@ char *tool_messages_json(const char *messages_json, const char *system_prompt, c
                    (json_value_get(&m->v[i], "tool_calls") && mc && mc->type == JV_STR && mc->len);
         size_t ol = strlen(one);
         char *rtext = rc && rc->type == JV_STR && !busy && ol > 2 ? json_value_dump(rc) : NULL;
-        if (rtext) {
+        const char *tools_here = i == 0 && has_system && ol > 2 ? tools_str : NULL;
+        if (rtext || tools_here) {
             one[ol - 1] = '\0';   /* the object's closing brace */
             jb_raw(&jb, one);
-            jb_raw(&jb, ",\"thinking\":");
-            jb_raw(&jb, rtext);
+            if (rtext) {
+                jb_raw(&jb, ",\"thinking\":");
+                jb_raw(&jb, rtext);
+            }
+            if (tools_here) {
+                jb_raw(&jb, ",\"tools\":");
+                jb_raw(&jb, tools_here);
+            }
             jb_raw(&jb, "}");
             free(rtext);
         } else {
@@ -284,6 +339,7 @@ char *tool_messages_json(const char *messages_json, const char *system_prompt, c
         free(one);
     }
     jb_raw(&jb, "]");
+    free(tools_str);
     json_value_free(m);
     char *out = jb_finish(&jb);
     if (!out) set_err(err, err_size, "out of memory");
@@ -807,6 +863,7 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
             break;
         case TOOL_FMT_MISTRAL:
         case TOOL_FMT_GRANITE:
+        case TOOL_FMT_PHI4:
         case TOOL_FMT_GIGACHAT:
         case TOOL_FMT_GIGACHAT31:
         case TOOL_FMT_HERMES:
@@ -850,6 +907,11 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
     case TOOL_FMT_GRANITE:
         root = parallel ? "\"<|tool_call|>\" \"[\" space tool-call (\",\" space tool-call)* space \"]\""
                         : "\"<|tool_call|>\" \"[\" space tool-call space \"]\"";
+        break;
+    case TOOL_FMT_PHI4:
+        root = parallel ? "\"<|tool_call|>\" \"[\" space tool-call (\",\" space tool-call)* space \"]\" "
+                          "\"<|/tool_call|>\""
+                        : "\"<|tool_call|>\" \"[\" space tool-call space \"]\" \"<|/tool_call|>\"";
         break;
     case TOOL_FMT_GIGACHAT:
     case TOOL_FMT_GIGACHAT31:
@@ -1589,6 +1651,31 @@ static int lfm2_try(ToolStream *ts, int final) {
     if (!end && !final) return 0;
     size_t used = end ? (size_t)(end - ts->buf) + strlen(LF_CLOSE) : ts->len;
     if (!end || !py_list(ts, ts->buf + strlen(LF_OPEN), end)) put_content(ts, ts->buf, used);
+    buf_drop(ts, used);
+    ts->mode = TS_TEXT;
+    return 1;
+}
+
+/* Phi-4-mini: buf starts at <|tool_call|>; a JSON list of {"name",
+ * "arguments"} runs to <|/tool_call|>, or to the reply's end when the model
+ * stops without it. Anything else comes back whole as content. */
+static int phi4_try(ToolStream *ts, int final) {
+    const char *end = strstr(ts->buf, PH_CLOSE);
+    if (!end && !final) return 0;
+    const char *s = ts->buf + strlen(GR_TAG), *e = end ? end : ts->buf + ts->len;
+    size_t used = end ? (size_t)(end - ts->buf) + strlen(PH_CLOSE) : ts->len;
+    JsonValue *v = json_value_parse(s, (size_t)(e - s), NULL, NULL, 0);
+    int first = ts->n_calls, ok = v && v->type == JV_ARR && v->n > 0;
+    for (int i = 0; ok && i < v->n; i++) ok = add_call_object(ts, &v->v[i]);
+    json_value_free(v);
+    if (!ok) {
+        for (int i = first; i < ts->n_calls; i++) {
+            free(ts->calls[i].id); free(ts->calls[i].name); free(ts->calls[i].arguments);
+            memset(&ts->calls[i], 0, sizeof(ts->calls[i]));
+        }
+        ts->n_calls = first;
+        put_content(ts, ts->buf, used);
+    }
     buf_drop(ts, used);
     ts->mode = TS_TEXT;
     return 1;
@@ -2438,7 +2525,8 @@ static void step(ToolStream *ts, int final) {
                                : ts->fmt == TOOL_FMT_MINIMAX ? MM_XML.open
                                : ts->fmt == TOOL_FMT_DSML ? DS32_XML.open
                                : ts->fmt == TOOL_FMT_DSML4 ? DS4_XML.open
-                               : ts->fmt == TOOL_FMT_GRANITE ? GR_TAG : MS_TAG);
+                               : ts->fmt == TOOL_FMT_GRANITE || ts->fmt == TOOL_FMT_PHI4 ? GR_TAG
+                               : MS_TAG);
             if (ts->mode == TS_TEXT) {
                 if (final) { put_content(ts, ts->buf, ts->len); buf_drop(ts, ts->len); }
                 return;
@@ -2459,6 +2547,7 @@ static void step(ToolStream *ts, int final) {
                  : ts->fmt == TOOL_FMT_COMMAND_R ? command_r_try(ts, final)
                  : ts->fmt == TOOL_FMT_COMMAND_R7B ? command_r7b_try(ts, final)
                  : ts->fmt == TOOL_FMT_LFM2 ? lfm2_try(ts, final)
+                 : ts->fmt == TOOL_FMT_PHI4 ? phi4_try(ts, final)
                  : ts->fmt == TOOL_FMT_LLAMA4 ? llama4_try(ts, final)
                  : ts->fmt == TOOL_FMT_MINIMAX ? minimax_try(ts, final)
                  : ts->fmt == TOOL_FMT_DSML ? xml_section_try(ts, final, &DS32_XML)

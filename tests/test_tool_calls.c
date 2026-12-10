@@ -449,6 +449,25 @@ static void test_granite(void) {
                     NULL, 0, "granite: plain text");
 }
 
+/* Phi-4-mini: what Phi-4-mini-instruct Q4_K_M wrote for its card's prompt
+ * (2026-12-10, temperature 0), one call and two. */
+static void test_phi4(void) {
+    check_all_steps(TOOL_FMT_PHI4,
+                    "<|tool_call|>[{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\", "
+                    "\"unit\": \"celsius\"}}]<|/tool_call|>", "", W1, 1, "phi4: one call");
+    check_all_steps(TOOL_FMT_PHI4,
+                    "Let me check.<|tool_call|>[{\"name\": \"get_weather\", \"arguments\": "
+                    "{\"location\": \"Paris\"}}, {\"name\": \"get_time\", \"arguments\": {\"tz\": "
+                    "\"CET\"}}]<|/tool_call|> Done.", "Let me check. Done.", W2, 2,
+                    "phi4: content, two calls, text after");
+    check_all_steps(TOOL_FMT_PHI4,
+                    "<|tool_call|>[{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\", "
+                    "\"unit\": \"celsius\"}}]", "", W1, 1, "phi4: no close marker at the end");
+    static const char *BAD = "<|tool_call|>[{\"name\": \"get_weather\"}, {\"arguments\": {}}]"
+                             "<|/tool_call|>";
+    check_all_steps(TOOL_FMT_PHI4, BAD, BAD, NULL, 0, "phi4: a nameless call is content");
+}
+
 /* LFM2 (the calls between <|tool_call_start|> and <|tool_call_end|>, values
  * as LFM2-1.2B's template writes them: strings quoted, the rest as
  * literals) and Llama 4 (the whole reply is the list). */
@@ -586,7 +605,7 @@ static void test_normalize(void) {
     char *m = tool_messages_json("[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":null,"
                                  "\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_time\","
                                  "\"arguments\":\"{\\\"tz\\\": \\\"CET\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_1\","
-                                 "\"content\":\"12:00\"}]", "Be brief.", err, sizeof(err));
+                                 "\"content\":\"12:00\"}]", "Be brief.", NULL, err, sizeof(err));
     TEST_ASSERT(m && strstr(m, "\"arguments\":{\"tz\":\"CET\"}") && strncmp(m, "[{\"role\":\"system\"", 17) == 0,
                 "history: arguments become JSON, system prompt first");
     free(m);
@@ -596,7 +615,7 @@ static void test_normalize(void) {
                            "\"thinking\":\"b\"},{\"role\":\"assistant\",\"content\":\"Checking.\","
                            "\"reasoning_content\":\"c\",\"tool_calls\":[{\"type\":\"function\","
                            "\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}]",
-                           NULL, err, sizeof(err));
+                           NULL, NULL, err, sizeof(err));
     TEST_ASSERT(m && strstr(m, "\"reasoning_content\":\"2+3\",\"thinking\":\"2+3\"}") &&
                 strstr(m, "\"thinking\":\"b\"}") && !strstr(m, "\"thinking\":\"a\"") &&
                 !strstr(m, "\"thinking\":\"c\""),
@@ -610,11 +629,32 @@ static void test_normalize(void) {
           "{\"arguments\":\"{}\"}}]}]", "messages[1].tool_calls[0] needs function.name" },
     };
     for (size_t i = 0; i < sizeof(bad_hist) / sizeof(bad_hist[0]); i++) {
-        m = tool_messages_json(bad_hist[i][0], NULL, err, sizeof(err));
+        m = tool_messages_json(bad_hist[i][0], NULL, NULL, err, sizeof(err));
         TEST_ASSERT(m == NULL && strcmp(err, bad_hist[i][1]) == 0, bad_hist[i][0]);
         if (m || strcmp(err, bad_hist[i][1]) != 0) printf("    got %s\n", m ? m : err);
         free(m);
     }
+    /* Phi-4-mini reads the tools as JSON text on the system message: the
+     * function objects, spaced as its card's prompt shows them. */
+    static const char *PHI_TOOLS = "[{\"type\":\"function\",\"function\":{\"name\":\"f\","
+                                   "\"parameters\":{\"type\":\"object\"}}}]";
+    static const char *PHI_TEXT = "\"tools\":\"[{\\\"name\\\": \\\"f\\\", \\\"parameters\\\": "
+                                  "{\\\"type\\\": \\\"object\\\"}}]\"}";
+    m = tool_messages_json("[{\"role\":\"system\",\"content\":\"Be brief.\"},"
+                           "{\"role\":\"user\",\"content\":\"hi\"}]", NULL, PHI_TOOLS, err, sizeof(err));
+    const char *sys1 = m ? strstr(m, "\"role\":\"system\"") : NULL;
+    TEST_ASSERT(sys1 && strstr(m, "\"content\":\"Be brief.\",") && strstr(m, PHI_TEXT) &&
+                !strstr(sys1 + 1, "\"role\":\"system\""), "phi4: tools on the system message");
+    free(m);
+    m = tool_messages_json("[{\"role\":\"user\",\"content\":\"hi\"}]", NULL, PHI_TOOLS, err,
+                           sizeof(err));
+    static const char *NEW_SYS = "[{\"role\":\"system\",\"content\":\"\",";
+    TEST_ASSERT(m && strncmp(m, NEW_SYS, strlen(NEW_SYS)) == 0 && strstr(m, PHI_TEXT),
+                "phi4: a system message for the tools when there is none");
+    free(m);
+    m = tool_messages_json("[{\"role\":\"user\",\"content\":\"hi\"}]", NULL, NULL, err, sizeof(err));
+    TEST_ASSERT(m && !strstr(m, "system"), "no system message without tools for it");
+    free(m);
 }
 
 /* The grammar for tool_choice must accept what each family writes, and
@@ -726,6 +766,9 @@ static void test_grammars(void) {
         { TOOL_FMT_GRANITE, "<|tool_call|>[{\"name\": \"get_weather\", \"arguments\": "
           "{\"location\": \"Paris\"}}]", "<|tool_call|>[{\"name\": \"get_time\", \"arguments\": "
           "{\"tz\": \"CET\"}}]" },
+        { TOOL_FMT_PHI4, "<|tool_call|>[{\"name\": \"get_weather\", \"arguments\": "
+          "{\"location\": \"Paris\"}}]<|/tool_call|>", "<|tool_call|>[{\"name\": \"get_time\", "
+          "\"arguments\": {\"tz\": \"CET\"}}]<|/tool_call|>" },
         { TOOL_FMT_LFM2, "<|tool_call_start|>[get_weather(location='Paris', unit=\"celsius\")]"
           "<|tool_call_end|>", "<|tool_call_start|>[get_time(tz='CET')]<|tool_call_end|>" },
         { TOOL_FMT_LLAMA4, "[get_weather(location=\"Paris\")]", "[get_time(tz=\"CET\")]" },
@@ -876,6 +919,7 @@ static void test_detect(void) {
         { "tests/assets/chat_templates/deepseek-ai-DeepSeek-V3.2.jinja", TOOL_FMT_DSML },
         { "tests/assets/chat_templates/deepseek-ai-DeepSeek-V4.jinja", TOOL_FMT_DSML4 },
         { "tests/assets/chat_templates/deepseek-ai-DeepSeek-V4-Flash-0731.jinja", TOOL_FMT_DSML4 },
+        { "tests/assets/tool_templates/Phi-4-mini-instruct.jinja", TOOL_FMT_PHI4 },
     };
     for (size_t i = 0; i < sizeof(fam) / sizeof(fam[0]); i++) {
         FILE *f = fopen(fam[i].file, "rb");
@@ -900,6 +944,7 @@ int main(void) {
     RUN_TEST(test_glm);
     RUN_TEST(test_command_r);
     RUN_TEST(test_granite);
+    RUN_TEST(test_phi4);
     RUN_TEST(test_pythonic);
     RUN_TEST(test_minimax);
     RUN_TEST(test_gigachat);

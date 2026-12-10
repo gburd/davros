@@ -339,7 +339,7 @@ static void dump_str(JsonBuf *jb, const char *s, size_t n) {
     jb_raw(jb, "\"");
 }
 
-static void dump(JsonBuf *jb, const JsonValue *v) {
+static void dump(JsonBuf *jb, const JsonValue *v, int spaced) {
     switch (v->type) {
     case JV_NULL: jb_raw(jb, "null"); break;
     case JV_BOOL: jb_raw(jb, v->b ? "true" : "false"); break;
@@ -349,9 +349,12 @@ static void dump(JsonBuf *jb, const JsonValue *v) {
     case JV_OBJ:
         jb_raw(jb, v->type == JV_ARR ? "[" : "{");
         for (int i = 0; i < v->n; i++) {
-            if (i) jb_raw(jb, ",");
-            if (v->type == JV_OBJ) { dump_str(jb, v->keys[i], strlen(v->keys[i])); jb_raw(jb, ":"); }
-            dump(jb, &v->v[i]);
+            if (i) jb_raw(jb, spaced ? ", " : ",");
+            if (v->type == JV_OBJ) {
+                dump_str(jb, v->keys[i], strlen(v->keys[i]));
+                jb_raw(jb, spaced ? ": " : ":");
+            }
+            dump(jb, &v->v[i], spaced);
         }
         jb_raw(jb, v->type == JV_ARR ? "]" : "}");
         break;
@@ -361,6 +364,13 @@ static void dump(JsonBuf *jb, const JsonValue *v) {
 char *json_value_dump(const JsonValue *v) {
     JsonBuf jb;
     jb_init(&jb);
-    if (v) dump(&jb, v);
+    if (v) dump(&jb, v, 0);
+    return jb_finish(&jb);
+}
+
+char *json_value_dump_spaced(const JsonValue *v) {
+    JsonBuf jb;
+    jb_init(&jb);
+    if (v) dump(&jb, v, 1);
     return jb_finish(&jb);
 }
