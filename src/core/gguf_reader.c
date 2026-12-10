@@ -302,14 +302,18 @@ TernaryError gguf_read_header(GGUFHeader *hdr, const void *mapped_ptr, size_t ma
         return TN_ERR_VERSION_MISMATCH;
     }
 
-    hdr->n_tensors = read_u64(&p);
-    hdr->n_meta    = read_u64(&p);
+    const uint64_t n_tensors = read_u64(&p);
+    const uint64_t n_meta = read_u64(&p);
 
-    if (hdr->n_tensors > GGUF_MAX_TENSORS || hdr->n_meta > GGUF_MAX_META_KEYS) {
+    /* Checked before they are stored: gguf_header_free() walks n_meta
+     * entries of meta[], and the caller frees a refused header too. */
+    if (n_tensors > GGUF_MAX_TENSORS || n_meta > GGUF_MAX_META_KEYS) {
         fprintf(stderr, "[gguf] tensor count %llu or meta count %llu exceeds limit\n",
-                (unsigned long long)hdr->n_tensors, (unsigned long long)hdr->n_meta);
+                (unsigned long long)n_tensors, (unsigned long long)n_meta);
         return TN_ERR_INVALID_WEIGHTS;
     }
+    hdr->n_tensors = n_tensors;
+    hdr->n_meta = n_meta;
 
     /* Parse metadata */
     for (uint64_t i = 0; i < hdr->n_meta; i++) {
