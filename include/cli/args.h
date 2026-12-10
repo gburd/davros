@@ -281,6 +281,12 @@ void print_usage(const char *prog_name);
  * hip:N), a comma list of 2 to 16 (ROADMAP 5.6), cpu only first, or
  * openvino[:NAME|N] alone (a prefill device). 1 when valid. */
 int device_spec_ok(const char *s);
+/* 1 when a --device list names a GPU (vulkan, cuda, hip) and openvino
+ * together, which --device refuses with its own reason (row 5-19). */
+int device_spec_gpu_npu(const char *s);
+/* Why --device refuses s before device_spec_ok's generic message (a GPU
+ * beside openvino, measured to lose: row 5-19), or NULL. */
+const char *device_spec_refusal(const char *s);
 
 /* A comma list of layer counts (--gpu-layers n1,n2,...) into
  * layers[0 .. cap). Returns how many, or -1 when one is not a number of

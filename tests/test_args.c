@@ -354,6 +354,21 @@ static void test_device_list(void) {
     TEST_ASSERT(!device_spec_ok("openvino:") && !device_spec_ok("openvino:NPU,cuda:0") &&
                 !device_spec_ok("cuda:0,openvino") && !device_spec_ok("openvinox"),
                 "openvino in a list, an empty name or another word is refused");
+    /* A GPU and openvino together get their own refusal (row 5-19). */
+    TEST_ASSERT(device_spec_gpu_npu("vulkan,openvino") &&
+                device_spec_gpu_npu("openvino:NPU,cuda:0") &&
+                device_spec_gpu_npu("vulkan:1,openvino:NPU") &&
+                !device_spec_gpu_npu("openvino:NPU") && !device_spec_gpu_npu("cpu,vulkan") &&
+                !device_spec_gpu_npu("cpu,openvino"),
+                "a GPU beside openvino is recognised; openvino alone or cpu with it is not");
+    char *anpu[] = {"prog", "--model", "m.gguf", "--server", "--device", "vulkan,openvino"};
+    TEST_ASSERT_EQ(parse_args(&args, 6, anpu), TN_ERR_INVALID_CONFIG,
+                   "--device vulkan,openvino is refused (the NPU beside the Arc loses)");
+    const char *why = device_spec_refusal("vulkan,openvino");
+    TEST_ASSERT(why && strstr(why, "measured to lose") &&
+                    strstr(why, "docs/reports/npu-arc-contention-wini-2026-12-10.md") &&
+                    !device_spec_refusal("openvino") && !device_spec_refusal("vulkan:0,vulkan:1"),
+                "the refusal names the measurement and the report; other lists get none");
     int l[16];
     TEST_ASSERT(layer_list_parse("1,2,3", l, 16) == 3 && l[2] == 3, "layer_list_parse");
     TEST_ASSERT(layer_list_parse("1,2,", l, 16) == -1 && layer_list_parse("1,2", l, 1) == -1,

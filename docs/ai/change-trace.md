@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: a GPU and openvino in one --device list refused, with the measurement (wip/w9-npu, row 5-19)
+
+- What: args.c's --device parse refuses a list naming a GPU (vulkan, cuda, hip) and openvino
+  (device_spec_gpu_npu()) with its own reason and the report's path, ahead of the generic
+  "--device must be" message. docs/reports/npu-arc-contention-wini-2026-12-10.md holds the
+  measurement.
+- Why: row 5-19's mix (the NPU runs whole prompts of requests admitted while the Arc is busy, the
+  Arc decodes; parked on wip/w9-npu-mix519) served fewer tokens than the Arc alone on wini at
+  c4 and c16 (1.7B 0.68-0.93 per round with default thresholds, 0.94-1.06 with strict ones), as the
+  contention measured beside it predicts (Arc decode TPOT +18-46% with the NPU busy). Under the
+  lead's rule (never a mix that loses to the best single device) it does not ship, and a spelling
+  that is accepted but does nothing would be a phantom feature.
+- Tests: test_args test_device_list (the predicate on 6 lists; parse_args refuses vulkan,openvino;
+  device_spec_refusal() names the measurement and the report). The plant (no refusal) fails it.
+
 ### 2026-12-10: the CPU part's kv_read and kv_write in backend.h's order (wip/w9-npu, fix before 5-19)
 
 - What: cpu_backend.c's kv_read/kv_write laid a position out as every layer's K, then every

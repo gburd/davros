@@ -622,6 +622,31 @@ int device_spec_ok(const char *s) {
     return n > 0;
 }
 
+const char *device_spec_refusal(const char *s) {
+    if (!device_spec_gpu_npu(s)) return NULL;
+    return "--device with a GPU and openvino together is not supported: on Lunar Lake the NPU "
+           "beside the Arc was measured to lose "
+           "(docs/reports/npu-arc-contention-wini-2026-12-10.md); use one of them";
+}
+
+int device_spec_gpu_npu(const char *s) {
+    if (!s || !strchr(s, ',')) return 0;
+    int gpu = 0, npu = 0;
+    while (*s) {
+        const char *c = strchr(s, ',');
+        size_t len = c ? (size_t)(c - s) : strlen(s);
+        char item[48];
+        if (len >= sizeof(item)) return 0;
+        memcpy(item, s, len);
+        item[len] = '\0';
+        if (device_spec_ok(item) && strncmp(item, "openvino", 8) == 0) npu = 1;
+        else if (device_item_ok(s, len) && strncmp(s, "cpu", 3) != 0) gpu = 1;
+        if (!c) break;
+        s = c + 1;
+    }
+    return gpu && npu;
+}
+
 int layer_list_parse(const char *s, int *layers, int cap) {
     int n = 0;
     while (s && *s) {
@@ -976,6 +1001,11 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
             args->device = argv[++i];
+            const char *why = device_spec_refusal(args->device);
+            if (why) {
+                fprintf(stderr, "Error: %s\n", why);
+                return TN_ERR_INVALID_CONFIG;
+            }
             if (!device_spec_ok(args->device)) {
                 fprintf(stderr, "Error: --device must be cpu, vulkan, vulkan:N, cuda, cuda:N, hip or "
                         "hip:N, or a comma list of 2 to 16 of them (cpu first, if listed), or "
