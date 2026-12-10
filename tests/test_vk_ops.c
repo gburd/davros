@@ -144,7 +144,10 @@ static void *q6k_planes(const void *w, int n, int d) {
 static void *make_mxfp4(int n, int d) {
     size_t nb = (size_t)n * d / 32;
     unsigned char *w = (unsigned char *)malloc(nb * 17);
-    for (size_t i = 0; i < nb * 17; i++) { rng = rng * 1664525u + 1013904223u; w[i] = (unsigned char)(rng >> 24); }
+    for (size_t i = 0; i < nb * 17; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        w[i] = (unsigned char)(rng >> 24);
+    }
     for (size_t b = 0; b < nb; b++) w[b * 17] = (unsigned char)(120 + (w[b * 17] % 10));
     free(kq_deq);
     kq_deq = (float *)malloc((size_t)n * d * sizeof(float));
@@ -226,7 +229,8 @@ static void test_matmul_y0(VkCtx *vk, VkPipe *pm) {
         for (int i = 0; i < R * D; i++) o0[i] = frand();
         size_t wb = wbytes(wt, N, D);
         VkBuf *bw = vk_buf_new(vk, wb, 0), *bx = vk_buf_new(vk, (size_t)R * N * 4, 0);
-        VkBuf *b1 = vk_buf_new(vk, (size_t)R * D * 4, 0), *b2 = vk_buf_new(vk, (size_t)R * D * 4, 0);
+        VkBuf *b1 = vk_buf_new(vk, (size_t)R * D * 4, 0);
+        VkBuf *b2 = vk_buf_new(vk, (size_t)R * D * 4, 0);
         vk_upload(vk, bw, 0, w, wb);
         vk_upload(vk, bx, 0, x, (size_t)R * N * 4);
         vk_upload(vk, b1, 0, o0, (size_t)R * D * 4);
@@ -562,8 +566,8 @@ static void test_gpt_oss_moe(VkCtx *vk) {
         vk_upload(vk, bg, 0, g, sizeof(g)); vk_upload(vk, bu, 0, u, sizeof(u));
         PRoute a = { vk_buf_addr(bl), vk_buf_addr(bp), vk_buf_addr(bw), R, NE, K, 2, 0, 0.0f,
                      vk_buf_addr(bbias) };
-        PBias b = { vk_buf_addr(by), vk_buf_addr(beb), vk_buf_addr(bi), vk_buf_addr(bi) + sizeof(eid),
-                    E, D, (uint32_t)scatter };
+        PBias b = { vk_buf_addr(by), vk_buf_addr(beb), vk_buf_addr(bi),
+                    vk_buf_addr(bi) + sizeof(eid), E, D, (uint32_t)scatter };
         PSilu c = { vk_buf_addr(bg), vk_buf_addr(bu), N, 3 };
         vk_begin(vk);
         vk_dispatch(vk, pr, &a, 1, 1, 1);
@@ -609,7 +613,8 @@ static void test_gpt_oss_moe(VkCtx *vk) {
            picks_same ? "same" : "differ", worst[0], worst[1], worst[2]);
     TEST_ASSERT(ok && picks_same, "moe_route's softmax-of-the-picks gating picks as moe_router.c");
     TEST_ASSERT(ok && worst[0] < 1e-6, "moe_route's softmax-of-the-picks weights match the CPU's");
-    TEST_ASSERT(ok && worst[1] < 1e-6, "moe_bias adds each entry's expert bias (sorted, scattered)");
+    TEST_ASSERT(ok && worst[1] < 1e-6,
+                "moe_bias adds each entry's expert bias (sorted, scattered)");
     TEST_ASSERT(ok && worst[2] < 1e-6, "silu_mul's act 3 is moe_experts.c's swiglu_oai");
     VkBuf *bf[] = { bl, bbias, bp, bw, beb, by, bi, bg, bu };
     for (size_t i = 0; i < sizeof(bf) / sizeof(bf[0]); i++) vk_buf_free(vk, bf[i]);

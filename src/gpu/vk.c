@@ -1376,12 +1376,14 @@ void vk_profile_report(VkCtx *c, VkPipe *const *pipes, int n, FILE *f) {
     if (!c || !c->qp || c->prof_submits == 0) return;
     double sub = (double)c->prof_submits;
     fprintf(f, "[vk profile] %llu submits: host %.3f ms, gpu %.3f ms per submit, max %.3f ms, %llu "
-            "bad timestamp pairs\n", (unsigned long long)c->prof_submits, c->prof_host_ns / sub / 1e6,
-            c->prof_gpu_ns / sub / 1e6, c->prof_gpu_max_ns / 1e6, (unsigned long long)c->prof_bad);
+            "bad timestamp pairs\n", (unsigned long long)c->prof_submits,
+            c->prof_host_ns / sub / 1e6, c->prof_gpu_ns / sub / 1e6, c->prof_gpu_max_ns / 1e6,
+            (unsigned long long)c->prof_bad);
     for (int i = 0; i < n; i++) {
         VkPipe *p = pipes[i];
         if (!p || p->prof_n == 0) continue;
-        fprintf(f, "  %-12s %8.3f ms/submit  %7.1f us/dispatch  %6.1f dispatches/submit  max %.1f us\n",
+        fprintf(f, "  %-12s %8.3f ms/submit  %7.1f us/dispatch  %6.1f dispatches/submit  max %.1f "
+                "us\n",
                 p->name, p->prof_ns / sub / 1e6, p->prof_ns / (double)p->prof_n / 1e3,
                 (double)p->prof_n / sub, p->prof_max_ns / 1e3);
         p->prof_ns = 0; p->prof_max_ns = 0; p->prof_n = 0;

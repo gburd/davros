@@ -705,7 +705,8 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
     /* The F16 head copy (upload_cls) reads wcls, the BF16 table or embd_f32: a file-kept
      * table needs its own head (wcls_raw, GPT-OSS's output.weight) or a BF16 wcls. */
     if (w->embd_raw && !w->wcls && !w->token_embedding_table && !w->embd_f32 &&
-        !(w->wcls_raw && (w->wcls_raw_type == GGUF_TYPE_Q8_0 || w->wcls_raw_type == GGUF_TYPE_Q6_K ||
+        !(w->wcls_raw && (w->wcls_raw_type == GGUF_TYPE_Q8_0 ||
+                          w->wcls_raw_type == GGUF_TYPE_Q6_K ||
                           w->wcls_raw_type == GGUF_TYPE_Q4_K)))
         return "no classifier the GPU can upload";
     return NULL;
@@ -1857,8 +1858,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         m->p_moe_bias = vk_pipe_new(vk, VKS_MOE_BIAS, VKS_MOE_BIAS_LEN, (uint32_t)sizeof(PMoeBias),
                                     local, 1);
         vk_pipe_set_name(m->p_moe_bias, "moe_bias");
-        if (!m->p_moe_route || !m->p_moe_sort || !m->p_moe_mm || !m->p_moe_combine || !m->p_moe_mv ||
-            !m->p_moe_bias)
+        if (!m->p_moe_route || !m->p_moe_sort || !m->p_moe_mm || !m->p_moe_combine ||
+            !m->p_moe_mv || !m->p_moe_bias)
             FAIL("could not create the MoE pipelines");
     }
     m->p_add    = vk_pipe_new(vk, VKS_ADD, VKS_ADD_LEN, 24, local, 1);
@@ -2302,7 +2303,8 @@ int vk_model_attention(const VkModel *m) { return m ? m->attn_kind : VK_ATTN_HEA
 void vk_model_profile_report(VkModel *m, FILE *f) {
     if (!m) return;
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm,
-                     m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine, m->p_moe_mv, m->p_moe_bias,
+                     m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine, m->p_moe_mv,
+                     m->p_moe_bias,
                      m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8, m->p_rms_q8,
                      m->p_matmul_kq_cm[0], m->p_matmul_kq_cm[1], m->p_matmul_kq_cm[2],
                      m->p_matmul_kq_cm[3],
