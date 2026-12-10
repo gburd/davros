@@ -64,6 +64,7 @@ ToolFormat tool_format_detect(const char *tmpl, const Tokenizer *tok) {
     if (tmpl && strstr(tmpl, C7_ACTION)) return TOOL_FMT_COMMAND_R7B;
     if (tmpl && strstr(tmpl, CR_ACTION) && strstr(tmpl, "tool_name")) return TOOL_FMT_COMMAND_R;
     if (tmpl && strstr(tmpl, "<|tool_call|>")) return TOOL_FMT_GRANITE;
+    if (tmpl && strstr(tmpl, "<minimax:tool_call>")) return TOOL_FMT_MINIMAX;
     /* LFM2 lists the tools between markers; LFM2.5 writes "List of tools: ["
      * bare (llama.cpp's chat.cpp:1344-1354). */
     if (tmpl && (strstr(tmpl, "<|tool_list_start|>") || strstr(tmpl, "List of tools: [")))
@@ -112,6 +113,7 @@ const char *tool_format_name(ToolFormat f) {
     case TOOL_FMT_GRANITE:      return "granite";
     case TOOL_FMT_LFM2:         return "lfm2";
     case TOOL_FMT_LLAMA4:       return "llama4";
+    case TOOL_FMT_MINIMAX:      return "minimax-m2";
     case TOOL_FMT_HERMES:
     default:                    return "hermes";
     }
@@ -275,9 +277,6 @@ char *tool_messages_json(const char *messages_json, const char *system_prompt, c
 }
 
 /* Qwen XML's markers (TOOL_FMT_QWEN_XML). */
-static const char *const QX_FUNC = "<function=";
-static const char *const QX_FUNC_CLOSE = "</function>";
-static const char *const QX_PARAM = "<parameter=";
 static const char *const QX_PARAM_CLOSE = "</parameter>";
 
 /* Harmony's markers (TOOL_FMT_HARMONY). */
@@ -537,6 +536,9 @@ static const ParamForm QX_FORM = { "\"<parameter=\" ", " \">\\n\" ", " \"\\n</pa
                                    "qx-text-0" };
 static const ParamForm GLM_FORM = { "\"<arg_key>\" ", " \"</arg_key>\" \"\\n\"? \"<arg_value>\" ",
                                     " \"</arg_value>\" \"\\n\"?", "glm-text-0" };
+/* MiniMax-M2's template writes each parameter on its own line, its value bare. */
+static const ParamForm MM_FORM = { "\"<parameter name=\\\"\" ", " \"\\\">\" ",
+                                   " \"</parameter>\\n\"", "qx-text-0" };
 
 /* The rules for each parameter of tool ti, then into body its arguments as
  * llama.cpp's qwen3-coder.cpp:108-163 writes them: the required ones in any
@@ -732,6 +734,19 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
             }
             jb_raw(&body, " \"</tool_call>\"");
             break;
+        case TOOL_FMT_MINIMAX:
+            jb_raw(&body, "\"<invoke name=\\\"\" "); jb_raw(&body, plain);
+            jb_raw(&body, " \"\\\">\\n\"");
+            if (qwen_xml_args(sg, &body, params, i, &MM_FORM) != 0) {
+                free(nlit);
+                free(plain);
+                jb_free(&body);
+                set_err(err, err_size, "tools[%d].function.parameters: %s", i,
+                        schema_gbnf_error(sg)[0] ? schema_gbnf_error(sg) : "too many parameters");
+                goto done;
+            }
+            jb_raw(&body, " \"</invoke>\\n\"");
+            break;
         case TOOL_FMT_COMMAND_R:
         case TOOL_FMT_COMMAND_R7B:
             /* R7B's own index first, as its template writes it (cohere2moe.cpp:110-121). */
@@ -827,6 +842,15 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
     case TOOL_FMT_QWEN_XML:
         /* Calls one per line (Qwen3.5's template) or back to back (Qwen4's). */
         root = parallel ? "tool-call (\"\\n\"? tool-call)*" : "tool-call";
+        if (excluding_rules(sg, "qx-text", QX_PARAM_CLOSE) != 0) {
+            set_err(err, err_size, "%s", schema_gbnf_error(sg));
+            goto done;
+        }
+        break;
+    case TOOL_FMT_MINIMAX:
+        /* One section around the calls, as MiniMax-M2's template writes it. */
+        root = parallel ? "\"<minimax:tool_call>\\n\" tool-call+ \"</minimax:tool_call>\""
+                        : "\"<minimax:tool_call>\\n\" tool-call \"</minimax:tool_call>\"";
         if (excluding_rules(sg, "qx-text", QX_PARAM_CLOSE) != 0) {
             set_err(err, err_size, "%s", schema_gbnf_error(sg));
             goto done;
@@ -1630,37 +1654,46 @@ static void qx_value(JsonBuf *jb, const JsonValue *prop, const char *v, size_t n
  * end; whitespace between the parts is skipped. A call that does not read
  * goes back as content. Returns 1 when a call was taken off buf, 0 when
  * more text is needed. */
-static int qwen_xml_try(ToolStream *ts, int final) {
-    const char *close = strstr(ts->buf, HERMES_CLOSE);
-    if (!close && !final) return 0;
-    const char *p = ts->buf + strlen(HERMES_OPEN), *e = close ? close : ts->buf + ts->len;
-    skip_ws(&p, e);
-    const char *fe = (size_t)(e - p) > strlen(QX_FUNC) && memcmp(p, QX_FUNC, strlen(QX_FUNC)) == 0
-                   ? memchr(p, '>', (size_t)(e - p)) : NULL;
-    const char *name = p + strlen(QX_FUNC);
-    int ok = fe && fe > name;
+typedef struct {
+    const char *open, *close;           /* the section's markers */
+    const char *func, *func_end;        /* a call's name follows func, up to func_end */
+    const char *func_close;
+    const char *param, *param_end;      /* a key follows param, up to param_end */
+    const char *param_close;
+    int many;                           /* several calls in one section */
+} XmlCallFmt;
+
+static const XmlCallFmt QX_XML = { "<tool_call>", "</tool_call>", "<function=", ">",
+                                   "</function>", "<parameter=", ">", "</parameter>", 0 };
+/* MiniMax-M2: <minimax:tool_call>, then per call <invoke name="N"><parameter
+ * name="K">V</parameter>...</invoke>, read as SGLang's minimax_m2.py
+ * _parse_block() (lines 478-503): the same value rules as Qwen XML's. */
+static const XmlCallFmt MM_XML = { "<minimax:tool_call>", "</minimax:tool_call>",
+                                   "<invoke name=\"", "\">", "</invoke>",
+                                   "<parameter name=\"", "\">", "</parameter>", 1 };
+
+/* One call at *p (after whitespace): func N func_end, its parameters, then
+ * func_close. Returns 1 with the call added and *p past it, or 0. */
+static int xml_call(ToolStream *ts, const XmlCallFmt *f, const char **p, const char *e) {
+    skip_ws(p, e);
+    const char *s = *p;
+    if (!eat(&s, e, f->func)) return 0;
+    const char *name = s, *fe = find_in(s, e, f->func_end);
+    if (!fe || fe == name) return 0;
+    s = fe + strlen(f->func_end);
     JsonBuf jb;
     jb_init(&jb);
     jb_raw(&jb, "{");
-    if (ok) p = fe + 1;
-    for (int k = 0; ok; k++) {
-        skip_ws(&p, e);
-        size_t rest = (size_t)(e - p), pl = strlen(QX_PARAM), fl = strlen(QX_FUNC_CLOSE);
-        if (rest >= fl && memcmp(p, QX_FUNC_CLOSE, fl) == 0) {
-            p += fl;
-            skip_ws(&p, e);
-            ok = p == e;
-            break;
-        }
-        const char *ke = rest > pl && memcmp(p, QX_PARAM, pl) == 0 ? memchr(p, '>', rest) : NULL;
-        const char *key = p + pl;
+    int ok = 1;
+    for (int k = 0;; k++) {
+        skip_ws(&s, e);
+        if (eat(&s, e, f->func_close)) break;
+        const char *key = s, *ke = eat(&key, e, f->param) ? find_in(key, e, f->param_end) : NULL;
         char *kz = ke && ke > key ? dup_n(key, (size_t)(ke - key)) : NULL;
-        const char *v = ke ? ke + 1 : NULL;
-        const char *ve = NULL;
-        for (const char *q = v; kz && q && q + strlen(QX_PARAM_CLOSE) <= e; q++)
-            if (memcmp(q, QX_PARAM_CLOSE, strlen(QX_PARAM_CLOSE)) == 0) { ve = q; break; }
+        const char *v = ke ? ke + strlen(f->param_end) : NULL;
+        const char *ve = kz ? find_in(v, e, f->param_close) : NULL;
         if (!ve) { free(kz); ok = 0; break; }
-        p = ve + strlen(QX_PARAM_CLOSE);
+        s = ve + strlen(f->param_close);
         if (v < ve && *v == '\n') v++;
         if (ve > v && ve[-1] == '\n') ve--;
         if (ve > v && ve[-1] == '\r') ve--;
@@ -1676,11 +1709,45 @@ static int qwen_xml_try(ToolStream *ts, int final) {
     ok = a && add_call(ts, name, (size_t)(fe - name), a, NULL);
     json_value_free(a);
     free(args);
-    size_t used = close ? (size_t)(close - ts->buf) + strlen(HERMES_CLOSE) : ts->len;
+    if (ok) *p = s;
+    return ok;
+}
+
+/* Qwen XML and MiniMax-M2: buf starts at the section's open marker. The
+ * section is read once its close marker arrives (or at the reply's end);
+ * any call in it that does not read makes the whole section content. */
+static int xml_section_try(ToolStream *ts, int final, const XmlCallFmt *f) {
+    const char *close = strstr(ts->buf, f->close);
+    if (!close && !final) return 0;
+    const char *p = ts->buf + strlen(f->open), *e = close ? close : ts->buf + ts->len;
+    int first = ts->n_calls, ok = xml_call(ts, f, &p, e);
+    while (ok && f->many) {
+        skip_ws(&p, e);
+        if (p == e) break;
+        ok = xml_call(ts, f, &p, e);
+    }
+    skip_ws(&p, e);
+    ok = ok && p == e;
+    if (!ok) {
+        for (int i = first; i < ts->n_calls; i++) {
+            free(ts->calls[i].id); free(ts->calls[i].name); free(ts->calls[i].arguments);
+            memset(&ts->calls[i], 0, sizeof(ts->calls[i]));
+        }
+        ts->n_calls = first;
+    }
+    size_t used = close ? (size_t)(close - ts->buf) + strlen(f->close) : ts->len;
     if (!ok) put_content(ts, ts->buf, used);
     buf_drop(ts, used);
     ts->mode = TS_TEXT;
     return 1;
+}
+
+static int qwen_xml_try(ToolStream *ts, int final) {
+    return xml_section_try(ts, final, &QX_XML);
+}
+
+static int minimax_try(ToolStream *ts, int final) {
+    return xml_section_try(ts, final, &MM_XML);
 }
 
 /* Harmony: the reasoning side (keep_reasoning), as put_content. */
@@ -2204,6 +2271,7 @@ static void step(ToolStream *ts, int final) {
                                : ts->fmt == TOOL_FMT_KIMI ? KIMI_SECTION
                                : ts->fmt == TOOL_FMT_COMMAND_R ? CR_ACTION
                                : ts->fmt == TOOL_FMT_LFM2 ? LF_OPEN
+                               : ts->fmt == TOOL_FMT_MINIMAX ? MM_XML.open
                                : ts->fmt == TOOL_FMT_GRANITE ? GR_TAG : MS_TAG);
             if (ts->mode == TS_TEXT) {
                 if (final) { put_content(ts, ts->buf, ts->len); buf_drop(ts, ts->len); }
@@ -2226,6 +2294,7 @@ static void step(ToolStream *ts, int final) {
                  : ts->fmt == TOOL_FMT_COMMAND_R7B ? command_r7b_try(ts, final)
                  : ts->fmt == TOOL_FMT_LFM2 ? lfm2_try(ts, final)
                  : ts->fmt == TOOL_FMT_LLAMA4 ? llama4_try(ts, final)
+                 : ts->fmt == TOOL_FMT_MINIMAX ? minimax_try(ts, final)
                  : ts->fmt == TOOL_FMT_GEMMA4 ? gemma4_try(ts, final)
                  : ts->fmt == TOOL_FMT_LLAMA3 ? llama3_try(ts, final) : mistral_try(ts, final);
         if (!took || ts->len == 0) return;

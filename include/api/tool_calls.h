@@ -61,6 +61,10 @@
  *   TOOL_FMT_LLAMA4        Llama 4: the whole reply is [N(k=V, ...), ...], maybe inside
  *                          <|python_start|> ... <|python_end|> (vLLM's
  *                          llama4_pythonic_tool_parser.py)
+ *   TOOL_FMT_MINIMAX       MiniMax-M2: <minimax:tool_call>\n<invoke name="N"><parameter
+ *                          name="K">V</parameter>...</invoke>\n...</minimax:tool_call>,
+ *                          several calls per section, V typed as TOOL_FMT_QWEN_XML's
+ *                          (SGLang's minimax_m2.py)
  *
  * A template that names none of these markers gets TOOL_FMT_HERMES when its
  * vocabulary has the <tool_call> token, likewise for <|python_tag|> and
@@ -96,7 +100,8 @@ typedef enum {
     TOOL_FMT_COMMAND_R7B,
     TOOL_FMT_GRANITE,
     TOOL_FMT_LFM2,
-    TOOL_FMT_LLAMA4
+    TOOL_FMT_LLAMA4,
+    TOOL_FMT_MINIMAX
 } ToolFormat;
 
 ToolFormat tool_format_detect(const char *chat_template, const Tokenizer *tok);
@@ -154,7 +159,7 @@ typedef struct {
     int        n_calls;
     unsigned long long seed;   /* call ids */
     int        oom;
-    struct JsonValue *tools;   /* the offered tools (TOOL_FMT_QWEN_XML, _GLM), or NULL */
+    struct JsonValue *tools;   /* the offered tools (TOOL_FMT_QWEN_XML, _GLM, _MINIMAX), or NULL */
     /* TOOL_FMT_HARMONY with keep_reasoning: analysis messages go here
      * instead of into content (reasoning_format deepseek). */
     int        keep_reasoning;
@@ -166,7 +171,8 @@ typedef struct {
 
 void tool_stream_init(ToolStream *ts, ToolFormat f, unsigned long long id_seed);
 /* The normalised tools (tools_normalize) whose parameter schemas type the
- * values of TOOL_FMT_QWEN_XML and TOOL_FMT_GLM calls; without them every value is a string.
+ * values of TOOL_FMT_QWEN_XML, TOOL_FMT_GLM and TOOL_FMT_MINIMAX calls; without them every
+ * value is a string.
  * Call before the first feed. Returns 0, or -1 when the text does not parse
  * (out of memory). */
 int tool_stream_set_tools(ToolStream *ts, const char *tools_json);

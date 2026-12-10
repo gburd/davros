@@ -4,6 +4,14 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: MiniMax-M2 tool calls (row 3-91 item 8, wip/w9-tools4)
+
+- What: TOOL_FMT_MINIMAX (`<minimax:tool_call>` with several `<invoke name=...>` `<parameter
+  name=...>` calls per section). Qwen XML's call reader became xml_section_try(), driven by an
+  XmlCallFmt of markers, and both formats use it; values typed by the schema as before.
+- Why: the owner requires tool calls from every family davros runs (minimax-m2 arch).
+- Where: api/tool_calls.c; tests test_tool_calls, test_tool_replay.
+
 ### 2026-12-10: LFM2 and Llama 4 pythonic tool calls (row 3-91 item 7, wip/w9-tools4)
 
 - What: one Python call-list reader (py_list(), values as Python or JSON literals) for TOOL_FMT_LFM2

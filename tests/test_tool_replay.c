@@ -182,6 +182,9 @@ static void test_template_round_trip(void) {
         /* Llama 4's template writes every value as a quoted string. */
         { "tests/assets/tool_templates/Llama-4-Scout-17B-16E-Instruct.jinja", TOOL_FMT_LLAMA4,
           "[get_weather(city=\"Paris\"), get_weather(city=\"Lyon\")]" },
+        { "tests/assets/chat_templates/MiniMax-M2.jinja", TOOL_FMT_MINIMAX,
+          "<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">Paris"
+          "</parameter>\n<parameter name=\"days\">3</parameter>\n</invoke>\n</minimax:tool_call>" },
     };
     for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
         char *tmpl = slurp(c[i].tmpl);

@@ -476,6 +476,23 @@ static void test_pythonic(void) {
                     "It is sunny [see get_time()].", NULL, 0, "llama4: text first is content");
 }
 
+/* MiniMax-M2: one section, calls as <invoke name="N">, values typed by the
+ * schema as Qwen XML's (the layout its template writes, MiniMax-M2.jinja:104-120). */
+static void test_minimax(void) {
+    static const Want M[] = { { "get_weather", "{\"location\":\"Paris\",\"unit\":\"celsius\"}" },
+                              { "f", "{\"count\":3,\"label\":\"a <b>\"}" } };
+    check_tools_steps(TOOL_FMT_MINIMAX, QX_TOOLS,
+                      "Checking.\n<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter "
+                      "name=\"location\">Paris</parameter>\n<parameter name=\"unit\">celsius"
+                      "</parameter>\n</invoke>\n<invoke name=\"f\"><parameter name=\"count\">3"
+                      "</parameter>\n<parameter name=\"label\">a <b></parameter>\n</invoke>\n"
+                      "</minimax:tool_call>",
+                      "Checking.\n", M, 2, "minimax: content, two typed calls in one section");
+    static const char *BAD = "<minimax:tool_call>\n<invoke name=\"get_weather\"><parameter "
+                             "name=\"location\">Paris</invoke>\n</minimax:tool_call>";
+    check_all_steps(TOOL_FMT_MINIMAX, BAD, BAD, NULL, 0, "minimax: an unclosed parameter is content");
+}
+
 static void test_ids_and_json(void) {
     ToolStream ts;
     tool_stream_init(&ts, TOOL_FMT_HERMES, 99);
@@ -666,6 +683,10 @@ static void test_grammars(void) {
         { TOOL_FMT_LFM2, "<|tool_call_start|>[get_weather(location='Paris', unit=\"celsius\")]"
           "<|tool_call_end|>", "<|tool_call_start|>[get_time(tz='CET')]<|tool_call_end|>" },
         { TOOL_FMT_LLAMA4, "[get_weather(location=\"Paris\")]", "[get_time(tz=\"CET\")]" },
+        { TOOL_FMT_MINIMAX, "<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter "
+          "name=\"location\">Paris</parameter>\n</invoke>\n</minimax:tool_call>",
+          "<minimax:tool_call>\n<invoke name=\"get_time\">\n<parameter name=\"tz\">CET</parameter>\n"
+          "</invoke>\n</minimax:tool_call>" },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         char *any = tool_grammar(cases[i].f, TOOLS, NULL, 0, 0, err, sizeof(err));
@@ -785,6 +806,7 @@ static void test_detect(void) {
         { "tests/assets/chat_templates/LFM2.5-Instruct.jinja", TOOL_FMT_LFM2 },
         { "tests/assets/chat_templates/LFM3.jinja", TOOL_FMT_QWEN_XML },
         { "tests/assets/tool_templates/Llama-4-Scout-17B-16E-Instruct.jinja", TOOL_FMT_LLAMA4 },
+        { "tests/assets/chat_templates/MiniMax-M2.jinja", TOOL_FMT_MINIMAX },
     };
     for (size_t i = 0; i < sizeof(fam) / sizeof(fam[0]); i++) {
         FILE *f = fopen(fam[i].file, "rb");
@@ -810,6 +832,7 @@ int main(void) {
     RUN_TEST(test_command_r);
     RUN_TEST(test_granite);
     RUN_TEST(test_pythonic);
+    RUN_TEST(test_minimax);
     RUN_TEST(test_ids_and_json);
     RUN_TEST(test_normalize);
     RUN_TEST(test_grammars);
