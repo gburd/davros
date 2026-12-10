@@ -546,6 +546,12 @@ int transformer_rows_supported(const TransformerWeights *w, const MoEConfig *mc)
   return 1;
 }
 
+int transformer_spec_rollback(const TransformerWeights *w, const MoEConfig *mc) {
+  if (!moe_is_recurrent(mc)) return 1;
+  return mc->has_linear_attn && !mc->is_ssm && !mc->is_nemotron_h && !mc->is_rwkv7 &&
+         !(w && w->q4);
+}
+
 int transformer_forward_multi_supported(const TransformerWeights *w, const MoEConfig *mc) {
   return !dist_plan_active() && transformer_rows_supported(w, mc);
 }

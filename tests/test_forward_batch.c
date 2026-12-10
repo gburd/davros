@@ -26,6 +26,7 @@
 #include "kv_cache/kv_quant_ops.h"
 #include "kv_cache/kv_strategy.h"
 #include "transformer/attention.h"
+#include "transformer/qwen35_attention.h"
 #include "transformer/attn_tiled.h"
 #include "threading/thread_pool.h"
 #include "math/act_rows.h"
@@ -1622,6 +1623,85 @@ static void test_qwen35_multi_matches_sequential(void) {
     free_hybrid_model(&w, &hb);
 }
 
+/* Each linear-attention layer's conv history and recurrence of a and b:
+ * equal bits. */
+static int q35_states_equal(const RunState *a, const RunState *b, const MoEConfig *mc) {
+    for (int l = 0; l < H_LAYERS; l++) {
+        if (q35_layer_is_full_attn(mc, l)) continue;
+        if (memcmp(a->q35_conv_state[l], b->q35_conv_state[l], 3 * H_CONV * sizeof(float)) ||
+            memcmp(a->q35_recur_state[l], b->q35_recur_state[l],
+                   (size_t)H_T * H_S * H_S * sizeof(float)))
+            return 0;
+    }
+    return 1;
+}
+
+/* Speculative decoding on Qwen3.5 (ROADMAP 3.7): a step of a decode row and
+ * three draft rows, the drafts armed in the state's rollback record, then
+ * settled at keep = 0..3 kept, leaves the state (conv history and
+ * recurrence, every linear layer) and the next token's logits with the
+ * bits of a state that ran only the decode row and the kept drafts: the
+ * drafts in one rows call (the verifier's step) and one row at a time (a
+ * draft model's passes), with and without a pool. */
+static void test_qwen35_rollback_matches_kept_rows(void) {
+    tn_simd_init();
+    Config cfg;
+    TransformerWeights w;
+    MoEConfig mc;
+    HybridBufs hb;
+    build_hybrid_model(&cfg, &w, &mc, &hb);
+    ThreadPool *tp2 = threadpool_create(2);
+    SpecBatchScratch sb;
+    TEST_ASSERT(spec_batch_scratch_alloc(&sb, &cfg, 4) == TN_OK, "scratch for 4 rows");
+    const int hist[3] = {1, 4, 2}, toks[4] = {5, 0, 7, 3}, pos[4] = {3, 4, 5, 6};
+    int ok = 1, runs = 0;
+    for (int mode = 0; mode < 4; mode++) {
+        const int rows = mode & 1;
+        ThreadPool *tp = mode & 2 ? tp2 : NULL;
+        for (int keep = 0; keep <= 3; keep++) {
+            RunState ref, rb;
+            TEST_ASSERT(run_state_alloc_model(&ref, &cfg, &mc, cfg.seq_len) == TN_OK &&
+                            run_state_alloc_model(&rb, &cfg, &mc, cfg.seq_len) == TN_OK,
+                        "rollback states");
+            sw_init(&ref.sw, cfg.seq_len, 0);
+            sw_init(&rb.sw, cfg.seq_len, 0);
+            for (int p = 0; p < 3; p++) {
+                transformer_forward(hist[p], p, &cfg, &w, &ref, &mc, tp);
+                transformer_forward(hist[p], p, &cfg, &w, &rb, &mc, tp);
+            }
+            for (int k = 0; k <= keep; k++)
+                transformer_forward(toks[k], pos[k], &cfg, &w, &ref, &mc, tp);
+            TEST_ASSERT(q35_rollback_reserve(&rb, &cfg, &mc, 4) == TN_OK, "reserve");
+            TEST_ASSERT_EQ(q35_rollback_arm(&rb, 4, 3), 3, "arm three draft rows");
+            if (rows) {
+                RunState *st[4] = {&rb, &rb, &rb, &rb};
+                float lg[4][H_VOCAB];
+                TEST_ASSERT(transformer_forward_multi(toks, pos, st, 4, &cfg, &w, &sb, &mc, tp,
+                                                      (float *)lg) == TN_OK, "the verify step");
+            } else {
+                for (int k = 0; k < 4; k++)
+                    transformer_forward(toks[k], pos[k], &cfg, &w, &rb, &mc, tp);
+            }
+            qwen35_rollback_settle(&rb, &cfg, &mc, keep);
+            ok &= q35_states_equal(&ref, &rb, &mc);
+            float a[H_VOCAB];
+            memcpy(a, transformer_forward(9, 4 + keep, &cfg, &w, &ref, &mc, tp), sizeof(a));
+            ok &= memcmp(a, transformer_forward(9, 4 + keep, &cfg, &w, &rb, &mc, tp),
+                         sizeof(a)) == 0;
+            runs++;
+            run_state_free_model(&ref, &cfg, &mc);
+            run_state_free_model(&rb, &cfg, &mc);
+        }
+    }
+    TEST_ASSERT(ok, "a settled Qwen3.5 state equals one that ran only the kept rows (bits; "
+                    "rows and one row at a time, 0-3 kept)");
+    TEST_ASSERT_EQ(runs, 16, "every case ran");
+    TEST_ASSERT(transformer_spec_rollback(&w, &mc), "Qwen3.5 can take drafts");
+    spec_batch_scratch_free(&sb);
+    threadpool_destroy(tp2);
+    free_hybrid_model(&w, &hb);
+}
+
 int main(void) {
     /* Force the AVX2 (exact float32) dispatch tier, not VNNI: on a VNNI
      * capable host, tn_simd_init()'s default tier quantizes activations to
@@ -1653,6 +1733,7 @@ int main(void) {
     RUN_TEST(test_qwen3moe_multi_matches_sequential);
     RUN_TEST(test_qwen3moe_paged_matches_contiguous);
     RUN_TEST(test_qwen35_multi_matches_sequential);
+    RUN_TEST(test_qwen35_rollback_matches_kept_rows);
     RUN_TEST(test_qwen35_paged_matches_contiguous);
     TEST_SUMMARY();
 }

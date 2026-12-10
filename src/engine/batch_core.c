@@ -14,6 +14,7 @@
 #include "transformer/encoder.h"
 #include "transformer/forward.h"
 #include "transformer/nemotron_h.h"
+#include "transformer/qwen35_attention.h"
 #include "speculative/spec_scratch.h"
 #include "core/run_state.h"
 #include "kv_cache/kv_pool.h"
@@ -324,6 +325,7 @@ struct BatchCore {
 int batch_core_supported(const TransformerWeights *w, const MoEConfig *mc) {
     return transformer_forward_multi_supported(w, mc);
 }
+
 
 /* Paged KV: device parts keep their own KV. MLA and Qwen3.5 page their
  * own row shapes (kv_pool_shape_for); Mamba and Nemotron-H keep
@@ -1611,6 +1613,14 @@ static void consume_session(BatchCore *bc, Group *gr, int o, int r, int out, Ter
         if (id >= 0) gen_session_consume_id(g, id);
         else gen_session_consume(g, lg);
     }
+    /* The draft rows the verifier rejected leave the recurrent state. A
+     * failed step may not have run them: its job ends, and the next one
+     * starts at position 0, which clears the state. */
+    if (proposed && bc->recurrent) {
+        RunState *s = bc->slots[gr->order[o]].s;
+        if (err == TN_OK) qwen35_rollback_settle(s, bc->cfg, bc->mc, accepted);
+        else (void)q35_rollback_arm(s, 0, 0);
+    }
     if (accepted) atomic_fetch_add_explicit(&bc->spec_accepted, accepted, memory_order_relaxed);
     bc->slots[gr->order[o]].sp_kept = accepted;   /* the slot's own field: no other task writes it */
 }
@@ -1769,6 +1779,12 @@ static int spec_room(const BatchCore *bc, const Group *gr, const Slot *sl, int p
     return k < room ? k : room;
 }
 
+/* The most draft rows a step gives one sequence. */
+static int spec_depth_max(const BatchCore *bc) {
+    return bc->opt.spec_tokens < SPEC_POLICY_MAX_DEPTH ? bc->opt.spec_tokens
+                                                       : SPEC_POLICY_MAX_DEPTH;
+}
+
 /* Paged: blocks for slot sl's draft rows up to position last, from free
  * blocks only while one stays free for every running job's next row: a
  * draft never preempts a request. Returns the draft rows covered. */
@@ -1799,6 +1815,10 @@ static int plan_drafts(BatchCore *bc, Group *gr, int pick, int at, int room) {
         d = spec_ngram_propose(known, n_known, k, gr->row_tok + at + 1);
     }
     if (d > 0 && bc->paged) d = spec_blocks(bc, sl, pos, d);
+    /* A recurrent state drafts only with a record to undo the rows. */
+    if (d > 0 && bc->recurrent &&
+        q35_rollback_reserve(sl->s, bc->cfg, bc->mc, spec_depth_max(bc)) != TN_OK)
+        d = 0;
     for (int j = 1; j <= d; j++) gr->row_pos[at + j] = pos + j;
     return d;
 }
@@ -1830,6 +1850,33 @@ static int draft_pass(BatchCore *bc, int n) {
     return 0;
 }
 
+/* A recurrent draft (Qwen3.5 linear attention): slot sl's draft state ran
+ * its dpc's tokens, the last of them the previous step's proposals, which
+ * its rollback record armed. Returns how many of the dpc's tokens the
+ * state keeps, given lcp (at most dpc.n) of them still the sequence's:
+ * lcp, with the proposals past it undone; lcp when nothing is armed and it
+ * is all of them; else 0 (recompute from the start, where position 0
+ * clears the state). Leaves the record disarmed. */
+static int draft_rewind(Slot *sl, const Config *dc, const MoEConfig *dmc, int lcp) {
+    const Q35Rollback *rb = sl->ds->q35_rb;
+    if (rb && rb->n > 0 && lcp >= rb->p0) {
+        qwen35_rollback_settle(sl->ds, dc, dmc, lcp - rb->p0);
+        return lcp;
+    }
+    (void)q35_rollback_arm(sl->ds, 0, 0);
+    return lcp == sl->dpc.n ? lcp : 0;
+}
+
+/* After a failed draft pass: slot sl proposes nothing this step, and a
+ * recurrent draft state, which the pass may have advanced past its dpc,
+ * recomputes from the start next time. */
+static void draft_drop(Slot *sl, int recurrent) {
+    sl->n_dprop = 0;
+    if (!recurrent) return;
+    (void)q35_rollback_arm(sl->ds, 0, 0);
+    prefix_cache_truncate(&sl->dpc, 0);
+}
+
 /* Draft model, before group gi's plan: every slot of gi that decodes and
  * may draft gets its proposal (dprop, up to its spec_room). First the
  * draft catches up on the tokens of the sequence its KV lacks (prompt
@@ -1842,7 +1889,7 @@ static int draft_pass(BatchCore *bc, int n) {
  * drops the draft otherwise. */
 static void draft_propose(BatchCore *bc, int gi) {
     const Group *gr = &bc->grp[gi];
-    const int cap = bc->opt.max_batch_rows;
+    const int cap = bc->opt.max_batch_rows, recurrent = moe_is_recurrent(bc->opt.draft_mc);
     int n_who = 0;
     for (int i = gr->s0; i < gr->s1; i++) {
         Slot *sl = &bc->slots[i];
@@ -1857,6 +1904,11 @@ static void draft_propose(BatchCore *bc, int gi) {
         const int *known = gen_session_known_tokens(&sl->job->g, &nk);
         int lcp = prefix_cache_match(&sl->dpc, known, nk);
         if (lcp > nk - 1) lcp = nk - 1;   /* its last token is forwarded for the logits */
+        if (recurrent) {
+            lcp = draft_rewind(sl, bc->opt.draft_cfg, bc->opt.draft_mc, lcp);
+            /* This step's proposals, from position nk on, can be undone. */
+            (void)q35_rollback_arm(sl->ds, nk, sl->d_want - 1);
+        }
         prefix_cache_truncate(&sl->dpc, lcp);
         sl->d_known = nk;
         run_state_kv_reserve(sl->ds, bc->opt.draft_cfg, pos + sl->d_want);
@@ -1881,7 +1933,7 @@ static void draft_propose(BatchCore *bc, int gi) {
         }
         if (n == 0) break;
         if (draft_pass(bc, n) != 0) {
-            for (int w = 0; w < n_who; w++) bc->slots[bc->d_who[w]].n_dprop = 0;
+            for (int w = 0; w < n_who; w++) draft_drop(&bc->slots[bc->d_who[w]], recurrent);
             return;
         }
     }
@@ -1898,7 +1950,11 @@ static void draft_propose(BatchCore *bc, int gi) {
             bc->d_want[n] = 1;
             n++;
         }
-        if (n == 0 || draft_pass(bc, n) != 0) break;
+        if (n == 0) break;
+        if (draft_pass(bc, n) != 0) {
+            for (int w = 0; recurrent && w < n_who; w++) draft_drop(&bc->slots[bc->d_who[w]], 1);
+            break;
+        }
     }
 }
 
@@ -2286,6 +2342,20 @@ static void prefill_collect(BatchCore *bc) {
     step_cpu_finish(bc, bc->pf_slot, bc->pf_t0, TN_OK);
 }
 
+/* A recurrent model's step: each session's draft rows (after its decode
+ * row) arm its state's rollback record, which consume_session settles with
+ * the rows the verifier kept; a session without draft rows disarms it. */
+static void arm_rollbacks(BatchCore *bc, const Group *gr) {
+    for (int o = 0, r = 0; o < gr->n_order; o++) {
+        const int n = gr->count[gr->order[o]];
+        int d = 0, p0 = 0;
+        for (int k = 0; k < n; k++)
+            if (gr->row_spec[r + k] && d++ == 0) p0 = gr->row_pos[r + k];
+        (void)q35_rollback_arm(bc->slots[gr->order[o]].s, p0, d);
+        r += n;
+    }
+}
+
 /* The CPU forward pass over every active job (no parts): one row (a lone
  * job decoding) runs the single-sequence forward, ~5% faster than a
  * one-row batch and exactly what generate_ex runs. A prompt chunk may run
@@ -2318,6 +2388,7 @@ static int step_cpu(BatchCore *bc, int may_fence, DvFence *fence) {
     }
     TernaryError err = TN_OK;
     float *single = NULL;
+    if (bc->recurrent) arm_rollbacks(bc, gr);
     /* A row left alone by the device's chunk keeps the batched kernels it
      * would have had beside the chunk: the device changes no row's bits. */
     if (gr->rows == 1 && pf < 0 && !gr->row_pool[0]) {
@@ -3316,7 +3387,8 @@ static int group_alloc(BatchCore *bc, int gi, int rows, int n) {
 static TernaryError draft_alloc(BatchCore *bc, int max_seq) {
     const Config *dc = bc->opt.draft_cfg;
     int n = bc->opt.n_slots, rows = bc->opt.max_batch_rows, k = bc->opt.spec_tokens > 0 ? bc->opt.spec_tokens : 1;
-    if (dc->vocab_size != bc->cfg->vocab_size || moe_is_recurrent(bc->opt.draft_mc) ||
+    if (dc->vocab_size != bc->cfg->vocab_size ||
+        !transformer_spec_rollback(bc->opt.draft_w, bc->opt.draft_mc) ||
         !transformer_forward_multi_supported(bc->opt.draft_w, bc->opt.draft_mc))
         return TN_ERR_UNSUPPORTED;
     bc->d_tok = (int *)malloc((size_t)rows * sizeof(int));
@@ -3342,6 +3414,10 @@ static TernaryError draft_alloc(BatchCore *bc, int max_seq) {
         }
         sw_init(&sl->ds->sw, sl->ds->max_seq_len, 0);
         if (prefix_cache_init(&sl->dpc, sl->ds->max_seq_len) != 0) return TN_ERR_OOM;
+        /* A recurrent draft undoes the proposals the verifier rejects. */
+        if (moe_is_recurrent(bc->opt.draft_mc) &&
+            q35_rollback_reserve(sl->ds, dc, bc->opt.draft_mc, spec_depth_max(bc)) != TN_OK)
+            return TN_ERR_OOM;
     }
     return TN_OK;
 }
@@ -3417,10 +3493,10 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     if (bc->opt.spec_tokens < 0) bc->opt.spec_tokens = 0;
     /* Wanted rows per step: each slot's last prompt row or decode row,
      * and its draft rows (at most the policy's depth). */
-    int depth = bc->opt.spec_tokens < SPEC_POLICY_MAX_DEPTH ? bc->opt.spec_tokens : SPEC_POLICY_MAX_DEPTH;
+    int depth = spec_depth_max(bc);
     bc->logits = (float *)malloc((size_t)n * (size_t)(1 + depth) * (size_t)cfg->vocab_size * sizeof(float));
     if (opt->n_parts) bc->pstore = NULL;   /* snapshots copy host KV; the parts hold their own */
-    bc->spec_ok = !moe_is_recurrent(mc);   /* a rejected row would advance a recurrent state */
+    bc->spec_ok = transformer_spec_rollback(w, mc);
     bc->paged = batch_core_paged(mc, opt);
     bc->recurrent = moe_is_recurrent(mc);
     if (bc->paged && !opt->kv_block_size) bc->opt.kv_block_size = BATCH_CORE_KV_BLOCK_DEFAULT;

@@ -311,18 +311,24 @@ static void q35_linear_qk_norm(float *conv_out, int n_k_heads, int state_sz, flo
 }
 
 /* Step 6, v-head hv of one token: the gated delta-rule recurrence on its
- * persistent state S ([state_sz][state_sz], [i][d]) and the read-out into
- * out_h. conv_out is the token's normalized [q | k | v]. */
-static void q35_delta_head(float *S, const float *conv_out, int hv, int kh, int n_k_heads,
-                           int state_sz, float gamma, float bh, float *out_h) {
+ * persistent state ([state_sz][state_sz], [i][d]) and the read-out into
+ * out_h (NULL: none). conv_out is the token's normalized [q | k | v]. The
+ * state is read from S_in and written to S: the same buffer, or out of
+ * place for a draft row (Q35Rollback). */
+static void q35_delta_head(float *S, const float *S_in, const float *conv_out, int hv, int kh,
+                           int n_k_heads, int state_sz, float gamma, float bh, float *out_h) {
     const int key_dim = n_k_heads * state_sz;
     const float *q_h = conv_out + (size_t)kh * state_sz;
     const float *k_h = conv_out + key_dim + (size_t)kh * state_sz;
     const float *v_h = conv_out + 2 * key_dim + (size_t)hv * state_sz;
     const float q_scale = 1.0f / sqrtf((float)state_sz);
 
-    /* decay */
-    for (int idx = 0; idx < state_sz * state_sz; idx++) S[idx] *= gamma;
+    /* decay (two loops: one with S_in == S would fail a vectorizer's
+     * overlap check and run scalar) */
+    if (S_in != S)
+        for (int idx = 0; idx < state_sz * state_sz; idx++) S[idx] = S_in[idx] * gamma;
+    else
+        for (int idx = 0; idx < state_sz * state_sz; idx++) S[idx] *= gamma;
 
     /* v_pred[d] = sum_i S[i][d]*k[i]; delta[d] = beta*(v[d]-v_pred[d]) */
     float v_pred[Q35_MAX_HEAD_DIM];
@@ -343,7 +349,8 @@ static void q35_delta_head(float *S, const float *conv_out, int hv, int kh, int 
         for (int d = 0; d < state_sz; d++) Srow[d] += ki * delta[d];
     }
 
-    /* read out: out[d] = sum_i S[i][d] * (q[i]*q_scale) */
+    /* read out: out[d] = sum_i S[i][d] * (q[i]*q_scale); none for a replay */
+    if (!out_h) return;
     for (int d = 0; d < state_sz; d++) out_h[d] = 0.0f;
     for (int i = 0; i < state_sz; i++) {
         float qi = q_h[i] * q_scale;
@@ -362,6 +369,58 @@ static void q35_gated_norm_head(float *out_h, const float *z_h, const float *nor
         const float g = 1.0f / (1.0f + expf(-z_h[d]));
         out_h[d] *= sigmoid_gate ? g : z_h[d] * g; /* SiLU(z) */
     }
+}
+
+/* ── Draft rows' rollback record (Q35Rollback, run_state.h) ────────────────
+ * While s's record is armed, every row at a position in [p0, p0 + n) is a
+ * draft row: its conv sample, and for a replay its recurrence's inputs,
+ * are recorded, and its recurrence runs out of place, so the state before
+ * p0 survives the step until qwen35_rollback_settle says how many rows
+ * the verifier kept. Rows before p0 (the decode row) run as before. */
+
+/* The armed row index of s's row at pos, or -1 (none armed, or outside). */
+static inline int q35_rb_row(const RunState *s, int pos) {
+    const Q35Rollback *rb = s->q35_rb;
+    if (!rb || rb->n <= 0) return -1;
+    const int j = pos - rb->p0;
+    return j >= 0 && j < rb->n ? j : -1;
+}
+
+/* Channel c of armed row j in layer (linear index li): the history before
+ * p0 (row 0, before its conv slides it) and the row's pre-conv sample x. */
+static inline void q35_rb_conv(RunState *s, int layer, int li, int j, int c, int conv_dim,
+                               int conv_k, float x) {
+    Q35Rollback *rb = s->q35_rb;
+    if (j == 0) {
+        const float *h = s->q35_conv_state[layer];
+        float *h0 = rb->conv0 + (size_t)li * (size_t)(conv_k - 1) * conv_dim;
+        for (int i = 0; i < conv_k - 1; i++)
+            h0[(size_t)i * conv_dim + c] = h[(size_t)i * conv_dim + c];
+    }
+    rb->x[((size_t)j * rb->n_lin + li) * conv_dim + c] = x;
+}
+
+/* A replay record's inputs to armed row j's recurrence (layer li): its
+ * normed conv output and each v-head's decay and beta. */
+static inline void q35_rb_inputs(RunState *s, int li, int j, const float *conv_out,
+                                 const float *g, const float *beta, int conv_dim, int n_v) {
+    Q35Rollback *rb = s->q35_rb;
+    const size_t r = (size_t)j * rb->n_lin + li;
+    memcpy(rb->xn + r * conv_dim, conv_out, (size_t)conv_dim * sizeof(float));
+    memcpy(rb->gb + r * 2 * n_v, g, (size_t)n_v * sizeof(float));
+    memcpy(rb->gb + r * 2 * n_v + n_v, beta, (size_t)n_v * sizeof(float));
+}
+
+/* Where row j (q35_rb_row; -1: not armed) of layer reads and writes its
+ * recurrence: in place, or for an armed row out of place into the record's
+ * buffer, the first of them from the state before p0. */
+static inline void q35_rb_states(RunState *s, int layer, int j, const float **in, float **out) {
+    if (j < 0) {
+        *in = *out = s->q35_recur_state[layer];
+        return;
+    }
+    *out = s->q35_rb->buf[layer];
+    *in = j == 0 ? s->q35_recur_state[layer] : *out;
 }
 
 static void q35_linear_attn_forward(RunState *s, const TransformerWeights *w,
@@ -419,9 +478,13 @@ static void q35_linear_attn_forward(RunState *s, const TransformerWeights *w,
 
     /* Step 4: depthwise causal conv1d (kernel=conv_k) + SiLU, per channel. */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-    for (int c = 0; c < conv_dim; c++)
+    const int rbj = q35_rb_row(s, pos);
+    const int li = q35_linear_index(mc, layer);
+    for (int c = 0; c < conv_dim; c++) {
+        if (rbj >= 0) q35_rb_conv(s, layer, li, rbj, c, conv_dim, conv_k, qkv_mixed[c]);
         conv_out[c] = q35_conv_channel(s->q35_conv_state[layer], conv_dim, c,
                                        w->q35_ssm_conv1d[layer], qkv_mixed[c], conv_k);
+    }
     if (t_step)
         tn_step_timing_add(TN_STEP_22_DELTANET_CONV, tn_step_timing_now_ns() - t_step);
 
@@ -429,8 +492,13 @@ static void q35_linear_attn_forward(RunState *s, const TransformerWeights *w,
      * (persistent state) — billed to the recurrence bucket together */
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     q35_linear_qk_norm(conv_out, n_k_heads, state_sz, eps);
+    if (rbj >= 0) q35_rb_inputs(s, li, rbj, conv_out, g_exp, beta, conv_dim, n_v_heads);
+    const float *S_in;
+    float *S_out;
+    q35_rb_states(s, layer, rbj, &S_in, &S_out);
+    const size_t head_sz = (size_t)state_sz * state_sz;
     for (int hv = 0; hv < n_v_heads; hv++)
-        q35_delta_head(s->q35_recur_state[layer] + (size_t)hv * state_sz * state_sz, conv_out, hv,
+        q35_delta_head(S_out + (size_t)hv * head_sz, S_in + (size_t)hv * head_sz, conv_out, hv,
                        q35_head_repeat_index(mc, hv, n_k_heads), n_k_heads, state_sz,
                        g_exp[hv], beta[hv],
                        core_out + (size_t)hv * state_sz);
@@ -485,6 +553,7 @@ static void q35_block_out(SpecBatchScratch *sb, const TransformerWeights *w, int
 
 /* [rows][...] scratch of one rows call, grown on the dispatching thread. */
 static TN_THREAD_LOCAL TnThreadBuf s_q35_rows_buf;
+static TN_THREAD_LOCAL TnThreadBuf s_q35_rbj_buf;   /* [rows] q35_rb_row of each */
 
 typedef struct {
     RunState *const *states;
@@ -493,6 +562,8 @@ typedef struct {
     const MoEConfig *mc;
     int layer, n, n_k_heads, n_v_heads, state_sz, conv_dim, conv_k, value_dim;
     int head_dim, kv_mul, n_kv_h, q_width, out_width;
+    int li;              /* the layer's linear index (q35_linear_index) */
+    const int *rbj;      /* [n] each row's armed index (q35_rb_row), -1: none */
     const float *q_all, *qkv_all, *g_all, *beta_all;
     float *conv_all, *core_all, *out_all;
 } Q35RowsArgs;
@@ -520,6 +591,9 @@ static void q35_rows_conv_task(void *arg, int thread_id, int start, int end) {
     for (int c = start; c < end; c++)
         for (int k = 0; k < a->n; k++) {
             const size_t r = (size_t)k * a->conv_dim;
+            if (a->rbj[k] >= 0)
+                q35_rb_conv(a->states[k], a->layer, a->li, a->rbj[k], c, a->conv_dim, a->conv_k,
+                            a->qkv_all[r + c]);
             a->conv_all[r + c] = q35_conv_channel(a->states[k]->q35_conv_state[a->layer],
                                                   a->conv_dim, c, kernel, a->qkv_all[r + c],
                                                   a->conv_k);
@@ -534,8 +608,11 @@ static void q35_rows_delta_task(void *arg, int thread_id, int start, int end) {
     const int ss = a->state_sz, nv = a->n_v_heads;
     for (int hv = start; hv < end; hv++)
         for (int k = 0; k < a->n; k++) {
-            float *S = a->states[k]->q35_recur_state[a->layer] + (size_t)hv * ss * ss;
-            q35_delta_head(S, a->conv_all + (size_t)k * a->conv_dim, hv,
+            const float *S_in;
+            float *S;
+            q35_rb_states(a->states[k], a->layer, a->rbj[k], &S_in, &S);
+            const size_t off = (size_t)hv * ss * ss;
+            q35_delta_head(S + off, S_in + off, a->conv_all + (size_t)k * a->conv_dim, hv,
                            q35_head_repeat_index(a->mc, hv, a->n_k_heads), a->n_k_heads, ss,
                            a->g_all[(size_t)k * nv + hv], a->beta_all[(size_t)k * nv + hv],
                            a->core_all + (size_t)k * a->value_dim + (size_t)hv * ss);
@@ -607,7 +684,7 @@ static void q35_full_rows(RunState *const *states, const int *pos_arr, SpecBatch
 
 static void q35_linear_rows(RunState *const *states, const int *pos_arr, SpecBatchScratch *sb,
                             const TransformerWeights *w, const Config *cfg, const MoEConfig *mc,
-                            int layer, int n, float *buf, ThreadPool *tp) {
+                            int layer, int n, float *buf, const int *rbj, ThreadPool *tp) {
     const int dim = cfg->dim, n_k_heads = mc->ssm_group_count, n_v_heads = mc->ssm_time_step_rank;
     const int state_sz = mc->ssm_state_size, value_dim = mc->ssm_inner_size;
     const int conv_dim = 2 * n_k_heads * state_sz + value_dim;
@@ -646,9 +723,15 @@ static void q35_linear_rows(RunState *const *states, const int *pos_arr, SpecBat
     a.conv_dim = conv_dim; a.conv_k = mc->ssm_conv_kernel; a.value_dim = value_dim;
     a.qkv_all = qkv_all; a.g_all = g_all; a.beta_all = beta_all;
     a.conv_all = conv_all; a.core_all = core_all;
+    a.li = q35_linear_index(mc, layer); a.rbj = rbj;
     threadpool_dispatch_chunked(tp, q35_rows_conv_task, &a, conv_dim, 0);
-    for (int k = 0; k < n; k++)
+    for (int k = 0; k < n; k++) {
         q35_linear_qk_norm(conv_all + (size_t)k * conv_dim, n_k_heads, state_sz, eps);
+        if (rbj[k] >= 0)
+            q35_rb_inputs(states[k], a.li, rbj[k], conv_all + (size_t)k * conv_dim,
+                          g_all + (size_t)k * n_v_heads, beta_all + (size_t)k * n_v_heads,
+                          conv_dim, n_v_heads);
+    }
     if (tp) threadpool_dispatch(tp, q35_rows_delta_task, &a, n_v_heads);
     else    q35_rows_delta_task(&a, 0, 0, n_v_heads);
 
@@ -677,12 +760,14 @@ TernaryError qwen35_attention_forward_rows(RunState *const *states, const int *p
     if (tn_size_mul3((size_t)n_tokens, q35_row_floats(cfg, mc), sizeof(float), &bytes))
         return TN_ERR_OOM;
     float *buf = (float *)tn_thread_buf(&s_q35_rows_buf, bytes);
-    if (!buf) return TN_ERR_OOM;
+    int *rbj = (int *)tn_thread_buf(&s_q35_rbj_buf, (size_t)n_tokens * sizeof(int));
+    if (!buf || !rbj) return TN_ERR_OOM;
+    for (int k = 0; k < n_tokens; k++) rbj[k] = q35_rb_row(states[k], pos_arr[k]);
     int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     if (q35_layer_is_full_attn(mc, layer))
         q35_full_rows(states, pos_arr, sb, w, cfg, mc, layer, n_tokens, buf, tp);
     else
-        q35_linear_rows(states, pos_arr, sb, w, cfg, mc, layer, n_tokens, buf, tp);
+        q35_linear_rows(states, pos_arr, sb, w, cfg, mc, layer, n_tokens, buf, rbj, tp);
     /* One bracket per call: the rows' steps interleave per row. */
     if (t_step) tn_step_timing_add(TN_STEP_11_ATTN_SCORE, tn_step_timing_now_ns() - t_step);
     return TN_OK;
@@ -696,4 +781,65 @@ void qwen35_attention_forward(RunState *s, const TransformerWeights *w,
     } else {
         q35_linear_attn_forward(s, w, cfg, mc, layer, pos, tp);
     }
+}
+
+/* Layer's conv history after the first keep armed rows: the last conv_k - 1
+ * samples of the history before p0 followed by those rows' samples. */
+static void q35_rb_conv_settle(RunState *s, int layer, int li, int keep, int conv_dim,
+                               int conv_k) {
+    const Q35Rollback *rb = s->q35_rb;
+    const size_t row = (size_t)conv_dim * sizeof(float);
+    const float *h0 = rb->conv0 + (size_t)li * (size_t)(conv_k - 1) * conv_dim;
+    float *h = s->q35_conv_state[layer];
+    for (int i = 0; i < conv_k - 1; i++) {
+        const int at = keep + i;   /* in [h0 rows, x rows] */
+        const float *src = at < conv_k - 1
+                         ? h0 + (size_t)at * conv_dim
+                         : rb->x + ((size_t)(at - (conv_k - 1)) * rb->n_lin + li) * conv_dim;
+        memcpy(h + (size_t)i * conv_dim, src, row);
+    }
+}
+
+/* Layer's recurrence after the first keep armed rows (keep > 0): with all
+ * kept, the record's buffer (swapped in); else the kept rows replayed in
+ * place on the state before p0 from their recorded inputs (q35_delta_head
+ * again, so the same bits). Measured on Qwen3.5-0.8B (arnold, 4 threads):
+ * 5-15 ms for 1-3 kept rows beside a 250 ms verify step; a copy of every
+ * row's recurrence instead settles in 0.2 ms but holds the draft depth's
+ * worth of recurrences per sequence (Qwen4: 63 MB each). */
+static void q35_rb_recur_settle(RunState *s, const MoEConfig *mc, int layer, int li, int keep,
+                                int conv_dim) {
+    Q35Rollback *rb = s->q35_rb;
+    const int n_k = mc->ssm_group_count, n_v = mc->ssm_time_step_rank, ss = mc->ssm_state_size;
+    if (keep == rb->n) {
+        float *t = s->q35_recur_state[layer];
+        s->q35_recur_state[layer] = rb->buf[layer];
+        rb->buf[layer] = t;
+        return;
+    }
+    float *S = s->q35_recur_state[layer];
+    for (int j = 0; j < keep; j++) {
+        const size_t r = (size_t)j * rb->n_lin + li;
+        const float *xn = rb->xn + r * conv_dim, *g = rb->gb + r * 2 * n_v;
+        for (int hv = 0; hv < n_v; hv++) {
+            float *Sh = S + (size_t)hv * ss * ss;
+            q35_delta_head(Sh, Sh, xn, hv, q35_head_repeat_index(mc, hv, n_k), n_k, ss, g[hv],
+                           g[n_v + hv], NULL);
+        }
+    }
+}
+
+void qwen35_rollback_settle(RunState *s, const Config *cfg, const MoEConfig *mc, int keep) {
+    Q35Rollback *rb = s ? s->q35_rb : NULL;
+    if (!rb || rb->n <= 0) return;
+    if (keep < 0) keep = 0;
+    if (keep > rb->n) keep = rb->n;
+    const int conv_dim = 2 * mc->ssm_group_count * mc->ssm_state_size + mc->ssm_inner_size;
+    for (int l = 0; l < cfg->n_layers; l++) {
+        if (q35_layer_is_full_attn(mc, l)) continue;
+        const int li = q35_linear_index(mc, l);
+        if (keep < rb->n) q35_rb_conv_settle(s, l, li, keep, conv_dim, mc->ssm_conv_kernel);
+        if (keep > 0) q35_rb_recur_settle(s, mc, l, li, keep, conv_dim);
+    }
+    rb->n = 0;
 }

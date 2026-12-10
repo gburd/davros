@@ -212,6 +212,13 @@ static inline int q35_full_index(const MoEConfig *mc, int layer) {
     return layer / interval;
 }
 
+/* Linear-attention layer `layer`'s index among the linear-attention layers
+ * (the rollback record's rows, Q35Rollback). */
+static inline int q35_linear_index(const MoEConfig *mc, int layer) {
+    int interval = mc->full_attention_interval > 0 ? mc->full_attention_interval : 4;
+    return layer - (layer + 1) / interval;
+}
+
 /* How many layers of n_layers are full-attention. */
 static inline int q35_full_layers(const MoEConfig *mc, int n_layers) {
     int n = 0;

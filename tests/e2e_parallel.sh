@@ -9,10 +9,16 @@
 # that --admission reserve on a tight pool preempts nothing, and that
 # --engines 2 serves the same text from both engines and keeps a repeated
 # prompt on the engine that cached it; --prompt-cache-admit second keeps a
-# prompt seen twice in the block cache past one-off prompts.
+# prompt seen twice in the block cache past one-off prompts. With a
+# recurrent model (Qwen3.5/3.6), --spec ngram and a draft model give the
+# text and logprobs of --spec off while the verifier rejects some drafts.
 #
 # Usage: tests/e2e_parallel.sh <dense-model.gguf> [contiguous-slot-model.gguf]
-# (the second: a Mamba or Nemotron-H file, for the --admission checks)
+#        [recurrent-model.gguf [its-draft.gguf]]
+# (the second: a Mamba or Nemotron-H file, for the --admission checks, or
+# ""; the third: a Qwen3.5/3.6 file for the recurrent speculation leg, the
+# fourth its draft, default the model itself; a smaller Qwen3.5, e.g.
+# Qwen3.5-0.8B for Qwen3.5-2B, makes the draft leg reject drafts too)
 # Requires real downloaded models; not part of `make test`.
 # E2E_PARALLEL_ARGS: extra flags for the parallel server only, e.g.
 # "--device vulkan" (the sequential reference stays on the CPU, so the GPU
@@ -22,6 +28,8 @@ set -u
 
 MODEL="${1:?usage: e2e_parallel.sh <dense-model.gguf> [contiguous-slot-model.gguf]}"
 FALLBACK_MODEL="${2:-}"
+RECURRENT_MODEL="${3:-}"
+RECURRENT_DRAFT="${4:-$RECURRENT_MODEL}"
 BIN="./davros"
 # shellcheck source=tests/e2e_warm.sh
 . "$(dirname "$0")/e2e_warm.sh"   # a first run's calibration, before the timed waits
@@ -575,6 +583,71 @@ print(p["slots"], p["admission"], p["kv_block_tokens"])')
         fail "contiguous-slot model: slots, admission, kv_block_tokens '$out' (want $N reserve 0)"
     fi
     stop_server
+fi
+
+# --- Speculative decoding on a recurrent model (ROADMAP 3.7): Qwen3.5's
+# DeltaNet and conv state undo the draft rows the verifier rejects
+# (Q35Rollback), so with prompt lookup and with a draft model each request's
+# text and every token's logprob equal --spec off's; drafts were rejected
+# as well as kept, so the undo ran (the draft leg rejects only with a
+# draft other than the model itself). ---
+if [ -n "$RECURRENT_MODEL" ]; then
+    rq() {   # tag: N concurrent requests -> $TMP/r<tag><i>.txt (code, content, logprobs)
+        local pids=''
+        for i in $(seq 1 "$N"); do
+            curl -s -o "$TMP/r$1$i.json" -w '%{http_code}' -X POST \
+                "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
+                -d "{\"messages\":[{\"role\":\"user\",\"content\":\"Repeat this list $((i + 2)) times exactly: alpha, beta, gamma, delta.\"}],\"max_tokens\":64,\"temperature\":0,\"logprobs\":true,\"chat_template_kwargs\":{\"enable_thinking\":false}}" \
+                > "$TMP/r$1$i.code" &
+            pids="$pids $!"
+        done
+        # shellcheck disable=SC2086  # a list of pids
+        wait $pids
+        for i in $(seq 1 "$N"); do
+            python3 -c 'import json, sys
+c = json.load(open(sys.argv[1]))["choices"][0]
+print(sys.argv[2], repr(c["message"].get("content")), [t["logprob"] for t in c["logprobs"]["content"]])' \
+                "$TMP/r$1$i.json" "$(cat "$TMP/r$1$i.code")" > "$TMP/r$1$i.txt" 2>/dev/null || echo bad > "$TMP/r$1$i.txt"
+        done
+    }
+    same_as_off() {   # tag -> how many of the N replies equal --spec off's
+        local k=0
+        for i in $(seq 1 "$N"); do cmp -s "$TMP/r$1$i.txt" "$TMP/roff$i.txt" && k=$((k + 1)); done
+        echo $k
+    }
+    drafts() {   # "proposed accepted" from /metrics
+        curl -s "http://127.0.0.1:$PORT/metrics" |
+            awk '/^davros_spec_proposed_total /{p=$2} /^davros_spec_accepted_total /{a=$2} END{print p+0, a+0}'
+    }
+    start_server "$RECURRENT_MODEL" --parallel "$N" --queue-size 8 --spec off || exit 1
+    rq off
+    stop_server
+    ok_off=$(grep -c '^200 ' "$TMP"/roff*.txt | awk -F: '{s+=$2} END{print s}')
+    [ "$ok_off" = "$N" ] || fail "recurrent --spec off: $ok_off of $N replies read"
+    for leg in ngram draft; do
+        if [ $leg = ngram ]; then
+            start_server "$RECURRENT_MODEL" --parallel "$N" --queue-size 8 --spec ngram --spec-tokens 4 || exit 1
+        else
+            start_server "$RECURRENT_MODEL" --parallel "$N" --queue-size 8 --draft-model "$RECURRENT_DRAFT" \
+                --spec-tokens 4 || exit 1
+        fi
+        spec=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["parallel"]["spec"])')
+        rq $leg
+        read -r prop acc <<< "$(drafts)"
+        stop_server
+        k=$(same_as_off $leg)
+        # The model as its own draft proposes only what it then picks.
+        want_rej=1; [ $leg = draft ] && [ "$RECURRENT_DRAFT" = "$RECURRENT_MODEL" ] && want_rej=0
+        if [ "$spec" = $leg ] && [ "$k" = "$N" ] && [ "$acc" -gt 0 ] &&
+           { [ $want_rej = 0 ] || [ "$prop" -gt "$acc" ]; }; then
+            pass "recurrent model, --spec $leg: $N requests, --spec off's text and logprobs ($prop drafts, $acc kept)"
+        else
+            fail "recurrent model, --spec $leg: /v1/config spec '$spec', $k of $N replies equal --spec off's, drafts $prop kept $acc (want some kept and some rejected)"
+            for i in $(seq 1 "$N"); do
+                cmp -s "$TMP/r$leg$i.txt" "$TMP/roff$i.txt" || { head -c 160 "$TMP/roff$i.txt"; echo; head -c 160 "$TMP/r$leg$i.txt"; echo; } >&2
+            done
+        fi
+    done
 fi
 
 echo

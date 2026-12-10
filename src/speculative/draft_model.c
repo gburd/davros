@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "tokenizer/tokenizer_gguf.h"
+#include "transformer/forward.h"
 
 TernaryError draft_model_load(DraftModel *dm, const char *draft_model_path,
                                int verifier_vocab_size, int max_seq_len_hint,
@@ -19,9 +20,11 @@ TernaryError draft_model_load(DraftModel *dm, const char *draft_model_path,
         return err;
     }
 
-    if (moe_is_recurrent(&lm.moe_config)) {
-        fprintf(stderr, "Draft model '%s' has recurrent state (Qwen3.5/3.6 linear attention or Mamba), "
-                "which speculative decoding's batched verify pass does not support.\n",
+    /* The server's batch core undoes a Qwen3.5/3.6 draft's rejected
+     * proposals (transformer_spec_rollback); other recurrent states cannot. */
+    if (!transformer_spec_rollback(&lm.weights, &lm.moe_config)) {
+        fprintf(stderr, "Draft model '%s' has recurrent state (Mamba, Nemotron-H, RWKV-7 or "
+                "Qwen4) that a rejected draft token cannot be taken back from.\n",
                 draft_model_path);
         loaded_model_free(&lm);
         return TN_ERR_UNSUPPORTED;

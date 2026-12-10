@@ -44,6 +44,7 @@
 #include "math/simd_dispatch.h"
 #include "threading/thread_pool.h"
 #include "tokenizer/tokenizer_gguf.h"
+#include "transformer/forward.h"
 #include "transformer/gen_params.h"
 
 #include <stdio.h>
@@ -168,10 +169,12 @@ static BatchCore *core(long long budget) {
  * preemption); and drafts were proposed and some accepted. The prompts
  * repeat themselves, so lookup finds continuations to propose. */
 static void test_spec_ngram(char (*sref)[N][2048]) {
-    /* A rejected draft row would have advanced a recurrent state, so the
-     * core drafts nothing for those models (BatchCore.spec_ok). */
-    if (moe_is_recurrent(&M.moe_config)) {
-        printf("  (recurrent model: no speculative decoding) spec checks skipped\n");
+    /* A rejected draft row would advance a recurrent state the core cannot
+     * undo (Mamba, Nemotron-H, RWKV-7, Qwen4), so it drafts nothing for
+     * those models (BatchCore.spec_ok); Qwen3.5's state steps back. */
+    if (!transformer_spec_rollback(&M.weights, &M.moe_config)) {
+        printf("  (recurrent model without a rollback: no speculative decoding) spec checks "
+               "skipped\n");
         return;
     }
     static char save[N][512], gref[N][2048], got[N][2048];

@@ -47,4 +47,12 @@ TernaryError qwen35_attention_forward_rows(RunState *const *states, const int *p
                                            const Config *cfg, const MoEConfig *mc, int layer,
                                            int n_tokens, ThreadPool *tp);
 
+/* Ends s's armed rollback record (q35_rollback_arm, run_state.h) after
+ * the step that ran its rows: s's linear-attention state becomes the state
+ * after the first `keep` of them (0: the state before p0; the record's n:
+ * all), with the bits running only those rows would give. Every armed row
+ * must have run. The full-attention layers' K/V past the kept rows stays,
+ * to be written over. A no-op for a state with no record armed. */
+void qwen35_rollback_settle(RunState *s, const Config *cfg, const MoEConfig *mc, int keep);
+
 #endif /* TN_QWEN35_ATTENTION_H */

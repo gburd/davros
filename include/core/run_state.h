@@ -23,6 +23,24 @@
 #define KV_SCALE_IDX(layer, head, pos, n_kv_heads, max_seq)                       \
   (((size_t)(layer) * (n_kv_heads) + (size_t)(head)) * (max_seq) + (size_t)(pos))
 
+/* Qwen3.5 linear attention: what undoing a sequence's draft rows needs
+ * (q35_rollback_reserve, q35_rollback_arm, qwen35_rollback_settle). Armed
+ * (n > 0) for the rows at positions [p0, p0 + n), the forward runs those
+ * rows' recurrences out of place, each row from where the row before left
+ * it into one buffer per layer (buf), so q35_recur_state keeps the state
+ * before p0; and it records each row's conv sample and its recurrence's
+ * inputs. A settle that keeps some of the rows replays them from those
+ * inputs. Per-row records are indexed by linear-attention layer
+ * (q35_linear_index). */
+typedef struct Q35Rollback {
+  int p0, n, cap, n_layers, n_lin;
+  float *conv0;   /* [n_lin][conv_k - 1][conv_dim]: each conv history before p0 */
+  float **buf;    /* [n_layers] a recurrence (NULL: a full-attention layer) */
+  float *x;       /* [cap][n_lin][conv_dim]: each row's pre-conv sample */
+  float *xn;      /* [cap][n_lin][conv_dim]: each row's normed conv output */
+  float *gb;      /* [cap][n_lin][2][n_v_heads]: each row's decay and beta */
+} Q35Rollback;
+
 /* A grow-only scratch buffer owned by a RunState (run_state_scratch()). */
 typedef struct {
   void  *p;    /* TN_SIMD_ALIGN-aligned, or NULL */
@@ -97,6 +115,7 @@ typedef struct {
   float  *q35_qkv, *q35_conv_out;   /* [conv_dim] before / after the conv1d */
   float  *q35_z, *q35_core_out;     /* [ssm_inner_size] gate, recurrence output */
   float  *q35_beta, *q35_alpha, *q35_g_exp;   /* [ssm_time_step_rank] */
+  Q35Rollback *q35_rb;      /* draft rows' record (speculative decoding), or NULL */
 
   /* Qwen3-MoE attention state (see MoEConfig.has_qk_norm). NULL for all
    * other models. Same class of fix as q35_key_cache above: this arch's
@@ -322,6 +341,17 @@ TernaryError q35_run_state_alloc_ex(RunState *s, const Config *cfg, const MoECon
  * Call before run_state_free() when has_linear_attn was true at alloc time.
  */
 void q35_run_state_free(RunState *s, const Config *cfg, const MoEConfig *mc);
+
+/* Gives s (q35_run_state_alloc state) a rollback record for up to `rows`
+ * rows a step (Q35Rollback), unarmed; a no-op when it has one that large.
+ * Freed by q35_run_state_free. TN_ERR_OOM leaves s without one. */
+TernaryError q35_rollback_reserve(RunState *s, const Config *cfg, const MoEConfig *mc, int rows);
+
+/* Arms s's record (q35_rollback_reserve; n at most its rows) for the rows
+ * at positions [p0, p0 + n): the forward passes record them as they run
+ * them, and qwen35_rollback_settle undoes the ones rejected. Returns n, or
+ * 0 (unarmed) for a state without a record or an n past it. */
+int q35_rollback_arm(RunState *s, int p0, int n);
 
 /* ---- Qwen3-MoE attention extension --------------------------------------- */
 

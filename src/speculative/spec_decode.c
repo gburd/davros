@@ -91,9 +91,10 @@ void speculative_generate_with_callback(const Config *cfg, const TransformerWeig
         fprintf(stderr, "[spec] Speculative decoding is not supported with --remote-layers -- refusing.\n");
         return;
     }
-    if (moe_is_recurrent(mc)) {
-        fprintf(stderr, "[spec] Speculative decoding is not supported for recurrent-state "
-                "models (Qwen3.5/3.6 linear attention, Mamba SSM) -- refusing.\n");
+    if (moe_is_recurrent(mc) || (draft && moe_is_recurrent(&draft->moe_config))) {
+        fprintf(stderr, "[spec] Speculative decoding in the CLI is not supported for "
+                "recurrent-state models (Qwen3.5/3.6 linear attention, Mamba SSM); the server "
+                "(--server --parallel 2 or more) drafts for Qwen3.5/3.6 -- refusing.\n");
         return;
     }
     if (s->current_pos != 0) {

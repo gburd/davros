@@ -4,6 +4,35 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-11. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: speculative decoding on Qwen3.5/3.6 (wip/w9-mtp, row 5-204 part 1)
+
+- What: a rollback record per RunState (`Q35Rollback`, `q35_rollback_reserve`/`_arm`,
+  `qwen35_rollback_settle`). While armed for a sequence's draft rows, the linear-attention
+  layers run those rows' recurrences out of place, so `q35_recur_state` keeps the state before
+  the drafts, and they record each row's pre-conv sample (and for the replay form the normed
+  conv output, decay and beta). A settle with the verifier's kept count rebuilds the conv
+  history from a copy taken at the first draft row plus the kept samples, and makes the
+  recurrence the one after the kept rows: none kept, nothing to do; all kept, a pointer swap;
+  some, a replay of the kept rows with `q35_delta_head` (same inputs, same bits). The batch
+  core arms each session's draft rows in `step_cpu` and settles in `consume_session`; a recurrent
+  draft model arms its proposal rows and settles at the next `draft_propose` to the prefix the
+  sequence kept. `transformer_spec_rollback()` replaces `!moe_is_recurrent()` for `spec_ok`,
+  `draft_alloc` and `draft_model_load`; the CLI loop (`speculative_generate`) still refuses.
+- Why: P0 item 4. Qwen4's MTP draft (5-204) needs the verifier to undo rejected rows over its
+  30 DeltaNet layers; the same lets Qwen3.5/3.6 take prompt lookup and any draft.
+- Replay, not snapshots: on Qwen3.5-0.8B (arnold, 4 threads, a 1 + 4 row verify step of
+  235-254 ms) a replay settles in 5-15 ms for 1-3 kept rows and 0.2 ms otherwise; a copy of
+  every draft row's recurrence settles in 0.2 ms always, but holds 151 MB a sequence against 19
+  MB (0.8B) and about 500 MB against 63 MB on Qwen4. Served throughput did not tell them apart
+  (paired ratio to master 1.19 and 1.21 at c1, 0.79 and 0.80 at c4).
+- Not covered: Qwen4 (its n-gram embedding history, `q4_hist`/`q4_prev`, has no record yet),
+  Mamba, Nemotron-H, RWKV-7, and device parts (the GPU modules refuse recurrent models).
+- Tests: test_forward_batch's `test_qwen35_rollback_matches_kept_rows` (bits for keep 0-3, both
+  forms, rows call and one row at a time, with and without a pool; four plants each fail it);
+  e2e_parallel.sh's recurrent leg (third and fourth arguments): Qwen3.5-2B Q4_K_M with
+  `--spec ngram` and with Qwen3.5-0.8B as draft gives `--spec off`'s text and logprobs with
+  drafts rejected and kept; the batch core's settle planted out fails both legs (0 of 4).
+
 ### 2026-12-11: the CLI's --prompt runs on a GPU --device (wip/w9-vkfix-cli2, row 5-11)
 
 - What: with a GPU --device (vulkan, cuda, hip) and --prompt, main() starts the engine --server

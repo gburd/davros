@@ -22,6 +22,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+static void q35_rollback_drop(RunState *s);
+
 TernaryError q35_run_state_alloc(RunState *s, const Config *cfg,
                                   const MoEConfig *mc, int max_seq_len) {
     return q35_run_state_alloc_ex(s, cfg, mc, max_seq_len, 1);
@@ -219,5 +221,67 @@ void q35_run_state_free(RunState *s, const Config *cfg, const MoEConfig *mc) {
         tn_aligned_free(*scratch[i]);
         *scratch[i] = NULL;
     }
+    q35_rollback_drop(s);
     (void)mc;
+}
+
+/* Frees s's rollback record, if any. */
+static void q35_rollback_drop(RunState *s) {
+    Q35Rollback *rb = s->q35_rb;
+    if (!rb) return;
+    tn_aligned_free(rb->conv0);
+    for (int l = 0; rb->buf && l < rb->n_layers; l++) tn_aligned_free(rb->buf[l]);
+    free(rb->buf);
+    tn_aligned_free(rb->x);
+    tn_aligned_free(rb->xn);
+    tn_aligned_free(rb->gb);
+    free(rb);
+    s->q35_rb = NULL;
+}
+
+/* floats * rows of an aligned buffer, or NULL (also on overflow). */
+static float *q35_rb_buf(size_t floats, size_t rows) {
+    size_t n;
+    if (tn_size_mul3(floats, rows, sizeof(float), &n)) return NULL;
+    return (float *)tn_aligned_alloc(n, 64);
+}
+
+TernaryError q35_rollback_reserve(RunState *s, const Config *cfg, const MoEConfig *mc, int rows) {
+    if (!s || !cfg || !mc || !mc->has_linear_attn || rows <= 0) return TN_ERR_INVALID_ARGS;
+    if (s->q35_rb && s->q35_rb->cap >= rows) return TN_OK;
+    q35_rollback_drop(s);
+    const size_t conv_dim = 2 * (size_t)mc->ssm_group_count * (size_t)mc->ssm_state_size +
+                            (size_t)mc->ssm_inner_size;
+    const size_t n_v = (size_t)mc->ssm_time_step_rank, ss = (size_t)mc->ssm_state_size;
+    const int n_lin = cfg->n_layers - q35_full_layers(mc, cfg->n_layers);
+    Q35Rollback *rb = (Q35Rollback *)calloc(1, sizeof(*rb));
+    if (!rb) return TN_ERR_OOM;
+    s->q35_rb = rb;
+    rb->cap = rows;
+    rb->n_layers = cfg->n_layers;
+    rb->n_lin = n_lin;
+    /* One recurrence per layer, and each row's inputs to replay it. */
+    const size_t lin_rows = (size_t)n_lin * (size_t)rows;
+    rb->buf = (float **)calloc((size_t)cfg->n_layers, sizeof(float *));
+    rb->conv0 = q35_rb_buf((size_t)(mc->ssm_conv_kernel - 1) * conv_dim, (size_t)n_lin);
+    rb->x = q35_rb_buf(conv_dim, lin_rows);
+    rb->xn = q35_rb_buf(conv_dim, lin_rows);
+    rb->gb = q35_rb_buf(2 * n_v, lin_rows);
+    int ok = rb->buf && rb->conv0 && rb->x && rb->xn && rb->gb;
+    for (int l = 0; ok && l < cfg->n_layers; l++)
+        if (!q35_layer_is_full_attn(mc, l))
+            ok = (rb->buf[l] = q35_rb_buf(n_v * ss * ss, 1)) != NULL;
+    if (!ok) {
+        q35_rollback_drop(s);
+        return TN_ERR_OOM;
+    }
+    return TN_OK;
+}
+
+int q35_rollback_arm(RunState *s, int p0, int n) {
+    Q35Rollback *rb = s ? s->q35_rb : NULL;
+    if (!rb) return 0;
+    rb->p0 = p0;
+    rb->n = n > 0 && n <= rb->cap ? n : 0;
+    return rb->n;
 }
