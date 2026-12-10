@@ -29,6 +29,11 @@ typedef struct {
     DvPart             *p;
     RunState           *s;
     int                 pos0, n, n_kv, hd, dim;
+    double              t0;   /* seconds (monotonic) when the device took the chunk */
+    double              t1;   /* when prefill_dev_end had its output back */
+    int                 exact;    /* t1 - t0 is the device's time: the caller's own work
+                                   * before prefill_dev_end took under half of it; else
+                                   * an upper bound (the device finished earlier) */
 } PrefillDevRun;
 
 /* Starts tokens[0 .. n) of the sequence in s, at positions pos0 .. pos0 +
@@ -46,5 +51,19 @@ int prefill_dev_begin(PrefillDevRun *run, const DvBackendOps *ops, DvPart *p, Ru
  * Returns 0, or -1 on failure. */
 int prefill_dev_end(PrefillDevRun *run, const Config *cfg, const TransformerWeights *w,
                     SpecBatchScratch *sb, ThreadPool *tp, float *logits);
+
+/* The fewest rows a prompt chunk must have to run on the prefill device
+ * (row 5-47): the smallest k in [lo, hi] for which the CPU's prompt step
+ * of k rows (cpu_w + k * cpu_r seconds, its fitted line) takes at least
+ * the device's chunk (dev_s seconds, whatever its rows: a fixed-shape
+ * graph). hi when even a full chunk is cheaper on the CPU. 0 when a cost
+ * is not known (dev_s or cpu_r not above 0): keep the floor there is. */
+int prefill_dev_floor(double dev_s, double cpu_w, double cpu_r, int lo, int hi);
+
+/* The device's chunk time after one more chunk took s seconds (row 5-47):
+ * an average (0.7 est + 0.3 s). A chunk collected after the device had
+ * finished (exact 0: the CPU's rows beside it ran longer) gives only an
+ * upper bound, which can lower est but neither raise nor start it. */
+double prefill_dev_cost(double est, double s, int exact);
 
 #endif /* DAVROS_ENGINE_PREFILL_DEV_H */

@@ -6120,6 +6120,8 @@ static void start_parallel(ApiContext *ctx) {
             o.prefill_part = ctx->prefill_part;
             o.prefill_min_rows = ctx->prefill_min_rows;
             o.prefill_max_rows = ctx->prefill_max_rows;
+            o.prefill_cpu_w = ctx->prefill_cpu_w;
+            o.prefill_cpu_r = ctx->prefill_cpu_r;
         }
         if (ctx->n_parts) {
             api_parts_options(ctx, want, &o, route);

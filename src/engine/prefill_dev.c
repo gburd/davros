@@ -6,6 +6,9 @@
 
 #include "transformer/forward.h"
 
+#include <xtc.h>
+
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -49,8 +52,10 @@ int prefill_dev_begin(PrefillDevRun *run, const DvBackendOps *ops, DvPart *p, Ru
         else transformer_embed_token(x + (size_t)r * dim, tokens[r], cfg, w);
     }
     /* Step 2: the device copies its inputs (the past KV through kv_get) now. */
-    PrefillDevRun r0 = { ops, p, s, pos0, n, cfg->n_kv_heads, cfg->dim / cfg->n_heads, dim };
+    PrefillDevRun r0 = { ops, p, s, pos0, n, cfg->n_kv_heads, cfg->dim / cfg->n_heads, dim,
+                         0.0, 0.0, 0 };
     *run = r0;
+    run->t0 = (double)xtc_clock_mono() * 1e-9;
     DvPrefill pf = { n, pos0, x, kv_get, kv_put, run };
     int rc = ops->prefill_begin(p, &pf);
     free(x);
@@ -59,7 +64,13 @@ int prefill_dev_begin(PrefillDevRun *run, const DvBackendOps *ops, DvPart *p, Ru
 
 int prefill_dev_end(PrefillDevRun *run, const Config *cfg, const TransformerWeights *w,
                     SpecBatchScratch *sb, ThreadPool *tp, float *logits) {
+    const double tw = (double)xtc_clock_mono() * 1e-9;
     const float *h = run->ops->prefill_end(run->p);
+    run->t1 = (double)xtc_clock_mono() * 1e-9;
+    /* The span t0 .. t1 is the device's chunk (and its KV copy) when the
+     * caller's rows took less than half of it; longer, and the device may
+     * have finished long before it was collected. */
+    run->exact = tw - run->t0 <= 0.5 * (run->t1 - run->t0);
     if (!h) return -1;
     if (!logits) return 0;
     if (!sb || sb->n_tokens < 1) return -1;
@@ -72,4 +83,16 @@ int prefill_dev_end(PrefillDevRun *run, const Config *cfg, const TransformerWeig
     TernaryError e = transformer_forward_multi_rows(NULL, h + (size_t)(run->n - 1) * run->dim, &pos, &st, 1, 1,
                                                     NULL, &head, w, sb, NULL, tp, logits);
     return e == TN_OK ? 0 : -1;
+}
+
+int prefill_dev_floor(double dev_s, double cpu_w, double cpu_r, int lo, int hi) {
+    if (!(dev_s > 0) || !(cpu_r > 0) || lo < 1 || hi < lo) return 0;
+    const double k = (dev_s - cpu_w) / cpu_r;
+    return k <= lo ? lo : k >= hi ? hi : (int)ceil(k);
+}
+
+double prefill_dev_cost(double est, double s, int exact) {
+    if (!(s > 0)) return est;
+    if (exact) return est > 0 ? 0.7 * est + 0.3 * s : s;
+    return est > 0 && s < est ? 0.7 * est + 0.3 * s : est;
 }

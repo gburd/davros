@@ -148,15 +148,21 @@ typedef struct {
      * has the core's pool to itself. Must outlive the core. */
     ThreadPool               *draft_tp;
     /* A prefill device (ROADMAP 5.7, engine/prefill_dev.h): with no device
-     * parts (the CPU forward pass), a step's prompt chunk of at least
-     * prefill_min_rows rows (one sequence, at most prefill_max_rows) runs
-     * on prefill_part instead, its KV written into the slot's RunState,
-     * while the step's other rows run on the CPU. One chunk a step, the
+     * parts (the CPU forward pass), a step's prompt chunk of at least the
+     * floor's rows (one sequence, at most prefill_max_rows) runs on
+     * prefill_part instead, its KV written into the slot's RunState, while
+     * the step's other rows run on the CPU. The floor is prefill_min_rows
+     * until it is measured, then 1 to prefill_max_rows
+     * (batch_core_prefill_floor). One chunk a step, the
      * oldest job's. A chunk the part declines (its graph not compiled yet)
      * runs on the CPU. NULL: none. */
     const DvBackendOps *prefill_ops;
     DvPart             *prefill_part;
     int                 prefill_min_rows, prefill_max_rows;
+    /* The CPU's prompt step at start, w + k r seconds for k rows (r 0:
+     * not probed): the CPU's side of the device's floor until served
+     * prompt steps refine it (row 5-47). */
+    double              prefill_cpu_w, prefill_cpu_r;
     /* --kv-disk-dir with device parts (ROADMAP 3.15): the store a job's
      * disk checkpoints go to, read out of and written into the parts with
      * their kv_read / kv_write (DV_ABI_KV_IO). The core uses it only when
@@ -242,6 +248,10 @@ void batch_core_destroy(BatchCore *bc);
  * ran them), since the core was made (/metrics). */
 long long batch_core_prefill_rows(const BatchCore *bc);
 long long batch_core_prefill_declined(const BatchCore *bc);
+/* The prefill device's floor now (row 5-47): the fewest rows a prompt
+ * chunk has to run there, measured once the device and the CPU each ran a
+ * prompt step; opt.prefill_min_rows before. 0 without a device. */
+int batch_core_prefill_floor(const BatchCore *bc);
 /* --kv-disk-dir with device parts: the pieces of checkpoint reads run
  * between steps while jobs were active (a read is split so no step waits
  * long for it). */

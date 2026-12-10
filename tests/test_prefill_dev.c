@@ -44,11 +44,18 @@
  *      and recompute their KV (their prompt rows on the device again):
  *      the text equals a cold device run's;
  *   9. a request cancelled while its chunk is the step's device chunk
- *      ends cancelled, and the others' text is unchanged.
+ *      ends cancelled, and the others' text is unchanged;
+ *  10. the device's floor is measured (row 5-47): a device whose chunk
+ *      takes a second more than the CPU's prompt steps raises the floor
+ *      from the 16 rows given to above a prompt tail, which then runs on
+ *      the CPU; a CPU slower than that device lowers it below the 16;
+ *      the text is unchanged. prefill_dev_floor() and prefill_dev_cost()
+ *      themselves on known costs.
  */
 #include "test_harness.h"
 #include "cli/model_load.h"
 #include "engine/batch_core.h"
+#include "engine/prefill_dev.h"
 #include "kv_cache/kv_strategy.h"
 #include "math/simd_dispatch.h"
 #include "speculative/spec_scratch.h"
@@ -71,7 +78,8 @@ static ThreadPool *TP;
 
 /* ── The fake prefill part ───────────────────────────────────────────── */
 
-enum { FAKE_OK = 0, FAKE_DECLINE = 1, FAKE_DROP_KV = 2, FAKE_SKEW = 3, FAKE_FAIL = 4 };
+enum { FAKE_OK = 0, FAKE_DECLINE = 1, FAKE_DROP_KV = 2, FAKE_SKEW = 3, FAKE_FAIL = 4,
+       FAKE_SLOW = 5 };
 
 /* What FAKE_SKEW scales its K and V by: a power-of-two step, so the
  * device's rows differ from the CPU's by the same factor every run. */
@@ -116,6 +124,9 @@ static int fake_begin(DvPart *p, const DvPrefill *s) {
 
 static const float *fake_end(DvPart *p) {
     const DvPrefill *s = &p->cur;
+    /* FAKE_SLOW: every chunk takes a fixed second more, as a large
+     * fixed-shape graph does whatever its rows (case 10). */
+    if (p->mode == FAKE_SLOW) (void)xtc_thrd_sleep_ns(1000LL * 1000 * 1000);
     const int L = M.config.n_layers;
     for (int l = 0; l < L && p->mode != FAKE_DROP_KV; l++)
         for (int v = 0; v < 2; v++) {
@@ -163,6 +174,7 @@ static long long g_budget;   /* the next core()'s kv_budget_tokens (0: no limit)
 static int g_cancel = -1;    /* run(): abort this job once its first device chunk began */
 static int g_reason[N];      /* run(): each job's finish reason */
 static int g_max_tok = MAX_TOK;   /* run(): tokens each job generates */
+static double g_cpu_w, g_cpu_r;   /* the next core()'s CPU prompt line (0: not probed) */
 
 static BatchCore *core(int paged, DvPart *part, PrefixCache *pc, int min_rows) {
     prefix_cache_init(pc, M.state->max_seq_len);
@@ -176,6 +188,8 @@ static BatchCore *core(int paged, DvPart *part, PrefixCache *pc, int min_rows) {
         o.prefill_part = part;
         o.prefill_min_rows = min_rows;
         o.prefill_max_rows = CHUNK;
+        o.prefill_cpu_w = g_cpu_w;
+        o.prefill_cpu_r = g_cpu_r;
     }
     BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, pc, NULL, &M.moe_config, &T, TP, &o);
     TEST_ASSERT(bc != NULL, "batch core");
@@ -386,6 +400,67 @@ static void test_reuse(char prompts[N][2048]) {
     fake_free(p);
 }
 
+/* Case 10 (the header). */
+static void test_floor(char prompts[N][2048], char base[N][1024]) {
+    /* The rule on known costs: a 140 ms device chunk against a CPU of 5 ms
+     * plus 1 ms a row breaks even at 135 rows; a cheap device stays at the
+     * floor given, a dear one at the chunk; unknown costs keep the floor. */
+    TEST_ASSERT(prefill_dev_floor(0.140, 0.005, 0.001, 16, 256) == 135, "floor: break-even rows");
+    TEST_ASSERT(prefill_dev_floor(0.001, 0.005, 0.001, 16, 256) == 16, "floor: at least the given");
+    TEST_ASSERT(prefill_dev_floor(9.000, 0.005, 0.001, 16, 256) == 256, "floor: at most the chunk");
+    TEST_ASSERT(prefill_dev_floor(0.0, 0.005, 0.001, 16, 256) == 0 &&
+                prefill_dev_floor(0.1, 0.005, 0.0, 16, 256) == 0, "floor: unknown costs keep it");
+    /* The device's cost: a chunk collected late (the CPU's rows beside it
+     * took longer) is an upper bound, which neither starts nor raises the
+     * estimate but may lower it; a timed chunk averages in. */
+    TEST_ASSERT(prefill_dev_cost(0.0, 0.5, 0) == 0.0, "device cost: a bound alone is no estimate");
+    TEST_ASSERT(prefill_dev_cost(0.1, 0.5, 0) == 0.1, "device cost: a larger bound keeps it");
+    TEST_ASSERT(prefill_dev_cost(0.1, 0.05, 0) < 0.1, "device cost: a smaller bound lowers it");
+    TEST_ASSERT(prefill_dev_cost(0.0, 0.2, 1) == 0.2 && prefill_dev_cost(0.1, 0.2, 1) > 0.1,
+                "device cost: a timed chunk starts and moves it");
+    /* Served: the prompts' tails (prompt length mod CHUNK, 20 to 60 rows)
+     * go to the device under the given floor of 16 until the costs are
+     * known. A CPU of 1 ms plus 1 ms a row (as the start-up probe hands
+     * it) against a device whose chunk takes a second more: the floor
+     * rises to the chunk once the device's first chunk is timed. */
+    static PrefixCache pc;
+    static char got[N][1024];
+    DvPart *p = fake_part(FAKE_SLOW);
+    g_cpu_w = 0.001;
+    g_cpu_r = 0.001;
+    BatchCore *bc = core(1, p, &pc, 16);
+    g_cpu_w = g_cpu_r = 0;
+    if (!bc) return;
+    run(bc, N, prompts, got, NULL, NULL);
+    const int floor = batch_core_prefill_floor(bc);
+    printf("  slow device: floor %d rows, the device ran %lld rows\n", floor,
+           batch_core_prefill_rows(bc));
+    TEST_ASSERT(floor > 60, "a slow device's floor rises above the prompts' tails");
+    /* Each prompt is one full chunk and a tail; the device runs the full
+     * chunks (4 x CHUNK) and, at most, tails begun before its first chunk
+     * was timed (the floor of 16 had them run 618 rows here). */
+    TEST_ASSERT(batch_core_prefill_rows(bc) <= 4 * CHUNK + 60, "the later tails ran on the CPU");
+    TEST_ASSERT(same(base, got), "slow device: text unchanged");
+    batch_core_destroy(bc);
+    prefix_cache_free(&pc);
+    fake_free(p);
+    /* The other way: a CPU of a second a row (the start-up line handed
+     * in) against the same device: the floor falls below the 16 given
+     * (about 2 rows); the given floor is where it starts, not a bound. */
+    p = fake_part(FAKE_SLOW);
+    g_cpu_r = 1.0;
+    bc = core(1, p, &pc, 16);
+    g_cpu_r = 0;
+    if (!bc) return;
+    run(bc, N, prompts, got, NULL, NULL);
+    printf("  slow CPU: floor %d rows\n", batch_core_prefill_floor(bc));
+    TEST_ASSERT(batch_core_prefill_floor(bc) < 16, "a slow CPU's floor falls below the one given");
+    TEST_ASSERT(same(base, got), "slow CPU: text unchanged");
+    batch_core_destroy(bc);
+    prefix_cache_free(&pc);
+    fake_free(p);
+}
+
 int main(void) {
     tn_simd_init();
     const char *path = getenv("DAVROS_TEST_MODEL");
@@ -457,6 +532,7 @@ int main(void) {
     TEST_ASSERT(rows > 0 && !same(base, got), "a device that drops its KV changes the text (the check bites)");
 
     test_reuse(prompts);
+    test_floor(prompts, base);
 
     tokenizer_free(&T);
     loaded_model_free(&M);

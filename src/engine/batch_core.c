@@ -282,6 +282,15 @@ struct BatchCore {
     /* The prefill device (opt.prefill_ops): rows it ran and rows it
      * declined, and the logits row of the chunk it ran this step. */
     atomic_llong prefill_rows, prefill_declined;
+    /* Its measured floor (row 5-47, pf_floor_note): a device chunk takes
+     * about pf_dev_s whatever its rows (a fixed-shape graph), the CPU's
+     * prompt step pf_cpu's line, so a prompt tail of fewer than pf_floor
+     * rows is cheaper on the CPU. pf_floor starts at opt.prefill_min_rows
+     * and moves, anywhere from 1 row to the chunk, once both costs are
+     * measured. The plan thread's. */
+    double       pf_dev_s;
+    ChunkCost    pf_cpu;
+    atomic_int   pf_floor;
     float     *pf_logits;
     int       *pf_tok, *pf_pos;                /* [prefill_max_rows] the chunk's rows */
 };
@@ -411,6 +420,9 @@ long long batch_core_kvio_pieces(const BatchCore *bc) {
 long long batch_core_prefill_declined(const BatchCore *bc) {
     return bc ? atomic_load(&bc->prefill_declined) : 0;
 }
+int batch_core_prefill_floor(const BatchCore *bc) {
+    return bc && bc->opt.prefill_ops ? atomic_load(&bc->pf_floor) : 0;
+}
 
 /* Gives slot sl's KV memory back; returns the positions released. */
 static long long slot_free_kv(BatchCore *bc, Slot *sl) {
@@ -447,12 +459,19 @@ static int dev_align(const BatchCore *bc, int m) {
     return c > 0 ? m - m % c : m;
 }
 
+/* The fewest prompt rows a device chunk takes (row 5-47): below them the
+ * CPU runs the rows in less time than the device runs its fixed-shape
+ * chunk (pf_floor_note), else opt.prefill_min_rows until both are measured. */
+static int dev_floor(const BatchCore *bc) {
+    return atomic_load_explicit(&bc->pf_floor, memory_order_relaxed);
+}
+
 /* Where a cold run of g's prompt stops computing on the prefill device:
  * its chunks of prefill_max_rows from 0, the last one too when it has at
- * least prefill_min_rows rows (device_chunk); the rest is the CPU's. */
+ * least dev_floor rows (device_chunk); the rest is the CPU's. */
 static int dev_cold_end(const BatchCore *bc, const GenSession *g) {
     int a = dev_align(bc, g->n_prompt);
-    return g->n_prompt - a >= bc->opt.prefill_min_rows ? g->n_prompt : a;
+    return g->n_prompt - a >= dev_floor(bc) ? g->n_prompt : a;
 }
 
 /* Whether job reuses cached KV here. shortcut: contiguous KV with a
@@ -2034,14 +2053,14 @@ static int device_chunk(BatchCore *bc, int idx, int take) {
         return 0;
     const int c = bc->opt.prefill_max_rows, left = g->n_prompt - pos;
     int n = left < c ? left : c;
-    if (n < bc->opt.prefill_min_rows || (pos < g->step && pos + n > g->step)) return 0;
+    if (n < dev_floor(bc) || (pos < g->step && pos + n > g->step)) return 0;
     if (!take) return n;
     n = gen_session_input_rows(g, bc->pf_tok, bc->pf_pos, n);
     if (n > 0 && bc->paged) {
         int covered = slot_grow(bc, sl, bc->pf_pos[0] + n) - bc->pf_pos[0];
         if (covered < n) n = covered;
     }
-    return n >= bc->opt.prefill_min_rows ? n : 0;
+    return n >= dev_floor(bc) ? n : 0;
 }
 
 /* The prefill device (opt.prefill_ops): the step's first job whose next
@@ -2053,7 +2072,7 @@ static int device_chunk(BatchCore *bc, int idx, int take) {
  * reused only up to a multiple of prefill_max_rows (dev_align), so a
  * prompt's chunks start at the same positions whatever the caches held,
  * and once the device's graphs are ready its KV depends on the request
- * alone. A chunk shorter than prefill_min_rows stays with the CPU.
+ * alone. A chunk shorter than dev_floor stays with the CPU.
  * Returns the slot index of the chunk begun, or -1 when none was (no
  * candidate, or the device declined: the CPU runs the planned rows).
  * *n_out gets its rows, *want_out whether its last row wants logits. */
@@ -2091,6 +2110,25 @@ static int prefill_begin_step(BatchCore *bc, Group *gr, PrefillDevRun *run, int 
     return pick;
 }
 
+/* Learns the prefill device's floor (row 5-47) from one step: dev_s the
+ * seconds its chunk took (>= 0; dev_exact 0: an upper bound, the chunk
+ * was collected after the CPU's longer rows), or cpu_s the seconds the
+ * CPU's forward pass over cpu_rows prompt rows took (< 0: none). The
+ * device's time is an average (prefill_dev_cost): its graph has one shape,
+ * so the rows barely move it (wini's NPU, SmolLM2-135M: 26.8 ms at 16
+ * rows, 28.7 at 255). The CPU's is the line through its recent steps
+ * (chunk_cost; its cost per row until two sizes give a slope). The floor
+ * is then prefill_dev_floor's; with either cost not measured yet it
+ * stays. */
+static void pf_floor_note(BatchCore *bc, double dev_s, int dev_exact, int cpu_rows, double cpu_s) {
+    if (dev_s >= 0) bc->pf_dev_s = prefill_dev_cost(bc->pf_dev_s, dev_s, dev_exact);
+    if (cpu_s >= 0 && cpu_rows > 0) chunk_cost_add(&bc->pf_cpu, cpu_rows, cpu_s);
+    ChunkFit f;
+    if (!chunk_cost_fit(&bc->pf_cpu, &f)) return;
+    const int floor = prefill_dev_floor(bc->pf_dev_s, f.w, f.r, 1, bc->opt.prefill_max_rows);
+    if (floor > 0) atomic_store_explicit(&bc->pf_floor, floor, memory_order_relaxed);
+}
+
 /* The chunk prefill_begin_step began on slot idx (n rows): waits for it,
  * and the session takes its rows as the CPU's step would have given them
  * (no logits but the last row's, when it wants them). */
@@ -2098,6 +2136,7 @@ static void prefill_end_step(BatchCore *bc, PrefillDevRun *run, int idx, int n, 
     Slot *sl = &bc->slots[idx];
     GenSession *g = &sl->job->g;
     int rc = prefill_dev_end(run, bc->cfg, bc->w, &bc->sb, bc->tp, want ? bc->pf_logits : NULL);
+    if (rc == 0) pf_floor_note(bc, run->t1 - run->t0, run->exact, 0, -1.0);
     if (rc != 0) {
         DLOG_ERROR("[parallel] the prefill device's chunk failed");
         g->finish = GEN_FINISH_ERROR;
@@ -2148,9 +2187,15 @@ static void step_cpu(BatchCore *bc) {
     } else if (gr->rows > 0) {
         bc->sb.row_hidden = gr->row_pool;
         bc->sb.hidden_out = gr->pool_x;
+        const double tf = now_s();
         err = transformer_forward_multi_ex(gr->row_tok, gr->row_pos, gr->row_state, gr->rows,
                                            gr->row_want, bc->cfg, bc->w, &bc->sb, bc->mc,
                                            bc->tp, bc->logits);
+        /* The CPU's prompt rows, beside a device chunk or not: a point on
+         * its line for the device's floor (only the forward pass is timed:
+         * the step's time includes the wait for the device). */
+        if (err == TN_OK && dev_chunk(bc) && gr->prompt_step)
+            pf_floor_note(bc, -1.0, 0, gr->rows, now_s() - tf);
         bc->sb.row_hidden = NULL;
         bc->sb.hidden_out = NULL;
     }
@@ -3256,6 +3301,13 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
             bc->pf_tok = (int *)malloc((size_t)opt->prefill_max_rows * sizeof(int));
             bc->pf_pos = (int *)malloc((size_t)opt->prefill_max_rows * sizeof(int));
             ok = bc->pf_logits && bc->pf_tok && bc->pf_pos;
+            atomic_store(&bc->pf_floor, opt->prefill_min_rows);
+            /* The start-up probe's line as the CPU's first two points. */
+            if (opt->prefill_cpu_r > 0) {
+                for (int k = 1; k <= 2; k++)
+                    chunk_cost_add(&bc->pf_cpu, 32 * k,
+                                   opt->prefill_cpu_w + 32 * k * opt->prefill_cpu_r);
+            }
         }
     }
     /* With parts the KV lives in the parts: mark the host KV resident so

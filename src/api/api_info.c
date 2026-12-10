@@ -448,6 +448,11 @@ char *api_config_json(const ApiContext *ctx) {
         jb_raw(&jb, ","); jb_key(&jb, "name"); jb_str(&jb, ctx->prefill_name);
         jb_raw(&jb, ","); jb_key(&jb, "min_rows"); jb_int(&jb, ctx->prefill_min_rows);
         jb_raw(&jb, ","); jb_key(&jb, "max_rows"); jb_int(&jb, ctx->prefill_max_rows);
+        /* The floor the batch core measured (row 5-47): min_rows until both
+         * the device's chunk and the CPU's prompt step are timed. */
+        jb_raw(&jb, ","); jb_key(&jb, "floor");
+        jb_int(&jb, ctx->engine.core ? batch_core_prefill_floor(ctx->engine.core)
+                                     : ctx->prefill_min_rows);
         /* --device-cache-mb as given; null: the module's default cap (32768 MiB for OpenVINO). */
         const long long cmb = dv_backend_device_cache_mb();
         jb_raw(&jb, ","); jb_key(&jb, "cache_mb");

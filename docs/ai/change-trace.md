@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: the prefill device's floor from measured costs (wip/w9-npu, row 5-47)
+
+- What: the batch core times the prefill device's chunks (prefill_dev_cost(); a chunk collected
+  after the CPU's longer rows is only an upper bound) and the CPU's prompt steps (a start-up line
+  at 16 and 64 rows on the server's pool, then served all-prompt passes), and sends a chunk to the
+  device from prefill_dev_floor()'s rows, 1 to the chunk, 32 until both are timed.
+  /v1/config features.device.prefill.floor.
+- Why: a fixed 32 is wrong where the device or the CPU is much slower than wini's (row 5-47).
+- Verified: arnold gcc+clang test_prefill_dev 87/87, three plants fail; wini serving A/B against
+  master twice: no difference at c1/c4/c16 for SmolLM2-135M or 1.7B (floor 18-46 there).
+
 ### 2026-12-10: --device openvino's prompt chunk is 256 rows again (wip/w9-npu, row 5-206)
 
 - What: args_batch_tokens() gives `--device openvino` its own default,

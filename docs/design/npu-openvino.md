@@ -131,11 +131,15 @@ what the code does.
 - **Placement (`engine/prefill_dev.c`, `batch_core.c`).** With a prefill device the model runs on
   the CPU (no device parts, the batch core even at `--parallel 1`). Each step, the oldest job
   whose next rows are prompt rows sends its next C rows (`--parallel-batch`, 256 by default with
-  `--device openvino`) or the rest of its prompt to the device, if at least 32 rows, and the CPU runs
-  the step's other rows (decode rows of other requests) at the same time; the device's chunk is
+  `--device openvino`) or the rest of its prompt to the device, if at least the floor's rows, and
+  the CPU runs the step's other rows (decode rows of other requests) at the same time; the device's chunk is
   collected after the CPU's rows. Other jobs' device chunks wait for a later step instead of
   running on the CPU. A request with a LoRA adapter, steering or prompt logprobs stays on the
-  CPU.
+  CPU. The floor (row 5-47) is where the CPU's prompt step of k rows takes as long as one device
+  chunk: the batch core times the device's chunks and the CPU's prompt steps (a start-up line at
+  16 and 64 rows, then served steps) and moves it between 1 row and C, 32 until both are timed;
+  `features.device.prefill.floor` shows it. On wini it settles near 32 for both SmolLM2 sizes, so
+  serving there measured the same as a fixed 32; it moves where a device or CPU is slower.
 - **The prefix cache.** A row's bits depend on which device ran it and on the chunk it ran in,
   so with a prefill device cached KV is reused only up to a multiple of the chunk C: a prompt's
   chunks start at 0, C, 2C, ... on every run, cold or warm. The block cache gets only blocks a
@@ -155,7 +159,7 @@ what the code does.
   prompts (2 of 5 as shipped), and on 5 of 5 for Llama-3.2-1B Q8_0 with OpenVINO's CPU plugin.
   The smaller one is the NPU's f16 (its plugin refuses an f32 precision hint): on SmolLM2-1.7B
   Q8_0 3 of 4 prompts match either way, a different one differing, so there the f16 decides some
-  near ties too. Short prompts (under 32 tokens) never reach the device. Running the CPU-only
+  near ties too. Short prompts (under the floor, 32 rows until it is measured) never reach the device. Running the CPU-only
   server's prompt rows on unrounded activations was measured and not kept: one more prompt in
   eight agrees, at 3-3.7x its prompt time. Measurements: `docs/reports/npu-openvino-wini-2026-11-25.md`.
 - **Completion.** `prefill_end` blocks the device thread in `ov_infer_request_wait_for`, as the

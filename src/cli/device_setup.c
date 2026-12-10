@@ -1520,12 +1520,68 @@ static int prefill_graph_past(const Config *cfg, double weight_bytes, int rows, 
     return past;
 }
 
+/* The CPU's prompt step for the prefill device's floor (row 5-47): one
+ * sequence's rows at positions 0 .. rows - 1 through the whole model on a
+ * CPU part of one slot, the best of three after a warm-up, in seconds; 0
+ * when a step failed. A prompt tail's cost on the CPU is a step like it. */
+static double probe_prompt_rows(const DvBackendOps *cpu, DvPart *cp, const Config *cfg, int rows) {
+    int *tok = (int *)malloc((size_t)rows * sizeof(int));
+    int *pos = (int *)malloc((size_t)rows * sizeof(int));
+    int *sl = (int *)calloc((size_t)rows, sizeof(int));
+    double best = 0;
+    for (int r = 0; tok && pos && sl && r < rows; r++) {
+        tok[r] = cfg->bos_token_id >= 0 ? cfg->bos_token_id : 1;
+        pos[r] = r;
+    }
+    for (int k = 0; tok && pos && sl && k < 4; k++) {
+        DvStep st = { rows, tok, NULL, pos, sl, NULL };
+        double t0 = secs_now();
+        int fd = -1, ok = cpu->begin(cp, &st, &fd) == 0;
+        if (ok && fd >= 0) (void)dv_fence_wait(fd);
+        if (ok) ok = cpu->end(cp) != NULL;
+        double t = secs_now() - t0;
+        if (!ok) { best = 0; break; }
+        if (k > 0 && (best == 0 || t < best)) best = t;
+    }
+    free(tok);
+    free(pos);
+    free(sl);
+    return best;
+}
+
+/* The CPU's prompt line for the floor: steps of PREFILL_PROBE_ROWS[0] and
+ * [1] rows (probe_prompt_rows) into *w + k * *r. 0, or -1 when the CPU
+ * part or a step failed (the floor then waits for served CPU prompt steps). */
+static const int PREFILL_PROBE_ROWS[2] = { 16, 64 };
+static int probe_prompt_line(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                             ThreadPool *tp, double *cw, double *cr) {
+    char err[256] = "";
+    const DvBackendOps *cpu = dv_backend_cpu();
+    /* The server's pool, as its prompt steps run (without it the part
+     * runs one thread). */
+    cpu_backend_set_pool(tp);
+    DvDevice *cd = cpu->open(0, err, sizeof(err));
+    if (!cd) return -1;
+    DvPartSpec cs = { 0, cfg->n_layers, 1, PREFILL_PROBE_ROWS[1], PREFILL_PROBE_ROWS[1], mc, NULL,
+                      DV_ATTN_HEAD };
+    DvPart *cp = cpu->part_create(cd, cfg, w, &cs, err, sizeof(err));
+    double t[2] = { 0, 0 };
+    for (int i = 0; cp && i < 2; i++) t[i] = probe_prompt_rows(cpu, cp, cfg, PREFILL_PROBE_ROWS[i]);
+    if (cp) cpu->part_free(cp);
+    cpu->close(cd);
+    if (!(t[0] > 0) || !(t[1] > t[0])) return -1;
+    *cr = (t[1] - t[0]) / (double)(PREFILL_PROBE_ROWS[1] - PREFILL_PROBE_ROWS[0]);
+    *cw = t[0] - PREFILL_PROBE_ROWS[0] * *cr;
+    if (*cw < 0) *cw = 0;
+    return 0;
+}
+
 /* A prefill backend (DvBackendOps.prefill_begin, --device openvino): the
  * device takes prompt chunks of up to `rows` rows; the model stays on the
  * CPU, which decodes. Returns 0, or -1 with the reason printed. */
 static int prefill_setup(ApiContext *ctx, const DvBackendOps *ops, int index, const Config *cfg,
-                         const TransformerWeights *w, const MoEConfig *mc, int max_seq,
-                         const DeviceSetupOptions *o) {
+                         const TransformerWeights *w, const MoEConfig *mc, ThreadPool *tp,
+                         int max_seq, const DeviceSetupOptions *o) {
     char err[512] = "";
     if (o->gpu_layers != GPU_LAYERS_UNSET && o->gpu_layers != GPU_LAYERS_ALL) {
         fprintf(stderr, "Error: --device %s runs prompt chunks of the whole model; drop --gpu-layers\n",
@@ -1567,6 +1623,12 @@ static int prefill_setup(ApiContext *ctx, const DvBackendOps *ops, int index, co
     ctx->prefill_name = ops->device_name(d);
     ctx->prefill_max_rows = o->rows;
     ctx->prefill_min_rows = o->rows < PREFILL_MIN_ROWS_DEFAULT ? o->rows : PREFILL_MIN_ROWS_DEFAULT;
+    /* The CPU's side of the floor (row 5-47); the device's is measured on
+     * its first chunks (its graphs are not ready yet). */
+    if (probe_prompt_line(cfg, w, mc, tp, &ctx->prefill_cpu_w, &ctx->prefill_cpu_r) == 0)
+        printf("[%s] the CPU's prompt step: %.1f ms + %.2f ms a row; prompt chunks go to %s "
+               "from the rows where the CPU would take longer than one of its chunks\n", ops->name,
+               ctx->prefill_cpu_w * 1e3, ctx->prefill_cpu_r * 1e3, ops->device_name(d));
     /* The KV the device computes is keyed by what computed it (KvKey.dev):
      * the module, the device and its driver, and the chunk size, which
      * decides which rows run together. FNV-1a. */
@@ -2261,7 +2323,8 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
         return -1;
     }
     if (dv_op_has(ops, prefill_begin) && dv_op_has(ops, prefill_end))
-        return prefill_setup(ctx, ops, device_index(ops, o->device, index), cfg, w, mc, max_seq, o);
+        return prefill_setup(ctx, ops, device_index(ops, o->device, index), cfg, w, mc, tp, max_seq,
+                             o);
     int n_layers = cfg->n_layers;
     int gl = o->gpu_layers < 0 || o->gpu_layers > n_layers ? n_layers : o->gpu_layers;
     if (o->placement && strcmp(o->placement, "data") == 0 && gl < n_layers) {
