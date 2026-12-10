@@ -174,6 +174,14 @@ static void test_template_round_trip(void) {
           TOOL_FMT_COMMAND_R7B,
           "<|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": \"get_weather\", "
           "\"parameters\": {\"city\": \"Paris\", \"days\": 3}}\n]<|END_ACTION|>" },
+        { "tests/assets/tool_templates/LFM2-1.2B.jinja", TOOL_FMT_LFM2,
+          "<|tool_call_start|>[get_weather(city='Paris', days=3, opts={\"metric\": true})]"
+          "<|tool_call_end|>" },
+        { "tests/assets/chat_templates/LFM2.5-8B-A1B.jinja", TOOL_FMT_LFM2,
+          "<|tool_call_start|>[get_weather(city='Paris', days=3)]<|tool_call_end|>" },
+        /* Llama 4's template writes every value as a quoted string. */
+        { "tests/assets/tool_templates/Llama-4-Scout-17B-16E-Instruct.jinja", TOOL_FMT_LLAMA4,
+          "[get_weather(city=\"Paris\"), get_weather(city=\"Lyon\")]" },
     };
     for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
         char *tmpl = slurp(c[i].tmpl);

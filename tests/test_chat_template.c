@@ -202,6 +202,14 @@ static void test_string_methods(void) {
         TEST_ASSERT(strcmp(out, "reason|answer|pad|True|True") == 0, "split/lstrip/strip/startswith/endswith all work");
         free(out);
     }
+    /* The format filter, as Llama 4's template writes tool arguments. */
+    out = chat_template_apply("{{- '%s=\"%s\" %d%%' | format('city', 'Paris', 3) -}}", roles, contents, 1,
+                              "<bos>", "<eos>", 0);
+    TEST_ASSERT(out && strcmp(out, "city=\"Paris\" 3%") == 0, "format: %s, %d and %%");
+    free(out);
+    out = chat_template_apply("{{- '%s %s' | format('one') -}}", roles, contents, 1, "<bos>", "<eos>", 0);
+    TEST_ASSERT(out == NULL, "format: too few arguments fails");
+    free(out);
 }
 
 /* ================================================================

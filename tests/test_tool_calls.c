@@ -449,6 +449,33 @@ static void test_granite(void) {
                     NULL, 0, "granite: plain text");
 }
 
+/* LFM2 (the calls between <|tool_call_start|> and <|tool_call_end|>, values
+ * as LFM2-1.2B's template writes them: strings quoted, the rest as
+ * literals) and Llama 4 (the whole reply is the list). */
+static void test_pythonic(void) {
+    static const Want T[] = { { "f", "{\"s\":\"it's \\\"x\\\"\\n\",\"n\":-2.5,\"b\":true,\"z\":null,"
+                                "\"l\":[1,\"a\"],\"d\":{\"k\":false}}" } };
+    static const Want W3[] = { { "get_weather", "{\"location\":\"Paris\",\"unit\":\"celsius\"}" },
+                               { "get_time", "{\"tz\":\"CET\"}" } };
+    check_all_steps(TOOL_FMT_LFM2,
+                    "Checking.<|tool_call_start|>[get_weather(location='Paris', unit=\"celsius\"), "
+                    "get_time(tz='CET')]<|tool_call_end|>", "Checking.", W3, 2, "lfm2: content, two calls");
+    check_all_steps(TOOL_FMT_LFM2,
+                    "<|tool_call_start|>[f(s='it\\'s \"x\"\\n', n=-2.5, b=True, z=None, l=[1, 'a'], "
+                    "d={'k': false})]<|tool_call_end|>", "", T, 1, "lfm2: Python and JSON literals");
+    static const char *BAD = "<|tool_call_start|>[get_weather(Paris)]<|tool_call_end|>";
+    check_all_steps(TOOL_FMT_LFM2, BAD, BAD, NULL, 0, "lfm2: a positional argument is content");
+    static const Want E[] = { { "get_time", "{}" } };
+    check_all_steps(TOOL_FMT_LLAMA4, " [get_time()]", "", E, 1, "llama4: a call without arguments");
+    check_all_steps(TOOL_FMT_LLAMA4,
+                    "<|python_start|>[get_weather(location=\"Paris\", unit=\"celsius\"), "
+                    "get_time(tz=\"CET\")]<|python_end|>", "", W3, 2, "llama4: the python tags");
+    check_all_steps(TOOL_FMT_LLAMA4, "[1, 2] are numbers.", "[1, 2] are numbers.", NULL, 0,
+                    "llama4: a list that is not calls is content");
+    check_all_steps(TOOL_FMT_LLAMA4, "It is sunny [see get_time()].",
+                    "It is sunny [see get_time()].", NULL, 0, "llama4: text first is content");
+}
+
 static void test_ids_and_json(void) {
     ToolStream ts;
     tool_stream_init(&ts, TOOL_FMT_HERMES, 99);
@@ -636,6 +663,9 @@ static void test_grammars(void) {
         { TOOL_FMT_GRANITE, "<|tool_call|>[{\"name\": \"get_weather\", \"arguments\": "
           "{\"location\": \"Paris\"}}]", "<|tool_call|>[{\"name\": \"get_time\", \"arguments\": "
           "{\"tz\": \"CET\"}}]" },
+        { TOOL_FMT_LFM2, "<|tool_call_start|>[get_weather(location='Paris', unit=\"celsius\")]"
+          "<|tool_call_end|>", "<|tool_call_start|>[get_time(tz='CET')]<|tool_call_end|>" },
+        { TOOL_FMT_LLAMA4, "[get_weather(location=\"Paris\")]", "[get_time(tz=\"CET\")]" },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         char *any = tool_grammar(cases[i].f, TOOLS, NULL, 0, 0, err, sizeof(err));
@@ -749,6 +779,12 @@ static void test_detect(void) {
         { "tests/assets/chat_templates/Cohere2MoE.jinja", TOOL_FMT_COMMAND_R7B },
         { "tests/assets/chat_templates/ibm-granite-granite-3.3-2B-Instruct.jinja",
           TOOL_FMT_GRANITE },
+        { "tests/assets/tool_templates/LFM2-1.2B.jinja", TOOL_FMT_LFM2 },
+        { "tests/assets/chat_templates/LFM2-8B-A1B.jinja", TOOL_FMT_LFM2 },
+        { "tests/assets/chat_templates/LFM2.5-8B-A1B.jinja", TOOL_FMT_LFM2 },
+        { "tests/assets/chat_templates/LFM2.5-Instruct.jinja", TOOL_FMT_LFM2 },
+        { "tests/assets/chat_templates/LFM3.jinja", TOOL_FMT_QWEN_XML },
+        { "tests/assets/tool_templates/Llama-4-Scout-17B-16E-Instruct.jinja", TOOL_FMT_LLAMA4 },
     };
     for (size_t i = 0; i < sizeof(fam) / sizeof(fam[0]); i++) {
         FILE *f = fopen(fam[i].file, "rb");
@@ -773,6 +809,7 @@ int main(void) {
     RUN_TEST(test_glm);
     RUN_TEST(test_command_r);
     RUN_TEST(test_granite);
+    RUN_TEST(test_pythonic);
     RUN_TEST(test_ids_and_json);
     RUN_TEST(test_normalize);
     RUN_TEST(test_grammars);

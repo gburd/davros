@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: LFM2 and Llama 4 pythonic tool calls (row 3-91 item 7, wip/w9-tools4)
+
+- What: one Python call-list reader (py_list(), values as Python or JSON literals) for TOOL_FMT_LFM2
+  (`<|tool_call_start|>[f(a=1)]<|tool_call_end|>`, detected by LFM2's `<|tool_list_start|>` or
+  LFM2.5's `List of tools: [`) and TOOL_FMT_LLAMA4 (the list as the whole reply, maybe in
+  `<|python_start|>`), with grammars in each form, and the Jinja `format` filter (printf-style %s,
+  %d, %i, %%) that Llama 4's template writes. Llama 4's template writes every argument back as a
+  string, so exact replay carries a numeric one.
+- Why: the owner requires tool calls from every family davros runs (lfm2, llama4 archs).
+- Where: api/tool_calls.c, tokenizer/chat_template.cpp; tests test_tool_calls, test_tool_replay,
+  tests/assets/tool_templates (LFM2-1.2B, Llama-4-Scout).
+
 ### 2026-12-10: Granite 3.x tool calls (row 3-91 item 6, wip/w9-tools4)
 
 - What: TOOL_FMT_GRANITE: `<|tool_call|>` then Mistral's JSON list of `name` and `arguments`, read

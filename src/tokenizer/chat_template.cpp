@@ -2165,6 +2165,29 @@ static Value apply_filter(const std::string& f, const Value& v, const Args& a, l
         r.append(s, at, std::string::npos);
         return Value(std::move(r));
     }
+    if (f == "format") {
+        /* Jinja2's format filter: Python's printf-style `s % args`. Only %s,
+         * %d, %i and %% (Llama 4's template writes `"%s" | format(v)`).
+         * shortcut: no width, precision or other conversions; add them when a
+         * template needs one. */
+        std::string fmt = to_str(v), r;
+        size_t next = 0;
+        for (size_t k = 0; k < fmt.size(); k++) {
+            if (fmt[k] != '%') { r += fmt[k]; continue; }
+            char c = k + 1 < fmt.size() ? fmt[++k] : '\0';
+            if (c == '%') { r += '%'; continue; }
+            if (c != 's' && c != 'd' && c != 'i') fail("format: unsupported conversion", pos);
+            if (next >= a.pos.size()) fail("format: not enough arguments", pos);
+            const Value& x = a.pos[next++];
+            if (c != 's' && x.type != VType::Int) fail("format: %d needs an integer", pos);
+            std::string piece = to_str(x);
+            tn_charge(piece.size());
+            r += piece;
+            if (r.size() > TN_JINJA_MAX_STRING_BYTES) fail("chat template built an oversized value", pos);
+        }
+        if (next != a.pos.size() || !a.kw.empty()) fail("format: not all arguments converted", pos);
+        return Value(std::move(r));
+    }
     if (f == "join") {
         auto b = a.bind("join", {"d", "attribute"});
         std::string sep = b[0] ? to_str(*b[0]) : "";

@@ -52,6 +52,10 @@ static const char *const CR_FENCE = "```json";
 static const char *const C7_ACTION = "<|START_ACTION|>";
 static const char *const C7_ACTION_END = "<|END_ACTION|>";
 
+/* LFM2's markers around its list of calls (TOOL_FMT_LFM2). */
+static const char *const LF_OPEN = "<|tool_call_start|>";
+static const char *const LF_CLOSE = "<|tool_call_end|>";
+
 ToolFormat tool_format_detect(const char *tmpl, const Tokenizer *tok) {
     if (tmpl && strstr(tmpl, "<|channel|>") && strstr(tmpl, "<|message|>")) return TOOL_FMT_HARMONY;
     if (tmpl && strstr(tmpl, DS_CALLS)) return TOOL_FMT_DEEPSEEK;
@@ -60,6 +64,12 @@ ToolFormat tool_format_detect(const char *tmpl, const Tokenizer *tok) {
     if (tmpl && strstr(tmpl, C7_ACTION)) return TOOL_FMT_COMMAND_R7B;
     if (tmpl && strstr(tmpl, CR_ACTION) && strstr(tmpl, "tool_name")) return TOOL_FMT_COMMAND_R;
     if (tmpl && strstr(tmpl, "<|tool_call|>")) return TOOL_FMT_GRANITE;
+    /* LFM2 lists the tools between markers; LFM2.5 writes "List of tools: ["
+     * bare (llama.cpp's chat.cpp:1344-1354). */
+    if (tmpl && (strstr(tmpl, "<|tool_list_start|>") || strstr(tmpl, "List of tools: [")))
+        return TOOL_FMT_LFM2;
+    /* Llama 4's system text names its call format (no other marker). */
+    if (tmpl && strstr(tmpl, "[func_name1(param1=value1")) return TOOL_FMT_LLAMA4;
     /* GLM names <tool_call> too, so it goes before Hermes. */
     if (tmpl && strstr(tmpl, "<tool_call>") && strstr(tmpl, "<arg_key>")) return TOOL_FMT_GLM;
     if (tmpl && strstr(tmpl, "<|tool_call>")) return TOOL_FMT_GEMMA4;
@@ -100,6 +110,8 @@ const char *tool_format_name(ToolFormat f) {
     case TOOL_FMT_COMMAND_R:    return "command-r";
     case TOOL_FMT_COMMAND_R7B:  return "command-r7b";
     case TOOL_FMT_GRANITE:      return "granite";
+    case TOOL_FMT_LFM2:         return "lfm2";
+    case TOOL_FMT_LLAMA4:       return "llama4";
     case TOOL_FMT_HERMES:
     default:                    return "hermes";
     }
@@ -331,6 +343,58 @@ static int gemma4_args(JsonBuf *body, const JsonValue *params) {
         free(lit);
     }
     jb_raw(body, " (\",\" g4-kv)* \"}\"");
+    return 0;
+}
+
+/* The pythonic value rules (LFM2, Llama 4): Python or JSON literals, as
+ * llama.cpp's python_or_json_value (chat-peg-parser.cpp:533-550). */
+static int python_value_rules(SchemaGbnf *sg) {
+    static const char *const rules[][2] = {
+        { "py-string", "\"\\\"\" ([^\"\\\\] | \"\\\\\" [^\\n])* \"\\\"\" | "
+                       "\"'\" ([^'\\\\] | \"\\\\\" [^\\n])* \"'\"" },
+        { "py-number", "\"-\"? [0-9]+ (\".\" [0-9]+)? ([eE] [-+]? [0-9]+)?" },
+        { "py-value", "py-string | py-dict | py-list | py-number | \"True\" | \"False\" | "
+                      "\"None\" | \"true\" | \"false\" | \"null\"" },
+        { "py-kv", "py-string space \":\" space py-value" },
+        { "py-dict", "\"{\" space (py-kv (\",\" space py-kv)*)? space \"}\"" },
+        { "py-list", "\"[\" space (py-value (\",\" space py-value)*)? space \"]\"" },
+    };
+    for (size_t i = 0; i < sizeof(rules) / sizeof(rules[0]); i++)
+        if (schema_gbnf_rule(sg, rules[i][0], rules[i][1]) != 0) return -1;
+    return 0;
+}
+
+/* A pythonic call's arguments for a tool's parameters schema: the
+ * properties as key=value in any order, a string-typed one's value quoted
+ * (llama.cpp's python_style_tool_calls, chat-peg-parser.cpp:576-608).
+ * Returns 0, or -1 out of memory.
+ * shortcut: the required keys are not enforced and values are any Python
+ * value except for strings (llama.cpp does the same); order the keys as
+ * gemma4_args() does if a model leaves required ones out. */
+static int python_args(JsonBuf *body, const JsonValue *params) {
+    const JsonValue *props = json_value_get(params, "properties");
+    if (!props || props->type != JV_OBJ || props->n == 0) return 0;
+    JsonBuf kv;
+    jb_init(&kv);
+    jb_raw(&kv, "(");
+    for (int k = 0; k < props->n; k++) {
+        char *lit = schema_gbnf_literal(props->keys[k], strlen(props->keys[k]));
+        if (!lit) { jb_free(&kv); return -1; }
+        const JsonValue *ty = json_value_get(&props->v[k], "type");
+        jb_raw(&kv, k ? " | " : "");
+        jb_raw(&kv, lit);
+        jb_raw(&kv, json_value_is_str(ty, "string") ? " \"=\" py-string" : " \"=\" py-value");
+        free(lit);
+    }
+    jb_raw(&kv, ")");
+    char *one = jb_finish(&kv);
+    if (!one) return -1;
+    jb_raw(body, " (");
+    jb_raw(body, one);
+    jb_raw(body, " (\",\" space ");
+    jb_raw(body, one);
+    jb_raw(body, ")*)?");
+    free(one);
     return 0;
 }
 
@@ -680,6 +744,18 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
             jb_raw(&body, args);
             jb_raw(&body, " space \"}\"");
             break;
+        case TOOL_FMT_LFM2:
+        case TOOL_FMT_LLAMA4:
+            jb_raw(&body, plain); jb_raw(&body, " \"(\"");
+            if (python_args(&body, params) != 0) {
+                free(nlit);
+                free(plain);
+                jb_free(&body);
+                set_err(err, err_size, "out of memory");
+                goto done;
+            }
+            jb_raw(&body, " \")\"");
+            break;
         case TOOL_FMT_MISTRAL:
         case TOOL_FMT_GRANITE:
         case TOOL_FMT_HERMES:
@@ -723,6 +799,20 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
     case TOOL_FMT_GRANITE:
         root = parallel ? "\"<|tool_call|>\" \"[\" space tool-call (\",\" space tool-call)* space \"]\""
                         : "\"<|tool_call|>\" \"[\" space tool-call space \"]\"";
+        break;
+    case TOOL_FMT_LFM2:
+    case TOOL_FMT_LLAMA4:
+        /* The list, in LFM2's markers (lfm2.cpp:84-88) or bare (Llama 4). */
+        root = f == TOOL_FMT_LFM2
+            ? (parallel ? "\"<|tool_call_start|>\" py-calls \"<|tool_call_end|>\""
+                        : "\"<|tool_call_start|>\" py-call \"<|tool_call_end|>\"")
+            : (parallel ? "py-calls" : "py-call");
+        if (python_value_rules(sg) != 0 ||
+            schema_gbnf_rule(sg, "py-calls", "\"[\" tool-call (\",\" space tool-call)* \"]\"") ||
+            schema_gbnf_rule(sg, "py-call", "\"[\" tool-call \"]\"")) {
+            set_err(err, err_size, "%s", schema_gbnf_error(sg));
+            goto done;
+        }
         break;
     case TOOL_FMT_MISTRAL_ARGS:
         root = parallel ? "tool-call+" : "tool-call";
@@ -1228,6 +1318,238 @@ static int gemma4_try(ToolStream *ts, int final) {
     buf_drop(ts, used);
     ts->mode = TS_TEXT;
     return 1;
+}
+
+/* ── Pythonic calls (LFM2, Llama 4) ──────────────────────────────────────── */
+
+/* Llama 4 may write its call list inside <|python_start|> ... <|python_end|>
+ * (vLLM's llama4_pythonic_tool_parser.py:70-74). */
+static const char *const L4_PY_OPEN = "<|python_start|>";
+static const char *const L4_PY_CLOSE = "<|python_end|>";
+
+static int py_value(JsonBuf *jb, const char **p, const char *e, int depth);
+static const char *find_in(const char *p, const char *e, const char *lit);
+static int eat(const char **p, const char *e, const char *lit);
+
+/* A Python string literal at *p ('...' or "...", with backslash escapes) as
+ * a JSON string into jb. Returns 1 and moves *p past it, or 0. */
+static int py_string(JsonBuf *jb, const char **p, const char *e) {
+    const char q = **p;
+    JsonBuf raw;
+    jb_init(&raw);
+    jb_raw(&raw, "");
+    const char *s = *p + 1;
+    char one[2] = { 0, 0 };
+    for (; s < e && *s != q; s++) {
+        if (*s == '\\' && s + 1 < e) {
+            s++;
+            one[0] = *s == 'n' ? '\n' : *s == 't' ? '\t' : *s == 'r' ? '\r' : *s;
+        } else {
+            one[0] = *s;
+        }
+        jb_raw(&raw, one);
+    }
+    char *str = jb_finish(&raw);
+    int ok = s < e && str;
+    if (ok) jb_str(jb, str);
+    free(str);
+    if (ok) *p = s + 1;
+    return ok;
+}
+
+/* A Python (or JSON) dict or list at *p, as JSON into jb: keys are string
+ * literals. Returns 1 and moves *p past it, or 0. */
+static int py_container(JsonBuf *jb, const char **p, const char *e, int depth) {
+    const char open = **p, close = open == '{' ? '}' : ']';
+    const char *s = *p + 1;
+    jb_raw(jb, open == '{' ? "{" : "[");
+    skip_ws(&s, e);
+    for (int first = 1; s < e && *s != close; first = 0) {
+        if (!first) {
+            if (*s != ',') return 0;
+            s++;
+            skip_ws(&s, e);
+            jb_raw(jb, ",");
+        }
+        if (open == '{') {
+            if (s >= e || (*s != '"' && *s != '\'') || !py_string(jb, &s, e)) return 0;
+            skip_ws(&s, e);
+            if (s >= e || *s != ':') return 0;
+            s++;
+            skip_ws(&s, e);
+            jb_raw(jb, ":");
+        }
+        if (!py_value(jb, &s, e, depth + 1)) return 0;
+        skip_ws(&s, e);
+    }
+    if (s == e) return 0;
+    jb_raw(jb, open == '{' ? "}" : "]");
+    *p = s + 1;
+    return 1;
+}
+
+/* One value at *p as JSON into jb: a string, a dict, a list, a number, or
+ * True / False / None (and JSON's true / false / null, which LFM2 writes:
+ * llama.cpp's python_or_json_value, chat-peg-parser.cpp:533-550). Returns 1
+ * and moves *p past it, or 0. */
+static int py_value(JsonBuf *jb, const char **p, const char *e, int depth) {
+    static const struct { const char *py, *json; } lit[] = {
+        { "True", "true" }, { "False", "false" }, { "None", "null" },
+        { "true", "true" }, { "false", "false" }, { "null", "null" },
+    };
+    const char *s = *p;
+    if (depth > 32 || s >= e) return 0;
+    if (*s == '\'' || *s == '"') return py_string(jb, p, e);
+    if (*s == '{' || *s == '[') return py_container(jb, p, e, depth);
+    const char *q = s;
+    while (q < e && (isalnum((unsigned char)*q) || *q == '.' || *q == '-' || *q == '+')) q++;
+    for (size_t i = 0; i < sizeof(lit) / sizeof(lit[0]); i++)
+        if ((size_t)(q - s) == strlen(lit[i].py) && memcmp(s, lit[i].py, (size_t)(q - s)) == 0) {
+            jb_raw(jb, lit[i].json);
+            *p = q;
+            return 1;
+        }
+    JsonValue *v = q > s ? json_value_parse(s, (size_t)(q - s), NULL, NULL, 0) : NULL;
+    int ok = v && v->type == JV_NUM;
+    json_value_free(v);
+    char *num = ok ? dup_n(s, (size_t)(q - s)) : NULL;
+    if (!num) return 0;
+    jb_raw(jb, num);
+    free(num);
+    *p = q;
+    return 1;
+}
+
+/* The arguments key=value, ... at *p, up to the call's ')', as a JSON
+ * object into jb. Returns 1 with *p at the ')', or 0. */
+static int py_args(JsonBuf *jb, const char **p, const char *e) {
+    const char *s = *p;
+    jb_raw(jb, "{");
+    skip_ws(&s, e);
+    for (int first = 1; s < e && *s != ')'; first = 0) {
+        if (!first) {
+            if (*s != ',') return 0;
+            s++;
+            skip_ws(&s, e);
+        }
+        const char *k = s;
+        while (s < e && (isalnum((unsigned char)*s) || *s == '_')) s++;
+        char *key = s > k && s < e && *s == '=' ? dup_n(k, (size_t)(s - k)) : NULL;
+        if (!key) return 0;
+        if (!first) jb_raw(jb, ",");
+        jb_key(jb, key);
+        free(key);
+        s++;
+        skip_ws(&s, e);
+        if (!py_value(jb, &s, e, 0)) return 0;
+        skip_ws(&s, e);
+    }
+    if (s == e) return 0;
+    jb_raw(jb, "}");
+    *p = s;
+    return 1;
+}
+
+/* One call at *p, name(key=value, ...), into the stream. Returns 1 and moves
+ * *p past it, or 0 (nothing added). */
+static int py_call(ToolStream *ts, const char **p, const char *e) {
+    const char *s = *p, *name = s;
+    while (s < e && (isalnum((unsigned char)*s) || *s == '_' || *s == '-' || *s == '.')) s++;
+    const char *name_end = s;
+    if (name_end == name || s >= e || *s != '(') return 0;
+    s++;
+    JsonBuf jb;
+    jb_init(&jb);
+    int ok = py_args(&jb, &s, e);
+    char *args = jb_finish(&jb);
+    JsonValue *v = ok && args ? json_value_parse(args, strlen(args), NULL, NULL, 0) : NULL;
+    free(args);
+    ok = v && add_call(ts, name, (size_t)(name_end - name), v, NULL);
+    json_value_free(v);
+    if (ok) *p = s + 1;
+    return ok;
+}
+
+/* The list [call, call, ...] in [s, e) (whitespace around it allowed) into
+ * the stream. Returns 1 with the calls added, or 0 with none. */
+static int py_list(ToolStream *ts, const char *s, const char *e) {
+    int first = ts->n_calls, ok = 1;
+    skip_ws(&s, e);
+    if (s >= e || *s != '[') return 0;
+    s++;
+    skip_ws(&s, e);
+    for (int k = 0; ok && s < e && *s != ']'; k++) {
+        if (k) {
+            ok = *s == ',';
+            s++;
+            skip_ws(&s, e);
+        }
+        ok = ok && py_call(ts, &s, e);
+        skip_ws(&s, e);
+    }
+    ok = ok && s < e && *s == ']' && ts->n_calls > first;
+    if (ok) {
+        s++;
+        skip_ws(&s, e);
+        ok = s == e;
+    }
+    if (!ok) {
+        for (int i = first; i < ts->n_calls; i++) {
+            free(ts->calls[i].id); free(ts->calls[i].name); free(ts->calls[i].arguments);
+            memset(&ts->calls[i], 0, sizeof(ts->calls[i]));
+        }
+        ts->n_calls = first;
+    }
+    return ok;
+}
+
+/* LFM2: buf starts at <|tool_call_start|>; the list runs to <|tool_call_end|>. */
+static int lfm2_try(ToolStream *ts, int final) {
+    const char *end = strstr(ts->buf, LF_CLOSE);
+    if (!end && !final) return 0;
+    size_t used = end ? (size_t)(end - ts->buf) + strlen(LF_CLOSE) : ts->len;
+    if (!end || !py_list(ts, ts->buf + strlen(LF_OPEN), end)) put_content(ts, ts->buf, used);
+    buf_drop(ts, used);
+    ts->mode = TS_TEXT;
+    return 1;
+}
+
+/* Llama 4: the whole reply is the list, as Llama 3's whole reply is its JSON
+ * call; <|python_start|> and <|python_end|> around it are dropped. */
+static int llama4_try(ToolStream *ts, int final) {
+    if (!final) return 0;
+    const char *s = ts->buf, *e = ts->buf + ts->len;
+    skip_ws(&s, e);
+    (void)eat(&s, e, L4_PY_OPEN);
+    const char *pe = find_in(s, e, L4_PY_CLOSE);
+    int ok = py_list(ts, s, pe ? pe : e);
+    if (ok && pe) {
+        const char *t = pe + strlen(L4_PY_CLOSE);
+        skip_ws(&t, e);
+        ok = t == e;
+    }
+    if (!ok) put_content(ts, ts->buf, ts->len);
+    buf_drop(ts, ts->len);
+    ts->mode = TS_DONE;
+    return 1;
+}
+
+/* Llama 4: a reply that starts (after whitespace) with '[' or the python
+ * tag may be the call list and is held to the end; anything else is
+ * content from the first byte. */
+static void scan_llama4(ToolStream *ts) {
+    const char *p = ts->buf, *e = ts->buf + ts->len;
+    skip_ws(&p, e);
+    if (p == e) return;
+    size_t rest = (size_t)(e - p), tl = strlen(L4_PY_OPEN);
+    if (*p == '[' || memcmp(p, L4_PY_OPEN, rest < tl ? rest : tl) == 0) {
+        if (rest < tl && *p == '<') return;   /* maybe the tag: wait */
+        ts->mode = TS_CALL;
+        return;
+    }
+    ts->mode = TS_DONE;
+    put_content(ts, ts->buf, ts->len);
+    buf_drop(ts, ts->len);
 }
 
 /* ── Qwen XML ─────────────────────────────────────────────────────────── */
@@ -1872,6 +2194,7 @@ static void step(ToolStream *ts, int final) {
         }
         if (ts->mode == TS_TEXT) {
             if (ts->fmt == TOOL_FMT_LLAMA3) scan_llama3(ts);
+            else if (ts->fmt == TOOL_FMT_LLAMA4) scan_llama4(ts);
             else if (ts->fmt == TOOL_FMT_COMMAND_R7B) scan_command_r7b(ts);
             else scan_text(ts, ts->fmt == TOOL_FMT_HERMES || ts->fmt == TOOL_FMT_QWEN_XML ||
                                        ts->fmt == TOOL_FMT_GLM
@@ -1880,6 +2203,7 @@ static void step(ToolStream *ts, int final) {
                                : ts->fmt == TOOL_FMT_DEEPSEEK ? DS_CALLS
                                : ts->fmt == TOOL_FMT_KIMI ? KIMI_SECTION
                                : ts->fmt == TOOL_FMT_COMMAND_R ? CR_ACTION
+                               : ts->fmt == TOOL_FMT_LFM2 ? LF_OPEN
                                : ts->fmt == TOOL_FMT_GRANITE ? GR_TAG : MS_TAG);
             if (ts->mode == TS_TEXT) {
                 if (final) { put_content(ts, ts->buf, ts->len); buf_drop(ts, ts->len); }
@@ -1890,7 +2214,7 @@ static void step(ToolStream *ts, int final) {
         if (ts->len > TOOL_MAX_PENDING) {
             put_content(ts, ts->buf, ts->len);
             buf_drop(ts, ts->len);
-            ts->mode = ts->fmt == TOOL_FMT_LLAMA3 ? TS_DONE : TS_TEXT;
+            ts->mode = ts->fmt == TOOL_FMT_LLAMA3 || ts->fmt == TOOL_FMT_LLAMA4 ? TS_DONE : TS_TEXT;
             return;
         }
         int took = ts->fmt == TOOL_FMT_HERMES ? hermes_try(ts, final)
@@ -1900,6 +2224,8 @@ static void step(ToolStream *ts, int final) {
                  : ts->fmt == TOOL_FMT_KIMI ? kimi_try(ts, final)
                  : ts->fmt == TOOL_FMT_COMMAND_R ? command_r_try(ts, final)
                  : ts->fmt == TOOL_FMT_COMMAND_R7B ? command_r7b_try(ts, final)
+                 : ts->fmt == TOOL_FMT_LFM2 ? lfm2_try(ts, final)
+                 : ts->fmt == TOOL_FMT_LLAMA4 ? llama4_try(ts, final)
                  : ts->fmt == TOOL_FMT_GEMMA4 ? gemma4_try(ts, final)
                  : ts->fmt == TOOL_FMT_LLAMA3 ? llama3_try(ts, final) : mistral_try(ts, final);
         if (!took || ts->len == 0) return;

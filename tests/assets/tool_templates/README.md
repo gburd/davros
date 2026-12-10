@@ -8,3 +8,10 @@ Chat templates of tool-calling model families that llama.cpp's corpus
   https://huggingface.co/Qwen/Qwen4-35B-A3B at revision
   `c93e56b88723044caa5fb44d752795e41f7a0cc8`, Apache-2.0 (Copyright the Qwen team,
   Alibaba Cloud; http://www.apache.org/licenses/LICENSE-2.0).
+- `LFM2-1.2B.jinja`: `chat_template.jinja` of https://huggingface.co/LiquidAI/LFM2-1.2B at
+  revision `40f3da0d0164913923aee9462c23077868b816a3`, LFM Open License v1.0 (Copyright Liquid
+  AI; https://huggingface.co/LiquidAI/LFM2-1.2B/blob/main/LICENSE).
+- `Llama-4-Scout-17B-16E-Instruct.jinja`: `chat_template.jinja` of
+  https://huggingface.co/unsloth/Llama-4-Scout-17B-16E-Instruct (Meta's template, mirrored) at
+  revision `afd8e498c87bda51c7ea8ec68ea2f7c066e6340b`, Llama 4 Community License (Copyright Meta
+  Platforms, Inc.; https://www.llama.com/llama4/license/).

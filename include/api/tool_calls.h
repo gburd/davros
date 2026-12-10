@@ -56,6 +56,11 @@
  *                          (llama.cpp's common/parsers/cohere2moe.cpp)
  *   TOOL_FMT_GRANITE       Granite 3.x: <|tool_call|>[{"name": N, "arguments": {...}}, ...],
  *                          the list ending the call (vLLM's parser/granite.py)
+ *   TOOL_FMT_LFM2          LFM2 / LFM2.5: <|tool_call_start|>[N(k=V, ...), ...]<|tool_call_end|>,
+ *                          V a Python or JSON literal (llama.cpp's common/parsers/lfm2.cpp)
+ *   TOOL_FMT_LLAMA4        Llama 4: the whole reply is [N(k=V, ...), ...], maybe inside
+ *                          <|python_start|> ... <|python_end|> (vLLM's
+ *                          llama4_pythonic_tool_parser.py)
  *
  * A template that names none of these markers gets TOOL_FMT_HERMES when its
  * vocabulary has the <tool_call> token, likewise for <|python_tag|> and
@@ -89,7 +94,9 @@ typedef enum {
     TOOL_FMT_GLM,
     TOOL_FMT_COMMAND_R,
     TOOL_FMT_COMMAND_R7B,
-    TOOL_FMT_GRANITE
+    TOOL_FMT_GRANITE,
+    TOOL_FMT_LFM2,
+    TOOL_FMT_LLAMA4
 } ToolFormat;
 
 ToolFormat tool_format_detect(const char *chat_template, const Tokenizer *tok);
