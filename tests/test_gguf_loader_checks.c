@@ -3952,6 +3952,8 @@ static void x8_kv_count_child(void) {
     }
     static LoadedModel M;
     const long long base = (long long)kv_strategy_mapped();
+    /* A granule of one byte: the count is the tensors' bytes. */
+    setenv("DAVROS_TEST_GRANULE", "1", 1);
     memset(&M, 0, sizeof(M));
     TEST_ASSERT(load_gguf_model(&M, g_x8_path, false, 8, NULL, false) == TN_OK, "x8 load");
     const long long x8_mapped = (long long)kv_strategy_mapped() - base;
@@ -3967,6 +3969,17 @@ static void x8_kv_count_child(void) {
     TEST_ASSERT(x8_mapped > 0 && rows_mapped == x8_mapped + 147456,
                 "the rows load counts its four mapped projections, the x8 load none");
     TEST_ASSERT(kv_strategy_mapped() == base, "freeing the rows model unpublishes its bytes");
+    /* 5-177: the OS holds a mapping resident in granules (2 MiB on Linux),
+     * so the count is the granules the read tensors touch, each once. This
+     * file's tensors all sit in its first 2 MiB. */
+    setenv("DAVROS_TEST_GRANULE", "2097152", 1);
+    memset(&M, 0, sizeof(M));
+    TEST_ASSERT(load_gguf_model(&M, g_x8_path, false, 8, NULL, false) == TN_OK, "x8 load, 2 MiB");
+    const long long x8_gr = (long long)kv_strategy_mapped() - base;
+    loaded_model_free(&M);
+    unsetenv("DAVROS_TEST_GRANULE");
+    printf("  mapped at a 2 MiB granule: x8 %lld\n", x8_gr);
+    TEST_ASSERT(x8_gr == 2097152, "tensors that share a granule count it once");
 }
 
 /* Row 5-149: the loader repacks a Q4_K projection into the x8 form where

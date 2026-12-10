@@ -90,6 +90,25 @@ static void maps_drop_cache(uintptr_t lo, uintptr_t hi) {
 }
 #endif
 
+long long mapped_file_offset(const void *p) {
+    long long off = -1;
+#if defined(__linux__)
+    const uintptr_t a = (uintptr_t)p;
+    pthread_mutex_lock(&g_maps_mu);
+    for (int i = 0; i < MAP_SLOTS; i++) {
+        const uintptr_t b = (uintptr_t)g_maps[i].base;
+        if (b && a >= b && a < b + g_maps[i].size) {
+            off = (long long)(a - b);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_maps_mu);
+#else
+    (void)p;
+#endif
+    return off;
+}
+
 #if TN_POSIX
 /* The memory the process could take now; -1 when the platform cannot say.
  * DAVROS_TEST_FREE_RAM (bytes) stands in for it in tests. */
@@ -387,6 +406,20 @@ void mapped_file_release(const void *p, size_t n) {
      * of ours runs them to measure the call that drops them without changing
      * the bytes; measure it there before adding it. */
     (void)p; (void)n;
+#endif
+}
+
+size_t mapped_file_granule(void) {
+    /* DAVROS_TEST_GRANULE (bytes) stands in for it in tests. */
+    const char *fake = getenv("DAVROS_TEST_GRANULE");
+    if (fake && *fake && atoll(fake) > 0) return (size_t)atoll(fake);
+#if defined(__linux__)
+    return (size_t)2 << 20;
+#elif TN_POSIX
+    long pg = sysconf(_SC_PAGESIZE);
+    return pg > 0 ? (size_t)pg : 4096;
+#else
+    return 4096;
 #endif
 }
 

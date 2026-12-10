@@ -30,6 +30,24 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path);
 void mapped_file_release(const void *p, size_t n);
 
 /**
+ * The unit in which the OS reads a populated mapping's pages back after an
+ * eviction, and so holds them resident: 2 MiB on Linux, where
+ * mapped_file_open asks for huge pages (MADV_HUGEPAGE) and the page cache
+ * reads such a mapping in 2 MiB folios whatever the THP setting; the page
+ * size elsewhere. A tensor read each token keeps that much of the file
+ * resident around each of its ends (row 5-177: Gemma 4 31B's 3.9 GiB read
+ * set held 4.2 GiB).
+ */
+size_t mapped_file_granule(void);
+
+/**
+ * The offset in its file of byte p of a mapping mapped_file_open made, or -1
+ * when p is in none (or the platform keeps no table of them: only Linux
+ * does). The OS aligns its read granule to file offsets, not addresses.
+ */
+long long mapped_file_offset(const void *p);
+
+/**
  * Ask the OS to start reading [p, p + n) of a mapping in now (MoE experts
  * picked by the router, before the FFN touches them). A hint: it may do
  * nothing, and the bytes read the same either way.

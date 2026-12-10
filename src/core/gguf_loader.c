@@ -199,7 +199,11 @@ static void release_converted(const GGUFTensor *t) {
  * experts at their top-k share (a token reads k of n), and a token table at
  * none (a row a token) unless the pass reads it whole as the classifier.
  * MemAvailable counts these pages free, though the KV cache can only take
- * their room by evicting them (5-161). */
+ * their room by evicting them (5-161). A tensor read whole keeps the OS's
+ * read granule around each of its ends resident too (mapped_file_granule:
+ * 2 MiB on Linux), so whole tensors count as the granules they touch, each
+ * granule once (row 5-177: Gemma 4 31B's x8 load read 3905 MiB, held 4255,
+ * and counts 4400); a partly released tensor counts the bytes it keeps. */
 static double loader_mapped_bytes(const MoEConfig *mc) {
     const GGUFHeader *h = g_used_hdr;
     if (!h || !g_used || !g_released) return 0.0;
@@ -208,18 +212,48 @@ static double loader_mapped_bytes(const MoEConfig *mc) {
                              : 1.0;
     const void *cls = g_load_w ? g_load_w->wcls_raw : NULL;
     const void *q35_cls = g_load_w ? g_load_w->q35_output_raw : NULL;
+    /* One bit per granule of the file that maps the data region, by file
+     * offset (the OS aligns its granules to the file, not to addresses);
+     * file_base is the address of the file's first byte. A region in no
+     * known mapping (a test's buffer, a platform with no table) counts
+     * bytes, unrounded. */
+    const uintptr_t g = (uintptr_t)mapped_file_granule();
+    const long long region_off = mapped_file_offset(h->data_region);
+    const uintptr_t file_base =
+        (uintptr_t)h->data_region - (uintptr_t)(region_off > 0 ? region_off : 0);
+    const uintptr_t end = (uintptr_t)h->data_region + h->data_region_size;
+    const size_t n_gr = (size_t)((end - file_base + g - 1) / g);
+    unsigned char *seen = region_off >= 0 ? (unsigned char *)calloc(n_gr / 8 + 1, 1) : NULL;
     double sum = 0.0;
     for (uint64_t i = 0; i < h->n_tensors; i++) {
         const GGUFTensor *t = &h->tensors[i];
         if (!g_used[i] || !t->data || t->owned || g_released[i] >= t->size_bytes) continue;
-        double b = (double)(t->size_bytes - g_released[i]);
+        const double b = (double)(t->size_bytes - g_released[i]);
         const size_t len = strlen(t->name);
-        if (strstr(t->name, "_exps.")) b *= share;
-        else if (len >= 17 && strcmp(t->name + len - 17, "token_embd.weight") == 0 &&
-                 t->data != cls && t->data != q35_cls)
-            b = 0.0;
-        sum += b;
+        if (strstr(t->name, "_exps.")) {
+            sum += b * share;
+            continue;
+        }
+        if (len >= 17 && strcmp(t->name + len - 17, "token_embd.weight") == 0 &&
+            t->data != cls && t->data != q35_cls)
+            continue;
+        const uintptr_t p = (uintptr_t)t->data;
+        /* A split GGUF's later shards are other mappings: their tensors
+         * count their bytes, unrounded. */
+        if (g_released[i] > 0 || !seen || p < (uintptr_t)h->data_region ||
+            p + t->size_bytes > end) {
+            sum += b;
+            continue;
+        }
+        const size_t g0 = (size_t)((p - file_base) / g);
+        const size_t g1 = (size_t)((p + t->size_bytes - 1 - file_base) / g);
+        for (size_t k = g0; k <= g1; k++) {
+            if (seen[k / 8] & (1u << (k % 8))) continue;
+            seen[k / 8] |= (unsigned char)(1u << (k % 8));
+            sum += (double)g;
+        }
     }
+    free(seen);
     return sum;
 }
 
