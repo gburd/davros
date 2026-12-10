@@ -29,7 +29,8 @@ static unsigned long long old_parts_key(const ApiContext *ctx) {
         char drv[256] = "", id[640];
         dv_device_driver(ctx->part_ops[i], ctx->part_dev[i], drv, sizeof(drv));
         snprintf(id, sizeof(id), "%s|%s|%s|%d|%s;", ctx->part_ops[i]->name,
-                 ctx->part_ops[i]->device_name(ctx->part_dev[i]), drv, ctx->part_l0[i], ctx->part_kv[i]);
+                 ctx->part_ops[i]->device_name(ctx->part_dev[i]), drv, ctx->part_l0[i],
+                 ctx->part_kv[i]);
         for (const char *c = id; *c; c++) h = (h ^ (unsigned char)*c) * 0x100000001b3ULL;
     }
     return h ? h : 1;

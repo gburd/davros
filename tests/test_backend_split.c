@@ -764,7 +764,8 @@ static void test_kv_io_layout(void) {
         return;
     }
     static const int tk[6] = { 1, 504, 3458, 314, 260, 3575 };
-    for (int p = 0; p < P; p++) (void)transformer_forward(tk[p], p, &M.config, &M.weights, &rs, NULL, TP);
+    for (int p = 0; p < P; p++)
+        (void)transformer_forward(tk[p], p, &M.config, &M.weights, &rs, NULL, TP);
     DvKvIo io;
     int ok = cpu->kv_io_info(a.part[0], &io) == 0 && io.type == DV_KV_F32;
     const int nh = io.n_kv_heads, hd = io.head_dim;
@@ -778,7 +779,8 @@ static void test_kv_io_layout(void) {
                     memcpy(doc + (((size_t)p * n + l) * 2 + kv) * nh * hd + (size_t)h * hd,
                            (kv ? rs.value_cache : rs.key_cache) + kv_row(&rs, l, h, p, nh) * hd,
                            (size_t)hd * sizeof(float));
-    ok = ok && cpu->kv_write(a.part[0], 1, 0, P, doc) == 0 && cpu->kv_read(a.part[0], 1, 0, P, back) == 0;
+    ok = ok && cpu->kv_write(a.part[0], 1, 0, P, doc) == 0;
+    ok = ok && cpu->kv_read(a.part[0], 1, 0, P, back) == 0;
     TEST_ASSERT(ok && memcmp(doc, back, (size_t)P * io.bytes_per_pos) == 0,
                 "kv_io layout: the CPU part reads back the documented order it was written");
     int tok = 9690, pa = P, sl = 1;
