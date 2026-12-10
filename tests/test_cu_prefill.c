@@ -11,7 +11,8 @@
  * DAVROS_CU_BENCH_DECODE=S adds a prompt chunk of C rows (positions 0 ..
  * C - 1 of one more slot, no logits) after the S decode rows: the mixed step
  * a server runs while a prompt arrives. DAVROS_CU_BENCH_GRAPHS=0 runs every
- * step uncaptured. Prints the median
+ * step uncaptured. DAVROS_CU_BENCH_DUMP=<file> writes the first step's
+ * logits there (the decode rows', or the prompt's last row's). Prints the median
  * and spread of the host's time and the device's (events). The timed
  * rounds sit between cudaProfilerStart and Stop, for nsys's capture range.
  */
@@ -81,6 +82,13 @@ static void bench(CuDev *d, LoadedModel *M, int n, int slots, int ctx, int max_s
     DvStep st = { n, tk, NULL, ps, sl, wt };
     double t[ROUNDS], gt[ROUNDS];
     TEST_ASSERT(cu_model_forward(g, &st, lg) == 0, "warm-up step");
+    const char *dump = getenv("DAVROS_CU_BENCH_DUMP");
+    if (dump) {   /* the step's logits, for a bit compare against another build */
+        FILE *f = fopen(dump, "wb");
+        const size_t nl = (size_t)(slots > 0 ? ns : 1) * M->config.vocab_size;
+        TEST_ASSERT(f && fwrite(lg, sizeof(float), nl, f) == nl, "write DAVROS_CU_BENCH_DUMP");
+        if (f) fclose(f);
+    }
     cudaProfilerStart();   /* nsys --capture-range=cudaProfilerApi: the timed rounds only */
     for (int r = 0; r < ROUNDS; r++) {
         unsigned long long b0, b1, s0, s1;
