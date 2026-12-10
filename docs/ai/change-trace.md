@@ -1,8 +1,30 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-11. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-11: the CLI's --prompt runs on a GPU --device (wip/w9-vkfix-cli2, row 5-11)
+
+- What: with a GPU --device (vulkan, cuda, hip) and --prompt, main() starts the engine --server
+  starts (cli_device_up: api_context_init, engine_config(), place_devices(), api_engine_setup()
+  with one slot and no listener) before the blank line that ends the banner; cli_app_run runs
+  that engine as its "engine" child (CliAppModel.dev) and one_shot_mode sends the prompt through
+  its batch core (cli_prompt_run: a batched job). cli_device_down stops it after the run.
+  api_engine_setup()/api_engine_teardown() are server_setup's and server_teardown's engine half,
+  which the server still calls; engine_config() and place_devices() are main()'s --server
+  blocks. args.c refuses what still needs --server with a GPU, naming it: the REPL, --embed,
+  --perplexity, --imatrix-collect, --eval-vectors, --watermark-detect, --draft-model, --mcts,
+  --best-of, --image, --memory-db, --remote-layers, --isolate-engine, and --device openvino.
+  The DST link (Makefile DST_OBJS, CMake's dst_engine) leaves out cli_app.o and the four modes
+  that call it (repl, eval_cmd, quantize_cmd, agent_loop): cli_app.o now calls the server's
+  api_engine_set_loop(), the DST leaves http_server.o out, and only main.o calls the five.
+- Why: row 5-11. The CLI on a GPU computes on the server's step path, so its text is the
+  server's: tests/e2e_cli_device.sh compares --raw-prompt with /v1/completions (BOS + text) and a
+  plain --prompt with /v1/chat/completions' one user turn at temperature 0. The REPL on a GPU
+  needs its turns through the batch core's slot and the app's kvstore proc (proposed as a row).
+- Affected: src/api/http_server.c, include/api/api_server.h, src/cli/main.c, src/cli/cli_app.c,
+  include/cli/cli_app.h, src/cli/args.c, tests/e2e_cli_device.sh, Makefile, CMakeLists.txt.
 
 ### 2026-12-10: release packages and build-all.sh (wip/w9-rel, rows 4-38, 4-46)
 

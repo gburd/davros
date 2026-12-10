@@ -984,9 +984,12 @@ DST_XTC_CFLAGS = $$($(XTC_SIM_PC) --cflags xtc-sim | sed -E 's/(^| )-I/\1-isyste
 # The objects that include libxtc headers are rebuilt against the sim build
 # (engine) or left out (server, runtime, the --isolate-engine child, whose
 # callers link tests/dst/isolate_stub.c): the rest never see xtc_config.h.
+# The CLI app and the modes that run through it (cli_app.o calls the
+# server's api_engine_set_loop) are left out too: only main.o calls them.
 DST_OBJS    := $(filter-out build/engine/engine.o build/engine/device_worker.o build/api/http_server.o \
                build/api/conn_io.o build/runtime/xtc_rt.o build/engine/batch_core.o build/cli/batch_cmd.o \
-               build/backend/isolate.o,$(LIB_OBJS))
+               build/backend/isolate.o build/cli/cli_app.o build/cli/repl.o build/cli/eval_cmd.o \
+               build/cli/quantize_cmd.o build/agent/agent_loop.o,$(LIB_OBJS))
 
 # Accel support as in the real build (Linux, FreeBSD), so the engine's GPU
 # fence waiter parks in xtc_accel_wait_fence on the fake core's fences. A

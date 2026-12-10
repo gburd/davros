@@ -18,6 +18,7 @@
  * ends the process as SIGINT always did.
  */
 
+#include "api/api_server.h"
 #include "core/config.h"
 #include "core/moe_config.h"
 #include "core/run_state.h"
@@ -61,6 +62,12 @@ typedef struct {
     /* The disk KV checkpoints (--kv-disk-dir, ROADMAP 3.15), or NULL: a
      * kvstore_init'ed store run as the app's "kvstore" child. */
     struct KvStore           *kv_store;
+    /* --device (row 5-11), or NULL: the CPU. An ApiContext whose parts
+     * device_setup placed and whose engine api_engine_setup started: the
+     * app runs that engine (its batch core and device workers), so the
+     * CLI's text comes from the server's step path; the caller tears it
+     * down after cli_app_run (api_engine_teardown, device_teardown). */
+    ApiContext               *dev;
 } CliAppModel;
 
 /* Call davros_rt_init() first. Starts the app, runs mode(app, arg) on its request
@@ -75,6 +82,17 @@ int cli_app_run(const CliAppModel *m, CliModeFn mode, void *arg);
  * -1 when the engine refused it or went down and did not come back. */
 int cli_job_run(CliApp *app, CliJobFn fn, void *fn_arg, const GenerationParams *gp,
                 CliPieceFn on_piece, void *ud, GenerationStats *stats);
+
+/* With CliAppModel.dev: one generation of prompt through the engine's batch
+ * core, as a server request is (the same sessions and steps), gp its
+ * parameters and use_cache on (the core's slot keeps the prefix for the
+ * next turn). Pieces, stats and the return as cli_job_run's; -1 also
+ * without a --device engine. */
+int cli_prompt_run(CliApp *app, const char *prompt, const GenerationParams *gp, CliPieceFn on_piece,
+                   void *ud, GenerationStats *stats);
+
+/* The --device engine the app runs (CliAppModel.dev), or NULL. */
+ApiContext *cli_app_dev(const CliApp *app);
 
 /* Device thread: a TokenCallback for generate_ex and friends, with the job
  * as userdata. Queues piece for the mode's proc; returns non-zero when the

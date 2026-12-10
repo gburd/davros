@@ -27,7 +27,9 @@
 #define CLI_UPDATE_CALL_NS (2LL * 1000 * 1000 * 1000)
 
 struct CliApp {
-    EngineShared  sh;            /* the engine's tables; outlive its restarts */
+    EngineShared  own;           /* the engine's tables without --device */
+    EngineShared *sh;            /* own, or CliAppModel.dev's engine (--device) */
+    ApiContext   *dev;           /* CliAppModel.dev */
     xtc_app_t    *app;
     CliModeFn     mode;
     void         *mode_arg;
@@ -122,7 +124,7 @@ static void cancel_job(CliApp *app, CliJob *cj) {
     m.kind = ENGINE_CANCEL;
     snprintf(m.public_id, sizeof(m.public_id), "%s", cj->job.public_id);
     m.job = &cj->job;
-    (void)xtc_send(engine_lookup(&app->sh), &m, sizeof(m));
+    (void)xtc_send(engine_lookup(app->sh), &m, sizeof(m));
 }
 
 /* Returns non-zero when on_piece asked to cancel. */
@@ -149,7 +151,7 @@ static int wait_job(CliApp *app, CliJob *cj, xtc_pid_t eng, CliPieceFn on_piece,
             int end = 0;
             if (xtc_down_decode_ex(msg, sz, &di) == XTC_OK) {
                 if (xtc_pid_eq(di.pid, eng)) {
-                    eng = engine_wait_restart(&app->sh, eng, CLI_RESTART_WAIT_NS);
+                    eng = engine_wait_restart(app->sh, eng, CLI_RESTART_WAIT_NS);
                     if (xtc_pid_is_none(eng)) end = -1;
                 }
             } else if (kind == ENGINE_PIECES) {
@@ -164,6 +166,10 @@ static int wait_job(CliApp *app, CliJob *cj, xtc_pid_t eng, CliPieceFn on_piece,
     }
 }
 
+/* Admits cj (its kind and work set) and waits for it: cli_job_run's contract. */
+static int run_job(CliApp *app, CliJob *cj, const GenerationParams *gp, CliPieceFn on_piece, void *ud,
+                   GenerationStats *stats);
+
 int cli_job_run(CliApp *app, CliJobFn fn, void *fn_arg, const GenerationParams *gp,
                 CliPieceFn on_piece, void *ud, GenerationStats *stats) {
     CliJob *cj = (CliJob *)calloc(1, sizeof(*cj));
@@ -171,17 +177,37 @@ int cli_job_run(CliApp *app, CliJobFn fn, void *fn_arg, const GenerationParams *
     cj->fn = fn;
     cj->arg = fn_arg;
     cj->job.kind = ENGINE_JOB_EXCLUSIVE;
+    return run_job(app, cj, gp, on_piece, ud, stats);
+}
+
+ApiContext *cli_app_dev(const CliApp *app) { return app ? app->dev : NULL; }
+
+int cli_prompt_run(CliApp *app, const char *prompt, const GenerationParams *gp, CliPieceFn on_piece,
+                   void *ud, GenerationStats *stats) {
+    CliJob *cj = (CliJob *)calloc(1, sizeof(*cj));
+    if (!cj) return -1;
+    /* Without a batch core the engine runs it as an exclusive job: there is
+     * none here, so only a --device app (CliAppModel.dev) takes it. */
+    if (!app->sh->core) { free(cj); return -1; }
+    cj->job.kind = ENGINE_JOB_BATCHED;
+    cj->job.prompt = prompt;
+    cj->job.use_cache = 1;
+    return run_job(app, cj, gp, on_piece, ud, stats);
+}
+
+static int run_job(CliApp *app, CliJob *cj, const GenerationParams *gp, CliPieceFn on_piece, void *ud,
+                   GenerationStats *stats) {
     cj->job.requester = xtc_self();
     snprintf(cj->job.public_id, sizeof(cj->job.public_id), "cli-%lu", ++app->jobs);
     if (gp) cj->job.gp = *gp;
     else gen_params_default(&cj->job.gp);
     cj->job.gp.abort = &cj->job.cancel;   /* a cancel also stops a prefill (no token to refuse) */
     cj->job.free_fn = NULL;   /* the request proc never dies before its job */
-    xtc_pid_t eng = engine_lookup(&app->sh);
+    xtc_pid_t eng = engine_lookup(app->sh);
     uint64_t eref = 0;
-    if (xtc_pid_is_none(eng)) eng = engine_wait_restart(&app->sh, XTC_PID_NONE, CLI_RESTART_WAIT_NS);
+    if (xtc_pid_is_none(eng)) eng = engine_wait_restart(app->sh, XTC_PID_NONE, CLI_RESTART_WAIT_NS);
     else if (xtc_monitor(eng, &eref) != XTC_OK) eng = XTC_PID_NONE;
-    if (xtc_pid_is_none(eng) || engine_admit(&app->sh, &cj->job) != 0) {
+    if (xtc_pid_is_none(eng) || engine_admit(app->sh, &cj->job) != 0) {
         free(cj);
         return -1;
     }
@@ -230,18 +256,19 @@ static int app_start(CliApp *app) {
     ao.sup = &so;
     if (xtc_app_create(&ao, &app->app) != XTC_OK) return -1;
     xtc_loop_t *loop = xtc_app_loop(app->app);
-    app->sh.loop = loop;
-    app->sh.reg = xtc_app_registry(app->app);
-    device_worker_set_loop(app->sh.device[0], loop);
+    app->sh->loop = loop;
+    app->sh->reg = xtc_app_registry(app->app);
+    if (app->dev) api_engine_set_loop(app->dev, loop);
+    else device_worker_set_loop(app->sh->device[0], loop);
     xtc_child_spec_t kids[4] = { XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT, XTC_CHILD_SPEC_INIT,
                                  XTC_CHILD_SPEC_INIT };
     int n = 1;
     kids[0].name = kids[0].reg_name = "engine";
     kids[0].fn = engine_main;
-    kids[0].arg = &app->sh;
+    kids[0].arg = app->sh;
     kids[0].policy = XTC_RESTART_TRANSIENT;
     if (app->update) {
-        update_svr_prepare(app->update, loop, NULL, app->sh.reg);
+        update_svr_prepare(app->update, loop, NULL, app->sh->reg);
         kids[1].name = kids[1].reg_name = "update";
         kids[1].fn = xtc_svr_child_main;
         kids[1].arg = &app->update->child;
@@ -249,7 +276,7 @@ static int app_start(CliApp *app) {
         n = 2;
     }
     if (app->kv_store && kvstore_enabled(app->kv_store)) {
-        kvstore_prepare(app->kv_store, app->sh.reg);
+        kvstore_prepare(app->kv_store, app->sh->reg);
         n += kvstore_child_specs(app->kv_store, NULL, &kids[n]);
     }
     xtc_pid_t pid;
@@ -262,14 +289,21 @@ static int app_start(CliApp *app) {
 int cli_app_run(const CliAppModel *m, CliModeFn mode, void *arg) {
     CliApp *app = (CliApp *)calloc(1, sizeof(*app));
     if (!app) return 1;
-    EngineShared *sh = &app->sh;
-    sh->cfg = m->cfg;
-    sh->w = m->w;
-    sh->mc = m->mc;
-    sh->tok = m->tok;
-    sh->tp = m->tp;
-    sh->slot0 = m->s;
-    sh->capacity = 1;
+    /* --device: the engine and its batch core are the ApiContext's, set
+     * up by api_engine_setup as the server's are; the CLI's exclusive jobs
+     * (a draft model, MCTS, best-of) still run through run_cli_job. */
+    app->dev = m->dev;
+    EngineShared *sh = m->dev ? &m->dev->engine : &app->own;
+    app->sh = sh;
+    if (!m->dev) {
+        sh->cfg = m->cfg;
+        sh->w = m->w;
+        sh->mc = m->mc;
+        sh->tok = m->tok;
+        sh->tp = m->tp;
+        sh->slot0 = m->s;
+        sh->capacity = 1;
+    }
     sh->run_exclusive = run_cli_job;
     sh->run_exclusive_ud = app;
     app->mode = mode;
@@ -278,14 +312,19 @@ int cli_app_run(const CliAppModel *m, CliModeFn mode, void *arg) {
     app->update = m->update_info ? m->update : NULL;
     app->update_info = m->update_info;
     app->kv_store = m->kv_store;
-    sh->device[0] = device_worker_start("cpu0");
+    if (!m->dev) sh->device[0] = device_worker_start("cpu0");
     int ok = sh->device[0] && sigint_install() == 0 && app_start(app) == 0;
     if (ok) (void)xtc_app_run(app->app);
     else fprintf(stderr, "Error: the CLI's runtime did not start\n");
     sigint_restore();
-    /* No completion fiber may reach a loop about to be freed. */
-    device_worker_set_loop(sh->device[0], NULL);
-    device_worker_stop_join(sh->device[0]);
+    /* No completion fiber may reach a loop about to be freed. With
+     * --device the caller stops the workers (api_engine_teardown). */
+    if (m->dev) {
+        api_engine_set_loop(m->dev, NULL);
+    } else {
+        device_worker_set_loop(sh->device[0], NULL);
+        device_worker_stop_join(sh->device[0]);
+    }
     int rc = ok ? app->exit_code : 1;
     /* shortcut: an update check in flight keeps the app (destroy would wait
      * up to the fetch's --max-time for its blocking-pool call); the process
@@ -295,7 +334,7 @@ int cli_app_run(const CliAppModel *m, CliModeFn mode, void *arg) {
         return rc;
     }
     if (app->app) xtc_app_destroy(app->app);
-    engine_shared_fini(sh);
+    if (!m->dev) engine_shared_fini(sh);
     free(app);
     return rc;
 }

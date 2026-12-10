@@ -501,7 +501,12 @@ static int one_shot_mode(CliApp *app, void *arg) {
     memset(&st, 0, sizeof(st));
     if (run_vision(app, &o->vision)) return 130;
     args_fill_gen_params(o->args, &gp);
-    if (cli_job_run(app, one_shot_job, o, &gp, stdout_piece, NULL, &st) != 0) {
+    /* --device: the prompt goes through the engine's batch core, as a
+     * server request does (row 5-11); its text ends as one_shot_job's. */
+    const int rc = cli_app_dev(app) ? cli_prompt_run(app, o->args->prompt, &gp, stdout_piece, NULL, &st)
+                                    : cli_job_run(app, one_shot_job, o, &gp, stdout_piece, NULL, &st);
+    if (rc == 0 && cli_app_dev(app)) stdout_piece("\n", NULL);
+    if (rc != 0) {
         fprintf(stderr, "Error: the engine did not run the generation\n");
         return 1;
     }
@@ -648,6 +653,39 @@ static int place_devices(ApiContext *c, const CliArgs *a, const MainModel *mm, i
     }
     if (c->n_parts == 0) (void)weights_gguf_r16_realize(mm->gguf_store, 0, mm->p->n_layers);
     return 0;
+}
+
+/* The CLI's --device run (row 5-11): an engine as --server starts it, with
+ * one slot and no listener, whose batch core then runs the --prompt or each
+ * REPL turn (cli_prompt_run), so the CLI's text comes from the server's
+ * step path. 0 with c set up (the caller tears it down after cli_app_run:
+ * cli_device_down), 1 when the device or the engine did not start (said). */
+static int cli_device_up(ApiContext *c, CliArgs *a, const MainModel *mm, Tokenizer *t) {
+    api_context_init(c, mm->p, mm->w, mm->s, mm->mc, t, mm->tp);
+    a->parallel = 1;
+    int batch_given = 0;
+    engine_config(c, a, mm->kv_weights_id, &batch_given);
+    /* One prompt keeps no disk checkpoints, as on the CPU (the REPL's
+     * store): the app runs no kvstore proc for this engine. */
+    c->server_config.kv_disk_dir = NULL;
+    if (place_devices(c, a, mm, batch_given) != 0) {
+        metrics_fini(&c->metrics);
+        return 1;
+    }
+    if (api_engine_setup(c) != TN_OK) {
+        fprintf(stderr, "Error: the --device %s engine did not start\n", a->device);
+        device_teardown(c);
+        metrics_fini(&c->metrics);
+        return 1;
+    }
+    return 0;
+}
+
+/* Stops cli_device_up's engine and its devices, after cli_app_run. */
+static void cli_device_down(ApiContext *c) {
+    api_engine_teardown(c);
+    device_teardown(c);   /* after the engine stopped */
+    metrics_fini(&c->metrics);   /* api_context_init's */
 }
 
 int main(int argc, char **argv) {
@@ -1619,21 +1657,21 @@ int main(int argc, char **argv) {
     /* Execution Mode */
     if (args.embed_text) {
         EmbedRun er = { &args, &p, &w, &mc, s, &t, tp, 1 };
-        CliAppModel cm = { &p, &w, &mc, &t, tp, s, NULL, NULL, NULL };
+        CliAppModel cm = { &p, &w, &mc, &t, tp, s, NULL, NULL, NULL, NULL };
         exit_code = davros_rt_init() == 0 ? cli_app_run(&cm, embed_mode, &er) : 1;
     } else if (args.imatrix_collect) {
         ImatrixRun ir = { &args, &gguf_hdr, &p, &w, s, &mc, &t, tp, 1 };
-        CliAppModel cm = { &p, &w, &mc, &t, tp, s, NULL, NULL, NULL };
+        CliAppModel cm = { &p, &w, &mc, &t, tp, s, NULL, NULL, NULL, NULL };
         exit_code = rt_err == 0 ? cli_app_run(&cm, imatrix_collect_mode, &ir) : 1;
     } else if (args.eval_vectors) {
         EvalVectorsRun er = { &args, &p, &w, s, &mc, &t, tp, 1 };
-        CliAppModel cm = { &p, &w, &mc, &t, tp, s, NULL, NULL, NULL };
+        CliAppModel cm = { &p, &w, &mc, &t, tp, s, NULL, NULL, NULL, NULL };
         exit_code = rt_err == 0 ? cli_app_run(&cm, eval_vectors_mode, &er) : 1;
     } else if (args.perplexity_file) {
         PplRun pr;
         memset(&pr, 0, sizeof(pr));
         pr.args = &args; pr.p = &p; pr.w = &w; pr.s = s; pr.mc = &mc; pr.t = &t; pr.tp = tp;
-        CliAppModel cm = { &p, &w, &mc, &t, tp, s, NULL, NULL, NULL };
+        CliAppModel cm = { &p, &w, &mc, &t, tp, s, NULL, NULL, NULL, NULL };
         exit_code = rt_err == 0 ? cli_app_run(&cm, perplexity_mode, &pr) : 1;
     } else if (args.watermark_detect) {
         /* Phase 33: offline watermark detection — tokenize the text with this
@@ -1806,11 +1844,22 @@ int main(int argc, char **argv) {
         device_teardown(&api_ctx);   /* after the engine stopped */
         davros_rt_shutdown();
     } else if (args.prompt) {
-        printf("\n");
         OneShot os = { &args, &p, &w, s, &mc, &t, tp, draft_active ? &draft_model : NULL,
                        prm.loaded ? &prm : NULL, dist_active, { &args, &p, &w, s, &mc, &t, tp } };
-        CliAppModel cm = { &p, &w, &mc, &t, tp, s, &cli_update, update_notice ? &update_info : NULL, NULL };
+        CliAppModel cm = { &p, &w, &mc, &t, tp, s, &cli_update, update_notice ? &update_info : NULL, NULL,
+                           NULL };
+        /* --device names a GPU: the prompt runs on the server's engine (row 5-11).
+         * Its placement report goes with the banner, before the blank line
+         * that starts the text. */
+        static ApiContext dev_ctx;
+        const int on_dev = args.device && strcmp(args.device, "cpu") != 0;
+        const MainModel mm = { &p, &w, &mc, tp, s, &loaded_cfg, simd_forced, src_kind, &gguf_hdr,
+                               gguf_store, src, &mf, kv_weights_id };
+        if (on_dev && rt_err == 0 && cli_device_up(&dev_ctx, &args, &mm, &t) != 0) rt_err = 1;
+        if (on_dev && rt_err == 0) cm.dev = &dev_ctx;
+        printf("\n");
         exit_code = rt_err == 0 ? cli_app_run(&cm, one_shot_mode, &os) : 1;
+        if (cm.dev) cli_device_down(&dev_ctx);
         printf("\n");
     } else {
         ReplRun rr = { &args, &p, &w, s, &mc, &t, tp, rag_ok ? &rag : NULL,
@@ -1820,7 +1869,7 @@ int main(int argc, char **argv) {
         static KvStore repl_kv;
         repl_kv_setup(&repl_kv, &args, &p, s, &mc, kv_weights_id);
         CliAppModel cm = { &p, &w, &mc, &t, tp, s, &cli_update, update_notice ? &update_info : NULL,
-                           kvstore_enabled(&repl_kv) ? &repl_kv : NULL };
+                           kvstore_enabled(&repl_kv) ? &repl_kv : NULL, NULL };
         args.kv_store = cm.kv_store;
         exit_code = rt_err == 0 ? cli_app_run(&cm, repl_mode, &rr) : 1;
         kvstore_fini(&repl_kv);

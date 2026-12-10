@@ -150,7 +150,8 @@ void print_usage(const char *prog_name) {
     printf("                      NPU through OpenVINO; the CPU decodes; greedy text can\n");
     printf("                      differ from a CPU-only server's: the CPU rounds\n");
     printf("                      activations to 8 bits, the NPU computes in f16). With\n");
-    printf("                      --server. Vulkan: dense and routed-MoE models of F32,\n");
+    printf("                      --server, or --prompt on a GPU (the server's engine; not\n");
+    printf("                      the REPL yet). Vulkan: dense and routed-MoE models of F32,\n");
     printf("                      F16, legacy (Q4_0..Q8_0) and K-quant (Q2_K..Q6_K)\n");
     printf("                      weights; CUDA, HIP and OpenVINO: dense Llama-family\n");
     printf("                      models of the same weights; on Vulkan, CUDA and HIP, an\n");
@@ -1687,9 +1688,33 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
         fprintf(stderr, "Error: --expert-hotlist needs --expert-stream\n");
         return TN_ERR_INVALID_CONFIG;
     }
-    if (args->device && strcmp(args->device, "cpu") != 0 && !args->server_mode) {
+    if (args->device && strncmp(args->device, "openvino", 8) == 0 && !args->server_mode) {
         fprintf(stderr, "Error: --device %s runs with --server only so far\n", args->device);
         return TN_ERR_INVALID_CONFIG;
+    }
+    if (args->device && strcmp(args->device, "cpu") != 0 && !args->server_mode) {
+        /* --prompt runs on the server's engine (row 5-11); the REPL, the
+         * modes that run the model their own way and the request features
+         * that need the CPU's state do not yet. */
+        const char *no = args->embed_text                ? "--embed"
+                         : args->imatrix_collect      ? "--imatrix-collect"
+                         : args->eval_vectors         ? "--eval-vectors"
+                         : args->perplexity_file      ? "--perplexity"
+                         : args->watermark_detect     ? "--watermark-detect"
+                         : !args->prompt              ? "the interactive REPL"
+                         : args->draft_model_path     ? "--draft-model"
+                         : args->mcts.simulations > 0 ? "--mcts"
+                         : args->best_of > 1          ? "--best-of"
+                         : args->image_path           ? "--image"
+                         : args->memory_db_path       ? "--memory-db"
+                         : args->remote_layers        ? "--remote-layers"
+                         : args->isolate_engine       ? "--isolate-engine"
+                                                      : NULL;
+        if (no) {
+            fprintf(stderr, "Error: --device %s runs %s with --server only so far\n", args->device,
+                    no);
+            return TN_ERR_INVALID_CONFIG;
+        }
     }
     /* The device process holds one GPU, and its ops table (isolate.c) has
      * no tensor-parallel ops. */
