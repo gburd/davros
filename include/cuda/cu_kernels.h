@@ -41,10 +41,19 @@ enum { CU_WT_F16 = 1, CU_WT_Q8_0 = 2, CU_WT_Q4K = 3, CU_WT_Q6K = 4, CU_WT_F32 = 
 /* Most rows a step of F16 weights runs on the GEMV (its 8-row pass on
  * gemv_f16_kernel); cuBLAS takes larger steps (cu_model.c gemm_from). */
 #define CU_GEMV_F16_ROWS 8
+/* Decode steps of at least this many rows run the routed experts on the
+ * tensor cores (cu_moe_gemm, where the device runs it), fewer on
+ * cu_moe_gemv (T4, Qwen3-0.9B-A0.6B Q4_K_M: 8 / 16 rows 13.0 / 19.7 ms
+ * against 13.7 / 24.8 on the GEMV; a switch at 5 rows 11.4 against 11.2). */
+#define CU_MOE_GEMM_ROWS 8
 
 /* out[r][j] (+)= sum_i w[j][i] x[r][i] for rows r < rows, j < d, from f32
  * activations; acc: add into out (the residual add). */
 int cu_gemv(void *st, const void *w, int wt, const float *x, float *out, int n, int d, int rows, int acc);
+/* cu_gemv in one launch for any row count, each row's result with
+ * cu_gemv's bits (for weights of few output rows: the MoE router). */
+int cu_gemv_wide(void *st, const void *w, int wt, const float *x, float *out, int n, int d,
+                 int rows, int acc);
 /* x [rows][n] to 8-bit blocks of 32 (d = amax / 127, round to nearest
  * even, as the CPU's tn_quantize_q8_0_act) into xq: [rows][n] int8, then
  * [rows][n / 32] float scales. */

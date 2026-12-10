@@ -1836,6 +1836,12 @@ static void moe_same_rows(CuDev *d, const LoadedModel *M) {
     TEST_ASSERT(p && h8 && hn, "MoE: a headless part without copies (32 slots)");
     if (!p || !h8 || !hn) { printf("  %s\n", err); free(h8); free(hn); cu_model_free(p); return; }
     const int S = cu_model_same_kernel_rows(p, 8);
+    /* Decode rows' experts switch to cu_moe_gemm at 8 rows where the device
+     * runs it (record_moe), so an 8-row step is already past the switch and
+     * may grow; a step of 1 to 7 rows may not reach it. */
+    if (cu_dev_kq_rows(d))
+        TEST_ASSERT(cu_model_same_kernel_rows(p, 1) == CU_MOE_GEMM_ROWS - 1,
+                    "MoE: same_kernel_rows(1) stops below the experts' switch");
     int tk[R], ps[R], sl[R];
     unsigned char wt[R];
     for (int i = 0; i < R; i++) { tk[i] = 1 + (29 * i) % 1000; ps[i] = 0; sl[i] = i; wt[i] = 1; }
@@ -1861,8 +1867,9 @@ static void moe_same_rows(CuDev *d, const LoadedModel *M) {
  * router may move a row, as part 14) and the argmax at 6 of 8 or more; then
  * S = cu_model_same_kernel_rows(1) slots in S-row steps against each slot in
  * 1-row steps, the same bits: an entry's expert result does not depend on
- * the step's other rows, and the router stays on the GEMV through 16 rows,
- * so the experts add no bound of their own to same_kernel_rows. */
+ * the step's other rows, the router runs the GEMV at every row count, and
+ * the experts switch kernels at CU_MOE_GEMM_ROWS, which same_kernel_rows
+ * reports. */
 static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     enum { S_MAX = 16, P = 6 };
     const Config *c = &M->config;
@@ -2131,6 +2138,8 @@ int main(void) {
         (void)cpu_weights(&M);   /* before the upload: it changes a K-quant head */
         moe_split(d, &M, tp);
         moe_device(d, &M, tp);
+        /* Part 9b on the experts (row 5-181), where they run on the device. */
+        if (!cu_model_supported(&M.config, &M.weights, &M.moe_config)) mixed_invariance(d, &M);
         loaded_model_free(&M); threadpool_destroy(tp); cu_dev_close(d);
         TEST_SUMMARY();
     }

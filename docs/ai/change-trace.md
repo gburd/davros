@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: CUDA MoE layers keep a row's bits whatever else is in its step (wip/w9-cudainv, row 5-181)
+
+- What: record_moe runs the router on cu_gemv_wide (one launch, a block row per input row, the
+  bits of cu_gemv at any row count) where it took cuBLAS past 16 rows, and the experts by row role
+  as mm(): the step's decode rows (n_gr) on the kernel of their own count (cu_moe_gemv below
+  CU_MOE_GEMM_ROWS = 8, cu_moe_gemm from it), its prompt rows on cu_moe_gemm (moe_rows() sorts
+  and runs each class); a part whose steps never reach 8 rows runs them all by count. A MoE
+  part's same_kernel_rows is 7. e2e_batch_invariance caps a MoE model's CUDA leg at 7 requests
+  and takes E2E_BI_MBT, the device legs' step budget.
+- Why: record_moe picked the router's and the experts' kernels by the step's row count, so a
+  prompt chunk moved a decode row's experts to cu_moe_gemm and a prompt's chunks changed its KV.
+  The e2e missed it: at --max-batched-tokens N no step crossed 16 rows.
+- Verified: T4, Qwen3-0.9B-A0.6B Q4_K_M. test_cu_model now runs part 9b on the MoE model:
+  master's record_moe fails it (decode 3/6, chunks 0/3), this passes 171/171. The e2e at N=7
+  with E2E_BI_MBT=64: master 0/4 runs, this 4/4. test_cu_prefill gpu ms, 6 rounds against two
+  master builds: decode 8 and 16 rows -5.0% and -20.6% (experts on the tensor cores from 8),
+  1-7 and 24-32 rows, 64- and 512-row prompts and mixed steps within +0.2%. A first cut (decode
+  experts on cu_moe_gemv through 16) cost +5.4% on a 16+256-row mixed step; the router on
+  cu_gemv's 16-row passes cost +8% on a 512-row prompt (32 serial launches a layer).
+
 ### 2026-12-10: CUDA F16 decode on the GEMV through 8 rows (wip/w9-cudainv, row 5-183)
 
 - What: gemv_f16_kernel (cu_kernels.cu) runs F16 weights' 8-row GEMV pass (steps of 5 to 8

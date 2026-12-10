@@ -202,6 +202,10 @@ __global__ void __launch_bounds__(GEMV_WARPS * 32)
 gemv_kernel(const uint8_t *__restrict__ w, int wt, const float *__restrict__ x, float *__restrict__ out,
             int n, int d, int rows, int acc) {
     __shared__ float4 xs[R][4][GEMV_KT];   /* [row][quarter][chunk]: lane-consecutive reads */
+    /* Block row y takes input rows [y R, y R + R) (cu_gemv_wide: R = 1). */
+    x += (size_t)blockIdx.y * R * n;
+    out += (size_t)blockIdx.y * R * d;
+    rows = min(R, rows - (int)blockIdx.y * R);
     int lane = threadIdx.x & 31;
     int j0 = (blockIdx.x * GEMV_WARPS + (threadIdx.x >> 5)) * WR;
     int nc = n / 16;
@@ -385,6 +389,20 @@ extern "C" int cu_gemv(void *st, const void *w, int wt, const float *x, float *o
         else if (nr <= 8) gemv_launch<8>(g_gemv_wr[3], s, wb, wt, xr, o, n, d, nr, acc);
         else gemv_launch<16>(g_gemv_wr[4], s, wb, wt, xr, o, n, d, nr, acc);
     }
+    return LAUNCHED();
+}
+
+/* cu_gemv for many rows of a weight with few output rows (the MoE
+ * router: ne x dim, whose launch fills a few SMs) in one launch: a block
+ * row per input row (R = 1), where cu_gemv runs its 16-row passes one
+ * after another (a 512-row prompt's router 32 launches a layer). An
+ * output's sum does not depend on R or WR (gemv_kernel), so each row has
+ * the bits cu_gemv gives it, at any row count. */
+extern "C" int cu_gemv_wide(void *st, const void *w, int wt, const float *x, float *out, int n,
+                            int d, int rows, int acc) {
+    if (rows <= 0) return 0;
+    dim3 b(GEMV_WARPS * 32), g((unsigned)((d + GEMV_WARPS - 1) / GEMV_WARPS), (unsigned)rows);
+    gemv_kernel<1, 1><<<g, b, 0, ST(st)>>>((const uint8_t *)w, wt, x, out, n, d, rows, acc);
     return LAUNCHED();
 }
 

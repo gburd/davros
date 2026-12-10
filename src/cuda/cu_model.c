@@ -2493,54 +2493,70 @@ static void record_attn(CuModel *m, int l, int n) {
     if (y->bo) CHK(cu_add_bias(st, m->x, y->bo, n, dim));
 }
 
-/* Layer y's routed experts for n rows of m->xb into the residual m->x, as
- * vk_model.c's record_moe_set: the router's logits in f32 (the GEMV, or
- * cuBLAS's F32 GEMM past CU_GEMV_MAX_ROWS rows, never F16 inputs: a
- * rounded logit can change a row's picks), top-k picks and weights, the
- * (row, pick) entries grouped by expert, gate and up for every entry from
- * its row of xb, the gate, down, and the picks' outputs weighted into x in
- * pick order. Every expert's weights are read once a step for all the
+/* Rows [r0, r0 + rows) of the step through the routed experts, their
+ * picks and weights already in m->pick and m->wgt (cu_moe_route): the
+ * rows' entries grouped by expert, gate and up for every entry from its
+ * row of xb, the gate, and down into its entries of m->ey, on the F16
+ * tensor cores (gemm: cu_moe_gemm, row 5-123) or cu_moe_gemv. An entry's
+ * result depends on its row and the kernel alone, not on the other
+ * entries, so rows split over two calls of one kernel get the bits of
+ * one call. Each expert's weights are read once a call for all the
  * entries that picked it. */
+static void moe_rows(CuModel *m, const CuExperts *ex, int r0, int rows, int gemm) {
+    void *st = (void *)m->dev->stream;
+    const int dim = m->dim, k = m->top_k, E = rows * k, eh = m->ehid, ne = m->ne;
+    const size_t e0 = (size_t)r0 * k;
+    const float *xb = m->xb + (size_t)r0 * dim;
+    float *g = m->eh + e0 * eh, *u = m->eh2 + e0 * eh, *y = m->ey + e0 * dim;
+    const int *o = m->eofs, *er = m->eer + e0;
+    CHK(cu_moe_sort(st, m->pick + e0, m->eid + e0, m->eer + e0, m->eofs, E, ne));
+    if (gemm) {
+        /* Down reads the activated gate as F16, converted into u's buffer,
+         * which act_mul is done with. */
+        CHK(cu_f32_to_f16(st, xb, m->xh, (size_t)rows * dim));
+        m->xh_of = NULL;   /* xh holds these rows only */
+        CHK(cu_moe_gemm(st, ex->e1, ex->s13, ex->t13, m->xh, g, o, er, dim, eh, ne, k, rows, 1, 0));
+        CHK(cu_moe_gemm(st, ex->e3, ex->s13, ex->t13, m->xh, u, o, er, dim, eh, ne, k, rows, 1, 0));
+        CHK(cu_act_mul(st, g, u, (size_t)E * eh, m->cfg->act_type));
+        CHK(cu_f32_to_f16(st, g, u, (size_t)E * eh));
+        CHK(cu_moe_gemm(st, ex->e2, ex->s2, ex->t2, u, y, o, er, eh, dim, ne, k, rows, 0, 1));
+    } else {
+        CHK(cu_moe_gemv(st, ex->e1, ex->s13, ex->t13, xb, g, o, er, dim, eh, ne, k, E, 1, 0));
+        CHK(cu_moe_gemv(st, ex->e3, ex->s13, ex->t13, xb, u, o, er, dim, eh, ne, k, E, 1, 0));
+        CHK(cu_act_mul(st, g, u, (size_t)E * eh, m->cfg->act_type));
+        CHK(cu_moe_gemv(st, ex->e2, ex->s2, ex->t2, g, y, o, er, eh, dim, ne, k, E, 0, 1));
+    }
+}
+
+/* Layer y's routed experts for n rows of m->xb into the residual m->x, as
+ * vk_model.c's record_moe_set: the router's logits in f32 on the GEMV,
+ * whose bits do not depend on the step's rows (never F16 inputs: a
+ * rounded logit can change a row's picks), top-k picks and weights, the
+ * experts (moe_rows), and the picks' outputs weighted into x in pick
+ * order. The experts' kernel follows a row's role, as mm()'s (row 5-181):
+ * the decode rows (the first n_gr, stage_meta's device order) take the
+ * kernel of their own count, cu_moe_gemm from CU_MOE_GEMM_ROWS, and the
+ * prompt rows cu_moe_gemm wherever the device runs it. So a decode row's
+ * bits do not depend on the step's prompt rows, and a prompt row's not on
+ * how its prompt is chunked. */
 static void record_moe(CuModel *m, const CuExperts *ex, int n) {
     void *st = (void *)m->dev->stream;
-    const int dim = m->dim, k = m->top_k, E = n * k;
-    if (n <= CU_GEMV_MAX_ROWS) {
-        CHK(cu_gemv(st, ex->router, CU_WT_F32, m->xb, m->rlog, dim, m->ne, n, 0));
+    CHK(cu_gemv_wide(st, ex->router, CU_WT_F32, m->xb, m->rlog, m->dim, m->ne, n, 0));
+    CHK(cu_moe_route(st, m->rlog, m->pick, m->wgt, n, m->ne, m->top_k, m->moe_sigmoid,
+                     m->moe_norm, m->moe_scale));
+    const int gemm = m->dev->kq_gemm && !m->kq_off, nd = m->n_gr < n ? m->n_gr : n;
+    /* By count where every row is a decode row, or where no step of the
+     * part reaches cu_moe_gemm by count (as mm(): then a prompt's last row
+     * run alone, as a decode row, takes its chunk's kernel). */
+    if (nd == n || !gemm || m->max_rows < CU_MOE_GEMM_ROWS) {
+        moe_rows(m, ex, 0, n, gemm && n >= CU_MOE_GEMM_ROWS);
+    } else if (nd == 0 || nd >= CU_MOE_GEMM_ROWS) {
+        moe_rows(m, ex, 0, n, 1);
     } else {
-        const float one = 1.0f, zero = 0.0f;
-        if (cublasGemmEx(m->dev->blas, CUBLAS_OP_T, CUBLAS_OP_N, m->ne, n, dim, &one, ex->router,
-                         CUDA_R_32F, dim, m->xb, CUDA_R_32F, dim, &zero, m->rlog, CUDA_R_32F, m->ne,
-                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
-            m->failed = 1;
+        moe_rows(m, ex, 0, nd, 0);
+        moe_rows(m, ex, nd, n - nd, 1);
     }
-    CHK(cu_moe_route(st, m->rlog, m->pick, m->wgt, n, m->ne, k, m->moe_sigmoid, m->moe_norm,
-                     m->moe_scale));
-    CHK(cu_moe_sort(st, m->pick, m->eid, m->eer, m->eofs, E, m->ne));
-    const int *o = m->eofs, *er = m->eer;
-    const int eh = m->ehid, ne = m->ne;
-    if (n > CU_GEMV_MAX_ROWS && m->dev->kq_gemm && !m->kq_off) {
-        /* Prefill (row 5-123): each expert's entries in tiles of 32 on the F16
-         * tensor cores (cu_moe_gemm), the GEMV's 16-entry passes reading every
-         * expert's weights again per 16 entries. Down reads the activated
-         * gate as F16, converted into eh2's buffer, which act_mul is done
-         * with. */
-        CHK(cu_f32_to_f16(st, m->xb, m->xh, (size_t)n * dim));
-        m->xh_of = m->xb;
-        const int t13 = ex->t13;
-        CHK(cu_moe_gemm(st, ex->e1, ex->s13, t13, m->xh, m->eh, o, er, dim, eh, ne, k, n, 1, 0));
-        CHK(cu_moe_gemm(st, ex->e3, ex->s13, t13, m->xh, m->eh2, o, er, dim, eh, ne, k, n, 1, 0));
-        CHK(cu_act_mul(st, m->eh, m->eh2, (size_t)E * m->ehid, m->cfg->act_type));
-        CHK(cu_f32_to_f16(st, m->eh, m->eh2, (size_t)E * eh));
-        CHK(cu_moe_gemm(st, ex->e2, ex->s2, ex->t2, m->eh2, m->ey, o, er, eh, dim, ne, k, n, 0, 1));
-    } else {
-        CHK(cu_moe_gemv(st, ex->e1, ex->s13, ex->t13, m->xb, m->eh, o, er, dim, eh, ne, k, E, 1,
-                        0));
-        CHK(cu_moe_gemv(st, ex->e3, ex->s13, ex->t13, m->xb, m->eh2, o, er, dim, eh, ne, k, E, 1,
-                        0));
-        CHK(cu_act_mul(st, m->eh, m->eh2, (size_t)E * m->ehid, m->cfg->act_type));
-        CHK(cu_moe_gemv(st, ex->e2, ex->s2, ex->t2, m->eh, m->ey, o, er, eh, dim, ne, k, E, 0, 1));
-    }
-    CHK(cu_moe_combine(st, m->x, m->ey, m->wgt, n, dim, k));
+    CHK(cu_moe_combine(st, m->x, m->ey, m->wgt, n, m->dim, m->top_k));
 }
 
 static void record_ffn(CuModel *m, int l, int n) {
@@ -2765,10 +2781,12 @@ int cu_model_same_kernel_rows(const CuModel *m, int rows) {
             if (!ws[j]->q && !ws[j]->tr) continue;   /* the host's FFN (MoE split) */
             lim = same_rows_w(m, ws[j], rows, lim);
         }
-        /* A device MoE layer's router and experts switch kernels past
-         * CU_GEMV_MAX_ROWS rows (record_moe: cuBLAS, cu_moe_gemm). */
-        if (y->ex.router && rows <= CU_GEMV_MAX_ROWS && lim > CU_GEMV_MAX_ROWS)
-            lim = CU_GEMV_MAX_ROWS;
+        /* A device MoE layer's decode rows take cu_moe_gemm from
+         * CU_MOE_GEMM_ROWS rows where the device runs it (record_moe);
+         * neither expert kernel's bits depend on the other rows. */
+        if (y->ex.router && m->dev->kq_gemm && !m->kq_off && rows < CU_MOE_GEMM_ROWS &&
+            lim >= CU_MOE_GEMM_ROWS)
+            lim = CU_MOE_GEMM_ROWS - 1;
     }
     if (m->attn_split > 1 && rows <= CU_GEMV_MAX_ROWS && lim > CU_GEMV_MAX_ROWS) lim = CU_GEMV_MAX_ROWS;
     return lim > rows ? lim : rows;

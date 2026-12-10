@@ -14,6 +14,8 @@
 # One model per weight type, e.g. from SmolLM2-135M's F16 file:
 #   davros --quantize smollm2.gguf smollm2-Q4_K.gguf --type Q4_K --pure
 # (Q4_1: add --tensor-type token_embd=Q8_0; davros reads no Q4_1 embedding).
+# A mixture-of-experts model covers the routed experts' kernels (e.g., Qwen3-0.9B-A0.6B
+# Q4_K_M; on CUDA its decode and prompt rows take the experts' kernels by role, row 5-181).
 # E2E_BI_SIMD: the families to try (default: those this host's CPU runs; see families below).
 # E2E_BI_CLASSIFIER: --classifier formats, each over every leg (default auto; e.g., "auto int8
 # int4"; int8 is a known gap on an AVX-512 CPU, row 3-65).
@@ -28,8 +30,12 @@
 # (same_kernel_rows, ROADMAP 3.18), so a device leg caps each step at N rows
 # (--max-batched-tokens N; E2E_BI_N, default 4, inside every module's range) and runs prompt
 # attention a row at a time. An N past the weight type's range fails (F16 on Vulkan: 16).
-# CUDA runs F16 projections on the GEMV through 8 rows and on cuBLAS past that
-# (same_kernel_rows 8), so an F16 model's CUDA leg runs at most 8 requests and says so.
+# CUDA runs F16 projections on the GEMV through 8 rows and on cuBLAS past that, and a MoE
+# model's decode rows on its expert GEMV through 7 rows (same_kernel_rows 8 and 7), so those
+# models' CUDA legs run at most 8 and 7 requests and say so.
+# E2E_BI_MBT: a device leg's --max-batched-tokens instead of N. CUDA runs a step's decode rows
+# on the kernels of their own count and its prompt rows on fixed ones (rows 5-147, 5-181), so
+# on CUDA prompt chunks may share N decode rows' steps past N rows (e.g., E2E_BI_MBT=64).
 
 BIN="./davros"
 # shellcheck source=tests/e2e_warm.sh
@@ -50,9 +56,10 @@ known() { echo "  [KNOWN] $1"; n_known=$((n_known + 1)); }
 KCOPY=$($BIN --version 2>/dev/null | sed -n 's/^Model kernels: //p')
 KBUILT=$($BIN --version 2>/dev/null | sed -n 's/^Built for: //p')
 
-# 1 when the GGUF has a 2-D blk.* weight in F16 or BF16 (a projection a device runs through
-# its F16 kernels), else nothing.
-f16_projections() {
+# What the GGUF holds that bounds CUDA's same_kernel_rows: "f16" when it has a 2-D blk.*
+# weight in F16 or BF16 (a projection the device runs through its F16 kernels), "moe" when it
+# has routed experts (blk.*.ffn_gate_exps), one word a line.
+gguf_traits() {
     python3 - "$1" <<'PY'
 import struct, sys
 f = open(sys.argv[1], "rb")
@@ -81,7 +88,9 @@ for _ in range(n_t):
     types[name] = (nd, struct.unpack("<I", f.read(4))[0])
     f.read(8)
 if any(n.startswith("blk.") and nd == 2 and t in (1, 30) for n, (nd, t) in types.items()):
-    print(1)
+    print("f16")
+if any(n.startswith("blk.") and n.endswith(".ffn_gate_exps.weight") for n in types):
+    print("moe")
 PY
 }
 
@@ -205,15 +214,21 @@ for model in "$@"; do
     for budget in $BUDGETS; do
     for leg in $LEGS; do
         N=$N_ALL
-        if [ "$leg" = cuda ] && [ "$N" -gt 8 ] && [ -n "$(f16_projections "$model")" ]; then
-            N=8
-            echo "  (F16 projections on CUDA: $N requests, not $N_ALL; same_kernel_rows is 8)"
+        if [ "$leg" = cuda ]; then
+            traits=$(gguf_traits "$model")
+            cap=$N
+            [[ "$traits" == *f16* ]] && [ "$cap" -gt 8 ] && cap=8
+            [[ "$traits" == *moe* ]] && [ "$cap" -gt 7 ] && cap=7
+            [ "$cap" -lt "$N" ] &&
+                echo "  (${traits//$'\n'/ } on CUDA: $cap requests, not $N:" \
+                    "same_kernel_rows' bound)"
+            N=$cap
         fi
         if [ -n "${E2E_BI_DEVICE:-}" ]; then
             # No step past N rows, and prompt attention one row at a time: a run of 4+
             # prompt rows takes another attention kernel, which same_kernel_rows does not
             # cover, and a mixed step chunks a prompt differently from a lone one.
-            flags=(--device "$leg" --placement single --max-batched-tokens "$N")
+            flags=(--device "$leg" --placement single --max-batched-tokens "${E2E_BI_MBT:-$N}")
             what="--device $leg"
             export DAVROS_VK_ATTN_ROWS=0 DAVROS_CU_ATTN_ROWS=0
         else
