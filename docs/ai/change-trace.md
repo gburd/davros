@@ -4,6 +4,14 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: the engines survey at each engine's latest tag (wip/w9-agent, row 1-25)
+
+- What: docs/research/llm-engines-survey.md §0, §6.1-§6.3 and §11: thirteen engines at their
+  2026-12-10 tags (adds ik_llama.cpp, KTransformers, mistral.rs, ExLlamaV3, MLX-LM), a matrix by
+  ROADMAP area with davros's column from ROADMAP at 40bd0928, each cell cited file:line.
+- Why: the survey was dated 2026-11-08; row 1-23 measures the field after v1.
+- Verified: read from shallow clones at each tag (/scratch/davros/w9-agent/refs); no measurement.
+
 ### 2026-12-10: the planner turns the prefill device off under --placement auto (wip/w9-npu, row 5-48)
 
 - What: with `--device openvino` and `--placement auto` (the default; BatchCoreOptions.

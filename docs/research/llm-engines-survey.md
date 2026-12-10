@@ -1197,7 +1197,7 @@ The newest tag is a release candidate; the newest stable tag is v1.3.0 (`git ls-
   (`tools/server/README.md:167-232`).
 - **Tool calls and structured output**: an auto-parser that derives the format from the chat
   template (`docs/autoparser.md:3`), native formats listed in `docs/function-calling.md:10-21`, and
-  MCP tools over stdio (`tools/server/README.md:205`); GBNF and `json_schema`
+  MCP tools over stdio (`tools/server/README.md:370`); GBNF and `json_schema`
   (`tools/server/README.md:588-590`), llguidance as a build option (`docs/llguidance.md:3-5`).
 - **API**: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`,
   `/v1/rerank`, `/v1/audio/transcriptions`, `/v1/realtime`, Anthropic `/v1/messages` and
