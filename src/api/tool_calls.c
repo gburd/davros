@@ -407,7 +407,8 @@ static int schema_requires(const JsonValue *params, const char *key) {
 }
 
 char *tools_cohere_legacy(const char *tools_json) {
-    JsonValue *t = tools_json ? json_value_parse(tools_json, strlen(tools_json), NULL, NULL, 0) : NULL;
+    JsonValue *t = tools_json ? json_value_parse(tools_json, strlen(tools_json), NULL, NULL, 0)
+                              : NULL;
     if (!t || t->type != JV_ARR) { json_value_free(t); return NULL; }
     JsonBuf jb;
     jb_init(&jb);
@@ -941,8 +942,8 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
         case TOOL_FMT_COMMAND_R7B:
             /* R7B's own index first, as its template writes it (cohere2moe.cpp:110-121). */
             jb_raw(&body, f == TOOL_FMT_COMMAND_R7B
-                              ? "\"{\" space (\"\\\"tool_call_id\\\"\" space \":\" space \"\\\"\" [0-9]+ "
-                                "\"\\\"\" space \",\" space)? "
+                              ? "\"{\" space (\"\\\"tool_call_id\\\"\" space \":\" space "
+                                "\"\\\"\" [0-9]+ \"\\\"\" space \",\" space)? "
                               : "\"{\" space ");
             jb_raw(&body, "\"\\\"tool_name\\\"\" space \":\" space "); jb_raw(&body, nlit);
             jb_raw(&body, " space \",\" space \"\\\"parameters\\\"\" space \":\" space ");
@@ -1005,12 +1006,13 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
                         : "\"[TOOL_CALLS]\" \"[\" space tool-call space \"]\"";
         break;
     case TOOL_FMT_GRANITE:
-        root = parallel ? "\"<|tool_call|>\" \"[\" space tool-call (\",\" space tool-call)* space \"]\""
+        root = parallel ? "\"<|tool_call|>\" \"[\" space tool-call (\",\" space tool-call)* "
+                          "space \"]\""
                         : "\"<|tool_call|>\" \"[\" space tool-call space \"]\"";
         break;
     case TOOL_FMT_PHI4:
-        root = parallel ? "\"<|tool_call|>\" \"[\" space tool-call (\",\" space tool-call)* space \"]\" "
-                          "\"<|/tool_call|>\""
+        root = parallel ? "\"<|tool_call|>\" \"[\" space tool-call (\",\" space tool-call)* "
+                          "space \"]\" \"<|/tool_call|>\""
                         : "\"<|tool_call|>\" \"[\" space tool-call space \"]\" \"<|/tool_call|>\"";
         break;
     case TOOL_FMT_GIGACHAT:
@@ -1065,10 +1067,13 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
     case TOOL_FMT_DSML4:
         /* The section after the blank line the template writes before it. */
         root = f == TOOL_FMT_DSML
-            ? (parallel ? "\"\\n\\n\"? \"<｜DSML｜function_calls>\\n\" tool-call+ \"</｜DSML｜function_calls>\""
-                        : "\"\\n\\n\"? \"<｜DSML｜function_calls>\\n\" tool-call \"</｜DSML｜function_calls>\"")
+            ? (parallel ? "\"\\n\\n\"? \"<｜DSML｜function_calls>\\n\" tool-call+ "
+                          "\"</｜DSML｜function_calls>\""
+                        : "\"\\n\\n\"? \"<｜DSML｜function_calls>\\n\" tool-call "
+                          "\"</｜DSML｜function_calls>\"")
             : (parallel ? "\"\\n\\n\"? \"<｜DSML｜tool_calls>\\n\" tool-call+ \"</｜DSML｜tool_calls>\""
-                        : "\"\\n\\n\"? \"<｜DSML｜tool_calls>\\n\" tool-call \"</｜DSML｜tool_calls>\"");
+                        : "\"\\n\\n\"? \"<｜DSML｜tool_calls>\\n\" tool-call "
+                          "\"</｜DSML｜tool_calls>\"");
         if (excluding_rules(sg, "dsml-text", "</｜DSML｜parameter>") != 0) {
             set_err(err, err_size, "%s", schema_gbnf_error(sg));
             goto done;
@@ -1114,7 +1119,8 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
             ? (parallel ? "c7-calls" : "c7-call")
             : (parallel ? "\"Action:\\n```json\\n\" cr-list \"\\n```\""
                         : "\"Action:\\n```json\\n\" cr-one \"\\n```\"");
-        if (schema_gbnf_rule(sg, "cr-list", "\"[\" space tool-call (\",\" space tool-call)* space \"]\"") ||
+        if (schema_gbnf_rule(sg, "cr-list",
+                             "\"[\" space tool-call (\",\" space tool-call)* space \"]\"") ||
             schema_gbnf_rule(sg, "cr-one", "\"[\" space tool-call space \"]\"") ||
             schema_gbnf_rule(sg, "c7-calls", "\"<|START_ACTION|>\" cr-list \"<|END_ACTION|>\"") ||
             schema_gbnf_rule(sg, "c7-call", "\"<|START_ACTION|>\" cr-one \"<|END_ACTION|>\"")) {
@@ -2093,7 +2099,8 @@ static void scan_gigachat(ToolStream *ts) {
         ts->mode = TS_CALL;
         return;
     }
-    size_t h3 = partial_tail(ts->buf, ts->len, GC3_CALL), h31 = partial_tail(ts->buf, ts->len, GC31_CALL);
+    size_t h3 = partial_tail(ts->buf, ts->len, GC3_CALL);
+    size_t h31 = partial_tail(ts->buf, ts->len, GC31_CALL);
     size_t hold = h3 > h31 ? h3 : h31;
     put_content(ts, ts->buf, ts->len - hold);
     buf_drop(ts, ts->len - hold);
@@ -2458,7 +2465,8 @@ static int cohere_list(ToolStream *ts, const JsonValue *v) {
         const JsonValue *n = json_value_get(&v->v[i], "tool_name");
         const JsonValue *a = json_value_get(&v->v[i], "parameters");
         ok = n && n->type == JV_STR && n->len > 0 && (!a || a->type == JV_OBJ);
-        real += ok && (!json_value_is_str(n, "directly-answer") || ts_offers(ts, "directly-answer"));
+        real += ok && (!json_value_is_str(n, "directly-answer") ||
+                       ts_offers(ts, "directly-answer"));
     }
     for (int i = 0; ok && real && i < v->n; i++) {
         const JsonValue *n = json_value_get(&v->v[i], "tool_name");
@@ -2488,7 +2496,8 @@ static int command_r_try(ToolStream *ts, int final) {
     JsonValue *v = json_value_parse(body, (size_t)(e - body), &end, NULL, 0);
     if (!v && !final) return 0;
     int closed = v && eat(&end, e, "```");
-    if (v && !closed && !final && (size_t)(e - end) < 3 && memcmp(end, "```", (size_t)(e - end)) == 0) {
+    if (v && !closed && !final && (size_t)(e - end) < 3 &&
+        memcmp(end, "```", (size_t)(e - end)) == 0) {
         json_value_free(v);
         return 0;
     }

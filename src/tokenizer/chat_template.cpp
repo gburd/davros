@@ -2183,7 +2183,8 @@ static Value apply_filter(const std::string& f, const Value& v, const Args& a, l
             std::string piece = to_str(x);
             tn_charge(piece.size());
             r += piece;
-            if (r.size() > TN_JINJA_MAX_STRING_BYTES) fail("chat template built an oversized value", pos);
+            if (r.size() > TN_JINJA_MAX_STRING_BYTES)
+                fail("chat template built an oversized value", pos);
         }
         if (next != a.pos.size() || !a.kw.empty()) fail("format: not all arguments converted", pos);
         return Value(std::move(r));

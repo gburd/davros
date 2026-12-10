@@ -409,9 +409,11 @@ static void test_command_r(void) {
     static const char *BAD = "Action:\n```json\n[{\"name\": \"get_weather\"}]\n```";
     check_all_steps(TOOL_FMT_COMMAND_R, BAD, BAD, NULL, 0, "command-r: no tool_name is content");
     check_all_steps(TOOL_FMT_COMMAND_R7B,
-                    "<|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": \"get_weather\", "
+                    "<|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": "
+                    "\"get_weather\", "
                     "\"parameters\": {\"location\": \"Paris\"}},\n    {\"tool_call_id\": \"1\", "
-                    "\"tool_name\": \"get_time\", \"parameters\": {\"tz\": \"CET\"}}\n]<|END_ACTION|>",
+                    "\"tool_name\": \"get_time\", \"parameters\": {\"tz\": "
+                    "\"CET\"}}\n]<|END_ACTION|>",
                     "", W2, 2, "command-r7b: two calls");
     check_all_steps(TOOL_FMT_COMMAND_R7B,
                     "<|START_RESPONSE|>It is sunny, 21 <|C|>.<|END_RESPONSE|>",
@@ -419,11 +421,13 @@ static void test_command_r(void) {
     check_all_steps(TOOL_FMT_COMMAND_R7B, "<|START_TEXT|>Sunny.<|END_TEXT|>", "Sunny.", NULL, 0,
                     "command-r7b: Cohere2MoE's answer markers go");
     static const char *CUT = "<|START_ACTION|>[{\"tool_call_id\": \"0\", \"tool_name\": \"get";
-    check_all_steps(TOOL_FMT_COMMAND_R7B, CUT, CUT, NULL, 0, "command-r7b: a cut-off call is content");
+    check_all_steps(TOOL_FMT_COMMAND_R7B, CUT, CUT, NULL, 0, "command-r7b: a cut-off call is "
+        "content");
     ToolStream ts;
     tool_stream_init(&ts, TOOL_FMT_COMMAND_R7B, 7);
     ts.calls_off = 1;
-    static const char *OFF = "<|START_ACTION|>[{\"tool_name\": \"f\", \"parameters\": {}}]<|END_ACTION|>";
+    static const char *OFF = "<|START_ACTION|>[{\"tool_name\": \"f\", \"parameters\": "
+        "{}}]<|END_ACTION|>";
     tool_stream_feed(&ts, OFF, strlen(OFF));
     tool_stream_finish(&ts);
     char *c = tool_stream_take_content(&ts);
@@ -437,12 +441,14 @@ static void test_command_r(void) {
  * instructions; vLLM's test_granite_tool_parser.py outputs). */
 static void test_granite(void) {
     check_all_steps(TOOL_FMT_GRANITE,
-                    "<|tool_call|>[{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\", "
+                    "<|tool_call|>[{\"name\": \"get_weather\", \"arguments\": {\"location\": "
+                    "\"Paris\", "
                     "\"unit\": \"celsius\"}}]", "", W1, 1, "granite: one call");
     check_all_steps(TOOL_FMT_GRANITE,
                     "Let me check.\n<|tool_call|> [\n  {\"name\": \"get_weather\", \"arguments\": "
                     "{\"location\": \"Paris\"}},\n  {\"name\": \"get_time\", \"arguments\": "
-                    "{\"tz\": \"CET\"}}\n]", "Let me check.\n", W2, 2, "granite: content, two calls");
+                    "{\"tz\": \"CET\"}}\n]", "Let me check.\n", W2, 2, "granite: content, two "
+                    "calls");
     static const char *OBJ = "<|tool_call|> {\"name\": \"get_weather\", \"arguments\": {}}";
     check_all_steps(TOOL_FMT_GRANITE, OBJ, OBJ, NULL, 0, "granite: not a list is content");
     check_all_steps(TOOL_FMT_GRANITE, "It is <|sunny|> in Paris.", "It is <|sunny|> in Paris.",
@@ -453,7 +459,8 @@ static void test_granite(void) {
  * (2026-12-10, temperature 0), one call and two. */
 static void test_phi4(void) {
     check_all_steps(TOOL_FMT_PHI4,
-                    "<|tool_call|>[{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\", "
+                    "<|tool_call|>[{\"name\": \"get_weather\", \"arguments\": {\"location\": "
+                    "\"Paris\", "
                     "\"unit\": \"celsius\"}}]<|/tool_call|>", "", W1, 1, "phi4: one call");
     check_all_steps(TOOL_FMT_PHI4,
                     "Let me check.<|tool_call|>[{\"name\": \"get_weather\", \"arguments\": "
@@ -461,7 +468,8 @@ static void test_phi4(void) {
                     "\"CET\"}}]<|/tool_call|> Done.", "Let me check. Done.", W2, 2,
                     "phi4: content, two calls, text after");
     check_all_steps(TOOL_FMT_PHI4,
-                    "<|tool_call|>[{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\", "
+                    "<|tool_call|>[{\"name\": \"get_weather\", \"arguments\": {\"location\": "
+                    "\"Paris\", "
                     "\"unit\": \"celsius\"}}]", "", W1, 1, "phi4: no close marker at the end");
     static const char *BAD = "<|tool_call|>[{\"name\": \"get_weather\"}, {\"arguments\": {}}]"
                              "<|/tool_call|>";
@@ -472,16 +480,20 @@ static void test_phi4(void) {
  * as LFM2-1.2B's template writes them: strings quoted, the rest as
  * literals) and Llama 4 (the whole reply is the list). */
 static void test_pythonic(void) {
-    static const Want T[] = { { "f", "{\"s\":\"it's \\\"x\\\"\\n\",\"n\":-2.5,\"b\":true,\"z\":null,"
+    static const Want T[] = { { "f", "{\"s\":\"it's "
+        "\\\"x\\\"\\n\",\"n\":-2.5,\"b\":true,\"z\":null,"
                                 "\"l\":[1,\"a\"],\"d\":{\"k\":false}}" } };
     static const Want W3[] = { { "get_weather", "{\"location\":\"Paris\",\"unit\":\"celsius\"}" },
                                { "get_time", "{\"tz\":\"CET\"}" } };
     check_all_steps(TOOL_FMT_LFM2,
                     "Checking.<|tool_call_start|>[get_weather(location='Paris', unit=\"celsius\"), "
-                    "get_time(tz='CET')]<|tool_call_end|>", "Checking.", W3, 2, "lfm2: content, two calls");
+                    "get_time(tz='CET')]<|tool_call_end|>", "Checking.", W3, 2, "lfm2: content, "
+                    "two calls");
     check_all_steps(TOOL_FMT_LFM2,
-                    "<|tool_call_start|>[f(s='it\\'s \"x\"\\n', n=-2.5, b=True, z=None, l=[1, 'a'], "
-                    "d={'k': false})]<|tool_call_end|>", "", T, 1, "lfm2: Python and JSON literals");
+                    "<|tool_call_start|>[f(s='it\\'s \"x\"\\n', n=-2.5, b=True, z=None, l=[1, "
+                    "'a'], "
+                    "d={'k': false})]<|tool_call_end|>", "", T, 1, "lfm2: Python and JSON "
+                    "literals");
     static const char *BAD = "<|tool_call_start|>[get_weather(Paris)]<|tool_call_end|>";
     check_all_steps(TOOL_FMT_LFM2, BAD, BAD, NULL, 0, "lfm2: a positional argument is content");
     static const Want E[] = { { "get_time", "{}" } };
@@ -509,38 +521,48 @@ static void test_minimax(void) {
                       "Checking.\n", M, 2, "minimax: content, two typed calls in one section");
     static const char *BAD = "<minimax:tool_call>\n<invoke name=\"get_weather\"><parameter "
                              "name=\"location\">Paris</invoke>\n</minimax:tool_call>";
-    check_all_steps(TOOL_FMT_MINIMAX, BAD, BAD, NULL, 0, "minimax: an unclosed parameter is content");
+    check_all_steps(TOOL_FMT_MINIMAX, BAD, BAD, NULL, 0, "minimax: an unclosed parameter is "
+        "content");
 }
 
 /* GigaChat3 (a "function call" message after the content's <|message_sep|>)
  * and GigaChat3.1 (<|function_call|>), as llama.cpp's test-chat.cpp:7400-7447 has them. */
 static void test_gigachat(void) {
     static const char *C3 = "I will check.<|message_sep|>\n\nfunction call<|role_sep|>\n{\"name\": "
-                            "\"get_weather\", \"arguments\": {\"location\": \"Paris\", \"unit\": \"celsius\"}}";
-    check_all_steps(TOOL_FMT_GIGACHAT, C3, "I will check.", W1, 1, "gigachat3: content, then the call");
-    static const char *C31 = "I will check.<|function_call|>{\"name\": \"get_weather\", \"arguments\": "
+                            "\"get_weather\", \"arguments\": {\"location\": \"Paris\", "
+                            "\"unit\": \"celsius\"}}";
+    check_all_steps(TOOL_FMT_GIGACHAT, C3, "I will check.", W1, 1, "gigachat3: content, then "
+        "the call");
+    static const char *C31 = "I will check.<|function_call|>{\"name\": \"get_weather\", "
+        "\"arguments\": "
                              "{\"location\": \"Paris\", \"unit\": \"celsius\"}}<|message_sep|>\n\n";
     check_all_steps(TOOL_FMT_GIGACHAT31, C31, "I will check.", W1, 1,
                     "gigachat3.1: content, then the call and the closing separator");
-    static const char *BAD = "<|function_call|>{\"name\": \"get_weather\", \"arguments\": \"Paris\"}";
-    check_all_steps(TOOL_FMT_GIGACHAT31, BAD, BAD, NULL, 0, "gigachat: string arguments that are not JSON");
-    check_all_steps(TOOL_FMT_GIGACHAT, "Sunny, 21 C.", "Sunny, 21 C.", NULL, 0, "gigachat: plain text");
+    static const char *BAD = "<|function_call|>{\"name\": \"get_weather\", \"arguments\": "
+        "\"Paris\"}";
+    check_all_steps(TOOL_FMT_GIGACHAT31, BAD, BAD, NULL, 0, "gigachat: string arguments that "
+        "are not JSON");
+    check_all_steps(TOOL_FMT_GIGACHAT, "Sunny, 21 C.", "Sunny, 21 C.", NULL, 0, "gigachat: "
+        "plain text");
 }
 
 /* DeepSeek V3.2 and V4's DSML, as their templates write a call
  * (DeepSeek-V3.2.jinja:84-101) and SGLang's deepseekv32_detector.py reads it. */
 static void test_dsml(void) {
-    static const Want D[] = { { "get_weather", "{\"location\":\"Paris\",\"days\":3,\"opts\":{\"m\":true}}" },
+    static const Want D[] = { { "get_weather",
+                                "{\"location\":\"Paris\",\"days\":3,\"opts\":{\"m\":true}}" },
                               { "get_time", "{\"tz\":\"CET\"}" } };
     check_all_steps(TOOL_FMT_DSML,
                     "Checking.\n\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"get_weather\">\n"
                     "<｜DSML｜parameter name=\"location\" string=\"true\">Paris</｜DSML｜parameter>\n"
                     "<｜DSML｜parameter name=\"days\" string=\"false\">3</｜DSML｜parameter>\n"
-                    "<｜DSML｜parameter name=\"opts\" string=\"false\">{\"m\": true}</｜DSML｜parameter>\n"
+                    "<｜DSML｜parameter name=\"opts\" string=\"false\">{\"m\": "
+                    "true}</｜DSML｜parameter>\n"
                     "</｜DSML｜invoke>\n<｜DSML｜invoke name=\"get_time\">\n{\"tz\": \"CET\"}\n"
                     "</｜DSML｜invoke>\n</｜DSML｜function_calls>",
                     "Checking.\n\n", D, 2, "dsml v3.2: typed parameters, then JSON arguments");
-    static const Want V4[] = { { "get_time", "{}" }, { "get_weather", "{\"location\":\"Paris\"}" } };
+    static const Want V4[] = { { "get_time", "{}" },
+                               { "get_weather", "{\"location\":\"Paris\"}" } };
     check_all_steps(TOOL_FMT_DSML4,
                     "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_time\"/>\n<｜DSML｜invoke "
                     "name=\"get_weather\">\n<｜DSML｜parameter name=\"location\" string=\"true\">"
@@ -549,13 +571,15 @@ static void test_dsml(void) {
     static const char *BAD = "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"get_weather\">\n"
                              "<｜DSML｜parameter name=\"location\">Paris</｜DSML｜parameter>\n"
                              "</｜DSML｜invoke>\n</｜DSML｜function_calls>";
-    check_all_steps(TOOL_FMT_DSML, BAD, BAD, NULL, 0, "dsml: a parameter without string= is content");
+    check_all_steps(TOOL_FMT_DSML, BAD, BAD, NULL, 0, "dsml: a parameter without string= is "
+        "content");
     /* string="true" keeps a value that reads as a number a string. */
     static const Want S[] = { { "get_weather", "{\"location\":\"123\"}" } };
     check_all_steps(TOOL_FMT_DSML,
                     "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter "
                     "name=\"location\" string=\"true\">123</｜DSML｜parameter>\n</｜DSML｜invoke>\n"
-                    "</｜DSML｜function_calls>", "", S, 1, "dsml: a string=true value stays a string");
+                    "</｜DSML｜function_calls>", "", S, 1, "dsml: a string=true value stays a "
+                    "string");
 }
 
 static void test_ids_and_json(void) {
@@ -641,7 +665,8 @@ static void test_normalize(void) {
     static const char *PHI_TEXT = "\"tools\":\"[{\\\"name\\\": \\\"f\\\", \\\"parameters\\\": "
                                   "{\\\"type\\\": \\\"object\\\"}}]\"}";
     m = tool_messages_json("[{\"role\":\"system\",\"content\":\"Be brief.\"},"
-                           "{\"role\":\"user\",\"content\":\"hi\"}]", NULL, PHI_TOOLS, err, sizeof(err));
+                           "{\"role\":\"user\",\"content\":\"hi\"}]", NULL, PHI_TOOLS, err,
+                           sizeof(err));
     const char *sys1 = m ? strstr(m, "\"role\":\"system\"") : NULL;
     TEST_ASSERT(sys1 && strstr(m, "\"content\":\"Be brief.\",") && strstr(m, PHI_TEXT) &&
                 !strstr(sys1 + 1, "\"role\":\"system\""), "phi4: tools on the system message");
@@ -652,7 +677,8 @@ static void test_normalize(void) {
     TEST_ASSERT(m && strncmp(m, NEW_SYS, strlen(NEW_SYS)) == 0 && strstr(m, PHI_TEXT),
                 "phi4: a system message for the tools when there is none");
     free(m);
-    m = tool_messages_json("[{\"role\":\"user\",\"content\":\"hi\"}]", NULL, NULL, err, sizeof(err));
+    m = tool_messages_json("[{\"role\":\"user\",\"content\":\"hi\"}]", NULL, NULL, err,
+                           sizeof(err));
     TEST_ASSERT(m && !strstr(m, "system"), "no system message without tools for it");
     free(m);
     /* aya-23's GGUF tool_use template reads Cohere's legacy shape; the types
@@ -666,23 +692,29 @@ static void test_normalize(void) {
         "\"u\":{\"type\":[\"string\",\"null\"]}},\"required\":[\"city\",\"opts\"]}}},"
         "{\"type\":\"function\",\"function\":{\"name\":\"g\"}}]";
     m = tools_cohere_legacy(CO_TOOLS);
-    TEST_ASSERT(m && strcmp(m, "[{\"name\":\"f\",\"description\":\"Does f.\",\"parameter_definitions\":{"
-                               "\"city\":{\"description\":\"The city\",\"type\":\"str\",\"required\":true},"
-                               "\"days\":{\"description\":\"\",\"type\":\"int\",\"required\":false},"
+    TEST_ASSERT(m && strcmp(m, "[{\"name\":\"f\",\"description\":\"Does "
+        "f.\",\"parameter_definitions\":{"
+                               "\"city\":{\"description\":\"The "
+                               "city\",\"type\":\"str\",\"required\":true},"
+                               "\"days\":{\"description\":\"\","
+                               "\"type\":\"int\",\"required\":false},"
                                "\"tags\":{\"description\":\"\",\"type\":\"List[List[float]]\","
                                "\"required\":false},\"opts\":{\"description\":\"\",\"type\":"
-                               "\"Dict[str, bool]\",\"required\":true},\"any\":{\"description\":\"\","
+                               "\"Dict[str, "
+                               "bool]\",\"required\":true},\"any\":{\"description\":\"\","
                                "\"type\":\"Any\",\"required\":false},\"u\":{\"description\":\"\","
                                "\"type\":\"Union[str,Any]\",\"required\":false}}},{\"name\":\"g\","
                                "\"description\":\"\",\"parameter_definitions\":{}}]") == 0,
                 "cohere legacy: names, types as Command-R+ writes them, required from the schema");
     if (m && !strstr(m, "List[List[float]]")) printf("    got %s\n", m);
     free(m);
-    TEST_ASSERT(tool_template_wants_cohere_tools("{% for k, v in tool.parameter_definitions.items() %}") &&
+    TEST_ASSERT(tool_template_wants_cohere_tools("{% for k, v in "
+        "tool.parameter_definitions.items() %}") &&
                 !tool_template_wants_cohere_tools("{% if tool.function is defined %}"
                                                   "{{ tool.parameter_definitions }}") &&
                 !tool_template_wants_cohere_tools("{{ tools }}"),
-                "cohere legacy: only a template that reads parameter_definitions and never function");
+                "cohere legacy: only a template that reads parameter_definitions and never "
+                "function");
 }
 
 /* The grammar for tool_choice must accept what each family writes, and
@@ -785,7 +817,8 @@ static void test_grammars(void) {
           "</arg_value>\n</tool_call>", "<tool_call>get_time<arg_key>tz</arg_key><arg_value>CET"
           "</arg_value></tool_call>" },
         { TOOL_FMT_COMMAND_R, "Action:\n```json\n[{\"tool_name\": \"get_weather\", \"parameters\": "
-          "{\"location\": \"Paris\"}}]\n```", "Action:\n```json\n[\n    {\"tool_name\": \"get_time\","
+          "{\"location\": \"Paris\"}}]\n```", "Action:\n```json\n[\n    {\"tool_name\": "
+          "\"get_time\","
           " \"parameters\": {\"tz\": \"CET\"}}\n]\n```" },
         { TOOL_FMT_COMMAND_R7B, "<|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": "
           "\"get_weather\", \"parameters\": {\"location\": \"Paris\"}}\n]<|END_ACTION|>",
@@ -802,10 +835,13 @@ static void test_grammars(void) {
         { TOOL_FMT_LLAMA4, "[get_weather(location=\"Paris\")]", "[get_time(tz=\"CET\")]" },
         { TOOL_FMT_MINIMAX, "<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter "
           "name=\"location\">Paris</parameter>\n</invoke>\n</minimax:tool_call>",
-          "<minimax:tool_call>\n<invoke name=\"get_time\">\n<parameter name=\"tz\">CET</parameter>\n"
+          "<minimax:tool_call>\n<invoke name=\"get_time\">\n<parameter "
+          "name=\"tz\">CET</parameter>\n"
           "</invoke>\n</minimax:tool_call>" },
-        { TOOL_FMT_GIGACHAT, "<|message_sep|>\n\nfunction call<|role_sep|>\n{\"name\": \"get_weather\", "
-          "\"arguments\": {\"location\": \"Paris\"}}", "<|message_sep|>\n\nfunction call<|role_sep|>\n"
+        { TOOL_FMT_GIGACHAT, "<|message_sep|>\n\nfunction call<|role_sep|>\n{\"name\": "
+            "\"get_weather\", "
+          "\"arguments\": {\"location\": \"Paris\"}}", "<|message_sep|>\n\nfunction "
+          "call<|role_sep|>\n"
           "{\"name\": \"get_time\", \"arguments\": {\"tz\": \"CET\"}}" },
         { TOOL_FMT_GIGACHAT31, "<|function_call|>{\"name\": \"get_weather\", \"arguments\": "
           "{\"location\": \"Paris\"}}", "<|function_call|>{\"name\": \"get_time\", \"arguments\": "
@@ -852,7 +888,8 @@ static void test_grammars(void) {
     par = tool_grammar(TOOL_FMT_COMMAND_R7B, TOOLS, NULL, 1, 1, err, sizeof(err));
     TEST_ASSERT(par && grammar_matches(par, "<|START_THINKING|>Weather, then time.<|END_THINKING|>"
                                        "<|START_ACTION|>[{\"tool_call_id\": \"0\", \"tool_name\": "
-                                       "\"get_weather\", \"parameters\": {\"location\": \"Paris\"}}, "
+                                       "\"get_weather\", \"parameters\": {\"location\": "
+                                       "\"Paris\"}}, "
                                        "{\"tool_call_id\": \"1\", \"tool_name\": \"get_time\", "
                                        "\"parameters\": {\"tz\": \"CET\"}}]<|END_ACTION|>") == 1,
                 "command-r7b: its thinking block and parallel calls");

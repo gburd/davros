@@ -1552,7 +1552,7 @@ typedef struct {
      * and the format the reply's calls are parsed in (0 = no tools). */
     char        *tools_json;
     char        *messages_json;
-    char        *tmpl_tools;        /* the tools in the template's legacy Cohere shape (owned), or NULL */
+    char        *tmpl_tools;        /* the tools in the template's Cohere shape (owned), or NULL */
     int          tool_fmt;
     char         why[256];          /* a 400's message built for this request */
     const char  *why_param;         /* the field a 400 from chat_job_build names, or NULL */
@@ -2791,13 +2791,15 @@ static void chat_out_finish(ChatOut *o) {
         for (int i = 0; i < o->n; i++) {
             const GenerationStats *st = &o->ch[i].cj->job.stats;
             bad_prompt |= o->ch[i].failed && st->prompt_tokens == 0;
-            if (o->ch[i].failed && st->template_error[0] && !tmpl_err) tmpl_err = st->template_error;
+            if (o->ch[i].failed && st->template_error[0] && !tmpl_err)
+                tmpl_err = st->template_error;
         }
         /* A template that failed to render says why, in its own words, as
          * llama-server's "Failed to format input" 400 does. */
         char tbuf[224];
-        if (tmpl_err) snprintf(tbuf, sizeof(tbuf), "The chat template failed to render the request: %s",
-                               tmpl_err);
+        if (tmpl_err)
+            snprintf(tbuf, sizeof(tbuf), "The chat template failed to render the request: %s",
+                     tmpl_err);
         const char *why = tmpl_err ? tbuf : bad_prompt ? PROMPT_TOO_LONG
                         : "Generation failed on the server (see its log)";
         if (!o->headers_sent) send_error_ex(o->c, bad_prompt ? 400 : 500, why, o->extra_headers);

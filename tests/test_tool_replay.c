@@ -168,7 +168,8 @@ static void test_template_round_trip(void) {
         { "tests/assets/chat_templates/CohereForAI-c4ai-command-r-plus-tool_use.jinja",
           TOOL_FMT_COMMAND_R,
           "Action:\n```json\n[\n    {\n        \"tool_name\": \"get_weather\",\n        "
-          "\"parameters\": {\n            \"city\": \"Paris\",\n            \"days\": 3\n        }\n"
+          "\"parameters\": {\n            \"city\": \"Paris\",\n            \"days\": 3\n       "
+          " }\n"
           "    }\n]```" },
         { "tests/assets/chat_templates/CohereForAI-c4ai-command-r7b-12-2024-tool_use.jinja",
           TOOL_FMT_COMMAND_R7B,
@@ -186,7 +187,8 @@ static void test_template_round_trip(void) {
           "<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">Paris"
           "</parameter>\n<parameter name=\"days\">3</parameter>\n</invoke>\n</minimax:tool_call>" },
         { "tests/assets/chat_templates/GigaChat3-10B-A1.8B.jinja", TOOL_FMT_GIGACHAT,
-          "<|message_sep|>\n\nfunction call<|role_sep|>\n{\"name\": \"get_weather\", \"arguments\": "
+          "<|message_sep|>\n\nfunction call<|role_sep|>\n{\"name\": \"get_weather\", "
+          "\"arguments\": "
           "{\"city\": \"Paris\", \"days\": 3}}" },
         { "tests/assets/chat_templates/GigaChat3.1-10B-A1.8B.jinja", TOOL_FMT_GIGACHAT31,
           "<|function_call|>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\", "
@@ -278,14 +280,16 @@ static void test_content_only_replay(void) {
     check_content_only_replay(TOOL_FMT_GRANITE,
                               "<|tool_call|>[{\"name\": \"get_weather\", \"arguments\": "
                               "{\"city\": \"Paris\"}}]",
-                              "tests/assets/chat_templates/ibm-granite-granite-3.3-2B-Instruct.jinja",
+                              "tests/assets/chat_templates/"
+                              "ibm-granite-granite-3.3-2B-Instruct.jinja",
                               "<|start_of_role|>assistant<|end_of_role|>",
                               "granite: the replayed call renders as sampled");
     check_content_only_replay(TOOL_FMT_PHI4,
                               "<|tool_call|>[{\"name\": \"get_weather\", \"arguments\": "
                               "{\"city\": \"Paris\"}}]<|/tool_call|>",
                               "tests/assets/tool_templates/Phi-4-mini-instruct.jinja",
-                              "<|assistant|><|tool_call|>", "phi4: the replayed call renders as sampled");
+                              "<|assistant|><|tool_call|>", "phi4: the replayed call renders as "
+                              "sampled");
 }
 
 /* Phi-4-mini's template shows the tools only from the system message's

@@ -691,7 +691,8 @@ static void tool_use_template_for_tools(void) {
         "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}]}",
         "{\"messages\":[{\"role\":\"user\",\"content\":\"short state\"}],\"max_tokens\":3}",
         "{\"messages\":[{\"role\":\"user\",\"content\":\"short state\"}],\"max_tokens\":3,"
-        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}],\"tool_choice\":\"none\"}",
+        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}],"
+        "\"tool_choice\":\"none\"}",
         /* tool_choice none after a tool turn: the history renders, still
          * through the default template. */
         "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"assistant\","
