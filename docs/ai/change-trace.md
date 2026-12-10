@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-11. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-11: moe_mm skips other experts' entry columns by subgroup (wip/w9-gpufam-skip, row 5-205)
+
+- What: in moe_mm.comp the threads of a pair of entry columns are consecutive (tx = lid / 16),
+  so a subgroup whose columns all belong to another expert than the tile's skips the inner
+  multiply-add loop. Each kept output sums the same products in the same order.
+- Why: a tile holds up to 32 entries of one expert, and a step with few entries an expert
+  (GPT-OSS at 32 rows: 4 entries for most of its 32 experts) masked most of a tile's columns
+  while every thread still ran their multiply-adds.
+- Verified: floki RTX 3070 Ti, test_vk_prefill prompt step, 6 rotated rounds, master built
+  twice for the A/A: GPT-OSS-20B 32 rows -45.0% (A/A 0.01%), Qwen3-30B-A3B 16 rows -48.5%
+  (0.09%), 64 rows -40.8% (0.39%). test_vk_ops on the UHD 630 and llvmpipe (moe_mv against
+  moe_mm, the split-against-unsplit bit compare).
+- Affected: src/gpu/shaders/moe_mm.comp.
+
 ### 2026-12-11: Gemma 3 on Vulkan and CUDA (wip/w9-gpufam, row 5-13)
 
 - What: vk_model and cu_model run Gemma 3: the sqrt(dim) embedding scale on the embedded row,

@@ -12,7 +12,10 @@
 // splits a step's tiles over dispatches (t0) to bound each dispatch's
 // time; an entry's sum depends only on its own expert, row and lane, never
 // on t0, so the split leaves every bit as is. Each of the 256 threads
-// keeps a 4 (weight rows) x 2 (entries) block. Weight layouts and types as
+// keeps a 4 (weight rows) x 2 (entries) block, the 16 threads of a pair of
+// entries consecutive, so a subgroup whose entries are past the tile's
+// expert (most of a tile at a few entries an expert) skips the multiply-
+// adds as a whole. Weight layouts and types as
 // in matvec.comp (kquant.glsl for K-quants). n % 32 == 0.
 #include "common.glsl"
 #include "kquant.glsl"
@@ -39,7 +42,7 @@ void main() {
     int ts = I32Buf(p.tl).v[p.t0 + gl_WorkGroupID.y];
     if (ts < 0) return;
     uint i0 = uint(ts);
-    uint tx = lid % 16u, ty = lid / 16u;          // outputs: entries i0 + tx*2.., weights j0 + ty*4..
+    uint tx = lid / 16u, ty = lid % 16u;          // outputs: entries i0 + tx*2.., weights j0 + ty*4..
     I32Buf EID = I32Buf(p.eid), XR = I32Buf(p.xr), ER = I32Buf(p.er);
     if (lid < BN) Es[lid] = i0 + lid < p.rows ? EID.v[i0 + lid] : -1;
     barrier();
@@ -68,10 +71,13 @@ void main() {
                 [[unroll]] for (uint c = 0; c < 4; c++) Xs[lp * 4u + c][li] = xa[c];
             }
             barrier();
-            [[unroll]] for (uint kk = 0; kk < BK; kk++) {
-                vec4 a = vec4(Ws[kk][ty * 4], Ws[kk][ty * 4 + 1], Ws[kk][ty * 4 + 2], Ws[kk][ty * 4 + 3]);
-                acc[0] += a * Xs[kk][tx * 2u];
-                acc[1] += a * Xs[kk][tx * 2u + 1u];
+            if (Es[tx * 2u] == ecur || Es[tx * 2u + 1u] == ecur) {
+                [[unroll]] for (uint kk = 0; kk < BK; kk++) {
+                    vec4 a = vec4(Ws[kk][ty * 4], Ws[kk][ty * 4 + 1], Ws[kk][ty * 4 + 2],
+                                  Ws[kk][ty * 4 + 3]);
+                    acc[0] += a * Xs[kk][tx * 2u];
+                    acc[1] += a * Xs[kk][tx * 2u + 1u];
+                }
             }
             barrier();
         }
