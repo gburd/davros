@@ -69,6 +69,11 @@
  *                          {"name": N, "arguments": {...}}; TOOL_FMT_GIGACHAT31 (GigaChat3.1):
  *                          content<|function_call|> then that JSON; either marker is read
  *                          in both; one call per turn (SGLang's gigachat3_detector.py)
+ *   TOOL_FMT_DSML          DeepSeek V3.2: <｜DSML｜function_calls>, then per call
+ *                          <｜DSML｜invoke name="N"><｜DSML｜parameter name="K" string="true">V
+ *                          </｜DSML｜parameter>...</｜DSML｜invoke> (string="false": V is JSON),
+ *                          then </｜DSML｜function_calls>; TOOL_FMT_DSML4 (V4): the same in
+ *                          <｜DSML｜tool_calls> (SGLang's deepseekv32_detector.py)
  *
  * A template that names none of these markers gets TOOL_FMT_HERMES when its
  * vocabulary has the <tool_call> token, likewise for <|python_tag|> and
@@ -107,7 +112,9 @@ typedef enum {
     TOOL_FMT_LLAMA4,
     TOOL_FMT_MINIMAX,
     TOOL_FMT_GIGACHAT,
-    TOOL_FMT_GIGACHAT31
+    TOOL_FMT_GIGACHAT31,
+    TOOL_FMT_DSML,
+    TOOL_FMT_DSML4
 } ToolFormat;
 
 ToolFormat tool_format_detect(const char *chat_template, const Tokenizer *tok);

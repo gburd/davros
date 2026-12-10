@@ -508,6 +508,37 @@ static void test_gigachat(void) {
     check_all_steps(TOOL_FMT_GIGACHAT, "Sunny, 21 C.", "Sunny, 21 C.", NULL, 0, "gigachat: plain text");
 }
 
+/* DeepSeek V3.2 and V4's DSML, as their templates write a call
+ * (DeepSeek-V3.2.jinja:84-101) and SGLang's deepseekv32_detector.py reads it. */
+static void test_dsml(void) {
+    static const Want D[] = { { "get_weather", "{\"location\":\"Paris\",\"days\":3,\"opts\":{\"m\":true}}" },
+                              { "get_time", "{\"tz\":\"CET\"}" } };
+    check_all_steps(TOOL_FMT_DSML,
+                    "Checking.\n\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"get_weather\">\n"
+                    "<｜DSML｜parameter name=\"location\" string=\"true\">Paris</｜DSML｜parameter>\n"
+                    "<｜DSML｜parameter name=\"days\" string=\"false\">3</｜DSML｜parameter>\n"
+                    "<｜DSML｜parameter name=\"opts\" string=\"false\">{\"m\": true}</｜DSML｜parameter>\n"
+                    "</｜DSML｜invoke>\n<｜DSML｜invoke name=\"get_time\">\n{\"tz\": \"CET\"}\n"
+                    "</｜DSML｜invoke>\n</｜DSML｜function_calls>",
+                    "Checking.\n\n", D, 2, "dsml v3.2: typed parameters, then JSON arguments");
+    static const Want V4[] = { { "get_time", "{}" }, { "get_weather", "{\"location\":\"Paris\"}" } };
+    check_all_steps(TOOL_FMT_DSML4,
+                    "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_time\"/>\n<｜DSML｜invoke "
+                    "name=\"get_weather\">\n<｜DSML｜parameter name=\"location\" string=\"true\">"
+                    "Paris</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
+                    "", V4, 2, "dsml v4: a call without arguments, self-closed");
+    static const char *BAD = "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"get_weather\">\n"
+                             "<｜DSML｜parameter name=\"location\">Paris</｜DSML｜parameter>\n"
+                             "</｜DSML｜invoke>\n</｜DSML｜function_calls>";
+    check_all_steps(TOOL_FMT_DSML, BAD, BAD, NULL, 0, "dsml: a parameter without string= is content");
+    /* string="true" keeps a value that reads as a number a string. */
+    static const Want S[] = { { "get_weather", "{\"location\":\"123\"}" } };
+    check_all_steps(TOOL_FMT_DSML,
+                    "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter "
+                    "name=\"location\" string=\"true\">123</｜DSML｜parameter>\n</｜DSML｜invoke>\n"
+                    "</｜DSML｜function_calls>", "", S, 1, "dsml: a string=true value stays a string");
+}
+
 static void test_ids_and_json(void) {
     ToolStream ts;
     tool_stream_init(&ts, TOOL_FMT_HERMES, 99);
@@ -708,6 +739,18 @@ static void test_grammars(void) {
         { TOOL_FMT_GIGACHAT31, "<|function_call|>{\"name\": \"get_weather\", \"arguments\": "
           "{\"location\": \"Paris\"}}", "<|function_call|>{\"name\": \"get_time\", \"arguments\": "
           "{\"tz\": \"CET\"}}" },
+        { TOOL_FMT_DSML, "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"get_weather\">\n"
+          "<｜DSML｜parameter name=\"location\" string=\"true\">Paris</｜DSML｜parameter>\n"
+          "</｜DSML｜invoke>\n</｜DSML｜function_calls>",
+          "\n\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"get_time\">\n<｜DSML｜parameter "
+          "name=\"tz\" string=\"true\">CET</｜DSML｜parameter>\n</｜DSML｜invoke>\n"
+          "</｜DSML｜function_calls>" },
+        { TOOL_FMT_DSML4, "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n"
+          "<｜DSML｜parameter name=\"location\" string=\"true\">Paris</｜DSML｜parameter>\n"
+          "</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
+          "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_time\">\n<｜DSML｜parameter "
+          "name=\"tz\" string=\"true\">CET</｜DSML｜parameter>\n</｜DSML｜invoke>\n"
+          "</｜DSML｜tool_calls>" },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         char *any = tool_grammar(cases[i].f, TOOLS, NULL, 0, 0, err, sizeof(err));
@@ -830,6 +873,9 @@ static void test_detect(void) {
         { "tests/assets/chat_templates/MiniMax-M2.jinja", TOOL_FMT_MINIMAX },
         { "tests/assets/chat_templates/GigaChat3-10B-A1.8B.jinja", TOOL_FMT_GIGACHAT },
         { "tests/assets/chat_templates/GigaChat3.1-10B-A1.8B.jinja", TOOL_FMT_GIGACHAT31 },
+        { "tests/assets/chat_templates/deepseek-ai-DeepSeek-V3.2.jinja", TOOL_FMT_DSML },
+        { "tests/assets/chat_templates/deepseek-ai-DeepSeek-V4.jinja", TOOL_FMT_DSML4 },
+        { "tests/assets/chat_templates/deepseek-ai-DeepSeek-V4-Flash-0731.jinja", TOOL_FMT_DSML4 },
     };
     for (size_t i = 0; i < sizeof(fam) / sizeof(fam[0]); i++) {
         FILE *f = fopen(fam[i].file, "rb");
@@ -857,6 +903,7 @@ int main(void) {
     RUN_TEST(test_pythonic);
     RUN_TEST(test_minimax);
     RUN_TEST(test_gigachat);
+    RUN_TEST(test_dsml);
     RUN_TEST(test_ids_and_json);
     RUN_TEST(test_normalize);
     RUN_TEST(test_grammars);

@@ -63,6 +63,9 @@ static const char *const LF_CLOSE = "<|tool_call_end|>";
 ToolFormat tool_format_detect(const char *tmpl, const Tokenizer *tok) {
     if (tmpl && strstr(tmpl, "<|channel|>") && strstr(tmpl, "<|message|>")) return TOOL_FMT_HARMONY;
     if (tmpl && strstr(tmpl, DS_CALLS)) return TOOL_FMT_DEEPSEEK;
+    /* V3.2 and V4 build their DSML markers from a variable (dsml_token). */
+    if (tmpl && strstr(tmpl, "｜DSML｜"))
+        return strstr(tmpl, "'tool_calls>") ? TOOL_FMT_DSML4 : TOOL_FMT_DSML;
     if (tmpl && strstr(tmpl, KIMI_SECTION)) return TOOL_FMT_KIMI;
     /* Both name "parameters": , so they go before Llama 3; R7B's also says Action:. */
     if (tmpl && strstr(tmpl, C7_ACTION)) return TOOL_FMT_COMMAND_R7B;
@@ -123,6 +126,8 @@ const char *tool_format_name(ToolFormat f) {
     case TOOL_FMT_MINIMAX:      return "minimax-m2";
     case TOOL_FMT_GIGACHAT:     return "gigachat";
     case TOOL_FMT_GIGACHAT31:   return "gigachat3.1";
+    case TOOL_FMT_DSML:         return "dsml";
+    case TOOL_FMT_DSML4:        return "dsml-v4";
     case TOOL_FMT_HERMES:
     default:                    return "hermes";
     }
@@ -539,15 +544,20 @@ static char *qx_value_rule(SchemaGbnf *sg, const JsonValue *prop, const JsonValu
 }
 
 /* How a format writes one parameter: GBNF before the key, between key and
- * value, after the value; and the text rule a string value uses. */
-typedef struct { const char *open, *mid, *close, *text; } ParamForm;
+ * value (mid_json: for a value that is not text, when the format marks it),
+ * after the value; and the text rule a string value uses. */
+typedef struct { const char *open, *mid, *close, *text, *mid_json; } ParamForm;
 static const ParamForm QX_FORM = { "\"<parameter=\" ", " \">\\n\" ", " \"\\n</parameter>\\n\"",
-                                   "qx-text-0" };
+                                   "qx-text-0", NULL };
 static const ParamForm GLM_FORM = { "\"<arg_key>\" ", " \"</arg_key>\" \"\\n\"? \"<arg_value>\" ",
-                                    " \"</arg_value>\" \"\\n\"?", "glm-text-0" };
+                                    " \"</arg_value>\" \"\\n\"?", "glm-text-0", NULL };
 /* MiniMax-M2's template writes each parameter on its own line, its value bare. */
 static const ParamForm MM_FORM = { "\"<parameter name=\\\"\" ", " \"\\\">\" ",
-                                   " \"</parameter>\\n\"", "qx-text-0" };
+                                   " \"</parameter>\\n\"", "qx-text-0", NULL };
+/* DeepSeek V3.2 / V4, as their templates write a parameter (V3.2.jinja:93-97). */
+static const ParamForm DSML_FORM = {
+    "\"<｜DSML｜parameter name=\\\"\" ", " \"\\\" string=\\\"true\\\">\" ",
+    " \"</｜DSML｜parameter>\\n\"", "dsml-text-0", " \"\\\" string=\\\"false\\\">\" " };
 
 /* The rules for each parameter of tool ti, then into body its arguments as
  * llama.cpp's qwen3-coder.cpp:108-163 writes them: the required ones in any
@@ -574,7 +584,8 @@ static int qwen_xml_args(SchemaGbnf *sg, JsonBuf *body, const JsonValue *params,
         jb_init(&r);
         jb_raw(&r, pf->open);
         jb_raw(&r, k ? k : "");
-        jb_raw(&r, pf->mid);
+        /* DSML says whether the value is text (string="true") or JSON. */
+        jb_raw(&r, pf->mid_json && !qx_text_typed(&props->v[j]) ? pf->mid_json : pf->mid);
         jb_raw(&r, v ? v : "");
         jb_raw(&r, pf->close);
         char *text = v && k ? jb_finish(&r) : (jb_free(&r), NULL);
@@ -756,6 +767,20 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
             }
             jb_raw(&body, " \"</invoke>\\n\"");
             break;
+        case TOOL_FMT_DSML:
+        case TOOL_FMT_DSML4:
+            jb_raw(&body, "\"<｜DSML｜invoke name=\\\"\" "); jb_raw(&body, plain);
+            jb_raw(&body, " \"\\\">\\n\"");
+            if (qwen_xml_args(sg, &body, params, i, &DSML_FORM) != 0) {
+                free(nlit);
+                free(plain);
+                jb_free(&body);
+                set_err(err, err_size, "tools[%d].function.parameters: %s", i,
+                        schema_gbnf_error(sg)[0] ? schema_gbnf_error(sg) : "too many parameters");
+                goto done;
+            }
+            jb_raw(&body, " \"</｜DSML｜invoke>\\n\"");
+            break;
         case TOOL_FMT_COMMAND_R:
         case TOOL_FMT_COMMAND_R7B:
             /* R7B's own index first, as its template writes it (cohere2moe.cpp:110-121). */
@@ -870,6 +895,19 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
         root = parallel ? "\"<minimax:tool_call>\\n\" tool-call+ \"</minimax:tool_call>\""
                         : "\"<minimax:tool_call>\\n\" tool-call \"</minimax:tool_call>\"";
         if (excluding_rules(sg, "qx-text", QX_PARAM_CLOSE) != 0) {
+            set_err(err, err_size, "%s", schema_gbnf_error(sg));
+            goto done;
+        }
+        break;
+    case TOOL_FMT_DSML:
+    case TOOL_FMT_DSML4:
+        /* The section after the blank line the template writes before it. */
+        root = f == TOOL_FMT_DSML
+            ? (parallel ? "\"\\n\\n\"? \"<｜DSML｜function_calls>\\n\" tool-call+ \"</｜DSML｜function_calls>\""
+                        : "\"\\n\\n\"? \"<｜DSML｜function_calls>\\n\" tool-call \"</｜DSML｜function_calls>\"")
+            : (parallel ? "\"\\n\\n\"? \"<｜DSML｜tool_calls>\\n\" tool-call+ \"</｜DSML｜tool_calls>\""
+                        : "\"\\n\\n\"? \"<｜DSML｜tool_calls>\\n\" tool-call \"</｜DSML｜tool_calls>\"");
+        if (excluding_rules(sg, "dsml-text", "</｜DSML｜parameter>") != 0) {
             set_err(err, err_size, "%s", schema_gbnf_error(sg));
             goto done;
         }
@@ -1679,16 +1717,57 @@ typedef struct {
     const char *param, *param_end;      /* a key follows param, up to param_end */
     const char *param_close;
     int many;                           /* several calls in one section */
+    int dsml;                           /* DeepSeek V3.2/V4: string="true|false" types a value */
 } XmlCallFmt;
 
 static const XmlCallFmt QX_XML = { "<tool_call>", "</tool_call>", "<function=", ">",
-                                   "</function>", "<parameter=", ">", "</parameter>", 0 };
+                                   "</function>", "<parameter=", ">", "</parameter>", 0, 0 };
 /* MiniMax-M2: <minimax:tool_call>, then per call <invoke name="N"><parameter
  * name="K">V</parameter>...</invoke>, read as SGLang's minimax_m2.py
  * _parse_block() (lines 478-503): the same value rules as Qwen XML's. */
 static const XmlCallFmt MM_XML = { "<minimax:tool_call>", "</minimax:tool_call>",
                                    "<invoke name=\"", "\">", "</invoke>",
-                                   "<parameter name=\"", "\">", "</parameter>", 1 };
+                                   "<parameter name=\"", "\"", "</parameter>", 1, 0 };
+/* DeepSeek V3.2 (<｜DSML｜function_calls>) and V4 (<｜DSML｜tool_calls>): per call
+ * <｜DSML｜invoke name="N"><｜DSML｜parameter name="K" string="true">V
+ * </｜DSML｜parameter>...</｜DSML｜invoke>, read as SGLang's deepseekv32_detector.py
+ * _parse_parameters_from_xml() (lines 133-190). */
+static const XmlCallFmt DS32_XML = { "<｜DSML｜function_calls>", "</｜DSML｜function_calls>",
+                                     "<｜DSML｜invoke name=\"", "\">", "</｜DSML｜invoke>",
+                                     "<｜DSML｜parameter name=\"", "\"", "</｜DSML｜parameter>", 1, 1 };
+static const XmlCallFmt DS4_XML = { "<｜DSML｜tool_calls>", "</｜DSML｜tool_calls>",
+                                    "<｜DSML｜invoke name=\"", "\">", "</｜DSML｜invoke>",
+                                    "<｜DSML｜parameter name=\"", "\"", "</｜DSML｜parameter>", 1, 1 };
+
+/* After a parameter's key and its closing quote: DSML's ` string="true"` or
+ * ` string="false"` (*text set to 1 or 0), then ">"; else just ">" (*text
+ * -1: typed by the schema). Returns 1 with *p past ">", or 0. */
+static int xml_param_tail(const XmlCallFmt *f, const char **p, const char *e, int *text) {
+    *text = -1;
+    if (f->dsml) {
+        skip_ws(p, e);
+        if (eat(p, e, "string=\"true\"")) *text = 1;
+        else if (eat(p, e, "string=\"false\"")) *text = 0;
+        else return 0;
+        skip_ws(p, e);
+    }
+    return eat(p, e, ">");
+}
+
+/* A DSML value: string="true" is the text, stripped; string="false" is JSON,
+ * or the stripped text when it is not (deepseekv32_detector.py:171-184). */
+static void dsml_value(JsonBuf *jb, int text, const char *v, const char *ve) {
+    skip_ws(&v, ve);
+    while (ve > v && isspace((unsigned char)ve[-1])) ve--;
+    JsonValue *j = text ? NULL : json_value_parse(v, (size_t)(ve - v), NULL, NULL, 0);
+    char *d = j ? json_value_dump(j) : NULL;
+    json_value_free(j);
+    if (d) { jb_raw(jb, d); free(d); return; }
+    char *s = dup_n(v, (size_t)(ve - v));
+    if (!s) { jb->err = 1; return; }
+    jb_str(jb, s);
+    free(s);
+}
 
 /* One call at *p (after whitespace): func N func_end, its parameters, then
  * func_close. Returns 1 with the call added and *p past it, or 0. */
@@ -1697,8 +1776,29 @@ static int xml_call(ToolStream *ts, const XmlCallFmt *f, const char **p, const c
     const char *s = *p;
     if (!eat(&s, e, f->func)) return 0;
     const char *name = s, *fe = find_in(s, e, f->func_end);
+    /* V4 writes a call without arguments as <｜DSML｜invoke name="N"/>. */
+    const char *sc = f->dsml ? find_in(s, e, "\"/>") : NULL;
+    if (sc && (!fe || sc < fe)) {
+        static const JsonValue none = { JV_OBJ, 0, NULL, 0, 0, NULL, NULL };
+        if (sc == name || !add_call(ts, name, (size_t)(sc - name), &none, NULL)) return 0;
+        *p = sc + 3;
+        return 1;
+    }
     if (!fe || fe == name) return 0;
     s = fe + strlen(f->func_end);
+    /* DeepSeek V3.2 may write the arguments as one JSON object instead of
+     * parameters (deepseekv32_detector.py:142-149). */
+    const char *js = s;
+    skip_ws(&js, e);
+    if (f->dsml && js < e && *js == '{') {
+        const char *je = NULL;
+        JsonValue *a = json_value_parse(js, (size_t)(e - js), &je, NULL, 0);
+        int ok = a && a->type == JV_OBJ && eat(&je, e, f->func_close) &&
+                 add_call(ts, name, (size_t)(fe - name), a, NULL);
+        json_value_free(a);
+        if (ok) *p = je;
+        return ok;
+    }
     JsonBuf jb;
     jb_init(&jb);
     jb_raw(&jb, "{");
@@ -1709,14 +1809,21 @@ static int xml_call(ToolStream *ts, const XmlCallFmt *f, const char **p, const c
         const char *key = s, *ke = eat(&key, e, f->param) ? find_in(key, e, f->param_end) : NULL;
         char *kz = ke && ke > key ? dup_n(key, (size_t)(ke - key)) : NULL;
         const char *v = ke ? ke + strlen(f->param_end) : NULL;
-        const char *ve = kz ? find_in(v, e, f->param_close) : NULL;
+        int text = -1;
+        if (kz && f->param_end[0] == '"' && !xml_param_tail(f, &v, e, &text)) v = NULL;
+        const char *ve = kz && v ? find_in(v, e, f->param_close) : NULL;
         if (!ve) { free(kz); ok = 0; break; }
         s = ve + strlen(f->param_close);
+        if (k) jb_raw(&jb, ",");
+        jb_key(&jb, kz);
+        if (f->dsml) {
+            free(kz);
+            dsml_value(&jb, text, v, ve);
+            continue;
+        }
         if (v < ve && *v == '\n') v++;
         if (ve > v && ve[-1] == '\n') ve--;
         if (ve > v && ve[-1] == '\r') ve--;
-        if (k) jb_raw(&jb, ",");
-        jb_key(&jb, kz);
         qx_value(&jb, qx_prop(ts, name, (size_t)(fe - name), kz), v, (size_t)(ve - v));
         free(kz);
     }
@@ -2329,6 +2436,8 @@ static void step(ToolStream *ts, int final) {
                                : ts->fmt == TOOL_FMT_COMMAND_R ? CR_ACTION
                                : ts->fmt == TOOL_FMT_LFM2 ? LF_OPEN
                                : ts->fmt == TOOL_FMT_MINIMAX ? MM_XML.open
+                               : ts->fmt == TOOL_FMT_DSML ? DS32_XML.open
+                               : ts->fmt == TOOL_FMT_DSML4 ? DS4_XML.open
                                : ts->fmt == TOOL_FMT_GRANITE ? GR_TAG : MS_TAG);
             if (ts->mode == TS_TEXT) {
                 if (final) { put_content(ts, ts->buf, ts->len); buf_drop(ts, ts->len); }
@@ -2352,6 +2461,8 @@ static void step(ToolStream *ts, int final) {
                  : ts->fmt == TOOL_FMT_LFM2 ? lfm2_try(ts, final)
                  : ts->fmt == TOOL_FMT_LLAMA4 ? llama4_try(ts, final)
                  : ts->fmt == TOOL_FMT_MINIMAX ? minimax_try(ts, final)
+                 : ts->fmt == TOOL_FMT_DSML ? xml_section_try(ts, final, &DS32_XML)
+                 : ts->fmt == TOOL_FMT_DSML4 ? xml_section_try(ts, final, &DS4_XML)
                  : ts->fmt == TOOL_FMT_GIGACHAT || ts->fmt == TOOL_FMT_GIGACHAT31
                      ? gigachat_try(ts, final)
                  : ts->fmt == TOOL_FMT_GEMMA4 ? gemma4_try(ts, final)

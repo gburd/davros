@@ -191,6 +191,18 @@ static void test_template_round_trip(void) {
         { "tests/assets/chat_templates/GigaChat3.1-10B-A1.8B.jinja", TOOL_FMT_GIGACHAT31,
           "<|function_call|>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\", "
           "\"days\": 3}}" },
+        /* DSML: a string as written (string="true"), the rest as tojson. */
+        { "tests/assets/chat_templates/deepseek-ai-DeepSeek-V3.2.jinja", TOOL_FMT_DSML,
+          "\n\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter "
+          "name=\"city\" string=\"true\">Paris</｜DSML｜parameter>\n<｜DSML｜parameter name=\"days\" "
+          "string=\"false\">3</｜DSML｜parameter>\n<｜DSML｜parameter name=\"opts\" string=\"false\">"
+          "{\"metric\": true}</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>" },
+        { "tests/assets/chat_templates/deepseek-ai-DeepSeek-V4.jinja", TOOL_FMT_DSML4,
+          "\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter "
+          "name=\"city\" string=\"true\">Paris</｜DSML｜parameter>\n<｜DSML｜parameter name=\"days\" "
+          "string=\"false\">3</｜DSML｜parameter>\n</｜DSML｜invoke>\n<｜DSML｜invoke "
+          "name=\"get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">Lyon"
+          "</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>" },
     };
     for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
         char *tmpl = slurp(c[i].tmpl);

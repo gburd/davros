@@ -4,6 +4,15 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: DeepSeek V3.2 and V4 DSML tool calls (row 3-103, wip/w9-tools4)
+
+- What: TOOL_FMT_DSML (`<｜DSML｜function_calls>`) and TOOL_FMT_DSML4 (`<｜DSML｜tool_calls>`, and
+  V4's self-closed `<｜DSML｜invoke name="N"/>`) on xml_section_try(): a parameter's
+  `string="true"` keeps its text, `string="false"` reads it as JSON, and an invoke may hold a JSON
+  object instead. Detected before Hermes, which both were read as.
+- Why: the owner requires tool calls from every family davros runs (deepseek2 arch).
+- Where: api/tool_calls.c; tests test_tool_calls, test_tool_replay (both templates round-trip).
+
 ### 2026-12-10: GigaChat3 and GigaChat3.1 tool calls (row 3-91 item 9, wip/w9-tools4)
 
 - What: TOOL_FMT_GIGACHAT (`<|message_sep|>\n\nfunction call<|role_sep|>\n` then one JSON call) and
